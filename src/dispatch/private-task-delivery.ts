@@ -9,6 +9,7 @@ import { ChannelSendError, type MessageTarget, type SendReceipt, type FinalizedS
 import type { ChannelConnection, OutboundMessage } from "../domain.ts";
 import { robotPublicContent, robotPublicPolicy, type RobotPublicPolicy } from "../notify/robot-presentation.ts";
 import type { Registry } from "../storage/registry.ts";
+import { log, rateLimited } from "../observability/logger.ts";
 
 export const CONSOLE_UNREACHABLE_TEXT = "执行功能暂时没有响应，你的请求已排队；恢复后会继续处理。";
 const BACKOFF_MS = [2_000, 10_000, 30_000, 120_000] as const;
@@ -65,7 +66,6 @@ export class PrivateTaskDeliveryPump {
   readonly #noticed = new Set<string>();
   #timer: ReturnType<typeof setInterval> | null = null;
   #running = false;
-  #warned = false;
 
   constructor(ports: PrivateTaskDeliveryPumpPorts) {
     this.#p = ports;
@@ -97,8 +97,9 @@ export class PrivateTaskDeliveryPump {
       for (const delivery of claimed) {
         try { await this.#deliver(delivery); } catch { /* settle failed; the stale release re-queues it */ }
       }
-    } catch {
-      if (!this.#warned) { this.#warned = true; console.warn("VoxLoom private_task_delivery_tick_failed"); }
+    } catch (error) {
+      // Repeated failures stay visible: at most one line a minute, not one for the process lifetime.
+      if (rateLimited("private_task_delivery_tick_failed", 60_000)) log("warn", "private-task-delivery", "private_task_delivery_tick_failed", { error: error instanceof Error ? error.name : "unknown" });
     } finally { this.#running = false; }
   }
 
@@ -113,12 +114,28 @@ export class PrivateTaskDeliveryPump {
       await this.#p.send(delivery, intake);
     } catch (error) {
       const max = this.#p.maxAttempts ?? 5;
+      this.#recordAttempt(delivery, error);
       if (!retryable(error)) return ledger.settleDelivery(this.#owner, delivery.deliveryId, { status: "failed", errorCode: rejectionCode(error) });
       if (delivery.attempts >= max) return ledger.settleDelivery(this.#owner, delivery.deliveryId, { status: "failed", errorCode: channelDeliveryCode(error) ?? "send_failed" });
       const delay = BACKOFF_MS[Math.min(delivery.attempts, BACKOFF_MS.length) - 1]!;
       return ledger.settleDelivery(this.#owner, delivery.deliveryId, { status: "retry", errorCode: channelDeliveryCode(error) ?? "send_failed", nextAttemptAt: (this.#p.now ?? Date.now)() + delay });
     }
+    this.#recordAttempt(delivery, null);
     ledger.settleDelivery(this.#owner, delivery.deliveryId, { status: "sent" });
+  }
+
+  /** One row per send attempt: the HTTP status and DingTalk's own error code when the adapter reported them. Never throws. */
+  #recordAttempt(delivery: ClaimedDelivery, error: unknown): void {
+    try {
+      const send = error instanceof ChannelSendError ? error : null;
+      this.#p.ledger.recordDeliveryAttempt(delivery.deliveryId, {
+        attempt: delivery.attempts,
+        httpStatus: send?.httpStatus ?? null,
+        dingtalkCode: send?.providerCode ?? null,
+        errorCode: error === null ? null : channelDeliveryCode(error) ?? (retryable(error) ? "send_failed" : "send_rejected"),
+        detail: error === null ? "sent" : `${send?.classification ?? (retryable(error) ? "retry" : "rejected")}:${error instanceof Error ? error.name : "unknown"}`,
+      });
+    } catch { /* attempt records are diagnostics; they never change the delivery outcome */ }
   }
 
   #assertSessionPublic(intake: IntakeView): void {

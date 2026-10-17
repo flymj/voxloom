@@ -9,6 +9,7 @@ import type { RobotSecurityMode } from "./notify/dingtalk-robot.ts";
 import { parseRobotAccessToken } from "./notify/robot-credentials.ts";
 
 import { serveApp, waitForShutdownSignal } from "./app.ts";
+import { installProcessLogMirror } from "./observability/process-log.ts";
 import { resolvePaths, setActiveDataDir, type VoxLoomPaths } from "./config/paths.ts";
 import { MCP_SERVER_ID_PATTERN } from "./config/settings.ts";
 import {
@@ -35,6 +36,7 @@ import type { CodingTaskStatus } from "./coding/task-model.ts";
 import { verifyCodingProjection } from "./coding/coding-projection-verifier.ts";
 import {
   CredentialStore,
+  installRedactingConsole,
   readInjectedDingTalkSecret,
   readInjectedFeishuSecret,
   readInjectedPzoneToken,
@@ -233,7 +235,8 @@ const HELP = `Usage:
   voxloom my capability-shares list|withdraw --installation ID  # groups that borrow your capabilities (read-only) and withdraw
   voxloom my task show|collaboration|cancel --task ID|reply --task ID --input TEXT|approve|reject --task ID --approval ID [--expected-revision N]
   voxloom [--data-dir PATH] personal recover --user UUID --provider dws [--dry-run] [--json]  # admin uid only; a real run needs the console stopped, --dry-run does not
-  voxloom [--data-dir PATH] personal trace [--task UUID] [--user UUID] [--after N] [--limit N] [--errors] [--json]  # read-only; without --task lists recent trace files, with it prints that task's step trace
+  voxloom [--data-dir PATH] personal trace [--task UUID] [--user UUID] [--after N] [--limit N] [--errors] [--json]  # read-only; without --task lists recent trace files, with it prints that task's step trace; --correlation ID prints every trace file of one message (task and installation layouts) and the trace.append_failed counter
+  voxloom [--data-dir PATH] channel inspect <message_id|intake_id|correlation_id|delivery_id> [--json]  # read-only; one timeline: inbox, intake, task, trace steps, outbox rows and per-attempt delivery records (HTTP status, DingTalk code)
   voxloom [--data-dir PATH] personal intake [--limit N] [--json]  # read-only; recent DingTalk private-task intake rows with reason codes, intake/correlation/delivery ids and deliveries, never message text or sender/conversation ids
   voxloom [--data-dir PATH] personal channel-users list|add --user UUID|remove --user UUID [--json]  # the single-user-phase gate for DingTalk private tasks (channelTaskUsers); empty means closed
   voxloom [--data-dir PATH] personal channel-access show|set --mode allowlist|bound_users [--json]  # multi-user DingTalk private tasks (design 6A); bound_users needs every hard gate; restart serve and Console after set
@@ -2971,11 +2974,24 @@ export async function runCli(
         stderr: "",
       };
     }
+    if (command === "channel" && args[0] === "inspect") {
+      // Read-only like `personal intake`: creates nothing, so it runs before the mkdir below.
+      const reference = args[1];
+      if (reference === undefined || reference.startsWith("--")) throw new Error("usage: channel inspect <message_id|intake_id|correlation_id|delivery_id> [--json]");
+      const { runChannelInspect, renderChannelInspect } = await import("./accounts/personal-tools/channel-cli.ts");
+      const report = runChannelInspect({ root: invocation.paths.root, registryDb: invocation.paths.registryDb, reference });
+      return success(invocation.json ? report : renderChannelInspect(report), invocation.json);
+    }
     if (command === "personal") {
       // Before the mkdir below: recover (notably --dry-run) and trace must not create a missing data directory.
       if (args[0] === "trace") {
-        const options = parseOptions(args.slice(1), ["--task", "--user", "--after", "--limit"], ["--errors"]);
-        const { runPersonalTrace, renderPersonalTrace } = await import("./trace/trace-cli.ts");
+        const options = parseOptions(args.slice(1), ["--task", "--user", "--after", "--limit", "--correlation"], ["--errors"]);
+        const { runPersonalTrace, renderPersonalTrace, runPersonalTraceByCorrelation, renderCorrelationTrace } = await import("./trace/trace-cli.ts");
+        const correlation = options.values.get("--correlation");
+        if (correlation !== undefined) {
+          const report = runPersonalTraceByCorrelation({ root: invocation.paths.root, correlationId: correlation, errorsOnly: options.flags.has("--errors") });
+          return success(invocation.json ? report : renderCorrelationTrace(report), invocation.json);
+        }
         const report = runPersonalTrace({
           root: invocation.paths.root, taskId: options.values.get("--task"), userId: options.values.get("--user"),
           after: integer(options, "--after", false) ?? undefined, limit: integer(options, "--limit", false) ?? undefined,
@@ -3041,6 +3057,7 @@ export async function runCli(
     }
     mkdirSync(invocation.paths.root, { recursive: true });
     if (command === "serve" || command === "app") {
+      installRootProcessLogging(invocation.paths);
       const application = command === "app";
       const options = parseOptions(
         args,
@@ -3068,6 +3085,7 @@ export async function runCli(
       return success(application ? "VoxLoom app stopped" : "VoxLoom stopped", false);
     }
     if (command === "console") {
+      installRootProcessLogging(invocation.paths);
       const options = parseOptions(args, ["--port", "--host", "--public-origin"]);
       const hostname = options.values.get("--host");
       const publicOrigin = options.values.get("--public-origin");
@@ -3308,6 +3326,19 @@ export async function runCli(
       stderr: String(redact(error instanceof Error ? error.message : String(error), knownSecrets)),
     };
   }
+}
+
+/**
+ * The root process's logging: structured lines and console output are mirrored into `logs/voxloom.log`, and the console redacts
+ * every stored credential value plus VoxLoom token shapes. The mirror goes first so the redacting console wraps it.
+ */
+function installRootProcessLogging(paths: VoxLoomPaths): void {
+  installProcessLogMirror(paths.root);
+  const secrets = (): string[] => { try { return CredentialStore.open(paths.credentialsFile).secretValues(); } catch { return []; } };
+  installRedactingConsole(secrets());
+  // Credentials added while the process runs (an MCP token pasted in the Console) are picked up within a minute.
+  const timer = setInterval(() => installRedactingConsole(secrets()), 60_000);
+  (timer as { unref?: () => void }).unref?.();
 }
 
 export { HELP as CLI_HELP };

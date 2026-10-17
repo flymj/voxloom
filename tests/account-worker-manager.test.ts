@@ -53,6 +53,7 @@ class FakeChild implements AccountWorkerProcess {
 
   message(value: unknown = READY) { this.options.ipc(value); }
   crash() { this.finish(1); }
+  writeStderr(text: string) { this.controller.enqueue(new TextEncoder().encode(text)); }
   writeSensitiveError() { this.controller.enqueue(new TextEncoder().encode(TOKEN)); }
   disconnect() { this.disconnected = true; this.options.onDisconnect(); if (this.exitOnDisconnect) this.finish(0); }
   kill(signal: "SIGTERM" | "SIGKILL") {
@@ -132,7 +133,7 @@ describe("account worker manager", () => {
     ]);
     expect(children[0]!.options.env.HOME).not.toBe(process.env.HOME);
     expect(children[0]!.options.stdin).toBe("ignore");
-    expect(children[0]!.options.stdout).toBe("ignore");
+    expect(children[0]!.options.stdout).toBe("pipe");
     expect(children[0]!.options.stderr).toBe("pipe");
     expect(children[0]!.options.detached).toBe(true);
     expect(await manager.ensure(ids[0]!)).toEqual(handles[0]!);
@@ -218,6 +219,26 @@ describe("account worker manager", () => {
       expect(children[0]!.disconnected).toBe(true);
     },
   );
+
+  test("worker stderr lines reach the root logger with component worker, the account id and redaction", async () => {
+    const { setLogWriterForTest, resetLoggerForTest } = await import("../src/observability/logger.ts");
+    resetLoggerForTest();
+    const lines: string[] = [];
+    const restore = setLogWriterForTest(line => lines.push(line));
+    try {
+      const { manager, children, ids } = await fixture();
+      const pending = manager.ensure(ids[0]!);
+      await until(() => children.length === 1);
+      children[0]!.message();
+      await pending;
+      children[0]!.writeStderr('{"level":"error","msg":"mcp_tool_call refused","correlation_id":"corr-w"}\npartial line with token: topsecretvalue\n');
+      await until(() => lines.length >= 2);
+      const records = lines.map(l => JSON.parse(l));
+      expect(records[0]).toMatchObject({ component: "worker", level: "error", account_id: ids[0], stream: "stderr", correlation_id: "corr-w" });
+      expect(records[1]).toMatchObject({ component: "worker", level: "warn", account_id: ids[0] });
+      expect(lines.join("")).not.toContain("topsecretvalue");
+    } finally { restore(); resetLoggerForTest(); }
+  });
 
   test("reconcile starts enabled accounts without browser traffic and stops disabled accounts", async () => {
     const { manager, children, accounts, ids } = await fixture("serve");

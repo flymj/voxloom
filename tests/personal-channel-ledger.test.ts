@@ -721,7 +721,7 @@ describe("schema 10: workbench cards and owner decisions", () => {
   const card = (state: string) => JSON.stringify({ kind: "status", requestId: REQUEST, state, since: 1, step: "" });
   const REQUEST = randomUUID();
   test("schema version includes immutable ingress robot identity, the capability source and the correlation columns", () => {
-    expect(CHANNEL_LEDGER_SCHEMA_VERSION).toBe(13);
+    expect(CHANNEL_LEDGER_SCHEMA_VERSION).toBe(14);
   });
   test("a card travels with its delivery and is cleared with the body once sent", () => {
     const root = tmp(); const l = ledger(root);
@@ -970,7 +970,68 @@ describe("correlation (v13)", () => {
     expect(again.getIntake(intakeId)).toMatchObject({ inboxId: null, correlationId: intakeId, scopeKey: null });
     expect(again.listDeliveries({ intakeId })[0]!.correlationId).toBeNull();
     const db = raw(root);
-    expect(db.query("PRAGMA user_version").get()).toEqual({ user_version: 13 });
+    expect(db.query("PRAGMA user_version").get()).toEqual({ user_version: 14 });
     db.close();
+  });
+});
+
+describe("delivery attempts and trace marks (v14)", () => {
+  function claimOne(l: ChannelTaskLedger, deliveryText = "hi") {
+    const { intakeId } = l.submitIntake(intake({ messageId: `m-${Math.random()}`, inboxId: "inbox-x" }));
+    const { deliveryId } = l.enqueueDelivery({ intakeId, dedupeKey: "result", kind: "result", audience: "initiator", text: deliveryText });
+    const [claimed] = l.claimDeliveries("pump", { hostAccountId: PLATFORM_OWNER_ACCOUNT_ID, limit: 5 });
+    return { intakeId, deliveryId, claimed: claimed! };
+  }
+
+  test("a v13 file gains delivery_attempts and traced_at; settled history is not replayed into traces", () => {
+    const root = tmp(), l = ledger(root);
+    const { intakeId, deliveryId } = claimOne(l);
+    l.settleDelivery("pump", deliveryId, { status: "sent" });
+    const queued = l.enqueueDelivery({ intakeId, dedupeKey: "later", kind: "notice", audience: "initiator", text: "x" });
+    l.close();
+    const old = new Database(dbPath(root));
+    old.exec("DROP TABLE delivery_attempts; ALTER TABLE outbox DROP COLUMN traced_at; PRAGMA user_version=13");
+    old.close();
+    const again = ledger(root);
+    expect(again.pendingDeliveryTraces(10)).toEqual([]);
+    again.recordDeliveryAttempt(queued.deliveryId, { attempt: 1, httpStatus: 200 });
+    expect(again.listDeliveryAttempts({ deliveryId: queued.deliveryId })).toHaveLength(1);
+    const db = raw(root);
+    expect(db.query("PRAGMA user_version").get()).toEqual({ user_version: 14 });
+    db.close();
+  });
+
+  test("attempt rows keep HTTP status and the provider code; free text is dropped", () => {
+    const root = tmp(), l = ledger(root);
+    const { deliveryId, intakeId } = claimOne(l);
+    l.recordDeliveryAttempt(deliveryId, { attempt: 1, httpStatus: 400, dingtalkCode: "chatbotId.notAllow.sendOTO", errorCode: "dingtalk_oto_not_allowed", detail: "permanent:ChannelSendError" });
+    l.recordDeliveryAttempt(deliveryId, { attempt: 2, dingtalkCode: "has spaces and secret=abc", detail: "ok" });
+    const rows = l.listDeliveryAttempts({ deliveryId });
+    expect(rows.map(r => [r.attempt, r.httpStatus, r.dingtalkCode, r.errorCode, r.detail])).toEqual([
+      [1, 400, "chatbotId.notAllow.sendOTO", "dingtalk_oto_not_allowed", "permanent:ChannelSendError"],
+      [2, null, null, null, "ok"],
+    ]);
+    expect(l.listDeliveryAttempts({ intakeId })).toHaveLength(2);
+    expect(code(() => l.recordDeliveryAttempt(deliveryId, { attempt: 3, httpStatus: 42 }))).toBe("INVALID_INPUT");
+  });
+
+  test("terminal deliveries are projected once; a re-queued status card is not a receipt; prune drops attempts", () => {
+    const root = tmp(), l = ledger(root);
+    const { deliveryId, intakeId } = claimOne(l);
+    expect(l.pendingDeliveryTraces(10)).toEqual([]);
+    l.settleDelivery("pump", deliveryId, { status: "sent" });
+    const pending = l.pendingDeliveryTraces(10);
+    expect(pending.map(p => p.delivery.deliveryId)).toEqual([deliveryId]);
+    expect(pending[0]).toMatchObject({ provider: "dingtalk", userId: null, taskId: null });
+    l.markDeliveryTraced(deliveryId);
+    expect(l.pendingDeliveryTraces(10)).toEqual([]);
+    expect(l.findIntakesByReference("inbox-x").map(i => i.intakeId)).toEqual([intakeId]);
+    expect(l.getDelivery(deliveryId)?.deliveryId).toBe(deliveryId);
+    l.recordDeliveryAttempt(deliveryId, { attempt: 1 });
+    l.claimIntake("w", { limit: 5, staleAfterMs: 1e9 });
+    l.settleIntake("w", intakeId, { outcome: "reply" });
+    clock += 10_000;
+    expect(l.prune({ olderThanMs: 5_000 })).toEqual({ intake: 1, deliveries: 1 });
+    expect(l.listDeliveryAttempts({ deliveryId })).toEqual([]);
   });
 });

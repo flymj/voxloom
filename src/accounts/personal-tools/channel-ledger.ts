@@ -28,7 +28,7 @@ export class ChannelLedgerError extends Error {
 function fail(code: ChannelLedgerErrorCode): never { throw new ChannelLedgerError(code); }
 
 export const PLATFORM_OWNER_ACCOUNT_ID = "00000000-0000-4000-8000-000000000000";
-export const CHANNEL_LEDGER_SCHEMA_VERSION = 13;
+export const CHANNEL_LEDGER_SCHEMA_VERSION = 14;
 /** Largest card a delivery may carry (host-rendered approval items); the text body has its own bound. */
 export const CHANNEL_CARD_MAX_BYTES = 64 * 1024;
 /** Parked (unbound-sender) intake rows kept per exact identity; older ones expire at once. */
@@ -170,6 +170,8 @@ export interface DeliveryView {
   /** The intake's correlation id; null on rows written before v13. */
   correlationId: string | null;
 }
+export interface DeliveryAttemptInput { attempt: number; httpStatus?: number | null; dingtalkCode?: string | null; errorCode?: string | null; detail?: string | null }
+export interface DeliveryAttemptView { deliveryId: string; attempt: number; at: number; httpStatus: number | null; dingtalkCode: string | null; errorCode: string | null; detail: string | null }
 export interface ClaimedDelivery extends DeliveryView { text: string; cardJson?: string | null }
 export type DeliveryResult =
   | { status: "sent" }
@@ -350,6 +352,7 @@ CREATE TABLE outbox (
   sent_at INTEGER,
   card_json TEXT,
   correlation_id TEXT,
+  traced_at INTEGER,
   UNIQUE (intake_id, seq),
   UNIQUE (intake_id, dedupe_key),
   CHECK (target_kind <> 'direct' OR (recipient_subject_kind IS NOT NULL AND recipient_subject_id IS NOT NULL)),
@@ -383,6 +386,19 @@ CREATE INDEX stream_record_intake ON stream_record(intake_id);
  * v10: one owner decision per (request, approval) submitted from a workbench conversation. The serve root writes it after
  * re-checking the intake; the Console coordinator claims it, re-checks the intake again and settles it with a fixed code.
  */
+/** v14: one row per send attempt of an outbox delivery (the outbox row itself keeps only the last error code). `detail` is a short fixed token, never provider text. */
+const DELIVERY_ATTEMPTS_SCHEMA = `
+CREATE TABLE IF NOT EXISTS delivery_attempts (
+  delivery_id TEXT NOT NULL,
+  attempt INTEGER NOT NULL,
+  at INTEGER NOT NULL,
+  http_status INTEGER,
+  dingtalk_code TEXT,
+  error_code TEXT,
+  detail TEXT
+) STRICT;
+CREATE INDEX IF NOT EXISTS delivery_attempts_delivery ON delivery_attempts(delivery_id, at);
+`;
 const DECISION_SCHEMA = `
 CREATE TABLE IF NOT EXISTS decision (
   decision_id TEXT PRIMARY KEY NOT NULL,
@@ -472,6 +488,13 @@ function migrateLegacySchema(db: Database): void {
     if (!new Set(db.query<{ name: string }, []>("PRAGMA table_info(intake)").all().map(row => row.name)).has(column)) db.exec(`ALTER TABLE intake ADD COLUMN ${column} TEXT;`);
   }
   if (!outboxColumns.has("correlation_id")) db.exec("ALTER TABLE outbox ADD COLUMN correlation_id TEXT;");
+  // v14: per-attempt delivery records, and the marker that says a terminal delivery has been written to a trace.
+  db.exec(DELIVERY_ATTEMPTS_SCHEMA);
+  if (!new Set(db.query<{ name: string }, []>("PRAGMA table_info(outbox)").all().map(row => row.name)).has("traced_at")) {
+    db.exec("ALTER TABLE outbox ADD COLUMN traced_at INTEGER;");
+  }
+  // Deliveries that settled before v14 are history (this runs only when migrating); they are not replayed into traces.
+  db.exec("UPDATE outbox SET traced_at=COALESCE(sent_at,created_at) WHERE traced_at IS NULL AND state IN ('sent','failed');");
   db.exec(DECISION_SCHEMA);
 }
 /**
@@ -627,8 +650,11 @@ function storage(platformRoot: string): { dir: string; path: string } {
 export class ChannelTaskLedger {
   readonly #db: Database;
   readonly #now: () => number;
+  readonly #root: string;
   #closed = false;
-  private constructor(db: Database, now: () => number) { this.#db = db; this.#now = now; }
+  private constructor(db: Database, now: () => number, root: string) { this.#db = db; this.#now = now; this.#root = root; }
+  /** The platform data root this ledger lives under (the trace store uses the same root). */
+  get root(): string { return this.#root; }
 
   static open(platformRoot: string, options: ChannelLedgerOptions = {}): ChannelTaskLedger {
     return guarded(() => {
@@ -651,6 +677,7 @@ export class ChannelTaskLedger {
             database.exec(SCHEMA);
             database.exec(SESSIONS_SCHEMA);
             database.exec(DECISION_SCHEMA);
+            database.exec(DELIVERY_ATTEMPTS_SCHEMA);
             database.exec(`PRAGMA user_version=${CHANNEL_LEDGER_SCHEMA_VERSION}`);
           } else if (again >= 1 && again < CHANNEL_LEDGER_SCHEMA_VERSION) {
             migrateLegacySchema(database);
@@ -659,7 +686,7 @@ export class ChannelTaskLedger {
         }).immediate();
         if (migrating) database.exec("PRAGMA foreign_keys=ON;");
         for (const suffix of ["", "-wal", "-shm"]) privateFile(path + suffix);
-        return new ChannelTaskLedger(database, (opts.now as (() => number) | undefined) ?? Date.now);
+        return new ChannelTaskLedger(database, (opts.now as (() => number) | undefined) ?? Date.now, platformRoot);
       } catch (error) {
         try { db?.close(); } catch { /* keep cleanup details out of errors */ }
         throw error;
@@ -683,7 +710,7 @@ export class ChannelTaskLedger {
         db.exec("PRAGMA busy_timeout=2000;");
         const version = db.query<{ user_version: number }, []>("PRAGMA user_version").get()?.user_version ?? -1;
         if (version !== CHANNEL_LEDGER_SCHEMA_VERSION) fail("UNAVAILABLE");
-        return new ChannelTaskLedger(db, Date.now);
+        return new ChannelTaskLedger(db, Date.now, platformRoot);
       } catch (error) { try { db.close(); } catch { /* ignore */ } throw error; }
     });
   }
@@ -941,7 +968,7 @@ export class ChannelTaskLedger {
       if (existing) {
         if (existing.state === "sending") return { deliveryId: existing.delivery_id, applied: false };
         this.#db.query(`UPDATE outbox SET seq=?,body=?,body_digest=?,card_json=?,state='queued',claim_owner=NULL,claimed_at=NULL,attempts=0,
-          next_attempt_at=?,error_code=NULL,created_at=?,sent_at=NULL WHERE delivery_id=?`).run(seq, body, bodyDigest, card, now, now, existing.delivery_id);
+          next_attempt_at=?,error_code=NULL,created_at=?,sent_at=NULL,traced_at=NULL WHERE delivery_id=?`).run(seq, body, bodyDigest, card, now, now, existing.delivery_id);
         return { deliveryId: existing.delivery_id, applied: true };
       }
       const deliveryId = randomUUID();
@@ -1345,6 +1372,67 @@ export class ChannelTaskLedger {
     const id = uuid(obj(options, ["intakeId"]).intakeId);
     return this.#read(() => this.#db.query<OutboxRow, [string]>(`SELECT ${OUTBOX_COLS} FROM outbox WHERE intake_id=? ORDER BY seq`).all(id).map(deliveryView));
   }
+  /** One delivery by id; never includes a body. */
+  getDelivery(deliveryId: string): DeliveryView | null {
+    const id = uuid(deliveryId);
+    return this.#read(() => {
+      const row = this.#db.query<OutboxRow, [string]>(`SELECT ${OUTBOX_COLS} FROM outbox WHERE delivery_id=?`).get(id);
+      return row ? deliveryView(row) : null;
+    });
+  }
+  /**
+   * Every intake a reference could name: the intake id, the DingTalk message id (`transport_event_id`), the correlation id or
+   * the inbox id. A message can reach several Agents, so more than one row is possible. Newest first.
+   */
+  findIntakesByReference(reference: string, limit = 20): IntakeView[] {
+    const ref = ident(reference);
+    const bound = int(limit, 1, 200);
+    return this.#read(() => this.#db.query<IntakeRow, [string, string, string, string, number]>(
+      `SELECT ${INTAKE_COLS} FROM intake WHERE intake_id=? OR message_id=? OR correlation_id=? OR inbox_id=? ORDER BY received_at DESC, rowid DESC LIMIT ?`,
+    ).all(ref, ref, ref, ref, bound).map(intakeView));
+  }
+  /** Records one send attempt of a delivery. `detail` and the codes are short tokens; anything else is dropped, never stored. */
+  recordDeliveryAttempt(deliveryId: string, attempt: DeliveryAttemptInput): void {
+    const id = uuid(deliveryId);
+    const a = obj(attempt, ["attempt", "httpStatus", "dingtalkCode", "errorCode", "detail"]);
+    const n = int(a.attempt, 0, 10_000);
+    const http = a.httpStatus === undefined || a.httpStatus === null ? null : int(a.httpStatus, 100, 599);
+    const token = (value: unknown, pattern: RegExp): string | null => typeof value === "string" && pattern.test(value) ? value : null;
+    const provider = token(a.dingtalkCode, /^[A-Za-z0-9_.:-]{1,80}$/u);
+    const error = token(a.errorCode, CODE);
+    const detail = token(a.detail, /^[A-Za-z0-9_.:-]{1,120}$/u);
+    this.#tx((now) => {
+      this.#db.query("INSERT INTO delivery_attempts (delivery_id,attempt,at,http_status,dingtalk_code,error_code,detail) VALUES (?,?,?,?,?,?,?)")
+        .run(id, n, now, http, provider, error, detail);
+    });
+  }
+  /** Attempts of one delivery, or of every delivery of one intake, oldest first. */
+  listDeliveryAttempts(options: { deliveryId: string } | { intakeId: string }): DeliveryAttemptView[] {
+    const where = "deliveryId" in options ? "delivery_id=?" : "delivery_id IN (SELECT delivery_id FROM outbox WHERE intake_id=?)";
+    const id = uuid("deliveryId" in options ? options.deliveryId : options.intakeId);
+    return this.#read(() => this.#db.query<{ delivery_id: string; attempt: number; at: number; http_status: number | null; dingtalk_code: string | null; error_code: string | null; detail: string | null }, [string]>(
+      `SELECT delivery_id,attempt,at,http_status,dingtalk_code,error_code,detail FROM delivery_attempts WHERE ${where} ORDER BY at, rowid`).all(id)
+      .map(r => ({ deliveryId: r.delivery_id, attempt: r.attempt, at: r.at, httpStatus: r.http_status, dingtalkCode: r.dingtalk_code, errorCode: r.error_code, detail: r.detail })));
+  }
+  /**
+   * Terminal deliveries (sent / failed) whose outcome has not been written to a trace yet, oldest first, with what the trace
+   * writer needs from the intake. Workbench status cards are excluded: they are re-queued continuously and are not receipts.
+   */
+  pendingDeliveryTraces(limit: number): Array<{ delivery: DeliveryView; provider: ChannelProvider; installationId: string; userId: string | null; taskId: string | null }> {
+    const bound = int(limit, 1, 1000);
+    return this.#read(() => this.#db.query<OutboxRow & { i_provider: ChannelProvider; i_installation: string; i_user: string | null; i_request: string | null }, [number]>(
+      `SELECT ${OUTBOX_COLS.split(",").map(c => `o.${c}`).join(",")}, i.provider AS i_provider, i.installation_id AS i_installation, i.user_id AS i_user, i.request_id AS i_request
+         FROM outbox o JOIN intake i ON i.intake_id=o.intake_id
+        WHERE o.traced_at IS NULL AND o.state IN ('sent','failed') AND o.dedupe_key NOT LIKE 'status:%'
+        ORDER BY o.created_at, o.rowid LIMIT ?`).all(bound)
+      .map(r => ({ delivery: deliveryView(r), provider: r.i_provider, installationId: r.i_installation, userId: r.i_user, taskId: r.request_id ?? r.i_request })));
+  }
+  /** Marks a terminal delivery as written to a trace; a re-queued delivery clears the mark again. */
+  markDeliveryTraced(deliveryId: string): void {
+    const id = uuid(deliveryId);
+    this.#tx((now) => { this.#db.query("UPDATE outbox SET traced_at=? WHERE delivery_id=? AND traced_at IS NULL").run(now, id); });
+  }
+
   /** Only terminal registration DMs without a group receipt. Read all ages, so restarts and busy groups cannot lose one. */
   pendingRegistrationReceipts(limit: number): Array<{ intakeId: string; sent: boolean }> {
     const bound = int(limit, 1, 1000);
@@ -1402,6 +1490,7 @@ export class ChannelTaskLedger {
         AND NOT (i.outcome='pending_binding' AND i.expires_at>?)
         AND NOT EXISTS (SELECT 1 FROM outbox o WHERE o.intake_id=i.intake_id AND o.state IN ('queued','sending'))`;
       const cutoff = now - older;
+      this.#db.query(`DELETE FROM delivery_attempts WHERE delivery_id IN (SELECT delivery_id FROM outbox WHERE intake_id IN (${eligible}))`).run(cutoff, now);
       const deliveries = this.#db.query(`DELETE FROM outbox WHERE intake_id IN (${eligible})`).run(cutoff, now).changes;
       const intake = this.#db.query(`DELETE FROM intake WHERE intake_id IN (${eligible})`).run(cutoff, now).changes;
       this.#db.query("DELETE FROM decision WHERE state='settled' AND updated_at<=?").run(cutoff);

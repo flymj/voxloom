@@ -249,3 +249,12 @@ test("update: raising maxLevel or adding a higher skill needs the matching key; 
   const plain = store.create(op, skillDraft("z", [skillItem("writer")]), ack("skill"));
   expect(plain.policy.maxLevel).toBeUndefined();
 });
+
+test("create and update audit rows store the acknowledged keys", () => {
+  const { store } = open();
+  const g = store.create(op, mcpDraft(), ack("mcp"));
+  store.update(op, g.grantId, { items: [mcpItem("search"), mcpItem("b")] }, 1, { acknowledged: ["grant:mcp", "extra"] });
+  store.update(op, g.grantId, { items: [mcpItem("search")] }, 2);
+  const rows = store.audit(g.grantId);
+  expect(rows.map((r) => r.detail.acknowledged)).toEqual([["grant:mcp"], ["grant:mcp", "extra"], []]);
+});

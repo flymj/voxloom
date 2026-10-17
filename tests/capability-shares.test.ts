@@ -72,6 +72,8 @@ test("withdraw sets mode none by source_withdrawn, audits it, and the list empti
   expect(after).toMatchObject({ groupShareMode: "none", shareSourceAccountId: null, sharedPluginIds: [], sharedMcp: [] });
   expect(after.revision).toBe(shared.revision + 1);
   expect(f.registry.latestGroupSharingChange(a.installationId)).toMatchObject({ by: "source_withdrawn", mode: "none" });
+  // The withdrawing account is the audit actor, not just the by string.
+  expect(f.registry.latestAuditActor("installation", a.installationId, "installation.group_sharing")).toEqual({ kind: "source_withdrawn", id: X });
   const list = await (await f.call("GET", "/api/auth/v1/capability-shares", X))!.json() as { shares: unknown[] };
   expect(list.shares).toEqual([]);
   // A second withdraw finds nothing of the caller's.

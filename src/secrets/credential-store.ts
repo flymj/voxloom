@@ -242,6 +242,33 @@ export class CredentialStore {
     return new CredentialStore(path);
   }
 
+  /**
+   * Every stored secret value (MCP access / refresh tokens and secret header values, A2A and CLI-session tokens, channel
+   * secrets) for the root process's redacting console. Values shorter than 8 characters are skipped: they would redact
+   * ordinary words. Never logged, never returned over a network.
+   */
+  secretValues(): string[] {
+    const out = new Set<string>();
+    const add = (value: unknown): void => { if (typeof value === "string" && value.length >= 8) out.add(value); };
+    let document: CredentialDocument;
+    try { document = this.read(); } catch { return []; }
+    for (const [ref, entry] of Object.entries(document.values)) {
+      const raw = entry?.value;
+      if (typeof raw !== "string") continue;
+      if (ref.startsWith("mcp:")) {
+        try {
+          const credential = parseMcpCredential(JSON.parse(raw));
+          if ("accessToken" in credential) add(credential.accessToken);
+          if (credential.kind === "oauth") add(credential.refreshToken);
+          for (const header of Object.values(credential.headers ?? {})) add(header);
+          continue;
+        } catch { /* fall through: treat a malformed document as one opaque secret */ }
+      }
+      add(raw);
+    }
+    return [...out];
+  }
+
   private read(): CredentialDocument {
     return existsSync(this.path)
       ? parseDocument(readFileSync(this.path, "utf8"))
@@ -614,6 +641,9 @@ export function redact(value: unknown, secrets: readonly string[]): unknown {
   return visit(value);
 }
 
+/** VoxLoom's own bearer-style tokens: `vlu_` (user session), `vlg_` (chat grant), `vlb_` (binding code) plus a long random tail. */
+const VOXLOOM_TOKEN_PATTERN = /\bvl[a-z]_[A-Za-z0-9_-]{16,}/gu;
+
 export function redactSensitiveText(
   value: unknown,
   knownSecrets: readonly string[],
@@ -622,6 +652,7 @@ export function redactSensitiveText(
   return String(redact(String(value), knownSecrets))
     .replace(/\bwss?:\/\/[^\s"'<>]+/giu, "[REDACTED]")
     .replace(/\bBearer\s+[^\s,;"']+/giu, "Bearer [REDACTED]")
+    .replace(VOXLOOM_TOKEN_PATTERN, "[REDACTED]")
     .replace(
       new RegExp(`((?:${labels})["']?\\s*[:=]\\s*)(?:"[^"]*"|'[^']*'|[^\\s,;]+)`, "giu"),
       "$1[REDACTED]",
@@ -739,6 +770,11 @@ function redactingConsoleMethod(
   return (...values) => {
     sink(...redactConsoleArguments(values, [...consoleSecrets]));
   };
+}
+
+/** Redacts with every secret the root console has registered through {@link installRedactingConsole}. */
+export function redactWithConsoleSecrets(value: string): string {
+  return redactSensitiveText(value, [...consoleSecrets]);
 }
 
 export function installRedactingConsole(knownSecrets: readonly string[]): void {

@@ -1708,6 +1708,24 @@ export class PersonalControlStore {
       return json === null ? null : JSON.parse(json) as Record<string, unknown>;
     });
   }
+  /**
+   * Diagnostics lookup (read-only handle is enough): the tasks admitted for one message, by the correlation id recorded in
+   * `source_json`, or one task by id. Kind and ids only; never input text.
+   */
+  inspectTasks(ref: { correlationId: string } | { requestId: string }): Array<{ requestId: string; userId: string; createdAt: number; correlationId: string | null; provider: string | null; requester: Record<string, unknown> | null }> {
+    return guarded(() => {
+      type Row = { request_id: string; user_id: string; created_at: number; correlation: string | null; provider: string | null; requester_json: string | null };
+      const columns = "request_id,user_id,created_at,json_extract(source_json,'$.correlationId') AS correlation,json_extract(source_json,'$.provider') AS provider,requester_json";
+      const rows = "correlationId" in ref
+        ? this.#db.query<Row, [string]>(`SELECT ${columns} FROM personal_requests WHERE json_extract(source_json,'$.correlationId')=? ORDER BY created_at LIMIT 20`).all(text(ref.correlationId, 128))
+        : this.#db.query<Row, [string]>(`SELECT ${columns} FROM personal_requests WHERE request_id=? LIMIT 1`).all(text(ref.requestId, 128));
+      return rows.map(row => {
+        let requester: Record<string, unknown> | null = null;
+        try { requester = row.requester_json === null ? null : JSON.parse(row.requester_json) as Record<string, unknown>; } catch { requester = null; }
+        return { requestId: row.request_id, userId: row.user_id, createdAt: row.created_at, correlationId: row.correlation, provider: row.provider, requester };
+      });
+    });
+  }
   readRequest(userId: string, requestId: string): PersonalAdmittedRequest {
     return this.#decision(userId, undefined, () => this.#requestView(this.#request(userId, requestId)));
   }

@@ -401,3 +401,16 @@ test("a write entry whose upstream became high risk is invisible and refused wit
   const lowered = await restricted({ readOnly: false, tools: { levels: { wipe_all: "write" } } }, {}, [["wipe_all", "write"]], "approved", LEVEL_TOOLS);
   expect(await listedNames(lowered.rpc, lowered.grant.token)).toEqual(["quotes__wipe_all"]);
 });
+
+test("audit lines carry principal and requester of the grant, and the grant exports its call counters", async () => {
+  const { mount, rpc, audit } = await setup({ readOnly: false });
+  const grant = mount.issueGrant({ runRef: "run-2", correlationId: "corr-2", principalAccountId: "acct-source", requesterSubjectId: "staff-9", serverIds: ["quotes"] });
+  await rpc(grant.token, "tools/call", { name: "quotes__get_quote", arguments: { symbol: "AAPL" } });
+  await rpc(grant.token, "tools/call", { name: "quotes__submit_order", arguments: { symbol: "AAPL" } });
+  await rpc(grant.token, "tools/call", { name: "quotes__nope", arguments: {} });
+  expect(audit.map((line) => line.outcome)).toEqual(["ok", "ok", "unknown_tool"]);
+  for (const line of audit) expect(line).toMatchObject({ runRef: "run-2", correlationId: "corr-2", principalAccountId: "acct-source", requesterSubjectId: "staff-9" });
+  expect(mount.grantBudget(grant.grantId)).toEqual({ write_calls: 1, high_calls: 0, total_calls: 2 });
+  await mount.revokeGrant(grant.grantId);
+  expect(mount.grantBudget(grant.grantId)).toBeNull();
+});

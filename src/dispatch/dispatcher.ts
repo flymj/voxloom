@@ -1,4 +1,8 @@
-import { resolveWebAccess } from "../web/resolve-web-access.ts";
+import { resolveWebAccess, type WebAccessResolution } from "../web/resolve-web-access.ts";
+import { GroupRunTrace, type GroupTraceSink } from "./group-run-trace.ts";
+import { authorityDetail } from "../accounts/run-authority.ts";
+import { PLATFORM_OWNER_ACCOUNT_ID } from "../accounts/personal-tools/channel-ledger.ts";
+import { traceFailure } from "../trace/run-trace.ts";
 import { groupSkillInstallAccount } from "../skills/group-skill-install.ts";
 import { classifyChannelIntent, type ChannelIntentCompletion } from "./channel-intent.ts";
 import type { SharedMcpPrompt } from "./shared-mcp-confirm.ts";
@@ -204,6 +208,8 @@ export interface DispatcherDependencies {
   paths?: VoxLoomPaths;
   /** The operator's web access default, read fresh for every run. Without it `inherit` conversations get no web tools. */
   webAccessDefault?: () => boolean;
+  /** Where dispatcher-started runs write their step trace (`traces/installations/<id>/<correlation>.jsonl`); absent: untraced. */
+  trace?: GroupTraceSink;
   /** Group-shared read-only MCP tools: the process-scope mount host and the account whose settings it reads. */
   sharedMcp?: SharedMcpDependency;
   /**
@@ -345,6 +351,7 @@ export class Dispatcher {
   readonly #localExecutionDisabled: boolean;
   readonly #paths: VoxLoomPaths | undefined;
   readonly #webAccessDefault: (() => boolean) | undefined;
+  readonly #traceSink: GroupTraceSink | undefined;
   readonly #sharedMcp: SharedMcpDependency | undefined;
   readonly #sharedSkills: DispatcherDependencies["sharedSkills"];
   readonly #workspaceWarned = new Set<string>();
@@ -383,6 +390,7 @@ export class Dispatcher {
     this.#localExecutionDisabled = dependencies.localExecutionDisabled === true;
     this.#paths = dependencies.paths;
     this.#webAccessDefault = dependencies.webAccessDefault;
+    this.#traceSink = dependencies.trace;
     this.#sharedMcp = dependencies.sharedMcp;
     this.#sharedSkills = dependencies.sharedSkills;
     const maxConcurrentInbox = dependencies.maxConcurrentInbox;
@@ -491,16 +499,21 @@ export class Dispatcher {
    * asked is occupying that lane while it waits for exactly this reply.
    */
   /** One decision per run, from the operator setting read now and the conversation override. */
-  #resolveRunWebAccess(installation: ConversationInstallation): boolean {
-    const resolution = resolveWebAccess({
+  #resolveRunWebAccess(installation: ConversationInstallation): WebAccessResolution {
+    return resolveWebAccess({
       settingsEnabled: this.#webAccessDefault?.() ?? false,
       installation: installation.webAccess,
       hostSupports: true,
       bindingActive: installation.enabled && installation.state === "active",
     });
-    // Stopgap run record: group runs have no step trace yet (the R0 observability foundation adds one).
-    console.log(JSON.stringify({ kind: "web_access.resolved", installationId: installation.installationId, effective: resolution.effective, source: resolution.source }));
-    return resolution.effective;
+  }
+
+  /** Whose credentials a dispatcher run acts as: the share source account for shared MCP, else the host's own scope. */
+  #runAuthority(installation: ConversationInstallation, event: ChannelEvent): RunAuthority {
+    const principal: RunAuthority["principal"] = this.#sharedMcp !== undefined
+      ? sharedMcpPrincipal(this.#sharedMcp, installation)
+      : { kind: "host", hostAccountId: this.#privateTaskIntake?.hostAccountId ?? PLATFORM_OWNER_ACCOUNT_ID };
+    return foregroundRunAuthority(principal, event);
   }
 
   #interceptSharedMcpReply(inbox: InboxRecord, now: number): boolean {
@@ -687,6 +700,9 @@ export class Dispatcher {
 
   async #processInbox(inbox: InboxRecord, now: number): Promise<void> {
     const event = inbox.event;
+    // Step trace of this message's run (null until its installation is known); counters of the shared-MCP grant at close.
+    let trace: GroupRunTrace | null = null;
+    let mcpBudget: { write_calls: number; high_calls: number; total_calls: number } | null = null;
     try {
       if (this.#admitInbox?.(inbox.inboxId) === false) return;
       const roomPrompt = event.provider === "chat" ? chatRoomPrompt(this.#registry, inbox.inboxId) : null;
@@ -764,6 +780,11 @@ export class Dispatcher {
         return;
       }
 
+      trace = new GroupRunTrace(this.#traceSink, installation.installationId, inbox.inboxId);
+      trace.step("channel.ingress", "收到渠道消息", {
+        provider: event.provider, conversation_kind: event.conversationKind, subject_kind: event.senderSubjectKind ?? "open", subject_id: event.senderId,
+        inbox_id: inbox.inboxId, attempt: inbox.attemptCount,
+      });
       const channelConversation = this.#privateTaskIntake !== undefined && event.provider === "dingtalk" && humanTriggeredEvent(event);
       const channelAgent = channelConversation ? this.#registry.resolveInstallationAgent(installation) : null;
       const trustedChannel = channelConversation && this.#trustedChannelIngress(event, installation, channelAgent);
@@ -776,7 +797,7 @@ export class Dispatcher {
         if (capabilitySourceOf(installation) === null) {
           throw new RuntimeHostError("shared_capability_unavailable", "shared_capability_unavailable", false);
         }
-        await this.#handlePrivateTaskInbox(inbox, installation, channelAgent!, now);
+        await this.#handlePrivateTaskInbox(inbox, installation, channelAgent!, now, trace);
         return;
       }
       // Identity and available authority precede intent. Read-only requests may still need personal plugins.
@@ -806,6 +827,13 @@ export class Dispatcher {
         context: recentConversationContext(intentWorkspace, this.#pathPolicy(installation), inbox.inboxId,
           intentWorkspace?.memory().learningSnapshot({ limit: 12, excludeInboxId: inbox.inboxId }).messages),
       }) : "personal_operation";
+      if (trustedChannel && !privateQuestionReply) {
+        trace.step("intent.classified", "已判定请求类型", {
+          intent: channelIntent,
+          shared_tools: configuredShared.reduce((sum, entry) => sum + entry.tools.length, 0),
+          shared_skills: intentSkills?.extraSkillScope?.refs.filter(ref => ref.origin === "group_grant").length ?? 0,
+        });
+      }
       if (channelIntent === "unavailable") {
         throw new RuntimeHostError("channel_intent_unavailable", "channel_intent_unavailable", false);
       }
@@ -821,7 +849,7 @@ export class Dispatcher {
           this.#registry.completeInbox(inbox.inboxId);
           return;
         }
-        await this.#handlePrivateTaskInbox(inbox, installation, channelAgent, now);
+        await this.#handlePrivateTaskInbox(inbox, installation, channelAgent, now, trace);
         return;
       }
 
@@ -841,7 +869,7 @@ export class Dispatcher {
         return;
       }
       if (!publicReadConversation && installation.taskMode === "private_task" && admission === null) {
-        await this.#handlePrivateTaskInbox(inbox, installation, agent, now);
+        await this.#handlePrivateTaskInbox(inbox, installation, agent, now, trace);
         return;
       }
       const workspace = this.#workspaces?.open(installation);
@@ -1315,7 +1343,13 @@ export class Dispatcher {
         pathPolicy: answerPolicy,
         titlePathPolicy: this.#pathPolicy(installation),
       });
-      await delivery.start();
+      try {
+        await delivery.start();
+        trace.step("channel.delivered", "流式卡片已创建", { kind: "stream" });
+      } catch (error) {
+        trace.step("channel.delivery_failed", "流式卡片创建失败", { kind: "stream", code: traceFailure(error).code }, "error");
+        throw error;
+      }
 
       if (run === null || run.status === "running") {
         // L4 step 1: every message-derived context is read at one forget
@@ -1445,6 +1479,20 @@ export class Dispatcher {
         // Skills beyond the Agent's own selection: the owner's library (platform root library, or the worker's own tenant) and,
         // in the root process only, skill grants for this group installation. The authority is used for resolution only.
         const skillLayers = this.#resolveSkillLayers({ agent, installation, event, publicReadConversation, chatPushIntent: chatPushIntent !== null });
+        // One web-access decision per run; it is traced here (effective value and where it came from).
+        const webAccess: WebAccessResolution = chatPushIntent === null ? this.#resolveRunWebAccess(installation) : { effective: false, source: "settings" };
+        const runTrace = trace;
+        runTrace.step("authority.resolved", "运行身份已确定", authorityDetail(this.#runAuthority(installation, event)) as unknown as Record<string, unknown>);
+        runTrace.step("run.prepared", "运行已准备", {
+          model: agent.modelId,
+          web_access: { effective: webAccess.effective, source: webAccess.source },
+          skills: agent.skills.map(skill => skill.name),
+          shared_skill_refs: skillLayers?.extraSkillScope?.refs.length ?? 0,
+          mcp_servers: sharedRun?.serverIds ?? [],
+          knowloom_kbs: chatPushIntent === null ? agent.knowloomKbs.length : 0,
+        });
+        if (sharedRun !== null) runTrace.step("mcp.attached", "已接入群共享 MCP 服务", { count: sharedRun.serverIds.length, servers: sharedRun.serverIds, write_enabled: sharedRun.grant.servers.some(server => !server.readOnly) });
+        runTrace.commit();
         try {
           for (let assembly = 0; result === undefined; assembly += 1) {
             const foreground = assembleForeground();
@@ -1553,7 +1601,7 @@ export class Dispatcher {
                     : { attachments: foregroundAttachments }),
                   ...(savedFiles !== null && savedFiles.length > 0 ? { files: savedFiles } : {}),
                   knowloomKbs: chatPushIntent === null ? agent.knowloomKbs : [],
-                  webAccessEnabled: chatPushIntent === null ? this.#resolveRunWebAccess(installation) : false,
+                  webAccessEnabled: webAccess.effective,
                   ...(sharedRun === null ? {} : { externalMcp: sharedRun.grant }),
                   ...(foreground.memory === null ? {} : { memory: foreground.memory }),
                   ...(foreground.epoch === null || workspace === undefined ? {} : {
@@ -1563,6 +1611,7 @@ export class Dispatcher {
                 },
                 {
                   afterSequence: delivery.afterSequence,
+                  onEvent: (envelope) => runTrace.runtimeEvent(envelope),
                   ...(this.#onRuntimeStarted === undefined ? {} : {
                     onStarted: (started: { runtimeSessionId: string; runtimeRunId: string }) => this.#onRuntimeStarted!(inbox.inboxId, started),
                   }),
@@ -1579,6 +1628,7 @@ export class Dispatcher {
           }
         } finally {
           if (sharedRun !== null) {
+            try { mcpBudget = sharedRun.budget(); } catch { /* counters are best effort */ }
             try { await sharedRun.close(); } catch { /* revocation is also fenced by the guard */ }
             try { await this.#runtime.releaseExternalKnowledge?.(mcpMountServerName(sharedRun.grant)); } catch { /* retired on runtime close */ }
           }
@@ -1592,6 +1642,10 @@ export class Dispatcher {
           resultText: result.resultText,
           errorText: result.errorText,
         });
+        runTrace.step("run.settled", `运行结束（${result.status}）`, {
+          run_id: result.runtimeRunId, outcome: result.status,
+          ...(mcpBudget === null ? {} : { mcp: mcpBudget }),
+        }, result.status === "completed" ? "info" : result.status === "failed" ? "error" : "warn");
       }
       // Routing is decided before execution. Answer text is untrusted and cannot
       // switch principals or replace an answer that has already been streamed.
@@ -1654,11 +1708,28 @@ export class Dispatcher {
             ...run,
             resultText: `${run.resultText.trim()}\n\n${candidateConfirmationMessage(candidate.kind, candidate.title, candidate.shortCode)}`,
           };
-      const presentation = await delivery.finish(deliveredRun);
+      let presentation: Awaited<ReturnType<typeof delivery.finish>>;
+      try {
+        presentation = await delivery.finish(deliveredRun);
+      } catch (error) {
+        trace.step("channel.delivery_failed", "最终回复投递失败", { kind: "final", code: traceFailure(error).code }, "error");
+        throw error;
+      }
       if (!presentation.presented) {
         this.#enqueueRunResult(inbox, deliveredRun, now, answerPolicy);
-      } else this.#registry.completeInbox(inbox.inboxId);
+        trace.step("channel.delivered", "最终回复已入发送队列", { kind: "final", via: "outbox", delivery_id: this.#registry.getOutboundByInbox(inbox.inboxId)?.outboundId ?? null });
+      } else {
+        this.#registry.completeInbox(inbox.inboxId);
+        trace.step("channel.delivered", "最终回复已投递", { kind: "final", via: "stream" });
+      }
+      trace.flush(true);
     } catch (error) {
+      if (trace !== null) {
+        const failure = traceFailure(error);
+        trace.step("run.error", "运行出错", { code: failure.code, ...(failure.message === undefined ? {} : { message: failure.message }), ...(mcpBudget === null ? {} : { mcp: mcpBudget }) }, "error");
+        trace.flush(true);
+      }
+
       const effect = this.#registry.getMessageEffect(inbox.inboxId);
       if (
         effect !== null &&
@@ -1695,7 +1766,10 @@ export class Dispatcher {
               pathPolicy: this.#answerPathPolicyForInbox(inbox),
             });
             presented = (await recovery.finish(terminal)).presented;
+            if (presented) trace?.step("channel.delivered", "失败说明已投递", { kind: "final", via: "stream", recovery: true });
           } catch (recoveryError) {
+            trace?.step("channel.delivery_failed", "失败说明投递失败", { kind: "final", recovery: true, code: traceFailure(recoveryError).code }, "error");
+            trace?.flush(true);
             const recoveryEffect = this.#registry.getMessageEffect(inbox.inboxId);
             if (
               recoveryEffect !== null &&
@@ -1721,7 +1795,9 @@ export class Dispatcher {
             now,
             this.#answerPathPolicyForInbox(inbox),
           );
+          trace?.step("channel.delivered", "失败说明已入发送队列", { kind: "final", via: "outbox", recovery: true, delivery_id: this.#registry.getOutboundByInbox(inbox.inboxId)?.outboundId ?? null });
         }
+        trace?.flush(true);
       } else {
         this.#registry.retryInbox(
           inbox.inboxId,
@@ -2405,6 +2481,7 @@ export class Dispatcher {
     installation: ConversationInstallation,
     agent: { agentId: string; revision: number },
     now: number,
+    trace: GroupRunTrace | null = null,
   ): Promise<void> {
     const event = inbox.event;
     const configured = this.#privateTaskIntake;
@@ -2412,6 +2489,7 @@ export class Dispatcher {
     const images = (event.attachments ?? []).some(item => item.kind === "image")
       ? await this.#resolveInboundAttachments({ inbox, workspace: undefined, now, allowHistoricalImages: false }) : [];
     if (images === null) return;
+    let handoff: Record<string, unknown> = { to: "private_task", correlation_id: inbox.inboxId };
     const decision = decidePrivateTaskIntake({
       images,
       event,
@@ -2428,22 +2506,31 @@ export class Dispatcher {
       robots: this.#registry.notifyRobots().activeRobotsForAgent(agent.agentId),
     });
     if (decision.action === "refuse") {
+      handoff = { ...handoff, outcome: "refused" };
       this.#enqueuePlain(inbox, decision.text, now);
     } else if (decision.action === "submit") {
       let created: boolean | null = null;
       try {
         const capabilitySource = decision.input.provider === "dingtalk" && decision.input.conversationKind === "group" ? capabilitySourceOf(installation) : null;
         if (configured !== undefined) {
-          created = (await configured.port.submit({
+          const submitted = await configured.port.submit({
             ...decision.input, ingressIsolated: configured.ingressIsolated === true, inboxId: inbox.inboxId, correlationId: inbox.inboxId,
             ...(capabilitySource === null ? {} : { capabilitySource }),
-          })).created;
+          });
+          created = submitted.created;
+          handoff = { ...handoff, outcome: submitted.created ? "submitted" : "duplicate", ...(submitted.intakeId === undefined ? {} : { intake_id: submitted.intakeId }) };
         }
-      } catch {
+      } catch (error) {
         created = null;
+        handoff = { ...handoff, outcome: "failed", code: traceFailure(error).code };
       }
       // The task card owns acceptance, progress and the final state. A separate acknowledgement would create a second card.
       if (created === null) this.#enqueuePlain(inbox, PRIVATE_TASK_UNAVAILABLE_TEXT, now);
+    }
+    if (trace !== null) {
+      trace.step("run.handoff", "已移交私人任务", handoff, handoff.outcome === "failed" ? "error" : "info");
+      trace.commit();
+      trace.flush(true);
     }
     this.#registry.completeInbox(inbox.inboxId);
   }

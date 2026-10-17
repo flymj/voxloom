@@ -39,6 +39,7 @@ import {
 } from "../../secrets/credential-store.ts";
 import {
   DingTalkOpenApi,
+  DINGTALK_OTO_NOT_ALLOWED,
   DingTalkDeliveryError,
   loopArrayParam,
   type DingTalkOpenApiPort,
@@ -70,6 +71,11 @@ import {
   type DingTalkConnectionDiagnostic,
   type DingTalkStreamLiveness,
 } from "./stream-diagnostics.ts";
+
+/** The raw HTTP status and DingTalk error code of a failed call, for the delivery attempt record. */
+function providerInfo(error: unknown): { httpStatus?: number | undefined; providerCode?: string | undefined } {
+  return error instanceof DingTalkDeliveryError ? { httpStatus: error.httpStatus, providerCode: error.providerCode } : {};
+}
 
 const TOKEN_CACHE_MS = 90 * 60 * 1_000;
 export const DINGTALK_CARD_CALLBACK_TOPIC = "/v1.0/card/instances/callback";
@@ -847,6 +853,8 @@ export class DingTalkAdapter implements ChannelAdapter {
       throw new ChannelSendError(
         error instanceof DingTalkDeliveryError ? error.classification : "transient",
         detail,
+        undefined,
+        providerInfo(error),
       );
     }
   }
@@ -1092,6 +1100,8 @@ export class DingTalkAdapter implements ChannelAdapter {
       throw new ChannelSendError(
         error instanceof DingTalkDeliveryError ? error.classification : "transient",
         this.#redactError(error, state, [accessToken]),
+        error instanceof DingTalkDeliveryError && error.providerCode === DINGTALK_OTO_NOT_ALLOWED ? "dingtalk_oto_not_allowed" : undefined,
+        providerInfo(error),
       );
     }
     this.#taskStreams.set(streamKey, input.streamId);
@@ -1221,6 +1231,8 @@ export class DingTalkAdapter implements ChannelAdapter {
       throw new ChannelSendError(
         error instanceof DingTalkDeliveryError ? error.classification : "transient",
         this.#redactError(error, state, [accessToken]),
+        error instanceof DingTalkDeliveryError && error.providerCode === DINGTALK_OTO_NOT_ALLOWED ? "dingtalk_oto_not_allowed" : undefined,
+        providerInfo(error),
       );
     }
   }
@@ -1268,8 +1280,9 @@ export class DingTalkAdapter implements ChannelAdapter {
           ? error.classification
           : "transient",
         detail,
-        error instanceof DingTalkDeliveryError && error.message.includes("chatbotId.notAllow.sendOTO")
+        error instanceof DingTalkDeliveryError && (error.providerCode === DINGTALK_OTO_NOT_ALLOWED || error.message.includes(DINGTALK_OTO_NOT_ALLOWED))
           ? "dingtalk_oto_not_allowed" : undefined,
+        providerInfo(error),
       );
     }
   }

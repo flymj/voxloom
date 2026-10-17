@@ -487,6 +487,40 @@ test("delivery receipts: sent records one channel.delivered, failed one channel.
   expect(badSteps[0]!.level).toBe("error");
 }, 60_000);
 
+test("receipts come from the outbox: a delivery settled while the coordinator was down is traced after a restart, with delivery_id and correlation_id", async () => {
+  const f = await fixture({}, { "MARK-RS": "RESULT-RS" });
+  const id = f.submit("please MARK-RS", { inboxId: "inbox-rs", correlationId: "corr-rs" });
+  const first = fresh(f.ports());
+  await f.pump(first, () => f.deliveries(id).length > 0);
+  first.stop();
+  const delivery = f.deliveries(id)[0]!;
+  for (const d of f.ledger.claimDeliveries("serve", { hostAccountId: PLATFORM_OWNER_ACCOUNT_ID, limit: 10 })) f.ledger.settleDelivery("serve", d.deliveryId, { status: "sent" });
+  // A brand-new coordinator (no memory of the delivery) still writes the receipt, exactly once.
+  const second = fresh(f.ports());
+  await second.tick(); await second.tick(); await fresh(f.ports()).tick();
+  const steps = (await f.service.trace(U1, f.ledger.getIntake(id)!.requestId!, { after: 0, limit: 500 })).steps.filter((s) => s.kind === "channel.delivered");
+  expect(steps).toHaveLength(1);
+  expect(steps[0]!.detail).toMatchObject({ delivery_id: delivery.deliveryId, correlation_id: "corr-rs", kind: delivery.kind, attempts: 1 });
+}, 60_000);
+
+test("a delivery with no task (registration help) is traced in the installation layout under its correlation id", async () => {
+  const f = await fixture();
+  const id = f.submit("hello", { inboxId: "inbox-t", correlationId: "corr-taskless", installationId: "inst-9", sender: { clientId: "app", corpId: "corpA", subjectKind: "staff", subjectId: "stranger", displayName: "Z" } });
+  const { deliveryId } = f.ledger.enqueueDelivery({ intakeId: id, dedupeKey: "registration_help:receipt", kind: "notice", audience: "conversation", text: "go register" });
+  const failed = f.ledger.enqueueDelivery({ intakeId: id, dedupeKey: "other", kind: "notice", audience: "conversation", text: "second" });
+  for (const d of f.ledger.claimDeliveries("serve", { hostAccountId: PLATFORM_OWNER_ACCOUNT_ID, limit: 1 })) f.ledger.settleDelivery("serve", d.deliveryId, { status: "sent" });
+  for (const d of f.ledger.claimDeliveries("serve", { hostAccountId: PLATFORM_OWNER_ACCOUNT_ID, limit: 1 })) f.ledger.settleDelivery("serve", d.deliveryId, { status: "failed", errorCode: "dingtalk_oto_not_allowed" });
+  const c = fresh(f.ports());
+  await c.tick(); await c.tick();
+  const { PersonalTraceStore } = await import("../src/trace/trace-store.ts");
+  const page = new PersonalTraceStore(f.root, { readonly: true }).readFrom({ ownerKind: "installation", ownerId: "inst-9", fileId: "corr-taskless" });
+  expect(page.steps.map((s) => s.kind)).toEqual(["channel.delivered", "channel.delivery_failed"]);
+  expect(page.steps[0]!.detail).toMatchObject({ delivery_id: deliveryId, correlation_id: "corr-taskless" });
+  expect(page.steps[1]!.detail).toMatchObject({ delivery_id: failed.deliveryId, error_code: "dingtalk_oto_not_allowed" });
+  expect(page.steps[1]!.level).toBe("error");
+  expect(JSON.stringify(readFileSync(join(f.root, "traces", "installations", "inst-9", "corr-taskless.jsonl"), "utf8"))).toContain("corr-taskless");
+}, 60_000);
+
 // ---- C7: what a follow-up message means ----
 const settled = (f: Awaited<ReturnType<typeof fixture>>, ...ids: string[]) => () => ids.every((id) => f.ledger.getIntake(id)?.state === "settled");
 const statusOf = async (f: Awaited<ReturnType<typeof fixture>>, userId: string, intakeId: string) => (await f.service.task(userId, f.ledger.getIntake(intakeId)!.requestId!)).status;

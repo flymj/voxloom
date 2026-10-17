@@ -1,3 +1,4 @@
+import { counterTotal } from "./telemetry/process-counters.ts";
 import { llmGateway } from "@aerie/agent-core";
 import { resolveLocalExecution } from "./config/local-execution.ts";
 import {
@@ -155,6 +156,8 @@ export interface DoctorReport {
   codingTaskDiagnostics: CodingTaskDiagnostics;
   codingProtocolRelease: CodingProtocolReleaseDiagnostics;
   intakeRouting: IntakeRoutingDiagnostics;
+  /** `trace.append_failed` events counted by this process (a short-lived doctor run sees 0; the long-running processes log each one). */
+  traceAppendFailed: number;
   codingExecutor: AerieReadinessReport;
   qca: QcaReadinessReport;
   runtime: RuntimeIdentity | { unavailable: true };
@@ -2370,6 +2373,7 @@ export async function runDoctor(
         codingProtocolInspection.providerPresentationViolationCount,
       aerieContractCompatible,
     },
+    traceAppendFailed: counterTotal("trace.append_failed"),
     intakeRouting: {
       eventSchemaSupport: intakeRoutingInspection.eventSchemaSupport,
       unsupportedEventCount: intakeRoutingInspection.unsupportedEventCount,

@@ -39,6 +39,51 @@ function setup() {
   return { root, clock, ledger, submit, enqueue, sent, pump, raw, setBehavior: (f: (d: ClaimedDelivery) => void) => { behavior = f; } };
 }
 
+describe("delivery attempts", () => {
+  test("every attempt gets a row with the HTTP status and DingTalk code; the final success has none", async () => {
+    const f = setup();
+    const id = f.submit();
+    const deliveryId = f.enqueue(id, "result");
+    let calls = 0;
+    f.setBehavior(() => {
+      calls += 1;
+      if (calls === 1) throw new ChannelSendError("transient", "boom", undefined, { httpStatus: 503, providerCode: "ServiceUnavailable" });
+    });
+    const p = f.pump();
+    await p.tick();
+    f.clock.t += 60_000;
+    await p.tick();
+    const rows = f.ledger.listDeliveryAttempts({ deliveryId });
+    expect(rows.map(r => [r.attempt, r.httpStatus, r.dingtalkCode, r.errorCode])).toEqual([[1, 503, "ServiceUnavailable", "send_failed"], [2, null, null, null]]);
+    expect(rows[0]!.detail).toBe("transient:ChannelSendError");
+    expect(f.ledger.listDeliveries({ intakeId: id })[0]).toMatchObject({ state: "sent", attempts: 2 });
+  });
+
+  test("a permanent OTO rejection records the status, the raw code and the mapped error code", async () => {
+    const f = setup();
+    const id = f.submit();
+    const deliveryId = f.enqueue(id, "result");
+    f.setBehavior(() => { throw new ChannelSendError("permanent", "no", "dingtalk_oto_not_allowed", { httpStatus: 400, providerCode: "chatbotId.notAllow.sendOTO" }); });
+    await f.pump().tick();
+    expect(f.ledger.listDeliveries({ intakeId: id })[0]).toMatchObject({ state: "failed", errorCode: "dingtalk_oto_not_allowed" });
+    expect(f.ledger.listDeliveryAttempts({ deliveryId })).toMatchObject([{ attempt: 1, httpStatus: 400, dingtalkCode: "chatbotId.notAllow.sendOTO", errorCode: "dingtalk_oto_not_allowed", detail: "permanent:ChannelSendError" }]);
+  });
+
+  test("a repeating tick failure is logged at most once a minute", async () => {
+    const { setLogWriterForTest, resetLoggerForTest } = await import("../src/observability/logger.ts");
+    resetLoggerForTest();
+    const lines: string[] = [];
+    const restore = setLogWriterForTest(line => lines.push(line));
+    try {
+      const f = setup();
+      f.ledger.close();
+      const p = f.pump();
+      await p.tick(); await p.tick(); await p.tick();
+      expect(lines.filter(l => l.includes("private_task_delivery_tick_failed"))).toHaveLength(1);
+    } finally { restore(); resetLoggerForTest(); }
+  });
+});
+
 describe("PrivateTaskDeliveryPump", () => {
   test("sends once, settles sent and clears the body", async () => {
     const f = setup();

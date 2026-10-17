@@ -54,7 +54,14 @@ export interface McpAuditLine {
   senderId?: string;
   /** The run's correlation id (joins the audit line to trace, task and telemetry); absent when the caller supplied none. */
   correlationId?: string;
+  /** Account whose MCP scope served the call (share source / host / the run's own account). */
+  principalAccountId?: string;
+  /** Subject id of whoever asked for the run (the group member who would confirm a write). */
+  requesterSubjectId?: string;
 }
+
+/** Per-grant call counters, exported on `run.settled`. */
+export interface McpGrantBudget { write_calls: number; high_calls: number; total_calls: number }
 
 /**
  * Narrows a grant for group-shared use: an explicit per-server tool allow list with an access level per tool, a live
@@ -81,6 +88,9 @@ export interface McpMountGrantInput {
   runRef: string;
   /** Correlation id of the run, copied onto every audit line. */
   correlationId?: string | undefined;
+  /** Copied onto every audit line: whose scope serves the call and who asked for the run. */
+  principalAccountId?: string | undefined;
+  requesterSubjectId?: string | undefined;
   /** Settings `mcpServers` ids this run may reach. */
   serverIds: readonly string[];
   /** Opaque configuration scope (the owning account); handed back to `resolveServer` / `createClient` for this grant. */
@@ -109,6 +119,8 @@ export interface McpMountServerOptions {
 export interface McpMountServerHandle {
   url: string;
   issueGrant(input: McpMountGrantInput): McpMountGrant;
+  /** Call counters of a live grant (null once revoked); read before `revokeGrant`. */
+  grantBudget(grantId: string): McpGrantBudget | null;
   /** Aborts in-flight calls (pending confirmations expire) and drops the upstream sessions. */
   revokeGrant(grantId: string): Promise<void>;
   close(): Promise<void>;
@@ -127,6 +139,8 @@ interface Grant {
   token: string;
   runRef: string;
   correlationId: string | undefined;
+  principalAccountId: string | undefined;
+  requesterSubjectId: string | undefined;
   serverIds: ReadonlySet<string>;
   scope: string | undefined;
   clients: Map<string, McpClient>;
@@ -192,6 +206,8 @@ export async function startMcpMountServer(options: McpMountServerOptions): Promi
         kind: "mcp_tool_call", runRef: grant.runRef, serverId, tool: flat(tool, MAX_NAME), tier: level === "read" ? "read" : "write", level, outcome,
         ...(context === undefined ? {} : { installationId: context.installationId, senderId: context.senderId }),
         ...(grant.correlationId === undefined ? {} : { correlationId: grant.correlationId }),
+        ...(grant.principalAccountId === undefined ? {} : { principalAccountId: grant.principalAccountId }),
+        ...(grant.requesterSubjectId === undefined ? {} : { requesterSubjectId: grant.requesterSubjectId }),
       });
     } catch {
       // auditing must never break a call
@@ -360,7 +376,7 @@ export async function startMcpMountServer(options: McpMountServerOptions): Promi
       }
     }
     if (write) {
-      if (restrict !== undefined) { grant.writeCalls += 1; if (level === "high") grant.highCalls += 1; }
+      grant.writeCalls += 1; if (level === "high") grant.highCalls += 1;
       const outcome = await options.confirmation.request({
         runRef: grant.runRef, serverId, tool, argsSummary: summarizeMcpArguments(rawArgs), signal,
         level: level === "high" ? "high" : "write", ...(level === "high" ? { reason } : {}),
@@ -371,7 +387,7 @@ export async function startMcpMountServer(options: McpMountServerOptions): Promi
       }
       if (signal.aborted) return toolError(id, "confirmation expired");
     }
-    if (restrict !== undefined) grant.calls += 1;
+    grant.calls += 1;
     const client = clientFor(grant, config);
     try {
       const result = await client.callTool(tool, rawArgs, { signal });
@@ -492,12 +508,17 @@ export async function startMcpMountServer(options: McpMountServerOptions): Promi
       if (closed) throw new Error("mcp mount server is closed");
       const token = randomBytes(32).toString("base64url");
       const grant: Grant = {
-        grantId: randomUUID(), token, runRef: input.runRef, correlationId: input.correlationId, serverIds: new Set(input.serverIds), scope: input.scope,
+        grantId: randomUUID(), token, runRef: input.runRef, correlationId: input.correlationId,
+        principalAccountId: input.principalAccountId, requesterSubjectId: input.requesterSubjectId, serverIds: new Set(input.serverIds), scope: input.scope,
         clients: new Map(), catalogs: new Map(), active: new Set(), restrict: input.restrict, calls: 0, writeCalls: 0, highCalls: 0,
       };
       grants.set(token, grant);
       byId.set(grant.grantId, grant);
       return { grantId: grant.grantId, token };
+    },
+    grantBudget(grantId) {
+      const grant = byId.get(grantId);
+      return grant === undefined ? null : { write_calls: grant.writeCalls, high_calls: grant.highCalls, total_calls: grant.calls };
     },
     async revokeGrant(grantId) {
       const grant = byId.get(grantId);

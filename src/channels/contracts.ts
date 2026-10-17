@@ -97,14 +97,22 @@ export interface SendReceipt {
   mode: "reply_capability" | "native_reply" | "proactive";
 }
 
+/** Raw provider outcome of a failed send, for the delivery attempt record: HTTP status and the provider's own error code. */
+export interface ChannelSendFailureInfo { httpStatus?: number | undefined; providerCode?: string | undefined }
+
 export class ChannelSendError extends Error {
+  readonly httpStatus: number | undefined;
+  readonly providerCode: string | undefined;
   constructor(
     readonly classification: "transient" | "permanent",
     message: string,
     readonly diagnosticCode?: string,
+    info: ChannelSendFailureInfo = {},
   ) {
     super(message);
     this.name = "ChannelSendError";
+    this.httpStatus = info.httpStatus;
+    this.providerCode = info.providerCode;
   }
 }
 

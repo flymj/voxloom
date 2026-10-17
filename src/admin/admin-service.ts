@@ -107,7 +107,7 @@ import type { MemoryActor, MemoryStatus, MemoryTier } from "../knowledge/memory-
 import { drainMemoryOutbox } from "../knowledge/memory-outbox.ts";
 import { MemoryDigestService } from "../knowledge/memory-digest.ts";
 import type { MemoryActionKind, MemoryActionStatus } from "../knowledge/memory-actions.ts";
-import type { MemoryPromptMode, SharedMcpWriteRecord } from "../storage/registry.ts";
+import type { AuditActor, MemoryPromptMode, SharedMcpWriteRecord } from "../storage/registry.ts";
 
 const OPERATOR_CLI: MemoryActor = { actorId: null, role: "operator", via: "cli" };
 import { KnowledgeImportService } from "../knowledge/import-service.ts";
@@ -1725,10 +1725,16 @@ export class AdminService {
     );
   }
 
+  /** Who a configuration change is attributed to when the caller names no one: the account in its own host, else the operator token. */
+  #defaultActor(): AuditActor {
+    return this.#accountHost ? { kind: "account", id: this.#ownerAccountId } : { kind: "operator" };
+  }
+
   setInstallationWebAccess(
     installationId: string,
     webAccess: InstallationWebAccess,
     expectedRevision: number,
+    actor?: AuditActor,
   ): ConversationInstallation {
     this.installation(installationId);
     return revisionChecked(
@@ -1737,9 +1743,16 @@ export class AdminService {
           installationId,
           webAccess,
           expectedRevision,
+          actor ?? this.#defaultActor(),
         ),
       () => this.installation(installationId).revision,
     );
+  }
+
+  /** Every persisted MCP tool-call decision (all tiers and outcomes) of one run of an installation, oldest first. */
+  installationMcpAudit(installationId: string, correlationId: string): ReturnType<Registry["listMcpAudit"]> {
+    this.installation(installationId);
+    return this.#registry.listMcpAudit({ correlationId, installationId });
   }
 
   /** Latest group-shared write calls (confirmation requests, decisions and upstream results) of one installation. */
@@ -1859,6 +1872,7 @@ export class AdminService {
     installationId: string,
     input: { mode: unknown; sourceAccountId?: string | null | undefined; pluginIds?: readonly string[] | undefined; expectedRevision: number; acknowledged?: readonly string[] | undefined },
     by?: string,
+    auditActor?: AuditActor,
   ): Promise<ConversationInstallation> {
     const installation = this.installation(installationId);
     const mode = input.mode;
@@ -1866,9 +1880,10 @@ export class AdminService {
       throw new SharedMcpError("group_share_invalid", "mode must be none, mcp or account.");
     }
     const actor = by ?? (this.#accountHost ? this.#ownerAccountId : "operator");
+    const sharingOptions = { actor: auditActor ?? this.#defaultActor(), acknowledged: input.acknowledged ?? [] };
     if (mode === "none") {
       return revisionChecked(
-        () => this.#registry.setInstallationGroupSharing(installationId, { mode, sourceAccountId: null, pluginIds: [] }, input.expectedRevision, actor),
+        () => this.#registry.setInstallationGroupSharing(installationId, { mode, sourceAccountId: null, pluginIds: [] }, input.expectedRevision, actor, sharingOptions),
         () => this.installation(installationId).revision,
       );
     }
@@ -1933,7 +1948,7 @@ export class AdminService {
       throw new AdminSharedMcpConfirmationError({ preview, changes: ["account_share"] });
     }
     return revisionChecked(
-      () => this.#registry.setInstallationGroupSharing(installationId, { mode, sourceAccountId: requestedSource, pluginIds }, input.expectedRevision, actor),
+      () => this.#registry.setInstallationGroupSharing(installationId, { mode, sourceAccountId: requestedSource, pluginIds }, input.expectedRevision, actor, sharingOptions),
       () => this.installation(installationId).revision,
     );
   }
@@ -1941,6 +1956,7 @@ export class AdminService {
   async setInstallationSharedMcp(
     installationId: string,
     input: { servers: unknown; expectedRevision: number; acknowledged?: readonly string[] },
+    actor?: AuditActor,
   ): Promise<ConversationInstallation> {
     const installation = this.installation(installationId);
     const requested = normalizeSharedMcp(input.servers);
@@ -2047,7 +2063,7 @@ export class AdminService {
       };
     });
     return revisionChecked(
-      () => this.#registry.setInstallationSharedMcp(installationId, next, input.expectedRevision),
+      () => this.#registry.setInstallationSharedMcp(installationId, next, input.expectedRevision, { actor: actor ?? this.#defaultActor(), acknowledged }),
       () => this.installation(installationId).revision,
     );
   }

@@ -33,6 +33,7 @@ import type { McpGrantRestriction } from "../src/mcp/mount-server.ts";
 import { sharedMcpFingerprint } from "../src/mcp/shared-mcp.ts";
 import { PluginRegistry } from "../src/plugins/registry.ts";
 import { Registry } from "../src/storage/registry.ts";
+import { PersonalTraceStore } from "../src/trace/trace-store.ts";
 import { WorkspaceManager } from "../src/workspaces/workspace-manager.ts";
 import { makeDispatchFixture } from "./helpers/dispatch-fixture.ts";
 import { removeBuiltinFixture } from "./helpers/plugin-builtins.ts";
@@ -366,11 +367,12 @@ describe("row 3 group shared MCP (dispatcher foreground)", () => {
     } as unknown as McpMountHost;
     const confirmations = createSharedMcpConfirmationRouter({ send: prompt => dispatcher.sendSharedMcpPrompt(prompt), audit: () => {}, countApprovedSince: () => 0 });
     let submissions = 0;
+    const traces = new PersonalTraceStore(root);
     const dispatcher: Dispatcher = new Dispatcher({
-      ...f.dependencies, paths, sharedMcp: { host, ownerAccountId: PLATFORM_OWNER_ACCOUNT_ID, confirmations },
+      ...f.dependencies, paths, trace: traces, sharedMcp: { host, ownerAccountId: PLATFORM_OWNER_ACCOUNT_ID, confirmations },
       privateTaskIntake: { hostAccountId: PLATFORM_OWNER_ACCOUNT_ID, port: { inspectSender: () => ({ bound: false, services: [] }) as never, async submit() { submissions++; return { created: true }; } } },
     });
-    return { f, paths, installation, event, prepares, dispatcher, confirmations, submissions: () => submissions };
+    return { f, paths, installation, event, prepares, dispatcher, confirmations, submissions: () => submissions, traces };
   }
 
   test("owner scope is the platform; the grant is read-only with web off and only listed tools visible", async () => {
@@ -437,6 +439,25 @@ describe("row 3 group shared MCP (dispatcher foreground)", () => {
       expect(run.sessionScopeId, label).toStartWith(`${h.installation.installationId}:foreground`);
       // No share closes web access; the host's configured value is kept.
       expect(run.webAccessEnabled, label).toBe(h.installation.webAccess === "on");
+    }
+  });
+
+  test("O3/O2 every dispatcher group run writes exactly one authority.resolved, with principal host or the share source and the sender as requester", async () => {
+    for (const variant of [{}, { shared: false }, { source: X }] as const) {
+      const h = setup(variant);
+      h.f.registry.acceptEvent(h.event);
+      await h.dispatcher.tick();
+      const label = JSON.stringify(variant);
+      const files = h.traces.listOwners("installation", h.installation.installationId);
+      expect(files, label).toHaveLength(1);
+      const steps = h.traces.readFrom({ ownerKind: "installation", ownerId: h.installation.installationId, fileId: files[0]!.fileId }).steps;
+      const resolved = steps.filter(step => step.kind === "authority.resolved");
+      expect(resolved, label).toHaveLength(1);
+      const detail = resolved[0]!.detail as { principal: Record<string, unknown>; requester: Record<string, unknown> };
+      expect(detail.principal, label).toEqual("source" in variant
+        ? { kind: "account", account_id: X } : { kind: "host", account_id: PLATFORM_OWNER_ACCOUNT_ID });
+      expect(detail.requester, label).toMatchObject({ kind: "channel_member", subject_id: h.event.senderId });
+      expect(steps.findIndex(step => step.kind === "authority.resolved"), label).toBeLessThan(steps.findIndex(step => step.kind === "run.prepared"));
     }
   });
 

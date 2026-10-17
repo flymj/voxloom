@@ -18,6 +18,9 @@ import { PersonalControlError } from "./control-store.ts";
 import { parseMcpConfirmationReply } from "./mcp-approvals.ts";
 import type { PersonalTaskPolicy } from "./model.ts";
 import type { PersonalToolsService } from "./service.ts";
+import { PersonalTraceStore } from "../../trace/trace-store.ts";
+import type { TraceJson, TraceStepInput } from "../../trace/run-trace.ts";
+import { log, rateLimited } from "../../observability/logger.ts";
 import type { TaskDelegation } from "./team-snapshot.ts";
 import { principalAccountId, type RunAuthority } from "../run-authority.ts";
 import type { ReadPage } from "./run-events/log-store.ts";
@@ -118,6 +121,8 @@ export interface ChannelTaskCoordinatorPorts {
     /** Workbench only: pending approvals (task), the owner's decision (decideApproval) and the latest host step (trace). Without them a workbench task shows no card or step. */
     & Partial<Pick<PersonalToolsService, "task" | "decideApproval" | "trace" | "decideMcpConfirmation" | "decideSelfConfirmation">>;
   streaming?: ChannelStreamingPorts;
+  /** Where deliveries without a task are traced (installation layout). Defaults to a trace store under the ledger's data root. */
+  installationTrace?: Pick<PersonalTraceStore, "appendTo">;
   /** Completion-only Q&A with host-scoped conversation knowledge. It MUST expose no execution tools. */
   guestAnswer?: (input: { intake: IntakeView; agent: AgentDefinition; text: string; images?: readonly RuntimeImageAttachment[]; senderContext?: { bound: true; taskDenialReason: string } }) => Promise<ChannelGuestAnswer>;
   /** Operator-configured reachable Console origin, never a value from the incoming message. */
@@ -171,20 +176,16 @@ const STREAM_SEED_PAGES = 20;
 const streamPayloadDigest = (kind: string, readSeqFrom: number, readSeqTo: number): string =>
   createHash("sha256").update(JSON.stringify({ kind, readSeqFrom, readSeqTo }), "utf8").digest("hex");
 
-/** A queued delivery whose outcome (sent / failed) is still to be written to the task trace. */
-interface PendingReceipt { provider: IntakeView["provider"]; intakeId: string; userId: string; requestId: string; kind: DeliveryKind }
-
 export class ChannelTaskCoordinator {
   readonly #p: ChannelTaskCoordinatorPorts;
   readonly #owner: string;
   readonly #watch = new Map<string, Watch>();
-  readonly #receipts = new Map<string, PendingReceipt>();
   #rebuilt = false;
   /** A task could not be watched because the list was full; the ledger still has it, so it is picked up by a later rebuild. */
   #overflow = false;
   #timer: ReturnType<typeof setInterval> | null = null;
   #running = false;
-  #warned = false;
+  #installationTrace: Pick<PersonalTraceStore, "appendTo"> | null = null;
 
   constructor(ports: ChannelTaskCoordinatorPorts) {
     this.#p = ports;
@@ -214,8 +215,9 @@ export class ChannelTaskCoordinator {
       await this.#decisionPass();
       this.#registrationReceiptPass();
       this.#receiptPass();
-    } catch {
-      if (!this.#warned) { this.#warned = true; console.warn("VoxLoom channel_coordinator_tick_failed"); }
+    } catch (error) {
+      // Repeated failures stay visible: at most one line a minute, not one for the process lifetime.
+      if (rateLimited("channel_coordinator_tick_failed", 60_000)) log("warn", "channel-coordinator", "channel_coordinator_tick_failed", { error: error instanceof Error ? error.name : "unknown" });
     } finally { this.#running = false; }
   }
 
@@ -776,7 +778,6 @@ export class ChannelTaskCoordinator {
       for (const p of [...queued.plans].reverse()) {
         const { deliveryId } = this.#p.ledger.enqueueDelivery({ intakeId: w.intake.intakeId, requestId: w.requestId, dedupeKey: `${queued.key}${p.dedupeSuffix}`, kind: queued.kind as DeliveryKind,
           audience: p.audience, targetKind: p.targetKind, text: p.text, ...(p.robotId === undefined ? {} : { robotId: p.robotId }) });
-        this.#remember(deliveryId, { provider: w.intake.provider, intakeId: w.intake.intakeId, userId: w.userId, requestId: w.requestId, kind: queued.kind as DeliveryKind });
         this.#step(w.userId, w.requestId, "channel.delivery_queued", `已排队回复${channelLabel(w.intake.provider)}`,
           { kind: queued.kind, target_kind: p.targetKind, audience: p.audience, chars: p.text.length, tainted, ...(queued.kind === "result" ? { robot: robotDecision } : {}) });
       }
@@ -809,7 +810,6 @@ export class ChannelTaskCoordinator {
       for (const p of [...decided.plans].reverse()) {
         const { deliveryId } = this.#p.ledger.enqueueDelivery({ intakeId: w.intake.intakeId, requestId: w.requestId, dedupeKey: `${dedupeKey}${p.dedupeSuffix}`, kind: "approval_needed",
           audience: p.audience, targetKind: p.targetKind, text: p.text, ...(p.robotId === undefined ? {} : { robotId: p.robotId }) });
-        this.#remember(deliveryId, { provider: w.intake.provider, intakeId: w.intake.intakeId, userId: w.userId, requestId: w.requestId, kind: "approval_needed" });
       }
       w.childHinted.add(dedupeKey);
       this.#step(w.userId, w.requestId, "channel.delivery_queued", `已排队回复${channelLabel(w.intake.provider)}`, { kind: "approval_needed", approval_kind: "mcp_tool", target_kind: "mcp_confirmation" });
@@ -841,7 +841,6 @@ export class ChannelTaskCoordinator {
       for (const p of [...plans].reverse()) {
         const { deliveryId } = this.#p.ledger.enqueueDelivery({ intakeId: w.intake.intakeId, requestId: w.requestId, dedupeKey: `${dedupeKey}${p.dedupeSuffix}`, kind: "approval_needed",
           audience: p.audience, targetKind: p.targetKind, text: p.text });
-        this.#remember(deliveryId, { provider: w.intake.provider, intakeId: w.intake.intakeId, userId: w.userId, requestId: w.requestId, kind: "approval_needed" });
       }
       w.childHinted.add(dedupeKey);
       this.#step(w.userId, w.requestId, "channel.delivery_queued", `已排队回复${channelLabel(w.intake.provider)}`, { kind: "approval_needed", approval_kind: self.kind, target_kind: "self_confirmation" });
@@ -869,7 +868,6 @@ export class ChannelTaskCoordinator {
       for (const p of [...decided.plans].reverse()) {
         const { deliveryId } = this.#p.ledger.enqueueDelivery({ intakeId: w.intake.intakeId, requestId: w.requestId, dedupeKey: `${dedupeKey}${p.dedupeSuffix}`, kind: what as DeliveryKind,
           audience: p.audience, targetKind: p.targetKind, text: p.text, ...(p.robotId === undefined ? {} : { robotId: p.robotId }) });
-        this.#remember(deliveryId, { provider: w.intake.provider, intakeId: w.intake.intakeId, userId: w.userId, requestId: w.requestId, kind: what as DeliveryKind });
       }
       w.childHinted.add(dedupeKey);
       this.#step(w.userId, w.requestId, "channel.delivery_queued", `已排队回复${channelLabel(w.intake.provider)}`, { kind: what, child_task_id: child.taskId, target_kind: "child_hint" });
@@ -973,7 +971,6 @@ export class ChannelTaskCoordinator {
         const { deliveryId } = this.#p.ledger.enqueueDelivery({ intakeId: w.intake.intakeId, requestId: w.requestId, dedupeKey: `approval:${approvalId}`, kind: "approval_needed",
           audience: "conversation", targetKind: "conversation", text: WORKBENCH_APPROVAL_TEXT, cardJson: JSON.stringify(card) });
         w.live.offered.add(approvalId);
-        this.#remember(deliveryId, { provider: w.intake.provider, intakeId: w.intake.intakeId, userId: w.userId, requestId: w.requestId, kind: "approval_needed" });
         this.#step(w.userId, w.requestId, "channel.delivery_queued", `已排队回复${channelLabel(w.intake.provider)}`, { kind: "approval_needed", approval_kind: card.approvalKind, target_kind: "conversation" });
       } catch (error) {
         // The same approval queued before a restart, with a card that has since changed: the stored one stands.
@@ -1060,7 +1057,6 @@ export class ChannelTaskCoordinator {
       throw error;
     }
     if (queued.created) {
-      this.#remember(queued.deliveryId, { provider: intake.provider, intakeId: intake.intakeId, userId, requestId, kind: "result" });
       this.#step(userId, requestId, "channel.published", "你已决定把完整结果发布出去",
         { target: input.target, chars: Array.from(input.text).length, digest: createHash("sha256").update(input.text, "utf8").digest("hex") }, "warn");
     }
@@ -1089,7 +1085,6 @@ export class ChannelTaskCoordinator {
     if (deliveries.filter(row => row.dedupeKey.startsWith(DINGTALK_MESSAGE_PREFIX)).length >= 20) throw new SelfExecutionError('self_channel_limit');
     const queued = this.#p.ledger.enqueueDelivery({ intakeId: intake.intakeId, requestId, dedupeKey: key, kind: 'notice', audience: 'public',
       targetKind: 'direct', recipient: { subjectKind: 'staff', subjectId: args.user_id }, text: args.text });
-    this.#remember(queued.deliveryId, { provider: intake.provider, intakeId: intake.intakeId, userId, requestId, kind: 'notice' });
     this.#step(userId, requestId, 'channel.robot_message_queued', '已将机器人单聊消息加入通道投递队列', { delivery_id: queued.deliveryId });
     return this.dingTalkMessageStatus(userId, requestId, queued.deliveryId);
   }
@@ -1177,30 +1172,40 @@ export class ChannelTaskCoordinator {
   }
 
   // ---- C. delivery receipts ----
-  #remember(deliveryId: string, receipt: PendingReceipt): void {
-    this.#receipts.set(deliveryId, receipt);
-    while (this.#receipts.size > RECEIPT_LIMIT) this.#receipts.delete(this.#receipts.keys().next().value as string);
-  }
-
-  /** The serve process settles deliveries; the trace learns about it here, also after the task is terminal and unwatched. */
+  /**
+   * The serve process settles deliveries; the trace learns about it here. The outbox is the source of truth: every terminal
+   * delivery not yet written to a trace is projected (`traced_at` marks the ones that were), so receipts survive a restart and
+   * also cover deliveries that belong to no task (registration help, receipts, notices). A delivery with a task goes to the
+   * task's trace; every other one to the installation layout, filed under its correlation id.
+   */
   #receiptPass(): void {
-    if (this.#receipts.size === 0) return;
-    const byIntake = new Map<string, DeliveryView[]>();
-    for (const [id, r] of [...this.#receipts]) {
+    for (const item of this.#p.ledger.pendingDeliveryTraces(RECEIPT_LIMIT)) {
       try {
-        let rows = byIntake.get(r.intakeId);
-        if (rows === undefined) { rows = this.#p.ledger.listDeliveries({ intakeId: r.intakeId }); byIntake.set(r.intakeId, rows); }
-        const d = rows.find((x) => x.deliveryId === id);
-        if (d === undefined) { this.#receipts.delete(id); continue; }
-        if (d.state === "sent") {
-          this.#receipts.delete(id);
-          this.#step(r.userId, r.requestId, "channel.delivered", `已回复${channelLabel(r.provider)}`, { kind: r.kind, target_kind: d.targetKind, attempts: d.attempts });
-        } else if (d.state === "failed") {
-          this.#receipts.delete(id);
-          this.#step(r.userId, r.requestId, "channel.delivery_failed", `回复${channelLabel(r.provider)}失败`, { kind: r.kind, target_kind: d.targetKind, attempts: d.attempts, error_code: d.errorCode }, "error");
-        }
+        const d = item.delivery;
+        const correlationId = d.correlationId ?? d.intakeId;
+        const label = channelLabel(item.provider);
+        const delivered = d.state === "sent";
+        const detail: Record<string, TraceJson> = { delivery_id: d.deliveryId, correlation_id: correlationId, kind: d.kind, target_kind: d.targetKind, attempts: d.attempts, ...(delivered ? {} : { error_code: d.errorCode }) };
+        const kind = delivered ? "channel.delivered" : "channel.delivery_failed";
+        const title = delivered ? `已回复${label}` : `回复${label}失败`;
+        const level = delivered ? "info" : "error";
+        const wrote = item.userId !== null && item.taskId !== null && this.#stepTry(item.userId, item.taskId, kind, title, detail, level);
+        if (!wrote) this.#installationStep(item.installationId, d.connectionId, correlationId, { at: d.sentAt ?? (this.#p.now ?? Date.now)(), origin: "host", kind, level, title, detail });
+        this.#p.ledger.markDeliveryTraced(d.deliveryId);
       } catch { /* retried next tick */ }
     }
+  }
+
+  /** The trace of a delivery with no task: the installation layout, one file per correlation id (`dm-<connection>` when the installation id cannot be a path segment). */
+  #installationStep(installationId: string, connectionId: string, correlationId: string, step: TraceStepInput): void {
+    const safe = (value: string): string => value.replace(/[^A-Za-z0-9_-]/gu, "_").slice(0, 120);
+    const valid = (value: string): boolean => /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/u.test(value);
+    const ownerId = valid(installationId) ? installationId : `dm-${safe(connectionId)}`;
+    const fileId = valid(correlationId) ? correlationId : safe(correlationId);
+    try {
+      this.#installationTrace ??= this.#p.installationTrace ?? new PersonalTraceStore(this.#p.ledger.root, { readonly: true });
+      this.#installationTrace.appendTo({ ownerKind: "installation", ownerId: valid(ownerId) ? ownerId : "dm-unknown", fileId: valid(fileId) ? fileId : "unknown" }, [step], { correlationId });
+    } catch { /* the trace is best effort */ }
   }
 
   /** Durable receipts survive restarts. A queued/retrying private message is never called delivered in the group. */
@@ -1215,6 +1220,10 @@ export class ChannelTaskCoordinator {
   }
 
   #step(userId: string, taskId: string, kind: string, title: string, detail: Record<string, unknown>, level?: "info" | "warn" | "error"): void {
-    try { this.#p.tasks.recordChannelStep(userId, taskId, { kind, title, detail, ...(level === undefined ? {} : { level }) }); } catch { /* the trace is best effort */ }
+    this.#stepTry(userId, taskId, kind, title, detail, level);
+  }
+  /** Like {@link #step}, and says whether the task trace took the step. */
+  #stepTry(userId: string, taskId: string, kind: string, title: string, detail: Record<string, unknown>, level?: "info" | "warn" | "error"): boolean {
+    try { this.#p.tasks.recordChannelStep(userId, taskId, { kind, title, detail, ...(level === undefined ? {} : { level }) }); return true; } catch { return false; /* the trace is best effort */ }
   }
 }

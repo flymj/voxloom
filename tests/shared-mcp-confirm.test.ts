@@ -9,6 +9,7 @@ import { resolvePaths } from "../src/config/paths.ts";
 import { writeSettings, type McpServerConfig } from "../src/config/settings.ts";
 import { Dispatcher } from "../src/dispatch/dispatcher.ts";
 import {
+  confirmationCodeDigest,
   createSharedMcpConfirmationRouter,
   parseSharedMcpReply,
   type SharedMcpConfirmationAudit,
@@ -89,8 +90,15 @@ test("only the initiator's code settles; the reply may carry the @mention; every
   expect(h.instance.decideReply(reply("确认 ZZZZZZ"))).toBe("unknown_code");
   expect(h.instance.decideReply(reply(`@机器人 确认 ${code.toLowerCase()}`))).toBe("approved");
   await expect(pending).resolves.toBe("approved");
-  expect(h.audits.map(row => row.outcome)).toEqual(["requested", "approved"]);
+  expect(h.audits.map(row => row.outcome)).toEqual(["requested", "unknown_code", "approved"]);
   expect(h.audits[0]).toMatchObject({ senderId: "staff-1", serverId: "crm", tool: "submit", inboxId: "run-1", argsSummary: "id=7" });
+  // The approval id and a code digest are audited; the code itself never is.
+  expect(h.audits[0]!.approvalId).toBe(h.prompts[0]!.approvalId);
+  expect(h.audits[2]!.approvalId).toBe(h.prompts[0]!.approvalId);
+  expect(h.audits[0]!.codeDigest).toBe(confirmationCodeDigest(code));
+  expect(h.audits[1]).toMatchObject({ outcome: "unknown_code", senderId: "staff-1", inboxId: "run-1", codeDigest: confirmationCodeDigest("ZZZZZZ") });
+  expect(JSON.stringify(h.audits)).not.toContain(code);
+  expect(JSON.stringify(h.audits)).not.toContain("ZZZZZZ");
   // Nothing is pending any more: the same text now falls through.
   expect(h.instance.decideReply(reply(`确认 ${code}`))).toBeNull();
 });
@@ -115,6 +123,17 @@ test("unknown_code needs a pending record of that very sender; otherwise null", 
   expect(h.instance.decideReply(reply("确认 ABC234"))).toBe("unknown_code");
   h.instance.decideReply(reply(`确认 ${codeOf(h.prompts[0]!)}`));
   await pending;
+});
+
+test("a failed prompt send is audited as prompt_failed with the approval id", async () => {
+  const audits: SharedMcpConfirmationAudit[] = [];
+  const instance = createSharedMcpConfirmationRouter({
+    send: () => { throw new Error("card api down"); }, audit: (_i, detail) => { audits.push(detail); }, countApprovedSince: () => 0,
+  });
+  instance.register("run-1", context());
+  await expect(instance.port.request(request())).resolves.toBe("expired");
+  expect(audits.map(row => row.outcome)).toEqual(["requested", "prompt_failed", "expired"]);
+  expect(audits[1]!.approvalId).toBe(audits[0]!.approvalId);
 });
 
 test("an unanswered request expires and is audited", async () => {

@@ -80,7 +80,7 @@ function foregroundInstallationId(scope: string): string | null {
   return /^([^:]+):foreground(?::|$)/u.exec(scope)?.[1] ?? null;
 }
 
-export const REGISTRY_SCHEMA_VERSION = 68;
+export const REGISTRY_SCHEMA_VERSION = 69;
 const SCHEMA_VERSION = REGISTRY_SCHEMA_VERSION;
 const ROUTINE_CONTROL_SCHEMA = `
 CREATE TABLE IF NOT EXISTS routine_run_grants(
@@ -785,6 +785,27 @@ CREATE INDEX IF NOT EXISTS idx_audit_entity_action
   ON audit(entity_type, entity_id, action, created_at);
 `;
 
+const MCP_AUDIT_DDL = `
+CREATE TABLE IF NOT EXISTS mcp_audit(
+  audit_id TEXT PRIMARY KEY,
+  at INTEGER NOT NULL,
+  correlation_id TEXT,
+  run_ref TEXT NOT NULL,
+  server_id TEXT NOT NULL,
+  tool TEXT NOT NULL,
+  tier TEXT NOT NULL,
+  level TEXT NOT NULL,
+  outcome TEXT NOT NULL,
+  installation_id TEXT,
+  sender_id TEXT,
+  principal_account_id TEXT,
+  requester_subject_id TEXT,
+  detail_json TEXT NOT NULL DEFAULT '{}'
+);
+CREATE INDEX IF NOT EXISTS idx_mcp_audit_correlation ON mcp_audit(correlation_id, at);
+CREATE INDEX IF NOT EXISTS idx_mcp_audit_installation ON mcp_audit(installation_id, at);
+`;
+
 const GROUP_SHARING_ACTION = "installation.group_sharing";
 const SHARED_MCP_WRITE_ACTION = "installation.shared_mcp.write";
 
@@ -797,7 +818,30 @@ export interface SharedMcpWriteDetail {
   argsSummary?: string | undefined;
   /** Risk level of the tool; rows from before levels existed have none (they were all write). */
   level?: "write" | "high" | undefined;
+  /** Confirmation id of the held call (never the confirmation code) and a short digest of the code issued or typed. */
+  approvalId?: string | undefined;
+  codeDigest?: string | undefined;
 }
+
+/** Who made a configuration change: the operator token, a signed-in account, the host itself, or a source account withdrawing its share. */
+export interface AuditActor { kind: "operator" | "account" | "system" | "source_withdrawn"; id?: string | undefined }
+
+/** One persisted MCP tool-call decision (`mcp_audit`): every outcome of every tier, written by the mount's audit sink. */
+export interface McpAuditInput {
+  correlationId?: string | undefined;
+  runRef: string;
+  serverId: string;
+  tool: string;
+  tier: string;
+  level: string;
+  outcome: string;
+  installationId?: string | undefined;
+  senderId?: string | undefined;
+  principalAccountId?: string | undefined;
+  requesterSubjectId?: string | undefined;
+  detail?: Record<string, unknown> | undefined;
+}
+export type McpAuditRecord = McpAuditInput & { auditId: string; at: number };
 export type SharedMcpWriteRecord = SharedMcpWriteDetail & { auditId: string; createdAt: number };
 
 const COUNTABLE_TABLES = new Set([
@@ -1913,6 +1957,7 @@ function safeErrorDetail(error: string): string {
 function addColumnIfMissing(
   db: Database,
   table:
+    | "audit"
     | "agents"
     | "agent_revisions"
     | "connections"
@@ -3174,6 +3219,13 @@ export class Registry {
           // true or false, becomes 'inherit' (follows the operator setting); web_access_enabled stays for downgrades.
           addColumnIfMissing(db, "installations", "web_access", "TEXT NOT NULL DEFAULT 'inherit'");
           current = 68;
+        }
+        if (current === 68) {
+          // Who changed a configuration (audit actor) and the persisted MCP tool-call audit (every outcome, every tier).
+          addColumnIfMissing(db, "audit", "actor_kind", "TEXT");
+          addColumnIfMissing(db, "audit", "actor_id", "TEXT");
+          db.exec(MCP_AUDIT_DDL);
+          current = 69;
         }
         if (current !== stored.version) {
           db.query("UPDATE schema_meta SET version=? WHERE singleton=1").run(current);
@@ -5317,6 +5369,7 @@ export class Registry {
     installationId: string,
     webAccess: InstallationWebAccess,
     expectedRevision: number,
+    actor?: AuditActor,
   ): ConversationInstallation {
     return this.db.transaction(() => {
       const current = this.getInstallation(installationId);
@@ -5338,7 +5391,7 @@ export class Registry {
         webAccess,
         previous: current.webAccess,
         revision: installation.revision,
-      });
+      }, actor);
       return installation;
     }).immediate();
   }
@@ -5347,6 +5400,7 @@ export class Registry {
     installationId: string,
     servers: readonly InstallationSharedMcpServer[],
     expectedRevision: number,
+    options: { actor?: AuditActor | undefined; acknowledged?: readonly string[] | undefined } = {},
   ): ConversationInstallation {
     return this.db.transaction(() => {
       const current = this.getInstallation(installationId);
@@ -5365,9 +5419,10 @@ export class Registry {
       }
       const installation = this.getInstallation(installationId)!;
       this.audit("installation.shared_mcp", "installation", installationId, {
-        servers: servers.map((server) => ({ serverId: server.serverId, tools: server.tools })),
+        servers: servers.map((server) => ({ serverId: server.serverId, tools: server.tools, fingerprint: server.fingerprint, confirmedAt: server.confirmedAt })),
+        acknowledged: [...(options.acknowledged ?? [])],
         revision: installation.revision,
-      });
+      }, options.actor);
       return installation;
     }).immediate();
   }
@@ -5377,6 +5432,7 @@ export class Registry {
     sharing: { mode: GroupShareMode; sourceAccountId: string | null; pluginIds: readonly string[] },
     expectedRevision: number,
     by: string,
+    options: { actor?: AuditActor | undefined; acknowledged?: readonly string[] | undefined } = {},
   ): ConversationInstallation {
     return this.db.transaction(() => {
       const current = this.getInstallation(installationId);
@@ -5403,8 +5459,10 @@ export class Registry {
         sourceAccountId,
         pluginIds,
         by,
+        acknowledged: [...(options.acknowledged ?? [])],
+        account_share: (options.acknowledged ?? []).includes("account_share"),
         revision: installation.revision,
-      });
+      }, options.actor);
       return installation;
     }).immediate();
   }
@@ -8174,10 +8232,11 @@ export class Registry {
     entityType: string,
     entityId: string,
     detail: Record<string, unknown>,
+    actor?: AuditActor,
   ): void {
     this.db
       .query(
-        "INSERT INTO audit(audit_id,action,entity_type,entity_id,detail_json,created_at) VALUES(?,?,?,?,?,?)",
+        "INSERT INTO audit(audit_id,action,entity_type,entity_id,detail_json,created_at,actor_kind,actor_id) VALUES(?,?,?,?,?,?,?,?)",
       )
       .run(
         crypto.randomUUID(),
@@ -8186,6 +8245,43 @@ export class Registry {
         entityId,
         JSON.stringify(detail),
         Date.now(),
+        actor?.kind ?? null,
+        actor?.id ?? null,
       );
+  }
+
+  /** Actor of the latest audit row of an entity/action (null when the row predates actors or none exists). */
+  latestAuditActor(entityType: string, entityId: string, action: string): AuditActor | null {
+    const row = this.db
+      .query("SELECT actor_kind,actor_id FROM audit WHERE entity_type=? AND entity_id=? AND action=? ORDER BY created_at DESC, rowid DESC LIMIT 1")
+      .get(entityType, entityId, action) as { actor_kind: string | null; actor_id: string | null } | null;
+    if (row === null || row.actor_kind === null) return null;
+    return { kind: row.actor_kind as AuditActor["kind"], ...(row.actor_id === null ? {} : { id: row.actor_id }) };
+  }
+
+  /** Persists one MCP tool-call decision. Never throws into the call path: the caller wraps it. */
+  recordMcpAudit(input: McpAuditInput): string {
+    const auditId = crypto.randomUUID();
+    this.db
+      .query("INSERT INTO mcp_audit(audit_id,at,correlation_id,run_ref,server_id,tool,tier,level,outcome,installation_id,sender_id,principal_account_id,requester_subject_id,detail_json) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
+      .run(auditId, Date.now(), input.correlationId ?? null, input.runRef, input.serverId, input.tool, input.tier, input.level, input.outcome,
+        input.installationId ?? null, input.senderId ?? null, input.principalAccountId ?? null, input.requesterSubjectId ?? null, JSON.stringify(input.detail ?? {}));
+    return auditId;
+  }
+
+  listMcpAudit(filter: { correlationId?: string; runRef?: string; installationId?: string; limit?: number } = {}): McpAuditRecord[] {
+    const where: string[] = []; const args: string[] = [];
+    if (filter.correlationId !== undefined) { where.push("correlation_id=?"); args.push(filter.correlationId); }
+    if (filter.runRef !== undefined) { where.push("run_ref=?"); args.push(filter.runRef); }
+    if (filter.installationId !== undefined) { where.push("installation_id=?"); args.push(filter.installationId); }
+    const limit = Math.max(1, Math.min(1000, Math.trunc(filter.limit ?? 200)));
+    const rows = this.db
+      .query(`SELECT * FROM mcp_audit ${where.length === 0 ? "" : `WHERE ${where.join(" AND ")}`} ORDER BY at ASC, rowid ASC LIMIT ${limit}`)
+      .all(...args) as Record<string, any>[];
+    return rows.map((r) => ({
+      auditId: r.audit_id, at: r.at, correlationId: r.correlation_id ?? undefined, runRef: r.run_ref, serverId: r.server_id, tool: r.tool, tier: r.tier,
+      level: r.level, outcome: r.outcome, installationId: r.installation_id ?? undefined, senderId: r.sender_id ?? undefined,
+      principalAccountId: r.principal_account_id ?? undefined, requesterSubjectId: r.requester_subject_id ?? undefined, detail: JSON.parse(r.detail_json),
+    }));
   }
 }

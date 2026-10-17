@@ -91,6 +91,7 @@ import { AnnouncementScheduler } from "./announcements/scheduler.ts";
 import { RobotDeliverySink } from "./notify/robot-sink.ts";
 import { effectiveCodingCardTemplateId, type ChannelConnection } from "./domain.ts";
 import { PersonalTraceStore } from "./trace/trace-store.ts";
+import { createMcpAuditSink } from "./mcp/audit-sink.ts";
 
 export async function createAppStreamSendPort(options: {
   adapter: Pick<ChannelRouter, "capabilities" | "startStream" | "updateStream" | "sendFinalized">;
@@ -769,15 +770,8 @@ export class AppHost {
       });
       sharedMcpHost = createMcpMountHost({
         paths, credentials, confirmation: sharedMcpConfirmations.port,
-        // Every line still goes to stdout; upstream results of group-shared writes are also kept in the registry audit.
-        audit: (line) => {
-          console.log(JSON.stringify(line));
-          if (line.tier !== "write" || line.installationId === undefined) return;
-          if (line.outcome !== "ok" && line.outcome !== "upstream_error" && line.outcome !== "budget_exceeded") return;
-          try {
-            registry.recordSharedMcpWrite(line.installationId, { outcome: line.outcome, level: line.level === "high" ? "high" : "write", senderId: line.senderId, serverId: line.serverId, tool: line.tool, inboxId: line.runRef });
-          } catch { /* auditing must never break a call */ }
-        },
+        // Every line still goes to stdout and is persisted in mcp_audit; upstream results of group-shared writes also stay in the registry audit.
+        audit: createMcpAuditSink(registry),
       });
       // Opened before the workbench adapter so its serve-kind account workers can lend it to the private-task IPC. An
       // account worker never opens it: it hands intake up to this process and sends deliveries it is handed.
@@ -997,9 +991,12 @@ export class AppHost {
         privateTaskWorker = attached;
         workbenchAdapter.setPrivateTaskDecider(input => attached.decide(input));
       }
+      let groupTraces: PersonalTraceStore | undefined;
+      try { groupTraces = new PersonalTraceStore(paths.root); } catch { /* group runs go untraced */ }
       dispatcher = new Dispatcher({
         localExecutionDisabled,
         paths,
+        ...(groupTraces === undefined ? {} : { trace: groupTraces }),
         webAccessDefault: () => platformWebAccessEnabled(paths),
         sharedSkills: {
           grants: grantStore === null ? null : new GrantResolver(grantStore, { accountEnabled: id => registry.accounts().getUser(id)?.enabled === true }),

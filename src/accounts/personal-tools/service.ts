@@ -1519,7 +1519,8 @@ export class PersonalToolsService implements PersonalHttpService {
       let status: string;
       try { status = result.waitingStatus !== null ? result.waitingStatus : await result.projectedStatus(); } catch { status = result.status; }
       this.#note(tracked, "run.settled", result.waitingStatus !== null ? `运行已挂起（${status}）` : `运行结束（${status}）`,
-        { status, reported_status: result.status, ...(result.waitingStatus === null ? {} : { waiting_status: result.waitingStatus }) },
+        { status, reported_status: result.status, ...(result.waitingStatus === null ? {} : { waiting_status: result.waitingStatus }),
+          ...(tracked.mcp?.budget?.() ? { mcp: tracked.mcp.budget() } : {}) },
         status === "completed" ? "info" : status.startsWith("waiting_") || status === "cancelled" ? "warn" : "error");
       if (status === "waiting_user" && !this.#revoked(tracked)) {
         // The only wait with a reply path here: the owner answers through replyTask. The task stays live.
@@ -1687,7 +1688,9 @@ export class PersonalToolsService implements PersonalHttpService {
             if (!this.#channelPublisher?.protectKnowledge) throw new Error("personal_mcp_unavailable");
             this.#channelPublisher.protectKnowledge(principalAccountId(tracked.authority), tracked.requestId);
           }
+          const requesterSubject = requesterDetail(tracked.authority.requester).subject_id ?? requesterAccountId(tracked.authority) ?? undefined;
           const lease = await host.prepare({ runRef: tracked.requestId, correlationId: tracked.correlationId,
+            principalAccountId: principalAccountId(tracked.authority), requesterSubjectId: requesterSubject,
             serverIds: [...new Set([...selectedMcp, ...(basicWeb ? [WEB_ACCESS_SERVER_NAME] : [])])],
             confirmation: this.#mcpConfirmation, ownerAccountId: principalAccountId(tracked.authority) });
           if (lease !== null) tracked.mcp = lease;

@@ -23,6 +23,7 @@ import {
 } from "../src/mcp/shared-mcp.ts";
 import { CredentialStore } from "../src/secrets/credential-store.ts";
 import { Registry, REGISTRY_SCHEMA_VERSION } from "../src/storage/registry.ts";
+import { PersonalTraceStore } from "../src/trace/trace-store.ts";
 import { WorkspaceManager } from "../src/workspaces/workspace-manager.ts";
 import { startMockMcpServer } from "./fixtures/mcp-server.ts";
 
@@ -443,4 +444,78 @@ test("entry status: rotating a bearer or secret header keeps it active; changing
   expect(status()).toBe("needs_reconfirm");
   // re-saving the share after such a change needs the group_share acknowledgement again
   await expect(f.admin.setInstallationSharedMcp(f.id, { servers: quotes, expectedRevision: set.revision })).rejects.toMatchObject({ code: "confirmation_required" });
+});
+
+const auditRow = (file: string, id: string, action: string) => {
+  const db = new Database(file, { readonly: true });
+  try {
+    const row = db.query("SELECT actor_kind,actor_id,detail_json FROM audit WHERE entity_id=? AND action=? ORDER BY created_at DESC, rowid DESC LIMIT 1").get(id, action) as { actor_kind: string | null; actor_id: string | null; detail_json: string } | null;
+    return row === null ? null : { actorKind: row.actor_kind, actorId: row.actor_id, detail: JSON.parse(row.detail_json) as Record<string, any> };
+  } finally { db.close(); }
+};
+
+test("O7 share changes carry an actor; shared_mcp detail has fingerprint, confirmedAt and the acknowledged keys", async () => {
+  const f = setup();
+  const set = await f.admin.setInstallationSharedMcp(f.id, { servers: quotes, expectedRevision: f.installation.revision, acknowledged: ["group_share"] });
+  const row = auditRow(f.paths.registryDb, f.id, "installation.shared_mcp")!;
+  expect(row).toMatchObject({ actorKind: "operator", actorId: null });
+  expect(row.detail).toMatchObject({ acknowledged: ["group_share"], revision: set.revision, servers: [{ serverId: "quotes", fingerprint: set.sharedMcp[0]!.fingerprint, confirmedAt: set.sharedMcp[0]!.confirmedAt }] });
+  // An explicit actor (an account's session) is recorded as given.
+  const next = await f.admin.setInstallationSharedMcp(f.id, { servers: [], expectedRevision: set.revision }, { kind: "account", id: "acct-1" });
+  expect(auditRow(f.paths.registryDb, f.id, "installation.shared_mcp")).toMatchObject({ actorKind: "account", actorId: "acct-1", detail: { acknowledged: [] } });
+  const web = f.admin.setInstallationWebAccess(f.id, "on", next.revision);
+  expect(auditRow(f.paths.registryDb, f.id, "installation.web_access")).toMatchObject({ actorKind: "operator", detail: { webAccess: "on", previous: "inherit" } });
+  f.admin.setInstallationWebAccess(f.id, "off", web.revision, { kind: "system" });
+  expect(auditRow(f.paths.registryDb, f.id, "installation.web_access")).toMatchObject({ actorKind: "system", actorId: null });
+});
+
+test("O7 group sharing audit records the actor and the account_share acknowledgement", async () => {
+  const f = setup();
+  const updated = await f.admin.setInstallationGroupSharing(f.id, { mode: "mcp", sourceAccountId: null, expectedRevision: f.installation.revision, acknowledged: ["account_share"] });
+  expect(auditRow(f.paths.registryDb, f.id, "installation.group_sharing")).toMatchObject({ actorKind: "operator", detail: { mode: "mcp", by: "operator", acknowledged: ["account_share"], account_share: true } });
+  await f.admin.setInstallationGroupSharing(f.id, { mode: "none", expectedRevision: updated.revision });
+  expect(auditRow(f.paths.registryDb, f.id, "installation.group_sharing")).toMatchObject({ actorKind: "operator", detail: { mode: "none", acknowledged: [], account_share: false } });
+  expect(f.registry.latestAuditActor("installation", f.id, "installation.group_sharing")).toEqual({ kind: "operator" });
+});
+
+test("O7 a v68 registry migrates to 69: audit gains nullable actor columns (old rows null) and mcp_audit exists", () => {
+  const f = setup();
+  f.registry.setInstallationWebAccess(f.id, "on", f.installation.revision);
+  const file = f.paths.registryDb;
+  f.registry.close();
+  const db = new Database(file);
+  db.exec("ALTER TABLE audit DROP COLUMN actor_kind; ALTER TABLE audit DROP COLUMN actor_id; DROP TABLE mcp_audit; UPDATE schema_meta SET version=68");
+  db.close();
+  const upgraded = Registry.open(file);
+  cleanups.push(() => upgraded.close());
+  expect(upgraded.schemaVersion()).toBe(REGISTRY_SCHEMA_VERSION);
+  expect(upgraded.latestAuditActor("installation", f.id, "installation.web_access")).toBeNull();
+  expect(upgraded.listMcpAudit()).toEqual([]);
+  upgraded.recordMcpAudit({ runRef: "r", serverId: "s", tool: "t", tier: "read", level: "read", outcome: "ok" });
+  expect(upgraded.listMcpAudit()).toHaveLength(1);
+});
+
+test("O2 trace endpoints: list and read an installation run trace, with the run's MCP audit rows", async () => {
+  const f = setup();
+  f.registry.recordMcpAudit({ correlationId: "corr-1", runRef: "corr-1", serverId: "quotes", tool: "get_quote", tier: "read", level: "read", outcome: "ok", installationId: f.id, senderId: "s1", principalAccountId: "acct", requesterSubjectId: "s1" });
+  f.registry.close();
+  const traces = new PersonalTraceStore(f.root);
+  traces.appendTo({ ownerKind: "installation", ownerId: f.id, fileId: "corr-1" }, [
+    { at: 1, origin: "host", kind: "authority.resolved", level: "info", title: "x", detail: { principal: { kind: "host", account_id: "p" } } },
+    { at: 2, origin: "host", kind: "run.settled", level: "info", title: "y", detail: { outcome: "completed" } },
+  ], { correlationId: "corr-1" });
+  const consoleServer = await startAdminConsole({ paths: f.paths, hostname: "127.0.0.1", port: 0, token: "test-console-token" });
+  cleanups.push(consoleServer.stop);
+  const headers = { authorization: "Bearer test-console-token", origin: consoleServer.origin };
+  const list = await fetch(`${consoleServer.origin}/api/admin/v1/installations/${f.id}/traces`, { headers });
+  expect(list.status).toBe(200);
+  expect((await list.json() as { traces: Array<{ correlationId: string }> }).traces.map((t) => t.correlationId)).toEqual(["corr-1"]);
+  const read = await fetch(`${consoleServer.origin}/api/admin/v1/installations/${f.id}/traces/corr-1`, { headers });
+  expect(read.status).toBe(200);
+  const body = await read.json() as { steps: Array<{ kind: string }>; total: number; mcpAudit: Array<{ tool: string; principalAccountId: string }> };
+  expect(body.steps.map((s) => s.kind)).toEqual(["authority.resolved", "run.settled"]);
+  expect(body.mcpAudit).toMatchObject([{ tool: "get_quote", principalAccountId: "acct" }]);
+  expect((await fetch(`${consoleServer.origin}/api/admin/v1/installations/${f.id}/traces/..%2Fx`, { headers })).status).toBe(404);
+  expect((await fetch(`${consoleServer.origin}/api/admin/v1/installations/nope/traces/corr-1`, { headers })).status).toBe(404);
+  expect((await fetch(`${consoleServer.origin}/api/admin/v1/installations/${f.id}/traces`)).status).toBe(401);
 });

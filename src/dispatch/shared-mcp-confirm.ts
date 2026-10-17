@@ -4,6 +4,7 @@
  * same sender's reply 「@机器人 确认 CODE」/「@机器人 取消 CODE」 in the same conversation can settle it. Nothing here approves on its own;
  * expiry, abort and an unknown run all end as "not executed".
  */
+import { createHash } from "node:crypto";
 import { McpApprovals, parseMcpConfirmationReply } from "../accounts/personal-tools/mcp-approvals.ts";
 import type { McpConfirmationPort } from "../mcp/mount-server.ts";
 
@@ -25,7 +26,12 @@ export interface SharedMcpRunContext {
   inboundTransportEventId?: string | undefined;
 }
 
-export type SharedMcpAuditOutcome = "requested" | "approved" | "rejected" | "expired" | "hourly_limit";
+export type SharedMcpAuditOutcome = "requested" | "approved" | "rejected" | "expired" | "hourly_limit" | "unknown_code" | "prompt_failed";
+
+/** Short digest of a confirmation code: enough to tell two codes apart in the audit, never the code itself. */
+export function confirmationCodeDigest(code: string): string {
+  return createHash("sha256").update(code.toUpperCase()).digest("hex").slice(0, 12);
+}
 
 export interface SharedMcpConfirmationAudit {
   outcome: SharedMcpAuditOutcome;
@@ -35,6 +41,10 @@ export interface SharedMcpConfirmationAudit {
   inboxId: string;
   argsSummary: string;
   level: "write" | "high";
+  /** Confirmation id of the held call; absent for rows written before a confirmation exists. */
+  approvalId?: string | undefined;
+  /** Digest of the issued (or, for `unknown_code`, the typed) code. */
+  codeDigest?: string | undefined;
 }
 
 export interface SharedMcpPrompt {
@@ -87,9 +97,10 @@ export function createSharedMcpConfirmationRouter(options: {
   const runs = new Map<string, SharedMcpRunContext>();
   /** approvalId -> run, only while pending: what makes `unknown_code` possible for a sender. */
   const pending = new Map<string, string>();
-  const audit = (context: SharedMcpRunContext, runRef: string, outcome: SharedMcpAuditOutcome, serverId: string, tool: string, argsSummary: string, level: "write" | "high"): void => {
+  const audit = (context: SharedMcpRunContext, runRef: string, outcome: SharedMcpAuditOutcome, serverId: string, tool: string, argsSummary: string, level: "write" | "high",
+    extra: { approvalId?: string; codeDigest?: string } = {}): void => {
     try {
-      options.audit(context.installationId, { outcome, senderId: context.senderId, serverId, tool, inboxId: runRef, argsSummary, level });
+      options.audit(context.installationId, { outcome, senderId: context.senderId, serverId, tool, inboxId: runRef, argsSummary, level, ...extra });
     } catch {
       // auditing must never break a call
     }
@@ -114,7 +125,8 @@ export function createSharedMcpConfirmationRouter(options: {
       pending.set(view.approvalId, input.runRef);
       const onAbort = (): void => approvals.abandon(view.approvalId);
       input.signal.addEventListener("abort", onAbort, { once: true });
-      audit(context, input.runRef, "requested", view.serverId, view.tool, view.argsSummary, level);
+      const ids = { approvalId: view.approvalId, codeDigest: confirmationCodeDigest(view.code) };
+      audit(context, input.runRef, "requested", view.serverId, view.tool, view.argsSummary, level, ids);
       try {
         const minutes = Math.max(1, Math.ceil(ttlMs / 60_000));
         const kind = level === "high" ? `高风险操作（${reasonLabel(input.reason)}）` : "写操作";
@@ -122,13 +134,15 @@ export function createSharedMcpConfirmationRouter(options: {
           + `回复「@机器人 确认 ${view.code}」执行，或「@机器人 取消 ${view.code}」拒绝，${minutes} 分钟内有效。`;
         await options.send({ runRef: input.runRef, approvalId: view.approvalId, context, text });
       } catch {
+        // The group never saw the prompt: nobody can answer it, so it is abandoned and recorded as such.
+        audit(context, input.runRef, "prompt_failed", view.serverId, view.tool, view.argsSummary, level, ids);
         approvals.abandon(view.approvalId);
       }
       if (input.signal.aborted) approvals.abandon(view.approvalId);
       const outcome = await settled;
       input.signal.removeEventListener("abort", onAbort);
       pending.delete(view.approvalId);
-      audit(context, input.runRef, outcome, view.serverId, view.tool, view.argsSummary, level);
+      audit(context, input.runRef, outcome, view.serverId, view.tool, view.argsSummary, level, ids);
       return outcome;
     },
   };
@@ -151,6 +165,8 @@ export function createSharedMcpConfirmationRouter(options: {
         const decided = approvals.decideByCode(senderId, runRef, reply.code, reply.decision);
         if (decided !== null) return decided.state === "approved" ? "approved" : "rejected";
       }
+      const first = mine[0]?.[1];
+      if (first !== undefined) audit(first, mine[0]![0], "unknown_code", "", "", "", "write", { codeDigest: confirmationCodeDigest(reply.code) });
       return "unknown_code";
     },
   };

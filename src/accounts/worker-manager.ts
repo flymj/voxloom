@@ -19,6 +19,7 @@ import { handleDingTalkBindingObservation } from "./dingtalk-binding-channel.ts"
 import { createRootStreamPort, PrivateTaskParentLink, type PrivateTaskStreamSendPort } from "./private-task-channel.ts";
 import { parentLinkRunEventsSinkBound } from "../app.ts";
 import type { ChannelTaskLedger } from "./personal-tools/channel-ledger.ts";
+import { log } from "../observability/logger.ts";
 import { WEB_ACCESS_DEFAULT_ENV, platformWebAccessSnapshot } from "../web/platform-web-access.ts";
 import { platformSharedSkillRoots, platformSkillSourceHosts, sharedSkillConfigSnapshot, sharedSkillRootsSnapshot } from "./shared-skill-roots.ts";
 import {
@@ -46,6 +47,7 @@ export interface AccountWorkerProcess {
   readonly pid: number;
   readonly exited: Promise<number>;
   readonly stderr: ReadableStream<Uint8Array> | null;
+  readonly stdout?: ReadableStream<Uint8Array> | null;
   kill(signal: "SIGTERM" | "SIGKILL"): void;
   disconnect(): void;
   send?(message: unknown): void;
@@ -56,7 +58,7 @@ export interface AccountWorkerSpawnOptions {
   cwd: string;
   env: Record<string, string>;
   stdin: "ignore";
-  stdout: "ignore";
+  stdout: "pipe";
   stderr: "pipe";
   detached: boolean;
   ipc(message: unknown): void;
@@ -100,6 +102,7 @@ function spawnWorker(options: AccountWorkerSpawnOptions): AccountWorkerProcess {
     pid: child.pid,
     exited: child.exited,
     stderr: child.stderr,
+    stdout: child.stdout,
     disconnect: () => child.disconnect(),
     send: (message) => child.send(message),
     kill(signal) {
@@ -113,13 +116,45 @@ function spawnWorker(options: AccountWorkerSpawnOptions): AccountWorkerProcess {
   };
 }
 
-function drainSensitive(stream: ReadableStream<Uint8Array> | null): () => void {
-  if (stream === null) return () => {};
+const WORKER_LINE_MAX = 4_000;
+const LEVELS = new Set(["debug", "info", "warn", "error"]);
+
+/**
+ * Reads a worker pipe line by line and re-emits each line through the root logger (`component: "worker"`, `account_id`).
+ * The logger redacts known secrets and token shapes; a line that is already a logger JSON record keeps its level.
+ */
+function pipeToLogger(stream: ReadableStream<Uint8Array> | null | undefined, accountId: string, name: "stdout" | "stderr"): () => void {
+  if (stream === null || stream === undefined) return () => {};
   const reader = stream.getReader();
-  // Discard incrementally; worker diagnostics can contain credentials and are never logged.
+  const decoder = new TextDecoder();
+  const emit = (line: string): void => {
+    const text = line.trim();
+    if (text === "") return;
+    let level: "info" | "warn" | "error" | "debug" = name === "stderr" ? "warn" : "info";
+    let correlation: string | undefined;
+    if (text.startsWith("{")) {
+      try {
+        const parsed = JSON.parse(text) as { level?: unknown; correlation_id?: unknown };
+        if (typeof parsed.level === "string" && LEVELS.has(parsed.level)) level = parsed.level as typeof level;
+        if (typeof parsed.correlation_id === "string") correlation = parsed.correlation_id;
+      } catch { /* plain text line */ }
+    }
+    log(level, "worker", text.slice(0, WORKER_LINE_MAX), { account_id: accountId, stream: name, ...(correlation === undefined ? {} : { correlation_id: correlation }) });
+  };
   void (async () => {
-    try { while (!(await reader.read()).done) {} } catch {}
-    finally { reader.releaseLock(); }
+    let pending = "";
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        pending += decoder.decode(value, { stream: true });
+        let index: number;
+        while ((index = pending.indexOf("\n")) >= 0) { emit(pending.slice(0, index)); pending = pending.slice(index + 1); }
+        if (pending.length > WORKER_LINE_MAX * 2) { emit(pending); pending = ""; }
+      }
+      emit(pending);
+    } catch { /* the pipe closed with the worker */ }
+    finally { try { reader.releaseLock(); } catch { /* already released */ } }
   })();
   return () => { void reader.cancel().catch(() => {}); };
 }
@@ -425,12 +460,14 @@ export class AccountWorkerManager implements AccountWorkerPool {
       }
       worker.child = this.#spawn({
         cmd: accountWorkerCommand(layout, this.#kind, { sharedSkillRoots }), cwd: layout.root, env: environment,
-        stdin: "ignore", stdout: "ignore", stderr: "pipe", detached: process.platform !== "win32",
+        stdin: "ignore", stdout: "pipe", stderr: "pipe", detached: process.platform !== "win32",
         // Bun can invoke callbacks before returning the child handle; cleanup must await that handle.
         ipc: (message) => queueMicrotask(() => relay.message?.(message)),
         onDisconnect: () => queueMicrotask(() => relay.disconnect?.()),
       });
-      worker.drain = drainSensitive(worker.child.stderr);
+      const stopErr = pipeToLogger(worker.child.stderr, worker.userId, "stderr");
+      const stopOut = pipeToLogger(worker.child.stdout, worker.userId, "stdout");
+      worker.drain = () => { stopErr(); stopOut(); };
       void worker.child.exited.then(() => relay.exit?.(), () => relay.exit?.());
     } catch (error) {
       if (error instanceof Error && error.message === "Invalid account integration settings") {

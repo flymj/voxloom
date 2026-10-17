@@ -4,7 +4,9 @@ import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ChannelTaskLedger, PLATFORM_OWNER_ACCOUNT_ID } from "../src/accounts/personal-tools/channel-ledger.ts";
-import { renderChannelUsers, renderPersonalIntake, runChannelUsers, runPersonalIntake } from "../src/accounts/personal-tools/channel-cli.ts";
+import { Database } from "bun:sqlite";
+import { PersonalTraceStore } from "../src/trace/trace-store.ts";
+import { renderChannelInspect, renderChannelUsers, renderPersonalIntake, runChannelInspect, runChannelUsers, runPersonalIntake } from "../src/accounts/personal-tools/channel-cli.ts";
 import { resolvePaths } from "../src/config/paths.ts";
 
 const roots: string[] = [];
@@ -121,5 +123,68 @@ describe("personal channel-users", () => {
     expect(() => runChannelUsers({ paths, action: "add", user: "not-a-uuid" })).toThrow("UUID");
     expect(() => runChannelUsers({ paths, action: "add" })).toThrow("--user");
     expect(runChannelUsers({ paths, action: "list" }).users).toEqual([]);
+  });
+});
+
+describe("channel inspect", () => {
+  const TASK = randomUUID(), USER = randomUUID();
+  function seeded(root: string) {
+    const ledger = ChannelTaskLedger.open(root);
+    const { intakeId } = ledger.submitIntake({
+      provider: "dingtalk", hostAccountId: PLATFORM_OWNER_ACCOUNT_ID, connectionId: "conn-1", installationId: "inst-1",
+      conversationId: "cid-secret-conversation", conversationKind: "group", messageId: "msg-ding-1", inboxId: "inbox-1", correlationId: "corr-1",
+      sender: { clientId: "client-secret", corpId: "corp-secret", subjectKind: "staff", subjectId: "staff-secret", displayName: "Ada" },
+      agentOwnerId: randomUUID(), agentId: "assistant", agentRevision: 1, text: "TOP-SECRET-BODY",
+    });
+    ledger.claimIntake("o", { limit: 5, staleAfterMs: 1000 });
+    ledger.settleIntake("o", intakeId, { outcome: "task", userId: USER, requestId: TASK, reason: "ok_started" });
+    const { deliveryId } = ledger.enqueueDelivery({ intakeId, requestId: TASK, dedupeKey: "result", kind: "result", audience: "initiator", text: "SECRET-RESULT-TEXT" });
+    const [claimed] = ledger.claimDeliveries("pump", { hostAccountId: PLATFORM_OWNER_ACCOUNT_ID, limit: 1 });
+    ledger.recordDeliveryAttempt(claimed!.deliveryId, { attempt: 1, httpStatus: 400, dingtalkCode: "chatbotId.notAllow.sendOTO", errorCode: "dingtalk_oto_not_allowed", detail: "permanent:ChannelSendError" });
+    ledger.settleDelivery("pump", deliveryId, { status: "failed", errorCode: "dingtalk_oto_not_allowed" });
+    ledger.close();
+    const traces = new PersonalTraceStore(root);
+    traces.append(USER, TASK, [{ at: Date.now(), origin: "host", kind: "task.admitted", level: "info", title: "任务已受理" }], { correlationId: "corr-1" });
+    traces.appendTo({ ownerKind: "installation", ownerId: "inst-1", fileId: "corr-1" }, [{ at: Date.now(), origin: "host", kind: "channel.delivery_failed", level: "error", title: "回复钉钉失败", detail: { delivery_id: deliveryId } }], { correlationId: "corr-1" });
+    const registryDb = join(root, "registry.sqlite");
+    const db = new Database(registryDb);
+    db.exec("CREATE TABLE inbox(inbox_id TEXT PRIMARY KEY, provider TEXT, connection_id TEXT, transport_event_id TEXT, conversation_id TEXT, event_json TEXT, status TEXT, attempt_count INTEGER, lease_owner TEXT, lease_until INTEGER, available_at INTEGER, last_error TEXT, created_at INTEGER, updated_at INTEGER)");
+    db.query("INSERT INTO inbox VALUES ('inbox-1','dingtalk','conn-1','msg-ding-1','cid','{\"text\":\"TOP-SECRET-BODY\"}','done',1,NULL,NULL,0,'',?,?)").run(Date.now() - 5_000, Date.now() - 4_000);
+    db.close();
+    return { intakeId, deliveryId, registryDb };
+  }
+
+  test("resolves a message id, intake id, correlation id, inbox id and delivery id to the same timeline", () => {
+    const root = tmp();
+    const { intakeId, deliveryId, registryDb } = seeded(root);
+    for (const reference of ["msg-ding-1", intakeId, "corr-1", "inbox-1", deliveryId]) {
+      const report = runChannelInspect({ root, registryDb, reference });
+      expect(report.ledger).toBe("ok");
+      expect(report.correlationIds).toEqual(["corr-1"]);
+      const sources = report.events.map(e => e.source);
+      for (const source of ["inbox", "intake", "task", "trace", "outbox", "attempt"]) expect(sources).toContain(source);
+      expect(report.events.map(e => e.at)).toEqual([...report.events.map(e => e.at)].sort((a, b) => a - b));
+      const text = renderChannelInspect(report);
+      expect(text).toContain("dingtalk_code=chatbotId.notAllow.sendOTO");
+      expect(text).toContain("http=400");
+      expect(text).toContain(`request_id=${TASK}`);
+      expect(text).toContain("task.admitted");
+      expect(text).toContain("channel.delivery_failed");
+      expect(text).toContain("trace.append_failed");
+      for (const secret of ["TOP-SECRET-BODY", "SECRET-RESULT-TEXT", "staff-secret", "corp-secret", "client-secret", "cid-secret-conversation"]) expect(JSON.stringify(report) + text).not.toContain(secret);
+    }
+  });
+
+  test("--json and the CLI route print the structured report; an unknown id says nothing was found; no ledger creates nothing", async () => {
+    const root = tmp();
+    const { registryDb } = seeded(root);
+    const { runCli } = await import("../src/cli.ts");
+    const result = await runCli(["--data-dir", root, "--json", "channel", "inspect", "corr-1"]);
+    expect(result.code).toBe(0);
+    expect(JSON.parse(result.stdout)).toMatchObject({ reference: "corr-1", correlationIds: ["corr-1"], ledger: "ok" });
+    expect(runChannelInspect({ root, registryDb, reference: "nope" }).notes).toContain("nothing found for this id");
+    const missing = join(tmp(), "missing");
+    expect(runChannelInspect({ root: missing, reference: "x" }).ledger).toBe("absent");
+    expect(existsSync(missing)).toBe(false);
   });
 });

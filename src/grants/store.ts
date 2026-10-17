@@ -184,7 +184,7 @@ export class GrantStore {
           audience.kind, audience.hostAccountId, audience.ref, audience.bindingEpoch, JSON.stringify(policy), JSON.stringify(bindings),
           actor.kind, actor.kind === "account" ? actor.accountId : null, at, at);
       this.writeItems(id, items);
-      this.audit_(id, "created", actor, 1, { items: items.length }, at);
+      this.audit_(id, "created", actor, 1, { items: items.length, acknowledged: [...(options.acknowledged ?? [])] }, at);
       return this.must(id);
     }).immediate();
   }
@@ -220,7 +220,7 @@ export class GrantStore {
       this.db.query(`UPDATE grants SET revision=?, policy_json=?, bindings_json=?, updated_at=? WHERE grant_id=?`)
         .run(revision, JSON.stringify(policy), JSON.stringify(bindings), at, grantId);
       if (patch.items !== undefined) { this.db.query(`DELETE FROM grant_items WHERE grant_id=?`).run(grantId); this.writeItems(grantId, items); }
-      this.audit_(grantId, "updated", actor, revision, { items: items.length, expanded: changes.length > 0, changes, ...(policy.maxLevel === undefined ? {} : { maxLevel: policy.maxLevel }) }, at);
+      this.audit_(grantId, "updated", actor, revision, { items: items.length, expanded: changes.length > 0, changes, acknowledged: [...(options.acknowledged ?? [])], ...(policy.maxLevel === undefined ? {} : { maxLevel: policy.maxLevel }) }, at);
       return this.must(grantId);
     }).immediate();
   }

@@ -81,6 +81,10 @@ export function currentSharedEntries(
 export interface SharedMcpRun {
   grant: McpRunGrant;
   instruction: string;
+  /** Call counters so far (write / high-risk / total upstream-bound calls); read before `close`. */
+  budget(): { write_calls: number; high_calls: number; total_calls: number } | null;
+  /** Server ids mounted for the run. */
+  serverIds: string[];
   close(): Promise<void>;
 }
 
@@ -137,6 +141,8 @@ export async function prepareSharedMcpRun(input: {
       ownerAccountId: owner,
       runRef: input.inboxId,
       correlationId: input.inboxId,
+      principalAccountId: owner,
+      requesterSubjectId: senderId,
       serverIds: entries.map((entry) => entry.serverId),
       restrict: {
         tools: captured,
@@ -153,7 +159,7 @@ export async function prepareSharedMcpRun(input: {
       console.warn("shared_mcp_unavailable", installation.installationId);
       return null;
     }
-    return { grant: lease.grant, instruction: sharedMcpInstruction(lease.grant), close: async () => { release(); await lease.close(); } };
+    return { grant: lease.grant, instruction: sharedMcpInstruction(lease.grant), budget: () => lease.budget?.() ?? null, serverIds: entries.map((entry) => entry.serverId), close: async () => { release(); await lease.close(); } };
   } catch {
     release();
     console.warn("shared_mcp_unavailable", installation.installationId);

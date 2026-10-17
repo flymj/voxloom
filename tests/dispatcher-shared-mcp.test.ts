@@ -15,6 +15,7 @@ import type { McpGrantRestriction } from "../src/mcp/mount-server.ts";
 import { sharedMcpFingerprint } from "../src/mcp/shared-mcp.ts";
 import { createSharedMcpConfirmationRouter } from "../src/dispatch/shared-mcp-confirm.ts";
 import { sharedToolsSummary, validSharedEntries } from "../src/dispatch/shared-mcp-run.ts";
+import { PersonalTraceStore } from "../src/trace/trace-store.ts";
 import { makeDispatchFixture } from "./helpers/dispatch-fixture.ts";
 
 const roots: string[] = [];
@@ -61,14 +62,16 @@ function setup(options: { kind?: "group" | "direct"; shared?: boolean; mentioned
   } as unknown as McpMountHost;
   const intents: SubmitIntakeInput[] = [];
   const confirmations = createSharedMcpConfirmationRouter({ send: prompt => dispatcher.sendSharedMcpPrompt(prompt), audit: () => {}, countApprovedSince: () => 0 });
+  const traces = new PersonalTraceStore(root);
   const dispatcher: Dispatcher = new Dispatcher({
-    ...f.dependencies, paths, sharedMcp: { host, ownerAccountId: PLATFORM_OWNER_ACCOUNT_ID, confirmations, ...(options.localAccountId === undefined ? {} : { localAccountId: options.localAccountId }), hostLabelFor: id => (id === SOURCE ? "小王" : null) },
+    ...f.dependencies, paths, trace: traces, sharedMcp: { host, ownerAccountId: PLATFORM_OWNER_ACCOUNT_ID, confirmations, ...(options.localAccountId === undefined ? {} : { localAccountId: options.localAccountId }), hostLabelFor: id => (id === SOURCE ? "小王" : null) },
     privateTaskIntake: { hostAccountId: PLATFORM_OWNER_ACCOUNT_ID, port: {
       inspectSender: () => ({ bound: options.bound === true, services: [] }) as never,
-      async submit(input) { intents.push(input); return { created: true }; },
+      async submit(input) { intents.push(input); return { created: true, intakeId: "intake-1" }; },
     } },
   });
-  return { f, paths, installation, event, prepares, closes: () => closes, dispatcher, intents };
+  const traceOf = (inboxId: string) => traces.readFrom({ ownerKind: "installation", ownerId: installation.installationId, fileId: inboxId }).steps;
+  return { f, paths, installation, event, prepares, closes: () => closes, dispatcher, intents, traceOf, traces };
 }
 
 test.each([false, true])("a public-read group request mounts the shared grant read-only with configured web access (bound sender=%s)", async bound => {
@@ -334,4 +337,53 @@ test("the guard survives a credential rotation by the source but revokes on an a
     writeSettings(sourcePaths, { mcpServers: [sourceConfig] });
     expect(guard("crm", "lookup")).toBe(true);
   }
+});
+
+test("a group run leaves an installation trace: one authority.resolved, the effective web access, mcp.attached, settled and delivery", async () => {
+  const logs: string[] = [];
+  const original = console.log;
+  console.log = (...args: unknown[]) => { logs.push(args.map(String).join(" ")); };
+  const h = setup({ web: true, source: SOURCE });
+  try {
+    h.f.registry.acceptEvent(h.event);
+    await h.dispatcher.tick();
+  } finally { console.log = original; }
+  const inboxId = h.f.runtime.calls[0]!.correlationId!;
+  const steps = h.traceOf(inboxId);
+  const kinds = steps.map(step => step.kind);
+  expect(kinds.filter(kind => kind === "authority.resolved")).toHaveLength(1);
+  expect(kinds).toEqual(expect.arrayContaining(["channel.ingress", "intent.classified", "run.prepared", "mcp.attached", "run.settled", "channel.delivered"]));
+  const by = (kind: string) => steps.find(step => step.kind === kind)!.detail as Record<string, any>;
+  expect(by("channel.ingress")).toMatchObject({ provider: "dingtalk", conversation_kind: "group", subject_id: h.event.senderId, inbox_id: inboxId });
+  expect(by("authority.resolved")).toMatchObject({ principal: { kind: "account", account_id: SOURCE }, requester: { kind: "channel_member", subject_id: h.event.senderId } });
+  expect(by("intent.classified")).toMatchObject({ intent: "public_read", shared_tools: 1, shared_skills: 0 });
+  expect(by("run.prepared")).toMatchObject({ web_access: { effective: true, source: "installation" }, mcp_servers: ["crm"], knowloom_kbs: 0 });
+  expect(by("mcp.attached")).toMatchObject({ count: 1 });
+  expect(by("run.settled")).toMatchObject({ outcome: "completed" });
+  expect(steps.filter(step => step.kind === "channel.delivered").map(step => (step.detail as any).kind)).toContain("final");
+  // The R8 stdout stopgap is replaced by the trace step.
+  expect(logs.join("\n")).not.toContain("web_access.resolved");
+});
+
+test("a run that throws leaves run.error with the code", async () => {
+  const h = setup();
+  h.f.runtime.beforeRun = () => { throw new Error("runtime crashed"); };
+  h.f.registry.acceptEvent(h.event);
+  await h.dispatcher.tick();
+  const files = h.traces.listOwners("installation", h.installation.installationId);
+  expect(files).toHaveLength(1);
+  const steps = h.traceOf(files[0]!.fileId);
+  expect(steps.find(step => step.kind === "run.error")).toMatchObject({ level: "error", detail: { code: "unexpected_error", message: expect.stringContaining("runtime crashed") } });
+});
+
+test("a message handed to the private-task path writes run.handoff with the intake id", async () => {
+  const h = setup({ intent: "personal_operation", bound: true });
+  h.f.registry.acceptEvent(h.event);
+  await h.dispatcher.tick();
+  expect(h.intents).toHaveLength(1);
+  const inboxId = h.intents[0]!.inboxId!;
+  const steps = h.traceOf(inboxId);
+  expect(steps.map(step => step.kind)).toEqual(expect.arrayContaining(["channel.ingress", "intent.classified", "run.handoff"]));
+  expect(steps.find(step => step.kind === "run.handoff")!.detail).toMatchObject({ to: "private_task", intake_id: "intake-1", correlation_id: inboxId, outcome: "submitted" });
+  expect(steps.some(step => step.kind === "authority.resolved")).toBe(false);
 });

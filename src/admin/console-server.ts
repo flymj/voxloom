@@ -1,3 +1,5 @@
+import { PersonalTraceStore } from "../trace/trace-store.ts";
+import { createMcpAuditSink } from "../mcp/audit-sink.ts";
 import { readPlatformModelReferences, readPlatformModelSyncStatus, syncPlatformModels } from "../config/platform-model-sync.ts";
 import { timingSafeEqual } from "node:crypto";
 import {
@@ -776,7 +778,7 @@ export async function startAdminConsole(options: {
   const stopDedicatedLinks = () => { for (const link of dedicatedLinks.values()) link.stop(); dedicatedLinks.clear(); };
   let stopServer: (() => Promise<void>) | null = null;
   // Loopback proxy that mounts the Agents' configured MCP servers into personal runs; starts on first use.
-  const mcpMount: McpMountHost = createMcpMountHost({ paths: options.paths, credentials, webAccess: true });
+  const mcpMount: McpMountHost = createMcpMountHost({ paths: options.paths, credentials, webAccess: true, audit: createMcpAuditSink(registry) });
   /** Prices MCP tool refs (`<server>__<tool>`) found in a skill from the MCP settings of the scope the skill is installed in. */
   const mcpRefLevelIn = (paths: VoxLoomPaths) => (ref: string): "read" | "write" | "high" | null => {
     try { return mcpToolRefLevel(readSettings(paths).mcpServers, ref); } catch { return null; }
@@ -2592,6 +2594,31 @@ async function routeRequest(
       body.webAccess ?? (body.enabled ? "on" : "off"),
       body.expectedRevision,
     ));
+  }
+  const installationTraceList = path.match(/^\/api\/admin\/v1\/installations\/([^/]+)\/traces$/u);
+  if (installationTraceList !== null && request.method === "GET") {
+    const installationId = decodeURIComponent(installationTraceList[1]!);
+    admin.installation(installationId);
+    const limit = Math.min(200, Math.max(1, Number(url.searchParams.get("limit")) || 50));
+    try {
+      const files = new PersonalTraceStore(dataRoot, { readonly: true }).listOwners("installation", installationId).slice(0, limit);
+      return jsonResponse(200, { traces: files.map((file) => ({ correlationId: file.fileId, bytes: file.bytes, updatedAt: file.updatedAt })) });
+    } catch { return jsonResponse(404, { code: "not_found", message: "Not found." }); }
+  }
+  const installationTrace = path.match(/^\/api\/admin\/v1\/installations\/([^/]+)\/traces\/([^/]+)$/u);
+  if (installationTrace !== null && request.method === "GET") {
+    const installationId = decodeURIComponent(installationTrace[1]!);
+    const correlationId = decodeURIComponent(installationTrace[2]!);
+    admin.installation(installationId);
+    const after = Number(url.searchParams.get("after")) || 0;
+    const limit = Number(url.searchParams.get("limit")) || 200;
+    try {
+      const page = new PersonalTraceStore(dataRoot, { readonly: true }).readFrom({ ownerKind: "installation", ownerId: installationId, fileId: correlationId }, { after, limit });
+      return jsonResponse(200, { installationId, correlationId, ...page, mcpAudit: admin.installationMcpAudit(installationId, correlationId) });
+    } catch (error) {
+      if (error instanceof Error && error.message === "trace_id_invalid") return jsonResponse(404, { code: "not_found", message: "Not found." });
+      throw error;
+    }
   }
   const installationSharedMcpAudit = path.match(
     /^\/api\/admin\/v1\/installations\/([^/]+)\/shared-mcp\/audit$/u,

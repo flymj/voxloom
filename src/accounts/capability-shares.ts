@@ -102,7 +102,7 @@ export class CapabilityShares {
       const current = registry.getInstallation(installationId);
       if (current === null || current.shareSourceAccountId !== accountId || current.groupShareMode === "none") return false;
       try {
-        registry.setInstallationGroupSharing(installationId, { mode: "none", sourceAccountId: null, pluginIds: [] }, current.revision, "source_withdrawn");
+        registry.setInstallationGroupSharing(installationId, { mode: "none", sourceAccountId: null, pluginIds: [] }, current.revision, "source_withdrawn", { actor: { kind: "source_withdrawn", id: accountId } });
         return true;
       } catch (error) {
         if (!(error instanceof RevisionConflictError) || attempt === 1) throw error;
