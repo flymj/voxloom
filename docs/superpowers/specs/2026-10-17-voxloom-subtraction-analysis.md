@@ -320,7 +320,9 @@ RunAuthority 变化：`delegation` 只剩「只读挂载来源」一种；G0 不
 | **R9 导航与设置瘦身** | §4.4 导航；settings/Agent 字段按 §4.3 藏到 operator；`my` CLI 同步 | R6/R7 完成后 | 低；大量 UI 改动，可用 Sonnet 并行 |
 | **R10 非钉钉渠道与 A2A/QCA/团队隔离** | 编译期/配置开关或拆包；默认 binary 不含 | 无 | 中：构建脚本与 verify 流程 |
 
-建议顺序：R1 → R8 → R2 → R3 → R4 → R6 → R7 → R5 → R9 → R10。R1/R8 立刻可做且无争议；R2–R4 是用户可感知的最大改善；R6 是最重的工程，放在身份模型稳定之后。
+| **R0 可观测性底座**（2026-10-17 补） | §10.3 的 O1–O5、O7 actor 列、O9–O12：correlation id、群运行 trace、`authority.resolved`、MCP 审计持久化、投递尝试表、`channel inspect` CLI、最小 logger 与 worker 日志回收 | R1 | 中：触及 ledger/trace/registry schema；每项都是加列加事件，不改行为 |
+
+建议顺序：R1 → R8 → **R0** → R2 → R3 → R4 → R6 → R7 → R5 → R9 → R10。R1/R8 立刻可做且无争议；R0 先于身份改造，让 R2 起的每一片都带着身份与路由的 trace 落地；R2–R4 是用户可感知的最大改善；R6 是最重的工程，放在身份模型稳定之后。
 
 ## 8. 需要拍板的决策
 
@@ -336,3 +338,173 @@ RunAuthority 变化：`delegation` 只剩「只读挂载来源」一种；G0 不
 | **D8** | 群里被 @ 的未注册成员：主动私聊（需卡片模板）还是只在群里提示「请私聊我」 | **主动私聊**，无法私信时退回群内提示（场景 G） | 只提示则多一步，但实现更简单 |
 
 另有两处小决策随 R1 处理，不单独拍板：park TTL 15 → 30 分钟；个人 schedule 并入「我的任务」。
+
+---
+
+## 9. 拍板结果与修订（2026-10-17）
+
+| # | 结果 |
+|---|---|
+| D1 | **采纳**：钉钉企业身份直接作帐号；跨连接按 `corpId+staffId` 合并；每 corp 建号上限由 operator 配置 |
+| D2 | **放宽**（见 §9.1）：默认读用共享人、写/高危只用发起人本人；共享人在**配置共享时**对明确标为写的 MCP 工具 / Skill 确认一次后，群里可用共享人身份执行这些写；未确认的写仍只走本人；审计同时记录发起人与实际身份 |
+| D3 | 采纳：三模式收敛为单一 `shareSource` |
+| D4 | 采纳：藏（编译期开关 + operator 页面），不删代码 |
+| D5 | 采纳：`bound_users` 改为 operator `isolation` 配置并保留闸门 |
+| D6 | **修改**（见 §9.2）：operator 级网页访问开关为默认值；每个会话可单独关闭（纯知识库会话只用知识库回答）；会话未设置则跟随 operator |
+| D7 | 采纳：magic link（10 分钟、一次性、仅私聊卡片） |
+| D8 | 采纳：主动私聊，无法私信时退回群内提示 |
+
+### 9.1 D2 修订：共享写的「配置时一次确认」
+
+**模型**。`shareSource` 下每个共享项带 `confirmedLevel`：
+
+```
+shareSource: {
+  accountId,
+  mcp:     [{ serverId, tools: [{ name, level: read|write|high, confirmedLevel: read|write|high }] }],
+  skills:  [{ name, digest, level, confirmedLevel }],
+  plugins: [{ pluginId, confirmedLevel }],   // 插件动作按 approvalClass 映射 read/write
+  confirmations: [{ item, level, confirmedBy, confirmedAt, fingerprint }]   // 审计
+}
+```
+
+- `level` 是系统判定的级别（MCP：annotations / `tools.levels`；Skill：`voxloom-access` + 静态检测；插件：动作的 `approvalClass`）。
+- `confirmedLevel` 默认 = `read`。共享人（或代其配置的 operator，见下）把某项提升到 `write`/`high` 时弹一次确认框，文案点明「群里任何成员都能以你的身份执行这些写操作，不会再逐次问你」；确认写入 `confirmations`，并要求 `fingerprint` 匹配（工具列表 / Skill digest 变化即失效，回落到 `read`，共享人收到私信提醒）。
+- **谁能确认**：operator 配置共享来源是现状（§1 I5）。但「以我的身份写」的同意权必须在身份所有者手里：operator 可以把项目标为 `write`，状态为 `pending_confirm`，**共享人本人**在私聊里收到卡片 [同意共享写] / [拒绝]，或在「共享给群」页确认后才生效。这把 S3 决策「来源帐号无需确认」收窄为「只读共享无需确认，写共享需要一次确认」。
+
+**运行时路由（兜底在工具调用那一刻，不做事前意图分类）**。每次工具调用：
+
+```
+level = resolveToolLevel(tool)                      // read | write | high
+if level == read:            identity = shareSource ?? self
+elif shared.confirmedLevel ≥ level:  identity = shareSource    // 共享人已确认
+elif self 已注册且已连接对应能力:   identity = self
+elif self 已注册未连接:       → 场景 D（私聊连接）
+else:                         → 场景 A（私聊建号）
+trace: tool_route {tool, level, chosen: shared|self, reason, requester, principal}
+```
+
+`high` 级与现状一致保留 `maxHighCalls` 上限，并且共享身份的 `high` 只在 `confirmedLevel = high` 时允许。
+
+**(a) 标为写的 Skill 在群里如何挂载**
+
+| Skill 判定级别 | `confirmedLevel` | 共享身份群运行中的挂载方式 |
+|---|---|---|
+| read | — | 正常挂载 |
+| write / high | read（未确认） | **挂载说明，不授予写能力**：Skill 的 `allowed-tools` 与运行时能力取交集，运行时能力为 `["read"]`（无 `write_file` / `shell.*` / `run_command`），其调用的 MCP 写工具按上表路由到本人；Skill 正文可读，模型知道「这项需要你本人身份」 |
+| write / high | ≥ 判定级别 | 完整挂载：运行时能力含 `write`（限共享人的 Agent 工作目录），MCP 写工具以共享身份执行 |
+
+不挂载（第三种选项）被否决：Skill 往往读写混合，不挂会让只读部分也失效。
+
+**(b) Skill 经 shell / HTTP 绕开 MCP 直接写**
+
+绕路只有三条：运行时 shell、运行时文件写、`web_fetch`。处置：
+
+1. **能力即围栏**：共享身份群运行默认 `requestedCapabilities: ["read"]`（`runtime-host.ts:290,671`），运行时没有 shell 和文件写工具可调；只有 `confirmedLevel ≥ write` 的 Skill 在场时才申请 `["read","write"]`。
+2. **`web_fetch` 只允许 GET** 且走 `net-policy.ts` 的私网/凭据拦截；共享身份运行里对 `web_fetch` 增加**出网主机白名单**（来源帐号 MCP 服务器主机 + 搜索引擎 + operator 配置），避免用 `GET ?action=delete` 之类的「读请求写副作用」。这是新增项（现状没有按身份区分的 egress 策略）。
+3. **凭据不入环境**：共享身份运行中，来源帐号的插件 token / MCP 凭据只在 host 进程里代用（现有 `mount-server` 代理模式），不下发到执行器环境，shell 即使存在也拿不到。P3 已把 MCP 凭据放在 credential store，插件 token 的下发方式要核实（R6 的检查项）。
+4. **静态检测兜底**：`detectSkillAccess`（`skill-access.ts:100`）已把 `scripts/`、`shell.*`、`run_command`、`write_file` 等判为 write；判为 write 的 Skill 未确认时走 (a) 的「只挂说明」。
+
+### 9.2 D6 修订：网页访问三态
+
+- settings `webAccessEnabled`（operator 级）→ 默认值，去掉重启要求。
+- installation `webAccess: inherit | on | off`，默认 `inherit`。`off` 用于纯知识库群。
+- 私聊会话同样三态，默认 `inherit`。
+- 生效值 = `installation.webAccess === "inherit" ? settings.webAccessEnabled : installation.webAccess === "on"`，在运行记录里写入 `webAccess: {effective, source: installation|settings}`（§10）。
+
+## 10. 可观测性：现状、缺口与要补的内容
+
+### 10.1 现有的落点
+
+| 落点 | 内容 | 位置 |
+|---|---|---|
+| 个人任务步骤 trace（JSONL，每任务一文件） | `seq, at, origin(host\|executor\|runtime), kind, level, title, detail`；host 步骤 `task.admitted, run.prepared, skills.levels, mcp.attached, authorize.*, approval.*, operation.*…`；runtime 步骤 `tool.*, model.*` | `trace/trace-store.ts:296-394`，`service.ts #note :756`，`run-trace.ts:220`；CLI `voxloom personal trace`，HTTP `service.trace`（仅本人） |
+| 运行事件日志（用户可见投影） | `status/stage/body/question/terminal`，无工具与身份细节 | `run-events/log-store.ts` |
+| 遥测库 | `telemetry_runs(trace_id, task_id, correlation_id, installation_id, model_id)`、`telemetry_events`；Console「诊断」页 | `telemetry/store.ts:98-120` |
+| 渠道账本 | `inbox(inbox_id, transport_event_id…)`、`intake(intake_id, message_id, subject_*, user_id, request_id, outcome, reason)`、`outbox(delivery_id, intake_id, state, attempts, error_code)`、`sessions.scope_key` | `storage/registry.ts:519`，`channel-ledger.ts:312,393` |
+| registry `audit` 表 | `action, entity_type, entity_id, detail_json`，**无 actor 列**；动作 `installation.{web_access,shared_mcp,group_sharing,shared_mcp.write,…}`、`mcp.tool_level` | `registry.ts:774,5359,5395` |
+| grant 审计 | `grant_audit(actor_kind, actor_account_id, revision, detail_json)` | `grants/store.ts:33` |
+| MCP 审计行 | `mcp_tool_call {runRef, serverId, tool, tier, level, outcome, installationId?, senderId?}`，默认 `console.log` | `mount-server.ts:43-55,183` |
+| 进程日志 | `logs/voxloom.log` 只有 telemetry 错误写入；其余是裸 stdout/stderr | `observability/process-log.ts` |
+
+### 10.2 缺口（按用户要求的六项逐一对照）
+
+**① 发起人与实际身份**
+- `RunAuthority{principal, requester, delegation}` 不写入任何 trace 步骤；`describeAuthority` 只有测试在用（`run-authority.ts:37`）。
+- 任务表只存 principal（`personal_requests.user_id`）；requester 只在 delegated run 的 `team_context_json.delegation` 里（`team-snapshot.ts:39`），`a2a_key / schedule / parent_task / channel_member` 不落盘。
+- trace 文件按 **principal** 的 userId 存放（`service.ts:207`）：共享运行里发起人看不到自己的请求轨迹。
+- MCP 审计行有 `senderId` 没有 principal（`mount-server.ts:183`）。
+- dispatcher 发起的群运行 / 共享运行**完全没有步骤 trace**，只有遥测与 stdout。
+
+**② 每次工具调用的级别与路由决定**
+- MCP：审计行有 `level/outcome`，但 Console 进程的 mount 不传 audit 选项（`console-server.ts:779`）→ 个人运行的 MCP 决定只到 stdout；根进程只持久化 `tier=write` 且 outcome ∈ {ok, upstream_error, budget_exceeded} 的行（`app.ts:772-778`），`revoked / refused_level / refused_read_only / unknown_tool` 丢失。
+- 步骤 trace 里 MCP 调用只是 runtime 的 `tool.*`（名字+参数），没有 level、限制决定、serverId；`mcp.attached` 只记 `{count, write_enabled}`。
+- 每运行预算计数（4 写 / 2 高 / 16 总）在内存里，不导出。
+- Skill：只有 write/high 的加载记 `skills.levels`；read 级加载与 `skills.fetch` 不记。
+- 插件：`authorize.*` 不含 `approvalClass`。
+- **没有「为什么用了谁的身份」这一条**——现状也没有按级别选身份的路由点。
+
+**③ 注册 / 连接的暂停与恢复**
+- `#park / claim / expire` 全部无事件（`channel-coordinator.ts:235-261`，`channel-ledger.ts:790`）；park 时间被 `updated_at` 覆盖，没有恢复计数。
+- 唯一的恢复信号 `channel.binding_claimed {subject_kind}` 发生在任务已创建之后。
+- 注册帮助私信 / 回执只有 outbox 行；不与任务关联的投递永远不进 trace。
+
+**④ 共享确认记录**
+- `installation.shared_mcp` 审计缺 `fingerprint / confirmedAt / 确认键 / actor`（`admin-service.ts:1940-2058` 无 actor 参数）；`group_sharing` 缺 `account_share` 确认键；撤回只记 `by:"source_withdrawn"` 且新行 `sourceAccountId:null`，撤回者要从上一行推断。
+- grant 审计不存 `acknowledged` 键。
+- 群内「确认 CODE」审计不存 approvalId / code；`unknown_code` 与提示发送失败不审计。
+
+**⑤ 会话网页访问生效值**
+- 四处各自决定（`service.ts:1366-1392` 异常静默为 false；`app.ts:810`；`runtime-host.ts:2185,2662,2782`；`dispatcher.ts:1538`），只记 `run.prepared.web_access` 的**请求值**，不记生效值与来源；dispatcher 运行什么都不记。
+
+**⑥ 钉钉 AI 卡片投递结果**
+- outbox 只留最后一次 `error_code`，无逐次尝试、HTTP 状态、钉钉原始错误码；`chatbotId.notAllow.sendOTO` 只在样例消息路径映射为 `dingtalk_oto_not_allowed`（`adapter.ts:1271`），卡片路径只分 permanent/transient（`:1221`，`openapi.ts:384`）。
+- 投递回执进 trace 依赖**内存里**有上限、重启即丢的 `#receipts` map（`channel-coordinator.ts:1180`）；trace 里没有 `delivery_id`。
+
+**横切**
+- 没有统一 correlation id：inbox→intake 只靠 `transport_event_id = message_id`；intake 行无 `inbox_id`、无 session scope；`clientRequestId = voxloom:<correlationId>` 不进 trace，trace 与遥测无法 join。
+- `voxloom personal intake` 不打印 intakeId / deliveryId，不能按 id 查。
+- 无 logger 抽象、无级别、无 `LOG_LEVEL`；`#warned` 一次性告警掩盖重复失败；`installProcessLogMirror` 是死代码。
+- 帐号 worker 的 stdout 被 `ignore`、stderr 被读掉丢弃（`worker-manager.ts:115-124,427`）→ worker 内所有诊断（含 MCP 审计）不可恢复。
+- trace 追加是 best-effort（锁 250 ms 忙则吞掉），只有 `trace.truncated / trace.dropped` 两种可见丢失。
+- 脱敏只有钉钉/飞书适配器装了 `installRedactingConsole`，只盖渠道 client secret。
+
+### 10.3 要补的内容（作为切片 **R0 可观测性底座**，排在 R1 之后、R2 之前，并在后续每片里按表落点）
+
+| 项 | 内容 | 落在哪一片 |
+|---|---|---|
+| O1 统一 correlation | 一条钉钉消息从 `inbox_id` 起生成 `correlation_id`，写入 intake 行（新增 `inbox_id, correlation_id, scope_key` 列）、任务 `source_json`、trace 每行、遥测 `correlation_id`、outbox 行、MCP 审计 `runRef` | R0 |
+| O2 群运行也有 trace | dispatcher 发起的群运行写同一种步骤 trace，文件按 **installation** 存放（`traces/installations/<id>/<correlation>.jsonl`），发起人与共享人都可按 correlation 查 | R0 |
+| O3 身份步骤 | 新步骤 `authority.resolved {principal:{kind,accountId}, requester:{kind,subjectId,accountId?}, delegation:{kind,sourceAccountId?}}`，在 `task.admitted` 之后必写；个人任务表新增 `requester_json`；`describeAuthority` 投入使用 | R0，R6 扩展 |
+| O4 工具路由步骤 | 新步骤 `tool.route {tool, server, level, identity: shared\|self, reason: read_default\|shared_confirmed\|self_write\|self_unregistered\|self_unconnected\|denied}`；MCP 审计行加 `principalAccountId`、`correlationId`；Console 进程 mount 也接 audit；所有 outcome 持久化到 registry `mcp_audit` 表（替代按 tier 过滤）；预算计数在 `run.settled` 里导出 `{writeCalls, highCalls, totalCalls}` | R0（审计持久化）/ R6（route 步骤） |
+| O5 Skill / 插件 | `skills.levels` 对所有级别记录（含 origin 与 confirmedLevel）；`skills.fetch` 记 `{name, digest, bytes, cache}`；`authorize.*` 加 `approvalClass` | R0 |
+| O6 暂停与恢复 | 新事件 `onboarding.parked {intake_id, correlation_id, reason: unregistered\|unconnected:<provider>, expires_at}`、`onboarding.resumed {waited_ms}`、`onboarding.expired`、`onboarding.help_sent {kind: private\|receipt, delivery_id, outcome}`；写入 intake 行 `parked_at`、`resume_count` 与 ledger 事件表 | R3 |
+| O7 共享确认审计 | `audit` 表加 `actor_kind, actor_id` 列（旧行 null）；`installation.shared_mcp` / `web_access` / `group_sharing` 带 actor、fingerprint、confirmedAt、确认键；§9.1 `confirmations[]` 每条同时写审计 `share.confirmed {item, level, confirmedBy, fingerprint}`、`share.confirmation_invalidated`、`share.withdrawn {by}`；grant 审计存 `acknowledged`；群内确认码存 `approvalId`，`unknown_code` 与提示发送失败也审计 | R0（actor 列）/ R6 |
+| O8 网页访问生效值 | 一处函数 `resolveWebAccess(settings, installation, host) → {effective, source: installation\|settings\|host_unsupported\|binding_inactive}`；写入 `run.prepared.web_access` 与群运行 trace；`service.ts:1366-1392` 的异常不再静默，记 `web_access.error` | R8 |
+| O9 卡片投递 | outbox 新增 `delivery_attempts(delivery_id, attempt, at, http_status, dingtalk_code, error_code)`；卡片路径同样映射 `dingtalk_oto_not_allowed`；回执改为从 outbox 行投影进 trace（去掉内存 `#receipts`）；trace 步骤带 `delivery_id` | R0 |
+| O10 排查入口 | `voxloom personal trace --correlation <id>` 与 `voxloom channel inspect <message_id \| intake_id \| correlation_id>`：一条命令输出 inbox → intake → 身份 → 任务 → 工具路由 → 投递尝试的时间线；Console「诊断」页按 correlation 搜索 | R0（CLI）/ R9（Console） |
+| O11 日志底座 | 最小 logger：JSON 行 `{at, level, component, correlation_id?, msg, ...}`，`VOXLOOM_LOG_LEVEL`；worker stdout/stderr 接回根进程并带 `account_id` 前缀写 `logs/voxloom.log`；去掉 `#warned` 一次性模式改为限频；`installRedactingConsole` 在根进程启动时安装并覆盖 MCP 凭据、插件 token、magic link token | R0 |
+| O12 trace 丢失可见 | 追加失败写 `trace.append_failed` 计数到遥测，CLI 显示 | R0 |
+
+R0 的验收：用一条真实钉钉消息的 `message_id`，`voxloom channel inspect` 能打出完整时间线；G0 不变量测试增加「每个运行必有 `authority.resolved`」「每次 MCP 调用必有审计行」两条。
+
+## 11. 兼容性核对：magic link、现有帐号、现有绑定、现有注册
+
+对照代码（`store.ts`、`dingtalk-bindings.ts`、`http.ts`、`session.ts`、`workbench/assets.ts:1179`）逐项核对：
+
+| 现有事物 | 事实 | 兼容方式 |
+|---|---|---|
+| `app_users.password_hash NOT NULL`（`store.ts:12`） | 密码必填 | 迁移为可空；`login()` 对 `password_hash IS NULL` 的帐号直接 `INVALID_CREDENTIALS`（现有 `DUMMY_PASSWORD_HASH` 路径天然覆盖，不泄露帐号是否存在） |
+| `username` 约束 `^[a-z0-9][a-z0-9_.-]{2,63}$`、全小写、唯一 | 自动建号要生成合法用户名 | `dt-<corpId 前 8 位小写 hex>-<staffId 小写>` 截到 64；冲突追加 `-2`；用户可改 |
+| `account_sessions`（token digest + user_id + expires_at） | 会话与登录方式无关 | magic link 落地后复用 `#createSession`，Console 完全不感知来源 |
+| `account_dingtalk_bindings UNIQUE(client_id,corp_id,subject_kind,subject_id)`，一帐号多绑定 | 老绑定数据照用 | 自动建号只在 `resolve()` 为 null 时发生；已绑定的老用户走原路径，零改动 |
+| `vlb_` 挑战表与 Console 面板 | 老用户在用 | R2–R4 期间保留；R5 才删。老帐号「关联已有帐号」替代它 |
+| Console / Workbench 注册（`/api/auth/v1/register`，`session.ts:21-22`，`assets.ts:1179`） | 用户名+密码注册 | 保留不动。只是不再是必经之路；Console 登录页加一行「用钉钉机器人登录：私聊机器人发「登录」」 |
+| 老密码帐号未绑定钉钉、首次私聊 | 会自动建一个新号 | 场景 C 增加「关联已有帐号」入口：机器人发 `purpose=link_existing` 的一次性链接 → 落地要求密码登录 → 成功后把当前钉钉身份写入该帐号的 binding，并把刚建的自动号在「无任务、无资源」时删除（否则保留并提示 operator 合并） |
+| `account_channel_task_permissions` 注册即 enabled（b4ba7ee） | 新号即可跑任务 | 自动建号同样写 enabled 行 |
+| `prepareAccountTenant` 由 `afterRegister` 触发 | 建号后租户目录异步创建 | 自动建号同样调用；首个任务前 `prepareAccountTenant` 已是幂等 |
+| `inspectChannelSender` / `resolveSender` 调用点（dispatcher、coordinator、admission、guest） | 期望 `resolve()` 返回 null 代表访客 | 自动建号放在 coordinator `#handle` 的 `who === null` 分支之前一处（`channel-coordinator.ts:351`），其余调用点不变 |
+| operator token 登录、`access_tokens`（chat/a2a） | 与用户会话无关 | 不受影响 |
+| 审计 | 新增 `account_origin`、`login_links` 表，事件 `account.auto_provisioned`、`login_link.issued/used/replayed`、`binding.linked_existing` | 见 §10 |
+
+**注册代价**：新用户 0 步（首次需要身份时自动完成）；连接 a1 = 点一次卡片按钮 + 一次 OAuth 登录；进 Console = 对机器人说「登录」点链接；老用户关联 = 点链接 + 输一次旧密码。
