@@ -2140,7 +2140,8 @@ async function grantCommand(service: GrantAdminService, args: readonly string[],
       const grant = service.create({
         family, principal: required(options, "--principal"), audience: required(options, "--audience"),
         items: grantJson(required(options, "--items"), "--items"), policy: grantJson(options.values.get("--policy"), "--policy"),
-        acknowledged: options.flags.has("--ack") ? [`grant:${family}`] : [],
+        // A skill grant may also need the level keys (P2); --ack means the operator read the preview, so send them all.
+        acknowledged: options.flags.has("--ack") ? (family === "skill" ? ["grant:skill", "grant:skill:write", "grant:skill:high"] : [`grant:${family}`]) : [],
       });
       return success(json ? { grant } : grantLine(grant), json);
     }
