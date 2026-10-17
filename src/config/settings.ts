@@ -341,7 +341,6 @@ const settingsSchema = z
       .default(DEFAULT_MAX_CONCURRENT_INBOX),
     webAccessEnabled: z.boolean().default(false),
     workspaceWriteWithoutSandbox: z.boolean().default(false),
-    personalRunEventStreaming: z.boolean().default(true),
     /**
      * Legacy key. Read forever, but migrated into `mcpServers` (profile `knowloom`) as soon as it is read, and never
      * written back. In a read result it is the derived view of the `knowloom`-profile servers.
@@ -436,6 +435,8 @@ export function readSettings(paths: VoxLoomPaths): VoxLoomSettings {
   } catch {
     throw new Error("VoxLoom settings file is invalid JSON");
   }
+  // Removed flag (run-event streaming is always on): tolerated in existing files, dropped on the next write.
+  if (payload !== null && typeof payload === "object" && !Array.isArray(payload)) delete (payload as Record<string, unknown>).personalRunEventStreaming;
   const parsed = settingsSchema.safeParse(payload);
   if (!parsed.success) throw new Error("VoxLoom settings file is invalid");
   // Legacy entries have no creation time; the settings file's own is the best stand-in and is stable across reads.
@@ -451,7 +452,6 @@ export function writeSettings(
     maxConcurrentInbox?: number | undefined;
     webAccessEnabled?: boolean | undefined;
     workspaceWriteWithoutSandbox?: boolean | undefined;
-    personalRunEventStreaming?: boolean | undefined;
     knowledgeSources?: KnowledgeSourceSetting[] | undefined;
     mcpServers?: McpServerInput[] | undefined;
     channelTaskUsers?: string[] | undefined;
@@ -483,9 +483,6 @@ export function writeSettings(
   }
   if (patch.workspaceWriteWithoutSandbox !== undefined) {
     next.workspaceWriteWithoutSandbox = patch.workspaceWriteWithoutSandbox;
-  }
-  if (patch.personalRunEventStreaming !== undefined) {
-    next.personalRunEventStreaming = patch.personalRunEventStreaming;
   }
   if (patch.knowledgeSources !== undefined) {
     // Legacy patch: replaces the set of knowloom-profile servers; every other MCP server is untouched.

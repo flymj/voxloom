@@ -23,7 +23,7 @@ function open() {
 
 async function user(registry: Registry, username: string) {
   const accounts = registry.accounts();
-  return (await accounts.register({ invitationCode: accounts.createInvitation({ maxUses: 5 }).code, username, password: "Password-123456" })).user.userId;
+  return (await accounts.register({ username, password: "Password-123456" })).user.userId;
 }
 
 function expectCode(fn: () => unknown, code: string) {
@@ -113,7 +113,7 @@ test("console: bearer reaches groups, session cookie is refused", async () => {
   const registry = Registry.open(paths.registryDb);
   cleanups.push(() => registry.close());
   const accounts = registry.accounts();
-  const session = await accounts.register({ invitationCode: accounts.createInvitation().code, username: "alice", password: "Password-123456" });
+  const session = await accounts.register({ username: "alice", password: "Password-123456" });
   const denied = await fetch(`${console.origin}/api/admin/v1/groups`, { headers: { cookie: `voxloom_session=${session.sessionToken}` } });
   expect(denied.status).toBe(403);
 });

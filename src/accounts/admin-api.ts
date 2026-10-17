@@ -8,10 +8,6 @@ import type { AccountWorkerPool } from "./worker-manager.ts";
 import { readThroughWorker, platformReadTarget } from "./platform-reads.ts";
 import { GROUP_AGENT_LIMIT, type AccountGroup, type AgentGrantRef } from "./store.ts";
 
-const invitationSchema = z.object({
-  maxUses: z.number().int().min(1).max(1000).optional(),
-  expiresAt: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).optional(),
-}).strict();
 const groupCreateSchema = z.object({
   name: z.string().trim().min(1).max(80),
   description: z.string().max(200).optional(),
@@ -32,7 +28,7 @@ export async function handleAccountAdminRequest(
   options: { paths?: VoxLoomPaths; onAccountDisabled?: (userId: string) => void; onGroupMembersChanged?: (groupId: string) => void; catalog?: AgentCatalog; health?: () => unknown; rooms?: () => unknown; workers?: AccountWorkerPool } = {},
 ): Promise<Response | null> {
   const path = new URL(request.url).pathname;
-  if (!/^\/api\/admin\/v1\/(users|invitations|groups|agent-catalog|platform)(?:\/|$)/u.test(path)) return null;
+  if (!/^\/api\/admin\/v1\/(users|groups|agent-catalog|platform)(?:\/|$)/u.test(path)) return null;
   try {
     const accounts = registry.accounts();
     const catalog = options.catalog;
@@ -86,16 +82,6 @@ export async function handleAccountAdminRequest(
         ...(settings === null ? {} : { channelTaskPermission: { mode: settings.channelTaskAccess, enabled: accounts.channelTaskPermission(user.userId) ?? settings.channelTaskUsers.includes(user.userId) } }),
       })));
     }
-    if (path === "/api/admin/v1/invitations") {
-      if (request.method === "GET") return accountJson(200, accounts.listInvitations());
-      if (request.method === "POST") {
-        const body = invitationSchema.parse(await readAccountJson(request, 8 * 1024));
-        return accountJson(201, accounts.createInvitation({
-          ...(body.maxUses === undefined ? {} : { maxUses: body.maxUses }),
-          ...(body.expiresAt === undefined ? {} : { expiresAt: body.expiresAt }),
-        }));
-      }
-    }
     if (path === "/api/admin/v1/groups") {
       if (request.method === "GET") return accountJson(200, accounts.listGroups());
       if (request.method === "POST") {
@@ -144,12 +130,6 @@ export async function handleAccountAdminRequest(
         options.onGroupMembersChanged?.(groupId);
         return accountJson(200, { deleted: true });
       }
-    }
-    const invitation = path.match(/^\/api\/admin\/v1\/invitations\/([^/]+)\/revoke$/u);
-    if (invitation !== null && request.method === "POST") {
-      emptySchema.parse(await readAccountJson(request, 8 * 1024));
-      accounts.revokeInvitation(decodeURIComponent(invitation[1]!));
-      return accountJson(200, { revoked: true });
     }
     const permission = path.match(/^\/api\/admin\/v1\/users\/([^/]+)\/channel-task-permission$/u);
     if (permission !== null) {

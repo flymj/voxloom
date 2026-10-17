@@ -13,14 +13,7 @@ CREATE TABLE IF NOT EXISTS app_users (
   enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0,1)),
   created_at INTEGER NOT NULL CHECK (typeof(created_at) = 'integer' AND created_at BETWEEN 0 AND 9007199254740991)
 );
-CREATE TABLE IF NOT EXISTS account_invitations (
-  invitation_id TEXT PRIMARY KEY NOT NULL,
-  code_digest TEXT NOT NULL UNIQUE CHECK (length(code_digest) = 64 AND code_digest NOT GLOB '*[^0-9a-f]*'),
-  max_uses INTEGER NOT NULL CHECK (typeof(max_uses) = 'integer' AND max_uses BETWEEN 1 AND 9007199254740991),
-  uses INTEGER NOT NULL DEFAULT 0 CHECK (typeof(uses) = 'integer' AND uses BETWEEN 0 AND max_uses),
-  expires_at INTEGER NOT NULL CHECK (typeof(expires_at) = 'integer' AND expires_at BETWEEN 0 AND 9007199254740991),
-  revoked INTEGER NOT NULL DEFAULT 0 CHECK (revoked IN (0,1))
-);
+DROP TABLE IF EXISTS account_invitations;
 CREATE TABLE IF NOT EXISTS account_sessions (
   token_digest TEXT PRIMARY KEY NOT NULL CHECK (length(token_digest) = 64 AND token_digest NOT GLOB '*[^0-9a-f]*'),
   user_id TEXT NOT NULL REFERENCES app_users(user_id) ON DELETE CASCADE,
@@ -132,17 +125,8 @@ export interface AccountAccessTokenMetadata {
   revoked: boolean;
 }
 
-interface InvitationMetadata {
-  invitationId: string;
-  maxUses: number;
-  uses: number;
-  expiresAt: number;
-  revoked: boolean;
-}
-
 const ERRORS = {
   INVALID_INPUT: { status: 400, message: "Invalid account input." },
-  INVALID_INVITATION: { status: 400, message: "Invitation is invalid or unavailable." },
   USERNAME_TAKEN: { status: 409, message: "Username is unavailable." },
   INVALID_CREDENTIALS: { status: 401, message: "Invalid username or password." },
   GROUP_NOT_FOUND: { status: 404, message: "Group not found." },
@@ -174,14 +158,6 @@ interface UserRow {
 
 interface LoginRow extends UserRow {
   password_hash: string;
-}
-
-interface InvitationRow {
-  invitation_id: string;
-  max_uses: number;
-  uses: number;
-  expires_at: number;
-  revoked: number;
 }
 
 interface AccessTokenRow {
@@ -224,7 +200,6 @@ const PASSWORD_OPTIONS = { algorithm: "argon2id", memoryCost: 19456, timeCost: 2
 // Precomputed with the same work factor as real passwords; never hash per failed login.
 const DUMMY_PASSWORD_HASH = "$argon2id$v=19$m=19456,t=2,p=1$G1cCEl4vupN7vAxQfiHUBU5F7KBqNm6Op1O9EWOn6/E$aMhtg4SlPPkZYV32uMW5NXRvdz3THib3317AyClu8Ck";
 const USER_COLUMNS = "user_id,username,display_name,enabled";
-const INVITATION_COLUMNS = "invitation_id,max_uses,uses,expires_at,revoked";
 
 function safeError(error: unknown): AccountError {
   return error instanceof AccountError ? error : new AccountError("ACCOUNT_OPERATION_FAILED");
@@ -287,13 +262,6 @@ function userFromRow(row: UserRow): AccountUser {
   return { userId: row.user_id, username: row.username, displayName: row.display_name, enabled: row.enabled === 1 };
 }
 
-function invitationFromRow(row: InvitationRow): InvitationMetadata {
-  return {
-    invitationId: row.invitation_id, maxUses: row.max_uses, uses: row.uses,
-    expiresAt: row.expires_at, revoked: row.revoked === 1,
-  };
-}
-
 interface GroupRow {
   group_id: string;
   name: string;
@@ -344,39 +312,6 @@ export class AccountStore {
 
   dingtalkBindings(): DingTalkBindingStore {
     return new DingTalkBindingStore(this.db);
-  }
-
-  createInvitation(
-    input: { maxUses?: number; expiresAt?: number } = {},
-    now = Date.now(),
-  ): InvitationMetadata & { code: string } {
-    return guarded(() => {
-      timestamp(now);
-      if (!isObject(input)) throw new AccountError("INVALID_INPUT");
-      const maxUses = input.maxUses === undefined ? 1 : input.maxUses;
-      const expiresAt = timestamp(input.expiresAt === undefined ? now + 7 * DAY : input.expiresAt);
-      if (!Number.isSafeInteger(maxUses) || maxUses < 1 || expiresAt <= now) {
-        throw new AccountError("INVALID_INPUT");
-      }
-      const invitationId = randomUUID();
-      const code = randomBytes(32).toString("base64url");
-      this.db.query(
-        "INSERT INTO account_invitations(invitation_id,code_digest,max_uses,uses,expires_at,revoked) VALUES(?,?,?,0,?,0)",
-      ).run(invitationId, digest(code), maxUses, expiresAt);
-      return { invitationId, code, maxUses, uses: 0, expiresAt, revoked: false };
-    });
-  }
-
-  listInvitations(): InvitationMetadata[] {
-    return guarded(() => (this.db.query(
-      `SELECT ${INVITATION_COLUMNS} FROM account_invitations ORDER BY invitation_id`,
-    ).all() as InvitationRow[]).map(invitationFromRow));
-  }
-
-  revokeInvitation(invitationId: string): void {
-    guarded(() => {
-      this.db.query("UPDATE account_invitations SET revoked=1 WHERE invitation_id=?").run(identifier(invitationId));
-    });
   }
 
   listGroups(): AccountGroup[] {
@@ -523,8 +458,6 @@ export class AccountStore {
   }
 
   async register(input: {
-    /** Accepted for older callers; registration no longer uses invitations. */
-    invitationCode?: string;
     username: string;
     password: string;
     displayName?: string;

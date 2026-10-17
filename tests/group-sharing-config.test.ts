@@ -227,7 +227,7 @@ test("account worker host: the source can only be the account itself; own plugin
 
 test("CLI group-sharing: expansion without --ack prints the preview and exits 2; narrowing and none are direct", async () => {
   const f = setup();
-  const account = await f.registry.accounts().register({ invitationCode: f.registry.accounts().createInvitation({ maxUses: 1 }).code, username: "xiaowang", password: "Account-password-123" });
+  const account = await f.registry.accounts().register({ username: "xiaowang", password: "Account-password-123" });
   const source = account.user.userId;
   const base = ["--data-dir", f.paths.root];
   const id = f.id;
@@ -248,7 +248,7 @@ test("CLI group-sharing: expansion without --ack prints the preview and exits 2;
 
 test("admin API: group-sharing PUT, candidates, list fields, tools?source= for the operator only", async () => {
   const f = setup();
-  const account = await f.registry.accounts().register({ invitationCode: f.registry.accounts().createInvitation({ maxUses: 1 }).code, username: "xiaowang", password: "Account-password-123" });
+  const account = await f.registry.accounts().register({ username: "xiaowang", password: "Account-password-123" });
   const source = account.user.userId;
   const tenant = prepareAccountTenant(f.paths, source).paths;
   writeSettings(tenant, { mcpServers: [server("quotes", f.sourceMock.url)] });

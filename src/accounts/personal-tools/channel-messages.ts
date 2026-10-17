@@ -3,7 +3,7 @@
  * the explicit `result` / `question` bodies the caller hands in; reason codes are fixed identifiers, shown in parentheses.
  */
 export type ChannelRejectionCode =
-  | "sender_unbound" | "sender_not_allowed" | "agent_unavailable" | "agent_changed" | "input_invalid" | "rehearsal_mode" | "service_unavailable"
+  | "sender_not_allowed" | "agent_unavailable" | "agent_changed" | "input_invalid" | "rehearsal_mode" | "service_unavailable"
   | "local_execution_enabled" | "console_not_isolated" | "ingress_not_isolated" | "dedicated_executor_required"
   | "dedicated_executor_unavailable" | "dedicated_executor_unverified" | "task_mode_not_approved"
   | "task_in_progress" | "task_in_progress_approval" | "task_in_progress_account" | "nothing_to_cancel" | "session_reset" | "reply_refused" | "question_images_unsupported"
@@ -23,7 +23,6 @@ const REJECTIONS: Record<ChannelRejectionCode, string> = {
   workbench_agent_not_own: "私有任务只能使用你自己的 Agent，这条消息没有执行。",
   workbench_user_disabled: "你的账号当前已停用，这条私有任务没有执行。",
   question_images_unsupported: "当前任务正在等待文字回答，这次图片没有送入模型。请先回答问题，任务结束后再发图片。",
-  sender_unbound: "当前操作需要绑定 VoxLoom 账号。请在 Console 登录或注册后，打开「我的账号」的「钉钉身份绑定」，生成绑定码，再在当前机器人私聊中发送完整指令“绑定 vlb_…”，回到 Console 核对本人身份并确认绑定。知识库问答可以继续。",
   sender_not_allowed: "你的身份已绑定，但尚未获得钉钉任务权限。请联系管理员开通；知识库问答可以继续。",
   local_execution_enabled: "多人使用所需的隔离条件尚未满足：管理员账号下仍允许本机执行（local_execution_enabled）。请联系管理员。",
   console_not_isolated: "多人使用所需的隔离条件尚未满足：Console 启动时没有处于隔离状态（console_not_isolated）。请联系管理员。",
@@ -45,11 +44,6 @@ const REJECTIONS: Record<ChannelRejectionCode, string> = {
   reply_refused: "这条回复没能送达：任务的状态刚刚变了。请稍后再发。",
 };
 
-/**
- * Legacy notice for an authenticated operation awaiting identity. Labels are literal Console labels: page 「我的账号」, panel 「钉钉身份绑定」,
- * button 「生成绑定码」.
- */
-export const PENDING_BINDING_TEXT = "当前操作需要确认你的 VoxLoom 身份。请先在 Console 登录或注册，在 15 分钟内到「我的账号」完成「钉钉身份绑定」（点「生成绑定码」，把完整指令发送给当前机器人的私聊，再回到 Console 核对本人身份并确认），绑定完成后这条请求会自动继续。知识库问答可以继续。";
 export const BINDING_EXPIRED_TEXT = "绑定没有在 15 分钟内完成，这条请求已作废。绑定后请重新发送。";
 
 export function rejectionText(code: string): string {

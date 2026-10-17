@@ -43,7 +43,6 @@ interface InstallationContinuityRow {
   agent_revision_policy: string;
   pinned_agent_revision: number | null;
   coding_workspace_id: string | null;
-  knowloom_kb: string | null;
   reply_mode: string;
   task_mode: string;
   web_access_enabled: number;
@@ -116,7 +115,6 @@ export interface RegistryContinuitySnapshot {
     pinnedAgentRevision: number | null;
     codingWorkspaceId: string | null;
     repositoryBindings: RepositoryBindingContinuity[];
-    knowloomKb: string | null;
     replyMode: string;
     taskMode: string;
     webAccessEnabled: boolean;
@@ -155,7 +153,7 @@ export function registryContinuitySnapshot(
     const installations = db.query(`
       SELECT installation_id,workspace_id,provider,connection_id,conversation_id,
              agent_id,state,agent_revision_policy,pinned_agent_revision,
-             coding_workspace_id,knowloom_kb,reply_mode,${taskModeProjection},${webAccessProjection},enabled,revision
+             coding_workspace_id,reply_mode,${taskModeProjection},${webAccessProjection},enabled,revision
       FROM installations ORDER BY installation_id
     `).all() as InstallationContinuityRow[];
     // Continuity measures effective configuration, not generated binding IDs.
@@ -212,7 +210,6 @@ export function registryContinuitySnapshot(
         pinnedAgentRevision: row.pinned_agent_revision,
         codingWorkspaceId: row.coding_workspace_id,
         repositoryBindings: repositoryBindings.get(row.installation_id) ?? [],
-        knowloomKb: row.knowloom_kb,
         replyMode: row.reply_mode,
         taskMode: row.task_mode,
         webAccessEnabled: row.web_access_enabled === 1,

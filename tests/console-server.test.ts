@@ -1274,20 +1274,12 @@ test("disabling an account revokes its live LLM proxy token", async () => {
   const proxy = startLlmProxy(value.paths.root);
   stops.push(proxy.stop);
 
-  const invitation = await fetch(`${console.origin}/api/admin/v1/invitations`, {
-    method: "POST",
-    headers: headers(console.origin),
-    body: "{}",
-  });
-  expect(invitation.status).toBe(201);
-  const { code } = await invitation.json() as { code: string };
   const registered = await fetch(`${console.origin}/api/auth/v1/register`, {
     method: "POST",
     headers: { origin: console.origin, "content-type": "application/json" },
     body: JSON.stringify({
       username: "alice",
       password: "Alice-password-123",
-      invitationCode: code,
     }),
   });
   expect(registered.status).toBe(201);

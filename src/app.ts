@@ -1141,7 +1141,7 @@ export class AppHost {
         });
         deliveryPump.start();
       }
-      if (channelLedger !== null && runEventLog !== null && options.chatWorker !== true && settings.personalRunEventStreaming) {
+      if (channelLedger !== null && runEventLog !== null && options.chatWorker !== true) {
         const ledger = channelLedger;
         const log = runEventLog;
         const rootSend: StreamSendPort = await createAppStreamSendPort({

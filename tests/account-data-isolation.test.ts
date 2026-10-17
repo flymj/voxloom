@@ -196,8 +196,7 @@ test("Registry initialization sets a five-second busy timeout before WAL and mig
 
 test("schema 34 keeps shared identity additive without creating or dropping prototype ownership tables", async () => {
   const own = worker("identity");
-  const invitation = own.registry.accounts().createInvitation({});
-  const user = (await own.registry.accounts().register({ invitationCode: invitation.code,
+  const user = (await own.registry.accounts().register({ 
     username: "alice", password: "correct horse battery staple" })).user;
   expect(own.registry.schemaVersion()).toBe(REGISTRY_SCHEMA_VERSION);
   expect(own.db.query("SELECT name FROM sqlite_master WHERE name='resource_owners'").all()).toEqual([]);

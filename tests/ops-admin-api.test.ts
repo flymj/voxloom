@@ -379,9 +379,9 @@ test("cookie accounts proxy to isolated roots; forged headers, bodies and foreig
   const a = await fixture(), b = await fixture();
   const platformPaths = resolvePaths(root(), {}), registry = Registry.open(platformPaths.registryDb);
   cleanup.push(() => registry.close());
-  const accounts = registry.accounts(), invitation = accounts.createInvitation({ maxUses: 2 });
-  const alice = await accounts.register({ invitationCode: invitation.code, username: "alice", password: "Synthetic-password-123" });
-  const bob = await accounts.register({ invitationCode: invitation.code, username: "bobby", password: "Synthetic-password-123" });
+  const accounts = registry.accounts();
+  const alice = await accounts.register({ username: "alice", password: "Synthetic-password-123" });
+  const bob = await accounts.register({ username: "bobby", password: "Synthetic-password-123" });
   const leaves = new Map([[alice.user.userId, a.host], [bob.user.userId, b.host]]);
   const parent = await startAdminConsole({ paths: platformPaths, port: 0, token: "platform-synthetic-token",
     accountWorkers: { ensure: async id => leaves.get(id)!, reconcile: async () => {}, close: async () => {} } });

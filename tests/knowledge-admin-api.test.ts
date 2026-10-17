@@ -19,7 +19,7 @@ async function fixture() {
   const registry = Registry.open(join(root, "registry.db"));
   cleanups.push(() => { registry.close(); removeAccountTestRoot(root); });
   const accounts = registry.accounts();
-  const source = (await accounts.register({ invitationCode: accounts.createInvitation().code, username: "source", password: "Password-123456" })).user.userId;
+  const source = (await accounts.register({ username: "source", password: "Password-123456" })).user.userId;
   const group = accounts.createGroup({ name: "G" });
   const provisioner = new KnowledgeProvisioner({ paths, registry, issue: async () => null, revoke: async () => true });
   let changed = 0;
@@ -79,7 +79,7 @@ test("console: bearer reaches knowledge routes, session cookie is refused", asyn
   const registry = Registry.open(paths.registryDb);
   cleanups.push(() => registry.close());
   const accounts = registry.accounts();
-  const session = await accounts.register({ invitationCode: accounts.createInvitation().code, username: "alice", password: "Password-123456" });
+  const session = await accounts.register({ username: "alice", password: "Password-123456" });
   const cookie = { cookie: `voxloom_session=${session.sessionToken}` };
   for (const path of ["/provisions", "/knowledge/catalog?accountId=x"]) {
     expect((await fetch(`${server.origin}/api/admin/v1${path}`, { headers: cookie })).status).toBe(403);

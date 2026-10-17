@@ -20,7 +20,7 @@ async function fixture() {
   const paths = resolvePaths(root);
   const platform = Registry.open(paths.registryDb); cleanups.push(() => platform.close());
   const accounts = platform.accounts();
-  const make = async (username: string, displayName: string) => (await accounts.register({ invitationCode: accounts.createInvitation({ maxUses: 99 }).code, username, password: "Password-123456", displayName })).user.userId;
+  const make = async (username: string, displayName: string) => (await accounts.register({ username, password: "Password-123456", displayName })).user.userId;
   const alpha = await make("alpha", "A 甲"), beta = await make("beta", "B 乙"), gamma = await make("gamma", "C 丙"), off = await make("off", "D 停用");
   accounts.setUserEnabled(off, false);
   mkdirSync(join(root, "users", alpha), { recursive: true });

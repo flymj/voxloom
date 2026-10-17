@@ -1,12 +1,12 @@
 import { expect, test } from "bun:test";
-import { isPublicReadIntent } from "../src/dispatch/channel-intent.ts";
+import { classifyChannelIntent } from "../src/dispatch/channel-intent.ts";
 
 const input = { inboxId: "inbox", modelId: "model", message: "解释这段代码", context: null };
 test.each(['{"intent":"public_read"}', '{"intent":"personal_operation"}', '{}', 'not json', '{"intent":"public_read","permission":"write"}'])("intent response is strictly parsed: %s", async response => {
-  expect(await isPublicReadIntent({ completePrompt: async () => response }, input)).toBe(response === '{"intent":"public_read"}');
+  expect(await classifyChannelIntent({ completePrompt: async () => response }, input)).toBe(response === '{"intent":"public_read"}' ? "public_read" : "personal_operation");
 });
 test("intent classification is completion-only and includes follow-up context", async () => {
-  await isPublicReadIntent({ completePrompt: async request => {
+  await classifyChannelIntent({ completePrompt: async request => {
     expect(request).toMatchObject({ requestId: "voxloom:channel-intent:inbox", modelId: "model" });
     expect(request).not.toHaveProperty("tools");
     expect(JSON.parse(request.message)).toEqual({ request: input.message, recent_conversation: "历史" });
@@ -17,10 +17,10 @@ test("intent classification is completion-only and includes follow-up context", 
 test("shared tools add one rule and shared_tools; without them prompt and message are unchanged", async () => {
   const seen: Array<{ systemPrompt: string; message: string }> = [];
   const runtime = { completePrompt: async (request: { systemPrompt: string; message: string }) => { seen.push(request); return '{"intent":"public_read"}'; } };
-  await isPublicReadIntent(runtime, input);
-  await isPublicReadIntent(runtime, { ...input, sharedTools: [] });
+  await classifyChannelIntent(runtime, input);
+  await classifyChannelIntent(runtime, { ...input, sharedTools: [] });
   const sharedTools = [{ server: "crm", tools: [{ name: "lookup", access: "read" as const }, { name: "create_ticket", access: "write" as const }] }];
-  await isPublicReadIntent(runtime, { ...input, sharedTools });
+  await classifyChannelIntent(runtime, { ...input, sharedTools });
   expect(seen[1]).toEqual(seen[0]!);
   expect(seen[0]!.message).toBe(JSON.stringify({ request: input.message, recent_conversation: null }));
   expect(seen[0]!.systemPrompt).not.toContain("shared_tools");
@@ -29,17 +29,17 @@ test("shared tools add one rule and shared_tools; without them prompt and messag
   expect(seen[2]!.systemPrompt.replace(`${rule}\n`, "")).toBe(seen[0]!.systemPrompt);
   expect(JSON.parse(seen[2]!.message)).toEqual({ request: input.message, recent_conversation: null, shared_tools: sharedTools });
 });
-test("missing classifier never grants a public route", async () => {
-  expect(await isPublicReadIntent({}, input)).toBe(false);
+test("missing classifier falls back to personal_operation", async () => {
+  expect(await classifyChannelIntent({}, input)).toBe("personal_operation");
 });
 
 test("shared operation is accepted only when the host supplies shared tools", async () => {
   const runtime = { completePrompt: async () => '{"intent":"shared_operation"}' };
-  expect(await isPublicReadIntent(runtime, input)).toBe(false);
-  expect(await isPublicReadIntent(runtime, { ...input, sharedTools: [{ server: "crm", tools: [{ name: "submit", access: "write" }] }] })).toBe(true);
+  expect(await classifyChannelIntent(runtime, input)).toBe("personal_operation");
+  expect(await classifyChannelIntent(runtime, { ...input, sharedTools: [{ server: "crm", tools: [{ name: "submit", access: "write" }] }] })).toBe("shared_operation");
 });
 test("shared skill catalog informs routing without granting execution", async () => {
-  await isPublicReadIntent({ completePrompt: async request => {
+  await classifyChannelIntent({ completePrompt: async request => {
     expect(JSON.parse(request.message).shared_skills).toEqual(["code-review"]);
     expect(request.systemPrompt).toContain("技能本身不授予个人凭据或执行权限");
     return '{"intent":"public_read"}';

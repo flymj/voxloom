@@ -33,8 +33,8 @@ async function fixture(kbs = ["manual"]) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "voxloom-personal-kb-")));
   cleanups.push(() => rmSync(root, { recursive: true, force: true }));
   const paths = resolvePaths(root, {}), platform = Registry.open(paths.registryDb); cleanups.push(() => platform.close());
-  const accounts = platform.accounts(), invitation = accounts.createInvitation({ maxUses: 2 });
-  const register = async (username: string) => (await accounts.register({ username, password: "a-secure-password", invitationCode: invitation.code })).user.userId;
+  const accounts = platform.accounts();
+  const register = async (username: string) => (await accounts.register({ username, password: "a-secure-password" })).user.userId;
   const owner = await register("owner"), caller = await register("caller");
   const ownerPaths = prepareAccountTenant(paths, owner).paths, callerPaths = prepareAccountTenant(paths, caller).paths;
   const registry = Registry.open(ownerPaths.registryDb); cleanups.push(() => registry.close());

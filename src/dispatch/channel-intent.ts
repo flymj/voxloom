@@ -49,8 +49,3 @@ export async function classifyChannelIntent(runtime: ChannelIntentCompletion, in
     return sharedTools === undefined ? "personal_operation" : "unavailable";
   } catch { return sharedTools === undefined ? "personal_operation" : "unavailable"; }
 }
-
-export async function isPublicReadIntent(runtime: ChannelIntentCompletion, input: Parameters<typeof classifyChannelIntent>[1]): Promise<boolean> {
-  const intent = await classifyChannelIntent(runtime, input);
-  return intent === "public_read" || intent === "shared_operation";
-}

@@ -38,9 +38,8 @@ test("real registered Chat supplies each initiator's installed static help throu
   const root = realpathSync(mkdtempSync(join(tmpdir(), "chat-plugin-e2e-")));
   cleanups.push(() => removeBuiltinFixture(root));
   const platform = resources(root), accounts = platform.registry.accounts();
-  const invitation = accounts.createInvitation({ maxUses: 2 });
-  const alice = await accounts.register({ username: "alice", password: "long-password-alice", invitationCode: invitation.code });
-  const bob = await accounts.register({ username: "bob", password: "long-password-bob", invitationCode: invitation.code });
+  const alice = await accounts.register({ username: "alice", password: "long-password-alice" });
+  const bob = await accounts.register({ username: "bob", password: "long-password-bob" });
   const control = PersonalControlStore.open(root, { isUserEnabled: id => accounts.getUser(id)?.enabled === true });
   cleanups.push(() => control.close());
   const plugins = new PluginRegistry(control.plugins());

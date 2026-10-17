@@ -1036,13 +1036,6 @@ describe("workbench intake through the coordinator", () => {
     expect(f.ledger.streamRecord(legacy)?.mode ?? "legacy").toBe("legacy");
   }, 120_000);
 
-  test("the personalRunEventStreaming switch turns the workbench stream off too", async () => {
-    const f = await fixture({}, { "MARK-S": "RESULT-S" });
-    const id = wbSubmit(f, "MARK-S");
-    await f.pump(fresh(wbPorts(f, () => true, { streaming: wbStreaming(f), personalRunEventStreaming: () => false })), () => f.deliveries(id).some((d) => d.kind === "result"));
-    expect(f.ledger.streamRecord(id)).toBeNull();
-  }, 60_000);
-
   test("another account, a foreign Agent owner, a different host or a disabled user is refused, never parked and never run", async () => {
     const f = await fixture();
     const cases: Array<[string, Partial<SubmitIntakeInput>, (id: string) => boolean, string]> = [

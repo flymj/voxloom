@@ -265,12 +265,11 @@ async function accounts() {
   const registry = Registry.open(paths.registryDb);
   cleanups.push(() => registry.close());
   const users = registry.accounts();
-  const invitation = users.createInvitation({ maxUses: 2 });
   const leaves = new Map<string, { origin: string; token: string }>();
   const sessions = [];
   const leafPaths = new Map<string, ReturnType<typeof resolvePaths>>();
   for (const username of ["alice", "bobby"]) {
-    const session = await users.register({ invitationCode: invitation.code, username, password: "Account-password-123" });
+    const session = await users.register({ username, password: "Account-password-123" });
     sessions.push(session);
     const leaf = resolvePaths(join(root, username));
     mkdirSync(leaf.root, { recursive: true });

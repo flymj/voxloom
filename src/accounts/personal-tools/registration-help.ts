@@ -33,8 +33,8 @@ export function buildRegistrationGuide(options: RegistrationGuideOptions = {}): 
     "1. 已有账号可直接登录；没有账号时，点击 Console 的「注册帐号」，填写用户名、至少 10 个字符的密码和可选姓名，再点击「注册并登录」。无需邀请码。",
     "2. 登录后进入「我的账号 → 钉钉身份 → 绑定 → 生成绑定码」。绑定码在 10 分钟内有效。",
     "3. 复制页面显示的完整指令「绑定 vlb_…」，发送到刚打开的同一个机器人私聊。使用页面生成的真实指令；不要发送到群里或其他机器人。",
-    "4. 回到 Console，点击「重新读取绑定状态」，核对观察到的钉钉身份确实是本人，再点击「确认绑定」。发送指令本身还没有完成绑定。",
-    "5. 如果已有等待身份验证的原请求，在 15 分钟有效期内完成绑定后可恢复原请求；过期后请重新发起。绑定只确认身份，实际执行仍需相应权限与必要确认。",
+    "4. 机器人回复「绑定成功」即完成绑定，无需回到 Console 确认。",
+    "如果已有等待身份验证的原请求，在 15 分钟有效期内完成绑定后会自动继续；过期后请重新发起。绑定只确认身份，实际执行仍需相应权限与必要确认。",
     "个人工作账号插件共三项：",
     ...REGISTRATION_PLUGIN_DESCRIPTIONS.map(plugin => `- ${plugin.name}：${plugin.description}`),
     "只在需要相应服务时，按需到「我的账号」连接你自己的工作账号；无需一次连接全部插件。插件说明、注册、身份绑定和账号连接都不授予额外的操作权限。",
@@ -44,7 +44,7 @@ export function buildRegistrationGuide(options: RegistrationGuideOptions = {}): 
 
 /** Pass `delivered` only after delivery to the verified initiating sender succeeds; never infer it from an attempt. */
 export function buildRegistrationGroupReply(options: RegistrationGroupReplyOptions): string {
-  if (options.status === "delivered") return "注册和绑定步骤已私聊发送给本次请求的发起人。请在刚打开的当前机器人私聊中查看，核对本人身份并完成确认后再继续。";
+  if (options.status === "delivered") return "注册和绑定步骤已私聊发送给本次请求的发起人。请在当前机器人私聊中查看；机器人回复「绑定成功」后，原请求会在 15 分钟有效期内自动继续。";
   const failure = options.status === "failed"
     ? "注册和绑定步骤未能私聊送达。"
     : "当前无法确认本次发起人的可用私聊地址，因此没有发送私信。";

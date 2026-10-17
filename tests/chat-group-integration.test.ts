@@ -57,9 +57,8 @@ test("shared group handoff crosses the real worker and dispatcher with authored 
   cleanups.push(() => rmSync(root, { recursive: true, force: true }));
   const platform = resources(root);
   const accounts = platform.registry.accounts();
-  const invitation = accounts.createInvitation({ maxUses: 2 });
-  const alice = (await accounts.register({ username: "alice", password: "alice-fixture-password", invitationCode: invitation.code })).user;
-  const bob = (await accounts.register({ username: "bob", password: "bob-fixture-password", invitationCode: invitation.code })).user;
+  const alice = (await accounts.register({ username: "alice", password: "alice-fixture-password" })).user;
+  const bob = (await accounts.register({ username: "bob", password: "bob-fixture-password" })).user;
   const worker = resources(prepareAccountTenant(platform.paths, alice.userId).root);
   const definitions = ["研究助手", "Code Reviewer"].map(displayName => worker.registry.createAgent({
     displayName, instructions: "Discuss the shared Room with its members.", modelId: "fixture:model", pzoneAccess: "public",

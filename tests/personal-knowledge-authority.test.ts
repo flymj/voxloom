@@ -24,8 +24,7 @@ async function fixture() {
   const platform = Registry.open(paths.registryDb);
   cleanups.push(() => platform.close());
   const accounts = platform.accounts();
-  const invitation = accounts.createInvitation({ maxUses: 1 });
-  const owner = (await accounts.register({ username: "owner", password: "a-secure-password", invitationCode: invitation.code })).user.userId;
+  const owner = (await accounts.register({ username: "owner", password: "a-secure-password" })).user.userId;
   const ownerPaths = prepareAccountTenant(paths, owner).paths;
   const registry = Registry.open(ownerPaths.registryDb);
   cleanups.push(() => registry.close());

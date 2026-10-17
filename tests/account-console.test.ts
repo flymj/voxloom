@@ -21,13 +21,12 @@ async function fixture() {
   const registry = Registry.open(paths.registryDb);
   cleanups.push(() => registry.close());
   const accounts = registry.accounts();
-  const invitation = accounts.createInvitation({ maxUses: 2 });
   const leaves = new Map<string, { origin: string; token: string }>();
   const stores = new Map<string, Registry>();
   const dispatches: Array<{ owner: string; method: string; params?: Record<string, unknown> }> = [];
   const sessions = [];
   for (const username of ["alice", "bobby"]) {
-    const session = await accounts.register({ invitationCode: invitation.code, username, password: "Account-password-123" });
+    const session = await accounts.register({ username, password: "Account-password-123" });
     sessions.push(session);
     const leafPaths = resolvePaths(join(root, username));
     mkdirSync(leafPaths.root, { recursive: true });

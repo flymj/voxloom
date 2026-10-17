@@ -1046,7 +1046,6 @@ export async function startAdminConsole(options: {
           // The loader ignores the revision; the coordinator compares the loaded revision itself.
           loadAgent: (ref) => loadTenantAgentDefinition(options.paths, { ...ref, revision: 0 }),
           policyFor: () => defaultPersonalTaskPolicy(),
-          personalRunEventStreaming: () => readSettings(options.paths).personalRunEventStreaming,
           streaming: createChannelStreamingPorts({
             service: personalService,
             getConnection: (connectionId, userId) => {
@@ -1519,7 +1518,7 @@ async function handleRequest(
     if (request.method === "GET" && url.pathname === "/api/admin/v1/session") {
       return jsonResponse(200, { operator: true, user: null });
     }
-    if (accounts.worker && /^\/api\/admin\/v1\/(users|invitations|groups)(?:\/|$)/u.test(url.pathname)) {
+    if (accounts.worker && /^\/api\/admin\/v1\/(users|groups)(?:\/|$)/u.test(url.pathname)) {
       return jsonResponse(403, { code: "operator_required", message: "Platform administration is unavailable in account workers." });
     }
     if (accounts.worker && /^\/api\/admin\/v1\/(?:provisions|knowledge\/catalog)(?:\/|$)/u.test(url.pathname)) {

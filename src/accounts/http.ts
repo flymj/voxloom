@@ -9,7 +9,6 @@ const loginSchema = z.object({
   password: z.string().min(1).max(256),
 }).strict();
 const registerSchema = loginSchema.extend({
-  invitationCode: z.string().max(128).optional(),
   displayName: z.string().trim().min(1).max(120).optional(),
 }).strict();
 

@@ -18,9 +18,8 @@ async function fixture() {
   db.exec(ACCOUNT_SCHEMA);
   databases.push(db);
   const store = new AccountStore(db);
-  const invitation = store.createInvitation({ maxUses: 2 });
-  const alice = await store.register({ invitationCode: invitation.code, username: "alice", password: PASSWORD });
-  const bob = await store.register({ invitationCode: invitation.code, username: "bobby", password: PASSWORD });
+  const alice = await store.register({ username: "alice", password: PASSWORD });
+  const bob = await store.register({ username: "bobby", password: PASSWORD });
   return { db, store, alice, bob, http: new AccountHttp(store, ORIGIN) };
 }
 

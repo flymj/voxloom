@@ -35,8 +35,7 @@ test("parent-directory tree link on release/1.2: preview lists nested skills wit
   const root = join(git.base, "platform"); mkdirSync(root);
   const paths = resolvePaths(root);
   const accounts = f.registry.accounts();
-  const invitation = accounts.createInvitation({ maxUses: 1 });
-  const x = (await accounts.register({ invitationCode: invitation.code, username: "sourcex", password: "Account-password-123" })).user;
+  const x = (await accounts.register({ username: "sourcex", password: "Account-password-123" })).user;
   const xRoot = join(root, "users", x.userId); mkdirSync(xRoot, { recursive: true });
   const handler = createSkillLibraryHandler({ kind: "worker", root: xRoot, accountId: x.userId, sourceResolver: git.resolver });
   const api = async (path: string, method = "GET", body?: unknown) => {

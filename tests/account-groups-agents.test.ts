@@ -15,7 +15,7 @@ function open() {
 }
 async function user(registry: Registry, username: string) {
   const accounts = registry.accounts();
-  return (await accounts.register({ invitationCode: accounts.createInvitation({ maxUses: 9 }).code, username, password: "Password-123456" })).user.userId;
+  return (await accounts.register({ username, password: "Password-123456" })).user.userId;
 }
 const ref = (ownerAccountId: string, agentId: string) => ({ ownerAccountId, agentId });
 const code = (fn: () => unknown) => { try { fn(); return null; } catch (error) { return error instanceof AccountError ? error.code : "other"; } };

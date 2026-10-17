@@ -118,7 +118,6 @@ export interface ChannelTaskCoordinatorPorts {
     /** Workbench only: pending approvals (task), the owner's decision (decideApproval) and the latest host step (trace). Without them a workbench task shows no card or step. */
     & Partial<Pick<PersonalToolsService, "task" | "decideApproval" | "trace" | "decideMcpConfirmation" | "decideSelfConfirmation">>;
   streaming?: ChannelStreamingPorts;
-  personalRunEventStreaming?: () => boolean;
   /** Completion-only Q&A with host-scoped conversation knowledge. It MUST expose no execution tools. */
   guestAnswer?: (input: { intake: IntakeView; agent: AgentDefinition; text: string; images?: readonly RuntimeImageAttachment[]; senderContext?: { bound: true; taskDenialReason: string } }) => Promise<ChannelGuestAnswer>;
   /** Operator-configured reachable Console origin, never a value from the incoming message. */
@@ -512,7 +511,6 @@ export class ChannelTaskCoordinator {
     try {
       // An explicitly requested robot copy retains the established delivery plan.
       if (intake.resultRobot !== null) return { mode: "legacy", streamId };
-      if (this.#p.personalRunEventStreaming?.() === false) return { mode: "legacy", streamId };
       const persisted = this.#p.ledger.streamRecord(streamId);
       if (persisted !== null) return { mode: persisted.mode, streamId };
       const s = this.#p.streaming;

@@ -89,12 +89,11 @@ async function accountsFixture() {
   const root = tempRoot(), paths = resolvePaths(join(root, "platform"), {});
   const registry = Registry.open(paths.registryDb);
   cleanups.push(() => registry.close());
-  const invitation = registry.accounts().createInvitation({ maxUses: 2 });
   const leaves = new Map<string, AdminConsoleHost>();
   const ensured: string[] = [];
   const tenants = [];
   for (const [username, amount] of [["alice", 11], ["bobby", 29]] as const) {
-    const session = await registry.accounts().register({ invitationCode: invitation.code, username, password: "Account-password-123" });
+    const session = await registry.accounts().register({ username, password: "Account-password-123" });
     const tenantRoot = join(root, username), store = openStore(tenantRoot), trace = seed(store, amount);
     const privateTrace = seed(store, amount, `${username}-only`, `${username}-runtime`);
     const host = await worker(tenantRoot);

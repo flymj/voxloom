@@ -150,7 +150,7 @@ async function fixture() {
     cleanup.push(() => removeAccountTestRoot(root));
     const paths = resolvePaths(join(root, "platform"), {});
     const registry = Registry.open(paths.registryDb); cleanup.push(() => registry.close());
-    const accounts = registry.accounts(), invitation = accounts.createInvitation({ maxUses: 2 });
+    const accounts = registry.accounts();
     const leaves = new Map<string, { origin: string; token: string }>();
     const stores = new Map<string, Registry>();
     const sessions: Session[] = [];
@@ -162,7 +162,7 @@ async function fixture() {
       return { config: { providers: { offline: { label: "Offline fixture" } }, catalog: { "offline:model": { provider: "offline" } } } };
     };
     for (const username of ["alice", "bobby"]) {
-      const session = await accounts.register({ username, displayName: "Same account name", password: "Disposable-fixture-password-123", invitationCode: invitation.code });
+      const session = await accounts.register({ username, displayName: "Same account name", password: "Disposable-fixture-password-123" });
       sessions.push(session);
       const layout = prepareAccountTenant(paths, session.user.userId);
       const store = Registry.open(layout.paths.registryDb); stores.set(session.user.userId, store); cleanup.push(() => store.close());

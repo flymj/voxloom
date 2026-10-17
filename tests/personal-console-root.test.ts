@@ -28,8 +28,8 @@ test("normal console resolves trusted configured root alias for cached personal 
   }
   const { canonical, alias } = roots();
   const registry = Registry.open(resolvePaths(alias, {}).registryDb); cleanups.push(() => registry.close());
-  const accounts = registry.accounts(), invitation = accounts.createInvitation();
-  const session = await accounts.register({ username: "caller", password: "Account-password-123", invitationCode: invitation.code });
+  const accounts = registry.accounts();
+  const session = await accounts.register({ username: "caller", password: "Account-password-123" });
   const store = PersonalControlStore.open(canonical, { isUserEnabled: id => accounts.getUser(id)?.enabled === true });
   cleanups.push(() => store.close());
   // Synthetic cached identity fixture; does not perform or claim live DWS authentication.

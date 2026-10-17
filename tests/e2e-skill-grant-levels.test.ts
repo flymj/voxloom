@@ -26,8 +26,7 @@ test("skill-library grant: write needs grant:skill:write, high needs grant:skill
   cleanups.push(() => rmSync(root, { recursive: true, force: true }));
   const paths = resolvePaths(root);
   const accounts = f.registry.accounts();
-  const invitation = accounts.createInvitation({ maxUses: 1 });
-  const x = (await accounts.register({ invitationCode: invitation.code, username: "sourcex", password: "Account-password-123" })).user;
+  const x = (await accounts.register({ username: "sourcex", password: "Account-password-123" })).user;
   mkdirSync(join(root, "users", x.userId), { recursive: true });
 
   // X's library starts with a skill whose Bash allowance is detected as write.

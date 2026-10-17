@@ -28,7 +28,6 @@ const messages = Object.freeze({
   conflict: "内容已变化，请核对最新版本。",
   not_found: "请求的资源已不存在。",
   USERNAME_TAKEN: "用户名已被使用，请换一个。",
-  INVALID_INVITATION: "邀请码无效、已到期或已用尽，请联系管理员。",
   INVALID_CREDENTIALS: "用户名或密码不正确，请重新登录。",
   INVALID_INPUT: "请检查输入内容。",
   CHALLENGE_NOT_FOUND: "绑定请求已不存在，请重新读取绑定状态。",
@@ -221,7 +220,7 @@ export function responseError(status: number, payload: unknown): ApiError {
   const rawIndex = payload !== null && typeof payload === "object" ? (payload as { index?: unknown }).index : undefined;
   const index = typeof rawIndex === "number" && Number.isSafeInteger(rawIndex) && rawIndex >= 0 ? rawIndex : undefined;
   // An allowlisted server code wins over the 401 default: the auth endpoints
-  // report wrong passwords and bad invitations at status 401, and telling the
+  // report wrong passwords at status 401, and telling the
   // user their login expired when the password was wrong misdirects them.
   const allowlisted = typeof raw === "string" && Object.hasOwn(messages, raw) ? raw : undefined;
   const code = allowlisted ?? (status === 401 ? "unauthorized" : raw);

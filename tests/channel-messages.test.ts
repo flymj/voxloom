@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import {
-  accountNeededText, approvalNeededText, BINDING_EXPIRED_TEXT, PENDING_BINDING_TEXT, failureText, groupSafeStatus, questionText, rejectionText, resultText,
+  accountNeededText, approvalNeededText, BINDING_EXPIRED_TEXT, failureText, groupSafeStatus, questionText, rejectionText, resultText,
 } from "../src/accounts/personal-tools/channel-messages.ts";
 
 const REASONS = ["runtime_failed", "runtime_partial", "runtime_cancelled", "executor_disconnected", "executor_unavailable", "executor_run_failed",
@@ -33,11 +33,10 @@ test("every reason has a specific sentence with the code, the short id and the t
 });
 
 test("rejections are fixed texts and an unknown code still shows the code", () => {
-  for (const code of ["sender_unbound", "sender_not_allowed", "agent_unavailable", "agent_changed", "input_invalid", "rehearsal_mode", "service_unavailable"]) {
+  for (const code of ["sender_not_allowed", "agent_unavailable", "agent_changed", "input_invalid", "rehearsal_mode", "service_unavailable"]) {
     expect(rejectionText(code)).not.toContain("undefined");
     expect(rejectionText(code)).not.toContain(code);
   }
-  expect(rejectionText("sender_unbound")).toContain("绑定 vlb_");
   expect(rejectionText("sender_not_allowed")).toContain("你的身份已绑定");
   expect(rejectionText("sender_not_allowed")).toContain("任务权限");
   expect(rejectionText("agent_changed")).toContain("Agent 配置刚更新，请重发");
@@ -73,14 +72,7 @@ test("follow-up notices are fixed texts keyed by reason code", () => {
   expect(c7Rejection("reply_refused")).toContain("回复");
 });
 
-test("parked-intake notices name the 15 minutes and only Console labels that exist", () => {
-  expect(PENDING_BINDING_TEXT).toContain("15 分钟");
-  expect(PENDING_BINDING_TEXT).toContain("自动继续");
+test("the binding-expired notice names the 15 minutes", () => {
   expect(BINDING_EXPIRED_TEXT).toContain("15 分钟");
   expect(BINDING_EXPIRED_TEXT).toContain("重新发送");
-  expect(PENDING_BINDING_TEXT).not.toContain("「设置」");
-  for (const label of ["我的账号", "钉钉身份绑定", "生成绑定码"]) {
-    expect(PENDING_BINDING_TEXT).toContain(`「${label}」`);
-    expect(Bun.spawnSync(["grep", "-rlF", `"${label}"`, "src/admin/console/client"]).stdout.toString().trim()).not.toBe("");
-  }
 });

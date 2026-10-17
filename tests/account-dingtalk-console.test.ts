@@ -17,9 +17,8 @@ test("the real console keeps the full binding lifecycle in the platform account 
   const registry = Registry.open(paths.registryDb);
   cleanups.push(() => registry.close());
   const accounts = registry.accounts();
-  const invitation = accounts.createInvitation({ maxUses: 2 });
-  const alice = await accounts.register({ username: "alice", password: "Alice-password-123", invitationCode: invitation.code });
-  const bob = await accounts.register({ username: "bobby", password: "Bobby-password-123", invitationCode: invitation.code });
+  const alice = await accounts.register({ username: "alice", password: "Alice-password-123" });
+  const bob = await accounts.register({ username: "bobby", password: "Bobby-password-123" });
   let workerCalls = 0;
   const server = await startAdminConsole({ paths, port: 0, token: "test-operator-token-not-used", accountWorkers: {
     ensure: async () => { workerCalls++; throw new Error("Binding must not be proxied to an account worker"); },

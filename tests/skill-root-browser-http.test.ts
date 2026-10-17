@@ -73,7 +73,7 @@ test("private account workers deny directory browsing even inside their own proj
 test("authenticated participant cookie cannot browse directories or start an account worker", async () => {
   const f = await fixture(true), child = join(f.projects, "团队 shared"); mkdirSync(child);
   const platform = resolvePaths(join(f.base, "platform"), {}), registry = Registry.open(platform.registryDb); cleanups.push(() => registry.close());
-  const accounts = registry.accounts(), invitation = accounts.createInvitation({ maxUses: 1 }), session = await accounts.register({ invitationCode: invitation.code, username: "browser-user", password: "Browser-test-password-123" });
+  const accounts = registry.accounts(), session = await accounts.register({ username: "browser-user", password: "Browser-test-password-123" });
   const ensured: string[] = [], workers = { ensure: async (userId: string) => { ensured.push(userId); return { origin: f.host.origin, token: f.host.token }; }, reconcile: async () => {}, close: async () => {} };
   const parent = await startAdminConsole({ paths: platform, hostname: "127.0.0.1", port: 0, token: "parent-browse-0123456789", accountWorkers: workers, runtimeConfig: async () => ({}) }); cleanups.push(parent.stop);
   const headers = { cookie: "voxloom_session=" + session.sessionToken, "x-voxloom-account-id": session.user.userId };

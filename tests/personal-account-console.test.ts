@@ -15,9 +15,9 @@ async function fixture(withPolicy = false) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "personal-account-console-")));
   cleanups.push(() => removeAccountTestRoot(root));
   const paths = resolvePaths(root, {}); const registry = Registry.open(paths.registryDb); cleanups.push(() => registry.close());
-  const accounts = registry.accounts(), invitation = accounts.createInvitation({ maxUses: 2 });
-  const a = await accounts.register({ username: "alice", password: "Account-password-123", invitationCode: invitation.code });
-  const b = await accounts.register({ username: "bobby", password: "Account-password-123", invitationCode: invitation.code });
+  const accounts = registry.accounts();
+  const a = await accounts.register({ username: "alice", password: "Account-password-123" });
+  const b = await accounts.register({ username: "bobby", password: "Account-password-123" });
   const tenantRoot = join(root, "users", a.user.userId); mkdirSync(tenantRoot, { recursive: true, mode: 0o700 });
   const tenant = Registry.open(join(tenantRoot, "registry.sqlite")); cleanups.push(() => tenant.close());
   const agent = tenant.createAgent({ displayName: "Private assistant", modelId: "local:model", pzoneAccess: "off" });

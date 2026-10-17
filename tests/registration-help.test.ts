@@ -5,13 +5,13 @@ import {
   REGISTRATION_PLUGIN_DESCRIPTIONS,
 } from "../src/accounts/personal-tools/registration-help.ts";
 
-test("registration help gives the real self-service flow and confirms the same robot identity before binding", () => {
+test("registration help gives the real self-service flow and completes binding on the robot side", () => {
   const guide = buildRegistrationGuide();
   for (const fact of ["已有账号", "直接登录", "无需邀请码", "注册帐号", "用户名", "至少 10 个字符", "可选姓名", "注册并登录",
-    "我的账号 → 钉钉身份 → 绑定 → 生成绑定码", "10 分钟", "完整指令", "绑定 vlb_…", "同一个机器人", "刚打开", "重新读取绑定状态", "本人", "确认绑定", "15 分钟", "恢复"]) {
+    "我的账号 → 钉钉身份 → 绑定 → 生成绑定码", "10 分钟", "完整指令", "绑定 vlb_…", "同一个机器人", "刚打开", "绑定成功", "无需回到 Console", "15 分钟", "自动继续"]) {
     expect(guide).toContain(fact);
   }
-  expect(guide.indexOf("重新读取绑定状态")).toBeLessThan(guide.indexOf("确认绑定"));
+  for (const stale of ["重新读取绑定状态", "确认绑定", "核对"]) expect(guide).not.toContain(stale);
   expect(guide).toContain("请向运营者索取你能访问的 Console 地址");
   expect(guide).not.toMatch(/https?:\/\//u);
 });

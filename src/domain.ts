@@ -560,9 +560,6 @@ export interface ConversationInstallation {
   pinnedAgentRevision: number | null;
   codingWorkspaceId: string | null;
   repositoryBindings: InstallationRepositoryBinding[];
-  // Dormant since schema v13: the KnowLoom binding moved onto the Agent
-  // definition; the column stays for migration provenance only.
-  knowloomKb: string | null;
   replyMode: "mention_only" | "adaptive";
   taskMode: "conversation" | "private_task";
   webAccessEnabled: boolean;

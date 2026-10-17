@@ -31,7 +31,6 @@ function setup() {
   const store = GrantStore.open(paths.root);
   cleanups.push(() => store.close());
   const accounts = registry.accounts();
-  const invitation = accounts.createInvitation({ maxUses: 3 });
   const users = new Map<string, AccountUser>();
   const agent = registry.createAgent({ displayName: "Helper", instructions: "x", modelId: "fixture:model", capabilityPacks: ["assistant"] });
   registry.createConnection({ connectionId: "c1", displayName: "Chat", clientId: "app", robotCode: "robot", secretRef: "unused", secretGeneration: 1 });
@@ -53,7 +52,7 @@ function setup() {
   const as = (user: string | null, method: string, path: string, headers: Record<string, string> = {}, body?: unknown) =>
     authHttp.handle(new Request(`${ORIGIN}${path}`, { method, headers: { ...(user === null ? {} : { "x-test-user": user }), origin: ORIGIN, "content-type": "application/json", ...headers }, ...(body === undefined ? {} : { body: JSON.stringify(body) }) }))!;
   const makeUser = async (name: string): Promise<string> => {
-    const session = await accounts.register({ invitationCode: invitation.code, username: name, password: "Account-password-123" });
+    const session = await accounts.register({ username: name, password: "Account-password-123" });
     users.set(session.user.userId, session.user);
     return session.user.userId;
   };

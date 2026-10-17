@@ -51,28 +51,11 @@ test("registration without an invitation establishes an HttpOnly session without
   const me = (await http.handle(request("me", undefined, cookie.split(";")[0])))!;
   expect(me.status).toBe(200);
   expect((await me.json() as { user: { userId: string } }).user.userId).toBe(body.user.userId);
-  expect(store.listInvitations()).toEqual([]);
 });
 
-test("HTTP registration ignores bounded legacy invitation codes regardless of their state", async () => {
-  const { db, store, http } = fixture();
-  const expired = store.createInvitation({ expiresAt: Date.now() + 60_000 });
-  db.query("UPDATE account_invitations SET expires_at=0 WHERE invitation_id=?").run(expired.invitationId);
-  const revoked = store.createInvitation(); store.revokeInvitation(revoked.invitationId);
-  const exhausted = store.createInvitation();
-  db.query("UPDATE account_invitations SET uses=max_uses WHERE invitation_id=?").run(exhausted.invitationId);
-  const before = store.listInvitations();
-  for (const [index, invitationCode] of [expired.code, revoked.code, exhausted.code, "not-a-token", "", "x".repeat(128)].entries()) {
-    const response = await http.handle(request("register", { username: `legacy_${index}`, password: "Legacy-password-123", invitationCode }));
-    expect(response?.status).toBe(201);
-    expect(http.user(request("me", undefined, response!.headers.get("set-cookie")!.split(";")[0]))?.username).toBe(`legacy_${index}`);
-  }
-  expect(store.listInvitations()).toEqual(before);
-});
-
-test("HTTP registration bounds legacy fields and rejects identity or role injection", async () => {
+test("HTTP registration rejects the removed invitationCode field and identity or role injection", async () => {
   const { store, http } = fixture();
-  for (const fields of [{ invitationCode: null }, { invitationCode: 123 }, { invitationCode: "x".repeat(129) }, { userId: "victim" }, { role: "admin" }]) {
+  for (const fields of [{ invitationCode: "legacy" }, { userId: "victim" }, { role: "admin" }]) {
     const response = await http.handle(request("register", { username: "alice", password: "Alice-password-123", ...fields }));
     expect(response?.status).toBe(400);
   }
@@ -93,7 +76,6 @@ test("registration failures remain rate limited without invitations", async () =
 test("logout revokes the cookie and old session, and credentials support a fresh login", async () => {
   const { store, http } = fixture();
   const session = await store.register({
-    invitationCode: store.createInvitation().code,
     username: "alice",
     password: "Alice-password-123",
   });
@@ -110,9 +92,8 @@ test("logout revokes the cookie and old session, and credentials support a fresh
 
 test("switching accounts revokes only the previous browser session", async () => {
   const { store, http } = fixture();
-  const invitation = store.createInvitation({ maxUses: 2 });
-  const alice = await store.register({ invitationCode: invitation.code, username: "alice", password: "Alice-password-123" });
-  const bob = await store.register({ invitationCode: invitation.code, username: "bobby", password: "Bobby-password-123" });
+  const alice = await store.register({ username: "alice", password: "Alice-password-123" });
+  const bob = await store.register({ username: "bobby", password: "Bobby-password-123" });
   const switched = await http.handle(request("login", { username: "bobby", password: "Bobby-password-123" }, `voxloom_session=${alice.sessionToken}`));
   expect(switched!.status).toBe(200);
   expect(store.getSession(alice.sessionToken)).toBeNull();
@@ -121,7 +102,7 @@ test("switching accounts revokes only the previous browser session", async () =>
 
 test("a stale-tab logout cannot revoke the new account cookie", async () => {
   const { store, http } = fixture();
-  const bob = await store.register({ invitationCode: store.createInvitation().code, username: "bobby", password: "Bobby-password-123" });
+  const bob = await store.register({ username: "bobby", password: "Bobby-password-123" });
   const stale = request("logout", {}, `voxloom_session=${bob.sessionToken}`);
   stale.headers.set("x-voxloom-account-id", "previous-alice-account");
   const response = await http.handle(stale);
@@ -132,7 +113,7 @@ test("a stale-tab logout cannot revoke the new account cookie", async () => {
 
 test("failed account switching leaves the current browser session valid", async () => {
   const { store, http } = fixture();
-  const alice = await store.register({ invitationCode: store.createInvitation().code, username: "alice", password: "Alice-password-123" });
+  const alice = await store.register({ username: "alice", password: "Alice-password-123" });
   const failed = await http.handle(request("login", { username: "bobby", password: "Invalid-password-123" }, `voxloom_session=${alice.sessionToken}`));
   expect(failed!.status).toBe(401);
   expect(store.getSession(alice.sessionToken)?.userId).toBe(alice.user.userId);
@@ -152,15 +133,13 @@ test("auth mutations require JSON content type regardless of origin", async () =
   expect(notJson!.status).toBe(415);
 });
 
-test("registration cannot choose its identity or role and never spends the invitation", async () => {
+test("registration cannot choose its identity or role", async () => {
   const { store, http } = fixture();
-  const invitation = store.createInvitation();
   const response = (await http.handle(request("register", {
-    invitationCode: invitation.code, username: "alice", password: "Alice-password-123", role: "admin", userId: "victim",
+    username: "alice", password: "Alice-password-123", role: "admin", userId: "victim",
   })))!;
   expect(response.status).toBe(400);
   expect(store.listUsers()).toHaveLength(0);
-  expect(store.listInvitations()[0]!.uses).toBe(0);
 });
 
 test("authentication rejects malformed and oversized streamed bodies without echoing input", async () => {

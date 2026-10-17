@@ -24,7 +24,7 @@ async function fixture() {
   cleanups.push(() => { registry.close(); rmSync(root, { recursive: true, force: true }); });
   const accounts = registry.accounts();
   const register = async (username: string) =>
-    (await accounts.register({ invitationCode: accounts.createInvitation({ maxUses: 5 }).code, username, password: "Password-123456" })).user.userId;
+    (await accounts.register({ username, password: "Password-123456" })).user.userId;
   const source = await register("source");
   const target = await register("target");
   mkdirSync(join(root, "users", source, "knowloom"), { recursive: true });
@@ -95,7 +95,7 @@ test("unchanged entitlement is not re-issued, even across a root restart", async
 test("non-members and disabled accounts get nothing", async () => {
   const f = await fixture();
   f.provide();
-  const outsider = (await f.accounts.register({ invitationCode: f.accounts.createInvitation().code, username: "outsider", password: "Password-123456" })).user.userId;
+  const outsider = (await f.accounts.register({ username: "outsider", password: "Password-123456" })).user.userId;
   const p = f.provisioner();
   await p.reconcile();
   expect(p.entitlements(outsider)).toEqual([]);

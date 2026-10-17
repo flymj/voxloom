@@ -112,7 +112,7 @@ async function fixture(options: { scripts?: Record<string, Step[]>; maxTaskRunti
   const kbSecret = "UPSTREAM-KNOWLEDGE-" + "z".repeat(40);
   if (options.realKnowledge) {
     const accounts = registry.accounts();
-    userId = (await accounts.register({ invitationCode: accounts.createInvitation({ maxUses: 1 }).code, username: "researcher", password: "Fixture-password-1234" })).user.userId;
+    userId = (await accounts.register({ username: "researcher", password: "Fixture-password-1234" })).user.userId;
     const tenant = prepareAccountTenant(paths, userId);
     agentRegistry = Registry.open(tenant.paths.registryDb); cleanups.push(() => agentRegistry.close());
     const kb = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(request) {

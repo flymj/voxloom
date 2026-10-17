@@ -26,9 +26,8 @@ async function fixture() {
   cleanups.push(() => rmSync(root,{recursive:true,force:true}));
   const paths = resolvePaths(root), registry = Registry.open(paths.registryDb);
   cleanups.push(() => registry.close());
-  const invitation = registry.accounts().createInvitation({maxUses:2});
-  const sourceAccount = (await registry.accounts().register({invitationCode:invitation.code,username:"source",password:"Account-password-123"})).user;
-  const requester = (await registry.accounts().register({invitationCode:invitation.code,username:"requester",password:"Account-password-123"})).user;
+  const sourceAccount = (await registry.accounts().register({username:"source",password:"Account-password-123"})).user;
+  const requester = (await registry.accounts().register({username:"requester",password:"Account-password-123"})).user;
   const sourcePaths = prepareAccountTenant(paths,sourceAccount.userId).paths;
   prepareAccountTenant(paths,requester.userId);
   const agent = registry.createAgent({displayName:"Group",modelId:"fixture.model",instructions:"Go"});

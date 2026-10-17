@@ -18,7 +18,6 @@ async function open(view: "accounts" | "groups" | "agents", extra?: (path: strin
   const h = await featureHarness("./features/access/index.ts", "createAccessPage", async (path, options) => {
     const custom = extra?.(path, options); if (custom !== undefined) return custom;
     if (path === "/users") return users;
-    if (path === "/invitations") return [];
     if (path === "/groups" && !options?.method) return [group];
     if (path === "/groups/g%2F1" && !options?.method) return detail([row("a1", "文档助手", "o1"), { ownerAccountId: "o1", agentId: "gone", missing: true }]);
     if (path === "/agent-catalog") return { agents: catalog };

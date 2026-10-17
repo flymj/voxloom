@@ -191,7 +191,7 @@ describe("navigation convergence", () => {
   });
 
   test("initial load, refresh and navigation from outside secondary controls never claim focus", async () => {
-    const h = await operatorHarness(path => path.endsWith("/users") || path.endsWith("/invitations") ? Promise.resolve(Response.json([])) : undefined);
+    const h = await operatorHarness(path => path.endsWith("/users") ? Promise.resolve(Response.json([])) : undefined);
     h.location.hash = "#access/accounts"; await tick();
     expect(h.document.activeElement).toBeNull(); const outside = h.button("切换到个人账号"); outside.focus();
     h.button("用户组").click(); await tick(); expect(h.document.activeElement === outside).toBe(true);
@@ -323,7 +323,7 @@ describe("navigation convergence", () => {
   });
 
   test("same-root subview navigation retains the live draft on Stay, scrubs on Discard, and preserves Back/Forward", async () => {
-    const h = await operatorHarness(path => path.endsWith("/groups") || path.endsWith("/users") || path.endsWith("/invitations") ? Promise.resolve(Response.json([])) : undefined);
+    const h = await operatorHarness(path => path.endsWith("/groups") || path.endsWith("/users") ? Promise.resolve(Response.json([])) : undefined);
     h.button("用户与授权").click(); await tick(); h.button("用户组").click(); await tick();
     h.button("新建用户组").click(); await tick(); h.input("group-name", "Keep group draft");
     const page = h.root.querySelectorAll("*").find(node => node.getAttribute("data-feature") === "accessGroups")!;

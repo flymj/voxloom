@@ -11,9 +11,8 @@ async function fixture() {
   const db = new Database(":memory:"); databases.push(db);
   db.exec("PRAGMA foreign_keys=ON"); db.exec(ACCOUNT_SCHEMA);
   const store = new AccountStore(db);
-  const invitation = store.createInvitation({ maxUses: 2 });
-  const alice = await store.register({ username: "alice", password: "Alice-password-123", invitationCode: invitation.code });
-  const bob = await store.register({ username: "bobby", password: "Bobby-password-123", invitationCode: invitation.code });
+  const alice = await store.register({ username: "alice", password: "Alice-password-123" });
+  const bob = await store.register({ username: "bobby", password: "Bobby-password-123" });
   return { db, store, alice, bob, http: new AccountHttp(store, origin) };
 }
 function request(session: AccountSession | null, suffix = "", method = "GET", body?: unknown) {

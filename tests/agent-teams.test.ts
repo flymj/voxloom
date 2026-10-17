@@ -80,7 +80,7 @@ test("TeamResolver: first enabled coordinated team, member lookup, 5 s cache, fa
   const paths = resolvePaths(root);
   const platform = open(paths.registryDb);
   const accounts = platform.accounts();
-  const user = (await accounts.register({ invitationCode: accounts.createInvitation({ maxUses: 9 }).code, username: "alice", password: "Password-123456" })).user.userId;
+  const user = (await accounts.register({ username: "alice", password: "Password-123456" })).user.userId;
   const file = join(root, "users", user, "registry.sqlite");
   let clock = 1_000_000;
   const resolver = new TeamResolver(paths, accounts, () => clock);
@@ -188,7 +188,7 @@ test("TeamResolver.teamsOfFresh bypasses the cache and throws on a failed read; 
   const paths = resolvePaths(root);
   const platform = open(paths.registryDb);
   const accounts = platform.accounts();
-  const user = (await accounts.register({ invitationCode: accounts.createInvitation({ maxUses: 9 }).code, username: "bob", password: "Password-123456" })).user.userId;
+  const user = (await accounts.register({ username: "bob", password: "Password-123456" })).user.userId;
   const resolver = new TeamResolver(paths, accounts, () => 1_000_000);
   // No tenant registry: nothing to read is "no teams", an unknown / disabled owner is a failure.
   expect(resolver.teamsOfFresh(user)).toEqual([]);
@@ -205,7 +205,7 @@ test("TeamResolver.teamsOfFresh bypasses the cache and throws on a failed read; 
   expect(resolver.teamsOf(user).length).toBeGreaterThan(0);
   expect(resolver.coordinatedEnabledTeams(user, "c").map(t => t.teamId)).toEqual([one.teamId, two.teamId]);
   // An unreadable registry is a thrown failure (never "no teams"), while the cached lookup degrades to nothing.
-  const other = (await accounts.register({ invitationCode: accounts.createInvitation({ maxUses: 9 }).code, username: "carol", password: "Password-123456" })).user.userId;
+  const other = (await accounts.register({ username: "carol", password: "Password-123456" })).user.userId;
   mkdirSync(join(root, "users", other), { recursive: true });
   writeFileSync(join(root, "users", other, "registry.sqlite"), "this is not a sqlite database");
   expect(() => resolver.teamsOfFresh(other)).toThrow();

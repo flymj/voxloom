@@ -32,9 +32,8 @@ test("share a subset of X's library to a group, see it in a foreground run and a
   cleanups.push(() => rmSync(root, { recursive: true, force: true }));
   const paths = resolvePaths(root);
   const accounts = f.registry.accounts();
-  const invitation = accounts.createInvitation({ maxUses: 2 });
-  const x = (await accounts.register({ invitationCode: invitation.code, username: "sourcex", password: "Account-password-123" })).user;
-  const member = (await accounts.register({ invitationCode: invitation.code, username: "membery", password: "Account-password-123" })).user;
+  const x = (await accounts.register({ username: "sourcex", password: "Account-password-123" })).user;
+  const member = (await accounts.register({ username: "membery", password: "Account-password-123" })).user;
   mkdirSync(join(root, "users", x.userId), { recursive: true });
   mkdirSync(join(root, "users", member.userId), { recursive: true });
 
@@ -129,8 +128,7 @@ test("a whole-library grant with maxLevel write does not share a high skill adde
   cleanups.push(() => rmSync(root, { recursive: true, force: true }));
   const paths = resolvePaths(root);
   const accounts = f.registry.accounts();
-  const invitation = accounts.createInvitation({ maxUses: 1 });
-  const x = (await accounts.register({ invitationCode: invitation.code, username: "sourcex", password: "Account-password-123" })).user;
+  const x = (await accounts.register({ username: "sourcex", password: "Account-password-123" })).user;
   mkdirSync(join(root, "users", x.userId), { recursive: true });
   const library = createSkillLibraryHandler({ kind: "root", paths, accountExists: id => accounts.getUser(id) != null });
   const upload = async (name: string, access?: string) => {

@@ -142,14 +142,13 @@ describe("real Console app bundle", () => {
     const pending = deferred<Response>();
     const h = await harness({ stored: { "voxloom.console.token": "fake-operator-only" }, transport: path => {
       if (path.endsWith("/session")) return Promise.resolve(Response.json({ operator: true, user: null }));
-      if (path.endsWith("/users") || path.endsWith("/invitations")) return Promise.resolve(Response.json([]));
+      if (path.endsWith("/users")) return Promise.resolve(Response.json([]));
       if (path.endsWith("/provisions")) return pending.promise;
       return undefined;
     } });
     h.button("操作者令牌").click(); await tick(); h.button("使用本机已保存令牌").click(); await tick();
     h.button("用户与授权").click(); await tick();
     expect(h.calls.some(call => call.path.endsWith("/users"))).toBe(true);
-    expect(h.calls.some(call => call.path.endsWith("/invitations"))).toBe(true);
     h.button("供给").click(); await tick();
     expect(h.calls.some(call => call.path.endsWith("/provisions"))).toBe(true);
     h.store.set("voxloom.console.logout-epoch", "other-login"); h.window.dispatch("storage", { key: "voxloom.console.logout-epoch" });

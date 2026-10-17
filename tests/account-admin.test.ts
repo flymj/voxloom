@@ -32,25 +32,10 @@ async function fixture() {
   return { registry, console, call, paths };
 }
 
-test("operator can issue and revoke invitation codes, but listing never returns the secret", async () => {
-  const { call } = await fixture();
-  const issued = await call("/invitations", { maxUses: 3 });
-  expect(issued.status).toBe(201);
-  const invitation = await issued.json() as { invitationId: string; code: string };
-  expect(invitation.code).toHaveLength(43);
-  const listed = await call("/invitations");
-  const body = await listed.json() as Array<{ maxUses: number }>;
-  expect(body[0]!.maxUses).toBe(3);
-  expect(JSON.stringify(body)).not.toContain(invitation.code);
-  expect((await call(`/invitations/${invitation.invitationId}/revoke`, {})).status).toBe(200);
-  const after = await (await call("/invitations")).json() as Array<{ revoked: boolean }>;
-  expect(after[0]!.revoked).toBe(true);
-});
-
 test("account sessions do not authorize administration, while admin reset and disable revoke them", async () => {
   const { registry, console, call } = await fixture();
   const accounts = registry.accounts();
-  const session = await accounts.register({ invitationCode: accounts.createInvitation().code, username: "alice", password: "Alice-password-123" });
+  const session = await accounts.register({ username: "alice", password: "Alice-password-123" });
   const unauthorized = await fetch(`${console.origin}/api/admin/v1/users`, {
     headers: { cookie: `voxloom_session=${session.sessionToken}` },
   });

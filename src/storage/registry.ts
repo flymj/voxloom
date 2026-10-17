@@ -1216,7 +1216,6 @@ interface InstallationRow {
   agent_revision_policy: string;
   pinned_agent_revision: number | null;
   coding_workspace_id: string | null;
-  knowloom_kb: string | null;
   reply_mode: string;
   task_mode: string;
   web_access_enabled: number;
@@ -1634,7 +1633,6 @@ function installationFromRow(
     pinnedAgentRevision: row.pinned_agent_revision,
     codingWorkspaceId: row.coding_workspace_id,
     repositoryBindings,
-    knowloomKb: row.knowloom_kb,
     replyMode: row.reply_mode === "adaptive" ? "adaptive" : "mention_only",
     taskMode: row.task_mode === "private_task" ? "private_task" : "conversation",
     webAccessEnabled: row.web_access_enabled === 1,

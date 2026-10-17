@@ -118,7 +118,7 @@ export async function proxyAccountRequest(request: Request, options: ProxyOption
     if (options.kind === "console" && url.pathname === "/api/admin/v1/settings/skill-roots/browse") {
       return accountJson(403, { code: "operator_required", message: "Directory browsing requires operator access." });
     }
-    if (options.kind === "console" && /^\/api\/admin\/v1\/(users|invitations|groups|agent-catalog|platform|provisions|knowledge\/catalog)(?:\/|$)/u.test(decodeURIComponent(url.pathname))) {
+    if (options.kind === "console" && /^\/api\/admin\/v1\/(users|groups|agent-catalog|platform|provisions|knowledge\/catalog)(?:\/|$)/u.test(decodeURIComponent(url.pathname))) {
       return accountJson(403, { code: "operator_required", message: "Platform administration requires operator access." });
     }
     if (!["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"].includes(request.method)) {

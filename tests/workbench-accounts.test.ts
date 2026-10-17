@@ -83,9 +83,8 @@ test("private worker API credentials differ from tool-readable channel credentia
 type Server = Awaited<ReturnType<typeof server>>;
 
 async function signup(parent: Server, username: string) {
-  const invitation = parent.registry.accounts().createInvitation({ maxUses: 1 });
   const response = await parent.post("/api/auth/v1/register", {
-    invitationCode: invitation.code, username, displayName: username, password,
+    username, displayName: username, password,
   });
   expect(response.status).toBe(201);
   const { user } = await response.json() as { user: { userId: string; displayName: string } };

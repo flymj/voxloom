@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { featureHarness, flush } from "./support/feature-harness.ts";
 
-const installation = { installationId: "i1", workspaceId: "workspace-i1", knowloomKb: null, provider: "dingtalk", connectionId: "c1", conversationId: "g1", agentId: "a1", state: "active", enabled: true, revision: 7, agentRevisionPolicy: "follow_latest", pinnedAgentRevision: null, repositoryBindings: [], codingWorkspaceId: null, dreamTimeOverride: null, replyMode: "mention_only", taskMode: "conversation", webAccessEnabled: false, sharedMcp: [], groupShareMode: "none" };
+const installation = { installationId: "i1", workspaceId: "workspace-i1", provider: "dingtalk", connectionId: "c1", conversationId: "g1", agentId: "a1", state: "active", enabled: true, revision: 7, agentRevisionPolicy: "follow_latest", pinnedAgentRevision: null, repositoryBindings: [], codingWorkspaceId: null, dreamTimeOverride: null, replyMode: "mention_only", taskMode: "conversation", webAccessEnabled: false, sharedMcp: [], groupShareMode: "none" };
 const candidates = [{ accountId: "acc1", displayName: "Alice", plugins: [], mcpServers: [] }, { accountId: "acc2", displayName: "Bob", plugins: [], mcpServers: [] }];
 const grant = (extra: Record<string, unknown> = {}) => ({ grantId: "g-1", family: "skill", status: "active", revision: 3, principal: { kind: "account", accountId: "acc1" }, items: [{ kind: "skill", name: "alpha" }], ...extra });
 interface Opts { kind?: string; grants?: any[]; operator?: boolean; library?: string[]; write?: (path: string, options: any) => unknown }

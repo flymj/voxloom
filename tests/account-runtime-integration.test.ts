@@ -165,12 +165,11 @@ async function fixture() {
   }
   const admin = async <T = Record<string, unknown>>(account: Account, path: string, method = "GET", body?: unknown, status = 200) =>
     (await json<T>(consoleOrigin, "/api/admin/v1" + path, account.cookie, method, body, status, account.userId)).body;
-  const invitation = registry.accounts().createInvitation({ maxUses: 2 });
   const accounts: Account[] = [];
   for (const actor of actors) {
     const password = "Local-integration-password-123";
     const registered = await json<{ user: { userId: string } }>(consoleOrigin, "/api/auth/v1/register", "", "POST", {
-      username: actor.username, password, invitationCode: invitation.code,
+      username: actor.username, password, 
     }, 201);
     const login = await json<{ user: { userId: string } }>(consoleOrigin, "/api/auth/v1/login", "", "POST", { username: actor.username, password });
     expect(login.body.user.userId).toBe(registered.body.user.userId);

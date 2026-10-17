@@ -17,7 +17,7 @@ async function fixture() {
   const paths = resolvePaths(root);
   const platform = Registry.open(paths.registryDb); cleanups.push(() => platform.close());
   const accounts = platform.accounts();
-  const make = async (username: string) => (await accounts.register({ invitationCode: accounts.createInvitation({ maxUses: 9 }).code, username, password: "Password-123456" })).user.userId;
+  const make = async (username: string) => (await accounts.register({ username, password: "Password-123456" })).user.userId;
   const tenant = (userId: string) => {
     mkdirSync(join(root, "users", userId), { recursive: true });
     const registry = Registry.open(join(root, "users", userId, "registry.sqlite")); cleanups.push(() => registry.close());
