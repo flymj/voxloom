@@ -55,6 +55,7 @@ describe("leaving the personal knowledge page", () => {
     // Positive control: the same predicate must observe real gateway reads here,
     // so the operator-side negative assertion cannot pass through a bad prefix.
     expect(h.calls.some(call => call.path.includes("/knowledge/manage/"))).toBe(true);
+    h.button("新建知识库").click(); await tick();
     h.input("managed-create-name", "草稿库");
     h.button("Agents").click(); await tick();
     // Dirty draft: leaving is refused until the operator chooses explicitly.
@@ -131,7 +132,7 @@ async function inFlightUpload(): Promise<{ h: Awaited<ReturnType<typeof harness>
   await h.login(); await tick();
   h.location.hash = "#personal/libraries"; await tick();
   expect(h.location.hash).toBe("#personal/libraries");
-  h.input("managed-kb", kbId, "change"); await tick();
+  h.root.querySelectorAll("tr").find((row: any) => row.dataset.rowId === "kb:" + kbId)!.click(); await tick();
   h.button("创建上传暂存").click(); await tick();
   h.button("确认操作").click(); await tick();
   const picker: any = h.byId("managed-files");
@@ -162,6 +163,7 @@ async function draftHarness() {
   await h.login(); await tick();
   h.location.hash = "#personal/libraries"; await tick();
   expect(h.location.hash).toBe("#personal/libraries");
+  h.button("新建知识库").click(); await tick();
   h.input("managed-create-name", "草稿库");
   return h;
 }
@@ -203,7 +205,7 @@ describe("an in-flight managed-knowledge upload owns the page", () => {
       async (path: string, options?: any) => server.handle(path, options ?? {}));
     try {
       await h.page.refresh();
-      h.input("managed-kb", kbId, "change"); await flush();
+      h.page.node.querySelectorAll("tr").find((row: any) => row.dataset.rowId === "kb:" + kbId).click(); await flush();
       h.button("创建上传暂存").click(); await flush(); h.button("确认操作").click(); await flush();
       const picker: any = h.byId("managed-files");
       picker.files = [uploadFile]; picker.dispatch("change"); await flush();

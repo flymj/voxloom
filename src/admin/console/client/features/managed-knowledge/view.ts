@@ -3,7 +3,10 @@ import { ApiError } from "../../core/errors.ts";
 import type { ApiOptions, ConsoleBinaryResponse } from "../../core/api.ts";
 import { sha256Bytes } from "../../core/sha256.ts";
 import { button, check, el, field, input, note, select, status, tableScroll } from "../../ui/dom.ts";
-import { createSourcesSection } from "./sources.ts";
+import { createSourcesController, hostOf } from "./sources.ts";
+import { STEPS, STATUS, parseAgentRefs, subtitle, timeOf, usedBy, type AgentRef, type LibraryRow, type LibraryStatus } from "./library.ts";
+import { dataTable, describeError, drawer, emptyState, errorBar, masterDetail, pageShell, relativeTime, statusBadge, stepper, type Drawer } from "../../ui/index.ts";
+import type { VisibleKb } from "../../ui/kb-picker.ts";
 import { createFeatureForm } from "../../ui/feature-form.ts";
 import { inspectManagedUpload, uploadManagedFile, MAX_UPLOAD_BYTES, type UploadFile, type VerifiedUploadView } from "./upload.ts";
 import { PREFIX as P, UUID, activeJob, canActivate, commandId, errorStatus, invalid, knownRejection, parseAgent, parseAgents, parseCapabilities, parseCandidates, parseDocument, parseDocuments, parseEvents, parseHistory, parseImport, parseJobResult, parseJobs, parseKB, parseKBs, parseMutation, parsePublication, parseReview, parseStage, parseStages, queryable, safeOriginalURL, validName, validateStageReceipt, type Agent, type Candidate, type DocumentView, type ImportReceipt, type Job, type JobEvent, type KBView, type Publication, type Review, type Stage, type StageSummary, type Version } from "./model.ts";
@@ -15,14 +18,44 @@ type Pin = { revision: number; command: string; stale: boolean; submitted: boole
 type Pending = { label: string; path: string; method: "POST" | "PATCH"; body: Readonly<Record<string, unknown>>; guard: () => void; accept: (raw: unknown) => void; after?: (() => Promise<void> | void) | undefined; conflict?: (() => void) | undefined };
 
 export function createManagedKnowledgePage(ctx: ManagedKnowledgeContext): FeaturePage {
-  const node = el("section", "page feature-page"), header = el("header", "page-head"), message = status(), pendingHost = el("div"), createHost = el("div"), catalogHost = el("section", "panel config-section"), detail = el("div", "workspace-grid detail");
+  const node = el("section", "page feature-page vl-page vk-page"), message = status(), pendingHost = el("div"), createHost = el("div"), errorHost = el("div", "vk-errors"), detail = el("div", "vk-detail");
   node.dataset.feature = "managed-knowledge"; node.dataset.design = "v2";
   const kbHost = el("section", "panel config-section"), uploadHost = el("section", "panel config-section"), stageListHost = el("div"), stageHost = el("div"), docsHost = el("section", "panel config-section"), historyHost = el("div"), jobsHost = el("section", "panel config-section"), jobHost = el("div"), reviewHost = el("section", "panel config-section"), bindHost = el("section", "panel config-section");
-  const titleWrap = el("div"), titleLine = el("div", "title-line"); titleLine.append(el("h1", "", "个人知识库")); titleWrap.append(titleLine, note("创建 → 上传 / ZIP → 检查并导入 → 构建任务 → 审阅 → 激活 → 关联 Agent")); header.append(titleWrap);
-  node.append(header, note("每一步都需显式操作。不会自动激活、关联 Agent 或调用模型。"), message, pendingHost, createHost, catalogHost, detail);
-  const sources = createSourcesSection(ctx, () => personal()); node.append(sources.node);
-  const legacy = el("a", "", "已有目录与会话实例知识"); legacy.href = "#knowledge"; legacy.addEventListener("click", event => { event.preventDefault(); if (current()) ctx.navigate("#knowledge"); });
-  const foot = el("div", "page-foot"); foot.append(legacy, note("DWS · 预留：需要外部设备与凭据保险库契约，目前不提供连接或同步操作。")); node.append(foot);
+  // --- 知识库 page (spec §6.9): pageShell + list/detail; the managed build flow is a stepper inside the detail pane. ---
+  const emptyBox = el("div"), placeholder = el("div", "vk-placeholder"), managedPane = el("div", "vk-pane"), otherPane = el("div", "vk-pane"), headHost = el("div"), stepsBody = el("div", "vk-steps-body");
+  placeholder.append(note("选择左侧的知识库查看详情。"));
+  const steps = stepper([...STEPS]);
+  steps.el.className += " vk-stepper"; steps.el.setAttribute("aria-label", "构建流程");
+  Array.from(steps.el.children).forEach((item, index) => { (item as HTMLElement).addEventListener("click", () => { if (current()) { viewStep = index; syncSteps(); } }); });
+  managedPane.append(headHost, steps.el, stepsBody); managedPane.hidden = true; otherPane.hidden = true;
+  detail.append(placeholder, managedPane, otherPane);
+  let rowList: LibraryRow[] = [], rowId: string | null = null, search = "", viewStep: number | null = null, lastAuto = -1, paintedStatus = "";
+  let updatedAt: number | null = null, managedDown = false, managedCode: string | null = null, agentRefs: AgentRef[] | null = null, agentsEpoch = 0, createPanel: Drawer | null = null;
+  const sources = createSourcesController(ctx, { visible: () => personal(), changed: () => { paintError(); paintRows(); paintPane(); }, saved: id => { selectRow("source:" + id); } });
+  const shell = pageShell({
+    title: "知识库", subtitle: "",
+    primary: { label: "添加来源", onClick: () => { void sources.openAdd(); } },
+    secondary: { label: "新建知识库", onClick: () => { void openCreate(); } },
+    refresh: { onClick: () => { void refresh(); }, updatedAt: () => updatedAt },
+  });
+  const table = dataTable<LibraryRow>({
+    columns: [
+      { key: "name", label: "名称", render: row => { const cell = el("strong", "", row.name); cell.title = row.name; return cell; } },
+      { key: "origin", label: "来源", render: row => row.origin },
+      { key: "status", label: "状态", render: row => statusBadge(row.status.kind, row.status.text) },
+      { key: "used", label: "用于", render: row => { const list = usedBy(agentRefs, row.refs); return list === null ? "—" : "用于 " + list.length + " 个 Agent"; } },
+      { key: "updated", label: "更新时间", render: row => row.updatedAt === null ? "—" : relativeTime(row.updatedAt) },
+    ],
+    rows: [], rowId: row => row.id, empty: emptyBox,
+    onSelect: id => md.select(id),
+    rowMenu: row => row.kind === "source"
+      ? [{ label: "编辑", onClick: () => { const s = sourceOf(row); if (s) void sources.openEdit(s); } }, { label: "测试连接", onClick: () => { const s = sourceOf(row); if (s) void sources.test(s); } }, { label: "删除", danger: true, onClick: () => { const s = sourceOf(row); if (s) void sources.remove(s); } }]
+      : [{ label: "查看", onClick: () => { selectRow(row.id); } }],
+    filterBar: { search: { placeholder: "搜索名称", onChange: value => { search = value.trim().toLowerCase(); paintRows(); } }, counts: "" },
+  });
+  const md = masterDetail({ list: table.el, detail, minListWidth: 460, drawerTitle: "知识库详情" });
+  md.onSelect(id => { void chooseRow(id); });
+  node.append(shell.el, errorHost, message, pendingHost, md.el);
   let disposed = false, epoch = 0, catalogEpoch = 0, stageEpoch = 0, inspectEpoch = 0, fileEpoch = 0, jobEpoch = 0, reviewEpoch = 0, docEpoch = 0, bindEpoch = 0, listEpoch = 0;
   let busy = false, uploading = false, available = false, readEpoch = 0, kbReadEpoch = 0, jobsReadEpoch = 0, candidatesReadEpoch = 0, publicationReadEpoch = 0, jobReadEpoch = 0;
   let pending: Pending | null = null, features = new Set<string>(), kbs: KBView[] | null = null, selected = "", kb: KBView | null = null;
@@ -97,19 +130,13 @@ export function createManagedKnowledgePage(ctx: ManagedKnowledgeContext): Featur
       async submit(values) {
         let created: KBView | null = null;
         const ok = await mutate("创建知识库", P + "/kbs", { command_id: commandId(), name: String(values.name).trim() }, raw => { created = parseKB(raw); }, { confirm: false, after: async () => {
-          if (!created) return; const value: KBView = created; kbs = [...(kbs ?? []).filter(k => k.kb_id !== value.kb_id), value]; form?.dispose(); form = null; clear(createHost); buildCreate(); await selectKB(value.kb_id, true);
+          if (!created) return; const value: KBView = created; kbs = [...(kbs ?? []).filter(k => k.kb_id !== value.kb_id), value]; closeCreate(); await selectKB(value.kb_id, true);
         } });
         if (!ok) throw new ApiError(0, "managed_pending", "创建未确认完成；请查看操作状态，勿更换命令重复创建。");
       },
     }); createHost.append(form.node);
   }
-  function renderCatalog() {
-    clear(catalogHost);
-    if (!kbs) { catalogHost.append(note("知识库目录状态未知。")); return; }
-    const control = select("managed-kb", [["", "请选择个人知识库"], ...kbs.map(k => [k.kb_id, k.name] as const)], selected);
-    control.addEventListener("change", () => { if (current() && control.isConnected) void selectKB(control.value); });
-    catalogHost.append(field("个人知识库", control), action("刷新知识库", () => { void refresh(); })); if (!kbs.length) catalogHost.append(note("暂无知识库。可创建第一个个人知识库。"));
-  }
+  function renderCatalog() { paintRows(); }
   async function discardDraft(): Promise<boolean> {
     // In-flight work must finish or be abandoned by an explicit choice. A scope
     // that can never own personal knowledge (platform operator, signed-out,
@@ -122,15 +149,16 @@ export function createManagedKnowledgePage(ctx: ManagedKnowledgeContext): Featur
     const decision = await ctx.dialogs.ask("离开个人知识库", pending ? "操作可能已在服务端完成。离开会清除本页待确认载荷；导入请从服务端暂存重新检查原命令与回执，其他操作先核对目标状态，切勿重复创建。" : "本地输入和文件引用不会保存。服务端暂存与构建任务仍保留；离开不会自动导入、构建或激活。",  [["stay", "继续编辑"], ["discard", "放弃并离开"]] as const, "stay");
     try { check(); } catch { return false; }
     if (busy || uploading || pending !== owner || decision !== "discard" || signature !== JSON.stringify([form?.node.querySelector("input")?.value, queue.map(q => [q.command, q.state]), selectedAgent, [...recoveryDraft]])) return false;
-    pending = null; eraseFiles(); selectedAgent = ""; resetRecoveryDraft(); form?.dispose(); form = null; clear(createHost); buildCreate(); renderPending(); return true;
+    pending = null; eraseFiles(); selectedAgent = ""; resetRecoveryDraft(); closeCreate(); renderPending(); return true;
   }
-  async function selectKB(id: string, created = false) {
-    if (!current() || (!created && (locked() || form?.isBusy()))) { renderCatalog(); return; }
-    if (!created && (form?.isDirty() || queue.some(q => q.file) || selectedAgent || recoveryDraft.size) && !await discardDraft()) { renderCatalog(); return; }
-    if (!current() || !kbs?.some(k => k.kb_id === id) && id !== "") return;
-    resetScope(); selected = id; kb = null; renderCatalog(); clear(detail);
-    if (!selected) return;
-    detail.append(kbHost, uploadHost, docsHost, jobsHost, reviewHost, bindHost); renderUploadShell(); renderBinding(); await loadKB();
+  async function selectKB(id: string, created = false): Promise<boolean> {
+    if (!current() || (!created && (locked() || form?.isBusy()))) return false;
+    if (!created && (form?.isDirty() || queue.some(q => q.file) || selectedAgent || recoveryDraft.size) && !await discardDraft()) return false;
+    if (!current() || !kbs?.some(k => k.kb_id === id)) return false;
+    resetScope(); selected = id; kb = null; viewStep = null; lastAuto = -1; clear(stepsBody);
+    stepsBody.append(kbHost, uploadHost, docsHost, jobsHost, reviewHost, bindHost); renderUploadShell(); renderBinding();
+    rowId = "kb:" + id; paintRows(); paintPane(); syncSteps(); table.select(rowId); md.select(rowId);
+    await loadKB(); return true;
   }
   async function loadKB() {
     if (!current() || !selected) return;
@@ -140,15 +168,15 @@ export function createManagedKnowledgePage(ctx: ManagedKnowledgeContext): Featur
     catch { try { check(); kb = null; clear(kbHost); kbHost.append(note("知识库读取失败，状态未知；禁止写入。")); } catch {} return; }
     await Promise.all([loadDocuments(), loadJobs(), loadCandidates(), loadPublication(), loadStages()]);
   }
-  function renderKB() {
+  function renderKB() { syncSteps();
     clear(kbHost); if (!kb) return;
-    kbHost.append(el("h2", "", kb.name), note(kb.kb_id), note("minimal_fts · 输入修订 " + kb.revision + " · 可用性代次 " + kb.eligibility_generation + " · " + kb.created_at), action("重新读取输入版本", () => { if (!locked()) void reviewInputs(); }, locked()));
+    kbHost.append(el("h3", "", "输入版本"), note(kb.kb_id), note("minimal_fts · 输入修订 " + kb.revision + " · 可用性代次 " + kb.eligibility_generation + " · " + kb.created_at), action("重新读取输入版本", () => { if (!locked()) void reviewInputs(); }, locked()));
     if (inputConflict) kbHost.append(note("输入版本冲突；重新读取后再次显式确认。"));
     renderStage();
   }
   async function reviewInputs() { const token = ++kbReadEpoch, check = readGuard(() => token === kbReadEpoch); try { const next = parseKB(await request(kbPath(), check), selected); kb = next; inputConflict = false; renderKB(); await loadDocuments(); } catch { try { check(); message.textContent = "最新输入版本读取失败。"; } catch {} } }
   function renderUploadShell() {
-    clear(uploadHost); uploadHost.append(el("h2", "", "01 · 文档与 ZIP 暂存"), note("16 MiB / 文件 · 64 KiB / 分块 · 64 MiB / 暂存（上传与展开合计）· 256 条目。顺序上传；进度仅计服务端确认字节。"));
+    clear(uploadHost); uploadHost.append(el("h2", "", "文档与 ZIP 暂存"), note("16 MiB / 文件 · 64 KiB / 分块 · 64 MiB / 暂存（上传与展开合计）· 256 条目。顺序上传；进度仅计服务端确认字节。"));
     const recover = draftInput("managed-recover-stage");
     uploadHost.append(action("创建上传暂存", () => { if (!kb || locked()) return; const target = selected, revision = kb.revision; void mutate("创建上传暂存", P + "/uploads", { kb_id: target, command_id: commandId() }, raw => {
       const next = parseStage(raw, target); eraseFiles(); stageEpoch++; adoptStage(next); if (!pins.has(next.stage_id) && next.import_recovery === null) pins.set(next.stage_id, { revision, command: commandId(), stale: false, submitted: false });
@@ -200,7 +228,7 @@ export function createManagedKnowledgePage(ctx: ManagedKnowledgeContext): Featur
       else q.offset = u.offset;
     }
   }
-  function renderStage() {
+  function renderStage() { syncSteps();
     clear(stageHost); if (!stage) return;
     const s = stage, pin = pins.get(s.stage_id), supported = s.import_recovery !== undefined && s.import_receipt !== undefined;
     stageHost.append(el("h3", "", "暂存 " + s.stage_id), note("状态 " + s.state), action("检查暂存", () => { if (!busy && !uploading) void inspectStage(); }, busy || uploading, "uploads.inspect"));
@@ -299,7 +327,7 @@ export function createManagedKnowledgePage(ctx: ManagedKnowledgeContext): Featur
   }
   async function loadDocuments() {
     if (!has("documents.list")) return;
-    const token = ++docEpoch, check = readGuard(() => token === docEpoch); docs = null; closeDownload(); clear(docsHost); clear(historyHost); docsHost.append(el("h2", "", "02 · 文档与来源"), note("正在读取文档…"));
+    const token = ++docEpoch, check = readGuard(() => token === docEpoch); docs = null; closeDownload(); clear(docsHost); clear(historyHost); docsHost.append(el("h2", "", "文档与来源"), note("正在读取文档…"));
     try {
       const rows = parseDocuments(await request(kbPath() + "/documents", check));
       // K's list returns eligible documents only. Re-read explicitly inspected or
@@ -309,7 +337,7 @@ export function createManagedKnowledgePage(ctx: ManagedKnowledgeContext): Featur
     } catch { try { check(); docs = null; clear(docsHost); docsHost.append(note("文档读取失败，数量与状态未知。")); } catch {} }
   }
   function renderDocuments() {
-    clear(docsHost); docsHost.append(el("h2", "", "02 · 文档与来源")); if (!docs) return;
+    clear(docsHost); docsHost.append(el("h2", "", "文档与来源")); if (!docs) return;
     if (!docs.length) docsHost.append(note("当前列表没有文档。历史撤销文档可按 ID 检查。"));
     const recover = draftInput("managed-document-id"); docsHost.append(field("检查历史文档 ID", recover), action("读取历史文档", () => { if (UUID.test(recover.value) && !busy) void history(recover.value); }));
     for (const d of docs) {
@@ -358,8 +386,8 @@ export function createManagedKnowledgePage(ctx: ManagedKnowledgeContext): Featur
     if (!has("jobs.list")) { clear(jobsHost); jobsHost.append(note("服务尚未提供持久构建任务能力。")); return; }
     const token = ++jobsReadEpoch, check = readGuard(() => token === jobsReadEpoch); try { const result = parseJobs(await request(kbPath() + "/jobs", check), selected); jobs = result.jobs; jobsMore = result.has_more; renderJobs(); } catch { try { check(); jobs = null; clear(jobsHost); jobsHost.append(note("构建任务读取失败，状态未知。")); } catch {} }
   }
-  function renderJobs() {
-    clear(jobsHost); jobsHost.append(el("h2", "", "03 · 持久构建任务"), note("minimal_fts，无模型调用。离开页面不会取消任务；仅所选活动任务每秒只读检查一次。"), action("提交构建任务", () => { void submitBuild(); }, locked() || !kb || inputConflict, "builds.submit"));
+  function renderJobs() { syncSteps();
+    clear(jobsHost); jobsHost.append(el("h2", "", "持久构建任务"), note("minimal_fts，无模型调用。离开页面不会取消任务；仅所选活动任务每秒只读检查一次。"), action("提交构建任务", () => { void submitBuild(); }, locked() || !kb || inputConflict, "builds.submit"));
     if (jobs) { if (!jobs.length) jobsHost.append(note("暂无构建任务。")); for (const j of jobs) jobsHost.append(action("查看任务 " + j.job_id, () => { if (!locked()) void selectJob(j); }), note(j.state + " · 输入修订 " + j.request.managedBuild.input_revision)); }
     if (jobsMore) jobsHost.append(note("仅显示最近 100 个任务；更多历史可用任务 ID 恢复。"));
     const recover = draftInput("managed-job-id"); jobsHost.append(field("恢复任务 ID", recover), action("恢复构建任务", () => { if (!locked() && /^job_[0-9a-f]{32}$/u.test(recover.value)) void selectJobId(recover.value); }, false, "jobs.get"), action("刷新任务与候选", () => { if (!busy) void Promise.all([loadJobs(), loadCandidates()]); }), jobHost); renderJob();
@@ -382,7 +410,7 @@ export function createManagedKnowledgePage(ctx: ManagedKnowledgeContext): Featur
     } catch { try { check(); jobHost.append(note("任务读取失败，状态未知；不会自动重试写入。")); } catch {} }
   }
   function scheduleJob(id: string, token: number) { stopPoll(); timer = setTimeout(() => { timer = null; if (!current() || token !== jobEpoch || selectedJob?.job_id !== id) return; if (busy || uploading) scheduleJob(id, token); else void readJob(id, token); }, 1000); }
-  function renderJob() {
+  function renderJob() { syncSteps();
     clear(jobHost); const j = selectedJob; if (!j) return;
     jobHost.append(el("h3", "", j.job_id), note(j.state + " · " + j.stage + " · " + j.progress_current + " / " + j.progress_total), note("命令 " + j.request.managedBuild.command_id + " · 输入修订 " + j.request.managedBuild.input_revision + " · 代次 " + j.request.managedBuild.eligibility_generation), note("创建 " + j.created_at + " · 更新 " + j.updated_at));
     if (j.retry_of) jobHost.append(note("重试来源 " + j.retry_of)); if (j.error_code) jobHost.append(note("任务未成功 · " + j.error_code)); if (j.result_build_id) jobHost.append(note("构建 " + j.result_build_id + "，仍需审阅候选并明确激活。"));
@@ -402,8 +430,8 @@ export function createManagedKnowledgePage(ctx: ManagedKnowledgeContext): Featur
   async function loadPublication() {
     if (!has("publication.get")) return; const token = ++publicationReadEpoch, check = readGuard(() => token === publicationReadEpoch); try { publication = parsePublication(await request(kbPath() + "/publication", check), selected); renderReview(); renderBinding(); } catch { try { check(); publication = null; renderReview(); renderBinding(); } catch {} }
   }
-  function renderReview() {
-    clear(reviewHost); reviewHost.append(el("h2", "", "04 · 候选审阅与发布"));
+  function renderReview() { syncSteps();
+    clear(reviewHost); reviewHost.append(el("h2", "", "候选审阅与发布"));
     if (!publication) reviewHost.append(note("发布状态未知。")); else reviewHost.append(note("发布修订 " + publication.publication_revision + " · 当前候选 " + (publication.candidate_id ?? "未激活")), note("激活历史：" + (publication.activated_candidate_ids.join(" · ") || "无")));
     if (candidates === null) reviewHost.append(note("候选目录状态未知。")); else { if (!candidates.length) reviewHost.append(note("暂无候选。")); for (const c of candidates) reviewHost.append(action("审阅候选 " + c.candidate_id, () => { if (!locked()) void reviewCandidate(c.candidate_id); }), note(c.status + " · " + (c.build_id ?? "无可用构建"))); }
     if (!selectedCandidate) return;
@@ -426,8 +454,8 @@ export function createManagedKnowledgePage(ctx: ManagedKnowledgeContext): Featur
     const target = selected;
     await mutate("激活候选", kbPath() + "/activate", { candidate_id: r.candidate.candidate_id, expected_publication_revision: pub.publication_revision, expected_input_revision: r.candidate.input_revision, expected_eligibility_generation: r.candidate.eligibility_generation, ...(r.omissions_digest ? { acknowledged_omissions_digest: r.omissions_digest } : {}) }, raw => { const next = parsePublication(raw, target); if (next.candidate_id !== r.candidate.candidate_id || next.build_id !== r.candidate.build_id) throw invalid(); publication = next; activationAck = false; bindingReady = false; }, { description: "候选 " + r.candidate.candidate_id + " · 发布修订 " + pub.publication_revision + " · 遗漏摘要 " + (r.omissions_digest ?? "无") + "；不会关联 Agent", conflict: () => { reviewConflict = true; activationAck = false; }, test: () => selectedCandidate === r.candidate.candidate_id });
   }
-  function renderBinding() {
-    clear(bindHost); bindHost.append(el("h2", "", "05 · 显式关联 Agent"), note("先验证活动发布与可查询目录，再选择本地 Agent。保留该 Agent 的所有已有知识库标识。"), action("读取可关联 Agent", () => { if (!locked()) void loadBinding(); }, locked(), "publication.get"));
+  function renderBinding() { syncSteps();
+    clear(bindHost); bindHost.append(el("h2", "", "显式关联 Agent"), note("先验证活动发布与可查询目录，再选择本地 Agent。保留该 Agent 的所有已有知识库标识。"), action("读取可关联 Agent", () => { if (!locked()) void loadBinding(); }, locked(), "publication.get"));
     if (bindingMessage) bindHost.append(note(bindingMessage));
     if (!agents) return;
     const control = select("managed-agent", [["", "请选择本地 Agent"], ...agents.filter(a => a.kind === "local").map(a => [a.agentId, a.displayName] as const)], selectedAgent); control.disabled = locked(); control.addEventListener("change", () => { if (current() && control.isConnected && !locked()) { selectedAgent = control.value; renderBinding(); } });
@@ -454,25 +482,169 @@ export function createManagedKnowledgePage(ctx: ManagedKnowledgeContext): Featur
       } });
     } catch { try { check(); bindingMessage = "关联前核对失败，未声明 Agent 可用；请重新读取。"; renderBinding(); } catch {} }
   }
+  // --- rows, detail pane and the build stepper ---------------------------------------------------------------------
+  const sourceOf = (row: LibraryRow) => sources.items()?.find(item => item.sourceId === row.sourceId) ?? null;
+  function kbStatus(k: KBView, match: VisibleKb | undefined): LibraryStatus {
+    if (k.kb_id === selected && kb) {
+      if (jobs?.some(activeJob)) return STATUS.building;
+      if (publication?.candidate_id) return STATUS.ready;
+      if (candidates?.some(c => c.status === "ready")) return STATUS.review;
+      return STATUS.inactive;
+    }
+    return match?.queryable ? STATUS.ready : STATUS.inactive;
+  }
+  function buildRows(): LibraryRow[] {
+    const out: LibraryRow[] = [], visible = sources.visibleKbs();
+    for (const k of kbs ?? []) {
+      const match = visible?.find(v => v.source === "self" && v.kbId === k.kb_id);
+      out.push({ id: "kb:" + k.kb_id, kind: "kb", name: k.name, origin: "本人", status: kbStatus(k, match), refs: [k.kb_id, ...(match ? [match.ref] : [])], updatedAt: timeOf(k.created_at), kbId: k.kb_id });
+    }
+    for (const s of sources.items() ?? []) {
+      const mine = (visible ?? []).filter(v => v.source === "user" && v.sourceId === s.sourceId), tested = sources.tested(s.sourceId), reachable = sources.availability()?.get(s.sourceId);
+      const status = tested && !tested.ok ? STATUS.down : reachable === false ? STATUS.down : !s.tokenConfigured ? STATUS.inactive : reachable === true || tested?.ok || mine.some(v => v.queryable) ? STATUS.ready : STATUS.inactive;
+      out.push({ id: "source:" + s.sourceId, kind: "source", name: s.label, origin: "本人", status, refs: mine.map(v => v.ref), updatedAt: null, sourceId: s.sourceId });
+    }
+    for (const v of visible ?? []) if (v.source === "provisioned") out.push({ id: "shared:" + v.ref, kind: "shared", name: v.name, origin: "平台共享", status: v.queryable ? STATUS.ready : STATUS.down, refs: [v.ref], updatedAt: null, kbId: v.kbId, label: v.label, docs: v.docs });
+    return out;
+  }
+  function paintEmpty() {
+    emptyBox.replaceChildren();
+    const loaded = kbs !== null || sources.loaded() || managedDown;
+    if (managedDown || sources.failed()) emptyBox.append(emptyState({ message: "未能读取知识库，请先按上方提示重试。" }));
+    else if (!loaded) emptyBox.append(emptyState({ message: "正在读取知识库…" }));
+    else emptyBox.append(emptyState({ message: "还没有知识库。添加你自己的 KnowLoom 来源，或新建一个个人知识库。", action: { label: "添加来源", onClick: () => { void sources.openAdd(); } } }));
+  }
+  function paintError() {
+    errorHost.replaceChildren();
+    if (!personal() || !(managedDown || sources.failed())) return;
+    errorHost.append(errorBar({ code: managedCode, message: "知识库服务暂不可用，部分内容未能读取；请稍后重试。", retry: () => { void refresh(); } }));
+  }
+  function paintRows() {
+    if (disposed) return;
+    rowList = buildRows(); paintedStatus = JSON.stringify(rowList.map(r => [r.id, r.status.text]));
+    const shown = search ? rowList.filter(row => row.name.toLowerCase().includes(search)) : rowList;
+    paintEmpty(); table.setRows(shown); table.select(rowId);
+    const own = rowList.filter(r => r.origin === "本人").length, shared = rowList.length - own;
+    if (kbs !== null || sources.loaded()) shell.setSubtitle(subtitle(own, shared));
+    table.setCounts(shown.length + " 个");
+    if (rowId !== null && !rowList.some(r => r.id === rowId)) md.select(null);
+  }
+  function selectRow(id: string) { if (current() && rowList.some(r => r.id === id)) { table.select(id); md.select(id); } }
+  async function chooseRow(id: string | null) {
+    if (id === rowId || !current()) return;
+    const prev = rowId, row = id === null ? null : rowList.find(r => r.id === id) ?? null;
+    if (id !== null && !row) return;
+    const revert = () => { if (current() && rowId === prev) { table.select(prev); md.select(prev); } };
+    if (row?.kind === "kb") { if (!await selectKB(row.kbId!)) revert(); return; }
+    if (selected) {
+      if (busy || uploading || form?.isBusy()) { revert(); return; }
+      if ((pending || form?.isDirty() || queue.some(q => q.file) || selectedAgent || recoveryDraft.size) && !await discardDraft()) { revert(); return; }
+      if (!current() || rowId !== prev) return;
+      resetScope(); selected = ""; kb = null; clear(stepsBody);
+    }
+    rowId = id; paintPane();
+  }
+  function usedSection(row: LibraryRow): HTMLElement {
+    const list = usedBy(agentRefs, row.refs), box = el("section", "vk-used");
+    box.append(el("h3", "", list === null ? "用于 Agent" : "用于 " + list.length + " 个 Agent"));
+    if (list === null) box.append(note("Agent 列表读取失败，用量未知。"));
+    else if (!list.length) box.append(note(row.kind === "kb" ? "还没有 Agent 使用它；激活后可在「关联 Agent」一步关联。" : "还没有 Agent 使用它；可在 Agent 的「知识与技能」中绑定。"));
+    for (const agent of list ?? []) {
+      const line = el("div", "vk-used-row"); line.dataset.agentId = agent.agentId;
+      line.append(el("span", "", agent.displayName), button("去管理", () => { if (current()) ctx.navigate("#agents/" + encodeURIComponent(agent.agentId)); }, "button small"));
+      box.append(line);
+    }
+    return box;
+  }
+  function head(row: LibraryRow): HTMLElement {
+    const box = el("div", "vk-head"), meta = el("div", "vk-meta");
+    meta.append(el("span", "muted", "来源：" + row.origin + (row.kind === "shared" && row.label ? "（" + row.label + "）" : "")), statusBadge(row.status.kind, row.status.text));
+    box.append(el("h2", "", row.name), meta);
+    return box;
+  }
+  function renderOther(row: LibraryRow) {
+    otherPane.replaceChildren(head(row));
+    if (row.kind === "shared") {
+      otherPane.append(note("平台共享给你的知识库 · " + (row.docs ?? 0) + " 篇" + (row.status.text === "可用" ? "" : " · 当前不可检索")), note("只读：平台共享的知识库不能在这里修改或删除。"), usedSection(row));
+      return;
+    }
+    const source = sourceOf(row);
+    if (!source) { otherPane.append(note("这个来源已不存在，请刷新。")); return; }
+    const connection = el("section", "vk-connection");
+    const address = el("div", "vk-line"); address.append(el("span", "", "地址：" + hostOf(source.url)));
+    const tokenLine = el("div", "vk-line"); tokenLine.dataset.part = "token"; tokenLine.append(el("span", "", "令牌：" + (source.tokenConfigured ? "已配置" : "未配置")), button(source.tokenConfigured ? "轮换" : "配置令牌", () => { void sources.openRotate(source); }, "button small"));
+    const probe = button("测试连接", () => { void sources.test(source); }, "button small"); probe.disabled = sources.testing(source.sourceId);
+    const outcome = el("p", "vk-result", sources.testing(source.sourceId) ? "正在测试…" : sources.tested(source.sourceId)?.text ?? ""); outcome.setAttribute("role", "status");
+    connection.append(el("h3", "", "连接"), address, tokenLine, probe, outcome);
+    const kbList = el("section", "vk-kbs"); kbList.append(el("h3", "", "可见知识库"));
+    const mine = (sources.visibleKbs() ?? []).filter(v => v.source === "user" && v.sourceId === source.sourceId);
+    if (!mine.length) kbList.append(note("暂时没有可见的知识库；点「测试连接」确认来源是否可达。"));
+    for (const v of mine) kbList.append(el("p", "vk-kb-row", v.name + " · " + v.docs + " 篇" + (v.queryable ? "" : " · 不可检索")));
+    otherPane.append(connection, kbList, usedSection(row));
+  }
+  function paintPane() {
+    if (disposed) return;
+    const row = rowList.find(r => r.id === rowId) ?? null;
+    placeholder.hidden = row !== null; managedPane.hidden = row?.kind !== "kb"; otherPane.hidden = row === null || row.kind === "kb";
+    if (!row) return;
+    if (row.kind === "kb") headHost.replaceChildren(head(row), usedSection(row)); else renderOther(row);
+  }
+  /** The step the data says we are at; clicking a step only changes what is shown, never the progress. */
+  function autoStep(): number {
+    if (!kb) return 1;
+    if (publication?.candidate_id && publication.build_id) return 6;
+    if (review) return 5;
+    if (candidates?.length && !jobs?.some(activeJob)) return 4;
+    if (jobs?.length || kb.revision > 0) return 3;
+    if (stage && (stage.entries.length || receipt)) return 2;
+    return 1;
+  }
+  function syncSteps() {
+    if (disposed) return;
+    const auto = autoStep(); if (auto !== lastAuto) { viewStep = null; lastAuto = auto; }
+    const view = viewStep ?? auto, groups: HTMLElement[][] = [[kbHost], [kbHost, uploadHost], [kbHost, uploadHost, docsHost], [kbHost, jobsHost], [kbHost, reviewHost], [kbHost, reviewHost], [kbHost, bindHost]];
+    steps.set(auto);
+    Array.from(steps.el.children).forEach((item, index) => { (item as HTMLElement).dataset.view = index === view ? "1" : "0"; });
+    for (const host of [kbHost, uploadHost, docsHost, jobsHost, reviewHost, bindHost]) host.hidden = !groups[view]!.includes(host);
+    if (rowId?.startsWith("kb:") && JSON.stringify(buildRows().map(r => [r.id, r.status.text])) !== paintedStatus) { paintRows(); paintPane(); }
+  }
+  async function loadAgents() {
+    const token = ++agentsEpoch;
+    try { const raw = await ctx.request("/agents"); if (!current() || token !== agentsEpoch) return; agentRefs = parseAgentRefs(raw); }
+    catch { if (!current() || token !== agentsEpoch) return; agentRefs = null; }
+    paintRows(); paintPane();
+  }
+  function closeCreate() { const panel = createPanel; createPanel = null; form?.dispose(); form = null; clear(createHost); panel?.close(); }
+  async function openCreate() {
+    if (!current() || createPanel || locked() || !available) { if (current() && !available) message.textContent = "个人知识服务暂不可用，暂时不能新建知识库。"; return; }
+    buildCreate();
+    const panel: Drawer = drawer({ title: "新建知识库", width: 480, confirmClose: async () => !form || await form.beforeLeave(), onClose: () => { if (createPanel === panel) { createPanel = null; form?.dispose(); form = null; clear(createHost); } } });
+    createPanel = panel; panel.body.append(createHost);
+  }
   async function refresh() {
     if (disposed || !ctx.isCurrent() || !node.isConnected) return;
     if (!personal()) {
-      // No personal gateway for this session: hide the work panels entirely
-      // instead of leaving empty bordered boxes on the page.
-      for (const host of [createHost, catalogHost, detail, sources.node]) host.hidden = true;
-      clear(createHost); clear(catalogHost); clear(detail); message.textContent = "个人知识库需要个人账号登录。平台操作者不能访问个人管理网关；请退出操作者会话，在登录页选择「帐号登录」以个人帐号进入本控制台后再管理。"; return;
+      // No personal gateway for this session: show only the way out.
+      md.el.hidden = true; shell.el.querySelectorAll(".vl-page-actions").forEach(actions => { (actions as HTMLElement).hidden = true; }); errorHost.replaceChildren();
+      message.textContent = "个人知识库需要个人账号登录。平台操作者不能访问个人管理网关；请退出操作者会话，在登录页选择「帐号登录」以个人帐号进入本控制台后再管理。"; return;
     }
-    for (const host of [createHost, catalogHost, detail, sources.node]) host.hidden = false;
-    void sources.load();
+    md.el.hidden = false; shell.el.querySelectorAll(".vl-page-actions").forEach(actions => { (actions as HTMLElement).hidden = false; });
+    void sources.load(); void loadAgents();
     if (busy || uploading || form?.isBusy()) return;
     if (pending || form?.isDirty()) { message.textContent = "已保留草稿或结果未知的原操作；请先处理，不会重建载荷。"; return; }
     const token = ++catalogEpoch, check = guard(() => token === catalogEpoch);
-    message.textContent = "正在检查个人知识服务…";
-    try { const caps = parseCapabilities(await request(P + "/capabilities", check)); if (!caps.has("kb.list")) throw invalid(); const rows = parseKBs(await request(P + "/kbs", check)); check(); available = true; features = caps; kbs = rows; message.textContent = "个人知识管理服务已连接。"; if (!form) buildCreate(); renderCatalog(); if (selected) await loadKB(); }
-    catch { try { check(); available = false; message.textContent = "个人知识管理服务不可用或读取失败；状态未知，不是空知识库。请稍后显式刷新。"; if (!kbs) renderCatalog(); renderStage(); renderReview(); renderBinding(); } catch {} }
+    message.textContent = "";
+    try {
+      const caps = parseCapabilities(await request(P + "/capabilities", check)); if (!caps.has("kb.list")) throw invalid();
+      const rows = parseKBs(await request(P + "/kbs", check)); check();
+      available = true; managedDown = false; managedCode = null; features = caps; kbs = rows; updatedAt = Date.now(); shell.tick();
+      paintError(); paintRows(); paintPane(); if (selected) await loadKB();
+    } catch (error) {
+      try { check(); available = false; managedDown = true; managedCode = describeError(error).code; updatedAt = Date.now(); shell.tick(); paintError(); paintRows(); paintPane(); renderStage(); renderReview(); renderBinding(); } catch {}
+    }
   }
   return { node, refresh, isBusy: () => busy || uploading || !!form?.isBusy() || sources.isBusy(), isDirty: () => sources.isDirty() || !!pending || !!form?.isDirty() || queue.some(q => !!q.file) || !!selectedAgent || recoveryDraft.size > 0,
     beforeLeave: async () => (await discardDraft()) && (await sources.beforeLeave()),
-    dispose() { disposed = true; sources.dispose(); resetScope(); catalogEpoch++; pending = null; pins.clear(); form?.dispose(); form = null; kbs = null; features.clear(); selected = ""; kb = null; clear(node); },
+    dispose() { disposed = true; sources.dispose(); md.dispose(); shell.dispose(); createPanel?.close(); createPanel = null; resetScope(); catalogEpoch++; pending = null; pins.clear(); form?.dispose(); form = null; kbs = null; features.clear(); selected = ""; kb = null; clear(node); },
   };
 }
