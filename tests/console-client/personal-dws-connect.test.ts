@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { featureHarness, flush } from "./support/feature-harness.ts";
-import { plugin, session, connected, catalogPath, sessionId } from "./support/plugin-fixtures.ts";
+import { plugin, session, connected, catalogPath, sessionId, pluginRows } from "./support/plugin-fixtures.ts";
 
 const BASE = "https://login.dingtalk.com/oauth2/device/verify.htm";
 const COMPLETE = BASE + "?user_code=ABCD-EFGH&caller=dws";
@@ -46,7 +46,7 @@ async function open(initial:Parameters<typeof server>[0] = {}) {
   const h=await featureHarness("./features/personal-account/working-accounts.ts","createWorkingAccounts",s.request,false,[()=>true,{pollMs:5}]);
   await h.page.refresh();
   // The installed catalog navigates to management; opening it never starts login.
-  h.page.node.querySelector(".plugin-row").querySelector("button").click(); await flush();
+  pluginRows(h)[0].click(); await flush();
   expect(h.calls.some(c=>c.options?.method)).toBe(false);
   return {s,h};
 }
@@ -58,7 +58,7 @@ async function connect(h:any) {h.button("连接账号").click();await flush();aw
 for(const reason of ["dependency_missing","dependency_unavailable"]) test(`unready installed DWS cannot connect: ${reason}`,async()=>{
   const value=item();value.availability.dependencies={ready:false,reason};
   const {h}=await open({item:value});
-  expect(h.page.node.textContent).toContain("依赖未就绪");expect(h.page.node.textContent).toContain("请联系管理员");
+  expect(h.page.node.textContent).toContain("不可执行：所需工具未就绪");expect(h.page.node.textContent).toContain("请联系管理员");
   expect(buttons(h)).not.toContain("连接账号");expect(writes(h)).toEqual([]);h.dispose();
 });
 test("a missing legacy runtime block does not override explicit plugin dependency readiness",async()=>{

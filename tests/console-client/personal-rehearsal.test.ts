@@ -124,7 +124,7 @@ describe("我的账号", () => {
   test("the resources page uses the plugin marketplace and does not infer rehearsal from legacy account rows", async () => {
     const h = await page(true);
     expect(cls(h, "rehearsal-banner")).toHaveLength(0);
-    expect(text(h)).toContain("插件市场");
+    expect(text(h)).toContain("工作帐号"); expect(text(h)).not.toContain("插件市场");
     expect(text(h)).not.toContain("演练模式下无需连接 DWS");
     expect(h.page.node.querySelectorAll("button").some((b: any) => /连接/.test(b.textContent) && !/重新读取/.test(b.textContent))).toBe(false);
   });

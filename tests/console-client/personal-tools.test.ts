@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { plugin } from "./support/plugin-fixtures.ts";
+import { plugin, pluginRows } from "./support/plugin-fixtures.ts";
 import { featureHarness, deferred, flush } from "./support/feature-harness.ts";
 import { harness, tick } from "./support/app-harness.ts";
 import { parseRoute, canonicalHash } from "../../src/admin/console/client/core/routes.ts";
@@ -65,7 +65,7 @@ test("late Key issuance and retained stale buttons cannot act after account swit
 test("installed plugin list shows cached identity without issuing account commands and scrubs retained rows", async () => {
   const h = await featureHarness("./features/personal-account/working-accounts.ts", "createWorkingAccounts", async () => accounts().map(account => ({...plugin(account.provider), account})));
   await h.page.refresh(); expect(h.page.node.textContent).toContain("已安装"); expect(h.page.node.textContent).toContain("Work person");
-  expect(h.page.node.querySelectorAll(".plugin-row")).toHaveLength(2);
+  expect(pluginRows(h)).toHaveLength(2);
   expect(h.calls.map(c => c.path)).toEqual(["/api/auth/v1/plugins"]);
   expect(h.calls.some(c => c.options?.method)).toBe(false);
   const retained = h.page.node.querySelectorAll("*"); h.dispose(); expect(retained.every((n: any) => !n.textContent.includes("Work person"))).toBe(true);
@@ -136,7 +136,7 @@ test("task approval target/effect and selected external identity stay read-only 
 for (const status of ["not_connected", "connected", "expired", "revoking", "unsupported"]) test(`cached work account ${status} is not inferred from capability readiness`, async () => {
   const value = accounts(); value[0]!.state = status;
   const h = await featureHarness("./features/personal-account/working-accounts.ts", "createWorkingAccounts", async () => value.map(account => ({...plugin(account.provider), account}))); await h.page.refresh();
-  h.page.node.querySelectorAll(".plugin-row")[0].querySelector("button").click(); await flush();
+  pluginRows(h)[0].click(); await flush();
   expect(h.page.node.querySelector(".plugin-account-summary")?.textContent).toContain(({ not_connected: "尚未连接", connected: "已连接", expired: "账号已过期", revoking: "正在断开", unsupported: "暂不支持" } as any)[status]);
   expect(h.calls.every(c => c.path === "/api/auth/v1/plugins" && !c.options?.method)).toBe(true); h.dispose();
 });

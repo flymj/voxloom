@@ -42,8 +42,9 @@ describe("我的账号 09 layout", () => {
   });
 });
 
-test("personal resource plugin management keeps header, tabs, compact rows and configuration inside management", async () => {
-  const {plugin, catalogPath} = await import("./support/plugin-fixtures.ts"); const item = plugin(); item.configFields = [{type: "text", key: "tenant", label: "Tenant", required: false}];
+test("工作帐号 is one page: shell header, table rows, detail with configuration only inside management", async () => {
+  const {plugin, catalogPath, pluginRows} = await import("./support/plugin-fixtures.ts"); const item = plugin(); item.configFields = [{type: "text", key: "tenant", label: "Tenant", required: false}];
   const h = await featureHarness("./features/personal-account/resources.ts", "createPersonalResourcesPage", async path => path === catalogPath ? [item] : item);
-  try { await h.page.refresh(); expect(h.page.node.classList.contains("personal-resources")).toBe(true); expect(h.page.node.querySelector(".page-head")).not.toBeNull(); expect(h.page.node.querySelector(".plugin-tabs")).not.toBeNull(); expect(h.page.node.querySelector(".plugin-row")).not.toBeNull(); expect(h.page.node.querySelector("form")).toBeNull(); h.button("连接账号").click(); await flush(); expect(h.page.node.querySelector(".plugin-config")).not.toBeNull(); } finally { h.dispose(); }
+  try { await h.page.refresh(); await flush(); expect(h.page.node.classList.contains("personal-resources")).toBe(true); expect(h.page.node.querySelector(".vl-page-head")).not.toBeNull(); expect(h.page.node.querySelector(".plugin-tabs")).toBeNull(); expect(pluginRows(h)).toHaveLength(1); expect(h.page.node.querySelector("form")).toBeNull();
+    pluginRows(h)[0].click(); await flush(); h.button("连接账号"); expect(h.page.node.querySelector(".plugin-config")).not.toBeNull(); } finally { h.dispose(); }
 });

@@ -1,9 +1,10 @@
 import type { FeatureContext, FeaturePage } from "../types.ts";
-import { button, el, note, status, tableScroll } from "../../ui/dom.ts";
+import { el } from "../../ui/dom.ts";
+import { dataTable, describeError, emptyState, errorBar, levelBadge, masterDetail, pageShell, relativeTime, toast, type PermissionLevel } from "../../ui/index.ts";
 
 const PATH = "/api/auth/v1/capability-shares";
 const GRANTS = "/api/auth/v1/grants";
-export interface SkillShare { grantId: string; revision: number; status: "active" | "suspended"; audience: string; names: string[] | "all" }
+export interface SkillShare { grantId: string; revision: number; status: "active" | "suspended"; audience: string; names: string[] | "all"; level: PermissionLevel }
 /** Tolerant read of the signed-in account's grants: only live skill grants, malformed rows dropped. */
 export function parseSkillShares(value: unknown): SkillShare[] {
   const list = (value as { grants?: unknown } | null)?.grants;
@@ -14,7 +15,8 @@ export function parseSkillShares(value: unknown): SkillShare[] {
     const names = raw.items.flatMap((i: Record<string, unknown>) => i?.kind === "skill" && typeof i.name === "string" ? [i.name] : []);
     if (!all && !names.length) return [];
     const audience = typeof raw.audienceName === "string" && raw.audienceName ? raw.audienceName : String((raw.audience as { ref?: unknown } | undefined)?.ref ?? "");
-    return [{ grantId: raw.grantId, revision: raw.revision, status: raw.status, audience: audience || "（未知群）", names: all ? "all" : names }];
+    const max = (raw.policy as { maxLevel?: unknown } | undefined)?.maxLevel;
+    return [{ grantId: raw.grantId, revision: raw.revision, status: raw.status, audience: audience || "（未知群）", names: all ? "all" : names, level: max === "read" || max === "high" ? max : "write" }];
   });
 }
 interface Tool { name: string; access: "read" | "write" | "high" }
@@ -48,85 +50,116 @@ export const outcomeLabel = (o: string) => OUTCOMES[o] ?? o;
 export const changerLabel = (by: string) => BY[by] ?? (by === "" ? "未知" : by);
 export const timeLabel = (at: number) => new Date(at).toLocaleString("zh-CN", { hour12: false });
 
+type Row =
+  | { id: string; type: "MCP" | "插件"; group: string; share: CapabilityShare }
+  | { id: string; type: "Skill"; group: string; skill: SkillShare };
+const usedTool = (s: CapabilityShare, u: Use): PermissionLevel | null => s.sharedMcp.find(m => m.serverId === u.serverId)?.tools.find(t => t.name === u.tool)?.access ?? null;
+
+/** 共享给群 (spec 6.12): MCP, plugin and Skill shares in one table with levels, recent use and 撤回. */
 export function createCapabilitySharesPage(ctx: FeatureContext): FeaturePage {
-  const node = el("section", "feature-page participant-account capability-shares"); node.dataset.design = "v2"; node.dataset.feature = "capability-shares";
-  const header = el("header", "page-head"), title = el("div"), list = el("div", "object-list"), message = status();
-  title.append(el("h1", "", "我的能力被共享到"), note("别人（管理员）把你的 MCP 工具或插件能力共享到了哪些群。你可以随时撤回，撤回后该群立即不能再使用。"));
-  const reload = button("重新读取", () => { void refresh(); });
-  header.append(title, reload);
-  const skillList = el("div", "object-list");
-  node.append(header, message, list, skillList);
-  let disposed = false, busy = false, epoch = 0;
+  const node = el("section", "feature-page vl-page vr-page participant-account capability-shares"); node.dataset.design = "v2"; node.dataset.feature = "capability-shares";
+  let disposed = false, busy = false, epoch = 0, loaded = false, updatedAt: number | null = null, selectedId: string | null = null;
+  let shares: CapabilityShare[] = [], skills: SkillShare[] = [];
   const current = () => !disposed && ctx.isCurrent();
-  function row(s: CapabilityShare) {
-    const tr = el("tr"), what = el("td"), use = el("td"), act = el("td");
-    if (s.mode === "account") what.append(el("div", "", "账号能力 · 插件：" + (s.pluginIds.join("、") || "（未选择）")));
-    else {
-      what.append(el("div", "", "选定 MCP 能力"));
-      for (const server of s.sharedMcp) {
-        const line = el("div", "hint"); line.append(el("strong", "", server.serverId + "："));
-        for (const t of server.tools) { line.append(" ", el("span", "", t.name), " ", el("span", "tag", t.access === "high" ? "高" : t.access === "write" ? "写" : "读")); }
-        what.append(line);
-      }
+  const shell = pageShell({ title: "共享给群", subtitle: "", refresh: { onClick: () => { void refresh(); }, updatedAt: () => updatedAt } });
+  const errorHost = el("div", "vc-errors"), emptyBox = el("div"), detailHost = el("div", "vc-detail-host");
+  const rowsOf = (): Row[] => [
+    ...shares.map((s): Row => ({ id: (s.mode === "mcp" ? "mcp:" : "plugin:") + s.installationId, type: s.mode === "mcp" ? "MCP" : "插件", group: s.conversationName, share: s })),
+    ...skills.map((s): Row => ({ id: "skill:" + s.grantId, type: "Skill", group: s.audience, skill: s })),
+  ];
+  const lastUse = (s: CapabilityShare) => s.recentUse.reduce<Use | null>((a, u) => !a || u.createdAt > a.createdAt ? u : a, null);
+  const table = dataTable<Row>({
+    columns: [
+      { key: "type", label: "类型", width: "72px", render: row => row.type },
+      { key: "group", label: "群", render: row => row.group },
+      { key: "content", label: "内容", render: row => content(row) },
+      { key: "use", label: "最近使用", render: row => {
+        if (row.type === "Skill") return "—";
+        const last = lastUse(row.share); if (!last) return "暂无使用记录";
+        const box = el("span", "vs-use"); box.append(relativeTime(last.createdAt));
+        if (row.share.recentUse.some(u => usedTool(row.share, u) === "high")) { const b = levelBadge("high"); b.classList.add("vs-high"); box.append(" ", b); }
+        return box;
+      } },
+    ],
+    rows: [], rowId: row => row.id, empty: emptyBox,
+    onSelect: id => { selectedId = id; paintDetail(); md.select(id); },
+    rowMenu: row => [{ label: "撤回", danger: true, disabled: busy, onClick: () => { void (row.type === "Skill" ? withdrawSkill(row.skill) : withdraw(row.share)); } }],
+  });
+  const md = masterDetail({ list: table.el, detail: detailHost, minListWidth: 480, drawerTitle: "共享详情" });
+  node.append(shell.el, errorHost, md.el);
+  md.onSelect(id => { if (id === null && selectedId !== null) { selectedId = null; table.select(null); paintDetail(); } });
+  function content(row: Row): HTMLElement {
+    const box = el("div", "vs-content");
+    if ("skill" in row) {
+      box.append(levelBadge(row.skill.level), " ", el("span", "", row.skill.names === "all" ? "整个 Skill 库（含以后新增）" : row.skill.names.join("、")));
+      if (row.skill.status === "suspended") box.append(" ", el("span", "vr-muted", "已暂停"));
+      return box;
     }
-    if (s.recentUse.length === 0) use.append(note("暂无使用记录"));
-    for (const u of s.recentUse) use.append(el("div", "hint", `${timeLabel(u.createdAt)} · ${u.serverId}/${u.tool} · ${outcomeLabel(u.outcome)}${u.senderId ? " · " + u.senderId : ""}`));
-    act.append(button("撤回", () => { void withdraw(s); }));
-    tr.append(el("td", "", s.conversationName), el("td", "", s.agentName), what, el("td", "", s.lastChange ? `${changerLabel(s.lastChange.by)} · ${timeLabel(s.lastChange.at)}` : "—"), use, act);
-    return tr;
-  }
-  function render(shares: CapabilityShare[]) {
-    list.replaceChildren();
-    if (!shares.length) { list.append(note("目前没有群在使用你的能力。")); return; }
-    const table = el("table", "agents-table fluid dense"), head = el("tr"), body = el("tbody");
-    for (const label of ["群", "Agent", "共享内容", "最近变更", "最近使用", "操作"]) head.append(el("th", "", label));
-    const thead = el("thead"); thead.append(head);
-    for (const s of shares) body.append(row(s));
-    table.append(thead, body); list.append(tableScroll(table));
-  }
-  function renderSkills(shares: SkillShare[]) {
-    skillList.replaceChildren();
-    if (!shares.length) return;
-    skillList.append(el("h3", "", "共享给群的 Skill"), note("你的 Skill 库（全部或选定几个）被分享给了这些群。撤回后该群下一次运行起不再看到，需管理员重新配置并经你同意才能恢复。"));
-    const table = el("table", "agents-table fluid dense"), head = el("tr"), body = el("tbody");
-    for (const label of ["群", "共享内容", "状态", "操作"]) head.append(el("th", "", label));
-    const thead = el("thead"); thead.append(head);
-    for (const s of shares) {
-      const tr = el("tr");
-      tr.append(el("td", "", s.audience), el("td", "", s.names === "all" ? "整个 Skill 库（含以后新增）" : "Skill：" + s.names.join("、")), el("td", "", s.status === "active" ? "生效" : "已暂停"),
-        (() => { const td = el("td"); td.append(button("撤回此 Skill 共享", () => { void withdrawSkill(s); })); return td; })());
-      body.append(tr);
+    if (row.type === "插件") { box.append(el("span", "", row.share.pluginIds.join("、") || "（未选择）")); return box; }
+    if (row.type === "MCP") {
+      for (const server of row.share.sharedMcp) for (const t of server.tools) { const chip = el("span", "vs-chip"); chip.append(levelBadge(t.access), " ", `${server.serverId}/${t.name}`); box.append(chip); }
+      if (!box.children.length) box.append(el("span", "vr-muted", "选定 MCP 能力"));
+      return box;
     }
-    table.append(thead, body); skillList.append(tableScroll(table));
+    return box;
+  }
+  function paintDetail() {
+    const row = rowsOf().find(r => r.id === selectedId);
+    if (!row) { detailHost.replaceChildren(el("p", "vl-empty-text vc-placeholder", "选择左侧的共享，查看最近变更和使用记录。")); return; }
+    const root = el("div", "vc-detail"), head = el("div", "vc-detail-head"), titles = el("div", "vc-detail-titles");
+    titles.append(el("h2", "", row.group), el("p", "vl-page-subtitle", row.type === "Skill" ? "Skill 共享" : `${row.type} 共享 · ${row.share.agentName || "—"}`));
+    head.append(titles); root.append(head);
+    const facts = el("dl", "vc-facts"), fact = (k: string, v: string) => { facts.append(el("dt", "", k), el("dd", "", v)); };
+    if (row.type === "Skill") { fact("状态", row.skill.status === "active" ? "生效" : "已暂停"); fact("最近变更", "—"); root.append(facts); root.append(el("p", "hint", "Skill 被使用时的记录暂未提供。")); detailHost.replaceChildren(root); return; }
+    const change = row.share.lastChange;
+    fact("最近变更", change ? `${changerLabel(change.by)} · ${timeLabel(change.at)}` : "—"); root.append(facts);
+    const section = el("div", "vc-section"); section.append(el("h3", "", "最近使用"));
+    if (!row.share.recentUse.length) section.append(el("p", "hint", "暂无使用记录"));
+    const list = el("div", "vc-list");
+    for (const u of row.share.recentUse) {
+      const line = el("div", "vc-item" + (usedTool(row.share, u) === "high" ? " vs-high" : "")), main = el("div", "vc-item-main"), level = usedTool(row.share, u);
+      main.append(el("span", "", `${timeLabel(u.createdAt)} · ${u.serverId}/${u.tool} · ${outcomeLabel(u.outcome)}${u.senderId ? " · " + u.senderId : ""}`));
+      line.append(main); if (level) line.append(levelBadge(level)); list.append(line);
+    }
+    section.append(list); root.append(section); detailHost.replaceChildren(root);
+  }
+  function paint() {
+    const rows = rowsOf(), groups = new Set(rows.map(r => r.group));
+    emptyBox.replaceChildren(!loaded ? el("p", "vl-empty-text", "正在读取…") : emptyState({ message: "目前没有群在使用你的能力" }));
+    table.setRows(rows); if (selectedId !== null && !rows.some(r => r.id === selectedId)) selectedId = null; table.select(selectedId);
+    shell.setSubtitle(loaded ? `${groups.size} 个群正在使用你的能力` : ""); paintDetail(); shell.tick();
   }
   async function refreshSkills(e: number) {
-    try { const value = await ctx.request(GRANTS); if (!current() || e !== epoch) return; renderSkills(parseSkillShares(value)); }
-    catch { if (current() && e === epoch) skillList.replaceChildren(); }
-  }
-  async function withdrawSkill(s: SkillShare) {
-    if (busy || !current()) return;
-    const answer = await ctx.dialogs.ask("撤回 Skill 共享", `撤回后，群「${s.audience}」下一次运行起将不再看到你分享的 Skill，且需管理员重新配置并经你同意才能恢复。`, [["no", "取消"], ["yes", "确认撤回"]], "no");
-    if (!current() || answer !== "yes") return;
-    busy = true;
-    try { await ctx.request(`${GRANTS}/${encodeURIComponent(s.grantId)}/withdraw`, { method: "POST", body: { expectedRevision: s.revision } }); if (!current()) return; message.textContent = "已撤回。"; await refresh(); }
-    catch { if (current()) { await refresh(); if (current()) message.textContent = "撤回失败；该共享可能已变化，列表已重新读取。"; } }
-    finally { busy = false; }
+    try { const value = await ctx.request(GRANTS); if (!current() || e !== epoch) return; skills = parseSkillShares(value); paint(); }
+    catch { if (current() && e === epoch) { skills = []; paint(); } }
   }
   async function refresh() {
     if (!current()) return; const e = ++epoch;
-    void refreshSkills(e);
-    try { ctx.guard(); const value = await ctx.request(PATH); if (!current() || e !== epoch) return; render(parseCapabilityShares(value)); message.textContent = ""; }
-    catch { if (current() && e === epoch) message.textContent = "读取失败；请重新读取。"; }
+    const pending = refreshSkills(e);
+    try { ctx.guard(); const value = await ctx.request(PATH); if (!current() || e !== epoch) return; shares = parseCapabilityShares(value); loaded = true; updatedAt = Date.now(); errorHost.replaceChildren(); paint(); }
+    catch (error) { if (current() && e === epoch) { const d = describeError(error); errorHost.replaceChildren(errorBar({ code: d.code, message: "读取失败：" + d.message, retry: () => { void refresh(); } })); } }
+    await pending;
+  }
+  async function confirmWithdraw(title: string, text: string): Promise<boolean> {
+    const answer = await ctx.dialogs.ask(title, text, [["no", "取消"], ["yes", "确认撤回"]] as const, "no");
+    return current() && answer === "yes";
+  }
+  async function doWithdraw(path: string, body?: unknown) {
+    busy = true;
+    try { await ctx.request(path, { method: "POST", ...(body === undefined ? {} : { body }) }); if (!current()) return; toast("ok", "已撤回。"); await refresh(); }
+    catch (error) { if (current()) { await refresh(); if (current()) toast("error", "撤回失败：" + describeError(error).message + "；该共享可能已变化，列表已重新读取。"); } }
+    finally { busy = false; }
+  }
+  async function withdrawSkill(s: SkillShare) {
+    if (busy || !current()) return;
+    if (!await confirmWithdraw("撤回 Skill 共享", `撤回后，群「${s.audience}」下一次运行起将不再看到你分享的 Skill，且需管理员重新配置并经你同意才能恢复。`)) return;
+    await doWithdraw(`${GRANTS}/${encodeURIComponent(s.grantId)}/withdraw`, { expectedRevision: s.revision });
   }
   async function withdraw(s: CapabilityShare) {
     if (busy || !current()) return;
-    const answer = await ctx.dialogs.ask("撤回共享", `撤回后，群「${s.conversationName}」将立即不能再使用你的能力，且需管理员重新配置并经你同意才能恢复。`, [["no", "取消"], ["yes", "确认撤回"]], "no");
-    if (!current() || answer !== "yes") return;
-    busy = true;
-    try { await ctx.request(`${PATH}/${encodeURIComponent(s.installationId)}/withdraw`, { method: "POST" }); if (!current()) return; message.textContent = "已撤回。"; await refresh(); }
-    catch { if (current()) { await refresh(); if (current()) message.textContent = "撤回失败；该共享可能已变化，列表已重新读取。"; } }
-    finally { busy = false; }
+    if (!await confirmWithdraw("撤回共享", `撤回后，群「${s.conversationName}」将立即不能再使用你的能力，且需管理员重新配置并经你同意才能恢复。`)) return;
+    await doWithdraw(`${PATH}/${encodeURIComponent(s.installationId)}/withdraw`);
   }
-  void refresh();
-  return { node, isDirty: () => false, isBusy: () => busy, beforeLeave: async () => !busy || !current(), refresh, dispose() { disposed = true; epoch++; list.replaceChildren(); skillList.replaceChildren(); message.textContent = ""; } };
+  paint(); void refresh();
+  return { node, isDirty: () => false, isBusy: () => busy, beforeLeave: async () => !busy || !current(), refresh, dispose() { disposed = true; epoch++; md.dispose(); shell.dispose(); shares = []; skills = []; node.replaceChildren(); } };
 }

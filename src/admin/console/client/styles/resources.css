@@ -1,1 +1,12 @@
 /* V6 个人资源 pages: 工作帐号, 代码仓库, 执行机器, 共享给群. */
+.vr-page > .message:empty { display: none; }
+.vr-body { display: flex; flex-direction: column; min-height: 0; }
+.vr-muted { color: var(--muted); }
+.vr-group { font-size: 11px; letter-spacing: .04em; color: var(--muted); }
+.vr-status { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.personal-resources .vl-row .vr-muted { font-size: 12px; }
+.vs-content { display: flex; flex-wrap: wrap; gap: 4px 10px; align-items: center; min-width: 0; }
+.vs-chip { display: inline-flex; align-items: center; gap: 4px; font: 12px/1.5 var(--mono); overflow-wrap: anywhere; }
+.vs-use { display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; }
+.vs-high { background: var(--vl-error-bg); border-radius: 4px; }
+.vc-item.vs-high { padding-left: 6px; padding-right: 6px; }
