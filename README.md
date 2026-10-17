@@ -155,7 +155,7 @@ voxloom --data-dir /path/to/voxloom-data serve --workbench-port 8141
 pzone-chat --backend voxloom --server http://127.0.0.1:8141
 ```
 
-Register in the VoxLoom Console or Workbench without an invitation, then sign in
+Register in the VoxLoom Console or Workbench (no invitation is needed), then sign in
 inside the terminal with your account password or a 14-day chat-only user token.
 Agent owners do not automatically become members of their visitors' Rooms. Create group Rooms with humans and
 registered or public Agents, and mention Agents to speak. Agents can mention each other; every invocation

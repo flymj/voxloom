@@ -39,6 +39,9 @@ async function copyScript(root: string, name: string) {
 async function copyCommand(root: string) {
   await copyScript(root, "lib/console-bundle.ts");
   await cp(join(projectRoot, "src/agent-instructions.ts"), join(root, "src/agent-instructions.ts"));
+  // build.ts reads the feature registry (R10); the copied script needs it next to the copied src tree.
+  await mkdir(join(root, "src/config"), { recursive: true });
+  await cp(join(projectRoot, "src/config/features.ts"), join(root, "src/config/features.ts"));
   await symlink(join(projectRoot, "node_modules"), join(root, "node_modules"));
   // The old binary build must run in RED even before build-console.ts exists.
   if (await Bun.file(commandPath).exists()) await copyScript(root, "build-console.ts");

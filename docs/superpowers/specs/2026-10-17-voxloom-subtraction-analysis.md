@@ -508,3 +508,49 @@ R0 的验收：用一条真实钉钉消息的 `message_id`，`voxloom channel in
 | 审计 | 新增 `account_origin`、`login_links` 表，事件 `account.auto_provisioned`、`login_link.issued/used/replayed`、`binding.linked_existing` | 见 §10 |
 
 **注册代价**：新用户 0 步（首次需要身份时自动完成）；连接 a1 = 点一次卡片按钮 + 一次 OAuth 登录；进 Console = 对机器人说「登录」点链接；老用户关联 = 点链接 + 输一次旧密码。
+
+
+## 12. 实施状态（2026-10-18）
+
+R1–R10 全部落地（HEAD `7e8940b`，origin/main）。顺序按 §7 的建议：R1 → R8 → R0 → R2 → R3 → R4 → R6 → R7 → R5 → R9 → R10。
+
+| 片 | 提交 | 落地内容 | 偏差 / 遗留 |
+|---|---|---|---|
+| R1 文案与死码 | `cac2e45`（`0ae97f1` 跟进 e2e 文案） | 改正注册引导、群回执、渠道拒绝表的过期文案；删邀请码、`isPublicReadIntent`、`personalRunEventStreaming`、`installation.knowloomKb` | `taskMode` 安装字段仍在（Workbench 适配器还用 `private_task`）；`knowloom_kb` sqlite 列未动 |
+| R8 联网单开关 | `cc4e4ed` | `resolveWebAccess()` 单一决策点；`webAccessEnabled` 默认开且无需重启；会话级 inherit/on/off（registry v68）；`run.prepared.web_access` | 既有行一律迁为 `inherit` |
+| R0 可观测性底座 | `c3e6c01`（R0a）、`f08fccf`（R0b/c） | 每条消息一个 correlation id（ledger v13/v14、outbox、`source_json`、trace、遥测、MCP 审计）；`authority.resolved`；群运行 trace（`traces/installations/`）；持久化 `mcp_audit`（v69）含 actor；`delivery_attempts`；`channel inspect`、`personal trace --correlation`；结构化 logger、`logs/voxloom.log`、worker 日志回收 | `trace.append_failed` 是每进程计数，重启清零；Console「诊断」页按 correlation 搜索（O10 的 Console 部分）未做 |
+| R2 钉钉身份即帐号 | `812a2a0` | `app_users` 重建（v70，`password_hash` 可空，`origin`）；首次私聊自动建号与欢迎；每 corp 上限；密码可选；跨连接并入同一帐号 | 开放主体、无 corp 的 staff 仍走访客/暂停路径 |
+| R3 群→私聊接力 | `07636de` | ledger v15（`parked_at`、`park_reason`、`resume_count`）；等待窗口统一 30 分钟；群里只发回执，引导走私聊；`onboarding.*` 事件 | 旧 `registration_help:*` 投递行仍可识别 |
+| R4 一次性登录链接 | `ea52033` | `account_login_links`（仅存摘要，10 分钟，单次，30 秒冷却）；`/login/link/:token`；「登录」「连接 a1/GitHub/DWS」「关联已有帐号」；连接后续跑被暂停的任务 | a1 OAuth 回调是 127.0.0.1 粘贴流程（把 `http://127.0.0.1:PORT/callback?...` 地址贴回表单），不是自动回调 |
+| R6-1 shareSource | `765a67a` | `shareSource` 模型（v71），每项 `level/requestedLevel/confirmedLevel`；升到 write/high 需来源帐号确认（DM 链接）；指纹变化降回 read；`installation share-source`；operator「共享来源」 | 旧三模式字段保留为派生只读视图（列仍在） |
+| R6-2 群运行按发送者 | `56eafab` | 去掉意图分类模型调用；已注册或可建号者以本人身份运行（共享 MCP 作第二层），其余走只读共享路由并以场景 G 句收尾；`route.decided`、`tool.route` | 群运行由某帐号 worker 托管时，共享层被钳到只读；共享 MCP 的每小时上限（20 写 / 5 高风险）沿用 |
+| R6-3 共享插件 | `e2662af` | 成员运行里按调用路由：自己的连接优先，其次共享人的连接（仅在 confirmedLevel 内），否则走连接卡片；`plugin_audit`（v72）；删 `#handleShared`、legacy 共享运行、`RunAuthority.delegation` | 原生 CLI 插件（echo-work、gh）不代发，只有目录型动作（a1、acode、dws）带 `approvalClass`；代发写没有每小时上限，只有每次运行 16/4/2；共享源孤儿 scope 的恢复未做；恢复任务时共享层从 `source_json` 重建 |
+| R7 准入收敛 | `950ad90` | 唯一任务权限（默认开）；`isolation {mode, localExecution}` 取代 allowlist/bound_users/task-mode；CLI `channel users`、`isolation` | 旧 `channelTaskUsers` 在 Console 启动时迁为 enabled 行；旧 `bound_users` 迁为 `dedicated_executors`；隔离设置需重启生效 |
+| R5 删 `vlb_` | `2affda6` | 删挑战表、适配器绑定帧拦截、worker→root IPC、challenges 路由和 Console 面板；绑定带 `auto\|linked\|legacy`（v73）；「钉钉身份」区；最后一个身份不可解除 | 空骨架的自动帐号在关联后合并，否则留给 operator |
+| R9 两个壳 | `1642b33` | 参与者七项导航；operator 壳（用户与授权 · 供给 · 群接入 · 运行与健康 · 平台设置）；安装编辑器仅 operator，「高级」折叠；旧 hash 双壳别名 | 无新增；诊断页搜索留作后续 |
+| R10 可选子系统 | `7e8940b` | `src/config/features.ts`：`channel:feishu\|pzone\|chat\|board`、`a2a`、`qca`、`teams`、`announcements`、`routines`、`ops`；构建期 define → `VOXLOOM_FEATURES` → bun test 下为 all，否则 none；`compile:all` 产出 `dist/voxloom-all` | 代码仍在树内，只关闭入口；源码运行和默认 binary 不启用任何可选功能，部署时要设 `VOXLOOM_FEATURES`；账号 worker 内 chat 适配器保持开启 |
+
+### 主线验收
+
+每一步都能用 `voxloom channel inspect <message/intake/correlation id>` 查到时间线；审计在 `mcp_audit`、`plugin_audit` 与帐号审计里。
+
+1. 群里成员 @ Agent：消息得到 correlation id（`channel.ingress`）。发送者已注册或是可建号的企业员工，则以本人身份起个人任务（`route.decided: self_task`，`authority.resolved` 的主体是本人），群共享的 MCP 与插件作为第二层挂入：读用共享人的身份，写用本人身份。
+2. 无法建号的未注册发送者（开放主体、无 corp、关闭自动建号或达到上限）：走只读共享路由（`shared_read`），回复以场景 G 的句子提示去私聊。
+3. 首次私聊：自动建号并收到一条欢迎私信（`account.auto_provisioned`），请求继续运行；群里首次触发的，群里只有指向私聊的回执，任务暂停至多 30 分钟后续跑（`onboarding.parked/resumed/expired`）。
+4. 私聊里「登录」得到 Console 一次性链接；「连接 a1」得到连接卡片，授权后被暂停的任务续跑；「关联已有帐号」得到链接，输入旧密码后身份并入旧帐号。
+5. 写操作：本人身份并等待发起人的「确认 CODE」；共享的写只在共享人配置时确认过该级别才可用，否则被拒绝并指向本人身份。
+6. 排查：`channel inspect` 打出 inbox → intake → 身份 → 路由 → 任务 → 投递尝试；`personal trace --correlation` 打出全部 trace 文件；`logs/voxloom.log` 与 `VOXLOOM_LOG_LEVEL` 控制进程日志。详见 `docs/operators/dingtalk.md` 第 9 节。
+
+### 运行后的截图
+
+用源码启动 Console（`VOXLOOM_FEATURES=all`、临时数据目录），注册一个参与者，用无头 Chrome 截取；空状态因数据目录是全新的。
+
+- 参与者首页：![](assets/2026-10-18-subtraction/participant-home.png)
+- 我的任务：![](assets/2026-10-18-subtraction/participant-tasks.png)
+- 个人资源 / 工作帐号：![](assets/2026-10-18-subtraction/participant-work-accounts.png)
+- 会话（只读）：![](assets/2026-10-18-subtraction/participant-sessions.png)
+- 共享给群：![](assets/2026-10-18-subtraction/participant-shares.png)
+- 我的账号（含「钉钉身份」区）：![](assets/2026-10-18-subtraction/participant-account.png)
+- operator 平台设置 · 运行设置（钉钉帐号 / 隔离行）：![](assets/2026-10-18-subtraction/operator-settings-runtime.png)
+
+未截取：operator「会话管理」编辑器的「共享来源」区。它需要一个已发现并绑定的钉钉会话，全新数据目录里没有钉钉连接，且不应伪造数据库行；接上真实连接后再补。

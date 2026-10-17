@@ -46,10 +46,9 @@ const source = (accountId: string | null, tools: ReturnType<typeof tool>[], fing
   ({ accountId, plugins: [], mcp: [{ serverId: "crm", fingerprint, confirmedAt: 5, tools }], confirmations: [] });
 const derived = (i: ConversationInstallation) => ({ mode: i.groupShareMode, source: i.shareSourceAccountId, plugins: i.sharedPluginIds, mcp: i.sharedMcp });
 
-test("v72: the registry is at schema 72 and a fresh installation shares nothing", () => {
+test("the registry is at the current schema and a fresh installation shares nothing", () => {
   const f = setup();
-  expect(REGISTRY_SCHEMA_VERSION).toBe(72);
-  expect(f.registry.schemaVersion()).toBe(72);
+  expect(f.registry.schemaVersion()).toBe(REGISTRY_SCHEMA_VERSION);
   expect(f.first.shareSource).toBeNull();
   expect(derived(f.first)).toEqual({ mode: "none", source: null, plugins: [], mcp: [] });
 });
@@ -75,7 +74,7 @@ test("v70 -> v71 maps every legacy mode 1:1 and the derived views equal the pre-
   const before = { hostMcp: derivedFromLegacyRow(file, hostMcp.installationId), sourceMcp: derivedFromLegacyRow(file, sourceMcp.installationId), account: derivedFromLegacyRow(file, account.installationId) };
   const upgraded = Registry.open(file);
   registries.push(upgraded);
-  expect(upgraded.schemaVersion()).toBe(72);
+  expect(upgraded.schemaVersion()).toBe(REGISTRY_SCHEMA_VERSION);
   const get = (i: ConversationInstallation) => upgraded.getInstallation(i.installationId)!;
   expect(get(none).shareSource).toBeNull();
   expect(derived(get(none))).toEqual({ mode: "none", source: null, plugins: [], mcp: [] });

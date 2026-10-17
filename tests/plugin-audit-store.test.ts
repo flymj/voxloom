@@ -24,10 +24,9 @@ const row = (over: Partial<Parameters<Registry["recordPluginAudit"]>[0]> = {}) =
   principalAccountId: X, requesterSubjectId: "staff-9", ...over,
 });
 
-test("schema 72 has the plugin_audit table with the documented columns and indexes", () => {
+test("the current schema has the plugin_audit table with the documented columns and indexes", () => {
   const { registry, path } = open();
-  expect(REGISTRY_SCHEMA_VERSION).toBe(72);
-  expect(registry.schemaVersion()).toBe(72);
+  expect(registry.schemaVersion()).toBe(REGISTRY_SCHEMA_VERSION);
   const db = new Database(path, { readonly: true });
   expect((db.query("PRAGMA table_info(plugin_audit)").all() as Array<{ name: string }>).map((column) => column.name)).toEqual(
     ["audit_id", "at", "correlation_id", "run_ref", "installation_id", "plugin_id", "action_id", "level", "outcome", "principal_account_id", "requester_subject_id", "detail_json"]);
@@ -72,7 +71,7 @@ test("a registry at v71 (without the table) upgrades in place, keeps its rows an
   db.close();
   const upgraded = Registry.open(path);
   cleanup.push(() => upgraded.close());
-  expect(upgraded.schemaVersion()).toBe(72);
+  expect(upgraded.schemaVersion()).toBe(REGISTRY_SCHEMA_VERSION);
   expect(upgraded.listPluginAudit({})).toEqual([]);
   upgraded.recordPluginAudit(row({ installationId }));
   expect(upgraded.listPluginAudit({ installationId })).toHaveLength(1);

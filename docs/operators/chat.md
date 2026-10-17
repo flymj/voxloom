@@ -18,7 +18,7 @@ pzone-chat 是客户端；这条路径不需要启动 PZone 服务或打开 PZon
    管理员明确改为新 `public` 后才开放匿名调用。
 3. 启动 `voxloom --data-dir /path/to/data serve --workbench-port 8141`。
 4. 启动 `pzone-chat --backend voxloom --server http://127.0.0.1:8141`。
-5. 终端登录页使用帐号密码登录。控制台和工作台均可直接注册，无需邀请码。
+5. 终端登录页使用帐号密码登录。控制台和工作台均可直接注册，无需任何邀请。
    Ctrl+T 可以粘贴已签发的用户 token。
 
 无需鉴权的模型服务可将 Provider 的 API Key 留空，个人 Provider 和平台共享

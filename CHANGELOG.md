@@ -7,6 +7,47 @@ when `--notes` is omitted.
 
 ## Unreleased
 
+Subtraction program (analysis: `docs/superpowers/specs/2026-10-17-voxloom-subtraction-analysis.md`, status in its section 12).
+
+### Added
+
+- R2: a DingTalk staff identity is an account. The first private message auto-creates it (task permission on, no password) and the robot sends one welcome; setting a password later is optional. Setting `dingtalkAutoProvision` (on/off, per-corporation cap) in 运行设置 and `voxloom config set --dingtalk-auto-provision`.
+- R3: unregistered or unconnected senders are parked with a reason for 30 minutes; the group only sees a receipt that hands off to the private chat.
+- R4: one-time login links (10 minutes, single use). In a DM, 「登录」 opens the Console, 「连接 a1|GitHub|DWS」 connects a work account and the parked task continues, 「关联已有帐号」 attaches the identity to a password account.
+- R6-1: share sources: the operator picks a source account with per-item read/write/high levels; a raise to write or high waits for the source account's confirmation (Console 共享给群 待确认, DM link). Changed server fingerprints drop confirmed tools back to read. `voxloom installation share-source set|clear|show`.
+- R6-2 / R6-3: group messages run as the sender; shared MCP tools and shared plugins are mounted as a second layer (reads under the sharer, writes as the member with their 「确认 CODE」), with `route.decided` and `tool.route` trace steps.
+- R7: `voxloom channel users list|enable|disable` and `voxloom isolation show|set`; operator 「隔离」 row in 运行设置.
+- R8: per-conversation 网页访问 override (inherit / on / off) beside the operator default.
+- R0: one correlation id per message; group-run traces under `traces/installations/`; persisted `mcp_audit` with actors; `plugin_audit`; per-attempt delivery records; `voxloom channel inspect`; `voxloom personal trace --correlation`; structured logger with `VOXLOOM_LOG_LEVEL` and `logs/voxloom.log`; `trace.append_failed` counter in `doctor`.
+- R10: one feature registry (`VOXLOOM_FEATURES`, build-time define); `bun run compile:all` builds `dist/voxloom-all`; `version` and `doctor` list enabled features.
+
+### Changed
+
+- R9: the participant Console has seven entries (首页, 我的任务, Agents, 个人资源, 会话 read-only, 共享给群, plus 我的账号 and 设置 in the avatar menu); executors, repositories, teams, inbound connections, robot push, ops and platform pages live in the operator shell. The session editor is operator-only with a collapsed 高级 fold.
+- R8: `webAccessEnabled` defaults to on and applies without restart.
+- R7: the DingTalk task permission is one per-account switch (default on); the former multi-user gates apply only in the `dedicated_executors` isolation mode.
+- R6-2: replies to a sender who cannot run as themselves use the read-only shared route and end with the private-chat sentence; no model call classifies intent anymore.
+- R5: the Console 钉钉身份 section lists identities as 自动 or 已关联; only linked identities can be released and the last identity of an auto-created account cannot.
+
+### Removed
+
+- R1: invitation codes, `isPublicReadIntent`, `personalRunEventStreaming` and the dormant `installation.knowloomKb` field.
+- R5: the `vlb_` binding flow (challenge store, binding frames, IPC, routes and the Console panel).
+- R6-2 / R6-3: the channel-intent classifier, the three group sharing modes' control, `#handleShared` and the legacy shared run.
+- R7: `channelTaskAccess`, `channelTaskUsers`, task-mode approvals and the `task_mode_not_approved` gate; CLI `personal channel-access|channel-users|local-execution|task-mode`.
+
+### Fixed
+
+- R1: stale binding texts in the registration guide, group receipt and channel rejection table.
+- R6-2: the Console server tolerates a request without `requestIP`.
+- R10: regenerated the stale Workbench IME bundle.
+
+### Deployment note
+
+- A source run or the default binary enables no optional feature; set `VOXLOOM_FEATURES` (or use `dist/voxloom-all`) to keep Feishu, PZone, chat, board, A2A, QCA, teams, announcements, routines and ops.
+
+### Before the subtraction program (same unreleased cycle)
+
 - Console redesign for personal resources, MCP and Skill (U1-V6; analysis in `docs/superpowers/specs/2026-10-16-personal-mcp-skill-redesign-analysis.md`). Navigation is two levels: sidebar 首页 / 我的任务 (任务 | 定时任务) / Agents (助手 | 协作团队) / 个人资源 (工作帐号 | MCP | Skill | 知识库 | 代码仓库 | 执行机器) / 会话与渠道 (会话 | 入站连接 | 推送机器人) / 共享给群, 设置 (模型与供应商 | 运行设置 | 网页搜索) at the bottom and 我的账号 in the avatar menu; old hashes redirect, the ten-tab 「创建与配置 Agent」 page and the Agent detail page are gone, and every page moves to the shared layout (scroll-contained tables, detail pane, add drawers, Chinese-only error messages, no server absolute paths or CLI hints for account users). MCP: per-server status cache with a 10 minute stale refresh (`?refresh=stale|all`), `POST /mcp/test-draft` to connect and list tools before saving, bearer / secret-header / OAuth credentials kept only in the credential store and shown as 已配置 · 末4位 · 更新时间 with rotate and clear (rotation applies at once and keeps group shares active; a changed auth kind or header-name set puts them in `needs_reconfirm`), per-tool levels 读 / 写 / 高风险 from annotations (undeclared = 写) with `tools.levels` overrides (lowering needs `tool_level:<tool>`), every write and high call confirmed, group sharing of high tools needs `group_share_high`, hourly caps 20 write / 5 high per group. Skill: one page for the account library, Agent-specific and group-shared layers (lookup order built-in, Agent-selected, owner library, group grants), link resolution v2 (repo, tree with slash branches and parent directories, blob, raw SKILL.md, zip/tgz, GitHub archive, nested collections of up to 64 skills), the operator-only `skillSourceHosts` whitelist (default github.com, gitlab.com, code.alibaba-inc.com; `skill_source_denied` otherwise; `host_skills.install` accepts the same links), preview then select then install with a 5 minute token, check-updates, and access levels (`voxloom-access`, static checks, overrides, `grant:skill:write|high`, `maxLevel`). Settings moved: Exa / Brave keys, the web-access switch and the QCA executor are in 设置; coding-brief timeout parameters are operator-only (an account worker PATCH returns 403 `operator_required`). Not yet available (no endpoints): the 「仅此 Agent」 install target, repository edit/delete, pre-save SSH test, machine usage data, Skill usage records, QCA / Exa / Brave last 4 digits and clearing the KnowLoom token.
 - Skill sharing (G2, K1-K5): a unified capability grant store (`voxloom grant ...`, `/api/admin/v1/grants`, accounts list and withdraw their own at `/api/auth/v1/grants`; skill family only for now) and a layered skill model. Every account and the platform has a skill library (`<data root>/skill-library/`, `users/<id>/skill-library/`) whose skills are visible to the owner's every run, wherever it runs (executor runs fetch them over the link); a DingTalk group can be granted a subset (or all) of an account's library, visible to its members' foreground runs and private tasks until the account withdraws; lookup order is built-in, Agent-selected, owner library, group grants. Console: new page 「Skill 库」 (resources for accounts, supply for the operator, who can pick the platform or any account; list, delete with confirmation, upload a zip/tgz, a folder or a single SKILL.md, 「覆盖同名」), a 「共享 Skill」 subsection under the conversation editor's 「群共享」 (source account, all or selected skills, preview and 「我已了解」, status, revoke) and skill grants on 「我的能力被共享到」 with 「撤回」. HTTP: `GET /api/admin/v1/skill-library`, `POST .../upload` (multipart: `archive`, `skill_md`, or `files` with parallel `paths`; 64 MiB), `DELETE .../:name`, owner-scoped (operator picks `?owner=platform|account:ID`, an account user is always its own via the proxy; other owners get 403 `owner_forbidden`); the console server's body cap stays 128 KiB for every other route. CLI: `voxloom installation shared-skills --installation ID --source ACCOUNT_ID (--all | --skills a,b | --clear) [--ack]`, `voxloom skill-library ...` (local), `voxloom my skill-library list|install|remove` (running service).
 - Group sharing modes (S5-S9): a DingTalk group can now share nothing, selected MCP tools (read or write) or an account's plugins, configured by the operator with a capability source account (the platform, or any enabled account). MCP write tools are shared only from writable servers and each call pauses for the requesting member's in-group confirmation (4 minute TTL), capped per run and per hour, with a durable audit of every attempt; account mode runs group requests as the source account with the chosen plugins. Adding a source or plugins needs `acknowledged: ["account_share"]`, adding servers or read tools `group_share`, adding or upgrading write tools `group_share_write` (409 `confirmation_required` with a preview and `changes`). The source account sees every share of its capabilities and can withdraw it (`GET /api/auth/v1/capability-shares`, `POST /api/auth/v1/capability-shares/:installationId/withdraw`). Console: the conversation editor's section is now 「群共享」 (mode, source account, plugin multi-select, read/write tags, second write acknowledgement, status including 「已被来源账号撤回」, recent write audit), plus a personal page 「我的能力被共享到」 under 个人资源 with 「撤回」; Chinese messages for the new `group_share_*` and `shared_mcp_*` codes. CLI: `voxloom installation group-sharing`, `installation shared-mcp --ack-write`.

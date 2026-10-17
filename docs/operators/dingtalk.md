@@ -146,8 +146,8 @@ voxloom conversation bind \
 ```
 
 All group members may request coding when the installation's Agent has the
-`coding` capability. There is no per-member allowlist in this slice. Every
-accepted task records the source message, originating user, request, immutable
+`coding` capability, unless the operator turned that account's task permission
+off (see "Who may start tasks, and isolation"). Every accepted task records the source message, originating user, request, immutable
 Agent/authority snapshot, Runtime parent and children, integration result, and
 completion-notification status inside that installation only.
 
@@ -172,6 +172,31 @@ voxloom installation rebind --installation INSTALLATION_ID \
 voxloom installation unbind --installation INSTALLATION_ID \
   --expected-revision REVISION --json
 ```
+
+### First contact, login and connections
+
+A DingTalk staff member (trusted enterprise connection, corporation id present)
+needs no registration: the first private message creates their account
+(`dt-<corp>-<staff>`, task permission on, no password) and the robot sends one
+welcome in the DM. In a group, an unregistered sender who cannot be provisioned
+is parked for 30 minutes; the group only sees a short receipt naming the sender
+and pointing to the private chat, and the guide itself goes to the DM. Parking and
+resuming leave `onboarding.parked|resumed|expired|help_sent` events.
+
+In a private chat a bound member can say:
+
+- 「登录」or 「打开管理台」: a one-time link (10 minutes, single use) that signs
+  them into the Console. In a group the robot asks them to message it privately.
+- 「连接 a1」, 「连接 GitHub」, 「连接 DWS」: a card with a one-time link to connect that
+  work account. A task that was denied because the provider is not connected is
+  parked as `unconnected:<provider>` and continues once the connection exists.
+- 「关联已有帐号」: a link where they enter the password of an existing Console
+  account; the DingTalk identity then moves to it.
+
+Operators control auto-provisioning (`voxloom config set --dingtalk-auto-provision
+on|off`, per-corporation cap) in 平台设置 → 运行设置. a1 login completes through a
+local callback: the person opens the authorization page, signs in and pastes the
+`http://127.0.0.1:PORT/callback?...` address back into the Console form.
 
 ### Who a group message runs as
 
@@ -426,3 +451,41 @@ detail evidence as a separate redacted live acceptance receipt. Run
 `bun run gate:coding:live -- --provider dingtalk --data-dir DATA --installation ID`
 and verify the original-reply relationship, meaningful title/body, and absence
 of a loading card.
+
+## 9. 排查一条消息
+
+每条钉钉消息从收到起带一个 correlation id（即 inbox id），它写进收件账、任务、
+trace 的每一行、出站投递行和 MCP 审计行。拿到钉钉的 message id、intake id、
+correlation id 或 delivery id 中的任意一个：
+
+```bash
+voxloom channel inspect MESSAGE_OR_CORRELATION_ID          # 一条时间线
+voxloom channel inspect MESSAGE_OR_CORRELATION_ID --json
+voxloom personal trace --correlation CORRELATION_ID        # 这条消息的全部 trace 文件
+```
+
+`channel inspect` 依次给出：收件 → intake（`parked_at`、原因 `unregistered` 或
+`unconnected:<provider>`、过期时间、续跑次数）→ 身份（`authority.resolved`：主体与
+请求人）→ 路由（`route.decided`：`self_task` 或 `shared_read`）→ 任务 →
+工具路由（`tool.route`）→ 投递（每次尝试的 HTTP 状态与钉钉错误码，例如
+`dingtalk_oto_not_allowed` 表示这位用户没有收过机器人的私信，需要他先私聊机器人）。
+
+两种 trace 布局，都是每个 correlation 一个 jsonl 文件，写入失败会计入
+`trace.append_failed`（每进程计数，`voxloom doctor` 的 `traceAppendFailed` 显示）：
+
+- 个人任务：`<data root>/traces/personal/<userId>/<taskId>.jsonl`，个人私聊或群里以本人身份运行的任务都在这里。
+- 群里的共享只读运行：`<data root>/traces/installations/<installationId>/<correlationId>.jsonl`；
+  运营者也可在 `GET /api/admin/v1/installations/:id/traces[/:correlationId]` 读取。
+
+审计在注册表里：`mcp_audit` 记录每次 MCP 调用（所有级别与结果，含 `principal_account_id`
+和 `requester_subject_id`），`plugin_audit` 记录共享插件的代发调用（主体为共享人，请求人为成员）；
+共享的申请、确认、撤回和确认失效写入帐号审计（`share.requested|confirmed|declined|withdrawn|confirmation_invalidated`）。
+Trace 与审计只有标识符和摘要，不含凭据；一次性登录链接的令牌在日志和 trace 中已脱敏。
+
+进程日志是 `<data root>/logs/voxloom.log`（`serve`、`console`、`app` 都会写），JSON 行带
+`component` 与 `correlation_id`；帐号工作进程的输出由根进程回收并带上 `account_id`。
+`VOXLOOM_LOG_LEVEL=debug|info|warn|error`（默认 `info`）控制阈值；重复的警告会限频。
+
+排查顺序：先看 `channel inspect` 里消息停在哪一步；停在 intake 且有 `parked_at` 说明在等
+注册或连接工作帐号（等待窗口 30 分钟）；有任务但没有投递行说明运行本身失败，看任务 trace；
+有投递行但状态失败，看错误码。
