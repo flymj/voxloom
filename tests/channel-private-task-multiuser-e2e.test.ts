@@ -378,7 +378,7 @@ describe("multi-user acceptance (routing and logical isolation; executors share 
     const tasks = h.allTasks().length;
     h.say("C", "M-C1 hello"); h.say("C", "M-C1 hello", "other-corp");
     await h.settle(() => rowsFor("g1").filter((r) => r.outcome === "pending_binding").length === 2);
-    expect(toUser("C").filter((t) => t.includes("15 分钟")).length).toBeGreaterThanOrEqual(2);
+    expect(toUser("C").filter((t) => t.includes("30 分钟")).length).toBeGreaterThanOrEqual(2);
     expect(h.allTasks().length).toBe(tasks);
     const parked = (corp: string) => rowsFor("g1").find((r) => r.outcome === "pending_binding" && r.sender.subjectId === "C" && r.sender.corpId === corp)!;
     const mine = parked("corp"), other = parked("other-corp");

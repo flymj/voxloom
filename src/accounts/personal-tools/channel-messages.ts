@@ -44,7 +44,7 @@ const REJECTIONS: Record<ChannelRejectionCode, string> = {
   reply_refused: "这条回复没能送达：任务的状态刚刚变了。请稍后再发。",
 };
 
-export const BINDING_EXPIRED_TEXT = "绑定没有在 15 分钟内完成，这条请求已作废。绑定后请重新发送。";
+export const BINDING_EXPIRED_TEXT = "这条请求已作废：30 分钟内没有完成所需的步骤。完成后请重新 @ 我。";
 
 export function rejectionText(code: string): string {
   if (code === "private_reply_ambiguous") return "你有多个群任务正在私聊等待回复，请回到对应群里 @机器人回复，避免接错任务。";

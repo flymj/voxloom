@@ -187,4 +187,31 @@ describe("channel inspect", () => {
     expect(runChannelInspect({ root: missing, reference: "x" }).ledger).toBe("absent");
     expect(existsSync(missing)).toBe(false);
   });
+
+  test("a parked intake prints parked_at, reason, expires and resumes; the secret identity stays out", () => {
+    const root = tmp();
+    let t = Date.parse("2026-10-17T10:00:00Z");
+    const ledger = ChannelTaskLedger.open(root, { now: () => t });
+    const { intakeId } = ledger.submitIntake({
+      provider: "dingtalk", hostAccountId: PLATFORM_OWNER_ACCOUNT_ID, connectionId: "conn-1", installationId: "inst-1",
+      conversationId: "cid-secret-conversation", conversationKind: "group", messageId: "msg-park-1", correlationId: "corr-park",
+      sender: { clientId: "client-secret", corpId: "corp-secret", subjectKind: "staff", subjectId: "staff-secret", displayName: "Ada" },
+      agentOwnerId: randomUUID(), agentId: "assistant", agentRevision: 1, text: "TOP-SECRET-BODY",
+    });
+    ledger.claimIntake("o", { limit: 1, staleAfterMs: 1000 });
+    ledger.parkIntake("o", intakeId, { expiresAt: t + 30 * 60_000, reason: "unconnected:a1" });
+    t += 60_000;
+    ledger.claimParkedIntake("o", { limit: 5, now: t });
+    ledger.releaseParkedIntake("o", intakeId);
+    ledger.claimParkedIntake("o", { limit: 5, now: t });
+    ledger.parkIntake("o", intakeId, { expiresAt: t + 30 * 60_000 });
+    ledger.close();
+    const text = renderChannelInspect(runChannelInspect({ root, reference: "corr-park" }));
+    expect(text).toContain("parked_at=2026-10-17T10:00:00.000Z");
+    expect(text).toContain("reason=unconnected:a1");
+    expect(text).toContain("expires=2026-10-17T10:31:00.000Z");
+    expect(text).toContain("resumes=1");
+    expect(text).not.toContain("parked_until");
+    for (const secret of ["TOP-SECRET-BODY", "staff-secret", "corp-secret", "client-secret"]) expect(text).not.toContain(secret);
+  });
 });

@@ -10,6 +10,7 @@ import type { ChannelConnection, OutboundMessage } from "../domain.ts";
 import { robotPublicContent, robotPublicPolicy, type RobotPublicPolicy } from "../notify/robot-presentation.ts";
 import type { Registry } from "../storage/registry.ts";
 import { log, rateLimited } from "../observability/logger.ts";
+import { isOnboardingPrivateKey } from "../accounts/personal-tools/registration-help.ts";
 
 export const CONSOLE_UNREACHABLE_TEXT = "执行功能暂时没有响应，你的请求已排队；恢复后会继续处理。";
 const BACKOFF_MS = [2_000, 10_000, 30_000, 120_000] as const;
@@ -172,7 +173,7 @@ export function privateTaskSendTarget(delivery: ClaimedDelivery, intake: IntakeV
   assertRegistrationHelpDelivery(delivery, intake);
   assertDingTalkMessageDelivery(delivery, intake);
   const base = { connectionId: delivery.connectionId, conversationId: delivery.conversationId, inboundTransportEventId: `private-task:${delivery.deliveryId}`, replyToMessageId: null, addressing: "conversation" as const,
-    ...(delivery.dedupeKey === "registration_help:private" || delivery.dedupeKey?.startsWith('dingtalk-send:') ? { expectedDingTalkBot: { clientId: intake.sender.clientId, robotCode: intake.ingressRobotCode! } } : {}),
+    ...(isOnboardingPrivateKey(delivery.dedupeKey) || delivery.dedupeKey?.startsWith('dingtalk-send:') ? { expectedDingTalkBot: { clientId: intake.sender.clientId, robotCode: intake.ingressRobotCode! } } : {}),
   };
   // Workbench: the signed-in account's own conversation. The account is the identity; there is no employee to verify.
   if (intake.sender.subjectKind === "account") {
@@ -251,7 +252,7 @@ export function assertDingTalkMessageDelivery(delivery: ClaimedDelivery, intake:
 
 /** Onboarding is private to the original employee and cannot inherit publishing overrides. */
 export function assertRegistrationHelpDelivery(delivery: ClaimedDelivery, intake: IntakeView): void {
-  if (delivery.dedupeKey !== "registration_help:private") return;
+  if (!isOnboardingPrivateKey(delivery.dedupeKey)) return;
   const nonempty = (value: unknown) => typeof value === "string" && value.trim().length > 0;
   if (intake.provider !== "dingtalk" || intake.sender?.subjectKind !== "staff"
     || !nonempty(intake.sender.subjectId) || !nonempty(intake.sender.clientId) || !nonempty(intake.sender.corpId) || !nonempty(intake.ingressRobotCode)
@@ -269,7 +270,7 @@ export function assertRegistrationHelpDelivery(delivery: ClaimedDelivery, intake
 export function assertRegistrationHelpConnection(delivery: ClaimedDelivery, intake: IntakeView, getConnection?: PrivateTaskConnectionResolver): void {
   assertRegistrationHelpDelivery(delivery, intake);
   assertDingTalkMessageDelivery(delivery, intake);
-  if (delivery.dedupeKey !== "registration_help:private" && !delivery.dedupeKey?.startsWith('dingtalk-send:')) return;
+  if (!isOnboardingPrivateKey(delivery.dedupeKey) && !delivery.dedupeKey?.startsWith('dingtalk-send:')) return;
   try {
     const connection = getConnection?.(intake.connectionId);
     if (connection?.connectionId === intake.connectionId && connection.provider === "dingtalk"

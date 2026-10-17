@@ -28,7 +28,7 @@ export class ChannelLedgerError extends Error {
 function fail(code: ChannelLedgerErrorCode): never { throw new ChannelLedgerError(code); }
 
 export const PLATFORM_OWNER_ACCOUNT_ID = "00000000-0000-4000-8000-000000000000";
-export const CHANNEL_LEDGER_SCHEMA_VERSION = 14;
+export const CHANNEL_LEDGER_SCHEMA_VERSION = 15;
 /** Largest card a delivery may carry (host-rendered approval items); the text body has its own bound. */
 export const CHANNEL_CARD_MAX_BYTES = 64 * 1024;
 /** Parked (unbound-sender) intake rows kept per exact identity; older ones expire at once. */
@@ -121,9 +121,15 @@ export interface IntakeView {
   correlationId: string;
   /** The session scope the intake was routed into; null until the coordinator opens it. */
   scopeKey: string | null;
+  /** v15: first time the intake was parked (never overwritten by a re-park); null if it was never parked. */
+  parkedAt: number | null;
+  /** `unregistered` or `unconnected:<provider>`; null if never parked. */
+  parkReason: string | null;
+  /** How many times a parked intake was claimed back for processing. */
+  resumeCount: number;
 }
 export interface ClaimedIntake extends IntakeView { text: string; images?: readonly RuntimeImageAttachment[] }
-export interface SettleIntakeInput { outcome: IntakeOutcome; reason?: string; userId?: string; requestId?: string; expiresAt?: number }
+export interface SettleIntakeInput { outcome: IntakeOutcome; reason?: string; userId?: string; requestId?: string; expiresAt?: number; parkReason?: ParkReason }
 
 export interface EnqueueDeliveryInput {
   intakeId: string;
@@ -320,7 +326,10 @@ CREATE TABLE intake (
   capability_source_json TEXT,
   inbox_id TEXT,
   correlation_id TEXT,
-  scope_key TEXT
+  scope_key TEXT,
+  parked_at INTEGER,
+  park_reason TEXT,
+  resume_count INTEGER NOT NULL DEFAULT 0
 ) STRICT;
 CREATE INDEX intake_state_received ON intake(state, received_at);
 CREATE INDEX intake_sender ON intake(client_id, corp_id, subject_kind, subject_id, conversation_id, agent_owner_id, agent_id, updated_at);
@@ -495,6 +504,14 @@ function migrateLegacySchema(db: Database): void {
   }
   // Deliveries that settled before v14 are history (this runs only when migrating); they are not replayed into traces.
   db.exec("UPDATE outbox SET traced_at=COALESCE(sent_at,created_at) WHERE traced_at IS NULL AND state IN ('sent','failed');");
+  // v15: generic park. A row parked before v15 was always an unregistered sender; its first park time is the best evidence we have.
+  const parkedColumns = new Set(db.query<{ name: string }, []>("PRAGMA table_info(intake)").all().map(row => row.name));
+  if (!parkedColumns.has("parked_at")) {
+    db.exec("ALTER TABLE intake ADD COLUMN parked_at INTEGER;");
+    db.exec("ALTER TABLE intake ADD COLUMN park_reason TEXT;");
+    db.exec("ALTER TABLE intake ADD COLUMN resume_count INTEGER NOT NULL DEFAULT 0;");
+    db.exec("UPDATE intake SET parked_at=updated_at, park_reason='unregistered' WHERE outcome='pending_binding' OR reason='binding_expired';");
+  }
   db.exec(DECISION_SCHEMA);
 }
 /**
@@ -525,6 +542,9 @@ const SCOPE_KEY = /^[a-f0-9]{64}$/;
 function sessionView(r: SessionRow): SessionView {
   return { scopeKey: r.scope_key, epoch: r.epoch, sessionKey: digest(`${r.scope_key}:${r.epoch}`).slice(0, 64), taintedAt: r.tainted_at };
 }
+const PARK_REASON = /^(unregistered|unconnected:[a-z0-9_-]{1,32})$/u;
+export type ParkReason = "unregistered" | `unconnected:${string}`;
+function parkReason(value: unknown): ParkReason { if (typeof value !== "string" || !PARK_REASON.test(value)) fail("INVALID_INPUT"); return value as ParkReason; }
 function scopeKeyOf(value: unknown): string { if (typeof value !== "string" || !SCOPE_KEY.test(value)) fail("INVALID_INPUT"); return value; }
 
 interface IntakeRow {
@@ -539,6 +559,7 @@ interface IntakeRow {
   ingress_robot_code: string | null;
   capability_source_json: string | null;
   inbox_id: string | null; correlation_id: string | null; scope_key: string | null;
+  parked_at: number | null; park_reason: string | null; resume_count: number;
 }
 interface OutboxRow {
   delivery_id: string; intake_id: string; request_id: string | null; seq: number; dedupe_key: string; kind: DeliveryKind;
@@ -580,6 +601,7 @@ function intakeView(r: IntakeRow): IntakeView {
     ingressRobotCode: r.ingress_robot_code,
     capabilitySource: parseCapabilitySource(r.capability_source_json),
     inboxId: r.inbox_id, correlationId: r.correlation_id ?? r.intake_id, scopeKey: r.scope_key,
+    parkedAt: r.parked_at ?? null, parkReason: r.park_reason ?? null, resumeCount: r.resume_count ?? 0,
   };
 }
 function parseCapabilitySource(json: string | null | undefined): CapabilitySource | null {
@@ -616,7 +638,7 @@ function streamRecordView(r: StreamRecordRow): StreamRecordView {
   };
 }
 // Column lists without `body`, so a view can never leak it.
-const INTAKE_COLS = "intake_id,source_key,provider,connection_scope,host_account_id,connection_id,installation_id,conversation_id,conversation_kind,message_id,client_id,corp_id,subject_kind,subject_id,display_name,agent_owner_id,agent_id,agent_revision,body_digest,state,claim_owner,claimed_at,outcome,reason,user_id,request_id,received_at,updated_at,expires_at,result_robot_id,result_robot_binding_id,result_robot_note,ingress_isolated,ingress_robot_code,capability_source_json,inbox_id,correlation_id,scope_key";
+const INTAKE_COLS = "intake_id,source_key,provider,connection_scope,host_account_id,connection_id,installation_id,conversation_id,conversation_kind,message_id,client_id,corp_id,subject_kind,subject_id,display_name,agent_owner_id,agent_id,agent_revision,body_digest,state,claim_owner,claimed_at,outcome,reason,user_id,request_id,received_at,updated_at,expires_at,result_robot_id,result_robot_binding_id,result_robot_note,ingress_isolated,ingress_robot_code,capability_source_json,inbox_id,correlation_id,scope_key,parked_at,park_reason,resume_count";
 const OUTBOX_COLS = "delivery_id,intake_id,request_id,seq,dedupe_key,kind,target_kind,host_account_id,connection_id,conversation_id,conversation_kind,recipient_subject_kind,recipient_subject_id,robot_id,audience,body_digest,state,claim_owner,claimed_at,attempts,next_attempt_at,error_code,created_at,sent_at,correlation_id";
 
 function guarded<T>(fn: () => T): T {
@@ -830,23 +852,25 @@ export class ChannelTaskLedger {
       for (const delivery of deliveries) this.enqueueDelivery({ ...delivery, intakeId });
       if (result.outcome === "pending_binding") {
         if (result.expiresAt === undefined || result.userId !== undefined || result.requestId !== undefined || result.reason !== undefined) fail("INVALID_INPUT");
-        this.parkIntake(owner, intakeId, { expiresAt: result.expiresAt });
+        this.parkIntake(owner, intakeId, { expiresAt: result.expiresAt, ...(result.parkReason === undefined ? {} : { reason: result.parkReason }) });
       } else this.settleIntake(owner, intakeId, result);
     });
   }
 
   // ---- parked intake (sender not bound yet; the body is kept, bounded by `expires_at`) ----
   /** Parks a claimed row: settled / `pending_binding` with the private body KEPT until `expiresAt`. Keeps the newest few per exact identity. */
-  parkIntake(owner: string, intakeId: string, options: { expiresAt: number }): void {
+  parkIntake(owner: string, intakeId: string, options: { expiresAt: number; reason?: ParkReason }): void {
     const who = ident(owner);
     const id = uuid(intakeId);
-    const expiresAt = int(obj(options, ["expiresAt"]).expiresAt);
+    const po = obj(options, ["expiresAt", "reason"]);
+    const expiresAt = int(po.expiresAt);
+    const reason = po.reason === undefined ? null : parkReason(po.reason); // absent: keep the earlier reason, else `unregistered`
     this.#tx((now) => {
       const row = this.#db.query<IntakeRow, [string]>("SELECT * FROM intake WHERE intake_id=?").get(id);
       if (!row) fail("NOT_FOUND");
       if (row.claim_owner !== who || row.state !== "claimed") fail("CONFLICT");
-      this.#db.query("UPDATE intake SET state='settled',outcome='pending_binding',reason=NULL,user_id=NULL,request_id=NULL,expires_at=?,updated_at=? WHERE intake_id=?")
-        .run(expiresAt, now, id);
+      this.#db.query("UPDATE intake SET state='settled',outcome='pending_binding',reason=NULL,user_id=NULL,request_id=NULL,expires_at=?,updated_at=?,parked_at=COALESCE(parked_at,?),park_reason=COALESCE(?,park_reason,'unregistered') WHERE intake_id=?")
+        .run(expiresAt, now, now, reason, id);
       // A sender that stays unbound cannot grow private text without limit: older parked rows of this exact identity expire now.
       this.#db.query(
         `UPDATE intake SET outcome='rejected',reason='binding_expired',body=NULL,images_json=NULL,updated_at=? WHERE intake_id IN (
@@ -866,10 +890,10 @@ export class ChannelTaskLedger {
       const rows = this.#db.query<IntakeRow, [number, number]>(
         `SELECT * FROM intake WHERE state='settled' AND outcome='pending_binding' AND expires_at>? AND body IS NOT NULL ORDER BY received_at, rowid LIMIT ?`,
       ).all(at, limit);
-      const update = this.#db.query("UPDATE intake SET state='claimed',outcome=NULL,claim_owner=?,claimed_at=?,updated_at=? WHERE intake_id=?");
+      const update = this.#db.query("UPDATE intake SET state='claimed',outcome=NULL,claim_owner=?,claimed_at=?,updated_at=?,resume_count=resume_count+1 WHERE intake_id=?");
       return rows.map((r) => {
         update.run(who, now, now, r.intake_id);
-        return { ...intakeView({ ...r, state: "claimed", outcome: null, claim_owner: who, claimed_at: now, updated_at: now }), text: r.body ?? "", ...(r.images_json === null ? {} : { images: taskImages(JSON.parse(r.images_json)) }) };
+        return { ...intakeView({ ...r, state: "claimed", outcome: null, claim_owner: who, claimed_at: now, updated_at: now, resume_count: (r.resume_count ?? 0) + 1 }), text: r.body ?? "", ...(r.images_json === null ? {} : { images: taskImages(JSON.parse(r.images_json)) }) };
       });
     });
   }
@@ -882,7 +906,8 @@ export class ChannelTaskLedger {
       const row = this.#db.query<IntakeRow, [string]>("SELECT * FROM intake WHERE intake_id=?").get(id);
       if (!row) fail("NOT_FOUND");
       if (row.claim_owner !== who || row.state !== "claimed" || row.expires_at === null || row.body === null) fail("CONFLICT");
-      this.#db.query("UPDATE intake SET state='settled',outcome='pending_binding',updated_at=? WHERE intake_id=?").run(now, id);
+      // The claim counted a resume that did not happen: the row goes back unchanged.
+      this.#db.query("UPDATE intake SET state='settled',outcome='pending_binding',updated_at=?,resume_count=MAX(0,resume_count-1) WHERE intake_id=?").run(now, id);
     });
   }
 
@@ -1434,13 +1459,13 @@ export class ChannelTaskLedger {
   }
 
   /** Only terminal registration DMs without a group receipt. Read all ages, so restarts and busy groups cannot lose one. */
-  pendingRegistrationReceipts(limit: number): Array<{ intakeId: string; sent: boolean }> {
+  pendingRegistrationReceipts(limit: number): Array<{ intakeId: string; sent: boolean; senderName: string }> {
     const bound = int(limit, 1, 1000);
-    return this.#read(() => this.#db.query<{ intake_id: string; state: string }, [number]>(`
-      SELECT d.intake_id, d.state FROM outbox d JOIN intake i ON i.intake_id=d.intake_id
-      WHERE d.dedupe_key='registration_help:private' AND d.state IN ('sent','failed') AND i.conversation_kind='group'
-        AND NOT EXISTS (SELECT 1 FROM outbox receipt WHERE receipt.intake_id=d.intake_id AND receipt.dedupe_key='registration_help:receipt')
-      ORDER BY d.created_at, d.rowid LIMIT ?`).all(bound).map(row => ({ intakeId: row.intake_id, sent: row.state === "sent" })));
+    return this.#read(() => this.#db.query<{ intake_id: string; state: string; display_name: string }, [number]>(`
+      SELECT d.intake_id, d.state, i.display_name FROM outbox d JOIN intake i ON i.intake_id=d.intake_id
+      WHERE d.dedupe_key IN ('onboarding:private','registration_help:private') AND d.state IN ('sent','failed') AND i.conversation_kind='group'
+        AND NOT EXISTS (SELECT 1 FROM outbox receipt WHERE receipt.intake_id=d.intake_id AND receipt.dedupe_key IN ('onboarding:receipt','registration_help:receipt'))
+      ORDER BY d.created_at, d.rowid LIMIT ?`).all(bound).map(row => ({ intakeId: row.intake_id, sent: row.state === "sent", senderName: row.display_name })));
   }
   /** Only questions actually delivered privately to this exact authenticated sender can bridge back to a group task. */
   findPrivateQuestionIntakes(input: { sender: ChannelSender; hostAccountId: string; connectionId: string }): IntakeView[] {

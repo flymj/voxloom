@@ -506,7 +506,7 @@ test("receipts come from the outbox: a delivery settled while the coordinator wa
 test("a delivery with no task (registration help) is traced in the installation layout under its correlation id", async () => {
   const f = await fixture();
   const id = f.submit("hello", { inboxId: "inbox-t", correlationId: "corr-taskless", installationId: "inst-9", sender: { clientId: "app", corpId: "corpA", subjectKind: "staff", subjectId: "stranger", displayName: "Z" } });
-  const { deliveryId } = f.ledger.enqueueDelivery({ intakeId: id, dedupeKey: "registration_help:receipt", kind: "notice", audience: "conversation", text: "go register" });
+  const { deliveryId } = f.ledger.enqueueDelivery({ intakeId: id, dedupeKey: "onboarding:receipt", kind: "notice", audience: "conversation", text: "go register" });
   const failed = f.ledger.enqueueDelivery({ intakeId: id, dedupeKey: "other", kind: "notice", audience: "conversation", text: "second" });
   for (const d of f.ledger.claimDeliveries("serve", { hostAccountId: PLATFORM_OWNER_ACCOUNT_ID, limit: 1 })) f.ledger.settleDelivery("serve", d.deliveryId, { status: "sent" });
   for (const d of f.ledger.claimDeliveries("serve", { hostAccountId: PLATFORM_OWNER_ACCOUNT_ID, limit: 1 })) f.ledger.settleDelivery("serve", d.deliveryId, { status: "failed", errorCode: "dingtalk_oto_not_allowed" });
@@ -514,10 +514,11 @@ test("a delivery with no task (registration help) is traced in the installation 
   await c.tick(); await c.tick();
   const { PersonalTraceStore } = await import("../src/trace/trace-store.ts");
   const page = new PersonalTraceStore(f.root, { readonly: true }).readFrom({ ownerKind: "installation", ownerId: "inst-9", fileId: "corr-taskless" });
-  expect(page.steps.map((s) => s.kind)).toEqual(["channel.delivered", "channel.delivery_failed"]);
-  expect(page.steps[0]!.detail).toMatchObject({ delivery_id: deliveryId, correlation_id: "corr-taskless" });
-  expect(page.steps[1]!.detail).toMatchObject({ delivery_id: failed.deliveryId, error_code: "dingtalk_oto_not_allowed" });
-  expect(page.steps[1]!.level).toBe("error");
+  expect(page.steps.map((s) => s.kind).filter((k) => k.startsWith("channel."))).toEqual(["channel.delivered", "channel.delivery_failed"]);
+  expect(page.steps.filter((s) => s.kind.startsWith("channel."))[0]!.detail).toMatchObject({ delivery_id: deliveryId, correlation_id: "corr-taskless" });
+  const channelSteps = page.steps.filter((s) => s.kind.startsWith("channel."));
+  expect(channelSteps[1]!.detail).toMatchObject({ delivery_id: failed.deliveryId, error_code: "dingtalk_oto_not_allowed" });
+  expect(channelSteps[1]!.level).toBe("error");
   expect(JSON.stringify(readFileSync(join(f.root, "traces", "installations", "inst-9", "corr-taskless.jsonl"), "utf8"))).toContain("corr-taskless");
 }, 60_000);
 
@@ -799,7 +800,7 @@ test("service publish: digest of the server-held text, owner scope, state checks
 }, 60_000);
 
 // ---- 6A.4: parked intake of a sender that is not bound yet ----
-const TTL = 15 * 60_000;
+const TTL = 30 * 60_000;
 const STRANGER = { clientId: "app", corpId: "corpA", subjectKind: "staff" as const, subjectId: "newbie", displayName: "New" };
 const rowBody = (root: string, id: string): string | null => {
   const db = new Database(join(root, "control", "channel-tasks.sqlite"), { readonly: true });
@@ -818,10 +819,10 @@ test("unbound sender: parked with one notice, the text kept, no task", async () 
   expect(rowBody(f.root, id)).toBe("secret ask");
   const out = f.deliveries(id);
   expect(out).toHaveLength(1);
-  expect(out[0]).toMatchObject({ kind: "notice", dedupeKey: "registration_help:private", targetKind: "direct", audience: "initiator", recipient: { subjectKind: "staff", subjectId: STRANGER.subjectId } });
-  const guide = f.bodyOf(id, "registration_help:private");
+  expect(out[0]).toMatchObject({ kind: "notice", dedupeKey: "onboarding:private", targetKind: "direct", audience: "initiator", recipient: { subjectKind: "staff", subjectId: STRANGER.subjectId } });
+  const guide = f.bodyOf(id, "onboarding:private");
   expect(guide).toContain("我的账号 → 钉钉身份 → 绑定 → 生成绑定码");
-  expect(guide).toContain("15 分钟");
+  expect(guide).toContain("30 分钟");
   expect((await f.service.tasks(U1, 50)).length).toBe(0);
   // a second message of the same unbound sender is parked on its own
   clock.t += 1000;
@@ -873,7 +874,7 @@ test("claimed after binding but not allowed: rejected with the admission reason 
   await c.tick();
   expect(f.ledger.getIntake(id)).toMatchObject({ state: "settled", outcome: "rejected", reason: "sender_not_allowed" });
   expect(rowBody(f.root, id)).toBeNull();
-  expect(f.deliveries(id).map((d) => d.dedupeKey).sort()).toEqual(["registration_help:private", "rejected"]);
+  expect(f.deliveries(id).map((d) => d.dedupeKey).sort()).toEqual(["onboarding:private", "rejected"]);
   expect(f.bodyOf(id, "rejected")).toMatch(/钉钉任务权限/);
   expect((await f.service.tasks(U1, 50)).length).toBe(0);
 });
@@ -891,8 +892,8 @@ test("expiry: one notice, the text cleared, and a later binding does not revive 
   await c.tick(); await c.tick();
   expect(f.ledger.getIntake(id)).toMatchObject({ state: "settled", outcome: "rejected", reason: "binding_expired" });
   expect(rowBody(f.root, id)).toBeNull();
-  expect(f.deliveries(id).map((d) => d.dedupeKey).sort()).toEqual(["binding_expired", "registration_help:private"]);
-  expect(f.bodyOf(id, "binding_expired")).toBe("绑定没有在 15 分钟内完成，这条请求已作废。绑定后请重新发送。");
+  expect(f.deliveries(id).map((d) => d.dedupeKey).sort()).toEqual(["binding_expired", "onboarding:private"]);
+  expect(f.bodyOf(id, "binding_expired")).toBe("这条请求已作废：30 分钟内没有完成所需的步骤。完成后请重新 @ 我。");
   f.known.set(f.key(STRANGER), U1);
   await c.tick(); await c.tick();
   expect(f.ledger.getIntake(id)).toMatchObject({ outcome: "rejected", reason: "binding_expired" });
@@ -905,7 +906,7 @@ test("more than five parked rows of one identity: the oldest expire without a no
   const c = fresh(f.ports());
   const ids: string[] = [];
   for (let i = 0; i < 7; i += 1) { clock.t += 10; ids.push(f.submit(`m${i}`, { sender: STRANGER })); await c.tick(); }
-  for (const id of ids.slice(0, 2)) { expect(f.ledger.getIntake(id)).toMatchObject({ outcome: "rejected", reason: "binding_expired" }); expect(rowBody(f.root, id)).toBeNull(); expect(f.deliveries(id).map((d) => d.dedupeKey)).toEqual(["registration_help:private"]); }
+  for (const id of ids.slice(0, 2)) { expect(f.ledger.getIntake(id)).toMatchObject({ outcome: "rejected", reason: "binding_expired" }); expect(rowBody(f.root, id)).toBeNull(); expect(f.deliveries(id).map((d) => d.dedupeKey)).toEqual(["onboarding:private"]); }
   for (const id of ids.slice(2)) expect(f.ledger.getIntake(id)).toMatchObject({ outcome: "pending_binding" });
 });
 
@@ -1452,7 +1453,7 @@ describe("R2 DingTalk identity as account (provisioning port)", () => {
     const welcome = f.deliveries(id).filter((d) => d.dedupeKey === "onboarding:welcome");
     expect(welcome).toHaveLength(1);
     expect(welcome[0]).toMatchObject({ kind: "notice", audience: "initiator", targetKind: "direct" });
-    expect(f.deliveries(id).some((d) => d.dedupeKey === "registration_help:private")).toBe(false);
+    expect(f.deliveries(id).some((d) => d.dedupeKey === "onboarding:private")).toBe(false);
     expect(f.bodyOf(id, "onboarding:welcome")).toBe(WELCOME);
     expect(events(f.root, "corr-r2").find((e) => e.kind === "onboarding.auto_provisioned")?.detail).toEqual({ user_id: U3, corp_id: "corpA", subject_id: "newbie", connection_id: "conn" });
     // the next message is a bound sender: no second provisioning, no second welcome
@@ -1470,8 +1471,8 @@ describe("R2 DingTalk identity as account (provisioning port)", () => {
     expect(f.ledger.getIntake(id)).toMatchObject({ outcome: "task", userId: U3 });
     const keys = f.deliveries(id).map((d) => d.dedupeKey);
     expect(keys).not.toContain("onboarding:welcome");
-    expect(keys).not.toContain("registration_help:private");
-    expect(keys).not.toContain("registration_help:receipt");
+    expect(keys).not.toContain("onboarding:private");
+    expect(keys).not.toContain("onboarding:receipt");
   });
 
   test("open subjects and staff without a corp never reach the port and keep the park path", async () => {
@@ -1493,7 +1494,7 @@ describe("R2 DingTalk identity as account (provisioning port)", () => {
       const c = fresh(f.ports({ provisionDingTalkAccount: () => ({ refused: reason }) }));
       await c.tick(); await c.tick();
       expect(f.ledger.getIntake(id)).toMatchObject({ outcome: "pending_binding", userId: null });
-      expect(f.deliveries(id).map((d) => d.dedupeKey)).toEqual(["registration_help:private"]);
+      expect(f.deliveries(id).map((d) => d.dedupeKey)).toEqual(["onboarding:private"]);
       expect(events(f.root, `corr-${reason}`).find((e) => e.kind === "onboarding.provision_refused")?.detail).toMatchObject({ reason, corp_id: "corpA", subject_id: `r-${reason}` });
     }
   });
@@ -1504,7 +1505,7 @@ describe("R2 DingTalk identity as account (provisioning port)", () => {
     const c = fresh(f.ports({ provisionDingTalkAccount: () => { throw new Error("store down"); } }));
     await c.tick(); await c.tick();
     expect(f.ledger.getIntake(id)).toMatchObject({ outcome: "pending_binding" });
-    expect(f.deliveries(id).map((d) => d.dedupeKey)).toEqual(["registration_help:private"]);
+    expect(f.deliveries(id).map((d) => d.dedupeKey)).toEqual(["onboarding:private"]);
     expect(events(f.root, "corr-fail").map((e) => e.kind)).toContain("onboarding.provision_failed");
   });
 });

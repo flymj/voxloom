@@ -169,7 +169,9 @@ export function runChannelInspect(input: { root: string; registryDb?: string | u
       for (const row of inbox ?? []) add({ at: row.createdAt, source: "inbox", id: row.inboxId, text: `inbox status=${row.status} attempts=${row.attempts} message=${row.transportEventId} connection=${row.connectionId}${row.lastError === "" ? "" : ` last_error=${row.lastError.slice(0, 80)}`}` });
       for (const intake of intakes) {
         add({ at: intake.receivedAt, source: "intake", id: intake.intakeId, text: `intake received state=${intake.state} outcome=${intake.outcome ?? "-"} reason=${intake.reason ?? "-"} sender=${intake.sender.subjectKind} user=${intake.userId ?? "-"} message=${intake.messageId} correlation=${intake.correlationId} conversation=${intake.conversationKind}${intake.inboxId === null ? "" : ` inbox=${intake.inboxId}`}` });
-        if (intake.state === "settled") add({ at: intake.updatedAt, source: "intake", id: intake.intakeId, text: `intake settled outcome=${intake.outcome ?? "-"} reason=${intake.reason ?? "-"}${intake.outcome === "pending_binding" && intake.expiresAt !== null ? ` parked_until=${new Date(intake.expiresAt).toISOString()}` : ""}` });
+        if (intake.state === "settled") add({ at: intake.updatedAt, source: "intake", id: intake.intakeId, text: `intake settled outcome=${intake.outcome ?? "-"} reason=${intake.reason ?? "-"}` });
+        const iso = (at: number | null): string => at === null ? "-" : new Date(at).toISOString();
+        if (intake.parkedAt !== null) add({ at: intake.parkedAt, source: "intake", id: intake.intakeId, text: `intake parked parked_at=${iso(intake.parkedAt)} reason=${intake.parkReason ?? "-"} expires=${iso(intake.expiresAt)} resumes=${intake.resumeCount}` });
         if (intake.requestId !== null && intake.userId !== null) {
           let task: ReturnType<PersonalControlStore["inspectTasks"]>[number] | undefined;
           try { task = control?.inspectTasks({ requestId: intake.requestId })[0]; } catch { task = undefined; }

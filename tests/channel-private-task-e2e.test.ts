@@ -258,7 +258,7 @@ describe("DingTalk private tasks end to end (real executor child)", () => {
     h.say("d-dave", "direct", "dave", "M-HELLO");
     await h.settle(() => results("d-dave").some((t) => t.includes("Done M-HELLO")));
     expect(results("d-dave")[0]).toContain("我已经认出你的钉钉企业身份并为你创建了 VoxLoom 帐号");
-    expect(results("d-dave").join("\n")).not.toContain("15 分钟");
+    expect(results("d-dave").join("\n")).not.toContain("30 分钟");
     expect(h.provision.created).toHaveLength(1);
     expect(h.ledger.listIntake({ limit: 50 }).find((r) => r.conversationId === "d-dave")).toMatchObject({ outcome: "task", userId: h.provision.created[0] });
     expect(h.taskIds().length).toBe(tasksBefore + 1);
@@ -273,14 +273,21 @@ describe("DingTalk private tasks end to end (real executor child)", () => {
     const tasksBeforeGuide = h.taskIds().length;
     h.say("d-erin", "direct", "erin", "M-HELLO");
     h.say("d-carol", "direct", "carol", "M-HELLO");
-    await h.settle(() => results("d-erin").some(t => t.includes("15 分钟")) && results("d-carol").some(t => t.includes("尚未获得钉钉任务权限")));
-    expect(results("d-erin").join("\n")).toContain("15 分钟");
+    await h.settle(() => results("d-erin").some(t => t.includes("30 分钟")) && results("d-carol").some(t => t.includes("尚未获得钉钉任务权限")));
+    expect(results("d-erin").join("\n")).toContain("30 分钟");
     expect(results("d-erin").join("\n")).toContain("自动继续");
     expect(results("d-carol").join("\n")).toContain("尚未获得钉钉任务权限");
     expect(h.ledger.listIntake({ limit: 50 }).find((r) => r.conversationId === "d-carol")).toMatchObject({ state: "settled", outcome: "rejected", reason: "sender_not_allowed", requestId: null });
     expect(h.taskIds().length).toBe(tasksBeforeGuide);
     expect(results("d-erin").join("\n") + results("d-carol").join("\n")).not.toContain("Done");
     expect(h.ledger.listIntake({ limit: 50 }).find((r) => r.conversationId === "d-erin")).toMatchObject({ state: "settled", outcome: "pending_binding" });
+    // R3 scene A/G: the same unregistered staff asking in a GROUP gets the sender-named receipt (private DM or the "DM me" fallback), never a Console hint
+    h.say("g1", "group", "frida", "M-R3-GROUP hello", true);
+    await h.settle(() => results("g1").some((t) => t.includes("这件事需要用你自己的身份来做")));
+    const receipt = results("g1").find((t) => t.includes("这件事需要用你自己的身份来做"))!;
+    expect(receipt).toMatch(/^@\S+ 这件事需要用你自己的身份来做。/u);
+    expect(receipt).toContain("30 分钟");
+    expect(receipt).not.toMatch(/https?:\/\/|Console/u);
     // erin binds (same exact identity) and the parked request continues by itself, for the bound user
     h.user("erin", U2);
     await h.settle(() => results("d-erin").some((t) => t.includes("Done M-HELLO")));

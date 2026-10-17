@@ -72,7 +72,6 @@ test("follow-up notices are fixed texts keyed by reason code", () => {
   expect(c7Rejection("reply_refused")).toContain("回复");
 });
 
-test("the binding-expired notice names the 15 minutes", () => {
-  expect(BINDING_EXPIRED_TEXT).toContain("15 分钟");
-  expect(BINDING_EXPIRED_TEXT).toContain("重新发送");
+test("the binding-expired notice names the 30 minutes", () => {
+  expect(BINDING_EXPIRED_TEXT).toBe("这条请求已作废：30 分钟内没有完成所需的步骤。完成后请重新 @ 我。");
 });

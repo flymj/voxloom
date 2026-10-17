@@ -1,6 +1,13 @@
 /** The caller may pass only the deployment's trusted public Console origin, never a message/model-supplied URL. */
 export interface RegistrationGuideOptions { consoleOrigin?: string }
-export interface RegistrationGroupReplyOptions extends RegistrationGuideOptions { status: "delivered" | "failed" | "no_address" }
+/** The group reply never carries a Console entry: it only points the sender at the private chat. */
+export interface RegistrationGroupReplyOptions extends RegistrationGuideOptions { status: "delivered" | "failed" | "no_address"; senderName?: string }
+
+/** R3: dedupe keys of the onboarding deliveries. The `registration_help:*` spellings are what rows written before R3 carry. */
+export const ONBOARDING_PRIVATE_KEY = "onboarding:private";
+export const ONBOARDING_RECEIPT_KEY = "onboarding:receipt";
+export const isOnboardingPrivateKey = (key: string | null | undefined): boolean => key === ONBOARDING_PRIVATE_KEY || key === "registration_help:private";
+export const isOnboardingReceiptKey = (key: string | null | undefined): boolean => key === ONBOARDING_RECEIPT_KEY || key === "registration_help:receipt";
 
 export const REGISTRATION_PLUGIN_DESCRIPTIONS = Object.freeze([
   Object.freeze({ name: "Aone / Code", description: "通过 a1 / acode 处理仓库、工作项和 CI。" }),
@@ -34,7 +41,7 @@ export function buildRegistrationGuide(options: RegistrationGuideOptions = {}): 
     "2. 登录后进入「我的账号 → 钉钉身份 → 绑定 → 生成绑定码」。绑定码在 10 分钟内有效。",
     "3. 复制页面显示的完整指令「绑定 vlb_…」，发送到刚打开的同一个机器人私聊。使用页面生成的真实指令；不要发送到群里或其他机器人。",
     "4. 机器人回复「绑定成功」即完成绑定，无需回到 Console 确认。",
-    "如果已有等待身份验证的原请求，在 15 分钟有效期内完成绑定后会自动继续；过期后请重新发起。绑定只确认身份，实际执行仍需相应权限与必要确认。",
+    "如果已有等待身份验证的原请求，在 30 分钟有效期内完成绑定后会自动继续；过期后请重新发起。绑定只确认身份，实际执行仍需相应权限与必要确认。",
     "个人工作账号插件共三项：",
     ...REGISTRATION_PLUGIN_DESCRIPTIONS.map(plugin => `- ${plugin.name}：${plugin.description}`),
     "只在需要相应服务时，按需到「我的账号」连接你自己的工作账号；无需一次连接全部插件。插件说明、注册、身份绑定和账号连接都不授予额外的操作权限。",
@@ -42,11 +49,16 @@ export function buildRegistrationGuide(options: RegistrationGuideOptions = {}): 
   ].join("\n\n");
 }
 
-/** Pass `delivered` only after delivery to the verified initiating sender succeeds; never infer it from an attempt. */
+/** The sender's display name as it is safe to echo into a group: no control characters, bounded, never empty. */
+function mentionName(value: string | undefined): string {
+  // eslint-disable-next-line no-control-regex
+  const name = (value ?? "").replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029\p{Cf}]/gu, " ").replace(/\s+/gu, " ").trim().slice(0, 40).trim();
+  return name === "" ? "发起人" : name;
+}
+
+/** Scenes A and G (spec 5.4). Pass `delivered` only after delivery to the verified initiating sender succeeds; never infer it from an attempt. */
 export function buildRegistrationGroupReply(options: RegistrationGroupReplyOptions): string {
-  if (options.status === "delivered") return "注册和绑定步骤已私聊发送给本次请求的发起人。请在当前机器人私聊中查看；机器人回复「绑定成功」后，原请求会在 15 分钟有效期内自动继续。";
-  const failure = options.status === "failed"
-    ? "注册和绑定步骤未能私聊送达。"
-    : "当前无法确认本次发起人的可用私聊地址，因此没有发送私信。";
-  return `${failure}请主动私聊当前机器人，发送「如何注册并绑定账号」以获取步骤。${consoleEntry(options)}`;
+  const name = mentionName(options.senderName);
+  if (options.status === "delivered") return `@${name} 这件事需要用你自己的身份来做。我已经私聊你了，请在私聊里完成后我会继续处理这条请求（30 分钟内有效）。`;
+  return `@${name} 这件事需要用你自己的身份来做。请主动私聊我（点我的头像），我会在私聊里引导你完成；完成后这条请求会在 30 分钟内自动继续。`;
 }

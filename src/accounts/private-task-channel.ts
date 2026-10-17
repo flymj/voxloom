@@ -44,6 +44,7 @@ import {
 import type { DingTalkBindingIpcPort } from "./dingtalk-binding-channel.ts";
 import { parseRunUserEventsEnvelope, personalRunUserEventsSchema, RUN_USER_EVENTS_ENVELOPE_TYPE } from "./personal-tools/parent-port.ts";
 import type { AccountTenantLayout } from "./tenant-layout.ts";
+import { isOnboardingPrivateKey } from "./personal-tools/registration-help.ts";
 
 const INSPECT = "private_task_sender_context";
 const INSPECT_RESULT = "private_task_sender_context_result";
@@ -826,7 +827,7 @@ export class PrivateTaskParentLink {
           },
           intake: {
             subjectKind: intake.sender.subjectKind, subjectId: intake.sender.subjectId,
-            ...(delivery.dedupeKey === "registration_help:private" || delivery.dedupeKey.startsWith('dingtalk-send:') ? { provider: intake.provider, hostAccountId: intake.hostAccountId,
+            ...(isOnboardingPrivateKey(delivery.dedupeKey) || delivery.dedupeKey.startsWith('dingtalk-send:') ? { provider: intake.provider, hostAccountId: intake.hostAccountId,
               connectionId: intake.connectionId, conversationId: intake.conversationId, conversationKind: intake.conversationKind,
               clientId: intake.sender.clientId, corpId: intake.sender.corpId,
               ...(typeof intake.ingressRobotCode === "string" ? { ingressRobotCode: intake.ingressRobotCode } : {}) } : {}),

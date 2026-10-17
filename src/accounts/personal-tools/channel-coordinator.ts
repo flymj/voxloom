@@ -13,7 +13,7 @@ import type { AgentDefinition } from "../../domain.ts";
 import type { EnqueueDeliveryInput } from "./channel-ledger.ts";
 import { ChannelLedgerError, type DecisionView, type ChannelSender, type ChannelTaskLedger, type ConversationKind, type DeliveryAudience, type DeliveryKind, type DeliveryTargetKind, type DeliveryView, type IntakeView, type ResultRobotNote, type SessionScope, type SessionView } from "./channel-ledger.ts";
 import { MCP_CANCELLED_TEXT, MCP_CONFIRMATION_UNKNOWN_TEXT, SELF_CANCELLED_TEXT, SELF_CONFIRMED_TEXT, SELF_CONFIRM_FAILED_TEXT, selfConfirmationConsoleText, selfConfirmationGroupSafeText, selfConfirmationText, MCP_CONFIRMED_TEXT, mcpConfirmationGroupSafeText, mcpConfirmationText, accountNeededText, childAccountNeededText, childApprovalNeededText, childGroupSafeText, childQuestionText, approvalNeededText, BINDING_EXPIRED_TEXT, WORKBENCH_APPROVAL_TEXT, WORKBENCH_DECISION_TEXT, failureText, groupSafeStatus, questionText, rejectionText, resultText, robotNoteLine, ROBOT_SKIPPED_TAINTED_LINE } from "./channel-messages.ts";
-import { buildRegistrationGuide, buildRegistrationGroupReply } from "./registration-help.ts";
+import { buildRegistrationGuide, buildRegistrationGroupReply, isOnboardingPrivateKey, isOnboardingReceiptKey, ONBOARDING_PRIVATE_KEY, ONBOARDING_RECEIPT_KEY } from "./registration-help.ts";
 import { PersonalControlError } from "./control-store.ts";
 import { parseMcpConfirmationReply } from "./mcp-approvals.ts";
 import type { PersonalTaskPolicy } from "./model.ts";
@@ -109,6 +109,11 @@ export interface ChannelTaskCoordinatorPorts {
   /** `intake` is the row being resolved; a workbench sender is an account that must equal the row's host account and Agent owner. */
   resolveSender(sender: ChannelSender, intake: IntakeView): { userId: string } | null;
   /**
+   * R3: whether a parked intake may resume now. Absent: it resumes when `resolveSender` finds the sender (today's behaviour). R4 plugs
+   * "the work account is connected" in here. The row still needs a resolvable sender to run; a `false` (or a throw) keeps it parked.
+   */
+  parkedIntakeReady?(intake: IntakeView): boolean;
+  /**
    * R2: a DingTalk staff identity on a trusted connection IS an account. Called only when `resolveSender` found nobody, the sender is
    * `staff` with a corp id, on DingTalk. The host reads the auto-provision settings (enabled, per-corp cap) and the store creates (or
    * links, across connections) the account. `refused` is a stable reason; null/throw leaves today's guest/park path untouched.
@@ -136,7 +141,7 @@ export interface ChannelTaskCoordinatorPorts {
   consoleOrigin?: string;
   owner?: string;
   now?: () => number;
-  /** How long an intake of a not-yet-bound sender waits for the binding (default 15 minutes). */
+  /** How long an intake of a not-yet-bound sender waits for the binding (default 30 minutes). */
   bindingTtlMs?: number;
   pollMs?: number;
   staleAfterMs?: number;
@@ -172,8 +177,8 @@ const STEP_CONTROL = /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/gu;
 const channelLabel = (provider: IntakeView["provider"]): string => provider === "workbench" ? "工作台" : "钉钉";
 const TERMINAL = new Set(["completed", "failed", "cancelled", "unavailable", "unknown"]);
 const CLAIM_LIMIT = 20;
-/** An intake of a sender with no bound user waits this long for the binding (6A.4). */
-export const BINDING_TTL_MS = 15 * 60_000;
+/** A parked intake (sender not registered / work account not connected yet) waits this long for the missing step (6A.4; 15 -> 30 minutes in R3). */
+export const BINDING_TTL_MS = 30 * 60_000;
 const PARKED_LIMIT = 50;
 /** Scene C (spec 5.4): the first private message to an account that was just created from the sender's DingTalk identity. */
 export const onboardingWelcomeText = (agentName: string): string =>
@@ -246,14 +251,21 @@ export class ChannelTaskCoordinator {
   async #parkedPass(): Promise<void> {
     const now = (this.#p.now ?? Date.now)();
     for (const gone of this.#p.ledger.expireParkedIntake({ now, limit: PARKED_LIMIT })) {
+      this.#onboardingStep(gone.installationId, gone.connectionId, gone.correlationId, "onboarding.expired", "等待中的请求已过期", { intake_id: gone.intakeId, waited_ms: Math.max(0, now - (gone.parkedAt ?? gone.receivedAt)) }, "warn");
       try { this.#p.ledger.enqueueDelivery({ intakeId: gone.intakeId, dedupeKey: "binding_expired", kind: "notice", audience: "conversation", targetKind: "conversation", text: BINDING_EXPIRED_TEXT }); } catch { /* the row is already final */ }
     }
     for (const row of this.#p.ledger.claimParkedIntake(this.#owner, { limit: PARKED_LIMIT, now })) {
       let who: { userId: string } | null = null;
       try { who = this.#p.resolveSender(row.sender, row); } catch { /* treated as still unbound */ }
+      let ready = who !== null;
+      if (who !== null && this.#p.parkedIntakeReady !== undefined) { try { ready = this.#p.parkedIntakeReady(row) === true; } catch { ready = false; } }
       try {
-        if (who === null) this.#p.ledger.releaseParkedIntake(this.#owner, row.intakeId);
-        else await this.#proceed(row, ownAuthority(row.sender, who.userId), row.text, true, row.images);
+        if (who === null || !ready) this.#p.ledger.releaseParkedIntake(this.#owner, row.intakeId);
+        else {
+          this.#onboardingStep(row.installationId, row.connectionId, row.correlationId, "onboarding.resumed", "等待中的请求已继续",
+            { intake_id: row.intakeId, waited_ms: Math.max(0, now - (row.parkedAt ?? row.receivedAt)), resume_count: row.resumeCount });
+          await this.#proceed(row, ownAuthority(row.sender, who.userId), row.text, true, row.images);
+        }
       } catch { /* a row left claimed is re-claimed once stale and goes through the normal path */ }
     }
   }
@@ -265,10 +277,16 @@ export class ChannelTaskCoordinator {
       && intake.sender.clientId.trim() !== "" && intake.sender.corpId.trim() !== "" && typeof intake.ingressRobotCode === "string" && intake.ingressRobotCode.trim() !== "";
     const deliveries: Array<Omit<EnqueueDeliveryInput, "intakeId">> = [];
     if (answer.trim() !== "") deliveries.push({ dedupeKey: "guest_answer", kind: "result", audience: "conversation", targetKind: "conversation", text: answer });
-    if (addressable) deliveries.push({ dedupeKey: "registration_help:private", kind: "notice", audience: "initiator", targetKind: "direct", text: buildRegistrationGuide(origin) });
-    else deliveries.push({ dedupeKey: "registration_help:receipt", kind: "notice", audience: "conversation", targetKind: "conversation", text: buildRegistrationGroupReply({ status: "no_address", ...origin }) });
-    // A row that was already parked keeps its original deadline.
-    this.#p.ledger.settleIntakeWithDeliveries(this.#owner, intake.intakeId, { outcome: "pending_binding", expiresAt: intake.expiresAt ?? now + (this.#p.bindingTtlMs ?? BINDING_TTL_MS) }, deliveries);
+    if (addressable) deliveries.push({ dedupeKey: ONBOARDING_PRIVATE_KEY, kind: "notice", audience: "initiator", targetKind: "direct", text: buildRegistrationGuide(origin) });
+    else deliveries.push({ dedupeKey: ONBOARDING_RECEIPT_KEY, kind: "notice", audience: "conversation", targetKind: "conversation", text: buildRegistrationGroupReply({ status: "no_address", senderName: intake.sender.displayName }) });
+    // A row that was already parked keeps its original deadline (and its first parked_at).
+    const reason = "unregistered";
+    const expiresAt = intake.expiresAt ?? now + (this.#p.bindingTtlMs ?? BINDING_TTL_MS);
+    this.#p.ledger.settleIntakeWithDeliveries(this.#owner, intake.intakeId, { outcome: "pending_binding", expiresAt, parkReason: reason }, deliveries);
+    if (intake.parkedAt === null) {
+      this.#onboardingStep(intake.installationId, intake.connectionId, intake.correlationId, "onboarding.parked", "请求已暂存，等待发起人完成所需步骤",
+        { intake_id: intake.intakeId, correlation_id: intake.correlationId, reason, expires_at: expiresAt });
+    }
   }
 
   #notice(intake: IntakeView, textCode: string): void {
@@ -427,6 +445,12 @@ export class ChannelTaskCoordinator {
     try {
       this.#p.ledger.enqueueDelivery({ intakeId: intake.intakeId, dedupeKey: "onboarding:welcome", kind: "notice", audience: "initiator", targetKind: "direct", text: onboardingWelcomeText(name) });
     } catch { /* the welcome is best effort; the task itself must still run */ }
+  }
+
+  /** A task-less onboarding event (O6): the installation trace of the correlation id plus one log line. */
+  #onboardingStep(installationId: string, connectionId: string, correlationId: string, kind: string, title: string, detail: Record<string, unknown>, level: "info" | "warn" | "error" = "info"): void {
+    this.#installationStep(installationId, connectionId, correlationId, { at: (this.#p.now ?? Date.now)(), origin: "host", kind, level, title, detail: detail as TraceJson } as TraceStepInput);
+    try { log(level, "channel-coordinator", kind, { correlation_id: correlationId, ...detail }); } catch { /* logging never blocks the pass */ }
   }
 
   /** Task-less onboarding event: the installation trace of the message's correlation id (what `channel inspect` reads). */
@@ -1259,9 +1283,24 @@ export class ChannelTaskCoordinator {
         const level = delivered ? "info" : "error";
         const wrote = item.userId !== null && item.taskId !== null && this.#stepTry(item.userId, item.taskId, kind, title, detail, level);
         if (!wrote) this.#installationStep(item.installationId, d.connectionId, correlationId, { at: d.sentAt ?? (this.#p.now ?? Date.now)(), origin: "host", kind, level, title, detail });
+        if (isOnboardingPrivateKey(d.dedupeKey) || isOnboardingReceiptKey(d.dedupeKey)) this.#helpSent(item.installationId, d, correlationId, delivered);
         this.#p.ledger.markDeliveryTraced(d.deliveryId);
       } catch { /* retried next tick */ }
     }
+  }
+
+  /**
+   * O6 `onboarding.help_sent`. `private` is the guide DM. `receipt` is the group reply; its outcome is `no_address` when it
+   * went out without any private attempt (the sender could not be addressed), else `delivered` / `failed` for the receipt itself.
+   */
+  #helpSent(installationId: string, d: DeliveryView, correlationId: string, delivered: boolean): void {
+    const kind = isOnboardingPrivateKey(d.dedupeKey) ? "private" : "receipt";
+    let outcome: "delivered" | "failed" | "no_address" = delivered ? "delivered" : "failed";
+    if (kind === "receipt" && delivered) {
+      try { if (!this.#p.ledger.listDeliveries({ intakeId: d.intakeId }).some(x => isOnboardingPrivateKey(x.dedupeKey))) outcome = "no_address"; } catch { /* keep delivered */ }
+    }
+    this.#onboardingStep(installationId, d.connectionId, correlationId, "onboarding.help_sent", kind === "private" ? "已私聊发送引导" : "已在群里回复私聊提示",
+      { kind, delivery_id: d.deliveryId, outcome }, outcome === "failed" ? "warn" : "info");
   }
 
   /** The trace of a delivery with no task: the installation layout, one file per correlation id (`dm-<connection>` when the installation id cannot be a path segment). */
@@ -1278,11 +1317,10 @@ export class ChannelTaskCoordinator {
 
   /** Durable receipts survive restarts. A queued/retrying private message is never called delivered in the group. */
   #registrationReceiptPass(): void {
-    const origin = this.#p.consoleOrigin === undefined ? {} : { consoleOrigin: this.#p.consoleOrigin };
     for (const receipt of this.#p.ledger.pendingRegistrationReceipts(RECEIPT_LIMIT)) {
       try {
-        this.#p.ledger.enqueueDelivery({ intakeId: receipt.intakeId, dedupeKey: "registration_help:receipt", kind: "notice", audience: "conversation", targetKind: "conversation",
-          text: buildRegistrationGroupReply({ status: receipt.sent ? "delivered" : "failed", ...origin }) });
+        this.#p.ledger.enqueueDelivery({ intakeId: receipt.intakeId, dedupeKey: ONBOARDING_RECEIPT_KEY, kind: "notice", audience: "conversation", targetKind: "conversation",
+          text: buildRegistrationGroupReply({ status: receipt.sent ? "delivered" : "failed", senderName: receipt.senderName }) });
       } catch { /* retry without inventing a successful receipt */ }
     }
   }
