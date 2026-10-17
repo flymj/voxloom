@@ -1,6 +1,6 @@
 import { accountFailure, accountJson, AccountHttpError } from "./http.ts";
 import type { AccountUser } from "./store.ts";
-import type { ConversationInstallation, GroupShareMode } from "../domain.ts";
+import { isMcpGroupShareMode, type ConversationInstallation, type GroupShareMode } from "../domain.ts";
 import { RevisionConflictError, type Registry, type SharedMcpWriteRecord } from "../storage/registry.ts";
 
 const PREFIX = "/api/auth/v1/capability-shares";
@@ -50,11 +50,11 @@ export class CapabilityShares {
       agentName: agent?.displayName ?? agent?.name ?? installation.agentId,
       mode: installation.groupShareMode as Exclude<GroupShareMode, "none">,
       pluginIds: installation.groupShareMode === "account" ? [...installation.sharedPluginIds] : [],
-      sharedMcp: installation.groupShareMode === "mcp"
+      sharedMcp: isMcpGroupShareMode(installation.groupShareMode)
         ? installation.sharedMcp.map((entry) => ({ serverId: entry.serverId, tools: entry.tools.map((tool) => ({ name: tool.name, access: tool.access })) }))
         : [],
       lastChange: change === null ? null : { by: change.by, at: change.at },
-      recentUse: installation.groupShareMode === "mcp" ? registry.listSharedMcpWrites(installation.installationId, USE_LIMIT)
+      recentUse: isMcpGroupShareMode(installation.groupShareMode) ? registry.listSharedMcpWrites(installation.installationId, USE_LIMIT)
         : installation.groupShareMode === "account" ? this.#accountUse(installation) : [],
     };
   }

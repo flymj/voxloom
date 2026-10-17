@@ -1850,8 +1850,8 @@ export class AdminService {
   ): Promise<ConversationInstallation> {
     const installation = this.installation(installationId);
     const mode = input.mode;
-    if (mode !== "none" && mode !== "mcp" && mode !== "account") {
-      throw new SharedMcpError("group_share_invalid", "mode must be none, mcp or account.");
+    if (mode !== "none" && mode !== "mcp" && mode !== "mcp_shared_only" && mode !== "account") {
+      throw new SharedMcpError("group_share_invalid", "mode must be none, mcp, mcp_shared_only or account.");
     }
     const actor = by ?? (this.#accountHost ? this.#ownerAccountId : "operator");
     if (mode === "none") {

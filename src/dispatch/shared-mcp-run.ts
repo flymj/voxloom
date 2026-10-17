@@ -1,4 +1,5 @@
 import type { ConversationInstallation, InstallationSharedMcpServer } from "../domain.ts";
+import { isMcpGroupShareMode } from "../domain.ts";
 import { readSettings, type McpServerConfig } from "../config/settings.ts";
 import type { VoxLoomPaths } from "../config/paths.ts";
 import { sharedMcpInstruction, type McpRunGrant } from "../executor/mcp-mount.ts";
@@ -65,7 +66,7 @@ export function currentSharedEntries(
   paths: VoxLoomPaths | undefined,
   installation: Pick<ConversationInstallation, "sharedMcp"> & ShareScope,
 ): InstallationSharedMcpServer[] {
-  if (dependency === undefined || paths === undefined || installation.groupShareMode !== "mcp" || installation.sharedMcp.length === 0) return [];
+  if (dependency === undefined || paths === undefined || !isMcpGroupShareMode(installation.groupShareMode) || installation.sharedMcp.length === 0) return [];
   try {
     const owner = sharedMcpOwner(dependency, installation);
     const configured = new Set(dependency.host.list(owner).filter((server) => server.credentialConfigured).map((server) => server.serverId));
@@ -110,7 +111,7 @@ export async function prepareSharedMcpRun(input: {
   const guard = (serverId: string, tool: string | null): boolean => {
     const current = input.getInstallation(installation.installationId);
     if (current === null || !current.enabled || current.state !== "active" || current.bindingEpoch !== epoch) return false;
-    if (current.groupShareMode !== "mcp" || current.shareSourceAccountId !== source) return false;
+    if (!isMcpGroupShareMode(current.groupShareMode) || current.shareSourceAccountId !== source) return false;
     const entry = current.sharedMcp.find((item) => item.serverId === serverId);
     const fingerprint = fingerprints.get(serverId);
     if (entry === undefined || fingerprint === undefined || entry.fingerprint !== fingerprint) return false;

@@ -545,7 +545,20 @@ export interface InstallationSharedMcpServer {
   confirmedAt: number;
 }
 
-export type GroupShareMode = "none" | "mcp" | "account";
+/**
+ * How a DingTalk group conversation shares capabilities.
+ * - `mcp`: selected shared MCP tools; a personal-intent request still routes to the private task intake.
+ * - `mcp_shared_only`: the same shared MCP tool list, but a group message never becomes a private task.
+ *   Classification still runs (it assembles context and keeps shared-tools rules honest), while a
+ *   personal request's route ends at the shared run, which answers honestly instead of guiding to binding.
+ * - `account`: every group request runs as the delegated source account.
+ */
+export type GroupShareMode = "none" | "mcp" | "mcp_shared_only" | "account";
+
+/** Modes whose `sharedMcp` entries are live: `mcp`, and `mcp_shared_only` (the same list under the shared-only routing). */
+export function isMcpGroupShareMode(mode: GroupShareMode): boolean {
+  return mode === "mcp" || mode === "mcp_shared_only";
+}
 
 export interface ConversationInstallation {
   bindingEpoch: number;
