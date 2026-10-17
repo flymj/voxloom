@@ -643,6 +643,8 @@ export function redact(value: unknown, secrets: readonly string[]): unknown {
 
 /** VoxLoom's own bearer-style tokens: `vlu_` (user session), `vlg_` (chat grant), `vlb_` (binding code) plus a long random tail. */
 const VOXLOOM_TOKEN_PATTERN = /\bvl[a-z]_[A-Za-z0-9_-]{16,}/gu;
+/** R4 one-time login link: the token is the last segment of `/login/link/<token>` (a full URL or a bare path); nothing after the prefix survives. */
+const LOGIN_LINK_PATH_PATTERN = /(\/login\/link\/)[A-Za-z0-9_-]{8,}/gu;
 
 export function redactSensitiveText(
   value: unknown,
@@ -653,6 +655,7 @@ export function redactSensitiveText(
     .replace(/\bwss?:\/\/[^\s"'<>]+/giu, "[REDACTED]")
     .replace(/\bBearer\s+[^\s,;"']+/giu, "Bearer [REDACTED]")
     .replace(VOXLOOM_TOKEN_PATTERN, "[REDACTED]")
+    .replace(LOGIN_LINK_PATH_PATTERN, "$1[REDACTED]")
     .replace(
       new RegExp(`((?:${labels})["']?\\s*[:=]\\s*)(?:"[^"]*"|'[^']*'|[^\\s,;]+)`, "giu"),
       "$1[REDACTED]",

@@ -77,3 +77,12 @@ test("a sink that throws never breaks the caller", () => {
   expect(() => log("info", "x", "ok")).not.toThrow();
   expect(lines).toHaveLength(1);
 });
+
+test("R4 a one-time login link token is redacted wherever the URL or path shows up", () => {
+  const token = "Zm9vYmFyYmF6cXV4MTIzNDU2Nzg5MDEyMzQ1Njc4OTBhYg";
+  log("warn", "console", `GET https://voxloom.example/login/link/${token} failed`, { path: `/login/link/${token}`, nested: { url: `see /login/link/${token}?x=1` } });
+  const line = lines.join("\n");
+  expect(line).not.toContain(token);
+  expect(line).toContain("/login/link/[REDACTED]");
+  expect(JSON.parse(lines[0]!).path).toBe("/login/link/[REDACTED]");
+});

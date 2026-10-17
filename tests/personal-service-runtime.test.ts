@@ -181,7 +181,13 @@ test("an uncaptured account denies the original run; connecting requires a fresh
   expect(f.driverCalls).toHaveLength(0);
   expect(JSON.stringify(await f.service.trace(A, id, { after: 0, limit: 500 }))).toContain("personal_authority_changed");
   await expect(f.service.resumeTask(A, id, waiting.request.revision)).rejects.toMatchObject({ code: "CONFLICT" }); // nothing to bind yet
+  // R4 scene D: the denial names the provider the user has not connected; connecting it clears the need.
+  expect(f.service.connectionNeeded(A, id)).toBe("a1");
+  expect(f.service.connectionNeeded(B, id)).toBeNull();
+  expect(f.service.accountConnected(A, "a1")).toBe(false);
   f.connect("a1");
+  expect(f.service.connectionNeeded(A, id)).toBeNull();
+  expect(f.service.accountConnected(A, "a1")).toBe(true);
   await expect(f.service.resumeTask(A, id, waiting.request.revision + 5)).rejects.toMatchObject({ code: "CONFLICT" });
   await expect(f.service.resumeTask(B, id, waiting.request.revision)).rejects.toMatchObject({ code: "NOT_FOUND" });
   const current = await f.service.task(A, id);

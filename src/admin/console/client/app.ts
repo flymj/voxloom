@@ -3,6 +3,7 @@ import { createEditor, type EditorDocument } from "./core/editor.ts";
 import { ApiError, staleScope } from "./core/errors.ts";
 import { agentDraft, emptyAgentDraft, loadAgents, loadSessionCounts, loadModels, saveAgent, toggleAgent, validateAgentDraft, validateAgentSelection, type AgentDraft, type AgentRecord, type ModelChoices } from "./features/agents/model.ts";
 import { createAgentEditor, createAgentList, type ListFilters } from "./features/agents/view.ts";
+import { linkExistingIdOf, mountLinkExisting } from "./features/link-existing/index.ts";
 import { openCreateAgentDrawer } from "./features/agents/create-drawer.ts";
 import { createAgentAssistantPage } from "./features/agent-assistant/index.ts";
 import { createAgentHistory } from "./features/agent-assistant/history.ts";
@@ -111,6 +112,9 @@ const groupOf = (root: string): { label: string; views: ReadonlyArray<{ view: st
   root in operatorRoutes ? operatorRoutes[root as keyof typeof operatorRoutes] : root in workspaceRoutes ? workspaceRoutes[root as keyof typeof workspaceRoutes] : null;
 
 export function startConsole(root: HTMLElement, fragmentToken?: string) {
+  // R4: the landing of a `link_existing` login link is its own tiny screen; the normal session controller never starts.
+  const linkId = linkExistingIdOf(window.location.hash);
+  if (linkId !== null) return mountLinkExisting(root, linkId, { fetch: (path, init) => window.fetch(path, init), navigate: url => window.location.replace(url) });
   let generation = 0, loadEpoch = 0, modelEpoch = 0, navEpoch = 0, actionEpoch = 0, editorViewEpoch = 0;
   let disposed = false, initialRestore = true, ready = false;
   let records: AgentRecord[] = [], models: ModelChoices = { options: [], efforts: {} };
@@ -282,6 +286,8 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
     });
     const message = status(); message.textContent = view.message || (view.status === "restoring" ? "正在恢复登录…" : ""); message.hidden = !message.textContent;
     form.append(fields); panel.append(modes, form, message);
+    // R4: the other way in, for people who work through the DingTalk robot.
+    if (view.mode !== "operator") panel.append(note("用钉钉机器人登录：私聊机器人发送「登录」即可收到一次性链接"));
     if (view.warning) panel.append(note(view.warning, "message warning"));
     screen.append(panel); root.append(screen);
   }

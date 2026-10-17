@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { AccountError, type AccountStore, type AccountUser, type AgentGrantRef } from "./store.ts";
+import { AccountError, type AccountSession, type AccountStore, type AccountUser, type AgentGrantRef } from "./store.ts";
 import type { PersonalAgentView } from "./personal-tools/http-contract.ts";
 import { DingTalkBindingError } from "./dingtalk-bindings.ts";
 
@@ -12,6 +12,7 @@ const registerSchema = loginSchema.extend({
   displayName: z.string().trim().min(1).max(120).optional(),
 }).strict();
 
+const linkExistingSchema = z.object({ linkId: z.string().uuid() }).strict();
 const passwordSchema = z.object({ password: z.string().min(1).max(256) }).strict();
 
 export class AccountHttpError extends Error {
@@ -90,10 +91,25 @@ export class AccountHttp {
       afterRegister?: (userId: string) => Promise<void> | void;
       /** Resolves an Agent the user may use; required to mint a2a-scoped keys. */
       resolveAgent?: (userId: string, ref: AgentGrantRef) => PersonalAgentView | null;
+      /**
+       * R4 (spec 5.6): whether the auto-created account behind a `link_existing` link already owns anything (tasks, connected
+       * work accounts, MCP servers, skills, agents). Absent: assume it does, so nothing is ever merged away by accident.
+       */
+      accountHasData?: (userId: string) => Promise<boolean> | boolean;
     } = {},
   ) {
     this.#afterRegister = options.afterRegister;
     this.#resolveAgent = options.resolveAgent;
+    this.#accountHasData = options.accountHasData;
+  }
+
+  readonly #accountHasData: ((userId: string) => Promise<boolean> | boolean) | undefined;
+
+  /** The session cookie of a session created outside login (a one-time login link). Ends the browser's previous session, as login does. */
+  adoptSession(request: Request, session: AccountSession): string {
+    const previousToken = this.sessionToken(request);
+    if (previousToken !== null && previousToken !== session.sessionToken) this.store.logout(previousToken);
+    return this.#cookie(session.sessionToken, Math.max(0, Math.floor((session.expiresAt - Date.now()) / 1000)));
   }
 
   sessionToken(request: Request): string | null {
@@ -221,6 +237,7 @@ export class AccountHttp {
   }
 
   async #dingtalkBinding(request: Request, path: string): Promise<Response> {
+    if (path === "/link-existing" && request.method === "POST") return await this.#linkExisting(request);
     const challenge = /^\/challenges\/([^/]+)\/(confirm|cancel)$/u.exec(path);
     const binding = /^\/bindings\/([^/]+)$/u.exec(path);
     const status = path === "" && request.method === "GET";
@@ -253,6 +270,24 @@ export class AccountHttp {
       store.unbind(user.userId, id);
     }
     return new Response(null, { status: 204, headers: { "cache-control": "no-store", "referrer-policy": "no-referrer" } });
+  }
+
+  /**
+   * Spec 5.6. The caller just logged in with a password (that login ended the auto account's browser session); the link id from
+   * the landing page proves which auto account this browser was on. Moves its DingTalk binding to the caller's account.
+   */
+  async #linkExisting(request: Request): Promise<Response> {
+    const body = linkExistingSchema.parse(await readAccountJson(request, 8 * 1024));
+    const user = this.#bindingManager(request);
+    if (!this.#admit(`link-existing:${user.userId}`)) return accountJson(429, { code: "rate_limited", message: "Too many attempts. Try again later." }, { "retry-after": "900" });
+    const link = this.store.loginLink(body.linkId);
+    if (link === null || link.purpose !== "link_existing") throw new AccountError("LINK_INVALID");
+    let hasData = true;
+    try { hasData = this.#accountHasData === undefined ? true : await this.#accountHasData(link.userId); } catch { hasData = true; }
+    // The caller may have changed during the data check; resolve the cookie again before the transaction.
+    const again = this.#bindingManager(request);
+    const moved = this.store.linkExistingAccount({ linkId: body.linkId, targetUserId: again.userId, hasData });
+    return accountJson(200, { linked: true, userId: moved.toUserId });
   }
 
   #bindingManager(request: Request): AccountUser {

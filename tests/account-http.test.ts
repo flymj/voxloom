@@ -245,3 +245,72 @@ test("R2 password-less DingTalk account: the binding status reports origin, /pas
   // without a session nothing is exposed
   expect((await http.handle(request("dingtalk")))!.status).toBe(401);
 });
+
+// ---- R4 / spec 5.6: 关联已有帐号 ----
+async function linkExistingFixture(options: { hasData?: boolean | undefined; noHook?: boolean } = {}) {
+  const db = new Database(":memory:");
+  db.exec("PRAGMA foreign_keys=ON"); db.exec(ACCOUNT_SCHEMA); databases.push(db);
+  const store = new AccountStore(db);
+  const checked: string[] = [];
+  const http = new AccountHttp(store, origin, options.noHook === true ? {} : { accountHasData: userId => { checked.push(userId); return options.hasData === true; } });
+  const identity = { clientId: "app-a", corpId: "corp-a", subjectId: "staff-a" };
+  const auto = store.registerFromDingTalk({ ...identity, subjectKind: "staff", displayName: "Ada" });
+  if (auto.outcome !== "created") throw new Error("fixture");
+  const existing = await store.register({ username: "alice", password: "Alice-password-123" });
+  const issued = store.issueLoginLink({ userId: auto.user.userId, purpose: "link_existing", identity });
+  const used = store.consumeLoginLink(issued.token);
+  // the browser then logs in with the password: that ends the auto account's session and starts alice's
+  const login = (await http.handle(request("login", { username: "alice", password: "Alice-password-123" }, `voxloom_session=${used.session.sessionToken}`)))!;
+  const cookie = login.headers.get("set-cookie")!.split(";")[0]!;
+  const link = (body: unknown, as = existing.user.userId) => new Request(`${origin}/api/auth/v1/dingtalk/link-existing`, {
+    method: "POST", headers: { origin, "content-type": "application/json", cookie, "x-voxloom-account-id": as }, body: JSON.stringify(body) });
+  return { db, store, http, auto: auto.user, existing: existing.user, linkId: used.linkId, cookie, checked, link, identity };
+}
+
+test("link-existing moves the DingTalk binding to the logged-in password account and removes the empty auto account", async () => {
+  const f = await linkExistingFixture();
+  expect(f.store.getSession(f.cookie.split("=")[1]!)?.userId).toBe(f.existing.userId);
+  const response = (await f.http.handle(f.link({ linkId: f.linkId })))!;
+  expect(response.status).toBe(200);
+  expect(await response.json()).toEqual({ linked: true, userId: f.existing.userId });
+  expect(f.checked).toEqual([f.auto.userId]);
+  expect(f.store.getUser(f.auto.userId)).toBeNull();
+  expect(f.store.dingtalkBindings().resolve({ ...f.identity, subjectKind: "staff" })?.userId).toBe(f.existing.userId);
+  expect(f.store.auditEvents().find(e => e.event === "binding.linked_existing")?.detail).toEqual({ from_user_id: f.auto.userId, to_user_id: f.existing.userId });
+});
+
+test("link-existing needs the session of the account that receives the identity, a same-origin request and a known link", async () => {
+  const f = await linkExistingFixture();
+  const anonymous = new Request(`${origin}/api/auth/v1/dingtalk/link-existing`, { method: "POST", headers: { origin, "content-type": "application/json" }, body: JSON.stringify({ linkId: f.linkId }) });
+  expect((await f.http.handle(anonymous))!.status).toBe(401);
+  // wrong account: the page thought it was another account
+  expect((await f.http.handle(f.link({ linkId: f.linkId }, f.auto.userId)))!.status).toBe(409);
+  const crossOrigin = new Request(`${origin}/api/auth/v1/dingtalk/link-existing`, { method: "POST", headers: { origin: "https://evil.example", "content-type": "application/json", cookie: f.cookie, "x-voxloom-account-id": f.existing.userId }, body: JSON.stringify({ linkId: f.linkId }) });
+  expect((await f.http.handle(crossOrigin))!.status).toBe(403);
+  expect((await f.http.handle(f.link({ linkId: "00000000-0000-4000-8000-000000000000" })))!.status).toBe(401);
+  expect((await f.http.handle(f.link({ linkId: "not-a-uuid" })))!.status).toBe(400);
+  expect(f.store.getUser(f.auto.userId)).not.toBeNull();
+});
+
+test("an auto account that already has data is kept and the answer is 409 with the merge instruction", async () => {
+  const f = await linkExistingFixture({ hasData: true });
+  const response = (await f.http.handle(f.link({ linkId: f.linkId })))!;
+  expect(response.status).toBe(409);
+  expect((await response.json() as { message: string }).message).toBe("自动创建的帐号已有数据，请联系管理员合并");
+  expect(f.store.getUser(f.auto.userId)).not.toBeNull();
+  expect(f.store.dingtalkBindings().resolve({ ...f.identity, subjectKind: "staff" })?.userId).toBe(f.auto.userId);
+});
+
+test("without a data check the merge is refused rather than guessed", async () => {
+  const f = await linkExistingFixture({ noHook: true });
+  expect((await f.http.handle(f.link({ linkId: f.linkId })))!.status).toBe(409);
+  expect(f.store.getUser(f.auto.userId)).not.toBeNull();
+});
+
+test("a link that was not issued for link_existing cannot move a binding", async () => {
+  const f = await linkExistingFixture();
+  const other = f.store.issueLoginLink({ userId: f.auto.userId, purpose: "login", identity: { ...f.identity, subjectId: "staff-b" } });
+  const used = f.store.consumeLoginLink(other.token);
+  expect((await f.http.handle(f.link({ linkId: used.linkId })))!.status).toBe(401);
+  expect(f.store.getUser(f.auto.userId)).not.toBeNull();
+});

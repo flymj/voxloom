@@ -60,6 +60,8 @@ import { CAPABILITY_MISSING_TEXT, publicCapabilitySummary } from "../accounts/ag
 import { narrowCallables, TeamResolver } from "../accounts/agent-teams.ts";
 import { AgentCatalog } from "../accounts/agent-catalog.ts";
 import { PersonalHttp } from "../accounts/personal-tools/http.ts";
+import { LOGIN_LINK_REPLAY_DM, LoginLinkHttp } from "../accounts/login-link-http.ts";
+import { SkillLibrary } from "../skills/skill-library.ts";
 import { A2aInboundServer } from "../accounts/personal-tools/a2a-server.ts";
 import { PersonalToolsService, type PersonalBoundaryVerifier, type PersonalExecutorCallbacks, type PersonalExecutorLink } from "../accounts/personal-tools/service.ts";
 import { AccountMachineDirectory } from "../accounts/machine-directory.ts";
@@ -157,6 +159,8 @@ import {
   CONSOLE_JS,
 } from "./console-assets.ts";
 
+/** The peer address of an in-flight request, for the login-link used_ip record (informational only). */
+const requestAddresses = new WeakMap<Request, string>();
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "::1", "localhost"]);
 const MAX_BODY_BYTES = 128 * 1024;
 const SECURITY_HEADERS = {
@@ -1018,6 +1022,14 @@ export async function startAdminConsole(options: {
         const coordinator = channelCoordinator = new ChannelTaskCoordinator({
           ledger, tasks: personalService,
           ...(publicOrigin === null ? {} : { consoleOrigin: publicOrigin }),
+          // R4: one-time login links go out only as private cards; the URL base is the operator-configured origin.
+          ...(publicOrigin === null ? {} : { issueLoginLink: (userId: string, purpose: "login" | "link_existing" | `connect:${string}`, identity: { clientId: string; corpId: string; subjectId: string }) => {
+            const issued = registry.accounts().issueLoginLink({ userId, purpose, identity });
+            return { url: `${publicOrigin}/login/link/${issued.token}` };
+          } }),
+          needsConnection: ({ userId, requestId }) => personalService?.connectionNeeded(userId, requestId) ?? null,
+          providerConnected: (userId, provider) => personalService?.accountConnected(userId, provider) ?? false,
+          resumeConnected: async ({ userId, requestId }) => await personalService?.resumeAfterConnect(userId, requestId) ?? false,
           guestAnswer: createChannelGuestAnswer({
             paths: options.paths, ...(publicOrigin === null ? {} : { consoleOrigin: publicOrigin }),
             complete: createChannelGuestCompletion({
@@ -1083,7 +1095,8 @@ export async function startAdminConsole(options: {
       port,
       // The skill upload route is the one multipart route; everything else keeps the small JSON cap (see below).
       maxRequestBodySize: SKILL_UPLOAD_BODY_LIMIT,
-      fetch: async (request) => {
+      fetch: async (request, bunServer) => {
+        const peer = bunServer.requestIP(request)?.address;
         if (!isSkillLibraryUploadRequest(request) && request.body !== null) {
           const declared = request.headers.get("content-length");
           if (declared !== null && (!Number.isSafeInteger(Number(declared)) || Number(declared) < 0 || Number(declared) > MAX_BODY_BYTES)) {
@@ -1110,6 +1123,7 @@ export async function startAdminConsole(options: {
           for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.byteLength; }
           request = new Request(request, { body: bytes });
         }
+        if (peer !== undefined) requestAddresses.set(request, peer);
         const response = await handleRequest(request, admin, registry, token, origin, loopback, accountContext, options.paths.root, options.paths.root);
         return await versionTelemetryErrorResponse(request, response);
       },
@@ -1124,6 +1138,24 @@ export async function startAdminConsole(options: {
           prepareAccountTenant(options.paths, userId);
           return knowledge?.reconcile();
         },
+        // R4 / spec 5.6: an auto-created account is merged away only while it owns nothing at all; any doubt answers "has data".
+        accountHasData: async (userId) => {
+          if (personalService !== null) {
+            if ((await personalService.tasks(userId, 1)).length > 0) return true;
+            if ((await personalService.accounts(userId)).some(account => account.state !== "not_connected")) return true;
+          }
+          const tenant = prepareAccountTenant(options.paths, userId);
+          if (readSettings(tenant.paths).mcpServers.length > 0) return true;
+          if (SkillLibrary.open(tenant.paths.root).list().length > 0) return true;
+          return (agentResolver?.list(userId) ?? []).some(agent => agent.ownerAccountId === userId);
+        },
+      });
+      accountContext.loginLinks = new LoginLinkHttp({
+        store: registry.accounts(), auth: accountContext.auth,
+        ...(personalService === null ? {} : { authorize: (userId: string, provider: string) => personalService!.authorize(userId, provider as "a1") }),
+        // A used link used again: warn the person it was issued to, in their private chat.
+        onReplay: ({ identity, linkId }) => { channelCoordinator?.notifyIdentity(identity, `login_link_replayed:${linkId}`, LOGIN_LINK_REPLAY_DM); },
+        clientIp: request => requestAddresses.get(request) ?? null,
       });
       grantStore = GrantStore.open(options.paths.root);
       accountContext.grants = createGrantAdminHandler(new GrantAdminService(grantStore, registry, skillGrantLevelsAt(options.paths.root)));
@@ -1439,6 +1471,8 @@ interface ConsoleAccountContext {
   /** Parent only: `/api/admin/v1/grants*` (operator) and the signed-in account's own grants / withdraw. */
   grants?: (request: Request) => Promise<Response | null>;
   grantShares?: GrantAccountHttp;
+  /** Parent only: `GET /login/link/:token`, the landing of a one-time login link (R4). */
+  loginLinks?: LoginLinkHttp;
 }
 
 function publicErrorMessage(error: unknown): string {
@@ -1471,6 +1505,8 @@ async function handleRequest(
   if (request.method === "GET" && url.pathname === "/assets/console.js") {
     return textResponse(CONSOLE_JS, "text/javascript; charset=utf-8");
   }
+  const loginLink = await accounts.loginLinks?.handle(request);
+  if (loginLink != null) return loginLink;
   const a2a = await accounts.a2a?.handle(request);
   if (a2a != null) return a2a;
   const personal = await accounts.personal?.handle(request);

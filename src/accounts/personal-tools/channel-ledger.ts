@@ -898,6 +898,34 @@ export class ChannelTaskLedger {
     });
   }
 
+  /**
+   * R4 scene D: a message whose task was admitted (outcome `task`) but could not do its job for want of a work account goes back to
+   * parked with its text restored from the caller's memory, so it can run again as a NEW task once the account is connected. Same
+   * bounds as any parked row (body kept only until `expiresAt`, newest few per identity). The queued deliveries commit with it.
+   */
+  reparkTaskIntake(intakeId: string, input: { text: string; images?: readonly RuntimeImageAttachment[]; expiresAt: number; parkReason: ParkReason }, deliveries: readonly Omit<EnqueueDeliveryInput, "intakeId">[]): void {
+    const id = uuid(intakeId);
+    const o = obj(input, ["text", "images", "expiresAt", "parkReason"]);
+    const body = text(o.text, CHANNEL_INTAKE_BODY_MAX_BYTES, undefined);
+    let images: readonly RuntimeImageAttachment[];
+    try { images = taskImages(o.images ?? []); } catch { fail("INVALID_INPUT"); }
+    const expiresAt = int(o.expiresAt);
+    const reason = parkReason(o.parkReason);
+    this.#tx((now) => {
+      const row = this.#db.query<IntakeRow, [string]>("SELECT * FROM intake WHERE intake_id=?").get(id);
+      if (!row) fail("NOT_FOUND");
+      if (row.state !== "settled" || row.outcome !== "task") fail("CONFLICT");
+      for (const delivery of deliveries) this.enqueueDelivery({ ...delivery, intakeId: id });
+      this.#db.query("UPDATE intake SET state='settled',outcome='pending_binding',reason=NULL,user_id=NULL,request_id=NULL,body=?,images_json=?,expires_at=?,updated_at=?,parked_at=?,park_reason=? WHERE intake_id=?")
+        .run(body, images.length ? JSON.stringify(images) : null, expiresAt, now, now, reason, id);
+      this.#db.query(
+        `UPDATE intake SET outcome='rejected',reason='binding_expired',body=NULL,images_json=NULL,updated_at=? WHERE intake_id IN (
+           SELECT intake_id FROM intake WHERE state='settled' AND outcome='pending_binding' AND client_id=? AND corp_id=? AND subject_kind=? AND subject_id=?
+           ORDER BY received_at DESC, rowid DESC LIMIT -1 OFFSET ?)`,
+      ).run(now, row.client_id, row.corp_id, row.subject_kind, row.subject_id, PARKED_PER_IDENTITY);
+    });
+  }
+
   /** Puts a row taken by `claimParkedIntake` back to parked (sender still unbound), keeping its original expiry and body. */
   releaseParkedIntake(owner: string, intakeId: string): void {
     const who = ident(owner);
@@ -1490,6 +1518,18 @@ export class ChannelTaskLedger {
       `SELECT ${INTAKE_COLS} FROM intake WHERE state='settled' AND outcome IS NOT 'pending_binding' AND client_id=? AND corp_id=? AND subject_kind=? AND subject_id=?
          AND conversation_id=? AND agent_owner_id=? AND agent_id=? ORDER BY updated_at DESC, rowid DESC LIMIT 20`,
     ).all(...args).map(intakeView));
+  }
+
+  /** R4: the newest intake of one DingTalk staff identity (a direct chat first), the anchor for a DM that has no message of its own. */
+  latestIntakeOfStaff(identity: { clientId: string; corpId: string; subjectId: string }): IntakeView | null {
+    const args = [ident(identity.clientId), ident(identity.corpId, true), ident(identity.subjectId)];
+    return this.#read(() => {
+      const row = this.#db.query<IntakeRow, string[]>(
+        `SELECT ${INTAKE_COLS} FROM intake WHERE provider='dingtalk' AND client_id=? AND corp_id=? AND subject_kind='staff' AND subject_id=?
+         ORDER BY (conversation_kind='direct') DESC, received_at DESC, rowid DESC LIMIT 1`,
+      ).get(...args);
+      return row === null || row === undefined ? null : intakeView(row);
+    });
   }
 
   /**

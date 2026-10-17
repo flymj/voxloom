@@ -827,6 +827,15 @@ export class PersonalToolsService implements PersonalHttpService {
           if (tracked !== undefined) {
             const status = String((decision as { status?: unknown }).status);
             const why = status === "deny" ? String((decision as { code?: unknown }).code) : status === "wait" ? String((decision as { reason?: unknown }).reason) : "";
+            // R4 scene D: an action of a provider the user has not connected. `personal_authority_changed` is how a run whose account
+            // was not captured at admission is denied; the account check below keeps other authority changes from matching.
+            if (phase === "pre" && ((status === "deny" && why === "personal_authority_changed") || (status === "wait" && why === "account"))) {
+              try {
+                const provider = catalogAction(action.actionId).provider;
+                const userId = principalAccountId(tracked.authority);
+                if (!this.accountConnected(userId, provider) || status === "wait") this.#noteNeedsProvider(tracked.requestId, userId, provider);
+              } catch { /* an unknown action names no provider */ }
+            }
             const key = `${action.actionId}:${phase}:${status}:${why}`;
             // The Runtime re-asks while it waits; one step per distinct answer is enough.
             if (last.get(tracked) !== key) {
@@ -2553,6 +2562,50 @@ export class PersonalToolsService implements PersonalHttpService {
       this.#waiters!.wake(taskId);
       return this.#view(userId, taskId);
     });
+  }
+
+  /**
+   * R4 scene D: the work-account provider a task of this user is missing, or null. Two sources, both read-only: a task held in
+   * `waiting_for_account` names the first pinned provider whose pin is empty or stale; a run whose authorize hook was denied
+   * (`personal_authority_changed`) or held for an action of a provider the user has not connected remembers that provider
+   * (`needsProvider`) for as long as the account is still not connected. A restart forgets the second kind.
+   */
+  connectionNeeded(userId: string, requestId: string): string | null {
+    try {
+      if (this.#waiters?.pending(requestId) === "waiting_for_account") {
+        const request = this.#store.readRequest(userId, requestId);
+        const accounts = this.#store.accounts(userId);
+        for (const pin of request.accountPins) {
+          const account = accounts.find(a => a.provider === pin.provider);
+          if (pin.generation === null || account === undefined || account.state !== "connected" || account.generation !== pin.generation) return pin.provider;
+        }
+      }
+      const need = this.#needsProvider.get(requestId);
+      if (need !== undefined && need.userId === userId && !this.accountConnected(userId, need.provider)) return need.provider;
+    } catch { /* an unreadable task is not reported */ }
+    return null;
+  }
+
+  /** In memory only, bounded: which provider a request was denied for (a restart forgets it). */
+  readonly #needsProvider = new Map<string, { userId: string; provider: string }>();
+  #noteNeedsProvider(requestId: string, userId: string, provider: string): void {
+    this.#needsProvider.delete(requestId);
+    this.#needsProvider.set(requestId, { userId, provider });
+    while (this.#needsProvider.size > 500) this.#needsProvider.delete(this.#needsProvider.keys().next().value!);
+  }
+
+  /** Whether the user's account for `provider` is connected right now. */
+  accountConnected(userId: string, provider: string): boolean {
+    try { return this.#store.accounts(userId).some(a => a.provider === provider && a.state === "connected"); } catch { return false; }
+  }
+
+  /** The Console's 继续 for a task that waited for an account: pins the connected accounts and wakes it. False when it was not resumable (yet). */
+  async resumeAfterConnect(userId: string, requestId: string): Promise<boolean> {
+    try {
+      const revision = this.#store.readRequest(userId, requestId).revision;
+      await this.resumeTask(userId, requestId, revision);
+      return true;
+    } catch { return false; }
   }
 
   /** The installation's run-event log; readers (event pages, delivery pump) share this one instance. */

@@ -139,6 +139,20 @@ export interface ChannelTaskCoordinatorPorts {
   guestAnswer?: (input: { intake: IntakeView; agent: AgentDefinition; text: string; images?: readonly RuntimeImageAttachment[]; senderContext?: { bound: true; taskDenialReason: string } }) => Promise<ChannelGuestAnswer>;
   /** Operator-configured reachable Console origin, never a value from the incoming message. */
   consoleOrigin?: string;
+  /**
+   * R4: issues a one-time Console login link (spec 5.5) for the account behind a bound DingTalk staff sender and returns the full
+   * URL. Throws a LINK_RATE_LIMITED error inside the 30-second cooldown. The coordinator only calls it for `staff` senders.
+   */
+  issueLoginLink?(userId: string, purpose: "login" | "link_existing" | `connect:${string}`, identity: { clientId: string; corpId: string; subjectId: string }): { url: string };
+  /**
+   * R4 scene D: the work-account provider a task that is `waiting_for_account` still lacks (null: none / unknown). This hooks the
+   * hold the personal runtime puts on a tool call whose pinned account is not connected (`parent-port.ts` `accountReady`), not a deny code.
+   */
+  needsConnection?(ctx: { userId: string; requestId: string }): string | null;
+  /** R4: whether the user's account for `provider` is connected right now (what the Console shows as 已连接). */
+  providerConnected?(userId: string, provider: string): boolean;
+  /** R4: re-checks a waiting task against the now-connected accounts and wakes it (the Console's 继续). True when it resumed. */
+  resumeConnected?(ctx: { userId: string; requestId: string }): Promise<boolean>;
   owner?: string;
   now?: () => number;
   /** How long an intake of a not-yet-bound sender waits for the binding (default 30 minutes). */
@@ -147,7 +161,7 @@ export interface ChannelTaskCoordinatorPorts {
   staleAfterMs?: number;
 }
 
-interface Watch { intake: IntakeView; userId: string; requestId: string; scopeKey: string; epoch: number; taintNoted: boolean; last: string | null; counts: Record<"question" | "approval" | "account", number>; seeded: boolean; live: WorkbenchLive; mode: DeliveryMode | null; streamId: string; lastReadSeq: number; modePending: number; modePendingReason: string | null; childHinted: Set<string>; authority: RunAuthority; delegated: boolean }
+interface Watch { intake: IntakeView; userId: string; requestId: string; scopeKey: string; epoch: number; taintNoted: boolean; last: string | null; counts: Record<"question" | "approval" | "account", number>; seeded: boolean; live: WorkbenchLive; mode: DeliveryMode | null; streamId: string; lastReadSeq: number; modePending: number; modePendingReason: string | null; childHinted: Set<string>; authority: RunAuthority; delegated: boolean; connectProvider: string | null; reparked: boolean; request: { text: string; images?: readonly RuntimeImageAttachment[] } | null }
 /** What the coordinator remembers to keep a workbench conversation's running state and approval cards current. */
 interface WorkbenchLive { statusKey: string | null; step: string; stepAt: number; traceAfter: number; offered: Set<string> }
 /** A task the bound account runs itself. Workbench uses the same shape: the sender is the account, so requester.accountId equals the principal. */
@@ -180,6 +194,8 @@ const CLAIM_LIMIT = 20;
 /** A parked intake (sender not registered / work account not connected yet) waits this long for the missing step (6A.4; 15 -> 30 minutes in R3). */
 export const BINDING_TTL_MS = 30 * 60_000;
 const PARKED_LIMIT = 50;
+/** A request parked for a work account is re-parked at most this many times (a connected account that is still refused is not the missing step). */
+const PARK_CONNECT_ROUNDS = 3;
 /** Scene C (spec 5.4): the first private message to an account that was just created from the sender's DingTalk identity. */
 export const onboardingWelcomeText = (agentName: string): string =>
   `你好，我是 ${agentName.trim() === "" ? "VoxLoom" : agentName.trim()}。我已经认出你的钉钉企业身份并为你创建了 VoxLoom 帐号，现在可以直接给我派任务。需要我用你的工作帐号（a1 / GitHub / DWS）做事时，我会在这里发连接链接；你也可以随时说「连接 a1」。说「打开管理台」可以进 Console。`;
@@ -190,6 +206,33 @@ const STREAM_SEED_PAGES = 20;
 
 const streamPayloadDigest = (kind: string, readSeqFrom: number, readSeqTo: number): string =>
   createHash("sha256").update(JSON.stringify({ kind, readSeqFrom, readSeqTo }), "utf8").digest("hex");
+
+/** R4 scene D/E command texts (spec 5.4). The URL is the only variable part and appears nowhere but the card. */
+export const LOGIN_LINK_GROUP_TEXT = "请私聊我（点我的头像）发送这条指令。";
+export const CONSOLE_ORIGIN_MISSING_TEXT = "管理员尚未配置管理台地址。";
+export const LOGIN_LINK_RATE_LIMITED_TEXT = "刚刚已经发过链接了，请 30 秒后再试。";
+export const LOGIN_LINK_FAILED_TEXT = "暂时无法生成链接，请稍后再试。";
+const PROVIDER_LABELS: Readonly<Record<string, string>> = { a1: "a1", github: "GitHub", dws: "DWS" };
+export const providerLabel = (provider: string): string => PROVIDER_LABELS[provider] ?? provider;
+export const loginLinkCardText = (url: string): string => `这是你的管理台登录链接（10 分钟内有效，只能用一次，请勿转发）：${url}\n如需长期用密码登录，可在管理台「我的账号」里设置密码。`;
+export const connectCommandCardText = (provider: string, url: string): string => `点下面的链接，在浏览器里登录一次即可连接你的 ${providerLabel(provider)} 帐号（10 分钟内有效）：${url}`;
+export const linkExistingCardText = (url: string): string => `如果你已有用密码注册的 VoxLoom 帐号，点此链接（10 分钟内有效）用密码登录一次，就会把当前钉钉身份关联到那个帐号：${url}`;
+export const connectPromptText = (provider: string, url: string): string => `这一步需要用你的 ${providerLabel(provider)} 帐号。点链接在浏览器里登录一次即可连接（10 分钟内有效）：${url}\n连接后我会接着做。`;
+export const connectGroupReceiptText = (senderName: string, provider: string): string => {
+  // eslint-disable-next-line no-control-regex
+  const name = senderName.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/gu, " ").replace(/\s+/gu, " ").trim().slice(0, 40).trim();
+  return `${name === "" ? "" : `@${name} `}这件事需要用你自己的 ${providerLabel(provider)} 帐号。我已经私聊你了，请在私聊里连接后我会接着做。`;
+};
+interface LoginCommand { purpose: "login" | "link_existing" | `connect:${string}`; card(url: string): string }
+/** Exact-match commands only, after trimming and dropping width variants and punctuation, so 「登录。」 and 「连接 GitHub！」 match but 「帮我登录」 does not. */
+export function parseLoginCommand(text: string): LoginCommand | null {
+  const t = text.normalize("NFKC").replace(/[\s。.!！?？,，;；:：、~～…]+/gu, "").toLowerCase();
+  if (t === "登录" || t === "打开管理台") return { purpose: "login", card: loginLinkCardText };
+  if (t === "关联已有帐号" || t === "关联已有账号") return { purpose: "link_existing", card: linkExistingCardText };
+  const connect = /^连接(a1|github|dws)$/u.exec(t);
+  if (connect !== null) { const provider = connect[1]!; return { purpose: `connect:${provider}`, card: url => connectCommandCardText(provider, url) }; }
+  return null;
+}
 
 export class ChannelTaskCoordinator {
   readonly #p: ChannelTaskCoordinatorPorts;
@@ -259,6 +302,10 @@ export class ChannelTaskCoordinator {
       try { who = this.#p.resolveSender(row.sender, row); } catch { /* treated as still unbound */ }
       let ready = who !== null;
       if (who !== null && this.#p.parkedIntakeReady !== undefined) { try { ready = this.#p.parkedIntakeReady(row) === true; } catch { ready = false; } }
+      // R4: an `unconnected:<provider>` row waits for that work account (the Console's 已连接) on top of any custom readiness.
+      if (who !== null && ready && row.parkReason?.startsWith("unconnected:") === true) {
+        try { ready = this.#p.providerConnected?.(who.userId, row.parkReason.slice("unconnected:".length)) === true; } catch { ready = false; }
+      }
       try {
         if (who === null || !ready) this.#p.ledger.releaseParkedIntake(this.#owner, row.intakeId);
         else {
@@ -398,6 +445,7 @@ export class ChannelTaskCoordinator {
       return this.#guestReply(intake, answer);
     }
     if (provisioned === "created") this.#welcome(intake);
+    if (images?.length ? false : this.#loginCommand(intake, who.userId, text)) return;
     return this.#proceed(intake, ownAuthority(intake.sender, who.userId), text, intake.expiresAt !== null, images);
   }
 
@@ -445,6 +493,122 @@ export class ChannelTaskCoordinator {
     try {
       this.#p.ledger.enqueueDelivery({ intakeId: intake.intakeId, dedupeKey: "onboarding:welcome", kind: "notice", audience: "initiator", targetKind: "direct", text: onboardingWelcomeText(name) });
     } catch { /* the welcome is best effort; the task itself must still run */ }
+  }
+
+
+  // ---- R4: one-time login links and connecting a work account inside the private chat ----
+
+  /**
+   * 「登录」/「打开管理台」/「连接 a1|GitHub|DWS」/「关联已有帐号」 from a bound staff sender (exact messages, punctuation tolerant). A direct
+   * chat gets the link as a finalized card to the sender; a group gets one line pointing at the private chat and no link.
+   */
+  #loginCommand(intake: IntakeView, userId: string, text: string): boolean {
+    const command = parseLoginCommand(text);
+    if (command === null || intake.provider !== "dingtalk" || intake.sender.subjectKind !== "staff" || intake.sender.corpId.trim() === "") return false;
+    const settle = (reason: string, textBody: string, direct: boolean): boolean => {
+      const delivery: Omit<EnqueueDeliveryInput, "intakeId"> = { dedupeKey: "login_link", kind: "notice", audience: direct ? "initiator" : "conversation", targetKind: direct ? "direct" : "conversation", text: textBody };
+      this.#p.ledger.settleIntakeWithDeliveries(this.#owner, intake.intakeId, { outcome: "command", reason, userId }, [delivery]);
+      return true;
+    };
+    try {
+      if (intake.conversationKind !== "direct") return settle("login_link_group", LOGIN_LINK_GROUP_TEXT, false);
+      if (this.#p.consoleOrigin === undefined || this.#p.issueLoginLink === undefined) return settle("login_link_no_origin", CONSOLE_ORIGIN_MISSING_TEXT, true);
+      let url: string;
+      try { url = this.#p.issueLoginLink(userId, command.purpose, { clientId: intake.sender.clientId, corpId: intake.sender.corpId, subjectId: intake.sender.subjectId }).url; }
+      catch (error) {
+        const code = error instanceof Error && "code" in error ? String((error as { code: unknown }).code) : "unknown";
+        return settle(`login_link_${code === "LINK_RATE_LIMITED" ? "rate_limited" : "failed"}`, code === "LINK_RATE_LIMITED" ? LOGIN_LINK_RATE_LIMITED_TEXT : LOGIN_LINK_FAILED_TEXT, true);
+      }
+      settle("login_link", command.card(url), true);
+      const delivery = this.#p.ledger.listDeliveries({ intakeId: intake.intakeId }).find(d => d.dedupeKey === "login_link");
+      this.#onboardingEvent(intake, "onboarding.link_issued", "已在私聊发送一次性登录链接", { purpose: command.purpose, delivery_id: delivery?.deliveryId ?? null });
+      return true;
+    } catch (error) {
+      // The ledger refused (row already final, restart in between): the normal path must not run a task from a command message.
+      if (error instanceof ChannelLedgerError) return true;
+      throw error;
+    }
+  }
+
+  /**
+   * A DM to a staff identity that has no message of its own to answer (e.g. a login link used twice). It rides on that person's
+   * newest intake, so it leaves through the same connection. Returns false when there is nobody to anchor it to; never throws.
+   */
+  notifyIdentity(identity: { clientId: string; corpId: string; subjectId: string }, dedupeKey: string, text: string): boolean {
+    try {
+      const anchor = this.#p.ledger.latestIntakeOfStaff(identity);
+      if (anchor === null) return false;
+      this.#p.ledger.enqueueDelivery({ intakeId: anchor.intakeId, dedupeKey, kind: "notice", audience: "initiator", targetKind: "direct", text });
+      return true;
+    } catch { return false; }
+  }
+
+  /**
+   * Scene D: the initiator's task lacks a work account (`ports.needsConnection`). Two cases, both with the connect card in the
+   * private chat (purpose `connect:<provider>`, once per task):
+   *  - the task is held in `waiting_for_account` (an account it was pinned to went stale): it stays alive and
+   *    `#resumeWhenConnected` wakes it once the account is connected ("prompted");
+   *  - the run was denied an action of a provider that was never connected at admission (a fresh admission is the only way to use
+   *    it later): the task is cancelled, the ORIGINAL request is parked again as `unconnected:<provider>` with its text, and
+   *    `#parkedPass` re-submits it as a new task when `ports.providerConnected` turns true ("reparked").
+   * "none": nothing was done and the generic behaviour applies.
+   */
+  async #connectHint(w: Watch, status: string): Promise<"none" | "prompted" | "reparked"> {
+    if (w.connectProvider !== null) return "prompted";
+    const intake = w.intake;
+    if (w.delegated || w.reparked || intake.provider !== "dingtalk" || intake.sender.subjectKind !== "staff" || intake.sender.corpId.trim() === ""
+      || this.#p.needsConnection === undefined || this.#p.issueLoginLink === undefined || this.#p.consoleOrigin === undefined) return "none";
+    if (status === "cancelled" || status === "unavailable" || status === "unknown") return "none";
+    let provider: string | null;
+    try { provider = this.#p.needsConnection({ userId: w.userId, requestId: w.requestId }); } catch { provider = null; }
+    if (provider === null || !/^[a-z0-9][a-z0-9_-]{0,31}$/u.test(provider)) return "none";
+    const waiting = status === "waiting_for_account";
+    // A denied run can only be redone from the retained text; after a restart (or too many rounds) the generic text stays.
+    if (!waiting && (w.request === null || intake.resumeCount >= PARK_CONNECT_ROUNDS)) return "none";
+    const key = `connect:${w.requestId}:${provider}`;
+    if (w.childHinted.has(key)) return "none"; // already tried and failed for this task
+    w.childHinted.add(key);
+    let url: string;
+    try { url = this.#p.issueLoginLink(w.userId, `connect:${provider}`, { clientId: intake.sender.clientId, corpId: intake.sender.corpId, subjectId: intake.sender.subjectId }).url; }
+    catch { return "none"; }
+    const card = connectPromptText(provider, url);
+    if (waiting) {
+      try {
+        this.#p.ledger.enqueueDelivery({ intakeId: intake.intakeId, requestId: w.requestId, dedupeKey: `connect:${provider}`, kind: "account_needed", audience: "initiator", targetKind: "direct", text: card });
+      } catch (error) {
+        if (!(error instanceof ChannelLedgerError && error.code === "CONFLICT")) return "none";
+      }
+      w.connectProvider = provider;
+      this.#onboardingEvent(intake, "onboarding.connect_prompted", "已私聊发送连接工作帐号的链接", { provider, intake_id: intake.intakeId });
+      return "prompted";
+    }
+    const now = (this.#p.now ?? Date.now)();
+    const expiresAt = now + (this.#p.bindingTtlMs ?? BINDING_TTL_MS);
+    // The denied run would only tell the person it could not do the job: stop it before it answers.
+    try { await this.#p.tasks.cancelTask(w.userId, w.requestId); } catch { /* it may already be over */ }
+    try {
+      // The private card keeps the onboarding key, so the group (if any) gets the same one-line receipt as every other parked request.
+      this.#p.ledger.reparkTaskIntake(intake.intakeId, { text: w.request!.text, ...(w.request!.images === undefined ? {} : { images: w.request!.images }), expiresAt, parkReason: `unconnected:${provider}` },
+        [{ dedupeKey: ONBOARDING_PRIVATE_KEY, kind: "account_needed", audience: "initiator", targetKind: "direct", text: card }]);
+    } catch { return "none"; }
+    w.reparked = true;
+    this.#step(w.userId, w.requestId, "channel.connect_prompted", "任务需要尚未连接的工作帐号，已私聊发送连接链接，请求暂存等待", { provider });
+    this.#onboardingEvent(intake, "onboarding.connect_prompted", "已私聊发送连接工作帐号的链接", { provider, intake_id: intake.intakeId });
+    this.#onboardingEvent(intake, "onboarding.parked", "请求已暂存，等待发起人完成所需步骤",
+      { intake_id: intake.intakeId, correlation_id: intake.correlationId, reason: `unconnected:${provider}`, expires_at: expiresAt });
+    return "reparked";
+  }
+
+  /** The prompted account is connected: wake the waiting task (what the Console's 继续 does). A task that is not resumable yet simply waits for the next pass. */
+  async #resumeWhenConnected(w: Watch): Promise<void> {
+    if (w.connectProvider === null || this.#p.providerConnected === undefined || this.#p.resumeConnected === undefined) return;
+    try {
+      if (!this.#p.providerConnected(w.userId, w.connectProvider)) return;
+      if (await this.#p.resumeConnected({ userId: w.userId, requestId: w.requestId })) {
+        this.#step(w.userId, w.requestId, "channel.connect_resumed", "工作帐号已连接，任务继续", { provider: w.connectProvider });
+        w.connectProvider = null;
+      }
+    } catch { /* retried next pass */ }
   }
 
   /** A task-less onboarding event (O6): the installation trace of the correlation id plus one log line. */
@@ -559,7 +723,9 @@ export class ChannelTaskCoordinator {
         source: { provider: intake.provider, connectionScope: intake.connectionScope, conversationId: intake.conversationId, messageId: intake.messageId },
         agent: { ownerAccountId: intake.agentOwnerId, agentId: intake.agentId, revision: intake.agentRevision },
         resultDelivery: intake.resultRobot !== null ? "selected" : intake.resultRobotNote === "robot_ambiguous" ? "ambiguous" : intake.resultRobotNote === "robot_unknown" ? "unknown" : "none",
-        input: text, ...(images?.length ? { images } : {}), policy: this.#p.policyFor({ userId, intake }), idempotencyKey: intake.intakeId, session: { key: session.sessionKey },
+        input: text, ...(images?.length ? { images } : {}), policy: this.#p.policyFor({ userId, intake }),
+        // A request parked for a work account runs again as a NEW task: the original admission is not replayed.
+        idempotencyKey: intake.parkReason?.startsWith("unconnected:") === true ? `${intake.intakeId}:r${intake.resumeCount}` : intake.intakeId, session: { key: session.sessionKey },
         correlationId: intake.correlationId,
         ...(delegation === null ? { requester: authority.requester } : { delegation }),
         // Carry the authenticated binding for web access in both direct and group conversations.
@@ -575,8 +741,8 @@ export class ChannelTaskCoordinator {
     this.#p.ledger.settleIntake(this.#owner, intake.intakeId, { outcome: "task", userId, requestId });
     this.#step(userId, requestId, "channel.ingress", `${channelLabel(intake.provider)}消息已转为任务`,
       { provider: intake.provider, conversation_kind: intake.conversationKind, subject_kind: intake.sender.subjectKind });
-    if (claimedBack) this.#step(userId, requestId, "channel.binding_claimed", "钉钉身份完成绑定，等待中的请求已继续", { subject_kind: intake.sender.subjectKind });
-    this.#addWatch(intake, authority, requestId, session);
+    if (claimedBack) this.#step(userId, requestId, "channel.binding_claimed", intake.parkReason?.startsWith("unconnected:") === true ? "工作帐号已连接，等待中的请求已继续" : "钉钉身份完成绑定，等待中的请求已继续", { subject_kind: intake.sender.subjectKind });
+    this.#addWatch(intake, authority, requestId, session, { text, ...(images?.length ? { images } : {}) });
   }
 
   /** An account-share session is private to the member: the conversation id carries the member, so members never share context. */
@@ -586,14 +752,14 @@ export class ChannelTaskCoordinator {
     return { userId: principalAccountId(authority), agentOwnerId: intake.agentOwnerId, agentId: intake.agentId, connectionScope: intake.connectionScope, conversationId };
   }
 
-  #addWatch(intake: IntakeView, authority: RunAuthority, requestId: string, session: SessionView): void {
+  #addWatch(intake: IntakeView, authority: RunAuthority, requestId: string, session: SessionView, request: { text: string; images?: readonly RuntimeImageAttachment[] } | null = null): void {
     const userId = principalAccountId(authority);
     // The task can reuse private session context without making another KB call.
     // Preserve that provenance on the task before a later session reset clears it.
     if (session.taintedAt !== null && intake.capabilitySource === null) this.#p.ledger.markRequestPrivateContext(userId, requestId);
     if (this.#watch.has(intake.intakeId)) return;
     if (this.#watch.size >= WATCH_LIMIT) { this.#overflow = true; return; }
-    this.#watch.set(intake.intakeId, { intake, userId, requestId, scopeKey: session.scopeKey, epoch: session.epoch, taintNoted: false, last: null, counts: { question: 0, approval: 0, account: 0 }, seeded: false, live: freshLive(), lastReadSeq: 0, modePending: 0, modePendingReason: null, childHinted: new Set(), authority, delegated: authority.delegation !== null, ...this.#modeFor(intake, userId, requestId) });
+    this.#watch.set(intake.intakeId, { intake, userId, requestId, scopeKey: session.scopeKey, epoch: session.epoch, taintNoted: false, last: null, counts: { question: 0, approval: 0, account: 0 }, seeded: false, live: freshLive(), lastReadSeq: 0, modePending: 0, modePendingReason: null, childHinted: new Set(), authority, delegated: authority.delegation !== null, connectProvider: null, reparked: false, request, ...this.#modeFor(intake, userId, requestId) });
   }
 
   /**
@@ -755,6 +921,13 @@ export class ChannelTaskCoordinator {
     if (!w.delegated && outcome.child != null && (outcome.status === "running" || outcome.status === "queued")) this.#childHint(w, outcome.child, outcome.usedPersonalData);
     if (!w.delegated && outcome.mcpConfirmation != null && outcome.status === "waiting_for_approval") this.#mcpHint(w, outcome.mcpConfirmation, outcome.usedPersonalData);
     if (!w.delegated && w.intake.provider !== "workbench" && outcome.selfConfirmation != null && outcome.status === "waiting_for_approval") this.#selfHint(w, outcome.selfConfirmation);
+    if (outcome.status !== "waiting_for_account" && w.connectProvider !== null) w.connectProvider = null;
+    if (!w.delegated && !w.reparked && w.intake.provider === "dingtalk") {
+      const hint = await this.#connectHint(w, outcome.status);
+      if (hint === "prompted") await this.#resumeWhenConnected(w);
+      // Parked again: a legacy exit queues nothing more for this task. A streaming card still gets its terminal state from the cancel.
+      else if (hint === "reparked" && w.mode !== "streaming") return true;
+    }
     if (outcome.status === w.last) {
       if (w.mode === "streaming") await this.#publishLogGrowth(w);
       return false;
@@ -850,7 +1023,10 @@ export class ChannelTaskCoordinator {
       w.counts.approval = n;
     } else if (status === "waiting_for_account") {
       const { n, fresh } = next("account");
-      if (fresh) queued = { key: `account:${n}`, kind: "account_needed", plans: plan("account_needed", accountNeededText(shortId), accountNeededText(shortId)) };
+      if (fresh && w.connectProvider !== null) {
+        // The private connect card already went out: a direct chat needs nothing more, a group gets one line pointing at it.
+        if (kind !== "direct") { const t = connectGroupReceiptText(w.intake.sender.displayName, w.connectProvider); queued = { key: `account:${n}`, kind: "account_needed", plans: plan("account_needed", t, t) }; }
+      } else if (fresh) queued = { key: `account:${n}`, kind: "account_needed", plans: plan("account_needed", accountNeededText(shortId), accountNeededText(shortId)) };
       w.counts.account = n;
     } else if (status === "completed") {
       terminal = true;
