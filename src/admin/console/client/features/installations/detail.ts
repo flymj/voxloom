@@ -5,7 +5,7 @@ import { foldSection, statusBadge } from "../../ui/index.ts";
 import { createBindingForm, type BindingData } from "./binding.ts";
 import { explain } from "./messages.ts";
 import { parseSharedMcp, repositories, type Conversation, type Installation } from "./model.ts";
-import { createSharedMcpSection, sharedMcpApplies } from "./shared-mcp.ts";
+import { createShareSourceSection, shareSourceApplies } from "./share-source.ts";
 import { createSharedSkillsSection } from "./shared-skills.ts";
 import { dreamJournal, type DreamJournal } from "./view.ts";
 
@@ -131,11 +131,11 @@ export function buildSessionDetail(o: DetailOptions) {
 
   // --- 群共享 ---------------------------------------------------------------------------------------------------
   const sharedMode = item.groupShareMode ?? (parseSharedMcp(item.sharedMcp).length ? "mcp" : "none");
-  if (sharedMcpApplies(item, row.conversation)) {
+  if (shareSourceApplies(item, row.conversation)) {
     const sharing = fold("sharing", "群共享", () => ({ none: "未共享", mcp: "选定 MCP 能力", account: "账号能力" })[sharedMode] ?? "未共享", sharedMode !== "none", () => {
       const options = { item, conversation: row.conversation, request: (path: string, init?: { method: string; body?: unknown }) => ctx.request(path, init as never), writable: o.writable, isCurrent: alive };
-      const mcp = createSharedMcpSection({ ...options, onSaved: async (_s, kind) => { await o.onChanged(kind === "mode" ? "群共享方式已保存。" : "群共享设置已保存。"); } });
-      if (mcp) sharing.body.append(mcp);
+      const source = createShareSourceSection({ ...options, onSaved: async () => { await o.onChanged("共享来源已保存。"); } });
+      if (source) sharing.body.append(source);
       const skills = createSharedSkillsSection({ ...options, operator: o.operator });
       if (skills) sharing.body.append(skills);
     });

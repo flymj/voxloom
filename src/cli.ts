@@ -48,7 +48,9 @@ import type { CapabilityGrant } from "./grants/model.ts";
 import { GrantConfirmationRequired, GrantError, GrantStore, type GrantRevisionConflict } from "./grants/store.ts";
 import type { InstallationBindingOptions } from "./storage/registry.ts";
 import { WorkspaceManager } from "./workspaces/workspace-manager.ts";
-import { PLATFORM_OWNER_ACCOUNT_ID } from "./accounts/personal-tools/channel-ledger.ts";
+import { ChannelTaskLedger, PLATFORM_OWNER_ACCOUNT_ID } from "./accounts/personal-tools/channel-ledger.ts";
+import { createShareNotice, ledgerIdentityNotify, staffIdentitiesOf } from "./accounts/share-notice.ts";
+import { pendingShareItems } from "./share-source.ts";
 import type { McpMountHost } from "./mcp/mount-host.ts";
 import { AdminConfirmationRequiredError, AdminService, AdminSharedMcpConfirmationError } from "./admin/admin-service.ts";
 import {
@@ -178,6 +180,9 @@ const HELP = `Usage:
   voxloom [--data-dir PATH] installation web-access --installation ID --mode inherit|on|off --expected-revision N [--json]  # web_search/web_fetch (VoxLoom Web) for this conversation and the routines it owns; inherit follows the platform setting (--enabled true|false is accepted as on|off)
   voxloom [--data-dir PATH] installation shared-mcp-audit --installation ID [--json]  # latest 20 group-shared write calls: confirmation requests, decisions, upstream results
   voxloom [--data-dir PATH] installation group-sharing --installation ID --mode none|mcp|account [--source ACCOUNT_ID] [--plugins a1,dws] --expected-revision N [--ack] [--json]  # how a DingTalk group shares capabilities: none, selected MCP tools (source = an account's MCP scope; omit for the platform's), or an account's installed plugins; the source account sees it and can withdraw; adding a source or plugin needs --ack (preview printed, nothing written, exit 2 otherwise); narrowing and none are direct
+  voxloom [--data-dir PATH] installation share-source set --installation ID --share-source JSON --expected-revision N [--ack] [--ack-write] [--ack-high] [--json]  # the single sharing configuration: JSON {"accountId":null|"ACCOUNT_ID","plugins":[{"pluginId":"a1","requestedLevel":"read"}],"mcp":[{"serverId":"…","tools":[{"name":"…","requestedLevel":"read"|"write"|"high"}]}]} (plugins and mcp not together yet); a write/high request runs under the source account's identity only after that account confirms (immediately for the host scope or the platform owner); preview printed, nothing written, exit 2 without the matching --ack*
+  voxloom [--data-dir PATH] installation share-source clear --installation ID --expected-revision N [--json]  # stop sharing (withdraws every confirmation)
+  voxloom [--data-dir PATH] installation share-source show --installation ID [--json]  # the shareSource, each item's judged / requested / confirmed level and what waits for the source account
   voxloom [--data-dir PATH] installation shared-mcp --installation ID (--servers JSON | --clear) --expected-revision N [--ack] [--ack-write] [--json]  # share MCP tools with every member of a DingTalk group (JSON: [{"serverId":"…","tools":[{"name":"…","access":"read"|"write"}]}]; a plain string tool name means read); write tools need a writable server and run only after the initiator confirms in the group; adding servers or read tools needs --ack, adding or upgrading write tools needs --ack-write (preview printed, nothing written, exit 2 otherwise); shrinking and --clear are direct
   voxloom [--data-dir PATH] installation shared-skills --installation ID --source ACCOUNT_ID (--all | --skills a,b | --clear) [--ack] [--json]  # lend an account's skill library (all, or named skills) to a DingTalk group via a skill grant; creates or updates it, --clear revokes; a new or widened grant needs --ack (preview printed, exit 2 otherwise)
   voxloom [--data-dir PATH] grant list [--family F] [--audience installation:ID] [--principal account:ID|platform] [--status S] [--json]  # unified capability grants (phase 1: skill family only; mcp and plugin stay on installation group-sharing)
@@ -2273,6 +2278,43 @@ async function installationCommand(
       throw error;
     }
   }
+  if (action === "share-source") {
+    const sub = args[1] ?? "";
+    if (sub === "show") {
+      const options = parseOptions(args.slice(2), ["--installation"]);
+      const installation = admin.installation(required(options, "--installation"));
+      const view = { shareSource: installation.shareSource, pending: pendingShareItems(installation.shareSource), revision: installation.revision };
+      if (json) return success(view, true);
+      const source = installation.shareSource;
+      if (source === null) return success(`nothing shared (revision ${installation.revision})`, false);
+      const lines = [`source: ${source.accountId ?? "host scope"} (revision ${installation.revision})`];
+      for (const plugin of source.plugins) lines.push(`plugin ${plugin.pluginId}: confirmed ${plugin.confirmedLevel}${plugin.requestedLevel === undefined ? "" : ` requested ${plugin.requestedLevel}`}`);
+      for (const entry of source.mcp) for (const tool of entry.tools) {
+        lines.push(`mcp ${entry.serverId}/${tool.name}: judged ${tool.level} requested ${tool.requestedLevel} confirmed ${tool.confirmedLevel}${tool.requestedLevel !== tool.confirmedLevel ? " (pending source confirmation)" : ""}`);
+      }
+      return success(lines.join("\n"), false);
+    }
+    if (sub !== "set" && sub !== "clear") throw new Error("installation share-source requires set, clear or show");
+    const options = parseOptions(args.slice(2), sub === "set" ? ["--installation", "--share-source", "--expected-revision"] : ["--installation", "--expected-revision"], ["--ack", "--ack-write", "--ack-high"]);
+    let shareSource: unknown = null;
+    if (sub === "set") {
+      try { shareSource = JSON.parse(required(options, "--share-source")); } catch { throw new Error("--share-source must be valid JSON"); }
+    }
+    try {
+      const updated = await admin.setInstallationShareSource(required(options, "--installation"), {
+        shareSource,
+        expectedRevision: integer(options, "--expected-revision")!,
+        acknowledged: [...(options.flags.has("--ack") ? ["account_share", "group_share"] : []), ...(options.flags.has("--ack-write") ? ["group_share_write"] : []), ...(options.flags.has("--ack-high") ? ["group_share_high"] : [])],
+      });
+      return success(updated, json);
+    } catch (error) {
+      if (error instanceof AdminSharedMcpConfirmationError) {
+        const flag = error.details.changes.includes("group_share_high") ? "--ack-high" : error.details.changes.includes("group_share_write") ? "--ack-write" : "--ack";
+        return { code: 2, stdout: "", stderr: `${error.details.preview}\n需要确认：加上 ${flag} 重新执行以启用共享。\n` };
+      }
+      throw error;
+    }
+  }
   if (action === "shared-mcp") {
     const options = parseOptions(args.slice(1), ["--installation", "--servers", "--expected-revision"], ["--clear", "--ack", "--ack-write"]);
     const clear = options.flags.has("--clear");
@@ -3149,6 +3191,15 @@ export async function runCli(
         list: () => { throw new Error("not supported in the CLI"); },
         tools: async (owner, serverId) => (await sharedHost()).tools(owner, serverId),
       },
+      // A pending shared write asks its source account in DingTalk (through the ledger; no sign-in link without a Console origin).
+      shareNotice: createShareNotice({
+        conversationName: (item) => registry.getDiscovered(item.connectionId, item.conversationId)?.displayName ?? item.conversationId,
+        identities: (accountId) => staffIdentitiesOf(registry.accounts().dingtalkBindings(), accountId),
+        notify: (identity, key, text) => {
+          let ledger: ChannelTaskLedger | null = null;
+          try { ledger = ChannelTaskLedger.open(invocation.paths.root); return ledgerIdentityNotify(ledger)(identity, key, text); } catch { return false; } finally { try { ledger?.close(); } catch { /* best effort */ } }
+        },
+      }),
       groupSharing: {
         accountEnabled: (id) => registry.accounts().getUser(id)?.enabled === true,
         displayName: (id) => registry.accounts().getUser(id)?.displayName ?? null,

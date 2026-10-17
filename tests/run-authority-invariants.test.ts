@@ -351,7 +351,8 @@ describe("row 3 group shared MCP (dispatcher foreground)", () => {
     if (options.source) writeSettings(prepareAccountTenant(paths, options.source).paths, { mcpServers: [config] });
     const entry: InstallationSharedMcpServer = { serverId: "crm", tools: [{ name: "lookup", access: "read" }], fingerprint: sharedMcpFingerprint({ ...config, auth: config.auth }), confirmedAt: 1 };
     const sharing = options.shared === false ? bound : f.registry.setInstallationGroupSharing(bound.installationId, { mode: options.mode ?? "mcp", sourceAccountId: options.source ?? null, pluginIds: options.mode === "account" ? ["a1"] : [] }, bound.revision, "operator");
-    const installation = options.shared === false ? bound : f.registry.setInstallationSharedMcp(sharing.installationId, [entry], sharing.revision);
+    // R6-1: shared tools exist only with a share source, so "none" has none (before, they sat inert in the legacy column)
+    const installation = options.shared === false ? bound : options.mode === "none" ? sharing : f.registry.setInstallationSharedMcp(sharing.installationId, [entry], sharing.revision);
     const connection = f.registry.getConnection("c1")!;
     const event = normalizeDingTalkCallback("c1", JSON.stringify({
       conversationType: "2", conversationId: "conv", msgId: "msg-1", senderStaffId: "staff-1", senderId: "open-1",
@@ -413,6 +414,35 @@ describe("row 3 group shared MCP (dispatcher foreground)", () => {
     h.f.registry.setInstallationGroupSharing(h.installation.installationId, { mode: "account", sourceAccountId: X, pluginIds: ["a1"] }, current.revision, "operator");
     expect(guard("crm", "lookup")).toBe(false);
     expect(h.f.runtime.calls[0]!).not.toHaveProperty("pluginResources");
+  });
+
+  test("R6-1: the restriction handed to the mount carries the CONFIRMED level; an operator-requested write under another account stays read until that account confirms", async () => {
+    const sourceConfig = server({ url: "https://x-crm.example.test/mcp", readOnly: false });
+    const h = setup({ source: X, sourceConfig });
+    const id = h.installation.installationId;
+    const share = h.f.registry.getInstallation(id)!;
+    const config = { ...sourceConfig, auth: sourceConfig.auth };
+    const asked = h.f.registry.setInstallationShareSource(id, {
+      accountId: X, plugins: [], confirmations: [],
+      mcp: [{ serverId: "crm", fingerprint: sharedMcpFingerprint(config), confirmedAt: 1, tools: [
+        { name: "lookup", level: "read", requestedLevel: "read", confirmedLevel: "read" },
+        { name: "submit", level: "write", requestedLevel: "write", confirmedLevel: "read" },
+      ] }],
+    }, share.revision, { actor: { kind: "operator", id: "ops" } });
+    expect(asked.shareSource!.mcp[0]!.tools[1]).toMatchObject({ requestedLevel: "write", confirmedLevel: "read" });
+    h.f.registry.acceptEvent(h.event);
+    await h.dispatcher.tick();
+    const pending = h.prepares[0]!.restrict!;
+    // toolLevel(write) > confirmedLevel(read): the mount is told "read", under which a write-tier tool is neither visible nor callable
+    expect([...pending.tools.get("crm")!]).toEqual([["lookup", "read"], ["submit", "read"]]);
+    const confirmed = h.f.registry.confirmShareItems(id, X, [{ item: "mcp:crm/submit", level: "write" }], { acknowledged: ["share_write"] });
+    expect(confirmed.shareSource!.mcp[0]!.tools[1]!.confirmedLevel).toBe("write");
+    // a run already in flight keeps what it captured: its guard no longer matches the upgraded entry
+    expect(pending.guard!("crm", "submit")).toBe(false);
+    h.f.registry.acceptEvent({ ...h.event, transportEventId: "evt-2" });
+    await h.dispatcher.tick();
+    const later = h.prepares.at(-1)!.restrict!;
+    expect([...later.tools.get("crm")!]).toEqual([["lookup", "read"], ["submit", "write"]]);
   });
 
   test("account sharing without an owner refuses rather than falling back to a foreground answer", async () => {

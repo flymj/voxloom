@@ -12,7 +12,7 @@ import { builtinSkillIndex } from "../skills/host-skills.ts";
 import { libraryEntriesAt, resolveRunSkillScope, type SkillOwner } from "../skills/run-skill-scope.ts";
 import { existsSync } from "node:fs";
 import { join as joinPath } from "node:path";
-import { currentSharedEntries, prepareSharedMcpRun, sharedMcpPrincipal, sharedToolsSummary, type SharedMcpDependency, type SharedMcpRun } from "./shared-mcp-run.ts";
+import { currentSharedEntries, prepareSharedMcpRun, sharedMcpPrincipal, sharedToolsSummary, staleSharedServerIds, type SharedMcpDependency, type SharedMcpRun } from "./shared-mcp-run.ts";
 import { mcpMountServerName } from "../executor/mcp-mount.ts";
 import type { ChannelAdapter } from "../channels/contracts.ts";
 import { chatRoomPrompt, withChatPluginResources } from "../channels/chat/run-context.ts";
@@ -814,6 +814,11 @@ export class Dispatcher {
       const sharedEntries = trustedChannel && event.provider === "dingtalk" && event.conversationKind === "group" && event.mentioned
         && installation.state === "active" && installation.enabled
         ? currentSharedEntries(this.#sharedMcp, this.#paths, installation) : [];
+      if (trustedChannel && event.provider === "dingtalk" && event.conversationKind === "group" && event.mentioned && installation.state === "active" && installation.enabled
+        && this.#sharedMcp?.onFingerprintStale !== undefined && installation.shareSource?.mcp.some((entry) => entry.tools.some((tool) => tool.confirmedLevel !== "read")) === true) {
+        const stale = staleSharedServerIds(this.#sharedMcp, this.#paths, installation);
+        if (stale.length > 0) { try { this.#sharedMcp.onFingerprintStale(installation, stale); } catch { /* the legacy path still drops the stale entry */ } }
+      }
       const configuredShared = trustedChannel && event.conversationKind === "group" && installation.groupShareMode === "mcp"
         ? installation.sharedMcp : [];
       const intentSkills = trustedChannel ? this.#resolveSkillLayers({ agent: channelAgent!, installation, event, publicReadConversation: true, chatPushIntent: false }) : null;

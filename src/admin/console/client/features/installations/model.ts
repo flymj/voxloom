@@ -17,6 +17,40 @@ export function parseSharedMcp(value: unknown): SharedMcpEntry[] {
   return out;
 }
 export type GroupShareMode = "none" | "mcp" | "account";
+export type ShareLevel = "read" | "write" | "high";
+export interface ShareSourceTool { name: string; level: ShareLevel; requestedLevel: ShareLevel; confirmedLevel: ShareLevel }
+export interface ShareSourceConfirmation { item: string; level: ShareLevel; by: "account" | "operator"; byId?: string; at: number }
+/** The installation's single sharing configuration (R6-1), as read from the API. */
+export interface ShareSourceModel {
+  accountId: string | null;
+  plugins: Array<{ pluginId: string; confirmedLevel: ShareLevel; requestedLevel?: ShareLevel }>;
+  mcp: Array<{ serverId: string; tools: ShareSourceTool[] }>;
+  confirmations: ShareSourceConfirmation[];
+}
+const level = (v: unknown): ShareLevel | null => v === "read" || v === "write" || v === "high" ? v : null;
+/** Tolerant read: anything malformed is dropped; null = nothing shared. */
+export function parseShareSource(value: unknown): ShareSourceModel | null {
+  const r = value as Record<string, unknown> | null;
+  if (!r || typeof r !== "object" || Array.isArray(r) || !(r.accountId === null || typeof r.accountId === "string")) return null;
+  const plugins = (Array.isArray(r.plugins) ? r.plugins : []).flatMap((p: Record<string, unknown>) => {
+    const confirmedLevel = level(p?.confirmedLevel), requested = level(p?.requestedLevel);
+    return p && typeof p.pluginId === "string" && confirmedLevel ? [{ pluginId: p.pluginId, confirmedLevel, ...(requested ? { requestedLevel: requested } : {}) }] : [];
+  });
+  const mcp = (Array.isArray(r.mcp) ? r.mcp : []).flatMap((m: Record<string, unknown>) => {
+    if (!m || typeof m.serverId !== "string" || !Array.isArray(m.tools)) return [];
+    const tools = m.tools.flatMap((t: Record<string, unknown>): ShareSourceTool[] => {
+      const judged = level(t?.level), requestedLevel = level(t?.requestedLevel), confirmedLevel = level(t?.confirmedLevel);
+      return t && typeof t.name === "string" && judged && requestedLevel && confirmedLevel ? [{ name: t.name, level: judged, requestedLevel, confirmedLevel }] : [];
+    });
+    return [{ serverId: m.serverId, tools }];
+  });
+  const confirmations = (Array.isArray(r.confirmations) ? r.confirmations : []).flatMap((c: Record<string, unknown>): ShareSourceConfirmation[] => {
+    const by = c?.confirmedBy as Record<string, unknown> | undefined, lv = level(c?.level);
+    return c && typeof c.item === "string" && lv && typeof c.confirmedAt === "number" && (by?.kind === "account" || by?.kind === "operator")
+      ? [{ item: c.item, level: lv, by: by.kind, ...(typeof by.id === "string" ? { byId: by.id } : {}), at: c.confirmedAt }] : [];
+  });
+  return { accountId: r.accountId as string | null, plugins, mcp, confirmations };
+}
 export type SharingStatus = "active" | "inactive_source_disabled" | "inactive_no_plugins" | "withdrawn" | "none";
 export const SHARING_STATUS_LABELS: Record<SharingStatus, string> = { active: "生效", inactive_source_disabled: "来源账号已停用", inactive_no_plugins: "未选择插件", withdrawn: "已被来源账号撤回", none: "未共享" };
 export interface Installation {
@@ -24,7 +58,7 @@ export interface Installation {
   state: "active" | "paused" | "unbound_retained"; enabled: boolean; revision: number;
   agentRevisionPolicy: "follow_latest" | "pinned"; pinnedAgentRevision: number | null;
   repositoryBindings?: RepositoryBinding[]; codingWorkspaceId: string | null; dreamTimeOverride: string | null;
-  replyMode: "mention_only" | "adaptive"; taskMode: "conversation" | "private_task"; webAccess: "inherit" | "on" | "off"; sharedMcp?: SharedMcpEntry[];
+  replyMode: "mention_only" | "adaptive"; taskMode: "conversation" | "private_task"; webAccess: "inherit" | "on" | "off"; sharedMcp?: SharedMcpEntry[]; shareSource?: unknown;
   groupShareMode?: GroupShareMode; shareSourceAccountId?: string | null; shareSourceDisplayName?: string | null; sharedPluginIds?: string[]; sharingStatus?: SharingStatus;
 }
 export interface Agent { agentId: string; kind: string; enabled: boolean; displayName: string; revision: number; knowloomKbs: string[] }

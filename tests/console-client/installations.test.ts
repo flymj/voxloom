@@ -426,16 +426,17 @@ test("service-contract fixture requires explicit unavailable grant removal and p
   } finally { h?.dispose(); workspaces.close(); registry.close(); rmSync(root, { recursive: true, force: true }); }
 });
 
-// Group sharing section: modes, source account, MCP read/write tools, account plugins.
+// 共享来源 section (R6-1): one source, plugins, MCP tools with a judged level, a chosen level and a per-tool status.
 const tools = [{ name: "get_quote", tier: "read", share: "read", description: "Quote" }, { name: "submit_order", tier: "write", share: "write", description: "Order" }, { name: "list_items", tier: "read", share: "read", description: "" }, { name: "drop_all", tier: "write", share: "denied", description: "" }];
 const candidates = [{ accountId: "acc1", displayName: "Alice", plugins: [{ id: "calendar", label: "Calendar" }, { id: "mail", label: "Mail" }], mcpServers: [{ serverId: "alice-crm", label: "Alice CRM" }] }];
-async function sharedSetup(opts: { kind?: string; shared?: any[]; mode?: string; extra?: Record<string, unknown>; readOnly?: boolean; cands?: any[]; audit?: any[]; put?: (path: string, options: any) => Promise<unknown> } = {}) {
-  const item = { ...installation, sharedMcp: opts.shared ?? [], groupShareMode: opts.mode ?? "mcp", ...opts.extra };
+const sourceOf = (over: Record<string, unknown> = {}) => ({ accountId: null, plugins: [], mcp: [], confirmations: [], ...over });
+const quotesShare = (toolRows: Array<Record<string, unknown>>, confirmations: unknown[] = []) => sourceOf({ mcp: [{ serverId: "quotes", tools: toolRows }], confirmations });
+async function sharedSetup(opts: { kind?: string; shareSource?: unknown; shared?: any[]; extra?: Record<string, unknown>; readOnly?: boolean; cands?: any[]; put?: (path: string, options: any) => Promise<unknown> } = {}) {
+  const item = { ...installation, sharedMcp: opts.shared ?? [], shareSource: opts.shareSource ?? null, groupShareMode: opts.shareSource ? "mcp" : "none", ...opts.extra };
   const convo = { provider: "dingtalk", connectionId: "c1", conversationId: "g1", displayName: "Existing", ...(opts.kind ? { conversationKind: opts.kind } : {}) };
   return featureHarness(modulePath, "createInstallationsPage", async (path, options) => {
     if (options?.method === "PUT" && opts.put) return opts.put(path, options);
-    if (options?.method === "PUT" && path.endsWith("/group-sharing")) return { ...item, revision: item.revision + 1, groupShareMode: options.body.mode, shareSourceAccountId: options.body.sourceAccountId ?? null, sharedPluginIds: options.body.pluginIds ?? [] };
-    if (options?.method === "PUT") return { ...item, revision: item.revision + 1, sharedMcp: options.body.servers.map((s: any) => ({ ...s, status: "active" })) };
+    if (options?.method === "PUT" && path.endsWith("/share-source")) return { ...item, revision: item.revision + 1, shareSource: options.body.shareSource };
     if (options?.method) return installationResponse(path, options);
     if (path === "/installations") return [item];
     if (path === "/conversations/discovered") return [convo];
@@ -444,159 +445,148 @@ async function sharedSetup(opts: { kind?: string; shared?: any[]; mode?: string;
     if (path.startsWith("/mcp/servers/quotes/tools")) return { server: { serverId: "quotes", readOnly: opts.readOnly ?? true }, tools };
     if (path.startsWith("/mcp/servers/alice-crm/tools")) return { server: { serverId: "alice-crm", readOnly: false }, tools };
     if (path.endsWith("/group-sharing/candidates")) return { candidates: opts.cands ?? candidates };
-    if (path.endsWith("/shared-mcp/audit")) return { writes: opts.audit ?? [] };
     if (path === "/knowledge/visible") return null;
     return [];
   });
 }
-async function openEditor(h: Awaited<ReturnType<typeof sharedSetup>>) { await h.page.refresh(); await pick(h); await openFold(h, "群共享"); }
-const put = (h: Awaited<ReturnType<typeof sharedSetup>>) => h.calls.filter(c => c.options?.method === "PUT");
-async function addQuotes(h: Awaited<ReturnType<typeof sharedSetup>>, ...names: string[]) {
+type SH = Awaited<ReturnType<typeof sharedSetup>>;
+async function openEditor(h: SH) { await h.page.refresh(); await pick(h); await openFold(h, "群共享"); }
+const put = (h: SH) => h.calls.filter(c => c.options?.method === "PUT");
+async function addQuotes(h: SH, ...names: string[]) {
   h.button("添加服务").click(); await flush();
-  h.input("shared-mcp-server", "quotes", "change"); h.button("读取工具").click(); await flush();
-  for (const n of names) { const box = h.byId("shared-mcp-tool-" + n); box.checked = true; box.dispatch("change"); }
+  h.input("share-source-server", "quotes", "change"); h.button("读取工具").click(); await flush();
+  for (const n of names) { const box = h.byId("share-source-tool-" + n); box.checked = true; box.dispatch("change"); }
 }
-function tick(h: Awaited<ReturnType<typeof sharedSetup>>, id: string, on = true) { const box = h.byId(id); box.checked = on; box.dispatch("change"); return box; }
-test("shared MCP section shows for group and unknown kind, hides for direct", async () => {
+function tick(h: SH, id: string, on = true) { const box = h.byId(id); box.checked = on; box.dispatch("change"); return box; }
+test("the 共享来源 section shows for group and unknown kind, hides for direct", async () => {
   for (const [kind, shown] of [["group", true], [undefined, true], ["direct", false]] as const) {
     const h = await sharedSetup(kind ? { kind } : {}); await openEditor(h);
-    expect(h.page.node.textContent.includes("群共享")).toBe(shown); h.dispose();
+    expect(h.page.node.textContent.includes("共享来源")).toBe(shown); expect(h.page.node.textContent).not.toContain("选定 MCP 能力"); h.dispose();
   }
 });
-test("shared MCP hides denied tools, tags read and write, excludes knowloom, and expansion needs the acknowledgement", async () => {
-  const h = await sharedSetup({ kind: "group" }); await openEditor(h);
-  await addQuotes(h, "get_quote");
-  expect(h.document.getElementById("shared-mcp-tool-drop_all")).toBeNull();
-  const tags = (id: string) => h.byId(id).parentNode!.querySelectorAll(".tag").map((n: TestNode) => n.textContent);
-  expect(tags("shared-mcp-tool-get_quote")).toEqual(["读"]); expect(tags("shared-mcp-tool-submit_order")).toEqual(["写"]);
-  expect(h.byId("shared-mcp-server").options.map((o: TestNode) => o.value)).toEqual(["", "quotes"]);
-  expect(h.page.node.textContent).toContain("本群任何成员");
-  expect(h.button("保存群共享工具").disabled).toBe(true);
-  const ack = h.byId("shared-mcp-ack"); ack.checked = true; ack.dispatch("change");
-  expect(h.button("保存群共享工具").disabled).toBe(false);
-  h.button("保存群共享工具").click(); await flush();
-  expect(put(h)).toHaveLength(1); expect(put(h)[0]!.path).toBe("/installations/i1/shared-mcp");
-  expect(put(h)[0]!.options.body).toEqual({ servers: [{ serverId: "quotes", tools: [{ name: "get_quote", access: "read" }] }], expectedRevision: 7, acknowledged: ["group_share"] });
+test("nothing shared: enabling shows the source picker, the host scope is the default, and tools get a judged level and a share level", async () => {
+  const h = await sharedSetup({ kind: "group", readOnly: false }); await openEditor(h);
+  expect(h.page.node.textContent).toContain("当前状态：未共享"); expect(h.document.getElementById("share-source-account")).toBeNull();
+  tick(h, "share-source-enabled");
+  expect(h.byId("share-source-account").options.map((o: TestNode) => o.textContent)).toEqual(["仅主机范围", "Alice"]);
+  await addQuotes(h, "get_quote", "submit_order");
+  expect(h.document.getElementById("share-source-tool-drop_all")).toBeNull();
+  expect(h.byId("share-source-server").options.map((o: TestNode) => o.value)).toEqual(["", "quotes"]);
+  // the table: 工具 / 判定级别 / 共享级别 / 状态; a read tool can only be shared read, a write tool as write or high
+  const heads = h.page.node.querySelectorAll("th").map((n: TestNode) => n.textContent); for (const t of ["工具", "判定级别", "共享级别", "状态"]) expect(heads).toContain(t);
+  expect(h.byId("share-level-quotes-get_quote").options.map((o: TestNode) => o.value)).toEqual(["read"]);
+  expect(h.byId("share-level-quotes-submit_order").options.map((o: TestNode) => o.value)).toEqual(["write", "high"]);
+  expect(h.button("保存共享来源").disabled).toBe(true); tick(h, "share-source-ack"); expect(h.button("保存共享来源").disabled).toBe(false);
+  h.button("保存共享来源").click(); await flush();
+  expect(put(h)).toHaveLength(1); expect(put(h)[0]!.path).toBe("/installations/i1/share-source");
+  expect(put(h)[0]!.options.body).toEqual({
+    shareSource: { accountId: null, plugins: [], mcp: [{ serverId: "quotes", tools: [{ name: "get_quote", requestedLevel: "read" }, { name: "submit_order", requestedLevel: "write" }] }] },
+    expectedRevision: 7, acknowledged: ["account_share", "group_share", "group_share_write"],
+  });
   h.dispose();
 });
-test("shared MCP status labels render and shrinking saves without acknowledgement", async () => {
-  const shared = [{ serverId: "quotes", tools: ["get_quote", "list_items"], status: "needs_reconfirm" }, { serverId: "gone", tools: ["x"], status: "unavailable" }];
-  const h = await sharedSetup({ kind: "group", shared }); await openEditor(h);
-  const text = h.page.node.textContent; expect(text).toContain("需重新确认"); expect(text).toContain("不可用");
-  expect(h.button("保存群共享工具").disabled).toBe(true);
-  h.button("移除服务").click(); await flush();
-  expect(h.document.getElementById("shared-mcp-ack")).toBeNull(); expect(h.button("保存群共享工具").disabled).toBe(false);
-  h.button("保存群共享工具").click(); await flush();
-  expect(put(h)[0]!.options.body).toEqual({ servers: [{ serverId: "gone", tools: [{ name: "x", access: "read" }] }], expectedRevision: 7 }); h.dispose();
+test("raising a tool to write or high shows the section 9.1 wording and needs the acknowledgement; high sends its key", async () => {
+  const base = quotesShare([{ name: "submit_order", level: "write", requestedLevel: "write", confirmedLevel: "write" }]);
+  const h = await sharedSetup({ kind: "group", shareSource: base, readOnly: false, shared: [{ serverId: "quotes", tools: [{ name: "submit_order", access: "write" }], status: "active" }] }); await openEditor(h);
+  expect(h.button("保存共享来源").disabled).toBe(true);
+  h.input("share-level-quotes-submit_order", "high", "change");
+  expect(h.page.node.textContent).toContain("群里任何成员都能以该帐号身份执行这些写操作，不会再逐次询问");
+  expect(h.button("保存共享来源").disabled).toBe(true); tick(h, "share-source-ack"); expect(h.button("保存共享来源").disabled).toBe(false);
+  h.button("保存共享来源").click(); await flush();
+  expect(put(h)[0]!.options.body.acknowledged).toEqual(["account_share", "group_share", "group_share_write", "group_share_high"]);
+  expect(put(h)[0]!.options.body.shareSource.mcp[0].tools).toEqual([{ name: "submit_order", requestedLevel: "high" }]); h.dispose();
 });
-test("shared MCP 409 confirmation_required shows the server preview and requires the checkbox", async () => {
+test("per-tool status: 只读, 待来源确认 and 已确认 with who and when; shrinking needs no acknowledgement", async () => {
+  const at = 1_700_000_000_000;
+  const shareSource = quotesShare([
+    { name: "get_quote", level: "read", requestedLevel: "read", confirmedLevel: "read" },
+    { name: "submit_order", level: "write", requestedLevel: "write", confirmedLevel: "read" },
+    { name: "refund", level: "write", requestedLevel: "write", confirmedLevel: "write" },
+  ], [{ item: "mcp:quotes/refund", level: "write", confirmedBy: { kind: "account", id: "acc1" }, confirmedAt: at, fingerprint: "f" }]);
+  const h = await sharedSetup({ kind: "group", shareSource: { ...shareSource, accountId: "acc1" }, shared: [{ serverId: "quotes", tools: [], status: "needs_reconfirm" }], extra: { shareSourceAccountId: "acc1", shareSourceDisplayName: "Alice", sharingStatus: "active" } });
+  await openEditor(h);
+  const cell = (tool: string) => h.page.node.querySelectorAll("tr").find((r: TestNode) => r.dataset.tool === "quotes/" + tool)!.textContent;
+  expect(cell("get_quote")).toContain("只读"); expect(cell("submit_order")).toContain("待来源确认"); expect(cell("refund")).toContain("已确认"); expect(cell("refund")).toContain("来源帐号本人");
+  expect(h.page.node.textContent).toContain("需重新确认"); expect(h.page.node.textContent).toContain("来源：Alice");
+  expect(h.button("保存共享来源").disabled).toBe(true);
+  (h.page.node.querySelectorAll("button") as TestNode[]).filter(b => b.textContent === "移除").pop()!.click(); await flush();
+  expect(h.document.getElementById("share-source-ack")).toBeNull(); expect(h.button("保存共享来源").disabled).toBe(false);
+  h.button("保存共享来源").click(); await flush();
+  expect(put(h)[0]!.options.body).toEqual({ shareSource: { accountId: "acc1", plugins: [], mcp: [{ serverId: "quotes", tools: [{ name: "get_quote", requestedLevel: "read" }, { name: "refund", requestedLevel: "write" }] }] }, expectedRevision: 7 });
+  h.dispose();
+});
+test("a server 409 confirmation_required shows its preview and requires the checkbox again", async () => {
   const { ApiError } = await import("../../src/admin/console/client/core/errors.ts");
-  const h = await sharedSetup({ kind: "group", put: async () => { throw new ApiError(409, "confirmation_required", "x", undefined, undefined, { preview: "SERVER-PREVIEW-TEXT", changes: [] }); } });
-  await openEditor(h); await addQuotes(h, "get_quote");
-  const ack = h.byId("shared-mcp-ack"); ack.checked = true; ack.dispatch("change");
-  h.button("保存群共享工具").click(); await flush();
-  expect(h.page.node.textContent).toContain("SERVER-PREVIEW-TEXT"); expect(h.byId("shared-mcp-ack").checked).toBe(false);
-  expect(h.button("保存群共享工具").disabled).toBe(true); h.dispose();
+  const h = await sharedSetup({ kind: "group", put: async () => { throw new ApiError(409, "confirmation_required", "x", undefined, undefined, { preview: "SERVER-PREVIEW-TEXT", changes: ["group_share_write"] }); } });
+  await openEditor(h); tick(h, "share-source-enabled"); await addQuotes(h, "get_quote");
+  tick(h, "share-source-ack");
+  h.button("保存共享来源").click(); await flush();
+  expect(h.page.node.textContent).toContain("SERVER-PREVIEW-TEXT"); expect(h.byId("share-source-ack").checked).toBe(false);
+  expect(h.button("保存共享来源").disabled).toBe(true); h.dispose();
 });
-test("shared MCP revision conflict and shared_mcp_* errors show Chinese messages", async () => {
+test("revision conflict shows a Chinese message; shared_mcp_* errors have Chinese texts", async () => {
   const { responseError } = await import("../../src/admin/console/client/core/errors.ts");
   expect(responseError(400, { code: "shared_mcp_tool_not_read_only", message: "en" }).message).toContain("只读");
-  expect(responseError(400, { code: "shared_mcp_direct_conversation" }).message).toContain("单聊");
   expect(responseError(409, { code: "confirmation_required", details: { preview: "P", changes: ["a"] } }).extra).toEqual({ preview: "P", changes: ["a"] });
   const { ApiError } = await import("../../src/admin/console/client/core/errors.ts");
   const h = await sharedSetup({ kind: "group", put: async () => { throw new ApiError(409, "revision_conflict", "x"); } });
-  await openEditor(h); await addQuotes(h, "get_quote");
-  const ack = h.byId("shared-mcp-ack"); ack.checked = true; ack.dispatch("change");
-  h.button("保存群共享工具").click(); await flush();
+  await openEditor(h); tick(h, "share-source-enabled"); await addQuotes(h, "get_quote"); tick(h, "share-source-ack");
+  h.button("保存共享来源").click(); await flush();
   expect(h.page.node.textContent).toContain("内容已变化"); h.dispose();
 });
-
-test("mode radios switch sections; saving none/mcp posts the group-sharing PUT", async () => {
-  const h = await sharedSetup({ kind: "group", mode: "none" }); await openEditor(h);
-  expect(h.page.node.textContent).toContain("当前状态：未共享");
-  expect(["none", "mcp", "account"].map(m => h.document.getElementById("group-share-mode-" + m))).not.toContain(null);
-  expect(h.document.getElementById("shared-mcp-server")).toBeNull();
-  expect(h.document.getElementById("group-share-source")).toBeNull();
-  tick(h, "group-share-mode-mcp");
-  expect(h.byId("group-share-source").options.map((o: TestNode) => o.textContent)).toEqual(["平台", "Alice"]);
-  h.input("group-share-source", "acc1", "change"); h.button("保存共享方式").click(); await flush();
-  expect(put(h)[0]!.path).toBe("/installations/i1/group-sharing");
-  expect(put(h)[0]!.options.body).toEqual({ mode: "mcp", sourceAccountId: "acc1", expectedRevision: 7 });
-  h.dispose();
-});
-test("MCP tools of an account source come from its candidates and are fetched with ?source=", async () => {
-  const h = await sharedSetup({ kind: "group", mode: "mcp", extra: { shareSourceAccountId: "acc1", shareSourceDisplayName: "Alice", sharingStatus: "active" } }); await openEditor(h);
+test("an account source's tools come from its candidates and are fetched with ?source=", async () => {
+  const h = await sharedSetup({ kind: "group", shareSource: sourceOf({ accountId: "acc1" }), extra: { shareSourceAccountId: "acc1", shareSourceDisplayName: "Alice", sharingStatus: "active" } }); await openEditor(h);
   expect(h.page.node.textContent).toContain("当前状态：生效"); expect(h.page.node.textContent).toContain("Alice");
   h.button("添加服务").click(); await flush();
   expect(h.calls.some(c => c.path === "/mcp/servers")).toBe(false);
-  expect(h.byId("shared-mcp-server").options.map((o: TestNode) => o.value)).toEqual(["", "alice-crm"]);
-  h.input("shared-mcp-server", "alice-crm", "change"); h.button("读取工具").click(); await flush();
+  expect(h.byId("share-source-server").options.map((o: TestNode) => o.value)).toEqual(["", "alice-crm"]);
+  h.input("share-source-server", "alice-crm", "change"); h.button("读取工具").click(); await flush();
   expect(h.calls.some(c => c.path === "/mcp/servers/alice-crm/tools?source=acc1")).toBe(true);
   h.dispose();
 });
-test("write tools need the second acknowledgement and send both keys; read-only tools only the first", async () => {
-  const h = await sharedSetup({ kind: "group", mode: "mcp", readOnly: false }); await openEditor(h);
-  await addQuotes(h, "submit_order");
-  expect(h.page.node.textContent).toContain("写工具"); expect(h.button("保存群共享工具").disabled).toBe(true);
-  tick(h, "shared-mcp-ack"); expect(h.button("保存群共享工具").disabled).toBe(true);
-  tick(h, "shared-mcp-ack-write"); expect(h.button("保存群共享工具").disabled).toBe(false);
-  expect(h.byId("shared-mcp-ack-write").parentNode!.textContent).toContain("我已了解写操作风险：群内任何成员都可发起，每次需发起人在群里确认");
-  h.button("保存群共享工具").click(); await flush();
-  expect(put(h)[0]!.options.body).toEqual({ servers: [{ serverId: "quotes", tools: [{ name: "submit_order", access: "write" }] }], expectedRevision: 7, acknowledged: ["group_share", "group_share_write"] });
-  h.dispose();
-});
-test("a read-only server disables its write tools with a hint", async () => {
-  const h = await sharedSetup({ kind: "group", mode: "mcp", readOnly: true }); await openEditor(h);
+test("a read-only server locks its write tools with a hint", async () => {
+  const h = await sharedSetup({ kind: "group", readOnly: true }); await openEditor(h); tick(h, "share-source-enabled");
   await addQuotes(h);
-  const box = h.byId("shared-mcp-tool-submit_order"); expect(box.disabled).toBe(true);
-  box.checked = true; box.dispatch("change"); expect(h.document.getElementById("shared-mcp-ack-write")).toBeNull();
+  const box = h.byId("share-source-tool-submit_order"); expect(box.disabled).toBe(true);
+  box.checked = true; box.dispatch("change"); expect(h.document.getElementById("share-level-quotes-submit_order")).toBeNull();
   expect(h.page.node.textContent).toContain("该服务为只读，需先在「MCP 服务」中开启写入");
-  expect(h.byId("shared-mcp-tool-get_quote").disabled).toBe(false); h.dispose();
+  expect(h.byId("share-source-tool-get_quote").disabled).toBe(false); h.dispose();
 });
-test("a group_share_write 409 asks for the write acknowledgement even without a client-side write change", async () => {
-  const { ApiError } = await import("../../src/admin/console/client/core/errors.ts");
-  let calls = 0;
-  const h = await sharedSetup({ kind: "group", mode: "mcp", put: async () => { calls++; throw new ApiError(409, "confirmation_required", "x", undefined, undefined, { preview: "WRITE-PREVIEW", changes: ["group_share_write"] }); } });
-  await openEditor(h); await addQuotes(h, "get_quote"); tick(h, "shared-mcp-ack");
-  h.button("保存群共享工具").click(); await flush();
-  expect(calls).toBe(1); expect(h.page.node.textContent).toContain("WRITE-PREVIEW");
-  expect(h.byId("shared-mcp-ack").checked).toBe(false); expect(h.byId("shared-mcp-ack-write").checked).toBe(false);
-  tick(h, "shared-mcp-ack"); tick(h, "shared-mcp-ack-write"); expect(h.button("保存群共享工具").disabled).toBe(false); h.dispose();
-});
-test("account mode multi-selects the source's plugins and handles the account_share 409 with preview and acknowledgement", async () => {
+test("plugins: multi-select the source's plugins; the account_share 409 shows its preview; plugins and MCP tools cannot be saved together", async () => {
   const { ApiError } = await import("../../src/admin/console/client/core/errors.ts");
   let first = true;
-  const h = await sharedSetup({ kind: "group", mode: "none", put: async (_p, options) => {
+  const h = await sharedSetup({ kind: "group", put: async (_p, options) => {
     if (first) { first = false; throw new ApiError(409, "confirmation_required", "x", undefined, undefined, { preview: "ACCOUNT-PREVIEW", changes: ["account_share"] }); }
-    return { ...installation, revision: 8, groupShareMode: "account", shareSourceAccountId: "acc1", sharedPluginIds: options.body.pluginIds, sharedMcp: [] };
+    return { ...installation, revision: 8, shareSource: options.body.shareSource };
   } });
-  await openEditor(h); tick(h, "group-share-mode-account");
-  expect(h.byId("group-share-source").options.map((o: TestNode) => o.textContent)).toEqual(["请选择来源账号", "Alice"]);
-  expect(h.document.getElementById("group-share-plugin-calendar")).toBeNull();
-  h.input("group-share-source", "acc1", "change");
-  expect(h.button("保存共享方式").disabled).toBe(true);
-  tick(h, "group-share-plugin-calendar"); tick(h, "group-share-plugin-mail");
-  h.button("保存共享方式").click(); await flush();
-  expect(h.page.node.textContent).toContain("ACCOUNT-PREVIEW"); expect(h.button("保存共享方式").disabled).toBe(true);
-  tick(h, "group-share-ack"); h.button("保存共享方式").click(); await flush();
+  await openEditor(h); tick(h, "share-source-enabled");
+  expect(h.document.getElementById("share-source-plugin-calendar")).toBeNull();
+  h.input("share-source-account", "acc1", "change");
+  tick(h, "share-source-plugin-calendar"); tick(h, "share-source-plugin-mail");
+  tick(h, "share-source-ack");
+  h.button("保存共享来源").click(); await flush();
+  expect(h.page.node.textContent).toContain("ACCOUNT-PREVIEW"); expect(h.button("保存共享来源").disabled).toBe(true);
+  tick(h, "share-source-ack"); h.button("保存共享来源").click(); await flush();
   expect(put(h)).toHaveLength(2);
-  expect(put(h)[0]!.options.body).toEqual({ mode: "account", sourceAccountId: "acc1", pluginIds: ["calendar", "mail"], expectedRevision: 7 });
-  expect(put(h)[1]!.options.body).toEqual({ mode: "account", sourceAccountId: "acc1", pluginIds: ["calendar", "mail"], expectedRevision: 7, acknowledged: ["account_share"] });
+  expect(put(h)[1]!.options.body.shareSource).toEqual({ accountId: "acc1", plugins: [{ pluginId: "calendar", requestedLevel: "read" }, { pluginId: "mail", requestedLevel: "read" }], mcp: [] });
   h.dispose();
+  const g = await sharedSetup({ kind: "group", readOnly: false }); await openEditor(g); tick(g, "share-source-enabled");
+  g.input("share-source-account", "acc1", "change"); tick(g, "share-source-plugin-mail");
+  g.button("添加服务").click(); await flush(); g.input("share-source-server", "alice-crm", "change"); g.button("读取工具").click(); await flush();
+  tick(g, "share-source-tool-get_quote"); tick(g, "share-source-ack");
+  expect(g.page.node.textContent).toContain("暂不支持同时共享插件和 MCP 工具"); expect(g.button("保存共享来源").disabled).toBe(true); g.dispose();
 });
 test("sharing status labels, including the withdrawn state", async () => {
   for (const [status, label] of [["active", "生效"], ["inactive_source_disabled", "来源账号已停用"], ["inactive_no_plugins", "未选择插件"], ["withdrawn", "已被来源账号撤回"], ["none", "未共享"]] as const) {
-    const mode = status === "withdrawn" || status === "none" ? "none" : "account";
-    const h = await sharedSetup({ kind: "group", mode, extra: { sharingStatus: status, shareSourceAccountId: mode === "none" ? null : "acc1", shareSourceDisplayName: "Alice", sharedPluginIds: [] } });
+    const withdrawn = status === "withdrawn" || status === "none";
+    const h = await sharedSetup({ kind: "group", shareSource: withdrawn ? null : sourceOf({ accountId: "acc1" }), extra: { sharingStatus: status, shareSourceDisplayName: "Alice" } });
     await openEditor(h); expect(h.page.node.textContent).toContain("当前状态：" + label); h.dispose();
   }
 });
-test("existing write entries list the recent write audit", async () => {
-  const shared = [{ serverId: "quotes", tools: [{ name: "submit_order", access: "write" }], status: "active" }];
-  const h = await sharedSetup({ kind: "group", shared, audit: [{ createdAt: 1_700_000_000_000, senderId: "u-77", serverId: "quotes", tool: "submit_order", outcome: "rejected" }] });
-  await openEditor(h);
-  expect(h.page.node.textContent).toContain("最近写调用记录"); expect(h.page.node.textContent).toContain("u-77"); expect(h.page.node.textContent).toContain("quotes/submit_order"); expect(h.page.node.textContent).toContain("被拒绝");
-  h.dispose();
+test("停止共享 withdraws the whole configuration without an acknowledgement", async () => {
+  const h = await sharedSetup({ kind: "group", shareSource: quotesShare([{ name: "get_quote", level: "read", requestedLevel: "read", confirmedLevel: "read" }]) }); await openEditor(h);
+  h.button("停止共享").click(); await flush();
+  expect(put(h)).toHaveLength(1); expect(put(h)[0]!.options.body).toEqual({ shareSource: null, expectedRevision: 7 }); h.dispose();
 });
 test("new group-sharing error codes have Chinese messages", async () => {
   const { responseError } = await import("../../src/admin/console/client/core/errors.ts");

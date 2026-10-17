@@ -1,5 +1,5 @@
 import type { FeatureContext, FeaturePage } from "../types.ts";
-import { el } from "../../ui/dom.ts";
+import { button, el } from "../../ui/dom.ts";
 import { dataTable, describeError, emptyState, errorBar, levelBadge, masterDetail, pageShell, relativeTime, toast, type PermissionLevel } from "../../ui/index.ts";
 
 const PATH = "/api/auth/v1/capability-shares";
@@ -19,11 +19,13 @@ export function parseSkillShares(value: unknown): SkillShare[] {
     return [{ grantId: raw.grantId, revision: raw.revision, status: raw.status, audience: audience || "（未知群）", names: all ? "all" : names, level: max === "read" || max === "high" ? max : "write" }];
   });
 }
-interface Tool { name: string; access: "read" | "write" | "high" }
+interface Tool { name: string; access: "read" | "write" | "high"; requestedLevel?: "read" | "write" | "high" }
+export interface PendingItem { item: string; level: "write" | "high" }
+export interface Confirmed { item: string; level: "read" | "write" | "high"; by: string; at: number }
 interface Use { createdAt: number; senderId?: string; serverId: string; tool: string; outcome: string }
 export interface CapabilityShare {
   installationId: string; conversationName: string; agentName: string; mode: "mcp" | "account"; pluginIds: string[];
-  sharedMcp: Array<{ serverId: string; tools: Tool[] }>; lastChange: { by: string; at: number } | null; recentUse: Use[];
+  sharedMcp: Array<{ serverId: string; tools: Tool[] }>; pending: PendingItem[]; confirmations: Confirmed[]; lastChange: { by: string; at: number } | null; recentUse: Use[];
 }
 const text = (v: unknown) => typeof v === "string" ? v : "";
 /** Tolerant read: malformed rows are dropped rather than shown. */
@@ -38,7 +40,12 @@ export function parseCapabilityShares(value: unknown): CapabilityShare[] {
       installationId: r.installationId, conversationName: text(r.conversationName) || r.installationId, agentName: text(r.agentName), mode: r.mode,
       pluginIds: Array.isArray(r.pluginIds) ? r.pluginIds.filter((p): p is string => typeof p === "string") : [],
       sharedMcp: (Array.isArray(r.sharedMcp) ? r.sharedMcp : []).flatMap((s: Record<string, unknown>) => s && typeof s.serverId === "string" && Array.isArray(s.tools)
-        ? [{ serverId: s.serverId, tools: s.tools.flatMap((t: Record<string, unknown>): Tool[] => t && typeof t.name === "string" ? [{ name: t.name, access: t.access === "write" || t.access === "high" ? t.access : "read" }] : []) }] : []),
+        ? [{ serverId: s.serverId, tools: s.tools.flatMap((t: Record<string, unknown>): Tool[] => t && typeof t.name === "string" ? [{ name: t.name, access: t.access === "write" || t.access === "high" ? t.access : "read", ...(t.requestedLevel === "write" || t.requestedLevel === "high" ? { requestedLevel: t.requestedLevel } : {}) }] : []) }] : []),
+      pending: (Array.isArray(r.pending) ? r.pending : []).flatMap((p: Record<string, unknown>): PendingItem[] => p && typeof p.item === "string" && (p.level === "write" || p.level === "high") ? [{ item: p.item, level: p.level }] : []),
+      confirmations: (Array.isArray(r.confirmations) ? r.confirmations : []).flatMap((c: Record<string, unknown>): Confirmed[] => {
+        const by = c?.confirmedBy as Record<string, unknown> | undefined;
+        return c && typeof c.item === "string" && (c.level === "write" || c.level === "high") && typeof c.confirmedAt === "number" ? [{ item: c.item, level: c.level, by: by?.kind === "account" ? "你本人" : "管理员", at: c.confirmedAt }] : [];
+      }),
       lastChange: change && typeof change === "object" && typeof change.at === "number" ? { by: text(change.by), at: change.at } : null,
       recentUse: (Array.isArray(r.recentUse) ? r.recentUse : []).flatMap((u: Record<string, unknown>): Use[] => u && typeof u.createdAt === "number" ? [{ createdAt: u.createdAt, ...(typeof u.senderId === "string" ? { senderId: u.senderId } : {}), serverId: text(u.serverId), tool: text(u.tool), outcome: text(u.outcome) }] : []),
     }];
@@ -46,6 +53,10 @@ export function parseCapabilityShares(value: unknown): CapabilityShare[] {
 }
 const OUTCOMES: Record<string, string> = { requested: "待确认", approved: "已确认", rejected: "被拒绝", expired: "已过期", ok: "成功", upstream_error: "上游失败", hourly_limit: "超每小时限额", budget_exceeded: "超额度" };
 const BY: Record<string, string> = { operator: "管理员", source_withdrawn: "来源账号撤回" };
+const CONFIRM_WORDING = "同意后群里任何成员都能以你的身份执行这些写操作，不会再逐次询问你。";
+const levelText = (level: string) => level === "high" ? "高危" : level === "write" ? "写" : "只读";
+/** `mcp:server/tool` -> `server/tool`; `plugin:id` -> `插件 id`. */
+export const itemLabel = (item: string) => item.startsWith("mcp:") ? item.slice(4) : item.startsWith("plugin:") ? `插件 ${item.slice(7)}` : item;
 export const outcomeLabel = (o: string) => OUTCOMES[o] ?? o;
 export const changerLabel = (by: string) => BY[by] ?? (by === "" ? "未知" : by);
 export const timeLabel = (at: number) => new Date(at).toLocaleString("zh-CN", { hour12: false });
@@ -97,7 +108,12 @@ export function createCapabilitySharesPage(ctx: FeatureContext): FeaturePage {
     }
     if (row.type === "插件") { box.append(el("span", "", row.share.pluginIds.join("、") || "（未选择）")); return box; }
     if (row.type === "MCP") {
-      for (const server of row.share.sharedMcp) for (const t of server.tools) { const chip = el("span", "vs-chip"); chip.append(levelBadge(t.access), " ", `${server.serverId}/${t.name}`); box.append(chip); }
+      for (const server of row.share.sharedMcp) for (const t of server.tools) {
+        const chip = el("span", "vs-chip"), waiting = row.share.pending.some(p => p.item === `mcp:${server.serverId}/${t.name}`);
+        chip.append(levelBadge(t.access), " ", `${server.serverId}/${t.name}`);
+        if (waiting) chip.append(" ", el("span", "vr-muted", "待你确认"));
+        box.append(chip);
+      }
       if (!box.children.length) box.append(el("span", "vr-muted", "选定 MCP 能力"));
       return box;
     }
@@ -113,6 +129,13 @@ export function createCapabilitySharesPage(ctx: FeatureContext): FeaturePage {
     if (row.type === "Skill") { fact("状态", row.skill.status === "active" ? "生效" : "已暂停"); fact("最近变更", "—"); root.append(facts); root.append(el("p", "hint", "Skill 被使用时的记录暂未提供。")); detailHost.replaceChildren(root); return; }
     const change = row.share.lastChange;
     fact("最近变更", change ? `${changerLabel(change.by)} · ${timeLabel(change.at)}` : "—"); root.append(facts);
+      if (row.share.pending.length) root.append(pendingBlock(row.share));
+    const done = row.share.confirmations;
+    if (done.length) {
+      const confirmed = el("div", "vc-section"); confirmed.append(el("h3", "", "已确认的写操作"));
+      for (const c of done) confirmed.append(el("p", "hint", `${itemLabel(c.item)} · ${levelText(c.level)} · ${c.by} · ${timeLabel(c.at)}`));
+      root.append(confirmed);
+    }
     const section = el("div", "vc-section"); section.append(el("h3", "", "最近使用"));
     if (!row.share.recentUse.length) section.append(el("p", "hint", "暂无使用记录"));
     const list = el("div", "vc-list");
@@ -123,11 +146,39 @@ export function createCapabilitySharesPage(ctx: FeatureContext): FeaturePage {
     }
     section.append(list); root.append(section); detailHost.replaceChildren(root);
   }
+  /** 待确认: an operator asked to run these under this account's identity. Each item gets 同意 / 拒绝. */
+  function pendingBlock(share: CapabilityShare): HTMLElement {
+    const box = el("div", "vc-section vs-pending"); box.dataset.section = "pending";
+    box.append(el("h3", "", "待确认"), el("p", "hint", CONFIRM_WORDING));
+    for (const p of share.pending) {
+      const line = el("div", "vc-item"), main = el("div", "vc-item-main");
+      main.append(el("span", "", `${itemLabel(p.item)} · ${levelText(p.level)}`));
+      line.append(main, button("同意", () => { void decide(share, p, "confirm"); }, "button small primary"), button("拒绝", () => { void decide(share, p, "decline"); }, "button small"));
+      line.querySelectorAll("button").forEach(b => { b.disabled = busy; });
+      box.append(line);
+    }
+    return box;
+  }
+  async function decide(share: CapabilityShare, p: PendingItem, kind: "confirm" | "decline") {
+    if (busy || !current()) return;
+    const answer = kind === "confirm"
+      ? await ctx.dialogs.ask(`同意以你的身份执行${levelText(p.level)}操作`, `${itemLabel(p.item)}（${levelText(p.level)}）。${CONFIRM_WORDING}`, [["no", "取消"], ["yes", "同意"]] as const, "no")
+      : await ctx.dialogs.ask("拒绝这项共享", `${itemLabel(p.item)} 将保持只读，群里不能以你的身份执行它。`, [["no", "取消"], ["yes", "拒绝"]] as const, "no");
+    if (!current() || answer !== "yes") return;
+    busy = true;
+    try {
+      await ctx.request(`${PATH}/${encodeURIComponent(share.installationId)}/${kind}`, { method: "POST", body: kind === "confirm"
+        ? { items: [{ item: p.item, level: p.level }], acknowledged: [p.level === "high" ? "share_high" : "share_write"] } : { items: [{ item: p.item }] } });
+      if (!current()) return; toast("ok", kind === "confirm" ? "已同意。" : "已拒绝。"); await refresh();
+    } catch (error) { if (current()) { await refresh(); if (current()) toast("error", (kind === "confirm" ? "同意" : "拒绝") + "失败：" + describeError(error).message + "；列表已重新读取。"); } }
+    finally { busy = false; }
+  }
   function paint() {
     const rows = rowsOf(), groups = new Set(rows.map(r => r.group));
     emptyBox.replaceChildren(!loaded ? el("p", "vl-empty-text", "正在读取…") : emptyState({ message: "目前没有群在使用你的能力" }));
     table.setRows(rows); if (selectedId !== null && !rows.some(r => r.id === selectedId)) selectedId = null; table.select(selectedId);
-    shell.setSubtitle(loaded ? `${groups.size} 个群正在使用你的能力` : ""); paintDetail(); shell.tick();
+    const waiting = shares.reduce((n, x) => n + x.pending.length, 0);
+    shell.setSubtitle(loaded ? `${groups.size} 个群正在使用你的能力${waiting ? ` · ${waiting} 项待你确认` : ""}` : ""); paintDetail(); shell.tick();
   }
   async function refreshSkills(e: number) {
     try { const value = await ctx.request(GRANTS); if (!current() || e !== epoch) return; skills = parseSkillShares(value); paint(); }

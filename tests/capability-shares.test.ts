@@ -55,7 +55,7 @@ test("list shows only installations whose source is the caller and whose mode is
   expect(shares.map((s) => s.installationId).sort()).toEqual([a.installationId, b.installationId].sort());
   const byId = new Map(shares.map((s) => [s.installationId, s]));
   expect(byId.get(a.installationId)).toMatchObject({ conversationName: "Group A", agentName: "Helper", mode: "account", pluginIds: ["a1"], sharedMcp: [], recentUse: [], lastChange: { by: "operator" } });
-  expect(byId.get(b.installationId)).toMatchObject({ mode: "mcp", pluginIds: [], sharedMcp: [{ serverId: "crm", tools: [{ name: "lookup", access: "read" }, { name: "submit", access: "write" }] }] });
+  expect(byId.get(b.installationId)).toMatchObject({ mode: "mcp", pluginIds: [], sharedMcp: [{ serverId: "crm", tools: [{ name: "lookup", access: "read" }, { name: "submit", access: "read", requestedLevel: "write", level: "write" }] }], pending: [{ item: "mcp:crm/submit", level: "write", confirmedLevel: "read" }] });
   expect(byId.get(b.installationId).recentUse[0]).toMatchObject({ serverId: "crm", tool: "submit", outcome: "approved" });
   expect(accountMode.groupShareMode).toBe("account");
   const other = await (await f.call("GET", "/api/auth/v1/capability-shares", Y))!.json() as { shares: any[] };
@@ -157,7 +157,7 @@ test("MCP-mode rows say which server and which stored credential (last4 / update
   const byId = new Map(rows.map((row) => [row.installationId, row]));
   for (const id of [a, b]) {
     expect(byId.get(id).sharedMcp).toEqual([{
-      serverId: "quotes", label: "Quotes", tools: [{ name: "lookup", access: "read" }],
+      serverId: "quotes", label: "Quotes", tools: [{ name: "lookup", access: "read", requestedLevel: "read", level: "read" }],
       credential: { state: "configured", bearer: { last4: "1234", updatedAt: 1_000 }, headers: [{ name: "X-API-Key", last4: "9876", updatedAt: 2_000 }] },
     }]);
   }

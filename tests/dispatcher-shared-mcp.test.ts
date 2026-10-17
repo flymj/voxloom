@@ -14,7 +14,7 @@ import type { McpMountHost } from "../src/mcp/mount-host.ts";
 import type { McpGrantRestriction } from "../src/mcp/mount-server.ts";
 import { sharedMcpFingerprint } from "../src/mcp/shared-mcp.ts";
 import { createSharedMcpConfirmationRouter } from "../src/dispatch/shared-mcp-confirm.ts";
-import { sharedToolsSummary, validSharedEntries } from "../src/dispatch/shared-mcp-run.ts";
+import { sharedToolsSummary, staleSharedServerIds, validSharedEntries } from "../src/dispatch/shared-mcp-run.ts";
 import { PersonalTraceStore } from "../src/trace/trace-store.ts";
 import { makeDispatchFixture } from "./helpers/dispatch-fixture.ts";
 
@@ -28,7 +28,7 @@ const server = (patch: Partial<McpServerConfig> = {}) => ({
 const SOURCE = "11111111-1111-4111-8111-111111111111";
 const GRANT = { url: "http://127.0.0.1:4242/mcp", token: "T".repeat(43), servers: [{ serverId: "crm", label: "CRM", readOnly: true, tools: [{ name: "lookup", tier: "read" as const }] }] };
 
-function setup(options: { kind?: "group" | "direct"; shared?: boolean; mentioned?: boolean; intent?: string; web?: boolean; staleFingerprint?: boolean; prepareThrows?: boolean; bound?: boolean; mode?: "none" | "mcp" | "account"; source?: string | null; localAccountId?: string; sourceConfig?: ReturnType<typeof server> } = {}) {
+function setup(options: { kind?: "group" | "direct"; shared?: boolean; mentioned?: boolean; intent?: string; web?: boolean; staleFingerprint?: boolean; prepareThrows?: boolean; bound?: boolean; mode?: "none" | "mcp" | "account"; source?: string | null; localAccountId?: string; sourceConfig?: ReturnType<typeof server>; onStale?: (installation: unknown, serverIds: string[]) => void } = {}) {
   const f = makeDispatchFixture();
   const root = realpathSync(mkdtempSync(join(tmpdir(), "voxloom-shared-mcp-")));
   roots.push(root);
@@ -41,7 +41,7 @@ function setup(options: { kind?: "group" | "direct"; shared?: boolean; mentioned
   if (options.source && options.localAccountId === undefined) writeSettings(prepareAccountTenant(paths, options.source).paths, { mcpServers: [config] });
   const entry: InstallationSharedMcpServer = { serverId: "crm", tools: [{ name: "lookup", access: "read" }], fingerprint: options.staleFingerprint ? "stale" : sharedMcpFingerprint({ ...config, auth: config.auth }), confirmedAt: 1 };
   const sharing = options.shared === false ? bound : f.registry.setInstallationGroupSharing(bound.installationId, { mode: options.mode ?? "mcp", sourceAccountId: options.source ?? null, pluginIds: options.mode === "account" ? ["a1"] : [] }, bound.revision, "operator");
-  const installation = options.shared === false ? bound : f.registry.setInstallationSharedMcp(sharing.installationId, [entry], sharing.revision);
+  const installation = options.shared === false ? bound : options.mode === "none" ? sharing : f.registry.setInstallationSharedMcp(sharing.installationId, [entry], sharing.revision);
   const connection = f.registry.getConnection("c1")!;
   const event = normalizeDingTalkCallback("c1", JSON.stringify({
     conversationType: kind === "direct" ? "1" : "2", conversationId: "conv", msgId: "msg-1", senderStaffId: "staff-1", senderId: "open-1",
@@ -64,7 +64,7 @@ function setup(options: { kind?: "group" | "direct"; shared?: boolean; mentioned
   const confirmations = createSharedMcpConfirmationRouter({ send: prompt => dispatcher.sendSharedMcpPrompt(prompt), audit: () => {}, countApprovedSince: () => 0 });
   const traces = new PersonalTraceStore(root);
   const dispatcher: Dispatcher = new Dispatcher({
-    ...f.dependencies, paths, trace: traces, sharedMcp: { host, ownerAccountId: PLATFORM_OWNER_ACCOUNT_ID, confirmations, ...(options.localAccountId === undefined ? {} : { localAccountId: options.localAccountId }), hostLabelFor: id => (id === SOURCE ? "小王" : null) },
+    ...f.dependencies, paths, trace: traces, sharedMcp: { host, ownerAccountId: PLATFORM_OWNER_ACCOUNT_ID, confirmations, ...(options.onStale === undefined ? {} : { onFingerprintStale: options.onStale as never }), ...(options.localAccountId === undefined ? {} : { localAccountId: options.localAccountId }), hostLabelFor: id => (id === SOURCE ? "小王" : null) },
     privateTaskIntake: { hostAccountId: PLATFORM_OWNER_ACCOUNT_ID, port: {
       inspectSender: () => ({ bound: options.bound === true, services: [] }) as never,
       async submit(input) { intents.push(input); return { created: true, intakeId: "intake-1" }; },
@@ -386,4 +386,35 @@ test("a message handed to the private-task path writes run.handoff with the inta
   expect(steps.map(step => step.kind)).toEqual(expect.arrayContaining(["channel.ingress", "intent.classified", "run.handoff"]));
   expect(steps.find(step => step.kind === "run.handoff")!.detail).toMatchObject({ to: "private_task", intake_id: "intake-1", correlation_id: inboxId, outcome: "submitted" });
   expect(steps.some(step => step.kind === "authority.resolved")).toBe(false);
+});
+
+test("R6-1: a shared server whose fingerprint changed under a confirmed write level is reported once per message, and only then", async () => {
+  const stale: string[][] = [];
+  const h = setup({ staleFingerprint: true, onStale: (_i, ids) => { stale.push(ids); } });
+  // read-only shares have nothing to invalidate: the hook is not even asked
+  h.f.registry.acceptEvent(h.event);
+  await h.dispatcher.tick();
+  expect(stale).toEqual([]);
+  // a confirmed write level on the stale server (host scope confirms itself)
+  const current = h.f.registry.getInstallation(h.installation.installationId)!;
+  h.f.registry.setInstallationSharedMcp(current.installationId, [{ serverId: "crm", tools: [{ name: "lookup", access: "read" }, { name: "submit", access: "write" }], fingerprint: "stale", confirmedAt: 2 }], current.revision);
+  h.f.registry.acceptEvent({ ...h.event, transportEventId: "evt-2" });
+  await h.dispatcher.tick();
+  expect(stale).toEqual([["crm"]]);
+  // the legacy path is unchanged: the stale entry is dropped, nothing mounts for it
+  expect(h.prepares).toEqual([]);
+});
+
+test("R6-1: staleSharedServerIds names exactly the entries in needs_reconfirm", () => {
+  const config = server();
+  const mk = (fingerprint: string, serverId = "crm") => ({ serverId, tools: [{ name: "a", access: "read" as const }], fingerprint, confirmedAt: 1 });
+  const dependency = { host: { list: () => [{ serverId: "crm", credentialConfigured: true }] }, ownerAccountId: PLATFORM_OWNER_ACCOUNT_ID } as never;
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "voxloom-stale-ids-")));
+  roots.push(root);
+  const paths = resolvePaths(root);
+  writeSettings(paths, { mcpServers: [config] });
+  const base = { groupShareMode: "mcp" as const, shareSourceAccountId: null };
+  expect(staleSharedServerIds(dependency, paths, { ...base, sharedMcp: [mk(sharedMcpFingerprint({ ...config, auth: config.auth }))] })).toEqual([]);
+  expect(staleSharedServerIds(dependency, paths, { ...base, sharedMcp: [mk("old"), mk("x", "gone")] })).toEqual(["crm"]);
+  expect(staleSharedServerIds(dependency, paths, { ...base, groupShareMode: "account" as never, sharedMcp: [mk("old")] })).toEqual([]);
 });

@@ -25,6 +25,7 @@ import { createSharedMcpConfirmationRouter, type SharedMcpConfirmationRouter } f
 import { createMcpMountHost, type McpMountHost } from "./mcp/mount-host.ts";
 import { GrantStore } from "./grants/store.ts";
 import { GrantResolver } from "./grants/resolver.ts";
+import { createShareNotice, ledgerIdentityNotify, staffIdentitiesOf } from "./accounts/share-notice.ts";
 import { ChannelTaskLedger, PLATFORM_OWNER_ACCOUNT_ID } from "./accounts/personal-tools/channel-ledger.ts";
 import { inspectChannelSender } from "./accounts/channel-sender-context.ts";
 import { createLedgerIntakePort } from "./dispatch/private-task-intake.ts";
@@ -1005,6 +1006,19 @@ export class AppHost {
         },
         sharedMcp: {
           host: sharedMcpHost, ownerAccountId: PLATFORM_OWNER_ACCOUNT_ID, confirmations: sharedMcpConfirmations!,
+          // R6-1: a shared server changed under confirmed write levels: they fall back to read, and the identity owner is told in DingTalk.
+          onFingerprintStale: (installation, serverIds) => {
+            const notice = channelLedger === null ? null : createShareNotice({
+              conversationName: (item) => registry.getDiscovered(item.connectionId, item.conversationId)?.displayName ?? item.conversationId,
+              identities: (accountId) => staffIdentitiesOf(registry.accounts().dingtalkBindings(), accountId),
+              notify: ledgerIdentityNotify(channelLedger),
+            });
+            for (const serverId of serverIds) {
+              const result = registry.invalidateShareConfirmations(installation.installationId, serverId, "fingerprint_changed");
+              const owner = result?.installation.shareSource?.accountId ?? null;
+              if (result !== null && owner !== null) notice?.invalidated(result.installation, owner, result.items);
+            }
+          },
           // A worker's own tenant is its process scope (a share source equal to it is that scope); the root names source accounts.
           ...(options.accountWorker === true && workerAccountId !== undefined && workerAccountId !== ""
             ? { localAccountId: workerAccountId, hostLabel: "群所有者" }

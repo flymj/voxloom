@@ -205,6 +205,17 @@ test("restricted grant lists only allow-listed read tools; write, unlisted and u
 const submit = (rpc: Awaited<ReturnType<typeof setup>>["rpc"], token: string) =>
   rpc(token, "tools/call", { name: "quotes__submit_order", arguments: { symbol: "X" } });
 
+test("R6-1 invariant: a shared-identity call runs only if the tool's level <= confirmedLevel; an unconfirmed write (restricted at read) is neither listed nor callable", async () => {
+  // confirmedLevel read (pending): the write-tier tool is invisible and refused before upstream
+  const pending = await restricted({ readOnly: false }, {}, ["get_quote", ["submit_order", "read"]]);
+  expect(await listedNames(pending.rpc, pending.grant.token)).toEqual(["quotes__get_quote"]);
+  expect((await submit(pending.rpc, pending.grant.token)).body.result.isError).toBe(true);
+  expect(pending.toolCalls()).toEqual([]); expect(pending.asked).toEqual([]);
+  // confirmedLevel write: the same tool is visible (held for the initiator's confirmation)
+  const confirmed = await restricted({ readOnly: false }, {}, ["get_quote", ["submit_order", "write"]]);
+  expect(await listedNames(confirmed.rpc, confirmed.grant.token)).toEqual(["quotes__get_quote", "quotes__submit_order"]);
+});
+
 test("a listed write tool on a writable server is visible, flagged, and held for confirmation before reaching upstream", async () => {
   const { grant, rpc, asked, toolCalls, audit } = await restricted({ readOnly: false }, {}, ["get_quote", ["submit_order", "write"]]);
   const listed = (await rpc(grant.token, "tools/list")).body.result.tools as Array<{ name: string; description: string }>;

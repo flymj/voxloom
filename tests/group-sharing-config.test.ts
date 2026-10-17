@@ -29,7 +29,7 @@ const server = (serverId: string, url: string) => ({
   readOnly: true, timeoutMs: 5000, createdAt: new Date().toISOString(),
 });
 
-function setup(options: { worker?: string; sourceTools?: Array<{ name: string; annotations?: Record<string, unknown> }> } = {}) {
+function setup(options: { worker?: string; notice?: import("../src/accounts/share-notice.ts").ShareNotice; sourceTools?: Array<{ name: string; annotations?: Record<string, unknown> }> } = {}) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "vox-group-sharing-")));
   cleanups.push(() => removeAccountTestRoot(root));
   const paths = resolvePaths(root);
@@ -63,6 +63,7 @@ function setup(options: { worker?: string; sourceTools?: Array<{ name: string; a
   const admin = new AdminService({
     registry, workspaces, paths, credentials, sharedMcpTools,
     ...(options.worker === undefined ? { groupSharing } : { ownerAccountId: options.worker }),
+    ...(options.notice === undefined ? {} : { shareNotice: options.notice }),
   });
   const agent = admin.createAgent({ displayName: "Worker", modelId: "fixture:model" });
   registry.createConnection({ connectionId: "c1", displayName: "Chat", clientId: "app", robotCode: "robot", secretRef: "unused", secretGeneration: 1 });
@@ -302,6 +303,99 @@ test("high-risk shares resolve in the source's scope: levels come from X's serve
   expect(refused).toMatchObject({ code: "confirmation_required", details: { changes: ["group_share_high"], preview: expect.stringContaining("wipe_all（破坏性）") } });
   // the platform's own "quotes" has no wipe_all, so the same request cannot be satisfied there
   const set = await f.admin.setInstallationSharedMcp(f.id, { servers, expectedRevision: sourced.revision, acknowledged: ["group_share_high"] });
-  expect(set.sharedMcp[0]!.tools).toEqual([{ name: "get_quote", access: "read" }, { name: "wipe_all", access: "high" }]);
-  expect(f.admin.installationSharedMcpView(set).sharedMcp[0]!.tools).toContainEqual({ name: "wipe_all", access: "high" });
+  // R6-1: the operator asked for high under X's identity; it runs only after X confirms, so the derived access is still read.
+  expect(set.sharedMcp[0]!.tools).toEqual([{ name: "get_quote", access: "read" }, { name: "wipe_all", access: "read" }]);
+  expect(set.shareSource!.mcp[0]!.tools).toContainEqual({ name: "wipe_all", level: "high", requestedLevel: "high", confirmedLevel: "read" });
+  const confirmed = f.registry.confirmShareItems(f.id, X, [{ item: "mcp:quotes/wipe_all", level: "high" }], { acknowledged: ["share_high"] });
+  expect(confirmed.sharedMcp[0]!.tools).toEqual([{ name: "get_quote", access: "read" }, { name: "wipe_all", access: "high" }]);
+  expect(f.admin.installationSharedMcpView(confirmed).sharedMcp[0]!.tools).toContainEqual({ name: "wipe_all", access: "high" });
+});
+
+// --- R6-1: the unified share-source write, its notice and its CLI/HTTP faces ---
+const quotesBody = (tools: Array<{ name: string; requestedLevel: string }>) => ({ serverId: "quotes", tools });
+
+test("share-source: a write under another account is pending and that account is told once; host-scope writes confirm at once", async () => {
+  const sent: Array<{ account: string; items: string[] }> = [];
+  const f = setup({ notice: { pending: (_i, account, items) => { sent.push({ account, items: items.map((item) => item.item) }); }, invalidated: () => {} } });
+  writeSettings(f.tenantX, { mcpServers: [{ ...server("quotes", f.sourceMock.url), readOnly: false }] });
+  const body = { accountId: X, mcp: [quotesBody([{ name: "get_quote", requestedLevel: "read" }, { name: "submit_order", requestedLevel: "write" }])] };
+  await expect(f.admin.setInstallationShareSource(f.id, { shareSource: body, expectedRevision: rev(f) })).rejects.toMatchObject({ code: "confirmation_required" });
+  const ack = ["account_share", "group_share", "group_share_write"];
+  const set = await f.admin.setInstallationShareSource(f.id, { shareSource: body, expectedRevision: rev(f), acknowledged: ack });
+  expect(set.shareSource!.mcp[0]!.tools).toEqual([
+    { name: "get_quote", level: "read", requestedLevel: "read", confirmedLevel: "read" },
+    { name: "submit_order", level: "write", requestedLevel: "write", confirmedLevel: "read" },
+  ]);
+  expect(set).toMatchObject({ groupShareMode: "mcp", shareSourceAccountId: X });
+  expect(set.sharedMcp[0]!.tools).toEqual([{ name: "get_quote", access: "read" }, { name: "submit_order", access: "read" }]);
+  expect(sent).toEqual([{ account: X, items: ["mcp:quotes/submit_order"] }]);
+  // saving the same request again asks nobody again and needs no new acknowledgement
+  await f.admin.setInstallationShareSource(f.id, { shareSource: body, expectedRevision: set.revision });
+  expect(sent).toHaveLength(1);
+  // the legacy audit rows still describe the change
+  const db = new Database(f.paths.registryDb, { readonly: true });
+  expect(db.query("SELECT COUNT(*) AS n FROM audit WHERE action IN ('installation.group_sharing','installation.shared_mcp')").get()).toEqual({ n: 4 }); // two saves, each writing both rows
+  // host scope: the operator's own scope needs nobody else's consent
+  writeSettings(f.paths, { mcpServers: [{ ...server("quotes", f.platformMock.url), readOnly: false }] });
+  const host = await f.admin.setInstallationShareSource(f.id, { shareSource: { accountId: null, mcp: [quotesBody([{ name: "submit_order", requestedLevel: "write" }])] }, expectedRevision: rev(f), acknowledged: ack });
+  expect(host.shareSource!.mcp[0]!.tools[0]).toMatchObject({ requestedLevel: "write", confirmedLevel: "write" });
+  expect(host.shareSource!.confirmations[0]).toMatchObject({ item: "mcp:quotes/submit_order", confirmedBy: { kind: "operator" } });
+  expect(sent).toHaveLength(1);
+});
+
+test("share-source: plugins request a level too, plugins and MCP together are refused, null clears", async () => {
+  const sent: string[][] = [];
+  const f = setup({ notice: { pending: (_i, _a, items) => { sent.push(items.map((item) => item.item)); }, invalidated: () => {} } });
+  const ack = ["account_share", "group_share", "group_share_write"];
+  const set = await f.admin.setInstallationShareSource(f.id, { shareSource: { accountId: X, plugins: [{ pluginId: "a1", requestedLevel: "write" }, "dws"] }, expectedRevision: rev(f), acknowledged: ack });
+  expect(set).toMatchObject({ groupShareMode: "account", sharedPluginIds: ["a1", "dws"] });
+  expect(set.shareSource!.plugins).toEqual([{ pluginId: "a1", confirmedLevel: "read", requestedLevel: "write" }, { pluginId: "dws", confirmedLevel: "read", requestedLevel: "read" }]);
+  expect(sent).toEqual([["plugin:a1"]]);
+  await expect(f.admin.setInstallationShareSource(f.id, { shareSource: { accountId: X, plugins: ["a1"], mcp: [quotesBody([{ name: "get_quote", requestedLevel: "read" }])] }, expectedRevision: rev(f), acknowledged: ack })).rejects.toMatchObject({ code: "group_share_invalid" });
+  await expect(f.admin.setInstallationShareSource(f.id, { shareSource: { accountId: X, plugins: [{ pluginId: "a1", requestedLevel: "root" }] }, expectedRevision: rev(f), acknowledged: ack })).rejects.toMatchObject({ code: "group_share_invalid" });
+  const cleared = await f.admin.setInstallationShareSource(f.id, { shareSource: null, expectedRevision: rev(f) });
+  expect(cleared.shareSource).toBeNull(); expect(cleared.groupShareMode).toBe("none");
+});
+
+test("share-source CLI: set needs the acknowledgement flags, show prints judged / requested / confirmed, clear withdraws", async () => {
+  const f = setup();
+  const base = ["--data-dir", f.paths.root], id = f.id;
+  const revision = () => String(f.registry.getInstallation(id)!.revision);
+  const json = JSON.stringify({ accountId: null, mcp: [quotesBody([{ name: "get_quote", requestedLevel: "read" }])] });
+  const refused = await runCli([...base, "installation", "share-source", "set", "--installation", id, "--share-source", json, "--expected-revision", revision()]);
+  expect(refused.code).toBe(2); expect(refused.stderr).toContain("--ack");
+  const written = await runCli([...base, "installation", "share-source", "set", "--installation", id, "--share-source", json, "--expected-revision", revision(), "--ack", "--json"]);
+  expect(written.code).toBe(0);
+  expect(JSON.parse(written.stdout)).toMatchObject({ groupShareMode: "mcp", shareSource: { accountId: null, mcp: [{ serverId: "quotes", tools: [{ name: "get_quote", level: "read", requestedLevel: "read", confirmedLevel: "read" }] }] } });
+  const shown = await runCli([...base, "installation", "share-source", "show", "--installation", id]);
+  expect(shown.stdout).toContain("host scope"); expect(shown.stdout).toContain("mcp quotes/get_quote: judged read requested read confirmed read");
+  const shownJson = JSON.parse((await runCli([...base, "installation", "share-source", "show", "--installation", id, "--json"])).stdout);
+  expect(shownJson).toMatchObject({ pending: [], shareSource: { accountId: null } });
+  const bogus = await runCli([...base, "installation", "share-source", "bogus", "--installation", id]);
+  expect(bogus.code).not.toBe(0); expect(bogus.stderr).toContain("share-source requires");
+  const cleared = await runCli([...base, "installation", "share-source", "clear", "--installation", id, "--expected-revision", revision(), "--json"]);
+  expect(JSON.parse(cleared.stdout)).toMatchObject({ shareSource: null, groupShareMode: "none" });
+  expect((await runCli([...base, "installation", "share-source", "show", "--installation", id])).stdout).toContain("nothing shared");
+});
+
+test("share-source HTTP: PUT /installations/:id/share-source and GET with the pending items", async () => {
+  const f = setup();
+  const id = f.id;
+  f.registry.close();
+  const platform = await startAdminConsole({ paths: f.paths, hostname: "127.0.0.1", port: 0, token: "test-console-token" });
+  cleanups.push(platform.stop);
+  const headers = { authorization: "Bearer test-console-token", origin: platform.origin, "content-type": "application/json" };
+  const url = `${platform.origin}/api/admin/v1/installations/${id}/share-source`;
+  const read = async () => await (await fetch(url, { headers })).json() as any;
+  expect(await read()).toMatchObject({ shareSource: null, pending: [] });
+  const put = (body: unknown) => fetch(url, { method: "PUT", headers, body: JSON.stringify(body) });
+  const shareSource = { accountId: null, mcp: [quotesBody([{ name: "get_quote", requestedLevel: "read" }])] };
+  const need = await put({ shareSource, expectedRevision: (await read()).revision });
+  expect(need.status).toBe(409);
+  const ok = await put({ shareSource, expectedRevision: (await read()).revision, acknowledged: ["group_share"] });
+  expect(ok.status).toBe(200);
+  expect(await ok.json()).toMatchObject({ groupShareMode: "mcp", shareSource: { accountId: null }, sharingStatus: "active" });
+  expect((await put({ shareSource: null, expectedRevision: 1 })).status).toBe(409);
+  const cleared = await put({ shareSource: null, expectedRevision: (await read()).revision });
+  expect((await cleared.json() as any).shareSource).toBeNull();
 });

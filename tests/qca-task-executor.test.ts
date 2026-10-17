@@ -44,6 +44,7 @@ function installation(): ConversationInstallation {
     replyMode: "mention_only",
     taskMode: "conversation",
     webAccess: "inherit",
+    shareSource: null,
     sharedMcp: [],
     groupShareMode: "none", shareSourceAccountId: null, sharedPluginIds: [],
     dreamTimeOverride: null,

@@ -1,0 +1,274 @@
+import { button, check, el, field, input, note, select, status } from "../../ui/dom.ts";
+import { parseShareSource, SHARED_MCP_STATUS_LABELS, SHARING_STATUS_LABELS, parseSharedMcp, type Conversation, type Installation, type ShareLevel, type ShareSourceModel } from "./model.ts";
+
+interface Failure { status: number; code: string; message: string; extra?: Record<string, unknown> }
+/** Structural view of a rejected request (the Console's ApiError, or any object carrying the same fields). */
+const failure = (error: unknown): Failure | null => {
+  const r = error as Partial<Failure> | null;
+  return r && typeof r === "object" && typeof r.status === "number" && typeof r.code === "string" ? { status: r.status, code: r.code, message: String(r.message ?? ""), ...(r.extra ? { extra: r.extra } : {}) } : null;
+};
+interface ServerChoice { serverId: string; label: string }
+interface ToolChoice { name: string; description: string; share: "read" | "write"; level: ShareLevel }
+interface Candidate { accountId: string; displayName: string; plugins: Array<{ id: string; label: string }>; mcpServers: ServerChoice[] }
+interface Draft { level: ShareLevel; requested: ShareLevel }
+export interface ShareSourceSectionOptions {
+  item: Installation; conversation?: Conversation | undefined;
+  request: (path: string, init?: { method: string; body: unknown }) => Promise<unknown>;
+  writable: () => boolean; isCurrent: () => boolean;
+  /** Called after a confirmed save; the host reloads and closes. */
+  onSaved: (item: Installation) => void | Promise<void>;
+}
+
+/** Group chats only: a direct conversation (or a non-DingTalk one) cannot share. Unknown kind still shows; the server decides. */
+export function shareSourceApplies(item: Installation, conversation?: Conversation): boolean {
+  return item.provider === "dingtalk" && item.state !== "unbound_retained" && conversation?.conversationKind !== "direct";
+}
+/** The section 9.1 wording shown whenever a tool is raised to write or high. */
+export const SHARE_WRITE_WORDING = "群里任何成员都能以该帐号身份执行这些写操作，不会再逐次询问";
+const LEVEL_TEXT: Record<ShareLevel, string> = { read: "只读", write: "写", high: "高危" };
+/** The levels a tool judged at `level` may be shared at (a write tool is never a read share; a high-risk tool only as high). */
+export const allowedShareLevels = (judged: ShareLevel): ShareLevel[] => judged === "read" ? ["read"] : judged === "write" ? ["write", "high"] : ["high"];
+const rank = { read: 0, write: 1, high: 2 } as const;
+const when = (at: number) => new Date(at).toLocaleString("zh-CN", { hour12: false });
+const CONFLICT = "暂不支持同时共享插件和 MCP 工具，请只保留其中一种。";
+
+/** 共享来源: one source account (or the host's own scope), its plugins, and per tool the level it may run at. */
+export function createShareSourceSection(o: ShareSourceSectionOptions): HTMLElement | null {
+  if (!shareSourceApplies(o.item, o.conversation)) return null;
+  const saved: ShareSourceModel | null = parseShareSource(o.item.shareSource);
+  const entryStatus = new Map(parseSharedMcp(o.item.sharedMcp).map(e => [e.serverId, e.status] as const));
+  let enabled = saved !== null, source: string | null = saved?.accountId ?? null;
+  const plugins = new Set(saved?.plugins.map(p => p.pluginId) ?? []);
+  /** serverId -> tool -> {level: judged, requested: chosen share level}. */
+  const draft = new Map<string, Map<string, Draft>>();
+  for (const m of saved?.mcp ?? []) draft.set(m.serverId, new Map(m.tools.map(t => [t.name, { level: t.level, requested: t.requestedLevel }] as const)));
+  const labels = new Map<string, string>();
+  const section = el("div", "form-section"), head = el("div"), sourceBox = el("div"), pluginBox = el("div"), tableBox = el("div"), adder = el("div"), review = el("div"), msg = status(), statusLine = el("p", "hint");
+  section.dataset.section = "share-source";
+  let candidates: Candidate[] | null = null, servers: ServerChoice[] | null = null, tools: ToolChoice[] | null = null, toolsReadOnly = true, picked = "";
+  let busy = false, preview = "", ack = false;
+  const alive = () => o.isCurrent();
+  const label = (id: string) => labels.get(id) ?? id;
+  const hosted = () => candidates !== null && candidates.length === 1 && candidates[0]!.displayName === "本人";
+  const fail = (error: unknown, fallback: string) => { const e = failure(error); msg.textContent = e && e.code !== "request_failed" ? e.message : fallback; };
+  const savedRequested = (id: string, name: string): ShareLevel | null => saved?.mcp.find(m => m.serverId === id)?.tools.find(t => t.name === name)?.requestedLevel ?? null;
+  const rows = () => [...draft].flatMap(([id, map]) => [...map].map(([name, d]) => ({ id, name, ...d })));
+  /** Anything newer or stronger than what is saved needs the acknowledgement. */
+  const expands = () => enabled && (saved === null || source !== saved.accountId || [...plugins].some(p => !saved.plugins.some(x => x.pluginId === p))
+    || rows().some(r => { const before = savedRequested(r.id, r.name); return before === null || rank[r.requested] > rank[before]; }));
+  const raisesWrite = () => rows().some(r => { const before = savedRequested(r.id, r.name); return r.requested !== "read" && (before === null || rank[r.requested] > rank[before]); });
+  const raisesHigh = () => rows().some(r => r.requested === "high" && savedRequested(r.id, r.name) !== "high");
+  const canon = () => JSON.stringify([enabled, enabled ? source : null, [...plugins].sort(), rows().map(r => [r.id, r.name, r.requested]).sort()]);
+  const savedCanon = () => JSON.stringify([saved !== null, saved?.accountId ?? null, (saved?.plugins.map(p => p.pluginId) ?? []).sort(),
+    (saved?.mcp.flatMap(m => m.tools.map(t => [m.serverId, t.name, t.requestedLevel])) ?? []).sort()]);
+  const dirty = () => canon() !== savedCanon();
+  const conflict = () => plugins.size > 0 && rows().length > 0;
+  let saveButton: HTMLButtonElement, stopButton: HTMLButtonElement;
+
+  function renderStatus() {
+    const st = o.item.sharingStatus ?? "none";
+    statusLine.dataset.status = st;
+    statusLine.textContent = "当前状态：" + (saved === null && st !== "withdrawn" ? SHARING_STATUS_LABELS.none : SHARING_STATUS_LABELS[st] ?? SHARING_STATUS_LABELS.none)
+      + (saved !== null ? "（来源：" + (o.item.shareSourceDisplayName ?? (saved.accountId === null ? "仅主机范围" : saved.accountId)) + "）" : "");
+  }
+  function renderSource() {
+    head.replaceChildren(check("share-source-enabled", "共享能力给本群", enabled, on => { if (busy || !o.writable()) return; enabled = on; preview = ""; ack = false; renderAll(); }));
+    sourceBox.replaceChildren(); pluginBox.replaceChildren();
+    sourceBox.hidden = pluginBox.hidden = !enabled;
+    if (!enabled) return;
+    const list = candidates ?? [];
+    const choices: Array<[string, string]> = hosted() ? [] : [["", "仅主机范围"]];
+    for (const c of list) choices.push([c.accountId, c.displayName]);
+    const pick = select("share-source-account", choices, source ?? (hosted() ? list[0]!.accountId : ""));
+    pick.addEventListener("change", () => {
+      if (busy || !o.writable()) return;
+      source = pick.value === "" ? null : pick.value; plugins.clear(); draft.clear(); tools = null; servers = null; picked = ""; preview = ""; ack = false; renderAll();
+    });
+    sourceBox.append(field("共享来源", pick, "「仅主机范围」使用平台配置的 MCP 服务；选择账号则使用该账号自己的 MCP 服务与凭据，写操作需该账号本人确认。账号会在其 Console 看到这项共享，并可随时撤回。"));
+    if (source !== null) {
+      const available = candidates?.find(c => c.accountId === source)?.plugins ?? [];
+      pluginBox.append(el("h4", "", "插件"));
+      if (available.length) for (const p of available) pluginBox.append(check("share-source-plugin-" + p.id, p.label + (p.label !== p.id ? "（" + p.id + "）" : ""), plugins.has(p.id), on => {
+        if (busy || !o.writable()) return; if (on) plugins.add(p.id); else plugins.delete(p.id); preview = ""; ack = false; renderAll();
+      }));
+      else {
+        const text = input("share-source-plugin-ids", [...plugins].join(","), "text");
+        text.addEventListener("change", () => { plugins.clear(); for (const id of text.value.split(/[,，\s]+/).filter(Boolean)) plugins.add(id); preview = ""; ack = false; renderAll(); });
+        pluginBox.append(field("插件 ID（逗号分隔）", text, "此处无法读取来源账号的插件列表，请手动填写插件 ID。"));
+      }
+    }
+  }
+  function statusCell(id: string, name: string, d: Draft): HTMLElement {
+    const cell = el("span", "");
+    const before = saved?.mcp.find(m => m.serverId === id)?.tools.find(t => t.name === name);
+    if (!before || before.requestedLevel !== d.requested) { cell.textContent = "待保存"; return cell; }
+    if (before.requestedLevel === "read") { cell.textContent = "只读"; return cell; }
+    if (before.confirmedLevel === before.requestedLevel) {
+      const c = [...saved!.confirmations].reverse().find(x => x.item === `mcp:${id}/${name}`);
+      cell.textContent = "已确认" + (c ? ` · ${c.by === "account" ? "来源帐号本人" : "管理员" + (c.byId ? " " + c.byId : "")} · ${when(c.at)}` : "");
+      return cell;
+    }
+    cell.textContent = "待来源确认（当前仍为只读）"; cell.dataset.status = "pending"; return cell;
+  }
+  function renderTable() {
+    tableBox.replaceChildren(); tableBox.hidden = !enabled;
+    if (!enabled) return;
+    tableBox.append(el("h4", "", "MCP 服务与工具"));
+    if (draft.size === 0) tableBox.append(note("尚未共享任何工具。"));
+    for (const [id, map] of draft) {
+      const bar = el("div", "check-row");
+      bar.append(el("strong", "", label(id)), el("span", "tag", entryStatus.has(id) ? SHARED_MCP_STATUS_LABELS[entryStatus.get(id)!] : "待保存"));
+      bar.append(button("移除服务", () => { if (!busy && o.writable()) { draft.delete(id); preview = ""; ack = false; renderAll(); } }, "button small"));
+      tableBox.append(bar);
+      const table = el("table", "table"), headRow = el("tr");
+      for (const h of ["工具", "判定级别", "共享级别", "状态", ""]) headRow.append(el("th", "", h));
+      const thead = el("thead"); thead.append(headRow); table.append(thead);
+      const tbody = el("tbody");
+      for (const name of [...map.keys()].sort()) {
+        const d = map.get(name)!, tr = el("tr");
+        tr.dataset.tool = `${id}/${name}`;
+        const levelSelect = select(`share-level-${id}-${name}`, allowedShareLevels(d.level).map(l => [l, LEVEL_TEXT[l]] as [string, string]), d.requested);
+        levelSelect.addEventListener("change", () => { if (busy || !o.writable()) return; d.requested = levelSelect.value as ShareLevel; preview = ""; ack = false; renderAll(); });
+        const pick = el("td"); pick.append(levelSelect);
+        const state = el("td"); state.append(statusCell(id, name, d));
+        const remove = el("td"); remove.append(button("移除", () => { if (busy || !o.writable()) return; map.delete(name); if (!map.size) draft.delete(id); preview = ""; ack = false; renderAll(); }, "button small"));
+        tr.append(el("td", "", name), el("td", "", LEVEL_TEXT[d.level]), pick, state, remove); tbody.append(tr);
+      }
+      table.append(tbody); tableBox.append(table);
+    }
+  }
+  function renderReview() {
+    review.replaceChildren();
+    if (!enabled || !dirty() || !(expands() || preview !== "")) return;
+    const lines = [
+      source === null ? "本群成员 @机器人 时可以使用平台配置的所选 MCP 工具。" : `本群成员 @机器人 时可以使用「${candidates?.find(c => c.accountId === source)?.displayName ?? source}」的所选能力；结果公开在本群。`,
+      ...(raisesWrite() ? [SHARE_WRITE_WORDING + "。" + (source === null ? "" : "这些写操作在来源帐号本人确认之前仍为只读。")] : []),
+    ];
+    review.append(el("pre", "hint", preview || lines.join("\n")));
+    review.append(check("share-source-ack", "我已了解", ack, v => { ack = v; sync(); }));
+  }
+  function renderAll() { renderStatus(); renderSource(); renderTable(); renderAdder(); renderReview(); sync(); }
+  function sync() {
+    const disabled = busy || !o.writable();
+    saveButton.disabled = disabled || !dirty() || (enabled && conflict()) || (enabled && source === null && plugins.size > 0) || ((expands() || preview !== "") && enabled && !ack);
+    stopButton.hidden = saved === null; stopButton.disabled = disabled;
+    for (const c of section.querySelectorAll<HTMLInputElement>("input,select,button")) if (c !== saveButton && c !== stopButton) c.disabled = disabled || c.dataset.locked === "1";
+    if (enabled && conflict()) msg.textContent = CONFLICT;
+    else if (msg.textContent === CONFLICT) msg.textContent = "";
+  }
+  async function loadCandidates() {
+    try {
+      const value = await o.request("/installations/" + encodeURIComponent(o.item.installationId) + "/group-sharing/candidates"); if (!alive()) return;
+      const raw = (value as { candidates?: unknown })?.candidates;
+      candidates = (Array.isArray(raw) ? raw : []).flatMap((c: Record<string, unknown>): Candidate[] => c && typeof c.accountId === "string" ? [{
+        accountId: c.accountId, displayName: typeof c.displayName === "string" && c.displayName ? c.displayName : c.accountId,
+        plugins: (Array.isArray(c.plugins) ? c.plugins : []).flatMap((p: Record<string, unknown>) => p && typeof p.id === "string" ? [{ id: p.id, label: typeof p.label === "string" && p.label ? p.label : p.id }] : []),
+        mcpServers: (Array.isArray(c.mcpServers) ? c.mcpServers : []).flatMap((s: Record<string, unknown>) => s && typeof s.serverId === "string" ? [{ serverId: s.serverId, label: typeof s.label === "string" && s.label ? s.label : s.serverId }] : []),
+      }] : []);
+    } catch { if (alive()) candidates = []; }
+    if (alive()) renderAll();
+  }
+  async function loadServers() {
+    if (busy) return; busy = true; sync();
+    try {
+      if (source !== null && candidates?.some(c => c.accountId === source)) servers = candidates.find(c => c.accountId === source)!.mcpServers;
+      else {
+        const value = await o.request("/mcp/servers"); if (!alive()) return;
+        const raw = (value as { servers?: unknown })?.servers;
+        servers = (Array.isArray(raw) ? raw : []).flatMap((s: Record<string, unknown>) => s && typeof s.serverId === "string" && s.profile !== "knowloom" ? [{ serverId: s.serverId, label: typeof s.label === "string" && s.label ? s.label : s.serverId }] : []);
+      }
+      for (const s of servers) labels.set(s.serverId, s.label);
+      msg.textContent = servers.length ? "" : "本范围内还没有可共享的 MCP 服务。";
+    } catch (error) { if (alive()) fail(error, "读取 MCP 服务失败。"); }
+    finally { busy = false; if (alive()) renderAll(); }
+  }
+  async function loadTools() {
+    if (!picked || busy) return; busy = true; sync();
+    try {
+      const value = await o.request("/mcp/servers/" + encodeURIComponent(picked) + "/tools" + (source !== null ? "?source=" + encodeURIComponent(source) : "")); if (!alive()) return;
+      const raw = (value as { tools?: unknown })?.tools;
+      toolsReadOnly = (value as { server?: { readOnly?: unknown } })?.server?.readOnly !== false;
+      // Denied tools are never offered; the server re-checks every tool on save.
+      tools = (Array.isArray(raw) ? raw : []).flatMap((t: Record<string, unknown>): ToolChoice[] => {
+        if (!t || typeof t.name !== "string") return [];
+        const share = t.share === "read" || t.share === "write" ? t.share : t.share === undefined && t.tier === "read" ? "read" : null;
+        const judged: ShareLevel = t.level === "high" ? "high" : share === "write" ? "write" : "read";
+        return share ? [{ name: t.name, description: typeof t.description === "string" ? t.description : "", share, level: judged }] : [];
+      });
+      msg.textContent = tools.length ? "" : "该服务当前没有可共享的工具。";
+    } catch (error) {
+      if (!alive()) return; tools = null;
+      const s = failure(error)?.status ?? 0;
+      msg.textContent = s === 404 ? "所选 MCP 服务不存在，请刷新后重选。" : s === 409 ? "该服务尚未授权或授权已失效，请先在 MCP 页面完成授权。" : s === 502 ? "无法连接到该服务读取工具，请稍后重试。" : "读取工具失败。";
+    } finally { busy = false; if (alive()) renderAdder(); sync(); }
+  }
+  function renderAdder() {
+    adder.replaceChildren(); adder.hidden = !enabled;
+    if (!enabled) return;
+    if (servers === null) { adder.append(button("添加服务", () => { void loadServers(); }, "button small")); return; }
+    const choices: Array<[string, string]> = [["", "请选择 MCP 服务"], ...servers.map(s => [s.serverId, s.label] as [string, string])];
+    const pick = select("share-source-server", choices, picked);
+    pick.addEventListener("change", () => { picked = pick.value; tools = null; renderAdder(); sync(); });
+    adder.append(field("MCP 服务", pick), button("读取工具", () => { void loadTools(); }, "button small"));
+    if (tools) {
+      if (toolsReadOnly && tools.some(t => t.share === "write")) adder.append(note("该服务为只读，需先在「MCP 服务」中开启写入"));
+      for (const t of tools) {
+        const locked = t.share === "write" && toolsReadOnly;
+        const row = check("share-source-tool-" + t.name, t.name + (t.description ? " · " + t.description : ""), draft.get(picked)?.has(t.name) ?? false, on => {
+          if (busy || !o.writable() || locked) return;
+          const set = draft.get(picked) ?? new Map<string, Draft>();
+          // A tool is added at its judged level; a write or high tool is confirmed by the right person, not by being added.
+          if (on) set.set(t.name, { level: t.level, requested: t.level }); else set.delete(t.name);
+          if (set.size) draft.set(picked, set); else draft.delete(picked);
+          preview = ""; ack = false; renderAll();
+        });
+        row.append(el("span", "tag", LEVEL_TEXT[t.level]));
+        if (locked) { row.append(el("span", "hint", "该服务为只读，需先在「MCP 服务」中开启写入")); const box = row.querySelector("input"); if (box) { box.disabled = true; box.dataset.locked = "1"; } }
+        adder.append(row);
+      }
+    }
+  }
+  const body = () => enabled ? {
+    accountId: source,
+    plugins: [...plugins].sort().map(pluginId => ({ pluginId, requestedLevel: saved?.plugins.find(p => p.pluginId === pluginId)?.requestedLevel ?? "read" })),
+    mcp: [...draft].map(([serverId, map]) => ({ serverId, tools: [...map].map(([name, d]) => ({ name, requestedLevel: d.requested })).sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0) })),
+  } : null;
+  const receipt = (value: unknown) => {
+    const r = value as Record<string, unknown>;
+    if (!r || r.installationId !== o.item.installationId || typeof r.revision !== "number" || r.revision <= o.item.revision) throw new Error("bad receipt");
+    return value as Installation;
+  };
+  async function save() {
+    if (busy || !o.writable() || !dirty() || (enabled && conflict()) || ((expands() || preview !== "") && enabled && !ack)) return;
+    busy = true; sync(); msg.textContent = "";
+    const acknowledged = expands() ? ["account_share", "group_share", ...(raisesWrite() ? ["group_share_write"] : []), ...(raisesHigh() ? ["group_share_high"] : [])] : [];
+    try {
+      const value = await o.request("/installations/" + encodeURIComponent(o.item.installationId) + "/share-source", { method: "PUT", body: { shareSource: body(), expectedRevision: o.item.revision, ...(acknowledged.length ? { acknowledged } : {}) } }); if (!alive()) return;
+      await o.onSaved(receipt(value));
+    } catch (error) {
+      if (!alive()) return;
+      const e = failure(error);
+      if (e?.status === 409 && e.code === "confirmation_required" && typeof e.extra?.preview === "string") {
+        preview = e.extra.preview; ack = false; msg.textContent = "保存前需要确认群共享的影响。";
+      } else if (e?.code === "revision_conflict" || e?.code === "conflict") msg.textContent = "内容已变化，请关闭后重新读取最新版本再修改。";
+      else fail(error, "保存失败，请重新读取后重试。");
+    } finally { busy = false; if (alive()) renderAll(); }
+  }
+  async function stop() {
+    if (busy || !o.writable() || saved === null) return;
+    busy = true; sync(); msg.textContent = "";
+    try {
+      const value = await o.request("/installations/" + encodeURIComponent(o.item.installationId) + "/share-source", { method: "PUT", body: { shareSource: null, expectedRevision: o.item.revision } }); if (!alive()) return;
+      await o.onSaved(receipt(value));
+    } catch (error) { if (alive()) fail(error, "停止共享失败，请重新读取后重试。"); }
+    finally { busy = false; if (alive()) renderAll(); }
+  }
+  saveButton = button("保存共享来源", () => { void save(); }, "button primary");
+  stopButton = button("停止共享", () => { void stop(); }, "button");
+  section.append(el("h3", "", "共享来源"),
+    note("选择本群借用谁的能力：仅主机范围，或某个账号的插件与 MCP 工具。读工具直接可用；写 / 高危工具需要来源帐号本人确认一次，之后群里任何成员都能以该帐号身份执行。来源账号会在其 Console 看到并可随时撤回。"),
+    statusLine, head, sourceBox, pluginBox, tableBox, adder, review, saveButton, stopButton, msg);
+  renderAll();
+  void loadCandidates();
+  return section;
+}

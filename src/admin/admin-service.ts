@@ -15,8 +15,14 @@ import {
   type CodingWorkspaceDefinition,
   type ConversationInstallation,
   type GroupShareMode,
+  type InstallationSharedMcpServer,
+  type InstallationShareSource,
   type Provider,
+  type ShareLevel,
 } from "../domain.ts";
+import { pendingShareItems, type PendingShareItem } from "../share-source.ts";
+import type { ShareNotice } from "../accounts/share-notice.ts";
+import { PLATFORM_OWNER_ACCOUNT_ID } from "../accounts/personal-tools/channel-ledger.ts";
 import {
   ASSISTANT_FIELDS, classifyAgentChange, confirmationKeys, patchFromDefinition,
   type AgentChangeItem, type AgentLike,
@@ -291,6 +297,16 @@ export type InstallationGroupSharingView = InstallationSharedMcpView & {
   shareSourceDisplayName: string | null;
 };
 
+type PlannedSharedMcp = Omit<InstallationSharedMcpServer, "tools"> & { tools: Array<{ name: string; access: ShareLevel; level: ShareLevel }> };
+
+/** What was asked to be shared (per tool `access` = requested level), as opposed to the derived `sharedMcp` view (confirmed level). */
+function requestedMcpOf(source: ConversationInstallation["shareSource"]): InstallationSharedMcpServer[] {
+  return (source?.mcp ?? []).map((entry) => ({
+    serverId: entry.serverId, fingerprint: entry.fingerprint, confirmedAt: entry.confirmedAt ?? 0,
+    tools: entry.tools.map((tool) => ({ name: tool.name, access: tool.requestedLevel })),
+  }));
+}
+
 export type InstallationSharedMcpView = Omit<ConversationInstallation, "sharedMcp"> & {
   sharedMcp: (ConversationInstallation["sharedMcp"][number] & { status: SharedMcpStatus })[];
 };
@@ -383,6 +399,8 @@ export interface AdminServiceOptions {
   sharedMcpTools?: SharedMcpToolsSource;
   /** Platform host only: resolves sharing source accounts, their plugins and MCP servers. */
   groupSharing?: GroupSharingPort;
+  /** Tells a source account in DingTalk when an operator asks to share its identity's writes (R6-1); absent: no message. */
+  shareNotice?: ShareNotice;
   /** Read-only run-log archive port for the board task log panel; null until the
    * host owns a log store. Writes stay with the execution worker. */
   opsRunLogs?: RunLogReadPort | null;
@@ -440,6 +458,7 @@ export class AdminService {
   readonly #now: () => number;
   readonly #sharedMcpTools: SharedMcpToolsSource | undefined;
   readonly #groupSharing: GroupSharingPort | undefined;
+  readonly #shareNotice: ShareNotice | undefined;
   readonly #accountHost: boolean;
   readonly #opsRunLogs: RunLogReadPort | null;
   readonly #opsExecutionAvailable: boolean;
@@ -452,6 +471,7 @@ export class AdminService {
     this.#credentials = options.credentials;
     this.#sharedMcpTools = options.sharedMcpTools;
     this.#groupSharing = options.groupSharing;
+    this.#shareNotice = options.shareNotice;
     this.#accountHost = options.ownerAccountId !== undefined;
     this.#paths = options.paths ?? null;
     this.#ownerAccountId = options.ownerAccountId ?? "platform";
@@ -1833,6 +1853,17 @@ export class AdminService {
     return { ...base, sharingStatus, shareSourceDisplayName: sourceName };
   }
 
+  /** Tells each newly pending item's source account (best effort) after a sharing write; returns the written installation. */
+  #notifyPending(before: ConversationInstallation, after: ConversationInstallation): ConversationInstallation {
+    const known = new Set(pendingShareItems(before.shareSource).map((item) => `${item.item}:${item.level}`));
+    const fresh = pendingShareItems(after.shareSource).filter((item) => !known.has(`${item.item}:${item.level}`));
+    const accountId = after.shareSource?.accountId ?? null;
+    if (fresh.length > 0 && accountId !== null) {
+      try { this.#shareNotice?.pending(after, accountId, fresh); } catch { /* the notice is best effort; the Console page still shows the pending items */ }
+    }
+    return after;
+  }
+
   #sourceDisplayName(accountId: string): string {
     if (this.#accountHost) return "本人";
     return this.#groupSharing?.displayName(accountId) ?? accountId;
@@ -1887,6 +1918,19 @@ export class AdminService {
         () => this.installation(installationId).revision,
       );
     }
+    const plan = await this.#planGroupSharing(installation, mode, input);
+    return this.#notifyPending(installation, revisionChecked(
+      () => this.#registry.setInstallationGroupSharing(installationId, { mode, sourceAccountId: plan.sourceAccountId, pluginIds: plan.pluginIds }, input.expectedRevision, actor, { ...sharingOptions, platformOwnerAccountId: PLATFORM_OWNER_ACCOUNT_ID }),
+      () => this.installation(installationId).revision,
+    ));
+  }
+
+  /** Validates a non-'none' group-sharing request (provider, conversation kind, source, plugins, acknowledgement); throws, never writes. */
+  async #planGroupSharing(
+    installation: ConversationInstallation,
+    mode: "mcp" | "account",
+    input: { sourceAccountId?: string | null | undefined; pluginIds?: readonly string[] | undefined; acknowledged?: readonly string[] | undefined },
+  ): Promise<{ sourceAccountId: string | null; pluginIds: string[] }> {
     if (installation.provider !== "dingtalk") {
       throw new SharedMcpError("group_share_provider_unsupported", "Group sharing is only available in DingTalk group conversations.");
     }
@@ -1947,10 +1991,7 @@ export class AdminService {
         : `将可选用账号「${name}」范围内的 MCP 服务与工具共享到本群（具体工具与读写另行选择并确认）。${name} 会在其 Console 看到这项共享，并可随时撤回。`;
       throw new AdminSharedMcpConfirmationError({ preview, changes: ["account_share"] });
     }
-    return revisionChecked(
-      () => this.#registry.setInstallationGroupSharing(installationId, { mode, sourceAccountId: requestedSource, pluginIds }, input.expectedRevision, actor, sharingOptions),
-      () => this.installation(installationId).revision,
-    );
+    return { sourceAccountId: requestedSource, pluginIds };
   }
 
   async setInstallationSharedMcp(
@@ -1959,7 +2000,98 @@ export class AdminService {
     actor?: AuditActor,
   ): Promise<ConversationInstallation> {
     const installation = this.installation(installationId);
-    const requested = normalizeSharedMcp(input.servers);
+    const next = await this.#planSharedMcp(installation, installation.shareSourceAccountId, input.servers, input.acknowledged ?? [], requestedMcpOf(installation.shareSource));
+    return this.#notifyPending(installation, revisionChecked(
+      () => this.#registry.setInstallationSharedMcp(installationId, next, input.expectedRevision, { actor: actor ?? this.#defaultActor(), acknowledged: input.acknowledged ?? [], platformOwnerAccountId: PLATFORM_OWNER_ACCOUNT_ID }),
+      () => this.installation(installationId).revision,
+    ));
+  }
+
+  /**
+   * The unified sharing write (R6-1): one source account (or the host's own scope), the plugins it shares and the MCP tools with the level
+   * each is asked to run at. `shareSource: null` clears everything. Raising a tool to write/high is confirmed at once only when it needs
+   * nobody else's consent (see `Registry.setInstallationShareSource`); otherwise it is pending and the source account is told.
+   */
+  async setInstallationShareSource(
+    installationId: string,
+    input: { shareSource: unknown; expectedRevision: number; acknowledged?: readonly string[] },
+    actor?: AuditActor,
+  ): Promise<ConversationInstallation> {
+    const installation = this.installation(installationId);
+    const acknowledged = input.acknowledged ?? [];
+    const auditActor = actor ?? this.#defaultActor();
+    const options = { actor: auditActor, acknowledged, platformOwnerAccountId: PLATFORM_OWNER_ACCOUNT_ID, legacyAudit: true };
+    if (input.shareSource === null) {
+      return this.#notifyPending(installation, revisionChecked(
+        () => this.#registry.setInstallationShareSource(installationId, null, input.expectedRevision, options),
+        () => this.installation(installationId).revision,
+      ));
+    }
+    const body = input.shareSource as { accountId?: unknown; plugins?: unknown; mcp?: unknown } | undefined;
+    if (typeof body !== "object" || body === null || Array.isArray(body)) throw new SharedMcpError("group_share_invalid", "shareSource must be an object or null.");
+    const accountId = body.accountId === undefined || body.accountId === null || body.accountId === "" ? null : body.accountId;
+    if (accountId !== null && typeof accountId !== "string") throw new SharedMcpError("group_share_invalid", "accountId must be a string or null.");
+    const levelOf = (value: unknown, what: string): ShareLevel => {
+      if (value === undefined) return "read";
+      if (value === "read" || value === "write" || value === "high") return value;
+      throw new SharedMcpError("group_share_invalid", `${what} must be read, write or high.`);
+    };
+    const pluginsRaw = body.plugins === undefined ? [] : body.plugins;
+    if (!Array.isArray(pluginsRaw)) throw new SharedMcpError("group_share_invalid", "plugins must be an array.");
+    const plugins = (pluginsRaw as unknown[]).map((item) => {
+      const entry = typeof item === "string" ? { pluginId: item } : item as { pluginId?: unknown; requestedLevel?: unknown } | null;
+      if (typeof entry?.pluginId !== "string") throw new SharedMcpError("group_share_invalid", "each plugin needs a pluginId.");
+      return { pluginId: entry.pluginId, requestedLevel: levelOf((entry as { requestedLevel?: unknown }).requestedLevel, "plugin requestedLevel") };
+    });
+    const mcpRaw = body.mcp === undefined ? [] : body.mcp;
+    if (!Array.isArray(mcpRaw)) throw new SharedMcpError("group_share_invalid", "mcp must be an array.");
+    if (plugins.length > 0 && mcpRaw.length > 0) {
+      throw new SharedMcpError("group_share_invalid", "Plugins and MCP tools cannot be shared in the same conversation yet.");
+    }
+    const mode = plugins.length > 0 ? "account" : "mcp";
+    const plan = await this.#planGroupSharing(installation, mode, { sourceAccountId: accountId, pluginIds: plugins.map((plugin) => plugin.pluginId), acknowledged });
+    const servers = (mcpRaw as unknown[]).map((item) => {
+      const entry = item as { serverId?: unknown; tools?: unknown } | null;
+      const tools = Array.isArray(entry?.tools) ? entry!.tools as unknown[] : [];
+      return {
+        serverId: entry?.serverId,
+        tools: tools.map((tool) => {
+          if (typeof tool === "string") return tool;
+          const t = tool as { name?: unknown; requestedLevel?: unknown; access?: unknown };
+          return { name: t.name, access: t.requestedLevel ?? t.access ?? "read" };
+        }),
+      };
+    });
+    const sameSource = installation.shareSourceAccountId === plan.sourceAccountId && installation.groupShareMode !== "none";
+    const mcp = servers.length === 0 ? [] : await this.#planSharedMcp(installation, plan.sourceAccountId, servers, acknowledged, sameSource ? requestedMcpOf(installation.shareSource) : []);
+    const next: InstallationShareSource = {
+      accountId: plan.sourceAccountId,
+      plugins: plugins.map((plugin) => ({ pluginId: plugin.pluginId, confirmedLevel: "read" as ShareLevel, requestedLevel: plugin.requestedLevel })),
+      mcp: mcp.map((entry) => ({
+        serverId: entry.serverId, fingerprint: entry.fingerprint, confirmedAt: entry.confirmedAt,
+        tools: entry.tools.map((tool) => ({ name: tool.name, level: tool.level, requestedLevel: tool.access, confirmedLevel: "read" as ShareLevel })),
+      })),
+      confirmations: [],
+    };
+    return this.#notifyPending(installation, revisionChecked(
+      () => this.#registry.setInstallationShareSource(installationId, next, input.expectedRevision, options),
+      () => this.installation(installationId).revision,
+    ));
+  }
+
+  /**
+   * Validates a shared-MCP request against the live upstream (tools exist and have the claimed tier, server writable for write
+   * shares, authenticated) and the acknowledgement it needs; returns the entries to store (each tool with its judged level). Never writes.
+   * `previous` is what was REQUESTED before (a pending write counts as requested, so re-saving it is not a new expansion).
+   */
+  async #planSharedMcp(
+    installation: ConversationInstallation,
+    sourceAccountId: string | null,
+    servers: unknown,
+    acknowledged: readonly string[],
+    previousRequested: readonly InstallationSharedMcpServer[],
+  ): Promise<PlannedSharedMcp[]> {
+    const requested = normalizeSharedMcp(servers);
     if (requested.length > 0) {
       if (installation.provider !== "dingtalk") {
         throw new SharedMcpError("shared_mcp_provider_unsupported", "Shared MCP tools are only available in DingTalk group conversations.");
@@ -1972,10 +2104,11 @@ export class AdminService {
       }
     }
     const source = this.#sharedMcpTools;
-    const scope = requested.length === 0 ? null : this.#sharedScope(installation);
+    const scope = requested.length === 0 ? null : this.#sharedScope({ shareSourceAccountId: sourceAccountId });
     const configs = scope?.configs ?? [];
     const labels = new Map<string, string>();
     const reasons = new Map<string, "destructive" | "external_send">();
+    const levels = new Map<string, ShareLevel>();
     const fingerprints = new Map<string, string>();
     for (const entry of requested) {
       const config = configs.find((item) => item.serverId === entry.serverId);
@@ -2004,6 +2137,7 @@ export class AdminService {
           throw new SharedMcpError("shared_mcp_tool_unknown", `Tool ${tool} does not exist on ${entry.serverId}.`, { serverId: entry.serverId, tool });
         }
         if (found.reason !== undefined) reasons.set(`${entry.serverId}\0${tool}`, found.reason);
+        levels.set(`${entry.serverId}\0${tool}`, found.level);
         if (access === "write" || access === "high") {
           if (config.readOnly !== false) {
             throw new SharedMcpError("shared_mcp_server_read_only", `MCP server ${entry.serverId} is read-only; its write tools cannot be shared.`, { serverId: entry.serverId, tool });
@@ -2026,13 +2160,13 @@ export class AdminService {
       labels.set(entry.serverId, config.label);
       fingerprints.set(entry.serverId, sharedMcpFingerprint(config));
     }
-    const previous = installation.sharedMcp;
+    const previous = previousRequested;
     // A changed upstream (URL or auth kind) is a new share even with the same tool names.
     const reconfirm = requested.some((entry) => {
       const before = previous.find((item) => item.serverId === entry.serverId);
       return before !== undefined && before.fingerprint !== fingerprints.get(entry.serverId);
     });
-    const acknowledged = input.acknowledged ?? [];
+    
     const rekeyed = (entry: (typeof requested)[number]) => previous.find((item) => item.serverId === entry.serverId)?.fingerprint !== fingerprints.get(entry.serverId);
     const writeExpansion = isWriteExpansion(previous, requested)
       || requested.some((entry) => entry.tools.some((tool) => tool.access !== "read") && rekeyed(entry));
@@ -2057,15 +2191,12 @@ export class AdminService {
       const unchanged = before !== undefined && entry.tools.every((tool) => before.tools.some((item) => item.name === tool.name && item.access === tool.access));
       return {
         serverId: entry.serverId,
-        tools: entry.tools,
+        tools: entry.tools.map((tool) => ({ ...tool, level: levels.get(`${entry.serverId}\0${tool.name}`) ?? tool.access })),
         fingerprint: fingerprints.get(entry.serverId)!,
         confirmedAt: unchanged && before !== undefined && before.fingerprint === fingerprints.get(entry.serverId) ? before.confirmedAt : now,
       };
     });
-    return revisionChecked(
-      () => this.#registry.setInstallationSharedMcp(installationId, next, input.expectedRevision, { actor: actor ?? this.#defaultActor(), acknowledged }),
-      () => this.installation(installationId).revision,
-    );
+    return next;
   }
 
   rebindInstallation(input: {

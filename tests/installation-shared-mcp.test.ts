@@ -215,7 +215,8 @@ test("write validation: shared_mcp_server_read_only and shared_mcp_tool_not_writ
 test("legacy string tool entries parse as read", () => {
   const f = setup();
   const db = new Database(f.paths.registryDb);
-  db.query("UPDATE installations SET shared_mcp_json=?").run(JSON.stringify([{ serverId: "quotes", tools: ["get_quote", { name: "submit_order", access: "write" }], fingerprint: "f", confirmedAt: 1 }]));
+  // A row written only through the legacy columns (older binary) still reads: share_source_json is NULL, mode follows group_share_mode.
+  db.query("UPDATE installations SET share_source_json=NULL, group_share_mode='mcp', shared_mcp_json=?").run(JSON.stringify([{ serverId: "quotes", tools: ["get_quote", { name: "submit_order", access: "write" }], fingerprint: "f", confirmedAt: 1 }]));
   db.close();
   expect(f.registry.getInstallation(f.id)!.sharedMcp[0]!.tools).toEqual([readGet, writeSubmit]);
 });

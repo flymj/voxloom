@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { resolvePaths } from "../src/config/paths.ts";
 import { writeSettings } from "../src/config/settings.ts";
 import { provisionDingTalkAccount } from "../src/accounts/dingtalk-provisioning.ts";
-import { Registry } from "../src/storage/registry.ts";
+import { Registry, REGISTRY_SCHEMA_VERSION } from "../src/storage/registry.ts";
 
 const cleanups: Array<() => void> = [];
 afterEach(() => { for (const c of cleanups.splice(0).reverse()) c(); });
@@ -58,7 +58,7 @@ test("a v69 registry opens at v70: app_users keeps its password users, sessions 
     DROP TABLE app_users_new; UPDATE schema_meta SET version=69;`);
   raw.close();
   const reopened = Registry.open(file); cleanups.push(() => reopened.close());
-  expect(reopened.schemaVersion()).toBe(70);
+  expect(reopened.schemaVersion()).toBe(REGISTRY_SCHEMA_VERSION); // v69 -> latest
   const accounts = reopened.accounts();
   expect(accounts.getSession(session.sessionToken, 1_700_000_000_001)?.username).toBe("alice");
   expect(accounts.origin(session.user.userId)).toBe("console");

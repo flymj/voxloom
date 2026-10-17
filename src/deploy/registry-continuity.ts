@@ -1,5 +1,7 @@
 import { Database } from "bun:sqlite";
 
+import type { InstallationShareSource } from "../domain.ts";
+import { parseSharedMcp, parseShareSource, parseStringList, shareSourceFromLegacy } from "../share-source.ts";
 import { canonicalDigest } from "../coding/canonical-digest.ts";
 
 interface AgentContinuityRow {
@@ -46,6 +48,11 @@ interface InstallationContinuityRow {
   reply_mode: string;
   task_mode: string;
   web_access: string;
+  share_source_json: string | null;
+  group_share_mode: string;
+  share_source_account_id: string | null;
+  shared_plugin_ids_json: string;
+  shared_mcp_json: string;
   enabled: number;
   revision: number;
 }
@@ -118,6 +125,8 @@ export interface RegistryContinuitySnapshot {
     replyMode: string;
     taskMode: string;
     webAccess: string;
+    /** Effective sharing (legacy columns of an older schema are folded into the same shape). */
+    shareSource: InstallationShareSource | null;
     enabled: boolean;
     revision: number;
   }>;
@@ -150,10 +159,17 @@ export function registryContinuitySnapshot(
     const taskModeProjection = tableHasColumn(db, "installations", "task_mode")
       ? "task_mode"
       : "'conversation' AS task_mode";
+    const shareProjection = [
+      tableHasColumn(db, "installations", "share_source_json") ? "share_source_json" : "NULL AS share_source_json",
+      tableHasColumn(db, "installations", "group_share_mode") ? "group_share_mode" : "'none' AS group_share_mode",
+      tableHasColumn(db, "installations", "share_source_account_id") ? "share_source_account_id" : "NULL AS share_source_account_id",
+      tableHasColumn(db, "installations", "shared_plugin_ids_json") ? "shared_plugin_ids_json" : "'[]' AS shared_plugin_ids_json",
+      tableHasColumn(db, "installations", "shared_mcp_json") ? "shared_mcp_json" : "'[]' AS shared_mcp_json",
+    ].join(",");
     const installations = db.query(`
       SELECT installation_id,workspace_id,provider,connection_id,conversation_id,
              agent_id,state,agent_revision_policy,pinned_agent_revision,
-             coding_workspace_id,reply_mode,${taskModeProjection},${webAccessProjection},enabled,revision
+             coding_workspace_id,reply_mode,${taskModeProjection},${webAccessProjection},${shareProjection},enabled,revision
       FROM installations ORDER BY installation_id
     `).all() as InstallationContinuityRow[];
     // Continuity measures effective configuration, not generated binding IDs.
@@ -213,6 +229,13 @@ export function registryContinuitySnapshot(
         replyMode: row.reply_mode,
         taskMode: row.task_mode,
         webAccess: row.web_access,
+        shareSource: row.share_source_json !== null
+          ? parseShareSource(row.share_source_json)
+          : shareSourceFromLegacy({
+            mode: row.group_share_mode === "mcp" || row.group_share_mode === "account" ? row.group_share_mode : "none",
+            sourceAccountId: row.share_source_account_id, pluginIds: parseStringList(row.shared_plugin_ids_json),
+            sharedMcp: parseSharedMcp(row.shared_mcp_json), now: 0,
+          }),
         enabled: row.enabled === 1,
         revision: row.revision,
       })),

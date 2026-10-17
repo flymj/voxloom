@@ -26,6 +26,9 @@ import {
   type ConversationInstallation,
   type GroupShareMode,
   type InstallationSharedMcpServer,
+  type InstallationShareSource,
+  type ShareConfirmation,
+  type ShareLevel,
   type InstallationRepositoryBinding,
   type DiscoveredConversation,
   type MessageEffectRecord,
@@ -50,6 +53,7 @@ import { TASK_GRANT_TABLES_DDL } from "../ops/task-grant-schema.ts";
 import { RobotSubscriptionStore, ROBOT_SUBSCRIPTION_TABLES_DDL } from "../ops/robot-subscription.ts";
 import { RobotOutboxStore, ROBOT_OUTBOX_TABLES_DDL } from "../ops/robot-outbox.ts";
 import { ACCOUNT_SCHEMA, AccountStore, upgradeAppUsersTable } from "../accounts/store.ts";
+import { parseSharedMcp, parseStringList, legacyViewOf, mcpShareItem, minShareLevel, parseShareSource, pendingShareItems, pluginShareItem, shareLevelRank, shareSourceFromLegacy, type PendingShareItem } from "../share-source.ts";
 import { assertConversationFacadeAgent, canFrontConversation } from "../qca/remote-agent.ts";
 import {
   executionNodeCreateSchema,
@@ -80,7 +84,7 @@ function foregroundInstallationId(scope: string): string | null {
   return /^([^:]+):foreground(?::|$)/u.exec(scope)?.[1] ?? null;
 }
 
-export const REGISTRY_SCHEMA_VERSION = 70;
+export const REGISTRY_SCHEMA_VERSION = 71;
 const SCHEMA_VERSION = REGISTRY_SCHEMA_VERSION;
 const ROUTINE_CONTROL_SCHEMA = `
 CREATE TABLE IF NOT EXISTS routine_run_grants(
@@ -492,6 +496,7 @@ CREATE TABLE IF NOT EXISTS installations(
   group_share_mode TEXT NOT NULL DEFAULT 'none',
   share_source_account_id TEXT,
   shared_plugin_ids_json TEXT NOT NULL DEFAULT '[]',
+  share_source_json TEXT,
   dream_time_override TEXT,
   enabled INTEGER NOT NULL,
   revision INTEGER NOT NULL,
@@ -824,6 +829,23 @@ export interface SharedMcpWriteDetail {
 }
 
 /** Who made a configuration change: the operator token, a signed-in account, the host itself, or a source account withdrawing its share. */
+/** Options of the single shareSource writer. */
+export interface ShareSourceWriteOptions {
+  actor?: AuditActor | undefined;
+  acknowledged?: readonly string[] | undefined;
+  /** The account id that counts as the platform owner: the operator may confirm shared writes of its identity. */
+  platformOwnerAccountId?: string | undefined;
+  /** Also write the legacy `installation.group_sharing` / `installation.shared_mcp` audit rows (the Console audit view reads them). */
+  legacyAudit?: boolean | undefined;
+}
+
+export class ShareItemError extends Error {
+  constructor(readonly code: "not_found" | "not_pending", readonly item?: string) {
+    super(code === "not_found" ? "share not found" : `share item is not pending: ${item ?? ""}`);
+    this.name = "ShareItemError";
+  }
+}
+
 export interface AuditActor { kind: "operator" | "account" | "system" | "source_withdrawn"; id?: string | undefined }
 
 /** One persisted MCP tool-call decision (`mcp_audit`): every outcome of every tier, written by the mount's audit sink. */
@@ -1270,6 +1292,7 @@ interface InstallationRow {
   group_share_mode: string;
   share_source_account_id: string | null;
   shared_plugin_ids_json: string;
+  share_source_json: string | null;
   dream_time_override: string | null;
   enabled: number;
   revision: number;
@@ -1666,6 +1689,14 @@ function installationFromRow(
       `invalid persisted Agent revision policy ${row.agent_revision_policy}`,
     );
   }
+  // A row written only through the legacy columns (an older binary, a raw update) still reads as the same share.
+  const legacyMode: GroupShareMode = row.group_share_mode === "mcp" || row.group_share_mode === "account" ? row.group_share_mode : "none";
+  const shareSource = row.share_source_json !== null && row.share_source_json !== undefined
+    ? parseShareSource(row.share_source_json)
+    : shareSourceFromLegacy({
+      mode: legacyMode, sourceAccountId: row.share_source_account_id ?? null, pluginIds: parseStringList(row.shared_plugin_ids_json),
+      sharedMcp: parseSharedMcp(row.shared_mcp_json), now: 0,
+    });
   return {
     installationId: row.installation_id,
     bindingEpoch: row.binding_epoch,
@@ -1683,54 +1714,12 @@ function installationFromRow(
     replyMode: row.reply_mode === "adaptive" ? "adaptive" : "mention_only",
     taskMode: row.task_mode === "private_task" ? "private_task" : "conversation",
     webAccess: isInstallationWebAccess(row.web_access) ? row.web_access : "inherit",
-    sharedMcp: parseSharedMcp(row.shared_mcp_json),
-    groupShareMode: row.group_share_mode === "mcp" || row.group_share_mode === "account" ? row.group_share_mode : "none",
-    shareSourceAccountId: row.share_source_account_id ?? null,
-    sharedPluginIds: parseStringList(row.shared_plugin_ids_json),
+    shareSource,
+    ...legacyViewOf(shareSource),
     dreamTimeOverride: row.dream_time_override,
     enabled: row.state === "active" && row.enabled === 1,
     revision: row.revision,
   };
-}
-
-function parseStringList(raw: string | null | undefined): string[] {
-  if (typeof raw !== "string") return [];
-  try {
-    const parsed = JSON.parse(raw) as unknown;
-    return Array.isArray(parsed) ? parsed.filter((v): v is string => typeof v === "string") : [];
-  } catch {
-    return [];
-  }
-}
-
-function parseSharedMcp(raw: string | null | undefined): InstallationSharedMcpServer[] {
-  if (typeof raw !== "string") return [];
-  try {
-    const parsed = JSON.parse(raw) as unknown;
-    if (!Array.isArray(parsed)) return [];
-    const servers: InstallationSharedMcpServer[] = [];
-    for (const item of parsed as unknown[]) {
-      if (typeof item !== "object" || item === null) continue;
-      const { serverId, tools, fingerprint, confirmedAt } = item as Record<string, unknown>;
-      if (typeof serverId !== "string" || typeof fingerprint !== "string" || typeof confirmedAt !== "number") continue;
-      if (!Array.isArray(tools)) continue;
-      // Legacy rows stored plain tool names, which were always read.
-      const parsedTools: InstallationSharedMcpServer["tools"] = [];
-      let valid = true;
-      for (const tool of tools as unknown[]) {
-        const entry = tool as { name?: unknown; access?: unknown } | null;
-        if (typeof tool === "string") parsedTools.push({ name: tool, access: "read" });
-        else if (typeof entry === "object" && entry !== null && typeof entry.name === "string" && (entry.access === "read" || entry.access === "write" || entry.access === "high")) {
-          parsedTools.push({ name: entry.name, access: entry.access });
-        } else valid = false;
-      }
-      if (!valid) continue;
-      servers.push({ serverId, tools: parsedTools, fingerprint, confirmedAt });
-    }
-    return servers;
-  } catch {
-    return [];
-  }
 }
 
 function parseAllowedPathLiterals(raw: string | null): string[] | null {
@@ -3232,6 +3221,23 @@ export class Registry {
         if (current === 69) {
           // app_users (nullable password_hash, origin) was rebuilt by upgradeAppUsersTable before this transaction; account_audit comes from SCHEMA.
           current = 70;
+        }
+        if (current === 70) {
+          // R6-1: one shareSource per installation. Today's mode/source/plugins/shared MCP map 1:1 (none -> NULL); the legacy columns stay,
+          // kept in sync by the single writer, for downgrades.
+          addColumnIfMissing(db, "installations", "share_source_json", "TEXT");
+          const now = Date.now();
+          const rows = db.query("SELECT installation_id,group_share_mode,share_source_account_id,shared_plugin_ids_json,shared_mcp_json FROM installations").all() as
+            { installation_id: string; group_share_mode: string; share_source_account_id: string | null; shared_plugin_ids_json: string; shared_mcp_json: string }[];
+          for (const row of rows) {
+            const mode: GroupShareMode = row.group_share_mode === "mcp" || row.group_share_mode === "account" ? row.group_share_mode : "none";
+            const source = shareSourceFromLegacy({
+              mode, sourceAccountId: row.share_source_account_id, pluginIds: parseStringList(row.shared_plugin_ids_json),
+              sharedMcp: parseSharedMcp(row.shared_mcp_json), now,
+            });
+            db.query("UPDATE installations SET share_source_json=? WHERE installation_id=?").run(source === null ? null : JSON.stringify(source), row.installation_id);
+          }
+          current = 71;
         }
         if (current !== stored.version) {
           db.query("UPDATE schema_meta SET version=? WHERE singleton=1").run(current);
@@ -5236,7 +5242,7 @@ export class Registry {
             `UPDATE installations
              SET agent_id=?,binding_epoch=binding_epoch+1,state='active',agent_revision_policy=?,
                  pinned_agent_revision=?,coding_workspace_id=?,dream_time_override=?,enabled=1,
-                 shared_mcp_json='[]',group_share_mode='none',share_source_account_id=NULL,shared_plugin_ids_json='[]',revision=revision+1,updated_at=?
+                 shared_mcp_json='[]',group_share_mode='none',share_source_account_id=NULL,shared_plugin_ids_json='[]',share_source_json=NULL,revision=revision+1,updated_at=?
              WHERE installation_id=? AND revision=?`,
           )
           .run(
@@ -5402,30 +5408,301 @@ export class Registry {
     }).immediate();
   }
 
+  /**
+   * The single writer of an installation's sharing (R6-1). `input` states what is requested; the confirmed level of every item is
+   * decided here, never taken from the caller:
+   *  - an item keeps its previous confirmed level (capped at the new request) while the server fingerprint is unchanged, else `read`;
+   *  - a raise to write/high is confirmed at once when it needs nobody else's consent (host scope, the acting account is the source,
+   *    or the operator acting for the platform owner), otherwise it stays `requestedLevel > confirmedLevel` (pending) until the source
+   *    account confirms through `confirmShareItems`.
+   * The legacy columns are rewritten from the derived view in the same statement (until R6-2 removes their readers).
+   */
+  setInstallationShareSource(
+    installationId: string,
+    input: InstallationShareSource | null,
+    expectedRevision: number,
+    options: ShareSourceWriteOptions = {},
+  ): ConversationInstallation {
+    return this.db.transaction(() => this.#writeShareSource(installationId, input, expectedRevision, options).installation).immediate();
+  }
+
+  #writeShareSource(
+    installationId: string,
+    input: InstallationShareSource | null,
+    expectedRevision: number,
+    options: ShareSourceWriteOptions,
+  ): { installation: ConversationInstallation; pending: PendingShareItem[] } {
+    const current = this.getInstallation(installationId);
+    if (current === null || current.revision !== expectedRevision) {
+      throw new RevisionConflictError("binding revision conflict");
+    }
+    const now = Date.now();
+    const actor = options.actor;
+    const events: Array<{ action: string; detail: Record<string, unknown> }> = [];
+    const by = { kind: actor?.kind ?? "system", ...(actor?.id === undefined ? {} : { id: actor.id }) };
+    let next: InstallationShareSource | null = null;
+    if (input !== null) {
+      const prev = current.shareSource;
+      const sameAccount = prev !== null && prev.accountId === input.accountId;
+      const immediate = input.accountId === null
+        || (actor?.kind === "account" && actor.id === input.accountId)
+        || (actor?.kind === "operator" && options.platformOwnerAccountId !== undefined && input.accountId === options.platformOwnerAccountId);
+      const confirmedBy: ShareConfirmation["confirmedBy"] = actor?.kind === "account" ? { kind: "account", ...(actor.id === undefined ? {} : { id: actor.id }) }
+        : { kind: "operator", ...(actor?.id === undefined ? {} : { id: actor.id }) };
+      const confirmations: ShareConfirmation[] = [];
+      const keep = (item: string, level: ShareLevel, fingerprint: string): void => {
+        // A lowered request keeps the original consent, re-stated at the lower level.
+        const old = sameAccount ? prev!.confirmations.find((c) => c.item === item && c.fingerprint === fingerprint && shareLevelRank(c.level) >= shareLevelRank(level)) : undefined;
+        if (old !== undefined) confirmations.push(old.level === level ? old : { ...old, level });
+      };
+      const mcp = input.mcp.map((entry) => {
+        const before = sameAccount ? prev!.mcp.find((item) => item.serverId === entry.serverId) : undefined;
+        const sameFingerprint = before !== undefined && before.fingerprint === entry.fingerprint;
+        const tools = entry.tools.map((tool) => {
+          const old = sameFingerprint ? before!.tools.find((item) => item.name === tool.name) : undefined;
+          const item = mcpShareItem(entry.serverId, tool.name);
+          let confirmedLevel: ShareLevel = old === undefined ? "read" : minShareLevel(old.confirmedLevel, tool.requestedLevel);
+          if (shareLevelRank(tool.requestedLevel) > shareLevelRank(confirmedLevel)) {
+            if (old?.requestedLevel !== tool.requestedLevel) {
+              events.push({ action: "share.requested", detail: { item, level: tool.requestedLevel, by, fingerprint: entry.fingerprint } });
+            }
+            if (immediate) {
+              confirmedLevel = tool.requestedLevel;
+              confirmations.push({ item, level: confirmedLevel, confirmedBy, confirmedAt: now, fingerprint: entry.fingerprint });
+              events.push({ action: "share.confirmed", detail: { item, level: confirmedLevel, confirmedBy, fingerprint: entry.fingerprint } });
+            }
+          }
+          if (confirmedLevel !== "read" && !confirmations.some((c) => c.item === item)) keep(item, confirmedLevel, entry.fingerprint);
+          return { name: tool.name, level: tool.level, requestedLevel: tool.requestedLevel, confirmedLevel };
+        });
+        return { serverId: entry.serverId, fingerprint: entry.fingerprint, ...(entry.confirmedAt === undefined ? {} : { confirmedAt: entry.confirmedAt }), tools };
+      });
+      const plugins = input.plugins.map((plugin) => {
+        const old = sameAccount ? prev!.plugins.find((item) => item.pluginId === plugin.pluginId) : undefined;
+        const item = pluginShareItem(plugin.pluginId);
+        const requestedLevel: ShareLevel = plugin.requestedLevel ?? old?.requestedLevel ?? "read";
+        let confirmedLevel: ShareLevel = old === undefined ? "read" : minShareLevel(old.confirmedLevel, requestedLevel);
+        if (shareLevelRank(requestedLevel) > shareLevelRank(confirmedLevel)) {
+          if ((old?.requestedLevel ?? "read") !== requestedLevel) events.push({ action: "share.requested", detail: { item, level: requestedLevel, by, fingerprint: "" } });
+          if (immediate) {
+            confirmedLevel = requestedLevel;
+            confirmations.push({ item, level: confirmedLevel, confirmedBy, confirmedAt: now, fingerprint: "" });
+            events.push({ action: "share.confirmed", detail: { item, level: confirmedLevel, confirmedBy, fingerprint: "" } });
+          }
+        }
+        if (confirmedLevel !== "read" && !confirmations.some((c) => c.item === item)) keep(item, confirmedLevel, "");
+        return { pluginId: plugin.pluginId, confirmedLevel, ...(requestedLevel === confirmedLevel && plugin.requestedLevel === undefined ? {} : { requestedLevel }) };
+      });
+      next = { accountId: input.accountId, plugins, mcp, confirmations, ...(input.legacyAccountMode === true && plugins.length === 0 ? { legacyAccountMode: true as const } : {}) };
+    } else if (current.shareSource !== null) {
+      events.push({ action: "share.withdrawn", detail: { by } });
+    }
+    const view = legacyViewOf(next);
+    const changed = this.db
+      .query(
+        `UPDATE installations
+         SET share_source_json=?,group_share_mode=?,share_source_account_id=?,shared_plugin_ids_json=?,shared_mcp_json=?,
+             revision=revision+1,updated_at=?
+         WHERE installation_id=? AND revision=?`,
+      )
+      .run(next === null ? null : JSON.stringify(next), view.groupShareMode, view.shareSourceAccountId, JSON.stringify(view.sharedPluginIds),
+        JSON.stringify(view.sharedMcp), now, installationId, expectedRevision);
+    if (Number(changed.changes) !== 1) {
+      throw new RevisionConflictError("binding revision conflict");
+    }
+    const installation = this.getInstallation(installationId)!;
+    for (const event of events) this.audit(event.action, "installation", installationId, { ...event.detail, revision: installation.revision }, actor);
+    if (options.legacyAudit === true) {
+      const acknowledged = [...(options.acknowledged ?? [])];
+      this.audit(GROUP_SHARING_ACTION, "installation", installationId, {
+        mode: view.groupShareMode, sourceAccountId: view.shareSourceAccountId, pluginIds: view.sharedPluginIds,
+        by: actor?.id ?? actor?.kind ?? "operator", acknowledged, account_share: acknowledged.includes("account_share"), revision: installation.revision,
+      }, actor);
+      if (view.sharedMcp.length > 0 || current.sharedMcp.length > 0) {
+        this.audit("installation.shared_mcp", "installation", installationId, {
+          servers: (input?.mcp ?? []).map((entry) => ({ serverId: entry.serverId, tools: entry.tools.map((tool) => ({ name: tool.name, access: tool.requestedLevel })), fingerprint: entry.fingerprint, confirmedAt: entry.confirmedAt })),
+          acknowledged, revision: installation.revision,
+        }, actor);
+      }
+    }
+    const before = new Set(pendingShareItems(current.shareSource).map((item) => `${item.item}:${item.level}`));
+    return { installation, pending: pendingShareItems(installation.shareSource).filter((item) => !before.has(`${item.item}:${item.level}`)) };
+  }
+
+  /** Like `setInstallationShareSource`, also telling which items just became pending (for the owner notification). */
+  setInstallationShareSourceDetailed(
+    installationId: string,
+    input: InstallationShareSource | null,
+    expectedRevision: number,
+    options: ShareSourceWriteOptions = {},
+  ): { installation: ConversationInstallation; newlyPending: PendingShareItem[] } {
+    const result = this.db.transaction(() => this.#writeShareSource(installationId, input, expectedRevision, options)).immediate();
+    return { installation: result.installation, newlyPending: result.pending };
+  }
+
+  /** The source account's consent: pending items named in `items` (with exactly their requested level) become confirmed. */
+  confirmShareItems(
+    installationId: string,
+    accountId: string,
+    items: readonly { item: string; level: ShareLevel }[],
+    options: { acknowledged?: readonly string[] | undefined } = {},
+  ): ConversationInstallation {
+    return this.db.transaction(() => {
+      const current = this.getInstallation(installationId);
+      const source = current?.shareSource ?? null;
+      if (current === null || source === null || source.accountId !== accountId) throw new ShareItemError("not_found");
+      const now = Date.now();
+      const actor: AuditActor = { kind: "account", id: accountId };
+      const confirmations = [...source.confirmations];
+      const events: Array<{ action: string; detail: Record<string, unknown> }> = [];
+      const wanted = new Map(items.map((item) => [item.item, item.level] as const));
+      for (const [item, level] of wanted) {
+        const pending = pendingShareItems(source).find((candidate) => candidate.item === item);
+        if (pending === undefined || pending.level !== level) throw new ShareItemError("not_pending", item);
+      }
+      const next: InstallationShareSource = {
+        ...source,
+        plugins: source.plugins.map((plugin) => {
+          const level = wanted.get(pluginShareItem(plugin.pluginId));
+          if (level === undefined) return plugin;
+          confirmations.push({ item: pluginShareItem(plugin.pluginId), level, confirmedBy: { kind: "account", id: accountId }, confirmedAt: now, fingerprint: "" });
+          events.push({ action: "share.confirmed", detail: { item: pluginShareItem(plugin.pluginId), level, confirmedBy: actor, fingerprint: "", acknowledged: [...(options.acknowledged ?? [])] } });
+          return { ...plugin, confirmedLevel: level };
+        }),
+        mcp: source.mcp.map((entry) => ({
+          ...entry,
+          tools: entry.tools.map((tool) => {
+            const item = mcpShareItem(entry.serverId, tool.name);
+            const level = wanted.get(item);
+            if (level === undefined) return tool;
+            const at = confirmations.findIndex((c) => c.item === item);
+            if (at >= 0) confirmations.splice(at, 1);
+            confirmations.push({ item, level, confirmedBy: { kind: "account", id: accountId }, confirmedAt: now, fingerprint: entry.fingerprint });
+            events.push({ action: "share.confirmed", detail: { item, level, confirmedBy: actor, fingerprint: entry.fingerprint, acknowledged: [...(options.acknowledged ?? [])] } });
+            return { ...tool, confirmedLevel: level };
+          }),
+        })),
+        confirmations,
+      };
+      return this.#storeShareSource(current, next, events, actor);
+    }).immediate();
+  }
+
+  /** The source account refuses pending items: the request is withdrawn down to what is confirmed. */
+  declineShareItems(installationId: string, accountId: string, items: readonly { item: string }[]): ConversationInstallation {
+    return this.db.transaction(() => {
+      const current = this.getInstallation(installationId);
+      const source = current?.shareSource ?? null;
+      if (current === null || source === null || source.accountId !== accountId) throw new ShareItemError("not_found");
+      const actor: AuditActor = { kind: "account", id: accountId };
+      const events: Array<{ action: string; detail: Record<string, unknown> }> = [];
+      const wanted = new Set(items.map((item) => item.item));
+      const pending = pendingShareItems(source);
+      for (const item of wanted) if (!pending.some((candidate) => candidate.item === item)) throw new ShareItemError("not_pending", item);
+      const next: InstallationShareSource = {
+        ...source,
+        plugins: source.plugins.map((plugin) => {
+          const item = pluginShareItem(plugin.pluginId);
+          if (!wanted.has(item)) return plugin;
+          events.push({ action: "share.declined", detail: { item, level: plugin.requestedLevel, by: actor } });
+          return { pluginId: plugin.pluginId, confirmedLevel: plugin.confirmedLevel };
+        }),
+        mcp: source.mcp.map((entry) => ({
+          ...entry,
+          tools: entry.tools.map((tool) => {
+            const item = mcpShareItem(entry.serverId, tool.name);
+            if (!wanted.has(item)) return tool;
+            events.push({ action: "share.declined", detail: { item, level: tool.requestedLevel, by: actor } });
+            return { ...tool, requestedLevel: tool.confirmedLevel };
+          }),
+        })),
+      };
+      return this.#storeShareSource(current, next, events, actor);
+    }).immediate();
+  }
+
+  /**
+   * A shared server's fingerprint no longer matches what its confirmations were given for: every confirmed write/high tool falls back to
+   * `read`, its confirmation is dropped and `share.confirmation_invalidated` is audited. Returns the invalidated items (empty = nothing to do).
+   */
+  invalidateShareConfirmations(installationId: string, serverId: string, reason: string): { installation: ConversationInstallation; items: string[] } | null {
+    return this.db.transaction(() => {
+      const current = this.getInstallation(installationId);
+      const source = current?.shareSource ?? null;
+      const entry = source?.mcp.find((item) => item.serverId === serverId);
+      if (current === null || source === null || entry === undefined || !entry.tools.some((tool) => tool.confirmedLevel !== "read")) return null;
+      const events: Array<{ action: string; detail: Record<string, unknown> }> = [];
+      const dropped = new Set<string>();
+      const next: InstallationShareSource = {
+        ...source,
+        mcp: source.mcp.map((candidate) => candidate.serverId !== serverId ? candidate : {
+          ...candidate,
+          tools: candidate.tools.map((tool) => {
+            if (tool.confirmedLevel === "read") return tool;
+            const item = mcpShareItem(serverId, tool.name);
+            dropped.add(item);
+            events.push({ action: "share.confirmation_invalidated", detail: { item, reason, level: tool.confirmedLevel } });
+            return { ...tool, confirmedLevel: "read" as ShareLevel };
+          }),
+        }),
+      };
+      next.confirmations = source.confirmations.filter((c) => !dropped.has(c.item));
+      const installation = this.#storeShareSource(current, next, events, { kind: "system" });
+      return { installation, items: [...dropped] };
+    }).immediate();
+  }
+
+  /** Persists a changed shareSource (and its legacy mirror) for confirm/decline/invalidate; bumps the revision. */
+  #storeShareSource(
+    current: ConversationInstallation,
+    next: InstallationShareSource,
+    events: Array<{ action: string; detail: Record<string, unknown> }>,
+    actor: AuditActor,
+  ): ConversationInstallation {
+    const view = legacyViewOf(next);
+    const changed = this.db
+      .query(
+        `UPDATE installations
+         SET share_source_json=?,group_share_mode=?,share_source_account_id=?,shared_plugin_ids_json=?,shared_mcp_json=?,
+             revision=revision+1,updated_at=?
+         WHERE installation_id=? AND revision=?`,
+      )
+      .run(JSON.stringify(next), view.groupShareMode, view.shareSourceAccountId, JSON.stringify(view.sharedPluginIds), JSON.stringify(view.sharedMcp),
+        Date.now(), current.installationId, current.revision);
+    if (Number(changed.changes) !== 1) throw new RevisionConflictError("binding revision conflict");
+    const installation = this.getInstallation(current.installationId)!;
+    for (const event of events) this.audit(event.action, "installation", current.installationId, { ...event.detail, revision: installation.revision }, actor);
+    return installation;
+  }
+
+  /** Adapter: the old `shared_mcp` body (servers with per-tool access) as a shareSource write; keeps the legacy audit row. */
   setInstallationSharedMcp(
     installationId: string,
-    servers: readonly InstallationSharedMcpServer[],
+    servers: readonly (Omit<InstallationSharedMcpServer, "tools"> & { tools: Array<{ name: string; access: ShareLevel; level?: ShareLevel | undefined }> })[],
     expectedRevision: number,
-    options: { actor?: AuditActor | undefined; acknowledged?: readonly string[] | undefined } = {},
+    options: ShareSourceWriteOptions = {},
   ): ConversationInstallation {
     return this.db.transaction(() => {
       const current = this.getInstallation(installationId);
       if (current === null || current.revision !== expectedRevision) {
         throw new RevisionConflictError("binding revision conflict");
       }
-      const changed = this.db
-        .query(
-          `UPDATE installations
-           SET shared_mcp_json=?,revision=revision+1,updated_at=?
-           WHERE installation_id=? AND revision=?`,
-        )
-        .run(JSON.stringify(servers), Date.now(), installationId, expectedRevision);
-      if (Number(changed.changes) !== 1) {
-        throw new RevisionConflictError("binding revision conflict");
-      }
-      const installation = this.getInstallation(installationId)!;
+      const base = current.shareSource;
+      const input: InstallationShareSource = {
+        accountId: base?.accountId ?? current.shareSourceAccountId,
+        plugins: base?.plugins ?? [],
+        mcp: servers.map((server) => ({
+          serverId: server.serverId, fingerprint: server.fingerprint, confirmedAt: server.confirmedAt,
+          tools: server.tools.map((tool) => ({
+            name: tool.name, level: tool.level ?? base?.mcp.find((s) => s.serverId === server.serverId)?.tools.find((t) => t.name === tool.name)?.level ?? tool.access,
+            requestedLevel: tool.access, confirmedLevel: "read" as ShareLevel,
+          })),
+        })),
+        confirmations: base?.confirmations ?? [],
+      };
+      const { installation } = this.#writeShareSource(installationId, input, expectedRevision, options);
       this.audit("installation.shared_mcp", "installation", installationId, {
-        servers: servers.map((server) => ({ serverId: server.serverId, tools: server.tools, fingerprint: server.fingerprint, confirmedAt: server.confirmedAt })),
+        servers: servers.map((server) => ({ serverId: server.serverId, tools: server.tools.map((tool) => ({ name: tool.name, access: tool.access })), fingerprint: server.fingerprint, confirmedAt: server.confirmedAt })),
         acknowledged: [...(options.acknowledged ?? [])],
         revision: installation.revision,
       }, options.actor);
@@ -5433,12 +5710,13 @@ export class Registry {
     }).immediate();
   }
 
+  /** Adapter: the old group-sharing body (mode, source, plugin ids) as a shareSource write; keeps the legacy audit row. */
   setInstallationGroupSharing(
     installationId: string,
     sharing: { mode: GroupShareMode; sourceAccountId: string | null; pluginIds: readonly string[] },
     expectedRevision: number,
     by: string,
-    options: { actor?: AuditActor | undefined; acknowledged?: readonly string[] | undefined } = {},
+    options: ShareSourceWriteOptions = {},
   ): ConversationInstallation {
     return this.db.transaction(() => {
       const current = this.getInstallation(installationId);
@@ -5448,18 +5726,18 @@ export class Registry {
       const sourceAccountId = sharing.mode === "none" ? null : sharing.sourceAccountId;
       const pluginIds = sharing.mode === "account" ? [...new Set(sharing.pluginIds)] : [];
       const clearMcp = sharing.mode === "none" || sourceAccountId !== current.shareSourceAccountId;
-      const changed = this.db
-        .query(
-          `UPDATE installations
-           SET group_share_mode=?,share_source_account_id=?,shared_plugin_ids_json=?,
-               ${clearMcp ? "shared_mcp_json='[]'," : ""}revision=revision+1,updated_at=?
-           WHERE installation_id=? AND revision=?`,
-        )
-        .run(sharing.mode, sourceAccountId, JSON.stringify(pluginIds), Date.now(), installationId, expectedRevision);
-      if (Number(changed.changes) !== 1) {
-        throw new RevisionConflictError("binding revision conflict");
-      }
-      const installation = this.getInstallation(installationId)!;
+      const base = current.shareSource;
+      const input: InstallationShareSource | null = sharing.mode === "none" ? null : {
+        accountId: sourceAccountId,
+        plugins: pluginIds.map((pluginId) => {
+          const old = base?.accountId === sourceAccountId ? base.plugins.find((plugin) => plugin.pluginId === pluginId) : undefined;
+          return { pluginId, confirmedLevel: "read" as ShareLevel, ...(old?.requestedLevel === undefined ? {} : { requestedLevel: old.requestedLevel }) };
+        }),
+        mcp: clearMcp || base === null ? [] : base.mcp,
+        confirmations: base?.confirmations ?? [],
+        ...(sharing.mode === "account" && pluginIds.length === 0 ? { legacyAccountMode: true as const } : {}),
+      };
+      const { installation } = this.#writeShareSource(installationId, input, expectedRevision, options);
       this.audit(GROUP_SHARING_ACTION, "installation", installationId, {
         mode: sharing.mode,
         sourceAccountId,
@@ -5546,7 +5824,7 @@ export class Registry {
           `UPDATE installations
            SET agent_id=?,binding_epoch=binding_epoch+1,state='active',agent_revision_policy=?,
                pinned_agent_revision=?,coding_workspace_id=?,dream_time_override=?,enabled=1,
-               shared_mcp_json='[]',group_share_mode='none',share_source_account_id=NULL,shared_plugin_ids_json='[]',revision=revision+1,updated_at=?
+               shared_mcp_json='[]',group_share_mode='none',share_source_account_id=NULL,shared_plugin_ids_json='[]',share_source_json=NULL,revision=revision+1,updated_at=?
            WHERE installation_id=? AND revision=?`,
         )
         .run(
@@ -8175,7 +8453,7 @@ export class Registry {
       const changed = this.db
         .query(
           `UPDATE installations
-           SET state=?,enabled=?,${state === "unbound_retained" ? "shared_mcp_json='[]',group_share_mode='none',share_source_account_id=NULL,shared_plugin_ids_json='[]'," : ""}revision=revision+1,updated_at=?
+           SET state=?,enabled=?,${state === "unbound_retained" ? "shared_mcp_json='[]',group_share_mode='none',share_source_account_id=NULL,shared_plugin_ids_json='[]',share_source_json=NULL," : ""}revision=revision+1,updated_at=?
            WHERE installation_id=? AND revision=?`,
         )
         .run(

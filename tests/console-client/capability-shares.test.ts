@@ -94,3 +94,49 @@ test("a failing grants read leaves MCP and plugin shares working", async () => {
   });
   await h.page.refresh(); await flush(); expect(h.page.node.textContent).toContain("销售群"); expect(h.page.node.textContent).not.toContain("Skill"); h.dispose();
 });
+
+// R6-1: 待确认 block with 同意 / 拒绝 per item.
+const pendingShare = (): any[] => [{
+  installationId: "i-p", conversationName: "财务群", agentName: "财务助手", mode: "mcp", pluginIds: [],
+  sharedMcp: [{ serverId: "erp", tools: [{ name: "list_invoices", access: "read", requestedLevel: "read" }, { name: "pay_invoice", access: "read", requestedLevel: "write" }, { name: "void_invoice", access: "write", requestedLevel: "write" }] }],
+  pending: [{ item: "mcp:erp/pay_invoice", level: "write", confirmedLevel: "read" }],
+  confirmations: [{ item: "mcp:erp/void_invoice", level: "write", confirmedBy: { kind: "account", id: "me" }, confirmedAt: 1_700_000_000_000, fingerprint: "f" }],
+  lastChange: null, recentUse: [],
+}];
+// the row button and the dialog button share a label; the dialog is appended last
+const dialogButton = (h: any, text: string) => h.document.body.querySelectorAll("button").filter((n: any) => n.textContent === text).pop();
+async function openPending(post: (path: string, body: any) => void = () => {}) {
+  let rows = pendingShare();
+  const h = await featureHarness("./features/capability-shares/index.ts", "createCapabilitySharesPage", async (path, options) => {
+    if (options?.method === "POST") { post(path, options.body); rows = []; return {}; }
+    if (path === PATH) return { shares: rows };
+    throw new Error("unexpected " + path);
+  });
+  await h.page.refresh(); await flush();
+  h.page.node.querySelectorAll("tr").find((tr: any) => tr.textContent.includes("财务群")).click(); await flush();
+  return h;
+}
+test("a 待确认 block lists each pending item with the §9.1 wording and the confirmed write items below", async () => {
+  const h = await openPending(); const text = h.page.node.textContent;
+  expect(text).toContain("待确认"); expect(text).toContain("erp/pay_invoice"); expect(text).toContain("同意后群里任何成员都能以你的身份执行这些写操作，不会再逐次询问你");
+  expect(text).toContain("1 项待你确认"); expect(text).toContain("已确认的写操作"); expect(text).toContain("erp/void_invoice");
+  expect(h.page.node.querySelectorAll("button").map((b: any) => b.textContent)).toEqual(expect.arrayContaining(["同意", "拒绝"]));
+  h.dispose();
+});
+test("同意 asks first with the wording, then posts confirm with the item, its level and the acknowledgement", async () => {
+  const posted: Array<[string, any]> = [];
+  const h = await openPending((path, body) => posted.push([path, body]));
+  h.button("同意").click(); await flush();
+  expect(h.document.body.textContent).toContain("同意后群里任何成员都能以你的身份执行这些写操作，不会再逐次询问你");
+  dialogButton(h, "取消").click(); await flush(); expect(posted).toEqual([]);
+  h.button("同意").click(); await flush(); dialogButton(h, "同意").click(); await flush();
+  expect(posted).toEqual([[`${PATH}/i-p/confirm`, { items: [{ item: "mcp:erp/pay_invoice", level: "write" }], acknowledged: ["share_write"] }]]);
+  h.dispose();
+});
+test("拒绝 posts decline with just the item", async () => {
+  const posted: Array<[string, any]> = [];
+  const h = await openPending((path, body) => posted.push([path, body]));
+  h.button("拒绝").click(); await flush(); dialogButton(h, "拒绝").click(); await flush();
+  expect(posted).toEqual([[`${PATH}/i-p/decline`, { items: [{ item: "mcp:erp/pay_invoice" }] }]]);
+  h.dispose();
+});

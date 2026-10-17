@@ -1,7 +1,9 @@
 import { accountFailure, accountJson, AccountHttpError } from "./http.ts";
 import type { AccountUser } from "./store.ts";
 import type { ConversationInstallation, GroupShareMode } from "../domain.ts";
-import { RevisionConflictError, type Registry, type SharedMcpWriteRecord } from "../storage/registry.ts";
+import { RevisionConflictError, ShareItemError, type Registry, type SharedMcpWriteRecord } from "../storage/registry.ts";
+import { pendingShareItems } from "../share-source.ts";
+import type { ShareConfirmation, ShareLevel } from "../domain.ts";
 
 const PREFIX = "/api/auth/v1/capability-shares";
 const USE_LIMIT = 10;
@@ -18,8 +20,13 @@ export interface CapabilityShareView {
     label: string;
     /** Which stored secrets this group's calls use: last4 and update time only, never values. */
     credential: SharedCredentialInfo | null;
-    tools: { name: string; access: "read" | "write" | "high" }[];
+    /** `access` is the confirmed level (what the group can run now); `requestedLevel` what the operator asked for; `level` the tool's judged level. */
+    tools: { name: string; access: "read" | "write" | "high"; requestedLevel: ShareLevel; level: ShareLevel }[];
   }>;
+  /** Items the operator asked to run under this account's identity that wait for its confirmation. */
+  pending: Array<{ item: string; level: ShareLevel; confirmedLevel: ShareLevel }>;
+  /** Write/high items already confirmed (who and when). */
+  confirmations: ShareConfirmation[];
   lastChange: { by: string; at: number } | null;
   /**
    * MCP mode: the latest shared write audit rows. Account mode: the latest delegated tasks this account ran for the group
@@ -37,7 +44,7 @@ export interface AccountShareUse { auditId: string; taskId: string; createdAt: n
 export interface CapabilitySharesOptions {
   auth: { user(request: Request): AccountUser | null };
   /** Platform registry: the only place a source account is named. */
-  registry: Pick<Registry, "listInstallationsSharedFrom" | "getInstallation" | "getDiscovered" | "getAgent" | "latestGroupSharingChange" | "listSharedMcpWrites" | "setInstallationGroupSharing">;
+  registry: Pick<Registry, "listInstallationsSharedFrom" | "getInstallation" | "getDiscovered" | "getAgent" | "latestGroupSharingChange" | "listSharedMcpWrites" | "setInstallationGroupSharing" | "confirmShareItems" | "declineShareItems">;
   origin: string;
   /** The source account's label and credential summary of one of its MCP servers (no values); absent: not shown. */
   sharedServer?: (accountId: string, serverId: string) => { label: string; credential: SharedCredentialInfo } | null;
@@ -69,10 +76,14 @@ export class CapabilityShares {
           const info = this.#server(installation.shareSourceAccountId, entry.serverId);
           return {
             serverId: entry.serverId, label: info?.label ?? entry.serverId, credential: info?.credential ?? null,
-            tools: entry.tools.map((tool) => ({ name: tool.name, access: tool.access })),
+            tools: (installation.shareSource?.mcp.find((item) => item.serverId === entry.serverId)?.tools ?? []).map((tool) => ({
+              name: tool.name, access: tool.confirmedLevel, requestedLevel: tool.requestedLevel, level: tool.level,
+            })),
           };
         })
         : [],
+      pending: pendingShareItems(installation.shareSource).map(({ item, level, confirmedLevel }) => ({ item, level, confirmedLevel })),
+      confirmations: [...(installation.shareSource?.confirmations ?? [])],
       lastChange: change === null ? null : { by: change.by, at: change.at },
       recentUse: installation.groupShareMode === "mcp" ? registry.listSharedMcpWrites(installation.installationId, USE_LIMIT)
         : installation.groupShareMode === "account" ? this.#accountUse(installation) : [],
@@ -111,6 +122,31 @@ export class CapabilityShares {
     return false;
   }
 
+  /** The source account confirms pending items (each with exactly its requested level). Throws AccountHttpError. */
+  confirm(accountId: string, installationId: string, items: readonly { item: string; level: ShareLevel }[], acknowledged: readonly string[]): void {
+    if (items.length === 0) throw new AccountHttpError(400, "invalid_request", "Nothing to confirm.");
+    const needs = items.some((entry) => entry.level === "high") ? "share_high" : "share_write";
+    if (!(acknowledged.includes("share_high") || (needs === "share_write" && acknowledged.includes("share_write")))) {
+      throw new AccountHttpError(409, "acknowledgement_required", `Acknowledge ${needs} to confirm.`);
+    }
+    this.#mutate(() => this.options.registry.confirmShareItems(installationId, accountId, items, { acknowledged }));
+  }
+
+  /** The source account refuses pending items. */
+  decline(accountId: string, installationId: string, items: readonly { item: string }[]): void {
+    if (items.length === 0) throw new AccountHttpError(400, "invalid_request", "Nothing to decline.");
+    this.#mutate(() => this.options.registry.declineShareItems(installationId, accountId, items));
+  }
+
+  #mutate(run: () => unknown): void {
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      try { run(); return; } catch (error) {
+        if (error instanceof ShareItemError) throw new AccountHttpError(error.code === "not_found" ? 404 : 409, error.code === "not_found" ? "not_found" : "not_pending", error.code === "not_found" ? "Not found." : "The item is not waiting for confirmation.");
+        if (!(error instanceof RevisionConflictError) || attempt === 1) throw error;
+      }
+    }
+  }
+
   async handle(request: Request): Promise<Response | null> {
     const path = new URL(request.url).pathname;
     if (path !== PREFIX && !path.startsWith(`${PREFIX}/`)) return null;
@@ -132,6 +168,22 @@ export class CapabilityShares {
         if (!this.withdraw(user.userId, decodeURIComponent(withdraw[1]!))) {
           throw new AccountHttpError(404, "not_found", "Not found.");
         }
+        return new Response(null, { status: 204, headers: { "cache-control": "no-store", "referrer-policy": "no-referrer" } });
+      }
+      const decision = /^\/api\/auth\/v1\/capability-shares\/([^/]+)\/(confirm|decline)$/u.exec(path);
+      if (request.method === "POST" && decision !== null) {
+        if (request.headers.get("origin") !== this.options.origin) {
+          throw new AccountHttpError(403, "origin_rejected", "Request origin was rejected.");
+        }
+        const body = await request.json().catch(() => null) as { items?: unknown; acknowledged?: unknown } | null;
+        const items = Array.isArray(body?.items) ? (body!.items as unknown[]).map((raw) => raw as { item?: unknown; level?: unknown }) : [];
+        if (items.some((entry) => typeof entry?.item !== "string" || (decision[2] === "confirm" && entry.level !== "write" && entry.level !== "high"))) {
+          throw new AccountHttpError(400, "invalid_request", "items must be [{item, level}].");
+        }
+        const acknowledged = Array.isArray(body?.acknowledged) ? (body!.acknowledged as unknown[]).filter((v): v is string => typeof v === "string") : [];
+        const installationId = decodeURIComponent(decision[1]!);
+        if (decision[2] === "confirm") this.confirm(user.userId, installationId, items.map((entry) => ({ item: entry.item as string, level: entry.level as ShareLevel })), acknowledged);
+        else this.decline(user.userId, installationId, items.map((entry) => ({ item: entry.item as string })));
         return new Response(null, { status: 204, headers: { "cache-control": "no-store", "referrer-policy": "no-referrer" } });
       }
       throw new AccountHttpError(405, "method_not_allowed", "Method not allowed.");

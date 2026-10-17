@@ -100,6 +100,8 @@ import { KnowledgeProvisioner } from "../knowledge/knowledge-provisioner.ts";
 import { preparePersonalKnowledge } from "../knowledge/personal-knowledge.ts";
 import { createMcpHttpHandler } from "../mcp/servers-http.ts";
 import { CapabilityShares } from "../accounts/capability-shares.ts";
+import { createShareNotice, staffIdentitiesOf } from "../accounts/share-notice.ts";
+import { pendingShareItems } from "../share-source.ts";
 import { createGrantAdminHandler, GrantAccountHttp, GrantAdminService, skillGrantLevelsAt } from "../grants/http.ts";
 import { GrantStore } from "../grants/store.ts";
 import { GrantResolver } from "../grants/resolver.ts";
@@ -672,11 +674,24 @@ export async function startAdminConsole(options: {
       runtimeQueue = result.catch(() => undefined);
       return result;
     });
+  // R6-1: the DM that tells a source account a group wants to use its identity for writes (or that a confirmation lapsed). The coordinator
+  // is created later in this function; the closure reads it at send time.
+  const shareNotice = options.accountWorker === true ? undefined : createShareNotice({
+    conversationName: (installation) => registry.getDiscovered(installation.connectionId, installation.conversationId)?.displayName ?? installation.conversationId,
+    identities: (accountId) => staffIdentitiesOf(registry.accounts().dingtalkBindings(), accountId),
+    notify: (identity, dedupeKey, text) => channelCoordinator?.notifyIdentity(identity, dedupeKey, text) ?? false,
+    loginLink: (accountId, identity) => {
+      if (publicOrigin === null) return null;
+      const issued = registry.accounts().issueLoginLink({ userId: accountId, purpose: "login", identity });
+      return `${publicOrigin}/login/link/${issued.token}`;
+    },
+  });
   const admin = new AdminService({
     registry,
     workspaces,
     credentials,
     paths: options.paths,
+    ...(shareNotice === undefined ? {} : { shareNotice }),
     ...(options.accountWorker === true && process.env.VOXLOOM_ACCOUNT_ID ? { ownerAccountId: process.env.VOXLOOM_ACCOUNT_ID } : {}),
     skillCatalogAccountWorker: options.accountWorker === true,
     // The MCP HTTP handler and the mount host both read options.paths/credentials (the tenant root inside a worker), so the
@@ -2688,6 +2703,26 @@ async function routeRequest(
       ...(body.acknowledged === undefined ? {} : { acknowledged: body.acknowledged }),
     });
     return jsonResponse(200, await admin.installationView(updated));
+  }
+  const installationShareSource = path.match(
+    /^\/api\/admin\/v1\/installations\/([^/]+)\/share-source$/u,
+  );
+  if (installationShareSource !== null && request.method === "PUT") {
+    const body = z.object({
+      shareSource: z.unknown(),
+      expectedRevision: z.number(),
+      acknowledged: z.array(z.string()).optional(),
+    }).parse(await requestBody(request));
+    const updated = await admin.setInstallationShareSource(decodeURIComponent(installationShareSource[1]!), {
+      shareSource: body.shareSource === undefined ? null : body.shareSource,
+      expectedRevision: body.expectedRevision,
+      ...(body.acknowledged === undefined ? {} : { acknowledged: body.acknowledged }),
+    });
+    return jsonResponse(200, await admin.installationView(updated));
+  }
+  if (installationShareSource !== null && request.method === "GET") {
+    const installation = admin.installation(decodeURIComponent(installationShareSource[1]!));
+    return jsonResponse(200, { shareSource: installation.shareSource, pending: pendingShareItems(installation.shareSource), revision: installation.revision });
   }
   const installationGroupSharing = path.match(
     /^\/api\/admin\/v1\/installations\/([^/]+)\/group-sharing$/u,

@@ -548,6 +548,41 @@ export interface InstallationSharedMcpServer {
 
 export type GroupShareMode = "none" | "mcp" | "account";
 
+/** How far a shared item may act under the source account's identity. Skill sharing keeps its level in the grant store (`policy.maxLevel` IS the confirmed level). */
+export type ShareLevel = "read" | "write" | "high";
+
+/** One confirmation of a shared item by the person whose identity it uses (or the operator on their own scope); the audit trail of `confirmedLevel`. */
+export interface ShareConfirmation {
+  /** `mcp:<serverId>/<tool>` or `plugin:<pluginId>`. */
+  item: string;
+  level: ShareLevel;
+  confirmedBy: { kind: "account" | "operator"; id?: string };
+  confirmedAt: number;
+  /** The server fingerprint when the item was confirmed; a different fingerprint now voids the confirmation. */
+  fingerprint: string;
+}
+
+/**
+ * What a group installation borrows from one source account (R6-1, spec 9.1). `confirmedLevel` is `read` until the identity owner
+ * confirmed more; `requestedLevel > confirmedLevel` means a pending confirmation. `groupShareMode`, `shareSourceAccountId`,
+ * `sharedPluginIds` and `sharedMcp` on the installation are read-only views derived from this.
+ */
+export interface InstallationShareSource {
+  /** null = the host's own scope. */
+  accountId: string | null;
+  plugins: Array<{ pluginId: string; confirmedLevel: ShareLevel; requestedLevel?: ShareLevel }>;
+  mcp: Array<{
+    serverId: string;
+    fingerprint: string;
+    /** When the server entry was last (re)configured; keeps the legacy `sharedMcp[].confirmedAt`. */
+    confirmedAt?: number;
+    tools: Array<{ name: string; level: ShareLevel; requestedLevel: ShareLevel; confirmedLevel: ShareLevel }>;
+  }>;
+  confirmations: ShareConfirmation[];
+  /** Legacy fidelity (removed with R6-2): a share written as mode `account` with no plugin keeps reading as mode `account`, which fails closed in the dispatcher. */
+  legacyAccountMode?: true;
+}
+
 export interface ConversationInstallation {
   bindingEpoch: number;
   installationId: string;
@@ -565,10 +600,15 @@ export interface ConversationInstallation {
   taskMode: "conversation" | "private_task";
   /** `inherit` follows the operator setting; `on`/`off` override it for this conversation. */
   webAccess: InstallationWebAccess;
+  /** The single sharing configuration; null = nothing shared. Everything below up to `sharedPluginIds` is derived from it (read-only). */
+  shareSource: InstallationShareSource | null;
+  /** Derived: tools' `access` is the confirmed level. */
   sharedMcp: InstallationSharedMcpServer[];
+  /** Derived: none / account (plugins shared) / mcp. */
   groupShareMode: GroupShareMode;
-  /** Account whose MCP scope / plugins the group shares; null = the host's own scope. */
+  /** Derived: account whose MCP scope / plugins the group shares; null = the host's own scope. */
   shareSourceAccountId: string | null;
+  /** Derived. */
   sharedPluginIds: string[];
   dreamTimeOverride: string | null;
   enabled: boolean;

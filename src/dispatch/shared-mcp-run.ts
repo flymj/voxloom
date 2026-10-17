@@ -23,6 +23,11 @@ export interface SharedMcpDependency {
   localAccountId?: string | undefined;
   /** Display name of a share source account as the group should see it; null/undefined falls back to `hostLabel`. */
   hostLabelFor?: ((sourceAccountId: string) => string | null | undefined) | undefined;
+  /**
+   * R6-1: shared servers whose live configuration no longer matches the share's fingerprint were found while serving a group message.
+   * Confirmed write levels of those servers must fall back to read (and the identity owner be told); the legacy path still drops the entry.
+   */
+  onFingerprintStale?: ((installation: ConversationInstallation, serverIds: string[]) => void) | undefined;
 }
 
 type ShareScope = Pick<ConversationInstallation, "groupShareMode" | "shareSourceAccountId">;
@@ -73,6 +78,26 @@ export function currentSharedEntries(
     const owner = sharedMcpOwner(dependency, installation);
     const configured = new Set(dependency.host.list(owner).filter((server) => server.credentialConfigured).map((server) => server.serverId));
     return validSharedEntries(installation, readSettings(ownerPaths(dependency, paths, owner)).mcpServers, (serverId) => configured.has(serverId));
+  } catch {
+    return [];
+  }
+}
+
+/** Server ids of the installation's shared entries whose upstream configuration changed since they were shared (status `needs_reconfirm`). */
+export function staleSharedServerIds(
+  dependency: SharedMcpDependency | undefined,
+  paths: VoxLoomPaths | undefined,
+  installation: Pick<ConversationInstallation, "sharedMcp"> & ShareScope,
+): string[] {
+  if (dependency === undefined || paths === undefined || installation.groupShareMode !== "mcp" || installation.sharedMcp.length === 0) return [];
+  try {
+    const owner = sharedMcpOwner(dependency, installation);
+    const configured = new Set(dependency.host.list(owner).filter((server) => server.credentialConfigured).map((server) => server.serverId));
+    const servers = readSettings(ownerPaths(dependency, paths, owner)).mcpServers;
+    return installation.sharedMcp.filter((entry) => {
+      const config = servers.find((item) => item.serverId === entry.serverId) ?? null;
+      return sharedMcpEntryStatus(entry, { config, credentialConfigured: config !== null && configured.has(config.serverId) }) === "needs_reconfirm";
+    }).map((entry) => entry.serverId);
   } catch {
     return [];
   }
