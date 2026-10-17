@@ -46,6 +46,17 @@ describe("RunTraceProjector", () => {
     expect(byKind["run.failed"]!.runtimeSequence).toBe(16);
   });
 
+  test("gateway diagnostics survive the private trace while credentials stay masked", () => {
+    const steps = project([
+      event("model.request.attempt.failed", { request_id: "local-turn-1", provider_request_id: "upstream-123", status: 502, provider_detail: "upstream request timed out after 60 seconds" }),
+      event("model.error", { code: "provider_http_error", status_code: 502, request_id: "upstream-123", provider_detail: "upstream connect error", authorization: "Bearer private-credential" }),
+    ]);
+    expect(steps[0]!.detail).toMatchObject({ provider_request_id: "upstream-123", provider_detail: "upstream request timed out after 60 seconds", status: 502 });
+    expect(steps[1]!.detail).toMatchObject({ request_id: "upstream-123", provider_detail: "upstream connect error", authorization: "[masked]" });
+    expect(JSON.stringify(steps)).not.toContain("private-credential");
+    expect(steps[0]!.title).not.toContain("upstream request timed out");
+  });
+
   test("a resumed run replays its stream from the start: steps already seen are skipped", () => {
     sequence = 0;
     const first = [event("run.started", { model_binding: "m" }), event("run.suspended", { status: "waiting_user" })];

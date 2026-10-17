@@ -10,6 +10,9 @@ import { writeProvisionsStateRoot, writeSharedProvisionsRoot } from "../src/conf
 const cleanup: Array<() => void | Promise<void>> = [];
 afterEach(async () => { for (const fn of cleanup.splice(0).reverse()) await fn(); });
 const tick = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
+// Exercise transport bounds with a valid literal payload, rather than prose
+// that the Runtime correctly rejects as degenerate model output.
+const largeLiteralAnswer = (char: string, count: number) => "Done. \n```text\n" + char.repeat(count) + "\n```";
 type Batch = { runRound: number; batchSeq: number; events: unknown[] };
 
 function oldParent(linkDir: string, secret: string, modelToken: () => { token: string; url: string }) {
@@ -136,7 +139,7 @@ test("new executor completes against an old parent with no events method and its
 }, 30_000);
 
 test("old-parent compatibility retains its final-text bound for a result larger than its legacy schema", async () => {
-  const { run } = await fixture(true, "Done. " + "x".repeat(450_000));
+  const { run } = await fixture(true, largeLiteralAnswer("x", 450_000));
   const result = await run(() => {});
   expect(result.status).toBe("completed");
   expect(result.resultText?.length).toBe(400_000);
@@ -152,7 +155,7 @@ test("stalled event persistence does not consume the Runtime execution deadline"
 }, 30_000);
 
 test("new-parent final overflow reports loss and omits a truncated authoritative result", async () => {
-  const { run } = await fixture(false, "Done. " + "x".repeat(1_048_576));
+  const { run } = await fixture(false, largeLiteralAnswer("x", 1_048_576));
   const result = await run(() => {});
   expect(result.status).toBe("completed");
   expect(result).toHaveProperty("eventDelivery.reasonCode", "run_event_delivery_lost");
@@ -160,7 +163,7 @@ test("new-parent final overflow reports loss and omits a truncated authoritative
 }, 30_000);
 
 test("new-parent final overflow reports loss even when every individual output delta was acknowledged", async () => {
-  const { run } = await fixture(false, "Done. " + "x".repeat(1_048_576), true);
+  const { run } = await fixture(false, largeLiteralAnswer("x", 1_048_576), true);
   const result = await run(() => {});
   expect(result.status).toBe("completed");
   expect(result).toHaveProperty("eventDelivery.reasonCode", "run_event_delivery_lost");
@@ -168,7 +171,7 @@ test("new-parent final overflow reports loss even when every individual output d
 }, 30_000);
 
 test("legacy final text fits the old frame when UTF-8 bytes exceed its character bound", async () => {
-  const { run } = await fixture(true, "Done. " + "中".repeat(400_000));
+  const { run } = await fixture(true, largeLiteralAnswer("中", 400_000));
   const result = await run(() => {});
   expect(result.status).toBe("completed");
   expect(result.resultText?.startsWith("Done. ")).toBe(true);
