@@ -407,3 +407,13 @@ remain separate Channel live gates.
 Registry and installation-workspace migrations are forward-only. Back up the
 data directory before an upgrade rehearsal; do not expect an older VoxLoom
 binary to open a migrated store.
+
+## Which pages exist in a build
+
+The operator pages for 协作团队, 主动广播, 会话推送计划, 执行机器 and 任务看板,
+and the Agent editor's QCA / A2A / A2A-publish / chat-access controls, are
+rendered only when the build enables the matching feature (`teams`,
+`announcements`, `routines`, `ops`, `qca`, `a2a`, `channel:pzone`). A hash for a
+page that is not in the build lands on the nearest enabled page of the same
+group. See "Optional features" in the README for the feature list and how to
+enable one.

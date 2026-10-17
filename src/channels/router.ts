@@ -16,16 +16,20 @@ import type {
   StreamUpdate,
 } from "./contracts.ts";
 
+// DingTalk and Workbench are always present; the other providers are registered only when their feature is on.
+export type RouterAdapters = Record<"dingtalk" | "workbench", ChannelAdapter> &
+  Partial<Record<"feishu" | "pzone" | "chat" | "board", ChannelAdapter>>;
+
 // Fans a multi-provider fleet out to per-provider adapters. connect() learns
 // each connection's provider; every later call routes by connectionId, so
 // the dispatcher and schedulers keep talking to one ChannelAdapter surface.
 export class ChannelRouter implements ChannelAdapter {
   // Board delivery is installed by the task host, never borrowed from a chat
   // adapter. Existing transport fleets remain valid until that host is wired.
-  readonly #adapters: Record<Exclude<Provider, "board">, ChannelAdapter> & { board?: ChannelAdapter };
+  readonly #adapters: RouterAdapters;
   readonly #providers = new Map<string, Provider>();
 
-  constructor(adapters: Record<Exclude<Provider, "board">, ChannelAdapter> & { board?: ChannelAdapter }) {
+  constructor(adapters: RouterAdapters) {
     this.#adapters = { ...adapters };
   }
 
@@ -130,7 +134,7 @@ export class ChannelRouter implements ChannelAdapter {
 
   #forProvider(provider: Provider): ChannelAdapter {
     const adapter = this.#adapters[provider];
-    if (adapter === undefined) throw new Error(`channel provider ${provider} is not registered`);
+    if (adapter === undefined) throw new Error(`provider_disabled: channel provider ${provider} is not registered in this build`);
     return adapter;
   }
 }

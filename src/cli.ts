@@ -32,6 +32,7 @@ import type {
 } from "./domain.ts";
 import { thinkingEffortSchema } from "./domain.ts";
 import { runDoctor } from "./doctor.ts";
+import { FEATURE_DISABLED_MESSAGE, describeFeatures, enabledFeatures, featureEnabled, providerEnabled, type Feature } from "./config/features.ts";
 import type { CodingTaskStatus } from "./coding/task-model.ts";
 import { verifyCodingProjection } from "./coding/coding-projection-verifier.ts";
 import {
@@ -2987,6 +2988,24 @@ async function codingCommand(
   return report.matches ? rendered : { ...rendered, code: 1 };
 }
 
+// Commands whose whole surface belongs to one non-main-line feature.
+function cliCommandFeature(command: string, args: readonly string[]): Feature | undefined {
+  if (command === "routine" || command === "job" || command === "lease" || command === "node" || command === "workspace-pool" || command === "tick") {
+    return "routines";
+  }
+  if (command === "announcement") return "announcements";
+  if (command === "my" && args[0] === "team") return "teams";
+  const flags = args.filter((arg) => arg.startsWith("--"));
+  if (command === "integrations" && flags.some((flag) => flag.startsWith("--qca-"))) return "qca";
+  if (command === "channel" && args[0] === "add") {
+    const provider = args[args.indexOf("--provider") + 1];
+    if (args.includes("--provider") && provider !== undefined && !providerEnabled(provider)) {
+      return provider === "feishu" ? "channel:feishu" : provider === "pzone" ? "channel:pzone" : provider === "chat" ? "channel:chat" : "channel:board";
+    }
+  }
+  return undefined;
+}
+
 export async function runCli(
   argv: readonly string[],
   seams: { announcementDraft?: AnnouncementDraftPort } = {},
@@ -3010,10 +3029,15 @@ export async function runCli(
             sourceDirty: BUILD_INFO.voxloomSourceDirty,
             runtimeRevision: BUILD_INFO.runtimeSourceRevision,
             runtimeDirty: BUILD_INFO.runtimeSourceDirty,
+            features: enabledFeatures(),
           }
-          : `voxloom ${BUILD_INFO.version}${compiled ? " (self-contained)" : ""}`,
+          : `voxloom ${BUILD_INFO.version}${compiled ? " (self-contained)" : ""}\nfeatures: ${describeFeatures()}`,
         invocation.json,
       );
+    }
+    const gatedFeature = cliCommandFeature(command, args);
+    if (gatedFeature !== undefined && !featureEnabled(gatedFeature)) {
+      return { code: 2, stdout: "", stderr: FEATURE_DISABLED_MESSAGE };
     }
     if (command === "platform-models") {
       if (!["migrate","release-session-defaults"].includes(args[0]??"")) throw new Error("unknown platform-models command");

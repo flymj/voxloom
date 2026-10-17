@@ -1,4 +1,5 @@
 import type { CodingTaskDelegate } from "../coding/task-model.ts";
+import { featureEnabled } from "../config/features.ts";
 import type { AgentDefinition } from "../domain.ts";
 import type { RemoteDelegateRosterEntry } from "../intake/intake-model.ts";
 import type { PublicPathPolicy } from "../presentation/public-path-policy.ts";
@@ -26,6 +27,7 @@ export function buildRemoteDelegateRoster(
   registry: Registry,
   policy: PublicPathPolicy,
 ): RemoteDelegateRosterEntry[] {
+  if (!featureEnabled("qca")) return [];
   return registry
     .listAgents()
     .filter((agent) => agent.enabled && agent.kind === "qca")

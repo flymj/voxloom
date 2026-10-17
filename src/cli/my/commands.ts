@@ -1,5 +1,6 @@
 // `voxloom my ...`: signed-in personal commands against a running service. Teams, agents and tasks are dispatched
 // through TEAM_ACTIONS / TASK_ACTIONS below.
+import { FEATURE_DISABLED_MESSAGE, featureEnabled } from "../../config/features.ts";
 import { existsSync, lstatSync, readdirSync, readFileSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
 import { skillArchiveKind } from "../../skills/skill-archive.ts";
@@ -77,7 +78,10 @@ async function dispatch(args: readonly string[], context: MyContext): Promise<Cl
   if (group === "login") return login(action === undefined ? [] : [action, ...rest], context);
   if (group === "status") return status(action === undefined ? [] : [action, ...rest], context);
   if (group === "logout") return logout(action === undefined ? [] : [action, ...rest], context);
-  if (group === "team") return team(action, rest, context);
+  if (group === "team") {
+    if (!featureEnabled("teams")) return { code: 2, stdout: "", stderr: FEATURE_DISABLED_MESSAGE };
+    return team(action, rest, context);
+  }
   if (group === "agent") return agent(action, rest, context);
   if (group === "task") return task(action, rest, context);
   if (group === "capability-shares") return capabilityShares(action, rest, context);

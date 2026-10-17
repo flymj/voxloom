@@ -1,4 +1,5 @@
 import { WEB_ACCESS_SERVER_NAME } from "../../web/access-config.ts";
+import { featureEnabled } from "../../config/features.ts";
 import { tenantRegistryFile } from "../../chat/directory.ts";
 import { Registry } from "../../storage/registry.ts";
 import { groupSkillInstallAccount, groupSkillInstallArgsSchema, groupSkillInstallResult, installGroupLibrarySkill, type GroupSkillInstallContext, type GroupSkillInstallScope } from "../../skills/group-skill-install.ts";
@@ -710,7 +711,7 @@ export class PersonalToolsService implements PersonalHttpService {
     }
     if (options.agentCalls !== undefined && this.#execution !== null && !this.#rehearsal) {
       const callable = options.agentCalls.callableAgents;
-      const a2a = options.agentCalls.a2a;
+      const a2a = featureEnabled("a2a") ? options.agentCalls.a2a : undefined;
       {
         const root = join(options.agentArtifacts?.platformRoot ?? options.platformRoot, "artifacts");
         // Live = the task is still tracked and not final; anything else (finished, forgotten after a restart) may be retired by retention.

@@ -1,4 +1,5 @@
 import { counterTotal } from "./telemetry/process-counters.ts";
+import { enabledFeatures } from "./config/features.ts";
 import { llmGateway } from "@aerie/agent-core";
 import { resolveLocalExecution } from "./config/local-execution.ts";
 import {
@@ -145,6 +146,7 @@ export interface DoctorReport {
   ok: boolean;
   version: string;
   binaryMode: string;
+  features: string[];
   dataDir: string;
   configuredRuntimeModel: string;
   credentialFileMode: string;
@@ -2351,6 +2353,7 @@ export async function runDoctor(
     ok: issues.length === 0,
     version: BUILD_INFO.version,
     binaryMode: BUILD_INFO.binaryMode,
+    features: enabledFeatures(),
     dataDir: paths.root,
     configuredRuntimeModel,
     credentialFileMode,

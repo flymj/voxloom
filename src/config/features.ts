@@ -1,0 +1,125 @@
+// One registry for the subsystems that sit outside the two main lines
+// (DingTalk and Workbench, which are always on and are not features).
+// Disabled features keep their code and their stored rows; every face of them
+// (adapters, routes, CLI, schedulers, Console pages) is gated on featureEnabled().
+
+export const FEATURES = [
+  "channel:feishu",
+  "channel:pzone",
+  "channel:chat",
+  "channel:board",
+  "a2a",
+  "qca",
+  "teams",
+  "announcements",
+  "routines",
+  "ops",
+] as const;
+
+export type Feature = (typeof FEATURES)[number];
+
+export const MAIN_LINE: readonly Feature[] = [];
+export const ALL: readonly Feature[] = FEATURES;
+
+export const FEATURE_DISABLED_MESSAGE = "该功能未在本构建中启用（VOXLOOM_FEATURES）";
+
+// Replaced by `bun build --define VOXLOOM_FEATURES=...` in compiled binaries.
+declare const VOXLOOM_FEATURES: string;
+
+export type FeatureSource = "build" | "env" | "test-default" | "default" | "override";
+
+export function parseFeatures(raw: string): Feature[] {
+  const text = raw.trim();
+  if (text === "all") return [...ALL];
+  if (text === "") return [];
+  const out = new Set<Feature>();
+  for (const part of text.split(",")) {
+    const name = part.trim();
+    if (name === "") continue;
+    if (name === "all") return [...ALL];
+    if (!(FEATURES as readonly string[]).includes(name)) {
+      throw new Error(`unknown feature in VOXLOOM_FEATURES: ${name}`);
+    }
+    out.add(name as Feature);
+  }
+  return [...out];
+}
+
+let override: readonly Feature[] | null = null;
+
+function resolve(): { features: readonly Feature[]; source: FeatureSource } {
+  if (override !== null) return { features: override, source: "override" };
+  if (typeof VOXLOOM_FEATURES === "string") {
+    return { features: parseFeatures(VOXLOOM_FEATURES), source: "build" };
+  }
+  const env = process.env["VOXLOOM_FEATURES"];
+  if (env !== undefined) return { features: parseFeatures(env), source: "env" };
+  if (process.env["NODE_ENV"] === "test") return { features: ALL, source: "test-default" };
+  return { features: MAIN_LINE, source: "default" };
+}
+
+export function featureEnabled(feature: Feature): boolean {
+  return resolve().features.includes(feature);
+}
+
+export function enabledFeatures(): Feature[] {
+  return [...resolve().features].sort();
+}
+
+// Snapshot for modules that want a constant; prefer enabledFeatures() in code
+// that must follow withFeatures().
+export const FEATURES_ENABLED: readonly Feature[] = enabledFeatures();
+
+export function describeFeatures(): string {
+  const { features, source } = resolve();
+  const list = [...features].sort();
+  return list.length === 0
+    ? `none (main line only; source: ${source})`
+    : `${list.join(", ")} (source: ${source})`;
+}
+
+// Test seam: run fn with an explicit feature list.
+export function withFeatures<T>(features: readonly Feature[], fn: () => T): T {
+  const previous = override;
+  override = [...features];
+  let restoreNow = true;
+  try {
+    const result = fn();
+    if (result instanceof Promise) {
+      restoreNow = false;
+      return result.finally(() => {
+        override = previous;
+      }) as T;
+    }
+    return result;
+  } finally {
+    if (restoreNow) override = previous;
+  }
+}
+
+const PROVIDER_FEATURE: Record<string, Feature | undefined> = {
+  feishu: "channel:feishu",
+  pzone: "channel:pzone",
+  chat: "channel:chat",
+  board: "channel:board",
+};
+
+export function providerFeature(provider: string): Feature | undefined {
+  return PROVIDER_FEATURE[provider];
+}
+
+export function providerEnabled(provider: string): boolean {
+  const feature = PROVIDER_FEATURE[provider];
+  return feature === undefined || featureEnabled(feature);
+}
+
+export class FeatureDisabledError extends Error {
+  readonly code = "feature_disabled";
+  constructor(readonly feature: Feature) {
+    super(`feature_disabled: ${feature}. ${FEATURE_DISABLED_MESSAGE}`);
+  }
+}
+
+export function requireFeature(feature: Feature): void {
+  if (!featureEnabled(feature)) throw new FeatureDisabledError(feature);
+}

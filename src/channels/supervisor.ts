@@ -1,4 +1,5 @@
 import type { ChannelConnection } from "../domain.ts";
+import { providerEnabled } from "../config/features.ts";
 import type { ChannelHealth } from "./contracts.ts";
 
 export interface SupervisedRegistry {
@@ -31,6 +32,7 @@ export class ChannelSupervisor {
   readonly #channels: SupervisedChannels;
   readonly #readiness: Record<string, ChannelHealth>;
   readonly #now: () => number;
+  readonly #providerEnabled: (provider: ChannelConnection["provider"]) => boolean;
   readonly #live = new Map<string, LiveConnection>();
   #stopped = false;
   #running: Promise<void> | null = null;
@@ -40,11 +42,14 @@ export class ChannelSupervisor {
     channels: SupervisedChannels;
     readiness: Record<string, ChannelHealth>;
     now?: () => number;
+    /** Defaults to the feature registry; the chat worker keeps its internal chat transport. */
+    providerEnabled?: (provider: ChannelConnection["provider"]) => boolean;
   }) {
     this.#registry = input.registry;
     this.#channels = input.channels;
     this.#readiness = input.readiness;
     this.#now = input.now ?? Date.now;
+    this.#providerEnabled = input.providerEnabled ?? providerEnabled;
   }
 
   liveConnectionIds(): string[] {
@@ -65,6 +70,7 @@ export class ChannelSupervisor {
       this.#registry
         .listConnections()
         .filter((connection) => connection.enabled)
+        .filter((connection) => this.#skipDisabledProvider(connection))
         .map((connection) => [connection.connectionId, connection]),
     );
 
@@ -85,6 +91,20 @@ export class ChannelSupervisor {
     for (const connection of wanted.values()) {
       await this.#bring(connection);
     }
+  }
+
+  /** A connection of a provider this build does not include is tolerated in storage but never connected. */
+  #skipDisabledProvider(connection: ChannelConnection): boolean {
+    if (this.#providerEnabled(connection.provider)) return true;
+    const detail = "provider_disabled";
+    const current = this.#readiness[connection.connectionId];
+    if (current?.state !== "degraded" || current.detail !== detail) {
+      this.#readiness[connection.connectionId] = { state: "degraded", detail, updatedAt: this.#now() };
+      try {
+        this.#registry.updateConnectionHealth(connection.connectionId, "degraded", detail);
+      } catch { /* a later storage health check reports registry failures */ }
+    }
+    return false;
   }
 
   sampleHealth(): void {

@@ -1,4 +1,5 @@
 import type { FeatureContext, FeaturePage } from "../types.ts";
+import { featureOn } from "../../core/features.ts";
 import { ApiError } from "../../core/errors.ts";
 import { loadBindingData, openBindingDrawer } from "../installations/binding.ts";
 import { explain, isRevisionConflict, isStale } from "../installations/messages.ts";
@@ -258,7 +259,8 @@ export function createConnectionsPage(ctx: FeatureContext): FeaturePage {
     const panel = drawer({ title: "接入连接", onClose: () => { inner?.dispose(); if (aux === inner) aux = null; inner = null; } });
     open.push(panel);
     const host = el("div", "vc-form");
-    const choice = select("connection-provider", providers, provider);
+    const offered = providers.filter(([id]) => id === "feishu" ? featureOn("channel:feishu") : id === "pzone" ? featureOn("channel:pzone") : true);
+    const choice = select("connection-provider", offered, offered.some(p => p[0] === provider) ? provider : "dingtalk");
     panel.body.append(steps.el, field("连接类型", choice), host);
     function mount(kind: Provider, display: string) {
       inner?.dispose(); host.replaceChildren(); steps.set(0);

@@ -1,4 +1,5 @@
 import { AccountHttpError, accountFailure, accountJson, readAccountJson, type AccountHttp } from "./http.ts";
+import { enabledFeatures } from "../config/features.ts";
 import type { AccountWorkerPool } from "./worker-manager.ts";
 import { isSkillLibraryUploadRequest, SKILL_UPLOAD_BODY_LIMIT } from "../skills/skill-library-http.ts";
 
@@ -137,7 +138,7 @@ export async function proxyAccountRequest(request: Request, options: ProxyOption
       requireUser();
     }
     if (options.kind === "console" && request.method === "GET" && url.pathname === "/api/admin/v1/session") {
-      return accountJson(200, { user, operator: false });
+      return accountJson(200, { user, operator: false, features: enabledFeatures() });
     }
     const worker = await options.workers.ensure(user.userId);
     requireUser();

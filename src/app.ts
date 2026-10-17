@@ -1,4 +1,5 @@
 import { createPersonalReplyReactionHandler } from "./dispatch/personal-reply-reaction.ts";
+import { featureEnabled, providerEnabled } from "./config/features.ts";
 import { createAccountStreamSendPort } from "./dispatch/account-stream-routing.ts";
 import { ChatAdapter, ensureChatConnection } from "./channels/chat/adapter.ts";
 import { resolveLocalExecution } from "./config/local-execution.ts";
@@ -883,11 +884,16 @@ export class AppHost {
             : { publicOrigin: options.workbench.publicOrigin }),
         },
       });
+      // The chat transport also carries the account worker's own Workbench traffic, so a worker keeps it
+      // whatever the build includes; feishu/pzone/board are registered only when their feature is on.
+      const chatRegistered = featureEnabled("channel:chat") || options.accountWorker === true;
+      const providerRegistered = (provider: string): boolean =>
+        provider === "chat" ? chatRegistered : providerEnabled(provider);
       channels = new ChannelRouter({
         dingtalk: new DingTalkAdapter({ ...adapterOptions, taskCardVerdict, streams: streamReceipts }),
-        feishu: new FeishuAdapter(adapterOptions),
-        pzone: new PzoneAdapter({ ...adapterOptions, cursors: registry }),
-        chat: chatAdapter,
+        ...(featureEnabled("channel:feishu") ? { feishu: new FeishuAdapter(adapterOptions) } : {}),
+        ...(featureEnabled("channel:pzone") ? { pzone: new PzoneAdapter({ ...adapterOptions, cursors: registry }) } : {}),
+        ...(chatRegistered ? { chat: chatAdapter } : {}),
         workbench: workbenchAdapter,
       });
       const codingConfigured = options.chatWorker !== true && requiresLocalCodingExecutor(registry.listAgents());
@@ -961,17 +967,14 @@ export class AppHost {
         ...(aerieExecutor === null
           ? {}
           : { aerie: { identity: aerieIdentity, executor: aerieExecutor } }),
-        ...qcaExecutorBinding({
-          endpoint: paths.qcaEndpoint,
-          token: qcaToken,
-          workspaces,
-        }),
+        ...(featureEnabled("qca")
+          ? qcaExecutorBinding({ endpoint: paths.qcaEndpoint, token: qcaToken, workspaces })
+          : {}),
       });
       const settings = readSettings(paths);
-      const delegateProbe = qcaDelegateProbe({
-        endpoint: paths.qcaEndpoint,
-        token: qcaToken,
-      });
+      const delegateProbe = featureEnabled("qca")
+        ? qcaDelegateProbe({ endpoint: paths.qcaEndpoint, token: qcaToken })
+        : undefined;
       const workerAccountId = process.env.VOXLOOM_ACCOUNT_ID;
       if (options.accountWorker === true && options.chatWorker !== true && workerAccountId !== undefined && workerAccountId !== ""
         && process.connected === true) {
@@ -1117,6 +1120,7 @@ export class AppHost {
         registry,
         channels: adapter,
         readiness: readiness.channels,
+        providerEnabled: (provider) => providerRegistered(provider),
       });
       channelSupervisor = supervisor;
       maintainWorkspaces(registry, workspaces, Date.now());
@@ -1192,8 +1196,8 @@ export class AppHost {
       if (options.chatWorker !== true) {
         taskScheduler.start();
         notificationScheduler.start();
-        automationScheduler.start();
-        announcementScheduler.start();
+        if (featureEnabled("routines")) automationScheduler.start();
+        if (featureEnabled("announcements")) announcementScheduler.start();
         dreamScheduler.start();
       }
       return new AppHost({

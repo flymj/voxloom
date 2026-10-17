@@ -1789,3 +1789,25 @@ test("edits and confirms a dynamic candidate with revision checks", async () => 
     title: "新标题",
   });
 });
+
+test("version and doctor report the enabled features", async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), "voxloom-features-cli-"));
+  roots.push(dataDir);
+  await runCli(["--data-dir", dataDir, "init", "--json"]);
+  const prior = process.env["VOXLOOM_FEATURES"];
+  process.env["VOXLOOM_FEATURES"] = "routines,qca";
+  try {
+    const version = await runCli(["--data-dir", dataDir, "version"]);
+    expect(version.stdout).toContain("features: qca, routines");
+    expect(JSON.parse((await runCli(["--data-dir", dataDir, "version", "--json"])).stdout).features).toEqual(["qca", "routines"]);
+    const doctor = JSON.parse((await runCli(["--data-dir", dataDir, "doctor", "--json"])).stdout);
+    expect(doctor.features).toEqual(["qca", "routines"]);
+    process.env["VOXLOOM_FEATURES"] = "";
+    expect(JSON.parse((await runCli(["--data-dir", dataDir, "doctor", "--json"])).stdout).features).toEqual([]);
+    const gated = await runCli(["--data-dir", dataDir, "routine", "list"]);
+    expect(gated).toMatchObject({ code: 2, stderr: "该功能未在本构建中启用（VOXLOOM_FEATURES）" });
+  } finally {
+    if (prior === undefined) delete process.env["VOXLOOM_FEATURES"];
+    else process.env["VOXLOOM_FEATURES"] = prior;
+  }
+}, 30_000);

@@ -72,6 +72,45 @@ mutation, and samples both process trees for Python or sidecars:
 bun run smoke:compiled
 ```
 
+## Optional features (build-time switches)
+
+The default binary is the two main lines only: DingTalk and Workbench. These
+subsystems keep their code but are switched off unless the build (or, when
+running from source, the environment) enables them:
+
+| feature | what it turns on |
+|---|---|
+| `channel:feishu`, `channel:pzone`, `channel:chat`, `channel:board` | the Feishu / PZone / chat / board channel adapters (connections of a disabled provider stay in storage, are marked `provider_disabled` and are never connected) |
+| `a2a` | `kind: a2a` Agents, A2A publication, the inbound A2A server and the outbound A2A client |
+| `qca` | `kind: qca` Agents, the QCA executor, remote delegation and the QCA catalog |
+| `teams` | 协作团队 (Console page, API, `voxloom my team`, team-run admission) |
+| `announcements` | 主动广播 (Console page, API, `voxloom announcement`, scheduler) |
+| `routines` | 会话推送计划 (Console page, API, `routine`, `job`, `lease`, `node`, `workspace-pool`, `tick`, scheduler) |
+| `ops` | 执行机器 and 任务看板 (Console pages, `/api/admin/v1/ops`, board task worker, robot progress pump) |
+
+Dream and the account worker's internal chat transport are not features and
+stay on. The Console ships the enabled list to the client in the `features`
+field of `GET /api/admin/v1/session`; `voxloom version` and `voxloom doctor`
+print it, and the operator 需要处理 page shows a one-line notice when storage
+still holds connections, sessions or Agents of a disabled feature.
+
+Enable features when you compile (the list is then fixed in the binary):
+
+```bash
+VOXLOOM_FEATURES=routines,qca bun run compile   # dist/voxloom-qca+routines
+bun run compile:all                              # every feature -> dist/voxloom-all
+bun run compile                                  # main line only -> dist/voxloom
+```
+
+A non-default selection is written beside `dist/voxloom`, never over it. From
+source (`bun src/main.ts`) set `VOXLOOM_FEATURES` in the environment instead:
+`all`, a comma-separated list, or empty for none. Under `bun test` the default
+is `all`, so the suites keep covering every subsystem. A gated CLI command
+prints `该功能未在本构建中启用（VOXLOOM_FEATURES）` and exits 2; a gated API
+route answers 404 `feature_disabled`; creating or newly enabling a gated Agent
+field answers 400 `feature_disabled`. `bun run verify` compiles and smokes the
+default binary and also compiles the `all` variant.
+
 ## Local administration console
 
 Start the non-technical workbench from the same executable:

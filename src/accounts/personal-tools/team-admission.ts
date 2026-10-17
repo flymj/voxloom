@@ -3,6 +3,7 @@
  * Reads are fresh (the 5 s cache is bypassed) and a failed read is `team_unavailable`, never "no team". An explicit reference
  * that cannot be honoured is rejected and never downgraded to an ordinary task.
  */
+import { featureEnabled } from "../../config/features.ts";
 import type { AgentTeam } from "../../domain.ts";
 import { PersonalControlError } from "./control-validation.ts";
 import type { PersonalAgentView } from "./http-contract.ts";
@@ -22,6 +23,11 @@ export interface TeamAdmissionDeps {
 export function resolveAdmissionTeam(deps: TeamAdmissionDeps, userId: string, agent: { ownerAccountId: string; agentId: string },
   ref: { teamId: string; revision: number } | undefined): TeamSnapshot | null {
   const unavailable = (detail: string) => new PersonalControlError("team_unavailable", detail);
+  // Teams are not part of this build: an ordinary run proceeds, an explicit team reference is refused.
+  if (!featureEnabled("teams")) {
+    if (ref !== undefined) throw unavailable("feature_disabled: teams");
+    return null;
+  }
   let team: AgentTeam | null;
   try {
     if (ref !== undefined) {

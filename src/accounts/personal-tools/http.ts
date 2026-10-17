@@ -1,4 +1,5 @@
 import { PLUGIN_HTTP_PREFIXES, pluginRoute, pluginBodyMaximum, handlePluginRoute, type PluginRoute } from "./plugin-http.ts";
+import { featureEnabled } from "../../config/features.ts";
 import type { PersonalPluginHttpService } from "./plugin-http-contract.ts";
 import { isProxy } from "node:util/types";
 import { z } from "zod";
@@ -124,6 +125,8 @@ type Route =
 function route(path: string, method: string): Route {
   const plugin = pluginRoute(path, method, input);
   if (plugin) return plugin;
+  // Teams are not part of this build: the personal team routes are plain 404s.
+  if ((path === TEAMS || path.startsWith(TEAMS + "/")) && !featureEnabled("teams")) fail("not_found");
   if (path === ACCOUNTS && method === "GET") return { kind: "accounts" };
   if (path === TASKS && method === "GET") return { kind: "tasks" };
   if (path === TASKS && method === "POST") return { kind: "createTask" };

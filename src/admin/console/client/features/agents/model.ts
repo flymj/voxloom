@@ -1,4 +1,5 @@
 import { ApiError } from "../../core/errors.ts";
+import { featureOn } from "../../core/features.ts";
 import type { ApiOptions } from "../../core/api.ts";
 import { providerLabel } from "../../ui/provider-label.ts";
 import { parseCatalog, sameRefs } from "../extensions/model.ts";
@@ -327,6 +328,7 @@ export async function loadModels(request: AgentRequest, onUpdate?: (value: Model
       publish();
     })(),
     (async () => {
+      if (!featureOn("qca")) return;
       try { const qca = parseQcaCatalog(await request("/qca/catalog")); choices = { ...choices, qca, qcaMessage: "" }; }
       catch (error) { choices = { ...choices, qca: null, qcaMessage: error instanceof ApiError ? error.message : "QCA 目录不可用，请到设置检查集成凭据后重新读取。" }; }
       publish();

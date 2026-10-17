@@ -1,4 +1,5 @@
 import { RuntimeHostError } from "../runtime/runtime-host.ts";
+import { featureEnabled } from "../config/features.ts";
 import type { CodingTaskExecutor } from "./task-scheduler.ts";
 import type { CodingTaskRecord } from "./task-model.ts";
 
@@ -66,7 +67,9 @@ export class CodingTaskExecutorRouter implements CodingTaskExecutor {
         return this.#aerie;
       case "qca":
         if (this.#qca === null) {
-          throw new Error("coding task QCA executor is unavailable");
+          throw new Error(featureEnabled("qca")
+            ? "coding task QCA executor is unavailable"
+            : "feature_disabled: qca. 该功能未在本构建中启用（VOXLOOM_FEATURES）");
         }
         if (task.executorIdentity !== this.#qca.identity) {
           throw new Error("coding task QCA executor identity is unavailable");

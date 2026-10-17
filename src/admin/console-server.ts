@@ -1,4 +1,5 @@
 import { PersonalTraceStore } from "../trace/trace-store.ts";
+import { FEATURE_DISABLED_MESSAGE, enabledFeatures, featureEnabled, type Feature } from "../config/features.ts";
 import { createMcpAuditSink } from "../mcp/audit-sink.ts";
 import { readPlatformModelReferences, readPlatformModelSyncStatus, syncPlatformModels } from "../config/platform-model-sync.ts";
 import { timingSafeEqual } from "node:crypto";
@@ -152,6 +153,7 @@ import {
   AdminSharedMcpConfirmationError,
   AdminService,
   AdminTeamError,
+  AdminFeatureDisabledError,
   AdminAgentDeleteError,
   type RuntimeConfigDispatch,
 } from "./admin-service.ts";
@@ -646,6 +648,8 @@ export async function startAdminConsole(options: {
         localExecutionDisabled: resolveLocalExecution(options.paths, process.env).disabled,
       });
       const host = runtimeHost;
+      // The board task worker belongs to the ops feature; the Runtime host itself stays up for config dispatch.
+      if (featureEnabled("ops")) {
       opsWorker = new OpsTaskWorker({
         registry,
         credentials,
@@ -660,6 +664,7 @@ export async function startAdminConsole(options: {
         },
       });
       opsWorker.start();
+      }
     }
     return runtimeHost;
   };
@@ -1231,7 +1236,7 @@ export async function startAdminConsole(options: {
         agentGrantsFor: (userId, refs) => agentResolver!.grantsFor(userId, refs),
         schedules: createSchedulesPort(personalService!.schedules()),
         runEvents: { log: personalService!.runEventLog, approvalActive: (taskId) => personalService!.runEventApproval(taskId) } });
-      if (personalService !== null) {
+      if (personalService !== null && featureEnabled("a2a")) {
         const service = personalService;
         const resolver = agentResolver;
         const catalog = accountContext.catalog;
@@ -1300,9 +1305,11 @@ export async function startAdminConsole(options: {
         }
       })();
     };
-    pumpTick();
-    pumpTimer = setInterval(pumpTick, 5000);
-    pumpTimer.unref?.();
+    if (featureEnabled("ops")) {
+      pumpTick();
+      pumpTimer = setInterval(pumpTick, 5000);
+      pumpTimer.unref?.();
+    }
     return {
       origin,
       openUrl: `${origin}/#token=${encodeURIComponent(token)}`,
@@ -1614,7 +1621,7 @@ async function handleRequest(
   }
   try {
     if (request.method === "GET" && url.pathname === "/api/admin/v1/session") {
-      return jsonResponse(200, { operator: true, user: null });
+      return jsonResponse(200, { operator: true, user: null, features: enabledFeatures() });
     }
     if (accounts.worker && /^\/api\/admin\/v1\/(users|groups)(?:\/|$)/u.test(url.pathname)) {
       return jsonResponse(403, { code: "operator_required", message: "Platform administration is unavailable in account workers." });
@@ -1676,7 +1683,7 @@ async function handleRequest(
     if (error instanceof AgentSkillCatalogAdminError) {
       return jsonResponse(error.status, error.toJSON());
     }
-    if (error instanceof AdminTeamError || error instanceof AdminAgentDeleteError) {
+    if (error instanceof AdminTeamError || error instanceof AdminAgentDeleteError || error instanceof AdminFeatureDisabledError) {
       return jsonResponse(error.status, { code: error.code, message: error.message });
     }
     if (error instanceof SharedMcpError) {
@@ -1810,6 +1817,21 @@ function originAllowed(
   }
 }
 
+
+/** Admin API surface of features this build does not include: answered 404 feature_disabled before any handler runs. */
+export function disabledRouteFeature(path: string): Feature | null {
+  const rules: Array<[RegExp, Feature]> = [
+    [/^\/api\/admin\/v1\/ops(\/|$)/u, "ops"],
+    [/^\/api\/admin\/v1\/teams(\/|$)/u, "teams"],
+    [/^\/api\/admin\/v1\/announcements(\/|$)/u, "announcements"],
+    [/^\/api\/admin\/v1\/(routines|routine-jobs)(\/|$)/u, "routines"],
+    [/^\/api\/admin\/v1\/qca(\/|$)/u, "qca"],
+    [/^\/api\/auth\/v1\/teams(\/|$)/u, "teams"],
+  ];
+  for (const [pattern, feature] of rules) if (pattern.test(path) && !featureEnabled(feature)) return feature;
+  return null;
+}
+
 async function routeRequest(
   request: Request,
   url: URL,
@@ -1818,6 +1840,10 @@ async function routeRequest(
   accountWorker: boolean,
   dataRoot: string,
 ): Promise<Response> {
+  const disabledFeature = disabledRouteFeature(url.pathname);
+  if (disabledFeature !== null) {
+    return jsonResponse(404, { code: "feature_disabled", feature: disabledFeature, message: FEATURE_DISABLED_MESSAGE });
+  }
   const ops = await handleOpsAdminRequest(request, url, () => admin.opsAdminApi());
   if (ops !== null) return jsonResponse(ops.status, ops.body);
   const telemetry = handleTelemetryRequest(request, url, dataRoot);

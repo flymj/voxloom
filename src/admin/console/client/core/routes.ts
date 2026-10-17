@@ -1,3 +1,4 @@
+import { pageEnabled } from "./features.ts";
 /** Navigation identifiers only. Session/API authorization remains with the host and features. */
 export const workspaceRoutes = {
   tasks: {
@@ -126,7 +127,9 @@ function identifier(encoded: string, query = false): string | null {
 }
 const personalTasksRoute = (): Route => ({ page: "feature", root: "tasks", view: "mine", key: "personalTasks" });
 const operatorTarget = (root: OperatorRoot, view: string): Route => {
-  const child = operatorRoutes[root].views.find(item => item.view === view)!;
+  let child = operatorRoutes[root].views.find(item => item.view === view)!;
+  // A page this build does not include sends its hash to the root's default (always a main-line) page.
+  if (!pageEnabled(child.key)) child = operatorRoutes[root].views.find(item => item.view === operatorRoutes[root].defaultView)!;
   return { page: "feature", root, view: child.view, key: child.key } as OperatorRoute;
 };
 const sameWorkspaceView = (hash: string, root: "tasks", views: Record<string, OperatorRoute["view"]>): string | null => {
@@ -138,6 +141,7 @@ function parseOperatorRoute(hash: string): Route {
   if (hash === "#agents" || hash === "#access/agents") return { page: "list", selected: null };
   if (hash === "" || hash === "#") return operatorTarget("health", "exceptions");
   // 协作团队 keeps `#teams[/id]` as its canonical spelling: the page navigates by it.
+  if ((hash === "#teams" || hash === "#access/teams" || /^#teams\/[^/?#]+$/.test(hash)) && !pageEnabled("teams")) return operatorTarget("access", "accounts");
   if (hash === "#teams" || hash === "#access/teams") return { page: "feature", root: "teams", key: "teams" };
   const operatorTeam = /^#teams\/([^/?#]+)$/.exec(hash);
   if (operatorTeam) { const id = identifier(operatorTeam[1]!); return id === null ? notFound() : { page: "feature", root: "teams", key: "teams", id }; }

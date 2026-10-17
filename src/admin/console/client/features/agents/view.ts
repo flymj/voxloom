@@ -1,4 +1,5 @@
 import { servicePortrait } from "./service-profile.ts";
+import { featureOn } from "../../core/features.ts";
 import type { EditorView } from "../../core/editor.ts";
 import { button, check, el, field, input, note, select, status, tableScroll } from "../../ui/dom.ts";
 import { conflictBar, describeError, errorBar, foldSection, statusBadge } from "../../ui/index.ts";
@@ -140,7 +141,9 @@ export function createAgentEditor(initial: EditorView<AgentDraft>, catalog: Mode
   introSection.append(introFold.el);
   const name = input("field-displayName", draft.displayName); name.required = true; name.maxLength = 120;
   name.addEventListener("input", () => change({ displayName: name.value }));
-  const kind = select("field-kind", [["local", "本地 Agent"], ["qca", "QCA Agent"], ["a2a", "外部 A2A Agent"]], draft.kind);
+  // Controls of features this build does not include stay out of the editor, unless the Agent already uses them.
+  const qcaOn = featureOn("qca") || draft.kind === "qca", a2aOn = featureOn("a2a") || draft.kind === "a2a";
+  const kind = select("field-kind", [["local", "本地 Agent"], ...(qcaOn ? [["qca", "QCA Agent"] as [string, string]] : []), ...(a2aOn ? [["a2a", "外部 A2A Agent"] as [string, string]] : [])], draft.kind);
   const remote = el("div"), readiness = note("", "hint warning"), conversion = note("", "hint warning");
   const identityControls = new Map<"qcaAgentId" | "qcaEnvironmentId", HTMLSelectElement>();
   const savedRemote = () => state.objectId !== null && state.original?.kind === "qca" ? state.original : null;
@@ -284,7 +287,8 @@ export function createAgentEditor(initial: EditorView<AgentDraft>, catalog: Mode
   grid.append(field("Agent 名称", name), ...(operator ? [avatarRow] : []), field("使用的模型", model), effortHost, manualField);
   basic.append(grid, wide(catalogNote), button("重新读取模型目录", actions.reloadModels, "button small"));
   const platformHost = operator ? operatorBlock : draft.kind !== "local" ? basic : null;
-  platformHost?.append(field("执行位置", kind), wide(readiness), qcaReload, remote, a2a, conversion, publishRow, publishHint);
+  if (qcaOn || a2aOn) platformHost?.append(field("执行位置", kind), wide(readiness), qcaReload, remote, a2a, conversion);
+  if (featureOn("a2a") || draft.a2aPublished === true) platformHost?.append(publishRow, publishHint);
   renderPublish();
   const instruction = el("textarea", "instructions-input"); instruction.id = "field-instructions"; instruction.name = "instructions"; instruction.value = draft.instructions; instruction.maxLength = 64000; instruction.required = initial.objectId !== null; instruction.rows = 12;
   instruction.addEventListener("input", () => change({ instructions: instruction.value }));
@@ -437,19 +441,20 @@ export function createAgentEditor(initial: EditorView<AgentDraft>, catalog: Mode
   access.addEventListener("change", () => change({ pzoneAccess: access.value === "public" ? "public" : access.value === "registered" ? "registered" : "off" }));
   const dream = input("field-dreamTime", draft.dreamTime ?? "", "time"); dream.addEventListener("input", () => change({ dreamTime: dream.value || null }));
   advGrid.append(field("经验整理默认时间", dream));
-  if (operator) operatorBlock.append(field("编程执行方式", execution), field("聊天访问范围", access));
+  if (operator) operatorBlock.append(field("编程执行方式", execution));
+  if (operator && (featureOn("channel:pzone") || draft.pzoneAccess !== "off")) operatorBlock.append(field("聊天访问范围", access));
   // Read-only: where this Agent is used. Teams are edited on their own page, so these are plain hash links.
   const teamLine = el("div", "field"), teamCtx = actions.skills ?? actions.kbs;
   teamLine.append(el("span", "field-label", "所属团队"));
   const teamList = el("span", "hint", teamCtx && state.objectId ? "读取中…" : "保存后显示");
-  teamLine.append(teamList); if (operator) advGrid.append(teamLine);
+  teamLine.append(teamList); if (operator && featureOn("teams")) advGrid.append(teamLine);
   advancedFold.body.append(advGrid);
   if (operator) operatorBlock.append(note("聊天访问范围：仅自己所有者仍可调用；已登录用户可创建并调用单聊；匿名访客无需登录。均消耗所有者的模型额度，共享单聊不提供文件、命令、项目或仓库、知识库、MCP 和后台任务能力，开放匿名调用须再次确认；QCA 不能接待会话。"));
   // The other (limit) notes stay for everyone.
   advancedFold.body.append(note("经验整理时间格式 HH:mm，可留空，不是定时运行 Agent。单任务执行上限留空表示不设整轮时限。"));
   if (operator) advancedFold.body.append(operatorBlock);
   advanced.append(advancedFold.el);
-  if (operator && teamCtx && state.objectId) {
+  if (operator && featureOn("teams") && teamCtx && state.objectId) {
     const agentId = state.objectId;
     void (async () => {
       try {

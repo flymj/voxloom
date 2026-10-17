@@ -5,6 +5,7 @@
  * result. Durable state lives in the collaboration store; only the wake-up of blocked waits is in memory.
  * Every thrown error is an AgentCallError with a fixed code: no ids or causes ever reach the model.
  */
+import { featureEnabled } from "../../config/features.ts";
 import { randomUUID } from "node:crypto";
 import { DEFAULT_AGENT_CALL_LIMITS, effectiveCallLimits } from "./agent-call-limits.ts";
 import { AGENT_ARTIFACT_LIMITS } from "./agent-artifact-protocol.ts";
@@ -365,6 +366,7 @@ export class AgentCallCoordinator {
       if (mine.length !== 1) return fail("agent_call_invalid_input");
       found = mine[0]!;
     } else found = matches[0]!;
+    if (found.kind === "a2a" && !featureEnabled("a2a")) return fail("feature_disabled");
     if (changedMember(parent.team, found)) return fail("agent_call_target_changed");
     return found;
   }

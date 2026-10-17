@@ -14,8 +14,12 @@ const UNKNOWN_REASONS: Record<string, string> = {
   registry_unreadable: "无法读取该帐号的数据", registry_unsafe: "该帐号的数据位置不安全，已跳过", registry_read_failed: "读取该帐号的数据时出错", personal_tasks_unreadable: "个人任务状态无法读取",
 };
 type Item = { kind: string; accountId: string; accountDisplayName: string; objectId: string; label: string; since?: number; link: string };
-type Health = { exceptions: Item[]; unknown: Array<{ accountId: string; reason: string }>; truncated: boolean };
+type Health = { exceptions: Item[]; unknown: Array<{ accountId: string; reason: string }>; truncated: boolean; disabledData: { connections: number; installations: number; agents: number } };
 
+function disabledDataOf(value: unknown): Health["disabledData"] {
+  const record = (value ?? {}) as Record<string, unknown>, count = (key: string) => typeof record[key] === "number" && Number.isFinite(record[key]) ? record[key] as number : 0;
+  return { connections: count("connections"), installations: count("installations"), agents: count("agents") };
+}
 function parseHealth(value: unknown): Health {
   const record = value as { exceptions?: unknown; unknown?: unknown; truncated?: unknown } | null;
   if (!record || !Array.isArray(record.exceptions) || !Array.isArray(record.unknown)) throw new Error("Invalid response");
@@ -23,6 +27,7 @@ function parseHealth(value: unknown): Health {
     exceptions: (record.exceptions as Item[]).filter(item => typeof item?.kind === "string" && typeof item.accountId === "string" && typeof item.label === "string" && typeof item.link === "string"),
     unknown: (record.unknown as Array<{ accountId: string; reason: string }>).filter(item => typeof item?.accountId === "string" && typeof item.reason === "string"),
     truncated: record.truncated === true,
+    disabledData: disabledDataOf((value as { disabledFeatureData?: unknown }).disabledFeatureData),
   };
 }
 
@@ -40,6 +45,10 @@ function exceptionsPage(ctx: FeatureContext): FeaturePage {
   node.append(header, message, body);
   function render(data: Health, names: Map<string, string>) {
     body.replaceChildren();
+    const stored = data.disabledData;
+    if (stored.connections + stored.installations + stored.agents > 0) {
+      body.append(note(`存储中有本构建未启用功能的数据（连接 ${stored.connections}、会话 ${stored.installations}、Agent ${stored.agents}）：它们保留但不会运行。启用方式见 VOXLOOM_FEATURES。`, "hint warning"));
+    }
     for (const [kind, title] of KIND_TITLES) {
       const items = data.exceptions.filter(item => item.kind === kind);
       if (!items.length) continue;

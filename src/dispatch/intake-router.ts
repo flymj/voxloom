@@ -2,6 +2,7 @@ import type {
   AgentDefinition,
   ConversationInstallation,
 } from "../domain.ts";
+import { featureEnabled } from "../config/features.ts";
 import { LOCAL_EXECUTION_DISABLED_NOTICE } from "../config/local-execution.ts";
 import { RuntimeHostError } from "../runtime/runtime-host.ts";
 import type {
@@ -383,6 +384,7 @@ export class IntakeRouter {
         delegateAgent === null ||
         !delegateAgent.enabled ||
         delegateAgent.kind !== "qca" ||
+        !featureEnabled("qca") ||
         probe === undefined
           ? null
           : await pinRemoteDelegate({ probe, agent: delegateAgent }).catch(() => null);

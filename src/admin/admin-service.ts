@@ -1,4 +1,5 @@
 import type { InstallationWebAccess } from "../web/resolve-web-access.ts";
+import { FEATURE_DISABLED_MESSAGE, featureEnabled, type Feature } from "../config/features.ts";
 import { mcpCredentialComplete } from "../mcp/credential-view.ts";
 import { z } from "zod";
 import {
@@ -221,6 +222,42 @@ export class AdminTeamError extends Error {
       : code === "team_member_invalid" ? "A team member of this account must be an existing Agent."
       : "Every acknowledgement must name a confirm-tier change of this exact request (no blanket acknowledgements).");
     this.name = "AdminTeamError";
+  }
+}
+
+/** Fixed-code 400 when a field of a feature this build does not include is set. */
+export class AdminFeatureDisabledError extends Error {
+  readonly status = 400;
+  readonly code = "feature_disabled";
+  constructor(readonly feature: Feature) {
+    super(`${FEATURE_DISABLED_MESSAGE}: ${feature}`);
+    this.name = "AdminFeatureDisabledError";
+  }
+}
+
+const A2A_FIELDS = ["a2aCardUrl", "a2aSkills", "a2aAuth", "a2aPublished"] as const;
+const QCA_FIELDS = ["qcaAgentId", "qcaEnvironmentId"] as const;
+
+/** Rejects setting a gated field to a non-default value that differs from the stored one; clearing is always allowed. */
+export function assertAgentFeatures(input: Partial<AgentCreateInput>, existing: AgentDefinition | null): void {
+  const record = input as Record<string, unknown>;
+  const was = (existing ?? {}) as Record<string, unknown>;
+  const changed = (key: string, off: unknown): boolean => {
+    const value = record[key];
+    if (value === undefined) return false;
+    const isOff = Array.isArray(off) ? Array.isArray(value) && value.length === 0 : value === off;
+    return !isOff && JSON.stringify(value) !== JSON.stringify(was[key]);
+  };
+  if (!featureEnabled("a2a") && (input.kind === "a2a" && existing?.kind !== "a2a"
+    || A2A_FIELDS.some((key) => changed(key, key === "a2aAuth" ? "none" : key === "a2aPublished" ? false : key === "a2aSkills" ? [] : "")))) {
+    throw new AdminFeatureDisabledError("a2a");
+  }
+  if (!featureEnabled("qca") && (input.kind === "qca" && existing?.kind !== "qca"
+    || QCA_FIELDS.some((key) => changed(key, "")))) {
+    throw new AdminFeatureDisabledError("qca");
+  }
+  if (!featureEnabled("channel:pzone") && changed("pzoneAccess", "off")) {
+    throw new AdminFeatureDisabledError("channel:pzone");
   }
 }
 
@@ -732,6 +769,7 @@ export class AdminService {
   }
 
   createAgent(input: AgentCreateInput): AgentDefinition {
+    assertAgentFeatures(input, null);
     if ((input.skills?.length ?? 0) > 0) {
       throw new Error("Create the Agent before installing and selecting its skills");
     }
@@ -791,6 +829,7 @@ export class AdminService {
     patch: Partial<AgentCreateInput>,
     audit?: { action: "agent.update" | "agent.restore"; detail: Record<string, unknown> },
   ): AgentDefinition {
+    assertAgentFeatures(patch, this.agent(agentId));
     if (patch.skills !== undefined && patch.skills.length > 0) {
       this.agent(agentId);
       new AgentSkillStore(this.#requirePaths().root).scope(agentId, patch.skills);
