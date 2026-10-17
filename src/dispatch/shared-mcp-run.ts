@@ -136,6 +136,7 @@ export async function prepareSharedMcpRun(input: {
     const lease = await dependency.host.prepare({
       ownerAccountId: owner,
       runRef: input.inboxId,
+      correlationId: input.inboxId,
       serverIds: entries.map((entry) => entry.serverId),
       restrict: {
         tools: captured,

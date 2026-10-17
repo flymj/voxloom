@@ -120,6 +120,11 @@ test("refs carry the level; the awareness marks write and high skills; loadedLev
     { name: "own-h", level: "high", origin: "account_library" }, { name: "h-skill", level: "high", origin: "group_grant" }, { name: "w-skill", level: "write", origin: "group_grant" }]);
   const onlyRead = resolveRunSkillScope({ agentSkills: [], builtinNames: [], libraryOf: leveledLib, groupGrants: [], ownerLibrary: { owner: { kind: "platform" }, entries: [lvl("a", "read")] } });
   expect(onlyRead.loadedLevels).toEqual([]);
+  // loadedSkills (the `skills.levels` trace step) lists every level; a skill without a level counts as write.
+  expect(r.loadedSkills.map(x => [x.name, x.level, x.origin])).toEqual([
+    ["own-h", "high", "account_library"], ["own-r", "read", "account_library"], ["h-skill", "high", "group_grant"], ["r-skill", "read", "group_grant"],
+    ["unknown-level", "write", "group_grant"], ["w-skill", "write", "group_grant"]]);
+  expect(onlyRead.loadedSkills).toEqual([{ name: "a", level: "read", origin: "account_library" }]);
   expect(onlyRead.awareness).not.toContain("[写] 表示");
 });
 

@@ -52,6 +52,8 @@ export interface McpAuditLine {
   /** Only on restricted (group-shared) grants, from `McpGrantRestriction.context`. */
   installationId?: string;
   senderId?: string;
+  /** The run's correlation id (joins the audit line to trace, task and telemetry); absent when the caller supplied none. */
+  correlationId?: string;
 }
 
 /**
@@ -77,6 +79,8 @@ export interface McpGrantRestriction {
 
 export interface McpMountGrantInput {
   runRef: string;
+  /** Correlation id of the run, copied onto every audit line. */
+  correlationId?: string | undefined;
   /** Settings `mcpServers` ids this run may reach. */
   serverIds: readonly string[];
   /** Opaque configuration scope (the owning account); handed back to `resolveServer` / `createClient` for this grant. */
@@ -122,6 +126,7 @@ interface Grant {
   grantId: string;
   token: string;
   runRef: string;
+  correlationId: string | undefined;
   serverIds: ReadonlySet<string>;
   scope: string | undefined;
   clients: Map<string, McpClient>;
@@ -186,6 +191,7 @@ export async function startMcpMountServer(options: McpMountServerOptions): Promi
       audit({
         kind: "mcp_tool_call", runRef: grant.runRef, serverId, tool: flat(tool, MAX_NAME), tier: level === "read" ? "read" : "write", level, outcome,
         ...(context === undefined ? {} : { installationId: context.installationId, senderId: context.senderId }),
+        ...(grant.correlationId === undefined ? {} : { correlationId: grant.correlationId }),
       });
     } catch {
       // auditing must never break a call
@@ -486,7 +492,7 @@ export async function startMcpMountServer(options: McpMountServerOptions): Promi
       if (closed) throw new Error("mcp mount server is closed");
       const token = randomBytes(32).toString("base64url");
       const grant: Grant = {
-        grantId: randomUUID(), token, runRef: input.runRef, serverIds: new Set(input.serverIds), scope: input.scope,
+        grantId: randomUUID(), token, runRef: input.runRef, correlationId: input.correlationId, serverIds: new Set(input.serverIds), scope: input.scope,
         clients: new Map(), catalogs: new Map(), active: new Set(), restrict: input.restrict, calls: 0, writeCalls: 0, highCalls: 0,
       };
       grants.set(token, grant);

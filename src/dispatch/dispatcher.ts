@@ -2435,7 +2435,7 @@ export class Dispatcher {
         const capabilitySource = decision.input.provider === "dingtalk" && decision.input.conversationKind === "group" ? capabilitySourceOf(installation) : null;
         if (configured !== undefined) {
           created = (await configured.port.submit({
-            ...decision.input, ingressIsolated: configured.ingressIsolated === true,
+            ...decision.input, ingressIsolated: configured.ingressIsolated === true, inboxId: inbox.inboxId, correlationId: inbox.inboxId,
             ...(capabilitySource === null ? {} : { capabilitySource }),
           })).created;
         }

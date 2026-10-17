@@ -91,7 +91,7 @@ import type { GrantResolver } from "../../grants/resolver.ts";
 import { builtinSkillIndex } from "../../skills/host-skills.ts";
 import { libraryEntriesAt, materializeExtraSkillScope, resolveRunSkillScope, type SkillOwner } from "../../skills/run-skill-scope.ts";
 import { prepareAccountTenant } from "../tenant-layout.ts";
-import { authorityForAccount, principalAccountId, requesterAccountId, type RunAuthority, type RunRequester } from "../run-authority.ts";
+import { authorityDetail, authorityForAccount, describeAuthority, principalAccountId, requesterAccountId, requesterDetail, type RunAuthority, type RunRequester } from "../run-authority.ts";
 import { memberOf, parseTeamContext, roleOf, serializeTeamContext, taskDelegationSchema, teamSummary, type TaskDelegation, type TeamContextEnvelope, type TeamRole, type TeamSnapshot } from "./team-snapshot.ts";
 import { AgentArtifactService } from "./agent-artifacts.ts";
 import type { ArtifactStore } from "./artifact-store.ts";
@@ -204,8 +204,11 @@ interface ExecutionOutcome {
   projectedStatus: () => Promise<string>;
 }
 const SESSION_KEY = /^[a-f0-9]{32,64}$/;
+const CORRELATION_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
+const newCorrelationId = (): string => randomUUID().replaceAll("-", "");
 /** Where a host trace step is keyed: explicit ids, or a tracked run (keyed by its principal). */
 type TraceIds = { userId: string; requestId: string } | Tracked;
+const approvalClassOf = (actionId: string): { approval_class?: string } => { try { return { approval_class: catalogAction(actionId).approvalClass }; } catch { return {}; } };
 const traceUserId = (ids: TraceIds): string => "authority" in ids ? principalAccountId(ids.authority) : ids.userId;
 /** The principal account of a tracked run; undefined for an unknown task. */
 const principalOf = (tracked: Tracked | undefined): string | undefined => tracked === undefined ? undefined : principalAccountId(tracked.authority);
@@ -227,6 +230,8 @@ interface Tracked {
   authority: RunAuthority;
   // `authority.delegation` (group-shared account run, from the stored envelope) gates MCP, knowledge, machines, self writes, schedules and agent_call off.
   requestId: string; clientRequestId: string;
+  /** The one id joining intake, task, trace, outbox and telemetry; also the base of `clientRequestId`. */
+  correlationId: string;
   claim: PersonalRuntimeClaim; connection: object; maxWallSeconds: number | null;
   runtimeRunId: string | null; ref: string | null; hook: GeneralPersonalToolsRequest | null;
   /** Executor mode: the link's opaque run handle (the executor never sees the admissionRef). */
@@ -570,6 +575,7 @@ export class PersonalToolsService implements PersonalHttpService {
   /** Fixed at construction. */
   readonly #rehearsal: boolean;
   readonly #traces: PersonalTraceStore | null;
+  readonly #correlations = new Map<string, string>();
   #channelPublisher: ChannelPublisherPort | null = null;
   readonly #agentCalls: AgentCallCoordinator | null = null;
   readonly #callLimits: () => { maxChildrenPerTask: number; maxDepth: number };
@@ -755,11 +761,26 @@ export class PersonalToolsService implements PersonalHttpService {
     return ops;
   }
 
+  /** The task's correlation id: cached from admission/start, else read once from the stored source. Undefined for rows from before it existed. */
+  #correlationOf(ids: TraceIds): string | undefined {
+    if ("correlationId" in ids) return ids.correlationId;
+    let found = this.#correlations.get(ids.requestId);
+    if (found === undefined) {
+      try { found = this.#store.readRequest(ids.userId, ids.requestId).source.correlationId ?? ""; } catch { return undefined; }
+      this.#rememberCorrelation(ids.requestId, found);
+    }
+    return found === "" ? undefined : found;
+  }
+  #rememberCorrelation(requestId: string, correlationId: string): void {
+    this.#correlations.set(requestId, correlationId);
+    if (this.#correlations.size > 2_048) this.#correlations.delete(this.#correlations.keys().next().value!);
+  }
+
   #note(ids: TraceIds, kind: string, title: string, detail?: Record<string, unknown>, level: TraceLevel = "info"): void {
     if (this.#traces === null) return;
     try {
       const bounded = boundTraceDetail(detail, this.#traceMasks);
-      this.#traces.append(traceUserId(ids), ids.requestId, [{ at: Date.now(), origin: "host", kind, level, title, ...(bounded === undefined ? {} : { detail: bounded }) }]);
+      this.#traces.append(traceUserId(ids), ids.requestId, [{ at: Date.now(), origin: "host", kind, level, title, ...(bounded === undefined ? {} : { detail: bounded }) }], { correlationId: this.#correlationOf(ids) });
     } catch { /* best effort */ }
   }
   /** Steps another observer produced (the executor over the link, or the in-process projector). Re-bounded and masked by the store. */
@@ -770,7 +791,7 @@ export class PersonalToolsService implements PersonalHttpService {
       if (tracked && (step.kind === "run.failed" || step.kind === "run.partial") && typeof code === "string" && /^[a-z][a-z0-9_]{0,63}$/.test(code)) tracked.diagnosticReason = code;
     }
     if (this.#traces === null || steps.length === 0) return;
-    try { this.#traces.append(traceUserId(ids), ids.requestId, steps.map(step => ({ ...step, origin: step.origin === "runtime" ? "runtime" as const : "executor" as const }))); } catch { /* best effort */ }
+    try { this.#traces.append(traceUserId(ids), ids.requestId, steps.map(step => ({ ...step, origin: step.origin === "runtime" ? "runtime" as const : "executor" as const })), { correlationId: this.#correlationOf(ids) }); } catch { /* best effort */ }
   }
   /** A caught failure as a step, so the reason survives the fixed `failed` status the views report. */
   #noteFailure(ids: TraceIds, kind: string, title: string, error: unknown, level: TraceLevel = "error"): string {
@@ -811,7 +832,7 @@ export class PersonalToolsService implements PersonalHttpService {
             if (last.get(tracked) !== key) {
               last.set(tracked, key);
               this.#note(tracked, `authorize.${status}`, status === "allow" ? `操作已放行 ${action.actionId}` : status === "wait" ? `操作等待${why === "approval" ? "你的确认" : "工作账号"} ${action.actionId}` : `操作被拒绝 ${action.actionId}：${why}`,
-                { action: action.actionId, phase, decision: status, ...(why === "" ? {} : status === "deny" ? { code: why } : { reason: why }) }, status === "deny" ? "error" : status === "wait" ? "warn" : "info");
+                { action: action.actionId, phase, decision: status, ...approvalClassOf(action.actionId), ...(why === "" ? {} : status === "deny" ? { code: why } : { reason: why }) }, status === "deny" ? "error" : status === "wait" ? "warn" : "info");
             }
           }
         } catch { /* best effort */ }
@@ -1076,8 +1097,11 @@ export class PersonalToolsService implements PersonalHttpService {
     /** Who asked, for a task the account runs itself. Delegated tasks derive it from the delegation; omitted means the account itself. */
     requester?: RunRequester;
     /** The group installation the task came from (trusted coordinator only); enables that installation's skill grants. */
-    installation?: { installationId: string; hostAccountId: string } }): Promise<PersonalTaskView> {
+    installation?: { installationId: string; hostAccountId: string };
+    /** The ledger intake's correlation id (one per inbound message); recorded on the new task's source. */
+    correlationId?: string }): Promise<PersonalTaskView> {
     if (input.source.provider !== "dingtalk" && input.source.provider !== "workbench") fail("INVALID_INPUT");
+    if (input.correlationId !== undefined && !CORRELATION_ID.test(input.correlationId)) fail("INVALID_INPUT");
     let delegation: TaskDelegation | undefined;
     if (input.delegation !== undefined) {
       if (input.source.provider !== "dingtalk") fail("INVALID_INPUT");
@@ -1100,6 +1124,7 @@ export class PersonalToolsService implements PersonalHttpService {
         ...(delegation === undefined ? (input.requester === undefined ? {} : { requester: input.requester })
           : { delegation, requester: { kind: "channel_member" as const, sender: { clientId: "", corpId: "", ...delegation.requester }, accountId: null } }),
         ...(input.installation === undefined || input.source.provider !== "dingtalk" ? {} : { installation: input.installation }),
+        ...(input.correlationId === undefined ? {} : { correlationId: input.correlationId }),
       });
   }
 
@@ -1254,7 +1279,7 @@ export class PersonalToolsService implements PersonalHttpService {
 
   /** Shared admission + start of createTask and admitChannelTask. `choose` supplies the policy and the immutable source. */
   async #admitAndStart(userId: string, input: PersonalTaskCreateInput,
-    choose: (data: PersonalTaskCreateInput) => { policy: PersonalTaskPolicy; source: PersonalRequestSource }, session?: { key: string }, resultDelivery?: ResultDeliveryHint, images?: readonly RuntimeImageAttachment[], options?: { deadlineCapAt?: number | null; requestId?: string; teamContext?: string; delegation?: TaskDelegation; requester?: RunRequester; installation?: { installationId: string; hostAccountId: string } }): Promise<PersonalTaskView> {
+    choose: (data: PersonalTaskCreateInput) => { policy: PersonalTaskPolicy; source: PersonalRequestSource }, session?: { key: string }, resultDelivery?: ResultDeliveryHint, images?: readonly RuntimeImageAttachment[], options?: { deadlineCapAt?: number | null; requestId?: string; teamContext?: string; delegation?: TaskDelegation; requester?: RunRequester; installation?: { installationId: string; hostAccountId: string }; correlationId?: string }): Promise<PersonalTaskView> {
     // Resolved before the synchronous admit-reserve-submit step so a concurrent replay still sees the tracker.
     const target = this.#target(userId);
     const gate = await this.#gate(target);
@@ -1275,7 +1300,9 @@ export class PersonalToolsService implements PersonalHttpService {
         undefined, { ...(options?.requestId === undefined ? {} : { requestId: options.requestId }),
           // A delegated run is an ordinary task: no team (so no team choice, no coordination) and the delegation rides in the envelope.
           teamContext: options?.teamContext ?? (delegation === undefined ? this.#teamContextFor(userId, data) : serializeTeamContext(null, delegation)),
-          ...(delegation === undefined ? {} : { pluginIds: delegation.pluginIds }) });
+          ...(delegation === undefined ? {} : { pluginIds: delegation.pluginIds }),
+          // Recorded on the new row only; a replay keeps the original correlation and requester.
+          correlationId: options?.correlationId ?? newCorrelationId(), requester: requesterDetail(options?.requester ?? { kind: "account", accountId: userId }) as unknown as Record<string, unknown> });
       // Reserve, track and submit synchronously: a concurrent replay of the same admission sees the tracker.
       if (this.#execution !== null && !this.#tracked.has(request.requestId)) this.#start(userId, request, data.input, gateOpen, verified, gate, session, target, resultDelivery, images, options);
       else if (this.#execution === null) this.#note({ userId, requestId: request.requestId }, "task.not_started", "任务已保留，但此实例没有配置执行功能", { reason: "execution_not_configured" }, "warn");
@@ -1321,6 +1348,8 @@ export class PersonalToolsService implements PersonalHttpService {
       if (this.#store.runtimeSlotPhase(userId, request.requestId) !== null) return;
       claim = this.#store.reserveRuntimeStart(userId, request.requestId, request.revision);
     } catch (error) { this.#noteFailure(ids, "run.reserve_failed", "任务未开始：无法预留运行槽位", error); return; }
+    const correlationId = request.source.correlationId ?? newCorrelationId();
+    this.#rememberCorrelation(request.requestId, correlationId);
     this.#note(ids, "task.admitted", this.#rehearsal ? "任务已接收（演练模式）" : "任务已接收，准备执行", {
       agent: request.agent.agentId, agent_revision: request.agent.revision, source: request.source.provider,
       actions: request.policy.actionIds, mode: this.#inProcess !== null ? "in_process" : "executor", boundary_verified: verified && (target !== null && target !== "required" && target.dedicated || this.#executor?.mode !== "local"), execution_mode: target !== null && target !== "required" && target.dedicated ? "isolated" : this.#executor?.mode ?? "isolated",
@@ -1328,11 +1357,14 @@ export class PersonalToolsService implements PersonalHttpService {
       // The owner's own words: kept so the record shows what was actually asked.
       input: message,
     });
-    const correlationId = randomUUID().replaceAll("-", "");
-    const authority: RunAuthority = { ...authorityForAccount(userId), ...(options?.requester === undefined ? {} : { requester: options.requester }), delegation: options?.delegation ?? null };
+    // The stored envelope is the source of truth for the delegation (a replay returns the original admission); a malformed one fails below.
+    let delegation: TaskDelegation | null = options?.delegation ?? null;
+    try { delegation = parseTeamContext(request.teamContext)?.delegation ?? null; } catch { /* the run fails at preparation */ }
+    const authority: RunAuthority = { ...authorityForAccount(userId), ...(options?.requester === undefined ? {} : { requester: options.requester }), delegation };
+    this.#note(ids, "authority.resolved", `运行身份已确定 ${describeAuthority(authority)}`, authorityDetail(authority) as unknown as Record<string, unknown>);
     const tracked: Tracked = {
       target: target === "required" ? null : target,
-      authority, requestId: request.requestId, clientRequestId: `voxloom:${correlationId}`, claim, connection: {},
+      authority, requestId: request.requestId, correlationId, clientRequestId: `voxloom:${correlationId}`, claim, connection: {},
       maxWallSeconds: null, runtimeRunId: null, ref: null, hook: null, runRef: null, dispatching: null, bound: false, retired: false, final: null,
       input: null, deadlineAt: null, waitingForInput: false, question: null, result: null, finalBody: null, diagnosticReason: null, streamLost: false, finishing: null, replies: 0,
       rehearsalWrite: this.#rehearsal && this.#inProcess === null && verified,
@@ -1452,10 +1484,11 @@ export class PersonalToolsService implements PersonalHttpService {
       ownerLibrary: sharing === undefined ? null : { owner, entries: libraryEntriesAt(rootOf(owner)) },
       groupGrants, libraryOf: who => libraryEntriesAt(rootOf(who)),
     });
-    if (ids !== undefined && resolved.loadedLevels.length > 0) {
+    if (ids !== undefined && resolved.loadedSkills.length > 0) {
       const high = resolved.loadedLevels.some(item => item.level === "high");
-      this.#note(ids, "skills.levels", `本轮加载了${high ? "高风险" : "写级"} Skill：${resolved.loadedLevels.map(item => `${item.name}（${item.level === "high" ? "高风险" : "写"}）`).join("、")}`,
-        { skills: resolved.loadedLevels.map(item => ({ name: item.name, level: item.level, origin: item.origin })) }, high ? "warn" : "info");
+      const label = { read: "读", write: "写", high: "高风险" } as const;
+      this.#note(ids, "skills.levels", `本轮加载了 ${resolved.loadedSkills.length} 个 Skill${resolved.loadedLevels.length > 0 ? `（含${high ? "高风险" : "写级"}）` : ""}：${resolved.loadedSkills.map(item => `${item.name}（${label[item.level]}）`).join("、")}`,
+        { skills: resolved.loadedSkills.map(item => ({ name: item.name, level: item.level, origin: item.origin })) }, high ? "warn" : "info");
     }
     let extra = resolved.extraSkillScope;
     if (extra !== null) {
@@ -1654,7 +1687,7 @@ export class PersonalToolsService implements PersonalHttpService {
             if (!this.#channelPublisher?.protectKnowledge) throw new Error("personal_mcp_unavailable");
             this.#channelPublisher.protectKnowledge(principalAccountId(tracked.authority), tracked.requestId);
           }
-          const lease = await host.prepare({ runRef: tracked.requestId,
+          const lease = await host.prepare({ runRef: tracked.requestId, correlationId: tracked.correlationId,
             serverIds: [...new Set([...selectedMcp, ...(basicWeb ? [WEB_ACCESS_SERVER_NAME] : [])])],
             confirmation: this.#mcpConfirmation, ownerAccountId: principalAccountId(tracked.authority) });
           if (lease !== null) tracked.mcp = lease;

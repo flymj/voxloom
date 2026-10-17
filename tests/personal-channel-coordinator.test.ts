@@ -2,7 +2,7 @@ import { removeAccountTestRoot } from "./helpers/plugin-account.ts";
 // C5: the channel coordinator against a REAL ledger and a REAL PersonalToolsService (in-process test runtime).
 import { decideChannelAdmission, decideWorkbenchAdmission, resolveWorkbenchSender, type ChannelAdmissionInput } from "../src/accounts/personal-tools/channel-admission.ts";
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
@@ -123,6 +123,22 @@ async function fixture(scripts: Record<string, Step> = {}, finals: Record<string
   return { root, registry, agent, service, ledger, ports, submit, pump, deliveries, bodyOf, allowed, known, release, key, modelInputs };
 }
 const fresh = (p: ChannelTaskCoordinatorPorts) => new ChannelTaskCoordinator({ ...p, owner: "t" });
+
+test("the intake's correlation id and session scope reach the task, its trace lines and the outbox", async () => {
+  const f = await fixture({}, { "MARK-C": "RESULT-C" });
+  const id = f.submit("please MARK-C", { inboxId: "inbox-c", correlationId: "corr-c" });
+  const c = fresh(f.ports());
+  await f.pump(c, () => f.deliveries(id).some((d) => d.kind === "result"));
+  const view = f.ledger.getIntake(id)!;
+  expect(view).toMatchObject({ inboxId: "inbox-c", correlationId: "corr-c" });
+  expect(view.scopeKey).toMatch(/^[0-9a-f]{64}$/);
+  expect((await f.service.task(U1, view.requestId!)).request.source.correlationId).toBe("corr-c");
+  expect(f.deliveries(id).every((d) => d.correlationId === "corr-c")).toBe(true);
+  const page = await f.service.trace(U1, view.requestId!, { after: 0, limit: 200 });
+  expect(page.steps.filter((step) => step.kind === "authority.resolved")).toHaveLength(1);
+  const raw = readFileSync(join(f.root, "traces", "personal", U1, `${view.requestId}.jsonl`), "utf8").trim().split("\n").map((line) => JSON.parse(line));
+  expect(raw.every((line) => line.correlation_id === "corr-c")).toBe(true);
+});
 
 test("direct: bound and allowed sender gets a task, a result delivery, a cleared body and trace steps", async () => {
   const f = await fixture({}, { "MARK-1": "RESULT-ONE" });

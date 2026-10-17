@@ -10,11 +10,11 @@ import { readSettings, writeSettings } from "../../config/settings.ts";
 import type { VoxLoomPaths } from "../../config/paths.ts";
 import { Registry } from '../../storage/registry.ts';
 
-export interface IntakeDeliveryRow { kind: string; targetKind: string; state: string; attempts: number; errorCode: string | null }
+export interface IntakeDeliveryRow { deliveryId: string; kind: string; targetKind: string; state: string; attempts: number; errorCode: string | null }
 export interface IntakeStreamRow { mode: string; createState: string; targetVersion: number; ackedVersion: number; terminalVersion: number | null; degraded: boolean }
 export interface IntakeRow {
   receivedAt: number; state: string; outcome: string | null; reason: string | null; conversationKind: string;
-  senderKind: string; agentId: string; taskId: string | null; deliveries: IntakeDeliveryRow[]; streams: IntakeStreamRow[];
+  senderKind: string; agentId: string; taskId: string | null; intakeId: string; correlationId: string; deliveries: IntakeDeliveryRow[]; streams: IntakeStreamRow[];
 }
 export type IntakeReport =
   | { ledger: "absent" } | { ledger: "unavailable" } | { ledger: "ok"; rows: IntakeRow[] };
@@ -28,9 +28,9 @@ export function runPersonalIntake(input: { root: string; limit?: number | undefi
   try {
     const rows = ledger.listIntake({ limit }).map((view): IntakeRow => ({
       receivedAt: view.receivedAt, state: view.state, outcome: view.outcome, reason: view.reason,
-      conversationKind: view.conversationKind, senderKind: view.sender.subjectKind, agentId: view.agentId, taskId: view.requestId,
+      conversationKind: view.conversationKind, senderKind: view.sender.subjectKind, agentId: view.agentId, taskId: view.requestId, intakeId: view.intakeId, correlationId: view.correlationId,
       deliveries: ledger.listDeliveries({ intakeId: view.intakeId }).map((d) => ({
-        kind: d.kind, targetKind: d.targetKind, state: d.state, attempts: d.attempts, errorCode: d.errorCode,
+        deliveryId: d.deliveryId, kind: d.kind, targetKind: d.targetKind, state: d.state, attempts: d.attempts, errorCode: d.errorCode,
       })),
       streams: ledger.listStreamRecords(view.intakeId).map((s) => ({
         mode: s.mode, createState: s.createState, targetVersion: s.targetVersion, ackedVersion: s.ackedVersion,
@@ -52,10 +52,10 @@ export function renderPersonalIntake(report: IntakeReport): string {
   for (const row of report.rows) {
     lines.push([
       new Date(row.receivedAt).toISOString(), `state=${row.state}`, `outcome=${row.outcome ?? "-"}`, `reason=${row.reason ?? "-"}`,
-      `conversation=${row.conversationKind}`, `sender=${row.senderKind}`, `agent=${row.agentId}`, `task=${row.taskId ?? "-"}`,
+      `conversation=${row.conversationKind}`, `sender=${row.senderKind}`, `agent=${row.agentId}`, `task=${row.taskId ?? "-"}`, `intake=${row.intakeId}`, `correlation=${row.correlationId}`,
     ].join("  "));
     for (const d of row.deliveries) {
-      lines.push(`    delivery ${d.kind} -> ${d.targetKind}  state=${d.state}  attempts=${d.attempts}  error=${d.errorCode ?? "-"}`);
+      lines.push(`    delivery ${d.deliveryId} ${d.kind} -> ${d.targetKind}  state=${d.state}  attempts=${d.attempts}  error=${d.errorCode ?? "-"}`);
     }
     for (const s of row.streams) {
       lines.push(`    stream ${s.mode}  create=${s.createState}  target=${s.targetVersion}  acked=${s.ackedVersion}  terminal=${s.terminalVersion ?? "-"}  degraded=${s.degraded}`);

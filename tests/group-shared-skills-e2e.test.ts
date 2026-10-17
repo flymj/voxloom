@@ -97,16 +97,19 @@ test("share a subset of X's library to a group, see it in a foreground run and a
   });
   cleanups.push(() => service.close());
   const task = async (conversation: string) => {
-    await service.admitChannelTask(member.userId, {
+    return await service.admitChannelTask(member.userId, {
       source: { provider: "dingtalk", connectionScope: "dingtalk:app:corp", conversationId: conversation, messageId: randomUUID() },
       agent: { ownerAccountId: member.userId, agentId: agent.agentId, revision: agent.revision }, input: "go",
       policy: { revision: 1, catalogRevision: 1, actionIds: ["dws.doc.search"] as never }, idempotencyKey: randomUUID(),
       installation: { installationId: installation.installationId, hostAccountId: PLATFORM_OWNER_ACCOUNT_ID },
     });
   };
-  await task("conv");
+  const first = await task("conv");
   await until(() => runs.length === 1);
   expect(names(runs[0])).toEqual(["alpha", "gamma"]);
+  // O5: skills.levels records every loaded library/group skill with its origin and level (read included).
+  const levels = (await service.trace(member.userId, first.request.requestId, { after: 0, limit: 200 })).steps.find(step => step.kind === "skills.levels");
+  expect(levels?.detail).toEqual({ skills: [{ name: "alpha", level: expect.any(String), origin: "group_grant" }, { name: "gamma", level: expect.any(String), origin: "group_grant" }] });
 
   // X withdraws over the account API; both paths lose the skills on the next run.
   const mine = new GrantAccountHttp({ auth: { user: () => x as never }, store: grants, registry: f.registry, origin: ORIGIN });

@@ -234,7 +234,7 @@ const HELP = `Usage:
   voxloom my task show|collaboration|cancel --task ID|reply --task ID --input TEXT|approve|reject --task ID --approval ID [--expected-revision N]
   voxloom [--data-dir PATH] personal recover --user UUID --provider dws [--dry-run] [--json]  # admin uid only; a real run needs the console stopped, --dry-run does not
   voxloom [--data-dir PATH] personal trace [--task UUID] [--user UUID] [--after N] [--limit N] [--errors] [--json]  # read-only; without --task lists recent trace files, with it prints that task's step trace
-  voxloom [--data-dir PATH] personal intake [--limit N] [--json]  # read-only; recent DingTalk private-task intake rows with reason codes and deliveries, never message text or ids
+  voxloom [--data-dir PATH] personal intake [--limit N] [--json]  # read-only; recent DingTalk private-task intake rows with reason codes, intake/correlation/delivery ids and deliveries, never message text or sender/conversation ids
   voxloom [--data-dir PATH] personal channel-users list|add --user UUID|remove --user UUID [--json]  # the single-user-phase gate for DingTalk private tasks (channelTaskUsers); empty means closed
   voxloom [--data-dir PATH] personal channel-access show|set --mode allowlist|bound_users [--json]  # multi-user DingTalk private tasks (design 6A); bound_users needs every hard gate; restart serve and Console after set
   voxloom [--data-dir PATH] personal local-execution show|set --mode allowed|disabled [--json]  # disabled turns off coding tasks and write-capable conversations under the admin account; restart every instance

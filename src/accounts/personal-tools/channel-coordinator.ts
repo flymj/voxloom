@@ -460,11 +460,13 @@ export class ChannelTaskCoordinator {
     let session: SessionView;
     try {
       session = this.#p.ledger.openSession(this.#sessionScope(authority, intake));
+      this.#p.ledger.noteIntakeScope(intake.intakeId, session.scopeKey);
       const view = await this.#p.tasks.admitChannelTask(userId, {
         source: { provider: intake.provider, connectionScope: intake.connectionScope, conversationId: intake.conversationId, messageId: intake.messageId },
         agent: { ownerAccountId: intake.agentOwnerId, agentId: intake.agentId, revision: intake.agentRevision },
         resultDelivery: intake.resultRobot !== null ? "selected" : intake.resultRobotNote === "robot_ambiguous" ? "ambiguous" : intake.resultRobotNote === "robot_unknown" ? "unknown" : "none",
         input: text, ...(images?.length ? { images } : {}), policy: this.#p.policyFor({ userId, intake }), idempotencyKey: intake.intakeId, session: { key: session.sessionKey },
+        correlationId: intake.correlationId,
         ...(delegation === null ? { requester: authority.requester } : { delegation }),
         // Carry the authenticated binding for web access in both direct and group conversations.
         ...(intake.provider === "dingtalk" ? { installation: { installationId: intake.installationId, hostAccountId: intake.hostAccountId } } : {}),

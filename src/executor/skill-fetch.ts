@@ -118,9 +118,23 @@ export interface SkillCacheOptions {
   fetchPage(ref: { name: string; digest: string }, cursor: number, runRef: string): Promise<SkillFetchPage>;
 }
 
+/** What one `ensure` did: `hit` found a verified package in the cache, `miss` fetched it over the link. `bytes` is the package size. */
+export interface SkillFetchOutcome { name: string; digest: string; bytes: number; cache: "hit" | "miss" }
 export interface SkillCache {
-  /** Ensures `<cacheRoot>/<digest>/<name>/` exists with the exact digest; returns the digest root (the Runtime skill root). */
-  ensure(ref: { name: string; digest: string }, runRef: string): Promise<string>;
+  /** Ensures `<cacheRoot>/<digest>/<name>/` exists with the exact digest; returns the digest root (the Runtime skill root). `observe` hears the outcome of a successful call. */
+  ensure(ref: { name: string; digest: string }, runRef: string, observe?: (outcome: SkillFetchOutcome) => void): Promise<string>;
+}
+
+/** Total file bytes under a package directory (cache hits do not remember the size they were fetched with). */
+function packageBytes(directory: string): number {
+  let total = 0;
+  try {
+    for (const name of readdirSync(directory)) {
+      const stat = lstatSync(join(directory, name));
+      total += stat.isDirectory() ? packageBytes(join(directory, name)) : stat.isFile() ? stat.size : 0;
+    }
+  } catch { /* an unreadable entry does not change the outcome */ }
+  return total;
 }
 
 const safeRelative = (path: string): string[] => {
@@ -137,7 +151,7 @@ const safeRelative = (path: string): string[] => {
  */
 export function createSkillCache(options: SkillCacheOptions): SkillCache {
   const verified = new Set<string>();
-  const inflight = new Map<string, Promise<string>>();
+  const inflight = new Map<string, Promise<{ root: string; bytes: number; cache: "hit" | "miss" }>>();
   let root: string | null = null;
   const cacheRoot = (): string => {
     if (root === null) { mkdirSync(options.cacheRoot, { recursive: true, mode: 0o700 }); root = realpathSync(options.cacheRoot); }
@@ -151,7 +165,7 @@ export function createSkillCache(options: SkillCacheOptions): SkillCache {
     } catch { return false; }
   };
 
-  const load = async (ref: { name: string; digest: string }, runRef: string): Promise<string> => {
+  const load = async (ref: { name: string; digest: string }, runRef: string): Promise<{ root: string; bytes: number; cache: "hit" | "miss" }> => {
     const base = cacheRoot();
     const digestRoot = join(base, ref.digest);
     const final = join(digestRoot, ref.name);
@@ -159,7 +173,7 @@ export function createSkillCache(options: SkillCacheOptions): SkillCache {
     let present = true;
     try { lstatSync(final); } catch { present = false; }
     if (present) {
-      if (verified.has(key) || await matches(final, ref)) { verified.add(key); return digestRoot; }
+      if (verified.has(key) || await matches(final, ref)) { verified.add(key); return { root: digestRoot, bytes: packageBytes(final), cache: "hit" }; }
       rmSync(final, { recursive: true, force: true });
     }
     const staging = join(base, ".staging", randomUUID());
@@ -200,18 +214,22 @@ export function createSkillCache(options: SkillCacheOptions): SkillCache {
         if (!["EEXIST", "ENOTEMPTY"].includes((error as NodeJS.ErrnoException).code ?? "") || !await matches(final, ref)) throw new SkillFetchError("skill_fetch_failed");
       }
       verified.add(key);
-      return digestRoot;
+      return { root: digestRoot, bytes: total, cache: "miss" };
     } finally { rmSync(staging, { recursive: true, force: true }); }
   };
 
   return {
-    ensure(ref, runRef) {
+    async ensure(ref, runRef, observe) {
       const key = skillSourceKey(ref.digest, ref.name);
-      const running = inflight.get(key);
-      if (running !== undefined) return running;
-      const started = load(ref, runRef).finally(() => inflight.delete(key));
-      inflight.set(key, started);
-      return started;
+      let running = inflight.get(key);
+      if (running === undefined) {
+        const started = load(ref, runRef).finally(() => inflight.delete(key));
+        inflight.set(key, started);
+        running = started;
+      }
+      const done = await running;
+      try { observe?.({ name: ref.name, digest: ref.digest, bytes: done.bytes, cache: done.cache }); } catch { /* a trace sink never changes delivery */ }
+      return done.root;
     },
   };
 }

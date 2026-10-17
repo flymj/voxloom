@@ -88,6 +88,7 @@ const intakeInput = z.strictObject({
   resultRobot: z.strictObject({ robotId: TEXT, bindingId: TEXT }).nullable().optional(),
   resultRobotNote: z.enum(["robot_ambiguous", "robot_unknown"]).nullable().optional(),
   ingressRobotCode: TEXT.optional(),
+  inboxId: TEXT.optional(), correlationId: TEXT.optional(),
   // Account sharing: the worker names it, the root verifies it against the tenant's own installation row before believing it.
   capabilitySource: z.strictObject({ accountId: TEXT, pluginIds: z.array(TEXT).min(1).max(64), bindingEpoch: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER) }).optional(),
   // Accepted so a worker running the same dispatcher code can send it, but never believed: the root restamps it.

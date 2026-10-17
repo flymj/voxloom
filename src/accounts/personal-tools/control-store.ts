@@ -394,7 +394,15 @@ CREATE TABLE personal_plugin_binding_resources (
 );`;
 export const SCHEMA_V21 = SCHEMA_V20.replace("PRAGMA user_version = 20;", PLUGIN_AUTH_SCHEMA + "PRAGMA user_version = 21;");
 export const SCHEMA_V22 = SCHEMA_V21.replace("PRAGMA user_version = 21;", PLUGIN_SNAPSHOTS_SCHEMA + "PRAGMA user_version = 22;");
-const SCHEMA = SCHEMA_V22.replace("PRAGMA user_version = 22;", PLUGIN_PREPARATIONS_SCHEMA + "PRAGMA user_version = 23;");
+export const SCHEMA_V23 = SCHEMA_V22.replace("PRAGMA user_version = 22;", PLUGIN_PREPARATIONS_SCHEMA + "PRAGMA user_version = 23;");
+/** v23 -> v24: who asked for the run (`authority.requester`, no display names), for every requester kind. Old rows keep SQL NULL. */
+const MIGRATE_V23_TO_V24 = "ALTER TABLE personal_requests ADD COLUMN requester_json TEXT;PRAGMA user_version=24;";
+/** Same migration, tolerant of a file that already has the column (a database rebuilt from a newer schema down to an older version). */
+function migrateRequesterColumn(db: Database): void {
+  const has = db.query<{ name: string }, []>("PRAGMA table_info(personal_requests)").all().some(column => column.name === "requester_json");
+  db.exec(has ? "PRAGMA user_version=24;" : MIGRATE_V23_TO_V24);
+}
+const SCHEMA = SCHEMA_V23.replace("PRAGMA user_version = 23;", MIGRATE_V23_TO_V24);
 
 /** Rebuild the complete FK closure with enforcement continuously enabled. Leaf-first removal,
  * parent-first restore preserves every request/approval/claim/intent column and named object. */
@@ -477,7 +485,7 @@ interface RequestRow {
   request_id: string; user_id: string; source_key: string; idempotency_key: string; admission_json: string;
   source_json: string; agent_json: string; input: string; input_digest: string; policy_json: string; catalog_revision: number;
   created_at: number; revision: number; revoked_at: number | null; runtime_json: string | null; runtime_run_id: string | null;
-  team_context_json: string | null;
+  team_context_json: string | null; requester_json: string | null;
 }
 interface PinRow { request_id: string; user_id: string; provider: PersonalProvider; generation: number | null; identity_json: string | null; }
 interface OperationRow {
@@ -558,7 +566,7 @@ function openControlDatabase(platformRoot: string, expireAuth: boolean): Databas
     const database = db;
     database.transaction(() => {
       const version = database.query<{ user_version: number }, []>("PRAGMA user_version").get()?.user_version;
-      if (version !== 0 && version !== 4 && version !== 5 && version !== 6 && version !== 7 && version !== 8 && version !== 9 && version !== 10 && version !== 11 && version !== 12 && version !== 13 && version !== 14 && version !== 15 && version !== 16 && version !== 17 && version !== 18 && version !== 19 && version !== 20 && version !== 21 && version !== 22 && version !== 23) fail("UNAVAILABLE");
+      if (version !== 0 && version !== 4 && version !== 5 && version !== 6 && version !== 7 && version !== 8 && version !== 9 && version !== 10 && version !== 11 && version !== 12 && version !== 13 && version !== 14 && version !== 15 && version !== 16 && version !== 17 && version !== 18 && version !== 19 && version !== 20 && version !== 21 && version !== 22 && version !== 23 && version !== 24) fail("UNAVAILABLE");
       if (version === 4) database.exec(MIGRATE_V4_TO_V5);
       if (version === 4 || version === 5) database.exec(MIGRATE_V5_TO_V6);
       if (version >= 4 && version <= 6) database.exec(MIGRATE_V6_TO_V7);
@@ -578,6 +586,7 @@ function openControlDatabase(platformRoot: string, expireAuth: boolean): Databas
       if (version >= 4 && version <= 20) database.exec(PLUGIN_AUTH_SCHEMA + "PRAGMA user_version=21;");
       if (version >= 4 && version <= 21) database.exec(PLUGIN_SNAPSHOTS_SCHEMA + "PRAGMA user_version=22;");
       if (version >= 4 && version <= 22) database.exec(PLUGIN_PREPARATIONS_SCHEMA + "PRAGMA user_version=23;");
+      if (version >= 4 && version <= 23) migrateRequesterColumn(database);
       if (version === 0) {
         if (database.query("SELECT name FROM sqlite_master WHERE name NOT GLOB 'sqlite_*'").get()) fail("UNAVAILABLE");
         database.exec(SCHEMA);
@@ -684,9 +693,9 @@ export class PersonalControlStore {
         let version: number | undefined;
         try { version = db.query<{ user_version: number }, []>("PRAGMA user_version").get()?.user_version; } // takes a SHARED lock
         catch { throw new PersonalRecoveryError("STORE_BUSY"); }
-        if (version !== undefined && version >= 4 && version < 23) throw new PersonalRecoveryError("STORE_NEEDS_MIGRATION");
+        if (version !== undefined && version >= 4 && version < 24) throw new PersonalRecoveryError("STORE_NEEDS_MIGRATION");
         if (version === 0) throw new PersonalRecoveryError("NOTHING_TO_RECOVER"); // empty file: a real open would only create the schema
-        if (version !== 23) fail("UNAVAILABLE");
+        if (version !== 24) fail("UNAVAILABLE");
         return new PersonalControlStore(db, () => true, true);
       } catch (error) {
         try { db?.close(); } catch { /* Keep cleanup details out of errors. */ }
@@ -1658,7 +1667,7 @@ export class PersonalControlStore {
    * Immutable source+Agent and caller idempotency identity; replay never reauthorizes mutable pins. `teamContext` is the serialized
    * team envelope of a NEW row (a function is evaluated only on insert, never on a replay); a replay keeps the original envelope.
    */
-  admitRequest(userId: string, input: PersonalAdmissionInput, now?: number, options?: { requestId?: string; teamContext?: string | null | (() => string | null); pluginIds?: readonly string[] }): PersonalAdmittedRequest {
+  admitRequest(userId: string, input: PersonalAdmissionInput, now?: number, options?: { requestId?: string; teamContext?: string | null | (() => string | null); pluginIds?: readonly string[]; correlationId?: string; requester?: Record<string, unknown> }): PersonalAdmittedRequest {
     return this.#decision(userId, now, (time) => {
       // `pluginIds` marks a delegated (group-shared account) task: its policy may legitimately be empty and its plugin snapshot is filtered.
       const value = validateAdmission(input, { allowEmptyPolicy: options?.pluginIds !== undefined });
@@ -1678,9 +1687,9 @@ export class PersonalControlStore {
       if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(requestId)) fail("INVALID_INPUT");
       if (this.#db.query("SELECT 1 FROM personal_requests WHERE request_id=?").get(requestId) !== null) fail("CONFLICT");
       this.#db.query(`INSERT INTO personal_requests(request_id,user_id,source_key,idempotency_key,admission_json,
-        source_json,agent_json,input,input_digest,policy_json,catalog_revision,created_at,team_context_json,plugin_capture_eligible) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,1)`)
-        .run(requestId, userId, value.sourceKey, value.idempotencyKey, value.admission, JSON.stringify(value.source),
-          JSON.stringify(value.agent), value.input, value.digest, JSON.stringify(value.policy), value.policy.catalogRevision, time, teamContext);
+        source_json,agent_json,input,input_digest,policy_json,catalog_revision,created_at,team_context_json,plugin_capture_eligible,requester_json) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,1,?)`)
+        .run(requestId, userId, value.sourceKey, value.idempotencyKey, value.admission, JSON.stringify(options?.correlationId === undefined ? value.source : { ...value.source, correlationId: options.correlationId }),
+          JSON.stringify(value.agent), value.input, value.digest, JSON.stringify(value.policy), value.policy.catalogRevision, time, teamContext, options?.requester === undefined ? null : JSON.stringify(options.requester));
       for (const account of accounts) {
         const connected = account.state === "connected" && !this.#rehearsal; // a rehearsal request never pins a real account
         this.#db.query("INSERT INTO personal_request_accounts(request_id,user_id,provider,generation,identity_json) VALUES(?,?,?,?,?)")
@@ -1690,6 +1699,13 @@ export class PersonalControlStore {
         .run(requestId, descriptor.actionId, descriptor.provider, JSON.stringify(descriptor));
       this.snapshots().capture(requestId,userId,options?.pluginIds);
       return this.#requestView(this.#request(userId, requestId));
+    });
+  }
+  /** The requester recorded at admission (kind and ids only); null for rows from before v24. */
+  readRequester(userId: string, requestId: string): Record<string, unknown> | null {
+    return this.#decision(userId, undefined, () => {
+      const json = this.#request(userId, requestId).requester_json;
+      return json === null ? null : JSON.parse(json) as Record<string, unknown>;
     });
   }
   readRequest(userId: string, requestId: string): PersonalAdmittedRequest {

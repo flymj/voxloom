@@ -28,7 +28,7 @@ export class ChannelLedgerError extends Error {
 function fail(code: ChannelLedgerErrorCode): never { throw new ChannelLedgerError(code); }
 
 export const PLATFORM_OWNER_ACCOUNT_ID = "00000000-0000-4000-8000-000000000000";
-export const CHANNEL_LEDGER_SCHEMA_VERSION = 12;
+export const CHANNEL_LEDGER_SCHEMA_VERSION = 13;
 /** Largest card a delivery may carry (host-rendered approval items); the text body has its own bound. */
 export const CHANNEL_CARD_MAX_BYTES = 64 * 1024;
 /** Parked (unbound-sender) intake rows kept per exact identity; older ones expire at once. */
@@ -63,6 +63,9 @@ export interface SubmitIntakeInput {
   agentRevision: number;
   text: string;
   images?: readonly RuntimeImageAttachment[];
+  /** The dispatcher's inbox row for this message and the one correlation id that joins intake, task, trace, outbox and telemetry (defaults to `inboxId`, else generated). First write wins. */
+  inboxId?: string;
+  correlationId?: string;
   /** Host-decided at ingress from the person's own words; never model output. First write wins on redelivery. */
   resultRobot?: { robotId: string; bindingId: string } | null;
   resultRobotNote?: ResultRobotNote | null;
@@ -113,6 +116,11 @@ export interface IntakeView {
   ingressRobotCode?: string | null;
   /** Account-share delegation source captured at ingress; null for ordinary intakes. */
   capabilitySource: CapabilitySource | null;
+  inboxId: string | null;
+  /** One per inbound message; legacy rows (before v13) fall back to the intake id. */
+  correlationId: string;
+  /** The session scope the intake was routed into; null until the coordinator opens it. */
+  scopeKey: string | null;
 }
 export interface ClaimedIntake extends IntakeView { text: string; images?: readonly RuntimeImageAttachment[] }
 export interface SettleIntakeInput { outcome: IntakeOutcome; reason?: string; userId?: string; requestId?: string; expiresAt?: number }
@@ -159,6 +167,8 @@ export interface DeliveryView {
   errorCode: string | null;
   createdAt: number;
   sentAt: number | null;
+  /** The intake's correlation id; null on rows written before v13. */
+  correlationId: string | null;
 }
 export interface ClaimedDelivery extends DeliveryView { text: string; cardJson?: string | null }
 export type DeliveryResult =
@@ -305,7 +315,10 @@ CREATE TABLE intake (
   ingress_isolated INTEGER NOT NULL DEFAULT 0,
   ingress_robot_code TEXT,
   knowledge_tainted_at INTEGER,
-  capability_source_json TEXT
+  capability_source_json TEXT,
+  inbox_id TEXT,
+  correlation_id TEXT,
+  scope_key TEXT
 ) STRICT;
 CREATE INDEX intake_state_received ON intake(state, received_at);
 CREATE INDEX intake_sender ON intake(client_id, corp_id, subject_kind, subject_id, conversation_id, agent_owner_id, agent_id, updated_at);
@@ -336,6 +349,7 @@ CREATE TABLE outbox (
   created_at INTEGER NOT NULL,
   sent_at INTEGER,
   card_json TEXT,
+  correlation_id TEXT,
   UNIQUE (intake_id, seq),
   UNIQUE (intake_id, dedupe_key),
   CHECK (target_kind <> 'direct' OR (recipient_subject_kind IS NOT NULL AND recipient_subject_id IS NOT NULL)),
@@ -453,6 +467,11 @@ function migrateLegacySchema(db: Database): void {
   rebuildForWorkbench(db);
   const outboxColumns = new Set(db.query<{ name: string }, []>("PRAGMA table_info(outbox)").all().map(row => row.name));
   if (!outboxColumns.has("card_json")) db.exec("ALTER TABLE outbox ADD COLUMN card_json TEXT;");
+  // v13: one correlation id per inbound message. Old rows stay NULL (views fall back to the intake id); nothing is backfilled.
+  for (const column of ["inbox_id", "correlation_id", "scope_key"]) {
+    if (!new Set(db.query<{ name: string }, []>("PRAGMA table_info(intake)").all().map(row => row.name)).has(column)) db.exec(`ALTER TABLE intake ADD COLUMN ${column} TEXT;`);
+  }
+  if (!outboxColumns.has("correlation_id")) db.exec("ALTER TABLE outbox ADD COLUMN correlation_id TEXT;");
   db.exec(DECISION_SCHEMA);
 }
 /**
@@ -496,6 +515,7 @@ interface IntakeRow {
   ingress_isolated: number;
   ingress_robot_code: string | null;
   capability_source_json: string | null;
+  inbox_id: string | null; correlation_id: string | null; scope_key: string | null;
 }
 interface OutboxRow {
   delivery_id: string; intake_id: string; request_id: string | null; seq: number; dedupe_key: string; kind: DeliveryKind;
@@ -503,7 +523,7 @@ interface OutboxRow {
   conversation_kind: ConversationKind; recipient_subject_kind: SubjectKind | null; recipient_subject_id: string | null;
   robot_id: string | null; audience: DeliveryAudience; body: string | null; body_digest: string; state: DeliveryState;
   claim_owner: string | null; claimed_at: number | null; attempts: number; next_attempt_at: number; error_code: string | null;
-  created_at: number; sent_at: number | null; card_json: string | null;
+  created_at: number; sent_at: number | null; card_json: string | null; correlation_id: string | null;
 }
 interface DecisionRow {
   decision_id: string; request_id: string; approval_id: string; user_id: string; conversation_id: string; decision: "approve" | "reject";
@@ -536,6 +556,7 @@ function intakeView(r: IntakeRow): IntakeView {
     ingressIsolated: r.ingress_isolated === 1,
     ingressRobotCode: r.ingress_robot_code,
     capabilitySource: parseCapabilitySource(r.capability_source_json),
+    inboxId: r.inbox_id, correlationId: r.correlation_id ?? r.intake_id, scopeKey: r.scope_key,
   };
 }
 function parseCapabilitySource(json: string | null | undefined): CapabilitySource | null {
@@ -557,7 +578,7 @@ function deliveryView(r: OutboxRow): DeliveryView {
       ? { subjectKind: r.recipient_subject_kind, subjectId: r.recipient_subject_id } : null,
     robotId: r.robot_id, audience: r.audience, bodyDigest: r.body_digest, state: r.state, claimOwner: r.claim_owner,
     claimedAt: r.claimed_at, attempts: r.attempts, nextAttemptAt: r.next_attempt_at, errorCode: r.error_code,
-    createdAt: r.created_at, sentAt: r.sent_at,
+    createdAt: r.created_at, sentAt: r.sent_at, correlationId: r.correlation_id,
   };
 }
 function streamRecordView(r: StreamRecordRow): StreamRecordView {
@@ -572,8 +593,8 @@ function streamRecordView(r: StreamRecordRow): StreamRecordView {
   };
 }
 // Column lists without `body`, so a view can never leak it.
-const INTAKE_COLS = "intake_id,source_key,provider,connection_scope,host_account_id,connection_id,installation_id,conversation_id,conversation_kind,message_id,client_id,corp_id,subject_kind,subject_id,display_name,agent_owner_id,agent_id,agent_revision,body_digest,state,claim_owner,claimed_at,outcome,reason,user_id,request_id,received_at,updated_at,expires_at,result_robot_id,result_robot_binding_id,result_robot_note,ingress_isolated,ingress_robot_code,capability_source_json";
-const OUTBOX_COLS = "delivery_id,intake_id,request_id,seq,dedupe_key,kind,target_kind,host_account_id,connection_id,conversation_id,conversation_kind,recipient_subject_kind,recipient_subject_id,robot_id,audience,body_digest,state,claim_owner,claimed_at,attempts,next_attempt_at,error_code,created_at,sent_at";
+const INTAKE_COLS = "intake_id,source_key,provider,connection_scope,host_account_id,connection_id,installation_id,conversation_id,conversation_kind,message_id,client_id,corp_id,subject_kind,subject_id,display_name,agent_owner_id,agent_id,agent_revision,body_digest,state,claim_owner,claimed_at,outcome,reason,user_id,request_id,received_at,updated_at,expires_at,result_robot_id,result_robot_binding_id,result_robot_note,ingress_isolated,ingress_robot_code,capability_source_json,inbox_id,correlation_id,scope_key";
+const OUTBOX_COLS = "delivery_id,intake_id,request_id,seq,dedupe_key,kind,target_kind,host_account_id,connection_id,conversation_id,conversation_kind,recipient_subject_kind,recipient_subject_id,robot_id,audience,body_digest,state,claim_owner,claimed_at,attempts,next_attempt_at,error_code,created_at,sent_at,correlation_id";
 
 function guarded<T>(fn: () => T): T {
   try { return fn(); } catch (error) {
@@ -684,7 +705,7 @@ export class ChannelTaskLedger {
   // ---- intake ----
   submitIntake(input: SubmitIntakeInput): { intakeId: string; created: boolean } {
     const i = obj(input, ["provider", "hostAccountId", "connectionId", "installationId", "conversationId", "conversationKind",
-      "messageId", "sender", "agentOwnerId", "agentId", "agentRevision", "text", "images", "resultRobot", "resultRobotNote", "ingressIsolated", "ingressRobotCode", "capabilitySource"]);
+      "messageId", "sender", "agentOwnerId", "agentId", "agentRevision", "text", "images", "resultRobot", "resultRobotNote", "ingressIsolated", "ingressRobotCode", "capabilitySource", "inboxId", "correlationId"]);
     const provider = oneOf(i.provider, PROVIDERS);
     const who = sender(i.sender);
     const row = {
@@ -704,6 +725,8 @@ export class ChannelTaskLedger {
     const ingressIsolated = i.ingressIsolated === true ? 1 : 0;
     const ingressRobotCode = i.ingressRobotCode === undefined ? null : ident(i.ingressRobotCode);
     const capabilityJson = i.capabilitySource === undefined || i.capabilitySource === null ? null : JSON.stringify(capabilitySourceOf(i.capabilitySource));
+    const inboxId = i.inboxId === undefined ? null : ident(i.inboxId);
+    const correlationId = i.correlationId === undefined ? inboxId ?? randomUUID().replaceAll("-", "") : ident(i.correlationId);
     const scope = connectionScope(provider, who);
     const sourceKey = JSON.stringify([provider, scope, row.conversation, row.message, row.owner, row.agent]);
     const bodyDigest = digest(imagesJson === null ? body : JSON.stringify([body, images]));
@@ -722,11 +745,11 @@ export class ChannelTaskLedger {
       const intakeId = randomUUID();
       this.#db.query(`INSERT INTO intake (intake_id,source_key,provider,connection_scope,host_account_id,connection_id,installation_id,
         conversation_id,conversation_kind,message_id,client_id,corp_id,subject_kind,subject_id,display_name,agent_owner_id,agent_id,
-        agent_revision,body,body_digest,images_json,state,received_at,updated_at,result_robot_id,result_robot_binding_id,result_robot_note,ingress_isolated,ingress_robot_code,capability_source_json)
-        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'queued',?,?,?,?,?,?,?,?)`).run(
+        agent_revision,body,body_digest,images_json,state,received_at,updated_at,result_robot_id,result_robot_binding_id,result_robot_note,ingress_isolated,ingress_robot_code,capability_source_json,inbox_id,correlation_id)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'queued',?,?,?,?,?,?,?,?,?,?)`).run(
         intakeId, sourceKey, provider, scope, row.host, row.connection, row.installation, row.conversation, row.kind, row.message,
         who.clientId, who.corpId, who.subjectKind, who.subjectId, who.displayName, row.owner, row.agent, row.revision,
-        body, bodyDigest, imagesJson, now, now, resultRobot?.robotId ?? null, resultRobot?.bindingId ?? null, robotNote, ingressIsolated, ingressRobotCode, capabilityJson);
+        body, bodyDigest, imagesJson, now, now, resultRobot?.robotId ?? null, resultRobot?.bindingId ?? null, robotNote, ingressIsolated, ingressRobotCode, capabilityJson, inboxId, correlationId);
       return { intakeId, created: true };
     });
   }
@@ -889,10 +912,10 @@ export class ChannelTaskLedger {
       const deliveryId = randomUUID();
       this.#db.query(`INSERT INTO outbox (delivery_id,intake_id,request_id,seq,dedupe_key,kind,target_kind,host_account_id,connection_id,
         conversation_id,conversation_kind,recipient_subject_kind,recipient_subject_id,robot_id,audience,body,body_digest,state,attempts,
-        next_attempt_at,created_at,card_json) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'queued',0,?,?,?)`).run(
+        next_attempt_at,created_at,card_json,correlation_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'queued',0,?,?,?,?)`).run(
         deliveryId, intakeId, requestId, seq, dedupeKey, kind, targetKind, host ?? intake.host_account_id,
         connection ?? intake.connection_id, conversation ?? intake.conversation_id, convKind ?? intake.conversation_kind,
-        to?.subjectKind ?? null, to?.subjectId ?? null, robotId ?? null, audience, body, bodyDigest, nextAt ?? now, now, card);
+        to?.subjectKind ?? null, to?.subjectId ?? null, robotId ?? null, audience, body, bodyDigest, nextAt ?? now, now, card, intake.correlation_id ?? intake.intake_id);
       return { deliveryId, created: true };
     });
   }
@@ -924,9 +947,9 @@ export class ChannelTaskLedger {
       const deliveryId = randomUUID();
       this.#db.query(`INSERT INTO outbox (delivery_id,intake_id,request_id,seq,dedupe_key,kind,target_kind,host_account_id,connection_id,
         conversation_id,conversation_kind,recipient_subject_kind,recipient_subject_id,robot_id,audience,body,body_digest,state,attempts,
-        next_attempt_at,created_at,card_json) VALUES (?,?,?,?,?,'status','conversation',?,?,?,?,NULL,NULL,NULL,'conversation',?,?,'queued',0,?,?,?)`).run(
+        next_attempt_at,created_at,card_json,correlation_id) VALUES (?,?,?,?,?,'status','conversation',?,?,?,?,NULL,NULL,NULL,'conversation',?,?,'queued',0,?,?,?,?)`).run(
         deliveryId, intakeId, requestId, seq, dedupeKey, intake.host_account_id, intake.connection_id, intake.conversation_id,
-        intake.conversation_kind, body, bodyDigest, now, now, card);
+        intake.conversation_kind, body, bodyDigest, now, now, card, intake.correlation_id ?? intake.intake_id);
       return { deliveryId, applied: true };
     });
   }
@@ -1234,6 +1257,12 @@ export class ChannelTaskLedger {
         VALUES (?,?,?,?,?,?,1,NULL,?,?)`).run(scopeKey, v.user, v.owner, v.agent, v.scope, v.conversation, now, now);
       return sessionView(this.#db.query<SessionRow, [string]>("SELECT scope_key,epoch,tainted_at FROM sessions WHERE scope_key=?").get(scopeKey)!);
     });
+  }
+
+  /** Records the session scope an intake was routed into (first write wins; the scope key is a digest, never an id). */
+  noteIntakeScope(intakeId: string, scopeKey: string): void {
+    const id = uuid(intakeId), key = scopeKeyOf(scopeKey);
+    this.#tx(() => { this.#db.query("UPDATE intake SET scope_key=COALESCE(scope_key,?) WHERE intake_id=?").run(key, id); });
   }
 
   /** Sets `tainted_at` once; a stale epoch (the session was reset since) changes nothing. Only `resetSession` ever clears it. */

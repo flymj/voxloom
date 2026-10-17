@@ -73,6 +73,8 @@ export interface McpMountHost {
   /** Null when none of `serverIds` is a configured server any more. */
   prepare(input: {
     runRef: string;
+    /** Copied onto the grant's audit lines. */
+    correlationId?: string | undefined;
     serverIds: readonly string[];
     /** Required unless the host was created with its own `confirmation` (the one port its proxy uses). */
     confirmation?: McpConfirmationPort | undefined;
@@ -257,13 +259,13 @@ export function createMcpMountHost(options: {
         return { ok: false, reason: error instanceof McpError && error.code === "unauthorized" ? "unauthorized" : error instanceof McpError && error.code === "unreachable" ? "unreachable" : "failed" };
       }
     },
-    async prepare({ runRef, serverIds, confirmation, ownerAccountId, restrict }) {
+    async prepare({ runRef, correlationId, serverIds, confirmation, ownerAccountId, restrict }) {
       const scope = scopeOf(ownerAccountId);
       if (supportsWebAccess && serverIds.includes(WEB_ACCESS_SERVER_NAME)) await ensureWeb(ownerAccountId, scope);
       const configured = configs(ownerAccountId, scope).filter(item => serverIds.includes(item.serverId));
       if (configured.length === 0) return null;
       const handle = await server(options.confirmation ?? confirmation ?? { request: async () => "rejected" });
-      const issued = handle.issueGrant({ runRef, serverIds: configured.map((item) => item.serverId), scope: ownerAccountId, restrict });
+      const issued = handle.issueGrant({ runRef, correlationId, serverIds: configured.map((item) => item.serverId), scope: ownerAccountId, restrict });
       // Tool tiers for the run instruction. Best effort: an unreachable server is listed without tools, never blocks the run.
       const signal = AbortSignal.timeout(GRANT_TOOLS_TIMEOUT_MS);
       const servers = await Promise.all(configured.map(async (item) => {

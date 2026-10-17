@@ -42,6 +42,8 @@ export interface ResolvedRunSkillScope {
   awareness: string;
   /** Library / group skills of this run that are write or high level, for the run trace and the shared-use record. */
   loadedLevels: Array<{ name: string; level: "write" | "high"; origin: ExtraSkillOrigin }>;
+  /** Every library / group skill of this run at any level (entries without a level count as write), for the `skills.levels` trace step. */
+  loadedSkills: Array<{ name: string; level: SkillAccessLevel; origin: ExtraSkillOrigin }>;
 }
 
 /** A grant without `maxLevel` predates levels and keeps sharing up to write. */
@@ -111,6 +113,7 @@ export function resolveRunSkillScope(input: ResolveRunSkillScopeInput): Resolved
     }),
     loadedLevels: refs.flatMap((ref) => (ref.level === "write" || ref.level === "high") && ref.origin !== "agent"
       ? [{ name: ref.name, level: ref.level, origin: ref.origin }] : []),
+    loadedSkills: refs.flatMap((ref) => ref.origin !== "agent" ? [{ name: ref.name, level: ref.level ?? "write", origin: ref.origin }] : []),
   };
 }
 

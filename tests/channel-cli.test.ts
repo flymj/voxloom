@@ -54,6 +54,12 @@ describe("personal intake", () => {
     }
     expect(renderPersonalIntake(report)).toContain(task);
     expect(renderPersonalIntake(report)).toContain("result");
+    expect(row.intakeId).toBe(intakeId);
+    expect(row.correlationId).toMatch(/\S+/);
+    const rendered = renderPersonalIntake(report);
+    expect(rendered).toContain(`intake=${intakeId}`);
+    expect(rendered).toContain(`correlation=${row.correlationId}`);
+    expect(rendered).toContain(`delivery ${row.deliveries[0]!.deliveryId} result`);
   });
   test("limit applies", () => {
     const root = tmp();

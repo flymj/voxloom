@@ -482,7 +482,8 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
       if (record.skillScope === null || record.skillRoots !== null) return;
       const roots: string[] = [];
       for (const ref of [...record.skillScope.agent, ...record.skillScope.extra]) {
-        const root = await skillCache.ensure({ name: ref.name, digest: ref.digest }, record.runRef);
+        const root = await skillCache.ensure({ name: ref.name, digest: ref.digest }, record.runRef,
+          outcome => record.tracer.note("skills.fetch", `Skill ${outcome.name}：${outcome.cache === "hit" ? "缓存命中" : "已从宿主取回"}`, { ...outcome }));
         if (!roots.includes(root)) roots.push(root);
       }
       record.skillRoots = roots;

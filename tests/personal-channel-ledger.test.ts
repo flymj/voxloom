@@ -720,8 +720,8 @@ describe("schema 10: workbench cards and owner decisions", () => {
   });
   const card = (state: string) => JSON.stringify({ kind: "status", requestId: REQUEST, state, since: 1, step: "" });
   const REQUEST = randomUUID();
-  test("schema version includes immutable ingress robot identity and the capability source", () => {
-    expect(CHANNEL_LEDGER_SCHEMA_VERSION).toBe(12);
+  test("schema version includes immutable ingress robot identity, the capability source and the correlation columns", () => {
+    expect(CHANNEL_LEDGER_SCHEMA_VERSION).toBe(13);
   });
   test("a card travels with its delivery and is cleared with the body once sent", () => {
     const root = tmp(); const l = ledger(root);
@@ -921,5 +921,56 @@ describe("schema 12: capability source (account sharing)", () => {
     clock += 25 * 3_600_000;
     expect(l.countOpenDelegated("inst-1", randomUUID())).toBe(0);
     clock = saved;
+  });
+});
+
+describe("correlation (v13)", () => {
+  test("inbox_id and correlation_id are stored once per message; correlation defaults to the inbox id; redelivery keeps the first", () => {
+    const root = tmp(), l = ledger(root);
+    const a = l.submitIntake(intake({ messageId: "c-1", inboxId: "inbox-1" }));
+    const view = l.getIntake(a.intakeId)!;
+    expect(view).toMatchObject({ inboxId: "inbox-1", correlationId: "inbox-1", scopeKey: null });
+    const again = l.submitIntake(intake({ messageId: "c-1", inboxId: "inbox-2", correlationId: "other" }));
+    expect(again).toEqual({ intakeId: a.intakeId, created: false });
+    expect(l.getIntake(a.intakeId)).toMatchObject({ inboxId: "inbox-1", correlationId: "inbox-1" });
+    const explicit = l.submitIntake(intake({ messageId: "c-2", inboxId: "inbox-3", correlationId: "corr-3" }));
+    expect(l.getIntake(explicit.intakeId)).toMatchObject({ inboxId: "inbox-3", correlationId: "corr-3" });
+    const bare = l.getIntake(l.submitIntake(intake({ messageId: "c-3" })).intakeId)!;
+    expect(bare.inboxId).toBeNull();
+    expect(bare.correlationId).toMatch(/^[0-9a-f]{32}$/);
+    const db = raw(root);
+    expect(db.query("SELECT inbox_id, correlation_id FROM intake WHERE intake_id=?").get(a.intakeId)).toEqual({ inbox_id: "inbox-1", correlation_id: "inbox-1" });
+    db.close();
+  });
+
+  test("every outbox row repeats the intake's correlation id; the scope key is recorded once", () => {
+    const root = tmp(), l = ledger(root);
+    const { intakeId } = l.submitIntake(intake({ messageId: "c-4", inboxId: "inbox-4" }));
+    l.enqueueDelivery({ intakeId, dedupeKey: "ack", kind: "ack", audience: "initiator", text: "hi" });
+    l.enqueueDelivery({ intakeId, dedupeKey: "result", kind: "result", audience: "initiator", text: "done" });
+    expect(l.listDeliveries({ intakeId }).map(d => d.correlationId)).toEqual(["inbox-4", "inbox-4"]);
+    l.noteIntakeScope(intakeId, "a".repeat(64));
+    l.noteIntakeScope(intakeId, "b".repeat(64));
+    expect(l.getIntake(intakeId)!.scopeKey).toBe("a".repeat(64));
+    expect(code(() => l.noteIntakeScope(intakeId, "zz"))).toBe("INVALID_INPUT");
+    const db = raw(root);
+    expect(db.query("SELECT DISTINCT correlation_id FROM outbox WHERE intake_id=?").all(intakeId)).toEqual([{ correlation_id: "inbox-4" }]);
+    db.close();
+  });
+
+  test("a v12 file gains the columns and keeps its rows; legacy rows fall back to the intake id", () => {
+    const root = tmp(), l = ledger(root);
+    const { intakeId } = l.submitIntake(intake({ messageId: "c-5", inboxId: "inbox-5" }));
+    l.enqueueDelivery({ intakeId, dedupeKey: "ack", kind: "ack", audience: "initiator", text: "hi" });
+    l.close();
+    const old = new Database(dbPath(root));
+    old.exec("ALTER TABLE intake DROP COLUMN inbox_id; ALTER TABLE intake DROP COLUMN correlation_id; ALTER TABLE intake DROP COLUMN scope_key; ALTER TABLE outbox DROP COLUMN correlation_id; PRAGMA user_version=12");
+    old.close();
+    const again = ledger(root);
+    expect(again.getIntake(intakeId)).toMatchObject({ inboxId: null, correlationId: intakeId, scopeKey: null });
+    expect(again.listDeliveries({ intakeId })[0]!.correlationId).toBeNull();
+    const db = raw(root);
+    expect(db.query("PRAGMA user_version").get()).toEqual({ user_version: 13 });
+    db.close();
   });
 });

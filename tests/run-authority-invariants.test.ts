@@ -5,6 +5,7 @@
 // who receives the results, and which gates are closed. Fixtures are copied (not shared) from the suites named at each row, so this file
 // passes before and after the G1 refactor of service / coordinator / console-server / dispatcher.
 import { afterEach, describe, expect, setDefaultTimeout, test } from "bun:test";
+import { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
 import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -876,5 +877,77 @@ describe("gap: a coding task records the sender as its actor", () => {
     expect(admit(f.registry.getInbox(ada.sourceInboxId)!)).toEqual(ada);
     // NOTE: the coding actor is the channel sender id (a staff id), not a VoxLoom account id; no account principal is recorded here.
     expect(ada.actorId).not.toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-/u);
+  });
+});
+
+// ================================================================================================================== O3 identity step
+describe("O3 every admitted personal task has exactly one authority.resolved step", () => {
+  const stepsOf = async (w: World, userId: string, taskId: string) => {
+    await until(async () => (await w.service.trace(userId, taskId, { after: 0, limit: 200 })).steps.some(step => step.kind === "run.prepared"));
+    return (await w.service.trace(userId, taskId, { after: 0, limit: 200 })).steps;
+  };
+  const requesterRow = (w: World, taskId: string) => {
+    const db = new Database(join(w.root, "control", "personal-tools.sqlite"), { readonly: true });
+    try { return JSON.parse((db.query("SELECT requester_json FROM personal_requests WHERE request_id=?").get(taskId) as { requester_json: string }).requester_json) as Record<string, unknown>; }
+    finally { db.close(); }
+  };
+  const resolvedOf = (steps: Array<{ kind: string; detail?: Record<string, unknown> | undefined }>) => {
+    const found = steps.filter(step => step.kind === "authority.resolved");
+    expect(found).toHaveLength(1);
+    expect(steps.findIndex(step => step.kind === "task.admitted")).toBeLessThan(steps.findIndex(step => step.kind === "authority.resolved"));
+    return found[0]!.detail as { principal: Record<string, unknown>; requester: Record<string, unknown>; delegation: Record<string, unknown> | null };
+  };
+
+  test("Console task: principal and requester are the session user; requester is persisted", async () => {
+    const w = await world();
+    const view = await w.service.createTask(X, { agent: agentRef(w), input: "console", idempotencyKey: randomUUID() } as never);
+    const detail = resolvedOf(await stepsOf(w, X, view.request.requestId));
+    expect(detail.principal).toEqual({ kind: "account", account_id: view.request.userId });
+    expect(detail.requester).toEqual({ kind: "account", account_id: X });
+    expect(detail.delegation).toBeNull();
+    expect(requesterRow(w, view.request.requestId)).toEqual(detail.requester);
+  });
+
+  test("A2A key: requester is the key id, never an account", async () => {
+    const w = await world();
+    const view = await w.service.admitA2aTask(X, { source: { provider: "a2a", connectionScope: "a2a:tok-a", conversationId: "ctx", messageId: randomUUID() }, agent: agentRef(w), input: "a2a", idempotencyKey: randomUUID() });
+    const detail = resolvedOf(await stepsOf(w, X, view.request.requestId));
+    expect(detail.principal).toEqual({ kind: "account", account_id: X });
+    expect(detail.requester).toEqual({ kind: "a2a_key", subject_kind: "token", subject_id: "tok-a" });
+    expect(requesterRow(w, view.request.requestId)).toEqual(detail.requester);
+  });
+
+  test("scheduled occurrence: requester is the schedule", async () => {
+    const w = await world();
+    const scheduleId = randomUUID();
+    const view = await w.service.admitScheduledTask(X, { scheduleId, scheduledFor: 1_800_000_000_000, agent: agentRef(w), input: "scheduled" });
+    const detail = resolvedOf(await stepsOf(w, X, view.request.requestId));
+    expect(detail.requester).toEqual({ kind: "schedule", subject_kind: "schedule", subject_id: scheduleId });
+    expect(requesterRow(w, view.request.requestId)).toEqual(detail.requester);
+  });
+
+  test("delegated account-share task: principal is the source account, delegation and requester carry ids only", async () => {
+    const w = await world();
+    const view = await w.service.admitChannelTask(X, {
+      source: { provider: "dingtalk", connectionScope: "dingtalk:app:corp", conversationId: "g1", messageId: randomUUID() },
+      agent: agentRef(w), input: "shared", policy: { revision: 1, catalogRevision: 1, actionIds: ALL_ACTIONS }, idempotencyKey: randomUUID(), delegation: delegation(),
+    });
+    const steps = await stepsOf(w, X, view.request.requestId);
+    const detail = resolvedOf(steps);
+    expect(detail.principal).toEqual({ kind: "account", account_id: X });
+    expect(detail.requester).toEqual({ kind: "channel_member", subject_kind: "staff", subject_id: "staff-id1-9f3a" });
+    expect(detail.delegation).toEqual({ kind: "account_share", installation_id: "inst-1", source_account_id: X });
+    expect(requesterRow(w, view.request.requestId)).toEqual(detail.requester);
+    expect(JSON.stringify(steps)).not.toContain("Ada");
+  });
+
+  test("own DingTalk task through the coordinator: principal matches personal_requests.user_id", async () => {
+    const ADA = member(1, "Ada");
+    const f = await coordinatorWorld("own", { bound: { [ADA.subjectId]: X } });
+    const row = await f.settled(f.submit(ADA, "hello"));
+    const view = await f.service.task(X, row.requestId!);
+    const detail = resolvedOf(await stepsOf(f, X, row.requestId!));
+    expect(detail.principal).toEqual({ kind: "account", account_id: view.request.userId });
+    expect(detail.requester).toEqual({ kind: "channel_member", subject_kind: "staff", subject_id: ADA.subjectId, account_id: X });
   });
 });

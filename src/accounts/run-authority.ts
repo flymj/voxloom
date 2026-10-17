@@ -44,3 +44,27 @@ export function describeAuthority(a: RunAuthority): string {
     : `parent_task:${r.requestId}`;
   return `principal=${p} requester=${q} delegation=${a.delegation === null ? "none" : "yes"}`;
 }
+
+export interface RequesterDetail { kind: RunRequester["kind"]; subject_kind?: string; subject_id?: string; account_id?: string }
+export interface AuthorityDetail {
+  principal: { kind: RunPrincipal["kind"]; account_id: string };
+  requester: RequesterDetail;
+  delegation: null | { kind: string; installation_id?: string; source_account_id?: string };
+}
+/** Ids only, never display names or tokens: the persisted/traced form of a requester. */
+export function requesterDetail(r: RunRequester): RequesterDetail {
+  return r.kind === "account" ? { kind: r.kind, account_id: r.accountId }
+    : r.kind === "channel_member" ? { kind: r.kind, subject_kind: r.sender.subjectKind, subject_id: r.sender.subjectId, ...(r.accountId === null ? {} : { account_id: r.accountId }) }
+    : r.kind === "a2a_key" ? { kind: r.kind, subject_kind: "token", subject_id: r.tokenId }
+    : r.kind === "schedule" ? { kind: r.kind, subject_kind: "schedule", subject_id: r.scheduleId }
+    : { kind: r.kind, subject_kind: "task", subject_id: r.requestId };
+}
+/** The `authority.resolved` trace detail: who the run acts as, who asked, and the delegation behind it. */
+export function authorityDetail(a: RunAuthority): AuthorityDetail {
+  const principalId = a.principal.kind === "account" ? a.principal.accountId : a.principal.hostAccountId;
+  return {
+    principal: { kind: a.principal.kind, account_id: principalId },
+    requester: requesterDetail(a.requester),
+    delegation: a.delegation === null ? null : { kind: a.delegation.kind, installation_id: a.delegation.installationId, source_account_id: principalId },
+  };
+}

@@ -177,6 +177,25 @@ describe("executor skill cache", () => {
     expect(fetches).toBe(1);
   });
 
+  test("ensure reports a miss with the package bytes, then a hit (same process and a fresh one)", async () => {
+    const root = tmp("sf-root-");
+    const skill = libSkill(root, "tool-skill", "TOOL", { "notes/readme.txt": "hello" });
+    const cacheRoot = join(tmp("sf-exec-"), "skill-cache");
+    const seen: unknown[] = [];
+    const cache = createSkillCache({ cacheRoot, fetchPage: sourcePages(skill.dir) });
+    await cache.ensure(skill, "run", outcome => seen.push(outcome));
+    await cache.ensure(skill, "run", outcome => seen.push(outcome));
+    const fresh = createSkillCache({ cacheRoot, fetchPage: async () => { throw new Error("must not fetch"); } });
+    await fresh.ensure(skill, "run2", outcome => seen.push(outcome));
+    const bytes = (seen[0] as { bytes: number }).bytes;
+    expect(bytes).toBeGreaterThan("hello".length);
+    expect(seen).toEqual([
+      { name: "tool-skill", digest: skill.digest, bytes, cache: "miss" },
+      { name: "tool-skill", digest: skill.digest, bytes, cache: "hit" },
+      { name: "tool-skill", digest: skill.digest, bytes, cache: "hit" },
+    ]);
+  });
+
   test("a digest mismatch is refused, leaves nothing published and cleans staging", async () => {
     const root = tmp("sf-root-");
     const real = libSkill(root, "tool-skill", "TOOL");
