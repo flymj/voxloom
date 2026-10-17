@@ -252,7 +252,7 @@ describe("DingTalk private tasks end to end (real executor child)", () => {
     h.say("d-carol", "direct", "carol", "M-HELLO");
     await h.settle(() => results("d-dave").some(t => t.includes("15 分钟")) && results("d-carol").some(t => t.includes("尚未获得钉钉任务权限")));
     expect(results("d-dave").join("\n")).toContain("15 分钟");
-    expect(results("d-dave").join("\n")).toContain("恢复原请求");
+    expect(results("d-dave").join("\n")).toContain("自动继续");
     expect(results("d-carol").join("\n")).toContain("尚未获得钉钉任务权限");
     expect(h.ledger.listIntake({ limit: 50 }).find((r) => r.conversationId === "d-carol")).toMatchObject({ state: "settled", outcome: "rejected", reason: "sender_not_allowed", requestId: null });
     expect(h.taskIds().length).toBe(tasksBefore);
