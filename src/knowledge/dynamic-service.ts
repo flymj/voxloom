@@ -10,6 +10,7 @@ import {
 } from "./memory-lifecycle.ts";
 import {
   decideActivation,
+  type ProposalProvenance,
   type InstallationKind,
   type MemoryKind,
   type MemoryRole,
@@ -148,11 +149,14 @@ export class DynamicKnowledgeService {
       suggestion: "建议",
       issue: "问题线索",
     };
+    const sourceMessageIds = input.sourceMessageIds ?? [];
     return {
       origin,
       sourceRuntimeRunId: bounded(input.sourceRuntimeRunId, "source Runtime run", 512),
       kind,
-      sourceMessageIds: input.sourceMessageIds ?? [],
+      sourceMessageIds,
+      // `沉淀一下` is already a member-driven confirmation flow: it stays pending.
+      ...this.#automaticActivation(origin === "explicit_distill" ? "none" : sourceMessageIds, kind),
       title: question.slice(0, 120),
       content: `${labels[kind]}：${question}\n\n处理结果：${answer}`,
       proposerActorId: input.proposerActorId ?? null,
@@ -167,7 +171,9 @@ export class DynamicKnowledgeService {
 
   /** Test and seeding helper: a pending observer-style proposal. */
   proposeExtracted(input: ExtractedDynamicProposalInput): MemoryEntry {
-    const result = this.store.memory().create(this.#extracted(input));
+    // Seeding helper: always a pending proposal, whatever the provenance.
+    const { activate: _activate, ...pending } = this.#extracted(input);
+    const result = this.store.memory().create(pending);
     const entry = created(result);
     if (entry === null) throw new Error(`dynamic proposal ${result.outcome}`);
     return entry;
@@ -181,8 +187,21 @@ export class DynamicKnowledgeService {
     return this.store.memory().create(this.#extracted(input));
   }
 
+  /**
+   * Passive proposals with human inbound provenance and an ordinary kind become
+   * expiring observations; everything else keeps the pending cell. Provenance
+   * is read from the stored messages, never from the model's claim.
+   */
+  #automaticActivation(sources: readonly string[] | "none", kind: string): { activate?: { tier: "observation"; use: MemoryUse } } {
+    const provenance: ProposalProvenance = sources !== "none" && this.store.memory().hasHumanInboundSource(sources) ? "human_sources" : "none";
+    const decision = decideActivation({ source: "passive", scope: "group", proposerRole: null, provenance, kind });
+    return decision.outcome === "active" && decision.tier === "observation" ? { activate: { tier: "observation", use: decision.use } } : {};
+  }
+
   #extracted(input: ExtractedDynamicProposalInput) {
     return {
+      // A raw transcript fallback needs an operator edit first: never automatic.
+      ...this.#automaticActivation((input.contentForm ?? (input.origin === "observer_fallback" ? "transcript" : "summary")) === "transcript" ? "none" : input.sourceMessageIds, input.kind),
       origin: input.origin ?? "observer",
       sourceRuntimeRunId: bounded(input.sourceRuntimeRunId, "source Runtime run", 512),
       kind: input.kind,
@@ -196,7 +215,7 @@ export class DynamicKnowledgeService {
   }
 
   /**
-   * Dream output after host validation (M3): a fact with sources from more
+   * Dream output after host validation (M3): a fact of an ordinary kind becomes an expiring observation (S3b-1: provenance in claimed_by/verified); a fact with sources from more
    * than one member becomes an expiring observation; a convention claim or
    * a fact from a single member waits for a steward. Sources are the
    * entry's own host handles, so the expiry is the earliest of those.

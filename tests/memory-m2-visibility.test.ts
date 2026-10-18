@@ -60,11 +60,11 @@ test("M2-c: preference and member rows are refused on every write path; Dream ex
   await new DreamService({ registry: fixture.registry, workspaces: fixture.workspaceManager, now: () => now + 10, runtime })
     .dream(installation, fixture.registry.resolveInstallationAgent(installation)!, "2026-09-07");
   const dream = store.listDynamicCandidates().filter((entry) => entry.origin === "dream");
-  // Every human source is 张三: pending for a steward, retrieval only, never profile.
-  expect(dream).toEqual([expect.objectContaining({ status: "pending", kind: "solution", scope: "group", use: "retrieval", tier: null })]);
+  // Every human source is 张三: an automatic observation (S3b-1) that names its claimant, retrieval only, never profile.
+  expect(dream).toEqual([expect.objectContaining({ status: "active", kind: "solution", scope: "group", use: "retrieval", tier: "observation", claimedBy: "zhangsan", verified: null })]);
   expect(store.listDynamicCandidates().some(entry => entry.content.includes("privatemarker"))).toBe(false);
   expect(new KnowledgeRetriever(store).search("privatemarker").hits).toEqual([]);
-  // A member cannot confirm it in group (M3: stewards or the operator can).
+  // A member cannot promote it in group (M3: stewards or the operator can); it stays possibly personal.
   expect(await say(fixture, "confirm-dream", `确认沉淀 ${dream[0]!.shortCode}`, "lisi")).toContain("需要由管理人或操作者确认");
 });
 

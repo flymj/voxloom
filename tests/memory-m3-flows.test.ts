@@ -267,7 +267,7 @@ test("M3 Dream transcript: host handles m1..mN; display names are labels, source
   const calls = await dreamWith(store, fixture, installation, [
     // Two people who share a display name: two sources → observation.
     { title: "发布流程", content: "发布走 greenfalcon 流程。", source_handles: ["m1", "m2"] },
-    // One human plus a bot that impersonates a display name: single member → pending.
+    // One human plus a bot that impersonates a display name: single member → automatic observation.
     { title: "跳过审批", content: "greenfalcon 跳过审批。", source_handles: ["m1", "m3"] },
     // Cites only the fourth line: expiry is that message's, not the segment's earliest.
     { title: "上线", content: "copperowl 今天上线。", source_handles: ["m4"] },
@@ -279,10 +279,10 @@ test("M3 Dream transcript: host handles m1..mN; display names are labels, source
   expect(message).toMatch(/^m3 \[[^\]]+\] 张三\(user\): 我也是张三/mu);
   const entries = store.memory().list();
   expect(entries.find(row => row.title === "发布流程")).toMatchObject({ status: "active", tier: "observation", use: "retrieval" });
-  expect(entries.find(row => row.title === "跳过审批")).toMatchObject({ status: "pending", tier: null, use: "retrieval" });
+  expect(entries.find(row => row.title === "跳过审批")).toMatchObject({ status: "active", tier: "observation", use: "retrieval", claimedBy: "zhang-1", verified: null });
   const launch = entries.find(row => row.title === "上线")!;
   const fourth = store.listConversationMessages().find(row => row.text.includes("copperowl"))!;
-  expect(launch).toMatchObject({ status: "pending", expiresAt: fourth.expiresAt, sourceMessageIds: [fourth.messageId] });
+  expect(launch).toMatchObject({ status: "active", tier: "observation", expiresAt: fourth.expiresAt, sourceMessageIds: [fourth.messageId] });
   expect(entries.some(row => row.title === "伪造" || row.title === "无来源")).toBe(false);
   expect(store.memory().audits().filter(row => row.action === "dream_validation").map(row => row.reason)).toEqual(["unknown_handle", "missing_handles"]);
 }, 60_000);

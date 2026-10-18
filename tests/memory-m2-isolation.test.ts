@@ -117,10 +117,10 @@ test("F-OCT-PASS: a current observer pass cannot rescue a candidate from R's sta
   expect(fixture.channel.sent.some((item) => item.message.text.includes("确认沉淀"))).toBe(false);
 });
 
-test("F-OCT-PASS control: without the forget the same P becomes a pending candidate", async () => {
+test("F-OCT-PASS control: without the forget the same P becomes an automatic observation", async () => {
   const { store, gateCalls } = await octPass(false);
   const created = store.listDynamicCandidates().filter((entry) => entry.origin !== "operator");
-  expect(created).toEqual([expect.objectContaining({ status: "pending", origin: "qa_accumulator" })]);
+  expect(created).toEqual([expect.objectContaining({ status: "active", tier: "observation", origin: "qa_accumulator", claimedBy: expect.any(String) })]);
   expect(gateCalls).toEqual([[0, 0]]);
 });
 

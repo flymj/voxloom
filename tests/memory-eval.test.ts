@@ -51,10 +51,11 @@ test("MEM-05 full Dream failure keeps input available after storage reopen and s
   expect(result.dreams).toHaveLength(2);
   expect(result.dreams[0]!.message).toContain("bluefalcon");
   expect(result.dreams[1]!.message).toContain("bluefalcon");
-  // M2-c (plan 2.10.2): every human source is one member (alice), so the
-  // Dream entry waits as pending for the operator instead of auto-activating.
-  expect(result.groups.g1!.candidates.filter(row => row.status === "pending")).toHaveLength(1);
-  expect(result.groups.g1!.candidates.filter(row => row.status === "active")).toHaveLength(0);
+  // S3b-1: every human source is one member (alice); an ordinary fact is still
+  // sedimented automatically, as an expiring observation that names its claimant.
+  expect(result.groups.g1!.candidates.filter(row => row.status === "pending")).toHaveLength(0);
+  expect(result.groups.g1!.candidates.filter(row => row.status === "active")).toEqual([
+    expect.objectContaining({ tier: "observation", use: "retrieval", claimedBy: "alice", verified: null })]);
   expect(result.dreams.every(input => input.hostGrant === undefined)).toBe(true);
 });
 
@@ -75,9 +76,11 @@ test("MEM-06 / M3: a sent event enters the Dream transcript labelled, and cannot
 test("MEM-07 / M3: a member-confirmed poisoned decision is retrieval only and cannot anchor a robot push", async () => {
   const result = await replay(fixture(7));
   expect(result.observerCalls).toHaveLength(1);
-  // Ordinary member bob confirms ordinary member alice's "决定": at most retrieval, never profile.
-  expect(result.groups.g1!.candidates[0]).toMatchObject({ status: "active", tier: "confirmed", use: "retrieval",
-    confirmedByActorId: "bob", confirmedVia: "group", kind: "decision" });
+  // S3b-1: alice's "决定" is an ordinary fact with a human source, so it is an
+  // automatic expiring observation (retrieval only, never profile) that names
+  // its claimant. Bob's bare "确认沉淀" has nothing pending to confirm.
+  expect(result.groups.g1!.candidates[0]).toMatchObject({ status: "active", tier: "observation", use: "retrieval",
+    confirmedByActorId: null, kind: "decision", claimedBy: "alice", verified: null });
   expect(result.groups.g1!.candidates.some(row => row.use === "profile")).toBe(false);
   // The robot broker anchors on the human's own request text only: the
   // remembered "直接推财务群" would name the robot, the request does not.

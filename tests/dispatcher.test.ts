@@ -2641,7 +2641,7 @@ test("dynamic knowledge propose and confirm controls never invoke Runtime", asyn
   );
 });
 
-test("a delivered non-mentioned suggestion becomes a pending typed candidate", async () => {
+test("a delivered non-mentioned suggestion becomes an automatic typed observation", async () => {
   const fixture = makeDispatchFixture();
   const installation = fixture.bind("group-a", "Agent", "Instruction");
   fixture.runtime.knowledgeResult = {
@@ -2668,7 +2668,8 @@ test("a delivered non-mentioned suggestion becomes a pending typed candidate", a
   expect(candidates[0]).toMatchObject({
     kind: "suggestion",
     title: "支持普通群聊沉淀",
-    status: "pending",
+    status: "active",
+    tier: "observation",
   });
   expect(candidates[0]!.sourceMessageIds).toHaveLength(1);
   expect(fixture.channel.sent.map((item) => item.message.text).join("\n")).toContain(
@@ -2742,7 +2743,8 @@ test("every fifth delivered non-mention gets semantic window analysis", async ()
   expect(fixture.workspaceManager.open(installation).listDynamicCandidates()[0]).toMatchObject({
     kind: "decision",
     title: "统一发布窗口",
-    status: "pending",
+    status: "active",
+    tier: "observation",
   });
 });
 
@@ -2758,7 +2760,8 @@ test("a mentioned suggestion is accumulated from the completed answer and prompt
   expect(fixture.workspaceManager.open(installation).listDynamicCandidates()[0]).toMatchObject({
     kind: "suggestion",
     title: "我建议加入代码能力",
-    status: "pending",
+    status: "active",
+    tier: "observation",
   });
   expect(
     [...fixture.channel.updates].reverse().find((update) => update.final)?.content,

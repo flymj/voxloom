@@ -193,11 +193,48 @@ test("schema v3 candidates migrate with safe metadata defaults", () => {
 
   const workspace = WorkspaceStore.open({ workspacesDir, workspaceId, installationId });
   try {
-    expect(workspace.identity().schemaVersion).toBe(25); // current workspace version (Codex fix D1)
+    expect(workspace.identity().schemaVersion).toBe(26); // current workspace version (Codex fix D1)
     expect(workspace.getDynamicCandidate("candidate-old")).toMatchObject({
       kind: "solution",
       sourceMessageIds: [],
     });
+  } finally {
+    workspace.close();
+  }
+});
+
+test("S3b-1: human-sourced passive observer proposals become expiring observations with provenance; others stay pending", () => {
+  const workspace = store();
+  try {
+    for (const [inboxId, actorId] of [["i-a", "alice"], ["i-b", "bob"]] as const) {
+      workspace.retainInboundMessage({ inboxId, messageType: "text", actorId, actorDisplayName: actorId,
+        text: inboxId, occurredAt: 5, recordedAt: 5, actorKind: "human" });
+    }
+    workspace.retainAssistantMessage({ sourceForgetEpoch: 0, runtimeRunId: "ar", actorId: "agent", actorDisplayName: "Agent", text: "答复", recordedAt: 6 });
+    const messages = workspace.listConversationMessages();
+    const idOf = (actorId: string) => messages.find((message) => message.actorId === actorId)!.messageId;
+    const [a, b, assistant] = [idOf("alice"), idOf("bob"), idOf("agent")];
+    const service = new DynamicKnowledgeService(workspace);
+    const base = { sourceForgetEpoch: 0, createdAt: 10, title: "t", content: "c", kind: "solution" as const };
+    const one = service.observeExtracted({ ...base, sourceRuntimeRunId: "o1", content: "单人事实 aaa", sourceMessageIds: [a!] })!;
+    expect(one).toMatchObject({ status: "active", tier: "observation", use: "retrieval", claimedBy: "alice", verified: null });
+    expect(one.expiresAt).toBe(one.sourceRefs[0]!.expires_at);
+    const two = service.observeExtracted({ ...base, sourceRuntimeRunId: "o2", content: "双人事实 bbb", sourceMessageIds: [a!, b!] })!;
+    expect(two).toMatchObject({ status: "active", tier: "observation", claimedBy: "alice", verified: "multi_source" });
+    // No human inbound source: pending as before. Transcript fallbacks are never automatic.
+    expect(service.observeExtracted({ ...base, sourceRuntimeRunId: "o3", content: "仅助手 ccc", sourceMessageIds: [assistant!] }))
+      .toMatchObject({ status: "pending", claimedBy: null });
+    expect(service.observeExtracted({ ...base, sourceRuntimeRunId: "o4", content: "转写 ddd", sourceMessageIds: [a!], origin: "observer_fallback" }))
+      .toMatchObject({ status: "pending", claimedBy: "alice" });
+    // Group rules and preferences never activate by themselves (observer kinds cannot claim them, so check the lifecycle directly).
+    expect(workspace.memory().create({ origin: "observer", sourceRuntimeRunId: "o5", kind: "convention", title: "规则", content: "规则 eee",
+      sourceMessageIds: [a!], learning: { sourceForgetEpoch: 0 }, createdAt: 10 })).toMatchObject({ outcome: "created", entry: { status: "pending" } });
+    // The model's own tool proposal never activates by itself.
+    expect(workspace.memory().create({ origin: "agent_tool", sourceRuntimeRunId: "o6", title: "t", content: "工具 fff",
+      sourceMessageIds: [a!], learning: { sourceForgetEpoch: 0 }, createdAt: 10 })).toMatchObject({ outcome: "created", entry: { status: "pending" } });
+    const audit = workspace.memory().audits().filter((event) => event.action === "create" && event.candidateId === one.candidateId);
+    expect(audit).toEqual([expect.objectContaining({ outcome: "applied", reason: "activated_observation", detail: expect.objectContaining({ has_claimed_by: true, verified: null }) })]);
+    expect(workspace.identity().schemaVersion).toBe(26);
   } finally {
     workspace.close();
   }

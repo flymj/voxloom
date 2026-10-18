@@ -95,9 +95,9 @@ test("F-INTAKE-OK: local coding intake with no forget keeps every layer at n and
   fixture.acceptText("g1", "event-obs", false, "决定：以后统一先跑测试", "alice");
   await new Dispatcher(fixture.dependencies).tick(Date.now());
   expect(fixture.runtime.knowledgeCalls.at(-1)!.messages.map((message) => message.messageId)).toContain(`coding-ack:${taskId}:attempt:1`);
-  // 👍 on the ordinary reply branch (task public projection): a pending candidate, no epoch audit.
+  // 👍 on the ordinary reply branch (task public projection): a human-sourced automatic observation (S3b-1), no epoch audit.
   await likeInbox(fixture, inbox, "like-ok");
-  expect(store.listDynamicCandidates().filter((entry) => entry.origin === "feedback")).toEqual([expect.objectContaining({ status: "pending" })]);
+  expect(store.listDynamicCandidates().filter((entry) => entry.origin === "feedback")).toEqual([expect.objectContaining({ status: "active", tier: "observation" })]);
   expect(store.memory().audits().some((event) => /forget_epoch/u.test(event.reason))).toBe(false);
 });
 

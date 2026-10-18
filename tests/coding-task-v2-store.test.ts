@@ -397,7 +397,7 @@ test("backfills legacy partial rows without preserving partial as lifecycle", ()
     "SELECT sql FROM sqlite_master WHERE type='table' AND name='coding_tasks'",
   ).get() as { sql: string };
   expect(legacyTaskSql.sql).not.toContain("'partial'");
-  expect(reopened.identity().schemaVersion).toBe(25); // current workspace version (Codex fix D1)
+  expect(reopened.identity().schemaVersion).toBe(26); // current workspace version (Codex fix D1)
   schema.close();
   reopened.close();
 });
@@ -469,7 +469,7 @@ test("upgrades the v11 delivery shape and terminal constraint without losing del
     ...value.identity,
     now: () => 200,
   });
-  expect(reopened.identity().schemaVersion).toBe(25); // current workspace version (Codex fix D1)
+  expect(reopened.identity().schemaVersion).toBe(26); // current workspace version (Codex fix D1)
   expect(reopened.getCodingTaskDelivery(bundle.acceptanceDelivery.deliveryId))
     .toEqual(bundle.acceptanceDelivery);
   expect(reopened.listPendingCodingDeliveryScheduleIntents()).toEqual([{
@@ -707,7 +707,7 @@ test("migrates a v16 workspace to admit qca executors and the delegate column", 
     ...value.identity,
     now: () => 200,
   });
-  expect(reopened.identity().schemaVersion).toBe(25); // current workspace version (Codex fix D1)
+  expect(reopened.identity().schemaVersion).toBe(26); // current workspace version (Codex fix D1)
   expect(reopened.getCodingTask("legacy-mig")).toEqual({ ...legacy, delegate: null });
   expect(reopened.listCodingTaskEvents("legacy-mig")).toHaveLength(1);
   expect(reopened.getCodingTaskAttempt(bundle.attempt.attemptId)).toEqual(

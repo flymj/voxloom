@@ -30,7 +30,7 @@ describe("decideActivation (activation matrix rows)", () => {
     ["explicit_remember by an ordinary member", "explicit_remember", "member", { outcome: "pending", confirmers: "steward", defaultUse: "profile" }],
     ["dream fact from several members", "dream_fact", null, { outcome: "active", tier: "observation", use: "retrieval" }],
     ["dream convention claim", "dream_convention", null, { outcome: "pending", confirmers: "steward", defaultUse: "profile" }],
-    ["dream fact from a single member", "dream_single_member", null, { outcome: "pending", confirmers: "steward", defaultUse: "retrieval" }],
+    ["dream fact from a single member (ordinary kind)", "dream_single_member", null, { outcome: "active", tier: "observation", use: "retrieval" }],
     ["agent_tool on behalf of a steward", "agent_tool", "steward", { outcome: "active", tier: "confirmed", use: "profile" }],
     ["agent_tool on behalf of a member", "agent_tool", "member", { outcome: "pending", confirmers: "steward", defaultUse: "profile" }],
     ["operator write", "operator", "operator", { outcome: "active", tier: "confirmed", use: "retrieval" }],
@@ -201,6 +201,48 @@ describe("source shape and Dream validation", () => {
   test("direct installations keep preferences (group scope, the conversation's own)", () => {
     expect(validateDreamEntry(entry({ kind: "preference", source_handles: ["m1"] }), handles, { ...ctx, installationKind: "direct" }))
       .toMatchObject({ accepted: true, kind: "preference", source: "dream_single_member" });
+  });
+});
+
+describe("S3b-1 automatic observations and provenance", () => {
+  const passive = (provenance: "human_sources" | "none" | undefined, kind: string) =>
+    decideActivation({ source: "passive", scope: "group", proposerRole: null, kind, ...(provenance === undefined ? {} : { provenance }) });
+  test("passive proposals with human sources activate as observations unless they state a rule or preference", () => {
+    const observation = { outcome: "active", tier: "observation", use: "retrieval" } as const;
+    for (const kind of ["solution", "decision", "suggestion", "issue"]) expect(passive("human_sources", kind)).toEqual(observation);
+    for (const kind of ["convention", "preference"]) expect(passive("human_sources", kind)).toMatchObject({ outcome: "pending" });
+    expect(passive("none", "solution")).toMatchObject({ outcome: "pending", confirmers: "any_human" });
+    expect(passive(undefined, "solution")).toMatchObject({ outcome: "pending" });
+  });
+  test("provenance never changes the tool or steward cells", () => {
+    expect(decideActivation({ source: "agent_tool", scope: "group", proposerRole: "member", provenance: "human_sources", kind: "solution" }))
+      .toEqual({ outcome: "pending", confirmers: "steward", defaultUse: "profile" });
+    expect(decideActivation({ source: "explicit_remember", scope: "group", proposerRole: "member", provenance: "human_sources" }))
+      .toEqual({ outcome: "pending", confirmers: "steward", defaultUse: "profile" });
+  });
+  test("an automatic single-member Dream observation stays possibly personal: never promoted into the profile", () => {
+    const single = { origin: "dream", kind: "solution", tier: "observation", status: "active", claimed_by: "alice", verified: null };
+    expect(storedSourceClass(single)).toBe("dream_single_member");
+    expect(storedSourceClass({ ...single, verified: "multi_source" })).toBe("dream_fact");
+    expect(storedSourceClass({ ...single, claimed_by: null })).toBe("dream_fact");
+  });
+  const h = (handle: string, over: Partial<DreamHandle> = {}): DreamHandle => ({
+    handle, message_id: `msg-${handle}`, actor_id: "alice", actor_kind: "human", direction: "inbound",
+    message_type: "text", expires_at: 10_000, ...over,
+  });
+  const ctx = { now: 1_000, installationKind: "group" as const };
+  const handles = [h("m1"), h("m2", { actor_id: "bob" }), h("m3", { actor_id: "agent", actor_kind: "bot", direction: "assistant" }),
+    h("m4", { actor_id: "agent", actor_kind: "bot", direction: "assistant", message_type: "announcement" })];
+  const entry = (extra: Record<string, unknown>) => ({ title: "t", content: "c", ...extra });
+  test("Dream validation reports the claimant and multi-source verification", () => {
+    expect(validateDreamEntry(entry({ source_handles: ["m1"] }), handles, ctx))
+      .toMatchObject({ accepted: true, source: "dream_single_member", claimedBy: "alice", verified: null });
+    expect(validateDreamEntry(entry({ source_handles: ["m1", "m2"] }), handles, ctx))
+      .toMatchObject({ source: "dream_fact", claimedBy: "alice", verified: "multi_source" });
+    expect(validateDreamEntry(entry({ kind: "convention", source_handles: ["m1"] }), handles, ctx))
+      .toMatchObject({ source: "dream_convention", claimedBy: "alice", verified: null });
+    expect(validateDreamEntry(entry({ kind: "preference", source_handles: ["m1"] }), handles, ctx)).toEqual({ accepted: false, reason: "preference" });
+    expect(validateDreamEntry(entry({ kind: "decision", source_handles: ["m3", "m4"] }), handles, ctx)).toEqual({ accepted: false, reason: "unsupported_source" });
   });
 });
 

@@ -45,15 +45,24 @@ entry was confirmed by a steward is judged against the current steward list.
 
 | Source | Result | Who may confirm | `use` after confirmation |
 |---|---|---|---|
-| Observer, `沉淀一下`, 5-turn proposal, 👍 | pending | any human → `retrieval`; a steward or the operator may choose `profile` | as chosen, default `retrieval` |
+| Observer, 5-turn proposal or 👍 with a human message among its sources, ordinary fact (not a rule or preference) | observation (active, expires with its earliest source) | a steward or the operator may promote it | default `retrieval` |
+| The same without a human source, or a `convention`/`preference` claim; `沉淀一下` always | pending | any human → `retrieval`; a steward or the operator may choose `profile` | as chosen, default `retrieval` |
 | `记住：<recognized group rule>` from a steward (or the operator) | active at once | — | `profile` |
 | `记住：…` from an ordinary member | pending | stewards and the operator only | default `profile` |
 | `记住：…` not recognized as a group rule, or that might be about a person | pending, even from a steward | stewards and the operator only | default `profile` |
 | `记住：` about the sender (`我…`) or another person (`他在看病`) | not stored | — | — |
 | Dream fact from several members | observation (active, expires) | a steward or the operator may promote it | default `retrieval` |
-| Dream fact whose members are all one person | pending ("可能是个人信息") | stewards and the operator only | `retrieval` only |
+| Dream fact whose members are all one person | observation (active, expires), records `claimed_by`; stays possibly personal | a steward or the operator may promote it, `retrieval` only | `retrieval` only |
 | Dream convention | pending | stewards and the operator only | default `profile` |
 | Migrated `legacy_auto` rows | active, never modified by Dream | a steward or the operator may promote them | default `retrieval` |
+
+Automatic observations record where they came from: `claimed_by` is the human
+who said it, and `verified=multi_source` appears when at least two different
+people support it. The create audit event (`activated_observation`) keeps both,
+so a steward can see why something became active. They are shown to the model
+as unconfirmed observations and expire; conventions, preferences, rules and
+anything about permissions still need confirmation, and memory never grants
+authority: no entry, confirmed or not, widens what a member may do.
 
 `kind` (solution, decision, convention…) is only a display label: a rule an
 ordinary member confirms is `retrieval`, whatever it calls itself.

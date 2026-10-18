@@ -383,6 +383,9 @@ export function ensureMemorySchema(db: Database, now: number): void {
   // Codex review D1 (workspace 24): the confirmer's role frozen at confirmation.
   addColumn(db, "dynamic_candidates", "confirmed_role",
     "TEXT CHECK(confirmed_role IS NULL OR confirmed_role IN ('operator','steward','member'))");
+  // Workspace 26: provenance. claimed_by = human actor of the (first) human inbound source; verified = multi_source when >=2 distinct human actors.
+  addColumn(db, "dynamic_candidates", "claimed_by", "TEXT");
+  addColumn(db, "dynamic_candidates", "verified", "TEXT CHECK(verified IS NULL OR verified IN ('multi_source'))");
   // Dream (L1, L2').
   addColumn(db, "dream_chunks", "excluded_count", "INTEGER NOT NULL DEFAULT 0");
   addColumn(db, "dream_chunks", "input_digest", "TEXT NOT NULL DEFAULT ''");

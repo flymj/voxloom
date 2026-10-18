@@ -46,10 +46,25 @@ export function sourceClassOfOrigin(origin: string): SourceClass {
   return "passive";
 }
 
+/**
+ * "A statement of a group rule or a preference is not an ordinary fact."
+ * Applied only to the automatic-observation cells; it never grants anything.
+ * A `decision` is a record that someone decided X, a fact about the conversation.
+ */
+export function isOrdinaryFactKind(kind: string): boolean {
+  return kind !== "convention" && kind !== "preference";
+}
+
+/** Whether a proposal's sources include a human inbound message (host-checked). */
+export type ProposalProvenance = "human_sources" | "none";
+
 /** One cell of the activation matrix per (source class, proposer role). */
 export function decideActivation(input: {
   source: SourceClass;
   scope: "group" | "member";
+  /** Passive proposals only: human-inbound provenance + the claimed kind. */
+  provenance?: ProposalProvenance;
+  kind?: string;
   /** Who proposed it; only explicit_remember and agent_tool depend on it. */
   proposerRole: MemoryRole | null;
   /** Operator writes: the use the operator chose. */
@@ -58,6 +73,9 @@ export function decideActivation(input: {
   if (input.scope !== "group") return { outcome: "reject", reason: "scope_rejected" };
   switch (input.source) {
     case "passive":
+      if (input.provenance === "human_sources" && isOrdinaryFactKind(input.kind ?? "solution")) {
+        return { outcome: "active", tier: "observation", use: "retrieval" };
+      }
       return { outcome: "pending", confirmers: "any_human", defaultUse: "retrieval" };
     case "explicit_remember":
     case "agent_tool":
@@ -69,7 +87,8 @@ export function decideActivation(input: {
     case "dream_convention":
       return { outcome: "pending", confirmers: "steward", defaultUse: "profile" };
     case "dream_single_member":
-      return { outcome: "pending", confirmers: "steward", defaultUse: "retrieval" };
+      // Ordinary facts only (Dream routes convention claims to dream_convention).
+      return { outcome: "active", tier: "observation", use: "retrieval" };
     case "operator":
       return { outcome: "active", tier: "confirmed", use: input.operatorUse ?? "retrieval" };
   }
@@ -78,10 +97,13 @@ export function decideActivation(input: {
 /** What a stored row is, for confirmation or promotion. */
 export type ConfirmTarget = SourceClass | "legacy_auto";
 
-export function storedSourceClass(row: { origin: string; kind: string; tier: string | null; status: string }): ConfirmTarget {
+export function storedSourceClass(row: { origin: string; kind: string; tier: string | null; status: string; claimed_by?: string | null; verified?: string | null }): ConfirmTarget {
   if (row.tier === "legacy_auto") return "legacy_auto";
   if (row.origin === "dream") {
-    if (row.status === "active" && row.tier === "observation") return "dream_fact";
+    if (row.status === "active" && row.tier === "observation") {
+      // An automatic single-member fact stays possibly personal: never into the resident profile.
+      return row.claimed_by != null && row.verified == null ? "dream_single_member" : "dream_fact";
+    }
     // A pending Dream row is either a convention claim or a single-member fact
     // (the only two ways Dream output waits); validation stored the claim.
     return row.kind === "convention" ? "dream_convention" : "dream_single_member";
@@ -385,7 +407,9 @@ export interface DreamEntryClaim {
 
 export type DreamValidation =
   | { accepted: false; reason: "missing_handles" | "unknown_handle" | "expired_source" | "member_scope" | "preference" | "invalid_kind" | "unsupported_source" }
-  | { accepted: true; kind: MemoryKind; sourceMessageIds: string[]; source: "dream_fact" | "dream_convention" | "dream_single_member" };
+  | { accepted: true; kind: MemoryKind; sourceMessageIds: string[]; source: "dream_fact" | "dream_convention" | "dream_single_member";
+      /** Human actor of the single source (or the first human actor); null when none. */
+      claimedBy: string | null; verified: "multi_source" | null };
 
 /**
  * Host validation of one Dream entry against the handles the host itself
@@ -418,11 +442,13 @@ export function validateDreamEntry(
   }
   if (unsupportedByBotOnlySources(kind, sources)) return { accepted: false, reason: "unsupported_source" };
   const sourceMessageIds = sources.map(source => source.message_id);
-  if (kind === "convention") return { accepted: true, kind, sourceMessageIds, source: "dream_convention" };
   const inbound = sources.filter(source => source.direction === "inbound" && source.message_type !== "announcement");
   // Historical rows with unknown actor_kind cannot be shown not to be personal.
   const unknownPerson = inbound.some(source => source.actor_kind === "unknown");
   const humans = new Set(inbound.filter(source => source.actor_kind === "human").map(source => source.actor_id));
+  const claimedBy = [...humans][0] ?? null;
+  const verified = humans.size >= 2 ? "multi_source" as const : null;
+  if (kind === "convention") return { accepted: true, kind, sourceMessageIds, source: "dream_convention", claimedBy, verified };
   const singleMember = unknownPerson || humans.size === 1;
-  return { accepted: true, kind, sourceMessageIds, source: singleMember ? "dream_single_member" : "dream_fact" };
+  return { accepted: true, kind, sourceMessageIds, source: singleMember ? "dream_single_member" : "dream_fact", claimedBy, verified };
 }

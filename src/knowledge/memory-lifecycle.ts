@@ -74,6 +74,10 @@ export interface MemoryEntry extends DynamicKnowledgeCandidate {
   contentRevisedAt: number | null;
   deactivatedAt: number | null;
   sourceRefs: SourceRef[];
+  /** Human actor id of the single source (or the first human actor); null when none. */
+  claimedBy: string | null;
+  /** `multi_source`: at least two distinct human inbound actors support the entry. */
+  verified: "multi_source" | null;
 }
 
 export interface SourceRef {
@@ -251,6 +255,8 @@ interface CandidateRow {
   created_at: number;
   updated_at: number;
   activated_at: number | null;
+  claimed_by?: string | null;
+  verified?: "multi_source" | null;
 }
 
 interface MessageRow {
@@ -313,6 +319,8 @@ export function entryFromRow(row: CandidateRow): MemoryEntry {
     contentRevisedAt: row.content_revised_at,
     deactivatedAt: row.deactivated_at,
     sourceRefs: JSON.parse(row.source_refs_json) as SourceRef[],
+    claimedBy: row.claimed_by ?? null,
+    verified: row.verified ?? null,
   };
 }
 
@@ -591,6 +599,28 @@ export class MemoryLifecycleService {
     });
   }
 
+  /**
+   * Distinct human actors behind the human inbound (non-announcement) messages
+   * among `ids`, in first-seen order. Pure provenance: it grants nothing.
+   */
+  #humanInboundActors(ids: readonly string[], epoch: number): string[] {
+    const excluded = this.#exclusions(epoch);
+    const lookup = this.#db.query("SELECT * FROM conversation_messages WHERE message_id=?");
+    const actors: string[] = [];
+    for (const id of new Set(ids)) {
+      const row = lookup.get(id) as MessageRow | null;
+      if (row === null || !MemoryLifecycleService.admissible(row, epoch, excluded)) continue;
+      if (row.direction !== "inbound" || row.message_type === "announcement" || row.actor_kind !== "human") continue;
+      if (!actors.includes(row.actor_id)) actors.push(row.actor_id);
+    }
+    return actors;
+  }
+
+  /** Whether any of `ids` is a human inbound message (provenance for passive proposals). */
+  hasHumanInboundSource(ids: readonly string[]): boolean {
+    return this.#humanInboundActors(ids, this.forgetEpoch()).length > 0;
+  }
+
   create(input: CreateMemoryInput): CreateMemoryResult {
     const title = input.title.normalize("NFKC").trim();
     const content = input.content.normalize("NFKC").trim();
@@ -658,7 +688,14 @@ export class MemoryLifecycleService {
         return { outcome: "suppressed", reason: "unsupported_source" };
       }
       const earliest = refs.length === 0 ? null : Math.min(...refs.map(ref => ref.expires_at));
-      const activate = input.activate;
+      const humanActors = this.#humanInboundActors(refs.map(ref => ref.message_id), epoch);
+      // An automatic observation must carry human inbound provenance unless it
+      // is a Dream entry (validated against host handles) or an operator write.
+      const wantsActivation = input.activate;
+      const activate = wantsActivation?.tier === "observation" && input.origin !== "dream" && humanActors.length === 0
+        ? undefined : wantsActivation;
+      const claimedBy = humanActors[0] ?? null;
+      const verified = humanActors.length >= 2 ? "multi_source" : null;
       const status: MemoryStatus = activate === undefined ? "pending" : "active";
       const expiresAt = activate?.tier === "confirmed" ? null : earliest ?? input.createdAt + UNCONFIRMED_TTL_MS;
       const candidateId = crypto.randomUUID();
@@ -667,8 +704,8 @@ export class MemoryLifecycleService {
           candidate_id,short_code,source_runtime_run_id,kind,source_message_ids_json,title,content,content_digest,
           title_digest,content_form,status,tier,use,scope,subject_actor_id,origin,proposer_actor_id,
           confirmed_by_actor_id,confirmed_via,created_by_agent_id,restored_from,source_refs_json,expires_at,revision,
-          created_at,updated_at,activated_at)
-        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,'group',NULL,?,?,?,?,?,?,?,?,1,?,?,?)`)
+          created_at,updated_at,activated_at,claimed_by,verified)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,'group',NULL,?,?,?,?,?,?,?,?,1,?,?,?,?,?)`)
         .run(candidateId, this.#shortCode(this.#db), input.sourceRuntimeRunId, kind,
           JSON.stringify(refs.map(ref => ref.message_id)), title, content, rawDigest(content), memoryDigest(title),
           input.contentForm ?? "summary", status, activate?.tier ?? null,
@@ -676,10 +713,15 @@ export class MemoryLifecycleService {
           activate?.tier === "confirmed" ? activate.use ?? "retrieval" : "retrieval", input.origin,
           input.proposerActorId ?? null, confirmer?.actorId ?? null, confirmer?.via ?? null,
           input.createdByAgentId ?? null, restoredFrom, JSON.stringify(refs), expiresAt,
-          input.createdAt, input.createdAt, activate === undefined ? null : input.createdAt);
+          input.createdAt, input.createdAt, activate === undefined ? null : input.createdAt, claimedBy, verified);
       if (activate !== undefined) this.#insertTerms(candidateId, title, content);
       if (confirmer !== null) this.#freezeConfirmerRole(candidateId, confirmer);
-      this.#audit("create", "applied", { candidateId, actor: confirmer, detail: { origin: input.origin, status, tier: activate?.tier ?? null, restoredFrom } });
+      this.#audit("create", "applied", {
+        candidateId, actor: confirmer,
+        // A steward can see why something activated: the auto observation and its provenance.
+        ...(activate?.tier === "observation" ? { reason: "activated_observation" } : {}),
+        detail: { origin: input.origin, status, tier: activate?.tier ?? null, restoredFrom, has_claimed_by: claimedBy !== null, verified },
+      });
       return { outcome: "created", entry: this.get(candidateId)! };
     }).immediate();
   }
