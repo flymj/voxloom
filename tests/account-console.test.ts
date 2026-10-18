@@ -284,7 +284,7 @@ test("account session binding accepts owned resources and rejects another accoun
     store.createConnection({ connectionId, displayName: "Personal DingTalk", clientId: connectionId, robotCode: connectionId, secretRef: "fixture/" + connectionId, secretGeneration: 1 });
     store.discover({ provider: "dingtalk", connectionId, conversationId: "fixture-group", conversationKind: "group", displayName: "Personal group", seenAt: 1 });
   }
-  const binding = { conversationId: "fixture-group", agentRevisionPolicy: "follow_latest", pinnedAgentRevision: null, repositoryBindings: [], expectedRevision: null };
+  const binding = { conversationId: "fixture-group", agentRevisionPolicy: "follow_latest", pinnedAgentRevision: null, expectedRevision: null };
   const foreignAgent = await f.call(f.alice, "/installations/bind", "POST", { ...binding, connectionId: "alice-channel", agentId: bobAgent.agentId });
   expect(foreignAgent.status).toBe(404);
   const foreignConnection = await f.call(f.alice, "/installations/bind", "POST", { ...binding, connectionId: "bob-channel", agentId: aliceAgent.agentId });
