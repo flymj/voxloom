@@ -1,6 +1,12 @@
 import { filterRunSkills, normalizeRunPolicy, runPolicyInstruction, INGRESS_WEB_OFF_INSTRUCTION, installationRunContextSchema, type InstallationRunContext, type InstallationRunPolicy } from "../../conversations/run-policy.ts";
 import { WEB_ACCESS_SERVER_NAME } from "../../web/access-config.ts";
 import { featureEnabled } from "../../config/features.ts";
+import { DynamicKnowledgeService } from "../../knowledge/dynamic-service.ts";
+import { knowledgeSignalKind } from "../../knowledge/conversation-observer.ts";
+import { isKnowledgeQuestion } from "../../knowledge/intent.ts";
+import { ForegroundMemoryInjection, planForegroundMemory } from "../../knowledge/memory-profile.ts";
+import { KnowledgeRetriever } from "../../knowledge/retriever.ts";
+import type { WorkspaceStore } from "../../workspaces/workspace-store.ts";
 import { tenantRegistryFile } from "../../chat/directory.ts";
 import { Registry } from "../../storage/registry.ts";
 import { groupSkillInstallAccount, groupSkillInstallArgsSchema, groupSkillInstallResult, installGroupLibrarySkill, type GroupSkillInstallContext, type GroupSkillInstallScope } from "../../skills/group-skill-install.ts";
@@ -261,6 +267,8 @@ const DELEGATED_WRITE_LIMIT = 4;
 const DELEGATED_HIGH_LIMIT = 2;
 interface Tracked {
   ingressContext: InstallationRunContext | null;
+  /** Personal memory of this private task (owner x agent store), when the feature is on and the store opened. */
+  personal?: { store: WorkspaceStore; accountId: string; agentId: string; question: string; seq: number; candidateIds: string[]; learned: boolean };
   /** Executor mode: the executor chosen at start (dispatch, resume, status, cancel, await, release all use it). Null in-process. */
   target: ExecTarget | null;
   knowledge?: PersonalKnowledgeLease;
@@ -393,6 +401,8 @@ export interface PersonalToolsServiceOptions {
    * Called with the installation recorded at admission; never derived from model input or message text.
    */
   installationTextGuards?: (installationId: string, hostAccountId: string) => InstallationTextGuards | null;
+  /** Personal memory (feature "personal-memory"): opens the owner x agent store. Absent: private tasks neither learn nor inject. */
+  personalMemory?: { open(scope: { accountId: string; agentId: string }): WorkspaceStore };
   skillSharing?: { grants: Pick<GrantResolver, "forRun"> | null; bindingEpoch: (installationId: string) => number | null;
     /** Host-only ledger + live installation validation. Never derived from model input. */
     groupInstallation?: (request: PersonalTaskRequest) => GroupSkillInstallContext | null;
@@ -585,6 +595,7 @@ export class PersonalToolsService implements PersonalHttpService {
   readonly #admissionFactsOf: PersonalToolsServiceOptions["admissionFacts"];
   readonly #skillSharing: PersonalToolsServiceOptions["skillSharing"];
   readonly #installationTextGuards: PersonalToolsServiceOptions["installationTextGuards"];
+  readonly #personalMemory: PersonalToolsServiceOptions["personalMemory"];
   readonly #sharedMcp: PersonalSharedMcpPort | undefined;
   readonly #sharedPlugins: PersonalSharedPluginPort | undefined;
   #delegated: DelegatedActionBroker | null = null;
@@ -673,6 +684,7 @@ export class PersonalToolsService implements PersonalHttpService {
     this.#admissionFactsOf = options.admissionFacts;
     this.#skillSharing = options.skillSharing;
     this.#installationTextGuards = options.installationTextGuards;
+    this.#personalMemory = options.personalMemory;
     this.#sharedMcp = options.sharedMcp;
     this.#sharedPlugins = options.sharedPlugins;
     this.#nativeCliOwner = process.env.VOXLOOM_NATIVE_CLI_USER_ID ?? options.nativeCliOwner ?? null;
@@ -1586,6 +1598,7 @@ export class PersonalToolsService implements PersonalHttpService {
       }
       if (tracked.groupSkillInstall !== null) input = { ...input, instructions: [...input.instructions,
         "本群 host_skills.install 默认安装到当前群共享 Skill 的来源账号技能库，不修改本 Agent；多来源账号时须在 Console 指定。新技能下条消息起生效，子集授权外的技能须在 Console 共享。host_skills.enable 不用于账号库。"] };
+      input = this.#withPersonalMemory(tracked, ids, userId, request, message, input);
       if (tracked.deadlineCapAt !== null) {
         // A child never outlives the chain it belongs to: its own wall clock is the smaller of its definition and the chain's remainder.
         tracked.maxWallSeconds = Math.max(5, Math.min(tracked.maxWallSeconds ?? Infinity, Math.floor((tracked.deadlineCapAt - Date.now()) / 1000)));
@@ -1607,6 +1620,75 @@ export class PersonalToolsService implements PersonalHttpService {
       return;
     }
     void this.#execute(tracked, input);
+  }
+
+  /**
+   * Personal memory, injection side (design 15). Learning input is the owner's own request only. The owner is the account the task
+   * runs as; the store is owner x agent and never the group installation's. Best effort: a failure leaves the run unchanged.
+   * The block is appended to the start-time instructions (the run-time sections that follow are added by the in-process path).
+   */
+  #withPersonalMemory(tracked: Tracked, ids: TraceIds, userId: string, request: PersonalAdmittedRequest, message: string, input: GenericRunInput): GenericRunInput {
+    if (this.#personalMemory === undefined || !featureEnabled("personal-memory")) return input;
+    try {
+      const store = this.#personalMemory.open({ accountId: userId, agentId: request.agent.agentId });
+      const now = Date.now();
+      try {
+        store.retainInboundMessage({ inboxId: request.requestId, messageType: "text", actorId: userId, actorDisplayName: userId, text: message,
+          occurredAt: now, recordedAt: now, actorKind: "human" });
+      } catch { /* a replayed start already retained it */ }
+      let retrieval: NonNullable<ReturnType<ReturnType<WorkspaceStore["memory"]>["get"]>>[] = [];
+      if (isKnowledgeQuestion(message)) {
+        try {
+          const memory = store.memory();
+          retrieval = new KnowledgeRetriever(store, { sources: "dynamic" }).search(message, { inboxId: request.requestId, trace: false }).hits
+            .map(hit => memory.get(hit.segmentId)).filter(entry => entry !== null);
+        } catch { retrieval = []; }
+      }
+      const plan = planForegroundMemory({ entries: store.memory().listVisible(now, ["active"]), retrieval, senderId: userId, now });
+      const port = new ForegroundMemoryInjection(store.memoryInjections(), plan);
+      const seq = port.freeze({ inboxId: request.requestId, runtimeSessionId: `personal:${request.requestId}`, sourceForgetEpoch: store.memory().forgetEpoch() });
+      const rechecked = port.recheck(request.requestId, seq);
+      tracked.personal = { store, accountId: userId, agentId: request.agent.agentId, question: message, seq, candidateIds: rechecked.candidateIds, learned: false };
+      this.#note(ids, "memory.personal.injected", "个人记忆已注入", {
+        profile: plan.selection.filter(item => item.channel === "profile").length,
+        retrieval: plan.selection.filter(item => item.channel === "retrieval").length,
+        truncated: plan.profileTruncated, injected: rechecked.candidateIds.length,
+      });
+      return rechecked.sections.length === 0 ? input : { ...input, instructions: [...input.instructions, `personal_memory\n${rechecked.sections.join("\n\n")}`] };
+    } catch (error) {
+      this.#noteFailure(ids, "memory.personal.error", "个人记忆不可用，本次运行不使用", error, "warn");
+      return input;
+    }
+  }
+
+  #bindPersonalMemory(tracked: Tracked): void {
+    const personal = tracked.personal;
+    if (personal === undefined || tracked.runtimeRunId === null || personal.candidateIds.length === 0) return;
+    try { personal.store.memoryInjections().bind(tracked.requestId, personal.seq, personal.candidateIds, tracked.runtimeRunId); } catch { /* best effort */ }
+  }
+
+  /** Completed results only (a partial one is never learned). The assistant text is retained, then offered to the content gate. */
+  #learnPersonalMemory(tracked: Tracked, text: string): void {
+    const personal = tracked.personal;
+    if (personal === undefined || personal.learned || tracked.runtimeRunId === null) return;
+    personal.learned = true;
+    try {
+      const store = personal.store;
+      const now = Date.now();
+      const epoch = store.memory().forgetEpoch();
+      store.retainAssistantMessage({ runtimeRunId: tracked.runtimeRunId, actorId: personal.agentId, actorDisplayName: "assistant", text, recordedAt: now, sourceForgetEpoch: epoch });
+      const signalKind = knowledgeSignalKind(personal.question);
+      const questionMessageId = store.inboundMessageId(tracked.requestId);
+      const candidate = new DynamicKnowledgeService(store).observeCompletedTurn({
+        sourceRuntimeRunId: tracked.runtimeRunId, question: personal.question, answer: text,
+        ...(signalKind === null ? {} : { kind: signalKind }),
+        sourceMessageIds: store.listRecentConversationMessages(12).map(message => message.messageId),
+        sourceForgetEpoch: epoch,
+        ...(questionMessageId === null ? {} : { questionMessageId }),
+        proposerActorId: personal.accountId, createdByAgentId: personal.agentId, createdAt: now,
+      });
+      this.#note(tracked, "memory.personal.learned", "个人记忆已处理本轮", { candidates: candidate === null ? 0 : 1 });
+    } catch (error) { this.#noteFailure(tracked, "memory.personal.learn_failed", "个人记忆学习失败", error, "warn"); }
   }
 
   /**
@@ -1667,6 +1749,7 @@ export class PersonalToolsService implements PersonalHttpService {
       const result = this.#inProcess !== null ? await this.#runInProcess(tracked, input) : await this.#runViaExecutor(tracked, input);
       if (result === null) { final = "cancelled"; reason = "owner_cancelled"; return; }
       tracked.runtimeRunId ??= result.runtimeRunId;
+      this.#bindPersonalMemory(tracked);
       // A suspension is reported before the Run row's status projection, so the wait kind comes from the result.
       let status: string;
       try { status = result.waitingStatus !== null ? result.waitingStatus : await result.projectedStatus(); } catch { status = result.status; }
@@ -1704,6 +1787,7 @@ export class PersonalToolsService implements PersonalHttpService {
       if (final === "completed") {
         const text = safeResult(result.resultText);
         tracked.result = text === null ? null : { text, completedAt: Date.now() };
+        if (text !== null) this.#learnPersonalMemory(tracked, text);
         try { tracked.finalBody = safeFinalBody(result.resultText); } catch { this.#lostEvents(tracked); }
       }
     } catch (error) {

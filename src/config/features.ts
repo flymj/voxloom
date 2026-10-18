@@ -16,6 +16,7 @@ export const FEATURES = [
   "ops",
   "coding-pipeline",
   "group-memory",
+  "personal-memory",
 ] as const;
 
 export type Feature = (typeof FEATURES)[number];

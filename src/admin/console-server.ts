@@ -24,7 +24,8 @@ import { RobotSubscriptionSender } from "../ops/robot-sender.ts";
 import { readTargetCredential, TargetConnectionResolver } from "../ops/target-credentials.ts";
 import { parseRobotCredential } from "../notify/robot-credentials.ts";
 
-import { resolvePaths, type VoxLoomPaths } from "../config/paths.ts";
+import { personalMemoryDir, resolvePaths, type VoxLoomPaths } from "../config/paths.ts";
+import { PersonalMemoryManager } from "../knowledge/personal-memory.ts";
 import {
   agentCreateObjectSchema,
   READ_ONLY_AGENT_CODE,
@@ -937,6 +938,8 @@ export async function startAdminConsole(options: {
         platformRoot: personalRoot,
         // The grant store opens later in this function (root only); until then, and in account workers, no grants apply.
         // Private tasks started from a group use that group's text-guard opt-ins (trusted installation record).
+        // One manager per host process; absent when the feature is off, so private tasks neither learn nor inject.
+        ...(featureEnabled("personal-memory") ? { personalMemory: new PersonalMemoryManager(personalMemoryDir(options.paths)) } : {}),
         installationTextGuards: (installationId, hostAccountId) => {
           if (hostAccountId === PLATFORM_OWNER_ACCOUNT_ID) return registry.getInstallation(installationId)?.textGuards ?? null;
           const file = tenantRegistryFile(options.paths, hostAccountId);
