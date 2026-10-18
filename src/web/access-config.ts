@@ -44,7 +44,9 @@ export function webAccessMcpServerConfig(
     type: "http",
     url,
     enabled: true,
-    timeout: 30,
+    // Public Exa + two Bing attempts + paid Exa/Brave can each take 15s:
+    // allow 75s for the search chain plus transport overhead.
+    timeout: 90,
     label: "VoxLoom Web",
     tool_prefix: WEB_ACCESS_TOOL_PREFIX,
     headers: { authorization: `Bearer ${token}` },

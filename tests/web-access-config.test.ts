@@ -72,7 +72,7 @@ test("web access MCP config is a bearer-protected loopback HTTP server", () => {
     type: "http",
     url: "http://127.0.0.1:1234/mcp",
     enabled: true,
-    timeout: 30,
+    timeout: 90,
     label: "VoxLoom Web",
     tool_prefix: "voxloom_web",
     headers: { authorization: "Bearer tok" },

@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 
-import { resolveWebAccessConfig } from "../src/web/access-config.ts";
+import { McpClient } from "../src/mcp/client.ts";
+import { resolveWebAccessConfig, webAccessMcpServerConfig } from "../src/web/access-config.ts";
 import { startWebAccessServer } from "../src/web/access-server.ts";
 
 function braveConfig() {
@@ -273,3 +274,40 @@ test("web access server falls back to configured Exa after keyless returns no re
     await server.close();
   }
 });
+
+
+test("slow public search keeps the MCP connection alive until paid fallback answers", async () => {
+  const seen: string[] = [];
+  const fetchImpl = (async (input: string | URL | Request) => {
+    const host = new URL(String(input)).hostname;
+    seen.push(host);
+    if (host === "mcp.exa.ai") {
+      await Bun.sleep(11_000);
+      return new Response("unavailable", { status: 503 });
+    }
+    if (host.endsWith("bing.com")) {
+      await Bun.sleep(11_000);
+      return new Response("<html></html>");
+    }
+    if (host === "api.exa.ai") return Response.json({ results: [
+      { title: "Paid fallback", url: "https://example.com/fallback", text: "Fallback evidence" },
+    ] });
+    throw new Error(`Unexpected search host: ${host}`);
+  }) as typeof fetch;
+  const server = await startWebAccessServer({ config: exaConfig(), fetchImpl });
+  const config = webAccessMcpServerConfig(server.url, server.token);
+  const client = new McpClient({
+    url: server.url,
+    tokenProvider: { header: async () => `Bearer ${server.token}` },
+    timeoutMs: Number(config.timeout) * 1000,
+  });
+  try {
+    const result = await client.callTool("web_search", { query: "slow public search" });
+    expect(result.text).toContain("Paid fallback");
+    expect(result.text).toContain("search provider: exa; fallbacks: keyless: empty");
+    expect(seen).toEqual(["mcp.exa.ai", "cn.bing.com", "www.bing.com", "api.exa.ai"]);
+  } finally {
+    await client.close();
+    await server.close();
+  }
+}, 45_000);

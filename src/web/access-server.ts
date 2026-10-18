@@ -100,6 +100,8 @@ export async function startWebAccessServer(options: {
   const server = Bun.serve({
     port: options.port ?? 0,
     hostname: "127.0.0.1",
+    // Match the MCP budget: five sequential 15s search attempts plus overhead.
+    idleTimeout: 90,
     fetch: async (request: Request): Promise<Response> => {
       if (request.method !== "POST") {
         return new Response(JSON.stringify({ error: "method not allowed" }), {
