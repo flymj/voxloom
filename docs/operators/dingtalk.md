@@ -215,23 +215,22 @@ in the group-run trace.
 
 When the group shares MCP tools, a member's own task also carries them: reads
 run under the share source's identity (the shared tool is callable only up to
-the level the sharer confirmed), and the shared servers appear beside the
-member's own with their copy named in the run instruction. A call above the
-confirmed level is refused with a pointer to the member's own identity; write
+the level the sharer confirmed), and a configured account share excludes the member's personal servers. A call above the
+confirmed level is refused without switching identities; write
 and high-risk calls on shared tools the sharer did confirm still wait for the
 initiator's `确认 CODE`, within the per-run (4 writes, 2 high-risk, 16 calls)
 and per-hour (20 writes, 5 high-risk) limits. Every routed call writes a
 `tool.route` step (identity, reason, principal, requester) to the run's trace.
 
 When the group shares plugins, a member's own task reads them through the
-sharer: a plugin action the member has no connection for runs under the share
+sharer: a plugin action runs under the share
 source's connection when the plugin's confirmed level covers the action (reads
 always; an action that needs the caller's exact approval counts as a write, and
 a write is shared only at a level the sharer confirmed), and the result comes
-back to the member's run. A member who has connected the plugin uses their own
-identity, and a write above the confirmed level always uses the member's own
-identity and asks them to connect (a private link) if they have not. Even a
-write the sharer confirmed asks the initiator for `确认 CODE` first. Delegated
+back to the group task, including when the sharer is the initiator. Personal
+connections never take priority over the configured share; actions above its
+confirmed level are explicitly refused. A write the sharer confirmed still
+asks the initiator for `确认 CODE` privately first, and its result returns to the group. Delegated
 calls are capped per run (16 calls, 4 writes, 2 high-risk), re-check the share
 on every call (withdrawn, changed or disabled sources are refused), and each
 one leaves a `plugin_action_delegated` row in the registry (`plugin_audit`:
