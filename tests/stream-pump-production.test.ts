@@ -266,3 +266,16 @@ test("group progress bounds each item while keeping the full original in the log
  expect(f.calls.at(-1)!.content.length).toBeLessThan(250);
  expect(f.log.readPage(f.id,0,10).events[0]!.event).toMatchObject({text});
 });
+test("real tool-only trace produces a multiline informative group card without model prose",async()=>{
+ const {projectRunEnvelope}=await import("../src/accounts/personal-tools/run-events/projection.ts");
+ const f=fixture("group");let seq=0;
+ const append=(event:UserRunEvent)=>f.log.appendBatch(f.id,f.user,false,[{source:{taskId:f.id,runRound:1,sourceSeq:++seq},event}]);
+ append({kind:"status",code:"running"});
+ for(const command of ['gh auth status','gh api orgs/example/repos','gh api search/issues?q=is:issue']) {
+  for(const event of projectRunEnvelope({type:"tool.completed",data:{tool_id:"run_command",output:{argv:["/bin/zsh","-c",command],exit_code:0,stdout:"PRIVATE RAW DATA"}}}))append(event);
+ }
+ f.ledger.publishStreamVersion(f.id,1,"tool-only");f.pump("group",true);await f.tick();
+ const card=f.calls.at(-1)!.content;
+ expect(card).toContain("仓库清单");expect(card).toContain("活跃问题");
+ expect(card).toContain("执行中\n\n执行进展");expect(card).not.toContain("PRIVATE RAW DATA");expect(card).not.toContain("正在处理下一步");
+});

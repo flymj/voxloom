@@ -95,6 +95,7 @@ export function buildCardPayload(input: {
   stageText: string;
   statusText?: string;
   question?: string | null;
+  separateParagraphs?: boolean;
 }): string {
   const lines: string[] = [];
   if (input.statusText !== undefined && input.statusText !== "") lines.push(input.statusText);
@@ -102,13 +103,13 @@ export function buildCardPayload(input: {
   if (input.question !== undefined && input.question !== null && input.question.trim() !== "") lines.push(input.question);
   if (input.degraded) {
     lines.push(PROGRESS_UNAVAILABLE_TEXT);
-    return lines.join("\n");
+    return lines.join(input.separateParagraphs ? "\n\n" : "\n");
   }
   for (const paragraph of input.committed) {
     if (paragraph.trim() !== "") lines.push(paragraph);
   }
   if (input.candidate !== null && input.candidate.trim() !== "") lines.push(input.candidate);
-  return lines.join("\n");
+  return lines.join(input.separateParagraphs ? "\n\n" : "\n");
 }
 
 interface InflightSend {
@@ -559,7 +560,7 @@ export class StreamDeliveryPump {
     const page = this.#cardPage(record);
     const logMissing = page.expired || page.events.length === 0;
     const committed: string[] = [];
-    const progress: string[] = [];
+    const progressById = new Map<string, string>();
     let candidate: string | null = null;
     let stage: StageCode | null = null;
     let status: StatusCode | null = null;
@@ -580,7 +581,7 @@ export class StreamDeliveryPump {
         if (event.kind === "body.commit") {
           if (record.conversationKind === "group" && event.purpose === "progress") {
             const text = event.text.replace(/\s+/gu, " ").trim();
-            if (text && progress.at(-1) !== text) progress.push(text);
+            if (text) { progressById.delete(event.outputId); progressById.set(event.outputId, text); }
             committed.length = 0;
           } else {
             if (record.conversationKind === "group") committed.length = 0;
@@ -604,10 +605,12 @@ export class StreamDeliveryPump {
     const hasReply = claim.terminal || allowsQuestion || (!degraded && (
       (allowsCommitted && committed.some(text => text.trim() !== "")) || (allowsCandidate && candidate !== null && candidate.trim() !== "")
     ));
+    const progress = [...progressById.values()].filter((text,i,all)=>all.indexOf(text) === i);
     const groupReply = record.conversationKind === "group" && ((allowsCommitted && committed.some(t=>t.trim())) || (allowsCandidate && candidate?.trim()));
     const progressText = !claim.terminal && allowsCommitted && !groupReply && progress.length > 0
       ? `执行进展（最近 ${Math.min(progress.length, GROUP_PROGRESS_LIMIT)} 条）\n${progress.slice(-GROUP_PROGRESS_LIMIT).map(t=>`- ${t.length > GROUP_PROGRESS_ITEM_CHARS ? t.slice(0,GROUP_PROGRESS_ITEM_CHARS-1)+"…" : t}`).join("\n")}` : "";
     const payload = buildCardPayload({
+      separateParagraphs: record.conversationKind === "group",
       committed: allowsCommitted ? [...(progressText ? [progressText] : []), ...committed] : [],
       candidate: allowsCandidate ? candidate : null,
       degraded,
