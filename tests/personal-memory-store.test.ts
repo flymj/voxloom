@@ -189,7 +189,7 @@ describe("migration", () => {
     expect(to.memory().get(pending.candidateId)!.status).toBe("pending");
     expect(to.memory().get(retired.candidateId)).toBeNull();
     expect(personalMemoryMarker(to)!.migratedFrom).toEqual([installationId]);
-    expect(migrateDirectInstallationMemory(dm, to, { installationId })).toEqual({ copied: 0, skipped: 2 });
+    expect(migrateDirectInstallationMemory(dm, to, { installationId })).toEqual({ copied: 0, skipped: 0 });
     expect(to.memory().list()).toHaveLength(2);
     expect(personalMemoryMarker(to)!.migratedFrom).toEqual([installationId]);
     expect(to.memory().audits().filter(x => x.action === "migration.direct_installation_in")).toHaveLength(1);
@@ -209,6 +209,74 @@ describe("migration", () => {
     expect(() => migrateDirectInstallationMemory(to, to, { installationId: to.identity().installationId })).toThrow();
     expect(() => migrateDirectInstallationMemory(dm, dmStore(), { installationId: dm.identity().installationId })).toThrow();
     expect(() => migrateDirectInstallationMemory(dm, to, { installationId: crypto.randomUUID() })).toThrow(WorkspaceIdentityMismatchError);
+  });
+});
+
+describe("migration sealing and forget propagation (M4)", () => {
+  const operator: MemoryActor = { actorId: null, role: "operator", via: "cli" };
+  function setup() {
+    const dm = dmStore();
+    const { active, pending } = (() => {
+      const make = (run: string, content: string, activate: boolean) => {
+        const r = dm.memory().create({ origin: "operator", sourceRuntimeRunId: run, title: run, content, learning: null,
+          ...(activate ? { activate: { tier: "confirmed" as const, actor: operator, use: "profile" as const } } : {}), createdAt: NOW });
+        if (r.outcome !== "created") throw new Error(r.outcome);
+        return r.entry;
+      };
+      return { active: make("a", "迁移条目 alpha", true), pending: make("p", "待确认条目 beta", false) };
+    })();
+    const installationId = dm.identity().installationId;
+    const m = new PersonalMemoryManager(tmp(), { openInstallation: id => (id === installationId ? dm : null) });
+    managers.push(m);
+    const to = m.open({ accountId: "acct-1", agentId: "agent-1" });
+    return { dm, to, active, pending, installationId };
+  }
+
+  test("copied source rows are sealed: invisible, unrestorable, audited with the target", () => {
+    const { dm, to, active, pending, installationId } = setup();
+    migrateDirectInstallationMemory(dm, to, { installationId });
+    expect(dm.memory().get(active.candidateId)!.status).toBe("retired");
+    expect(dm.memory().get(pending.candidateId)!.status).toBe("retired");
+    expect(dm.memory().listVisible(NOW + 5, ["active"])).toHaveLength(0);
+    expect(dm.memory().isMigratedOut(active.candidateId)).toBe(true);
+    const sealed = dm.memory().audits().filter(x => x.action === "migration.sealed");
+    expect(sealed).toHaveLength(2);
+    expect(JSON.stringify(sealed[0])).toContain(to.identity().installationId);
+    expect(() => dm.memory().restore(active.candidateId, operator)).toThrow(/migrated/);
+    // Idempotent: nothing left to offer, nothing copied or sealed twice.
+    expect(migrateDirectInstallationMemory(dm, to, { installationId })).toEqual({ copied: 0, skipped: 0 });
+    expect(dm.memory().audits().filter(x => x.action === "migration.sealed")).toHaveLength(2);
+  });
+
+  test("forgetting a migrated-in entry forgets its source row; feature rollback sees nothing; re-migration does not copy it", () => {
+    const { dm, to, active, installationId } = setup();
+    migrateDirectInstallationMemory(dm, to, { installationId });
+    to.memory().forget(active.candidateId, operator);
+    expect(dm.memory().get(active.candidateId)).toMatchObject({ status: "forgotten", content: "" });
+    expect(dm.memory().isForgotten(active.candidateId)).toBe(true);
+    // Rollback: the installation store (read when the feature is off) has no visible entry at all.
+    expect(dm.memory().listVisible(NOW + 5, ["active"])).toHaveLength(0);
+    expect(dm.memory().list().filter(e => e.status === "active")).toHaveLength(0);
+    // Re-migration: tombstoned/forgotten rows are not copied again.
+    expect(migrateDirectInstallationMemory(dm, to, { installationId }).copied).toBe(0);
+    expect(to.memory().get(active.candidateId)!.status).toBe("forgotten");
+    expect(to.memory().list().filter(e => e.status === "active")).toHaveLength(0);
+  });
+
+  test("a forget that could not reach the source is replayed by the next migration", () => {
+    const { dm, to, active, installationId } = setup();
+    migrateDirectInstallationMemory(dm, to, { installationId });
+    const plain = new PersonalMemoryManager(tmp());
+    managers.push(plain);
+    // Forget with no propagator registered for this store id (simulates an unreachable source), then replay.
+    const { MemoryLifecycleService } = require("../src/knowledge/memory-lifecycle.ts") as typeof import("../src/knowledge/memory-lifecycle.ts");
+    const hook = MemoryLifecycleService.forgetPropagators.get(to.identity().installationId)!;
+    MemoryLifecycleService.forgetPropagators.delete(to.identity().installationId);
+    to.memory().forget(active.candidateId, operator);
+    MemoryLifecycleService.forgetPropagators.set(to.identity().installationId, hook);
+    expect(dm.memory().isForgotten(active.candidateId)).toBe(false);
+    migrateDirectInstallationMemory(dm, to, { installationId });
+    expect(dm.memory().isForgotten(active.candidateId)).toBe(true);
   });
 });
 

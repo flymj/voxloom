@@ -1,4 +1,5 @@
 import { M4_PRE_SESSION_INVALIDATION_MARKER, type Registry } from "../storage/registry.ts";
+import type { ConversationInstallation } from "../domain.ts";
 import type { WorkspaceManager } from "../workspaces/workspace-manager.ts";
 import { MemoryDigestService } from "../knowledge/memory-digest.ts";
 import type { PersonalMemoryKey } from "../knowledge/personal-memory.ts";
@@ -21,6 +22,13 @@ export interface DreamSchedulerOptions {
    * (and those installations' own workspaces no longer do).
    */
   personalMemory?: { directStores(): Array<PersonalMemoryKey & { installationIds: string[] }>; open(key: PersonalMemoryKey): WorkspaceStore };
+  /**
+   * M5: the account the DM installation is bound to NOW (null: unknown or unbound). A personal store's migration marker is history, not
+   * authority: its Dream runs only while this equals the store's account. Absent: personal Dreams do not run (fail closed).
+   */
+  resolveInstallationOwner?: (installation: ConversationInstallation) => string | null;
+  /** Observer for a personal store skipped because its installation is no longer owned by its account. */
+  onPersonalSkipped?: (info: { accountId: string; agentId: string; installationId: string; reason: "owner_changed" | "owner_unresolved" }) => void;
   /** False when only `personal-memory` is on: group and installation workspaces are not dreamed. Default true. */
   installations?: boolean;
   pollMs?: number;
@@ -36,6 +44,8 @@ export class DreamScheduler {
   readonly #digests: MemoryDigestService;
   readonly #personal: DreamSchedulerOptions["personalMemory"];
   readonly #installations: boolean;
+  readonly #resolveOwner: DreamSchedulerOptions["resolveInstallationOwner"];
+  readonly #onSkipped: DreamSchedulerOptions["onPersonalSkipped"];
   #timer: ReturnType<typeof setInterval> | null = null;
   #pending: Promise<void> = Promise.resolve();
   #running = false;
@@ -53,6 +63,8 @@ export class DreamScheduler {
     this.#now = options.now ?? Date.now;
     this.#personal = options.personalMemory;
     this.#installations = options.installations ?? true;
+    this.#resolveOwner = options.resolveInstallationOwner;
+    this.#onSkipped = options.onPersonalSkipped;
     this.#digests = new MemoryDigestService(options.registry, options.workspaces);
   }
 
@@ -148,6 +160,12 @@ export class DreamScheduler {
       if (installation === null || !installation.enabled || installation.state !== "active") continue;
       const agent = this.#registry.resolveInstallationAgent(installation);
       if (agent === null || agent.agentId !== entry.agentId) continue;
+      let owner: string | null = null;
+      try { owner = this.#resolveOwner?.(installation) ?? null; } catch { owner = null; }
+      if (owner !== entry.accountId) {
+        try { this.#onSkipped?.({ accountId: entry.accountId, agentId: entry.agentId, installationId, reason: owner === null ? "owner_unresolved" : "owner_changed" }); } catch { /* observer only */ }
+        continue;
+      }
       const dreamTime = effectiveDreamTime(installation, agent);
       if (dreamTime === null || now < dailyScheduleAt(now, dreamTime)) return;
       let store: WorkspaceStore;

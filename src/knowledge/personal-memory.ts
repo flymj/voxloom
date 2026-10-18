@@ -6,6 +6,7 @@ import {
   WorkspaceIdentityMismatchError,
   WorkspaceStore,
 } from "../workspaces/workspace-store.ts";
+import { MemoryLifecycleService } from "./memory-lifecycle.ts";
 import {
   readPersonalMarker,
   writePersonalMarker,
@@ -31,6 +32,9 @@ function uuidV5(name: string, namespace: string): string {
   const hex = bytes.toString("hex");
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
 }
+
+/** Opens an installation's own store, or null when it cannot be (gone, not yet created). The caller closes nothing it did not open. */
+export type InstallationStoreOpener = (installationId: string) => WorkspaceStore | null;
 
 export interface PersonalMemoryKey {
   accountId: string;
@@ -63,11 +67,18 @@ export class PersonalMemoryManager {
   readonly #root: string;
   readonly #stores = new Map<string, WorkspaceStore>();
   readonly #now: () => number;
+  readonly #openInstallation: InstallationStoreOpener | undefined;
+  readonly #registered = new Set<string>();
 
-  constructor(personalMemoryRoot: string, options: { now?: () => number } = {}) {
+  /**
+   * `openInstallation` resolves a DM installation's own store (the same WorkspaceManager the Dream scheduler uses) so a forget of a
+   * migrated-in entry can reach its source row. Without it, sealed source rows still stay invisible but are not erased.
+   */
+  constructor(personalMemoryRoot: string, options: { now?: () => number; openInstallation?: InstallationStoreOpener } = {}) {
     if (personalMemoryRoot.trim() === "") throw new Error("personal memory directory is required");
     this.#root = personalMemoryRoot;
     this.#now = options.now ?? Date.now;
+    this.#openInstallation = options.openInstallation;
   }
 
   open(key: PersonalMemoryKey): WorkspaceStore {
@@ -88,6 +99,12 @@ export class PersonalMemoryManager {
       throw error;
     }
     this.#stores.set(cacheKey, store);
+    if (this.#openInstallation !== undefined) {
+      const open = this.#openInstallation;
+      const installationId = id.installationId;
+      MemoryLifecycleService.forgetPropagators.set(installationId, ids => propagateForgetToSources(store, ids, open));
+      this.#registered.add(installationId);
+    }
     return store;
   }
 
@@ -115,6 +132,8 @@ export class PersonalMemoryManager {
   }
 
   close(): void {
+    for (const installationId of this.#registered) MemoryLifecycleService.forgetPropagators.delete(installationId);
+    this.#registered.clear();
     for (const store of this.#stores.values()) store.close();
     this.#stores.clear();
   }
@@ -164,14 +183,43 @@ export function migrateDirectInstallationMemory(
   }
   const rows = from.memory().migratableRows();
   const { copied, skipped } = to.memory().importMigratedRows(rows, { installationId: options.installationId });
+  // M4: every offered row is sealed at the source (copied, already present, or withheld by a tombstone), so a feature rollback
+  // that reads the installation store again cannot see content that the person's store now owns or has forgotten.
+  const sealed = from.memory().sealMigratedOut(rows.map(row => row.candidate_id), { installationId: to.identity().installationId });
+  // Forgets that happened in the personal store while the source was unreachable are replayed here.
+  const forgottenHere = to.memory().migratedInSources().filter(item => item.installationId === options.installationId && to.memory().isForgotten(item.candidateId));
+  for (const item of forgottenHere) from.memory().forgetMigratedOut(item.candidateId);
   const migratedFrom = marker.migratedFrom ?? [];
   if (!migratedFrom.includes(options.installationId)) {
     writePersonalMarker(to.paths.root, { ...marker, migratedFrom: [...migratedFrom, options.installationId] });
   }
-  if (copied.length > 0) {
+  if (copied.length > 0 || sealed.length > 0) {
     from.memory().recordAudit("migration.direct_installation_out", {
       to_installation_id: to.identity().installationId, copied: copied.length, skipped,
     });
   }
   return { copied: copied.length, skipped };
+}
+
+/**
+ * M4: entries forgotten in a personal store that were migrated in from DM installations are forgotten at their (sealed) source rows
+ * too. Best effort per installation; `migrateDirectInstallationMemory` replays whatever could not be reached.
+ */
+export function propagateForgetToSources(personal: WorkspaceStore, candidateIds: readonly string[], open: InstallationStoreOpener): number {
+  const wanted = new Set(candidateIds);
+  const byInstallation = new Map<string, string[]>();
+  for (const item of personal.memory().migratedInSources()) {
+    if (!wanted.has(item.candidateId)) continue;
+    byInstallation.set(item.installationId, [...(byInstallation.get(item.installationId) ?? []), item.candidateId]);
+  }
+  let forgotten = 0;
+  for (const [installationId, ids] of byInstallation) {
+    let source: WorkspaceStore | null = null;
+    try { source = open(installationId); } catch { source = null; }
+    if (source === null) continue;
+    for (const id of ids) {
+      try { if (source.memory().forgetMigratedOut(id)) forgotten += 1; } catch { /* reconciled on the next migration */ }
+    }
+  }
+  return forgotten;
 }

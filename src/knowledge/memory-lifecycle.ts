@@ -370,6 +370,11 @@ export class MemoryLifecycleService {
   readonly #now: () => number;
   readonly #shortCode: (db: Database) => string;
   /** Test seam: observes the arguments of every L7 gate evaluation (all instances). */
+  /**
+   * Forget propagation (M4): a personal store registers a hook (by its installation id) that is called after a committed forget with
+   * the ids of the erased entries, so rows migrated in from a DM installation are forgotten at their source too.
+   */
+  static readonly forgetPropagators = new Map<string, (candidateIds: readonly string[]) => void>();
   static onLearningGate: ((sourceForgetEpoch: number | null, currentEpoch: number) => void) | undefined;
 
   constructor(db: Database, installationId: string, now: () => number, shortCode: (db: Database) => string) {
@@ -540,12 +545,60 @@ export class MemoryLifecycleService {
           .run(...names.map(name => values[name] as never));
         if (row.status === "active") this.#insertTerms(row.candidate_id, row.title, row.content);
         copied.push(row.candidate_id);
+        this.#audit("migration.imported", "applied", { candidateId: row.candidate_id, detail: { from_installation_id: from.installationId } });
       }
       if (copied.length > 0) {
         this.#audit("migration.direct_installation_in", "applied", { detail: { from_installation_id: from.installationId, copied: copied.length, skipped } });
       }
       return { copied, skipped };
     }).immediate();
+  }
+
+  /**
+   * M4: after a copy, the source rows are sealed. A sealed row is `retired` (invisible to listVisible, retrieval and dedup, never
+   * re-migrated) and carries a `migration.sealed` audit row naming the target; `restore` refuses it, so turning the personal-memory
+   * feature off can never re-activate content that now lives, and may be forgotten, in the personal store.
+   */
+  sealMigratedOut(candidateIds: readonly string[], target: { installationId: string }): string[] {
+    return this.#db.transaction(() => {
+      const sealed: string[] = [];
+      const now = this.#now();
+      for (const id of candidateIds) {
+        const row = this.#db.query("SELECT * FROM dynamic_candidates WHERE candidate_id=? AND scope='group'").get(id) as CandidateRow | null;
+        if (row === null || (row.status !== "active" && row.status !== "pending")) continue;
+        this.#db.query("UPDATE dynamic_candidates SET status='retired',deactivated_at=?,revision=revision+1,updated_at=? WHERE candidate_id=?")
+          .run(now, now, id);
+        this.#db.query("DELETE FROM dynamic_terms WHERE candidate_id=?").run(id);
+        this.#audit("migration.sealed", "applied", { candidateId: id, detail: { to_installation_id: target.installationId, target_candidate_id: id } });
+        sealed.push(id);
+      }
+      return sealed;
+    }).immediate();
+  }
+
+  isMigratedOut(candidateId: string): boolean {
+    return this.#db.query("SELECT 1 FROM memory_audit_events WHERE action='migration.sealed' AND outcome='applied' AND candidate_id=? LIMIT 1")
+      .get(candidateId) !== null;
+  }
+
+  /** Personal store side: which installation each migrated-in entry came from (per-row `migration.imported` audit rows). */
+  migratedInSources(): Array<{ candidateId: string; installationId: string }> {
+    return (this.#db.query("SELECT candidate_id,detail_json FROM memory_audit_events WHERE action='migration.imported' AND outcome='applied' ORDER BY sequence")
+      .all() as Array<{ candidate_id: string; detail_json: string }>)
+      .map(row => ({ candidateId: row.candidate_id, installationId: String((JSON.parse(row.detail_json) as { from_installation_id?: string }).from_installation_id ?? "") }))
+      .filter(item => item.installationId !== "");
+  }
+
+  isForgotten(candidateId: string): boolean {
+    const row = this.#db.query("SELECT status FROM dynamic_candidates WHERE candidate_id=?").get(candidateId) as { status: string } | null;
+    return row !== null && row.status === "forgotten";
+  }
+
+  /** Installation store side: forgets a sealed (migrated-out) row because its personal copy was forgotten. */
+  forgetMigratedOut(candidateId: string): boolean {
+    if (!this.isMigratedOut(candidateId) || this.isForgotten(candidateId)) return false;
+    this.forget(candidateId, { actorId: "system:migration", role: "operator", via: "cli" });
+    return true;
   }
 
   /** M3 host validation refused a Dream entry; the audit keeps the reason, never the text. */
@@ -1031,6 +1084,9 @@ export class MemoryLifecycleService {
   restore(candidateId: string, actor: MemoryActor, now = this.#now()): MemoryEntry {
     return this.#audited(() => this.#db.transaction(() => {
       const row = this.#row(candidateId);
+      if (this.isMigratedOut(candidateId)) {
+        throw new MemoryLifecycleError("invalid_state", "entry was migrated to a personal store and cannot be restored here");
+      }
       if (row.status === "forgotten") {
         throw new MemoryLifecycleError("forgotten_cannot_restore", "forgotten entries cannot be restored; write them again");
       }
@@ -1192,7 +1248,7 @@ export class MemoryLifecycleService {
 
   forget(candidateId: string, actor: MemoryActor, options: { cascade?: boolean; rebuildJournal?: () => void } = {}): ForgetResult {
     const now = this.#now();
-    return this.#audited(() => this.#withSecureDelete(() => {
+    const result = this.#audited(() => this.#withSecureDelete(() => {
       const target = this.#row(candidateId);
       this.#authorize("forget", target, actor);
       if (target.status === "forgotten") throw new MemoryLifecycleError("invalid_state", "entry is already forgotten");
@@ -1216,6 +1272,13 @@ export class MemoryLifecycleService {
       options.rebuildJournal?.();
       return { forgetId, forgetEpoch: epoch, report, forgotten };
     }));
+    this.#propagateForget(result.forgotten);
+    return result;
+  }
+
+  #propagateForget(candidateIds: readonly string[]): void {
+    if (candidateIds.length === 0) return;
+    try { MemoryLifecycleService.forgetPropagators.get(this.#installationId)?.(candidateIds); } catch { /* best effort; re-migration reconciles */ }
   }
 
   #reportSources(row: CandidateRow, forgetId: string, epoch: number, now: number): void {
@@ -1230,7 +1293,7 @@ export class MemoryLifecycleService {
   /** --cascade-from: reads only the stored report; E's erased text is never consulted. */
   cascadeFrom(forgetId: string, actor: MemoryActor, options: { rebuildJournal?: () => void } = {}): CascadeFromResult {
     const now = this.#now();
-    return this.#withSecureDelete(() => {
+    const outcome = this.#withSecureDelete(() => {
       const report = this.forgetReport(forgetId);
       if (report === null) throw new MemoryLifecycleError("not_found", "forget report not found");
       const result: CascadeFromResult = { forgetId: null, forgotten: [], skippedChanged: [], skippedForgotten: [], skippedForbidden: [] };
@@ -1257,6 +1320,8 @@ export class MemoryLifecycleService {
       this.#audit("forget_cascade_from", "applied", { actor, detail: { forgetId, cascadeId, forgotten: result.forgotten, skippedChanged: result.skippedChanged } });
       return { ...result, forgetId: cascadeId };
     });
+    this.#propagateForget(outcome.forgotten);
+    return outcome;
   }
 
   forgetReport(forgetId: string): ForgetReport | null {
@@ -1280,7 +1345,7 @@ export class MemoryLifecycleService {
   forgetSubject(subjectActorId: string, actor: MemoryActor): { settingsDeleted: number; entriesForgotten: string[] } {
     if (actor.role !== "operator" && actor.actorId !== subjectActorId) throw new MemoryLifecycleError("forbidden", "forget_subject_requires_operator_or_self");
     const now = this.#now();
-    return this.#withSecureDelete(() => {
+    const outcome = this.#withSecureDelete(() => {
       const settings = this.#db.query("DELETE FROM member_settings WHERE actor_id=?").run(subjectActorId);
       const rows = this.#db.query("SELECT * FROM dynamic_candidates WHERE scope='member' AND subject_actor_id=? AND status<>'forgotten'")
         .all(subjectActorId) as CandidateRow[];
@@ -1298,6 +1363,8 @@ export class MemoryLifecycleService {
       this.#audit("forget_subject", "applied", { actor, detail: { settingsDeleted: Number(settings.changes), entries: forgotten.length } });
       return { settingsDeleted: Number(settings.changes), entriesForgotten: forgotten };
     });
+    this.#propagateForget(outcome.entriesForgotten);
+    return outcome;
   }
 
   /** C5 for prompts that exist only in a registry copy (e.g. appended to a streamed answer). */

@@ -56,6 +56,7 @@ import { IntegrationCoordinator } from "./coding/integration-coordinator.ts";
 import { CodingNotificationScheduler } from "./coding/notification-service.ts";
 import { requiresLocalCodingExecutor } from "./coding/local-executor.ts";
 import { DreamScheduler } from "./dream/dream-scheduler.ts";
+import { createInstallationOwnerResolver } from "./dream/installation-owner.ts";
 import { DreamService } from "./dream/dream-service.ts";
 import { RuntimeHost } from "./runtime/runtime-host.ts";
 import type { CodingRuntimePort } from "./runtime/coding-task-runtime.ts";
@@ -803,7 +804,10 @@ export class AppHost {
     let knowledgeScopes: RunKnowledgeScopeCoordinator | null = null;
     const workspaces = new WorkspaceManager(paths.workspacesDir);
     // S5b-2b: the owner x agent personal memory stores (DM conversations of bound owners; Dream); only with the `personal-memory` feature.
-    const personalMemory = featureEnabled("personal-memory") ? new PersonalMemoryManager(personalMemoryDir(paths)) : null;
+    const personalMemory = featureEnabled("personal-memory") ? new PersonalMemoryManager(personalMemoryDir(paths), {
+      // M4: a forget of a migrated-in entry reaches its sealed source row in the DM installation's own store.
+      openInstallation: installationId => { const installation = registry.getInstallation(installationId); return installation === null ? null : workspaces.open(installation); },
+    }) : null;
     // Read once: an account worker takes its parent's value, a root process the platform settings.
     const localExecutionDisabled = resolveLocalExecution(paths, process.env).disabled;
     try {
@@ -1178,7 +1182,15 @@ export class AppHost {
           registry,
           workspaces,
           service: new DreamService({ registry, workspaces, runtime }),
-          ...(personalMemory === null ? {} : { personalMemory }),
+          ...(personalMemory === null ? {} : {
+            personalMemory,
+            // M5: a personal Dream runs only while its DM installation still belongs to the store's account.
+            resolveInstallationOwner: createInstallationOwnerResolver({
+              registry, hostAccountId: PLATFORM_OWNER_ACCOUNT_ID,
+              inspectSender: input => inspectChannelSender(input, registry.accounts(), readSettings(paths), paths.root),
+            }),
+            onPersonalSkipped: info => console.warn(`dream_personal_skipped:${info.reason}:${info.installationId}`),
+          }),
           installations: featureEnabled("group-memory"),
         });
       }
