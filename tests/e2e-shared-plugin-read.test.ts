@@ -189,21 +189,19 @@ describe("a shared plugin read, from the group message to the sharer's page", ()
     expect(run).not.toHaveProperty("pluginResources");
   });
 
-  test("a write above the confirmed level is refused at the sharer and the member gets the connect prompt privately (scene D)", async () => {
+  test("a write above the confirmed level is refused without a personal connect prompt", async () => {
     const w = await world({ level: "read" });
     await w.send("m1", "帮我建一个待办", REGISTERED);
     await w.until(() => w.dispatches.length === 1, "dispatch");
     const row = w.ledger.listIntake({ limit: 5 }).find(item => item.requestId !== null)!;
     const { pre, events } = await w.callTool(1, "w1", WRITE);
-    expect(pre).toMatchObject({ status: "deny", code: "personal_authority_changed" });
+    expect(pre).toMatchObject({ status: "deny", code: "personal_shared_scope_required" });
     expect(events).toEqual([]);
     expect(w.driverCalls).toEqual([]);
     expect(w.f.registry.listPluginAudit({}).map(entry => [entry.actionId, entry.outcome])).toEqual([["dws.todo.self.create", "refused_level_above_confirmed"]]);
-    // R4's hook recognises the deny: the coordinator sends the member a private card with a one-time connect link and parks the request
-    await w.until(() => w.ledger.listDeliveries({ intakeId: row.intakeId }).some(delivery => delivery.kind === "account_needed"), "connect prompt");
-    const card = w.ledger.listDeliveries({ intakeId: row.intakeId }).find(delivery => delivery.kind === "account_needed")!;
-    expect(card).toMatchObject({ targetKind: "direct", audience: "initiator" });
-    expect(w.ledger.getIntake(row.intakeId)).toMatchObject({ parkReason: "unconnected:dws" });
+    await w.coordinator.tick();
+    expect(w.ledger.listDeliveries({intakeId:row.intakeId}).some(d => d.kind === "account_needed")).toBe(false);
+    expect(w.service.connectionNeeded(MEMBER, row.requestId!)).toBeNull();
   });
 
   test("a withdrawn share stops the very next call", async () => {
@@ -214,9 +212,21 @@ describe("a shared plugin read, from the group message to the sharer's page", ()
     const current = w.f.registry.getInstallation(w.installation.installationId)!;
     w.f.registry.setInstallationShareSource(current.installationId, null, current.revision, { actor: { kind: "account", id: SOURCE } });
     const second = await w.callTool(1, "c2", READ);
-    // refused at the sharer: the ordinary path takes over (the member never installed dws, so it is denied and the connect hook is armed)
-    expect(second.pre).toMatchObject({ status: "deny", code: "personal_authority_changed" });
+    // Revoked shared authority refuses; it never falls back to the member.
+    expect(second.pre).toMatchObject({ status: "deny", code: "personal_shared_scope_required" });
     expect(w.driverCalls).toHaveLength(1);
     expect(w.f.registry.listPluginAudit({}).at(-1)).toMatchObject({ outcome: "refused_share_withdrawn" });
   });
 });
+
+ test("shared group execution uses a fresh public context instead of the prior personal session", async () => {
+  const w = await world();
+  await w.send("partition", "查发布说明", REGISTERED);
+  await w.until(() => w.dispatches.length === 1, "dispatch");
+  const row = w.ledger.listIntake({limit:5}).find(item => item.requestId !== null)!;
+  const old = w.ledger.openSession({userId:MEMBER,agentOwnerId:row.agentOwnerId,agentId:row.agentId,connectionScope:row.connectionScope,conversationId:row.conversationId});
+  w.ledger.markSessionTainted(old.scopeKey, old.epoch);
+  expect(row.scopeKey).not.toBe(old.scopeKey);
+  expect(w.ledger.getSession(row.scopeKey!)?.taintedAt).toBeNull();
+  expect(w.dispatches[0]!.session?.key).not.toBe(old.sessionKey);
+ });

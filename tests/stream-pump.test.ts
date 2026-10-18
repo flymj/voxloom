@@ -328,3 +328,17 @@ test("group terminal and fallback omit an earlier answered question", async () =
   for (const c of terminal) expect(c.content).not.toContain("OLDANSWEREDQUESTION");
   pump.stop();
 });
+
+test("failed group card names the Console task and does not promise a nonexistent private result", async () => {
+  const led=fakeStreamLedger();led.facts={...led.facts,conversationKind:"group",tainted:true};
+  const record=led.streamRecord.bind(led);led.streamRecord=id=>{const r=record(id);return r&&{...r,conversationKind:"group"};};
+  const page=led.log.readPage.bind(led.log);led.log.readPage=(id,after,limit)=>{const p=page(id,after,limit);return {...p,events:p.events.map(e=>e.event.kind==="terminal"?{...e,event:{kind:"terminal" as const,code:"failed" as const,reasonCode:"runtime_failed"}}:e)};};
+  led.log.finalBody=()=>null;
+  const port=fakeStreamPort({isolatesStaleUpdates:true});
+  const pump=new StreamDeliveryPump({ledger:led,log:led.log,send:port,visibility:()=>led.facts,now:led.now,taskId:()=>"e5244c85-f6e1-4e5e-8b59-c37ba12e73e6"});
+  led.publish({version:1,body:"interim"});led.publishTerminal(2);pump.start();
+  for(let i=0;i<4;i++){led.advance(1000);await Promise.resolve();}
+  expect(port.calls.at(-1)?.content).toContain("e5244c85");
+  expect(port.calls.at(-1)?.content).not.toContain("结果仅向发起人提供");
+  pump.stop();
+});

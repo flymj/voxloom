@@ -147,6 +147,10 @@ export function createAppStreamDeliveryPump(options: Omit<StreamDeliveryPumpPort
   const traces = new PersonalTraceStore(options.dataRoot, { readonly: true });
   return new StreamDeliveryPump({
     ...options,
+    taskId: streamId => {
+      const record = options.ledger.streamRecord(streamId);
+      return record === null ? null : options.ledger.getIntake(record.intakeId)?.requestId ?? null;
+    },
     taskUrl: (streamId) => {
       const record = options.ledger.streamRecord(streamId);
       const intake = record === null ? null : options.ledger.getIntake(record.intakeId);

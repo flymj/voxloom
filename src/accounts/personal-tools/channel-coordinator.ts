@@ -114,7 +114,7 @@ export interface ChannelTaskCoordinatorPorts {
   policyFor(ctx: { userId: string; intake: IntakeView }): PersonalTaskPolicy;
   tasks: Pick<PersonalToolsService, "admitChannelTask" | "channelTaskOutcome" | "recordChannelStep" | "replyChannelTask" | "cancelTask">
     /** Workbench only: pending approvals (task), the owner's decision (decideApproval) and the latest host step (trace). Without them a workbench task shows no card or step. */
-    & Partial<Pick<PersonalToolsService, "task" | "decideApproval" | "trace" | "decideMcpConfirmation" | "decideSelfConfirmation">>;
+    & Partial<Pick<PersonalToolsService, "task" | "decideApproval" | "trace" | "decideMcpConfirmation" | "decideSelfConfirmation" | "channelSessionPartition">>;
   streaming?: ChannelStreamingPorts;
   /** Where deliveries without a task are traced (installation layout). Defaults to a trace store under the ledger's data root. */
   installationTrace?: Pick<PersonalTraceStore, "appendTo">;
@@ -394,7 +394,7 @@ export class ChannelTaskCoordinator {
       return true;
     }
     if (fresh) {
-      try { this.#p.ledger.resetSession(this.#p.ledger.openSession(this.#sessionScope(authority, intake)).scopeKey); } catch { this.#reject(intake, "service_unavailable"); return true; }
+      try { this.#p.ledger.resetSession(this.#sessionFor(authority, intake).scopeKey); } catch { this.#reject(intake, "service_unavailable"); return true; }
       this.#notice(intake, "session_reset");
       settle("command", "session_reset");
       return true;
@@ -678,7 +678,7 @@ export class ChannelTaskCoordinator {
     let requestId: string;
     let session: SessionView;
     try {
-      session = this.#p.ledger.openSession(this.#sessionScope(authority, intake));
+      session = this.#sessionFor(authority, intake);
       this.#p.ledger.noteIntakeScope(intake.intakeId, session.scopeKey);
       const view = await this.#p.tasks.admitChannelTask(userId, {
         source: { provider: intake.provider, connectionScope: intake.connectionScope, conversationId: intake.conversationId, messageId: intake.messageId },
@@ -706,8 +706,16 @@ export class ChannelTaskCoordinator {
     this.#addWatch(intake, authority, requestId, session, { text, ...(images?.length ? { images } : {}) });
   }
 
+  #sessionFor(authority: RunAuthority, intake: IntakeView): SessionView {
+    const admitted = intake.outcome === "task" && intake.scopeKey !== null ? this.#p.ledger.getSession(intake.scopeKey) : null;
+    return admitted ?? this.#p.ledger.openSession(this.#sessionScope(authority, intake));
+  }
+
   #sessionScope(authority: RunAuthority, intake: IntakeView): SessionScope {
-    return { userId: principalAccountId(authority), agentOwnerId: intake.agentOwnerId, agentId: intake.agentId, connectionScope: intake.connectionScope, conversationId: intake.conversationId };
+    const partition = intake.provider === "dingtalk" && intake.conversationKind === "group"
+      ? this.#p.tasks.channelSessionPartition?.(principalAccountId(authority), { installationId: intake.installationId, hostAccountId: intake.hostAccountId }) ?? null : null;
+    return { userId: principalAccountId(authority), agentOwnerId: intake.agentOwnerId, agentId: intake.agentId,
+      connectionScope: partition === null ? intake.connectionScope : `${intake.connectionScope}:group-shared-v1:${partition}`, conversationId: intake.conversationId };
   }
 
   #addWatch(intake: IntakeView, authority: RunAuthority, requestId: string, session: SessionView, request: { text: string; images?: readonly RuntimeImageAttachment[] } | null = null): void {
@@ -819,7 +827,7 @@ export class ChannelTaskCoordinator {
       if (stream !== null && stream.terminalVersion !== null && intake.provider !== "workbench") continue;
       // After a restart the session may already be in a later epoch; the task is then simply watched under that one.
       try { const authority = authorityOfIntake(intake, intake.userId);
-        this.#addWatch(intake, authority, intake.requestId, this.#p.ledger.openSession(this.#sessionScope(authority, intake))); } catch { this.#overflow = true; }
+        this.#addWatch(intake, authority, intake.requestId, this.#sessionFor(authority, intake)); } catch { this.#overflow = true; }
     }
   }
 
@@ -1308,7 +1316,7 @@ export class ChannelTaskCoordinator {
     const intake = this.#ownIntake(userId, requestId);
     if (intake === null) throw new Error("personal_knowledge_visibility_unavailable");
     const watch = this.#watch.get(intake.intakeId);
-    const session = this.#p.ledger.openSession(this.#sessionScope(authorityOfIntake(intake, userId), intake));
+    const session = this.#sessionFor(authorityOfIntake(intake, userId), intake);
     if (watch && watch.epoch !== session.epoch) throw new Error("personal_knowledge_visibility_unavailable");
     this.#p.ledger.markRequestKnowledgeAccess(userId, requestId, session.scopeKey, session.epoch);
   }
@@ -1407,7 +1415,7 @@ export class ChannelTaskCoordinator {
       return safe.includes(result.bodyDigest);
     }
     try {
-      return this.#p.ledger.openSession(this.#sessionScope(authorityOfIntake(intake, intake.userId!), intake)).taintedAt !== null;
+      return this.#sessionFor(authorityOfIntake(intake, intake.userId!), intake).taintedAt !== null;
     } catch { return false; }
   }
 

@@ -33,6 +33,8 @@ export interface DelegatedCallInput {
   action: PersonalAction;
   /** The member confirmed this write privately; the source-side approval is granted for exactly this call. */
   confirmedWrite: boolean;
+  /** Revalidate the caller and live group share across asynchronous source authorization. */
+  revalidate?: () => string | null;
 }
 
 interface Scope {
@@ -69,6 +71,8 @@ export class DelegatedActionBroker {
     const { action, ctx, layer } = input;
     let scope: Scope;
     try { scope = await this.#scope(input); } catch { yield failed("personal_delegated_unavailable"); return; }
+    const refusal = input.revalidate?.();
+    if (refusal) { yield failed(refusal); return; }
     let provider: string;
     try { provider = catalogAction(action.actionId).provider; } catch { yield failed("personal_action_invalid"); return; }
     if (!layer.plugins.has(provider)) { yield failed("personal_delegated_unavailable"); return; }
@@ -97,9 +101,13 @@ export class DelegatedActionBroker {
       }
     } catch { yield failed("personal_delegated_unavailable"); return; }
     const pre = await this.#port.authorize(binding, sourceCtx, action, "pre");
+    const afterPre = input.revalidate?.();
+    if (afterPre) { yield failed(afterPre); return; }
     if (pre.status !== "allow") { yield failed(pre.status === "deny" ? String((pre as { code?: unknown }).code) : "personal_delegated_unavailable"); return; }
     for (const phase of ["post", "post"] as const) {
       const check = await this.#port.authorize(binding, sourceCtx, action, phase);
+      const refusal = input.revalidate?.();
+      if (refusal) { yield failed(refusal); return; }
       if (check.status !== "allow") { yield failed(check.status === "deny" ? String((check as { code?: unknown }).code) : "personal_delegated_unavailable"); return; }
     }
     for await (const event of this.#port.execute(binding, sourceCtx, action)) yield event;

@@ -18,6 +18,7 @@ import { resolvePaths } from "../src/config/paths.ts";
 import { writeProvisionsRoot } from "../src/config/provisions.ts";
 import { PluginRegistry } from "../src/plugins/registry.ts";
 import { Registry } from "../src/storage/registry.ts";
+import { createPersonalSharedPlugins } from "../src/accounts/personal-tools/shared-plugin-layer.ts";
 import { removeBuiltinFixture } from "./helpers/plugin-builtins.ts";
 import { writePluginPackage } from "./helpers/plugin-package.ts";
 import { MEMBER, OTHER, READ_ACTION, SOURCE, WRITE_ACTION, sharedPluginWorld, type SharedPluginWorld } from "./helpers/shared-plugin-world.ts";
@@ -71,6 +72,7 @@ async function world(options: { agentOwner?: string; basicWeb?: boolean } = {}) 
   const service = new PersonalToolsService({
     platformRoot: root, isUserEnabled: () => true,
     ownerDisplayName: id => id === X ? "Xavier" : null,
+    sharedPlugins: createPersonalSharedPlugins({installation: (_host,id) => registry.getInstallation(id),accountEnabled:()=>true,record:()=>{}}),
     resolveAgent: () => ({ revision: 1, catalogRevision: 1, actionIds: ["dws.doc.search"] }),
     machines: () => { calls.machines += 1; return { invoke: async () => ({}) } as never; },
     agentCalls: { callableAgents: () => [] },
@@ -89,11 +91,12 @@ async function world(options: { agentOwner?: string; basicWeb?: boolean } = {}) 
 }
 type World = Awaited<ReturnType<typeof world>>;
 const ALL_ACTIONS = ["a1.ci.run.get", "a1.workitem.get", "acode.project.get", "dws.doc.fetch", "dws.doc.search", "dws.todo.self.create"] as never;
-const admit = (w: World, extra: { messageId?: string; installation?: { installationId: string; hostAccountId: string } } = {}) => w.service.admitChannelTask(X, {
+const admit = (w: World, extra: { messageId?: string; installation?: { installationId: string; hostAccountId: string }; requester?: {kind:"channel_member";accountId:string;sender:{clientId:string;corpId:string;subjectKind:"staff";subjectId:string;displayName:string}} } = {}) => w.service.admitChannelTask(X, {
   source: { provider: "dingtalk", connectionScope: "dingtalk:app:corp", conversationId: "g1", messageId: extra.messageId ?? randomUUID() },
   agent: { ownerAccountId: w.owner, agentId: w.agent.agentId, revision: w.agent.revision },
   input: "do the thing", policy: { revision: 1, catalogRevision: 1, actionIds: ALL_ACTIONS }, idempotencyKey: randomUUID(),
   ...(extra.installation === undefined ? {} : { installation: extra.installation }),
+  ...(extra.requester === undefined ? {} : { requester: extra.requester }),
 });
 const waitDispatch = async (w: World, count: number) => { await until(() => w.dispatches.length >= count); return w.dispatches[count - 1]!; };
 
@@ -222,70 +225,69 @@ describe("(a) a member without their own connection reads through the sharer", (
     const ready = (actionId: string) => w.callbacks.readiness({ runRef: "ref-1" }, actionId);
     expect(await ready("dws.doc.search")).toMatchObject({ state: "connected", capabilityReady: true });
     expect(await ready("dws.todo.self.create")).toMatchObject({ capabilityReady: false });
-    expect((run.run.input as { instructions: string[] }).instructions.join("\n")).toContain("本群共享了插件 dws（只读）");
+    expect((run.run.input as { instructions: string[] }).instructions.join("\n")).toContain("已授权插件：dws（只读）");
   });
 
   test("an action of a plugin the group does not share is not delegated", async () => {
     const w = await sharedPluginWorld(cleanups, { plugins: ["a1"] });
     const requestId = await open(w);
     const { pre } = await w.act(await w.bind(), "c1", READ_ACTION);
-    expect(pre).toMatchObject({ status: "deny", code: "personal_authority_changed" });
+    expect(pre).toMatchObject({ status: "deny", code: "personal_shared_scope_required" });
     expect(w.driverCalls).toEqual([]);
-    expect(w.audit()).toEqual([]);
-    expect(await routeStep(w, requestId)).toEqual([]);
+    expect(w.audit()).toMatchObject([{outcome:"refused_plugin_not_shared"}]);
+    expect((await routeStep(w, requestId))[0]!.detail).toMatchObject({identity:"shared",outcome:"refused_level"});
   });
 });
 
-describe("(a) a member with their own connection keeps their own identity", () => {
-  test("the member's connection executes the call; nothing is delegated or audited", async () => {
+describe("a group share takes priority over personal connections", () => {
+  test("a connected member uses the shared identity and the call is audited", async () => {
     const w = await sharedPluginWorld(cleanups, { memberConnected: true });
     const requestId = await open(w);
     const { events } = await w.act(await w.bind(), "c1", READ_ACTION);
     expect(w.terminal(events)?.kind).toBe("completed");
-    expect(w.driverCalls).toMatchObject([{ userId: MEMBER, requestId }]);
-    expect(w.audit()).toEqual([]);
-    expect((await routeStep(w, requestId))[0]!.detail).toMatchObject({ identity: "self", reason: "self_connected" });
+    expect(w.driverCalls).toMatchObject([{ userId: SOURCE }]);
+    expect(w.audit()).toMatchObject([{ principalAccountId: SOURCE, runRef: requestId }]);
+    expect((await routeStep(w, requestId))[0]!.detail).toMatchObject({ identity: "shared", reason: "shared_plugin_read" });
   });
-
-  test("a write needs no share at all: the member's own approval path runs and the sharer is never involved", async () => {
+  test("a connected member's write still needs shared confirmation", async () => {
     const w = await sharedPluginWorld(cleanups, { memberConnected: true, level: "write" });
     const requestId = await open(w);
-    const run = await w.bind();
-    const controller = new AbortController();
-    const pending = w.act(run, "w1", WRITE_ACTION, controller.signal);
-    await until(async () => (await w.service.task(MEMBER, requestId)).approvals.length > 0);
-    // caller_exact: the member's own owner-approval hold; the sharer's connection was never used and nothing was audited.
+    const pending = w.act(await w.bind(), "w1", WRITE_ACTION);
+    await until(async () => (await w.service.channelTaskOutcome(MEMBER, requestId)).mcpConfirmation != null);
+    const held = (await w.service.channelTaskOutcome(MEMBER, requestId)).mcpConfirmation!;
     expect(w.driverCalls).toEqual([]);
-    expect(w.audit()).toEqual([]);
-    expect((await routeStep(w, requestId))[0]!.detail).toMatchObject({ identity: "self", reason: "self_connected" });
-    controller.abort();
-    await pending;
+    expect((await w.service.task(MEMBER, requestId)).approvals).toEqual([]);
+    expect(w.audit()).toMatchObject([{ outcome: "requested", principalAccountId: SOURCE }]);
+    await w.service.decideMcpConfirmation(MEMBER, requestId, held.code, "reject");
+    expect((await pending).pre.status).toBe("deny");
+  });
+  test("without a configured share the personal route remains available", async () => {
+    const w = await sharedPluginWorld(cleanups, { unshared: true, memberConnected: true });
+    const requestId = await open(w);
+    expect(w.terminal((await w.act(await w.bind(), "own", READ_ACTION)).events)?.kind).toBe("completed");
+    expect(w.driverCalls).toMatchObject([{ userId: MEMBER, requestId }]);
+    expect((await w.service.channelTaskOutcome(MEMBER, requestId)).usedPersonalData).toBe(true);
   });
 });
 
-describe("(b)/(c) a write above the confirmed level never reaches the sharer; the member is asked to connect", () => {
-  test("not installed by the member: denied at once and the connect hook names the plugin", async () => {
+describe("(b)/(c) a write above the confirmed level never reaches the sharer; the personal route is never used", () => {
+  test("not installed by the member: denied at once without prompting a personal connection", async () => {
     const w = await sharedPluginWorld(cleanups, { level: "read" });
     const requestId = await open(w);
     const { pre, events } = await w.act(await w.bind(), "w1", WRITE_ACTION);
-    expect(pre).toMatchObject({ status: "deny", code: "personal_authority_changed" });
+    expect(pre).toMatchObject({ status: "deny", code: "personal_shared_scope_required" });
     expect(events).toEqual([]);
     expect(w.driverCalls).toEqual([]);
-    expect(w.service.connectionNeeded(MEMBER, requestId)).toBe("dws");
+    expect(w.service.connectionNeeded(MEMBER, requestId)).toBeNull();
     expect(w.audit()).toMatchObject([{ actionId: "dws.todo.self.create", level: "write", outcome: "refused_level_above_confirmed", principalAccountId: SOURCE, requesterSubjectId: "staff-ada-1001" }]);
     expect((await routeStep(w, requestId))[0]!.detail).toMatchObject({ identity: "shared", reason: "refused_shared_plugin", level: "write" });
   });
 
-  test("installed but not connected: the call waits for the member's own account (scene D) and nothing runs on the sharer", async () => {
+  test("installed but disconnected members also receive a scope refusal", async () => {
     const w = await sharedPluginWorld(cleanups, { level: "read", memberInstalled: true });
     const requestId = await open(w);
-    const run = await w.bind();
-    const controller = new AbortController();
-    const pending = w.act(run, "w1", WRITE_ACTION, controller.signal);
-    await until(() => w.service.connectionNeeded(MEMBER, requestId) === "dws");
-    expect(w.driverCalls).toEqual([]);
-    controller.abort();
-    expect((await pending).pre).toMatchObject({ status: "deny" });
+    expect((await w.act(await w.bind(), "w1", WRITE_ACTION)).pre).toMatchObject({status:"deny",code:"personal_shared_scope_required"});
+    expect(w.service.connectionNeeded(MEMBER, requestId)).toBeNull();
     expect(w.driverCalls).toEqual([]);
   });
 
@@ -354,7 +356,7 @@ describe("a write the sharer confirmed still needs the member's own 「确认 CO
     HIGH_LEVEL_ACTIONS.add("dws.todo.self.create");
     const lower = await sharedPluginWorld(cleanups, { level: "write" });
     await open(lower);
-    expect((await lower.act(await lower.bind(), "h1", WRITE_ACTION)).pre).toMatchObject({ status: "deny", code: "personal_authority_changed" });
+    expect((await lower.act(await lower.bind(), "h1", WRITE_ACTION)).pre).toMatchObject({ status: "deny", code: "personal_shared_scope_required" });
     expect(lower.audit()[0]).toMatchObject({ level: "high", outcome: "refused_level_above_confirmed" });
     const w = await sharedPluginWorld(cleanups, { level: "high" });
     const requestId = await open(w);
@@ -373,27 +375,24 @@ describe("a write the sharer confirmed still needs the member's own 「确认 CO
 });
 
 describe("the share is re-read on every call", () => {
-  test("a source that was disabled after the run began is refused and the member is asked to connect", async () => {
-    const w = await sharedPluginWorld(cleanups, { memberInstalled: true });
+  test("a disabled source refuses without requesting personal login", async () => {
+    const w = await sharedPluginWorld(cleanups, { memberConnected: true });
     const requestId = await open(w);
     const run = await w.bind();
     w.enabled.delete(SOURCE);
-    const controller = new AbortController();
-    const pending = w.act(run, "c1", READ_ACTION, controller.signal);
-    await until(() => w.service.connectionNeeded(MEMBER, requestId) === "dws");
-    controller.abort();
-    await pending;
+    expect((await w.act(run, "c1", READ_ACTION)).pre).toMatchObject({status:"deny",code:"personal_shared_scope_required"});
+    expect(w.service.connectionNeeded(MEMBER, requestId)).toBeNull();
     expect(w.driverCalls).toEqual([]);
-    expect(w.audit()).toMatchObject([{ outcome: "refused_source_disabled", principalAccountId: SOURCE }]);
+    expect(w.audit()).toMatchObject([{outcome:"refused_source_disabled",principalAccountId:SOURCE}]);
   });
 
-  test("a source that is disabled before the run starts mounts no layer at all", async () => {
+  test("a source disabled before dispatch still fences the personal route", async () => {
     const w = await sharedPluginWorld(cleanups);
     w.enabled.delete(SOURCE);
     const requestId = await open(w);
     const { pre } = await w.act(await w.bind(), "c1", READ_ACTION);
     expect(pre).toMatchObject({ status: "deny" });
-    expect((await w.steps(requestId)).some(step => step.kind === "plugins.shared")).toBe(false);
+    expect((await w.steps(requestId)).some(step => step.kind === "plugins.shared")).toBe(true);
     expect(w.driverCalls).toEqual([]);
   });
 
@@ -507,4 +506,80 @@ describe("a member's task is never run as the source account", () => {
     await expect(w.service.task(OTHER, requestId)).rejects.toMatchObject({ code: "NOT_FOUND" });
     expect(await w.service.tasks(SOURCE, 20)).toEqual([]);
   });
+});
+
+describe("group shared identity is authoritative", () => {
+  for (const sender of [MEMBER, SOURCE]) test(`configured share takes priority for ${sender === SOURCE ? "the sharer" : "a connected member"}`, async () => {
+    const w = await sharedPluginWorld(cleanups, { memberConnected: true });
+    const requestId = await w.admit(sender);
+    const result = await w.act(await w.bind(), "shared-first", READ_ACTION);
+    expect(w.terminal(result.events)?.kind).toBe("completed");
+    expect(w.driverCalls).toMatchObject([{ userId: SOURCE }]);
+    expect((await w.service.channelTaskOutcome(sender, requestId)).usedPersonalData).toBe(false);
+    expect((await w.steps(requestId, sender)).find(s => s.kind === "tool.route")?.detail).toMatchObject({ identity: "shared" });
+  });
+  test("above-level calls refuse even when the member is connected", async () => {
+    const w = await sharedPluginWorld(cleanups, { memberConnected: true });
+    const requestId = await w.admit();
+    const { pre, events } = await w.act(await w.bind(), "over-share", WRITE_ACTION);
+    expect(pre).toMatchObject({ status: "deny", code: "personal_shared_scope_required" });
+    expect(events).toEqual([]);
+    expect(w.driverCalls).toEqual([]);
+    expect(w.service.connectionNeeded(MEMBER, requestId)).toBeNull();
+  });
+  test("unshared plugins refuse instead of executing the member's account", async () => {
+    const w = await sharedPluginWorld(cleanups, { memberConnected: true });
+    await w.admit();
+    const { pre } = await w.act(await w.bind(), "unshared-plugin", { actionId: "a1.ci.run.get", arguments: { repository: "team/repo", runId: "2" } });
+    expect(pre).toMatchObject({ status: "deny", code: "personal_shared_scope_required" });
+    expect(w.driverCalls).toEqual([]);
+  });
+});
+
+test("shared group identity never mounts the sharer's personal knowledge, MCP or command packages", async () => {
+  const w = await world();
+  w.registry.createConnection({connectionId:"c1",displayName:"Chat",clientId:"app",robotCode:"robot",secretRef:"unused",secretGeneration:1});
+  w.registry.discover({provider:"dingtalk",connectionId:"c1",conversationId:"g1",conversationKind:"group",displayName:"G",seenAt:1});
+  const binding=w.registry.bindGroup("c1","g1",w.agent.agentId,null);
+  w.registry.setInstallationShareSource(binding.installationId,{accountId:X,plugins:[{pluginId:"example",confirmedLevel:"read",requestedLevel:"read"}],mcp:[],confirmations:[]},binding.revision,{actor:{kind:"account",id:X}});
+  await admit(w,{installation:{installationId:binding.installationId,hostAccountId:PLATFORM_OWNER_ACCOUNT_ID},requester:{kind:"channel_member",accountId:X,sender:{clientId:"app",corpId:"corp",subjectKind:"staff",subjectId:"owner",displayName:"Owner"}}});
+  const run=await waitDispatch(w,1);
+  expect(w.calls.knowledge).toBe(0);
+  expect(w.calls.mcpIds).toEqual([]);
+  expect(run.plugins).toBeUndefined();
+  expect(run.nativeCliGuidance).toBeUndefined();
+  expect(run.input.knowloomKbs).toEqual([]);
+  expect(run.agents).toBeUndefined();
+  for (const operation of ["schedule_list", "update_config", "mcp_list"])
+    await expect(run.self!.invoke(operation as never, {}, {signal:new AbortController().signal,deadlineAt:null} as never)).rejects.toMatchObject({code:"self_unavailable"});
+  expect((run.input.hostCapabilityBinding as {grants?:Array<{provider_id:string}>} | undefined)?.grants?.some(grant => grant.provider_id === "voxloom.agent-call")).not.toBe(true);
+});
+test("the legacy native CLI bridge explicitly refuses a shared run instead of using the sender", async () => {
+  const w=await sharedPluginWorld(cleanups,{memberConnected:true});
+  await w.admit();await w.bind();
+  const result=await w.callbacks.nativeCli!({runRef:"ref-1"},"dws",["doc","get","x"],{signal:new AbortController().signal});
+  expect(result).toMatchObject({status:"failed",reason:"personal_shared_scope_required"});
+  expect(result.stderr).toContain("本群仅使用配置的共享身份");
+  expect(w.driverCalls).toEqual([]);
+});
+
+for (const changed of ["arguments", "requester_disabled", "no_authorization"] as const) test(`shared calls refuse ${changed} without a personal fallback`, async () => {
+  const w=await sharedPluginWorld(cleanups,{memberConnected:true});await w.admit();const run=await w.bind();
+  const ctx={...run.ids,callId:"fixed-call",deadlineAt:null,signal:new AbortController().signal};
+  if(changed!=="no_authorization")expect((await w.callbacks.parentPort.authorize(run.binding,ctx,READ_ACTION as never,"pre")).status).toBe("allow");
+  if(changed==="requester_disabled")w.enabled.delete(MEMBER);
+  const action=changed==="arguments"?{...READ_ACTION,arguments:{query:"different target"}}:READ_ACTION;
+  const events:unknown[]=[];
+  for await(const event of w.callbacks.parentPort.execute(run.binding,{...ctx,attemptId:"a",leaseGeneration:1,cancellationRevision:0} as never,action as never))events.push(event);
+  expect(events.at(-1)).toMatchObject({kind:"failed",payload:{error_code:changed==="arguments"?"personal_operation_conflict":changed==="requester_disabled"?"personal_request_revoked":"personal_shared_scope_required"}});
+  expect(w.driverCalls).toEqual([]);
+});
+
+for (const mode of ["wrong_run", "aborted", "deadline"] as const) test(`shared authority refuses ${mode} before source execution`, async () => {
+  const w = await sharedPluginWorld(cleanups, {memberConnected:true});
+  await w.admit(); const run = await w.bind();
+  const controller = new AbortController(); if (mode === "aborted") controller.abort();
+  const ctx = {...run.ids, ...(mode === "wrong_run" ? {runtimeRunId:"other-run"} : {}), callId:mode, deadlineAt:mode === "deadline" ? Date.now()-1 : null, signal:controller.signal};
+  expect(await w.callbacks.parentPort.authorize(run.binding,ctx,READ_ACTION as never,"pre")).toMatchObject({status:"deny",code:mode === "wrong_run" ? "personal_binding_invalid" : mode === "aborted" ? "personal_authorization_aborted" : "personal_deadline_exceeded"});
+  expect(w.driverCalls).toEqual([]);
 });

@@ -74,6 +74,7 @@ export interface StreamDeliveryPumpPorts {
   updateTimeoutMs?: number;
   consoleUrl?: string;
   taskUrl?: (streamId: string) => string;
+  taskId?: (streamId: string) => string | null;
   trace?: (step: StreamTraceStep) => void;
   /**
    * True for a stream that is only a live preview of the answer text (a workbench conversation). Such a stream sends the current
@@ -124,6 +125,7 @@ export class StreamDeliveryPump {
   readonly #updateTimeoutMs: number;
   readonly #consoleUrl: string;
   readonly #taskUrl: ((streamId: string) => string) | undefined;
+  readonly #taskId: StreamDeliveryPumpPorts["taskId"];
   readonly #tracePort: ((step: StreamTraceStep) => void) | undefined;
   readonly #preview: ((record: StreamRecordView) => boolean) | undefined;
   readonly #previewThrottleMs: number;
@@ -156,6 +158,7 @@ export class StreamDeliveryPump {
     this.#updateTimeoutMs = ports.updateTimeoutMs ?? DEFAULT_UPDATE_TIMEOUT_MS;
     this.#consoleUrl = ports.consoleUrl ?? "/";
     this.#taskUrl = ports.taskUrl;
+    this.#taskId = ports.taskId;
     this.#tracePort = ports.trace;
     this.#preview = ports.preview;
     this.#replyStarted = ports.replyStarted;
@@ -409,8 +412,9 @@ export class StreamDeliveryPump {
         level: "warn",
       });
     }
-    const body = [bodyAllowed ? this.#cardFinalBody(record) : record.conversationKind === "group" ? "结果仅向发起人提供，请查看私聊或控制台。" : null, questionAllowed && question?.kind === "question" ? question.text : null].filter(Boolean).join("\n");
-    const clean = DEFAULT_PUBLIC_PATH_POLICY.sanitize(`${this.#terminalText(record)}\n${body === null || body.trim() === "" ? PROGRESS_UNAVAILABLE_TEXT : body}`);
+    const finalBody = this.#cardFinalBody(record);
+    const body = [bodyAllowed ? finalBody : record.conversationKind === "group" && finalBody?.trim() ? "结果仅向发起人提供，请查看私聊或控制台。" : null, questionAllowed && question?.kind === "question" ? question.text : null].filter(Boolean).join("\n");
+    const clean = DEFAULT_PUBLIC_PATH_POLICY.sanitize(`${this.#terminalText(record)}\n${body === null || body.trim() === "" ? record.conversationKind === "group" && record.terminalVersion !== null ? "请在 Console 查看执行轨迹。" : PROGRESS_UNAVAILABLE_TEXT : body}`);
     const text = clean.length <= CARD_BODY_LIMIT ? clean : `${this.#terminalText(record)}\n${clean.slice(-CARD_BODY_LIMIT)}\n全文：${this.#taskUrl?.(streamId) ?? `${this.#consoleUrl}#tasks/${encodeURIComponent(record.intakeId)}`}`;
     try {
       return await this.#send.sendFinalized({
@@ -507,7 +511,7 @@ export class StreamDeliveryPump {
     const event = this.#cardPage(record).events.findLast(e => e.event.kind === "terminal")?.event;
     const code = this.#terminalCode(record);
     if (record.conversationKind !== "group" && this.#cardPage(record).events.some(e => e.event.kind === "question")) return STATUS_TEXT.waiting_input;
-    if (event?.kind === "terminal" && event.reasonCode && code !== "completed") return failureText(event.reasonCode, record.intakeId.slice(0, 8));
+    if (event?.kind === "terminal" && event.reasonCode && code !== "completed") return failureText(event.reasonCode, (this.#taskId?.(record.streamId) ?? record.intakeId).slice(0, 8));
     return code === null ? "任务已结束" : code === "completed" ? "本轮运行已结束" : code === "cancelled" ? "任务已取消" : code === "not_started" ? "任务未开始"
       : code === "stream_lost" ? "进度记录已中断" : code === "partial" ? "任务未完成" : "任务失败";
   }
@@ -588,7 +592,7 @@ export class StreamDeliveryPump {
       candidate: allowsCandidate ? candidate : null,
       degraded,
       stageText: claim.terminal || stage === null || (status !== null && status !== "running" && status !== "received") ? "" : STAGE_TEXT[stage],
-      statusText: claim.terminal ? `${this.#terminalText(record)}${record.conversationKind === "group" && !allowsCommitted ? "\n结果仅向发起人提供，请查看私聊或控制台。" : ""}` : status === null ? "" : `${STATUS_TEXT[status]}${record.conversationKind === "group" && (status === "waiting_approval" || (status === "waiting_input" && !allowsQuestion)) ? "\n请发起人查看私聊或控制台处理。" : ""}`,
+      statusText: claim.terminal ? `${this.#terminalText(record)}${record.conversationKind === "group" && !allowsCommitted && committed.length > 0 ? "\n结果仅向发起人提供，请查看私聊或控制台。" : ""}` : status === null ? "" : `${STATUS_TEXT[status]}${record.conversationKind === "group" && (status === "waiting_approval" || (status === "waiting_input" && !allowsQuestion)) ? "\n请发起人查看私聊或控制台处理。" : ""}`,
       question: allowsQuestion ? question : null,
     });
     const clean = DEFAULT_PUBLIC_PATH_POLICY.sanitize(payload);

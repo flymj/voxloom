@@ -55,10 +55,9 @@ export function createPersonalSharedPlugins(deps: {
       try {
         const installation = deps.installation(ref.hostAccountId, ref.installationId);
         const source = installation?.shareSource ?? null;
-        if (installation === null || source === null || source.accountId === null || source.plugins.length === 0) return null;
-        if (!installation.enabled || installation.state !== "active") return null;
-        // A member who is the sharer runs with their own connections: nothing to delegate.
-        if (source.accountId === senderAccountId || !deps.accountEnabled(source.accountId)) return null;
+        if (installation === null) throw new Error("personal_shared_scope_unavailable");
+        if (source === null || source.accountId === null) return null;
+        // A configured group identity stays authoritative even for its owner, an empty grant or a disabled source.
         const sourceAccountId = source.accountId;
         const epoch = installation.bindingEpoch;
         const fingerprint = sharedPluginFingerprint(installation);
@@ -93,7 +92,7 @@ export function createPersonalSharedPlugins(deps: {
           },
         };
       } catch {
-        return null;
+        throw new Error("personal_shared_scope_unavailable");
       }
     },
   };
