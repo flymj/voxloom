@@ -304,14 +304,14 @@ export function createSettingsPage(ctx: FeatureContext): FeaturePage {
       }
     } finally { acting = false; if (currentPlan(plan) && !plan.used) plan.controls.disabled = false; }
   }
-  async function importProvider(id: string, epoch: number) {
+  async function importProvider(id: string, epoch: number, refresh = false) {
     let displayedEpoch = reportEpoch, received = false;
     try {
       // Explicit regeneration rereads uncertain state, never replays a decision.
       if (locked) await load(false);
       guard(epoch); if (!currentReport(displayedEpoch)) return;
       if (!privateProvider(id)) { unconfirmedImport(id, "供应商已变化或由平台共享，不能执行导入。请重新读取。"); return; }
-      const response = await write("/models/providers/" + encodeURIComponent(id) + "/import", { refresh: false }, "POST", epoch);
+      const response = await write("/models/providers/" + encodeURIComponent(id) + "/import", { refresh }, "POST", epoch);
       guard(epoch); if (!currentReport(displayedEpoch)) return; received = true;
       const synced = showImportReport(id, response); displayedEpoch = reportEpoch;
       if (synced) { await load(false); guard(epoch); if (currentReport(displayedEpoch)) render(); }
@@ -341,12 +341,12 @@ export function createSettingsPage(ctx: FeatureContext): FeaturePage {
     }
     if (kind !== "test") output.append(button("关闭结果", clearReport));
   }
-  async function modelAction(kind: "provider" | "model", id: string, action: "delete" | "discover" | "import" | "test") {
+  async function modelAction(kind: "provider" | "model", id: string, action: "delete" | "discover" | "import" | "refresh" | "test") {
     if (kind === "provider" ? providers[id]?.shared : catalog[id]?.shared && action !== "test") return;
     await transition(async () => {
       const epoch = editorEpoch; acting = true; let received = false;
       try {
-        if (action === "import") { await importProvider(id, epoch); return; }
+        if (action === "import" || action === "refresh") { await importProvider(id, epoch, action === "refresh"); return; }
         const impact = action === "test" ? `确认测试模型 ${id}？此操作会实际调用模型，可能产生费用，并更新探测能力。` : action === "delete" ? `删除${kind === "provider" ? "供应商" : "模型"} ${id}？${kind === "provider" ? "名下模型和凭据将一并移除。" : "将从目录移除，影响引用此模型的 Agent。"}` : undefined;
         if (action === "test") {
           if (!await confirm(impact!)) return;
@@ -545,7 +545,7 @@ export function createSettingsPage(ctx: FeatureContext): FeaturePage {
       const toolbar = el("div", "table-toolbar"); toolbar.append(button("添加供应商", () => { void transition(() => providerForm()); }, "button primary"), button("添加模型", () => { void transition(() => modelForm()); })); content.append(toolbar, sectionHeading("模型供应商"));
       const table = el("table", "agents-table fluid"), head = el("tr"); for (const label of ["供应商", "地址 / 格式", "凭据", "操作"]) head.append(el("th", "", label)); table.append(head);
       for (const [id, p] of Object.entries(providers)) {
-        const row = el("tr"), actions = el("td"); if (!p.shared) actions.append(button("编辑供应商 " + id, () => { void transition(() => providerForm(id)); }), button("发现模型 " + id, () => { void modelAction("provider", id, "discover"); }), button("导入模型 " + id, () => { void modelAction("provider", id, "import"); }), button("删除供应商 " + id, () => { void modelAction("provider", id, "delete"); }));
+        const row = el("tr"), actions = el("td"); if (!p.shared) actions.append(button("编辑供应商 " + id, () => { void transition(() => providerForm(id)); }), button("刷新模型列表 " + id, () => { void modelAction("provider", id, "refresh"); }), button("发现模型 " + id, () => { void modelAction("provider", id, "discover"); }), button("导入模型 " + id, () => { void modelAction("provider", id, "import"); }), button("删除供应商 " + id, () => { void modelAction("provider", id, "delete"); }));
         row.append(el("td", "", (p.label || id) + " · " + id), el("td", "mono", p.shared ? "平台共享 · 地址由平台管理" : (endpoint(p.base_url) || "默认地址") + " · " + (p.api_format || "openai")), el("td", "", p.shared ? "平台共享凭据" : p.credential_status === "available" ? "凭据已配置" : p.credential_status === "missing" ? "凭据缺失" : "未设置 API Key"), actions); table.append(row);
       }
       content.append(tableScroll(table)); if (!Object.keys(providers).length) content.append(note("尚无供应商，请先添加。")); content.append(sectionHeading("模型目录"));

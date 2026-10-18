@@ -101,6 +101,37 @@ describe("正式设置页", () => {
     expect(h.page.node.querySelector("dialog")?.textContent).toContain("runtime pong");
     expect(h.page.node.querySelectorAll("tr").find((n: any) => n.dataset.modelId === "private:m")?.textContent).toContain("✓ 通过"); h.dispose();
   });
+  test("refresh provider models fetches upstream and retains old entries unless explicitly removed", async () => {
+    const h = await harness((p, o) => p.endsWith("/import") ? o?.body.syncToken ? syncResult() : syncPlan() : undefined);
+    await h.page.refresh();
+    expect(h.page.node.textContent).not.toContain("刷新模型列表 shared");
+    await click(h, "刷新模型列表 private");
+    expect(writes(h).at(-1).options.body).toEqual({ refresh: true });
+    expect(h.page.node.textContent).toContain("旧模型甲");
+    await click(h, "保留全部旧模型并同步"); await confirm(h);
+    expect(writes(h).at(-1).options.body).toEqual({ refresh: false, syncToken: "a".repeat(64), deleteModelIds: [] });
+    h.dispose();
+  });
+
+  test("saved capabilities survive reloading and reopening the personal model editor", async () => {
+    const data = catalog();
+    const h = await harness((p, o) => {
+      if (p === "/models") return data;
+      if (p === "/models/private%3Am" && o?.method === "PUT") {
+        data.catalog["private:m"].capabilities = o.body.capabilities;
+        return {};
+      }
+    });
+    await h.page.refresh(); await click(h, "编辑模型 private:m");
+    h.byId("model-capabilities-reasoning").checked = true;
+    h.byId("model-capabilities-reasoning").dispatch("change");
+    await click(h, "保存"); await h.page.refresh(); await click(h, "编辑模型 private:m");
+    expect(h.byId("model-capabilities-reasoning").checked).toBe(true);
+    expect(h.byId("model-capabilities-vision").checked).toBe(true);
+    expect(h.byId("model-capabilities-tool_use").checked).toBe(true);
+    h.dispose();
+  });
+
   test("model capabilities can be selected and cleared in the dropdown", async () => {
     const h = await harness(); await h.page.refresh(); await click(h, "编辑模型 private:m");
     expect(h.byId("model-capabilities-tool_use").checked).toBe(true);

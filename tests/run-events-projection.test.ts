@@ -97,7 +97,7 @@ test("host facts produce informative progress even when the model emits no comme
 });
 
 test("repository API issue and pull endpoints retain their own activity",()=>{
- for(const [endpoint,label] of [["repos/org/repo/issues","活跃问题"],["repos/org/repo/pulls","PR"]]){
+ for(const [endpoint,label] of [["repos/org/repo/issues","活跃问题"],["repos/org/repo/pulls","PR"]] as const){
  const events=projectRunEnvelope({type:"tool.completed",data:{tool_id:"run_command",output:{argv:["gh","api",endpoint],exit_code:0}}});
  expect(JSON.stringify(events)).toContain(label);expect(JSON.stringify(events)).not.toContain("仓库清单");
  }
