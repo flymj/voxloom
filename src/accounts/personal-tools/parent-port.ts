@@ -313,7 +313,7 @@ const userRunEventSchema = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("body.start"), outputId: z.string() }).strict(),
   z.object({ kind: z.literal("body.delta"), outputId: z.string(), delta: z.string() }).strict(),
   z.object({ kind: z.literal("body.reset"), outputId: z.string(), reasonCode: z.string() }).strict(),
-  z.object({ kind: z.literal("body.commit"), outputId: z.string(), text: z.string() }).strict(),
+  z.object({ kind: z.literal("body.commit"), outputId: z.string(), text: z.string(), purpose: z.literal("progress").optional() }).strict(),
   z.object({ kind: z.literal("question"), text: z.string() }).strict(),
   z.object({ kind: z.literal("terminal"), code: z.enum(TERMINAL_CODES), reasonCode: z.string().regex(/^[a-z][a-z0-9_]{0,63}$/).optional(), resultOutputId: z.string().optional() }).strict(),
 ]);

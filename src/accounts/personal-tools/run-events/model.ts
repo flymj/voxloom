@@ -23,7 +23,7 @@ export type UserRunEvent =
   | { kind: "body.start"; outputId: string }
   | { kind: "body.delta"; outputId: string; delta: string }
   | { kind: "body.reset"; outputId: string; reasonCode: string }
-  | { kind: "body.commit"; outputId: string; text: string }
+  | { kind: "body.commit"; outputId: string; text: string; purpose?: "progress" }
   | { kind: "question"; text: string }
   | { kind: "terminal"; code: TerminalCode; reasonCode?: string; resultOutputId?: string };
 export interface SourceIdentity { taskId: string; runRound: number; sourceSeq: number }

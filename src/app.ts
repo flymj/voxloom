@@ -150,6 +150,7 @@ export function createAppStreamVisibility(ledger: ChannelTaskLedger, accountEnab
     const enabled = accountEnabled(intake.userId);
     return {
       conversationKind: record.conversationKind,
+      publicGroupResult: record.conversationKind === "group" && intake.scopeKey !== null && ledger.sessionUsesSharedIdentity(intake.scopeKey, intake.connectionScope),
       tainted: session.taintedAt !== null || (intake.requestId !== null && ledger.requestUsedKnowledge(intake.userId, intake.requestId)),
       epoch: session.epoch,
       approvalActive: intake.state === "settled" && intake.outcome === "task" && enabled && !revoked,

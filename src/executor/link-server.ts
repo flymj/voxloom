@@ -234,7 +234,7 @@ export const linkSchemas = {
       z.object({ kind: z.literal("body.start"), outputId: z.string().min(1).max(128) }).strict(),
       z.object({ kind: z.literal("body.delta"), outputId: z.string().min(1).max(128), delta: z.string().max(RUN_EVENT_BODY_MAX_CHARS) }).strict(),
       z.object({ kind: z.literal("body.reset"), outputId: z.string().min(1).max(128), reasonCode: z.string().min(1).max(64) }).strict(),
-      z.object({ kind: z.literal("body.commit"), outputId: z.string().min(1).max(128), text: z.string().max(RUN_EVENT_BODY_MAX_CHARS) }).strict(),
+      z.object({ kind: z.literal("body.commit"), outputId: z.string().min(1).max(128), text: z.string().max(RUN_EVENT_BODY_MAX_CHARS), purpose: z.literal("progress").optional() }).strict(),
       z.object({ kind: z.literal("question"), text: z.string().max(6_000) }).strict(),
       z.object({ kind: z.literal("terminal"), code: z.enum(TERMINAL_CODES), resultOutputId: z.string().min(1).max(128).optional() }).strict(),
     ])).min(1).max(32),

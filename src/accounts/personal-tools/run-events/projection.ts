@@ -38,7 +38,7 @@ export function projectRunEnvelope(envelope: Record<string, unknown>): UserRunEv
     if (data === null || typeof data !== "object" || Array.isArray(data)) return [];
     const outputId = (data as Record<string, unknown>).output_id;
     // The producer settles the already-streamed public deltas. No raw model/analysis text is exposed.
-    return typeof outputId === "string" && outputId.trim() !== "" ? [{ kind: "body.commit", outputId, text: "" }] : [];
+    return typeof outputId === "string" && outputId.trim() !== "" ? [{ kind: "body.commit", outputId, text: "", purpose: "progress" }] : [];
   }
   const hit = ENVELOPE_STAGES.find(([k]) => k === type);
   return hit === undefined ? [] : [{ ...hit[1] }];

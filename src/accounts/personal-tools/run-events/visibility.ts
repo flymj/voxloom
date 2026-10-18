@@ -2,6 +2,8 @@ import type { UserRunEvent } from "./model.ts";
 
 export interface VisibilityFacts {
   conversationKind: "direct" | "group";
+  /** Host-verified shared identity session; absent on legacy/private sessions. */
+  publicGroupResult?: boolean;
   tainted: boolean;
   epoch: number;
   approvalActive: boolean;

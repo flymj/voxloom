@@ -171,7 +171,7 @@ function streamEvent(value: unknown): StreamEventView {
     case "body.start": return { kind: "body.start", outputId: str(value.outputId, OUTPUT_ID_MAX) };
     case "body.delta": return { kind: "body.delta", outputId: str(value.outputId, OUTPUT_ID_MAX), delta: str(value.delta, RUN_EVENT_BODY_MAX_CHARS) };
     case "body.reset": return { kind: "body.reset", outputId: str(value.outputId, OUTPUT_ID_MAX), reasonCode: str(value.reasonCode, CODE_MAX) };
-    case "body.commit": return { kind: "body.commit", outputId: str(value.outputId, OUTPUT_ID_MAX), text: str(value.text, RUN_EVENT_BODY_MAX_CHARS) };
+    case "body.commit": return { kind: "body.commit", outputId: str(value.outputId, OUTPUT_ID_MAX), text: str(value.text, RUN_EVENT_BODY_MAX_CHARS), ...(value.purpose === "progress" ? {purpose: "progress" as const} : {}) };
     case "question": return { kind: "question", text: str(value.text, QUESTION_MAX) };
     case "terminal": return { kind: "terminal", code: str(value.code, CODE_MAX), ...(value.reasonCode === undefined ? {} : { reasonCode: str(value.reasonCode, CODE_MAX) }), ...(value.resultOutputId === undefined ? {} : { resultOutputId: str(value.resultOutputId, OUTPUT_ID_MAX) }) };
   }

@@ -119,13 +119,19 @@ export class RunEventLog {
     const jsonl = this.jsonlPath(taskId);
     if (jsonl === null) return null;
     const parts = new Map<string, string>();
+    const answers = new Map<string, string>();
+    let completed = false;
     let resultOutputId: string | undefined;
     for (const logged of this.readEvents(jsonl)) {
-      if (logged.event.kind === "body.commit" && logged.event.text.trim() !== "") parts.set(logged.event.outputId, logged.event.text);
-      if (logged.event.kind === "terminal") resultOutputId = logged.event.resultOutputId;
+      if (logged.event.kind === "body.commit" && logged.event.text.trim() !== "") {
+        parts.set(logged.event.outputId, logged.event.text);
+        if (logged.event.purpose !== "progress") answers.set(logged.event.outputId, logged.event.text);
+      }
+      if (logged.event.kind === "terminal") { resultOutputId = logged.event.resultOutputId; completed = logged.event.code === "completed"; }
     }
-    if (resultOutputId !== undefined) return parts.get(resultOutputId) ?? null;
-    return parts.size === 0 ? null : [...parts.values()].join("\n");
+    const visible = completed ? answers : parts;
+    if (resultOutputId !== undefined) return visible.get(resultOutputId) ?? null;
+    return visible.size === 0 ? null : [...visible.values()].join("\n");
   }
 
   terminal(taskId: string): LoggedEvent | null {

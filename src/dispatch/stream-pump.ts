@@ -31,6 +31,8 @@ const OWNER = "stream-delivery-pump";
 const DEFAULT_THROTTLE_MS = 1000;
 const DEFAULT_UPDATE_TIMEOUT_MS = 5000;
 const CARD_BODY_LIMIT = 2000;
+export const GROUP_PROGRESS_LIMIT = 10;
+export const GROUP_PROGRESS_ITEM_CHARS = 120;
 const PREVIEW_THROTTLE_MS = 250;
 const PREVIEW_TITLE = "任务回复";
 
@@ -391,6 +393,10 @@ export class StreamDeliveryPump {
     this.#quarantine(streamId, { streamId, version: record.terminalVersion ?? inflight.version, mode: record.mode, degraded: true, terminal: record.terminalVersion !== null });
   }
 
+  #historyLink(record: StreamRecordView): string {
+    return `\n\n[查看完整执行过程](${this.#taskUrl?.(record.streamId) ?? `${this.#consoleUrl}#tasks/${encodeURIComponent(record.intakeId)}`})`;
+  }
+
   async #fallback(streamId: string): Promise<SendReceipt | null> {
     const record = this.#ledger.streamRecord(streamId);
     if (record === null) return null;
@@ -414,7 +420,7 @@ export class StreamDeliveryPump {
     }
     const finalBody = this.#cardFinalBody(record);
     const body = [bodyAllowed ? finalBody : record.conversationKind === "group" && finalBody?.trim() ? "结果仅向发起人提供，请查看私聊或控制台。" : null, questionAllowed && question?.kind === "question" ? question.text : null].filter(Boolean).join("\n");
-    const clean = DEFAULT_PUBLIC_PATH_POLICY.sanitize(`${this.#terminalText(record)}\n${body === null || body.trim() === "" ? record.conversationKind === "group" && record.terminalVersion !== null ? "请在 Console 查看执行轨迹。" : PROGRESS_UNAVAILABLE_TEXT : body}`);
+    const clean = DEFAULT_PUBLIC_PATH_POLICY.sanitize(`${this.#terminalText(record)}\n${body === null || body.trim() === "" ? record.conversationKind === "group" && record.terminalVersion !== null ? "请在 Console 查看执行轨迹。" : PROGRESS_UNAVAILABLE_TEXT : body}`) + (record.conversationKind === "group" && record.terminalVersion !== null ? this.#historyLink(record) : "");
     const text = clean.length <= CARD_BODY_LIMIT ? clean : `${this.#terminalText(record)}\n${clean.slice(-CARD_BODY_LIMIT)}\n全文：${this.#taskUrl?.(streamId) ?? `${this.#consoleUrl}#tasks/${encodeURIComponent(record.intakeId)}`}`;
     try {
       return await this.#send.sendFinalized({
@@ -545,7 +551,7 @@ export class StreamDeliveryPump {
 
   #committedAllowed(record: StreamRecordView, facts: VisibilityFacts, blocked: boolean, terminal: boolean): boolean {
     if (blocked) return false;
-    if (record.conversationKind === "group") return terminal && facts.conversationKind === "group" && !facts.tainted && facts.approvalActive;
+    if (record.conversationKind === "group") return (terminal || facts.publicGroupResult === true) && facts.conversationKind === "group" && !facts.tainted && facts.approvalActive;
     return eventAudience({ kind: "body.commit", outputId: "o", text: "" }, facts) !== null;
   }
 
@@ -553,6 +559,7 @@ export class StreamDeliveryPump {
     const page = this.#cardPage(record);
     const logMissing = page.expired || page.events.length === 0;
     const committed: string[] = [];
+    const progress: string[] = [];
     let candidate: string | null = null;
     let stage: StageCode | null = null;
     let status: StatusCode | null = null;
@@ -571,8 +578,18 @@ export class StreamDeliveryPump {
       for (const logged of page.events) {
         const event = logged.event;
         if (event.kind === "body.commit") {
-          committed.push(event.text);
+          if (record.conversationKind === "group" && event.purpose === "progress") {
+            const text = event.text.replace(/\s+/gu, " ").trim();
+            if (text && progress.at(-1) !== text) progress.push(text);
+            committed.length = 0;
+          } else {
+            if (record.conversationKind === "group") committed.length = 0;
+            committed.push(event.text);
+          }
           candidate = null;
+        } else if (event.kind === "body.start") {
+          candidate = "";
+          if (record.conversationKind === "group") committed.length = 0;
         } else if (event.kind === "body.delta") {
           candidate = `${candidate ?? ""}${event.delta}`;
         } else if (event.kind === "body.reset") {
@@ -581,21 +598,25 @@ export class StreamDeliveryPump {
       }
     }
     const allowsCommitted = this.#committedAllowed(record, facts, blocked, claim.terminal);
-    const allowsCandidate = !blocked && eventAudience({ kind: "body.delta", outputId: "o", delta: "" }, facts) !== null;
+    const allowsCandidate = record.conversationKind === "group" ? allowsCommitted : !blocked && eventAudience({ kind: "body.delta", outputId: "o", delta: "" }, facts) !== null;
     const allowsQuestion = !blocked && question !== null && eventAudience({ kind: "question", text: question }, facts) !== null;
     const degraded = claim.degraded || (logMissing && !claim.terminal);
     const hasReply = claim.terminal || allowsQuestion || (!degraded && (
       (allowsCommitted && committed.some(text => text.trim() !== "")) || (allowsCandidate && candidate !== null && candidate.trim() !== "")
     ));
+    const groupReply = record.conversationKind === "group" && ((allowsCommitted && committed.some(t=>t.trim())) || (allowsCandidate && candidate?.trim()));
+    const progressText = !claim.terminal && allowsCommitted && !groupReply && progress.length > 0
+      ? `执行进展（最近 ${Math.min(progress.length, GROUP_PROGRESS_LIMIT)} 条）\n${progress.slice(-GROUP_PROGRESS_LIMIT).map(t=>`- ${t.length > GROUP_PROGRESS_ITEM_CHARS ? t.slice(0,GROUP_PROGRESS_ITEM_CHARS-1)+"…" : t}`).join("\n")}` : "";
     const payload = buildCardPayload({
-      committed: allowsCommitted ? committed : [],
+      committed: allowsCommitted ? [...(progressText ? [progressText] : []), ...committed] : [],
       candidate: allowsCandidate ? candidate : null,
       degraded,
-      stageText: claim.terminal || stage === null || (status !== null && status !== "running" && status !== "received") ? "" : STAGE_TEXT[stage],
-      statusText: claim.terminal ? `${this.#terminalText(record)}${record.conversationKind === "group" && !allowsCommitted && committed.length > 0 ? "\n结果仅向发起人提供，请查看私聊或控制台。" : ""}` : status === null ? "" : `${STATUS_TEXT[status]}${record.conversationKind === "group" && (status === "waiting_approval" || (status === "waiting_input" && !allowsQuestion)) ? "\n请发起人查看私聊或控制台处理。" : ""}`,
+      stageText: groupReply || progressText !== "" || claim.terminal || stage === null || (status !== null && status !== "running" && status !== "received") ? "" : STAGE_TEXT[stage],
+      statusText: groupReply && (!claim.terminal || page.events.some(e=>e.event.kind === "terminal" && e.event.code === "completed")) ? "" : claim.terminal ? `${this.#terminalText(record)}${record.conversationKind === "group" && !allowsCommitted && committed.length > 0 ? "\n结果仅向发起人提供，请查看私聊或控制台。" : ""}` : status === null ? "" : `${STATUS_TEXT[status]}${record.conversationKind === "group" && (status === "waiting_approval" || (status === "waiting_input" && !allowsQuestion)) ? "\n请发起人查看私聊或控制台处理。" : ""}`,
       question: allowsQuestion ? question : null,
     });
-    const clean = DEFAULT_PUBLIC_PATH_POLICY.sanitize(payload);
+    const history = record.conversationKind === "group" && claim.terminal ? this.#historyLink(record) : "";
+    const clean = DEFAULT_PUBLIC_PATH_POLICY.sanitize(payload) + history;
     if (clean.length <= CARD_BODY_LIMIT) return { text: clean, hasReply };
     return { hasReply, text: `${claim.terminal ? `${this.#terminalText(record)}\n` : ""}${clean.slice(-CARD_BODY_LIMIT)}\n全文：${this.#taskUrl?.(record.streamId) ?? `${this.#consoleUrl}#tasks/${encodeURIComponent(record.intakeId)}`}` };
   }

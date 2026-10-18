@@ -1852,7 +1852,9 @@ export class PersonalToolsService implements PersonalHttpService {
         nativeBridge: sharedScope!==null || (nativeBridge && this.#nativeBridgeRefusal(principalAccountId(tracked.authority), tracked.target) === null),
         allowedActionIds: actionIds, rehearsal: this.#rehearsal,
       });
-      wire.instructions = [...wire.instructions, connectedAccountContext(accountAwareness(), this.#sharedPluginSentence(tracked))];
+      wire.instructions = [...wire.instructions, connectedAccountContext(accountAwareness(), this.#sharedPluginSentence(tracked)),
+        "较长任务在阶段发生实质进展时，用一到两句面向用户的简短说明交代：已确认的事实、当前步骤、还差什么。不要逐条播报工具，不输出内部推理，不编造进展；同一阶段没有新信息就保持安静。最终答案直接给出结果，不重复过程日志。只描述本轮获准向当前会话公开的信息。"
+      ];
       let plugins: PluginDispatch | undefined;
 
       if(captured!==null && (tracked.sharedPlugins===null || sharedScope!==null)) {

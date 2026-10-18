@@ -251,6 +251,7 @@ for (const tainted of [false, true]) {
     for (let i = 0; i < 4; i++) { led.advance(1000); await Promise.resolve(); }
     const final = port.calls.at(-1)!;
     expect(final.op).toBe("final");
+    expect(final.content).toContain("查看完整执行过程");
     if (tainted) {
       expect(final.content).not.toContain("AUTHORITATIVE FINAL");
       expect(final.content).toContain("结果仅向发起人提供");
@@ -297,6 +298,7 @@ for (const tainted of [false, true]) {
     expect(port.finalizedCount).toBe(1);
     const final = port.calls.at(-1)!;
     expect(final.content).not.toContain("HIDDENINTERIM");
+    expect(final.content).toContain("查看完整执行过程");
     if (tainted) expect(final.content).not.toContain("PUBLICFINALBODY");
     else expect(final.content).toContain("PUBLICFINALBODY");
     pump.stop();

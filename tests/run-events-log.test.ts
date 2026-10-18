@@ -51,3 +51,7 @@ test("read past pruned cursor reports expired not empty", () => {
     expect(log.readPage("missing", 5, 10)).toEqual({ events: [], next: null, expired: true });
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
+test("settled progress cannot become a completed final answer without an accepted result",()=>{
+ const root=mkdtempSync(join(tmpdir(),"rev-"));
+ try {const log=new RunEventLog(root);log.appendBatch("t1","u1",true,[{source:src(1),event:{kind:"body.commit",purpose:"progress",outputId:"p",text:"还在检查"}},{source:src(2),event:{kind:"terminal",code:"completed"}}]);expect(log.finalBody("t1")).toBeNull();expect(log.readPage("t1",0,10).events).toHaveLength(2);}finally{rmSync(root,{recursive:true,force:true});}
+});

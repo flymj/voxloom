@@ -127,7 +127,7 @@ test.each(["clean_shared", "private_shared", "missing_bound", "legacy"] as const
   const old = ledger.openSession(scope);
   ledger.resetSession(old.scopeKey);
   ledger.markSessionTainted(old.scopeKey,2);
-  const shared = ledger.openSession({...scope,connectionScope:scope.connectionScope+":group-shared-v1:fingerprint"});
+  const shared = ledger.openSession({...scope,connectionScope:scope.connectionScope+":group-shared-v1:"+"a".repeat(64)});
   if (mode === "private_shared") ledger.markSessionTainted(shared.scopeKey,shared.epoch);
   if (mode !== "legacy") ledger.noteIntakeScope(intakeId,mode === "missing_bound" ? "a".repeat(64) : shared.scopeKey);
   ledger.claimIntake("console",{limit:1,staleAfterMs:0});
@@ -135,6 +135,7 @@ test.each(["clean_shared", "private_shared", "missing_bound", "legacy"] as const
   ledger.ensureStreamRecord({streamId:"group-card",intakeId,targetKind:"conversation",hostAccountId:PLATFORM_OWNER_ACCOUNT_ID,connectionId:"verified",conversationId:"group",conversationKind:"group",recipient:{subjectKind:"staff",subjectId:"staff"},mode:"streaming"});
   const visibility = app.createAppStreamVisibility(ledger,()=>true,()=>false);
   expect(visibility("group-card")).toMatchObject(mode === "clean_shared" ? {tainted:false,epoch:1,approvalActive:true} : mode === "missing_bound" ? {tainted:true,approvalActive:false} : {tainted:true,approvalActive:true});
+  expect(visibility("group-card").publicGroupResult === true).toBe(mode === "clean_shared" || mode === "private_shared");
   expect(ledger.getSession(old.scopeKey)?.taintedAt).not.toBeNull();
   const log = new RunEventLog(dir);
   log.appendBatch(TASK,USER,true,[{source:{taskId:TASK,runRound:1,sourceSeq:1},event:{kind:"body.commit",outputId:"final",text:"SHARED REVIEW RESULT"}},{source:{taskId:TASK,runRound:1,sourceSeq:2},event:{kind:"terminal",code:"completed",resultOutputId:"final"}}]);

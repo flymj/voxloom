@@ -1349,6 +1349,13 @@ export class ChannelTaskLedger {
     });
   }
 
+  /** Read-only proof that this persisted scope was partitioned for a group shared identity. */
+  sessionUsesSharedIdentity(scopeKey: string, connectionScope: string): boolean {
+    const row = this.#db.query<{ connection_scope: string }, [string]>("SELECT connection_scope FROM sessions WHERE scope_key=?").get(scopeKey);
+    const prefix = `${connectionScope}:group-shared-v1:`;
+    return row !== null && row.connection_scope.startsWith(prefix) && /^[a-f0-9]{64}$/u.test(row.connection_scope.slice(prefix.length));
+  }
+
   getSession(scopeKey: string): SessionView | null {
     const key = scopeKeyOf(scopeKey);
     return this.#read(() => {

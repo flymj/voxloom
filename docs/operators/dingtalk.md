@@ -528,3 +528,19 @@ operational categories `personal_provider_unavailable`,
 `personal_shared_scope_required`, `personal_authority_changed`, and
 `personal_executor_unavailable`. Unknown provider codes and all free-form details
 remain redacted. `personal_call_redacted` is not evidence of expired credentials.
+
+### One group card with a bounded progress window
+
+Shared-identity group sessions show settled public progress in the existing
+stream card: at most ten entries, each at most 120 characters. New entries
+replace the oldest visible entries; the durable Console event log retains the
+original text in full. Model reasoning and raw tool arguments are never used
+as progress text. Progress instructions ask for confirmed facts, the current
+step and remaining work, without generating an extra model summarization call.
+
+The current answer replaces the progress window while streaming. On completion
+the card retains the final answer and a link to the complete Console history.
+The current DingTalk markdown template has no verified native collapse control,
+so history is hidden on the card rather than represented as a truncated fold.
+Legacy/private group sessions retain final-only disclosure; shared session
+proof, taint, request revocation and epoch checks still gate all live bodies.
