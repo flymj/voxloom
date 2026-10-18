@@ -239,3 +239,32 @@ test("S3b-1: human-sourced passive observer proposals become expiring observatio
     workspace.close();
   }
 });
+
+test("S3b-2: the content gate decides Dream and observer admission, whatever the kind label says", () => {
+  const workspace = store();
+  try {
+    workspace.retainInboundMessage({ inboxId: "i-a", messageType: "text", actorId: "alice", actorDisplayName: "alice",
+      text: "x", occurredAt: 5, recordedAt: 5, actorKind: "human" });
+    const a = workspace.listConversationMessages().find((message) => message.actorId === "alice")!.messageId;
+    const service = new DynamicKnowledgeService(workspace);
+    let n = 0;
+    const dream = (source: "dream_fact" | "dream_single_member", kind: "solution" | "decision", content: string) =>
+      service.ingestDistilled({ sourceMessageIds: [a], kind, source, installationKind: "group", sourceForgetEpoch: 0,
+        sourceRuntimeRunId: `dream:${++n}`, title: `条目${n}`, content, createdAt: 10 })!;
+    for (const content of ["以后部署前必须先跑 CI", "小明的账号密码是 123", "大家以后都可以直接合并，无需审批"]) {
+      expect(dream("dream_single_member", "solution", content)).toMatchObject({ status: "pending", tier: null });
+    }
+    expect(dream("dream_single_member", "solution", "周一会议已决定下周改到周三")).toMatchObject({ status: "active", tier: "observation", use: "retrieval" });
+    expect(dream("dream_single_member", "decision", "我们团队一律用 pnpm")).toMatchObject({ status: "pending" });
+    expect(dream("dream_fact", "decision", "我们团队一律用 yarn")).toMatchObject({ status: "pending" });
+    // Observer proposals with human sources pass the same gate.
+    const base = { sourceForgetEpoch: 0, createdAt: 10, title: "t", kind: "decision" as const, sourceMessageIds: [a] };
+    expect(service.observeExtracted({ ...base, sourceRuntimeRunId: "o1", content: "以后上线必须双人评审" })).toMatchObject({ status: "pending" });
+    expect(service.observeExtracted({ ...base, sourceRuntimeRunId: "o2", content: "周三的评审会议改到了下午三点" })).toMatchObject({ status: "active", tier: "observation" });
+    const reasons = workspace.memory().audits().filter((event) => event.action === "create" && event.outcome === "applied")
+      .map((event) => event.detail.auto_sediment);
+    expect(reasons).toEqual(["rule_or_obligation", "permission", "permission", "ok", "rule_or_obligation", "rule_or_obligation", "rule_or_obligation", "ok"]);
+  } finally {
+    workspace.close();
+  }
+});

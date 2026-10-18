@@ -4,11 +4,17 @@ import type { DynamicKnowledgeKind } from "../workspaces/workspace-store.ts";
  * Group memory write policy (plan 2.10.2 M3): the "激活与用途矩阵", confirmation
  * authority, the `记住：` classifier and host-side validation of Dream output.
  *
+ * Admission rests on content, source, disclosure scope and whether the
+ * statement creates a rule or a permission, not on the model-chosen `kind`.
  * `decideActivation` and `authorizeConfirm` take the source class, scope and
- * the actor's role; they never take `kind`. `kind` is for display and
- * retrieval. The only place a model's kind claim is read is Dream
- * validation below, where it can drop an entry or hold it for a steward
- * (a convention claim), never grant anything.
+ * the actor's role. Automatic observations (the passive human-sources cell and
+ * the Dream fact cells) additionally pass the content gate
+ * `classifyAutoSediment` (no rule or obligation, no permission or credential,
+ * no personal or sensitive statement); when in doubt the entry waits for a
+ * human. `kind` is display and retrieval metadata plus a conservative
+ * secondary filter (`isOrdinaryFactKind`); it never grants anything. The only
+ * other place a model's kind claim is read is Dream validation below, where
+ * it can drop an entry or hold it for a steward (a convention claim).
  */
 
 export type MemoryRole = "operator" | "steward" | "member";
@@ -55,6 +61,42 @@ export function isOrdinaryFactKind(kind: string): boolean {
   return kind !== "convention" && kind !== "preference";
 }
 
+export type AutoSedimentReason = "ok" | "rule_or_obligation" | "permission" | "personal" | "sensitive" | "empty";
+
+/** Statements that grant, waive or hold access: never an automatic observation. */
+const PERMISSION_CONTENT = /(?:允许|授权|批准|免审批|无需(?:审批|确认|审核)|可以直接|权限|密码|口令|token|令牌|凭证|密钥|secret|credential|账号(?:密码)?|以后都|从今以后|always allow|no approval|without approval|grant)/iu;
+/** Obligation words (the non-noun part of RULE_CONTENT, plus frequency and English forms). */
+const OBLIGATION = /(?:禁止|严禁|必须|务必|不要|不许|不得|不准|统一|规定|默认|要求|只能|至少|最多|不超过|一律|应当|应该|都要|都得|一定要|需要先|凡是|(?<![A-Za-z])(?:must|never|always|should|shall|only|at least|no later than|do not|don't)(?![A-Za-z]))/iu;
+/** "From now on / every time" turns a rule noun into a standing rule. */
+const STANDING = /(?:以后|今后|从现在起|从今天起|即日起|每次|每个|每天|每周|from now on|every time|each time)/iu;
+
+/**
+ * Content gate for the automatic-observation cells (M3): may this statement
+ * become an expiring observation without a human? Conservative, in order:
+ * empty, permission or credential, rule or obligation, a personal statement
+ * (group installations), a sensitive topic. Anything else is `ok`.
+ */
+export function classifyAutoSediment(
+  body: string,
+  context: { installationKind: InstallationKind },
+): { eligible: boolean; reason: AutoSedimentReason } {
+  const raw = body.normalize("NFKC").trim();
+  const no = (reason: AutoSedimentReason) => ({ eligible: false, reason });
+  if (raw === "") return no("empty");
+  if (PERMISSION_CONTENT.test(raw)) return no("permission");
+  if (OBLIGATION.test(raw) || (STANDING.test(raw) && (RULE_CONTENT.test(raw) || ENGLISH_RULE_CONTENT.test(raw)))) return no("rule_or_obligation");
+  if (context.installationKind === "group") {
+    const text = stripLeadingFiller(raw).replace(TIME_WORDS, "");
+    if (FIRST_PERSON.test(text) || PRONOUN_SUBJECT.test(text)) return no("personal");
+    if (ATTRIBUTE_ANYWHERE.test(text)) {
+      const subject = NAME_SUBJECT(PERSONAL_ATTRIBUTE).exec(text) ?? NAME_ANYWHERE(PERSONAL_ATTRIBUTE).exec(text);
+      if (subject === null || !GROUP_SUBJECT.test(subject[1]!)) return no("personal");
+    }
+  }
+  if (SENSITIVE.test(raw)) return no("sensitive");
+  return { eligible: true, reason: "ok" };
+}
+
 /** Whether a proposal's sources include a human inbound message (host-checked). */
 export type ProposalProvenance = "human_sources" | "none";
 
@@ -65,15 +107,26 @@ export function decideActivation(input: {
   /** Passive proposals only: human-inbound provenance + the claimed kind. */
   provenance?: ProposalProvenance;
   kind?: string;
+  /**
+   * Automatic-observation cells (passive + human sources, dream_fact,
+   * dream_single_member): the entry text for the content gate. Missing means
+   * not eligible.
+   */
+  body?: string;
+  installationKind?: InstallationKind;
   /** Who proposed it; only explicit_remember and agent_tool depend on it. */
   proposerRole: MemoryRole | null;
   /** Operator writes: the use the operator chose. */
   operatorUse?: MemoryUse;
 }): ActivationDecision {
   if (input.scope !== "group") return { outcome: "reject", reason: "scope_rejected" };
+  const autoEligible = (): boolean =>
+    isOrdinaryFactKind(input.kind ?? "solution")
+    && input.body !== undefined
+    && classifyAutoSediment(input.body, { installationKind: input.installationKind ?? "group" }).eligible;
   switch (input.source) {
     case "passive":
-      if (input.provenance === "human_sources" && isOrdinaryFactKind(input.kind ?? "solution")) {
+      if (input.provenance === "human_sources" && autoEligible()) {
         return { outcome: "active", tier: "observation", use: "retrieval" };
       }
       return { outcome: "pending", confirmers: "any_human", defaultUse: "retrieval" };
@@ -83,12 +136,16 @@ export function decideActivation(input: {
         ? { outcome: "active", tier: "confirmed", use: "profile" }
         : { outcome: "pending", confirmers: "steward", defaultUse: "profile" };
     case "dream_fact":
-      return { outcome: "active", tier: "observation", use: "retrieval" };
+      return autoEligible()
+        ? { outcome: "active", tier: "observation", use: "retrieval" }
+        : { outcome: "pending", confirmers: "steward", defaultUse: "retrieval" };
     case "dream_convention":
       return { outcome: "pending", confirmers: "steward", defaultUse: "profile" };
     case "dream_single_member":
       // Ordinary facts only (Dream routes convention claims to dream_convention).
-      return { outcome: "active", tier: "observation", use: "retrieval" };
+      return autoEligible()
+        ? { outcome: "active", tier: "observation", use: "retrieval" }
+        : { outcome: "pending", confirmers: "steward", defaultUse: "retrieval" };
     case "operator":
       return { outcome: "active", tier: "confirmed", use: input.operatorUse ?? "retrieval" };
   }

@@ -174,6 +174,8 @@ export interface CreateMemoryInput {
   learning: LearningGate | null;
   /** Automatic activation (Dream observation) or operator activation. */
   activate?: { tier: "observation" | "confirmed"; actor?: MemoryActor; use?: MemoryUse };
+  /** Content-gate verdict of an automatic-observation cell, recorded in the create audit. */
+  autoSediment?: string;
   /** Explicit restore of a tombstoned body (human origins only). */
   restore?: boolean;
   createdAt: number;
@@ -720,7 +722,8 @@ export class MemoryLifecycleService {
         candidateId, actor: confirmer,
         // A steward can see why something activated: the auto observation and its provenance.
         ...(activate?.tier === "observation" ? { reason: "activated_observation" } : {}),
-        detail: { origin: input.origin, status, tier: activate?.tier ?? null, restoredFrom, has_claimed_by: claimedBy !== null, verified },
+        detail: { origin: input.origin, status, tier: activate?.tier ?? null, restoredFrom, has_claimed_by: claimedBy !== null, verified,
+          ...(input.autoSediment === undefined ? {} : { auto_sediment: input.autoSediment }) },
       });
       return { outcome: "created", entry: this.get(candidateId)! };
     }).immediate();

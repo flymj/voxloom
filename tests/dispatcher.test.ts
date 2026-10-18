@@ -2720,8 +2720,8 @@ test("every fifth delivered non-mention gets semantic window analysis", async ()
   fixture.runtime.knowledgeResult = {
     sourceRuntimeRunId: "observer:window-5",
     kind: "decision",
-    title: "统一发布窗口",
-    content: "团队统一在每周二晚间发布。",
+    title: "发布窗口调整",
+    content: "本次发布窗口调整到周二晚间。",
     confidence: 0.88,
     sourceMessageIds: [],
   };
@@ -2742,7 +2742,7 @@ test("every fifth delivered non-mention gets semantic window analysis", async ()
   ]);
   expect(fixture.workspaceManager.open(installation).listDynamicCandidates()[0]).toMatchObject({
     kind: "decision",
-    title: "统一发布窗口",
+    title: "发布窗口调整",
     status: "active",
     tier: "observation",
   });
@@ -2760,8 +2760,9 @@ test("a mentioned suggestion is accumulated from the completed answer and prompt
   expect(fixture.workspaceManager.open(installation).listDynamicCandidates()[0]).toMatchObject({
     kind: "suggestion",
     title: "我建议加入代码能力",
-    status: "active",
-    tier: "observation",
+    // A first-person statement is not eligible for automatic sedimentation (M3 content gate).
+    status: "pending",
+    tier: null,
   });
   expect(
     [...fixture.channel.updates].reverse().find((update) => update.final)?.content,

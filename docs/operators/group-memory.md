@@ -322,6 +322,20 @@ reach them. SQLite rollback-journal files are deleted when a transaction
 commits; the registry runs in WAL mode and is checkpointed with `TRUNCATE`
 after each redaction.
 
+## What may sediment automatically (content gate)
+
+An observer, Q&A or Dream entry with human sources becomes an expiring
+observation on its own only when its text passes a content gate, not because of
+the label the model gave it: the text must not state a rule or obligation
+("必须", "一律", "以后…都…"), must not grant or waive anything (permissions,
+approvals, accounts, passwords, tokens), and in a group must not be about one
+person (first person, a pronoun, a personal attribute) or touch a sensitive
+topic. The `kind` label is only a second, conservative filter (a convention or
+preference claim never activates by itself). Anything that fails waits as
+pending for a human, as before; the reason (`rule_or_obligation`, `permission`,
+`personal`, `sensitive`, `empty`, or `ok`) is recorded as `auto_sediment` in the
+create audit event. When in doubt the entry is not eligible.
+
 ## What a run is given (M4)
 
 Every ordinary conversation run (not Chat rooms and not coding tasks) gets:

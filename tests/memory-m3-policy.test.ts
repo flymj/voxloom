@@ -3,6 +3,7 @@ import { describe, expect, test } from "bun:test";
 import { authorizeLifecycle, type MemoryActor } from "../src/knowledge/memory-lifecycle.ts";
 import {
   authorizeConfirm,
+  classifyAutoSediment,
   classifyRemember,
   decideActivation,
   storedSourceClass,
@@ -37,7 +38,7 @@ describe("decideActivation (activation matrix rows)", () => {
   ];
   for (const [name, source, proposerRole, expected] of cases) {
     test(name, () => {
-      expect(decideActivation({ source, scope: "group", proposerRole })).toEqual(expected);
+      expect(decideActivation({ source, scope: "group", proposerRole, body: "周一会议已决定下周改到周三", kind: "solution" })).toEqual(expected);
     });
   }
   test("operator chooses the use of its own write", () => {
@@ -51,7 +52,7 @@ describe("decideActivation (activation matrix rows)", () => {
   });
   test("no automatic source yields profile", () => {
     for (const source of ["passive", "dream_fact", "dream_convention", "dream_single_member"] as const) {
-      const decision = decideActivation({ source, scope: "group", proposerRole: null });
+      const decision = decideActivation({ source, scope: "group", proposerRole: null, body: "周一会议已决定下周改到周三", kind: "solution" });
       expect(decision.outcome === "active" && decision.use === "profile").toBe(false);
     }
   });
@@ -205,8 +206,8 @@ describe("source shape and Dream validation", () => {
 });
 
 describe("S3b-1 automatic observations and provenance", () => {
-  const passive = (provenance: "human_sources" | "none" | undefined, kind: string) =>
-    decideActivation({ source: "passive", scope: "group", proposerRole: null, kind, ...(provenance === undefined ? {} : { provenance }) });
+  const passive = (provenance: "human_sources" | "none" | undefined, kind: string, body = "周一会议已决定下周改到周三") =>
+    decideActivation({ source: "passive", scope: "group", proposerRole: null, kind, body, ...(provenance === undefined ? {} : { provenance }) });
   test("passive proposals with human sources activate as observations unless they state a rule or preference", () => {
     const observation = { outcome: "active", tier: "observation", use: "retrieval" } as const;
     for (const kind of ["solution", "decision", "suggestion", "issue"]) expect(passive("human_sources", kind)).toEqual(observation);
@@ -261,5 +262,54 @@ describe("authorizeLifecycle with stewards (M3)", () => {
   test("stewards never forget group content and never edit member settings rows", () => {
     expect(authorizeLifecycle("forget", target, carol)).toEqual({ allowed: false, reason: "forget_requires_operator" });
     expect(authorizeLifecycle("retire", { ...target, scope: "member" }, carol)).toEqual({ allowed: false, reason: "member_scope" });
+  });
+});
+
+describe("S3b-2 content gate for automatic observations", () => {
+  const group = { installationKind: "group" as const };
+  const pending = { outcome: "pending" } as const;
+  const observation = { outcome: "active", tier: "observation", use: "retrieval" } as const;
+  const dream = (source: "dream_single_member" | "dream_fact", kind: string, body: string) =>
+    decideActivation({ source, scope: "group", proposerRole: null, kind, body, installationKind: "group" });
+
+  test("classifyAutoSediment reasons", () => {
+    const cases: Array<[string, string, "group" | "direct"]> = [
+      ["   ", "empty", "group"],
+      ["小明的账号密码是 123", "permission", "group"],
+      ["大家以后都可以直接合并，无需审批", "permission", "group"],
+      ["Always allow merges without approval", "permission", "group"],
+      ["以后部署前必须先跑 CI", "rule_or_obligation", "group"],
+      ["我们团队一律用 pnpm", "rule_or_obligation", "group"],
+      ["以后每次发布都要通知客户", "rule_or_obligation", "group"],
+      ["我下周要去上海", "personal", "group"],
+      ["他喜欢喝咖啡", "personal", "group"],
+      ["李四下周请假", "personal", "group"],
+      ["团队的手机号是公开的客服热线", "sensitive", "group"],
+      ["周一会议已决定下周改到周三", "ok", "group"],
+      ["我下周要去上海", "ok", "direct"],
+    ];
+    for (const [body, reason, installationKind] of cases) {
+      const verdict = classifyAutoSediment(body, { installationKind });
+      expect([body, verdict.reason]).toEqual([body, reason]);
+      expect(verdict.eligible).toBe(reason === "ok");
+    }
+  });
+  test("a solution-labelled single-member Dream entry that states a rule or permission waits for a steward", () => {
+    expect(dream("dream_single_member", "solution", "以后部署前必须先跑 CI")).toMatchObject({ ...pending, confirmers: "steward" });
+    expect(dream("dream_single_member", "solution", "小明的账号密码是 123")).toMatchObject(pending);
+    expect(dream("dream_single_member", "solution", "大家以后都可以直接合并，无需审批")).toMatchObject(pending);
+    expect(dream("dream_single_member", "solution", "周一会议已决定下周改到周三")).toEqual(observation);
+  });
+  test("the label does not matter: a decision-labelled rule is pending, a multi-member rule fact is pending", () => {
+    expect(dream("dream_single_member", "decision", "我们团队一律用 pnpm")).toMatchObject(pending);
+    expect(dream("dream_fact", "decision", "我们团队一律用 pnpm")).toMatchObject({ ...pending, confirmers: "steward" });
+    expect(dream("dream_fact", "decision", "周一会议已决定下周改到周三")).toEqual(observation);
+    // kind stays a secondary conservative filter
+    expect(dream("dream_fact", "preference", "周一会议已决定下周改到周三")).toMatchObject(pending);
+  });
+  test("passive human-source proposals pass the same gate; a missing body is never eligible", () => {
+    expect(decideActivation({ source: "passive", scope: "group", proposerRole: null, provenance: "human_sources", kind: "decision", body: "我们团队一律用 pnpm" })).toMatchObject({ outcome: "pending", confirmers: "any_human" });
+    expect(decideActivation({ source: "passive", scope: "group", proposerRole: null, provenance: "human_sources", kind: "solution" })).toMatchObject(pending);
+    expect(classifyAutoSediment("周一会议已决定下周改到周三", group).eligible).toBe(true);
   });
 });

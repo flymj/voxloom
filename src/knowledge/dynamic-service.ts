@@ -9,6 +9,7 @@ import {
   type MemoryEntry,
 } from "./memory-lifecycle.ts";
 import {
+  classifyAutoSediment,
   decideActivation,
   type ProposalProvenance,
   type InstallationKind,
@@ -150,15 +151,16 @@ export class DynamicKnowledgeService {
       issue: "问题线索",
     };
     const sourceMessageIds = input.sourceMessageIds ?? [];
+    const content = `${labels[kind]}：${question}\n\n处理结果：${answer}`;
     return {
       origin,
       sourceRuntimeRunId: bounded(input.sourceRuntimeRunId, "source Runtime run", 512),
       kind,
       sourceMessageIds,
       // `沉淀一下` is already a member-driven confirmation flow: it stays pending.
-      ...this.#automaticActivation(origin === "explicit_distill" ? "none" : sourceMessageIds, kind),
+      ...this.#automaticActivation(origin === "explicit_distill" ? "none" : sourceMessageIds, kind, `${question.slice(0, 120)}\n${content}`),
       title: question.slice(0, 120),
-      content: `${labels[kind]}：${question}\n\n处理结果：${answer}`,
+      content,
       proposerActorId: input.proposerActorId ?? null,
       createdByAgentId: input.createdByAgentId ?? null,
       learning: {
@@ -172,7 +174,7 @@ export class DynamicKnowledgeService {
   /** Test and seeding helper: a pending observer-style proposal. */
   proposeExtracted(input: ExtractedDynamicProposalInput): MemoryEntry {
     // Seeding helper: always a pending proposal, whatever the provenance.
-    const { activate: _activate, ...pending } = this.#extracted(input);
+    const { activate: _activate, autoSediment: _gate, ...pending } = this.#extracted(input);
     const result = this.store.memory().create(pending);
     const entry = created(result);
     if (entry === null) throw new Error(`dynamic proposal ${result.outcome}`);
@@ -192,16 +194,17 @@ export class DynamicKnowledgeService {
    * expiring observations; everything else keeps the pending cell. Provenance
    * is read from the stored messages, never from the model's claim.
    */
-  #automaticActivation(sources: readonly string[] | "none", kind: string): { activate?: { tier: "observation"; use: MemoryUse } } {
+  #automaticActivation(sources: readonly string[] | "none", kind: string, body: string): { activate?: { tier: "observation"; use: MemoryUse }; autoSediment?: string } {
     const provenance: ProposalProvenance = sources !== "none" && this.store.memory().hasHumanInboundSource(sources) ? "human_sources" : "none";
-    const decision = decideActivation({ source: "passive", scope: "group", proposerRole: null, provenance, kind });
-    return decision.outcome === "active" && decision.tier === "observation" ? { activate: { tier: "observation", use: decision.use } } : {};
+    const decision = decideActivation({ source: "passive", scope: "group", proposerRole: null, provenance, kind, body, installationKind: "group" });
+    const gate = provenance === "human_sources" ? { autoSediment: classifyAutoSediment(body, { installationKind: "group" }).reason } : {};
+    return decision.outcome === "active" && decision.tier === "observation" ? { activate: { tier: "observation", use: decision.use }, ...gate } : gate;
   }
 
   #extracted(input: ExtractedDynamicProposalInput) {
     return {
       // A raw transcript fallback needs an operator edit first: never automatic.
-      ...this.#automaticActivation((input.contentForm ?? (input.origin === "observer_fallback" ? "transcript" : "summary")) === "transcript" ? "none" : input.sourceMessageIds, input.kind),
+      ...this.#automaticActivation((input.contentForm ?? (input.origin === "observer_fallback" ? "transcript" : "summary")) === "transcript" ? "none" : input.sourceMessageIds, input.kind, `${input.title}\n${input.content}`),
       origin: input.origin ?? "observer",
       sourceRuntimeRunId: bounded(input.sourceRuntimeRunId, "source Runtime run", 512),
       kind: input.kind,
@@ -231,7 +234,9 @@ export class DynamicKnowledgeService {
     source: "dream_fact" | "dream_convention" | "dream_single_member";
     installationKind: InstallationKind;
   }): MemoryEntry | null {
-    const decision = decideActivation({ source: input.source, scope: "group", proposerRole: null });
+    const body = `${input.title}\n${input.content}`;
+    const decision = decideActivation({ source: input.source, scope: "group", proposerRole: null, kind: input.kind, body, installationKind: input.installationKind });
+    const gate = input.source === "dream_convention" ? {} : { autoSediment: classifyAutoSediment(body, { installationKind: input.installationKind }).reason };
     if (decision.outcome === "reject") return null;
     const result = this.store.memory().create({
       origin: "dream",
@@ -242,6 +247,7 @@ export class DynamicKnowledgeService {
       content: bounded(input.content, "dynamic content", 64_000),
       sourceMessageIds: input.sourceMessageIds,
       learning: { sourceForgetEpoch: input.sourceForgetEpoch },
+      ...gate,
       ...(decision.outcome === "active" ? { activate: { tier: decision.tier, use: decision.use } } : {}),
       createdAt: input.createdAt,
     });
