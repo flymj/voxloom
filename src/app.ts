@@ -133,6 +133,31 @@ export async function createAppStreamSendPort(options: {
   };
 }
 
+/** The production card visibility resolver, shared by live delivery and recovery. */
+export function createAppStreamVisibility(ledger: ChannelTaskLedger, accountEnabled: (userId: string) => boolean, requestRevoked: (requestId: string) => boolean): StreamDeliveryPumpPorts["visibility"] {
+  return (streamId) => {
+    const record = ledger.streamRecord(streamId);
+    if (record === null) return { conversationKind: "direct", tainted: true, epoch: 0, approvalActive: false, recipientAddressable: false };
+    const recipientAddressable = record.recipient !== null;
+    const intake = ledger.getIntake(record.intakeId);
+    if (intake === null || intake.userId === null) return { conversationKind: record.conversationKind, tainted: true, epoch: 0, approvalActive: false, recipientAddressable };
+    // Persisted admission scope is authoritative, including after share edits or a restart.
+    const session = intake.scopeKey === null
+      ? ledger.openSession({ userId: intake.userId, agentOwnerId: intake.agentOwnerId, agentId: intake.agentId, connectionScope: intake.connectionScope, conversationId: intake.conversationId })
+      : ledger.getSession(intake.scopeKey);
+    if (session === null) return { conversationKind: record.conversationKind, tainted: true, epoch: 0, approvalActive: false, recipientAddressable };
+    const revoked = intake.requestId !== null && requestRevoked(intake.requestId);
+    const enabled = accountEnabled(intake.userId);
+    return {
+      conversationKind: record.conversationKind,
+      tainted: session.taintedAt !== null || (intake.requestId !== null && ledger.requestUsedKnowledge(intake.userId, intake.requestId)),
+      epoch: session.epoch,
+      approvalActive: intake.state === "settled" && intake.outcome === "task" && enabled && !revoked,
+      recipientAddressable,
+    };
+  };
+}
+
 export function createAppStreamDeliveryPump(options: Omit<StreamDeliveryPumpPorts, "ledger" | "trace"> & { dataRoot: string; ledger: ChannelTaskLedger }): StreamDeliveryPump {
   const diagnostics: Record<string, { title: string; code: string }> = {
     "channel.stream_tick_failed": { title: "流式投递这一轮失败", code: "stream_tick_failed" },
@@ -1206,23 +1231,7 @@ export class AppHost {
           replyStarted: (record, window) => replyReactions?.stream(record, window) ?? Promise.resolve(),
           // A workbench conversation's stream is a live preview of the answer; its stored messages are delivered separately.
           preview: (record) => ledger.getIntake(record.intakeId)?.provider === "workbench",
-          visibility: (streamId) => {
-            const record = ledger.streamRecord(streamId);
-            if (record === null) return { conversationKind: "direct", tainted: true, epoch: 0, approvalActive: false, recipientAddressable: false };
-            const recipientAddressable = record.recipient !== null;
-            const intake = ledger.getIntake(record.intakeId);
-            if (intake === null || intake.userId === null) return { conversationKind: record.conversationKind, tainted: true, epoch: 0, approvalActive: false, recipientAddressable };
-            const session = ledger.openSession({ userId: intake.userId, agentOwnerId: intake.agentOwnerId, agentId: intake.agentId, connectionScope: intake.connectionScope, conversationId: intake.conversationId });
-            const revoked = intake.requestId !== null && personalRequestRevoked(paths.root, intake.requestId) === true;
-            const enabled = registry.accounts().getUser(intake.userId)?.enabled === true;
-            return {
-              conversationKind: record.conversationKind,
-              tainted: session.taintedAt !== null || (intake.requestId !== null && ledger.requestUsedKnowledge(intake.userId, intake.requestId)),
-              epoch: session.epoch,
-              approvalActive: intake.state === "settled" && intake.outcome === "task" && enabled && !revoked,
-              recipientAddressable,
-            };
-          },
+          visibility: createAppStreamVisibility(ledger, userId => registry.accounts().getUser(userId)?.enabled === true, requestId => personalRequestRevoked(paths.root, requestId) === true),
         });
         streamPump.start();
       }
