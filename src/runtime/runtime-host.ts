@@ -464,7 +464,7 @@ export interface RuntimeRunOptions {
 
 export interface QuestionMatch {
   matched: boolean;
-  reason: "bound_to_sender" | "unbound_legacy" | "other_asker_excluded" | "none" | "ambiguous";
+  reason: "bound_to_sender" | "run_asker" | "unbound_legacy" | "no_asker_rejected" | "other_asker_excluded" | "none" | "ambiguous";
   excluded: number;
 }
 
@@ -1157,7 +1157,7 @@ export class RuntimeHost implements CodingRuntimePort {
         return true;
       }
     }
-    const match = await this.#matchPendingQuestions(session.runtimeSessionId, questions, askerSubjectId);
+    const match = await this.#matchPendingQuestions(session.runtimeSessionId, questions, askerSubjectId, sessionScopeId);
     if (correlationId !== undefined) {
       this.#questionMatches.set(correlationId, { matched: match.pending.length === 1, reason: match.reason, excluded: match.excluded });
       if (this.#questionMatches.size > 256) this.#questionMatches.delete(this.#questionMatches.keys().next().value!);
@@ -1166,30 +1166,46 @@ export class RuntimeHost implements CodingRuntimePort {
   }
 
   /**
-   * Pending questions that this asker may answer: a question bound to another asker is excluded; a question without a
-   * binding (legacy, routine, self-task) keeps the session-scope behaviour.
+   * Pending questions that this asker may answer. The Run's persisted `asker_subject_id` is the authority (a binding is
+   * only a cache of it): a question whose Run names an asker is matchable by that asker alone. A Run without an asker
+   * (older Runs, routines, personal tasks) is matchable only in a legacy per-sender scope, whose key proves the asker;
+   * never in the shared installation scope. Callers without an asker (routines, self-tasks) keep scope matching.
    */
-  async #matchPendingQuestions(runtimeSessionId: string, questions: Record<string, unknown>[], askerSubjectId: string | undefined): Promise<{
+  async #matchPendingQuestions(runtimeSessionId: string, questions: Record<string, unknown>[], askerSubjectId: string | undefined, sessionScopeId?: string): Promise<{
     pending: Record<string, unknown>[]; reason: QuestionMatch["reason"]; excluded: number;
   }> {
-    const all = await this.#pendingQuestions(runtimeSessionId, questions);
-    const registry = this.#sessionStore instanceof Registry ? this.#sessionStore : null;
-    if (registry === null || askerSubjectId === undefined) {
-      return { pending: all, reason: all.length === 0 ? "none" : all.length > 1 ? "ambiguous" : "unbound_legacy", excluded: 0 };
+    const all = await this.#pendingQuestionRuns(runtimeSessionId, questions);
+    if (askerSubjectId === undefined || askerSubjectId === "") {
+      const reason = all.length === 0 ? "none" : all.length > 1 ? "ambiguous" : "unbound_legacy";
+      return { pending: all.map(item => item.question), reason, excluded: 0 };
     }
-    const bindings = new Map(registry.listPendingQuestionBindings(runtimeSessionId).map(b => [`${b.runtimeRunId}\u0000${b.questionId}`, b]));
+    const registry = this.#sessionStore instanceof Registry ? this.#sessionStore : null;
+    let bindings = new Map<string, { askerSubjectId: string }>();
+    try {
+      bindings = new Map((registry?.listPendingQuestionBindings(runtimeSessionId) ?? []).map(b => [`${b.runtimeRunId}\u0000${b.questionId}`, b]));
+    } catch { /* the binding is only an index of the Run's asker */ }
+    // A per-sender key (`<installation>:foreground:<sender>[:public-read]`) proves who may answer a Run without an asker.
+    const scopeSender = sessionScopeId === undefined ? undefined
+      : /^[^:]+:foreground:(.+?)(?::public-read)?$/u.exec(sessionScopeId)?.[1];
     const pending: Record<string, unknown>[] = [];
     let excluded = 0;
     let bound = 0;
-    for (const question of all) {
+    let fromRun = 0;
+    let rejected = 0;
+    for (const { question, runAsker } of all) {
       const binding = bindings.get(`${String(question.run_id)}\u0000${String(question.question_id)}`);
-      if (binding !== undefined && binding.askerSubjectId !== askerSubjectId) { excluded += 1; continue; }
-      if (binding !== undefined) bound += 1;
+      const owner = binding?.askerSubjectId ?? (runAsker === "" ? undefined : runAsker);
+      if (owner !== undefined) {
+        if (owner !== askerSubjectId) { excluded += 1; continue; }
+        if (binding !== undefined) bound += 1; else fromRun += 1;
+      } else if (scopeSender !== undefined && scopeSender === askerSubjectId) {
+        // legacy per-sender scope: the key proves the asker (reported as unbound_legacy)
+      } else { rejected += 1; excluded += 1; continue; }
       pending.push(question);
     }
     const reason: QuestionMatch["reason"] = pending.length > 1 ? "ambiguous"
-      : pending.length === 1 ? (bound === 1 ? "bound_to_sender" : "unbound_legacy")
-      : excluded > 0 ? "other_asker_excluded" : "none";
+      : pending.length === 1 ? (bound === 1 ? "bound_to_sender" : fromRun === 1 ? "run_asker" : "unbound_legacy")
+      : rejected > 0 && excluded === rejected ? "no_asker_rejected" : excluded > 0 ? "other_asker_excluded" : "none";
     return { pending, reason, excluded };
   }
 
@@ -1205,7 +1221,7 @@ export class RuntimeHost implements CodingRuntimePort {
         this.#sessionStore.recordPendingQuestionBinding({ runtimeRunId, questionId: question.question_id, installationId,
           runtimeSessionId, inboxId: input.correlationId, askerSubjectId: input.askerSubjectId });
       }
-    } catch { /* the binding is an isolation refinement; without it the question keeps session-scope matching */ }
+    } catch (error) { console.warn(`pending question binding failed (ownership still follows the Run asker): ${error instanceof Error ? error.message : String(error)}`); }
   }
 
   /** Query the immutable submission identity before dispatcher resolves a live Agent. */
@@ -2308,7 +2324,7 @@ export class RuntimeHost implements CodingRuntimePort {
       return { runtimeRunId: requiredText(question.run_id, "question run_id"), questionContinuation: true,
         assertScope: await this.#knowledgeRunCheck(input, record(parent.run, "question run"), false) };
     }
-    const pendingQuestions = (await this.#matchPendingQuestions(runtimeSessionId, questions, input.askerSubjectId)).pending;
+    const pendingQuestions = (await this.#matchPendingQuestions(runtimeSessionId, questions, input.askerSubjectId, input.sessionScopeId)).pending;
     if (pendingQuestions.length > 1) {
       throw new RuntimeHostError("runtime_question_ambiguous", "This asker has multiple unanswered Runtime questions", false);
     }
@@ -2875,6 +2891,10 @@ export class RuntimeHost implements CodingRuntimePort {
   }
 
   async #questionRunStatus(runtimeSessionId: string, question: Record<string, unknown>): Promise<string> {
+    return (await this.#questionRun(runtimeSessionId, question)).status;
+  }
+
+  async #questionRun(runtimeSessionId: string, question: Record<string, unknown>): Promise<{ status: string; runAsker: string }> {
     const runId = requiredText(question.run_id, "question run_id");
     const result = await this.#dispatchResult("runtime.coding.get_run", { run_id: runId });
     const run = record(result.run, "question Run");
@@ -2883,7 +2903,23 @@ export class RuntimeHost implements CodingRuntimePort {
       run.run_id !== runId || run.session_id !== runtimeSessionId ||
       run.task_id !== question.task_id || task.task_id !== question.task_id
     ) throw runtimeContractError("Runtime question belongs to a different Run or session");
-    return requiredText(task.status, "question Run status");
+    return {
+      status: requiredText(task.status, "question Run status"),
+      runAsker: typeof run.asker_subject_id === "string" ? run.asker_subject_id : "",
+    };
+  }
+
+  async #pendingQuestionRuns(
+    runtimeSessionId: string,
+    questions: Record<string, unknown>[],
+  ): Promise<Array<{ question: Record<string, unknown>; runAsker: string }>> {
+    const pending: Array<{ question: Record<string, unknown>; runAsker: string }> = [];
+    for (const question of questions) {
+      if (question.status !== "open") continue;
+      const run = await this.#questionRun(runtimeSessionId, question);
+      if (run.status === "waiting_user") pending.push({ question, runAsker: run.runAsker });
+    }
+    return pending;
   }
 
   async #pendingQuestions(

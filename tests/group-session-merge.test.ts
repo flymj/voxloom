@@ -232,6 +232,54 @@ test("a question asked under the old per-sender key is still answered in that se
   expect(h.traceOf(inbox).filter(step => step.kind === "question.match").map(step => (step.detail as { scope: string }).scope)).toEqual(["installation", "legacy_sender"]);
 });
 
+test("M6 rollback: with per_sender a pending question of alice in the shared session is answered there; bob's message does not", async () => {
+  process.env["VOXLOOM_GROUP_SESSION_MODE"] = "per_sender";
+  const h = tracedWorld();
+  const installationId = h.installation.installationId;
+  const sharedScope = `${installationId}:foreground`;
+  const asked: Array<{ scope: string; asker: string | undefined }> = [];
+  Object.assign(h.f.runtime, {
+    // The shared session holds a question of alice's Run (the Run's asker is the authority).
+    async hasPendingQuestion(scope: string, _id?: string, _epoch?: number, asker?: string) {
+      asked.push({ scope, asker });
+      return scope === sharedScope && asker === "alice";
+    },
+    takeQuestionMatch() { return { matched: true, reason: "run_asker", excluded: 0 }; },
+  });
+  const dispatcher = h.make();
+  const aliceInbox = h.f.acceptMention("group-a", "m-a", "格式 A", "alice");
+  await dispatcher.tick(1_000);
+  const bobInbox = h.f.acceptMention("group-a", "m-b", "我也问一个", "bob");
+  await dispatcher.tick(1_001);
+
+  // Primary (per-sender key) first, then the shared key read-only.
+  expect(asked).toEqual([
+    { scope: `${installationId}:foreground:alice`, asker: "alice" }, { scope: sharedScope, asker: "alice" },
+    { scope: `${installationId}:foreground:bob`, asker: "bob" }, { scope: sharedScope, asker: "bob" },
+  ]);
+  const [alice, bob] = h.f.runtime.calls;
+  expect(alice).toMatchObject({ correlationId: aliceInbox, sessionScopeId: sharedScope, allowQuestionReply: true, sessionConcurrency: GROUP_SESSION_MAX_PARALLEL_RUNS });
+  expect(bob).toMatchObject({ correlationId: bobInbox, sessionScopeId: `${installationId}:foreground:bob` });
+  expect(bob!.sessionConcurrency).toBeUndefined();
+  expect(h.traceOf(aliceInbox).filter(step => step.kind === "question.match").map(step => (step.detail as { scope: string }).scope)).toEqual(["sender", "shared_alternate"]);
+});
+
+test("M6 mirror: in shared mode a question left in alice's per-sender session is still answered there", async () => {
+  const h = tracedWorld();
+  const installationId = h.installation.installationId;
+  const legacyScope = legacySenderSessionScopeId(installationId, "alice");
+  Object.assign(h.f.runtime, {
+    async hasPendingQuestion(scope: string, _id?: string, _epoch?: number, asker?: string) { return scope === legacyScope && asker === "alice"; },
+    takeQuestionMatch() { return { matched: true, reason: "unbound_legacy", excluded: 0 }; },
+  });
+  const dispatcher = h.make();
+  h.f.acceptMention("group-a", "m-a", "格式 A", "alice");
+  await dispatcher.tick(1_000);
+  h.f.acceptMention("group-a", "m-b", "bob asks", "bob");
+  await dispatcher.tick(1_001);
+  expect(h.f.runtime.calls.map(call => call.sessionScopeId)).toEqual([legacyScope, `${installationId}:foreground`]);
+});
+
 // ---- hard gate 5: replay uses the recorded session -------------------------------------------------------------
 
 test("an in-flight inbox replays against the session its frozen admission recorded, never the recomputed key", async () => {

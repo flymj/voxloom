@@ -1143,20 +1143,25 @@ export class Dispatcher {
         const questionMatch = this.#runtime.takeQuestionMatch?.(inbox.inboxId);
         if (questionMatch !== undefined) trace?.step("question.match", "待答问题匹配", { ...questionMatch, scope: scopeKind(sessionScopeId, installation.installationId) });
       }
-      // Merge transition: a question asked under the old per-sender key is still answered, in its own session.
-      // Read-only: the reply is submitted to that session; nothing new is ever started there.
-      if (roomPrompt === null && !hasPendingForegroundQuestion && admission === null && event.conversationKind === "group" && groupShared) {
-        const legacyScopeId = legacySenderSessionScopeId(installation.installationId, event.senderId) + publicReadSuffix;
-        if (await this.#runtime.hasPendingQuestion?.(legacyScopeId, inbox.inboxId, memoryStore?.memory().forgetEpoch(), event.senderId) ?? false) {
-          sessionScopeId = legacyScopeId;
+      // Transition in both directions (merge and rollback): the other group key is consulted read-only, after the primary one.
+      // The reply is submitted to that session; nothing new is ever started there. Ownership is the Run's asker (M1).
+      if (roomPrompt === null && !hasPendingForegroundQuestion && admission === null && event.conversationKind === "group") {
+        const alternate = groupShared
+          ? { scopeId: legacySenderSessionScopeId(installation.installationId, event.senderId) + publicReadSuffix, kind: "legacy_sender" as const }
+          : { scopeId: `${installation.installationId}:foreground${publicReadSuffix}`, kind: "shared_alternate" as const };
+        if (alternate.scopeId !== sessionScopeId &&
+          (await this.#runtime.hasPendingQuestion?.(alternate.scopeId, inbox.inboxId, memoryStore?.memory().forgetEpoch(), event.senderId) ?? false)) {
+          sessionScopeId = alternate.scopeId;
           hasPendingForegroundQuestion = true;
-          const legacyMatch = this.#runtime.takeQuestionMatch?.(inbox.inboxId);
-          trace?.step("question.match", "待答问题匹配", { ...(legacyMatch ?? { matched: true }), scope: "legacy_sender" });
+          const alternateMatch = this.#runtime.takeQuestionMatch?.(inbox.inboxId);
+          trace?.step("question.match", "待答问题匹配", { ...(alternateMatch ?? { matched: true }), scope: alternate.kind });
         } else {
           this.#runtime.takeQuestionMatch?.(inbox.inboxId);
         }
       }
-      const sessionConcurrency = groupShared && event.conversationKind === "group" && sessionScopeId === sharedScopeId
+      // The shared group session is always addressed with its ceiling, also when a rolled-back deployment answers into it.
+      const sessionConcurrency = event.conversationKind === "group" && sessionScopeId === `${installation.installationId}:foreground${publicReadSuffix}` &&
+          (groupShared || hasPendingForegroundQuestion || (admission !== null && event.senderId.trim() !== ""))
         ? GROUP_SESSION_MAX_PARALLEL_RUNS : undefined;
       // The suspended Run already owns its original images. A text answer must
       // not look like a fresh upload to the text-only question reply RPC.
