@@ -23,6 +23,7 @@ import {
   type ChannelConnection,
   type ChannelEvent,
   type CodingWorkspaceDefinition,
+  type ContextManifest,
   type ConversationInstallation,
   type GroupShareMode,
   type InstallationSharedMcpServer,
@@ -85,7 +86,7 @@ function foregroundInstallationId(scope: string): string | null {
   return /^([^:]+):foreground(?::|$)/u.exec(scope)?.[1] ?? null;
 }
 
-export const REGISTRY_SCHEMA_VERSION = 76;
+export const REGISTRY_SCHEMA_VERSION = 77;
 const SCHEMA_VERSION = REGISTRY_SCHEMA_VERSION;
 const ROUTINE_CONTROL_SCHEMA = `
 CREATE TABLE IF NOT EXISTS routine_run_grants(
@@ -834,6 +835,18 @@ CREATE TABLE IF NOT EXISTS plugin_audit(
 );
 CREATE INDEX IF NOT EXISTS idx_plugin_audit_correlation ON plugin_audit(correlation_id, at);
 CREATE INDEX IF NOT EXISTS idx_plugin_audit_installation ON plugin_audit(installation_id, at);
+`;
+
+/** Per-Run context manifest (digests and sizes only, never block bodies). */
+const RUN_CONTEXT_MANIFEST_DDL = `
+CREATE TABLE IF NOT EXISTS run_context_manifests(
+  inbox_id TEXT PRIMARY KEY,
+  installation_id TEXT,
+  runtime_session_id TEXT,
+  runtime_run_id TEXT,
+  manifest_json TEXT NOT NULL,
+  created_at INTEGER NOT NULL
+);
 `;
 
 const GROUP_SHARING_ACTION = "installation.group_sharing";
@@ -3303,6 +3316,10 @@ export class Registry {
           // Per-installation Runtime text-wording guards (off by default).
           addColumnIfMissing(db, "installations", "text_guards", "TEXT NOT NULL DEFAULT '{}'");
           current = 76;
+        }
+        if (current === 76) {
+          db.exec(RUN_CONTEXT_MANIFEST_DDL);
+          current = 77;
         }
         if (current !== stored.version) {
           db.query("UPDATE schema_meta SET version=? WHERE singleton=1").run(current);
@@ -8300,6 +8317,31 @@ export class Registry {
     if (Number(changed.changes) !== 1) {
       throw new Error(`processing coding notification ${taskId} not found`);
     }
+  }
+
+  /** Upserts the manifest of one Runtime run submission (keyed by inbox id; a retried submission replaces it). */
+  recordRunContextManifest(input: { inboxId: string; installationId: string | null; manifest: ContextManifest }): void {
+    this.db.query(
+      `INSERT INTO run_context_manifests(inbox_id,installation_id,runtime_session_id,runtime_run_id,manifest_json,created_at)
+       VALUES(?,?,?,?,?,?)
+       ON CONFLICT(inbox_id) DO UPDATE SET installation_id=excluded.installation_id,runtime_session_id=excluded.runtime_session_id,
+         runtime_run_id=excluded.runtime_run_id,manifest_json=excluded.manifest_json`,
+    ).run(input.inboxId, input.installationId, input.manifest.runtimeSessionId, input.manifest.runtimeRunId, JSON.stringify(input.manifest), Date.now());
+  }
+
+  getRunContextManifest(inboxId: string): ContextManifest | null {
+    const row = this.db.query("SELECT manifest_json FROM run_context_manifests WHERE inbox_id=?").get(inboxId) as { manifest_json: string } | null;
+    return row === null ? null : JSON.parse(row.manifest_json) as ContextManifest;
+  }
+
+  /** How many of these Runtime runs belong to the given Runtime session. */
+  countRunsInRuntimeSession(runtimeRunIds: readonly string[], runtimeSessionId: string): number {
+    const ids = [...new Set(runtimeRunIds)];
+    if (ids.length === 0) return 0;
+    const row = this.db.query(
+      `SELECT COUNT(DISTINCT runtime_run_id) AS n FROM runs WHERE runtime_session_id=? AND runtime_run_id IN (${ids.map(() => "?").join(",")})`,
+    ).get(runtimeSessionId, ...ids) as { n: number };
+    return Number(row.n);
   }
 
   getRun(inboxId: string): RunReceipt | null {

@@ -27,7 +27,7 @@ import { assertAccountResourcePath } from "../accounts/tenant-layout.ts";
 import { RuntimeTelemetry } from "../telemetry/runtime-telemetry.ts";
 import { CompletionTelemetry } from "../telemetry/completion-collector.ts";
 import type { TelemetrySource } from "../telemetry/store.ts";
-import { TEXT_GUARD_KEYS, type AgentDefinition, type AgentSkillRef, type InstallationTextGuards, type RuntimeOutputEvent } from "../domain.ts";
+import { TEXT_GUARD_KEYS, type ContextManifest, type AgentDefinition, type AgentSkillRef, type InstallationTextGuards, type RuntimeOutputEvent } from "../domain.ts";
 import { AgentSkillStore } from "../skills/agent-skill-store.ts";
 import { builtinSkillIndex, hostSkillScopeRoots, readBuiltinSkill } from "../skills/host-skills.ts";
 import { materializeExtraSkillScope, type ExtraSkillScope, type SkillOwner } from "../skills/run-skill-scope.ts";
@@ -202,6 +202,13 @@ let activeHost = false;
 let releaseGitPolicy: (() => void) | null = null;
 
 export interface GenericRunInput {
+  /**
+   * Observation only (ContextManifest): the same texts as `instructions`, in the same order, with names. `instructions`
+   * stays the source of truth; nothing the model receives is derived from this field.
+   */
+  instructionBlocks?: ReadonlyArray<{ name: string; text: string }>;
+  /** Observation only: the recent-conversation window messages the caller put into `instructions`. */
+  sessionWindow?: ReadonlyArray<{ messageId: string; runtimeRunId: string | null; direction: string; bytes: number }>;
   /** Trusted prepared object only; executor strips this field from raw run/resume input. */
   pluginResources?: PreparedPluginRunResources;
   /** Host-only authority, passed through trusted in-process dispatch options; strip from external run input. */
@@ -404,6 +411,11 @@ export interface RuntimeRunOptions {
   onEvent?: (event: Record<string, unknown>) => void;
   /** Reports how the conversation's Runtime session was chosen. Best effort and synchronous: a throwing observer is ignored. */
   onSessionDecision?: (info: RuntimeSessionDecision) => void;
+  /**
+   * Observes the per-Run ContextManifest (block names, digests and sizes, never bodies) once the submission is
+   * assembled and before it is sent. Best effort and synchronous: a throwing observer is ignored.
+   */
+  onContextManifest?: (manifest: ContextManifest) => void;
 }
 
 export interface RuntimeSessionDecision {
@@ -1209,6 +1221,7 @@ export class RuntimeHost implements CodingRuntimePort {
     const admitted = frozen;
     // M4 steps 3–4, run only after lookup_submission missed: recheck the
     // frozen rows, persist the manifest, then render what is submitted.
+    let memorySections: string[] = [];
     const prepareSubmission = (): GenericRunInput => {
       if (memory === undefined || admitted === null || admitted.admissionFormat !== "m4" || admitted.admissionSeq === null) {
         return { ...input, instructions: resolveMemorySlot(input.instructions, []) };
@@ -1221,6 +1234,7 @@ export class RuntimeHost implements CodingRuntimePort {
       const checked = memory.recheck(input.correlationId, admitted.admissionSeq);
       registry!.writeSubmitManifest(input.correlationId, admitted.clientRequestId, { admission_seq: admitted.admissionSeq, candidate_ids: checked.candidateIds });
       this.onAfterManifest?.(input.correlationId);
+      memorySections = checked.sections;
       return { ...input, instructions: resolveMemorySlot(input.instructions, checked.sections) };
     };
     const telemetryKey = { runtimeSessionId: session.runtimeSessionId, clientRequestId };
@@ -1256,7 +1270,12 @@ export class RuntimeHost implements CodingRuntimePort {
       // rebound, so the record the admission was frozen from still exists).
       const sessionRecord = "repositoryId" in session ? session : registry!.getRuntimeSession(session.sessionScopeId);
       if (sessionRecord === null) throw runtimeContractError("Frozen admission has no recoverable session record");
-      submitted = await this.#lookupOrSubmit(session.runtimeSessionId, sessionRecord.repositoryId, clientRequestId, input, prepareSubmission, prepareTelemetry);
+      const observeManifest = (prepared: GenericRunInput, hostBlocks: ReadonlyArray<{ name: string; text: string }>, params: Record<string, unknown>) =>
+        this.#observeContextManifest({
+          input: prepared, hostBlocks, params, memorySections, sessionRecord, runtimeSessionId: session.runtimeSessionId,
+          onContextManifest: options.onContextManifest,
+        });
+      submitted = await this.#lookupOrSubmit(session.runtimeSessionId, sessionRecord.repositoryId, clientRequestId, input, prepareSubmission, prepareTelemetry, observeManifest);
     }
     const runtimeRunId = submitted.runtimeRunId;
     const assertScope = submitted.assertScope;
@@ -2067,6 +2086,7 @@ export class RuntimeHost implements CodingRuntimePort {
     original: GenericRunInput,
     prepare?: () => GenericRunInput,
     beforeSubmission: () => unknown = () => {},
+    observeManifest?: (input: GenericRunInput, hostBlocks: ReadonlyArray<{ name: string; text: string }>, submitParams: Record<string, unknown>) => (runtimeRunId: string) => void,
   ): Promise<{ runtimeRunId: string; assertScope: (actual: unknown) => void; questionContinuation?: boolean }> {
     let input = original;
     const lookup = await this.#dispatch("runtime.coding.lookup_submission", {
@@ -2191,6 +2211,27 @@ export class RuntimeHost implements CodingRuntimePort {
     }
     const hostCapabilityBinding = firstBinding === undefined ? undefined : { ...firstBinding, grants: capabilityBindings.flatMap(binding => binding.grants) };
     const knowledge = await this.#prepareKnowledgeScope(input, repositoryId);
+    // Host-appended blocks are named so the ContextManifest can list them; the final text order is unchanged.
+    const hostBlocks: Array<{ name: string; text: string }> = [
+      { name: "awareness", text: commonAgentAwareness({
+        modelId: input.modelId,
+        revision: input.instructionRevision,
+        skillNames: [...(input.skills ?? []), ...(input.extraSkillScope?.refs.filter(ref => ref.origin === "agent") ?? [])].map(skill => skill.name),
+        ...(hostCapabilityBinding === undefined ? {} : { hostCapabilityBinding }),
+        ...(hostSkillBinding === undefined ? {} : { hostSkillBinding }),
+        skillSources: hostSkillBinding !== undefined && hostSkillBinding === input.hostSkillBinding ? "git" : "local_and_git",
+      }) },
+      ...(groupMemory === undefined ? [] : [{ name: "group_memory", text: groupMemory.instruction }]),
+      ...(robotPush === undefined ? [] : [{ name: "robot_push", text: robotPush.instruction }]),
+      ...(routine === undefined ? [] : [{ name: "routine", text: routine.instruction }]),
+      ...inboundFileInstructions(input.files).map(text => ({ name: "inbound_files", text })),
+    ];
+    const beforeKnowloom = [...input.instructions, ...hostBlocks.map(block => block.text)];
+    const withKnowloom = appendKnowloomInstruction(beforeKnowloom, knowledge.kbIds);
+    if (withKnowloom.length > beforeKnowloom.length) hostBlocks.push({ name: "knowloom", text: withKnowloom[withKnowloom.length - 1]! });
+    const webConfig = this.#runWebAccess(input) ? this.#webAccessConfig() : null;
+    const instructionTexts = appendWebAccessInstruction(withKnowloom, webConfig);
+    if (instructionTexts.length > withKnowloom.length) hostBlocks.push({ name: "web_access", text: instructionTexts[instructionTexts.length - 1]! });
     const submitParams: Record<string, unknown> = {
       skill_scope: skillScope,
       mcp_scope: knowledge.mcp_scope,
@@ -2207,27 +2248,7 @@ export class RuntimeHost implements CodingRuntimePort {
       access_mode: input.requestedCapabilities.includes("write")
         ? "controlled_write"
         : "read_only",
-      instructions: appendWebAccessInstruction(
-        appendKnowloomInstruction(
-          [
-            ...input.instructions,
-            commonAgentAwareness({
-              modelId: input.modelId,
-              revision: input.instructionRevision,
-              skillNames: [...(input.skills ?? []), ...(input.extraSkillScope?.refs.filter(ref => ref.origin === "agent") ?? [])].map(skill => skill.name),
-              ...(hostCapabilityBinding === undefined ? {} : { hostCapabilityBinding }),
-              ...(hostSkillBinding === undefined ? {} : { hostSkillBinding }),
-              skillSources: hostSkillBinding !== undefined && hostSkillBinding === input.hostSkillBinding ? "git" : "local_and_git",
-            }),
-            ...(groupMemory === undefined ? [] : [groupMemory.instruction]),
-            ...(robotPush === undefined ? [] : [robotPush.instruction]),
-            ...(routine === undefined ? [] : [routine.instruction]),
-            ...inboundFileInstructions(input.files),
-          ],
-          knowledge.kbIds,
-        ),
-        this.#runWebAccess(input) ? this.#webAccessConfig() : null,
-      ),
+      instructions: instructionTexts,
       negotiated_protocol_capabilities: [
         ...contracts.RUNTIME_INTENT_CAPABILITIES,
         ...intentResolution.RUNTIME_GOAL_CONTRACT_CAPABILITIES,
@@ -2255,6 +2276,8 @@ export class RuntimeHost implements CodingRuntimePort {
         data: item.dataBase64,
       }));
     }
+    let manifestAccepted: ((runtimeRunId: string) => void) | undefined;
+    try { manifestAccepted = observeManifest?.(input, hostBlocks, submitParams); } catch { /* observation never fails a run */ }
     beforeSubmission();
     const submitted = await this.#dispatchResult(
       "runtime.coding.submit_run",
@@ -2267,7 +2290,71 @@ export class RuntimeHost implements CodingRuntimePort {
     const runtimeRunId = this.#runIdFromResult(submitted);
     const run = record(submitted.run, "submitted Run");
     if (run.run_id !== runtimeRunId || run.session_id !== runtimeSessionId) throw runtimeContractError("Runtime returned a different Run");
+    try { manifestAccepted?.(runtimeRunId); } catch { /* observation never fails a run */ }
     return { runtimeRunId, assertScope: await this.#knowledgeRunCheck(input, run, true, input.correlationId) };
+  }
+
+  /**
+   * Builds the ContextManifest for a submission about to be sent, reports it and (with a Registry session store)
+   * persists it. Returns the callback that records the Runtime run id once the submit result is known.
+   */
+  #observeContextManifest(args: {
+    input: GenericRunInput;
+    hostBlocks: ReadonlyArray<{ name: string; text: string }>;
+    params: Record<string, unknown>;
+    memorySections: readonly string[];
+    sessionRecord: RuntimeSessionRecord;
+    runtimeSessionId: string;
+    onContextManifest: ((manifest: ContextManifest) => void) | undefined;
+  }): (runtimeRunId: string) => void {
+    const { input } = args;
+    const named = input.instructionBlocks !== undefined && input.instructionBlocks.length > 0
+      ? input.instructionBlocks.flatMap(block => block.name === "memory_sections_slot"
+        ? args.memorySections.map(text => ({ name: text.startsWith("MEMORY_RETRIEVAL") ? "memory_retrieval" : "memory_profile", text }))
+        : [block])
+      : input.instructions.map((text, index) => ({ name: `instruction_${index}`, text }));
+    const blocks = [...named, ...args.hostBlocks].map(block => ({
+      name: block.name,
+      digest: createHash("sha256").update(block.text, "utf8").digest("hex"),
+      bytes: Buffer.byteLength(block.text, "utf8"),
+    }));
+    const window = input.sessionWindow ?? [];
+    const registry = this.#sessionStore instanceof Registry ? this.#sessionStore : null;
+    const runIds = window.flatMap(message => message.runtimeRunId === null ? [] : [message.runtimeRunId]);
+    const memoryCount = (header: string) => args.memorySections
+      .filter(section => section.startsWith(header))
+      .reduce((total, section) => total + section.split("\n").filter(line => line.startsWith("- ")).length, 0);
+    const manifest: ContextManifest = {
+      schema: "voxloom.context-manifest.v1",
+      correlationId: input.correlationId,
+      runtimeSessionId: args.runtimeSessionId,
+      sessionGeneration: args.sessionRecord.generation,
+      runtimeRunId: null,
+      requestedMode: String(args.params.requested_mode ?? ""),
+      accessMode: String(args.params.access_mode ?? ""),
+      capabilitiesDigest: digest([...input.requestedCapabilities].sort().join(",")),
+      textGuards: TEXT_GUARD_KEYS.filter(key => input.chatIsolation !== true && input.textGuards?.[key] === true),
+      blocks,
+      sessionWindow: {
+        count: window.length,
+        bytes: window.reduce((total, message) => total + message.bytes, 0),
+        messageIds: window.map(message => message.messageId),
+        sameRuntimeSession: registry === null ? 0 : registry.countRunsInRuntimeSession(runIds, args.runtimeSessionId),
+      },
+      memory: { profile: memoryCount("MEMORY_PROFILE"), retrieval: memoryCount("MEMORY_RETRIEVAL") },
+      skills: (input.skills?.length ?? 0) + (input.extraSkillScope?.refs.length ?? 0),
+      mcpServers: (input.mcpServers?.length ?? 0) + (input.externalMcp?.servers.length ?? 0),
+      attachments: input.attachments?.length ?? 0,
+      files: input.files?.length ?? 0,
+      model: input.modelId,
+    };
+    const installationId = input.telemetry?.installationId ?? input.hostGrant?.installationId ?? null;
+    const persist = () => {
+      try { registry?.recordRunContextManifest({ inboxId: input.correlationId, installationId, manifest }); } catch { /* observation only */ }
+    };
+    try { args.onContextManifest?.(manifest); } catch { /* observation only */ }
+    persist();
+    return (runtimeRunId) => { manifest.runtimeRunId = runtimeRunId; persist(); };
   }
 
   /**

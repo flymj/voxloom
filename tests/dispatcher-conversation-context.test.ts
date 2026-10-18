@@ -242,3 +242,22 @@ test("a fresh image clarification reply is retained and reports the text-only li
   expect(output).toContain("请用文字补充必要信息");
   expect(fixture.registry.getInbox(inboxId)?.status).toBe("completed");
 });
+
+test("recentConversationWindow returns the included message ids and the same text as recentConversationContext", async () => {
+  const { recentConversationContext, recentConversationWindow } = await import("../src/dispatch/conversation-context.ts");
+  const { PublicPathPolicy } = await import("../src/presentation/public-path-policy.ts");
+  const rec = (messageId: string, direction: "inbound" | "assistant", text: string, runtimeRunId: string | null) => ({
+    messageId, retentionKey: null, inboxId: `inbox-${messageId}`, runtimeRunId, direction, messageType: "text",
+    actorId: "u", actorDisplayName: "U", text, occurredAt: 1, recordedAt: 1, expiresAt: 2,
+  });
+  const snapshot = [rec("m1", "inbound", "你好", null), rec("m2", "assistant", "收到", "run-2")];
+  const workspace = {} as never;
+  const policy = { sanitize: (text: string) => text } as unknown as InstanceType<typeof PublicPathPolicy>;
+  const window = recentConversationWindow(workspace, policy, "other", snapshot);
+  expect(window.messages).toEqual([
+    { messageId: "m1", runtimeRunId: null, direction: "inbound", bytes: 6 },
+    { messageId: "m2", runtimeRunId: "run-2", direction: "assistant", bytes: 6 },
+  ]);
+  expect(window.text).toBe(recentConversationContext(workspace, policy, "other", snapshot));
+  expect(recentConversationWindow(undefined, policy, "x")).toEqual({ text: null, messages: [] });
+});

@@ -102,7 +102,7 @@ import type { CodingTaskExecutor } from "../coding/task-scheduler.ts";
 import type { CodingTaskRecord } from "../coding/task-model.ts";
 import { IntakeRouter, type CodingRepositorySource } from "./intake-router.ts";
 import { conversationIdentityInstruction, serializeUntrustedConversationData } from "./conversation-identity.ts";
-import { recentConversationContext } from "./conversation-context.ts";
+import { recentConversationWindow } from "./conversation-context.ts";
 import { InboundMediaError, inboundMediaDiagnostic, inboundMediaFailureHint, type InboundMediaDiagnostic, type InboundMediaStage } from "../media/inbound-media-error.ts";
 import type { QcaDelegateProbe } from "../qca/delegate-roster.ts";
 import { canFrontConversation } from "../qca/remote-agent.ts";
@@ -1390,12 +1390,12 @@ export class Dispatcher {
             : null;
           return {
             epoch: snapshot?.epoch ?? null,
-            recent: roomPrompt === null ? recentConversationContext(
+            recentWindow: roomPrompt === null ? recentConversationWindow(
               workspace,
               this.#pathPolicy(installation),
               inbox.inboxId,
               snapshot?.recent,
-            ) : null,
+            ) : { text: null, messages: [] },
             coding: roomPrompt === null ? mainAgentCodingContext(
               workspace,
               this.#pathPolicy(installation),
@@ -1508,9 +1508,33 @@ export class Dispatcher {
         try {
           for (let assembly = 0; result === undefined; assembly += 1) {
             const foreground = assembleForeground();
-            const recentConversationInstruction = foreground.recent;
+            const recentConversationInstruction = foreground.recentWindow.text;
             const codingContextInstruction = foreground.coding;
             const unansweredInstruction = foreground.unanswered;
+            // Named instruction blocks (ContextManifest, observation only); `instructions` is their text in this order.
+            const instructionBlocks: Array<{ name: string; text: string }> = [
+              { name: "agent_instructions", text: agent.instructions },
+              ...(chatPushIntent === null && installation.webAccess === "off" ? [{ name: "ingress_web_off", text: INGRESS_WEB_OFF_INSTRUCTION }] : []),
+              ...(chatPushIntent === null && runPolicyInstruction(normalizeRunPolicy(installation.runPolicy)) !== null ? [{ name: "ingress_run_policy", text: runPolicyInstruction(normalizeRunPolicy(installation.runPolicy))! }] : []),
+              ...(publicReadConversation ? [{ name: "public_read_notice", text: "当前为共享会话的只读问答：知识库问答和读取已绑定的共享代码仓库不需要注册或绑定个人帐号。你可以使用本轮提供的只读工具核对代码后回答。不得修改文件、运行命令或使用个人插件凭据；需要这些操作时，明确说明本轮具体的能力限制，请用户明确提出使用个人账号的后续请求；不要断言用户没有连接账号。不要将普通知识或代码问题引导到帐号绑定。" }, { name: "public_read_scope", text: sharedOnlyGroup ? "本群为仅共享群：群内消息不会创建个人任务，也不会使用或绑定成员的个人账号能力。仅使用本群已授权的共享 MCP 工具；共享范围不足时在原群说明缺少的能力和需要的授权，不要要求成员注册或绑定，不要静默切换个人帐号或改发私聊，也不要承诺稍后执行。" : agentReadOnly ? SHARED_READ_AGENT_READ_ONLY_SENTENCE : event.conversationKind === "group" ? SHARED_READ_GROUP_SENTENCE : SHARED_READ_DIRECT_SENTENCE }] : []),
+              ...(agentWorkspaceScope === null ? [] : [{ name: "agent_workspace", text: agentWorkspaceInstruction(agentWorkspaceScope, { gitHosts: effectiveGitHosts(this.#paths!), taskId: inbox.inboxId }) }]),
+              ...this.#workbenchInstructions(event, agent).map((text) => ({ name: "workbench", text })),
+              ...(sharedRun === null ? [] : [{ name: "shared_mcp", text: sharedRun.instruction }]),
+              ...(sharedUnavailable ? [{ name: "shared_mcp_unavailable", text: SHARED_MCP_UNAVAILABLE_SENTENCE }] : []),
+              ...(skillLayers === null ? [] : [{ name: "skill_layers", text: skillLayers.awareness }]),
+              ...(knowledgeInstruction === null ? [] : [{ name: "knowledge", text: knowledgeInstruction }]),
+              ...(recentConversationInstruction === null ? [] : [{ name: "recent_conversation", text: recentConversationInstruction }]),
+              ...(codingContextInstruction === null ? [] : [{ name: "coding_context", text: codingContextInstruction }]),
+              ...(unansweredInstruction === null ? [] : [{ name: "unanswered_requests", text: unansweredInstruction }]),
+              ...(foreground.memory === null ? [] : [{ name: "memory_sections_slot", text: MEMORY_SECTIONS_SLOT }]),
+              ...(foreground.memberSettings === null ? [] : [{ name: "member_settings", text: foreground.memberSettings }]),
+              ...(authority.repositoryRoot === undefined &&
+                !(agentWorkspaceScope?.requestedCapabilities.includes("write") ?? false) ? [] : [{ name: "authorized_coding_autonomy", text: AUTHORIZED_CODING_AUTONOMY }]),
+              ...(foregroundAttachments.length > 0 && (event.attachments ?? []).length === 0
+                ? [{ name: "foreground_attachments_note", text: "本次附带的图像是同一发送者在本会话最近发送的历史图片，用于支持追问；不是本条消息新上传的图片。结合当前问题和文字历史阅读原图，不要声称用户本轮重新发送了图片。" }]
+                : []),
+              roomPrompt !== null ? { name: "room_prompt", text: roomPrompt.instruction } : { name: "conversation_identity", text: conversationIdentityInstruction(event, agent) },
+            ];
             try {
               const execute = (pluginResources?: import("../executor/plugin-resources.ts").PreparedPluginRunResources) => this.#runtime.run(
                 {
@@ -1568,30 +1592,9 @@ export class Dispatcher {
                   } : authority.repositoryRoot === undefined
                     ? {}
                     : { repositoryRoot: authority.repositoryRoot }),
-                  instructions:
-                    [
-                      agent.instructions,
-                      ...(chatPushIntent === null && installation.webAccess === "off" ? [INGRESS_WEB_OFF_INSTRUCTION] : []),
-                      ...(chatPushIntent === null && runPolicyInstruction(normalizeRunPolicy(installation.runPolicy)) !== null ? [runPolicyInstruction(normalizeRunPolicy(installation.runPolicy))!] : []),
-                      ...(publicReadConversation ? ["当前为共享会话的只读问答：知识库问答和读取已绑定的共享代码仓库不需要注册或绑定个人帐号。你可以使用本轮提供的只读工具核对代码后回答。不得修改文件、运行命令或使用个人插件凭据；需要这些操作时，明确说明本轮具体的能力限制，请用户明确提出使用个人账号的后续请求；不要断言用户没有连接账号。不要将普通知识或代码问题引导到帐号绑定。", sharedOnlyGroup ? "本群为仅共享群：群内消息不会创建个人任务，也不会使用或绑定成员的个人账号能力。仅使用本群已授权的共享 MCP 工具；共享范围不足时在原群说明缺少的能力和需要的授权，不要要求成员注册或绑定，不要静默切换个人帐号或改发私聊，也不要承诺稍后执行。" : agentReadOnly ? SHARED_READ_AGENT_READ_ONLY_SENTENCE : event.conversationKind === "group" ? SHARED_READ_GROUP_SENTENCE : SHARED_READ_DIRECT_SENTENCE] : []),
-                      ...(agentWorkspaceScope === null ? [] : [agentWorkspaceInstruction(agentWorkspaceScope, { gitHosts: effectiveGitHosts(this.#paths!), taskId: inbox.inboxId })]),
-                      ...this.#workbenchInstructions(event, agent),
-                      ...(sharedRun === null ? [] : [sharedRun.instruction]),
-                      ...(sharedUnavailable ? [SHARED_MCP_UNAVAILABLE_SENTENCE] : []),
-                      ...(skillLayers === null ? [] : [skillLayers.awareness]),
-                      ...(knowledgeInstruction === null ? [] : [knowledgeInstruction]),
-                      ...(recentConversationInstruction === null ? [] : [recentConversationInstruction]),
-                      ...(codingContextInstruction === null ? [] : [codingContextInstruction]),
-                      ...(unansweredInstruction === null ? [] : [unansweredInstruction]),
-                      ...(foreground.memory === null ? [] : [MEMORY_SECTIONS_SLOT]),
-                      ...(foreground.memberSettings === null ? [] : [foreground.memberSettings]),
-                      ...(authority.repositoryRoot === undefined &&
-                        !(agentWorkspaceScope?.requestedCapabilities.includes("write") ?? false) ? [] : [AUTHORIZED_CODING_AUTONOMY]),
-                      ...(foregroundAttachments.length > 0 && (event.attachments ?? []).length === 0
-                        ? ["本次附带的图像是同一发送者在本会话最近发送的历史图片，用于支持追问；不是本条消息新上传的图片。结合当前问题和文字历史阅读原图，不要声称用户本轮重新发送了图片。"]
-                        : []),
-                      roomPrompt?.instruction ?? conversationIdentityInstruction(event, agent),
-                    ],
+                  instructions: instructionBlocks.map((block) => block.text),
+                  instructionBlocks,
+                  sessionWindow: foreground.recentWindow.messages,
                   modelId: agent.modelId,
                   thinkingEffort: agent.thinkingEffort,
                   message: roomPrompt?.message ?? event.text,
@@ -1612,6 +1615,7 @@ export class Dispatcher {
                 {
                   afterSequence: delivery.afterSequence,
                   onEvent: (envelope) => runTrace.runtimeEvent(envelope),
+                  onContextManifest: (manifest) => runTrace.step("context.manifest", "上下文清单", { ...manifest, sessionWindow: { ...manifest.sessionWindow, messageIds: manifest.sessionWindow.messageIds.slice(0, 50) } }),
                   onSessionDecision: (info) => runTrace.step("runtime.session", "会话决策", { decision: info.decision, reason: info.reason, generation: info.generation }),
                   ...(this.#onRuntimeStarted === undefined ? {} : {
                     onStarted: (started: { runtimeSessionId: string; runtimeRunId: string }) => this.#onRuntimeStarted!(inbox.inboxId, started),

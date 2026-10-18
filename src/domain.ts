@@ -626,6 +626,31 @@ export function parseTextGuards(raw: unknown): InstallationTextGuards {
   };
 }
 
+/**
+ * Per-Run record of the context a Runtime run was given (correlation plane; observation only). Block bodies are never
+ * stored: only name, sha256 digest and byte size.
+ */
+export interface ContextManifest {
+  schema: "voxloom.context-manifest.v1";
+  correlationId: string;
+  runtimeSessionId: string;
+  sessionGeneration: number;
+  /** Filled once the submit result is known; null while the manifest is observed before submission. */
+  runtimeRunId: string | null;
+  requestedMode: string;
+  accessMode: string;
+  capabilitiesDigest: string;
+  textGuards: string[];
+  blocks: Array<{ name: string; digest: string; bytes: number }>;
+  sessionWindow: { count: number; bytes: number; messageIds: string[]; sameRuntimeSession: number };
+  memory: { profile: number; retrieval: number };
+  skills: number;
+  mcpServers: number;
+  attachments: number;
+  files: number;
+  model: string;
+}
+
 export function enabledTextGuards(guards: InstallationTextGuards): string[] {
   return TEXT_GUARD_KEYS.filter((key) => guards[key]);
 }

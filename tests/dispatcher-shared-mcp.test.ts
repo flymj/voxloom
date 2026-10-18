@@ -563,3 +563,17 @@ test("a default installation sends no text guards and traces an empty source lis
   expect(step.detail).toMatchObject({ source: "installation", enabled: [] });
 });
 
+test("the run input carries named instruction blocks equal to instructions, a session window, and a context.manifest trace step", async () => {
+  const h = setup({ shared: false });
+  h.f.registry.acceptEvent(h.event);
+  await h.dispatcher.tick();
+  const call = h.f.runtime.calls[0]!;
+  // The fake runtime resolves the memory slot (as the host does); every other block is verbatim.
+  expect(call.instructionBlocks!.filter(block => block.name !== "memory_sections_slot").map(block => block.text)).toEqual(call.instructions);
+  expect(call.instructionBlocks![0]!.name).toBe("agent_instructions");
+  expect(call.instructionBlocks!.at(-1)!.name).toBe("conversation_identity");
+  expect(call.sessionWindow).toEqual([]);
+  const step = h.traceOf(call.correlationId!).find(item => item.kind === "context.manifest")!;
+  expect(step.detail).toMatchObject({ schema: "voxloom.context-manifest.v1", correlationId: call.correlationId });
+  expect((step.detail as { blocks: Array<{ name: string }> }).blocks.map(block => block.name)).toContain("agent_instructions");
+});
