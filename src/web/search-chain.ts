@@ -19,7 +19,7 @@ export interface WebSearchChainResult {
 
 export const DEFAULT_PROVIDER_TIMEOUT_MS = 15_000;
 
-/** Exa, then Brave, each only when its key is configured; keyless Bing is always last. */
+/** Exa, then Brave, each only when its key is configured; keyless public search is last. */
 export function webSearchProviderChain(config: Pick<WebAccessConfig, "exaApiKey" | "braveApiKey">): WebSearchProvider[] {
   return [
     ...(config.exaApiKey ? ["exa" as const] : []),

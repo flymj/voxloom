@@ -58,7 +58,7 @@ export function webAccessToolInstruction(mode: WebAccessMode): string {
     ? "Exa Search, falling back to Brave Search when configured, then keyless search"
     : mode === "brave"
       ? "Brave Search, falling back to keyless search"
-      : "a keyless public search fallback";
+      : "keyless Exa public search, with Bing HTML fallback";
   return [
     "WEB ACCESS",
     `Web tools are available: web_search (${provider}) and web_fetch (readable text of one public page).`,

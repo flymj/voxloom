@@ -18,7 +18,7 @@ const TOOL_DESCRIPTORS = [
   {
     name: "web_search",
     description:
-      "Search the public web and return titles, URLs, and snippets. Uses Exa when an Exa key is configured, Brave Search when a Brave key is configured, otherwise a keyless HTML search fallback.",
+      "Search the public web and return titles, URLs, and snippets. Uses configured Exa or Brave Search, otherwise keyless Exa public search with Bing HTML fallback.",
     inputSchema: {
       type: "object",
       properties: {

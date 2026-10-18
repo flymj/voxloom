@@ -818,6 +818,8 @@ export class RuntimeHost implements CodingRuntimePort {
         dataDir: options.paths.runtimeDataDir,
         experience: "none",
         memoryTools: "disabled",
+        // VoxLoom owns the configured web backend and its per-run MCP selection.
+        nativeWebToolsEnabled: false,
         modelProviderConnection: provisionModelProviderConnection(options.paths.root),
       };
       const agentSkillManager = options.sessionStore instanceof Registry
@@ -873,6 +875,9 @@ export class RuntimeHost implements CodingRuntimePort {
         // Fail closed if an older Runtime silently ignores either host option.
         if (handle.context.experience !== "none" || handle.context.memoryTools !== "disabled") {
           throw new Error("Runtime does not enforce host memory isolation; agent-core 0.1.8 or later is required");
+        }
+        if (handle.context.nativeWebToolsEnabled !== false) {
+          throw new Error("Runtime does not enforce host web tool isolation; update agent-core");
         }
         if (process.env.VOXLOOM_ACCOUNT_WORKER !== "1") await assertPlatformModelsReady(options.paths.root);
         if(options.rootProcessRole && process.env.VOXLOOM_ACCOUNT_WORKER!=="1"){
