@@ -73,7 +73,7 @@ describe("foldEvent", () => {
     let state = foldEvent(initialStreamState(), logged(1, { kind: "status", code: "running" }));
     expect(state.status).toBe("running");
     state = foldEvent(state, logged(2, { kind: "stage", code: "tool_batch" }));
-    expect(state.stageText).toBe("正在调用工具");
+    expect(state.stageText).toBe("正在获取和核对任务所需信息");
     expect(state.cursor).toBe(2);
   });
 
@@ -158,7 +158,7 @@ describe("foldPage", () => {
       logged(4, { kind: "body.delta", outputId: "o1", delta: "text" }),
     ]);
     expect(state.status).toBe("running");
-    expect(state.stageText).toBe("正在处理下一步");
+    expect(state.stageText).toBe("正在核对已获取的信息，准备下一步处理");
     expect(state.candidate).toBe("text");
     expect(state.cursor).toBe(4);
   });

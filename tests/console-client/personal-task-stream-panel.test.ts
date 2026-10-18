@@ -77,7 +77,7 @@ describe("detail page live panel", () => {
   test("a live task mounts the panel and pages the event log once", async () => {
     const h = await openPage({ pages: { 0: withSource({ events: [logged(1, { kind: "status", code: "running" }), logged(2, { kind: "stage", code: "reply_started" })], next: 2 }) } });
     expect(eventCalls(h)).toEqual([pagePath(0), pagePath(2)]);
-    expect(panelText(h)).toContain("正在处理下一步");
+    expect(panelText(h)).toContain("正在核对已获取的信息，准备下一步处理");
     expect(panelText(h)).toContain("自动刷新中");
     expect(h.page.node.textContent).not.toContain("正在执行中");
   });
@@ -86,7 +86,7 @@ describe("detail page live panel", () => {
       0: withSource({ events: [logged(1, { kind: "stage", code: "tool_batch" }), logged(2, { kind: "body.start", outputId: "o1" }), logged(3, { kind: "body.delta", outputId: "o1", delta: "草稿" })], next: 3 }),
       3: withSource({ events: [logged(4, { kind: "body.commit", outputId: "o1", text: "最终回答" }), logged(5, { kind: "question", text: "哪个项目?" }), logged(6, { kind: "terminal", code: "completed", resultOutputId: "o1" })], next: null }),
     } });
-    expect(panelText(h)).toContain("正在调用工具"); expect(panelText(h)).toContain("最终回答");
+    expect(panelText(h)).toContain("正在获取和核对任务所需信息"); expect(panelText(h)).toContain("最终回答");
     expect(panelText(h)).toContain("哪个项目?"); expect(panelText(h)).toContain("本轮运行已结束");
     expect(panelText(h)).not.toContain("生成中");
   });

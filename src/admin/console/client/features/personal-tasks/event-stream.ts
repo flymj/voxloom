@@ -15,10 +15,10 @@ export type EventLoader = (after: number) => Promise<{ events: LoggedEventView[]
 
 /** Client-side copy of the server stage whitelist wording; unknown codes show raw. */
 export const STAGE_LABELS: Readonly<Record<string, string>> = {
-  run_started: "已开始执行",
-  tool_batch: "正在调用工具",
-  tool_batch_done: "工具调用完成",
-  reply_started: "正在处理下一步",
+  run_started: "已开始梳理请求，正在确认处理范围与可用资料",
+  tool_batch: "正在获取和核对任务所需信息",
+  tool_batch_done: "当前步骤已返回，正在检查结果",
+  reply_started: "正在核对已获取的信息，准备下一步处理",
 };
 
 export interface StreamViewState {
