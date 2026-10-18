@@ -9,7 +9,8 @@ coding tasks, actor attribution, or notification state.
 
 There is one kind of Agent: the general Agent (instructions, model, workspace
 directories, bound knowledge bases, Skills, MCP servers). Identity comes from the
-requester's plugin connections. It defaults to unbounded limits:
+requester's plugin connections. Agent limits default to unbounded; Runtime still
+applies its investigation safety boundaries:
 
 ```bash
 voxloom agent add \
@@ -25,6 +26,20 @@ uncertainty. Pass `--instructions` to customize or replace that behavior. Later
 built-in changes never rewrite an existing Agent revision.
 
 Optional limits:
+
+Runtime tracks repeated observations across commands and batches, excluding
+command echoes and other receipt metadata. Eight rounds without a new successful
+observation close further tool use and request a final synthesis. A run without
+an explicit model-turn limit also reaches a synthesis boundary after 128 model
+turns. These counters survive compaction and recovery; changing a command or
+resuming the same run does not restore the investigation budget. Reaching a
+boundary does not prove the task succeeded: the completion gate still checks the
+answer, and missing evidence leaves the task incomplete.
+
+Group tasks send a content-free acceptance receipt and at most one safe progress
+notice per minute. Final text, including a retained incomplete conclusion, uses
+the existing public/private delivery policy. Personal-data results never become
+group progress text.
 
 ```bash
 voxloom agent add \

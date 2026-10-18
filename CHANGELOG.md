@@ -47,6 +47,9 @@ Subtraction program (analysis: `docs/superpowers/specs/2026-10-17-voxloom-subtra
 
 ### Fixed
 
+- Bound investigations that keep changing commands without adding evidence. Runtime closes tool use for final synthesis after repeated observations or its unbounded-run safety budget; the budget survives compaction and recovery. Completion checks remain authoritative, and incomplete conclusions retain their failed task status and public/private delivery policy.
+- DingTalk group tasks receive durable, content-free acceptance and throttled progress notices. Normal tool turns retain their own status instead of appearing as provider errors.
+
 - R1: stale binding texts in the registration guide, group receipt and channel rejection table.
 - R6-2: the Console server tolerates a request without `requestIP`.
 - R10: regenerated the stale Workbench IME bundle.
