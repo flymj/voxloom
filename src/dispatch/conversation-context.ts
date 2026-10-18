@@ -10,7 +10,7 @@ const AUTHOR_LABEL_LIMIT = 120;
 export interface RecentConversationWindow {
   text: string | null;
   /** The messages whose text reached `text` (observation only; no bodies). `bytes` is the UTF-8 size of the rendered text. */
-  messages: Array<{ messageId: string; runtimeRunId: string | null; direction: "inbound" | "assistant"; bytes: number }>;
+  messages: Array<{ messageId: string; inboxId: string | null; runtimeRunId: string | null; direction: "inbound" | "assistant"; bytes: number }>;
 }
 
 export function recentConversationContext(
@@ -28,11 +28,15 @@ export function recentConversationWindow(
   policy: PublicPathPolicy,
   excludeInboxId: string,
   snapshot?: readonly ConversationMessageRecord[],
+  /** Drops messages (after the window is cut) that the Runtime session already holds; the rest renders as usual. */
+  exclude?: { inboxIds: ReadonlySet<string>; runtimeRunIds: ReadonlySet<string> },
 ): RecentConversationWindow {
   if (workspace === undefined) return { text: null, messages: [] };
   const messages = (snapshot ?? workspace.listRecentConversationMessages(12))
     .filter((message) => message.inboxId !== excludeInboxId)
-    .slice(-RECENT_MESSAGE_LIMIT);
+    .slice(-RECENT_MESSAGE_LIMIT)
+    .filter((message) => exclude === undefined ||
+      !((message.inboxId != null && exclude.inboxIds.has(message.inboxId)) || (message.runtimeRunId != null && exclude.runtimeRunIds.has(message.runtimeRunId))));
   const body: Array<{
     direction: "inbound" | "assistant";
     actor_display_name: string;
@@ -53,6 +57,7 @@ export function recentConversationWindow(
     });
     included.unshift({
       messageId: message.messageId,
+      inboxId: message.inboxId ?? null,
       runtimeRunId: message.runtimeRunId ?? null,
       direction: message.direction,
       bytes: Buffer.byteLength(text, "utf8"),

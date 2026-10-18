@@ -233,7 +233,7 @@ export class FakeRuntime {
       schema: "voxloom.context-manifest.v1", correlationId: input.correlationId, runtimeSessionId: "fake-session", sessionGeneration: 1, runtimeRunId: null,
       requestedMode: "plan", accessMode: "read_only", capabilitiesDigest: "fake", textGuards: [],
       blocks: (input.instructionBlocks ?? []).map(block => ({ name: block.name, digest: "fake", bytes: Buffer.byteLength(block.text, "utf8") })),
-      sessionWindow: { count: input.sessionWindow?.length ?? 0, bytes: 0, messageIds: (input.sessionWindow ?? []).map(message => message.messageId), sameRuntimeSession: 0 },
+      sessionWindow: { count: input.sessionWindow?.length ?? 0, bytes: 0, messageIds: (input.sessionWindow ?? []).map(message => message.messageId), sameRuntimeSession: 0, dedupedMessageIds: [] },
       memory: { profile: 0, retrieval: 0 }, skills: 0, mcpServers: 0, attachments: 0, files: 0, model: input.modelId,
     });
     this.cursors.push(options.afterSequence ?? 0);

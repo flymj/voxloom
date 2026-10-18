@@ -255,8 +255,8 @@ test("recentConversationWindow returns the included message ids and the same tex
   const policy = { sanitize: (text: string) => text } as unknown as InstanceType<typeof PublicPathPolicy>;
   const window = recentConversationWindow(workspace, policy, "other", snapshot);
   expect(window.messages).toEqual([
-    { messageId: "m1", runtimeRunId: null, direction: "inbound", bytes: 6 },
-    { messageId: "m2", runtimeRunId: "run-2", direction: "assistant", bytes: 6 },
+    { messageId: "m1", inboxId: "inbox-m1", runtimeRunId: null, direction: "inbound", bytes: 6 },
+    { messageId: "m2", inboxId: "inbox-m2", runtimeRunId: "run-2", direction: "assistant", bytes: 6 },
   ]);
   expect(window.text).toBe(recentConversationContext(workspace, policy, "other", snapshot));
   expect(recentConversationWindow(undefined, policy, "x")).toEqual({ text: null, messages: [] });

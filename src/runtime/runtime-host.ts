@@ -209,6 +209,20 @@ export interface GenericRunInput {
   instructionBlocks?: ReadonlyArray<{ name: string; text: string }>;
   /** Observation only: the recent-conversation window messages the caller put into `instructions`. */
   sessionWindow?: ReadonlyArray<{ messageId: string; runtimeRunId: string | null; direction: string; bytes: number }>;
+  /**
+   * Trusted, host-set: the channel subject id of the person whose message started this Run; never from model output.
+   * A Run that suspends on a Runtime question is bound to this asker; unset (routines, self-tasks) means no binding.
+   */
+  askerSubjectId?: string;
+  /**
+   * Trusted, host-set: the recent-conversation block in full and a variant without the messages the Runtime session
+   * already holds. The host swaps in `deduped.text` only when it reuses exactly `deduped.runtimeSessionId`.
+   */
+  recentConversation?: {
+    blockName: "recent_conversation";
+    full: string | null;
+    deduped: { runtimeSessionId: string; text: string | null; excludedMessageIds: string[] } | null;
+  };
   /** Trusted prepared object only; executor strips this field from raw run/resume input. */
   pluginResources?: PreparedPluginRunResources;
   /** Host-only authority, passed through trusted in-process dispatch options; strip from external run input. */
@@ -416,6 +430,12 @@ export interface RuntimeRunOptions {
    * assembled and before it is sent. Best effort and synchronous: a throwing observer is ignored.
    */
   onContextManifest?: (manifest: ContextManifest) => void;
+}
+
+export interface QuestionMatch {
+  matched: boolean;
+  reason: "bound_to_sender" | "unbound_legacy" | "other_asker_excluded" | "none" | "ambiguous";
+  excluded: number;
 }
 
 export interface RuntimeSessionDecision {
@@ -760,6 +780,7 @@ export class RuntimeHost implements CodingRuntimePort {
   readonly #paths: VoxLoomPaths;
   #skillInstallRuns: GroupSkillRunStore | null = null;
   readonly #sessionStore: RuntimeSessionStore;
+  readonly #questionMatches = new Map<string, QuestionMatch>();
   readonly #workspaces: Pick<WorkspaceManager, "open">;
   readonly #agentSkillManager: AgentSkillManagerService | null;
   readonly #hostSkillForwarding: inProcess.HostSkillManagementPort | undefined;
@@ -1077,7 +1098,14 @@ export class RuntimeHost implements CodingRuntimePort {
     );
   }
 
-  async hasPendingQuestion(sessionScopeId: string, correlationId?: string, currentForgetEpoch?: number): Promise<boolean> {
+  /** Why the last `hasPendingQuestion` for a correlation id answered as it did (read once by the dispatcher trace). */
+  takeQuestionMatch(correlationId: string): QuestionMatch | undefined {
+    const match = this.#questionMatches.get(correlationId);
+    this.#questionMatches.delete(correlationId);
+    return match;
+  }
+
+  async hasPendingQuestion(sessionScopeId: string, correlationId?: string, currentForgetEpoch?: number, askerSubjectId?: string): Promise<boolean> {
     const session = this.#sessionStore.getRuntimeSession(sessionScopeId);
     if (session === null || session.invalidatedAt !== null ||
       session.boundEpoch !== this.#sessionStore.getForegroundBindingEpoch(sessionScopeId)) return false;
@@ -1093,7 +1121,55 @@ export class RuntimeHost implements CodingRuntimePort {
         return true;
       }
     }
-    return (await this.#pendingQuestions(session.runtimeSessionId, questions)).length === 1;
+    const match = await this.#matchPendingQuestions(session.runtimeSessionId, questions, askerSubjectId);
+    if (correlationId !== undefined) {
+      this.#questionMatches.set(correlationId, { matched: match.pending.length === 1, reason: match.reason, excluded: match.excluded });
+      if (this.#questionMatches.size > 256) this.#questionMatches.delete(this.#questionMatches.keys().next().value!);
+    }
+    return match.pending.length === 1;
+  }
+
+  /**
+   * Pending questions that this asker may answer: a question bound to another asker is excluded; a question without a
+   * binding (legacy, routine, self-task) keeps the session-scope behaviour.
+   */
+  async #matchPendingQuestions(runtimeSessionId: string, questions: Record<string, unknown>[], askerSubjectId: string | undefined): Promise<{
+    pending: Record<string, unknown>[]; reason: QuestionMatch["reason"]; excluded: number;
+  }> {
+    const all = await this.#pendingQuestions(runtimeSessionId, questions);
+    const registry = this.#sessionStore instanceof Registry ? this.#sessionStore : null;
+    if (registry === null || askerSubjectId === undefined) {
+      return { pending: all, reason: all.length === 0 ? "none" : all.length > 1 ? "ambiguous" : "unbound_legacy", excluded: 0 };
+    }
+    const bindings = new Map(registry.listPendingQuestionBindings(runtimeSessionId).map(b => [`${b.runtimeRunId}\u0000${b.questionId}`, b]));
+    const pending: Record<string, unknown>[] = [];
+    let excluded = 0;
+    let bound = 0;
+    for (const question of all) {
+      const binding = bindings.get(`${String(question.run_id)}\u0000${String(question.question_id)}`);
+      if (binding !== undefined && binding.askerSubjectId !== askerSubjectId) { excluded += 1; continue; }
+      if (binding !== undefined) bound += 1;
+      pending.push(question);
+    }
+    const reason: QuestionMatch["reason"] = pending.length > 1 ? "ambiguous"
+      : pending.length === 1 ? (bound === 1 ? "bound_to_sender" : "unbound_legacy")
+      : excluded > 0 ? "other_asker_excluded" : "none";
+    return { pending, reason, excluded };
+  }
+
+  /** Binds the open questions of a Run that just suspended on the user to the person who started it. */
+  async #bindSuspendedQuestions(input: GenericRunInput, runtimeSessionId: string, runtimeRunId: string): Promise<void> {
+    if (!(this.#sessionStore instanceof Registry) || input.askerSubjectId === undefined || input.askerSubjectId === "") return;
+    try {
+      const installationId = /^([^:]+):foreground(?::|$)/u.exec(input.sessionScopeId)?.[1] ?? input.telemetry?.installationId ?? input.hostGrant?.installationId;
+      if (installationId === undefined) return;
+      const open = (await this.#sessionQuestions(runtimeSessionId)).filter(q => q.run_id === runtimeRunId && q.status === "open");
+      for (const question of open) {
+        if (typeof question.question_id !== "string") continue;
+        this.#sessionStore.recordPendingQuestionBinding({ runtimeRunId, questionId: question.question_id, installationId,
+          runtimeSessionId, inboxId: input.correlationId, askerSubjectId: input.askerSubjectId });
+      }
+    } catch { /* the binding is an isolation refinement; without it the question keeps session-scope matching */ }
   }
 
   /** Query the immutable submission identity before dispatcher resolves a live Agent. */
@@ -1194,7 +1270,27 @@ export class RuntimeHost implements CodingRuntimePort {
       // The frozen submission belongs to another input epoch: reassemble.
       throw new ForgetEpochChangedError("replay");
     }
-    const session = frozen ?? await this.#ensureSession(input, options.onSessionDecision);
+    const decisionHolder: { decision: RuntimeSessionDecision["decision"] | null } = { decision: null };
+    const session = frozen ?? await this.#ensureSession(input, (info) => {
+      decisionHolder.decision = info.decision;
+      options.onSessionDecision?.(info);
+    });
+    let dedupedMessageIds: string[] = [];
+    const dedupe = input.recentConversation?.deduped;
+    if (frozen === null && decisionHolder.decision === "reused" && dedupe != null && dedupe.runtimeSessionId === session.runtimeSessionId) {
+      const full = input.recentConversation!.full;
+      if (full !== null) {
+        const swap = <T extends { text: string }>(blocks: readonly T[]): T[] => dedupe.text === null
+          ? blocks.filter(block => block.text !== full)
+          : blocks.map(block => block.text === full ? { ...block, text: dedupe.text! } : block);
+        input = {
+          ...input,
+          instructions: input.instructions.flatMap(text => text !== full ? [text] : dedupe.text === null ? [] : [dedupe.text]),
+          ...(input.instructionBlocks === undefined ? {} : { instructionBlocks: swap(input.instructionBlocks) }),
+        };
+        dedupedMessageIds = [...dedupe.excludedMessageIds];
+      }
+    }
     const epoch = registry?.getForegroundBindingEpoch(input.sessionScopeId) ?? null;
     let clientRequestId = frozen?.clientRequestId ?? `voxloom:${input.correlationId}${epoch !== null && epoch > 1 ? `:epoch:${epoch}` : ""}`;
     if (frozen === null && registry !== null && epoch !== null && input.agentId !== undefined) {
@@ -1272,7 +1368,7 @@ export class RuntimeHost implements CodingRuntimePort {
       if (sessionRecord === null) throw runtimeContractError("Frozen admission has no recoverable session record");
       const observeManifest = (prepared: GenericRunInput, hostBlocks: ReadonlyArray<{ name: string; text: string }>, params: Record<string, unknown>) =>
         this.#observeContextManifest({
-          input: prepared, hostBlocks, params, memorySections, sessionRecord, runtimeSessionId: session.runtimeSessionId,
+          input: prepared, hostBlocks, params, memorySections, sessionRecord, runtimeSessionId: session.runtimeSessionId, dedupedMessageIds,
           onContextManifest: options.onContextManifest,
         });
       submitted = await this.#lookupOrSubmit(session.runtimeSessionId, sessionRecord.repositoryId, clientRequestId, input, prepareSubmission, prepareTelemetry, observeManifest);
@@ -1305,6 +1401,10 @@ export class RuntimeHost implements CodingRuntimePort {
       resultText: runtimeSuspensionText(status, state),
       errorText: "",
     });
+    const suspended = async (status: string, state: Record<string, unknown>): Promise<RuntimeRunResult> => {
+      if (status === "waiting_user") await this.#bindSuspendedQuestions(input, session.runtimeSessionId, runtimeRunId);
+      return suspendedResult(status, state);
+    };
     // A resumed delivery may have already consumed the suspension event.
     // Runtime's event tail remains open for user/approval waits, so inspect
     // the durable state before following from any saved cursor.
@@ -1328,7 +1428,7 @@ export class RuntimeHost implements CodingRuntimePort {
       });
       const state = record(snapshot.delivery_state, "delivery state");
       if (isHostInputWait(state.status)) {
-        return suspendedResult(String(state.status), state);
+        return await suspended(String(state.status), state);
       }
     }
     let lastSequence = afterSequence;
@@ -1355,7 +1455,7 @@ export class RuntimeHost implements CodingRuntimePort {
             });
             const state = record(snapshot.delivery_state, "delivery state");
             if (isHostInputWait(state.status)) {
-              return suspendedResult(String(state.status), {
+              return await suspended(String(state.status), {
                 ...state,
                 wait: { ...optionalRecord(data.wait), ...optionalRecord(state.wait) },
               });
@@ -1372,7 +1472,7 @@ export class RuntimeHost implements CodingRuntimePort {
             if (obsolete) break;
             await new Promise<void>((resolve) => setTimeout(resolve, 10));
           }
-          if (!obsolete) return suspendedResult(String(data.status), data);
+          if (!obsolete) return await suspended(String(data.status), data);
         }
       }
       const output = projectOutputEvent(envelope);
@@ -2131,9 +2231,9 @@ export class RuntimeHost implements CodingRuntimePort {
       return { runtimeRunId: requiredText(question.run_id, "question run_id"), questionContinuation: true,
         assertScope: await this.#knowledgeRunCheck(input, record(parent.run, "question run"), false) };
     }
-    const pendingQuestions = await this.#pendingQuestions(runtimeSessionId, questions);
+    const pendingQuestions = (await this.#matchPendingQuestions(runtimeSessionId, questions, input.askerSubjectId)).pending;
     if (pendingQuestions.length > 1) {
-      throw new RuntimeHostError("runtime_question_ambiguous", "The conversation has multiple unanswered Runtime questions", false);
+      throw new RuntimeHostError("runtime_question_ambiguous", "This sender has multiple unanswered Runtime questions", false);
     }
     if (pendingQuestions.length === 1) {
       const question = pendingQuestions[0]!;
@@ -2158,6 +2258,9 @@ export class RuntimeHost implements CodingRuntimePort {
         reply_id: clientRequestId,
       });
       const settled = record(replied.question, "answered question");
+      if (this.#sessionStore instanceof Registry) {
+        try { this.#sessionStore.settlePendingQuestionBinding(requiredText(question.run_id, "question run_id"), requiredText(question.question_id, "question_id"), Date.now()); } catch { /* binding bookkeeping only */ }
+      }
       if (
         settled.session_id !== runtimeSessionId ||
         settled.question_id !== question.question_id ||
@@ -2305,6 +2408,7 @@ export class RuntimeHost implements CodingRuntimePort {
     memorySections: readonly string[];
     sessionRecord: RuntimeSessionRecord;
     runtimeSessionId: string;
+    dedupedMessageIds: readonly string[];
     onContextManifest: ((manifest: ContextManifest) => void) | undefined;
   }): (runtimeRunId: string) => void {
     const { input } = args;
@@ -2340,6 +2444,7 @@ export class RuntimeHost implements CodingRuntimePort {
         bytes: window.reduce((total, message) => total + message.bytes, 0),
         messageIds: window.map(message => message.messageId),
         sameRuntimeSession: registry === null ? 0 : registry.countRunsInRuntimeSession(runIds, args.runtimeSessionId),
+        dedupedMessageIds: [...args.dedupedMessageIds],
       },
       memory: { profile: memoryCount("MEMORY_PROFILE"), retrieval: memoryCount("MEMORY_RETRIEVAL") },
       skills: (input.skills?.length ?? 0) + (input.extraSkillScope?.refs.length ?? 0),

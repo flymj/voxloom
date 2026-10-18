@@ -185,7 +185,9 @@ export interface RuntimePort extends UnifiedIntakePort {
   prepareForegroundReplay?(inboxId: string, currentForgetEpoch?: number,
     memory?: import("../knowledge/memory-profile.ts").ForegroundMemoryPort): Promise<import("../storage/registry.ts").InboxRunAdmission | null>;
   supportsImageInput?(modelId: string): Promise<boolean>;
-  hasPendingQuestion?(sessionScopeId: string, correlationId?: string, currentForgetEpoch?: number): Promise<boolean>;
+  hasPendingQuestion?(sessionScopeId: string, correlationId?: string, currentForgetEpoch?: number, askerSubjectId?: string): Promise<boolean>;
+  /** Why the last `hasPendingQuestion` for this correlation id answered as it did (trace only). */
+  takeQuestionMatch?(correlationId: string): { matched: boolean; reason: string; excluded: number } | undefined;
   run(
     input: GenericRunInput,
     options?: RuntimeRunOptions,
@@ -1065,7 +1067,12 @@ export class Dispatcher {
         inbox.inboxId,
         // L3: a pre-forget session's pending question no longer counts.
         workspace?.memory().forgetEpoch(),
+        event.senderId,
       ) ?? false);
+      if (roomPrompt === null) {
+        const questionMatch = this.#runtime.takeQuestionMatch?.(inbox.inboxId);
+        if (questionMatch !== undefined) trace?.step("question.match", "待答问题匹配", { ...questionMatch });
+      }
       // The suspended Run already owns its original images. A text answer must
       // not look like a fresh upload to the text-only question reply RPC.
       const foregroundAttachments = hasPendingForegroundQuestion &&
@@ -1396,6 +1403,10 @@ export class Dispatcher {
               inbox.inboxId,
               snapshot?.recent,
             ) : { text: null, messages: [] },
+            recentDeduped: roomPrompt === null ? this.#dedupedRecentWindow(
+              workspace, installation, inbox.inboxId, snapshot?.recent,
+              conversationSessionScopeId(installation.installationId, event.senderId) + (publicReadConversation ? ":public-read" : ""),
+            ) : null,
             coding: roomPrompt === null ? mainAgentCodingContext(
               workspace,
               this.#pathPolicy(installation),
@@ -1595,6 +1606,8 @@ export class Dispatcher {
                   instructions: instructionBlocks.map((block) => block.text),
                   instructionBlocks,
                   sessionWindow: foreground.recentWindow.messages,
+                  askerSubjectId: event.senderId,
+                  recentConversation: { blockName: "recent_conversation", full: recentConversationInstruction, deduped: foreground.recentDeduped },
                   modelId: agent.modelId,
                   thinkingEffort: agent.thinkingEffort,
                   message: roomPrompt?.message ?? event.text,
@@ -2582,6 +2595,34 @@ export class Dispatcher {
 
   #memorySessionGuard(workspace: WorkspaceStore, session: ForegroundSessionFacts): { reusable: boolean; reason: string } {
     return foregroundMemorySessionGuard(this.#registry, workspace, session, Date.now());
+  }
+
+  /**
+   * The recent-conversation window without the turns the scope's current Runtime session already holds (its last 8 runs).
+   * Null when there is no valid session record; the host applies it only if it reuses exactly that session.
+   */
+  #dedupedRecentWindow(
+    workspace: WorkspaceStore | undefined,
+    installation: ConversationInstallation,
+    inboxId: string,
+    snapshot: Parameters<typeof recentConversationWindow>[3],
+    sessionScopeId: string,
+  ): { runtimeSessionId: string; text: string | null; excludedMessageIds: string[] } | null {
+    if (workspace === undefined) return null;
+    try {
+      const record = this.#registry.getRuntimeSession(sessionScopeId);
+      if (record === null || record.invalidatedAt !== null) return null;
+      const runs = this.#registry.listRecentRunsForRuntimeSession(record.runtimeSessionId, 8);
+      if (runs.length === 0) return null;
+      const exclude = { inboxIds: new Set(runs.map(run => run.inboxId)), runtimeRunIds: new Set(runs.map(run => run.runtimeRunId)) };
+      const policy = this.#pathPolicy(installation);
+      const full = recentConversationWindow(workspace, policy, inboxId, snapshot);
+      const excludedMessageIds = full.messages
+        .filter(message => (message.inboxId !== null && exclude.inboxIds.has(message.inboxId)) || (message.runtimeRunId !== null && exclude.runtimeRunIds.has(message.runtimeRunId)))
+        .map(message => message.messageId);
+      if (excludedMessageIds.length === 0) return null;
+      return { runtimeSessionId: record.runtimeSessionId, text: recentConversationWindow(workspace, policy, inboxId, snapshot, exclude).text, excludedMessageIds };
+    } catch { return null; }
   }
 
   #pathPolicy(

@@ -17,7 +17,7 @@ function manifestOf(over: Partial<ContextManifest> = {}): ContextManifest {
     schema: "voxloom.context-manifest.v1", correlationId: "inbox-1", runtimeSessionId: "s1", sessionGeneration: 2, runtimeRunId: null,
     requestedMode: "plan", accessMode: "read_only", capabilitiesDigest: "sha256:x", textGuards: [],
     blocks: [{ name: "agent_instructions", digest: sha("a"), bytes: 1 }],
-    sessionWindow: { count: 0, bytes: 0, messageIds: [], sameRuntimeSession: 0 },
+    sessionWindow: { count: 0, bytes: 0, messageIds: [], sameRuntimeSession: 0, dedupedMessageIds: [] },
     memory: { profile: 0, retrieval: 0 }, skills: 0, mcpServers: 0, attachments: 0, files: 0, model: "m", ...over,
   };
 }
@@ -99,7 +99,7 @@ test("RuntimeHost reports and persists a ContextManifest with block digests, hos
     const submitted = submissions[0]!.instructions as string[];
     expect(manifest.blocks.map(block => block.digest)).toEqual(submitted.map(sha));
     expect(manifest.blocks.map(block => block.bytes)).toEqual(submitted.map(text => Buffer.byteLength(text, "utf8")));
-    expect(manifest.sessionWindow).toEqual({ count: 1, bytes: 10, messageIds: ["msg-1"], sameRuntimeSession: 0 });
+    expect(manifest.sessionWindow).toEqual({ count: 1, bytes: 10, messageIds: ["msg-1"], sameRuntimeSession: 0, dedupedMessageIds: [] });
     expect(JSON.stringify(manifest)).not.toContain("你是助手");
     const stored = registry.getRunContextManifest("inbox-m")!;
     expect(stored.runtimeRunId).toBe("run-m-1");

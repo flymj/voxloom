@@ -93,6 +93,8 @@ test("an open sender's group request mounts the shared grant under the share's c
   expect([...prepare.restrict!.tools.get("crm")!]).toEqual([["lookup", "read"]]);
   const run = h.f.runtime.calls[0]!;
   expect(run.externalMcp).toEqual(GRANT);
+  // The shared_read run is bound to the requester frozen at submit (session-merge precondition).
+  expect(run.askerSubjectId).toBe(h.event.senderId);
   expect(run.webAccessEnabled).toBe(true);
   expect(run.requestedCapabilities).toEqual(["read"]);
   expect(run.instructions.join("\n")).toContain("本群共享工具");

@@ -86,7 +86,7 @@ function foregroundInstallationId(scope: string): string | null {
   return /^([^:]+):foreground(?::|$)/u.exec(scope)?.[1] ?? null;
 }
 
-export const REGISTRY_SCHEMA_VERSION = 77;
+export const REGISTRY_SCHEMA_VERSION = 78;
 const SCHEMA_VERSION = REGISTRY_SCHEMA_VERSION;
 const ROUTINE_CONTROL_SCHEMA = `
 CREATE TABLE IF NOT EXISTS routine_run_grants(
@@ -847,6 +847,22 @@ CREATE TABLE IF NOT EXISTS run_context_manifests(
   manifest_json TEXT NOT NULL,
   created_at INTEGER NOT NULL
 );
+`;
+
+/** Which sender a suspended Runtime question belongs to (binds Run + question + asker). */
+const PENDING_QUESTION_BINDING_DDL = `
+CREATE TABLE IF NOT EXISTS pending_question_bindings(
+  runtime_run_id TEXT NOT NULL,
+  question_id TEXT NOT NULL,
+  installation_id TEXT NOT NULL,
+  runtime_session_id TEXT NOT NULL,
+  inbox_id TEXT NOT NULL,
+  asker_subject_id TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  settled_at INTEGER,
+  PRIMARY KEY(runtime_run_id, question_id)
+);
+CREATE INDEX IF NOT EXISTS idx_pending_question_bindings_session ON pending_question_bindings(runtime_session_id);
 `;
 
 const GROUP_SHARING_ACTION = "installation.group_sharing";
@@ -3320,6 +3336,10 @@ export class Registry {
         if (current === 76) {
           db.exec(RUN_CONTEXT_MANIFEST_DDL);
           current = 77;
+        }
+        if (current === 77) {
+          db.exec(PENDING_QUESTION_BINDING_DDL);
+          current = 78;
         }
         if (current !== stored.version) {
           db.query("UPDATE schema_meta SET version=? WHERE singleton=1").run(current);
@@ -8327,6 +8347,35 @@ export class Registry {
        ON CONFLICT(inbox_id) DO UPDATE SET installation_id=excluded.installation_id,runtime_session_id=excluded.runtime_session_id,
          runtime_run_id=excluded.runtime_run_id,manifest_json=excluded.manifest_json`,
     ).run(input.inboxId, input.installationId, input.manifest.runtimeSessionId, input.manifest.runtimeRunId, JSON.stringify(input.manifest), Date.now());
+  }
+
+  /** Idempotent: a re-observed suspension keeps the first asker. */
+  recordPendingQuestionBinding(input: { runtimeRunId: string; questionId: string; installationId: string; runtimeSessionId: string; inboxId: string; askerSubjectId: string; now?: number }): void {
+    this.db.query(
+      `INSERT OR IGNORE INTO pending_question_bindings(runtime_run_id,question_id,installation_id,runtime_session_id,inbox_id,asker_subject_id,created_at)
+       VALUES(?,?,?,?,?,?,?)`,
+    ).run(input.runtimeRunId, input.questionId, input.installationId, input.runtimeSessionId, input.inboxId, input.askerSubjectId, input.now ?? Date.now());
+  }
+
+  /** Unsettled bindings of one Runtime session. */
+  listPendingQuestionBindings(runtimeSessionId: string): Array<{ runtimeRunId: string; questionId: string; installationId: string; runtimeSessionId: string; inboxId: string; askerSubjectId: string; createdAt: number }> {
+    const rows = this.db.query(
+      "SELECT * FROM pending_question_bindings WHERE runtime_session_id=? AND settled_at IS NULL ORDER BY created_at, question_id",
+    ).all(runtimeSessionId) as Array<{ runtime_run_id: string; question_id: string; installation_id: string; runtime_session_id: string; inbox_id: string; asker_subject_id: string; created_at: number }>;
+    return rows.map(row => ({ runtimeRunId: row.runtime_run_id, questionId: row.question_id, installationId: row.installation_id,
+      runtimeSessionId: row.runtime_session_id, inboxId: row.inbox_id, askerSubjectId: row.asker_subject_id, createdAt: row.created_at }));
+  }
+
+  settlePendingQuestionBinding(runtimeRunId: string, questionId: string, now: number): void {
+    this.db.query("UPDATE pending_question_bindings SET settled_at=COALESCE(settled_at,?) WHERE runtime_run_id=? AND question_id=?").run(now, runtimeRunId, questionId);
+  }
+
+  /** The newest runs of one Runtime session, newest first. */
+  listRecentRunsForRuntimeSession(runtimeSessionId: string, limit = 8): Array<{ inboxId: string; runtimeRunId: string }> {
+    const rows = this.db.query(
+      "SELECT inbox_id,runtime_run_id FROM runs WHERE runtime_session_id=? ORDER BY created_at DESC, rowid DESC LIMIT ?",
+    ).all(runtimeSessionId, limit) as Array<{ inbox_id: string; runtime_run_id: string }>;
+    return rows.map(row => ({ inboxId: row.inbox_id, runtimeRunId: row.runtime_run_id }));
   }
 
   getRunContextManifest(inboxId: string): ContextManifest | null {

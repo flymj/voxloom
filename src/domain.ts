@@ -642,7 +642,7 @@ export interface ContextManifest {
   capabilitiesDigest: string;
   textGuards: string[];
   blocks: Array<{ name: string; digest: string; bytes: number }>;
-  sessionWindow: { count: number; bytes: number; messageIds: string[]; sameRuntimeSession: number };
+  sessionWindow: { count: number; bytes: number; messageIds: string[]; sameRuntimeSession: number; dedupedMessageIds: string[] };
   memory: { profile: number; retrieval: number };
   skills: number;
   mcpServers: number;
