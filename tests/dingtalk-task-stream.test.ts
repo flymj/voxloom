@@ -43,3 +43,27 @@ test("a shared group task delivers and finalizes the original card in IM_GROUP, 
     expect(api.updates.at(-1)).toMatchObject({ streamId: "group-task", final: true });
   } finally { await adapter.disconnect("c"); }
 });
+
+
+test("verified task-card limit rejects oversize text instead of silently sending its tail", async () => {
+  const { adapter, api } = dingtalkTaskCardAdapter({ taskCardVerdict: verdict });
+  try {
+    await adapter.startStream({ target: { connectionId: "c", conversationId: "cv", inboundTransportEventId: "l", conversationKind: "group", senderId: "u1", replyToMessageId: null }, streamId: "long", templateId: "tpl", contentKey: "content", content: "执行中", title: "T", feedbackEnabled: false });
+    await expect(adapter.updateStream({ connectionId: "c", streamId: "long", operationId: "final", contentKey: "content", content: "BEGIN-完整正文不能截尾-END", full: true, final: true, error: false })).rejects.toMatchObject({ diagnosticCode: "robot_content_rejected" });
+    expect(api.updates).toHaveLength(0);
+  } finally { await adapter.disconnect("c"); }
+});
+
+
+test("DingTalk streaming request carries the full long answer on the same group card", async () => {
+  const { adapter, api } = dingtalkTaskCardAdapter();
+  const answer = "BEGIN 完整正文\n" + "核对资料🙂\n".repeat(1600) + "END 完整结论";
+  try {
+    await adapter.startStream({ target: { connectionId: "c", conversationId: "cv", inboundTransportEventId: "l", conversationKind: "group", senderId: "u1", replyToMessageId: null }, streamId: "long", templateId: "tpl", contentKey: "content", content: "执行中", title: "T", feedbackEnabled: false });
+    for (const final of [false, true]) await adapter.updateStream({ connectionId: "c", streamId: "long", operationId: `long-${final}`, contentKey: "content", content: answer, full: true, final, error: false });
+    expect(api.createdCards).toHaveLength(1);
+    expect(api.createdCards[0]?.space).toBe("dtv1.card//IM_GROUP.cv");
+    expect(api.updates.map(update => update.content)).toEqual([answer, answer]);
+    expect(api.updates.at(-1)?.final).toBe(true);
+  } finally { await adapter.disconnect("c"); }
+});

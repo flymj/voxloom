@@ -44,7 +44,7 @@ test("degraded flag shows fixed copy without body", async () => {
   expect(payload).not.toContain("secret");
   expect(payload).toContain(PROGRESS_UNAVAILABLE_TEXT);
 });
-test("card snapshot is tail-anchored and terminal content uses finalBody", async () => {
+test("card snapshot preserves all log pages and terminal content uses finalBody", async () => {
   const led = fakeStreamLedger();
   const port = fakeStreamPort({ isolatesStaleUpdates: true });
   const pump = new StreamDeliveryPump({ ledger: led, log: led.log, send: port, visibility: () => led.facts, now: led.now, throttleMs: 1000 });
@@ -55,7 +55,7 @@ test("card snapshot is tail-anchored and terminal content uses finalBody", async
   led.advance(1000);
   const start = port.calls[0];
   expect(start?.content).toContain("fresh-tail");
-  expect(start?.content).not.toContain("FIRST-PAGE-ONLY");
+  expect(start?.content).toContain("FIRST-PAGE-ONLY");
   led.publish({ version: 602, body: "final-body" });
   led.publishTerminal(603);
   for (let round = 0; round < 602; round += 1) led.advance(1000);

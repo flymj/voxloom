@@ -487,7 +487,10 @@ function streamMediaSignature(attachments: readonly string[]): string {
 
 function mergeTaskContent(previous: string | null, input: StreamUpdate, maxChars: number): string {
   const merged = previous === null || input.full ? input.content : previous + input.content;
-  return merged.length <= maxChars ? merged : merged.slice(merged.length - maxChars);
+  if (merged.length > maxChars) {
+    throw new ChannelSendError("permanent", "DingTalk task card content exceeds the verified streaming limit", "robot_content_rejected");
+  }
+  return merged;
 }
 
 export class DingTalkAdapter implements ChannelAdapter {

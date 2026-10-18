@@ -30,7 +30,6 @@ export const PROGRESS_UNAVAILABLE_TEXT = "进度暂不可用，任务状态与�
 const OWNER = "stream-delivery-pump";
 const DEFAULT_THROTTLE_MS = 1000;
 const DEFAULT_UPDATE_TIMEOUT_MS = 5000;
-const CARD_BODY_LIMIT = 2000;
 export const GROUP_PROGRESS_LIMIT = 10;
 export const GROUP_PROGRESS_ITEM_CHARS = 120;
 const PREVIEW_THROTTLE_MS = 250;
@@ -395,7 +394,10 @@ export class StreamDeliveryPump {
   }
 
   #historyLink(record: StreamRecordView): string {
-    return `\n\n[查看完整执行过程](${this.#taskUrl?.(record.streamId) ?? `${this.#consoleUrl}#tasks/${encodeURIComponent(record.intakeId)}`})`;
+    const url = this.#taskUrl?.(record.streamId) ?? `${this.#consoleUrl}#tasks/${encodeURIComponent(record.intakeId)}`;
+    // A relative link works in Console but cannot be opened from a channel card.
+    if (!/^https?:\/\//u.test(url)) return "\n\n查看完整执行过程：请打开 Console「我的任务」。";
+    return `\n\n[查看完整执行过程](${url})`;
   }
 
   async #fallback(streamId: string): Promise<SendReceipt | null> {
@@ -422,7 +424,7 @@ export class StreamDeliveryPump {
     const finalBody = this.#cardFinalBody(record);
     const body = [bodyAllowed ? finalBody : record.conversationKind === "group" && finalBody?.trim() ? "结果仅向发起人提供，请查看私聊或控制台。" : null, questionAllowed && question?.kind === "question" ? question.text : null].filter(Boolean).join("\n");
     const clean = DEFAULT_PUBLIC_PATH_POLICY.sanitize(`${this.#terminalText(record)}\n${body === null || body.trim() === "" ? record.conversationKind === "group" && record.terminalVersion !== null ? "请在 Console 查看执行轨迹。" : PROGRESS_UNAVAILABLE_TEXT : body}`) + (record.conversationKind === "group" && record.terminalVersion !== null ? this.#historyLink(record) : "");
-    const text = clean.length <= CARD_BODY_LIMIT ? clean : `${this.#terminalText(record)}\n${clean.slice(-CARD_BODY_LIMIT)}\n全文：${this.#taskUrl?.(streamId) ?? `${this.#consoleUrl}#tasks/${encodeURIComponent(record.intakeId)}`}`;
+    const text = clean;
     try {
       return await this.#send.sendFinalized({
         target: this.#target(record),
@@ -620,7 +622,8 @@ export class StreamDeliveryPump {
     });
     const history = record.conversationKind === "group" && claim.terminal ? this.#historyLink(record) : "";
     const clean = DEFAULT_PUBLIC_PATH_POLICY.sanitize(payload) + history;
-    if (clean.length <= CARD_BODY_LIMIT) return { text: clean, hasReply };
-    return { hasReply, text: `${claim.terminal ? `${this.#terminalText(record)}\n` : ""}${clean.slice(-CARD_BODY_LIMIT)}\n全文：${this.#taskUrl?.(record.streamId) ?? `${this.#consoleUrl}#tasks/${encodeURIComponent(record.intakeId)}`}` };
+    // The progress window is bounded above; the answer is never a lossy tail preview.
+    // Provider rejection must enter the existing delivery fallback/retry path.
+    return { text: clean, hasReply };
   }
 }

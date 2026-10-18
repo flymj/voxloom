@@ -32,8 +32,8 @@ function fixture(kind: "direct" | "group" = "direct") {
   };
   const replies: Array<{ streamId: string; questionReadSeq: number }> = [];
   let reactionFails = false;
-  const pump = (conversationKind: "direct" | "group" = "direct", publicGroupResult = false, tainted = false) => {
-    const p = new StreamDeliveryPump({ ledger, log, send, replyStarted: async (record, window) => { replies.push({ streamId: record.streamId, ...window }); if (reactionFails) throw new Error("reaction unavailable"); }, visibility: () => ({ conversationKind, publicGroupResult, tainted, epoch: 1, approvalActive: true, recipientAddressable: true }), now, throttleMs: 1000, updateTimeoutMs: 500, trace: s => traces.push(s) });
+  const pump = (conversationKind: "direct" | "group" = "direct", publicGroupResult = false, tainted = false, consoleUrl?: string) => {
+    const p = new StreamDeliveryPump({ ledger, log, send, ...(consoleUrl === undefined ? {} : { consoleUrl }), replyStarted: async (record, window) => { replies.push({ streamId: record.streamId, ...window }); if (reactionFails) throw new Error("reaction unavailable"); }, visibility: () => ({ conversationKind, publicGroupResult, tainted, epoch: 1, approvalActive: true, recipientAddressable: true }), now, throttleMs: 1000, updateTimeoutMs: 500, trace: s => traces.push(s) });
     cleanup.push(() => p.stop()); p.start(); return p;
   };
   async function tick(ms = 1000) { time += ms; for (const fn of listeners) fn(); await Bun.sleep(0); }
@@ -278,4 +278,52 @@ test("real tool-only trace produces a multiline informative group card without m
  const card=f.calls.at(-1)!.content;
  expect(card).toContain("仓库清单");expect(card).toContain("活跃问题");
  expect(card).toContain("执行中\n\n执行进展");expect(card).not.toContain("PRIVATE RAW DATA");expect(card).not.toContain("正在处理下一步");
+});
+
+
+test.each(["direct", "group"] as const)("%s card preserves the entire long streaming answer and terminal result", async kind => {
+  const f = fixture(kind);
+  const answer = "开头必须保留\n\n" + "核对完整正文🙂。\n".repeat(1600) + "\n结尾必须保留";
+  f.pump(kind, true);
+  f.publish(1, "正在核对"); await f.tick();
+  f.log.appendBatch(f.id, f.user, false, [
+    { source: { taskId: f.id, runRound: 1, sourceSeq: 2 }, event: { kind: "body.start", outputId: "answer" } },
+    { source: { taskId: f.id, runRound: 1, sourceSeq: 3 }, event: { kind: "body.delta", outputId: "answer", delta: answer } },
+  ]);
+  f.ledger.publishStreamVersion(f.id, 2, "long-answer"); await f.tick();
+  expect(f.calls.at(-1)?.content).toContain(answer);
+  f.log.appendBatch(f.id, f.user, true, [
+    { source: { taskId: f.id, runRound: 1, sourceSeq: 4 }, event: { kind: "body.commit", outputId: "answer", text: answer } },
+    { source: { taskId: f.id, runRound: 1, sourceSeq: 5 }, event: { kind: "terminal", code: "completed", resultOutputId: "answer" } },
+  ]);
+  f.ledger.publishStreamVersion(f.id, 3, "long-final"); f.ledger.markStreamTerminal(f.id, 3); await f.tick();
+  expect(f.calls.at(-1)?.content).toContain(answer);
+  expect(f.calls.at(-1)?.content).not.toContain("全文：");
+  expect(f.calls.filter(c => c.op === "start")).toHaveLength(1);
+  expect(f.calls.filter(c => c.op === "fallback")).toHaveLength(0);
+  expect(f.ledger.pendingStreamIds()).toEqual([]);
+});
+
+test.each(["direct", "group"] as const)("%s stream failure fallback preserves the entire long final answer", async kind => {
+  const f = fixture(kind);
+  f.pump(kind, true);
+  f.publish(1, "准备中"); await f.tick();
+  f.hangUpdates(); f.publish(2, "更新中"); await f.tick(); await f.tick();
+  const answer = "完整回答的开头\n" + "正文内容🙂\n".repeat(1600) + "完整回答的结尾";
+  f.publish(3, answer, true); await f.tick();
+  const fallback = f.calls.filter(c => c.op === "fallback");
+  expect(fallback).toHaveLength(1);
+  expect(fallback[0]?.content).toContain(answer);
+  expect(fallback[0]?.content).not.toContain("全文：");
+  expect(f.ledger.pendingStreamIds()).toEqual([]);
+});
+
+test.each([undefined, "https://console.example.test/"])("group history never publishes an unusable relative URL (%s)", async consoleUrl => {
+  const f = fixture("group");
+  f.publish(1, "完整回答", true); f.pump("group", true, false, consoleUrl); await f.tick();
+  const text = f.calls.at(-1)!.content;
+  expect(text).not.toContain("](/#tasks/");
+  expect(text).toContain("查看完整执行过程");
+  if (consoleUrl) expect(text).toContain(`](https://console.example.test/#tasks/${f.id})`);
+  else expect(text).toContain("Console");
 });
