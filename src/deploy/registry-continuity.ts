@@ -1,3 +1,4 @@
+import { normalizeRunPolicy, type InstallationRunPolicy } from "../conversations/run-policy.ts";
 import { Database } from "bun:sqlite";
 
 import type { InstallationShareSource } from "../domain.ts";
@@ -30,6 +31,7 @@ interface InstallationContinuityRow {
   reply_mode: string;
   task_mode: string;
   web_access: string;
+  run_policy_json: string;
   share_source_json: string | null;
   group_share_mode: string;
   share_source_account_id: string | null;
@@ -96,6 +98,7 @@ export interface RegistryContinuitySnapshot {
     replyMode: string;
     taskMode: string;
     webAccess: string;
+    runPolicy: InstallationRunPolicy;
     /** Effective sharing (legacy columns of an older schema are folded into the same shape). */
     shareSource: InstallationShareSource | null;
     enabled: boolean;
@@ -123,6 +126,8 @@ export function registryContinuitySnapshot(
     const webAccessProjection = tableHasColumn(db, "installations", "web_access")
       ? "web_access"
       : "'inherit' AS web_access";
+    const runPolicyProjection = tableHasColumn(db, "installations", "run_policy_json")
+      ? "run_policy_json" : `'${JSON.stringify(normalizeRunPolicy(undefined))}' AS run_policy_json`;
     const taskModeProjection = tableHasColumn(db, "installations", "task_mode")
       ? "task_mode"
       : "'conversation' AS task_mode";
@@ -136,7 +141,7 @@ export function registryContinuitySnapshot(
     const installations = db.query(`
       SELECT installation_id,workspace_id,provider,connection_id,conversation_id,
              agent_id,state,agent_revision_policy,pinned_agent_revision,
-             reply_mode,${taskModeProjection},${webAccessProjection},${shareProjection},enabled,revision
+             reply_mode,${taskModeProjection},${webAccessProjection},${runPolicyProjection},${shareProjection},enabled,revision
       FROM installations ORDER BY installation_id
     `).all() as InstallationContinuityRow[];
     return {
@@ -165,6 +170,7 @@ export function registryContinuitySnapshot(
         replyMode: row.reply_mode,
         taskMode: row.task_mode,
         webAccess: row.web_access,
+        runPolicy: normalizeRunPolicy(JSON.parse(row.run_policy_json)),
         shareSource: row.share_source_json !== null
           ? parseShareSource(row.share_source_json)
           : shareSourceFromLegacy({

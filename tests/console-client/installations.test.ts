@@ -710,3 +710,41 @@ test("shared-only group routing is explicit, persisted and preserved by the unif
   tick(saved, "share-source-shared-only", false); saved.button("保存共享来源").click(); await flush();
   expect(put(saved).at(-1)!.options.body.shareSource.sharedOnly).not.toBe(true); saved.dispose();
 });
+
+
+test("ingress settings save group prompt and selected skills without patching the Agent", async () => {
+  const h = await setup(undefined, { "/installations/i1/skill-choices": { skills: [{ name: "ci-check", origin: "account_library" }] } });
+  await h.page.refresh(); await pick(h); await openFold(h, "接入配置"); await flush();
+  h.input("installation-policy-extraPrompt", "只说明 CI 的已确认事实", "input");
+  h.input("installation-policy-skillMode", "selected", "change");
+  h.input("installation-policy-skills", JSON.stringify(["ci-check"]), "input");
+  h.button("保存接入配置").click(); await flush();
+  const sent = writes(h);
+  expect(sent).toHaveLength(1);
+  expect(sent[0]!.path).toBe("/installations/i1/run-policy");
+  expect(sent[0]!.options.body).toEqual({ expectedRevision: 7, runPolicy: { extraPrompt: "只说明 CI 的已确认事实", skillMode: "selected", skills: ["ci-check"] } });
+  expect(sent.some(c => c.path.startsWith("/agents/"))).toBe(false);
+});
+
+
+test("failed skill choices never enable all skills and preserve a saved selection", async () => {
+  const runPolicy = { extraPrompt: "群要求", skillMode: "selected", skills: ["saved-skill"] };
+  const h = await setup(undefined, { "/installations": [{ ...installation, runPolicy }], "/installations/i1/skill-choices": () => { throw new Error("offline"); } });
+  await h.page.refresh(); await pick(h); await openFold(h, "接入配置"); await flush();
+  expect(h.byId("installation-policy-skillMode").value).toBe("selected");
+  expect(h.byId("installation-policy-skills").value).toBe(JSON.stringify(["saved-skill"]));
+  expect(text(h)).toContain("不会自动改为全部启用");
+  h.input("installation-policy-extraPrompt", "改过的群要求", "input");
+  h.button("保存接入配置").click(); await flush();
+  expect(writes(h)[0]!.options.body.runPolicy).toEqual({ ...runPolicy, extraPrompt: "改过的群要求" });
+});
+
+test("a stale ingress policy keeps the draft and does not patch the Agent", async () => {
+  const h = await setup(async () => { throw new ApiError(409, "revision_conflict", "changed"); }, { "/installations/i1/skill-choices": { skills: [] } });
+  await h.page.refresh(); await pick(h); await openFold(h, "接入配置"); await flush();
+  h.input("installation-policy-extraPrompt", "保留这段草稿", "input");
+  h.button("保存接入配置").click(); await flush();
+  expect(h.byId("installation-policy-extraPrompt").value).toBe("保留这段草稿");
+  expect(writes(h)).toHaveLength(1);
+  expect(writes(h)[0]!.path).toBe("/installations/i1/run-policy");
+});

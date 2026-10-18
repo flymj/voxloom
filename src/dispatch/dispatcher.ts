@@ -1,3 +1,4 @@
+import { filterRunSkills, normalizeRunPolicy, runPolicyInstruction, INGRESS_WEB_OFF_INSTRUCTION } from "../conversations/run-policy.ts";
 import { resolveWebAccess, type WebAccessResolution } from "../web/resolve-web-access.ts";
 import { GroupRunTrace, type GroupTraceSink } from "./group-run-trace.ts";
 import { authorityDetail } from "../accounts/run-authority.ts";
@@ -1478,7 +1479,8 @@ export class Dispatcher {
         runTrace.step("run.prepared", "运行已准备", {
           model: agent.modelId,
           web_access: { effective: webAccess.effective, source: webAccess.source },
-          skills: agent.skills.map(skill => skill.name),
+          skills: filterRunSkills(agent.skills, normalizeRunPolicy(installation.runPolicy)).map(skill => skill.name),
+          ingress_policy: { skill_mode: installation.runPolicy?.skillMode ?? "inherit", prompt_configured: !!installation.runPolicy?.extraPrompt.trim() },
           capabilities: runCapabilities,
           workspace: { dirs: agentWorkspaceScope?.directories.length ?? 0, write: runCapabilities.includes("write") },
           ...(agent.readOnly ? { read_only: true } : {}),
@@ -1543,7 +1545,7 @@ export class Dispatcher {
                     installationId: installation.installationId,
                   },
                   // A push-intent turn carries no Agent Skills, knowledge bases or web access.
-                  skills: chatPushIntent === null ? agent.skills : [],
+                  skills: chatPushIntent === null ? filterRunSkills(agent.skills, normalizeRunPolicy(installation.runPolicy)) : [],
                   ...(skillLayers?.extraSkillScope == null ? {} : { extraSkillScope: skillLayers.extraSkillScope }),
                   ...(skillLayers?.groupSkillInstall == null ? {} : { groupSkillInstall: skillLayers.groupSkillInstall }),
                   requestedCapabilities: runCapabilities,
@@ -1557,6 +1559,8 @@ export class Dispatcher {
                   instructions:
                     [
                       agent.instructions,
+                      ...(chatPushIntent === null && installation.webAccess === "off" ? [INGRESS_WEB_OFF_INSTRUCTION] : []),
+                      ...(chatPushIntent === null && runPolicyInstruction(normalizeRunPolicy(installation.runPolicy)) !== null ? [runPolicyInstruction(normalizeRunPolicy(installation.runPolicy))!] : []),
                       ...(publicReadConversation ? ["当前为共享会话的只读问答：知识库问答和读取已绑定的共享代码仓库不需要注册或绑定个人帐号。你可以使用本轮提供的只读工具核对代码后回答。不得修改文件、运行命令或使用个人插件凭据；需要这些操作时，明确说明本轮具体的能力限制，请用户明确提出使用个人账号的后续请求；不要断言用户没有连接账号。不要将普通知识或代码问题引导到帐号绑定。", sharedOnlyGroup ? "本群为仅共享群：群内消息不会创建个人任务，也不会使用或绑定成员的个人账号能力。仅使用本群已授权的共享 MCP 工具；共享范围不足时在原群说明缺少的能力和需要的授权，不要要求成员注册或绑定，不要静默切换个人帐号或改发私聊，也不要承诺稍后执行。" : agentReadOnly ? SHARED_READ_AGENT_READ_ONLY_SENTENCE : event.conversationKind === "group" ? SHARED_READ_GROUP_SENTENCE : SHARED_READ_DIRECT_SENTENCE] : []),
                       ...(agentWorkspaceScope === null ? [] : [agentWorkspaceInstruction(agentWorkspaceScope, { gitHosts: effectiveGitHosts(this.#paths!), taskId: inbox.inboxId })]),
                       ...this.#workbenchInstructions(event, agent),
@@ -2051,6 +2055,7 @@ export class Dispatcher {
     }
     const resolved = resolveRunSkillScope({
       agentSkills: input.agent.skills,
+      selection: normalizeRunPolicy(input.installation.runPolicy),
       builtinNames: builtinSkillIndex().map(skill => skill.name),
       ownerLibrary: { owner, entries: libraryEntriesAt(root) },
       groupGrants,

@@ -1,3 +1,4 @@
+import { filterRunSkills, normalizeRunPolicy, runPolicyInstruction, INGRESS_WEB_OFF_INSTRUCTION, installationRunContextSchema, type InstallationRunContext, type InstallationRunPolicy } from "../../conversations/run-policy.ts";
 import { WEB_ACCESS_SERVER_NAME } from "../../web/access-config.ts";
 import { featureEnabled } from "../../config/features.ts";
 import { tenantRegistryFile } from "../../chat/directory.ts";
@@ -259,6 +260,7 @@ const DELEGATED_CALL_LIMIT = 16;
 const DELEGATED_WRITE_LIMIT = 4;
 const DELEGATED_HIGH_LIMIT = 2;
 interface Tracked {
+  ingressContext: InstallationRunContext | null;
   /** Executor mode: the executor chosen at start (dispatch, resume, status, cancel, await, release all use it). Null in-process. */
   target: ExecTarget | null;
   knowledge?: PersonalKnowledgeLease;
@@ -743,7 +745,7 @@ export class PersonalToolsService implements PersonalHttpService {
               const policy = this.#resolveAgent(userId, data.agent);
               if (policy === null) fail("UNAVAILABLE");
               return { policy, source: { provider: "agent", connectionScope: `agent:${parent.requestId}`, conversationId: parent.requestId, messageId: callId } };
-            }, undefined, undefined, undefined, { deadlineCapAt: parent.deadlineAt, requestId, teamContext, requester: { kind: "parent_task", requestId: parent.requestId } });
+            }, undefined, undefined, undefined, { deadlineCapAt: parent.deadlineAt, requestId, teamContext, ...(this.#tracked.get(parent.requestId)?.ingressContext == null ? {} : { ingressContext: this.#tracked.get(parent.requestId)!.ingressContext! }), requester: { kind: "parent_task", requestId: parent.requestId } });
           // Admitted but not started (gate closed, preparation refused): nothing will ever answer the call.
           if (view.status === "unavailable" || view.status === "failed" || view.status === "cancelled") return fail("UNAVAILABLE");
           return { childRequestId: view.request.requestId };
@@ -1393,7 +1395,7 @@ export class PersonalToolsService implements PersonalHttpService {
 
   /** Shared admission + start of createTask and admitChannelTask. `choose` supplies the policy and the immutable source. */
   async #admitAndStart(userId: string, input: PersonalTaskCreateInput,
-    choose: (data: PersonalTaskCreateInput) => { policy: PersonalTaskPolicy; source: PersonalRequestSource }, session?: { key: string }, resultDelivery?: ResultDeliveryHint, images?: readonly RuntimeImageAttachment[], options?: { deadlineCapAt?: number | null; requestId?: string; teamContext?: string; requester?: RunRequester; installation?: { installationId: string; hostAccountId: string }; correlationId?: string }): Promise<PersonalTaskView> {
+    choose: (data: PersonalTaskCreateInput) => { policy: PersonalTaskPolicy; source: PersonalRequestSource }, session?: { key: string }, resultDelivery?: ResultDeliveryHint, images?: readonly RuntimeImageAttachment[], options?: { deadlineCapAt?: number | null; requestId?: string; teamContext?: string; ingressContext?: InstallationRunContext; requester?: RunRequester; installation?: { installationId: string; hostAccountId: string }; correlationId?: string }): Promise<PersonalTaskView> {
     // Resolved before the synchronous admit-reserve-submit step so a concurrent replay still sees the tracker.
     const target = this.#target(userId);
     const gate = await this.#gate(target);
@@ -1409,13 +1411,17 @@ export class PersonalToolsService implements PersonalHttpService {
       const { policy, source } = choose(data);
       const admission = { agent: data.agent, input: data.input, idempotencyKey: data.idempotencyKey, policy, source, ...(data.team === undefined ? {} : { team: data.team }) };
       // Match first, resolve second: a replay returns the original task with its original team even if the team changed since.
-      const request = this.#store.findAdmitted(userId, admission) ?? this.#store.admitRequest(userId, admission,
+      let request = this.#store.findAdmitted(userId, admission) ?? this.#store.admitRequest(userId, admission,
         undefined, { ...(options?.requestId === undefined ? {} : { requestId: options.requestId }),
           teamContext: options?.teamContext ?? this.#teamContextFor(userId, data),
           // R6-3: the group installation rides in source_json, so a task resumed after a restart rebuilds its shared layers from the row.
           ...(options?.installation === undefined || admission.source.provider !== "dingtalk" ? {} : { installation: options.installation }),
           // Recorded on the new row only; a replay keeps the original correlation and requester.
           correlationId: options?.correlationId ?? newCorrelationId(), requester: requesterDetail(options?.requester ?? { kind: "account", accountId: userId }) as unknown as Record<string, unknown> });
+      if (options?.ingressContext !== undefined) {
+        this.#store.freezeIngressContext(userId, request.requestId, options.ingressContext);
+        request = this.#store.readRequest(userId, request.requestId);
+      }
       // Reserve, track and submit synchronously: a concurrent replay of the same admission sees the tracker.
       if (this.#execution !== null && !this.#tracked.has(request.requestId)) this.#start(userId, request, data.input, gateOpen, verified, gate, session, target, resultDelivery, images, options);
       else if (this.#execution === null) this.#note({ userId, requestId: request.requestId }, "task.not_started", "任务已保留，但此实例没有配置执行功能", { reason: "execution_not_configured" }, "warn");
@@ -1473,10 +1479,11 @@ export class PersonalToolsService implements PersonalHttpService {
     });
     // A replayed admission (the process restarted) carries no options: the requester and the group installation come from the stored row.
     const requester = options?.requester ?? requesterFromStored(this.#store, userId, request.requestId);
-    const installationRef = options?.installation ?? installationOfSource(request.source);
+    const installationRef = request.source.ingressContext?.installation ?? options?.installation ?? installationOfSource(request.source);
     const authority: RunAuthority = { ...authorityForAccount(userId), ...(requester === undefined ? {} : { requester }) };
     this.#note(ids, "authority.resolved", `运行身份已确定 ${describeAuthority(authority)}`, authorityDetail(authority) as unknown as Record<string, unknown>);
     const tracked: Tracked = {
+      ingressContext: null,
       target: target === "required" ? null : target,
       authority, sharedPlugins: null, routes: new Map(), delegatedCalls: { total: 0, write: 0, high: 0 }, installationRef, requestId: request.requestId, correlationId, clientRequestId: `voxloom:${correlationId}`, claim, connection: {},
       maxWallSeconds: null, runtimeRunId: null, ref: null, hook: null, runRef: null, dispatching: null, bound: false, retired: false, final: null,
@@ -1512,33 +1519,50 @@ export class PersonalToolsService implements PersonalHttpService {
         ...(teamContext === null ? {} : { team: teamContext }) });
       input = { ...built.input, ...(images?.length ? { attachments: images } : {}) }; tracked.maxWallSeconds = built.maxWallSeconds;
       // One decision per run: the operator setting read now, then (DingTalk) the coordinator's authenticated installation.
+      const inheritedIngress = request.source.ingressContext === undefined ? null : installationRunContextSchema.parse(request.source.ingressContext);
+      let ingressPolicy = inheritedIngress?.policy ?? normalizeRunPolicy(undefined);
+      let ingressWeb: InstallationWebAccess | null = null;
+      let ingressActive = false;
+      let ingressEpoch = 0;
+      if ((request.source.provider === "dingtalk" || inheritedIngress !== null) && installationRef !== null) {
+        const file = tenantRegistryFile(execution.paths, installationRef.hostAccountId);
+        const registry = file === null ? null : Registry.openReadOnly(file);
+        try {
+          const binding = registry?.getInstallation(installationRef.installationId);
+          ingressActive = binding?.enabled === true && binding.state === "active" && binding.provider === "dingtalk"
+            && (inheritedIngress !== null ? binding.bindingEpoch === inheritedIngress.bindingEpoch : binding.agentId === request.agent.agentId && binding.conversationId === request.source.conversationId);
+          if (ingressActive) { ingressEpoch = binding!.bindingEpoch; ingressWeb = binding!.webAccess; if (inheritedIngress === null) ingressPolicy = normalizeRunPolicy(binding!.runPolicy); }
+        } finally { registry?.close(); }
+      }
+      if (inheritedIngress !== null && !ingressActive) throw new Error("ingress_scope_changed");
+      const ingressPrompt = runPolicyInstruction(ingressPolicy);
+      input = { ...input, skills: filterRunSkills(input.skills ?? [], ingressPolicy),
+        instructions: [...input.instructions, ...(ingressPrompt === null ? [] : [ingressPrompt])] };
       let webAccess: WebAccessResolution;
       try {
         const settingsEnabled = platformWebAccessEnabled(execution.paths);
-        if (request.source.provider === "dingtalk") {
-          let installation: InstallationWebAccess | null = null;
-          let bindingActive = false;
-          let registry: Registry | null = null;
-          try {
-            const ref = installationRef;
-            const file = ref === null ? null : tenantRegistryFile(execution.paths, ref.hostAccountId);
-            if (ref !== null && file !== null) {
-              registry = Registry.openReadOnly(file);
-              const binding = registry?.getInstallation(ref.installationId);
-              bindingActive = binding?.enabled === true && binding.state === "active" && binding.provider === "dingtalk"
-                && binding.agentId === request.agent.agentId && binding.conversationId === request.source.conversationId;
-              installation = bindingActive ? binding!.webAccess : null;
-            }
-          } finally { registry?.close(); }
-          webAccess = resolveWebAccess({ settingsEnabled, installation, hostSupports: true, bindingActive, agentReadOnly: input.readOnly === true });
+        if (inheritedIngress !== null) {
+          webAccess = resolveWebAccess({ settingsEnabled, installation: inheritedIngress.webAccessEnabled ? "on" : "off", hostSupports: true, bindingActive: ingressActive, agentReadOnly: input.readOnly === true });
+        } else if (request.source.provider === "dingtalk") {
+          webAccess = resolveWebAccess({ settingsEnabled, installation: ingressWeb, hostSupports: true, bindingActive: ingressActive, agentReadOnly: input.readOnly === true });
         } else webAccess = resolveWebAccess({ settingsEnabled, installation: null, hostSupports: true, bindingActive: true, agentReadOnly: input.readOnly === true });
       } catch (error) {
         // Never silent: the failure is traced, and a run that cannot prove its binding gets no network tools.
         this.#noteFailure(ids, "web_access.error", "网页访问判定失败，本次运行不开放联网", error, "warn");
         webAccess = { effective: false, source: "binding_inactive" };
       }
+      if (ingressWeb === "off" || inheritedIngress?.webAccessEnabled === false) input = { ...input, instructions: [...input.instructions, INGRESS_WEB_OFF_INSTRUCTION] };
+      if (installationRef !== null && (ingressActive || inheritedIngress !== null)) {
+        const frozen = this.#store.freezeIngressContext(userId, request.requestId, inheritedIngress ?? {
+          policy: ingressPolicy, webAccessEnabled: webAccess.effective, installation: installationRef, bindingEpoch: ingressEpoch,
+          restricted: ingressPolicy.skillMode !== "inherit" || ingressPolicy.extraPrompt.trim() !== "" || ingressWeb === "off",
+        });
+        tracked.ingressContext = { ...frozen, webAccessEnabled: frozen.webAccessEnabled && webAccess.effective };
+        if (frozen.restricted) input = { ...input, instructions: [...input.instructions,
+          "本接入配置由本机子代理继承。远端 A2A Agent 当前不能保证遵守相同的指令、技能与网页访问配置，本轮不向远端 Agent 转交任务；仍可调用本机已授权的子代理。"] };
+      }
       input = { ...input, webAccessEnabled: webAccess.effective };
-      input = this.#withSharedSkills(input, request, installationRef ?? undefined, tracked.authority, tracked);
+      input = this.#withSharedSkills(input, request, installationRef ?? undefined, tracked.authority, tracked, ingressPolicy);
       const group = this.#skillSharing?.groupInstallation?.(request) ?? null;
       if (group !== null && installationRef?.installationId === group.installationId && installationRef.hostAccountId === group.hostAccountId) {
         const grants = this.#skillSharing?.grants?.forRun(tracked.authority, group, "skill") ?? [];
@@ -1558,6 +1582,7 @@ export class PersonalToolsService implements PersonalHttpService {
       }
       this.#note(ids, "run.prepared", "运行输入已准备", {
         model: input.modelId, capabilities: input.requestedCapabilities, workspace: built.workspace, max_wall_seconds: built.maxWallSeconds,
+        ingress_policy: { skill_mode: ingressPolicy.skillMode, prompt_configured: ingressPolicy.extraPrompt.trim() !== "" },
         images: input.attachments?.length ?? 0, private_model: tracked.privateRoute !== null, skills: input.skills?.length ?? 0, web_access: { effective: webAccess.effective, source: webAccess.source },
       });
     } catch (error) {
@@ -1573,7 +1598,7 @@ export class PersonalToolsService implements PersonalHttpService {
    * library is always visible; grants only for a task from a platform group installation. The same scope is frozen for executor
    * runs; there the executor fetches the packages through the link (`skills.fetch`, see {@link #executorSkillPackages}).
    */
-  #withSharedSkills(input: GenericRunInput, request: PersonalAdmittedRequest, installation: { installationId: string; hostAccountId: string } | undefined, authority: RunAuthority, ids?: TraceIds): GenericRunInput {
+  #withSharedSkills(input: GenericRunInput, request: PersonalAdmittedRequest, installation: { installationId: string; hostAccountId: string } | undefined, authority: RunAuthority, ids?: TraceIds, selection?: InstallationRunPolicy): GenericRunInput {
     const sharing = this.#skillSharing;
     const platformPaths = this.#execution!.paths;
     const ownerId = request.agent.ownerAccountId;
@@ -1589,6 +1614,7 @@ export class PersonalToolsService implements PersonalHttpService {
       } catch { groupGrants = []; }
     }
     const resolved = resolveRunSkillScope({
+      ...(selection === undefined ? {} : { selection }),
       agentSkills: input.skills ?? [], builtinNames: builtinSkillIndex().map(skill => skill.name),
       ownerLibrary: sharing === undefined ? null : { owner, entries: libraryEntriesAt(rootOf(owner)) },
       groupGrants, libraryOf: who => libraryEntriesAt(rootOf(who)),
@@ -2471,7 +2497,8 @@ export class PersonalToolsService implements PersonalHttpService {
     let team: ReturnType<typeof teamSummary> | undefined;
     // A malformed envelope never hides the task: its history stays readable and only the summary is left out.
     try { const snapshot = parseTeamContext(teamContext)?.team; if (snapshot) team = teamSummary(snapshot); } catch { /* summary omitted */ }
-    const request: PersonalTaskRequest = { ...stored, ...(team === undefined ? {} : { team }) };
+    const { ingressContext: _internalIngress, ...publicSource } = stored.source;
+    const request: PersonalTaskRequest = { ...stored, source: publicSource, ...(team === undefined ? {} : { team }) };
     // Status first: it may retire an interrupted run and drop its open approvals.
     const status = this.#status(userId, request, this.#store.listApprovals(userId, taskId, 100));
     const question = status === "waiting_for_input" ? this.#tracked.get(taskId)?.question ?? null : null;
@@ -3197,6 +3224,7 @@ export class PersonalToolsService implements PersonalHttpService {
     const team = tracked.teamEnvelope.team;
     return this.#agentCalls!.port({
       userId: principalAccountId(tracked.authority), requestId: tracked.requestId, agent: key, team, role: team === null ? null : roleOf(team, key),
+      allowRemote: tracked.ingressContext?.restricted !== true,
       deadlineAt: () => tracked.deadlineAt, runRound: () => tracked.runRound,
       isLive: () => tracked.final === null && !tracked.retired && !this.#revoked(tracked),
     });

@@ -61,7 +61,7 @@ async function world() {
   cleanups.push(() => service.close());
   const agentRef = { ownerAccountId: OWNER, agentId: agent.agentId, revision: agent.revision };
   const policy = { revision: 1, catalogRevision: 1, actionIds: ["dws.doc.search"] as never };
-  return { service, runs, agentRef, policy };
+  return { service, runs, agentRef, policy, registry };
 }
 const names = (run: Record<string, any>): string[] | undefined => run.extraSkillScope?.refs.map((r: { name: string }) => r.name).sort();
 
@@ -93,4 +93,25 @@ test("a Console task, and a task from another installation, get the owner's libr
   });
   await until(() => w.runs.length === 2);
   for (const run of w.runs) expect(names(run)).toEqual(["own-one"]);
+});
+
+
+test("channel tasks read the ingress prompt and none selection without changing a Console task", async () => {
+  const w = await world();
+  w.registry.createConnection({ connectionId: "policy-c", displayName: "Policy", clientId: "app", robotCode: "robot", secretRef: "unused", secretGeneration: 1 });
+  w.registry.discover({ provider: "dingtalk", connectionId: "policy-c", conversationId: "g1", conversationKind: "group", displayName: "Group", seenAt: 1 });
+  const binding = w.registry.bindGroup("policy-c", "g1", w.agentRef.agentId, null);
+  w.registry.setInstallationRunPolicy(binding.installationId, { extraPrompt: "本群先列出可验证的事实", skillMode: "none", skills: [] }, binding.revision);
+  await w.service.admitChannelTask(OWNER, {
+    source: { provider: "dingtalk", connectionScope: "dingtalk:app:corp", conversationId: "g1", messageId: randomUUID() },
+    agent: w.agentRef, input: "go", policy: w.policy, idempotencyKey: randomUUID(), installation: { installationId: binding.installationId, hostAccountId: PLATFORM_OWNER_ACCOUNT_ID },
+  });
+  await until(() => w.runs.length === 1);
+  expect(w.runs[0]!.instructions.join("\n")).toContain("本群先列出可验证的事实");
+  expect(w.runs[0]!.skills).toEqual([]);
+  expect(w.runs[0]!.extraSkillScope).toBeUndefined();
+  await w.service.createTask(OWNER, { agent: w.agentRef, input: "console", idempotencyKey: randomUUID() });
+  await until(() => w.runs.length === 2);
+  expect(w.runs[1]!.instructions.join("\n")).not.toContain("本群先列出可验证的事实");
+  expect(names(w.runs[1]!)).toEqual(["own-one"]);
 });

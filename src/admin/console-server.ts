@@ -1,3 +1,4 @@
+import { installationRunPolicySchema } from "../conversations/run-policy.ts";
 import { PersonalTraceStore } from "../trace/trace-store.ts";
 import { FEATURE_DISABLED_MESSAGE, enabledFeatures, featureEnabled, type Feature } from "../config/features.ts";
 import { createMcpAuditSink } from "../mcp/audit-sink.ts";
@@ -2718,6 +2719,13 @@ async function routeRequest(
       body.taskMode,
       body.expectedRevision,
     ));
+  }
+  const installationSkillChoices = path.match(/^\/api\/admin\/v1\/installations\/([^/]+)\/skill-choices$/u);
+  if (installationSkillChoices !== null && request.method === "GET") return jsonResponse(200, admin.installationSkillChoices(decodeURIComponent(installationSkillChoices[1]!)));
+  const installationRunPolicy = path.match(/^\/api\/admin\/v1\/installations\/([^/]+)\/run-policy$/u);
+  if (installationRunPolicy !== null && request.method === "POST") {
+    const body = z.object({ runPolicy: installationRunPolicySchema, expectedRevision: z.number().int().positive() }).strict().parse(await requestBody(request));
+    return jsonResponse(200, admin.setInstallationRunPolicy(decodeURIComponent(installationRunPolicy[1]!), body.runPolicy, body.expectedRevision));
   }
   const installationWebAccess = path.match(
     /^\/api\/admin\/v1\/installations\/([^/]+)\/web-access$/u,

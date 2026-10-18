@@ -1,3 +1,4 @@
+import type { InstallationRunPolicy } from "./conversations/run-policy.ts";
 import { z } from "zod";
 import { BUILTIN_AGENT_INSTRUCTIONS } from "./agent-instructions.ts";
 import { parseKbRef } from "./knowledge/kb-ref.ts";
@@ -604,6 +605,8 @@ export interface ConversationInstallation {
   taskMode: "conversation" | "private_task";
   /** `inherit` follows the operator setting; `on`/`off` override it for this conversation. */
   webAccess: InstallationWebAccess;
+  /** Per-ingress behavior; omitted old snapshots inherit all existing defaults. */
+  runPolicy?: InstallationRunPolicy;
   /** The single sharing configuration; null = nothing shared. Everything below up to `sharedPluginIds` is derived from it (read-only). */
   shareSource: InstallationShareSource | null;
   /** Derived: tools' `access` is the confirmed level. */

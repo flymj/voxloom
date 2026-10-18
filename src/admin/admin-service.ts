@@ -1,3 +1,5 @@
+import { installationSkillChoices } from "../conversations/skill-choices.ts";
+import { normalizeRunPolicy, type InstallationRunPolicy } from "../conversations/run-policy.ts";
 import type { InstallationWebAccess } from "../web/resolve-web-access.ts";
 import { FEATURE_DISABLED_MESSAGE, featureEnabled, type Feature } from "../config/features.ts";
 import { mcpCredentialComplete } from "../mcp/credential-view.ts";
@@ -1800,6 +1802,18 @@ export class AdminService {
   /** Who a configuration change is attributed to when the caller names no one: the account in its own host, else the operator token. */
   #defaultActor(): AuditActor {
     return this.#accountHost ? { kind: "account", id: this.#ownerAccountId } : { kind: "operator" };
+  }
+
+  installationSkillChoices(installationId: string): ReturnType<typeof installationSkillChoices> {
+    const installation = this.installation(installationId);
+    const agent = this.#registry.resolveInstallationAgent(installation) ?? notFound("Agent");
+    return installationSkillChoices(this.#paths?.root ?? null, this.#accountHost ? this.#ownerAccountId : PLATFORM_OWNER_ACCOUNT_ID, installation, agent, id => this.#groupSharing?.accountEnabled(id) === true);
+  }
+
+  setInstallationRunPolicy(installationId: string, policy: InstallationRunPolicy, expectedRevision: number): ConversationInstallation {
+    this.installation(installationId);
+    const normalized = normalizeRunPolicy(policy);
+    return revisionChecked(() => this.#registry.setInstallationRunPolicy(installationId, normalized, expectedRevision, this.#defaultActor()), () => this.installation(installationId).revision);
   }
 
   setInstallationWebAccess(

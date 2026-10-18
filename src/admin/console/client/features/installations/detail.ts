@@ -1,3 +1,4 @@
+import { createRunPolicyEditor } from "./run-policy.ts";
 import type { FeatureContext } from "../types.ts";
 import { createConversationKnowledge } from "../knowledge/index.ts";
 import { featureOn } from "../../core/features.ts";
@@ -11,7 +12,7 @@ import { createSharedSkillsSection } from "./shared-skills.ts";
 import { dreamJournal, type DreamJournal } from "./view.ts";
 
 export type SessionAction = "pause" | "resume" | "unbind" | "reply-mode" | "web-access" | "task-mode";
-export type FoldName = "binding" | "knowledge" | "sharing" | "journal";
+export type FoldName = "binding" | "run-policy" | "knowledge" | "sharing" | "journal";
 
 export const STATE_TEXT: Record<Installation["state"], string> = { active: "已绑定", paused: "已暂停", unbound_retained: "已解绑保留" };
 export const stateKind = (state: Installation["state"]) => state === "active" ? "ok" as const : state === "paused" ? "warn" as const : "neutral" as const;
@@ -48,6 +49,7 @@ export function buildSessionDetail(o: DetailOptions) {
   const root = el("div", "vc-detail");
   let form: ReturnType<typeof createBindingForm> | null = null;
   let knowledge: ReturnType<typeof createConversationKnowledge> | null = null;
+  let policyEditor: ReturnType<typeof createRunPolicyEditor> | null = null;
   let disposed = false;
   const alive = () => !disposed && o.alive();
 
@@ -127,12 +129,23 @@ export function buildSessionDetail(o: DetailOptions) {
     };
     const reply = select("installation-replyMode", Object.entries(MODE_TEXT), item!.replyMode);
     line("回复方式", reply, "保存回复方式", () => { if (reply.value !== item!.replyMode) o.act("reply-mode", reply.value); });
-    const web = select("installation-webAccess", [["inherit", "跟随平台设置"], ["on", "开启"], ["off", "关闭"]], item!.webAccess);
-    const webHint = () => `当前生效：${webAccessEffective(item!, o.platformWebAccess())}。开启后，该会话的 Agent 可以搜索和访问外网，查询内容可能发送至外部服务。`;
-    line("网页访问", web, "保存网页访问", () => { if (web.value !== item!.webAccess) o.act("web-access", web.value); }, webHint());
     const task = select("installation-taskMode", Object.entries(TASK_TEXT), item!.taskMode);
     line("任务模式", task, "保存任务模式", () => { if (task.value !== item!.taskMode) o.act("task-mode", task.value); }, "私有任务模式下，发给 Agent 的请求会成为发起人本人的私有任务，使用发起人自己绑定的工作账号。");
     return box;
+  }
+
+  // Installation behavior is independent of the reusable Agent definition.
+  const policySlot = el("div");
+  const policyFold = item.state === "unbound_retained" ? null : fold("run-policy", "接入配置", () => "附加指令 · 网页访问 · 技能范围", true, () => {
+    policyEditor = createRunPolicyEditor({ ctx, item, alive, writable: o.writable, onConflict: o.onBindingConflict, onSaved: () => o.onChanged("接入配置已保存，下次任务起生效。") });
+    policySlot.append(policyEditor.node);
+  });
+  if (policyFold) {
+    const web = select("installation-webAccess", [["inherit", "跟随平台设置"], ["on", "开启"], ["off", "关闭"]], item.webAccess);
+    const row = el("div", "vc-behavior-row");
+    row.append(field("网页访问", web, `当前生效：${webAccessEffective(item, o.platformWebAccess())}。关闭只禁用公共网页搜索和抓取，不影响已授权业务工具，也不等于系统级断网。`));
+    row.append(mutate("保存网页访问", () => { if (web.value !== item.webAccess) o.act("web-access", web.value); }));
+    policyFold.body.append(row, policySlot);
   }
 
   // --- 群知识 ---------------------------------------------------------------------------------------------------
@@ -171,15 +184,16 @@ export function buildSessionDetail(o: DetailOptions) {
 
   return {
     el: root, setConflict,
-    isDirty: () => !!form?.form.isDirty() || !!knowledge?.isDirty(),
-    isBusy: () => !!form?.form.isBusy() || !!knowledge?.isBusy(),
+    isDirty: () => !!form?.form.isDirty() || !!knowledge?.isDirty() || !!policyEditor?.isDirty(),
+    isBusy: () => !!form?.form.isBusy() || !!knowledge?.isBusy() || !!policyEditor?.isBusy(),
     async confirmLeave(): Promise<boolean> {
       if (form && !(await form.form.beforeLeave())) return false;
       if (knowledge && !(await knowledge.beforeLeave())) return false;
+      if (policyEditor && !(await policyEditor.beforeLeave())) return false;
       return true;
     },
     /** Expand a fold from outside (the 编辑 row action). */
     reveal(name: FoldName) { const f = folds.get(name); if (f) { f.toggle(true); o.onFold(name, true); ensure(name); } },
-    dispose() { disposed = true; form?.dispose(); knowledge?.dispose(); form = null; knowledge = null; root.replaceChildren(); },
+    dispose() { disposed = true; policyEditor?.dispose(); form?.dispose(); knowledge?.dispose(); form = null; knowledge = null; root.replaceChildren(); },
   };
 }

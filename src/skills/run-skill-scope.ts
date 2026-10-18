@@ -1,3 +1,4 @@
+import { filterRunSkills, normalizeRunPolicy, type InstallationRunPolicy } from "../conversations/run-policy.ts";
 import type { AgentSkillRef } from "../domain.ts";
 import type { CapabilityGrant } from "../grants/model.ts";
 import { SkillLibrary } from "./skill-library.ts";
@@ -25,6 +26,7 @@ export interface OwnerLibrary { owner: SkillOwner; entries: readonly LibraryEntr
 export interface ShadowedSkill { name: string; origin: ExtraSkillOrigin; by: "builtin" | "agent" | ExtraSkillOrigin }
 
 export interface ResolveRunSkillScopeInput {
+  selection?: InstallationRunPolicy;
   agentSkills: readonly AgentSkillRef[];
   builtinNames: readonly string[];
   /** The Agent owner's library (all entries are visible); null when the owner has none / is not resolvable. */
@@ -58,7 +60,8 @@ const sameOwner = (a: SkillOwner, b: SkillOwner): boolean =>
  */
 export function resolveRunSkillScope(input: ResolveRunSkillScopeInput): ResolvedRunSkillScope {
   const builtin = new Set(input.builtinNames);
-  const agentNames = input.agentSkills.map((skill) => skill.name);
+  const selection = normalizeRunPolicy(input.selection);
+  const agentNames = filterRunSkills(input.agentSkills, selection).map((skill) => skill.name);
   const agent = new Set(agentNames);
   const taken = new Map<string, "builtin" | "agent" | ExtraSkillOrigin>();
   for (const name of builtin) taken.set(name, "builtin");
@@ -67,6 +70,7 @@ export function resolveRunSkillScope(input: ResolveRunSkillScopeInput): Resolved
   const refs: ExtraSkillRef[] = [];
   const shadowed: ShadowedSkill[] = [];
   const add = (entry: LibraryEntryInfo, origin: ExtraSkillOrigin, owner: SkillOwner): void => {
+    if (filterRunSkills([entry], selection).length === 0) return;
     const by = taken.get(entry.name);
     if (by !== undefined) { shadowed.push({ name: entry.name, origin, by }); return; }
     taken.set(entry.name, origin);

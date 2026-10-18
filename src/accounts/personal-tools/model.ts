@@ -1,3 +1,4 @@
+import type { InstallationRunContext } from "../../conversations/run-policy.ts";
 import type { PluginId } from "../../plugins/model.ts";
 /**
  * Public DTOs omit credentials, host paths, business bodies and runtime handles. Inputs accept only
@@ -98,6 +99,8 @@ export interface PersonalRevoke {
   state: "revoking";
 }
 export interface PersonalRequestSource {
+  /** Host-only frozen ingress settings; never part of caller task input or public task source. */
+  ingressContext?: InstallationRunContext;
   provider: "web" | "dingtalk" | "workbench" | "routine" | "agent" | "a2a";
   /** Configured application/organization namespace from trusted ingress; never a display-name lookup. */
   connectionScope: string;

@@ -1,3 +1,4 @@
+import { normalizeRunPolicy, type InstallationRunPolicy } from "../conversations/run-policy.ts";
 import { assertManagedModelSelection } from "../config/managed-model-selection.ts";
 import { Database, SQLiteError } from "bun:sqlite";
 import { createHash } from "node:crypto";
@@ -82,7 +83,7 @@ function foregroundInstallationId(scope: string): string | null {
   return /^([^:]+):foreground(?::|$)/u.exec(scope)?.[1] ?? null;
 }
 
-export const REGISTRY_SCHEMA_VERSION = 74;
+export const REGISTRY_SCHEMA_VERSION = 75;
 const SCHEMA_VERSION = REGISTRY_SCHEMA_VERSION;
 const ROUTINE_CONTROL_SCHEMA = `
 CREATE TABLE IF NOT EXISTS routine_run_grants(
@@ -492,6 +493,7 @@ CREATE TABLE IF NOT EXISTS installations(
   task_mode TEXT NOT NULL DEFAULT 'conversation',
   web_access_enabled INTEGER NOT NULL DEFAULT 0,
   web_access TEXT NOT NULL DEFAULT 'inherit',
+  run_policy_json TEXT NOT NULL DEFAULT '{"extraPrompt":"","skillMode":"inherit","skills":[]}',
   shared_mcp_json TEXT NOT NULL DEFAULT '[]',
   group_share_mode TEXT NOT NULL DEFAULT 'none',
   share_source_account_id TEXT,
@@ -1318,6 +1320,7 @@ interface InstallationRow {
   task_mode: string;
   web_access_enabled: number;
   web_access: string | null;
+  run_policy_json: string;
   shared_mcp_json: string;
   group_share_mode: string;
   share_source_account_id: string | null;
@@ -1741,6 +1744,7 @@ function installationFromRow(row: InstallationRow): ConversationInstallation {
     replyMode: row.reply_mode === "adaptive" ? "adaptive" : "mention_only",
     taskMode: row.task_mode === "private_task" ? "private_task" : "conversation",
     webAccess: isInstallationWebAccess(row.web_access) ? row.web_access : "inherit",
+    runPolicy: normalizeRunPolicy(JSON.parse(row.run_policy_json)),
     shareSource,
     ...legacyViewOf(shareSource),
     dreamTimeOverride: row.dream_time_override,
@@ -3285,6 +3289,10 @@ export class Registry {
             addColumnIfMissing(db, table, "read_only", "INTEGER NOT NULL DEFAULT 0 CHECK(read_only IN (0,1))");
           }
           current = 74;
+        }
+        if (current === 74) {
+          addColumnIfMissing(db, "installations", "run_policy_json", `TEXT NOT NULL DEFAULT '{"extraPrompt":"","skillMode":"inherit","skills":[]}'`);
+          current = 75;
         }
         if (current !== stored.version) {
           db.query("UPDATE schema_meta SET version=? WHERE singleton=1").run(current);
@@ -5411,6 +5419,20 @@ export class Registry {
         revision: installation.revision,
       });
       return installation;
+    }).immediate();
+  }
+
+  setInstallationRunPolicy(installationId: string, input: InstallationRunPolicy, expectedRevision: number, actor?: AuditActor): ConversationInstallation {
+    const policy = normalizeRunPolicy(input);
+    return this.db.transaction(() => {
+      const current = this.getInstallation(installationId);
+      if (current === null || current.revision !== expectedRevision) throw new RevisionConflictError("binding revision conflict");
+      const changed = this.db.query("UPDATE installations SET run_policy_json=?,revision=revision+1,updated_at=? WHERE installation_id=? AND revision=?")
+        .run(JSON.stringify(policy), Date.now(), installationId, expectedRevision);
+      if (Number(changed.changes) !== 1) throw new RevisionConflictError("binding revision conflict");
+      const result = this.getInstallation(installationId)!;
+      this.audit("installation.run_policy", "installation", installationId, { promptChars: policy.extraPrompt.length, skillMode: policy.skillMode, skills: policy.skills, revision: result.revision }, actor);
+      return result;
     }).immediate();
   }
 

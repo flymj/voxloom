@@ -1,3 +1,4 @@
+import { installationRunContextSchema, type InstallationRunContext } from "../../conversations/run-policy.ts";
 import { PLUGIN_PREPARATIONS_SCHEMA, PLUGIN_SNAPSHOTS_SCHEMA, PluginSnapshotStore } from "./plugin-snapshots.ts";
 import type { PluginId, PluginResourceSelection } from "../../plugins/model.ts";
 import { PLUGIN_INSTALLATIONS_SCHEMA, PluginInstallationStore } from "./plugin-installations.ts";
@@ -1701,6 +1702,19 @@ export class PersonalControlStore {
       return this.#requestView(this.#request(userId, requestId));
     });
   }
+  /** Freeze once; replay/restart preserves the original host-owned context, outside the caller's admission identity. */
+  freezeIngressContext(userId: string, requestId: string, input: InstallationRunContext): InstallationRunContext {
+    const context = installationRunContextSchema.parse(input);
+    return this.#decision(userId, undefined, () => {
+      const row = this.#request(userId, requestId);
+      const source = JSON.parse(row.source_json) as PersonalRequestSource;
+      if (source.ingressContext !== undefined) return installationRunContextSchema.parse(source.ingressContext);
+      this.#db.query("UPDATE personal_requests SET source_json=? WHERE request_id=? AND user_id=?")
+        .run(JSON.stringify({ ...source, ingressContext: context }), requestId, userId);
+      return context;
+    });
+  }
+
   /** The requester recorded at admission (kind and ids only); null for rows from before v24. */
   readRequester(userId: string, requestId: string): Record<string, unknown> | null {
     return this.#decision(userId, undefined, () => {

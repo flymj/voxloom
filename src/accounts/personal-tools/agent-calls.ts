@@ -88,6 +88,8 @@ export interface AgentCallCoordinatorOptions {
 /** Who is calling and under which team: the identity every directory decision is made from. `role` is null exactly when `team` is. */
 export interface AgentCallParentIdentity { agent: AgentKey; team: TeamSnapshot | null; role: TeamRole | null }
 export interface AgentCallParent extends AgentCallParentIdentity {
+  /** A restricted ingress cannot be delegated to a peer that cannot attest the same policy. */
+  allowRemote?: boolean;
   userId: string; requestId: string;
   deadlineAt: () => number | null; runRound: () => number; isLive: () => boolean;
 }
@@ -159,6 +161,7 @@ export class AgentCallCoordinator {
         if (!parent.isLive()) fail("agent_call_unavailable");
         const record = this.#own(parent, args.call_id);
         const remote = record.childKind === "a2a";
+        if (remote && parent.allowRemote === false) fail("agent_call_not_permitted");
         if (record.state !== "input_required" || (remote ? record.remoteTaskId === null : record.childRequestId === null)) fail("agent_call_not_waiting");
         const revisions = this.#handOver(parent, args.artifacts, remote);
         const text = renderInput(args.message, args.data) + (remote ? "" : this.#artifactLines(parent, revisions));
@@ -352,7 +355,7 @@ export class AgentCallCoordinator {
   /** The set this parent may call right now. A member without member-to-member permission and a temporary collaborator get none: the roster in their instructions is not a grant. */
   #callable(parent: AgentCallParent): CallableAgent[] {
     if (parent.role === "collaborator" || (parent.role === "member" && parent.team?.policy.allowMemberToMember === false)) return [];
-    return this.#o.callableAgents(parent.userId, { agent: parent.agent, team: parent.team, role: parent.role });
+    return this.#o.callableAgents(parent.userId, { agent: parent.agent, team: parent.team, role: parent.role }).filter(agent => parent.allowRemote !== false || agent.kind !== "a2a");
   }
 
   #resolveTarget(parent: AgentCallParent, target: { agent_id: string; owner_account_id?: string }): CallableAgent {

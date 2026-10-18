@@ -149,3 +149,20 @@ test("libraryEntriesAt reports the effective level", () => {
   SkillLibrary.open(data).install({ kind: "path", path: src }, { actor: "t" });
   expect(libraryEntriesAt(data)).toEqual([expect.objectContaining({ name: "reader", level: "read" })]);
 });
+
+
+test("installation selection filters automatic account and group skills, not only Agent refs", () => {
+  const common = { agentSkills: [{ name: "agent-skill", digest: "d" }], builtinNames: ["voxloom-guide"], ownerLibrary: { owner: { kind: "platform" as const }, entries: [entry("p-one")] }, groupGrants: [grant({ kind: "account", accountId: X }, [{ kind: "skill_library" as const, all: true as const }])], libraryOf };
+  const selected = resolveRunSkillScope({ ...common, selection: { extraPrompt: "", skillMode: "selected", skills: ["x-two"] } });
+  expect(selected.extraSkillScope?.refs.map(r => r.name)).toEqual(["x-two"]);
+  expect(selected.loadedSkills.map(r => r.name)).toEqual(["x-two"]);
+  expect(selected.awareness).not.toContain("agent-skill");
+  expect(selected.awareness).not.toContain("p-one");
+  const none = resolveRunSkillScope({ ...common, selection: { extraPrompt: "", skillMode: "none", skills: [] } });
+  expect(none.extraSkillScope).toBeNull(); expect(none.loadedSkills).toEqual([]);
+});
+
+test("selecting an ungranted skill cannot grant access or fall back to all", () => {
+  const r = resolveRunSkillScope({ agentSkills: [], builtinNames: [], ownerLibrary: null, groupGrants: [], libraryOf, selection: { extraPrompt: "", skillMode: "selected", skills: ["x-two"] } });
+  expect(r.extraSkillScope).toBeNull(); expect(r.loadedSkills).toEqual([]);
+});
