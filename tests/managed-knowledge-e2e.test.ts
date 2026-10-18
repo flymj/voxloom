@@ -11,7 +11,7 @@ import { prepareAccountTenant } from "../src/accounts/tenant-layout.ts";
 import { resolvePaths } from "../src/config/paths.ts";
 import { readTenantKnowLoomEndpoint } from "../src/knowledge/endpoint.ts";
 import { Registry } from "../src/storage/registry.ts";
-import { featureHarness, flush } from "./console-client/support/feature-harness.ts";
+import { featureHarness, flush, type TestNode } from "./console-client/support/feature-harness.ts";
 
 // Explicit source pin, independent of the interpreter's installed editable K.
 // No install, user workspace, credentials, provider, model, DWS or deployment.
@@ -220,6 +220,25 @@ async function fixture() {
       };
       const h = await featureHarness("./features/managed-knowledge/index.ts", "createManagedKnowledgePage", request);
       h.context.session = { ...principal, status: "ready", busy: false };
+      // Walk the shipped stepper to reach controls; hidden steps are not clickable.
+      const visibleButton = h.button;
+      h.button = (label: string) => {
+        try { return visibleButton(label); } catch (error) {
+          for (const step of h.page.node.querySelectorAll(".vl-step")) {
+            step.click();
+            try { return visibleButton(label); } catch { /* try the next step */ }
+          }
+          throw error;
+        }
+      };
+      const selectedKb = () => h.page.node.querySelectorAll("tr")
+        .find((row: TestNode) => row.getAttribute("aria-selected") === "true")?.dataset.rowId?.replace(/^kb:/u, "");
+      const selectKb = async (id: string) => {
+        const row = h.page.node.querySelectorAll("tr").find((row: TestNode) => row.dataset.rowId === "kb:" + id);
+        expect(row, "knowledge library row").toBeDefined();
+        row!.click(); await settle();
+        expect(selectedKb()).toBe(id);
+      };
       let disposed = false;
       const dispose = () => { if (!disposed) { disposed = true; h.dispose(); current = false; } };
       cleanup.push(dispose);
@@ -233,7 +252,7 @@ async function fixture() {
         await until(`confirmation for ${label}`, () => !!h.document.body.querySelector("dialog"));
         await click("确认操作");
       };
-      return { h, request, observations, settle, click, confirm, dispose };
+      return { h, request, observations, settle, click, confirm, dispose, selectedKb, selectKb };
     }
     async function mcp(session: Session, tool: string, args: Record<string, unknown>) {
       const endpoint = readTenantKnowLoomEndpoint(tenantRoot(session));
@@ -281,13 +300,15 @@ test("offline bundled personal-KB workflow crosses real root account gateway, de
     async function workflow(session: Session, word: string, name = "Same personal KB") {
       const b = await f.browser(session), { h } = b;
       await h.page.refresh(); await b.settle();
-      expect(h.page.node.textContent).toContain("个人知识管理服务已连接");
+      expect(b.observations.find(o => o.path === P + "/capabilities")?.status).toBe(200);
+      expect(b.observations.find(o => o.path === P + "/kbs")?.status).toBe(200);
+      await b.click("新建知识库");
       h.input("managed-create-name", name); await b.click("创建知识库");
       const created = b.observations.find(o => o.path === P + "/kbs" && o.method === "POST")!;
       expect(created.status).toBe(200);
       expect(created.payload.name).toBe(name);
       const kb = created.payload.kb_id as string;
-      expect(h.byId("managed-kb").value).toBe(kb);
+      expect(b.selectedKb()).toBe(kb);
       await b.confirm("创建上传暂存");
       const stage = b.observations.find(o => o.path === P + "/uploads" && o.method === "POST")!.payload.stage_id as string;
       const files = ["notes.md", "bundle.zip"].map(name => new File([readFileSync(join(f.root, "files", word, name))], name));
@@ -415,7 +436,7 @@ test("offline bundled personal-KB workflow crosses real root account gateway, de
     for (const flow of [alice, bob, independent]) {
       const b = await f.browser(flow.session);
       await b.h.page.refresh(); await b.settle();
-      b.h.input("managed-kb", flow.kb, "change"); await b.settle();
+      await b.selectKb(flow.kb);
       b.h.input("managed-recover-stage", flow.stage); await b.click("恢复暂存");
       expect(b.h.page.node.textContent).toContain("已导入");
       const stage = await b.request(P + "/uploads/" + flow.stage) as any;

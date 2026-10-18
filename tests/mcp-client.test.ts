@@ -2,11 +2,12 @@ import { afterEach, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 
 import { resolvePaths } from "../src/config/paths.ts";
 import { McpClient, McpError, parseResourceMetadataUrl, type TokenProvider } from "../src/mcp/client.ts";
 import { credentialTokenProvider } from "../src/mcp/oauth.ts";
-import { CredentialStore, installRedactingConsole } from "../src/secrets/credential-store.ts";
+import { CredentialStore } from "../src/secrets/credential-store.ts";
 import { startMockMcpServer, type MockMcpServer } from "./fixtures/mcp-server.ts";
 
 const cleanup: Array<() => void> = [];
@@ -158,23 +159,31 @@ test("tool errors are scrubbed; token never reaches messages or console", async 
   const store = CredentialStore.open(resolvePaths(dir).credentialsFile);
   store.putMcpCredential("m", { kind: "bearer", accessToken: server.accessToken });
 
-  const logged: unknown[][] = [];
-  const original = { error: console.error, log: console.log };
-  console.error = (...values: unknown[]) => void logged.push(values);
-  console.log = (...values: unknown[]) => void logged.push(values);
-  cleanup.push(() => Object.assign(console, original));
-  installRedactingConsole(store.redactionSecrets());
-
   const client = new McpClient({ url: server.url, tokenProvider: credentialTokenProvider(store, "m") });
   const error = await failureOf(client.callTool("broken", {}));
   expect(error.code).toBe("tool_error");
   expect(error.message).toContain("broken:");
   expect(error.message).not.toContain(server.accessToken);
-  console.error(error);
-  console.error(`failed: Bearer ${server.accessToken}`);
-  console.log({ header: `Bearer ${server.accessToken}`, token: server.accessToken });
-  expect(JSON.stringify(logged)).not.toContain(server.accessToken);
-  expect(logged.length).toBe(3);
+  // The guard is process-global and installed once. Exercise its real output in
+  // a fresh process instead of replacing console methods after another suite
+  // has already installed it.
+  const moduleUrl = pathToFileURL(join(import.meta.dir, "../src/secrets/credential-store.ts")).href;
+  const child = Bun.spawn([process.execPath, "--eval", `
+    import { CredentialStore, installRedactingConsole } from ${JSON.stringify(moduleUrl)};
+    const store = CredentialStore.open(${JSON.stringify(resolvePaths(dir).credentialsFile)});
+    installRedactingConsole(store.redactionSecrets());
+    console.error(new Error(${JSON.stringify(error.message)}));
+    console.error(${JSON.stringify(`failed: Bearer ${server.accessToken}`)});
+    console.log(${JSON.stringify({ header: `Bearer ${server.accessToken}`, token: server.accessToken })});
+  `], { stdout: "pipe", stderr: "pipe" });
+  const [exitCode, stdout, stderr] = await Promise.all([
+    child.exited, new Response(child.stdout).text(), new Response(child.stderr).text(),
+  ]);
+  expect(exitCode).toBe(0);
+  expect(stderr).toContain("broken:");
+  expect(stderr).toContain("failed: Bearer [REDACTED]");
+  expect(stdout).toContain("[REDACTED]");
+  expect(stdout + stderr).not.toContain(server.accessToken);
 });
 
 test("refreshes once on 401 and then succeeds; a failed refresh surfaces unauthorized", async () => {

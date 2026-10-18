@@ -248,10 +248,13 @@ test("waits for the SQLite mutex and recovers when its holder exits", async () =
   const mutexPath = `${storePath}.mutex.sqlite`;
   const readyPath = join(root, "holder-ready");
   CredentialStore.open(storePath).putDingTalkSecret("base", "base-secret");
+  // A live process alone does not keep an otherwise unreachable Database alive.
+  // Force GC after eval returns, and retain the connection in the timer so its
+  // exclusive lock lasts until SIGKILL instead of disappearing at finalization.
   const holder = Bun.spawn([
     process.execPath,
     "--eval",
-    `import { Database } from "bun:sqlite"; import { writeFileSync } from "node:fs"; const db = new Database(${JSON.stringify(mutexPath)}, { create: true }); db.exec("BEGIN EXCLUSIVE"); writeFileSync(${JSON.stringify(readyPath)}, "ready"); setInterval(() => {}, 1000);`,
+    `import { Database } from "bun:sqlite"; import { writeFileSync } from "node:fs"; const db = new Database(${JSON.stringify(mutexPath)}, { create: true }); db.exec("BEGIN EXCLUSIVE"); setImmediate(() => { Bun.gc(true); writeFileSync(${JSON.stringify(readyPath)}, "ready"); }); setInterval(() => { db.query("SELECT 1").get(); }, 1000);`,
   ]);
   const moduleUrl = pathToFileURL(resolve(import.meta.dir, "../src/secrets/credential-store.ts")).href;
   let writer: ReturnType<typeof Bun.spawn> | undefined;
@@ -289,7 +292,7 @@ test.skipIf(process.platform !== "linux" || !existsSync("/usr/bin/bwrap"))("reco
   const prefix = command.slice(0, separator + 1);
   const wrap = (source: string) => [...prefix, process.execPath, "--eval", source];
   const holder = Bun.spawn({
-    cmd: wrap(`import { Database } from "bun:sqlite"; import { writeFileSync } from "node:fs"; const db = new Database(${JSON.stringify(mutexPath)}, { create: true }); db.exec("BEGIN EXCLUSIVE"); writeFileSync(${JSON.stringify(readyPath)}, String(process.pid)); setInterval(() => {}, 1000);`),
+    cmd: wrap(`import { Database } from "bun:sqlite"; import { writeFileSync } from "node:fs"; const db = new Database(${JSON.stringify(mutexPath)}, { create: true }); db.exec("BEGIN EXCLUSIVE"); setImmediate(() => { Bun.gc(true); writeFileSync(${JSON.stringify(readyPath)}, String(process.pid)); }); setInterval(() => { db.query("SELECT 1").get(); }, 1000);`),
     cwd: layout.root, env: accountWorkerEnvironment(layout), stderr: "pipe",
   });
   const moduleUrl = pathToFileURL(resolve(import.meta.dir, "../src/secrets/credential-store.ts")).href;
