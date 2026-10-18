@@ -1,3 +1,4 @@
+import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { dirname } from "node:path";
 
@@ -153,6 +154,39 @@ test("M2-d: hourly cleanup covers retained installations: expired unconfirmed en
   // Expiry writes no tombstone: new evidence may propose the same content again.
   expect(store.memory().create({ origin: "observer", sourceRuntimeRunId: "again", title: "会被清理", content: "会被清理的内容 sweepmarker。",
     learning: { sourceForgetEpoch: 0 }, createdAt: pending.expiresAt! + 2 })).toMatchObject({ outcome: "created" });
+});
+
+test("M2-d: an active observation past expiry is swept (body and terms gone, forgotten, no tombstone) and the same content can be learned again", () => {
+  const { fixture, installation, store } = world();
+  const now = Date.now();
+  const content = "观察到的部署口令 activesweepmarker。";
+  const created = store.memory().create({ origin: "dream", sourceRuntimeRunId: "dream:sweep#1", title: "观察", content,
+    learning: { sourceForgetEpoch: 0 }, activate: { tier: "observation" }, createdAt: now });
+  if (created.outcome !== "created") throw new Error("created");
+  const id = created.entry.candidateId;
+  const expiresAt = created.entry.expiresAt!;
+  const confirmed = store.memory().create({ origin: "operator", sourceRuntimeRunId: "op:keep", title: "确认条目", content: "确认的内容 keepmarker。",
+    learning: null, activate: { tier: "confirmed", actor: operator, use: "retrieval" }, createdAt: now });
+  if (confirmed.outcome !== "created") throw new Error("confirmed");
+  // Hidden but still stored, and still blocking a non-human duplicate.
+  expect(store.memory().listVisible(expiresAt)).toEqual([expect.objectContaining({ candidateId: confirmed.entry.candidateId })]);
+  expect(store.memory().create({ origin: "dream", sourceRuntimeRunId: "dream:sweep#2", title: "观察", content,
+    learning: { sourceForgetEpoch: 0 }, activate: { tier: "observation" }, createdAt: expiresAt })).toEqual({ outcome: "suppressed", reason: "duplicate" });
+  fixture.registry.unbindInstallation(installation.installationId, installation.revision);
+  maintainWorkspaces(fixture.registry, fixture.workspaceManager, expiresAt + 1);
+  const db = new Database(store.paths.database, { readonly: true });
+  try {
+    expect(db.query("SELECT status,title,content,evidence_excerpt,source_refs_json FROM dynamic_candidates WHERE candidate_id=?").get(id))
+      .toEqual({ status: "forgotten", title: "", content: "", evidence_excerpt: "", source_refs_json: "[]" });
+    expect(db.query("SELECT COUNT(*) AS n FROM dynamic_terms WHERE candidate_id=?").get(id)).toEqual({ n: 0 });
+    expect(db.query("SELECT COUNT(*) AS n FROM dynamic_candidates WHERE content LIKE '%activesweepmarker%'").get()).toEqual({ n: 0 });
+    // Natural expiry writes no tombstone; the confirmed entry is untouched.
+    expect(db.query("SELECT COUNT(*) AS n FROM memory_tombstones").get()).toEqual({ n: 0 });
+    expect(db.query("SELECT status,content FROM dynamic_candidates WHERE candidate_id=?").get(confirmed.entry.candidateId))
+      .toEqual({ status: "active", content: "确认的内容 keepmarker。" });
+  } finally { db.close(); }
+  expect(store.memory().create({ origin: "dream", sourceRuntimeRunId: "dream:sweep#3", title: "观察", content,
+    learning: { sourceForgetEpoch: 0 }, activate: { tier: "observation" }, createdAt: expiresAt + 2 })).toMatchObject({ outcome: "created" });
 });
 
 test("R13: with group-memory off the hourly cleanup leaves expired unconfirmed entries alone (and cleans them again once the feature is on)", () => {

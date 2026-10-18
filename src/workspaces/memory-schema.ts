@@ -399,6 +399,9 @@ export function ensureMemorySchema(db: Database, now: number): void {
   addColumn(db, "coding_task_runs", "source_forget_epoch", "INTEGER",
     "UPDATE coding_task_runs SET source_forget_epoch=0");
   addColumn(db, "intake_decisions", "source_forget_epoch", "INTEGER DEFAULT 0");
+  // Workspace 25: what a retrieval injection actually rendered (full / truncated / dropped_budget); NULL = not recorded.
+  addColumn(db, "memory_injections", "render_state",
+    "TEXT CHECK(render_state IS NULL OR render_state IN ('full','truncated','dropped_budget'))");
 }
 
 export function readMigrationAudit(db: Database): MemoryMigrationAudit | null {

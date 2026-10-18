@@ -11,10 +11,13 @@ import {
   createGroupMemoryProvider,
   GROUP_MEMORY_CAPABILITY,
   GroupMemoryBroker,
+  RECALL_ENTRY_CHAR_LIMIT,
+  RECALL_TOTAL_CHAR_LIMIT,
   STALE_FORGET_MESSAGE,
 } from "../src/knowledge/group-memory-tool.ts";
 import type { MemoryActor } from "../src/knowledge/memory-lifecycle.ts";
 import { ForegroundMemoryInjection, MEMORY_SECTIONS_SLOT, planForegroundMemory } from "../src/knowledge/memory-profile.ts";
+import { TRUNCATION_MARKER } from "../src/knowledge/memory-profile.ts";
 import { matchTombstone, tombstoneKey } from "../src/knowledge/memory-tombstones.ts";
 import { RuntimeHost, type GenericRunInput } from "../src/runtime/runtime-host.ts";
 import { REGISTRY_SCHEMA_VERSION, Registry } from "../src/storage/registry.ts";
@@ -179,6 +182,26 @@ test("M6 recall: group entries only — no member settings or member text — an
   expect(reads).toEqual([{ candidateId: entry.candidateId, candidateRevision: entry.revision, contentDigest: entry.contentDigest }]);
   // Tool reads are not injections.
   expect(h.store.memoryInjections().useCount(entry.candidateId)).toBe(0);
+}, 60_000);
+
+test("M6 recall without a query: at most 10 entries, bodies cut with the marker, total under the response budget", async () => {
+  const h = await harness();
+  h.active("巨大", "B".repeat(64_000));
+  for (let i = 0; i < 14; i++) h.active(`条目${i}`, `${i}`.padEnd(900, "c"));
+  const { admission } = await h.turn("recall", "都记得什么", { name: "group_memory.recall", args: {} });
+  type Recalled = { entries: Array<{ content: string; truncated?: boolean }>; omitted?: number; truncated?: boolean };
+  const result = (h.toolResults("recall")[0] as unknown as { output: Recalled }).output;
+  expect(result.entries.length).toBeLessThanOrEqual(10);
+  const total = result.entries.reduce((sum, entry) => sum + entry.content.length, 0);
+  expect(total).toBeLessThanOrEqual(RECALL_TOTAL_CHAR_LIMIT);
+  for (const entry of result.entries) expect(entry.content.length).toBeLessThanOrEqual(RECALL_ENTRY_CHAR_LIMIT + TRUNCATION_MARKER.length);
+  const huge = result.entries.find(entry => entry.content.includes("BBBB"))!;
+  expect(huge.truncated).toBe(true);
+  expect(huge.content.endsWith(TRUNCATION_MARKER)).toBe(true);
+  expect(result.omitted).toBeGreaterThan(0);
+  expect(result.truncated).toBe(true);
+  // Only the entries actually returned are recorded as read.
+  expect(h.store.memoryInjections().toolReads(admission!.runtimeSessionId).length).toBe(result.entries.length);
 }, 60_000);
 
 test("M6 recall then retire: the session that read the entry is replaced before its next run", async () => {

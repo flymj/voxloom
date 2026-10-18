@@ -1276,14 +1276,16 @@ export class MemoryLifecycleService {
   // ---- retention (M2-d) ----
 
   /**
-   * Hourly cleanup: expired unconfirmed entries become forgotten with their
+   * Hourly cleanup: expired unconfirmed entries (pending, and active observation / legacy_auto; confirmed never expire) become forgotten with their
    * text removed (expiry writes no tombstone), and journal summaries older
    * than 30 days are cleared.
    */
   expireUnconfirmed(now: number): { expired: number; summariesCleared: number } {
     this.#db.exec("PRAGMA secure_delete=ON");
     return this.#db.transaction(() => {
-      const rows = this.#db.query("SELECT candidate_id FROM dynamic_candidates WHERE status='pending' AND expires_at IS NOT NULL AND expires_at<=?")
+      const rows = this.#db.query(`SELECT candidate_id FROM dynamic_candidates
+        WHERE (status='pending' OR (status='active' AND tier IN ('observation','legacy_auto')))
+        AND expires_at IS NOT NULL AND expires_at<=?`)
         .all(now) as { candidate_id: string }[];
       for (const row of rows) {
         this.#db.query("DELETE FROM dynamic_terms WHERE candidate_id=?").run(row.candidate_id);
