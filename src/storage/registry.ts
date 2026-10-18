@@ -1637,7 +1637,7 @@ function installationFromRow(
     taskMode: row.task_mode === "private_task" ? "private_task" : "conversation",
     webAccessEnabled: row.web_access_enabled === 1,
     sharedMcp: parseSharedMcp(row.shared_mcp_json),
-    groupShareMode: row.group_share_mode === "mcp" || row.group_share_mode === "account" ? row.group_share_mode : "none",
+    groupShareMode: row.group_share_mode === "mcp" || row.group_share_mode === "mcp_shared_only" || row.group_share_mode === "account" ? row.group_share_mode : "none",
     shareSourceAccountId: row.share_source_account_id ?? null,
     sharedPluginIds: parseStringList(row.shared_plugin_ids_json),
     dreamTimeOverride: row.dream_time_override,
@@ -5406,7 +5406,7 @@ export class Registry {
       .get(installationId, GROUP_SHARING_ACTION) as { detail_json: string; created_at: number } | null;
     if (row === null) return null;
     const detail = JSON.parse(row.detail_json) as { by?: unknown; mode?: unknown };
-    return { by: typeof detail.by === "string" ? detail.by : "", at: row.created_at, mode: detail.mode === "mcp" || detail.mode === "account" ? detail.mode : "none" };
+    return { by: typeof detail.by === "string" ? detail.by : "", at: row.created_at, mode: detail.mode === "mcp" || detail.mode === "mcp_shared_only" || detail.mode === "account" ? detail.mode : "none" };
   }
 
   /** Installations whose group sharing names `accountId` as the source and is not 'none'. */

@@ -26,7 +26,7 @@ const server = (patch: Partial<McpServerConfig> = {}) => ({
 const SOURCE = "11111111-1111-4111-8111-111111111111";
 const GRANT = { url: "http://127.0.0.1:4242/mcp", token: "T".repeat(43), servers: [{ serverId: "crm", label: "CRM", readOnly: true, tools: [{ name: "lookup", tier: "read" as const }] }] };
 
-function setup(options: { kind?: "group" | "direct"; shared?: boolean; mentioned?: boolean; intent?: string; web?: boolean; staleFingerprint?: boolean; prepareThrows?: boolean; bound?: boolean; mode?: "none" | "mcp" | "account"; source?: string | null; localAccountId?: string; sourceConfig?: ReturnType<typeof server> } = {}) {
+function setup(options: { kind?: "group" | "direct"; shared?: boolean; mentioned?: boolean; intent?: string; web?: boolean; staleFingerprint?: boolean; prepareThrows?: boolean; bound?: boolean; mode?: "none" | "mcp" | "mcp_shared_only" | "account"; source?: string | null; localAccountId?: string; sourceConfig?: ReturnType<typeof server> } = {}) {
   const f = makeDispatchFixture();
   const root = realpathSync(mkdtempSync(join(tmpdir(), "voxloom-shared-mcp-")));
   roots.push(root);
@@ -160,6 +160,80 @@ test("a personal operation is not mounted", async () => {
   expect(h.prepares).toEqual([]);
   expect(h.intents).toHaveLength(1);
   expect(h.f.runtime.calls).toEqual([]);
+});
+
+test("mcp_shared_only answers a personal-classified group request on the shared run, never the private intake", async () => {
+  const h = setup({ mode: "mcp_shared_only", intent: "personal_operation" });
+  h.f.registry.acceptEvent(h.event);
+  await h.dispatcher.tick();
+  expect(h.intents).toEqual([]);
+  expect(h.f.runtime.calls).toHaveLength(1);
+  expect(h.prepares).toHaveLength(1);
+  const run = h.f.runtime.calls[0]!;
+  expect(run.externalMcp).toEqual(GRANT);
+  expect(run.requestedCapabilities).toEqual(["read"]);
+  const instructions = run.instructions.join("\n");
+  expect(instructions).toContain("不会创建个人任务");
+  expect(instructions).toContain("私聊");
+  expect(instructions).not.toContain("绑定码");
+  // The guard keeps the share alive for both mcp-like modes and revokes on none.
+  const guard = h.prepares[0]!.restrict!.guard!;
+  expect(guard("crm", "lookup")).toBe(true);
+  const current = h.f.registry.getInstallation(h.installation.installationId)!;
+  h.f.registry.setInstallationGroupSharing(h.installation.installationId, { mode: "mcp", sourceAccountId: null, pluginIds: [] }, current.revision, "operator");
+  expect(guard("crm", "lookup")).toBe(true);
+  const narrowed = h.f.registry.getInstallation(h.installation.installationId)!;
+  h.f.registry.setInstallationGroupSharing(h.installation.installationId, { mode: "none", sourceAccountId: null, pluginIds: [] }, narrowed.revision, "operator");
+  expect(guard("crm", "lookup")).toBe(false);
+});
+
+test("mcp_shared_only keeps public and shared group requests on the shared run", async () => {
+  for (const intent of ["public_read", "shared_operation"] as const) {
+    const h = setup({ mode: "mcp_shared_only", intent });
+    h.f.registry.acceptEvent(h.event);
+    await h.dispatcher.tick();
+    expect(h.intents).toEqual([]);
+    expect(h.prepares).toHaveLength(1);
+    expect(h.f.runtime.calls).toHaveLength(1);
+    expect(h.f.runtime.calls[0]!.externalMcp).toEqual(GRANT);
+  }
+});
+
+test("a bound member's personal group request also answers on the shared run in mcp_shared_only", async () => {
+  const h = setup({ mode: "mcp_shared_only", intent: "personal_operation", bound: true });
+  h.f.registry.acceptEvent(h.event);
+  await h.dispatcher.tick();
+  expect(h.intents).toEqual([]);
+  expect(h.f.runtime.calls).toHaveLength(1);
+  expect(h.f.runtime.calls[0]!.instructions.join("\n")).toContain("不会创建个人任务");
+});
+
+test("mcp_shared_only leaves a direct chat on the private path", async () => {
+  const h = setup({ kind: "direct", mode: "mcp_shared_only", intent: "personal_operation" });
+  h.f.registry.acceptEvent(h.event);
+  await h.dispatcher.tick();
+  expect(h.intents).toHaveLength(1);
+  expect(h.f.runtime.calls).toEqual([]);
+  expect(h.prepares).toEqual([]);
+});
+
+test("an unmentioned group message still runs nothing in mcp_shared_only", async () => {
+  const h = setup({ mode: "mcp_shared_only", intent: "personal_operation", mentioned: false });
+  h.f.registry.acceptEvent(h.event);
+  await h.dispatcher.tick();
+  expect(h.prepares).toEqual([]);
+  expect(h.f.runtime.calls).toEqual([]);
+  expect(h.intents).toEqual([]);
+});
+
+test("mcp_shared_only without a live share still answers personally-classified group requests publicly", async () => {
+  const h = setup({ intent: "personal_operation", shared: false });
+  h.f.registry.setInstallationGroupSharing(h.installation.installationId, { mode: "mcp_shared_only", sourceAccountId: null, pluginIds: [] }, h.installation.revision, "operator");
+  h.f.registry.acceptEvent(h.event);
+  await h.dispatcher.tick();
+  expect(h.intents).toEqual([]);
+  expect(h.f.runtime.calls).toHaveLength(1);
+  expect(h.f.runtime.calls[0]!.instructions.join("\n")).toContain("不会创建个人任务");
 });
 
 test("an empty share list does not prepare", async () => {

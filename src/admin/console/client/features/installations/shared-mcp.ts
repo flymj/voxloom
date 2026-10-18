@@ -34,7 +34,9 @@ const accessTag = (access: Access) => el("span", "tag", access === "write" ? "�
 const OUTCOMES: Record<string, string> = { requested: "待确认", approved: "已确认", rejected: "被拒绝", expired: "已过期", ok: "成功", upstream_error: "上游失败", hourly_limit: "超每小时限额", budget_exceeded: "超额度" };
 /** serverId -> tool name -> access. */
 const clone = (entries: SharedMcpEntry[]) => new Map(entries.map(e => [e.serverId, new Map(e.tools.map(t => [t.name, t.access] as const))] as const));
-const MODES: Array<[GroupShareMode, string]> = [["none", "不共享"], ["mcp", "选定 MCP 能力"], ["account", "账号能力"]];
+const MODES: Array<[GroupShareMode, string]> = [["none", "不共享"], ["mcp", "选定 MCP 能力"], ["mcp_shared_only", "选定 MCP 能力（群内一律共享）"], ["account", "账号能力"]];
+/** Both MCP modes share the same tool list; mcp_shared_only additionally never routes a group message to a private task. */
+const isMcpMode = (m: GroupShareMode) => m === "mcp" || m === "mcp_shared_only";
 
 export function createSharedMcpSection(o: SharedMcpSectionOptions): HTMLElement | null {
   if (!sharedMcpApplies(o.item, o.conversation)) return null;
@@ -67,14 +69,14 @@ export function createSharedMcpSection(o: SharedMcpSectionOptions): HTMLElement 
   const samePlugins = () => plugins.size === savedPlugins.length && savedPlugins.every(p => plugins.has(p));
   const modeDirty = () => mode !== savedMode || (mode !== "none" && source !== savedSource) || (mode === "account" && !samePlugins());
   const modeValid = () => mode !== "account" || (source !== null && plugins.size > 0);
-  const toolsEditable = () => savedMode === "mcp" && mode === "mcp" && source === savedSource;
+  const toolsEditable = () => isMcpMode(savedMode) && mode === savedMode && source === savedSource;
   let saveModeButton: HTMLButtonElement, saveButton: HTMLButtonElement;
 
   function renderStatus() {
     const st = o.item.sharingStatus ?? "none";
     const text = savedMode === "none" && st !== "withdrawn" ? SHARING_STATUS_LABELS.none : SHARING_STATUS_LABELS[st] ?? SHARING_STATUS_LABELS.none;
     statusLine.dataset.status = st;
-    statusLine.textContent = "当前状态：" + text + (savedMode !== "none" ? "（" + (savedMode === "mcp" ? "选定 MCP 能力" : "账号能力") + " · 来源：" + (o.item.shareSourceDisplayName ?? (savedSource === null ? "平台" : savedSource)) + "）" : "");
+    statusLine.textContent = "当前状态：" + text + (savedMode !== "none" ? "（" + (savedMode === "mcp_shared_only" ? "选定 MCP 能力（群内一律共享）" : savedMode === "mcp" ? "选定 MCP 能力" : "账号能力") + " · 来源：" + (o.item.shareSourceDisplayName ?? (savedSource === null ? "平台" : savedSource)) + "）" : "");
   }
   function renderMode() {
     modeBox.replaceChildren();
@@ -87,7 +89,7 @@ export function createSharedMcpSection(o: SharedMcpSectionOptions): HTMLElement 
         mode = value; modePreview = ""; modeAck = false;
         if (value === "none") source = null;
         else if (value === "account") { source = savedMode === "account" ? savedSource : (hosted() ? candidates![0]!.accountId : null); }
-        else source = savedMode === "mcp" ? savedSource : (hosted() ? candidates![0]!.accountId : null);
+        else source = isMcpMode(savedMode) ? savedSource : (hosted() ? candidates![0]!.accountId : null);
         renderAll();
       });
       row.append(radio, el("span", "", text)); group.append(row);
@@ -96,11 +98,11 @@ export function createSharedMcpSection(o: SharedMcpSectionOptions): HTMLElement 
     modeDetail.replaceChildren();
     if (mode !== "none") {
       const list = candidates ?? [];
-      const choices: Array<[string, string]> = hosted() && mode === "mcp" ? [] : [["", mode === "mcp" ? "平台" : "请选择来源账号"]];
+      const choices: Array<[string, string]> = hosted() && isMcpMode(mode) ? [] : [["", isMcpMode(mode) ? "平台" : "请选择来源账号"]];
       for (const c of list) choices.push([c.accountId, c.displayName]);
-      const pick = select("group-share-source", choices, source ?? (hosted() && mode === "mcp" ? list[0]!.accountId : ""));
+      const pick = select("group-share-source", choices, source ?? (hosted() && isMcpMode(mode) ? list[0]!.accountId : ""));
       pick.addEventListener("change", () => { if (busy || !o.writable()) return; source = pick.value === "" ? null : pick.value; plugins.clear(); modePreview = ""; modeAck = false; renderAll(); });
-      modeDetail.append(field("来源账号", pick, mode === "mcp" ? "「平台」使用平台配置的 MCP 服务；选择账号则使用该账号自己的 MCP 服务与凭据。账号会在其 Console 看到这项共享，并可随时撤回。" : "本群成员 @机器人 时将以该账号的身份运行并可使用所选插件；账号可随时撤回。"));
+      modeDetail.append(field("来源账号", pick, isMcpMode(mode) ? "「平台」使用平台配置的 MCP 服务；选择账号则使用该账号自己的 MCP 服务与凭据。账号会在其 Console 看到这项共享，并可随时撤回。" + (mode === "mcp_shared_only" ? "「群内一律共享」下，群内消息永远不会创建个人任务：个人类请求会在群里得到如实说明（群内无个人账号能力，请私聊）。" : "") : "本群成员 @机器人 时将以该账号的身份运行并可使用所选插件；账号可随时撤回。"));
     }
     if (mode === "account" && source !== null) {
       const available = candidates?.find(c => c.accountId === source)?.plugins ?? [];
@@ -118,8 +120,8 @@ export function createSharedMcpSection(o: SharedMcpSectionOptions): HTMLElement 
     if (mode !== "none" && mode !== savedMode || (mode !== "none" && source !== savedSource)) modeReview.append(note("保存共享方式后，MCP 模式再回到此处选择要共享的服务与工具。"));
   }
   function renderMcp() {
-    mcpBox.hidden = mode !== "mcp";
-    if (mode !== "mcp") return;
+    mcpBox.hidden = !isMcpMode(mode);
+    if (!isMcpMode(mode)) return;
     if (!toolsEditable()) { list.replaceChildren(); adder.replaceChildren(); review.replaceChildren(); auditBox.replaceChildren(); list.append(note("请先保存共享方式，再选择要共享的服务与工具。")); saveButton.hidden = true; return; }
     saveButton.hidden = false;
     list.replaceChildren();
@@ -175,7 +177,7 @@ export function createSharedMcpSection(o: SharedMcpSectionOptions): HTMLElement 
     if (alive()) renderAll();
   }
   async function loadAudit() {
-    if (savedMode !== "mcp" || !original.some(e => e.tools.some(t => t.access === "write"))) return;
+    if (!isMcpMode(savedMode) || !original.some(e => e.tools.some(t => t.access === "write"))) return;
     try {
       const value = await o.request("/installations/" + encodeURIComponent(o.item.installationId) + "/shared-mcp/audit"); if (!alive()) return;
       const raw = (value as { writes?: unknown })?.writes;
@@ -284,7 +286,7 @@ export function createSharedMcpSection(o: SharedMcpSectionOptions): HTMLElement 
   saveButton = button("保存群共享工具", () => { void save(); }, "button primary");
   mcpBox.append(note("把选定服务中的工具共享给本群所有成员（含未绑定的外部成员）。范围由该服务凭据的可读范围决定；这些对话不能联网。读工具直接执行；写工具每次需发起人在群里确认。"), list, adder, review, saveButton, auditBox);
   section.append(el("h3", "", "群共享"),
-    note("选择本群共享什么：不共享、选定的 MCP 能力，或某个账号的插件能力。共享的来源账号会在其 Console 看到并可随时撤回。"),
+    note("选择本群共享什么：不共享、选定的 MCP 能力（可选「群内一律共享」：群内消息永不创建个人任务，个人类请求得到如实说明），或某个账号的插件能力。共享的来源账号会在其 Console 看到并可随时撤回。"),
     statusLine, modeBox, modeDetail, modeReview, saveModeButton, mcpBox, msg);
   renderAll();
   void loadCandidates(); void loadAudit();

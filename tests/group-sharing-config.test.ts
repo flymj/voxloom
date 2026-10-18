@@ -127,8 +127,13 @@ test("platform host: any enabled account may be the source; unknown or disabled 
   expect(f.registry.latestGroupSharingChange(f.id)!.by).toBe("operator");
   const platformScope = await set({ mode: "mcp", sourceAccountId: null });
   expect(platformScope).toMatchObject({ groupShareMode: "mcp", shareSourceAccountId: null });
+  // mcp_shared_only: the same share list, opted-in per installation; narrowing from it keeps the tools.
+  f.registry.setInstallationSharedMcp(f.id, [{ serverId: "quotes", tools: [{ name: "get_quote", access: "read" }], fingerprint: "f", confirmedAt: 1 }], rev(f));
+  const sharedOnly = await set({ mode: "mcp_shared_only", sourceAccountId: null });
+  expect(sharedOnly).toMatchObject({ groupShareMode: "mcp_shared_only", shareSourceAccountId: null, sharedMcp: [{ serverId: "quotes" }] });
+  expect((await f.admin.installationView(f.registry.getInstallation(f.id)!)).sharingStatus).toBe("active");
   const none = await set({ mode: "none" });
-  expect(none).toMatchObject({ groupShareMode: "none", shareSourceAccountId: null, sharedPluginIds: [] });
+  expect(none).toMatchObject({ groupShareMode: "none", shareSourceAccountId: null, sharedPluginIds: [], sharedMcp: [] });
 });
 
 test("account mode: plugins must be installed by the source; expansion needs account_share, narrowing does not", async () => {

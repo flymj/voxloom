@@ -15,6 +15,7 @@ import {
   effectiveCodingCardTemplateId,
   effectiveStreamingCardTemplateId,
   externalConversationKey,
+  isMcpGroupShareMode,
   type AgentDefinition,
   type ChannelEvent,
   type ConversationInstallation,
@@ -775,7 +776,7 @@ export class Dispatcher {
       const sharedEntries = trustedChannel && event.provider === "dingtalk" && event.conversationKind === "group" && event.mentioned
         && installation.state === "active" && installation.enabled
         ? currentSharedEntries(this.#sharedMcp, this.#paths, installation) : [];
-      const configuredShared = trustedChannel && event.conversationKind === "group" && installation.groupShareMode === "mcp"
+      const configuredShared = trustedChannel && event.conversationKind === "group" && isMcpGroupShareMode(installation.groupShareMode)
         ? installation.sharedMcp : [];
       const intentSkills = trustedChannel ? this.#resolveSkillLayers({ agent: channelAgent!, installation, event, publicReadConversation: true, chatPushIntent: false }) : null;
       const channelIntent = trustedChannel && !privateQuestionReply ? await classifyChannelIntent(this.#runtime, {
@@ -791,7 +792,11 @@ export class Dispatcher {
       if (channelIntent === "unavailable") {
         throw new RuntimeHostError("channel_intent_unavailable", "channel_intent_unavailable", false);
       }
-      const publicReadConversation = trustedChannel && !privateQuestionReply && channelIntent !== "personal_operation";
+      // mcp_shared_only: a group message never becomes a private task. Classification still runs above (it
+      // assembles context and keeps the shared-tools rules honest), but a personal request's route ends at
+      // the shared run, which answers honestly instead of guiding anyone to binding or a private task.
+      const sharedOnlyGroup = trustedChannel && event.conversationKind === "group" && installation.groupShareMode === "mcp_shared_only";
+      const publicReadConversation = trustedChannel && !privateQuestionReply && (sharedOnlyGroup || channelIntent !== "personal_operation");
       if (channelIntent === "shared_operation" && configuredShared.length !== sharedEntries.length) {
         throw new RuntimeHostError("shared_capability_unavailable", "shared_capability_unavailable", false);
       }
@@ -1509,6 +1514,7 @@ export class Dispatcher {
                         `宿主核对的发起人能力目录（不包含凭据，不是执行授权）：${JSON.stringify(senderContext)}`,
                         "bound=true 表示身份已经绑定，不要要求重新注册或绑定。services是此人当前个人服务状态，不是Agent所有者的账号。当前共享只读工具没有挂载个人凭据；若需使用目录里的个人服务，明确指出具体需要，请用户明确提出使用个人账号的后续请求。不要将没有挂载说成用户没有连接。能力目录只用于选择工具，不要向群主动披露个人账号状态。",
                       ] : []),
+                      ...(sharedOnlyGroup ? ["本群为「仅共享」群：群内任何消息都不会创建个人任务，也不会使用或绑定任何成员的个人账号能力。需要个人账号数据或个人操作的请求（例如查询我的待办、登录我的账号、使用个人插件凭据），不要要求注册、绑定或安装个人插件，也不要声称稍后会执行；如实说明群内会话没有个人账号能力，并建议发起人改用私聊（单聊）向机器人提出。"] : []),
                       ...(agentWorkspaceScope === null ? [] : [agentWorkspaceInstruction(agentWorkspaceScope)]),
                       ...this.#workbenchInstructions(event, agent),
                       ...(sharedRun === null ? [] : [sharedRun.instruction]),

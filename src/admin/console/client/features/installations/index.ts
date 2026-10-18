@@ -155,7 +155,7 @@ export function createInstallationsPage(ctx: FeatureContext): FeaturePage {
           message.textContent = kind === "mode" ? "群共享方式已保存。" : "群共享设置已保存。";
           // A new mode usually needs a second step (picking MCP tools), so keep the editor within reach.
           const next = kind === "mode" ? rows.find(row => row.installationId === saved.installationId) : undefined;
-          if (next && next.groupShareMode === "mcp") void edit(next);
+          if (next && (next.groupShareMode === "mcp" || next.groupShareMode === "mcp_shared_only")) void edit(next);
         } });
       if (shared) dialog.append(shared);
       const sharedSkills = createSharedSkillsSection({ item: saved, conversation, operator: ctx.session.operator === true, request: (path, init) => ctx.request(path, init as never), writable, isCurrent: () => current() && e === epoch });
