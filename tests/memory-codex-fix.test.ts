@@ -305,7 +305,7 @@ function taskRecord(taskId: string, inbox: string, installationId: string, agent
     actorId: "alice", actorDisplayName: "alice", request: "写个脚本", requestDigest: "fixture-digest",
     agentId: agent.agentId, agentRevision: agent.revision,
     agentSnapshot: { displayName: agent.displayName, instructions: agent.instructions, modelId: agent.modelId, thinkingEffort: null,
-      capabilityPacks: ["coding"], codingExecutionMode: "background", limits: agent.limits, discloseCodePaths: false },
+      limits: agent.limits, discloseCodePaths: false },
     agentSnapshotDigest: "snapshot-digest", codingWorkspaceId: "fixture-coding-workspace", codingWorkspaceRevision: 1,
     codingWorkspaceRootDigest: "root-digest", authoritySnapshot: { capabilities: ["coding"], requiresWrite: false,
       limits: agent.limits, toolCatalogDigest: "tools-digest", knowledgeRevisions: [] },
@@ -328,7 +328,7 @@ test("D3 (safer default): a task admitted at epoch 1 and first started after A�
   w.store.createCodingTask(taskRecord(taskId, inbox, w.installation.installationId, agent), undefined,
     { sourceForgetEpoch: w.store.memory().forgetEpoch(), bindingEpoch: 1 });
   expect(w.store.getCodingTaskBindingEpoch(taskId)).toBe(1);
-  const other = w.fixture.registry.createAgent({ displayName: "B", instructions: "B", modelId: "fixture:model", capabilityPacks: ["assistant"] });
+  const other = w.fixture.registry.createAgent({ displayName: "B", instructions: "B", modelId: "fixture:model" });
   let current = w.fixture.registry.getInstallation(w.installation.installationId)!;
   current = w.fixture.registry.rebindInstallation(current.installationId, other.agentId, current.revision);
   current = w.fixture.registry.rebindInstallation(current.installationId, agent.agentId, current.revision);

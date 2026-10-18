@@ -247,12 +247,11 @@ let consoleEvidence: {
   htmlLoaded: boolean;
   localizedShellAssets: boolean;
   apiAuthenticated: boolean;
-  createdCodingExecutionMode: "foreground";
-  updatedCodingExecutionMode: "background";
   createdRevision: number;
   updatedRevision: number;
   agentSkills: "passed";
-  repositoryBindings: "passed";
+  /** R11: the repository section only exists in a build that includes the coding-pipeline feature. */
+  repositoryBindings: "passed" | "feature_disabled";
 };
 try {
   const startupTimeout = setTimeout(() => consoleProcess.kill("SIGKILL"), 5_000);
@@ -328,19 +327,15 @@ try {
       displayName: "Compiled Console Agent",
       modelId: "fixture:model",
       instructions: "Verify the embedded administration console.",
-      capabilityPacks: ["assistant", "coding"],
-      codingExecutionMode: "foreground",
     }),
   });
   const created = await createdResponse.json() as {
     agentId?: unknown;
-    codingExecutionMode?: unknown;
     revision?: unknown;
   };
   if (
     createdResponse.status !== 201 ||
     typeof created.agentId !== "string" ||
-    created.codingExecutionMode !== "foreground" ||
     typeof created.revision !== "number"
   ) {
     throw new Error("compiled console Agent creation failed");
@@ -364,20 +359,17 @@ try {
       body: JSON.stringify({
         expectedRevision: created.revision,
         displayName: "Compiled Console Agent Updated",
-        codingExecutionMode: "background",
         skills: [skillRef],
       }),
     },
   );
   const updated = await updatedResponse.json() as {
     displayName?: unknown;
-    codingExecutionMode?: unknown;
     revision?: unknown;
   };
   if (
     updatedResponse.status !== 200 ||
     updated.displayName !== "Compiled Console Agent Updated" ||
-    updated.codingExecutionMode !== "background" ||
     updated.revision !== created.revision + 1
   ) {
     throw new Error("compiled console revision update failed");
@@ -387,34 +379,48 @@ try {
   if (skillsResponse.status !== 200 || JSON.stringify(listedSkills.selected) !== JSON.stringify([skillRef]) || listedSkills.skills?.[0]?.name !== "compiled-skill") {
     throw new Error("compiled Agent Skill selection readback failed");
   }
-  const repositories: Array<{ codingWorkspaceId: string; accessMode: "read_only" | "controlled_write"; isDefault: boolean }> = [];
-  for (const [index, name] of ["service", "client"].entries()) {
-    const rootPath = join(root, "repos", name); mkdirSync(rootPath, { recursive: true });
-    const response = await fetch(`${origin}/api/admin/v1/coding-workspaces`, {
-      method: "POST", headers: mutationHeaders, body: JSON.stringify({ displayName: name, rootPath }),
-    });
-    const repository = await response.json() as { codingWorkspaceId: string };
-    if (response.status !== 201 || typeof repository.codingWorkspaceId !== "string") throw new Error("compiled repository registration failed");
-    repositories.push({ codingWorkspaceId: repository.codingWorkspaceId, accessMode: index === 0 ? "read_only" : "controlled_write", isDefault: index === 1 });
-  }
-  // Seed a discovered conversation without contacting any external channel.
-  const fixtureRegistry = Registry.open(join(root, "console-data", "registry.sqlite"));
-  try {
-    fixtureRegistry.createConnection({ connectionId: "compiled-multi", displayName: "Fixture", clientId: "fixture", robotCode: "fixture", secretRef: "unused", secretGeneration: 1 });
-    fixtureRegistry.discover({ provider: "dingtalk", connectionId: "compiled-multi", conversationId: "multi", conversationKind: "group", displayName: "Multi", seenAt: Date.now() });
-  } finally { fixtureRegistry.close(); }
-  const bind = Bun.spawnSync([binary, "--data-dir", join(root, "console-data"), "conversation", "bind",
-    "--connection", "compiled-multi", "--conversation", "multi", "--agent", created.agentId,
-    "--repositories", JSON.stringify(repositories), "--json"], { cwd: sourceFreeCwd, env: environment });
-  if (bind.exitCode !== 0) throw new Error(new TextDecoder().decode(bind.stderr));
-  const installation = JSON.parse(new TextDecoder().decode(bind.stdout)) as { installationId: string; repositoryBindings: unknown[]; codingWorkspaceId: string };
-  if (installation.repositoryBindings.length !== 2 || installation.codingWorkspaceId !== repositories[1]!.codingWorkspaceId) {
-    throw new Error("compiled multi-repository binding failed");
-  }
-  const installationsResponse = await fetch(`${origin}/api/admin/v1/installations`, { headers: authorization });
-  const installations = await installationsResponse.json() as Array<typeof installation>;
-  if (JSON.stringify(installations.find(item => item.installationId === installation.installationId)?.repositoryBindings) !== JSON.stringify(installation.repositoryBindings)) {
-    throw new Error("compiled multi-repository console readback failed");
+  // The coding-pipeline feature decides whether repository registration exists at all in this build.
+  const versionRun = Bun.spawnSync([binary, "version", "--json"], { cwd: sourceFreeCwd, env: environment });
+  const builtFeatures = (JSON.parse(new TextDecoder().decode(versionRun.stdout)) as { features: string[] }).features;
+  let repositoryBindings: "passed" | "feature_disabled" = "feature_disabled";
+  if (builtFeatures.includes("coding-pipeline")) {
+    const repositories: Array<{ codingWorkspaceId: string; accessMode: "read_only" | "controlled_write"; isDefault: boolean }> = [];
+    for (const [index, name] of ["service", "client"].entries()) {
+      const rootPath = join(root, "repos", name); mkdirSync(rootPath, { recursive: true });
+      const response = await fetch(`${origin}/api/admin/v1/coding-workspaces`, {
+        method: "POST", headers: mutationHeaders, body: JSON.stringify({ displayName: name, rootPath }),
+      });
+      const repository = await response.json() as { codingWorkspaceId: string };
+      if (response.status !== 201 || typeof repository.codingWorkspaceId !== "string") throw new Error("compiled repository registration failed");
+      repositories.push({ codingWorkspaceId: repository.codingWorkspaceId, accessMode: index === 0 ? "read_only" : "controlled_write", isDefault: index === 1 });
+    }
+    // Seed a discovered conversation without contacting any external channel.
+    const fixtureRegistry = Registry.open(join(root, "console-data", "registry.sqlite"));
+    try {
+      fixtureRegistry.createConnection({ connectionId: "compiled-multi", displayName: "Fixture", clientId: "fixture", robotCode: "fixture", secretRef: "unused", secretGeneration: 1 });
+      fixtureRegistry.discover({ provider: "dingtalk", connectionId: "compiled-multi", conversationId: "multi", conversationKind: "group", displayName: "Multi", seenAt: Date.now() });
+    } finally { fixtureRegistry.close(); }
+    const bind = Bun.spawnSync([binary, "--data-dir", join(root, "console-data"), "conversation", "bind",
+      "--connection", "compiled-multi", "--conversation", "multi", "--agent", created.agentId,
+      "--repositories", JSON.stringify(repositories), "--json"], { cwd: sourceFreeCwd, env: environment });
+    if (bind.exitCode !== 0) throw new Error(new TextDecoder().decode(bind.stderr));
+    const installation = JSON.parse(new TextDecoder().decode(bind.stdout)) as { installationId: string; repositoryBindings: unknown[]; codingWorkspaceId: string };
+    if (installation.repositoryBindings.length !== 2 || installation.codingWorkspaceId !== repositories[1]!.codingWorkspaceId) {
+      throw new Error("compiled multi-repository binding failed");
+    }
+    const installationsResponse = await fetch(`${origin}/api/admin/v1/installations`, { headers: authorization });
+    const installations = await installationsResponse.json() as Array<typeof installation>;
+    if (JSON.stringify(installations.find(item => item.installationId === installation.installationId)?.repositoryBindings) !== JSON.stringify(installation.repositoryBindings)) {
+      throw new Error("compiled multi-repository console readback failed");
+    }
+    repositoryBindings = "passed";
+  } else {
+    const gated = await fetch(`${origin}/api/admin/v1/coding-workspaces`, { headers: authorization });
+    const gatedBody = await gated.json() as { code?: unknown };
+    const gatedCli = Bun.spawnSync([binary, "--data-dir", join(root, "console-data"), "coding-workspace", "list"], { cwd: sourceFreeCwd, env: environment });
+    if (gated.status !== 404 || gatedBody.code !== "feature_disabled" || gatedCli.exitCode !== 2) {
+      throw new Error("compiled build without coding-pipeline still exposes the coding workspace surface");
+    }
   }
   for (let sample = 0; sample < 12; sample += 1) {
     for (const descendant of inspectDescendants(consoleProcess.pid)) {
@@ -431,12 +437,10 @@ try {
     htmlLoaded: true,
     localizedShellAssets: true,
     apiAuthenticated: true,
-    createdCodingExecutionMode: "foreground",
-    updatedCodingExecutionMode: "background",
     createdRevision: created.revision,
     updatedRevision: updated.revision,
     agentSkills: "passed",
-    repositoryBindings: "passed",
+    repositoryBindings,
   };
   consoleProcess.kill("SIGTERM");
   const consoleExit = await consoleProcess.exited;

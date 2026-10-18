@@ -146,7 +146,7 @@ describe("operator shell", () => {
   });
 });
 
-test("operator catalog opens platform agent management and its capability editor", async () => {
+test("operator catalog opens platform agent management and its editor", async () => {
   const record = fakeAgent();
   const h = await operator("#access/agents", (path, init) => path.endsWith("/agents") && (!init.method || init.method === "GET") ? Promise.resolve(Response.json([record])) : undefined);
   expect(h.location.hash).toBe("#access/agents");
@@ -157,8 +157,6 @@ test("operator catalog opens platform agent management and its capability editor
   expect(h.byId("field-displayName").value).toBe("Fake Agent");
   expect(h.byId("field-modelId")).toBeTruthy();
   expect(h.byId("field-knowloomKbs")).toBeTruthy();
-  expect(h.byId("field-capability-assistant").disabled).toBe(false);
-  expect(h.byId("field-capability-exec").disabled).toBe(false);
   expect(h.button("保存配置")).toBeTruthy();
 });
 

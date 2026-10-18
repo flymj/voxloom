@@ -37,17 +37,17 @@ test("Build is requested only for write-eligible sessions; read-only stays on Ae
 });
 
 test("conversation with a coding workspace requests the coding tool surface", () => {
-  expect(conversationRunAuthority({ hasCoding: false })).toEqual({
+  expect(conversationRunAuthority({ mayWrite: false })).toEqual({
     requestedCapabilities: ["read"],
   });
   expect(conversationRunAuthority({
-    hasCoding: true,
+    mayWrite: true,
     codingWorkspaceRoot: null,
   })).toEqual({
     requestedCapabilities: ["read"],
   });
   expect(conversationRunAuthority({
-    hasCoding: true,
+    mayWrite: true,
     codingWorkspaceRoot: "/authorized/repo",
   })).toEqual({
     requestedCapabilities: ["read", "write"],
@@ -96,7 +96,6 @@ test("unified intake resolves route and coding brief in one tool-free model comp
     modelId: "fixture:model",
     message: "我想理解一下voxloom和aerie的关系",
     currentTime: Date.UTC(2026, 7, 30),
-    capabilityPacks: ["assistant", "coding"],
     codingWorkspace: { available: true, displayName: "VoxLoom" },
   });
 
@@ -138,7 +137,6 @@ test("invalid unified intake projections carry a deterministic contract error", 
       instructionRevision: 1,
       modelId: "fixture:model",
       message: "解释实现",
-      capabilityPacks: ["assistant", "coding"],
       codingWorkspace: { available: true, displayName: "VoxLoom" },
     });
   } catch (error) {
@@ -173,7 +171,6 @@ test("unified intake recovers a fenced final decision instead of failing the inb
     instructionRevision: 1,
     modelId: "fixture:model",
     message: "所以你是单线程按顺序返回的吗？",
-    capabilityPacks: ["assistant", "coding"],
     codingWorkspace: { available: true, displayName: "VoxLoom" },
   })).resolves.toMatchObject({ route: "sync_answer", confidence: 0.9 });
 });
@@ -202,7 +199,6 @@ const intakeInput = {
   instructionRevision: 2,
   modelId: "fixture:model",
   message: "帮我确认这个开源库的许可证是否允许商用",
-  capabilityPacks: ["assistant", "coding"] as Array<"assistant" | "coding">,
   codingWorkspace: { available: true, displayName: "VoxLoom" },
 };
 

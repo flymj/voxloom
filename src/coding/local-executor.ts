@@ -1,9 +1,10 @@
+import { featureEnabled } from "../config/features.ts";
 import type { AgentDefinition } from "../domain.ts";
 import { runsCodingLocally } from "../qca/remote-agent.ts";
 
 /**
  * The Agents whose coding work needs an executor on this machine: enabled,
- * local, and carrying the coding pack.
+ * local, and only when the coding-pipeline feature is on (R11: no coding pack).
  *
  * A remote Agent is excluded because its coding runs on the QCA platform
  * through QcaTaskExecutor, selected by the router on the task's own
@@ -22,7 +23,7 @@ export function localCodingAgents(
     (agent) =>
       agent.enabled &&
       runsCodingLocally(agent) &&
-      agent.capabilityPacks.includes("coding"),
+      featureEnabled("coding-pipeline"),
   );
 }
 

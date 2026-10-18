@@ -685,7 +685,7 @@ describe("row 7 Scheduled", () => {
       admit: async (userId, input) => { admitted.push({ userId, input: { ...input } }); return { requestId: `req-${admitted.length}` }; },
       isUserEnabled: userId => enabledUsers.has(userId),
       agents: () => [{ ownerAccountId: X, agentId: "agent-1", revision: 7 }],
-      loadAgent: () => ({ agentId: "agent-1", enabled: true, kind: "local", capabilityPacks: ["assistant"], modelId: "fixture.model", revision: 7 }) as never,
+      loadAgent: () => ({ agentId: "agent-1", enabled: true, kind: "local", workspaceDirectories: [], modelId: "fixture.model", revision: 7 }) as never,
       resolveModel: () => {}, now: () => NOW,
     };
     const host = new PersonalScheduleHost(options);
@@ -776,8 +776,7 @@ describe("gap: a coding task records the sender as its actor", () => {
     const workspaces = new WorkspaceManager(join(root, "workspaces"));
     cleanups.push(() => { workspaces.close(); registry.close(); rmSync(root, { recursive: true, force: true }); rmSync(codeRoot, { recursive: true, force: true }); });
     const agent = registry.createAgent({
-      displayName: "Builder", instructions: "Build and verify.", modelId: "fixture:model", capabilityPacks: ["assistant", "coding"],
-      limits: { maxConcurrentTasks: null, maxChildAgentsPerTask: 5, maxTaskRuntimeSeconds: 600, maxChildRuntimeSeconds: 180, maxToolCallsPerTask: 200 },
+      displayName: "Builder", instructions: "Build and verify.", modelId: "fixture:model", limits: { maxConcurrentTasks: null, maxChildAgentsPerTask: 5, maxTaskRuntimeSeconds: 600, maxChildRuntimeSeconds: 180, maxToolCallsPerTask: 200 },
     });
     registry.createConnection({ connectionId: "c1", displayName: "DingTalk", clientId: `app-${randomUUID()}`, robotCode: "robot", secretRef: "dingtalk/c1", secretGeneration: 1 });
     registry.discover({ provider: "dingtalk", connectionId: "c1", conversationId: "group-x", conversationKind: "group", displayName: "group-x", seenAt: 1 });
@@ -845,6 +844,15 @@ describe("O3 every admitted personal task has exactly one authority.resolved ste
     const view = await w.service.createTask(X, { agent: agentRef(w), input: "console", idempotencyKey: randomUUID() } as never);
     const steps = await stepsOf(w, X, view.request.requestId);
     expect(steps.find(step => step.kind === "task.admitted")?.detail).toMatchObject({ isolation_mode: "dedicated_executors", task_permission: "row" });
+  });
+
+  test("R11: run.prepared reports the capabilities and the workspace they came from, with no pack names", async () => {
+    const w = await world();
+    const view = await w.service.createTask(X, { agent: agentRef(w), input: "console", idempotencyKey: randomUUID() } as never);
+    const prepared = (await stepsOf(w, X, view.request.requestId)).find(step => step.kind === "run.prepared")?.detail as Record<string, unknown>;
+    expect(prepared.capabilities).toEqual(expect.any(Array));
+    expect(prepared.workspace).toEqual({ dirs: expect.any(Number), write: (prepared.capabilities as string[]).includes("write") });
+    expect(JSON.stringify(prepared)).not.toMatch(/assistant|coding|exec"/u);
   });
 
   test("A2A key: requester is the key id, never an account", async () => {

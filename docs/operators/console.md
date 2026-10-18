@@ -417,3 +417,13 @@ rendered only when the build enables the matching feature (`teams`,
 page that is not in the build lands on the nearest enabled page of the same
 group. See "Optional features" in the README for the feature list and how to
 enable one.
+
+The `coding-pipeline` feature (off by default) owns the coding task pipeline. When
+it is off the 代码仓库 page is hidden, the session editors do not offer
+repository grants, the overview shows no coding task states, and the admin
+routes `coding`, `coding-workspaces`, `nodes`, `workspace-pools`, `jobs` and
+`leases` answer 404 `feature_disabled` (the CLI groups `coding`,
+`coding-workspace`, `node`, `workspace-pool`, `job` and `lease` exit 2 with
+「该功能未在本构建中启用（VOXLOOM_FEATURES）」). The Agent editor no longer has a
+capability-pack or coding-mode control: an Agent has no packs, and its write
+ability comes from its `read_write` workspace directories.

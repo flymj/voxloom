@@ -34,7 +34,7 @@ function forgetSomething(store: WorkspaceStore, marker: string): void {
 
 function codingWorld() {
   const fixture = makeDispatchFixture();
-  const installation = fixture.bind("g1", "Builder", "Help and build", { capabilityPacks: ["assistant", "coding"], codingWorkspace: true });
+  const installation = fixture.bind("g1", "Builder", "Help and build", { codingWorkspace: true });
   fixture.runtime.intentPreview = { selectedCapability: "coding", intent: "inspect", workflow: "plan", confidence: 0.99, requiresWrite: false };
   const store = fixture.workspaceManager.open(installation);
   return { fixture, installation, store };
@@ -147,7 +147,7 @@ const probe: QcaDelegateProbe = {
 for (const forget of [false, true]) {
   test(`F-INTAKE ${forget ? "STALE" : "OK"} (delegated): admitDelegated takes the intake epoch; 👍 ${forget ? "refused" : "learns"}`, async () => {
     const fixture = makeDispatchFixture({ qcaDelegateProbe: probe });
-    const installation = fixture.bind("g1", "门面", "你是团队门面。", { capabilityPacks: ["assistant", "coding"] });
+    const installation = fixture.bind("g1", "门面", "你是团队门面。", {});
     const delegate = fixture.createQcaDelegateAgent();
     fixture.runtime.intakeDecision = delegateDecision(delegate.agentId);
     const store = fixture.workspaceManager.open(installation);
@@ -208,7 +208,7 @@ test("intake direct replies carry the intake input epoch, not the epoch at write
 
 test("retries and later runs never refresh the task epoch; referenced older results are dropped after a forget", () => {
   const fixture = makeDispatchFixture();
-  const installation = fixture.bind("g1", "Builder", "Build", { capabilityPacks: ["coding"], codingWorkspace: true });
+  const installation = fixture.bind("g1", "Builder", "Build", { codingWorkspace: true });
   const inboxId = fixture.acceptMention("g1", "event-old", "解释编程任务架构");
   const inbox = fixture.registry.getInbox(inboxId)!;
   const agent = fixture.registry.getAgent(installation.agentId)!;

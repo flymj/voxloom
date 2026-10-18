@@ -552,7 +552,6 @@ button.chip { cursor: pointer; }
 /* Inside the desk column the setup and its binding card take the full width; .page centring would shrink them. */
 .agent-config-desk > .page { margin:0; width:100%; max-width:none; }
 .agent-config-dense .agent-binding-lock, .agent-config-dense .agent-bindings-inline, .agent-bindings-inline .form-panel, .agent-bindings-inline .editor-form { width:100%; max-width:none; }
-.agent-config-dense .agent-capability-checks + .hint { margin:0 0 10px; }
 .agent-config-dense .editor-form { max-width:none; }
 /* Disclosure toggles are plain checkbox lines with their note beneath, not full-width cards. */
 .agent-config-dense .config-section > .check-row { display:flex; width:auto; min-height:0; margin:8px 0 0; padding:2px 0; border:0; background:none; font-size:12px; }
@@ -595,8 +594,6 @@ button.chip { cursor: pointer; }
 
 .agent-avatar-line { display:flex; align-items:center; gap:12px; margin-bottom:8px; }
 .agent-avatar-line .field { flex:1; margin:0; }
-.agent-capability-checks { display:flex; flex-wrap:wrap; gap:6px; }
-.agent-config-dense .agent-capability-checks .check-row { flex:1 1 110px; padding:6px 8px; margin:0; font-size:12px; }
 .agent-common-grid .field-hint { display:none; }
 .agent-location-add summary { padding:8px 0; color:var(--accent); cursor:pointer; font-size:12px; }
 

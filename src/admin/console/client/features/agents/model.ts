@@ -49,7 +49,6 @@ export interface AgentDraft {
   serviceProfile?: AgentServiceProfile;
 
   displayName: string; instructions: string; modelId: string; thinkingEffort: Effort | null;
-  capabilityPacks: Array<"assistant" | "coding" | "exec">; codingExecutionMode: "background" | "foreground";
   limits: AgentLimits; knowloomKbs: string[]; mcpServers: string[]; discloseKnowledgeSources: boolean; discloseCodePaths: boolean;
   dreamTime: string | null; kind: "local" | "qca" | "a2a"; qcaAgentId: string; qcaEnvironmentId: string;
   a2aCardUrl: string; a2aAuth: "none" | "bearer"; a2aSkills: string[];
@@ -85,7 +84,7 @@ export function validateAgentSelection(draft: AgentDraft, catalog: ModelChoices,
     return draft.pzoneAccess !== "off" ? "外部 A2A Agent 不能接待会话，请明确将 PZone 可见范围设为不开放。" : null;
   }
   if (draft.kind !== "qca") return null;
-  if (original?.kind !== "qca" && (draft.modelId !== "qca:remote" || draft.capabilityPacks.length !== 1 || draft.capabilityPacks[0] !== "coding")) return "转换为 QCA 必须明确使用远端模型 qca:remote 与编程能力。";
+  if (original?.kind !== "qca" && draft.modelId !== "qca:remote") return "转换为 QCA 必须明确使用远端模型 qca:remote。";
   for (const key of ["qcaAgentId", "qcaEnvironmentId"] as const) {
     if (original?.kind === "qca" && draft[key] && original[key] === draft[key]) continue;
     const values = key === "qcaAgentId" ? catalog.qca?.agents : catalog.qca?.environments;
@@ -97,7 +96,6 @@ export function validateAgentSelection(draft: AgentDraft, catalog: ModelChoices,
 
 export function emptyAgentDraft(): AgentDraft {
   return { serviceProfile: emptyServiceProfile(), displayName: "", instructions: "", modelId: "", thinkingEffort: null,
-    capabilityPacks: ["assistant"], codingExecutionMode: "background",
     limits: { maxConcurrentTasks: null, maxChildAgentsPerTask: null, maxTaskRuntimeSeconds: null, maxChildRuntimeSeconds: null, maxToolCallsPerTask: null },
     knowloomKbs: [], mcpServers: [], discloseKnowledgeSources: false, discloseCodePaths: false, dreamTime: null,
     kind: "local", qcaAgentId: "", qcaEnvironmentId: "", a2aCardUrl: "", a2aAuth: "none", a2aSkills: [], a2aPublished: false, pzoneAccess: "off", skills: [], workspaceDirectories: defaultWorkspaceDirectories() };
@@ -133,8 +131,6 @@ export function validateAgentDraft(value: AgentDraft, isNew: boolean): string | 
   if (!bounded(value.instructions, isNew ? 0 : 1, 64_000)) return "请检查指令内容（最多 64000 个字符）。";
   if (!["local", "qca", "a2a"].includes(value.kind) || !["off", "registered", "public"].includes(value.pzoneAccess)) return "Agent 类型或可见范围无效。";
   if (value.thinkingEffort !== null && !effortValues.includes(value.thinkingEffort)) return "思考强度无效。";
-  if (!Array.isArray(value.capabilityPacks) || value.capabilityPacks.length < 1 || value.capabilityPacks.length > 3 || new Set(value.capabilityPacks).size !== value.capabilityPacks.length || value.capabilityPacks.some(item => !["assistant", "coding", "exec"].includes(item))) return "至少选择一种能力。";
-  if (!["background", "foreground"].includes(value.codingExecutionMode)) return "编程执行方式无效。";
   if (!object(value.limits) || limitKeys.some(key => value.limits[key] !== null && (!Number.isSafeInteger(value.limits[key]) || value.limits[key]! <= 0))) return "限制必须为空或正整数。";
   if (!Array.isArray(value.knowloomKbs) || value.knowloomKbs.length > 16 || value.knowloomKbs.some(id => !bounded(id, 1, 512)) || new Set(value.knowloomKbs).size !== value.knowloomKbs.length) return "知识库标识无效或重复（最多 16 个）。";
   if (value.mcpServers !== undefined && (!Array.isArray(value.mcpServers) || value.mcpServers.length > 32 || value.mcpServers.some(id => !bounded(id, 1, 64)) || new Set(value.mcpServers).size !== value.mcpServers.length)) return "MCP 服务标识无效或重复。";
@@ -158,7 +154,7 @@ export function validateAgentDraft(value: AgentDraft, isNew: boolean): string | 
   if (value.kind === "qca") {
     if (!/^agent_[A-Za-z0-9_-]{1,120}$/.test(value.qcaAgentId) || !/^env_[A-Za-z0-9_-]{1,120}$/.test(value.qcaEnvironmentId)) return "请填写远端 Agent 与环境标识。";
     if (value.thinkingEffort !== null || value.skills.length > 0) return "远端 Agent 不支持本地思考强度或技能绑定。";
-    if (isNew && (value.modelId !== "qca:remote" || value.capabilityPacks.length !== 1 || value.capabilityPacks[0] !== "coding")) return "新建 QCA Agent 使用远端模型 qca:remote 与编程能力。";
+    if (isNew && value.modelId !== "qca:remote") return "新建 QCA Agent 使用远端模型 qca:remote。";
   } else if (value.qcaAgentId !== "" || value.qcaEnvironmentId !== "") return "本地 Agent 不能带远端标识。";
   return null;
 }
@@ -350,13 +346,11 @@ export function sandboxHint(status: Pick<WorkspaceStatus, "sandbox" | "writeAllo
   if (status.override) return "已确认无沙箱写入：Agent 命令以当前系统账号权限运行";
   return "未启用沙箱：工作目录按只读生效，可在设置中开启无沙箱写入";
 }
-/** How many 「高级」 settings differ from their defaults (limits unset, background coding, private chat, no dream time). */
-export function advancedChangedCount(draft: Pick<AgentDraft, "limits" | "codingExecutionMode" | "pzoneAccess" | "dreamTime">): number {
+/** How many 「高级」 settings differ from their defaults (limits unset, private chat, no dream time). */
+export function advancedChangedCount(draft: Pick<AgentDraft, "limits" | "pzoneAccess" | "dreamTime">): number {
   return limitKeys.filter(key => draft.limits[key] !== null).length
-    + (draft.codingExecutionMode !== "background" ? 1 : 0) + (draft.pzoneAccess !== "off" ? 1 : 0) + (draft.dreamTime !== null ? 1 : 0);
+    + (draft.pzoneAccess !== "off" ? 1 : 0) + (draft.dreamTime !== null ? 1 : 0);
 }
-const packLabel: Record<string, string> = { assistant: "问答", coding: "编程", exec: "执行" };
-export const capabilityLabel = (pack: string): string => packLabel[pack] ?? pack;
 export const kindName = (kind: AgentDraft["kind"]): string => kind === "local" ? "本地" : kind === "a2a" ? "外部 A2A" : "QCA";
 /** Field labels where `draft` differs from the saved `original`, for the conflict bar's 「查看差异」. */
 export function changedFieldLabels(draft: AgentDraft, original: AgentDraft | null): string[] {
@@ -364,9 +358,9 @@ export function changedFieldLabels(draft: AgentDraft, original: AgentDraft | nul
   const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
   const checks: Array<[string, boolean]> = [
     ["名称", draft.displayName !== original.displayName], ["模型", draft.modelId !== original.modelId || draft.kind !== original.kind], ["思考强度", draft.thinkingEffort !== original.thinkingEffort],
-    ["指令", draft.instructions !== original.instructions], ["能力范围", !same(draft.capabilityPacks, original.capabilityPacks)], ["Skill", !same(draft.skills, original.skills)],
+    ["指令", draft.instructions !== original.instructions], ["Skill", !same(draft.skills, original.skills)],
     ["MCP", !same(draft.mcpServers ?? [], original.mcpServers ?? [])], ["知识库", !same(draft.knowloomKbs, original.knowloomKbs)], ["工作目录", !same(draft.workspaceDirectories, original.workspaceDirectories)],
-    ["介绍", !same(draft.serviceProfile, original.serviceProfile)], ["高级", !same(draft.limits, original.limits) || draft.codingExecutionMode !== original.codingExecutionMode || draft.pzoneAccess !== original.pzoneAccess || draft.dreamTime !== original.dreamTime],
+    ["介绍", !same(draft.serviceProfile, original.serviceProfile)], ["高级", !same(draft.limits, original.limits) || draft.pzoneAccess !== original.pzoneAccess || draft.dreamTime !== original.dreamTime],
     ["对外发布", draft.a2aPublished !== original.a2aPublished], ["披露选项", draft.discloseKnowledgeSources !== original.discloseKnowledgeSources || draft.discloseCodePaths !== original.discloseCodePaths],
   ];
   return checks.filter(([, changed]) => changed).map(([label]) => label);

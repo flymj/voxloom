@@ -415,7 +415,7 @@ export class ChannelTaskCoordinator {
       // A stale reclaimed auth request must never repeat the guest answer. Its original deadline and identity survive.
       if (intake.expiresAt !== null || this.#p.guestAnswer === undefined) return this.#park(intake);
       const agent = this.#p.loadAgent({ ownerAccountId: intake.agentOwnerId, agentId: intake.agentId });
-      if (agent === null || !agent.enabled || agent.kind !== "local" || !agent.capabilityPacks.includes("assistant")) return this.#reject(intake, "agent_unavailable");
+      if (agent === null || !agent.enabled || agent.kind !== "local") return this.#reject(intake, "agent_unavailable");
       if (agent.revision !== intake.agentRevision) return this.#reject(intake, "agent_changed");
       const answer = await this.#p.guestAnswer({ intake, agent, text, ...(images?.length ? { images } : {}) });
       if (answer.authenticationRequired) return this.#park(intake, answer.answer);
@@ -656,7 +656,7 @@ export class ChannelTaskCoordinator {
       // Task permission does not govern tool-free conversation Q&A. A bound sender never needs registration help.
       if (intake.provider === "dingtalk" && this.#p.guestAnswer !== undefined) {
         const agent = this.#p.loadAgent({ ownerAccountId: intake.agentOwnerId, agentId: intake.agentId });
-        if (agent === null || !agent.enabled || agent.kind !== "local" || !agent.capabilityPacks.includes("assistant")) return this.#reject(intake, "agent_unavailable");
+        if (agent === null || !agent.enabled || agent.kind !== "local") return this.#reject(intake, "agent_unavailable");
         if (agent.revision !== intake.agentRevision) return this.#reject(intake, "agent_changed");
         const answer = await this.#p.guestAnswer({ intake, agent, text, senderContext: { bound: true, taskDenialReason: gate.reason }, ...(images?.length ? { images } : {}) });
         if (!answer.authenticationRequired) return this.#guestReply(intake, answer);
@@ -664,8 +664,7 @@ export class ChannelTaskCoordinator {
       return this.#reject(intake, gate.reason);
     }
     const agent = this.#p.loadAgent({ ownerAccountId: intake.agentOwnerId, agentId: intake.agentId });
-    if (agent === null || !agent.enabled || agent.kind !== "local"
-      || !agent.capabilityPacks.some(pack => pack === "assistant" || pack === "exec")) return this.#reject(intake, "agent_unavailable");
+    if (agent === null || !agent.enabled || agent.kind !== "local") return this.#reject(intake, "agent_unavailable");
     if (agent.revision !== intake.agentRevision) return this.#reject(intake, "agent_changed");
     if (await this.#followUp(intake, authority, text, images)) return;
     let requestId: string;

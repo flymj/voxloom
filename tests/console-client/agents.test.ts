@@ -117,8 +117,6 @@ test("Agent remote identity and effort rules match the current server contract",
   const m = await model(); const draft = m.emptyAgentDraft(); Object.assign(draft, { displayName: "Remote", modelId: "qca:remote", kind: "qca" });
   expect(m.validateAgentDraft(draft, true)).toBeString();
   draft.qcaAgentId = "agent_fixture"; draft.qcaEnvironmentId = "env_fixture";
-  expect(m.validateAgentDraft(draft, true)).toBeString();
-  draft.capabilityPacks = ["coding"];
   expect(m.validateAgentDraft(draft, true)).toBeNull();
   draft.thinkingEffort = "high"; expect(m.validateAgentDraft(draft, true)).toBeString();
 });
@@ -173,10 +171,10 @@ test("QCA catalog uses the actual server report and remote creation needs no loc
   const m = await model(), f = await fixture(true);
   const choices = await m.loadModels(f.request);
   expect(choices).toMatchObject({ options: [], qca: qcaReady });
-  const draft = { ...m.emptyAgentDraft(), displayName: "Remote", kind: "qca" as const, modelId: "qca:remote", capabilityPacks: ["coding" as const], qcaAgentId: "agent_remote", qcaEnvironmentId: "env_remote" };
+  const draft = { ...m.emptyAgentDraft(), displayName: "Remote", kind: "qca" as const, modelId: "qca:remote", qcaAgentId: "agent_remote", qcaEnvironmentId: "env_remote" };
   const saved = await m.saveAgent(f.request, null, draft);
-  expect(saved).toMatchObject({ kind: "qca", modelId: "qca:remote", capabilityPacks: ["coding"], thinkingEffort: null, skills: [] });
-  const local = { ...m.agentDraft(saved), kind: "local" as const, modelId: "manual:model", capabilityPacks: ["assistant" as const], qcaAgentId: "", qcaEnvironmentId: "" };
+  expect(saved).toMatchObject({ kind: "qca", modelId: "qca:remote", thinkingEffort: null, skills: [] });
+  const local = { ...m.agentDraft(saved), kind: "local" as const, modelId: "manual:model", qcaAgentId: "", qcaEnvironmentId: "" };
   const converted = await m.saveAgent(f.request, saved, local);
   expect(converted.kind).toBe("local");
   expect((await m.saveAgent(f.request, converted, { ...draft, instructions: converted.instructions })).kind).toBe("qca");
@@ -306,7 +304,7 @@ test("unsupported reasoning parameter formats cannot offer local effort choices"
 });
 
 test("QCA ignores local reasoning metadata and cannot select a local effort", async () => {
-  const h = await persistedEditor({ kind: "qca", modelId: "qca:remote", capabilityPacks: ["coding"], qcaAgentId: "agent_remote", qcaEnvironmentId: "env_remote" }, {
+  const h = await persistedEditor({ kind: "qca", modelId: "qca:remote", qcaAgentId: "agent_remote", qcaEnvironmentId: "env_remote" }, {
     catalog: { "qca:remote": {} }, reasoningProfiles: { "qca:remote": { param_format: "openai_reasoning_effort", levels: ["low", "high"] } },
   });
   expect(h.byId("field-thinkingEffort").disabled).toBe(true); expect(h.byId("field-thinkingEffort").options.map(option => option.value)).toEqual([""]);
@@ -338,14 +336,9 @@ test("both disclosure toggles save independent PATCHes and state the machine-pat
   }
 });
 
-test("exec checkbox roundtrips alongside assistant and coding through the real Agent service", async () => {
-  const h = await persistedEditor({ capabilityPacks: ["assistant", "coding"] }, { catalog: { "fixture:model": {} } });
-  const exec = h.byId("field-capability-exec"); expect(exec.checked).toBe(false);
-  exec.checked = true; exec.dispatch("change"); h.button("保存配置").click(); expect(await h.saved()).toBe(true);
-  expect((await h.persisted()).capabilityPacks).toEqual(["assistant", "coding", "exec"]);
-  expect(h.draft().capabilityPacks).toEqual(["assistant", "coding", "exec"]);
-  exec.checked = false; exec.dispatch("change"); h.button("保存配置").click(); expect(await h.saved()).toBe(true);
-  expect((await h.persisted()).capabilityPacks).toEqual(["assistant", "coding"]);
+test("the editor has no capability-pack or coding-mode control", async () => {
+  const h = await persistedEditor({}, { catalog: { "fixture:model": {} } });
+  for (const id of ["field-capability-assistant", "field-capability-coding", "field-capability-exec", "field-codingExecutionMode"]) expect(h.document.body.querySelector("#" + id)).toBeNull();
 });
 
 test("guided QCA creation selects real remote catalog IDs and canonical execution fields", async () => {
@@ -355,7 +348,7 @@ test("guided QCA creation selects real remote catalog IDs and canonical executio
   expect(h.byId("field-qcaEnvironmentId").tagName).toBe("SELECT");
   expect(h.byId("field-qcaAgentId").textContent).toContain("Remote coder");
   h.input("field-qcaAgentId", "agent_remote", "change"); h.input("field-qcaEnvironmentId", "env_remote", "change");
-  expect(h.draft()).toMatchObject({ modelId: "qca:remote", capabilityPacks: ["coding"], thinkingEffort: null, skills: [], qcaAgentId: "agent_remote", qcaEnvironmentId: "env_remote" });
+  expect(h.draft()).toMatchObject({ modelId: "qca:remote", thinkingEffort: null, skills: [], qcaAgentId: "agent_remote", qcaEnvironmentId: "env_remote" });
   expect((await model()).validateAgentDraft(h.draft(), true)).toBeNull();
   expect(h.byId("field-modelId").disabled).toBe(true); expect(h.saves()).toBe(0);
 });
@@ -371,13 +364,13 @@ test("unready, empty and failed QCA catalogs block new conversions but keep loca
 });
 
 test("archived IDs and hidden remote fields survive rename and async catalog changes", async () => {
-  const h = await editorHarness({ kind: "qca", displayName: "Old", modelId: "legacy:remote", instructions: "Original", capabilityPacks: ["assistant"], qcaAgentId: "agent_archived", qcaEnvironmentId: "env_archived" }, { options: [], efforts: {}, qca: null }, true);
+  const h = await editorHarness({ kind: "qca", displayName: "Old", modelId: "legacy:remote", instructions: "Original", qcaAgentId: "agent_archived", qcaEnvironmentId: "env_archived" }, { options: [], efforts: {}, qca: null }, true);
   expect(h.byId("field-qcaAgentId").textContent).toContain("不在目录中");
   const name = h.input("field-displayName", "Rename"); name.focus();
   h.ui.updateModels({ options: [{ id: "new:model", label: "New" }], efforts: {}, qca: qcaReady }, "");
   expect(h.document.activeElement).toBe(name); expect(h.byId("field-displayName")).toBe(name);
   expect(h.byId("field-qcaAgentId").value).toBe("agent_archived"); expect(h.byId("field-qcaEnvironmentId").value).toBe("env_archived");
-  expect(h.draft()).toMatchObject({ displayName: "Rename", modelId: "legacy:remote", capabilityPacks: ["assistant"] });
+  expect(h.draft()).toMatchObject({ displayName: "Rename", modelId: "legacy:remote" });
   h.input("field-qcaAgentId", "agent_invented", "change"); expect(h.draft().qcaAgentId).toBe("agent_archived");
 });
 
@@ -386,11 +379,11 @@ test("existing local and QCA definitions can convert with independent per-kind d
   const h = await editorHarness(local, { options: [], efforts: {}, qca: qcaReady }, true);
   expect(h.byId("field-kind").disabled).toBe(false);
   h.input("field-kind", "qca", "change"); h.input("field-qcaAgentId", "agent_remote", "change"); h.input("field-qcaEnvironmentId", "env_remote", "change");
-  expect(h.draft()).toMatchObject({ kind: "qca", modelId: "qca:remote", capabilityPacks: ["coding"], thinkingEffort: null, skills: [], knowloomKbs: ["keep"] });
+  expect(h.draft()).toMatchObject({ kind: "qca", modelId: "qca:remote", thinkingEffort: null, skills: [], knowloomKbs: ["keep"] });
   expect(h.ui.node.textContent).toContain("执行模型"); expect(h.ui.node.textContent).toContain("不会自动授权");
   h.input("field-kind", "local", "change"); expect(h.draft()).toMatchObject(local); expect(h.draft().qcaAgentId).toBe("");
   h.input("field-kind", "qca", "change"); expect(h.draft().qcaAgentId).toBe("agent_remote");
-  const remote = await editorHarness({ kind: "qca", modelId: "qca:remote", capabilityPacks: ["coding"], qcaAgentId: "agent_archived", qcaEnvironmentId: "env_archived" }, { options: [], efforts: {}, qca: null }, true);
+  const remote = await editorHarness({ kind: "qca", modelId: "qca:remote", qcaAgentId: "agent_archived", qcaEnvironmentId: "env_archived" }, { options: [], efforts: {}, qca: null }, true);
   remote.input("field-kind", "local", "change"); expect(remote.draft()).toMatchObject({ kind: "local", modelId: "", qcaAgentId: "", qcaEnvironmentId: "" });
   remote.input("field-modelId-manual", "manual:local");
   remote.input("field-kind", "qca", "change"); expect(remote.draft().qcaAgentId).toBe("agent_archived");
@@ -698,7 +691,7 @@ test("基本与模型 holds name, avatar, model and effort; the platform options
   for (const id of ["field-kind", "field-a2aPublished"]) expect(basic.querySelectorAll("*").some((node: TestNode) => node.id === id), id).toBe(false);
   const advanced = h.byId("section-advanced");
   for (const id of ["field-maxConcurrentTasks", "field-maxChildAgentsPerTask", "field-maxTaskRuntimeSeconds", "field-maxChildRuntimeSeconds", "field-maxToolCallsPerTask", "field-dreamTime",
-    "field-kind", "field-a2aPublished", "field-codingExecutionMode", "field-pzoneAccess", "field-discloseCodePaths"]) expect(advanced.querySelectorAll("*").some((node: TestNode) => node.id === id), id).toBe(true);
+    "field-kind", "field-a2aPublished", "field-pzoneAccess", "field-discloseCodePaths"]) expect(advanced.querySelectorAll("*").some((node: TestNode) => node.id === id), id).toBe(true);
   expect(advanced.textContent).toContain("所属团队");
   expect(advanced.querySelectorAll("div").some((node: TestNode) => node.className === "va-grid3")).toBe(true);
   expect(advanced.querySelectorAll("*").some((node: TestNode) => node.className === "vl-fold" || node.className === "vl-fold open")).toBe(true);
@@ -717,7 +710,7 @@ test("高级 summary counts the settings that differ from the defaults; 介绍 s
   const advancedHead = () => h.document.body.querySelectorAll("button").find((node: TestNode) => node.className === "vl-fold-head" && node.textContent.includes("高级"))!;
   const introHead = () => h.document.body.querySelectorAll("button").find((node: TestNode) => node.className === "vl-fold-head" && node.textContent.includes("介绍"))!;
   expect(advancedHead().textContent).toContain("已改 0 项"); expect(introHead().textContent).toContain("未填写");
-  h.input("field-maxConcurrentTasks", "3"); h.input("field-codingExecutionMode", "foreground", "change");
+  h.input("field-maxConcurrentTasks", "3"); h.input("field-maxToolCallsPerTask", "9");
   expect(advancedHead().textContent).toContain("已改 2 项");
   h.input("field-maxConcurrentTasks", ""); expect(advancedHead().textContent).toContain("已改 1 项");
   h.input("field-service-specialty", "客服"); h.input("field-service-intro", "说明");

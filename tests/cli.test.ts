@@ -53,7 +53,6 @@ function codingTaskCliFixture(status: "queued" | "failed" = "queued") {
     displayName: "Builder",
     instructions: "Build and verify.",
     modelId: "fixture:model",
-    capabilityPacks: ["assistant", "coding"],
   });
   registry.createConnection({
     connectionId: "task-connection",
@@ -190,7 +189,6 @@ function knowledgeCliFixture(): {
     displayName: "Knowledge Agent",
     instructions: "Answer with references.",
     modelId: "fixture:model",
-    capabilityPacks: ["assistant"],
   });
   registry.createConnection({
     connectionId: "knowledge-connection",
@@ -338,7 +336,6 @@ test("initializes and creates two distinct Agents", async () => {
   expect(second.code).toBe(0);
   expect(JSON.parse(first.stdout).agentId).not.toBe(JSON.parse(second.stdout).agentId);
   expect(JSON.parse(first.stdout)).toMatchObject({
-    capabilityPacks: ["assistant"],
     knowloomKbs: [],
     limits: {
       maxConcurrentTasks: null,
@@ -404,7 +401,7 @@ test("creates an Agent with built-in behavior when instructions are omitted", as
   });
 });
 
-test("creates and revision-updates a coding-capable Agent", async () => {
+test("creates and revision-updates an Agent with limits", async () => {
   const dataDir = mkdtempSync(join(tmpdir(), "voxloom-cli-agent-config-"));
   roots.push(dataDir);
   const createdResult = await runCli([
@@ -413,7 +410,6 @@ test("creates and revision-updates a coding-capable Agent", async () => {
     "--name", "Builder",
     "--model", "fixture:model",
     "--instructions", "Build safely.",
-    "--capabilities", "assistant,coding",
     "--max-concurrent-tasks", "unbounded",
     "--max-child-agents", "8",
     "--json",
@@ -429,15 +425,12 @@ test("creates and revision-updates a coding-capable Agent", async () => {
     "agent", "update",
     "--agent", created.agentId,
     "--expected-revision", String(created.revision),
-    "--capabilities", "coding",
-    "--coding-execution-mode", "foreground",
     "--max-concurrent-tasks", "4",
     "--max-child-agents", "unbounded",
     "--max-task-runtime-seconds", "1200",
     "--max-child-runtime-seconds", "300",
     "--max-tool-calls", "500",
-    // Confirm-tier since the Agent-config assistant slice: execution mode change and an unbounded child limit.
-    "--ack", "codingExecutionMode",
+    // Confirm-tier since the Agent-config assistant slice: an unbounded child limit.
     "--ack", "limits.maxChildAgentsPerTask",
     "--json",
   ]);
@@ -445,8 +438,6 @@ test("creates and revision-updates a coding-capable Agent", async () => {
   expect(updatedResult.code).toBe(0);
   expect(JSON.parse(updatedResult.stdout)).toMatchObject({
     agentId: created.agentId,
-    capabilityPacks: ["coding"],
-    codingExecutionMode: "foreground",
     limits: {
       maxConcurrentTasks: 4,
       maxChildAgentsPerTask: null,
@@ -468,64 +459,28 @@ test("creates and revision-updates a coding-capable Agent", async () => {
   expect(stale.stderr).toContain("revision conflict");
 });
 
-test("configures and validates the Agent coding execution mode", async () => {
+test("the removed --capabilities and --coding-execution-mode options are refused on add and update", async () => {
   const dataDir = mkdtempSync(join(tmpdir(), "voxloom-cli-agent-mode-"));
   roots.push(dataDir);
-  const createdResult = await runCli([
-    "--data-dir", dataDir,
-    "agent", "add",
-    "--name", "Foreground Builder",
-    "--model", "fixture:model",
-    "--capabilities", "coding",
-    "--coding-execution-mode", "foreground",
-    "--json",
-  ]);
+  const refused = "该参数已移除：Agent 不再区分能力包";
+  for (const removed of [["--capabilities", "coding"], ["--coding-execution-mode", "foreground"]]) {
+    const added = await runCli(["--data-dir", dataDir, "agent", "add", "--name", "Builder", "--model", "fixture:model", ...removed, "--json"]);
+    expect(added.code).toBe(2);
+    expect(added.stderr).toContain(refused);
+  }
+  const createdResult = await runCli(["--data-dir", dataDir, "agent", "add", "--name", "Builder", "--model", "fixture:model", "--json"]);
   expect(createdResult.code).toBe(0);
-  const created = JSON.parse(createdResult.stdout) as {
-    agentId: string;
-    revision: number;
-    codingExecutionMode: string;
-  };
-  expect(created.codingExecutionMode).toBe("foreground");
-
-  const shown = await runCli([
-    "--data-dir", dataDir,
-    "agent", "show",
-    "--agent", created.agentId,
-    "--json",
-  ]);
-  const listed = await runCli([
-    "--data-dir", dataDir,
-    "agent", "list",
-    "--json",
-  ]);
-  expect(JSON.parse(shown.stdout).codingExecutionMode).toBe("foreground");
-  expect(JSON.parse(listed.stdout)[0].codingExecutionMode).toBe("foreground");
-
-  const invalid = await runCli([
-    "--data-dir", dataDir,
-    "agent", "update",
-    "--agent", created.agentId,
-    "--expected-revision", String(created.revision),
-    "--coding-execution-mode", "later",
-    "--json",
-  ]);
-  expect(invalid.code).toBe(2);
-
-  const updated = await runCli([
-    "--data-dir", dataDir,
-    "agent", "update",
-    "--agent", created.agentId,
-    "--expected-revision", String(created.revision),
-    "--coding-execution-mode", "background",
-    "--ack", "codingExecutionMode",
-    "--json",
-  ]);
-  expect(updated.code).toBe(0);
-  expect(JSON.parse(updated.stdout)).toMatchObject({
-    codingExecutionMode: "background",
-    revision: created.revision + 1,
-  });
+  const created = JSON.parse(createdResult.stdout) as Record<string, unknown> & { agentId: string; revision: number };
+  expect("capabilityPacks" in created).toBe(false);
+  expect("codingExecutionMode" in created).toBe(false);
+  for (const removed of [["--capabilities", "assistant"], ["--coding-execution-mode", "background"]]) {
+    const updated = await runCli(["--data-dir", dataDir, "agent", "update", "--agent", created.agentId,
+      "--expected-revision", String(created.revision), ...removed, "--json"]);
+    expect(updated.code).toBe(2);
+    expect(updated.stderr).toContain(refused);
+  }
+  const shown = JSON.parse((await runCli(["--data-dir", dataDir, "agent", "show", "--agent", created.agentId, "--json"])).stdout);
+  expect(shown.revision).toBe(created.revision);
 });
 
 test("sets and clears Agent thinking effort through the CLI", async () => {
@@ -557,7 +512,6 @@ test("configures and validates per-Agent path disclosure", async () => {
     "agent", "add",
     "--name", "Open Books",
     "--model", "fixture:model",
-    "--capabilities", "coding",
     "--disclose-knowledge-sources", "true",
     "--disclose-code-paths", "true",
     "--json",
@@ -761,7 +715,6 @@ test("conversation commands and legacy group aliases address the same installati
     displayName: "Helper",
     instructions: "Answer.",
     modelId: "fixture:model",
-    capabilityPacks: ["assistant"],
   });
   registry.createConnection({
     connectionId: "conversation-c",
@@ -971,13 +924,11 @@ test("registers a coding workspace and manages a retained installation lifecycle
     displayName: "First",
     instructions: "Build.",
     modelId: "fixture:model",
-    capabilityPacks: ["assistant", "coding"],
   });
   const second = registry.createAgent({
     displayName: "Second",
     instructions: "Answer.",
     modelId: "fixture:model",
-    capabilityPacks: ["assistant"],
   });
   registry.createConnection({
     connectionId: "installation-c",
@@ -1569,7 +1520,6 @@ test("Aerie executor readiness fails closed for coding Agents and supports Runti
     displayName: "Coding Agent",
     instructions: "Code.",
     modelId: "fixture:model",
-    capabilityPacks: ["coding"],
   });
   registry.close();
   await expect(AppHost.start(missingPaths)).rejects.toThrow("Aerie coding executor");
@@ -1632,7 +1582,6 @@ test("a remote-only installation does not make the Aerie executor mandatory", as
     displayName: "Remote delegate",
     instructions: "Delegates coding work to the platform.",
     modelId: "qca:remote",
-    capabilityPacks: ["coding"],
     kind: "qca",
     qcaAgentId: "agent_00o8tennlspa8gg24bn9",
     qcaEnvironmentId: "env_00o8t90v62cxtaibrvv3",

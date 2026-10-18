@@ -474,7 +474,7 @@ describe("real Console app bundle", () => {
   });
 
   test("the Agents list opens the persisted remote target", async () => {
-    const h = await harness({ operator: true, agents: [fakeAgent(), fakeAgent({ agentId: "agent_remote_definition", displayName: "Remote coder", kind: "qca", modelId: "qca:remote", capabilityPacks: ["coding"], qcaAgentId: "agent_archived_target", qcaEnvironmentId: "env_archived_target" })] });
+    const h = await harness({ operator: true, agents: [fakeAgent(), fakeAgent({ agentId: "agent_remote_definition", displayName: "Remote coder", kind: "qca", modelId: "qca:remote", qcaAgentId: "agent_archived_target", qcaEnvironmentId: "env_archived_target" })] });
     await h.login("agents");
     expect(agentRow(h, "agent_fake_one").textContent).toContain("fake-model");
     expect(agentRow(h, "agent_remote_definition").textContent).toContain("QCA");
@@ -485,7 +485,7 @@ describe("real Console app bundle", () => {
   });
 
   test("switching between QCA and local editors keeps each saved execution target", async () => {
-    const h = await harness({ operator: true, agents: [fakeAgent(), fakeAgent({ agentId: "agent_remote_definition", displayName: "Remote coder", kind: "qca", modelId: "qca:remote", capabilityPacks: ["coding"], qcaAgentId: "agent_archived_target", qcaEnvironmentId: "env_archived_target" })] });
+    const h = await harness({ operator: true, agents: [fakeAgent(), fakeAgent({ agentId: "agent_remote_definition", displayName: "Remote coder", kind: "qca", modelId: "qca:remote", qcaAgentId: "agent_archived_target", qcaEnvironmentId: "env_archived_target" })] });
     await h.login("agents"); await editAgent(h, "agent_remote_definition");
     expect(h.byId("field-qcaAgentId").value).toBe("agent_archived_target"); expect(h.byId("field-qcaEnvironmentId").value).toBe("env_archived_target");
     h.button("‹ Agents").click(); await tick(); await editAgent(h, "agent_fake_one");
@@ -504,7 +504,7 @@ describe("real Console app bundle", () => {
     remote.input("field-displayName", "Remote during model outage"); remote.input("field-kind", "qca", "change");
     remote.input("field-qcaAgentId", "agent_fake_remote", "change"); remote.input("field-qcaEnvironmentId", "env_fake_remote", "change");
     remote.button("保存配置").click(); await tick();
-    expect(remote.calls.find(call => call.init.method === "PATCH")?.body).toMatchObject({ kind: "qca", modelId: "qca:remote", capabilityPacks: ["coding"] });
+    expect(remote.calls.find(call => call.init.method === "PATCH")?.body).toMatchObject({ kind: "qca", modelId: "qca:remote" });
   });
 
   test("late QCA catalog preserves archived selection and focused draft without upgrading hidden fields", async () => {

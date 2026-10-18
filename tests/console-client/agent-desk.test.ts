@@ -14,7 +14,7 @@ const body = (h: Awaited<ReturnType<typeof editor>>) => h.root.ownerDocument.bod
 test("the participant editor has the section list, no session-binding block and no workspace reads", async () => {
   const h = await editor();
   expect(h.location.hash).toBe("#agents/agent_fake_one/edit");
-  for (const id of ["field-displayName", "field-modelId", "field-capability-exec", "field-instructions", "field-workspace-path"]) expect(h.document.getElementById(id), id).toBeTruthy();
+  for (const id of ["field-displayName", "field-modelId", "field-instructions", "field-workspace-path"]) expect(h.document.getElementById(id), id).toBeTruthy();
   // R9: the service profile (avatar, 介绍) is the operator's.
   for (const id of ["field-service-portrait", "field-kind", "field-pzoneAccess"]) expect(h.root.querySelectorAll("*").some((node: any) => node.id === id), id).toBe(false);
   const text = h.root.textContent;

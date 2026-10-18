@@ -196,7 +196,7 @@ export class AutomationScheduler {
       if (routine === null || !routine.enabled || routine.deletedAt !== null || currentAgent?.enabled !== true) {
         throw new Error("scheduled task or Agent is no longer enabled");
       }
-      if (agent === null || agent.kind !== "local" || !agent.capabilityPacks.includes("assistant")) {
+      if (agent === null || agent.kind !== "local") {
         this.#registry.failAutomationJob(
           jobId,
           this.#workerId,
@@ -215,18 +215,14 @@ export class AutomationScheduler {
       let writeScope: AgentWorkspaceRunScope | null = null;
       let writeNote: string | null = null;
       if (routine.workspaceWrite) {
-        if (!agent.capabilityPacks.includes("coding")) {
-          writeNote = "Agent 没有 coding 能力";
-        } else {
-          try {
-            const decision = workspaceWriteDecision(this.#paths);
-            ensureAgentWorkspaces(this.#paths, agent);
-            const scope = agentWorkspaceRunScope(this.#paths, agent, decision);
-            if (scope.requestedCapabilities.includes("write")) writeScope = scope;
-            else writeNote = decision.reason;
-          } catch (error) {
-            writeNote = error instanceof Error ? error.message : String(error);
-          }
+        try {
+          const decision = workspaceWriteDecision(this.#paths);
+          ensureAgentWorkspaces(this.#paths, agent);
+          const scope = agentWorkspaceRunScope(this.#paths, agent, decision);
+          if (scope.requestedCapabilities.includes("write")) writeScope = scope;
+          else writeNote = decision.allowed ? "Agent 的工作目录都是只读" : decision.reason;
+        } catch (error) {
+          writeNote = error instanceof Error ? error.message : String(error);
         }
       }
       const result = await this.#runtime.run({

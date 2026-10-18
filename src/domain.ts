@@ -11,8 +11,6 @@ export const providerSchema = z.enum(["dingtalk", "feishu", "workbench", "pzone"
 
 export { BUILTIN_AGENT_INSTRUCTIONS } from "./agent-instructions.ts";
 
-export const agentCapabilitySchema = z.enum(["assistant", "coding", "exec"]);
-export const codingExecutionModeSchema = z.enum(["background", "foreground"]);
 export const thinkingEffortSchema = z.enum(["auto", "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"]);
 const optionalAgentLimitSchema = z.number().int().positive().nullable().default(null);
 export const agentLimitsSchema = z
@@ -31,15 +29,6 @@ export const agentLimitsSchema = z
     maxChildRuntimeSeconds: null,
     maxToolCallsPerTask: null,
   });
-
-const agentCapabilitiesSchema = z
-  .array(agentCapabilitySchema)
-  .min(1)
-  .max(3)
-  .refine((items) => new Set(items).size === items.length, {
-    message: "Agent capabilities must be unique",
-  })
-  .default(["assistant"]);
 
 export const dreamTimeSchema = z
   .string()
@@ -86,9 +75,20 @@ export function boundKnowloomKbs(agent: {
   return single === "" ? [] : [single];
 }
 
-function foldKnowloomInput(value: unknown): unknown {
+// R11: the Agent no longer has capability packs or a coding execution mode. Stored JSON and old clients may still
+// carry the keys; they are ignored (dropped) on read.
+export const LEGACY_AGENT_KEYS = ["capabilityPacks", "codingExecutionMode"] as const;
+
+export function stripLegacyAgentKeys(value: unknown): unknown {
   if (typeof value !== "object" || value === null || Array.isArray(value)) return value;
   const record = { ...(value as Record<string, unknown>) };
+  for (const key of LEGACY_AGENT_KEYS) delete record[key];
+  return record;
+}
+
+function foldKnowloomInput(value: unknown): unknown {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return value;
+  const record = stripLegacyAgentKeys(value) as Record<string, unknown>;
   if (record.knowloomKbs === undefined) {
     record.knowloomKbs = resolveKnowloomKbs({
       knowloomKb: typeof record.knowloomKb === "string" || record.knowloomKb === null
@@ -193,8 +193,6 @@ export const agentCreateObjectSchema = z
     // fall back to modelId when it is null. Carried by agent_revisions.
     memoryModelId: z.string().trim().min(1).max(200).nullable().default(null),
     thinkingEffort: thinkingEffortSchema.nullable().default(null),
-    capabilityPacks: agentCapabilitiesSchema,
-    codingExecutionMode: codingExecutionModeSchema.default("background"),
     limits: agentLimitsSchema,
     // Query-time KnowLoom retrieval: every conversation bound to this Agent
     // searches the same set of KBs.
@@ -395,9 +393,7 @@ export const channelEventSchema = z
   })
   .strict();
 
-export type AgentCapability = z.infer<typeof agentCapabilitySchema>;
 export type AgentKind = z.infer<typeof agentKindSchema>;
-export type CodingExecutionMode = z.infer<typeof codingExecutionModeSchema>;
 export type ThinkingEffort = z.infer<typeof thinkingEffortSchema>;
 export type AgentLimits = z.infer<typeof agentLimitsSchema>;
 export type AgentCreate = z.output<typeof agentCreateObjectSchema>;

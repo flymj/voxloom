@@ -50,8 +50,6 @@ function agent(name: string, id = crypto.randomUUID()): AgentDefinition {
     workspaceDirectories: [{ kind: "home", path: "", access: "read_write", isDefault: true }],
     mcpServers: [],
     thinkingEffort: null,
-    capabilityPacks: ["assistant"] as AgentDefinition["capabilityPacks"],
-    codingExecutionMode: "background" as const,
     limits: {
       maxConcurrentTasks: null,
       maxChildAgentsPerTask: null,
@@ -137,13 +135,11 @@ test("operator @mention hands work to a teammate and copies the answer back", as
       displayName: "幕僚长",
       instructions: "协调同事。",
       modelId: "fixture:model",
-      capabilityPacks: ["assistant"],
     });
     const coder = registry.createAgent({
       displayName: "研发助手",
       instructions: "处理代码。",
       modelId: "fixture:model",
-      capabilityPacks: ["assistant"],
     });
     adapter.openAgentThread(connection.connectionId, lead.agentId);
     adapter.openAgentThread(connection.connectionId, coder.agentId);
@@ -212,13 +208,11 @@ test("current Agent can delegate to a teammate without an @mention", async () =>
     displayName: "幕僚长",
     instructions: "协调同事。",
     modelId: "fixture:model",
-    capabilityPacks: ["assistant"],
   });
   const coder = registry.createAgent({
     displayName: "研发助手",
     instructions: "处理代码。",
     modelId: "fixture:model",
-    capabilityPacks: ["assistant"],
   });
   const runtime = new FakeRuntime();
   const analysisCalls: typeof runtime.calls = [];
@@ -327,19 +321,16 @@ async function teamWithRemoteAgent(workerId: string) {
     displayName: "幕僚长",
     instructions: "协调同事。",
     modelId: "fixture:model",
-    capabilityPacks: ["assistant", "coding"],
   });
   const coder = registry.createAgent({
     displayName: "研发助手",
     instructions: "处理代码。",
     modelId: "fixture:model",
-    capabilityPacks: ["assistant"],
   });
   const remote = registry.createAgent({
     displayName: "远端编码专家",
     instructions: "在远端环境里执行编码工作。",
     modelId: "fixture:model",
-    capabilityPacks: ["coding"],
     kind: "qca",
     qcaAgentId: "agent_00o8tennlspa8gg24bn9",
     qcaEnvironmentId: "env_00o8t90v62cxtaibrvv3",

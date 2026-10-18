@@ -2,9 +2,9 @@
 
 VoxLoom is a single TypeScript executable for reusable Agent definitions in
 isolated conversations (DingTalk or local). It embeds Flyclaw Runtime in
-process, and the embedded Runtime is the default coding executor
-(`VOXLOOM_CODING_EXECUTOR=runtime`). Aerie is an optional external executor for
-repository-aware harness work, selected with `VOXLOOM_CODING_EXECUTOR=aerie`.
+process. The general Agent codes inside its own workspace directories with the
+embedded Runtime; Aerie is the external executor of the optional
+`coding-pipeline` feature (`VOXLOOM_CODING_EXECUTOR=aerie`).
 Do not start KnowLoom from VoxLoom.
 
 ## Dual remote submit (required)

@@ -70,7 +70,7 @@ export class PersonalScheduleHost {
     const ref = { ownerAccountId: schedule.ownerAccountId, agentId: schedule.agentId };
     const listed = this.#o.agents(schedule.userId).find(agent => agent.ownerAccountId === ref.ownerAccountId && agent.agentId === ref.agentId);
     const definition = listed === undefined ? null : this.#o.loadAgent(ref);
-    if (listed === undefined || definition === null || !definition.enabled || definition.kind !== "local" || !definition.capabilityPacks.includes("assistant")) return skip("agent_unavailable");
+    if (listed === undefined || definition === null || !definition.enabled || definition.kind !== "local") return skip("agent_unavailable");
     try { this.#o.resolveModel(ref.ownerAccountId, definition.modelId); } catch { return skip("model_unavailable"); }
     try {
       // Idempotent on (scheduleId, scheduledFor): a replay after a crash between admission and resolve returns the same task.

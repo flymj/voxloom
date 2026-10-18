@@ -172,7 +172,7 @@ test("resume round 2 worker envelope survives the service round filter", async (
   const service = new PersonalToolsService({
     platformRoot: root, isUserEnabled: () => true,
     resolveAgent: () => ({ revision: 1, catalogRevision: 1, actionIds: ["dws.doc.search", "dws.todo.self.create"] }) as never,
-    execution: { paths, executor: { link: () => link, boundaryVerified: () => true }, loadAgent: () => ({ agentId: "agent-1", revision: 1, enabled: true, kind: "local", capabilityPacks: ["assistant"], instructions: "Be brief.", skills: [], modelId: "fixture.model", limits: {}, knowloomKbs: [] }) as never },
+    execution: { paths, executor: { link: () => link, boundaryVerified: () => true }, loadAgent: () => ({ agentId: "agent-1", revision: 1, enabled: true, kind: "local", workspaceDirectories: [], instructions: "Be brief.", skills: [], modelId: "fixture.model", limits: {}, knowloomKbs: [] }) as never },
   });
   cleanups.push(() => service.close());
   const user = crypto.randomUUID();
@@ -272,7 +272,7 @@ test("console assembly binds the production sink and the root service receives w
   const service = new PersonalToolsService({
     platformRoot: root, isUserEnabled: () => true,
     resolveAgent: () => ({ revision: 1, catalogRevision: 1, actionIds: ["dws.doc.search", "dws.todo.self.create"] }) as never,
-    execution: { paths, executor: { link: () => link, boundaryVerified: () => true }, loadAgent: () => ({ agentId: "agent-1", revision: 1, enabled: true, kind: "local", capabilityPacks: ["assistant"], instructions: "Be brief.", skills: [], modelId: "fixture.model", limits: {}, knowloomKbs: [] }) as never },
+    execution: { paths, executor: { link: () => link, boundaryVerified: () => true }, loadAgent: () => ({ agentId: "agent-1", revision: 1, enabled: true, kind: "local", workspaceDirectories: [], instructions: "Be brief.", skills: [], modelId: "fixture.model", limits: {}, knowloomKbs: [] }) as never },
   });
   cleanups.push(() => service.close());
   bindParentLinkRunEventsSink(service);

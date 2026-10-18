@@ -36,7 +36,7 @@ async function setup(options: { port?: AgentAssistantPort | null; modelId?: stri
     });
     return { status: response.status, body: await response.json() as any };
   };
-  const created = await call("POST", "", { displayName: "Assist", modelId: options.modelId ?? "fixture:a", instructions: "v1", capabilityPacks: ["assistant"] });
+  const created = await call("POST", "", { displayName: "Assist", modelId: options.modelId ?? "fixture:a", instructions: "v1" });
   expect(created.status).toBe(201);
   return { call, calls, agent: created.body as { agentId: string; revision: number; a2aCardUrl: string } };
 }

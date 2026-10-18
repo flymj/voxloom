@@ -70,7 +70,7 @@ test("managed tenant connection exposes and executes Runtime tools, rotates cred
     },
   };
   const registry = Registry.open(paths.registryDb);
-  const agent = registry.createAgent({ displayName: "Alice", instructions: "Answer", modelId: "fixture:model", capabilityPacks: ["assistant"], knowloomKbs: ["kb_alice"] });
+  const agent = registry.createAgent({ displayName: "Alice", instructions: "Answer", modelId: "fixture:model", knowloomKbs: ["kb_alice"] });
   const host = await RuntimeHost.start({ paths, sessionStore: registry, modelGateway: gateway });
   const run = (id: string) => host.run({ correlationId: id, sessionScopeId: id, workspaceId: "workspace", agentId: agent.agentId, instructionRevision: agent.revision, requestedCapabilities: ["read"], instructions: ["Use the knowledge tool."], modelId: "fixture:model", message: "Read my knowledge.", knowloomKbs: ["kb_alice"] });
   try {

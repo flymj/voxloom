@@ -85,7 +85,6 @@ function createAgentAndConnection(registry: Registry) {
     displayName: "Default",
     instructions: "Answer.",
     modelId: "fixture:model",
-    capabilityPacks: ["assistant"],
   });
   const connection = registry.createConnection({
     connectionId: "c1",
@@ -121,7 +120,7 @@ describe("registry", () => {
     const first = Registry.open(path);
     const local = first.createAgent({ displayName: "Legacy", modelId: "fixture:model" });
     const created = first.createAgent({
-      displayName: "Remote A2A", modelId: "a2a:remote", capabilityPacks: ["assistant"], kind: "a2a",
+      displayName: "Remote A2A", modelId: "a2a:remote", kind: "a2a",
       a2aCardUrl: "https://agent.example.com/.well-known/agent-card.json", a2aAuth: "bearer", a2aSkills: ["summarize"],
     });
     expect(created).toMatchObject({ kind: "a2a", a2aAuth: "bearer", a2aSkills: ["summarize"], skills: [] });
@@ -191,8 +190,7 @@ describe("registry", () => {
     const plain = first.createAgent({ displayName: "Plain", modelId: "fixture:model" });
     expect(plain.workspaceDirectories).toEqual([{ kind: "home", path: "", access: "read_write", isDefault: true }]);
     const created = first.createAgent({
-      displayName: "Dirs", modelId: "fixture:model", capabilityPacks: ["assistant", "coding"],
-      workspaceDirectories: [{ kind: "path", path: "/srv/repo/", access: "read_only" }],
+      displayName: "Dirs", modelId: "fixture:model", workspaceDirectories: [{ kind: "path", path: "/srv/repo/", access: "read_only" }],
     });
     expect(created.workspaceDirectories).toEqual([
       { kind: "home", path: "", access: "read_write", isDefault: true },
@@ -295,7 +293,6 @@ describe("registry", () => {
 
     expect(registry.getAgent("00000000-0000-4000-8000-000000000001")).toMatchObject({
       displayName: "Legacy",
-      codingExecutionMode: "background",
       revision: 3,
       kind: "local",
       qcaAgentId: "",
@@ -376,7 +373,7 @@ describe("registry", () => {
     });
   });
 
-  test("persists the Agent coding execution mode and maps stored values explicitly", () => {
+  test("ignores the legacy capability_packs / coding_execution_mode columns and writes constants into them", () => {
     const root = mkdtempSync(join(tmpdir(), "voxloom-registry-mode-"));
     roots.push(root);
     const path = join(root, "registry.sqlite");
@@ -387,34 +384,25 @@ describe("registry", () => {
       displayName: "Builder",
       instructions: "Build.",
       modelId: "fixture:model",
-      capabilityPacks: ["coding"],
     });
     expect(registry.schemaVersion()).toBe(REGISTRY_SCHEMA_VERSION);
-    expect(created.codingExecutionMode).toBe("background");
+    expect("capabilityPacks" in created).toBe(false);
+    expect("codingExecutionMode" in created).toBe(false);
     expect(registry.count("coding_task_message_schedule")).toBe(0);
-    expect(
-      registry.createAgent({
-        displayName: "Foreground",
-        instructions: "Build here.",
-        modelId: "fixture:model",
-        capabilityPacks: ["coding"],
-        codingExecutionMode: "foreground",
-      }).codingExecutionMode,
-    ).toBe("foreground");
 
     const raw = new Database(path, { strict: true });
     raw.query(
-      "UPDATE agents SET coding_execution_mode='foreground' WHERE agent_id=?",
+      "UPDATE agents SET capability_packs='[\"coding\",\"exec\"]',coding_execution_mode='foreground' WHERE agent_id=?",
     ).run(created.agentId);
     raw.query(
-      "UPDATE agent_revisions SET coding_execution_mode='foreground' WHERE agent_id=? AND revision=1",
+      "UPDATE agent_revisions SET capability_packs='[\"coding\"]',coding_execution_mode='foreground' WHERE agent_id=? AND revision=1",
     ).run(created.agentId);
     raw.close();
 
-    expect(registry.getAgent(created.agentId)?.codingExecutionMode).toBe("foreground");
-    expect(
-      registry.getAgentRevision(created.agentId, 1)?.codingExecutionMode,
-    ).toBe("foreground");
+    // Stored rows that still carry packs or a mode read back as the plain general Agent.
+    expect(registry.getAgent(created.agentId)).toEqual(created);
+    expect(registry.getAgentRevision(created.agentId, 1)).toMatchObject({ displayName: "Builder" });
+    expect("capabilityPacks" in (registry.getAgentRevision(created.agentId, 1) ?? {})).toBe(false);
   });
 
   test("persists per-Agent path disclosure and keeps it in the revision snapshot", () => {
@@ -424,7 +412,6 @@ describe("registry", () => {
       displayName: "Quiet",
       instructions: "Answer.",
       modelId: "fixture:model",
-      capabilityPacks: ["assistant"],
     });
     expect(quiet.discloseKnowledgeSources).toBe(false);
     expect(quiet.discloseCodePaths).toBe(false);
@@ -435,7 +422,6 @@ describe("registry", () => {
       displayName: "Cites",
       instructions: "Answer.",
       modelId: "fixture:model",
-      capabilityPacks: ["assistant"],
       discloseKnowledgeSources: true,
     });
     expect(knowledgeOnly).toMatchObject({
@@ -447,7 +433,6 @@ describe("registry", () => {
       displayName: "Shows code",
       instructions: "Answer.",
       modelId: "fixture:model",
-      capabilityPacks: ["coding"],
       discloseCodePaths: true,
     });
     expect(codeOnly).toMatchObject({
@@ -463,7 +448,6 @@ describe("registry", () => {
       displayName: "Open",
       instructions: "Answer.",
       modelId: "fixture:model",
-      capabilityPacks: ["coding"],
       discloseKnowledgeSources: true,
       discloseCodePaths: true,
     });
@@ -851,7 +835,6 @@ describe("registry", () => {
       displayName: "A",
       instructions: "Answer.",
       modelId: "fixture:model",
-      capabilityPacks: ["assistant"],
     });
 
     registry.setAgentEnabled(agent.agentId, false, agent.revision);
@@ -867,15 +850,12 @@ describe("registry", () => {
       displayName: "A",
       instructions: "Answer.",
       modelId: "fixture:model",
-      capabilityPacks: ["assistant"],
     });
 
     const updated = registry.updateAgent(created.agentId, created.revision, {
       displayName: "Builder",
       instructions: "Answer and code.",
       modelId: "fixture:builder",
-      capabilityPacks: ["assistant", "coding"],
-      codingExecutionMode: "foreground",
       limits: {
         maxConcurrentTasks: 3,
         maxChildAgentsPerTask: null,
@@ -887,16 +867,12 @@ describe("registry", () => {
 
     expect(created).toMatchObject({
       displayName: "A",
-      capabilityPacks: ["assistant"],
-      codingExecutionMode: "background",
       revision: 1,
     });
     expect(updated).toMatchObject({
       displayName: "Builder",
       instructions: "Answer and code.",
       modelId: "fixture:builder",
-      capabilityPacks: ["assistant", "coding"],
-      codingExecutionMode: "foreground",
       limits: {
         maxConcurrentTasks: 3,
         maxChildAgentsPerTask: null,
@@ -924,13 +900,11 @@ describe("registry", () => {
       displayName: "A",
       instructions: "A",
       modelId: "fixture:model",
-      capabilityPacks: ["assistant"],
     });
     const secondAgent = registry.createAgent({
       displayName: "B",
       instructions: "B",
       modelId: "fixture:model",
-      capabilityPacks: ["assistant"],
     });
     registry.createConnection({
       connectionId: "c1",
@@ -975,7 +949,6 @@ describe("registry", () => {
       displayName: "First v1",
       instructions: "Original instructions.",
       modelId: "fixture:model",
-      capabilityPacks: ["assistant", "coding"],
     });
     const firstAgentV2 = registry.updateAgent(firstAgent.agentId, firstAgent.revision, {
       displayName: "First v2",
@@ -984,7 +957,6 @@ describe("registry", () => {
       displayName: "Second",
       instructions: "Replacement instructions.",
       modelId: "fixture:model",
-      capabilityPacks: ["assistant"],
     });
     registry.createConnection({
       connectionId: "c1",
@@ -1076,7 +1048,6 @@ describe("registry", () => {
       displayName: "Second",
       instructions: "Answer differently.",
       modelId: "fixture:model",
-      capabilityPacks: ["assistant"],
     });
     const configured = registry.configureConnection(
       connection.connectionId,
@@ -1129,13 +1100,11 @@ describe("registry", () => {
       displayName: "Plaza",
       instructions: "Answer plaza questions.",
       modelId: "fixture:model",
-      capabilityPacks: ["assistant"],
     });
     const secondAgent = registry.createAgent({
       displayName: "Plaza v2",
       instructions: "Answer differently.",
       modelId: "fixture:model",
-      capabilityPacks: ["assistant"],
     });
     const connection = registry.createConnection({
       connectionId: "p1",
@@ -1212,7 +1181,6 @@ describe("registry", () => {
       displayName: "Remote specialist",
       instructions: "Roster display only.",
       modelId: "qca:remote",
-      capabilityPacks: ["assistant"],
       kind: "qca",
       qcaAgentId: "agent_00o8tennlspa8gg24bn9",
       qcaEnvironmentId: "env_00o8t90v62cxtaibrvv3",
@@ -1243,7 +1211,6 @@ describe("registry", () => {
         displayName: "Broken remote",
         instructions: "Roster display only.",
         modelId: "qca:remote",
-        capabilityPacks: ["assistant"],
         kind: "qca",
       }),
     ).toThrow();
@@ -1256,7 +1223,6 @@ describe("registry", () => {
       displayName: "Remote specialist",
       instructions: "Roster display only.",
       modelId: "qca:remote",
-      capabilityPacks: ["assistant"],
       kind: "qca",
       qcaAgentId: "agent_00o8tennlspa8gg24bn9",
       qcaEnvironmentId: "env_00o8t90v62cxtaibrvv3",
@@ -1772,7 +1738,6 @@ describe("registry", () => {
       displayName: "A",
       instructions: "A",
       modelId: "fixture:model",
-      capabilityPacks: ["assistant"],
     });
     registry.createConnection({
       connectionId: "c1",

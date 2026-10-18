@@ -33,7 +33,7 @@ async function fixture(rounds = 1) {
   const options = {
     platformRoot: root, isUserEnabled: () => true,
     resolveAgent: () => ({ revision: 1, catalogRevision: 1, actionIds: ["dws.doc.search", "dws.todo.self.create"] }) as never,
-    execution: { paths: resolvePaths(root, {}), executor: { link: () => link, boundaryVerified: () => true }, loadAgent: () => ({ agentId: "agent-1", revision: 1, enabled: true, kind: "local", capabilityPacks: ["assistant"], instructions: "Be brief.", skills: [], modelId: "fixture.model", limits: {}, knowloomKbs: [] }) as never },
+    execution: { paths: resolvePaths(root, {}), executor: { link: () => link, boundaryVerified: () => true }, loadAgent: () => ({ agentId: "agent-1", revision: 1, enabled: true, kind: "local", workspaceDirectories: [], instructions: "Be brief.", skills: [], modelId: "fixture.model", limits: {}, knowloomKbs: [] }) as never },
   };
   const service = new PersonalToolsService(options);
   cleanup.push(() => service.close());

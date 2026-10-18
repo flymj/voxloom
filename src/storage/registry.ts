@@ -1514,6 +1514,9 @@ function parsePersistedKnowloomKbs(
   return single === "" ? [] : [single];
 }
 
+// R11: the capability_packs / coding_execution_mode columns stay for old databases but are no longer read; new rows get these constants.
+const LEGACY_CAPABILITY_PACKS_JSON = '["assistant"]';
+
 function agentFromRow(row: AgentRow): AgentDefinition {
   const parsed = agentCreateSchema.parse({
     displayName: row.display_name,
@@ -1523,8 +1526,6 @@ function agentFromRow(row: AgentRow): AgentDefinition {
     modelId: row.model_id,
     memoryModelId: row.memory_model_id ?? null,
     thinkingEffort: row.thinking_effort,
-    capabilityPacks: JSON.parse(row.capability_packs),
-    codingExecutionMode: row.coding_execution_mode,
     limits: JSON.parse(row.limits_json),
     knowloomKbs: parsePersistedKnowloomKbs(row.knowloom_kbs, row.knowloom_kb),
     dreamTime: row.dream_time ?? null,
@@ -3419,8 +3420,8 @@ export class Registry {
           parsed.modelId,
           parsed.memoryModelId,
           parsed.thinkingEffort,
-          JSON.stringify(parsed.capabilityPacks),
-          parsed.codingExecutionMode,
+          LEGACY_CAPABILITY_PACKS_JSON,
+          "background",
           JSON.stringify(parsed.limits),
           parsed.knowloomKbs[0] ?? null,
           JSON.stringify(parsed.knowloomKbs),
@@ -3572,9 +3573,6 @@ export class Registry {
         modelId: patch.modelId ?? current.modelId,
         memoryModelId: patch.memoryModelId === undefined ? current.memoryModelId : patch.memoryModelId,
         thinkingEffort: patch.thinkingEffort === undefined ? current.thinkingEffort : patch.thinkingEffort,
-        capabilityPacks: patch.capabilityPacks ?? current.capabilityPacks,
-        codingExecutionMode:
-          patch.codingExecutionMode ?? current.codingExecutionMode,
         limits:
           patch.limits === undefined
             ? current.limits
@@ -3607,7 +3605,7 @@ export class Registry {
       const changed = this.db
         .query(
           `UPDATE agents
-           SET display_name=?,instructions=?,model_id=?,memory_model_id=?,thinking_effort=?,capability_packs=?,coding_execution_mode=?,limits_json=?,
+           SET display_name=?,instructions=?,model_id=?,memory_model_id=?,thinking_effort=?,limits_json=?,
                knowloom_kb=?,knowloom_kbs=?,dream_time=?,kind=?,qca_agent_id=?,qca_environment_id=?,a2a_card_url=?,a2a_auth=?,a2a_skills_json=?,a2a_published=?,
                disclose_knowledge_sources=?,disclose_code_paths=?,skills_json=?,pzone_access=?,service_profile_json=?,workspace_directories_json=?,mcp_servers_json=?,
                revision=revision+1,updated_at=?
@@ -3619,8 +3617,6 @@ export class Registry {
           parsed.modelId,
           parsed.memoryModelId,
           parsed.thinkingEffort,
-          JSON.stringify(parsed.capabilityPacks),
-          parsed.codingExecutionMode,
           JSON.stringify(parsed.limits),
           parsed.knowloomKbs[0] ?? null,
           JSON.stringify(parsed.knowloomKbs),
@@ -4063,9 +4059,6 @@ export class Registry {
       const parsed = routineCreateSchema.parse({ ...input, schedule: input.schedule === undefined ? undefined : normalizeRoutineSchedule(input.schedule, now) });
       const agent = this.getAgent(parsed.agentId);
       if (agent === null || !agent.enabled) throw new Error("active Agent not found");
-      if (!agent.capabilityPacks.includes("assistant")) {
-        throw new Error("background routines currently require assistant capability");
-      }
       if (parsed.workspacePoolId !== null && this.getWorkspacePool(parsed.workspacePoolId) === null) {
         throw new Error("workspace pool not found");
       }
@@ -4149,8 +4142,8 @@ export class Registry {
         workspaceWrite: patch.workspaceWrite ?? current.workspaceWrite,
       });
       const agent = this.getAgent(parsed.agentId);
-      if (agent === null || !agent.enabled || !agent.capabilityPacks.includes("assistant")) {
-        throw new Error("background routines require an active assistant Agent");
+      if (agent === null || !agent.enabled) {
+        throw new Error("background routines require an active Agent");
       }
       if (parsed.workspacePoolId !== null && this.getWorkspacePool(parsed.workspacePoolId) === null) throw new Error("workspace pool not found");
       const schedule = parsed.schedule ?? current.schedule;
@@ -4360,8 +4353,7 @@ export class Registry {
         const scheduledFor = routine.nextRunAt;
         const runnable =
           agent !== null &&
-          agent.enabled &&
-          agent.capabilityPacks.includes("assistant");
+          agent.enabled;
         this.db
           .query(
             `INSERT OR IGNORE INTO automation_jobs(
@@ -4381,7 +4373,7 @@ export class Registry {
             runnable ? "queued" : "failed",
             scheduledFor,
             scheduledFor,
-            runnable ? "" : "routine Agent is unavailable or lacks assistant capability",
+            runnable ? "" : "routine Agent is unavailable",
             now,
             runnable ? null : now,
             now,
@@ -4415,10 +4407,9 @@ export class Registry {
       const agent = this.getAgent(routine.agentId);
       if (
         agent === null ||
-        !agent.enabled ||
-        !agent.capabilityPacks.includes("assistant")
+        !agent.enabled
       ) {
-        throw new Error("routine Agent is unavailable or lacks assistant capability");
+        throw new Error("routine Agent is unavailable");
       }
       const latest = this.db
         .query(
@@ -4602,7 +4593,7 @@ export class Registry {
           const routine = this.getRoutine(job.routineId);
           const agent = this.getAgent(job.agentId);
           const reason = routine === null || routine.deletedAt !== null ? "routine deleted" : !routine.enabled ? "routine paused" :
-            agent === null || !agent.enabled || !agent.capabilityPacks.includes("assistant") ? "routine Agent is unavailable or lacks assistant capability" : null;
+            agent === null || !agent.enabled ? "routine Agent is unavailable" : null;
           if (reason !== null) {
             this.#cancelQueuedRoutineJobs(job.routineId, reason, now);
             continue;

@@ -70,7 +70,6 @@ function fixture(output = "## VoxLoom 2.0\n\n欢迎升级。") {
     displayName: "发布助手",
     instructions: "表达清晰，突出升级价值。",
     modelId: "fixture:model",
-    capabilityPacks: ["assistant"],
   });
   const foreignAgent = registry.createAgent({
     displayName: "其他助手",

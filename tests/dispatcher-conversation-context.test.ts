@@ -22,7 +22,7 @@ function recentConversation(instructions: readonly string[]) {
 test("foreground continuation includes answered plugin JSON from another sender in the same installation", async () => {
   const fixture = makeDispatchFixture();
   const installation = fixture.bind("group-a", "Claudia", "Help and build", {
-    capabilityPacks: ["assistant", "coding"], codingWorkspace: true,
+    codingWorkspace: true,
   });
   fixture.bind("group-b", "Other assistant", "Answer directly");
   const pluginJson = JSON.stringify({
@@ -84,13 +84,12 @@ test("foreground history escapes untrusted authors and messages and bounds recen
 });
 
 test.each([
-  { capabilityPacks: ["assistant", "coding"] as const, codingWorkspace: true, autonomous: true },
-  { capabilityPacks: ["assistant", "coding"] as const, codingWorkspace: false, autonomous: false },
-  { capabilityPacks: ["assistant"] as const, codingWorkspace: true, autonomous: false },
+  { codingWorkspace: true, autonomous: true },
+  { codingWorkspace: false, autonomous: false },
 ])("foreground coding autonomy applies only to an authorized repository run: %j", async (scenario) => {
   const fixture = makeDispatchFixture();
   fixture.bind("group-a", "Claudia", "Help and build", {
-    capabilityPacks: [...scenario.capabilityPacks], codingWorkspace: scenario.codingWorkspace,
+    codingWorkspace: scenario.codingWorkspace,
   });
   fixture.acceptMention("group-a", "continue", "请继续刚才的工作");
   await new Dispatcher(fixture.dependencies).tick(1_000);
@@ -103,7 +102,7 @@ test.each([
 test("a pending foreground clarification bypasses intake only for its original sender", async () => {
   const fixture = makeDispatchFixture();
   const installation = fixture.bind("group-a", "Claudia", "Help and build", {
-    capabilityPacks: ["assistant", "coding"], codingWorkspace: true,
+    codingWorkspace: true,
   });
   const originalScope = conversationSessionScopeId(installation.installationId, "alice");
   const checkedScopes: string[] = [];
@@ -149,7 +148,7 @@ test("a pending foreground clarification bypasses intake only for its original s
 test("a clarification delivery retry bypasses intake after its answer was already accepted", async () => {
   const fixture = makeDispatchFixture({ runtimeFailures: 1 });
   const installation = fixture.bind("group-a", "Claudia", "Help and build", {
-    capabilityPacks: ["assistant", "coding"], codingWorkspace: true,
+    codingWorkspace: true,
   });
   const originalScope = conversationSessionScopeId(installation.installationId, "alice");
   const inboxId = fixture.acceptMention("group-a", "clarification-retry", "第二种，继续修改", "alice");
@@ -208,7 +207,7 @@ test("a text clarification reply does not resubmit images already held by its or
 test("a fresh image clarification reply is retained and reports the text-only limitation", async () => {
   const fixture = makeDispatchFixture({ runtimeFailures: 1 });
   fixture.bind("group-a", "Claudia", "Read images", {
-    capabilityPacks: ["assistant", "coding"], codingWorkspace: true,
+    codingWorkspace: true,
   });
   fixture.channel.fetchInboundMedia = async () => ({
     mime: "image/png", bytes: new Uint8Array([0x89, 0x50, 0x4e, 0x47, 1]),

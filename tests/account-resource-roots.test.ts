@@ -60,7 +60,7 @@ test("admin cannot turn private state into coding, automation or imported knowle
 test("legacy internal coding roots cannot be rebound, resumed or re-enabled from admin", () => {
   const f = fixture();
   const unsafe = f.registry.createCodingWorkspace({ displayName: "Old root", rootPath: f.layout.root });
-  const agent = f.registry.createAgent({ displayName: "Own coding", modelId: "m", capabilityPacks: ["coding"] });
+  const agent = f.registry.createAgent({ displayName: "Own coding", modelId: "m" });
   const channel = f.registry.createConnection({ provider: "workbench", displayName: "Own", clientId: "own", robotCode: "own", secretRef: "own", secretGeneration: 1 });
   f.registry.discover({ provider: "workbench", connectionId: channel.connectionId, conversationId: "own", conversationKind: "direct", displayName: "Own", seenAt: 1 });
   const installation = f.registry.bindGroup(channel.connectionId, "own", agent.agentId, null, { codingWorkspaceId: unsafe.codingWorkspaceId });

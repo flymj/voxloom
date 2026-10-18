@@ -44,7 +44,7 @@ function world() {
   registry.createConnection({ connectionId: "c1", displayName: "DingTalk", clientId: `app-${crypto.randomUUID()}`, robotCode: "robot",
     secretRef: "dingtalk/c1", secretGeneration: 1 });
   registry.discover({ provider: "dingtalk", connectionId: "c1", conversationId: "g1", conversationKind: "group", displayName: "g1", seenAt: 1 });
-  const agent = registry.createAgent({ displayName: "Agent", instructions: "协助。", modelId: "fixture:model", capabilityPacks: ["assistant"] });
+  const agent = registry.createAgent({ displayName: "Agent", instructions: "协助。", modelId: "fixture:model" });
   const installation = registry.bindGroup("c1", "g1", agent.agentId, null);
   return { root, paths, registry, installation, agent };
 }

@@ -19,7 +19,7 @@ async function setup() {
   cleanups.push(() => registry.close());
   const accounts = registry.accounts();
   const session = await accounts.register({ username: "xiaowang", password: "Account-password-123" });
-  const agent = registry.createAgent({ displayName: "Helper", instructions: "x", modelId: "fixture:model", capabilityPacks: ["assistant"] });
+  const agent = registry.createAgent({ displayName: "Helper", instructions: "x", modelId: "fixture:model" });
   registry.createConnection({ connectionId: "c1", displayName: "Chat", clientId: "app", robotCode: "robot", secretRef: "unused", secretGeneration: 1 });
   const install = (conversationId: string, kind: "group" | "direct") => {
     registry.discover({ provider: "dingtalk", connectionId: "c1", conversationId, conversationKind: kind, displayName: conversationId, seenAt: 1 });

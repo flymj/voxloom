@@ -67,7 +67,7 @@ counts, not executable, data, repository, or worktree paths.
 All repository-aware questions and changes become durable coding tasks. A
 knowledge-only question remains foreground; the presence of a bound coding
 workspace does not by itself change that classification. Once the answer needs
-repository inspection, the Agent's `codingExecutionMode` selects presentation:
+repository inspection, the coding pipeline's execution mode (no longer an Agent setting; background unless a pipeline integration selects otherwise) selects presentation:
 
 - `background`: acknowledge the intention and task breakdown, release the
   conversation, then notify on attention or completion;

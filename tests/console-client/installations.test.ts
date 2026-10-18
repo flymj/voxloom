@@ -435,7 +435,7 @@ test("service-contract fixture requires explicit unavailable grant removal and p
   const root = mkdtempSync(join(tmpdir(), "vox-installations-contract-")), paths = resolvePaths(root), registry = Registry.open(paths.registryDb), workspaces = new WorkspaceManager(paths.workspacesDir), admin = new AdminService({ registry, workspaces, credentials: CredentialStore.open(paths.credentialsFile) });
   let h: Awaited<ReturnType<typeof featureHarness>> | undefined;
   try {
-    let agent = admin.createAgent({ displayName: "Fixture", modelId: "fixture:model", capabilityPacks: ["coding"] }); agent = admin.updateAgent(agent.agentId, agent.revision, { displayName: "Fixture 2" });
+    let agent = admin.createAgent({ displayName: "Fixture", modelId: "fixture:model" }); agent = admin.updateAgent(agent.agentId, agent.revision, { displayName: "Fixture 2" });
     const connection = admin.createChannel({ provider: "workbench", displayName: "Fixture", clientId: "", clientSecret: "" });
     registry.discover({ provider: "workbench", connectionId: connection.connectionId, conversationId: "fixture-group", conversationKind: "group", displayName: "Fixture group", seenAt: 123 });
     const workspace = registry.createCodingWorkspace({ displayName: "Fixture repo", rootPath: root });

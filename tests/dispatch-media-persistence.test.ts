@@ -28,7 +28,7 @@ test("a normalized picture with unavailable bytes returns a retry hint instead o
 test("a queued coding task reloads the original image after the workspace reopens", async () => {
   const fixture = makeDispatchFixture();
   const installation = fixture.bind("group-a", "Coder", "Use screenshots", {
-    capabilityPacks: ["assistant", "coding"], codingWorkspace: true,
+    codingWorkspace: true,
   });
   fixture.runtime.intentPreview.selectedCapability = "coding";
   let downloads = 0;
@@ -64,7 +64,7 @@ test("a queued coding task reloads the original image after the workspace reopen
 test("a queued text task ignores an older image snapshot when its model lacks image input", async () => {
   const fixture = makeDispatchFixture();
   const installation = fixture.bind("group-a", "Coder", "Handle text", {
-    capabilityPacks: ["assistant", "coding"], codingWorkspace: true,
+    codingWorkspace: true,
   });
   fixture.channel.fetchInboundMedia = async () => ({ mime: "image/png", bytes: PNG });
   fixture.acceptImage("group-a", "earlier-image", ["code"]);

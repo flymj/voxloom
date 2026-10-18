@@ -23,10 +23,8 @@ import {
   type VoxLoomProvisions,
 } from "./config/provisions.ts";
 import type {
-  AgentCapability,
   AgentCreateInput,
   AgentLimits,
-  CodingExecutionMode,
   ThinkingEffort,
   Provider,
 } from "./domain.ts";
@@ -124,9 +122,9 @@ const HELP = `Usage:
   voxloom [--data-dir PATH] plugin enable ID --version VERSION --expected-revision N [--json]
   voxloom [--data-dir PATH] plugin disable|remove ID --expected-revision N [--json]
   voxloom [--data-dir PATH] init [--json]
-  voxloom [--data-dir PATH] agent add --name NAME --model MODEL [--instructions TEXT] [--capabilities assistant,coding] [--coding-execution-mode background|foreground] [--thinking-effort auto|none|minimal|low|medium|high|xhigh|max|ultra|default] [--knowloom-kb KB[,KB...]] [--mcp-server ID[,ID...]|none] [--dream-time HH:mm|none] [--memory-model MODEL|none] [--disclose-knowledge-sources true|false] [--disclose-code-paths true|false] [limits] [--json]
+  voxloom [--data-dir PATH] agent add --name NAME --model MODEL [--instructions TEXT] [--thinking-effort auto|none|minimal|low|medium|high|xhigh|max|ultra|default] [--knowloom-kb KB[,KB...]] [--mcp-server ID[,ID...]|none] [--dream-time HH:mm|none] [--memory-model MODEL|none] [--disclose-knowledge-sources true|false] [--disclose-code-paths true|false] [limits] [--json]
   voxloom [--data-dir PATH] agent list|show|update|enable|disable [options] [--skills NAME[,NAME...]] [--json]
-  voxloom [--data-dir PATH] agent update --agent ID --expected-revision N [config options] [--ack KEY ...] [--dry-run] [--json]  # changes that widen capabilities (new KB/pack/skill/MCP server, wider PZone, a2a publish, model, higher effort/limits, ...) need each key acknowledged with --ack; without it a preview is printed with the exact --ack flags, nothing is written, exit 3; --dry-run only previews (exit 0)
+  voxloom [--data-dir PATH] agent update --agent ID --expected-revision N [config options] [--ack KEY ...] [--dry-run] [--json]  # changes that widen capabilities (new KB/skill/MCP server, wider PZone, a2a publish, model, higher effort/limits, ...) need each key acknowledged with --ack; without it a preview is printed with the exact --ack flags, nothing is written, exit 3; --dry-run only previews (exit 0)
   voxloom [--data-dir PATH] agent revisions ID [--limit N] [--json]  # revision history, newest first: revision, time, source (CLI/console/assistant/restore), changed keys
   voxloom [--data-dir PATH] agent revision ID REV [--json]  # the stored definition of one revision
   voxloom [--data-dir PATH] agent restore ID REV [--expected-revision N] [--ack KEY ...] [--json]  # restore a revision's configuration as a new revision; same --ack rule (preview + exit 3 when confirmation is missing); kind/qca/a2a connection/enabled are never restored and are listed as skipped
@@ -376,30 +374,11 @@ function agentMcpServers(options: ParsedOptions): string[] | undefined {
   return items;
 }
 
-function agentCapabilities(options: ParsedOptions): AgentCapability[] | undefined {
-  const raw = options.values.get("--capabilities");
-  if (raw === undefined) return undefined;
-  const values = raw.split(",").map((item) => item.trim());
-  if (
-    values.length === 0 ||
-    values.some((item) => item !== "assistant" && item !== "coding")
-  ) {
-    throw new Error("--capabilities must contain assistant and/or coding");
+// R11: the Agent no longer has capability packs or a coding execution mode.
+function rejectRemovedAgentOptions(options: ParsedOptions): void {
+  if (options.values.has("--capabilities") || options.values.has("--coding-execution-mode")) {
+    throw new Error("该参数已移除：Agent 不再区分能力包");
   }
-  return values as AgentCapability[];
-}
-
-function agentCodingExecutionMode(
-  options: ParsedOptions,
-): CodingExecutionMode | undefined {
-  const value = options.values.get("--coding-execution-mode");
-  if (value === undefined) return undefined;
-  if (value !== "background" && value !== "foreground") {
-    throw new Error(
-      "--coding-execution-mode must be background or foreground",
-    );
-  }
-  return value;
 }
 
 function agentThinkingEffort(options: ParsedOptions): ThinkingEffort | null | undefined {
@@ -611,8 +590,7 @@ async function agentCommand(
     if ((options.values.get("--skills") ?? "").trim() !== "") {
       throw new Error("Create the Agent first, then install its skills and select them with agent update --skills");
     }
-    const capabilities = agentCapabilities(options);
-    const codingExecutionMode = agentCodingExecutionMode(options);
+    rejectRemovedAgentOptions(options);
     const thinkingEffort = agentThinkingEffort(options);
     const limits = agentLimits(options);
     const knowloomKbs = agentKnowloomKbs(options);
@@ -627,10 +605,6 @@ async function agentCommand(
     if (instructions !== undefined) input.instructions = instructions;
     const memoryModelId = agentMemoryModel(options);
     if (memoryModelId !== undefined) input.memoryModelId = memoryModelId;
-    if (capabilities !== undefined) input.capabilityPacks = capabilities;
-    if (codingExecutionMode !== undefined) {
-      input.codingExecutionMode = codingExecutionMode;
-    }
     if (thinkingEffort !== undefined) input.thinkingEffort = thinkingEffort;
     if (limits !== undefined) input.limits = limits;
     if (knowloomKbs !== undefined) input.knowloomKbs = knowloomKbs;
@@ -679,8 +653,7 @@ async function agentCommand(
     const displayName = options.values.get("--name");
     const modelId = options.values.get("--model");
     const instructions = options.values.get("--instructions");
-    const capabilities = agentCapabilities(options);
-    const codingExecutionMode = agentCodingExecutionMode(options);
+    rejectRemovedAgentOptions(options);
     const thinkingEffort = agentThinkingEffort(options);
     const limits = agentLimits(options);
     const knowloomKbs = agentKnowloomKbs(options);
@@ -692,10 +665,6 @@ async function agentCommand(
     const memoryModelId = agentMemoryModel(options);
     if (memoryModelId !== undefined) patch.memoryModelId = memoryModelId;
     if (instructions !== undefined) patch.instructions = instructions;
-    if (capabilities !== undefined) patch.capabilityPacks = capabilities;
-    if (codingExecutionMode !== undefined) {
-      patch.codingExecutionMode = codingExecutionMode;
-    }
     if (thinkingEffort !== undefined) patch.thinkingEffort = thinkingEffort;
     if (limits !== undefined) patch.limits = limits;
     if (knowloomKbs !== undefined) patch.knowloomKbs = knowloomKbs;
@@ -2989,8 +2958,16 @@ async function codingCommand(
 }
 
 // Commands whose whole surface belongs to one non-main-line feature.
+function cliCommandFeatures(command: string, args: readonly string[]): Feature[] {
+  // R11: the coding pipeline owns the coding task, repository workspace, node, pool, job and lease groups.
+  if (command === "coding" || command === "coding-workspace") return ["coding-pipeline"];
+  if (command === "job" || command === "lease" || command === "node" || command === "workspace-pool") return ["routines", "coding-pipeline"];
+  const single = cliCommandFeature(command, args);
+  return single === undefined ? [] : [single];
+}
+
 function cliCommandFeature(command: string, args: readonly string[]): Feature | undefined {
-  if (command === "routine" || command === "job" || command === "lease" || command === "node" || command === "workspace-pool" || command === "tick") {
+  if (command === "routine" || command === "tick") {
     return "routines";
   }
   if (command === "announcement") return "announcements";
@@ -3035,8 +3012,8 @@ export async function runCli(
         invocation.json,
       );
     }
-    const gatedFeature = cliCommandFeature(command, args);
-    if (gatedFeature !== undefined && !featureEnabled(gatedFeature)) {
+    const gatedFeature = cliCommandFeatures(command, args).find((feature) => !featureEnabled(feature));
+    if (gatedFeature !== undefined) {
       return { code: 2, stdout: "", stderr: FEATURE_DISABLED_MESSAGE };
     }
     if (command === "platform-models") {

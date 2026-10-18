@@ -69,8 +69,6 @@ patch 可用字段（${ASSISTANT_FIELDS.join("、")}）：
 - limits: 对象，可含 maxConcurrentTasks、maxChildAgentsPerTask、maxTaskRuntimeSeconds、maxChildRuntimeSeconds、maxToolCallsPerTask，值为正整数或 null（不限）；只写要变化的项
 - skills: [{name, digest}]，完整的目标列表，只能取 context.installedSkills 中已安装的 name 与 digest（最多 64 个）
 - knowloomKbs: string[]，完整的目标列表，最多 16 个且不重复，每项取 context.visibleKnowledgeBases 的 ref（形如 kbId、p:<knowledgeId>/<kbId> 或 u:<sourceId>/<kbId>）
-- capabilityPacks: "assistant"|"coding"|"exec" 的数组，1-3 项且不重复
-- codingExecutionMode: "background"|"foreground"
 - discloseKnowledgeSources / discloseCodePaths / a2aPublished: boolean
 - pzoneAccess: "off"|"registered"|"public"
 - workspaceDirectories: [{kind: "home"|"path", path: 绝对路径（home 为空字符串）, access: "read_write"|"read_only", isDefault: boolean}]，完整的目标列表，最多 16 项，必须保留一个 home 项且恰有一个默认目录；新增目录或放宽为读写需用户确认

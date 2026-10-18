@@ -259,11 +259,11 @@ test("fresh account knowledge stays disconnected instead of exposing the machine
 test("full-capability agents and channels are independent and foreign IDs cannot be modified", async () => {
   const f = await fixture();
   const created = await f.call(f.alice, "/agents", "POST", {
-    displayName: "Coding assistant", modelId: "self:model", capabilityPacks: ["assistant", "coding"], dreamTime: "03:00",
+    displayName: "Coding assistant", modelId: "self:model", dreamTime: "03:00",
   });
   expect(created.status).toBe(201);
-  const agent = await created.json() as { agentId: string; capabilityPacks: string[] };
-  expect(agent.capabilityPacks).toContain("coding");
+  const agent = await created.json() as { agentId: string };
+  expect(agent).not.toHaveProperty("capabilityPacks");
   expect(await (await f.call(f.bob, "/agents")).json()).toEqual([]);
   expect((await f.call(f.bob, `/agents/${agent.agentId}`, "PATCH", { expectedRevision: 1, displayName: "stolen" })).status).toBe(404);
   expect(f.registry.listAgents()).toHaveLength(0);

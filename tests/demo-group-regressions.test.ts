@@ -11,7 +11,6 @@ import { makeDispatchFixture } from "./helpers/dispatch-fixture.ts";
 test("C1 concurrent knowledge questions: a failed Runtime turn is recoverable and does not pin the lane", async () => {
   const fixture = makeDispatchFixture();
   fixture.bind("group-a", "小志刚", "Answer from knowledge", {
-    capabilityPacks: ["assistant", "coding"],
     codingWorkspace: true,
   });
   fixture.runtime.intentPreview = {
@@ -73,7 +72,6 @@ test("C2 spoken coding acknowledgement stays a sentence, not an investigation fo
 test("C3 invalid intake JSON falls back to answering instead of a routing dead-end", async () => {
   const fixture = makeDispatchFixture();
   fixture.bind("group-a", "小志刚", "Answer from knowledge", {
-    capabilityPacks: ["assistant", "coding"],
     codingWorkspace: true,
   });
   fixture.runtime.malformedIntake = true;

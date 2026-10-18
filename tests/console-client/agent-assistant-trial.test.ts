@@ -62,10 +62,10 @@ describe("试运行对比: fold and named fields", () => {
 
 describe("试运行对比: availability", () => {
   test.each([
-    ["a2a agent", { kind: "a2a", modelId: "a2a:remote", a2aCardUrl: "https://example.com/card.json" }], ["qca agent", { kind: "qca", modelId: "qca:remote", capabilityPacks: ["coding"], qcaAgentId: "agent_remote", qcaEnvironmentId: "env_remote" }], ["disabled agent", { enabled: false }], ["no assistant pack", { capabilityPacks: ["coding"] }],
+    ["a2a agent", { kind: "a2a", modelId: "a2a:remote", a2aCardUrl: "https://example.com/card.json" }], ["qca agent", { kind: "qca", modelId: "qca:remote", qcaAgentId: "agent_remote", qcaEnvironmentId: "env_remote" }], ["disabled agent", { enabled: false }],
   ])("%s shows the reason and no trial buttons", async (_name, extra) => {
     const h = await open(server({ current: () => agent(extra as any) }).handler);
-    expect(text(h)).toContain("仅本地、已启用并包含 assistant 能力的 Agent 支持试运行");
+    expect(text(h)).toContain("仅本地、已启用的 Agent 支持试运行");
     expect(panel(h).querySelectorAll("button").filter((b: any) => b.className !== "vl-fold-head" && !b.hidden && !b.ancestors().some((p: any) => p.hidden))).toHaveLength(0);
     h.dispose();
   });

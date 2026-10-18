@@ -21,7 +21,7 @@ function fixture() {
   const now = () => time;
   const operatorId = "console:owner";
   const admin = new OpsAdmin({ registry, credentials, operatorId, now });
-  const agent = registry.createAgent({ displayName: "Remote", modelId: "fixture:model", capabilityPacks: ["exec"] });
+  const agent = registry.createAgent({ displayName: "Remote", modelId: "fixture:model" });
   const board = admin.boards.createBoard({ displayName: "Isolated ops" });
   const slot = admin.boards.bindAgent({ boardId: board.boardId, agentId: agent.agentId, expectedRevision: null });
   const targets = registry.executionTargets();
@@ -75,13 +75,12 @@ test("fresh authority reads see narrowing and revocation without replacing the b
   expect(await f.check()).toMatchObject({ status: "denied", reasonCode: "grant_revoked" });
 });
 
-for (const mutation of ["unassign", "target_version", "disable_agent", "remove_exec", "unbind", "cancel", "expire"] as const) {
+for (const mutation of ["unassign", "target_version", "disable_agent", "unbind", "cancel", "expire"] as const) {
   test(`current ${mutation} blocks the next call without cached authority`, async () => {
     const f = fixture(); f.bindRun(); expect((await f.check()).status).toBe("allow");
     if (mutation === "unassign") { const b = f.targets.bindingFor(f.agent.agentId, "host-a")!; f.targets.unbind(b.bindingId, b.revision); }
     if (mutation === "target_version") f.targets.updateTarget("host-a", 1, { displayName: "Changed" });
     if (mutation === "disable_agent") f.registry.setAgentEnabled(f.agent.agentId, false, f.agent.revision);
-    if (mutation === "remove_exec") f.registry.updateAgent(f.agent.agentId, f.agent.revision, { capabilityPacks: ["assistant"] });
     if (mutation === "unbind") f.admin.boards.unbindAgent({ boardId: f.board.boardId, agentId: f.agent.agentId, expectedRevision: f.slot.revision });
     if (mutation === "cancel") f.admin.cancel({ boardId: f.board.boardId, taskId: f.task().taskId, expectedRevision: f.task().revision });
     if (mutation === "expire") f.setNow(f.now() + 60_000);

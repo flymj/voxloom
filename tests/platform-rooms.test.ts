@@ -25,7 +25,7 @@ async function fixture() {
   accounts.setUserEnabled(off, false);
   mkdirSync(join(root, "users", alpha), { recursive: true });
   const registry = Registry.open(join(root, "users", alpha, "registry.sqlite")); cleanups.push(() => registry.close());
-  const agent = registry.createAgent({ displayName: "Helper", modelId: "m", capabilityPacks: ["assistant"] });
+  const agent = registry.createAgent({ displayName: "Helper", modelId: "m" });
   const connection = (name: string) => { const c = registry.createConnection({ displayName: name, clientId: "cid-" + name, robotCode: "rc-" + name, secretRef: "sr-" + name, secretGeneration: 1 }); registry.updateConnectionHealth(c.connectionId, "ready", ""); return c; };
   const shared = connection("shared"), retired = connection("old"), own = connection("own");
   writeProvisionsStateRoot(join(root, "users", alpha), { digest: "d", appliedAt: new Date(NOW).toISOString(), errors: [], providers: {}, channels: {

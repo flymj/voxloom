@@ -392,7 +392,7 @@ test("offline bundled personal-KB workflow crosses real root account gateway, de
     }
 
     // Actual Agent creation/association is local registry CAS, never RuntimeAgent.
-    const agent = await alice.b.request("/agents", { method: "POST", body: { displayName: "Offline reader", modelId: "offline:model", capabilityPacks: ["assistant"], knowloomKbs: [independent.kb] } }) as any;
+    const agent = await alice.b.request("/agents", { method: "POST", body: { displayName: "Offline reader", modelId: "offline:model", knowloomKbs: [independent.kb] } }) as any;
     expect(agent.revision).toBe(1);
     await alice.b.click("读取可关联 Agent");
     alice.b.h.input("managed-agent", agent.agentId, "change");

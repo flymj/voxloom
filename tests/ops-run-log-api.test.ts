@@ -49,7 +49,7 @@ async function harness() {
   const registry = Registry.open(paths.registryDb);
   registries.push(registry);
   const credentials = CredentialStore.open(paths.credentialsFile);
-  const agent = registry.createAgent({ displayName: "Ops", modelId: "fixture:model", capabilityPacks: ["assistant", "exec"] });
+  const agent = registry.createAgent({ displayName: "Ops", modelId: "fixture:model" });
   const store = new RunLogStore({ accountDataRoot: archiveRoot, knownSecrets: [SECRET] });
   const taskStore = registry.opsTasks(now);
   const targets = registry.executionTargets();
@@ -407,7 +407,7 @@ test("the log routes are mounted in the real console server behind the bearer an
   const paths = resolvePaths(dataRoot, {});
   const registry = Registry.open(paths.registryDb);
   registries.push(registry);
-  const agent = registry.createAgent({ displayName: "Ops", modelId: "fixture:model", capabilityPacks: ["assistant", "exec"] });
+  const agent = registry.createAgent({ displayName: "Ops", modelId: "fixture:model" });
   const host = await startAdminConsole({
     paths, port: 0, accountWorker: true, token: "synthetic-console-token",
     runtimeConfig: async () => { throw new Error("Runtime must not be called"); },

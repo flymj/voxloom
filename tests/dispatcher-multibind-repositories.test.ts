@@ -15,7 +15,6 @@ import { makeDispatchFixture } from "./helpers/dispatch-fixture.ts";
 test("multi-repository bindings anchor the foreground run on the default repository with an aggregate scope", async () => {
   const fixture = makeDispatchFixture();
   const installed = fixture.bind("group-a", "Builder", "Build", {
-    capabilityPacks: ["assistant", "coding"],
     repositoryBindings: [
       { isDefault: true },
       { accessMode: "read_only" },
@@ -46,7 +45,6 @@ test("multi-repository bindings anchor the foreground run on the default reposit
 test("multi-repository bindings keep read-only members fenced and still answer when execution is disabled", async () => {
   const fixture = makeDispatchFixture();
   fixture.bind("group-b", "Builder", "Build", {
-    capabilityPacks: ["assistant", "coding"],
     repositoryBindings: [
       { isDefault: true },
       { accessMode: "read_only" },
@@ -65,7 +63,6 @@ test("multi-repository bindings keep read-only members fenced and still answer w
 test("single-binding controlled_write runs keep the legacy single-root shape", async () => {
   const fixture = makeDispatchFixture();
   const installed = fixture.bind("group-c", "Builder", "Build", {
-    capabilityPacks: ["assistant", "coding"],
     codingWorkspace: true,
   });
   fixture.acceptMention("group-c", "event-c", "检查当前实现");
@@ -82,7 +79,6 @@ test("single-binding controlled_write runs keep the legacy single-root shape", a
 test("single-binding read_only runs keep the fenced single-member scope", async () => {
   const fixture = makeDispatchFixture();
   fixture.bind("group-d", "Builder", "Build", {
-    capabilityPacks: ["assistant", "coding"],
     repositoryBindings: [{ isDefault: true, accessMode: "read_only" }],
   });
   fixture.acceptMention("group-d", "event-d", "读一下这个仓库的文件");

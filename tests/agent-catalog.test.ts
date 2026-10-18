@@ -66,7 +66,7 @@ test("a disabled owner and the platform pseudo-owner are excluded", async () => 
 test("a2a Agents appear with their card URL while qca Agents stay excluded", async () => {
   const f = await fixture();
   f.aliceRegistry.createAgent({ displayName: "Remote", modelId: "a2a:remote", kind: "a2a", a2aCardUrl: "https://agent.example.com/card.json", a2aAuth: "bearer" });
-  f.aliceRegistry.createAgent({ displayName: "Q", modelId: "qca:remote", kind: "qca", capabilityPacks: ["coding"], qcaAgentId: "agent_abc", qcaEnvironmentId: "env_abc" });
+  f.aliceRegistry.createAgent({ displayName: "Q", modelId: "qca:remote", kind: "qca", qcaAgentId: "agent_abc", qcaEnvironmentId: "env_abc" });
   const rows = f.catalog.rowsOf(f.alice);
   expect(rows.find(row => row.name === "Remote")).toMatchObject({ kind: "a2a", a2aCardUrl: "https://agent.example.com/card.json", a2aAuth: "bearer" });
   expect(rows.some(row => row.name === "Q")).toBe(false);

@@ -58,7 +58,7 @@ function fixture(world: { status: () => string; sinkAvailable: () => boolean; dr
     ledger, tasks, streaming, owner: "t",
     resolveSender: () => ({ userId: U1 }),
     admission: () => ({ allowed: true }),
-    loadAgent: () => ({ enabled: true, kind: "local", capabilityPacks: ["assistant"], revision: 1 }) as never,
+    loadAgent: () => ({ enabled: true, kind: "local", workspaceDirectories: [], revision: 1 }) as never,
     policyFor: () => ({ revision: 1, catalogRevision: 1, actionIds: [] }) as never,
   };
   const coordinator = new ChannelTaskCoordinator(ports);

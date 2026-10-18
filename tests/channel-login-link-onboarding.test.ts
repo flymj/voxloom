@@ -26,7 +26,7 @@ function fixture(opts: { origin?: boolean; waitingProvider?: string | null; stat
   const ports = {
     ledger, owner: "coordinator-a", now: () => clock.t,
     resolveSender: () => ({ userId: USER }), admission: () => ({ allowed: true as const }),
-    loadAgent: () => ({ enabled: true, kind: "local", capabilityPacks: ["assistant"], revision: 1, displayName: "Helper" }) as never,
+    loadAgent: () => ({ enabled: true, kind: "local", workspaceDirectories: [], revision: 1, displayName: "Helper" }) as never,
     policyFor: () => ({ revision: 1, catalogRevision: 1, actionIds: [] }),
     ...(opts.origin === false ? {} : { consoleOrigin: ORIGIN }),
     issueLoginLink: (userId: string, purpose: string, identity: unknown) => {

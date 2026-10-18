@@ -57,7 +57,7 @@ async function fixture() {
   const paths = resolvePaths(root(), {});
   const registry = Registry.open(paths.registryDb);
   cleanup.push(() => registry.close());
-  const agent = registry.createAgent({ displayName: "Ops", modelId: "fixture:model", capabilityPacks: ["assistant", "exec"] });
+  const agent = registry.createAgent({ displayName: "Ops", modelId: "fixture:model" });
   const runtimeCalls: string[] = [];
   const host = await startAdminConsole({ paths, port: 0, accountWorker: true, token: "synthetic-console-token",
     runtimeConfig: async method => { runtimeCalls.push(method); throw new Error("Runtime must not be called"); } });

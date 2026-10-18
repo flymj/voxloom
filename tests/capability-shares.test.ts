@@ -25,7 +25,7 @@ function setup() {
   roots.push(root);
   const registry = Registry.open(resolvePaths(root).registryDb);
   registries.push(registry);
-  const agent = registry.createAgent({ displayName: "Helper", instructions: "x", modelId: "fixture:model", capabilityPacks: ["assistant"] });
+  const agent = registry.createAgent({ displayName: "Helper", instructions: "x", modelId: "fixture:model" });
   registry.createConnection({ connectionId: "c1", displayName: "Chat", clientId: "app", robotCode: "robot", secretRef: "unused", secretGeneration: 1 });
   const install = (conversationId: string, name: string) => {
     registry.discover({ provider: "dingtalk", connectionId: "c1", conversationId, conversationKind: "group", displayName: name, seenAt: 1 });
@@ -130,7 +130,7 @@ test("MCP-mode rows say which server and which stored credential (last4 / update
   roots.push(root);
   const registry = Registry.open(resolvePaths(root).registryDb);
   registries.push(registry);
-  const agent = registry.createAgent({ displayName: "Helper", instructions: "x", modelId: "fixture:model", capabilityPacks: ["assistant"] });
+  const agent = registry.createAgent({ displayName: "Helper", instructions: "x", modelId: "fixture:model" });
   registry.createConnection({ connectionId: "c1", displayName: "Chat", clientId: "app", robotCode: "robot", secretRef: "unused", secretGeneration: 1 });
   const share = (conversationId: string, name: string, serverId: string) => {
     registry.discover({ provider: "dingtalk", connectionId: "c1", conversationId, conversationKind: "group", displayName: name, seenAt: 1 });

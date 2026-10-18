@@ -121,6 +121,8 @@ export interface PersonalAgentRun {
   input: GenericRunInput;
   maxWallSeconds: number | null;
   privateRoute?: PrivateModelRoute | null;
+  /** R11: what the Runtime capability request was derived from (traced on run.prepared). */
+  workspace: { dirs: number; write: boolean };
 }
 
 /**
@@ -180,8 +182,7 @@ export function buildPersonalAgentRun(options: {
   team?: PersonalTeamContext;
 }): PersonalAgentRun {
   const definition = (options.load ?? loadTenantAgentDefinition)(options.paths, options.agent);
-  if (definition === null || !definition.enabled || definition.kind !== "local"
-    || !definition.capabilityPacks.some(pack => pack === "assistant" || pack === "exec") || definition.revision !== options.agent.revision) {
+  if (definition === null || !definition.enabled || definition.kind !== "local" || definition.revision !== options.agent.revision) {
     throw new Error("personal_agent_unavailable");
   }
   const workspaceId = `personal-${options.requestId}`;
@@ -206,9 +207,13 @@ export function buildPersonalAgentRun(options: {
       operations: selfOperationStatuses({ owned, sourceProvider, ...(options.self.implementedOperations === undefined ? {} : { implemented: options.self.implementedOperations }) }),
     };
   }
+  // R11: the Runtime capability comes from the workspace alone: write needs a read_write directory (and a verified executor).
+  const hasWritableDirectory = definition.workspaceDirectories.some(directory => directory.access === "read_write");
+  const requestedCapabilities: ["read"] | ["read", "write"] = options.executorVerified === true && hasWritableDirectory ? ["read", "write"] : ["read"];
   return {
     maxWallSeconds,
     privateRoute,
+    workspace: { dirs: definition.workspaceDirectories.length, write: requestedCapabilities.length === 2 },
     ...(self === undefined ? {} : { self }),
     input: {
       correlationId: options.correlationId,
@@ -219,8 +224,7 @@ export function buildPersonalAgentRun(options: {
       agentId: definition.agentId,
       telemetry: { source: "analysis" },
       skills: definition.skills,
-      // The definition carries capability packs, not Runtime capabilities; the scheduler uses read-only too.
-      requestedCapabilities: options.executorVerified === true ? ["read", "write"] : ["read"],
+      requestedCapabilities,
       instructions: [definition.instructions, PERSONAL_TASK_HOST_NOTE, ...(options.source ? [taskDeliveryHint(options.source, options.resultDelivery)] : []),
         ...(self === undefined ? [] : [selfContextSection(self)]),
         ...(options.team === undefined ? [] : [renderTeamInstruction(options.team)])],

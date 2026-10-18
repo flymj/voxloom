@@ -37,7 +37,6 @@ function qcaAgent(
     displayName,
     instructions,
     modelId: "fixture:model",
-    capabilityPacks: ["assistant", "coding"],
     kind: "qca",
     qcaAgentId: "agent_00o8tennlspa8gg24bn9",
     qcaEnvironmentId: "env_00o8t90v62cxtaibrvv3",
@@ -61,7 +60,6 @@ describe("buildRemoteDelegateRoster", () => {
       displayName: "本地",
       instructions: "本地 Agent。",
       modelId: "fixture:model",
-      capabilityPacks: ["assistant"],
     });
     const disabled = qcaAgent(registry, "停用", "已停用的远端执行者。");
     registry.setAgentEnabled(disabled.agentId, false, disabled.revision);
@@ -101,7 +99,6 @@ describe("buildRemoteDelegateRoster", () => {
       displayName: "本地",
       instructions: "本地 Agent。",
       modelId: "fixture:model",
-      capabilityPacks: ["assistant"],
     });
     expect(buildRemoteDelegateRoster(registry, DEFAULT_PUBLIC_PATH_POLICY)).toEqual([]);
   });

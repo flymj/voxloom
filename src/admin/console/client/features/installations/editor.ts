@@ -2,6 +2,7 @@ import type { Provider } from "../connections/model.ts";
 import type { FeatureContext, FeaturePage } from "../types.ts";
 import { createWorkflowScope, type WorkflowResource } from "../../core/workflow.ts";
 import { button, el, note, status } from "../../ui/dom.ts";
+import { featureOn } from "../../core/features.ts";
 import { createFeatureForm, type FeatureFormDefinition, type FormField, type FormValues } from "../../ui/feature-form.ts";
 import { bindingBody, parseInstallationMutation, pinVersions, repositories, type Agent, type Conversation, type Installation, type Workspace } from "./model.ts";
 
@@ -169,7 +170,7 @@ export function createContextualInstallationEditor(ctx: FeatureContext, options:
     let failure = "目标无法编辑或读取失败；请重新读取当前用户的 Agent、钉钉连接与已发现会话，不会自动替换目标。";
     try {
       guard(e);
-      const data = await Promise.all([local.request("/agents"), local.request("/channels"), local.request("/conversations/discovered"), local.request("/installations"), local.request("/coding-workspaces")]);
+      const data = await Promise.all([local.request("/agents"), local.request("/channels"), local.request("/conversations/discovered"), local.request("/installations"), featureOn("coding-pipeline") ? local.request("/coding-workspaces") : Promise.resolve([])]);
       guard(e); if (r !== readEpoch) return;
       // These are owned-list shape/identity checks, not a second binding or
       // mutation contract. Binding validation and receipts remain in model.ts.

@@ -1064,7 +1064,6 @@ export class WorkbenchAdapter implements ChannelAdapter, WorkbenchCollaboration 
     agents: Array<{
       agentId: string;
       displayName: string;
-      capabilityPacks: readonly string[];
       conversationId: string;
       installationId: string | null;
       taskMode: "conversation" | "private_task";
@@ -1090,7 +1089,6 @@ export class WorkbenchAdapter implements ChannelAdapter, WorkbenchCollaboration 
         return {
           agentId: agent.agentId,
           displayName: agent.displayName,
-          capabilityPacks: agent.capabilityPacks,
           conversationId: summary.conversationId,
           installationId: summary.installationId,
           taskMode: summary.taskMode,

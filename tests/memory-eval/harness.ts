@@ -225,7 +225,7 @@ export async function replay(scenario: ReplayFixture, options: ReplayOptions = {
             let agentId = agents.get(step.agent);
             if (agentId === undefined) {
               agentId = registry.createAgent({ displayName: step.agent, instructions: "协助群成员。",
-                modelId: "fixture:model", capabilityPacks: ["assistant"] }).agentId;
+                modelId: "fixture:model" }).agentId;
               agents.set(step.agent, agentId);
             }
             const installation = registry.getInstallation(installations.get(step.group)!)!;

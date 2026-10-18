@@ -19,13 +19,13 @@ export interface TrialRun { revision: number; cells: TrialCell[]; expectation: s
 
 export const TRIAL_MAX_QUESTIONS = 3, TRIAL_QUESTION_MAX = 4000, POLL_FAILURES_MAX = 3;
 const tasksPath = "/api/auth/v1/personal-tasks";
-export const UNAVAILABLE_TEXT = "仅本地、已启用并包含 assistant 能力的 Agent 支持试运行。";
+export const UNAVAILABLE_TEXT = "仅本地、已启用的 Agent 支持试运行。";
 export const OPERATOR_TEXT = "平台操作者会话不能创建个人任务，请以参与者帐号登录后再试运行。";
 
 /** null means the Agent can be trial-run; otherwise the reason to show. */
 export function trialUnavailable(agent: AgentRecord | undefined, operator: boolean): string | null {
   if (operator) return OPERATOR_TEXT;
-  if (!agent || agent.kind !== "local" || !agent.enabled || !agent.capabilityPacks.includes("assistant")) return UNAVAILABLE_TEXT;
+  if (!agent || agent.kind !== "local" || !agent.enabled) return UNAVAILABLE_TEXT;
   return null;
 }
 const stateLabels: Record<CellOutcome, string> = { creating: "正在创建任务", running: "运行中", completed: "已完成", failed: "执行失败", cancelled: "已取消", attention: "需要处理", unknown: "状态未知", timeout: "仍在运行", error: "未能运行" };

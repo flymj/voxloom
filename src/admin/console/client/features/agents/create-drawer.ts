@@ -7,7 +7,7 @@ const portraits = [["engineering", "研发协作"], ["project", "项目协作"],
 type Portrait = typeof portraits[number][0];
 
 /**
- * 创建 Agent drawer (spec §6.2): name, avatar, model, 能力范围, 指令. `create` performs the POST and resolves once the new
+ * 创建 Agent drawer (spec §6.2): name, avatar, model, 指令. `create` performs the POST and resolves once the new
  * Agent exists; the host then navigates to its editor. Errors stay in the drawer and keep the input.
  */
 export function openCreateAgentDrawer(options: {
@@ -43,19 +43,13 @@ export function openCreateAgentDrawer(options: {
   model.addEventListener("change", () => { draft.modelId = model.value; });
   manual.addEventListener("input", () => { draft.modelId = manual.value.trim(); });
   paintModels();
-  const capabilities = el("div", "agent-capability-checks");
-  for (const [pack, label] of [["assistant", "问答与协作"], ["coding", "编程任务"], ["exec", "执行任务"]] as const) {
-    capabilities.append(check("create-capability-" + pack, label, draft.capabilityPacks.includes(pack), checked => {
-      draft.capabilityPacks = checked ? [...draft.capabilityPacks.filter(value => value !== pack), pack] : draft.capabilityPacks.filter(value => value !== pack);
-    }));
-  }
   const instructions = el("textarea", "instructions-input"); instructions.id = "create-instructions"; instructions.name = "create-instructions"; instructions.rows = 8; instructions.maxLength = 64000;
   instructions.placeholder = "留空使用默认指令";
   instructions.addEventListener("input", () => { draft.instructions = instructions.value; });
   const errors = el("div", "va-create-errors");
   const avatarRow = field("头像", portrait); avatarRow.append(preview);
   form.append(field("名称", name), avatarRow, field("使用的模型", model), manualRow, modelNote,
-    el("h3", "", "能力范围"), capabilities, note("能力不等于授权；具体仓库、网络和投递权限仍由会话与宿主控制。"),
+    note("Agent 在自己的工作目录里读写；网络和投递权限仍由会话与宿主控制。"),
     field("指令", instructions, "创建后可继续在编辑页完善 Skill、MCP、知识库和工作目录。"), errors);
   panel.body.append(form);
   let closed = false, busy = false;

@@ -9,6 +9,7 @@ import { Dispatcher } from "../src/dispatch/dispatcher.ts";
 import { resolvePaths } from "../src/config/paths.ts";
 import { RuntimeHost } from "../src/runtime/runtime-host.ts";
 import { makeDispatchFixture } from "./helpers/dispatch-fixture.ts";
+import { withoutCodingPipeline } from "./helpers/no-coding.ts";
 
 function callback(senderId: string, senderNick: string | undefined, msgId: string, text: string) {
   return normalizeDingTalkCallback("c1", JSON.stringify({
@@ -29,7 +30,6 @@ function identityFrom(instructions: readonly string[]) {
 test("Runtime receives the channel sender identity separately from a mentioned bot and the configured assistant", async () => {
   const fixture = makeDispatchFixture();
   const installation = fixture.bind("group-a", "小平头", "回答问题的时候，可以加一些称呼，用问问题的名字+师兄，同学，之类的。拉近关系。", {
-    capabilityPacks: ["assistant", "coding"],
   });
   const message = "@天才小强\n我比较好奇，刚才你是读了图吗？";
   fixture.registry.acceptEvent(callback("181906", "flymj", "identity-mention", message));
@@ -136,11 +136,11 @@ test("a reused Runtime session delivers the current nickname to each actual mode
   };
   const host = await RuntimeHost.start({ paths, sessionStore: fixture.registry, modelGateway: gateway });
   try {
-    const dispatcher = new Dispatcher({ ...fixture.dependencies, runtime: host });
+    const dispatcher = withoutCodingPipeline(() => new Dispatcher({ ...fixture.dependencies, runtime: host }));
     fixture.registry.acceptEvent(callback("181906", "flymj", "identity-live-1", "你好"));
-    await dispatcher.tick();
+    await withoutCodingPipeline(() => dispatcher.tick());
     fixture.registry.acceptEvent(callback("181906", "落提", "identity-live-2", "你好"));
-    await dispatcher.tick();
+    await withoutCodingPipeline(() => dispatcher.tick());
 
     expect(fixture.registry.count("runtime_sessions")).toBe(1);
     expect(requests).toHaveLength(2);

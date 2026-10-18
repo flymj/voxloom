@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:f
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+import { withFeatures } from "../src/config/features.ts";
 import { resolvePaths } from "../src/config/paths.ts";
 import { writeSettings } from "../src/config/settings.ts";
 import { Dispatcher } from "../src/dispatch/dispatcher.ts";
@@ -17,7 +18,7 @@ afterEach(() => {
   for (const path of scratch.splice(0)) rmSync(path, { recursive: true, force: true });
 });
 
-function setup(options: { allowWrite: boolean; packs?: Array<"assistant" | "coding">; directories?: AgentWorkspaceDirectory[]; bound?: boolean }) {
+function setup(options: { allowWrite: boolean; directories?: AgentWorkspaceDirectory[]; bound?: boolean }) {
   delete process.env.VOXLOOM_ACCOUNT_SANDBOX_ACTIVE;
   const fixture = makeDispatchFixture();
   const dataDir = mkdtempSync(join(tmpdir(), "voxloom-agent-ws-"));
@@ -26,7 +27,6 @@ function setup(options: { allowWrite: boolean; packs?: Array<"assistant" | "codi
   mkdirSync(paths.root, { recursive: true });
   writeSettings(paths, { workspaceWriteWithoutSandbox: options.allowWrite });
   const installed = fixture.bind("group-a", "Builder", "Build", {
-    capabilityPacks: options.packs ?? ["assistant", "coding"],
     ...(options.bound === true ? { codingWorkspace: true } : {}),
   });
   if (options.directories !== undefined) {
@@ -115,12 +115,19 @@ test("a bound coding workspace keeps its existing behaviour", async () => {
   expect(existsSync(home(context))).toBe(false);
 });
 
-test("an assistant-only Agent stays read-only with no repositories", async () => {
-  const context = setup({ allowWrite: true, packs: ["assistant"] });
+test("an Agent whose directories are all read-only gets ['read'] and traces workspace {dirs, write:false}", async () => {
+  const context = setup({ allowWrite: true, directories: [{ kind: "home", path: "", access: "read_only", isDefault: true }] });
   const call = await run(context);
   expect(call.requestedCapabilities).toEqual(["read"]);
-  expect(call.repositoryRoot).toBeUndefined();
-  expect(call.repositories).toBeUndefined();
+  expect(call.repositories?.every((repository) => repository.accessMode === "read_only")).toBe(true);
+});
+
+test("a read_write directory is what yields ['read','write'], with the coding-pipeline feature off too (no intake call)", async () => {
+  const context = setup({ allowWrite: true });
+  const call = await withFeatures(["ops"], () => run(context));
+  expect(call.requestedCapabilities).toEqual(["read", "write"]);
+  expect(call.repositoryRoot).toBe(realpathSync(home(context)));
+  expect(context.fixture.runtime.intakeCalls).toHaveLength(0);
 });
 
 test("a coding-task intake decision without bound repositories still runs inline against the agent home", async () => {
@@ -134,4 +141,12 @@ test("a coding-task intake decision without bound repositories still runs inline
   expect(call.repositoryRoot).toBe(realpathSync(home(context)));
   const intake = context.fixture.runtime.intakeCalls.at(-1)!;
   expect(intake.codingWorkspace).toEqual({ available: true, displayName: "Agent 默认工作目录" });
+});
+
+test("isolation.localExecution=disabled forces ['read'] even with a read_write directory", async () => {
+  const context = setup({ allowWrite: true });
+  context.fixture.acceptMention("group-a", "event-a", "do the thing");
+  await new Dispatcher({ ...context.fixture.dependencies, paths: context.paths, localExecutionDisabled: true }).tick(1_000);
+  expect(context.fixture.runtime.calls).toHaveLength(1);
+  expect(context.fixture.runtime.calls[0]!.requestedCapabilities).toEqual(["read"]);
 });

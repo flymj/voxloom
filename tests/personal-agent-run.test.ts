@@ -74,15 +74,6 @@ test("builds a read-only, grant-free general run from the owner's pinned definit
   expect(input.workspaceRoot!.startsWith(f.paths.resourceWorkspacesDir)).toBe(true);
 });
 
-test("exec-only definitions start personal tasks without enabling assistant capability", () => {
-  const f = fixture();
-  const tenant = Registry.open(join(f.root, "users", OWNER, "registry.sqlite"));
-  const agent = tenant.updateAgent(f.agent.agentId, f.agent.revision, { capabilityPacks: ["exec"] });
-  tenant.close();
-  const run = f.build(agent.revision);
-  expect(run.input.agentId).toBe(agent.agentId);
-  expect(run.input.requestedCapabilities).toEqual(["read"]);
-});
 
 test("only an explicitly configured task duration adds a Runtime wall-clock limit", () => {
   const f = fixture();
@@ -141,6 +132,26 @@ test("capabilities: read by default (in-process test mode); read+write only for 
   const verified = buildPersonalAgentRun({ ...base, requestId: "cap-3", executorVerified: true }).input;
   expect(verified.requestedCapabilities).toEqual(["read", "write"]);
   expect("hostGrant" in verified || "repositoryRoot" in verified || "repositories" in verified).toBe(false);
+});
+
+test("R11: the capability request comes from the workspace directories: a read_write directory writes, read-only directories and a disabled sandbox do not", () => {
+  const f = fixture();
+  const agentRef = { ownerAccountId: OWNER, agentId: f.agent.agentId, revision: f.agent.revision };
+  const base = { paths: f.paths, correlationId: "c", message: "m", adminWorkspace: false, executorVerified: true };
+  const writable = buildPersonalAgentRun({ ...base, requestId: "ws-1", agent: agentRef });
+  expect(writable.input.requestedCapabilities).toEqual(["read", "write"]);
+  expect(writable.workspace).toEqual({ dirs: 1, write: true });
+
+  const tenant = Registry.open(join(f.root, "users", OWNER, "registry.sqlite"));
+  const readOnly = tenant.updateAgent(f.agent.agentId, f.agent.revision, { workspaceDirectories: [{ kind: "home", path: "", access: "read_only", isDefault: true }] });
+  tenant.close();
+  const run = buildPersonalAgentRun({ ...base, requestId: "ws-2", agent: { ...agentRef, revision: readOnly.revision } });
+  expect(run.input.requestedCapabilities).toEqual(["read"]);
+  expect(run.workspace).toEqual({ dirs: 1, write: false });
+
+  // Without a verified executor the in-process run never writes, whatever the directories say.
+  const unverified = buildPersonalAgentRun({ ...base, requestId: "ws-3", executorVerified: false, agent: { ...agentRef, revision: readOnly.revision } });
+  expect(unverified.input.requestedCapabilities).toEqual(["read"]);
 });
 
 test("trusted delivery hint explains host routing without exposing source identifiers", () => {

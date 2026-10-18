@@ -101,7 +101,6 @@ test("recent conversation windows are bounded and remain chronological", async (
 test("CodingTask context retention is idempotent and independently queryable", () => {
   const fixture = makeDispatchFixture();
   const installation = fixture.bind("group-a", "Builder", "Build", {
-    capabilityPacks: ["assistant", "coding"],
     codingWorkspace: true,
   });
   const store = fixture.workspaceManager.open(installation);
@@ -127,7 +126,6 @@ test("CodingTask context retention is idempotent and independently queryable", (
 test("retains one immutable result projection keyed by result identity", () => {
   const fixture = makeDispatchFixture();
   const installation = fixture.bind("group-a", "Builder", "Build", {
-    capabilityPacks: ["assistant", "coding"],
     codingWorkspace: true,
   });
   const store = fixture.workspaceManager.open(installation);

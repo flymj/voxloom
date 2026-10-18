@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 
 import { Dispatcher } from "../src/dispatch/dispatcher.ts";
+import { withFeatures } from "../src/config/features.ts";
 import { IntakeRouter } from "../src/dispatch/intake-router.ts";
 import { CodingTaskService } from "../src/coding/task-service.ts";
 import type { UnifiedIntakeDecision } from "../src/intake/intake-model.ts";
@@ -56,16 +57,13 @@ const healthyProbe = (): QcaDelegateProbe =>
 function harness(
   decision: (ids: { delegateAgentId: string; facadeAgentId: string }) => UnifiedIntakeDecision,
   probe: QcaDelegateProbe | undefined,
-  options: { capabilityPacks?: Array<"assistant" | "coding"> } = {},
 ) {
   const fixture = makeDispatchFixture(
     probe === undefined ? {} : { qcaDelegateProbe: probe },
   );
   // bind() deliberately attaches no coding workspace. That is the condition for
   // the CODING_WORKSPACE_UNAVAILABLE refusal, which a delegation must never reach.
-  const installation = fixture.bind("group-a", "门面", "你是团队门面。", {
-    capabilityPacks: options.capabilityPacks ?? ["assistant", "coding"],
-  });
+  const installation = fixture.bind("group-a", "门面", "你是团队门面。");
   const delegate = fixture.createQcaDelegateAgent();
   fixture.runtime.intakeDecision = decision({
     delegateAgentId: delegate.agentId,
@@ -167,18 +165,6 @@ describe("remote delegate routing", () => {
     const context = harness(() => delegateDecision(UNKNOWN_AGENT_ID), healthyProbe());
     await drive(context);
     expectDegradedToAssistant(context);
-  });
-
-  test("degrades to a clarification when the facade grants no assistant pack", async () => {
-    const context = harness(
-      () => delegateDecision(UNKNOWN_AGENT_ID),
-      healthyProbe(),
-      { capabilityPacks: ["coding"] },
-    );
-    await drive(context);
-
-    expect(sentTexts(context)[0]).toContain("无法确认它可用");
-    expect(tasksOf(context)).toHaveLength(0);
   });
 
   test("degrades when the platform does not list the referenced remote agent", async () => {
@@ -297,5 +283,28 @@ describe("remote delegate routing", () => {
     expect(route.ownership).toBe("background_queued");
     expect(route.message).toContain("好，我交给远端专家处理：");
     expect(route.task.delegate?.displayName).toBe("远端专家");
+  });
+  test("with the coding-pipeline feature off the router yields the assistant route without asking the model", async () => {
+    const context = harness(({ delegateAgentId }) => delegateDecision(delegateAgentId), healthyProbe());
+    const inboxId = context.fixture.acceptMention("group-a", "event-off", "请远端专家总结现状");
+    const inbox = context.fixture.registry.getInbox(inboxId)!;
+    const agent = context.fixture.registry.getAgent(context.installation.agentId)!;
+    const route = await withFeatures([], () => new IntakeRouter(
+      context.fixture.registry,
+      context.fixture.runtime,
+      new CodingTaskService(context.fixture.registry, context.fixture.workspaceManager),
+      { workerId: "fixture-worker", leaseMs: 100 },
+      { maxInboxAttempts: 3 },
+      healthyProbe(),
+    ).route({ sourceForgetEpoch: 0,
+      installation: context.installation,
+      inbox,
+      agent,
+      workspace: context.fixture.workspaceManager.open(context.installation),
+      now: 2_000,
+    }));
+    expect(route).toEqual({ kind: "assistant" });
+    expect(context.fixture.runtime.intakeCalls).toHaveLength(0);
+    expect(tasksOf(context)).toHaveLength(0);
   });
 });

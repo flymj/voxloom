@@ -32,7 +32,7 @@ function setup() {
   cleanups.push(() => store.close());
   const accounts = registry.accounts();
   const users = new Map<string, AccountUser>();
-  const agent = registry.createAgent({ displayName: "Helper", instructions: "x", modelId: "fixture:model", capabilityPacks: ["assistant"] });
+  const agent = registry.createAgent({ displayName: "Helper", instructions: "x", modelId: "fixture:model" });
   registry.createConnection({ connectionId: "c1", displayName: "Chat", clientId: "app", robotCode: "robot", secretRef: "unused", secretGeneration: 1 });
   const install = (conversationId: string, kind: "group" | "direct" = "group") => {
     registry.discover({ provider: "dingtalk", connectionId: "c1", conversationId, conversationKind: kind, displayName: `name-${conversationId}`, seenAt: 1 });

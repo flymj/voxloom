@@ -1486,7 +1486,7 @@ export class PersonalToolsService implements PersonalHttpService {
           source_account_id: tracked.sharedPlugins.sourceAccountId, plugins: [...tracked.sharedPlugins.plugins].map(([id, level]) => `${id}:${level}`), fingerprint: tracked.sharedPlugins.fingerprint.slice(0, 16) });
       }
       this.#note(ids, "run.prepared", "运行输入已准备", {
-        model: input.modelId, capabilities: input.requestedCapabilities, max_wall_seconds: built.maxWallSeconds,
+        model: input.modelId, capabilities: input.requestedCapabilities, workspace: built.workspace, max_wall_seconds: built.maxWallSeconds,
         images: input.attachments?.length ?? 0, private_model: tracked.privateRoute !== null, skills: input.skills?.length ?? 0, web_access: { effective: webAccess.effective, source: webAccess.source },
       });
     } catch (error) {

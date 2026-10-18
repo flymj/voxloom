@@ -29,7 +29,6 @@ test("captures effective coding authorization in the deployment continuity diges
     displayName: "Builder",
     instructions: "Build safely.",
     modelId: "fixture:model",
-    capabilityPacks: ["assistant"],
   });
   registry.createConnection({
     connectionId: "connection-1",
@@ -60,8 +59,7 @@ test("captures effective coding authorization in the deployment continuity diges
     rootPath: join(codeRoot, "repo"),
   });
   const agentV2 = registry.updateAgent(agentV1.agentId, agentV1.revision, {
-    capabilityPacks: ["assistant", "coding"],
-    codingExecutionMode: "background",
+    instructions: "Build safely.",
   });
   const installationV2 = registry.rebindInstallation(
     installationV1.installationId,
@@ -76,8 +74,6 @@ test("captures effective coding authorization in the deployment continuity diges
   expect(snapshot).toMatchObject({
     agents: [{
       agentId: agentV2.agentId,
-      capabilityPacks: ["assistant", "coding"],
-      codingExecutionMode: "background",
       enabled: true,
       instructions: "Build safely.",
       revision: agentV2.revision,
@@ -110,7 +106,6 @@ test("preserves the continuity digest while upgrading a schema v26 registry", ()
     displayName: "Legacy assistant",
     instructions: "Answer from the bound knowledge base.",
     modelId: "fixture:model",
-    capabilityPacks: ["assistant"],
     knowloomKb: "legacy-kb",
   });
   registry.close();
@@ -147,7 +142,6 @@ test("prints the registry continuity digest for deployment scripts", () => {
     displayName: "Assistant",
     instructions: "Answer.",
     modelId: "fixture:model",
-    capabilityPacks: ["assistant"],
   });
   registry.close();
 
@@ -177,11 +171,10 @@ test("rejects a deployment when effective registry configuration changed", () =>
     displayName: "Assistant",
     instructions: "Answer.",
     modelId: "fixture:model",
-    capabilityPacks: ["assistant"],
   });
   const expectedDigest = registryContinuityDigest(registryPath);
   registry.updateAgent(agent.agentId, agent.revision, {
-    capabilityPacks: ["assistant", "coding"],
+    instructions: "Answer differently.",
   });
   registry.close();
 
@@ -208,7 +201,7 @@ test("R6-1: sharing is part of the snapshot and survives the v70 -> v71 upgrade 
   roots.push(dataDir);
   const registryPath = join(dataDir, "registry.sqlite");
   const registry = Registry.open(registryPath);
-  const agent = registry.createAgent({ displayName: "Helper", instructions: "x", modelId: "fixture:model", capabilityPacks: ["assistant"] });
+  const agent = registry.createAgent({ displayName: "Helper", instructions: "x", modelId: "fixture:model" });
   registry.createConnection({ connectionId: "c1", displayName: "DingTalk", clientId: "app-1", robotCode: "robot-1", secretRef: "dingtalk/c1", secretGeneration: 1 });
   registry.discover({ provider: "dingtalk", connectionId: "c1", conversationId: "g1", conversationKind: "group", displayName: "G", seenAt: 1 });
   const installation = registry.bindGroup("c1", "g1", agent.agentId, null);

@@ -26,7 +26,7 @@ function fixture(provider: "dingtalk" | "chat" = "dingtalk") {
   // Metadata fixture only: no Runtime/model/service is started.
   const identity = crypto.randomUUID();
   writeFileSync(join(root, "runtime/runtime-state.json"), JSON.stringify({ data_identity: identity }));
-  const agent = registry.createAgent({ displayName: "Test", modelId: "fixture:model", capabilityPacks: ["assistant", "coding"] });
+  const agent = registry.createAgent({ displayName: "Test", modelId: "fixture:model" });
   registry.createConnection({ provider, connectionId: "c", displayName: "Test", clientId: "c", robotCode: "c", secretRef: "c", secretGeneration: 1 });
   registry.discover({ provider, connectionId: "c", conversationId: "room", conversationKind: "group", displayName: "Test", seenAt: 1 });
   const installation = registry.bindGroup("c", "room", agent.agentId, null);

@@ -43,7 +43,7 @@ test("board is a real internal provider with independent same-Agent chat and boa
 test("one board has independent Agent slots, retained identity and explicit CAS rebind epochs", () => {
   const { registry, boards, agent } = fixture();
   const board = boards.createBoard({ displayName: "Ops" });
-  const other = registry.createAgent({ displayName: "Other", modelId: "fixture:model", capabilityPacks: ["exec"] });
+  const other = registry.createAgent({ displayName: "Other", modelId: "fixture:model" });
   const a = boards.bindAgent({ boardId: board.boardId, agentId: agent.agentId, expectedRevision: null });
   const b = boards.bindAgent({ boardId: board.boardId, agentId: other.agentId, expectedRevision: null });
   expect(new Set(boards.listAgents(board.boardId))).toEqual(new Set([a, b]));

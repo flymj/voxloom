@@ -51,7 +51,6 @@ describe("配置助手 header, history and wording", () => {
   });
   test("confirmation text is generated from the item, not from model text", () => {
     expect(confirmText(kbItem)).toBe(kbLabel);
-    expect(confirmText({ ...kbItem, key: "capabilityPacks+:coding", field: "capabilityPacks", after: "coding" })).toContain("新增能力 coding");
     expect(confirmText({ key: "limits.maxToolCallsPerTask", field: "limits", tier: "confirm", before: 10, after: null })).toBe("我确认调高「每任务工具调用次数」：10 → 继承默认");
     expect(confirmText({ key: "pzoneAccess", field: "pzoneAccess", tier: "confirm", before: "off", after: "public" })).toBe("我确认放宽聊天访问范围：仅自己 → 匿名访客");
     expect(summarizeKeys(["a", "b", "c", "d", "e"].map(k => "modelId"), 2)).toContain("等 5 项");

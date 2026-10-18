@@ -203,13 +203,13 @@ export function createAgentEditor(initial: EditorView<AgentDraft>, catalog: Mode
       control.value = draft[key];
     }
   }
-  type ExecutionDraft = Pick<AgentDraft, "modelId" | "thinkingEffort" | "capabilityPacks" | "skills" | "qcaAgentId" | "qcaEnvironmentId">;
-  const executionDraft = (value: AgentDraft): ExecutionDraft => structuredClone({ modelId: value.modelId, thinkingEffort: value.thinkingEffort, capabilityPacks: value.capabilityPacks, skills: value.skills, qcaAgentId: value.qcaAgentId, qcaEnvironmentId: value.qcaEnvironmentId });
+  type ExecutionDraft = Pick<AgentDraft, "modelId" | "thinkingEffort" | "skills" | "qcaAgentId" | "qcaEnvironmentId">;
+  const executionDraft = (value: AgentDraft): ExecutionDraft => structuredClone({ modelId: value.modelId, thinkingEffort: value.thinkingEffort, skills: value.skills, qcaAgentId: value.qcaAgentId, qcaEnvironmentId: value.qcaEnvironmentId });
   let localDraft = executionDraft(draft.kind === "local" ? draft : state.original?.kind === "local" ? state.original : emptyAgentDraft());
   let a2aStash: Pick<AgentDraft, "a2aCardUrl" | "a2aAuth" | "a2aSkills"> = { a2aCardUrl: "", a2aAuth: "none", a2aSkills: [] };
   const remoteDrafts: Record<"qca" | "a2a", ExecutionDraft> = {
-    qca: draft.kind === "qca" ? executionDraft(draft) : { modelId: "qca:remote", thinkingEffort: null, capabilityPacks: ["coding"], skills: [], qcaAgentId: "", qcaEnvironmentId: "" },
-    a2a: draft.kind === "a2a" ? executionDraft(draft) : { modelId: "a2a:remote", thinkingEffort: null, capabilityPacks: ["assistant"], skills: [], qcaAgentId: "", qcaEnvironmentId: "" },
+    qca: draft.kind === "qca" ? executionDraft(draft) : { modelId: "qca:remote", thinkingEffort: null, skills: [], qcaAgentId: "", qcaEnvironmentId: "" },
+    a2a: draft.kind === "a2a" ? executionDraft(draft) : { modelId: "a2a:remote", thinkingEffort: null, skills: [], qcaAgentId: "", qcaEnvironmentId: "" },
   };
   kind.addEventListener("change", () => {
     const next = kind.value === "qca" ? "qca" : kind.value === "a2a" ? "a2a" : "local";
@@ -218,18 +218,11 @@ export function createAgentEditor(initial: EditorView<AgentDraft>, catalog: Mode
     if (draft.kind === "local") localDraft = executionDraft(draft); else remoteDrafts[draft.kind] = executionDraft(draft);
     if (draft.kind === "a2a") a2aStash = { a2aCardUrl: draft.a2aCardUrl, a2aAuth: draft.a2aAuth, a2aSkills: draft.a2aSkills };
     change({ kind: next, ...(next === "local" ? {} : { a2aPublished: false }), ...(next === "a2a" ? a2aStash : { a2aCardUrl: "", a2aAuth: "none" as const, a2aSkills: [] }), ...(next === "local" ? localDraft : remoteDrafts[next]), ...(next === "local" && draft.pendingSkills ? { skills: selectionValue(draft.pendingSkills).skills } : {}) });
-    conversion.textContent = next === "a2a" ? "已切换为外部 A2A Agent：使用远端模型 a2a:remote，仅通过 agent_call 被调用，不使用本地技能、思考强度，也不能接待会话。填写 Agent Card 地址后保存；返回本地会恢复本地草稿。" : "已切换执行模型与能力：QCA 使用远端模型 qca:remote、仅编程能力，不使用本地思考强度或技能；返回本地会恢复本地草稿。不会自动授权或运行；公开范围等其他配置保持不变，QCA 不能接待会话，保存前请明确检查。";
-    renderRemote(); renderCapabilities(); renderPublish(); refreshModels(); renderSkills();
+    conversion.textContent = next === "a2a" ? "已切换为外部 A2A Agent：使用远端模型 a2a:remote，仅通过 agent_call 被调用，不使用本地技能、思考强度，也不能接待会话。填写 Agent Card 地址后保存；返回本地会恢复本地草稿。" : "已切换执行模型：QCA 使用远端模型 qca:remote，不使用本地思考强度或技能；返回本地会恢复本地草稿。不会自动授权或运行；公开范围等其他配置保持不变，QCA 不能接待会话，保存前请明确检查。";
+    renderRemote(); renderPublish(); refreshModels(); renderSkills();
     void loadSkills(); void loadKbs();
   });
-  const capabilityTitle = el("h3", "", "能力范围");
   const qcaReload = button("重新读取 QCA 目录", actions.reloadModels, "button small");
-  const capabilities = el("div", "agent-capability-checks");
-  for (const [capability, label] of [["assistant", "问答与协作"], ["coding", "编程任务"], ["exec", "执行任务"]] as const) capabilities.append(check("field-capability-" + capability, label, draft.capabilityPacks.includes(capability), checked => {
-    if (draft.kind === "local") change({ capabilityPacks: checked ? [...draft.capabilityPacks.filter(value => value !== capability), capability] : draft.capabilityPacks.filter(value => value !== capability) });
-  }));
-  function renderCapabilities() { for (const control of capabilities.querySelectorAll("input")) { control.disabled = draft.kind !== "local"; control.checked = draft.capabilityPacks.includes(control.id.slice("field-capability-".length) as AgentDraft["capabilityPacks"][number]); } }
-  const capabilityNote = note("能力不等于授权；具体仓库、网络和投递权限仍由会话与宿主控制。已有 QCA 记录的模型与能力原值保留，编辑其他字段不会隐式升级。");
   const publishRow = check("field-a2aPublished", "对外发布（A2A）", draft.a2aPublished === true, checked => { if (draft.kind === "local") change({ a2aPublished: checked }); });
   const publishHint = note("", "hint");
   function renderPublish() {
@@ -423,7 +416,7 @@ export function createAgentEditor(initial: EditorView<AgentDraft>, catalog: Mode
     loadedEffective = target;
     await target.load();
   }
-  const advancedFold = foldSection({ title: "高级", summary: () => `已改 ${advancedChangedCount(operator ? draft : { ...draft, codingExecutionMode: "background", pzoneAccess: "off" })} 项` });
+  const advancedFold = foldSection({ title: "高级", summary: () => `已改 ${advancedChangedCount(operator ? draft : { ...draft, pzoneAccess: "off" })} 项` });
   const advGrid = el("div", "va-grid3");
   for (const key of limitKeys) {
     const control = input("field-" + key, draft.limits[key] === null ? "" : String(draft.limits[key]), "number"); control.min = "1"; control.step = "1";
@@ -435,13 +428,10 @@ export function createAgentEditor(initial: EditorView<AgentDraft>, catalog: Mode
     });
     advGrid.append(field(limitLabels[key], control));
   }
-  const execution = select("field-codingExecutionMode", [["background", "后台任务"], ["foreground", "前台执行"]], draft.codingExecutionMode);
-  execution.addEventListener("change", () => change({ codingExecutionMode: execution.value === "foreground" ? "foreground" : "background" }));
   const access = select("field-pzoneAccess", [["off", "仅自己可调用"], ["registered", "已登录用户可调用"], ["public", "匿名访客也可调用"]], draft.pzoneAccess);
   access.addEventListener("change", () => change({ pzoneAccess: access.value === "public" ? "public" : access.value === "registered" ? "registered" : "off" }));
   const dream = input("field-dreamTime", draft.dreamTime ?? "", "time"); dream.addEventListener("input", () => change({ dreamTime: dream.value || null }));
   advGrid.append(field("经验整理默认时间", dream));
-  if (operator) operatorBlock.append(field("编程执行方式", execution));
   if (operator && (featureOn("channel:pzone") || draft.pzoneAccess !== "off")) operatorBlock.append(field("聊天访问范围", access));
   // Read-only: where this Agent is used. Teams are edited on their own page, so these are plain hash links.
   const teamLine = el("div", "field"), teamCtx = actions.skills ?? actions.kbs;
@@ -514,10 +504,10 @@ export function createAgentEditor(initial: EditorView<AgentDraft>, catalog: Mode
   wsPath.addEventListener("keydown", event => { if (event.key === "Enter") { event.preventDefault(); addWorkspace(); } });
   workspaces.append(note("每个 Agent 默认有一个自动创建的读写工作目录，可再添加其他目录并指定访问权限与默认目录；不存在的目录会自动创建。"), wsHost, wsHint, field("添加目录", wsPath, "绝对路径，不得包含 ..。"), wsError, button("添加目录", addWorkspace, "button small"));
   renderWorkspaces(true);
-  resources.append(capabilityTitle, capabilities, capabilityNote, el("h3", "", "Skill"), skills, mcpHost, knowledgeHost);
+  resources.append(el("h3", "", "Skill"), skills, mcpHost, knowledgeHost);
   resources.append(check("field-discloseKnowledgeSources", "展示知识来源", draft.discloseKnowledgeSources, value => change({ discloseKnowledgeSources: value })), note("允许引用文档名与行号；机器路径、帐号目录、知识库标识与快照编号始终隐藏。"));
   if (operator) operatorBlock.append(check("field-discloseCodePaths", "展示代码路径", draft.discloseCodePaths, value => change({ discloseCodePaths: value })), note("只允许显示本轮引用的静态或联邦知识正文中的路径，不披露机器、系统或私有根目录；Runtime、工具、工作区和动态记忆产生的路径仍隐藏。"));
-  renderRemote(); renderCapabilities(); refreshModels(); renderSkills(); renderMcp(); switchSection(activeSection);
+  renderRemote(); refreshModels(); renderSkills(); renderMcp(); switchSection(activeSection);
   fields.append(contents); form.append(fields); layout.append(nav, form); node.append(header, notices, layout);
   function paintHeader() {
     const saved = state.objectId !== null;

@@ -20,7 +20,7 @@ test("DingTalk recipient identity is stamped only from the authenticated connect
 
 function fixture(mode: "conversation" | "private_task" = "private_task", coding = false, conversationKind: "direct" | "group" = "direct", registered = true) {
   const f = makeDispatchFixture();
-  const bound = f.bind("conv", "Assistant", "Answer", { conversationKind, ...(coding ? { capabilityPacks: ["assistant", "coding"], codingWorkspace: true } : {}) });
+  const bound = f.bind("conv", "Assistant", "Answer", { conversationKind, ...(coding ? { codingWorkspace: true } : {}) });
   const installation = mode === "private_task" ? f.registry.setInstallationTaskMode(bound.installationId, mode, bound.revision) : bound;
   const connection = f.registry.getConnection("c1")!;
   const event = normalizeDingTalkCallback("c1", JSON.stringify({ ...payload, conversationType: conversationKind === "direct" ? "1" : "2", isInAtList: true }), 1, connection).event;

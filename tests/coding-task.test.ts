@@ -78,7 +78,6 @@ function fixture(
     displayName: "Builder",
     instructions: "Build and verify.",
     modelId: "fixture:model",
-    capabilityPacks: ["assistant", "coding"],
     limits: {
       maxConcurrentTasks: null,
       maxChildAgentsPerTask: 5,
@@ -192,7 +191,9 @@ test("persists task content in one installation and only a minimal global schedu
     capabilities: ["coding"],
     limits: first.agent.limits,
   });
-  expect(admitted.agentSnapshot.codingExecutionMode).toBe("background");
+  expect(admitted.executionMode).toBe("background");
+  expect(admitted.agentSnapshot).not.toHaveProperty("capabilityPacks");
+  expect(admitted.agentSnapshot).not.toHaveProperty("codingExecutionMode");
 
   const schedule = first.registry.getCodingTaskSchedule(admitted.taskId)!;
   expect(schedule).toMatchObject({
@@ -2546,7 +2547,6 @@ test("general scheduler counts a live Dispatcher foreground lease against capaci
     value.agent.agentId,
     value.agent.revision,
     {
-      codingExecutionMode: "foreground",
       limits: { maxConcurrentTasks: 1 },
     },
   );
@@ -2564,6 +2564,7 @@ test("general scheduler counts a live Dispatcher foreground lease against capaci
       source: "model",
     },
     backgroundAcknowledgement: "后台回执",
+    executionMode: "foreground",
     workerId: "dispatcher-a",
     leaseMs: 1_000,
     admittedAt: 20,
@@ -2618,11 +2619,7 @@ test("general scheduler counts a live Dispatcher foreground lease against capaci
 
 test("foreground admission replay reports the existing live owner", () => {
   const value = fixture("group-a");
-  const foregroundAgent = value.registry.updateAgent(
-    value.agent.agentId,
-    value.agent.revision,
-    { codingExecutionMode: "foreground" },
-  );
+  const foregroundAgent = value.agent;
   const service = new CodingTaskService(value.registry, value.workspaces);
   const input = {
     installation: value.installation,
@@ -2637,6 +2634,7 @@ test("foreground admission replay reports the existing live owner", () => {
       source: "model" as const,
     },
     backgroundAcknowledgement: "后台回执",
+    executionMode: "foreground" as const,
     leaseMs: 1_000,
     admittedAt: 20,
   };
@@ -3016,11 +3014,7 @@ test("bounded recovery closes a failed Run before invoking a hanging executor ag
 
 test("coordinator suppresses public output and terminal writes after ownership loss", async () => {
   const value = fixture("group-a");
-  const foregroundAgent = value.registry.updateAgent(
-    value.agent.agentId,
-    value.agent.revision,
-    { codingExecutionMode: "foreground" },
-  );
+  const foregroundAgent = value.agent;
   const admitted = new CodingTaskService(
     value.registry,
     value.workspaces,
@@ -3037,6 +3031,7 @@ test("coordinator suppresses public output and terminal writes after ownership l
       source: "model",
     },
     backgroundAcknowledgement: "后台回执",
+    executionMode: "foreground",
     workerId: "dispatcher-a",
     leaseMs: 50,
     admittedAt: 20,
@@ -3109,11 +3104,7 @@ test("coordinator suppresses public output and terminal writes after ownership l
 
 test("scheduler reclaims an expired foreground task and switches completion to proactive delivery", async () => {
   const value = fixture("group-a");
-  const foregroundAgent = value.registry.updateAgent(
-    value.agent.agentId,
-    value.agent.revision,
-    { codingExecutionMode: "foreground" },
-  );
+  const foregroundAgent = value.agent;
   const admitted = new CodingTaskService(
     value.registry,
     value.workspaces,
@@ -3130,6 +3121,7 @@ test("scheduler reclaims an expired foreground task and switches completion to p
       source: "model",
     },
     backgroundAcknowledgement: "后台回执",
+    executionMode: "foreground",
     workerId: "crashed-dispatcher",
     leaseMs: 50,
     admittedAt: 20,

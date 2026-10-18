@@ -28,7 +28,7 @@ function worker(account: string) {
   registry.configureConnection("wb", { defaultAgentId: null, streamingCardTemplateId: "stream",
     streamingCardContentKey: "content", reactionEmoji: null }, 1);
   const created = registry.createAgent({ displayName: "Developer", instructions: `${account} private instructions`,
-    modelId: "fixture:model", capabilityPacks: ["assistant", "coding"], dreamTime: "02:00",
+    modelId: "fixture:model", dreamTime: "02:00",
     knowloomKbs: [`${account}-kb`] });
   // Deliberately collide persisted IDs as well as names across independent files.
   // Only temporary fixture databases are changed; all subsequent operations use Registry.
@@ -46,7 +46,7 @@ function worker(account: string) {
   const agent = registry.getAgent(agentId)!;
   const peer = registry.createAgent({ displayName: `${account} colleague`, modelId: "fixture:model" });
   const delegate = registry.createAgent({ displayName: "Cloud delegate", modelId: "fixture:model",
-    capabilityPacks: ["assistant", "coding"], kind: "qca", qcaAgentId: "agent_remote", qcaEnvironmentId: "env_remote" });
+    kind: "qca", qcaAgentId: "agent_remote", qcaEnvironmentId: "env_remote" });
   const runtime = new FakeRuntime();
   const channel = new FakeChannel(0);
   const knowledge: Array<readonly string[] | string | null | undefined> = [];
@@ -141,8 +141,8 @@ test("independent full Agent records retain revisions, enabled checks and QCA fa
   const alice = worker("alice");
   const bob = worker("bob");
   const updated = alice.registry.updateAgent(alice.agent.agentId, 1,
-    { instructions: "changed only alice", dreamTime: "04:00", codingExecutionMode: "foreground" });
-  expect(updated).toMatchObject({ revision: 2, dreamTime: "04:00", codingExecutionMode: "foreground" });
+    { instructions: "changed only alice", dreamTime: "04:00" });
+  expect(updated).toMatchObject({ revision: 2, dreamTime: "04:00" });
   expect(bob.registry.getAgent(bob.agent.agentId)).toEqual(bob.agent);
   expect(() => alice.registry.updateAgent(alice.agent.agentId, 1, { displayName: "stale" })).toThrow();
   const pinned = alice.registry.rebindInstallation(alice.installation.installationId, alice.agent.agentId, 1,
@@ -157,7 +157,7 @@ test("independent full Agent records retain revisions, enabled checks and QCA fa
   expect(() => alice.registry.bindGroup("wb", "chat", alice.agent.agentId, 2)).toThrow();
   for (const own of [alice, bob]) {
     expect(own.registry.getAgentRevision(own.delegate.agentId, 1)).toMatchObject({ kind: "qca",
-      capabilityPacks: ["assistant", "coding"], qcaAgentId: "agent_remote", qcaEnvironmentId: "env_remote" });
+      qcaAgentId: "agent_remote", qcaEnvironmentId: "env_remote" });
     expect(() => own.registry.rebindInstallation(own.installation.installationId, own.delegate.agentId,
       own.registry.getInstallation(own.installation.installationId)!.revision)).toThrow();
     const connection = own.registry.getConnection("wb")!;

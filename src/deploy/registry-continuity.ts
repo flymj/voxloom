@@ -10,8 +10,6 @@ interface AgentContinuityRow {
   instructions: string;
   model_id: string;
   thinking_effort: string | null;
-  capability_packs: string;
-  coding_execution_mode: "background" | "foreground";
   limits_json: string;
   knowloom_kb: string | null;
   knowloom_kbs: string | null;
@@ -95,8 +93,6 @@ export interface RegistryContinuitySnapshot {
     instructions: string;
     modelId: string;
     thinkingEffort: string | null;
-    capabilityPacks: string[];
-    codingExecutionMode: "background" | "foreground";
     limits: unknown;
     knowloomKb: string | null;
     knowloomKbs: string[];
@@ -144,8 +140,8 @@ export function registryContinuitySnapshot(
       ? "thinking_effort"
       : "NULL AS thinking_effort";
     const agents = db.query(`
-      SELECT agent_id,display_name,instructions,model_id,${thinkingEffortProjection},capability_packs,
-             coding_execution_mode,limits_json,knowloom_kb,${knowloomKbsProjection},
+      SELECT agent_id,display_name,instructions,model_id,${thinkingEffortProjection},
+             limits_json,knowloom_kb,${knowloomKbsProjection},
              enabled,revision
       FROM agents ORDER BY agent_id
     `).all() as AgentContinuityRow[];
@@ -199,8 +195,6 @@ export function registryContinuitySnapshot(
         instructions: row.instructions,
         modelId: row.model_id,
         thinkingEffort: row.thinking_effort,
-        capabilityPacks: (JSON.parse(row.capability_packs) as string[]).toSorted(),
-        codingExecutionMode: row.coding_execution_mode,
         limits: JSON.parse(row.limits_json) as unknown,
         knowloomKb: row.knowloom_kb,
         knowloomKbs: parseContinuityKnowloomKbs(row.knowloom_kbs, row.knowloom_kb),

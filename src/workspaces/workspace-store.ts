@@ -4506,10 +4506,10 @@ export class WorkspaceStore {
     // are the restrictive ones rather than a lie about the stored value.
     const snapshot = JSON.parse(row.agent_snapshot_json) as Omit<
       CodingTaskRecord["agentSnapshot"],
-      "codingExecutionMode" | "discloseCodePaths" | "thinkingEffort"
+      "discloseCodePaths" | "thinkingEffort"
     > & Partial<Pick<
       CodingTaskRecord["agentSnapshot"],
-      "codingExecutionMode" | "discloseCodePaths" | "thinkingEffort"
+      "discloseCodePaths" | "thinkingEffort"
     >>;
     return {
       taskId: row.task_id,
@@ -4526,7 +4526,6 @@ export class WorkspaceStore {
       agentRevision: row.agent_revision,
       agentSnapshot: {
         ...snapshot,
-        codingExecutionMode: snapshot.codingExecutionMode ?? "background",
         discloseCodePaths: snapshot.discloseCodePaths ?? false,
         thinkingEffort: snapshot.thinkingEffort ?? null,
       },

@@ -30,7 +30,7 @@ function setup(count = 1) {
   const paths = resolvePaths(root);
   const registry = Registry.open(paths.registryDb);
   registries.push(registry);
-  const agent = registry.createAgent({ displayName: "Helper", instructions: "x", modelId: "fixture:model", capabilityPacks: ["assistant"] });
+  const agent = registry.createAgent({ displayName: "Helper", instructions: "x", modelId: "fixture:model" });
   registry.createConnection({ connectionId: "c1", displayName: "Chat", clientId: "app", robotCode: "robot", secretRef: "unused", secretGeneration: 1 });
   const installs = Array.from({ length: count }, (_, i) => {
     registry.discover({ provider: "dingtalk", connectionId: "c1", conversationId: `g${i}`, conversationKind: "group", displayName: `Group ${i}`, seenAt: 1 });

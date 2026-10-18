@@ -140,7 +140,6 @@ test("doctor rebuilds intake routing health and safe telemetry from events", () 
       displayName: "Dual Agent",
       instructions: "Answer and code.",
       modelId: "fixture:model",
-      capabilityPacks: ["assistant", "coding"],
     });
     const installation = value.registry.bindGroup(
       "intake-connection",
@@ -215,7 +214,6 @@ function blockingReadinessFixture(mode: string): {
     displayName: "Coding Agent",
     instructions: "Code.",
     modelId: "fixture:model",
-    capabilityPacks: ["coding"],
   });
   return {
     root,
@@ -232,7 +230,6 @@ test("doctor rejects a configured default Agent that was later disabled", () => 
       displayName: "Helper",
       instructions: "Answer.",
       modelId: "fixture:model",
-      capabilityPacks: ["assistant"],
     });
     addConnection(value, { connectionId: "connection-a" });
     value.registry.configureConnection(
@@ -462,7 +459,6 @@ fi
       displayName: "Coding Agent",
       instructions: "Code.",
       modelId: "fixture:model",
-      capabilityPacks: ["coding"],
     });
 
     const report = await inspectAerieReadiness(paths, registry);
@@ -572,7 +568,6 @@ test("doctor fails closed when a configured coding Agent cannot reach Aerie", as
       displayName: "Coding Agent",
       instructions: "Code.",
       modelId: "fixture:model",
-      capabilityPacks: ["coding"],
     });
 
     const report = await inspectAerieReadiness(paths, registry);
@@ -682,7 +677,6 @@ test("workspace diagnostics expose only aggregate counts and release digests", (
       displayName: "Helper",
       instructions: "Answer.",
       modelId: "fixture:model",
-      capabilityPacks: ["assistant"],
     });
     addConnection(value, { connectionId: "workspace-connection" });
     value.registry.discover({
@@ -743,7 +737,6 @@ test("coding task diagnostics report schema and stranded ids without task conten
       displayName: "Sensitive Builder",
       instructions: "Build.",
       modelId: "fixture:model",
-      capabilityPacks: ["coding"],
     });
     addConnection(value, { connectionId: "coding-diagnostics" });
     value.registry.discover({

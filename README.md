@@ -85,8 +85,9 @@ running from source, the environment) enables them:
 | `qca` | `kind: qca` Agents, the QCA executor, remote delegation and the QCA catalog |
 | `teams` | 协作团队 (Console page, API, `voxloom my team`, team-run admission) |
 | `announcements` | 主动广播 (Console page, API, `voxloom announcement`, scheduler) |
-| `routines` | 会话推送计划 (Console page, API, `routine`, `job`, `lease`, `node`, `workspace-pool`, `tick`, scheduler) |
+| `routines` | 会话推送计划 (Console page, API, `routine`, `tick`, scheduler; `job`, `lease`, `node` and `workspace-pool` also need `coding-pipeline`) |
 | `ops` | 执行机器 and 任务看板 (Console pages, `/api/admin/v1/ops`, board task worker, robot progress pump) |
+| `coding-pipeline` | the coding task pipeline: coding task service / scheduler / runner / execution coordinator and notifications, the Aerie coding runtime, the QCA task executor, coding workspaces and the node / workspace-pool / job / lease groups (`/api/admin/v1/{coding,coding-workspaces,nodes,workspace-pools,jobs,leases}`, `coding`, `coding-workspace`, `node`, `workspace-pool`, `job`, `lease`); without it every request is a general Agent run and write ability comes from the Agent's workspace directories |
 
 Dream and the account worker's internal chat transport are not features and
 stay on. The Console ships the enabled list to the client in the `features`
@@ -174,8 +175,10 @@ The normal setup order is:
    On embedded Runtime Runs, local Agents also know their own Skill directories
    and can install packages with `host_skills.install` and enable them with
    `host_skills.enable` for future Runs. Completion-only Chat is excluded.
-   For coding-capable Agents, choose whether repository-aware tasks run in the background
-   (the default) or wait and stream in their current conversation.
+   An Agent codes inside its own workspace directories with the embedded Runtime; a
+   `read_write` directory is what grants write ability. Repository-aware task
+   routing belongs to the optional
+   `coding-pipeline` feature.
 2. Register pre-authorized coding workspaces where needed.
 3. Add a Channel connection and configure its card/reaction settings.
 4. Start VoxLoom so incoming conversations are discovered.

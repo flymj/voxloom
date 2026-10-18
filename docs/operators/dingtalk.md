@@ -29,8 +29,6 @@ voxloom agent add \
   --name "研发助手" \
   --model MODEL_ID \
   --instructions "完成任务并验证结果。" \
-  --capabilities assistant,coding \
-  --coding-execution-mode background \
   --max-concurrent-tasks unbounded \
   --max-child-agents 8 \
   --max-task-runtime-seconds 1800 \
@@ -39,21 +37,21 @@ voxloom agent add \
   --json
 ```
 
-`assistant` runs never receive coding tools, even when the selected Agent also
-has `coding`. Repository-aware work is delegated to Aerie, which carries the
-governed code-reading, command, Git, and child-Agent tools. Update, enable, and disable operations require the
+An Agent has no capability packs (R11): it works inside its own workspace
+directories, and a `read_write` directory is what lets a run write. Repository-aware
+task routing and Aerie delegation belong to the optional `coding-pipeline`
+feature. Update, enable, and disable operations require the
 current Agent revision:
 
 ```bash
 voxloom agent list --json
 voxloom agent show --agent AGENT_ID --json
 voxloom agent update --agent AGENT_ID --expected-revision REVISION \
-  --capabilities assistant,coding \
-  --coding-execution-mode foreground --json
+  --instructions "..." --json
 ```
 
-`--coding-execution-mode` is an Agent property for every repository-aware
-coding task, including code reading and diagnosis. `background` is the default:
+With the `coding-pipeline` feature on, repository-aware coding tasks run in the
+background (`--capabilities` and `--coding-execution-mode` were removed from `agent add|update`, which now refuse them):
 VoxLoom first replies with the understood
 intention and an initial task breakdown, then releases the conversation. When
 the task finishes, a group-originated task gets an ordered group summary and

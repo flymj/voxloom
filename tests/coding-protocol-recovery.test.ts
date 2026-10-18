@@ -47,8 +47,6 @@ function fixture() {
     displayName: "Builder",
     instructions: "Inspect code and report evidence.",
     modelId: "fixture:model",
-    capabilityPacks: ["assistant", "coding"],
-    codingExecutionMode: "background",
     limits: {
       maxConcurrentTasks: null,
       maxChildAgentsPerTask: null,

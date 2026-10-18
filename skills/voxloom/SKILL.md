@@ -27,7 +27,7 @@ DingTalk recovery, and the current command groups.
 - For read-only repository questions on a coding-capable Agent with an enabled
   bound workspace, collect workspace evidence concurrently with knowledge and
   synthesize one foreground answer. Keep writes on the durable coding-task path.
-- Treat `codingExecutionMode` as an Agent property for write-required coding
+- The coding execution mode is a coding-pipeline setting (feature `coding-pipeline`), not an Agent property, and applies to write-required coding
   tasks only. `background` acknowledges intent and steps, releases the
   conversation, and reports completion proactively. `foreground` waits and
   streams in the source conversation. Capacity or missing streaming support

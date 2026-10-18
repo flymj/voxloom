@@ -23,7 +23,7 @@ export interface WorkbenchWorkspaceView {
 export function workbenchWorkspaceView(
   registry: Registry,
   paths: VoxLoomPaths | undefined,
-  agent: Pick<AgentDefinition, "agentId" | "capabilityPacks" | "workspaceDirectories">,
+  agent: Pick<AgentDefinition, "agentId" | "workspaceDirectories">,
   installation: Pick<ConversationInstallation, "repositoryBindings" | "codingWorkspaceId"> | null,
 ): WorkbenchWorkspaceView {
   const bindings = installation?.repositoryBindings ?? [];
@@ -44,7 +44,7 @@ export function workbenchWorkspaceView(
       })()];
     return { source: "bindings", writeAllowed: true, sandbox: "", reason: "", directories };
   }
-  if (agent.capabilityPacks.includes("coding") && paths !== undefined) {
+  if (paths !== undefined) {
     const status = agentWorkspaceStatus(paths, agent, workspaceWriteDecision(paths));
     return {
       source: "agent",

@@ -35,9 +35,9 @@ async function fixture(options: {
   const paths = resolvePaths(root);
   const registry = Registry.open(paths.registryDb);
   cleanup.push(() => registry.close());
-  const a = registry.createAgent({ displayName: "A", instructions: "Answer", modelId: "fixture:model", capabilityPacks: ["assistant"], knowloomKbs: ["kb_a"] });
-  const b = registry.createAgent({ displayName: "B", instructions: "Answer", modelId: "fixture:model", capabilityPacks: ["assistant"], knowloomKbs: ["kb_b"] });
-  const none = registry.createAgent({ displayName: "None", instructions: "Answer", modelId: "fixture:model", capabilityPacks: ["assistant"] });
+  const a = registry.createAgent({ displayName: "A", instructions: "Answer", modelId: "fixture:model", knowloomKbs: ["kb_a"] });
+  const b = registry.createAgent({ displayName: "B", instructions: "Answer", modelId: "fixture:model", knowloomKbs: ["kb_b"] });
+  const none = registry.createAgent({ displayName: "None", instructions: "Answer", modelId: "fixture:model" });
   const upstreamCalls: string[] = [];
   const server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(req) {
     if (req.method !== "POST") return new Response(null, { status: 405 });

@@ -317,7 +317,8 @@ export function runtimeRequestedMode(
 }
 
 export function conversationRunAuthority(input: {
-  hasCoding: boolean;
+  /** The run may write to a bound repository root (R11: no longer an Agent pack; R12 removes the binding). */
+  mayWrite: boolean;
   codingWorkspaceRoot?: string | null;
   /** Multi-user mode: no write authority in an administrator-account process. */
   localExecutionDisabled?: boolean;
@@ -331,7 +332,7 @@ export function conversationRunAuthority(input: {
   // prompt/TaskSpec fence on derived coding_task runs.
   const root = input.codingWorkspaceRoot?.trim() ?? "";
   if (input.localExecutionDisabled === true) return { requestedCapabilities: ["read"] };
-  if (input.hasCoding && root !== "") {
+  if (input.mayWrite && root !== "") {
     return { requestedCapabilities: ["read", "write"], repositoryRoot: root };
   }
   return { requestedCapabilities: ["read"] };
@@ -1575,7 +1576,7 @@ export class RuntimeHost implements CodingRuntimePort {
           silent_repository_days: 90,
         },
         recent_conversation: input.conversationContext ?? [],
-        capabilities: input.capabilityPacks,
+        capabilities: ["assistant", "coding"],
         coding_workspace: {
           available: input.codingWorkspace.available,
           display_name: input.codingWorkspace.displayName,
@@ -2342,7 +2343,7 @@ export class RuntimeHost implements CodingRuntimePort {
     const agent = registry.getAgentRevision(input.agentId, input.instructionRevision);
     const current = registry.getAgent(input.agentId);
     const installation = registry.getInstallation(grant.installationId);
-    if (agent === null || agent.kind !== "local" || !agent.capabilityPacks.includes("assistant") || current?.enabled !== true || current.kind !== "local" ||
+    if (agent === null || agent.kind !== "local" || current?.enabled !== true || current.kind !== "local" ||
       installation === null || !installation.enabled || installation.state !== "active" || installation.agentId !== agent.agentId || !grant.senderId ||
       !humanTriggeredEvent({ provider: installation.provider, senderId: grant.senderId })) return undefined;
     registry.recordRoutineGrant({ clientRequestId, agentId: agent.agentId, agentRevision: agent.revision, installationId: grant.installationId,

@@ -4,7 +4,9 @@ import { join } from "node:path";
 import { parseKbRef } from "../src/knowledge/kb-ref.ts";
 
 import {
+  agentCreateObjectSchema,
   agentCreateSchema,
+  stripLegacyAgentKeys,
   channelEventSchema,
   DINGTALK_BUILTIN_CODING_CARD_TEMPLATE_ID,
   DINGTALK_BUILTIN_QA_CARD_TEMPLATE_ID,
@@ -16,7 +18,7 @@ import {
 import { resolvePaths } from "../src/config/paths.ts";
 
 describe("a2a agent kind", () => {
-  const base = { displayName: "R", modelId: "a2a:remote", capabilityPacks: ["assistant"], kind: "a2a" };
+  const base = { displayName: "R", modelId: "a2a:remote", kind: "a2a" };
   test("requires an https (or loopback http) card URL and refuses other identities", () => {
     const ok = (extra: object) => agentCreateSchema.safeParse({ ...base, ...extra }).success;
     expect(ok({ a2aCardUrl: "https://a.example.com/card.json" })).toBe(true);
@@ -61,7 +63,7 @@ describe("domain boundary", () => {
     expect(paths.workspacesDir).toBe(join(paths.root, "workspaces"));
   });
 
-  test("defaults a new Agent to assistant-only with unbounded limits", () => {
+  test("defaults a new Agent to unbounded limits and carries no capability pack or coding mode", () => {
     expect(
       agentCreateSchema.parse({
         displayName: "Helper",
@@ -69,9 +71,7 @@ describe("domain boundary", () => {
         modelId: "openai:gpt-5",
       }),
     ).toMatchObject({
-      capabilityPacks: ["assistant"],
       skills: [],
-      codingExecutionMode: "background",
       limits: {
         maxConcurrentTasks: null,
         maxChildAgentsPerTask: null,
@@ -80,6 +80,21 @@ describe("domain boundary", () => {
         maxToolCallsPerTask: null,
       },
     });
+    const parsed = agentCreateSchema.parse({ displayName: "Helper", instructions: "Answer briefly.", modelId: "openai:gpt-5" });
+    expect("capabilityPacks" in parsed).toBe(false);
+    expect("codingExecutionMode" in parsed).toBe(false);
+  });
+
+  test("stored JSON and old clients may still carry the removed keys: they are stripped, not rejected", () => {
+    const parsed = agentCreateSchema.parse({
+      displayName: "Legacy", modelId: "openai:gpt-5",
+      capabilityPacks: ["assistant", "coding", "exec"], codingExecutionMode: "foreground",
+    });
+    expect(parsed).not.toHaveProperty("capabilityPacks");
+    expect(parsed).not.toHaveProperty("codingExecutionMode");
+    expect(stripLegacyAgentKeys({ displayName: "x", capabilityPacks: ["coding"], codingExecutionMode: "background" })).toEqual({ displayName: "x" });
+    // The strict patch schema used by the HTTP surfaces still refuses them.
+    expect(() => agentCreateObjectSchema.partial().strict().parse({ capabilityPacks: ["coding"] })).toThrow();
   });
 
   test("defaults Agent thinking effort and accepts only supported local overrides", () => {
@@ -130,25 +145,6 @@ describe("domain boundary", () => {
       ...base,
       skills: [...maximumSelection, { name: "skill-64", digest }],
     })).toThrow(/64|too_big/i);
-  });
-
-  test("accepts foreground as an explicit Agent coding execution mode", () => {
-    expect(
-      agentCreateSchema.parse({
-        displayName: "Attached builder",
-        modelId: "openai:gpt-5",
-        capabilityPacks: ["assistant", "coding"],
-        codingExecutionMode: "foreground",
-      }),
-    ).toMatchObject({ codingExecutionMode: "foreground" });
-
-    expect(() =>
-      agentCreateSchema.parse({
-        displayName: "Invalid builder",
-        modelId: "openai:gpt-5",
-        codingExecutionMode: "sometimes",
-      }),
-    ).toThrow();
   });
 
   test("defaults per-Agent path disclosure to closed and rejects a non-boolean", () => {
@@ -209,13 +205,12 @@ describe("domain boundary", () => {
     expect(customized.instructions).toBe("只回答 Rivet 相关问题。");
   });
 
-  test("accepts assistant and coding as an explicit unique capability set", () => {
+  test("accepts explicit per-Agent limits", () => {
     expect(
       agentCreateSchema.parse({
         displayName: "Builder",
         instructions: "Help the group.",
         modelId: "openai:gpt-5",
-        capabilityPacks: ["assistant", "coding"],
         limits: {
           maxConcurrentTasks: 4,
           maxChildAgentsPerTask: null,
@@ -225,7 +220,6 @@ describe("domain boundary", () => {
         },
       }),
     ).toMatchObject({
-      capabilityPacks: ["assistant", "coding"],
       limits: {
         maxConcurrentTasks: 4,
         maxChildAgentsPerTask: null,
@@ -236,42 +230,12 @@ describe("domain boundary", () => {
     });
   });
 
-  test("defaults coding execution to background and validates foreground mode", () => {
-    const base = {
-      displayName: "Builder",
-      instructions: "Help the group.",
-      modelId: "openai:gpt-5",
-      capabilityPacks: ["assistant", "coding"],
-    } as const;
-
-    expect(agentCreateSchema.parse(base).codingExecutionMode).toBe("background");
-    expect(
-      agentCreateSchema.parse({
-        ...base,
-        codingExecutionMode: "foreground",
-      }).codingExecutionMode,
-    ).toBe("foreground");
-    expect(() =>
-      agentCreateSchema.parse({
-        ...base,
-        codingExecutionMode: "later",
-      }),
-    ).toThrow();
-  });
-
-  test("rejects empty, duplicate, unknown, and invalid Agent authority", () => {
+  test("rejects invalid Agent limits", () => {
     const base = {
       displayName: "Builder",
       instructions: "Help the group.",
       modelId: "openai:gpt-5",
     };
-    expect(() => agentCreateSchema.parse({ ...base, capabilityPacks: [] })).toThrow();
-    expect(() =>
-      agentCreateSchema.parse({ ...base, capabilityPacks: ["coding", "coding"] }),
-    ).toThrow();
-    expect(() =>
-      agentCreateSchema.parse({ ...base, capabilityPacks: ["assistant", "deploy"] }),
-    ).toThrow();
     for (const invalid of [0, -1, 1.5]) {
       expect(() =>
         agentCreateSchema.parse({

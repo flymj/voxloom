@@ -1,17 +1,17 @@
 import { servicePortrait, serviceProfileSummary } from "./service-profile.ts";
 import { button, el, note } from "../../ui/dom.ts";
 import { dataTable, emptyState, masterDetail, pageShell, statusBadge } from "../../ui/index.ts";
-import { capabilityLabel, kindName, type AgentDraft, type AgentRecord } from "./model.ts";
+import { kindName, type AgentDraft, type AgentRecord } from "./model.ts";
 
 export interface ListFilters { search: string; kind: string; enabled: string }
 
-/** 「能力包」 column text: local Agents list their packs, remote kinds name the kind. */
-export function packsText(agent: Pick<AgentDraft, "kind" | "capabilityPacks">): string {
-  return agent.kind === "local" ? agent.capabilityPacks.map(capabilityLabel).join(" · ") : kindName(agent.kind);
+/** 「类型」 column text (R11: Agents no longer carry capability packs). */
+export function kindText(agent: Pick<AgentDraft, "kind">): string {
+  return kindName(agent.kind);
 }
 
 /**
- * Agents list (spec §6.2): table 名称 | 状态 | 模型 | 能力包 | 用于会话, a summary pane for the selected row with
+ * Agents list (spec §6.2): table 名称 | 状态 | 模型 | 类型 | 用于会话, a summary pane for the selected row with
  * 编辑 / 配置助手 / 停用, and 创建 Agent as the one primary action. Shared by participants and the operator
  * (the operator also gets 删除 through `remove`). Never redirects into an editor.
  */
@@ -50,7 +50,7 @@ export function createAgentList(filters: ListFilters, actions: {
       } },
       { key: "state", label: "状态", render: agent => statusBadge(agent.enabled ? "ok" : "neutral", agent.enabled ? "已启用" : "已停用") },
       { key: "model", label: "模型", render: agent => agent.kind === "local" ? agent.modelId : kindName(agent.kind) },
-      { key: "packs", label: "能力包", render: agent => packsText(agent) },
+      { key: "kind", label: "类型", render: agent => kindText(agent) },
       { key: "sessions", label: "用于会话", render: sessions },
     ],
     rows: [], rowId: agent => agent.agentId, empty: emptyBox,
@@ -98,7 +98,7 @@ export function createAgentList(filters: ListFilters, actions: {
     const props = el("dl", "properties");
     const count = actions.sessionCount?.(agent.agentId);
     const rows: Array<[string, string]> = [
-      ["能力包", packsText(agent)], ["Skill", agent.skills.length ? `${agent.skills.length} 个 · ${agent.skills.map(skill => skill.name).join("、")}` : "未启用"],
+      ["类型", kindText(agent)], ["Skill", agent.skills.length ? `${agent.skills.length} 个 · ${agent.skills.map(skill => skill.name).join("、")}` : "未启用"],
       ["MCP", `${agent.mcpServers?.length ?? 0} 个`], ["知识库", agent.knowloomKbs.length ? `${agent.knowloomKbs.length} 个` : "未关联"],
       ...(actions.sessionCount ? [["用于会话", count === null || count === undefined ? "—" : `${count} 个`] as [string, string]] : []),
       ["修订", "v" + agent.revision], ...(agent.kind === "local" ? [["对外发布（A2A）", agent.a2aPublished ? "已发布" : "未发布"] as [string, string]] : []),

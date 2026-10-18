@@ -203,7 +203,7 @@ test("M6 per-call checks: rebind revokes; A→B→A refuses A's old grant (epoch
   // No grant for an unknown origin.
   expect(await refusal(h.invoke("recall", {}, { clientRequestId: "voxloom:unknown" }))).toBe("run_not_eligible");
   // A → B: the old continuation (Runtime-issued id, same origin) is refused and the grant is revoked.
-  const agentB = h.fixture.registry.createAgent({ displayName: "B", instructions: "B", modelId: "fixture:model", capabilityPacks: ["assistant"] });
+  const agentB = h.fixture.registry.createAgent({ displayName: "B", instructions: "B", modelId: "fixture:model" });
   h.rebind(agentB.agentId);
   expect(h.fixture.registry.getHostCapabilityGrant(origin, GROUP_MEMORY_CAPABILITY)!.revokedAt).not.toBeNull();
   expect(await refusal(h.invoke("recall", {}, { clientRequestId: "resend:1", origin }))).toBe("stale_binding");
@@ -233,7 +233,7 @@ test("M6 Plan→Build successor inherits the original epochs and is refused afte
   expect(proposed).toMatchObject({ status: "pending" });
   // The successor has no grant row of its own: authority is the original one, epochs unchanged.
   expect(h.fixture.registry.getHostCapabilityGrant("transition:build-1", GROUP_MEMORY_CAPABILITY)).toBeNull();
-  const other = h.fixture.registry.createAgent({ displayName: "B", instructions: "B", modelId: "fixture:model", capabilityPacks: ["assistant"] });
+  const other = h.fixture.registry.createAgent({ displayName: "B", instructions: "B", modelId: "fixture:model" });
   h.rebind(other.agentId);
   expect(await refusal(h.invoke("recall", {}, successor))).toBe("stale_binding");
 }, 60_000);
@@ -337,7 +337,7 @@ test("M6 coding task: the grant takes source_forget_epoch from the task record, 
     actorId: "alice", actorDisplayName: "alice", request: "写个脚本", requestDigest: "fixture-digest",
     agentId: agent.agentId, agentRevision: agent.revision,
     agentSnapshot: { displayName: agent.displayName, instructions: agent.instructions, modelId: agent.modelId, thinkingEffort: null,
-      capabilityPacks: ["coding"], codingExecutionMode: "background", limits: agent.limits, discloseCodePaths: false },
+      limits: agent.limits, discloseCodePaths: false },
     agentSnapshotDigest: "snapshot-digest", codingWorkspaceId: "fixture-coding-workspace", codingWorkspaceRevision: 1,
     codingWorkspaceRootDigest: "root-digest", authoritySnapshot: { capabilities: ["coding"], requiresWrite: false,
       limits: agent.limits, toolCatalogDigest: "tools-digest", knowledgeRevisions: [] },

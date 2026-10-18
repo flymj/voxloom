@@ -761,7 +761,7 @@ test("an older Agent snapshot reads back with safe defaults", () => {
   const databasePath = value.store.paths.database;
   value.store.close();
 
-  // The row is what an older build wrote: no disclosure key, no execution mode.
+  // The row is what an older build wrote: no disclosure key (R11: execution mode is a task field, not an Agent one).
   // Nothing migrates the JSON itself, so the reader is the only place the record
   // type's promise can be kept.
   const raw = new Database(databasePath, { strict: true });
@@ -783,7 +783,7 @@ test("an older Agent snapshot reads back with safe defaults", () => {
   });
   const restored = reopened.getCodingTask(taskId)!.agentSnapshot;
   expect(restored.discloseCodePaths).toBe(false);
-  expect(restored.codingExecutionMode).toBe("background");
+  expect(restored).not.toHaveProperty("codingExecutionMode");
   expect(restored.thinkingEffort).toBeNull();
   reopened.close();
 });
@@ -865,8 +865,6 @@ function legacyTask(
       instructions: "Help",
       modelId: "model-1",
       thinkingEffort: null,
-      capabilityPacks: ["coding"],
-      codingExecutionMode: "background",
       limits: {
         maxConcurrentTasks: null,
         maxChildAgentsPerTask: null,

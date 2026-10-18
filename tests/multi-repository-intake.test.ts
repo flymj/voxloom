@@ -5,8 +5,8 @@ import { makeDispatchFixture } from "./helpers/dispatch-fixture.ts";
 
 function fixture() {
   const f = makeDispatchFixture();
-  const a = f.bind("alpha", "Builder", "Inspect selected repositories", { capabilityPacks: ["assistant", "coding"], codingWorkspace: true });
-  const b = f.bind("bravo", "Other", "Other conversation", { capabilityPacks: ["coding"], codingWorkspace: true });
+  const a = f.bind("alpha", "Builder", "Inspect selected repositories", { codingWorkspace: true });
+  const b = f.bind("bravo", "Other", "Other conversation", { codingWorkspace: true });
   const installation = f.registry.rebindInstallation(a.installationId, a.agentId, a.revision, { repositoryBindings: [
     { codingWorkspaceId: a.codingWorkspaceId!, isDefault: true },
     { codingWorkspaceId: b.codingWorkspaceId!, accessMode: "read_only" },

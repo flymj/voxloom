@@ -43,6 +43,15 @@ describe("operator routes follow the feature list", () => {
     expect(land("#health/announcements")).toBe("#health");
     expect(parseRoute("#health/runs", "operator")).toMatchObject({ key: "healthRuns" });
   });
+  test("R11: the 代码仓库 page follows the coding-pipeline feature", () => {
+    setEnabledFeatures([]);
+    expect(pageEnabled("workspaces")).toBe(false);
+    expect(land("#supply/repositories")).toBe("#supply");
+    expect(land("#workspaces")).toBe("#supply");
+    setEnabledFeatures(["coding-pipeline"]);
+    expect(pageEnabled("workspaces")).toBe(true);
+    expect(land("#supply/repositories")).toBe("#supply/repositories");
+  });
   test("each feature unlocks only its own pages", () => {
     setEnabledFeatures(["teams"]);
     expect(land("#teams")).toBe("#teams");

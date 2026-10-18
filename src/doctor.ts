@@ -1,5 +1,5 @@
 import { counterTotal } from "./telemetry/process-counters.ts";
-import { enabledFeatures } from "./config/features.ts";
+import { enabledFeatures, withFeatures } from "./config/features.ts";
 import { llmGateway } from "@aerie/agent-core";
 import { resolveLocalExecution } from "./config/local-execution.ts";
 import {
@@ -966,14 +966,11 @@ async function deepCodingChecks(input: {
     displayName: "Doctor coding capability",
     instructions: "Build and verify.",
     modelId: "fixture:model",
-    capabilityPacks: ["assistant", "coding"],
   });
   const foregroundCodingAgent = registry.createAgent({
     displayName: "Doctor foreground coding capability",
     instructions: "Build and verify in the current conversation.",
     modelId: "fixture:model",
-    capabilityPacks: ["assistant", "coding"],
-    codingExecutionMode: "foreground",
   });
   const codeRootA = join(root, "doctor-code-a");
   const codeRootB = join(root, "doctor-code-b");
@@ -1407,6 +1404,7 @@ async function deepCodingChecks(input: {
       source: "model",
     },
     backgroundAcknowledgement: "doctor background acknowledgement",
+    executionMode: "foreground",
     workerId: "doctor-crashed-foreground",
     leaseMs: 10,
     admittedAt: 40_000,
@@ -1469,7 +1467,6 @@ async function deepCodingChecks(input: {
 
   const checks = {
     agentCapabilityDefaults:
-      JSON.stringify(defaultAgent.capabilityPacks) === JSON.stringify(["assistant"]) &&
       Object.values(defaultAgent.limits).every((value) => value === null),
     runtimeAuthorityIsolation:
       assistantInputs.length === 1 &&
@@ -1590,13 +1587,11 @@ async function deepVerticalLoop(paths: VoxLoomPaths): Promise<DeepVerticalLoopRe
       displayName: "Doctor A",
       instructions: "A",
       modelId: "fixture:model",
-      capabilityPacks: ["assistant"],
     });
     const groupAgentB = registry.createAgent({
       displayName: "Doctor B",
       instructions: "B",
       modelId: "fixture:model",
-      capabilityPacks: ["assistant"],
     });
     registry.configureConnection(
       "doctor-connection",
@@ -1920,13 +1915,14 @@ async function deepVerticalLoop(paths: VoxLoomPaths): Promise<DeepVerticalLoopRe
     ) {
       throw new Error("deep workspace retention boundary is not isolated");
     }
-    const codingChecks = await deepCodingChecks({
+    // The fixtures below exercise the coding pipeline itself, so they run with the feature on whatever this build enables.
+    const codingChecks = await withFeatures([...new Set([...enabledFeatures(), "coding-pipeline" as const])], () => deepCodingChecks({
       root: deepRoot,
       registry,
       workspaces,
-      runtime,
+      runtime: runtime!,
       connectionId: "doctor-connection",
-    });
+    }));
     return {
       runtime: runtime.identity(),
       runtimeOutputProjection: "passed",
@@ -1981,7 +1977,6 @@ function prepareDoctorProcessRestart(paths: VoxLoomPaths): void {
       displayName: "Doctor restart Agent",
       instructions: "Answer the restart fixture.",
       modelId: "fixture:model",
-      capabilityPacks: ["assistant"],
     });
     registry.configureConnection(
       "doctor-restart-connection",
@@ -2285,7 +2280,8 @@ export async function runDoctor(
     }
   } else if (deep) {
     try {
-      const deepResult = await deepVerticalLoop(paths);
+      // The general-Agent fixtures run as the default build does (no coding pipeline); deepCodingChecks switches it on for itself.
+      const deepResult = await withFeatures(enabledFeatures().filter(feature => feature !== "coding-pipeline"), () => deepVerticalLoop(paths));
       runtime = deepResult.runtime;
       runtimeOutputProjection = deepResult.runtimeOutputProjection;
       messageLifecycle = deepResult.messageLifecycle;

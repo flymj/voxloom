@@ -82,7 +82,6 @@ test("feedback cannot cross connection ownership", async () => {
 test("coding result feedback links delivery, attempt, and immutable result", async () => {
   const fixture = makeDispatchFixture();
   const installation = fixture.bind("group-coding-feedback", "Builder", "Build", {
-    capabilityPacks: ["coding"],
     codingWorkspace: true,
   });
   const inboxId = fixture.acceptMention(
@@ -264,7 +263,6 @@ test("coding result feedback links delivery, attempt, and immutable result", asy
 test("failure-card feedback links null result and creates no knowledge hint", async () => {
   const fixture = makeDispatchFixture();
   const installation = fixture.bind("group-failed-feedback", "Builder", "Build", {
-    capabilityPacks: ["coding"],
     codingWorkspace: true,
   });
   const inboxId = fixture.acceptMention(

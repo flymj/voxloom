@@ -30,16 +30,8 @@ import {
 import { PublicPathPolicy } from "../presentation/public-path-policy.ts";
 import { machinePathRoots } from "../config/paths.ts";
 
-const CODING_ONLY_CLARIFICATION =
-  "这个 Agent 当前只启用了编程能力。请把需求描述成明确的编程任务，例如在已绑定代码仓中完成修改、检查或测试。";
 const CODING_WORKSPACE_UNAVAILABLE =
   "我判断这是一个编程任务，但当前会话还没有绑定可用的代码工作区。请管理员完成绑定后再试。";
-const DELEGATE_UNAVAILABLE_CLARIFICATION =
-  "我判断这件事需要交给远端执行者，但现在无法确认它可用，因此还没有执行你的请求。请稍后重试；如果你更希望我在本地处理，请告诉我可以接受本地只读检查。";
-const INTAKE_SERVICE_FAILURE_MESSAGE =
-  "这次不是你的问题描述不清，而是我在判断应直接回答还是进入代码任务时失败了，尚未执行你的请求。请稍后直接重试，原问题无需重新表述。";
-const LEGACY_LOW_CONFIDENCE_QUESTION =
-  "我还不能确定你希望我直接回答、只读检查绑定代码，还是修改代码。建议先按只读检查处理；如果要修改，请告诉我具体目标。";
 const ABSOLUTE_READ_ONLY_MARKERS =
   /(?:只读|不(?:要|需|需要|能|得)?(?:做|进行)?(?:任何|全部|所有)(?:修改|改动|变更|写入)|禁止(?:任何)?(?:修改|改动|变更|写入)|\bread[ -]?only\b|\b(?:do not|don't|without) (?:make|making|perform|performing)?\s*(?:any|all) (?:changes?|writes?|modifications?)\b|\bno (?:changes?|writes?|modifications?) (?:at all\b|to (?:the )?(?:code|source|repository|repo|project|workspace|files?)\b))/iu;
 const ENGLISH_WRITE_ACTION =
@@ -191,6 +183,8 @@ export class IntakeRouter {
       localExecutionDisabled?: boolean;
       /** The dispatcher runs unbound coding conversations against the Agent's own working directories. */
       agentWorkspaces?: boolean;
+      /** R11: a pipeline-level setting, no longer an Agent field; production never sets it (background). */
+      executionMode?: "background" | "foreground";
     } = {},
   ) {
     this.delegateProbe = delegateProbe;
@@ -217,10 +211,11 @@ export class IntakeRouter {
     const { installation, inbox, agent, now, workspace } = input;
     const inputEpoch = input.sourceForgetEpoch;
     const commands = new IntakeDecisionCommandService(workspace, { now: () => now });
-    const existing = this.codingTasks.existingForInbox(
-      installation,
-      inbox.inboxId,
-    );
+    // R11: with the coding-pipeline feature off no request ever becomes a coding route.
+    const coding = featureEnabled("coding-pipeline");
+    const existing = coding
+      ? this.codingTasks.existingForInbox(installation, inbox.inboxId)
+      : null;
     if (existing !== null) {
       if (
         inbox.attemptCount > 1 &&
@@ -274,9 +269,7 @@ export class IntakeRouter {
             ),
       };
     }
-    const assistant = agent.capabilityPacks.includes("assistant");
-    const coding = agent.capabilityPacks.includes("coding");
-    if (assistant && !coding) {
+    if (!coding) {
       return { kind: "assistant" };
     }
 
@@ -288,7 +281,7 @@ export class IntakeRouter {
       const workspace = this.registry.getCodingWorkspace(binding.codingWorkspaceId);
       return workspace === null || !workspace.enabled ? [] : [{ ...binding, workspace }];
     });
-    const agentWorkspaceAvailable = this.options.agentWorkspaces === true && coding && agent.kind === "local" &&
+    const agentWorkspaceAvailable = this.options.agentWorkspaces === true && agent.kind === "local" &&
       codingWorkspace === null && installation.repositoryBindings.length === 0;
     const pathPolicy = new PublicPathPolicy({
       roots: repositories.map(item => ({ path: item.workspace.rootPath, displayName: item.workspace.displayName })),
@@ -323,7 +316,6 @@ export class IntakeRouter {
       modelId: agent.modelId,
       message: inbox.event.text,
       currentTime: now,
-      capabilityPacks: agent.capabilityPacks,
       codingWorkspace: agentWorkspaceAvailable
         ? { available: true, displayName: "Agent 默认工作目录" }
         : {
@@ -342,7 +334,7 @@ export class IntakeRouter {
         ? {}
         : { attachments: input.attachments }),
     }, {
-      codingExecutionMode: agent.codingExecutionMode,
+      codingExecutionMode: this.options.executionMode ?? "background",
       inboxAttemptNumber: Math.max(1, inbox.attemptCount),
       maxInboxAttempts: this.briefBudget.maxInboxAttempts ?? 3,
       sourceForgetEpoch: inputEpoch,
@@ -350,32 +342,14 @@ export class IntakeRouter {
     // L8 step 3: a recorded (or replayed) decision keeps its own frozen epoch.
     const decisionEpoch = record.state === "recorded" ? record.sourceForgetEpoch : inputEpoch;
     if (record.state === "failed") {
-      if (assistant) {
-        return { kind: "assistant" };
-      }
-      return {
-        kind: "clarification",
-        message: record.failureClass === "low_confidence"
-          ? LEGACY_LOW_CONFIDENCE_QUESTION
-          : INTAKE_SERVICE_FAILURE_MESSAGE,
-        sourceForgetEpoch: decisionEpoch,
-      };
+      return { kind: "assistant" };
     }
     const decision = record.decision;
     if (decision.status === "clarification_required") {
       return { kind: "clarification", message: decision.question, sourceForgetEpoch: decisionEpoch };
     }
     if (decision.route === "sync_answer") {
-      return assistant
-        ? { kind: "assistant" }
-        : { kind: "refusal", message: CODING_ONLY_CLARIFICATION, sourceForgetEpoch: decisionEpoch };
-    }
-    if (!coding) {
-      throw new RuntimeHostError(
-        "runtime_contract_invalid",
-        "Runtime selected a capability the Agent does not grant",
-        false,
-      );
+      return { kind: "assistant" };
     }
     if (decision.route === "remote_delegate") {
       const delegateAgent = this.registry.getAgent(decision.delegateAgentId);
@@ -394,11 +368,8 @@ export class IntakeRouter {
         // workspace below does and refuse. The fallback is not the route this
         // decision names: remote_delegate maps to async_coding
         // (intake-model.ts:267), whereas {kind:"assistant"} is the sync_answer
-        // shape. The facade answers inline rather than delegating — and when it
-        // grants no assistant capability at all, it clarifies instead.
-        return assistant
-          ? { kind: "assistant" }
-          : { kind: "clarification", message: DELEGATE_UNAVAILABLE_CLARIFICATION, sourceForgetEpoch: decisionEpoch };
+        // shape. The facade answers inline rather than delegating.
+        return { kind: "assistant" };
       }
       if (
         inbox.event.conversationKind !== "group" &&
@@ -486,6 +457,7 @@ export class IntakeRouter {
       sourceForgetEpoch: decisionEpoch,
       brief: decision.brief,
       backgroundAcknowledgement: acknowledgement,
+      ...(this.options.executionMode === undefined ? {} : { executionMode: this.options.executionMode }),
       workerId: this.worker.workerId,
       leaseMs: this.worker.leaseMs,
       requiresWrite,
@@ -506,7 +478,7 @@ export class IntakeRouter {
       ...(referenceResultIds.length === 0 ? {} : { referenceResultIds }),
       admittedAt: now,
     });
-    let message = taskAgent.codingExecutionMode === "foreground"
+    let message = this.options.executionMode === "foreground"
       ? renderCodingTaskForegroundPreamble(decision.brief)
       : acknowledgement;
     if (admitted.disposition === "foreground_deferred") {

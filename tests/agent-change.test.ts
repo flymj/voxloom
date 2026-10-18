@@ -8,9 +8,8 @@ const base: AgentLike = {
   displayName: "A", serviceProfile: { portrait: "engineering", specialty: "", tagline: "", intro: "", example: "" },
   instructions: "do", dreamTime: null, modelId: "m:1", memoryModelId: null, thinkingEffort: "medium",
   limits: { maxConcurrentTasks: 4, maxChildAgentsPerTask: null, maxTaskRuntimeSeconds: 600, maxChildRuntimeSeconds: null, maxToolCallsPerTask: 50 },
-  skills: [{ name: "alpha", digest }], knowloomKbs: ["kb1"], capabilityPacks: ["assistant"],
-  discloseKnowledgeSources: false, discloseCodePaths: false, pzoneAccess: "registered",
-  codingExecutionMode: "background", a2aPublished: false,
+  skills: [{ name: "alpha", digest }], knowloomKbs: ["kb1"], discloseKnowledgeSources: false, discloseCodePaths: false, pzoneAccess: "registered",
+  a2aPublished: false,
   workspaceDirectories: [{ kind: "home", path: "", access: "read_write", isDefault: true }],
   mcpServers: [],
   kind: "local", qcaAgentId: "", qcaEnvironmentId: "", a2aCardUrl: "", a2aAuth: "none", a2aSkills: [], enabled: true,
@@ -27,21 +26,17 @@ test("always-direct fields", () => {
     .toEqual({ displayName: "direct", instructions: "direct", dreamTime: "direct", serviceProfile: "direct" });
 });
 
-test("knowloomKbs, capabilityPacks and skills: add confirms, remove is direct", () => {
+test("knowloomKbs and skills: add confirms, remove is direct", () => {
   expect(tiers({ knowloomKbs: ["kb1", "src:kb2"] })).toEqual({ "knowloomKbs+:src:kb2": "confirm" });
   expect(tiers({ knowloomKbs: [] })).toEqual({ "knowloomKbs-:kb1": "direct" });
-  expect(tiers({ capabilityPacks: ["assistant", "coding"] })).toEqual({ "capabilityPacks+:coding": "confirm" });
-  expect(tiers({ capabilityPacks: ["coding"] })).toEqual({ "capabilityPacks+:coding": "confirm", "capabilityPacks-:assistant": "direct" });
   expect(tiers({ skills: [...base.skills, { name: "beta", digest }] })).toEqual({ "skills+:beta": "confirm" });
   expect(tiers({ skills: [] })).toEqual({ "skills-:alpha": "direct" });
   expect(tiers({ skills: [{ name: "alpha", digest: "b".repeat(64) }] })).toEqual({ "skills~:alpha": "confirm" });
 });
 
-test("model ids and coding mode always confirm", () => {
+test("model ids always confirm", () => {
   expect(tiers({ modelId: "m:2" })).toEqual({ modelId: "confirm" });
   expect(tiers({ memoryModelId: "m:3" })).toEqual({ memoryModelId: "confirm" });
-  expect(tiers({ codingExecutionMode: "foreground" })).toEqual({ codingExecutionMode: "confirm" });
-  expect(tiers({ codingExecutionMode: "background" }, { ...base, codingExecutionMode: "foreground" })).toEqual({ codingExecutionMode: "confirm" });
 });
 
 test("thinkingEffort: raise confirms, lower is direct, null is lowest and auto highest", () => {

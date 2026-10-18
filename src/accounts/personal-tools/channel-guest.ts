@@ -102,8 +102,8 @@ export function createChannelGuestAnswer(options: ChannelGuestOptions): (input: 
         if (intake.ingressRobotCode !== null && intake.ingressRobotCode !== undefined && intake.ingressRobotCode !== connection.robotCode) return deny();
         const current = registry!.getAgent(intake.agentId);
         const agent = registry!.resolveInstallationAgent(installation);
-        if (!current?.enabled || current.kind !== "local" || !current.capabilityPacks.includes("assistant")
-          || !agent?.enabled || agent.kind !== "local" || !agent.capabilityPacks.includes("assistant") || agent.revision !== intake.agentRevision) return deny();
+        if (!current?.enabled || current.kind !== "local"
+          || !agent?.enabled || agent.kind !== "local" || agent.revision !== intake.agentRevision) return deny();
         const kbIds = agent.knowloomKbs.filter(id => isScopeKbId(id) && current.knowloomKbs.includes(id));
         return { agent, installation, kbIds, version: JSON.stringify([connection.clientId, connection.robotCode, connection.revision,
           connection.secretGeneration, installation.revision, installation.bindingEpoch, current.revision, agent.revision, kbIds]) };

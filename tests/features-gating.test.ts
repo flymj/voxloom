@@ -42,7 +42,7 @@ function fixture() {
   return { dir, paths, registry, service };
 }
 
-const qca = { displayName: "Q", kind: "qca" as const, capabilityPacks: ["coding" as const], qcaAgentId: "agent_x", qcaEnvironmentId: "env_x", modelId: "qca:remote" };
+const qca = { displayName: "Q", kind: "qca" as const, qcaAgentId: "agent_x", qcaEnvironmentId: "env_x", modelId: "qca:remote" };
 
 describe("channel adapters", () => {
   test("the supervisor never connects a disabled provider and marks it provider_disabled", async () => {
@@ -193,5 +193,68 @@ describe("CLI", () => {
     await withFeatures([], async () => {
       expect((await runCli(["--data-dir", dir, "version"])).stdout).toContain("features: none");
     });
+  });
+});
+
+describe("coding-pipeline", () => {
+  async function console() {
+    const dir = root();
+    const host = await startAdminConsole({ paths: resolvePaths(dir), port: 0, runtimeConfig: async () => ({ ok: true }) });
+    cleanups.push(() => host.stop());
+    const get = (path: string) => fetch(host.origin + path, { headers: { authorization: `Bearer ${host.token}`, origin: host.origin } });
+    return { get };
+  }
+
+  test("its admin routes answer 404 feature_disabled when off and are served when on", async () => {
+    const { get } = await console();
+    await withFeatures(["routines", "ops"], async () => {
+      for (const path of ["/api/admin/v1/coding", "/api/admin/v1/coding-workspaces", "/api/admin/v1/nodes", "/api/admin/v1/workspace-pools", "/api/admin/v1/jobs", "/api/admin/v1/leases"]) {
+        const response = await get(path);
+        expect({ path, status: response.status }).toEqual({ path, status: 404 });
+        expect(await response.json()).toMatchObject({ code: "feature_disabled", feature: "coding-pipeline", message: FEATURE_DISABLED_MESSAGE });
+      }
+    });
+    await withFeatures(["coding-pipeline"], async () => {
+      expect((await get("/api/admin/v1/coding-workspaces")).status).toBe(200);
+    });
+  });
+
+  test("the coding, coding-workspace, node, workspace-pool, job and lease CLI groups exit 2 when off", async () => {
+    const dir = root();
+    await withFeatures(["routines", "ops", "teams"], async () => {
+      for (const argv of [["coding", "list"], ["coding-workspace", "list"], ["node", "list"], ["workspace-pool", "list"], ["job", "list"], ["lease", "list"]]) {
+        const result = await runCli(["--data-dir", dir, ...argv]);
+        expect({ argv, code: result.code, stderr: result.stderr }).toEqual({ argv, code: 2, stderr: FEATURE_DISABLED_MESSAGE });
+      }
+    });
+    await withFeatures(["coding-pipeline"], async () => {
+      expect((await runCli(["--data-dir", dir, "init"])).code).toBe(0);
+      expect((await runCli(["--data-dir", dir, "coding-workspace", "list"])).stderr).not.toBe(FEATURE_DISABLED_MESSAGE);
+      // job / lease / node / workspace-pool also belong to routines.
+      expect((await runCli(["--data-dir", dir, "node", "list"])).stderr).toBe(FEATURE_DISABLED_MESSAGE);
+    });
+    await withFeatures(["coding-pipeline", "routines"], async () => {
+      for (const argv of [["node", "list"], ["workspace-pool", "list"], ["job", "list"], ["lease", "list"]]) {
+        expect((await runCli(["--data-dir", dir, ...argv])).stderr).not.toBe(FEATURE_DISABLED_MESSAGE);
+      }
+    });
+  });
+
+  test("AppHost starts no coding task scheduler, runner or executor router without the feature", async () => {
+    const paths = resolvePaths(root(), { VOXLOOM_CODING_EXECUTOR: "runtime" });
+    const { AppHost } = await import("../src/app.ts");
+    const off = await withFeatures([], () => AppHost.start(paths, { workbench: { hostname: "127.0.0.1", port: 0 } }));
+    try {
+      expect(off.codingPipelineStarted).toBe(false);
+      expect(off.readiness.codingExecutor.status).toBe("unused");
+    } finally {
+      await off.close();
+    }
+    const on = await withFeatures(["coding-pipeline"], () => AppHost.start(resolvePaths(root(), { VOXLOOM_CODING_EXECUTOR: "runtime" }), { workbench: { hostname: "127.0.0.1", port: 0 } }));
+    try {
+      expect(on.codingPipelineStarted).toBe(true);
+    } finally {
+      await on.close();
+    }
   });
 });

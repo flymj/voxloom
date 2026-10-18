@@ -453,7 +453,7 @@ test("session lists teams with coordinator, openable members and last message, f
   const leaf = value.alice.leaf;
   const lead = value.alice.agent;
   const coder = leaf.registry.createAgent({ displayName: "研发助手", modelId: "fixture:model" });
-  const remote = leaf.registry.createAgent({ displayName: "远端", modelId: "fixture:model", capabilityPacks: ["coding"], kind: "qca", qcaAgentId: "agent_00o8tennlspa8gg24bn9", qcaEnvironmentId: "env_00o8t90v62cxtaibrvv3" });
+  const remote = leaf.registry.createAgent({ displayName: "远端", modelId: "fixture:model", kind: "qca", qcaAgentId: "agent_00o8tennlspa8gg24bn9", qcaEnvironmentId: "env_00o8t90v62cxtaibrvv3" });
   const team = leaf.registry.createTeam({ name: "产品组", coordinator: { ownerAccountId: owner, agentId: lead.agentId }, members: [
     { ref: { ownerAccountId: owner, agentId: coder.agentId }, role: "研发" },
     { ref: { ownerAccountId: owner, agentId: remote.agentId }, role: "远端" },

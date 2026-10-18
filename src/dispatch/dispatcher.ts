@@ -31,6 +31,7 @@ import {
   RuntimeHostError,
   type ForegroundSessionFacts,
   type GenericRunInput,
+  type RuntimeCapability,
   type RuntimeRunOptions,
   type RuntimeRunResult,
 } from "../runtime/runtime-host.ts";
@@ -71,6 +72,7 @@ import { KnowledgeRetriever } from "../knowledge/retriever.ts";
 import { M4_PRE_SESSION_INVALIDATION_MARKER } from "../storage/registry.ts";
 import { resolveSourceEpoch, sourceEpochSources } from "../knowledge/source-epoch.ts";
 import { ForgetEpochChangedError } from "../runtime/runtime-host.ts";
+import { featureEnabled } from "../config/features.ts";
 import {
   candidateConfirmationMessage,
   fallbackKnowledgeObservation,
@@ -228,6 +230,8 @@ export interface DispatcherDependencies {
   sharedSkills?: { grants: GrantResolver | null; hostAccountId: string; localAccountId?: string | undefined };
   codingExecutorIdentity?: string;
   codingExecutorCapabilities?: CodingRuntimePort["capabilities"];
+  /** Test/pipeline seam (R11): the Agent no longer has a coding execution mode; unset means background. */
+  codingExecutionMode?: "background" | "foreground";
   codingBriefTimeoutMs?: number;
   codingBriefSettlementMarginMs?: number;
   qcaDelegateProbe?: QcaDelegateProbe;
@@ -405,7 +409,9 @@ export class Dispatcher {
     this.#maxConcurrentInbox = typeof maxConcurrentInbox === "function"
       ? maxConcurrentInbox
       : () => maxConcurrentInbox ?? DEFAULT_DISPATCH_CONCURRENCY;
-    this.#codingTasks = dependencies.workspaces === undefined
+    // R11: with the coding-pipeline feature off the Dispatcher owns no coding task service, coordinator or intake router.
+    const codingPipeline = featureEnabled("coding-pipeline");
+    this.#codingTasks = dependencies.workspaces === undefined || !codingPipeline
       ? null
       : new CodingTaskService(dependencies.registry, dependencies.workspaces, {
           executorKind: dependencies.codingExecutorKind ?? "runtime",
@@ -414,7 +420,7 @@ export class Dispatcher {
           knownSecrets: this.#knownSecrets,
         });
     this.#codingCoordinator =
-      dependencies.workspaces === undefined || dependencies.codingExecutor === undefined
+      dependencies.workspaces === undefined || dependencies.codingExecutor === undefined || !codingPipeline
         ? null
         : new CodingTaskExecutionCoordinator({
             registry: dependencies.registry,
@@ -444,6 +450,7 @@ export class Dispatcher {
             {
               localExecutionDisabled: dependencies.localExecutionDisabled === true,
               agentWorkspaces: dependencies.paths !== undefined,
+              ...(dependencies.codingExecutionMode === undefined ? {} : { executionMode: dependencies.codingExecutionMode }),
             },
           );
   }
@@ -1036,10 +1043,7 @@ export class Dispatcher {
           (event.attachments ?? []).length === 0
         ? []
         : inboundAttachments;
-      if (!publicReadConversation && admission === null && event.provider !== "chat" && agent.capabilityPacks.includes("coding") && !hasPendingForegroundQuestion) {
-        if (this.#intake === null) {
-          throw new Error("coding-capable intake requires installation workspaces");
-        }
+      if (!publicReadConversation && admission === null && event.provider !== "chat" && featureEnabled("coding-pipeline") && this.#intake !== null && !hasPendingForegroundQuestion) {
         if (workspace === undefined) {
           throw new Error("coding-capable intake requires an installation workspace");
         }
@@ -1400,7 +1404,7 @@ export class Dispatcher {
           // collapsing it to an unbound read-only session that resolves no MCP
           // servers; the run anchors on the default binding through
           // repositoryScopeMembers below.
-          hasCoding: !publicReadConversation && event.provider !== "chat" && agent.capabilityPacks.includes("coding"),
+          mayWrite: !publicReadConversation && event.provider !== "chat",
           codingWorkspaceRoot: codingWorkspace !== null && codingWorkspace.enabled
             ? codingWorkspace.rootPath
             : null,
@@ -1409,11 +1413,11 @@ export class Dispatcher {
           const repository = this.#registry.getCodingWorkspace(binding.codingWorkspaceId);
           return repository?.enabled ? [{ repositoryId: repository.codingWorkspaceId, rootPath: repository.rootPath, accessMode: "read_only" as const }] : [];
         }) : [];
-        // Unbound conversation with a coding Agent: its configured working directories are the run scope.
+        // Unbound conversation: the Agent's configured working directories are the run scope.
         let agentWorkspaceScope: AgentWorkspaceRunScope | null = null;
         if (
           this.#paths !== undefined && codingWorkspace === null && installation.repositoryBindings.length === 0 &&
-          event.provider !== "chat" && agent.kind === "local" && agent.capabilityPacks.includes("coding") &&
+          event.provider !== "chat" && agent.kind === "local" &&
           !this.#localExecutionDisabled && !publicReadConversation
         ) {
           try {
@@ -1466,12 +1470,15 @@ export class Dispatcher {
         const skillLayers = this.#resolveSkillLayers({ agent, installation, event, publicReadConversation, chatPushIntent: chatPushIntent !== null });
         // One web-access decision per run; it is traced here (effective value and where it came from).
         const webAccess: WebAccessResolution = chatPushIntent === null ? this.#resolveRunWebAccess(installation) : { effective: false, source: "settings" };
+        const runCapabilities: readonly RuntimeCapability[] = publicReadConversation ? ["read"] : agentWorkspaceScope?.requestedCapabilities ?? authority.requestedCapabilities;
         const runTrace = trace;
         runTrace.step("authority.resolved", "运行身份已确定", authorityDetail(this.#runAuthority(installation, event)) as unknown as Record<string, unknown>);
         runTrace.step("run.prepared", "运行已准备", {
           model: agent.modelId,
           web_access: { effective: webAccess.effective, source: webAccess.source },
           skills: agent.skills.map(skill => skill.name),
+          capabilities: runCapabilities,
+          workspace: { dirs: agentWorkspaceScope?.directories.length ?? 0, write: runCapabilities.includes("write") },
           shared_skill_refs: skillLayers?.extraSkillScope?.refs.length ?? 0,
           mcp_servers: sharedRun?.serverIds ?? [],
           knowloom_kbs: chatPushIntent === null ? agent.knowloomKbs.length : 0,
@@ -1536,7 +1543,7 @@ export class Dispatcher {
                   skills: chatPushIntent === null ? agent.skills : [],
                   ...(skillLayers?.extraSkillScope == null ? {} : { extraSkillScope: skillLayers.extraSkillScope }),
                   ...(skillLayers?.groupSkillInstall == null ? {} : { groupSkillInstall: skillLayers.groupSkillInstall }),
-                  requestedCapabilities: publicReadConversation ? ["read"] : agentWorkspaceScope?.requestedCapabilities ?? authority.requestedCapabilities,
+                  requestedCapabilities: runCapabilities,
                   ...(agentWorkspaceScope !== null ? {
                     repositoryRoot: agentWorkspaceScope.repositoryRoot,
                     defaultRepositoryId: agentWorkspaceScope.defaultRepositoryId,

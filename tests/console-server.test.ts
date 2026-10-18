@@ -170,7 +170,7 @@ test("creates an Agent with built-in behavior through the admin API", async () =
   });
 });
 
-test("persists the Agent coding execution mode through the admin API", async () => {
+test("the removed capabilityPacks and codingExecutionMode keys are refused on create and update, and never returned", async () => {
   const value = fixture();
   const console = await startAdminConsole({
     paths: value.paths,
@@ -180,40 +180,32 @@ test("persists the Agent coding execution mode through the admin API", async () 
   });
   stops.push(console.stop);
 
+  for (const removed of [{ capabilityPacks: ["assistant", "coding"] }, { codingExecutionMode: "foreground" }]) {
+    const refused = await fetch(`${console.origin}/api/admin/v1/agents`, {
+      method: "POST",
+      headers: headers(console.origin),
+      body: JSON.stringify({ displayName: "Builder", modelId: "fixture:model", ...removed }),
+    });
+    expect(refused.status).toBe(400);
+  }
   const createdResponse = await fetch(`${console.origin}/api/admin/v1/agents`, {
     method: "POST",
     headers: headers(console.origin),
-    body: JSON.stringify({
-      displayName: "Foreground Builder",
-      modelId: "fixture:model",
-      capabilityPacks: ["coding"],
-      codingExecutionMode: "foreground",
-    }),
+    body: JSON.stringify({ displayName: "Builder", modelId: "fixture:model" }),
   });
-  const created = await createdResponse.json() as {
-    agentId: string;
-    revision: number;
-    codingExecutionMode: string;
-  };
   expect(createdResponse.status).toBe(201);
-  expect(created.codingExecutionMode).toBe("foreground");
+  const created = await createdResponse.json() as Record<string, unknown> & { agentId: string; revision: number };
+  expect(created).not.toHaveProperty("capabilityPacks");
+  expect(created).not.toHaveProperty("codingExecutionMode");
 
-  const updatedResponse = await fetch(
-    `${console.origin}/api/admin/v1/agents/${created.agentId}`,
-    {
+  for (const removed of [{ capabilityPacks: ["coding"] }, { codingExecutionMode: "foreground" }]) {
+    const refused = await fetch(`${console.origin}/api/admin/v1/agents/${created.agentId}`, {
       method: "PATCH",
       headers: headers(console.origin),
-      body: JSON.stringify({
-        expectedRevision: created.revision,
-        codingExecutionMode: "background",
-      }),
-    },
-  );
-  expect(updatedResponse.status).toBe(200);
-  expect(await updatedResponse.json()).toMatchObject({
-    codingExecutionMode: "background",
-    revision: created.revision + 1,
-  });
+      body: JSON.stringify({ expectedRevision: created.revision, ...removed }),
+    });
+    expect(refused.status).toBe(400);
+  }
 });
 
 test("creates and updates an Agent thinking effort through the admin API", async () => {
@@ -232,7 +224,6 @@ test("creates and updates an Agent thinking effort through the admin API", async
     body: JSON.stringify({
       displayName: "Reasoning Helper",
       modelId: "fixture:reasoner",
-      capabilityPacks: ["assistant"],
       thinkingEffort: "medium",
     }),
   });
@@ -267,7 +258,6 @@ test("persists per-Agent path disclosure through the admin API", async () => {
     body: JSON.stringify({
       displayName: "Open Books",
       modelId: "fixture:model",
-      capabilityPacks: ["assistant", "coding"],
       discloseKnowledgeSources: true,
       discloseCodePaths: true,
     }),
@@ -323,7 +313,7 @@ test("round-trips Agent workspace directories, status and the no-sandbox setting
   const base = `${console.origin}/api/admin/v1`;
   const created = await (await fetch(`${base}/agents`, {
     method: "POST", headers: headers(console.origin),
-    body: JSON.stringify({ displayName: "Dirs", modelId: "fixture:model", capabilityPacks: ["assistant", "coding"] }),
+    body: JSON.stringify({ displayName: "Dirs", modelId: "fixture:model" }),
   })).json() as { agentId: string; revision: number; workspaceDirectories: unknown[]; workspaceStatus: { directories: Array<{ kind: string; path: string }>; writeAllowed: boolean; reason: string } };
   expect(created.workspaceDirectories).toEqual([{ kind: "home", path: "", access: "read_write", isDefault: true }]);
   expect(created.workspaceStatus.directories[0]).toMatchObject({ kind: "home", path: join(value.paths.agentHomesDir, created.agentId) });
@@ -375,7 +365,6 @@ test("binds non-loopback listeners explicitly and enforces same-origin mutations
     displayName: "Console Agent",
     modelId: "fixture:model",
     instructions: "Answer.",
-    capabilityPacks: ["assistant"],
   });
   const foreignOrigin = await fetch(`${local}/api/admin/v1/agents`, {
     method: "POST",
@@ -439,7 +428,6 @@ test("fails closed on origin, content type, unknown fields, and stale revisions"
     displayName: "Console Agent",
     modelId: "fixture:model",
     instructions: "Answer.",
-    capabilityPacks: ["assistant"],
   });
 
   const wrongOrigin = await fetch(`${console.origin}/api/admin/v1/agents`, {
@@ -467,7 +455,7 @@ test("fails closed on origin, content type, unknown fields, and stale revisions"
   });
   expect(unknown.status).toBe(400);
 
-  const duplicateCapability = await fetch(
+  const removedCapabilities = await fetch(
     `${console.origin}/api/admin/v1/agents`,
     {
       method: "POST",
@@ -478,7 +466,7 @@ test("fails closed on origin, content type, unknown fields, and stale revisions"
       }),
     },
   );
-  expect(duplicateCapability.status).toBe(400);
+  expect(removedCapabilities.status).toBe(400);
 
   const oversizedName = await fetch(`${console.origin}/api/admin/v1/agents`, {
     method: "POST",
@@ -639,7 +627,6 @@ test("exposes revision-checked lifecycle actions", async () => {
       displayName: "Lifecycle Agent",
       modelId: "fixture:model",
       instructions: "Answer.",
-      capabilityPacks: ["assistant"],
     }),
   }).then(async (response) => await response.json()) as {
     agentId: string;
@@ -849,7 +836,6 @@ test("binds dream overrides and serves the dream journal through the API", async
     displayName: "Dream Agent",
     instructions: "Answer.",
     modelId: "fixture:model",
-    capabilityPacks: ["assistant"],
     dreamTime: "04:00",
   });
   registry.createConnection({

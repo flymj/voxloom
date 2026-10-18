@@ -11,7 +11,7 @@ function world() {
   registry.discover({ provider: "pzone", connectionId: "p1", conversationId: "room:test",
     conversationKind: "group", displayName: "Test room", seenAt: 1 });
   const agent = registry.createAgent({ displayName: "Assistant", instructions: "协助群成员。",
-    modelId: "fixture:model", capabilityPacks: ["assistant"] });
+    modelId: "fixture:model" });
   const installation = registry.bindGroup("p1", "room:test", agent.agentId, null);
   const store = fixture.workspaceManager.open(installation);
   const candidate = new DynamicKnowledgeService(store).proposeExtracted({ sourceForgetEpoch: 0,

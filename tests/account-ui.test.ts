@@ -263,9 +263,9 @@ test("chat 401 clears drafts, message caches and active SSE", async () => {
 
 // ---- Sidebar team tree (slice D) ----
 const teamAgents = [
-  { agentId: "lead", displayName: "幕僚长", capabilityPacks: ["assistant"], conversationId: "agent:lead", lastMessage: { text: "团队最后一句", direction: "outbound", occurredAt: 1 } },
-  { agentId: "coder", displayName: "研发助手", capabilityPacks: ["assistant"], conversationId: "agent:coder", lastMessage: null },
-  { agentId: "solo", displayName: "独行侠", capabilityPacks: ["assistant"], conversationId: "agent:solo", lastMessage: null },
+  { agentId: "lead", displayName: "幕僚长", conversationId: "agent:lead", lastMessage: { text: "团队最后一句", direction: "outbound", occurredAt: 1 } },
+  { agentId: "coder", displayName: "研发助手", conversationId: "agent:coder", lastMessage: null },
+  { agentId: "solo", displayName: "独行侠", conversationId: "agent:solo", lastMessage: null },
 ];
 const teamFixture = (enabled = true) => ({ teamId: "t1", name: "产品组", enabled, revision: 1, coordinatorAgentId: "lead", conversationId: "agent:lead", lastMessage: { text: "团队最后一句", direction: "outbound", occurredAt: 1 }, members: [
   { agentId: "lead", ownerAccountId: "o", role: "", displayName: "幕僚长", openable: true, isCoordinator: true },
@@ -562,7 +562,7 @@ test("the 私有任务 switch shows for a signed-in owner only, explains itself,
 
 test("rail footer renders the workspace line per source", () => {
   const { ui, node } = harness();
-  const agent = (workspace: unknown) => ({ agentId: "a", conversationId: "agent:a", displayName: "A", capabilityPacks: ["assistant", "coding"], workspace });
+  const agent = (workspace: unknown) => ({ agentId: "a", conversationId: "agent:a", displayName: "A", workspace });
   const render = (workspace: unknown) => { Object.assign(ui.state, { user, agents: [agent(workspace)], selectedAgentId: "a", messages: [] }); ui.renderTranscript(); return node("#workspace-row"); };
   let row = render({ source: "agent", writeAllowed: true, sandbox: "active", reason: "沙箱已启用：工作目录可写", directories: [
     { label: "默认工作目录", path: "/x", access: "read_write", isDefault: true }, { label: "repo-a", path: "/y", access: "read_only", isDefault: false }] });
@@ -570,7 +570,7 @@ test("rail footer renders the workspace line per source", () => {
   row = render({ source: "agent", writeAllowed: false, sandbox: "off", reason: "未启用沙箱 <b>", directories: [{ label: "默认工作目录", path: "/x", access: "read_only", isDefault: true }] });
   expect(row.innerHTML).toBe("工作目录 · 默认工作目录（只读，默认） · 未启用沙箱 &lt;b&gt;");
   row = render({ source: "none", writeAllowed: false, sandbox: "", reason: "", directories: [] });
-  expect(row.innerHTML).toBe("工作目录 · 无（Agent 没有 coding 能力）");
+  expect(row.innerHTML).toBe("工作目录 · 无");
   row = render({ source: "bindings", writeAllowed: true, sandbox: "", reason: "", directories: [{ label: "repo-b", path: "/z", access: "read_write", isDefault: true }] });
   expect(row.innerHTML).toBe("工作目录 · repo-b（读写，默认）");
   row = render(undefined); expect(row.hidden).toBe(true);

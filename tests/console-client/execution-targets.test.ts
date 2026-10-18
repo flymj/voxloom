@@ -7,7 +7,7 @@ const agentId = "11111111-1111-4111-8111-111111111111", otherId = "22222222-2222
 const fingerprint = "SHA256:" + "A".repeat(43);
 const target: TargetRecord = { targetId: "lab", displayName: "Lab reader", transport: "ssh", host: "lab.invalid", user: "reader", port: 22, hostKeyPolicy: "strict", hostKeyFingerprints: [fingerprint], defaultCwd: "/srv", enforcement: "restricted_ro", pathScopes: ["/srv"], limits: { timeoutMs: 30000, maxOutputBytes: 1048576, maxConcurrency: 1 }, attestationIntervalDays: 7, enabled: true, configVersion: 3, createdAt: 1, updatedAt: 2, retiredAt: null, attestationStatus: "missing", enforcementAttestation: null, credentialStatus: "needs_runtime_key_verification" };
 const binding: TargetBinding = { bindingId: "33333333-3333-4333-8333-333333333333", agentId, targetId: "lab", enabled: true, revision: 4, createdAt: 1, updatedAt: 2, unboundAt: null };
-const agent = { agentId, displayName: "Inspector", instructions: "Inspect safely", modelId: "test", thinkingEffort: null, capabilityPacks: ["exec"], codingExecutionMode: "background", limits: { maxConcurrentTasks: null, maxChildAgentsPerTask: null, maxTaskRuntimeSeconds: null, maxChildRuntimeSeconds: null, maxToolCallsPerTask: null }, knowloomKbs: [], discloseKnowledgeSources: false, discloseCodePaths: false, dreamTime: null, kind: "local", qcaAgentId: "", qcaEnvironmentId: "", pzoneAccess: "off", skills: [], enabled: true, revision: 2 };
+const agent = { agentId, displayName: "Inspector", instructions: "Inspect safely", modelId: "test", thinkingEffort: null, limits: { maxConcurrentTasks: null, maxChildAgentsPerTask: null, maxTaskRuntimeSeconds: null, maxChildRuntimeSeconds: null, maxToolCallsPerTask: null }, knowloomKbs: [], discloseKnowledgeSources: false, discloseCodePaths: false, dreamTime: null, kind: "local", qcaAgentId: "", qcaEnvironmentId: "", pzoneAccess: "off", skills: [], enabled: true, revision: 2 };
 const publicTarget = () => { const { credentialStatus, ...value } = target; return value; };
 const assigned = (value = binding) => ({ ...flags, bindings: [value], eligibility: value.unboundAt === null ? [{ binding: value, target: publicTarget(), eligible: false, reason: "attestation_missing" }] : [] });
 const syntheticKey = "-----BEGIN PRIVATE KEY-----\nSYNTHETIC_TEST_ONLY\n-----END PRIVATE KEY-----";
@@ -58,10 +58,10 @@ describe("execution target public contract", () => {
       expect(validateTargetDraft(original, changed, secrets)).not.toBeNull();
     }
   });
-  test("bindings require explicit local enabled exec Agent and an enabled nonretired profile", () => {
+  test("bindings require explicit local enabled Agent and an enabled nonretired profile", () => {
     const original = parseTargetEnvelope({ ...flags, target }, "lab");
     expect(canAssign(agent as any, original)).toBe(true);
-    for (const value of [{ ...agent, enabled: false }, { ...agent, kind: "qca" }, { ...agent, capabilityPacks: ["coding"] }]) expect(canAssign(value as any, original)).toBe(false);
+    for (const value of [{ ...agent, enabled: false }, { ...agent, kind: "qca" }]) expect(canAssign(value as any, original)).toBe(false);
     expect(canAssign(agent as any, { ...original, enabled: false })).toBe(false);
     expect(canAssign(agent as any, { ...original, retiredAt: 3 })).toBe(false);
   });

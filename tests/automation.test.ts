@@ -296,7 +296,6 @@ describe("automation resources and routines", () => {
         displayName: "Routine Agent",
         modelId: "fixture:model",
         instructions: "Return the result.",
-        capabilityPacks: ["assistant"],
         limits: {},
         knowloomKb: null,
       });
@@ -375,7 +374,6 @@ describe("automation resources and routines", () => {
         modelId: "fixture:pinned",
         thinkingEffort: "low",
         instructions: "Use the pinned instructions.",
-        capabilityPacks: ["assistant"],
         skills: [pinnedSkill],
       });
       const routine = registry.createRoutine({

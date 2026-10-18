@@ -430,6 +430,8 @@ export function makeDispatchFixture(
     provider?: "dingtalk" | "feishu" | "workbench";
     runtimeFailures?: number;
     qcaDelegateProbe?: QcaDelegateProbe;
+    /** Pipeline-level (R11: no longer an Agent field). */
+    codingExecutionMode?: "background" | "foreground";
   } = {},
 ) {
   const root = mkdtempSync(join(tmpdir(), "voxloom-dispatch-"));
@@ -503,6 +505,7 @@ export function makeDispatchFixture(
       maxAttempts: 3,
       workspaces: workspaceManager,
       codingExecutor,
+      ...(options.codingExecutionMode === undefined ? {} : { codingExecutionMode: options.codingExecutionMode }),
       ...(options.qcaDelegateProbe === undefined
         ? {}
         : { qcaDelegateProbe: options.qcaDelegateProbe }),
@@ -512,14 +515,12 @@ export function makeDispatchFixture(
       displayName: string,
       instructions: string,
       options: {
-        capabilityPacks?: Array<"assistant" | "coding">;
         codingWorkspace?: boolean;
         /** Multi-repository installation bindings; mutually exclusive with codingWorkspace. */
         repositoryBindings?: Array<{
           accessMode?: "read_only" | "controlled_write";
           isDefault?: boolean;
         }>;
-        codingExecutionMode?: "background" | "foreground";
         conversationKind?: "group" | "direct";
         dreamTime?: string | null;
         dreamTimeOverride?: string | null;
@@ -539,8 +540,6 @@ export function makeDispatchFixture(
         displayName,
         instructions,
         modelId: "fixture:model",
-        capabilityPacks: options.capabilityPacks ?? ["assistant"],
-        codingExecutionMode: options.codingExecutionMode ?? "background",
         ...(options.dreamTime === undefined ? {} : { dreamTime: options.dreamTime }),
         ...(options.knowloomKbs === undefined ? {} : { knowloomKbs: [...options.knowloomKbs] }),
         ...(options.discloseCodePaths === undefined
@@ -591,7 +590,6 @@ export function makeDispatchFixture(
         displayName,
         instructions: "在云端沙箱里执行独立的调研与验证任务。",
         modelId: "fixture:model",
-        capabilityPacks: ["assistant", "coding"],
         kind: "qca",
         qcaAgentId: "agent_00o8tennlspa8gg24bn9",
         qcaEnvironmentId: "env_00o8t90v62cxtaibrvv3",
@@ -659,7 +657,6 @@ export function makeDispatchFixture(
         displayName,
         instructions,
         modelId: "fixture:model",
-        capabilityPacks: ["assistant"],
       });
       const current = registry.getConnection("c1")!;
       registry.configureConnection(

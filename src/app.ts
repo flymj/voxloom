@@ -641,11 +641,13 @@ export function parentLinkRunEventsSinkBound(): ReturnType<typeof parentLinkRunE
 export class AppHost {
   readonly readiness: AppReadiness;
   readonly workbenchOpenUrl: string | null;
+  /** R11: whether the coding pipeline (task scheduler, notifications, executor router) was started; false without the coding-pipeline feature. */
+  readonly codingPipelineStarted: boolean;
   readonly #registry: Registry;
   readonly #runtime: RuntimeHost;
   readonly #dispatcher: Dispatcher;
-  readonly #taskScheduler: CodingTaskScheduler;
-  readonly #notificationScheduler: CodingNotificationScheduler;
+  readonly #taskScheduler: CodingTaskScheduler | null;
+  readonly #notificationScheduler: CodingNotificationScheduler | null;
   readonly #automationScheduler: AutomationScheduler;
   readonly #announcementScheduler: AnnouncementScheduler;
   readonly #dreamScheduler: DreamScheduler;
@@ -670,8 +672,8 @@ export class AppHost {
     registry: Registry;
     runtime: RuntimeHost;
     dispatcher: Dispatcher;
-    taskScheduler: CodingTaskScheduler;
-    notificationScheduler: CodingNotificationScheduler;
+    taskScheduler: CodingTaskScheduler | null;
+    notificationScheduler: CodingNotificationScheduler | null;
     automationScheduler: AutomationScheduler;
     announcementScheduler: AnnouncementScheduler;
     dreamScheduler: DreamScheduler;
@@ -697,6 +699,7 @@ export class AppHost {
     this.#runtime = options.runtime;
     this.#dispatcher = options.dispatcher;
     this.#taskScheduler = options.taskScheduler;
+    this.codingPipelineStarted = options.taskScheduler !== null;
     this.#notificationScheduler = options.notificationScheduler;
     this.#automationScheduler = options.automationScheduler;
     this.#announcementScheduler = options.announcementScheduler;
@@ -896,13 +899,15 @@ export class AppHost {
         ...(chatRegistered ? { chat: chatAdapter } : {}),
         workbench: workbenchAdapter,
       });
-      const codingConfigured = options.chatWorker !== true && requiresLocalCodingExecutor(registry.listAgents());
-      const unfinishedAerieTasks = hasUnfinishedAerieTasks(registry, workspaces);
+      // R11: the coding pipeline (task service/scheduler/runner/coordinator, Aerie runtime, QCA task executor) exists only with the feature.
+      const codingPipeline = featureEnabled("coding-pipeline");
+      const codingConfigured = codingPipeline && options.chatWorker !== true && requiresLocalCodingExecutor(registry.listAgents());
+      const unfinishedAerieTasks = codingPipeline && hasUnfinishedAerieTasks(registry, workspaces);
       const aerieRequired = !localExecutionDisabled && (
         unfinishedAerieTasks || (paths.codingExecutor === "aerie" && codingConfigured));
       // Multi-user mode: no Aerie process or readiness probe under the admin account; unfinished Aerie
       // tasks are failed by the executor router instead of blocking startup.
-      const shouldCreateAerie = !localExecutionDisabled && (paths.codingExecutor === "aerie" || unfinishedAerieTasks);
+      const shouldCreateAerie = codingPipeline && !localExecutionDisabled && (paths.codingExecutor === "aerie" || unfinishedAerieTasks);
       const aerieReadiness = shouldCreateAerie
         ? await inspectAerieReadiness(paths, registry, { requireAerie: true })
         : null;
@@ -930,13 +935,13 @@ export class AppHost {
         status: codingConfigured || unfinishedAerieTasks ? "ready" : "unused",
         identity: executorIdentity,
       };
-      const runtimeIntegration = new IntegrationCoordinator({
+      const runtimeIntegration = !codingPipeline ? null : new IntegrationCoordinator({
         registry,
         runtime,
         workerId: `voxloom-integration:runtime:${process.pid}`,
         leaseMs: 30_000,
       });
-      const runtimeExecutor = new TaskRunner({
+      const runtimeExecutor = runtimeIntegration === null ? null : new TaskRunner({
         registry,
         workspaces,
         runtime,
@@ -961,7 +966,7 @@ export class AppHost {
       // agree on the credential, and two separate reads would make that
       // agreement a coincidence rather than a construction.
       const qcaToken = readInjectedQcaPat() ?? "";
-      const codingExecutor = new CodingTaskExecutorRouter({
+      const codingExecutor = runtimeExecutor === null ? null : new CodingTaskExecutorRouter({
         localExecutionDisabled,
         runtime: { identity: "runtime", executor: runtimeExecutor },
         ...(aerieExecutor === null
@@ -972,7 +977,7 @@ export class AppHost {
           : {}),
       });
       const settings = readSettings(paths);
-      const delegateProbe = featureEnabled("qca")
+      const delegateProbe = codingPipeline && featureEnabled("qca")
         ? qcaDelegateProbe({ endpoint: paths.qcaEndpoint, token: qcaToken })
         : undefined;
       const workerAccountId = process.env.VOXLOOM_ACCOUNT_ID;
@@ -1035,7 +1040,7 @@ export class AppHost {
         maxAttempts: 5,
         maxConcurrentInbox: () => readSettings(paths).maxConcurrentInbox,
         workspaces,
-        codingExecutor,
+        ...(codingExecutor === null ? {} : { codingExecutor }),
         codingExecutorKind: paths.codingExecutor,
         codingExecutorIdentity: executorIdentity,
         ...(paths.codingExecutor === "runtime" ? { codingExecutorCapabilities: runtime.capabilities } : {}),
@@ -1058,33 +1063,35 @@ export class AppHost {
           },
         }),
       });
-      const taskService = new CodingTaskService(registry, workspaces, {
-        executorKind: paths.codingExecutor,
-        executorIdentity,
-        ...(paths.codingExecutor === "runtime" ? { capabilities: runtime.capabilities } : {}),
-        knownSecrets,
-      });
-      for (const installation of registry.listInstallations()) {
-        if (installation.enabled) {
-          taskService.reconcileInstallation(installation, Date.now());
+      if (codingExecutor !== null) {
+        const taskService = new CodingTaskService(registry, workspaces, {
+          executorKind: paths.codingExecutor,
+          executorIdentity,
+          ...(paths.codingExecutor === "runtime" ? { capabilities: runtime.capabilities } : {}),
+          knownSecrets,
+        });
+        for (const installation of registry.listInstallations()) {
+          if (installation.enabled) {
+            taskService.reconcileInstallation(installation, Date.now());
+          }
         }
+        taskScheduler = new CodingTaskScheduler({
+          registry,
+          workspaces,
+          executor: codingExecutor,
+          workerId: `voxloom-coding:${process.pid}`,
+          leaseMs: 30_000,
+        });
+        notificationScheduler = new CodingNotificationScheduler({
+          registry,
+          workspaces,
+          channels,
+          workerId: `voxloom-notification:${process.pid}`,
+          leaseMs: 30_000,
+          maxAttempts: 5,
+          knownSecrets,
+        });
       }
-      taskScheduler = new CodingTaskScheduler({
-        registry,
-        workspaces,
-        executor: codingExecutor,
-        workerId: `voxloom-coding:${process.pid}`,
-        leaseMs: 30_000,
-      });
-      notificationScheduler = new CodingNotificationScheduler({
-        registry,
-        workspaces,
-        channels,
-        workerId: `voxloom-notification:${process.pid}`,
-        leaseMs: 30_000,
-        maxAttempts: 5,
-        knownSecrets,
-      });
       // Observer diagnostics only: a fixed safe code in the process log, never a path,
       // message body or credential, and never a reason to skip a send or a retry.
       const onTelemetryError = routineMetadataDiagnostic(paths.root);
@@ -1194,8 +1201,8 @@ export class AppHost {
         streamPump.start();
       }
       if (options.chatWorker !== true) {
-        taskScheduler.start();
-        notificationScheduler.start();
+        taskScheduler?.start();
+        notificationScheduler?.start();
         if (featureEnabled("routines")) automationScheduler.start();
         if (featureEnabled("announcements")) announcementScheduler.start();
         dreamScheduler.start();
@@ -1268,8 +1275,8 @@ export class AppHost {
     const steps: Array<() => Promise<void>> = [
       () => this.#dispatcher.stop(),
       async () => { await this.#sharedMcpHost?.close(); },
-      () => this.#taskScheduler.stop(),
-      () => this.#notificationScheduler.stop(),
+      async () => { await this.#taskScheduler?.stop(); },
+      async () => { await this.#notificationScheduler?.stop(); },
       () => this.#automationScheduler.stop(),
       () => this.#announcementScheduler.stop(),
       () => this.#dreamScheduler.stop(),

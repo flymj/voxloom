@@ -21,7 +21,7 @@ function fixture() {
   const workspaces = new WorkspaceManager(paths.workspacesDir);
   cleanups.push(() => { workspaces.close(); registry.close(); });
   const admin = new AdminService({ registry, workspaces, paths, credentials: CredentialStore.open(paths.credentialsFile) });
-  const agent = admin.createAgent({ displayName: "Builder", modelId: "fixture:model", capabilityPacks: ["coding"] });
+  const agent = admin.createAgent({ displayName: "Builder", modelId: "fixture:model" });
   registry.createConnection({ connectionId: "c1", displayName: "Chat", clientId: "app", robotCode: "robot", secretRef: "unused", secretGeneration: 1 });
   for (const conversationId of ["g1", "g2"]) registry.discover({ provider: "dingtalk", connectionId: "c1", conversationId, conversationKind: "group", displayName: conversationId, seenAt: 1 });
   const repos = ["alpha", "bravo"].map(displayName => {

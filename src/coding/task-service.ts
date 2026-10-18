@@ -1,5 +1,6 @@
 import { realpathSync } from "node:fs";
 
+import { featureEnabled } from "../config/features.ts";
 import type {
   AgentDefinition,
   CodingWorkspaceDefinition,
@@ -13,6 +14,7 @@ import type {
 } from "../storage/registry.ts";
 import type { WorkspaceManager } from "../workspaces/workspace-manager.ts";
 import type {
+  CodingExecutionMode,
   CodingExecutionTier,
   CodingTaskBrief,
   CodingTaskDelegate,
@@ -337,6 +339,8 @@ export class CodingTaskService {
       maxConcurrentTasks: number | null;
     };
     admittedAt: number;
+    /** R11: a pipeline-level choice, not an Agent field; defaults to background. */
+    executionMode?: CodingExecutionMode;
     /** L8: the intake input epoch; omitted (legacy callers) means unknown. */
     sourceForgetEpoch?: number | null;
   }): CodingTaskRecord {
@@ -355,7 +359,7 @@ export class CodingTaskService {
     ) {
       throw new Error("coding task admission does not match its installation");
     }
-    if (!agent.enabled || !agent.capabilityPacks.includes("coding")) {
+    if (!agent.enabled || !featureEnabled("coding-pipeline")) {
       throw new Error("Agent does not grant coding capability");
     }
     if (
@@ -412,8 +416,6 @@ export class CodingTaskService {
       instructions: agent.instructions,
       modelId: agent.modelId,
       ...(agent.thinkingEffort == null ? {} : { thinkingEffort: agent.thinkingEffort }),
-      capabilityPacks: [...agent.capabilityPacks],
-      codingExecutionMode: agent.codingExecutionMode,
       limits: { ...agent.limits },
       discloseCodePaths: agent.discloseCodePaths,
     };
@@ -475,7 +477,7 @@ export class CodingTaskService {
       codingWorkspaceRevision: codingWorkspace.revision,
       codingWorkspaceRootDigest,
       authoritySnapshot,
-      executionMode: agent.codingExecutionMode,
+      executionMode: input.executionMode ?? "background",
       taskBrief,
       taskBriefDigest:
         taskBrief.intention === "" ? "" : canonicalDigest(taskBrief),
@@ -603,7 +605,7 @@ export class CodingTaskService {
     ) {
       throw new Error("coding task admission does not match its installation");
     }
-    if (!agent.enabled || !agent.capabilityPacks.includes("coding")) {
+    if (!agent.enabled || !featureEnabled("coding-pipeline")) {
       throw new Error("Agent does not grant coding capability");
     }
     if (delegate.qcaSessionId !== "") {
@@ -644,8 +646,6 @@ export class CodingTaskService {
       instructions: agent.instructions,
       modelId: agent.modelId,
       ...(agent.thinkingEffort == null ? {} : { thinkingEffort: agent.thinkingEffort }),
-      capabilityPacks: [...agent.capabilityPacks],
-      codingExecutionMode: agent.codingExecutionMode,
       limits: { ...agent.limits },
       // A delegate runs on a machine VoxLoom cannot enumerate, so there is no
       // root to relativize against. Disclosure stays closed: printing the
@@ -797,8 +797,10 @@ export class CodingTaskService {
     needsRepository?: boolean;
     referenceResultIds?: string[];
     admittedAt: number;
+    /** R11: not an Agent setting any more; the pipeline admits background tasks unless a caller asks otherwise. */
+    executionMode?: CodingExecutionMode;
   }): CodingTaskAdmissionResult {
-    const foreground = input.agent.codingExecutionMode === "foreground";
+    const foreground = input.executionMode === "foreground";
     const existing = this.workspaces
       .open(input.installation)
       .getCodingTask(codingTaskIdForInbox(input.inbox.inboxId));
@@ -816,6 +818,7 @@ export class CodingTaskService {
       ...(foreground
         ? {}
         : { acknowledgement: input.backgroundAcknowledgement }),
+      executionMode: input.executionMode ?? "background",
       messageProtocolVersion: 2,
       eventSourced: !foreground,
       completionDelivery: foreground

@@ -1745,15 +1745,13 @@ async function dispatchFixture() {
       });
       const agent = registry.createAgent({
         displayName: "Scout", instructions: "Answer the question",
-        modelId: "fixture:model", capabilityPacks: ["assistant"],
-      });
+        modelId: "fixture:model", });
       return registry.bindGroup(registered.connectionId, rootId, agent.agentId, null);
     },
     bindDefault() {
       const agent = registry.createAgent({
         displayName: "Scout", instructions: "Answer the question",
-        modelId: "fixture:model", capabilityPacks: ["assistant"],
-      });
+        modelId: "fixture:model", });
       const current = registry.getConnection(registered.connectionId)!;
       registry.configureConnection(registered.connectionId, {
         defaultAgentId: agent.agentId,

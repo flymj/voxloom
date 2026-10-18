@@ -32,6 +32,7 @@ import {
   agentTeamPolicyPatchSchema,
   type AgentTeamCreateInput,
   agentCreateSchema,
+  LEGACY_AGENT_KEYS,
   type AgentCreateInput,
 } from "../domain.ts";
 import { RuntimeHost } from "../runtime/runtime-host.ts";
@@ -919,7 +920,7 @@ export async function startAdminConsole(options: {
         usableAgents: id => resolver.list(id),
         factsOf: view => {
           const definition = loadTenantAgentDefinition(options.paths, { ownerAccountId: view.ownerAccountId, agentId: view.agentId, revision: 0 });
-          return definition === null ? undefined : { capabilities: [...definition.capabilityPacks], skills: definition.skills.map(skill => skill.name) };
+          return definition === null ? undefined : { capabilities: [], skills: definition.skills.map(skill => skill.name) };
         },
       };
       personalService = new PersonalToolsService({
@@ -1826,6 +1827,7 @@ export function disabledRouteFeature(path: string): Feature | null {
     [/^\/api\/admin\/v1\/announcements(\/|$)/u, "announcements"],
     [/^\/api\/admin\/v1\/(routines|routine-jobs)(\/|$)/u, "routines"],
     [/^\/api\/admin\/v1\/qca(\/|$)/u, "qca"],
+    [/^\/api\/admin\/v1\/(coding|coding-workspaces|nodes|workspace-pools|jobs|leases)(\/|$)/u, "coding-pipeline"],
     [/^\/api\/auth\/v1\/teams(\/|$)/u, "teams"],
   ];
   for (const [pattern, feature] of rules) if (pattern.test(path) && !featureEnabled(feature)) return feature;
@@ -1885,6 +1887,11 @@ async function routeRequest(
   if (request.method === "POST" && path === "/api/admin/v1/agents") {
     const raw = await requestBody(request);
     const { acknowledged, ...fields } = (typeof raw === "object" && raw !== null ? raw : {}) as Record<string, unknown>;
+    // R11: the removed keys are refused here (PATCH refuses them through its strict schema); only stored JSON is read tolerantly.
+    const removedKeys = LEGACY_AGENT_KEYS.filter(key => Object.hasOwn(fields, key));
+    if (removedKeys.length > 0) {
+      throw new z.ZodError(removedKeys.map(key => ({ code: "unrecognized_keys" as const, keys: [key], path: [], message: "该字段已移除：Agent 不再区分能力包" })));
+    }
     const created = agentCreateSchema.parse(fields) as AgentCreateInput;
     const ack = mcpAckRequired([], created.mcpServers, z.array(z.string().max(500)).max(200).optional().parse(acknowledged));
     if (ack !== null) return ack;

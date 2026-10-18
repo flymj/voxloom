@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { fakeAgent, harness, tick } from "./support/app-harness.ts";
 
-const first = fakeAgent({ capabilityPacks: ["assistant", "coding"], skills: [{ name: "review-code", digest: "a".repeat(64) }], mcpServers: ["docs"], knowloomKbs: ["team-knowledge"] });
+const first = fakeAgent({ skills: [{ name: "review-code", digest: "a".repeat(64) }], mcpServers: ["docs"], knowloomKbs: ["team-knowledge"] });
 const second = fakeAgent({ agentId: "second", displayName: "Second", enabled: false, modelId: "fake-plain" });
 const route = "#agents/" + first.agentId;
 const installation = (agentId: string, state = "active") => ({ installationId: "inst_" + Math.random(), provider: "dingtalk", connectionId: "c", conversationId: "g" + Math.random(), agentId, state, enabled: true, revision: 1, agentRevisionPolicy: "latest", pinnedAgentRevision: null });
@@ -13,13 +13,13 @@ async function list(extra: Parameters<typeof harness>[0] = {}) {
 const rowOf = (h: Awaited<ReturnType<typeof list>>, id: string) => h.root.querySelectorAll("tr").find(row => row.dataset.rowId === id)!;
 const logout = (h: Awaited<ReturnType<typeof list>>) => { h.store.set("voxloom.console.logout-epoch", "close-list"); h.window.dispatch("storage", { key: "voxloom.console.logout-epoch" }); };
 
-test("#agents is a real list for a participant: rows with 名称 / 状态 / 模型 / 能力包 / 用于会话, and no redirect into an editor", async () => {
+test("#agents is a real list for a participant: rows with 名称 / 状态 / 模型 / 类型 / 用于会话, and no redirect into an editor", async () => {
   const h = await list({ transport: path => path.endsWith("/installations") ? Promise.resolve(Response.json([installation(first.agentId), installation(first.agentId), installation(first.agentId, "unbound_retained"), installation("second")])) : undefined });
   expect(h.location.hash).toBe("#agents");
   const heads = h.root.querySelectorAll("th").map(node => node.textContent);
-  for (const name of ["名称", "状态", "模型", "能力包", "用于会话"]) expect(heads).toContain(name);
+  for (const name of ["名称", "状态", "模型", "类型", "用于会话"]) expect(heads).toContain(name);
   expect(rowOf(h, first.agentId).textContent).toContain("Fake Agent");
-  expect(rowOf(h, first.agentId).textContent).toContain("已启用"); expect(rowOf(h, first.agentId).textContent).toContain("问答 · 编程"); expect(rowOf(h, first.agentId).textContent).toContain("2 个会话");
+  expect(rowOf(h, first.agentId).textContent).toContain("已启用"); expect(rowOf(h, first.agentId).textContent).toContain("本地"); expect(rowOf(h, first.agentId).textContent).toContain("2 个会话");
   expect(rowOf(h, "second").textContent).toContain("已停用"); expect(rowOf(h, "second").textContent).toContain("1 个会话");
   expect(h.button("创建 Agent")).toBeTruthy();
   expect(h.root.querySelectorAll("*").some(node => node.id === "field-displayName")).toBe(false);
@@ -55,17 +55,18 @@ test("停用 asks for confirmation and posts the disable with the displayed revi
   logout(h);
 });
 
-test("创建 Agent opens a drawer (name, avatar, model, 能力范围, 指令), posts, and lands in the editor", async () => {
+test("创建 Agent opens a drawer (name, avatar, model, 指令), posts, and lands in the editor", async () => {
   const h = await list(); h.button("创建 Agent").click(); await tick();
-  for (const id of ["create-displayName", "create-portrait", "create-modelId", "create-capability-assistant", "create-capability-coding", "create-capability-exec", "create-instructions"]) expect(h.byId(id), id).toBeTruthy();
+  for (const id of ["create-displayName", "create-portrait", "create-modelId", "create-instructions"]) expect(h.byId(id), id).toBeTruthy();
+  expect(h.root.ownerDocument.body.querySelectorAll("*").some((node: any) => String(node.id).startsWith("create-capability-"))).toBe(false);
   const create = () => h.root.ownerDocument.body.querySelectorAll("button").filter((node: any) => node.textContent === "创建 Agent").at(-1)!;
   create().click(); await tick();
   expect(h.root.ownerDocument.body.textContent).toContain("请填写名称"); expect(h.calls.some(call => call.init.method === "POST" && call.path.endsWith("/agents"))).toBe(false);
   h.input("create-displayName", "Brand new"); h.input("create-modelId", "fake-model", "change"); h.input("create-portrait", "fox", "change");
-  h.input("create-instructions", "Be brief"); const coding = h.byId("create-capability-coding"); coding.checked = true; coding.dispatch("change");
+  h.input("create-instructions", "Be brief");
   create().click(); await tick(); await tick();
   const post = h.calls.find(call => call.init.method === "POST" && call.path.endsWith("/agents"))!;
-  expect(post.body).toMatchObject({ displayName: "Brand new", modelId: "fake-model", instructions: "Be brief", capabilityPacks: ["assistant", "coding"], serviceProfile: { portrait: "fox" } });
+  expect(post.body).toMatchObject({ displayName: "Brand new", modelId: "fake-model", instructions: "Be brief", serviceProfile: { portrait: "fox" } });
   expect(h.location.hash).toBe("#agents/agent_fake_created/edit");
   expect(h.root.ownerDocument.body.querySelectorAll("*").some((node: any) => node.id === "create-displayName")).toBe(false);
   logout(h);

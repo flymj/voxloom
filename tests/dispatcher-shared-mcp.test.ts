@@ -199,7 +199,7 @@ test("the guard revokes after the share list is cleared or the conversation is r
   h.f.registry.setInstallationSharedMcp(h.installation.installationId, h.installation.sharedMcp, cleared.revision);
   expect(guard("crm", "lookup")).toBe(true);
   const restored = h.f.registry.getInstallation(h.installation.installationId)!;
-  const other = h.f.registry.createAgent({ displayName: "Other", instructions: "x", modelId: "fixture:model", capabilityPacks: ["assistant"] });
+  const other = h.f.registry.createAgent({ displayName: "Other", instructions: "x", modelId: "fixture:model" });
   h.f.registry.rebindInstallation(h.installation.installationId, other.agentId, restored.revision);
   expect(guard("crm", "lookup")).toBe(false);
 });
@@ -355,7 +355,7 @@ test("a group run leaves an installation trace: one authority.resolved, the effe
   expect(by("channel.ingress")).toMatchObject({ provider: "dingtalk", conversation_kind: "group", subject_id: h.event.senderId, inbox_id: inboxId });
   expect(by("authority.resolved")).toMatchObject({ principal: { kind: "account", account_id: SOURCE }, requester: { kind: "channel_member", subject_id: h.event.senderId } });
   expect(by("route.decided")).toEqual({ route: "shared_read", reason: "sender_open" });
-  expect(by("run.prepared")).toMatchObject({ web_access: { effective: true, source: "installation" }, mcp_servers: ["crm"], knowloom_kbs: 0 });
+  expect(by("run.prepared")).toMatchObject({ web_access: { effective: true, source: "installation" }, mcp_servers: ["crm"], knowloom_kbs: 0, capabilities: ["read"], workspace: { dirs: 0, write: false } });
   expect(by("mcp.attached")).toMatchObject({ count: 1 });
   expect(by("run.settled")).toMatchObject({ outcome: "completed" });
   expect(steps.filter(step => step.kind === "channel.delivered").map(step => (step.detail as any).kind)).toContain("final");

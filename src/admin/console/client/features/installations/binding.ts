@@ -1,6 +1,7 @@
 import type { FeatureContext } from "../types.ts";
 import { button, el, note } from "../../ui/dom.ts";
 import { createFeatureForm, type FormValues } from "../../ui/feature-form.ts";
+import { featureOn } from "../../core/features.ts";
 import { drawer, emptyState, type Drawer } from "../../ui/index.ts";
 import { createKbPicker, parseVisibleKbs, type KbPicker, type VisibleKb } from "../../ui/kb-picker.ts";
 import { installationEditorDefinition } from "./editor.ts";
@@ -16,7 +17,7 @@ export const sessionKey = (item: { connectionId: string; conversationId: string 
 
 export async function loadBindingData(ctx: FeatureContext): Promise<BindingData> {
   ctx.guard();
-  const [installations, discovered, agents, workspaces] = await Promise.all([ctx.request("/installations"), ctx.request("/conversations/discovered"), ctx.request("/agents"), ctx.request("/coding-workspaces")]);
+  const [installations, discovered, agents, workspaces] = await Promise.all([ctx.request("/installations"), ctx.request("/conversations/discovered"), ctx.request("/agents"), featureOn("coding-pipeline") ? ctx.request("/coding-workspaces") : Promise.resolve([])]);
   // Connection names and the visible-KB listing only enrich the form; a failure of either must not blank it.
   const channels = await ctx.request("/channels").catch(() => null);
   const visibleKbs = parseVisibleKbs(await ctx.request("/knowledge/visible").catch(() => null));

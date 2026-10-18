@@ -152,15 +152,14 @@ test("save-and-leave uses the same atomic apply rather than a metadata PATCH", a
   expect(h.window.dispatch("beforeunload").defaultPrevented).toBe(false);
 });
 
-test("persisted QCA has no Skill reads and exec remains disabled", async () => {
-  const h = await harness({ agents: [fakeAgent({ kind: "qca", modelId: "qca:remote", capabilityPacks: ["coding"], qcaAgentId: "agent_fake_remote", qcaEnvironmentId: "env_fake_remote" })] });
+test("persisted QCA has no Skill reads", async () => {
+  const h = await harness({ agents: [fakeAgent({ kind: "qca", modelId: "qca:remote", qcaAgentId: "agent_fake_remote", qcaEnvironmentId: "env_fake_remote" })] });
   await h.login(); await toEditor(h);
   expect(h.root.textContent).toContain("远端 Agent 不使用本地 Skill"); expect(h.calls.some(c => /\/(skills|skill-sources|skill-library)/.test(c.path))).toBe(false);
-  expect(h.byId("field-capability-exec").disabled).toBe(true);
 });
 
 test("QCA to local conversion is saved before the Skill view mounts", async () => {
-  const h = await harness({ agents: [fakeAgent({ kind: "qca", modelId: "qca:remote", capabilityPacks: ["coding"], qcaAgentId: "agent_fake_remote", qcaEnvironmentId: "env_fake_remote" })], transport: path => path.endsWith("/skill-library/overview") ? json(overview()) : undefined });
+  const h = await harness({ agents: [fakeAgent({ kind: "qca", modelId: "qca:remote", qcaAgentId: "agent_fake_remote", qcaEnvironmentId: "env_fake_remote" })], transport: path => path.endsWith("/skill-library/overview") ? json(overview()) : undefined });
   await h.login(); await toEditor(h);
   h.input("field-kind", "local", "change"); h.input("field-modelId", "fake-model", "change"); await tick();
   expect(h.calls.some(c => /\/(skills|skill-sources|skill-library)/.test(c.path))).toBe(false);
@@ -200,7 +199,7 @@ test("adapter partial failure retains safe diagnostics and both drafts without r
 test("adapter validates hidden drafts, excludes ephemeral JSON, and rejects mismatched apply records", async () => {
   const original = parseAgent(fakeAgent());
   const draft = { ...agentDraft(original), skills: [pin], pendingSkills: pending };
-  expect(validateAgentDraft({ ...draft, kind: "qca", skills: [], modelId: "qca:remote", capabilityPacks: ["coding"], qcaAgentId: "agent_remote", qcaEnvironmentId: "env_remote" }, false)).toContain("本地技能草稿");
+  expect(validateAgentDraft({ ...draft, kind: "qca", skills: [], modelId: "qca:remote", qcaAgentId: "agent_remote", qcaEnvironmentId: "env_remote" }, false)).toContain("本地技能草稿");
   const calls: any[] = [];
   await expect(saveAgent(async (path, options) => { calls.push({ path, options }); return path.endsWith("/skills") ? { skills: [], selected: [] } : { agentId: original.agentId, revision: 4, agent: { ...original, agentId: "wrong", revision: 4 }, skills: [pin], installed: [], reused: [] }; }, original, draft)).rejects.toHaveProperty("code", "invalid_response");
   expect(calls.at(-1).options.body).not.toHaveProperty("pendingSkills"); expect(calls.at(-1).options.body.agentPatch).not.toHaveProperty("skills");
