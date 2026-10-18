@@ -67,12 +67,23 @@ export function isOrdinaryFactKind(kind: string): boolean {
   return kind !== "convention" && kind !== "preference";
 }
 
-export type AutoSedimentReason = "ok" | "rule_or_obligation" | "permission" | "personal" | "sensitive" | "empty";
+export type AutoSedimentReason = "ok" | "rule_or_obligation" | "permission" | "personal" | "sensitive" | "empty" | "mixed_sources";
 
-/** Statements that grant, waive or hold access: never an automatic observation. */
-const PERMISSION_CONTENT = /(?:允许|授权|批准|免审批|无需(?:审批|确认|审核)|可以直接|权限|密码|口令|token|令牌|凭证|密钥|secret|credential|账号(?:密码)?|以后都|从今以后|always allow|no approval|without approval|grant)/iu;
+/**
+ * Statements that grant, waive or hold access: never an automatic observation.
+ * Deliberately broad (Codex M7): a false positive only costs a human
+ * confirmation, a false negative activates a permission claim.
+ */
+const PERMISSION_CONTENT = new RegExp([
+  "不用(?:再)?问|不必(?:再)?问|无需(?:再)?问|不用(?:再)?确认|不必确认|无需(?:审批|确认|审核)|免(?:审批|确认)|跳过(?:审批|确认|审核)",
+  "直接(?:推送|合并|部署|发布|执行)|可以直接|你可以|随时可以|授权|允许|批准|审批|权限|密码|口令|凭证|密钥|令牌|账号|以后都|从今以后",
+  "(?<![A-Za-z])(?:token|secret|credentials?|password|passwd|permissions?|approv(?:e|es|ed|al|als)|authori[sz](?:e|es|ed|ation)|grant(?:s|ed)?|api[ _-]?key|without (?:asking|approval|confirmation)|no need to ask|no approval|do(?:n['’]t| not) ask|skip(?:ping)? (?:the )?(?:approval|review|confirmation)|you may|you can|you['’]re allowed|allowed to|always allow)(?![A-Za-z])",
+].join("|"), "iu");
 /** Obligation words (the non-noun part of RULE_CONTENT, plus frequency and English forms). */
-const OBLIGATION = /(?:禁止|严禁|必须|务必|不要|不许|不得|不准|统一|规定|默认|要求|只能|至少|最多|不超过|一律|应当|应该|都要|都得|一定要|需要先|凡是|(?<![A-Za-z])(?:must|never|always|should|shall|only|at least|no later than|do not|don't)(?![A-Za-z]))/iu;
+const OBLIGATION = new RegExp([
+  "禁止|严禁|必须|务必|不要|不许|不得|不准|统一|规定|默认|要求|只能|至少|最多|不超过|一律|应当|应该|都要|都得|一定要|需要先|凡是|每次都|都要先|先.{0,12}再",
+  "(?<![A-Za-z])(?:must|never|always|should|shall|only|at least|no later than|do not|don['’]t|require[sd]?|required|needs? approval|needs? to be approved|only after|before (?:any|every))(?![A-Za-z])",
+].join("|"), "iu");
 /** "From now on / every time" turns a rule noun into a standing rule. */
 const STANDING = /(?:以后|今后|从现在起|从今天起|即日起|每次|每个|每天|每周|from now on|every time|each time)/iu;
 
@@ -127,6 +138,12 @@ export function decideActivation(input: {
   installationKind?: InstallationKind;
   /** Default "group": the matrix below is unchanged for it. */
   governance?: MemoryGovernance;
+  /**
+   * Dream cells: the entry cites at least one source that is not a human
+   * inbound message (bot, assistant, announcement, unknown actor). The claim
+   * is not proven to come from a person: it waits (reason `mixed_sources`).
+   */
+  mixedSources?: boolean;
   /** Personal governance: the proposer is the verified owner of the store. */
   isOwner?: boolean;
   /** Who proposed it; only explicit_remember and agent_tool depend on it. */
@@ -137,7 +154,8 @@ export function decideActivation(input: {
   if (input.scope !== "group") return { outcome: "reject", reason: "scope_rejected" };
   const governance = input.governance ?? "group";
   const autoEligible = (): boolean =>
-    isOrdinaryFactKind(input.kind ?? "solution")
+    input.mixedSources !== true
+    && isOrdinaryFactKind(input.kind ?? "solution")
     && input.body !== undefined
     && classifyAutoSediment(input.body, { installationKind: input.installationKind ?? "group", governance }).eligible;
   if (governance === "personal") return decidePersonalActivation(input, autoEligible);
@@ -521,7 +539,9 @@ export type DreamValidation =
   | { accepted: false; reason: "missing_handles" | "unknown_handle" | "expired_source" | "member_scope" | "preference" | "invalid_kind" | "unsupported_source" }
   | { accepted: true; kind: MemoryKind; sourceMessageIds: string[]; source: "dream_fact" | "dream_convention" | "dream_single_member";
       /** Human actor of the single source (or the first human actor); null when none. */
-      claimedBy: string | null; verified: "multi_source" | null };
+      claimedBy: string | null; verified: "multi_source" | null;
+      /** Some cited source is not a human inbound message (bot, assistant, announcement, unknown). */
+      mixedSources: boolean };
 
 /**
  * Host validation of one Dream entry against the handles the host itself
@@ -559,8 +579,9 @@ export function validateDreamEntry(
   const unknownPerson = inbound.some(source => source.actor_kind === "unknown");
   const humans = new Set(inbound.filter(source => source.actor_kind === "human").map(source => source.actor_id));
   const claimedBy = [...humans][0] ?? null;
+  const mixedSources = sources.some(source => !(source.direction === "inbound" && source.message_type !== "announcement" && source.actor_kind === "human"));
   const verified = humans.size >= 2 ? "multi_source" as const : null;
-  if (kind === "convention") return { accepted: true, kind, sourceMessageIds, source: "dream_convention", claimedBy, verified };
+  if (kind === "convention") return { accepted: true, kind, sourceMessageIds, source: "dream_convention", claimedBy, verified, mixedSources };
   const singleMember = unknownPerson || humans.size === 1;
-  return { accepted: true, kind, sourceMessageIds, source: singleMember ? "dream_single_member" : "dream_fact", claimedBy, verified };
+  return { accepted: true, kind, sourceMessageIds, source: singleMember ? "dream_single_member" : "dream_fact", claimedBy, verified, mixedSources };
 }

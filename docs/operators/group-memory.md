@@ -326,13 +326,28 @@ after each redaction.
 
 An observer, Q&A or Dream entry with human sources becomes an expiring
 observation on its own only when its text passes a content gate, not because of
-the label the model gave it: the text must not state a rule or obligation
-("必须", "一律", "以后…都…"), must not grant or waive anything (permissions,
-approvals, accounts, passwords, tokens), and in a group must not be about one
-person (first person, a pronoun, a personal attribute) or touch a sensitive
-topic. The `kind` label is only a second, conservative filter (a convention or
-preference claim never activates by itself). Anything that fails waits as
-pending for a human, as before; the reason (`rule_or_obligation`, `permission`,
+the label the model gave it. Any of these keeps it pending for a human (the
+lexicon is deliberately broad; a false positive only costs a confirmation):
+
+- **Permission, waiver or credential**: "不用(再)问/确认", "免审批", "跳过审批",
+  "直接推送/合并/部署", "你可以…", "授权/允许/批准/审批/权限", passwords, tokens,
+  keys, accounts; "without asking", "no need to ask", "skip the approval",
+  "you may/can", "allowed to", "permission", "approve/approval", "authorize",
+  "grant", "credential", "api key".
+- **Rule, obligation or standing rule**: "必须", "一律", "每次都", "先…再",
+  "以后…都…"; "must", "require(d)", "needs approval", "only after", "before
+  any/every", "always", "never".
+- **Mixed sources** (Dream only): the entry cites any bot, assistant,
+  announcement or unknown-actor message next to a human one. The claim is not
+  shown to come from a person, so it is `mixed_sources` and waits; a steward can
+  confirm it for retrieval only, never for the resident profile.
+- In a group, **a statement about one person** (first person, a pronoun, a
+  personal attribute) or a **sensitive topic**.
+
+Ordinary facts ("周一会议已决定下周改到周三", "The CI runner moved to the new
+cluster.") from human sources still sediment. The `kind` label is only a
+second, conservative filter (a convention or preference claim never activates
+by itself). The reason (`rule_or_obligation`, `permission`, `mixed_sources`,
 `personal`, `sensitive`, `empty`, or `ok`) is recorded as `auto_sediment` in the
 create audit event. When in doubt the entry is not eligible.
 

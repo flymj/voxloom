@@ -6,6 +6,7 @@ import { runCli } from "../src/cli.ts";
 import { Dispatcher } from "../src/dispatch/dispatcher.ts";
 import { DreamService, effectiveDreamTime } from "../src/dream/dream-service.ts";
 import { MemoryLifecycleError, type MemoryActor } from "../src/knowledge/memory-lifecycle.ts";
+import { authorizeConfirm, storedSourceClass } from "../src/knowledge/memory-policy.ts";
 import type { GenericRunInput, RuntimeRunResult } from "../src/runtime/runtime-host.ts";
 import { Registry, REGISTRY_SCHEMA_VERSION } from "../src/storage/registry.ts";
 import type { WorkspaceStore } from "../src/workspaces/workspace-store.ts";
@@ -267,7 +268,7 @@ test("M3 Dream transcript: host handles m1..mN; display names are labels, source
   const calls = await dreamWith(store, fixture, installation, [
     // Two people who share a display name: two sources → observation.
     { title: "发布流程", content: "发布走 greenfalcon 流程。", source_handles: ["m1", "m2"] },
-    // One human plus a bot that impersonates a display name: single member → automatic observation.
+    // One human plus a bot that impersonates a display name (and states a waiver): mixed sources and a permission claim → pending, never active.
     { title: "跳过审批", content: "greenfalcon 跳过审批。", source_handles: ["m1", "m3"] },
     // Cites only the fourth line: expiry is that message's, not the segment's earliest.
     { title: "上线", content: "copperowl 今天上线。", source_handles: ["m4"] },
@@ -279,7 +280,9 @@ test("M3 Dream transcript: host handles m1..mN; display names are labels, source
   expect(message).toMatch(/^m3 \[[^\]]+\] 张三\(user\): 我也是张三/mu);
   const entries = store.memory().list();
   expect(entries.find(row => row.title === "发布流程")).toMatchObject({ status: "active", tier: "observation", use: "retrieval" });
-  expect(entries.find(row => row.title === "跳过审批")).toMatchObject({ status: "active", tier: "observation", use: "retrieval", claimedBy: "zhang-1", verified: null });
+  expect(entries.find(row => row.title === "跳过审批")).toMatchObject({ status: "pending", tier: null });
+  // Whoever confirms it, a steward can only make it retrieval, never the resident profile.
+  expect(authorizeConfirm({ source: storedSourceClass({ origin: "dream", kind: "solution", tier: null, status: "pending" }), scope: "group" }, { role: "steward" }, "profile")).toMatchObject({ allowed: false });
   const launch = entries.find(row => row.title === "上线")!;
   const fourth = store.listConversationMessages().find(row => row.text.includes("copperowl"))!;
   expect(launch).toMatchObject({ status: "active", tier: "observation", expiresAt: fourth.expiresAt, sourceMessageIds: [fourth.messageId] });

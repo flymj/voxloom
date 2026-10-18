@@ -208,6 +208,12 @@ export class DynamicKnowledgeService {
     return decision.outcome === "active" && decision.tier === "observation" ? { activate: { tier: "observation", use: decision.use }, ...gate } : gate;
   }
 
+  /** Fallback when the caller has no validation verdict: assistant replies and announcements are never human. */
+  #hasNonHumanSource(ids: readonly string[]): boolean {
+    const wanted = new Set(ids);
+    return this.store.listConversationMessages().some(row => wanted.has(row.messageId) && (row.direction !== "inbound" || row.messageType === "announcement"));
+  }
+
   #extracted(input: ExtractedDynamicProposalInput) {
     return {
       // A raw transcript fallback needs an operator edit first: never automatic.
@@ -240,12 +246,17 @@ export class DynamicKnowledgeService {
     kind: MemoryKind;
     source: "dream_fact" | "dream_convention" | "dream_single_member";
     installationKind: InstallationKind;
+    /** Validation's verdict: some cited source is not a human inbound message. Derived here when absent. */
+    mixedSources?: boolean;
   }): MemoryEntry | null {
     const body = `${input.title}\n${input.content}`;
+    const mixedSources = input.mixedSources ?? this.#hasNonHumanSource(input.sourceMessageIds);
     const governance = this.#governance();
     const installationKind: InstallationKind = governance === "personal" ? "direct" : input.installationKind;
-    const decision = decideActivation({ source: input.source, scope: "group", proposerRole: null, kind: input.kind, body, installationKind, governance });
-    const gate = input.source === "dream_convention" ? {} : { autoSediment: classifyAutoSediment(body, { installationKind, governance }).reason };
+    const decision = decideActivation({ source: input.source, scope: "group", proposerRole: null, kind: input.kind, body, installationKind, governance, mixedSources });
+    const content = input.source === "dream_convention" ? undefined : classifyAutoSediment(body, { installationKind, governance }).reason;
+    // Reason recorded for the audit: content gate first, then source attribution.
+    const gate = content === undefined ? {} : { autoSediment: content === "ok" && mixedSources ? "mixed_sources" : content };
     if (decision.outcome === "reject") return null;
     const result = this.store.memory().create({
       origin: "dream",
