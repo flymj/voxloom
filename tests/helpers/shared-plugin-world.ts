@@ -1,10 +1,12 @@
+import { PluginRegistry } from "../../src/plugins/registry.ts";
+import { createPersonalCredentialDirs } from "../../src/accounts/personal-tools/credential-dirs.ts";
 // R6-3 test world: a group that shares an account's plugins, two accounts (the sharer SOURCE and a group MEMBER) in ONE real
 // PersonalToolsService + PersonalControlStore + Registry installation, and a recording provider driver. The personal service is a
 // single root process in this tree (account workers host connections, not personal tasks), so "the source's worker" is the source
 // account's scope in that service: the delegated call is root-mediated, authorized by the installation's CURRENT shareSource, and executed
 // by the ordinary parent port + action driver under the source account's connection. Only the provider CLI (the driver) is replaced.
-import { randomUUID } from "node:crypto";
-import { mkdtempSync, realpathSync } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
+import { writeFileSync, mkdtempSync, realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { PersonalExecutionPort } from "@aerie/agent-core/general-personal-tools";
@@ -44,6 +46,7 @@ export interface DriverCall { userId: string; requestId: string; actionId: strin
 export interface SharedPluginWorldOptions {
   /** Level the sharer confirmed for the shared plugin (default read). */
   level?: ShareLevel;
+  nativeCommands?: boolean;
   /** Plugins shared by the group (default `["dws"]`). */
   plugins?: string[];
   memberConnected?: boolean;
@@ -84,6 +87,20 @@ export async function sharedPluginWorld(cleanups: Array<() => void | Promise<voi
     if (options.memberConnected === true) connect(store, provider, MEMBER);
     else if (options.memberInstalled === true) installBuiltinFixture(store, MEMBER, provider);
   }
+  if (options.nativeCommands) {
+    const binary=join(root,"shared-command-probe");
+    const text='#!/bin/sh\nif [ "$1" = hold ]; then printf started > "$A1_CONFIG_DIR/started"; while [ ! -f "$A1_CONFIG_DIR/release" ]; do /bin/sleep 0.01; done; fi\nprintf "IDENTITY=%s\\n" "$A1_CONFIG_DIR"\nprintf "ARGV="\nprintf "<%s>" "$@"\nprintf "\\n"\n';
+    writeFileSync(binary,text,{mode:0o700});
+    const registry=new PluginRegistry(store.plugins());
+    const active=store.plugins().active("a1")!;
+    const ref={pluginId:"a1",version:active.version!,digest:active.digest!};
+    registry.bind(ref,{cli:{source:"external",path:binary,sha256:createHash("sha256").update(text).digest("hex"),executable:true,platform:process.platform,arch:process.arch}},store.plugins().selectedDependencyBinding(ref).revision);
+    const dirs=createPersonalCredentialDirs(root);
+    for(const user of [SOURCE,MEMBER]) {
+      const account=store.accounts(user).find(a=>a.provider==="a1");
+      if(account?.state==="connected")dirs.ensureGenerationDir(user,"a1",account.generation);
+    }
+  }
   store.close();
 
   const enabled = new Set([SOURCE, MEMBER, OTHER]);
@@ -116,10 +133,11 @@ export async function sharedPluginWorld(cleanups: Array<() => void | Promise<voi
   const build = (): { service: PersonalToolsService; callbacks: NonNullable<ReturnType<PersonalToolsService["executorCallbacks"]>> } => {
     const service = new PersonalToolsService({
       platformRoot: root, isUserEnabled: (id) => enabled.has(id),
+      ...(options.nativeCommands ? {nativeCliMultiUser:true} : {}),
       ownerDisplayName: (id) => id === SOURCE ? "Xavier" : null,
       resolveAgent: () => ({ revision: 1, catalogRevision: 1, actionIds: ["dws.doc.search"] }),
       sharedPlugins: sharedPlugins(),
-      execution: { paths, loadAgent: (_p, ref) => registry.getAgent(ref.agentId), executor: { link: () => link, boundaryVerified: () => true }, driver },
+      execution: { paths, loadAgent: (_p, ref) => registry.getAgent(ref.agentId), executor: { link: () => link, boundaryVerified: () => true, ...(options.nativeCommands ? {mode:"local" as const} : {}) }, driver },
     });
     const callbacks = service.executorCallbacks()!;
     service.setChannelPublisher({ protectKnowledge: () => {} } as never);

@@ -614,7 +614,7 @@ export class PersonalToolsService implements PersonalHttpService {
   readonly #pluginBootstrap: BuiltinBootstrapResult[] = [];
   readonly #nativeCliOwner: string | null | (() => string | null);
   readonly #nativeCliMultiUser: boolean;
-  readonly #nativeCli: { execute(input: { userId: string; cli: string; bindingId?: string; preparation?: {sessionId:string;preparationId:string}; argv: readonly string[]; signal: AbortSignal; deadlineAt: number | null; runTag: string; runScope: PersonalRunScope }): Promise<NativeCliOutcome>; reconcile(): Promise<void> } | null = null;
+  readonly #nativeCli: ReturnType<typeof createNativeCliHost> | null = null;
   readonly #nativeAccounts = new Map<PersonalProvider, NativeAccountLifecycle>();
   readonly #parentPort: PersonalExecutionPort | null = null;
   /** Fixed at construction. */
@@ -937,6 +937,50 @@ export class PersonalToolsService implements PersonalHttpService {
     return { state: account.state, capabilityReady: account.state === "connected" && capability?.ready === true,
       reason: capability?.reason ?? null };
   }
+  #delegatedCommandInput(tracked: Tracked) {
+    const layer = tracked.sharedPlugins!;
+    const request = this.#store.readRequest(principalAccountId(tracked.authority), tracked.requestId);
+    return { sender: {requestId:tracked.requestId, agent:request.agent, source:request.source, correlationId:tracked.correlationId,
+      requester:requesterDetail(tracked.authority.requester) as unknown as Record<string,unknown>},
+      layer:{installationId:layer.installationId,hostAccountId:layer.hostAccountId,sourceAccountId:layer.sourceAccountId,plugins:new Set(layer.plugins.keys())} };
+  }
+  #sharedCommandAvailable(tracked: Tracked): boolean {
+    return tracked.input?.readOnly !== true && this.#nativeCli !== null && this.#executor?.mode === "local" && tracked.target !== null && !tracked.target.dedicated;
+  }
+  async #runSharedCommand(tracked: Tracked, cli: string, argv: string[], context: {signal:AbortSignal}, prepared?: {bindingId:string;preparation:PluginPreparationFact}): Promise<NativeCliOutcome> {
+    const layer = tracked.sharedPlugins;
+    const refused = (): NativeCliOutcome => ({status:"failed",stdout:"",stderr:"本群仅使用配置的共享身份；该插件未获完整身份授权、授权已撤回或执行入口不可用。",returncode:null,truncated:false,reason:"personal_shared_scope_required"});
+    const callerLive = () => tracked.final===null && !tracked.retired && !this.#revoked(tracked)
+      && this.#isUserEnabled(principalAccountId(tracked.authority)) && !context.signal.aborted
+      && (tracked.deadlineAt===null || tracked.deadlineAt>Date.now()) && this.#sharedCommandAvailable(tracked);
+    if (layer === null || this.#delegated === null || !callerLive()) return refused();
+    let source: Awaited<ReturnType<DelegatedActionBroker["commandScope"]>>;
+    try { source = await this.#delegated.commandScope(this.#delegatedCommandInput(tracked)); } catch { return refused(); }
+    const snapshot = this.#store.snapshots().get(source.requestId);
+    const entry = snapshot?.entries.find(e=>e.commandBindings.some(b=>b.alias===cli && (prepared===undefined || b.id===prepared.bindingId)));
+    const authorize = () => entry !== undefined && callerLive() && layer.check(entry.ref.pluginId,"high").ok;
+    if (!authorize()) return refused();
+    const cancellation = new AbortController();
+    const timer = setInterval(()=>{if(!authorize())cancellation.abort();},100); timer.unref?.();
+    const started = Date.now();
+    this.#note(tracked,"native_cli.started",`使用群共享身份执行 ${cli}`,{cli,identity:"shared",principal_account_id:source.userId,argument_count:argv.length});
+    try {
+      const result = await this.#nativeCli!.execute({userId:source.userId,cli,argv,
+        ...(prepared===undefined?{}:{bindingId:prepared.bindingId,preparation:prepared.preparation}),
+        signal:AbortSignal.any([context.signal,cancellation.signal]),deadlineAt:tracked.deadlineAt,
+        runTag:tracked.runRef??tracked.requestId,runScope:source.runScope,authorize});
+      // Revocation also fences disclosure: a fast process can finish before the polling abort.
+      if (!authorize()) {
+        this.#note(tracked,"native_cli.finished",`群共享身份 ${cli} 执行结束后授权已失效，输出不再交付`,{cli,identity:"shared",principal_account_id:source.userId,status:"revoked",reason:"personal_shared_scope_required",elapsed_ms:Date.now()-started},"warn");
+        layer.audit({correlationId:tracked.correlationId,runRef:tracked.requestId,installationId:layer.installationId,pluginId:entry!.ref.pluginId,actionId:"plugin.command",level:"high",outcome:"revoked",principalAccountId:source.userId,requesterSubjectId:requesterDetail(tracked.authority.requester).subject_id});
+        return refused();
+      }
+      this.#note(tracked,"native_cli.finished",`群共享身份 ${cli} 执行${result.status==="completed"?"完成":"未完成"}`,{cli,identity:"shared",principal_account_id:source.userId,status:result.status,exit_code:result.returncode,reason:result.reason,elapsed_ms:Date.now()-started},result.status==="completed"?"info":"warn");
+      layer.audit({correlationId:tracked.correlationId,runRef:tracked.requestId,installationId:layer.installationId,pluginId:entry!.ref.pluginId,actionId:"plugin.command",level:"high",outcome:result.status,principalAccountId:source.userId,requesterSubjectId:requesterDetail(tracked.authority.requester).subject_id});
+      return result;
+    } finally { clearInterval(timer); }
+  }
+
   /**
    * Callbacks for `startExecutorLinkServer`. Null unless the service runs tasks through the executor link.
    * `runRef` values come from the link server only; the service maps them to its own task records.
@@ -970,7 +1014,7 @@ export class PersonalToolsService implements PersonalHttpService {
         if (!tracked) throw new Error("personal_binding_invalid");
         // The execution already ended: refuse instead of letting a stale shell child reach the host.
         if (tracked.final !== null) throw new Error("native_cli_run_unknown");
-        if (tracked.sharedPlugins !== null) return { status: "failed", stdout: "", stderr: "本群仅使用配置的共享身份；原生命令无法核验共享读写范围，请使用已共享的受控动作或 MCP 工具。", returncode: null, truncated: false, reason: "personal_shared_scope_required" };
+        if (tracked.sharedPlugins !== null) return this.#runSharedCommand(tracked,cli,argv,ctx);
         // Shell children share an executor UID. This bridge is deliberately single-user;
         // cwd/runRef is routing metadata, not an isolation boundary between people.
         const refusal = this.#nativeBridgeRefusal(principalAccountId(tracked.authority), tracked.target);
@@ -1787,30 +1831,50 @@ export class PersonalToolsService implements PersonalHttpService {
       const actionIds = input.readOnly === true ? [] : applyLegacyWrapperPolicy(request.policy.actionIds, nativeBridge);
       // Use the captured initiator and policy, never the shared Agent owner or model-supplied input.
       // A refresh may remove routes but cannot acquire a bridge/legacy action missing at dispatch.
+      const sharedScope = tracked.sharedPlugins !== null && this.#delegated !== null && this.#sharedCommandAvailable(tracked)
+        && [...tracked.sharedPlugins.plugins.keys()].some(id=>tracked.sharedPlugins!.check(id,"high").ok)
+        ? await this.#delegated.commandScope(this.#delegatedCommandInput(tracked)) : null;
+      const pluginRequestId = sharedScope?.requestId ?? tracked.requestId;
+      const pluginUserId = sharedScope?.userId ?? principalAccountId(tracked.authority);
+      const captured=this.#store.snapshots().get(pluginRequestId);
       const accountAwareness = () => connectedAccountAwareness({
-        snapshot:this.#runPluginSnapshot(tracked),
-      accounts: this.#store.accounts(principalAccountId(tracked.authority)).map(account => this.#withRuntime(account)),
-        nativeBridge: nativeBridge && this.#nativeBridgeRefusal(principalAccountId(tracked.authority), tracked.target) === null,
+        snapshot:sharedScope===null ? this.#runPluginSnapshot(tracked) : (()=>{
+          const snapshot=this.#store.snapshots().get(sharedScope.requestId);
+          if(snapshot!==null)snapshot.entries=snapshot.entries.filter(e=>tracked.sharedPlugins!.check(e.ref.pluginId,"high").ok);
+          return snapshot;
+        })(),
+        accounts: this.#store.accounts(pluginUserId).map(account => this.#withRuntime(account)),
+        nativeBridge: sharedScope!==null || (nativeBridge && this.#nativeBridgeRefusal(principalAccountId(tracked.authority), tracked.target) === null),
         allowedActionIds: actionIds, rehearsal: this.#rehearsal,
       });
       wire.instructions = [...wire.instructions, connectedAccountContext(accountAwareness(), this.#sharedPluginSentence(tracked))];
       let plugins: PluginDispatch | undefined;
-      const captured=this.#store.snapshots().get(tracked.requestId);
-      if(captured!==null && tracked.sharedPlugins===null) {
+
+      if(captured!==null && (tracked.sharedPlugins===null || sharedScope!==null)) {
         const packages=await buildPluginResourceTransfers(captured.entries.map(e=>this.#store.plugins().version(e.ref).pkg));
         let preparation:PluginPreparationFact|null=null;
-        const accounts=this.#store.accounts(principalAccountId(tracked.authority));
+        const accounts=this.#store.accounts(pluginUserId);
         plugins={
           packages,
           snapshot:captured.entries.map(e=>({ref:e.ref,skillIds:e.skillIds,preparation:null,
-            commandBindings:input.chatIsolation!==true && nativeBridge && (this.#store.plugins().version(e.ref).pkg.definition.auth===null || e.accountGeneration!==null && accounts.some(a=>a.provider===e.ref.pluginId&&a.state==="connected"&&a.generation===e.accountGeneration))?e.commandBindings:[]})),
+            commandBindings:input.chatIsolation!==true && (nativeBridge || (sharedScope!==null && tracked.sharedPlugins!.check(e.ref.pluginId,"high").ok)) && (this.#store.plugins().version(e.ref).pkg.definition.auth===null || e.accountGeneration!==null && accounts.some(a=>a.provider===e.ref.pluginId&&a.state==="connected"&&a.generation===e.accountGeneration))?e.commandBindings:[]})),
           prepared:fact=>{
             if(tracked.final!==null || tracked.retired || this.#revoked(tracked))throw Error("plugin_preparation_invalid");
-            this.#store.snapshots().recordPreparation(tracked.requestId,packages,fact);preparation=fact;tracked.pluginPreparation=fact;
-            wire.instructions=[...wire.instructions,`本轮插件（说明不是授权）：${JSON.stringify(this.#runPluginAwareness(tracked))}`];
+            this.#store.snapshots().recordPreparation(pluginRequestId,packages,fact);preparation=fact;
+            if(sharedScope===null)tracked.pluginPreparation=fact;
+            const sourceView=sharedScope===null?null:this.#store.snapshots().prepared(pluginRequestId,fact.sessionId,fact.preparationId);
+            if(sourceView!==null)for(const entry of sourceView.entries)if(!tracked.sharedPlugins!.check(entry.ref.pluginId,"high").ok)entry.commandBindings=[];
+            const awareness = sourceView===null ? this.#runPluginAwareness(tracked) : pluginAwareness(sourceView,{canExecute:true});
+            wire.instructions=[...wire.instructions,`本轮插件（说明不是授权）：${JSON.stringify(awareness)}`];
           },
           execute:async(bindingId,argv,context)=>{
-            if(tracked.sharedPlugins!==null)throw Error("personal_shared_scope_required");
+            if(tracked.sharedPlugins!==null) {
+              if(preparation===null)throw Error("plugin_preparation_invalid");
+              const joined=this.#store.snapshots().prepared(pluginRequestId,preparation.sessionId,preparation.preparationId);
+              const binding=joined?.entries.flatMap(e=>e.preparation?.documentsReady?e.commandBindings:[]).find(b=>b.id===bindingId);
+              if(!binding)throw Error("plugin_command_refused");
+              return this.#runSharedCommand(tracked,binding.alias,argv,context,{bindingId,preparation});
+            }
             if(tracked.final!==null || tracked.retired || tracked.waitingForInput || this.#revoked(tracked) || !this.#isUserEnabled(principalAccountId(tracked.authority)) || this.#nativeBridgeRefusal(principalAccountId(tracked.authority),tracked.target)!==null || preparation===null)throw Error("plugin_command_refused");
             const joined=this.#store.snapshots().prepared(tracked.requestId,preparation.sessionId,preparation.preparationId);
             const entry=joined?.entries.find(e=>e.preparation?.documentsReady&&e.commandBindings.some(b=>b.id===bindingId));
@@ -1983,7 +2047,7 @@ export class PersonalToolsService implements PersonalHttpService {
         events: (batch) => this.#acceptExecutorEvents(tracked, batch),
         input: wire,
         // Only a live bridge earns agent-facing native CLI prose; otherwise the executor advertises nothing.
-        ...(nativeBridge ? { nativeCliGuidance: NATIVE_CLI_EXECUTOR_GUIDANCE } : {}),
+        ...(nativeBridge ? { nativeCliGuidance: NATIVE_CLI_EXECUTOR_GUIDANCE } : sharedScope!==null ? {nativeCliGuidance:"本轮通过已授权插件命令使用群共享身份，可自行查阅命令帮助并选择工具，不受旧版 personal_tools 动作清单限制。a1 的仓库与 MR 命令在 a1 repo 下（例如 a1 repo mr view / diff），具体参数以本机帮助为准。结果回原群，不使用发起人的个人帐号。"} : {}),
         ...(tracked.sessionKey === null ? {} : { session: { key: tracked.sessionKey } }),
         personal: {
           // Legacy wrappers leave the policy only where their native replacement actually serves this user.
@@ -2855,7 +2919,7 @@ export class PersonalToolsService implements PersonalHttpService {
     const layer = tracked.sharedPlugins;
     if (layer === null) return undefined;
     const plugins = [...layer.plugins].map(([id, level]) => `${id}（${level === "read" ? "只读" : level === "write" ? "含写，共享人已确认" : "含高危写，共享人已确认"}）`).join("、");
-    return `本群配置了共享身份「${layer.sourceLabel}」，已授权插件：${plugins || "无"}。本轮仅按群共享权限执行，包括共享人本人发起的任务，结果公开在本群。不使用发起人的个人连接、个人 MCP 或个人知识库。超出共享级别、未共享、授权变更或共享帐号不可用时，明确说明原因并请共享人调整群共享配置，禁止偷偷切换个人帐号。原生 CLI 无法核验共享读写范围，必须使用已授权的受控动作或共享 MCP；不要建议成员登录个人帐号绕过限制。写操作仍需发起人确认，确认过程私聊，业务结果回群。`;
+    return `本群配置了共享身份「${layer.sourceLabel}」，已授权插件：${plugins || "无"}。本轮仅按群共享权限执行，包括共享人本人发起的任务，结果公开在本群。不使用发起人的个人连接、个人 MCP 或个人知识库。超出共享级别、未共享、授权变更或共享帐号不可用时，明确说明原因并请共享人调整群共享配置，禁止偷偷切换个人帐号。完整身份授权（high）的插件通过通用命令执行，不按旧版动作清单逐条开放；可自行使用帮助选择所需功能。只读或未确认的既有共享不自动扩大。不要建议成员登录个人帐号绕过身份边界。业务结果回原群。`;
   }
 
   /** Whether the group's share currently lets the member's run use `actionId` through the sharer (read model for inspection; caps not counted). */

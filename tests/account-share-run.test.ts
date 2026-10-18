@@ -1,3 +1,4 @@
+import { preparePluginResources } from "../src/executor/plugin-resources.ts";
 // R6-3: a group that shares plugins. A member's message runs as the member (their own task); a plugin action the member cannot run with
 // their own connection is executed under the share source's connection when the share's confirmed level covers it, and the result returns to
 // the member's run. REAL: PersonalToolsService + PersonalControlStore + the parent port + Registry installation re-check + plugin_audit.
@@ -5,7 +6,7 @@
 // account" path (#handleShared / delegatedPolicy / capabilitySource) no longer exists.
 import { afterEach, describe, expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
-import { mkdtempSync, realpathSync } from "node:fs";
+import { existsSync, writeFileSync, mkdtempSync, realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { HIGH_LEVEL_ACTIONS } from "../src/accounts/personal-tools/control-validation.ts";
@@ -582,4 +583,80 @@ for (const mode of ["wrong_run", "aborted", "deadline"] as const) test(`shared a
   const ctx = {...run.ids, ...(mode === "wrong_run" ? {runtimeRunId:"other-run"} : {}), callId:mode, deadlineAt:mode === "deadline" ? Date.now()-1 : null, signal:controller.signal};
   expect(await w.callbacks.parentPort.authorize(run.binding,ctx,READ_ACTION as never,"pre")).toMatchObject({status:"deny",code:mode === "wrong_run" ? "personal_binding_invalid" : mode === "aborted" ? "personal_authorization_aborted" : "personal_deadline_exceeded"});
   expect(w.driverCalls).toEqual([]);
+});
+
+
+test("a full shared identity exposes its installed command bindings without an action whitelist", async () => {
+  const w=await sharedPluginWorld(cleanups,{plugins:["a1"],level:"high",memberConnected:true,nativeCommands:true});
+  await w.admit();const {run}=await w.bind();
+  expect(run.plugins?.snapshot.flatMap(e=>e.commandBindings.map(b=>b.alias))).toContain("a1");
+  expect(run.plugins?.snapshot.some(e=>e.ref.pluginId==="dws")).toBe(false);
+  expect(run.nativeCliGuidance).toContain("共享身份");
+});
+
+
+for(const sender of [MEMBER,SOURCE]) test(`general shared command runs as source, not caller ${sender}`,async()=>{
+  const w=await sharedPluginWorld(cleanups,{plugins:["a1"],level:"high",memberConnected:true,nativeCommands:true});
+  const requestId=await w.admit(sender);const {run}=await w.bind();
+  const p=run.plugins!;
+  const ready=await preparePluginResources({root:join(w.root,"executor-prepared"),preparationId:"test-shared",packages:p.packages});
+  p.prepared({sessionId:"session",preparationId:"test-shared",receipts:ready.receipts});
+  const binding=p.snapshot.flatMap(e=>e.commandBindings).find(b=>b.alias==="a1")!;
+  for(const args of [["repo","mr","diff","30541020","src/new-file.ts"],["future-plugin-feature","not-in-any-catalog"]]) {
+    const result=await p.execute(binding.id,args,{signal:new AbortController().signal});
+    expect(result).toMatchObject({status:"completed",returncode:0});
+    expect(result.stdout).toContain(SOURCE);
+    expect(result.stdout).not.toContain(MEMBER);
+    expect(result.stdout).toContain(args.join("><"));
+  }
+  expect((await w.service.channelTaskOutcome(sender,requestId)).usedPersonalData).toBe(false);
+  w.share("high",[]);
+  const refused=await p.execute(binding.id,["repo","mr","diff","30541020"],{signal:new AbortController().signal});
+  expect(refused).toMatchObject({status:"failed",reason:"personal_shared_scope_required"});
+});
+
+
+for(const state of ["caller_disabled","source_disabled","source_changed","aborted","identity_override"] as const) test(`shared command does not fall back after ${state}`,async()=>{
+  const w=await sharedPluginWorld(cleanups,{plugins:["a1"],level:"high",memberConnected:true,nativeCommands:true});
+  await w.admit();const {run}=await w.bind();const p=run.plugins!;
+  const ready=await preparePluginResources({root:join(w.root,"receiver"),preparationId:"ready",packages:p.packages});
+  p.prepared({sessionId:"s",preparationId:"ready",receipts:ready.receipts});
+  const binding=p.snapshot.flatMap(e=>e.commandBindings).find(b=>b.alias==="a1")!;
+  if(state==="caller_disabled")w.enabled.delete(MEMBER);
+  if(state==="source_disabled")w.enabled.delete(SOURCE);
+  if(state==="source_changed")w.share("high",["a1"],OTHER);
+  const controller=new AbortController();if(state==="aborted")controller.abort();
+  const result=await p.execute(binding.id,state==="identity_override"?["--config","/other-user/config","repo","mr","diff","1"]:["repo","mr","diff","1"],{signal:controller.signal});
+  expect(result.status).not.toBe("completed");
+  expect(result.stdout).toBe("");
+});
+
+
+test("mixed sharing prepares all source packages while exposing only full-identity commands",async()=>{
+  const w=await sharedPluginWorld(cleanups,{plugins:["a1","dws"],level:"high",nativeCommands:true});
+  const installation=w.installation();
+  w.registry.setInstallationShareSource(installation.installationId,{...installation.shareSource!,plugins:installation.shareSource!.plugins.map(p=>p.pluginId==="dws"?{...p,requestedLevel:"read",confirmedLevel:"read"}:p)},installation.revision,{actor:{kind:"account",id:SOURCE}});
+  await w.admit();const {run}=await w.bind();const p=run.plugins!;
+  expect(p.snapshot.map(e=>e.ref.pluginId).sort()).toEqual(["a1","dws"]);
+  expect(p.snapshot.find(e=>e.ref.pluginId==="dws")?.commandBindings).toEqual([]);
+  const ready=await preparePluginResources({root:join(w.root,"receiver"),preparationId:"mixed",packages:p.packages});
+  p.prepared({sessionId:"s",preparationId:"mixed",receipts:ready.receipts});
+  const binding=p.snapshot.flatMap(e=>e.commandBindings).find(b=>b.alias==="a1")!;
+  const result=await p.execute(binding.id,["any","new","command"],{signal:new AbortController().signal});
+  expect(result).toMatchObject({status:"completed",returncode:0});
+  expect(result.stdout).toContain(SOURCE);
+});
+
+
+test("a shared command discards output when the share is withdrawn before completion",async()=>{
+  const w=await sharedPluginWorld(cleanups,{plugins:["a1"],level:"high",nativeCommands:true});
+  await w.admit();const {run}=await w.bind();const p=run.plugins!;
+  const ready=await preparePluginResources({root:join(w.root,"receiver"),preparationId:"held",packages:p.packages});p.prepared({sessionId:"s",preparationId:"held",receipts:ready.receipts});
+  const binding=p.snapshot.flatMap(e=>e.commandBindings).find(b=>b.alias==="a1")!;
+  const execution=p.execute(binding.id,["hold"],{signal:new AbortController().signal});
+  const account=(await w.service.accounts(SOURCE)).find(a=>a.provider==="a1")!;
+  const config=join(w.root,"personal-auth",SOURCE,"a1",`generation-${account.generation}`,"a1");
+  await w.until(()=>existsSync(join(config,"started")));
+  w.share("high",[]);writeFileSync(join(config,"release"),"release");
+  expect(await execution).toMatchObject({status:"failed",reason:"personal_shared_scope_required",stdout:"",stderr:expect.any(String)});
 });

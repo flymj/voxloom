@@ -41,6 +41,7 @@ interface Scope {
   sourceUserId: string;
   requestId: string;
   claim: PersonalRuntimeClaim;
+  connection: object;
   admissionRef: string;
   assignment: PersonalRuntimeAssignment;
 }
@@ -127,7 +128,13 @@ export class DelegatedActionBroker {
     }, () => undefined);
   }
 
-  #scope(input: DelegatedCallInput): Promise<Scope> {
+  /** Internal source-owned scope for general plugin commands; no credentials cross this boundary. */
+  async commandScope(input: Pick<DelegatedCallInput, "sender" | "layer">) {
+    const scope = await this.#scope(input);
+    return { userId: scope.sourceUserId, requestId: scope.requestId, runScope: { runtimeClaim: scope.claim, connection: scope.connection } };
+  }
+
+  #scope(input: Pick<DelegatedCallInput, "sender" | "layer">): Promise<Scope> {
     const key = input.sender.requestId;
     let scope = this.#scopes.get(key);
     if (scope === undefined) {
@@ -138,7 +145,7 @@ export class DelegatedActionBroker {
     return scope;
   }
 
-  #create(input: DelegatedCallInput): Scope {
+  #create(input: Pick<DelegatedCallInput, "sender" | "layer">): Scope {
     const { sender, layer } = input;
     const sourceUserId = layer.sourceAccountId;
     const actionIds = listPersonalActions().filter((item) => layer.plugins.has(item.provider)).map((item) => item.actionId);
@@ -159,6 +166,6 @@ export class DelegatedActionBroker {
     this.#store.bindReservedRuntime(claim, connection, { runtimeRunId: randomUUID(), executionRunId: randomUUID() });
     const { assignment } = this.#store.assertRuntimeConnection(claim, connection);
     const { admissionRef } = this.#runs.register({ userId: sourceUserId, requestId: request.requestId, assignment });
-    return { sourceUserId, requestId: request.requestId, claim, admissionRef, assignment };
+    return { sourceUserId, requestId: request.requestId, claim, connection, admissionRef, assignment };
   }
 }
