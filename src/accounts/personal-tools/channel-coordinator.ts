@@ -12,7 +12,7 @@ import { SelfExecutionError } from './self-protocol.ts';
 import type { AgentDefinition } from "../../domain.ts";
 import type { EnqueueDeliveryInput } from "./channel-ledger.ts";
 import { ChannelLedgerError, type DecisionView, type ChannelSender, type ChannelTaskLedger, type ConversationKind, type DeliveryAudience, type DeliveryKind, type DeliveryTargetKind, type DeliveryView, type IntakeView, type ResultRobotNote, type SessionScope, type SessionView } from "./channel-ledger.ts";
-import { MCP_CANCELLED_TEXT, MCP_CONFIRMATION_UNKNOWN_TEXT, SELF_CANCELLED_TEXT, SELF_CONFIRMED_TEXT, SELF_CONFIRM_FAILED_TEXT, selfConfirmationConsoleText, selfConfirmationGroupSafeText, selfConfirmationText, MCP_CONFIRMED_TEXT, mcpConfirmationGroupSafeText, mcpConfirmationText, accountNeededText, childAccountNeededText, childApprovalNeededText, childGroupSafeText, childQuestionText, approvalNeededText, BINDING_EXPIRED_TEXT, WORKBENCH_APPROVAL_TEXT, WORKBENCH_DECISION_TEXT, failureText, groupSafeStatus, questionText, rejectionText, resultText, robotNoteLine, ROBOT_SKIPPED_TAINTED_LINE } from "./channel-messages.ts";
+import { MCP_CANCELLED_TEXT, MCP_CONFIRMATION_UNKNOWN_TEXT, SELF_CANCELLED_TEXT, SELF_CONFIRMED_TEXT, SELF_CONFIRM_FAILED_TEXT, selfConfirmationConsoleText, selfConfirmationGroupSafeText, selfConfirmationText, MCP_CONFIRMED_TEXT, mcpConfirmationGroupSafeText, mcpConfirmationText, accountNeededText, childAccountNeededText, childApprovalNeededText, childGroupSafeText, childQuestionText, approvalNeededText, BINDING_EXPIRED_TEXT, WORKBENCH_APPROVAL_TEXT, WORKBENCH_DECISION_TEXT, failureText, groupAcceptedText, groupProgressText, groupSafeStatus, questionText, rejectionText, resultText, robotNoteLine, ROBOT_SKIPPED_TAINTED_LINE } from "./channel-messages.ts";
 import { buildRegistrationGuide, buildRegistrationGroupReply, isOnboardingPrivateKey, isOnboardingReceiptKey, ONBOARDING_PRIVATE_KEY, ONBOARDING_RECEIPT_KEY } from "./registration-help.ts";
 import { PersonalControlError } from "./control-store.ts";
 import { parseMcpConfirmationReply } from "./mcp-approvals.ts";
@@ -704,6 +704,10 @@ export class ChannelTaskCoordinator {
 
   #addWatch(intake: IntakeView, authority: RunAuthority, requestId: string, session: SessionView, request: { text: string; images?: readonly RuntimeImageAttachment[] } | null = null): void {
     const userId = principalAccountId(authority);
+    if (intake.provider === "dingtalk" && intake.conversationKind === "group") {
+      this.#p.ledger.enqueueDelivery({ intakeId: intake.intakeId, requestId, dedupeKey: `group:accepted:${requestId}`, kind: "notice",
+        audience: "conversation", targetKind: "conversation", text: groupAcceptedText(requestId.slice(0, 8)) });
+    }
     // The task can reuse private session context without making another KB call.
     // Preserve that provenance on the task before a later session reset clears it.
     if (session.taintedAt !== null) this.#p.ledger.markRequestPrivateContext(userId, requestId);
@@ -878,6 +882,7 @@ export class ChannelTaskCoordinator {
       // Parked again: a legacy exit queues nothing more for this task. A streaming card still gets its terminal state from the cancel.
       else if (hint === "reparked" && w.mode !== "streaming") return true;
     }
+    this.#groupProgress(w, outcome.status);
     if (outcome.status === w.last) {
       if (w.mode === "streaming") await this.#publishLogGrowth(w);
       return false;
@@ -1125,6 +1130,21 @@ export class ChannelTaskCoordinator {
       this.#p.ledger.publishStreamVersion(streamId, version, streamPayloadDigest("terminal", 0, version));
       this.#p.ledger.markStreamTerminal(streamId, version);
     } catch { /* a stream that cannot be closed here stays a stale preview at worst; the worker drops it when the terminal message lands */ }
+  }
+
+  /** Durable, content-free group updates. The outbox is the clock and dedupe source across restarts. */
+  #groupProgress(w: Watch, status: string): void {
+    if (w.intake.provider !== "dingtalk" || w.intake.conversationKind !== "group" || (status !== "queued" && status !== "running")) return;
+    const notices = this.#p.ledger.listDeliveries({ intakeId: w.intake.intakeId })
+      .filter(d => d.requestId === w.requestId && (d.dedupeKey === `group:accepted:${w.requestId}` || d.dedupeKey.startsWith(`group:progress:${w.requestId}:`)));
+    const latest = notices.at(-1);
+    if (latest === undefined || (this.#p.now ?? Date.now)() - latest.createdAt < 60_000) return;
+    // Do not build a backlog when delivery is slow or retrying.
+    if (notices.some(d => d.state !== "sent" && d.state !== "failed")) return;
+    const stage = this.#loggedEvents(w).findLast(e => e.event.kind === "stage")?.event;
+    this.#p.ledger.enqueueDelivery({ intakeId: w.intake.intakeId, requestId: w.requestId,
+      dedupeKey: `group:progress:${w.requestId}:${notices.length}`, kind: "notice", audience: "conversation", targetKind: "conversation",
+      text: groupProgressText(w.requestId.slice(0, 8), status, stage?.kind === "stage" ? stage.code : undefined) });
   }
 
   // ---- B2. workbench: running state and approval cards ----

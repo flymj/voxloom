@@ -94,6 +94,18 @@ export function failureText(reason: string, taskShortId: string): string {
   return `${entry.sentence}（${reason}）${WHERE(taskShortId)}${entry.resumable ? RESUME : ""}`;
 }
 
+/** Content-free public task receipts: never accept model text or tool details. */
+export function groupAcceptedText(taskShortId: string): string {
+  return `任务 ${taskShortId} 已接收，正在安排执行。`;
+}
+export function groupProgressText(taskShortId: string, status: "queued" | "running", stage?: string): string {
+  const stages: Record<string, string> = {
+    run_started: "已开始执行", tool_batch: "正在调用工具", tool_batch_done: "工具调用完成", reply_started: "正在处理下一步",
+  };
+  const label = status === "queued" ? "仍在排队" : stage !== undefined && Object.hasOwn(stages, stage) ? stages[stage] : "仍在执行";
+  return `任务 ${taskShortId} ${label}，完成后会回复。`;
+}
+
 export function questionText(question: string): string { return `任务需要你回复：\n${question}`; }
 export function approvalNeededText(taskShortId: string): string { return `任务需要你确认一项操作，请在 Console「我的任务」处理。${WHERE(taskShortId)}`; }
 /**

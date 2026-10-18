@@ -291,7 +291,13 @@ describe("R4 scene D: a run denied for a provider that was never connected", () 
     const f = denied(); const id = f.submit("帮我查一下", f.group); const c = f.coordinator();
     await c.tick(); await c.tick();
     const first = f.bodies(id);
-    expect(first.map(d => ({ key: d.dedupeKey, target: d.targetKind }))).toEqual([{ key: "onboarding:private", target: "direct" }]);
+    const accepted = first.filter(d => d.dedupeKey.startsWith("group:accepted:"));
+    expect(accepted).toHaveLength(1);
+    expect(accepted[0]).toMatchObject({ kind: "notice", targetKind: "conversation", audience: "conversation" });
+    expect(accepted[0]!.text).toContain("已接收");
+    expect(accepted[0]!.text).not.toMatch(/TOKEN|工作项|login/);
+    expect(first.filter(d => !d.dedupeKey.startsWith("group:accepted:")).map(d => ({ key: d.dedupeKey, target: d.targetKind })))
+      .toEqual([{ key: "onboarding:private", target: "direct" }]);
     await c.tick();
     const all = f.bodies(id);
     const receipt = all.find(d => d.dedupeKey === "onboarding:receipt")!;
@@ -387,4 +393,28 @@ describe("R4 end to end with the real account store", () => {
     // the link never reached any log-like store
     expect(JSON.stringify(accounts.auditEvents())).not.toContain(url.pathname.split("/").at(-1)!);
   });
+});
+
+// Regression: the same intake can legitimately own more than one task after connecting an account.
+test("group repark admits a new request and keeps its watch after restart without duplicating receipts", async () => {
+  const f = fixture({ status: "running" });
+  const id = f.submit("查工作项", f.group);
+  const c = f.coordinator();
+  await c.tick();
+  expect(f.ledger.getIntake(id)).toMatchObject({ outcome: "pending_binding", parkReason: "unconnected:a1" });
+  const receipts = () => f.ledger.listDeliveries({ intakeId: id }).filter(d => d.dedupeKey.startsWith("group:accepted"));
+  const first = receipts()[0]!;
+  expect(first).toBeDefined();
+  f.state.connected = true;
+  await c.tick();
+  expect(f.state.admitted).toBe(2);
+  const requestId = f.ledger.getIntake(id)!.requestId!;
+  expect(requestId).not.toBe(first.requestId);
+  expect(receipts().map(d => d.requestId)).toEqual([first.requestId, requestId]);
+  const restarted = f.coordinator();
+  await restarted.tick();
+  expect(receipts()).toHaveLength(2);
+  f.state.status = "completed";
+  await restarted.tick();
+  expect(f.ledger.listDeliveries({ intakeId: id }).some(d => d.requestId === requestId && d.kind === "result")).toBe(true);
 });

@@ -233,7 +233,7 @@ test("a question: direct and an untainted group get the question text", async ()
   await c.tick();
   expect(f.deliveries(direct).filter((d) => d.kind === "question")).toHaveLength(1);
   expect(f.deliveries(direct)[0]).toMatchObject({ targetKind: "direct", audience: "initiator", dedupeKey: "question:1" });
-  expect(f.deliveries(group)[0]).toMatchObject({ targetKind: "conversation", audience: "conversation", dedupeKey: "question:1" });
+  expect(f.deliveries(group).find(d => d.kind === "question")).toMatchObject({ targetKind: "conversation", audience: "conversation", dedupeKey: "question:1" });
   expect(f.bodyOf(direct, "question:1")).toContain("Which project?");
   expect(f.bodyOf(group, "question:1")).toContain("Which project?");
 }, 60_000);
@@ -251,8 +251,8 @@ test("an untainted group result is the full text; two users in one group get the
   expect((await f.service.tasks(U1, 50)).length).toBe(1);
   expect((await f.service.tasks(U2, 50)).length).toBe(1);
   for (const id of [one, two]) {
-    expect(f.deliveries(id)).toHaveLength(1);
-    expect(f.deliveries(id)[0]).toMatchObject({ targetKind: "conversation", audience: "conversation" });
+    expect(f.deliveries(id).filter(d => d.kind === "result")).toHaveLength(1);
+    expect(f.deliveries(id).find(d => d.kind === "result")).toMatchObject({ targetKind: "conversation", audience: "conversation" });
     expect(f.bodyOf(id, "result")).toBe("SECRET-RESULT");
   }
 }, 60_000);
@@ -314,6 +314,63 @@ function watched(f: Awaited<ReturnType<typeof fixture>>, marker = "TAINT") {
 const ID2 = { clientId: "app", corpId: "corpA", subjectKind: "staff" as const, subjectId: "id2", displayName: "B" };
 const GROUP = { conversationId: "grp", conversationKind: "group" as const };
 const results = (f: Awaited<ReturnType<typeof fixture>>, ...ids: string[]) => () => ids.every((id) => f.deliveries(id).some((d) => d.dedupeKey.startsWith("result")));
+
+test("group acceptance survives restart and safe progress is throttled while queued and running", async () => {
+  const clock = { t: 10_000 };
+  const f = await fixture({ "PRIVATE-HOLD": "hold" }, {}, clock);
+  const w = watched(f);
+  let status: "queued" | "running" = "queued";
+  const ports = f.ports({ tasks: { ...w.tasks, channelTaskOutcome: async (...args) => ({ ...(await w.tasks.channelTaskOutcome(...args)), status, usedPersonalData: true, resultText: "PRIVATE-RESULT", question: "PRIVATE-QUESTION" }) } });
+  const id = f.submit("PRIVATE-HOLD", GROUP);
+  const c = fresh(ports);
+  await c.tick();
+  expect(f.deliveries(id)).toHaveLength(1);
+  expect(f.deliveries(id)[0]).toMatchObject({ dedupeKey: `group:accepted:${f.ledger.getIntake(id)!.requestId}`, kind: "notice", targetKind: "conversation", audience: "conversation" });
+  expect(f.bodyOf(id, `group:accepted:${f.ledger.getIntake(id)!.requestId}`)).toContain("已接收");
+  clock.t += 59_999;
+  await c.tick();
+  expect(f.deliveries(id)).toHaveLength(1);
+  const reopened = ChannelTaskLedger.open(f.root, { now: () => clock.t });
+  cleanups.push(() => reopened.close());
+  const restarted = fresh({ ...ports, ledger: reopened });
+  clock.t += 1;
+  await restarted.tick();
+  expect(f.bodyOf(id, `group:progress:${f.ledger.getIntake(id)!.requestId}:1`)).toContain("排队");
+  await restarted.tick();
+  status = "running";
+  await restarted.tick();
+  expect(f.deliveries(id)).toHaveLength(2);
+  clock.t += 60_000;
+  await restarted.tick();
+  expect(f.bodyOf(id, `group:progress:${f.ledger.getIntake(id)!.requestId}:2`)).toContain("执行");
+  const again = fresh({ ...ports, ledger: reopened });
+  await again.tick();
+  expect(f.deliveries(id)).toHaveLength(3);
+  for (const d of f.deliveries(id)) expect(f.bodyOf(id, d.dedupeKey)).not.toMatch(/PRIVATE|工具参数|个人数据/);
+});
+
+test("group progress uses only fixed stage labels and does not accumulate pending updates", async () => {
+  const clock = { t: 10_000 };
+  const f = await fixture({ "STAGE-HOLD": "hold" }, {}, clock);
+  const events = [
+    { readSeq: 1, source: { taskId: "t", runRound: 1, sourceSeq: 1 }, at: 1, event: { kind: "stage", code: "tool_batch" } },
+    { readSeq: 2, source: { taskId: "t", runRound: 1, sourceSeq: 2 }, at: 2, event: { kind: "body.delta", outputId: "reply", delta: "PRIVATE TOOL ARGUMENTS" } },
+  ] as import("../src/accounts/personal-tools/run-events/model.ts").LoggedEvent[];
+  const ports = f.ports({ streaming: { modeInput: () => ({ verdict: null, connectionTemplateConfigured: false, producerSupported: false }), sink: () => null, readPage: () => ({ events, next: null, expired: false }), producerDrained: () => false } });
+  const id = f.submit("STAGE-HOLD", GROUP);
+  const c = fresh(ports);
+  await c.tick();
+  f.bodyOf(id, `group:accepted:${f.ledger.getIntake(id)!.requestId}`);
+  clock.t += 60_000;
+  await c.tick();
+  expect(f.deliveries(id)).toHaveLength(2);
+  clock.t += 180_000;
+  await fresh(ports).tick();
+  expect(f.deliveries(id)).toHaveLength(2);
+  const text = f.bodyOf(id, `group:progress:${f.ledger.getIntake(id)!.requestId}:1`);
+  expect(text).toContain("正在调用工具");
+  expect(text).not.toContain("PRIVATE");
+});
 
 test("consecutive tasks of one sender, conversation and Agent share a session key; others never do", async () => {
   const f = await fixture();
@@ -406,7 +463,7 @@ test("group: untainted result is the full text; a tainted session answers with a
   const touched = f.submit("TAINT-1", { ...GROUP });
   const c = fresh(f.ports({ tasks: w.tasks }));
   await f.pump(c, results(f, clean, touched));
-  expect(f.deliveries(clean)).toHaveLength(1);
+  expect(f.deliveries(clean).filter(d => d.kind === "result")).toHaveLength(1);
   expect(f.deliveries(clean)[0]).toMatchObject({ targetKind: "conversation", audience: "conversation" });
   expect(f.bodyOf(clean, "result")).toBe("OPEN-RESULT");
   const scope = f.ledger.getIntake(touched)!;
@@ -415,7 +472,7 @@ test("group: untainted result is the full text; a tainted session answers with a
   const later = f.submit("PLAIN", { ...GROUP });
   await f.pump(c, results(f, later));
   for (const id of [touched, later]) {
-    const out = f.deliveries(id);
+    const out = f.deliveries(id).filter(d => d.kind === "result");
     expect(out.map((d) => [d.dedupeKey, d.targetKind, d.audience])).toEqual([["result:private", "direct", "initiator"], ["result", "conversation", "conversation"]]);
     expect(out[0]!.recipient).toMatchObject({ subjectId: "id1" });
     expect(f.bodyOf(id, "result")).not.toMatch(/SECRET/);
@@ -433,7 +490,7 @@ test("group: an open-id sender of a tainted session gets only the safe status, p
   f.known.set(["app", "corpA", "open", "oid"].join("|"), U2);
   const id = f.submit("TAINT-O", { ...GROUP, sender: { clientId: "app", corpId: "corpA", subjectKind: "open", subjectId: "oid", displayName: "O" } });
   await f.pump(fresh(f.ports({ tasks: w.tasks })), results(f, id));
-  expect(f.deliveries(id)).toHaveLength(1);
+  expect(f.deliveries(id).filter(d => d.kind === "result")).toHaveLength(1);
   expect(f.deliveries(id)[0]).toMatchObject({ targetKind: "conversation", audience: "conversation" });
   expect(f.bodyOf(id, "result")).toContain("Console");
   expect(f.bodyOf(id, "result")).not.toContain("SECRET-OPEN");
@@ -462,7 +519,7 @@ test("restart on a tainted group task: no delivery is queued twice and the task 
   const second = fresh(f.ports({ tasks: w.tasks }));
   await f.pump(second, results(f, id));
   await second.tick(); await fresh(f.ports({ tasks: w.tasks })).tick();
-  expect(f.deliveries(id).map((d) => d.dedupeKey).sort()).toEqual(["question:1", "question:1:private", "result", "result:private"]);
+  expect(f.deliveries(id).map((d) => d.dedupeKey).sort()).toEqual([`group:accepted:${requestId}`, "question:1", "question:1:private", "result", "result:private"]);
 }, 60_000);
 
 test("delivery receipts: sent records one channel.delivered, failed one channel.delivery_failed, never twice", async () => {
