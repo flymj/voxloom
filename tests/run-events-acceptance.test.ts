@@ -495,7 +495,7 @@ test("acceptance 11: lost create receipt retries one card; timeout branches; res
   }
 });
 
-test("acceptance 12: oversized body keeps tail and console entry; finalBody survives restart; prune expires", async () => {
+test("acceptance 12: long body remains complete in card and console; finalBody survives restart; prune expires", async () => {
   const h = createHarness();
   try {
     const t = h.task;
@@ -509,9 +509,9 @@ test("acceptance 12: oversized body keeps tail and console entry; finalBody surv
     h.clock.advance(1000);
     await h.settle();
     const content = h.adapterCalls().filter((c) => c.op === "update").at(-1)?.content ?? "";
-    expect(content.length).toBeLessThanOrEqual(2100);
-    expect(content).toContain("TAILMARK");
-    expect(content).toContain("全文：");
+    expect(content).toContain(long);
+    expect(content).toContain("more");
+    expect(content).not.toContain("全文：");
     expect(h.consoleLog().finalBody(t.taskId)).toBe(long);
     await h.setStatus(t, "completed", { resultText: long });
     h.clock.advance(1000);

@@ -260,7 +260,6 @@ interface TaskState extends TaskContext {
   producerRef: { current: RunEventProducer };
 }
 
-const CARD_BODY_LIMIT = 2000;
 const LEGACY_OWNER = "serve-legacy";
 
 const streamPayloadDigest = (kind: string, readSeqFrom: number, readSeqTo: number): string =>
@@ -849,8 +848,7 @@ export function createHarness(options: HarnessOptions = {}): AcceptanceHarness {
       statusText: terminal ? terminalText : "",
     });
     const clean = DEFAULT_PUBLIC_PATH_POLICY.sanitize(payload);
-    if (clean.length <= CARD_BODY_LIMIT) return clean;
-    return `${terminal ? `${terminalText}\n` : ""}${clean.slice(-CARD_BODY_LIMIT)}\n全文：/#tasks/${st.taskId}`;
+    return clean;
   }
 
   const harness: AcceptanceHarness = {
