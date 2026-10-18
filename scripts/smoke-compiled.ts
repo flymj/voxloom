@@ -251,7 +251,7 @@ let consoleEvidence: {
   updatedRevision: number;
   agentSkills: "passed";
   /** R11: the repository section only exists in a build that includes the coding-pipeline feature. */
-  repositoryBindings: "passed" | "feature_disabled";
+  repositoryBindings: "retired; Agent-only session binding passed";
 };
 try {
   const startupTimeout = setTimeout(() => consoleProcess.kill("SIGKILL"), 5_000);
