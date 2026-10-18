@@ -272,7 +272,8 @@ describe("row 2 DingTalk own private task", () => {
     await f.settled(id);
     f.finishAll("completed", "SECRET-FULL-TEXT");
     await f.pump(() => f.deliveries(id).filter(d => d.dedupeKey.startsWith("result")).length >= 2);
-    const out = f.deliveries(id);
+    // Progress receipts (group:accepted:*) are not part of the result-delivery invariant.
+    const out = f.deliveries(id).filter(d => !d.dedupeKey.startsWith("group:accepted:"));
     expect(out.map(d => [d.dedupeKey, d.targetKind, d.audience])).toEqual([["result:private", "direct", "initiator"], ["result", "conversation", "conversation"]]);
     expect(out[0]!.recipient).toMatchObject({ subjectId: ADA.subjectId });
     expect(f.bodyOf(id, "result")).not.toContain("SECRET-FULL-TEXT");
