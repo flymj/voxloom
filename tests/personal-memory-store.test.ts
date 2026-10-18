@@ -1,0 +1,229 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+import { personalMemoryDir } from "../src/config/paths.ts";
+import { DynamicKnowledgeService } from "../src/knowledge/dynamic-service.ts";
+import { handleMemoryCommand } from "../src/knowledge/memory-commands.ts";
+import type { MemoryActor } from "../src/knowledge/memory-lifecycle.ts";
+import { renderMemorySections } from "../src/knowledge/memory-profile.ts";
+import {
+  migrateDirectInstallationMemory,
+  personalMemoryIdentity,
+  PersonalMemoryManager,
+  personalMemoryMarker,
+} from "../src/knowledge/personal-memory.ts";
+import { personalMarkerPath } from "../src/workspaces/memory-scope-marker.ts";
+import { WorkspaceIdentityMismatchError, WorkspaceStore } from "../src/workspaces/workspace-store.ts";
+
+const dirs: string[] = [];
+const managers: PersonalMemoryManager[] = [];
+const stores: WorkspaceStore[] = [];
+function tmp(): string {
+  const dir = mkdtempSync(join(tmpdir(), "pm-"));
+  dirs.push(dir);
+  return dir;
+}
+function manager(root = tmp()): PersonalMemoryManager {
+  const m = new PersonalMemoryManager(root);
+  managers.push(m);
+  return m;
+}
+function dmStore(): WorkspaceStore {
+  const store = WorkspaceStore.open({ workspacesDir: tmp(), workspaceId: crypto.randomUUID(), installationId: crypto.randomUUID() });
+  stores.push(store);
+  return store;
+}
+afterEach(() => {
+  for (const m of managers.splice(0)) m.close();
+  for (const s of stores.splice(0)) s.close();
+  for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
+});
+
+const NOW = 1_800_000_000_000;
+const owner = { text: "", senderId: "acct-1", now: NOW, role: "steward" as const };
+const ownerActor: MemoryActor = { actorId: "acct-1", role: "steward", via: "group" };
+
+describe("identity and store", () => {
+  test("deterministic, distinct per (account, agent), valid UUIDs", () => {
+    const a = personalMemoryIdentity("acct-1", "agent-1");
+    expect(personalMemoryIdentity("acct-1", "agent-1")).toEqual(a);
+    expect(a.workspaceId).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+    expect(personalMemoryIdentity("acct-2", "agent-1").workspaceId).not.toBe(a.workspaceId);
+    expect(personalMemoryIdentity("acct-1", "agent-2").workspaceId).not.toBe(a.workspaceId);
+    expect(() => personalMemoryIdentity("../x", "agent-1")).toThrow();
+  });
+
+  test("personalMemoryDir sits under resource-workspaces", () => {
+    expect(personalMemoryDir({ resourceWorkspacesDir: "/r" })).toBe("/r/personal-memory");
+  });
+
+  test("marker, caching, mismatch rejection", () => {
+    const root = tmp();
+    const m = manager(root);
+    const store = m.open({ accountId: "acct-1", agentId: "agent-1" });
+    expect(m.open({ accountId: "acct-1", agentId: "agent-1" })).toBe(store);
+    expect(store.memoryScopeKind()).toBe("personal");
+    expect(personalMemoryMarker(store)).toMatchObject({ accountId: "acct-1", agentId: "agent-1" });
+    expect(store.paths.root.startsWith(join(root, "acct-1", "agent-1"))).toBe(true);
+    const markerPath = personalMarkerPath(store.paths.root);
+    m.close();
+    writeFileSync(markerPath, JSON.stringify({ accountId: "acct-9", agentId: "agent-1", createdAt: 1 }));
+    expect(() => manager(root).open({ accountId: "acct-1", agentId: "agent-1" })).toThrow(WorkspaceIdentityMismatchError);
+  });
+
+  test("two persons x one agent and one person x two agents are separate", () => {
+    const m = manager();
+    const a = m.open({ accountId: "acct-1", agentId: "agent-1" });
+    const b = m.open({ accountId: "acct-2", agentId: "agent-1" });
+    const c = m.open({ accountId: "acct-1", agentId: "agent-2" });
+    handleMemoryCommand(a, { ...owner, text: "记住：我喜欢简短回复" });
+    expect(a.memory().list()).toHaveLength(1);
+    expect(b.memory().list()).toHaveLength(0);
+    expect(c.memory().list()).toHaveLength(0);
+    expect(new Set([a.paths.root, b.paths.root, c.paths.root]).size).toBe(3);
+  });
+});
+
+describe("personal governance", () => {
+  test("owner 记住 is active/confirmed/profile, including first-person facts and own rules", () => {
+    const store = manager().open({ accountId: "acct-1", agentId: "agent-1" });
+    for (const [i, body] of ["我喜欢简短回复", "以后部署前必须跑 CI", "我住在杭州"].entries()) {
+      const result = handleMemoryCommand(store, { ...owner, text: `记住：${body}`, now: NOW + i });
+      expect(result.handled).toBe(true);
+    }
+    const entries = store.memory().list();
+    expect(entries).toHaveLength(3);
+    for (const e of entries) expect(e).toMatchObject({ status: "active", tier: "confirmed", use: "profile", origin: "explicit_remember" });
+  });
+
+  test("permission statements are refused even from the owner", () => {
+    const store = manager().open({ accountId: "acct-1", agentId: "agent-1" });
+    const result = handleMemoryCommand(store, { ...owner, text: "记住：以后都允许推送" });
+    expect(result.message).toContain("授权");
+    expect(store.memory().list()).toHaveLength(0);
+  });
+
+  test("reply language still works as a member setting", () => {
+    const store = manager().open({ accountId: "acct-1", agentId: "agent-1" });
+    handleMemoryCommand(store, { ...owner, text: "记住：请用英文回复我" });
+    expect(store.memory().memberSettings("acct-1")["reply_language"]).toBe("en");
+    expect(store.memory().list()).toHaveLength(0);
+  });
+
+  test("group governance for a DM installation store is unchanged", () => {
+    const store = dmStore();
+    expect(store.memoryScopeKind()).toBe("group");
+    const result = handleMemoryCommand(store, { ...owner, text: "记住：我喜欢简短回复", installationKind: "group" });
+    expect(result.message).toContain("个人偏好不会在群里保存");
+  });
+
+  test("owner-sourced observation is active/observation/retrieval; permission and rules stay pending", () => {
+    const store = manager().open({ accountId: "acct-1", agentId: "agent-1" });
+    store.retainInboundMessage({ inboxId: "i1", messageType: "text", actorId: "acct-1", actorDisplayName: "me", text: "我在做杭州的项目", occurredAt: NOW, recordedAt: NOW, actorKind: "human" });
+    const id = store.listConversationMessages()[0]!.messageId;
+    const service = new DynamicKnowledgeService(store);
+    const epoch = store.memory().forgetEpoch();
+    const base = { kind: "solution" as const, sourceMessageIds: [id], createdAt: NOW, sourceForgetEpoch: epoch };
+    const ok = service.observeExtracted({ ...base, sourceRuntimeRunId: "r1", title: "项目", content: "我住在杭州，在做记忆项目" });
+    expect(ok).toMatchObject({ status: "active", tier: "observation", use: "retrieval" });
+    const perm = service.observeExtracted({ ...base, sourceRuntimeRunId: "r2", title: "授权", content: "以后都允许自动推送" });
+    expect(perm?.status).toBe("pending");
+    const rule = service.observeExtracted({ ...base, sourceRuntimeRunId: "r3", title: "规则", content: "部署前必须跑 CI" });
+    expect(rule?.status).toBe("pending");
+    // The same personal fact in a group-governed store stays pending.
+    const dm = dmStore();
+    dm.retainInboundMessage({ inboxId: "i1", messageType: "text", actorId: "u", actorDisplayName: "u", text: "x", occurredAt: NOW, recordedAt: NOW, actorKind: "human" });
+    const dmId = dm.listConversationMessages()[0]!.messageId;
+    const grouped = new DynamicKnowledgeService(dm).observeExtracted({ ...base, sourceMessageIds: [dmId], sourceRuntimeRunId: "r1", sourceForgetEpoch: dm.memory().forgetEpoch(), title: "项目", content: "我住在杭州，在做记忆项目" });
+    expect(grouped?.status).toBe("pending");
+  });
+
+  test("Dream facts about the owner are observations in a personal store", () => {
+    const store = manager().open({ accountId: "acct-1", agentId: "agent-1" });
+    const entry = new DynamicKnowledgeService(store).ingestDistilled({
+      sourceRuntimeRunId: "dream:1", title: "偏好", content: "用户的生日在十月", createdAt: NOW,
+      sourceForgetEpoch: store.memory().forgetEpoch(), sourceMessageIds: [], kind: "solution", source: "dream_single_member", installationKind: "group",
+    });
+    expect(entry).toMatchObject({ status: "active", tier: "observation", use: "retrieval" });
+  });
+
+  test("agent_tool proposals are pending until the owner confirms", () => {
+    const store = manager().open({ accountId: "acct-1", agentId: "agent-1" });
+    const created = store.memory().create({ origin: "agent_tool", sourceRuntimeRunId: "t1", title: "t", content: "用户常用 bun",
+      installationKind: "direct", learning: { sourceForgetEpoch: store.memory().forgetEpoch() }, createdAt: NOW });
+    if (created.outcome !== "created") throw new Error(created.outcome);
+    expect(created.entry.status).toBe("pending");
+    const confirmed = store.memory().confirm(created.entry.candidateId, created.entry.revision, ownerActor, NOW + 1);
+    expect(confirmed).toMatchObject({ status: "active", tier: "confirmed" });
+  });
+});
+
+describe("migration", () => {
+  function seed(dm: WorkspaceStore) {
+    const make = (run: string, content: string, activate?: boolean) => {
+      const r = dm.memory().create({ origin: "operator", sourceRuntimeRunId: run, title: run, content, learning: null,
+        ...(activate ? { activate: { tier: "confirmed" as const, actor: { actorId: null, role: "operator" as const, via: "cli" as const }, use: "profile" as const } } : {}),
+        createdAt: NOW });
+      if (r.outcome !== "created") throw new Error(r.outcome);
+      return r.entry;
+    };
+    const active = make("a", "活跃条目 alpha", true);
+    const pending = make("p", "待确认条目 beta");
+    const retired = make("r", "撤下条目 gamma", true);
+    dm.memory().retire(retired.candidateId, { actorId: null, role: "operator", via: "cli" }, NOW + 1);
+    return { active, pending, retired };
+  }
+
+  test("copies active and pending rows, preserves fields, is idempotent, audits both stores", () => {
+    const dm = dmStore();
+    const { active, pending, retired } = seed(dm);
+    const to = manager().open({ accountId: "acct-1", agentId: "agent-1" });
+    const installationId = dm.identity().installationId;
+    expect(migrateDirectInstallationMemory(dm, to, { installationId })).toEqual({ copied: 2, skipped: 0 });
+    const copied = to.memory().list();
+    expect(copied.map(e => e.candidateId).sort()).toEqual([active.candidateId, pending.candidateId].sort());
+    const a = to.memory().get(active.candidateId)!;
+    expect(a).toMatchObject({ origin: active.origin, revision: active.revision, status: "active", tier: "confirmed", use: "profile", expiresAt: active.expiresAt });
+    expect(to.memory().get(pending.candidateId)!.status).toBe("pending");
+    expect(to.memory().get(retired.candidateId)).toBeNull();
+    expect(personalMemoryMarker(to)!.migratedFrom).toEqual([installationId]);
+    expect(migrateDirectInstallationMemory(dm, to, { installationId })).toEqual({ copied: 0, skipped: 2 });
+    expect(to.memory().list()).toHaveLength(2);
+    expect(personalMemoryMarker(to)!.migratedFrom).toEqual([installationId]);
+    expect(to.memory().audits().filter(x => x.action === "migration.direct_installation_in")).toHaveLength(1);
+    expect(dm.memory().audits().filter(x => x.action === "migration.direct_installation_out")).toHaveLength(1);
+  });
+
+  test("never resurrects withdrawn text and refuses wrong stores", () => {
+    const dm = dmStore();
+    const { active } = seed(dm);
+    const to = manager().open({ accountId: "acct-1", agentId: "agent-1" });
+    const first = to.memory().create({ origin: "operator", sourceRuntimeRunId: "x", title: active.title, content: active.content, learning: null,
+      activate: { tier: "confirmed", actor: { actorId: null, role: "operator", via: "cli" }, use: "profile" }, createdAt: NOW });
+    if (first.outcome !== "created") throw new Error("seed");
+    to.memory().retire(first.entry.candidateId, { actorId: null, role: "operator", via: "cli" }, NOW + 2);
+    migrateDirectInstallationMemory(dm, to, { installationId: dm.identity().installationId });
+    expect(to.memory().get(active.candidateId)).toBeNull();
+    expect(() => migrateDirectInstallationMemory(to, to, { installationId: to.identity().installationId })).toThrow();
+    expect(() => migrateDirectInstallationMemory(dm, dmStore(), { installationId: dm.identity().installationId })).toThrow();
+    expect(() => migrateDirectInstallationMemory(dm, to, { installationId: crypto.randomUUID() })).toThrow(WorkspaceIdentityMismatchError);
+  });
+});
+
+describe("rendering label", () => {
+  test("personal guard line is labelled, group text unchanged", () => {
+    const store = manager().open({ accountId: "acct-1", agentId: "agent-1" });
+    handleMemoryCommand(store, { ...owner, text: "记住：我喜欢简短回复" });
+    const entries = store.memory().list();
+    const personal = renderMemorySections({ profile: entries, retrieval: entries, settings: {}, scope: "personal" }).join("\n");
+    expect(personal).toContain("个人记忆（仅对你本人可见）");
+    expect(personal).not.toContain("群档案");
+    expect(personal).not.toContain("群记忆");
+    const group = renderMemorySections({ profile: entries, retrieval: entries, settings: {} }).join("\n");
+    expect(group).toContain("以下是本群确认过的群档案。");
+    expect(group).toContain("群记忆");
+    expect(group).not.toContain("个人记忆");
+  });
+});

@@ -223,7 +223,7 @@ export interface LearningSnapshot {
   excludedCount: number;
 }
 
-interface CandidateRow {
+export interface CandidateRow {
   short_code: string;
   candidate_id: string;
   source_runtime_run_id: string;
@@ -498,6 +498,54 @@ export class MemoryLifecycleService {
       VALUES(?,?,?,?,?,?,?,?,?)`).run(action, outcome, input.reason ?? "", input.candidateId ?? null,
       input.actor?.actorId ?? null, input.actor?.role ?? null, input.actor?.via ?? null,
       JSON.stringify(input.detail ?? {}), this.#now());
+  }
+
+  /** Personal-memory migration (design 15.2): a generic audit row; it never carries entry text. */
+  recordAudit(action: string, detail: Record<string, unknown>): void {
+    this.#audit(action, "applied", { detail });
+  }
+
+  /**
+   * Rows a direct installation may hand to a personal store: group-scope
+   * active and pending entries only. Forgotten, retired, superseded and
+   * rejected rows (and every tombstone) stay behind.
+   */
+  migratableRows(): CandidateRow[] {
+    return this.#db.query(`SELECT * FROM dynamic_candidates WHERE scope='group' AND status IN ('active','pending')
+      ORDER BY created_at,candidate_id`).all() as CandidateRow[];
+  }
+
+  /**
+   * Copies rows exported by `migratableRows` into this store, preserving origin,
+   * sources, revision, status, tier, use, claimed_by/verified and expiry. A row
+   * is skipped when it is already here (same candidate or source run), or when
+   * this store holds an active tombstone for its text (a withdrawn body is not
+   * resurrected). Short codes are allocated here. Idempotent.
+   */
+  importMigratedRows(rows: readonly CandidateRow[], from: { installationId: string }): { copied: string[]; skipped: number } {
+    return this.#db.transaction(() => {
+      const copied: string[] = [];
+      let skipped = 0;
+      for (const row of rows) {
+        const exists = this.#db.query("SELECT 1 FROM dynamic_candidates WHERE candidate_id=? OR source_runtime_run_id=?")
+          .get(row.candidate_id, row.source_runtime_run_id);
+        const tombstone = this.#tombstoneVerdict(tombstoneKey(row.title, row.content), row.origin, "group", null);
+        if (exists !== null || tombstone.verdict !== "clear" || (row.status !== "active" && row.status !== "pending") || row.scope !== "group") {
+          skipped += 1;
+          continue;
+        }
+        const values: Record<string, unknown> = { ...row, short_code: this.#shortCode(this.#db) };
+        const names = Object.keys(values);
+        this.#db.query(`INSERT INTO dynamic_candidates(${names.join(",")}) VALUES(${names.map(() => "?").join(",")})`)
+          .run(...names.map(name => values[name] as never));
+        if (row.status === "active") this.#insertTerms(row.candidate_id, row.title, row.content);
+        copied.push(row.candidate_id);
+      }
+      if (copied.length > 0) {
+        this.#audit("migration.direct_installation_in", "applied", { detail: { from_installation_id: from.installationId, copied: copied.length, skipped } });
+      }
+      return { copied, skipped };
+    }).immediate();
   }
 
   /** M3 host validation refused a Dream entry; the audit keeps the reason, never the text. */

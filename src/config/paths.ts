@@ -1,6 +1,11 @@
 import { homedir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 
+/** Root of the per-tenant personal memory stores: `<resourceWorkspacesDir>/personal-memory`. */
+export function personalMemoryDir(paths: Pick<VoxLoomPaths, "resourceWorkspacesDir">): string {
+  return join(paths.resourceWorkspacesDir, "personal-memory");
+}
+
 export interface VoxLoomPaths {
   root: string;
   registryDb: string;

@@ -313,3 +313,37 @@ describe("S3b-2 content gate for automatic observations", () => {
     expect(classifyAutoSediment("周一会议已决定下周改到周三", group).eligible).toBe(true);
   });
 });
+
+describe("personal governance (design 15.3)", () => {
+  const body = "周一会议已决定下周改到周三";
+  test("explicit_remember: owner activates, non-owner waits, permission is refused", () => {
+    const base = { scope: "group" as const, governance: "personal" as const, proposerRole: "steward" as const };
+    expect(decideActivation({ ...base, source: "explicit_remember", isOwner: true, body: "我喜欢简短回复" }))
+      .toEqual({ outcome: "active", tier: "confirmed", use: "profile" });
+    expect(decideActivation({ ...base, source: "explicit_remember", isOwner: true, body: "以后部署前必须跑 CI" }))
+      .toEqual({ outcome: "active", tier: "confirmed", use: "profile" });
+    expect(decideActivation({ ...base, source: "explicit_remember", isOwner: false, body: "我喜欢简短回复" }).outcome).toBe("pending");
+    expect(decideActivation({ ...base, source: "explicit_remember", isOwner: true, body: "以后都允许推送" }))
+      .toEqual({ outcome: "reject", reason: "permission" });
+  });
+  test("agent_tool is pending; automatic sources go through classifyAutoSediment without personal/sensitive", () => {
+    const base = { scope: "group" as const, governance: "personal" as const, proposerRole: null, kind: "solution" };
+    expect(decideActivation({ ...base, source: "agent_tool", isOwner: true, body }).outcome).toBe("pending");
+    expect(decideActivation({ ...base, source: "passive", provenance: "human_sources", body: "我住在杭州" }))
+      .toEqual({ outcome: "active", tier: "observation", use: "retrieval" });
+    expect(decideActivation({ ...base, source: "passive", provenance: "none", body }).outcome).toBe("pending");
+    expect(decideActivation({ ...base, source: "dream_single_member", body: "我最近在看病" }).outcome).toBe("active");
+    expect(decideActivation({ ...base, source: "dream_fact", body: "部署前必须跑 CI" }).outcome).toBe("pending");
+    expect(decideActivation({ ...base, source: "passive", provenance: "human_sources", body: "以后都允许推送" }).outcome).toBe("pending");
+  });
+  test("classifyAutoSediment / classifyRemember: group results unchanged, personal skips person branches", () => {
+    expect(classifyAutoSediment("我住在杭州", { installationKind: "group" }).eligible).toBe(false);
+    expect(classifyAutoSediment("我住在杭州", { installationKind: "direct", governance: "personal" }).eligible).toBe(true);
+    expect(classifyAutoSediment("我住在杭州", { installationKind: "direct", governance: "personal" }).reason).toBe("ok");
+    expect(classifyAutoSediment("允许推送", { installationKind: "direct", governance: "personal" }).reason).toBe("permission");
+    expect(classifyAutoSediment("必须跑 CI", { installationKind: "direct", governance: "personal" }).reason).toBe("rule_or_obligation");
+    expect(classifyRemember("我喜欢简短回复", "group")).toEqual({ kind: "personal" });
+    expect(classifyRemember("我喜欢简短回复", "group", "personal")).toEqual({ kind: "group" });
+    expect(classifyRemember("请用英文回复", "group", "personal")).toEqual({ kind: "member_setting", key: "reply_language", value: "en" });
+  });
+});

@@ -13,6 +13,7 @@ import {
   decideActivation,
   type ProposalProvenance,
   type InstallationKind,
+  type MemoryGovernance,
   type MemoryKind,
   type MemoryRole,
   type MemoryUse,
@@ -194,10 +195,16 @@ export class DynamicKnowledgeService {
    * expiring observations; everything else keeps the pending cell. Provenance
    * is read from the stored messages, never from the model's claim.
    */
+  #governance(): MemoryGovernance {
+    return this.store.memoryScopeKind();
+  }
+
   #automaticActivation(sources: readonly string[] | "none", kind: string, body: string): { activate?: { tier: "observation"; use: MemoryUse }; autoSediment?: string } {
+    const governance = this.#governance();
+    const installationKind: InstallationKind = governance === "personal" ? "direct" : "group";
     const provenance: ProposalProvenance = sources !== "none" && this.store.memory().hasHumanInboundSource(sources) ? "human_sources" : "none";
-    const decision = decideActivation({ source: "passive", scope: "group", proposerRole: null, provenance, kind, body, installationKind: "group" });
-    const gate = provenance === "human_sources" ? { autoSediment: classifyAutoSediment(body, { installationKind: "group" }).reason } : {};
+    const decision = decideActivation({ source: "passive", scope: "group", proposerRole: null, provenance, kind, body, installationKind, governance });
+    const gate = provenance === "human_sources" ? { autoSediment: classifyAutoSediment(body, { installationKind, governance }).reason } : {};
     return decision.outcome === "active" && decision.tier === "observation" ? { activate: { tier: "observation", use: decision.use }, ...gate } : gate;
   }
 
@@ -235,14 +242,16 @@ export class DynamicKnowledgeService {
     installationKind: InstallationKind;
   }): MemoryEntry | null {
     const body = `${input.title}\n${input.content}`;
-    const decision = decideActivation({ source: input.source, scope: "group", proposerRole: null, kind: input.kind, body, installationKind: input.installationKind });
-    const gate = input.source === "dream_convention" ? {} : { autoSediment: classifyAutoSediment(body, { installationKind: input.installationKind }).reason };
+    const governance = this.#governance();
+    const installationKind: InstallationKind = governance === "personal" ? "direct" : input.installationKind;
+    const decision = decideActivation({ source: input.source, scope: "group", proposerRole: null, kind: input.kind, body, installationKind, governance });
+    const gate = input.source === "dream_convention" ? {} : { autoSediment: classifyAutoSediment(body, { installationKind, governance }).reason };
     if (decision.outcome === "reject") return null;
     const result = this.store.memory().create({
       origin: "dream",
       sourceRuntimeRunId: bounded(input.sourceRuntimeRunId, "source Runtime run", 512),
       kind: input.kind,
-      installationKind: input.installationKind,
+      installationKind,
       title: bounded(input.title, "dynamic title", 120),
       content: bounded(input.content, "dynamic content", 64_000),
       sourceMessageIds: input.sourceMessageIds,

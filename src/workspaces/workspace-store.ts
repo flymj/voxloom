@@ -1,4 +1,5 @@
 import { assertManagedModelSelection } from "../config/managed-model-selection.ts";
+import { memoryScopeKindOf, type MemoryScopeKind } from "./memory-scope-marker.ts";
 import { DreamLedger, ensureDreamLedgerSchema } from "./dream-ledger.ts";
 import { ensureMemorySchema } from "./memory-schema.ts";
 import { MemoryInjectionStore } from "../knowledge/memory-profile.ts";
@@ -2374,7 +2375,12 @@ export class WorkspaceStore {
   memoryInjections(): MemoryInjectionStore {
     this.#assertOpen();
     const memory = this.memory();
-    return new MemoryInjectionStore(this.#database, this.#now, (id) => memory.get(id), (actorId) => memory.memberSettings(actorId));
+    return new MemoryInjectionStore(this.#database, this.#now, (id) => memory.get(id), (actorId) => memory.memberSettings(actorId), this.memoryScopeKind());
+  }
+
+  /** "personal" when the workspace carries a personal-memory scope marker (design 15), else "group". */
+  memoryScopeKind(): MemoryScopeKind {
+    return memoryScopeKindOf(this.paths.root);
   }
 
   memory(): MemoryLifecycleService {

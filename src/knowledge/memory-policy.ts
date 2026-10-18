@@ -20,6 +20,12 @@ import type { DynamicKnowledgeKind } from "../workspaces/workspace-store.ts";
 export type MemoryRole = "operator" | "steward" | "member";
 export type MemoryUse = "profile" | "retrieval";
 export type InstallationKind = "group" | "direct";
+/**
+ * Which governance applies to a store (design 15.3). "group" is the group
+ * activation matrix (and the DM installation stores until they migrate);
+ * "personal" is a person x agent store whose owner is its own steward.
+ */
+export type MemoryGovernance = "group" | "personal";
 export type MemoryKind = DynamicKnowledgeKind | "convention" | "preference";
 
 export const MEMORY_KINDS: readonly MemoryKind[] = ["solution", "decision", "suggestion", "issue", "convention", "preference"];
@@ -40,7 +46,7 @@ export type SourceClass =
   | "operator";
 
 export type ActivationDecision =
-  | { outcome: "reject"; reason: "scope_rejected" }
+  | { outcome: "reject"; reason: "scope_rejected" | "permission" }
   | { outcome: "pending"; confirmers: "any_human" | "steward"; defaultUse: MemoryUse }
   | { outcome: "active"; tier: "observation" | "confirmed"; use: MemoryUse };
 
@@ -78,13 +84,18 @@ const STANDING = /(?:以后|今后|从现在起|从今天起|即日起|每次|�
  */
 export function classifyAutoSediment(
   body: string,
-  context: { installationKind: InstallationKind },
+  context: { installationKind: InstallationKind; governance?: MemoryGovernance },
 ): { eligible: boolean; reason: AutoSedimentReason } {
+  const personal = context.governance === "personal";
   const raw = body.normalize("NFKC").trim();
   const no = (reason: AutoSedimentReason) => ({ eligible: false, reason });
   if (raw === "") return no("empty");
   if (PERMISSION_CONTENT.test(raw)) return no("permission");
   if (OBLIGATION.test(raw) || (STANDING.test(raw) && (RULE_CONTENT.test(raw) || ENGLISH_RULE_CONTENT.test(raw)))) return no("rule_or_obligation");
+  // Personal governance (15.3): statements about the owner are the point of the
+  // store, so the personal and sensitive branches do not apply; permission and
+  // rule_or_obligation above still do.
+  if (personal) return { eligible: true, reason: "ok" };
   if (context.installationKind === "group") {
     const text = stripLeadingFiller(raw).replace(TIME_WORDS, "");
     if (FIRST_PERSON.test(text) || PRONOUN_SUBJECT.test(text)) return no("personal");
@@ -114,16 +125,22 @@ export function decideActivation(input: {
    */
   body?: string;
   installationKind?: InstallationKind;
+  /** Default "group": the matrix below is unchanged for it. */
+  governance?: MemoryGovernance;
+  /** Personal governance: the proposer is the verified owner of the store. */
+  isOwner?: boolean;
   /** Who proposed it; only explicit_remember and agent_tool depend on it. */
   proposerRole: MemoryRole | null;
   /** Operator writes: the use the operator chose. */
   operatorUse?: MemoryUse;
 }): ActivationDecision {
   if (input.scope !== "group") return { outcome: "reject", reason: "scope_rejected" };
+  const governance = input.governance ?? "group";
   const autoEligible = (): boolean =>
     isOrdinaryFactKind(input.kind ?? "solution")
     && input.body !== undefined
-    && classifyAutoSediment(input.body, { installationKind: input.installationKind ?? "group" }).eligible;
+    && classifyAutoSediment(input.body, { installationKind: input.installationKind ?? "group", governance }).eligible;
+  if (governance === "personal") return decidePersonalActivation(input, autoEligible);
   switch (input.source) {
     case "passive":
       if (input.provenance === "human_sources" && autoEligible()) {
@@ -146,6 +163,42 @@ export function decideActivation(input: {
       return autoEligible()
         ? { outcome: "active", tier: "observation", use: "retrieval" }
         : { outcome: "pending", confirmers: "steward", defaultUse: "retrieval" };
+    case "operator":
+      return { outcome: "active", tier: "confirmed", use: input.operatorUse ?? "retrieval" };
+  }
+}
+
+/**
+ * Personal governance table (design 15.3). The owner is the steward of their
+ * own memory; any permission statement is refused outright; automatic
+ * sources still go through `classifyAutoSediment` (permission and rule or
+ * obligation apply, personal and sensitive do not); agent proposals wait for
+ * the owner.
+ */
+function decidePersonalActivation(
+  input: { source: SourceClass; provenance?: ProposalProvenance; body?: string; isOwner?: boolean; operatorUse?: MemoryUse },
+  autoEligible: () => boolean,
+): ActivationDecision {
+  const PERMISSION_REFUSED: ActivationDecision = { outcome: "reject", reason: "permission" };
+  switch (input.source) {
+    case "explicit_remember":
+      if (input.body !== undefined && PERMISSION_CONTENT.test(input.body.normalize("NFKC"))) return PERMISSION_REFUSED;
+      return input.isOwner === true
+        ? { outcome: "active", tier: "confirmed", use: "profile" }
+        : { outcome: "pending", confirmers: "steward", defaultUse: "profile" };
+    case "agent_tool":
+      return { outcome: "pending", confirmers: "steward", defaultUse: "profile" };
+    case "passive":
+      return input.provenance === "human_sources" && autoEligible()
+        ? { outcome: "active", tier: "observation", use: "retrieval" }
+        : { outcome: "pending", confirmers: "any_human", defaultUse: "retrieval" };
+    case "dream_fact":
+    case "dream_single_member":
+      return autoEligible()
+        ? { outcome: "active", tier: "observation", use: "retrieval" }
+        : { outcome: "pending", confirmers: "steward", defaultUse: "retrieval" };
+    case "dream_convention":
+      return { outcome: "pending", confirmers: "steward", defaultUse: "profile" };
     case "operator":
       return { outcome: "active", tier: "confirmed", use: input.operatorUse ?? "retrieval" };
   }
@@ -404,11 +457,13 @@ function stripLeadingFiller(text: string): string {
  * installation has one human, so its
  * entries belong to the conversation itself (plan "附加规则").
  */
-export function classifyRemember(body: string, installationKind: InstallationKind): RememberClass {
+export function classifyRemember(body: string, installationKind: InstallationKind, governance: MemoryGovernance = "group"): RememberClass {
   const raw = body.normalize("NFKC").trim();
   if (ENGLISH_REPLY.test(raw)) return { kind: "member_setting", key: "reply_language", value: "en" };
   if (CHINESE_REPLY.test(raw)) return { kind: "member_setting", key: "reply_language", value: "zh" };
-  if (installationKind === "direct") return { kind: "group" };
+  // Personal governance: the owner may store facts about themselves, so the
+  // personal and person branches do not apply (reply language above still does).
+  if (installationKind === "direct" || governance === "personal") return { kind: "group" };
   const text = stripLeadingFiller(raw).replace(TIME_WORDS, "");
   if (FIRST_PERSON.test(text)) return { kind: "personal" };
   if (PRONOUN_SUBJECT.test(text)) return { kind: "personal" };
