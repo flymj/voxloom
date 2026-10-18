@@ -5,14 +5,17 @@ import type { RuntimeOutputEvent } from "../src/domain.ts";
 test("output events map one-to-one", () => {
   expect(projectOutputEvent({ kind: "started", sequence: 1, outputId: "o", occurredAt: 1 })).toEqual([{ kind: "body.start", outputId: "o" }]);
   expect(projectOutputEvent({ kind: "delta", sequence: 2, outputId: "o", occurredAt: 1, delta: "hi" })).toEqual([{ kind: "body.delta", outputId: "o", delta: "hi" }]);
-  expect(projectOutputEvent({ kind: "discarded", sequence: 3, outputId: "o", occurredAt: 1, reasonCode: "weird" })).toEqual([{ kind: "body.reset", outputId: "o", reasonCode: "provider_error" }]);
+  expect(projectOutputEvent({ kind: "discarded", sequence: 3, outputId: "o", occurredAt: 1, reasonCode: "weird" })).toEqual([{ kind: "body.reset", outputId: "o", reasonCode: "unknown" }]);
 });
 test.each([
   ["tool_protocol", "tool_protocol"],
   ["provider_error", "provider_error"],
   ["tool_turn", "tool_turn"],
   ["cancelled", "cancelled"],
-  ["tool_protocol: private upstream payload", "provider_error"],
+  ["incomplete_turn", "incomplete_turn"],
+  ["wrong_language", "wrong_language"],
+  ["completion_verification_rejected", "completion_verification_rejected"],
+  ["tool_protocol: private upstream payload", "unknown"],
 ])("executor discard pipeline publishes safe reset reason %s as %s", async (reasonCode, expectedReasonCode) => {
   const delivered: Array<ReturnType<typeof projectOutputEvent>[number]> = [];
   const sender = new RunEventSender({

@@ -164,3 +164,15 @@ test("event validation preserves integer contract versions and exposes unsupport
   expect(newer).toMatchObject({ contractVersion: 99, unsupportedContract: true, data: {} });
   for (const patch of [{ sequence: 0 }, { occurred_at: NaN }, { run_id: "" }, { contract_version: "2" }]) expect(() => sanitizeRuntimeEvent({ ...event("model.usage", {}), ...patch })).toThrow();
 });
+
+test("harness intervention events keep identifier-shaped reason fields and counters, never free text", async () => {
+  const { sanitizeRuntimeEvent } = await module();
+  expect(sanitizeRuntimeEvent(event("model.retry", { code: "provider_timeout", scene: "answer", attempt: 2, message: "private prose" })).data).toEqual({ code: "provider_timeout", scene: "answer", attempt: 2 });
+  expect(sanitizeRuntimeEvent(event("run.output.discarded", { output_id: "out-1", reason_code: "incomplete_turn" })).data).toEqual({ output_id: "out-1", reason_code: "incomplete_turn" });
+  const partial = sanitizeRuntimeEvent(event("run.partial", { reason: "model_incomplete_turn", final_answer: "secret answer", next_step: "do x", reason_codes: ["a"] }));
+  expect(partial.data).toEqual({ reason: "model_incomplete_turn" });
+  expect(JSON.stringify(partial)).not.toContain("secret");
+  expect(sanitizeRuntimeEvent(event("phase.changed", { phase: "verify", reason: "tests ran with prose", turn: 3 })).data).toEqual({ phase: "verify", turn: 3 });
+  expect(sanitizeRuntimeEvent(event("phase.changed", { phase: "verify", reason: "tests_ran", turn: 3 })).data).toEqual({ phase: "verify", reason: "tests_ran", turn: 3 });
+  expect(sanitizeRuntimeEvent(event("some.unlisted.kind", { reason: "x", turn: 1 })).data).toEqual({});
+});

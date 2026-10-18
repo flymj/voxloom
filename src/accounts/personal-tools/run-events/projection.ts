@@ -1,9 +1,13 @@
 import type { RuntimeOutputEvent } from "../../../domain.ts";
 import type { UserRunEvent } from "./model.ts";
-export const RESET_REASON_CODES = ["tool_turn", "tool_protocol", "cancelled", "provider_error"] as const;
-export type ResetReasonCode = typeof RESET_REASON_CODES[number];
+export const RESET_REASON_CODES = [
+  "tool_turn", "tool_protocol", "cancelled", "provider_error", "incomplete_turn", "wrong_language", "empty_delivery", "incomplete_output", "empty_output",
+  "missing_capability", "repeated_output", "completion_rejected", "attestation_rejected", "stop_hook_continued", "missing_evidence", "tool_budget",
+  "model_budget_exhausted", "completion_verification_rejected",
+] as const;
+export type ResetReasonCode = typeof RESET_REASON_CODES[number] | "unknown";
 export function mapResetReason(raw: string): ResetReasonCode {
-  return (RESET_REASON_CODES as readonly string[]).includes(raw) ? (raw as ResetReasonCode) : "provider_error";
+  return (RESET_REASON_CODES as readonly string[]).includes(raw) ? (raw as ResetReasonCode) : "unknown";
 }
 export function projectOutputEvent(event: RuntimeOutputEvent): UserRunEvent[] {
   switch (event.kind) {

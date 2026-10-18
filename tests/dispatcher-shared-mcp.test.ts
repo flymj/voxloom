@@ -360,7 +360,7 @@ test("a group run leaves an installation trace: one authority.resolved, the effe
   const by = (kind: string) => steps.find(step => step.kind === kind)!.detail as Record<string, any>;
   expect(by("channel.ingress")).toMatchObject({ provider: "dingtalk", conversation_kind: "group", subject_id: h.event.senderId, inbox_id: inboxId });
   expect(by("authority.resolved")).toMatchObject({ principal: { kind: "account", account_id: SOURCE }, requester: { kind: "channel_member", subject_id: h.event.senderId } });
-  expect(by("route.decided")).toEqual({ route: "shared_read", reason: "sender_open" });
+  expect(by("route.decided")).toEqual({ route: "shared_read", reason: "sender_open", publicReadConversation: true, agentReadOnly: false });
   expect(by("run.prepared")).toMatchObject({ web_access: { effective: true, source: "installation" }, mcp_servers: ["crm"], knowloom_kbs: 0, capabilities: ["read"], workspace: { dirs: 0, write: false } });
   expect(by("mcp.attached")).toMatchObject({ count: 1 });
   expect(by("run.settled")).toMatchObject({ outcome: "completed" });
@@ -388,7 +388,7 @@ test("a message handed to the private-task path writes run.handoff with the inta
   const inboxId = h.intents[0]!.inboxId!;
   const steps = h.traceOf(inboxId);
   expect(steps.map(step => step.kind)).toEqual(expect.arrayContaining(["channel.ingress", "route.decided", "run.handoff"]));
-  expect(steps.find(step => step.kind === "route.decided")!.detail).toEqual({ route: "self_task", reason: "sender_registered" });
+  expect(steps.find(step => step.kind === "route.decided")!.detail).toEqual({ route: "self_task", reason: "sender_registered", publicReadConversation: false, agentReadOnly: false });
   expect(steps.find(step => step.kind === "run.handoff")!.detail).toMatchObject({ to: "private_task", intake_id: "intake-1", correlation_id: inboxId, outcome: "submitted" });
   expect(steps.some(step => step.kind === "authority.resolved")).toBe(false);
 });
@@ -425,7 +425,7 @@ test("R6-1: staleSharedServerIds names exactly the entries in needs_reconfirm", 
 });
 
 // ---- R13: a read-only Agent answers everyone on the shared read route ----
-const READ_ONLY_DETAIL = { route: "shared_read", reason: "agent_read_only" };
+const READ_ONLY_DETAIL = { route: "shared_read", reason: "agent_read_only", publicReadConversation: true, agentReadOnly: true };
 
 for (const [label, options] of [
   ["a registered member in a group", { bound: true }],

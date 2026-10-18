@@ -397,6 +397,16 @@ export interface RuntimeRunOptions {
    * A resumed run is followed from `afterSequence` again, so an observer may see a sequence more than once.
    */
   onEvent?: (event: Record<string, unknown>) => void;
+  /** Reports how the conversation's Runtime session was chosen. Best effort and synchronous: a throwing observer is ignored. */
+  onSessionDecision?: (info: RuntimeSessionDecision) => void;
+}
+
+export interface RuntimeSessionDecision {
+  correlationId: string;
+  sessionScopeId: string;
+  decision: "reused" | "replaced" | "created";
+  reason: string;
+  generation: number;
 }
 
 export interface RuntimeSessionStore {
@@ -1167,7 +1177,7 @@ export class RuntimeHost implements CodingRuntimePort {
       // The frozen submission belongs to another input epoch: reassemble.
       throw new ForgetEpochChangedError("replay");
     }
-    const session = frozen ?? await this.#ensureSession(input);
+    const session = frozen ?? await this.#ensureSession(input, options.onSessionDecision);
     const epoch = registry?.getForegroundBindingEpoch(input.sessionScopeId) ?? null;
     let clientRequestId = frozen?.clientRequestId ?? `voxloom:${input.correlationId}${epoch !== null && epoch > 1 ? `:epoch:${epoch}` : ""}`;
     if (frozen === null && registry !== null && epoch !== null && input.agentId !== undefined) {
@@ -1868,7 +1878,12 @@ export class RuntimeHost implements CodingRuntimePort {
     }
   }
 
-  async #ensureSession(input: GenericRunInput): Promise<RuntimeSessionRecord> {
+  async #ensureSession(input: GenericRunInput, onDecision?: (info: RuntimeSessionDecision) => void): Promise<RuntimeSessionRecord> {
+    const decided = (decision: RuntimeSessionDecision["decision"], reason: string, session: RuntimeSessionRecord): RuntimeSessionRecord => {
+      try { onDecision?.({ correlationId: input.correlationId, sessionScopeId: input.sessionScopeId, decision, reason, generation: session.generation }); } catch { /* observer only */ }
+      return session;
+    };
+    let replaceReason: string | null = null;
     const repositoryMembers = this.#validateRepositoryInput(input);
     const capabilities = requestedCapabilities(input.requestedCapabilities);
     const capabilitiesDigest = digest(JSON.stringify(capabilities));
@@ -1924,6 +1939,7 @@ export class RuntimeHost implements CodingRuntimePort {
           : input.sessionGuard?.({ runtimeSessionId: existing.runtimeSessionId, createdAt: existing.createdAt,
             createdForgetEpoch: existing.createdForgetEpoch ?? null, trackingMode: existing.trackingMode ?? "legacy" }) ?? { reusable: true, reason: "" };
         if (!guard.reusable) {
+          replaceReason = guard.reason === "" ? "session_guard" : guard.reason;
           this.#sessionStore.invalidateRuntimeSession?.(input.sessionScopeId, Date.now());
           existing = this.#sessionStore.getRuntimeSession(input.sessionScopeId);
         }
@@ -1942,7 +1958,7 @@ export class RuntimeHost implements CodingRuntimePort {
             this.#assertRepositoryScope(run, input);
             if (existing.requestedCapabilitiesDigest !== capabilitiesDigest) throw runtimeContractError("Existing repository Run has different capabilities");
             if (existing.repositoryRootDigest !== rootDigest) throw runtimeContractError("Existing repository scope differs from the task");
-            return existing;
+            return decided("reused", "prior_submission", existing);
           }
         } else {
           const error = record(prior.payload.error ?? {}, "lookup error");
@@ -1976,7 +1992,7 @@ export class RuntimeHost implements CodingRuntimePort {
         existing.requestedCapabilitiesDigest === capabilitiesDigest &&
         existing.repositoryRootDigest === rootDigest
       ) {
-        return existing;
+        return decided("reused", "scope_unchanged", existing);
       }
     }
 
@@ -2033,12 +2049,10 @@ export class RuntimeHost implements CodingRuntimePort {
       createdAt: now,
       updatedAt: now,
     };
-    return existing === null
-      ? this.#sessionStore.recordRuntimeSession(recordToPersist)
-      : this.#sessionStore.replaceRuntimeSession(
-          recordToPersist,
-          existing.generation,
-        );
+    if (existing === null) return decided("created", "no_session", this.#sessionStore.recordRuntimeSession(recordToPersist));
+    const reason = replaceReason ?? (existing.invalidatedAt !== null ? "previously_invalidated"
+      : existing.boundEpoch !== boundEpoch ? "binding_epoch_changed" : "scope_changed");
+    return decided("replaced", reason, this.#sessionStore.replaceRuntimeSession(recordToPersist, existing.generation));
   }
 
   async #lookupOrSubmit(

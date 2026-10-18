@@ -833,10 +833,10 @@ export class Dispatcher {
       let routeDecision: { route: "self_task" | "shared_read"; reason: RouteReason } | null = null;
       if (agentReadOnly) {
         routeDecision = { route: "shared_read", reason: "agent_read_only" };
-        trace.step("route.decided", "已确定处理路径", { route: routeDecision.route, reason: routeDecision.reason });
+        trace.step("route.decided", "已确定处理路径", { route: routeDecision.route, reason: routeDecision.reason, publicReadConversation: (trustedChannel || agentReadOnly) && routeDecision.route === "shared_read", agentReadOnly });
       } else if (sharedOnlyGroup) {
         routeDecision = { route: "shared_read", reason: "group_shared_only" };
-        trace.step("route.decided", "已确定处理路径", { route: routeDecision.route, reason: routeDecision.reason });
+        trace.step("route.decided", "已确定处理路径", { route: routeDecision.route, reason: routeDecision.reason, publicReadConversation: (trustedChannel || agentReadOnly) && routeDecision.route === "shared_read", agentReadOnly });
       } else if (trustedChannel) {
         if (privateQuestionReply) routeDecision = { route: "self_task", reason: "sender_registered" };
         // No identity to run as (not mentioned, no corp/connection facts): the message keeps the shared read-only route, which also retains
@@ -850,7 +850,7 @@ export class Dispatcher {
           const canRunAsSelf = reason === "sender_registered" || reason === "sender_provisionable";
           routeDecision = { route: canRunAsSelf ? "self_task" : "shared_read", reason };
         }
-        trace.step("route.decided", "已确定处理路径", { route: routeDecision.route, reason: routeDecision.reason });
+        trace.step("route.decided", "已确定处理路径", { route: routeDecision.route, reason: routeDecision.reason, publicReadConversation: (trustedChannel || agentReadOnly) && routeDecision.route === "shared_read", agentReadOnly });
       }
       const sharedEntries = (routeDecision?.route === "shared_read" && event.provider === "dingtalk" && event.conversationKind === "group" && event.mentioned
         && installation.state === "active" && installation.enabled
@@ -1475,6 +1475,10 @@ export class Dispatcher {
         const webAccess: WebAccessResolution = chatPushIntent === null ? this.#resolveRunWebAccess(installation, agent.readOnly) : { effective: false, source: "settings" };
         const runCapabilities: readonly RuntimeCapability[] = publicReadConversation ? ["read"] : agentWorkspaceScope?.requestedCapabilities ?? authority.requestedCapabilities;
         const runTrace = trace;
+        runTrace.step("run.identity", "运行身份范围", {
+          requestedCapabilities: [...runCapabilities], hasAgentWorkspaceScope: agentWorkspaceScope !== null,
+          writeAllowed: runCapabilities.includes("write"), sharedIdentity: sharedRun !== null || (installation.shareSource != null && publicReadConversation),
+        });
         runTrace.step("authority.resolved", "运行身份已确定", authorityDetail(this.#runAuthority(installation, event)) as unknown as Record<string, unknown>);
         runTrace.step("run.prepared", "运行已准备", {
           model: agent.modelId,
@@ -1600,6 +1604,7 @@ export class Dispatcher {
                 {
                   afterSequence: delivery.afterSequence,
                   onEvent: (envelope) => runTrace.runtimeEvent(envelope),
+                  onSessionDecision: (info) => runTrace.step("runtime.session", "会话决策", { decision: info.decision, reason: info.reason, generation: info.generation }),
                   ...(this.#onRuntimeStarted === undefined ? {} : {
                     onStarted: (started: { runtimeSessionId: string; runtimeRunId: string }) => this.#onRuntimeStarted!(inbox.inboxId, started),
                   }),

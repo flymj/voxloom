@@ -86,12 +86,17 @@ export function normalizeUsage(value: unknown): UsageFact {
 
 // receipt_id is a request-content hash, not a correlation ID. Like content
 // digests and artifact handles, it must never enter the projection or its hash.
-const textKeys = ["run_id", "parent_run_id", "child_run_id", "request_id", "tool_call_id", "tool_id", "call_id", "provider_id", "model_binding", "upstream_model", "api_format", "endpoint_kind", "purpose", "name", "status", "reason", "code", "phase", "cache_status", "cache_semantics"];
-const numericKeys = ["provider_attempt", "attempt", "input_tokens", "output_tokens", "total_tokens", "context_input_tokens", "context_window_tokens", "cache_denominator_tokens", "cached_tokens", "cache_read_tokens", "cache_write_tokens", "cost_microunits", "reasoning_tokens", "tool_count", "http_status", "status_code"];
+const textKeys = ["run_id", "parent_run_id", "child_run_id", "request_id", "tool_call_id", "tool_id", "call_id", "provider_id", "model_binding", "upstream_model", "api_format", "endpoint_kind", "purpose", "name", "status", "reason", "code", "phase", "cache_status", "cache_semantics",
+  "scene", "reason_code", "limit_name", "gate_authority", "outcome", "rejection_class", "algorithm", "domain", "profile_id", "requested_mode", "interaction_mode", "source", "event", "feedback_kind", "tier", "prompt_tier", "output_id"];
+const numericKeys = ["provider_attempt", "attempt", "input_tokens", "output_tokens", "total_tokens", "context_input_tokens", "context_window_tokens", "cache_denominator_tokens", "cached_tokens", "cache_read_tokens", "cache_write_tokens", "cost_microunits", "reasoning_tokens", "tool_count", "http_status", "status_code",
+  "turn", "continuation", "cap", "repetition", "grace_turns", "synthesis_turn", "previous_max_turns", "max_turns", "restored_turn", "verification_reserve_turns", "tool_exposure_count", "conversation_memory_bytes", "input_sequence", "transcript_revision"];
 const metadataKinds = new Set([
   "model.request.receipt", "model.request.started", "model.request.attempt.failed", "model.request.attempt.completed", "model.usage", "model.stop", "model.error",
   "tool.requested", "tool.policy_decided", "tool.waiting_approval", "tool.queued_resource", "tool.started", "tool.progress", "tool.completed", "tool.failed", "tool.cancelled",
   "run.started", "run.completed", "run.failed", "run.cancelled", "run.suspended",
+  // Harness intervention kinds: only identifier-shaped reason fields and counters pass; free text (final_answer, message, next_step) never does.
+  "model.retry", "model.requested", "model.thinking_selected", "run.output.discarded", "run.output.progress", "phase.changed", "harness.no_progress", "harness.evidence_grace.armed",
+  "harness.evidence_grace.disarmed", "harness.stop_hook.continued", "completion.rejected", "completion.candidate", "run.partial", "run.input.accepted", "budget.auto_extended", "harness.auto_thinking",
 ]);
 const eventId = (value: unknown): value is string => typeof value === "string" && value.length > 0 && value.length <= 512 && !/[\u0000-\u001f\u007f]/u.test(value);
 

@@ -191,3 +191,28 @@ test("M1-e forget branch (real Runtime): accepted by Runtime but not bound local
     await h.host.close();
   }
 }, 60_000);
+
+test("S0.1 onSessionDecision reports created, reused and replaced (forget_epoch) session outcomes", async () => {
+  const h = await harness();
+  try {
+    const decisions: Array<{ decision: string; reason: string; generation: number }> = [];
+    const onSessionDecision = (info: { decision: string; reason: string; generation: number }) => { decisions.push({ decision: info.decision, reason: info.reason, generation: info.generation }); };
+    await h.run("a", "q1", "r1", 0, {}).catch(() => undefined);
+    const watch = async (name: string, expected: number) => {
+      const inbox = h.fixture.acceptMention("g1", `event-${name}`, name);
+      const agent = h.fixture.registry.getAgent(h.installation.agentId)!;
+      await h.host.run({
+        correlationId: inbox, sessionScopeId: h.scope, workspaceId: h.installation.workspaceId, instructionRevision: agent.revision,
+        agentId: agent.agentId, requestedCapabilities: ["read"], instructions: ["协助群成员。"], modelId: "fixture:model",
+        message: name, intentMode: "fast", forgetEpoch: { expected, current: () => expected },
+      }, { onSessionDecision });
+    };
+    await watch("b", 0);
+    h.setEpoch(1);
+    await watch("c", 1);
+    expect(decisions.map((d) => [d.decision, d.reason])).toEqual([["reused", "scope_unchanged"], ["replaced", "forget_epoch"]]);
+    expect(decisions[1]!.generation).toBe(decisions[0]!.generation + 1);
+  } finally {
+    await h.host.close();
+  }
+});
