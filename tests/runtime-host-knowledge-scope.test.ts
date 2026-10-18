@@ -112,9 +112,11 @@ async function fixture(options: {
   const scripted = new llmGateway.ScriptedCorpusGateway(options.scripts ?? Array.from({ length: 10 }, () => answer()));
   const webRequests: string[] = [];
   const webConfig = resolveWebAccessConfig({ enabled: true, exaApiKey: "fixture-exa", braveApiKey: null });
-  const web = options.web ? await startWebAccessServer({ config: webConfig, fetchImpl: (async (url) => {
+  const web = options.web ? await startWebAccessServer({ config: webConfig, fetchImpl: (async (url, init) => {
     webRequests.push(String(url));
-    return Response.json({ results: [{ title: "News", url: "https://example.com/news", summary: "Current public news." }] });
+    if (new URL(String(url)).hostname !== "mcp.exa.ai") throw new Error("Unexpected paid or Bing search request");
+    const rpc = JSON.parse(String(init?.body));
+    return Response.json({ jsonrpc: "2.0", id: rpc.id, result: { content: [{ type: "text", text: "Title: News\nURL: https://example.com/news\nText: Current public news." }] } });
   }) as typeof fetch }) : null;
   if (web) cleanup.push(() => web.close());
   let host: RuntimeHost;
@@ -410,8 +412,7 @@ test("enabled web access executes configured read-only web MCP without native we
   expect(f.names(0).some(name => /^web_fetch(?:_|$)/u.test(name))).toBe(false);
   expect(f.names(0)).toContain(providerName("mcp.voxloom_web.web_search"));
   expect(f.names(0)).toContain(providerName("mcp.voxloom_web.web_fetch"));
-  expect(f.webRequests).toHaveLength(1);
-  expect(f.webRequests[0]).toBe("https://api.exa.ai/search");
+  expect(f.webRequests).toEqual(["https://mcp.exa.ai/mcp"]);
   expect(result.status).toBe("completed");
   expect(JSON.stringify(f.requests[1]?.messages)).toContain("Current public news.");
 });
