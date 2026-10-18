@@ -64,7 +64,7 @@ function resolverFor(path: string, calls: string[], cleanupCalls: string[] = [])
 }
 
 describe("AgentSkillManagerService", () => {
-  test.each(["voxloom-self-management", "voxloom-product-guide", "voxloom-connected-accounts"])("refuses reserved builtin %s without changing the Agent revision or selection", async name => {
+  test.each(["voxloom-self-management", "voxloom-product-guide", "voxloom-connected-accounts", "voxloom-coding-delivery"])("refuses reserved builtin %s without changing the Agent revision or selection", async name => {
     const f = fixture();
     const source = packageAt(f.sources, "release-notes");
     const reserved = packageAt(f.sources, name);

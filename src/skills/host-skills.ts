@@ -12,6 +12,7 @@ import productText from "../../skills/voxloom-product-guide/SKILL.md" with { typ
 import configurationText from "../../skills/voxloom-product-guide/references/configuration.md" with { type: "text" };
 import schedulesText from "../../skills/voxloom-product-guide/references/schedules.md" with { type: "text" };
 import accountsText from "../../skills/voxloom-connected-accounts/SKILL.md" with { type: "text" };
+import codingDeliveryText from "../../skills/voxloom-coding-delivery/SKILL.md" with { type: "text" };
 
 export const HOST_SKILL_NAME = "voxloom-self-management";
 export interface HostSkillFile { path: string; content: string }
@@ -20,6 +21,7 @@ const BUILTINS = [
   { name: HOST_SKILL_NAME, files: [{ path: "SKILL.md", content: skillText }, { path: "references/receipts.md", content: receiptsText }] },
   { name: "voxloom-product-guide", files: [{ path: "SKILL.md", content: productText }, { path: "references/configuration.md", content: configurationText }, { path: "references/schedules.md", content: schedulesText }] },
   { name: "voxloom-connected-accounts", files: [{ path: "SKILL.md", content: accountsText }] },
+  { name: "voxloom-coding-delivery", files: [{ path: "SKILL.md", content: codingDeliveryText }] },
 ] as const;
 
 const BUILTIN_INDEX = Object.freeze(BUILTINS.map(skill => {
@@ -36,6 +38,12 @@ export function builtinSkillIndex(): readonly { name: string; description: strin
 export function readBuiltinSkill(name: string, path = "SKILL.md"): string | null {
   const skill = BUILTINS.find(skill => skill.name === name);
   return skill?.files.find(file => file.path === path)?.content ?? null;
+}
+
+/** Embedded SKILL.md body without its frontmatter; null for an unknown builtin. */
+export function builtinSkillBody(name: string): string | null {
+  const text = readBuiltinSkill(name);
+  return text === null ? null : text.replace(/^---\n[\s\S]*?\n---\n+/u, "").trim();
 }
 
 /** Compatibility projection of the original self-management package. */

@@ -27,6 +27,10 @@ import { readInboundFiles } from "../media/inbound-file-store.ts";
 import { CodingCommandService } from "./coding-command-service.ts";
 import { repositorySettlementStatus } from "./repository-evidence.ts";
 import { AUTHORIZED_CODING_AUTONOMY } from "./autonomy-policy.ts";
+import { builtinSkillBody } from "../skills/host-skills.ts";
+
+// A durable coding task is a coding delivery task: always carry the delivery method.
+const CODING_DELIVERY_METHOD = builtinSkillBody("voxloom-coding-delivery") ?? "";
 import type {
   CodingArtifact,
   CodingEvidence,
@@ -1175,6 +1179,7 @@ function codingInstructions(
     return [
       task.agentSnapshot.instructions,
       AUTHORIZED_CODING_AUTONOMY,
+      CODING_DELIVERY_METHOD,
       [
         "Execute this durable coding task in the bound repository context and verify the result before completion.",
         task.authoritySnapshot.requiresWrite
@@ -1204,6 +1209,7 @@ function codingInstructions(
   return [
     task.agentSnapshot.instructions,
     AUTHORIZED_CODING_AUTONOMY,
+    CODING_DELIVERY_METHOD,
     [
       "Execute this durable coding task and verify the result before completion.",
       "Do not wait for Plan approval; execute with the available tools.",

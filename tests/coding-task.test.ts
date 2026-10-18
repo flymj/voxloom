@@ -1025,7 +1025,7 @@ test("migrates existing coding tasks to the runtime executor identity", () => {
   raw.close();
 
   const reopened = value.workspaces.open(value.installation);
-  expect(reopened.identity().schemaVersion).toBe(24); // current workspace version (Codex fix D1)
+  expect(reopened.identity().schemaVersion).toBe(25); // current workspace version (Codex fix D1)
   expect(reopened.getCodingTask(task.taskId)).toMatchObject({
     request: task.request,
     executorKind: "runtime",
@@ -3092,6 +3092,8 @@ test.each(["human", "bot"] as const)("fans %s coding work through one Runtime pa
   expect(JSON.stringify(runtime.runCalls[0])).not.toContain(latestSkill.digest);
   expect(runtime.runCalls[0]?.instructions.some((instruction) =>
     instruction.startsWith("AUTHORIZED_CODING_AUTONOMY\n"))).toBe(true);
+  expect(runtime.runCalls[0]?.instructions.some((instruction) =>
+    instruction.includes("Red → Green → Refactor"))).toBe(true);
   expect(JSON.stringify(runtime.runCalls[0])).toContain("agent_task.spawn");
   expect(JSON.stringify(runtime.runCalls[0])).toContain("5");
   expect(JSON.stringify(runtime.runCalls[0])).toContain("180");
