@@ -124,8 +124,8 @@ test("Registry schema 61 upgrades account authority without changing existing us
   const upgraded = Registry.open(path);
   cleanups.push(() => upgraded.close());
   expect(upgraded.schemaVersion()).toBe(REGISTRY_SCHEMA_VERSION);
-  // The chain now ends at v75: per-installation run policy preserves the earlier account authorization migrations.
-  expect(REGISTRY_SCHEMA_VERSION).toBe(75);
+  // The chain ends at v76: v75 per-installation run policy; v76 installations.text_guards (v74 R13 agents.read_only; v73 R5 account_dingtalk_bindings.kind; v72 R6-3 delegated shared-plugin audit).
+  expect(REGISTRY_SCHEMA_VERSION).toBe(76);
   expect(upgraded.listPluginAudit({})).toEqual([]);
   const accounts = upgraded.accounts();
   expect(accounts.getUser("owner")?.enabled).toBe(true);

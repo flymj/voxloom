@@ -1,5 +1,6 @@
 import { mkdirSync } from "node:fs";
 
+import { enabledTextGuards } from "../domain.ts";
 import type { VoxLoomPaths } from "../config/paths.ts";
 import { platformWebAccessEnabled } from "../web/platform-web-access.ts";
 import { resolveWebAccess } from "../web/resolve-web-access.ts";
@@ -237,6 +238,8 @@ export class AutomationScheduler {
         instructionRevision: agent.revision,
         agentId: agent.agentId,
         ...(source === null ? {} : { knowledgeInstallationId: source.installationId }),
+        // Trusted: from the source installation record only; routines with no source installation never send it.
+        ...(source === null || enabledTextGuards(source.textGuards).length === 0 ? {} : { textGuards: source.textGuards }),
         telemetry: {
           source: "routine",
           ...(source === null ? {} : { installationId: source.installationId }),

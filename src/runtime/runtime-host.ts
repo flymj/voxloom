@@ -27,7 +27,7 @@ import { assertAccountResourcePath } from "../accounts/tenant-layout.ts";
 import { RuntimeTelemetry } from "../telemetry/runtime-telemetry.ts";
 import { CompletionTelemetry } from "../telemetry/completion-collector.ts";
 import type { TelemetrySource } from "../telemetry/store.ts";
-import type { AgentDefinition, AgentSkillRef, RuntimeOutputEvent } from "../domain.ts";
+import { TEXT_GUARD_KEYS, type AgentDefinition, type AgentSkillRef, type InstallationTextGuards, type RuntimeOutputEvent } from "../domain.ts";
 import { AgentSkillStore } from "../skills/agent-skill-store.ts";
 import { builtinSkillIndex, hostSkillScopeRoots, readBuiltinSkill } from "../skills/host-skills.ts";
 import { materializeExtraSkillScope, type ExtraSkillScope, type SkillOwner } from "../skills/run-skill-scope.ts";
@@ -231,6 +231,11 @@ export interface GenericRunInput {
    * layered after the Agent's own selection. Names must not repeat the Agent's skills or builtins.
    */
   extraSkillScope?: ExtraSkillScope;
+  /**
+   * Trusted, host-set only: the installation's opt-in Runtime text-wording guards, derived from the trusted
+   * installation record. Never read from message text, model output or untrusted input; omitted for Chat.
+   */
+  textGuards?: InstallationTextGuards;
   // Shared Chat uses completion-only execution: no repository, native tools,
   // MCP servers, or capability packs may be activated by this request.
   chatIsolation?: boolean;
@@ -2232,6 +2237,16 @@ export class RuntimeHost implements CodingRuntimePort {
     };
     const limits = normalizedRuntimeLimits(input.limits);
     if (Object.keys(limits).length > 0) submitParams.limits = limits;
+    const textGuards = input.chatIsolation === true ? undefined : input.textGuards;
+    if (textGuards !== undefined && TEXT_GUARD_KEYS.some(key => textGuards[key] === true)) {
+      submitParams.text_guards = {
+        incomplete_turn: textGuards.incompleteTurn === true,
+        language: textGuards.language === true,
+        fragmentary: textGuards.fragmentary === true,
+        empty_delivery_wording: textGuards.emptyDeliveryWording === true,
+        conversation_collapse: textGuards.conversationCollapse === true,
+      };
+    }
     if ((input.attachments ?? []).length > 0) {
       submitParams.attachments = (input.attachments ?? []).map((item) => ({
         kind: "image",

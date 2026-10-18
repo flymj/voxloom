@@ -35,6 +35,7 @@ import {
   agentCreateSchema,
   LEGACY_AGENT_KEYS,
   type AgentCreateInput,
+  parseTextGuards,
 } from "../domain.ts";
 import { RuntimeHost } from "../runtime/runtime-host.ts";
 import {
@@ -935,6 +936,13 @@ export async function startAdminConsole(options: {
         // Resolve only the trusted root already opened by this host; private service/store inputs stay strict.
         platformRoot: personalRoot,
         // The grant store opens later in this function (root only); until then, and in account workers, no grants apply.
+        // Private tasks started from a group use that group's text-guard opt-ins (trusted installation record).
+        installationTextGuards: (installationId, hostAccountId) => {
+          if (hostAccountId === PLATFORM_OWNER_ACCOUNT_ID) return registry.getInstallation(installationId)?.textGuards ?? null;
+          const file = tenantRegistryFile(options.paths, hostAccountId);
+          const tenant = file === null ? null : Registry.openReadOnly(file);
+          try { return tenant?.getInstallation(installationId)?.textGuards ?? null; } finally { tenant?.close(); }
+        },
         skillSharing: {
           grants: { forRun: (authority, context, family) => grantStore === null ? [] : new GrantResolver(grantStore, { accountEnabled: id => registry.accounts().getUser(id)?.enabled === true }).forRun(authority, context, family) },
           bindingEpoch: installationId => registry.getInstallation(installationId)?.bindingEpoch ?? null,
@@ -2703,6 +2711,26 @@ async function routeRequest(
     return jsonResponse(200, admin.setInstallationReplyMode(
       decodeURIComponent(installationReplyMode[1]!),
       body.replyMode,
+      body.expectedRevision,
+    ));
+  }
+  const installationTextGuards = path.match(
+    /^\/api\/admin\/v1\/installations\/([^/]+)\/text-guards$/u,
+  );
+  if (installationTextGuards !== null && request.method === "POST") {
+    const body = z.object({
+      expectedRevision: z.number(),
+      textGuards: z.object({
+        incompleteTurn: z.boolean().optional(),
+        language: z.boolean().optional(),
+        fragmentary: z.boolean().optional(),
+        emptyDeliveryWording: z.boolean().optional(),
+        conversationCollapse: z.boolean().optional(),
+      }).strict(),
+    }).parse(await requestBody(request));
+    return jsonResponse(200, admin.setInstallationTextGuards(
+      decodeURIComponent(installationTextGuards[1]!),
+      parseTextGuards(body.textGuards),
       body.expectedRevision,
     ));
   }

@@ -1,4 +1,5 @@
 import { preparePluginResources, validatePluginPreparationReceipts, type PreparedPluginRunResources } from "./plugin-resources.ts";
+import { parseTextGuards } from "../domain.ts";
 import { pluginSupportParamsSchema, pluginSupportResultSchema, pluginPrepareParamsSchema, pluginPrepareResultSchema, pluginCommandResultSchema, type PluginRunSnapshot } from "./plugin-contract.ts";
 import { pluginDispatchParamsSchema } from "./link-server.ts";
 import { MAX_FRAME_BYTES } from "./link-protocol.ts";
@@ -503,6 +504,8 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
     const sanitize = (raw: Record<string, unknown>, record: RunRecord): GenericRunInput => {
       const input: Record<string, unknown> = { ...raw };
       for (const key of FORBIDDEN_INPUT) delete input[key];
+      // textGuards arrives only from the authenticated parent link (installation record); normalise to the five booleans.
+      if (input.textGuards !== undefined) input.textGuards = parseTextGuards(input.textGuards);
       if (typeof input.correlationId !== "string" || input.correlationId === "" || typeof input.modelId !== "string" || typeof input.message !== "string") {
         throw new Error("run_failed");
       }

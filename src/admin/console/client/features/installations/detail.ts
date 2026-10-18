@@ -2,7 +2,7 @@ import { createRunPolicyEditor } from "./run-policy.ts";
 import type { FeatureContext } from "../types.ts";
 import { createConversationKnowledge } from "../knowledge/index.ts";
 import { featureOn } from "../../core/features.ts";
-import { button, el, field, note, select } from "../../ui/dom.ts";
+import { button, check, el, field, note, select } from "../../ui/dom.ts";
 import { foldSection, statusBadge } from "../../ui/index.ts";
 import { createBindingForm, type BindingData } from "./binding.ts";
 import { explain } from "./messages.ts";
@@ -11,7 +11,8 @@ import { createShareSourceSection, shareSourceApplies } from "./share-source.ts"
 import { createSharedSkillsSection } from "./shared-skills.ts";
 import { dreamJournal, type DreamJournal } from "./view.ts";
 
-export type SessionAction = "pause" | "resume" | "unbind" | "reply-mode" | "web-access" | "task-mode";
+export type SessionAction = "pause" | "resume" | "unbind" | "reply-mode" | "web-access" | "task-mode" | "text-guards";
+const TEXT_GUARD_LABELS = [["incompleteTurn", "未完成回合续跑"], ["language", "语言守卫"], ["fragmentary", "残缺回答重写"], ["emptyDeliveryWording", "空交付措辞检测"], ["conversationCollapse", "对话塌缩"]] as const;
 export type FoldName = "binding" | "run-policy" | "knowledge" | "sharing" | "journal";
 
 export const STATE_TEXT: Record<Installation["state"], string> = { active: "已绑定", paused: "已暂停", unbound_retained: "已解绑保留" };
@@ -131,6 +132,15 @@ export function buildSessionDetail(o: DetailOptions) {
     line("回复方式", reply, "保存回复方式", () => { if (reply.value !== item!.replyMode) o.act("reply-mode", reply.value); });
     const task = select("installation-taskMode", Object.entries(TASK_TEXT), item!.taskMode);
     line("任务模式", task, "保存任务模式", () => { if (task.value !== item!.taskMode) o.act("task-mode", task.value); }, "私有任务模式下，发给 Agent 的请求会成为发起人本人的私有任务，使用发起人自己绑定的工作账号。");
+    if (o.canManage) box.append(textGuardsBlock());
+    return box;
+  }
+  function textGuardsBlock(): HTMLElement {
+    const box = el("div", "vc-behavior-row"), state: Record<string, boolean> = {};
+    box.append(el("strong", "field-label", "文本守卫（按群开启）"));
+    for (const [key, label] of TEXT_GUARD_LABELS) { state[key] = item!.textGuards?.[key] === true; box.append(check("installation-textGuard-" + key, label, state[key], v => { state[key] = v; })); }
+    const save = button("保存文本守卫", () => o.act("text-guards", JSON.stringify(Object.fromEntries(TEXT_GUARD_LABELS.map(([key]) => [key, state[key] === true])))), "button small"); save.disabled = !o.writable();
+    box.append(note("默认全部关闭。开启后由 Runtime 按措辞检测并干预该群的回复。"), save);
     return box;
   }
 

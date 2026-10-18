@@ -511,6 +511,85 @@ test("ordinary Runtime submission carries thinking effort in model_options only 
   }
 });
 
+test("Runtime submission carries text_guards only for trusted installation opt-ins", async () => {
+  const root = mkdtempSync(join(tmpdir(), "voxloom-run-guards-"));
+  const paths = resolvePaths(root);
+  const registry = Registry.open(paths.registryDb);
+  const submissions: Record<string, unknown>[] = [];
+  const receipts = new Map<string, string>();
+  const runFor = (runId: string) => ({ run_id: runId, session_id: "session-thinking",
+    client_request_id: [...receipts].find(([, id]) => id === runId)?.[0],
+    mcp_scope: { schema_version: "flyclaw.runtime.mcp-scope.v1", server_ids: [] } });
+  let supportsMax = true;
+  let profileChecks = 0;
+  const handle = {
+    async dispatch(method: string, params: Record<string, unknown>) {
+      if (method === "runtime.coding.lookup_submission") {
+        const runId = receipts.get(String(params.client_request_id));
+        if (runId !== undefined) return { status: 200, payload: { ok: true, result: {
+          receipt: { run_id: runId }, run: runFor(runId),
+        } } };
+        return { status: 404, payload: { ok: false, error: { code: "not_found" } } };
+      }
+      if (method === "runtime.config.coding_models") {
+        profileChecks += 1;
+        return { status: 200, payload: { ok: true, result: { models: [{
+          model_id: "fixture:model",
+          reasoning_profile: { param_format: "moonshot_reasoning_effort", levels: supportsMax ? { max: 16384 } : { low: 1024 } },
+        }] } } };
+      }
+      const result = method === "runtime.coding.capabilities"
+        ? { runtime_protocol_capabilities: ["runtime.mcp-scope.v1"], mcp_scope_capability: {
+          schema_version: "flyclaw.runtime.mcp-scope.v1", max_servers: 64, max_server_id_length: 128,
+          empty_selection: "deny_all", unscoped_run_scoped_servers: "hidden", child_scope: "inherit_or_narrow",
+        } }
+        : method === "runtime.coding.mcp_status"
+          ? { inventory: { schema_version: "flyclaw.runtime.mcp-inventory.v1", complete: true, total: 0, servers: [] } }
+        : method === "runtime.coding.register_repository"
+        ? { repository: { repository_id: "repo-thinking" } }
+        : method === "runtime.coding.create_session"
+          ? { session: { session_id: "session-thinking", capability_defaults: ["read"] } }
+          : method === "runtime.coding.submit_run"
+            ? (() => {
+                submissions.push(params);
+                const runId = `run-thinking-${submissions.length}`;
+                receipts.set(String(params.client_request_id), runId);
+                return { receipt: { run_id: runId }, run: runFor(runId) };
+              })()
+            : method === "runtime.coding.get_run"
+              ? { run: runFor(String(params.run_id)), task: { status: "completed", message: "回答", error: "" } }
+              : (() => { throw new Error(`Unexpected Runtime dispatch: ${method}`); })();
+      return { status: 200, payload: { ok: true, result } };
+    },
+    async *followRunEvents() {},
+    async close() {},
+  };
+  const host = Reflect.construct(RuntimeHost, [handle, { paths, sessionStore: registry }, undefined, null]) as RuntimeHost;
+  const input = {
+    sessionScopeId: "scope-thinking",
+    workspaceId: "workspace-thinking",
+    instructionRevision: 1,
+    requestedCapabilities: ["read"] as const,
+    instructions: ["回答问题"],
+    modelId: "fixture:model",
+    message: "你好",
+  };
+  try {
+    const on = { incompleteTurn: true, language: false, fragmentary: false, emptyDeliveryWording: true, conversationCollapse: false };
+    const off = { incompleteTurn: false, language: false, fragmentary: false, emptyDeliveryWording: false, conversationCollapse: false };
+    await host.run({ ...input, correlationId: "g-on", textGuards: on });
+    await host.run({ ...input, correlationId: "g-off", textGuards: off });
+    await host.run({ ...input, correlationId: "g-none" });
+    expect(submissions[0]?.text_guards).toEqual({ incomplete_turn: true, language: false, fragmentary: false, empty_delivery_wording: true, conversation_collapse: false });
+    expect(submissions[1]).not.toHaveProperty("text_guards");
+    expect(submissions[2]).not.toHaveProperty("text_guards");
+  } finally {
+    await host.close();
+    registry.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 class RecordingGateway implements llmGateway.ModelGateway {
   readonly requests: llmGateway.ModelRequest[] = [];
 

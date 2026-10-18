@@ -543,3 +543,23 @@ test("shared-only refuses mismatched channel recipient facts instead of falling 
   h.f.registry.acceptEvent({ ...h.event, recipientClientId: "wrong-client" }); await h.dispatcher.tick();
   expect(h.f.runtime.calls).toEqual([]); expect(h.intents).toEqual([]); expect(h.prepares).toEqual([]);
 });
+
+test("text guards come from the trusted installation record and are traced as a guards.source step", async () => {
+  const h = setup({ shared: false });
+  const on = h.f.registry.setInstallationTextGuards(h.installation.installationId, { incompleteTurn: true, language: false, fragmentary: false, emptyDeliveryWording: false, conversationCollapse: false }, h.f.registry.getInstallation(h.installation.installationId)!.revision);
+  h.f.registry.acceptEvent(h.event);
+  await h.dispatcher.tick();
+  expect(h.f.runtime.calls[0]!.textGuards).toEqual(on.textGuards);
+  const step = h.traceOf(h.f.runtime.calls[0]!.correlationId!).find(item => item.kind === "guards.source")!;
+  expect(step.detail).toMatchObject({ source: "installation", installationId: h.installation.installationId, revision: on.revision, enabled: ["incompleteTurn"] });
+});
+
+test("a default installation sends no text guards and traces an empty source list", async () => {
+  const h = setup({ shared: false });
+  h.f.registry.acceptEvent(h.event);
+  await h.dispatcher.tick();
+  expect(h.f.runtime.calls[0]).not.toHaveProperty("textGuards");
+  const step = h.traceOf(h.f.runtime.calls[0]!.correlationId!).find(item => item.kind === "guards.source")!;
+  expect(step.detail).toMatchObject({ source: "installation", enabled: [] });
+});
+

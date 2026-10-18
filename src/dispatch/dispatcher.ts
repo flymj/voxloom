@@ -19,6 +19,7 @@ import type { ChannelAdapter } from "../channels/contracts.ts";
 import { chatRoomPrompt, withChatPluginResources } from "../channels/chat/run-context.ts";
 import {
   effectiveCodingCardTemplateId,
+  enabledTextGuards,
   effectiveStreamingCardTemplateId,
   externalConversationKey,
   type AgentDefinition,
@@ -1479,6 +1480,12 @@ export class Dispatcher {
           requestedCapabilities: [...runCapabilities], hasAgentWorkspaceScope: agentWorkspaceScope !== null,
           writeAllowed: runCapabilities.includes("write"), sharedIdentity: sharedRun !== null || (installation.shareSource != null && publicReadConversation),
         });
+        // Text-wording guards come only from the trusted installation record; Chat (no installation) never sends them.
+        const textGuards = event.provider === "chat" ? null : installation.textGuards;
+        runTrace.step("guards.source", "文本守卫来源", {
+          source: "installation", installationId: installation.installationId, revision: installation.revision,
+          enabled: textGuards === null ? [] : enabledTextGuards(textGuards),
+        });
         runTrace.step("authority.resolved", "运行身份已确定", authorityDetail(this.#runAuthority(installation, event)) as unknown as Record<string, unknown>);
         runTrace.step("run.prepared", "运行已准备", {
           model: agent.modelId,
@@ -1553,6 +1560,7 @@ export class Dispatcher {
                   ...(skillLayers?.extraSkillScope == null ? {} : { extraSkillScope: skillLayers.extraSkillScope }),
                   ...(skillLayers?.groupSkillInstall == null ? {} : { groupSkillInstall: skillLayers.groupSkillInstall }),
                   requestedCapabilities: runCapabilities,
+                  ...(textGuards === null || enabledTextGuards(textGuards).length === 0 ? {} : { textGuards }),
                   ...(agentWorkspaceScope !== null ? {
                     repositoryRoot: agentWorkspaceScope.repositoryRoot,
                     defaultRepositoryId: agentWorkspaceScope.defaultRepositoryId,

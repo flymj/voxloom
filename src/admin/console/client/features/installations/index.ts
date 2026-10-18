@@ -222,14 +222,14 @@ export function createInstallationsPage(ctx: FeatureContext): FeaturePage {
     }
     busy = true;
     try {
-      const body = { expectedRevision: item.revision, ...(kind === "reply-mode" ? { replyMode: value } : {}), ...(kind === "task-mode" ? { taskMode: value } : {}), ...(kind === "web-access" ? { webAccess: value } : {}) };
-      const fields = kind === "reply-mode" ? { replyMode: value } : kind === "task-mode" ? { taskMode: value } : kind === "web-access" ? { webAccess: value } : { state: kind === "pause" ? "paused" : kind === "resume" ? "active" : "unbound_retained" };
+      const body = { expectedRevision: item.revision, ...(kind === "reply-mode" ? { replyMode: value } : {}), ...(kind === "task-mode" ? { taskMode: value } : {}), ...(kind === "web-access" ? { webAccess: value } : {}), ...(kind === "text-guards" ? { textGuards: JSON.parse(value ?? "{}") as unknown } : {}) };
+      const fields = kind === "reply-mode" ? { replyMode: value } : kind === "task-mode" ? { taskMode: value } : kind === "web-access" ? { webAccess: value } : kind === "text-guards" ? { textGuards: JSON.parse(value ?? "{}") as unknown } : { state: kind === "pause" ? "paused" : kind === "resume" ? "active" : "unbound_retained" };
       const result = await ctx.request("/installations/" + encodeURIComponent(item.installationId) + "/" + kind, { method: "POST", body });
       if (!current()) return;
       parseInstallationMutation(result, { installationId: item.installationId, revision: item.revision, connectionId: item.connectionId, conversationId: item.conversationId, fields: { agentId: item.agentId, ...fields } });
       busy = false;
       conflictKey = null;
-      await load(); if (current()) { paintDetail(); toast("ok", { pause: "已暂停", resume: "已恢复", unbind: "已解绑，历史已保留", "reply-mode": "回复方式已保存", "web-access": "网页访问设置已保存", "task-mode": "任务模式已保存" }[kind]); }
+      await load(); if (current()) { paintDetail(); toast("ok", { pause: "已暂停", resume: "已恢复", unbind: "已解绑，历史已保留", "reply-mode": "回复方式已保存", "web-access": "网页访问设置已保存", "task-mode": "任务模式已保存", "text-guards": "文本守卫已保存" }[kind]); }
     } catch (error) {
       if (!current() || isStale(error)) return;
       if (isRevisionConflict(error)) { const row = allRows().find(r => r.key === sessionKey(item)); if (row) { conflictKey = row.key; if (row.key === selectedKey) detail?.setConflict(conflictFor(row)); else toast("warn", "「" + row.name + "」已在别处更新，请选中它后载入最新。"); } }

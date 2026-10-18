@@ -32,7 +32,7 @@ import { AgentSkillStore } from "../../skills/agent-skill-store.ts";
 import { dispatchNeverReachedExecutor } from "../../executor/link-server.ts";
 import type { GenericRunInput, RuntimeOutputEvent, RuntimeRunOptions, RuntimeRunResult } from "../../runtime/runtime-host.ts";
 import { unavailablePersonalActionDriver, type PersonalActionDriver, type PersonalExecutionEvent } from "./action-driver.ts";
-import type { AgentTeam } from "../../domain.ts";
+import { enabledTextGuards, type AgentTeam, type InstallationTextGuards } from "../../domain.ts";
 import { AGENT_CALL_LIMITS, DEFAULT_AGENT_CALL_LIMITS } from "./agent-call-limits.ts";
 import { isTerminalCallState } from "./agent-call-protocol.ts";
 import { checkTeam as checkTeamFacts, type TeamCheckResult } from "./team-check.ts";
@@ -388,6 +388,11 @@ export interface PersonalToolsServiceOptions {
    * own connections.
    */
   sharedPlugins?: PersonalSharedPluginPort;
+  /**
+   * Trusted, host-only: the originating group installation's text-wording guard config (null = none/unknown).
+   * Called with the installation recorded at admission; never derived from model input or message text.
+   */
+  installationTextGuards?: (installationId: string, hostAccountId: string) => InstallationTextGuards | null;
   skillSharing?: { grants: Pick<GrantResolver, "forRun"> | null; bindingEpoch: (installationId: string) => number | null;
     /** Host-only ledger + live installation validation. Never derived from model input. */
     groupInstallation?: (request: PersonalTaskRequest) => GroupSkillInstallContext | null;
@@ -579,6 +584,7 @@ export class PersonalToolsService implements PersonalHttpService {
   readonly #execution: PersonalExecutionWiring | null;
   readonly #admissionFactsOf: PersonalToolsServiceOptions["admissionFacts"];
   readonly #skillSharing: PersonalToolsServiceOptions["skillSharing"];
+  readonly #installationTextGuards: PersonalToolsServiceOptions["installationTextGuards"];
   readonly #sharedMcp: PersonalSharedMcpPort | undefined;
   readonly #sharedPlugins: PersonalSharedPluginPort | undefined;
   #delegated: DelegatedActionBroker | null = null;
@@ -666,6 +672,7 @@ export class PersonalToolsService implements PersonalHttpService {
     this.#execution = options.execution ?? null;
     this.#admissionFactsOf = options.admissionFacts;
     this.#skillSharing = options.skillSharing;
+    this.#installationTextGuards = options.installationTextGuards;
     this.#sharedMcp = options.sharedMcp;
     this.#sharedPlugins = options.sharedPlugins;
     this.#nativeCliOwner = process.env.VOXLOOM_NATIVE_CLI_USER_ID ?? options.nativeCliOwner ?? null;
@@ -1563,6 +1570,15 @@ export class PersonalToolsService implements PersonalHttpService {
       }
       input = { ...input, webAccessEnabled: webAccess.effective };
       input = this.#withSharedSkills(input, request, installationRef ?? undefined, tracked.authority, tracked, ingressPolicy);
+      // A private task from a group runs under the originating installation's text-guard configuration (host-resolved, trusted).
+      if (installationRef !== null && this.#installationTextGuards !== undefined) {
+        let guards: InstallationTextGuards | null = null;
+        try { guards = this.#installationTextGuards(installationRef.installationId, installationRef.hostAccountId); }
+        catch (error) { this.#noteFailure(ids, "guards.error", "文本守卫配置读取失败，本次运行不启用", error, "warn"); }
+        const enabled = guards === null ? [] : enabledTextGuards(guards);
+        this.#note(ids, "guards.source", "文本守卫来源", { source: "installation", installationId: installationRef.installationId, enabled });
+        if (guards !== null && enabled.length > 0) input = { ...input, textGuards: guards };
+      }
       const group = this.#skillSharing?.groupInstallation?.(request) ?? null;
       if (group !== null && installationRef?.installationId === group.installationId && installationRef.hostAccountId === group.hostAccountId) {
         const grants = this.#skillSharing?.grants?.forRun(tracked.authority, group, "skill") ?? [];

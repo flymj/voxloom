@@ -60,7 +60,7 @@ export interface Installation {
   state: "active" | "paused" | "unbound_retained"; enabled: boolean; revision: number;
   agentRevisionPolicy: "follow_latest" | "pinned"; pinnedAgentRevision: number | null;
   dreamTimeOverride: string | null;
-  replyMode: "mention_only" | "adaptive"; taskMode: "conversation" | "private_task"; webAccess: "inherit" | "on" | "off"; sharedMcp?: SharedMcpEntry[]; shareSource?: unknown;
+  replyMode: "mention_only" | "adaptive"; textGuards?: Record<string, boolean>; taskMode: "conversation" | "private_task"; webAccess: "inherit" | "on" | "off"; sharedMcp?: SharedMcpEntry[]; shareSource?: unknown;
   groupShareMode?: GroupShareMode; shareSourceAccountId?: string | null; shareSourceDisplayName?: string | null; sharedPluginIds?: string[]; sharingStatus?: SharingStatus;
 }
 export interface Agent { agentId: string; kind: string; enabled: boolean; displayName: string; revision: number; knowloomKbs: string[] }

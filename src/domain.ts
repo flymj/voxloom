@@ -590,6 +590,46 @@ export interface InstallationShareSource {
   confirmations: ShareConfirmation[];
 }
 
+/** Per-installation opt-in for Runtime text-wording guards (all off by default). Host-set from the trusted record only. */
+export interface InstallationTextGuards {
+  incompleteTurn: boolean;
+  language: boolean;
+  fragmentary: boolean;
+  emptyDeliveryWording: boolean;
+  conversationCollapse: boolean;
+}
+
+export const DEFAULT_TEXT_GUARDS: InstallationTextGuards = Object.freeze({
+  incompleteTurn: false,
+  language: false,
+  fragmentary: false,
+  emptyDeliveryWording: false,
+  conversationCollapse: false,
+});
+
+export const TEXT_GUARD_KEYS = [
+  "incompleteTurn", "language", "fragmentary", "emptyDeliveryWording", "conversationCollapse",
+] as const satisfies ReadonlyArray<keyof InstallationTextGuards>;
+
+export function parseTextGuards(raw: unknown): InstallationTextGuards {
+  let value: unknown = raw;
+  if (typeof raw === "string") {
+    try { value = JSON.parse(raw); } catch { return { ...DEFAULT_TEXT_GUARDS }; }
+  }
+  const record = value !== null && typeof value === "object" ? value as Record<string, unknown> : {};
+  return {
+    incompleteTurn: record.incompleteTurn === true,
+    language: record.language === true,
+    fragmentary: record.fragmentary === true,
+    emptyDeliveryWording: record.emptyDeliveryWording === true,
+    conversationCollapse: record.conversationCollapse === true,
+  };
+}
+
+export function enabledTextGuards(guards: InstallationTextGuards): string[] {
+  return TEXT_GUARD_KEYS.filter((key) => guards[key]);
+}
+
 export interface ConversationInstallation {
   bindingEpoch: number;
   installationId: string;
@@ -603,6 +643,7 @@ export interface ConversationInstallation {
   pinnedAgentRevision: number | null;
   replyMode: "mention_only" | "adaptive";
   taskMode: "conversation" | "private_task";
+  textGuards: InstallationTextGuards;
   /** `inherit` follows the operator setting; `on`/`off` override it for this conversation. */
   webAccess: InstallationWebAccess;
   /** Per-ingress behavior; omitted old snapshots inherit all existing defaults. */

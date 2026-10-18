@@ -16,6 +16,7 @@ import {
   type AgentTeamCreateInput,
   type ChannelConnection,
   type ConversationInstallation,
+  type InstallationTextGuards,
   type GroupShareMode,
   type InstallationSharedMcpServer,
   type InstallationShareSource,
@@ -1776,6 +1777,23 @@ export class AdminService {
         this.#registry.setInstallationReplyMode(
           installationId,
           replyMode,
+          expectedRevision,
+        ),
+      () => this.installation(installationId).revision,
+    );
+  }
+
+  setInstallationTextGuards(
+    installationId: string,
+    textGuards: InstallationTextGuards,
+    expectedRevision: number,
+  ): ConversationInstallation {
+    this.installation(installationId);
+    return revisionChecked(
+      () =>
+        this.#registry.setInstallationTextGuards(
+          installationId,
+          textGuards,
           expectedRevision,
         ),
       () => this.installation(installationId).revision,

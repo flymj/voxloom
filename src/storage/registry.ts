@@ -26,6 +26,8 @@ import {
   type ConversationInstallation,
   type GroupShareMode,
   type InstallationSharedMcpServer,
+  type InstallationTextGuards,
+  parseTextGuards,
   type InstallationShareSource,
   type ShareConfirmation,
   type ShareLevel,
@@ -83,7 +85,7 @@ function foregroundInstallationId(scope: string): string | null {
   return /^([^:]+):foreground(?::|$)/u.exec(scope)?.[1] ?? null;
 }
 
-export const REGISTRY_SCHEMA_VERSION = 75;
+export const REGISTRY_SCHEMA_VERSION = 76;
 const SCHEMA_VERSION = REGISTRY_SCHEMA_VERSION;
 const ROUTINE_CONTROL_SCHEMA = `
 CREATE TABLE IF NOT EXISTS routine_run_grants(
@@ -491,6 +493,7 @@ CREATE TABLE IF NOT EXISTS installations(
   knowloom_kb TEXT,
   reply_mode TEXT NOT NULL DEFAULT 'mention_only',
   task_mode TEXT NOT NULL DEFAULT 'conversation',
+  text_guards TEXT NOT NULL DEFAULT '{}',
   web_access_enabled INTEGER NOT NULL DEFAULT 0,
   web_access TEXT NOT NULL DEFAULT 'inherit',
   run_policy_json TEXT NOT NULL DEFAULT '{"extraPrompt":"","skillMode":"inherit","skills":[]}',
@@ -1318,6 +1321,7 @@ interface InstallationRow {
   coding_workspace_id: string | null;
   reply_mode: string;
   task_mode: string;
+  text_guards?: string | null;
   web_access_enabled: number;
   web_access: string | null;
   run_policy_json: string;
@@ -1743,6 +1747,7 @@ function installationFromRow(row: InstallationRow): ConversationInstallation {
     pinnedAgentRevision: row.pinned_agent_revision,
     replyMode: row.reply_mode === "adaptive" ? "adaptive" : "mention_only",
     taskMode: row.task_mode === "private_task" ? "private_task" : "conversation",
+    textGuards: parseTextGuards(row.text_guards ?? null),
     webAccess: isInstallationWebAccess(row.web_access) ? row.web_access : "inherit",
     runPolicy: normalizeRunPolicy(JSON.parse(row.run_policy_json)),
     shareSource,
@@ -3293,6 +3298,11 @@ export class Registry {
         if (current === 74) {
           addColumnIfMissing(db, "installations", "run_policy_json", `TEXT NOT NULL DEFAULT '{"extraPrompt":"","skillMode":"inherit","skills":[]}'`);
           current = 75;
+        }
+        if (current === 75) {
+          // Per-installation Runtime text-wording guards (off by default).
+          addColumnIfMissing(db, "installations", "text_guards", "TEXT NOT NULL DEFAULT '{}'");
+          current = 76;
         }
         if (current !== stored.version) {
           db.query("UPDATE schema_meta SET version=? WHERE singleton=1").run(current);
@@ -5384,6 +5394,36 @@ export class Registry {
       const installation = this.getInstallation(installationId)!;
       this.audit("installation.reply_mode", "installation", installationId, {
         replyMode,
+        revision: installation.revision,
+      });
+      return installation;
+    }).immediate();
+  }
+
+  setInstallationTextGuards(
+    installationId: string,
+    textGuards: InstallationTextGuards,
+    expectedRevision: number,
+  ): ConversationInstallation {
+    const normalized = parseTextGuards(textGuards);
+    return this.db.transaction(() => {
+      const current = this.getInstallation(installationId);
+      if (current === null || current.revision !== expectedRevision) {
+        throw new RevisionConflictError("binding revision conflict");
+      }
+      const changed = this.db
+        .query(
+          `UPDATE installations
+           SET text_guards=?,revision=revision+1,updated_at=?
+           WHERE installation_id=? AND revision=?`,
+        )
+        .run(JSON.stringify(normalized), Date.now(), installationId, expectedRevision);
+      if (Number(changed.changes) !== 1) {
+        throw new RevisionConflictError("binding revision conflict");
+      }
+      const installation = this.getInstallation(installationId)!;
+      this.audit("installation.text_guards", "installation", installationId, {
+        textGuards: normalized,
         revision: installation.revision,
       });
       return installation;

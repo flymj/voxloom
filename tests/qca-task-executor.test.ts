@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { QcaTaskExecutor, type QcaSessionClientPort } from "../src/qca/qca-task-executor.ts";
 import { QcaClientError, type QcaCreateSessionInput } from "../src/qca/qca-client.ts";
 import type { QcaSession, QcaSessionEvent, QcaTurnEndEventType } from "../src/qca/wire.ts";
-import type { ConversationInstallation, RuntimeOutputEvent } from "../src/domain.ts";
+import { DEFAULT_TEXT_GUARDS, type ConversationInstallation, type RuntimeOutputEvent } from "../src/domain.ts";
 import type { CodingTaskScheduleRecord } from "../src/storage/registry.ts";
 import type { CodingTaskRecord } from "../src/coding/task-model.ts";
 import { WorkspaceManager } from "../src/workspaces/workspace-manager.ts";
@@ -41,6 +41,7 @@ function installation(): ConversationInstallation {
     pinnedAgentRevision: null,
     replyMode: "mention_only",
     taskMode: "conversation",
+    textGuards: { ...DEFAULT_TEXT_GUARDS },
     webAccess: "inherit",
     shareSource: null,
     sharedMcp: [],
