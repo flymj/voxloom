@@ -626,6 +626,41 @@ export function parseTextGuards(raw: unknown): InstallationTextGuards {
   };
 }
 
+export type InstructionStability = "prefix" | "suffix";
+
+/** A named instruction block; `instructions` sent to the Runtime is the prefix texts followed by the suffix texts. */
+export interface InstructionBlock { name: string; text: string; stability: InstructionStability }
+
+/** Canonical send order of the named blocks: stable prefix first (cache friendly), then the per-Run suffix. */
+const PREFIX_BLOCK_ORDER = [
+  "agent_instructions", "awareness", "agent_workspace", "workbench", "public_read_notice", "public_read_scope",
+  "shared_mcp", "shared_mcp_unavailable", "skill_layers", "knowledge", "knowloom", "web_access", "routine", "robot_push",
+  "group_memory", "authorized_coding_autonomy", "room_prompt", "conversation_identity",
+] as const;
+const SUFFIX_BLOCK_ORDER = [
+  "recent_conversation", "coding_context", "unanswered_requests", "memory_sections_slot", "memory_profile", "memory_retrieval",
+  "member_settings", "foreground_attachments_note", "inbound_files",
+] as const;
+
+/** Stability of a block by name; unknown names (a caller's `instruction_<i>`) are stable prefix. */
+export function blockStability(name: string): InstructionStability {
+  return (SUFFIX_BLOCK_ORDER as readonly string[]).includes(name) ? "suffix" : "prefix";
+}
+
+export function instructionBlock(name: string, text: string): InstructionBlock {
+  return { name, text, stability: blockStability(name) };
+}
+
+/** Stable-sorts blocks into prefix then suffix, each in canonical name order; unknown names keep their relative place first. */
+export function orderInstructionBlocks<T extends { name: string; stability: InstructionStability }>(blocks: readonly T[]): T[] {
+  const rank = (block: T): number => {
+    const order: readonly string[] = block.stability === "prefix" ? PREFIX_BLOCK_ORDER : SUFFIX_BLOCK_ORDER;
+    const index = order.indexOf(block.name);
+    return (block.stability === "prefix" ? 0 : 1000) + (index < 0 ? -1 : index);
+  };
+  return blocks.map((block, position) => ({ block, position })).sort((a, b) => rank(a.block) - rank(b.block) || a.position - b.position).map(item => item.block);
+}
+
 /**
  * Per-Run record of the context a Runtime run was given (correlation plane; observation only). Block bodies are never
  * stored: only name, sha256 digest and byte size.
@@ -641,7 +676,11 @@ export interface ContextManifest {
   accessMode: string;
   capabilitiesDigest: string;
   textGuards: string[];
-  blocks: Array<{ name: string; digest: string; bytes: number }>;
+  blocks: Array<{ name: string; digest: string; bytes: number; stability: InstructionStability }>;
+  /** sha256 over the concatenated digests of the stable (prefix) blocks, in send order. */
+  prefixDigest: string;
+  /** sha256 over the concatenated digests of the per-Run (suffix) blocks, in send order. */
+  suffixDigest: string;
   sessionWindow: { count: number; bytes: number; messageIds: string[]; sameRuntimeSession: number; dedupedMessageIds: string[] };
   memory: { profile: number; retrieval: number };
   skills: number;

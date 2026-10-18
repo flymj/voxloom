@@ -204,7 +204,7 @@ test("M6 recall without a query: at most 10 entries, bodies cut with the marker,
   expect(h.store.memoryInjections().toolReads(admission!.runtimeSessionId).length).toBe(result.entries.length);
 }, 60_000);
 
-test("M6 recall then retire: the session that read the entry is replaced before its next run", async () => {
+test("M6 recall then retire: the session that read the entry is kept (S5a); retirement is not erasure", async () => {
   const h = await harness();
   const entry = h.active("端口", "部署端口 portfalcon 是 9443");
   const first = await h.turn("first", "端口是多少", { name: "group_memory.recall", args: { query: "portfalcon" } });
@@ -212,7 +212,7 @@ test("M6 recall then retire: the session that read the entry is replaced before 
   expect(second.result.runtimeSessionId).toBe(first.result.runtimeSessionId);
   h.store.memory().retire(entry.candidateId, operator);
   const third = await h.turn("third", "第三次");
-  expect(third.result.runtimeSessionId).not.toBe(first.result.runtimeSessionId);
+  expect(third.result.runtimeSessionId).toBe(first.result.runtimeSessionId);
 }, 60_000);
 
 test("M6 per-call checks: rebind revokes; A→B→A refuses A's old grant (epoch) but A's new run works; disabled installation; forged subject", async () => {

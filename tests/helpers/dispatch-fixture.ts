@@ -28,7 +28,7 @@ import type {
   UnifiedIntakeInput,
 } from "../../src/intake/intake-model.ts";
 import type { KnowledgeObservation } from "../../src/knowledge/conversation-observer.ts";
-import { resolveMemorySlot } from "../../src/knowledge/memory-profile.ts";
+import { resolveMemoryBlocks, resolveMemorySlot } from "../../src/knowledge/memory-profile.ts";
 import type {
   CodingTaskExecutionOutcome,
   CodingTaskExecutor,
@@ -213,7 +213,11 @@ export class FakeRuntime {
     // recheck before each "submission", bind after acceptance) so recorded
     // calls carry the same rendered memory sections the real host submits.
     let bind: (() => void) | null = null;
-    let resolved: GenericRunInput = { ...input, instructions: resolveMemorySlot(input.instructions, []) };
+    const withSections = (sections: readonly string[]): GenericRunInput => ({
+      ...input, instructions: resolveMemorySlot(input.instructions, sections),
+      ...(input.instructionBlocks === undefined ? {} : { instructionBlocks: resolveMemoryBlocks(input.instructionBlocks, sections) }),
+    });
+    let resolved: GenericRunInput = withSections([]);
     if (foreground !== null && input.memory !== undefined) {
       const memory = input.memory;
       let seq = this.memorySeq.get(input.correlationId);
@@ -224,7 +228,7 @@ export class FakeRuntime {
       }
       const admissionSeq = seq;
       const checked = memory.recheck(input.correlationId, admissionSeq);
-      resolved = { ...input, instructions: resolveMemorySlot(input.instructions, checked.sections) };
+      resolved = withSections(checked.sections);
       bind = () => memory.bind(input.correlationId, admissionSeq, checked.candidateIds, `run:${input.correlationId}`);
     }
     this.calls.push(resolved);
@@ -232,7 +236,8 @@ export class FakeRuntime {
     options.onContextManifest?.({
       schema: "voxloom.context-manifest.v1", correlationId: input.correlationId, runtimeSessionId: "fake-session", sessionGeneration: 1, runtimeRunId: null,
       requestedMode: "plan", accessMode: "read_only", capabilitiesDigest: "fake", textGuards: [],
-      blocks: (input.instructionBlocks ?? []).map(block => ({ name: block.name, digest: "fake", bytes: Buffer.byteLength(block.text, "utf8") })),
+      blocks: (input.instructionBlocks ?? []).map(block => ({ name: block.name, digest: "fake", bytes: Buffer.byteLength(block.text, "utf8"), stability: block.stability })),
+      prefixDigest: "fake", suffixDigest: "fake",
       sessionWindow: { count: input.sessionWindow?.length ?? 0, bytes: 0, messageIds: (input.sessionWindow ?? []).map(message => message.messageId), sameRuntimeSession: 0, dedupedMessageIds: [] },
       memory: { profile: 0, retrieval: 0 }, skills: 0, mcpServers: 0, attachments: 0, files: 0, model: input.modelId,
     });

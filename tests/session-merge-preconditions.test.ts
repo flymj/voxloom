@@ -15,7 +15,7 @@ import { llmGateway } from "@aerie/agent-core";
 
 import { resolvePaths } from "../src/config/paths.ts";
 import { Dispatcher, conversationSessionScopeId } from "../src/dispatch/dispatcher.ts";
-import type { ContextManifest } from "../src/domain.ts";
+import { instructionBlock, type ContextManifest } from "../src/domain.ts";
 import { RuntimeHost, type GenericRunInput } from "../src/runtime/runtime-host.ts";
 import { Registry } from "../src/storage/registry.ts";
 import { PersonalTraceStore } from "../src/trace/trace-store.ts";
@@ -209,7 +209,7 @@ const FULL = "RECENT_CONVERSATION_CONTEXT\nfull window incl. X";
 const DEDUPED = "RECENT_CONVERSATION_CONTEXT\nwindow without X";
 
 function dedupeInput(correlationId: string, deduped: NonNullable<GenericRunInput["recentConversation"]>["deduped"]): GenericRunInput {
-  const blocks = [{ name: "agent_instructions", text: "你是助手" }, { name: "recent_conversation", text: FULL }, { name: "conversation_identity", text: "身份" }];
+  const blocks = [instructionBlock("agent_instructions", "你是助手"), instructionBlock("conversation_identity", "身份"), instructionBlock("recent_conversation", FULL)];
   return {
     sessionScopeId: "scope-d", workspaceId: "ws-d", instructionRevision: 1, requestedCapabilities: ["read"],
     instructions: blocks.map(block => block.text), instructionBlocks: blocks, modelId: "fixture:model", message: "你好", correlationId,

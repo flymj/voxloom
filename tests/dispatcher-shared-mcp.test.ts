@@ -570,10 +570,13 @@ test("the run input carries named instruction blocks equal to instructions, a se
   h.f.registry.acceptEvent(h.event);
   await h.dispatcher.tick();
   const call = h.f.runtime.calls[0]!;
-  // The fake runtime resolves the memory slot (as the host does); every other block is verbatim.
-  expect(call.instructionBlocks!.filter(block => block.name !== "memory_sections_slot").map(block => block.text)).toEqual(call.instructions);
+  // The fake runtime resolves the memory slot (as the host does) in both lists; the blocks are the instructions.
+  expect(call.instructionBlocks!.map(block => block.text)).toEqual(call.instructions);
   expect(call.instructionBlocks![0]!.name).toBe("agent_instructions");
-  expect(call.instructionBlocks!.at(-1)!.name).toBe("conversation_identity");
+  // Stable prefix first (ending with the conversation identity), per-Run suffix after it.
+  const stabilities = call.instructionBlocks!.map(block => block.stability);
+  expect(stabilities).toEqual([...stabilities].sort((a, b) => (a === b ? 0 : a === "prefix" ? -1 : 1)));
+  expect(call.instructionBlocks!.filter(block => block.stability === "prefix").at(-1)!.name).toBe("conversation_identity");
   expect(call.sessionWindow).toEqual([]);
   const step = h.traceOf(call.correlationId!).find(item => item.kind === "context.manifest")!;
   expect(step.detail).toMatchObject({ schema: "voxloom.context-manifest.v1", correlationId: call.correlationId });

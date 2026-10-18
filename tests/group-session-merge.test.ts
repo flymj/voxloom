@@ -7,6 +7,7 @@ import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+import { instructionBlock, type ContextManifest } from "../src/domain.ts";
 import { PLATFORM_OWNER_ACCOUNT_ID } from "../src/accounts/personal-tools/channel-ledger.ts";
 import { normalizeDingTalkCallback } from "../src/channels/dingtalk/payload.ts";
 import { GROUP_SESSION_MAX_PARALLEL_RUNS, groupSessionMode } from "../src/config/group-session.ts";
@@ -422,5 +423,64 @@ test("a legacy per-sender session's pending question is answered through its own
     expect(await w.host.hasPendingQuestion("inst-g:foreground", "c-1", undefined, "alice")).toBe(false);
     expect(w.registry.getRuntimeSession("inst-g:foreground")).toBeNull();
     expect(w.created).toHaveLength(0);
+  } finally { await w.close(); }
+});
+
+
+// ---- S5a: Run-level isolation inside the shared session --------------------------------------------------------
+
+test("S5a members in the shared session share the stable prefix digest and differ only where their inputs differ; one member's grant never reaches the other's manifest", async () => {
+  const w = hostWorld();
+  const manifests: ContextManifest[] = [];
+  const options = { onContextManifest: (manifest: ContextManifest) => { manifests.push(JSON.parse(JSON.stringify(manifest)) as ContextManifest); } };
+  const scope = "inst-g:foreground";
+  const member = (inbox: string, sender: string, recent: string, extra: Partial<GenericRunInput> = {}) => {
+    const blocks = [
+      instructionBlock("agent_instructions", "回答"), instructionBlock("conversation_identity", "群对话身份"),
+      instructionBlock("recent_conversation", recent), instructionBlock("member_settings", `设置:${sender}`),
+    ];
+    return hostInput(inbox, scope, {
+      instructions: blocks.map(block => block.text), instructionBlocks: blocks, sessionConcurrency: 4, askerSubjectId: sender,
+      hostGrant: { source: "conversation", sourceId: inbox, installationId: "inst-g", senderId: sender, senderDisplayName: `${sender}-name`, requestText: `${sender} 的私密请求` },
+      ...extra,
+    });
+  };
+  try {
+    const guarded = { incompleteTurn: true, language: false, fragmentary: false, emptyDeliveryWording: false, conversationCollapse: false };
+    const a = await w.host.run(member("iso-a", "alice", "RECENT\nalice 说话", { textGuards: guarded }), options);
+    const b = await w.host.run(member("iso-b", "bob", "RECENT\nalice 说话\nbob 说话"), options);
+    const c = await w.host.run(member("iso-c", "alice", "RECENT\nalice 说话\nbob 说话\nalice 又说", { textGuards: guarded }), options);
+    expect(new Set([a.runtimeSessionId, b.runtimeSessionId, c.runtimeSessionId]).size).toBe(1);
+    const [ma, mb, mc] = manifests as [ContextManifest, ContextManifest, ContextManifest];
+    // Stable prefix is identical for every member; the per-Run suffix differs.
+    expect(mb.prefixDigest).toBe(ma.prefixDigest);
+    expect(mc.prefixDigest).toBe(ma.prefixDigest);
+    expect(new Set([ma.suffixDigest, mb.suffixDigest, mc.suffixDigest]).size).toBe(3);
+    // Same requested capabilities -> same digest; text guards differ exactly where the inputs differ.
+    expect(mb.capabilitiesDigest).toBe(ma.capabilitiesDigest);
+    expect([ma.textGuards, mb.textGuards, mc.textGuards]).toEqual([["incompleteTurn"], [], ["incompleteTurn"]]);
+    expect(w.submissions.map(s => s.asker_subject_id)).toEqual(["alice", "bob", "alice"]);
+    // A member's grant material (sender, name, request text) never appears in the manifest of the other member's Run.
+    const text = (manifest: ContextManifest) => JSON.stringify(manifest);
+    expect(text(ma)).not.toContain("bob");
+    expect(text(mb)).not.toContain("alice");
+    expect(text(mb)).not.toContain("私密请求");
+    // The persisted manifests carry the same split.
+    expect(w.registry.getRunContextManifest("iso-b")?.prefixDigest).toBe(ma.prefixDigest);
+  } finally { await w.close(); }
+});
+
+test("S5a the manifest is the assembly contract: instructions that disagree with their blocks are refused, and the sent list is prefix-then-suffix", async () => {
+  const w = hostWorld();
+  try {
+    const blocks = [instructionBlock("agent_instructions", "回答"), instructionBlock("recent_conversation", "窗口"), instructionBlock("conversation_identity", "身份")];
+    // Instructions listed in a different order than the blocks (a caller bug) never reach the Runtime.
+    await expect(w.host.run(hostInput("k-1", "inst-g:foreground", { instructions: ["回答", "身份", "窗口"], instructionBlocks: blocks }))).rejects.toThrow("differ from their instructionBlocks");
+    expect(w.submissions).toHaveLength(0);
+    // Callers that hand blocks in suffix-before-prefix order but with matching instructions are re-ordered by the host.
+    await w.host.run(hostInput("k-2", "inst-g:foreground", { instructions: blocks.map(block => block.text), instructionBlocks: blocks }));
+    const sent = w.submissions[0]!.instructions as string[];
+    expect(sent.indexOf("身份")).toBeLessThan(sent.indexOf("窗口"));
+    expect(sent[0]).toBe("回答");
   } finally { await w.close(); }
 });

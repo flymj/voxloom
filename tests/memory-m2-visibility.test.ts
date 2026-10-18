@@ -199,7 +199,7 @@ test("R13: with group-memory off the hourly cleanup leaves expired unconfirmed e
   expect(store.memory().get(pending.candidateId)).toMatchObject({ status: "forgotten", title: "" });
 });
 
-test("G1 (b) pre-M4 reuse rules: deactivated, expired or revised after creation, or an older forget epoch → not reusable", () => {
+test("G1 (b) pre-M4 reuse rules (S5a): deactivated, expired or revised entries are observed only; an older forget epoch → not reusable", () => {
   const { store } = world();
   const memory = store.memory();
   const created = 1_000;
@@ -209,17 +209,17 @@ test("G1 (b) pre-M4 reuse rules: deactivated, expired or revised after creation,
   if (official.outcome !== "created") throw new Error("official");
   expect(memory.sessionReusable(session, 2_000)).toEqual({ reusable: true, reason: "" });
   memory.editActive(official.entry.candidateId, official.entry.revision, "规则", "规则内容（修订）。", operator, 1_500);
-  expect(memory.sessionReusable(session, 2_000)).toEqual({ reusable: false, reason: "entry_revised" });
+  expect(memory.sessionReusable(session, 2_000)).toEqual({ reusable: true, reason: "", observedChange: "entry_revised" });
   // A session created after the edit may be reused.
   expect(memory.sessionReusable({ createdAt: 1_600, createdForgetEpoch: 0 }, 2_000).reusable).toBe(true);
   memory.retire(official.entry.candidateId, operator, 1_700);
-  expect(memory.sessionReusable({ createdAt: 1_600, createdForgetEpoch: 0 }, 2_000)).toEqual({ reusable: false, reason: "entry_deactivated" });
+  expect(memory.sessionReusable({ createdAt: 1_600, createdForgetEpoch: 0 }, 2_000)).toEqual({ reusable: true, reason: "", observedChange: "entry_deactivated" });
   const observed = memory.create({ origin: "dream", sourceRuntimeRunId: "dream:g#1", title: "观察", content: "观察内容。",
     learning: { sourceForgetEpoch: 0 }, activate: { tier: "observation" }, createdAt: 1_800 });
   if (observed.outcome !== "created") throw new Error("observed");
   const expiry = observed.entry.expiresAt!;
   expect(memory.sessionReusable({ createdAt: 1_900, createdForgetEpoch: 0 }, expiry - 1).reusable).toBe(true);
-  expect(memory.sessionReusable({ createdAt: 1_900, createdForgetEpoch: 0 }, expiry)).toEqual({ reusable: false, reason: "entry_expired" });
+  expect(memory.sessionReusable({ createdAt: 1_900, createdForgetEpoch: 0 }, expiry)).toEqual({ reusable: true, reason: "", observedChange: "entry_expired" });
   memory.forget(observed.entry.candidateId, operator);
   const later = Date.now() + 60_000;
   expect(memory.sessionReusable({ createdAt: later, createdForgetEpoch: 0 }, later + 10)).toEqual({ reusable: false, reason: "forget_epoch" });

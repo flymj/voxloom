@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { resolvePaths } from "../src/config/paths.ts";
-import type { ContextManifest } from "../src/domain.ts";
+import { instructionBlock, type ContextManifest } from "../src/domain.ts";
 import { RuntimeHost } from "../src/runtime/runtime-host.ts";
 import { Registry, REGISTRY_SCHEMA_VERSION } from "../src/storage/registry.ts";
 
@@ -16,7 +16,7 @@ function manifestOf(over: Partial<ContextManifest> = {}): ContextManifest {
   return {
     schema: "voxloom.context-manifest.v1", correlationId: "inbox-1", runtimeSessionId: "s1", sessionGeneration: 2, runtimeRunId: null,
     requestedMode: "plan", accessMode: "read_only", capabilitiesDigest: "sha256:x", textGuards: [],
-    blocks: [{ name: "agent_instructions", digest: sha("a"), bytes: 1 }],
+    blocks: [{ name: "agent_instructions", digest: sha("a"), bytes: 1, stability: "prefix" }], prefixDigest: sha("a"), suffixDigest: sha(""),
     sessionWindow: { count: 0, bytes: 0, messageIds: [], sameRuntimeSession: 0, dedupedMessageIds: [] },
     memory: { profile: 0, retrieval: 0 }, skills: 0, mcpServers: 0, attachments: 0, files: 0, model: "m", ...over,
   };
@@ -79,7 +79,7 @@ test("RuntimeHost reports and persists a ContextManifest with block digests, hos
   };
   const host = Reflect.construct(RuntimeHost, [handle, { paths, sessionStore: registry }, undefined, null]) as RuntimeHost;
   const seen: ContextManifest[] = [];
-  const blocks = [{ name: "agent_instructions", text: "你是助手" }, { name: "conversation_identity", text: "对话身份" }];
+  const blocks = [instructionBlock("agent_instructions", "你是助手"), instructionBlock("conversation_identity", "对话身份")];
   try {
     await host.run({
       sessionScopeId: "scope-m", workspaceId: "ws-m", instructionRevision: 1, requestedCapabilities: ["read"],
@@ -95,8 +95,11 @@ test("RuntimeHost reports and persists a ContextManifest with block digests, hos
     expect(manifest.requestedMode).toBe("general");
     expect(manifest.accessMode).toBe("read_only");
     expect(manifest.textGuards).toEqual(["incompleteTurn", "emptyDeliveryWording"]);
-    expect(manifest.blocks.map(block => block.name)).toEqual(["agent_instructions", "conversation_identity", "awareness"]);
+    expect(manifest.blocks.map(block => block.name)).toEqual(["agent_instructions", "awareness", "conversation_identity"]);
     const submitted = submissions[0]!.instructions as string[];
+    expect(manifest.blocks.map(block => block.stability)).toEqual(["prefix", "prefix", "prefix"]);
+    expect(manifest.prefixDigest).toBe(sha(manifest.blocks.map(block => block.digest).join("")));
+    expect(manifest.suffixDigest).toBe(sha(""));
     expect(manifest.blocks.map(block => block.digest)).toEqual(submitted.map(sha));
     expect(manifest.blocks.map(block => block.bytes)).toEqual(submitted.map(text => Buffer.byteLength(text, "utf8")));
     expect(manifest.sessionWindow).toEqual({ count: 1, bytes: 10, messageIds: ["msg-1"], sameRuntimeSession: 0, dedupedMessageIds: [] });

@@ -1397,22 +1397,22 @@ export class MemoryLifecycleService {
     }).immediate();
   }
 
-  // ---- G1 (b) session reuse check (pre-M4 rules plus the forget-epoch rule) ----
+  // ---- G1 (b) session reuse check: the forget-epoch rule rotates; entry changes are only reported (S5a) ----
 
-  sessionReusable(session: { createdAt: number; createdForgetEpoch: number | null }, now: number): { reusable: boolean; reason: string } {
+  sessionReusable(session: { createdAt: number; createdForgetEpoch: number | null }, now: number): { reusable: boolean; reason: string; observedChange?: string } {
     return this.#db.transaction(() => {
       const epoch = this.forgetEpoch();
       if ((session.createdForgetEpoch ?? 0) < epoch) return { reusable: false, reason: "forget_epoch" };
       const created = session.createdAt;
       const deactivated = this.#db.query(`SELECT 1 FROM dynamic_candidates WHERE scope='group' AND activated_at IS NOT NULL
         AND status<>'active' AND deactivated_at IS NOT NULL AND deactivated_at>? LIMIT 1`).get(created);
-      if (deactivated !== null) return { reusable: false, reason: "entry_deactivated" };
+      if (deactivated !== null) return { reusable: true, reason: "", observedChange: "entry_deactivated" };
       const expired = this.#db.query(`SELECT 1 FROM dynamic_candidates WHERE scope='group' AND activated_at IS NOT NULL
         AND expires_at IS NOT NULL AND expires_at>? AND expires_at<=? LIMIT 1`).get(created, now);
-      if (expired !== null) return { reusable: false, reason: "entry_expired" };
+      if (expired !== null) return { reusable: true, reason: "", observedChange: "entry_expired" };
       const revised = this.#db.query(`SELECT 1 FROM dynamic_candidates WHERE scope='group'
         AND content_revised_at IS NOT NULL AND content_revised_at>? LIMIT 1`).get(created);
-      if (revised !== null) return { reusable: false, reason: "entry_revised" };
+      if (revised !== null) return { reusable: true, reason: "", observedChange: "entry_revised" };
       return { reusable: true, reason: "" };
     })();
   }

@@ -158,12 +158,12 @@ test("M4 crash (b): migrated but not invalidated → no marker, precise reuse of
   const facts = (trackingMode: "legacy" | "precise") => ({ runtimeSessionId: "s", createdAt: Date.now() - 10_000, createdForgetEpoch: 0, trackingMode });
   expect(foregroundMemorySessionGuard(upgraded, store, facts("legacy"), Date.now())).toEqual({ reusable: false, reason: "legacy_session" });
   expect(foregroundMemorySessionGuard(upgraded, store, facts("precise"), Date.now())).toEqual({ reusable: true, reason: "" });
-  // An entry edited after the session was created fails the conservative check...
+  // An entry edited after the session was created is only observed by the conservative check (S5a)...
   const entry = store.memory().create({ origin: "operator", sourceRuntimeRunId: "op:1", title: "规则", content: "规则正文", learning: null,
     activate: { tier: "confirmed", actor: operator }, createdAt: Date.now() - 20_000 });
   if (entry.outcome !== "created") throw new Error("seed");
   store.memory().editActive(entry.entry.candidateId, entry.entry.revision, "规则", "新规则正文", operator);
-  expect(foregroundMemorySessionGuard(upgraded, store, facts("precise"), Date.now())).toEqual({ reusable: false, reason: "entry_revised" });
+  expect(foregroundMemorySessionGuard(upgraded, store, facts("precise"), Date.now())).toEqual({ reusable: true, reason: "", observedChange: "entry_revised" });
   // ...while the precise rule (marker present, no injection of that entry) keeps the session.
   expect(upgraded.invalidatePreM4Sessions(Date.now()).invalidated).toBe(1);
   expect(foregroundMemorySessionGuard(upgraded, store, facts("precise"), Date.now())).toEqual({ reusable: true, reason: "" });

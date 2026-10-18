@@ -20,6 +20,8 @@ import { chatRoomPrompt, withChatPluginResources } from "../channels/chat/run-co
 import {
   effectiveCodingCardTemplateId,
   enabledTextGuards,
+  instructionBlock,
+  orderInstructionBlocks,
   effectiveStreamingCardTemplateId,
   externalConversationKey,
   type AgentDefinition,
@@ -344,14 +346,18 @@ function unansweredRequestContext(
  * session is never reusable. Until the M4 marker exists the pre-M4
  * conservative rules apply; afterwards the precise rule checks the
  * session's own injections and tool reads. The forget-epoch rule is
- * enforced by the Runtime host before this guard runs.
+ * enforced by the Runtime host before this guard runs. Memory edits,
+ * retirements and expiries no longer rotate the session (S5a): they are
+ * reported as `observedChange` while the session stays reusable, and the
+ * per-Run recheck keeps the injected text fresh. Only erasure (forgotten
+ * entries, the forget epoch) still rotates.
  */
 export function foregroundMemorySessionGuard(
   registry: Pick<Registry, "hasMemoryUpgradeMarker">,
   workspace: WorkspaceStore,
   session: ForegroundSessionFacts,
   now: number,
-): { reusable: boolean; reason: string } {
+): { reusable: boolean; reason: string; observedChange?: string } {
   if (session.trackingMode === "legacy") return { reusable: false, reason: "legacy_session" };
   if (!registry.hasMemoryUpgradeMarker(M4_PRE_SESSION_INVALIDATION_MARKER)) {
     return workspace.memory().sessionReusable(session, now);
@@ -1581,8 +1587,9 @@ export class Dispatcher {
             const recentConversationInstruction = foreground.recentWindow.text;
             const codingContextInstruction = foreground.coding;
             const unansweredInstruction = foreground.unanswered;
-            // Named instruction blocks (ContextManifest, observation only); `instructions` is their text in this order.
-            const instructionBlocks: Array<{ name: string; text: string }> = [
+            // Named instruction blocks (the ContextManifest assembly contract): stable prefix first, per-Run suffix last;
+            // `instructions` is their text in that order and RuntimeHost rebuilds it from the blocks.
+            const namedBlocks: Array<{ name: string; text: string }> = [
               { name: "agent_instructions", text: agent.instructions },
               ...(chatPushIntent === null && installation.webAccess === "off" ? [{ name: "ingress_web_off", text: INGRESS_WEB_OFF_INSTRUCTION }] : []),
               ...(chatPushIntent === null && runPolicyInstruction(normalizeRunPolicy(installation.runPolicy)) !== null ? [{ name: "ingress_run_policy", text: runPolicyInstruction(normalizeRunPolicy(installation.runPolicy))! }] : []),
@@ -1605,6 +1612,7 @@ export class Dispatcher {
                 : []),
               roomPrompt !== null ? { name: "room_prompt", text: roomPrompt.instruction } : { name: "conversation_identity", text: conversationIdentityInstruction(event, agent) },
             ];
+            const instructionBlocks = orderInstructionBlocks(namedBlocks.map((block) => instructionBlock(block.name, block.text)));
             try {
               const execute = (pluginResources?: import("../executor/plugin-resources.ts").PreparedPluginRunResources) => this.#runtime.run(
                 {
@@ -1686,7 +1694,7 @@ export class Dispatcher {
                   afterSequence: delivery.afterSequence,
                   onEvent: (envelope) => runTrace.runtimeEvent(envelope),
                   onContextManifest: (manifest) => runTrace.step("context.manifest", "上下文清单", { ...manifest, sessionWindow: { ...manifest.sessionWindow, messageIds: manifest.sessionWindow.messageIds.slice(0, 50) } }),
-                  onSessionDecision: (info) => runTrace.step("runtime.session", "会话决策", { decision: info.decision, reason: info.reason, generation: info.generation, scope: scopeKind(sessionScopeId, installation.installationId), maxParallelRuns: info.maxParallelRuns }),
+                  onSessionDecision: (info) => runTrace.step("runtime.session", "会话决策", { decision: info.decision, reason: info.reason, ...(info.memoryChange === undefined ? {} : { memoryChange: info.memoryChange }), generation: info.generation, scope: scopeKind(sessionScopeId, installation.installationId), maxParallelRuns: info.maxParallelRuns }),
                   ...(this.#onRuntimeStarted === undefined ? {} : {
                     onStarted: (started: { runtimeSessionId: string; runtimeRunId: string }) => this.#onRuntimeStarted!(inbox.inboxId, started),
                   }),
@@ -2650,7 +2658,7 @@ export class Dispatcher {
     });
   }
 
-  #memorySessionGuard(workspace: WorkspaceStore, session: ForegroundSessionFacts): { reusable: boolean; reason: string } {
+  #memorySessionGuard(workspace: WorkspaceStore, session: ForegroundSessionFacts): { reusable: boolean; reason: string; observedChange?: string } {
     return foregroundMemorySessionGuard(this.#registry, workspace, session, Date.now());
   }
 

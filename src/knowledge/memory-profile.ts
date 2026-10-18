@@ -76,6 +76,13 @@ export function resolveMemorySlot(instructions: readonly string[], sections: rea
   return instructions.flatMap(instruction => instruction === MEMORY_SECTIONS_SLOT ? [...sections] : [instruction]);
 }
 
+/** The same replacement on named blocks: each rendered section becomes a per-Run `memory_profile` / `memory_retrieval` block. */
+export function resolveMemoryBlocks(blocks: ReadonlyArray<{ name: string; text: string; stability: "prefix" | "suffix" }>, sections: readonly string[]): Array<{ name: string; text: string; stability: "prefix" | "suffix" }> {
+  return blocks.flatMap(block => block.name === "memory_sections_slot" && block.text === MEMORY_SECTIONS_SLOT
+    ? sections.map(text => ({ name: text.startsWith("MEMORY_RETRIEVAL") ? "memory_retrieval" : "memory_profile", text, stability: "suffix" as const }))
+    : [block]);
+}
+
 function isVisible(entry: MemoryEntry | null, now: number): entry is MemoryEntry {
   return entry !== null && entry.scope === "group" && entry.status === "active" && (entry.expiresAt === null || entry.expiresAt > now);
 }
@@ -366,9 +373,12 @@ export class MemoryInjectionStore {
    * G1 (b) M4 precise rule: every frozen or submitted injection of the session
    * (matched on the frozen runtime_session_id) and every tool read. Any entry
    * that is no longer active, changed revision or digest, or expired
-   * (`expires_at <= now`) makes the session non-reusable.
+   * (`expires_at <= now`) is reported as `observedChange`. Only erasure (a forgotten
+   * entry) makes the session non-reusable; edits, retirements and expiries do not
+   * rotate it (S5a): the per-Run recheck drops or refreshes the frozen rows instead.
    */
-  sessionDependenciesValid(runtimeSessionId: string, now = this.#now()): { reusable: boolean; reason: string } {
+  sessionDependenciesValid(runtimeSessionId: string, now = this.#now()): { reusable: boolean; reason: string; observedChange?: string } {
+    let observedChange: string | undefined;
     const deps = [
       ...(this.#db.query(`SELECT candidate_id,candidate_revision,content_digest FROM memory_injections
         WHERE runtime_session_id=? AND state IN ('frozen','submitted')`).all(runtimeSessionId) as Array<{ candidate_id: string; candidate_revision: number; content_digest: string }>),
@@ -377,9 +387,10 @@ export class MemoryInjectionStore {
     ];
     for (const dep of deps) {
       const reason = dropReason(this.#entry(dep.candidate_id), { candidate_revision: dep.candidate_revision, content_digest: dep.content_digest }, now);
-      if (reason !== null) return { reusable: false, reason: `injected_entry_${reason}` };
+      if (reason === "forgotten") return { reusable: false, reason: `injected_entry_${reason}` };
+      if (reason !== null) observedChange ??= `injected_entry_${reason}`;
     }
-    return { reusable: true, reason: "" };
+    return observedChange === undefined ? { reusable: true, reason: "" } : { reusable: true, reason: "", observedChange };
   }
 }
 
