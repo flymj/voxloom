@@ -7,6 +7,27 @@ test("output events map one-to-one", () => {
   expect(projectOutputEvent({ kind: "delta", sequence: 2, outputId: "o", occurredAt: 1, delta: "hi" })).toEqual([{ kind: "body.delta", outputId: "o", delta: "hi" }]);
   expect(projectOutputEvent({ kind: "discarded", sequence: 3, outputId: "o", occurredAt: 1, reasonCode: "weird" })).toEqual([{ kind: "body.reset", outputId: "o", reasonCode: "provider_error" }]);
 });
+test.each([
+  ["tool_protocol", "tool_protocol"],
+  ["provider_error", "provider_error"],
+  ["tool_turn", "tool_turn"],
+  ["cancelled", "cancelled"],
+  ["tool_protocol: private upstream payload", "provider_error"],
+])("executor discard pipeline publishes safe reset reason %s as %s", async (reasonCode, expectedReasonCode) => {
+  const delivered: Array<ReturnType<typeof projectOutputEvent>[number]> = [];
+  const sender = new RunEventSender({
+    runRound: 1,
+    send: async (batch) => { delivered.push(...batch.events); },
+  });
+  await sender.send(projectOutputEvent({
+    kind: "discarded", sequence: 3, outputId: "candidate", occurredAt: 1, reasonCode,
+  }));
+  await sender.flush();
+  expect(delivered).toEqual([
+    { kind: "body.reset", outputId: "candidate", reasonCode: expectedReasonCode },
+  ]);
+  expect(JSON.stringify(delivered)).not.toContain("private upstream payload");
+});
 test("settled tool-turn progress projects to no additional user events", () => {
   // The raw run.output.progress envelope is already mapped to a settle
   // (body.commit of the streamed deltas) by projectRunEnvelope through the

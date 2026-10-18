@@ -1,6 +1,6 @@
 import type { RuntimeOutputEvent } from "../../../domain.ts";
 import type { UserRunEvent } from "./model.ts";
-export const RESET_REASON_CODES = ["tool_turn", "cancelled", "provider_error"] as const;
+export const RESET_REASON_CODES = ["tool_turn", "tool_protocol", "cancelled", "provider_error"] as const;
 export type ResetReasonCode = typeof RESET_REASON_CODES[number];
 export function mapResetReason(raw: string): ResetReasonCode {
   return (RESET_REASON_CODES as readonly string[]).includes(raw) ? (raw as ResetReasonCode) : "provider_error";
