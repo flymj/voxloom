@@ -215,6 +215,11 @@ export interface GenericRunInput {
    */
   askerSubjectId?: string;
   /**
+   * Trusted, host-set: create (or require) the Runtime session with `concurrency.max_parallel_runs` = this value.
+   * Only a group-shared conversation session sets it; the value is part of the session's identity, so a change rotates.
+   */
+  sessionConcurrency?: number;
+  /**
    * Trusted, host-set: the recent-conversation block in full and a variant without the messages the Runtime session
    * already holds. The host swaps in `deduped.text` only when it reuses exactly `deduped.runtimeSessionId`.
    */
@@ -460,6 +465,8 @@ export interface RuntimeSessionDecision {
   decision: "reused" | "replaced" | "created";
   reason: string;
   generation: number;
+  /** The session's parallel Run ceiling; null for the serial default. */
+  maxParallelRuns: number | null;
 }
 
 export interface RuntimeSessionStore {
@@ -793,6 +800,7 @@ export class RuntimeHost implements CodingRuntimePort {
   readonly capabilities: NonNullable<CodingRuntimePort["capabilities"]> = {};
   pluginCommandsSupported = false;
   readonly #handle: inProcess.InProcessRuntimeHandle;
+  readonly #sessionSelection = new Map<string, Promise<void>>();
   readonly #paths: VoxLoomPaths;
   #skillInstallRuns: GroupSkillRunStore | null = null;
   readonly #sessionStore: RuntimeSessionStore;
@@ -975,6 +983,7 @@ export class RuntimeHost implements CodingRuntimePort {
           Array.isArray(advertised.runtime_protocol_capabilities) && advertised.runtime_protocol_capabilities.includes("runtime.repository-scope.v1")) {
           host.capabilities.repositoryScopeV1 = { maxRepositories: 16 };
         }
+        host.capabilities.sessionConcurrency = optionalRecord(advertised.lifecycle_capabilities).session_concurrency === true;
         host.#mcpScopeSupported = host.#supportsMcpScope(advertised);
         if (host.#knowledgeScopes === undefined && options.sessionStore instanceof Registry) {
           host.#knowledgeScopeFallback = {
@@ -1287,10 +1296,10 @@ export class RuntimeHost implements CodingRuntimePort {
       throw new ForgetEpochChangedError("replay");
     }
     const decisionHolder: { decision: RuntimeSessionDecision["decision"] | null } = { decision: null };
-    const session = frozen ?? await this.#ensureSession(input, (info) => {
+    const session = frozen ?? await this.#serializedSession(input.sessionScopeId, () => this.#ensureSession(input, (info) => {
       decisionHolder.decision = info.decision;
       options.onSessionDecision?.(info);
-    });
+    }));
     let dedupedMessageIds: string[] = [];
     const dedupe = input.recentConversation?.deduped;
     if (frozen === null && decisionHolder.decision === "reused" && dedupe != null && dedupe.runtimeSessionId === session.runtimeSessionId) {
@@ -2019,9 +2028,22 @@ export class RuntimeHost implements CodingRuntimePort {
     }
   }
 
+  /**
+   * Members of one group share a session key, so two first messages can arrive together. Session selection for one key
+   * runs one at a time (create or rotate once, then reuse); submission is not serialized.
+   */
+  async #serializedSession<T>(sessionScopeId: string, select: () => Promise<T>): Promise<T> {
+    const previous = this.#sessionSelection.get(sessionScopeId) ?? Promise.resolve();
+    const current = previous.then(select, select);
+    const settled = current.then(() => undefined, () => undefined);
+    this.#sessionSelection.set(sessionScopeId, settled);
+    try { return await current; }
+    finally { if (this.#sessionSelection.get(sessionScopeId) === settled) this.#sessionSelection.delete(sessionScopeId); }
+  }
+
   async #ensureSession(input: GenericRunInput, onDecision?: (info: RuntimeSessionDecision) => void): Promise<RuntimeSessionRecord> {
     const decided = (decision: RuntimeSessionDecision["decision"], reason: string, session: RuntimeSessionRecord): RuntimeSessionRecord => {
-      try { onDecision?.({ correlationId: input.correlationId, sessionScopeId: input.sessionScopeId, decision, reason, generation: session.generation }); } catch { /* observer only */ }
+      try { onDecision?.({ correlationId: input.correlationId, sessionScopeId: input.sessionScopeId, decision, reason, generation: session.generation, maxParallelRuns: session.maxParallelRuns ?? null }); } catch { /* observer only */ }
       return session;
     };
     let replaceReason: string | null = null;
@@ -2064,6 +2086,11 @@ export class RuntimeHost implements CodingRuntimePort {
       root: runtimeRoot, default: input.defaultRepositoryId,
       repositories: [...repositoryMembers!].sort((a, b) => a.repositoryId.localeCompare(b.repositoryId)),
     }));
+    const maxParallelRuns = input.sessionConcurrency ?? null;
+    if (maxParallelRuns !== null) {
+      if (!Number.isInteger(maxParallelRuns) || maxParallelRuns < 1 || maxParallelRuns > 16) throw runtimeContractError("sessionConcurrency must be an integer from 1 to 16");
+      if (this.capabilities.sessionConcurrency !== true) throw runtimeContractError("Runtime does not support session concurrency");
+    }
     const boundEpoch = this.#sessionStore.getForegroundBindingEpoch(input.sessionScopeId);
     const forgetEpoch = FOREGROUND_SCOPE.test(input.sessionScopeId) ? input.forgetEpoch : undefined;
     let existing = this.#sessionStore.getRuntimeSession(input.sessionScopeId);
@@ -2087,7 +2114,8 @@ export class RuntimeHost implements CodingRuntimePort {
       }
     }
     if (existing !== null && existing.invalidatedAt === null && existing.boundEpoch === boundEpoch) {
-      if (existing.repositoryRootDigest !== rootDigest || existing.requestedCapabilitiesDigest !== capabilitiesDigest) {
+      if (existing.repositoryRootDigest !== rootDigest || existing.requestedCapabilitiesDigest !== capabilitiesDigest ||
+        (existing.maxParallelRuns ?? null) !== maxParallelRuns) {
         const prior = await this.#dispatch("runtime.coding.lookup_submission", {
           session_id: existing.runtimeSessionId,
           client_request_id: `voxloom:${input.correlationId}`,
@@ -2131,7 +2159,8 @@ export class RuntimeHost implements CodingRuntimePort {
       }
       if (
         existing.requestedCapabilitiesDigest === capabilitiesDigest &&
-        existing.repositoryRootDigest === rootDigest
+        existing.repositoryRootDigest === rootDigest &&
+        (existing.maxParallelRuns ?? null) === maxParallelRuns
       ) {
         return decided("reused", "scope_unchanged", existing);
       }
@@ -2159,6 +2188,7 @@ export class RuntimeHost implements CodingRuntimePort {
       // the whole conversation turn.
       approval_mode: "full_access",
       default_model_id: input.modelId,
+      ...(maxParallelRuns === null ? {} : { concurrency: { max_parallel_runs: maxParallelRuns } }),
     });
     const runtimeSession = record(created.session, "created session");
     const capabilityDefaults = runtimeSession.capability_defaults;
@@ -2172,6 +2202,11 @@ export class RuntimeHost implements CodingRuntimePort {
       throw runtimeContractError(
         `Runtime created a session with unexpected capabilities: ${JSON.stringify(capabilityDefaults)}`,
       );
+    }
+    if (maxParallelRuns !== null) {
+      // The session wire document echoes the ceiling when it is not the serial default.
+      const echoed = optionalRecord(runtimeSession.concurrency).max_parallel_runs ?? 1;
+      if (echoed !== maxParallelRuns) throw runtimeContractError(`Runtime created a session with concurrency ${JSON.stringify(echoed)}, expected ${maxParallelRuns}`);
     }
     const now = Date.now();
     const recordToPersist: RuntimeSessionRecord = {
@@ -2187,12 +2222,15 @@ export class RuntimeHost implements CodingRuntimePort {
       requestedCapabilitiesDigest: capabilitiesDigest,
       repositoryRootDigest: rootDigest,
       generation: (existing?.generation ?? 0) + 1,
+      ...(maxParallelRuns === null ? {} : { maxParallelRuns }),
       createdAt: now,
       updatedAt: now,
     };
     if (existing === null) return decided("created", "no_session", this.#sessionStore.recordRuntimeSession(recordToPersist));
     const reason = replaceReason ?? (existing.invalidatedAt !== null ? "previously_invalidated"
-      : existing.boundEpoch !== boundEpoch ? "binding_epoch_changed" : "scope_changed");
+      : existing.boundEpoch !== boundEpoch ? "binding_epoch_changed"
+      : (existing.maxParallelRuns ?? null) !== maxParallelRuns && existing.repositoryRootDigest === rootDigest &&
+        existing.requestedCapabilitiesDigest === capabilitiesDigest ? "concurrency_changed" : "scope_changed");
     return decided("replaced", reason, this.#sessionStore.replaceRuntimeSession(recordToPersist, existing.generation));
   }
 
@@ -2250,7 +2288,7 @@ export class RuntimeHost implements CodingRuntimePort {
     }
     const pendingQuestions = (await this.#matchPendingQuestions(runtimeSessionId, questions, input.askerSubjectId)).pending;
     if (pendingQuestions.length > 1) {
-      throw new RuntimeHostError("runtime_question_ambiguous", "This sender has multiple unanswered Runtime questions", false);
+      throw new RuntimeHostError("runtime_question_ambiguous", "This asker has multiple unanswered Runtime questions", false);
     }
     if (pendingQuestions.length === 1) {
       const question = pendingQuestions[0]!;
@@ -2357,6 +2395,7 @@ export class RuntimeHost implements CodingRuntimePort {
       mcp_scope: knowledge.mcp_scope,
       ...(repositoryScope === undefined ? {} : { repository_scope: repositoryScope }),
       session_id: runtimeSessionId,
+      ...(input.askerSubjectId === undefined || input.askerSubjectId === "" || input.chatIsolation === true ? {} : { asker_subject_id: input.askerSubjectId }),
       contract_version: sessionManager.AGENT_RUN_CODING_CONTRACT_VERSION,
       message: input.message,
       model_id: input.modelId,

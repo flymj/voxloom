@@ -44,7 +44,7 @@ test("foreground continuation includes answered plugin JSON from another sender 
   await dispatcher.tick(1_002);
 
   const call = fixture.runtime.calls.find((input) => input.correlationId === currentInboxId)!;
-  expect(call.sessionScopeId).toBe(conversationSessionScopeId(installation.installationId, "alice"));
+  expect(call.sessionScopeId).toBe(conversationSessionScopeId(installation.installationId, "alice", "group"));
   const { messages } = recentConversation(call.instructions);
   expect(messages).toEqual([
     { direction: "inbound", actor_display_name: "bob", text: pluginJson },
@@ -115,6 +115,7 @@ test("a pending foreground clarification bypasses intake only for its original s
     codingWorkspace: true,
   });
   const originalScope = conversationSessionScopeId(installation.installationId, "alice");
+  const sharedScope = conversationSessionScopeId(installation.installationId, "alice", "group");
   const checkedScopes: string[] = [];
   const runtime = Object.assign(fixture.runtime, {
     async hasPendingQuestion(sessionScopeId: string) {
@@ -148,8 +149,10 @@ test("a pending foreground clarification bypasses intake only for its original s
 
   fixture.acceptMention("group-a", "other-sender", "也选择第二种实现方式，继续修改", "bob");
   await dispatcher.tick(1_001);
+  // The group key is checked first, then the pre-merge per-sender key of the same asker (the question was asked there).
   expect(checkedScopes).toEqual([
-    originalScope, conversationSessionScopeId(installation.installationId, "bob"),
+    sharedScope, originalScope,
+    sharedScope, conversationSessionScopeId(installation.installationId, "bob"),
   ]);
   expect(fixture.runtime.intakeCalls).toHaveLength(1);
   expect(fixture.workspaceManager.open(installation).listCodingTasks()).toHaveLength(1);
@@ -187,7 +190,7 @@ test("a clarification delivery retry bypasses intake after its answer was alread
 
   expect(fixture.runtime.intakeCalls).toHaveLength(0);
   expect(fixture.runtime.calls).toHaveLength(2);
-  expect(checkedCorrelations).toEqual([inboxId, inboxId]);
+  expect(checkedCorrelations).toEqual([inboxId, inboxId, inboxId, inboxId]);
   expect(fixture.workspaceManager.open(installation).listCodingTasks()).toHaveLength(0);
   expect(fixture.registry.getInbox(inboxId)?.status).toBe("completed");
 });

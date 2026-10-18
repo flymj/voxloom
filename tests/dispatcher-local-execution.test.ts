@@ -21,7 +21,7 @@ test("disabled: a coding-capable Agent with a bound workspace still answers, rea
   await new Dispatcher({ ...fixture.dependencies, localExecutionDisabled: true }).tick(1_000);
   expect(fixture.runtime.calls).toHaveLength(1);
   expect(fixture.runtime.calls[0]).toMatchObject({
-    sessionScopeId: conversationSessionScopeId(installed.installationId, "user"),
+    sessionScopeId: conversationSessionScopeId(installed.installationId, "user", "group"),
     requestedCapabilities: ["read"],
   });
   expect(fixture.runtime.calls[0]?.repositoryRoot).toBeUndefined();

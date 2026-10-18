@@ -57,9 +57,9 @@ test("the run input carries the requester frozen at submit; a later message from
   if (second.hostGrant !== undefined) expect(second.hostGrant.senderId).toBe("bob");
   // The first run's input is unchanged by the later message.
   expect(JSON.stringify({ asker: first.askerSubjectId, grant: first.hostGrant?.senderId ?? null })).toBe(snapshot);
-  // Each run keeps its own per-sender session scope.
-  expect(first.sessionScopeId).toBe(conversationSessionScopeId(h.installation.installationId, "alice"));
-  expect(second.sessionScopeId).toBe(conversationSessionScopeId(h.installation.installationId, "bob"));
+  // The group owns one session scope; each Run keeps its own asker.
+  expect(first.sessionScopeId).toBe(conversationSessionScopeId(h.installation.installationId, "alice", "group"));
+  expect(second.sessionScopeId).toBe(first.sessionScopeId);
 });
 
 // 3a. Dispatcher wiring: the asker reaches hasPendingQuestion and the match reason is traced.
@@ -84,10 +84,11 @@ test("a message from another sender does not answer a question bound to the aske
   const aliceInbox = h.f.acceptMention("group-a", "m-alice", "继续", "alice");
   await dispatcher.tick(1_001);
 
-  expect(asked.map(item => item.asker)).toEqual(["bob", "alice"]);
+  // Bob's check also consults the pre-merge per-sender key once (nothing pending there).
+  expect(asked.map(item => item.asker)).toEqual(["bob", "bob", "alice"]);
   const match = (inboxId: string) => h.traceOf(inboxId).find(step => step.kind === "question.match")!.detail;
-  expect(match(bobInbox)).toEqual({ matched: false, reason: "other_asker_excluded", excluded: 1 });
-  expect(match(aliceInbox)).toEqual({ matched: true, reason: "bound_to_sender", excluded: 0 });
+  expect(match(bobInbox)).toEqual({ matched: false, reason: "other_asker_excluded", excluded: 1, scope: "installation" });
+  expect(match(aliceInbox)).toEqual({ matched: true, reason: "bound_to_sender", excluded: 0, scope: "installation" });
   expect(h.f.runtime.calls.map(call => call.askerSubjectId)).toEqual(["bob", "alice"]);
 });
 
@@ -261,15 +262,15 @@ test("the dispatcher offers a deduped window excluding the messages of the curre
   const dispatcher = h.make();
   const firstInbox = h.f.acceptMention("group-a", "m-1", "第一个问题", "alice");
   await dispatcher.tick(1_000);
-  h.f.acceptMention("group-a", "m-bob", "bob 的插话", "bob");
+  const bobInbox = h.f.acceptMention("group-a", "m-bob", "bob 的插话", "bob");
   await dispatcher.tick(1_001);
-  const scope = conversationSessionScopeId(h.installation.installationId, "alice");
+  const scope = conversationSessionScopeId(h.installation.installationId, "alice", "group");
   const first = h.f.runtime.calls[0]!;
   // Register the session the way the host would, then let the next run look at it.
   h.f.registry.recordRuntimeSession({ sessionScopeId: scope, createdInstructionRevision: 1, repositoryId: "repo", runtimeSessionId: `session:${scope}`,
     requestedCapabilitiesDigest: "caps", repositoryRootDigest: "root", generation: 1, createdAt: 1, updatedAt: 1,
     boundEpoch: h.installation.bindingEpoch, invalidatedAt: null });
-  expect(h.f.registry.listRecentRunsForRuntimeSession(`session:${scope}`).map(run => run.inboxId)).toEqual([firstInbox]);
+  expect(h.f.registry.listRecentRunsForRuntimeSession(`session:${scope}`).map(run => run.inboxId).sort()).toEqual([firstInbox, bobInbox].sort());
   h.f.acceptMention("group-a", "m-2", "第二个问题", "alice");
   await dispatcher.tick(1_002);
 
@@ -281,8 +282,9 @@ test("the dispatcher offers a deduped window excluding the messages of the curre
   expect(view.full).toContain("bob 的插话");
   expect(view.deduped).not.toBeNull();
   expect(view.deduped!.runtimeSessionId).toBe(`session:${scope}`);
-  expect(view.deduped!.text).not.toContain("第一个问题");
-  expect(view.deduped!.text).toContain("bob 的插话");
+  // One shared session: any member's earlier Run in it is already held by the Runtime, so both are deduped (D: intended).
+  expect(view.deduped!.text ?? "").not.toContain("第一个问题");
+  expect(view.deduped!.text ?? "").not.toContain("bob 的插话");
   expect(view.deduped!.excludedMessageIds.length).toBeGreaterThan(0);
   // The model-visible instructions still carry the full text until the host decides to swap.
   expect(second.instructions).toContain(view.full!);

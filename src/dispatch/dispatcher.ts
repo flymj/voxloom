@@ -75,6 +75,7 @@ import { M4_PRE_SESSION_INVALIDATION_MARKER } from "../storage/registry.ts";
 import { resolveSourceEpoch, sourceEpochSources } from "../knowledge/source-epoch.ts";
 import { ForgetEpochChangedError } from "../runtime/runtime-host.ts";
 import { featureEnabled } from "../config/features.ts";
+import { GROUP_SESSION_MAX_PARALLEL_RUNS, groupSessionMode } from "../config/group-session.ts";
 import {
   candidateConfirmationMessage,
   fallbackKnowledgeObservation,
@@ -163,14 +164,33 @@ const DEFAULT_POLL_MS = 250;
 const DEFAULT_DISPATCH_CONCURRENCY = 1;
 const MAX_DISPATCH_CONCURRENCY = 32;
 
+/**
+ * The Runtime session key of a conversation. A group's shared-identity session belongs to the group (no sender)
+ * unless the operator rolled back to per-sender sessions; a direct conversation is one person either way.
+ * `groupShared` is the resolved decision, so callers that must fall back (older Runtime) pass `false`.
+ */
 export function conversationSessionScopeId(
   installationId: string,
   senderId = "",
+  conversationKind: "group" | "direct" = "direct",
+  groupShared = groupSessionMode() === "shared",
 ): string {
   const sender = senderId.trim();
+  if (conversationKind === "group" && groupShared) return `${installationId}:foreground`;
   return sender === ""
     ? `${installationId}:foreground`
     : `${installationId}:foreground:${sender}`;
+}
+
+/** Trace label of a conversation session key: the installation-level shared key, a per-sender key, or the public-read key. */
+export function scopeKind(sessionScopeId: string, installationId: string): "installation" | "sender" | "public_read" {
+  if (sessionScopeId.endsWith(":public-read")) return "public_read";
+  return sessionScopeId === `${installationId}:foreground` ? "installation" : "sender";
+}
+
+/** The per-sender key a group conversation used before the merge (read-only fallback for old questions and replays). */
+export function legacySenderSessionScopeId(installationId: string, senderId: string): string {
+  return conversationSessionScopeId(installationId, senderId, "direct");
 }
 
 function resolveMaxConcurrentInbox(
@@ -182,6 +202,8 @@ function resolveMaxConcurrentInbox(
 }
 
 export interface RuntimePort extends UnifiedIntakePort {
+  /** What the Runtime advertised; `sessionConcurrency === false` keeps group conversations on per-sender sessions. */
+  readonly capabilities?: { readonly sessionConcurrency?: boolean };
   prepareForegroundReplay?(inboxId: string, currentForgetEpoch?: number,
     memory?: import("../knowledge/memory-profile.ts").ForegroundMemoryPort): Promise<import("../storage/registry.ts").InboxRunAdmission | null>;
   supportsImageInput?(modelId: string): Promise<boolean>;
@@ -377,6 +399,7 @@ export class Dispatcher {
   readonly #sharedMcp: SharedMcpDependency | undefined;
   readonly #sharedSkills: DispatcherDependencies["sharedSkills"];
   readonly #workspaceWarned = new Set<string>();
+  #sessionConcurrencyWarned = false;
   readonly #maxConcurrentInbox: () => number;
   #timer: ReturnType<typeof setInterval> | null = null;
   readonly #foregroundLanes = new Map<string, Promise<void>>();
@@ -627,6 +650,20 @@ export class Dispatcher {
     });
     this.#outboundQueue = work.catch(() => {});
     await work;
+  }
+
+  /** Whether a group conversation shares one installation-level Runtime session (operator switch plus Runtime support). */
+  #groupSessionShared(event: ChannelEvent): boolean {
+    if (event.conversationKind !== "group" || groupSessionMode() !== "shared") return false;
+    // A host Runtime always reports its capabilities; only then is the advertisement required.
+    if (this.#runtime.capabilities !== undefined && this.#runtime.capabilities.sessionConcurrency !== true) {
+      if (!this.#sessionConcurrencyWarned) {
+        this.#sessionConcurrencyWarned = true;
+        console.warn("Runtime does not advertise session_concurrency; group conversations keep per-sender Runtime sessions");
+      }
+      return false;
+    }
+    return true;
   }
 
   #enqueueForeground(inbox: InboxRecord, now: number): Promise<void> {
@@ -1062,8 +1099,13 @@ export class Dispatcher {
 
       // A clarification reply belongs to the suspended foreground Run. A new
       // intake can mistake the short answer for a different coding task.
-      const hasPendingForegroundQuestion = roomPrompt === null && (await this.#runtime.hasPendingQuestion?.(
-        conversationSessionScopeId(installation.installationId, event.senderId) + (publicReadConversation ? ":public-read" : ""),
+      const publicReadSuffix = publicReadConversation ? ":public-read" : "";
+      const groupShared = this.#groupSessionShared(event);
+      const sharedScopeId = conversationSessionScopeId(installation.installationId, event.senderId, event.conversationKind, groupShared) + publicReadSuffix;
+      // A replayed inbox keeps the session its frozen admission recorded, never the recomputed key.
+      let sessionScopeId = admission !== null ? admission.sessionScopeId : sharedScopeId;
+      let hasPendingForegroundQuestion = roomPrompt === null && (await this.#runtime.hasPendingQuestion?.(
+        sessionScopeId,
         inbox.inboxId,
         // L3: a pre-forget session's pending question no longer counts.
         workspace?.memory().forgetEpoch(),
@@ -1071,8 +1113,23 @@ export class Dispatcher {
       ) ?? false);
       if (roomPrompt === null) {
         const questionMatch = this.#runtime.takeQuestionMatch?.(inbox.inboxId);
-        if (questionMatch !== undefined) trace?.step("question.match", "待答问题匹配", { ...questionMatch });
+        if (questionMatch !== undefined) trace?.step("question.match", "待答问题匹配", { ...questionMatch, scope: scopeKind(sessionScopeId, installation.installationId) });
       }
+      // Merge transition: a question asked under the old per-sender key is still answered, in its own session.
+      // Read-only: the reply is submitted to that session; nothing new is ever started there.
+      if (roomPrompt === null && !hasPendingForegroundQuestion && admission === null && event.conversationKind === "group" && groupShared) {
+        const legacyScopeId = legacySenderSessionScopeId(installation.installationId, event.senderId) + publicReadSuffix;
+        if (await this.#runtime.hasPendingQuestion?.(legacyScopeId, inbox.inboxId, workspace?.memory().forgetEpoch(), event.senderId) ?? false) {
+          sessionScopeId = legacyScopeId;
+          hasPendingForegroundQuestion = true;
+          const legacyMatch = this.#runtime.takeQuestionMatch?.(inbox.inboxId);
+          trace?.step("question.match", "待答问题匹配", { ...(legacyMatch ?? { matched: true }), scope: "legacy_sender" });
+        } else {
+          this.#runtime.takeQuestionMatch?.(inbox.inboxId);
+        }
+      }
+      const sessionConcurrency = groupShared && event.conversationKind === "group" && sessionScopeId === sharedScopeId
+        ? GROUP_SESSION_MAX_PARALLEL_RUNS : undefined;
       // The suspended Run already owns its original images. A text answer must
       // not look like a fresh upload to the text-only question reply RPC.
       const foregroundAttachments = hasPendingForegroundQuestion &&
@@ -1405,7 +1462,7 @@ export class Dispatcher {
             ) : { text: null, messages: [] },
             recentDeduped: roomPrompt === null ? this.#dedupedRecentWindow(
               workspace, installation, inbox.inboxId, snapshot?.recent,
-              conversationSessionScopeId(installation.installationId, event.senderId) + (publicReadConversation ? ":public-read" : ""),
+              sessionScopeId,
             ) : null,
             coding: roomPrompt === null ? mainAgentCodingContext(
               workspace,
@@ -1581,10 +1638,8 @@ export class Dispatcher {
                   // A push-intent turn needs a Runtime run for its one tool;
                   // every other Chat turn stays completion-only.
                   ...(event.provider === "chat" && chatPushIntent === null ? { chatIsolation: true } : {}),
-                  sessionScopeId: conversationSessionScopeId(
-                    installation.installationId,
-                    event.senderId,
-                  ) + (publicReadConversation ? ":public-read" : ""),
+                  sessionScopeId,
+                  ...(sessionConcurrency === undefined ? {} : { sessionConcurrency }),
                   workspaceId: installation.workspaceId,
                   instructionRevision: agent.revision,
                   agentId: agent.agentId,
@@ -1631,7 +1686,7 @@ export class Dispatcher {
                   afterSequence: delivery.afterSequence,
                   onEvent: (envelope) => runTrace.runtimeEvent(envelope),
                   onContextManifest: (manifest) => runTrace.step("context.manifest", "上下文清单", { ...manifest, sessionWindow: { ...manifest.sessionWindow, messageIds: manifest.sessionWindow.messageIds.slice(0, 50) } }),
-                  onSessionDecision: (info) => runTrace.step("runtime.session", "会话决策", { decision: info.decision, reason: info.reason, generation: info.generation }),
+                  onSessionDecision: (info) => runTrace.step("runtime.session", "会话决策", { decision: info.decision, reason: info.reason, generation: info.generation, scope: scopeKind(sessionScopeId, installation.installationId), maxParallelRuns: info.maxParallelRuns }),
                   ...(this.#onRuntimeStarted === undefined ? {} : {
                     onStarted: (started: { runtimeSessionId: string; runtimeRunId: string }) => this.#onRuntimeStarted!(inbox.inboxId, started),
                   }),

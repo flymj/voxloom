@@ -86,7 +86,7 @@ function foregroundInstallationId(scope: string): string | null {
   return /^([^:]+):foreground(?::|$)/u.exec(scope)?.[1] ?? null;
 }
 
-export const REGISTRY_SCHEMA_VERSION = 78;
+export const REGISTRY_SCHEMA_VERSION = 79;
 const SCHEMA_VERSION = REGISTRY_SCHEMA_VERSION;
 const ROUTINE_CONTROL_SCHEMA = `
 CREATE TABLE IF NOT EXISTS routine_run_grants(
@@ -1009,6 +1009,8 @@ export interface RuntimeSessionRecord {
   requestedCapabilitiesDigest: string;
   repositoryRootDigest: string;
   generation: number;
+  /** `max_parallel_runs` the Runtime session was created with; absent means the serial default. */
+  maxParallelRuns?: number | null;
   createdAt: number;
   updatedAt: number;
 }
@@ -1376,6 +1378,7 @@ interface InboxRow {
 }
 
 interface RuntimeSessionRow {
+  max_parallel_runs?: number | null;
   created_forget_epoch?: number | null;
   tracking_mode?: "legacy" | "precise";
   bound_epoch: number | null;
@@ -1856,6 +1859,7 @@ function runtimeSessionFromRow(row: RuntimeSessionRow): RuntimeSessionRecord {
       ? {}
       : { createdForgetEpoch: row.created_forget_epoch }),
     trackingMode: row.tracking_mode ?? "legacy",
+    ...(row.max_parallel_runs === null || row.max_parallel_runs === undefined ? {} : { maxParallelRuns: row.max_parallel_runs }),
   };
 }
 
@@ -3340,6 +3344,11 @@ export class Registry {
         if (current === 77) {
           db.exec(PENDING_QUESTION_BINDING_DDL);
           current = 78;
+        }
+        if (current === 78) {
+          // Group session merge: a session created with parallel Runs records its limit; NULL is the serial default.
+          addColumnIfMissing(db, "runtime_sessions", "max_parallel_runs", "INTEGER");
+          current = 79;
         }
         if (current !== stored.version) {
           db.query("UPDATE schema_meta SET version=? WHERE singleton=1").run(current);
@@ -6951,8 +6960,8 @@ export class Registry {
              session_scope_id,created_instruction_revision,repository_id,
              runtime_session_id,requested_capabilities_digest,
              repository_root_digest,generation,created_at,updated_at,bound_epoch,invalidated_at,
-             created_forget_epoch,tracking_mode
-           ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+             created_forget_epoch,tracking_mode,max_parallel_runs
+           ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
         )
         .run(
           record.sessionScopeId,
@@ -6968,6 +6977,7 @@ export class Registry {
           record.invalidatedAt,
           record.createdForgetEpoch ?? null,
           record.trackingMode ?? "precise",
+          record.maxParallelRuns ?? null,
         );
       return record;
     }).immediate();
@@ -6990,7 +7000,7 @@ export class Registry {
            SET created_instruction_revision=?,repository_id=?,runtime_session_id=?,
                requested_capabilities_digest=?,repository_root_digest=?,
                generation=?,created_at=?,updated_at=?,bound_epoch=?,invalidated_at=NULL,
-               created_forget_epoch=?,tracking_mode=?
+               created_forget_epoch=?,tracking_mode=?,max_parallel_runs=?
            WHERE session_scope_id=? AND generation=?`,
         )
         .run(
@@ -7005,6 +7015,7 @@ export class Registry {
           record.boundEpoch,
           record.createdForgetEpoch ?? null,
           record.trackingMode ?? "precise",
+          record.maxParallelRuns ?? null,
           record.sessionScopeId,
           expectedGeneration,
         );

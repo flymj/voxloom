@@ -124,8 +124,8 @@ test("Registry schema 61 upgrades account authority without changing existing us
   const upgraded = Registry.open(path);
   cleanups.push(() => upgraded.close());
   expect(upgraded.schemaVersion()).toBe(REGISTRY_SCHEMA_VERSION);
-  // The chain ends at v78: v75 run_policy; v76 text_guards; v77 run_context_manifests; v78 pending_question_bindings.
-  expect(REGISTRY_SCHEMA_VERSION).toBe(78);
+  // The chain ends at v79: v75 run_policy; v76 text_guards; v77 run_context_manifests; v78 pending_question_bindings; v79 max_parallel_runs.
+  expect(REGISTRY_SCHEMA_VERSION).toBe(79);
   expect(upgraded.listPluginAudit({})).toEqual([]);
   const accounts = upgraded.accounts();
   expect(accounts.getUser("owner")?.enabled).toBe(true);

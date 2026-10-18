@@ -220,8 +220,8 @@ test("keeps the foreground session scope stable across Agent revisions", async (
   await dispatcher.tick(2_000);
 
   expect(fixture.runtime.calls.map((call) => call.sessionScopeId)).toEqual([
-    conversationSessionScopeId(installation.installationId, "user"),
-    conversationSessionScopeId(installation.installationId, "user"),
+    conversationSessionScopeId(installation.installationId, "user", "group"),
+    conversationSessionScopeId(installation.installationId, "user", "group"),
   ]);
   expect(fixture.runtime.calls.map((call) => call.instructionRevision)).toEqual([1, 2]);
 });

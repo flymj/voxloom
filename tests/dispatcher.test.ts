@@ -77,8 +77,8 @@ test("one connection streams two explicitly bound group mentions", async () => w
       call.instructions[0],
     ]),
   ).toEqual([
-    [`${conversationSessionScopeId(a.installationId, "user")}`, "Instruction A"],
-    [`${conversationSessionScopeId(b.installationId, "user")}`, "Instruction B"],
+    [`${conversationSessionScopeId(a.installationId, "user", "group")}`, "Instruction A"],
+    [`${conversationSessionScopeId(b.installationId, "user", "group")}`, "Instruction B"],
   ]);
   for (const [index, installation] of [a, b].entries()) {
     expect(fixture.runtime.calls[index]).toMatchObject({
@@ -139,8 +139,8 @@ test("configuration revision keeps the durable foreground Runtime session", asyn
   await dispatcher.tick(1_001);
 
   expect(fixture.runtime.calls.map((call) => call.sessionScopeId)).toEqual([
-    conversationSessionScopeId(installed.installationId, "user"),
-    conversationSessionScopeId(installed.installationId, "user"),
+    conversationSessionScopeId(installed.installationId, "user", "group"),
+    conversationSessionScopeId(installed.installationId, "user", "group"),
   ]);
 });
 
@@ -243,16 +243,11 @@ test("concurrent inbox limit lets different senders in one group start together"
     "alice question",
     "bob question",
   ]);
-  expect(fixture.runtime.calls.map((call) => call.sessionScopeId).sort()).toEqual([
-    conversationSessionScopeId(
-      fixture.registry.findInstallation("dingtalk", "c1", "group-a")!.installationId,
-      "alice",
-    ),
-    conversationSessionScopeId(
-      fixture.registry.findInstallation("dingtalk", "c1", "group-a")!.installationId,
-      "bob",
-    ),
-  ]);
+  // The group owns one Runtime session; the two members' Runs share it and keep their own asker.
+  const sharedScope = fixture.registry.findInstallation("dingtalk", "c1", "group-a")!.installationId + ":foreground";
+  expect(fixture.runtime.calls.map((call) => call.sessionScopeId)).toEqual([sharedScope, sharedScope]);
+  expect(fixture.runtime.calls.map((call) => call.askerSubjectId).sort()).toEqual(["alice", "bob"]);
+  expect(fixture.runtime.calls.map((call) => call.sessionConcurrency)).toEqual([4, 4]);
   releaseAlice();
   await tick;
 });
@@ -2093,7 +2088,7 @@ test("a pinned installation runs its immutable Agent revision", async () => {
   expect(fixture.runtime.calls).toHaveLength(1);
   expect(fixture.runtime.calls[0]?.instructions[0]).toBe("Instruction v1");
   expect(fixture.runtime.calls[0]).toMatchObject({
-    sessionScopeId: conversationSessionScopeId(installed.installationId, "user"),
+    sessionScopeId: conversationSessionScopeId(installed.installationId, "user", "group"),
     instructionRevision: 1,
     requestedCapabilities: ["read"],
   });
@@ -2118,7 +2113,7 @@ test("R12: a conversation run takes its write tools from the Agent's working dir
 
     expect(fixture.runtime.calls).toHaveLength(1);
     expect(fixture.runtime.calls[0]).toMatchObject({
-      sessionScopeId: conversationSessionScopeId(installed.installationId, "user"),
+      sessionScopeId: conversationSessionScopeId(installed.installationId, "user", "group"),
       requestedCapabilities: ["read", "write"],
       knowloomKbs: ["kb_9b2a4a05629b4261a31eafce396d7af5"],
     });
