@@ -201,6 +201,9 @@ export interface PersonalHostOptions {
   hostCapabilities?: inProcess.HostCapabilityProvider[];
 }
 type Final = "completed" | "failed" | "cancelled";
+// Runtime-authored guard reasons only: a failed task may carry bounded evidence,
+// while ordinary failures and completion-gate rejections never publish a body.
+const PARTIAL_FINAL_REASONS = new Set(["no_effective_progress", "run_work_budget_exhausted", "forced_final_synthesis_missing_evidence"]);
 /** One finished-or-parked Runtime execution, whichever path ran it. */
 interface ExecutionOutcome {
   runtimeRunId: string; status: string; resultText: string;
@@ -1275,6 +1278,15 @@ export class PersonalToolsService implements PersonalHttpService {
     this.#note({ userId, requestId: taskId }, step.kind, step.title, step.detail, step.level ?? "info");
   }
 
+  /** Called only after #view verified the owner; require an authoritative failed final, never interim commits. */
+  #partialFinalBody(taskId: string, status: string): string | null {
+    if (status !== "failed") return null;
+    const terminal = this.#runEventLog.terminal(taskId)?.event;
+    if (terminal?.kind !== "terminal" || terminal.code !== "failed" || terminal.resultOutputId === undefined ||
+      !PARTIAL_FINAL_REASONS.has(terminal.reasonCode ?? "")) return null;
+    return this.#runEventLog.finalBody(taskId);
+  }
+
   /** What a channel needs to tell the sender: status, the latest stop reason, the question and the result text. Nothing else. */
   async channelTaskOutcome(userId: string, taskId: string): Promise<{ status: PersonalTaskView["status"]; reason: string | null; question: string | null; resultText: string | null; usedPersonalData: boolean; finishedFinal: "completed" | "failed" | "cancelled" | null; child: ChannelChildAttention | null; mcpConfirmation?: ChannelMcpConfirmation | null; selfConfirmation?: ChannelSelfConfirmation | null }> {
     const view = this.#view(userId, taskId, false);
@@ -1317,7 +1329,7 @@ export class PersonalToolsService implements PersonalHttpService {
       approvalId: pendingSelf.approvalId, kind: pendingSelf.kind, summary: pendingSelf.summary, code: pendingSelf.code, expiresAt: pendingSelf.expiresAt,
       minutes: Math.max(1, Math.ceil((pendingSelf.expiresAt - Date.now()) / 60_000)),
     };
-    return { status: view.status, reason, question: view.question, resultText: view.result?.text ?? null, usedPersonalData, finishedFinal, child, mcpConfirmation, selfConfirmation };
+    return { status: view.status, reason, question: view.question, resultText: view.result?.text ?? this.#partialFinalBody(taskId, view.status), usedPersonalData, finishedFinal, child, mcpConfirmation, selfConfirmation };
   }
 
   /** Shared admission + start of createTask and admitChannelTask. `choose` supplies the policy and the immutable source. */
@@ -1542,6 +1554,7 @@ export class PersonalToolsService implements PersonalHttpService {
    */
   async #execute(tracked: Tracked, input: GenericRunInput): Promise<void> {
     tracked.diagnosticReason = null;
+    tracked.finalBody = null;
     let final: Final = "failed";
     let parked = false;
     // Why the task ended the way it did; recorded on the trace, never part of a view.
@@ -1584,6 +1597,9 @@ export class PersonalToolsService implements PersonalHttpService {
       final = status === "completed" ? "completed" : status === "cancelled" ? "cancelled" : "failed";
       // `partial` is how the Runtime reports a run cut short, most often by the wall-clock limit of the Agent definition.
       reason = final === "completed" ? "completed" : final === "cancelled" ? "runtime_cancelled" : `runtime_${status}`;
+      if (status === "partial" && result.status === "partial" && PARTIAL_FINAL_REASONS.has(tracked.diagnosticReason ?? "")) {
+        try { tracked.finalBody = safeFinalBody(result.resultText); } catch { this.#lostEvents(tracked); }
+      }
       if (final === "completed") {
         const text = safeResult(result.resultText);
         tracked.result = text === null ? null : { text, completedAt: Date.now() };
@@ -2166,7 +2182,7 @@ export class PersonalToolsService implements PersonalHttpService {
     const sink = tracked.sink ?? this.taskEventSink(tracked.requestId, principalAccountId(tracked.authority));
     try {
       // The authoritative completed result can rebuild the final snapshot even when interim batches were lost.
-      const text = final === "completed" ? tracked.finalBody : null;
+      const text = final === "completed" || (final === "failed" && PARTIAL_FINAL_REASONS.has(reason)) ? tracked.finalBody : null;
       await sink?.writeFinal(tracked.streamLost && text === null ? "stream_lost" : final, { taskStatus: final, text, ...(final === "completed" ? {} : { reasonCode: /^[a-z][a-z0-9_]{0,63}$/.test(reason) ? reason : "unexpected_error" }) });
     } catch { this.#lostEvents(tracked); }
     tracked.final = final;

@@ -1000,7 +1000,12 @@ export class ChannelTaskCoordinator {
       terminal = true;
       // A cancelled task's trace reason can land after its status flips; only the owner can cancel, so that is the reason.
       const text = failureText(outcome.reason ?? (status === "cancelled" ? "owner_cancelled" : status), shortId);
-      queued = { key: "failure", kind: "failure", plans: plan("failure", text, text) };
+      // A guard's authoritative partial final is model text: apply the same
+      // public/private policy as an answer, while retaining a failed delivery.
+      const partialBody = status === "failed" ? outcome.resultText : null;
+      queued = { key: "failure", kind: "failure", plans: partialBody === null ? plan("failure", text, text)
+        : deliveryPlan({ conversationKind: kind, kind: "result", tainted, recipientAddressable: addressable,
+          content: { text: `${text}\n\n${partialBody}`, safeText: `${text}\n${safeStatus("result")}` } }) };
     }
     if (queued !== null) {
       // The conversation-facing delivery (no suffix) goes in LAST: a restart treats `result` / `failure` as "finished", so the

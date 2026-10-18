@@ -1600,3 +1600,26 @@ test("R6-3: a group message is always the member's own task with the group insta
   // the result is not public by construction: a group reply goes through the ordinary taint rules, nothing is addressed "as the sharer"
   expect(f.deliveries(id).every((d) => d.audience !== "public")).toBe(true);
 });
+
+for (const conversationKind of ["direct", "group"] as const) {
+  test(`partial final failure body follows existing private policy in ${conversationKind}`, async () => {
+    const f = await fixture({ "PARTIAL-HOLD": "hold" });
+    const w = watched(f);
+    const tasks = { ...w.tasks, channelTaskOutcome: async (user: string, id: string) => ({
+      ...await w.tasks.channelTaskOutcome(user, id), status: "failed" as const, reason: "no_effective_progress", resultText: "PRIVATE VERIFIED EVIDENCE; not completed", usedPersonalData: true,
+    }) };
+    const id = f.submit("PARTIAL-HOLD", { conversationKind });
+    const c = fresh(f.ports({ tasks }));
+    await f.pump(c, () => f.deliveries(id).some(d => d.dedupeKey === "failure"));
+    const privateKey = conversationKind === "group" ? "failure:private" : "failure";
+    expect(f.bodyOf(id, privateKey)).toContain("PRIVATE VERIFIED EVIDENCE");
+    expect(f.bodyOf(id, privateKey)).toContain("no_effective_progress");
+    if (conversationKind === "group") {
+      expect(f.bodyOf(id, "failure")).not.toContain("PRIVATE VERIFIED EVIDENCE");
+      expect(f.deliveries(id).find(d => d.dedupeKey === "failure:private")).toMatchObject({ targetKind: "direct", audience: "initiator" });
+    }
+    expect(f.deliveries(id).some(d => d.kind === "result")).toBe(false);
+    await fresh(f.ports({ tasks })).tick();
+    expect(f.deliveries(id).filter(d => d.dedupeKey === privateKey)).toHaveLength(1);
+  });
+}
