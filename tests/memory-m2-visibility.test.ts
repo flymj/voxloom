@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { dirname } from "node:path";
 
 import { maintainWorkspaces } from "../src/app.ts";
+import { withFeatures } from "../src/config/features.ts";
 import { runCli } from "../src/cli.ts";
 import { Dispatcher } from "../src/dispatch/dispatcher.ts";
 import { DreamService } from "../src/dream/dream-service.ts";
@@ -152,6 +153,16 @@ test("M2-d: hourly cleanup covers retained installations: expired unconfirmed en
   // Expiry writes no tombstone: new evidence may propose the same content again.
   expect(store.memory().create({ origin: "observer", sourceRuntimeRunId: "again", title: "会被清理", content: "会被清理的内容 sweepmarker。",
     learning: { sourceForgetEpoch: 0 }, createdAt: pending.expiresAt! + 2 })).toMatchObject({ outcome: "created" });
+});
+
+test("R13: with group-memory off the hourly cleanup leaves expired unconfirmed entries alone (and cleans them again once the feature is on)", () => {
+  const { fixture, installation, store } = world();
+  const pending = pendingEntry(store, "关闭时不清理", "关闭时不清理的内容 offmarker。", "alice");
+  fixture.registry.unbindInstallation(installation.installationId, installation.revision);
+  withFeatures([], () => maintainWorkspaces(fixture.registry, fixture.workspaceManager, pending.expiresAt! + 1));
+  expect(store.memory().get(pending.candidateId)).toMatchObject({ status: "pending", title: "关闭时不清理" });
+  withFeatures(["group-memory"], () => maintainWorkspaces(fixture.registry, fixture.workspaceManager, pending.expiresAt! + 1));
+  expect(store.memory().get(pending.candidateId)).toMatchObject({ status: "forgotten", title: "" });
 });
 
 test("G1 (b) pre-M4 reuse rules: deactivated, expired or revised after creation, or an older forget epoch → not reusable", () => {

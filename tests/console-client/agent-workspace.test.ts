@@ -111,3 +111,63 @@ test("the operator list keeps 删除 for a stopped Agent and the 平台 Agent ti
   const remove = h.button("删除 Agent"); expect(remove.disabled).toBe(false);
   rowOf(h, first.agentId).dispatch("click"); await tick(); expect(h.button("删除 Agent").disabled).toBe(true);
 });
+
+// ---- R13: the 知识库问答 preset, the 只读 badge ----
+const kbListing = { kbs: [
+  { ref: "kb_alpha", source: "self", sourceId: "self", label: "本账号", kbId: "kb_alpha", name: "产品文档", queryable: true, docs: 4 },
+  { ref: "kb_beta", source: "self", sourceId: "self", label: "本账号", kbId: "kb_beta", name: "运维手册", queryable: true, docs: 2 },
+] };
+const TEMPLATE = "只根据已绑定的知识库回答；知识库里没有的内容请直接说明没有，不要猜测，也不要使用外部信息。";
+
+test("R13: the create drawer offers 通用 / 知识库问答; the latter shows the KB selection first, pre-fills the instructions and creates a read-only Agent", async () => {
+  const h = await list({ transport: path => path.endsWith("/knowledge/visible") ? Promise.resolve(Response.json(kbListing)) : undefined });
+  h.button("创建 Agent").click(); await tick();
+  const preset = h.byId("create-preset");
+  expect(preset.querySelectorAll("option").map((option: any) => option.textContent)).toEqual(["通用", "知识库问答"]);
+  expect(preset.value).toBe("general");
+  expect(h.byId("create-kb").hidden).toBe(true);
+  expect(h.byId("create-instructions").value).toBe("");
+  h.input("create-preset", "kb", "change"); await tick(); await tick();
+  expect(h.byId("create-kb").hidden).toBe(false);
+  expect(h.byId("create-instructions").value).toBe(TEMPLATE);
+  // The KB selection comes before the name field in the drawer.
+  const order = h.root.ownerDocument.body.querySelectorAll("*").map((node: any) => node.id);
+  expect(order.indexOf("create-kb")).toBeGreaterThan(-1);
+  expect(order.indexOf("create-kb")).toBeLessThan(order.indexOf("create-displayName"));
+  const boxes = h.root.ownerDocument.body.querySelectorAll("input").filter((node: any) => node.name === "kb-ref");
+  expect(boxes.map((node: any) => node.value)).toEqual(["kb_alpha", "kb_beta"]);
+  boxes[0].checked = true; boxes[0].dispatch("change");
+  // The template stays editable.
+  h.input("create-instructions", TEMPLATE + " 回答用中文。");
+  h.input("create-displayName", "文档问答"); h.input("create-modelId", "fake-model", "change");
+  h.root.ownerDocument.body.querySelectorAll("button").filter((node: any) => node.textContent === "创建 Agent").at(-1)!.click(); await tick(); await tick();
+  const post = h.calls.find(call => call.init.method === "POST" && call.path.endsWith("/agents"))!;
+  expect(post.body).toMatchObject({ displayName: "文档问答", readOnly: true, knowloomKbs: ["kb_alpha"], instructions: TEMPLATE + " 回答用中文。" });
+  expect(post.body.workspaceDirectories.every((entry: any) => entry.access === "read_only")).toBe(true);
+  logout(h);
+});
+
+test("R13: switching the preset back to 通用 clears an untouched template and creates a normal Agent", async () => {
+  const h = await list({ transport: path => path.endsWith("/knowledge/visible") ? Promise.resolve(Response.json(kbListing)) : undefined });
+  h.button("创建 Agent").click(); await tick();
+  h.input("create-preset", "kb", "change"); await tick();
+  h.input("create-preset", "general", "change"); await tick();
+  expect(h.byId("create-kb").hidden).toBe(true);
+  expect(h.byId("create-instructions").value).toBe("");
+  h.input("create-displayName", "Plain"); h.input("create-modelId", "fake-model", "change");
+  h.root.ownerDocument.body.querySelectorAll("button").filter((node: any) => node.textContent === "创建 Agent").at(-1)!.click(); await tick(); await tick();
+  const post = h.calls.find(call => call.init.method === "POST" && call.path.endsWith("/agents"))!;
+  expect(post.body).toMatchObject({ readOnly: false });
+  expect(post.body.workspaceDirectories.some((entry: any) => entry.access === "read_write")).toBe(true);
+  logout(h);
+});
+
+test("R13: the Agent list marks a read-only Agent with a 只读 badge (and only that one)", async () => {
+  const qa = fakeAgent({ agentId: "qa", displayName: "Docs QA", readOnly: true, workspaceDirectories: [{ kind: "home", path: "", access: "read_only", isDefault: true }] });
+  const h = await harness({ agents: [first, qa] }); await h.login("agents"); await tick(); await tick();
+  expect(rowOf(h, "qa").textContent).toContain("只读");
+  expect(rowOf(h, first.agentId).textContent).not.toContain("只读");
+  rowOf(h, "qa").dispatch("click"); await tick();
+  expect(h.root.textContent).toContain("只读问答");
+  logout(h);
+});

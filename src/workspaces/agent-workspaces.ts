@@ -146,12 +146,12 @@ function existingRealPath(path: string): string {
   }
 }
 
-export function agentWorkspaceRunScope(paths: VoxLoomPaths, agent: WorkspaceAgent, decision: WorkspaceWriteDecision): AgentWorkspaceRunScope {
+export function agentWorkspaceRunScope(paths: VoxLoomPaths, agent: WorkspaceAgent & { readOnly?: boolean | undefined }, decision: WorkspaceWriteDecision): AgentWorkspaceRunScope {
   const directories = resolveAgentWorkspaces(paths, agent).map((directory) => ({ ...directory, path: existingRealPath(directory.path) }));
   const repositories = directories.map((directory) => ({
     repositoryId: directory.id,
     rootPath: directory.path,
-    accessMode: directory.access === "read_write" && decision.allowed ? "controlled_write" as const : "read_only" as const,
+    accessMode: directory.access === "read_write" && decision.allowed && agent.readOnly !== true ? "controlled_write" as const : "read_only" as const,
   }));
   const fallback = directories[0]!;
   const primary = directories.find((directory) => directory.isDefault) ?? fallback;

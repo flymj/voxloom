@@ -49,6 +49,7 @@ function agent(name: string, id = crypto.randomUUID()): AgentDefinition {
     a2aPublished: false,
     workspaceDirectories: [{ kind: "home", path: "", access: "read_write", isDefault: true }],
     mcpServers: [],
+    readOnly: false,
     thinkingEffort: null,
     limits: {
       maxConcurrentTasks: null,

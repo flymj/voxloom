@@ -270,3 +270,74 @@ describe("coding-pipeline", () => {
     }
   });
 });
+
+describe("group-memory", () => {
+  async function console() {
+    const dir = root();
+    const host = await startAdminConsole({ paths: resolvePaths(dir), port: 0, runtimeConfig: async () => ({ ok: true }) });
+    cleanups.push(() => host.stop());
+    const call = (method: string, path: string, body?: unknown) => fetch(host.origin + path, {
+      method, headers: { authorization: `Bearer ${host.token}`, origin: host.origin, "content-type": "application/json" }, ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    });
+    return { call };
+  }
+
+  test("is a registered feature that the default build leaves off", async () => {
+    const { FEATURES, MAIN_LINE, parseFeatures } = await import("../src/config/features.ts");
+    expect(FEATURES).toContain("group-memory");
+    expect(MAIN_LINE).not.toContain("group-memory");
+    expect(parseFeatures("group-memory")).toEqual(["group-memory"]);
+  });
+
+  test("its admin routes (candidates, Dream journal) answer 404 feature_disabled when off and pass the gate when on", async () => {
+    const { call } = await console();
+    const routes: Array<[string, string]> = [
+      ["PATCH", "/api/admin/v1/installations/i1/knowledge/candidates/c1"],
+      ["POST", "/api/admin/v1/installations/i1/knowledge/candidates/c1/confirm"],
+      ["POST", "/api/admin/v1/installations/i1/knowledge/candidates/c1/reject"],
+      ["GET", "/api/admin/v1/installations/i1/dream-journal"],
+    ];
+    await withFeatures(["routines", "ops", "teams"], async () => {
+      for (const [method, path] of routes) {
+        const response = await call(method, path, method === "GET" ? undefined : { expectedRevision: 1 });
+        expect({ path, status: response.status }).toEqual({ path, status: 404 });
+        expect(await response.json()).toMatchObject({ code: "feature_disabled", feature: "group-memory", message: FEATURE_DISABLED_MESSAGE });
+      }
+    });
+    await withFeatures(["group-memory"], async () => {
+      for (const [method, path] of routes) {
+        const response = await call(method, path, method === "GET" ? undefined : { expectedRevision: 1 });
+        expect(await response.json()).not.toMatchObject({ code: "feature_disabled" });
+      }
+    });
+  });
+
+  test("knowledge candidate|forget|forget-report|digest|member-setting|action and conversation memory-steward|memory-prompts exit 2 when off; KB commands are not gated", async () => {
+    const dir = root();
+    await withFeatures([], async () => {
+      for (const argv of [
+        ["knowledge", "candidate", "list", "--installation", "i"], ["knowledge", "forget", "--installation", "i", "--subject", "a"], ["knowledge", "forget-report", "--installation", "i"],
+        ["knowledge", "digest", "list", "--installation", "i"], ["knowledge", "member-setting", "--installation", "i", "--actor", "a", "--reply-language", "zh"],
+        ["knowledge", "action", "list", "--installation", "i"], ["conversation", "memory-steward", "list", "--installation", "i"], ["conversation", "memory-prompts", "--installation", "i"],
+      ]) {
+        const result = await runCli(["--data-dir", dir, ...argv]);
+        expect({ argv, code: result.code, stderr: result.stderr }).toEqual({ argv, code: 2, stderr: FEATURE_DISABLED_MESSAGE });
+      }
+      expect((await runCli(["--data-dir", dir, "init"])).code).toBe(0);
+      for (const argv of [["knowledge", "list"], ["knowledge", "source", "list"]]) {
+        expect((await runCli(["--data-dir", dir, ...argv])).stderr).not.toBe(FEATURE_DISABLED_MESSAGE);
+      }
+    });
+    await withFeatures(["group-memory"], async () => {
+      expect((await runCli(["--data-dir", dir, "knowledge", "candidate", "list", "--installation", "i"])).stderr).not.toBe(FEATURE_DISABLED_MESSAGE);
+    });
+  });
+
+  test("AppHost starts no Dream scheduler (and with it no digest or memory lifecycle tick) without the feature", async () => {
+    const { AppHost } = await import("../src/app.ts");
+    const off = await withFeatures([], () => AppHost.start(resolvePaths(root()), { workbench: { hostname: "127.0.0.1", port: 0 } }));
+    try { expect(off.groupMemoryStarted).toBe(false); } finally { await off.close(); }
+    const on = await withFeatures(["group-memory"], () => AppHost.start(resolvePaths(root()), { workbench: { hostname: "127.0.0.1", port: 0 } }));
+    try { expect(on.groupMemoryStarted).toBe(true); } finally { await on.close(); }
+  });
+});

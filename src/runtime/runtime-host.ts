@@ -1,3 +1,4 @@
+import { featureEnabled } from "../config/features.ts";
 import { GroupSkillRunStore, resolveSkillRunAuthority } from "../skills/group-skill-run-store.ts";
 import { currentGroupSkillGrants, groupSkillInstallAccount, groupSkillInstallArgsSchema, groupSkillInstallResult, installGroupLibrarySkill, type GroupSkillInstallScope } from "../skills/group-skill-install.ts";
 import { PLATFORM_OWNER_ACCOUNT_ID } from "../accounts/personal-tools/channel-ledger.ts";
@@ -221,6 +222,8 @@ export interface GenericRunInput {
   externalMcp?: McpRunGrant;
   /** The Agent's mounted MCP server ids, read by the parent to issue a grant; never forwarded to or honoured by a Runtime. */
   mcpServers?: readonly string[];
+  /** R13: the Agent is read-only; the parent mounts its MCP servers under a read ceiling and offers no plugin actions. Never forwarded. */
+  readOnly?: boolean;
   agentId?: string;
   skills?: readonly AgentSkillRef[];
   /**
@@ -844,7 +847,8 @@ export class RuntimeHost implements CodingRuntimePort {
       const workspaces = options.workspaces ?? new WorkspaceManager(options.paths.workspacesDir);
       if (options.sessionStore instanceof Registry) {
         runtimeOptions.hostCapabilities = [
-          createGroupMemoryProvider(new GroupMemoryBroker({ registry: options.sessionStore, workspaces })),
+          // R13: the group_memory tool exists only in a build with the `group-memory` feature.
+          ...(featureEnabled("group-memory") ? [createGroupMemoryProvider(new GroupMemoryBroker({ registry: options.sessionStore, workspaces }))] : []),
           createRobotPushProvider(new RobotPushBroker({
             registry: options.sessionStore,
             ...(options.knownSecrets === undefined ? {} : { knownSecrets: options.knownSecrets }),
@@ -2303,6 +2307,7 @@ export class RuntimeHost implements CodingRuntimePort {
    */
   #groupMemoryGrant(input: GenericRunInput, clientRequestId: string):
     { binding: inProcess.HostCapabilityBinding; instruction: string } | undefined {
+    if (!featureEnabled("group-memory")) return undefined;
     if (input.hostGrant === undefined || input.chatIsolation === true || input.agentId === undefined || !(this.#sessionStore instanceof Registry)) return undefined;
     if (input.hostGrant.capabilities !== undefined) return undefined; // a Chat push-intent run gets robot_push only
     if (input.hostGrant.source !== "conversation" && input.hostGrant.source !== "coding_task") return undefined;

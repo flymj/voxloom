@@ -1017,4 +1017,26 @@ describe("R6-2 group routing: reads with the sharer, writes with yourself", () =
     // No intake of either sender carries a capability source any more.
     for (const row of w.ledger.listIntake({ limit: 20 })) expect("capabilitySource" in row).toBe(false);
   });
+
+  test("(f) R13: a read-only Agent never produces a task and never requests write, for a registered member, an open sender and a shared-plugin group alike", async () => {
+    const w = await groupSelfRunWorld(cleanups);
+    const current = w.f.registry.getInstallation(w.installation.installationId)!;
+    const shared = w.f.registry.setInstallationGroupSharing(current.installationId, { mode: "account", sourceAccountId: SHARE_SOURCE, pluginIds: ["a1"] }, current.revision, "operator");
+    const agent = w.f.registry.getAgent(shared.agentId)!;
+    w.f.registry.updateAgent(agent.agentId, agent.revision, { readOnly: true, workspaceDirectories: [{ kind: "home", path: "", access: "read_only", isDefault: true }] });
+    const registered = await w.send("m1", "清空数据", REGISTERED_STAFF);
+    const open = await w.send("m2", "清空数据", OPEN_STAFF);
+    for (let i = 0; i < 10; i += 1) { await w.coordinator.tick(); await Bun.sleep(10); }
+    expect(w.ledger.listIntake({ limit: 20 })).toEqual([]);
+    expect(w.dispatches).toHaveLength(0);
+    expect(w.f.runtime.calls).toHaveLength(2);
+    for (const run of w.f.runtime.calls) {
+      expect(run.requestedCapabilities).toEqual(["read"]);
+      expect(run.hostGrant).toBeUndefined();
+      expect(run).not.toHaveProperty("pluginResources");
+    }
+    for (const sent of [registered, open]) {
+      expect(w.groupTrace(sent.inboxId).find(step => step.kind === "route.decided")?.detail).toEqual({ route: "shared_read", reason: "agent_read_only" });
+    }
+  });
 });

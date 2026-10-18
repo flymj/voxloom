@@ -53,3 +53,15 @@ test("the operator default is read fresh by the root and snapshotted into accoun
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("R13: a read-only Agent resolves inherit (and no installation) to off; an installation on still wins; off and an inactive binding stay off", () => {
+  const base = { hostSupports: true, bindingActive: true, agentReadOnly: true } as const;
+  expect(resolveWebAccess({ ...base, settingsEnabled: true, installation: "inherit" })).toEqual({ effective: false, source: "agent_read_only" });
+  expect(resolveWebAccess({ ...base, settingsEnabled: true, installation: null })).toEqual({ effective: false, source: "agent_read_only" });
+  expect(resolveWebAccess({ ...base, settingsEnabled: true, installation: "on" })).toEqual({ effective: true, source: "installation" });
+  expect(resolveWebAccess({ ...base, settingsEnabled: true, installation: "off" })).toEqual({ effective: false, source: "installation" });
+  expect(resolveWebAccess({ ...base, settingsEnabled: true, installation: "on", bindingActive: false })).toEqual({ effective: false, source: "binding_inactive" });
+  // Not read-only: unchanged behaviour.
+  expect(resolveWebAccess({ settingsEnabled: true, installation: "inherit", hostSupports: true, bindingActive: true })).toEqual({ effective: true, source: "settings" });
+  expect(resolveWebAccess({ settingsEnabled: true, installation: "inherit", hostSupports: true, bindingActive: true, agentReadOnly: false })).toEqual({ effective: true, source: "settings" });
+});

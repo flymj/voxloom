@@ -97,6 +97,11 @@ function foldKnowloomInput(value: unknown): unknown {
     });
   }
   delete record.knowloomKb;
+  // R13: a read-only Agent's default home is read-only too (an explicit read_write entry is rejected by validation).
+  if (record.readOnly === true && (record.workspaceDirectories === undefined
+    || (Array.isArray(record.workspaceDirectories) && record.workspaceDirectories.length === 0))) {
+    record.workspaceDirectories = [{ kind: "home", path: "", access: "read_only", isDefault: true }];
+  }
   return record;
 }
 
@@ -216,6 +221,8 @@ export const agentCreateObjectSchema = z
     workspaceDirectories: agentWorkspaceDirectoriesSchema,
     // Ids of settings `mcpServers` entries this Agent may mount (existence is checked where the write happens).
     mcpServers: agentMcpServersSchema,
+    // R13: a read-only (Q&A) Agent answers from knowledge; it never writes, runs plugin actions or runs tasks.
+    readOnly: z.boolean().default(false),
   })
   .strict();
 
@@ -241,9 +248,18 @@ function validateAgentKindIdentity(
     a2aPublished: boolean;
     skills: AgentSkillRef[];
     thinkingEffort: z.infer<typeof thinkingEffortSchema> | null;
+    readOnly: boolean;
+    workspaceDirectories: AgentWorkspaceDirectory[];
   },
   ctx: z.RefinementCtx,
 ): void {
+  if (value.readOnly && value.workspaceDirectories.some(entry => entry.access !== "read_only")) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ["workspaceDirectories"],
+      message: `${READ_ONLY_AGENT_CODE}: a read-only Agent may only have read_only working directories`,
+    });
+  }
   if (value.a2aPublished && value.kind !== "local") {
     ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["a2aPublished"], message: "only a local Agent may be published over A2A" });
   }
@@ -313,6 +329,11 @@ function validateAgentKindIdentity(
     });
   }
 }
+
+export const READ_ONLY_AGENT_CODE = "read_only_agent";
+
+/** R13 preset 「知识库问答」: the instruction template (the Console keeps an equal copy). */
+export const KB_QA_INSTRUCTIONS = "只根据已绑定的知识库回答；知识库里没有的内容请直接说明没有，不要猜测，也不要使用外部信息。";
 
 export const agentCreateSchema = z.preprocess(
   foldKnowloomInput,

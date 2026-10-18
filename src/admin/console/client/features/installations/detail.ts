@@ -1,5 +1,6 @@
 import type { FeatureContext } from "../types.ts";
 import { createConversationKnowledge } from "../knowledge/index.ts";
+import { featureOn } from "../../core/features.ts";
 import { button, el, field, note, select } from "../../ui/dom.ts";
 import { foldSection, statusBadge } from "../../ui/index.ts";
 import { createBindingForm, type BindingData } from "./binding.ts";
@@ -135,11 +136,13 @@ export function buildSessionDetail(o: DetailOptions) {
   }
 
   // --- 群知识 ---------------------------------------------------------------------------------------------------
-  const knowledgeFold = fold("knowledge", "群知识", () => "动态经验 · 静态知识", false, () => {
+  // R13: group knowledge (candidates, digests, stewards) is the `group-memory` feature; without it the fold is not offered at all.
+  const groupMemory = featureOn("group-memory");
+  const knowledgeFold = groupMemory ? fold("knowledge", "群知识", () => "动态经验 · 静态知识", false, () => {
     knowledge = createConversationKnowledge(ctx, { installationId: item.installationId, conversationId: row.name, state: item.state });
-    knowledgeFold.body.append(knowledge.node);
+    knowledgeFold!.body.append(knowledge.node);
     void knowledge.refresh();
-  });
+  }) : null;
 
   // --- 群共享 ---------------------------------------------------------------------------------------------------
   const sharedMode = item.groupShareMode ?? (parseSharedMcp(item.sharedMcp).length ? "mcp" : "none");
@@ -154,13 +157,13 @@ export function buildSessionDetail(o: DetailOptions) {
   }
 
   // --- 自省日志 -------------------------------------------------------------------------------------------------
-  const journalFold = fold("journal", "自省日志", () => "", false, () => {
-    journalFold.body.append(note("正在读取…"));
+  const journalFold = !groupMemory ? null : fold("journal", "自省日志", () => "", false, () => {
+    journalFold!.body.append(note("正在读取…"));
     void (async () => {
       try {
         const data = await ctx.request("/installations/" + encodeURIComponent(item.installationId) + "/dream-journal") as DreamJournal;
-        if (alive()) journalFold.body.replaceChildren(dreamJournal(data));
-      } catch (error) { if (alive()) journalFold.body.replaceChildren(note("自省日志读取失败：" + explain(error))); }
+        if (alive()) journalFold!.body.replaceChildren(dreamJournal(data));
+      } catch (error) { if (alive()) journalFold!.body.replaceChildren(note("自省日志读取失败：" + explain(error))); }
     })();
   });
 

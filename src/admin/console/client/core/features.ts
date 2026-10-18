@@ -5,7 +5,7 @@
  */
 export type ClientFeature =
   | "channel:feishu" | "channel:pzone" | "channel:chat" | "channel:board"
-  | "a2a" | "qca" | "teams" | "announcements" | "routines" | "ops" | "coding-pipeline";
+  | "a2a" | "qca" | "teams" | "announcements" | "routines" | "ops" | "coding-pipeline" | "group-memory";
 
 let enabled: ReadonlySet<string> | null = null;
 const listeners = new Set<() => void>();

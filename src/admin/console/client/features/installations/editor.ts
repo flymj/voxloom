@@ -1,6 +1,7 @@
 import type { Provider } from "../connections/model.ts";
 import type { FeatureContext, FeaturePage } from "../types.ts";
 import { createWorkflowScope, type WorkflowResource } from "../../core/workflow.ts";
+import { featureOn } from "../../core/features.ts";
 import { button, el, note, status } from "../../ui/dom.ts";
 import { createFeatureForm, type FeatureFormDefinition, type FormField, type FormValues } from "../../ui/feature-form.ts";
 import { bindingBody, parseInstallationMutation, pinVersions, type Agent, type Conversation, type Installation } from "./model.ts";
@@ -31,7 +32,8 @@ export function installationEditorDefinition({ agents, item, preselect, conversa
     { key: "agentId", label: "Agent", required: true, kind: "select", options: [["", "请选择 Agent"], ...candidates.map(a => [a.agentId, a.displayName] as [string, string])] },
     { key: "agentRevisionPolicy", label: "Agent 修订策略", fold: "advanced", kind: "select", options: [["follow_latest", "跟随最新"], ["pinned", "固定修订"]] },
     { key: "pinnedAgentRevision", label: "固定版本", fold: "advanced", kind: "select", options: pins, hint: "仅固定修订时生效；保留原版本，升级须显式选择当前修订。" },
-    { key: "dreamTimeOverride", label: "梦境时刻覆盖", fold: "advanced", hint: "留空继承；none 关闭；HH:mm 覆盖。回复模式和网页访问另行设置。" },
+    // R13: the dream time belongs to the `group-memory` feature; without it the field is not offered (the stored value stays).
+    ...(featureOn("group-memory") ? [{ key: "dreamTimeOverride", label: "梦境时刻覆盖", fold: "advanced" as const, hint: "留空继承；none 关闭；HH:mm 覆盖。回复模式和网页访问另行设置。" }] : []),
   ];
   if (fixed) {
     fields.splice(0, item ? 1 : 3,
@@ -43,7 +45,7 @@ export function installationEditorDefinition({ agents, item, preselect, conversa
   const definition: FeatureFormDefinition = {
     id: "installation", title: item ? "更换绑定" : "绑定新会话", fields, initial, saveLabel: "保存绑定",
     // R9: revision policy and the dream time are low-frequency operator settings; the agent stays at the top.
-    folds: { advanced: { title: "高级", summary: v => [v.agentRevisionPolicy === "pinned" ? "固定修订" : "跟随最新", ...(String(v.dreamTimeOverride ?? "").trim() ? ["梦境 " + String(v.dreamTimeOverride).trim()] : [])].join(" · ") } },
+    folds: { advanced: { title: "高级", summary: v => [v.agentRevisionPolicy === "pinned" ? "固定修订" : "跟随最新", ...(featureOn("group-memory") && String(v.dreamTimeOverride ?? "").trim() ? ["梦境 " + String(v.dreamTimeOverride).trim()] : [])].join(" · ") } },
     validate: values => {
       const v = targetValues(values);
       if (!item && (!conversations().some(c => c.connectionId === v.connectionId && c.conversationId === v.conversationId) || installations().some(i => i.connectionId === v.connectionId && i.conversationId === v.conversationId))) return "请选择尚未绑定的已发现会话；已有绑定请更换绑定。";

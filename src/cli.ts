@@ -28,7 +28,7 @@ import type {
   ThinkingEffort,
   Provider,
 } from "./domain.ts";
-import { thinkingEffortSchema } from "./domain.ts";
+import { KB_QA_INSTRUCTIONS, thinkingEffortSchema } from "./domain.ts";
 import { runDoctor } from "./doctor.ts";
 import { FEATURE_DISABLED_MESSAGE, describeFeatures, enabledFeatures, featureEnabled, providerEnabled, type Feature } from "./config/features.ts";
 import type { CodingTaskStatus } from "./coding/task-model.ts";
@@ -121,7 +121,8 @@ const HELP = `Usage:
   voxloom [--data-dir PATH] plugin enable ID --version VERSION --expected-revision N [--json]
   voxloom [--data-dir PATH] plugin disable|remove ID --expected-revision N [--json]
   voxloom [--data-dir PATH] init [--json]
-  voxloom [--data-dir PATH] agent add --name NAME --model MODEL [--instructions TEXT] [--thinking-effort auto|none|minimal|low|medium|high|xhigh|max|ultra|default] [--knowloom-kb KB[,KB...]] [--mcp-server ID[,ID...]|none] [--dream-time HH:mm|none] [--memory-model MODEL|none] [--disclose-knowledge-sources true|false] [--disclose-code-paths true|false] [limits] [--json]
+  voxloom [--data-dir PATH] agent add --name NAME --model MODEL [--read-only] [--preset kb|general] [--instructions TEXT] [--thinking-effort auto|none|minimal|low|medium|high|xhigh|max|ultra|default] [--knowloom-kb KB[,KB...]] [--mcp-server ID[,ID...]|none] [--dream-time HH:mm|none] [--memory-model MODEL|none] [--disclose-knowledge-sources true|false] [--disclose-code-paths true|false] [limits] [--json]
+  voxloom [--data-dir PATH] agent add|update ... [--read-only|--no-read-only]  # a read-only Agent only answers questions (every sender, group or direct): no tasks, no writes, no plugin actions, MCP read tools only, web off unless the conversation turns it on; all working directories must be read_only (lowered automatically). --preset kb = --read-only + the 「知识库问答」 instruction template (use with --knowloom-kb)
   voxloom [--data-dir PATH] agent list|show|update|enable|disable [options] [--skills NAME[,NAME...]] [--json]
   voxloom [--data-dir PATH] agent update --agent ID --expected-revision N [config options] [--ack KEY ...] [--dry-run] [--json]  # changes that widen capabilities (new KB/skill/MCP server, wider PZone, a2a publish, model, higher effort/limits, ...) need each key acknowledged with --ack; without it a preview is printed with the exact --ack flags, nothing is written, exit 3; --dry-run only previews (exit 0)
   voxloom [--data-dir PATH] agent revisions ID [--limit N] [--json]  # revision history, newest first: revision, time, source (CLI/console/assistant/restore), changed keys
@@ -332,7 +333,25 @@ const AGENT_CONFIG_OPTIONS = [
   "--max-tool-calls",
   "--workspace-dirs",
   "--mcp-server",
+  "--preset",
 ] as const;
+
+// R13 flags of `agent add|update`: --read-only / --no-read-only (and the --preset kb template, which implies --read-only).
+const AGENT_READ_ONLY_FLAGS = ["--read-only", "--no-read-only"] as const;
+function agentReadOnlyFlag(options: ParsedOptions): boolean | undefined {
+  const on = options.flags.has("--read-only"), off = options.flags.has("--no-read-only");
+  if (on && off) throw new Error("--read-only and --no-read-only cannot be used together");
+  if (on) return true;
+  if (off) return false;
+  return undefined;
+}
+function agentPreset(options: ParsedOptions): "kb" | undefined {
+  const raw = options.values.get("--preset");
+  if (raw === undefined) return undefined;
+  if (raw === "kb") return "kb";
+  if (raw === "general") return undefined;
+  throw new Error("--preset must be kb or general");
+}
 
 // A value rather than a bare flag, so `agent update` can tell "leave it alone"
 // from "turn it off".
@@ -586,7 +605,7 @@ async function agentCommand(
 ): Promise<CliResult> {
   const action = args[0] ?? "";
   if (action === "add") {
-    const options = parseOptions(args.slice(1), AGENT_CONFIG_OPTIONS);
+    const options = parseOptions(args.slice(1), AGENT_CONFIG_OPTIONS, AGENT_READ_ONLY_FLAGS);
     if ((options.values.get("--skills") ?? "").trim() !== "") {
       throw new Error("Create the Agent first, then install its skills and select them with agent update --skills");
     }
@@ -601,7 +620,11 @@ async function agentCommand(
       displayName: required(options, "--name"),
       modelId: required(options, "--model"),
     };
-    const instructions = options.values.get("--instructions");
+    const preset = agentPreset(options);
+    const readOnly = agentReadOnlyFlag(options) ?? (preset === "kb" ? true : undefined);
+    if (readOnly === true) input.readOnly = true;
+    // --preset kb applies the 「知识库问答」 template unless --instructions says otherwise.
+    const instructions = options.values.get("--instructions") ?? (preset === "kb" ? KB_QA_INSTRUCTIONS : undefined);
     if (instructions !== undefined) input.instructions = instructions;
     const memoryModelId = agentMemoryModel(options);
     if (memoryModelId !== undefined) input.memoryModelId = memoryModelId;
@@ -644,8 +667,17 @@ async function agentCommand(
       "--agent",
       "--expected-revision",
       ...AGENT_CONFIG_OPTIONS,
-    ], ["--dry-run"]);
+    ], ["--dry-run", ...AGENT_READ_ONLY_FLAGS]);
     const patch: Partial<AgentCreateInput> = {};
+    if (options.values.has("--preset")) throw new Error("--preset applies to agent add only; use --read-only on update");
+    const updateReadOnly = agentReadOnlyFlag(options);
+    if (updateReadOnly !== undefined) {
+      patch.readOnly = updateReadOnly;
+      // Turning read-only on lowers every working directory to read_only in the same write (unless the caller gave the full list).
+      if (updateReadOnly && !options.values.has("--workspace-dirs")) {
+        patch.workspaceDirectories = admin.agent(required(options, "--agent")).workspaceDirectories.map((entry) => ({ ...entry, access: "read_only" as const }));
+      }
+    }
     if (options.values.has("--skills")) {
       const names = (options.values.get("--skills") ?? "").split(",").map((name) => name.trim()).filter(Boolean);
       patch.skills = admin.resolveAgentSkills(required(options, "--agent"), names);
@@ -2934,6 +2966,9 @@ function cliCommandFeature(command: string, args: readonly string[]): Feature | 
     return "routines";
   }
   if (command === "announcement") return "announcements";
+  // R13: candidates, forget, digests, actions and member settings are the group-memory feature; KB search/import/sources are not.
+  if (command === "knowledge" && ["candidate", "forget", "forget-report", "member-setting", "action", "digest"].includes(args[0] ?? "")) return "group-memory";
+  if ((command === "conversation" || command === "group") && (args[0] === "memory-steward" || args[0] === "memory-prompts")) return "group-memory";
   if (command === "my" && args[0] === "team") return "teams";
   const flags = args.filter((arg) => arg.startsWith("--"));
   if (command === "integrations" && flags.some((flag) => flag.startsWith("--qca-"))) return "qca";

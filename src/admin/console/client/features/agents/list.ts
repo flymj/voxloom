@@ -46,6 +46,8 @@ export function createAgentList(filters: ListFilters, actions: {
       { key: "name", label: "名称", render: agent => {
         const cell = el("div", "va-list-name"), text = el("div");
         text.append(el("strong", "", agent.displayName), el("span", "muted", agent.serviceProfile.tagline || agent.serviceProfile.specialty || ""));
+        // R13: a read-only (Q&A) Agent is marked in the list.
+        if (agent.readOnly) text.append(statusBadge("neutral", "只读"));
         cell.append(servicePortrait(agent.serviceProfile.portrait), text); return cell;
       } },
       { key: "state", label: "状态", render: agent => statusBadge(agent.enabled ? "ok" : "neutral", agent.enabled ? "已启用" : "已停用") },
@@ -94,11 +96,11 @@ export function createAgentList(filters: ListFilters, actions: {
     if (!agent) { detailHost.replaceChildren(el("p", "vl-empty-text va-list-placeholder", "选择左侧的 Agent 查看概要。")); return; }
     const head = el("div", "va-detail-head"), titleBox = el("div");
     titleBox.append(el("h2", "", agent.displayName), el("p", "muted", agent.kind === "local" ? agent.modelId : kindName(agent.kind)));
-    head.append(servicePortrait(agent.serviceProfile.portrait), titleBox, statusBadge(agent.enabled ? "ok" : "neutral", agent.enabled ? "已启用" : "已停用"));
+    head.append(servicePortrait(agent.serviceProfile.portrait), titleBox, statusBadge(agent.enabled ? "ok" : "neutral", agent.enabled ? "已启用" : "已停用"), ...(agent.readOnly ? [statusBadge("neutral", "只读")] : []));
     const props = el("dl", "properties");
     const count = actions.sessionCount?.(agent.agentId);
     const rows: Array<[string, string]> = [
-      ["类型", kindText(agent)], ["Skill", agent.skills.length ? `${agent.skills.length} 个 · ${agent.skills.map(skill => skill.name).join("、")}` : "未启用"],
+      ["类型", kindText(agent) + (agent.readOnly ? " · 只读问答" : "")], ["Skill", agent.skills.length ? `${agent.skills.length} 个 · ${agent.skills.map(skill => skill.name).join("、")}` : "未启用"],
       ["MCP", `${agent.mcpServers?.length ?? 0} 个`], ["知识库", agent.knowloomKbs.length ? `${agent.knowloomKbs.length} 个` : "未关联"],
       ...(actions.sessionCount ? [["用于会话", count === null || count === undefined ? "—" : `${count} 个`] as [string, string]] : []),
       ["修订", "v" + agent.revision], ...(agent.kind === "local" ? [["对外发布（A2A）", agent.a2aPublished ? "已发布" : "未发布"] as [string, string]] : []),

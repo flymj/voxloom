@@ -5,6 +5,7 @@ import { dirname, join } from "node:path";
 import { inProcess, type llmGateway } from "@aerie/agent-core";
 
 import { resolvePaths } from "../src/config/paths.ts";
+import { withFeatures } from "../src/config/features.ts";
 import { foregroundMemorySessionGuard } from "../src/dispatch/dispatcher.ts";
 import {
   createGroupMemoryProvider,
@@ -380,4 +381,18 @@ test("M6 + M5 👎: the reverse lookup also covers entries the answer read throu
   });
   expect(h.store.memoryActions().list()).toEqual([expect.objectContaining({ action: "retire", source: "feedback",
     targets: [{ candidate_id: entry.candidateId, revision: entry.revision }] })]);
+}, 60_000);
+
+test("R13 group-memory off: the run gets no group_memory tool, no instruction and no grant row; a tool call fails", async () => {
+  await withFeatures([], async () => {
+    const h = await harness();
+    const { inbox, result, admission } = await h.turn("recall", "端口是多少", { name: "group_memory.recall", args: { query: "portfalcon" } });
+    expect(result.status).toBe("completed");
+    const serialized = JSON.stringify(h.requests.filter(item => item.label === "recall").map(item => item.request));
+    expect(JSON.stringify(h.requests.filter(item => item.label === "recall").map(item => item.request.tool_schemas))).not.toContain("group_memory");
+    expect(serialized).not.toContain("群记忆工具（group_memory）");
+    expect(h.toolResults("recall").map(item => item.status)).toEqual(["failed"]);
+    expect(h.fixture.registry.getHostCapabilityGrant(admission!.clientRequestId, GROUP_MEMORY_CAPABILITY)).toBeNull();
+    expect(inbox).toBeTruthy();
+  });
 }, 60_000);

@@ -137,11 +137,13 @@ import {
 } from "../channels/workbench/team.ts";
 
 /** R6-2: why a message took the self-task or the shared read-only route (trace `route.decided`). */
-type RouteReason = "sender_registered" | "sender_provisionable" | "sender_open" | "provision_disabled" | "provision_capped";
+type RouteReason = "sender_registered" | "sender_provisionable" | "sender_open" | "provision_disabled" | "provision_capped" | "agent_read_only";
 /** Scene G (spec 5.4): the one sentence the read-only shared route adds to its instruction. */
 export const SHARED_READ_GROUP_SENTENCE = "如果用户要求的事情需要写操作或本人身份，请直接说明：请私聊我（点我的头像），我会在私聊里引导你注册并继续。";
 /** The same sentence for a direct chat, where "DM me" would point at the chat the user is already in. */
 export const SHARED_READ_DIRECT_SENTENCE = "如果用户要求的事情需要写操作或本人身份，请直接说明：本企业成员私聊机器人即可自动创建帐号，已有密码帐号可发送「关联已有帐号」；之后在这个私聊里就可以直接让我办。";
+/** R13: a read-only Agent never offers registration or a task; this replaces the two sentences above. */
+export const SHARED_READ_AGENT_READ_ONLY_SENTENCE = "这个 Agent 是只读问答 Agent，只回答问题，不执行任务或写操作；用户要求这类事情时直接说明不支持，不要引导用户注册、绑定帐号或私聊。";
 /** The shared MCP of this group is configured but not mounted for this run. */
 export const SHARED_MCP_UNAVAILABLE_SENTENCE = "本群配置的共享工具这次暂不可用（来源帐号的凭据或服务异常），本轮没有挂载它们：不要假装使用过，如实告诉用户并请联系群管理员检查共享配置。";
 const SETUP_HINT =
@@ -519,12 +521,13 @@ export class Dispatcher {
    * asked is occupying that lane while it waits for exactly this reply.
    */
   /** One decision per run, from the operator setting read now and the conversation override. */
-  #resolveRunWebAccess(installation: ConversationInstallation): WebAccessResolution {
+  #resolveRunWebAccess(installation: ConversationInstallation, agentReadOnly = false): WebAccessResolution {
     return resolveWebAccess({
       settingsEnabled: this.#webAccessDefault?.() ?? false,
       installation: installation.webAccess,
       hostSupports: true,
       bindingActive: installation.enabled && installation.state === "active",
+      agentReadOnly,
     });
   }
 
@@ -811,14 +814,20 @@ export class Dispatcher {
       const privateQuestionReply = trustedChannel && this.#privateTaskIntake?.port.hasPrivateQuestion?.(event, this.#privateTaskIntake.hostAccountId) === true;
       // R6-2: routing is by who the sender is, never by what they ask. A bound or provisionable sender runs as themselves (reads may
       // still use the group's shared MCP, mounted into that run); everyone else gets the read-only shared route.
-      const senderProbe = trustedChannel ? decidePrivateTaskIntake({
+      // R13: a read-only Agent answers everyone — group or direct, member or outsider — on the shared read route: no account, no park,
+      // no login link, no task. This is decided before (and instead of) the sender-based routing below.
+      const agentReadOnly = (channelAgent ?? this.#registry.resolveInstallationAgent(installation))?.readOnly === true;
+      const senderProbe = trustedChannel && !agentReadOnly ? decidePrivateTaskIntake({
         event: { ...event, messageType: "text", attachments: [], text: event.text.trim() || "[附件]" },
         hostAccountId: this.#privateTaskIntake!.hostAccountId, installationId: installation.installationId,
         agentId: channelAgent!.agentId, agentRevision: channelAgent!.revision, clientId: event.recipientClientId!,
         receiverRobotCode: event.recipientRobotCode,
       }) : null;
       let routeDecision: { route: "self_task" | "shared_read"; reason: RouteReason } | null = null;
-      if (trustedChannel) {
+      if (agentReadOnly) {
+        routeDecision = { route: "shared_read", reason: "agent_read_only" };
+        trace.step("route.decided", "已确定处理路径", { route: routeDecision.route, reason: routeDecision.reason });
+      } else if (trustedChannel) {
         if (privateQuestionReply) routeDecision = { route: "self_task", reason: "sender_registered" };
         // No identity to run as (not mentioned, no corp/connection facts): the message keeps the shared read-only route, which also retains
         // it as room context; a conversation that only runs private tasks gets the intake's own answer (a silent drop or its refusal text).
@@ -833,15 +842,18 @@ export class Dispatcher {
         }
         trace.step("route.decided", "已确定处理路径", { route: routeDecision.route, reason: routeDecision.reason });
       }
-      const sharedEntries = routeDecision?.route === "shared_read" && event.provider === "dingtalk" && event.conversationKind === "group" && event.mentioned
+      const sharedEntries = (routeDecision?.route === "shared_read" && event.provider === "dingtalk" && event.conversationKind === "group" && event.mentioned
         && installation.state === "active" && installation.enabled
-        ? currentSharedEntries(this.#sharedMcp, this.#paths, installation) : [];
+        ? currentSharedEntries(this.#sharedMcp, this.#paths, installation) : [])
+        // R13: a read-only Agent's shared layer carries read tools only (writes would need a confirmation it can never ask for).
+        .map((entry) => agentReadOnly ? { ...entry, tools: entry.tools.filter((tool) => tool.access === "read") } : entry)
+        .filter((entry) => entry.tools.length > 0);
       if (trustedChannel && event.provider === "dingtalk" && event.conversationKind === "group" && event.mentioned && installation.state === "active" && installation.enabled
         && this.#sharedMcp?.onFingerprintStale !== undefined && installation.shareSource?.mcp.some((entry) => entry.tools.some((tool) => tool.confirmedLevel !== "read")) === true) {
         const stale = staleSharedServerIds(this.#sharedMcp, this.#paths, installation);
         if (stale.length > 0) { try { this.#sharedMcp.onFingerprintStale(installation, stale); } catch { /* the legacy path still drops the stale entry */ } }
       }
-      const publicReadConversation = trustedChannel && routeDecision?.route === "shared_read";
+      const publicReadConversation = (trustedChannel || agentReadOnly) && routeDecision?.route === "shared_read";
       if (channelConversation && !publicReadConversation) {
         const channelAgent = this.#registry.resolveInstallationAgent(installation);
         if (!installation.enabled || channelAgent === null || !channelAgent.enabled) {
@@ -888,7 +900,8 @@ export class Dispatcher {
             installation.replyMode !== "mention_only"),
         actorKind: humanTriggeredEvent(event) ? "human" : event.senderKind === "bot" ? "bot" : "unknown",
       });
-      const dynamic = workspace === undefined || roomPrompt !== null ? null : new DynamicKnowledgeService(workspace);
+      // R13: with `group-memory` off there is no memory lifecycle, observer, candidates or 「记住/忘记」 commands in the conversation.
+      const dynamic = workspace === undefined || roomPrompt !== null || !featureEnabled("group-memory") ? null : new DynamicKnowledgeService(workspace);
       if (admission === null && dynamic !== null && workspace !== undefined && humanTriggeredEvent(event)) {
         // M3: the one human of a direct chat is its steward; in a group only
         // registered stewards are. Operators never act from a message.
@@ -1276,7 +1289,7 @@ export class Dispatcher {
       // M4: group-memory retrieval is searched on its own and frozen per
       // submission (MEMORY_RETRIEVAL); the knowledge section is static only.
       let memoryRetrievalIds: string[] = [];
-      if (workspace !== undefined && roomPrompt === null && isKnowledgeQuestion(event.text)) {
+      if (workspace !== undefined && roomPrompt === null && featureEnabled("group-memory") && isKnowledgeQuestion(event.text)) {
         try {
           memoryRetrievalIds = new KnowledgeRetriever(workspace, { sources: "dynamic" })
             .search(event.text, { inboxId: inbox.inboxId, trace: false }).hits.map((hit) => hit.segmentId);
@@ -1387,10 +1400,10 @@ export class Dispatcher {
             // rendered by the host from the frozen rows at submission time.
             // Completion-only Chat runs have no Runtime admission to freeze
             // against: they keep only the sender's settings template.
-            memberSettings: roomPrompt === null && workspace !== undefined && event.provider === "chat"
+            memberSettings: roomPrompt === null && workspace !== undefined && event.provider === "chat" && featureEnabled("group-memory")
               ? memberSettingsInstruction(workspace, event.senderId)
               : null,
-            memory: roomPrompt === null && workspace !== undefined && event.provider !== "chat"
+            memory: roomPrompt === null && workspace !== undefined && event.provider !== "chat" && featureEnabled("group-memory")
               ? new ForegroundMemoryInjection(workspace.memoryInjections(), planForegroundMemory({
                 entries: workspace.memory().listVisible(now, ["active"]),
                 retrieval: memoryRetrievalIds.map((id) => workspace.memory().get(id)).filter((entry) => entry !== null),
@@ -1449,7 +1462,7 @@ export class Dispatcher {
         // in the root process only, skill grants for this group installation. The authority is used for resolution only.
         const skillLayers = this.#resolveSkillLayers({ agent, installation, event, publicReadConversation, chatPushIntent: chatPushIntent !== null });
         // One web-access decision per run; it is traced here (effective value and where it came from).
-        const webAccess: WebAccessResolution = chatPushIntent === null ? this.#resolveRunWebAccess(installation) : { effective: false, source: "settings" };
+        const webAccess: WebAccessResolution = chatPushIntent === null ? this.#resolveRunWebAccess(installation, agent.readOnly) : { effective: false, source: "settings" };
         const runCapabilities: readonly RuntimeCapability[] = publicReadConversation ? ["read"] : agentWorkspaceScope?.requestedCapabilities ?? authority.requestedCapabilities;
         const runTrace = trace;
         runTrace.step("authority.resolved", "运行身份已确定", authorityDetail(this.#runAuthority(installation, event)) as unknown as Record<string, unknown>);
@@ -1459,6 +1472,7 @@ export class Dispatcher {
           skills: agent.skills.map(skill => skill.name),
           capabilities: runCapabilities,
           workspace: { dirs: agentWorkspaceScope?.directories.length ?? 0, write: runCapabilities.includes("write") },
+          ...(agent.readOnly ? { read_only: true } : {}),
           shared_skill_refs: skillLayers?.extraSkillScope?.refs.length ?? 0,
           mcp_servers: sharedRun?.serverIds ?? [],
           knowloom_kbs: chatPushIntent === null ? agent.knowloomKbs.length : 0,
@@ -1534,7 +1548,7 @@ export class Dispatcher {
                   instructions:
                     [
                       agent.instructions,
-                      ...(publicReadConversation ? ["当前为共享会话的只读问答：知识库问答和读取已绑定的共享代码仓库不需要注册或绑定个人帐号。你可以使用本轮提供的只读工具核对代码后回答。不得修改文件、运行命令或使用个人插件凭据；需要这些操作时，明确说明本轮具体的能力限制，请用户明确提出使用个人账号的后续请求；不要断言用户没有连接账号。不要将普通知识或代码问题引导到帐号绑定。", event.conversationKind === "group" ? SHARED_READ_GROUP_SENTENCE : SHARED_READ_DIRECT_SENTENCE] : []),
+                      ...(publicReadConversation ? ["当前为共享会话的只读问答：知识库问答和读取已绑定的共享代码仓库不需要注册或绑定个人帐号。你可以使用本轮提供的只读工具核对代码后回答。不得修改文件、运行命令或使用个人插件凭据；需要这些操作时，明确说明本轮具体的能力限制，请用户明确提出使用个人账号的后续请求；不要断言用户没有连接账号。不要将普通知识或代码问题引导到帐号绑定。", agentReadOnly ? SHARED_READ_AGENT_READ_ONLY_SENTENCE : event.conversationKind === "group" ? SHARED_READ_GROUP_SENTENCE : SHARED_READ_DIRECT_SENTENCE] : []),
                       ...(agentWorkspaceScope === null ? [] : [agentWorkspaceInstruction(agentWorkspaceScope, { gitHosts: effectiveGitHosts(this.#paths!), taskId: inbox.inboxId })]),
                       ...this.#workbenchInstructions(event, agent),
                       ...(sharedRun === null ? [] : [sharedRun.instruction]),

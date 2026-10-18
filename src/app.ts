@@ -229,9 +229,11 @@ export function maintainWorkspaces(
     try {
       const store = workspaces.open(installation);
       store.purgeExpiredMessages(now);
-      store.memory().expireUnconfirmed(now);
-      // Mode A retries for registry-side effects of earlier forgets.
-      drainMemoryOutbox(store, registry, now);
+      if (featureEnabled("group-memory")) {
+        store.memory().expireUnconfirmed(now);
+        // Mode A retries for registry-side effects of earlier forgets.
+        drainMemoryOutbox(store, registry, now);
+      }
     } catch {
       // Workspace identity/path failures stay isolated. Doctor and explicit
       // workspace commands surface the affected installation.
@@ -336,7 +338,7 @@ export function createFeedbackAcceptance(
         const answerMessage = messages.find((message) =>
           message.retentionKey === `coding-result:${result.resultId}`
         );
-        if (question !== undefined) {
+        if (question !== undefined && featureEnabled("group-memory")) {
           new DynamicKnowledgeService(store).proposeAutomatic({
             sourceRuntimeRunId:
               `feedback:${result.resultDigest}:${feedback.actorId}`,
@@ -399,14 +401,14 @@ export function createFeedbackAcceptance(
         recordedAt,
       });
     }
-    if (feedback.sentiment === "negative") {
+    if (feedback.sentiment === "negative" && featureEnabled("group-memory")) {
       // M5 👎: a retire proposal for the entries this answer was submitted
       // with. Idempotent by the feedback event ID, so a replayed callback
       // (inserted=false) completes a proposal an interrupted first attempt
       // did not finish, and never creates a second one.
       handleNegativeFeedback({ registry, store, installation, inbox, feedback, now: recordedAt });
     }
-    if (recorded.inserted && feedback.sentiment === "positive") {
+    if (recorded.inserted && feedback.sentiment === "positive" && featureEnabled("group-memory")) {
       const messages = store.listConversationMessages();
       const question = messages.find(
         (message) => message.inboxId === inbox.inboxId,
@@ -654,6 +656,8 @@ export class AppHost {
   readonly workbenchOpenUrl: string | null;
   /** R11: whether the coding pipeline (task scheduler, notifications, executor router) was started; false without the coding-pipeline feature. */
   readonly codingPipelineStarted: boolean;
+  /** R13: the group-memory services (Dream scheduler) were started; false when the `group-memory` feature is off. */
+  readonly groupMemoryStarted: boolean;
   readonly #registry: Registry;
   readonly #runtime: RuntimeHost;
   readonly #dispatcher: Dispatcher;
@@ -661,7 +665,7 @@ export class AppHost {
   readonly #notificationScheduler: CodingNotificationScheduler | null;
   readonly #automationScheduler: AutomationScheduler;
   readonly #announcementScheduler: AnnouncementScheduler;
-  readonly #dreamScheduler: DreamScheduler;
+  readonly #dreamScheduler: DreamScheduler | null;
   readonly #channels: ChannelRouter;
   readonly #supervisor: ChannelSupervisor;
   readonly #workbench: WorkbenchAdapter;
@@ -687,7 +691,7 @@ export class AppHost {
     notificationScheduler: CodingNotificationScheduler | null;
     automationScheduler: AutomationScheduler;
     announcementScheduler: AnnouncementScheduler;
-    dreamScheduler: DreamScheduler;
+    dreamScheduler: DreamScheduler | null;
     channels: ChannelRouter;
     supervisor: ChannelSupervisor;
     workbench: WorkbenchAdapter;
@@ -711,6 +715,7 @@ export class AppHost {
     this.#dispatcher = options.dispatcher;
     this.#taskScheduler = options.taskScheduler;
     this.codingPipelineStarted = options.taskScheduler !== null;
+    this.groupMemoryStarted = options.dreamScheduler !== null;
     this.#notificationScheduler = options.notificationScheduler;
     this.#automationScheduler = options.automationScheduler;
     this.#announcementScheduler = options.announcementScheduler;
@@ -1129,11 +1134,14 @@ export class AppHost {
         robots: new RobotDeliverySink({ registry, credentials }),
         scheduledTasks: new RoutineEffects({ registry, channels, knownSecrets, dataRoot: paths.root, onTelemetryError }),
       });
-      dreamScheduler = new DreamScheduler({
-        registry,
-        workspaces,
-        service: new DreamService({ registry, workspaces, runtime }),
-      });
+      // R13: Dream (and with it digests and the memory lifecycle ticks) only exists with the `group-memory` feature.
+      if (featureEnabled("group-memory")) {
+        dreamScheduler = new DreamScheduler({
+          registry,
+          workspaces,
+          service: new DreamService({ registry, workspaces, runtime }),
+        });
+      }
       const adapter = channels;
       const supervisor = new ChannelSupervisor({
         registry,
@@ -1219,7 +1227,7 @@ export class AppHost {
         notificationScheduler?.start();
         if (featureEnabled("routines")) automationScheduler.start();
         if (featureEnabled("announcements")) announcementScheduler.start();
-        dreamScheduler.start();
+        dreamScheduler?.start();
       }
       return new AppHost({
         registry,
@@ -1293,7 +1301,7 @@ export class AppHost {
       async () => { await this.#notificationScheduler?.stop(); },
       () => this.#automationScheduler.stop(),
       () => this.#announcementScheduler.stop(),
-      () => this.#dreamScheduler.stop(),
+      async () => { await this.#dreamScheduler?.stop(); },
       () => this.#supervisor.stop(),
       () => this.#runtime.close(),
       () => this.#knowledgeScopes.close(),

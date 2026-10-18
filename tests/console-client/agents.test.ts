@@ -205,7 +205,7 @@ async function editorHarness(patch: Partial<AgentDraft> = {}, catalog: ModelChoi
     try {
       const client = join(root, "src/admin/console/client");
       await cp(resolve(import.meta.dir, "../../src/admin/console/client"), client, { recursive: true });
-      await writeFile(join(client, "entry.ts"), 'import { createAgentEditor } from "./features/agents/view.ts"; Object.assign(window, { createAgentEditor });');
+      await writeFile(join(client, "entry.ts"), 'import { createAgentEditor } from "./features/agents/view.ts"; import { setEnabledFeatures } from "./core/features.ts"; Object.assign(window, { createAgentEditor, setEnabledFeatures });');
       return (await buildConsoleBundle(root)).js;
     } finally { removeAccountTestRoot(root); }
   })();
@@ -215,6 +215,7 @@ async function editorHarness(patch: Partial<AgentDraft> = {}, catalog: ModelChoi
   document.createTextNode = (text: string) => { const node = new TestNode("#text", document); node.textContent = text; return node; };
   document.body = document.createElement("body"); const window: any = {};
   new Function("document", "window", await editorBundle)(document, window);
+  window.setEnabledFeatures(extra.features);
   const m = await model(); let draft = { ...m.emptyAgentDraft(), ...patch }; const changes: AgentDraft[] = []; let saves = 0;
   let original = persistence?.original ?? null, pendingSave = Promise.resolve(false);
   const controller = createEditor<AgentDraft>({
@@ -754,4 +755,40 @@ test("validation messages appear as a bar and nothing is sent", async () => {
   const h = await persistedEditor({}, { catalog: { "fixture:model": {} } });
   h.input("field-displayName", ""); h.button("保存配置").click(); expect(await h.saved()).toBe(false);
   expect(h.ui.node.textContent).toContain("请填写名称"); expect(h.calls.filter(call => (call.options as any)?.method === "PATCH")).toHaveLength(0);
+});
+
+// ---- R13: the read-only flag and the group-memory fields ----
+test("R13: the 只读问答 Agent flag saves with every working directory lowered to read_only; the server refuses a read_write directory", async () => {
+  const h = await persistedEditor({}, { catalog: { "fixture:model": {} } });
+  await h.ui.load();
+  const box = h.byId("field-readOnly");
+  expect(box.type).toBe("checkbox"); expect(box.checked).toBe(false);
+  expect(h.ui.node.textContent).toContain("开启后，这个 Agent 只回答问题");
+  box.checked = true; box.dispatch("change");
+  expect(h.draft().readOnly).toBe(true);
+  expect(h.draft().workspaceDirectories.every((entry: { access: string }) => entry.access === "read_only")).toBe(true);
+  expect(h.ui.node.textContent).toContain("已开启：只回答问题");
+  // A directory added while read-only is read_only too, and its access control only offers 只读.
+  expect(h.byId("workspace-access-0").options.map((option: { value: string }) => option.value)).toEqual(["read_only"]);
+  expect(h.byId("workspace-access-0").disabled).toBe(true);
+  h.button("保存配置").click(); expect(await h.saved()).toBe(true);
+  expect(h.calls.at(-1)).toEqual({ path: "/agents/" + h.original.agentId, options: { method: "PATCH", body: { expectedRevision: 1, workspaceDirectories: [{ kind: "home", path: "", access: "read_only", isDefault: true }], readOnly: true } } });
+  expect(await h.persisted()).toMatchObject({ readOnly: true, revision: 2 });
+});
+
+test("R13: validateAgentDraft refuses a read-only draft with a read_write directory", async () => {
+  const m = await model();
+  const draft = { ...m.emptyAgentDraft(), displayName: "A", instructions: "x", modelId: "fixture:model", readOnly: true };
+  expect(m.validateAgentDraft(draft, true)).toContain("只读 Agent 的工作目录必须全部为只读");
+  expect(m.validateAgentDraft({ ...draft, workspaceDirectories: m.readOnlyWorkspaceDirectories(draft.workspaceDirectories) }, true)).toBeNull();
+  expect(m.KB_QA_INSTRUCTIONS).toBe((await import("../../src/domain.ts")).KB_QA_INSTRUCTIONS);
+});
+
+test("R13: the dream-time field is offered only with the group-memory feature (the stored value is kept either way)", async () => {
+  const present = (h: any, id: string) => h.document.body.querySelectorAll("*").some((node: TestNode) => node.id === id);
+  const off = await editorHarness({ displayName: "A", instructions: "x", modelId: "fixture:model", dreamTime: "03:00" }, undefined, true, undefined, undefined, undefined, undefined, undefined, undefined, undefined, { features: ["teams"] });
+  expect(present(off, "field-dreamTime")).toBe(false);
+  expect(off.draft().dreamTime).toBe("03:00");
+  const on = await editorHarness({ displayName: "A", instructions: "x", modelId: "fixture:model" }, undefined, true, undefined, undefined, undefined, undefined, undefined, undefined, undefined, { features: ["group-memory"] });
+  expect(present(on, "field-dreamTime")).toBe(true);
 });

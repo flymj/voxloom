@@ -116,6 +116,8 @@ export interface McpGrantLayerInput {
   scope?: string | undefined;
   principalAccountId?: string | undefined;
   restrict?: McpGrantRestriction | undefined;
+  /** R13: read ceiling (a read-only Agent): tools judged above read are refused as `refused_level`. */
+  readCeiling?: boolean | undefined;
   /** Held write calls of this layer wait on this port instead of the server's own. */
   confirmation?: McpConfirmationPort | undefined;
 }
@@ -132,6 +134,8 @@ export interface McpMountGrantInput {
   /** Opaque configuration scope (the owning account); handed back to `resolveServer` / `createClient` for this grant. */
   scope?: string | undefined;
   restrict?: McpGrantRestriction | undefined;
+  /** R13: read ceiling for the base servers (a read-only Agent). */
+  readCeiling?: boolean | undefined;
   /** Identity of the base servers for `onRoute`: a restricted group grant is `shared`, a member's own servers beside shared layers are `self`. */
   identity?: "shared" | "self" | undefined;
   /** More servers served under another identity; a serverId already in the base set is skipped (the base, i.e. the member's own copy, wins). */
@@ -173,6 +177,8 @@ const MAX_ARGS_SUMMARY = 300;
 const MAX_NAME = 128;
 const SECRET_KEY = /token|secret|password|passwd|authorization|api[-_]?key|credential|cookie/iu;
 const REFUSED_READ_ONLY = "tool is write-tier; server mounted read-only";
+/** R13: what the model sees when a read-only Agent calls a tool above read. */
+export const AGENT_READ_ONLY_REFUSED = "只读 Agent 不能执行写操作";
 const REFUSED_LEVEL = "tool risk level no longer matches what was shared";
 /** R6-2: what the model sees when a shared tool's level is above what the sharer confirmed; the write belongs to the member's own identity. */
 const needsOwnIdentity = (server: string, tool: string, confirmed: McpToolLevel | undefined): string => confirmed === "write"
@@ -200,6 +206,7 @@ interface Layer {
   scope: string | undefined;
   principalAccountId: string | undefined;
   restrict: McpGrantRestriction | undefined;
+  readCeiling: boolean;
   confirmation: McpConfirmationPort | undefined;
   identity: "shared" | "self" | undefined;
   calls: number;
@@ -306,11 +313,15 @@ export async function startMcpMountServer(options: McpMountServerOptions): Promi
    * entry must still be level read, a `write` entry level write, a `high` entry level write or high, both on a writable server.
    */
   const visibility = (grant: Grant, config: McpServerConfig, tool: McpTool): {
-    visible: boolean; write: boolean; listed: boolean; level: McpToolLevel; reason: McpHighReason | undefined; levelMismatch: boolean; exceeds: boolean; access: McpToolLevel | undefined;
+    visible: boolean; write: boolean; listed: boolean; level: McpToolLevel; reason: McpHighReason | undefined; levelMismatch: boolean; exceeds: boolean; access: McpToolLevel | undefined; ceiling?: boolean;
   } => {
     const verdict = classifyTool(config, tool);
     const restrict = layerOf(grant, config.serverId).restrict;
     const base = { write: verdict.confirm, level: verdict.level, reason: verdict.reason };
+    // R13: a read-only Agent's own servers never reach a write: anything judged above read is refused outright.
+    if (layerOf(grant, config.serverId).readCeiling && verdict.allowed && (verdict.level !== "read" || verdict.confirm)) {
+      return { ...base, write: false, visible: false, listed: true, levelMismatch: false, exceeds: false, access: undefined, ceiling: true };
+    }
     if (restrict === undefined) {
       return { ...base, visible: verdict.allowed && !(config.readOnly && verdict.confirm), listed: true, levelMismatch: false, exceeds: false, access: undefined };
     }
@@ -429,9 +440,13 @@ export async function startMcpMountServer(options: McpMountServerOptions): Promi
       emit(grant, serverId, tool, "read", "unknown_tool");
       return toolError(id, "unknown tool");
     }
-    const { visible, write, listed, level, reason, levelMismatch, exceeds, access } = visibility(grant, config, definition);
+    const { visible, write, listed, level, reason, levelMismatch, exceeds, access, ceiling } = visibility(grant, config, definition);
     const tier = level;
     if (!visible) {
+      if (ceiling === true) {
+        emit(grant, serverId, tool, tier, "refused_level");
+        return toolError(id, AGENT_READ_ONLY_REFUSED);
+      }
       const verdict = classifyTool(config, definition);
       const refused = verdict.allowed && listed;
       const levelRefusal = refused && (exceeds || levelMismatch);
@@ -590,11 +605,11 @@ export async function startMcpMountServer(options: McpMountServerOptions): Promi
       const add = (spec: McpGrantLayerInput, identity: Layer["identity"], fallbackConfirmation: McpConfirmationPort | undefined): void => {
         // One server id belongs to one layer: a duplicate keeps the earlier (the member's own) copy.
         const ids = [...new Set(spec.serverIds)].filter((id) => !byServer.has(id));
-        const layer: Layer = { serverIds: new Set(ids), scope: spec.scope, principalAccountId: spec.principalAccountId, restrict: spec.restrict, confirmation: spec.confirmation ?? fallbackConfirmation, identity, calls: 0, writeCalls: 0, highCalls: 0 };
+        const layer: Layer = { serverIds: new Set(ids), scope: spec.scope, principalAccountId: spec.principalAccountId, restrict: spec.restrict, readCeiling: spec.readCeiling === true, confirmation: spec.confirmation ?? fallbackConfirmation, identity, calls: 0, writeCalls: 0, highCalls: 0 };
         layers.push(layer);
         for (const id of ids) byServer.set(id, layer);
       };
-      add({ serverIds: input.serverIds, scope: input.scope, principalAccountId: input.principalAccountId, restrict: input.restrict }, input.identity, undefined);
+      add({ serverIds: input.serverIds, scope: input.scope, principalAccountId: input.principalAccountId, restrict: input.restrict, readCeiling: input.readCeiling }, input.identity, undefined);
       for (const extra of input.layers ?? []) add(extra, "shared", undefined);
       const grant: Grant = {
         grantId: randomUUID(), token, runRef: input.runRef, correlationId: input.correlationId, requesterSubjectId: input.requesterSubjectId,

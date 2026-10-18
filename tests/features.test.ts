@@ -22,9 +22,10 @@ afterEach(() => {
 });
 
 describe("feature registry", () => {
-  test("lists the eleven non-main-line features and an empty main line", () => {
-    expect(FEATURES).toHaveLength(11);
+  test("lists the twelve non-main-line features and an empty main line", () => {
+    expect(FEATURES).toHaveLength(12);
     expect(FEATURES).toContain("coding-pipeline");
+    expect(FEATURES).toContain("group-memory");
     expect(MAIN_LINE).toEqual([]);
     expect([...ALL].sort()).toEqual([...FEATURES].sort());
   });

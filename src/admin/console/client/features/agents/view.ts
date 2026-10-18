@@ -3,7 +3,7 @@ import { featureOn } from "../../core/features.ts";
 import type { EditorView } from "../../core/editor.ts";
 import { button, check, el, field, input, note, select, status, tableScroll } from "../../ui/dom.ts";
 import { conflictBar, describeError, errorBar, foldSection, statusBadge } from "../../ui/index.ts";
-import { advancedChangedCount, changedFieldLabels, emptyAgentDraft, emptyServiceProfile, serviceProfileLimits, limitKeys, qcaReady, sandboxHint, validWorkspacePath, validateAgentSelection, validateAgentSkills, workspaceLabel, type Effort, type AgentDraft, type AgentRecord, type ModelChoices, type WorkspaceDirectory } from "./model.ts";
+import { advancedChangedCount, readOnlyWorkspaceDirectories, changedFieldLabels, emptyAgentDraft, emptyServiceProfile, serviceProfileLimits, limitKeys, qcaReady, sandboxHint, validWorkspacePath, validateAgentSelection, validateAgentSkills, workspaceLabel, type Effort, type AgentDraft, type AgentRecord, type ModelChoices, type WorkspaceDirectory } from "./model.ts";
 import { type SkillPickerContext } from "../extensions/skill-picker.ts";
 import { sameRefs } from "../extensions/model.ts";
 import { createSkillEffectiveView, type SkillEffectiveView } from "../skills/effective-view.ts";
@@ -279,6 +279,19 @@ export function createAgentEditor(initial: EditorView<AgentDraft>, catalog: Mode
   const wide = (node: HTMLElement) => { node.className += " va-span"; return node; };
   grid.append(field("Agent 名称", name), ...(operator ? [avatarRow] : []), field("使用的模型", model), effortHost, manualField);
   basic.append(grid, wide(catalogNote), button("重新读取模型目录", actions.reloadModels, "button small"));
+  // R13: the read-only flag. On, the Agent only answers from knowledge: no tasks, no writes, no plugin actions; its working directories are read_only.
+  const readOnlyHost = el("div", "va-readonly");
+  const readOnlyNote = note("");
+  const readOnlyBox = check("field-readOnly", "只读问答 Agent", draft.readOnly === true, value => change({ readOnly: value, ...(value ? { workspaceDirectories: readOnlyWorkspaceDirectories(draft.workspaceDirectories ?? []) } : {}) }));
+  readOnlyHost.append(readOnlyBox, readOnlyNote);
+  const paintReadOnly = () => {
+    const box = readOnlyBox.querySelector("input"); if (box && box.checked !== (draft.readOnly === true)) box.checked = draft.readOnly === true;
+    readOnlyNote.textContent = draft.readOnly === true
+      ? "已开启：只回答问题，不执行任务、不写文件、不使用插件，MCP 只能用读工具，默认不联网；所有人（含群外访客）都只走只读问答，不需要注册。工作目录固定为只读。"
+      : "开启后，这个 Agent 只回答问题：不执行任务、不写文件、不使用插件，所有人都走只读问答。适合绑定知识库的问答助手。";
+  };
+  paintReadOnly();
+  basic.append(readOnlyHost);
   const platformHost = operator ? operatorBlock : draft.kind !== "local" ? basic : null;
   if (qcaOn || a2aOn) platformHost?.append(field("执行位置", kind), wide(readiness), qcaReload, remote, a2a, conversion);
   if (featureOn("a2a") || draft.a2aPublished === true) platformHost?.append(publishRow, publishHint);
@@ -431,7 +444,8 @@ export function createAgentEditor(initial: EditorView<AgentDraft>, catalog: Mode
   const access = select("field-pzoneAccess", [["off", "仅自己可调用"], ["registered", "已登录用户可调用"], ["public", "匿名访客也可调用"]], draft.pzoneAccess);
   access.addEventListener("change", () => change({ pzoneAccess: access.value === "public" ? "public" : access.value === "registered" ? "registered" : "off" }));
   const dream = input("field-dreamTime", draft.dreamTime ?? "", "time"); dream.addEventListener("input", () => change({ dreamTime: dream.value || null }));
-  advGrid.append(field("经验整理默认时间", dream));
+  // R13: the dream time belongs to the `group-memory` feature; the stored value is kept but not offered without it.
+  if (featureOn("group-memory")) advGrid.append(field("经验整理默认时间", dream));
   if (operator && (featureOn("channel:pzone") || draft.pzoneAccess !== "off")) operatorBlock.append(field("聊天访问范围", access));
   // Read-only: where this Agent is used. Teams are edited on their own page, so these are plain hash links.
   const teamLine = el("div", "field"), teamCtx = actions.skills ?? actions.kbs;
@@ -441,7 +455,7 @@ export function createAgentEditor(initial: EditorView<AgentDraft>, catalog: Mode
   advancedFold.body.append(advGrid);
   if (operator) operatorBlock.append(note("聊天访问范围：仅自己所有者仍可调用；已登录用户可创建并调用单聊；匿名访客无需登录。均消耗所有者的模型额度，共享单聊不提供文件、命令、项目或仓库、知识库、MCP 和后台任务能力，开放匿名调用须再次确认；QCA 不能接待会话。"));
   // The other (limit) notes stay for everyone.
-  advancedFold.body.append(note("经验整理时间格式 HH:mm，可留空，不是定时运行 Agent。单任务执行上限留空表示不设整轮时限。"));
+  advancedFold.body.append(note((featureOn("group-memory") ? "经验整理时间格式 HH:mm，可留空，不是定时运行 Agent。" : "") + "单任务执行上限留空表示不设整轮时限。"));
   if (operator) advancedFold.body.append(operatorBlock);
   advanced.append(advancedFold.el);
   if (operator && featureOn("teams") && teamCtx && state.objectId) {
@@ -468,14 +482,15 @@ export function createAgentEditor(initial: EditorView<AgentDraft>, catalog: Mode
   function setDirectories(next: WorkspaceDirectory[]) { change({ workspaceDirectories: next }); }
   function renderWorkspaces(force = false) {
     const list = draft.workspaceDirectories ?? [], status = wsStatus();
-    const key = JSON.stringify([list, status?.sandbox, status?.override]);
+    const key = JSON.stringify([list, status?.sandbox, status?.override, draft.readOnly === true]);
     if (!force && key === wsKey) return; wsKey = key;
     const focusId = (document.activeElement as HTMLElement | null)?.id ?? "";
     const head = el("tr"); for (const label of ["逻辑名", "访问", "默认", ""]) { const th = el("th", "", label); th.setAttribute("scope", "col"); head.append(th); }
     const thead = el("thead"); thead.append(head); const tbody = el("tbody");
     list.forEach((entry, index) => {
       const row = el("tr"), label = el("td", "", workspaceLabel(entry));
-      const access = select("workspace-access-" + index, [["read_write", "读写"], ["read_only", "只读"]], entry.access);
+      const access = select("workspace-access-" + index, draft.readOnly === true ? [["read_only", "只读"]] : [["read_write", "读写"], ["read_only", "只读"]], draft.readOnly === true ? "read_only" : entry.access);
+      if (draft.readOnly === true) access.disabled = true;
       access.setAttribute("aria-label", "访问权限");
       access.addEventListener("change", () => { if (access.value === "read_write" || access.value === "read_only") setDirectories(list.map((item, i) => i === index ? { ...item, access: access.value as WorkspaceDirectory["access"] } : item)); });
       const radio = input("workspace-default-" + index, "", "radio"); radio.name = "field-workspace-default"; radio.checked = entry.isDefault; radio.setAttribute("aria-label", "设为默认");
@@ -498,7 +513,7 @@ export function createAgentEditor(initial: EditorView<AgentDraft>, catalog: Mode
     if ((draft.workspaceDirectories ?? []).some(item => item.kind === "path" && item.path === path)) { wsError.textContent = "该目录已在列表中。"; wsError.hidden = false; return; }
     if ((draft.workspaceDirectories ?? []).length >= 16) { wsError.textContent = "工作目录最多 16 个。"; wsError.hidden = false; return; }
     wsError.hidden = true; wsPath.value = "";
-    setDirectories([...(draft.workspaceDirectories ?? []), { kind: "path", path, access: "read_write", isDefault: false }]);
+    setDirectories([...(draft.workspaceDirectories ?? []), { kind: "path", path, access: draft.readOnly === true ? "read_only" : "read_write", isDefault: false }]);
   }
   wsError.hidden = true;
   wsPath.addEventListener("keydown", event => { if (event.key === "Enter") { event.preventDefault(); addWorkspace(); } });
@@ -553,7 +568,7 @@ export function createAgentEditor(initial: EditorView<AgentDraft>, catalog: Mode
         for (const [key, control] of profileControls) control.value = profile[key]; renderPortrait();
         renderSkills(); void loadSkills(); void loadKbs();
       }
-      renderWorkspaces();
+      renderWorkspaces(); paintReadOnly();
       if (mcpRows !== null) { for (const [id, box] of mcpBoxes) { box.checked = (draft.mcpServers ?? []).includes(id); box.disabled = saving; } renderMcpHead(); }
       if (kbPicker) { if (JSON.stringify(kbPicker.selected()) !== JSON.stringify(draft.knowloomKbs)) kbPicker.setSelected(draft.knowloomKbs); kbPicker.setBusy(saving); }
       if (effective && effectiveBusy !== saving) { effectiveBusy = saving; effective.setBusy(saving); } else effective?.render();

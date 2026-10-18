@@ -403,6 +403,8 @@ export class ChannelTaskCoordinator {
   }
 
   async #handle(intake: IntakeView, text: string, images?: readonly RuntimeImageAttachment[]): Promise<void> {
+    // R13: a read-only Agent is answered by the dispatcher's shared read route; reaching a task here (workbench, replay) is refused before any identity work.
+    if (this.#readOnlyAgent(intake)) return this.#reject(intake, "agent_read_only");
     let who = this.#p.resolveSender(intake.sender, intake);
     let provisioned: "created" | "linked" | "existing" | null = null;
     if (who === null) {
@@ -648,7 +650,13 @@ export class ChannelTaskCoordinator {
   }
 
   /** From the admission check on: the normal path, also for an intake that was parked and has just been claimed back. */
+  /** R13: whether the intake's Agent is a read-only Q&A Agent (an unreadable Agent is left to the existing agent_unavailable checks). */
+  #readOnlyAgent(intake: IntakeView): boolean {
+    try { return this.#p.loadAgent({ ownerAccountId: intake.agentOwnerId, agentId: intake.agentId })?.readOnly === true; } catch { return false; }
+  }
+
   async #proceed(intake: IntakeView, authority: RunAuthority, text: string, claimedBack: boolean, images?: readonly RuntimeImageAttachment[]): Promise<void> {
+    if (this.#readOnlyAgent(intake)) return this.#reject(intake, "agent_read_only");
     const userId = principalAccountId(authority);
     if (await this.#privateQuestionReply(intake, authority, text, images)) return;
     const gate = await this.#p.admission({ userId, intake });

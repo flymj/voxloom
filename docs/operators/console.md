@@ -427,3 +427,17 @@ routes `coding`, `coding-workspaces`, `nodes`, `workspace-pools`, `jobs` and
 「该功能未在本构建中启用（VOXLOOM_FEATURES）」). The Agent editor no longer has a
 capability-pack or coding-mode control: an Agent has no packs, and its write
 ability comes from its `read_write` workspace directories.
+
+The `group-memory` feature (off by default) owns group knowledge and Dream: with
+it off the session detail has no 群知识 or 自省日志 fold, the editors hide the
+dream-time fields (the stored values are kept and ignored), the admin routes
+`installations/:id/knowledge/candidates` and `installations/:id/dream-journal`
+answer 404 `feature_disabled`, and `knowledge candidate|forget|digest|member-setting`
+exit 2 with 「该功能未在本构建中启用（VOXLOOM_FEATURES）」. Deployments that use group
+knowledge must add `group-memory` to `VOXLOOM_FEATURES`.
+
+A read-only Agent (the 「知识库问答」 preset in the create drawer, or
+`voxloom agent add --read-only` / `--preset kb`) answers every sender on the
+shared read route: no registration, no tasks, no plugin actions, MCP read tools
+only, working directories read-only, and web access off unless a conversation
+turns it on.

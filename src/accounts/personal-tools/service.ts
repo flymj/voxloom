@@ -1459,8 +1459,8 @@ export class PersonalToolsService implements PersonalHttpService {
               installation = bindingActive ? binding!.webAccess : null;
             }
           } finally { registry?.close(); }
-          webAccess = resolveWebAccess({ settingsEnabled, installation, hostSupports: true, bindingActive });
-        } else webAccess = resolveWebAccess({ settingsEnabled, installation: null, hostSupports: true, bindingActive: true });
+          webAccess = resolveWebAccess({ settingsEnabled, installation, hostSupports: true, bindingActive, agentReadOnly: input.readOnly === true });
+        } else webAccess = resolveWebAccess({ settingsEnabled, installation: null, hostSupports: true, bindingActive: true, agentReadOnly: input.readOnly === true });
       } catch (error) {
         // Never silent: the failure is traced, and a run that cannot prove its binding gets no network tools.
         this.#noteFailure(ids, "web_access.error", "网页访问判定失败，本次运行不开放联网", error, "warn");
@@ -1607,7 +1607,7 @@ export class PersonalToolsService implements PersonalHttpService {
     const runtime = tracked.ownerRuntime ??= await this.#inProcess!.runtime();
     if (this.#revoked(tracked)) return null;
     const request = this.#store.readRequest(principalAccountId(tracked.authority), tracked.requestId);
-    const captured=this.#store.snapshots().get(tracked.requestId);
+    const captured=input.readOnly===true?null:this.#store.snapshots().get(tracked.requestId);
     if(captured!==null) {
       const transfers=await buildPluginResourceTransfers(captured.entries.map(e=>this.#store.plugins().version(e.ref).pkg));
       const resources=await preparePluginResources({root:join(this.#store.plugins().platformRoot,"plugin-run-resources"),preparationId:tracked.requestId,packages:transfers});
@@ -1685,7 +1685,7 @@ export class PersonalToolsService implements PersonalHttpService {
     }
     // The executor owns the workspace: no admin-side workspace identity or path is sent.
     // extraSkillScope carries parent-side snapshot paths: the executor gets refs through the trusted dispatch record instead.
-    const { workspaceRoot: _root, workspaceId: _id, mcpServers: _mcpServers, extraSkillScope: _extraSkills, ...rest } = input;
+    const { workspaceRoot: _root, workspaceId: _id, mcpServers: _mcpServers, readOnly: _readOnly, extraSkillScope: _extraSkills, ...rest } = input;
     const wire = { ...rest, runRound: tracked.runRound };
     if (tracked.runRef === null) {
       const request = this.#store.readRequest(principalAccountId(tracked.authority), tracked.requestId);
@@ -1735,6 +1735,7 @@ export class PersonalToolsService implements PersonalHttpService {
             principalAccountId: principalAccountId(tracked.authority), requesterSubjectId: requesterSubject,
             serverIds: [...new Set([...ownIds, ...(basicWeb ? [WEB_ACCESS_SERVER_NAME] : [])])],
             confirmation: this.#mcpConfirmation, ownerAccountId: principalAccountId(tracked.authority),
+            ...(input.readOnly === true ? { readCeiling: true } : {}),
             ...(shared === null ? {} : {
               layers: [{ ownerAccountId: shared.ownerAccountId, principalAccountId: shared.principalAccountId, serverIds: shared.serverIds, restrict: shared.restrict,
                 sourceLabel: shared.sourceLabel, confirmation: this.#sharedConfirmation(shared) }],
@@ -1755,7 +1756,8 @@ export class PersonalToolsService implements PersonalHttpService {
       }
       this.#note(tracked, "run.dispatch", "向执行服务派发运行", { max_wall_seconds: tracked.maxWallSeconds, capabilities: input.requestedCapabilities, model: input.modelId, ...(tracked.sessionKey === null ? {} : { private_session: true }) });
       const nativeBridge = this.#nativeBridgeRefusal(principalAccountId(tracked.authority), tracked.target) === null;
-      const actionIds = applyLegacyWrapperPolicy(request.policy.actionIds, nativeBridge);
+      // R13: a read-only Agent is offered no plugin actions at all.
+      const actionIds = input.readOnly === true ? [] : applyLegacyWrapperPolicy(request.policy.actionIds, nativeBridge);
       // Use the captured initiator and policy, never the shared Agent owner or model-supplied input.
       // A refresh may remove routes but cannot acquire a bridge/legacy action missing at dispatch.
       const accountAwareness = () => connectedAccountAwareness({

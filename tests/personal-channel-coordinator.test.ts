@@ -201,6 +201,22 @@ test("rejections: not allowed, Agent disabled, Agent revision changed", async ()
   expect((await f.service.tasks(U1, 50)).length).toBe(0);
 }, 60_000);
 
+test("R13: an intake whose Agent is read-only is rejected with agent_read_only and never becomes a task", async () => {
+  const f = await fixture();
+  const ro = f.registry.updateAgent(f.agent.agentId, f.agent.revision, { readOnly: true, workspaceDirectories: [{ kind: "home", path: "", access: "read_only", isDefault: true }] });
+  // A registered sender, an unregistered sender (no provisioning, no park) and a stale-revision intake all get the same refusal.
+  const registered = f.submit("a", { agentRevision: ro.revision });
+  const stranger = f.submit("b", { agentRevision: ro.revision, sender: { clientId: "app", corpId: "corpA", subjectKind: "staff", subjectId: "nobody", displayName: "Z" } });
+  const c = fresh(f.ports());
+  await c.tick();
+  for (const id of [registered, stranger]) {
+    expect(f.ledger.getIntake(id)).toMatchObject({ state: "settled", outcome: "rejected", reason: "agent_read_only" });
+    expect(f.deliveries(id)).toHaveLength(1);
+    expect(f.bodyOf(id, "rejected")).toBe("这个 Agent 是只读问答 Agent，不执行任务。");
+  }
+  expect((await f.service.tasks(U1, 50)).length).toBe(0);
+}, 60_000);
+
 test("identity is exact: another corp or another subject kind with the same id is not admitted", async () => {
   const f = await fixture();
   const otherCorp = f.submit("a", { sender: { clientId: "app", corpId: "corpB", subjectKind: "staff", subjectId: "id1", displayName: "A" } });

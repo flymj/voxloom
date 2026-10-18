@@ -2785,3 +2785,41 @@ test("strong non-mention signals fall back to a local candidate when analysis fa
   });
   expect(fixture.registry.getInbox(inboxId)?.status).toBe("completed");
 });
+
+// ---- R13: the group-memory feature ----
+test("R13 group-memory off: no observer window, no candidates, no 「沉淀」 controls; the same text is an ordinary message", async () => {
+  await withFeatures([], async () => {
+    const fixture = makeDispatchFixture();
+    const installation = fixture.bind("group-a", "Agent", "Instruction");
+    fixture.runtime.knowledgeResult = {
+      sourceRuntimeRunId: "observer:event-suggestion", kind: "suggestion", title: "支持普通群聊沉淀",
+      content: "建议机器人在没有被 @ 时也整理待确认知识。", confidence: 0.95, sourceMessageIds: [],
+    };
+    fixture.acceptText("group-a", "event-suggestion", false, "我建议机器人在没有被@时也可以记下来");
+    await new Dispatcher(fixture.dependencies).tick(1_000);
+    expect(fixture.runtime.knowledgeCalls).toHaveLength(0);
+    expect(fixture.workspaceManager.open(installation).listDynamicCandidates()).toEqual([]);
+
+    const direct = makeDispatchFixture();
+    direct.createDefaultAgent();
+    direct.acceptDirect("direct-a", "event-question", "故障怎么处理");
+    const dispatcher = new Dispatcher(direct.dependencies);
+    await dispatcher.tick(1_000);
+    direct.acceptDirect("direct-a", "event-propose", "沉淀一下");
+    await dispatcher.tick(2_000);
+    expect(direct.runtime.calls).toHaveLength(2);
+    const bound = direct.registry.findInstallation("dingtalk", "c1", "direct-a")!;
+    expect(direct.workspaceManager.open(bound).listDynamicCandidates()).toEqual([]);
+  });
+});
+
+test("R13 group-memory off: a knowledge question still reaches KnowLoom retrieval (the Agent's knowledge bases are forwarded to the run)", async () => {
+  await withFeatures([], async () => {
+    const fixture = makeDispatchFixture();
+    fixture.bind("group-a", "KB Agent", "Answer from the knowledge bases only", { knowloomKbs: ["kb_9b2a4a05629b4261a31eafce396d7af5"] });
+    fixture.acceptMention("group-a", "event-a", "PZ1 属于哪个 palladium");
+    await new Dispatcher(fixture.dependencies).tick(1_000);
+    expect(fixture.runtime.calls).toHaveLength(1);
+    expect(fixture.runtime.calls[0]).toMatchObject({ knowloomKbs: ["kb_9b2a4a05629b4261a31eafce396d7af5"], requestedCapabilities: ["read"] });
+  });
+});

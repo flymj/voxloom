@@ -28,7 +28,7 @@ const server = (patch: Partial<McpServerConfig> = {}) => ({
 const SOURCE = "11111111-1111-4111-8111-111111111111";
 const GRANT = { url: "http://127.0.0.1:4242/mcp", token: "T".repeat(43), servers: [{ serverId: "crm", label: "CRM", readOnly: true, tools: [{ name: "lookup", tier: "read" as const }] }] };
 
-function setup(options: { kind?: "group" | "direct"; shared?: boolean; mentioned?: boolean; web?: boolean; staleFingerprint?: boolean; prepareThrows?: boolean; bound?: boolean; mode?: "none" | "mcp" | "account"; source?: string | null; localAccountId?: string; sourceConfig?: ReturnType<typeof server>; onStale?: (installation: unknown, serverIds: string[]) => void } = {}) {
+function setup(options: { readOnly?: boolean; writeTool?: boolean; inheritWeb?: boolean; kind?: "group" | "direct"; shared?: boolean; mentioned?: boolean; web?: boolean; staleFingerprint?: boolean; prepareThrows?: boolean; bound?: boolean; mode?: "none" | "mcp" | "account"; source?: string | null; localAccountId?: string; sourceConfig?: ReturnType<typeof server>; onStale?: (installation: unknown, serverIds: string[]) => void } = {}) {
   const f = makeDispatchFixture();
   const root = realpathSync(mkdtempSync(join(tmpdir(), "voxloom-shared-mcp-")));
   roots.push(root);
@@ -36,10 +36,14 @@ function setup(options: { kind?: "group" | "direct"; shared?: boolean; mentioned
   writeSettings(paths, { mcpServers: [server()] });
   const kind = options.kind ?? "group";
   const initial = f.bind("conv", "Assistant", "Answer", { conversationKind: kind });
-  const bound = f.registry.setInstallationWebAccess(initial.installationId, options.web ? "on" : "off", initial.revision);
+  if (options.readOnly === true) {
+    const current = f.registry.getAgent(initial.agentId)!;
+    f.registry.updateAgent(current.agentId, current.revision, { readOnly: true, workspaceDirectories: [{ kind: "home", path: "", access: "read_only", isDefault: true }] });
+  }
+  const bound = options.inheritWeb === true ? initial : f.registry.setInstallationWebAccess(initial.installationId, options.web ? "on" : "off", initial.revision);
   const config = options.sourceConfig ?? server();
   if (options.source && options.localAccountId === undefined) writeSettings(prepareAccountTenant(paths, options.source).paths, { mcpServers: [config] });
-  const entry: InstallationSharedMcpServer = { serverId: "crm", tools: [{ name: "lookup", access: "read" }], fingerprint: options.staleFingerprint ? "stale" : sharedMcpFingerprint({ ...config, auth: config.auth }), confirmedAt: 1 };
+  const entry: InstallationSharedMcpServer = { serverId: "crm", tools: [{ name: "lookup", access: "read" }, ...(options.writeTool === true ? [{ name: "create", access: "write" as const }] : [])], fingerprint: options.staleFingerprint ? "stale" : sharedMcpFingerprint({ ...config, auth: config.auth }), confirmedAt: 1 };
   const sharing = options.shared === false ? bound : f.registry.setInstallationGroupSharing(bound.installationId, { mode: options.mode ?? "mcp", sourceAccountId: options.source ?? null, pluginIds: options.mode === "account" ? ["a1"] : [] }, bound.revision, "operator");
   const installation = options.shared === false ? bound : options.mode === "none" ? sharing : f.registry.setInstallationSharedMcp(sharing.installationId, [entry], sharing.revision);
   const connection = f.registry.getConnection("c1")!;
@@ -416,4 +420,56 @@ test("R6-1: staleSharedServerIds names exactly the entries in needs_reconfirm", 
   expect(staleSharedServerIds(dependency, paths, { ...base, sharedMcp: [mk(sharedMcpFingerprint({ ...config, auth: config.auth }))] })).toEqual([]);
   expect(staleSharedServerIds(dependency, paths, { ...base, sharedMcp: [mk("old"), mk("x", "gone")] })).toEqual(["crm"]);
   expect(staleSharedServerIds(dependency, paths, { ...base, groupShareMode: "account" as never, sharedMcp: [mk("old")] })).toEqual(["crm"]);
+});
+
+// ---- R13: a read-only Agent answers everyone on the shared read route ----
+const READ_ONLY_DETAIL = { route: "shared_read", reason: "agent_read_only" };
+
+for (const [label, options] of [
+  ["a registered member in a group", { bound: true }],
+  ["an outsider in a group", { bound: false }],
+  ["a direct chat", { kind: "direct" as const, bound: true }],
+] as const) {
+  test(`R13: a read-only Agent routes ${label} to shared_read (agent_read_only): no task intent, read capability, run.prepared.read_only`, async () => {
+    const h = setup({ readOnly: true, ...options });
+    h.f.registry.acceptEvent(h.event);
+    await h.dispatcher.tick();
+    expect(h.intents).toEqual([]);
+    expect(h.f.runtime.calls).toHaveLength(1);
+    const run = h.f.runtime.calls[0]!;
+    expect(run.requestedCapabilities).toEqual(["read"]);
+    expect(run).not.toHaveProperty("hostGrant");
+    expect(run.instructions.join("\n")).toContain("只读问答 Agent");
+    expect(run.instructions.join("\n")).not.toContain("引导你注册");
+    const steps = h.traceOf(h.f.runtime.calls[0]!.correlationId);
+    expect(steps.find(step => step.kind === "route.decided")!.detail).toEqual(READ_ONLY_DETAIL);
+    expect(steps.find(step => step.kind === "run.prepared")!.detail).toMatchObject({ read_only: true, capabilities: ["read"] });
+    expect(steps.some(step => step.kind === "run.handoff")).toBe(false);
+  });
+}
+
+test("R13: a read-only Agent mounts the group's shared MCP with read tools only; a write-only share mounts nothing", async () => {
+  const mixed = setup({ readOnly: true, writeTool: true });
+  mixed.f.registry.acceptEvent(mixed.event);
+  await mixed.dispatcher.tick();
+  expect(mixed.prepares).toHaveLength(1);
+  expect([...mixed.prepares[0]!.restrict!.tools.get("crm")!]).toEqual([["lookup", "read"]]);
+  expect(mixed.prepares[0]).not.toHaveProperty("layers");
+  // Not read-only: the same share still carries the write tool.
+  const open = setup({ writeTool: true, bound: false });
+  open.f.registry.acceptEvent(open.event);
+  await open.dispatcher.tick();
+  expect([...open.prepares[0]!.restrict!.tools.get("crm")!].map(([name]) => name).sort()).toEqual(["create", "lookup"]);
+});
+
+test("R13: a read-only Agent's web access follows 'off' for inherit and 'on' when the conversation turns it on", async () => {
+  const inherit = setup({ readOnly: true, inheritWeb: true, shared: false });
+  inherit.f.registry.acceptEvent(inherit.event);
+  await inherit.dispatcher.tick();
+  expect(inherit.f.runtime.calls[0]!.webAccessEnabled).toBe(false);
+  expect(inherit.traceOf(inherit.f.runtime.calls[0]!.correlationId).find(step => step.kind === "run.prepared")!.detail).toMatchObject({ web_access: { effective: false, source: "agent_read_only" } });
+  const on = setup({ readOnly: true, web: true, shared: false });
+  on.f.registry.acceptEvent(on.event);
+  await on.dispatcher.tick();
+  expect(on.f.runtime.calls[0]!.webAccessEnabled).toBe(true);
 });

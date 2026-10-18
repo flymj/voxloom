@@ -26,6 +26,7 @@ import { parseRobotCredential } from "../notify/robot-credentials.ts";
 import { resolvePaths, type VoxLoomPaths } from "../config/paths.ts";
 import {
   agentCreateObjectSchema,
+  READ_ONLY_AGENT_CODE,
   agentTeamCreateObjectSchema,
   agentTeamCreateSchema,
   agentTeamPolicyPatchSchema,
@@ -151,6 +152,7 @@ import {
   AdminAssistantUnavailableError,
   AdminConfirmationRequiredError,
   AdminMcpServerError,
+  AdminReadOnlyAgentError,
   AdminRevisionConflictError,
   AdminSharedMcpConfirmationError,
   AdminService,
@@ -1698,6 +1700,9 @@ async function handleRequest(
     if (error instanceof AdminMcpServerError) {
       return jsonResponse(error.status, { code: error.code, message: error.message });
     }
+    if (error instanceof AdminReadOnlyAgentError) {
+      return jsonResponse(error.status, { code: error.code, message: error.message });
+    }
     if (error instanceof AdminKnowledgeSourceError) {
       return jsonResponse(error.status, { code: error.code, message: error.message });
     }
@@ -1733,6 +1738,9 @@ async function handleRequest(
         code: "revision_conflict",
         message: "This item changed. Refresh and review before saving again.",
       });
+    }
+    if (error instanceof z.ZodError && error.issues.some(issue => issue.message.startsWith(READ_ONLY_AGENT_CODE))) {
+      return jsonResponse(400, { code: READ_ONLY_AGENT_CODE, message: "只读 Agent 的工作目录必须全部为只读（read_only）。" });
     }
     if (error instanceof z.ZodError) {
       return jsonResponse(400, {
@@ -1831,6 +1839,8 @@ export function disabledRouteFeature(path: string): Feature | null {
     [/^\/api\/admin\/v1\/qca(\/|$)/u, "qca"],
     [/^\/api\/admin\/v1\/(coding|nodes|workspace-pools|jobs|leases)(\/|$)/u, "coding-pipeline"],
     [/^\/api\/auth\/v1\/teams(\/|$)/u, "teams"],
+    // R13: group memory = candidates, digests, forget and stewards (the CLI-only parts have no HTTP route) plus the Dream journal.
+    [/^\/api\/admin\/v1\/installations\/[^/]+\/(knowledge\/(candidates|digests?|forget|stewards?)|dream-journal|memory)(\/|$)/u, "group-memory"],
   ];
   for (const [pattern, feature] of rules) if (pattern.test(path) && !featureEnabled(feature)) return feature;
   return null;

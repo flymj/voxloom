@@ -851,6 +851,7 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
     const live = () => current(epoch) && listUI === listInstance && createUI !== null;
     createUI = openCreateAgentDrawer({
       catalog: () => models, modelMessage: () => modelMessage,
+      loadKbs: () => request("/knowledge/visible"),
       async create(draft) {
         if (!live()) throw staleScope();
         const saved = await saveAgent(request, null, draft);

@@ -1,7 +1,8 @@
 import { button, check, el, field, input, note, select } from "../../ui/dom.ts";
 import { describeError, drawer, errorBar } from "../../ui/index.ts";
+import { createKbPicker, parseVisibleKbs, type KbPicker } from "../../ui/kb-picker.ts";
 import { servicePortrait } from "./service-profile.ts";
-import { emptyAgentDraft, emptyServiceProfile, validateAgentDraft, type AgentDraft, type ModelChoices } from "./model.ts";
+import { emptyAgentDraft, emptyServiceProfile, KB_QA_INSTRUCTIONS, readOnlyWorkspaceDirectories, validateAgentDraft, type AgentDraft, type AgentPreset, type ModelChoices } from "./model.ts";
 
 const portraits = [["engineering", "研发协作"], ["project", "项目协作"], ["research", "资料研究"], ["panda", "熊猫"], ["fox", "狐狸"], ["cat", "猫咪"], ["robot", "机器人"]] as const;
 type Portrait = typeof portraits[number][0];
@@ -13,6 +14,8 @@ type Portrait = typeof portraits[number][0];
 export function openCreateAgentDrawer(options: {
   catalog(): ModelChoices; modelMessage(): string;
   create(draft: AgentDraft): Promise<void>; onClose(): void;
+  /** GET /knowledge/visible for the 「知识库问答」 preset's KB selection; absent means a manual list only. */
+  loadKbs?(): Promise<unknown>;
 }): { close(): void; refreshModels(): void } {
   const draft = emptyAgentDraft();
   draft.serviceProfile = emptyServiceProfile();
@@ -43,12 +46,53 @@ export function openCreateAgentDrawer(options: {
   model.addEventListener("change", () => { draft.modelId = model.value; });
   manual.addEventListener("input", () => { draft.modelId = manual.value.trim(); });
   paintModels();
+  // R13 presets: 「通用」 is the plain Agent; 「知识库问答」 is a read-only Agent bound to knowledge bases, with an editable instruction template.
+  let preset: AgentPreset = "general";
+  const presetSelect = select("create-preset", [["general", "通用"], ["kb", "知识库问答"]], preset);
+  const presetNote = note("", "hint");
+  const kbSection = el("div", "va-create-kb"); kbSection.id = "create-kb"; kbSection.hidden = true;
+  const kbNote = note("", "hint warning");
+  let kbPicker: KbPicker | null = null, kbLoaded = false;
+  const manualKbs = el("textarea"); manualKbs.id = "create-knowloomKbs"; manualKbs.rows = 3; manualKbs.placeholder = "每行一个知识库标识";
+  manualKbs.addEventListener("input", () => { draft.knowloomKbs = manualKbs.value.split(/\r?\n/).map(value => value.trim()).filter(Boolean); });
+  kbSection.append(el("h3", "", "知识库"), kbNote);
+  async function loadKbs() {
+    if (kbLoaded || closed) return;
+    kbLoaded = true;
+    try {
+      const rows = options.loadKbs ? parseVisibleKbs(await options.loadKbs()) : null;
+      if (closed) return;
+      if (rows === null) throw new Error("no listing");
+      kbPicker = createKbPicker(rows, draft.knowloomKbs, refs => { draft.knowloomKbs = refs; });
+      kbSection.replaceChildren(el("h3", "", "知识库"), kbPicker.node, kbNote);
+    } catch {
+      if (closed) return;
+      kbLoaded = false;
+      kbNote.textContent = "知识库列表读取失败，可在下面手动填写知识库标识。";
+      kbSection.replaceChildren(el("h3", "", "知识库"), manualKbs, kbNote);
+    }
+  }
   const instructions = el("textarea", "instructions-input"); instructions.id = "create-instructions"; instructions.name = "create-instructions"; instructions.rows = 8; instructions.maxLength = 64000;
   instructions.placeholder = "留空使用默认指令";
   instructions.addEventListener("input", () => { draft.instructions = instructions.value; });
+  presetSelect.addEventListener("change", () => {
+    const next: AgentPreset = presetSelect.value === "kb" ? "kb" : "general";
+    if (next === preset) return;
+    // The template is a convenience, never overwrites what the person typed.
+    if (next === "kb" && instructions.value.trim() === "") { instructions.value = KB_QA_INSTRUCTIONS; draft.instructions = KB_QA_INSTRUCTIONS; }
+    if (next === "general" && instructions.value.trim() === KB_QA_INSTRUCTIONS) { instructions.value = ""; draft.instructions = ""; }
+    preset = next;
+    draft.readOnly = next === "kb";
+    draft.workspaceDirectories = next === "kb" ? readOnlyWorkspaceDirectories(draft.workspaceDirectories) : draft.workspaceDirectories.map(entry => ({ ...entry, access: "read_write" as const }));
+    kbSection.hidden = next !== "kb";
+    presetNote.textContent = next === "kb" ? "只读问答 Agent：只根据已绑定的知识库回答，不执行任务，不写文件，不使用插件，默认不联网。" : "";
+    presetNote.hidden = !presetNote.textContent;
+    if (next === "kb") void loadKbs();
+  });
+  presetNote.hidden = true;
   const errors = el("div", "va-create-errors");
   const avatarRow = field("头像", portrait); avatarRow.append(preview);
-  form.append(field("名称", name), avatarRow, field("使用的模型", model), manualRow, modelNote,
+  form.append(field("预设", presetSelect), presetNote, kbSection, field("名称", name), avatarRow, field("使用的模型", model), manualRow, modelNote,
     note("Agent 在自己的工作目录里读写；网络和投递权限仍由会话与宿主控制。"),
     field("指令", instructions, "创建后可继续在编辑页完善 Skill、MCP、知识库和工作目录。"), errors);
   panel.body.append(form);

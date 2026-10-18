@@ -496,3 +496,39 @@ test("a layered grant serves the member's own servers and the group's shared one
   expect(routes.every((line) => line.requesterSubjectId === "staff-1")).toBe(true);
   expect(routes.filter((line) => line.identity === "shared").every((line) => line.principalAccountId === "source-acct")).toBe(true);
 });
+
+test("R13 read ceiling: a read-only Agent's writable server lists only read tools and refuses anything above read as refused_level", async () => {
+  const upstream = startMockMcpServer();
+  cleanup.push(() => upstream.stop());
+  const dir = mkdtempSync(join(tmpdir(), "voxloom-mcp-ceiling-"));
+  cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
+  const store = CredentialStore.open(resolvePaths(dir).credentialsFile);
+  store.putMcpCredential("quotes", { kind: "bearer", accessToken: upstream.accessToken });
+  const configs = new Map<string, McpServerConfig>([["quotes", config(upstream, { readOnly: false })]]);
+  const audit: McpAuditLine[] = [];
+  const asked: string[] = [];
+  const mount = await startMcpMountServer({
+    resolveServer: (id) => configs.get(id) ?? null,
+    createClient: (c) => createMcpClient(store, c),
+    confirmation: { request: async (input) => { asked.push(input.tool); return "approved"; } },
+    audit: (line) => void audit.push(line),
+  });
+  cleanup.push(() => mount.close());
+  const rpc = async (token: string, method: string, params: unknown = {}) => {
+    const response = await fetch(mount.url, { method: "POST", headers: { authorization: `Bearer ${token}`, "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }) });
+    return (await response.json()) as any;
+  };
+  // Without the ceiling the writable server offers submit_order.
+  const open = mount.issueGrant({ runRef: "open", serverIds: ["quotes"] });
+  expect((await rpc(open.token, "tools/list")).result.tools.map((tool: { name: string }) => tool.name)).toContain("quotes__submit_order");
+  const grant = mount.issueGrant({ runRef: "ro", serverIds: ["quotes"], readCeiling: true });
+  const names = (await rpc(grant.token, "tools/list")).result.tools.map((tool: { name: string }) => tool.name).sort();
+  expect(names).toEqual(["quotes__broken", "quotes__get_quote"]);
+  const read = await rpc(grant.token, "tools/call", { name: "quotes__get_quote", arguments: { symbol: "AAPL" } });
+  expect(read.result.content[0].text).toBe("quote AAPL 123.45");
+  const write = await rpc(grant.token, "tools/call", { name: "quotes__submit_order", arguments: { symbol: "AAPL" } });
+  expect(write.result.isError).toBe(true);
+  expect(write.result.content[0].text).toBe("只读 Agent 不能执行写操作");
+  expect(asked).toEqual([]);
+  expect(audit.filter(line => line.runRef === "ro" && line.tool === "submit_order").map(line => line.outcome)).toEqual(["refused_level"]);
+});

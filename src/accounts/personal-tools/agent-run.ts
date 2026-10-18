@@ -209,7 +209,7 @@ export function buildPersonalAgentRun(options: {
   }
   // R11: the Runtime capability comes from the workspace alone: write needs a read_write directory (and a verified executor).
   const hasWritableDirectory = definition.workspaceDirectories.some(directory => directory.access === "read_write");
-  const requestedCapabilities: ["read"] | ["read", "write"] = options.executorVerified === true && hasWritableDirectory ? ["read", "write"] : ["read"];
+  const requestedCapabilities: ["read"] | ["read", "write"] = options.executorVerified === true && hasWritableDirectory && !definition.readOnly ? ["read", "write"] : ["read"];
   return {
     maxWallSeconds,
     privateRoute,
@@ -232,6 +232,7 @@ export function buildPersonalAgentRun(options: {
       thinkingEffort: definition.thinkingEffort,
       knowloomKbs: definition.knowloomKbs,
       mcpServers: definition.mcpServers,
+      ...(definition.readOnly ? { readOnly: true } : {}),
       // Public web tools are basic account capabilities; channel bindings gate individual runs.
       webAccessEnabled: true,
       message: options.message,

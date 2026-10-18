@@ -1,6 +1,6 @@
-import { expect, test } from "bun:test";
+import { afterEach, expect, test } from "bun:test";
 import { ApiError } from "../../src/admin/console/client/core/errors.ts";
-import { featureHarness, flush, deferred, TestNode } from "./support/feature-harness.ts";
+import { featureHarness, flush, deferred, setHarnessFeatures, TestNode } from "./support/feature-harness.ts";
 const modulePath = "./features/installations/index.ts";
 /** Operator fixtures exercise platform sessions; account fixtures exercise their own tenant sessions. */
 const operatorHarness = (exportName: string, request: (path: string, options?: any) => Promise<unknown>) => featureHarness(modulePath, exportName, request, true);
@@ -636,4 +636,23 @@ test("new group-sharing error codes have Chinese messages", async () => {
   for (const code of ["group_share_invalid", "group_share_source_invalid", "group_share_source_must_be_host", "group_share_plugin_not_installed", "group_share_direct_conversation", "group_share_provider_unsupported", "group_share_unavailable", "shared_mcp_server_read_only", "shared_mcp_tool_not_write"]) {
     expect(responseError(400, { code, message: "en" }).message).toMatch(/[一-鿿]/);
   }
+});
+
+afterEach(() => setHarnessFeatures(undefined));
+test("R13: without the group-memory feature the session detail has no 群知识 or 自省日志 fold and the editor has no dream-time field", async () => {
+  setHarnessFeatures(["teams"]);
+  const h = await setup(); await h.page.refresh(); await pick(h);
+  const heads = h.page.node.querySelectorAll(".vl-fold-head").map((n: TestNode) => n.textContent);
+  expect(heads.some((t: string) => t.includes("绑定"))).toBe(true);
+  for (const title of ["群知识", "自省日志"]) expect(heads.some((t: string) => t.includes(title)), title).toBe(false);
+  const ids = h.page.node.querySelectorAll("*").map((n: TestNode) => n.id);
+  expect(ids).toContain("installation-agentRevisionPolicy");
+  expect(ids).not.toContain("installation-dreamTimeOverride");
+  expect(h.calls.some((call: { path: string }) => call.path.includes("/dream-journal") || call.path.endsWith("/i1/knowledge"))).toBe(false);
+  h.dispose();
+  setHarnessFeatures(["group-memory"]);
+  const on = await setup(); await on.page.refresh(); await pick(on);
+  const onHeads = on.page.node.querySelectorAll(".vl-fold-head").map((n: TestNode) => n.textContent);
+  for (const title of ["群知识", "自省日志"]) expect(onHeads.some((t: string) => t.includes(title)), title).toBe(true);
+  on.dispose();
 });

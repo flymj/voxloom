@@ -11,7 +11,7 @@ import type { AccountStore, AgentGrantRef } from "./store.ts";
 export interface CatalogRow {
   ownerAccountId: string; ownerDisplayName: string; agentId: string; name: string; serviceProfile: AgentServiceProfile;
   enabled: boolean; revision: number; pzoneAccess: "off" | "registered" | "public";
-  kind: "local" | "a2a"; a2aCardUrl: string; a2aAuth: "none" | "bearer"; a2aPublished: boolean;
+  kind: "local" | "a2a"; a2aCardUrl: string; a2aAuth: "none" | "bearer"; a2aPublished: boolean; readOnly: boolean;
   /** Configured single-run time limit of this Agent; null means no time limit. */
   maxTaskRuntimeSeconds: number | null;
 }
@@ -31,7 +31,7 @@ export class AgentCatalog {
       return registry.listAgents().filter(agent => agent.kind !== "qca").map(agent => ({
         ownerAccountId, ownerDisplayName: owner.displayName, agentId: agent.agentId, name: agent.displayName,
         serviceProfile: { ...agent.serviceProfile }, enabled: agent.enabled, revision: agent.revision, pzoneAccess: agent.pzoneAccess,
-        kind: agent.kind as "local" | "a2a", a2aCardUrl: agent.a2aCardUrl, a2aAuth: agent.a2aAuth, a2aPublished: agent.a2aPublished, maxTaskRuntimeSeconds: agent.limits.maxTaskRuntimeSeconds,
+        kind: agent.kind as "local" | "a2a", a2aCardUrl: agent.a2aCardUrl, a2aAuth: agent.a2aAuth, a2aPublished: agent.a2aPublished, readOnly: agent.readOnly, maxTaskRuntimeSeconds: agent.limits.maxTaskRuntimeSeconds,
       }));
     } catch { return []; }
     finally { registry?.close(); }

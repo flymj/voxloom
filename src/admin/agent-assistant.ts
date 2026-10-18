@@ -73,6 +73,7 @@ patch 可用字段（${ASSISTANT_FIELDS.join("、")}）：
 - pzoneAccess: "off"|"registered"|"public"
 - workspaceDirectories: [{kind: "home"|"path", path: 绝对路径（home 为空字符串）, access: "read_write"|"read_only", isDefault: boolean}]，完整的目标列表，最多 16 项，必须保留一个 home 项且恰有一个默认目录；新增目录或放宽为读写需用户确认
 - mcpServers: string[]，完整的目标列表，最多 16 个且不重复，每项必须取 context.availableMcpServers 的 id（已在宿主配置的 MCP 服务；readOnly 为 false 的服务可执行写操作，写操作仍需用户在钉钉逐次确认；credentialConfigured 为 false 的服务尚未配置凭据，需提醒用户先在 Console「MCP 服务」/「我的 MCP」完成）。你可以建议新增或移除挂载，但新增挂载需用户确认
+- readOnly: boolean，只读问答 Agent：只能回答问题，不执行任务、不用插件、不写文件；打开时 workspaceDirectories 必须全部为 read_only，MCP 只能用读工具；从 true 改回 false 需用户确认
 
 不能通过这里修改（${FORBIDDEN_AGENT_FIELDS.join("、")}）：Agent 类型（kind）、QCA 标识、A2A 连接地址与认证、A2A 令牌、启用/停用。用户需要时请告诉他到现有的 Agent 编辑器里修改，不要放进 patch。
 

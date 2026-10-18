@@ -7,16 +7,20 @@ export type ChannelRejectionCode =
   | "local_execution_enabled" | "console_not_isolated" | "ingress_not_isolated" | "dedicated_executor_required"
   | "dedicated_executor_unavailable" | "dedicated_executor_unverified"
   | "task_in_progress" | "task_in_progress_approval" | "task_in_progress_account" | "nothing_to_cancel" | "session_reset" | "reply_refused" | "question_images_unsupported"
-  | "team_selection_required" | "team_unavailable" | "workbench_identity_unavailable" | "workbench_agent_not_own" | "workbench_user_disabled";
+  | "team_selection_required" | "team_unavailable" | "workbench_identity_unavailable" | "workbench_agent_not_own" | "workbench_user_disabled" | "agent_read_only";
 
 /** A sender whose Agent coordinates several teams must pick one; only Console and the CLI can. */
 export const TEAM_SELECTION_REQUIRED_TEXT = "该 Agent 协调多个团队，请先在 Console 或 CLI 选择团队";
+
+/** R13: a read-only Agent never runs a task. */
+export const AGENT_READ_ONLY_TEXT = "这个 Agent 是只读问答 Agent，不执行任务。";
 
 const REJECTIONS: Record<ChannelRejectionCode, string> = {
   team_selection_required: TEAM_SELECTION_REQUIRED_TEXT,
   team_unavailable: "该 Agent 的团队当前不可用，请先在 Console 检查团队后再试。",
   workbench_identity_unavailable: "无法确认你的账号，这条私有任务没有执行。请重新登录后再试。",
   workbench_agent_not_own: "私有任务只能使用你自己的 Agent，这条消息没有执行。",
+  agent_read_only: AGENT_READ_ONLY_TEXT,
   workbench_user_disabled: "你的账号当前已停用，这条私有任务没有执行。",
   question_images_unsupported: "当前任务正在等待文字回答，这次图片没有送入模型。请先回答问题，任务结束后再发图片。",
   sender_not_allowed: "管理员已关闭你的钉钉任务权限，请联系管理员；知识库问答可以继续。",

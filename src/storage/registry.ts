@@ -82,7 +82,7 @@ function foregroundInstallationId(scope: string): string | null {
   return /^([^:]+):foreground(?::|$)/u.exec(scope)?.[1] ?? null;
 }
 
-export const REGISTRY_SCHEMA_VERSION = 73;
+export const REGISTRY_SCHEMA_VERSION = 74;
 const SCHEMA_VERSION = REGISTRY_SCHEMA_VERSION;
 const ROUTINE_CONTROL_SCHEMA = `
 CREATE TABLE IF NOT EXISTS routine_run_grants(
@@ -296,6 +296,7 @@ CREATE TABLE IF NOT EXISTS agents(
   skills_json TEXT NOT NULL DEFAULT '[]',
   workspace_directories_json TEXT NOT NULL DEFAULT '[]',
   mcp_servers_json TEXT NOT NULL DEFAULT '[]',
+  read_only INTEGER NOT NULL DEFAULT 0 CHECK(read_only IN (0,1)),
   enabled INTEGER NOT NULL,
   revision INTEGER NOT NULL,
   created_at INTEGER NOT NULL,
@@ -327,6 +328,7 @@ CREATE TABLE IF NOT EXISTS agent_revisions(
   skills_json TEXT NOT NULL DEFAULT '[]',
   workspace_directories_json TEXT NOT NULL DEFAULT '[]',
   mcp_servers_json TEXT NOT NULL DEFAULT '[]',
+  read_only INTEGER NOT NULL DEFAULT 0 CHECK(read_only IN (0,1)),
   enabled INTEGER NOT NULL,
   created_at INTEGER NOT NULL,
   PRIMARY KEY(agent_id, revision)
@@ -1133,6 +1135,7 @@ interface AgentRow {
   service_profile_json?: string;
   workspace_directories_json?: string;
   mcp_servers_json?: string;
+  read_only?: number;
   instructions: string;
   model_id: string;
   thinking_effort: AgentDefinition["thinkingEffort"];
@@ -1533,6 +1536,7 @@ function agentFromRow(row: AgentRow): AgentDefinition {
     skills: JSON.parse(row.skills_json),
     workspaceDirectories: JSON.parse(row.workspace_directories_json ?? "[]"),
     mcpServers: JSON.parse(row.mcp_servers_json ?? "[]"),
+    readOnly: (row.read_only ?? 0) === 1,
   });
   return {
     agentId: row.agent_id,
@@ -3275,6 +3279,13 @@ export class Registry {
           db.exec("UPDATE account_dingtalk_bindings SET kind='auto' WHERE user_id IN (SELECT user_id FROM app_users WHERE origin='dingtalk')");
           current = 73;
         }
+        if (current === 73) {
+          // R13: read-only (Q&A) Agents.
+          for (const table of ["agents", "agent_revisions"] as const) {
+            addColumnIfMissing(db, table, "read_only", "INTEGER NOT NULL DEFAULT 0 CHECK(read_only IN (0,1))");
+          }
+          current = 74;
+        }
         if (current !== stored.version) {
           db.query("UPDATE schema_meta SET version=? WHERE singleton=1").run(current);
         }
@@ -3398,7 +3409,7 @@ export class Registry {
       assertManagedModelSelection(dirname(this.filePath),parsed);
       this.db
         .query(
-          "INSERT INTO agents(agent_id,display_name,instructions,model_id,memory_model_id,thinking_effort,capability_packs,coding_execution_mode,limits_json,knowloom_kb,knowloom_kbs,dream_time,kind,qca_agent_id,qca_environment_id,a2a_card_url,a2a_auth,a2a_skills_json,a2a_published,disclose_knowledge_sources,disclose_code_paths,skills_json,pzone_access,service_profile_json,workspace_directories_json,mcp_servers_json,enabled,revision,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,1,?,?)",
+          "INSERT INTO agents(agent_id,display_name,instructions,model_id,memory_model_id,thinking_effort,capability_packs,coding_execution_mode,limits_json,knowloom_kb,knowloom_kbs,dream_time,kind,qca_agent_id,qca_environment_id,a2a_card_url,a2a_auth,a2a_skills_json,a2a_published,disclose_knowledge_sources,disclose_code_paths,skills_json,pzone_access,service_profile_json,workspace_directories_json,mcp_servers_json,read_only,enabled,revision,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,1,?,?)",
         )
         .run(
           agentId,
@@ -3427,6 +3438,7 @@ export class Registry {
           JSON.stringify(parsed.serviceProfile),
           JSON.stringify(parsed.workspaceDirectories),
           JSON.stringify(parsed.mcpServers),
+          parsed.readOnly ? 1 : 0,
           now,
           now,
         );
@@ -3580,6 +3592,7 @@ export class Registry {
         skills: patch.skills ?? current.skills,
         workspaceDirectories: patch.workspaceDirectories ?? current.workspaceDirectories,
         mcpServers: patch.mcpServers ?? current.mcpServers,
+        readOnly: patch.readOnly ?? current.readOnly,
       });
       if(current.enabled) assertManagedModelSelection(dirname(this.filePath),parsed);
       if (parsed.pzoneAccess !== "off" && !canFrontConversation(parsed)) {
@@ -3594,7 +3607,7 @@ export class Registry {
           `UPDATE agents
            SET display_name=?,instructions=?,model_id=?,memory_model_id=?,thinking_effort=?,limits_json=?,
                knowloom_kb=?,knowloom_kbs=?,dream_time=?,kind=?,qca_agent_id=?,qca_environment_id=?,a2a_card_url=?,a2a_auth=?,a2a_skills_json=?,a2a_published=?,
-               disclose_knowledge_sources=?,disclose_code_paths=?,skills_json=?,pzone_access=?,service_profile_json=?,workspace_directories_json=?,mcp_servers_json=?,
+               disclose_knowledge_sources=?,disclose_code_paths=?,skills_json=?,pzone_access=?,service_profile_json=?,workspace_directories_json=?,mcp_servers_json=?,read_only=?,
                revision=revision+1,updated_at=?
            WHERE agent_id=? AND revision=?`,
         )
@@ -3622,6 +3635,7 @@ export class Registry {
           JSON.stringify(parsed.serviceProfile),
           JSON.stringify(parsed.workspaceDirectories),
           JSON.stringify(parsed.mcpServers),
+          parsed.readOnly ? 1 : 0,
           now,
           agentId,
           expectedRevision,
@@ -3725,12 +3739,12 @@ export class Registry {
         `INSERT INTO agent_revisions(
            agent_id,revision,display_name,instructions,model_id,memory_model_id,thinking_effort,
            capability_packs,coding_execution_mode,limits_json,knowloom_kb,knowloom_kbs,dream_time,
-           kind,qca_agent_id,qca_environment_id,a2a_card_url,a2a_auth,a2a_skills_json,a2a_published,disclose_knowledge_sources,disclose_code_paths,skills_json,pzone_access,service_profile_json,workspace_directories_json,mcp_servers_json,
+           kind,qca_agent_id,qca_environment_id,a2a_card_url,a2a_auth,a2a_skills_json,a2a_published,disclose_knowledge_sources,disclose_code_paths,skills_json,pzone_access,service_profile_json,workspace_directories_json,mcp_servers_json,read_only,
            enabled,created_at
          )
          SELECT agent_id,revision,display_name,instructions,model_id,memory_model_id,thinking_effort,
                 capability_packs,coding_execution_mode,limits_json,knowloom_kb,knowloom_kbs,dream_time,
-                kind,qca_agent_id,qca_environment_id,a2a_card_url,a2a_auth,a2a_skills_json,a2a_published,disclose_knowledge_sources,disclose_code_paths,skills_json,pzone_access,service_profile_json,workspace_directories_json,mcp_servers_json,
+                kind,qca_agent_id,qca_environment_id,a2a_card_url,a2a_auth,a2a_skills_json,a2a_published,disclose_knowledge_sources,disclose_code_paths,skills_json,pzone_access,service_profile_json,workspace_directories_json,mcp_servers_json,read_only,
                 enabled,?
          FROM agents WHERE agent_id=?`,
       )
