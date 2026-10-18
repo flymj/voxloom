@@ -518,6 +518,35 @@ describe("personal tasks over the executor link (real executor child)", () => {
     expect(f.kbCalls).toHaveLength(count);
   }, 120_000);
 
+  test("a group installation's bound knowledge bases are reported group-authorized; the same read without an installation is private", async () => {
+    const f = await fixture({ realKnowledge: true, knowloomKbs: ["manual"], scripts: {
+      "MARK-KB-GROUP": [{ tool: "knowledge", operation: "search", args: { kb: "manual", question: "frost" } }],
+      "MARK-KB-DM": [{ tool: "knowledge", operation: "search", args: { kb: "manual", question: "frost" } }],
+    } });
+    const scopes: Array<{ requestId: string; scope: unknown }> = [];
+    f.service.setChannelPublisher({
+      protectKnowledge: (_userId, requestId, scope) => { scopes.push({ requestId, scope }); },
+      publishState: () => null, publish: () => { throw new Error("no sends in this fixture"); },
+    });
+    const admit = (marker: string, installation?: { installationId: string; hostAccountId: string }) => {
+      const input = f.input(marker);
+      return f.service.admitChannelTask(f.userId, { ...input,
+        source: { provider: "dingtalk", connectionScope: "fixture-channel", conversationId: "fixture-room", messageId: input.idempotencyKey },
+        policy: { revision: input.agent.revision, catalogRevision: 1, actionIds: ["dws.doc.search"] }, session: { key: "a".repeat(64) },
+        ...(installation === undefined ? {} : { installation }),
+      });
+    };
+    const group = await admit("MARK-KB-GROUP", { installationId: "inst-1", hostAccountId: f.userId });
+    expect((await f.until(group.request.requestId, v => ["completed", "failed"].includes(v.status))).status).toBe("completed");
+    const direct = await admit("MARK-KB-DM");
+    expect((await f.until(direct.request.requestId, v => ["completed", "failed"].includes(v.status))).status).toBe("completed");
+    const of = (id: string) => scopes.filter(entry => entry.requestId === id).map(entry => entry.scope);
+    expect(of(group.request.requestId).length).toBeGreaterThan(0);
+    expect(of(group.request.requestId).every(scope => JSON.stringify(scope) === JSON.stringify({ groupAuthorized: true }))).toBe(true);
+    expect(of(direct.request.requestId).length).toBeGreaterThan(0);
+    expect(of(direct.request.requestId).every(scope => scope === undefined)).toBe(true);
+  }, 120_000);
+
   test("capability inventory: tools the model is offered inside an executor run (read+write, verified boundary)", async () => {
     const f = await fixture({ scripts: { "MARK-INV": [SEARCH] } });
     const created = await f.service.createTask(A, f.input("MARK-INV"));

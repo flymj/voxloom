@@ -23,7 +23,11 @@ export interface PersonalKnowledgeOptions {
   agent: PersonalRequestAgent;
   requestedKbIds: readonly string[];
   isLive: () => boolean;
-  beforeAccess: () => void | Promise<void>;
+  /**
+   * Awaited before any protected read. `kbIds` are the Agent-bound ids (as requested) this access is for; null when the
+   * access cannot be attributed to a requested KB, which a caller must treat as private (fail closed).
+   */
+  beforeAccess: (access: { kbIds: readonly string[] | null }) => void | Promise<void>;
   /** Host verifies the original channel intake and its live sender binding. */
   platformChannel?: (() => { installationId: string; connectionId: string; conversationId: string } | null) | undefined;
   entitlements?: (userId: string) => SharedKnowledgeProvision[];
@@ -205,7 +209,13 @@ export async function preparePersonalKnowledge(options: PersonalKnowledgeOptions
     server = await startKnowloomScopeServer({
       root, sources: () => current().sources,
       resolveScope: () => { current(); return kbIds; }, scopeVersion: () => current().version,
-      beforeAccess: async () => { current(); await options.beforeAccess(); current(); },
+      beforeAccess: async access => {
+        current();
+        const originals = new Map(bindings.map(binding => [binding.ref, binding.original]));
+        const named = access.kbIds.map(ref => originals.get(ref));
+        await options.beforeAccess({ kbIds: named.length > 0 && named.every(id => id !== undefined) ? named as string[] : null });
+        current();
+      },
     });
     current();
     const issued = server.issueScope({ scopeId: randomUUID(), agentId: agent.agentId, revision: agent.revision, kbIds });

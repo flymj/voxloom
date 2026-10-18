@@ -1312,12 +1312,15 @@ export class ChannelTaskCoordinator {
 
   // ---- D. explicit publication (the initiator's own Console decision) ----
   /** Persist the visibility fence before a protected MCP result can reach the model. */
-  protectKnowledge(userId: string, requestId: string): void {
+  protectKnowledge(userId: string, requestId: string, scope?: { groupAuthorized: true }): void {
     const intake = this.#ownIntake(userId, requestId);
     if (intake === null) throw new Error("personal_knowledge_visibility_unavailable");
     const watch = this.#watch.get(intake.intakeId);
     const session = this.#sessionFor(authorityOfIntake(intake, userId), intake);
     if (watch && watch.epoch !== session.epoch) throw new Error("personal_knowledge_visibility_unavailable");
+    // The group's own authorized knowledge bases are what that group may see: reading them does not make the answer private.
+    // Anything else (a direct chat, a Workbench task, an access not attributed to those bases) is marked below.
+    if (scope?.groupAuthorized === true && intake.conversationKind === "group") return;
     this.#p.ledger.markRequestKnowledgeAccess(userId, requestId, session.scopeKey, session.epoch);
   }
 

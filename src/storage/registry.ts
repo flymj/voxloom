@@ -86,7 +86,7 @@ function foregroundInstallationId(scope: string): string | null {
   return /^([^:]+):foreground(?::|$)/u.exec(scope)?.[1] ?? null;
 }
 
-export const REGISTRY_SCHEMA_VERSION = 79;
+export const REGISTRY_SCHEMA_VERSION = 80;
 const SCHEMA_VERSION = REGISTRY_SCHEMA_VERSION;
 const ROUTINE_CONTROL_SCHEMA = `
 CREATE TABLE IF NOT EXISTS routine_run_grants(
@@ -3276,9 +3276,10 @@ export class Registry {
           current = 67;
         }
         if (current === 67) {
-          // Three-state web access. The old boolean only worked together with the global flag, so every existing row,
-          // true or false, becomes 'inherit' (follows the operator setting); web_access_enabled stays for downgrades.
+          // Three-state web access. The old boolean was effective only together with the operator flag, so the faithful mapping is
+          // 1 -> 'inherit' (follows the operator setting) and 0 -> 'off'; web_access_enabled stays for downgrades.
           addColumnIfMissing(db, "installations", "web_access", "TEXT NOT NULL DEFAULT 'inherit'");
+          db.exec("UPDATE installations SET web_access='off' WHERE web_access_enabled=0");
           current = 68;
         }
         if (current === 68) {
@@ -3349,6 +3350,17 @@ export class Registry {
           // Group session merge: a session created with parallel Runs records its limit; NULL is the serial default.
           addColumnIfMissing(db, "runtime_sessions", "max_parallel_runs", "INTEGER");
           current = 79;
+        }
+        if (current === 79) {
+          // Repair of the first v68 step, which mapped a group's old web_access_enabled=0 to 'inherit' (turning web on when the operator flag is on).
+          // Provable only for rows that cannot have been created after the 68 migration existed (created before the commit that introduced it,
+          // 2026-10-17 12:17 +08:00) and that no one has set since (no installation.web_access audit row of the three-state shape): their
+          // stored state is still the pre-68 'off'. Later-created rows with web_access_enabled=0 look identical to a default 'inherit' and are left alone.
+          db.exec(`UPDATE installations SET web_access='off'
+            WHERE web_access='inherit' AND web_access_enabled=0 AND created_at < 1792210630000
+              AND NOT EXISTS (SELECT 1 FROM audit WHERE audit.action='installation.web_access' AND audit.entity_type='installation'
+                AND audit.entity_id=installations.installation_id AND audit.detail_json LIKE '%"webAccess":%')`);
+          current = 80;
         }
         if (current !== stored.version) {
           db.query("UPDATE schema_meta SET version=? WHERE singleton=1").run(current);

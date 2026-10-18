@@ -110,7 +110,7 @@ import { agentArtifactBindingForDispatch, createAgentArtifactCapabilityProvider,
 import { AGENT_CALL_INSTRUCTION } from "./agent-call-protocol.ts";
 import { agentCallBindingForDispatch, createAgentCallCapabilityProvider, type AgentCallCapabilityRun } from "../../executor/agent-call-capability.ts";
 import type { inProcess } from "@aerie/agent-core";
-import type { PersonalKnowledgeLease } from "../../knowledge/personal-knowledge.ts";
+import type { PersonalKnowledgeLease, PersonalKnowledgeOptions } from "../../knowledge/personal-knowledge.ts";
 import type { McpMountHost, McpMountLease } from "../../mcp/mount-host.ts";
 import type { PersonalSharedMcpLayer, PersonalSharedMcpPort } from "./shared-mcp-layer.ts";
 import type { PersonalSharedPluginLayer, PersonalSharedPluginPort } from "./shared-plugin-layer.ts";
@@ -145,7 +145,7 @@ export interface PersonalExecutionWiring {
   /** Parent-owned KB authorization. Only its revocable run grant crosses the executor link. */
   knowledge?: (input: {
     userId: string; agent: PersonalRequestAgent; source: PersonalRequestSource; requestedKbIds: readonly string[];
-    isLive: () => boolean; beforeAccess: () => void | Promise<void>;
+    isLive: () => boolean; beforeAccess: PersonalKnowledgeOptions["beforeAccess"];
   }) => Promise<PersonalKnowledgeLease>;
   /**
    * Parent-owned MCP mounting: the Agent's `mcpServers` become one loopback proxy grant per run. Only that revocable grant
@@ -355,7 +355,8 @@ export interface ChannelPublisherPort {
   sendDingTalkMessage?(userId: string, requestId: string, input: DingTalkMessageArgs): DingTalkMessageResult;
   dingTalkMessageStatus?(userId: string, requestId: string, deliveryId: string): DingTalkMessageResult;
   /** Persist visibility restrictions before protected content can enter the model context. */
-  protectKnowledge?(userId: string, requestId: string): void;
+  /** `groupAuthorized`: the access is only to knowledge bases the group's installation binds; the publisher honors it for group conversations only. */
+  protectKnowledge?(userId: string, requestId: string, scope?: { groupAuthorized: true }): void;
   publishState(userId: string, requestId: string): { conversationKind: "direct" | "group"; tainted: boolean; targets: PersonalPublishStateView["targets"] } | null;
   publish(userId: string, requestId: string, input: { target: "conversation" | "robot"; text: string }): unknown;
 }
@@ -1907,11 +1908,15 @@ export class PersonalToolsService implements PersonalHttpService {
           userId: principalAccountId(tracked.authority), agent: request.agent, source: request.source, requestedKbIds: input.knowloomKbs!,
           isLive: () => !tracked.retired && tracked.final === null && !this.#revoked(tracked)
             && this.#isUserEnabled(principalAccountId(tracked.authority)) && link.isLive(),
-          beforeAccess: async () => {
+          beforeAccess: async access => {
             if (!(await this.#executionTrusted(tracked.target))) throw new Error("personal_knowledge_execution_untrusted");
             if (request.source.provider === "dingtalk" || request.source.provider === "workbench") {
               if (!this.#channelPublisher?.protectKnowledge) throw new Error("personal_knowledge_visibility_unavailable");
-              this.#channelPublisher.protectKnowledge(principalAccountId(tracked.authority), tracked.requestId);
+              // Only a group installation's own bound knowledge bases are group-authorized; an access that cannot be
+              // attributed to them (kbIds null) is treated as private.
+              const bound = new Set(input.knowloomKbs ?? []);
+              const groupAuthorized = tracked.installationRef !== null && access.kbIds !== null && access.kbIds.length > 0 && access.kbIds.every(id => bound.has(id));
+              this.#channelPublisher.protectKnowledge(principalAccountId(tracked.authority), tracked.requestId, groupAuthorized ? { groupAuthorized: true } : undefined);
             }
           },
         });

@@ -50,7 +50,7 @@ async function fixture() {
   writeFileSync(join(ownerPaths.root, "knowloom", "endpoint.json"), JSON.stringify({
     schema: "voxloom.knowloom.endpoint.v1", url: `http://127.0.0.1:${upstream.port}/mcp/`, token,
   }));
-  const prepare = async (beforeAccess: () => void | Promise<void> = () => {}) => {
+  const prepare = async (beforeAccess: (access: { kbIds: readonly string[] | null }) => void | Promise<void> = () => {}) => {
     const lease = await preparePersonalKnowledge({ platformPaths: paths, userId: owner, agent,
       requestedKbIds: ["manual"], isLive: () => true, beforeAccess });
     cleanups.push(() => lease.close());

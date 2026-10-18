@@ -53,7 +53,7 @@ async function fixture(kbs = ["manual"]) {
     await provisioner.reconcile();
   };
   let live = true, accessed = false;
-  const prepare = async (userId = caller, requestedKbIds = kbs, beforeAccess: () => void | Promise<void> = () => { accessed = true; }) => {
+  const prepare = async (userId = caller, requestedKbIds = kbs, beforeAccess: (access: { kbIds: readonly string[] | null }) => void | Promise<void> = () => { accessed = true; }) => {
     const lease = await preparePersonalKnowledge({ platformPaths: paths, userId, agent, requestedKbIds, isLive: () => live, beforeAccess });
     cleanups.push(() => lease.close()); return lease;
   };
@@ -134,6 +134,15 @@ test("beforeAccess completes before protected upstream reads", async () => {
   const f = await fixture(), started = deferred(), released = deferred();
   const lease = await f.prepare(f.owner, ["manual"], async () => { started.resolve(); await released.promise; }); const pending = document(lease.grant, "manual"); await started.promise;
   expect(f.ownerServer.accesses()).toBe(0); released.resolve(); expect((await pending).result).toBeDefined();
+});
+test("beforeAccess reports the requested (Agent-bound) KB ids, also when the grant ref is a provision", async () => {
+  const f = await fixture(); await f.share();
+  const seen: Array<readonly string[] | null> = [];
+  const lease = await f.prepare(f.caller, ["manual"], access => { seen.push(access.kbIds); });
+  expect(lease.grant.kbIds).toEqual(["p:docs/manual"]);
+  await document(lease.grant, "p:docs/manual"); await rpc(lease.grant);
+  expect(seen.length).toBeGreaterThanOrEqual(2);
+  expect(seen.every(ids => ids !== null && ids.length === 1 && ids[0] === "manual")).toBe(true);
 });
 test("task cancellation and disabled caller deny live endpoints", async () => {
   const f = await fixture(), lease = await f.prepare(f.owner); f.stop(); expect((await rpc(lease.grant)).error).toBeDefined();

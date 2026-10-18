@@ -422,6 +422,35 @@ test("knowledge read fences group output immediately and survives coordinator re
   expect(f.bodyOf(intake, "result")).not.toContain("KB-PROTECTED-RESULT");
 }, 60_000);
 
+test("group-authorized knowledge does not fence the group answer; an unattributed or direct access still does", async () => {
+  const f = await fixture({ "KB-GRP": "hold", "KB-OTHER": "hold" }, { "KB-GRP": "KB-GROUP-ANSWER", "KB-OTHER": "KB-OTHER-ANSWER" });
+  const intake = f.submit("KB-GRP", { ...GROUP });
+  const c = fresh(f.ports());
+  await c.tick();
+  const requestId = f.ledger.getIntake(intake)!.requestId!;
+  c.protectKnowledge(U1, requestId, { groupAuthorized: true });
+  expect(f.ledger.requestUsedKnowledge(U1, requestId)).toBe(false);
+  expect(c.publishState(U1, requestId)?.tainted).toBe(false);
+  f.release();
+  await f.pump(c, results(f, intake));
+  expect(f.deliveries(intake).find(d => d.kind === "result")).toMatchObject({ targetKind: "conversation", audience: "conversation" });
+  expect(f.bodyOf(intake, "result")).toBe("KB-GROUP-ANSWER");
+  expect(() => f.bodyOf(intake, "result:private")).toThrow();
+  // Without the scope (an access the lease could not attribute to the group's bases) the fence is set as before.
+  const other = f.submit("KB-OTHER", { ...GROUP, messageId: "other-1" });
+  await c.tick();
+  const otherId = f.ledger.getIntake(other)!.requestId!;
+  c.protectKnowledge(U1, otherId);
+  expect(f.ledger.requestUsedKnowledge(U1, otherId)).toBe(true);
+  expect(c.publishState(U1, otherId)?.tainted).toBe(true);
+  // A direct conversation ignores the scope: only a group's own bases are group-authorized.
+  const direct = f.submit("KB-DIRECT", { conversationId: "dm", conversationKind: "direct" });
+  await c.tick();
+  const directId = f.ledger.getIntake(direct)!.requestId!;
+  c.protectKnowledge(U1, directId, { groupAuthorized: true });
+  expect(f.ledger.requestUsedKnowledge(U1, directId)).toBe(true);
+}, 60_000);
+
 for (const [restart, inherited] of [[false, false], [true, false], [true, true]]) test(`knowledge result stays private when a new session precedes delivery${restart ? " after restart" : ""}${inherited ? " with inherited private context" : ""}`, async () => {
   const f = await fixture({ "KB-HOLD": "hold" }, { "KB-HOLD": "KB-PROTECTED-RESULT", "FRESH": "FRESH-PUBLIC-RESULT" });
   if (inherited) {

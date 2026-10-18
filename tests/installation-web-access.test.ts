@@ -44,7 +44,7 @@ test("a new installation inherits, and the setter stores and audits all three st
   ]);
 });
 
-test("schema 68 maps both old boolean values to inherit", () => {
+test("schema 68 keeps an explicit off: web_access_enabled 1 maps to inherit, 0 to off", () => {
   expect(REGISTRY_SCHEMA_VERSION).toBeGreaterThanOrEqual(68);
   const f = setup();
   const file = f.paths.registryDb;
@@ -58,10 +58,34 @@ test("schema 68 maps both old boolean values to inherit", () => {
   const upgraded = Registry.open(file);
   try {
     expect(upgraded.getInstallation(f.g1.installationId)!.webAccess).toBe("inherit");
-    expect(upgraded.getInstallation(f.g2.installationId)!.webAccess).toBe("inherit");
+    expect(upgraded.getInstallation(f.g2.installationId)!.webAccess).toBe("off");
     const raw = new Database(file, { readonly: true });
     expect(raw.query("SELECT COUNT(*) AS n FROM pragma_table_info('installations') WHERE name IN ('web_access','web_access_enabled')").get()).toEqual({ n: 2 });
     raw.close();
+  } finally { upgraded.close(); }
+});
+
+test("schema 79 repairs only provable pre-68 offs that the first 68 step turned into inherit", () => {
+  const f = setup();
+  f.registry.discover({ provider: "dingtalk", connectionId: "c1", conversationId: "g3", conversationKind: "group", displayName: "g3", seenAt: 1 });
+  const g3 = f.registry.bindGroup("c1", "g3", f.agent.agentId, null);
+  const file = f.paths.registryDb;
+  f.registry.close();
+  const db = new Database(file);
+  // g1: existed before the 68 code, old flag off, never set since -> repaired. g2: same but explicitly set to inherit later (audit) -> kept.
+  // g3: created after the 68 code with the default -> indistinguishable from an old off, kept.
+  db.exec("UPDATE installations SET web_access='inherit', web_access_enabled=0, created_at=1 WHERE conversation_id IN ('g1','g2')");
+  db.exec("UPDATE installations SET web_access='inherit', web_access_enabled=0 WHERE conversation_id='g3'");
+  db.query("INSERT INTO audit(audit_id,action,entity_type,entity_id,detail_json,created_at) VALUES('a1','installation.web_access','installation',?,?,2)")
+    .run(f.g2.installationId, JSON.stringify({ webAccess: "inherit", previous: "off", revision: 2 }));
+  db.exec("UPDATE schema_meta SET version=78");
+  db.close();
+  const upgraded = Registry.open(file);
+  try {
+    expect(upgraded.schemaVersion()).toBe(REGISTRY_SCHEMA_VERSION);
+    expect(upgraded.getInstallation(f.g1.installationId)!.webAccess).toBe("off");
+    expect(upgraded.getInstallation(f.g2.installationId)!.webAccess).toBe("inherit");
+    expect(upgraded.getInstallation(g3.installationId)!.webAccess).toBe("inherit");
   } finally { upgraded.close(); }
 });
 
