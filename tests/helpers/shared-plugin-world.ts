@@ -47,6 +47,7 @@ export interface SharedPluginWorldOptions {
   /** Level the sharer confirmed for the shared plugin (default read). */
   level?: ShareLevel;
   nativeCommands?: boolean;
+  productionDriver?: boolean;
   /** Plugins shared by the group (default `["dws"]`). */
   plugins?: string[];
   memberConnected?: boolean;
@@ -137,7 +138,7 @@ export async function sharedPluginWorld(cleanups: Array<() => void | Promise<voi
       ownerDisplayName: (id) => id === SOURCE ? "Xavier" : null,
       resolveAgent: () => ({ revision: 1, catalogRevision: 1, actionIds: ["dws.doc.search"] }),
       sharedPlugins: sharedPlugins(),
-      execution: { paths, loadAgent: (_p, ref) => registry.getAgent(ref.agentId), executor: { link: () => link, boundaryVerified: () => true, ...(options.nativeCommands ? {mode:"local" as const} : {}) }, driver },
+      execution: { paths, loadAgent: (_p, ref) => registry.getAgent(ref.agentId), executor: { link: () => link, boundaryVerified: () => true, ...(options.nativeCommands ? {mode:"local" as const} : {}) }, ...(options.productionDriver ? {} : {driver}) },
     });
     const callbacks = service.executorCallbacks()!;
     service.setChannelPublisher({ protectKnowledge: () => {} } as never);

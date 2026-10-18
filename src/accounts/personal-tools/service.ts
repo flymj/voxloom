@@ -57,7 +57,7 @@ import { RunEventProducer } from "./run-events/producer.ts";
 import { RUN_EVENT_BODY_MAX_CHARS, RunEventBodyLimitError } from "../../admin/console/client/shared/run-event-body-bounds.ts";
 import { projectOutputEvent, projectRunEnvelope } from "./run-events/projection.ts";
 import type { UserRunEvent } from "./run-events/model.ts";
-import { generalPolicyInput, registerVoxPersonalInspection } from "./runtime-catalog.ts";
+import { PRODUCTION_PERSONAL_ACTION_IDS, generalPolicyInput, registerVoxPersonalInspection } from "./runtime-catalog.ts";
 import {
   OPERATION_RESULT_MAX_BYTES, OPERATIONS_PER_TASK_MAX, personalTaskCreateSchema, RESULT_TEXT_MAX, SUMMARY_SCAN_LIMIT, taskAttention, taskMatchesFilter, taskTitle,
   type PersonalAuthSessionView, type PersonalHttpService, type PersonalOperationJson, type PersonalOperationView, type PersonalTaskCreateInput, type PersonalTaskFilter, type PersonalTaskSummary, type PersonalTaskView, type PersonalAgentGrants, type PersonalAgentView, type PersonalTeamLimits, type PersonalTeamPreview, PERSONAL_AGENT_GRANTS_MAX_REFS, TeamRevisionConflict,
@@ -693,6 +693,7 @@ export class PersonalToolsService implements PersonalHttpService {
       executionSupport: userId => this.#pluginExecutionSupport(userId),
     });
     this.#inspection = this.#inProcess === null ? null : registerVoxPersonalInspection({
+      ...(this.#rehearsal || options.execution?.driver !== undefined ? {} : { supportedActionIds: PRODUCTION_PERSONAL_ACTION_IDS }),
       readiness: (trusted, actionId) => this.#readiness(this.#byClient.get(trusted.clientRequestId), actionId),
     });
     if (this.#execution !== null) {
@@ -864,7 +865,7 @@ export class PersonalToolsService implements PersonalHttpService {
       bindRun: (...args) => inner.bindRun(...args),
       execute: (...args) => inner.execute(...args),
       authorize: async (...args) => {
-        const decision = await inner.authorize(...args);
+        const decision = this.#actionImplemented(args[2].actionId) ? await inner.authorize(...args) : { status: "deny" as const, code: "personal_provider_unavailable" };
         try {
           const [binding, , action, phase] = args;
           const tracked = owner(binding as { admissionRef?: unknown });
@@ -920,12 +921,16 @@ export class PersonalToolsService implements PersonalHttpService {
     const snapshot=this.#runPluginSnapshot(tracked);
     return snapshot?pluginAwareness(snapshot,{canExecute:tracked.sharedPlugins===null && this.#nativeBridgeRefusal(principalAccountId(tracked.authority),tracked.target)===null}):{plugins:[]};
   }
-  /** Cached account readiness for one task, exactly as the Runtime's inspection reads it. */
+  #actionImplemented(actionId: string): boolean {
+    return this.#rehearsal || this.#execution?.driver !== undefined || PRODUCTION_PERSONAL_ACTION_IDS.includes(actionId);
+  }
+  /** Readiness includes execution support; an account connection alone is insufficient. */
   #readiness(tracked: Tracked | undefined, actionId: string): { state: "unknown" | PersonalAccountView["state"]; capabilityReady: boolean; reason: string | null } {
     if (!tracked || tracked.final !== null) return { state: "unknown", capabilityReady: false, reason: "personal_request_unknown" };
     // Rehearsal: no account is needed, and the model is told so (every tracked task here is a rehearsal task).
     if (this.#rehearsal) { catalogAction(actionId); return { state: "connected", capabilityReady: true, reason: null }; }
     const action = catalogAction(actionId);
+    if (!this.#actionImplemented(actionId)) return { state: "unknown", capabilityReady: false, reason: "personal_provider_unavailable" };
     // R6-3: a plugin the group shares is usable through the sharer when the member has no connection of their own.
     if (tracked.sharedPlugins !== null) return this.#sharedAllows(tracked, actionId)
       ? { state: "connected", capabilityReady: true, reason: null }
@@ -1828,7 +1833,7 @@ export class PersonalToolsService implements PersonalHttpService {
       this.#note(tracked, "run.dispatch", "向执行服务派发运行", { max_wall_seconds: tracked.maxWallSeconds, capabilities: input.requestedCapabilities, model: input.modelId, ...(tracked.sessionKey === null ? {} : { private_session: true }) });
       const nativeBridge = tracked.sharedPlugins === null && this.#nativeBridgeRefusal(principalAccountId(tracked.authority), tracked.target) === null;
       // R13: a read-only Agent is offered no plugin actions at all.
-      const actionIds = input.readOnly === true ? [] : applyLegacyWrapperPolicy(request.policy.actionIds, nativeBridge);
+      const actionIds = input.readOnly === true ? [] : applyLegacyWrapperPolicy(request.policy.actionIds, nativeBridge).filter(id => this.#actionImplemented(id));
       // Use the captured initiator and policy, never the shared Agent owner or model-supplied input.
       // A refresh may remove routes but cannot acquire a bridge/legacy action missing at dispatch.
       const sharedScope = tracked.sharedPlugins !== null && this.#delegated !== null && this.#sharedCommandAvailable(tracked)
@@ -2410,7 +2415,7 @@ export class PersonalToolsService implements PersonalHttpService {
     const admissionRef = await this.#bind(tracked, { runtimeRunId: run.runId, executionRunId: run.taskId });
     const inspection = this.#inspection!;
     tracked.hook = { binding: { admissionRef }, inspection,
-      policy: preparePersonalActionPolicy({ policy: generalPolicyInput(request.policy), inspection }),
+      policy: preparePersonalActionPolicy({ policy: generalPolicyInput(request.policy, "general", request.policy.actionIds.filter(id => this.#actionImplemented(id))), inspection }),
       deadlineAt: personalToolsDeadline(tracked.deadlineAt) };
     return tracked.hook;
   }

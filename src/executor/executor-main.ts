@@ -51,7 +51,7 @@ import { randomBytes } from "node:crypto";
 import { dirname, join } from "node:path";
 import type { GeneralPersonalToolsRequest, GeneralPersonalToolsRunRef } from "@aerie/agent-core/general-personal-tools";
 import { preparePersonalActionPolicy } from "@aerie/agent-core/general-personal-tools";
-import { registerVoxPersonalInspection, type PersonalReadinessView } from "../accounts/personal-tools/runtime-catalog.ts";
+import { PRODUCTION_PERSONAL_ACTION_IDS, registerVoxPersonalInspection, type PersonalReadinessView } from "../accounts/personal-tools/runtime-catalog.ts";
 import { projectOutputEvent, projectRunEnvelope } from "../accounts/personal-tools/run-events/projection.ts";
 import { resolvePaths, type VoxLoomPaths } from "../config/paths.ts";
 import { writeProvisionsStateRoot, writeSharedProvisionsRoot } from "../config/provisions.ts";
@@ -346,7 +346,9 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
     };
     relay = startModelRelay({ fetchToken });
 
-    const inspection = registerVoxPersonalInspection({
+    const inspections = new WeakMap<RunRecord, ReturnType<typeof registerVoxPersonalInspection>>();
+    const createInspection = (supportedActionIds: readonly string[]) => registerVoxPersonalInspection({
+      supportedActionIds,
       readiness: async (trusted, actionId) => {
         const record = byClient.get(trusted.clientRequestId) ?? byClient.get(trusted.originClientRequestId ?? "");
         const unknown: PersonalReadinessView = { state: "unknown", capabilityReady: false, reason: null };
@@ -423,6 +425,14 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
       record.taskId = run.taskId;
       record.hookSeen.resolve();
       if (record.personal === null) return null;
+      let inspection = inspections.get(record);
+      if (inspection === undefined) {
+        // The authenticated parent policy may include test/rehearsal adapters.
+        // Production policies already exclude unsupported legacy actions.
+        const allowed = record.personal.policyInput.allowedActionIds;
+        inspection = createInspection([...PRODUCTION_PERSONAL_ACTION_IDS, ...(Array.isArray(allowed) ? allowed.filter((id): id is string => typeof id === "string") : [])]);
+        inspections.set(record, inspection);
+      }
       try { record.policy ??= preparePersonalActionPolicy({ policy: record.personal.policyInput as never, inspection }); }
       catch {
         record.tracer.note("personal.hook.failed", "个人工具策略准备失败", { reason: "policy_prepare_failed" }, "error");

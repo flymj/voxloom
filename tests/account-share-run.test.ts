@@ -660,3 +660,16 @@ test("a shared command discards output when the share is withdrawn before comple
   w.share("high",[]);writeFileSync(join(config,"release"),"release");
   expect(await execution).toMatchObject({status:"failed",reason:"personal_shared_scope_required",stdout:"",stderr:expect.any(String)});
 });
+
+test("production shared inspection never marks unimplemented A1 wrappers ready", async () => {
+ const w=await sharedPluginWorld(cleanups,{plugins:["a1"],productionDriver:true});
+ await open(w);await w.bind();
+ expect(await w.callbacks.readiness({runRef:"ref-1"},"a1.ci.run.get")).toEqual({state:"unknown",capabilityReady:false,reason:"personal_provider_unavailable"});
+ expect(JSON.stringify(w.dispatches[0]!.personal!.policyInput)).not.toContain("a1.ci.run.get");
+});
+
+test("shared readiness does not confuse a configured share with a connected source account", async () => {
+ const w=await sharedPluginWorld(cleanups,{sourceConnected:false});
+ await open(w);await w.bind();
+ expect(await w.callbacks.readiness({runRef:"ref-1"},"dws.doc.search")).toMatchObject({capabilityReady:false});
+});

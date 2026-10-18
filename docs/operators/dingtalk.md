@@ -512,3 +512,19 @@ Trace 与审计只有标识符和摘要，不含凭据；一次性登录链接�
 普通 Bash、本地文件处理、构建和测试不需要帐号身份，保持可用；需要登录的插件调用使用群共享身份。
 
 失败卡使用 Console 中的实际任务编号；没有生成结果时只提示失败与执行轨迹，不提示存在私聊结果。
+
+### Personal action availability and diagnostics
+
+The production fixed `personal_tools` adapter implements only the DWS actions.
+A1/Code legacy action descriptors are retained for history, validation and test
+adapters, but are omitted from production executable catalogs and run policies;
+readiness and authorization return `personal_provider_unavailable` for them.
+Use the installed plugin's general CLI under the configured shared identity.
+An empty per-run services/plugins view means no entry point was granted in that
+run; it does not establish that the source account is disconnected.
+
+Personal result bodies remain private. The Runtime preserves only the literal
+operational categories `personal_provider_unavailable`,
+`personal_shared_scope_required`, `personal_authority_changed`, and
+`personal_executor_unavailable`. Unknown provider codes and all free-form details
+remain redacted. `personal_call_redacted` is not evidence of expired credentials.
