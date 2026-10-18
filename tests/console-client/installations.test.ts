@@ -499,6 +499,45 @@ test("nothing shared: enabling shows the source picker, the host scope is the de
   });
   h.dispose();
 });
+const selfCandidate = { accountId: "self-account", displayName: "本人", plugins: [{ id: "dws", label: "钉钉" }, { id: "a1", label: "A1" }, { id: "github", label: "GitHub" }], mcpServers: [] };
+test("a sole self candidate preserves saved host scope until explicitly selected and saved", async () => {
+  const h = await sharedSetup({ kind: "group", shareSource: sourceOf(), cands: [selfCandidate], extra: { sharingStatus: "active", shareSourceDisplayName: "仅主机范围" } });
+  try {
+    await openEditor(h);
+    expect(h.byId("share-source-account").value).toBe("");
+    expect(h.byId("share-source-account").options.map((o: TestNode) => [o.value, o.textContent])).toEqual([["", "仅主机范围"], ["self-account", "本人"]]);
+    expect(h.page.node.textContent).toContain("来源：仅主机范围");
+    expect(h.document.getElementById("share-source-plugin-dws")).toBeNull();
+    expect(h.button("保存共享来源").disabled).toBe(true);
+    expect(put(h)).toHaveLength(0);
+    h.input("share-source-account", "self-account", "change");
+    for (const id of ["dws", "a1", "github"]) expect(h.byId("share-source-plugin-" + id).checked).toBe(false);
+    expect(h.document.getElementById("share-source-plugin-ids")).toBeNull();
+    tick(h, "share-source-plugin-dws"); tick(h, "share-source-plugin-github");
+    expect(h.button("保存共享来源").disabled).toBe(true);
+    expect(put(h)).toHaveLength(0);
+    tick(h, "share-source-ack");
+    expect(h.button("保存共享来源").disabled).toBe(false);
+    expect(put(h)).toHaveLength(0);
+    h.button("保存共享来源").click(); await flush();
+    expect(put(h)).toHaveLength(1);
+    expect(put(h)[0]!.options.body).toEqual({ shareSource: { accountId: "self-account", plugins: [{ pluginId: "dws", requestedLevel: "read" }, { pluginId: "github", requestedLevel: "read" }], mcp: [] }, expectedRevision: 7, acknowledged: ["account_share", "group_share"] });
+  } finally { h.dispose(); }
+});
+test("a saved self source reloads its selected plugins without enabling others or saving", async () => {
+  const h = await sharedSetup({ kind: "group", shareSource: sourceOf({ accountId: "self-account", plugins: [{ pluginId: "a1", requestedLevel: "write", confirmedLevel: "read" }] }), cands: [selfCandidate], extra: { sharingStatus: "active", shareSourceDisplayName: "本人" } });
+  try {
+    await openEditor(h);
+    expect(h.byId("share-source-account").value).toBe("self-account");
+    expect(h.byId("share-source-plugin-a1").checked).toBe(true);
+    expect(h.byId("share-level-plugin-a1").value).toBe("write");
+    expect(h.page.node.textContent).toContain("待来源确认（当前仍为只读）");
+    for (const id of ["dws", "github"]) expect(h.byId("share-source-plugin-" + id).checked).toBe(false);
+    expect(h.document.getElementById("share-source-plugin-ids")).toBeNull();
+    expect(h.button("保存共享来源").disabled).toBe(true);
+    expect(put(h)).toHaveLength(0);
+  } finally { h.dispose(); }
+});
 test("raising a tool to write or high shows the section 9.1 wording and needs the acknowledgement; high sends its key", async () => {
   const base = quotesShare([{ name: "submit_order", level: "write", requestedLevel: "write", confirmedLevel: "write" }]);
   const h = await sharedSetup({ kind: "group", shareSource: base, readOnly: false, shared: [{ serverId: "quotes", tools: [{ name: "submit_order", access: "write" }], status: "active" }] }); await openEditor(h);

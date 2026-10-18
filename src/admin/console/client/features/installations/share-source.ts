@@ -49,7 +49,6 @@ export function createShareSourceSection(o: ShareSourceSectionOptions): HTMLElem
   let busy = false, preview = "", ack = false;
   const alive = () => o.isCurrent();
   const label = (id: string) => labels.get(id) ?? id;
-  const hosted = () => candidates !== null && candidates.length === 1 && candidates[0]!.displayName === "本人";
   const fail = (error: unknown, fallback: string) => { const e = failure(error); msg.textContent = e && e.code !== "request_failed" ? e.message : fallback; };
   const savedRequested = (id: string, name: string): ShareLevel | null => saved?.mcp.find(m => m.serverId === id)?.tools.find(t => t.name === name)?.requestedLevel ?? null;
   const savedPlugin = (id: string): ShareLevel | null => { const p = saved?.plugins.find(x => x.pluginId === id); return p === undefined ? null : p.requestedLevel ?? p.confirmedLevel; };
@@ -78,9 +77,9 @@ export function createShareSourceSection(o: ShareSourceSectionOptions): HTMLElem
     sourceBox.hidden = pluginBox.hidden = !enabled;
     if (!enabled) return;
     const list = candidates ?? [];
-    const choices: Array<[string, string]> = hosted() ? [] : [["", "仅主机范围"]];
+    const choices: Array<[string, string]> = [["", "仅主机范围"]];
     for (const c of list) choices.push([c.accountId, c.displayName]);
-    const pick = select("share-source-account", choices, source ?? (hosted() ? list[0]!.accountId : ""));
+    const pick = select("share-source-account", choices, source ?? "");
     pick.addEventListener("change", () => {
       if (busy || !o.writable()) return;
       source = pick.value === "" ? null : pick.value; plugins.clear(); draft.clear(); tools = null; servers = null; picked = ""; preview = ""; ack = false; renderAll();
