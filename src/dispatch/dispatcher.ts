@@ -1472,21 +1472,26 @@ export class Dispatcher {
         // L4 step 1: every message-derived context is read at one forget
         // epoch n in a single read transaction and filtered by L2.
         const assembleForeground = () => {
+          // M3: a bound owner's DM also keeps an installation copy of the chat (request, receipt, answer). What the personal
+          // store forgot is removed from that copy too; its exclusions are read first (two databases cannot share one transaction).
+          const alsoExclude = personalStore === undefined ? undefined : personalStore.memory().sourceExclusions();
           const snapshot = roomPrompt === null && workspace !== undefined
             ? workspace.readConsistent(() => {
                 const memory = workspace.memory();
-                const recent = memory.learningSnapshot({ limit: 12, excludeInboxId: inbox.inboxId });
-                const coding = memory.learningSnapshot({ limit: 8, where: "coding_context" });
+                const recent = memory.learningSnapshot({ limit: 12, excludeInboxId: inbox.inboxId, ...(alsoExclude === undefined ? {} : { alsoExclude }) });
+                const coding = memory.learningSnapshot({ limit: 8, where: "coding_context", ...(alsoExclude === undefined ? {} : { alsoExclude }) });
                 const unanswered = workspace.listUnansweredRequestMessages({
                   limit: UNANSWERED_REQUEST_LIMIT,
                   notBefore: Math.max(0, now - UNANSWERED_REQUEST_WINDOW_MS),
                   excludeInboxId: inbox.inboxId,
-                }).filter((request) => !recent.excluded.has(request.messageId));
+                }).filter((request) => !recent.excluded.has(request.messageId)
+                  && !(alsoExclude?.inboxIds.has(request.inboxId ?? "") ?? false)
+                  && !(alsoExclude?.messageIds.has(request.messageId) ?? false));
                 return { epoch: recent.epoch, recent: recent.messages, coding: coding.messages, unanswered };
               })
             : null;
           // The forget epoch is the memory store's: the personal store's own for a bound owner's DM (read before its rows are listed).
-          const memoryEpoch = personalStore === undefined ? null : personalStore.memory().forgetEpoch();
+          const memoryEpoch = alsoExclude === undefined ? null : alsoExclude.epoch;
           return {
             epoch: snapshot === null ? null : memoryEpoch ?? snapshot.epoch,
             recentWindow: roomPrompt === null ? recentConversationWindow(

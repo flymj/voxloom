@@ -1,4 +1,4 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -156,5 +156,74 @@ test("a forget in the personal store clears the entry and rotates the DM session
     const last = w.f.runtime.calls.length - 1;
     expect(w.profileOf(last)).not.toContain("我喜欢简短回复");
     expect(w.f.runtime.calls[last]!.forgetEpoch?.expected).toBe(personal.memory().forgetEpoch());
+  });
+});
+
+// M3: the installation keeps its own copy of a bound owner's DM; a personal forget removes the forgotten request, its receipt and
+// its answer from every context block built from that copy.
+function fullText(call: unknown): string {
+  const c = call as { instructions?: string; instructionBlocks?: Array<{ name: string; text: string }> } | undefined;
+  return JSON.stringify([c?.instructions ?? "", c?.instructionBlocks ?? []]);
+}
+
+describe("M3: personal forget reaches the installation chat copy", () => {
+  const forgetFirst = (w: ReturnType<typeof world>) => {
+    const personal = w.manager.open({ accountId: "acct-a", agentId: w.agentId });
+    const entry = personal.memory().list()[0]!;
+    personal.memory().forget(entry.candidateId, { actorId: null, role: "operator", via: "cli" });
+    return personal;
+  };
+
+  test("remember, personal forget, next turn: no block carries the request or the receipt; the session rotates; restart stays clean", async () => {
+    await withFeatures(ON, async () => {
+      const w = world();
+      const receipt = await w.say("d1", "staff-a", "记住：我喜欢简短回复");
+      expect(receipt).toContain("个人记忆");
+      await w.say("d1", "staff-a", "你好");
+      const before = w.f.runtime.calls.at(-1)!;
+      // Pre-forget the copy is visible (the control keeps the receipt).
+      expect(fullText(before)).toContain("我喜欢简短回复");
+      forgetFirst(w);
+      await w.say("d1", "staff-a", "还在吗");
+      const after = w.f.runtime.calls.at(-1)!;
+      for (const text of [fullText(after), ...(after.instructionBlocks ?? []).map(b => b.text)]) {
+        expect(text).not.toContain("我喜欢简短回复");
+        expect(text).not.toContain("已记下");
+      }
+      // The session depends on the personal forget epoch: the Runtime rotates it when that epoch moves.
+      expect(after.forgetEpoch?.current()).toBe(after.forgetEpoch?.expected);
+      expect(after.forgetEpoch?.expected).toBeGreaterThan(before.forgetEpoch?.expected ?? -1);
+      // The unrelated turn stays visible.
+      expect(fullText(after)).toContain("你好");
+
+      // Restart: a fresh Dispatcher over the same registry and workspaces.
+      const f = w.f;
+      const restarted = new Dispatcher({
+        ...f.dependencies,
+        personalMemory: w.manager,
+        privateTaskIntake: { hostAccountId: PLATFORM_OWNER_ACCOUNT_ID, port: { inspectSender: (() => ({ bound: true, accountId: "acct-a", personalExecution: true, selfRoute: "sender_registered" })) as never, async submit() { return { created: true }; } } },
+      });
+      const connection = f.registry.getConnection("c1")!;
+      const event = normalizeDingTalkCallback("c1", JSON.stringify({
+        conversationType: "1", conversationId: "d1", msgId: "pm-restart", senderStaffId: "staff-a", senderId: "open-staff-a",
+        senderCorpId: "corp-1", senderNick: "staff-a", msgtype: "text", text: { content: "重启后呢" },
+      }), 1, connection).event;
+      f.registry.acceptEvent(event);
+      await restarted.tick(Date.now());
+      const last = f.runtime.calls.at(-1)!;
+      expect(fullText(last)).toContain("还在吗");
+      expect(fullText(last)).not.toContain("我喜欢简短回复");
+      expect(fullText(last)).not.toContain("已记下");
+    });
+  });
+
+  test("control: without a forget the receipt stays in the recent conversation", async () => {
+    await withFeatures(ON, async () => {
+      const w = world();
+      await w.say("d1", "staff-a", "记住：我喜欢简短回复");
+      await w.say("d1", "staff-a", "还在吗");
+      const call = w.f.runtime.calls.at(-1)!;
+      expect(fullText(call)).toContain("已记下");
+    });
   });
 });

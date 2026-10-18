@@ -295,3 +295,31 @@ describe("rendering label", () => {
     expect(group).not.toContain("个人记忆");
   });
 });
+
+describe("M3: sourceExclusions and learningSnapshot alsoExclude", () => {
+  test("maps forgotten sources to inbox and run ids, and filters another store's copies", () => {
+    const personal = manager().open({ accountId: "acct-1", agentId: "agent-1" });
+    const copy = dmStore();
+    const base = { messageType: "text", actorId: "u", actorDisplayName: "u", actorKind: "human" as const, occurredAt: NOW, recordedAt: NOW, expectsReply: true };
+    personal.retainInboundMessage({ ...base, inboxId: "inbox-1", text: "我在做杭州的项目" });
+    copy.retainInboundMessage({ ...base, inboxId: "inbox-1", text: "我在做杭州的项目" });
+    copy.retainInboundMessage({ ...base, inboxId: "inbox-2", text: "另一个问题", occurredAt: NOW + 10, recordedAt: NOW + 10 });
+    copy.retainAssistantMessage({ runtimeRunId: "control:inbox-1", actorId: "a", actorDisplayName: "a", text: "已记下", recordedAt: NOW + 1, messageType: "control", sourceForgetEpoch: 0 });
+    expect(personal.memory().sourceExclusions().inboxIds.size).toBe(0);
+    const sourceId = personal.memory().learningSnapshot().messages[0]!.messageId;
+    const entry = new DynamicKnowledgeService(personal).observeExtracted({
+      kind: "solution", sourceMessageIds: [sourceId], createdAt: NOW, sourceForgetEpoch: 0,
+      sourceRuntimeRunId: "r1", title: "项目", content: "我住在杭州，在做记忆项目",
+    });
+    personal.memory().forget(entry!.candidateId, { actorId: null, role: "operator", via: "cli" } as MemoryActor);
+    const exclusions = personal.memory().sourceExclusions();
+    expect(exclusions.epoch).toBe(personal.memory().forgetEpoch());
+    expect([...exclusions.inboxIds]).toEqual(["inbox-1"]);
+    expect(exclusions.runtimeRunIds.has("control:inbox-1")).toBe(true);
+    // Without alsoExclude the copy is untouched; with it the request and its receipt go, the other turn stays.
+    expect(copy.memory().learningSnapshot().messages).toHaveLength(3);
+    const filtered = copy.memory().learningSnapshot({ alsoExclude: exclusions });
+    expect(filtered.messages.map(m => m.text)).toEqual(["另一个问题"]);
+    expect(filtered.excludedCount).toBe(2);
+  });
+});

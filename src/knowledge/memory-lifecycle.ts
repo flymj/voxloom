@@ -216,6 +216,19 @@ export interface CascadeFromResult {
   skippedForbidden: string[];
 }
 
+/**
+ * M3: another store's forgotten sources, mapped onto this store's copies of the same conversation. Message ids differ per
+ * store, so the link is the inbox (inbound request, its `control:<inbox>` receipt) and the Runtime run (the answer).
+ */
+export interface SourceExclusions {
+  epoch: number;
+  messageIds: ReadonlySet<string>;
+  inboxIds: ReadonlySet<string>;
+  runtimeRunIds: ReadonlySet<string>;
+}
+
+export type AlsoExclude = Partial<Pick<SourceExclusions, "messageIds" | "inboxIds" | "runtimeRunIds">>;
+
 export interface LearningSnapshot {
   epoch: number;
   excluded: ReadonlySet<string>;
@@ -400,6 +413,31 @@ export class MemoryLifecycleService {
       .all(epoch) as { message_id: string }[]).map(r => r.message_id));
   }
 
+  /** The forgotten sources at the current epoch (one read transaction), with the inbox/run each belongs to. */
+  sourceExclusions(): SourceExclusions {
+    return this.#db.transaction(() => {
+      const epoch = this.forgetEpoch();
+      const messageIds = this.#exclusions(epoch);
+      const inboxIds = new Set<string>();
+      const runtimeRunIds = new Set<string>();
+      const find = this.#db.query("SELECT inbox_id, runtime_run_id FROM conversation_messages WHERE message_id=?");
+      for (const id of messageIds) {
+        const row = find.get(id) as { inbox_id: string | null; runtime_run_id: string | null } | null;
+        if (row === null) continue;
+        if (row.inbox_id !== null) { inboxIds.add(row.inbox_id); runtimeRunIds.add(`control:${row.inbox_id}`); }
+        if (row.runtime_run_id !== null) runtimeRunIds.add(row.runtime_run_id);
+      }
+      return { epoch, messageIds, inboxIds, runtimeRunIds };
+    })();
+  }
+
+  static #alsoExcluded(row: { message_id: string; inbox_id: string | null; runtime_run_id: string | null }, also: AlsoExclude | undefined): boolean {
+    if (also === undefined) return false;
+    return (also.messageIds?.has(row.message_id) ?? false)
+      || (row.inbox_id !== null && (also.inboxIds?.has(row.inbox_id) ?? false))
+      || (row.runtime_run_id !== null && (also.runtimeRunIds?.has(row.runtime_run_id) ?? false));
+  }
+
   /** L2 (a)(b)(c): X(n), assistant rows from an older epoch, and assistant rows of unknown epoch. */
   static admissible(row: { message_id: string; direction: string; source_forget_epoch: number | null }, epoch: number, excluded: ReadonlySet<string>): boolean {
     if (excluded.has(row.message_id)) return false;
@@ -412,7 +450,7 @@ export class MemoryLifecycleService {
    * filtered in memory. `limit` bounds the window before filtering, matching
    * the existing "recent N messages" windows.
    */
-  learningSnapshot(input: { limit?: number; excludeInboxId?: string; where?: "all" | "coding_context" } = {}): LearningSnapshot {
+  learningSnapshot(input: { limit?: number; excludeInboxId?: string; where?: "all" | "coding_context"; alsoExclude?: AlsoExclude } = {}): LearningSnapshot {
     return this.#db.transaction(() => {
       const epoch = this.forgetEpoch();
       const excluded = this.#exclusions(epoch);
@@ -425,7 +463,8 @@ export class MemoryLifecycleService {
           ORDER BY recorded_at DESC, CASE direction WHEN 'inbound' THEN 0 ELSE 1 END DESC, message_id DESC
           LIMIT ?) ${CHRONOLOGICAL}`).all(limit) as MessageRow[];
       const window = input.excludeInboxId === undefined ? rows : rows.filter(r => r.inbox_id !== input.excludeInboxId);
-      const kept = window.filter(r => MemoryLifecycleService.admissible(r, epoch, excluded));
+      const kept = window.filter(r => MemoryLifecycleService.admissible(r, epoch, excluded)
+        && !MemoryLifecycleService.#alsoExcluded(r, input.alsoExclude));
       return { epoch, excluded, messages: kept.map(messageFromRow), excludedCount: window.length - kept.length };
     })();
   }
