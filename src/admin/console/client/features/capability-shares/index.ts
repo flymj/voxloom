@@ -25,7 +25,7 @@ export interface Confirmed { item: string; level: "read" | "write" | "high"; by:
 interface Use { createdAt: number; senderId?: string; serverId: string; tool: string; outcome: string; kind?: "plugin"; level?: PermissionLevel }
 export interface SharedPlugin { pluginId: string; name: string; level: PermissionLevel; requestedLevel: PermissionLevel }
 export interface CapabilityShare {
-  installationId: string; conversationName: string; agentName: string; mode: "mcp" | "account"; pluginIds: string[]; plugins: SharedPlugin[];
+  installationId: string; conversationName: string; agentName: string; mode: "mcp" | "mcp_shared_only" | "account"; pluginIds: string[]; plugins: SharedPlugin[];
   sharedMcp: Array<{ serverId: string; tools: Tool[] }>; pending: PendingItem[]; confirmations: Confirmed[]; lastChange: { by: string; at: number } | null; recentUse: Use[];
 }
 const text = (v: unknown) => typeof v === "string" ? v : "";
@@ -35,7 +35,7 @@ export function parseCapabilityShares(value: unknown): CapabilityShare[] {
   if (!Array.isArray(list)) return [];
   return list.flatMap((raw): CapabilityShare[] => {
     const r = raw as Record<string, unknown>;
-    if (!r || typeof r !== "object" || typeof r.installationId !== "string" || (r.mode !== "mcp" && r.mode !== "account")) return [];
+    if (!r || typeof r !== "object" || typeof r.installationId !== "string" || (r.mode !== "mcp" && r.mode !== "mcp_shared_only" && r.mode !== "account")) return [];
     const change = r.lastChange as Record<string, unknown> | null;
     return [{
       installationId: r.installationId, conversationName: text(r.conversationName) || r.installationId, agentName: text(r.agentName), mode: r.mode,

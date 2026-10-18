@@ -155,3 +155,13 @@ test("拒绝 posts decline with just the item", async () => {
   expect(posted).toEqual([[`${PATH}/i-p/decline`, { items: [{ item: "mcp:erp/pay_invoice" }] }]]);
   h.dispose();
 });
+
+test("a source account can see and withdraw its shared-only group", async () => {
+  const rows = [shares()[0]]; rows[0].mode = "mcp_shared_only";
+  const posted: string[] = [];
+  const h = await open({ list: () => rows, post: path => { posted.push(path); rows.splice(0); } });
+  expect(h.page.node.textContent).toContain("销售群");
+  await withdrawFirst(h); h.button("确认撤回").click(); await flush();
+  expect(posted).toEqual([`${PATH}/i-mcp/withdraw`]);
+  expect(h.page.node.textContent).not.toContain("销售群"); h.dispose();
+});

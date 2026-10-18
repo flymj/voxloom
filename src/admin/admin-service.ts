@@ -1959,8 +1959,8 @@ export class AdminService {
   ): Promise<ConversationInstallation> {
     const installation = this.installation(installationId);
     const mode = input.mode;
-    if (mode !== "none" && mode !== "mcp" && mode !== "account") {
-      throw new SharedMcpError("group_share_invalid", "mode must be none, mcp or account.");
+    if (mode !== "none" && mode !== "mcp" && mode !== "mcp_shared_only" && mode !== "account") {
+      throw new SharedMcpError("group_share_invalid", "mode must be none, mcp, mcp_shared_only or account.");
     }
     const actor = by ?? (this.#accountHost ? this.#ownerAccountId : "operator");
     const sharingOptions = { actor: auditActor ?? this.#defaultActor(), acknowledged: input.acknowledged ?? [] };
@@ -1980,7 +1980,7 @@ export class AdminService {
   /** Validates a non-'none' group-sharing request (provider, conversation kind, source, plugins, acknowledgement); throws, never writes. */
   async #planGroupSharing(
     installation: ConversationInstallation,
-    mode: "mcp" | "account",
+    mode: "mcp" | "mcp_shared_only" | "account",
     input: { sourceAccountId?: string | null | undefined; pluginIds?: readonly string[] | undefined; acknowledged?: readonly string[] | undefined },
   ): Promise<{ sourceAccountId: string | null; pluginIds: string[] }> {
     if (installation.provider !== "dingtalk") {
@@ -2030,7 +2030,9 @@ export class AdminService {
       }
     }
     const sameSource = installation.shareSourceAccountId === requestedSource;
-    const newSource = requestedSource !== null && !(sameSource && installation.groupShareMode === mode);
+    const sameMcpScope = (mode === "mcp" || mode === "mcp_shared_only")
+      && (installation.groupShareMode === "mcp" || installation.groupShareMode === "mcp_shared_only");
+    const newSource = requestedSource !== null && !(sameSource && (installation.groupShareMode === mode || sameMcpScope));
     const newPlugins = mode === "account" && (installation.groupShareMode !== "account" || !sameSource
       || pluginIds.some((id) => !installation.sharedPluginIds.includes(id)));
     // Sharing plugins always shows the preview (group members can act with them, writes included); pointing an account's
@@ -2079,8 +2081,9 @@ export class AdminService {
         () => this.installation(installationId).revision,
       ));
     }
-    const body = input.shareSource as { accountId?: unknown; plugins?: unknown; mcp?: unknown } | undefined;
+    const body = input.shareSource as { accountId?: unknown; plugins?: unknown; mcp?: unknown; sharedOnly?: unknown } | undefined;
     if (typeof body !== "object" || body === null || Array.isArray(body)) throw new SharedMcpError("group_share_invalid", "shareSource must be an object or null.");
+    if (body.sharedOnly !== undefined && typeof body.sharedOnly !== "boolean") throw new SharedMcpError("group_share_invalid", "sharedOnly must be a boolean.");
     const accountId = body.accountId === undefined || body.accountId === null || body.accountId === "" ? null : body.accountId;
     if (accountId !== null && typeof accountId !== "string") throw new SharedMcpError("group_share_invalid", "accountId must be a string or null.");
     const levelOf = (value: unknown, what: string): ShareLevel => {
@@ -2097,7 +2100,8 @@ export class AdminService {
     });
     const mcpRaw = body.mcp === undefined ? [] : body.mcp;
     if (!Array.isArray(mcpRaw)) throw new SharedMcpError("group_share_invalid", "mcp must be an array.");
-    const mode = plugins.length > 0 ? "account" : "mcp";
+    if (body.sharedOnly === true && plugins.length > 0) throw new SharedMcpError("group_share_invalid", "Shared-only groups use MCP tools, not personal plugins.");
+    const mode = body.sharedOnly === true ? "mcp_shared_only" : plugins.length > 0 ? "account" : "mcp";
     const plan = await this.#planGroupSharing(installation, mode, { sourceAccountId: accountId, pluginIds: plugins.map((plugin) => plugin.pluginId), acknowledged });
     const servers = (mcpRaw as unknown[]).map((item) => {
       const entry = item as { serverId?: unknown; tools?: unknown } | null;
@@ -2115,6 +2119,7 @@ export class AdminService {
     const mcp = servers.length === 0 ? [] : await this.#planSharedMcp(installation, plan.sourceAccountId, servers, acknowledged, sameSource ? requestedMcpOf(installation.shareSource) : []);
     const next: InstallationShareSource = {
       accountId: plan.sourceAccountId,
+      ...(body.sharedOnly === true ? { sharedOnly: true as const } : {}),
       plugins: plugins.map((plugin) => ({ pluginId: plugin.pluginId, confirmedLevel: "read" as ShareLevel, requestedLevel: plugin.requestedLevel })),
       mcp: mcp.map((entry) => ({
         serverId: entry.serverId, fingerprint: entry.fingerprint, confirmedAt: entry.confirmedAt,

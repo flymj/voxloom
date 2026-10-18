@@ -552,7 +552,7 @@ export interface InstallationSharedMcpServer {
   confirmedAt: number;
 }
 
-export type GroupShareMode = "none" | "mcp" | "account";
+export type GroupShareMode = "none" | "mcp" | "mcp_shared_only" | "account";
 
 /** How far a shared item may act under the source account's identity. Skill sharing keeps its level in the grant store (`policy.maxLevel` IS the confirmed level). */
 export type ShareLevel = "read" | "write" | "high";
@@ -574,6 +574,8 @@ export interface ShareConfirmation {
  * `sharedPluginIds` and `sharedMcp` on the installation are read-only views derived from this.
  */
 export interface InstallationShareSource {
+  /** Opt-in MCP-only group routing: no member personal task or identity fallback. */
+  sharedOnly?: true;
   /** null = the host's own scope. */
   accountId: string | null;
   plugins: Array<{ pluginId: string; confirmedLevel: ShareLevel; requestedLevel?: ShareLevel }>;

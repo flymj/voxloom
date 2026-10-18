@@ -220,3 +220,33 @@ test("R6-1: sharing is part of the snapshot and survives the v70 -> v71 upgrade 
   expect(registryContinuityDigest(registryPath)).toBe(beforeUpgrade);
   expect(registryContinuitySnapshot(registryPath).installations[0]!.shareSource).toEqual(legacySnapshot);
 });
+
+test("GitLab shared-only legacy data retains its routing flag and continuity digest on migration", () => {
+  const dataDir = mkdtempSync(join(tmpdir(), "voxloom-continuity-v70-"));
+  roots.push(dataDir);
+  const registryPath = join(dataDir, "registry.sqlite");
+  const registry = Registry.open(registryPath);
+  const agent = registry.createAgent({ displayName: "Helper", instructions: "x", modelId: "fixture:model" });
+  registry.createConnection({ connectionId: "c1", displayName: "DingTalk", clientId: "app-1", robotCode: "robot-1", secretRef: "dingtalk/c1", secretGeneration: 1 });
+  registry.discover({ provider: "dingtalk", connectionId: "c1", conversationId: "g1", conversationKind: "group", displayName: "G", seenAt: 1 });
+  const installation = registry.bindGroup("c1", "g1", agent.agentId, null);
+  registry.setInstallationSharedMcp(installation.installationId, [{
+    serverId: "crm", tools: [{ name: "lookup", access: "read" }, { name: "submit", access: "write" }], fingerprint: "fp", confirmedAt: 42,
+  }], installation.revision);
+  const shared = registryContinuitySnapshot(registryPath).installations[0]!;
+  expect(shared.shareSource!.accountId).toBeNull();
+  expect(shared.shareSource!.mcp[0]!.tools.map(tool => [tool.name, tool.confirmedLevel])).toEqual([["lookup", "read"], ["submit", "write"]]);
+  registry.close();
+
+  // back to a v70 database: only the legacy columns carry the share
+  const legacy = new Database(registryPath);
+  legacy.exec("ALTER TABLE installations DROP COLUMN share_source_json; UPDATE installations SET group_share_mode='mcp_shared_only'; UPDATE schema_meta SET version=70 WHERE singleton=1;");
+  legacy.close();
+  const beforeUpgrade = registryContinuityDigest(registryPath);
+  const legacySnapshot = registryContinuitySnapshot(registryPath).installations[0]!.shareSource;
+  expect(legacySnapshot).toMatchObject({ sharedOnly: true });
+  expect(legacySnapshot!.mcp[0]!.tools).toEqual(shared.shareSource!.mcp[0]!.tools); // the old columns fold into the same shape
+  Registry.open(registryPath).close();
+  expect(registryContinuityDigest(registryPath)).toBe(beforeUpgrade);
+  expect(registryContinuitySnapshot(registryPath).installations[0]!.shareSource).toEqual(legacySnapshot);
+});

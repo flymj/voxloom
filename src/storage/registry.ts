@@ -1719,7 +1719,7 @@ function installationFromRow(row: InstallationRow): ConversationInstallation {
     );
   }
   // A row written only through the legacy columns (an older binary, a raw update) still reads as the same share.
-  const legacyMode: GroupShareMode = row.group_share_mode === "mcp" || row.group_share_mode === "account" ? row.group_share_mode : "none";
+  const legacyMode: GroupShareMode = row.group_share_mode === "mcp" || row.group_share_mode === "mcp_shared_only" || row.group_share_mode === "account" ? row.group_share_mode : "none";
   const shareSource = row.share_source_json !== null && row.share_source_json !== undefined
     ? parseShareSource(row.share_source_json)
     : shareSourceFromLegacy({
@@ -3258,7 +3258,7 @@ export class Registry {
           const rows = db.query("SELECT installation_id,group_share_mode,share_source_account_id,shared_plugin_ids_json,shared_mcp_json FROM installations").all() as
             { installation_id: string; group_share_mode: string; share_source_account_id: string | null; shared_plugin_ids_json: string; shared_mcp_json: string }[];
           for (const row of rows) {
-            const mode: GroupShareMode = row.group_share_mode === "mcp" || row.group_share_mode === "account" ? row.group_share_mode : "none";
+            const mode: GroupShareMode = row.group_share_mode === "mcp" || row.group_share_mode === "mcp_shared_only" || row.group_share_mode === "account" ? row.group_share_mode : "none";
             const source = shareSourceFromLegacy({
               mode, sourceAccountId: row.share_source_account_id, pluginIds: parseStringList(row.shared_plugin_ids_json),
               sharedMcp: parseSharedMcp(row.shared_mcp_json), now,
@@ -5530,7 +5530,7 @@ export class Registry {
         if (confirmedLevel !== "read" && !confirmations.some((c) => c.item === item)) keep(item, confirmedLevel, "");
         return { pluginId: plugin.pluginId, confirmedLevel, ...(requestedLevel === confirmedLevel && plugin.requestedLevel === undefined ? {} : { requestedLevel }) };
       });
-      next = { accountId: input.accountId, plugins, mcp, confirmations };
+      next = { accountId: input.accountId, plugins, mcp, confirmations, ...(input.sharedOnly === true ? { sharedOnly: true } : {}) };
     } else if (current.shareSource !== null) {
       events.push({ action: "share.withdrawn", detail: { by } });
     }
@@ -5727,6 +5727,7 @@ export class Registry {
       const base = current.shareSource;
       const input: InstallationShareSource = {
         accountId: base?.accountId ?? current.shareSourceAccountId,
+        ...(base?.sharedOnly === true ? { sharedOnly: true as const } : {}),
         plugins: base?.plugins ?? [],
         mcp: servers.map((server) => ({
           serverId: server.serverId, fingerprint: server.fingerprint, confirmedAt: server.confirmedAt,
@@ -5766,6 +5767,7 @@ export class Registry {
       const base = current.shareSource;
       const input: InstallationShareSource | null = sharing.mode === "none" ? null : {
         accountId: sourceAccountId,
+        ...(sharing.mode === "mcp_shared_only" ? { sharedOnly: true as const } : {}),
         plugins: pluginIds.map((pluginId) => {
           const old = base?.accountId === sourceAccountId ? base.plugins.find((plugin) => plugin.pluginId === pluginId) : undefined;
           return { pluginId, confirmedLevel: "read" as ShareLevel, ...(old?.requestedLevel === undefined ? {} : { requestedLevel: old.requestedLevel }) };
@@ -5794,7 +5796,7 @@ export class Registry {
       .get(installationId, GROUP_SHARING_ACTION) as { detail_json: string; created_at: number } | null;
     if (row === null) return null;
     const detail = JSON.parse(row.detail_json) as { by?: unknown; mode?: unknown };
-    return { by: typeof detail.by === "string" ? detail.by : "", at: row.created_at, mode: detail.mode === "mcp" || detail.mode === "account" ? detail.mode : "none" };
+    return { by: typeof detail.by === "string" ? detail.by : "", at: row.created_at, mode: detail.mode === "mcp" || detail.mode === "mcp_shared_only" || detail.mode === "account" ? detail.mode : "none" };
   }
 
   /** Installations whose group sharing names `accountId` as the source and is not 'none'. */

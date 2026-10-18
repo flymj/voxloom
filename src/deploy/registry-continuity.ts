@@ -168,7 +168,7 @@ export function registryContinuitySnapshot(
         shareSource: row.share_source_json !== null
           ? parseShareSource(row.share_source_json)
           : shareSourceFromLegacy({
-            mode: row.group_share_mode === "mcp" || row.group_share_mode === "account" ? row.group_share_mode : "none",
+            mode: row.group_share_mode === "mcp" || row.group_share_mode === "mcp_shared_only" || row.group_share_mode === "account" ? row.group_share_mode : "none",
             sourceAccountId: row.share_source_account_id, pluginIds: parseStringList(row.shared_plugin_ids_json),
             sharedMcp: parseSharedMcp(row.shared_mcp_json), now: 0,
           }),

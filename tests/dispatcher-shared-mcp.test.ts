@@ -28,7 +28,7 @@ const server = (patch: Partial<McpServerConfig> = {}) => ({
 const SOURCE = "11111111-1111-4111-8111-111111111111";
 const GRANT = { url: "http://127.0.0.1:4242/mcp", token: "T".repeat(43), servers: [{ serverId: "crm", label: "CRM", readOnly: true, tools: [{ name: "lookup", tier: "read" as const }] }] };
 
-function setup(options: { readOnly?: boolean; writeTool?: boolean; inheritWeb?: boolean; kind?: "group" | "direct"; shared?: boolean; mentioned?: boolean; web?: boolean; staleFingerprint?: boolean; prepareThrows?: boolean; bound?: boolean; mode?: "none" | "mcp" | "account"; source?: string | null; localAccountId?: string; sourceConfig?: ReturnType<typeof server>; onStale?: (installation: unknown, serverIds: string[]) => void } = {}) {
+function setup(options: { noPrivateIntake?: boolean; privateQuestion?: boolean; readOnly?: boolean; writeTool?: boolean; inheritWeb?: boolean; kind?: "group" | "direct"; shared?: boolean; mentioned?: boolean; web?: boolean; staleFingerprint?: boolean; prepareThrows?: boolean; bound?: boolean; mode?: "none" | "mcp" | "mcp_shared_only" | "account"; source?: string | null; localAccountId?: string; sourceConfig?: ReturnType<typeof server>; onStale?: (installation: unknown, serverIds: string[]) => void } = {}) {
   const f = makeDispatchFixture();
   const root = realpathSync(mkdtempSync(join(tmpdir(), "voxloom-shared-mcp-")));
   roots.push(root);
@@ -64,17 +64,19 @@ function setup(options: { readOnly?: boolean; writeTool?: boolean; inheritWeb?: 
     close: async () => {},
   } as unknown as McpMountHost;
   const intents: SubmitIntakeInput[] = [];
+  let inspected = 0;
   const confirmations = createSharedMcpConfirmationRouter({ send: prompt => dispatcher.sendSharedMcpPrompt(prompt), audit: () => {}, countApprovedSince: () => 0 });
   const traces = new PersonalTraceStore(root);
   const dispatcher: Dispatcher = new Dispatcher({
     ...f.dependencies, paths, trace: traces, sharedMcp: { host, ownerAccountId: PLATFORM_OWNER_ACCOUNT_ID, confirmations, ...(options.onStale === undefined ? {} : { onFingerprintStale: options.onStale as never }), ...(options.localAccountId === undefined ? {} : { localAccountId: options.localAccountId }), hostLabelFor: id => (id === SOURCE ? "小王" : null) },
-    privateTaskIntake: { hostAccountId: PLATFORM_OWNER_ACCOUNT_ID, port: {
-      inspectSender: () => ({ bound: options.bound === true, services: [] }) as never,
+    ...(options.noPrivateIntake ? {} : { privateTaskIntake: { hostAccountId: PLATFORM_OWNER_ACCOUNT_ID, port: {
+      hasPrivateQuestion: () => options.privateQuestion === true,
+      inspectSender: () => { inspected++; return ({ bound: options.bound === true, services: [] }) as never; },
       async submit(input) { intents.push(input); return { created: true, intakeId: "intake-1" }; },
-    } },
+    } } }),
   });
   const traceOf = (inboxId: string) => traces.readFrom({ ownerKind: "installation", ownerId: installation.installationId, fileId: inboxId }).steps;
-  return { f, paths, installation, event, prepares, closes: () => closes, dispatcher, intents, traceOf, traces };
+  return { f, paths, installation, event, prepares, inspected: () => inspected, closes: () => closes, dispatcher, intents, traceOf, traces };
 }
 
 test("an open sender's group request mounts the shared grant under the share's confirmed levels, with configured web access", async () => {
@@ -472,4 +474,72 @@ test("R13: a read-only Agent's web access follows 'off' for inherit and 'on' whe
   on.f.registry.acceptEvent(on.event);
   await on.dispatcher.tick();
   expect(on.f.runtime.calls[0]!.webAccessEnabled).toBe(true);
+});
+
+for (const bound of [false, true]) test(`shared-only group never admits a private task (bound=${bound})`, async () => {
+  const h = setup({ mode: "mcp_shared_only", bound });
+  h.f.registry.acceptEvent(h.event); await h.dispatcher.tick();
+  expect(h.intents).toEqual([]);
+  expect(h.f.runtime.calls).toHaveLength(1);
+  expect(h.prepares).toHaveLength(1);
+  expect(h.f.runtime.calls[0]!.externalMcp).toEqual(GRANT);
+  const instructions = h.f.runtime.calls[0]!.instructions.join("\n");
+  expect(h.inspected()).toBe(0);
+  expect(instructions).toContain("不会创建个人任务");
+  expect(instructions).toContain("在原群");
+  expect(instructions).not.toContain("请私聊我（点我的头像）");
+});
+test("shared-only round-trips and survives MCP edits; narrowing preserves tools and withdrawal revokes the grant", async () => {
+  const h = setup({ mode: "mcp_shared_only", bound: true });
+  let current = h.f.registry.getInstallation(h.installation.installationId)!;
+  expect(current.groupShareMode).toBe("mcp_shared_only");
+  expect(current.shareSource).toMatchObject({ sharedOnly: true });
+  h.f.registry.acceptEvent(h.event); await h.dispatcher.tick();
+  const guard = h.prepares[0]!.restrict!.guard!;
+  expect(guard("crm", "lookup")).toBe(true);
+  current = h.f.registry.setInstallationGroupSharing(current.installationId, { mode: "mcp", sourceAccountId: null, pluginIds: [] }, current.revision, "operator");
+  expect(current.sharedMcp).toHaveLength(1); expect(guard("crm", "lookup")).toBe(true);
+  h.f.registry.setInstallationGroupSharing(current.installationId, { mode: "none", sourceAccountId: null, pluginIds: [] }, current.revision, "operator");
+  expect(guard("crm", "lookup")).toBe(false);
+});
+test("shared-only does not change direct chats or mention-only admission", async () => {
+  const direct = setup({ mode: "mcp_shared_only", bound: true, kind: "direct" });
+  direct.f.registry.acceptEvent(direct.event); await direct.dispatcher.tick();
+  expect(direct.intents).toHaveLength(1); expect(direct.prepares).toEqual([]);
+  const quiet = setup({ mode: "mcp_shared_only", bound: true, mentioned: false });
+  quiet.f.registry.acceptEvent(quiet.event); await quiet.dispatcher.tick();
+  expect(quiet.intents).toEqual([]); expect(quiet.f.runtime.calls).toEqual([]);
+});
+
+test("shared-only wins over an old personal question and uses only the configured source scope", async () => {
+  const h = setup({ mode: "mcp_shared_only", bound: true, privateQuestion: true, source: SOURCE });
+  h.f.registry.acceptEvent(h.event); await h.dispatcher.tick();
+  expect(h.intents).toEqual([]); expect(h.prepares).toHaveLength(1);
+  expect(h.prepares[0]!.ownerAccountId).toBe(SOURCE);
+});
+test("shared-only stays on the group route with no tool grant or private_task compatibility mode", async () => {
+  const h = setup({ bound: true, shared: false });
+  let current = h.f.registry.setInstallationGroupSharing(h.installation.installationId, { mode: "mcp_shared_only", sourceAccountId: null, pluginIds: [] }, h.installation.revision, "operator");
+  h.f.registry.setInstallationTaskMode(current.installationId, "private_task", current.revision);
+  h.f.registry.acceptEvent(h.event); await h.dispatcher.tick();
+  expect(h.intents).toEqual([]); expect(h.f.runtime.calls).toHaveLength(1); expect(h.prepares).toEqual([]);
+  expect(h.f.runtime.calls[0]!.instructions.join("\n")).toContain("在原群");
+});
+
+test("shared-only never degrades to writable foreground when the private ledger is unavailable", async () => {
+  const h = setup({ mode: "mcp_shared_only", noPrivateIntake: true, bound: true });
+  h.f.registry.acceptEvent(h.event); await h.dispatcher.tick();
+  expect(h.intents).toEqual([]); expect(h.f.runtime.calls).toHaveLength(1);
+  const run = h.f.runtime.calls[0]!;
+  expect(run.requestedCapabilities).toEqual(["read"]);
+  expect(run.pluginResources).toBeUndefined();
+  expect(run.hostGrant).toBeUndefined();
+  expect(h.prepares).toHaveLength(1); expect(run.externalMcp).toEqual(GRANT);
+  expect(run.instructions.join("\n")).toContain("不会创建个人任务");
+});
+
+test("shared-only refuses mismatched channel recipient facts instead of falling back to host execution", async () => {
+  const h = setup({ mode: "mcp_shared_only", noPrivateIntake: true });
+  h.f.registry.acceptEvent({ ...h.event, recipientClientId: "wrong-client" }); await h.dispatcher.tick();
+  expect(h.f.runtime.calls).toEqual([]); expect(h.intents).toEqual([]); expect(h.prepares).toEqual([]);
 });

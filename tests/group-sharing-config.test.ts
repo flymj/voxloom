@@ -419,3 +419,32 @@ test("share-source HTTP: PUT /installations/:id/share-source and GET with the pe
   const cleared = await put({ shareSource: null, expectedRevision: (await read()).revision });
   expect((await cleared.json() as any).shareSource).toBeNull();
 });
+
+test("GitLab shared-only mode is stored in the canonical shareSource and may be narrowed without losing tools", async () => {
+  const f = setup();
+  let current = await f.admin.setInstallationGroupSharing(f.id, { mode: "mcp_shared_only", sourceAccountId: null, expectedRevision: rev(f) });
+  expect(current.groupShareMode).toBe("mcp_shared_only");
+  expect(current.shareSource).toMatchObject({ sharedOnly: true });
+  expect(f.registry.latestGroupSharingChange(f.id)!.mode).toBe("mcp_shared_only");
+  expect((await f.admin.installationView(current)).sharingStatus).toBe("active");
+  current = await f.admin.setInstallationGroupSharing(f.id, { mode: "mcp", expectedRevision: rev(f) });
+  expect(current.groupShareMode).toBe("mcp");
+  expect(current.shareSource?.sharedOnly).not.toBe(true);
+});
+
+test("same-source MCP-only switches do not request new identity authority", async () => {
+  const f = setup();
+  await f.admin.setInstallationGroupSharing(f.id, { mode: "mcp", sourceAccountId: X, acknowledged: ["account_share"], expectedRevision: rev(f) });
+  await f.admin.setInstallationGroupSharing(f.id, { mode: "mcp_shared_only", sourceAccountId: X, expectedRevision: rev(f) });
+  const narrowed = await f.admin.setInstallationGroupSharing(f.id, { mode: "mcp", sourceAccountId: X, expectedRevision: rev(f) });
+  expect(narrowed.shareSourceAccountId).toBe(X);
+});
+test("canonical shared-only input is validated and survives reload", async () => {
+  const f = setup();
+  for (const shareSource of [{ sharedOnly: "true" }, { sharedOnly: true, plugins: ["a1"] }]) {
+    await expect(f.admin.setInstallationShareSource(f.id, { shareSource, expectedRevision: rev(f) })).rejects.toMatchObject({ code: "group_share_invalid" });
+  }
+  const result = await f.admin.setInstallationShareSource(f.id, { shareSource: { accountId: null, sharedOnly: true }, expectedRevision: rev(f) });
+  expect(result.shareSource).toMatchObject({ sharedOnly: true });
+  expect(f.registry.getInstallation(f.id)!.groupShareMode).toBe("mcp_shared_only");
+});

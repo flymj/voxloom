@@ -179,7 +179,7 @@ const HELP = `Usage:
   voxloom [--data-dir PATH] installation pause|resume|rebind|unbind [options] [--json]
   voxloom [--data-dir PATH] installation web-access --installation ID --mode inherit|on|off --expected-revision N [--json]  # web_search/web_fetch (VoxLoom Web) for this conversation and the routines it owns; inherit follows the platform setting (--enabled true|false is accepted as on|off)
   voxloom [--data-dir PATH] installation shared-mcp-audit --installation ID [--json]  # latest 20 group-shared write calls: confirmation requests, decisions, upstream results
-  voxloom [--data-dir PATH] installation group-sharing --installation ID --mode none|mcp|account [--source ACCOUNT_ID] [--plugins a1,dws] --expected-revision N [--ack] [--json]  # how a DingTalk group shares capabilities: none, selected MCP tools (source = an account's MCP scope; omit for the platform's), or an account's installed plugins; the source account sees it and can withdraw; adding a source or plugin needs --ack (preview printed, nothing written, exit 2 otherwise); narrowing and none are direct
+  voxloom [--data-dir PATH] installation group-sharing --installation ID --mode none|mcp|mcp_shared_only|account [--source ACCOUNT_ID] [--plugins a1,dws] --expected-revision N [--ack] [--json]  # how a DingTalk group shares capabilities: none, selected MCP tools (source = an account's MCP scope; omit for the platform's), or an account's installed plugins; the source account sees it and can withdraw; adding a source or plugin needs --ack (preview printed, nothing written, exit 2 otherwise); narrowing and none are direct
   voxloom [--data-dir PATH] installation share-source set --installation ID [--share-source JSON] [--source ACCOUNT_ID] [--plugin ID[:write|:high],…] --expected-revision N [--ack] [--ack-write] [--ack-high] [--json]  # the single sharing configuration: JSON {"accountId":null|"ACCOUNT_ID","plugins":[{"pluginId":"a1","requestedLevel":"read"}],"mcp":[{"serverId":"…","tools":[{"name":"…","requestedLevel":"read"|"write"|"high"}]}]}; --plugin (alone, it keeps the current source and MCP tools) sets the shared plugins and the level each may run at: a member without their own connection gets reads through the source account, writes only with the source's confirmed level and the member's own confirmation; a write/high request runs under the source account's identity only after that account confirms (immediately for the host scope or the platform owner); preview printed, nothing written, exit 2 without the matching --ack*
   voxloom [--data-dir PATH] installation share-source clear --installation ID --expected-revision N [--json]  # stop sharing (withdraws every confirmation)
   voxloom [--data-dir PATH] installation share-source show --installation ID [--json]  # the shareSource, each item's judged / requested / confirmed level and what waits for the source account
@@ -2302,7 +2302,7 @@ async function installationCommand(
       } else {
         // Plugins alone: keep the current source and MCP tools, replace the plugin list.
         const current = admin.installation(required(options, "--installation")).shareSource;
-        base = { accountId: current?.accountId ?? null,
+        base = { accountId: current?.accountId ?? null, ...(current?.sharedOnly === true ? { sharedOnly: true } : {}),
           mcp: (current?.mcp ?? []).map((entry) => ({ serverId: entry.serverId, tools: entry.tools.map((tool) => ({ name: tool.name, requestedLevel: tool.requestedLevel })) })) };
       }
       const source = options.values.get("--source");

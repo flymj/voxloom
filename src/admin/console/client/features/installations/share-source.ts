@@ -36,6 +36,7 @@ export function createShareSourceSection(o: ShareSourceSectionOptions): HTMLElem
   if (!shareSourceApplies(o.item, o.conversation)) return null;
   const saved: ShareSourceModel | null = parseShareSource(o.item.shareSource);
   const entryStatus = new Map(parseSharedMcp(o.item.sharedMcp).map(e => [e.serverId, e.status] as const));
+  let sharedOnly = saved?.sharedOnly === true;
   let enabled = saved !== null, source: string | null = saved?.accountId ?? null;
   /** pluginId -> the level the plugin is asked to run at (the ceiling for every action of it: read-only actions, writes, high-risk). */
   const plugins = new Map<string, ShareLevel>(saved?.plugins.map(p => [p.pluginId, p.requestedLevel ?? p.confirmedLevel] as const) ?? []);
@@ -59,8 +60,8 @@ export function createShareSourceSection(o: ShareSourceSectionOptions): HTMLElem
   const raisesWrite = () => rows().some(r => { const before = savedRequested(r.id, r.name); return r.requested !== "read" && (before === null || rank[r.requested] > rank[before]); })
     || [...plugins].some(([id, lv]) => { const before = savedPlugin(id); return lv !== "read" && (before === null || rank[lv] > rank[before]); });
   const raisesHigh = () => rows().some(r => r.requested === "high" && savedRequested(r.id, r.name) !== "high") || [...plugins].some(([id, lv]) => lv === "high" && savedPlugin(id) !== "high");
-  const canon = () => JSON.stringify([enabled, enabled ? source : null, [...plugins].sort(), rows().map(r => [r.id, r.name, r.requested]).sort()]);
-  const savedCanon = () => JSON.stringify([saved !== null, saved?.accountId ?? null, (saved?.plugins.map(p => [p.pluginId, p.requestedLevel ?? p.confirmedLevel] as const) ?? []).sort(),
+  const canon = () => JSON.stringify([enabled, enabled && sharedOnly, enabled ? source : null, [...plugins].sort(), rows().map(r => [r.id, r.name, r.requested]).sort()]);
+  const savedCanon = () => JSON.stringify([saved !== null, saved?.sharedOnly === true, saved?.accountId ?? null, (saved?.plugins.map(p => [p.pluginId, p.requestedLevel ?? p.confirmedLevel] as const) ?? []).sort(),
     (saved?.mcp.flatMap(m => m.tools.map(t => [m.serverId, t.name, t.requestedLevel])) ?? []).sort()]);
   const dirty = () => canon() !== savedCanon();
   let saveButton: HTMLButtonElement, stopButton: HTMLButtonElement;
@@ -85,7 +86,12 @@ export function createShareSourceSection(o: ShareSourceSectionOptions): HTMLElem
       source = pick.value === "" ? null : pick.value; plugins.clear(); draft.clear(); tools = null; servers = null; picked = ""; preview = ""; ack = false; renderAll();
     });
     sourceBox.append(field("共享来源", pick, "「仅主机范围」使用平台配置的 MCP 服务；选择账号则使用该账号自己的 MCP 服务与凭据，写操作需该账号本人确认。账号会在其 Console 看到这项共享，并可随时撤回。"));
-    if (source !== null) {
+    const sharedOnlyPick = check("share-source-shared-only", "群消息仅使用共享 MCP 能力", sharedOnly, on => {
+      if (busy || !o.writable()) return; sharedOnly = on; preview = ""; ack = false; renderAll();
+    });
+    sharedOnlyPick.querySelector("input")!.disabled = plugins.size > 0 && !sharedOnly;
+    sourceBox.append(sharedOnlyPick, note("启用后，所有群成员（含共享人本人）的消息都在群里使用共享 MCP 工具处理，不创建个人任务、不切换个人帐号。超出范围时在原群说明。使用共享插件的群保留现有身份执行方式。"));
+    if (source !== null && !sharedOnly) {
       for (const p of candidates?.find(c => c.accountId === source)?.plugins ?? []) labels.set(p.id, p.label);
       const available = candidates?.find(c => c.accountId === source)?.plugins ?? [];
       pluginBox.append(el("h4", "", "插件"));
@@ -253,6 +259,7 @@ export function createShareSourceSection(o: ShareSourceSectionOptions): HTMLElem
   }
   const body = () => enabled ? {
     accountId: source,
+    ...(sharedOnly ? { sharedOnly: true } : {}),
     plugins: [...plugins].sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0).map(([pluginId, requestedLevel]) => ({ pluginId, requestedLevel })),
     mcp: [...draft].map(([serverId, map]) => ({ serverId, tools: [...map].map(([name, d]) => ({ name, requestedLevel: d.requested })).sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0) })),
   } : null;

@@ -15,12 +15,13 @@ export function parseSharedMcp(value: unknown): SharedMcpEntry[] {
   }
   return out;
 }
-export type GroupShareMode = "none" | "mcp" | "account";
+export type GroupShareMode = "none" | "mcp" | "mcp_shared_only" | "account";
 export type ShareLevel = "read" | "write" | "high";
 export interface ShareSourceTool { name: string; level: ShareLevel; requestedLevel: ShareLevel; confirmedLevel: ShareLevel }
 export interface ShareSourceConfirmation { item: string; level: ShareLevel; by: "account" | "operator"; byId?: string; at: number }
 /** The installation's single sharing configuration (R6-1), as read from the API. */
 export interface ShareSourceModel {
+  sharedOnly?: true;
   accountId: string | null;
   plugins: Array<{ pluginId: string; confirmedLevel: ShareLevel; requestedLevel?: ShareLevel }>;
   mcp: Array<{ serverId: string; tools: ShareSourceTool[] }>;
@@ -48,7 +49,7 @@ export function parseShareSource(value: unknown): ShareSourceModel | null {
     return c && typeof c.item === "string" && lv && typeof c.confirmedAt === "number" && (by?.kind === "account" || by?.kind === "operator")
       ? [{ item: c.item, level: lv, by: by.kind, ...(typeof by.id === "string" ? { byId: by.id } : {}), at: c.confirmedAt }] : [];
   });
-  return { accountId: r.accountId as string | null, plugins, mcp, confirmations };
+  return { accountId: r.accountId as string | null, plugins, mcp, confirmations, ...(r.sharedOnly === true ? { sharedOnly: true } : {}) };
 }
 export type SharingStatus = "active" | "inactive_source_disabled" | "inactive_no_plugins" | "withdrawn" | "none";
 export const SHARING_STATUS_LABELS: Record<SharingStatus, string> = { active: "生效", inactive_source_disabled: "来源账号已停用", inactive_no_plugins: "未选择插件", withdrawn: "已被来源账号撤回", none: "未共享" };

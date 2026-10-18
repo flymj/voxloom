@@ -695,3 +695,18 @@ test("R13: without the group-memory feature the session detail has no 群知识 
   for (const title of ["群知识", "自省日志"]) expect(onHeads.some((t: string) => t.includes(title)), title).toBe(true);
   on.dispose();
 });
+
+test("shared-only group routing is explicit, persisted and preserved by the unified editor", async () => {
+  const h = await sharedSetup({ kind: "group", shareSource: sourceOf() });
+  await h.page.refresh(); await pick(h, JSON.stringify(["c1", "g1"]));
+  expect(h.byId("share-source-shared-only").checked).toBe(false);
+  tick(h, "share-source-shared-only");
+  h.button("保存共享来源").click(); await flush();
+  expect(put(h).at(-1)!.options.body.shareSource).toMatchObject({ sharedOnly: true, plugins: [] });
+  h.dispose();
+  const saved = await sharedSetup({ kind: "group", shareSource: sourceOf({ sharedOnly: true }) });
+  await saved.page.refresh(); await pick(saved, JSON.stringify(["c1", "g1"]));
+  expect(saved.byId("share-source-shared-only").checked).toBe(true);
+  tick(saved, "share-source-shared-only", false); saved.button("保存共享来源").click(); await flush();
+  expect(put(saved).at(-1)!.options.body.shareSource.sharedOnly).not.toBe(true); saved.dispose();
+});

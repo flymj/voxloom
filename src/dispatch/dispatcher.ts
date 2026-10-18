@@ -137,7 +137,7 @@ import {
 } from "../channels/workbench/team.ts";
 
 /** R6-2: why a message took the self-task or the shared read-only route (trace `route.decided`). */
-type RouteReason = "sender_registered" | "sender_provisionable" | "sender_open" | "provision_disabled" | "provision_capped" | "agent_read_only";
+type RouteReason = "sender_registered" | "sender_provisionable" | "sender_open" | "provision_disabled" | "provision_capped" | "agent_read_only" | "group_shared_only";
 /** Scene G (spec 5.4): the one sentence the read-only shared route adds to its instruction. */
 export const SHARED_READ_GROUP_SENTENCE = "如果用户要求的事情需要写操作或本人身份，请直接说明：请私聊我（点我的头像），我会在私聊里引导你注册并继续。";
 /** The same sentence for a direct chat, where "DM me" would point at the chat the user is already in. */
@@ -811,13 +811,19 @@ export class Dispatcher {
       const channelConversation = this.#privateTaskIntake !== undefined && event.provider === "dingtalk" && humanTriggeredEvent(event);
       const channelAgent = channelConversation ? this.#registry.resolveInstallationAgent(installation) : null;
       const trustedChannel = channelConversation && this.#trustedChannelIngress(event, installation, channelAgent);
-      const privateQuestionReply = trustedChannel && this.#privateTaskIntake?.port.hasPrivateQuestion?.(event, this.#privateTaskIntake.hostAccountId) === true;
+      const sharedOnlyConfigured = event.provider === "dingtalk" && humanTriggeredEvent(event)
+        && event.conversationKind === "group" && installation.shareSource?.sharedOnly === true;
+      // A failed personal ledger must never turn an opted-in shared group into a writable host run.
+      const sharedOnlyGroup = sharedOnlyConfigured
+        && this.#trustedChannelIngress(event, installation, channelAgent ?? this.#registry.resolveInstallationAgent(installation));
+      if (sharedOnlyConfigured && !sharedOnlyGroup) throw new RuntimeHostError("shared_capability_unavailable", "shared_capability_unavailable", false);
+      const privateQuestionReply = trustedChannel && !sharedOnlyGroup && this.#privateTaskIntake?.port.hasPrivateQuestion?.(event, this.#privateTaskIntake.hostAccountId) === true;
       // R6-2: routing is by who the sender is, never by what they ask. A bound or provisionable sender runs as themselves (reads may
       // still use the group's shared MCP, mounted into that run); everyone else gets the read-only shared route.
       // R13: a read-only Agent answers everyone — group or direct, member or outsider — on the shared read route: no account, no park,
       // no login link, no task. This is decided before (and instead of) the sender-based routing below.
       const agentReadOnly = (channelAgent ?? this.#registry.resolveInstallationAgent(installation))?.readOnly === true;
-      const senderProbe = trustedChannel && !agentReadOnly ? decidePrivateTaskIntake({
+      const senderProbe = trustedChannel && !agentReadOnly && !sharedOnlyGroup ? decidePrivateTaskIntake({
         event: { ...event, messageType: "text", attachments: [], text: event.text.trim() || "[附件]" },
         hostAccountId: this.#privateTaskIntake!.hostAccountId, installationId: installation.installationId,
         agentId: channelAgent!.agentId, agentRevision: channelAgent!.revision, clientId: event.recipientClientId!,
@@ -826,6 +832,9 @@ export class Dispatcher {
       let routeDecision: { route: "self_task" | "shared_read"; reason: RouteReason } | null = null;
       if (agentReadOnly) {
         routeDecision = { route: "shared_read", reason: "agent_read_only" };
+        trace.step("route.decided", "已确定处理路径", { route: routeDecision.route, reason: routeDecision.reason });
+      } else if (sharedOnlyGroup) {
+        routeDecision = { route: "shared_read", reason: "group_shared_only" };
         trace.step("route.decided", "已确定处理路径", { route: routeDecision.route, reason: routeDecision.reason });
       } else if (trustedChannel) {
         if (privateQuestionReply) routeDecision = { route: "self_task", reason: "sender_registered" };
@@ -853,7 +862,7 @@ export class Dispatcher {
         const stale = staleSharedServerIds(this.#sharedMcp, this.#paths, installation);
         if (stale.length > 0) { try { this.#sharedMcp.onFingerprintStale(installation, stale); } catch { /* the legacy path still drops the stale entry */ } }
       }
-      const publicReadConversation = (trustedChannel || agentReadOnly) && routeDecision?.route === "shared_read";
+      const publicReadConversation = (trustedChannel || agentReadOnly || sharedOnlyGroup) && routeDecision?.route === "shared_read";
       if (channelConversation && !publicReadConversation) {
         const channelAgent = this.#registry.resolveInstallationAgent(installation);
         if (!installation.enabled || channelAgent === null || !channelAgent.enabled) {
@@ -1548,7 +1557,7 @@ export class Dispatcher {
                   instructions:
                     [
                       agent.instructions,
-                      ...(publicReadConversation ? ["当前为共享会话的只读问答：知识库问答和读取已绑定的共享代码仓库不需要注册或绑定个人帐号。你可以使用本轮提供的只读工具核对代码后回答。不得修改文件、运行命令或使用个人插件凭据；需要这些操作时，明确说明本轮具体的能力限制，请用户明确提出使用个人账号的后续请求；不要断言用户没有连接账号。不要将普通知识或代码问题引导到帐号绑定。", agentReadOnly ? SHARED_READ_AGENT_READ_ONLY_SENTENCE : event.conversationKind === "group" ? SHARED_READ_GROUP_SENTENCE : SHARED_READ_DIRECT_SENTENCE] : []),
+                      ...(publicReadConversation ? ["当前为共享会话的只读问答：知识库问答和读取已绑定的共享代码仓库不需要注册或绑定个人帐号。你可以使用本轮提供的只读工具核对代码后回答。不得修改文件、运行命令或使用个人插件凭据；需要这些操作时，明确说明本轮具体的能力限制，请用户明确提出使用个人账号的后续请求；不要断言用户没有连接账号。不要将普通知识或代码问题引导到帐号绑定。", sharedOnlyGroup ? "本群为仅共享群：群内消息不会创建个人任务，也不会使用或绑定成员的个人账号能力。仅使用本群已授权的共享 MCP 工具；共享范围不足时在原群说明缺少的能力和需要的授权，不要要求成员注册或绑定，不要静默切换个人帐号或改发私聊，也不要承诺稍后执行。" : agentReadOnly ? SHARED_READ_AGENT_READ_ONLY_SENTENCE : event.conversationKind === "group" ? SHARED_READ_GROUP_SENTENCE : SHARED_READ_DIRECT_SENTENCE] : []),
                       ...(agentWorkspaceScope === null ? [] : [agentWorkspaceInstruction(agentWorkspaceScope, { gitHosts: effectiveGitHosts(this.#paths!), taskId: inbox.inboxId })]),
                       ...this.#workbenchInstructions(event, agent),
                       ...(sharedRun === null ? [] : [sharedRun.instruction]),

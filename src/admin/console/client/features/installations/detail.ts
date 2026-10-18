@@ -147,7 +147,7 @@ export function buildSessionDetail(o: DetailOptions) {
   // --- 群共享 ---------------------------------------------------------------------------------------------------
   const sharedMode = item.groupShareMode ?? (parseSharedMcp(item.sharedMcp).length ? "mcp" : "none");
   if (shareSourceApplies(item, row.conversation)) {
-    const sharing = fold("sharing", "群共享", () => ({ none: "未共享", mcp: "选定 MCP 能力", account: "账号能力" })[sharedMode] ?? "未共享", sharedMode !== "none", () => {
+    const sharing = fold("sharing", "群共享", () => ({ none: "未共享", mcp: "选定 MCP 能力", mcp_shared_only: "仅共享 MCP 能力", account: "账号能力" })[sharedMode] ?? "未共享", sharedMode !== "none", () => {
       const options = { item, conversation: row.conversation, request: (path: string, init?: { method: string; body?: unknown }) => ctx.request(path, init as never), writable: o.writable, isCurrent: alive };
       const source = createShareSourceSection({ ...options, onSaved: async () => { await o.onChanged("共享来源已保存。"); } });
       if (source) sharing.body.append(source);

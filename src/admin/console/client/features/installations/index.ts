@@ -75,7 +75,7 @@ export function createInstallationsPage(ctx: FeatureContext): FeaturePage {
     if (!item || item.state === "unbound_retained") return "—";
     const cell = el("span", "vc-badges");
     const entries = parseSharedMcp(item.sharedMcp), mode = item.groupShareMode ?? (entries.length ? "mcp" : "none");
-    if (mode === "mcp") cell.append(statusBadge(entries.some(e => e.status !== "active") ? "warn" : "neutral", "MCP"));
+    if (mode === "mcp" || mode === "mcp_shared_only") cell.append(statusBadge(entries.some(e => e.status !== "active") ? "warn" : "neutral", "MCP"));
     if (mode === "account") cell.append(statusBadge(item.sharingStatus && item.sharingStatus !== "active" && item.sharingStatus !== "none" ? "warn" : "neutral", "账号能力"));
     if ((skillCounts.get(item.installationId) ?? 0) > 0) cell.append(statusBadge("neutral", "Skill"));
     return cell.childNodes.length ? cell : "—";
