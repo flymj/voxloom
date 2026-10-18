@@ -1500,6 +1500,8 @@ export class Dispatcher {
         runTrace.step("authority.resolved", "运行身份已确定", authorityDetail(this.#runAuthority(installation, event)) as unknown as Record<string, unknown>);
         runTrace.step("run.prepared", "运行已准备", {
           model: agent.modelId,
+          requestedMode: "general",
+          accessMode: runCapabilities.includes("write") ? "controlled_write" : "read_only",
           web_access: { effective: webAccess.effective, source: webAccess.source },
           skills: filterRunSkills(agent.skills, normalizeRunPolicy(installation.runPolicy)).map(skill => skill.name),
           ingress_policy: { skill_mode: installation.runPolicy?.skillMode ?? "inherit", prompt_configured: !!installation.runPolicy?.extraPrompt.trim() },

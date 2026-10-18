@@ -268,6 +268,8 @@ export interface GenericRunInput {
   workspaceRoot?: string;
   instructionRevision: number;
   requestedCapabilities: readonly RuntimeCapability[];
+  /** Set only by the durable coding task path; every other Run is `general`. */
+  codingTask?: boolean;
   repositoryRoot?: string;
   repositories?: CodingRuntimeTaskInput["repositories"];
   defaultRepositoryId?: string;
@@ -339,7 +341,21 @@ export function codingTaskRequestedCapabilities(
   return ["read", "write"];
 }
 
+/**
+ * Conversation, personal, ops-free background and isolated-chat Runs are
+ * submitted in the Runtime's `general` mode: VoxLoom no longer sends a coding
+ * mode (Plan/Build) for them. The capability ceiling is `access_mode`
+ * (`controlled_write` when write is requested, otherwise `read_only`) and the
+ * profile is `general`. Only the durable coding task (feature `coding-pipeline`)
+ * is explicitly a coding task and keeps Build/Plan via `codingTaskRequestedMode`.
+ */
 export function runtimeRequestedMode(
+  _capabilities: readonly RuntimeCapability[],
+): "general" {
+  return "general";
+}
+
+export function codingTaskRequestedMode(
   capabilities: readonly RuntimeCapability[],
 ): "plan" | "build" {
   // Aerie caps read_only / inspect at Plan. requested_mode=build on that
@@ -1825,6 +1841,7 @@ export class RuntimeHost implements CodingRuntimePort {
       requestedCapabilities: codingTaskRequestedCapabilities(
         input.requiresWrite !== false,
       ),
+      codingTask: true,
       repositoryRoot: input.repositoryRoot,
       ...(input.repositories === undefined ? {} : { repositories: input.repositories }),
       ...(input.defaultRepositoryId === undefined ? {} : { defaultRepositoryId: input.defaultRepositoryId }),
@@ -2346,7 +2363,9 @@ export class RuntimeHost implements CodingRuntimePort {
       ...(input.thinkingEffort == null ? {} : { model_options: input.thinkingEffort === "auto" ? { thinking: "auto" } : { reasoning_effort: input.thinkingEffort } }),
       client_request_id: clientRequestId,
       host_id: "voxloom",
-      requested_mode: runtimeRequestedMode(input.requestedCapabilities),
+      requested_mode: input.codingTask === true
+        ? codingTaskRequestedMode(input.requestedCapabilities)
+        : runtimeRequestedMode(input.requestedCapabilities),
       intent_mode: input.intentMode ?? "fast",
       access_mode: input.requestedCapabilities.includes("write")
         ? "controlled_write"

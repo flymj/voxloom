@@ -19,6 +19,7 @@ import {
   conversationRunAuthority,
   mapRuntimeRunStatus,
   runtimeRequestedMode,
+  codingTaskRequestedMode,
   RuntimeHost,
   RuntimeHostError,
   type GenericRunInput,
@@ -31,9 +32,14 @@ test("coding Runtime requests write-eligible Build (documented ceiling; repo sco
   expect(codingTaskRequestedCapabilities(true)).toEqual(["read", "write"]);
 });
 
-test("Build is requested only for write-eligible sessions; read-only stays on Aerie's Plan ceiling", () => {
-  expect(runtimeRequestedMode(["read"])).toBe("plan");
-  expect(runtimeRequestedMode(["read", "write"])).toBe("build");
+test("conversation Runs are general; the durable coding task keeps Build/Plan", () => {
+  expect(runtimeRequestedMode(["read"])).toBe("general");
+  expect(runtimeRequestedMode(["read", "write"])).toBe("general");
+});
+
+test("the durable coding task keeps Build only on a write-eligible session", () => {
+  expect(codingTaskRequestedMode(["read"])).toBe("plan");
+  expect(codingTaskRequestedMode(["read", "write"])).toBe("build");
 });
 
 test("conversation with a coding workspace requests the coding tool surface", () => {
@@ -948,6 +954,7 @@ test("surfaces a real Plan transition approval without approving the transition"
       host.run({
         correlationId: "plan-inbox", sessionScopeId: "plan-scope", workspaceId: "plan-workspace",
         instructionRevision: 1, requestedCapabilities: ["read"], instructions: [],
+        codingTask: true, // Plan transitions gate only coding tasks; general Runs do not
         modelId: "fixture:model", message: "规划插件兼容修改。",
       }),
       new Promise<never>((_, reject) => {

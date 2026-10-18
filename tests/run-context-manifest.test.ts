@@ -92,7 +92,7 @@ test("RuntimeHost reports and persists a ContextManifest with block digests, hos
     const manifest = seen[0]!;
     expect(manifest.schema).toBe("voxloom.context-manifest.v1");
     expect(manifest.runtimeRunId).toBeNull();
-    expect(manifest.requestedMode).toBe("plan");
+    expect(manifest.requestedMode).toBe("general");
     expect(manifest.accessMode).toBe("read_only");
     expect(manifest.textGuards).toEqual(["incompleteTurn", "emptyDeliveryWording"]);
     expect(manifest.blocks.map(block => block.name)).toEqual(["agent_instructions", "conversation_identity", "awareness"]);

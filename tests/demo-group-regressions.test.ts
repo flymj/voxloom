@@ -91,9 +91,9 @@ test("C3 invalid intake JSON falls back to answering instead of a routing dead-e
   ).toContain("所以你是单线程按顺序返回的吗？");
 });
 
-test("C4 write-eligible hosted turns request Build; read-only cannot exceed Aerie's Plan ceiling", () => {
-  expect(runtimeRequestedMode(["read"])).toBe("plan");
-  expect(runtimeRequestedMode(["read", "write"])).toBe("build");
+test("C4 hosted turns request the general mode; access_mode carries the ceiling", () => {
+  expect(runtimeRequestedMode(["read"])).toBe("general");
+  expect(runtimeRequestedMode(["read", "write"])).toBe("general");
 });
 
 test("C5 the first follow-up can see an earlier request that was never answered", async () => {
