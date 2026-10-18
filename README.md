@@ -87,7 +87,7 @@ running from source, the environment) enables them:
 | `announcements` | 主动广播 (Console page, API, `voxloom announcement`, scheduler) |
 | `routines` | 会话推送计划 (Console page, API, `routine`, `tick`, scheduler; `job`, `lease`, `node` and `workspace-pool` also need `coding-pipeline`) |
 | `ops` | 执行机器 and 任务看板 (Console pages, `/api/admin/v1/ops`, board task worker, robot progress pump) |
-| `coding-pipeline` | the coding task pipeline: coding task service / scheduler / runner / execution coordinator and notifications, the Aerie coding runtime, the QCA task executor, coding workspaces and the node / workspace-pool / job / lease groups (`/api/admin/v1/{coding,coding-workspaces,nodes,workspace-pools,jobs,leases}`, `coding`, `coding-workspace`, `node`, `workspace-pool`, `job`, `lease`); without it every request is a general Agent run and write ability comes from the Agent's workspace directories |
+| `coding-pipeline` | the coding task pipeline: coding task service / scheduler / runner / execution coordinator and notifications, the Aerie coding runtime, the QCA task executor, and the node / workspace-pool / job / lease groups (`/api/admin/v1/{coding,nodes,workspace-pools,jobs,leases}`, `coding`, `node`, `workspace-pool`, `job`, `lease`); without it every request is a general Agent run and write ability comes from the Agent's workspace directories |
 | `group-memory` | group knowledge and Dream: the conversation observer, memory lifecycle (candidates, expiry, tombstones, outbox), digests, the `group_memory` tool and Dream scheduler, the Console 群知识 / 自省日志 folds, `knowledge candidate\|forget\|forget-report\|digest\|action\|member-setting` and `conversation memory-steward\|memory-prompts` (admin routes under `/api/admin/v1/installations/:id/{knowledge/candidates,dream-journal}`); `dreamTime`, `dreamTimeOverride` and `memoryModelId` stay in the schema but are ignored. KnowLoom retrieval (`knowloomKbs`, personal knowledge) is not part of it |
 
 The account worker's internal chat transport is not a feature and stays on. The Console ships the enabled list to the client in the `features`
@@ -179,25 +179,24 @@ The normal setup order is:
    `read_write` directory is what grants write ability. Repository-aware task
    routing belongs to the optional
    `coding-pipeline` feature.
-2. Register pre-authorized coding workspaces where needed.
-3. Add a Channel connection and configure its card/reaction settings.
-4. Start VoxLoom so incoming conversations are discovered.
-5. Bind each group to one Agent definition, an Agent revision policy, and
-   optional [repository bindings](docs/operators/multi-repository-tasks.md), with
-   one default and a read/write ceiling for each repository.
-6. Inspect, cancel, or retry durable coding tasks by revision.
+2. Add a Channel connection and configure its card/reaction settings.
+3. Start VoxLoom so incoming conversations are discovered.
+4. Bind each group to one Agent definition and an Agent revision policy.
+   Repositories are not bound: a member asks the Agent, which clones into its
+   own workspace under `projects/` and pushes with the requester's own
+   `acode` / `gh` connection (see
+   [repositories in the Agent workspace](docs/operators/multi-repository-tasks.md)).
+5. With the optional `coding-pipeline` feature, inspect, cancel, or retry
+   durable coding tasks by revision.
 
-The execution-mode setting applies to every repository-aware request, including
-code reading, explanation, review, diagnosis, planning, and implementation.
-Ordinary knowledge questions still answer immediately in the current
-conversation. Background tasks acknowledge the understood intent
-and initial breakdown before releasing the conversation; foreground tasks keep
-only that conversation lane occupied until the source stream completes.
-Capacity pressure or missing streaming support visibly degrades a foreground
-task to durable background execution.
+A 「知识库问答」 Agent (`voxloom agent add --read-only`, or the preset in the
+create drawer) answers every sender, registered or not, only from its bound
+knowledge bases.
 
 For background work, initialize the local resource inventory, create a Routine,
-then inspect its Jobs and Workspace Leases through the CLI. The operator Skill
+then inspect its Jobs and Workspace Leases through the CLI (the `job`,
+`lease`, `node` and `workspace-pool` groups need the `routines` and
+`coding-pipeline` features). The operator Skill
 under `skills/voxloom` records the current command and safety contract.
 
 The delivered boundary and target architecture are recorded in the

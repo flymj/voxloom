@@ -51,4 +51,25 @@ docs/operators、README、CHANGELOG、本文 §6 实施状态；`bun run verify`
 
 ## 6. 实施状态
 
-（R14 填写）
+以下为 R11–R14 落地后的状态（实施：Sonnet 5.5；评审：Fable）。基线之后的无关提交（`63c9e0a` 群任务回执、`7f45152` Runtime 协议重置分类、`b3733e5` 不变量测试修正）不属于本程序。
+
+| 片 | 提交 | 落地内容 | 偏离 / 遗留 |
+|---|---|---|---|
+| R11 | `4ec788b` | `capabilityPacks`、`codingExecutionMode` 从 Agent 定义删除（存量 JSON 宽容读，registry 列保留）；assistant 判定恒真、coding 判定 = `coding-pipeline`、exec 判定 = `ops`；新 feature `coding-pipeline`（默认关）门控 coding task 服务 / 调度 / runner / 协调器、Aerie 运行时、QCA task 执行器、pool/node/job/lease、intake 的 coding 路由、admin 路由（404 `feature_disabled`）与 CLI 组；`requestedCapabilities` 由工作目录推导；`run.prepared` 记录 `workspace {dirs, write}`；`--capabilities` / `--coding-execution-mode` 报「该参数已移除」；AGENTS.md 改写 | Aerie 的协议类型仍要求固定的 `capabilityPacks` 列表，由 runtime-authority 提供；`node/workspace-pool/job/lease` CLI 需要 `routines` **和** `coding-pipeline` 同时启用；前台 coding 路径在生产中不可达但保留；内置默认指令里仍有「授权代码仓库只读检查」一句（文案，未改） （R14 收尾时已改为「在工作目录里读取实际代码核对事实」）|
+| R12 | `9fc20a3` | 删 `repositoryBindings` / `codingWorkspaceId`（列与表保留，不再读写）、`coding-workspace` CLI 组、`/api/admin/v1/coding-workspaces`、`conversation bind --coding-workspace\|--repositories`、编辑器的仓库授权折叠、operator 代码仓库页（别名落到 #supply）；一次性 `repository_bindings_dropped` 提示（审计标记 + 可复制句子）；平台设置 `gitHosts`、`repoCache`（运行设置里的 代码仓库主机 行与 `config set --git-hosts / --repo-cache-*`）；每次运行的托管 gitconfig（无 credential helper、askpass `/bin/false`、无 ssh key、`protocol.ext` never）；工作目录指令写入克隆规则；运行结算时的 `workspace.repos` 审计步骤；每小时一次的 `projects/` 清理（按时间与 LRU，跳过脏检出，写 `workspace.pruned`） | git 主机白名单是「指令 + 事后 `workspace.repos` 审计」，因为 Runtime 没有能看到命令文本的前置钩子（与 §3 的二选一不同，两者都没采用 `insteadOf`）；**安全遗留**：Runtime 原生 `git_push` / `git_fetch` 会清掉 `GIT_CONFIG_*` 并使用 OS 用户自己的 gitconfig，因此绕过托管 gitconfig 与白名单，需要给 Agent 运行使用专用 Unix 用户（参见「Agent OS account isolation」方向）和/或 `git` PATH shim；`coding_workspaces` registry 方法保留（无 operator 入口），因为 task 记录只存 workspace id；intake 的 `codingRepositories` 接缝仅测试使用；`taskMode` installation 字段仍在；公告投递在 group-memory 关闭时仍会校验已排队的 `memory_digest` 行 |
+| R13 | `7a65fb1`（+ 测试修正 `b3733e5`） | `AgentDefinition.readOnly`（registry v74）：只读目录（否则 400 `read_only_agent`）、无插件动作、MCP 读上限、Runtime `["read"]`、inherit 的网页访问解析为关；dispatcher 对只读 Agent 一律 `shared_read`（`route.decided agent_read_only`，群 / 私聊、成员 / 访客相同，不建号、不暂停、不发链接）；创建抽屉预设「知识库问答」、只读徽标、编辑器开关、`agent add --read-only` / `--preset kb`；feature `group-memory`（默认关）门控观察者、记忆生命周期 / digest / tombstone / outbox、Dream、`group_memory` 工具、候选与自省日志路由、`knowledge ...` CLI 与 Console 折叠；`dreamTime` / `dreamTimeOverride` / `memoryModelId` 字段保留但无效 | 部署须知：源码运行或默认二进制**不启用任何**可选 feature；原先使用群知识 / Dream 的部署必须在 `VOXLOOM_FEATURES` 里显式加入 `group-memory`（需要编程管线则加 `coding-pipeline`），或使用 `dist/voxloom-all` |
+| R14 | 本提交（由主人 squash） | operator 文档（console、dingtalk、aerie、multi-repository-tasks、agent-skills 的引用）、README 的 feature 表与 operator 流程、CHANGELOG `Unreleased`（Added / Changed / Removed + 部署须知）、本节、截图；`docs/operators/multi-repository-tasks.md` **改写**为「Agent 工作目录里的仓库」（保留文件名，因 README / agent-skills / 历史文档已链接）；AGENTS.md 的 executor 句子已由 R11 改好，核对无误 | `docs/verification/*` 与 `docs/superpowers/*` 里的历史回执 / 规格保持原样（仍含 capabilityPacks 等旧词）；`bun run verify` 两种构建未在本片重跑（无代码改动） |
+
+### 主线验收
+
+1. **一个通用 Agent**：定义 = 指令 + 模型 + 工作目录（`read_write` 目录决定能否写）+ 绑定的知识库 + Skill + MCP 服务器；没有能力包、没有 coding 模式；身份来自发起人在 个人资源 → 工作帐号 里连接的 a1 / acode / gh / DWS 插件。
+2. **知识库问答 Agent**：创建抽屉选「知识库问答」（或 `agent add --preset kb --knowloom-kb ...`）= `readOnly`，只能根据已绑定的知识库回答；任何发送者（已注册、未注册、访客、群成员）都走只读共享路由，没有注册 / 暂停 / 登录链接路径。
+3. **成员让通用 Agent 读 / 改仓库**：不需要 operator 配置；Agent 把仓库克隆到自己工作目录的 `projects/<host>/<org>/<repo>`，在 `voxloom/<task-id>` 分支上改动，只通过发起人自己的 `acode` / `gh` 推送（shell 里没有共享凭据），永不 `--force`；主机受 `gitHosts` 约束（见上面的遗留项）。
+4. **operator 启用可选 feature**：从源码运行设置 `VOXLOOM_FEATURES=coding-pipeline,group-memory`（或 `all`，可再加 `routines` 等）；编译用 `VOXLOOM_FEATURES=coding-pipeline,group-memory bun run compile`（写到 `dist/voxloom-<list>`）或 `bun run compile:all`。`voxloom version` / `doctor` 打印已启用列表；关闭的 feature 在 CLI 报 `该功能未在本构建中启用（VOXLOOM_FEATURES）`，admin 路由 404 `feature_disabled`。
+
+### 截图（`assets/2026-10-18-general-agent/`，源码 + `VOXLOOM_FEATURES=all` + 临时数据目录，headless Chrome / CDP）
+
+- `agent-create-kb-preset.png`：创建抽屉，预设选「知识库问答」（知识库选择器在前，说明文字）。
+- `agent-list-read-only-badge.png`：Agent 列表里「制度问答」带 只读 徽标。
+- `agent-editor-no-packs.png`：编辑器，基础区只有「只读问答 Agent」开关，没有能力包 / coding 模式控件。
+- `operator-settings-git-hosts.png`：平台设置 → 运行设置，代码仓库主机（`gitHosts`）行与仓库检出缓存上限。

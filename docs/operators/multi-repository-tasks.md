@@ -1,71 +1,68 @@
-# One task across multiple repositories
+# Repositories in the Agent workspace
 
-A conversation can bind up to 16 registered coding workspaces. Each binding
-has a read-only or controlled-write ceiling and one member is the default.
-The Agent definition and its selected Skills remain reusable; repository
-authorization belongs to each conversation.
+Since R11/R12 (spec `docs/superpowers/specs/2026-10-18-general-agent-only.md`)
+a repository is not configuration. There are no repository bindings, no
+registered coding workspaces and no per-conversation repository grants. A
+general Agent reads and changes a repository the way a person would: it clones
+it into its own workspace and works there with shell and git. This page
+replaces the former "one task across multiple repositories" guide.
 
-Register each actual repository directory independently:
+## What a member gets
 
-```sh
-voxloom coding-workspace add --name Service --path /projects/service --json
-voxloom coding-workspace add --name Client --path /projects/client --json
-```
+A member asks an Agent to read or change a repository ("看一下 acme/app 的
+登录流程", "给 acme/app 加上这个修复并提交 MR"). The Agent follows the rules
+in its workspace instruction:
 
-Use the returned IDs when binding the conversation. The default must be one
-of the selected members:
+- Checkouts live under the Agent home at `projects/<host>/<org>/<repo>`. A read
+  reuses an existing checkout (fetch first); several repositories are simply
+  several directories.
+- Changes are made on a branch named `voxloom/<task-id>`, never on the default
+  branch, and the checkout is left clean.
+- Pushing and merge requests use only the requester's own plugin connection
+  (`acode` or `gh`). No shared identity or git credential is available in the
+  shell: the managed gitconfig has no credential helper, no askpass and no ssh
+  keys, so `git push` fails unless the requester connected their own account.
+  Never `--force`.
+- Write ability comes from the workspace: a run can modify files only if the
+  Agent has a write-effective `read_write` directory. A read-only Agent (the
+  「知识库问答」 preset) never does.
 
-```sh
-voxloom conversation bind --connection CONNECTION_ID --conversation CONVERSATION_ID \
-  --agent AGENT_ID --repositories '[
-    {"codingWorkspaceId":"SERVICE_ID","accessMode":"controlled_write","isDefault":true},
-    {"codingWorkspaceId":"CLIENT_ID","accessMode":"controlled_write"}
-  ]' --json
-```
+If an operator wants an Agent to know its usual repositories, write them into
+the Agent's instructions ("常用仓库：https://github.com/acme/app"). Groups that
+had bindings before R12 get a one-time `repository_bindings_dropped` notice
+with this sentence ready to copy.
 
-For an existing installation, use `installation rebind --installation ID
---agent AGENT_ID --expected-revision N --repositories JSON`. An empty array
-clears repository authorization. `--repositories` conflicts with the legacy
-`--coding-workspace` and `--clear-coding-workspace` options. Omitting repository
-options preserves existing bindings. A legacy edit that repeats the unchanged
-default also preserves all members; explicitly choosing a different scalar
-workspace replaces the set with that singleton.
+## Operator settings
 
-In the console, edit the conversation binding, set each repository to
-“不授权”, “只读”, or “允许修改”, and choose its default. Task intake selects an
-explicit subset using repository names. An ambiguous multi-repository request
-asks which repositories are involved. The default only chooses the initial
-working context; a task can choose another bound member as its default.
+| setting | default | where |
+|---|---|---|
+| `gitHosts` | `github.com, gitlab.com, code.alibaba-inc.com` | 平台设置 → 运行设置 → 代码仓库主机; `voxloom config set --git-hosts a.com,b.com\|default` |
+| `repoCache` | 20 GiB / 30 days | `voxloom config set --repo-cache-max-bytes N --repo-cache-max-age-days N` |
 
-The task freezes binding identities, revisions, canonical roots and access
-modes. Revoking/re-adding a binding does not revive old task authority. Runtime
-also retains directory identity, the initial Git HEAD, and a scope digest.
-One parent Run handles the whole task. Tool receipts and task detail show
-separate outcomes for the selected repositories. An incomplete repository
-prevents a successful overall completion; completed work stays in place.
+`gitHosts` lists the hosts a run's shell may clone from or push to (local paths
+and `file://` are always allowed). It applies to the next run. The check is
+the instruction plus a post-hoc audit: at run settle a `workspace.repos` step
+lists the remotes of every checkout and warns on a non-whitelisted host,
+because the Runtime has no pre-effect hook that sees command text.
 
-The first version uses the registered directories directly. Preserve sibling
-layout when a build imports `../another-project`; there is no automatic
-multi-repository worktree allocation. Explicit repository tool routing is not
-an OS process sandbox. A scope containing any read-only member disables
-command processes. Uniformly writable scopes use the existing host command
-execution semantics. Unsupported repository-bound MCP/LSP/resource tools,
-child delegation and managed Git wrappers are rejected for explicit scopes;
-supported reads, direct writes and commands execute in the selected member.
+An hourly maintenance tick prunes `projects/` checkouts by age and total size
+(least recently used first), never a dirty checkout, and logs
+`workspace.pruned`.
 
-Runtime submits the same attempt idempotently and returns durable receipts
-after restart. A new operator-requested attempt is new work and must inspect
-existing changes before continuing. Cancellation retains previous work and
-stops the parent Run and its owned processes. Git operations across repositories
-remain independent; success in one repository is never rolled back to mimic
-an atomic transaction.
+### Security follow-up
 
-Use the default embedded executor (`VOXLOOM_CODING_EXECUTOR=runtime`) when an
-existing service explicitly overrides the executor setting. The embedded
-Runtime advertises `runtime.repository-scope.v1`. Older external
-Aerie CLI executors reject explicit scopes before task acceptance. Existing
-V1 single-repository snapshots and their digests remain readable and replayable.
+The Runtime's native `git_push` / `git_fetch` tools strip `GIT_CONFIG_*` and
+use the OS user's own gitconfig, so they bypass the managed gitconfig and the
+host whitelist. Until agent runs use a dedicated Unix user (and/or a `git` PATH
+shim), do not leave a git credential helper or ssh key in the gitconfig of the
+OS account that runs VoxLoom.
+
+## The coding pipeline
+
+The durable coding-task pipeline (Aerie executor, workspace pool, node, job and
+lease services) is the optional `coding-pipeline` feature, off by default. It
+is configured with `VOXLOOM_FEATURES`; see "Optional features" in the README
+and [Aerie coding executor](aerie-coding-agent.md). It has no operator
+repository surface either: a coding task resolves its root from its own record.
 
 Agent-owned Skills are configured separately; see [Agent Skills](agent-skills.md).
-Agent-driven Skill installation uses the separate Host-bound management tools.
-Scheduled curl/DWS ingestion into KnowLoom remains a future extension.

@@ -7,7 +7,9 @@ coding tasks, actor attribution, or notification state.
 
 ## 1. Create Agent definitions
 
-An Agent defaults to assistant-only with unbounded limits:
+There is one kind of Agent: the general Agent (instructions, model, workspace
+directories, bound knowledge bases, Skills, MCP servers). Identity comes from the
+requester's plugin connections. It defaults to unbounded limits:
 
 ```bash
 voxloom agent add \
@@ -22,7 +24,7 @@ knowledge without exposing retrieval provenance, and stays explicit about
 uncertainty. Pass `--instructions` to customize or replace that behavior. Later
 built-in changes never rewrite an existing Agent revision.
 
-Enable both question answering and coding explicitly when desired:
+Optional limits:
 
 ```bash
 voxloom agent add \
@@ -37,11 +39,20 @@ voxloom agent add \
   --json
 ```
 
+For a knowledge-only Agent that answers every sender (registered or not) from its
+bound knowledge bases and never acts:
+
+```bash
+voxloom agent add --name "制度问答" --model MODEL_ID --preset kb --knowloom-kb KB_ID --json
+# same as: voxloom agent add --read-only ...
+```
+
 An Agent has no capability packs (R11): it works inside its own workspace
-directories, and a `read_write` directory is what lets a run write. Repository-aware
-task routing and Aerie delegation belong to the optional `coding-pipeline`
-feature. Update, enable, and disable operations require the
-current Agent revision:
+directories, and a `read_write` directory is what lets a run write. A read-only
+Agent (`--read-only`) has only read directories, offers no plugin actions and
+mounts MCP servers with a read ceiling. `--capabilities` and
+`--coding-execution-mode` were removed and are refused. Update, enable, and
+disable operations require the current Agent revision:
 
 ```bash
 voxloom agent list --json
@@ -50,41 +61,17 @@ voxloom agent update --agent AGENT_ID --expected-revision REVISION \
   --instructions "..." --json
 ```
 
-With the `coding-pipeline` feature on, repository-aware coding tasks run in the
-background (`--capabilities` and `--coding-execution-mode` were removed from `agent add|update`, which now refuse them):
-VoxLoom first replies with the understood
-intention and an initial task breakdown, then releases the conversation. When
-the task finishes, a group-originated task gets an ordered group summary and
-direct detail; a direct-originated task gets detail in the direct chat.
+## 2. Repositories
 
-`foreground` sends the same intention and breakdown at the head of a streaming
-card, then waits in that conversation until completion. It blocks only that
-conversation lane, not other groups or direct chats. If concurrent-task
-capacity is full or streaming is unavailable, VoxLoom visibly moves the task
-to background recovery. Ordinary knowledge questions answer in the current
-conversation; repository questions use the configured coding mode.
-
-VoxLoom owns the main conversation and its memory. Aerie receives one
-task-local coding session. Acceptance, attention, and terminal outcomes are
-written back to the main Agent only through a bounded public projection, so a
-follow-up such as “这是为什么 fail 啊？” can resolve the latest task without
-copying Aerie transcripts or repository paths into conversation history.
-
-## 2. Authorize coding roots
-
-A chat message cannot choose a host path. Register an operator-approved root,
-then bind its ID to an installation:
-
-```bash
-voxloom coding-workspace add \
-  --name "Product repository" \
-  --path /absolute/path/to/repository \
-  --json
-voxloom coding-workspace list --json
-```
-
-The resolved root and its revision are snapshotted when a task is admitted. A
-later reconfiguration cannot silently broaden an in-flight task's authority.
+A member who asks an Agent to read or change a repository does not need any
+operator setup. The Agent clones it under `projects/<host>/<org>/<repo>` in its
+own workspace, works on a `voxloom/<task-id>` branch and pushes only through the
+requester's own `acode` / `gh` connection. There is nothing to register or bind
+(R12). See [repositories in the Agent workspace](multi-repository-tasks.md) for
+the `gitHosts` and `repoCache` settings and a security follow-up. The durable
+coding-task pipeline (Aerie, background coding tasks and the
+`coding` / node / pool / job / lease CLI groups) exists only with the optional `coding-pipeline`
+feature; see [Aerie coding executor](aerie-coding-agent.md).
 
 ## 3. Add and configure DingTalk
 
@@ -139,12 +126,10 @@ voxloom conversation bind \
   --conversation CONVERSATION_ID \
   --agent AGENT_ID \
   --revision-policy latest \
-  --coding-workspace CODING_WORKSPACE_ID \
   --json
 ```
 
-All group members may request coding when the installation's Agent has the
-`coding` capability, unless the operator turned that account's task permission
+All group members may ask the Agent to work on a repository, unless the operator turned that account's task permission
 off (see "Who may start tasks, and isolation"). Every accepted task records the source message, originating user, request, immutable
 Agent/authority snapshot, Runtime parent and children, integration result, and
 completion-notification status inside that installation only.
@@ -165,7 +150,6 @@ voxloom installation resume --installation INSTALLATION_ID \
   --expected-revision REVISION --json
 voxloom installation rebind --installation INSTALLATION_ID \
   --agent AGENT_ID --revision-policy pinned --agent-revision AGENT_REVISION \
-  --coding-workspace CODING_WORKSPACE_ID \
   --expected-revision REVISION --json
 voxloom installation unbind --installation INSTALLATION_ID \
   --expected-revision REVISION --json
@@ -267,6 +251,10 @@ sender. Each `task.admitted` trace step records `isolation_mode` and
 
 ## 5. Passive conversation accumulation
 
+This section applies to the optional `group-memory` feature (off by default;
+add it to `VOXLOOM_FEATURES`). Without it VoxLoom retains no passive group
+knowledge and runs no Dream; KnowLoom retrieval is unaffected.
+
 For a bound installation, VoxLoom retains every message the provider actually
 delivers, including non-mentioned group messages. Strong solution, decision,
 suggestion, and issue signals create a pending candidate immediately. Ordinary
@@ -364,6 +352,10 @@ the live tenant; otherwise use the required enterprise event subscription or
 explicitly address the robot.
 
 ## 6. Inspect and control coding tasks
+
+This section applies to the optional `coding-pipeline` feature. Without it,
+repository work is an ordinary Agent run (see section 2) and appears in the run
+records, not as a coding task.
 
 An unscoped list intentionally shows only aggregate states:
 

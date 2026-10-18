@@ -248,7 +248,7 @@ export const message = state.Bun() === label && state.require === state.Buffer ?
     const pure = await import("../../src/agent-instructions.ts");
     expect(pure.BUILTIN_AGENT_INSTRUCTIONS).toBe(BUILTIN_AGENT_INSTRUCTIONS);
     // Frozen pre-extraction bytes from domain.ts, not a second mutable copy.
-    expect(new Bun.CryptoHasher("sha256").update(pure.BUILTIN_AGENT_INSTRUCTIONS).digest("hex")).toBe("92d10708383d83ce83e7f526fa5ac63169e1b5a6059bc49f8c2c754bd9cca454");
+    expect(new Bun.CryptoHasher("sha256").update(pure.BUILTIN_AGENT_INSTRUCTIONS).digest("hex")).toBe("24a36eb9393b0d5dca0cf0cf4c73cba3765b1701789f5fca3f672c4febde9648");
   });
 
   for (const specifier of ["voxloom:agent-instructions/other", "voxloom:agent-instructions?raw", "voxloom:domain", "node:fs", "bun:sqlite", "fs", "zod", "@scope/package", "https://example.com/code.js", "//example.com/code.js"]) {

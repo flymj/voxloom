@@ -7,7 +7,7 @@ when `--notes` is omitted.
 
 ## Unreleased
 
-Subtraction program (analysis: `docs/superpowers/specs/2026-10-17-voxloom-subtraction-analysis.md`, status in its section 12).
+Subtraction program (analysis: `docs/superpowers/specs/2026-10-17-voxloom-subtraction-analysis.md`, status in its section 12) and the general-Agent-only program (`docs/superpowers/specs/2026-10-18-general-agent-only.md`, status in its section 6).
 
 ### Added
 
@@ -19,10 +19,16 @@ Subtraction program (analysis: `docs/superpowers/specs/2026-10-17-voxloom-subtra
 - R7: `voxloom channel users list|enable|disable` and `voxloom isolation show|set`; operator 「隔离」 row in 运行设置.
 - R8: per-conversation 网页访问 override (inherit / on / off) beside the operator default.
 - R0: one correlation id per message; group-run traces under `traces/installations/`; persisted `mcp_audit` with actors; `plugin_audit`; per-attempt delivery records; `voxloom channel inspect`; `voxloom personal trace --correlation`; structured logger with `VOXLOOM_LOG_LEVEL` and `logs/voxloom.log`; `trace.append_failed` counter in `doctor`.
+- R13: `AgentDefinition.readOnly` and the 「知识库问答」 preset: a read-only Agent answers every sender (member or outsider, group or DM) on the shared read route from its bound knowledge bases, with only read directories, MCP read tools and no plugin actions; 只读 badge, `voxloom agent add|update --read-only|--no-read-only`, `--preset kb`; trace `route.decided agent_read_only`.
+- R12: platform settings `gitHosts` (hosts a run may clone from or push to; 运行设置 row 代码仓库主机, `config set --git-hosts`) and `repoCache` (20 GiB / 30 days, `config set --repo-cache-max-bytes|--repo-cache-max-age-days`); a managed gitconfig for runs, the workspace repository rules (`projects/<host>/<org>/<repo>`, branch `voxloom/<task>`, push only with the requester's `acode`/`gh`, never `--force`), a `workspace.repos` audit step, an hourly `workspace.pruned` checkout tick, and a one-time `repository_bindings_dropped` notice.
+- R11: feature `coding-pipeline` (default off) for the coding task pipeline, the Aerie runtime, the QCA task executor and the node / workspace-pool / job / lease services; `run.prepared` records `workspace {dirs, write}`.
 - R10: one feature registry (`VOXLOOM_FEATURES`, build-time define); `bun run compile:all` builds `dist/voxloom-all`; `version` and `doctor` list enabled features.
 
 ### Changed
 
+- R13: the group knowledge / memory machinery and Dream are the feature `group-memory`, off by default; `dreamTime`, `dreamTimeOverride` and `memoryModelId` stay in the schema and are ignored while it is off.
+- R12: repositories are workspace behaviour: an Agent clones into its own `projects/` and pushes with the requester's own connection; Runtime write ability follows the workspace's `read_write` directories.
+- R11: every Agent is a general Agent; Runtime `requestedCapabilities` is derived from the workspace scope (`["read","write"]` only with a write-effective `read_write` directory, `["read"]` otherwise and under `localExecution=disabled`).
 - R9: the participant Console has seven entries (首页, 我的任务, Agents, 个人资源, 会话 read-only, 共享给群, plus 我的账号 and 设置 in the avatar menu); executors, repositories, teams, inbound connections, robot push, ops and platform pages live in the operator shell. The session editor is operator-only with a collapsed 高级 fold.
 - R8: `webAccessEnabled` defaults to on and applies without restart.
 - R7: the DingTalk task permission is one per-account switch (default on); the former multi-user gates apply only in the `dedicated_executors` isolation mode.
@@ -34,6 +40,9 @@ Subtraction program (analysis: `docs/superpowers/specs/2026-10-17-voxloom-subtra
 - R1: invitation codes, `isPublicReadIntent`, `personalRunEventStreaming` and the dormant `installation.knowloomKb` field.
 - R5: the `vlb_` binding flow (challenge store, binding frames, IPC, routes and the Console panel).
 - R6-2 / R6-3: the channel-intent classifier, the three group sharing modes' control, `#handleShared` and the legacy shared run.
+- R13: the Console 群知识 / 自省日志 folds, `knowledge candidate|forget|digest|member-setting`, the `group_memory` tool and the candidate / dream-journal routes in builds without `group-memory`.
+- R12: `ConversationInstallation.repositoryBindings` and `codingWorkspaceId` (registry columns kept, no longer read or written), the `coding-workspace` CLI group, `/api/admin/v1/coding-workspaces`, `conversation bind --coding-workspace|--repositories`, the session editors' repository grants and the operator 代码仓库 page.
+- R11: `capabilityPacks` (assistant / coding / exec) and `codingExecutionMode` on Agents (stored values are ignored; `--capabilities` and `--coding-execution-mode` are refused with 「该参数已移除」).
 - R7: `channelTaskAccess`, `channelTaskUsers`, task-mode approvals and the `task_mode_not_approved` gate; CLI `personal channel-access|channel-users|local-execution|task-mode`.
 
 ### Fixed
@@ -44,7 +53,7 @@ Subtraction program (analysis: `docs/superpowers/specs/2026-10-17-voxloom-subtra
 
 ### Deployment note
 
-- A source run or the default binary enables no optional feature; set `VOXLOOM_FEATURES` (or use `dist/voxloom-all`) to keep Feishu, PZone, chat, board, A2A, QCA, teams, announcements, routines and ops.
+- A source run or the default binary enables no optional feature; set `VOXLOOM_FEATURES` (or use `dist/voxloom-all`) to keep Feishu, PZone, chat, board, A2A, QCA, teams, announcements, routines and ops. R11/R13 add two more optional features, both off by default: list `coding-pipeline` (coding task pipeline, Aerie, node / workspace-pool / job / lease; `job`, `lease`, `node` and `workspace-pool` also need `routines`) and `group-memory` (group knowledge, digests and Dream) explicitly, or use `all` / `dist/voxloom-all`. A deployment that used group knowledge or Dream before R13 must add `group-memory`.
 
 ### Before the subtraction program (same unreleased cycle)
 
