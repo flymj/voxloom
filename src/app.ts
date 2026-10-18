@@ -18,6 +18,8 @@ import { ensureWorkbenchConnection } from "./channels/workbench/ensure.ts";
 import { ChannelRouter } from "./channels/router.ts";
 import { ChannelSupervisor } from "./channels/supervisor.ts";
 import type { VoxLoomPaths } from "./config/paths.ts";
+import { effectiveRepoCache } from "./config/git-hosts.ts";
+import { pruneRepoCaches } from "./workspaces/repo-cache.ts";
 import { readSettings } from "./config/settings.ts";
 import { platformWebAccessEnabled } from "./web/platform-web-access.ts";
 import { Dispatcher } from "./dispatch/dispatcher.ts";
@@ -237,6 +239,15 @@ export function maintainWorkspaces(
   }
   try {
     registry.purgeRunLineage(now);
+  } catch {
+    // Retried by the next hourly pass.
+  }
+}
+
+/** R12: the repository checkout cache of every Agent home, on the same hourly tick as workspace maintenance (not Dream). */
+export function maintainRepoCache(paths: VoxLoomPaths, now: number): void {
+  try {
+    pruneRepoCaches({ paths, policy: effectiveRepoCache(paths), now });
   } catch {
     // Retried by the next hourly pass.
   }
@@ -817,6 +828,7 @@ export class AppHost {
         paths,
         sessionStore: registry,
         localExecutionDisabled,
+        gitCredentialPolicy: true,
         knowledgeScopes,
         // M6: group_memory reads and writes the same workspace connections as the dispatcher.
         // `knowloomConnection` is deliberately not passed: the coordinator above is
@@ -1131,8 +1143,10 @@ export class AppHost {
       });
       channelSupervisor = supervisor;
       maintainWorkspaces(registry, workspaces, Date.now());
+      maintainRepoCache(paths, Date.now());
       maintenanceTimer = setInterval(() => {
         maintainWorkspaces(registry, workspaces, Date.now());
+        maintainRepoCache(paths, Date.now());
       }, WORKSPACE_MAINTENANCE_MS);
       maintenanceTimer.unref?.();
       await supervisor.reconcile();

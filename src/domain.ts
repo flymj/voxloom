@@ -519,17 +519,6 @@ export interface DiscoveredConversation {
   lastSeenAt: number;
 }
 
-export const MAX_INSTALLATION_REPOSITORY_BINDINGS = 16;
-
-export interface InstallationRepositoryBinding {
-  bindingId: string;
-  codingWorkspaceId: string;
-  ordinal: number;
-  revision: number;
-  accessMode: "read_only" | "controlled_write";
-  isDefault: boolean;
-}
-
 export type SharedMcpAccess = "read" | "write" | "high";
 export interface InstallationSharedMcpTool { name: string; access: SharedMcpAccess }
 
@@ -588,8 +577,6 @@ export interface ConversationInstallation {
   state: "active" | "paused" | "unbound_retained";
   agentRevisionPolicy: "follow_latest" | "pinned";
   pinnedAgentRevision: number | null;
-  codingWorkspaceId: string | null;
-  repositoryBindings: InstallationRepositoryBinding[];
   replyMode: "mention_only" | "adaptive";
   taskMode: "conversation" | "private_task";
   /** `inherit` follows the operator setting; `on`/`off` override it for this conversation. */

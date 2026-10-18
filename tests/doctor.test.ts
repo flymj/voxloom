@@ -503,7 +503,7 @@ fi
       "rollback-group",
       agent.agentId,
       null,
-      { codingWorkspaceId: codingWorkspace.codingWorkspaceId },
+      {},
     );
     const accepted = registry.acceptEvent({
       provider: "dingtalk",
@@ -756,7 +756,7 @@ test("coding task diagnostics report schema and stranded ids without task conten
       "diagnostic-group",
       agent.agentId,
       null,
-      { codingWorkspaceId: codingWorkspace.codingWorkspaceId },
+      {},
     );
     const accepted = (eventId: string, text: string) => {
       const result = value.registry.acceptEvent({

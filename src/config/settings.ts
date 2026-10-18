@@ -291,6 +291,19 @@ const skillSourceHostSchema = z.string().max(253).regex(/^[a-z0-9](?:[a-z0-9-]{0
 const skillSourceHostsSchema = z.array(skillSourceHostSchema).max(MAX_SKILL_SOURCE_HOSTS)
   .refine((items) => new Set(items).size === items.length, "skill source hosts must be unique");
 
+/** Hosts the Agent's shell may clone from / push to (R12); same shape and validation as the Skill source hosts. */
+export const DEFAULT_GIT_HOSTS: readonly string[] = ["github.com", "gitlab.com", "code.alibaba-inc.com"];
+export const MAX_GIT_HOSTS = 32;
+const gitHostsSchema = z.array(skillSourceHostSchema).max(MAX_GIT_HOSTS)
+  .refine((items) => new Set(items).size === items.length, "git hosts must be unique");
+/** Repository checkouts under each Agent home's `projects/` are pruned by age and total size (R12). */
+export const DEFAULT_REPO_CACHE = { maxBytes: 20 * 1024 ** 3, maxAgeDays: 30 } as const;
+const repoCacheSchema = z.object({
+  maxBytes: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER),
+  maxAgeDays: z.number().int().min(0).max(36_500),
+}).strict();
+export type RepoCacheSetting = z.output<typeof repoCacheSchema>;
+
 const skillRootSchema = z
   .object({
     id: z.string().regex(/^[a-z0-9][a-z0-9-]{0,31}$/u),
@@ -383,6 +396,10 @@ const settingsSchema = z
       .refine((items) => new Set(items.map((item) => item.path)).size === items.length, "skill root paths must be unique"),
     /** Platform whitelist of hosts Skill links may use (git, archive, raw SKILL.md, redirects). Workers receive the platform value. */
     skillSourceHosts: skillSourceHostsSchema.default([...DEFAULT_SKILL_SOURCE_HOSTS]),
+    /** Platform whitelist of git hosts a run's shell may clone from or push to; local paths and `file://` are always allowed. Workers receive the platform value. */
+    gitHosts: gitHostsSchema.default([...DEFAULT_GIT_HOSTS]),
+    /** Repository checkout cache limits under each Agent home's `projects/` (LRU by last access). */
+    repoCache: repoCacheSchema.default({ ...DEFAULT_REPO_CACHE }),
     /**
      * Operator isolation (R7, D5). `shared_host`: every admitted sender runs on this host. `dedicated_executors`: the multi-user
      * deployment shape; DingTalk private tasks are admitted only while every technical gate holds (see channel-admission.ts).
@@ -515,6 +532,9 @@ export function writeSettings(
     isolation?: { mode?: "shared_host" | "dedicated_executors" | undefined; localExecution?: "allowed" | "disabled" | undefined } | undefined;
     skillRoots?: SkillRootSetting[] | undefined;
     skillSourceHosts?: string[] | undefined;
+    gitHosts?: string[] | undefined;
+    /** Partial: only the named field changes. */
+    repoCache?: { maxBytes?: number | undefined; maxAgeDays?: number | undefined } | undefined;
     /** Partial: only the named limit changes. */
     agentCallLimits?: { maxChildrenPerTask?: number | undefined; maxDepth?: number | undefined } | undefined;
     /** Partial: only the named field changes; `maxAccountsPerCorp: null` removes the cap. */
@@ -591,6 +611,15 @@ export function writeSettings(
   }
   if (patch.skillSourceHosts !== undefined) {
     next.skillSourceHosts = skillSourceHostsSchema.parse(patch.skillSourceHosts.map((host) => host.trim().toLowerCase()));
+  }
+  if (patch.gitHosts !== undefined) {
+    next.gitHosts = gitHostsSchema.parse(patch.gitHosts.map((host) => host.trim().toLowerCase()));
+  }
+  if (patch.repoCache !== undefined) {
+    next.repoCache = repoCacheSchema.parse({
+      ...current.repoCache,
+      ...Object.fromEntries(Object.entries(patch.repoCache).filter(([, value]) => value !== undefined)),
+    });
   }
   next.knowledgeSources = knowledgeSourcesOf(next.mcpServers);
   const validated = settingsSchema.parse(next);

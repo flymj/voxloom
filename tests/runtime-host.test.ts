@@ -1478,3 +1478,26 @@ test("tool-turn output progress does not abort the run or publish a final answer
     },
   ]);
 });
+
+test("R12: gitCredentialPolicy points the process at the managed gitconfig only while the Runtime host is open", async () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "voxloom-git-policy-host-")));
+  const paths = resolvePaths(root);
+  const keys = ["GIT_CONFIG_GLOBAL", "GIT_ASKPASS", "GIT_TERMINAL_PROMPT", "GIT_SSH_COMMAND"] as const;
+  const before = keys.map((key) => process.env[key]);
+  const registry = Registry.open(paths.registryDb);
+  try {
+    const plain = await RuntimeHost.start({ paths, sessionStore: registry, modelGateway: new llmGateway.ScriptedCorpusGateway([[{ kind: "model.stop", payload: { reason: "stop" } }]]) });
+    expect(keys.map((key) => process.env[key])).toEqual(before);
+    await plain.close();
+    const host = await RuntimeHost.start({ paths, sessionStore: registry, gitCredentialPolicy: true, modelGateway: new llmGateway.ScriptedCorpusGateway([[{ kind: "model.stop", payload: { reason: "stop" } }]]) });
+    expect(process.env.GIT_CONFIG_GLOBAL).toBe(join(paths.root, "git", "gitconfig"));
+    expect(process.env.GIT_ASKPASS).toBe("/bin/false");
+    expect(process.env.GIT_TERMINAL_PROMPT).toBe("0");
+    expect(process.env.GIT_SSH_COMMAND).toContain("IdentityAgent=none");
+    await host.close();
+    expect(keys.map((key) => process.env[key])).toEqual(before);
+  } finally {
+    registry.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});

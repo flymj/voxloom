@@ -70,7 +70,7 @@ export const operatorRoutes = {
     label: "供给", defaultView: "offer",
     views: [
       { view: "offer", key: "provisions", label: "平台供给" }, { view: "knowledge", key: "platformKnowledge", label: "知识库" }, { view: "mcp", key: "platformMcp", label: "MCP 服务" },
-      { view: "skill-library", key: "skillLibrary", label: "Skill 库" }, { view: "repositories", key: "workspaces", label: "代码仓库" }, { view: "machines", key: "targets", label: "执行机器" },
+      { view: "skill-library", key: "skillLibrary", label: "Skill 库" }, { view: "machines", key: "targets", label: "执行机器" },
     ],
   },
   rooms: {
@@ -174,7 +174,8 @@ function parseOperatorRoute(hash: string): Route {
     "#runs": ["health", "runs"], "#telemetry": ["health", "diagnostics"], "#routines": ["health", "schedules"], "#announcements": ["health", "announcements"],
     "#ops": ["health", "boards"], "#tasks/boards": ["health", "boards"], "#tasks/routines": ["health", "schedules"],
     "#targets": ["supply", "machines"], "#personal/machines": ["supply", "machines"], "#resources/machines": ["supply", "machines"],
-    "#workspaces": ["supply", "repositories"], "#personal/repositories": ["supply", "repositories"], "#resources/repositories": ["supply", "repositories"],
+    // R12: the 代码仓库 page is gone (repositories are an Agent working-directory behaviour); its old spellings land on 供给.
+    "#workspaces": ["supply", "offer"], "#personal/repositories": ["supply", "offer"], "#resources/repositories": ["supply", "offer"], "#supply/repositories": ["supply", "offer"],
     "#connections": ["rooms", "connections"], "#channels/connections": ["rooms", "connections"], "#resources/connections": ["rooms", "connections"],
     "#robots": ["rooms", "robots"], "#channels/robots": ["rooms", "robots"], "#personal/delivery-robots": ["rooms", "robots"], "#resources/delivery-robots": ["rooms", "robots"],
     "#channels": ["rooms", "manage"], "#channels/sessions": ["rooms", "manage"], "#channels/knowledge": ["rooms", "manage"], "#knowledge": ["rooms", "manage"], "#resources/conversation-knowledge": ["rooms", "manage"],

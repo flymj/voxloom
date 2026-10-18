@@ -42,7 +42,7 @@ test("a registered sender's message enters the identity-controlled coordinator w
   expect(h.f.workspaceManager.open(h.installation).inboundMessageCount()).toBe(0);
 });
 
-test.each((["conversation", "private_task"] as const).flatMap(mode => [false, true].flatMap(coding => (["direct", "group"] as const).map(kind => [mode, coding, kind] as const))))("ordinary DingTalk Q&A needs no binding and keeps only shared read authority (mode=%s, repository=%s, kind=%s)", async (mode, coding, kind) => {
+test.each((["conversation", "private_task"] as const).flatMap(mode => [false, true].flatMap(coding => (["direct", "group"] as const).map(kind => [mode, coding, kind] as const))))("ordinary DingTalk Q&A needs no binding and keeps only shared read authority and ignores any stale repository record (mode=%s, record=%s, kind=%s)", async (mode, coding, kind) => {
   const h = fixture(mode, coding, kind, false);
   h.f.registry.acceptEvent(h.event);
   await h.dispatcher.tick();
@@ -53,11 +53,10 @@ test.each((["conversation", "private_task"] as const).flatMap(mode => [false, tr
   expect(run.hostGrant).toBeUndefined();
   expect(run.sessionScopeId).toContain("public-read");
   expect(h.f.runtime.intakeCalls).toEqual([]);
-  if (coding) {
-    const repo = h.f.registry.getCodingWorkspace(h.installation.codingWorkspaceId!)!;
-    expect(run.repositoryRoot).toBe(repo.rootPath);
-    expect(run.repositories).toEqual([{ repositoryId: repo.codingWorkspaceId, rootPath: repo.rootPath, accessMode: "read_only" }]);
-  }
+  // R12: a shared read never mounts a repository; repositories are checkouts inside an Agent's own working directory.
+  expect(run.repositoryRoot).toBeUndefined();
+  expect(run.repositories).toBeUndefined();
+  if (coding) expect(h.f.codingWorkspaceOf(h.installation)).toBeDefined();
 });
 
 test("public conversation never resumes a previous write-capable foreground admission", async () => {
@@ -129,7 +128,7 @@ test("a registered sender runs as themselves even in conversation mode; the shar
   expect(h.f.runtime.calls).toEqual([]);
 });
 
-test("shared repository reads remain available when personal local execution is disabled", async () => {
+test("a shared read stays read-only with no repository mount when personal local execution is disabled", async () => {
   const h = fixture("private_task", true);
   const dispatcher = new Dispatcher({ ...h.f.dependencies, localExecutionDisabled: true,
     privateTaskIntake: { hostAccountId: PLATFORM_OWNER_ACCOUNT_ID, port: { inspectSender: () => ({ bound: false, personalExecution: false, selfRoute: "sender_open" as const }), async submit(input) { h.inputs.push(input); return { created: true }; } } },
@@ -138,7 +137,7 @@ test("shared repository reads remain available when personal local execution is 
   await dispatcher.tick();
   expect(h.inputs).toEqual([]);
   expect(h.f.runtime.calls[0]?.requestedCapabilities).toEqual(["read"]);
-  expect(h.f.runtime.calls[0]?.repositories?.[0]?.accessMode).toBe("read_only");
+  expect(h.f.runtime.calls[0]?.repositories).toBeUndefined();
 });
 
 test("a sender the host cannot vouch for (no inspector) is an open sender: shared read-only run, never a task", async () => {

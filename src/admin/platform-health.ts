@@ -10,10 +10,11 @@ import type { VoxLoomPaths } from "../config/paths.ts";
 import type { AccountStore } from "../accounts/store.ts";
 import { Registry } from "../storage/registry.ts";
 import { roomsOfTenant } from "./platform-rooms.ts";
+import { repositoryBindingsNotices } from "./repository-bindings-notice.ts";
 
 export const HEALTH_STALE_AFTER_MS = 15_000;
 export const HEALTH_EXCEPTION_CAP = 200;
-export const EXCEPTION_KINDS = ["connection_attention", "delivery_failed", "routine_stopped", "task_waiting_expired"] as const;
+export const EXCEPTION_KINDS = ["connection_attention", "delivery_failed", "routine_stopped", "task_waiting_expired", "repository_bindings_dropped"] as const;
 export type ExceptionKind = (typeof EXCEPTION_KINDS)[number];
 export interface HealthException { kind: ExceptionKind; accountId: string; accountDisplayName: string; objectId: string; label: string; since?: number; link: string }
 export interface HealthUnknown { accountId: string; reason: string }
@@ -28,7 +29,7 @@ export interface PersonalHealthPort {
   activeAuthProviders(userId: string, now: number): ReadonlySet<string>;
 }
 const LINKS: Record<ExceptionKind, string> = {
-  connection_attention: "#health/diagnostics", delivery_failed: "#health/runs", routine_stopped: "#health/schedules", task_waiting_expired: "#health/runs",
+  connection_attention: "#health/diagnostics", delivery_failed: "#health/runs", routine_stopped: "#health/schedules", task_waiting_expired: "#health/runs", repository_bindings_dropped: "#agents",
 };
 
 export function openTenantRegistry(paths: VoxLoomPaths, accountId: string): { registry: Registry | null; reason: string | null } {
@@ -43,7 +44,7 @@ export function openTenantRegistry(paths: VoxLoomPaths, accountId: string): { re
   return registry === null ? { registry: null, reason: "registry_unreadable" } : { registry, reason: null };
 }
 
-export function collectPlatformHealth(input: { accounts: Pick<AccountStore, "listUsers">; paths: VoxLoomPaths; personal?: PersonalHealthPort; now?: number }): PlatformHealth {
+export function collectPlatformHealth(input: { accounts: Pick<AccountStore, "listUsers">; paths: VoxLoomPaths; personal?: PersonalHealthPort; now?: number; host?: Registry }): PlatformHealth {
   const now = input.now ?? Date.now();
   const users = input.accounts.listUsers().filter(user => user.enabled)
     .sort((a, b) => (a.displayName || a.username).localeCompare(b.displayName || b.username) || a.userId.localeCompare(b.userId));
@@ -54,6 +55,14 @@ export function collectPlatformHealth(input: { accounts: Pick<AccountStore, "lis
   let waiting: ReturnType<PersonalHealthPort["waitingForAccount"]> | null = null;
   if (input.personal !== undefined) {
     try { waiting = input.personal.waitingForAccount(); } catch { unknown.push({ accountId: "*", reason: "personal_tasks_unreadable" }); }
+  }
+  // R12: the platform's own registry is not a tenant; its former repository bindings are listed under the platform itself.
+  if (input.host !== undefined) {
+    try {
+      for (const notice of repositoryBindingsNotices(input.host)) {
+        all.push({ kind: "repository_bindings_dropped", accountId: "platform", accountDisplayName: "平台", objectId: notice.installationId, label: notice.text, link: LINKS.repository_bindings_dropped });
+      }
+    } catch { unknown.push({ accountId: "platform", reason: "registry_read_failed" }); }
   }
   for (const user of users) {
     const name = user.displayName || user.username;
@@ -87,6 +96,8 @@ export function collectPlatformHealth(input: { accounts: Pick<AccountStore, "lis
           const last = registry.listAutomationJobs({ routineId: routine.routineId, limit: 1, summary: true })[0];
           if (last?.status === "failed") add("routine_stopped", routine.routineId, `${routine.displayName}：最近一次运行失败`, last.completedAt ?? last.updatedAt);
         }
+        // R12: one line per conversation whose former repository bindings are no longer read.
+        for (const notice of repositoryBindingsNotices(registry)) add("repository_bindings_dropped", notice.installationId, notice.text);
         // The same definition the 群接入 page uses, so the badge and the page cannot disagree.
         pending += roomsOfTenant({ registry, tenantRoot: join(input.paths.root, "users", user.userId), accountId: user.userId, accountDisplayName: name }).pending.length;
       } catch {

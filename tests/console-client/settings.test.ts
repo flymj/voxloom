@@ -768,3 +768,35 @@ describe("R7 隔离 settings row", () => {
     expect(participant.page.node.textContent).not.toContain("隔离模式"); participant.dispose();
   });
 });
+
+describe("R12 代码仓库主机 settings row", () => {
+  test("the operator edits gitHosts and the repository cache limits; participants do not see the row", async () => {
+    let state = { gitHosts: ["github.com", "gitlab.com", "code.alibaba-inc.com"], repoCache: { maxBytes: 20 * 1024 ** 3, maxAgeDays: 30 } };
+    const h = await harness((p, o) => {
+      if (p !== "/settings") return;
+      if (o?.method === "PATCH") { state = { ...state, ...o.body }; return {}; }
+      return { schemaVersion: 1, webAccessEnabled: true, knowloomMcpUrl: "", maxConcurrentInbox: 4, codingBriefTimeoutMs: 60000, codingBriefSettlementMarginMs: 5000, ...state };
+    }, true);
+    await h.page.refresh(); await click(h, "运行设置");
+    expect(h.page.node.textContent).toContain("代码仓库主机");
+    expect(h.page.node.textContent).toContain("允许的仓库主机（gitHosts）");
+    expect(h.byId("setting-git-hosts").value).toBe("github.com, gitlab.com, code.alibaba-inc.com");
+    expect(h.byId("setting-repo-cache-max-gib").value).toBe("20");
+    expect(h.byId("setting-repo-cache-max-age-days").value).toBe("30");
+    h.input("setting-git-hosts", "https://evil.example"); await click(h, "保存主机"); expect(writes(h)).toHaveLength(0);
+    expect(h.page.node.textContent).toContain("主机须为不重复的小写域名");
+    h.input("setting-git-hosts", "git.corp.example, GitHub.com"); await click(h, "保存主机");
+    expect(writes(h).at(-1).options.body).toEqual({ gitHosts: ["git.corp.example", "github.com"] });
+    expect(h.byId("setting-git-hosts").value).toBe("git.corp.example, github.com");
+    h.input("setting-repo-cache-max-gib", "-1"); await click(h, "保存缓存设置"); expect(writes(h)).toHaveLength(1);
+    h.input("setting-repo-cache-max-gib", "0.5"); h.input("setting-repo-cache-max-age-days", "7"); await click(h, "保存缓存设置");
+    expect(writes(h).at(-1).options.body).toEqual({ repoCache: { maxBytes: 536_870_912, maxAgeDays: 7 } });
+    expect(h.byId("setting-repo-cache-max-gib").value).toBe("0.5");
+    h.input("setting-git-hosts", ""); await click(h, "保存主机");
+    expect(writes(h)).toHaveLength(2); await confirm(h);
+    expect(writes(h).at(-1).options.body).toEqual({ gitHosts: [] });
+    h.dispose();
+    const participant = await harness(); await participant.page.refresh(); expect(() => participant.button("运行设置")).toThrow();
+    expect(participant.page.node.textContent).not.toContain("gitHosts"); participant.dispose();
+  });
+});

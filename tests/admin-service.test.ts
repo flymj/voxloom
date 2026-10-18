@@ -274,7 +274,6 @@ test("binds one reusable Agent to isolated installations through one service", (
       agentId: agent.agentId,
       agentRevisionPolicy: "follow_latest",
       pinnedAgentRevision: null,
-      codingWorkspaceId: null,
       expectedRevision: null,
     });
     const second = value.service.bindInstallation({
@@ -283,7 +282,6 @@ test("binds one reusable Agent to isolated installations through one service", (
       agentId: agent.agentId,
       agentRevisionPolicy: "follow_latest",
       pinnedAgentRevision: null,
-      codingWorkspaceId: null,
       expectedRevision: null,
     });
 
@@ -320,7 +318,7 @@ test("keeps task list safe and exposes attribution only for exact detail", () =>
       displayName: "group-a",
       seenAt: 1,
     });
-    const codingWorkspace = value.service.createCodingWorkspace({
+    const codingWorkspace = value.registry.createCodingWorkspace({
       displayName: "Repository",
       rootPath: value.codeRoot,
     });
@@ -330,7 +328,6 @@ test("keeps task list safe and exposes attribution only for exact detail", () =>
       agentId: agent.agentId,
       agentRevisionPolicy: "follow_latest",
       pinnedAgentRevision: null,
-      codingWorkspaceId: codingWorkspace.codingWorkspaceId,
       expectedRevision: null,
     });
     const accepted = value.registry.acceptEvent({
@@ -437,7 +434,6 @@ test("mutates installation knowledge through revision-checked shared operations"
       agentId: agent.agentId,
       agentRevisionPolicy: "follow_latest",
       pinnedAgentRevision: null,
-      codingWorkspaceId: null,
       expectedRevision: null,
     });
 
@@ -520,7 +516,6 @@ test("administers dream schedules and exposes the per-installation dream journal
       agentId: agent.agentId,
       agentRevisionPolicy: "follow_latest",
       pinnedAgentRevision: null,
-      codingWorkspaceId: null,
       dreamTimeOverride: "none",
       expectedRevision: null,
     });

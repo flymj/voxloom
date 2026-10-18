@@ -10,6 +10,7 @@ const health = (extra: Record<string, unknown> = {}) => ({
     exception("delivery_failed", "u1", "甲账号", "t1", "任务 abcd1234 的通知投递失败", "#health/runs"),
     exception("routine_stopped", "u2", "乙账号", "r1", "日报：最近一次运行失败", "#health/schedules"),
     exception("task_waiting_expired", "u2", "乙账号", "p1", "任务 99887766 在等待工作帐号", "#health/runs"),
+    exception("repository_bindings_dropped", "u1", "甲账号", "i-9", "群「i-9」原先绑定的仓库：https://github.com/acme/app.git。如需让 Agent 默认使用它们，把这句话写进 Agent 指令：『本群常用仓库：https://github.com/acme/app.git』。", "#agents"),
   ],
   ...extra,
 });
@@ -28,7 +29,7 @@ const text = (h: any) => h.page.node.textContent;
 describe("exceptions", () => {
   test("lists exceptions grouped by kind with the account name", async () => {
     const h = await open("exceptions");
-    for (const part of ["连接需要处理", "投递失败", "已停止的定时任务", "等待授权的个人任务", "甲账号", "乙账号", "研发机器人：stopped", "日报：最近一次运行失败"]) expect(text(h)).toContain(part);
+    for (const part of ["连接需要处理", "投递失败", "已停止的定时任务", "等待授权的个人任务", "原仓库绑定已移除", "群「i-9」原先绑定的仓库：https://github.com/acme/app.git", "本群常用仓库：https://github.com/acme/app.git", "甲账号", "乙账号", "研发机器人：stopped", "日报：最近一次运行失败"]) expect(text(h)).toContain(part);
     expect(text(h).indexOf("研发机器人：stopped")).toBeLessThan(text(h).indexOf("日报：最近一次运行失败"));
     expect(text(h)).not.toContain("当前没有需要处理的事项");
     h.dispose();

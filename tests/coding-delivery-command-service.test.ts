@@ -72,7 +72,7 @@ function fixture() {
     "conversation-1",
     agent.agentId,
     null,
-    { codingWorkspaceId: codingWorkspace.codingWorkspaceId },
+    {},
   );
   const accepted = registry.acceptEvent({
     provider: "dingtalk",

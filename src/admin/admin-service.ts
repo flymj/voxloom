@@ -13,7 +13,6 @@ import {
   type AgentTeam,
   type AgentTeamCreateInput,
   type ChannelConnection,
-  type CodingWorkspaceDefinition,
   type ConversationInstallation,
   type GroupShareMode,
   type InstallationSharedMcpServer,
@@ -82,7 +81,6 @@ import { effectiveSkillSourceHosts } from "../config/skill-source-hosts.ts";
 import { createAgentSkillSourceResolver } from "../skills/agent-skill-source.ts";
 import { AgentSkillCatalogAdmin, type AgentSkillApplyInput, type AgentSkillApplyResult } from "../skills/skill-catalog-admin.ts";
 import type { SkillCatalogBrowseResult, SkillCatalogRoot, SkillCatalogScanResult } from "../skills/skill-catalog.ts";
-import type { RepositoryBindingsInput } from "./repository-bindings.ts";
 import { CodingTaskService } from "../coding/task-service.ts";
 import { createWaitingPromptAnchor } from "../coding/task-lineage.ts";
 import type { CodingTaskStatus } from "../coding/task-model.ts";
@@ -1683,19 +1681,12 @@ export class AdminService {
     agentId: string;
     agentRevisionPolicy: ConversationInstallation["agentRevisionPolicy"];
     pinnedAgentRevision: number | null;
-    codingWorkspaceId?: string | null | undefined;
-    repositoryBindings?: RepositoryBindingsInput | undefined;
     dreamTimeOverride?: string | null;
     expectedRevision: number | null;
   }): ConversationInstallation {
     this.channel(input.connectionId);
-    this.#authorizeRepositoryInput(input);
     const existing = this.#registry.listInstallations().find(item =>
       item.connectionId === input.connectionId && item.conversationId === input.conversationId);
-    if (existing && input.repositoryBindings === undefined &&
-      (input.codingWorkspaceId === undefined || input.codingWorkspaceId === existing.codingWorkspaceId)) {
-      for (const binding of existing.repositoryBindings) this.#authorizeCodingWorkspace(binding.codingWorkspaceId);
-    }
     return revisionChecked(
       () => this.#registry.bindGroup(
         input.connectionId,
@@ -1705,8 +1696,6 @@ export class AdminService {
         {
           agentRevisionPolicy: input.agentRevisionPolicy,
           pinnedAgentRevision: input.pinnedAgentRevision,
-          ...(input.codingWorkspaceId === undefined ? {} : { codingWorkspaceId: input.codingWorkspaceId }),
-          ...(input.repositoryBindings === undefined ? {} : { repositoryBindings: input.repositoryBindings }),
           dreamTimeOverride: input.dreamTimeOverride ?? null,
         },
       ),
@@ -1724,9 +1713,6 @@ export class AdminService {
     expectedRevision: number,
   ): ConversationInstallation {
     const installation = this.installation(installationId);
-    if (action === "resume") {
-      for (const binding of installation.repositoryBindings) this.#authorizeCodingWorkspace(binding.codingWorkspaceId);
-    }
     return revisionChecked(
       () => {
         if (action === "pause") {
@@ -2241,16 +2227,9 @@ export class AdminService {
     expectedRevision: number;
     agentRevisionPolicy?: ConversationInstallation["agentRevisionPolicy"];
     pinnedAgentRevision?: number | null;
-    codingWorkspaceId?: string | null | undefined;
-    repositoryBindings?: RepositoryBindingsInput | undefined;
     dreamTimeOverride?: string | null | undefined;
   }): ConversationInstallation {
     const installation = this.installation(input.installationId);
-    this.#authorizeRepositoryInput(input);
-    if (input.repositoryBindings === undefined &&
-      (input.codingWorkspaceId === undefined || input.codingWorkspaceId === installation.codingWorkspaceId)) {
-      for (const binding of installation.repositoryBindings) this.#authorizeCodingWorkspace(binding.codingWorkspaceId);
-    }
     return revisionChecked(
       () => this.#registry.rebindInstallation(
         input.installationId,
@@ -2263,12 +2242,6 @@ export class AdminService {
           ...(input.pinnedAgentRevision === undefined
             ? {}
             : { pinnedAgentRevision: input.pinnedAgentRevision }),
-          ...(input.codingWorkspaceId === undefined
-            ? {}
-            : { codingWorkspaceId: input.codingWorkspaceId }),
-          ...(input.repositoryBindings === undefined
-            ? {}
-            : { repositoryBindings: input.repositoryBindings }),
           ...(input.dreamTimeOverride === undefined
             ? {}
             : { dreamTimeOverride: input.dreamTimeOverride }),
@@ -2280,38 +2253,6 @@ export class AdminService {
 
   accountWorkspaceRoot(): { rootPath: string } {
     return { rootPath: join(this.#requirePaths().root, "projects") };
-  }
-
-  listCodingWorkspaces(): CodingWorkspaceDefinition[] {
-    return this.#registry.listCodingWorkspaces();
-  }
-
-  codingWorkspace(codingWorkspaceId: string): CodingWorkspaceDefinition {
-    return this.#registry.getCodingWorkspace(codingWorkspaceId) ??
-      notFound("Coding workspace");
-  }
-
-  createCodingWorkspace(input: {
-    displayName: string;
-    rootPath: string;
-  }): CodingWorkspaceDefinition {
-    return this.#registry.createCodingWorkspace({ ...input, rootPath: this.#resourcePath(input.rootPath) });
-  }
-
-  setCodingWorkspaceEnabled(
-    codingWorkspaceId: string,
-    enabled: boolean,
-    expectedRevision: number,
-  ): CodingWorkspaceDefinition {
-    if (enabled) this.#authorizeCodingWorkspace(codingWorkspaceId);
-    return revisionChecked(
-      () => this.#registry.setCodingWorkspaceEnabled(
-        codingWorkspaceId,
-        enabled,
-        expectedRevision,
-      ),
-      () => this.codingWorkspace(codingWorkspaceId).revision,
-    );
   }
 
   listExecutionNodes() {
@@ -3064,6 +3005,8 @@ export class AdminService {
     workspaceWriteWithoutSandbox?: boolean | undefined;
     skillRoots?: SkillRootSetting[] | undefined;
     skillSourceHosts?: string[] | undefined;
+    gitHosts?: string[] | undefined;
+    repoCache?: { maxBytes?: number | undefined; maxAgeDays?: number | undefined } | undefined;
     agentCallLimits?: { maxChildrenPerTask?: number | undefined; maxDepth?: number | undefined } | undefined;
     isolation?: { mode?: "shared_host" | "dedicated_executors" | undefined; localExecution?: "allowed" | "disabled" | undefined } | undefined;
     dingtalkAutoProvision?: { enabled?: boolean | undefined; maxAccountsPerCorp?: number | null | undefined } | undefined;
@@ -3256,20 +3199,6 @@ export class AdminService {
   #resourcePath(candidate: string): string {
     if (process.env.VOXLOOM_ACCOUNT_WORKER !== "1") return candidate;
     return assertAccountResourcePath(this.#requirePaths(), candidate);
-  }
-
-  #authorizeCodingWorkspace(codingWorkspaceId: string | null): void {
-    if (codingWorkspaceId !== null && process.env.VOXLOOM_ACCOUNT_WORKER === "1") {
-      this.#resourcePath(this.codingWorkspace(codingWorkspaceId).rootPath);
-    }
-  }
-
-  #authorizeRepositoryInput(input: { codingWorkspaceId?: string | null | undefined; repositoryBindings?: RepositoryBindingsInput | undefined }): void {
-    if (input.codingWorkspaceId !== undefined && input.repositoryBindings !== undefined) {
-      throw new Error("codingWorkspaceId conflicts with repositoryBindings");
-    }
-    if (input.codingWorkspaceId !== undefined) this.#authorizeCodingWorkspace(input.codingWorkspaceId);
-    for (const binding of input.repositoryBindings ?? []) this.#authorizeCodingWorkspace(binding.codingWorkspaceId);
   }
 
   #requirePaths(): VoxLoomPaths {

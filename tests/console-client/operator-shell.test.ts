@@ -92,7 +92,7 @@ describe("operator shell", () => {
   });
   // R9: the pages that left the participant navigation live here.
   test.each([
-    ["#supply/repositories", "workspaces", "供给"], ["#supply/machines", "targets", "供给"], ["#rooms/connections", "connections", "群接入"], ["#rooms/robots", "robots", "群接入"],
+    ["#supply/machines", "targets", "供给"], ["#rooms/connections", "connections", "群接入"], ["#rooms/robots", "robots", "群接入"],
     ["#health/boards", "healthBoards", "运行与健康"], ["#config", "settings", "平台设置"], ["#teams", "teams", "用户与授权"],
   ])("%s mounts %s under %s with a tab row", async (hash, feature, group) => {
     const h = await operator(hash);
@@ -103,7 +103,7 @@ describe("operator shell", () => {
     expect(h.root.textContent).not.toContain("未找到页面");
   });
   test.each([
-    ["#targets", "#supply/machines"], ["#personal/machines", "#supply/machines"], ["#workspaces", "#supply/repositories"], ["#resources/repositories", "#supply/repositories"],
+    ["#targets", "#supply/machines"], ["#personal/machines", "#supply/machines"], ["#workspaces", "#supply"], ["#resources/repositories", "#supply"], ["#supply/repositories", "#supply"],
     ["#connections", "#rooms/connections"], ["#channels/connections", "#rooms/connections"], ["#robots", "#rooms/robots"], ["#channels/robots", "#rooms/robots"],
     ["#ops", "#health/boards"], ["#tasks/boards", "#health/boards"], ["#tasks/history", "#health/runs"], ["#tasks/diagnostics", "#health/diagnostics"], ["#tasks/routines", "#health/schedules"],
     ["#tasks/announcements", "#health/announcements"], ["#tasks/overview", "#health"], ["#overview", "#health"],

@@ -80,7 +80,7 @@ function fixture() {
     "conversation-1",
     agent.agentId,
     null,
-    { codingWorkspaceId: codingWorkspace.codingWorkspaceId },
+    {},
   );
 
   function reopen() {

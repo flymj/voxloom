@@ -992,7 +992,6 @@ async function deepCodingChecks(input: {
   });
   const install = (
     conversationId: string,
-    codingWorkspaceId: string,
     seenAt: number,
     agentId = codingAgent.agentId,
   ) => {
@@ -1009,22 +1008,19 @@ async function deepCodingChecks(input: {
       conversationId,
       agentId,
       null,
-      { codingWorkspaceId },
+      {},
     );
   };
   const installationA = install(
     "doctor-coding-group-a",
-    codingWorkspaceA.codingWorkspaceId,
     10_000,
   );
   const installationB = install(
     "doctor-coding-group-b",
-    codingWorkspaceB.codingWorkspaceId,
     10_001,
   );
   const installationC = install(
     "doctor-coding-group-c",
-    codingWorkspaceC.codingWorkspaceId,
     10_002,
     foregroundCodingAgent.agentId,
   );
@@ -1460,7 +1456,6 @@ async function deepCodingChecks(input: {
     {
       agentRevisionPolicy: "follow_latest",
       pinnedAgentRevision: null,
-      codingWorkspaceId: codingWorkspaceA.codingWorkspaceId,
     },
   );
   const taskAfterRebind = workspaces.open(rebound).getCodingTask(taskA.taskId);
@@ -1470,9 +1465,10 @@ async function deepCodingChecks(input: {
       Object.values(defaultAgent.limits).every((value) => value === null),
     runtimeAuthorityIsolation:
       assistantInputs.length === 1 &&
+      // R12: with no Agent working directory in this fixture, the conversation run is read-only and carries no repository.
       JSON.stringify(assistantInputs[0]!.requestedCapabilities) ===
-        JSON.stringify(["read", "write"]) &&
-      assistantInputs[0]!.repositoryRoot === codingWorkspaceA.rootPath &&
+        JSON.stringify(["read"]) &&
+      assistantInputs[0]!.repositoryRoot === undefined &&
       codingInputs.length === 1 &&
       codingInputs[0]!.repositoryRoot === codingWorkspaceA.rootPath &&
       taskB.authoritySnapshot.capabilities[0] === "coding" &&

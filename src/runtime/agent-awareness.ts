@@ -52,6 +52,7 @@ export function commonAgentAwareness(input: AgentAwarenessInput = {}): string {
     ...(mode === "runtime" && input.hostSkillBinding !== undefined ? [input.skillSources === "git"
       ? "本轮技能来源仅支持 HTTPS/SSH Git；调用方本地路径不可达。"
       : "技能来源、准备目录和版本以当前技能管理工具回执为准；不要猜测其他账号或执行器的路径。"] : []),
+    ...(mode === "runtime" ? ["工作目录里的 git 仓库：放在默认工作目录的 projects/<主机>/<组织>/<仓库>；shell 没有 git 凭据，推送与创建 MR/PR 只能通过发起人本人的插件命令行（acode / gh），不使用 --force。具体规则以工作目录说明为准。"] : []),
     "处理钉钉（DWS）、a1/acode、GitHub 或插件使用问题时，先查阅 voxloom-connected-accounts 及对应资料；已安装插件的资料由宿主按本轮安装快照独立提供，使用 pluginId:skillName 限定名称，不占 Agent 自选技能。",
     "可读说明不代表账号已连接、凭证已提供或执行入口可用；实际状态和入口以宿主本轮明确提供的快照及工具回执为准，不从技能名或安装状态推断。",
     "内置产品说明（仅内部按需读取，不出现在用户的安装/启用技能列表）：",

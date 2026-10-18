@@ -1,5 +1,6 @@
 import type {
   AgentDefinition,
+  CodingWorkspaceDefinition,
   ConversationInstallation,
 } from "../domain.ts";
 import { featureEnabled } from "../config/features.ts";
@@ -165,6 +166,15 @@ export type IntakeRoute =
 
 const STALE_REFERENCE_NOTE = "引用的旧结果因为之后发生过遗忘，已不可用。";
 
+/** One repository the pipeline seam offers a conversation. */
+export interface CodingRepositoryChoice {
+  workspace: CodingWorkspaceDefinition;
+  accessMode: "read_only" | "controlled_write";
+  isDefault: boolean;
+}
+
+export type CodingRepositorySource = (installation: ConversationInstallation) => readonly CodingRepositoryChoice[];
+
 export class IntakeRouter {
   private readonly delegateProbe: QcaDelegateProbe | undefined;
 
@@ -185,6 +195,12 @@ export class IntakeRouter {
       agentWorkspaces?: boolean;
       /** R11: a pipeline-level setting, no longer an Agent field; production never sets it (background). */
       executionMode?: "background" | "foreground";
+      /**
+       * R12: repositories are not installation configuration and the product supplies none. This seam exists only for a
+       * `coding-pipeline` deployment (or a test) that brings its own repository source; unset means "no bound repositories",
+       * so a repository task cannot be admitted from intake and the conversation run is the path.
+       */
+      repositories?: CodingRepositorySource;
     } = {},
   ) {
     this.delegateProbe = delegateProbe;
@@ -273,16 +289,11 @@ export class IntakeRouter {
       return { kind: "assistant" };
     }
 
-    let codingWorkspace =
-      installation.codingWorkspaceId === null
-        ? null
-        : this.registry.getCodingWorkspace(installation.codingWorkspaceId);
-    const repositories = installation.repositoryBindings.flatMap(binding => {
-      const workspace = this.registry.getCodingWorkspace(binding.codingWorkspaceId);
-      return workspace === null || !workspace.enabled ? [] : [{ ...binding, workspace }];
-    });
+    const repositories = (this.options.repositories?.(installation) ?? []).flatMap(binding =>
+      binding.workspace.enabled ? [{ ...binding, codingWorkspaceId: binding.workspace.codingWorkspaceId }] : []);
+    let codingWorkspace: CodingWorkspaceDefinition | null = repositories.find(item => item.isDefault)?.workspace ?? null;
     const agentWorkspaceAvailable = this.options.agentWorkspaces === true && agent.kind === "local" &&
-      codingWorkspace === null && installation.repositoryBindings.length === 0;
+      codingWorkspace === null && repositories.length === 0;
     const pathPolicy = new PublicPathPolicy({
       roots: repositories.map(item => ({ path: item.workspace.rootPath, displayName: item.workspace.displayName })),
       systemRoots: machinePathRoots(this.registry),
@@ -424,7 +435,7 @@ export class IntakeRouter {
         (item.accessMode === "read_only" || binding.accessMode === "controlled_write")
       ))) return { kind: "refusal", message: "所选仓库未授权或不允许修改，请检查会话的仓库绑定。", sourceForgetEpoch: decisionEpoch };
       codingWorkspace = repositories.find(item => item.codingWorkspaceId === decision.defaultRepositoryId)?.workspace ?? null;
-    } else if (installation.repositoryBindings.length > 1) {
+    } else if (repositories.length > 1) {
       return { kind: "clarification", message: "这个会话绑定了多个仓库。请说明本次任务涉及哪些仓库：" + repositories.map(item => item.workspace.displayName).join("、") + "。", sourceForgetEpoch: decisionEpoch };
     }
     if (codingWorkspace === null || !codingWorkspace.enabled) {
@@ -467,7 +478,7 @@ export class IntakeRouter {
           accessMode: requiresWrite ? item.accessMode : "read_only" as const,
         })),
         defaultRepositoryId: decision.defaultRepositoryId,
-      } : installation.repositoryBindings[0]?.accessMode === "read_only" ? {
+      } : repositories[0]?.accessMode === "read_only" ? {
         repositories: [{ codingWorkspaceId: codingWorkspace.codingWorkspaceId, accessMode: "read_only" as const }],
         defaultRepositoryId: codingWorkspace.codingWorkspaceId,
       } : {}),

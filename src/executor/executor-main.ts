@@ -862,6 +862,7 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
     }
     try {
       host = await bindRuntimeProxyEnvironment(relay, () => RuntimeHost.start({
+        gitCredentialPolicy: true,
         paths, sessionStore: new ExecutorSessionStore(join(paths.runtimeDataDir, "executor-sessions.json")), personalExecution: portProxy, generalPersonalTools: hook,
         hostCapabilities: [machineProvider, selfProvider, agentCallProvider, agentArtifactProvider], hostSkillManagement: skillsPort, hostProcessPath,
       }));

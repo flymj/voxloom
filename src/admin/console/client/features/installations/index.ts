@@ -146,7 +146,7 @@ export function createInstallationsPage(ctx: FeatureContext): FeaturePage {
   function paintDetail() {
     detail?.dispose(); detail = null;
     const row = selected();
-    if (!row || !data) { detailHost.replaceChildren(el("p", "vl-empty-text vc-placeholder", "选择左侧的会话查看绑定、代码仓库、群知识和群共享。")); return; }
+    if (!row || !data) { detailHost.replaceChildren(el("p", "vl-empty-text vc-placeholder", "选择左侧的会话查看绑定、群知识和群共享。")); return; }
     const conflict = conflictKey === row.key ? conflictFor(row) : null;
     detail = buildSessionDetail({
       ctx, row, data: () => data!, platformWebAccess: () => platformWeb, alive: current, writable, operator, skillGrantCount: () => row.item ? skillCounts.get(row.item.installationId) ?? 0 : 0, agentName, channelLabel, conflict, openFolds,
@@ -250,7 +250,7 @@ export function createInstallationsPage(ctx: FeatureContext): FeaturePage {
       const label = (i: Installation) => ({
         Agent: agentName(i.agentId), 状态: STATE_TEXT[i.state], 修订策略: i.agentRevisionPolicy === "pinned" ? `固定修订 ${i.pinnedAgentRevision}` : "跟随最新",
         回复方式: i.replyMode === "adaptive" ? "自适应回复" : "仅提及时回复", 任务模式: i.taskMode === "private_task" ? "私有任务" : "普通对话", 网页访问: ({ inherit: "跟随平台设置", on: "开启", off: "关闭" } as const)[i.webAccess],
-        代码仓库: `${(i.repositoryBindings ?? []).length} 个`, 梦境时刻: i.dreamTimeOverride ?? "继承",
+        梦境时刻: i.dreamTimeOverride ?? "继承",
       } as Record<string, string>);
       const before = label(mine), after = label(latest);
       const lines = Object.keys(before).filter(k => before[k] !== after[k]).map(k => `${k}：${before[k]} → ${after[k]}`);

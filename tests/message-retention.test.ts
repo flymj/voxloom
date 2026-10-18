@@ -163,7 +163,7 @@ test("retains one immutable result projection keyed by result identity", () => {
       actorDisplayName: "User",
       intention: "解释调度架构",
       intentionDigest: "sha256:intention",
-      codingWorkspaceId: installation.codingWorkspaceId!,
+      codingWorkspaceId: fixture.codingWorkspaceOf(installation).codingWorkspaceId,
       executionMode: "background" as const,
       status: "closed" as const,
       latestAttemptId: attemptId,

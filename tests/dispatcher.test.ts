@@ -1,5 +1,10 @@
 import { expect, test } from "bun:test";
 
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { resolvePaths } from "../src/config/paths.ts";
+import { writeSettings } from "../src/config/settings.ts";
 import { Dispatcher, conversationSessionScopeId } from "../src/dispatch/dispatcher.ts";
 import { SERVICE_FAILURE_CONTENT } from "../src/dispatch/stream-delivery.ts";
 import {
@@ -421,9 +426,7 @@ test("protocol-v1 admission replay keeps its legacy acknowledgement path", async
   );
   const inbox = fixture.registry.getInbox(inboxId)!;
   const agent = fixture.registry.getAgent(installation.agentId)!;
-  const codingWorkspace = fixture.registry.getCodingWorkspace(
-    installation.codingWorkspaceId!,
-  )!;
+  const codingWorkspace = fixture.codingWorkspaceOf(installation);
   const task = new CodingTaskService(
     fixture.registry,
     fixture.workspaceManager,
@@ -693,9 +696,7 @@ test("foreground replay never executes a task owned by another worker", async ()
     installation,
     inbox: fixture.registry.getInbox(inboxId)!,
     agent: fixture.registry.getAgent(installation.agentId)!,
-    codingWorkspace: fixture.registry.getCodingWorkspace(
-      installation.codingWorkspaceId!,
-    )!,
+    codingWorkspace: fixture.codingWorkspaceOf(installation),
     brief: {
       schemaVersion: "voxloom.coding-task-brief.v1",
       intention: "修复问题",
@@ -742,9 +743,7 @@ test("expired foreground replay acknowledges background recovery before executio
     installation,
     inbox: fixture.registry.getInbox(inboxId)!,
     agent: fixture.registry.getAgent(installation.agentId)!,
-    codingWorkspace: fixture.registry.getCodingWorkspace(
-      installation.codingWorkspaceId!,
-    )!,
+    codingWorkspace: fixture.codingWorkspaceOf(installation),
     brief: {
       schemaVersion: "voxloom.coding-task-brief.v1",
       intention: "修复问题",
@@ -1461,7 +1460,7 @@ test("read-only coding task is delegated without giving the main Agent a reposit
     requestedOutputs: ["answer"],
   });
   expect(JSON.stringify(spec)).not.toContain(
-    fixture.registry.getCodingWorkspace(installation.codingWorkspaceId!)!.rootPath,
+    fixture.codingWorkspaceOf(installation).rootPath,
   );
   expect(fixture.registry.getCodingAttemptSchedule(attempt.attemptId)).toMatchObject({
     status: "queued",
@@ -2100,28 +2099,31 @@ test("a pinned installation runs its immutable Agent revision", async () => {
   });
 });
 
-test("coding conversation with a bound workspace requests write tools and forwards KnowLoom kbs", async () => {
+test("R12: a conversation run takes its write tools from the Agent's working directory, not from a bound repository, and forwards KnowLoom kbs", async () => {
   const fixture = makeDispatchFixture();
-  const installed = fixture.bind(
-    "group-a",
-    "Builder",
-    "Build and verify",
-    {
-      codingWorkspace: true,
+  const dataDir = mkdtempSync(join(tmpdir(), "voxloom-conv-ws-"));
+  try {
+    const paths = resolvePaths(dataDir);
+    mkdirSync(paths.root, { recursive: true });
+    writeSettings(paths, { workspaceWriteWithoutSandbox: true });
+    const installed = fixture.bind(
+      "group-a",
+      "Builder",
+      "Build and verify",
+      { knowloomKbs: ["kb_9b2a4a05629b4261a31eafce396d7af5"] },
+    );
+    fixture.acceptMention("group-a", "event-a", "PZ1 属于哪个 palladium");
+
+    await new Dispatcher({ ...fixture.dependencies, paths }).tick(1_000);
+
+    expect(fixture.runtime.calls).toHaveLength(1);
+    expect(fixture.runtime.calls[0]).toMatchObject({
+      sessionScopeId: conversationSessionScopeId(installed.installationId, "user"),
+      requestedCapabilities: ["read", "write"],
       knowloomKbs: ["kb_9b2a4a05629b4261a31eafce396d7af5"],
-    },
-  );
-  fixture.acceptMention("group-a", "event-a", "PZ1 属于哪个 palladium");
-
-  await new Dispatcher(fixture.dependencies).tick(1_000);
-
-  expect(fixture.runtime.calls).toHaveLength(1);
-  expect(fixture.runtime.calls[0]).toMatchObject({
-    sessionScopeId: conversationSessionScopeId(installed.installationId, "user"),
-    requestedCapabilities: ["read", "write"],
-    knowloomKbs: ["kb_9b2a4a05629b4261a31eafce396d7af5"],
-  });
-  expect(fixture.runtime.calls[0]?.repositoryRoot).toContain("repositories/group-a");
+    });
+    expect(fixture.runtime.calls[0]?.repositoryRoot).toContain(`agent-homes/${installed.agentId}`);
+  } finally { rmSync(dataDir, { recursive: true, force: true }); }
 });
 
 test("unbound and non-mentioned group events never reach Runtime", async () => {

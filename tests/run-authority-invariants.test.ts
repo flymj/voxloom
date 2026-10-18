@@ -781,7 +781,7 @@ describe("gap: a coding task records the sender as its actor", () => {
     registry.createConnection({ connectionId: "c1", displayName: "DingTalk", clientId: `app-${randomUUID()}`, robotCode: "robot", secretRef: "dingtalk/c1", secretGeneration: 1 });
     registry.discover({ provider: "dingtalk", connectionId: "c1", conversationId: "group-x", conversationKind: "group", displayName: "group-x", seenAt: 1 });
     const codingWorkspace = registry.createCodingWorkspace({ displayName: "Repository", rootPath: codeRoot });
-    const installation = registry.bindGroup("c1", "group-x", agent.agentId, null, { codingWorkspaceId: codingWorkspace.codingWorkspaceId });
+    const installation = registry.bindGroup("c1", "group-x", agent.agentId, null, {});
     const accept = (senderId: string, name: string, n: number) => registry.getInbox(registry.acceptEvent({
       provider: "dingtalk", connectionId: "c1", transportEventId: `event-${n}`, conversationId: "group-x", conversationKind: "group", conversationTitle: "group-x",
       senderId, senderDisplayName: name, senderKind: "human", mentioned: true, messageType: "text", text: `请修改 README ${n}`, occurredAt: 10 + n, receivedAt: 11 + n,

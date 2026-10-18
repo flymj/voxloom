@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { ACCOUNT_INTEGRATION_ENVIRONMENT, accountIntegrationDigest } from "../config/account-integrations.ts";
 import type { VoxLoomPaths } from "../config/paths.ts";
 import { SHARED_SKILL_ROOTS_ENV, SKILL_SOURCE_HOSTS_ENV } from "../config/skill-roots.ts";
+import { GIT_HOSTS_ENV, REPO_CACHE_ENV } from "../config/git-hosts.ts";
 import { LOCAL_EXECUTION_ENV, resolveLocalExecution } from "../config/local-execution.ts";
 import {
   accountProvisionsDigest,
@@ -416,7 +417,7 @@ export class AccountWorkerManager implements AccountWorkerPool {
       }
       const sharedSkillRoots = platformSharedSkillRoots(this.#paths.root);
       const environment = accountWorkerEnvironment(layout, { sharedSkillRoots, skillSourceHosts: platformSkillSourceHosts(this.#paths.root), webAccessDefault: platformWebAccessSnapshot(this.#paths.root) });
-      worker.sharedSkillRoots = sharedSkillConfigSnapshot(environment[SHARED_SKILL_ROOTS_ENV]!, environment[SKILL_SOURCE_HOSTS_ENV]!, environment[WEB_ACCESS_DEFAULT_ENV]!);
+      worker.sharedSkillRoots = sharedSkillConfigSnapshot(environment[SHARED_SKILL_ROOTS_ENV]!, environment[SKILL_SOURCE_HOSTS_ENV]!, environment[WEB_ACCESS_DEFAULT_ENV]!, JSON.stringify([JSON.parse(environment[GIT_HOSTS_ENV]!), JSON.parse(environment[REPO_CACHE_ENV]!)]));
       if (worker.sharedSkillRoots !== sharedSkillRootsSnapshot(this.#paths.root)) {
         void this.#reconfigure(worker);
         return;

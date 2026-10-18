@@ -18,7 +18,7 @@ afterEach(() => {
   }
 });
 
-test("captures effective coding authorization in the deployment continuity digest", () => {
+test("captures effective Agent and installation configuration in the deployment continuity digest", () => {
   const dataDir = mkdtempSync(join(tmpdir(), "voxloom-continuity-data-"));
   const codeRoot = mkdtempSync(join(tmpdir(), "voxloom-continuity-code-"));
   roots.push(dataDir, codeRoot);
@@ -65,12 +65,16 @@ test("captures effective coding authorization in the deployment continuity diges
     installationV1.installationId,
     agentV2.agentId,
     installationV1.revision,
-    { codingWorkspaceId: codingWorkspace.codingWorkspaceId },
+    {},
   );
   const configuredDigest = registryContinuityDigest(registryPath);
   const snapshot = registryContinuitySnapshot(registryPath);
 
   expect(configuredDigest).not.toBe(initialDigest);
+  // R12: repository bindings and coding workspaces are no longer part of the effective configuration.
+  expect(snapshot).not.toHaveProperty("codingWorkspaces");
+  expect(snapshot.installations[0]).not.toHaveProperty("repositoryBindings");
+  expect(snapshot.installations[0]).not.toHaveProperty("codingWorkspaceId");
   expect(snapshot).toMatchObject({
     agents: [{
       agentId: agentV2.agentId,
@@ -78,16 +82,8 @@ test("captures effective coding authorization in the deployment continuity diges
       instructions: "Build safely.",
       revision: agentV2.revision,
     }],
-    codingWorkspaces: [{
-      codingWorkspaceId: codingWorkspace.codingWorkspaceId,
-      displayName: "voxloom",
-      enabled: true,
-      revision: codingWorkspace.revision,
-      rootPath: codingWorkspace.rootPath,
-    }],
     installations: [{
       agentId: agentV2.agentId,
-      codingWorkspaceId: codingWorkspace.codingWorkspaceId,
       enabled: true,
       installationId: installationV2.installationId,
       revision: installationV2.revision,

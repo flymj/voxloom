@@ -1,6 +1,6 @@
 import { afterEach, expect, spyOn, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Dispatcher } from "../src/dispatch/dispatcher.ts";
@@ -11,6 +11,9 @@ import type { ChannelEvent } from "../src/domain.ts";
 import * as runtimeHost from "../src/runtime/runtime-host.ts";
 import { REGISTRY_SCHEMA_VERSION, Registry } from "../src/storage/registry.ts";
 import { WorkspaceManager } from "../src/workspaces/workspace-manager.ts";
+import { resolvePaths } from "../src/config/paths.ts";
+import { writeSettings } from "../src/config/settings.ts";
+import { agentHomePath } from "../src/workspaces/agent-workspaces.ts";
 import { FakeChannel, FakeRuntime } from "./helpers/dispatch-fixture.ts";
 
 const cleanups: Array<() => void> = [];
@@ -35,11 +38,14 @@ function worker(account: string) {
   const agentId = "00000000-0000-4000-8000-000000000001";
   db.query("UPDATE agents SET agent_id=? WHERE agent_id=?").run(agentId, created.agentId);
   db.query("UPDATE agent_revisions SET agent_id=? WHERE agent_id=?").run(agentId, created.agentId);
-  const coding = registry.createCodingWorkspace({ displayName: "Repository", rootPath: root });
+  // R12: write authority comes from the Agent's working directory (the auto-created home), not a bound repository.
+  const paths = resolvePaths(join(root, "data"));
+  writeSettings(paths, { workspaceWriteWithoutSandbox: true });
+  const coding = { rootPath: agentHomePath(paths, "00000000-0000-4000-8000-000000000001") };
   registry.discover({ provider: "workbench", connectionId: "wb", conversationId: "chat",
     conversationKind: "group", displayName: "Chat", seenAt: 1 });
   const bound = registry.bindGroup("wb", "chat", agentId, null,
-    { codingWorkspaceId: coding.codingWorkspaceId, dreamTimeOverride: "03:00" });
+    { dreamTimeOverride: "03:00" });
   db.query("UPDATE installations SET installation_id=?,workspace_id=? WHERE installation_id=?")
     .run("00000000-0000-4000-8000-000000000002", "00000000-0000-4000-8000-000000000003", bound.installationId);
   const installation = registry.getInstallation("00000000-0000-4000-8000-000000000002")!;
@@ -50,7 +56,7 @@ function worker(account: string) {
   const runtime = new FakeRuntime();
   const channel = new FakeChannel(0);
   const knowledge: Array<readonly string[] | string | null | undefined> = [];
-  const dependencies = { registry, workspaces, runtime, channels: channel, workerId: account,
+  const dependencies = { registry, workspaces, runtime, paths, channels: channel, workerId: account,
     leaseMs: 100, maxAttempts: 3,
     knowledge: { build: (_store: unknown, _query: string, kbs?: readonly string[] | string | null) => {
       knowledge.push(kbs); return `${account} private knowledge`;
@@ -76,7 +82,7 @@ test("account-prefixed senders use ordinary intake, full Runtime authority and s
     expect(own.runtime.intakeCalls).toHaveLength(1);
     expect(own.runtime.calls).toHaveLength(1);
     expect(own.runtime.calls[0]).toMatchObject({ workspaceId: "00000000-0000-4000-8000-000000000003",
-      requestedCapabilities: ["read", "write"], repositoryRoot: own.coding.rootPath,
+      requestedCapabilities: ["read", "write"], repositoryRoot: realpathSync(own.coding.rootPath),
       knowloomKbs: own.agent.knowloomKbs });
     const instructions = own.runtime.calls[0]!.instructions.join("\n");
     expect(instructions).toContain(own.peer.displayName);

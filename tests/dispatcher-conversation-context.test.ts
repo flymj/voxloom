@@ -1,5 +1,10 @@
 import { expect, test } from "bun:test";
 
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { resolvePaths } from "../src/config/paths.ts";
+import { writeSettings } from "../src/config/settings.ts";
 import { Dispatcher, conversationSessionScopeId } from "../src/dispatch/dispatcher.ts";
 import { RuntimeHostError } from "../src/runtime/runtime-host.ts";
 import { makeDispatchFixture } from "./helpers/dispatch-fixture.ts";
@@ -84,19 +89,24 @@ test("foreground history escapes untrusted authors and messages and bounds recen
 });
 
 test.each([
-  { codingWorkspace: true, autonomous: true },
-  { codingWorkspace: false, autonomous: false },
-])("foreground coding autonomy applies only to an authorized repository run: %j", async (scenario) => {
+  { writable: true, autonomous: true },
+  { writable: false, autonomous: false },
+])("foreground coding autonomy applies only to a run that may write the Agent's working directory: %j", async (scenario) => {
   const fixture = makeDispatchFixture();
-  fixture.bind("group-a", "Claudia", "Help and build", {
-    codingWorkspace: scenario.codingWorkspace,
-  });
-  fixture.acceptMention("group-a", "continue", "请继续刚才的工作");
-  await new Dispatcher(fixture.dependencies).tick(1_000);
+  const dataDir = mkdtempSync(join(tmpdir(), "voxloom-autonomy-"));
+  try {
+    const paths = resolvePaths(dataDir);
+    mkdirSync(paths.root, { recursive: true });
+    writeSettings(paths, { workspaceWriteWithoutSandbox: scenario.writable });
+    delete process.env.VOXLOOM_ACCOUNT_SANDBOX_ACTIVE;
+    fixture.bind("group-a", "Claudia", "Help and build");
+    fixture.acceptMention("group-a", "continue", "请继续刚才的工作");
+    await new Dispatcher({ ...fixture.dependencies, paths }).tick(1_000);
 
-  const instructions = fixture.runtime.calls[0]!.instructions;
-  const autonomy = instructions.find((instruction) => instruction.startsWith("AUTHORIZED_CODING_AUTONOMY\n"));
-  expect(autonomy !== undefined).toBe(scenario.autonomous);
+    const instructions = fixture.runtime.calls[0]!.instructions;
+    const autonomy = instructions.find((instruction) => instruction.startsWith("AUTHORIZED_CODING_AUTONOMY\n"));
+    expect(autonomy !== undefined).toBe(scenario.autonomous);
+  } finally { rmSync(dataDir, { recursive: true, force: true }); }
 });
 
 test("a pending foreground clarification bypasses intake only for its original sender", async () => {
@@ -129,9 +139,10 @@ test("a pending foreground clarification bypasses intake only for its original s
     sessionScopeId: originalScope,
     message: reply,
     allowQuestionReply: true,
-    requestedCapabilities: ["read", "write"],
-    repositoryRoot: fixture.registry.getCodingWorkspace(installation.codingWorkspaceId!)!.rootPath,
+    // R12: a coding workspace record no longer grants the conversation run a repository or write tools.
+    requestedCapabilities: ["read"],
   });
+  expect(fixture.runtime.calls[0]!.repositoryRoot).toBeUndefined();
   const identity = fixture.runtime.calls[0]!.instructions.find((instruction) => instruction.startsWith("CONVERSATION_IDENTITY\n"));
   expect(identity).toContain('"display_name": "alice"');
 

@@ -212,7 +212,7 @@ test("retries and later runs never refresh the task epoch; referenced older resu
   const inboxId = fixture.acceptMention("g1", "event-old", "解释编程任务架构");
   const inbox = fixture.registry.getInbox(inboxId)!;
   const agent = fixture.registry.getAgent(installation.agentId)!;
-  const workspace = fixture.registry.getCodingWorkspace(installation.codingWorkspaceId!)!;
+  const workspace = fixture.codingWorkspaceOf(installation);
   const service = new CodingTaskService(fixture.registry, fixture.workspaceManager);
   const legacy = service.admit({ installation, inbox, agent, codingWorkspace: workspace, requiresWrite: false, admittedAt: 20, sourceForgetEpoch: 0 });
   const store = fixture.workspaceManager.open(installation);
@@ -248,7 +248,7 @@ test("admission interfaces take the epoch explicitly and never read the current 
   const inboxId = fixture.acceptMention("g1", "event-admit", "检查构建");
   const inbox = fixture.registry.getInbox(inboxId)!;
   const agent = fixture.registry.getAgent(installation.agentId)!;
-  const workspace = fixture.registry.getCodingWorkspace(installation.codingWorkspaceId!)!;
+  const workspace = fixture.codingWorkspaceOf(installation);
   const service = new CodingTaskService(fixture.registry, fixture.workspaceManager);
   const input = { installation, inbox, agent, codingWorkspace: workspace, brief: {
     schemaVersion: "voxloom.coding-task-brief.v1" as const, intention: "检查构建", steps: ["检查"], deliverables: [], source: "model" as const,

@@ -262,7 +262,7 @@ describe("navigation convergence", () => {
     const found: string[] = [];
     for (const [label, views] of [["用户与授权", [["帐号", "access/accounts", "accessAccounts"], ["用户组", "access/groups", "accessGroups"], ["平台 Agent", "access/agents", "accessAgents"], ["协作团队", "teams", "teams"]]],
       ["运行与健康", [["需要处理", "health", "healthExceptions"], ["任务看板", "health/boards", "healthBoards"], ["运行记录", "health/runs", "healthRuns"], ["诊断", "health/diagnostics", "healthDiagnostics"], ["定时任务", "health/schedules", "healthSchedules"], ["主动广播", "health/announcements", "healthAnnouncements"]]],
-      ["供给", [["平台供给", "supply", "provisions"], ["知识库", "supply/knowledge", "platformKnowledge"], ["MCP 服务", "supply/mcp", "platformMcp"], ["Skill 库", "supply/skill-library", "skillLibrary"], ["代码仓库", "supply/repositories", "workspaces"], ["执行机器", "supply/machines", "targets"]]],
+      ["供给", [["平台供给", "supply", "provisions"], ["知识库", "supply/knowledge", "platformKnowledge"], ["MCP 服务", "supply/mcp", "platformMcp"], ["Skill 库", "supply/skill-library", "skillLibrary"], ["执行机器", "supply/machines", "targets"]]],
       ["群接入", [["会话管理", "rooms", "installations"], ["帐号接入概览", "rooms/inbox", "rooms"], ["入站连接", "rooms/connections", "connections"], ["推送机器人", "rooms/robots", "robots"]]]] as const) {
       h.button(label).click(); await tick();
       const subnav = h.root.querySelectorAll("nav").find(node => node.getAttribute("aria-label") === label + "视图")!;
@@ -276,7 +276,7 @@ describe("navigation convergence", () => {
     }
     h.button("平台设置").click(); await tick(); expect(h.location.hash).toBe("#config"); expect(mounted(h)).toEqual(["settings"]); found.push("settings");
     expect(h.root.querySelectorAll("nav").some(node => node.getAttribute("aria-label") === "平台设置视图")).toBe(false);
-    expect(new Set(found).size).toBe(found.length); expect(found.length).toBe(21);
+    expect(new Set(found).size).toBe(found.length); expect(found.length).toBe(20);
   });
 
   test.each(["#unknown?token=private-fixture", "#resources/unknown", "#tasks/OVERVIEW", "#agents/%2f/edit", "#agents/%5c/edit", "#agents/%00/edit", "#agents/%2e%2e/edit", "#agents/%zz/edit", "#agents?selected=ok&token=private-fixture", "#runs?token=private-fixture", "#account/extra"])("invalid %s never falls back or reflects URL input", async hash => {
@@ -372,10 +372,10 @@ export const operatorMatrix: ReadonlyArray<readonly [string, string]> = [
   ["#platform", "#access/accounts"], ["#platform/accounts", "#access/accounts"], ["#accounts", "#access/accounts"],
   // R9: the platform settings, the moved resource pages and the retired hidden ops pages have operator homes.
   ["#config", "#config"], ["#settings", "#config"], ["#resources/models", "#config"], ["#teams", "#teams"], ["#access/teams", "#teams"], ["#teams/new", "#teams/new"],
-  ["#supply/repositories", "#supply/repositories"], ["#supply/machines", "#supply/machines"], ["#rooms/connections", "#rooms/connections"], ["#rooms/robots", "#rooms/robots"], ["#health/boards", "#health/boards"],
+  ["#supply/repositories", "#supply"], ["#supply/machines", "#supply/machines"], ["#rooms/connections", "#rooms/connections"], ["#rooms/robots", "#rooms/robots"], ["#health/boards", "#health/boards"],
   ["#tasks/boards", "#health/boards"], ["#ops", "#health/boards"], ["#tasks/routines", "#health/schedules"],
   ["#personal/delivery-robots", "#rooms/robots"], ["#resources/delivery-robots", "#rooms/robots"], ["#robots", "#rooms/robots"], ["#channels/robots", "#rooms/robots"], ["#connections", "#rooms/connections"], ["#channels/connections", "#rooms/connections"], ["#resources/connections", "#rooms/connections"],
-  ["#personal/machines", "#supply/machines"], ["#resources/machines", "#supply/machines"], ["#targets", "#supply/machines"], ["#workspaces", "#supply/repositories"], ["#resources/repositories", "#supply/repositories"], ["#personal/repositories", "#supply/repositories"],
+  ["#personal/machines", "#supply/machines"], ["#resources/machines", "#supply/machines"], ["#targets", "#supply/machines"], ["#workspaces", "#supply"], ["#resources/repositories", "#supply"], ["#personal/repositories", "#supply"],
   ["#resources", "#supply/knowledge"], ["#resources/libraries", "#supply/knowledge"], ["#resources/skills", "#supply/skill-library"], ["#resources/conversation-knowledge", "#rooms"], ["#channels/sessions", "#rooms"],
   ["#platform/user-groups", "#access/groups"], ["#groups", "#access/groups"],
   ["#platform/shared-resources", "#supply"], ["#provisions", "#supply"],

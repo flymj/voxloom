@@ -33,6 +33,7 @@ import { materializeExtraSkillScope, type ExtraSkillScope, type SkillOwner } fro
 import { mergeDefaultProviderScope } from "../skills/default-provider-skills.ts";
 import { AgentSkillManagerService } from "../skills/agent-skill-manager.ts";
 import { effectiveSkillSourceHosts } from "../config/skill-source-hosts.ts";
+import { scopedGitCredentialPolicy } from "../workspaces/git-policy.ts";
 import { createAgentSkillSourceResolver } from "../skills/agent-skill-source.ts";
 import { RobotPushBroker, robotPushInstruction } from "../notify/robot-push-broker.ts";
 import { RoutineBroker, routineInstruction } from "../automation/routine-broker.ts";
@@ -196,6 +197,8 @@ export function unifiedIntakeInstructions(remoteDelegateCount: number, explicitR
 }
 
 let activeHost = false;
+/** R12: puts back the process git environment changed for the active host (see scopedGitCredentialPolicy). */
+let releaseGitPolicy: (() => void) | null = null;
 
 export interface GenericRunInput {
   /** Trusted prepared object only; executor strips this field from raw run/resume input. */
@@ -449,6 +452,11 @@ export interface RuntimeHostOptions {
    * executor's own host never sets this.
    */
   localExecutionDisabled?: boolean;
+  /**
+   * R12: point this process's git at the managed credential-free gitconfig before the Runtime spawns shell children
+   * (they inherit `process.env`). Production hosts set it; embedded test hosts leave the process environment alone.
+   */
+  gitCredentialPolicy?: boolean;
   /** Additional host-owned providers; their grants are supplied per run, never through public RPC input. */
   hostCapabilities?: readonly inProcess.HostCapabilityProvider[];
 }
@@ -868,6 +876,10 @@ export class RuntimeHost implements CodingRuntimePort {
       // Runtime-managed commands inherit process.env: host-only secrets move
       // into a private map first (host readers use sealedSecret).
       sealShellSecrets();
+      if (options.gitCredentialPolicy === true) {
+        try { releaseGitPolicy = scopedGitCredentialPolicy(options.paths).release; }
+        catch (error) { console.warn(`git credential policy unavailable: ${error instanceof Error ? error.message.slice(0, 200) : "unknown"}`); }
+      }
       const handle = inProcess.startInProcessRuntime(runtimeOptions);
       host = new RuntimeHost(handle, options, previousPackRoots, agentSkillManager, workspaces);
       try {
@@ -935,6 +947,7 @@ export class RuntimeHost implements CodingRuntimePort {
     } catch (error) {
       activeHost = false;
       unsealShellSecrets();
+      releaseGitPolicy?.(); releaseGitPolicy = null;
       if (previousPackRoots === undefined) delete process.env[PACK_ROOTS_ENV];
       else process.env[PACK_ROOTS_ENV] = previousPackRoots;
       throw error;
@@ -1845,6 +1858,7 @@ export class RuntimeHost implements CodingRuntimePort {
       this.#skillInstallRuns = null;
       activeHost = false;
       unsealShellSecrets();
+      releaseGitPolicy?.(); releaseGitPolicy = null;
       if (this.#previousPackRoots === undefined) delete process.env[PACK_ROOTS_ENV];
       else process.env[PACK_ROOTS_ENV] = this.#previousPackRoots;
     }

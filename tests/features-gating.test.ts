@@ -205,31 +205,43 @@ describe("coding-pipeline", () => {
     return { get };
   }
 
-  test("its admin routes answer 404 feature_disabled when off and are served when on", async () => {
+  test("its admin routes answer 404 feature_disabled when off; the retired coding-workspaces route is a plain 404", async () => {
     const { get } = await console();
     await withFeatures(["routines", "ops"], async () => {
-      for (const path of ["/api/admin/v1/coding", "/api/admin/v1/coding-workspaces", "/api/admin/v1/nodes", "/api/admin/v1/workspace-pools", "/api/admin/v1/jobs", "/api/admin/v1/leases"]) {
+      for (const path of ["/api/admin/v1/coding", "/api/admin/v1/nodes", "/api/admin/v1/workspace-pools", "/api/admin/v1/jobs", "/api/admin/v1/leases"]) {
         const response = await get(path);
         expect({ path, status: response.status }).toEqual({ path, status: 404 });
         expect(await response.json()).toMatchObject({ code: "feature_disabled", feature: "coding-pipeline", message: FEATURE_DISABLED_MESSAGE });
       }
     });
     await withFeatures(["coding-pipeline"], async () => {
-      expect((await get("/api/admin/v1/coding-workspaces")).status).toBe(200);
+      // R12: coding workspaces are no longer configuration, so no admin route is served for them with the feature on or off.
+      const gone = await get("/api/admin/v1/coding-workspaces");
+      expect(gone.status).toBe(404);
+      expect(await gone.json()).not.toMatchObject({ code: "feature_disabled" });
+      expect((await get("/api/admin/v1/tasks")).status).toBe(200);
+    });
+    await withFeatures(["routines", "ops"], async () => {
+      // Not gated by the feature: the retired route is a plain 404, never feature_disabled.
+      const gone = await get("/api/admin/v1/coding-workspaces");
+      expect(gone.status).toBe(404);
+      expect(await gone.json()).not.toMatchObject({ code: "feature_disabled" });
     });
   });
 
-  test("the coding, coding-workspace, node, workspace-pool, job and lease CLI groups exit 2 when off", async () => {
+  test("the coding, node, workspace-pool, job and lease CLI groups exit 2 when off; coding-workspace no longer exists", async () => {
     const dir = root();
     await withFeatures(["routines", "ops", "teams"], async () => {
-      for (const argv of [["coding", "list"], ["coding-workspace", "list"], ["node", "list"], ["workspace-pool", "list"], ["job", "list"], ["lease", "list"]]) {
+      for (const argv of [["coding", "list"], ["node", "list"], ["workspace-pool", "list"], ["job", "list"], ["lease", "list"]]) {
         const result = await runCli(["--data-dir", dir, ...argv]);
         expect({ argv, code: result.code, stderr: result.stderr }).toEqual({ argv, code: 2, stderr: FEATURE_DISABLED_MESSAGE });
       }
     });
     await withFeatures(["coding-pipeline"], async () => {
       expect((await runCli(["--data-dir", dir, "init"])).code).toBe(0);
-      expect((await runCli(["--data-dir", dir, "coding-workspace", "list"])).stderr).not.toBe(FEATURE_DISABLED_MESSAGE);
+      const retired = await runCli(["--data-dir", dir, "coding-workspace", "list"]);
+      expect(retired.code).not.toBe(0);
+      expect(retired.stderr).not.toBe(FEATURE_DISABLED_MESSAGE);
       // job / lease / node / workspace-pool also belong to routines.
       expect((await runCli(["--data-dir", dir, "node", "list"])).stderr).toBe(FEATURE_DISABLED_MESSAGE);
     });

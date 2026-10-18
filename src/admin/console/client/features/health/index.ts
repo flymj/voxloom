@@ -8,7 +8,7 @@ import { hideWriteControls, platformScope, scopedContext } from "./scope.ts";
 
 export type HealthView = "exceptions" | "runs" | "diagnostics" | "schedules" | "announcements";
 const KIND_TITLES: ReadonlyArray<readonly [string, string]> = [
-  ["connection_attention", "连接需要处理"], ["delivery_failed", "投递失败"], ["routine_stopped", "已停止的定时任务"], ["task_waiting_expired", "等待授权的个人任务"],
+  ["connection_attention", "连接需要处理"], ["delivery_failed", "投递失败"], ["routine_stopped", "已停止的定时任务"], ["task_waiting_expired", "等待授权的个人任务"], ["repository_bindings_dropped", "原仓库绑定已移除"],
 ];
 const UNKNOWN_REASONS: Record<string, string> = {
   registry_unreadable: "无法读取该帐号的数据", registry_unsafe: "该帐号的数据位置不安全，已跳过", registry_read_failed: "读取该帐号的数据时出错", personal_tasks_unreadable: "个人任务状态无法读取",

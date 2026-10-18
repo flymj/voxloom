@@ -15,7 +15,6 @@ import {
   channelEventSchema,
   dreamTimeOverrideSchema,
   normalizePzoneBaseUrl,
-  MAX_INSTALLATION_REPOSITORY_BINDINGS,
   pzoneCursorScope,
   type AgentCreateInput,
   type AgentDefinition,
@@ -29,7 +28,6 @@ import {
   type InstallationShareSource,
   type ShareConfirmation,
   type ShareLevel,
-  type InstallationRepositoryBinding,
   type DiscoveredConversation,
   type MessageEffectRecord,
   type OutputDisposition,
@@ -943,12 +941,6 @@ export class PersistenceConflictError extends Error {}
 export interface InstallationBindingOptions {
   agentRevisionPolicy?: ConversationInstallation["agentRevisionPolicy"];
   pinnedAgentRevision?: number | null;
-  codingWorkspaceId?: string | null;
-  repositoryBindings?: Array<{
-    codingWorkspaceId: string;
-    accessMode?: InstallationRepositoryBinding["accessMode"] | undefined;
-    isDefault?: boolean | undefined;
-  }> | undefined;
   dreamTimeOverride?: string | null;
 }
 
@@ -1713,10 +1705,7 @@ function discoveryFromRow(row: DiscoveryRow): DiscoveredConversation {
   };
 }
 
-function installationFromRow(
-  row: InstallationRow,
-  repositoryBindings: InstallationRepositoryBinding[],
-): ConversationInstallation {
+function installationFromRow(row: InstallationRow): ConversationInstallation {
   if (!['active', 'paused', 'unbound_retained'].includes(row.state)) {
     throw new Error(`invalid persisted installation state ${row.state}`);
   }
@@ -1745,8 +1734,6 @@ function installationFromRow(
     agentRevisionPolicy:
       row.agent_revision_policy as ConversationInstallation["agentRevisionPolicy"],
     pinnedAgentRevision: row.pinned_agent_revision,
-    codingWorkspaceId: row.coding_workspace_id,
-    repositoryBindings,
     replyMode: row.reply_mode === "adaptive" ? "adaptive" : "mention_only",
     taskMode: row.task_mode === "private_task" ? "private_task" : "conversation",
     webAccess: isInstallationWebAccess(row.web_access) ? row.web_access : "inherit",
@@ -5177,9 +5164,9 @@ export class Registry {
           `INSERT INTO installations(
              installation_id,workspace_id,provider,connection_id,
              conversation_id,agent_id,state,agent_revision_policy,
-             pinned_agent_revision,coding_workspace_id,
+             pinned_agent_revision,
              enabled,revision,created_at,updated_at
-           ) VALUES(?,?,?,?,?,?,'active','follow_latest',NULL,NULL,1,1,?,?)`,
+           ) VALUES(?,?,?,?,?,?,'active','follow_latest',NULL,1,1,?,?)`,
         )
         .run(
           installationId,
@@ -5254,8 +5241,8 @@ export class Registry {
             `INSERT INTO installations(
                installation_id,workspace_id,provider,connection_id,conversation_id,
                agent_id,state,agent_revision_policy,pinned_agent_revision,
-               coding_workspace_id,dream_time_override,enabled,revision,created_at,updated_at
-             ) VALUES(?,?,?,?,?,?,'active',?,?,?,?,1,1,?,?)`,
+               dream_time_override,enabled,revision,created_at,updated_at
+             ) VALUES(?,?,?,?,?,?,'active',?,?,?,1,1,?,?)`,
           )
           .run(
             installationId,
@@ -5266,7 +5253,6 @@ export class Registry {
             agentId,
             binding.agentRevisionPolicy,
             binding.pinnedAgentRevision,
-            binding.codingWorkspaceId,
             binding.dreamTimeOverride,
             now,
             now,
@@ -5280,7 +5266,7 @@ export class Registry {
           .query(
             `UPDATE installations
              SET agent_id=?,binding_epoch=binding_epoch+1,state='active',agent_revision_policy=?,
-                 pinned_agent_revision=?,coding_workspace_id=?,dream_time_override=?,enabled=1,
+                 pinned_agent_revision=?,dream_time_override=?,enabled=1,
                  shared_mcp_json='[]',group_share_mode='none',share_source_account_id=NULL,shared_plugin_ids_json='[]',share_source_json=NULL,revision=revision+1,updated_at=?
              WHERE installation_id=? AND revision=?`,
           )
@@ -5288,7 +5274,6 @@ export class Registry {
             agentId,
             binding.agentRevisionPolicy,
             binding.pinnedAgentRevision,
-            binding.codingWorkspaceId,
             binding.dreamTimeOverride,
             now,
             installationId,
@@ -5297,7 +5282,6 @@ export class Registry {
         this.#invalidateForegroundSessions(installationId, now);
         this.#revokeHostCapabilityGrants(installationId, now);
       }
-      this.#saveRepositoryBindings(installationId, binding.repositoryBindings);
       const installation = this.getInstallation(installationId)!;
       this.audit("group.bind", "installation", installationId, {
         connectionId,
@@ -5861,7 +5845,7 @@ export class Registry {
         .query(
           `UPDATE installations
            SET agent_id=?,binding_epoch=binding_epoch+1,state='active',agent_revision_policy=?,
-               pinned_agent_revision=?,coding_workspace_id=?,dream_time_override=?,enabled=1,
+               pinned_agent_revision=?,dream_time_override=?,enabled=1,
                shared_mcp_json='[]',group_share_mode='none',share_source_account_id=NULL,shared_plugin_ids_json='[]',share_source_json=NULL,revision=revision+1,updated_at=?
            WHERE installation_id=? AND revision=?`,
         )
@@ -5869,7 +5853,6 @@ export class Registry {
           agentId,
           binding.agentRevisionPolicy,
           binding.pinnedAgentRevision,
-          binding.codingWorkspaceId,
           binding.dreamTimeOverride,
           Date.now(),
           installationId,
@@ -5881,12 +5864,10 @@ export class Registry {
       this.#invalidateForegroundSessions(installationId, Date.now());
       // M6: every open grant of this installation dies with the old epoch.
       this.#revokeHostCapabilityGrants(installationId, Date.now());
-      this.#saveRepositoryBindings(installationId, binding.repositoryBindings);
       const installation = this.getInstallation(installationId)!;
       this.audit("installation.rebind", "installation", installationId, {
         agentId,
         agentRevisionPolicy: binding.agentRevisionPolicy,
-        hasCodingWorkspace: binding.codingWorkspaceId !== null,
         revision: installation.revision,
       });
       return installation;
@@ -5913,13 +5894,64 @@ export class Registry {
     const row = this.db
       .query("SELECT * FROM installations WHERE installation_id=?")
       .get(installationId) as InstallationRow | null;
-    return row === null ? null : installationFromRow(row, this.#repositoryBindings(row.installation_id));
+    return row === null ? null : installationFromRow(row);
   }
 
   listInstallations(): ConversationInstallation[] {
     return (this.db
       .query("SELECT * FROM installations ORDER BY created_at,installation_id")
-      .all() as InstallationRow[]).map((row) => installationFromRow(row, this.#repositoryBindings(row.installation_id)));
+      .all() as InstallationRow[]).map((row) => installationFromRow(row));
+  }
+
+  /**
+   * R12: conversation-level repository bindings are no longer read or written, but the stored rows are kept (no destructive
+   * migration). This lists, read-only, every installation whose stored bindings are non-empty so the operator can be told
+   * once what the conversation used to point at. Legacy single `coding_workspace_id` values count as one repository.
+   */
+  droppedRepositoryBindings(): Array<{ installationId: string; conversationId: string; agentId: string; repos: Array<{ displayName: string; rootPath: string }> }> {
+    const byInstallation = new Map<string, Array<{ displayName: string; rootPath: string }>>();
+    const add = (installationId: string, displayName: string, rootPath: string) => {
+      const list = byInstallation.get(installationId) ?? [];
+      if (!list.some((item) => item.rootPath === rootPath)) list.push({ displayName, rootPath });
+      byInstallation.set(installationId, list);
+    };
+    try {
+      const rows = this.db.query(
+        `SELECT b.installation_id AS installation_id, w.display_name AS display_name, w.root_path AS root_path
+         FROM installation_repository_bindings b JOIN coding_workspaces w ON w.coding_workspace_id=b.coding_workspace_id
+         ORDER BY b.installation_id,b.ordinal`,
+      ).all() as Array<{ installation_id: string; display_name: string; root_path: string }>;
+      for (const row of rows) add(row.installation_id, row.display_name, row.root_path);
+      const legacy = this.db.query(
+        `SELECT i.installation_id AS installation_id, w.display_name AS display_name, w.root_path AS root_path
+         FROM installations i JOIN coding_workspaces w ON w.coding_workspace_id=i.coding_workspace_id
+         WHERE i.coding_workspace_id IS NOT NULL ORDER BY i.installation_id`,
+      ).all() as Array<{ installation_id: string; display_name: string; root_path: string }>;
+      for (const row of legacy) add(row.installation_id, row.display_name, row.root_path);
+    } catch { return []; }
+    const out: Array<{ installationId: string; conversationId: string; agentId: string; repos: Array<{ displayName: string; rootPath: string }> }> = [];
+    for (const installation of this.listInstallations()) {
+      const repos = byInstallation.get(installation.installationId);
+      if (repos !== undefined && repos.length > 0) {
+        out.push({ installationId: installation.installationId, conversationId: installation.conversationId, agentId: installation.agentId, repos });
+      }
+    }
+    return out;
+  }
+
+  /** True when the one-time `repository_bindings_dropped` marker for this installation already exists in the audit table. */
+  hasRepositoryBindingsDroppedMarker(installationId: string): boolean {
+    return this.db.query("SELECT 1 AS one FROM audit WHERE action='installation.repository_bindings_dropped' AND entity_type='installation' AND entity_id=? LIMIT 1")
+      .get(installationId) !== null;
+  }
+
+  /** Writes the idempotency marker; callers log the event only when this returns true. */
+  markRepositoryBindingsDropped(installationId: string, detail: { repos: string[] }): boolean {
+    return this.db.transaction(() => {
+      if (this.hasRepositoryBindingsDroppedMarker(installationId)) return false;
+      this.audit("installation.repository_bindings_dropped", "installation", installationId, detail);
+      return true;
+    }).immediate();
   }
 
   findInstallation(
@@ -5932,7 +5964,7 @@ export class Registry {
         "SELECT * FROM installations WHERE provider=? AND connection_id=? AND conversation_id=?",
       )
       .get(provider, connectionId, conversationId) as InstallationRow | null;
-    return row === null ? null : installationFromRow(row, this.#repositoryBindings(row.installation_id));
+    return row === null ? null : installationFromRow(row);
   }
 
   acceptEvent(event: ChannelEvent): { inboxId: string; inserted: boolean } {
@@ -8369,8 +8401,6 @@ export class Registry {
   ): {
     agentRevisionPolicy: ConversationInstallation["agentRevisionPolicy"];
     pinnedAgentRevision: number | null;
-    codingWorkspaceId: string | null;
-    repositoryBindings: InstallationRepositoryBinding[];
     dreamTimeOverride: string | null;
   } {
     const agentRevisionPolicy = options.agentRevisionPolicy ?? "follow_latest";
@@ -8387,89 +8417,14 @@ export class Registry {
     } else if (options.pinnedAgentRevision !== undefined && options.pinnedAgentRevision !== null) {
       throw new Error("latest Agent policy cannot pin a revision");
     }
-    if (options.repositoryBindings !== undefined && options.codingWorkspaceId !== undefined) {
-      throw new Error("repositoryBindings conflicts with codingWorkspaceId");
-    }
-    const previous = current?.repositoryBindings ?? [];
-    const requested = options.repositoryBindings !== undefined
-      ? options.repositoryBindings
-      : options.codingWorkspaceId === undefined ||
-          (current !== null && options.codingWorkspaceId === current.codingWorkspaceId)
-        ? previous
-        : options.codingWorkspaceId === null
-          ? []
-          : [{ codingWorkspaceId: options.codingWorkspaceId, isDefault: true }];
-    if (!Array.isArray(requested)) throw new Error("repository bindings must be an array");
-    if (requested.length > MAX_INSTALLATION_REPOSITORY_BINDINGS) {
-      throw new Error(`repository bindings cannot exceed ${MAX_INSTALLATION_REPOSITORY_BINDINGS}`);
-    }
-    const ids = new Set<string>();
-    const roots = new Set<string>();
-    const repositoryBindings: InstallationRepositoryBinding[] = requested.map((item, ordinal) => {
-      if (item === null || typeof item !== "object" || typeof item.codingWorkspaceId !== "string") {
-        throw new Error("repository binding workspace identity is invalid");
-      }
-      if (ids.has(item.codingWorkspaceId)) throw new Error("duplicate repository binding workspace");
-      ids.add(item.codingWorkspaceId);
-      const workspace = this.getCodingWorkspace(item.codingWorkspaceId);
-      if (workspace === null || !workspace.enabled) throw new Error("active coding workspace not found");
-      const root = realpathSync(workspace.rootPath);
-      if (!lstatSync(root).isDirectory()) throw new Error("coding workspace root must be a directory");
-      if (roots.has(root)) throw new Error("duplicate canonical repository root");
-      roots.add(root);
-      const accessMode = item.accessMode === undefined ? "controlled_write" : item.accessMode;
-      if (accessMode !== "read_only" && accessMode !== "controlled_write") {
-        throw new Error("repository binding access mode is invalid");
-      }
-      if (item.isDefault !== undefined && typeof item.isDefault !== "boolean") {
-        throw new Error("repository binding default is invalid");
-      }
-      const prior = previous.find((entry) => entry.codingWorkspaceId === item.codingWorkspaceId);
-      return {
-        bindingId: prior?.bindingId ?? crypto.randomUUID(),
-        codingWorkspaceId: item.codingWorkspaceId,
-        ordinal,
-        revision: prior === undefined ? 1 : prior.revision + (prior.accessMode === accessMode ? 0 : 1),
-        accessMode,
-        isDefault: item.isDefault ?? (requested.length === 1),
-      };
-    });
-    const defaults = repositoryBindings.filter((item) => item.isDefault);
-    if (defaults.length !== (repositoryBindings.length === 0 ? 0 : 1)) {
-      throw new Error("repository bindings require exactly one default repository");
-    }
-    const codingWorkspaceId = defaults[0]?.codingWorkspaceId ?? null;
     const dreamTimeOverride = dreamTimeOverrideSchema.parse(
       options.dreamTimeOverride ?? null,
     );
     return {
       agentRevisionPolicy,
       pinnedAgentRevision,
-      codingWorkspaceId,
-      repositoryBindings,
       dreamTimeOverride,
     };
-  }
-
-  #repositoryBindings(installationId: string): InstallationRepositoryBinding[] {
-    const rows = this.db.query(`SELECT binding_id,coding_workspace_id,ordinal,revision,access_mode,is_default
-      FROM installation_repository_bindings WHERE installation_id=? ORDER BY ordinal`).all(installationId) as Array<{
-      binding_id: string; coding_workspace_id: string; ordinal: number; revision: number;
-      access_mode: InstallationRepositoryBinding["accessMode"]; is_default: number;
-    }>;
-    return rows.map((row) => ({ bindingId: row.binding_id, codingWorkspaceId: row.coding_workspace_id,
-      ordinal: row.ordinal, revision: row.revision, accessMode: row.access_mode, isDefault: row.is_default === 1 }));
-  }
-
-  #saveRepositoryBindings(installationId: string, bindings: readonly InstallationRepositoryBinding[]): void {
-    // Called inside the installation's CAS transaction. Reinsert handles order/default
-    // swaps without transient UNIQUE conflicts while preserving retained binding IDs.
-    this.db.query("DELETE FROM installation_repository_bindings WHERE installation_id=?").run(installationId);
-    const insert = this.db.query(`INSERT INTO installation_repository_bindings
-      (binding_id,installation_id,coding_workspace_id,ordinal,revision,access_mode,is_default)
-      VALUES(?,?,?,?,?,?,?)`);
-    for (const item of bindings) insert.run(item.bindingId, installationId, item.codingWorkspaceId,
-      item.ordinal, item.revision, item.accessMode, item.isDefault ? 1 : 0);
   }
 
   #transitionInstallationState(

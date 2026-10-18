@@ -79,8 +79,6 @@ test("exec-only Agents may bind to a board without acquiring a repository", () =
   const binding = registry.bindGroup(board.connectionId, "ops", agent.agentId, null);
   expect(binding.agentId).toBe(agent.agentId);
   expect(binding.provider).toBe("board");
-  expect(binding.codingWorkspaceId).toBeNull();
-  expect(binding.repositoryBindings).toEqual([]);
 });
 
 test("registry migration exposes persistent shared execution targets without changing Agent revisions", () => {

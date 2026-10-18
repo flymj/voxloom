@@ -41,7 +41,7 @@ export function webAccessEffective(item: Pick<Installation, "webAccess">, platfo
   return item.webAccess === "inherit" ? (platform === null ? "跟随平台设置" : `${platform ? "开启" : "关闭"}（来自平台设置）`) : `${item.webAccess === "on" ? "开启" : "关闭"}（来自本会话）`;
 }
 
-/** The detail pane of one session (spec 6.8): foldSections for 绑定, 代码仓库, 群知识, 群共享 and 自省日志. */
+/** The detail pane of one session (spec 6.8): foldSections for 绑定, 群知识, 群共享 and 自省日志. */
 export function buildSessionDetail(o: DetailOptions) {
   const { row, ctx } = o, item = row.item, row_ = row;
   const root = el("div", "vc-detail");

@@ -111,7 +111,7 @@ function fixture(
     conversationId,
     agent.agentId,
     null,
-    { codingWorkspaceId: codingWorkspace.codingWorkspaceId },
+    {},
   );
   const accepted = registry.acceptEvent({
     provider: "dingtalk",
@@ -271,27 +271,7 @@ test("rejects explicit repository scope before persistence when the executor lac
     displayName: "Secondary",
     rootPath: secondaryRoot,
   });
-  const installation = {
-    ...value.installation,
-    repositoryBindings: [
-      {
-        bindingId: "binding-default",
-        codingWorkspaceId: value.codingWorkspace.codingWorkspaceId,
-        ordinal: 0,
-        revision: 1,
-        accessMode: "controlled_write" as const,
-        isDefault: true,
-      },
-      {
-        bindingId: "binding-secondary",
-        codingWorkspaceId: secondary.codingWorkspaceId,
-        ordinal: 1,
-        revision: 1,
-        accessMode: "read_only" as const,
-        isDefault: false,
-      },
-    ],
-  };
+  const installation = value.installation;
   const service = new CodingTaskService(value.registry, value.workspaces, {
     executorKind: "aerie",
     executorIdentity: "legacy-aerie",
@@ -315,31 +295,6 @@ test("rejects explicit repository scope before persistence when the executor lac
   expect(value.workspaces.open(installation).count("coding_tasks")).toBe(0);
 });
 
-test("does not let an omitted scope regain write access from a read-only binding", () => {
-  const value = fixture("group-read-only-binding");
-  const installation = {
-    ...value.installation,
-    repositoryBindings: value.installation.repositoryBindings.map((binding) => ({
-      ...binding,
-      accessMode: "read_only" as const,
-    })),
-  };
-  const service = new CodingTaskService(value.registry, value.workspaces, {
-    executorKind: "runtime",
-    executorIdentity: "embedded-runtime",
-    capabilities: { repositoryScopeV1: { maxRepositories: 16 } },
-  });
-
-  expect(() => service.admit({
-    installation,
-    inbox: value.inbox,
-    agent: value.agent,
-    codingWorkspace: value.codingWorkspace,
-    admittedAt: 20,
-  })).toThrow(/explicit repository selection/u);
-  expect(value.workspaces.open(installation).count("coding_tasks")).toBe(0);
-});
-
 test("freezes an explicit selected repository set in a V2 attempt", () => {
   const value = fixture("group-multi-freeze");
   const secondaryRoot = mkdtempSync(join(tmpdir(), "voxloom-coding-repo-secondary-"));
@@ -348,27 +303,7 @@ test("freezes an explicit selected repository set in a V2 attempt", () => {
     displayName: "Secondary",
     rootPath: secondaryRoot,
   });
-  const installation = {
-    ...value.installation,
-    repositoryBindings: [
-      {
-        bindingId: "binding-default",
-        codingWorkspaceId: value.codingWorkspace.codingWorkspaceId,
-        ordinal: 0,
-        revision: 2,
-        accessMode: "controlled_write" as const,
-        isDefault: true,
-      },
-      {
-        bindingId: "binding-secondary",
-        codingWorkspaceId: secondary.codingWorkspaceId,
-        ordinal: 1,
-        revision: 3,
-        accessMode: "read_only" as const,
-        isDefault: false,
-      },
-    ],
-  };
+  const installation = value.installation;
   const service = new CodingTaskService(value.registry, value.workspaces, {
     executorKind: "runtime",
     executorIdentity: "embedded-runtime",
@@ -402,16 +337,16 @@ test("freezes an explicit selected repository set in a V2 attempt", () => {
       defaultRepositoryId: value.codingWorkspace.codingWorkspaceId,
       repositories: [
         {
-          bindingId: "binding-default",
-          bindingRevision: 2,
+          bindingId: `workspace:${value.codingWorkspace.codingWorkspaceId}`,
+          bindingRevision: 1,
           codingWorkspaceId: value.codingWorkspace.codingWorkspaceId,
           codingWorkspaceRevision: value.codingWorkspace.revision,
           accessMode: "controlled_write",
           displayName: value.codingWorkspace.displayName,
         },
         {
-          bindingId: "binding-secondary",
-          bindingRevision: 3,
+          bindingId: `workspace:${secondary.codingWorkspaceId}`,
+          bindingRevision: 1,
           codingWorkspaceId: secondary.codingWorkspaceId,
           codingWorkspaceRevision: secondary.revision,
           accessMode: "read_only",
@@ -438,20 +373,7 @@ test("allows a selected task default that differs from the installation default"
     displayName: "Secondary",
     rootPath: secondaryRoot,
   });
-  const installation = {
-    ...value.installation,
-    repositoryBindings: [
-      ...value.installation.repositoryBindings,
-      {
-        bindingId: "binding-secondary-default",
-        codingWorkspaceId: secondary.codingWorkspaceId,
-        ordinal: 1,
-        revision: 1,
-        accessMode: "controlled_write" as const,
-        isDefault: false,
-      },
-    ],
-  };
+  const installation = value.installation;
   const task = new CodingTaskService(value.registry, value.workspaces, {
     executorKind: "runtime",
     executorIdentity: "embedded-runtime",
@@ -489,27 +411,7 @@ test("executes one Runtime parent with the exact frozen repository scope", async
     displayName: "Secondary",
     rootPath: secondaryRoot,
   });
-  const installation = {
-    ...value.installation,
-    repositoryBindings: [
-      {
-        bindingId: "binding-default",
-        codingWorkspaceId: value.codingWorkspace.codingWorkspaceId,
-        ordinal: 0,
-        revision: 1,
-        accessMode: "controlled_write" as const,
-        isDefault: true,
-      },
-      {
-        bindingId: "binding-secondary",
-        codingWorkspaceId: secondary.codingWorkspaceId,
-        ordinal: 1,
-        revision: 1,
-        accessMode: "read_only" as const,
-        isDefault: false,
-      },
-    ],
-  };
+  const installation = value.installation;
   const capabilities = { repositoryScopeV1: { maxRepositories: 16 } };
   const task = new CodingTaskService(value.registry, value.workspaces, {
     executorKind: "runtime",
@@ -707,27 +609,7 @@ test("read-only governance denials keep a Runtime-completed run and its answer",
     displayName: "Secondary",
     rootPath: secondaryRoot,
   });
-  const installation = {
-    ...value.installation,
-    repositoryBindings: [
-      {
-        bindingId: "binding-default",
-        codingWorkspaceId: value.codingWorkspace.codingWorkspaceId,
-        ordinal: 0,
-        revision: 1,
-        accessMode: "read_only" as const,
-        isDefault: true,
-      },
-      {
-        bindingId: "binding-secondary",
-        codingWorkspaceId: secondary.codingWorkspaceId,
-        ordinal: 1,
-        revision: 1,
-        accessMode: "read_only" as const,
-        isDefault: false,
-      },
-    ],
-  };
+  const installation = value.installation;
   const capabilities = { repositoryScopeV1: { maxRepositories: 16 } };
   const task = new CodingTaskService(value.registry, value.workspaces, {
     executorKind: "runtime",
@@ -1125,83 +1007,6 @@ test("losing a repository lease cancels the active parent Run", async () => {
     repositoryIdentities: [value.codingWorkspace.rootPath],
     owner: "replacement-owner",
   });
-});
-
-test("rejects a continuation when one frozen repository binding revision changed", () => {
-  const value = fixture("group-multi-retry-revoked");
-  const secondaryRoot = mkdtempSync(join(tmpdir(), "voxloom-coding-repo-secondary-"));
-  roots.push(secondaryRoot);
-  const secondary = value.registry.createCodingWorkspace({
-    displayName: "Secondary",
-    rootPath: secondaryRoot,
-  });
-  const repositoryBindings = [
-    {
-      bindingId: "binding-default",
-      codingWorkspaceId: value.codingWorkspace.codingWorkspaceId,
-      ordinal: 0,
-      revision: 1,
-      accessMode: "controlled_write" as const,
-      isDefault: true,
-    },
-    {
-      bindingId: "binding-secondary",
-      codingWorkspaceId: secondary.codingWorkspaceId,
-      ordinal: 1,
-      revision: 1,
-      accessMode: "read_only" as const,
-      isDefault: false,
-    },
-  ];
-  const installation = { ...value.installation, repositoryBindings };
-  const service = new CodingTaskService(value.registry, value.workspaces, {
-    executorKind: "runtime",
-    executorIdentity: "embedded-runtime",
-    capabilities: { repositoryScopeV1: { maxRepositories: 16 } },
-  });
-  const task = service.admit({
-    installation,
-    inbox: value.inbox,
-    agent: value.agent,
-    codingWorkspace: value.codingWorkspace,
-    repositories: [
-      {
-        codingWorkspaceId: value.codingWorkspace.codingWorkspaceId,
-        accessMode: "controlled_write",
-      },
-      { codingWorkspaceId: secondary.codingWorkspaceId, accessMode: "read_only" },
-    ],
-    defaultRepositoryId: value.codingWorkspace.codingWorkspaceId,
-    admittedAt: 20,
-  });
-  value.registry.claimCodingTask("old-worker", 25, 1_000);
-  const store = value.workspaces.open(installation);
-  const failed = store.transitionCodingTask({
-    taskId: task.taskId,
-    expectedRevision: task.revision,
-    expectedStatus: "queued",
-    nextStatus: "failed",
-    updatedAt: 30,
-    eventType: "execution.failed",
-    detail: {},
-    patch: { errorText: "retry", completedAt: 30 },
-  });
-  value.registry.completeCodingTaskSchedule(task.taskId, "failed", 30);
-
-  expect(() => service.requestRetry({
-    installation: {
-      ...installation,
-      repositoryBindings: repositoryBindings.map((binding) =>
-        binding.bindingId === "binding-secondary"
-          ? { ...binding, revision: binding.revision + 1 }
-          : binding
-      ),
-    },
-    taskId: task.taskId,
-    expectedRevision: failed.revision,
-    now: 40,
-  })).toThrow(/repository scope authority changed/u);
-  expect(store.listCodingTaskAttempts(task.taskId)).toHaveLength(1);
 });
 
 test("migrates existing coding tasks to the runtime executor identity", () => {

@@ -647,34 +647,15 @@ test("exposes revision-checked lifecycle actions", async () => {
     revision: createdAgent.revision + 1,
   });
 
-  const createdWorkspace = await fetch(
-    `${console.origin}/api/admin/v1/coding-workspaces`,
-    {
-      method: "POST",
+  // R12: coding workspaces are no longer configuration; their routes are gone.
+  for (const [method, path] of [["GET", "coding-workspaces"], ["POST", "coding-workspaces"], ["POST", "coding-workspaces/00000000-0000-4000-8000-000000000001/disable"]] as const) {
+    const gone = await fetch(`${console.origin}/api/admin/v1/${path}`, {
+      method,
       headers: headers(console.origin),
-      body: JSON.stringify({
-        displayName: "Lifecycle Workspace",
-        rootPath: value.root,
-      }),
-    },
-  ).then(async (response) => await response.json()) as {
-    codingWorkspaceId: string;
-    enabled: boolean;
-    revision: number;
-  };
-  const disabledWorkspaceResponse = await fetch(
-    `${console.origin}/api/admin/v1/coding-workspaces/${createdWorkspace.codingWorkspaceId}/disable`,
-    {
-      method: "POST",
-      headers: headers(console.origin),
-      body: JSON.stringify({ expectedRevision: createdWorkspace.revision }),
-    },
-  );
-  expect(disabledWorkspaceResponse.status).toBe(200);
-  expect(await disabledWorkspaceResponse.json()).toMatchObject({
-    enabled: false,
-    revision: createdWorkspace.revision + 1,
-  });
+      ...(method === "POST" ? { body: JSON.stringify({ displayName: "x", rootPath: value.root, expectedRevision: 1 }) } : {}),
+    });
+    expect(gone.status).toBe(404);
+  }
 });
 
 test("edits and confirms installation-scoped knowledge through the API", async () => {
@@ -713,7 +694,6 @@ test("edits and confirms installation-scoped knowledge through the API", async (
     agentId: agent.agentId,
     agentRevisionPolicy: "follow_latest",
     pinnedAgentRevision: null,
-    codingWorkspaceId: null,
     expectedRevision: null,
   });
   const candidate = new DynamicKnowledgeService(
@@ -798,7 +778,6 @@ test("returns the knowledge import failure instead of a generic error", async ()
     agentId: agent.agentId,
     agentRevisionPolicy: "follow_latest",
     pinnedAgentRevision: null,
-    codingWorkspaceId: null,
     expectedRevision: null,
   });
   workspaces.close();
@@ -873,12 +852,23 @@ test("binds dream overrides and serves the dream journal through the API", async
       agentId: agent.agentId,
       agentRevisionPolicy: "follow_latest",
       pinnedAgentRevision: null,
-      codingWorkspaceId: null,
       dreamTimeOverride: "25:00",
       expectedRevision: null,
     }),
   });
   expect(invalid.status).toBe(400);
+  // R12: the removed repository fields are rejected by the strict bind schema.
+  for (const extra of [{ codingWorkspaceId: null }, { codingWorkspaceId: "00000000-0000-4000-8000-000000000001" }, { repositoryBindings: [] }]) {
+    const removed = await fetch(`${console.origin}/api/admin/v1/installations/bind`, {
+      method: "POST",
+      headers: headers(console.origin),
+      body: JSON.stringify({
+        connectionId: "dream-channel", conversationId: "dream-group", agentId: agent.agentId,
+        agentRevisionPolicy: "follow_latest", pinnedAgentRevision: null, dreamTimeOverride: "none", expectedRevision: null, ...extra,
+      }),
+    });
+    expect(removed.status).toBe(400);
+  }
 
   const boundResponse = await fetch(`${console.origin}/api/admin/v1/installations/bind`, {
     method: "POST",
@@ -889,7 +879,6 @@ test("binds dream overrides and serves the dream journal through the API", async
       agentId: agent.agentId,
       agentRevisionPolicy: "follow_latest",
       pinnedAgentRevision: null,
-      codingWorkspaceId: null,
       dreamTimeOverride: "none",
       expectedRevision: null,
     }),
@@ -913,8 +902,7 @@ test("binds dream overrides and serves the dream journal through the API", async
         agentId: agent.agentId,
         agentRevisionPolicy: "follow_latest",
         pinnedAgentRevision: null,
-        codingWorkspaceId: null,
-        dreamTimeOverride: "07:15",
+          dreamTimeOverride: "07:15",
       }),
     },
   );

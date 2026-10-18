@@ -91,9 +91,7 @@ test("coding result feedback links delivery, attempt, and immutable result", asy
   );
   const inbox = fixture.registry.getInbox(inboxId)!;
   const agent = fixture.registry.getAgent(installation.agentId)!;
-  const workspace = fixture.registry.getCodingWorkspace(
-    installation.codingWorkspaceId!,
-  )!;
+  const workspace = fixture.codingWorkspaceOf(installation);
   const legacy = new CodingTaskService(
     fixture.registry,
     fixture.workspaceManager,
@@ -272,9 +270,7 @@ test("failure-card feedback links null result and creates no knowledge hint", as
   );
   const inbox = fixture.registry.getInbox(inboxId)!;
   const agent = fixture.registry.getAgent(installation.agentId)!;
-  const workspace = fixture.registry.getCodingWorkspace(
-    installation.codingWorkspaceId!,
-  )!;
+  const workspace = fixture.codingWorkspaceOf(installation);
   const legacy = new CodingTaskService(
     fixture.registry,
     fixture.workspaceManager,

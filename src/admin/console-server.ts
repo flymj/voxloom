@@ -14,7 +14,6 @@ import {
 } from "node:fs";
 import { basename, join } from "node:path";
 import { z } from "zod";
-import { repositoryBindingsInputSchema } from "./repository-bindings.ts";
 import { handleOpsAdminRequest, isOpsAdminPath } from "./ops-admin-api.ts";
 import { RunLogStore } from "../runtime/run-log-store.ts";
 import { OpsRuntimeServices } from "../ops/runtime-services.ts";
@@ -75,6 +74,7 @@ import { createChannelStreamingPorts } from "./channel-streaming-ports.ts";
 import { ChannelTaskLedger, PLATFORM_OWNER_ACCOUNT_ID } from "../accounts/personal-tools/channel-ledger.ts";
 import { collectPlatformRooms } from "./platform-rooms.ts";
 import { collectPlatformHealth, type PersonalHealthPort } from "./platform-health.ts";
+import { logDroppedRepositoryBindings } from "./repository-bindings-notice.ts";
 import { createSchedulesPort } from "../accounts/personal-tools/schedule-views.ts";
 import { PersonalScheduleHost } from "../accounts/personal-tools/schedule-host.ts";
 import { loadTenantAgentDefinition, resolveDispatchModel } from "../accounts/personal-tools/agent-run.ts";
@@ -83,6 +83,7 @@ import { migrateLegacyChannelTaskUsers, readSettings } from "../config/settings.
 import { mcpToolRefLevel } from "../mcp/servers.ts";
 import { mcpCredentialView } from "../mcp/credential-view.ts";
 import { readSharedSkillSourceHosts } from "../config/skill-source-hosts.ts";
+import { readSharedGitHosts } from "../config/git-hosts.ts";
 import { readSharedSkillRoots, SkillRootError, skillRootFailure } from "../config/skill-roots.ts";
 import { browseSkillRootDirectories, parseSkillRootBrowseQuery, SkillRootBrowseError } from "../skills/skill-root-browser.ts";
 import { createDwsProviderRuntime } from "../accounts/personal-tools/provider-runtime.ts";
@@ -340,6 +341,12 @@ const settingsPatchSchema = z.object({
   }).strict()).max(16).optional(),
   // Operator-only platform whitelist of Skill link hosts (normalized and validated by writeSettings).
   skillSourceHosts: z.array(z.string().max(253)).max(32).optional(),
+  // R12 (operator only): hosts a run's shell may clone from / push to, and the repository cache limits.
+  gitHosts: z.array(z.string().max(253)).max(32).optional(),
+  repoCache: z.object({
+    maxBytes: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER).optional(),
+    maxAgeDays: z.number().int().min(0).max(36_500).optional(),
+  }).strict().optional(),
 }).strict();
 const integrationsPatchSchema = z.object({
   qcaEndpoint: z.string().trim().max(2_000).optional(),
@@ -393,10 +400,6 @@ const providerImportSchema = z.object({
   deleteModelIds: z.array(z.string().trim().min(1).max(200)).max(4096)
     .refine(items => new Set(items).size === items.length, "Model IDs must be unique").optional(),
 }).strict().refine(value => (value.syncToken === undefined) === (value.deleteModelIds === undefined), "Sync token and deletion choices must be supplied together");
-const codingWorkspaceCreateSchema = z.object({
-  displayName: z.string().trim().min(1).max(200),
-  rootPath: z.string().trim().min(1).max(4_096),
-}).strict();
 const dreamTimeOverrideFieldSchema = z
   .string()
   .regex(/^(([01]\d|2[0-3]):[0-5]\d|none)$/u)
@@ -407,8 +410,6 @@ const bindSchema = z.object({
   agentId: z.string().uuid(),
   agentRevisionPolicy: z.enum(["follow_latest", "pinned"]),
   pinnedAgentRevision: z.number().int().positive().nullable(),
-  codingWorkspaceId: z.string().uuid().nullable().optional(),
-  repositoryBindings: repositoryBindingsInputSchema.optional(),
   dreamTimeOverride: dreamTimeOverrideFieldSchema.default(null),
   expectedRevision: z.number().int().positive().nullable(),
 }).strict();
@@ -417,8 +418,6 @@ const rebindSchema = z.object({
   agentId: z.string().uuid(),
   agentRevisionPolicy: z.enum(["follow_latest", "pinned"]),
   pinnedAgentRevision: z.number().int().positive().nullable(),
-  codingWorkspaceId: z.string().uuid().nullable().optional(),
-  repositoryBindings: repositoryBindingsInputSchema.optional(),
   dreamTimeOverride: dreamTimeOverrideFieldSchema.optional(),
 }).strict();
 const revisionSchema = z.object({
@@ -613,6 +612,8 @@ export async function startAdminConsole(options: {
   const registry = Registry.open(options.paths.registryDb);
   // R7: legacy `channelTaskUsers` become task-permission rows once, then the key is dropped (idempotent).
   try { migrateLegacyChannelTaskUsers(options.paths, registry.accounts()); } catch (error) { console.warn("VoxLoom channel_task_users_migration_failed", error instanceof Error ? error.message : error); }
+  // R12: repository bindings are gone; say once (marker row in the audit table) which conversations used to have one.
+  try { logDroppedRepositoryBindings(registry); } catch { /* the notice is also computed read-only for the 需要处理 page */ }
   const workspaces = new WorkspaceManager(options.paths.workspacesDir);
   const credentials = CredentialStore.open(options.paths.credentialsFile);
   // Board task archives live under the account data root and are written only by
@@ -641,6 +642,7 @@ export async function startAdminConsole(options: {
     if (runtimeHost === null) {
       runtimeHost = await RuntimeHost.start({
         rootProcessRole:"console",
+        gitCredentialPolicy: true,
         paths: options.paths,
         sessionStore: registry,
         workspaces,
@@ -904,7 +906,7 @@ export async function startAdminConsole(options: {
     let agentResolver: PersonalAgentResolver | null = null;
     if (!accountContext.worker) {
       // One definition of "the Agents this person may use": grants of their groups plus their own (the PZone directory is separate).
-      accountContext.health = () => collectPlatformHealth({ accounts: registry.accounts(), paths: options.paths, ...(accountContext.healthPersonal === undefined ? {} : { personal: accountContext.healthPersonal }) });
+      accountContext.health = () => collectPlatformHealth({ accounts: registry.accounts(), paths: options.paths, host: registry, ...(accountContext.healthPersonal === undefined ? {} : { personal: accountContext.healthPersonal }) });
       accountContext.rooms = () => collectPlatformRooms({ accounts: registry.accounts(), paths: options.paths });
       const agentCatalog = accountContext.catalog = new AgentCatalog(options.paths, registry.accounts());
       const resolver = agentResolver = new PersonalAgentResolver(agentCatalog, registry.accounts());
@@ -1827,7 +1829,7 @@ export function disabledRouteFeature(path: string): Feature | null {
     [/^\/api\/admin\/v1\/announcements(\/|$)/u, "announcements"],
     [/^\/api\/admin\/v1\/(routines|routine-jobs)(\/|$)/u, "routines"],
     [/^\/api\/admin\/v1\/qca(\/|$)/u, "qca"],
-    [/^\/api\/admin\/v1\/(coding|coding-workspaces|nodes|workspace-pools|jobs|leases)(\/|$)/u, "coding-pipeline"],
+    [/^\/api\/admin\/v1\/(coding|nodes|workspace-pools|jobs|leases)(\/|$)/u, "coding-pipeline"],
     [/^\/api\/auth\/v1\/teams(\/|$)/u, "teams"],
   ];
   for (const [pattern, feature] of rules) if (pattern.test(path) && !featureEnabled(feature)) return feature;
@@ -2148,13 +2150,13 @@ async function routeRequest(
   if (request.method === "GET" && path === "/api/admin/v1/settings") {
     const settings = admin.settings();
     // Live validation result per configured Skill root, so the settings page can flag roots that went stale.
-    return jsonResponse(200, { ...settings, ...(accountWorker ? { skillSourceHosts: readSharedSkillSourceHosts() } : {}), workspaceSandbox: workspaceSandboxState(), ...(accountWorker ? { sharedSkillRoots: readSharedSkillRoots() } : {}), skillRootStatus: settings.skillRoots.map((root) => ({
+    return jsonResponse(200, { ...settings, ...(accountWorker ? { skillSourceHosts: readSharedSkillSourceHosts(), gitHosts: readSharedGitHosts() } : {}), workspaceSandbox: workspaceSandboxState(), ...(accountWorker ? { sharedSkillRoots: readSharedSkillRoots() } : {}), skillRootStatus: settings.skillRoots.map((root) => ({
       id: root.id, ...(() => { const code = skillRootFailure(dataRoot, root.path, { accountWorker, sharedRoot: true }); return code === null ? { ok: true } : { ok: false, error: code }; })(),
     })) });
   }
   if (request.method === "PATCH" && path === "/api/admin/v1/settings") {
     const body = await requestBody(request);
-    if (accountWorker && body !== null && typeof body === "object" && (Object.hasOwn(body, "skillRoots") || Object.hasOwn(body, "skillSourceHosts") || Object.hasOwn(body, "isolation"))) {
+    if (accountWorker && body !== null && typeof body === "object" && (Object.hasOwn(body, "skillRoots") || Object.hasOwn(body, "skillSourceHosts") || Object.hasOwn(body, "gitHosts") || Object.hasOwn(body, "repoCache") || Object.hasOwn(body, "isolation"))) {
       return jsonResponse(403, { code: "operator_required", message: "Skill directory and isolation configuration require operator access." });
     }
     // Coding-brief timing is operator-managed; participants have no UI for it (spec 2026-10-16 decision 3).
@@ -2881,25 +2883,6 @@ async function routeRequest(
         ? admin.confirmDynamicKnowledge(input)
         : admin.rejectDynamicKnowledge(input),
     );
-  }
-  if (request.method === "GET" && path === "/api/admin/v1/coding-workspaces") {
-    return jsonResponse(200, admin.listCodingWorkspaces());
-  }
-  if (request.method === "POST" && path === "/api/admin/v1/coding-workspaces") {
-    return jsonResponse(201, admin.createCodingWorkspace(
-      codingWorkspaceCreateSchema.parse(await requestBody(request)),
-    ));
-  }
-  const codingWorkspaceAction = path.match(
-    /^\/api\/admin\/v1\/coding-workspaces\/([^/]+)\/(enable|disable)$/u,
-  );
-  if (codingWorkspaceAction !== null && request.method === "POST") {
-    const body = revisionSchema.parse(await requestBody(request));
-    return jsonResponse(200, admin.setCodingWorkspaceEnabled(
-      decodeURIComponent(codingWorkspaceAction[1]!),
-      codingWorkspaceAction[2] === "enable",
-      body.expectedRevision,
-    ));
   }
   if (request.method === "GET" && path === "/api/admin/v1/tasks") {
     const installationId = url.searchParams.get("installationId");

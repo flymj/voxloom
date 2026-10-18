@@ -362,11 +362,7 @@ export class CodingTaskService {
     if (!agent.enabled || !featureEnabled("coding-pipeline")) {
       throw new Error("Agent does not grant coding capability");
     }
-    if (
-      !codingWorkspace.enabled ||
-      (input.repositories === undefined &&
-        installation.codingWorkspaceId !== codingWorkspace.codingWorkspaceId)
-    ) {
+    if (!codingWorkspace.enabled) {
       throw new Error("installation has no active coding workspace");
     }
     const taskId = codingTaskIdForInbox(inbox.inboxId);
@@ -1119,19 +1115,10 @@ export class CodingTaskService {
     requiresWrite?: boolean;
   }): SelectedCodingRepository[] {
     if (input.repositories === undefined) {
-      const bindings = input.installation.repositoryBindings;
-      if (
-        bindings.length !== 1 ||
-        bindings[0]?.codingWorkspaceId !== input.codingWorkspace.codingWorkspaceId ||
-        bindings[0]?.accessMode !== "controlled_write"
-      ) {
-        throw new Error(
-          "an explicit repository selection is required for multiple or read-only bindings",
-        );
-      }
+      // R12: no installation binding exists; the task's own workspace record is the authority.
       return [{
-        bindingId: bindings[0].bindingId,
-        bindingRevision: bindings[0].revision,
+        bindingId: `workspace:${input.codingWorkspace.codingWorkspaceId}`,
+        bindingRevision: input.codingWorkspace.revision,
         workspace: input.codingWorkspace,
         rootDigest: sha256Text(realpathSync(input.codingWorkspace.rootPath)),
         accessMode: input.requiresWrite === false ? "read_only" : "controlled_write",
@@ -1155,18 +1142,6 @@ export class CodingTaskService {
     if (input.codingWorkspace.codingWorkspaceId !== defaultRepositoryId) {
       throw new Error("coding repository scope default differs from the compatibility workspace");
     }
-    const repositoryBindings = (
-      input.installation as ConversationInstallation & {
-        repositoryBindings?: readonly {
-          bindingId: string;
-          codingWorkspaceId: string;
-          ordinal: number;
-          revision: number;
-          accessMode: "read_only" | "controlled_write";
-          isDefault: boolean;
-        }[];
-      }
-    ).repositoryBindings ?? [];
     const seenIds = new Set<string>();
     const seenRoots = new Set<string>();
     const selected = input.repositories.map((requested) => {
@@ -1174,18 +1149,6 @@ export class CodingTaskService {
         throw new Error("coding repository scope contains duplicate repositories");
       }
       seenIds.add(requested.codingWorkspaceId);
-      const binding = repositoryBindings.find((item) =>
-        item.codingWorkspaceId === requested.codingWorkspaceId
-      );
-      if (binding === undefined) {
-        throw new Error("coding repository scope is not bound to this installation");
-      }
-      if (
-        requested.accessMode === "controlled_write" &&
-        binding.accessMode !== "controlled_write"
-      ) {
-        throw new Error("coding repository scope exceeds its binding access ceiling");
-      }
       const workspace = this.schedule.getCodingWorkspace?.(requested.codingWorkspaceId);
       if (workspace === null || workspace === undefined || !workspace.enabled) {
         throw new Error("coding repository scope contains an unavailable workspace");
@@ -1196,8 +1159,8 @@ export class CodingTaskService {
       }
       seenRoots.add(canonicalRoot);
       return {
-        bindingId: binding.bindingId,
-        bindingRevision: binding.revision,
+        bindingId: `workspace:${workspace.codingWorkspaceId}`,
+        bindingRevision: workspace.revision,
         workspace,
         rootDigest: sha256Text(canonicalRoot),
         accessMode: requested.accessMode,
@@ -2453,16 +2416,9 @@ export class CodingTaskService {
   ): ResolvedFrozenCodingRepository[] {
     const scope = permission.repositoryScope;
     if (scope === undefined) return [];
-    const bindings = installation.repositoryBindings;
     return scope.repositories.map((frozen) => {
-      const binding = bindings.find((item) => item.bindingId === frozen.bindingId);
       const workspace = this.schedule.getCodingWorkspace?.(frozen.codingWorkspaceId);
       if (
-        binding === undefined ||
-        binding.codingWorkspaceId !== frozen.codingWorkspaceId ||
-        binding.revision !== frozen.bindingRevision ||
-        (frozen.accessMode === "controlled_write" &&
-          binding.accessMode !== "controlled_write") ||
         workspace === null ||
         workspace === undefined ||
         !workspace.enabled ||

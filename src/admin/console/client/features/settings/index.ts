@@ -122,7 +122,7 @@ export function createSettingsPage(ctx: FeatureContext): FeaturePage {
           const data = record(await ctx.request("/settings"));
           if (!current() || ticket !== loadEpoch || target !== category) return;
           // Authenticated URLs are write-only drafts, never retained in page state.
-          settings = { schemaVersion: data.schemaVersion, webAccessEnabled: data.webAccessEnabled === true, endpoint: endpoint(data.knowloomMcpUrl), knowloomConfigured: string(data.knowloomMcpUrl).trim().length > 0, maxConcurrentInbox: data.maxConcurrentInbox, codingBriefTimeoutMs: data.codingBriefTimeoutMs, codingBriefSettlementMarginMs: data.codingBriefSettlementMarginMs, workspaceWriteWithoutSandbox: data.workspaceWriteWithoutSandbox === true, workspaceSandbox: string(data.workspaceSandbox), autoProvisionEnabled: record(data.dingtalkAutoProvision).enabled !== false, autoProvisionCap: typeof record(data.dingtalkAutoProvision).maxAccountsPerCorp === "number" ? record(data.dingtalkAutoProvision).maxAccountsPerCorp : null, isolationMode: record(data.isolation).mode === "dedicated_executors" ? "dedicated_executors" : "shared_host", isolationLocalExecution: record(data.isolation).localExecution === "disabled" ? "disabled" : "allowed" };
+          settings = { schemaVersion: data.schemaVersion, webAccessEnabled: data.webAccessEnabled === true, endpoint: endpoint(data.knowloomMcpUrl), knowloomConfigured: string(data.knowloomMcpUrl).trim().length > 0, maxConcurrentInbox: data.maxConcurrentInbox, codingBriefTimeoutMs: data.codingBriefTimeoutMs, codingBriefSettlementMarginMs: data.codingBriefSettlementMarginMs, workspaceWriteWithoutSandbox: data.workspaceWriteWithoutSandbox === true, workspaceSandbox: string(data.workspaceSandbox), autoProvisionEnabled: record(data.dingtalkAutoProvision).enabled !== false, autoProvisionCap: typeof record(data.dingtalkAutoProvision).maxAccountsPerCorp === "number" ? record(data.dingtalkAutoProvision).maxAccountsPerCorp : null, isolationMode: record(data.isolation).mode === "dedicated_executors" ? "dedicated_executors" : "shared_host", isolationLocalExecution: record(data.isolation).localExecution === "disabled" ? "disabled" : "allowed", gitHosts: strings(data.gitHosts), repoCacheMaxBytes: typeof record(data.repoCache).maxBytes === "number" ? record(data.repoCache).maxBytes : null, repoCacheMaxAgeDays: typeof record(data.repoCache).maxAgeDays === "number" ? record(data.repoCache).maxAgeDays : null };
         }
         if (target === "account") { /* static links to 我的账号 */ }
         else if (operator ? target === "settings" : target === "web") { await readIntegrations(ticket); if (!current() || ticket !== loadEpoch || target !== category) return; }
@@ -448,6 +448,41 @@ export function createSettingsPage(ctx: FeatureContext): FeaturePage {
       finally { acting = false; }
     });
   }
+  /** R12: operator row — hosts a run's shell may clone from or push to, and the repository checkout cache limits. */
+  function gitReposRow() {
+    const box = el("div", "settings-git-hosts");
+    const hosts = input("setting-git-hosts", Array.isArray(settings.gitHosts) ? (settings.gitHosts as string[]).join(", ") : "");
+    hosts.placeholder = "github.com, gitlab.com";
+    const gib = 1024 ** 3;
+    const maxGib = input("setting-repo-cache-max-gib", typeof settings.repoCacheMaxBytes === "number" ? String(Math.round((settings.repoCacheMaxBytes as number) / gib * 100) / 100) : "");
+    const maxDays = input("setting-repo-cache-max-age-days", typeof settings.repoCacheMaxAgeDays === "number" ? String(settings.repoCacheMaxAgeDays) : "");
+    maxGib.inputMode = "decimal"; maxDays.inputMode = "numeric";
+    box.append(
+      field("允许的仓库主机（gitHosts）", hosts, "逗号分隔，最多 32 个；Agent 的 shell 只能从这些主机克隆或推送，本地路径与 file:// 不受限制。下一次运行生效。"),
+      button("保存主机", () => {
+        const list = hosts.value.split(/[,\s]+/u).map(item => item.trim().toLowerCase()).filter(Boolean);
+        if (list.length > 32 || list.some(item => !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$/u.test(item)) || new Set(list).size !== list.length) { message.textContent = "主机须为不重复的小写域名，最多 32 个。"; return; }
+        void patchSetting({ gitHosts: list }, list.length === 0 ? "清空后，Agent 的 shell 不能访问任何远程仓库主机。确认保存？" : undefined);
+      }),
+      field("仓库检出缓存上限（GiB）", maxGib, "Agent 工作目录 projects/ 下的检出总大小；超出后按最近使用从旧到新清理，有未提交改动的检出不会被清理。"),
+      field("仓库检出保留天数", maxDays, "超过天数未使用的检出会被清理（每小时检查一次）。0 表示不按时间清理。"),
+      button("保存缓存设置", () => {
+        const g = Number(maxGib.value.trim()), d = Number(maxDays.value.trim());
+        if (maxGib.value.trim() === "" || !Number.isFinite(g) || g < 0 || g > 1_000_000 || maxDays.value.trim() === "" || !Number.isInteger(d) || d < 0 || d > 36_500) { message.textContent = "请填写有效的缓存上限（GiB）和保留天数。"; return; }
+        void patchSetting({ repoCache: { maxBytes: Math.round(g * gib), maxAgeDays: d } });
+      }));
+    return box;
+  }
+  async function patchSetting(patch: Record<string, unknown>, impact?: string) {
+    await transition(async () => {
+      const epoch = editorEpoch; acting = true;
+      try {
+        await write("/settings", patch, "PATCH", epoch, impact);
+        guard(epoch); await load(false); guard(epoch); render();
+      } catch (error) { if (current()) { message.textContent = reason(error, "操作结果未确认，请重新读取。"); render(); } }
+      finally { acting = false; }
+    });
+  }
   const sandboxLabels: Record<string, string> = { active: "已启用", available: "可用未启用", unavailable: "不可用", off: "未启用" };
   function workspaceWriteRow() {
     const box = el("div", "settings-workspace-write");
@@ -528,7 +563,7 @@ export function createSettingsPage(ctx: FeatureContext): FeaturePage {
     } else if (category === "settings") {
       const skillSources = el("p", "hint acct-web-note");
       skillSources.append("Skill 来源主机与发现目录（skillRoots / skillSourceHosts）在 供给 → Skill 库 中维护：", button("前往 Skill 库", () => { if (current()) ctx.navigate("#supply/skill-library"); }, "text-btn"));
-      content.append(heading("并发与编程简报"), formHost, heading("沙箱"), workspaceWriteRow(), heading("钉钉帐号"), autoProvisionRow(), heading("隔离"), isolationRow(), heading("知识服务地址"), knowloomBlock(), heading("QCA 执行器"), qcaBlock(), heading("Skill 来源"), skillSources);
+      content.append(heading("并发与编程简报"), formHost, heading("沙箱"), workspaceWriteRow(), heading("钉钉帐号"), autoProvisionRow(), heading("隔离"), isolationRow(), heading("代码仓库主机"), gitReposRow(), heading("知识服务地址"), knowloomBlock(), heading("QCA 执行器"), qcaBlock(), heading("Skill 来源"), skillSources);
       if (!form) settingsForm();
     } else if (category === "account") {
       const link = el("p", "hint acct-web-note");

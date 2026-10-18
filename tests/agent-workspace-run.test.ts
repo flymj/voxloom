@@ -1,5 +1,6 @@
 import { afterEach, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -8,6 +9,8 @@ import { resolvePaths } from "../src/config/paths.ts";
 import { writeSettings } from "../src/config/settings.ts";
 import { Dispatcher } from "../src/dispatch/dispatcher.ts";
 import type { AgentWorkspaceDirectory } from "../src/domain.ts";
+import { PersonalTraceStore } from "../src/trace/trace-store.ts";
+import { GIT_POLICY_CONFIG_TEXT } from "../src/workspaces/git-policy.ts";
 import { makeDispatchFixture } from "./helpers/dispatch-fixture.ts";
 
 const scratch: string[] = [];
@@ -105,14 +108,15 @@ test("mixed access modes are preserved", async () => {
   expect(call.requestedCapabilities).toEqual(["read", "write"]);
 });
 
-test("a bound coding workspace keeps its existing behaviour", async () => {
+test("R12: a leftover coding workspace record no longer redirects the run; the Agent home stays the root", async () => {
   const context = setup({ allowWrite: true, bound: true });
   const call = await run(context);
   expect(call.requestedCapabilities).toEqual(["read", "write"]);
-  expect(call.repositoryRoot).toBeDefined();
-  expect(call.repositoryRoot).not.toContain("agent-homes");
-  expect(call.repositories).toBeUndefined();
-  expect(existsSync(home(context))).toBe(false);
+  expect(call.repositoryRoot).toBe(realpathSync(home(context)));
+  expect(call.repositories).toEqual([
+    { repositoryId: "agent-home", rootPath: realpathSync(home(context)), accessMode: "controlled_write" },
+  ]);
+  expect(existsSync(home(context))).toBe(true);
 });
 
 test("an Agent whose directories are all read-only gets ['read'] and traces workspace {dirs, write:false}", async () => {
@@ -149,4 +153,57 @@ test("isolation.localExecution=disabled forces ['read'] even with a read_write d
   await new Dispatcher({ ...context.fixture.dependencies, paths: context.paths, localExecutionDisabled: true }).tick(1_000);
   expect(context.fixture.runtime.calls).toHaveLength(1);
   expect(context.fixture.runtime.calls[0]!.requestedCapabilities).toEqual(["read"]);
+});
+
+function remoteCheckout(projects: string, relative: string, remote: string) {
+  const path = join(projects, relative);
+  mkdirSync(path, { recursive: true });
+  const env = { PATH: process.env.PATH ?? "", GIT_CONFIG_GLOBAL: "/dev/null" };
+  expect(spawnSync("git", ["init", "-q", "-b", "main", path], { env }).status).toBe(0);
+  expect(spawnSync("git", ["remote", "add", "origin", remote], { cwd: path, env }).status).toBe(0);
+}
+
+test("R12: a writable run carries the repository rules and the managed gitconfig, and run settle audits checkouts against gitHosts", async () => {
+  const context = setup({ allowWrite: true });
+  writeSettings(context.paths, { gitHosts: ["github.com"] });
+  const homeDir = home(context);
+  mkdirSync(homeDir, { recursive: true });
+  remoteCheckout(join(homeDir, "projects"), "github.com/acme/app", "https://github.com/acme/app.git");
+  remoteCheckout(join(homeDir, "projects"), "gitlab.com/org/tool", "https://gitlab.com/org/tool.git");
+  const traces = new PersonalTraceStore(context.paths.root);
+  context.fixture.acceptMention("group-a", "event-a", "clone and fix");
+  await new Dispatcher({ ...context.fixture.dependencies, paths: context.paths, trace: traces }).tick(1_000);
+  const call = context.fixture.runtime.calls[0]!;
+  const text = call.instructions.join("\n");
+  expect(call.requestedCapabilities).toEqual(["read", "write"]);
+  expect(text).toContain("仓库规则");
+  expect(text).toContain("projects/<主机>/<组织>/<仓库>");
+  expect(text).toContain(`voxloom/${call.correlationId}`);
+  expect(text).toContain("这些主机：github.com；");
+  expect(text).toContain("acode");
+  expect(text).toContain("--force");
+  expect(readFileSync(join(homeDir, ".gitconfig"), "utf8")).toBe(GIT_POLICY_CONFIG_TEXT);
+  const installation = context.fixture.registry.listInstallations()[0]!;
+  const steps = traces.readFrom({ ownerKind: "installation", ownerId: installation.installationId, fileId: call.correlationId! }).steps;
+  const audit = steps.find((step) => step.kind === "workspace.repos");
+  expect(audit).toBeDefined();
+  expect(audit!.level).toBe("warn");
+  expect(audit!.detail).toMatchObject({
+    repos: [{ repo: "github.com/acme/app" }, { repo: "gitlab.com/org/tool" }],
+    warnings: ["仓库主机 gitlab.com 不在允许列表（gitHosts）：gitlab.com/org/tool"],
+  });
+  expect(steps.map((step) => step.kind).indexOf("workspace.repos")).toBeGreaterThan(steps.map((step) => step.kind).indexOf("run.settled"));
+});
+
+test("R12: a read-only run has no repository rules, no managed gitconfig and no repo audit", async () => {
+  const context = setup({ allowWrite: false });
+  const traces = new PersonalTraceStore(context.paths.root);
+  context.fixture.acceptMention("group-a", "event-a", "look around");
+  await new Dispatcher({ ...context.fixture.dependencies, paths: context.paths, trace: traces }).tick(1_000);
+  const call = context.fixture.runtime.calls[0]!;
+  expect(call.instructions.join("\n")).not.toContain("仓库规则");
+  expect(existsSync(join(home(context), ".gitconfig"))).toBe(false);
+  const installation = context.fixture.registry.listInstallations()[0]!;
+  const steps = traces.readFrom({ ownerKind: "installation", ownerId: installation.installationId, fileId: call.correlationId! }).steps;
+  expect(steps.some((step) => step.kind === "workspace.repos")).toBe(false);
 });

@@ -17,7 +17,6 @@ import { createInstallationsPage } from "./features/installations/index.ts";
 import { createRobotsPage } from "./features/robots/index.ts";
 import { createPlatformKnowledgePage } from "./features/knowledge/platform.ts";
 import { createManagedKnowledgePage } from "./features/managed-knowledge/index.ts";
-import { createWorkspacesPage } from "./features/workspaces/index.ts";
 import { createMcpPage } from "./features/mcp/index.ts";
 import { createOpsPage } from "./features/ops/index.ts";
 import { createExecutionTargetsPage } from "./features/execution-targets/index.ts";
@@ -45,7 +44,6 @@ const features = {
   robots: { label: "推送机器人", create: createRobotsPage, operatorOnly: true },
   library: { label: "知识库", create: createManagedKnowledgePage, operatorOnly: false },
   platformKnowledge: { label: "知识库", create: createPlatformKnowledgePage, operatorOnly: true },
-  workspaces: { label: "代码仓库", create: createWorkspacesPage, operatorOnly: true },
   skillLibrary: { label: "Skill", create: createSkillsPage, operatorOnly: false },
   personalMcp: { label: "MCP", create: createMcpPage, operatorOnly: false },
   platformMcp: { label: "MCP 服务", create: createMcpPage, operatorOnly: true },

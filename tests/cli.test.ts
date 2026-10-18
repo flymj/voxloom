@@ -79,7 +79,7 @@ function codingTaskCliFixture(status: "queued" | "failed" = "queued") {
     "task-group",
     agent.agentId,
     null,
-    { codingWorkspaceId: codingWorkspace.codingWorkspaceId },
+    {},
   );
   const accepted = registry.acceptEvent({
     provider: "dingtalk",
@@ -915,7 +915,7 @@ test("configures dream schedules and reads the dream journal from the CLI", asyn
   expect(missingInstallation.code).not.toBe(0);
 });
 
-test("registers a coding workspace and manages a retained installation lifecycle", async () => {
+test("manages a retained installation lifecycle and rejects the removed repository options", async () => {
   const dataDir = mkdtempSync(join(tmpdir(), "voxloom-cli-installation-"));
   const codeRoot = mkdtempSync(join(tmpdir(), "voxloom-cli-code-"));
   roots.push(dataDir, codeRoot);
@@ -948,18 +948,6 @@ test("registers a coding workspace and manages a retained installation lifecycle
   });
   registry.close();
 
-  const workspaceResult = await runCli([
-    "--data-dir", dataDir,
-    "coding-workspace", "add",
-    "--name", "Product repository",
-    "--path", codeRoot,
-    "--json",
-  ]);
-  expect(workspaceResult.code).toBe(0);
-  const codingWorkspace = JSON.parse(workspaceResult.stdout) as {
-    codingWorkspaceId: string;
-  };
-
   const bindResult = await runCli([
     "--data-dir", dataDir,
     "group", "bind",
@@ -968,7 +956,6 @@ test("registers a coding workspace and manages a retained installation lifecycle
     "--agent", first.agentId,
     "--revision-policy", "pinned",
     "--agent-revision", String(first.revision),
-    "--coding-workspace", codingWorkspace.codingWorkspaceId,
     "--json",
   ]);
   expect(bindResult.code).toBe(0);
@@ -1006,7 +993,6 @@ test("registers a coding workspace and manages a retained installation lifecycle
     "--installation", bound.installationId,
     "--agent", second.agentId,
     "--revision-policy", "latest",
-    "--clear-coding-workspace",
     "--expected-revision", String(resumed.revision),
     "--json",
   ]);
@@ -1016,8 +1002,32 @@ test("registers a coding workspace and manages a retained installation lifecycle
     workspaceId: bound.workspaceId,
     agentId: second.agentId,
     agentRevisionPolicy: "follow_latest",
-    codingWorkspaceId: null,
   });
+
+  for (const removed of [["--coding-workspace", "00000000-0000-4000-8000-000000000001"], ["--repositories", "[]"], ["--clear-coding-workspace"]]) {
+    const refused = await runCli([
+      "--data-dir", dataDir,
+      "installation", "rebind",
+      "--installation", bound.installationId,
+      "--agent", second.agentId,
+      ...removed,
+      "--expected-revision", String(rebound.revision),
+    ]);
+    expect(refused.code).not.toBe(0);
+    expect(refused.stderr).toContain("该参数已移除：仓库由 Agent 在工作目录里自行管理");
+  }
+  const refusedBind = await runCli([
+    "--data-dir", dataDir,
+    "conversation", "bind",
+    "--connection", "installation-c",
+    "--conversation", "group-1",
+    "--agent", first.agentId,
+    "--coding-workspace", "00000000-0000-4000-8000-000000000001",
+  ]);
+  expect(refusedBind.code).not.toBe(0);
+  expect(refusedBind.stderr).toContain("该参数已移除：仓库由 Agent 在工作目录里自行管理");
+  const retiredGroup = await runCli(["--data-dir", dataDir, "coding-workspace", "list"]);
+  expect(retiredGroup.code).not.toBe(0);
 
   const unbindResult = await runCli([
     "--data-dir", dataDir,

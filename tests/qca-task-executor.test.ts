@@ -39,8 +39,6 @@ function installation(): ConversationInstallation {
     state: "active",
     agentRevisionPolicy: "follow_latest",
     pinnedAgentRevision: null,
-    codingWorkspaceId: null,
-    repositoryBindings: [],
     replyMode: "mention_only",
     taskMode: "conversation",
     webAccess: "inherit",

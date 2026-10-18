@@ -52,3 +52,14 @@ test("external awareness transmits concepts but no local loader or authority cla
   expect(text).toContain("当前执行环境");
   expect(text).not.toMatch(/private-|skill\.load|agent_self\.schedule_create/);
 });
+
+test("R12: runtime awareness carries the git rules in one line; chat and external awareness do not", () => {
+  const runtime = commonAgentAwareness({});
+  expect(runtime).toContain("projects/<主机>/<组织>/<仓库>");
+  expect(runtime).toContain("shell 没有 git 凭据");
+  expect(runtime).toContain("acode / gh");
+  expect(runtime).toContain("不使用 --force");
+  expect(runtime.split("\n").filter((line) => line.includes("git 仓库"))).toHaveLength(1);
+  expect(commonAgentAwareness({ mode: "chat" })).not.toContain("projects/<主机>");
+  expect(commonAgentAwareness({ mode: "external" })).not.toContain("projects/<主机>");
+});

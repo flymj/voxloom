@@ -978,14 +978,12 @@ describe("registry", () => {
     const pinned = registry.bindGroup("c1", "g1", firstAgent.agentId, null, {
       agentRevisionPolicy: "pinned",
       pinnedAgentRevision: firstAgent.revision,
-      codingWorkspaceId: codingWorkspace.codingWorkspaceId,
     });
     expect(pinned).toMatchObject({
       state: "active",
       enabled: true,
       agentRevisionPolicy: "pinned",
       pinnedAgentRevision: 1,
-      codingWorkspaceId: codingWorkspace.codingWorkspaceId,
     });
     expect(registry.resolveInstallationAgent(pinned)).toMatchObject({
       displayName: "First v1",
@@ -1007,7 +1005,7 @@ describe("registry", () => {
       resumed.installationId,
       secondAgent.agentId,
       resumed.revision,
-      { agentRevisionPolicy: "follow_latest", codingWorkspaceId: null },
+      { agentRevisionPolicy: "follow_latest"},
     );
     expect(rebound).toMatchObject({
       installationId: pinned.installationId,
@@ -1016,7 +1014,6 @@ describe("registry", () => {
       state: "active",
       agentRevisionPolicy: "follow_latest",
       pinnedAgentRevision: null,
-      codingWorkspaceId: null,
     });
     expect(registry.resolveInstallationAgent(rebound)).toMatchObject({
       displayName: "Second",
@@ -1067,7 +1064,6 @@ describe("registry", () => {
       state: "active",
       agentRevisionPolicy: "follow_latest",
       pinnedAgentRevision: null,
-      codingWorkspaceId: null,
     });
     expect(redelivery.installation).toEqual(first.installation);
     expect(other.installation).not.toBeNull();
@@ -1137,7 +1133,6 @@ describe("registry", () => {
       state: "active",
       agentRevisionPolicy: "follow_latest",
       pinnedAgentRevision: null,
-      codingWorkspaceId: null,
     });
     expect(registry.discoverAndInstallPzone(
       pzoneEvent({ conversationId: "root-1", transportEventId: "m2" }),

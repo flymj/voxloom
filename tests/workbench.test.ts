@@ -413,17 +413,14 @@ test("admin can add a workbench channel without an IM secret", () => {
   }
 });
 
-test("workbench session and thread expose the workspace in effect per Agent", async () => {
+test("workbench session and thread expose the Agent working directories in effect", async () => {
   const value = fixture();
   const coder = value.registry.createAgent({ displayName: "Coder", instructions: "Code.", modelId: "fixture:model" });
   const bound = value.registry.createAgent({ displayName: "Bound", instructions: "Code.", modelId: "fixture:model" });
   const plain = value.registry.createAgent({ displayName: "Plain", instructions: "Answer.", modelId: "fixture:model" });
   const connection = ensureWorkbenchConnection(value.registry, value.credentials);
-  const repoDir = join(value.root, "projects", "repo-a");
-  mkdirSync(repoDir, { recursive: true });
-  const repo = value.registry.createCodingWorkspace({ displayName: "repo-a", rootPath: repoDir });
   value.registry.discover({ provider: "workbench", connectionId: connection.connectionId, conversationId: workbenchConversationId(bound.agentId), conversationKind: "direct", displayName: "Bound", seenAt: 1 });
-  value.registry.bindGroup(connection.connectionId, workbenchConversationId(bound.agentId), bound.agentId, null, { repositoryBindings: [{ codingWorkspaceId: repo.codingWorkspaceId, isDefault: true, accessMode: "read_only" }] });
+  value.registry.bindGroup(connection.connectionId, workbenchConversationId(bound.agentId), bound.agentId, null, {});
   const adapter = new WorkbenchAdapter({
     credentials: value.credentials,
     acceptInbound: async () => ({ inboxId: "x", duplicate: false }),
@@ -445,7 +442,8 @@ test("workbench session and thread expose the workspace in effect per Agent", as
   expect(byId(coder.agentId)).toMatchObject({ source: "agent", directories: [{ label: "默认工作目录", access: "read_only", isDefault: true }] });
   expect(byId(coder.agentId).sandbox).toBeString();
   expect(byId(coder.agentId).reason).toContain("未启用沙箱");
-  expect(byId(bound.agentId)).toMatchObject({ source: "bindings", writeAllowed: true, directories: [{ label: "repo-a", access: "read_only", isDefault: true }] });
+  // R12: a conversation's old repository binding no longer changes the directories in effect.
+  expect(byId(bound.agentId)).toMatchObject({ source: "agent", directories: [{ label: "默认工作目录", access: "read_only", isDefault: true }] });
   const thread = await (await fetch(`${origin}/api/workbench/v1/threads`, {
     method: "POST", headers: { authorization, origin, "content-type": "application/json" }, body: JSON.stringify({ agentId: coder.agentId }),
   })).json() as { workspace: Workspace };

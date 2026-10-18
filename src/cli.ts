@@ -11,7 +11,7 @@ import { parseRobotAccessToken } from "./notify/robot-credentials.ts";
 import { serveApp, waitForShutdownSignal } from "./app.ts";
 import { installProcessLogMirror } from "./observability/process-log.ts";
 import { resolvePaths, setActiveDataDir, type VoxLoomPaths } from "./config/paths.ts";
-import { MCP_SERVER_ID_PATTERN } from "./config/settings.ts";
+import { DEFAULT_GIT_HOSTS, MCP_SERVER_ID_PATTERN } from "./config/settings.ts";
 import {
   mutateProvisionsRoot,
   presentProvisions,
@@ -69,7 +69,6 @@ import {
   WORKSPACE_WRITE_ACK,
 } from "./agent-workspace-cli.ts";
 import { workspaceSandboxState, workspaceWriteDecision } from "./workspaces/write-isolation.ts";
-import { parseRepositoryBindings } from "./admin/repository-bindings.ts";
 import { startAdminConsole } from "./admin/console-server.ts";
 import { connectCommand, CONNECT_HELP, parseApiFormat } from "./connect-cli.ts";
 import {
@@ -133,7 +132,6 @@ const HELP = `Usage:
   voxloom [--data-dir PATH] agent workspace set --agent ID (--path PATH | --home) [--access read_write|read_only] [--default] --expected-revision N [--ack KEY ...] [--dry-run] [--json]  # widening read_only to read_write or making a directory the default needs --ack workspaceDirectories~:PATH|home (preview + exit 3 otherwise); narrowing is direct; --home edits the automatic default working directory
   voxloom [--data-dir PATH] agent workspace remove --agent ID --path PATH --expected-revision N [--json]  # direct (no ack); the directory itself is left on disk
   voxloom [--data-dir PATH] agent add|update ... [--workspace-dirs JSON]  # full replacement; JSON is an array of {kind?,path?,access?,isDefault?}; update uses the same --ack rule as agent workspace
-  voxloom [--data-dir PATH] coding-workspace add|list|show|enable|disable [options] [--json]
   voxloom [--data-dir PATH] node list|show|configure|enable|disable [options] [--json]
   voxloom [--data-dir PATH] workspace-pool add|list|show|configure|enable|disable [options] [--json]
   voxloom [--data-dir PATH] routine add|list|show|update|enable|disable|run-now [options] [--json]
@@ -149,6 +147,8 @@ const HELP = `Usage:
   voxloom [--data-dir PATH] integrations show|set [--brave-api-key-stdin | --exa-api-key-stdin | --qca-token-stdin] [--qca-endpoint URL] [--json]  # per-account search/QCA keys (secret read from stdin, never shown); the account worker restarts on change
   voxloom [--data-dir PATH] config set --workspace-write-without-sandbox true|false [--ack workspace-write-without-sandbox]  # allow Agent working-directory writes without the OS sandbox (commands then run with this system account's permissions); enabling needs --ack workspace-write-without-sandbox (risk printed, exit 3 otherwise), disabling is direct; config show reports the setting and workspaceSandbox
   voxloom [--data-dir PATH] config set --dingtalk-auto-provision on|off [--max-auto-accounts-per-corp N|none]  # a DingTalk staff identity on a trusted connection becomes a VoxLoom account on first contact (default on); the cap limits auto-created accounts per corporation
+  voxloom [--data-dir PATH] config set --git-hosts a.com,b.com|default  # hosts a run's shell may clone from or push to (default github.com,gitlab.com,code.alibaba-inc.com; at most 32); local paths and file:// are always allowed; applies to the next run
+  voxloom [--data-dir PATH] config set [--repo-cache-max-bytes N] [--repo-cache-max-age-days N]  # repository checkouts under each Agent home's projects/ are pruned hourly by age and total size (default 20 GiB / 30 days); dirty checkouts are never removed
   voxloom [--data-dir PATH] config set --web-access true|false  # platform default for VoxLoom Web (web_search/web_fetch); conversations follow it unless "installation web-access" overrides; applies to the next run, no restart
     [--agent-call-max-children N] [--agent-call-max-depth N] [--json]
   voxloom [--data-dir PATH] provider list|upsert|delete|discover|import [options] [--json]
@@ -171,11 +171,11 @@ const HELP = `Usage:
   voxloom [--data-dir PATH] channel smoke --connection ID (--conversation ID | --user ID) [--json]
   ${CONNECT_HELP}
   voxloom [--data-dir PATH] conversation discovered|list|show [options] [--json]
-  voxloom [--data-dir PATH] conversation bind --connection ID --conversation ID --agent ID [--revision-policy latest|pinned] [--agent-revision N] [--coding-workspace ID | --repositories JSON] [--dream-time HH:mm|none|inherit] [--expected-revision N] [--json]
+  voxloom [--data-dir PATH] conversation bind --connection ID --conversation ID --agent ID [--revision-policy latest|pinned] [--agent-revision N] [--dream-time HH:mm|none|inherit] [--expected-revision N] [--json]
   voxloom [--data-dir PATH] conversation unbind --installation ID --expected-revision N [--json]
   voxloom [--data-dir PATH] conversation memory-steward add|remove|list --installation ID [--actor ID] [--json]
   voxloom [--data-dir PATH] conversation memory-prompts --installation ID [--mode immediate|digest|off] [--json]
-  voxloom [--data-dir PATH] installation pause|resume|rebind|unbind [options] [--repositories JSON] [--json]
+  voxloom [--data-dir PATH] installation pause|resume|rebind|unbind [options] [--json]
   voxloom [--data-dir PATH] installation web-access --installation ID --mode inherit|on|off --expected-revision N [--json]  # web_search/web_fetch (VoxLoom Web) for this conversation and the routines it owns; inherit follows the platform setting (--enabled true|false is accepted as on|off)
   voxloom [--data-dir PATH] installation shared-mcp-audit --installation ID [--json]  # latest 20 group-shared write calls: confirmation requests, decisions, upstream results
   voxloom [--data-dir PATH] installation group-sharing --installation ID --mode none|mcp|account [--source ACCOUNT_ID] [--plugins a1,dws] --expected-revision N [--ack] [--json]  # how a DingTalk group shares capabilities: none, selected MCP tools (source = an account's MCP scope; omit for the platform's), or an account's installed plugins; the source account sees it and can withdraw; adding a source or plugin needs --ack (preview printed, nothing written, exit 2 otherwise); narrowing and none are direct
@@ -903,48 +903,17 @@ async function channelCommand(
   throw new Error("unknown channel command");
 }
 
-async function codingWorkspaceCommand(
-  admin: AdminService,
-  args: readonly string[],
-  json: boolean,
-): Promise<CliResult> {
-  const action = args[0] ?? "";
-  if (action === "add") {
-    const options = parseOptions(args.slice(1), ["--name", "--path"]);
-    return success(
-      admin.createCodingWorkspace({
-        displayName: required(options, "--name"),
-        rootPath: required(options, "--path"),
-      }),
-      json,
-    );
+const REMOVED_REPOSITORY_OPTION_MESSAGE = "该参数已移除：仓库由 Agent 在工作目录里自行管理";
+
+/** R12: conversation-level repository configuration no longer exists. */
+function rejectRemovedRepositoryOptions(options: ParsedOptions): void {
+  if (
+    options.values.has("--coding-workspace") ||
+    options.values.has("--repositories") ||
+    options.flags.has("--clear-coding-workspace")
+  ) {
+    throw new Error(REMOVED_REPOSITORY_OPTION_MESSAGE);
   }
-  if (action === "list") {
-    parseOptions(args.slice(1), []);
-    return success(admin.listCodingWorkspaces(), json);
-  }
-  if (action === "show") {
-    const options = parseOptions(args.slice(1), ["--coding-workspace"]);
-    return success(
-      admin.codingWorkspace(required(options, "--coding-workspace")),
-      json,
-    );
-  }
-  if (action === "enable" || action === "disable") {
-    const options = parseOptions(args.slice(1), [
-      "--coding-workspace",
-      "--expected-revision",
-    ]);
-    return success(
-      admin.setCodingWorkspaceEnabled(
-        required(options, "--coding-workspace"),
-        action === "enable",
-        integer(options, "--expected-revision")!,
-      ),
-      json,
-    );
-  }
-  throw new Error("unknown coding workspace command");
 }
 
 function robotSecurityOption(options: ParsedOptions, fallback?: RobotSecurityMode): RobotSecurityMode {
@@ -1679,6 +1648,9 @@ async function configCommand(
       "--web-access",
       "--dingtalk-auto-provision",
       "--max-auto-accounts-per-corp",
+      "--git-hosts",
+      "--repo-cache-max-bytes",
+      "--repo-cache-max-age-days",
     ]);
     const knowloomMcpUrl = options.values.get("--knowloom-mcp-url");
     const maxConcurrentInboxText = options.values.get("--max-concurrent-inbox");
@@ -1689,6 +1661,8 @@ async function configCommand(
       workspaceWriteWithoutSandbox?: boolean;
       agentCallLimits?: { maxChildrenPerTask?: number; maxDepth?: number };
       dingtalkAutoProvision?: { enabled?: boolean; maxAccountsPerCorp?: number | null };
+      gitHosts?: string[];
+      repoCache?: { maxBytes?: number; maxAgeDays?: number };
     } = {};
     const limitOption = (flag: string, label: string): number | undefined => {
       const text = options.values.get(flag);
@@ -1723,6 +1697,18 @@ async function configCommand(
         ...(cap === undefined ? {} : { maxAccountsPerCorp: cap }),
       };
     }
+    const gitHosts = options.values.get("--git-hosts");
+    if (gitHosts !== undefined) {
+      patch.gitHosts = gitHosts.trim() === "default" ? [...DEFAULT_GIT_HOSTS] : gitHosts.split(",").map((host) => host.trim()).filter((host) => host !== "");
+    }
+    const repoCacheBytes = limitOption("--repo-cache-max-bytes", "repo cache max bytes");
+    const repoCacheDays = limitOption("--repo-cache-max-age-days", "repo cache max age days");
+    if (repoCacheBytes !== undefined || repoCacheDays !== undefined) {
+      patch.repoCache = {
+        ...(repoCacheBytes === undefined ? {} : { maxBytes: repoCacheBytes }),
+        ...(repoCacheDays === undefined ? {} : { maxAgeDays: repoCacheDays }),
+      };
+    }
     const webAccess = options.values.get("--web-access");
     if (webAccess !== undefined) {
       if (webAccess !== "true" && webAccess !== "false") throw new Error("--web-access must be true or false");
@@ -1751,7 +1737,7 @@ async function configCommand(
       );
     }
     if (Object.keys(patch).length === 0) {
-      throw new Error("config set requires --knowloom-mcp-url, --max-concurrent-inbox, --web-access, --workspace-write-without-sandbox, --agent-call-max-children, --agent-call-max-depth, --dingtalk-auto-provision or --max-auto-accounts-per-corp");
+      throw new Error("config set requires --knowloom-mcp-url, --max-concurrent-inbox, --web-access, --workspace-write-without-sandbox, --agent-call-max-children, --agent-call-max-depth, --dingtalk-auto-provision, --max-auto-accounts-per-corp, --git-hosts, --repo-cache-max-bytes or --repo-cache-max-age-days");
     }
     return success(admin.updateSettings(patch), json);
   }
@@ -2061,13 +2047,8 @@ async function conversationCommand(
       "--repositories",
       "--expected-revision",
     ]);
+    rejectRemovedRepositoryOptions(options);
     const binding = bindingOptions(options, true);
-    if (options.values.has("--repositories")) {
-      if (options.values.has("--coding-workspace")) throw new Error("--repositories conflicts with --coding-workspace");
-      binding.repositoryBindings = parseRepositoryBindings(required(options, "--repositories"));
-    } else if (options.values.has("--coding-workspace")) {
-      binding.codingWorkspaceId = required(options, "--coding-workspace");
-    }
     return success(
       admin.bindInstallation({
         connectionId: required(options, "--connection"),
@@ -2076,8 +2057,6 @@ async function conversationCommand(
         agentRevisionPolicy:
           binding.agentRevisionPolicy ?? "follow_latest",
         pinnedAgentRevision: binding.pinnedAgentRevision ?? null,
-        ...(binding.codingWorkspaceId === undefined ? {} : { codingWorkspaceId: binding.codingWorkspaceId }),
-        ...(binding.repositoryBindings === undefined ? {} : { repositoryBindings: binding.repositoryBindings }),
         dreamTimeOverride: dreamTimeOverrideOption(options) ?? null,
         expectedRevision: integer(options, "--expected-revision", false),
       }),
@@ -2391,24 +2370,8 @@ async function installationCommand(
       ],
       ["--clear-coding-workspace"],
     );
-    if (
-      options.flags.has("--clear-coding-workspace") &&
-      options.values.has("--coding-workspace")
-    ) {
-      throw new Error("--coding-workspace conflicts with --clear-coding-workspace");
-    }
+    rejectRemovedRepositoryOptions(options);
     const binding = bindingOptions(options, false);
-    if (options.values.has("--repositories")) {
-      if (options.values.has("--coding-workspace") || options.flags.has("--clear-coding-workspace")) {
-        throw new Error("--repositories conflicts with --coding-workspace and --clear-coding-workspace");
-      }
-      binding.repositoryBindings = parseRepositoryBindings(required(options, "--repositories"));
-    }
-    if (options.flags.has("--clear-coding-workspace")) {
-      binding.codingWorkspaceId = null;
-    } else if (options.values.has("--coding-workspace")) {
-      binding.codingWorkspaceId = options.values.get("--coding-workspace")!;
-    }
     const dreamTimeOverride = dreamTimeOverrideOption(options);
     if (dreamTimeOverride !== undefined) {
       binding.dreamTimeOverride = dreamTimeOverride;
@@ -2960,7 +2923,7 @@ async function codingCommand(
 // Commands whose whole surface belongs to one non-main-line feature.
 function cliCommandFeatures(command: string, args: readonly string[]): Feature[] {
   // R11: the coding pipeline owns the coding task, repository workspace, node, pool, job and lease groups.
-  if (command === "coding" || command === "coding-workspace") return ["coding-pipeline"];
+  if (command === "coding") return ["coding-pipeline"];
   if (command === "job" || command === "lease" || command === "node" || command === "workspace-pool") return ["routines", "coding-pipeline"];
   const single = cliCommandFeature(command, args);
   return single === undefined ? [] : [single];
@@ -3250,9 +3213,6 @@ export async function runCli(
       }
       if (command === "connect") {
         return await connectCommand(invocation.paths, registry, admin, args, invocation.json);
-      }
-      if (command === "coding-workspace") {
-        return await codingWorkspaceCommand(admin, args, invocation.json);
       }
       if (command === "node") {
         return await nodeCommand(admin, args, invocation.json);

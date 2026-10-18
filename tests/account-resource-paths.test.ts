@@ -39,14 +39,6 @@ function fixture() {
   return { paths, foreign, own, admin, installation };
 }
 
-test("account workspace registration authorizes the directory before storing it", () => {
-  const f = fixture();
-  process.env.VOXLOOM_ACCOUNT_WORKER = "1";
-  expect(() => f.admin.createCodingWorkspace({ displayName: "Foreign", rootPath: f.foreign })).toThrow();
-  expect(f.admin.listCodingWorkspaces()).toEqual([]);
-  expect(f.admin.createCodingWorkspace({ displayName: "Own", rootPath: f.own }).rootPath).toBe(f.own);
-});
-
 test("account release listing cannot inspect a foreign server directory", () => {
   const f = fixture();
   process.env.VOXLOOM_ACCOUNT_WORKER = "1";
@@ -66,8 +58,3 @@ test("account knowledge import rejects foreign roots before reading a release", 
   } finally { imported.mockRestore(); }
 });
 
-test("explicit platform operator keeps existing external-directory administration", () => {
-  const f = fixture();
-  delete process.env.VOXLOOM_ACCOUNT_WORKER;
-  expect(f.admin.createCodingWorkspace({ displayName: "Existing repo", rootPath: f.foreign }).rootPath).toBe(f.foreign);
-});

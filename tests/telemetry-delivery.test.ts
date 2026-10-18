@@ -140,7 +140,7 @@ test("agent-request source_run_id requires retained raw stream AND trusted origi
 function coding(f: ReturnType<typeof fixture>) {
   const workspaces = new WorkspaceManager(join(f.root, "workspaces")); cleanups.push(() => workspaces.close());
   const repository = f.registry.createCodingWorkspace({ displayName: "Code", rootPath: f.root });
-  const installation = f.registry.bindGroup("c", "room", f.agent.agentId, f.installation.revision, { codingWorkspaceId: repository.codingWorkspaceId });
+  const installation = f.registry.bindGroup("c", "room", f.agent.agentId, f.installation.revision, {});
   const task = new CodingTaskService(f.registry, workspaces, { executorKind: "runtime", executorIdentity: f.identity }).admit({ installation, inbox: f.registry.getInbox(f.inboxId)!, agent: f.agent, codingWorkspace: repository, acknowledgement: "PRIVATE ACK", eventSourced: true, messageProtocolVersion: 2, requiresWrite: false, admittedAt: 100 });
   const workspace = workspaces.open(installation), logical = workspace.getLogicalCodingTask(task.taskId)!;
   const attempt = workspace.getCodingTaskAttempt(logical.latestAttemptId)!;

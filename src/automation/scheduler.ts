@@ -4,6 +4,7 @@ import type { VoxLoomPaths } from "../config/paths.ts";
 import { platformWebAccessEnabled } from "../web/platform-web-access.ts";
 import { resolveWebAccess } from "../web/resolve-web-access.ts";
 import { AUTHORIZED_CODING_AUTONOMY } from "../coding/autonomy-policy.ts";
+import { effectiveGitHosts } from "../config/git-hosts.ts";
 import { agentWorkspaceInstruction, agentWorkspaceRunScope, ensureAgentWorkspaces, type AgentWorkspaceRunScope } from "../workspaces/agent-workspaces.ts";
 import { workspaceWriteDecision } from "../workspaces/write-isolation.ts";
 import { redactSensitiveText } from "../secrets/credential-store.ts";
@@ -254,7 +255,7 @@ export class AutomationScheduler {
         ] : [
           agent.instructions,
           "This is a scheduled background routine. Complete one bounded run and return a concise final result. You may read and modify files only inside the Agent working directories listed below; do not create schedules, change Agent configuration, request interactive approval, or send messages yourself; the host delivers the saved result to the approved destination.",
-          agentWorkspaceInstruction(writeScope),
+          agentWorkspaceInstruction(writeScope, { gitHosts: effectiveGitHosts(this.#paths), taskId: job.jobId }),
           AUTHORIZED_CODING_AUTONOMY,
         ],
         modelId: agent.modelId,

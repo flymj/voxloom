@@ -464,6 +464,8 @@ export function makeDispatchFixture(
   runtime.registry = registry;
   const channel = new FakeChannel(options.failFirstSend === true ? 1 : 0);
   const codingExecutor = new FakeCodingExecutor();
+  const codingWorkspaces = new Map<string, ReturnType<Registry["createCodingWorkspace"]>>();
+  const codingWorkspaceByInstallation = new Map<string, ReturnType<Registry["createCodingWorkspace"]> | undefined>();
   const event = (
     conversationId: string,
     transportEventId: string,
@@ -505,6 +507,11 @@ export function makeDispatchFixture(
       maxAttempts: 3,
       workspaces: workspaceManager,
       codingExecutor,
+      // R12: the pipeline's own repository source, standing in for a deployment that supplies one.
+      codingRepositories: (installation: { installationId: string }) => {
+        const workspace = codingWorkspaceByInstallation.get(installation.installationId);
+        return workspace === undefined ? [] : [{ workspace, accessMode: "controlled_write" as const, isDefault: true }];
+      },
       ...(options.codingExecutionMode === undefined ? {} : { codingExecutionMode: options.codingExecutionMode }),
       ...(options.qcaDelegateProbe === undefined
         ? {}
@@ -516,11 +523,6 @@ export function makeDispatchFixture(
       instructions: string,
       options: {
         codingWorkspace?: boolean;
-        /** Multi-repository installation bindings; mutually exclusive with codingWorkspace. */
-        repositoryBindings?: Array<{
-          accessMode?: "read_only" | "controlled_write";
-          isDefault?: boolean;
-        }>;
         conversationKind?: "group" | "direct";
         dreamTime?: string | null;
         dreamTimeOverride?: string | null;
@@ -546,44 +548,35 @@ export function makeDispatchFixture(
           ? {}
           : { discloseCodePaths: options.discloseCodePaths }),
       });
-      let codingWorkspaceId: string | undefined;
-      if (options.codingWorkspace === true && options.repositoryBindings !== undefined) {
-        throw new Error("codingWorkspace conflicts with repositoryBindings");
-      }
+      // R12: a repository is no longer installation configuration; the coding-pipeline tests still need a
+      // workspace record to admit tasks against, so it is created beside the binding and looked up by installation.
       if (options.codingWorkspace === true) {
         const repositoryRoot = join(root, "repositories", conversationId);
         mkdirSync(repositoryRoot, { recursive: true });
-        codingWorkspaceId = registry.createCodingWorkspace({
+        codingWorkspaces.set(conversationId, registry.createCodingWorkspace({
           displayName: `${conversationId} repository`,
           rootPath: repositoryRoot,
-        }).codingWorkspaceId;
+        }));
       }
-      const repositoryBindings = (options.repositoryBindings ?? []).map((binding, ordinal) => {
-        const repositoryRoot = join(root, "repositories", `${conversationId}-${ordinal}`);
-        mkdirSync(repositoryRoot, { recursive: true });
-        const boundWorkspaceId = registry.createCodingWorkspace({
-          displayName: `${conversationId} repository ${ordinal}`,
-          rootPath: repositoryRoot,
-        }).codingWorkspaceId;
-        return {
-          codingWorkspaceId: boundWorkspaceId,
-          ...(binding.accessMode === undefined ? {} : { accessMode: binding.accessMode }),
-          ...(binding.isDefault === undefined ? {} : { isDefault: binding.isDefault }),
-        };
-      });
-      return registry.bindGroup(
+      const installation = registry.bindGroup(
         "c1",
         conversationId,
         agent.agentId,
         null,
         {
-          ...(codingWorkspaceId === undefined ? {} : { codingWorkspaceId }),
-          ...(repositoryBindings.length === 0 ? {} : { repositoryBindings }),
           ...(options.dreamTimeOverride === undefined
             ? {}
             : { dreamTimeOverride: options.dreamTimeOverride }),
         },
       );
+      codingWorkspaceByInstallation.set(installation.installationId, codingWorkspaces.get(conversationId));
+      return installation;
+    },
+    /** The coding workspace record `bind(..., { codingWorkspace: true })` created for this installation. */
+    codingWorkspaceOf(installation: { installationId: string }) {
+      const workspace = codingWorkspaceByInstallation.get(installation.installationId);
+      if (workspace === undefined) throw new Error("fixture: installation has no coding workspace");
+      return workspace;
     },
     createQcaDelegateAgent(displayName = "远端专家") {
       return registry.createAgent({

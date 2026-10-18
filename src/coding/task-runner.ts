@@ -975,30 +975,14 @@ function resolveTaskRepositories(input: {
   ) {
     throw new Error("coding repository scope default changed after admission");
   }
-  const bindings = (
-    input.installation as ConversationInstallation & {
-      repositoryBindings?: readonly {
-        bindingId: string;
-        codingWorkspaceId: string;
-        revision: number;
-        accessMode: "read_only" | "controlled_write";
-      }[];
-    }
-  ).repositoryBindings ?? [];
   const seen = new Set<string>();
   return scope.repositories.map((frozen) => {
     if (seen.has(frozen.codingWorkspaceId)) {
       throw new Error("coding repository scope contains duplicate repositories");
     }
     seen.add(frozen.codingWorkspaceId);
-    const binding = bindings.find((item) => item.bindingId === frozen.bindingId);
     const workspace = input.registry.getCodingWorkspace(frozen.codingWorkspaceId);
     if (
-      binding === undefined ||
-      binding.codingWorkspaceId !== frozen.codingWorkspaceId ||
-      binding.revision !== frozen.bindingRevision ||
-      (frozen.accessMode === "controlled_write" &&
-        binding.accessMode !== "controlled_write") ||
       workspace === null ||
       !workspace.enabled ||
       workspace.revision !== frozen.codingWorkspaceRevision ||

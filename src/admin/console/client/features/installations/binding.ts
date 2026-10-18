@@ -1,23 +1,22 @@
 import type { FeatureContext } from "../types.ts";
 import { button, el, note } from "../../ui/dom.ts";
 import { createFeatureForm, type FormValues } from "../../ui/feature-form.ts";
-import { featureOn } from "../../core/features.ts";
 import { drawer, emptyState, type Drawer } from "../../ui/index.ts";
 import { createKbPicker, parseVisibleKbs, type KbPicker, type VisibleKb } from "../../ui/kb-picker.ts";
 import { installationEditorDefinition } from "./editor.ts";
 import { isRevisionConflict, isStale } from "./messages.ts";
-import { parseAgentKnowledgePatch, parseKbCatalog, type Agent, type Conversation, type Installation, type KbCatalogEntry, type Workspace } from "./model.ts";
+import { parseAgentKnowledgePatch, parseKbCatalog, type Agent, type Conversation, type Installation, type KbCatalogEntry } from "./model.ts";
 
 /** Everything the binding form needs, read once per page load. */
 export interface BindingData {
-  rows: Installation[]; conversations: Conversation[]; agents: Agent[]; workspaces: Workspace[];
+  rows: Installation[]; conversations: Conversation[]; agents: Agent[];
   kbs: KbCatalogEntry[]; visibleKbs: VisibleKb[] | null; connections: Map<string, string>;
 }
 export const sessionKey = (item: { connectionId: string; conversationId: string }) => JSON.stringify([item.connectionId, item.conversationId]);
 
 export async function loadBindingData(ctx: FeatureContext): Promise<BindingData> {
   ctx.guard();
-  const [installations, discovered, agents, workspaces] = await Promise.all([ctx.request("/installations"), ctx.request("/conversations/discovered"), ctx.request("/agents"), featureOn("coding-pipeline") ? ctx.request("/coding-workspaces") : Promise.resolve([])]);
+  const [installations, discovered, agents] = await Promise.all([ctx.request("/installations"), ctx.request("/conversations/discovered"), ctx.request("/agents")]);
   // Connection names and the visible-KB listing only enrich the form; a failure of either must not blank it.
   const channels = await ctx.request("/channels").catch(() => null);
   const visibleKbs = parseVisibleKbs(await ctx.request("/knowledge/visible").catch(() => null));
@@ -29,7 +28,7 @@ export async function loadBindingData(ctx: FeatureContext): Promise<BindingData>
     rows: (installations as Installation[]).filter(i => i.provider !== "chat"),
     conversations: (discovered as Conversation[]).filter(c => c.provider !== "chat"),
     agents: (agents as Agent[]).map(a => ({ ...a, knowloomKbs: Array.isArray(a.knowloomKbs) ? a.knowloomKbs.filter((kb): kb is string => typeof kb === "string") : [] })),
-    workspaces: workspaces as Workspace[], kbs, visibleKbs, connections,
+    kbs, visibleKbs, connections,
   };
 }
 
@@ -44,7 +43,7 @@ export interface BindingFormOptions {
   onPartial: (text: string) => void;
 }
 
-/** The binding editor (Agent, revision policy, repositories, knowledge) for one session. Saved with CAS: the Agent
+/** The binding editor (Agent, revision policy, knowledge) for one session. Saved with CAS: the Agent
  * knowledge selection goes first as its own CAS write, then the binding. */
 export function createBindingForm(o: BindingFormOptions) {
   let disposed = false;
@@ -58,7 +57,7 @@ export function createBindingForm(o: BindingFormOptions) {
   const data = o.data();
   const { item, preselect } = o;
   let kbPicker: KbPicker | null = null, kbBaseline: string[] = [];
-  const definition = installationEditorDefinition({ agents: () => o.data().agents, workspaces: data.workspaces, item, preselect, conversations: () => o.data().conversations, installations: () => o.data().rows }, async (path, body, parse, v) => {
+  const definition = installationEditorDefinition({ agents: () => o.data().agents, item, preselect, conversations: () => o.data().conversations, installations: () => o.data().rows }, async (path, body, parse, v) => {
     const agent = o.data().agents.find(a => a.agentId === String(v.agentId));
     const wanted = kbPicker ? kbPicker.selected() : data.kbs.filter(kb => v["kb-" + kb.kbId] === true).map(kb => kb.kbId);
     let knowledgePatched = false;
@@ -72,7 +71,7 @@ export function createBindingForm(o: BindingFormOptions) {
       throw error;
     }
   });
-  const { spaces, pinChoices, unboundIn } = definition;
+  const { pinChoices, unboundIn } = definition;
   const initial: FormValues = { ...definition.initial };
   const seed = data.agents.find(a => a.agentId === (item?.agentId ?? ""));
   for (const kb of data.kbs) initial["kb-" + kb.kbId] = seed?.knowloomKbs.includes(kb.kbId) ?? false;
@@ -95,15 +94,9 @@ export function createBindingForm(o: BindingFormOptions) {
   let saved: { connectionId: string; conversationId: string } | undefined;
 
   const root = el("div", "vc-bind-form");
-  if (!spaces.length) {
-    const hint = el("div", "vc-inline-hint");
-    hint.append(note("尚未登记代码仓库：本次绑定不含仓库授权。"), button("前往代码仓库", () => o.ctx.navigate("#workspaces"), "button small"));
-    root.append(hint);
-  }
   root.append(form.node);
 
   const get = (key: string) => form.node.querySelector('[name="' + key + '"]') as HTMLSelectElement;
-  const clearRepositories = () => { for (const w of spaces) if (w.enabled) get("repository-" + w.codingWorkspaceId).value = "off"; get("defaultRepositoryId").value = ""; form.syncSections(); };
   const updatePin = () => {
     const control = get("pinnedAgentRevision"), choices = pinChoices(get("agentId").value); control.replaceChildren();
     for (const [value, label] of choices) { const option = el("option", "", label); option.value = value; control.append(option); } control.value = choices[0]?.[0] ?? "";
@@ -115,18 +108,18 @@ export function createBindingForm(o: BindingFormOptions) {
     for (const kb of data.kbs) (get("kb-" + kb.kbId) as unknown as HTMLInputElement).checked = next?.knowloomKbs.includes(kb.kbId) ?? false;
     form.syncSections();
   };
-  get("agentId").addEventListener("change", () => { if (live()) { clearRepositories(); updatePin(); reseedKnowledge(); } });
+  get("agentId").addEventListener("change", () => { if (live()) { updatePin(); reseedKnowledge(); } });
   if (!item) {
     get("connectionId").addEventListener("change", () => {
       if (!live()) return;
       const select = get("conversationId"); select.replaceChildren();
       const choices = [["", "请选择会话"], ...unboundIn(get("connectionId").value).map(c => [c.conversationId, c.displayName] as [string, string])];
       for (const [id, label] of choices) { const option = el("option", "", label); option.value = id!; select.append(option); }
-      select.value = ""; get("agentId").value = ""; clearRepositories(); updatePin();
+      select.value = ""; get("agentId").value = ""; updatePin();
     });
-    get("conversationId").addEventListener("change", () => { if (live()) { get("agentId").value = ""; clearRepositories(); updatePin(); } });
+    get("conversationId").addEventListener("change", () => { if (live()) { get("agentId").value = ""; updatePin(); } });
   }
-  return { node: root, form, spaces, dispose() { disposed = true; form.dispose(); root.replaceChildren(); } };
+  return { node: root, form, dispose() { disposed = true; form.dispose(); root.replaceChildren(); } };
 }
 
 /** 绑定新会话 drawer (spec 6.8). Shared by the 会话 page and the 入站连接 detail. */

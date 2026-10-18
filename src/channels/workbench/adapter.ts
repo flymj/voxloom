@@ -1094,8 +1094,7 @@ export class WorkbenchAdapter implements ChannelAdapter, WorkbenchCollaboration 
           taskMode: summary.taskMode,
           installationRevision: summary.installationRevision,
           lastMessage: summary.lastMessage,
-          workspace: workbenchWorkspaceView(registry, this.#paths, agent,
-            registry.findInstallation("workbench", connectionId, summary.conversationId)),
+          workspace: workbenchWorkspaceView(this.#paths, agent),
         };
       }),
       teams: this.#sessionTeams(connectionId),
@@ -1151,7 +1150,7 @@ export class WorkbenchAdapter implements ChannelAdapter, WorkbenchCollaboration 
       messages: this.#messages(connectionId, conversationId),
       taskMode: installation.taskMode,
       installationRevision: installation.revision,
-      workspace: workbenchWorkspaceView(registry, this.#paths, agent, installation),
+      workspace: workbenchWorkspaceView(this.#paths, agent),
       ...this.#live(connectionId, conversationId),
     };
   }

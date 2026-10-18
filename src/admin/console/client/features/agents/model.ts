@@ -24,7 +24,7 @@ export interface WorkspaceStatus {
 }
 export const sandboxLabel = (state: string) => ({ active: "已启用", available: "可用未启用", unavailable: "不可用", off: "未启用" } as Record<string, string>)[state] ?? "未知";
 export function defaultWorkspaceDirectories(): WorkspaceDirectory[] { return [{ kind: "home", path: "", access: "read_write", isDefault: true }]; }
-/** Same rules as features/workspaces/model.ts validPath: absolute, no `..`, no control characters. */
+/** Same rules as the server: absolute, no `..`, no control characters. */
 export function validWorkspacePath(path: string): boolean {
   return path.length > 0 && path.length <= 1024 && path.startsWith("/") && !/[\u0000-\u001f\u007f\\]/u.test(path) && !path.split("/").includes("..");
 }

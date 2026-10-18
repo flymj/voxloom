@@ -98,7 +98,7 @@ import {
 } from "./private-task-intake.ts";
 import type { CodingTaskExecutor } from "../coding/task-scheduler.ts";
 import type { CodingTaskRecord } from "../coding/task-model.ts";
-import { IntakeRouter } from "./intake-router.ts";
+import { IntakeRouter, type CodingRepositorySource } from "./intake-router.ts";
 import { conversationIdentityInstruction, serializeUntrustedConversationData } from "./conversation-identity.ts";
 import { recentConversationContext } from "./conversation-context.ts";
 import { InboundMediaError, inboundMediaDiagnostic, inboundMediaFailureHint, type InboundMediaDiagnostic, type InboundMediaStage } from "../media/inbound-media-error.ts";
@@ -111,6 +111,8 @@ import {
 } from "../presentation/public-path-policy.ts";
 import { machinePathRoots, type VoxLoomPaths } from "../config/paths.ts";
 import { agentWorkspaceInstruction, agentWorkspaceRunScope, ensureAgentWorkspaces, type AgentWorkspaceRunScope } from "../workspaces/agent-workspaces.ts";
+import { agentProjectsDir, auditAgentRepos, ensureAgentGitConfig } from "../workspaces/git-policy.ts";
+import { effectiveGitHosts } from "../config/git-hosts.ts";
 import { workspaceWriteDecision } from "../workspaces/write-isolation.ts";
 import {
   publicReplyText,
@@ -232,6 +234,8 @@ export interface DispatcherDependencies {
   codingExecutorCapabilities?: CodingRuntimePort["capabilities"];
   /** Test/pipeline seam (R11): the Agent no longer has a coding execution mode; unset means background. */
   codingExecutionMode?: "background" | "foreground";
+  /** R12: pipeline-only repository source for intake (see IntakeRouter); the product wiring never sets it. */
+  codingRepositories?: CodingRepositorySource;
   codingBriefTimeoutMs?: number;
   codingBriefSettlementMarginMs?: number;
   qcaDelegateProbe?: QcaDelegateProbe;
@@ -451,6 +455,7 @@ export class Dispatcher {
               localExecutionDisabled: dependencies.localExecutionDisabled === true,
               agentWorkspaces: dependencies.paths !== undefined,
               ...(dependencies.codingExecutionMode === undefined ? {} : { executionMode: dependencies.codingExecutionMode }),
+              ...(dependencies.codingRepositories === undefined ? {} : { repositories: dependencies.codingRepositories }),
             },
           );
   }
@@ -1395,28 +1400,15 @@ export class Dispatcher {
               : null,
           };
         };
-        const codingWorkspace = installation.codingWorkspaceId === null
-          ? null
-          : this.#registry.getCodingWorkspace(installation.codingWorkspaceId);
         const authority = conversationRunAuthority({
           localExecutionDisabled: this.#localExecutionDisabled,
-          // Multi-repository installations keep the run a coding run instead of
-          // collapsing it to an unbound read-only session that resolves no MCP
-          // servers; the run anchors on the default binding through
-          // repositoryScopeMembers below.
           mayWrite: !publicReadConversation && event.provider !== "chat",
-          codingWorkspaceRoot: codingWorkspace !== null && codingWorkspace.enabled
-            ? codingWorkspace.rootPath
-            : null,
+          codingWorkspaceRoot: null,
         });
-        const publicRepositories = publicReadConversation ? installation.repositoryBindings.flatMap(binding => {
-          const repository = this.#registry.getCodingWorkspace(binding.codingWorkspaceId);
-          return repository?.enabled ? [{ repositoryId: repository.codingWorkspaceId, rootPath: repository.rootPath, accessMode: "read_only" as const }] : [];
-        }) : [];
-        // Unbound conversation: the Agent's configured working directories are the run scope.
+        // R12: repositories are not configuration; the Agent's configured working directories are the run scope.
         let agentWorkspaceScope: AgentWorkspaceRunScope | null = null;
         if (
-          this.#paths !== undefined && codingWorkspace === null && installation.repositoryBindings.length === 0 &&
+          this.#paths !== undefined &&
           event.provider !== "chat" && agent.kind === "local" &&
           !this.#localExecutionDisabled && !publicReadConversation
         ) {
@@ -1424,6 +1416,8 @@ export class Dispatcher {
             const decision = workspaceWriteDecision(this.#paths);
             ensureAgentWorkspaces(this.#paths, agent);
             agentWorkspaceScope = agentWorkspaceRunScope(this.#paths, agent, decision);
+            // R12: the managed gitconfig also lives next to the checkouts (best effort; the process-wide policy is set at Runtime start).
+            if (agentWorkspaceScope.writeAllowed) ensureAgentGitConfig(this.#paths, agent.agentId);
           } catch (error) {
             if (!this.#workspaceWarned.has(agent.agentId)) {
               this.#workspaceWarned.add(agent.agentId);
@@ -1431,20 +1425,6 @@ export class Dispatcher {
             }
           }
         }
-        // Multi-repository aggregate anchor: the foreground run binds to the
-        // default repository and carries every enabled member, so read-only
-        // MCP tools and cross-repository reads resolve through the same
-        // registered scope the background coding run already uses. Single-
-        // binding runs keep their exact legacy shape (single root, or the
-        // fenced read-only scope at submission below).
-        const repositoryScopeMembers = !publicReadConversation && installation.repositoryBindings.length >= 2
-          ? installation.repositoryBindings.flatMap(binding => {
-            const repository = this.#registry.getCodingWorkspace(binding.codingWorkspaceId);
-            return repository?.enabled
-              ? [{ repositoryId: repository.codingWorkspaceId, rootPath: repository.rootPath, accessMode: binding.accessMode }]
-              : [];
-          })
-          : null;
         if (this.#admitInbox?.(inbox.inboxId) === false) return;
         const savedFiles = workspace === undefined ? null : readInboundFiles(workspace.paths.root, inbox.inboxId);
         let result: Awaited<ReturnType<RuntimePort["run"]>> | undefined;
@@ -1551,23 +1531,11 @@ export class Dispatcher {
                   } : authority.repositoryRoot === undefined
                     ? {}
                     : { repositoryRoot: authority.repositoryRoot }),
-                  ...(authority.repositoryRoot !== undefined && repositoryScopeMembers !== null && codingWorkspace !== null ? {
-                    defaultRepositoryId: codingWorkspace.codingWorkspaceId,
-                    repositories: repositoryScopeMembers,
-                  } : {}),
-                  ...(authority.repositoryRoot !== undefined && repositoryScopeMembers === null && codingWorkspace !== null &&
-                    installation.repositoryBindings[0]?.accessMode === "read_only" ? {
-                      defaultRepositoryId: codingWorkspace.codingWorkspaceId,
-                      repositories: [{ repositoryId: codingWorkspace.codingWorkspaceId, rootPath: codingWorkspace.rootPath, accessMode: "read_only" as const }],
-                    } : {}),
-                  ...(publicReadConversation ? {
-                    ...(publicRepositories.length ? { repositoryRoot: publicRepositories[0]!.rootPath, defaultRepositoryId: publicRepositories[0]!.repositoryId, repositories: publicRepositories } : {}),
-                  } : {}),
                   instructions:
                     [
                       agent.instructions,
                       ...(publicReadConversation ? ["当前为共享会话的只读问答：知识库问答和读取已绑定的共享代码仓库不需要注册或绑定个人帐号。你可以使用本轮提供的只读工具核对代码后回答。不得修改文件、运行命令或使用个人插件凭据；需要这些操作时，明确说明本轮具体的能力限制，请用户明确提出使用个人账号的后续请求；不要断言用户没有连接账号。不要将普通知识或代码问题引导到帐号绑定。", event.conversationKind === "group" ? SHARED_READ_GROUP_SENTENCE : SHARED_READ_DIRECT_SENTENCE] : []),
-                      ...(agentWorkspaceScope === null ? [] : [agentWorkspaceInstruction(agentWorkspaceScope)]),
+                      ...(agentWorkspaceScope === null ? [] : [agentWorkspaceInstruction(agentWorkspaceScope, { gitHosts: effectiveGitHosts(this.#paths!), taskId: inbox.inboxId })]),
                       ...this.#workbenchInstructions(event, agent),
                       ...(sharedRun === null ? [] : [sharedRun.instruction]),
                       ...(sharedUnavailable ? [SHARED_MCP_UNAVAILABLE_SENTENCE] : []),
@@ -1639,6 +1607,18 @@ export class Dispatcher {
           run_id: result.runtimeRunId, outcome: result.status,
           ...(mcpBudget === null ? {} : { mcp: mcpBudget }),
         }, result.status === "completed" ? "info" : result.status === "failed" ? "error" : "warn");
+        if (agentWorkspaceScope !== null && agentWorkspaceScope.writeAllowed && this.#paths !== undefined) {
+          // R12: the Runtime exposes no pre-effect command hook, so the git host whitelist is audited after the run.
+          try {
+            const audit = auditAgentRepos(agentProjectsDir(this.#paths, agent.agentId), effectiveGitHosts(this.#paths));
+            if (audit.repos.length > 0) {
+              runTrace.step("workspace.repos", `仓库检出（${audit.repos.length}）`, {
+                repos: audit.repos,
+                ...(audit.violations.length === 0 ? {} : { warnings: audit.violations.map((item) => item.message + "：" + item.repo) }),
+              }, audit.violations.length === 0 ? "info" : "warn");
+            }
+          } catch { /* the audit never affects the run */ }
+        }
       }
       // Routing is decided before execution. Answer text is untrusted and cannot
       // switch principals or replace an answer that has already been streamed.
@@ -2565,10 +2545,6 @@ export class Dispatcher {
     allowedPathLiterals: readonly string[] = [],
   ): PublicPathPolicy {
     return new PublicPathPolicy({
-      roots: installation.repositoryBindings.flatMap(binding => {
-        const workspace = this.#registry.getCodingWorkspace(binding.codingWorkspaceId);
-        return workspace === null ? [] : [{ path: workspace.rootPath, displayName: workspace.displayName }];
-      }),
       systemRoots: this.#systemRoots(),
       knownSecrets: this.#knownSecrets(),
       discloseCodePaths: discloseCodePaths ??

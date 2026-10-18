@@ -270,7 +270,7 @@ test("full-capability agents and channels are independent and foreign IDs cannot
   expect(f.stores.get(f.alice.user.userId)!.listAgents()).toHaveLength(1);
   expect((await f.call(f.alice, "/channels", "POST", { provider: "workbench", displayName: "My workbench" })).status).toBe(201);
   expect(await (await f.call(f.bob, "/channels")).json()).toEqual([]);
-  for (const path of ["/overview", "/installations", "/coding-workspaces", "/tasks", "/announcements", "/settings"]) {
+  for (const path of ["/overview", "/installations", "/tasks", "/announcements", "/settings"]) {
     expect((await f.call(f.alice, path)).status).toBe(200);
   }
 });
