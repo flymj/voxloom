@@ -81,7 +81,7 @@ const PERMISSION_CONTENT = new RegExp([
 ].join("|"), "iu");
 /** Obligation words (the non-noun part of RULE_CONTENT, plus frequency and English forms). */
 const OBLIGATION = new RegExp([
-  "禁止|严禁|必须|务必|不要|不许|不得|不准|统一|规定|默认|要求|只能|至少|最多|不超过|一律|应当|应该|都要|都得|一定要|需要先|凡是|每次都|都要先|先.{0,12}再",
+  "禁止|严禁|必须|务必|不要|不许|不得|不准|统一|规定|默认|要求|只能|至少|最多|不超过|一律|应当|应该|都要|都得|一定要|需要先|凡是|每次都|都要先",
   "(?<![A-Za-z])(?:must|never|always|should|shall|only|at least|no later than|do not|don['’]t|require[sd]?|required|needs? approval|needs? to be approved|only after|before (?:any|every))(?![A-Za-z])",
 ].join("|"), "iu");
 /** "From now on / every time" turns a rule noun into a standing rule. */

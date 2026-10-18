@@ -96,7 +96,8 @@ test("host facts produce informative progress even when the model emits no comme
  expect(projected).toContainEqual(expect.objectContaining({kind:"body.commit",purpose:"progress",text:expect.stringContaining("仓库清单")}));
  expect(JSON.stringify(projected)).not.toMatch(/PRIVATE|TOKEN|t-head|--jq/);
  const failure=projectRunEnvelope({type:"tool.failed",data:{tool_id:"mcp.mcp.voxloom-web__web_fetch",error_code:"PRIVATE"}});
- expect(JSON.stringify(failure)).toContain("尚未成功");expect(JSON.stringify(failure)).not.toContain("PRIVATE");
+ const failureText=JSON.stringify(failure) ?? "";
+ expect(failureText).toContain("尚未成功");expect(failureText).not.toContain("PRIVATE");
 });
 
 test("repository API issue and pull endpoints retain their own activity",()=>{

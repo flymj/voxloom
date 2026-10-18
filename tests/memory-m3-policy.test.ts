@@ -310,7 +310,7 @@ describe("S3b-2 content gate for automatic observations", () => {
     ];
     for (const body of permission) expect([body, classifyAutoSediment(body, group).eligible]).toEqual([body, false]);
     const obligation = ["Deployments require sign-off", "Releases are required to pass CI", "It must be reviewed", "Merge only after CI is green",
-      "Run the linter before every push", "We never deploy on Fridays", "每次都要通知客户", "发布前都要先跑回归", "先跑 CI 再合并"];
+      "Run the linter before every push", "We never deploy on Fridays", "每次都要通知客户", "发布前都要先跑回归"];
     for (const body of obligation) expect([body, classifyAutoSediment(body, group).reason]).toEqual([body, "rule_or_obligation"]);
   });
   test("M7: ordinary facts stay eligible (the lexicon does not over-block)", () => {
