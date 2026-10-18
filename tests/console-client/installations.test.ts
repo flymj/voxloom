@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { ApiError } from "../../src/admin/console/client/core/errors.ts";
 import { featureHarness, flush, deferred, TestNode } from "./support/feature-harness.ts";
 const modulePath = "./features/installations/index.ts";
-/** R9: the session editor is the operator's; participants get a read-only summary (see the participant tests below). */
+/** Operator fixtures exercise platform sessions; account fixtures exercise their own tenant sessions. */
 const operatorHarness = (exportName: string, request: (path: string, options?: any) => Promise<unknown>) => featureHarness(modulePath, exportName, request, true);
 const installation = { installationId: "i1", workspaceId: "workspace-i1", provider: "dingtalk", connectionId: "c1", conversationId: "g1", agentId: "a1", state: "active", enabled: true, revision: 7, agentRevisionPolicy: "follow_latest", pinnedAgentRevision: null, dreamTimeOverride: null, replyMode: "mention_only", taskMode: "conversation", webAccess: "inherit" };
 const KEY = JSON.stringify(["c1", "g1"]), NEW_KEY = JSON.stringify(["c2", "g2"]);
@@ -13,7 +13,7 @@ function installationResponse(path: string, options: any, current: any = install
 }
 const channels = [{ connectionId: "c1", provider: "dingtalk", displayName: "钉钉主连接" }, { connectionId: "c2", provider: "feishu", displayName: "飞书测试" }];
 const agentsList = [{ agentId: "a1", displayName: "Agent", enabled: true, kind: "local", revision: 9, knowloomKbs: ["kb1"] }, { agentId: "a2", displayName: "Other", enabled: true, kind: "local", revision: 3, knowloomKbs: [] }];
-async function setup(write?: (path: string, options: any) => Promise<unknown>, extra: Record<string, unknown> = {}, operator = true) {
+async function setup(write?: (path: string, options: any) => Promise<unknown>, extra: Record<string, unknown> = {}, operator = true, userEnabled = true) {
   return featureHarness(modulePath, "createInstallationsPage", async (path, options) => {
     if (options?.method) return write ? write(path, options) : installationResponse(path, options);
     if (extra[path] !== undefined) return typeof extra[path] === "function" ? (extra[path] as any)() : extra[path];
@@ -25,7 +25,7 @@ async function setup(write?: (path: string, options: any) => Promise<unknown>, e
     if (path.endsWith("/knowledge")) return { installationId: "i1", dynamicCandidates: [], staticBundles: [] };
     if (path.endsWith("/dream-journal")) return { installationId: "i1", dreamState: { lastDreamDay: "2026-09-28", cursorRecordedAt: 123, cursorMessageId: "cursor-message" }, journal: [{ dreamId: "d1", dreamDay: "2026-09-28", rangeStartAt: 1, rangeEndAt: 2, status: "completed", summary: "Summary", errorText: "", entryCount: 3, messageCount: 4, chunkCount: 2, runtimeRunIds: ["all-fields"], createdAt: 3 }] };
     throw new Error("Unexpected " + path);
-  }, operator);
+  }, operator, [], "user_test", userEnabled);
 }
 type H = Awaited<ReturnType<typeof setup>>;
 const writes = (h: { calls: Array<{ path: string; options?: any }> }) => h.calls.filter(c => c.options?.method);
@@ -104,9 +104,9 @@ test("the detail pane holds the folds 绑定, 群知识, 群共享; the binding'
   expect(h.page.node.querySelectorAll(".vl-md-detail")[0]!.querySelectorAll("h2")[0]!.textContent).toBe("Existing");
   expect(text(h)).toContain("钉钉 · 钉钉主连接"); h.dispose();
 });
-test("a participant's session page is a read-only summary: Agent, reply mode, effective web access and what is shared", async () => {
+test("a disabled account sees a read-only session summary", async () => {
   const item = { ...installation, webAccess: "off", replyMode: "adaptive", groupShareMode: "mcp", sharedMcp: [{ serverId: "s", tools: ["t"], status: "active" }] };
-  const h = await setup(undefined, { "/installations": [item], "/grants?family=skill": { grants: [{ grantId: "g", family: "skill", revision: 1, status: "active", principal: { kind: "account", accountId: "me" }, audience: { ref: "i1" }, items: [{ kind: "skill_library" }] }] } }, false);
+  const h = await setup(undefined, { "/installations": [item], "/grants?family=skill": { grants: [{ grantId: "g", family: "skill", revision: 1, status: "active", principal: { kind: "account", accountId: "me" }, audience: { ref: "i1" }, items: [{ kind: "skill_library" }] }] } }, false, false);
   await h.page.refresh(); await flush();
   expect(h.page.node.querySelectorAll("button").map((n: TestNode) => n.textContent)).not.toContain("绑定新会话");
   expect(rowOf(h, KEY).querySelectorAll(".vl-row-menu")).toHaveLength(0);
@@ -119,6 +119,29 @@ test("a participant's session page is a read-only summary: Agent, reply mode, ef
   const labels = (h.page.node.querySelectorAll(".vl-md-detail")[0]!.querySelectorAll("button") as TestNode[]).map(n => n.textContent);
   for (const forbidden of ["暂停", "恢复", "解绑", "绑定", "保存绑定", "保存回复方式", "保存网页访问"]) expect(labels).not.toContain(forbidden);
   expect(writes(h)).toHaveLength(0); h.dispose();
+});
+test("an enabled account binds its own discovered conversation with its own Agent", async () => {
+  const h = await setup(undefined, {}, false); await h.page.refresh(); await pick(h, NEW_KEY);
+  expect(text(h)).not.toContain("由平台管理员绑定");
+  expect(h.page.node.querySelectorAll("button").map((n: TestNode) => n.textContent)).toContain("绑定新会话");
+  await menu(h, NEW_KEY, "绑定");
+  h.input("installation-agentId", "a2", "change");
+  h.button("保存绑定").click(); await flush();
+  expect(writes(h)).toHaveLength(1);
+  expect(writes(h)[0]).toMatchObject({ path: "/installations/bind", options: { body: { connectionId: "c2", conversationId: "g2", agentId: "a2", expectedRevision: null } } });
+  expect(h.calls.some(c => c.path === "/settings")).toBe(false); h.dispose();
+});
+test("an enabled account edits and controls its own session without operator access", async () => {
+  const h = await setup(undefined, {}, false); await h.page.refresh(); await pick(h);
+  h.input("installation-agentId", "a2", "change"); h.button("保存绑定").click(); await flush();
+  expect(writes(h)[0]).toMatchObject({ path: "/installations/i1/rebind", options: { body: { agentId: "a2", expectedRevision: 7 } } });
+  await menu(h, KEY, "暂停");
+  expect(writes(h)[1]).toMatchObject({ path: "/installations/i1/pause", options: { body: { expectedRevision: 7 } } });
+  await menu(h, KEY, "解绑"); h.button("确认解绑").click(); await flush();
+  expect(writes(h)[2]?.path).toBe("/installations/i1/unbind"); h.dispose();
+  const paused = await setup(undefined, { "/installations": [{ ...installation, state: "paused", enabled: false }] }, false);
+  await paused.page.refresh(); await menu(paused, KEY, "恢复");
+  expect(writes(paused)[0]?.path).toBe("/installations/i1/resume"); paused.dispose();
 });
 test("编辑 in the row menu selects the session and opens its binding fold", async () => {
   const h = await setup(); await h.page.refresh(); await menu(h, KEY, "编辑");

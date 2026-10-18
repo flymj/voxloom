@@ -275,6 +275,28 @@ test("full-capability agents and channels are independent and foreign IDs cannot
   }
 });
 
+test("account session binding accepts owned resources and rejects another account's Agent or connection", async () => {
+  const f = await fixture();
+  const own = f.stores.get(f.alice.user.userId)!, other = f.stores.get(f.bob.user.userId)!;
+  const aliceAgent = own.createAgent({ displayName: "Alice Agent", modelId: "self:model" });
+  const bobAgent = other.createAgent({ displayName: "Bob Agent", modelId: "self:model" });
+  for (const [store, connectionId] of [[own, "alice-channel"], [other, "bob-channel"]] as const) {
+    store.createConnection({ connectionId, displayName: "Personal DingTalk", clientId: connectionId, robotCode: connectionId, secretRef: "fixture/" + connectionId, secretGeneration: 1 });
+    store.discover({ provider: "dingtalk", connectionId, conversationId: "fixture-group", conversationKind: "group", displayName: "Personal group", seenAt: 1 });
+  }
+  const binding = { conversationId: "fixture-group", agentRevisionPolicy: "follow_latest", pinnedAgentRevision: null, repositoryBindings: [], expectedRevision: null };
+  const foreignAgent = await f.call(f.alice, "/installations/bind", "POST", { ...binding, connectionId: "alice-channel", agentId: bobAgent.agentId });
+  expect(foreignAgent.status).toBe(404);
+  const foreignConnection = await f.call(f.alice, "/installations/bind", "POST", { ...binding, connectionId: "bob-channel", agentId: aliceAgent.agentId });
+  expect(foreignConnection.status).toBe(404);
+  expect(own.listInstallations()).toHaveLength(0); expect(other.listInstallations()).toHaveLength(0);
+  const response = await f.call(f.alice, "/installations/bind", "POST", { ...binding, connectionId: "alice-channel", agentId: aliceAgent.agentId });
+  expect(response.status).toBe(201);
+  expect(await response.json()).toMatchObject({ agentId: aliceAgent.agentId, connectionId: "alice-channel", state: "active" });
+  expect(await (await f.call(f.bob, "/installations")).json()).toEqual([]);
+  expect(f.registry.listInstallations()).toHaveLength(0);
+});
+
 test("platform-shared providers are visible and usable in account consoles but read-only and endpoint-masked", async () => {
   const root = mkdtempSync(join(realpathSync(tmpdir()), "voxloom-shared-console-"));
   cleanups.push(() => removeAccountTestRoot(root));

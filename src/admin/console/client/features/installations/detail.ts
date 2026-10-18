@@ -20,7 +20,7 @@ export interface SessionRow { key: string; connectionId: string; conversationId:
 export interface DetailOptions {
   /** How many Skill grants point at this installation (0 when unknown). */
   skillGrantCount?: () => number;
-  ctx: FeatureContext; row: SessionRow; data: () => BindingData; platformWebAccess: () => boolean | null; alive: () => boolean; writable: () => boolean; operator: boolean;
+  ctx: FeatureContext; row: SessionRow; data: () => BindingData; platformWebAccess: () => boolean | null; alive: () => boolean; writable: () => boolean; operator: boolean; canManage: boolean;
   agentName: (agentId: string) => string; channelLabel: (row: SessionRow) => string;
   /** The conflict bar (or nothing) the page keeps at the top of the pane. */
   conflict: HTMLElement | null;
@@ -57,8 +57,8 @@ export function buildSessionDetail(o: DetailOptions) {
   if (item && item.state !== "unbound_retained" && !row.conversation) badges.append(statusBadge("neutral", "未发现"));
   const actions = el("div", "vc-detail-actions");
   const mutate = (label: string, run: () => void, className = "button small", off = false) => { const b = button(label, run, className); b.disabled = off || !o.writable(); return b; };
-  // R9: the controls that change a session's binding are the operator's; a participant reads which Agent answers and what is shared.
-  if (o.operator) {
+  // Management follows tenant ownership; operator remains reserved for platform capabilities.
+  if (o.canManage) {
     if (item && item.state === "active") actions.append(mutate("暂停", () => o.act("pause")));
     if (item && item.state === "paused") actions.append(mutate("恢复", () => o.act("resume")));
     if (item && item.state !== "unbound_retained") actions.append(mutate("解绑", () => o.act("unbind"), "button small danger"));
@@ -73,11 +73,11 @@ export function buildSessionDetail(o: DetailOptions) {
   const setConflict = (bar: HTMLElement | null) => { conflictSlot.replaceChildren(...(bar ? [bar] : [])); };
 
   if (!item) {
-    root.append(note(o.operator ? "这个会话已被发现，但还没有绑定 Agent。绑定后，会话里的消息由所选 Agent 回复。" : "这个会话还没有绑定 Agent；由平台管理员绑定后，会话里的消息由所选 Agent 回复。"));
+    root.append(note(o.canManage ? "这个会话已被发现，但还没有绑定 Agent。绑定后，会话里的消息由所选 Agent 回复。" : "这个会话还没有绑定 Agent；由账号所有者绑定后，会话里的消息由所选 Agent 回复。"));
     return { el: root, setConflict, isDirty: () => false, isBusy: () => false, confirmLeave: async () => true, reveal(_name: FoldName) {}, dispose() { disposed = true; root.replaceChildren(); } };
   }
-  if (item.state === "unbound_retained") root.append(note(o.operator ? "该会话已解绑：历史与知识保留，但不再接收新消息。可在下方重新绑定 Agent。" : "该会话已解绑：历史与知识保留，但不再接收新消息。"));
-  if (!o.operator) return participantSummary();
+  if (item.state === "unbound_retained") root.append(note(o.canManage ? "该会话已解绑：历史与知识保留，但不再接收新消息。可在下方重新绑定 Agent。" : "该会话已解绑：历史与知识保留，但不再接收新消息。"));
+  if (!o.canManage) return participantSummary();
 
 
   const folds = new Map<FoldName, ReturnType<typeof foldSection>>();
@@ -92,7 +92,7 @@ export function buildSessionDetail(o: DetailOptions) {
   }
   function ensure(name: FoldName) { if (!mounted.has(name) && alive()) { mounted.add(name); lazy.get(name)?.(); } }
 
-  /** What a participant sees (R9): which Agent answers, the reply and web settings, and what is shared. Nothing here writes. */
+  /** What a read-only account sees: which Agent answers, the reply and web settings, and what is shared. Nothing here writes. */
   function participantSummary() {
     const box = el("div", "vc-behavior vc-summary"), row = (label: string, value: string) => { const r = el("div", "vc-behavior-row vc-summary-row"); r.append(el("strong", "field-label", label), el("span", "", value)); box.append(r); };
     const source = parseShareSource(item!.shareSource), mode = item!.groupShareMode ?? (parseSharedMcp(item!.sharedMcp).length ? "mcp" : "none");
@@ -104,7 +104,7 @@ export function buildSessionDetail(o: DetailOptions) {
     row("共享来源", !shareSourceApplies(item!, row_.conversation) ? "不适用（单聊）" : source === null && mode === "none" ? "未共享" : source === null ? "选定 MCP 能力" : `${item!.shareSourceDisplayName ?? (source.accountId === null ? "仅主机范围" : source.accountId)} · ${source.plugins.length} 个插件 · ${tools} 个 MCP 工具${status}`);
     const skills = o.skillGrantCount?.() ?? 0;
     row("共享 Skill", skills > 0 ? `${skills} 项授权` : "无");
-    root.append(box, note("绑定与会话设置由平台管理员维护。你借给群的个人能力可在「共享给群」中查看和撤回。"), button("前往共享给群", () => { if (alive()) ctx.navigate("#shares"); }, "button small"));
+    root.append(box, note("当前账号只读，无法修改绑定与会话设置。你借给群的个人能力可在「共享给群」中查看和撤回。"), button("前往共享给群", () => { if (alive()) ctx.navigate("#shares"); }, "button small"));
     return { el: root, setConflict, isDirty: () => false, isBusy: () => false, confirmLeave: async () => true, reveal(_name: FoldName) {}, dispose() { disposed = true; root.replaceChildren(); } };
   }
 

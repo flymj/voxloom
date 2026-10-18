@@ -32,11 +32,12 @@ export function createInstallationsPage(ctx: FeatureContext): FeaturePage {
   const current = () => !disposed && ctx.isCurrent() && node.isConnected;
   const writable = () => current() && ctx.session.status === "ready" && !ctx.session.busy && (ctx.session.operator || ctx.session.user?.enabled === true);
 
-  // R9: binding, pausing and unbinding are the operator's; a participant's 会话 page is a read-only view.
+  // The gateway scopes signed-in accounts to their own tenant, whose sessions they may manage.
   const operator = ctx.session.operator === true;
+  const canManage = operator || ctx.session.user?.enabled === true;
   const shell = pageShell({
     title: "会话", subtitle: "",
-    ...(operator ? { primary: { label: "绑定新会话", onClick: () => openBind() } } : {}),
+    ...(canManage ? { primary: { label: "绑定新会话", onClick: () => openBind() } } : {}),
     refresh: { onClick: () => { void load(); }, updatedAt: () => updatedAt },
   });
   const errorHost = el("div", "vc-errors"), filterHost = el("div", "vc-chips"), emptyBox = el("div");
@@ -93,7 +94,7 @@ export function createInstallationsPage(ctx: FeatureContext): FeaturePage {
     ],
     rows: [], rowId: r => r.key, empty: emptyBox,
     onSelect: id => { void choose(id); },
-    ...(operator ? { rowMenu: (r: SessionRow) => {
+    ...(canManage ? { rowMenu: (r: SessionRow) => {
       const item = r.item, items: MenuItem[] = [];
       if (!item) return [{ label: "绑定", onClick: () => openBind(r.conversation), disabled: !writable() }];
       items.push({ label: "编辑", onClick: () => { void choose(r.key, true); } });
@@ -123,7 +124,7 @@ export function createInstallationsPage(ctx: FeatureContext): FeaturePage {
       loading && data === null ? el("p", "vl-empty-text", "正在读取会话…")
         : loadFailed && data === null ? errorBar({ message: "会话列表读取失败，状态未知。", retry: () => { void load(); } })
         : hasRows ? el("p", "vl-empty-text", "没有符合条件的会话。")
-        : emptyState(operator ? { message: "会话是渠道里的一个群或单聊。绑定 Agent 后，这个会话里的消息由它回复。", action: { label: "绑定新会话", onClick: () => openBind() } }
+        : emptyState(canManage ? { message: "会话是渠道里的一个群或单聊。绑定 Agent 后，这个会话里的消息由它回复。", action: { label: "绑定新会话", onClick: () => openBind() } }
           : { message: "还没有会话。在钉钉里私聊机器人，或把它加进群，会话就会出现在这里。" }));
   }
   function paintFilters() {
@@ -149,7 +150,7 @@ export function createInstallationsPage(ctx: FeatureContext): FeaturePage {
     if (!row || !data) { detailHost.replaceChildren(el("p", "vl-empty-text vc-placeholder", "选择左侧的会话查看绑定、群知识和群共享。")); return; }
     const conflict = conflictKey === row.key ? conflictFor(row) : null;
     detail = buildSessionDetail({
-      ctx, row, data: () => data!, platformWebAccess: () => platformWeb, alive: current, writable, operator, skillGrantCount: () => row.item ? skillCounts.get(row.item.installationId) ?? 0 : 0, agentName, channelLabel, conflict, openFolds,
+      ctx, row, data: () => data!, platformWebAccess: () => platformWeb, alive: current, writable, operator, canManage, skillGrantCount: () => row.item ? skillCounts.get(row.item.installationId) ?? 0 : 0, agentName, channelLabel, conflict, openFolds,
       onFold: (name, open) => { openFolds.set(name, open); },
       act: (kind, value) => { if (row.item) void act(row.item, kind, value); },
       bind: () => openBind(row.conversation),
