@@ -36,10 +36,12 @@ resuming the same run does not restore the investigation budget. Reaching a
 boundary does not prove the task succeeded: the completion gate still checks the
 answer, and missing evidence leaves the task incomplete.
 
-Group tasks send a content-free acceptance receipt and at most one safe progress
-notice per minute. Final text, including a retained incomplete conclusion, uses
-the existing public/private delivery policy. Personal-data results never become
-group progress text.
+Group tasks use one live task card when the connection has a configured, verified
+streaming template. Acceptance and safe progress update that card in place; a
+public final answer closes the same card. Personal-data results stay private to
+the initiator. Unverified connections retain the content-free acceptance receipt
+and at most one safe progress notice per minute. Delivery mode is durable for
+each admitted task, so an existing task finishes with its original mode.
 
 ```bash
 voxloom agent add \

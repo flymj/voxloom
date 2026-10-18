@@ -21,7 +21,7 @@ const U1 = "11111111-1111-4111-8111-111111111111", U2 = "22222222-2222-4222-8222
 const cleanups: Array<() => void | Promise<void>> = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
 
-type Step = "ask" | "ask2" | "fail" | "hold";
+type Step = "ask" | "ask2" | "ask_same2" | "fail" | "hold";
 const stop = (delta: string): llmGateway.ModelStreamEvent[] => [{ kind: "model.content.delta", payload: { delta } }, { kind: "model.stop", payload: { reason: "stop" } }];
 
 async function fixture(scripts: Record<string, Step> = {}, finals: Record<string, string> = {}, clock?: { t: number }, vision = false) {
@@ -55,9 +55,9 @@ async function fixture(scripts: Record<string, Step> = {}, finals: Record<string
       const index = request.messages.filter((m) => m.role === "tool").length;
       if (step === "fail") throw new Error("upstream broke");
       if (step === "hold") await gate;
-      if ((step === "ask" && index === 0) || (step === "ask2" && index < 2)) {
+      if ((step === "ask" && index === 0) || ((step === "ask2" || step === "ask_same2") && index < 2)) {
         const name = request.tool_schemas.map((s) => { const x = s as { function?: { name?: string }; name?: string }; return String(x.function?.name ?? x.name ?? ""); }).find((n) => n === "ask_user_question")!;
-        const json = JSON.stringify({ prompt: index === 0 ? "Which project?" : "Which branch?" });
+        const json = JSON.stringify({ prompt: index === 0 || step === "ask_same2" ? "Which project?" : "Which branch?" });
         yield { kind: "model.request.started", payload: { request_id: "q" } };
         yield { kind: "model.tool.request.started", payload: { index: 0, call_id: "q", name } };
         yield { kind: "model.tool.arguments.delta", payload: { index: 0, call_id: "q", delta: json } };
@@ -1269,7 +1269,7 @@ test("two privately delivered group questions never pick the newest task implici
 describe("write-tier MCP confirmation by DingTalk reply", () => {
   const WAITING = "上一个任务正在等你在 Console 确认一项操作。发送“取消”可以终止它。";
   /** The real approval store behind a task parked in waiting_for_approval; the service's own status is stubbed like the approval notice test. */
-  async function parked(conversation: Partial<SubmitIntakeInput> = {}, risk: { level: "high"; reason: "destructive" | "external_send" } | null = null) {
+  async function parked(conversation: Partial<SubmitIntakeInput> = {}, risk: { level: "high"; reason: "destructive" | "external_send" } | null = null, liveCard = false) {
     const { McpApprovals } = await import("../src/accounts/personal-tools/mcp-approvals.ts");
     const { mcpConfirmationGroupSafeText, mcpConfirmationText } = await import("../src/accounts/personal-tools/channel-messages.ts");
     const f = await fixture({ "MARK-H": "hold" });
@@ -1288,7 +1288,7 @@ describe("write-tier MCP confirmation by DingTalk reply", () => {
       },
       decideMcpConfirmation: async (u: string, id: string, code: string, decision: "approve" | "reject") => approvals.decideByCode(u, id, code, decision) !== null,
     };
-    const c = fresh(f.ports({ tasks: tasks as never }));
+    const c = fresh(f.ports({ tasks: tasks as never, ...(liveCard ? { streaming: groupStreaming(f) } : {}) }));
     const first = f.submit("MARK-H", conversation);
     await f.pump(c, settled(f, first));
     const requestId = f.ledger.getIntake(first)!.requestId!;
@@ -1296,6 +1296,15 @@ describe("write-tier MCP confirmation by DingTalk reply", () => {
     const text = mcpConfirmationText({ agentName: "Assistant", serverId: "quotes", tool: "submit_order", argsSummary: '{"symbol":"AAPL"}', code: created.view.code, minutes: 4, ...(risk ?? {}) });
     return { f, c, first, requestId, approvals, created, text, safe: mcpConfirmationGroupSafeText(requestId.slice(0, 8), risk?.level) };
   }
+
+  test("group live card retains private MCP confirmation without another group notice", async () => {
+    const p = await parked(GROUP, null, true);
+    await p.f.pump(p.c, () => p.f.deliveries(p.first).some(d => d.dedupeKey.startsWith("mcp:")));
+    const out = p.f.deliveries(p.first).filter(d => d.dedupeKey.startsWith("mcp:"));
+    expect(out).toHaveLength(1);
+    expect(out[0]?.targetKind).toBe("direct");
+    expect(p.f.bodyOf(p.first, out[0]!.dedupeKey)).toBe(p.text);
+  });
 
   test("direct: the exact confirmation text goes to the requester; 确认 <code> approves and is acknowledged", async () => {
     const p = await parked();
@@ -1388,7 +1397,7 @@ describe("write-tier MCP confirmation by DingTalk reply", () => {
 describe("self-change approval confirmation by DingTalk reply", () => {
   const change = { kind: "agent_skills" as const, expectedRevision: 1, patch: { skills: [{ name: "demo", digest: "a".repeat(64) }] }, installed: true,
     items: [{ key: "skills+:demo", field: "skills", tier: "confirm" as const, before: null, after: { name: "demo", digest: "a".repeat(64) } }] };
-  async function parked(conversation: Partial<SubmitIntakeInput> = {}) {
+  async function parked(conversation: Partial<SubmitIntakeInput> = {}, liveCard = false) {
     const { SelfApprovals } = await import("../src/accounts/personal-tools/self-approvals.ts");
     const { selfConfirmationGroupSafeText, selfConfirmationText } = await import("../src/accounts/personal-tools/channel-messages.ts");
     const f = await fixture({ "MARK-S": "hold" });
@@ -1410,7 +1419,7 @@ describe("self-change approval confirmation by DingTalk reply", () => {
         return apply === null ? "rejected" as const : "applied" as const;
       },
     };
-    const c = fresh(f.ports({ tasks: tasks as never }));
+    const c = fresh(f.ports({ tasks: tasks as never, ...(liveCard ? { streaming: groupStreaming(f) } : {}) }));
     const first = f.submit("MARK-S", conversation);
     await f.pump(c, settled(f, first));
     const requestId = f.ledger.getIntake(first)!.requestId!;
@@ -1419,6 +1428,15 @@ describe("self-change approval confirmation by DingTalk reply", () => {
     const text = selfConfirmationText({ summary: "安装并启用 skill demo", code, minutes: 10 });
     return { f, c, first, requestId, approvals, view, code, text, safe: selfConfirmationGroupSafeText(requestId.slice(0, 8)) };
   }
+
+  test("group live card retains private self confirmation without another group notice", async () => {
+    const p = await parked(GROUP, true);
+    await p.f.pump(p.c, () => p.f.deliveries(p.first).some(d => d.dedupeKey.startsWith("self:")));
+    const out = p.f.deliveries(p.first).filter(d => d.dedupeKey.startsWith("self:"));
+    expect(out).toHaveLength(1);
+    expect(out[0]?.targetKind).toBe("direct");
+    expect(p.f.bodyOf(p.first, out[0]!.dedupeKey)).toBe(p.text);
+  });
 
   test("direct: full text with the code goes to the requester; 确认 CODE applies it", async () => {
     const p = await parked();
@@ -1623,3 +1641,141 @@ for (const conversationKind of ["direct", "group"] as const) {
     expect(f.deliveries(id).filter(d => d.dedupeKey === privateKey)).toHaveLength(1);
   });
 }
+
+const groupStreaming = (f: Awaited<ReturnType<typeof fixture>>): NonNullable<ChannelTaskCoordinatorPorts["streaming"]> => ({
+  modeInput: () => ({ verdict: { verifiedAt: 1, connectionId: "conn", templateId: "tpl", createIdempotent: true, resumeUpdateByStreamId: true, terminalRetryOk: true, isolatesStaleUpdates: true, maxUpdateChars: 2000, minUpdateIntervalMs: 1000, notes: "fixture" }, connectionTemplateConfigured: true, producerSupported: true }),
+  sink: ({ userId, taskId }) => f.service.taskEventSink(taskId, userId),
+  readPage: (taskId, after, limit) => f.service.runEventLog.readPage(taskId, after, limit),
+  producerDrained: () => true,
+});
+for (const tainted of [false, true]) {
+  test(`group live card keeps one identity and private final delivery (tainted=${tainted})`, async () => {
+    const f = await fixture({ "CARD-HOLD": "hold" }, { "CARD-HOLD": "FINAL CARD RESULT" });
+    const w = watched(f);
+    const id = f.submit("CARD-HOLD", GROUP);
+    const ports = f.ports({ tasks: { ...w.tasks, channelTaskOutcome: async (u, t) => ({ ...await w.tasks.channelTaskOutcome(u, t), usedPersonalData: tainted }) }, streaming: groupStreaming(f) });
+    let c = fresh(ports);
+    await f.pump(c, () => (f.ledger.streamRecord(id)?.targetVersion ?? 0) > 0);
+    expect(f.deliveries(id)).toHaveLength(0);
+    c = fresh(ports);
+    await c.tick();
+    f.release();
+    await f.pump(c, () => f.ledger.streamRecord(id)?.terminalVersion != null);
+    expect(f.ledger.listStreamRecords(id)).toHaveLength(1);
+    expect(f.deliveries(id).some(d => d.targetKind === "conversation")).toBe(false);
+    if (tainted) expect(f.bodyOf(id, "result:private")).toContain("FINAL CARD RESULT");
+    else expect(f.deliveries(id)).toHaveLength(0);
+    const versions = f.ledger.streamRecord(id)!.targetVersion;
+    await fresh(ports).tick();
+    expect(f.ledger.streamRecord(id)!.targetVersion).toBe(versions);
+  });
+}
+
+test("pending group producer support emits no notices before selecting the single live card", async () => {
+  const clock = { t: 1000 };
+  const f = await fixture({ "PENDING-CARD": "hold" }, {}, clock);
+  let pending = true;
+  const streaming = groupStreaming(f);
+  const modeInput = streaming.modeInput;
+  streaming.modeInput = x => { if (pending) throw new Error("run_event_support_pending"); return modeInput(x); };
+  const id = f.submit("PENDING-CARD", GROUP);
+  const c = fresh(f.ports({ streaming }));
+  await c.tick();
+  clock.t += 120_000;
+  await c.tick();
+  expect(f.ledger.streamRecord(id)).toBeNull();
+  expect(f.deliveries(id)).toHaveLength(0);
+  pending = false;
+  await c.tick();
+  expect(f.ledger.streamRecord(id)?.mode).toBe("streaming");
+  expect(f.deliveries(id)).toHaveLength(0);
+});
+
+test("group questions and resumed answers update the same card after restart", async () => {
+  const f = await fixture({ "GROUP-CARD-ASK": "ask2" }, { "GROUP-CARD-ASK": "GROUPFINALANSWER" });
+  const id = f.submit("GROUP-CARD-ASK", GROUP);
+  const ports = f.ports({ streaming: groupStreaming(f) });
+  let c = fresh(ports);
+  await f.pump(c, () => f.service.runEventLog.readPage(f.ledger.getIntake(id)?.requestId ?? "", 0, 100).events.some(e => e.event.kind === "question" && e.event.text.includes("Which project?")));
+  expect(f.deliveries(id)).toHaveLength(0);
+  expect(f.ledger.streamRecord(id)?.terminalVersion).toBeNull();
+  c = fresh(ports);
+  f.submit("Project Atlas", GROUP);
+  await f.pump(c, () => f.service.runEventLog.readPage(f.ledger.getIntake(id)?.requestId ?? "", 0, 100).events.some(e => e.event.kind === "question" && e.event.text.includes("Which branch?")));
+  expect(f.deliveries(id)).toHaveLength(0);
+  expect(f.ledger.listStreamRecords(id)).toHaveLength(1);
+  c = fresh(ports);
+  f.submit("master", GROUP);
+  await f.pump(c, () => f.ledger.streamRecord(id)?.terminalVersion != null);
+  expect(f.ledger.listStreamRecords(id)).toHaveLength(1);
+  expect(f.deliveries(id).some(d => d.kind === "result")).toBe(false);
+});
+
+test("group failed partial final retains failed status and private initiator evidence", async () => {
+  const f = await fixture({ "GROUP-PARTIAL": "hold" });
+  const w = watched(f);
+  const tasks = { ...w.tasks, channelTaskOutcome: async (u: string, t: string) => ({ ...await w.tasks.channelTaskOutcome(u, t), status: "failed" as const, reason: "no_effective_progress", resultText: "PARTIALPRIVATEEVIDENCE", usedPersonalData: true }) };
+  const id = f.submit("GROUP-PARTIAL", GROUP);
+  const ports = f.ports({ tasks, streaming: groupStreaming(f) });
+  await f.pump(fresh(ports), () => f.ledger.streamRecord(id)?.terminalVersion != null);
+  expect(f.bodyOf(id, "failure:private")).toContain("PARTIALPRIVATEEVIDENCE");
+  expect(f.deliveries(id).some(d => d.targetKind === "conversation")).toBe(false);
+  const task = f.ledger.getIntake(id)!.requestId!;
+  expect(f.service.runEventLog.terminal(task)?.event).toMatchObject({ kind: "terminal", code: "failed", reasonCode: "no_effective_progress", resultOutputId: "result" });
+  await fresh(ports).tick();
+  expect(f.deliveries(id).filter(d => d.dedupeKey === "failure:private")).toHaveLength(1);
+});
+
+for (const sameWording of [false, true]) {
+  test(`tainted group question restart preserves round identity (same wording=${sameWording})`, async () => {
+    const f = await fixture({ "TAINT-CARD-ASK": sameWording ? "ask_same2" : "ask2" }, { "TAINT-CARD-ASK": "PRIVATEFINALANSWER" });
+    const w = watched(f);
+    const ports = f.ports({ tasks: w.tasks, streaming: groupStreaming(f) });
+    const id = f.submit("TAINT-CARD-ASK", GROUP);
+    const privateQuestions = () => f.deliveries(id).filter(d => d.kind === "question" && d.targetKind === "direct");
+    let c = fresh(ports);
+    await f.pump(c, () => privateQuestions().length === 1);
+    const firstKey = privateQuestions()[0]!.dedupeKey;
+    expect(firstKey).toMatch(/^question:stream:\d+:private$/u);
+    expect(f.bodyOf(id, firstKey)).toContain("Which project?");
+    await fresh(ports).tick();
+    expect(privateQuestions()).toHaveLength(1);
+    const task = f.ledger.getIntake(id)!.requestId!;
+    await f.service.replyChannelTask(U1, task, "Project Atlas");
+    for (let i = 0; i < 100; i++) {
+      const outcome = await f.service.channelTaskOutcome(U1, task);
+      if (outcome.status === "waiting_for_input" && f.service.runEventLog.readPage(task, 0, 100).events.some(e => e.source.runRound > 1)) break;
+      await Bun.sleep(10);
+    }
+    c = fresh(ports);
+    await f.pump(c, () => privateQuestions().length === 2);
+    const secondKey = privateQuestions()[1]!.dedupeKey;
+    expect(secondKey).not.toBe(firstKey);
+    expect(f.bodyOf(id, secondKey)).toContain(sameWording ? "Which project?" : "Which branch?");
+    await fresh(ports).tick();
+    expect(privateQuestions()).toHaveLength(2);
+    expect(f.ledger.listStreamRecords(id)).toHaveLength(1);
+  });
+}
+
+test("group private question identity reads beyond the bounded progress prefix", async () => {
+  const f = await fixture({ "TAINT-LONG-CARD": "ask" });
+  const w = watched(f);
+  const streaming = groupStreaming(f);
+  const read = streaming.readPage;
+  streaming.readPage = (task, after, limit) => {
+    const prefix = Array.from({ length: 10_000 }, (_, i) => ({ readSeq: i + 1, source: { taskId: task, runRound: 0, sourceSeq: i + 1 }, at: 0, event: { kind: "status" as const, code: "running" as const } }));
+    const actual = read(task, 0, Number.MAX_SAFE_INTEGER);
+    const remaining = [...prefix, ...actual.events.map(e => ({ ...e, readSeq: e.readSeq + prefix.length }))].filter(e => e.readSeq > after);
+    const events = remaining.slice(0, limit);
+    return { events, expired: false, next: remaining.length > events.length ? events.at(-1)!.readSeq : null };
+  };
+  const id = f.submit("TAINT-LONG-CARD", GROUP);
+  const ports = f.ports({ tasks: w.tasks, streaming });
+  await f.pump(fresh(ports), () => f.deliveries(id).some(d => d.kind === "question" && d.targetKind === "direct"));
+  const delivery = f.deliveries(id).find(d => d.kind === "question")!;
+  expect(Number(delivery.dedupeKey.split(":")[2])).toBeGreaterThan(10_000);
+  expect(f.bodyOf(id, delivery.dedupeKey)).toContain("Which project?");
+  await fresh(ports).tick();
+  expect(f.deliveries(id).filter(d => d.kind === "question")).toHaveLength(1);
+});

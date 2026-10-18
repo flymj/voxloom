@@ -231,3 +231,100 @@ test("delivery-failure fallback survives a throwing visibility recheck and still
   expect(rejections).toEqual([]);
   pump.stop();
 });
+
+for (const tainted of [false, true]) {
+  test(`group card hides interim prose and only publishes a safe terminal (tainted=${tainted})`, async () => {
+    const led = fakeStreamLedger();
+    led.facts = { ...led.facts, conversationKind: "group", tainted };
+    const record = led.streamRecord.bind(led);
+    led.streamRecord = id => { const r = record(id); return r && { ...r, conversationKind: "group" }; };
+    const page = led.log.readPage.bind(led.log);
+    led.log.readPage = (task, after, limit) => { const p = page(task, after, limit); return { ...p, events: p.events.map(e => e.event.kind === "terminal" ? { ...e, event: { ...e.event, resultOutputId: "o2" } } : e) }; };
+    const port = fakeStreamPort({ isolatesStaleUpdates: true });
+    const pump = new StreamDeliveryPump({ ledger: led, log: led.log, send: port, visibility: () => led.facts, now: led.now });
+    pump.start();
+    led.publish({ version: 1, body: "INTERIM MODEL SECRET" });
+    led.advance(1000);
+    expect(port.calls[0]?.content).not.toContain("INTERIM MODEL SECRET");
+    led.publish({ version: 2, body: "AUTHORITATIVE FINAL" });
+    led.publishTerminal(3);
+    for (let i = 0; i < 4; i++) { led.advance(1000); await Promise.resolve(); }
+    const final = port.calls.at(-1)!;
+    expect(final.op).toBe("final");
+    if (tainted) {
+      expect(final.content).not.toContain("AUTHORITATIVE FINAL");
+      expect(final.content).toContain("结果仅向发起人提供");
+    } else expect(final.content).toContain("AUTHORITATIVE FINAL");
+    pump.stop();
+  });
+}
+
+test("group terminal without an authoritative output never publishes earlier model text", async () => {
+  const led = fakeStreamLedger();
+  led.facts = { ...led.facts, conversationKind: "group" };
+  const record = led.streamRecord.bind(led);
+  led.streamRecord = id => { const r = record(id); return r && { ...r, conversationKind: "group" }; };
+  const port = fakeStreamPort({ isolatesStaleUpdates: true });
+  led.publish({ version: 1, body: "UNCOMMITTEDMODELSECRET" });
+  led.publishTerminal(2);
+  const pump = new StreamDeliveryPump({ ledger: led, log: led.log, send: port, visibility: () => led.facts, now: led.now });
+  pump.start();
+  for (let i = 0; i < 4; i++) { led.advance(1000); await Promise.resolve(); }
+  expect(port.calls.at(-1)?.op).toBe("final");
+  expect(port.calls.at(-1)?.content).not.toContain("UNCOMMITTEDMODELSECRET");
+  pump.stop();
+});
+
+for (const tainted of [false, true]) {
+  test(`non-isolating group fallback rechecks authoritative final privacy (tainted=${tainted})`, async () => {
+    const led = fakeStreamLedger();
+    led.facts = { ...led.facts, conversationKind: "group" };
+    const record = led.streamRecord.bind(led);
+    led.streamRecord = id => { const r = record(id); return r && { ...r, conversationKind: "group" }; };
+    const page = led.log.readPage.bind(led.log);
+    led.log.readPage = (task, after, limit) => { const p = page(task, after, limit); return { ...p, events: p.events.map(e => e.event.kind === "terminal" ? { ...e, event: { ...e.event, resultOutputId: "o2" } } : e) }; };
+    const port = fakeStreamPort({ isolatesStaleUpdates: false, timeoutOn: 2 });
+    const pump = new StreamDeliveryPump({ ledger: led, log: led.log, send: port, visibility: () => led.facts, now: led.now, updateTimeoutMs: 500 });
+    led.publish({ version: 1, body: "HIDDENINTERIM" });
+    pump.start();
+    led.advance(500);
+    led.publish({ version: 2, body: "PUBLICFINALBODY" });
+    led.advance(5000);
+    led.facts = { ...led.facts, tainted };
+    led.publishTerminal(3);
+    led.advance(5000);
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(port.finalizedCount).toBe(1);
+    const final = port.calls.at(-1)!;
+    expect(final.content).not.toContain("HIDDENINTERIM");
+    if (tainted) expect(final.content).not.toContain("PUBLICFINALBODY");
+    else expect(final.content).toContain("PUBLICFINALBODY");
+    pump.stop();
+  });
+}
+
+test("group terminal and fallback omit an earlier answered question", async () => {
+  const led = fakeStreamLedger();
+  led.facts = { ...led.facts, conversationKind: "group" };
+  const record = led.streamRecord.bind(led);
+  led.streamRecord = id => { const r = record(id); return r && { ...r, conversationKind: "group" }; };
+  const page = led.log.readPage.bind(led.log);
+  led.log.readPage = (task, after, limit) => { const p = page(task, after, limit); return { ...p, events: [
+    { readSeq: 0, source: { taskId: task, runRound: 0, sourceSeq: 0 }, at: 0, event: { kind: "question" as const, text: "OLDANSWEREDQUESTION" } },
+    ...p.events.map(e => e.event.kind === "terminal" ? { ...e, event: { ...e.event, resultOutputId: "o2" } } : e),
+  ] }; };
+  const port = fakeStreamPort({ isolatesStaleUpdates: false, timeoutOn: 2 });
+  led.publish({ version: 1, body: "HIDDENINTERIM" });
+  const pump = new StreamDeliveryPump({ ledger: led, log: led.log, send: port, visibility: () => led.facts, now: led.now, updateTimeoutMs: 500 });
+  pump.start();
+  led.advance(500);
+  led.publish({ version: 2, body: "PUBLICFINALBODY" });
+  led.publishTerminal(3);
+  led.advance(5000);
+  await new Promise(resolve => setTimeout(resolve, 0));
+  expect(port.finalizedCount).toBe(1);
+  const terminal = port.calls.filter(c => c.op === "final");
+  expect(terminal.length).toBeGreaterThan(0);
+  for (const c of terminal) expect(c.content).not.toContain("OLDANSWEREDQUESTION");
+  pump.stop();
+});

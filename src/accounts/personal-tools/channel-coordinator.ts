@@ -712,7 +712,8 @@ export class ChannelTaskCoordinator {
 
   #addWatch(intake: IntakeView, authority: RunAuthority, requestId: string, session: SessionView, request: { text: string; images?: readonly RuntimeImageAttachment[] } | null = null): void {
     const userId = principalAccountId(authority);
-    if (intake.provider === "dingtalk" && intake.conversationKind === "group") {
+    const mode = this.#modeFor(intake, userId, requestId);
+    if (mode.mode === "legacy" && intake.provider === "dingtalk" && intake.conversationKind === "group") {
       this.#p.ledger.enqueueDelivery({ intakeId: intake.intakeId, requestId, dedupeKey: `group:accepted:${requestId}`, kind: "notice",
         audience: "conversation", targetKind: "conversation", text: groupAcceptedText(requestId.slice(0, 8)) });
     }
@@ -721,7 +722,7 @@ export class ChannelTaskCoordinator {
     if (session.taintedAt !== null) this.#p.ledger.markRequestPrivateContext(userId, requestId);
     if (this.#watch.has(intake.intakeId)) return;
     if (this.#watch.size >= WATCH_LIMIT) { this.#overflow = true; return; }
-    this.#watch.set(intake.intakeId, { intake, userId, requestId, scopeKey: session.scopeKey, epoch: session.epoch, taintNoted: false, last: null, counts: { question: 0, approval: 0, account: 0 }, seeded: false, live: freshLive(), lastReadSeq: 0, modePending: 0, modePendingReason: null, childHinted: new Set(), authority, connectProvider: null, reparked: false, request, ...this.#modeFor(intake, userId, requestId) });
+    this.#watch.set(intake.intakeId, { intake, userId, requestId, scopeKey: session.scopeKey, epoch: session.epoch, taintNoted: false, last: null, counts: { question: 0, approval: 0, account: 0 }, seeded: false, live: freshLive(), lastReadSeq: 0, modePending: 0, modePendingReason: null, childHinted: new Set(), authority, connectProvider: null, reparked: false, request, ...mode });
   }
 
   /**
@@ -839,13 +840,16 @@ export class ChannelTaskCoordinator {
       const settled = this.#modeFor(w.intake, w.userId, w.requestId);
       w.mode = settled.mode;
       w.streamId = settled.streamId;
+      if (w.mode === "legacy" && w.intake.provider === "dingtalk" && w.intake.conversationKind === "group") {
+        this.#p.ledger.enqueueDelivery({ intakeId: w.intake.intakeId, requestId: w.requestId, dedupeKey: `group:accepted:${w.requestId}`, kind: "notice", audience: "conversation", targetKind: "conversation", text: groupAcceptedText(w.requestId.slice(0, 8)) });
+      }
       if (w.mode === null) {
         this.#noteModePending(w, "mode_undecided", "投递模式未定，下一 tick 重试");
         return false;
       }
     }
     if (!w.seeded) {
-      if (w.mode === "streaming" && !this.#preview(w)) {
+      if (w.mode === "streaming" && !this.#preview(w) && !this.#groupCard(w)) {
         // After a restart, states already written to the event log must not be published again.
         const record = this.#p.ledger.streamRecord(w.streamId);
         const publishedTos: number[] = [];
@@ -868,7 +872,7 @@ export class ChannelTaskCoordinator {
       w.seeded = true;
     }
     const outcome = await this.#p.tasks.channelTaskOutcome(w.userId, w.requestId);
-    if (w.mode === "streaming" && !this.#preview(w)) this.#resumeCard(w, outcome.status);
+    if (w.mode === "streaming" && !this.#preview(w) && !this.#groupCard(w)) this.#resumeCard(w, outcome.status);
     // Taint goes from unset to set within an epoch and is checked on every observation, not only when the status changes.
     if (outcome.usedPersonalData) {
       const current = this.#p.ledger.getSession(w.scopeKey);
@@ -918,7 +922,7 @@ export class ChannelTaskCoordinator {
       robotDecision = decided.robot;
       return decided.plans;
     };
-    if (w.mode === "streaming" && !this.#preview(w)) {
+    if (w.mode === "streaming" && !this.#preview(w) && !this.#groupCard(w)) {
       // Questions and terminal states leave only through the stream record: the parent sink writes the event log first and
       // the published payload is a digest of the snapshot reference (kind plus the log readSeq range it covers).
       const sink = this.#p.streaming?.sink({ userId: w.userId, taskId: w.requestId }) ?? null;
@@ -973,11 +977,18 @@ export class ChannelTaskCoordinator {
       w.last = status;
       return terminal;
     }
-    if (this.#preview(w)) await this.#previewStatusChange(w, status, outcome.question ?? "", restart);
+    if (this.#preview(w) || this.#groupCard(w)) await this.#previewStatusChange(w, status, outcome.question ?? "", restart);
     if (status === "waiting_for_input") {
-      const { n, fresh } = next("question");
-      if (fresh) queued = { key: `question:${n}`, kind: "question", plans: plan("question", questionText(outcome.question ?? ""), safeStatus("question")) };
-      w.counts.question = n;
+      if (this.#groupCard(w)) {
+        const question = this.#p.streaming?.readPage(w.requestId, 0, Number.MAX_SAFE_INTEGER).events.findLast(e => e.event.kind === "question");
+        if (question === undefined) throw new Error("stream_question_missing");
+        // A durable event identifies this clarification round even if its wording repeats after a reply and restart.
+        queued = { key: `question:stream:${question.readSeq}`, kind: "question", plans: plan("question", questionText(outcome.question ?? ""), safeStatus("question")) };
+      } else {
+        const { n, fresh } = next("question");
+        if (fresh) queued = { key: `question:${n}`, kind: "question", plans: plan("question", questionText(outcome.question ?? ""), safeStatus("question")) };
+        w.counts.question = n;
+      }
     } else if (status === "waiting_for_approval") {
       const { n, fresh } = next("approval");
       // A workbench conversation gets one card per approval from `#workbenchLive` instead of one numbered text.
@@ -1007,6 +1018,10 @@ export class ChannelTaskCoordinator {
         : deliveryPlan({ conversationKind: kind, kind: "result", tainted, recipientAddressable: addressable,
           content: { text: `${text}\n\n${partialBody}`, safeText: `${text}\n${safeStatus("result")}` } }) };
     }
+    if (queued !== null && this.#groupCard(w)) {
+      // The single live card carries questions and public state/result; private copies keep their durable outbox path.
+      queued.plans = queued.plans.filter(p => p.targetKind !== "conversation");
+    }
     if (queued !== null) {
       // The conversation-facing delivery (no suffix) goes in LAST: a restart treats `result` / `failure` as "finished", so the
       // private copy must already exist by then. Delivery order to the people is therefore: private copy, then the group status.
@@ -1018,6 +1033,19 @@ export class ChannelTaskCoordinator {
       }
     }
     // The task is over: its live answer ends here, after the terminal message is queued (a restart in between still finds the delivery key).
+    if (terminal && this.#groupCard(w)) {
+      const sink = this.#p.streaming?.sink({ userId: w.userId, taskId: w.requestId }) ?? null;
+      if (sink === null) throw new Error("stream_sink_missing");
+      if (!this.#p.streaming?.producerDrained(w.requestId)) return false;
+      await sink.writeFinal(status === "completed" ? "completed" : status === "cancelled" ? "cancelled" : "failed", {
+        taskStatus: status === "completed" ? "completed" : status === "cancelled" ? "cancelled" : "failed",
+        text: status === "completed" || status === "failed" ? outcome.resultText : null,
+        ...(outcome.reason == null ? {} : { reasonCode: outcome.reason }),
+      });
+      await this.#publishLogGrowth(w);
+      this.#closePreview(w.streamId);
+      if (this.#p.ledger.streamRecord(w.streamId)?.terminalVersion == null) return false;
+    }
     if (terminal && this.#preview(w)) this.#closePreview(w.streamId);
     w.last = status;
     return terminal;
@@ -1043,6 +1071,7 @@ export class ChannelTaskCoordinator {
     const decided = { plans };
     try {
       for (const p of [...decided.plans].reverse()) {
+        if (this.#groupCard(w) && addressable && p.targetKind === "conversation") continue;
         const { deliveryId } = this.#p.ledger.enqueueDelivery({ intakeId: w.intake.intakeId, requestId: w.requestId, dedupeKey: `${dedupeKey}${p.dedupeSuffix}`, kind: "approval_needed",
           audience: p.audience, targetKind: p.targetKind, text: p.text, ...(p.robotId === undefined ? {} : { robotId: p.robotId }) });
       }
@@ -1074,6 +1103,7 @@ export class ChannelTaskCoordinator {
         : [{ targetKind: "conversation", audience: "conversation", text: `${name === "" ? "" : `@${name} `}${selfConfirmationConsoleText(shortId)}`, dedupeSuffix: "" }];
     try {
       for (const p of [...plans].reverse()) {
+        if (this.#groupCard(w) && addressable && p.targetKind === "conversation") continue;
         const { deliveryId } = this.#p.ledger.enqueueDelivery({ intakeId: w.intake.intakeId, requestId: w.requestId, dedupeKey: `${dedupeKey}${p.dedupeSuffix}`, kind: "approval_needed",
           audience: p.audience, targetKind: p.targetKind, text: p.text });
       }
@@ -1118,20 +1148,31 @@ export class ChannelTaskCoordinator {
    * so the stored conversation is the same with or without a stream. The stream record only carries the answer text as it grows:
    * the serve root's pump turns its versions into a transient preview in the open conversation.
    */
+  #groupCard(w: Watch): boolean { return w.mode === "streaming" && w.intake.provider === "dingtalk" && w.intake.conversationKind === "group"; }
+
   #preview(w: Watch): boolean { return w.mode === "streaming" && w.intake.provider === "workbench"; }
 
   /** The log grew, or a question was asked: let the pump see it. The question also goes into the log, which ends the preview text. */
   async #previewStatusChange(w: Watch, status: string, question: string, restart: boolean): Promise<void> {
     try {
+      if (this.#groupCard(w) && status !== "waiting_for_input") {
+        const code = status === "running" ? "running" : status === "queued" ? "received" : status === "waiting_for_approval" ? "waiting_approval" : status === "waiting_for_account" ? "waiting_account" : null;
+        if (code !== null) await this.#p.streaming?.sink({ userId: w.userId, taskId: w.requestId })?.writeParentEvent({ kind: "status", code }, { taskId: w.requestId, runRound: 0, sourceSeq: 0 });
+      }
       if (status === "waiting_for_input") {
         const sink = this.#p.streaming?.sink({ userId: w.userId, taskId: w.requestId }) ?? null;
-        const existing = restart ? this.#loggedEvents(w).findLast((e) => e.event.kind === "question") : undefined;
-        if (sink !== null && !(existing?.event.kind === "question" && existing.event.text === question)) {
-          await sink.writeParentEvent({ kind: "question", text: question }, { taskId: w.requestId, runRound: 0, sourceSeq: 0 });
+        const groupCard = this.#groupCard(w);
+        // Question identity must include the current round even after the bounded progress scan has reached its cap.
+        const events = groupCard ? this.#p.streaming!.readPage(w.requestId, 0, Number.MAX_SAFE_INTEGER).events : this.#loggedEvents(w);
+        const runRound = groupCard ? events.reduce((max, e) => Math.max(max, e.source.runRound), 0) : 0;
+        const existing = restart || groupCard ? events.findLast((e) => e.event.kind === "question") : undefined;
+        if (groupCard && sink === null) throw new Error("stream_sink_missing");
+        if (sink !== null && !(existing?.event.kind === "question" && existing.event.text === question && (!groupCard || existing.source.runRound === runRound))) {
+          await sink.writeParentEvent({ kind: "question", text: question }, { taskId: w.requestId, runRound, sourceSeq: 0 });
         }
       }
       await this.#publishLogGrowth(w);
-    } catch { /* the preview is best effort; the durable messages do not depend on it */ }
+    } catch (error) { if (this.#groupCard(w)) throw error; /* A workbench preview is best effort. */ }
   }
 
   /** Ends the preview: the terminal version is the pump's last send for this stream. Idempotent. */
@@ -1147,7 +1188,7 @@ export class ChannelTaskCoordinator {
 
   /** Durable, content-free group updates. The outbox is the clock and dedupe source across restarts. */
   #groupProgress(w: Watch, status: string): void {
-    if (w.intake.provider !== "dingtalk" || w.intake.conversationKind !== "group" || (status !== "queued" && status !== "running")) return;
+    if (this.#groupCard(w) || w.intake.provider !== "dingtalk" || w.intake.conversationKind !== "group" || (status !== "queued" && status !== "running")) return;
     const notices = this.#p.ledger.listDeliveries({ intakeId: w.intake.intakeId })
       .filter(d => d.requestId === w.requestId && (d.dedupeKey === `group:accepted:${w.requestId}` || d.dedupeKey.startsWith(`group:progress:${w.requestId}:`)));
     const latest = notices.at(-1);

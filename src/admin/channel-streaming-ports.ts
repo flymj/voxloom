@@ -20,7 +20,6 @@ export function createChannelStreamingPorts(ports: ChannelStreamingFactsPorts): 
       // A workbench conversation streams its answer as a live preview (no card template, no E0 verdict); its durable messages stay on
       // the delivery path. Whether the installation produces run events is the only condition.
       if (intake.provider === "workbench") return { verdict: null, connectionTemplateConfigured: false, producerSupported: ports.service.producesRunEvents, workbench: true };
-      if (intake.conversationKind === "group") return { verdict: null, connectionTemplateConfigured: false, producerSupported: false };
       const connection = ports.getConnection(intake.connectionId, userId);
       const templateId = connection === null ? null : effectiveCodingCardTemplateId(connection);
       return {
