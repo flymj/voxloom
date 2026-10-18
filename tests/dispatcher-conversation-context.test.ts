@@ -144,7 +144,7 @@ test("a pending foreground clarification bypasses intake only for its original s
     requestedCapabilities: ["read"],
   });
   expect(fixture.runtime.calls[0]!.repositoryRoot).toBeUndefined();
-  const identity = fixture.runtime.calls[0]!.instructions.find((instruction) => instruction.startsWith("CONVERSATION_IDENTITY\n"));
+  const identity = fixture.runtime.calls[0]!.instructions.find((instruction) => instruction.startsWith("SENDER_IDENTITY\n"));
   expect(identity).toContain('"display_name": "alice"');
 
   fixture.acceptMention("group-a", "other-sender", "也选择第二种实现方式，继续修改", "bob");

@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -39,7 +40,8 @@ test("Runtime receives the channel sender identity separately from a mentioned b
   const input = fixture.runtime.calls[0]!;
   const { data } = identityFrom(input.instructions);
   expect(data.current_sender).toEqual({ id: "181906", display_name: "flymj", addressing_name: "flymj" });
-  expect(data.assistant).toEqual({ agent_id: installation.agentId, display_name: "小平头" });
+  const conversation = /<conversation_identity_data>\n([\s\S]*)\n<\/conversation_identity_data>/u.exec(input.instructions.find((value) => value.includes("<conversation_identity_data>"))!);
+  expect(JSON.parse(conversation![1]!)).toEqual({ provider: "dingtalk", conversation_kind: "group", assistant: { agent_id: installation.agentId, display_name: "小平头" } });
   expect(JSON.stringify(data)).not.toContain("天才小强");
   expect(input.message).toBe(message);
 });
@@ -157,3 +159,32 @@ test("a reused Runtime session delivers the current nickname to each actual mode
     rmSync(root, { recursive: true, force: true });
   }
 }, 15_000);
+
+test("shared group session: two members keep one prefix and differ only in the suffix (sender_identity)", async () => {
+  const fixture = makeDispatchFixture();
+  fixture.bind("group-a", "天才小强", "回答问题时使用发问者的名字。");
+  fixture.registry.acceptEvent(callback("181906", "flymj", "prefix-first", "@天才小强 你好"));
+  fixture.registry.acceptEvent(callback("another-user", "何坚安", "prefix-second", "@天才小强 我也有一个问题"));
+  await new Dispatcher({ ...fixture.dependencies, maxConcurrentInbox: 4 }).tick(1_000);
+
+  const sha = (text: string) => createHash("sha256").update(text, "utf8").digest("hex");
+  const digests = fixture.runtime.calls.map((call) => {
+    const blocks = call.instructionBlocks!;
+    const group = (stability: string) => sha(blocks.filter((block) => block.stability === stability).map((block) => sha(block.text)).join(""));
+    return { prefix: group("prefix"), suffix: group("suffix"), blocks };
+  });
+  expect(digests).toHaveLength(2);
+  expect(digests[0]!.prefix).toBe(digests[1]!.prefix);
+  expect(digests[0]!.suffix).not.toBe(digests[1]!.suffix);
+  for (const entry of digests) {
+    const prefixText = entry.blocks.filter((block) => block.stability === "prefix").map((block) => block.text).join("\n");
+    expect(prefixText).not.toContain("181906");
+    expect(prefixText).not.toContain("another-user");
+    expect(prefixText).not.toContain("current_sender");
+    const sender = entry.blocks.find((block) => block.name === "sender_identity")!;
+    expect(sender.stability).toBe("suffix");
+    // Ordered right after the prefix blocks: first suffix block.
+    expect(entry.blocks.filter((block) => block.stability === "suffix")[0]!.name).toBe("sender_identity");
+    expect(entry.blocks.some((block) => block.name === "conversation_identity" && block.stability === "prefix")).toBe(true);
+  }
+});

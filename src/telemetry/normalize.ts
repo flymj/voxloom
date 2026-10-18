@@ -87,7 +87,7 @@ export function normalizeUsage(value: unknown): UsageFact {
 // receipt_id is a request-content hash, not a correlation ID. Like content
 // digests and artifact handles, it must never enter the projection or its hash.
 const textKeys = ["run_id", "parent_run_id", "child_run_id", "request_id", "tool_call_id", "tool_id", "call_id", "provider_id", "model_binding", "upstream_model", "api_format", "endpoint_kind", "purpose", "name", "status", "reason", "code", "phase", "cache_status", "cache_semantics",
-  "scene", "reason_code", "limit_name", "gate_authority", "outcome", "rejection_class", "algorithm", "domain", "profile_id", "requested_mode", "interaction_mode", "source", "event", "feedback_kind", "tier", "prompt_tier", "output_id"];
+  "scene", "reason_code", "limit_name", "gate_authority", "outcome", "rejection_class", "algorithm", "domain", "profile_id", "requested_mode", "interaction_mode", "source", "event", "feedback_kind", "tier", "prompt_tier", "output_id", "lane_reason"];
 const numericKeys = ["provider_attempt", "attempt", "input_tokens", "output_tokens", "total_tokens", "context_input_tokens", "context_window_tokens", "cache_denominator_tokens", "cached_tokens", "cache_read_tokens", "cache_write_tokens", "cost_microunits", "reasoning_tokens", "tool_count", "http_status", "status_code",
   "turn", "continuation", "cap", "repetition", "grace_turns", "synthesis_turn", "previous_max_turns", "max_turns", "restored_turn", "verification_reserve_turns", "tool_exposure_count", "conversation_memory_bytes", "input_sequence", "transcript_revision"];
 const metadataKinds = new Set([
@@ -97,7 +97,11 @@ const metadataKinds = new Set([
   // Harness intervention kinds: only identifier-shaped reason fields and counters pass; free text (final_answer, message, next_step) never does.
   "model.retry", "model.requested", "model.thinking_selected", "run.output.discarded", "run.output.progress", "phase.changed", "harness.no_progress", "harness.evidence_grace.armed",
   "harness.evidence_grace.disarmed", "harness.stop_hook.continued", "completion.rejected", "completion.candidate", "run.partial", "run.input.accepted", "budget.auto_extended", "harness.auto_thinking",
+  // Concurrency diagnostics: queue reason and the ids of the Runs queued behind (identifiers only).
+  "run_queued",
 ]);
+// Required identifier fields per allowlisted concurrency kind; an absent one is reported in data.missing.
+const requiredFields: Readonly<Record<string, readonly string[]>> = { run_queued: ["reason"] };
 const eventId = (value: unknown): value is string => typeof value === "string" && value.length > 0 && value.length <= 512 && !/[\u0000-\u001f\u007f]/u.test(value);
 
 export function sanitizeRuntimeEvent(value: unknown): TelemetryEvent {
@@ -125,6 +129,14 @@ export function sanitizeRuntimeEvent(value: unknown): TelemetryEvent {
       if (status !== null) data.status_code = status;
     }
     for (const key of ["elapsed_ms", "duration_ms"]) if (typeof source[key] === "number" && Number.isFinite(source[key]) && source[key] >= 0) data[key] = source[key];
+    if (envelope.type === "run_queued" && Array.isArray(source.queued_behind)) {
+      data.queued_behind_count = source.queued_behind.filter(eventId).length;
+    }
+    const required = requiredFields[envelope.type];
+    if (required !== undefined) {
+      const missing = required.filter((key) => data[key] === undefined);
+      if (missing.length > 0) data.missing = missing.join(",");
+    }
     for (const key of ["retryable", "cancelled"]) if (typeof source[key] === "boolean") data[key] = source[key];
   }
   return { rawRunId: envelope.run_id, sequence, sourceCursor: integer(envelope.cursor), projectionPosition: integer(envelope.projection_position), contractVersion,

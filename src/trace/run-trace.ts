@@ -182,11 +182,25 @@ function parsedArguments(value: unknown): unknown {
   if (typeof value !== "string") return value;
   try { return JSON.parse(value) as unknown; } catch { return value; }
 }
+const RUN_STARTED_SCALARS = ["profile_id", "requested_mode", "interaction_mode", "domain", "execution_mode", "access_mode"] as const;
+/** Safe profile facts only: identifiers, counters and boolean guards; never tokens, prompt bodies or instruction text. */
+function runStartedDetail(data: Record<string, unknown>): Record<string, unknown> {
+  const detail: Record<string, unknown> = { model: data.model_binding, harness: record(data.harness).id, algorithm: data.algorithm };
+  for (const key of RUN_STARTED_SCALARS) if (typeof data[key] === "string" && data[key] !== "") detail[key] = data[key];
+  for (const key of ["tool_exposure_count", "conversation_memory_bytes"]) if (typeof data[key] === "number" && Number.isFinite(data[key])) detail[key] = data[key];
+  const guards = data.text_guards;
+  if (guards !== null && typeof guards === "object" && !Array.isArray(guards)) {
+    const flags: Record<string, boolean> = {};
+    for (const [key, value] of Object.entries(guards)) if (typeof value === "boolean" && /^[a-z_]{1,64}$/u.test(key)) flags[key] = value;
+    detail.text_guards = flags;
+  }
+  return detail;
+}
 function describe(type: string, data: Record<string, unknown>): { level: TraceLevel; title: string; detail: Record<string, unknown> } {
   const detail = tidy(data);
   const tool = label(data.projected_tool_name, label(data.tool_id, label(data.name, "?")));
   switch (type) {
-    case "run.started": return { level: "info", title: `运行开始（模型 ${label(data.model_binding, "?")}）`, detail: { model: data.model_binding, harness: record(data.harness).id, algorithm: data.algorithm } };
+    case "run.started": return { level: "info", title: `运行开始（模型 ${label(data.model_binding, "?")}）`, detail: runStartedDetail(data) };
     case "model.requested": return { level: "info", title: `第 ${label(data.turn, "?")} 轮：请求模型`, detail };
     case "model.tool.request.completed": return { level: "info", title: `模型调用工具 ${label(data.name, "?")}`, detail: { name: data.name, call_id: data.call_id, arguments: parsedArguments(data.arguments) } };
     case "model.usage": return { level: "info", title: "模型用量", detail };

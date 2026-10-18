@@ -10,6 +10,20 @@ function project(events: unknown[], projector = new RunTraceProjector()) {
 }
 
 describe("RunTraceProjector", () => {
+  test("run.started keeps safe profile facts and nothing else", () => {
+    sequence = 0;
+    const steps = project([event("run.started", {
+      model_binding: "fixture:model", harness: { id: "native.v2" }, algorithm: "a1", profile_id: "general", requested_mode: "general", interaction_mode: "chat",
+      domain: "general", tool_exposure_count: 12, conversation_memory_bytes: 345, text_guards: { language: true, fragmentary: false, bad: "x" },
+      execution_mode: "write", access_mode: "workspace_write", system_prompt: "SECRET PROMPT", token: "sk-abc",
+    })]);
+    expect(steps[0]!.detail).toEqual({
+      model: "fixture:model", harness: "native.v2", algorithm: "a1", profile_id: "general", requested_mode: "general", interaction_mode: "chat", domain: "general",
+      execution_mode: "write", access_mode: "workspace_write", tool_exposure_count: 12, conversation_memory_bytes: 345, text_guards: { language: true, fragmentary: false },
+    });
+    expect(JSON.stringify(steps)).not.toContain("SECRET PROMPT");
+  });
+
   test("a tool turn and a failing turn become readable steps; bookkeeping and deltas do not", () => {
     sequence = 0;
     const steps = project([

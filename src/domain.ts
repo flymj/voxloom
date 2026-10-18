@@ -638,7 +638,7 @@ const PREFIX_BLOCK_ORDER = [
   "group_memory", "authorized_coding_autonomy", "room_prompt", "conversation_identity",
 ] as const;
 const SUFFIX_BLOCK_ORDER = [
-  "recent_conversation", "coding_context", "unanswered_requests", "memory_sections_slot", "memory_profile", "memory_retrieval",
+  "sender_identity", "recent_conversation", "coding_context", "unanswered_requests", "memory_sections_slot", "memory_profile", "memory_retrieval",
   "member_settings", "foreground_attachments_note", "inbound_files",
 ] as const;
 

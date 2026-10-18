@@ -176,3 +176,13 @@ test("harness intervention events keep identifier-shaped reason fields and count
   expect(sanitizeRuntimeEvent(event("phase.changed", { phase: "verify", reason: "tests_ran", turn: 3 })).data).toEqual({ phase: "verify", reason: "tests_ran", turn: 3 });
   expect(sanitizeRuntimeEvent(event("some.unlisted.kind", { reason: "x", turn: 1 })).data).toEqual({});
 });
+
+test("run_queued keeps reason and a queued_behind count, never the run ids; absent fields are marked missing", async () => {
+  const { sanitizeRuntimeEvent } = await module();
+  const queued = sanitizeRuntimeEvent(event("run_queued", { reason: "same_asker", queued_behind: ["run-1", "run-2"], run: { prompt: "secret body" } }));
+  expect(queued.data).toEqual({ reason: "same_asker", queued_behind_count: 2 });
+  const bare = sanitizeRuntimeEvent(event("run_queued", {}));
+  expect(bare.data).toEqual({ missing: "reason" });
+  const lane = sanitizeRuntimeEvent(event("run_queued", { reason: "global_cap", queued_behind: [], lane_reason: "global_cap" }));
+  expect(lane.data).toEqual({ reason: "global_cap", queued_behind_count: 0, lane_reason: "global_cap" });
+});

@@ -460,6 +460,8 @@ export interface RuntimeRunOptions {
    * assembled and before it is sent. Best effort and synchronous: a throwing observer is ignored.
    */
   onContextManifest?: (manifest: ContextManifest) => void;
+  /** Reports that persisting the manifest failed (code and inbox id only). The submit still proceeds; a throwing observer is ignored. */
+  onContextManifestRecordFailed?: (info: { code: string; inboxId: string }) => void;
 }
 
 export interface QuestionMatch {
@@ -1431,6 +1433,7 @@ export class RuntimeHost implements CodingRuntimePort {
         this.#observeContextManifest({
           input: prepared, finalBlocks, params, memorySections, sessionRecord, runtimeSessionId: session.runtimeSessionId, dedupedMessageIds,
           onContextManifest: options.onContextManifest,
+          onContextManifestRecordFailed: options.onContextManifestRecordFailed,
         });
       submitted = await this.#lookupOrSubmit(session.runtimeSessionId, sessionRecord.repositoryId, clientRequestId, input, prepareSubmission, prepareTelemetry, observeManifest);
     }
@@ -2511,6 +2514,7 @@ export class RuntimeHost implements CodingRuntimePort {
     runtimeSessionId: string;
     dedupedMessageIds: readonly string[];
     onContextManifest: ((manifest: ContextManifest) => void) | undefined;
+    onContextManifestRecordFailed?: ((info: { code: string; inboxId: string }) => void) | undefined;
   }): (runtimeRunId: string) => void {
     const { input } = args;
     // The manifest describes exactly the list the instructions were built from.
@@ -2557,7 +2561,12 @@ export class RuntimeHost implements CodingRuntimePort {
     };
     const installationId = input.telemetry?.installationId ?? input.hostGrant?.installationId ?? null;
     const persist = () => {
-      try { registry?.recordRunContextManifest({ inboxId: input.correlationId, installationId, manifest }); } catch { /* observation only */ }
+      try { registry?.recordRunContextManifest({ inboxId: input.correlationId, installationId, manifest }); } catch (error) {
+        // Observation only: the submit proceeds, but the failure is visible (code and inbox id, never bodies).
+        const code = typeof (error as { code?: unknown } | null)?.code === "string" ? (error as { code: string }).code : "manifest_record_failed";
+        console.warn(`context manifest record failed for ${input.correlationId}: ${code}`);
+        try { args.onContextManifestRecordFailed?.({ code, inboxId: input.correlationId }); } catch { /* observation only */ }
+      }
     };
     try { args.onContextManifest?.(manifest); } catch { /* observation only */ }
     persist();

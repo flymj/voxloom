@@ -105,7 +105,7 @@ import {
 import type { CodingTaskExecutor } from "../coding/task-scheduler.ts";
 import type { CodingTaskRecord } from "../coding/task-model.ts";
 import { IntakeRouter, type CodingRepositorySource } from "./intake-router.ts";
-import { conversationIdentityInstruction, serializeUntrustedConversationData } from "./conversation-identity.ts";
+import { conversationIdentityInstruction, senderIdentityInstruction, serializeUntrustedConversationData } from "./conversation-identity.ts";
 import { recentConversationWindow } from "./conversation-context.ts";
 import { InboundMediaError, inboundMediaDiagnostic, inboundMediaFailureHint, type InboundMediaDiagnostic, type InboundMediaStage } from "../media/inbound-media-error.ts";
 import type { QcaDelegateProbe } from "../qca/delegate-roster.ts";
@@ -1640,6 +1640,7 @@ export class Dispatcher {
                 ? [{ name: "foreground_attachments_note", text: "本次附带的图像是同一发送者在本会话最近发送的历史图片，用于支持追问；不是本条消息新上传的图片。结合当前问题和文字历史阅读原图，不要声称用户本轮重新发送了图片。" }]
                 : []),
               roomPrompt !== null ? { name: "room_prompt", text: roomPrompt.instruction } : { name: "conversation_identity", text: conversationIdentityInstruction(event, agent) },
+              ...(roomPrompt !== null ? [] : [{ name: "sender_identity", text: senderIdentityInstruction(event) }]),
             ];
             const instructionBlocks = orderInstructionBlocks(namedBlocks.map((block) => instructionBlock(block.name, block.text)));
             try {
@@ -1723,6 +1724,7 @@ export class Dispatcher {
                   afterSequence: delivery.afterSequence,
                   onEvent: (envelope) => runTrace.runtimeEvent(envelope),
                   onContextManifest: (manifest) => runTrace.step("context.manifest", "上下文清单", { ...manifest, sessionWindow: { ...manifest.sessionWindow, messageIds: manifest.sessionWindow.messageIds.slice(0, 50) } }),
+                  onContextManifestRecordFailed: (info) => runTrace.step("context.manifest.record_failed", "上下文清单记录失败", { code: info.code, inboxId: info.inboxId }),
                   onSessionDecision: (info) => runTrace.step("runtime.session", "会话决策", { decision: info.decision, reason: info.reason, ...(info.memoryChange === undefined ? {} : { memoryChange: info.memoryChange }), generation: info.generation, scope: scopeKind(sessionScopeId, installation.installationId), maxParallelRuns: info.maxParallelRuns }),
                   ...(this.#onRuntimeStarted === undefined ? {} : {
                     onStarted: (started: { runtimeSessionId: string; runtimeRunId: string }) => this.#onRuntimeStarted!(inbox.inboxId, started),

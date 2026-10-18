@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { resolvePaths } from "../src/config/paths.ts";
-import { instructionBlock, type ContextManifest } from "../src/domain.ts";
+import { instructionBlock, orderInstructionBlocks, type ContextManifest } from "../src/domain.ts";
 import { RuntimeHost } from "../src/runtime/runtime-host.ts";
 import { Registry, REGISTRY_SCHEMA_VERSION } from "../src/storage/registry.ts";
 
@@ -114,9 +114,38 @@ test("RuntimeHost reports and persists a ContextManifest with block digests, hos
       instructions: ["x"], modelId: "fixture:model", message: "再来", correlationId: "inbox-m2",
     }, { onContextManifest: () => { throw new Error("boom"); } });
     expect(registry.getRunContextManifest("inbox-m2")!.blocks.map(block => block.name)).toEqual(["instruction_0", "awareness"]);
+    // A failing manifest record is visible (trace callback + warn) and the submit still proceeds.
+    const originalRecord = registry.recordRunContextManifest.bind(registry);
+    const warn = console.warn;
+    const warned: string[] = [];
+    console.warn = (...args: unknown[]) => { warned.push(args.join(" ")); };
+    const failures: Array<{ code: string; inboxId: string }> = [];
+    registry.recordRunContextManifest = () => { throw Object.assign(new Error("disk full with body 你是助手"), { code: "SQLITE_FULL" }); };
+    const before = submissions.length;
+    try {
+      await host.run({
+        sessionScopeId: "scope-m", workspaceId: "ws-m", instructionRevision: 1, requestedCapabilities: ["read"],
+        instructions: ["x"], modelId: "fixture:model", message: "第三次", correlationId: "inbox-m3",
+      }, { onContextManifestRecordFailed: (info) => { failures.push(info); } });
+    } finally { console.warn = warn; registry.recordRunContextManifest = originalRecord; }
+    expect(submissions.length).toBe(before + 1);
+    expect(failures.length).toBeGreaterThanOrEqual(1);
+    expect(failures[0]).toEqual({ code: "SQLITE_FULL", inboxId: "inbox-m3" });
+    expect(warned.join("\n")).toContain("inbox-m3");
+    expect(warned.join("\n")).not.toContain("你是助手");
   } finally {
     await host.close();
     registry.close();
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test("sender_identity is a suffix block right after the prefix; conversation_identity stays prefix", () => {
+  expect(instructionBlock("conversation_identity", "c").stability).toBe("prefix");
+  expect(instructionBlock("sender_identity", "s").stability).toBe("suffix");
+  const ordered = orderInstructionBlocks([
+    instructionBlock("memory_retrieval", "m"), instructionBlock("recent_conversation", "r"), instructionBlock("sender_identity", "s"),
+    instructionBlock("conversation_identity", "c"), instructionBlock("agent_instructions", "a"), instructionBlock("routine", "t"),
+  ]);
+  expect(ordered.map(block => block.name)).toEqual(["agent_instructions", "routine", "conversation_identity", "sender_identity", "recent_conversation", "memory_retrieval"]);
 });
