@@ -268,7 +268,7 @@ const DELEGATED_HIGH_LIMIT = 2;
 interface Tracked {
   ingressContext: InstallationRunContext | null;
   /** Personal memory of this private task (owner x agent store), when the feature is on and the store opened. */
-  personal?: { store: WorkspaceStore; accountId: string; agentId: string; question: string; seq: number; candidateIds: string[]; learned: boolean };
+  personal?: { store: WorkspaceStore; accountId: string; agentId: string; question: string; seq: number; candidateIds: string[]; learned: boolean; sourceForgetEpoch: number };
   /** Executor mode: the executor chosen at start (dispatch, resume, status, cancel, await, release all use it). Null in-process. */
   target: ExecTarget | null;
   knowledge?: PersonalKnowledgeLease;
@@ -1632,6 +1632,8 @@ export class PersonalToolsService implements PersonalHttpService {
     try {
       const store = this.#personalMemory.open({ accountId: userId, agentId: request.agent.agentId });
       const now = Date.now();
+      // The epoch the task is admitted under; completion compares against it and never re-labels the result with a newer one (M2).
+      const sourceForgetEpoch = store.memory().forgetEpoch();
       try {
         store.retainInboundMessage({ inboxId: request.requestId, messageType: "text", actorId: userId, actorDisplayName: userId, text: message,
           occurredAt: now, recordedAt: now, actorKind: "human" });
@@ -1646,9 +1648,9 @@ export class PersonalToolsService implements PersonalHttpService {
       }
       const plan = planForegroundMemory({ entries: store.memory().listVisible(now, ["active"]), retrieval, senderId: userId, now });
       const port = new ForegroundMemoryInjection(store.memoryInjections(), plan);
-      const seq = port.freeze({ inboxId: request.requestId, runtimeSessionId: `personal:${request.requestId}`, sourceForgetEpoch: store.memory().forgetEpoch() });
+      const seq = port.freeze({ inboxId: request.requestId, runtimeSessionId: `personal:${request.requestId}`, sourceForgetEpoch });
       const rechecked = port.recheck(request.requestId, seq);
-      tracked.personal = { store, accountId: userId, agentId: request.agent.agentId, question: message, seq, candidateIds: rechecked.candidateIds, learned: false };
+      tracked.personal = { store, accountId: userId, agentId: request.agent.agentId, question: message, seq, candidateIds: rechecked.candidateIds, learned: false, sourceForgetEpoch };
       this.#note(ids, "memory.personal.injected", "个人记忆已注入", {
         profile: plan.selection.filter(item => item.channel === "profile").length,
         retrieval: plan.selection.filter(item => item.channel === "retrieval").length,
@@ -1675,7 +1677,13 @@ export class PersonalToolsService implements PersonalHttpService {
     try {
       const store = personal.store;
       const now = Date.now();
-      const epoch = store.memory().forgetEpoch();
+      const epoch = personal.sourceForgetEpoch;
+      if (store.memory().forgetEpoch() !== epoch) {
+        // Forgotten while the task ran: keep the answer as an execution record with unknown epoch (never learnable), do not learn.
+        store.retainAssistantMessage({ runtimeRunId: tracked.runtimeRunId, actorId: personal.agentId, actorDisplayName: "assistant", text, recordedAt: now });
+        this.#note(tracked, "memory.personal.learn_skipped", "个人记忆在运行期间被忘记，本轮不学习", { reason: "forget_epoch_changed", source_epoch: epoch });
+        return;
+      }
       store.retainAssistantMessage({ runtimeRunId: tracked.runtimeRunId, actorId: personal.agentId, actorDisplayName: "assistant", text, recordedAt: now, sourceForgetEpoch: epoch });
       const signalKind = knowledgeSignalKind(personal.question);
       const questionMessageId = store.inboundMessageId(tracked.requestId);

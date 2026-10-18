@@ -34,7 +34,7 @@ async function world(withMemory: boolean) {
   const agent2 = registry.createAgent({ displayName: "Two", modelId: "fixture.model", instructions: "Be brief." });
   const manager = new PersonalMemoryManager(personalMemoryDir(paths)); cleanups.push(() => manager.close());
   const runs: Array<Record<string, any>> = [];
-  const state = { status: "completed", text: FACT };
+  const state: { status: string; text: string; gate: Promise<void> | null } = { status: "completed", text: FACT, gate: null };
   const service = new PersonalToolsService({
     platformRoot: root, isUserEnabled: () => true,
     ...(withMemory ? { personalMemory: manager } : {}),
@@ -42,7 +42,7 @@ async function world(withMemory: boolean) {
     execution: {
       paths, loadAgent: (_p, ref) => registry.getAgent(ref.agentId),
       inProcessForTests: { runtime: async () => ({
-        run: async (input: Record<string, any>) => { runs.push(input); return { runtimeRunId: `rt-${runs.length}`, runtimeSessionId: "s", status: state.status, resultText: state.text }; },
+        run: async (input: Record<string, any>) => { runs.push(input); if (state.gate !== null) await state.gate; return { runtimeRunId: `rt-${runs.length}`, runtimeSessionId: "s", status: state.status, resultText: state.text }; },
         runStatus: async () => state.status,
         cancelCodingTask: async () => {},
       }) as never },
@@ -143,4 +143,33 @@ test("a partial result is not learned", async () => {
   const store = w.manager.open({ accountId: A, agentId: w.agent1.agentId });
   expect(store.memory().list()).toHaveLength(0);
   expect(store.listConversationMessages().map(m => m.direction)).toEqual(["inbound"]);
+});
+
+const OPERATOR = { actorId: "operator", role: "operator" } as never;
+
+test("a result completing after a forget is kept as an unknown-epoch record and never learned", async () => {
+  const w = await world(true);
+  const first = await w.ask(A, w.agent1, ASK);
+  await w.settle(first.request.requestId, A);
+  const store = w.manager.open({ accountId: A, agentId: w.agent1.agentId });
+  const [entry] = store.memory().list();
+  let release!: () => void;
+  w.state.gate = new Promise<void>(resolve => { release = resolve; });
+  w.state.text = "另一个已解决的事实：灰度发布窗口是周二晚上";
+  const second = await w.ask(A, w.agent1, "灰度发布的窗口问题已经解决了，结论是周二晚上");
+  store.memory().forget(entry!.candidateId ?? (entry as any).candidate_id, OPERATOR);
+  const epochAfterForget = store.memory().forgetEpoch();
+  release();
+  const steps = await w.settle(second.request.requestId, A);
+  expect(steps).toContain("memory.personal.learn_skipped");
+  expect(steps).toContain("forget_epoch_changed");
+  expect(steps).not.toContain("memory.personal.learned");
+  expect(store.memory().list().filter(e => e.status !== "forgotten")).toHaveLength(0);
+  const assistant = store.listConversationMessages().filter(m => m.direction === "assistant");
+  expect(assistant).toHaveLength(2);
+  // The late answer is stored with unknown epoch: it is never admissible as learning input at the current epoch.
+  expect(store.memory().forgetEpoch()).toBe(epochAfterForget);
+  const late = assistant.find(m => m.text.includes("灰度发布窗口"))!;
+  expect(store.memory().messageSourceEpoch(late.messageId)).toBeNull();
+  expect(store.memory().learningSnapshot().messages.some(m => m.messageId === late.messageId)).toBe(false);
 });
