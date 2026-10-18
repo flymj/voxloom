@@ -22,8 +22,8 @@ afterEach(() => {
 });
 
 describe("feature registry", () => {
-  test("lists the thirteen non-main-line features and an empty main line", () => {
-    expect(FEATURES).toHaveLength(13);
+  test("lists the fourteen non-main-line features and an empty main line", () => {
+    expect(FEATURES).toHaveLength(14);
     expect(FEATURES).toContain("coding-pipeline");
     expect(FEATURES).toContain("group-memory");
     expect(FEATURES).toContain("personal-memory");

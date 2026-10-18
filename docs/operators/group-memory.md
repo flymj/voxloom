@@ -430,3 +430,7 @@ forgotten text; restoring it would bring the content back. Once an installation
 has been forgotten from, the only supported direction is forward. Delete the
 upgrade backup when it is no longer needed, since it is a copy forgetting cannot
 reach.
+
+## Automatic observations and retrieval
+
+Facts sedimented automatically become unconfirmed observations (`tier: observation`, or legacy `legacy_auto`). They are stored, active, and inspectable through the memory commands and Dream, but they are injected into `MEMORY_RETRIEVAL` only when `memory-observation-retrieval` is listed in `VOXLOOM_FEATURES`. The default is off, pending the product decision on automatic observation injection (design §0.2).

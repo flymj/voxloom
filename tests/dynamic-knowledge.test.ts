@@ -6,6 +6,7 @@ import { join } from "node:path";
 
 import { DynamicKnowledgeService } from "../src/knowledge/dynamic-service.ts";
 import { WorkspaceKnowledgeContext } from "../src/knowledge/context.ts";
+import { withFeatures } from "../src/config/features.ts";
 import { KnowledgeRetriever } from "../src/knowledge/retriever.ts";
 import { WorkspaceStore } from "../src/workspaces/workspace-store.ts";
 
@@ -264,6 +265,30 @@ test("S3b-2: the content gate decides Dream and observer admission, whatever the
     const reasons = workspace.memory().audits().filter((event) => event.action === "create" && event.outcome === "applied")
       .map((event) => event.detail.auto_sediment);
     expect(reasons).toEqual(["rule_or_obligation", "permission", "permission", "ok", "rule_or_obligation", "rule_or_obligation", "rule_or_obligation", "ok"]);
+  } finally {
+    workspace.close();
+  }
+});
+
+test("M11: unconfirmed observations are retrieved only with the feature or unconfirmed: include", () => {
+  const workspace = store();
+  try {
+    const memory = workspace.memory();
+    const operator = { actorId: null, role: "operator", via: "cli" } as const;
+    const kept = memory.create({ origin: "operator", sourceRuntimeRunId: "op:m11", title: "确认", content: "m11needle 确认事实",
+      learning: null, activate: { tier: "confirmed", actor: operator, use: "retrieval" }, createdAt: Date.now() });
+    const seen = memory.create({ origin: "dream", sourceRuntimeRunId: "dream:m11#1", title: "观察", content: "m11needle 观察事实",
+      learning: { sourceForgetEpoch: 0 }, activate: { tier: "observation" }, createdAt: Date.now() });
+    if (kept.outcome !== "created" || seen.outcome !== "created") throw new Error("seed");
+    const ids = (options: ConstructorParameters<typeof KnowledgeRetriever>[1]) =>
+      new KnowledgeRetriever(workspace, { sources: "dynamic", ...options }).search("m11needle", { trace: false }).hits;
+    const off = withFeatures([], () => ids({}));
+    expect(off.map(hit => hit.segmentId)).toEqual([kept.entry.candidateId]);
+    const on = withFeatures(["memory-observation-retrieval"], () => ids({}));
+    expect(on.map(hit => hit.segmentId)).toEqual([kept.entry.candidateId, seen.entry.candidateId]);
+    expect(on[1]!.score).toBeLessThan(on[0]!.score);
+    expect(withFeatures([], () => ids({ unconfirmed: "include" })).map(hit => hit.segmentId)).toContain(seen.entry.candidateId);
+    expect(withFeatures(["memory-observation-retrieval"], () => ids({ unconfirmed: "exclude" })).map(hit => hit.segmentId)).toEqual([kept.entry.candidateId]);
   } finally {
     workspace.close();
   }
