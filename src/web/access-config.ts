@@ -2,7 +2,7 @@ export type WebAccessMode = "exa" | "brave" | "keyless";
 
 export interface WebAccessConfig {
   enabled: boolean;
-  /** The first provider of the search chain (Exa → Brave → keyless). */
+  /** The first provider of the search chain (keyless → Exa → Brave). */
   mode: WebAccessMode;
   exaApiKey: string | null;
   braveApiKey: string | null;
@@ -28,11 +28,9 @@ export function resolveWebAccessConfig(input: {
   }
   const exaApiKey = input.exaApiKey?.trim() ?? "";
   const braveApiKey = input.braveApiKey?.trim() ?? "";
-  const mode: WebAccessMode =
-    exaApiKey !== "" ? "exa" : braveApiKey !== "" ? "brave" : "keyless";
   return {
     enabled: true,
-    mode,
+    mode: "keyless",
     exaApiKey: exaApiKey === "" ? null : exaApiKey,
     braveApiKey: braveApiKey === "" ? null : braveApiKey,
   };
@@ -53,12 +51,8 @@ export function webAccessMcpServerConfig(
   };
 }
 
-export function webAccessToolInstruction(mode: WebAccessMode): string {
-  const provider = mode === "exa"
-    ? "Exa Search, falling back to Brave Search when configured, then keyless search"
-    : mode === "brave"
-      ? "Brave Search, falling back to keyless search"
-      : "keyless Exa public search, with Bing HTML fallback";
+export function webAccessToolInstruction(_mode: WebAccessMode): string {
+  const provider = "keyless Exa public search with Bing HTML fallback, then configured Exa Search and Brave Search if keyless search fails or returns no results";
   return [
     "WEB ACCESS",
     `Web tools are available: web_search (${provider}) and web_fetch (readable text of one public page).`,
@@ -85,8 +79,8 @@ export function appendWebAccessInstruction(
 export function webAccessProviderChain(config: WebAccessConfig): WebAccessMode[] {
   if (!config.enabled) return [];
   return [
+    "keyless" as const,
     ...(config.exaApiKey ? ["exa" as const] : []),
     ...(config.braveApiKey ? ["brave" as const] : []),
-    "keyless" as const,
   ];
 }

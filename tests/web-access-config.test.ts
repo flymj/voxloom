@@ -14,6 +14,7 @@ import {
   resolveWebAccessConfig,
   webAccessMcpServerConfig,
   webAccessToolInstruction,
+  webAccessProviderChain,
 } from "../src/web/access-config.ts";
 
 test("readInjectedBraveApiKey reads only the VoxLoom env var", () => {
@@ -30,7 +31,7 @@ test("readInjectedExaApiKey reads only the VoxLoom env var", () => {
   expect(readInjectedExaApiKey({})).toBeNull();
 });
 
-test("resolveWebAccessConfig prefers exa, then brave, then keyless", () => {
+test("resolveWebAccessConfig starts keyless and retains configured fallback keys", () => {
   expect(
     resolveWebAccessConfig({ enabled: false, exaApiKey: "k", braveApiKey: "b" }),
   ).toMatchObject({
@@ -54,7 +55,7 @@ test("resolveWebAccessConfig prefers exa, then brave, then keyless", () => {
     enabled: true,
     exaApiKey: "k",
     braveApiKey: null,
-    mode: "exa",
+    mode: "keyless",
   });
   expect(
     resolveWebAccessConfig({ enabled: true, exaApiKey: null, braveApiKey: " b " }),
@@ -62,7 +63,7 @@ test("resolveWebAccessConfig prefers exa, then brave, then keyless", () => {
     enabled: true,
     exaApiKey: null,
     braveApiKey: "b",
-    mode: "brave",
+    mode: "keyless",
   });
 });
 
@@ -115,4 +116,10 @@ test("settings carry a webAccessEnabled flag that defaults to on", () => {
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test("web access status lists keyless first and no providers when disabled", () => {
+  const config = resolveWebAccessConfig({ enabled: true, exaApiKey: "e", braveApiKey: "b" });
+  expect(webAccessProviderChain(config)).toEqual(["keyless", "exa", "brave"]);
+  expect(webAccessProviderChain({ ...config, enabled: false })).toEqual([]);
 });

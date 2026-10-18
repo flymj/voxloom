@@ -233,7 +233,7 @@ test("web access server searches keyless when no API key is configured", async (
   }
 });
 
-test("web access server prefers Exa when an Exa key is configured", async () => {
+test("web access server falls back to configured Exa after keyless returns no results", async () => {
   const fetchImpl = (async (
     input: string | URL | Request,
     init?: RequestInit,

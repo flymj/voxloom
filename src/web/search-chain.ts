@@ -19,12 +19,12 @@ export interface WebSearchChainResult {
 
 export const DEFAULT_PROVIDER_TIMEOUT_MS = 15_000;
 
-/** Exa, then Brave, each only when its key is configured; keyless public search is last. */
+/** Keyless public search first, then configured Exa and Brave as paid fallbacks. */
 export function webSearchProviderChain(config: Pick<WebAccessConfig, "exaApiKey" | "braveApiKey">): WebSearchProvider[] {
   return [
+    "keyless" as const,
     ...(config.exaApiKey ? ["exa" as const] : []),
     ...(config.braveApiKey ? ["brave" as const] : []),
-    "keyless" as const,
   ];
 }
 

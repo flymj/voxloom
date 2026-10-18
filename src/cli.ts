@@ -1627,11 +1627,11 @@ async function integrationsCommand(
   const action = args[0] ?? "";
   const withChain = (value: ReturnType<AdminService["integrations"]>) => ({
     ...value,
-    // Order web_search tries (Exa → Brave → keyless); the first is the reported mode.
+    // Order web_search tries (keyless → Exa → Brave); the first is the reported mode.
     webSearchChain: [
+      "keyless",
       ...(value.exaApiKeyConfigured ? ["exa"] : []),
       ...(value.braveApiKeyConfigured ? ["brave"] : []),
-      "keyless",
     ],
   });
   if (action === "show") {
