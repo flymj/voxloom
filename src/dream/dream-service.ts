@@ -13,6 +13,7 @@ import type { WorkspaceManager } from "../workspaces/workspace-manager.ts";
 import type {
   ConversationMessageRecord,
   DreamJournalRecord,
+  WorkspaceStore,
 } from "../workspaces/workspace-store.ts";
 
 const MAX_CHUNK_CHARS = 24_000;
@@ -177,8 +178,11 @@ export class DreamService {
     installation: ConversationInstallation,
     agent: AgentDefinition,
     day: string,
+    /** A personal memory store (S5b-2b) dreamed in place of the installation's; the installation still supplies the Agent and model. */
+    personalStore?: WorkspaceStore,
   ): Promise<DreamJournalRecord> {
-    const store = this.#workspaces.open(installation);
+    const store = personalStore ?? this.#workspaces.open(installation);
+    const scopeInstallationId = personalStore === undefined ? installation.installationId : `${installation.installationId}:personal`;
     const ledger = store.dreamLedger();
     const state = store.getDreamState();
     const last = ledger.list().at(-1);
@@ -188,7 +192,7 @@ export class DreamService {
     ledger.plan(transcriptGroups(messages), last?.chunk_key ?? null, day, this.#now());
     const knowledge = new DynamicKnowledgeService(store);
     const memory = store.memory();
-    const installationKind: InstallationKind = this.#registry.installationConversationKind(installation);
+    const installationKind: InstallationKind = personalStore === undefined ? this.#registry.installationConversationKind(installation) : "direct";
     chunks: for (const planned of ledger.list()) {
       if (planned.status === "committed" || planned.status === "expired") continue;
       const range = {
@@ -239,10 +243,10 @@ export class DreamService {
       try {
         if (chunk.output_json === null) {
           const result = await this.#runtime.run({
-            correlationId: `dream:${installation.installationId}:${chunk.chunk_key}:${chunk.attempt}`,
+            correlationId: `dream:${scopeInstallationId}:${chunk.chunk_key}:${chunk.attempt}`,
             // L3: Dream sessions are split by forget epoch, so a replayed
             // session history never carries input from before a forget.
-            sessionScopeId: `${installation.installationId}:dream:${day}:fe${chunk.start_forget_epoch}`,
+            sessionScopeId: `${scopeInstallationId}:dream:${day}:fe${chunk.start_forget_epoch}`,
             workspaceId: installation.workspaceId, instructionRevision: agent.revision,
             agentId: agent.agentId, skills: agent.skills, requestedCapabilities: ["read"],
             telemetry: { source: "analysis", installationId: installation.installationId },

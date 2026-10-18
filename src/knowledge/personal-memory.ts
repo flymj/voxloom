@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { existsSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 
 import {
@@ -88,6 +89,29 @@ export class PersonalMemoryManager {
     }
     this.#stores.set(cacheKey, store);
     return store;
+  }
+
+  /**
+   * The personal stores that serve DM installations (their marker's `migratedFrom` names the installations, recorded at first open).
+   * The Dream scheduler uses it to give each such store one Dream. Malformed or foreign entries are skipped.
+   */
+  directStores(): Array<PersonalMemoryKey & { installationIds: string[] }> {
+    const found: Array<PersonalMemoryKey & { installationIds: string[] }> = [];
+    if (!existsSync(this.#root)) return found;
+    for (const account of readdirSync(this.#root)) {
+      const accountDir = join(this.#root, account);
+      let agents: string[];
+      try { agents = readdirSync(accountDir); } catch { continue; }
+      for (const agent of agents) {
+        try {
+          const marker = readPersonalMarker(join(accountDir, agent, personalMemoryIdentity(account, agent).workspaceId));
+          if (marker !== null && marker.accountId === account && marker.agentId === agent && (marker.migratedFrom ?? []).length > 0) {
+            found.push({ accountId: account, agentId: agent, installationIds: [...marker.migratedFrom!] });
+          }
+        } catch { /* not a personal store of this layout */ }
+      }
+    }
+    return found;
   }
 
   close(): void {

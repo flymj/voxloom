@@ -35,6 +35,8 @@ export type PrivateTaskIntakeDecision =
 
 export interface ChannelSenderContext {
   bound: boolean;
+  /** The bound VoxLoom account of the sender (host-resolved, never from message text); present only when `bound`. Feeds the personal memory scope. */
+  accountId?: string | undefined;
   /** Routing readiness only; execution still rechecks all current grants. */
   personalExecution: boolean;
   services?: Array<{ provider: "a1" | "dws" | "github"; connection: string; capabilities: string[] }> | undefined;

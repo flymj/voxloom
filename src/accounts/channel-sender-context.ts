@@ -39,14 +39,14 @@ export function inspectChannelSender(input: SubmitIntakeInput, accounts: Pick<Ac
   if (input.provider === "workbench") {
     const bound = sender.subjectKind === "account" && sender.subjectId === input.hostAccountId
       && input.agentOwnerId === input.hostAccountId && accounts.getUser(sender.subjectId)?.enabled === true;
-    return { bound, personalExecution: bound, selfRoute: bound ? "sender_registered" : "sender_open" };
+    return { bound, ...(bound ? { accountId: sender.subjectId } : {}), personalExecution: bound, selfRoute: bound ? "sender_registered" : "sender_open" };
   }
   if (sender.subjectKind === "account") return { bound: false, personalExecution: false, selfRoute: "sender_open" };
   const bindings = accounts.dingtalkBindings();
   const user = bindings.resolve({ clientId: sender.clientId, corpId: sender.corpId,
     subjectKind: sender.subjectKind, subjectId: sender.subjectId });
   if (user === null) return { bound: false, personalExecution: false, selfRoute: unboundRoute(input, bindings, accounts, settings) };
-  return { bound: true, personalExecution: (accounts.channelTaskPermission?.(user.userId) ?? true),
+  return { bound: true, accountId: user.userId, personalExecution: (accounts.channelTaskPermission?.(user.userId) ?? true),
     selfRoute: "sender_registered", ...(platformRoot === undefined ? {} : { services: channelServices(platformRoot, user.userId) }) };
 }
 

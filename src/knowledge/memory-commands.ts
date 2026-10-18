@@ -53,7 +53,8 @@ export function handleMemoryCommand(store: WorkspaceStore, input: {
   const installationKind = governance === "personal" ? "direct" : input.installationKind ?? "group";
   const member: MemoryActor = { actorId: input.senderId, role, via: "group", ...(input.stewards === undefined ? {} : { stewards: input.stewards }) };
 
-  if (/^查看群记忆$/u.test(command)) {
+  const personalStore = governance === "personal";
+  if (personalStore ? /^查看(个人|群)?记忆$/u.test(command) : /^查看群记忆$/u.test(command)) {
     const entries = memory.listVisible(input.now, ["active"]);
     const settings = memory.memberSettingsCount();
     const lines = entries.map(entry => `${entry.shortCode}：${entry.title}${entry.tier === "confirmed" ? "" : "（未经确认的观察）"}`);
@@ -61,8 +62,10 @@ export function handleMemoryCommand(store: WorkspaceStore, input: {
       handled: true,
       memoryRefs: entries.map(entry => entry.candidateId),
       message: [
-        entries.length === 0 ? "这个群目前没有生效的群记忆。" : `这个群目前有 ${entries.length} 条群记忆：\n${lines.join("\n")}`,
-        `成员个人设置：${settings} 条（不显示内容）。`,
+        personalStore
+          ? entries.length === 0 ? "你目前没有生效的个人记忆。" : `你目前有 ${entries.length} 条个人记忆：\n${lines.join("\n")}`
+          : entries.length === 0 ? "这个群目前没有生效的群记忆。" : `这个群目前有 ${entries.length} 条群记忆：\n${lines.join("\n")}`,
+        ...(personalStore && settings === 0 ? [] : [`成员个人设置：${settings} 条（不显示内容）。`]),
       ].join("\n"),
     };
   }
@@ -155,7 +158,7 @@ export function handleMemoryCommand(store: WorkspaceStore, input: {
     return {
       handled: true,
       memoryRefs: [],
-      message: `好的，之后我会用${language[1] === "英文" || language[1] === "英语" ? "英文" : "中文"}回复你。注意：群里其他人能从回复语言看出这项设置。发送「清除我的设置」可以随时删除。`,
+      message: `好的，之后我会用${language[1] === "英文" || language[1] === "英语" ? "英文" : "中文"}回复你。${personalStore ? "" : "注意：群里其他人能从回复语言看出这项设置。"}发送「清除我的设置」可以随时删除。`,
     };
   }
   if (/^清除我的设置$/u.test(command)) {
@@ -174,7 +177,7 @@ export function handleMemoryCommand(store: WorkspaceStore, input: {
       return {
         handled: true,
         memoryRefs: [],
-        message: `已记为你的个人设置：用${verdict.value === "en" ? "英文" : "中文"}回复你。群里其他人能从回复语言看出这项设置。`,
+        message: `已记为你的个人设置：用${verdict.value === "en" ? "英文" : "中文"}回复你。${personalStore ? "" : "群里其他人能从回复语言看出这项设置。"}`,
       };
     }
     if (verdict.kind === "personal") return { handled: true, memoryRefs: [], message: PERSONAL_REPLY };
@@ -223,7 +226,7 @@ function rememberGroup(
     ...(personal ? { governance: "personal" as const, isOwner: actor.role !== "member", body } : {}),
   });
   if (decision.outcome === "reject") {
-    return { handled: true, memoryRefs: [], message: decision.reason === "permission" ? PERMISSION_REPLY : PERSONAL_REPLY };
+    return { handled: true, memoryRefs: [], message: decision.reason === "permission" || personal ? PERMISSION_REPLY : PERSONAL_REPLY };
   }
   const title = Array.from(body.replace(/\s+/gu, " ")).slice(0, 60).join("");
   const result = memory.create({

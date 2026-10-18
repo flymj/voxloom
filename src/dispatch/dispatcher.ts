@@ -66,6 +66,7 @@ import {
 } from "../knowledge/context.ts";
 import { DynamicKnowledgeService } from "../knowledge/dynamic-service.ts";
 import { handleMemoryCommand, memberSettingsInstruction } from "../knowledge/memory-commands.ts";
+import { migrateDirectInstallationMemory, personalMemoryMarker, type PersonalMemoryKey } from "../knowledge/personal-memory.ts";
 import {
   ForegroundMemoryInjection,
   MEMORY_SECTIONS_SLOT,
@@ -277,6 +278,8 @@ export interface DispatcherDependencies {
   /** Where messages for `private_task` installations go; absent means such installations answer "unavailable". */
   /** `ingressIsolated`: this process resolved `localExecution` as disabled at its own start; stamped on every intake row. */
   privateTaskIntake?: { port: PrivateTaskIntakePort; hostAccountId: string; ingressIsolated?: boolean; workbenchAccountId?: string | null };
+  /** S5b-2b: the owner x agent personal memory stores; with feature `personal-memory` a bound owner's DM uses them instead of the installation workspace. */
+  personalMemory?: { open(key: PersonalMemoryKey): WorkspaceStore };
 }
 
 function errorText(error: unknown): string {
@@ -398,6 +401,7 @@ export class Dispatcher {
   readonly #admitInbox: DispatcherDependencies["admitInbox"];
   readonly #onRuntimeStarted: DispatcherDependencies["onRuntimeStarted"];
   readonly #privateTaskIntake: DispatcherDependencies["privateTaskIntake"];
+  readonly #personalMemory: DispatcherDependencies["personalMemory"];
   readonly #localExecutionDisabled: boolean;
   readonly #paths: VoxLoomPaths | undefined;
   readonly #webAccessDefault: (() => boolean) | undefined;
@@ -438,6 +442,7 @@ export class Dispatcher {
     this.#admitInbox = dependencies.admitInbox;
     this.#onRuntimeStarted = dependencies.onRuntimeStarted;
     this.#privateTaskIntake = dependencies.privateTaskIntake;
+    this.#personalMemory = dependencies.personalMemory;
     this.#localExecutionDisabled = dependencies.localExecutionDisabled === true;
     this.#paths = dependencies.paths;
     this.#webAccessDefault = dependencies.webAccessDefault;
@@ -877,6 +882,8 @@ export class Dispatcher {
         receiverRobotCode: event.recipientRobotCode,
       }) : null;
       let routeDecision: { route: "self_task" | "shared_read"; reason: RouteReason } | null = null;
+      // The sender context the routing probe already obtained (undefined: not asked); reused for the personal memory scope.
+      let inspectedSender: ChannelSenderContext | null | undefined;
       if (agentReadOnly) {
         routeDecision = { route: "shared_read", reason: "agent_read_only" };
         trace.step("route.decided", "已确定处理路径", { route: routeDecision.route, reason: routeDecision.reason, publicReadConversation: (trustedChannel || agentReadOnly) && routeDecision.route === "shared_read", agentReadOnly });
@@ -891,6 +898,7 @@ export class Dispatcher {
         else {
           let inspected: ChannelSenderContext | null = null;
           try { inspected = await this.#privateTaskIntake?.port.inspectSender?.(senderProbe.input) ?? null; } catch { inspected = null; }
+          inspectedSender = inspected;
           // Fail closed: a sender the host could not vouch for (no inspector wired, timeout) is an open sender, never a task.
           const reason: RouteReason = inspected === null ? "sender_open" : inspected.selfRoute ?? (inspected.bound ? "sender_registered" : "sender_open");
           const canRunAsSelf = reason === "sender_registered" || reason === "sender_provisionable";
@@ -921,7 +929,14 @@ export class Dispatcher {
       }
 
       // M1-e forget branch: an unaccepted freeze from an older forget epoch is dropped.
-      const replayStore = this.#workspaces?.open(installation);
+      const installationStore = this.#workspaces?.open(installation);
+      // S5b-2b: a bound owner's DM keeps its memory in the owner x agent store (feature `personal-memory`); everything else is unchanged.
+      const personalScope = await this.#personalMemoryScope(event, installation, channelAgent ?? this.#registry.resolveInstallationAgent(installation), trustedChannel, inspectedSender);
+      const personalStore = this.#openPersonalStore(personalScope, installation, installationStore, trace);
+      if (event.conversationKind === "direct" && this.#personalMemory !== undefined && featureEnabled("personal-memory")) {
+        trace.step("memory.scope", "记忆范围", { scope: personalStore === undefined ? "installation" : "personal", bound: personalScope !== null });
+      }
+      const replayStore = personalStore ?? installationStore;
       const replayEpoch = replayStore?.memory().forgetEpoch();
       // Codex N1: recovery binds the manifest (mode C step 5) here, with a
       // port over the frozen rows, so an inbox that ends early below (Agent or
@@ -939,8 +954,10 @@ export class Dispatcher {
         await this.#handlePrivateTaskInbox(inbox, installation, agent, now, trace);
         return;
       }
-      const workspace = this.#workspaces?.open(installation);
-      workspace?.retainInboundMessage({
+      const workspace = installationStore;
+      // Memory lives in `memoryStore`; the installation workspace keeps the conversation (session continuity, replay).
+      const memoryStore = personalStore ?? workspace;
+      const inboundMessage = {
         inboxId: inbox.inboxId,
         messageType: event.messageType,
         actorId: event.senderId,
@@ -954,11 +971,15 @@ export class Dispatcher {
           (event.conversationKind === "direct" ||
             event.mentioned ||
             installation.replyMode !== "mention_only"),
-        actorKind: humanTriggeredEvent(event) ? "human" : event.senderKind === "bot" ? "bot" : "unknown",
-      });
+        actorKind: humanTriggeredEvent(event) ? "human" as const : event.senderKind === "bot" ? "bot" as const : "unknown" as const,
+      };
+      workspace?.retainInboundMessage(inboundMessage);
+      // DM has only the owner and the bot: the owner's message is also retained in the personal store, the provenance of what is learned there.
+      if (personalStore !== undefined && humanTriggeredEvent(event)) personalStore.retainInboundMessage(inboundMessage);
       // R13: with `group-memory` off there is no memory lifecycle, observer, candidates or 「记住/忘记」 commands in the conversation.
-      const dynamic = workspace === undefined || roomPrompt !== null || !featureEnabled("group-memory") ? null : new DynamicKnowledgeService(workspace);
-      if (admission === null && dynamic !== null && workspace !== undefined && humanTriggeredEvent(event)) {
+      // The personal store is the person's own memory, not the group's: it needs only `personal-memory`.
+      const dynamic = memoryStore === undefined || roomPrompt !== null || (personalStore === undefined && !featureEnabled("group-memory")) ? null : new DynamicKnowledgeService(memoryStore);
+      if (admission === null && dynamic !== null && memoryStore !== undefined && humanTriggeredEvent(event)) {
         // M3: the one human of a direct chat is its steward; in a group only
         // registered stewards are. Operators never act from a message.
         const stewards = new Set(this.#registry.listMemoryStewards(installation.installationId).map(row => row.actorId));
@@ -966,24 +987,25 @@ export class Dispatcher {
         const control = dynamic.handleControl(event.text, now, event.senderId, memoryRole, stewards);
         const command = control.handled
           ? control
-          : handleMemoryCommand(workspace, {
+          : handleMemoryCommand(memoryStore, {
             text: event.text, senderId: event.senderId, now, role: memoryRole, inboxId: inbox.inboxId, stewards,
             installationKind: event.conversationKind === "direct" ? "direct" : "group",
           });
         if (command.handled) {
           this.#enqueuePlain(inbox, command.message, now);
-          workspace.retainAssistantMessage({
+          const controlMessage = {
             runtimeRunId: `control:${inbox.inboxId}`,
             actorId: agent.agentId,
             actorDisplayName: agent.displayName,
             text: command.message,
             recordedAt: now,
-            messageType: "control",
-            // Host-rendered control text: current epoch, with C5 references.
-            sourceForgetEpoch: workspace.memory().forgetEpoch(),
-            memoryRefs: command.memoryRefs,
-          });
-          workspace.markInboundMessageReplied(inbox.inboxId);
+            messageType: "control" as const,
+          };
+          // Host-rendered control text: current epoch, with C5 references (the refs name entries of `memoryStore`).
+          memoryStore.retainAssistantMessage({ ...controlMessage, sourceForgetEpoch: memoryStore.memory().forgetEpoch(), memoryRefs: command.memoryRefs });
+          if (personalStore !== undefined) workspace?.retainAssistantMessage({ ...controlMessage, sourceForgetEpoch: workspace.memory().forgetEpoch() });
+          workspace?.markInboundMessageReplied(inbox.inboxId);
+          personalStore?.markInboundMessageReplied(inbox.inboxId);
           this.#registry.completeInbox(inbox.inboxId);
           return;
         }
@@ -1114,7 +1136,7 @@ export class Dispatcher {
         sessionScopeId,
         inbox.inboxId,
         // L3: a pre-forget session's pending question no longer counts.
-        workspace?.memory().forgetEpoch(),
+        memoryStore?.memory().forgetEpoch(),
         event.senderId,
       ) ?? false);
       if (roomPrompt === null) {
@@ -1125,7 +1147,7 @@ export class Dispatcher {
       // Read-only: the reply is submitted to that session; nothing new is ever started there.
       if (roomPrompt === null && !hasPendingForegroundQuestion && admission === null && event.conversationKind === "group" && groupShared) {
         const legacyScopeId = legacySenderSessionScopeId(installation.installationId, event.senderId) + publicReadSuffix;
-        if (await this.#runtime.hasPendingQuestion?.(legacyScopeId, inbox.inboxId, workspace?.memory().forgetEpoch(), event.senderId) ?? false) {
+        if (await this.#runtime.hasPendingQuestion?.(legacyScopeId, inbox.inboxId, memoryStore?.memory().forgetEpoch(), event.senderId) ?? false) {
           sessionScopeId = legacyScopeId;
           hasPendingForegroundQuestion = true;
           const legacyMatch = this.#runtime.takeQuestionMatch?.(inbox.inboxId);
@@ -1370,9 +1392,9 @@ export class Dispatcher {
       // M4: group-memory retrieval is searched on its own and frozen per
       // submission (MEMORY_RETRIEVAL); the knowledge section is static only.
       let memoryRetrievalIds: string[] = [];
-      if (workspace !== undefined && roomPrompt === null && featureEnabled("group-memory") && isKnowledgeQuestion(event.text)) {
+      if (memoryStore !== undefined && roomPrompt === null && (personalStore !== undefined || featureEnabled("group-memory")) && isKnowledgeQuestion(event.text)) {
         try {
-          memoryRetrievalIds = new KnowledgeRetriever(workspace, { sources: "dynamic" })
+          memoryRetrievalIds = new KnowledgeRetriever(memoryStore, { sources: "dynamic" })
             .search(event.text, { inboxId: inbox.inboxId, trace: false }).hits.map((hit) => hit.segmentId);
         } catch {
           memoryRetrievalIds = [];
@@ -1458,8 +1480,10 @@ export class Dispatcher {
                 return { epoch: recent.epoch, recent: recent.messages, coding: coding.messages, unanswered };
               })
             : null;
+          // The forget epoch is the memory store's: the personal store's own for a bound owner's DM (read before its rows are listed).
+          const memoryEpoch = personalStore === undefined ? null : personalStore.memory().forgetEpoch();
           return {
-            epoch: snapshot?.epoch ?? null,
+            epoch: snapshot === null ? null : memoryEpoch ?? snapshot.epoch,
             recentWindow: roomPrompt === null ? recentConversationWindow(
               workspace,
               this.#pathPolicy(installation),
@@ -1485,13 +1509,13 @@ export class Dispatcher {
             // rendered by the host from the frozen rows at submission time.
             // Completion-only Chat runs have no Runtime admission to freeze
             // against: they keep only the sender's settings template.
-            memberSettings: roomPrompt === null && workspace !== undefined && event.provider === "chat" && featureEnabled("group-memory")
+            memberSettings: roomPrompt === null && workspace !== undefined && event.provider === "chat" && featureEnabled("group-memory") && personalStore === undefined
               ? memberSettingsInstruction(workspace, event.senderId)
               : null,
-            memory: roomPrompt === null && workspace !== undefined && event.provider !== "chat" && featureEnabled("group-memory")
-              ? new ForegroundMemoryInjection(workspace.memoryInjections(), planForegroundMemory({
-                entries: workspace.memory().listVisible(now, ["active"]),
-                retrieval: memoryRetrievalIds.map((id) => workspace.memory().get(id)).filter((entry) => entry !== null),
+            memory: roomPrompt === null && memoryStore !== undefined && event.provider !== "chat" && (personalStore !== undefined || featureEnabled("group-memory"))
+              ? new ForegroundMemoryInjection(memoryStore.memoryInjections(), planForegroundMemory({
+                entries: memoryStore.memory().listVisible(now, ["active"]),
+                retrieval: memoryRetrievalIds.map((id) => memoryStore.memory().get(id)).filter((entry) => entry !== null),
                 senderId: event.senderId,
                 now,
               }))
@@ -1685,9 +1709,9 @@ export class Dispatcher {
                   webAccessEnabled: webAccess.effective,
                   ...(sharedRun === null ? {} : { externalMcp: sharedRun.grant }),
                   ...(foreground.memory === null ? {} : { memory: foreground.memory }),
-                  ...(foreground.epoch === null || workspace === undefined ? {} : {
-                    forgetEpoch: { expected: foreground.epoch, current: () => workspace.memory().forgetEpoch() },
-                    sessionGuard: (session: ForegroundSessionFacts) => this.#memorySessionGuard(workspace, session),
+                  ...(foreground.epoch === null || memoryStore === undefined ? {} : {
+                    forgetEpoch: { expected: foreground.epoch, current: () => memoryStore.memory().forgetEpoch() },
+                    sessionGuard: (session: ForegroundSessionFacts) => this.#memorySessionGuard(memoryStore, session),
                   }),
                 },
                 {
@@ -1746,19 +1770,24 @@ export class Dispatcher {
       // switch principals or replace an answer that has already been streamed.
       // L6: the reply carries its Run's immutable source epoch (lineage →
       // coding run → unknown); never the current epoch.
-      const answerEpoch = workspace === undefined ? null : resolveSourceEpoch(
-        sourceEpochSources(this.#registry, workspace),
+      const answerEpoch = memoryStore === undefined || workspace === undefined ? null : resolveSourceEpoch(
+        sourceEpochSources(this.#registry, memoryStore),
         installation.installationId,
         run.runtimeRunId,
       );
-      workspace?.retainAssistantMessage({
+      const answerMessage = {
         runtimeRunId: run.runtimeRunId,
         actorId: agent.agentId,
         actorDisplayName: agent.displayName,
         text: answerPolicy.sanitize(outboundBody(run).text),
         recordedAt: now,
-        sourceForgetEpoch: answerEpoch,
-      });
+      };
+      // Session continuity keeps the installation's own copy; a bound owner's answer is also the personal store's learning source.
+      if (personalStore === undefined) workspace?.retainAssistantMessage({ ...answerMessage, sourceForgetEpoch: answerEpoch });
+      else {
+        workspace?.retainAssistantMessage({ ...answerMessage, sourceForgetEpoch: workspace.memory().forgetEpoch() });
+        personalStore.retainAssistantMessage({ ...answerMessage, sourceForgetEpoch: answerEpoch });
+      }
       if (workspace !== undefined) {
         if (run.status === "failed") {
           workspace.markInboundMessageReplyFailed(inbox.inboxId);
@@ -1768,16 +1797,16 @@ export class Dispatcher {
       }
       this.#echoWorkbenchPeer(event, agent, outboundBody(run).text, now, answerPolicy);
       let candidate = null;
-      if (workspace !== undefined && dynamic !== null && run.status === "completed") {
+      if (memoryStore !== undefined && dynamic !== null && run.status === "completed") {
         const signalKind = knowledgeSignalKind(event.text);
-        const questionMessageId = workspace.inboundMessageId(inbox.inboxId);
+        const questionMessageId = memoryStore.inboundMessageId(inbox.inboxId);
         candidate = dynamic.observeCompletedTurn({
           sourceRuntimeRunId: run.runtimeRunId,
           question: event.text,
           answer: run.resultText,
           ...(signalKind === null ? {} : { kind: signalKind }),
           // The lifecycle drops X(current) and stale/unknown assistant IDs.
-          sourceMessageIds: workspace
+          sourceMessageIds: memoryStore
             .listRecentConversationMessages(12)
             .map((message) => message.messageId),
           // L7: the lineage epoch of the Run that produced this answer.
@@ -1791,11 +1820,11 @@ export class Dispatcher {
       // M5: the appended confirmation prompt is an immediate-mode prompt; the
       // pending entry itself is created in every mode.
       if (candidate !== null && this.#registry.memoryPrompts(installation.installationId) !== "immediate") candidate = null;
-      if (candidate !== null && workspace !== undefined) {
+      if (candidate !== null && memoryStore !== undefined) {
         // The appended confirmation prompt quotes the entry in this inbox's
         // registry card; record the reference (IDs only) so a forget can
         // redact that registry copy without adding a chat message.
-        workspace.memory().recordPromptRef(inbox.inboxId, [candidate.candidateId]);
+        memoryStore.memory().recordPromptRef(inbox.inboxId, [candidate.candidateId]);
       }
       const deliveredRun = candidate === null
         ? run
@@ -2656,6 +2685,64 @@ export class Dispatcher {
       body: { text, format: "text", audience: "requester_notice" },
       availableAt: now,
     });
+  }
+
+  /**
+   * S5b-2b: the owner x agent scope of a direct conversation, or null (installation memory as before). The account comes only from
+   * the host's sender lookup (`inspectSender`, the bound DingTalk identity), never from message text; reuses the routing probe's answer when there was one.
+   */
+  async #personalMemoryScope(
+    event: InboxRecord["event"],
+    installation: ConversationInstallation,
+    agent: { agentId: string; revision: number } | null,
+    trustedChannel: boolean,
+    inspected: ChannelSenderContext | null | undefined,
+  ): Promise<PersonalMemoryKey | null> {
+    if (this.#personalMemory === undefined || !featureEnabled("personal-memory") || agent === null) return null;
+    if (event.conversationKind !== "direct" || event.provider !== "dingtalk" || !humanTriggeredEvent(event) || !trustedChannel) return null;
+    let context = inspected;
+    if (context === undefined) {
+      const intake = this.#privateTaskIntake;
+      if (intake === undefined || intake.port.inspectSender === undefined) return null;
+      const probe = decidePrivateTaskIntake({
+        event: { ...event, messageType: "text", attachments: [], text: event.text.trim() || "[附件]" },
+        hostAccountId: intake.hostAccountId, installationId: installation.installationId,
+        agentId: agent.agentId, agentRevision: agent.revision, clientId: event.recipientClientId ?? null,
+        receiverRobotCode: event.recipientRobotCode,
+      });
+      if (probe.action !== "submit") return null;
+      try { context = await intake.port.inspectSender(probe.input); } catch { context = null; }
+    }
+    if (context === null || context === undefined || !context.bound || context.accountId === undefined || context.accountId === "") return null;
+    return { accountId: context.accountId, agentId: agent.agentId };
+  }
+
+  /**
+   * Opens the personal store and, once per DM installation, moves that installation's existing group-scope entries into it.
+   * A store that cannot be opened leaves the conversation on the installation's memory (traced).
+   */
+  #openPersonalStore(
+    scope: PersonalMemoryKey | null,
+    installation: ConversationInstallation,
+    installationStore: WorkspaceStore | undefined,
+    trace: GroupRunTrace,
+  ): WorkspaceStore | undefined {
+    if (scope === null || this.#personalMemory === undefined) return undefined;
+    let store: WorkspaceStore;
+    try { store = this.#personalMemory.open(scope); } catch (error) {
+      trace.step("memory.personal.unavailable", "个人记忆不可用", { code: traceFailure(error).code }, "error");
+      return undefined;
+    }
+    try {
+      const migrated = personalMemoryMarker(store)?.migratedFrom ?? [];
+      if (installationStore !== undefined && !migrated.includes(installation.installationId)) {
+        const result = migrateDirectInstallationMemory(installationStore, store, { installationId: installation.installationId });
+        trace.step("memory.personal.migrated", "会话记忆已迁入个人记忆", { copied: result.copied, skipped: result.skipped });
+      }
+    } catch (error) {
+      trace.step("memory.personal.migration_failed", "会话记忆迁移失败", { code: traceFailure(error).code }, "error");
+    }
+    return store;
   }
 
   #memorySessionGuard(workspace: WorkspaceStore, session: ForegroundSessionFacts): { reusable: boolean; reason: string; observedChange?: string } {

@@ -118,7 +118,8 @@ test("MEM-10 inventories real candidate bodies and terms before a future G3 forg
     expect.objectContaining({ term: "amberfalcon" }),
   ]));
   expect(result.runs[0]!.input.sessionScopeId).toBe(result.runs[1]!.input.sessionScopeId);
-  expect(result.runs[2]!.input.sessionScopeId).not.toBe(result.runs[1]!.input.sessionScopeId);
+  // Group conversations share one installation-level session (S4.3); a memory edit no longer rotates it (S5a).
+  expect(result.runs[2]!.input.sessionScopeId).toBe(result.runs[1]!.input.sessionScopeId);
   expect(result.runs.every(run => run.sections.retrieval.join("\n").includes("amberfalcon"))).toBe(true);
 });
 

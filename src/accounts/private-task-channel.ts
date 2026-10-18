@@ -94,7 +94,7 @@ const intakeInput = z.strictObject({
 });
 const intakeRequest = z.strictObject({ type: z.literal(INTAKE), requestId: REQUEST_ID, input: intakeInput });
 const inspectionRequest = z.strictObject({ type: z.literal(INSPECT), requestId: REQUEST_ID, input: intakeInput });
-const senderContextSchema = z.strictObject({ bound: z.boolean(), personalExecution: z.boolean(), services: z.array(z.strictObject({ provider: z.enum(["a1", "dws", "github"]), connection: z.string().max(40), capabilities: z.array(z.string().max(80)).max(4) })).max(3).optional(), selfRoute: z.enum(["sender_registered", "sender_provisionable", "sender_open", "provision_disabled", "provision_capped"]).optional() })
+const senderContextSchema = z.strictObject({ bound: z.boolean(), accountId: z.string().min(1).max(128).optional(), personalExecution: z.boolean(), services: z.array(z.strictObject({ provider: z.enum(["a1", "dws", "github"]), connection: z.string().max(40), capabilities: z.array(z.string().max(80)).max(4) })).max(3).optional(), selfRoute: z.enum(["sender_registered", "sender_provisionable", "sender_open", "provision_disabled", "provision_capped"]).optional() })
   .refine(value => value.bound || !value.personalExecution);
 const inspectionResult = z.strictObject({ type: z.literal(INSPECT_RESULT), requestId: REQUEST_ID, context: senderContextSchema.nullable() });
 const intakeResult = z.union([
@@ -637,7 +637,11 @@ function handleSenderInspection(message: unknown, context: PrivateTaskIntakeCont
         const belongs = intakeBelongsToTenant(context.layout, context.accountId, input);
         if (belongs !== "connection" && belongs !== "installation" && context.allowed()) {
           const result = senderContextSchema.safeParse(context.inspectSender(input));
-          if (result.success) answer = result.data;
+          if (result.success) {
+            // A tenant worker learns an account id only for its own account: another person's id never crosses into a tenant.
+            const { accountId, ...rest } = result.data;
+            answer = accountId === context.accountId ? result.data : rest;
+          }
         }
       }
     }

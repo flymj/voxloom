@@ -17,7 +17,8 @@ import { WorkbenchAdapter } from "./channels/workbench/adapter.ts";
 import { ensureWorkbenchConnection } from "./channels/workbench/ensure.ts";
 import { ChannelRouter } from "./channels/router.ts";
 import { ChannelSupervisor } from "./channels/supervisor.ts";
-import type { VoxLoomPaths } from "./config/paths.ts";
+import { personalMemoryDir, type VoxLoomPaths } from "./config/paths.ts";
+import { PersonalMemoryManager } from "./knowledge/personal-memory.ts";
 import { effectiveRepoCache } from "./config/git-hosts.ts";
 import { pruneRepoCaches } from "./workspaces/repo-cache.ts";
 import { readSettings } from "./config/settings.ts";
@@ -703,6 +704,7 @@ export class AppHost {
   readonly #reconcileTimer: ReturnType<typeof setInterval> | null;
   readonly #maintenanceTimer: ReturnType<typeof setInterval> | null;
   readonly #workspaces: WorkspaceManager;
+  readonly #personalMemory: PersonalMemoryManager | null;
   readonly #webAccessServer: WebAccessServerHandle | null;
   readonly #knowledgeScopes: RunKnowledgeScopeCoordinator;
   readonly #channelLedger: ChannelTaskLedger | null;
@@ -730,6 +732,7 @@ export class AppHost {
     reconcileTimer?: ReturnType<typeof setInterval> | null;
     maintenanceTimer?: ReturnType<typeof setInterval> | null;
     workspaces: WorkspaceManager;
+    personalMemory?: PersonalMemoryManager | null;
     webAccessServer?: WebAccessServerHandle | null;
     knowledgeScopes: RunKnowledgeScopeCoordinator;
     channelLedger?: ChannelTaskLedger | null;
@@ -757,6 +760,7 @@ export class AppHost {
     this.#reconcileTimer = options.reconcileTimer ?? null;
     this.#maintenanceTimer = options.maintenanceTimer ?? null;
     this.#workspaces = options.workspaces;
+    this.#personalMemory = options.personalMemory ?? null;
     this.#webAccessServer = options.webAccessServer ?? null;
     this.#channelLedger = options.channelLedger ?? null;
     this.#grantStore = options.grantStore ?? null;
@@ -798,6 +802,8 @@ export class AppHost {
     let sharedMcpConfirmations: SharedMcpConfirmationRouter | null = null;
     let knowledgeScopes: RunKnowledgeScopeCoordinator | null = null;
     const workspaces = new WorkspaceManager(paths.workspacesDir);
+    // S5b-2b: the owner x agent personal memory stores (DM conversations of bound owners; Dream); only with the `personal-memory` feature.
+    const personalMemory = featureEnabled("personal-memory") ? new PersonalMemoryManager(personalMemoryDir(paths)) : null;
     // Read once: an account worker takes its parent's value, a root process the platform settings.
     const localExecutionDisabled = resolveLocalExecution(paths, process.env).disabled;
     try {
@@ -1087,6 +1093,7 @@ export class AppHost {
         maxAttempts: 5,
         maxConcurrentInbox: () => readSettings(paths).maxConcurrentInbox,
         workspaces,
+        ...(personalMemory === null ? {} : { personalMemory }),
         ...(codingExecutor === null ? {} : { codingExecutor }),
         codingExecutorKind: paths.codingExecutor,
         codingExecutorIdentity: executorIdentity,
@@ -1165,11 +1172,14 @@ export class AppHost {
         scheduledTasks: new RoutineEffects({ registry, channels, knownSecrets, dataRoot: paths.root, onTelemetryError }),
       });
       // R13: Dream (and with it digests and the memory lifecycle ticks) only exists with the `group-memory` feature.
-      if (featureEnabled("group-memory")) {
+      // S5b-2b: `personal-memory` alone also starts it, for the personal stores only (`installations: false`).
+      if (featureEnabled("group-memory") || personalMemory !== null) {
         dreamScheduler = new DreamScheduler({
           registry,
           workspaces,
           service: new DreamService({ registry, workspaces, runtime }),
+          ...(personalMemory === null ? {} : { personalMemory }),
+          installations: featureEnabled("group-memory"),
         });
       }
       const adapter = channels;
@@ -1260,6 +1270,7 @@ export class AppHost {
         reconcileTimer,
         maintenanceTimer,
         workspaces,
+        personalMemory,
         webAccessServer,
         knowledgeScopes,
         channelLedger,
@@ -1293,6 +1304,7 @@ export class AppHost {
       channelLedger?.close();
       grantStore?.close();
       workspaces.close();
+      personalMemory?.close();
       registry.close();
       throw error;
     }
@@ -1334,6 +1346,7 @@ export class AppHost {
     try { this.#channelLedger?.close(); } catch (error) { failure ??= error; }
     try { this.#grantStore?.close(); } catch (error) { failure ??= error; }
     this.#workspaces.close();
+    this.#personalMemory?.close();
     this.#registry.close();
     if (failure !== null) throw failure;
   }
