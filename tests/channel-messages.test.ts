@@ -8,6 +8,15 @@ const REASONS = ["runtime_failed", "runtime_partial", "runtime_cancelled", "exec
   "owner_cancelled", "execution_not_configured", "personal_executor_unavailable", "personal_boundary_unverified", "unexpected_error"];
 const GENERIC = failureText("zzz_unknown", "abcd1234").replace("zzz_unknown", "");
 
+test("guard closures explain the stop without offering to reopen the same exhausted run", () => {
+  for (const reason of ["no_effective_progress", "run_work_budget_exhausted", "forced_final_synthesis_missing_evidence"]) {
+    const text = failureText(reason, "abcd1234");
+    expect(text.replace(reason, "")).not.toBe(GENERIC);
+    expect(text).not.toContain("回“继续”");
+    expect(text).toContain("查看执行轨迹");
+  }
+});
+
 test("multi-user gate reasons have fixed honest texts ending with the code and the contact line", () => {
   for (const code of ["local_execution_enabled", "console_not_isolated", "ingress_not_isolated", "dedicated_executor_required",
     "dedicated_executor_unavailable", "dedicated_executor_unverified"]) {

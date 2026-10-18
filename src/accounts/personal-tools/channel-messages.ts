@@ -58,6 +58,9 @@ interface Reason { sentence: string; resumable: boolean }
 const REASONS: Record<string, Reason> = {
   personal_tools_unavailable: { sentence: "个人工具在运行中不可用，任务已中断；已执行的操作请先核对。", resumable: true },
   repeated_tool_observation_after_feedback: { sentence: "工具重复返回相同结果，重试仍无进展，任务只完成了一部分。", resumable: true },
+  no_effective_progress: { sentence: "连续排查没有获得新的有效证据，已结束本轮。", resumable: false },
+  run_work_budget_exhausted: { sentence: "已达到本轮排查预算，任务尚未完成。", resumable: false },
+  forced_final_synthesis_missing_evidence: { sentence: "本轮已收尾，仍缺少完成任务所需的验证证据。", resumable: false },
   machine_target_unknown: { sentence: "机器 ID 不存在，需要重新读取可用机器列表。", resumable: true },
   machine_timed_out: { sentence: "远端机器操作超时，执行结果尚未确认。", resumable: true },
   runtime_failed: { sentence: "任务执行失败。", resumable: true },
