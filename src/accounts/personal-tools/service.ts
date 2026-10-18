@@ -1554,7 +1554,7 @@ export class PersonalToolsService implements PersonalHttpService {
       if (ingressWeb === "off" || inheritedIngress?.webAccessEnabled === false) input = { ...input, instructions: [...input.instructions, INGRESS_WEB_OFF_INSTRUCTION] };
       if (installationRef !== null && (ingressActive || inheritedIngress !== null)) {
         const frozen = this.#store.freezeIngressContext(userId, request.requestId, inheritedIngress ?? {
-          policy: ingressPolicy, webAccessEnabled: webAccess.effective, installation: installationRef, bindingEpoch: ingressEpoch,
+          policy: ingressPolicy, webAccessEnabled: webAccess.effective, installation: { installationId: installationRef.installationId, hostAccountId: installationRef.hostAccountId }, bindingEpoch: ingressEpoch,
           restricted: ingressPolicy.skillMode !== "inherit" || ingressPolicy.extraPrompt.trim() !== "" || ingressWeb === "off",
         });
         tracked.ingressContext = { ...frozen, webAccessEnabled: frozen.webAccessEnabled && webAccess.effective };
