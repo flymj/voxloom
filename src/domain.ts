@@ -633,7 +633,7 @@ export interface InstructionBlock { name: string; text: string; stability: Instr
 
 /** Canonical send order of the named blocks: stable prefix first (cache friendly), then the per-Run suffix. */
 const PREFIX_BLOCK_ORDER = [
-  "agent_instructions", "awareness", "agent_workspace", "workbench", "public_read_notice", "public_read_scope",
+  "agent_instructions", "ingress_web_off", "ingress_run_policy", "awareness", "agent_workspace", "workbench", "public_read_notice", "public_read_scope",
   "shared_mcp", "shared_mcp_unavailable", "skill_layers", "knowledge", "knowloom", "web_access", "routine", "robot_push",
   "group_memory", "authorized_coding_autonomy", "room_prompt", "conversation_identity",
 ] as const;
