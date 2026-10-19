@@ -87,7 +87,7 @@ export function normalizeUsage(value: unknown): UsageFact {
 // receipt_id is a request-content hash, not a correlation ID. Like content
 // digests and artifact handles, it must never enter the projection or its hash.
 const textKeys = ["run_id", "parent_run_id", "child_run_id", "request_id", "tool_call_id", "tool_id", "call_id", "provider_id", "model_binding", "upstream_model", "api_format", "endpoint_kind", "purpose", "name", "status", "reason", "code", "phase", "cache_status", "cache_semantics",
-  "scene", "reason_code", "limit_name", "gate_authority", "outcome", "rejection_class", "algorithm", "domain", "profile_id", "requested_mode", "interaction_mode", "source", "event", "feedback_kind", "tier", "prompt_tier", "output_id", "lane_reason"];
+  "scene", "reason_code", "limit_name", "gate_authority", "outcome", "rejection_class", "algorithm", "domain", "profile_id", "requested_mode", "interaction_mode", "execution_mode", "access_mode", "approval_mode", "source", "event", "feedback_kind", "tier", "prompt_tier", "output_id", "lane_reason"];
 const numericKeys = ["provider_attempt", "attempt", "input_tokens", "output_tokens", "total_tokens", "context_input_tokens", "context_window_tokens", "cache_denominator_tokens", "cached_tokens", "cache_read_tokens", "cache_write_tokens", "cost_microunits", "reasoning_tokens", "tool_count", "http_status", "status_code",
   "turn", "continuation", "cap", "repetition", "grace_turns", "synthesis_turn", "previous_max_turns", "max_turns", "restored_turn", "verification_reserve_turns", "tool_exposure_count", "conversation_memory_bytes", "input_sequence", "transcript_revision"];
 const metadataKinds = new Set([
@@ -116,6 +116,12 @@ export function sanitizeRuntimeEvent(value: unknown): TelemetryEvent {
       const item = source[key];
       // Identifiers and state labels, never free-form messages, URLs or bodies.
       if (typeof item === "string" && /^[\p{L}\p{N}_.:/-]{1,512}$/u.test(item) && !/^https?:\/\//iu.test(item)) data[key] = item;
+    }
+    if (envelope.type === "run.started") {
+      // Boolean guard switches only: the names of the enabled guards, never values.
+      const guards = record(source.text_guards);
+      const enabled = Object.entries(guards).filter(([key, flag]) => flag === true && /^[a-z_]{1,64}$/u.test(key)).map(([key]) => key).sort();
+      if (Object.keys(guards).length > 0) data.text_guards = enabled.join(",");
     }
     for (const key of ["error_code", "provider_code"]) {
       const item = source[key];

@@ -186,3 +186,11 @@ test("run_queued keeps reason and a queued_behind count, never the run ids; abse
   const lane = sanitizeRuntimeEvent(event("run_queued", { reason: "global_cap", queued_behind: [], lane_reason: "global_cap" }));
   expect(lane.data).toEqual({ reason: "global_cap", queued_behind_count: 0, lane_reason: "global_cap" });
 });
+
+test("run.started keeps execution/access mode identifiers and only the names of enabled boolean text guards", async () => {
+  const { sanitizeRuntimeEvent } = await import("../src/telemetry/normalize.ts");
+  const started = sanitizeRuntimeEvent({ run_id: "run-1", sequence: 1, occurred_at: 1_800_000_000, contract_version: 2, type: "run.started",
+    data: { domain: "coding", execution_mode: "controlled_write", approval_mode: "full_access", text_guards: { language: true, fragmentary: false, bad: "x" }, system_prompt: "SECRET" } });
+  expect(started.data).toMatchObject({ domain: "coding", execution_mode: "controlled_write", approval_mode: "full_access", text_guards: "language" });
+  expect(JSON.stringify(started)).not.toContain("SECRET");
+});

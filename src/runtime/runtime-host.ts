@@ -466,7 +466,7 @@ export interface RuntimeRunOptions {
 
 export interface QuestionMatch {
   matched: boolean;
-  reason: "bound_to_sender" | "run_asker" | "unbound_legacy" | "no_asker_rejected" | "other_asker_excluded" | "none" | "ambiguous";
+  reason: "bound_to_sender" | "run_asker" | "binding_conflict" | "unbound_legacy" | "no_asker_rejected" | "other_asker_excluded" | "none" | "ambiguous";
   excluded: number;
 }
 
@@ -1194,18 +1194,22 @@ export class RuntimeHost implements CodingRuntimePort {
     let bound = 0;
     let fromRun = 0;
     let rejected = 0;
+    let conflicts = 0;
     for (const { question, runAsker } of all) {
       const binding = bindings.get(`${String(question.run_id)}\u0000${String(question.question_id)}`);
-      const owner = binding?.askerSubjectId ?? (runAsker === "" ? undefined : runAsker);
+      // The Run is the authority; a binding never supplies or overrides ownership.
+      const owner = runAsker === "" ? undefined : runAsker;
       if (owner !== undefined) {
+        if (binding !== undefined && binding.askerSubjectId !== owner) conflicts += 1;
         if (owner !== askerSubjectId) { excluded += 1; continue; }
-        if (binding !== undefined) bound += 1; else fromRun += 1;
+        if (binding !== undefined && binding.askerSubjectId === owner) bound += 1; else fromRun += 1;
       } else if (scopeSender !== undefined && scopeSender === askerSubjectId) {
         // legacy per-sender scope: the key proves the asker (reported as unbound_legacy)
       } else { rejected += 1; excluded += 1; continue; }
       pending.push(question);
     }
     const reason: QuestionMatch["reason"] = pending.length > 1 ? "ambiguous"
+      : conflicts > 0 ? "binding_conflict"
       : pending.length === 1 ? (bound === 1 ? "bound_to_sender" : fromRun === 1 ? "run_asker" : "unbound_legacy")
       : rejected > 0 && excluded === rejected ? "no_asker_rejected" : excluded > 0 ? "other_asker_excluded" : "none";
     return { pending, reason, excluded };

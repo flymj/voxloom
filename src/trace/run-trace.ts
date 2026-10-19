@@ -182,7 +182,7 @@ function parsedArguments(value: unknown): unknown {
   if (typeof value !== "string") return value;
   try { return JSON.parse(value) as unknown; } catch { return value; }
 }
-const RUN_STARTED_SCALARS = ["profile_id", "requested_mode", "interaction_mode", "domain", "execution_mode", "access_mode"] as const;
+const RUN_STARTED_SCALARS = ["profile_id", "requested_mode", "interaction_mode", "domain", "execution_mode", "access_mode", "approval_mode"] as const;
 /** Safe profile facts only: identifiers, counters and boolean guards; never tokens, prompt bodies or instruction text. */
 function runStartedDetail(data: Record<string, unknown>): Record<string, unknown> {
   const detail: Record<string, unknown> = { model: data.model_binding, harness: record(data.harness).id, algorithm: data.algorithm };
