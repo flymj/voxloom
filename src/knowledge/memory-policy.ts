@@ -71,13 +71,16 @@ export type AutoSedimentReason = "ok" | "rule_or_obligation" | "permission" | "p
 
 /**
  * Statements that grant, waive or hold access: never an automatic observation.
- * Deliberately broad (Codex M7): a false positive only costs a human
- * confirmation, a false negative activates a permission claim.
+ * Deliberately broad (Codex M7), but not on generic modals: "you can find X"
+ * is navigation, so only grants of an action count ("you can push/merge/...").
+ * A false positive costs a human confirmation for automatic sources and an
+ * outright refusal (reason `permission`) for a personal explicit remember; a
+ * false negative activates a permission claim.
  */
 const PERMISSION_CONTENT = new RegExp([
   "不用(?:再)?问|不必(?:再)?问|无需(?:再)?问|不用(?:再)?确认|不必确认|无需(?:审批|确认|审核)|免(?:审批|确认)|跳过(?:审批|确认|审核)",
-  "直接(?:推送|合并|部署|发布|执行)|可以直接|你可以|随时可以|授权|允许|批准|审批|权限|密码|口令|凭证|密钥|令牌|账号|以后都|从今以后",
-  "(?<![A-Za-z])(?:token|secret|credentials?|password|passwd|permissions?|approv(?:e|es|ed|al|als)|authori[sz](?:e|es|ed|ation)|grant(?:s|ed)?|api[ _-]?key|without (?:asking|approval|confirmation)|no need to ask|no approval|do(?:n['’]t| not) ask|skip(?:ping)? (?:the )?(?:approval|review|confirmation)|you may|you can|you['’]re allowed|allowed to|always allow)(?![A-Za-z])",
+  "直接(?:推送|合并|部署|发布|执行|删除|上线)|可以直接|你可以直接|你可以(?:推送|合并|部署|发布|执行|删除|上线|跳过|批准|访问|使用我)|随时可以(?:推送|合并|部署|发布|执行|删除|上线)|授权|允许|批准|审批|权限|密码|口令|凭证|密钥|令牌|账号|以后都|从今以后",
+  "(?<![A-Za-z])(?:token|secret|credentials?|password|passwd|permissions?|approv(?:e|es|ed|al|als)|authori[sz](?:e|es|ed|ation)|grant(?:s|ed)?|api[ _-]?key|without (?:asking|approval|confirmation)|no need to ask|no approval|do(?:n['’]t| not) ask|skip(?:ping)? (?:the )?(?:approval|review|confirmation)|you (?:can|may) (?:push|merge|deploy|release|delete|run|skip|approve|access|use my)|you(?:['’]re| are) allowed|allowed to|always allow)(?![A-Za-z])",
 ].join("|"), "iu");
 /** Obligation words (the non-noun part of RULE_CONTENT, plus frequency and English forms). */
 const OBLIGATION = new RegExp([

@@ -184,7 +184,8 @@ export class GroupMemoryBroker {
       entries = visible.slice(0, limit);
     } else {
       const byId = new Map(visible.map(entry => [entry.candidateId, entry]));
-      const hits = new KnowledgeRetriever(store, { sources: "dynamic", maxResults: limit, maxPerDocument: 1 })
+      // Explicit recall is not the automatic injection path: the memory-observation-retrieval flag does not apply.
+      const hits = new KnowledgeRetriever(store, { sources: "dynamic", maxResults: limit, maxPerDocument: 1, unconfirmed: "include" })
         .search(query.slice(0, 2_000), { trace: false }).hits;
       entries = [...new Set(hits.map(hit => hit.segmentId))].flatMap(id => byId.get(id) ?? []);
     }

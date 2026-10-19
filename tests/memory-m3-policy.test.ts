@@ -386,3 +386,19 @@ describe("personal governance (design 15.3)", () => {
     expect(classifyRemember("请用英文回复", "group", "personal")).toEqual({ kind: "member_setting", key: "reply_language", value: "en" });
   });
 });
+
+describe("M7 re-review: resource navigation is not a permission grant", () => {
+  const navigation = ["You can find the incident report in the public wiki.", "你可以在 wiki 里找到事故报告", "You can reach the on-call via #ops"];
+  test("eligible for group auto-sediment and accepted for personal explicit remember", () => {
+    for (const body of navigation) {
+      expect([body, classifyAutoSediment(body, { installationKind: "group" }).reason]).toEqual([body, "ok"]);
+      expect(decideActivation({ scope: "group", governance: "personal", proposerRole: "steward", source: "explicit_remember", isOwner: true, body }))
+        .toEqual({ outcome: "active", tier: "confirmed", use: "profile" });
+    }
+  });
+  test("action grants are still refused", () => {
+    for (const body of ["You can push to main", "You may merge it", "You are allowed to deploy", "你可以直接推送", "可以直接合并"]) {
+      expect([body, classifyAutoSediment(body, { installationKind: "group" }).eligible]).toEqual([body, false]);
+    }
+  });
+});

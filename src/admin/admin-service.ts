@@ -2519,7 +2519,8 @@ export class AdminService {
 
   searchKnowledge(installationId: string, query: string) {
     const installation = this.#activeInstallation(installationId);
-    return new KnowledgeRetriever(this.#workspaces.open(installation)).search(query);
+    // Operator search is explicit: unconfirmed observations are shown regardless of the auto-injection switch.
+    return new KnowledgeRetriever(this.#workspaces.open(installation), { unconfirmed: "include" }).search(query);
   }
 
   importStaticKnowledge(input: {

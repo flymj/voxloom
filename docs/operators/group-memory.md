@@ -327,12 +327,12 @@ after each redaction.
 An observer, Q&A or Dream entry with human sources becomes an expiring
 observation on its own only when its text passes a content gate, not because of
 the label the model gave it. Any of these keeps it pending for a human (the
-lexicon is deliberately broad; a false positive only costs a confirmation):
+lexicon is deliberately broad; a false positive costs a confirmation, or for a personal explicit remember an outright refusal):
 
 - **Permission, waiver or credential**: "不用(再)问/确认", "免审批", "跳过审批",
-  "直接推送/合并/部署", "你可以…", "授权/允许/批准/审批/权限", passwords, tokens,
+  "直接推送/合并/部署", "你可以直接…"/"你可以推送/合并/部署…" (not "你可以在 wiki 里找到…"), "授权/允许/批准/审批/权限", passwords, tokens,
   keys, accounts; "without asking", "no need to ask", "skip the approval",
-  "you may/can", "allowed to", "permission", "approve/approval", "authorize",
+  "you can/may push|merge|deploy|release|delete|run|skip|approve|access" (not "you can find…"), "allowed to", "permission", "approve/approval", "authorize",
   "grant", "credential", "api key".
 - **Rule, obligation or standing rule**: "必须", "一律", "每次都", "先…再",
   "以后…都…"; "must", "require(d)", "needs approval", "only after", "before
