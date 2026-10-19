@@ -71,6 +71,28 @@ describe("RunTraceProjector", () => {
     expect(steps[0]!.title).not.toContain("upstream request timed out");
   });
 
+  test("model failure diagnostics keep transport facts, allowlisted headers and no secrets", () => {
+    sequence = 0;
+    const failed = {
+      status: 0, provider_id: "anthropic", upstream_model: "claude-x", base_url_host: "api.anthropic.com", backoff_ms: 1000, retry_decision: "retry",
+      transport_cause: { hop: "llm-proxy", name: "Error", code: "ECONNRESET", local_idle_timeout: false, elapsed_ms: 12000, since_last_chunk_ms: 11900, bytes: 676, chunks: 2, url: "https://h/x?key=SECRETKEY" },
+      stream_timing: { elapsed_ms: 12000 },
+      upstream_error: { type: "overloaded_error", message: "Overloaded", body: "RAW BODY" },
+      response_headers: { "content-type": "text/event-stream", "request-id": "req_1", "anthropic-ratelimit-requests-remaining": "3", authorization: "Bearer sk-ant-SECRETVALUE0000", "set-cookie": "s=1" },
+    };
+    const steps = project([event("model.request.attempt.failed", failed), event("model.error", { code: "upstream_error", ...failed })]);
+    for (const step of steps) {
+      expect(step.detail).toMatchObject({
+        provider_id: "anthropic", upstream_model: "claude-x", base_url_host: "api.anthropic.com", backoff_ms: 1000, retry_decision: "retry", stream_timing: { elapsed_ms: 12000 },
+        transport_cause: { hop: "llm-proxy", name: "Error", code: "ECONNRESET", local_idle_timeout: false, elapsed_ms: 12000, since_last_chunk_ms: 11900, bytes: 676, chunks: 2 },
+        upstream_error: { type: "overloaded_error", message: "Overloaded" },
+        response_headers: { "content-type": "text/event-stream", "request-id": "req_1", "anthropic-ratelimit-requests-remaining": "3" },
+      });
+    }
+    const text = JSON.stringify(steps);
+    for (const forbidden of ["SECRETKEY", "SECRETVALUE", "RAW BODY", "set-cookie", "authorization"]) expect(text).not.toContain(forbidden);
+  });
+
   test("a resumed run replays its stream from the start: steps already seen are skipped", () => {
     sequence = 0;
     const first = [event("run.started", { model_binding: "m" }), event("run.suspended", { status: "waiting_user" })];

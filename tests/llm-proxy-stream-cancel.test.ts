@@ -129,7 +129,8 @@ for (const route of ["shared", "private"] as const) {
           if (part.done) break;
           tail += new TextDecoder().decode(part.value);
         }
-        expect(tail).toBe('\n\ndata: {"type":"error","error":{"type":"upstream_error","message":"Upstream model stream failed"}}\n\n');
+        expect(tail.startsWith('\n\ndata: {"type":"error","error":{"type":"upstream_error","message":"Upstream model stream failed","voxloom_cause":{')).toBe(true);
+      expect(tail.endsWith("}}}\n\n")).toBe(true);
         expect(tail).not.toContain("upstream-secret");
         expect(tail).not.toContain(upstream.url.origin);
       } finally {

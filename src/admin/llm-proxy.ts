@@ -3,7 +3,7 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSy
 import { dirname, join } from "node:path";
 import { llmGateway } from "@aerie/agent-core";
 
-import { forwardModelResponseBody } from "../runtime/model-response-body.ts";
+import { forwardModelResponseBody, hostOnly, logUpstreamFetchFailure } from "../runtime/model-response-body.ts";
 import { readProvisionsRoot, type ProviderProvision } from "../config/provisions.ts";
 import { PRIVATE_MODEL_ROUTES, resolvePrivateModelUpstream, type PrivateModelRoute } from "../accounts/private-model-route.ts";
 
@@ -237,7 +237,8 @@ export function startLlmProxy(root: string, options: LlmProxyOptions = {}): LlmP
             body: buffer,
             redirect: "manual",
           });
-        } catch {
+        } catch (error) {
+          logUpstreamFetchFailure({ hop: "llm-proxy", providerId: "private", model: grant.route.model, baseUrlHost: hostOnly(upstreamUrl) }, error);
           return jsonError(502, "Upstream private model unreachable");
         }
         if (response.status >= 300 && response.status < 400) {
@@ -248,7 +249,7 @@ export function startLlmProxy(root: string, options: LlmProxyOptions = {}): LlmP
           if (!FORWARDED_RESPONSE_HEADERS.has(name)) continue;
           headersOut.set(name, value);
         }
-        return new Response(forwardModelResponseBody(response), { status: response.status, statusText: response.statusText, headers: headersOut });
+        return new Response(forwardModelResponseBody(response, { hop: "llm-proxy", providerId: "private", model: grant.route.model, baseUrlHost: hostOnly(upstreamUrl) }), { status: response.status, statusText: response.statusText, headers: headersOut });
       }
 
       const match = /^\/p\/([A-Za-z0-9._-]{1,128})(\/.*)?$/.exec(url.pathname);
@@ -323,7 +324,8 @@ export function startLlmProxy(root: string, options: LlmProxyOptions = {}): LlmP
           body: buffer,
           redirect: "manual",
         });
-      } catch {
+      } catch (error) {
+        logUpstreamFetchFailure({ hop: "llm-proxy", providerId, model: requestedModel, baseUrlHost: hostOnly(upstream) }, error);
         return jsonError(502, `Upstream ${providerId} unreachable`);
       }
       if (response.status >= 300 && response.status < 400) {
@@ -334,7 +336,7 @@ export function startLlmProxy(root: string, options: LlmProxyOptions = {}): LlmP
         if (!FORWARDED_RESPONSE_HEADERS.has(name)) continue;
         headersOut.set(name, value);
       }
-      return new Response(forwardModelResponseBody(response), { status: response.status, statusText: response.statusText, headers: headersOut });
+      return new Response(forwardModelResponseBody(response, { hop: "llm-proxy", providerId, model: requestedModel, baseUrlHost: hostOnly(upstream) }), { status: response.status, statusText: response.statusText, headers: headersOut });
     },
   });
 

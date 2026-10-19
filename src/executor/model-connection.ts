@@ -12,7 +12,7 @@
  * those at the relay for the duration of `RuntimeHost.start`.
  */
 import { randomBytes, timingSafeEqual } from "node:crypto";
-import { forwardModelResponseBody } from "../runtime/model-response-body.ts";
+import { forwardModelResponseBody, hostOnly, logUpstreamFetchFailure } from "../runtime/model-response-body.ts";
 
 export interface ModelRelay {
   /** Loopback origin the Runtime should treat as the LLM proxy. */
@@ -89,12 +89,12 @@ export function startModelRelay(options: ModelRelayOptions): ModelRelay {
         if (current === used) current = null;
         try { used = await currentTarget(); } catch { return fail(503, "model_token_unavailable"); }
         void response?.body?.cancel();
-        try { response = await send(used); } catch { return fail(502, "model_proxy_unreachable"); }
+        try { response = await send(used); } catch (error) { logUpstreamFetchFailure({ hop: "executor-relay", baseUrlHost: hostOnly(used.url) }, error); return fail(502, "model_proxy_unreachable"); }
       }
       if (response.status >= 300 && response.status < 400) return fail(502, "model_proxy_redirected");
       const out = new Headers();
       for (const name of FORWARDED_RESPONSE_HEADERS) { const value = response.headers.get(name); if (value !== null) out.set(name, value); }
-      return new Response(forwardModelResponseBody(response), { status: response.status, statusText: response.statusText, headers: out });
+      return new Response(forwardModelResponseBody(response, { hop: "executor-relay", baseUrlHost: hostOnly(used.url) }), { status: response.status, statusText: response.statusText, headers: out });
     },
   });
   server.unref();

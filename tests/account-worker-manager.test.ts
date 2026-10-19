@@ -240,6 +240,26 @@ describe("account worker manager", () => {
     } finally { restore(); resetLoggerForTest(); }
   });
 
+  test("a worker stderr line such as Bun's idle-timeout warning lands in logs/voxloom.log", async () => {
+    const { resetLoggerForTest, setLogWriterForTest } = await import("../src/observability/logger.ts");
+    const { installProcessLogMirror, tailProcessLog } = await import("../src/observability/process-log.ts");
+    resetLoggerForTest();
+    const restoreWriter = setLogWriterForTest(() => {});
+    const { manager, children, ids, paths } = await fixture();
+    const uninstall = installProcessLogMirror(paths.root);
+    try {
+      const pending = manager.ensure(ids[0]!);
+      await until(() => children.length === 1);
+      children[0]!.message();
+      await pending;
+      children[0]!.writeStderr("Bun.serve() timed out a request after 10 seconds. Pass `idleTimeout` to configure.\n");
+      await until(() => tailProcessLog(paths.root, 20).some(line => line.includes("timed out a request after 10 seconds")));
+      const line = tailProcessLog(paths.root, 20).find(item => item.includes("timed out a request"))!;
+      expect(line).toContain('"component":"worker"');
+      expect(line).toContain(ids[0]!);
+    } finally { uninstall(); restoreWriter(); resetLoggerForTest(); }
+  });
+
   test("reconcile starts enabled accounts without browser traffic and stops disabled accounts", async () => {
     const { manager, children, accounts, ids } = await fixture("serve");
     await manager.reconcile();

@@ -194,3 +194,22 @@ test("run.started keeps execution/access mode identifiers and only the names of 
   expect(started.data).toMatchObject({ domain: "coding", execution_mode: "controlled_write", approval_mode: "full_access", text_guards: "language" });
   expect(JSON.stringify(started)).not.toContain("SECRET");
 });
+
+test("transport diagnostics flatten to scalars for attempt.failed and model.error without message text", async () => {
+  const { sanitizeRuntimeEvent } = await module();
+  const data = {
+    provider_id: "anthropic", upstream_model: "claude-x", base_url_host: "api.anthropic.com", backoff_ms: 1000, retry_decision: "retry", status: 0, message: "private-error",
+    transport_cause: { hop: "executor-relay", name: "Error", code: "ECONNRESET", local_idle_timeout: false, elapsed_ms: 12000, since_last_chunk_ms: 11900, bytes: 676, chunks: 2 },
+    upstream_error: { type: "x", message: "private-upstream-message" }, response_headers: { authorization: "Bearer sk-ant-SECRETVALUE0000" },
+  };
+  for (const kind of ["model.request.attempt.failed", "model.error"]) {
+    const out = sanitizeRuntimeEvent(event(kind, data)).data;
+    expect(out).toMatchObject({
+      provider_id: "anthropic", upstream_model: "claude-x", base_url_host: "api.anthropic.com", backoff_ms: 1000, retry_decision: "retry",
+      transport_hop: "executor-relay", transport_name: "Error", transport_code: "ECONNRESET", local_idle_timeout: false,
+      elapsed_ms: 12000, since_last_chunk_ms: 11900, bytes: 676, chunks: 2,
+    });
+    const text = JSON.stringify(out);
+    for (const forbidden of ["private-error", "private-upstream-message", "SECRETVALUE", "authorization"]) expect(text).not.toContain(forbidden);
+  }
+});
