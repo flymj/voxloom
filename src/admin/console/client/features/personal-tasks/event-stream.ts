@@ -8,7 +8,7 @@ export type StreamEventView =
   | { kind: "body.reset"; outputId: string; reasonCode: string }
   | { kind: "body.commit"; outputId: string; text: string }
   | { kind: "question"; text: string }
-  | { kind: "terminal"; code: string; reasonCode?: string; resultOutputId?: string };
+  | { kind: "terminal"; code: string; reasonCode?: string; resultOutputId?: string; modelFailureLine?: string };
 
 export interface LoggedEventView { readSeq: number; at: number; event: StreamEventView }
 export type EventLoader = (after: number) => Promise<{ events: LoggedEventView[]; next: number | null }>;
@@ -30,7 +30,7 @@ export interface StreamViewState {
   candidate: string | null;
   candidateId: string | null;
   question: string | null;
-  terminal: { code: string; reasonCode?: string; resultText: string | null } | null;
+  terminal: { code: string; reasonCode?: string; modelFailureLine?: string; resultText: string | null } | null;
   cursor: number;
 }
 
@@ -72,7 +72,7 @@ export function foldEvent(state: StreamViewState, logged: LoggedEventView): Stre
     }
     case "question": next.question = event.text; break;
     case "terminal":
-      next.terminal = { code: event.code, ...(event.reasonCode === undefined ? {} : { reasonCode: event.reasonCode }), resultText: event.resultOutputId ? next.committedById[event.resultOutputId] ?? null : null };
+      next.terminal = { code: event.code, ...(event.reasonCode === undefined ? {} : { reasonCode: event.reasonCode }), ...(event.modelFailureLine === undefined ? {} : { modelFailureLine: event.modelFailureLine }), resultText: event.resultOutputId ? next.committedById[event.resultOutputId] ?? null : null };
       break;
   }
   assertRunEventReplayBodyLength(next.committed.reduce((length, text) => length + text.length, 0) + (next.candidate?.length ?? 0));
@@ -173,7 +173,7 @@ function streamEvent(value: unknown): StreamEventView {
     case "body.reset": return { kind: "body.reset", outputId: str(value.outputId, OUTPUT_ID_MAX), reasonCode: str(value.reasonCode, CODE_MAX) };
     case "body.commit": return { kind: "body.commit", outputId: str(value.outputId, OUTPUT_ID_MAX), text: str(value.text, RUN_EVENT_BODY_MAX_CHARS), ...(value.purpose === "progress" ? {purpose: "progress" as const} : {}) };
     case "question": return { kind: "question", text: str(value.text, QUESTION_MAX) };
-    case "terminal": return { kind: "terminal", code: str(value.code, CODE_MAX), ...(value.reasonCode === undefined ? {} : { reasonCode: str(value.reasonCode, CODE_MAX) }), ...(value.resultOutputId === undefined ? {} : { resultOutputId: str(value.resultOutputId, OUTPUT_ID_MAX) }) };
+    case "terminal": return { kind: "terminal", code: str(value.code, CODE_MAX), ...(value.reasonCode === undefined ? {} : { reasonCode: str(value.reasonCode, CODE_MAX) }), ...(typeof value.modelFailureLine === "string" ? { modelFailureLine: str(value.modelFailureLine, 200) } : {}), ...(value.resultOutputId === undefined ? {} : { resultOutputId: str(value.resultOutputId, OUTPUT_ID_MAX) }) };
   }
 }
 

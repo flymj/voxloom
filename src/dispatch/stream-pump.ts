@@ -520,7 +520,7 @@ export class StreamDeliveryPump {
     const event = this.#cardPage(record).events.findLast(e => e.event.kind === "terminal")?.event;
     const code = this.#terminalCode(record);
     if (record.conversationKind !== "group" && this.#cardPage(record).events.some(e => e.event.kind === "question")) return STATUS_TEXT.waiting_input;
-    if (event?.kind === "terminal" && event.reasonCode && code !== "completed") return failureText(event.reasonCode, (this.#taskId?.(record.streamId) ?? record.intakeId).slice(0, 8));
+    if (event?.kind === "terminal" && event.reasonCode && code !== "completed") return failureText(event.reasonCode, (this.#taskId?.(record.streamId) ?? record.intakeId).slice(0, 8)) + (event.modelFailureLine ? `\n${event.modelFailureLine}` : "");
     return code === null ? "任务已结束" : code === "completed" ? "本轮运行已结束" : code === "cancelled" ? "任务已取消" : code === "not_started" ? "任务未开始"
       : code === "stream_lost" ? "进度记录已中断" : code === "partial" ? "任务未完成" : "任务失败";
   }

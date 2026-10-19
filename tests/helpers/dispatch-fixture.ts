@@ -118,6 +118,8 @@ export class FakeRuntime {
   runStatus: RuntimeRunResult["status"] = "completed";
   runResultText: string | null = null;
   emptyFailedResult = false;
+  /** Raw Runtime events replayed through `onEvent` before the run settles. */
+  runtimeEvents: Array<Record<string, unknown>> = [];
   intakeDecision: UnifiedIntakeDecision | null = null;
   intentPreview: {
     selectedCapability: "assistant" | "coding";
@@ -292,6 +294,7 @@ export class FakeRuntime {
         await options.onOutput?.(event);
       }
     }
+    for (const event of this.runtimeEvents) options.onEvent?.(event);
     const failedEmpty = this.runStatus === "failed" && this.emptyFailedResult;
     return {
       correlationId: input.correlationId,

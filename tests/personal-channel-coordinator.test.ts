@@ -240,6 +240,19 @@ test("a failing run queues one failure delivery with the reason code and the res
   expect(text).not.toContain("upstream broke");
 }, 60_000);
 
+test("a failing run whose model connection died appends one reason line to the failure delivery", async () => {
+  const f = await fixture({ "MARK-F": "fail" });
+  const id = f.submit("MARK-F");
+  const service = f.ports().tasks;
+  const outcome = async (userId: string, taskId: string) => ({ ...(await service.channelTaskOutcome(userId, taskId)), modelFailureLine: "模型流中断：本地代理 ECONNRESET @12.0s，0 token（已重试 2 次）" });
+  const tasks = new Proxy(service, { get: (target, key) => key === "channelTaskOutcome" ? outcome : typeof target[key as keyof typeof target] === "function" ? (target[key as keyof typeof target] as Function).bind(target) : target[key as keyof typeof target] });
+  const c = fresh(f.ports({ tasks }));
+  await f.pump(c, () => f.deliveries(id).some((d) => d.kind === "failure"));
+  const text = f.bodyOf(id, "failure");
+  expect(text).toContain("任务执行失败。");
+  expect(text).toContain("\n模型流中断：本地代理 ECONNRESET @12.0s，0 token（已重试 2 次）");
+}, 60_000);
+
 test("a question: direct and an untainted group get the question text", async () => {
   const f = await fixture({ "MARK-Q": "ask" });
   const direct = f.submit("MARK-Q", { conversationId: "dm" });

@@ -1018,7 +1018,9 @@ export class ChannelTaskCoordinator {
     } else if (status === "failed" || status === "cancelled" || status === "unavailable" || status === "unknown") {
       terminal = true;
       // A cancelled task's trace reason can land after its status flips; only the owner can cancel, so that is the reason.
-      const text = failureText(outcome.reason ?? (status === "cancelled" ? "owner_cancelled" : status), shortId);
+      const reasonCode = outcome.reason ?? (status === "cancelled" ? "owner_cancelled" : status);
+      // A model-connection failure says why in one extra content-free line; every other failure keeps its template unchanged.
+      const text = failureText(reasonCode, shortId) + (status === "failed" && outcome.modelFailureLine != null ? `\n${outcome.modelFailureLine}` : "");
       // A guard's authoritative partial final is model text: apply the same
       // public/private policy as an answer, while retaining a failed delivery.
       const partialBody = status === "failed" ? outcome.resultText : null;
@@ -1049,6 +1051,7 @@ export class ChannelTaskCoordinator {
         taskStatus: status === "completed" ? "completed" : status === "cancelled" ? "cancelled" : "failed",
         text: status === "completed" || status === "failed" ? outcome.resultText : null,
         ...(outcome.reason == null ? {} : { reasonCode: outcome.reason }),
+        ...(status === "failed" && outcome.modelFailureLine != null ? { modelFailureLine: outcome.modelFailureLine } : {}),
       });
       await this.#publishLogGrowth(w);
       this.#closePreview(w.streamId);

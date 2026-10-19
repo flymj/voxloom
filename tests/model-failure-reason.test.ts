@@ -1,0 +1,47 @@
+import { expect, test } from "bun:test";
+import { attemptFailureFromData, ModelFailureTracker, modelFailureReasonLine, type AttemptFailure } from "../src/runtime/model-failure-reason.ts";
+
+const a = (data: Record<string, unknown>): AttemptFailure => attemptFailureFromData(data);
+
+test("local idle timeout", () => {
+  const retry = { status: 0, retry_decision: "retry", transport_cause: { hop: "llm-proxy", name: "Error", code: "ECONNRESET", local_idle_timeout: true, elapsed_ms: 12000 } };
+  expect(modelFailureReasonLine([a(retry), a(retry), a({ ...retry, retry_decision: "exhausted" })])).toBe("模型连接中断：本地代理空闲超时（已重试 2 次）");
+});
+
+test("transport reset names the hop, the code, the time and whether a token arrived", () => {
+  const base = { status: 0, transport_cause: { hop: "llm-proxy", name: "Error", code: "ECONNRESET", elapsed_ms: 12040 }, stream_timing: { elapsed_ms: 12040, bytes: 676 } };
+  expect(modelFailureReasonLine([a({ ...base, retry_decision: "retry" }), a({ ...base, retry_decision: "retry" }), a({ ...base, retry_decision: "exhausted" })]))
+    .toBe("模型流中断：本地代理 ECONNRESET @12.0s，0 token（已重试 2 次）");
+  expect(modelFailureReasonLine([a({ ...base, transport_cause: { ...base.transport_cause, hop: "executor-relay" }, retry_decision: "fail_fast" })])).toContain("模型流中断：执行服务中继 ECONNRESET");
+  expect(modelFailureReasonLine([a({ ...base, transport_cause: { ...base.transport_cause, hop: "runtime" }, stream_timing: { first_token_ms: 900 }, retry_decision: "fail_fast" })]))
+    .toBe("模型流中断：运行时 ECONNRESET @12.0s，已有部分输出（未重试）");
+});
+
+test("provider error and HTTP status", () => {
+  expect(modelFailureReasonLine([a({ status: 0, retry_decision: "retry", upstream_error: { type: "overloaded_error", message: "Overloaded" } }), a({ status: 0, retry_decision: "exhausted", upstream_error: { type: "overloaded_error", message: "Overloaded" } })]))
+    .toBe("模型服务返回错误：overloaded_error（已重试 1 次）");
+  expect(modelFailureReasonLine([a({ status: 529, retry_decision: "exhausted" })])).toBe("模型服务返回 HTTP 529（未重试）");
+});
+
+test("nothing known yields no line; the synthetic marker is not a provider error", () => {
+  expect(modelFailureReasonLine([])).toBeNull();
+  expect(modelFailureReasonLine([a({ status: 0, upstream_error: { type: "upstream_error", message: "x" } })])).toBeNull();
+});
+
+test("only identifiers and numbers reach the line", () => {
+  const evil = "sk-ant-SECRET https://h/p?key=1 \n stack at x";
+  const line = modelFailureReasonLine([a({ status: 0, upstream_error: { type: evil, message: evil }, transport_cause: { hop: evil, name: evil, code: evil, elapsed_ms: 1000 } }),
+    a({ status: 0, transport_cause: { hop: "llm-proxy", name: evil, code: "ECONNRESET", elapsed_ms: 1000 }, upstream_error: { type: "api_error", message: evil } })]);
+  expect(line).toBe("模型服务返回错误：api_error（已重试 1 次）");
+  expect(JSON.stringify(line)).not.toMatch(/sk-ant|https|key=|stack/);
+});
+
+test("the tracker forgets failures once the model worked again", () => {
+  const t = new ModelFailureTracker();
+  t.observe("model.request.attempt.failed", { status: 529, retry_decision: "retry" });
+  t.observe("model.usage", {});
+  expect(t.line()).toBeNull();
+  t.observe("model.request.attempt.failed", { status: 502, retry_decision: "retry" });
+  t.observe("model.error", { code: "provider_http_error", status: 502, retry_decision: "exhausted" });
+  expect(t.line()).toBe("模型服务返回 HTTP 502（已重试 1 次）");
+});

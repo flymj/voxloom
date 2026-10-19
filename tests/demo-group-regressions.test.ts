@@ -153,3 +153,22 @@ test("C7 an unanswered request from the same sender is shown once the reply fail
     fixture.workspaceManager.open(installation).listUnansweredRequestMessages({}),
   ).toHaveLength(1);
 });
+
+test("a failed foreground run whose model connection died says why in the final reply", async () => {
+  const fixture = makeDispatchFixture();
+  fixture.bind("group-a", "小志刚", "Answer from knowledge", { codingWorkspace: true });
+  fixture.runtime.runStatus = "failed";
+  fixture.runtime.emptyFailedResult = true;
+  const failed = { status: 0, retry_decision: "retry", transport_cause: { hop: "llm-proxy", name: "Error", code: "ECONNRESET", elapsed_ms: 12000 }, upstream_error: { type: "upstream_error", message: "sk-ant-SECRET" } };
+  fixture.runtime.runtimeEvents = [
+    { sequence: 1, type: "model.request.attempt.failed", occurred_at: 1, data: failed },
+    { sequence: 2, type: "model.error", occurred_at: 2, data: { ...failed, code: "upstream_error", retry_decision: "exhausted" } },
+  ];
+  fixture.acceptMention("group-a", "event-model-lost", "总结一下");
+
+  await new Dispatcher(fixture.dependencies).tick(1_000);
+
+  const content = fixture.channel.updates.at(-1)?.content ?? "";
+  expect(content).toBe(`${SERVICE_FAILURE_CONTENT}\n模型流中断：本地代理 ECONNRESET @12.0s，0 token（已重试 1 次）`);
+  expect(content).not.toContain("sk-ant");
+});

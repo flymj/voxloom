@@ -25,7 +25,7 @@ export type UserRunEvent =
   | { kind: "body.reset"; outputId: string; reasonCode: string }
   | { kind: "body.commit"; outputId: string; text: string; purpose?: "progress" }
   | { kind: "question"; text: string }
-  | { kind: "terminal"; code: TerminalCode; reasonCode?: string; resultOutputId?: string };
+  | { kind: "terminal"; code: TerminalCode; reasonCode?: string; resultOutputId?: string; modelFailureLine?: string };
 export interface SourceIdentity { taskId: string; runRound: number; sourceSeq: number }
 export interface LoggedEvent { readSeq: number; source: SourceIdentity; event: UserRunEvent; at: number }
 export interface BodyCheckpoint {

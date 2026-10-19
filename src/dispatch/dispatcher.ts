@@ -1,4 +1,5 @@
 import { filterRunSkills, normalizeRunPolicy, runPolicyInstruction, INGRESS_WEB_OFF_INSTRUCTION } from "../conversations/run-policy.ts";
+import { ModelFailureTracker } from "../runtime/model-failure-reason.ts";
 import { resolveWebAccess, type WebAccessResolution } from "../web/resolve-web-access.ts";
 import { GroupRunTrace, type GroupTraceSink } from "./group-run-trace.ts";
 import { authorityDetail } from "../accounts/run-authority.ts";
@@ -295,6 +296,12 @@ function retryableInboxError(error: unknown): boolean {
   // errors. Only the Runtime adapter may declare one of its own failures
   // deterministic; every unrelated failure keeps the normal retry policy.
   return !(error instanceof RuntimeHostError && !error.retryable);
+}
+
+/** Failed run, no partial answer: the standard failure reply plus the model-connection reason line. */
+function withModelFailureLine(run: RunReceipt, line: string | null): RunReceipt {
+  if (line === null || run.status !== "failed" || run.resultText.trim() !== "") return run;
+  return { ...run, resultText: `${publicReplyText(run)}\n${line}` };
 }
 
 function outboundBody(run: RunReceipt): OutboundMessage {
@@ -777,6 +784,7 @@ export class Dispatcher {
     const event = inbox.event;
     // Step trace of this message's run (null until its installation is known); counters of the shared-MCP grant at close.
     let trace: GroupRunTrace | null = null;
+    const modelFailures = new ModelFailureTracker();
     let mcpBudget: { write_calls: number; high_calls: number; total_calls: number } | null = null;
     try {
       if (this.#admitInbox?.(inbox.inboxId) === false) return;
@@ -1732,7 +1740,7 @@ export class Dispatcher {
                 },
                 {
                   afterSequence: delivery.afterSequence,
-                  onEvent: (envelope) => runTrace.runtimeEvent(envelope),
+                  onEvent: (envelope) => { modelFailures.observe(String(envelope.type ?? ""), envelope.data); runTrace.runtimeEvent(envelope); },
                   onContextManifest: (manifest) => runTrace.step("context.manifest", "上下文清单", { ...manifest, sessionWindow: { ...manifest.sessionWindow, messageIds: manifest.sessionWindow.messageIds.slice(0, 50) } }),
                   onContextManifestRecordFailed: (info) => runTrace.step("context.manifest.record_failed", "上下文清单记录失败", { code: info.code, inboxId: info.inboxId }),
                   onSessionDecision: (info) => runTrace.step("runtime.session", "会话决策", { decision: info.decision, reason: info.reason, ...(info.memoryChange === undefined ? {} : { memoryChange: info.memoryChange }), generation: info.generation, scope: scopeKind(sessionScopeId, installation.installationId), maxParallelRuns: info.maxParallelRuns }),
@@ -1792,6 +1800,8 @@ export class Dispatcher {
         installation.installationId,
         run.runtimeRunId,
       );
+      // A failed run that lost its model connection says why in one extra content-free line.
+      run = withModelFailureLine(run, modelFailures.line());
       const answerMessage = {
         runtimeRunId: run.runtimeRunId,
         actorId: agent.agentId,
@@ -1889,7 +1899,7 @@ export class Dispatcher {
         return;
       }
       if (!retryableInboxError(error) || inbox.attemptCount >= this.#maxAttempts) {
-        const terminal = this.#terminalFailure(inbox, error);
+        const terminal = withModelFailureLine(this.#terminalFailure(inbox, error), modelFailures.line());
         this.#markReplyFailed(event, inbox.inboxId);
         let presented = false;
         const connection = this.#registry.getConnection(event.connectionId);

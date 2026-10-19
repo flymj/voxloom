@@ -1,4 +1,5 @@
 import { filterRunSkills, normalizeRunPolicy, runPolicyInstruction, INGRESS_WEB_OFF_INSTRUCTION, installationRunContextSchema, type InstallationRunContext, type InstallationRunPolicy } from "../../conversations/run-policy.ts";
+import { ModelFailureTracker } from "../../runtime/model-failure-reason.ts";
 import { WEB_ACCESS_SERVER_NAME } from "../../web/access-config.ts";
 import { featureEnabled } from "../../config/features.ts";
 import { DynamicKnowledgeService } from "../../knowledge/dynamic-service.ts";
@@ -329,6 +330,8 @@ interface Tracked {
   result: PersonalTaskView["result"];
   finalBody: string | null;
   diagnosticReason: string | null;
+  /** Failed model attempts since the model last worked, for the failure card. */
+  modelFailures: ModelFailureTracker;
   streamLost: boolean;
   finishing: Promise<void> | null;
   replies: number;
@@ -860,6 +863,7 @@ export class PersonalToolsService implements PersonalHttpService {
   #noteSteps(ids: TraceIds, steps: readonly TraceStepInput[]): void {
     const tracked = this.#tracked.get(ids.requestId);
     for (const step of steps) {
+      tracked?.modelFailures.observe(step.kind, step.detail);
       const code = step.detail?.reason;
       if (tracked && (step.kind === "run.failed" || step.kind === "run.partial") && typeof code === "string" && /^[a-z][a-z0-9_]{0,63}$/.test(code)) tracked.diagnosticReason = code;
     }
@@ -1375,18 +1379,21 @@ export class PersonalToolsService implements PersonalHttpService {
   }
 
   /** What a channel needs to tell the sender: status, the latest stop reason, the question and the result text. Nothing else. */
-  async channelTaskOutcome(userId: string, taskId: string): Promise<{ status: PersonalTaskView["status"]; reason: string | null; question: string | null; resultText: string | null; usedPersonalData: boolean; finishedFinal: "completed" | "failed" | "cancelled" | null; child: ChannelChildAttention | null; mcpConfirmation?: ChannelMcpConfirmation | null; selfConfirmation?: ChannelSelfConfirmation | null }> {
+  async channelTaskOutcome(userId: string, taskId: string): Promise<{ status: PersonalTaskView["status"]; reason: string | null; question: string | null; resultText: string | null; usedPersonalData: boolean; finishedFinal: "completed" | "failed" | "cancelled" | null; child: ChannelChildAttention | null; mcpConfirmation?: ChannelMcpConfirmation | null; selfConfirmation?: ChannelSelfConfirmation | null; modelFailureLine?: string | null }> {
     const view = this.#view(userId, taskId, false);
     // Durable: true as soon as the first operation was released, whatever the task's fate afterwards.
     const usedPersonalData = guarded(() => this.#store.countReleasedOperations(userId, taskId)) > 0;
     let reason: string | null = null;
     let finishedFinal: "completed" | "failed" | "cancelled" | null = null;
+    const modelFailures = new ModelFailureTracker();
     // Callers poll this while a task runs: the trace is only read once the task has stopped without completing.
     if (this.#traces !== null && ["failed", "cancelled", "unavailable", "unknown"].includes(view.status)) {
       try {
         for (let after = 0, guard = 0; guard < 40; guard++) {
           const page = this.#traces.read(userId, taskId, { after, limit: 500 });
           for (const step of page.steps) {
+            // The persisted trace outlives a restart: the failed model attempts since the model last worked explain a runtime failure.
+            modelFailures.observe(step.kind, step.detail);
             if (step.kind !== "task.finished" && step.kind !== "task.not_started") continue;
             const detail = step.detail as Record<string, unknown> | undefined;
             const value = detail?.reason;
@@ -1416,7 +1423,7 @@ export class PersonalToolsService implements PersonalHttpService {
       approvalId: pendingSelf.approvalId, kind: pendingSelf.kind, summary: pendingSelf.summary, code: pendingSelf.code, expiresAt: pendingSelf.expiresAt,
       minutes: Math.max(1, Math.ceil((pendingSelf.expiresAt - Date.now()) / 60_000)),
     };
-    return { status: view.status, reason, question: view.question, resultText: view.result?.text ?? this.#partialFinalBody(taskId, view.status), usedPersonalData, finishedFinal, child, mcpConfirmation, selfConfirmation };
+    return { status: view.status, reason, question: view.question, resultText: view.result?.text ?? this.#partialFinalBody(taskId, view.status), usedPersonalData, finishedFinal, child, mcpConfirmation, selfConfirmation, modelFailureLine: modelFailures.line() };
   }
 
   /** Shared admission + start of createTask and admitChannelTask. `choose` supplies the policy and the immutable source. */
@@ -1513,7 +1520,7 @@ export class PersonalToolsService implements PersonalHttpService {
       target: target === "required" ? null : target,
       authority, sharedPlugins: null, routes: new Map(), delegatedCalls: { total: 0, write: 0, high: 0 }, installationRef, requestId: request.requestId, correlationId, clientRequestId: `voxloom:${correlationId}`, claim, connection: {},
       maxWallSeconds: null, runtimeRunId: null, ref: null, hook: null, runRef: null, dispatching: null, bound: false, retired: false, final: null,
-      input: null, deadlineAt: null, waitingForInput: false, question: null, result: null, finalBody: null, diagnosticReason: null, streamLost: false, finishing: null, replies: 0,
+      input: null, deadlineAt: null, waitingForInput: false, question: null, result: null, finalBody: null, diagnosticReason: null, modelFailures: new ModelFailureTracker(), streamLost: false, finishing: null, replies: 0,
       rehearsalWrite: this.#rehearsal && this.#inProcess === null && verified,
       sessionKey: session?.key ?? null, privateRoute: null, self: null, latestRevision: null, groupSkillInstall: null, projector: new RunTraceProjector(this.#traceMasks),
       deadlineCapAt: options?.deadlineCapAt ?? null,
@@ -2423,7 +2430,7 @@ export class PersonalToolsService implements PersonalHttpService {
     try {
       // The authoritative completed result can rebuild the final snapshot even when interim batches were lost.
       const text = final === "completed" || (final === "failed" && PARTIAL_FINAL_REASONS.has(reason)) ? tracked.finalBody : null;
-      await sink?.writeFinal(tracked.streamLost && text === null ? "stream_lost" : final, { taskStatus: final, text, ...(final === "completed" ? {} : { reasonCode: /^[a-z][a-z0-9_]{0,63}$/.test(reason) ? reason : "unexpected_error" }) });
+      await sink?.writeFinal(tracked.streamLost && text === null ? "stream_lost" : final, { taskStatus: final, text, ...(final === "completed" ? {} : { reasonCode: /^[a-z][a-z0-9_]{0,63}$/.test(reason) ? reason : "unexpected_error" }), ...(final === "failed" ? { modelFailureLine: tracked.modelFailures.line() } : {}) });
     } catch { this.#lostEvents(tracked); }
     tracked.final = final;
     // Collaboration is best effort here: it must never keep the task from retiring.
