@@ -330,7 +330,7 @@ the label the model gave it. Any of these keeps it pending for a human (the
 lexicon is deliberately broad; a false positive costs a confirmation, or for a personal explicit remember an outright refusal):
 
 - **Permission, waiver or credential**: "不用(再)问/确认", "免审批", "跳过审批",
-  "直接推送/合并/部署", any "你可以…"/"可以直接…" (fail-closed; only 你可以 + 找到/查看/看到/查到/联系/参考/搜索, or 你可以在…(找到|查看|看到|查到), is navigation), "授权/允许/批准/审批/权限", passwords, tokens,
+  "直接推送/合并/部署", any "你可以…"/"可以直接…" (fail-closed; only 你可以 + 找到/查看/看到/查到/联系/参考/搜索, or 你可以在<地点>里/中/上/内 + 找到/查看/看到/查到 with no action anywhere in the clause, is navigation), "授权/允许/批准/审批/权限", passwords, tokens,
   keys, accounts; "without asking", "no need to ask", "skip the approval",
   any "you can/may …" (fail-closed; only followed by find|see|view|read|look up/at|check|reach|contact|ask|refer to|browse|search is navigation), "allowed to", "permission", "approve/approval", "authorize",
   "grant", "credential", "api key".

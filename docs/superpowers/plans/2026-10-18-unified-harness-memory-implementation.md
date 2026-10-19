@@ -100,6 +100,8 @@
 
 第二次 Codex 复审（`docs/superpowers/specs/2026-10-19-unified-harness-memory-impl-codex-rereview2.md`）：1、3、4、5、6、8 成立；剩余项已处理——升级前（workspace 26）回执在 forget 擦除前转存排除、`PersonalMemoryManager.close` 注销转发 hook；M7 改为 fail-closed（`you can/may`、`你可以` 除非紧跟查找/查看/联系类导航动词，一律视为授权）；设计 §14.4 / §15.1 同步（群来源任务不读不写个人记忆、workspace 27）。
 
+第三次 Codex 复审（`…-codex-rereview3.md`）：P1 升级前回执、hook 注销、S5 成立；M7 中文导航例外漏判已收紧（地点须以 里/中/上/内 结尾、不含动作或断句，整句不得再出现动作动词；英文同理），用户决定不再启动复审。
+
 ### 第二程序剩余 / 偏离
 - 个人记忆：`personal-memory` feature 默认关；DM 路径只覆盖只读 Agent（普通 Agent 的绑定发送者走私人任务，已有个人记忆）；DM 的 installation 副本按个人 store 的排除过滤（`116cfe5`，派生回执见第三程序复审项）；`dynamic-service.ts` 的“群档案”措辞未改；`personal_memory.propose` 工具未加；私人任务里的 `记住` 无命令入口。
 - 并行 Run：worktree 隔离 / `build.isolated` 子 Run / session-loop 枚举未开；`run_lane_released` 事件未加；steer/client-input 跨 Run 绑定与 artifact 句柄按 run 的隔离未写专门测试（S4.2 E 部分）。

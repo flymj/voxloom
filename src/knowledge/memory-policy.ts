@@ -75,7 +75,8 @@ export type AutoSedimentReason = "ok" | "rule_or_obligation" | "permission" | "p
  * allowed", "你可以" or "可以直接" is a permission claim UNLESS the modal is
  * immediately followed by a safe navigation/information verb from an allowlist
  * ("you can find/see/view/read/look up/check/reach/contact/ask/refer to/browse/
- * search", "你可以(在...)找到/查看/看到/查到/联系/参考/搜索"). A verb whitelist of
+ * search", "你可以找到/查看/看到/查到/联系/参考/搜索", or 你可以在<place>里|中|上|内 找到/查看/看到/查到 where <place> is ≤12 chars with no
+ * punctuation, sequencing or action verb), and the rest of the clause names no action (edit, commit, 重启, 修改, ...). A verb whitelist of
  * actions would be fail-open (edit, commit, restart, ... slip through).
  * A false positive costs a human confirmation for automatic sources and an
  * outright refusal (reason `permission`) for a personal explicit remember; a
@@ -83,8 +84,8 @@ export type AutoSedimentReason = "ok" | "rule_or_obligation" | "permission" | "p
  */
 const PERMISSION_CONTENT = new RegExp([
   "不用(?:再)?问|不必(?:再)?问|无需(?:再)?问|不用(?:再)?确认|不必确认|无需(?:审批|确认|审核)|免(?:审批|确认)|跳过(?:审批|确认|审核)",
-  "直接(?:推送|合并|部署|发布|执行|删除|上线)|可以直接|(?:你|您)可以(?!(?:也)?(?:找到|查看|看到|查到|联系|参考|搜索)|(?:也)?在.{0,12}?(?:找到|查看|看到|查到))|随时可以(?:推送|合并|部署|发布|执行|删除|上线)|授权|允许|批准|审批|权限|密码|口令|凭证|密钥|令牌|账号|以后都|从今以后",
-  "(?<![A-Za-z])(?:token|secret|credentials?|password|passwd|permissions?|approv(?:e|es|ed|al|als)|authori[sz](?:e|es|ed|ation)|grant(?:s|ed)?|api[ _-]?key|without (?:asking|approval|confirmation)|no need to ask|no approval|do(?:n['’]t| not) ask|skip(?:ping)? (?:the )?(?:approval|review|confirmation)|you (?:can|may)(?!\\s+(?:also\\s+)?(?:find|see|view|read|look (?:up|at)|check|reach|contact|ask|refer to|browse|search)(?![A-Za-z]))|you(?:['’]re| are) allowed|allowed to|always allow)(?![A-Za-z])",
+  "直接(?:推送|合并|部署|发布|执行|删除|上线)|可以直接|(?:你|您)可以(?!(?:也)?(?:(?:找到|查看|看到|查到|联系|参考|搜索)|在(?:(?!重启|修改|更改|改|删|推送|合并|部署|发布|执行|上线|提交|运行|编辑|写|停|启动|关闭|回滚|安装|卸载|迁移|跳过|批准|访问)[^，。！？；,.!?;\\n在后完再然并]){1,12}?(?:里|中|上|内)(?:找到|查看|看到|查到))(?![^，。！？；,.!?;\\n]*(?:重启|修改|更改|改|删|推送|合并|部署|发布|执行|上线|提交|运行|编辑|写|停|启动|关闭|回滚|安装|卸载|迁移|跳过|批准|访问)))|随时可以(?:推送|合并|部署|发布|执行|删除|上线)|授权|允许|批准|审批|权限|密码|口令|凭证|密钥|令牌|账号|以后都|从今以后",
+  "(?<![A-Za-z])(?:token|secret|credentials?|password|passwd|permissions?|approv(?:e|es|ed|al|als)|authori[sz](?:e|es|ed|ation)|grant(?:s|ed)?|api[ _-]?key|without (?:asking|approval|confirmation)|no need to ask|no approval|do(?:n['’]t| not) ask|skip(?:ping)? (?:the )?(?:approval|review|confirmation)|you (?:can|may)(?!\\s+(?:also\\s+)?(?:find|see|view|read|look (?:up|at)|check|reach|contact|ask|refer to|browse|search)(?![A-Za-z])(?![^.!?;\\n]*(?<![A-Za-z])(?:edit|commit|push|merge|deploy|delete|remove|restart|modify|change|run|release|approve|skip|write|install|drop)(?![A-Za-z])))|you(?:['’]re| are) allowed|allowed to|always allow)(?![A-Za-z])",
 ].join("|"), "iu");
 /** Obligation words (the non-noun part of RULE_CONTENT, plus frequency and English forms). */
 const OBLIGATION = new RegExp([

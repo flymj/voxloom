@@ -418,3 +418,22 @@ describe("M7 re-review: resource navigation is not a permission grant", () => {
     }
   });
 });
+
+describe("M7 re-review 3: a navigation verb never exempts an earlier or later action", () => {
+  const personal = (body: string) => ({ scope: "group" as const, governance: "personal" as const, proposerRole: "steward" as const, source: "explicit_remember" as const, isOwner: true, body });
+  for (const body of [
+    "你可以在生产环境重启服务后查看日志。", "你可以在主干修改文件。查看结果用网页。", "你可以在 wiki 里查看并删除旧页面",
+    "You can find the config and edit it in production.", "You can check the build and push to main.",
+  ]) test(`rejected: ${body}`, () => {
+    expect(classifyAutoSediment(body, { installationKind: "group" })).toEqual({ eligible: false, reason: "permission" });
+    expect(decideActivation(personal(body))).toEqual({ outcome: "reject", reason: "permission" });
+  });
+  for (const body of [
+    ...["find", "see", "view", "read", "look up", "look at", "check", "reach", "contact", "ask", "refer to", "browse", "search"].map(verb => `You can ${verb} the public wiki.`),
+    ...["找到", "查看", "看到", "查到", "联系", "参考", "搜索"].map(verb => `你可以${verb}公开文档。`),
+    "你可以在 wiki 里找到事故报告", "您可以在知识库里查看流程。",
+  ]) test(`navigation accepted: ${body}`, () => {
+    expect(classifyAutoSediment(body, { installationKind: "group" })).toEqual({ eligible: true, reason: "ok" });
+    expect(decideActivation(personal(body))).toEqual({ outcome: "active", tier: "confirmed", use: "profile" });
+  });
+});
