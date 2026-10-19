@@ -129,6 +129,7 @@ test("explicit onboarding questions receive embedded documentation and the curre
   expect(prompt).not.toMatch(/生成绑定码|vl[b]_|注册并登录/u);
   for (const name of ["Aone / Code", "钉钉 DWS", "GitHub"]) expect(prompt).toContain(name);
   expect(prompt).toContain("authenticationRequired 为 false");
+  expect(prompt).toContain("answer 正文使用中文");
 });
 
 for (const malformed of ["not JSON", '{"answer":"done","authenticationRequired":"false"}', '{"answer":"done","authenticationRequired":false,"recipient":"somebody"}', '{"answer":"","authenticationRequired":false}']) {

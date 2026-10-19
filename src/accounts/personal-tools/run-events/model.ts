@@ -9,11 +9,12 @@ export const STATUS_TEXT: Record<StatusCode, string> = {
   waiting_approval: "等你确认",
   waiting_account: "等连接账号",
 };
+/** Short stage names for the console and protocol status. Stream cards do not use these as progress copy. */
 export const STAGE_TEXT: Record<StageCode, string> = {
-  run_started: "已开始梳理请求，正在确认处理范围与可用资料",
-  tool_batch: "正在获取和核对任务所需信息",
-  tool_batch_done: "当前步骤已返回，正在检查结果",
-  reply_started: "正在核对已获取的信息，准备下一步处理",
+  run_started: "已开始处理",
+  tool_batch: "正在执行步骤",
+  tool_batch_done: "步骤已返回",
+  reply_started: "正在生成回复",
 };
 export const TERMINAL_CODES = ["completed", "failed", "cancelled", "not_started", "stream_lost", "partial"] as const;
 export type TerminalCode = typeof TERMINAL_CODES[number];

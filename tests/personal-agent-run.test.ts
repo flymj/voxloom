@@ -99,6 +99,7 @@ test("builds a read-only, grant-free general run from the owner's pinned definit
   expect("knowledgeInstallationId" in input).toBe(false);
   expect(input.sessionScopeId).not.toMatch(/:foreground/);
   expect(PERSONAL_TASK_HOST_NOTE).not.toMatch(/ref|credential|digest|token/i);
+  expect(PERSONAL_TASK_HOST_NOTE).toContain("in Chinese");
   expect(statSync(input.workspaceRoot!).mode & 0o777).toBe(0o700);
   expect(input.workspaceRoot!.startsWith(f.paths.resourceWorkspacesDir)).toBe(true);
 });

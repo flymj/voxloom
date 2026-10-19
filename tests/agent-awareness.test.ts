@@ -9,7 +9,7 @@ const binding = (provider_id: string, operations: string[]): inProcess.HostCapab
 
 test("an unprivileged Agent knows builtin abilities and how to consult product docs without management grants", () => {
   const text = commonAgentAwareness({});
-  for (const concept of ["定时", "技能", "能力边界", "voxloom-product-guide", "voxloom-self-management", "skill.load", "当前运行", "后续", "回执"])
+  for (const concept of ["定时", "技能", "能力边界", "voxloom-product-guide", "voxloom-self-management", "skill.load", "当前运行", "后续", "回执", "使用中文"])
     expect(text).toContain(concept);
   expect(text).toContain("本轮管理工具入口：无");
   expect(text).not.toContain("private-agent-id");
