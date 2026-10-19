@@ -560,12 +560,18 @@ remain redacted. `personal_call_redacted` is not evidence of expired credentials
 
 ### One group card with a bounded progress window
 
-Shared-identity group sessions show settled public progress in the existing
-stream card: at most ten entries, each at most 120 characters. New entries
-replace the oldest visible entries; the durable Console event log retains the
-original text in full. Model reasoning and raw tool arguments are never used
-as progress text. Progress instructions ask for confirmed facts, the current
-step and remaining work, without generating an extra model summarization call.
+Shared-identity group sessions, and the initiator's direct card, show settled
+public progress in the existing stream card. The window holds at most ten
+lines, one trace per line, each at most 120 characters. A progress entry that
+contains newlines counts as one visible line per line. When more than ten
+lines are visible, the oldest lines scroll off and the newest stay. The
+durable Console event log retains the original text in full. Model reasoning
+and raw tool arguments are never used as progress text. Each line is a host
+trace of a confirmed fact — which step finished, and what it returned or how
+it failed — without an extra model summarization call and without a fixed
+「正在核对…」 sentence. The live card does not fall back to a canned stage
+line while the run is active. User-facing replies are instructed to be Chinese
+unless the host has set a reply language for that sender.
 
 The current answer replaces the progress window while streaming. On completion
 the card retains the final answer and a link to the complete Console history.

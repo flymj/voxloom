@@ -9,7 +9,7 @@ import type {
   StreamRecordView,
 } from "../accounts/personal-tools/channel-ledger.ts";
 import type { ReadPage } from "../accounts/personal-tools/run-events/log-store.ts";
-import { STAGE_TEXT, STATUS_TEXT, type StageCode, type StatusCode } from "../accounts/personal-tools/run-events/model.ts";
+import { STATUS_TEXT, type StatusCode } from "../accounts/personal-tools/run-events/model.ts";
 import {
   eventAudience,
   type VisibilityFacts,
@@ -33,6 +33,34 @@ const DEFAULT_THROTTLE_MS = 1000;
 const DEFAULT_UPDATE_TIMEOUT_MS = 5000;
 export const GROUP_PROGRESS_LIMIT = 10;
 export const GROUP_PROGRESS_ITEM_CHARS = 120;
+
+/** Split progress commits on newlines, keep the newest ten non-empty lines, and cap each line. */
+export function groupProgressLines(texts: readonly string[]): string[] {
+  const lines: string[] = [];
+  for (const text of texts) {
+    for (const raw of text.split(/\r?\n/u)) {
+      const line = raw.replace(/[^\S\n]+/gu, " ").trim();
+      if (line !== "") lines.push(line);
+    }
+  }
+  const kept: string[] = [];
+  const seen = new Set<string>();
+  for (let index = lines.length - 1; index >= 0 && kept.length < GROUP_PROGRESS_LIMIT; index -= 1) {
+    const line = lines[index]!;
+    if (seen.has(line)) continue;
+    seen.add(line);
+    const clipped = line.length > GROUP_PROGRESS_ITEM_CHARS ? `${line.slice(0, GROUP_PROGRESS_ITEM_CHARS - 1)}…` : line;
+    kept.push(clipped);
+  }
+  kept.reverse();
+  return kept;
+}
+
+export function formatGroupProgress(texts: readonly string[]): string {
+  const lines = groupProgressLines(texts);
+  if (lines.length === 0) return "";
+  return `执行进展（最近 ${lines.length} 条）\n${lines.map(line => `- ${line}`).join("\n")}`;
+}
 const PREVIEW_THROTTLE_MS = 250;
 const PREVIEW_TITLE = "任务回复";
 
@@ -598,13 +626,11 @@ export class StreamDeliveryPump {
     const committed: string[] = [];
     const progressById = new Map<string, string>();
     let candidate: string | null = null;
-    let stage: StageCode | null = null;
     let status: StatusCode | null = null;
     let question: string | null = null;
     for (const logged of page.events) {
       const event = logged.event;
-      if (event.kind === "stage") stage = event.code;
-      else if (event.kind === "status") { status = event.code; if (event.code === "running") question = null; }
+      if (event.kind === "status") { status = event.code; if (event.code === "running") question = null; }
       else if (event.kind === "question") { question = event.text; status = "waiting_input"; }
     }
     if (claim.terminal) {
@@ -615,10 +641,9 @@ export class StreamDeliveryPump {
       for (const logged of page.events) {
         const event = logged.event;
         if (event.kind === "body.commit") {
-          if (record.conversationKind === "group" && event.purpose === "progress") {
-            const text = event.text.replace(/\s+/gu, " ").trim();
-            if (text) { progressById.delete(event.outputId); progressById.set(event.outputId, text); }
-            committed.length = 0;
+          if (event.purpose === "progress") {
+            if (event.text.trim() !== "") { progressById.delete(event.outputId); progressById.set(event.outputId, event.text); }
+            if (record.conversationKind === "group") committed.length = 0;
           } else {
             if (record.conversationKind === "group") committed.length = 0;
             committed.push(event.text);
@@ -641,16 +666,15 @@ export class StreamDeliveryPump {
     const hasReply = claim.terminal || allowsQuestion || (!degraded && (
       (allowsCommitted && committed.some(text => text.trim() !== "")) || (allowsCandidate && candidate !== null && candidate.trim() !== "")
     ));
-    const progress = [...progressById.values()].filter((text,i,all)=>all.indexOf(text) === i);
-    const groupReply = record.conversationKind === "group" && ((allowsCommitted && committed.some(t=>t.trim())) || (allowsCandidate && candidate?.trim()));
-    const progressText = !claim.terminal && allowsCommitted && !groupReply && progress.length > 0
-      ? `执行进展（最近 ${Math.min(progress.length, GROUP_PROGRESS_LIMIT)} 条）\n${progress.slice(-GROUP_PROGRESS_LIMIT).map(t=>`- ${t.length > GROUP_PROGRESS_ITEM_CHARS ? t.slice(0,GROUP_PROGRESS_ITEM_CHARS-1)+"…" : t}`).join("\n")}` : "";
+    const answerVisible = (allowsCommitted && committed.some(text => text.trim() !== "")) || (allowsCandidate && candidate !== null && candidate.trim() !== "");
+    const groupReply = record.conversationKind === "group" && answerVisible;
+    const progressText = !claim.terminal && allowsCommitted && !answerVisible ? formatGroupProgress([...progressById.values()]) : "";
     const payload = buildCardPayload({
       separateParagraphs: record.conversationKind === "group",
       committed: allowsCommitted ? [...(progressText ? [progressText] : []), ...committed] : [],
       candidate: allowsCandidate ? candidate : null,
       degraded,
-      stageText: groupReply || progressText !== "" || claim.terminal || stage === null || (status !== null && status !== "running" && status !== "received") ? "" : STAGE_TEXT[stage],
+      stageText: "",
       statusText: groupReply && (!claim.terminal || page.events.some(e=>e.event.kind === "terminal" && e.event.code === "completed")) ? "" : claim.terminal ? `${this.#terminalText(record)}${record.conversationKind === "group" && !allowsCommitted && committed.length > 0 ? "\n结果仅向发起人提供，请查看私聊或控制台。" : ""}` : status === null ? "" : `${STATUS_TEXT[status]}${record.conversationKind === "group" && (status === "waiting_approval" || (status === "waiting_input" && !allowsQuestion)) ? "\n请发起人查看私聊或控制台处理。" : ""}`,
       question: allowsQuestion ? question : null,
     });

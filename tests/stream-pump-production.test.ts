@@ -7,7 +7,7 @@ import { randomUUID } from "node:crypto";
 import { CHANNEL_LEDGER_SCHEMA_VERSION, ChannelTaskLedger, PLATFORM_OWNER_ACCOUNT_ID } from "../src/accounts/personal-tools/channel-ledger.ts";
 import type { UserRunEvent } from "../src/accounts/personal-tools/run-events/model.ts";
 import { RunEventLog } from "../src/accounts/personal-tools/run-events/log-store.ts";
-import { StreamDeliveryPump, type StreamSendPort, type StreamTraceStep } from "../src/dispatch/stream-pump.ts";
+import { formatGroupProgress, groupProgressLines, StreamDeliveryPump, type StreamSendPort, type StreamTraceStep } from "../src/dispatch/stream-pump.ts";
 
 const cleanup: Array<() => void> = [];
 afterEach(() => { for (const fn of cleanup.splice(0).reverse()) fn(); });
@@ -276,8 +276,40 @@ test("real tool-only trace produces a multiline informative group card without m
  }
  f.ledger.publishStreamVersion(f.id,1,"tool-only");f.pump("group",true);await f.tick();
  const card=f.calls.at(-1)!.content;
- expect(card).toContain("仓库清单");expect(card).toContain("活跃问题");
+ expect(card).toContain("仓库清单查询已完成");expect(card).toContain("活跃问题检索已完成");
  expect(card).toContain("执行中\n\n执行进展");expect(card).not.toContain("PRIVATE RAW DATA");expect(card).not.toContain("正在处理下一步");
+ expect(card).not.toContain("正在核对");
+ const lines = card.split("\n").filter(line => line.startsWith("- "));
+ expect(lines.length).toBeGreaterThan(1);
+ expect(lines.length).toBeLessThanOrEqual(10);
+});
+
+test("progress window keeps one line per newline and drops the oldest past ten", () => {
+  const lines = Array.from({ length: 12 }, (_, index) => `第${index + 1}行：已完成该步骤。`);
+  expect(groupProgressLines([`${lines[0]}\n${lines[1]}`, lines.slice(2).join("\n")])).toEqual(lines.slice(2));
+  const text = formatGroupProgress([lines.join("\n")]);
+  expect(text.split("\n").slice(1)).toEqual(lines.slice(2).map(line => `- ${line}`));
+  expect(text).not.toContain("第1行");
+  expect(text).not.toContain("第2行");
+  expect(text).toContain("第12行");
+});
+
+test("a direct card shows host traces and does not fall back to the fixed stage line", async () => {
+  const { projectRunEnvelope } = await import("../src/accounts/personal-tools/run-events/projection.ts");
+  const f = fixture("direct");
+  let seq = 0;
+  const append = (event: UserRunEvent) => f.log.appendBatch(f.id, f.user, false, [{ source: { taskId: f.id, runRound: 1, sourceSeq: ++seq }, event }]);
+  append({ kind: "status", code: "running" });
+  append({ kind: "stage", code: "reply_started" });
+  for (const event of projectRunEnvelope({ type: "tool.completed", data: { tool_id: "run_command", request_id: "direct-1", output: { argv: ["gh", "api", "orgs/example/repos"], exit_code: 0, stdout: "PRIVATE RAW DATA" } } })) append(event);
+  f.ledger.publishStreamVersion(f.id, 1, "direct-progress");
+  f.pump("direct", true);
+  await f.tick();
+  const card = f.calls.at(-1)!.content;
+  expect(card).toContain("仓库清单查询已完成，返回 1 条结果。");
+  expect(card).not.toContain("正在核对已获取的信息，准备下一步处理");
+  expect(card).not.toContain("PRIVATE RAW DATA");
+  expect(card.split("\n").filter(line => line.startsWith("- "))).toEqual(["- 仓库清单查询已完成，返回 1 条结果。"]);
 });
 
 

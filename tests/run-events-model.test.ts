@@ -10,7 +10,10 @@ test("only deltas and stages merge", () => {
   expect(ev.map(isMergeable)).toEqual([true, true, false, false, false, false, false, false]);
 });
 test("every stage code has fixed copy", () => {
-  for (const c of STAGE_CODES) expect(STAGE_TEXT[c].length).toBeGreaterThan(0);
+  for (const c of STAGE_CODES) {
+    expect(STAGE_TEXT[c].length).toBeGreaterThan(0);
+    expect(STAGE_TEXT[c]).not.toContain("正在核对");
+  }
 });
 test("terminal codes include stream_lost and partial", () => {
   expect(TERMINAL_CODES).toContain("stream_lost");

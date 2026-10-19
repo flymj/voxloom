@@ -93,11 +93,17 @@ test("merging projected stages cannot mutate later envelope projections", async 
 });
 test("host facts produce informative progress even when the model emits no commentary",()=>{
  const projected=projectRunEnvelope({type:"tool.completed",data:{tool_id:"run_command",request_id:"call1",output:{argv:["/bin/zsh","-c","gh api orgs/t-head/repos --jq secret"],exit_code:0,stdout:"PRIVATE",stderr:"TOKEN"}}});
- expect(projected).toContainEqual(expect.objectContaining({kind:"body.commit",purpose:"progress",text:expect.stringContaining("仓库清单")}));
- expect(JSON.stringify(projected)).not.toMatch(/PRIVATE|TOKEN|t-head|--jq/);
+ expect(projected).toContainEqual(expect.objectContaining({kind:"body.commit",purpose:"progress",outputId:"host-progress:call1",text:"仓库清单查询已完成，返回 1 条结果。"}));
+ expect(JSON.stringify(projected)).not.toMatch(/PRIVATE|TOKEN|t-head|--jq|正在核对/);
  const failure=projectRunEnvelope({type:"tool.failed",data:{tool_id:"mcp.mcp.voxloom-web__web_fetch",error_code:"PRIVATE"}});
  const failureText=JSON.stringify(failure) ?? "";
- expect(failureText).toContain("尚未成功");expect(failureText).not.toContain("PRIVATE");
+ expect(failureText).toContain("资料检索尚未成功");expect(failureText).not.toContain("PRIVATE");expect(failureText).not.toContain("正在核对");
+ const timedOut=projectRunEnvelope({type:"tool.completed",data:{tool_id:"run_command",request_id:"call2",output:{argv:["gh","api","repos/org/repo/issues"],timed_out:true,stdout:"SECRET"}}});
+ expect(JSON.stringify(timedOut)).toContain("活跃问题检索超时，尚未成功");
+ expect(JSON.stringify(timedOut)).not.toContain("SECRET");
+ const exited=projectRunEnvelope({type:"tool.completed",data:{tool_id:"run_command",output:{argv:["gh","pr","list"],exit_code:2,stderr:"token"}}});
+ expect(JSON.stringify(exited)).toContain("PR 检索尚未成功（退出码 2）");
+ expect(JSON.stringify(exited)).not.toMatch(/token|正在核对/);
 });
 
 test("repository API issue and pull endpoints retain their own activity",()=>{

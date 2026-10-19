@@ -16,7 +16,7 @@ import { PersonalHttp, type PersonalRunEventsPort } from "../../src/accounts/per
 import type { PersonalHttpService, PersonalTaskView } from "../../src/accounts/personal-tools/http-contract.ts";
 import { RunEventLog, RunEventLogWriteError } from "../../src/accounts/personal-tools/run-events/log-store.ts";
 import { chooseDeliveryMode } from "../../src/accounts/personal-tools/run-events/mode.ts";
-import { STAGE_TEXT, type LoggedEvent, type UserRunEvent } from "../../src/accounts/personal-tools/run-events/model.ts";
+import type { LoggedEvent, UserRunEvent } from "../../src/accounts/personal-tools/run-events/model.ts";
 import { ParentEventSink } from "../../src/accounts/personal-tools/run-events/parent-sink.ts";
 import { RunEventProducer } from "../../src/accounts/personal-tools/run-events/producer.ts";
 import { projectOutputEvent, projectRunEnvelope } from "../../src/accounts/personal-tools/run-events/projection.ts";
@@ -814,10 +814,6 @@ export function createHarness(options: HarnessOptions = {}): AcceptanceHarness {
     const terminal = record !== null && record.terminalVersion !== null;
     const committed: string[] = [];
     let candidate: string | null = null;
-    let stageText = "";
-    for (const entry of events) {
-      if (entry.event.kind === "stage") stageText = STAGE_TEXT[entry.event.code];
-    }
     if (terminal) {
       const final = log.finalBody(st.taskId);
       if (final !== null && final.trim() !== "") committed.push(final);
@@ -844,7 +840,7 @@ export function createHarness(options: HarnessOptions = {}): AcceptanceHarness {
       committed,
       candidate,
       degraded: (record?.degraded ?? false) || (logMissing && !terminal),
-      stageText: terminal ? "" : stageText,
+      stageText: "",
       statusText: terminal ? terminalText : "",
     });
     const clean = DEFAULT_PUBLIC_PATH_POLICY.sanitize(payload);

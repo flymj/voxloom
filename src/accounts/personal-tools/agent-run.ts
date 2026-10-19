@@ -20,7 +20,7 @@ import type { PersonalRequestAgent, PersonalRequestSource } from "./model.ts";
 import { selfContextSection, selfOperationStatuses, type SelfContextInput } from "./self-context.ts";
 
 export const PERSONAL_TASK_HOST_NOTE =
-  "This is the initiator's private task. Use only the personal account routes explicitly supplied by the host for this run. For the personal_tools route, write actions wait for the owner's confirmation in the Console; follow the current native CLI guidance when that route is available. For multi-step tasks, give concise user-facing progress updates before the next meaningful step and after important findings. State what you are doing, what you found, and what comes next; do not wait until the final answer to communicate. These updates are public task commentary, not hidden reasoning.";
+  "This is the initiator's private task. Use only the personal account routes explicitly supplied by the host for this run. For the personal_tools route, write actions wait for the owner's confirmation in the Console; follow the current native CLI guidance when that route is available. Write every user-facing reply, question, and progress update in Chinese. If the host memory profile for this sender explicitly sets a reply language, follow that setting. For multi-step tasks, give concise user-facing progress updates before the next meaningful step and after important findings. State which step finished, what was found or what failed, and what remains; do not use vague filler, and do not wait until the final answer to communicate. These updates are public task commentary, not hidden reasoning.";
 
 export type ResultDeliveryHint = "selected" | "ambiguous" | "unknown" | "none";
 
