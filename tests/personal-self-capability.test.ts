@@ -73,6 +73,36 @@ test("schedule operations validate strict args and round-trip; identity keys are
   expect(calls).toHaveLength(1);
 });
 
+test("schedule schemas explain both destinations while keeping their stable enum", () => {
+  const provider = createSelfCapabilityProvider({ runForClientRequestId: () => run(), async invoke() { return {}; } });
+  for (const operation of ["schedule_create", "schedule_update"] as const) {
+    const definition = provider.operations[operation]!;
+    expect(definition.description).toContain("task_page: 结果只在 Console 任务页（任何来源可用）");
+    expect(definition.description).toContain("conversation: 每次结果以 AI 卡片发到创建它的钉钉会话");
+    expect(definition.description).toContain("self_destination_unsupported / self_schedule_forbidden");
+    expect(JSON.stringify(definition.parameters)).toContain('"enum":["task_page","conversation"]');
+    expect(definition.description).not.toContain("目前只支持 task_page");
+  }
+});
+
+test("schedule refusal messages retain only safe reason and supported destination details", async () => {
+  const record = run();
+  const invoke = (error: unknown) => createSelfCapabilityProvider({ runForClientRequestId: () => record, async invoke() { throw error; } })
+    .invoke(context(), "schedule_create", { message: "remind me", schedule: { kind: "daily", time: "09:00" }, destination: "conversation" });
+  await expect(invoke(new SelfExecutionError("self_destination_unsupported", { reason: "no_conversation_source", supported: ["task_page"] })))
+    .rejects.toMatchObject({ code: "self_destination_unsupported", message: expect.stringContaining('reason=no_conversation_source; supported=["task_page"]') });
+  await expect(invoke(new SelfExecutionError("self_schedule_forbidden", { reason: "not_shared_identity_owner" })))
+    .rejects.toMatchObject({ code: "self_schedule_forbidden", message: expect.stringContaining("reason=not_shared_identity_owner") });
+  try {
+    await invoke({ code: "self_destination_unsupported", details: { reason: "/private/secret", supported: ["task_page", "private-secret"], secret: "secret" } });
+    throw new Error("expected refusal");
+  } catch (error) {
+    expect(error).toBeInstanceOf(inProcess.HostCapabilityError);
+    expect(String(error)).not.toContain("secret");
+    expect(String(error)).not.toContain("/private");
+  }
+});
+
 test("unknown, forged, disabled, finished and conflicting identities are refused without calling the host", async () => {
   let calls = 0;
   const current = run(), other = run({ runRef: "another" });

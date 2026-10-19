@@ -20,6 +20,9 @@ const messages: Record<SelfErrorCode, string> = {
   self_stale_revision: "Agent 配置已被更新，请重新调用 agent_self.describe 后再试。",
   self_model_unavailable: "所选模型当前不可用。",
   self_unavailable: "自我管理在本次运行中不可用。",
+  self_destination_unsupported: "本次运行无法绑定钉钉会话；请查看 reason 和 supported，task_page 的结果只在 Console 任务页。",
+  self_schedule_forbidden: "只有本群当前共享身份的所有者才能创建、修改或恢复向本群投递的定时任务；暂停、删除或改回任务页始终可以。",
+  self_schedule_not_found: "未找到你的定时任务，可能已删除。",
   self_schedule_limit: "定时任务数量已达上限（20 个），请先删除不用的。",
   self_mcp_server_unknown: "该 MCP 服务不在所有者的范围内。",
   self_mcp_not_authenticated: "该 MCP 服务尚未配置凭据，请所有者先在 Console 中完成认证。",
@@ -29,9 +32,18 @@ const messages: Record<SelfErrorCode, string> = {
   self_failed: "自我管理操作失败。",
 };
 export function selfRefusalMessage(code: SelfErrorCode): string { return messages[code]; }
-function refusal(code: SelfErrorCode): inProcess.HostCapabilityError {
-  return new inProcess.HostCapabilityError(code, messages[code]);
+function refusal(code: SelfErrorCode, details?: unknown): inProcess.HostCapabilityError {
+  const safe: string[] = [];
+  if ((code === "self_destination_unsupported" || code === "self_schedule_forbidden") && typeof details === "object" && details !== null) {
+    if ("reason" in details && typeof details.reason === "string" && ["no_conversation_source", "scheduled_run", "legacy_source", "not_shared_identity_owner"].includes(details.reason)) safe.push(`reason=${details.reason}`);
+    if ("supported" in details && Array.isArray(details.supported)) {
+      const supported = [...new Set(details.supported.filter((destination): destination is "task_page" | "conversation" => destination === "task_page" || destination === "conversation"))];
+      if (supported.length > 0) safe.push(`supported=${JSON.stringify(supported)}`);
+    }
+  }
+  return new inProcess.HostCapabilityError(code, `${messages[code]}${safe.length === 0 ? "" : ` ${safe.join("; ")}`}`);
 }
+const SCHEDULE_DESTINATION_DESCRIPTION = "task_page: 结果只在 Console 任务页（任何来源可用）；conversation: 每次结果以 AI 卡片发到创建它的钉钉会话——仅在钉钉私聊中、或在群里且你是本群共享身份的成员时可用，其他来源会返回 self_destination_unsupported / self_schedule_forbidden。";
 
 export interface SelfCapabilityRun {
   runRef: string;
@@ -99,13 +111,13 @@ export function createSelfCapabilityProvider(options: SelfCapabilityOptions): in
         },
       },
       schedule_create: {
-        description: "为当前这个 Agent 创建一个定时任务：之后按计划自动以普通个人任务的方式运行 message（由系统按创建者当时有效的权限执行）。schedule 为 {kind:'once',at}、{kind:'interval',everySeconds(>=900),startAt?}、{kind:'daily',time:'HH:mm'} 或 {kind:'weekly',time:'HH:mm',daysOfWeek:[0-6]}，均可带 timezone（IANA，默认 Asia/Shanghai）；所有时间按该时区解释，用户给的时间有歧义时先问清时区。创建前先把计划摘要向用户确认。destination 目前只支持 task_page（结果出现在任务页）。返回 schedule_id、next_run_at、summary，原样转述给用户。每人最多 20 个。",
+        description: `为当前这个 Agent 创建一个定时任务：之后按计划自动以普通个人任务的方式运行 message（由系统按创建者当时有效的权限执行）。schedule 为 {kind:'once',at}、{kind:'interval',everySeconds(>=900),startAt?}、{kind:'daily',time:'HH:mm'} 或 {kind:'weekly',time:'HH:mm',daysOfWeek:[0-6]}，均可带 timezone（IANA，默认 Asia/Shanghai）；所有时间按该时区解释，用户给的时间有歧义时先问清时区。创建前先把计划摘要向用户确认。destination 的含义：${SCHEDULE_DESTINATION_DESCRIPTION}返回 schedule_id、next_run_at、summary，原样转述给用户。每人最多 20 个。`,
         parameters: { type: "object", additionalProperties: false, required: ["message", "schedule"], properties: {
           message: { type: "string", minLength: 1, maxLength: 8_192 }, schedule: { type: "object" }, destination: { enum: ["task_page", "conversation"] } } },
       },
       schedule_list: { description: "列出你的定时任务及其 revision、状态和下次运行时间（用于获取 expected_revision）。", parameters: { type: "object", properties: {}, additionalProperties: false } },
       schedule_update: {
-        description: "修改定时任务的 message、schedule 或 destination。expected_revision 来自 schedule_list；时间按 schedule 中的时区解释。返回新的 revision 与 next_run_at。",
+        description: `修改定时任务的 message、schedule 或 destination。expected_revision 来自 schedule_list；时间按 schedule 中的时区解释。destination 的含义：${SCHEDULE_DESTINATION_DESCRIPTION}返回新的 revision 与 next_run_at。`,
         parameters: { type: "object", additionalProperties: false, required: ["schedule_id", "expected_revision", "patch"], properties: {
           schedule_id: { type: "string" }, expected_revision: { type: "integer", minimum: 1 },
           patch: { type: "object", additionalProperties: false, minProperties: 1, properties: { message: { type: "string" }, schedule: { type: "object" }, destination: { enum: ["task_page", "conversation"] } } } } },
@@ -154,7 +166,10 @@ export function createSelfCapabilityProvider(options: SelfCapabilityOptions): in
         if (context.signal.aborted || record.cancelled) throw refusal("self_cancelled");
         if (error instanceof inProcess.HostCapabilityError) throw error;
         const code = typeof error === "object" && error !== null && "code" in error ? error.code : undefined;
-        if (typeof code === "string" && (SELF_ERROR_CODES as readonly string[]).includes(code)) throw refusal(code as SelfErrorCode);
+        if (typeof code === "string" && (SELF_ERROR_CODES as readonly string[]).includes(code)) {
+          const details = typeof error === "object" && error !== null && "details" in error ? error.details : undefined;
+          throw refusal(code as SelfErrorCode, details);
+        }
         if (code === "link_aborted") throw refusal("self_cancelled");
         if (code === "link_deadline_exceeded") throw refusal("self_timed_out");
         if (code === "link_closed" || code === "link_method_unknown" || code === "link_not_ready" || code === "link_heartbeat_lost") throw refusal("self_unavailable");

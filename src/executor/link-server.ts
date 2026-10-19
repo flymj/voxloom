@@ -48,7 +48,7 @@ import { mcpRunGrantSchema, type McpRunGrant } from "./mcp-mount.ts";
 import { STAGE_CODES, STATUS_CODES, TERMINAL_CODES } from "../accounts/personal-tools/run-events/model.ts";
 import { RUN_EVENT_BODY_MAX_CHARS } from "../admin/console/client/shared/run-event-body-bounds.ts";
 import { TRACE_LIMITS, traceWireStepSchema, type TraceWireStep } from "../trace/run-trace.ts";
-import { SELF_ERROR_CODES, SelfExecutionError, mcpToolsArgsSchema, selfDescribeArgsSchema, selfDescribeResultSchema, selfResultSchema, selfUpdateConfigArgsSchema, scheduleCreateArgsSchema, scheduleHistoryArgsSchema, scheduleRevisionArgsSchema, scheduleUpdateArgsSchema, skillsResultSchema, SKILLS_OPERATIONS, type SelfExecutionPort, type SkillsExecutionPort } from "../accounts/personal-tools/self-protocol.ts";
+import { SELF_ERROR_CODES, SELF_DESTINATION_LINK_CODES, SelfExecutionError, mcpToolsArgsSchema, selfDescribeArgsSchema, selfDescribeResultSchema, selfResultSchema, selfUpdateConfigArgsSchema, scheduleCreateArgsSchema, scheduleHistoryArgsSchema, scheduleRevisionArgsSchema, scheduleUpdateArgsSchema, skillsResultSchema, SKILLS_OPERATIONS, type SelfExecutionPort, type SkillsExecutionPort } from "../accounts/personal-tools/self-protocol.ts";
 import { dingTalkMessageArgsSchema, dingTalkMessageStatusArgsSchema } from '../accounts/personal-tools/dingtalk-message-protocol.ts';
 import { AGENT_CALL_ERROR_CODES, AgentCallError, AGENT_CALL_OPERATIONS, agentCallResultSchema, type AgentCallExecutionPort } from "../accounts/personal-tools/agent-call-protocol.ts";
 import { AGENT_ARTIFACT_ERROR_CODES, AGENT_ARTIFACT_OPERATIONS, AgentArtifactError, agentArtifactLinkPublishSchema, agentArtifactLinkReadResultSchema, agentArtifactHandoffResultSchema, agentArtifactListResultSchema, agentArtifactPublishResultSchema, type AgentArtifactExecutionPort } from "../accounts/personal-tools/agent-artifact-protocol.ts";
@@ -655,12 +655,16 @@ export async function startExecutorLinkServer(options: ExecutorLinkServerOptions
         }
         return linkSchemas.selfResult.parse(result);
       } catch (error) {
-        if (error instanceof SelfExecutionError) throw new SelfExecutionError(error.code);
+        if (error instanceof SelfExecutionError) {
+          const code = `self_destination_unsupported_${error.details?.reason}`;
+          if (error.code === "self_destination_unsupported" && (SELF_DESTINATION_LINK_CODES as readonly string[]).includes(code)) throw new Error(code);
+          throw new SelfExecutionError(error.code);
+        }
         throw new SelfExecutionError("self_failed");
       } finally { if (timer !== null) clearTimeout(timer); }
     };
     channel.register(PARENT_METHODS.selfInvoke, {
-      params: linkSchemas.selfParams, result: linkSchemas.selfResult, codes: [...SELF_ERROR_CODES],
+      params: linkSchemas.selfParams, result: linkSchemas.selfResult, codes: [...SELF_ERROR_CODES, ...SELF_DESTINATION_LINK_CODES],
       handler: (p, ctx) => invokeSelf(p, ctx, false),
     });
     channel.register(PARENT_METHODS.selfDescribeContext, {

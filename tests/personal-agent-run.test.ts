@@ -40,6 +40,35 @@ test("a parent provider bundle never claims that a separate executor has the sam
   expect(external.input.instructions.join("\n")).not.toContain("默认提供：DWS/a1");
 });
 
+test("Workbench run instructions limit scheduled delivery to the task page and explain the source", () => {
+  const f = fixture();
+  const built = buildPersonalAgentRun({ paths: f.paths, requestId: "schedule-workbench", correlationId: "c",
+    agent: { ownerAccountId: OWNER, agentId: f.agent.agentId, revision: f.agent.revision }, message: "remind me",
+    source: { provider: "workbench", connectionScope: "private-scope", conversationId: "private-thread", messageId: "m" },
+    self: { userId: OWNER, machinesAvailable: false } });
+  const line = built.input.instructions.join("\n").split("\n").find(line => line.includes("本次可用的定时任务投递位置"));
+  expect(line).toContain("task_page");
+  expect(line).toContain("工作台会话");
+  expect(line).not.toContain("conversation");
+  expect(line).not.toContain("private-");
+});
+
+test("DingTalk direct run instructions advertise conversation delivery only with admitted host facts", () => {
+  const f = fixture();
+  const base = { paths: f.paths, requestId: "schedule-direct", correlationId: "c",
+    agent: { ownerAccountId: OWNER, agentId: f.agent.agentId, revision: f.agent.revision }, message: "remind me",
+    source: { provider: "dingtalk" as const, connectionScope: "private-scope", conversationId: "private-chat", messageId: "m" } };
+  const unavailable = buildPersonalAgentRun({ ...base, self: { userId: OWNER, machinesAvailable: false } });
+  const line = (built: ReturnType<typeof buildPersonalAgentRun>) => built.input.instructions.join("\n").split("\n").find(line => line.includes("本次可用的定时任务投递位置"));
+  expect(line(unavailable)).toContain("task_page");
+  expect(line(unavailable)).not.toContain("conversation");
+  const admitted = buildPersonalAgentRun({ ...base, self: { userId: OWNER, machinesAvailable: false, scheduleConversationKind: "direct" } });
+  expect(line(admitted)).toContain("task_page");
+  expect(line(admitted)).toContain("conversation");
+  expect(line(admitted)).toContain("当前钉钉私聊");
+  expect(admitted.self?.scheduleConversationKind).toBe("direct");
+});
+
 test("executor dispatch translates the owner's shared model alias and refuses a revoked model", () => {
   const f = fixture(), tenant = join(f.root, "users", OWNER), alias = "voxloom-shared-tenant", modelId = `${alias}.model`;
   const provider = { providerId: "genius", label: "Genius", apiFormat: "openai" as const, models: ["model"] };
@@ -188,4 +217,18 @@ test("personal web tools are basic capabilities even when legacy account setting
   const f = fixture();
   writeFileSync(join(f.root, "settings.json"), JSON.stringify({ schemaVersion: 1, webAccessEnabled: false }));
   expect(f.build().input.webAccessEnabled).toBe(true);
+});
+
+test.each([true, false])('group run instructions reflect the actual shared-identity owner eligibility (%s)', owner => {
+  const f = fixture();
+  const built = buildPersonalAgentRun({ paths: f.paths, requestId: `group-schedule-${owner}`, correlationId: 'c',
+    agent: { ownerAccountId: OWNER, agentId: f.agent.agentId, revision: f.agent.revision }, message: 'remind us',
+    source: { provider: 'dingtalk', connectionScope: 'private-scope', conversationId: 'private-group', messageId: 'm' },
+    self: { userId: OWNER, machinesAvailable: false, scheduleConversationKind: owner ? 'group' : null,
+      ...(owner ? {} : { scheduleConversationReason: 'not_shared_identity_owner' }) } });
+  const line = built.input.instructions.join('\n').split('\n').find(line => line.includes('本次可用的定时任务投递位置'))!;
+  expect(line).toContain('task_page');
+  if (owner) { expect(line).toContain('conversation'); expect(line).toContain('本群共享身份所有者'); }
+  else { expect(line).not.toContain('conversation'); expect(line).toContain('你不是本群当前共享身份的所有者'); }
+  expect(line).not.toContain('private-');
 });

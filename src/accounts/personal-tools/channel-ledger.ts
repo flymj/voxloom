@@ -1,3 +1,4 @@
+import type { ScheduleOrigin } from "./schedule-conversation.ts";
 import { taskImages } from "./task-images.ts";
 import type { RuntimeImageAttachment } from "../../intake/intake-model.ts";
 /**
@@ -28,7 +29,7 @@ export class ChannelLedgerError extends Error {
 function fail(code: ChannelLedgerErrorCode): never { throw new ChannelLedgerError(code); }
 
 export const PLATFORM_OWNER_ACCOUNT_ID = "00000000-0000-4000-8000-000000000000";
-export const CHANNEL_LEDGER_SCHEMA_VERSION = 15;
+export const CHANNEL_LEDGER_SCHEMA_VERSION = 16;
 /** Largest card a delivery may carry (host-rendered approval items); the text body has its own bound. */
 export const CHANNEL_CARD_MAX_BYTES = 64 * 1024;
 /** Parked (unbound-sender) intake rows kept per exact identity; older ones expire at once. */
@@ -48,6 +49,7 @@ export type DeliveryState = "queued" | "sending" | "sent" | "failed";
 
 export interface ChannelSender { clientId: string; corpId: string; subjectKind: SubjectKind; subjectId: string; displayName: string }
 export interface SubmitIntakeInput {
+  scheduleOrigin?: ScheduleOrigin;
   provider: ChannelProvider;
   hostAccountId: string;
   connectionId: string;
@@ -80,6 +82,7 @@ export const RESULT_ROBOT_NOTES = ["robot_ambiguous", "robot_unknown"] as const;
 export type ResultRobotNote = typeof RESULT_ROBOT_NOTES[number];
 /** Everything except the message text. */
 export interface IntakeView {
+  scheduleOrigin?: ScheduleOrigin;
   intakeId: string;
   sourceKey: string;
   provider: ChannelProvider;
@@ -324,6 +327,7 @@ CREATE TABLE intake (
   scope_key TEXT,
   parked_at INTEGER,
   park_reason TEXT,
+  schedule_origin_json TEXT,
   resume_count INTEGER NOT NULL DEFAULT 0
 ) STRICT;
 CREATE INDEX intake_state_received ON intake(state, received_at);
@@ -499,6 +503,7 @@ function migrateLegacySchema(db: Database): void {
   }
   // Deliveries that settled before v14 are history (this runs only when migrating); they are not replayed into traces.
   db.exec("UPDATE outbox SET traced_at=COALESCE(sent_at,created_at) WHERE traced_at IS NULL AND state IN ('sent','failed');");
+  if (!db.query<{ name: string }, []>("PRAGMA table_info(intake)").all().some(column => column.name === "schedule_origin_json")) db.exec("ALTER TABLE intake ADD COLUMN schedule_origin_json TEXT;");
   // v15: generic park. A row parked before v15 was always an unregistered sender; its first park time is the best evidence we have.
   const parkedColumns = new Set(db.query<{ name: string }, []>("PRAGMA table_info(intake)").all().map(row => row.name));
   if (!parkedColumns.has("parked_at")) {
@@ -543,6 +548,7 @@ function parkReason(value: unknown): ParkReason { if (typeof value !== "string" 
 function scopeKeyOf(value: unknown): string { if (typeof value !== "string" || !SCOPE_KEY.test(value)) fail("INVALID_INPUT"); return value; }
 
 interface IntakeRow {
+  schedule_origin_json: string | null;
   intake_id: string; source_key: string; provider: ChannelProvider; connection_scope: string; host_account_id: string;
   connection_id: string; installation_id: string; conversation_id: string; conversation_kind: ConversationKind; message_id: string;
   client_id: string; corp_id: string; subject_kind: SubjectKind; subject_id: string; display_name: string;
@@ -594,6 +600,7 @@ function intakeView(r: IntakeRow): IntakeView {
     ingressIsolated: r.ingress_isolated === 1,
     ingressRobotCode: r.ingress_robot_code,
     inboxId: r.inbox_id, correlationId: r.correlation_id ?? r.intake_id, scopeKey: r.scope_key,
+    ...(r.schedule_origin_json ? { scheduleOrigin: JSON.parse(r.schedule_origin_json) as ScheduleOrigin } : {}),
     parkedAt: r.parked_at ?? null, parkReason: r.park_reason ?? null, resumeCount: r.resume_count ?? 0,
   };
 }
@@ -621,7 +628,7 @@ function streamRecordView(r: StreamRecordRow): StreamRecordView {
   };
 }
 // Column lists without `body`, so a view can never leak it.
-const INTAKE_COLS = "intake_id,source_key,provider,connection_scope,host_account_id,connection_id,installation_id,conversation_id,conversation_kind,message_id,client_id,corp_id,subject_kind,subject_id,display_name,agent_owner_id,agent_id,agent_revision,body_digest,state,claim_owner,claimed_at,outcome,reason,user_id,request_id,received_at,updated_at,expires_at,result_robot_id,result_robot_binding_id,result_robot_note,ingress_isolated,ingress_robot_code,inbox_id,correlation_id,scope_key,parked_at,park_reason,resume_count";
+const INTAKE_COLS = "intake_id,source_key,provider,connection_scope,host_account_id,connection_id,installation_id,conversation_id,conversation_kind,message_id,client_id,corp_id,subject_kind,subject_id,display_name,agent_owner_id,agent_id,agent_revision,body_digest,state,claim_owner,claimed_at,outcome,reason,user_id,request_id,received_at,updated_at,expires_at,result_robot_id,result_robot_binding_id,result_robot_note,ingress_isolated,ingress_robot_code,inbox_id,correlation_id,scope_key,parked_at,park_reason,resume_count,schedule_origin_json";
 const OUTBOX_COLS = "delivery_id,intake_id,request_id,seq,dedupe_key,kind,target_kind,host_account_id,connection_id,conversation_id,conversation_kind,recipient_subject_kind,recipient_subject_id,robot_id,audience,body_digest,state,claim_owner,claimed_at,attempts,next_attempt_at,error_code,created_at,sent_at,correlation_id";
 
 function guarded<T>(fn: () => T): T {
@@ -737,7 +744,9 @@ export class ChannelTaskLedger {
   // ---- intake ----
   submitIntake(input: SubmitIntakeInput): { intakeId: string; created: boolean } {
     const i = obj(input, ["provider", "hostAccountId", "connectionId", "installationId", "conversationId", "conversationKind",
-      "messageId", "sender", "agentOwnerId", "agentId", "agentRevision", "text", "images", "resultRobot", "resultRobotNote", "ingressIsolated", "ingressRobotCode", "inboxId", "correlationId"]);
+      "scheduleOrigin", "messageId", "sender", "agentOwnerId", "agentId", "agentRevision", "text", "images", "resultRobot", "resultRobotNote", "ingressIsolated", "ingressRobotCode", "inboxId", "correlationId"]);
+    const origin = i.scheduleOrigin === undefined ? null : obj(i.scheduleOrigin, ["scheduleId", "scheduledFor", "userId"]);
+    const scheduleOrigin = origin === null ? null : { scheduleId: uuid(origin.scheduleId), scheduledFor: int(origin.scheduledFor), userId: uuid(origin.userId) };
     const provider = oneOf(i.provider, PROVIDERS);
     const who = sender(i.sender);
     const row = {
@@ -770,18 +779,28 @@ export class ChannelTaskLedger {
           && existing.subject_id === who.subjectId && existing.agent_revision === row.revision;
         // The result-robot fields are deliberately NOT part of the identity: bindings may change between redeliveries, so
         // the first write wins and a differing redelivered value is ignored (the stored row is the original decision).
-        if (!same) fail("CONFLICT");
+        if (!same || (existing.schedule_origin_json ?? null) !== (scheduleOrigin === null ? null : JSON.stringify(scheduleOrigin))) fail("CONFLICT");
         return { intakeId: existing.intake_id, created: false };
       }
       const intakeId = randomUUID();
       this.#db.query(`INSERT INTO intake (intake_id,source_key,provider,connection_scope,host_account_id,connection_id,installation_id,
         conversation_id,conversation_kind,message_id,client_id,corp_id,subject_kind,subject_id,display_name,agent_owner_id,agent_id,
-        agent_revision,body,body_digest,images_json,state,received_at,updated_at,result_robot_id,result_robot_binding_id,result_robot_note,ingress_isolated,ingress_robot_code,inbox_id,correlation_id)
-        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'queued',?,?,?,?,?,?,?,?,?)`).run(
+        agent_revision,body,body_digest,images_json,state,received_at,updated_at,result_robot_id,result_robot_binding_id,result_robot_note,ingress_isolated,ingress_robot_code,inbox_id,correlation_id,schedule_origin_json)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'queued',?,?,?,?,?,?,?,?,?,?)`).run(
         intakeId, sourceKey, provider, scope, row.host, row.connection, row.installation, row.conversation, row.kind, row.message,
         who.clientId, who.corpId, who.subjectKind, who.subjectId, who.displayName, row.owner, row.agent, row.revision,
-        body, bodyDigest, imagesJson, now, now, resultRobot?.robotId ?? null, resultRobot?.bindingId ?? null, robotNote, ingressIsolated, ingressRobotCode, inboxId, correlationId);
+        body, bodyDigest, imagesJson, now, now, resultRobot?.robotId ?? null, resultRobot?.bindingId ?? null, robotNote, ingressIsolated, ingressRobotCode, inboxId, correlationId, scheduleOrigin === null ? null : JSON.stringify(scheduleOrigin));
       return { intakeId, created: true };
+    });
+  }
+
+  claimIntakeById(owner: string, intakeId: string): ClaimedIntake | null {
+    const who = ident(owner), id = uuid(intakeId);
+    return this.#tx(now => {
+      const row = this.#db.query<IntakeRow, [string]>("SELECT * FROM intake WHERE intake_id=? AND state='queued'").get(id);
+      if (!row) return null;
+      this.#db.query("UPDATE intake SET state='claimed',claim_owner=?,claimed_at=?,updated_at=? WHERE intake_id=?").run(who, now, now, id);
+      return { ...intakeView({ ...row, state: "claimed", claim_owner: who, claimed_at: now, updated_at: now }), text: row.body ?? "" };
     });
   }
 
@@ -1373,6 +1392,10 @@ export class ChannelTaskLedger {
     });
   }
   /** Host-only lookup also covers preparation before the coordinator settles admission. */
+  findScheduleIntake(scheduleId: string, scheduledFor: number): IntakeView | null {
+    const row = this.#db.query<IntakeRow, [string, number]>(`SELECT ${INTAKE_COLS} FROM intake WHERE json_extract(schedule_origin_json,'$.scheduleId')=? AND json_extract(schedule_origin_json,'$.scheduledFor')=? LIMIT 1`).get(scheduleId, scheduledFor);
+    return row === null ? null : intakeView(row);
+  }
   findKnowledgeIntake(source: { connectionScope: string; conversationId: string; messageId: string }, agent: { ownerAccountId: string; agentId: string; revision: number }): IntakeView | null {
     return this.#read(() => {
       const rows = this.#db.query<IntakeRow, [string, string, string, string, string, number]>(

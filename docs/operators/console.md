@@ -197,6 +197,19 @@ targeted retry action. A successful announcement is retained once in that
 installation's Agent conversation memory, allowing later messages in the same
 conversation to refer to it without exposing it to other installations.
 
+## Personal schedules
+
+Under **我的任务 → 定时任务**, each plan shows its result destination and latest
+delivery outcome. Open a plan for the consent time and recent runs. Destinations
+are **任务页**, **钉钉私聊** or **钉钉群**, with only the last four conversation ID
+characters visible. Binding failures, rejected sends and protected private group
+results fall back to the task page without retry. Pause and delete fence queued
+and in-flight sends before further channel delivery. Only the current group
+shared identity owner can create or manage group delivery; the schedule initiator
+can still pause a plan after ownership changes. See
+[个人定时任务与钉钉会话投递](personal-schedules.md) for self-tool arguments,
+consent, receipts and operating limits.
+
 ## Agent capabilities and limits
 
 ### Send a direct message as the DingTalk channel robot

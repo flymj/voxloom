@@ -119,6 +119,8 @@ interface HealthSink {
 }
 
 export interface DingTalkAdapterOptions {
+  /** Recheck host-owned recurring delivery consent immediately before each card network operation. */
+  streamDeliveryAllowed?: (streamId: string) => boolean;
   credentials: Pick<CredentialStore, "getDingTalkSecret">;
   acceptInbound: AcceptInbound;
   acceptFeedback?: AcceptFeedback;
@@ -494,6 +496,7 @@ function mergeTaskContent(previous: string | null, input: StreamUpdate, maxChars
 }
 
 export class DingTalkAdapter implements ChannelAdapter {
+  readonly #streamDeliveryAllowed: DingTalkAdapterOptions["streamDeliveryAllowed"];
   readonly #credentials: Pick<CredentialStore, "getDingTalkSecret">;
   readonly #acceptInbound: AcceptInbound;
   readonly #acceptFeedback: AcceptFeedback;
@@ -521,6 +524,7 @@ export class DingTalkAdapter implements ChannelAdapter {
   readonly #streams: TaskStreamReceiptStore | null;
 
   constructor(options: DingTalkAdapterOptions) {
+    this.#streamDeliveryAllowed = options.streamDeliveryAllowed;
     this.#credentials = options.credentials;
     this.#acceptInbound = options.acceptInbound;
     this.#acceptFeedback = options.acceptFeedback ?? (async () => ({
@@ -859,6 +863,7 @@ export class DingTalkAdapter implements ChannelAdapter {
         ...prepared.mediaIds,
       ]));
       try {
+        this.#assertStreamDelivery(input.streamId);
         await this.#openApi.createStream({
           accessToken,
           robotCode: state.connection.robotCode,
@@ -921,6 +926,7 @@ export class DingTalkAdapter implements ChannelAdapter {
         ...prepared.mediaIds,
       ]));
       try {
+        this.#assertStreamDelivery(input.streamId);
         await this.#openApi.updateStream({
           accessToken,
           ...input,
@@ -984,6 +990,7 @@ export class DingTalkAdapter implements ChannelAdapter {
     }
     const accessToken = await this.#accessToken(input.target.connectionId, state);
     try {
+      this.#assertStreamDelivery(input.streamId);
       await createTaskCard.call(this.#openApi, {
         accessToken,
         streamId: input.streamId,
@@ -994,6 +1001,7 @@ export class DingTalkAdapter implements ChannelAdapter {
         feedbackEnabled: input.feedbackEnabled,
       });
       this.#assertSameConnection(input.target.connectionId, state);
+      this.#assertStreamDelivery(input.streamId);
       await deliverTaskCard.call(this.#openApi, {
         accessToken,
         streamId: input.streamId,
@@ -1044,6 +1052,7 @@ export class DingTalkAdapter implements ChannelAdapter {
     await this.#withStreamLock(streamKey, async () => {
       this.#assertSameConnection(input.connectionId, state);
       try {
+        this.#assertStreamDelivery(input.streamId);
         await this.#openApi.updateStream({
           accessToken,
           ...input,
@@ -1191,6 +1200,10 @@ export class DingTalkAdapter implements ChannelAdapter {
         providerInfo(error),
       );
     }
+  }
+
+  #assertStreamDelivery(streamId: string): void {
+    if (this.#streamDeliveryAllowed?.(streamId) === false) throw new ChannelSendError("permanent", "Scheduled card delivery stopped");
   }
 
   #activeState(connectionId: string): ConnectionState {

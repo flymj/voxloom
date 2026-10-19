@@ -1,7 +1,8 @@
 /**
- * Durable personal schedules (control-store schema v9). Every read and write is scoped by user id; a schedule of
+ * Durable personal schedules (control-store schema v25). Every read and write is scoped by user id; a schedule of
  * another user is indistinguishable from a missing one. Schedule math is the routines' own (src/automation/schedule.ts).
  */
+import { z } from "zod";
 import type { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
 import { nextRoutineOccurrence, normalizeRoutineSchedule, summarizeRoutineSchedule, type RoutineSchedule } from "../../automation/schedule.ts";
@@ -12,7 +13,26 @@ export const SCHEDULE_MESSAGE_MAX = 8_192;
 export const SCHEDULE_MIN_INTERVAL_SECONDS = 900;
 const MISSED_SCAN_LIMIT = 1_000;
 
-export type ScheduleDestination = { kind: "task_page" };
+const bindingText = z.string().min(1).max(512);
+export const scheduleDestinationSchema = z.discriminatedUnion("kind", [
+  z.object({ kind: z.literal("task_page") }).strict(),
+  z.object({ kind: z.literal("conversation"), provider: z.literal("dingtalk"), installationId: bindingText, connectionId: bindingText,
+    connectionScope: bindingText, hostAccountId: bindingText, conversationId: bindingText, conversationKind: z.enum(["direct", "group"]),
+    recipient: z.object({ clientId: bindingText, corpId: bindingText, subjectKind: z.enum(["staff", "open"]), subjectId: bindingText, displayName: z.string().max(256) }).strict(),
+    agentId: bindingText, ownerAccountId: bindingText, consent: z.object({ at: z.number().int().nonnegative(), requestId: bindingText }).strict(),
+  }).strict(),
+]);
+export type ScheduleDestination = z.infer<typeof scheduleDestinationSchema>;
+export type ConversationDestination = Extract<ScheduleDestination, { kind: "conversation" }>;
+export type ScheduleDeliveryOutcome = "pending" | "delivered" | `fallback:${string}`;
+/** Public projections disclose only the conversation kind and last four characters, never addressing identities. */
+export const scheduleDestinationViewSchema = z.discriminatedUnion("kind", [z.object({ kind: z.literal("task_page") }).strict(),
+  z.object({ kind: z.literal("conversation"), provider: z.literal("dingtalk"), conversationKind: z.enum(["direct", "group"]), conversationId: z.string().regex(/^…[\s\S]{1,8}$/u).max(9), consentAt: z.number().int().nonnegative() }).strict()]);
+export type ScheduleDestinationView = z.infer<typeof scheduleDestinationViewSchema>;
+export function scheduleDestinationView(destination: ScheduleDestination): ScheduleDestinationView {
+  return destination.kind === "task_page" ? destination : { kind: "conversation", provider: "dingtalk", conversationKind: destination.conversationKind,
+    conversationId: `…${Array.from(destination.conversationId).slice(-4).join("")}`, consentAt: destination.consent.at };
+}
 export interface ScheduleRecord {
   scheduleId: string; userId: string; ownerAccountId: string; agentId: string; message: string;
   schedule: RoutineSchedule; timezone: string; destination: ScheduleDestination;
@@ -20,7 +40,7 @@ export interface ScheduleRecord {
   createdFromRequestId: string; createdAt: number; updatedAt: number;
 }
 export type ScheduleRunOutcome = "pending" | "created" | "skipped";
-export interface ScheduleRun { scheduledFor: number; outcome: ScheduleRunOutcome; reason: string | null; requestId: string | null; createdAt: number }
+export interface ScheduleRun { scheduledFor: number; outcome: ScheduleRunOutcome; reason: string | null; requestId: string | null; createdAt: number; deliveryOutcome?: ScheduleDeliveryOutcome }
 export interface DueOccurrence { schedule: ScheduleRecord; scheduledFor: number; missed: number }
 /** An occurrence made durable but not yet acted on. `schedule` is null once the schedule was deleted. */
 export interface PendingRun { scheduleId: string; scheduledFor: number; schedule: ScheduleRecord | null }
@@ -56,8 +76,9 @@ function checkedSchedule(input: unknown, now: number): RoutineSchedule {
   return schedule;
 }
 function checkedDestination(input: unknown): ScheduleDestination {
-  if (typeof input !== "object" || input === null || (input as { kind?: unknown }).kind !== "task_page" || Object.keys(input).length !== 1) return fail("invalid_input");
-  return { kind: "task_page" };
+  const parsed = scheduleDestinationSchema.safeParse(input);
+  if (!parsed.success) return fail("invalid_input");
+  return parsed.data;
 }
 const text = (value: unknown, max = 256): string => {
   if (typeof value !== "string" || value === "" || value.length > max || !value.isWellFormed()) return fail("invalid_input");
@@ -96,6 +117,7 @@ export class PersonalScheduleStore {
     const message = checkedMessage(input.message);
     const schedule = checkedSchedule(input.schedule, input.now);
     const destination = checkedDestination(input.destination);
+    if (destination.kind === "conversation" && (destination.agentId !== input.agentId || destination.ownerAccountId !== input.userId)) return fail("invalid_input");
     const userId = text(input.userId), owner = text(input.ownerAccountId), agentId = text(input.agentId), requestId = text(input.createdFromRequestId);
     return this.#db.transaction(() => {
       const live = this.#db.query<{ n: number }, [string]>("SELECT COUNT(*) AS n FROM personal_schedules WHERE user_id=? AND deleted_at IS NULL").get(userId)!.n;
@@ -121,6 +143,7 @@ export class PersonalScheduleStore {
       const message = patch.message === undefined ? row.message : checkedMessage(patch.message);
       const schedule = patch.schedule === undefined ? (JSON.parse(row.schedule_json) as RoutineSchedule) : checkedSchedule(patch.schedule, now);
       const destination = patch.destination === undefined ? (JSON.parse(row.destination_json) as ScheduleDestination) : checkedDestination(patch.destination);
+      if (patch.destination !== undefined) this.#cancelDeliveries(scheduleId);
       const next = row.enabled === 1 ? nextRoutineOccurrence(schedule, now) : null;
       this.#db.query("UPDATE personal_schedules SET message=?,schedule_json=?,timezone=?,destination_json=?,next_run_at=?,revision=revision+1,updated_at=? WHERE schedule_id=?")
         .run(message, JSON.stringify(schedule), schedule.timezone, JSON.stringify(destination), next, now, scheduleId);
@@ -130,6 +153,7 @@ export class PersonalScheduleStore {
   setEnabled(userId: string, scheduleId: string, expectedRevision: number, enabled: boolean, now: number): ScheduleRecord {
     return this.#db.transaction(() => {
       const row = this.#cas(userId, scheduleId, expectedRevision);
+      if (!enabled) this.#cancelDeliveries(scheduleId);
       let next: number | null = null;
       if (enabled) {
         next = nextRoutineOccurrence(JSON.parse(row.schedule_json) as RoutineSchedule, now);
@@ -142,12 +166,14 @@ export class PersonalScheduleStore {
   remove(userId: string, scheduleId: string, expectedRevision: number, now: number): ScheduleRecord {
     return this.#db.transaction(() => {
       const row = this.#cas(userId, scheduleId, expectedRevision);
+      this.#cancelDeliveries(scheduleId);
       this.#db.query("UPDATE personal_schedules SET enabled=0,next_run_at=NULL,revision=revision+1,updated_at=?,deleted_at=? WHERE schedule_id=?").run(now, now, scheduleId);
       return record({ ...row, enabled: 0, next_run_at: null, revision: row.revision + 1, updated_at: now });
     }).immediate();
   }
   /** A disabled user pauses every live schedule they own. */
   pauseUser(userId: string, now: number): number {
+    for (const row of this.list(userId)) this.#cancelDeliveries(row.scheduleId);
     return this.#db.query("UPDATE personal_schedules SET enabled=0,next_run_at=NULL,revision=revision+1,updated_at=? WHERE user_id=? AND enabled=1 AND deleted_at IS NULL").run(now, userId).changes;
   }
 
@@ -173,6 +199,7 @@ export class PersonalScheduleStore {
         for (const missed of occurrences.slice(0, -1)) this.#insertRun(row.schedule_id, missed, "skipped", { reason: "missed_while_down" }, now);
         // Durable before it is acted on: a crash after this commit leaves a pending row the next tick picks up.
         this.#insertRun(row.schedule_id, latest, "pending", {}, now);
+        this.#db.query("UPDATE personal_schedule_runs SET destination_json=? WHERE schedule_id=? AND scheduled_for=? AND destination_json IS NULL").run(row.destination_json, row.schedule_id, latest);
         due.push({ schedule: record({ ...row, next_run_at: next, last_fired_at: latest }), scheduledFor: latest, missed: occurrences.length - 1 });
       }
       return due;
@@ -192,15 +219,39 @@ export class PersonalScheduleStore {
   }
   /** Resolves a pending occurrence once. False when it was not pending (already resolved or unknown): a no-op. */
   resolveRun(scheduleId: string, scheduledFor: number, outcome: "created" | "skipped", detail: { requestId?: string; reason?: string }, _now: number): boolean {
-    return this.#db.query("UPDATE personal_schedule_runs SET outcome=?,request_id=?,reason=? WHERE schedule_id=? AND scheduled_for=? AND outcome='pending'")
+    return this.#db.query("UPDATE personal_schedule_runs SET outcome=?,request_id=?,reason=COALESCE(?,reason) WHERE schedule_id=? AND scheduled_for=? AND outcome='pending'")
       .run(outcome, detail.requestId ?? null, detail.reason ?? null, scheduleId, scheduledFor).changes === 1;
+  }
+  #cancelDeliveries(scheduleId: string): void {
+    this.#db.query("UPDATE personal_schedule_runs SET delivery_outcome='fallback:binding_invalid:schedule_changed',reason='binding_invalid:schedule_changed' WHERE schedule_id=? AND delivery_outcome='pending'").run(scheduleId);
+  }
+  occurrence(scheduleId: string, scheduledFor: number): { schedule: ScheduleRecord | null; destination: ScheduleDestination; deliveryOutcome: ScheduleDeliveryOutcome; sendKey: string | null } | null {
+    const row = this.#db.query<{ user_id: string; destination_json: string | null; delivery_outcome: ScheduleDeliveryOutcome; send_key: string | null }, [string, number]>(
+      "SELECT s.user_id,r.destination_json,r.delivery_outcome,r.send_key FROM personal_schedule_runs r JOIN personal_schedules s USING(schedule_id) WHERE schedule_id=? AND scheduled_for=?").get(scheduleId, scheduledFor);
+    return row === null ? null : { schedule: this.get(row.user_id, scheduleId), destination: row.destination_json === null ? { kind: "task_page" } : checkedDestination(JSON.parse(row.destination_json)), deliveryOutcome: row.delivery_outcome, sendKey: row.send_key };
+  }
+  recordDelivery(scheduleId: string, scheduledFor: number, outcome: Exclude<ScheduleDeliveryOutcome, "pending">): boolean {
+    return this.#db.query("UPDATE personal_schedule_runs SET delivery_outcome=?,reason=CASE WHEN ? LIKE 'fallback:%' THEN substr(?,10) ELSE reason END,send_key=NULL WHERE schedule_id=? AND scheduled_for=? AND delivery_outcome='pending'")
+      .run(outcome, outcome, outcome, scheduleId, scheduledFor).changes === 1;
+  }
+  deliveryNeedsTrace(scheduleId: string, scheduledFor: number): boolean {
+    return this.#db.query<{ delivery_traced: number }, [string, number]>("SELECT delivery_traced FROM personal_schedule_runs WHERE schedule_id=? AND scheduled_for=? AND delivery_outcome!='pending'").get(scheduleId, scheduledFor)?.delivery_traced === 0;
+  }
+  markDeliveryTraced(scheduleId: string, scheduledFor: number): void {
+    this.#db.query("UPDATE personal_schedule_runs SET delivery_traced=1 WHERE schedule_id=? AND scheduled_for=?").run(scheduleId, scheduledFor);
+  }
+  beginSend(scheduleId: string, scheduledFor: number, key: string): boolean {
+    return this.#db.query("UPDATE personal_schedule_runs SET send_key=? WHERE schedule_id=? AND scheduled_for=? AND delivery_outcome='pending' AND send_key IS NULL").run(key, scheduleId, scheduledFor).changes === 1;
+  }
+  finishSend(scheduleId: string, scheduledFor: number, key: string): void {
+    this.#db.query("UPDATE personal_schedule_runs SET send_key=NULL WHERE schedule_id=? AND scheduled_for=? AND send_key=?").run(scheduleId, scheduledFor, key);
   }
   listRuns(userId: string, scheduleId: string, limit: number): ScheduleRun[] {
     if (this.#row(userId, scheduleId) === null) return [];
     const bounded = Math.min(Math.max(1, Math.trunc(limit)), 50);
-    return this.#db.query<{ scheduled_for: number; outcome: ScheduleRunOutcome; reason: string | null; request_id: string | null; created_at: number }, [string, number]>(
-      "SELECT scheduled_for,outcome,reason,request_id,created_at FROM personal_schedule_runs WHERE schedule_id=? ORDER BY scheduled_for DESC LIMIT ?").all(scheduleId, bounded)
-      .map(row => ({ scheduledFor: row.scheduled_for, outcome: row.outcome, reason: row.reason, requestId: row.request_id, createdAt: row.created_at }));
+    return this.#db.query<{ scheduled_for: number; outcome: ScheduleRunOutcome; reason: string | null; request_id: string | null; created_at: number; delivery_outcome: ScheduleDeliveryOutcome }, [string, number]>(
+      "SELECT scheduled_for,outcome,reason,request_id,created_at,delivery_outcome FROM personal_schedule_runs WHERE schedule_id=? ORDER BY scheduled_for DESC LIMIT ?").all(scheduleId, bounded)
+      .map(row => ({ scheduledFor: row.scheduled_for, outcome: row.outcome, reason: row.reason, requestId: row.request_id, createdAt: row.created_at, ...(row.delivery_outcome === "pending" ? {} : { deliveryOutcome: row.delivery_outcome }) }));
   }
 }
 
@@ -219,4 +270,12 @@ CREATE TABLE personal_schedule_runs (
   outcome TEXT NOT NULL CHECK(outcome IN ('pending','created','skipped')), request_id TEXT, reason TEXT, created_at INTEGER NOT NULL,
   PRIMARY KEY(schedule_id, scheduled_for)
 );
+`;
+
+/** v24 -> v25: immutable occurrence destination and durable, terminal delivery decisions. */
+export const SCHEDULE_DELIVERY_SCHEMA = `
+ALTER TABLE personal_schedule_runs ADD COLUMN destination_json TEXT;
+ALTER TABLE personal_schedule_runs ADD COLUMN delivery_outcome TEXT NOT NULL DEFAULT 'pending';
+ALTER TABLE personal_schedule_runs ADD COLUMN send_key TEXT;
+ALTER TABLE personal_schedule_runs ADD COLUMN delivery_traced INTEGER NOT NULL DEFAULT 0;
 `;

@@ -14,7 +14,7 @@ import { preparePersonalAction } from "./actions.ts";
 import { A2A_ARTIFACT_V13_SCHEMA, A2A_INBOUND_SCHEMA, A2aArtifactLinkStore, A2aInboundStore } from "./a2a-inbound-store.ts";
 import { A2A_OUTBOUND_V14_SCHEMA, HANDOFF_V16_SCHEMA, MESSAGE_PARTS_V15_SCHEMA, PERSONAL_ARTIFACT_V12_SCHEMA, PERSONAL_COLLABORATION_SCHEMA, PersonalCollaborationStore } from "./collaboration-store.ts";
 import { ArtifactStore, type ArtifactStoreOptions } from "./artifact-store.ts";
-import { PERSONAL_SCHEDULE_SCHEMA, PersonalScheduleStore } from "./schedule-store.ts";
+import { PERSONAL_SCHEDULE_SCHEMA, SCHEDULE_DELIVERY_SCHEMA, PersonalScheduleStore } from "./schedule-store.ts";
 import { isRehearsalSource, PERSONAL_ACTION_CATALOG_REVISION, type PersonalAccountPin, type PersonalAccountView, type PersonalAuthSessionRecord, type PersonalAuthSessionStatus,
   type PersonalActionId, type PersonalAdmissionInput, type PersonalApprovalClass, type PersonalApprovalView,
   type PersonalAuthoritativeOperation, type PersonalAuthoritativeRequest, type PersonalCandidate,
@@ -403,7 +403,16 @@ function migrateRequesterColumn(db: Database): void {
   const has = db.query<{ name: string }, []>("PRAGMA table_info(personal_requests)").all().some(column => column.name === "requester_json");
   db.exec(has ? "PRAGMA user_version=24;" : MIGRATE_V23_TO_V24);
 }
-const SCHEMA = SCHEMA_V23.replace("PRAGMA user_version = 23;", MIGRATE_V23_TO_V24);
+export const SCHEMA_V24 = SCHEMA_V23.replace("PRAGMA user_version = 23;", MIGRATE_V23_TO_V24);
+function migrateScheduleDelivery(db: Database): void {
+  const columns = new Set(db.query<{ name: string }, []>("PRAGMA table_info(personal_schedule_runs)").all().map(column => column.name));
+  for (const statement of SCHEDULE_DELIVERY_SCHEMA.trim().split(";").filter(Boolean)) {
+    const name = /ADD COLUMN (\w+)/u.exec(statement)?.[1];
+    if (name && !columns.has(name)) db.exec(statement);
+  }
+  db.exec("PRAGMA user_version=25;");
+}
+const SCHEMA = SCHEMA_V24.replace("PRAGMA user_version=24;", SCHEDULE_DELIVERY_SCHEMA + "PRAGMA user_version=25;");
 
 /** Rebuild the complete FK closure with enforcement continuously enabled. Leaf-first removal,
  * parent-first restore preserves every request/approval/claim/intent column and named object. */
@@ -567,7 +576,7 @@ function openControlDatabase(platformRoot: string, expireAuth: boolean): Databas
     const database = db;
     database.transaction(() => {
       const version = database.query<{ user_version: number }, []>("PRAGMA user_version").get()?.user_version;
-      if (version !== 0 && version !== 4 && version !== 5 && version !== 6 && version !== 7 && version !== 8 && version !== 9 && version !== 10 && version !== 11 && version !== 12 && version !== 13 && version !== 14 && version !== 15 && version !== 16 && version !== 17 && version !== 18 && version !== 19 && version !== 20 && version !== 21 && version !== 22 && version !== 23 && version !== 24) fail("UNAVAILABLE");
+      if (version !== 0 && version !== 4 && version !== 5 && version !== 6 && version !== 7 && version !== 8 && version !== 9 && version !== 10 && version !== 11 && version !== 12 && version !== 13 && version !== 14 && version !== 15 && version !== 16 && version !== 17 && version !== 18 && version !== 19 && version !== 20 && version !== 21 && version !== 22 && version !== 23 && version !== 24 && version !== 25) fail("UNAVAILABLE");
       if (version === 4) database.exec(MIGRATE_V4_TO_V5);
       if (version === 4 || version === 5) database.exec(MIGRATE_V5_TO_V6);
       if (version >= 4 && version <= 6) database.exec(MIGRATE_V6_TO_V7);
@@ -588,6 +597,7 @@ function openControlDatabase(platformRoot: string, expireAuth: boolean): Databas
       if (version >= 4 && version <= 21) database.exec(PLUGIN_SNAPSHOTS_SCHEMA + "PRAGMA user_version=22;");
       if (version >= 4 && version <= 22) database.exec(PLUGIN_PREPARATIONS_SCHEMA + "PRAGMA user_version=23;");
       if (version >= 4 && version <= 23) migrateRequesterColumn(database);
+      if (version >= 4 && version <= 24) migrateScheduleDelivery(database);
       if (version === 0) {
         if (database.query("SELECT name FROM sqlite_master WHERE name NOT GLOB 'sqlite_*'").get()) fail("UNAVAILABLE");
         database.exec(SCHEMA);
@@ -611,6 +621,12 @@ export function openPluginAdminStore(platformRoot: string): {registry: PluginReg
   const db=openControlDatabase(platformRoot,false);
   const store=new PluginRegistryStore(platformRoot,db);
   return {registry:new PluginRegistry(store),references:new PluginReferences(store),close:()=>db.close()};
+}
+
+/** Serve-side delivery fence only; does not expire auth or adopt runtime claims. */
+export function openScheduleDeliveryStore(platformRoot: string): { store: PersonalScheduleStore; close(): void } {
+  const db = openControlDatabase(platformRoot, false);
+  return { store: new PersonalScheduleStore(db), close: () => db.close() };
 }
 
 /** Static Chat document access never starts a second account/process lifecycle. */
@@ -694,9 +710,9 @@ export class PersonalControlStore {
         let version: number | undefined;
         try { version = db.query<{ user_version: number }, []>("PRAGMA user_version").get()?.user_version; } // takes a SHARED lock
         catch { throw new PersonalRecoveryError("STORE_BUSY"); }
-        if (version !== undefined && version >= 4 && version < 24) throw new PersonalRecoveryError("STORE_NEEDS_MIGRATION");
+        if (version !== undefined && version >= 4 && version < 25) throw new PersonalRecoveryError("STORE_NEEDS_MIGRATION");
         if (version === 0) throw new PersonalRecoveryError("NOTHING_TO_RECOVER"); // empty file: a real open would only create the schema
-        if (version !== 24) fail("UNAVAILABLE");
+        if (version !== 25) fail("UNAVAILABLE");
         return new PersonalControlStore(db, () => true, true);
       } catch (error) {
         try { db?.close(); } catch { /* Keep cleanup details out of errors. */ }
@@ -1668,7 +1684,7 @@ export class PersonalControlStore {
    * Immutable source+Agent and caller idempotency identity; replay never reauthorizes mutable pins. `teamContext` is the serialized
    * team envelope of a NEW row (a function is evaluated only on insert, never on a replay); a replay keeps the original envelope.
    */
-  admitRequest(userId: string, input: PersonalAdmissionInput, now?: number, options?: { requestId?: string; teamContext?: string | null | (() => string | null); pluginIds?: readonly string[]; correlationId?: string; requester?: Record<string, unknown>; installation?: { installationId: string; hostAccountId: string } }): PersonalAdmittedRequest {
+  admitRequest(userId: string, input: PersonalAdmissionInput, now?: number, options?: { schedule?: import("./schedule-conversation.ts").ScheduleOrigin; requestId?: string; teamContext?: string | null | (() => string | null); pluginIds?: readonly string[]; correlationId?: string; requester?: Record<string, unknown>; installation?: { installationId: string; hostAccountId: string } }): PersonalAdmittedRequest {
     return this.#decision(userId, now, (time) => {
       // `pluginIds` marks a delegated-call scope (R6-3: the sharer's side of a member's shared-plugin calls): its policy may legitimately be empty and its plugin snapshot is filtered.
       const value = validateAdmission(input, { allowEmptyPolicy: options?.pluginIds !== undefined });
@@ -1689,7 +1705,7 @@ export class PersonalControlStore {
       if (this.#db.query("SELECT 1 FROM personal_requests WHERE request_id=?").get(requestId) !== null) fail("CONFLICT");
       this.#db.query(`INSERT INTO personal_requests(request_id,user_id,source_key,idempotency_key,admission_json,
         source_json,agent_json,input,input_digest,policy_json,catalog_revision,created_at,team_context_json,plugin_capture_eligible,requester_json) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,1,?)`)
-        .run(requestId, userId, value.sourceKey, value.idempotencyKey, value.admission, JSON.stringify({ ...value.source, ...(options?.correlationId === undefined ? {} : { correlationId: options.correlationId }), ...(options?.installation === undefined ? {} : { installation: options.installation }) }),
+        .run(requestId, userId, value.sourceKey, value.idempotencyKey, value.admission, JSON.stringify({ ...value.source, ...(options?.schedule === undefined ? {} : { schedule: options.schedule }), ...(options?.correlationId === undefined ? {} : { correlationId: options.correlationId }), ...(options?.installation === undefined ? {} : { installation: options.installation }) }),
           JSON.stringify(value.agent), value.input, value.digest, JSON.stringify(value.policy), value.policy.catalogRevision, time, teamContext, options?.requester === undefined ? null : JSON.stringify(options.requester));
       for (const account of accounts) {
         const connected = account.state === "connected" && !this.#rehearsal; // a rehearsal request never pins a real account

@@ -1,3 +1,5 @@
+import { SelfExecutionError } from "../src/accounts/personal-tools/self-protocol.ts";
+import { invokeSelfThroughLink } from "../src/executor/self-forward.ts";
 import { AgentArtifactError } from "../src/accounts/personal-tools/agent-artifact-protocol.ts";
 import { afterEach, describe, expect, test } from "bun:test";
 import { AgentCallError } from "../src/accounts/personal-tools/agent-call-protocol.ts";
@@ -861,5 +863,18 @@ describe("personal native CLI bridge", () => {
     await executor.channel.call("personal.bindRun", { runRef, ...IDS });
     await expect(executor.channel.call("personal.nativeCli", { runRef, cli: "dws", argv: [] }))
       .rejects.toMatchObject({ code: "personal_native_cli_failed" });
+  });
+});
+
+
+test.each(["no_conversation_source", "scheduled_run", "legacy_source"] as const)("schedule refusal reason %s survives the real parent/executor bridge", async reason => {
+  const { server, dir } = await startServer();
+  const executor = await connectReady(server, dir);
+  const { runRef } = await server.dispatchRun({ ...dispatchArgs(), self: { async invoke() {
+    throw new SelfExecutionError("self_destination_unsupported", { reason, supported: ["task_page"] });
+  } } });
+  await executor.channel.call("personal.bindRun", { runRef, ...IDS });
+  await expect(invokeSelfThroughLink(executor.channel, runRef, "schedule_create", { message: "m", schedule: {}, destination: "conversation" }, { signal: new AbortController().signal, deadlineAt: null })).rejects.toMatchObject({
+    code: "self_destination_unsupported", details: { reason, supported: ["task_page"] },
   });
 });

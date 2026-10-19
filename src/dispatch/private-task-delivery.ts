@@ -108,6 +108,7 @@ export class PrivateTaskDeliveryPump {
     const ledger = this.#p.ledger;
     const intake = ledger.getIntake(delivery.intakeId);
     if (intake === null) return ledger.settleDelivery(this.#owner, delivery.deliveryId, { status: "failed", errorCode: "send_rejected" });
+    if (intake.scheduleOrigin) return ledger.settleDelivery(this.#owner, delivery.deliveryId, { status: "failed", errorCode: "schedule_card_only" });
     try {
       assertRegistrationHelpDelivery(delivery, intake);
       // Taint wins: re-read at send time, because the session may have touched personal data after the delivery was queued.
@@ -153,6 +154,7 @@ export class PrivateTaskDeliveryPump {
   #noticePass(now: number): void {
     const after = this.#p.unreachableAfterMs ?? 30_000;
     for (const intake of this.#p.ledger.listIntake({ limit: UNREACHABLE_SCAN, state: "queued" })) {
+      if (intake.scheduleOrigin) continue;
       if (intake.hostAccountId !== this.#p.hostAccountId || intake.receivedAt > now - after || this.#noticed.has(intake.intakeId)) continue;
       try {
         // The dedupe key makes this idempotent across restarts; the set only avoids re-asking every tick.

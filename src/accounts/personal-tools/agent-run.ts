@@ -111,6 +111,10 @@ export interface PersonalSelfOptions {
   userId: string;
   ownerDisplayName?: string | null;
   machinesAvailable: boolean;
+  /** Host-admitted schedule delivery binding; source alone never establishes availability. */
+  scheduleConversationKind?: "direct" | "group" | null;
+  /** Host-safe explanation when the run cannot bind a schedule to its source conversation. */
+  scheduleConversationReason?: string;
   /** Operations this deployment can perform; defaults to everything the code implements. */
   implementedOperations?: ReadonlySet<string>;
 }
@@ -204,6 +208,8 @@ export function buildPersonalAgentRun(options: {
       thinkingEffort: definition.thinkingEffort ?? null, skillNames: definition.skills.map(skill => skill.name),
       knowledgeBaseCount: definition.knowloomKbs.length, mcpServerIds: definition.mcpServers, owned, ownerDisplayName: options.self.ownerDisplayName ?? null,
       sourceProvider, machinesAvailable: options.self.machinesAvailable, defaultProviderSkills,
+      ...(options.self.scheduleConversationKind === undefined ? {} : { scheduleConversationKind: options.self.scheduleConversationKind }),
+      ...(options.self.scheduleConversationReason === undefined ? {} : { scheduleConversationReason: options.self.scheduleConversationReason }),
       operations: selfOperationStatuses({ owned, sourceProvider, ...(options.self.implementedOperations === undefined ? {} : { implemented: options.self.implementedOperations }) }),
     };
   }

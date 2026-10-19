@@ -142,7 +142,7 @@ describe("schedule store", () => {
     control.schedules().create(base());
     control.close();
     const raw = new Database(join(path, "control", "personal-tools.sqlite"));
-    expect(raw.query("PRAGMA user_version").get()).toEqual({ user_version: 24 });
+    expect(raw.query("PRAGMA user_version").get()).toEqual({ user_version: 25 });
     raw.exec("DROP TABLE personal_plugin_preparations; DROP TABLE personal_plugin_snapshots; DROP TRIGGER personal_capture_eligibility_immutable; ALTER TABLE personal_requests DROP COLUMN plugin_capture_eligible; DROP TRIGGER personal_consumer_claim_insert; DROP TRIGGER personal_consumer_claim_bind; DROP TRIGGER personal_consumer_intent_insert; DROP TRIGGER personal_consumer_intent_immutable; DROP INDEX personal_claim_consumer; DROP INDEX personal_intent_consumer; ALTER TABLE personal_provider_claims DROP COLUMN consumer_request_id; ALTER TABLE personal_provider_claims DROP COLUMN consumer_runtime_ticket; ALTER TABLE personal_process_intents DROP COLUMN consumer_request_id; DROP TABLE personal_plugin_claim_resources; DROP TABLE personal_plugin_binding_resources; DROP TABLE personal_plugin_commands; DROP TABLE personal_plugin_installations; DROP TABLE plugin_dependency_references; DROP TABLE plugin_dependency_selections; DROP TABLE plugin_dependency_bindings; DROP TABLE plugin_bootstrap; DROP TABLE plugin_lifecycle_history; DROP TABLE plugin_references; DROP TABLE plugin_active; DROP TABLE plugin_versions; DROP TABLE a2a_artifact_links; DROP TABLE a2a_inbound_tasks; DROP TABLE agent_artifact_grants; DROP TABLE agent_artifacts; DROP TABLE agent_waiters; DROP TABLE agent_messages; DROP TABLE agent_calls; DROP TABLE personal_schedule_runs; DROP TABLE personal_schedules; ALTER TABLE personal_requests DROP COLUMN team_context_json; PRAGMA user_version=8");
     raw.close();
     const reopened = PersonalControlStore.open(path, { isUserEnabled: () => true });
@@ -150,4 +150,20 @@ describe("schedule store", () => {
     expect(reopened.schedules().list(A)).toEqual([]);
     expect(code(() => reopened.schedules().create(base()))).toBeNull();
   });
+});
+
+test('conversation binding and consent survive reopening; delivery fallback is durable and first outcome wins', () => {
+  const f = fixture();
+  const destination = { kind: 'conversation', provider: 'dingtalk', installationId: 'installation', connectionId: 'connection', connectionScope: 'dingtalk:app:corp',
+    conversationId: 'private-conversation-1234', conversationKind: 'direct', recipient: { clientId: 'app', corpId: 'corp', subjectKind: 'staff', subjectId: 'employee', displayName: 'Owner' },
+    hostAccountId: A, agentId: 'agent-1', ownerAccountId: A, consent: { at: NOW, requestId: 'req-1' } } as const;
+  const created = f.store.create(f.base({ destination }));
+  f.store.materializeDue(created.nextRunAt!);
+  f.store.resolveRun(created.scheduleId, created.nextRunAt!, 'created', { requestId: 'occurrence' }, NOW);
+  f.store.recordDelivery(created.scheduleId, created.nextRunAt!, 'fallback:send_rejected:send_rejected');
+  f.store.recordDelivery(created.scheduleId, created.nextRunAt!, 'delivered');
+  f.control.close();
+  const reopened = PersonalControlStore.open(f.path, { isUserEnabled: () => true }); stores.push(reopened);
+  expect(reopened.schedules().get(A, created.scheduleId)?.destination).toEqual(destination);
+  expect(reopened.schedules().listRuns(A, created.scheduleId, 1)[0]).toMatchObject({ deliveryOutcome: 'fallback:send_rejected:send_rejected', reason: 'send_rejected:send_rejected' });
 });

@@ -1029,7 +1029,7 @@ test("schedules: runs are listed newest first with ISO times and a pending row",
   try {
     f.store.materializeDue(f.created.nextRunAt! + 10);
     const runs = await (await response(f.http, request(f.alice, `${schedules}/${f.created.scheduleId}/runs?limit=5`))).json() as { runs: Array<Record<string, unknown>> };
-    expect(runs.runs).toEqual([{ scheduledFor: expect.stringMatching(/\+08:00$/), outcome: "pending", reason: null, requestId: null }]);
+    expect(runs.runs).toEqual([{ scheduledFor: expect.stringMatching(/\+08:00$/), outcome: "pending", reason: null, requestId: null, deliveryOutcome: "pending" }]);
   } finally { f.close(); }
 });
 test("schedules: POST needs the exact Origin and the account marker; nothing changes otherwise", async () => {

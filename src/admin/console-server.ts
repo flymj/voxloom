@@ -1,3 +1,5 @@
+import { ScheduleConversationDelivery } from "../accounts/personal-tools/schedule-conversation.ts";
+import { scheduleRegistryFacts } from "../accounts/personal-tools/schedule-registry.ts";
 import { installationRunPolicySchema } from "../conversations/run-policy.ts";
 import { PersonalTraceStore } from "../trace/trace-store.ts";
 import { FEATURE_DISABLED_MESSAGE, enabledFeatures, featureEnabled, type Feature } from "../config/features.ts";
@@ -950,7 +952,7 @@ export async function startAdminConsole(options: {
           grants: { forRun: (authority, context, family) => grantStore === null ? [] : new GrantResolver(grantStore, { accountEnabled: id => registry.accounts().getUser(id)?.enabled === true }).forRun(authority, context, family) },
           bindingEpoch: installationId => registry.getInstallation(installationId)?.bindingEpoch ?? null,
           groupInstallation: request => {
-            if (request.source.provider !== "dingtalk") return null;
+            if (request.source.provider !== "dingtalk" && !request.source.schedule) return null;
             const intake = channelLedger?.findKnowledgeIntake(request.source, request.agent);
             if (!intake || intake.conversationKind !== "group" || intake.hostAccountId !== PLATFORM_OWNER_ACCOUNT_ID) return null;
             const installation = registry.getInstallation(intake.installationId);
@@ -997,7 +999,7 @@ export async function startAdminConsole(options: {
         execution: { paths: options.paths, mcp: mcpMount,
           knowledge: input => preparePersonalKnowledge({ ...input, platformPaths: options.paths,
             platformChannel: () => {
-              if (input.source.provider !== "dingtalk") return null;
+              if (input.source.provider !== "dingtalk" && !input.source.schedule) return null;
               const intake = channelLedger?.findKnowledgeIntake(input.source, input.agent);
               if (!intake || intake.hostAccountId !== PLATFORM_OWNER_ACCOUNT_ID || intake.agentOwnerId !== PLATFORM_OWNER_ACCOUNT_ID || intake.sender.subjectKind === "account") return null;
               const connection = registry.getConnection(intake.connectionId);
@@ -1092,8 +1094,10 @@ export async function startAdminConsole(options: {
       // Channel (DingTalk) private tasks: only the root console consumes the ledger; account workers never do.
       try {
         const ledger = channelLedger = ChannelTaskLedger.open(personalRoot);
+        const schedules = new ScheduleConversationDelivery({ ledger, store: personalService.schedules(), ...scheduleRegistryFacts(options.paths, registry),
+          trace: (userId, requestId, outcome) => personalService!.recordChannelStep(userId, requestId, { kind: "channel.schedule_delivery", title: "定时任务投递结果", detail: { outcome } }) });
         const coordinator = channelCoordinator = new ChannelTaskCoordinator({
-          ledger, tasks: personalService,
+          ledger, tasks: personalService, schedules,
           ...(publicOrigin === null ? {} : { consoleOrigin: publicOrigin }),
           // R4: one-time login links go out only as private cards; the URL base is the operator-configured origin.
           ...(publicOrigin === null ? {} : { issueLoginLink: (userId: string, purpose: "login" | "link_existing" | `connect:${string}`, identity: { clientId: string; corpId: string; subjectId: string }) => {
@@ -1149,6 +1153,7 @@ export async function startAdminConsole(options: {
           }),
         });
         // The initiator's explicit Console decision is the only path that may publish a tainted result.
+        personalService.setScheduleConversations(schedules, (userId, input) => schedules.admitOccurrence(userId, input, id => coordinator.admitScheduleIntake(id)));
         personalService.setChannelPublisher(coordinator);
         coordinator.start();
       } catch {
@@ -1251,7 +1256,7 @@ export async function startAdminConsole(options: {
         agents: userId => agentResolver!.list(userId),
         ownedAgentGrants: (userId, agentId) => agentResolver!.grantsOfOwnAgent(userId, agentId),
         agentGrantsFor: (userId, refs) => agentResolver!.grantsFor(userId, refs),
-        schedules: createSchedulesPort(personalService!.schedules()),
+        schedules: createSchedulesPort(personalService!.schedules(), Date.now, (record, userId) => personalService!.assertScheduleGroupOwner(record, userId)),
         runEvents: { log: personalService!.runEventLog, approvalActive: (taskId) => personalService!.runEventApproval(taskId) } });
       if (personalService !== null && featureEnabled("a2a")) {
         const service = personalService;

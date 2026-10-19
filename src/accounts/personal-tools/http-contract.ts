@@ -6,6 +6,7 @@ import type { McpApprovalView } from "./mcp-approvals.ts";
 import type { PersonalAccountView, PersonalApprovalView, PersonalProvider, PersonalRequestAgent, PersonalTaskRequest } from "./model.ts";
 import { traceStepSchema, type TraceStep } from "../../trace/run-trace.ts";
 import type { TeamCheckResult } from "./team-check.ts";
+import { scheduleDestinationViewSchema, type ScheduleDestinationView, type ScheduleDeliveryOutcome } from "./schedule-store.ts";
 
 /** Cookie-only parent session lookup. Never bind this port to a model or worker. */
 export interface PersonalHttpAuth {
@@ -461,9 +462,9 @@ export const personalPublishBodySchema = z.object({ target: z.enum(["conversatio
 /** Personal schedules as the Console sees them: the Agent name is resolved by the HTTP layer from the directory (else null). */
 export interface PersonalScheduleView {
   scheduleId: string; summary: string; agent: { ownerAccountId: string; agentId: string; name: string | null };
-  message: string; enabled: boolean; revision: number; nextRunAt: string | null; lastFiredAt: string | null; destination: { kind: "task_page" };
+  message: string; enabled: boolean; revision: number; nextRunAt: string | null; lastFiredAt: string | null; destination: ScheduleDestinationView; lastDeliveryOutcome: ScheduleDeliveryOutcome;
 }
-export interface PersonalScheduleRunView { scheduledFor: string; outcome: "pending" | "created" | "skipped"; reason: string | null; requestId: string | null }
+export interface PersonalScheduleRunView { scheduledFor: string; outcome: "pending" | "created" | "skipped"; reason: string | null; requestId: string | null; deliveryOutcome: ScheduleDeliveryOutcome }
 /** Reads and the three actions of the caller's own schedules. Throws PersonalScheduleError (not_found for foreign ids, stale with the current revision). */
 export interface PersonalSchedulesPort {
   list(userId: string): PersonalScheduleView[];
@@ -471,17 +472,18 @@ export interface PersonalSchedulesPort {
   act(userId: string, scheduleId: string, action: "pause" | "resume" | "delete", expectedRevision: number): PersonalScheduleView;
 }
 const isoWithZone = z.string().regex(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}[+-]\d{2}:\d{2}$/);
+const scheduleDeliveryOutcomeSchema = z.union([z.enum(["pending", "delivered"]), z.custom<`fallback:${string}`>(value => typeof value === "string" && /^fallback:[a-z0-9_]+(?::[a-z0-9_]+)*$/.test(value) && value.length <= 256)]);
 export const personalScheduleSchema = z.object({
   scheduleId: personalUuidSchema, summary: text(400),
   agent: z.object({ ownerAccountId: text(), agentId: text(), name: text(120).nullable() }).strict(),
   message: text(120), enabled: z.boolean(), revision: positive, nextRunAt: isoWithZone.nullable(), lastFiredAt: isoWithZone.nullable(),
-  destination: z.object({ kind: z.literal("task_page") }).strict(),
+  destination: scheduleDestinationViewSchema, lastDeliveryOutcome: scheduleDeliveryOutcomeSchema,
 }).strict() satisfies z.ZodType<PersonalScheduleView>;
 export const PERSONAL_SCHEDULES_MAX = 20;
 export const personalSchedulesSchema = z.object({ schedules: z.array(personalScheduleSchema).max(PERSONAL_SCHEDULES_MAX) }).strict();
 export const PERSONAL_SCHEDULE_RUNS_MAX = 50;
 export const personalScheduleRunsSchema = z.object({ runs: z.array(z.object({
-  scheduledFor: isoWithZone, outcome: z.enum(["pending", "created", "skipped"]), reason: text(64).nullable(), requestId: text(128).nullable(),
+  scheduledFor: isoWithZone, outcome: z.enum(["pending", "created", "skipped"]), reason: text(64).nullable(), requestId: text(128).nullable(), deliveryOutcome: scheduleDeliveryOutcomeSchema,
 }).strict() satisfies z.ZodType<PersonalScheduleRunView>).max(PERSONAL_SCHEDULE_RUNS_MAX) }).strict();
 
 export const personalAgentGrantsSchema = z.object({ groups: z.array(z.object({ groupId: text(), name: text(80) }).strict()).max(200) }).strict();

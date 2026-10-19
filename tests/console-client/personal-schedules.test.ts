@@ -6,7 +6,7 @@ const owner = "c59e39d3-9e1a-4fd4-9fb3-23c9d2399cdd", scheduleId = "69e72947-4cc
 const schedulesPath = "/api/auth/v1/personal-schedules";
 const schedule = (extra: Record<string, unknown> = {}, id = scheduleId): any => ({
   scheduleId: id, summary: "每天 09:00（Asia/Shanghai）", agent: { ownerAccountId: owner, agentId: "agent-one", name: "Helper" }, message: "run the nightly check",
-  enabled: true, revision: 3, nextRunAt: new Date(Date.now() + 3 * 3_600_000).toISOString().replace(/\.\d+Z$/, "+00:00"), lastFiredAt: null, destination: { kind: "task_page" }, ...extra,
+  enabled: true, revision: 3, nextRunAt: new Date(Date.now() + 3 * 3_600_000).toISOString().replace(/\.\d+Z$/, "+00:00"), lastFiredAt: null, destination: { kind: "task_page" }, lastDeliveryOutcome: "pending", ...extra,
 });
 function server(state: { schedules: any[] | Error; runs?: any[]; post?: (path: string) => unknown }) {
   return async (path: string, options?: any): Promise<unknown> => {
@@ -98,7 +98,7 @@ test("a 409 reloads the section and says the schedule changed", async () => {
   expect(h.calls.filter((c: any) => c.init.method === "POST")).toHaveLength(1);
 });
 test("selecting a schedule shows its last five runs", async () => {
-  const runs = [{ scheduledFor: "2026-10-07T09:00:00+08:00", outcome: "created", reason: null, requestId: other }, { scheduledFor: "2026-10-06T09:00:00+08:00", outcome: "skipped", reason: "agent_unavailable", requestId: null }, { scheduledFor: "2026-10-05T09:00:00+08:00", outcome: "pending", reason: null, requestId: null }];
+  const runs = [{ scheduledFor: "2026-10-07T09:00:00+08:00", outcome: "created", reason: null, requestId: other, deliveryOutcome: "delivered" }, { scheduledFor: "2026-10-06T09:00:00+08:00", outcome: "skipped", reason: "agent_unavailable", requestId: null, deliveryOutcome: "pending" }, { scheduledFor: "2026-10-05T09:00:00+08:00", outcome: "pending", reason: null, requestId: null, deliveryOutcome: "pending" }];
   const h = await open({ schedules: [schedule()], runs });
   expect(h.page.node.querySelector(".vt-schedule-detail")).toBeNull();
   rowsOf(h)[0].click(); await flush();
@@ -142,4 +142,37 @@ test("the 定时任务 tab reads only the schedule route", async () => {
   const h = await open({ schedules: [schedule()] });
   expect(h.calls.filter((c: any) => !c.path.startsWith(schedulesPath))).toEqual([]);
   expect(h.page.node.querySelector("h1").textContent).toBe("定时任务"); h.dispose();
+});
+
+for (const kind of ["direct", "group"] as const) test(`DingTalk ${kind} destination exposes redacted identity, consent and delivery state`, async () => {
+  const h = await open({ schedules: [schedule({ destination: { kind: "conversation", provider: "dingtalk", conversationKind: kind, conversationId: "…1234", consentAt: 1791331200000 }, lastDeliveryOutcome: "delivered" })],
+    runs: [{ scheduledFor: "2026-10-07T09:00:00+08:00", outcome: "created", reason: null, requestId: other, deliveryOutcome: "delivered" }] });
+  const row = rowsOf(h)[0];
+  expect(row.textContent).toContain((kind === "direct" ? "钉钉私聊" : "钉钉群") + " …1234");
+  expect(row.textContent).toContain("已投递");
+  expect(row.textContent).toContain("授权时间：2026-10-07T00:00:00.000Z");
+  row.click(); await flush();
+  const detail = h.page.node.querySelector(".vt-schedule-detail").textContent;
+  expect(detail).toContain("授权时间：2026-10-07T00:00:00.000Z");
+  expect(detail).toContain("不重试"); expect(detail).toContain("排队及发送中的后续投递");
+  if (kind === "group") expect(detail).toContain("仅当前群共享身份所有者");
+  h.dispose();
+});
+for (const [outcome, label] of [
+  ["fallback:binding_invalid:recipient_unbound", "钉钉身份已解绑"],
+  ["fallback:binding_invalid:not_shared_identity_owner", "已不是当前群共享身份所有者"],
+  ["fallback:send_rejected:http_400", "发送被拒绝"],
+  ["fallback:private_result", "结果含私人资源"],
+] as const) test(`delivery fallback ${outcome} has safe Chinese explanation`, async () => {
+  const h = await open({ schedules: [schedule({ lastDeliveryOutcome: outcome })], runs: [{ scheduledFor: "2026-10-07T09:00:00+08:00", outcome: "created", reason: null, requestId: other, deliveryOutcome: outcome }] });
+  expect(rowsOf(h)[0].textContent).toContain("已回退任务页："); expect(rowsOf(h)[0].textContent).toContain(label);
+  rowsOf(h)[0].click(); await flush();
+  const detail = h.page.node.querySelector(".vt-schedule-detail").textContent;
+  expect(detail).toContain(label); expect(detail).toContain("不重试"); expect(detail).not.toContain("http_400");
+  h.dispose();
+});
+test("unredacted conversation ids are rejected before rendering", async () => {
+  const h = await open({ schedules: [schedule({ destination: { kind: "conversation", provider: "dingtalk", conversationKind: "direct", conversationId: "private-conversation-id", consentAt: 1791331200000 } })] });
+  expect(h.page.node.textContent).toContain("定时任务暂时无法读取");
+  expect(h.page.node.textContent).not.toContain("private-conversation-id"); h.dispose();
 });

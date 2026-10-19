@@ -99,6 +99,8 @@ export interface PersonalRevoke {
   state: "revoking";
 }
 export interface PersonalRequestSource {
+  /** Host-only immutable scheduled occurrence; never accepted from model input. */
+  schedule?: import("./schedule-conversation.ts").ScheduleOrigin;
   /** Host-only frozen ingress settings; never part of caller task input or public task source. */
   ingressContext?: InstallationRunContext;
   provider: "web" | "dingtalk" | "workbench" | "routine" | "agent" | "a2a";

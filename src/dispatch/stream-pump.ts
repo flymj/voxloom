@@ -1,3 +1,4 @@
+import type { scheduleStreamFence } from "../accounts/personal-tools/schedule-conversation.ts";
 import type { ReplyWindow } from "./personal-reply-reaction.ts";
 import { cardPage, cardStartSeq } from "../accounts/personal-tools/run-events/card-segment.ts";
 import { failureText } from "../accounts/personal-tools/channel-messages.ts";
@@ -66,6 +67,7 @@ export interface StreamTraceStep {
 }
 
 export interface StreamDeliveryPumpPorts {
+  scheduleFence?: ReturnType<typeof scheduleStreamFence>;
   ledger: StreamLedgerPort;
   log: RunEventLogProjection;
   send: StreamSendPort;
@@ -118,6 +120,7 @@ interface InflightSend {
 }
 
 export class StreamDeliveryPump {
+  readonly #scheduleFence: StreamDeliveryPumpPorts["scheduleFence"];
   readonly #ledger: StreamLedgerPort;
   readonly #log: RunEventLogProjection;
   readonly #send: StreamSendPort;
@@ -151,6 +154,7 @@ export class StreamDeliveryPump {
   #cursor = 0;
 
   constructor(ports: StreamDeliveryPumpPorts) {
+    this.#scheduleFence = ports.scheduleFence;
     this.#ledger = ports.ledger;
     this.#log = ports.log;
     this.#send = ports.send;
@@ -219,6 +223,7 @@ export class StreamDeliveryPump {
   #tickStream(streamId: string, now: number): void {
     const record = this.#ledger.streamRecord(streamId);
     if (record === null || record.mode !== "streaming") return;
+    if (this.#scheduleFence?.matches(record) && !this.#scheduleFence.allowed(record)) return;
     if (this.#quarantined.has(streamId) || record.fallbackState === "required" || record.fallbackState === "sent") {
       if (record.terminalVersion !== null && record.fallbackState !== "sent" && !this.#fallbackSent.has(streamId)) void this.#sendFallback(streamId, record.terminalVersion);
       return;
@@ -271,7 +276,7 @@ export class StreamDeliveryPump {
     const hasReply = card?.hasReply ?? false;
     if (preview) { this.#lastPreview.set(streamId, text); this.#lastUpdateAt.set(streamId, now); }
     if (!created) {
-      const create = this.#send.startStream({
+      const create = this.#scheduledSend(record, `${claim.version}:create`, false, () => this.#send.startStream({
         target: this.#target(record),
         streamId,
         templateId: "run-event-card",
@@ -279,16 +284,16 @@ export class StreamDeliveryPump {
         content: text,
         title: preview ? PREVIEW_TITLE : "任务进度",
         feedbackEnabled: false,
-      });
+      }));
       const finalizedCreate = claim.terminal ? create.then(async receipt => {
         if (this.#generation.get(streamId) !== gen) return receipt;
-        return await this.#send.updateStream({ connectionId: record.connectionId, streamId,
-          operationId: stableOperationId(streamId, claim.version), contentKey: "content", content: text, full: true, final: true, error: !preview && this.#terminalError(record) }) ?? receipt;
+        return await this.#scheduledSend(record, `${claim.version}:final`, true, () => this.#send.updateStream({ connectionId: record.connectionId, streamId,
+          operationId: stableOperationId(streamId, claim.version), contentKey: "content", content: text, full: true, final: true, error: !preview && this.#terminalError(record) })) ?? receipt;
       }) : create;
       void this.#deliver(streamId, claim, gen, finalizedCreate, "created", hasReply, record);
     } else {
       this.#lastUpdateAt.set(streamId, now);
-      void this.#deliver(streamId, claim, gen, this.#send.updateStream({
+      void this.#deliver(streamId, claim, gen, this.#scheduledSend(record, `${claim.version}:update`, claim.terminal, () => this.#send.updateStream({
         connectionId: record.connectionId,
         streamId,
         operationId: stableOperationId(streamId, claim.version),
@@ -297,8 +302,24 @@ export class StreamDeliveryPump {
         full: true,
         final: claim.terminal,
         error: !preview && claim.terminal && this.#terminalError(record),
-      }), "updated", hasReply, record);
+      })), "updated", hasReply, record);
     }
+  }
+
+  #scheduledSend<T>(record: StreamRecordView, key: string, terminal: boolean, send: () => Promise<T>): Promise<T> {
+    const fence = this.#scheduleFence;
+    if (!fence?.matches(record)) return send();
+    const sendKey = `${record.streamId}:${key}`;
+    return (async () => {
+      if (!fence.before(record, sendKey)) throw new Error("schedule_delivery_stopped");
+      try {
+        const receipt = await send();
+        // A question ends a card segment, but the occurrence is delivered only when the task itself ends.
+        const taskEnded = terminal && this.#cardPage(record).events.some(e => e.event.kind === "terminal");
+        fence.sent(record, sendKey, taskEnded);
+        return receipt;
+      } catch (error) { fence.failed(record, channelDeliveryCode(error) ?? "send_rejected"); throw error; }
+    })();
   }
 
   async #deliver(
@@ -328,6 +349,11 @@ export class StreamDeliveryPump {
       const code = channelDeliveryCode(error);
       this.#trace({ kind: "channel.stream_send_failed", title: "任务卡片投递失败", detail: { stream_id: streamId, error_code: code ?? "send_rejected" }, level: "error" });
       this.#inflight.delete(streamId);
+      if (this.#scheduleFence?.matches(record)) {
+        this.#scheduleFence.failed(record, code ?? "send_rejected");
+        this.#ledger.settleStreamSend(OWNER, streamId, claim.version, { status: "failed", errorCode: "send_rejected" });
+        return;
+      }
       if (code === undefined) {
         const retries = (this.#retries.get(streamId) ?? 0) + 1;
         this.#retries.set(streamId, retries);
@@ -356,6 +382,7 @@ export class StreamDeliveryPump {
     if (this.#fallbackInflight.has(streamId) || this.#fallbackSent.has(streamId)) return;
     const record = this.#ledger.streamRecord(streamId);
     if (record === null || record.terminalVersion === null || record.terminalVersion !== version || record.fallbackState === "sent") return;
+    if (this.#scheduleFence?.matches(record)) { this.#scheduleFence.failed(record, "card_unavailable"); return; }
     this.#fallbackInflight.add(streamId);
     try {
       // A previous send or receipt write can have failed before releasing its claim.
@@ -378,6 +405,13 @@ export class StreamDeliveryPump {
   }
 
   async #staleTimeout(streamId: string, inflight: InflightSend, record: StreamRecordView): Promise<void> {
+    if (this.#scheduleFence?.matches(record)) {
+      this.#scheduleFence.failed(record, "send_timeout");
+      this.#generation.set(streamId, (this.#generation.get(streamId) ?? 0) + 1);
+      this.#inflight.delete(streamId);
+      this.#ledger.settleStreamSend(OWNER, streamId, inflight.version, { status: "failed", errorCode: "send_rejected" });
+      return;
+    }
     this.#trace({ kind: "channel.stream_timeout", title: "任务卡片投递超时", detail: { stream_id: streamId, error_code: "send_timeout" }, level: "warn" });
     // A preview update replaces the whole text, so a late one is harmless: retry without asking the channel.
     const isolatesStaleUpdates = this.#isPreview(record) || this.#send.capabilities(record.connectionId).isolatesStaleUpdates;

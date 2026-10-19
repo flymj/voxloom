@@ -1,3 +1,4 @@
+import type { ScheduleConversationDelivery, ScheduleOrigin } from "./schedule-conversation.ts";
 import { filterRunSkills, normalizeRunPolicy, runPolicyInstruction, INGRESS_WEB_OFF_INSTRUCTION, installationRunContextSchema, type InstallationRunContext, type InstallationRunPolicy } from "../../conversations/run-policy.ts";
 import { ModelFailureTracker } from "../../runtime/model-failure-reason.ts";
 import { WEB_ACCESS_SERVER_NAME } from "../../web/access-config.ts";
@@ -229,14 +230,14 @@ const approvalClassOf = (actionId: string): { approval_class?: string } => { try
 const traceUserId = (ids: TraceIds): string => "authority" in ids ? principalAccountId(ids.authority) : ids.userId;
 /** The group installation a DingTalk task came from, as admission recorded it in `source_json` (R6-3); null for any other task. */
 function isGroupSourced(source: PersonalRequestSource, installation: { conversationKind?: string } | null | undefined): boolean {
-  if (source.provider !== "dingtalk") return false;
+  if (source.provider !== "dingtalk" && !(source.provider === "routine" && source.schedule)) return false;
   const kind = installation?.conversationKind ?? source.installation?.conversationKind;
   // Fail closed: a channel task with an installation but no recorded kind (written before the kind was stored) counts as group.
   return kind === "group" || (kind === undefined && (installation != null || source.installation !== undefined));
 }
 function installationOfSource(source: PersonalRequestSource): { installationId: string; hostAccountId: string; conversationKind?: "direct" | "group" } | null {
   const ref = source.installation;
-  return source.provider === "dingtalk" && ref !== undefined && typeof ref.installationId === "string" && typeof ref.hostAccountId === "string" && ref.installationId !== "" && ref.hostAccountId !== ""
+  return (source.provider === "dingtalk" || source.provider === "routine" && source.schedule !== undefined) && ref !== undefined && typeof ref.installationId === "string" && typeof ref.hostAccountId === "string" && ref.installationId !== "" && ref.hostAccountId !== ""
     ? { installationId: ref.installationId, hostAccountId: ref.hostAccountId, ...(ref.conversationKind === undefined ? {} : { conversationKind: ref.conversationKind }) } : null;
 }
 /** The requester recorded at admission, for a run that is (re)started without the coordinator's options; undefined means the account itself. */
@@ -650,6 +651,8 @@ export class PersonalToolsService implements PersonalHttpService {
   readonly #rehearsal: boolean;
   readonly #traces: PersonalTraceStore | null;
   readonly #correlations = new Map<string, string>();
+  #scheduleConversations: ScheduleConversationDelivery | undefined;
+  #admitScheduleConversation: ((userId: string, input: { scheduleId: string; scheduledFor: number; agent: PersonalRequestAgent; input: string }) => Promise<string | null>) | undefined;
   #channelPublisher: ChannelPublisherPort | null = null;
   readonly #agentCalls: AgentCallCoordinator | null = null;
   readonly #callLimits: () => { maxChildrenPerTask: number; maxDepth: number };
@@ -1242,8 +1245,8 @@ export class PersonalToolsService implements PersonalHttpService {
     /** The group installation the task came from (trusted coordinator only); enables that installation's skill grants. */
     installation?: { installationId: string; hostAccountId: string; conversationKind?: "direct" | "group" };
     /** The ledger intake's correlation id (one per inbound message); recorded on the new task's source. */
-    correlationId?: string }): Promise<PersonalTaskView> {
-    if (input.source.provider !== "dingtalk" && input.source.provider !== "workbench") fail("INVALID_INPUT");
+    correlationId?: string; scheduleOrigin?: ScheduleOrigin }): Promise<PersonalTaskView> {
+    if (input.source.provider !== "dingtalk" && input.source.provider !== "workbench" && !(input.source.provider === "routine" && input.scheduleOrigin)) fail("INVALID_INPUT");
     if (input.correlationId !== undefined && !CORRELATION_ID.test(input.correlationId)) fail("INVALID_INPUT");
     if (this.#rehearsal) fail("UNAVAILABLE");
     let session: { key: string } | undefined;
@@ -1254,8 +1257,9 @@ export class PersonalToolsService implements PersonalHttpService {
     }
     return this.#admitAndStart(userId, { agent: input.agent, input: input.input, idempotencyKey: input.idempotencyKey }, () => ({ policy: input.policy, source: input.source }), session, input.resultDelivery, taskImages(input.images ?? []),
       {
+        ...(input.scheduleOrigin === undefined ? {} : { schedule: input.scheduleOrigin }),
         ...(input.requester === undefined ? {} : { requester: input.requester }),
-        ...(input.installation === undefined || input.source.provider !== "dingtalk" ? {} : { installation: input.installation }),
+        ...(input.installation === undefined || (input.source.provider !== "dingtalk" && !input.scheduleOrigin) ? {} : { installation: input.installation }),
         ...(input.correlationId === undefined ? {} : { correlationId: input.correlationId }),
       });
   }
@@ -1315,17 +1319,47 @@ export class PersonalToolsService implements PersonalHttpService {
   /**
    * Admits one scheduled occurrence as an ordinary personal task (same admission, policy, executor, approvals and trace).
    * The source is a `routine` source unique per occurrence, so a re-fire of the same (schedule, time) is a no-op replay.
-   * The task page is the only destination: nothing is published to a conversation.
+   * Conversation occurrences are admitted through the channel ledger; invalid bindings retain a task-page result.
    */
   async admitScheduledTask(userId: string, input: { scheduleId: string; scheduledFor: number; agent: PersonalRequestAgent; input: string }): Promise<PersonalTaskView> {
     if (this.#rehearsal) fail("UNAVAILABLE");
     if (!/^[0-9a-f-]{36}$/u.test(input.scheduleId) || !Number.isSafeInteger(input.scheduledFor)) fail("INVALID_INPUT");
     const occurrence = createHash("sha256").update(`${input.scheduleId}:${input.scheduledFor}`).digest("hex");
-    return this.#admitAndStart(userId, { agent: input.agent, input: input.input, idempotencyKey: occurrence }, (data) => {
+    const scheduled = this.schedules().occurrence(input.scheduleId, input.scheduledFor);
+    const bound = scheduled?.destination.kind === "conversation" ? scheduled.destination : null;
+    if (scheduled && !scheduled.schedule?.enabled) fail("UNAVAILABLE");
+    if (bound && this.#admitScheduleConversation) {
+      const requestId = await this.#admitScheduleConversation(userId, input);
+      if (requestId !== null) return this.task(userId, requestId);
+    }
+
+    const result = await this.#admitAndStart(userId, { agent: input.agent, input: input.input, idempotencyKey: occurrence }, (data) => {
       const policy = this.#resolveAgent(userId, data.agent);
       if (policy === null) fail("UNAVAILABLE");
       return { policy, source: { provider: "routine", connectionScope: `routine:${input.scheduleId}`, conversationId: userId, messageId: occurrence } };
-    }, undefined, undefined, undefined, { requester: { kind: "schedule", scheduleId: input.scheduleId } });
+    }, undefined, undefined, undefined, { requester: { kind: "schedule", scheduleId: input.scheduleId },
+      schedule: { scheduleId: input.scheduleId, scheduledFor: input.scheduledFor, userId },
+      ...(bound === null ? {} : { installation: { installationId: bound.installationId, hostAccountId: bound.hostAccountId, conversationKind: bound.conversationKind } }) });
+    if (scheduled) {
+      if (bound && !this.#admitScheduleConversation) this.schedules().recordDelivery(input.scheduleId, input.scheduledFor, "fallback:binding_invalid:channel_unavailable");
+      if (!bound) this.schedules().recordDelivery(input.scheduleId, input.scheduledFor, "delivered");
+      const outcome = this.schedules().occurrence(input.scheduleId, input.scheduledFor)?.deliveryOutcome;
+      if (outcome && outcome !== "pending" && this.schedules().deliveryNeedsTrace(input.scheduleId, input.scheduledFor)) {
+        this.recordChannelStep(userId, result.request.requestId, { kind: "channel.schedule_delivery", title: "定时任务投递结果", detail: { outcome } });
+        this.schedules().markDeliveryTraced(input.scheduleId, input.scheduledFor);
+      }
+    }
+    return result;
+  }
+
+  assertScheduleGroupOwner(record: import("./schedule-store.ts").ScheduleRecord, userId: string): void {
+    if (record.destination.kind !== "conversation" || record.destination.conversationKind !== "group") return;
+    if (!this.#scheduleConversations) throw new SelfExecutionError("self_schedule_forbidden", { reason: "not_shared_identity_owner" });
+    this.#scheduleConversations.assertGroupOwner(record.destination, userId);
+  }
+
+  setScheduleConversations(delivery: ScheduleConversationDelivery, admit: (userId: string, input: { scheduleId: string; scheduledFor: number; agent: PersonalRequestAgent; input: string }) => Promise<string | null>): void {
+    this.#scheduleConversations = delivery; this.#admitScheduleConversation = admit;
   }
 
   setChannelPublisher(publisher: ChannelPublisherPort | null): void { this.#channelPublisher = publisher; }
@@ -1428,7 +1462,7 @@ export class PersonalToolsService implements PersonalHttpService {
 
   /** Shared admission + start of createTask and admitChannelTask. `choose` supplies the policy and the immutable source. */
   async #admitAndStart(userId: string, input: PersonalTaskCreateInput,
-    choose: (data: PersonalTaskCreateInput) => { policy: PersonalTaskPolicy; source: PersonalRequestSource }, session?: { key: string }, resultDelivery?: ResultDeliveryHint, images?: readonly RuntimeImageAttachment[], options?: { deadlineCapAt?: number | null; requestId?: string; teamContext?: string; ingressContext?: InstallationRunContext; requester?: RunRequester; installation?: { installationId: string; hostAccountId: string; conversationKind?: "direct" | "group" }; correlationId?: string }): Promise<PersonalTaskView> {
+    choose: (data: PersonalTaskCreateInput) => { policy: PersonalTaskPolicy; source: PersonalRequestSource }, session?: { key: string }, resultDelivery?: ResultDeliveryHint, images?: readonly RuntimeImageAttachment[], options?: { schedule?: ScheduleOrigin; deadlineCapAt?: number | null; requestId?: string; teamContext?: string; ingressContext?: InstallationRunContext; requester?: RunRequester; installation?: { installationId: string; hostAccountId: string; conversationKind?: "direct" | "group" }; correlationId?: string }): Promise<PersonalTaskView> {
     // Resolved before the synchronous admit-reserve-submit step so a concurrent replay still sees the tracker.
     const target = this.#target(userId);
     const gate = await this.#gate(target);
@@ -1447,8 +1481,9 @@ export class PersonalToolsService implements PersonalHttpService {
       let request = this.#store.findAdmitted(userId, admission) ?? this.#store.admitRequest(userId, admission,
         undefined, { ...(options?.requestId === undefined ? {} : { requestId: options.requestId }),
           teamContext: options?.teamContext ?? this.#teamContextFor(userId, data),
+          ...(options?.schedule === undefined ? {} : { schedule: options.schedule }),
           // R6-3: the group installation rides in source_json, so a task resumed after a restart rebuilds its shared layers from the row.
-          ...(options?.installation === undefined || admission.source.provider !== "dingtalk" ? {} : { installation: options.installation }),
+          ...(options?.installation === undefined || (admission.source.provider !== "dingtalk" && !options?.schedule) ? {} : { installation: options.installation }),
           // Recorded on the new row only; a replay keeps the original correlation and requester.
           correlationId: options?.correlationId ?? newCorrelationId(), requester: requesterDetail(options?.requester ?? { kind: "account", accountId: userId }) as unknown as Record<string, unknown> });
       if (options?.ingressContext !== undefined) {
@@ -1483,7 +1518,7 @@ export class PersonalToolsService implements PersonalHttpService {
     try { return serializeTeamContext(team); } catch { throw new PersonalControlError("team_unavailable", "the team snapshot is invalid"); }
   }
 
-  #start(userId: string, request: PersonalAdmittedRequest, message: string, gateOpen: boolean, verified: boolean, gate: string = gateOpen ? "open" : "closed", session?: { key: string }, target: ExecTarget | "required" | null = null, resultDelivery?: ResultDeliveryHint, images?: readonly RuntimeImageAttachment[], options?: { deadlineCapAt?: number | null; requester?: RunRequester; installation?: { installationId: string; hostAccountId: string; conversationKind?: "direct" | "group" } }): void {
+  #start(userId: string, request: PersonalAdmittedRequest, message: string, gateOpen: boolean, verified: boolean, gate: string = gateOpen ? "open" : "closed", session?: { key: string }, target: ExecTarget | "required" | null = null, resultDelivery?: ResultDeliveryHint, images?: readonly RuntimeImageAttachment[], options?: { schedule?: ScheduleOrigin; deadlineCapAt?: number | null; requester?: RunRequester; installation?: { installationId: string; hostAccountId: string; conversationKind?: "direct" | "group" } }): void {
     const execution = this.#execution!;
     const ids = { userId, requestId: request.requestId };
     // Executor mode without a live session or without a passed boundary verification: the request stays admitted
@@ -1547,7 +1582,7 @@ export class PersonalToolsService implements PersonalHttpService {
         // gateOpen was true at this dispatch (the early return above), so a real executor-mode start is executor-verified.
         // A rehearsal start is read+write only if the boundary was verified too (`verified`), otherwise read-only.
         executorVerified: this.#inProcess === null && gateOpen && verified,
-        self: { userId, ownerDisplayName: request.agent.ownerAccountId === userId ? null : this.#ownerDisplayName?.(request.agent.ownerAccountId) ?? null, machinesAvailable: this.#machines !== undefined && !this.#rehearsal, implementedOperations: this.#implementedSelfOperations() },
+        self: { userId, ...(this.#scheduleConversations?.availability(request, userId) ?? { scheduleConversationKind: null }), ownerDisplayName: request.agent.ownerAccountId === userId ? null : this.#ownerDisplayName?.(request.agent.ownerAccountId) ?? null, machinesAvailable: this.#machines !== undefined && !this.#rehearsal, implementedOperations: this.#implementedSelfOperations() },
         ...(execution.loadAgent ? { load: execution.loadAgent } : {}),
         ...(teamContext === null ? {} : { team: teamContext }) });
       input = { ...built.input, ...(images?.length ? { attachments: images } : {}) }; tracked.maxWallSeconds = built.maxWallSeconds;
@@ -1557,7 +1592,7 @@ export class PersonalToolsService implements PersonalHttpService {
       let ingressWeb: InstallationWebAccess | null = null;
       let ingressActive = false;
       let ingressEpoch = 0;
-      if ((request.source.provider === "dingtalk" || inheritedIngress !== null) && installationRef !== null) {
+      if ((request.source.provider === "dingtalk" || request.source.schedule !== undefined || inheritedIngress !== null) && installationRef !== null) {
         const file = tenantRegistryFile(execution.paths, installationRef.hostAccountId);
         const registry = file === null ? null : Registry.openReadOnly(file);
         try {
@@ -1932,7 +1967,7 @@ export class PersonalToolsService implements PersonalHttpService {
             && this.#isUserEnabled(principalAccountId(tracked.authority)) && link.isLive(),
           beforeAccess: async access => {
             if (!(await this.#executionTrusted(tracked.target))) throw new Error("personal_knowledge_execution_untrusted");
-            if (request.source.provider === "dingtalk" || request.source.provider === "workbench") {
+            if (request.source.provider === "dingtalk" || request.source.schedule !== undefined || request.source.provider === "workbench") {
               if (!this.#channelPublisher?.protectKnowledge) throw new Error("personal_knowledge_visibility_unavailable");
               // Only a group installation's own bound knowledge bases are group-authorized; an access that cannot be
               // attributed to them (kbIds null) is treated as private.
@@ -1963,7 +1998,7 @@ export class PersonalToolsService implements PersonalHttpService {
         if (!host) throw new Error("personal_mcp_unavailable");
         try {
           // Public web lookups and the group's shared reads do not mark the conversation as containing private MCP data; the member's own servers do.
-          if (ownIds.length > 0 && (request.source.provider === "dingtalk" || request.source.provider === "workbench")) {
+          if (ownIds.length > 0 && (request.source.provider === "dingtalk" || request.source.schedule !== undefined || request.source.provider === "workbench")) {
             if (!this.#channelPublisher?.protectKnowledge) throw new Error("personal_mcp_unavailable");
             this.#channelPublisher.protectKnowledge(principalAccountId(tracked.authority), tracked.requestId);
           }
@@ -2073,6 +2108,8 @@ export class PersonalToolsService implements PersonalHttpService {
         // Self-knowledge of the tracked run. The subject Agent and initiator come from the tracked request, never from arguments.
         self: { invoke: async (operation, args, context) => {
           // Personal configuration/schedules/discovery are outside the group's shared authority.
+          // A run under the group's shared identity never manages schedules: they belong to the sharer, and the group owner's
+          // own (non-shared) task is where a group-delivering schedule is created.
           if (tracked.sharedPlugins !== null && !["describe", "send_dingtalk_message", "dingtalk_message_status"].includes(operation)) throw new SelfExecutionError("self_unavailable");
           const live = () => this.#store.readRequest(principalAccountId(tracked.authority), tracked.requestId);
           const usable = () => this.#selfUsable(tracked);
@@ -2120,7 +2157,7 @@ export class PersonalToolsService implements PersonalHttpService {
               ...(result !== null && operation === "schedule_create" && typeof result.next_run_at === "string" ? { next_run_at: result.next_run_at } : {}) });
             try {
               if (!(await usable()) || tracked.self === null) throw new SelfExecutionError("self_unavailable");
-              const result = await runScheduleOperation({ store: this.#store.schedules(), request: live(), userId: principalAccountId(tracked.authority), requestId: tracked.requestId, operation: operation as never, args, now: Date.now() });
+              const result = await runScheduleOperation({ store: this.#store.schedules(), ...(this.#scheduleConversations ? { conversations: this.#scheduleConversations } : {}), request: live(), userId: principalAccountId(tracked.authority), requestId: tracked.requestId, operation: operation as never, args, now: Date.now() });
               if (mutating) this.#note(tracked, "task.self_management", "定时任务已更新", detail(result));
               return result as never;
             } catch (error) {
@@ -2150,7 +2187,7 @@ export class PersonalToolsService implements PersonalHttpService {
             } catch { /* the owner scope is unreadable: describe stays without the MCP list */ }
           }
           return describeSelf({
-            ...tracked.self, owned, sourceProvider, ...(mcpServers === undefined ? {} : { mcpServers }),
+            ...tracked.self, ...(this.#scheduleConversations?.availability(request, principalAccountId(tracked.authority)) ?? { scheduleConversationKind: null }), owned, sourceProvider, ...(mcpServers === undefined ? {} : { mcpServers }),
             connectedAccounts: accountAwareness(),plugins:this.#runPluginAwareness(tracked),
             ownerDisplayName: owned ? null : tracked.self.ownerDisplayName,
             ...(tracked.latestRevision === null ? {} : { latestRevision: tracked.latestRevision }),
@@ -3047,11 +3084,13 @@ export class PersonalToolsService implements PersonalHttpService {
   #sharedMcpLayer(tracked: Tracked, request: PersonalAdmittedRequest): PersonalSharedMcpLayer | null {
     const port = this.#sharedMcp;
     const ref = tracked.installationRef;
-    if (port === undefined || ref === null || request.source.provider !== "dingtalk") return null;
+    if (port === undefined || ref === null || (request.source.provider !== "dingtalk" && !request.source.schedule)) return null;
     const requester = tracked.authority.requester;
-    if (requester.kind !== "channel_member") return null;
+    const senderSubjectId = requester.kind === "channel_member" ? requester.sender.subjectId
+      : requester.kind === "schedule" ? this.#scheduleConversations?.ports.ledger.findScheduleIntake(request.source.schedule!.scheduleId, request.source.schedule!.scheduledFor)?.sender.subjectId : undefined;
+    if (senderSubjectId === undefined) return null;
     try {
-      return port.forRun({ installation: ref, senderAccountId: principalAccountId(tracked.authority), senderSubjectId: requester.sender.subjectId });
+      return port.forRun({ installation: ref, senderAccountId: principalAccountId(tracked.authority), senderSubjectId });
     } catch {
       return null;
     }
@@ -3079,7 +3118,7 @@ export class PersonalToolsService implements PersonalHttpService {
   #sharedPluginLayer(tracked: Tracked, request: PersonalAdmittedRequest): PersonalSharedPluginLayer | null {
     const port = this.#sharedPlugins;
     const ref = tracked.installationRef;
-    if (port === undefined || ref === null || this.#rehearsal || request.source.provider !== "dingtalk" || tracked.authority.requester.kind !== "channel_member") return null;
+    if (port === undefined || ref === null || this.#rehearsal || (request.source.provider !== "dingtalk" && !request.source.schedule) || (tracked.authority.requester.kind !== "channel_member" && tracked.authority.requester.kind !== "schedule")) return null;
     return port.forRun({ installation: ref, senderAccountId: principalAccountId(tracked.authority) });
   }
 

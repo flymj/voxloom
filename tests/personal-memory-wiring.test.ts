@@ -169,3 +169,25 @@ test("a result completing after a forget is kept as an unknown-epoch record and 
   expect(store.memory().messageSourceEpoch(late.messageId)).toBeNull();
   expect(store.memory().learningSnapshot().messages.some(m => m.messageId === late.messageId)).toBe(false);
 });
+
+test('a scheduled group occurrence neither reads existing personal memory nor records new personal memory', async () => {
+  const w = await world(true);
+  await w.settle((await w.ask(A, w.agent1, ASK)).request.requestId, A);
+  const store = w.manager.open({ accountId: A, agentId: w.agent1.agentId });
+  const beforeMessages = store.listConversationMessages().length, beforeMemory = store.memory().list().length;
+  const count = w.runs.length;
+  const scheduleId = randomUUID();
+  const view = await w.service.admitChannelTask(A, {
+    source: { provider: 'routine', connectionScope: 'dingtalk:app:corp', conversationId: 'group', messageId: `schedule:${scheduleId}:1000` },
+    scheduleOrigin: { scheduleId, scheduledFor: 1000, userId: A }, requester: { kind: 'schedule', scheduleId },
+    installation: { installationId: 'group-installation', hostAccountId: 'platform', conversationKind: 'group' },
+    agent: { ownerAccountId: A, agentId: w.agent1.agentId, revision: w.agent1.revision }, input: '杭州的发布流水线用的什么部署方式？',
+    idempotencyKey: randomUUID(), policy: { revision: 1, catalogRevision: 1, actionIds: ['dws.doc.search'] },
+  });
+  await w.settle(view.request.requestId, A);
+  expect(w.runs).toHaveLength(count + 1);
+  expect(memoryBlock(w.runs[count]!)).toBeUndefined();
+  expect(store.listConversationMessages()).toHaveLength(beforeMessages);
+  expect(store.memory().list()).toHaveLength(beforeMemory);
+  expect(view.request.source).toMatchObject({ provider: 'routine' });
+});

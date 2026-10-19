@@ -721,7 +721,7 @@ describe("schema 10: workbench cards and owner decisions", () => {
   const card = (state: string) => JSON.stringify({ kind: "status", requestId: REQUEST, state, since: 1, step: "" });
   const REQUEST = randomUUID();
   test("schema version includes immutable ingress robot identity, the capability source and the correlation columns", () => {
-    expect(CHANNEL_LEDGER_SCHEMA_VERSION).toBe(15);
+    expect(CHANNEL_LEDGER_SCHEMA_VERSION).toBe(16);
   });
   test("a card travels with its delivery and is cleared with the body once sent", () => {
     const root = tmp(); const l = ledger(root);
@@ -912,7 +912,7 @@ describe("correlation (v13)", () => {
     expect(again.getIntake(intakeId)).toMatchObject({ inboxId: null, correlationId: intakeId, scopeKey: null });
     expect(again.listDeliveries({ intakeId })[0]!.correlationId).toBeNull();
     const db = raw(root);
-    expect(db.query("PRAGMA user_version").get()).toEqual({ user_version: 15 });
+    expect(db.query("PRAGMA user_version").get()).toEqual({ user_version: 16 });
     db.close();
   });
 });
@@ -939,7 +939,7 @@ describe("delivery attempts and trace marks (v14)", () => {
     again.recordDeliveryAttempt(queued.deliveryId, { attempt: 1, httpStatus: 200 });
     expect(again.listDeliveryAttempts({ deliveryId: queued.deliveryId })).toHaveLength(1);
     const db = raw(root);
-    expect(db.query("PRAGMA user_version").get()).toEqual({ user_version: 15 });
+    expect(db.query("PRAGMA user_version").get()).toEqual({ user_version: 16 });
     db.close();
   });
 
@@ -999,7 +999,7 @@ describe("generic park (v15)", () => {
     expect(again.getIntake(id)).toMatchObject({ outcome: "pending_binding", parkedAt: updated, parkReason: "unregistered", resumeCount: 0 });
     expect(again.getIntake(plain)).toMatchObject({ parkedAt: null, parkReason: null, resumeCount: 0 });
     const db = raw(root);
-    expect(db.query("PRAGMA user_version").get()).toEqual({ user_version: 15 });
+    expect(db.query("PRAGMA user_version").get()).toEqual({ user_version: 16 });
     db.close();
   });
 

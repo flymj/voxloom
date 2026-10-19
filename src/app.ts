@@ -1,3 +1,6 @@
+import { openScheduleDeliveryStore } from "./accounts/personal-tools/control-store.ts";
+import { ScheduleConversationDelivery, scheduleStreamFence } from "./accounts/personal-tools/schedule-conversation.ts";
+import { scheduleRegistryFacts } from "./accounts/personal-tools/schedule-registry.ts";
 import { createPersonalReplyReactionHandler } from "./dispatch/personal-reply-reaction.ts";
 import { featureEnabled, providerEnabled } from "./config/features.ts";
 import { createAccountStreamSendPort } from "./dispatch/account-stream-routing.ts";
@@ -201,6 +204,25 @@ export function createAppStreamDeliveryPump(options: Omit<StreamDeliveryPumpPort
       }]);
     },
   });
+}
+
+/** Open only for scheduled streams; a missing/unreadable control store fails closed. */
+function createScheduleStreamFence(paths: VoxLoomPaths, registry: Registry, ledger: ChannelTaskLedger): ReturnType<typeof scheduleStreamFence> {
+  const call = <T>(run: (fence: ReturnType<typeof scheduleStreamFence>) => T): T => {
+    const handle = openScheduleDeliveryStore(paths.root);
+    try {
+      const traces = new PersonalTraceStore(paths.root, { readonly: true });
+      return run(scheduleStreamFence(new ScheduleConversationDelivery({ ledger, store: handle.store, ...scheduleRegistryFacts(paths, registry),
+        trace: (userId, requestId, outcome) => traces.append(userId, requestId, [{ at: Date.now(), origin: "host", level: "info", kind: "channel.schedule_delivery", title: "定时任务投递结果", detail: { outcome } }]) })));
+    } finally { handle.close(); }
+  };
+  return {
+    matches: record => ledger.getIntake(record.intakeId)?.scheduleOrigin !== undefined,
+    allowed: record => { try { return call(f => f.allowed(record)); } catch { return false; } },
+    before: (record, key) => { try { return call(f => f.before(record, key)); } catch { return false; } },
+    sent: (record, key, terminal) => call(f => f.sent(record, key, terminal)),
+    failed: (record, code) => call(f => f.failed(record, code)),
+  };
 }
 
 const WORKSPACE_MAINTENANCE_MS = 60 * 60 * 1_000;
@@ -950,7 +972,14 @@ export class AppHost {
       const providerRegistered = (provider: string): boolean =>
         provider === "chat" ? chatRegistered : providerEnabled(provider);
       channels = new ChannelRouter({
-        dingtalk: new DingTalkAdapter({ ...adapterOptions, taskCardVerdict, streams: streamReceipts }),
+        dingtalk: new DingTalkAdapter({ ...adapterOptions, taskCardVerdict, streams: streamReceipts,
+          streamDeliveryAllowed: streamId => {
+            if (channelLedger === null) return true;
+            const record = channelLedger.streamRecord(streamId);
+            if (record === null || channelLedger.getIntake(record.intakeId)?.scheduleOrigin === undefined) return true;
+            return createScheduleStreamFence(paths, registry, channelLedger).allowed(record);
+          },
+        }),
         ...(featureEnabled("channel:feishu") ? { feishu: new FeishuAdapter(adapterOptions) } : {}),
         ...(featureEnabled("channel:pzone") ? { pzone: new PzoneAdapter({ ...adapterOptions, cursors: registry }) } : {}),
         ...(chatRegistered ? { chat: chatAdapter } : {}),
@@ -1251,6 +1280,7 @@ export class AppHost {
             finalBody: (id) => log.finalBody(taskLogId(id)),
           },
           send,
+          scheduleFence: createScheduleStreamFence(paths, registry, ledger),
           replyStarted: (record, window) => replyReactions?.stream(record, window) ?? Promise.resolve(),
           // A workbench conversation's stream is a live preview of the answer; its stored messages are delivered separately.
           preview: (record) => ledger.getIntake(record.intakeId)?.provider === "workbench",

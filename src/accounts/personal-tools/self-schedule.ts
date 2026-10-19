@@ -1,9 +1,10 @@
+import type { ScheduleConversationDelivery } from "./schedule-conversation.ts";
 /**
  * agent_self.schedule_* on the parent. The initiator (the schedule owner), the Agent and the creating request come from
  * the tracked run; the arguments only carry schedule content and a schedule id that must belong to the initiator.
  */
 import type { PersonalTaskRequest } from "./model.ts";
-import { describeSchedule, isoWithZone, PersonalScheduleError, type PersonalScheduleStore, type ScheduleRecord } from "./schedule-store.ts";
+import { describeSchedule, isoWithZone, scheduleDestinationView, PersonalScheduleError, type PersonalScheduleStore, type ScheduleDestination, type ScheduleRecord } from "./schedule-store.ts";
 import {
   SelfExecutionError, scheduleCreateArgsSchema, scheduleHistoryArgsSchema, scheduleRevisionArgsSchema, scheduleUpdateArgsSchema,
   type ScheduleOperation,
@@ -14,18 +15,13 @@ const state = (record: ScheduleRecord) => ({ schedule_id: record.scheduleId, rev
 
 function mapStoreError(error: unknown): never {
   if (error instanceof PersonalScheduleError) {
-    if (error.code === "not_found") throw new SelfExecutionError("self_unavailable"); // a foreign id looks exactly like a missing one
+    if (error.code === "not_found") throw new SelfExecutionError("self_schedule_not_found"); // scoped store treats foreign, deleted and missing ids identically
     if (error.code === "stale") throw new SelfExecutionError("self_stale_revision", error.currentRevision === undefined ? undefined : { current_revision: error.currentRevision });
     if (error.code === "schedule_limit") throw new SelfExecutionError("self_schedule_limit");
     throw new SelfExecutionError("self_invalid_input");
   }
   if (error instanceof SelfExecutionError) throw error;
   throw new SelfExecutionError("self_failed");
-}
-/** Conversation delivery needs a channel-ledger intake an occurrence does not have; only the task page is supported. */
-function destinationOf(value: "task_page" | "conversation" | undefined): { kind: "task_page" } {
-  if (value === "conversation") throw new SelfExecutionError("self_unavailable");
-  return { kind: "task_page" };
 }
 function parse<T>(schema: { safeParse(value: unknown): { success: true; data: T } | { success: false } }, args: unknown): T {
   const parsed = schema.safeParse(args);
@@ -35,6 +31,7 @@ function parse<T>(schema: { safeParse(value: unknown): { success: true; data: T 
 
 export async function runScheduleOperation(input: {
   store: PersonalScheduleStore;
+  conversations?: ScheduleConversationDelivery;
   request: Pick<PersonalTaskRequest, "source" | "agent">;
   userId: string;
   requestId: string;
@@ -43,7 +40,26 @@ export async function runScheduleOperation(input: {
   now: number;
 }): Promise<Record<string, unknown>> {
   const { store, request, userId, now } = input;
-  if (request.source.provider === "routine") throw new SelfExecutionError("self_scheduled_run");
+  const destinationOf = (value: "task_page" | "conversation" | undefined): ScheduleDestination => {
+    if (value !== "conversation") return { kind: "task_page" };
+    if (input.conversations) return input.conversations.bind(request, userId, input.requestId, now);
+    throw new SelfExecutionError("self_destination_unsupported", { reason: request.source.schedule ? "scheduled_run" : request.source.provider === "dingtalk" && request.source.installation && !request.source.installation.conversationKind ? "legacy_source" : "no_conversation_source", supported: ["task_page"] });
+  };
+  if (request.source.provider === "routine" || request.source.schedule) {
+    const args = input.args as { destination?: unknown; patch?: { destination?: unknown } } | null;
+    if (args?.destination === "conversation" || args?.patch?.destination === "conversation") destinationOf("conversation");
+    throw new SelfExecutionError("self_scheduled_run");
+  }
+  // Changing where or whether a group schedule posts needs the group's shared identity; pausing or deleting one's own
+  // schedule only stops delivery and stays open to its owner even after the shared identity moved.
+  const authorize = (scheduleId: string): void => {
+    const row = store.get(userId, scheduleId);
+    if (!row) throw new SelfExecutionError("self_schedule_not_found");
+    if (row.destination.kind === "conversation" && row.destination.conversationKind === "group") {
+      if (!input.conversations) throw new SelfExecutionError("self_schedule_forbidden", { reason: "not_shared_identity_owner" });
+      input.conversations.assertGroupOwner(row.destination, userId);
+    }
+  };
   try {
     switch (input.operation) {
       case "schedule_create": {
@@ -51,12 +67,14 @@ export async function runScheduleOperation(input: {
         const destination = destinationOf(args.destination);
         const created = store.create({ userId, ownerAccountId: request.agent.ownerAccountId, agentId: request.agent.agentId, message: args.message,
           schedule: args.schedule, destination, createdFromRequestId: input.requestId, now });
-        return { schedule_id: created.scheduleId, next_run_at: when(created), summary: describeSchedule(created), destination: created.destination, revision: created.revision };
+        return { schedule_id: created.scheduleId, next_run_at: when(created), summary: describeSchedule(created), destination: scheduleDestinationView(created.destination), revision: created.revision };
       }
       case "schedule_list":
-        return { schedules: store.list(userId).map(row => ({ schedule_id: row.scheduleId, revision: row.revision, enabled: row.enabled, summary: describeSchedule(row), next_run_at: when(row), message: row.message.slice(0, 200) })) };
+        return { schedules: store.list(userId).map(row => ({ schedule_id: row.scheduleId, revision: row.revision, enabled: row.enabled, summary: describeSchedule(row), next_run_at: when(row), message: row.message.slice(0, 200), destination: scheduleDestinationView(row.destination), last_delivery_outcome: store.listRuns(userId, row.scheduleId, 1)[0]?.deliveryOutcome ?? "pending" })) };
       case "schedule_update": {
         const args = parse(scheduleUpdateArgsSchema, input.args);
+        // Moving a group schedule back to the task page only stops group posts; every other change needs the shared identity.
+        if (args.patch.destination !== "task_page") authorize(args.schedule_id);
         const destination = args.patch.destination === undefined ? undefined : destinationOf(args.patch.destination);
         return state(store.update(userId, args.schedule_id, args.expected_revision, {
           ...(args.patch.message === undefined ? {} : { message: args.patch.message }),
@@ -65,14 +83,14 @@ export async function runScheduleOperation(input: {
         }, now));
       }
       case "schedule_pause": { const args = parse(scheduleRevisionArgsSchema, input.args); return state(store.setEnabled(userId, args.schedule_id, args.expected_revision, false, now)); }
-      case "schedule_resume": { const args = parse(scheduleRevisionArgsSchema, input.args); return state(store.setEnabled(userId, args.schedule_id, args.expected_revision, true, now)); }
+      case "schedule_resume": { const args = parse(scheduleRevisionArgsSchema, input.args); authorize(args.schedule_id); return state(store.setEnabled(userId, args.schedule_id, args.expected_revision, true, now)); }
       case "schedule_delete": { const args = parse(scheduleRevisionArgsSchema, input.args); return state(store.remove(userId, args.schedule_id, args.expected_revision, now)); }
       case "schedule_history": {
         const args = parse(scheduleHistoryArgsSchema, input.args);
-        if (store.get(userId, args.schedule_id) === null) throw new SelfExecutionError("self_unavailable");
+        if (store.get(userId, args.schedule_id) === null) throw new SelfExecutionError("self_schedule_not_found");
         const zone = store.get(userId, args.schedule_id)!.timezone;
         return { schedule_id: args.schedule_id, runs: store.listRuns(userId, args.schedule_id, args.limit ?? 20).map(run => ({
-          scheduled_for: isoWithZone(run.scheduledFor, zone), outcome: run.outcome, reason: run.reason, request_id: run.requestId })) };
+          scheduled_for: isoWithZone(run.scheduledFor, zone), outcome: run.outcome, reason: run.reason, request_id: run.requestId, delivery_outcome: run.deliveryOutcome ?? "pending" })) };
       }
     }
   } catch (error) { return mapStoreError(error); }

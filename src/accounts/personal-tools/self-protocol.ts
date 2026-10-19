@@ -1,3 +1,4 @@
+import { scheduleDestinationViewSchema } from "./schedule-store.ts";
 import { pluginAwarenessSchema } from "../../skills/plugin-skills.ts";
 import { z } from "zod";
 import { agentCreateObjectSchema } from "../../domain.ts";
@@ -19,13 +20,15 @@ export interface SelfExecutionPort {
 export const SELF_ERROR_CODES = [
   'self_channel_unavailable', 'self_channel_conflict', 'self_channel_limit', 'self_channel_private_result',
   "self_invalid_input", "self_not_owner", "self_scheduled_run", "self_delegated_run", "self_stale_revision", "self_model_unavailable",
-  "self_unavailable", "self_schedule_limit", "self_mcp_server_unknown", "self_mcp_not_authenticated", "self_mcp_upstream_unavailable", "self_cancelled", "self_timed_out", "self_failed",
+  "self_destination_unsupported", "self_schedule_forbidden", "self_schedule_not_found", "self_unavailable", "self_schedule_limit", "self_mcp_server_unknown", "self_mcp_not_authenticated", "self_mcp_upstream_unavailable", "self_cancelled", "self_timed_out", "self_failed",
 ] as const;
+/** The link transports fixed codes only; these preserve the closed destination reason set without arbitrary error data. */
+export const SELF_DESTINATION_LINK_CODES = ["self_destination_unsupported_no_conversation_source", "self_destination_unsupported_scheduled_run", "self_destination_unsupported_legacy_source"] as const;
 export type SelfErrorCode = (typeof SELF_ERROR_CODES)[number];
 
 /** Fixed codes only: never attach causes, paths or identifiers. */
 export class SelfExecutionError extends Error {
-  constructor(readonly code: SelfErrorCode, readonly details?: { current_revision?: number }) { super(code); this.name = "SelfExecutionError"; }
+  constructor(readonly code: SelfErrorCode, readonly details?: { current_revision?: number; reason?: "no_conversation_source" | "scheduled_run" | "legacy_source" | "not_shared_identity_owner"; supported?: ("task_page" | "conversation")[] }) { super(code); this.name = "SelfExecutionError"; }
 }
 
 export const selfDescribeArgsSchema = z.object({}).strict();
@@ -126,14 +129,14 @@ export const selfUpdateConfigResultSchema = z.union([selfUpdateConfigAppliedSche
 export const AWAITING_APPROVAL_MESSAGE = "该变更会扩大 Agent 的能力，尚未写入。已请求所有者在任务页确认（10 分钟内有效）；在确认之前不要声称已生效，也不要重复提交相同的变更。";
 const iso = z.string().min(20).max(40);
 export const scheduleCreateResultSchema = z.object({
-  schedule_id: scheduleId, next_run_at: iso.nullable(), summary: z.string().max(400), destination: z.object({ kind: z.literal("task_page") }).strict(), revision: z.number().int().min(1),
+  schedule_id: scheduleId, next_run_at: iso.nullable(), summary: z.string().max(400), destination: scheduleDestinationViewSchema, revision: z.number().int().min(1),
 }).strict();
 export const scheduleStateResultSchema = z.object({ schedule_id: scheduleId, revision: z.number().int().min(1), enabled: z.boolean(), next_run_at: iso.nullable() }).strict();
 export const scheduleListResultSchema = z.object({ schedules: z.array(z.object({
-  schedule_id: scheduleId, revision: z.number().int().min(1), enabled: z.boolean(), summary: z.string().max(400), next_run_at: iso.nullable(), message: z.string().max(200),
+  schedule_id: scheduleId, revision: z.number().int().min(1), enabled: z.boolean(), summary: z.string().max(400), next_run_at: iso.nullable(), message: z.string().max(200), destination: scheduleDestinationViewSchema, last_delivery_outcome: z.string().max(128),
 }).strict()).max(20) }).strict();
 export const scheduleHistoryResultSchema = z.object({ schedule_id: scheduleId, runs: z.array(z.object({
-  scheduled_for: iso, outcome: z.enum(["pending", "created", "skipped"]), reason: z.string().max(64).nullable(), request_id: z.string().max(128).nullable(),
+  scheduled_for: iso, outcome: z.enum(["pending", "created", "skipped"]), reason: z.string().max(64).nullable(), request_id: z.string().max(128).nullable(), delivery_outcome: z.string().max(128),
 }).strict()).max(20) }).strict();
 export const scheduleResultSchemas = {
   schedule_create: scheduleCreateResultSchema, schedule_list: scheduleListResultSchema, schedule_update: scheduleStateResultSchema, schedule_pause: scheduleStateResultSchema,

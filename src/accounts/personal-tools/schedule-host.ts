@@ -1,3 +1,4 @@
+import { ScheduleAdmissionPending } from "./schedule-conversation.ts";
 /**
  * Fires due personal schedules as ordinary personal tasks. A 1 s poll with one tick in flight; the store advances each
  * schedule when it materializes the occurrence, and PRIMARY KEY(schedule_id, scheduled_for) keeps re-firing idempotent.
@@ -76,6 +77,6 @@ export class PersonalScheduleHost {
       // Idempotent on (scheduleId, scheduledFor): a replay after a crash between admission and resolve returns the same task.
       const { requestId } = await this.#o.admit(schedule.userId, { scheduleId, scheduledFor, agent: { ...ref, revision: listed.revision }, input: schedule.message });
       return store.resolveRun(scheduleId, scheduledFor, "created", { requestId }, now) ? "created" : "recorded";
-    } catch { return skip("admission_failed"); }
+    } catch (error) { return error instanceof ScheduleAdmissionPending ? "recorded" : skip("admission_failed"); }
   }
 }
