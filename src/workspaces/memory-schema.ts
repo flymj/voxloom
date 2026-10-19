@@ -133,6 +133,26 @@ const MEMORY_TABLES = `
     created_at INTEGER NOT NULL,
     PRIMARY KEY(inbox_id,candidate_id)
   );
+  -- Workspace 27 (M3): where an entry's text was disclosed in a retained receipt (ids only). A forget moves these rows into
+  -- forget_disclosure_exclusions, which outlive the erased receipt rows so the other store's copy stays out of the context.
+  CREATE TABLE IF NOT EXISTS memory_disclosures(
+    candidate_id TEXT NOT NULL,
+    installation_id TEXT NOT NULL,
+    inbox_id TEXT NOT NULL,
+    runtime_run_id TEXT NOT NULL,
+    recorded_at INTEGER NOT NULL,
+    PRIMARY KEY(candidate_id,installation_id,inbox_id)
+  );
+  CREATE TABLE IF NOT EXISTS forget_disclosure_exclusions(
+    inbox_id TEXT NOT NULL,
+    installation_id TEXT NOT NULL,
+    runtime_run_id TEXT NOT NULL,
+    forget_id TEXT NOT NULL,
+    forget_epoch INTEGER NOT NULL,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY(inbox_id,installation_id,forget_id)
+  );
+  CREATE INDEX IF NOT EXISTS idx_forget_disclosure_epoch ON forget_disclosure_exclusions(forget_epoch);
   CREATE TABLE IF NOT EXISTS memory_audit_events(
     sequence INTEGER PRIMARY KEY AUTOINCREMENT,
     action TEXT NOT NULL,
@@ -145,6 +165,7 @@ const MEMORY_TABLES = `
     detail_json TEXT NOT NULL DEFAULT '{}',
     created_at INTEGER NOT NULL
   );
+  CREATE INDEX IF NOT EXISTS idx_memory_audit_action ON memory_audit_events(action,candidate_id);
 `;
 
 function columns(db: Database, table: string): Set<string> {

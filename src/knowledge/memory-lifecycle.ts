@@ -388,6 +388,8 @@ export class MemoryLifecycleService {
    * the ids of the erased entries, so rows migrated in from a DM installation are forgotten at their source too.
    */
   static readonly forgetPropagators = new Map<string, (candidateIds: readonly string[]) => void>();
+  /** M4: a forget of a sealed (migrated-out) row in an installation store, by that installation id; forwards the ids to the person's store. */
+  static readonly sourceForgetPropagators = new Map<string, Map<string, (candidateIds: readonly string[]) => void>>();
   static onLearningGate: ((sourceForgetEpoch: number | null, currentEpoch: number) => void) | undefined;
 
   constructor(db: Database, installationId: string, now: () => number, shortCode: (db: Database) => string) {
@@ -420,6 +422,11 @@ export class MemoryLifecycleService {
       const messageIds = this.#exclusions(epoch);
       const inboxIds = new Set<string>();
       const runtimeRunIds = new Set<string>();
+      // M3: receipts that disclosed a forgotten entry; they stay excluded after the receipt rows themselves are gone.
+      for (const row of this.#db.query("SELECT inbox_id,runtime_run_id FROM forget_disclosure_exclusions WHERE forget_epoch<=?").all(epoch) as Array<{ inbox_id: string; runtime_run_id: string }>) {
+        inboxIds.add(row.inbox_id);
+        runtimeRunIds.add(row.runtime_run_id);
+      }
       const find = this.#db.query("SELECT inbox_id, runtime_run_id FROM conversation_messages WHERE message_id=?");
       for (const id of messageIds) {
         const row = find.get(id) as { inbox_id: string | null; runtime_run_id: string | null } | null;
@@ -566,7 +573,7 @@ export class MemoryLifecycleService {
    * this store holds an active tombstone for its text (a withdrawn body is not
    * resurrected). Short codes are allocated here. Idempotent.
    */
-  importMigratedRows(rows: readonly CandidateRow[], from: { installationId: string }): { copied: string[]; skipped: number } {
+  importMigratedRows(rows: readonly CandidateRow[], from: { installationId: string; migrationId?: string }): { copied: string[]; skipped: number } {
     return this.#db.transaction(() => {
       const copied: string[] = [];
       let skipped = 0;
@@ -576,6 +583,7 @@ export class MemoryLifecycleService {
         const tombstone = this.#tombstoneVerdict(tombstoneKey(row.title, row.content), row.origin, "group", null);
         if (exists !== null || tombstone.verdict !== "clear" || (row.status !== "active" && row.status !== "pending") || row.scope !== "group") {
           skipped += 1;
+          if (exists === null) this.#audit("migration.import_skipped", "applied", { candidateId: row.candidate_id, detail: { migration_id: from.migrationId ?? null, from_installation_id: from.installationId } });
           continue;
         }
         const values: Record<string, unknown> = { ...row, short_code: this.#shortCode(this.#db) };
@@ -584,7 +592,7 @@ export class MemoryLifecycleService {
           .run(...names.map(name => values[name] as never));
         if (row.status === "active") this.#insertTerms(row.candidate_id, row.title, row.content);
         copied.push(row.candidate_id);
-        this.#audit("migration.imported", "applied", { candidateId: row.candidate_id, detail: { from_installation_id: from.installationId } });
+        this.#audit("migration.imported", "applied", { candidateId: row.candidate_id, detail: { migration_id: from.migrationId ?? null, from_installation_id: from.installationId } });
       }
       if (copied.length > 0) {
         this.#audit("migration.direct_installation_in", "applied", { detail: { from_installation_id: from.installationId, copied: copied.length, skipped } });
@@ -594,24 +602,70 @@ export class MemoryLifecycleService {
   }
 
   /**
-   * M4: after a copy, the source rows are sealed. A sealed row is `retired` (invisible to listVisible, retrieval and dedup, never
-   * re-migrated) and carries a `migration.sealed` audit row naming the target; `restore` refuses it, so turning the personal-memory
-   * feature off can never re-activate content that now lives, and may be forgotten, in the personal store.
+   * M4 (seal first): selects the migratable rows and seals them in ONE source transaction, so a concurrent forget either precedes the
+   * selection (the row is not offered) or follows the seal (the forget is replayed onto the target). A sealed row is `retired`
+   * (invisible to listVisible, retrieval and dedup, never re-migrated) and carries a `migration.sealed` audit row naming the target
+   * and the migration; `restore` refuses it. The audit keeps the original status/revision (never the text) so an interrupted import
+   * can be finished from the sealed rows alone. Returns the sealed candidate ids.
    */
-  sealMigratedOut(candidateIds: readonly string[], target: { installationId: string }): string[] {
+  sealForMigration(target: { installationId: string }, migrationId: string): string[] {
     return this.#db.transaction(() => {
       const sealed: string[] = [];
       const now = this.#now();
-      for (const id of candidateIds) {
-        const row = this.#db.query("SELECT * FROM dynamic_candidates WHERE candidate_id=? AND scope='group'").get(id) as CandidateRow | null;
-        if (row === null || (row.status !== "active" && row.status !== "pending")) continue;
+      for (const row of this.migratableRows()) {
         this.#db.query("UPDATE dynamic_candidates SET status='retired',deactivated_at=?,revision=revision+1,updated_at=? WHERE candidate_id=?")
-          .run(now, now, id);
-        this.#db.query("DELETE FROM dynamic_terms WHERE candidate_id=?").run(id);
-        this.#audit("migration.sealed", "applied", { candidateId: id, detail: { to_installation_id: target.installationId, target_candidate_id: id } });
-        sealed.push(id);
+          .run(now, now, row.candidate_id);
+        this.#db.query("DELETE FROM dynamic_terms WHERE candidate_id=?").run(row.candidate_id);
+        this.#audit("migration.sealed", "applied", { candidateId: row.candidate_id, detail: {
+          migration_id: migrationId, to_installation_id: target.installationId, target_candidate_id: row.candidate_id,
+          original_status: row.status, original_revision: row.revision, original_deactivated_at: row.deactivated_at, original_updated_at: row.updated_at,
+        } });
+        sealed.push(row.candidate_id);
       }
       return sealed;
+    }).immediate();
+  }
+
+  /**
+   * Sealed rows that were handed to `targetInstallationId`, with the source status now and the row as it was before sealing
+   * (importable). One indexed audit query joined to the candidate rows.
+   */
+  sealedOutFor(targetInstallationId: string): Array<{ candidateId: string; migrationId: string | null; sourceStatus: string; row: CandidateRow }> {
+    const rows = this.#db.query(`SELECT a.candidate_id AS candidate_id, a.detail_json AS detail_json, c.* FROM memory_audit_events a
+      JOIN dynamic_candidates c ON c.candidate_id=a.candidate_id
+      WHERE a.action='migration.sealed' AND a.outcome='applied' ORDER BY a.sequence`).all() as Array<CandidateRow & { detail_json: string }>;
+    const found: Array<{ candidateId: string; migrationId: string | null; sourceStatus: string; row: CandidateRow }> = [];
+    for (const raw of rows) {
+      const { detail_json, ...row } = raw;
+      const detail = JSON.parse(detail_json) as { to_installation_id?: string; migration_id?: string | null; original_status?: string;
+        original_revision?: number; original_deactivated_at?: number | null; original_updated_at?: number };
+      if (detail.to_installation_id !== targetInstallationId) continue;
+      const original = { ...row } as CandidateRow;
+      if (detail.original_status === "active" || detail.original_status === "pending") original.status = detail.original_status;
+      if (typeof detail.original_revision === "number") original.revision = detail.original_revision;
+      if (detail.original_deactivated_at !== undefined) original.deactivated_at = detail.original_deactivated_at;
+      if (typeof detail.original_updated_at === "number") original.updated_at = detail.original_updated_at;
+      found.push({ candidateId: row.candidate_id, migrationId: detail.migration_id ?? null, sourceStatus: row.status, row: original });
+    }
+    return found;
+  }
+
+  /** Personal store side: for each id, whether it is already here (any status) or its import was withheld on purpose. */
+  migrationResolved(candidateIds: readonly string[]): Map<string, { status: string | null; skipped: boolean }> {
+    const result = new Map<string, { status: string | null; skipped: boolean }>();
+    const statusOf = this.#db.query("SELECT status FROM dynamic_candidates WHERE candidate_id=?");
+    const skippedAudit = this.#db.query("SELECT 1 FROM memory_audit_events WHERE action='migration.import_skipped' AND candidate_id=? LIMIT 1");
+    for (const id of candidateIds) {
+      const row = statusOf.get(id) as { status: string } | null;
+      result.set(id, { status: row?.status ?? null, skipped: skippedAudit.get(id) !== null });
+    }
+    return result;
+  }
+
+  /** Withholds sealed rows from the import (their source was forgotten): resolved without a copy, audited without text. */
+  recordImportSkipped(candidateIds: readonly string[], from: { installationId: string; migrationId: string | null }): void {
+    this.#db.transaction(() => {
+      for (const id of candidateIds) this.#audit("migration.import_skipped", "applied", { candidateId: id, detail: { migration_id: from.migrationId, from_installation_id: from.installationId, reason: "source_forgotten" } });
     }).immediate();
   }
 
@@ -1232,6 +1286,10 @@ export class MemoryLifecycleService {
       promptInboxes.add(ref.inbox_id);
     }
     this.#db.query("DELETE FROM memory_prompt_refs WHERE candidate_id=?").run(target.candidate_id);
+    // M3: the durable link to every other store's copy of a receipt that disclosed this entry (the rows carry ids only).
+    this.#db.query(`INSERT OR IGNORE INTO forget_disclosure_exclusions(inbox_id,installation_id,runtime_run_id,forget_id,forget_epoch,created_at)
+      SELECT inbox_id,installation_id,runtime_run_id,?,?,? FROM memory_disclosures WHERE candidate_id=?`).run(forgetId, epoch, now, target.candidate_id);
+    this.#db.query("DELETE FROM memory_disclosures WHERE candidate_id=?").run(target.candidate_id);
     // Registry copies of those prompts (outbound body, finalized card) are
     // redacted through mode A: the command carries inbox IDs only.
     if (promptInboxes.size > 0) {
@@ -1318,6 +1376,12 @@ export class MemoryLifecycleService {
   #propagateForget(candidateIds: readonly string[]): void {
     if (candidateIds.length === 0) return;
     try { MemoryLifecycleService.forgetPropagators.get(this.#installationId)?.(candidateIds); } catch { /* best effort; re-migration reconciles */ }
+    const targets = MemoryLifecycleService.sourceForgetPropagators.get(this.#installationId);
+    if (targets !== undefined) {
+      for (const [targetId, hook] of [...targets]) {
+        try { hook(candidateIds); } catch { targets.delete(targetId); /* closed or unreachable target; the repair on the next DM open reconciles */ }
+      }
+    }
   }
 
   #reportSources(row: CandidateRow, forgetId: string, epoch: number, now: number): void {
@@ -1410,6 +1474,19 @@ export class MemoryLifecycleService {
   recordPromptRef(inboxId: string, candidateIds: readonly string[]): void {
     const insert = this.#db.query("INSERT OR IGNORE INTO memory_prompt_refs(inbox_id,candidate_id,created_at) VALUES(?,?,?)");
     for (const id of candidateIds) insert.run(inboxId, id, this.#now());
+  }
+
+  /**
+   * M3: a retained receipt rendered these entries' content. Recorded in this store (ids only) so a later forget can exclude the
+   * receipt's copies in other stores (the DM installation workspace) even after the receipt rows here are erased.
+   */
+  recordDisclosure(candidateIds: readonly string[], where: { installationId: string; inboxId: string; runtimeRunId?: string }): void {
+    if (candidateIds.length === 0) return;
+    const insert = this.#db.query("INSERT OR IGNORE INTO memory_disclosures(candidate_id,installation_id,inbox_id,runtime_run_id,recorded_at) VALUES(?,?,?,?,?)");
+    const runId = where.runtimeRunId ?? `control:${where.inboxId}`;
+    this.#db.transaction(() => {
+      for (const id of new Set(candidateIds)) insert.run(id, where.installationId, where.inboxId, runId, this.#now());
+    })();
   }
 
   // ---- member settings (M2-c) ----

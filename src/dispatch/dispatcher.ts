@@ -66,7 +66,7 @@ import {
 } from "../knowledge/context.ts";
 import { DynamicKnowledgeService } from "../knowledge/dynamic-service.ts";
 import { handleMemoryCommand, memberSettingsInstruction } from "../knowledge/memory-commands.ts";
-import { migrateDirectInstallationMemory, personalMemoryMarker, type PersonalMemoryKey } from "../knowledge/personal-memory.ts";
+import { migrateDirectInstallationMemory, personalMemoryMarker, repairDirectInstallationMemory, type PersonalMemoryKey } from "../knowledge/personal-memory.ts";
 import {
   ForegroundMemoryInjection,
   MEMORY_SECTIONS_SLOT,
@@ -1004,6 +1004,11 @@ export class Dispatcher {
           // Host-rendered control text: current epoch, with C5 references (the refs name entries of `memoryStore`).
           memoryStore.retainAssistantMessage({ ...controlMessage, sourceForgetEpoch: memoryStore.memory().forgetEpoch(), memoryRefs: command.memoryRefs });
           if (personalStore !== undefined) workspace?.retainAssistantMessage({ ...controlMessage, sourceForgetEpoch: workspace.memory().forgetEpoch() });
+          // M3: the receipt's copy in the installation workspace has its own message id; record the link in the personal store so a
+          // later forget keeps that copy out of the context after the personal-side receipt rows are gone.
+          if (personalStore !== undefined && command.memoryRefs.length > 0) {
+            personalStore.memory().recordDisclosure(command.memoryRefs, { installationId: installation.installationId, inboxId: inbox.inboxId, runtimeRunId: controlMessage.runtimeRunId });
+          }
           workspace?.markInboundMessageReplied(inbox.inboxId);
           personalStore?.markInboundMessageReplied(inbox.inboxId);
           this.#registry.completeInbox(inbox.inboxId);
@@ -1837,6 +1842,9 @@ export class Dispatcher {
         // registry card; record the reference (IDs only) so a forget can
         // redact that registry copy without adding a chat message.
         memoryStore.memory().recordPromptRef(inbox.inboxId, [candidate.candidateId]);
+        if (personalStore !== undefined) {
+          personalStore.memory().recordDisclosure([candidate.candidateId], { installationId: installation.installationId, inboxId: inbox.inboxId });
+        }
       }
       const deliveredRun = candidate === null
         ? run
@@ -2750,6 +2758,11 @@ export class Dispatcher {
       if (installationStore !== undefined && !migrated.includes(installation.installationId)) {
         const result = migrateDirectInstallationMemory(installationStore, store, { installationId: installation.installationId });
         trace.step("memory.personal.migrated", "会话记忆已迁入个人记忆", { copied: result.copied, skipped: result.skipped });
+      } else if (installationStore !== undefined) {
+        // M4: a migration that was interrupted (sealed but not imported) or a forget that did not reach the other side is finished
+        // on every open; with nothing pending this is one audit query on the installation store.
+        const result = repairDirectInstallationMemory(installationStore, store, { installationId: installation.installationId });
+        if (result.copied > 0) trace.step("memory.personal.migrated", "会话记忆已迁入个人记忆", { copied: result.copied, skipped: result.skipped, repaired: true });
       }
     } catch (error) {
       trace.step("memory.personal.migration_failed", "会话记忆迁移失败", { code: traceFailure(error).code }, "error");

@@ -99,6 +99,7 @@ export class PersonalMemoryManager {
       throw error;
     }
     this.#stores.set(cacheKey, store);
+    for (const source of readPersonalMarker(store.paths.root)?.migratedFrom ?? []) registerSourceForgetHook(source, store);
     if (this.#openInstallation !== undefined) {
       const open = this.#openInstallation;
       const installationId = id.installationId;
@@ -164,41 +165,136 @@ export interface DirectMemoryMigrationResult {
   skipped: number;
 }
 
+/** Test seam: runs between the transactions of a migration (after the source seal, after the target import). */
+export interface MigrationHooks {
+  afterSeal?: () => void;
+  afterImport?: () => void;
+}
+
+const MIGRATION_ACTOR = { actorId: "system:migration", role: "operator" as const, via: "cli" as const };
+
+function requireMigrationStores(from: WorkspaceStore, to: WorkspaceStore, installationId: string): PersonalMemoryMarker {
+  const marker = readPersonalMarker(to.paths.root);
+  if (marker === null) throw new Error("migration target is not a personal memory store");
+  if (readPersonalMarker(from.paths.root) !== null) throw new Error("migration source must be an installation store");
+  if (from.identity().installationId !== installationId) {
+    throw new WorkspaceIdentityMismatchError("migration source does not belong to the named installation");
+  }
+  return marker;
+}
+
+function updateMigrationMarker(to: WorkspaceStore, installationId: string, migrationId: string | null, state: "sealed" | "imported"): void {
+  const marker = readPersonalMarker(to.paths.root);
+  if (marker === null) return;
+  const migratedFrom = marker.migratedFrom ?? [];
+  const migrations = [...(marker.migrations ?? [])];
+  if (migrationId !== null) {
+    const index = migrations.findIndex(item => item.id === migrationId);
+    if (index >= 0) migrations[index] = { ...migrations[index]!, state };
+    else migrations.push({ id: migrationId, installationId, state });
+  } else {
+    for (let i = 0; i < migrations.length; i += 1) if (migrations[i]!.installationId === installationId && state === "imported") migrations[i] = { ...migrations[i]!, state };
+  }
+  const next: PersonalMemoryMarker = { ...marker, migratedFrom: migratedFrom.includes(installationId) ? migratedFrom : [...migratedFrom, installationId], migrations };
+  if (JSON.stringify(next) !== JSON.stringify(marker)) writePersonalMarker(to.paths.root, next);
+}
+
 /**
- * One-time move of a DM installation's `scope=group` active and pending
- * entries into the person's store (design 15.2). Idempotent; forgotten,
- * retired, superseded and rejected rows and tombstones are never copied. The
- * wiring slice decides when to call it.
+ * Seal-first, journaled, idempotent move of a DM installation's `scope=group` active and pending entries into the person's store
+ * (design 15.2, M4). Forgotten, retired, superseded and rejected rows and tombstones are never copied.
+ *
+ *   1. source transaction: select the migratable rows and seal them (retired + `migration.sealed`), so a concurrent source forget
+ *      precedes the selection or follows the seal;
+ *   2. marker: `migrations[{id,state:"sealed"}]` and `migratedFrom`;
+ *   3. target transaction: import the sealed rows (`migration.imported`); marker state `imported`;
+ *   4. reconcile forgets in both directions (`repairDirectInstallationMemory`).
+ *
+ * A crash anywhere leaves the sealed rows in the source as the journal; the repair finishes the import and the forget replay.
  */
 export function migrateDirectInstallationMemory(
   from: WorkspaceStore,
   to: WorkspaceStore,
-  options: { installationId: string },
+  options: { installationId: string; hooks?: MigrationHooks },
 ): DirectMemoryMigrationResult {
-  const marker = readPersonalMarker(to.paths.root);
-  if (marker === null) throw new Error("migration target is not a personal memory store");
-  if (readPersonalMarker(from.paths.root) !== null) throw new Error("migration source must be an installation store");
-  if (from.identity().installationId !== options.installationId) {
-    throw new WorkspaceIdentityMismatchError("migration source does not belong to the named installation");
+  requireMigrationStores(from, to, options.installationId);
+  const migrationId = crypto.randomUUID();
+  const sealedNow = from.memory().sealForMigration({ installationId: to.identity().installationId }, migrationId);
+  options.hooks?.afterSeal?.();
+  if (sealedNow.length > 0) {
+    updateMigrationMarker(to, options.installationId, migrationId, "sealed");
+    from.memory().recordAudit("migration.direct_installation_out", { to_installation_id: to.identity().installationId, migration_id: migrationId, sealed: sealedNow.length });
+  } else {
+    updateMigrationMarker(to, options.installationId, null, "sealed");
   }
-  const rows = from.memory().migratableRows();
-  const { copied, skipped } = to.memory().importMigratedRows(rows, { installationId: options.installationId });
-  // M4: every offered row is sealed at the source (copied, already present, or withheld by a tombstone), so a feature rollback
-  // that reads the installation store again cannot see content that the person's store now owns or has forgotten.
-  const sealed = from.memory().sealMigratedOut(rows.map(row => row.candidate_id), { installationId: to.identity().installationId });
-  // Forgets that happened in the personal store while the source was unreachable are replayed here.
-  const forgottenHere = to.memory().migratedInSources().filter(item => item.installationId === options.installationId && to.memory().isForgotten(item.candidateId));
-  for (const item of forgottenHere) from.memory().forgetMigratedOut(item.candidateId);
-  const migratedFrom = marker.migratedFrom ?? [];
-  if (!migratedFrom.includes(options.installationId)) {
-    writePersonalMarker(to.paths.root, { ...marker, migratedFrom: [...migratedFrom, options.installationId] });
-  }
-  if (copied.length > 0 || sealed.length > 0) {
-    from.memory().recordAudit("migration.direct_installation_out", {
-      to_installation_id: to.identity().installationId, copied: copied.length, skipped,
+  return repairDirectInstallationMemory(from, to, options);
+}
+
+/**
+ * Finishes whatever a migration left pending, and is cheap (one audit query on the source) when nothing is: sealed source rows
+ * without their target are imported from the sealed rows (unless the source row was forgotten meanwhile); a forget on either side
+ * that did not reach the other is replayed; the marker state becomes `imported`.
+ */
+export function repairDirectInstallationMemory(
+  from: WorkspaceStore,
+  to: WorkspaceStore,
+  options: { installationId: string; hooks?: MigrationHooks },
+): DirectMemoryMigrationResult {
+  requireMigrationStores(from, to, options.installationId);
+  const targetInstallation = to.identity().installationId;
+  let sealed = from.memory().sealedOutFor(targetInstallation);
+  let copied = 0;
+  let skipped = 0;
+  if (sealed.length > 0) {
+    const resolved = to.memory().migrationResolved(sealed.map(item => item.candidateId));
+    const pending = sealed.filter(item => {
+      const state = resolved.get(item.candidateId)!;
+      return state.status === null && !state.skipped;
     });
+    const withheld = pending.filter(item => item.sourceStatus === "forgotten");
+    const importable = pending.filter(item => item.sourceStatus !== "forgotten");
+    if (withheld.length > 0) {
+      to.memory().recordImportSkipped(withheld.map(item => item.candidateId), { installationId: options.installationId, migrationId: withheld[0]!.migrationId });
+    }
+    if (importable.length > 0) {
+      const result = to.memory().importMigratedRows(importable.map(item => item.row), { installationId: options.installationId, migrationId: importable[0]!.migrationId ?? crypto.randomUUID() });
+      copied = result.copied.length;
+      skipped = result.skipped;
+    }
+    options.hooks?.afterImport?.();
+    // A source forget between the sealed read and the import commit: re-read the source and replay in both directions.
+    sealed = from.memory().sealedOutFor(targetInstallation);
+    const after = to.memory().migrationResolved(sealed.map(item => item.candidateId));
+    for (const item of sealed) {
+      const target = after.get(item.candidateId)!;
+      if (target.status === null) continue;
+      if (item.sourceStatus === "forgotten" && target.status !== "forgotten") {
+        try { to.memory().forget(item.candidateId, MIGRATION_ACTOR); } catch { /* reconciled on the next open */ }
+      } else if (target.status === "forgotten" && item.sourceStatus !== "forgotten") {
+        try { from.memory().forgetMigratedOut(item.candidateId); } catch { /* reconciled on the next open */ }
+      }
+    }
+    const unresolved = to.memory().migrationResolved(sealed.map(item => item.candidateId));
+    if ([...unresolved.values()].every(state => state.status !== null || state.skipped)) {
+      const ids = new Set(sealed.map(item => item.migrationId).filter((id): id is string => id !== null));
+      if (ids.size === 0) updateMigrationMarker(to, options.installationId, null, "imported");
+      for (const id of ids) updateMigrationMarker(to, options.installationId, id, "imported");
+    }
   }
-  return { copied: copied.length, skipped };
+  registerSourceForgetHook(from.identity().installationId, to);
+  return { copied, skipped };
+}
+
+/** A forget of a sealed row in the installation store is forwarded to the person's store (if it is still open). */
+export function registerSourceForgetHook(sourceInstallationId: string, to: WorkspaceStore): void {
+  const targetId = to.identity().installationId;
+  const hooks = MemoryLifecycleService.sourceForgetPropagators.get(sourceInstallationId) ?? new Map<string, (ids: readonly string[]) => void>();
+  hooks.set(targetId, ids => {
+    for (const id of ids) {
+      const entry = to.memory().get(id);
+      if (entry !== null && entry.status !== "forgotten") to.memory().forget(id, MIGRATION_ACTOR);
+    }
+  });
+  MemoryLifecycleService.sourceForgetPropagators.set(sourceInstallationId, hooks);
 }
 
 /**

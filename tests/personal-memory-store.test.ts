@@ -6,10 +6,11 @@ import { join } from "node:path";
 import { personalMemoryDir } from "../src/config/paths.ts";
 import { DynamicKnowledgeService } from "../src/knowledge/dynamic-service.ts";
 import { handleMemoryCommand } from "../src/knowledge/memory-commands.ts";
-import type { MemoryActor } from "../src/knowledge/memory-lifecycle.ts";
+import { MemoryLifecycleService, type MemoryActor } from "../src/knowledge/memory-lifecycle.ts";
 import { renderMemorySections } from "../src/knowledge/memory-profile.ts";
 import {
   migrateDirectInstallationMemory,
+  repairDirectInstallationMemory,
   personalMemoryIdentity,
   PersonalMemoryManager,
   personalMemoryMarker,
@@ -321,5 +322,81 @@ describe("M3: sourceExclusions and learningSnapshot alsoExclude", () => {
     const filtered = copy.memory().learningSnapshot({ alsoExclude: exclusions });
     expect(filtered.messages.map(m => m.text)).toEqual(["另一个问题"]);
     expect(filtered.excludedCount).toBe(2);
+  });
+});
+
+describe("migration across two databases (M4 follow-up): seal first, journaled, repaired", () => {
+  const operator: MemoryActor = { actorId: null, role: "operator", via: "cli" };
+  function open() {
+    const cfg = { workspacesDir: tmp(), workspaceId: crypto.randomUUID(), installationId: crypto.randomUUID() };
+    const dm = WorkspaceStore.open(cfg);
+    stores.push(dm);
+    const created = dm.memory().create({ origin: "operator", sourceRuntimeRunId: "r", title: "旧内容", content: "迁移不能复活的内容", learning: null,
+      activate: { tier: "confirmed", actor: operator, use: "profile" }, createdAt: NOW });
+    if (created.outcome !== "created") throw new Error(created.outcome);
+    const m = new PersonalMemoryManager(tmp(), { openInstallation: id => (id === cfg.installationId ? dm : null) });
+    managers.push(m);
+    return { cfg, dm, m, to: m.open({ accountId: "acct-1", agentId: "agent-1" }), id: created.entry.candidateId };
+  }
+
+  test("crash after the source seal: the repair finishes the import, a later personal forget reaches the source", () => {
+    const w = open();
+    expect(() => migrateDirectInstallationMemory(w.dm, w.to, { installationId: w.cfg.installationId, hooks: { afterSeal: () => { throw new Error("crash"); } } })).toThrow("crash");
+    expect(w.dm.memory().get(w.id)!.status).toBe("retired");
+    expect(w.to.memory().get(w.id)).toBeNull();
+    expect(repairDirectInstallationMemory(w.dm, w.to, { installationId: w.cfg.installationId })).toEqual({ copied: 1, skipped: 0 });
+    expect(w.to.memory().get(w.id)).toMatchObject({ status: "active", content: "迁移不能复活的内容" });
+    expect(personalMemoryMarker(w.to)!.migrations).toMatchObject([{ installationId: w.cfg.installationId, state: "imported" }]);
+    // Idempotent and quiet when nothing is pending.
+    expect(repairDirectInstallationMemory(w.dm, w.to, { installationId: w.cfg.installationId })).toEqual({ copied: 0, skipped: 0 });
+    w.to.memory().forget(w.id, operator);
+    expect(w.dm.memory().isForgotten(w.id)).toBe(true);
+  });
+
+  test("crash after the target import commits, before the marker says imported: a personal forget still reaches the source (rollback shows nothing)", () => {
+    const w = open();
+    expect(() => migrateDirectInstallationMemory(w.dm, w.to, { installationId: w.cfg.installationId, hooks: { afterImport: () => { throw new Error("crash"); } } })).toThrow("crash");
+    expect(w.to.memory().get(w.id)!.status).toBe("active");
+    w.to.memory().forget(w.id, operator);
+    expect(w.dm.memory().isForgotten(w.id)).toBe(true);
+    expect(w.dm.memory().list().filter(entry => entry.status === "active")).toHaveLength(0);
+    // Even when the propagation hook was lost (a different process), the replay on the next open forgets the source.
+    const w2 = open();
+    expect(() => migrateDirectInstallationMemory(w2.dm, w2.to, { installationId: w2.cfg.installationId, hooks: { afterImport: () => { throw new Error("crash"); } } })).toThrow("crash");
+    MemoryLifecycleService.forgetPropagators.delete(w2.to.identity().installationId);
+    w2.to.memory().forget(w2.id, operator);
+    expect(w2.dm.memory().isForgotten(w2.id)).toBe(false);
+    repairDirectInstallationMemory(w2.dm, w2.to, { installationId: w2.cfg.installationId });
+    expect(w2.dm.memory().isForgotten(w2.id)).toBe(true);
+  });
+
+  test("a forget in another process between the seal and the import never leaves source=forgotten / target=active", () => {
+    const w = open();
+    const { cfg, id } = w;
+    migrateDirectInstallationMemory(w.dm, w.to, { installationId: cfg.installationId, hooks: { afterSeal: () => {
+      const code = `import {WorkspaceStore} from ${JSON.stringify(join(import.meta.dir, "../src/workspaces/workspace-store.ts"))};`
+        + `const s=WorkspaceStore.open(${JSON.stringify(cfg)});s.memory().forget(${JSON.stringify(id)},${JSON.stringify(operator)});s.close();`;
+      const result = Bun.spawnSync(["bun", "-e", code]);
+      if (result.exitCode !== 0) throw new Error(result.stderr.toString());
+    } } });
+    expect(w.dm.memory().get(id)!.status).toBe("forgotten");
+    expect(w.to.memory().listVisible(NOW + 5, ["active"])).toHaveLength(0);
+    expect(w.to.memory().get(id)?.status ?? "forgotten").toBe("forgotten");
+    expect(w.to.memory().get(id)?.content ?? "").toBe("");
+  });
+
+  test("a forget of the sealed source row (installation store) reaches the imported target", () => {
+    const w = open();
+    migrateDirectInstallationMemory(w.dm, w.to, { installationId: w.cfg.installationId });
+    w.dm.memory().forget(w.id, operator);
+    expect(w.to.memory().get(w.id)!.status).toBe("forgotten");
+    // Without the live hook, the repair replays it.
+    const w2 = open();
+    migrateDirectInstallationMemory(w2.dm, w2.to, { installationId: w2.cfg.installationId });
+    MemoryLifecycleService.sourceForgetPropagators.delete(w2.cfg.installationId);
+    w2.dm.memory().forget(w2.id, operator);
+    expect(w2.to.memory().get(w2.id)!.status).toBe("active");
+    repairDirectInstallationMemory(w2.dm, w2.to, { installationId: w2.cfg.installationId });
+    expect(w2.to.memory().get(w2.id)!.status).toBe("forgotten");
   });
 });

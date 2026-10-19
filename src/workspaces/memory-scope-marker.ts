@@ -14,6 +14,14 @@ export interface PersonalMemoryMarker {
   agentId: string;
   createdAt: number;
   migratedFrom?: string[];
+  /** M4: state of each seal-first migration: `sealed` once the source rows are sealed, `imported` once the person's store has them. */
+  migrations?: PersonalMigrationState[];
+}
+
+export interface PersonalMigrationState {
+  id: string;
+  installationId: string;
+  state: "sealed" | "imported";
 }
 
 export const PERSONAL_MARKER_FILE = "personal-memory-scope.json";
@@ -34,6 +42,10 @@ export function readPersonalMarker(workspaceRoot: string): PersonalMemoryMarker 
     agentId: parsed.agentId,
     createdAt: parsed.createdAt,
     ...(Array.isArray(parsed.migratedFrom) ? { migratedFrom: parsed.migratedFrom.filter((v): v is string => typeof v === "string") } : {}),
+    ...(Array.isArray(parsed.migrations)
+      ? { migrations: parsed.migrations.filter((m): m is PersonalMigrationState => m !== null && typeof m === "object" && typeof m.id === "string"
+        && typeof m.installationId === "string" && (m.state === "sealed" || m.state === "imported")) }
+      : {}),
   };
 }
 

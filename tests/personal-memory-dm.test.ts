@@ -8,7 +8,7 @@ import { normalizeDingTalkCallback } from "../src/channels/dingtalk/payload.ts";
 import { withFeatures, type Feature } from "../src/config/features.ts";
 import { Dispatcher } from "../src/dispatch/dispatcher.ts";
 import type { ChannelSenderContext } from "../src/dispatch/private-task-intake.ts";
-import { PersonalMemoryManager } from "../src/knowledge/personal-memory.ts";
+import { migrateDirectInstallationMemory, PersonalMemoryManager } from "../src/knowledge/personal-memory.ts";
 import { makeDispatchFixture } from "./helpers/dispatch-fixture.ts";
 
 /**
@@ -224,6 +224,94 @@ describe("M3: personal forget reaches the installation chat copy", () => {
       await w.say("d1", "staff-a", "还在吗");
       const call = w.f.runtime.calls.at(-1)!;
       expect(fullText(call)).toContain("已记下");
+    });
+  });
+});
+
+describe("M3 follow-up: a receipt that disclosed personal memory stays out after the forget", () => {
+  const forgetAll = (w: ReturnType<typeof world>) => {
+    const personal = w.manager.open({ accountId: "acct-a", agentId: w.agentId });
+    for (const entry of personal.memory().list()) personal.memory().forget(entry.candidateId, { actorId: null, role: "operator", via: "cli" });
+    return personal;
+  };
+
+  test("记住 -> 查看个人记忆 -> personal forget: neither the list receipt nor anything else discloses the entry (also after a restart)", async () => {
+    await withFeatures(ON, async () => {
+      const w = world();
+      await w.say("d1", "staff-a", "记住：我喜欢简短回复");
+      const listing = await w.say("d1", "staff-a", "查看个人记忆");
+      expect(listing).toContain("我喜欢简短回复");
+      // The disclosure link is durable and holds ids only.
+      const personal = w.manager.open({ accountId: "acct-a", agentId: w.agentId });
+      forgetAll(w);
+      await w.say("d1", "staff-a", "还在吗");
+      for (const call of [w.f.runtime.calls.at(-1)!]) {
+        const text = JSON.stringify(call.instructionBlocks) + JSON.stringify(call);
+        expect(text).not.toContain("我喜欢简短回复");
+        expect(text).not.toContain("你目前有 1 条个人记忆");
+      }
+      expect(personal.memory().sourceExclusions().inboxIds.size).toBeGreaterThanOrEqual(2);
+
+      const f = w.f;
+      const restarted = new Dispatcher({
+        ...f.dependencies,
+        personalMemory: w.manager,
+        privateTaskIntake: { hostAccountId: PLATFORM_OWNER_ACCOUNT_ID, port: { inspectSender: (() => ({ bound: true, accountId: "acct-a", personalExecution: true, selfRoute: "sender_registered" })) as never, async submit() { return { created: true }; } } },
+      });
+      f.registry.acceptEvent(normalizeDingTalkCallback("c1", JSON.stringify({
+        conversationType: "1", conversationId: "d1", msgId: "pm-restart-2", senderStaffId: "staff-a", senderId: "open-staff-a",
+        senderCorpId: "corp-1", senderNick: "staff-a", msgtype: "text", text: { content: "重启后呢" },
+      }), 1, f.registry.getConnection("c1")!).event);
+      await restarted.tick(Date.now());
+      expect(JSON.stringify(f.runtime.calls.at(-1))).not.toContain("我喜欢简短回复");
+      expect(JSON.stringify(f.runtime.calls.at(-1))).not.toContain("你目前有 1 条个人记忆");
+    });
+  });
+
+  test("control: without a forget the list receipt stays in the recent conversation", async () => {
+    await withFeatures(ON, async () => {
+      const w = world();
+      await w.say("d1", "staff-a", "记住：我喜欢简短回复");
+      await w.say("d1", "staff-a", "查看个人记忆");
+      await w.say("d1", "staff-a", "还在吗");
+      expect(JSON.stringify(w.f.runtime.calls.at(-1))).toContain("你目前有 1 条个人记忆");
+    });
+  });
+});
+
+describe("M4 follow-up: opening a bound DM repairs an unfinished migration even though the marker exists", () => {
+  const operator = { actorId: null, role: "operator" as const, via: "cli" as const };
+  const make = (store: ReturnType<ReturnType<typeof world>["installationStore"]>, run: string, content: string) => {
+    const result = store.memory().create({ origin: "operator", sourceRuntimeRunId: run, title: run, content, learning: null,
+      activate: { tier: "confirmed", actor: operator, use: "profile" }, createdAt: Date.now() });
+    if (result.outcome !== "created") throw new Error(result.outcome);
+    return result.entry.candidateId;
+  };
+
+  test("sealed-but-not-imported rows are imported by the next turn; a source forget in the window is replayed, not revived", async () => {
+    await withFeatures(ON, async () => {
+      const w = world();
+      const installationId = w.installations[0]!.installationId;
+      const source = w.installationStore(0);
+      make(source, "first", "第一条记忆内容");
+      await w.say("d1", "staff-a", "你好");
+      const personal = w.manager.open({ accountId: "acct-a", agentId: w.agentId });
+      expect(personal.memory().list()).toHaveLength(1);
+
+      // The marker exists. A later migration crashes between the source seal and the target import.
+      const stranded = make(source, "second", "第二条记忆内容");
+      const forgotten = make(source, "third", "第三条记忆内容");
+      expect(() => migrateDirectInstallationMemory(source, personal, { installationId, hooks: { afterSeal: () => { throw new Error("crash"); } } })).toThrow("crash");
+      source.memory().forget(forgotten, operator);
+      expect(personal.memory().get(stranded)).toBeNull();
+
+      await w.say("d1", "staff-a", "再来一句");
+      expect(personal.memory().get(stranded)).toMatchObject({ status: "active", content: "第二条记忆内容" });
+      expect(personal.memory().get(forgotten)?.content ?? "").toBe("");
+      expect(personal.memory().listVisible(Date.now(), ["active"]).map(entry => entry.candidateId).sort()).toHaveLength(2);
+      expect(w.steps.some(step => step.kind === "memory.personal.migrated" && (step.detail as { repaired?: boolean }).repaired === true)).toBe(true);
+      expect(w.profileOf(w.f.runtime.calls.length - 1)).toContain("第二条记忆内容");
+      expect(w.profileOf(w.f.runtime.calls.length - 1)).not.toContain("第三条记忆内容");
     });
   });
 });
