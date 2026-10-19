@@ -124,6 +124,35 @@ Configure the default Agent for newly discovered direct chats separately with
 
 Follow [the card setup guide](dingtalk-streaming-card.md) before serving.
 
+### Stream heartbeat and recovery
+
+A quiet Stream connection stays connected while WebSocket pongs or other inbound
+frames prove it is alive. Silence alone never triggers a reconnect. The SDK
+pings every 8 seconds and normally terminates and reconnects the socket after a
+missed pong. Its `TERMINATE SOCKET: Ping Pong does not transfer heartbeat within
+heartbeat intervall` line signals that recovery. The SDK exposes no public
+socket close/error cause event to the adapter, so VoxLoom cannot reliably label
+SDK reconnects as heartbeat termination, socket close, or socket error.
+
+The adapter watchdog is a fallback if the SDK's heartbeat recovery itself stalls.
+`VOXLOOM_DINGTALK_STREAM_HEARTBEAT_STALL_MS` sets the maximum time without proof
+of life (heartbeat, frame, or new connection); the default is `90000` ms, roughly
+11 missed 8-second pongs. `VOXLOOM_DINGTALK_STREAM_IDLE_TIMEOUT_MS` remains a
+backward-compatible name for the same heartbeat-stall threshold. When both are
+set, `VOXLOOM_DINGTALK_STREAM_HEARTBEAT_STALL_MS` wins. The threshold is checked
+every 10 seconds; repeated forced reconnects back off from 30 seconds to at most
+5 minutes. Proof of life after a force resets the attempt count, while honoring
+the current cooldown.
+
+A forced reconnect logs `dingtalk_stream_heartbeat_stalled` at warn level with
+`connectionId`, `sinceHeartbeatMs`, and `sinceFrameMs`; before the first heartbeat
+or frame, its age is measured from connection establishment. Health reports
+`heartbeat stalled; reconnecting`. Clients that cannot report heartbeats are
+never forced to reconnect on silence: health retains an idle marker, and one
+`dingtalk_stream_quiet` info line per quiet period reports `connectionId`,
+`quietMs`, and `heartbeat: "unknown"`. Recovery for those clients remains with
+the SDK.
+
 ## 4. Discover and bind groups
 
 Start the service and mention the robot once in a group so the Stream adapter

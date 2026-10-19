@@ -18,6 +18,8 @@ export interface DingTalkStreamLiveness {
   registered: boolean | null;
   connectedAt: number | null;
   lastFrameAt: number | null;
+  /** undefined for clients without heartbeat reporting; null before the first heartbeat. */
+  lastHeartbeatAt?: number | null | undefined;
 }
 
 export interface DingTalkConnectionDiagnostic {
@@ -134,6 +136,7 @@ export class DiagnosticDingTalkStreamClient extends DWClient {
   #lastConnectionDiagnostic: DingTalkConnectionDiagnostic | undefined;
   #connectedAt: number | null = null;
   #lastFrameAt: number | null = null;
+  #lastHeartbeatAt: number | null = null;
   /** Test seam for the clock; production uses Date.now. */
   protected now: () => number = Date.now;
 
@@ -142,8 +145,8 @@ export class DiagnosticDingTalkStreamClient extends DWClient {
   }
 
   /**
-   * Frame-level liveness. A half-open TCP socket emits neither close nor error,
-   * so the SDK flags alone cannot tell a silent stream from a healthy one.
+   * Frames and transport heartbeats both prove liveness. A quiet stream may
+   * receive only WebSocket pongs, which the SDK passes to heartbeat().
    */
   liveness(): DingTalkStreamLiveness {
     return {
@@ -151,7 +154,13 @@ export class DiagnosticDingTalkStreamClient extends DWClient {
       registered: this.registered,
       connectedAt: this.#connectedAt,
       lastFrameAt: this.#lastFrameAt,
+      lastHeartbeatAt: this.#lastHeartbeatAt,
     };
+  }
+
+  override heartbeat(): void {
+    this.#lastHeartbeatAt = this.now();
+    super.heartbeat();
   }
 
   // Every inbound frame of any type (SYSTEM incl. ping/KEEPALIVE, EVENT,
@@ -185,6 +194,8 @@ export class DiagnosticDingTalkStreamClient extends DWClient {
       await this.openSocket();
       this.#lastConnectionDiagnostic = undefined;
       this.#connectedAt = this.now();
+      this.#lastFrameAt = null;
+      this.#lastHeartbeatAt = null;
     } catch (error) {
       this.#lastConnectionDiagnostic = sanitizeConnectionError("socket", error);
       throw error;

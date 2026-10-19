@@ -88,7 +88,7 @@ export interface DingTalkStreamClient {
   connected: boolean;
   reconnecting: boolean;
   readonly lastConnectionDiagnostic?: DingTalkConnectionDiagnostic | undefined;
-  /** Frame-level liveness; clients without it are judged by `connected` only. */
+  /** Frame and heartbeat liveness; clients without it are judged by `connected` only. */
   liveness?(): DingTalkStreamLiveness;
   registerCallbackListener(
     topic: string,
@@ -134,7 +134,7 @@ export interface DingTalkAdapterOptions {
   now?: () => number;
   onHealth?: HealthSink;
   /**
-   * Idle watchdog timers (default: global setInterval/clearInterval, unref'd).
+   * Heartbeat-stall watchdog timers (default: global setInterval/clearInterval, unref'd).
    * Handles are opaque so tests can inject a fake clock.
    */
   timers?: {
@@ -142,9 +142,11 @@ export interface DingTalkAdapterOptions {
     clearInterval(handle: unknown): void;
   };
   /**
-   * A connected stream with no inbound frame (including server ping) for this
-   * long is treated as dead and reconnected. Default 90_000, or
-   * VOXLOOM_DINGTALK_STREAM_IDLE_TIMEOUT_MS when set.
+   * Heartbeat-stall threshold: reconnect only after no frame, heartbeat or new
+   * connection for this long, and only when the client reports heartbeats.
+   * Silence alone never reconnects. Default 90_000, or
+   * VOXLOOM_DINGTALK_STREAM_HEARTBEAT_STALL_MS (preferred) /
+   * VOXLOOM_DINGTALK_STREAM_IDLE_TIMEOUT_MS (legacy).
    */
   streamIdleTimeoutMs?: number;
   /**
@@ -180,25 +182,23 @@ interface ConnectionState {
   watchdog: unknown;
   /** A forced reconnect is in flight; never start a second one. */
   forcing: boolean;
-  /** Forced reconnects since the last frame that followed one. */
+  /** Forced reconnects since the last proof of life that followed one. */
   forcedAttempts: number;
   nextForceAt: number;
   lastForcedAt: number | null;
   idle: boolean;
 }
 
-// Default idle threshold. The SDK's own client heartbeat is 8 s, and the
-// DingTalk gateway pushes ping/KEEPALIVE system frames on the order of tens
-// of seconds (not documented precisely; inferred, not measured here), so 90 s
-// without any frame means several missed server pings: well past jitter, yet
-// small enough that a dead stream loses little traffic.
-export const DEFAULT_STREAM_IDLE_TIMEOUT_MS = 90_000;
+// The SDK pings every 8 s. This fallback allows roughly 11 missed pongs;
+// normal heartbeat termination/reconnect remains owned by the SDK.
+export const DEFAULT_STREAM_HEARTBEAT_STALL_MS = 90_000;
 const WATCHDOG_INTERVAL_MS = 10_000;
 const FORCE_BACKOFF_BASE_MS = 30_000;
 const FORCE_BACKOFF_MAX_MS = 5 * 60_000;
 
-function envIdleTimeoutMs(): number | undefined {
-  const value = Number(process.env.VOXLOOM_DINGTALK_STREAM_IDLE_TIMEOUT_MS);
+function envHeartbeatStallMs(): number | undefined {
+  const value = Number(process.env.VOXLOOM_DINGTALK_STREAM_HEARTBEAT_STALL_MS
+    ?? process.env.VOXLOOM_DINGTALK_STREAM_IDLE_TIMEOUT_MS);
   return Number.isFinite(value) && value > 0 ? value : undefined;
 }
 
@@ -230,7 +230,7 @@ export function defaultClientFactory(
     // Transport ping/pong: the SDK pings every heartbeat_interval (8 s) and
     // terminates the socket when no pong arrived since the previous ping, so a
     // half-open socket is dropped within 8-16 s and `close` triggers the SDK's
-    // own reconnect. The adapter's idle watchdog is the application-level net.
+    // own reconnect. The adapter's watchdog is a fallback if that path stalls.
     keepAlive: true,
     debug: false,
     maxPendingCallbackHandlers: 20,
@@ -512,7 +512,7 @@ export class DingTalkAdapter implements ChannelAdapter {
   readonly #mediaMaxBytes: number;
   readonly #onHealth: HealthSink | undefined;
   readonly #timers: NonNullable<DingTalkAdapterOptions["timers"]>;
-  readonly #idleTimeoutMs: number;
+  readonly #heartbeatStallMs: number;
   readonly #finalizedCardsEnabled: boolean;
   readonly #connections = new Map<string, ConnectionState>();
   readonly #tokens = new Map<string, CachedToken>();
@@ -545,7 +545,7 @@ export class DingTalkAdapter implements ChannelAdapter {
       },
       clearInterval: (handle) => clearInterval(handle as ReturnType<typeof setInterval>),
     };
-    this.#idleTimeoutMs = options.streamIdleTimeoutMs ?? envIdleTimeoutMs() ?? DEFAULT_STREAM_IDLE_TIMEOUT_MS;
+    this.#heartbeatStallMs = options.streamIdleTimeoutMs ?? envHeartbeatStallMs() ?? DEFAULT_STREAM_HEARTBEAT_STALL_MS;
     this.#finalizedCardsEnabled = options.finalizedCardsEnabled ?? false;
     this.#localMediaRoots = options.localMediaRoots !== undefined
       ? options.localMediaRoots.map(expandLocalPath)
@@ -689,12 +689,14 @@ export class DingTalkAdapter implements ChannelAdapter {
         : `last frame ${Math.round(Math.max(0, this.#now() - live.lastFrameAt) / 1000)}s ago`;
       if (state.client.connected === true) {
         if (state.forcing) {
-          return { state: "connecting", detail: "stream idle; reconnecting", updatedAt: this.#now() };
+          return { state: "connecting", detail: "heartbeat stalled; reconnecting", updatedAt: this.#now() };
         }
-        if (idleMs !== null && idleMs > this.#idleTimeoutMs) {
+        if (idleMs !== null && idleMs > this.#heartbeatStallMs) {
           return {
             state: "degraded",
-            detail: `stream idle ${Math.round(idleMs / 1000)}s; reconnecting`,
+            detail: live?.lastHeartbeatAt === undefined
+              ? `stream idle ${Math.round(idleMs / 1000)}s; heartbeat unknown`
+              : "heartbeat stalled; reconnecting",
             updatedAt: this.#now(),
           };
         }
@@ -1475,10 +1477,19 @@ export class DingTalkAdapter implements ChannelAdapter {
     return mediaId;
   }
 
+  #lastProofOfLife(live: DingTalkStreamLiveness): number | null {
+    const last = Math.max(
+      live.lastFrameAt ?? -Infinity,
+      live.lastHeartbeatAt ?? -Infinity,
+      live.connectedAt ?? -Infinity,
+    );
+    return last === -Infinity ? null : last;
+  }
+
   #idleMs(live: DingTalkStreamLiveness): number | null {
     if (!live.connected) return null;
-    const last = Math.max(live.lastFrameAt ?? 0, live.connectedAt ?? 0);
-    return last === 0 ? null : this.#now() - last;
+    const last = this.#lastProofOfLife(live);
+    return last === null ? null : this.#now() - last;
   }
 
   #stopWatchdog(state: ConnectionState): void {
@@ -1494,8 +1505,8 @@ export class DingTalkAdapter implements ChannelAdapter {
     const live = client.liveness?.();
     if (live === undefined || !live.connected) return;
     const idleMs = this.#idleMs(live);
-    if (idleMs === null || idleMs <= this.#idleTimeoutMs) {
-      if (state.lastForcedAt !== null && (live.lastFrameAt ?? 0) > state.lastForcedAt) {
+    if (idleMs === null || idleMs <= this.#heartbeatStallMs) {
+      if (state.lastForcedAt !== null && (this.#lastProofOfLife(live) ?? -Infinity) > state.lastForcedAt) {
         state.forcedAttempts = 0;
       }
       if (state.idle) {
@@ -1509,7 +1520,19 @@ export class DingTalkAdapter implements ChannelAdapter {
       state.idle = true;
       const health = this.health(id);
       this.#setHealth(id, health.state, health.detail);
+      if (live.lastHeartbeatAt === undefined) {
+        try {
+          console.info(JSON.stringify({
+            kind: "dingtalk_stream_quiet", connectionId: id, quietMs: idleMs, heartbeat: "unknown",
+          }));
+        } catch {
+          // Diagnostics must never block recovery.
+        }
+      }
     }
+    // Older/injected clients cannot distinguish quiet traffic from a stalled
+    // heartbeat. Leave their recovery to the SDK, even after prolonged silence.
+    if (live.lastHeartbeatAt === undefined) return;
     const now = this.#now();
     if (now < state.nextForceAt) return;
     state.forcing = true;
@@ -1520,11 +1543,15 @@ export class DingTalkAdapter implements ChannelAdapter {
     );
     state.forcedAttempts++;
     try {
-      console.warn(JSON.stringify({ kind: "dingtalk_stream_idle", connectionId: id, idleMs }));
+      console.warn(JSON.stringify({
+        kind: "dingtalk_stream_heartbeat_stalled", connectionId: id,
+        sinceHeartbeatMs: now - (live.lastHeartbeatAt ?? live.connectedAt ?? now),
+        sinceFrameMs: now - (live.lastFrameAt ?? live.connectedAt ?? now),
+      }));
     } catch {
       // Diagnostics must never block recovery.
     }
-    this.#setHealth(id, "connecting", "stream idle; reconnecting");
+    this.#setHealth(id, "connecting", "heartbeat stalled; reconnecting");
     try {
       // disconnect() disposes the stale socket and cancels SDK retry timers;
       // connect() clears userDisconnect and opens a fresh socket with the
