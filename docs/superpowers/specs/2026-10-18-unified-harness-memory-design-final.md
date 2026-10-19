@@ -467,14 +467,14 @@ flyclaw-runtime `b4c56a79`：`web_service/src/flyclaw_web_service/packs/builtin/
 - **D3 的"进程 8"是缩窄实现**：Runtime 默认只对并行 session（`max_parallel_runs > 1`）施加 8 的 admission 上限，单 lane session 不受默认值约束，混合部署的总在飞 Run 数可以超过 8（兼容 Aerie 等未申请并行的宿主）。显式 `FLYCLAW_MAX_PARALLEL_RUNS_TOTAL` 才约束全部 session，此时单 lane session 在 cap 释放后由进程级 waiter 唤醒（M10）。要严格执行 D3，需在部署层设置该 env 并验证混合 session。
 - **D4 的"排在自己那个 Run 后面"覆盖所有非终态**：同 asker 的先发 Run 处于 `created/preparing/resolving_intent/admitting/queued/waiting_*` 任一状态时，后发 Run 不可运行（M8）；compaction 静止判定用同一个非终态集合（M9）。终态集合：`completed/partial/failed/cancelled/blocked/reconciliation_required/interrupted`。
 - **plan_conflict 展示即绑定**：冲突返回的版本就是 Run 重绑的版本；两个事务之间被其他进程改写时，抛出的是重读后的新冲突（M12）。
-- **回滚**：`VOXLOOM_GROUP_SESSION_MODE=per_sender` 只切主 key；共享 session 中的未决问题仍由其 Run 的提问者在共享 session 内回答（只读回退，M6）。registry 75–78 / workspace 26 的 schema 对旧二进制不可读，部署回退需先做版本化备份，且恢复备份不得复活备份后 forget 的内容；关闭 `personal-memory` 后 DM 源行已被封存（`retired` + `migration.sealed`），不会复活（M4）。
+- **回滚**：`VOXLOOM_GROUP_SESSION_MODE=per_sender` 只切主 key；共享 session 中的未决问题仍由其 Run 的提问者在共享 session 内回答（只读回退，M6）。registry 75–79 / workspace 27 的 schema 对旧二进制不可读，部署回退需先做版本化备份，且恢复备份不得复活备份后 forget 的内容；关闭 `personal-memory` 后 DM 源行已被封存（`retired` + `migration.sealed`），不会复活；迁移先封存后导入，DM 每次打开修复未完成迁移并双向对账 forget（M4）。
 
 ## 15 个人记忆 scope（person × agent）
 
 ### 15.1 身份与范围
 - **person** = VoxLoom 账号 id（注册发送者：`route.decided{reason: sender_registered|sender_provisionable}`，`dispatcher.ts:833-845`）；未注册/open 发送者没有个人记忆。
 - **agent** = `agentId`（不随修订变化）；默认按 person × agent 隔离，跨 agent 共享留作显式策略。
-- 覆盖的入口：DM installation 会话（`conversationKind: direct`）、群中本人执行的私人分支（`self_task`）、Workbench / Console 个人任务。Chat（completion-only）没有记忆。群 Run 永不读取个人记忆；私人分支可读“获准群背景 + 个人层”，两层带 audience。
+- 覆盖的入口：DM installation 会话（`conversationKind: direct`）、Workbench / Console 个人任务。Chat（completion-only）没有记忆。**所有群来源的任务（含群中本人执行的 `self_task`）既不读也不写个人记忆**（2026-10-19 复审后的取舍：群答案回群，个人上下文不得随之进群；任务来源记录 `conversationKind`，缺 kind 的旧任务按群处理）。
 
 ### 15.2 存储
 - 系统记录在 VoxLoom：复用现有生命周期（候选/确认/撤回/遗忘/纪元/审计/冻结注入）与 `WorkspaceStore` 模式，一个 (account, agent) 一个 store：`resource-workspaces/personal-memory/<account>/<agent>/`（租户感知），identity `{ workspaceId: personal-memory:<account>:<agent>, installationId: personal:<account>:<agent> }`，`installationKind: "direct"`。
