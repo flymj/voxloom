@@ -157,6 +157,10 @@ export function startLlmProxy(root: string, options: LlmProxyOptions = {}): LlmP
     hostname: "127.0.0.1",
     port: 0,
     maxRequestBodySize: MAX_REQUEST_BODY_BYTES,
+    // Model streams can stay silent longer than the provider's ~30 s ping interval (adaptive thinking sends no deltas).
+    // Bun's default 10 s idle timeout would reset them; stream liveness is owned by agent-core's per-read
+    // `readWithIdleTimeout` (request.timeout), so this hop never times out on idleness.
+    idleTimeout: 0,
     async fetch(request) {
       const url = new URL(request.url);
       const supplied = request.headers.get("authorization")?.replace(/^Bearer\s+/i, "")
