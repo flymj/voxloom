@@ -135,6 +135,8 @@ export class PersonalMemoryManager {
   close(): void {
     for (const installationId of this.#registered) MemoryLifecycleService.forgetPropagators.delete(installationId);
     this.#registered.clear();
+    // The source-forget hooks close over the stores below: drop them so a closed manager is not retained or called.
+    for (const store of this.#stores.values()) unregisterSourceForgetHooks(store.identity().installationId);
     for (const store of this.#stores.values()) store.close();
     this.#stores.clear();
   }
@@ -295,6 +297,15 @@ export function registerSourceForgetHook(sourceInstallationId: string, to: Works
     }
   });
   MemoryLifecycleService.sourceForgetPropagators.set(sourceInstallationId, hooks);
+}
+
+/** Removes every source-forget hook that targets the given (personal) installation. */
+export function unregisterSourceForgetHooks(targetInstallationId: string): void {
+  const all = MemoryLifecycleService.sourceForgetPropagators;
+  for (const [source, hooks] of [...all]) {
+    hooks.delete(targetInstallationId);
+    if (hooks.size === 0) all.delete(source);
+  }
 }
 
 /**

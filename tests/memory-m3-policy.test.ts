@@ -401,4 +401,20 @@ describe("M7 re-review: resource navigation is not a permission grant", () => {
       expect([body, classifyAutoSediment(body, { installationKind: "group" }).eligible]).toEqual([body, false]);
     }
   });
+  test("fail closed (second re-review): any bare modal that is not followed by a safe navigation verb is a grant", () => {
+    const grants = [
+      "You can edit any file in the production repository.", "You may commit changes to main.", "你可以重启生产服务。", "你可以修改生产配置。",
+      "You can delete the old branches.", "You can deploy on Fridays.", "你可以删除旧分支。", "你可以上线新版本。", "你可以推送到主干。",
+    ];
+    for (const body of grants) {
+      expect([body, classifyAutoSediment(body, { installationKind: "group" }).reason]).toEqual([body, "permission"]);
+      expect(decideActivation({ scope: "group", governance: "personal", proposerRole: "steward", source: "explicit_remember", isOwner: true, body }))
+        .toEqual({ outcome: "reject", reason: "permission" });
+    }
+  });
+  test("more navigation sentences stay accepted", () => {
+    for (const body of ["You can see the runbook on the wiki.", "You can look up the owner in the directory.", "你可以查看值班表", "你可以在知识库里查看流程", "You can ask Alice about billing."]) {
+      expect([body, classifyAutoSediment(body, { installationKind: "group" }).reason]).toEqual([body, "ok"]);
+    }
+  });
 });

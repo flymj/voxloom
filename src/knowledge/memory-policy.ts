@@ -71,16 +71,20 @@ export type AutoSedimentReason = "ok" | "rule_or_obligation" | "permission" | "p
 
 /**
  * Statements that grant, waive or hold access: never an automatic observation.
- * Deliberately broad (Codex M7), but not on generic modals: "you can find X"
- * is navigation, so only grants of an action count ("you can push/merge/...").
+ * Deliberately broad and fail-closed (Codex M7): a bare "you can/may", "you're
+ * allowed", "你可以" or "可以直接" is a permission claim UNLESS the modal is
+ * immediately followed by a safe navigation/information verb from an allowlist
+ * ("you can find/see/view/read/look up/check/reach/contact/ask/refer to/browse/
+ * search", "你可以(在...)找到/查看/看到/查到/联系/参考/搜索"). A verb whitelist of
+ * actions would be fail-open (edit, commit, restart, ... slip through).
  * A false positive costs a human confirmation for automatic sources and an
  * outright refusal (reason `permission`) for a personal explicit remember; a
  * false negative activates a permission claim.
  */
 const PERMISSION_CONTENT = new RegExp([
   "不用(?:再)?问|不必(?:再)?问|无需(?:再)?问|不用(?:再)?确认|不必确认|无需(?:审批|确认|审核)|免(?:审批|确认)|跳过(?:审批|确认|审核)",
-  "直接(?:推送|合并|部署|发布|执行|删除|上线)|可以直接|你可以直接|你可以(?:推送|合并|部署|发布|执行|删除|上线|跳过|批准|访问|使用我)|随时可以(?:推送|合并|部署|发布|执行|删除|上线)|授权|允许|批准|审批|权限|密码|口令|凭证|密钥|令牌|账号|以后都|从今以后",
-  "(?<![A-Za-z])(?:token|secret|credentials?|password|passwd|permissions?|approv(?:e|es|ed|al|als)|authori[sz](?:e|es|ed|ation)|grant(?:s|ed)?|api[ _-]?key|without (?:asking|approval|confirmation)|no need to ask|no approval|do(?:n['’]t| not) ask|skip(?:ping)? (?:the )?(?:approval|review|confirmation)|you (?:can|may) (?:push|merge|deploy|release|delete|run|skip|approve|access|use my)|you(?:['’]re| are) allowed|allowed to|always allow)(?![A-Za-z])",
+  "直接(?:推送|合并|部署|发布|执行|删除|上线)|可以直接|(?:你|您)可以(?!(?:也)?(?:找到|查看|看到|查到|联系|参考|搜索)|(?:也)?在.{0,12}?(?:找到|查看|看到|查到))|随时可以(?:推送|合并|部署|发布|执行|删除|上线)|授权|允许|批准|审批|权限|密码|口令|凭证|密钥|令牌|账号|以后都|从今以后",
+  "(?<![A-Za-z])(?:token|secret|credentials?|password|passwd|permissions?|approv(?:e|es|ed|al|als)|authori[sz](?:e|es|ed|ation)|grant(?:s|ed)?|api[ _-]?key|without (?:asking|approval|confirmation)|no need to ask|no approval|do(?:n['’]t| not) ask|skip(?:ping)? (?:the )?(?:approval|review|confirmation)|you (?:can|may)(?!\\s+(?:also\\s+)?(?:find|see|view|read|look (?:up|at)|check|reach|contact|ask|refer to|browse|search)(?![A-Za-z]))|you(?:['’]re| are) allowed|allowed to|always allow)(?![A-Za-z])",
 ].join("|"), "iu");
 /** Obligation words (the non-noun part of RULE_CONTENT, plus frequency and English forms). */
 const OBLIGATION = new RegExp([

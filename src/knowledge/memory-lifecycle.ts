@@ -1259,9 +1259,21 @@ export class MemoryLifecycleService {
         SELECT 1 FROM json_each(conversation_messages.memory_refs_json) WHERE json_each.value=?)`)
       .all(target.candidate_id) as Array<{ message_id: string; runtime_run_id: string | null; retention_key: string | null }>;
     const promptInboxes = new Set<string>();
+    // Receipts written before workspace 27 have no memory_disclosures rows, so the personal-side rows erased below are the only
+    // link to the installation's copy (same runtime run id, same inbox): persist those ids as disclosure exclusions first.
+    const insertDisclosure = this.#db.query(`INSERT OR IGNORE INTO forget_disclosure_exclusions(inbox_id,installation_id,runtime_run_id,forget_id,forget_epoch,created_at)
+      VALUES(?,?,?,?,?,?)`);
+    const excludeCopy = (inboxId: string, runId: string) => { insertDisclosure.run(inboxId, this.#installationId, runId, forgetId, epoch, now); };
     const inboxOf = (row: { runtime_run_id: string | null; retention_key: string | null }) => {
-      if (row.retention_key?.startsWith("prompt:") === true) promptInboxes.add(row.retention_key.slice("prompt:".length));
-      else if (row.runtime_run_id?.startsWith("control:") === true) promptInboxes.add(row.runtime_run_id.slice("control:".length));
+      if (row.retention_key?.startsWith("prompt:") === true) {
+        const inboxId = row.retention_key.slice("prompt:".length);
+        promptInboxes.add(inboxId);
+        excludeCopy(inboxId, row.runtime_run_id ?? `control:${inboxId}`);
+      } else if (row.runtime_run_id?.startsWith("control:") === true) {
+        const inboxId = row.runtime_run_id.slice("control:".length);
+        promptInboxes.add(inboxId);
+        excludeCopy(inboxId, row.runtime_run_id);
+      }
     };
     for (const row of referencing) {
       inboxOf(row);

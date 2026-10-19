@@ -2,13 +2,15 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { Database } from "bun:sqlite";
 
 import { PLATFORM_OWNER_ACCOUNT_ID } from "../src/accounts/personal-tools/channel-ledger.ts";
 import { normalizeDingTalkCallback } from "../src/channels/dingtalk/payload.ts";
 import { withFeatures, type Feature } from "../src/config/features.ts";
 import { Dispatcher } from "../src/dispatch/dispatcher.ts";
 import type { ChannelSenderContext } from "../src/dispatch/private-task-intake.ts";
-import { migrateDirectInstallationMemory, PersonalMemoryManager } from "../src/knowledge/personal-memory.ts";
+import { MemoryLifecycleService } from "../src/knowledge/memory-lifecycle.ts";
+import { migrateDirectInstallationMemory, PersonalMemoryManager, registerSourceForgetHook } from "../src/knowledge/personal-memory.ts";
 import { makeDispatchFixture } from "./helpers/dispatch-fixture.ts";
 
 /**
@@ -266,6 +268,36 @@ describe("M3 follow-up: a receipt that disclosed personal memory stays out after
       expect(JSON.stringify(f.runtime.calls.at(-1))).not.toContain("我喜欢简短回复");
       expect(JSON.stringify(f.runtime.calls.at(-1))).not.toContain("你目前有 1 条个人记忆");
     });
+  });
+
+  test("receipts written before workspace 27 (no disclosure rows) are excluded too: the erased personal-side receipt rows leave their ids behind", async () => {
+    await withFeatures(ON, async () => {
+      const w = world();
+      await w.say("d1", "staff-a", "记住：我喜欢简短回复");
+      await w.say("d1", "staff-a", "查看个人记忆");
+      const personal = w.manager.open({ accountId: "acct-a", agentId: w.agentId });
+      // A v26 store never recorded disclosures: remove them (and any exclusions) to reproduce its data.
+      const db = new Database(personal.paths.database);
+      try {
+        db.query("DELETE FROM memory_disclosures").run();
+        db.query("DELETE FROM forget_disclosure_exclusions").run();
+      } finally { db.close(); }
+      forgetAll(w);
+      await w.say("d1", "staff-a", "还在吗");
+      const text = JSON.stringify(w.f.runtime.calls.at(-1)!.instructionBlocks) + JSON.stringify(w.f.runtime.calls.at(-1));
+      expect(text).not.toContain("我喜欢简短回复");
+      expect(text).not.toContain("你目前有 1 条个人记忆");
+    });
+  });
+
+  test("closing the manager unregisters the source-forget hooks it registered", () => {
+    const w = world();
+    const personal = w.manager.open({ accountId: "acct-a", agentId: w.agentId });
+    const targetId = personal.identity().installationId;
+    registerSourceForgetHook("src-installation", personal);
+    expect(MemoryLifecycleService.sourceForgetPropagators.get("src-installation")?.has(targetId)).toBe(true);
+    w.manager.close();
+    expect(MemoryLifecycleService.sourceForgetPropagators.get("src-installation")?.has(targetId) ?? false).toBe(false);
   });
 
   test("control: without a forget the list receipt stays in the recent conversation", async () => {
