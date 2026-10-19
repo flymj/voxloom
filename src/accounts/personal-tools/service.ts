@@ -227,10 +227,16 @@ type TraceIds = { userId: string; requestId: string } | Tracked;
 const approvalClassOf = (actionId: string): { approval_class?: string } => { try { return { approval_class: catalogAction(actionId).approvalClass }; } catch { return {}; } };
 const traceUserId = (ids: TraceIds): string => "authority" in ids ? principalAccountId(ids.authority) : ids.userId;
 /** The group installation a DingTalk task came from, as admission recorded it in `source_json` (R6-3); null for any other task. */
-function installationOfSource(source: PersonalRequestSource): { installationId: string; hostAccountId: string } | null {
+function isGroupSourced(source: PersonalRequestSource, installation: { conversationKind?: string } | null | undefined): boolean {
+  if (source.provider !== "dingtalk") return false;
+  const kind = installation?.conversationKind ?? source.installation?.conversationKind;
+  // Fail closed: a channel task with an installation but no recorded kind (written before the kind was stored) counts as group.
+  return kind === "group" || (kind === undefined && (installation != null || source.installation !== undefined));
+}
+function installationOfSource(source: PersonalRequestSource): { installationId: string; hostAccountId: string; conversationKind?: "direct" | "group" } | null {
   const ref = source.installation;
   return source.provider === "dingtalk" && ref !== undefined && typeof ref.installationId === "string" && typeof ref.hostAccountId === "string" && ref.installationId !== "" && ref.hostAccountId !== ""
-    ? { installationId: ref.installationId, hostAccountId: ref.hostAccountId } : null;
+    ? { installationId: ref.installationId, hostAccountId: ref.hostAccountId, ...(ref.conversationKind === undefined ? {} : { conversationKind: ref.conversationKind }) } : null;
 }
 /** The requester recorded at admission, for a run that is (re)started without the coordinator's options; undefined means the account itself. */
 function requesterFromStored(store: PersonalControlStore, userId: string, requestId: string): RunRequester | undefined {
@@ -276,7 +282,7 @@ interface Tracked {
   mcp?: McpMountLease;
   mcpClosing?: Promise<void>;
   /** The group installation a DingTalk task came from (trusted coordinator); the shared MCP layer of a self run is read from it. */
-  installationRef: { installationId: string; hostAccountId: string } | null;
+  installationRef: { installationId: string; hostAccountId: string; conversationKind?: "direct" | "group" } | null;
   /** Who the run acts as (principal) and who asked for it (requester); fixed at admission. */
   authority: RunAuthority;
   /** R6-3: the group's shared plugins as captured when the run was prepared; null when the group shares none (or the run is not a group member's). */
@@ -1230,7 +1236,7 @@ export class PersonalToolsService implements PersonalHttpService {
     /** Who asked (the group member behind the run); omitted means the account itself. */
     requester?: RunRequester;
     /** The group installation the task came from (trusted coordinator only); enables that installation's skill grants. */
-    installation?: { installationId: string; hostAccountId: string };
+    installation?: { installationId: string; hostAccountId: string; conversationKind?: "direct" | "group" };
     /** The ledger intake's correlation id (one per inbound message); recorded on the new task's source. */
     correlationId?: string }): Promise<PersonalTaskView> {
     if (input.source.provider !== "dingtalk" && input.source.provider !== "workbench") fail("INVALID_INPUT");
@@ -1415,7 +1421,7 @@ export class PersonalToolsService implements PersonalHttpService {
 
   /** Shared admission + start of createTask and admitChannelTask. `choose` supplies the policy and the immutable source. */
   async #admitAndStart(userId: string, input: PersonalTaskCreateInput,
-    choose: (data: PersonalTaskCreateInput) => { policy: PersonalTaskPolicy; source: PersonalRequestSource }, session?: { key: string }, resultDelivery?: ResultDeliveryHint, images?: readonly RuntimeImageAttachment[], options?: { deadlineCapAt?: number | null; requestId?: string; teamContext?: string; ingressContext?: InstallationRunContext; requester?: RunRequester; installation?: { installationId: string; hostAccountId: string }; correlationId?: string }): Promise<PersonalTaskView> {
+    choose: (data: PersonalTaskCreateInput) => { policy: PersonalTaskPolicy; source: PersonalRequestSource }, session?: { key: string }, resultDelivery?: ResultDeliveryHint, images?: readonly RuntimeImageAttachment[], options?: { deadlineCapAt?: number | null; requestId?: string; teamContext?: string; ingressContext?: InstallationRunContext; requester?: RunRequester; installation?: { installationId: string; hostAccountId: string; conversationKind?: "direct" | "group" }; correlationId?: string }): Promise<PersonalTaskView> {
     // Resolved before the synchronous admit-reserve-submit step so a concurrent replay still sees the tracker.
     const target = this.#target(userId);
     const gate = await this.#gate(target);
@@ -1470,7 +1476,7 @@ export class PersonalToolsService implements PersonalHttpService {
     try { return serializeTeamContext(team); } catch { throw new PersonalControlError("team_unavailable", "the team snapshot is invalid"); }
   }
 
-  #start(userId: string, request: PersonalAdmittedRequest, message: string, gateOpen: boolean, verified: boolean, gate: string = gateOpen ? "open" : "closed", session?: { key: string }, target: ExecTarget | "required" | null = null, resultDelivery?: ResultDeliveryHint, images?: readonly RuntimeImageAttachment[], options?: { deadlineCapAt?: number | null; requester?: RunRequester; installation?: { installationId: string; hostAccountId: string } }): void {
+  #start(userId: string, request: PersonalAdmittedRequest, message: string, gateOpen: boolean, verified: boolean, gate: string = gateOpen ? "open" : "closed", session?: { key: string }, target: ExecTarget | "required" | null = null, resultDelivery?: ResultDeliveryHint, images?: readonly RuntimeImageAttachment[], options?: { deadlineCapAt?: number | null; requester?: RunRequester; installation?: { installationId: string; hostAccountId: string; conversationKind?: "direct" | "group" } }): void {
     const execution = this.#execution!;
     const ids = { userId, requestId: request.requestId };
     // Executor mode without a live session or without a passed boundary verification: the request stays admitted
@@ -1630,6 +1636,15 @@ export class PersonalToolsService implements PersonalHttpService {
    */
   #withPersonalMemory(tracked: Tracked, ids: TraceIds, userId: string, request: PersonalAdmittedRequest, message: string, input: GenericRunInput): GenericRunInput {
     if (this.#personalMemory === undefined || !featureEnabled("personal-memory")) return input;
+    // Group decision (private-context taint, 2026-10-19): a group-sourced task never receives the member's PERSONAL memory. Its result is
+    // delivered to the group, so injecting it would put private context in a group-visible answer; with no injection a plain question on the
+    // group's authorized knowledge bases stays group-deliverable. Personal memory stays for direct chats and the Workbench. Other personal
+    // sources a group task may still touch (non-group-authorized knowledge, own MCP data, released operations) taint the request at the
+    // moment of access (protectKnowledge / usedPersonalData), which makes delivery private.
+    if (isGroupSourced(request.source, tracked.installationRef)) {
+      this.#note(ids, "memory.personal.skipped", "群内任务不注入个人记忆", { reason: "group_conversation" });
+      return input;
+    }
     try {
       const store = this.#personalMemory.open({ accountId: userId, agentId: request.agent.agentId });
       const now = Date.now();

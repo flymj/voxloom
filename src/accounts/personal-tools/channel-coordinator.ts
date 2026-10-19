@@ -690,7 +690,7 @@ export class ChannelTaskCoordinator {
         correlationId: intake.correlationId,
         requester: authority.requester,
         // Carry the authenticated binding for web access in both direct and group conversations.
-        ...(intake.provider === "dingtalk" ? { installation: { installationId: intake.installationId, hostAccountId: intake.hostAccountId } } : {}),
+        ...(intake.provider === "dingtalk" ? { installation: { installationId: intake.installationId, hostAccountId: intake.hostAccountId, conversationKind: intake.conversationKind } } : {}),
       });
       requestId = view.request.requestId;
     } catch (error) {

@@ -117,7 +117,7 @@ test("another owner or another agent sees nothing", async () => {
   expect(memoryBlock(w.runs[2]!)).toBeUndefined();
 });
 
-test("a group-sourced task retains only the owner's request text", async () => {
+test("a group-sourced task (also one stored before the conversation kind was recorded) neither reads nor feeds personal memory", async () => {
   const w = await world(true);
   const view = await w.ask(A, w.agent1, ASK, {
     installation: { installationId: "inst-1", hostAccountId: "platform" },
@@ -126,13 +126,9 @@ test("a group-sourced task retains only the owner's request text", async () => {
   });
   await w.settle(view.request.requestId, A);
   const store = w.manager.open({ accountId: A, agentId: w.agent1.agentId });
-  const text = JSON.stringify(store.listConversationMessages());
-  expect(text).toContain(ASK);
-  // Only the owner's request is retained; nothing else of the group conversation (here, the task's own source ids) reaches the store.
-  expect(text).not.toContain("g1");
-  expect(text).not.toContain("inst-1");
-  expect(store.listConversationMessages().every(m => m.actorId === A || m.direction === "assistant")).toBe(true);
-  expect(store.listConversationMessages().filter(m => m.direction === "inbound")).toHaveLength(1);
+  // Fail closed: no recorded kind with an installation counts as group, so nothing of the group conversation reaches the store.
+  expect(store.listConversationMessages()).toHaveLength(0);
+  expect(store.memory().list()).toHaveLength(0);
 });
 
 test("a partial result is not learned", async () => {

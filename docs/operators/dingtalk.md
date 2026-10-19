@@ -544,3 +544,5 @@ The current DingTalk markdown template has no verified native collapse control,
 so history is hidden on the card rather than represented as a truncated fold.
 Legacy/private group sessions retain final-only disclosure; shared session
 proof, taint, request revocation and epoch checks still gate all live bodies.
+
+个人记忆（`personal-memory`）只注入单聊与工作台任务；群内任务不注入发起成员的个人记忆，因此群里仅用本群授权知识库的提问结果可直接回群，而任何个人上下文（非群授权知识、个人 MCP 数据、已放行的个人操作）仍会使结果转为私聊交付。
