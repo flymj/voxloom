@@ -137,8 +137,8 @@ test("ordinary observer and dream knowledge stay in each account workspace", asy
     expect(dreamInputs).toHaveLength(1);
     expect(dreamInputs[0]!.message).toContain(own.agent.instructions);
     expect(dreamInputs[0]!.message).not.toContain(other.agent.instructions);
-    // One human source (the local operator): the Dream entry waits as pending (M2-c, M3 host validation).
-    expect(store.listDynamicCandidates().some((candidate) => candidate.origin === "dream" && candidate.status === "pending")).toBe(true);
+    // One human source (the local operator): the Dream entry is an active expiring observation (S3b-1).
+    expect(store.listDynamicCandidates().some((candidate) => candidate.origin === "dream" && candidate.status === "active" && candidate.tier === "observation")).toBe(true);
     expect(JSON.stringify(store.listDreamJournal())).not.toContain(other.agent.instructions);
   }
 });

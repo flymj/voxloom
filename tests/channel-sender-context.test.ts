@@ -20,14 +20,14 @@ function accounts(bound = true, permission: boolean | null = null) {
 }
 test("identity lookup uses the complete receiving application and sender scope", () => {
   const f = accounts();
-  expect(inspectChannelSender(input, f.store, settings)).toEqual({ bound: true, personalExecution: true, selfRoute: "sender_registered" });
+  expect(inspectChannelSender(input, f.store, settings)).toEqual({ bound: true, accountId: USER, personalExecution: true, selfRoute: "sender_registered" });
   expect(f.seen).toEqual([{ clientId: "app", corpId: "corp", subjectKind: "staff", subjectId: "person" }]);
 });
 test("unbound and bound-without-task-permission remain distinct; no row means enabled, a disabled row means no personal execution", () => {
   expect(inspectChannelSender(input, accounts(false).store, settings)).toEqual({ bound: false, personalExecution: false, selfRoute: "provision_disabled" });
-  expect(inspectChannelSender(input, accounts(true, null).store, settings)).toEqual({ bound: true, personalExecution: true, selfRoute: "sender_registered" });
-  expect(inspectChannelSender(input, accounts(true, true).store, settings)).toEqual({ bound: true, personalExecution: true, selfRoute: "sender_registered" });
-  expect(inspectChannelSender(input, accounts(true, false).store, settings)).toEqual({ bound: true, personalExecution: false, selfRoute: "sender_registered" });
+  expect(inspectChannelSender(input, accounts(true, null).store, settings)).toEqual({ bound: true, accountId: USER, personalExecution: true, selfRoute: "sender_registered" });
+  expect(inspectChannelSender(input, accounts(true, true).store, settings)).toEqual({ bound: true, accountId: USER, personalExecution: true, selfRoute: "sender_registered" });
+  expect(inspectChannelSender(input, accounts(true, false).store, settings)).toEqual({ bound: true, accountId: USER, personalExecution: false, selfRoute: "sender_registered" });
 });
 test("only the initiator's installed provider readiness is discovered, never credentials or another account", () => {
   const root = mkdtempSync(join(tmpdir(), "vox-sender-context-")); roots.push(root); mkdirSync(join(root, "control"));
@@ -40,7 +40,8 @@ test("only the initiator's installed provider readiness is discovered, never cre
   add(USER, "a1", 1); add(USER, "github", 0); add("another-user", "dws", 1); db.close();
   const result = inspectChannelSender(input, accounts().store, settings, root);
   expect(result.services).toEqual([{ provider: "a1", connection: "connected", capabilities: ["acode"] }]);
-  expect(JSON.stringify(result)).not.toContain(USER);
+  expect(JSON.stringify(result.services)).not.toContain(USER);
+  expect(Object.entries(result).filter(([key, value]) => key !== "accountId" && JSON.stringify(value).includes(USER))).toEqual([]);
   expect(JSON.stringify(result)).not.toContain("NEVER_DISCLOSE");
 });
 

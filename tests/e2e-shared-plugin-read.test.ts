@@ -150,7 +150,7 @@ describe("a shared plugin read, from the group message to the sharer's page", ()
     const inboxId = await w.send("m1", "查一下发布说明", REGISTERED);
     await w.until(() => w.dispatches.length === 1, "dispatch");
     // routing: by who the sender is, never by what is asked
-    expect(w.groupTrace(inboxId).find(step => step.kind === "route.decided")?.detail).toEqual({ route: "self_task", reason: "sender_registered" });
+    expect(w.groupTrace(inboxId).find(step => step.kind === "route.decided")?.detail).toMatchObject({ route: "self_task", reason: "sender_registered", publicReadConversation: false, agentReadOnly: false });
     const row = w.ledger.listIntake({ limit: 5 }).find(item => item.requestId !== null)!;
     expect(row).toMatchObject({ outcome: "task", userId: MEMBER });
     expect("capabilitySource" in row).toBe(false);
@@ -179,7 +179,7 @@ describe("a shared plugin read, from the group message to the sharer's page", ()
     const w = await world();
     const inboxId = await w.send("m1", "查一下发布说明", OPEN);
     for (let i = 0; i < 10; i += 1) { await w.coordinator.tick(); await Bun.sleep(5); }
-    expect(w.groupTrace(inboxId).find(step => step.kind === "route.decided")?.detail).toEqual({ route: "shared_read", reason: "sender_open" });
+    expect(w.groupTrace(inboxId).find(step => step.kind === "route.decided")?.detail).toMatchObject({ route: "shared_read", reason: "sender_open", publicReadConversation: true, agentReadOnly: false });
     expect(w.ledger.listIntake({ limit: 10 })).toEqual([]);
     expect(w.dispatches).toHaveLength(0);
     expect(w.driverCalls).toEqual([]);

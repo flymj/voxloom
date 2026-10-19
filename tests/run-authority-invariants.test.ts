@@ -931,7 +931,7 @@ describe("R6-2 group routing: reads with the sharer, writes with yourself", () =
     expect("delegation" in resolved).toBe(false);
     // the dispatcher's trace names the route
     const routed = w.groupTrace(sent.inboxId).find(step => step.kind === "route.decided");
-    expect(routed?.detail).toEqual({ route: "self_task", reason: "sender_registered" });
+    expect(routed?.detail).toMatchObject({ route: "self_task", reason: "sender_registered", publicReadConversation: false, agentReadOnly: false });
     expect(w.groupTrace(sent.inboxId).map(step => step.kind)).not.toContain("intent.classified");
     // (b) the shared calls: principal = share source (or the host), requester = the member's subject
     const grant = w.dispatches[0]!.mcp!;
@@ -979,7 +979,7 @@ describe("R6-2 group routing: reads with the sharer, writes with yourself", () =
     expect(run.requestedCapabilities).toEqual(["read"]);
     expect(run.hostGrant).toBeUndefined();
     expect(run.instructions.join("\n")).toContain("请私聊我（点我的头像），我会在私聊里引导你注册并继续。");
-    expect(w.groupTrace(sent.inboxId).find(step => step.kind === "route.decided")?.detail).toEqual({ route: "shared_read", reason: "sender_open" });
+    expect(w.groupTrace(sent.inboxId).find(step => step.kind === "route.decided")?.detail).toMatchObject({ route: "shared_read", reason: "sender_open", publicReadConversation: true, agentReadOnly: false });
   });
 
   test("(d2) an open sender's shared MCP calls are routed to the shared identity in the group-run trace, and a write waits for the in-group confirmation", async () => {
@@ -1004,8 +1004,8 @@ describe("R6-2 group routing: reads with the sharer, writes with yourself", () =
     const registered = await w.send("m1", "查 CI", REGISTERED_STAFF);
     const open = await w.send("m2", "查 CI", OPEN_STAFF);
     await eventually(w, () => w.dispatches.length === 1, "registered member dispatch");
-    expect(w.groupTrace(registered.inboxId).find(step => step.kind === "route.decided")?.detail).toEqual({ route: "self_task", reason: "sender_registered" });
-    expect(w.groupTrace(open.inboxId).find(step => step.kind === "route.decided")?.detail).toEqual({ route: "shared_read", reason: "sender_open" });
+    expect(w.groupTrace(registered.inboxId).find(step => step.kind === "route.decided")?.detail).toMatchObject({ route: "self_task", reason: "sender_registered", publicReadConversation: false, agentReadOnly: false });
+    expect(w.groupTrace(open.inboxId).find(step => step.kind === "route.decided")?.detail).toMatchObject({ route: "shared_read", reason: "sender_open", publicReadConversation: true, agentReadOnly: false });
     // One task, the registered member's own; the open sender produced none and the shared run has no personal tool surface at all.
     const rows = taskRows(w);
     expect(rows).toHaveLength(1);
@@ -1037,7 +1037,7 @@ describe("R6-2 group routing: reads with the sharer, writes with yourself", () =
       expect(run).not.toHaveProperty("pluginResources");
     }
     for (const sent of [registered, open]) {
-      expect(w.groupTrace(sent.inboxId).find(step => step.kind === "route.decided")?.detail).toEqual({ route: "shared_read", reason: "agent_read_only" });
+      expect(w.groupTrace(sent.inboxId).find(step => step.kind === "route.decided")?.detail).toMatchObject({ route: "shared_read", reason: "agent_read_only", publicReadConversation: true, agentReadOnly: true });
     }
   });
 });

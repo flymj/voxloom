@@ -13,7 +13,7 @@ import { CodingTaskOutboxReconciler } from "../src/coding/task-outbox-reconciler
 import { retainCodingTaskResultContext } from "../src/coding/task-context.ts";
 import { verifyCodingProjection } from "../src/coding/coding-projection-verifier.ts";
 
-test("positive card feedback is idempotent and creates one pending knowledge hint", async () => {
+test("positive card feedback is idempotent and creates one active observation", async () => {
   const fixture = makeDispatchFixture();
   const installation = fixture.bind("group-a", "Agent", "Answer from context");
   const inboxId = fixture.acceptMention(
@@ -51,8 +51,12 @@ test("positive card feedback is idempotent and creates one pending knowledge hin
   ).toHaveLength(1);
   expect(store.listDynamicCandidates()).toEqual([
     expect.objectContaining({
-      status: "pending",
       kind: "solution",
+      status: "active",
+      tier: "observation",
+      origin: "feedback",
+      claimedBy: "user",
+      use: "retrieval",
       title: "请解释架构层次",
     }),
   ]);
