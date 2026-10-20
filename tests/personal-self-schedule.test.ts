@@ -33,7 +33,7 @@ describe("runScheduleOperation gates", () => {
   };
   test("every operation is refused for a routine-origin run, even with invalid args", async () => {
     const h = harness();
-    for (const op of ["schedule_create", "schedule_list", "schedule_update", "schedule_pause", "schedule_resume", "schedule_delete", "schedule_history"] as const) {
+    for (const op of ["schedule_create", "schedule_list", "schedule_get", "schedule_update", "schedule_pause", "schedule_resume", "schedule_delete", "schedule_history"] as const) {
       await expect(h.run(op, {}, { provider: "routine" })).rejects.toMatchObject({ code: "self_scheduled_run" });
     }
   });
@@ -51,6 +51,17 @@ describe("runScheduleOperation gates", () => {
     expect(await h.run("schedule_history", { schedule_id: id })).toEqual({ schedule_id: id, runs: [] });
     expect(await h.run("schedule_delete", { schedule_id: id, expected_revision: 4 })).toMatchObject({ schedule_id: id, enabled: false, next_run_at: null });
     expect(await h.run("schedule_list", {})).toEqual({ schedules: [] });
+  });
+  test("schedule_get returns complete requirements without leaking another owner's plan", async () => {
+    const h = harness();
+    const message = "数".repeat(8_170) + "\n交付：固定四节，写入文档并回当前会话。";
+    const created = await h.run("schedule_create", { message, schedule: daily }) as { schedule_id: string };
+    const detail = await h.run("schedule_get", { schedule_id: created.schedule_id });
+    expect(detail).toMatchObject({ schedule_id: created.schedule_id, message, timezone: "Asia/Shanghai", schedule: daily, enabled: true, revision: 1 });
+    const { selfResultSchema } = await import("../src/accounts/personal-tools/self-protocol.ts");
+    expect(selfResultSchema.safeParse(detail).success).toBe(true);
+    await expect(h.run("schedule_get", { schedule_id: created.schedule_id }, { userId: B })).rejects.toMatchObject({ code: "self_schedule_not_found" });
+    await expect(h.run("schedule_get", { schedule_id: created.schedule_id, userId: B })).rejects.toMatchObject({ code: "self_invalid_input" });
   });
   test("schedule_history reports a pending occurrence", async () => {
     const h = harness();
