@@ -17,21 +17,26 @@ const bindingText = z.string().min(1).max(512);
 export const scheduleDestinationSchema = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("task_page") }).strict(),
   z.object({ kind: z.literal("conversation"), provider: z.literal("dingtalk"), installationId: bindingText, connectionId: bindingText,
-    connectionScope: bindingText, hostAccountId: bindingText, conversationId: bindingText, conversationKind: z.enum(["direct", "group"]),
+    connectionScope: bindingText, hostAccountId: bindingText, conversationId: bindingText, conversationKind: z.enum(["direct", "group"]), deliveryTarget: z.literal("initiator").optional(), robotCode: bindingText.optional(),
+    executionBinding: z.object({ epoch: z.number().int().nonnegative(), mode: z.enum(["none", "mcp", "mcp_shared_only", "account"]), shareSourceAccountId: bindingText.nullable() }).strict().optional(),
     recipient: z.object({ clientId: bindingText, corpId: bindingText, subjectKind: z.enum(["staff", "open"]), subjectId: bindingText, displayName: z.string().max(256) }).strict(),
     agentId: bindingText, ownerAccountId: bindingText, consent: z.object({ at: z.number().int().nonnegative(), requestId: bindingText }).strict(),
   }).strict(),
-]);
+]).superRefine((destination, context) => {
+  if (destination.kind === "conversation" && destination.deliveryTarget === "initiator" && (!destination.robotCode || destination.recipient.subjectKind !== "staff" || (destination.conversationKind === "group" && !destination.executionBinding))) {
+    context.addIssue({ code: z.ZodIssueCode.custom, message: "initiator_requires_staff_and_robot" });
+  }
+});
 export type ScheduleDestination = z.infer<typeof scheduleDestinationSchema>;
 export type ConversationDestination = Extract<ScheduleDestination, { kind: "conversation" }>;
 export type ScheduleDeliveryOutcome = "pending" | "delivered" | `fallback:${string}`;
 /** Public projections disclose only the conversation kind and last four characters, never addressing identities. */
 export const scheduleDestinationViewSchema = z.discriminatedUnion("kind", [z.object({ kind: z.literal("task_page") }).strict(),
-  z.object({ kind: z.literal("conversation"), provider: z.literal("dingtalk"), conversationKind: z.enum(["direct", "group"]), conversationId: z.string().regex(/^…[\s\S]{1,8}$/u).max(9), consentAt: z.number().int().nonnegative() }).strict()]);
+  z.object({ kind: z.literal("conversation"), provider: z.literal("dingtalk"), conversationKind: z.enum(["direct", "group"]), deliveryTarget: z.literal("initiator").optional(), conversationId: z.string().regex(/^…[\s\S]{1,8}$/u).max(9), consentAt: z.number().int().nonnegative() }).strict()]);
 export type ScheduleDestinationView = z.infer<typeof scheduleDestinationViewSchema>;
 export function scheduleDestinationView(destination: ScheduleDestination): ScheduleDestinationView {
-  return destination.kind === "task_page" ? destination : { kind: "conversation", provider: "dingtalk", conversationKind: destination.conversationKind,
-    conversationId: `…${Array.from(destination.conversationId).slice(-4).join("")}`, consentAt: destination.consent.at };
+  return destination.kind === "task_page" ? destination : { kind: "conversation", provider: "dingtalk", conversationKind: destination.deliveryTarget === "initiator" ? "direct" : destination.conversationKind,
+    ...(destination.deliveryTarget === "initiator" ? { deliveryTarget: destination.deliveryTarget } : {}), conversationId: `…${Array.from(destination.conversationId).slice(-4).join("")}`, consentAt: destination.consent.at };
 }
 export interface ScheduleRecord {
   scheduleId: string; userId: string; ownerAccountId: string; agentId: string; message: string;

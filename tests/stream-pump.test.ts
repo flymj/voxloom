@@ -344,3 +344,62 @@ test("failed group card names the Console task and does not promise a nonexisten
   expect(port.calls.at(-1)?.content).not.toContain("结果仅向发起人提供");
   pump.stop();
 });
+
+
+test("a finalized question segment carries waiting presentation without a task terminal", async () => {
+  const led = fakeStreamLedger();
+  led.facts = { ...led.facts, conversationKind: "group" };
+  const record = led.streamRecord.bind(led);
+  led.streamRecord = id => { const value = record(id); return value && { ...value, conversationKind: "group" }; };
+  const page = led.log.readPage.bind(led.log);
+  led.log.readPage = (task, after, limit) => {
+    const p = page(task, after, limit);
+    return { ...p, events: p.events.map(e => e.event.kind === "terminal" ? { ...e, event: { kind: "question" as const, text: "确认创建？" } } : e) };
+  };
+  const port = fakeStreamPort({ isolatesStaleUpdates: true });
+  const starts: unknown[] = [], updates: unknown[] = [];
+  const start = port.startStream.bind(port), update = port.updateStream.bind(port);
+  port.startStream = input => { starts.push(input); return start(input); };
+  port.updateStream = input => { updates.push(input); return update(input); };
+  led.publishTerminal(1);
+  const pump = new StreamDeliveryPump({ ledger: led, log: led.log, send: port, visibility: () => led.facts, now: led.now });
+  pump.start(); led.advance(1000);
+  await new Promise(resolve => setTimeout(resolve, 0));
+  expect(starts[0]).toMatchObject({ title: "等你回复", waitingForInput: true });
+  expect(updates[0]).toMatchObject({ final: true, waitingForInput: true });
+  expect(port.calls.at(-1)?.content).not.toContain("任务已结束");
+  pump.stop();
+});
+
+
+test.each(['active', 'resumed', 'terminal', 'private-group'] as const)('question choice interaction is forwarded only for an authorized active question: %s', async state => {
+  const led = fakeStreamLedger();
+  const interaction = { token: '11111111-1111-4111-8111-111111111111', choices: ['确认创建', '暂不创建'] };
+  const original = led.log.readPage.bind(led.log);
+  if (state === 'private-group') {
+    led.facts = { ...led.facts, conversationKind: 'group', tainted: true };
+    const record = led.streamRecord.bind(led);
+    led.streamRecord = id => { const r = record(id); return r && { ...r, conversationKind: 'group' }; };
+  }
+  led.log.readPage = (id, after, limit) => {
+    const p = original(id, after, limit);
+    return { ...p, events: p.events.flatMap(e => e.event.kind === 'terminal' ? [
+      { ...e, event: { kind: 'question' as const, text: '确认创建？', interaction } },
+      ...(state === 'resumed' ? [{ ...e, readSeq: e.readSeq + 1, event: { kind: 'status' as const, code: 'running' as const } }] : []),
+      ...(state === 'terminal' ? [{ ...e, readSeq: e.readSeq + 1 }] : []),
+    ] : [e]) };
+  };
+  const port = fakeStreamPort({ isolatesStaleUpdates: true }), forwarded: unknown[] = [];
+  const start = port.startStream.bind(port), update = port.updateStream.bind(port);
+  port.startStream = input => { forwarded.push(input); return start(input); };
+  port.updateStream = input => { forwarded.push(input); return update(input); };
+  led.publishTerminal(1);
+  const pump = new StreamDeliveryPump({ ledger: led, log: led.log, send: port, visibility: () => led.facts, now: led.now });
+  pump.start(); led.advance(1000); await new Promise(resolve => setTimeout(resolve, 0));
+  expect(forwarded.length).toBeGreaterThan(0);
+  for (const input of forwarded) {
+    if (state === 'active') expect(input).toMatchObject({ waitingForInput: true, questionInteraction: interaction });
+    else expect(input).not.toHaveProperty('questionInteraction');
+  }
+  pump.stop();
+});

@@ -1,3 +1,6 @@
+import { QuestionCardActionQueue } from "../dispatch/question-card-actions.ts";
+import { createQuestionCardActionConsumer } from "../accounts/personal-tools/question-card-consumer.ts";
+import { RunEventLog } from "../accounts/personal-tools/run-events/log-store.ts";
 import { ScheduleConversationDelivery } from "../accounts/personal-tools/schedule-conversation.ts";
 import { scheduleRegistryFacts } from "../accounts/personal-tools/schedule-registry.ts";
 import { installationRunPolicySchema } from "../conversations/run-policy.ts";
@@ -804,8 +807,14 @@ export async function startAdminConsole(options: {
   let machineDirectory: AccountMachineDirectory | null = null;
   let channelCoordinator: ChannelTaskCoordinator | null = null;
   let channelLedger: ChannelTaskLedger | null = null;
+  let questionActionQueue: QuestionCardActionQueue | null = null;
+  let questionActionConsumer: ReturnType<typeof createQuestionCardActionConsumer> | null = null;
   let scheduleHost: PersonalScheduleHost | null = null;
-  const closeChannelTasks = (): void => {
+  const closeChannelTasks = async (): Promise<void> => {
+    await questionActionConsumer?.stop();
+    questionActionConsumer = null;
+    questionActionQueue?.close();
+    questionActionQueue = null;
     channelCoordinator?.stop();
     channelCoordinator = null;
     try { channelLedger?.close(); } catch { /* already closed */ }
@@ -1155,10 +1164,17 @@ export async function startAdminConsole(options: {
         // The initiator's explicit Console decision is the only path that may publish a tainted result.
         personalService.setScheduleConversations(schedules, (userId, input) => schedules.admitOccurrence(userId, input, id => coordinator.admitScheduleIntake(id)));
         personalService.setChannelPublisher(coordinator);
+        const questionQueue = questionActionQueue = new QuestionCardActionQueue(personalRoot);
+        questionActionConsumer = createQuestionCardActionConsumer({ queue: questionQueue, ledger, registry, scopedRegistry: scheduleRegistryFacts(options.paths, registry), log: new RunEventLog(personalRoot),
+          isUserEnabled: userId => registry.accounts().getUser(userId)?.enabled === true,
+          resolveSender: sender => sender.subjectKind === "account" ? null : registry.accounts().dingtalkBindings().resolve({ clientId: sender.clientId, corpId: sender.corpId, subjectKind: sender.subjectKind, subjectId: sender.subjectId }),
+          replyChoice: (userId, requestId, token, choiceIndex) => personalService!.replyQuestionChoice(userId, requestId, token, choiceIndex),
+        });
+        questionActionConsumer.start();
         coordinator.start();
       } catch {
         console.warn("VoxLoom channel_tasks_unavailable");
-        closeChannelTasks();
+        await closeChannelTasks();
       }
     }
     const server = Bun.serve({
@@ -1347,7 +1363,7 @@ export async function startAdminConsole(options: {
         const closingKnowledge = knowledge?.close();
         await server.stop(true);
         // The link goes first: its session end fails the in-flight personal runs through the (still open) service.
-        closeChannelTasks();
+        await closeChannelTasks();
         await scheduleHost?.stop();
         executorLink?.stop();
         stopDedicatedLinks();
@@ -1369,7 +1385,7 @@ export async function startAdminConsole(options: {
     if (reconcileTimer !== null) clearInterval(reconcileTimer);
     if (pumpTimer !== null) clearInterval(pumpTimer);
     await stopServer?.();
-    closeChannelTasks();
+    await closeChannelTasks();
     await scheduleHost?.stop();
     executorLink?.stop();
     stopDedicatedLinks();

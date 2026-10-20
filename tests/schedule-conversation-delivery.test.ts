@@ -10,6 +10,7 @@ import { PersonalControlStore } from '../src/accounts/personal-tools/control-sto
 import { ChannelTaskLedger, type IntakeView } from '../src/accounts/personal-tools/channel-ledger.ts';
 import { ScheduleAdmissionPending, ScheduleConversationDelivery, scheduleStreamFence } from '../src/accounts/personal-tools/schedule-conversation.ts';
 import { ChannelTaskCoordinator } from '../src/accounts/personal-tools/channel-coordinator.ts';
+import { scheduleDestinationSchema } from '../src/accounts/personal-tools/schedule-store.ts';
 import { runScheduleOperation } from '../src/accounts/personal-tools/self-schedule.ts';
 import { RunEventLog } from '../src/accounts/personal-tools/run-events/log-store.ts';
 import { ParentEventSink } from '../src/accounts/personal-tools/run-events/parent-sink.ts';
@@ -31,16 +32,16 @@ function fixture(kind: 'direct' | 'group' = 'direct') {
   let ledger = ChannelTaskLedger.open(root); cleanups.push(() => ledger.close());
   let store = control.schedules();
   const agent = { agentId: 'agent', revision: 1, enabled: true, kind: 'local' } as AgentDefinition;
-  const installation = { installationId: 'installation', provider: 'dingtalk', connectionId: 'connection', conversationId: 'conversation-1234', agentId: 'agent', enabled: true, state: 'active', groupShareMode: 'account', shareSourceAccountId: A } as ConversationInstallation;
-  const connection = { connectionId: 'connection', provider: 'dingtalk', clientId: 'app', enabled: true } as ChannelConnection;
-  const state = { bound: true, tainted: false, status: 'completed', reject: false, gate: null as Promise<void> | null };
+  const installation = { installationId: 'installation', provider: 'dingtalk', connectionId: 'connection', conversationId: 'conversation-1234', agentId: 'agent', enabled: true, state: 'active', bindingEpoch: 1, groupShareMode: 'account', shareSourceAccountId: A } as ConversationInstallation;
+  const connection = { connectionId: 'connection', provider: 'dingtalk', clientId: 'app', robotCode: 'fake-robot', enabled: true } as ChannelConnection;
+  const state = { userEnabled: true, bound: true, tainted: false, status: 'completed', reject: false, gate: null as Promise<void> | null };
   const traces: unknown[] = [], admissions: { source: PersonalRequestSource; installation?: unknown; scheduleOrigin?: unknown }[] = [];
-  const facts = { installation: () => installation, connection: () => connection, resolveSender: (sender: { subjectId: string }) => state.bound ? { userId: sender.subjectId === 'staff-a' ? A : B } : null,
+  const facts = { isUserEnabled: () => state.userEnabled, installation: () => installation, connection: () => connection, resolveSender: (sender: { subjectId: string }) => state.bound ? { userId: sender.subjectId === 'staff-a' ? A : B } : null,
     trace: (userId: string, requestId: string, outcome: unknown) => { traces.push({ userId, requestId, outcome }); } };
   let conversations = new ScheduleConversationDelivery({ ledger, store, ...facts });
-  const submitOrigin = (userId = A) => {
+  const submitOrigin = (userId = A, subjectKind: "staff" | "open" = "staff") => {
     const { intakeId } = ledger.submitIntake({ provider: 'dingtalk', hostAccountId: A, connectionId: 'connection', installationId: 'installation', conversationId: installation.conversationId, conversationKind: kind,
-      messageId: randomUUID(), sender: { clientId: 'app', corpId: 'corp', subjectKind: 'staff', subjectId: userId === A ? 'staff-a' : 'staff-b', displayName: 'Owner' }, agentOwnerId: A, agentId: 'agent', agentRevision: 1, text: 'schedule here' });
+      messageId: randomUUID(), ingressRobotCode: 'fake-robot', sender: { clientId: 'app', corpId: 'corp', subjectKind, subjectId: userId === A ? 'staff-a' : 'staff-b', displayName: 'Owner' }, agentOwnerId: A, agentId: 'agent', agentRevision: 1, text: 'schedule here' });
     ledger.claimIntakeById('origin', intakeId); ledger.settleIntake('origin', intakeId, { outcome: 'task', userId, requestId: randomUUID() });
     const intake = ledger.getIntake(intakeId)!;
     return { source: { provider: 'dingtalk' as const, connectionScope: intake.connectionScope, conversationId: intake.conversationId, messageId: intake.messageId,
@@ -71,7 +72,7 @@ function fixture(kind: 'direct' | 'group' = 'direct') {
   let c = coordinator();
   const occur = async (schedule: Awaited<ReturnType<typeof create>>, queued = false) => {
     store.materializeDue(schedule.nextRunAt!);
-    const admission = conversations.admitOccurrence(A, { scheduleId: schedule.scheduleId, scheduledFor: schedule.nextRunAt!, agent: request.agent, input: schedule.message }, async intakeId => queued ? null : c.admitScheduleIntake(intakeId));
+    const admission = conversations.admitOccurrence(schedule.userId, { scheduleId: schedule.scheduleId, scheduledFor: schedule.nextRunAt!, agent: request.agent, input: schedule.message }, async intakeId => queued ? null : c.admitScheduleIntake(intakeId));
     // A queued intake intentionally leaves the occurrence pending; it must not create a second task-page admission.
     if (queued) await expect(admission).rejects.toBeInstanceOf(ScheduleAdmissionPending);
     const id = queued ? null : await admission;
@@ -82,6 +83,7 @@ function fixture(kind: 'direct' | 'group' = 'direct') {
   const starts: StreamStart[] = [], updates: StreamUpdate[] = [], plain: unknown[] = [];
   let tick = () => {};
   const now = Object.assign(() => NOW, { subscribe: (listener: () => void) => { tick = listener; return () => { tick = () => {}; }; } });
+  const activePumps: StreamDeliveryPump[] = [];
   const pump = (sendOverride?: StreamSendPort) => {
     const p = new StreamDeliveryPump({ ledger, scheduleFence: scheduleStreamFence(conversations), now,
       log: { readPage: (intakeId, after, limit) => log.readPage(ledger.getIntake(intakeId)?.requestId ?? intakeId, after, limit), finalBody: intakeId => log.finalBody(ledger.getIntake(intakeId)?.requestId ?? intakeId) },
@@ -90,9 +92,9 @@ function fixture(kind: 'direct' | 'group' = 'direct') {
         startStream: async input => { starts.push(input); if (state.gate) await state.gate; if (state.reject) throw new Error('fake DingTalk rejection'); return { providerMessageId: 'card', mode: 'proactive' }; },
         updateStream: async input => { updates.push(input); if (state.reject) throw new Error('fake DingTalk rejection'); return { providerMessageId: 'card', mode: 'proactive' }; },
         sendFinalized: async input => { plain.push(input); throw new Error('scheduled results must never use plain sends'); } } });
-    p.start(); cleanups.push(() => p.stop()); return p;
+    activePumps.push(p); p.start(); cleanups.push(() => p.stop()); return p;
   };
-  const restart = () => { control.close(); ledger.close(); control = PersonalControlStore.open(root, { isUserEnabled: () => true }); ledger = ChannelTaskLedger.open(root); store = control.schedules(); conversations = new ScheduleConversationDelivery({ ledger, store, ...facts }); c = coordinator(); };
+  const restart = () => { for (const pump of activePumps.splice(0)) pump.stop(); control.close(); ledger.close(); control = PersonalControlStore.open(root, { isUserEnabled: () => true }); ledger = ChannelTaskLedger.open(root); store = control.schedules(); conversations = new ScheduleConversationDelivery({ ledger, store, ...facts }); c = coordinator(); };
   return { get store() { return store; }, get ledger() { return ledger; }, get conversations() { return conversations; }, get c() { return c; }, run, create, occur, pump, starts, updates, plain, state, installation, connection, traces, admissions, request, submitOrigin, restart,
     send: async () => { tick(); await flush(); await Bun.sleep(0); }, outcome: (schedule: Awaited<ReturnType<typeof create>>) => store.listRuns(A, schedule.scheduleId, 1)[0] };
 }
@@ -275,4 +277,89 @@ test.each(['pause', 'delete'] as const)('%s while DingTalk creates the card prev
   expect(fake.deliveries).toEqual([]); expect(fake.updates).toEqual([]); expect(fake.forbidden).toEqual([]);
   // Deleted schedules are hidden from the public history API; the durable occurrence still carries its cancellation.
   expect(f.store.occurrence(s.scheduleId, s.nextRunAt!)?.deliveryOutcome).toBe('fallback:binding_invalid:schedule_changed');
+});
+
+// Regression: a private request from a group must bind the authenticated sender,
+// retain the source installation, and never create a group delivery.
+test.each([A, B])('group initiator %s receives a private scheduled AI card after restart', async userId => {
+  const f = fixture('group'), req = userId === A ? f.request : f.submitOrigin(userId);
+  expect(f.conversations.availability(req, userId)).toMatchObject({ scheduleInitiatorAvailable: true });
+  const receipt = await f.run('schedule_create', { message: 'private reminder', schedule: { kind: 'interval', everySeconds: 900 }, destination: 'initiator' }, userId, req);
+  expect(receipt.destination).toMatchObject({ kind: 'conversation', conversationKind: 'direct', deliveryTarget: 'initiator' });
+  const s = f.store.get(userId, receipt.schedule_id as string)!;
+  expect(s.destination).toMatchObject({ conversationKind: 'group', conversationId: 'conversation-1234', deliveryTarget: 'initiator', recipient: { subjectId: userId === A ? 'staff-a' : 'staff-b' } });
+  f.restart();
+  const intake = await f.occur(s);
+  expect(intake?.conversationKind).toBe('direct');
+  expect(intake?.sender.subjectId).toBe(userId === A ? 'staff-a' : 'staff-b');
+  const fake = await fakeDingTalk(f); await f.send(); await f.send();
+  expect(fake.deliveries).toHaveLength(1);
+  expect(fake.deliveries[0]).toMatchObject({ userId: userId === A ? 'staff-a' : 'staff-b' });
+  expect(fake.deliveries[0]).not.toHaveProperty('groupConversationId');
+  expect(fake.forbidden).toEqual([]);
+  expect(f.store.listRuns(userId, s.scheduleId, 1)[0]?.deliveryOutcome).toBe('delivered');
+});
+
+test.each(['binding', 'connection', 'user'] as const)('private schedule rejects revoked %s before sending', async revoked => {
+  const f = fixture('group');
+  const receipt = await f.run('schedule_create', { message: 'private', schedule: { kind: 'interval', everySeconds: 900 }, destination: 'initiator' });
+  const s = f.store.get(A, receipt.schedule_id as string)!;
+  await f.occur(s);
+  if (revoked === 'binding') f.state.bound = false;
+  if (revoked === 'connection') f.connection.enabled = false;
+  if (revoked === 'user') f.state.userEnabled = false;
+  f.pump(); await f.send();
+  expect(f.starts).toEqual([]); expect(f.plain).toEqual([]);
+  expect(f.outcome(s)?.deliveryOutcome).toStartWith('fallback:binding_invalid:');
+});
+
+test('private schedule cannot forge a recipient or use an untrusted source', async () => {
+  const f = fixture('group');
+  await expect(f.run('schedule_create', { message: 'private', schedule: { kind: 'interval', everySeconds: 900 }, destination: 'initiator', user_id: B })).rejects.toMatchObject({ code: 'self_invalid_input' });
+  await expect(f.run('schedule_create', { message: 'private', schedule: { kind: 'interval', everySeconds: 900 }, destination: 'initiator' }, B, f.request)).rejects.toMatchObject({ code: 'self_destination_unsupported' });
+});
+
+
+test('initiator private delivery rejects open identities and robot replacement', async () => {
+  const f = fixture('group'), openRequest = f.submitOrigin(A, 'open');
+  expect(f.conversations.availability(openRequest, A).scheduleInitiatorAvailable).toBe(false);
+  await expect(f.run('schedule_create', { message: 'private', schedule: { kind: 'interval', everySeconds: 900 }, destination: 'initiator' }, A, openRequest)).rejects.toMatchObject({ code: 'self_destination_unsupported' });
+  const receipt = await f.run('schedule_create', { message: 'private', schedule: { kind: 'interval', everySeconds: 900 }, destination: 'initiator' });
+  const s = f.store.get(A, receipt.schedule_id as string)!;
+  await f.occur(s); f.connection.robotCode = 'different-robot';
+  f.pump(); await f.send();
+  expect(f.starts).toEqual([]);
+  expect(f.outcome(s)?.deliveryOutcome).toBe('fallback:binding_invalid:robot_changed');
+});
+
+test('explicit private schedule keeps private results out of the group and cannot resend after restart', async () => {
+  const f = fixture('group');
+  const receipt = await f.run('schedule_create', { message: 'private', schedule: { kind: 'interval', everySeconds: 900 }, destination: 'initiator' });
+  const s = f.store.get(A, receipt.schedule_id as string)!;
+  f.state.tainted = true;
+  await f.occur(s); const fake = await fakeDingTalk(f); await f.send();
+  expect(fake.deliveries).toHaveLength(1);
+  expect(fake.deliveries[0]).toMatchObject({ userId: 'staff-a' });
+  expect(f.outcome(s)?.deliveryOutcome).toBe('delivered');
+  f.restart(); await f.occur(s); const restarted = await fakeDingTalk(f); await f.send();
+  expect(fake.deliveries).toHaveLength(1); expect(restarted.deliveries).toEqual([]);
+});
+
+
+test('stored private destination requires a frozen robot while old conversation bindings stay readable', async () => {
+  const f = fixture('group'), ordinary = await f.create();
+  expect(scheduleDestinationSchema.safeParse(ordinary.destination).success).toBe(true);
+  expect(scheduleDestinationSchema.safeParse({ ...ordinary.destination, deliveryTarget: 'initiator' }).success).toBe(false);
+});
+
+test.each(["withdraw", "replace", "epoch"] as const)("private scheduled delivery never changes execution identity after share %s", async change => {
+  const f = fixture("group");
+  const receipt = await f.run("schedule_create", { message: "private", schedule: { kind: "interval", everySeconds: 900 }, destination: "initiator" });
+  const schedule = f.store.get(A, receipt.schedule_id as string)!;
+  if (change === "withdraw") { f.installation.groupShareMode = "none"; f.installation.shareSourceAccountId = null; }
+  if (change === "replace") f.installation.shareSourceAccountId = B;
+  if (change === "epoch") f.installation.bindingEpoch += 1;
+  expect(await f.occur(schedule)).toBeNull();
+  expect(f.admissions).toEqual([]);
+  expect(f.outcome(schedule)?.reason).toBe("binding_invalid:execution_binding_changed");
 });

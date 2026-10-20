@@ -1,3 +1,5 @@
+import { StreamDeliveryPump } from "../src/dispatch/stream-pump.ts";
+import { validateQuestionCardAction } from "../src/dispatch/question-card-actions.ts";
 import { expect, test } from "bun:test";
 import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -21,7 +23,7 @@ const U1 = "11111111-1111-4111-8111-111111111111";
 const TASK = "22222222-2222-4222-8222-222222222222";
 const TERMINAL_STATUS = new Set(["completed", "failed", "cancelled", "unavailable", "unknown"]);
 
-function fixture(world: { status: () => string; sinkAvailable: () => boolean; drained: () => boolean; probePending?: () => boolean }) {
+function fixture(world: { status: () => string; sinkAvailable: () => boolean; drained: () => boolean; probePending?: () => boolean; conversationKind?: "direct" | "group" }) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "run-events-mode-")));
   const ledger = ChannelTaskLedger.open(root);
   const log = new RunEventLog(root);
@@ -65,7 +67,7 @@ function fixture(world: { status: () => string; sinkAvailable: () => boolean; dr
   let n = 0;
   const submit = (text: string) => ledger.submitIntake({
     provider: "dingtalk", hostAccountId: PLATFORM_OWNER_ACCOUNT_ID, connectionId: "conn", installationId: "inst",
-    conversationId: "cid", conversationKind: "direct", messageId: `m-${++n}`,
+    conversationId: "cid", conversationKind: world.conversationKind ?? "direct", ingressRobotCode: "bot", messageId: `m-${++n}`,
     sender: { clientId: "app", corpId: "corpA", subjectKind: "staff", subjectId: "id1", displayName: "Ada" },
     agentOwnerId: U1, agentId: "agent", agentRevision: 1, text,
   }).intakeId;
@@ -238,4 +240,60 @@ test("sink: writeTerminal stays idempotent past one page of events, even concurr
   expect(again.readSeq).toBe(601);
   expect(f.log.readPage(TASK, 0, 1000).events.filter((e) => e.event.kind === "terminal")).toHaveLength(1);
   f.close();
+});
+
+
+test.each(["direct", "group"] as const)("coordinator preserves current %s question buttons through pump and callback validation", async conversationKind => {
+  let status = "running";
+  const f = fixture({ status: () => status, sinkAvailable: () => true, drained: () => true, conversationKind });
+  const id = f.submit("schedule reminder");
+  let tick = () => {};
+  let now = 0;
+  const clock = Object.assign(() => now, { subscribe: (listener: () => void) => { tick = listener; return () => {}; } });
+  const sent: Array<{questionInteraction?: {token: string; choices: readonly string[]}}> = [];
+  const pump = new StreamDeliveryPump({ ledger: f.ledger, now: clock, throttleMs: 0,
+    log: { readPage: (_id, after, limit) => f.log.readPage(TASK, after, limit), finalBody: () => null },
+    visibility: () => ({ conversationKind, tainted: false, epoch: 1, approvalActive: true, recipientAddressable: true, publicGroupResult: true }),
+    send: { capabilities: () => ({ isolatesStaleUpdates: true }) as never,
+      startStream: async input => { sent.push(input); return { providerMessageId: "card", mode: "proactive" }; },
+      updateStream: async input => { sent.push(input); return { providerMessageId: "card", mode: "proactive" }; },
+      sendFinalized: async () => { throw new Error("unexpected fallback"); } },
+  });
+  try {
+    await f.coordinator.tick();
+    await f.sinkFor(TASK).writeParentEvent({ kind: "status", code: "running" }, { taskId: TASK, runRound: 1, sourceSeq: 1 });
+    const interaction = { token: "b416466a-ae8a-4d80-baa1-262904702ceb", choices: ["确认创建", "取消"] };
+    await f.sinkFor(TASK).writeParentEvent({ kind: "question", text: "Which project?", interaction }, { taskId: TASK, runRound: 0, sourceSeq: 0 });
+    status = "waiting_for_input";
+    await f.coordinator.tick();
+    const questions = f.log.readPage(TASK, 0, 100).events.filter(entry => entry.event.kind === "question");
+    expect(questions).toHaveLength(1);
+    expect(questions[0]!.event).toMatchObject({ interaction });
+    pump.start();
+    for (let n = 0; n < 4; n++) { now += 1000; tick(); await Bun.sleep(0); }
+    expect(sent.at(-1)?.questionInteraction).toEqual(interaction);
+    const validated = validateQuestionCardAction({ ledger: f.ledger, log: f.log,
+      registry: { getConnection: () => ({ provider: "dingtalk", enabled: true, clientId: "app", robotCode: "bot" }),
+        getInstallation: () => ({ enabled: true, state: "active", connectionId: "conn", conversationId: "cid", agentId: "agent" }) } as never,
+      event: { connectionId: "conn", providerEventId: "callback", streamId: id, actorId: "id1", token: interaction.token, choiceIndex: 0, occurredAt: 1, receiver: { clientId: "app", robotCode: "bot" } },
+    });
+    expect(validated?.answer).toBe("确认创建");
+  } finally { pump.stop(); f.close(); }
+});
+
+test("coordinator does not reuse an old interaction for a later question with the same wording", async () => {
+  let status = "running";
+  const f = fixture({ status: () => status, sinkAvailable: () => true, drained: () => true, conversationKind: "group" });
+  f.submit("schedule reminder");
+  try {
+    await f.coordinator.tick();
+    const sink = f.sinkFor(TASK);
+    await sink.writeParentEvent({ kind: "question", text: "Which project?", interaction: { token: "b416466a-ae8a-4d80-baa1-262904702ceb", choices: ["确认"] } }, { taskId: TASK, runRound: 1, sourceSeq: 1 });
+    await sink.writeParentEvent({ kind: "status", code: "running" }, { taskId: TASK, runRound: 2, sourceSeq: 2 });
+    status = "waiting_for_input";
+    await f.coordinator.tick();
+    const last = f.log.readPage(TASK, 0, 100).events.findLast(entry => entry.event.kind === "question");
+    expect(last?.event).toEqual({ kind: "question", text: "Which project?" });
+    expect(last?.source.runRound).toBe(2);
+  } finally { f.close(); }
 });

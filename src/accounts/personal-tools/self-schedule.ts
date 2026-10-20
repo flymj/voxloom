@@ -40,14 +40,14 @@ export async function runScheduleOperation(input: {
   now: number;
 }): Promise<Record<string, unknown>> {
   const { store, request, userId, now } = input;
-  const destinationOf = (value: "task_page" | "conversation" | undefined): ScheduleDestination => {
-    if (value !== "conversation") return { kind: "task_page" };
-    if (input.conversations) return input.conversations.bind(request, userId, input.requestId, now);
+  const destinationOf = (value: "task_page" | "conversation" | "initiator" | undefined): ScheduleDestination => {
+    if (value !== "conversation" && value !== "initiator") return { kind: "task_page" };
+    if (input.conversations) return input.conversations.bind(request, userId, input.requestId, now, value);
     throw new SelfExecutionError("self_destination_unsupported", { reason: request.source.schedule ? "scheduled_run" : request.source.provider === "dingtalk" && request.source.installation && !request.source.installation.conversationKind ? "legacy_source" : "no_conversation_source", supported: ["task_page"] });
   };
   if (request.source.provider === "routine" || request.source.schedule) {
     const args = input.args as { destination?: unknown; patch?: { destination?: unknown } } | null;
-    if (args?.destination === "conversation" || args?.patch?.destination === "conversation") destinationOf("conversation");
+    if (args?.destination === "conversation" || args?.destination === "initiator" || args?.patch?.destination === "conversation" || args?.patch?.destination === "initiator") destinationOf(args?.destination === "initiator" || args?.patch?.destination === "initiator" ? "initiator" : "conversation");
     throw new SelfExecutionError("self_scheduled_run");
   }
   // Changing where or whether a group schedule posts needs the group's shared identity; pausing or deleting one's own
@@ -55,7 +55,7 @@ export async function runScheduleOperation(input: {
   const authorize = (scheduleId: string): void => {
     const row = store.get(userId, scheduleId);
     if (!row) throw new SelfExecutionError("self_schedule_not_found");
-    if (row.destination.kind === "conversation" && row.destination.conversationKind === "group") {
+    if (row.destination.kind === "conversation" && row.destination.conversationKind === "group" && row.destination.deliveryTarget !== "initiator") {
       if (!input.conversations) throw new SelfExecutionError("self_schedule_forbidden", { reason: "not_shared_identity_owner" });
       input.conversations.assertGroupOwner(row.destination, userId);
     }

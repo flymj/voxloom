@@ -65,6 +65,9 @@ export interface StreamStart {
   content: string;
   title: string;
   feedbackEnabled: boolean;
+  /** The card segment awaits a reply; this does not terminate the task. */
+  waitingForInput?: boolean;
+  questionInteraction?: { token: string; choices: readonly string[] };
   generationMeta?: string;
   attachments?: readonly string[];
 }
@@ -80,6 +83,9 @@ export interface StreamUpdate {
   error: boolean;
   /** Business failure, independent of the transport flag that may hide the body. */
   terminalStatus?: "failed";
+  /** Stop the writing indicator while the same task awaits a reply. */
+  waitingForInput?: boolean;
+  questionInteraction?: { token: string; choices: readonly string[] };
   generationMeta?: string;
   attachments?: readonly string[];
 }
@@ -169,3 +175,17 @@ export interface ChannelAdapter extends StreamedMessagePort {
 
 export type AcceptInbound = (event: ChannelEvent) => Promise<InboundAcceptance>;
 export type AcceptFeedback = (event: FeedbackEvent) => Promise<InboundAcceptance>;
+
+
+export interface QuestionCardActionEvent {
+  /** Authenticated adapter identity, never callback-supplied data. */
+  receiver: { clientId: string; robotCode: string };
+  connectionId: string;
+  providerEventId: string;
+  streamId: string;
+  actorId: string;
+  token: string;
+  choiceIndex: number;
+  occurredAt: number;
+}
+export type AcceptQuestionAction = (event: QuestionCardActionEvent) => Promise<{ accepted: boolean; duplicate: boolean }>;

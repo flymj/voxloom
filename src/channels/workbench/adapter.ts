@@ -1,3 +1,4 @@
+import type { PrivateTaskQuestionActionHandler } from "../../accounts/private-task-channel.ts";
 import { ChatPluginDocuments } from "../../chat/plugin-documents.ts";
 import { CHAT_PLUGIN_ENVELOPE_BYTES } from "../chat/run-context.ts";
 import type { ChatAdapter } from "../chat/adapter.ts";
@@ -115,6 +116,7 @@ export interface WorkbenchAdapterOptions {
   chat?: Pick<ChatAdapter, "handle">;
   /** The serve root's channel ledger, lent to the serve-kind account workers' private-task IPC. */
   privateTaskLedger?: () => ChannelTaskLedger | null;
+  privateTaskQuestionAction?: PrivateTaskQuestionActionHandler;
   /** Built-in pinyin/wubi86 IME for the page; default from VOXLOOM_WORKBENCH_BUILTIN_IME, else "on". */
   builtinIme?: WorkbenchImeMode;
   /** Default smart-pinyin dictionary; from VOXLOOM_WORKBENCH_PINYIN_DICTIONARY, else "rime-ice". */
@@ -262,6 +264,7 @@ export class WorkbenchAdapter implements ChannelAdapter, WorkbenchCollaboration 
   readonly #workerApiToken = crypto.randomUUID().replaceAll("-", "");
   #workerPort: number | null = null;
   readonly #providedAccountWorkers: AccountWorkerPool | undefined;
+  readonly #privateTaskQuestionAction: PrivateTaskQuestionActionHandler | undefined;
   readonly #privateTaskLedger: (() => ChannelTaskLedger | null) | undefined;
   readonly #builtinIme: WorkbenchImeMode;
   readonly #pinyinDictionary: WorkbenchPinyinDictionaryId;
@@ -298,6 +301,7 @@ export class WorkbenchAdapter implements ChannelAdapter, WorkbenchCollaboration 
     this.#accountWorker = options.accountWorker === true;
     this.#providedAccountWorkers = options.accountWorkers;
     this.#privateTaskLedger = options.privateTaskLedger;
+    this.#privateTaskQuestionAction = options.privateTaskQuestionAction;
     this.#builtinIme = options.builtinIme ?? parseWorkbenchBuiltinIme();
     this.#pinyinDictionary = options.pinyinDictionary ?? parseWorkbenchPinyinDictionary();
     this.#pinyinFuzzy = options.pinyinFuzzy ?? parseWorkbenchPinyinFuzzy();
@@ -675,6 +679,7 @@ export class WorkbenchAdapter implements ChannelAdapter, WorkbenchCollaboration 
         (this.#paths === undefined || this.#registry === undefined ? null : new AccountWorkerManager({
           paths: this.#paths, accounts: this.#registry.accounts(), kind: "serve",
           ...(this.#privateTaskLedger === undefined ? {} : { privateTaskLedger: this.#privateTaskLedger }),
+          ...(this.#privateTaskQuestionAction === undefined ? {} : { privateTaskQuestionAction: this.#privateTaskQuestionAction }),
         }));
       this.#accountWorkers = workers;
       if (workers !== null && this.#paths !== undefined && this.#registry !== undefined && this.#accountHttp !== null) {

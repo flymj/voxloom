@@ -310,13 +310,16 @@ export class StreamDeliveryPump {
         templateId: "run-event-card",
         contentKey: "content",
         content: text,
-        title: preview ? PREVIEW_TITLE : "思考中",
+        title: preview ? PREVIEW_TITLE : card?.waitingForInput ? "等你回复" : "思考中",
+        ...(card?.waitingForInput ? { waitingForInput: true } : {}),
+        ...(card?.questionInteraction ? { questionInteraction: card.questionInteraction } : {}),
         feedbackEnabled: false,
       }));
       const finalizedCreate = claim.terminal ? create.then(async receipt => {
         if (this.#generation.get(streamId) !== gen) return receipt;
         return await this.#scheduledSend(record, `${claim.version}:final`, true, () => this.#send.updateStream({ connectionId: record.connectionId, streamId,
-          operationId: stableOperationId(streamId, claim.version), contentKey: "content", content: text, full: true, final: true, error: !preview && this.#terminalError(record) })) ?? receipt;
+          operationId: stableOperationId(streamId, claim.version), contentKey: "content", content: text, full: true, final: true, ...(card?.waitingForInput ? { waitingForInput: true } : {}),
+          ...(card?.questionInteraction ? { questionInteraction: card.questionInteraction } : {}), error: !preview && this.#terminalError(record) })) ?? receipt;
       }) : create;
       void this.#deliver(streamId, claim, gen, finalizedCreate, "created", hasReply, record);
     } else {
@@ -329,6 +332,8 @@ export class StreamDeliveryPump {
         content: text,
         full: true,
         final: claim.terminal,
+        ...(card?.waitingForInput ? { waitingForInput: true } : {}),
+        ...(card?.questionInteraction ? { questionInteraction: card.questionInteraction } : {}),
         error: !preview && claim.terminal && this.#terminalError(record),
       })), "updated", hasReply, record);
     }
@@ -581,7 +586,7 @@ export class StreamDeliveryPump {
   #terminalText(record: StreamRecordView): string {
     const event = this.#cardPage(record).events.findLast(e => e.event.kind === "terminal")?.event;
     const code = this.#terminalCode(record);
-    if (record.conversationKind !== "group" && this.#cardPage(record).events.some(e => e.event.kind === "question")) return STATUS_TEXT.waiting_input;
+    if (event === undefined && this.#cardPage(record).events.some(e => e.event.kind === "question")) return STATUS_TEXT.waiting_input;
     if (event?.kind === "terminal" && event.reasonCode && code !== "completed") return failureText(event.reasonCode, (this.#taskId?.(record.streamId) ?? record.intakeId).slice(0, 8)) + (event.modelFailureLine ? `\n${event.modelFailureLine}` : "");
     return code === null ? "任务已结束" : code === "completed" ? "本轮运行已结束" : code === "cancelled" ? "任务已取消" : code === "not_started" ? "任务未开始"
       : code === "stream_lost" ? "进度记录已中断" : code === "partial" ? "任务未完成" : "任务失败";
@@ -620,7 +625,7 @@ export class StreamDeliveryPump {
     return eventAudience({ kind: "body.commit", outputId: "o", text: "" }, facts) !== null;
   }
 
-  #cardContent(record: StreamRecordView, claim: StreamClaimView, facts: VisibilityFacts, blocked: boolean): { text: string; hasReply: boolean } {
+  #cardContent(record: StreamRecordView, claim: StreamClaimView, facts: VisibilityFacts, blocked: boolean): { text: string; hasReply: boolean; waitingForInput: boolean; questionInteraction?: StreamStart["questionInteraction"] } {
     const page = this.#cardPage(record);
     const logMissing = page.expired || page.events.length === 0;
     const committed: string[] = [];
@@ -628,10 +633,11 @@ export class StreamDeliveryPump {
     let candidate: string | null = null;
     let status: StatusCode | null = null;
     let question: string | null = null;
+    let questionInteraction: StreamStart["questionInteraction"];
     for (const logged of page.events) {
       const event = logged.event;
-      if (event.kind === "status") { status = event.code; if (event.code === "running") question = null; }
-      else if (event.kind === "question") { question = event.text; status = "waiting_input"; }
+      if (event.kind === "status") { status = event.code; if (event.code !== "waiting_input") { question = null; questionInteraction = undefined; } }
+      else if (event.kind === "question") { question = event.text; questionInteraction = event.interaction; status = "waiting_input"; }
     }
     if (claim.terminal) {
       if (record.conversationKind === "group" && page.events.some(e => e.event.kind === "terminal")) question = null;
@@ -685,6 +691,16 @@ export class StreamDeliveryPump {
     const clean = DEFAULT_PUBLIC_PATH_POLICY.sanitize(payload) + history;
     // The progress window is bounded above; the answer is never a lossy tail preview.
     // Provider rejection must enter the existing delivery fallback/retry path.
-    return { text: clean, hasReply };
+    // Direct-chat cards end at a question; inspect the complete durable log as
+    // well so a delayed send cannot resurrect choices after reply or task end.
+    let activeToken: string | undefined;
+    for (const logged of this.#tailPage(record.intakeId).events) {
+      const event = logged.event;
+      if (event.kind === "question") activeToken = event.interaction?.token;
+      else if (event.kind === "terminal" || (event.kind === "status" && event.code !== "waiting_input")) activeToken = undefined;
+    }
+    if (questionInteraction?.token !== activeToken) questionInteraction = undefined;
+    const waitingForInput = allowsQuestion && !page.events.some(e => e.event.kind === "terminal");
+    return { text: clean, hasReply, waitingForInput, ...(waitingForInput && questionInteraction ? { questionInteraction } : {}) };
   }
 }

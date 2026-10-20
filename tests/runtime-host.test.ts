@@ -748,6 +748,97 @@ test("returns the actual clarification when a live Runtime Run suspends", async 
   }
 });
 
+test("renders canonical suspension questions once instead of repeating the legacy summary", async () => {
+  const fixture = suspendedRuntimeHost({
+    initialStatus: "running", suspendedStatus: "waiting_user",
+    wait: {
+      kind: "user", question_id: "question-current",
+      prompt: "确认按以上摘要创建定时提醒吗？",
+      choices: [{ label: "确认创建" }, { label: "改为每天下午3点" }, { label: "只发给我个人" }],
+      questions: [{
+        question: "确认按以上摘要创建定时提醒吗？", multi_select: false,
+        options: [{ label: "确认创建" }, { label: "改为每天下午3点" }, { label: "只发给我个人" }],
+      }],
+    },
+  });
+  try {
+    const result = await fixture.host.run(fixture.input);
+    expect(result.resultText).toBe("确认按以上摘要创建定时提醒吗？\n- 确认创建\n- 改为每天下午3点\n- 只发给我个人");
+  } finally { fixture.close(); }
+});
+
+test("preserves separate canonical questions even when their prompt matches", async () => {
+  const fixture = suspendedRuntimeHost({
+    initialStatus: "waiting_user", suspendedStatus: "waiting_user",
+    wait: { kind: "user", question_id: "question-current" },
+    questions: [{
+      question_id: "question-current", status: "open", prompt: "旧版摘要",
+      questions: [
+        { question: "选择投递方式？", options: [{ label: "群通知" }] },
+        { question: "选择投递方式？", options: [{ label: "单聊通知" }] },
+      ],
+    }],
+  });
+  try {
+    const result = await fixture.host.run(fixture.input, { afterSequence: 7 });
+    expect(result.resultText).toBe("选择投递方式？\n- 群通知\n\n选择投递方式？\n- 单聊通知");
+  } finally { fixture.close(); }
+});
+
+test("falls back to the legacy suspension prompt when canonical questions have no renderable prompt", async () => {
+  const fixture = suspendedRuntimeHost({
+    initialStatus: "running", suspendedStatus: "waiting_user",
+    wait: { kind: "user", prompt: "请确认提醒时间。", choices: [{ label: "15:00" }], questions: [{ question: " " }] },
+  });
+  try {
+    const result = await fixture.host.run(fixture.input);
+    expect(result.resultText).toBe("请确认提醒时间。\n- 15:00");
+  } finally { fixture.close(); }
+});
+
+test("exposes a single canonical question choice interaction without repeating its legacy summary", async () => {
+  const fixture = suspendedRuntimeHost({
+    initialStatus: "running", suspendedStatus: "waiting_user",
+    wait: { kind: "user", question_id: "question-current", prompt: "确认？", choices: [{ label: "旧摘要" }],
+      questions: [{ question: "确认？", multi_select: false, options: [{ label: "确认创建" }, { label: "取消" }] }] },
+  });
+  try {
+    const result = await fixture.host.run(fixture.input);
+    expect(result.questionInteraction).toEqual({ questionId: "question-current", choices: ["确认创建", "取消"] });
+    expect(result.resultText).toBe("确认？\n- 确认创建\n- 取消");
+  } finally { fixture.close(); }
+});
+
+test("recovers interaction identity and legacy choices from the durable canonical question record", async () => {
+  const fixture = suspendedRuntimeHost({
+    initialStatus: "waiting_user", suspendedStatus: "waiting_user", wait: { kind: "user" },
+    questions: [{ status: "open", question_id: "question-durable", prompt: "确认？", choices: [{ label: "是" }, { label: "否" }] }],
+  });
+  try {
+    const result = await fixture.host.run(fixture.input, { afterSequence: 7 });
+    expect(result.questionInteraction).toEqual({ questionId: "question-durable", choices: ["是", "否"] });
+  } finally { fixture.close(); }
+});
+
+test("does not expose native choices for unsupported or ambiguous question structures", async () => {
+  const base = { question: "确认？", options: [{ label: "确认" }, { label: "取消" }] };
+  const waits = [
+    { questions: [base] },
+    { question_id: "q", questions: [{ ...base, multi_select: true }] },
+    { question_id: "q", questions: [base, base] },
+    { question_id: "q", questions: [{ ...base, options: [] }] },
+    { question_id: "q", questions: [{ ...base, options: [{ label: " " }] }] },
+    { question_id: "q", questions: [{ ...base, options: [{ label: "确认" }, { label: " 确认 " }] }] },
+    { question_id: "q", questions: [{ ...base, options: [{ label: "x".repeat(201) }] }] },
+    { question_id: "q", questions: [{ ...base, options: Array.from({ length: 9 }, (_, n) => ({ label: String(n) })) }] },
+  ];
+  for (const wait of waits) {
+    const fixture = suspendedRuntimeHost({ initialStatus: "running", suspendedStatus: "waiting_user", wait });
+    try { expect((await fixture.host.run(fixture.input)).questionInteraction).toBeUndefined(); }
+    finally { fixture.close(); }
+  }
+});
+
 test("recovers an unanswered question when replay starts after its suspension event", async () => {
   const fixture = suspendedRuntimeHost({
     initialStatus: "waiting_user",

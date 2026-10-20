@@ -57,6 +57,8 @@ export interface SelfContextInput {
   /** Host-admitted schedule destination; a DingTalk source by itself is insufficient. */
   scheduleConversationKind?: "direct" | "group" | null;
   scheduleConversationReason?: string;
+  /** Trusted host can privately address the initiating staff member. */
+  scheduleInitiatorAvailable?: boolean;
   machinesAvailable: boolean;
   /** Null when the host cannot observe the executor's optional provider bundle. */
   defaultProviderSkills: boolean | null;
@@ -101,7 +103,9 @@ export function describeSelf(input: SelfContextInput): SelfDescribeResult {
     ...(input.plugins===undefined?{}:{plugins:input.plugins}),
     resources: { knowledge_bases: input.knowledgeBaseCount, knowledge_attached: input.knowledgeAttached === true, machines_available: input.machinesAvailable,
       ...(input.mcpServers === undefined ? {} : { mcp_servers: input.mcpServers.map(server => ({ id: server.id, label: server.label.slice(0, 400), read_only: server.readOnly, mounted: server.mounted })) }) },
-    source: { provider: input.sourceProvider },
+    source: { provider: input.sourceProvider, schedule_destinations: ["task_page",
+      ...(input.sourceProvider === "dingtalk" && input.scheduleConversationKind != null ? ["conversation" as const] : []),
+      ...(input.sourceProvider === "dingtalk" && input.scheduleInitiatorAvailable === true ? ["initiator" as const] : [])] },
     available_operations: input.operations.filter(row => row.available).map(row => row.op),
     unavailable: input.operations.filter(row => !row.available).map(row => ({ op: row.op, code: row.code ?? "self_unavailable" })),
   };
@@ -131,6 +135,7 @@ export function selfContextSection(input: SelfContextInput): string {
     `- 本次可用的定时任务投递位置：task_page（结果只在 Console 任务页）${input.sourceProvider === "dingtalk" && input.scheduleConversationKind != null
       ? `、conversation（${input.scheduleConversationKind === "direct" ? "当前钉钉私聊" : "本群共享身份所有者"}，每次结果以 AI 卡片发到创建它的钉钉会话）`
       : `；原因：${(input.scheduleConversationReason === undefined ? undefined : DESTINATION_REASONS[input.scheduleConversationReason] ?? input.scheduleConversationReason) ?? (input.sourceProvider === "dingtalk" ? "尚未确认可用于定时任务投递的钉钉会话" : `当前来源是${SOURCE_LABEL[input.sourceProvider]}，未绑定可用于定时任务投递的钉钉会话`)}`}。`,
+    ...(input.sourceProvider === "dingtalk" && input.scheduleInitiatorAvailable === true ? ["- initiator（当前消息发起人的钉钉私聊）：仅在用户明确要求私发时选择 destination=initiator；宿主已核实收件人，无需询问或填写 userId。结果只由当前通道机器人私发，不回群、不切换个人帐号；默认仍是原会话。"] : []),
     `- 可用的自我管理操作：${available.join("、") || "无"}。不可用：${unavailable.join("；") || "无"}。`,
     ...(input.sourceProvider === "routine" && input.scheduleId !== undefined ? [`- 本次运行由定时任务 ${input.scheduleId} 触发；定时触发的运行不能修改自己或管理定时任务。`] : []),
     ...(input.sourceProvider === "a2a" ? ["- 本次运行由外部 A2A 调用方发起；结果经 A2A 返回给外部调用方。"] : []),

@@ -37,13 +37,13 @@ function refusal(code: SelfErrorCode, details?: unknown): inProcess.HostCapabili
   if ((code === "self_destination_unsupported" || code === "self_schedule_forbidden") && typeof details === "object" && details !== null) {
     if ("reason" in details && typeof details.reason === "string" && ["no_conversation_source", "scheduled_run", "legacy_source", "not_shared_identity_owner"].includes(details.reason)) safe.push(`reason=${details.reason}`);
     if ("supported" in details && Array.isArray(details.supported)) {
-      const supported = [...new Set(details.supported.filter((destination): destination is "task_page" | "conversation" => destination === "task_page" || destination === "conversation"))];
+      const supported = [...new Set(details.supported.filter((destination): destination is "task_page" | "conversation" | "initiator" => destination === "task_page" || destination === "conversation" || destination === "initiator"))];
       if (supported.length > 0) safe.push(`supported=${JSON.stringify(supported)}`);
     }
   }
   return new inProcess.HostCapabilityError(code, `${messages[code]}${safe.length === 0 ? "" : ` ${safe.join("; ")}`}`);
 }
-const SCHEDULE_DESTINATION_DESCRIPTION = "task_page: 结果只在 Console 任务页（任何来源可用）；conversation: 每次结果以 AI 卡片发到创建它的钉钉会话——仅在钉钉私聊中、或在群里且你是本群共享身份的成员时可用，其他来源会返回 self_destination_unsupported / self_schedule_forbidden。";
+const SCHEDULE_DESTINATION_DESCRIPTION = "task_page: 结果只在 Console 任务页（任何来源可用）；conversation: 每次结果以 AI 卡片发到创建它的钉钉会话——仅在钉钉私聊中、或在群里且你是本群共享身份的成员时可用，其他来源会返回 self_destination_unsupported / self_schedule_forbidden；initiator: 用户明确要求私发时，将每次结果由当前通道机器人私发给已认证的当前发起人，不回群。宿主自动绑定收件人，不需要询问 userId，不得填写或猜测收件人。仅在本轮关于你自己或 describe.source.schedule_destinations 明确列出 initiator 时可用；未明确要求私发时仍使用原会话，不能自动切换。";
 
 export interface SelfCapabilityRun {
   runRef: string;
@@ -113,14 +113,14 @@ export function createSelfCapabilityProvider(options: SelfCapabilityOptions): in
       schedule_create: {
         description: `为当前这个 Agent 创建一个定时任务：之后按计划自动以普通个人任务的方式运行 message（由系统按创建者当时有效的权限执行）。schedule 为 {kind:'once',at}、{kind:'interval',everySeconds(>=900),startAt?}、{kind:'daily',time:'HH:mm'} 或 {kind:'weekly',time:'HH:mm',daysOfWeek:[0-6]}，均可带 timezone（IANA，默认 Asia/Shanghai）；所有时间按该时区解释，用户给的时间有歧义时先问清时区。创建前先把计划摘要向用户确认。destination 的含义：${SCHEDULE_DESTINATION_DESCRIPTION}返回 schedule_id、next_run_at、summary，原样转述给用户。每人最多 20 个。`,
         parameters: { type: "object", additionalProperties: false, required: ["message", "schedule"], properties: {
-          message: { type: "string", minLength: 1, maxLength: 8_192 }, schedule: { type: "object" }, destination: { enum: ["task_page", "conversation"] } } },
+          message: { type: "string", minLength: 1, maxLength: 8_192 }, schedule: { type: "object" }, destination: { enum: ["task_page", "conversation", "initiator"] } } },
       },
       schedule_list: { description: "列出你的定时任务及其 revision、状态和下次运行时间（用于获取 expected_revision）。", parameters: { type: "object", properties: {}, additionalProperties: false } },
       schedule_update: {
         description: `修改定时任务的 message、schedule 或 destination。expected_revision 来自 schedule_list；时间按 schedule 中的时区解释。destination 的含义：${SCHEDULE_DESTINATION_DESCRIPTION}返回新的 revision 与 next_run_at。`,
         parameters: { type: "object", additionalProperties: false, required: ["schedule_id", "expected_revision", "patch"], properties: {
           schedule_id: { type: "string" }, expected_revision: { type: "integer", minimum: 1 },
-          patch: { type: "object", additionalProperties: false, minProperties: 1, properties: { message: { type: "string" }, schedule: { type: "object" }, destination: { enum: ["task_page", "conversation"] } } } } },
+          patch: { type: "object", additionalProperties: false, minProperties: 1, properties: { message: { type: "string" }, schedule: { type: "object" }, destination: { enum: ["task_page", "conversation", "initiator"] } } } } },
       },
       schedule_pause: { description: "暂停定时任务。expected_revision 来自 schedule_list。", parameters: { type: "object", additionalProperties: false, required: ["schedule_id", "expected_revision"], properties: { schedule_id: { type: "string" }, expected_revision: { type: "integer", minimum: 1 } } } },
       schedule_resume: { description: "恢复已暂停的定时任务，并重新计算下次运行时间。expected_revision 来自 schedule_list。", parameters: { type: "object", additionalProperties: false, required: ["schedule_id", "expected_revision"], properties: { schedule_id: { type: "string" }, expected_revision: { type: "integer", minimum: 1 } } } },

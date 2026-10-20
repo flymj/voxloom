@@ -628,6 +628,17 @@ export class ChannelTaskCoordinator {
       ]);
   }
 
+  /** A matching question belongs to the current wait only until execution resumes. */
+  #currentQuestion(events: readonly LoggedEvent[], text: string): LoggedEvent | undefined {
+    const index = events.findLastIndex(entry => entry.event.kind === "question");
+    const latest = events[index];
+    if (latest?.event.kind !== "question" || latest.event.text !== text) return undefined;
+    const round = events.slice(0, index + 1).reduce((max, entry) => Math.max(max, entry.source.runRound), 0);
+    const resumed = events.slice(index + 1).some(entry => entry.source.runRound > round || entry.event.kind === "terminal"
+      || entry.event.kind === "status" && entry.event.code !== "waiting_input");
+    return resumed ? undefined : latest;
+  }
+
   #questionReplyReason(requestId: string): string | undefined {
     try {
       const page = this.#p.streaming?.readPage(requestId, 0, Number.MAX_SAFE_INTEGER);
@@ -971,9 +982,8 @@ export class ChannelTaskCoordinator {
       } else if (status === "waiting_for_input") {
         const { n, fresh } = next("question");
         if (fresh || this.#p.ledger.streamRecord(w.streamId)?.targetVersion === 0) {
-          const existing = this.#loggedEvents(w).findLast(e => e.event.kind === "question");
-          logged = existing?.event.kind === "question" && existing.event.text === (outcome.question ?? "") ? existing
-            : await sink.writeParentEvent({ kind: "question", text: outcome.question ?? "" }, { taskId: w.requestId, runRound: 0, sourceSeq: 0 });
+          const existing = this.#currentQuestion(this.#loggedEvents(w), outcome.question ?? "");
+          logged = existing ?? await sink.writeParentEvent({ kind: "question", text: outcome.question ?? "" }, { taskId: w.requestId, runRound: 0, sourceSeq: 0 });
           published = "question";
         }
         w.counts.question = n;
@@ -1204,9 +1214,9 @@ export class ChannelTaskCoordinator {
         // Question identity must include the current round even after the bounded progress scan has reached its cap.
         const events = groupCard ? this.#p.streaming!.readPage(w.requestId, 0, Number.MAX_SAFE_INTEGER).events : this.#loggedEvents(w);
         const runRound = groupCard ? events.reduce((max, e) => Math.max(max, e.source.runRound), 0) : 0;
-        const existing = restart || groupCard ? events.findLast((e) => e.event.kind === "question") : undefined;
+        const existing = this.#currentQuestion(events, question);
         if (groupCard && sink === null) throw new Error("stream_sink_missing");
-        if (sink !== null && !(existing?.event.kind === "question" && existing.event.text === question && (!groupCard || existing.source.runRound === runRound))) {
+        if (sink !== null && existing === undefined) {
           await sink.writeParentEvent({ kind: "question", text: question }, { taskId: w.requestId, runRound, sourceSeq: 0 });
         }
       }

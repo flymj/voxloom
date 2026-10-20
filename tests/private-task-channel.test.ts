@@ -567,3 +567,26 @@ describe("sender inspection over the worker IPC", () => {
   });
 });
 
+
+test("worker stream IPC accepts optional native question metadata", async () => {
+ const {createWorkerStreamHandler}=await import("../src/accounts/private-task-channel.ts");const replies:unknown[]=[],starts:unknown[]=[],updates:unknown[]=[];
+ const handler=createWorkerStreamHandler({capabilities:()=>({} as any),startStream:async input=>{starts.push(input);},updateStream:async input=>{updates.push(input);}},reply=>replies.push(reply));
+ const metadata={waitingForInput:true,questionInteraction:{token:"10000000-0000-4000-8000-000000000001",choices:["确认创建"]}};
+ handler({type:"private_task_stream_start",requestId:"start-question",input:{target:{connectionId:"c",conversationId:"cv",inboundTransportEventId:"m",conversationKind:"group",senderId:"staff"},streamId:"s",templateId:"tpl",contentKey:"content",content:"确认？",title:"等你回复",feedbackEnabled:false,...metadata}});
+ handler({type:"private_task_stream_update",requestId:"update-question",input:{connectionId:"c",streamId:"s",operationId:"o",contentKey:"content",content:"确认？",full:true,final:false,error:false,...metadata}});
+ await Bun.sleep(0);expect(starts[0]).toMatchObject(metadata);expect(updates[0]).toMatchObject(metadata);expect(replies).toHaveLength(2);
+});
+
+test("worker question callbacks derive the host account and reject foreign hosts or bot identities",async()=>{
+ const f=fixture();f.ask(f.input());const intake=f.ledger.listIntake({limit:1})[0]!;
+ f.ledger.ensureStreamRecord({streamId:intake.intakeId,intakeId:intake.intakeId,targetKind:"conversation",hostAccountId:f.accountId,connectionId:"c1",conversationId:"g1",conversationKind:"group",mode:"streaming"});
+ let invoked=0;const listeners:Array<(m:unknown)=>void>=[];
+ const parent=new PrivateTaskParentLink({...f.ctx(),acceptQuestionAction:async(event,host)=>{invoked++;expect(host).toBe(f.accountId);expect(event.actorId).toBe("staff-1");return {accepted:true,duplicate:false};},send:message=>listeners.forEach(l=>l(message))});
+ const ipc={connected:true,send:(m:unknown)=>parent.handle(m),on:(kind:string,l:(m:unknown)=>void)=>{if(kind==="message")listeners.push(l);},removeListener:()=>{}};
+ const worker=attachWorkerPrivateTask({send:async()=>({providerMessageId:"x",mode:"proactive"})} as never,ipc as never,{timeoutMs:50});
+ const event={connectionId:"c1",providerEventId:"e",streamId:intake.intakeId,actorId:"staff-1",receiver:{clientId:"app",robotCode:"robot"},token:"10000000-0000-4000-8000-000000000001",choiceIndex:0,occurredAt:1};
+ try{expect(await worker.questionAction(event)).toEqual({accepted:true,duplicate:false});expect(await worker.questionAction({...event,receiver:{clientId:"app",robotCode:"wrong"}})).toEqual({accepted:false,duplicate:false});expect(invoked).toBe(1);
+ const denied:unknown[]=[];const foreign=new PrivateTaskParentLink({...f.ctx(),accountId:OTHER,acceptQuestionAction:async()=>{throw Error("foreign worker must not reach handler");},send:m=>denied.push(m)});
+ foreign.handle({type:"private_task_question_action",requestId:"foreign",event});await Bun.sleep(0);expect(denied[0]).toMatchObject({accepted:false});foreign.stop();
+ }finally{worker.close();parent.stop();}
+});

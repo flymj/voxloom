@@ -14,6 +14,7 @@ import { unavailablePersonalActionDriver } from "../src/accounts/personal-tools/
 import { PersonalControlStore } from "../src/accounts/personal-tools/control-store.ts";
 import { taskAttention, taskMatchesFilter, taskTitle, type PersonalTaskView } from "../src/accounts/personal-tools/http-contract.ts";
 import type { PersonalProvider } from "../src/accounts/personal-tools/model.ts";
+import { RunEventLog } from "../src/accounts/personal-tools/run-events/log-store.ts";
 import { PersonalToolsService } from "../src/accounts/personal-tools/service.ts";
 import { resolvePaths } from "../src/config/paths.ts";
 import { RuntimeHost } from "../src/runtime/runtime-host.ts";
@@ -622,4 +623,37 @@ test("21 trace: a failed personal operation and the approval around it are recor
   const steps = await traceOf(f, id);
   inOrder(kinds(steps), ["task.waiting_for_approval", "approval.approved", "authorize.allow", "operation.started", "operation.failed", "task.finished"]);
   expect(steps.find((step) => step.kind === "operation.failed")).toMatchObject({ level: "error", detail: { action: "dws.todo.self.create", error_code: "dws_not_ready" } });
+}, 60_000);
+
+
+test("question card choices resume the same task once and old buttons cannot answer a later question", async () => {
+  const choice = { tool: "ask" as const, args: { prompt: "确认创建？", choices: [{ label: "确认创建" }, { label: "取消" }] } };
+  const f = await fixture({ scripts: { "CARD-CHOICES": [choice, choice] } });
+  const created = await f.service.createTask(A, f.input("CARD-CHOICES"));
+  const id = created.request.requestId;
+  await f.until(id, waitingInput);
+  const log = new RunEventLog(f.root);
+  const interaction = () => {
+    const question = log.readPage(id, 0, 1000).events.findLast(row => row.event.kind === "question")?.event;
+    expect(question?.kind).toBe("question");
+    if (question?.kind !== "question") throw Error("missing question");
+    expect(question.interaction?.choices).toEqual(["确认创建", "取消"]);
+    return question.interaction!;
+  };
+  const first = interaction();
+  await expect(f.service.replyQuestionChoice(B, id, first.token, 0)).rejects.toMatchObject({ code: "NOT_FOUND" });
+  await expect(f.service.replyQuestionChoice(A, id, randomUUID(), 0)).rejects.toMatchObject({ code: "CONFLICT" });
+  await expect(f.service.replyQuestionChoice(A, id, first.token, 2)).rejects.toMatchObject({ code: "INVALID_INPUT" });
+  expect((await f.service.task(A, id)).status).toBe("waiting_for_input");
+  await f.service.replyQuestionChoice(A, id, first.token, 0);
+  await expect(f.service.replyQuestionChoice(A, id, first.token, 0)).rejects.toMatchObject({ code: "CONFLICT" });
+  await f.until(id, waitingInput);
+  const second = interaction();
+  expect(second.token).not.toBe(first.token);
+  await expect(f.service.replyQuestionChoice(A, id, first.token, 0)).rejects.toMatchObject({ code: "CONFLICT" });
+  expect((await f.service.task(A, id)).status).toBe("waiting_for_input");
+  await f.service.replyQuestionChoice(A, id, second.token, 1);
+  await f.until(id, view => view.status === "completed");
+  expect(new Set(f.runResults).size).toBe(1);
+  expect(f.runInputs.slice(1).map(input => input.message)).toEqual(["确认创建", "取消"]);
 }, 60_000);

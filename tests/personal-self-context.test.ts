@@ -109,3 +109,12 @@ test("mcp_list and mcp_tools are owner-only reads: shared Agents and scheduled r
   expect(codes(true, "agent")).toEqual({ mcp_list: null, mcp_tools: null });
   expect(selfOperationStatuses({ owned: true, sourceProvider: "web", implemented: new Set(["describe"]) }).find(row => row.op === "mcp_list")?.code).toBe("self_unavailable");
 });
+
+
+test("describe exposes only host-admitted private initiator destination without identity ids", () => {
+  const input = { ...base, sourceProvider: 'dingtalk' as const, scheduleInitiatorAvailable: true, scheduleConversationKind: null };
+  expect(describeSelf(input).source).toMatchObject({ schedule_destinations: ['task_page', 'initiator'] });
+  expect(JSON.stringify(describeSelf(input))).not.toMatch(/user_id|subject_id/);
+  expect(selfContextSection(input)).toContain('initiator（');
+  expect(selfContextSection({ ...input, scheduleInitiatorAvailable: false })).not.toContain('initiator（');
+});

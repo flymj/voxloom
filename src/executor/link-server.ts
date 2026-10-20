@@ -45,7 +45,7 @@ import { LinkChannel, bunLinkSocketHandlers, type MethodContext } from "./link-c
 import { LinkError, MAX_FRAME_BYTES } from "./link-protocol.ts";
 import { personalKnowledgeGrantSchema, type PersonalKnowledgeGrant } from "./knowledge.ts";
 import { mcpRunGrantSchema, type McpRunGrant } from "./mcp-mount.ts";
-import { STAGE_CODES, STATUS_CODES, TERMINAL_CODES } from "../accounts/personal-tools/run-events/model.ts";
+import { questionChoiceLabelsSchema, questionEventInteractionSchema, STAGE_CODES, STATUS_CODES, TERMINAL_CODES } from "../accounts/personal-tools/run-events/model.ts";
 import { RUN_EVENT_BODY_MAX_CHARS } from "../admin/console/client/shared/run-event-body-bounds.ts";
 import { TRACE_LIMITS, traceWireStepSchema, type TraceWireStep } from "../trace/run-trace.ts";
 import { SELF_ERROR_CODES, SELF_DESTINATION_LINK_CODES, SelfExecutionError, mcpToolsArgsSchema, selfDescribeArgsSchema, selfDescribeResultSchema, selfResultSchema, selfUpdateConfigArgsSchema, scheduleCreateArgsSchema, scheduleHistoryArgsSchema, scheduleRevisionArgsSchema, scheduleUpdateArgsSchema, skillsResultSchema, SKILLS_OPERATIONS, type SelfExecutionPort, type SkillsExecutionPort } from "../accounts/personal-tools/self-protocol.ts";
@@ -195,6 +195,7 @@ export const linkSchemas = {
   final: z.object({
     status: z.string().min(1).max(64), waitingStatus: z.string().min(1).max(64).optional(),
     resultText: z.string().max(RUN_EVENT_BODY_MAX_CHARS).optional(),
+    questionInteraction: z.object({ questionId: z.string().min(1).max(512), choices: questionChoiceLabelsSchema }).strict().optional(),
     eventDelivery: z.object({
       state: z.literal("lost"), runRound: z.number().int().min(1).max(10_000),
       batchSeq: z.number().int().min(1).max(1_000_000_000), reasonCode: z.literal("run_event_delivery_lost"),
@@ -235,7 +236,7 @@ export const linkSchemas = {
       z.object({ kind: z.literal("body.delta"), outputId: z.string().min(1).max(128), delta: z.string().max(RUN_EVENT_BODY_MAX_CHARS) }).strict(),
       z.object({ kind: z.literal("body.reset"), outputId: z.string().min(1).max(128), reasonCode: z.string().min(1).max(64) }).strict(),
       z.object({ kind: z.literal("body.commit"), outputId: z.string().min(1).max(128), text: z.string().max(RUN_EVENT_BODY_MAX_CHARS), purpose: z.literal("progress").optional() }).strict(),
-      z.object({ kind: z.literal("question"), text: z.string().max(6_000) }).strict(),
+      z.object({ kind: z.literal("question"), text: z.string().max(6_000), interaction: questionEventInteractionSchema.optional() }).strict(),
       z.object({ kind: z.literal("terminal"), code: z.enum(TERMINAL_CODES), resultOutputId: z.string().min(1).max(128).optional() }).strict(),
     ])).min(1).max(32),
   }).strict(),

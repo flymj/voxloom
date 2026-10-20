@@ -64,11 +64,15 @@ export interface DingTalkStreamCreate {
   content: string;
   title: string;
   feedbackEnabled: boolean;
+  waitingForInput?: boolean;
+  questionInteraction?: { token: string; choices: readonly string[] };
   generationMeta?: string;
   attachments?: readonly string[];
 }
 
 export interface DingTalkStreamUpdate {
+  /** Adapter emits only when the successfully published question state changes. */
+  refreshQuestionState?: boolean;
   /** Complete body already written by this stream; terminal metadata must not replay it. */
   settledContent?: string;
   accessToken: string;
@@ -81,6 +85,8 @@ export interface DingTalkStreamUpdate {
   error: boolean;
   /** Business failure, independent of the transport flag that may hide the body. */
   terminalStatus?: "failed";
+  waitingForInput?: boolean;
+  questionInteraction?: { token: string; choices: readonly string[] };
   generationMeta?: string;
   attachments?: readonly string[];
 }
@@ -93,6 +99,8 @@ export interface DingTalkTaskCardCreate {
   content: string;
   title: string;
   feedbackEnabled: boolean;
+  waitingForInput?: boolean;
+  questionInteraction?: { token: string; choices: readonly string[] };
 }
 
 export interface DingTalkTaskCardDeliver {
@@ -240,6 +248,13 @@ export function loopArrayParam(
   return {
     loopArray: JSON.stringify(attachments.map((mediaId) => ({ mediaId }))),
   };
+}
+
+
+/** Native choices are projections of a host-issued interaction, never free-form callback text. */
+function questionChoicesParam(input: { waitingForInput?: boolean; questionInteraction?: { token: string; choices: readonly string[] } }): Record<string, string> {
+  return { questionChoices: JSON.stringify(input.waitingForInput && input.questionInteraction
+    ? input.questionInteraction.choices.map((label, choiceIndex) => ({ label, token: input.questionInteraction!.token, choiceIndex })) : []) };
 }
 
 function isDuplicateCardInstance(payload: Record<string, unknown>): boolean {
@@ -450,7 +465,8 @@ export class DingTalkOpenApi implements DingTalkOpenApiPort {
           title: input.title,
           feedbackEnabled: input.feedbackEnabled ? "true" : "false",
           generationMeta: input.generationMeta ?? "",
-          flowStatus: "2",
+          flowStatus: input.waitingForInput ? "3" : "2",
+          ...questionChoicesParam(input),
           ...aiCardLayoutParams(input.contentKey),
           ...loopArrayParam(input.attachments),
         },
@@ -521,7 +537,8 @@ export class DingTalkOpenApi implements DingTalkOpenApiPort {
           [input.contentKey]: input.content,
           title: input.title,
           feedbackEnabled: input.feedbackEnabled ? "true" : "false",
-          flowStatus: "2",
+          flowStatus: input.waitingForInput ? "3" : "2",
+          ...questionChoicesParam(input),
           ...aiCardLayoutParams(input.contentKey),
         },
       },
@@ -594,7 +611,7 @@ export class DingTalkOpenApi implements DingTalkOpenApiPort {
     ) {
       throw new Error(describeFailure("DingTalk streaming card update", response));
     }
-    if (!input.final) return;
+    if (!input.final && !input.refreshQuestionState) return;
     // The custom template renders its lifecycle from the flowStatus variable,
     // which the streaming endpoint does not drive; persist the terminal state
     // explicitly once the stream finalizes. Render the finalized body even for errors: status 5
@@ -605,12 +622,13 @@ export class DingTalkOpenApi implements DingTalkOpenApiPort {
       cardData: {
         cardParamMap: {
           ...(input.settledContent === undefined || input.error || input.terminalStatus === "failed" ? { [input.contentKey]: finalContent } : {}),
-          generationMeta: input.error || input.terminalStatus === "failed" ? "" : input.generationMeta ?? "",
-          title: input.error || input.terminalStatus === "failed" ? "任务未完成" : finalContent.startsWith("任务已取消") ? "任务已取消"
+          generationMeta: input.waitingForInput || input.error || input.terminalStatus === "failed" ? "" : input.generationMeta ?? "",
+          title: input.waitingForInput ? "等你回复" : !input.final ? "思考中" : input.error || input.terminalStatus === "failed" ? "任务未完成" : finalContent.startsWith("任务已取消") ? "任务已取消"
             : finalContent.startsWith("任务未开始") ? "任务未开始"
             : finalContent.startsWith("本轮运行已结束") ? "本轮运行已结束"
             : finalContent.startsWith("任务已完成") ? "任务已完成" : "任务已结束",
-          flowStatus: "3",
+          flowStatus: input.final || input.waitingForInput ? "3" : "2",
+          ...questionChoicesParam({ ...input, waitingForInput: input.waitingForInput === true && !input.error && input.terminalStatus !== "failed" }),
           ...aiCardLayoutParams(input.contentKey),
           ...loopArrayParam(input.attachments),
         },
@@ -647,6 +665,7 @@ export class DingTalkOpenApi implements DingTalkOpenApiPort {
           title,
           feedbackEnabled: feedbackEnabled ? "true" : "false",
           generationMeta,
+          questionChoices: "[]",
           flowStatus: "3",
           ...aiCardLayoutParams(input.contentKey),
           ...loopArrayParam(input.attachments),
