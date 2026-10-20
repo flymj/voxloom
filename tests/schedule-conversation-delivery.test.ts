@@ -113,6 +113,23 @@ test.each(['direct', 'group'] as const)('%s binds consent and delivers the norma
   expect(f.outcome(s)?.deliveryOutcome).toBe('delivered');
 });
 
+test.each(['direct', 'group'] as const)('%s scheduled knowledge access uses the admitted isolated session and keeps the visibility fence', async kind => {
+  const f = fixture(kind), s = await f.create();
+  const intake = (await f.occur(s))!;
+  expect(intake.scopeKey).toBeTruthy();
+  expect(f.ledger.requestUsedKnowledge(A, intake.requestId!)).toBe(false);
+  expect(() => f.c.protectKnowledge(B, intake.requestId!)).toThrow();
+  if (kind === 'group') {
+    f.c.protectKnowledge(A, intake.requestId!, { groupAuthorized: true });
+    expect(f.ledger.requestUsedKnowledge(A, intake.requestId!)).toBe(false);
+  }
+  f.c.protectKnowledge(A, intake.requestId!);
+  expect(f.ledger.requestUsedKnowledge(A, intake.requestId!)).toBe(true);
+  expect(f.ledger.getSession(intake.scopeKey!)?.taintedAt).not.toBeNull();
+  f.restart();
+  expect(f.ledger.requestUsedKnowledge(A, intake.requestId!)).toBe(true);
+});
+
 test('group member cannot bind, and shared owner withdrawal causes task-page fallback', async () => {
   const f = fixture('group');
   await expect(f.run('schedule_create', { message: 'm', schedule: { kind: 'interval', everySeconds: 900 }, destination: 'conversation' }, B, f.submitOrigin(B))).rejects.toMatchObject({ code: 'self_schedule_forbidden', details: { reason: 'not_shared_identity_owner' } });
