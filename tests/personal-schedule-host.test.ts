@@ -29,7 +29,7 @@ function fixture(overrides: Partial<ScheduleHostOptions> = {}) {
     admit: async (userId, input) => { if (state.admitFails) throw new Error("boom"); admitted.push({ userId, input: { ...input } }); return { requestId: `req-${admitted.length}` }; },
     isUserEnabled: userId => state.enabledUsers.has(userId),
     agents: () => state.listed ? [{ ownerAccountId: A, agentId: "agent-1", revision: 7 }] : [],
-    loadAgent: () => ({ agentId: "agent-1", enabled: state.agentEnabled, kind: "local", capabilityPacks: ["assistant"], modelId: "fixture.model", revision: 7 }) as never,
+    loadAgent: () => ({ agentId: "agent-1", enabled: state.agentEnabled, kind: "local", workspaceDirectories: [], modelId: "fixture.model", revision: 7 }) as never,
     resolveModel: () => { if (!state.modelOk) throw new Error("personal_model_unavailable"); },
     now: () => NOW,
     ...overrides,
@@ -142,7 +142,7 @@ test("scheduled occurrences use the initiator's fresh snapshot; a replay retains
  const v1=await registry.installDirectory(writePluginPackage(f.path,{id:"example"}));await registry.activate(v1.ref,0);
  for(const user of [A,B])f.control.installations().setInstalled(user,"example",{installed:true,expectedRevision:0,idempotencyKey:randomUUID()});
  const inputs:Parameters<PersonalControlStore['admitRequest']>[1][]=[],requests:string[]=[];
- const host=new PersonalScheduleHost({store:f.store,isUserEnabled:()=>true,agents:()=>[{ownerAccountId:A,agentId:"agent-1",revision:7}],loadAgent:()=>({enabled:true,kind:"local",capabilityPacks:["assistant"],modelId:"fixture.model"}) as never,resolveModel:()=>{},
+ const host=new PersonalScheduleHost({store:f.store,isUserEnabled:()=>true,agents:()=>[{ownerAccountId:A,agentId:"agent-1",revision:7}],loadAgent:()=>({enabled:true,kind:"local",modelId:"fixture.model"}) as never,resolveModel:()=>{},
  admit:async(user,input)=>{const admission={source:{provider:"routine" as const,connectionScope:input.scheduleId,conversationId:user,messageId:String(input.scheduledFor)},agent:input.agent,input:input.input,policy:{revision:1,catalogRevision:1,actionIds:["a1.workitem.get" as const]},idempotencyKey:`${input.scheduleId}:${input.scheduledFor}`};inputs.push(admission);const request=f.control.admitRequest(user,admission);requests.push(request.requestId);return request;}});
  const schedule=f.create(B);await host.tick(schedule.nextRunAt!);const first=f.control.snapshots().get(requests[0]!)!;expect(first.initiatorUserId).toBe(B);expect(first.entries[0]?.ref).toEqual(v1.ref);
  const v2=await registry.installDirectory(writePluginPackage(f.path,{id:"example",version:"2.0.0"}));await registry.activate(v2.ref,1);await host.tick(f.store.get(B,schedule.scheduleId)!.nextRunAt!);

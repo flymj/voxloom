@@ -1,4 +1,5 @@
 import { createConsoleApi, type ApiOptions, type ConsolePrincipal } from "./api.ts";
+import { setEnabledFeatures } from "./features.ts";
 import { ApiError, staleScope } from "./errors.ts";
 import { createScope, type ScopeSnapshot } from "./scope.ts";
 import { readSnapshot, readStored, savedLoginMatches, sessionKeys, storageMatches, tokenFingerprint, writeStored, type StoragePort, type StorageSnapshot } from "./session-storage.ts";
@@ -207,6 +208,7 @@ export function createSessionController(deps: SessionDependencies) {
     const payload = await raw.request("/session", { preserveSession: true });
     context.assertCurrent();
     const user = identity(payload, operator, accountId);
+    setEnabledFeatures((payload as { features?: unknown } | null)?.features);
     context.assertCurrent();
     const warning = persist ? remember(context, operator ? "operator" : "account", candidate) : "";
     context.assertCurrent();

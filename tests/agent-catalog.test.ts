@@ -17,7 +17,7 @@ async function fixture() {
   const paths = resolvePaths(root);
   const platform = Registry.open(paths.registryDb); cleanups.push(() => platform.close());
   const accounts = platform.accounts();
-  const make = async (username: string) => (await accounts.register({ invitationCode: accounts.createInvitation({ maxUses: 9 }).code, username, password: "Password-123456" })).user.userId;
+  const make = async (username: string) => (await accounts.register({ username, password: "Password-123456" })).user.userId;
   const tenant = (userId: string) => {
     mkdirSync(join(root, "users", userId), { recursive: true });
     const registry = Registry.open(join(root, "users", userId, "registry.sqlite")); cleanups.push(() => registry.close());
@@ -40,10 +40,10 @@ test("rows carry only the sanitized summary and nothing from the definition", as
   const rows = f.catalog.rows();
   const helper = rows.find(row => row.agentId === f.a1.agentId)!;
   expect(helper).toEqual({ ownerAccountId: f.alice, ownerDisplayName: "alice", agentId: f.a1.agentId, name: "Alice helper", serviceProfile: profile,
-    enabled: true, revision: f.a1.revision, pzoneAccess: "registered", kind: "local", a2aCardUrl: "", a2aAuth: "none", a2aPublished: false, maxTaskRuntimeSeconds: null });
+    enabled: true, revision: f.a1.revision, pzoneAccess: "registered", kind: "local", a2aCardUrl: "", a2aAuth: "none", a2aPublished: false, readOnly: false, maxTaskRuntimeSeconds: null });
   const text = JSON.stringify(rows);
   for (const leaked of ["SECRET-INSTRUCTIONS", "secret-model", "secret-kb", f.root, "skills", "instructions", "modelId"]) expect(text).not.toContain(leaked);
-  for (const row of rows) expect(Object.keys(row).sort()).toEqual(["a2aAuth", "a2aCardUrl", "a2aPublished", "agentId", "enabled", "kind", "maxTaskRuntimeSeconds", "name", "ownerAccountId", "ownerDisplayName", "pzoneAccess", "revision", "serviceProfile"]);
+  for (const row of rows) expect(Object.keys(row).sort()).toEqual(["a2aAuth", "a2aCardUrl", "a2aPublished", "agentId", "enabled", "kind", "maxTaskRuntimeSeconds", "name", "ownerAccountId", "ownerDisplayName", "pzoneAccess", "readOnly", "revision", "serviceProfile"]);
 });
 test("disabled Agents stay listed with enabled false; accounts without a registry yield nothing", async () => {
   const f = await fixture();
@@ -66,9 +66,9 @@ test("a disabled owner and the platform pseudo-owner are excluded", async () => 
 test("a2a Agents appear with their card URL while qca Agents stay excluded", async () => {
   const f = await fixture();
   f.aliceRegistry.createAgent({ displayName: "Remote", modelId: "a2a:remote", kind: "a2a", a2aCardUrl: "https://agent.example.com/card.json", a2aAuth: "bearer" });
-  f.aliceRegistry.createAgent({ displayName: "Q", modelId: "qca:remote", kind: "qca", capabilityPacks: ["coding"], qcaAgentId: "agent_abc", qcaEnvironmentId: "env_abc" });
+  f.aliceRegistry.createAgent({ displayName: "Q", modelId: "qca:remote", kind: "qca", qcaAgentId: "agent_abc", qcaEnvironmentId: "env_abc" });
   const rows = f.catalog.rowsOf(f.alice);
   expect(rows.find(row => row.name === "Remote")).toMatchObject({ kind: "a2a", a2aCardUrl: "https://agent.example.com/card.json", a2aAuth: "bearer" });
   expect(rows.some(row => row.name === "Q")).toBe(false);
-  expect(rows.find(row => row.agentId === f.a1.agentId)).toMatchObject({ kind: "local", a2aCardUrl: "", a2aAuth: "none", a2aPublished: false, maxTaskRuntimeSeconds: null });
+  expect(rows.find(row => row.agentId === f.a1.agentId)).toMatchObject({ kind: "local", a2aCardUrl: "", a2aAuth: "none", a2aPublished: false, readOnly: false, maxTaskRuntimeSeconds: null });
 });

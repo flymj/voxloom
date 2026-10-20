@@ -1,36 +1,30 @@
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { closeSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, realpathSync, rmSync, writeFileSync, writeSync } from "node:fs";
+import { closeSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readSync, realpathSync, renameSync, rmSync, writeFileSync, writeSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import { assertAccountResourcePath } from "../accounts/tenant-layout.ts";
 import type { VoxLoomPaths } from "../config/paths.ts";
 import { idSchema } from "../domain.ts";
 import { agentHomePath } from "../workspaces/agent-workspaces.ts";
-import type { AgentSkillSourceResolver } from "./agent-skill-manager.ts";
+import type { AgentSkillSourceResolver, ResolvedAgentSkillSource } from "./agent-skill-manager.ts";
 import { extractSkillArchive } from "./skill-archive.ts";
+import { SkillLibraryError, type SkillLibraryErrorCode } from "./skill-library.ts";
+import { resolveSkillLink, SkillLinkError, skillRedirectAllowed, type SkillLinkResult } from "./skill-link.ts";
 
 /** A refusal with a stable code; the code is also the message prefix so it survives plain `Error` transport. */
-export class SkillSourceError extends Error {
-  constructor(readonly code: "skill_source_denied", message: string) { super(`${code}: ${message}`); this.name = "SkillSourceError"; }
+export class SkillSourceError extends SkillLibraryError {
+  constructor(code: SkillLibraryErrorCode, message: string) { super(code, `${code}: ${message}`); this.name = "SkillSourceError"; }
 }
 const ARCHIVE_MAX_BYTES = 64 * 1024 * 1024;
 const ARCHIVE_TIMEOUT_MS = 75_000;
 const ARCHIVE_MAX_REDIRECTS = 3;
+const SKILL_MD_MAX_BYTES = 1024 * 1024;
 const REDIRECTS = new Set([301, 302, 303, 307, 308]);
 const archiveExtension = (pathname: string): ".zip" | ".tar.gz" | ".tgz" | null => {
   const lower = pathname.toLowerCase();
   return lower.endsWith(".zip") ? ".zip" : lower.endsWith(".tar.gz") ? ".tar.gz" : lower.endsWith(".tgz") ? ".tgz" : null;
 };
-/** The URL when `value` is shaped like a downloadable skill archive (any scheme; the scheme is judged by the caller). */
-function archiveUrl(value: string): URL | null {
-  if (/[\u0000-\u0020\u007f]/u.test(value)) return null;
-  let url: URL;
-  try { url = new URL(value); } catch { return null; }
-  if (!["http:", "https:"].includes(url.protocol)) return null;
-  return archiveExtension(url.pathname) === null ? null : url;
-}
-
 /** The Agent's own working directory, resolved (it may not exist yet). */
 export function ownAgentHome(paths: VoxLoomPaths, agentId: string): string {
   const home = agentHomePath(paths, agentId);
@@ -126,11 +120,11 @@ export type SkillArchiveFetch = (url: string, init: { redirect: "manual"; signal
  * https only; at most 3 redirects, each to https on the very same host and port; content-length and streamed size capped;
  * the body is hashed while it is written. Returns the file path and its sha256.
  */
-async function downloadArchive(start: URL, directory: string, fetchImpl: SkillArchiveFetch, signal: AbortSignal, maxBytes: number): Promise<{ file: string; sha256: string }> {
+interface DownloadPolicy { hosts: readonly string[] | undefined; allowCodeload: boolean; fileName?: string; label: string }
+async function downloadArchive(start: URL, directory: string, fetchImpl: SkillArchiveFetch, signal: AbortSignal, maxBytes: number, policy: DownloadPolicy = { hosts: undefined, allowCodeload: true, label: "archive" }): Promise<{ file: string; sha256: string }> {
   const deny = (reason: string): never => { throw new SkillSourceError("skill_source_denied", reason); };
   if (start.protocol !== "https:") deny("Skill archive sources must use https");
   if (start.username || start.password) deny("Skill archive URL must not carry credentials");
-  const origin = start.host;
   let current = start;
   let response: Response | undefined;
   for (let hop = 0; ; hop += 1) {
@@ -143,7 +137,7 @@ async function downloadArchive(start: URL, directory: string, fetchImpl: SkillAr
     if (!location) deny("Skill archive redirect has no location");
     let next: URL;
     try { next = new URL(location!, current); } catch { return deny("Skill archive redirect is invalid"); }
-    if (next.protocol !== "https:" || next.host !== origin || next.username || next.password) deny("Skill archive redirects may only stay on the same https host");
+    if (!skillRedirectAllowed(current, next, policy.hosts, policy.allowCodeload)) deny("Skill archive redirects may only stay on the same https host (or github.com to codeload.github.com)");
     current = next;
   }
   if (!response.ok) throw new Error(`Skill archive download failed (HTTP ${response.status})`);
@@ -151,7 +145,7 @@ async function downloadArchive(start: URL, directory: string, fetchImpl: SkillAr
   if (Number.isFinite(declared) && declared > maxBytes) throw new Error("Skill archive exceeds the 64 MiB download limit");
   if (response.body === null) throw new Error("Skill archive response has no body");
   const extension = archiveExtension(current.pathname) ?? archiveExtension(start.pathname) ?? ".zip";
-  const file = join(directory, `archive${extension}`);
+  const file = join(directory, policy.fileName ?? `archive${extension}`);
   const hash = createHash("sha256");
   const fd = openSync(file, "wx", 0o600);
   let received = 0;
@@ -167,6 +161,12 @@ async function downloadArchive(start: URL, directory: string, fetchImpl: SkillAr
       writeSync(fd, value);
     }
   } finally { closeSync(fd); }
+  if (policy.fileName === undefined && archiveExtension(current.pathname) === null && archiveExtension(start.pathname) === null) {
+    // Extensionless archive URLs (codeload.github.com/<o>/<r>/zip/<ref>): the magic bytes decide the format.
+    const head = Buffer.alloc(2); const probe = openSync(file, "r");
+    try { readSync(probe, head, 0, 2, 0); } finally { closeSync(probe); }
+    if (head[0] === 0x1f && head[1] === 0x8b) { const renamed = `${file.slice(0, -extension.length)}.tar.gz`; renameSync(file, renamed); return { file: renamed, sha256: hash.digest("hex") }; }
+  }
   return { file, sha256: hash.digest("hex") };
 }
 
@@ -177,23 +177,91 @@ export interface AgentSkillSourceOptions {
   fetch?: SkillArchiveFetch;
   archiveTimeoutMs?: number;
   archiveMaxBytes?: number;
+  /** Live Skill link host whitelist (platform setting); absent means no host policy. */
+  allowedHosts?: () => readonly string[];
+  /** Test seam for `git ls-remote`; defaults to the hardened git runner. */
+  listRemoteRefs?: (repoUrl: string, signal?: AbortSignal) => Promise<string[]>;
+}
+
+/** Alibaba code web links name the same repositories served by the GitLab SSH endpoint; use the server's SSH identity. */
+function gitTransport(source: string): string {
+  if (source.startsWith("https://")) {
+    const url = new URL(source);
+    if (url.hostname === "code.alibaba-inc.com" && !url.port) return `git@gitlab.alibaba-inc.com:${url.pathname.slice(1)}`;
+  }
+  return source;
+}
+
+/** Branch and tag names via `git ls-remote --heads --tags` under the same hardened environment as clones. */
+export function createRemoteRefLister(git: SkillGitRunner = runSkillGit): (repoUrl: string, signal?: AbortSignal) => Promise<string[]> {
+  return async (repoUrl, signal) => {
+    gitSource(repoUrl);
+    const combined = AbortSignal.any([...(signal ? [signal] : []), AbortSignal.timeout(30_000)]);
+    const output = (await git([...GIT_CONFIG, "ls-remote", "--heads", "--tags", gitTransport(repoUrl)], { signal: combined, env: gitEnvironment(), maxBytes: 8 * 1024 * 1024 })).toString("utf8");
+    const refs = new Set<string>();
+    for (const line of output.split("\n")) {
+      const match = /^[0-9a-f]{40,64}\trefs\/(?:heads|tags)\/(\S+)$/u.exec(line.trim());
+      if (match !== null && !match[1]!.endsWith("^{}")) refs.add(match[1]!);
+    }
+    return [...refs];
+  };
+}
+
+/** Commit a branch, tag or HEAD points to (`git ls-remote`); a 40-hex ref is already a commit. Null when the ref is gone. */
+export function createRemoteCommitResolver(git: SkillGitRunner = runSkillGit): (repoUrl: string, ref: string | undefined, signal?: AbortSignal) => Promise<string | null> {
+  return async (repoUrl, ref, signal) => {
+    gitSource(repoUrl);
+    if (ref !== undefined && /^[0-9a-f]{40}$/u.test(ref)) return ref;
+    if (ref !== undefined && (ref === "" || ref.startsWith("-") || /[\u0000-\u0020\u007f:]/u.test(ref))) throw new Error("Invalid Skill Git ref");
+    const combined = AbortSignal.any([...(signal ? [signal] : []), AbortSignal.timeout(30_000)]);
+    const patterns = ref === undefined || ref === "HEAD" ? ["HEAD"] : [`refs/heads/${ref}`, `refs/tags/${ref}`, `refs/tags/${ref}^{}`];
+    const output = (await git([...GIT_CONFIG, "ls-remote", gitTransport(repoUrl), ...patterns], { signal: combined, env: gitEnvironment(), maxBytes: 1024 * 1024 })).toString("utf8");
+    const found = new Map<string, string>();
+    for (const line of output.split("\n")) {
+      const match = /^([0-9a-f]{40,64})\t(\S+)$/u.exec(line.trim());
+      if (match !== null) found.set(match[2]!, match[1]!);
+    }
+    if (ref === undefined || ref === "HEAD") return found.get("HEAD") ?? null;
+    return found.get(`refs/heads/${ref}`) ?? found.get(`refs/tags/${ref}^{}`) ?? found.get(`refs/tags/${ref}`) ?? null;
+  };
 }
 
 export function createAgentSkillSourceResolver(paths: VoxLoomPaths, options: AgentSkillSourceOptions = {}): AgentSkillSourceResolver {
   const git = options.git ?? runSkillGit;
-  return { async resolve(input) {
+  const listRemoteRefs = options.listRemoteRefs ?? createRemoteRefLister(git);
+  const hosts = (): readonly string[] | undefined => options.allowedHosts?.();
+  const asSourceError = (error: unknown): unknown => error instanceof SkillLinkError ? new SkillSourceError(error.code, error.message) : error;
+  const fetchImpl: SkillArchiveFetch = options.fetch ?? ((url, init) => fetch(url, init));
+  return { ...(options.allowedHosts ? { allowedHosts: options.allowedHosts } : {}), listRemoteRefs, remoteCommit: createRemoteCommitResolver(git), async resolve(input) {
     input.signal.throwIfAborted();
     const subject = idSchema.parse(input.subjectId).toLowerCase();
-    const sub = subdirectory(input.subdirectory);
-    const remote = archiveUrl(input.source);
-    if (remote !== null) {
-      if (remote.protocol !== "https:") throw new SkillSourceError("skill_source_denied", "Skill archive sources must use https");
+    let link: SkillLinkResult | undefined;
+    if (!isAbsolute(input.source)) {
+      try { link = await resolveSkillLink({ source: input.source, ...(input.ref !== undefined ? { ref: input.ref } : {}), ...(input.subdirectory !== undefined ? { subdirectory: input.subdirectory } : {}) },
+        { allowedHosts: hosts(), listRemoteRefs: repo => listRemoteRefs(repo, input.signal) }); }
+      catch (error) { throw asSourceError(error); }
+    }
+    const sub = subdirectory(input.subdirectory ?? (link?.kind === "git" ? link.subdirectory : undefined));
+    const singleFile = async (rawUrl: string): Promise<ResolvedAgentSkillSource> => {
+      const url = new URL(rawUrl);
+      const temporary = mkdtempSync(join(tmpdir(), "vox-skill-raw-"));
+      const cleanup = () => rmSync(temporary, { recursive: true, force: true });
+      try {
+        const signal = AbortSignal.any([input.signal, AbortSignal.timeout(options.archiveTimeoutMs ?? ARCHIVE_TIMEOUT_MS)]);
+        const output = join(temporary, "package"); mkdirSync(output, { mode: 0o700 });
+        const { sha256 } = await downloadArchive(url, output, fetchImpl, signal, SKILL_MD_MAX_BYTES, { hosts: hosts(), allowCodeload: false, fileName: "SKILL.md", label: "SKILL.md" });
+        return { path: output, provenance: { kind: "raw", source: url.href, sha256 }, cleanup };
+      } catch (error) { cleanup(); throw error; }
+    };
+    if (link?.kind === "skill_md") return singleFile(link.url);
+    if (link?.kind === "archive") {
+      const remote = new URL(link.url);
       if (input.ref !== undefined) throw new Error("A Git ref cannot be used with a Skill archive source");
       const temporary = mkdtempSync(join(tmpdir(), "vox-skill-archive-"));
       const cleanup = () => rmSync(temporary, { recursive: true, force: true });
       try {
         const signal = AbortSignal.any([input.signal, AbortSignal.timeout(options.archiveTimeoutMs ?? ARCHIVE_TIMEOUT_MS)]);
-        const { file, sha256 } = await downloadArchive(remote, temporary, options.fetch ?? ((url, init) => fetch(url, init)), signal, options.archiveMaxBytes ?? ARCHIVE_MAX_BYTES);
+        const { file, sha256 } = await downloadArchive(remote, temporary, fetchImpl, signal, options.archiveMaxBytes ?? ARCHIVE_MAX_BYTES, { hosts: hosts(), allowCodeload: true, label: "archive" });
         const output = join(temporary, "package");
         extractSkillArchive(file, output, { subdirectory: sub, allowCollection: options.allowCollection ?? false });
         return { path: output, provenance: { kind: "archive", source: remote.href, sha256 }, cleanup };
@@ -214,8 +282,12 @@ export function createAgentSkillSourceResolver(paths: VoxLoomPaths, options: Age
       if (!own) assertAccountResourcePath(paths, selected);
       return { path: selected, provenance: { kind: "local", source: selected } };
     }
-    gitSource(input.source);
-    const ref = input.ref ?? "HEAD";
+    const gitLink = link as Extract<SkillLinkResult, { kind: "git" }>;
+    const fallbackUrl = input.fallbackSkillMd ?? gitLink.fallbackSkillMd;
+    const clone = async (): Promise<ResolvedAgentSkillSource> => {
+    const repo = gitLink.repo;
+    gitSource(repo);
+    const ref = gitLink.ref ?? "HEAD";
     if (!ref || ref.startsWith("-") || /[\u0000-\u0020\u007f]/u.test(ref) || ref.includes(":")) throw new Error("Invalid Skill Git ref");
     const temporary = mkdtempSync(join(tmpdir(), "vox-skill-download-"));
     const cleanup = () => rmSync(temporary, { recursive: true, force: true });
@@ -234,21 +306,20 @@ export function createAgentSkillSourceResolver(paths: VoxLoomPaths, options: Age
       try { checkDownloadBudget(repository); } catch (error) { quota.abort(error); }
     }, 100);
     try {
-      await execute(["init", "--bare", "--quiet", repository]);
-      // Alibaba code web links name the same repositories served by the GitLab SSH endpoint.
-      // Use the server's existing SSH identity instead of requiring an interactive HTTPS login.
-      let transport = input.source;
-      if (input.source.startsWith("https://")) {
-        const url = new URL(input.source);
-        if (url.hostname === "code.alibaba-inc.com" && !url.port) transport = `git@gitlab.alibaba-inc.com:${url.pathname.slice(1)}`;
+      const transport = gitTransport(repo);
+      try {
+        await execute(["init", "--bare", "--quiet", repository]);
+        await inRepo(["remote", "add", "origin", transport]);
+        if (!options.allowCollection) {
+          await inRepo(["config", "remote.origin.promisor", "true"]);
+          await inRepo(["config", "remote.origin.partialclonefilter", "blob:none"]);
+        }
+        // Collections consume every selected blob: one bounded fetch avoids an SSH connection per file.
+        await inRepo(["fetch", "--quiet", "--depth=1", ...(options.allowCollection ? [] : ["--filter=blob:none"]), "--no-tags", "--no-recurse-submodules", "origin", ref]);
+      } catch (error) {
+        if (signal.aborted) throw error;
+        throw new SkillSourceError(gitLink.generic ? "skill_link_invalid" : "skill_source_unreachable", error instanceof Error ? error.message : String(error));
       }
-      await inRepo(["remote", "add", "origin", transport]);
-      if (!options.allowCollection) {
-        await inRepo(["config", "remote.origin.promisor", "true"]);
-        await inRepo(["config", "remote.origin.partialclonefilter", "blob:none"]);
-      }
-      // Collections consume every selected blob: one bounded fetch avoids an SSH connection per file.
-      await inRepo(["fetch", "--quiet", "--depth=1", ...(options.allowCollection ? [] : ["--filter=blob:none"]), "--no-tags", "--no-recurse-submodules", "origin", ref]);
       const commit = (await inRepo(["rev-parse", "--verify", "FETCH_HEAD^{commit}"])).toString("utf8").trim();
       if (!/^[0-9a-f]{40,64}$/u.test(commit)) throw new Error("Invalid resolved Skill Git commit");
       const listing = (await inRepo(["ls-tree", "-r", "-l", "-z", commit, "--", ...(sub ? [sub] : [])])).toString("utf8");
@@ -279,8 +350,14 @@ export function createAgentSkillSourceResolver(paths: VoxLoomPaths, options: Age
         const target = join(output, file.path); mkdirSync(dirname(target), { recursive: true, mode: 0o700 });
         writeFileSync(target, content, { flag: "wx", mode: file.mode });
       }
-      return { path: output, provenance: { kind: "git", source: input.source, ref, commit }, cleanup };
+      return { path: output, provenance: { kind: "git", source: repo, ref, commit }, cleanup };
     } catch (error) { cleanup(); throw error; }
     finally { clearInterval(budgetCheck); }
+    };
+    try { return await clone(); }
+    catch (error) {
+      if (fallbackUrl === undefined || input.signal.aborted) throw error;
+      return singleFile(fallbackUrl);
+    }
   } };
 }

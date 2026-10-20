@@ -1,0 +1,19 @@
+/* V5 知识库 page styles (knowledge feature). */
+.vk-errors:empty { display: none; }
+.vk-page > .message:empty { display: none; }
+.vk-detail { padding: 14px 16px; }
+.vk-placeholder { padding: 24px 0; }
+.vk-head h2 { margin: 0 0 4px; overflow-wrap: anywhere; }
+.vk-meta { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 11px; }
+.vk-used, .vk-connection, .vk-kbs { margin-top: 14px; padding-top: 10px; border-top: 1px solid var(--line); }
+.vk-used h3, .vk-connection h3, .vk-kbs h3 { margin: 0 0 6px; font-size: 12px; }
+.vk-used-row, .vk-line { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 3px 0; font-size: 11px; }
+.vk-kb-row { margin: 2px 0; font-size: 11px; }
+.vk-result { margin: 6px 0 0; font-size: 11px; color: var(--muted); }
+.vk-result:empty { display: none; }
+.vk-stepper { flex-wrap: wrap; margin: 14px 0 10px; }
+.vk-stepper .vl-step { cursor: pointer; }
+.vk-stepper .vl-step[data-view="1"] { text-decoration: underline; text-underline-offset: 3px; }
+.vk-steps-body > [hidden] { display: none; }
+.vk-form { display: grid; gap: 10px; margin-top: 12px; }
+.vk-advanced summary { cursor: pointer; font-size: 11px; color: var(--muted); margin-bottom: 6px; }

@@ -1,17 +1,17 @@
+import type { InstallationRunPolicy } from "./conversations/run-policy.ts";
 import { z } from "zod";
 import { BUILTIN_AGENT_INSTRUCTIONS } from "./agent-instructions.ts";
 import { parseKbRef } from "./knowledge/kb-ref.ts";
 import { AGENT_CALL_LIMITS } from "./accounts/personal-tools/agent-call-limits.ts";
 import { AgentWorkspaceError, normalizeAgentWorkspaceDirectories } from "./workspaces/agent-workspace-directories.ts";
 import { MCP_SERVER_ID_PATTERN } from "./config/settings.ts";
+import type { InstallationWebAccess } from "./web/resolve-web-access.ts";
 
 export const idSchema = z.string().uuid();
 export const providerSchema = z.enum(["dingtalk", "feishu", "workbench", "pzone", "chat", "board"]);
 
 export { BUILTIN_AGENT_INSTRUCTIONS } from "./agent-instructions.ts";
 
-export const agentCapabilitySchema = z.enum(["assistant", "coding", "exec"]);
-export const codingExecutionModeSchema = z.enum(["background", "foreground"]);
 export const thinkingEffortSchema = z.enum(["auto", "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"]);
 const optionalAgentLimitSchema = z.number().int().positive().nullable().default(null);
 export const agentLimitsSchema = z
@@ -30,15 +30,6 @@ export const agentLimitsSchema = z
     maxChildRuntimeSeconds: null,
     maxToolCallsPerTask: null,
   });
-
-const agentCapabilitiesSchema = z
-  .array(agentCapabilitySchema)
-  .min(1)
-  .max(3)
-  .refine((items) => new Set(items).size === items.length, {
-    message: "Agent capabilities must be unique",
-  })
-  .default(["assistant"]);
 
 export const dreamTimeSchema = z
   .string()
@@ -85,9 +76,20 @@ export function boundKnowloomKbs(agent: {
   return single === "" ? [] : [single];
 }
 
-function foldKnowloomInput(value: unknown): unknown {
+// R11: the Agent no longer has capability packs or a coding execution mode. Stored JSON and old clients may still
+// carry the keys; they are ignored (dropped) on read.
+export const LEGACY_AGENT_KEYS = ["capabilityPacks", "codingExecutionMode"] as const;
+
+export function stripLegacyAgentKeys(value: unknown): unknown {
   if (typeof value !== "object" || value === null || Array.isArray(value)) return value;
   const record = { ...(value as Record<string, unknown>) };
+  for (const key of LEGACY_AGENT_KEYS) delete record[key];
+  return record;
+}
+
+function foldKnowloomInput(value: unknown): unknown {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return value;
+  const record = stripLegacyAgentKeys(value) as Record<string, unknown>;
   if (record.knowloomKbs === undefined) {
     record.knowloomKbs = resolveKnowloomKbs({
       knowloomKb: typeof record.knowloomKb === "string" || record.knowloomKb === null
@@ -96,6 +98,11 @@ function foldKnowloomInput(value: unknown): unknown {
     });
   }
   delete record.knowloomKb;
+  // R13: a read-only Agent's default home is read-only too (an explicit read_write entry is rejected by validation).
+  if (record.readOnly === true && (record.workspaceDirectories === undefined
+    || (Array.isArray(record.workspaceDirectories) && record.workspaceDirectories.length === 0))) {
+    record.workspaceDirectories = [{ kind: "home", path: "", access: "read_only", isDefault: true }];
+  }
   return record;
 }
 
@@ -192,8 +199,6 @@ export const agentCreateObjectSchema = z
     // fall back to modelId when it is null. Carried by agent_revisions.
     memoryModelId: z.string().trim().min(1).max(200).nullable().default(null),
     thinkingEffort: thinkingEffortSchema.nullable().default(null),
-    capabilityPacks: agentCapabilitiesSchema,
-    codingExecutionMode: codingExecutionModeSchema.default("background"),
     limits: agentLimitsSchema,
     // Query-time KnowLoom retrieval: every conversation bound to this Agent
     // searches the same set of KBs.
@@ -217,6 +222,8 @@ export const agentCreateObjectSchema = z
     workspaceDirectories: agentWorkspaceDirectoriesSchema,
     // Ids of settings `mcpServers` entries this Agent may mount (existence is checked where the write happens).
     mcpServers: agentMcpServersSchema,
+    // R13: a read-only (Q&A) Agent answers from knowledge; it never writes, runs plugin actions or runs tasks.
+    readOnly: z.boolean().default(false),
   })
   .strict();
 
@@ -242,9 +249,18 @@ function validateAgentKindIdentity(
     a2aPublished: boolean;
     skills: AgentSkillRef[];
     thinkingEffort: z.infer<typeof thinkingEffortSchema> | null;
+    readOnly: boolean;
+    workspaceDirectories: AgentWorkspaceDirectory[];
   },
   ctx: z.RefinementCtx,
 ): void {
+  if (value.readOnly && value.workspaceDirectories.some(entry => entry.access !== "read_only")) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ["workspaceDirectories"],
+      message: `${READ_ONLY_AGENT_CODE}: a read-only Agent may only have read_only working directories`,
+    });
+  }
   if (value.a2aPublished && value.kind !== "local") {
     ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["a2aPublished"], message: "only a local Agent may be published over A2A" });
   }
@@ -314,6 +330,11 @@ function validateAgentKindIdentity(
     });
   }
 }
+
+export const READ_ONLY_AGENT_CODE = "read_only_agent";
+
+/** R13 preset 「知识库问答」: the instruction template (the Console keeps an equal copy). */
+export const KB_QA_INSTRUCTIONS = "只根据已绑定的知识库回答；知识库里没有的内容请直接说明没有，不要猜测，也不要使用外部信息。";
 
 export const agentCreateSchema = z.preprocess(
   foldKnowloomInput,
@@ -394,9 +415,7 @@ export const channelEventSchema = z
   })
   .strict();
 
-export type AgentCapability = z.infer<typeof agentCapabilitySchema>;
 export type AgentKind = z.infer<typeof agentKindSchema>;
-export type CodingExecutionMode = z.infer<typeof codingExecutionModeSchema>;
 export type ThinkingEffort = z.infer<typeof thinkingEffortSchema>;
 export type AgentLimits = z.infer<typeof agentLimitsSchema>;
 export type AgentCreate = z.output<typeof agentCreateObjectSchema>;
@@ -522,18 +541,7 @@ export interface DiscoveredConversation {
   lastSeenAt: number;
 }
 
-export const MAX_INSTALLATION_REPOSITORY_BINDINGS = 16;
-
-export interface InstallationRepositoryBinding {
-  bindingId: string;
-  codingWorkspaceId: string;
-  ordinal: number;
-  revision: number;
-  accessMode: "read_only" | "controlled_write";
-  isDefault: boolean;
-}
-
-export type SharedMcpAccess = "read" | "write";
+export type SharedMcpAccess = "read" | "write" | "high";
 export interface InstallationSharedMcpTool { name: string; access: SharedMcpAccess }
 
 /** One MCP server whose tools (read, or write with the initiator's confirmation) the operator shared with a group conversation. */
@@ -545,19 +553,145 @@ export interface InstallationSharedMcpServer {
   confirmedAt: number;
 }
 
-/**
- * How a DingTalk group conversation shares capabilities.
- * - `mcp`: selected shared MCP tools; a personal-intent request still routes to the private task intake.
- * - `mcp_shared_only`: the same shared MCP tool list, but a group message never becomes a private task.
- *   Classification still runs (it assembles context and keeps shared-tools rules honest), while a
- *   personal request's route ends at the shared run, which answers honestly instead of guiding to binding.
- * - `account`: every group request runs as the delegated source account.
- */
 export type GroupShareMode = "none" | "mcp" | "mcp_shared_only" | "account";
 
-/** Modes whose `sharedMcp` entries are live: `mcp`, and `mcp_shared_only` (the same list under the shared-only routing). */
-export function isMcpGroupShareMode(mode: GroupShareMode): boolean {
-  return mode === "mcp" || mode === "mcp_shared_only";
+/** How far a shared item may act under the source account's identity. Skill sharing keeps its level in the grant store (`policy.maxLevel` IS the confirmed level). */
+export type ShareLevel = "read" | "write" | "high";
+
+/** One confirmation of a shared item by the person whose identity it uses (or the operator on their own scope); the audit trail of `confirmedLevel`. */
+export interface ShareConfirmation {
+  /** `mcp:<serverId>/<tool>` or `plugin:<pluginId>`. */
+  item: string;
+  level: ShareLevel;
+  confirmedBy: { kind: "account" | "operator"; id?: string };
+  confirmedAt: number;
+  /** The server fingerprint when the item was confirmed; a different fingerprint now voids the confirmation. */
+  fingerprint: string;
+}
+
+/**
+ * What a group installation borrows from one source account (R6-1, spec 9.1). `confirmedLevel` is `read` until the identity owner
+ * confirmed more; `requestedLevel > confirmedLevel` means a pending confirmation. `groupShareMode`, `shareSourceAccountId`,
+ * `sharedPluginIds` and `sharedMcp` on the installation are read-only views derived from this.
+ */
+export interface InstallationShareSource {
+  /** Opt-in MCP-only group routing: no member personal task or identity fallback. */
+  sharedOnly?: true;
+  /** null = the host's own scope. */
+  accountId: string | null;
+  plugins: Array<{ pluginId: string; confirmedLevel: ShareLevel; requestedLevel?: ShareLevel }>;
+  mcp: Array<{
+    serverId: string;
+    fingerprint: string;
+    /** When the server entry was last (re)configured; keeps the legacy `sharedMcp[].confirmedAt`. */
+    confirmedAt?: number;
+    tools: Array<{ name: string; level: ShareLevel; requestedLevel: ShareLevel; confirmedLevel: ShareLevel }>;
+  }>;
+  confirmations: ShareConfirmation[];
+}
+
+/** Per-installation opt-in for Runtime text-wording guards (all off by default). Host-set from the trusted record only. */
+export interface InstallationTextGuards {
+  incompleteTurn: boolean;
+  language: boolean;
+  fragmentary: boolean;
+  emptyDeliveryWording: boolean;
+  conversationCollapse: boolean;
+}
+
+export const DEFAULT_TEXT_GUARDS: InstallationTextGuards = Object.freeze({
+  incompleteTurn: false,
+  language: false,
+  fragmentary: false,
+  emptyDeliveryWording: false,
+  conversationCollapse: false,
+});
+
+export const TEXT_GUARD_KEYS = [
+  "incompleteTurn", "language", "fragmentary", "emptyDeliveryWording", "conversationCollapse",
+] as const satisfies ReadonlyArray<keyof InstallationTextGuards>;
+
+export function parseTextGuards(raw: unknown): InstallationTextGuards {
+  let value: unknown = raw;
+  if (typeof raw === "string") {
+    try { value = JSON.parse(raw); } catch { return { ...DEFAULT_TEXT_GUARDS }; }
+  }
+  const record = value !== null && typeof value === "object" ? value as Record<string, unknown> : {};
+  return {
+    incompleteTurn: record.incompleteTurn === true,
+    language: record.language === true,
+    fragmentary: record.fragmentary === true,
+    emptyDeliveryWording: record.emptyDeliveryWording === true,
+    conversationCollapse: record.conversationCollapse === true,
+  };
+}
+
+export type InstructionStability = "prefix" | "suffix";
+
+/** A named instruction block; `instructions` sent to the Runtime is the prefix texts followed by the suffix texts. */
+export interface InstructionBlock { name: string; text: string; stability: InstructionStability }
+
+/** Canonical send order of the named blocks: stable prefix first (cache friendly), then the per-Run suffix. */
+const PREFIX_BLOCK_ORDER = [
+  "agent_instructions", "ingress_web_off", "ingress_run_policy", "awareness", "agent_workspace", "workbench", "public_read_notice", "public_read_scope",
+  "shared_mcp", "shared_mcp_unavailable", "skill_layers", "knowledge", "knowloom", "web_access", "routine", "robot_push",
+  "group_memory", "authorized_coding_autonomy", "room_prompt", "conversation_identity",
+] as const;
+const SUFFIX_BLOCK_ORDER = [
+  "sender_identity", "recent_conversation", "coding_context", "unanswered_requests", "memory_sections_slot", "memory_profile", "memory_retrieval",
+  "member_settings", "foreground_attachments_note", "inbound_files",
+] as const;
+
+/** Stability of a block by name; unknown names (a caller's `instruction_<i>`) are stable prefix. */
+export function blockStability(name: string): InstructionStability {
+  return (SUFFIX_BLOCK_ORDER as readonly string[]).includes(name) ? "suffix" : "prefix";
+}
+
+export function instructionBlock(name: string, text: string): InstructionBlock {
+  return { name, text, stability: blockStability(name) };
+}
+
+/** Stable-sorts blocks into prefix then suffix, each in canonical name order; unknown names keep their relative place first. */
+export function orderInstructionBlocks<T extends { name: string; stability: InstructionStability }>(blocks: readonly T[]): T[] {
+  const rank = (block: T): number => {
+    const order: readonly string[] = block.stability === "prefix" ? PREFIX_BLOCK_ORDER : SUFFIX_BLOCK_ORDER;
+    const index = order.indexOf(block.name);
+    return (block.stability === "prefix" ? 0 : 1000) + (index < 0 ? -1 : index);
+  };
+  return blocks.map((block, position) => ({ block, position })).sort((a, b) => rank(a.block) - rank(b.block) || a.position - b.position).map(item => item.block);
+}
+
+/**
+ * Per-Run record of the context a Runtime run was given (correlation plane; observation only). Block bodies are never
+ * stored: only name, sha256 digest and byte size.
+ */
+export interface ContextManifest {
+  schema: "voxloom.context-manifest.v1";
+  correlationId: string;
+  runtimeSessionId: string;
+  sessionGeneration: number;
+  /** Filled once the submit result is known; null while the manifest is observed before submission. */
+  runtimeRunId: string | null;
+  requestedMode: string;
+  accessMode: string;
+  capabilitiesDigest: string;
+  textGuards: string[];
+  blocks: Array<{ name: string; digest: string; bytes: number; stability: InstructionStability }>;
+  /** sha256 over the concatenated digests of the stable (prefix) blocks, in send order. */
+  prefixDigest: string;
+  /** sha256 over the concatenated digests of the per-Run (suffix) blocks, in send order. */
+  suffixDigest: string;
+  sessionWindow: { count: number; bytes: number; messageIds: string[]; sameRuntimeSession: number; dedupedMessageIds: string[] };
+  memory: { profile: number; retrieval: number };
+  skills: number;
+  mcpServers: number;
+  attachments: number;
+  files: number;
+  model: string;
+}
+
+export function enabledTextGuards(guards: InstallationTextGuards): string[] {
+  return TEXT_GUARD_KEYS.filter((key) => guards[key]);
 }
 
 export interface ConversationInstallation {
@@ -571,18 +705,22 @@ export interface ConversationInstallation {
   state: "active" | "paused" | "unbound_retained";
   agentRevisionPolicy: "follow_latest" | "pinned";
   pinnedAgentRevision: number | null;
-  codingWorkspaceId: string | null;
-  repositoryBindings: InstallationRepositoryBinding[];
-  // Dormant since schema v13: the KnowLoom binding moved onto the Agent
-  // definition; the column stays for migration provenance only.
-  knowloomKb: string | null;
   replyMode: "mention_only" | "adaptive";
   taskMode: "conversation" | "private_task";
-  webAccessEnabled: boolean;
+  textGuards: InstallationTextGuards;
+  /** `inherit` follows the operator setting; `on`/`off` override it for this conversation. */
+  webAccess: InstallationWebAccess;
+  /** Per-ingress behavior; omitted old snapshots inherit all existing defaults. */
+  runPolicy?: InstallationRunPolicy;
+  /** The single sharing configuration; null = nothing shared. Everything below up to `sharedPluginIds` is derived from it (read-only). */
+  shareSource: InstallationShareSource | null;
+  /** Derived: tools' `access` is the confirmed level. */
   sharedMcp: InstallationSharedMcpServer[];
+  /** Derived: none / account (plugins shared) / mcp. */
   groupShareMode: GroupShareMode;
-  /** Account whose MCP scope / plugins the group shares; null = the host's own scope. */
+  /** Derived: account whose MCP scope / plugins the group shares; null = the host's own scope. */
   shareSourceAccountId: string | null;
+  /** Derived. */
   sharedPluginIds: string[];
   dreamTimeOverride: string | null;
   enabled: boolean;

@@ -23,7 +23,7 @@ function fixture(kbs = ["kb_shared"]) {
   writeProvisionsRoot(root, { schemaVersion: 1, revision: 1, providers: [{ providerId: "fixture", label: "Fixture", baseUrl: "https://example.com/v1", apiKey: "private-upstream-key", apiFormat: "openai", models: ["model"], sharedModels: ["model"] }], channels: [], knowledge: [] });
   const registry = Registry.open(paths.registryDb);
   cleanup.push(() => registry.close());
-  const agent = registry.createAgent({ displayName: "KB Helper", instructions: "Answer clearly.", modelId: "fixture:model", capabilityPacks: ["assistant"], knowloomKbs: kbs });
+  const agent = registry.createAgent({ displayName: "KB Helper", instructions: "Answer clearly.", modelId: "fixture:model", knowloomKbs: kbs });
   registry.createConnection({ connectionId: "c1", displayName: "Bot", clientId: "app-1", robotCode: "bot-1", secretRef: "dingtalk/c1", secretGeneration: 1 });
   registry.discover({ provider: "dingtalk", connectionId: "c1", conversationId: "group-1", conversationKind: "group", displayName: "Group", seenAt: 1 });
   const bound = registry.bindGroup("c1", "group-1", agent.agentId, null);
@@ -116,7 +116,7 @@ test("disabling an installation's static bundle during completion discards its a
   expect(await f.run({ text: "gueststatic 是什么？" })).toEqual({ answer: CHANNEL_GUEST_UNAVAILABLE_TEXT, authenticationRequired: false, failureReason: "authority_unavailable" });
 });
 
-test("explicit onboarding questions receive embedded documentation and a trusted Console origin", async () => {
+test("explicit onboarding questions receive embedded documentation and the current account guide", async () => {
   const f = fixture([]);
   let prompt = "";
   const answer = createChannelGuestAnswer({ paths: f.paths, consoleOrigin: "https://voxloom.example.com", complete: async (_owner, input) => {
@@ -124,10 +124,12 @@ test("explicit onboarding questions receive embedded documentation and a trusted
     return JSON.stringify({ answer: "在 Console 注册并绑定即可，支持 Aone / Code、钉钉 DWS 和 GitHub。", authenticationRequired: false });
   } });
   expect((await answer({ intake: f.intake, agent: f.agent, text: "如何注册？支持哪些插件？" })).authenticationRequired).toBe(false);
-  expect(prompt).toContain("https://voxloom.example.com");
-  expect(prompt).toContain("无需邀请码");
+  expect(prompt).toContain("关联已有帐号");
+  expect(prompt).toContain("私聊机器人即可自动创建帐号");
+  expect(prompt).not.toMatch(/生成绑定码|vl[b]_|注册并登录/u);
   for (const name of ["Aone / Code", "钉钉 DWS", "GitHub"]) expect(prompt).toContain(name);
   expect(prompt).toContain("authenticationRequired 为 false");
+  expect(prompt).toContain("answer 正文使用中文");
 });
 
 for (const malformed of ["not JSON", '{"answer":"done","authenticationRequired":"false"}', '{"answer":"done","authenticationRequired":false,"recipient":"somebody"}', '{"answer":"","authenticationRequired":false}']) {
@@ -220,7 +222,7 @@ test("a tenant-hosted guest question uses only that owner's KB endpoint and toke
   const layout = prepareAccountTenant(f.paths, owner);
   const registry = Registry.open(layout.paths.registryDb);
   cleanup.push(() => registry.close());
-  const agent = registry.createAgent({ displayName: "Tenant KB", instructions: "Answer.", modelId: "fixture:model", capabilityPacks: ["assistant"], knowloomKbs: ["kb_shared"] });
+  const agent = registry.createAgent({ displayName: "Tenant KB", instructions: "Answer.", modelId: "fixture:model", knowloomKbs: ["kb_shared"] });
   registry.createConnection({ connectionId: "tenant-bot", displayName: "Tenant bot", clientId: "tenant-app", robotCode: "tenant-robot", secretRef: "dingtalk/tenant-bot", secretGeneration: 1 });
   registry.discover({ provider: "dingtalk", connectionId: "tenant-bot", conversationId: "tenant-group", conversationKind: "group", displayName: "Tenant group", seenAt: 1 });
   const bound = registry.bindGroup("tenant-bot", "tenant-group", agent.agentId, null);

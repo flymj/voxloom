@@ -1,6 +1,7 @@
 import { removeAccountTestRoot } from "./helpers/plugin-account.ts";
 import { afterEach, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
+import { createHash } from "node:crypto";
 import { mkdtempSync, realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -14,6 +15,7 @@ import { writeSettings } from "../src/config/settings.ts";
 import { createMcpMountHost } from "../src/mcp/mount-host.ts";
 import {
   isShareExpansion,
+  mcpSharingBindings,
   normalizeSharedMcp,
   sharedMcpFingerprint,
   sharedMcpPreviewText,
@@ -21,6 +23,7 @@ import {
 } from "../src/mcp/shared-mcp.ts";
 import { CredentialStore } from "../src/secrets/credential-store.ts";
 import { Registry, REGISTRY_SCHEMA_VERSION } from "../src/storage/registry.ts";
+import { PersonalTraceStore } from "../src/trace/trace-store.ts";
 import { WorkspaceManager } from "../src/workspaces/workspace-manager.ts";
 import { startMockMcpServer } from "./fixtures/mcp-server.ts";
 
@@ -32,11 +35,11 @@ const server = (serverId: string, url: string, extra: Record<string, unknown> = 
   readOnly: true, timeoutMs: 5000, createdAt: new Date().toISOString(), ...extra,
 });
 
-function setup(options: { tools?: "real" | SharedMcpToolsSource } = {}) {
+function setup(options: { tools?: "real" | SharedMcpToolsSource; extraTools?: Parameters<typeof startMockMcpServer>[0] extends infer O ? (O extends { extraTools?: infer T } ? T : never) : never } = {}) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "vox-shared-mcp-")));
   cleanups.push(() => removeAccountTestRoot(root));
   const paths = resolvePaths(root);
-  const mock = startMockMcpServer();
+  const mock = startMockMcpServer(options.extraTools === undefined ? {} : { extraTools: options.extraTools });
   cleanups.push(() => mock.stop());
   writeSettings(paths, { mcpServers: [server("quotes", mock.url)] });
   const credentials = CredentialStore.open(paths.credentialsFile);
@@ -212,7 +215,8 @@ test("write validation: shared_mcp_server_read_only and shared_mcp_tool_not_writ
 test("legacy string tool entries parse as read", () => {
   const f = setup();
   const db = new Database(f.paths.registryDb);
-  db.query("UPDATE installations SET shared_mcp_json=?").run(JSON.stringify([{ serverId: "quotes", tools: ["get_quote", { name: "submit_order", access: "write" }], fingerprint: "f", confirmedAt: 1 }]));
+  // A row written only through the legacy columns (older binary) still reads: share_source_json is NULL, mode follows group_share_mode.
+  db.query("UPDATE installations SET share_source_json=NULL, group_share_mode='mcp', shared_mcp_json=?").run(JSON.stringify([{ serverId: "quotes", tools: ["get_quote", { name: "submit_order", access: "write" }], fingerprint: "f", confirmedAt: 1 }]));
   db.close();
   expect(f.registry.getInstallation(f.id)!.sharedMcp[0]!.tools).toEqual([readGet, writeSubmit]);
 });
@@ -335,4 +339,184 @@ test("audit API and CLI show the latest 20 shared write records", async () => {
   const text = await runCli(["--data-dir", f.root, "installation", "shared-mcp-audit", "--installation", f.id]);
   expect(text.code).toBe(0);
   expect(text.stdout).toContain("quotes/t24");
+});
+
+const HIGH_TOOLS = [{ name: "wipe_all", annotations: { destructiveHint: true } }, { name: "send_mail", annotations: { openWorldHint: true } }];
+const highWipe = { name: "wipe_all", access: "high" as const };
+
+test("high-risk entries: validation by upstream level, group_share_high implies write and share, preview lists reasons and the cap", async () => {
+  const f = setup({ extraTools: HIGH_TOOLS });
+  const revision = () => f.admin.installation(f.id).revision;
+  const attempt = (servers: unknown, acknowledged?: string[]) =>
+    f.admin.setInstallationSharedMcp(f.id, { servers, expectedRevision: revision(), ...(acknowledged === undefined ? {} : { acknowledged }) });
+  const all = ["group_share", "group_share_write", "group_share_high"];
+  // read-only server: a high tool cannot be shared at all
+  await expect(attempt([{ serverId: "quotes", tools: [highWipe] }], all)).rejects.toMatchObject({ code: "shared_mcp_server_read_only" });
+  writeSettings(f.paths, { mcpServers: [server("quotes", f.mock.url, { readOnly: false })] });
+  // upstream high cannot be shared as write or read; upstream read cannot be shared as high
+  await expect(attempt([{ serverId: "quotes", tools: [{ name: "wipe_all", access: "write" }] }], all)).rejects.toMatchObject({ code: "shared_mcp_tool_not_write" });
+  await expect(attempt([{ serverId: "quotes", tools: ["wipe_all"] }], all)).rejects.toMatchObject({ code: "shared_mcp_tool_not_read_only" });
+  await expect(attempt([{ serverId: "quotes", tools: [{ name: "get_quote", access: "high" }] }], all)).rejects.toMatchObject({ code: "shared_mcp_tool_not_write" });
+  // a write-level upstream may be shared as high (the sharer treats it as riskier than declared)
+  const extra = [readGet, { name: "submit_order", access: "high" as const }];
+  await expect(attempt([{ serverId: "quotes", tools: extra }], ["group_share", "group_share_write"])).rejects.toMatchObject({ details: { changes: ["group_share_high"] } });
+  // the API defaults nothing: no ack at all asks for the strongest key first, with a preview
+  const servers = [{ serverId: "quotes", tools: [readGet, writeSubmit, highWipe, { name: "send_mail", access: "high" }] }];
+  const refused = await attempt(servers).catch((error) => error);
+  expect(refused).toMatchObject({ code: "confirmation_required", details: { changes: ["group_share_high"] } });
+  const preview = (refused as { details: { preview: string } }).details.preview;
+  expect(preview).toContain("wipe_all（破坏性）");
+  expect(preview).toContain("send_mail（对外发送）");
+  expect(preview).toContain("群内任何成员都可以发起这些高风险操作，每次需发起人在群里确认；每小时最多 5 次");
+  expect(preview).toContain("submit_order");
+  expect(f.admin.installation(f.id).sharedMcp).toEqual([]);
+  // group_share_high alone covers the read, write and high parts
+  const set = await attempt(servers, ["group_share_high"]);
+  expect(set.sharedMcp[0]!.tools).toEqual([
+    { name: "get_quote", access: "read" }, { name: "send_mail", access: "high" }, { name: "submit_order", access: "write" }, { name: "wipe_all", access: "high" },
+  ]);
+  // unchanged re-save needs nothing; lowering high -> write is not possible for an upstream high tool, but dropping it is a shrink
+  expect((await attempt(servers)).sharedMcp[0]!.confirmedAt).toBe(set.sharedMcp[0]!.confirmedAt);
+  const shrunk = await attempt([{ serverId: "quotes", tools: [readGet, writeSubmit] }]);
+  expect(shrunk.sharedMcp[0]!.tools).toEqual([readGet, writeSubmit]);
+  // write -> high on an existing tool needs the high key again (persisted and parsed back)
+  await expect(attempt([{ serverId: "quotes", tools: [readGet, { name: "submit_order", access: "high" }] }], ["group_share_write"]))
+    .rejects.toMatchObject({ details: { changes: ["group_share_high"] } });
+  const raised = await attempt([{ serverId: "quotes", tools: [readGet, { name: "submit_order", access: "high" }] }], ["group_share_high"]);
+  expect(f.registry.getInstallation(f.id)!.sharedMcp[0]!.tools).toEqual([readGet, { name: "submit_order", access: "high" }]);
+  // high -> write lowering is a shrink without any key
+  const lowered = await attempt([{ serverId: "quotes", tools: [readGet, writeSubmit] }]);
+  expect(lowered.revision).toBeGreaterThan(raised.revision);
+});
+
+test("sharedMcpPreviewText and normalizeSharedMcp know the high access", () => {
+  expect(normalizeSharedMcp([{ serverId: "q", tools: [{ name: "a", access: "high" }, "b"] }])[0]!.tools).toEqual([{ name: "a", access: "high" }, { name: "b", access: "read" }]);
+  expect(() => normalizeSharedMcp([{ serverId: "q", tools: [{ name: "a", access: "root" }] }])).toThrow(SharedMcpError);
+  expect(() => normalizeSharedMcp([{ serverId: "q", tools: [{ name: "a", access: "high" }, { name: "a", access: "write" }] }])).toThrow(SharedMcpError);
+  const text = sharedMcpPreviewText([{ serverId: "q", label: "Q", tools: [{ name: "a", access: "high" }] }], new Map([["q\0a", "external_send" as const]]));
+  expect(text).toContain("高风险工具：\n「Q」：a（对外发送）");
+  expect(text).not.toContain("写操作工具");
+  expect(text).toContain("每小时最多 5 次");
+  expect(isShareExpansion([{ serverId: "q", tools: [{ name: "a", access: "high" }] }], [{ serverId: "q", tools: [{ name: "a", access: "write" }] }])).toBe(false);
+  expect(isShareExpansion([{ serverId: "q", tools: [{ name: "a", access: "write" }] }], [{ serverId: "q", tools: [{ name: "a", access: "high" }] }])).toBe(true);
+});
+
+test("fingerprint: secret and plain header name sets and the auth kind count, credential values do not; legacy servers keep their fingerprint", async () => {
+  const base = { serverId: "quotes", url: "https://q.example.test/mcp", auth: { kind: "bearer" as const } };
+  // a server with no custom headers hashes exactly as before (existing confirmations stay valid)
+  expect(sharedMcpFingerprint(base)).toBe(createHash("sha256").update("quotes\0https://q.example.test/mcp\0bearer").digest("hex").slice(0, 16));
+  const withSecret = sharedMcpFingerprint({ ...base, secretHeaderNames: ["X-API-Key"] });
+  expect(withSecret).not.toBe(sharedMcpFingerprint(base));
+  expect(sharedMcpFingerprint({ ...base, secretHeaderNames: ["x-api-key"] })).toBe(withSecret); // case-insensitive
+  expect(sharedMcpFingerprint({ ...base, secretHeaderNames: ["X-API-Key", "X-Tenant"] })).toBe(sharedMcpFingerprint({ ...base, secretHeaderNames: ["X-Tenant", "X-API-Key"] }));
+  expect(sharedMcpFingerprint({ ...base, secretHeaderNames: ["X-Tenant"] })).not.toBe(withSecret);
+  expect(sharedMcpFingerprint({ ...base, headers: { "x-mode": "a" } })).toBe(sharedMcpFingerprint({ ...base, headers: { "x-mode": "b" } })); // plain values are not identity
+  expect(sharedMcpFingerprint({ ...base, headers: { "x-mode": "a" } })).not.toBe(sharedMcpFingerprint(base));
+  expect(sharedMcpFingerprint({ ...base, auth: { kind: "headers" }, secretHeaderNames: ["X-API-Key"] })).not.toBe(withSecret);
+  expect(mcpSharingBindings({ ...base, secretHeaderNames: ["X-Tenant", "X-API-Key"] })).toEqual({
+    fingerprint: sharedMcpFingerprint({ ...base, secretHeaderNames: ["X-Tenant", "X-API-Key"] }), authKind: "bearer", secretHeaderNames: ["X-API-Key", "X-Tenant"],
+  });
+});
+
+test("entry status: rotating a bearer or secret header keeps it active; changing the auth kind or header-name set needs reconfirm", async () => {
+  const f = setup();
+  writeSettings(f.paths, { mcpServers: [server("quotes", f.mock.url, { secretHeaderNames: ["X-API-Key"] })] });
+  f.credentials.putMcpCredential("quotes", { kind: "bearer", accessToken: f.mock.accessToken, headers: { "X-API-Key": "first-key-value-0001" } });
+  const set = await f.admin.setInstallationSharedMcp(f.id, { servers: quotes, expectedRevision: f.installation.revision, acknowledged: ["group_share"] });
+  const status = () => f.admin.installationSharedMcpView(f.admin.installation(f.id)).sharedMcp[0]!.status;
+  expect(status()).toBe("active");
+  // rotation by the source: same names, new values
+  f.credentials.putMcpCredential("quotes", { kind: "bearer", accessToken: "rotated-bearer-token-9", headers: { "X-API-Key": "second-key-value-0002" } });
+  expect(status()).toBe("active");
+  // a missing secret header makes it unavailable, not a reconfirm
+  f.credentials.putMcpCredential("quotes", { kind: "bearer", accessToken: "rotated-bearer-token-9" });
+  expect(status()).toBe("unavailable");
+  f.credentials.putMcpCredential("quotes", { kind: "bearer", accessToken: "rotated-bearer-token-9", headers: { "X-API-Key": "second-key-value-0002", "X-Tenant": "tenant-value-0003" } });
+  // adding a name changes the set
+  writeSettings(f.paths, { mcpServers: [server("quotes", f.mock.url, { secretHeaderNames: ["X-API-Key", "X-Tenant"] })] });
+  expect(status()).toBe("needs_reconfirm");
+  // back to the confirmed set: active again
+  writeSettings(f.paths, { mcpServers: [server("quotes", f.mock.url, { secretHeaderNames: ["X-API-Key"] })] });
+  expect(status()).toBe("active");
+  // a plain header name or a different auth kind also changes the identity
+  writeSettings(f.paths, { mcpServers: [server("quotes", f.mock.url, { secretHeaderNames: ["X-API-Key"], headers: { "x-mode": "demo" } })] });
+  expect(status()).toBe("needs_reconfirm");
+  writeSettings(f.paths, { mcpServers: [server("quotes", f.mock.url, { auth: { kind: "headers" }, secretHeaderNames: ["X-API-Key"] })] });
+  expect(status()).toBe("needs_reconfirm");
+  // re-saving the share after such a change needs the group_share acknowledgement again
+  await expect(f.admin.setInstallationSharedMcp(f.id, { servers: quotes, expectedRevision: set.revision })).rejects.toMatchObject({ code: "confirmation_required" });
+});
+
+const auditRow = (file: string, id: string, action: string) => {
+  const db = new Database(file, { readonly: true });
+  try {
+    const row = db.query("SELECT actor_kind,actor_id,detail_json FROM audit WHERE entity_id=? AND action=? ORDER BY created_at DESC, rowid DESC LIMIT 1").get(id, action) as { actor_kind: string | null; actor_id: string | null; detail_json: string } | null;
+    return row === null ? null : { actorKind: row.actor_kind, actorId: row.actor_id, detail: JSON.parse(row.detail_json) as Record<string, any> };
+  } finally { db.close(); }
+};
+
+test("O7 share changes carry an actor; shared_mcp detail has fingerprint, confirmedAt and the acknowledged keys", async () => {
+  const f = setup();
+  const set = await f.admin.setInstallationSharedMcp(f.id, { servers: quotes, expectedRevision: f.installation.revision, acknowledged: ["group_share"] });
+  const row = auditRow(f.paths.registryDb, f.id, "installation.shared_mcp")!;
+  expect(row).toMatchObject({ actorKind: "operator", actorId: null });
+  expect(row.detail).toMatchObject({ acknowledged: ["group_share"], revision: set.revision, servers: [{ serverId: "quotes", fingerprint: set.sharedMcp[0]!.fingerprint, confirmedAt: set.sharedMcp[0]!.confirmedAt }] });
+  // An explicit actor (an account's session) is recorded as given.
+  const next = await f.admin.setInstallationSharedMcp(f.id, { servers: [], expectedRevision: set.revision }, { kind: "account", id: "acct-1" });
+  expect(auditRow(f.paths.registryDb, f.id, "installation.shared_mcp")).toMatchObject({ actorKind: "account", actorId: "acct-1", detail: { acknowledged: [] } });
+  const web = f.admin.setInstallationWebAccess(f.id, "on", next.revision);
+  expect(auditRow(f.paths.registryDb, f.id, "installation.web_access")).toMatchObject({ actorKind: "operator", detail: { webAccess: "on", previous: "inherit" } });
+  f.admin.setInstallationWebAccess(f.id, "off", web.revision, { kind: "system" });
+  expect(auditRow(f.paths.registryDb, f.id, "installation.web_access")).toMatchObject({ actorKind: "system", actorId: null });
+});
+
+test("O7 group sharing audit records the actor and the account_share acknowledgement", async () => {
+  const f = setup();
+  const updated = await f.admin.setInstallationGroupSharing(f.id, { mode: "mcp", sourceAccountId: null, expectedRevision: f.installation.revision, acknowledged: ["account_share"] });
+  expect(auditRow(f.paths.registryDb, f.id, "installation.group_sharing")).toMatchObject({ actorKind: "operator", detail: { mode: "mcp", by: "operator", acknowledged: ["account_share"], account_share: true } });
+  await f.admin.setInstallationGroupSharing(f.id, { mode: "none", expectedRevision: updated.revision });
+  expect(auditRow(f.paths.registryDb, f.id, "installation.group_sharing")).toMatchObject({ actorKind: "operator", detail: { mode: "none", acknowledged: [], account_share: false } });
+  expect(f.registry.latestAuditActor("installation", f.id, "installation.group_sharing")).toEqual({ kind: "operator" });
+});
+
+test("O7 a v68 registry migrates to 69: audit gains nullable actor columns (old rows null) and mcp_audit exists", () => {
+  const f = setup();
+  f.registry.setInstallationWebAccess(f.id, "on", f.installation.revision);
+  const file = f.paths.registryDb;
+  f.registry.close();
+  const db = new Database(file);
+  db.exec("ALTER TABLE audit DROP COLUMN actor_kind; ALTER TABLE audit DROP COLUMN actor_id; DROP TABLE mcp_audit; UPDATE schema_meta SET version=68");
+  db.close();
+  const upgraded = Registry.open(file);
+  cleanups.push(() => upgraded.close());
+  expect(upgraded.schemaVersion()).toBe(REGISTRY_SCHEMA_VERSION);
+  expect(upgraded.latestAuditActor("installation", f.id, "installation.web_access")).toBeNull();
+  expect(upgraded.listMcpAudit()).toEqual([]);
+  upgraded.recordMcpAudit({ runRef: "r", serverId: "s", tool: "t", tier: "read", level: "read", outcome: "ok" });
+  expect(upgraded.listMcpAudit()).toHaveLength(1);
+});
+
+test("O2 trace endpoints: list and read an installation run trace, with the run's MCP audit rows", async () => {
+  const f = setup();
+  f.registry.recordMcpAudit({ correlationId: "corr-1", runRef: "corr-1", serverId: "quotes", tool: "get_quote", tier: "read", level: "read", outcome: "ok", installationId: f.id, senderId: "s1", principalAccountId: "acct", requesterSubjectId: "s1" });
+  f.registry.close();
+  const traces = new PersonalTraceStore(f.root);
+  traces.appendTo({ ownerKind: "installation", ownerId: f.id, fileId: "corr-1" }, [
+    { at: 1, origin: "host", kind: "authority.resolved", level: "info", title: "x", detail: { principal: { kind: "host", account_id: "p" } } },
+    { at: 2, origin: "host", kind: "run.settled", level: "info", title: "y", detail: { outcome: "completed" } },
+  ], { correlationId: "corr-1" });
+  const consoleServer = await startAdminConsole({ paths: f.paths, hostname: "127.0.0.1", port: 0, token: "test-console-token" });
+  cleanups.push(consoleServer.stop);
+  const headers = { authorization: "Bearer test-console-token", origin: consoleServer.origin };
+  const list = await fetch(`${consoleServer.origin}/api/admin/v1/installations/${f.id}/traces`, { headers });
+  expect(list.status).toBe(200);
+  expect((await list.json() as { traces: Array<{ correlationId: string }> }).traces.map((t) => t.correlationId)).toEqual(["corr-1"]);
+  const read = await fetch(`${consoleServer.origin}/api/admin/v1/installations/${f.id}/traces/corr-1`, { headers });
+  expect(read.status).toBe(200);
+  const body = await read.json() as { steps: Array<{ kind: string }>; total: number; mcpAudit: Array<{ tool: string; principalAccountId: string }> };
+  expect(body.steps.map((s) => s.kind)).toEqual(["authority.resolved", "run.settled"]);
+  expect(body.mcpAudit).toMatchObject([{ tool: "get_quote", principalAccountId: "acct" }]);
+  expect((await fetch(`${consoleServer.origin}/api/admin/v1/installations/${f.id}/traces/..%2Fx`, { headers })).status).toBe(404);
+  expect((await fetch(`${consoleServer.origin}/api/admin/v1/installations/nope/traces/corr-1`, { headers })).status).toBe(404);
+  expect((await fetch(`${consoleServer.origin}/api/admin/v1/installations/${f.id}/traces`)).status).toBe(401);
 });

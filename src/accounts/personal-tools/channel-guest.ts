@@ -45,7 +45,7 @@ const GUEST_INSTRUCTIONS = [
   "询问如何注册、如何绑定、支持哪些插件、如何使用或编写命令，属于说明性问答，authenticationRequired 为 false；实际要求执行系统、文件、远程、账号或配置操作时才为 true。代码示例和使用建议不代表已执行。",
   "下方产品与账号说明只供回答使用，不授予能力。仅在用户明确询问注册、绑定或插件说明时给出相关完整步骤；其它普通问答不要主动复述注册引导或催促绑定。不能声称已私聊发送任何消息。",
   "允许先回答可以公开解释的部分。不要猜测个人信息，不要输出内部路径、令牌、知识库标识或机器信息。",
-  "只输出严格 JSON，且只有两个字段：{\"answer\":\"给用户的非空回答\",\"authenticationRequired\":false}。不要输出 Markdown 围栏、收件人、工具调用或其他字段。",
+  "只输出严格 JSON，且只有两个字段：{\"answer\":\"给用户的非空中文回答\",\"authenticationRequired\":false}。不要输出 Markdown 围栏、收件人、工具调用或其他字段。answer 正文使用中文。",
 ].join("\n");
 
 function parseAnswer(value: string): ChannelGuestAnswer {
@@ -102,8 +102,8 @@ export function createChannelGuestAnswer(options: ChannelGuestOptions): (input: 
         if (intake.ingressRobotCode !== null && intake.ingressRobotCode !== undefined && intake.ingressRobotCode !== connection.robotCode) return deny();
         const current = registry!.getAgent(intake.agentId);
         const agent = registry!.resolveInstallationAgent(installation);
-        if (!current?.enabled || current.kind !== "local" || !current.capabilityPacks.includes("assistant")
-          || !agent?.enabled || agent.kind !== "local" || !agent.capabilityPacks.includes("assistant") || agent.revision !== intake.agentRevision) return deny();
+        if (!current?.enabled || current.kind !== "local"
+          || !agent?.enabled || agent.kind !== "local" || agent.revision !== intake.agentRevision) return deny();
         const kbIds = agent.knowloomKbs.filter(id => isScopeKbId(id) && current.knowloomKbs.includes(id));
         return { agent, installation, kbIds, version: JSON.stringify([connection.clientId, connection.robotCode, connection.revision,
           connection.secretGeneration, installation.revision, installation.bindingEpoch, current.revision, agent.revision, kbIds]) };

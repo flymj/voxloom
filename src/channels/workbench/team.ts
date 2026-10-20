@@ -110,11 +110,8 @@ export function workbenchTeamInstruction(
 ): string {
   if (teammates.length === 0) return "";
   const lines = teammates.map((agent) => {
-    const packs = agent.capabilityPacks
-      .map((pack) => pack === "coding" ? "编程" : "问答")
-      .join("、");
     const summary = agent.instructions.replace(/\s+/gu, " ").trim().slice(0, 120);
-    return `- ${agent.displayName} (${agent.agentId}，${packs})：${summary}`;
+    return `- ${agent.displayName} (${agent.agentId})：${summary}`;
   });
   return [
     "WORKBENCH_TEAM",
@@ -130,13 +127,9 @@ export function workbenchTeamRouteInstruction(
   teammates: readonly AgentDefinition[],
 ): string {
   const roster = teammates.map((agent) => {
-    const packs = agent.capabilityPacks
-      .map((pack) => pack === "coding" ? "coding" : "assistant")
-      .join(",");
     return {
       agentId: agent.agentId,
       displayName: agent.displayName,
-      capabilities: packs,
       summary: agent.instructions.replace(/\s+/gu, " ").trim().slice(0, 160),
     };
   });

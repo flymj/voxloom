@@ -1,6 +1,6 @@
 import { afterEach, expect, spyOn, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Dispatcher } from "../src/dispatch/dispatcher.ts";
@@ -11,6 +11,9 @@ import type { ChannelEvent } from "../src/domain.ts";
 import * as runtimeHost from "../src/runtime/runtime-host.ts";
 import { REGISTRY_SCHEMA_VERSION, Registry } from "../src/storage/registry.ts";
 import { WorkspaceManager } from "../src/workspaces/workspace-manager.ts";
+import { resolvePaths } from "../src/config/paths.ts";
+import { writeSettings } from "../src/config/settings.ts";
+import { agentHomePath } from "../src/workspaces/agent-workspaces.ts";
 import { FakeChannel, FakeRuntime } from "./helpers/dispatch-fixture.ts";
 
 const cleanups: Array<() => void> = [];
@@ -28,29 +31,32 @@ function worker(account: string) {
   registry.configureConnection("wb", { defaultAgentId: null, streamingCardTemplateId: "stream",
     streamingCardContentKey: "content", reactionEmoji: null }, 1);
   const created = registry.createAgent({ displayName: "Developer", instructions: `${account} private instructions`,
-    modelId: "fixture:model", capabilityPacks: ["assistant", "coding"], dreamTime: "02:00",
+    modelId: "fixture:model", dreamTime: "02:00",
     knowloomKbs: [`${account}-kb`] });
   // Deliberately collide persisted IDs as well as names across independent files.
   // Only temporary fixture databases are changed; all subsequent operations use Registry.
   const agentId = "00000000-0000-4000-8000-000000000001";
   db.query("UPDATE agents SET agent_id=? WHERE agent_id=?").run(agentId, created.agentId);
   db.query("UPDATE agent_revisions SET agent_id=? WHERE agent_id=?").run(agentId, created.agentId);
-  const coding = registry.createCodingWorkspace({ displayName: "Repository", rootPath: root });
+  // R12: write authority comes from the Agent's working directory (the auto-created home), not a bound repository.
+  const paths = resolvePaths(join(root, "data"));
+  writeSettings(paths, { workspaceWriteWithoutSandbox: true });
+  const coding = { rootPath: agentHomePath(paths, "00000000-0000-4000-8000-000000000001") };
   registry.discover({ provider: "workbench", connectionId: "wb", conversationId: "chat",
     conversationKind: "group", displayName: "Chat", seenAt: 1 });
   const bound = registry.bindGroup("wb", "chat", agentId, null,
-    { codingWorkspaceId: coding.codingWorkspaceId, dreamTimeOverride: "03:00" });
+    { dreamTimeOverride: "03:00" });
   db.query("UPDATE installations SET installation_id=?,workspace_id=? WHERE installation_id=?")
     .run("00000000-0000-4000-8000-000000000002", "00000000-0000-4000-8000-000000000003", bound.installationId);
   const installation = registry.getInstallation("00000000-0000-4000-8000-000000000002")!;
   const agent = registry.getAgent(agentId)!;
   const peer = registry.createAgent({ displayName: `${account} colleague`, modelId: "fixture:model" });
   const delegate = registry.createAgent({ displayName: "Cloud delegate", modelId: "fixture:model",
-    capabilityPacks: ["assistant", "coding"], kind: "qca", qcaAgentId: "agent_remote", qcaEnvironmentId: "env_remote" });
+    kind: "qca", qcaAgentId: "agent_remote", qcaEnvironmentId: "env_remote" });
   const runtime = new FakeRuntime();
   const channel = new FakeChannel(0);
   const knowledge: Array<readonly string[] | string | null | undefined> = [];
-  const dependencies = { registry, workspaces, runtime, channels: channel, workerId: account,
+  const dependencies = { registry, workspaces, runtime, paths, channels: channel, workerId: account,
     leaseMs: 100, maxAttempts: 3,
     knowledge: { build: (_store: unknown, _query: string, kbs?: readonly string[] | string | null) => {
       knowledge.push(kbs); return `${account} private knowledge`;
@@ -76,7 +82,7 @@ test("account-prefixed senders use ordinary intake, full Runtime authority and s
     expect(own.runtime.intakeCalls).toHaveLength(1);
     expect(own.runtime.calls).toHaveLength(1);
     expect(own.runtime.calls[0]).toMatchObject({ workspaceId: "00000000-0000-4000-8000-000000000003",
-      requestedCapabilities: ["read", "write"], repositoryRoot: own.coding.rootPath,
+      requestedCapabilities: ["read", "write"], repositoryRoot: realpathSync(own.coding.rootPath),
       knowloomKbs: own.agent.knowloomKbs });
     const instructions = own.runtime.calls[0]!.instructions.join("\n");
     expect(instructions).toContain(own.peer.displayName);
@@ -131,8 +137,8 @@ test("ordinary observer and dream knowledge stay in each account workspace", asy
     expect(dreamInputs).toHaveLength(1);
     expect(dreamInputs[0]!.message).toContain(own.agent.instructions);
     expect(dreamInputs[0]!.message).not.toContain(other.agent.instructions);
-    // One human source (the local operator): the Dream entry waits as pending (M2-c, M3 host validation).
-    expect(store.listDynamicCandidates().some((candidate) => candidate.origin === "dream" && candidate.status === "pending")).toBe(true);
+    // One human source (the local operator): the Dream entry is an active expiring observation (S3b-1).
+    expect(store.listDynamicCandidates().some((candidate) => candidate.origin === "dream" && candidate.status === "active" && candidate.tier === "observation")).toBe(true);
     expect(JSON.stringify(store.listDreamJournal())).not.toContain(other.agent.instructions);
   }
 });
@@ -141,8 +147,8 @@ test("independent full Agent records retain revisions, enabled checks and QCA fa
   const alice = worker("alice");
   const bob = worker("bob");
   const updated = alice.registry.updateAgent(alice.agent.agentId, 1,
-    { instructions: "changed only alice", dreamTime: "04:00", codingExecutionMode: "foreground" });
-  expect(updated).toMatchObject({ revision: 2, dreamTime: "04:00", codingExecutionMode: "foreground" });
+    { instructions: "changed only alice", dreamTime: "04:00" });
+  expect(updated).toMatchObject({ revision: 2, dreamTime: "04:00" });
   expect(bob.registry.getAgent(bob.agent.agentId)).toEqual(bob.agent);
   expect(() => alice.registry.updateAgent(alice.agent.agentId, 1, { displayName: "stale" })).toThrow();
   const pinned = alice.registry.rebindInstallation(alice.installation.installationId, alice.agent.agentId, 1,
@@ -157,7 +163,7 @@ test("independent full Agent records retain revisions, enabled checks and QCA fa
   expect(() => alice.registry.bindGroup("wb", "chat", alice.agent.agentId, 2)).toThrow();
   for (const own of [alice, bob]) {
     expect(own.registry.getAgentRevision(own.delegate.agentId, 1)).toMatchObject({ kind: "qca",
-      capabilityPacks: ["assistant", "coding"], qcaAgentId: "agent_remote", qcaEnvironmentId: "env_remote" });
+      qcaAgentId: "agent_remote", qcaEnvironmentId: "env_remote" });
     expect(() => own.registry.rebindInstallation(own.installation.installationId, own.delegate.agentId,
       own.registry.getInstallation(own.installation.installationId)!.revision)).toThrow();
     const connection = own.registry.getConnection("wb")!;
@@ -196,8 +202,7 @@ test("Registry initialization sets a five-second busy timeout before WAL and mig
 
 test("schema 34 keeps shared identity additive without creating or dropping prototype ownership tables", async () => {
   const own = worker("identity");
-  const invitation = own.registry.accounts().createInvitation({});
-  const user = (await own.registry.accounts().register({ invitationCode: invitation.code,
+  const user = (await own.registry.accounts().register({ 
     username: "alice", password: "correct horse battery staple" })).user;
   expect(own.registry.schemaVersion()).toBe(REGISTRY_SCHEMA_VERSION);
   expect(own.db.query("SELECT name FROM sqlite_master WHERE name='resource_owners'").all()).toEqual([]);

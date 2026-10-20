@@ -3,35 +3,33 @@
  * the explicit `result` / `question` bodies the caller hands in; reason codes are fixed identifiers, shown in parentheses.
  */
 export type ChannelRejectionCode =
-  | "sender_unbound" | "sender_not_allowed" | "agent_unavailable" | "agent_changed" | "input_invalid" | "rehearsal_mode" | "service_unavailable"
+  | "sender_not_allowed" | "agent_unavailable" | "agent_changed" | "input_invalid" | "rehearsal_mode" | "service_unavailable"
   | "local_execution_enabled" | "console_not_isolated" | "ingress_not_isolated" | "dedicated_executor_required"
-  | "dedicated_executor_unavailable" | "dedicated_executor_unverified" | "task_mode_not_approved"
+  | "dedicated_executor_unavailable" | "dedicated_executor_unverified"
   | "task_in_progress" | "task_in_progress_approval" | "task_in_progress_account" | "nothing_to_cancel" | "session_reset" | "reply_refused" | "question_images_unsupported"
-  | "team_selection_required" | "team_unavailable" | "workbench_identity_unavailable" | "workbench_agent_not_own" | "workbench_user_disabled"
-  | "share_unavailable" | "share_busy" | "share_account_unavailable";
+  | "team_selection_required" | "team_unavailable" | "workbench_identity_unavailable" | "workbench_agent_not_own" | "workbench_user_disabled" | "agent_read_only";
 
 /** A sender whose Agent coordinates several teams must pick one; only Console and the CLI can. */
 export const TEAM_SELECTION_REQUIRED_TEXT = "该 Agent 协调多个团队，请先在 Console 或 CLI 选择团队";
 
+/** R13: a read-only Agent never runs a task. */
+export const AGENT_READ_ONLY_TEXT = "这个 Agent 是只读问答 Agent，不执行任务。";
+
 const REJECTIONS: Record<ChannelRejectionCode, string> = {
-  share_unavailable: "本群共享的账号能力当前不可用。",
-  share_busy: "本群共享任务较多，请稍后再试。",
-  share_account_unavailable: "本群共享账号当前不能运行任务。",
   team_selection_required: TEAM_SELECTION_REQUIRED_TEXT,
   team_unavailable: "该 Agent 的团队当前不可用，请先在 Console 检查团队后再试。",
   workbench_identity_unavailable: "无法确认你的账号，这条私有任务没有执行。请重新登录后再试。",
   workbench_agent_not_own: "私有任务只能使用你自己的 Agent，这条消息没有执行。",
+  agent_read_only: AGENT_READ_ONLY_TEXT,
   workbench_user_disabled: "你的账号当前已停用，这条私有任务没有执行。",
   question_images_unsupported: "当前任务正在等待文字回答，这次图片没有送入模型。请先回答问题，任务结束后再发图片。",
-  sender_unbound: "当前操作需要绑定 VoxLoom 账号。请在 Console 登录或注册后，打开「我的账号」的「钉钉身份绑定」，生成绑定码，再在当前机器人私聊中发送完整指令“绑定 vlb_…”，回到 Console 核对本人身份并确认绑定。知识库问答可以继续。",
-  sender_not_allowed: "你的身份已绑定，但尚未获得钉钉任务权限。请联系管理员开通；知识库问答可以继续。",
+  sender_not_allowed: "管理员已关闭你的钉钉任务权限，请联系管理员；知识库问答可以继续。",
   local_execution_enabled: "多人使用所需的隔离条件尚未满足：管理员账号下仍允许本机执行（local_execution_enabled）。请联系管理员。",
   console_not_isolated: "多人使用所需的隔离条件尚未满足：Console 启动时没有处于隔离状态（console_not_isolated）。请联系管理员。",
   ingress_not_isolated: "多人使用所需的隔离条件尚未满足：这条消息的接收进程没有处于隔离状态（ingress_not_isolated）。请联系管理员。",
   dedicated_executor_required: "你还没有专属的执行服务，暂时无法发起任务（dedicated_executor_required）。请联系管理员。",
   dedicated_executor_unavailable: "你的专属执行服务当前不在线，暂时无法发起任务（dedicated_executor_unavailable）。请联系管理员。",
   dedicated_executor_unverified: "你的专属执行服务的隔离边界尚未通过验证，暂时无法发起任务（dedicated_executor_unverified）。请联系管理员。",
-  task_mode_not_approved: "这个 Agent 还没有被管理员批准给其他人使用私有任务（task_mode_not_approved）。请联系管理员。",
   agent_unavailable: "这个 Agent 当前不可用，请稍后再试或联系管理员。",
   agent_changed: "Agent 配置刚更新，请重发。",
   input_invalid: "这条消息无法作为任务提交（内容为空或过长）。",
@@ -45,12 +43,7 @@ const REJECTIONS: Record<ChannelRejectionCode, string> = {
   reply_refused: "这条回复没能送达：任务的状态刚刚变了。请稍后再发。",
 };
 
-/**
- * Legacy notice for an authenticated operation awaiting identity. Labels are literal Console labels: page 「我的账号」, panel 「钉钉身份绑定」,
- * button 「生成绑定码」.
- */
-export const PENDING_BINDING_TEXT = "当前操作需要确认你的 VoxLoom 身份。请先在 Console 登录或注册，在 15 分钟内到「我的账号」完成「钉钉身份绑定」（点「生成绑定码」，把完整指令发送给当前机器人的私聊，再回到 Console 核对本人身份并确认），绑定完成后这条请求会自动继续。知识库问答可以继续。";
-export const BINDING_EXPIRED_TEXT = "绑定没有在 15 分钟内完成，这条请求已作废。绑定后请重新发送。";
+export const BINDING_EXPIRED_TEXT = "这条请求已作废：30 分钟内没有完成所需的步骤。完成后请重新 @ 我。";
 
 export function rejectionText(code: string): string {
   if (code === "private_reply_ambiguous") return "你有多个群任务正在私聊等待回复，请回到对应群里 @机器人回复，避免接错任务。";
@@ -65,6 +58,9 @@ interface Reason { sentence: string; resumable: boolean }
 const REASONS: Record<string, Reason> = {
   personal_tools_unavailable: { sentence: "个人工具在运行中不可用，任务已中断；已执行的操作请先核对。", resumable: true },
   repeated_tool_observation_after_feedback: { sentence: "工具重复返回相同结果，重试仍无进展，任务只完成了一部分。", resumable: true },
+  no_effective_progress: { sentence: "连续排查没有获得新的有效证据，已结束本轮。", resumable: false },
+  run_work_budget_exhausted: { sentence: "已达到本轮排查预算，任务尚未完成。", resumable: false },
+  forced_final_synthesis_missing_evidence: { sentence: "本轮已收尾，仍缺少完成任务所需的验证证据。", resumable: false },
   machine_target_unknown: { sentence: "机器 ID 不存在，需要重新读取可用机器列表。", resumable: true },
   machine_timed_out: { sentence: "远端机器操作超时，执行结果尚未确认。", resumable: true },
   runtime_failed: { sentence: "任务执行失败。", resumable: true },
@@ -105,18 +101,34 @@ export function failureText(reason: string, taskShortId: string): string {
   return `${entry.sentence}（${reason}）${WHERE(taskShortId)}${entry.resumable ? RESUME : ""}`;
 }
 
+/** Content-free public task receipts: never accept model text or tool details. */
+export function groupAcceptedText(taskShortId: string): string {
+  return `任务 ${taskShortId} 已接收，正在安排执行。`;
+}
+export function groupProgressText(taskShortId: string, status: "queued" | "running", stage?: string): string {
+  const stages: Record<string, string> = {
+    run_started: "已开始执行", tool_batch: "正在调用工具", tool_batch_done: "工具调用完成", reply_started: "正在处理下一步",
+  };
+  const label = status === "queued" ? "仍在排队" : stage !== undefined && Object.hasOwn(stages, stage) ? stages[stage] : "仍在执行";
+  return `任务 ${taskShortId} ${label}，完成后会回复。`;
+}
+
 export function questionText(question: string): string { return `任务需要你回复：\n${question}`; }
 export function approvalNeededText(taskShortId: string): string { return `任务需要你确认一项操作，请在 Console「我的任务」处理。${WHERE(taskShortId)}`; }
 /**
  * A write-tier MCP tool call waiting for the requester: the exact reply forms are fixed, the code ties the reply to this call.
  * `argsSummary` is already bounded and secret-scrubbed by the host; `minutes` is the real confirmation window.
  */
-export function mcpConfirmationText(input: { agentName: string; serverId: string; tool: string; argsSummary: string; code: string; minutes: number }): string {
+export function mcpConfirmationText(input: { agentName: string; serverId: string; tool: string; argsSummary: string; code: string; minutes: number; level?: "write" | "high" | undefined; reason?: "destructive" | "external_send" | undefined }): string {
+  if (input.level === "high") {
+    const why = input.reason === "external_send" ? "对外发送" : input.reason === "destructive" ? "破坏性" : "不可逆或影响较大";
+    return `【高风险】${input.agentName} 请求执行 ${input.serverId} 的 ${input.tool}（高风险：${why}，执行后可能无法撤回）：${input.argsSummary}。每次都需要你单独确认：回复「确认 ${input.code}」执行，回复「取消 ${input.code}」拒绝，${input.minutes} 分钟内有效。`;
+  }
   return `${input.agentName} 请求执行 ${input.serverId} 的 ${input.tool}（写操作）：${input.argsSummary}。回复「确认 ${input.code}」执行，回复「取消 ${input.code}」拒绝，${input.minutes} 分钟内有效。`;
 }
 /** The content-free variant a group sees in place of {@link mcpConfirmationText}. */
-export function mcpConfirmationGroupSafeText(taskShortId: string): string {
-  return `任务 ${taskShortId} 在等发起人确认一项写操作，详情已私信发给发起人。`;
+export function mcpConfirmationGroupSafeText(taskShortId: string, level?: "write" | "high"): string {
+  return `任务 ${taskShortId} 在等发起人确认一项${level === "high" ? "高风险操作" : "写操作"}，详情已私信发给发起人。`;
 }
 /** A self-change approval (install/enable skill, change config) waiting for the Agent owner in the conversation. */
 export function selfConfirmationText(input: { summary: string; code: string; minutes: number }): string {

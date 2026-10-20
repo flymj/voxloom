@@ -43,7 +43,6 @@ const input: UnifiedIntakeInput & { inboxId: string; agentId: string } = {
   instructionRevision: 2,
   modelId: "model-1",
   message: "我想理解一下voxloom和aerie的关系",
-  capabilityPacks: ["assistant", "coding"],
   codingWorkspace: { available: true, displayName: "VoxLoom" },
 };
 

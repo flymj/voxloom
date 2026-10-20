@@ -205,7 +205,7 @@ export function createConsoleApi(deps: ApiDependencies) {
       if (response.status === 401) {
         // Admin 401s never await an untrusted body before rejecting an expired
         // session. Auth endpoints are our own server and carry the allowlisted
-        // reason (wrong password, bad invitation) in a tiny JSON body, so those
+        // reason (wrong password) in a tiny JSON body, so those
         // are parsed within a hard size bound; anything else is cancelled.
         let payload: unknown = null;
         const type = response.headers.get("content-type") ?? "";

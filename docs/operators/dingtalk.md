@@ -7,7 +7,10 @@ coding tasks, actor attribution, or notification state.
 
 ## 1. Create Agent definitions
 
-An Agent defaults to assistant-only with unbounded limits:
+There is one kind of Agent: the general Agent (instructions, model, workspace
+directories, bound knowledge bases, Skills, MCP servers). Identity comes from the
+requester's plugin connections. Agent limits default to unbounded; Runtime still
+applies its investigation safety boundaries:
 
 ```bash
 voxloom agent add \
@@ -22,15 +25,29 @@ knowledge without exposing retrieval provenance, and stays explicit about
 uncertainty. Pass `--instructions` to customize or replace that behavior. Later
 built-in changes never rewrite an existing Agent revision.
 
-Enable both question answering and coding explicitly when desired:
+Optional limits:
+
+Runtime tracks repeated observations across commands and batches, excluding
+command echoes and other receipt metadata. Eight rounds without a new successful
+observation close further tool use and request a final synthesis. A run without
+an explicit model-turn limit also reaches a synthesis boundary after 128 model
+turns. These counters survive compaction and recovery; changing a command or
+resuming the same run does not restore the investigation budget. Reaching a
+boundary does not prove the task succeeded: the completion gate still checks the
+answer, and missing evidence leaves the task incomplete.
+
+Group tasks use one live task card when the connection has a configured, verified
+streaming template. Acceptance and safe progress update that card in place; a
+public final answer closes the same card. Personal-data results stay private to
+the initiator. Unverified connections retain the content-free acceptance receipt
+and at most one safe progress notice per minute. Delivery mode is durable for
+each admitted task, so an existing task finishes with its original mode.
 
 ```bash
 voxloom agent add \
   --name "研发助手" \
   --model MODEL_ID \
   --instructions "完成任务并验证结果。" \
-  --capabilities assistant,coding \
-  --coding-execution-mode background \
   --max-concurrent-tasks unbounded \
   --max-child-agents 8 \
   --max-task-runtime-seconds 1800 \
@@ -39,54 +56,39 @@ voxloom agent add \
   --json
 ```
 
-`assistant` runs never receive coding tools, even when the selected Agent also
-has `coding`. Repository-aware work is delegated to Aerie, which carries the
-governed code-reading, command, Git, and child-Agent tools. Update, enable, and disable operations require the
-current Agent revision:
+For a knowledge-only Agent that answers every sender (registered or not) from its
+bound knowledge bases and never acts:
+
+```bash
+voxloom agent add --name "制度问答" --model MODEL_ID --preset kb --knowloom-kb KB_ID --json
+# same as: voxloom agent add --read-only ...
+```
+
+An Agent has no capability packs (R11): it works inside its own workspace
+directories, and a `read_write` directory is what lets a run write. A read-only
+Agent (`--read-only`) has only read directories, offers no plugin actions and
+mounts MCP servers with a read ceiling. `--capabilities` and
+`--coding-execution-mode` were removed and are refused. Update, enable, and
+disable operations require the current Agent revision:
 
 ```bash
 voxloom agent list --json
 voxloom agent show --agent AGENT_ID --json
 voxloom agent update --agent AGENT_ID --expected-revision REVISION \
-  --capabilities assistant,coding \
-  --coding-execution-mode foreground --json
+  --instructions "..." --json
 ```
 
-`--coding-execution-mode` is an Agent property for every repository-aware
-coding task, including code reading and diagnosis. `background` is the default:
-VoxLoom first replies with the understood
-intention and an initial task breakdown, then releases the conversation. When
-the task finishes, a group-originated task gets an ordered group summary and
-direct detail; a direct-originated task gets detail in the direct chat.
+## 2. Repositories
 
-`foreground` sends the same intention and breakdown at the head of a streaming
-card, then waits in that conversation until completion. It blocks only that
-conversation lane, not other groups or direct chats. If concurrent-task
-capacity is full or streaming is unavailable, VoxLoom visibly moves the task
-to background recovery. Ordinary knowledge questions answer in the current
-conversation; repository questions use the configured coding mode.
-
-VoxLoom owns the main conversation and its memory. Aerie receives one
-task-local coding session. Acceptance, attention, and terminal outcomes are
-written back to the main Agent only through a bounded public projection, so a
-follow-up such as “这是为什么 fail 啊？” can resolve the latest task without
-copying Aerie transcripts or repository paths into conversation history.
-
-## 2. Authorize coding roots
-
-A chat message cannot choose a host path. Register an operator-approved root,
-then bind its ID to an installation:
-
-```bash
-voxloom coding-workspace add \
-  --name "Product repository" \
-  --path /absolute/path/to/repository \
-  --json
-voxloom coding-workspace list --json
-```
-
-The resolved root and its revision are snapshotted when a task is admitted. A
-later reconfiguration cannot silently broaden an in-flight task's authority.
+A member who asks an Agent to read or change a repository does not need any
+operator setup. The Agent clones it under `projects/<host>/<org>/<repo>` in its
+own workspace, works on a `voxloom/<task-id>` branch and pushes only through the
+requester's own `acode` / `gh` connection. There is nothing to register or bind
+(R12). See [repositories in the Agent workspace](multi-repository-tasks.md) for
+the `gitHosts` and `repoCache` settings and a security follow-up. The durable
+coding-task pipeline (Aerie, background coding tasks and the
+`coding` / node / pool / job / lease CLI groups) exists only with the optional `coding-pipeline`
+feature; see [Aerie coding executor](aerie-coding-agent.md).
 
 ## 3. Add and configure DingTalk
 
@@ -122,6 +124,35 @@ Configure the default Agent for newly discovered direct chats separately with
 
 Follow [the card setup guide](dingtalk-streaming-card.md) before serving.
 
+### Stream heartbeat and recovery
+
+A quiet Stream connection stays connected while WebSocket pongs or other inbound
+frames prove it is alive. Silence alone never triggers a reconnect. The SDK
+pings every 8 seconds and normally terminates and reconnects the socket after a
+missed pong. Its `TERMINATE SOCKET: Ping Pong does not transfer heartbeat within
+heartbeat intervall` line signals that recovery. The SDK exposes no public
+socket close/error cause event to the adapter, so VoxLoom cannot reliably label
+SDK reconnects as heartbeat termination, socket close, or socket error.
+
+The adapter watchdog is a fallback if the SDK's heartbeat recovery itself stalls.
+`VOXLOOM_DINGTALK_STREAM_HEARTBEAT_STALL_MS` sets the maximum time without proof
+of life (heartbeat, frame, or new connection); the default is `90000` ms, roughly
+11 missed 8-second pongs. `VOXLOOM_DINGTALK_STREAM_IDLE_TIMEOUT_MS` remains a
+backward-compatible name for the same heartbeat-stall threshold. When both are
+set, `VOXLOOM_DINGTALK_STREAM_HEARTBEAT_STALL_MS` wins. The threshold is checked
+every 10 seconds; repeated forced reconnects back off from 30 seconds to at most
+5 minutes. Proof of life after a force resets the attempt count, while honoring
+the current cooldown.
+
+A forced reconnect logs `dingtalk_stream_heartbeat_stalled` at warn level with
+`connectionId`, `sinceHeartbeatMs`, and `sinceFrameMs`; before the first heartbeat
+or frame, its age is measured from connection establishment. Health reports
+`heartbeat stalled; reconnecting`. Clients that cannot report heartbeats are
+never forced to reconnect on silence: health retains an idle marker, and one
+`dingtalk_stream_quiet` info line per quiet period reports `connectionId`,
+`quietMs`, and `heartbeat: "unknown"`. Recovery for those clients remains with
+the SDK.
+
 ## 4. Discover and bind groups
 
 Start the service and mention the robot once in a group so the Stream adapter
@@ -141,13 +172,11 @@ voxloom conversation bind \
   --conversation CONVERSATION_ID \
   --agent AGENT_ID \
   --revision-policy latest \
-  --coding-workspace CODING_WORKSPACE_ID \
   --json
 ```
 
-All group members may request coding when the installation's Agent has the
-`coding` capability. There is no per-member allowlist in this slice. Every
-accepted task records the source message, originating user, request, immutable
+All group members may ask the Agent to work on a repository, unless the operator turned that account's task permission
+off (see "Who may start tasks, and isolation"). Every accepted task records the source message, originating user, request, immutable
 Agent/authority snapshot, Runtime parent and children, integration result, and
 completion-notification status inside that installation only.
 
@@ -167,13 +196,109 @@ voxloom installation resume --installation INSTALLATION_ID \
   --expected-revision REVISION --json
 voxloom installation rebind --installation INSTALLATION_ID \
   --agent AGENT_ID --revision-policy pinned --agent-revision AGENT_REVISION \
-  --coding-workspace CODING_WORKSPACE_ID \
   --expected-revision REVISION --json
 voxloom installation unbind --installation INSTALLATION_ID \
   --expected-revision REVISION --json
 ```
 
+### First contact, login and connections
+
+A DingTalk staff member (trusted enterprise connection, corporation id present)
+needs no registration: the first private message creates their account
+(`dt-<corp>-<staff>`, task permission on, no password) and the robot sends one
+welcome in the DM. In a group, an unregistered sender who cannot be provisioned
+is parked for 30 minutes; the group only sees a short receipt naming the sender
+and pointing to the private chat, and the guide itself goes to the DM. Parking and
+resuming leave `onboarding.parked|resumed|expired|help_sent` events.
+
+In a private chat a bound member can say:
+
+- 「登录」or 「打开管理台」: a one-time link (10 minutes, single use) that signs
+  them into the Console. In a group the robot asks them to message it privately.
+- 「连接 a1」, 「连接 GitHub」, 「连接 DWS」: a card with a one-time link to connect that
+  work account. A task that was denied because the provider is not connected is
+  parked as `unconnected:<provider>` and continues once the connection exists.
+- 「关联已有帐号」: a link where they enter the password of an existing Console
+  account; the DingTalk identity then moves to it.
+
+Operators control auto-provisioning (`voxloom config set --dingtalk-auto-provision
+on|off`, per-corporation cap) in 平台设置 → 运行设置. a1 login completes through a
+local callback: the person opens the authorization page, signs in and pastes the
+`http://127.0.0.1:PORT/callback?...` address back into the Console form.
+
+### Who a group message runs as
+
+A message is routed by who the sender is, never by what it asks; there is no
+intent classification step and no extra model call. A sender who is already
+bound to an account, or is a DingTalk staff identity that can be provisioned
+now (auto-provisioning is on and the per-corporation cap is not reached), gets
+their own private task: the principal is that account, the requester is the
+channel member. Everyone else (open subjects, staff without a corporation id,
+provisioning disabled or capped) gets the read-only shared run: read
+capability only, the Agent's knowledge, the bound shared repositories, web
+access and the group's shared Skills and MCP tools, and an instruction to say
+plainly that a write or a personal identity needs a private chat with the bot.
+That run never creates a task and never sends a registration guide. Each
+message records `route.decided` (`self_task` or `shared_read`, with the reason)
+in the group-run trace.
+
+When the group shares MCP tools, a member's own task also carries them: reads
+run under the share source's identity (the shared tool is callable only up to
+the level the sharer confirmed), and a configured account share excludes the member's personal servers. A call above the
+confirmed level is refused without switching identities; write
+and high-risk calls on shared tools the sharer did confirm still wait for the
+initiator's `确认 CODE`, within the per-run (4 writes, 2 high-risk, 16 calls)
+and per-hour (20 writes, 5 high-risk) limits. Every routed call writes a
+`tool.route` step (identity, reason, principal, requester) to the run's trace.
+
+When the group shares plugins, a member's own task reads them through the
+sharer: a plugin action runs under the share
+source's connection when the plugin's confirmed level covers the action (reads
+always; an action that needs the caller's exact approval counts as a write, and
+a write is shared only at a level the sharer confirmed), and the result comes
+back to the group task, including when the sharer is the initiator. Personal
+connections never take priority over the configured share; actions above its
+confirmed level are explicitly refused. A write the sharer confirmed still
+asks the initiator for `确认 CODE` privately first, and its result returns to the group. Delegated
+calls are capped per run (16 calls, 4 writes, 2 high-risk), re-check the share
+on every call (withdrawn, changed or disabled sources are refused), and each
+one leaves a `plugin_action_delegated` row in the registry (`plugin_audit`:
+principal = the sharer, requester = the member) and a `tool.route` step. The
+operator sets the level per plugin in 「共享来源」 or with
+`installation share-source set --plugin a1,dws:write`; raising a plugin to
+write or high-risk waits for the sharer's confirmation like an MCP tool.
+
+### Who may start tasks, and isolation
+
+A bound or provisioned member may start DingTalk tasks unless an administrator
+turned the permission off for that account. The permission is one switch per
+account: the toggle on the 帐号 page, or
+`voxloom channel users list|enable ID|disable ID`. An account without a record
+is enabled. A disabled account gets "管理员已关闭你的钉钉任务权限" (reason code
+`sender_not_allowed`) and can still ask knowledge questions. The old
+`channelTaskAccess` and `channelTaskUsers` settings are ignored and removed;
+at the next Console start every id from `channelTaskUsers` becomes an enabled
+record for an account that had none.
+
+The operator's 隔离 setting (运行设置 tab, or
+`voxloom isolation show|set --mode shared_host|dedicated_executors --local-execution allowed|disabled`)
+decides how the host is shared. `shared_host` (default) runs every admitted
+sender on this host. `dedicated_executors` is the multi-user shape: a task is
+also refused unless local execution is disabled, the Console and the receiving
+process were started isolated, and the sender has a live dedicated executor
+whose boundary report is verified (reason codes `local_execution_enabled`,
+`console_not_isolated`, `ingress_not_isolated`, `dedicated_executor_required`,
+`dedicated_executor_unavailable`, `dedicated_executor_unverified`). Restart
+serve and the Console after changing it. There is no per-installation approval
+of another account's Agent: a group Agent installed by the operator runs as the
+sender. Each `task.admitted` trace step records `isolation_mode` and
+`task_permission` (`row` or `default`).
+
 ## 5. Passive conversation accumulation
+
+This section applies to the optional `group-memory` feature (off by default;
+add it to `VOXLOOM_FEATURES`). Without it VoxLoom retains no passive group
+knowledge and runs no Dream; KnowLoom retrieval is unaffected.
 
 For a bound installation, VoxLoom retains every message the provider actually
 delivers, including non-mentioned group messages. Strong solution, decision,
@@ -273,6 +398,10 @@ explicitly address the robot.
 
 ## 6. Inspect and control coding tasks
 
+This section applies to the optional `coding-pipeline` feature. Without it,
+repository work is an ordinary Agent run (see section 2) and appears in the run
+records, not as a coding task.
+
 An unscoped list intentionally shows only aggregate states:
 
 ```bash
@@ -357,3 +486,98 @@ detail evidence as a separate redacted live acceptance receipt. Run
 `bun run gate:coding:live -- --provider dingtalk --data-dir DATA --installation ID`
 and verify the original-reply relationship, meaningful title/body, and absence
 of a loading card.
+
+## 9. 排查一条消息
+
+每条钉钉消息从收到起带一个 correlation id（即 inbox id），它写进收件账、任务、
+trace 的每一行、出站投递行和 MCP 审计行。拿到钉钉的 message id、intake id、
+correlation id 或 delivery id 中的任意一个：
+
+```bash
+voxloom channel inspect MESSAGE_OR_CORRELATION_ID          # 一条时间线
+voxloom channel inspect MESSAGE_OR_CORRELATION_ID --json
+voxloom personal trace --correlation CORRELATION_ID        # 这条消息的全部 trace 文件
+```
+
+`channel inspect` 依次给出：收件 → intake（`parked_at`、原因 `unregistered` 或
+`unconnected:<provider>`、过期时间、续跑次数）→ 身份（`authority.resolved`：主体与
+请求人）→ 路由（`route.decided`：`self_task` 或 `shared_read`）→ 任务 →
+工具路由（`tool.route`）→ 投递（每次尝试的 HTTP 状态与钉钉错误码，例如
+`dingtalk_oto_not_allowed` 表示这位用户没有收过机器人的私信，需要他先私聊机器人）。
+
+两种 trace 布局，都是每个 correlation 一个 jsonl 文件，写入失败会计入
+`trace.append_failed`（每进程计数，`voxloom doctor` 的 `traceAppendFailed` 显示）：
+
+- 个人任务：`<data root>/traces/personal/<userId>/<taskId>.jsonl`，个人私聊或群里以本人身份运行的任务都在这里。
+- 群里的共享只读运行：`<data root>/traces/installations/<installationId>/<correlationId>.jsonl`；
+  运营者也可在 `GET /api/admin/v1/installations/:id/traces[/:correlationId]` 读取。
+
+审计在注册表里：`mcp_audit` 记录每次 MCP 调用（所有级别与结果，含 `principal_account_id`
+和 `requester_subject_id`），`plugin_audit` 记录共享插件的代发调用（主体为共享人，请求人为成员）；
+共享的申请、确认、撤回和确认失效写入帐号审计（`share.requested|confirmed|declined|withdrawn|confirmation_invalidated`）。
+Trace 与审计只有标识符和摘要，不含凭据；一次性登录链接的令牌在日志和 trace 中已脱敏。
+
+进程日志是 `<data root>/logs/voxloom.log`（`serve`、`console`、`app` 都会写），JSON 行带
+`component` 与 `correlation_id`；帐号工作进程的输出由根进程回收并带上 `account_id`。
+`VOXLOOM_LOG_LEVEL=debug|info|warn|error`（默认 `info`）控制阈值；重复的警告会限频。
+
+排查顺序：先看 `channel inspect` 里消息停在哪一步；停在 intake 且有 `parked_at` 说明在等
+注册或连接工作帐号（等待窗口 30 分钟）；有任务但没有投递行说明运行本身失败，看任务 trace；
+有投递行但状态失败，看错误码。
+
+
+### 群共享身份的执行边界
+
+群配置帐号作为共享来源后，所有成员（包括共享人本人）都优先使用该共享来源。
+插件和 MCP 工具只按本群确认的范围执行；未共享、权限不足、来源失效或已撤回时明确拒绝，
+不会自动改用发起人的个人帐号。共享任务结果回群，写操作的确认仍在私聊进行。
+
+共享任务使用独立会话上下文，不自动挂载发起人的个人知识库、个人 MCP、原生命令包或机器。
+子 Agent 调用以及个人配置、定时任务和 MCP 发现入口在此范围内不可用，避免间接带入个人资源。
+完整身份共享（插件的 `confirmedLevel=high`）会将共享帐号已安装插件的命令和文档接入执行器。
+命令由共享帐号的快照、凭据代次与宿主执行通道运行，Agent 可以自行查看帮助、选择命令；不需要逐条加入固定动作目录。
+这包括 a1 的 `repo mr view`、`repo mr diff`，也包括目录中未枚举的其他插件功能。
+既有只读共享不会自动扩大；完整授权由共享帐号本人一次确认。撤回授权会中止在途调用并阻止输出继续交付。
+普通 Bash、本地文件处理、构建和测试不需要帐号身份，保持可用；需要登录的插件调用使用群共享身份。
+
+失败卡使用 Console 中的实际任务编号；没有生成结果时只提示失败与执行轨迹，不提示存在私聊结果。
+
+### Personal action availability and diagnostics
+
+The production fixed `personal_tools` adapter implements only the DWS actions.
+A1/Code legacy action descriptors are retained for history, validation and test
+adapters, but are omitted from production executable catalogs and run policies;
+readiness and authorization return `personal_provider_unavailable` for them.
+Use the installed plugin's general CLI under the configured shared identity.
+An empty per-run services/plugins view means no entry point was granted in that
+run; it does not establish that the source account is disconnected.
+
+Personal result bodies remain private. The Runtime preserves only the literal
+operational categories `personal_provider_unavailable`,
+`personal_shared_scope_required`, `personal_authority_changed`, and
+`personal_executor_unavailable`. Unknown provider codes and all free-form details
+remain redacted. `personal_call_redacted` is not evidence of expired credentials.
+
+### One group card with a bounded progress window
+
+Shared-identity group sessions, and the initiator's direct card, show settled
+public progress in the existing stream card. The window holds at most ten
+lines, one trace per line, each at most 120 characters. A progress entry that
+contains newlines counts as one visible line per line. When more than ten
+lines are visible, the oldest lines scroll off and the newest stay. The
+durable Console event log retains the original text in full. Model reasoning
+and raw tool arguments are never used as progress text. Each line is a host
+trace of a confirmed fact — which step finished, and what it returned or how
+it failed — without an extra model summarization call and without a fixed
+「正在核对…」 sentence. The live card does not fall back to a canned stage
+line while the run is active. User-facing replies are instructed to be Chinese
+unless the host has set a reply language for that sender.
+
+The current answer replaces the progress window while streaming. On completion
+the card retains the final answer and a link to the complete Console history.
+The current DingTalk markdown template has no verified native collapse control,
+so history is hidden on the card rather than represented as a truncated fold.
+Legacy/private group sessions retain final-only disclosure; shared session
+proof, taint, request revocation and epoch checks still gate all live bodies.
+
+个人记忆（`personal-memory`）只注入单聊与工作台任务；群内任务不注入发起成员的个人记忆，因此群里仅用本群授权知识库的提问结果可直接回群，而任何个人上下文（非群授权知识、个人 MCP 数据、已放行的个人操作）仍会使结果转为私聊交付。

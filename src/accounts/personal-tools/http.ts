@@ -1,4 +1,6 @@
+import { SelfExecutionError } from "./self-protocol.ts";
 import { PLUGIN_HTTP_PREFIXES, pluginRoute, pluginBodyMaximum, handlePluginRoute, type PluginRoute } from "./plugin-http.ts";
+import { featureEnabled } from "../../config/features.ts";
 import type { PersonalPluginHttpService } from "./plugin-http-contract.ts";
 import { isProxy } from "node:util/types";
 import { z } from "zod";
@@ -33,6 +35,7 @@ const FAILURES = {
   invalid_request: [400, "One or more fields are invalid."],
   json_required: [415, "JSON content type is required."],
   body_too_large: [413, "Request body is too large."],
+  self_schedule_forbidden: [403, "只有本群当前共享身份的所有者才能修改或删除向本群投递的定时任务。"],
   unavailable: [503, "Personal control operation unavailable."],
   INVALID_INPUT: [400, "Invalid personal control input."],
   NOT_FOUND: [404, "Personal control resource not found."],
@@ -124,6 +127,8 @@ type Route =
 function route(path: string, method: string): Route {
   const plugin = pluginRoute(path, method, input);
   if (plugin) return plugin;
+  // Teams are not part of this build: the personal team routes are plain 404s.
+  if ((path === TEAMS || path.startsWith(TEAMS + "/")) && !featureEnabled("teams")) fail("not_found");
   if (path === ACCOUNTS && method === "GET") return { kind: "accounts" };
   if (path === TASKS && method === "GET") return { kind: "tasks" };
   if (path === TASKS && method === "POST") return { kind: "createTask" };
@@ -352,6 +357,7 @@ export class PersonalHttp {
   /** Maps schedule store errors: a foreign and a missing id are the same 404; a stale revision is a 409 carrying the current one. */
   #scheduleCall<T>(fn: () => T): T {
     try { return fn(); } catch (error) {
+      if (ownErrorCode(error, SelfExecutionError.prototype) === "self_schedule_forbidden") return fail("self_schedule_forbidden");
       switch (ownErrorCode(error, PersonalScheduleError.prototype)) {
         case "not_found": return fail("not_found");
         case "invalid_input": return fail("invalid_request");

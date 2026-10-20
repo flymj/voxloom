@@ -39,6 +39,7 @@ import {
 } from "../../secrets/credential-store.ts";
 import {
   DingTalkOpenApi,
+  DINGTALK_OTO_NOT_ALLOWED,
   DingTalkDeliveryError,
   loopArrayParam,
   type DingTalkOpenApiPort,
@@ -63,13 +64,17 @@ import {
 } from "./media-upload.ts";
 import { normalizeDingTalkCallback } from "./payload.ts";
 import { normalizeDingTalkFeedback } from "./payload.ts";
-import type { ObserveDingTalkBinding, DingTalkBindingObservationResult } from "../../accounts/dingtalk-binding-channel.ts";
 import {
   DiagnosticDingTalkStreamClient,
   formatConnectionDiagnostic,
   type DingTalkConnectionDiagnostic,
   type DingTalkStreamLiveness,
 } from "./stream-diagnostics.ts";
+
+/** The raw HTTP status and DingTalk error code of a failed call, for the delivery attempt record. */
+function providerInfo(error: unknown): { httpStatus?: number | undefined; providerCode?: string | undefined } {
+  return error instanceof DingTalkDeliveryError ? { httpStatus: error.httpStatus, providerCode: error.providerCode } : {};
+}
 
 const TOKEN_CACHE_MS = 90 * 60 * 1_000;
 export const DINGTALK_CARD_CALLBACK_TOPIC = "/v1.0/card/instances/callback";
@@ -83,7 +88,7 @@ export interface DingTalkStreamClient {
   connected: boolean;
   reconnecting: boolean;
   readonly lastConnectionDiagnostic?: DingTalkConnectionDiagnostic | undefined;
-  /** Frame-level liveness; clients without it are judged by `connected` only. */
+  /** Frame and heartbeat liveness; clients without it are judged by `connected` only. */
   liveness?(): DingTalkStreamLiveness;
   registerCallbackListener(
     topic: string,
@@ -114,11 +119,11 @@ interface HealthSink {
 }
 
 export interface DingTalkAdapterOptions {
+  /** Recheck host-owned recurring delivery consent immediately before each card network operation. */
+  streamDeliveryAllowed?: (streamId: string) => boolean;
   credentials: Pick<CredentialStore, "getDingTalkSecret">;
   acceptInbound: AcceptInbound;
   acceptFeedback?: AcceptFeedback;
-  /** Observe only; binding confirmation remains in the authenticated web session. */
-  observeBinding?: ObserveDingTalkBinding;
   openApi?: DingTalkOpenApiPort;
   clientFactory?: DingTalkClientFactory;
   // OpenAPI access tokens go through the IPv4-pinned transport by default
@@ -129,7 +134,7 @@ export interface DingTalkAdapterOptions {
   now?: () => number;
   onHealth?: HealthSink;
   /**
-   * Idle watchdog timers (default: global setInterval/clearInterval, unref'd).
+   * Heartbeat-stall watchdog timers (default: global setInterval/clearInterval, unref'd).
    * Handles are opaque so tests can inject a fake clock.
    */
   timers?: {
@@ -137,9 +142,11 @@ export interface DingTalkAdapterOptions {
     clearInterval(handle: unknown): void;
   };
   /**
-   * A connected stream with no inbound frame (including server ping) for this
-   * long is treated as dead and reconnected. Default 90_000, or
-   * VOXLOOM_DINGTALK_STREAM_IDLE_TIMEOUT_MS when set.
+   * Heartbeat-stall threshold: reconnect only after no frame, heartbeat or new
+   * connection for this long, and only when the client reports heartbeats.
+   * Silence alone never reconnects. Default 90_000, or
+   * VOXLOOM_DINGTALK_STREAM_HEARTBEAT_STALL_MS (preferred) /
+   * VOXLOOM_DINGTALK_STREAM_IDLE_TIMEOUT_MS (legacy).
    */
   streamIdleTimeoutMs?: number;
   /**
@@ -175,25 +182,23 @@ interface ConnectionState {
   watchdog: unknown;
   /** A forced reconnect is in flight; never start a second one. */
   forcing: boolean;
-  /** Forced reconnects since the last frame that followed one. */
+  /** Forced reconnects since the last proof of life that followed one. */
   forcedAttempts: number;
   nextForceAt: number;
   lastForcedAt: number | null;
   idle: boolean;
 }
 
-// Default idle threshold. The SDK's own client heartbeat is 8 s, and the
-// DingTalk gateway pushes ping/KEEPALIVE system frames on the order of tens
-// of seconds (not documented precisely; inferred, not measured here), so 90 s
-// without any frame means several missed server pings: well past jitter, yet
-// small enough that a dead stream loses little traffic.
-export const DEFAULT_STREAM_IDLE_TIMEOUT_MS = 90_000;
+// The SDK pings every 8 s. This fallback allows roughly 11 missed pongs;
+// normal heartbeat termination/reconnect remains owned by the SDK.
+export const DEFAULT_STREAM_HEARTBEAT_STALL_MS = 90_000;
 const WATCHDOG_INTERVAL_MS = 10_000;
 const FORCE_BACKOFF_BASE_MS = 30_000;
 const FORCE_BACKOFF_MAX_MS = 5 * 60_000;
 
-function envIdleTimeoutMs(): number | undefined {
-  const value = Number(process.env.VOXLOOM_DINGTALK_STREAM_IDLE_TIMEOUT_MS);
+function envHeartbeatStallMs(): number | undefined {
+  const value = Number(process.env.VOXLOOM_DINGTALK_STREAM_HEARTBEAT_STALL_MS
+    ?? process.env.VOXLOOM_DINGTALK_STREAM_IDLE_TIMEOUT_MS);
   return Number.isFinite(value) && value > 0 ? value : undefined;
 }
 
@@ -225,7 +230,7 @@ export function defaultClientFactory(
     // Transport ping/pong: the SDK pings every heartbeat_interval (8 s) and
     // terminates the socket when no pong arrived since the previous ping, so a
     // half-open socket is dropped within 8-16 s and `close` triggers the SDK's
-    // own reconnect. The adapter's idle watchdog is the application-level net.
+    // own reconnect. The adapter's watchdog is a fallback if that path stalls.
     keepAlive: true,
     debug: false,
     maxPendingCallbackHandlers: 20,
@@ -484,14 +489,17 @@ function streamMediaSignature(attachments: readonly string[]): string {
 
 function mergeTaskContent(previous: string | null, input: StreamUpdate, maxChars: number): string {
   const merged = previous === null || input.full ? input.content : previous + input.content;
-  return merged.length <= maxChars ? merged : merged.slice(merged.length - maxChars);
+  if (merged.length > maxChars) {
+    throw new ChannelSendError("permanent", "DingTalk task card content exceeds the verified streaming limit", "robot_content_rejected");
+  }
+  return merged;
 }
 
 export class DingTalkAdapter implements ChannelAdapter {
+  readonly #streamDeliveryAllowed: DingTalkAdapterOptions["streamDeliveryAllowed"];
   readonly #credentials: Pick<CredentialStore, "getDingTalkSecret">;
   readonly #acceptInbound: AcceptInbound;
   readonly #acceptFeedback: AcceptFeedback;
-  readonly #observeBinding: ObserveDingTalkBinding | undefined;
   readonly #openApi: DingTalkOpenApiPort;
   readonly #clientFactory: DingTalkClientFactory;
   readonly #accessTokenFetcher: AccessTokenFetcher;
@@ -504,7 +512,7 @@ export class DingTalkAdapter implements ChannelAdapter {
   readonly #mediaMaxBytes: number;
   readonly #onHealth: HealthSink | undefined;
   readonly #timers: NonNullable<DingTalkAdapterOptions["timers"]>;
-  readonly #idleTimeoutMs: number;
+  readonly #heartbeatStallMs: number;
   readonly #finalizedCardsEnabled: boolean;
   readonly #connections = new Map<string, ConnectionState>();
   readonly #tokens = new Map<string, CachedToken>();
@@ -516,9 +524,9 @@ export class DingTalkAdapter implements ChannelAdapter {
   readonly #streams: TaskStreamReceiptStore | null;
 
   constructor(options: DingTalkAdapterOptions) {
+    this.#streamDeliveryAllowed = options.streamDeliveryAllowed;
     this.#credentials = options.credentials;
     this.#acceptInbound = options.acceptInbound;
-    this.#observeBinding = options.observeBinding;
     this.#acceptFeedback = options.acceptFeedback ?? (async () => ({
       inboxId: "feedback-unhandled",
       duplicate: false,
@@ -537,7 +545,7 @@ export class DingTalkAdapter implements ChannelAdapter {
       },
       clearInterval: (handle) => clearInterval(handle as ReturnType<typeof setInterval>),
     };
-    this.#idleTimeoutMs = options.streamIdleTimeoutMs ?? envIdleTimeoutMs() ?? DEFAULT_STREAM_IDLE_TIMEOUT_MS;
+    this.#heartbeatStallMs = options.streamIdleTimeoutMs ?? envHeartbeatStallMs() ?? DEFAULT_STREAM_HEARTBEAT_STALL_MS;
     this.#finalizedCardsEnabled = options.finalizedCardsEnabled ?? false;
     this.#localMediaRoots = options.localMediaRoots !== undefined
       ? options.localMediaRoots.map(expandLocalPath)
@@ -578,9 +586,6 @@ export class DingTalkAdapter implements ChannelAdapter {
       this.#connections.set(connection.connectionId, state);
       this.#restoreTaskStreams(connection.connectionId);
       client.registerCallbackListener(TOPIC_ROBOT, async (frame) => {
-        // This authenticated Stream entry is the only source of binding identity.
-        // Intercept before normalizing/persisting: even malformed binding input is private.
-        if (await this.#acceptBindingFrame(connection, client, frame)) return;
         const normalized = normalizeDingTalkCallback(
           connection.connectionId,
           frame.data,
@@ -642,95 +647,6 @@ export class DingTalkAdapter implements ChannelAdapter {
     }
   }
 
-  async #acceptBindingFrame(
-    connection: ChannelConnection,
-    client: DingTalkStreamClient,
-    frame: DingTalkStreamFrame,
-  ): Promise<boolean> {
-    let payload: Record<string, unknown> = {};
-    // A complete credential-shaped value is private wherever it was pasted.
-    // The bare prefix also occurs in ordinary filenames and display names.
-    const containsCode = (value: string) => /vlb_[A-Za-z0-9_-]{22}/u.test(value);
-    const bindingIntent = (value: string) => /^绑定(?:\s+vlb_|$)/u.test(value) || /^vlb_[A-Za-z0-9_-]{0,22}$/u.test(value);
-    let marker = containsCode(frame.data);
-    try {
-      const decoded: unknown = JSON.parse(frame.data);
-      if (decoded !== null && typeof decoded === "object" && !Array.isArray(decoded)) payload = decoded as Record<string, unknown>;
-      // Also catch escaped JSON markers before any media diagnostics or inbox writes.
-      // If an extension exceeds the serializer's depth limit, consume conservatively:
-      // an inspection failure must not let a decoded binding code reach the inbox.
-      try { marker ||= containsCode(JSON.stringify(decoded)); }
-      catch { marker = true; }
-    } catch {
-      // A malformed frame is not an ordinary message. Keep binding fragments
-      // out of SDK error paths without treating valid prefix-like metadata as commands.
-      marker ||= frame.data.includes("vlb_");
-    }
-    const textValue = payload.text !== null && typeof payload.text === "object" && !Array.isArray(payload.text)
-      ? (payload.text as Record<string, unknown>).content : undefined;
-    const text = typeof textValue === "string" ? textValue.trim() : "";
-    marker ||= bindingIntent(text);
-    const content = payload.content !== null && typeof payload.content === "object" && !Array.isArray(payload.content)
-      ? payload.content as Record<string, unknown> : {};
-    if (Array.isArray(content.richText)) {
-      marker ||= content.richText.some(item => item !== null && typeof item === "object"
-        && typeof item.text === "string" && bindingIntent(item.text.trim()));
-    }
-    if (!marker) return false;
-
-    const field = (value: unknown, max = 256): string => typeof value === "string"
-      && value.trim().length > 0 && value.trim().length <= max
-      && !/[\p{Cc}\p{Cf}\p{Cs}\u2028\u2029]/u.test(value.trim()) ? value.trim() : "";
-    const staffId = field(payload.senderStaffId);
-    const subjectId = staffId || field(payload.senderId);
-    const clientId = field(connection.clientId);
-    const corpId = field(payload.senderCorpId);
-    const validCorp = payload.senderCorpId === undefined || payload.senderCorpId === null || payload.senderCorpId === "" || corpId !== "";
-    const eventId = field(payload.msgId, 512);
-    const conversationId = field(payload.conversationId, 512);
-    const direct = payload.conversationType === "1";
-    const command = payload.msgtype === "text" ? /^绑定 (vlb_[A-Za-z0-9_-]{22})$/u.exec(text) : null;
-    let result: DingTalkBindingObservationResult | "error" = "unavailable";
-    if (direct && command?.[1] !== undefined && subjectId && clientId && eventId && conversationId && validCorp) {
-      try {
-        if (this.#observeBinding === undefined) result = "error";
-        else result = await this.#observeBinding({
-          connectionId: connection.connectionId, code: command[1], eventId,
-          identity: {
-            clientId, corpId, subjectKind: staffId ? "staff" : "open", subjectId,
-            displayName: field(payload.senderNick, 120) || "钉钉用户",
-          },
-        });
-      } catch { result = "error"; }
-    }
-    // A failed persistence/IPC call must remain retryable, without exposing its error
-    // to the SDK (which may log it) or ever downgrading the command to ordinary intake.
-    if (result !== "error") {
-      try {
-        client.socketCallBackResponse(frame.headers.messageId, { accepted: true, duplicate: result === "already_observed" || result === "already_bound" });
-      } catch { return true; }
-    }
-    // Never discuss binding in the group; a known staff ID supports a private hint.
-    if ((direct || payload.conversationType === "2") && staffId && conversationId) {
-      const completed = result === 'bound' || result === 'already_bound';
-      const reply = completed ? '绑定成功！钉钉身份认证已完成，无需回网页确认。现在可以直接给机器人发送任务。'
-        : result === "observed" || result === "already_observed" ? "已收到绑定信息，尚未完成认证。请回 VoxLoom 网页核对并确认。"
-        : result === "error" ? "绑定结果暂未确认，请稍后重发绑定命令或回 VoxLoom 网页查看状态。"
-        : direct ? "绑定未完成：绑定命令无效、已过期或身份无法绑定。请回 VoxLoom 网页重新生成绑定命令，并在机器人私聊中发送。"
-        : "绑定未完成：请将网页生成的完整绑定命令发送到机器人私聊，不要在群聊中发送。";
-      try {
-        const target: MessageTarget = {
-          connectionId: connection.connectionId, conversationId, conversationKind: "direct",
-          senderId: staffId, inboundTransportEventId: eventId,
-        };
-        await this.sendFinalized({ target, idempotencyKey: plainOutboundCardKey(target, { format: 'text', text: reply }),
-          replyToMessageId: eventId, presentation: { kind: 'text', format: 'text', text: reply,
-            title: completed ? '绑定成功' : result === 'observed' || result === 'already_observed' ? '绑定待确认' : result === 'error' ? '绑定结果待确认' : '绑定未完成' } });
-      } catch { /* No alternate API for encrypted IDs, and no raw delivery errors. */ }
-    }
-    return true;
-  }
-
   async disconnect(connectionId: string): Promise<void> {
     const state = this.#connections.get(connectionId);
     if (state !== undefined) {
@@ -773,12 +689,14 @@ export class DingTalkAdapter implements ChannelAdapter {
         : `last frame ${Math.round(Math.max(0, this.#now() - live.lastFrameAt) / 1000)}s ago`;
       if (state.client.connected === true) {
         if (state.forcing) {
-          return { state: "connecting", detail: "stream idle; reconnecting", updatedAt: this.#now() };
+          return { state: "connecting", detail: "heartbeat stalled; reconnecting", updatedAt: this.#now() };
         }
-        if (idleMs !== null && idleMs > this.#idleTimeoutMs) {
+        if (idleMs !== null && idleMs > this.#heartbeatStallMs) {
           return {
             state: "degraded",
-            detail: `stream idle ${Math.round(idleMs / 1000)}s; reconnecting`,
+            detail: live?.lastHeartbeatAt === undefined
+              ? `stream idle ${Math.round(idleMs / 1000)}s; heartbeat unknown`
+              : "heartbeat stalled; reconnecting",
             updatedAt: this.#now(),
           };
         }
@@ -847,6 +765,8 @@ export class DingTalkAdapter implements ChannelAdapter {
       throw new ChannelSendError(
         error instanceof DingTalkDeliveryError ? error.classification : "transient",
         detail,
+        undefined,
+        providerInfo(error),
       );
     }
   }
@@ -945,6 +865,7 @@ export class DingTalkAdapter implements ChannelAdapter {
         ...prepared.mediaIds,
       ]));
       try {
+        this.#assertStreamDelivery(input.streamId);
         await this.#openApi.createStream({
           accessToken,
           robotCode: state.connection.robotCode,
@@ -1007,6 +928,7 @@ export class DingTalkAdapter implements ChannelAdapter {
         ...prepared.mediaIds,
       ]));
       try {
+        this.#assertStreamDelivery(input.streamId);
         await this.#openApi.updateStream({
           accessToken,
           ...input,
@@ -1070,6 +992,7 @@ export class DingTalkAdapter implements ChannelAdapter {
     }
     const accessToken = await this.#accessToken(input.target.connectionId, state);
     try {
+      this.#assertStreamDelivery(input.streamId);
       await createTaskCard.call(this.#openApi, {
         accessToken,
         streamId: input.streamId,
@@ -1080,6 +1003,7 @@ export class DingTalkAdapter implements ChannelAdapter {
         feedbackEnabled: input.feedbackEnabled,
       });
       this.#assertSameConnection(input.target.connectionId, state);
+      this.#assertStreamDelivery(input.streamId);
       await deliverTaskCard.call(this.#openApi, {
         accessToken,
         streamId: input.streamId,
@@ -1092,6 +1016,8 @@ export class DingTalkAdapter implements ChannelAdapter {
       throw new ChannelSendError(
         error instanceof DingTalkDeliveryError ? error.classification : "transient",
         this.#redactError(error, state, [accessToken]),
+        error instanceof DingTalkDeliveryError && error.providerCode === DINGTALK_OTO_NOT_ALLOWED ? "dingtalk_oto_not_allowed" : undefined,
+        providerInfo(error),
       );
     }
     this.#taskStreams.set(streamKey, input.streamId);
@@ -1128,6 +1054,7 @@ export class DingTalkAdapter implements ChannelAdapter {
     await this.#withStreamLock(streamKey, async () => {
       this.#assertSameConnection(input.connectionId, state);
       try {
+        this.#assertStreamDelivery(input.streamId);
         await this.#openApi.updateStream({
           accessToken,
           ...input,
@@ -1221,6 +1148,8 @@ export class DingTalkAdapter implements ChannelAdapter {
       throw new ChannelSendError(
         error instanceof DingTalkDeliveryError ? error.classification : "transient",
         this.#redactError(error, state, [accessToken]),
+        error instanceof DingTalkDeliveryError && error.providerCode === DINGTALK_OTO_NOT_ALLOWED ? "dingtalk_oto_not_allowed" : undefined,
+        providerInfo(error),
       );
     }
   }
@@ -1268,10 +1197,15 @@ export class DingTalkAdapter implements ChannelAdapter {
           ? error.classification
           : "transient",
         detail,
-        error instanceof DingTalkDeliveryError && error.message.includes("chatbotId.notAllow.sendOTO")
+        error instanceof DingTalkDeliveryError && (error.providerCode === DINGTALK_OTO_NOT_ALLOWED || error.message.includes(DINGTALK_OTO_NOT_ALLOWED))
           ? "dingtalk_oto_not_allowed" : undefined,
+        providerInfo(error),
       );
     }
+  }
+
+  #assertStreamDelivery(streamId: string): void {
+    if (this.#streamDeliveryAllowed?.(streamId) === false) throw new ChannelSendError("permanent", "Scheduled card delivery stopped");
   }
 
   #activeState(connectionId: string): ConnectionState {
@@ -1543,10 +1477,19 @@ export class DingTalkAdapter implements ChannelAdapter {
     return mediaId;
   }
 
+  #lastProofOfLife(live: DingTalkStreamLiveness): number | null {
+    const last = Math.max(
+      live.lastFrameAt ?? -Infinity,
+      live.lastHeartbeatAt ?? -Infinity,
+      live.connectedAt ?? -Infinity,
+    );
+    return last === -Infinity ? null : last;
+  }
+
   #idleMs(live: DingTalkStreamLiveness): number | null {
     if (!live.connected) return null;
-    const last = Math.max(live.lastFrameAt ?? 0, live.connectedAt ?? 0);
-    return last === 0 ? null : this.#now() - last;
+    const last = this.#lastProofOfLife(live);
+    return last === null ? null : this.#now() - last;
   }
 
   #stopWatchdog(state: ConnectionState): void {
@@ -1562,8 +1505,8 @@ export class DingTalkAdapter implements ChannelAdapter {
     const live = client.liveness?.();
     if (live === undefined || !live.connected) return;
     const idleMs = this.#idleMs(live);
-    if (idleMs === null || idleMs <= this.#idleTimeoutMs) {
-      if (state.lastForcedAt !== null && (live.lastFrameAt ?? 0) > state.lastForcedAt) {
+    if (idleMs === null || idleMs <= this.#heartbeatStallMs) {
+      if (state.lastForcedAt !== null && (this.#lastProofOfLife(live) ?? -Infinity) > state.lastForcedAt) {
         state.forcedAttempts = 0;
       }
       if (state.idle) {
@@ -1577,7 +1520,19 @@ export class DingTalkAdapter implements ChannelAdapter {
       state.idle = true;
       const health = this.health(id);
       this.#setHealth(id, health.state, health.detail);
+      if (live.lastHeartbeatAt === undefined) {
+        try {
+          console.info(JSON.stringify({
+            kind: "dingtalk_stream_quiet", connectionId: id, quietMs: idleMs, heartbeat: "unknown",
+          }));
+        } catch {
+          // Diagnostics must never block recovery.
+        }
+      }
     }
+    // Older/injected clients cannot distinguish quiet traffic from a stalled
+    // heartbeat. Leave their recovery to the SDK, even after prolonged silence.
+    if (live.lastHeartbeatAt === undefined) return;
     const now = this.#now();
     if (now < state.nextForceAt) return;
     state.forcing = true;
@@ -1588,11 +1543,15 @@ export class DingTalkAdapter implements ChannelAdapter {
     );
     state.forcedAttempts++;
     try {
-      console.warn(JSON.stringify({ kind: "dingtalk_stream_idle", connectionId: id, idleMs }));
+      console.warn(JSON.stringify({
+        kind: "dingtalk_stream_heartbeat_stalled", connectionId: id,
+        sinceHeartbeatMs: now - (live.lastHeartbeatAt ?? live.connectedAt ?? now),
+        sinceFrameMs: now - (live.lastFrameAt ?? live.connectedAt ?? now),
+      }));
     } catch {
       // Diagnostics must never block recovery.
     }
-    this.#setHealth(id, "connecting", "stream idle; reconnecting");
+    this.#setHealth(id, "connecting", "heartbeat stalled; reconnecting");
     try {
       // disconnect() disposes the stale socket and cancels SDK retry timers;
       // connect() clears userDisconnect and opens a fresh socket with the

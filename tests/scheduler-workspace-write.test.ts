@@ -17,7 +17,7 @@ afterEach(() => {
   for (const path of scratch.splice(0)) rmSync(path, { recursive: true, force: true });
 });
 
-async function runRoutine(options: { workspaceWrite: boolean; allow: boolean; packs?: Array<"assistant" | "coding"> }) {
+async function runRoutine(options: { workspaceWrite: boolean; allow: boolean; readOnlyDirectories?: boolean }) {
   delete process.env.VOXLOOM_ACCOUNT_SANDBOX_ACTIVE;
   const dataDir = mkdtempSync(join(tmpdir(), "voxloom-sched-ws-"));
   scratch.push(dataDir);
@@ -31,7 +31,7 @@ async function runRoutine(options: { workspaceWrite: boolean; allow: boolean; pa
       displayName: "Routine Agent",
       modelId: "fixture:model",
       instructions: "Return the result.",
-      capabilityPacks: options.packs ?? ["assistant", "coding"],
+      ...(options.readOnlyDirectories === true ? { workspaceDirectories: [{ kind: "home" as const, path: "", access: "read_only" as const, isDefault: true }] } : {}),
       limits: {},
       knowloomKb: null,
     });
@@ -79,10 +79,10 @@ test("workspaceWrite routine that is not allowed stays read-only and says why", 
   expect(input.instructions.join("\n")).toContain("定时任务的工作目录写入未生效：未启用沙箱");
 });
 
-test("workspaceWrite routine on an Agent without coding explains it", async () => {
-  const { input } = await runRoutine({ workspaceWrite: true, allow: true, packs: ["assistant"] });
+test("workspaceWrite routine on an Agent whose directories are all read-only stays read", async () => {
+  const { input } = await runRoutine({ workspaceWrite: true, allow: true, readOnlyDirectories: true });
   expect(input.requestedCapabilities).toEqual(["read"]);
-  expect(input.instructions.join("\n")).toContain("定时任务的工作目录写入未生效：Agent 没有 coding 能力");
+  expect(input.instructions.join("\n")).toContain("定时任务的工作目录写入未生效：Agent 的工作目录都是只读");
 });
 
 test("a routine without the switch is unchanged", async () => {

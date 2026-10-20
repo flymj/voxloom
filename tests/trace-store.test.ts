@@ -1,9 +1,11 @@
 // Local trace files: one JSON Lines file per personal task.
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync, appendFileSync, existsSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync, appendFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { Database } from "bun:sqlite";
 import { PersonalTraceStore, TRACE_STORE_LIMITS } from "../src/trace/trace-store.ts";
+import { counterTotal, resetCountersForTest } from "../src/telemetry/process-counters.ts";
 import { renderPersonalTrace, runPersonalTrace } from "../src/trace/trace-cli.ts";
 import type { TraceStepInput } from "../src/trace/run-trace.ts";
 
@@ -134,5 +136,59 @@ describe("voxloom personal trace", () => {
     expect(errors.kind === "trace" && errors.steps.map(item => item.kind)).toEqual(["run.failed"]);
     expect(() => runPersonalTrace({ root: dir, taskId: T2 })).toThrow("no trace recorded for this task");
     expect(() => runPersonalTrace({ root: dir, taskId: T1, userId: B })).toThrow("no trace recorded for this task");
+  });
+});
+
+describe("generalised owners, correlation id and append failures", () => {
+  const INST = "inst-1", CORR = "corr_0123456789abcdef";
+  const owner = { ownerKind: "installation" as const, ownerId: INST, fileId: CORR };
+
+  test("an installation owner writes traces/installations/<id>/<correlation>.jsonl; the personal layout is untouched", () => {
+    const dir = root(), store = new PersonalTraceStore(dir);
+    store.appendTo(owner, [step("run.prepared"), step("run.dispatch")], { correlationId: CORR });
+    store.append(A, T1, [step("task.admitted")]);
+    const file = store.ownerFile(owner);
+    expect(file).toBe(join(dir, "traces", "installations", INST, `${CORR}.jsonl`));
+    expect(statSync(file).mode & 0o777).toBe(0o600);
+    expect(statSync(join(dir, "traces", "installations", INST)).mode & 0o777).toBe(0o700);
+    expect(store.readFrom(owner, { limit: 1 })).toMatchObject({ steps: [{ seq: 1, kind: "run.prepared" }], hasMore: true, total: 2 });
+    expect(store.listOwners("installation", INST).map(item => [item.ownerId, item.fileId])).toEqual([[INST, CORR]]);
+    expect(store.list().map(item => item.taskId)).toEqual([T1]); // the CLI/HTTP reader sees personal files only
+    expect(store.file(A, T1)).toBe(join(dir, "traces", "personal", A, `${T1}.jsonl`));
+    expect(() => store.ownerFile({ ownerKind: "installation", ownerId: "../x", fileId: CORR })).toThrow("trace_id_invalid");
+    expect(() => store.ownerFile({ ownerKind: "user", ownerId: INST, fileId: CORR })).toThrow("trace_id_invalid");
+  });
+
+  test("every line carries correlation_id when given; readers never return it", () => {
+    const dir = root(), store = new PersonalTraceStore(dir);
+    store.append(A, T1, [step("task.admitted"), step("run.dispatch")], { correlationId: CORR });
+    store.append(A, T1, [step("task.finished")]);
+    const lines = readFileSync(store.file(A, T1), "utf8").trim().split("\n").map(line => JSON.parse(line));
+    expect(lines.map(line => line.correlation_id)).toEqual([CORR, CORR, undefined]);
+    expect(store.read(A, T1).steps.map(item => item.seq)).toEqual([1, 2, 3]);
+    expect(Object.keys(store.read(A, T1).steps[0]!)).not.toContain("correlation_id");
+  });
+
+  test("a failed append is counted, logged once a minute per file, and never thrown", () => {
+    resetCountersForTest();
+    const dir = root(), store = new PersonalTraceStore(dir);
+    const written: string[] = [];
+    const original = process.stderr.write.bind(process.stderr);
+    (process.stderr as { write: unknown }).write = (chunk: unknown) => { written.push(String(chunk)); return true; };
+    try {
+      store.append("not-a-uuid", T1, [step("task.admitted")]);
+      store.append("not-a-uuid", T1, [step("task.admitted")]);
+      // A held write lock turns into lock_busy after the 250 ms wait.
+      mkdirSync(join(dir, "traces", "personal"), { recursive: true });
+      const holder = new Database(join(dir, "traces", "personal", ".append-lock.sqlite"), { create: true });
+      holder.exec("BEGIN IMMEDIATE");
+      try { store.append(A, T2, [step("task.admitted")]); } finally { holder.exec("ROLLBACK"); holder.close(); }
+    } finally { (process.stderr as { write: unknown }).write = original; }
+    expect(counterTotal("trace.append_failed")).toBe(3);
+    const lines = written.filter(text => text.includes("trace.append_failed")).map(text => JSON.parse(text));
+    expect(lines).toHaveLength(2); // the second invalid-id failure is rate limited
+    expect(lines.map(line => line.reason)).toEqual(["id_invalid", "lock_busy"]);
+    expect(lines[1]).toMatchObject({ kind: "trace.append_failed", owner: `user/${A}`, file: `user/${A}/${T2}` });
+    expect(existsSync(store.file(A, T2))).toBe(false);
   });
 });

@@ -11,6 +11,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { PersonalActionDriver } from "../src/accounts/personal-tools/action-driver.ts";
 import { ChannelTaskCoordinator } from "../src/accounts/personal-tools/channel-coordinator.ts";
+import { decideChannelAdmission } from "../src/accounts/personal-tools/channel-admission.ts";
 import { ChannelTaskLedger, PLATFORM_OWNER_ACCOUNT_ID, type ChannelSender } from "../src/accounts/personal-tools/channel-ledger.ts";
 import { PersonalControlStore } from "../src/accounts/personal-tools/control-store.ts";
 import type { PersonalProvider } from "../src/accounts/personal-tools/model.ts";
@@ -130,23 +131,36 @@ async function harness(scripts: Record<string, Step[]>) {
   const clientId = "client-e2e";
   const connection = dispatch.registry.getConnection("c1")!;
   const known = new Map<string, string>();
-  const allowed = new Set<string>();
+  /** Task-permission rows: absent = no row = enabled by default; carol's row is disabled. */
+  const permissions = new Map<string, boolean>();
   const bind = (conversationId: string, kind: "direct" | "group", mode: "private_task" | "conversation") => {
     registry.discover({ provider: "dingtalk", connectionId: "c1", conversationId, conversationKind: kind, displayName: conversationId, seenAt: 1 });
     const bound = registry.bindGroup("c1", conversationId, agent.agentId, null, {});
     return mode === "private_task" ? registry.setInstallationTaskMode(bound.installationId, "private_task", bound.revision) : bound;
   };
   const identKey = (s: ChannelSender) => [s.clientId, s.corpId, s.subjectKind, s.subjectId].join("|");
+  // R2: "on" provisions a fresh account for any unknown staff; "disabled" refuses like the operator switch.
+  const provision = { mode: "on" as "on" | "disabled", created: [] as string[] };
   const coordinator = new ChannelTaskCoordinator({
     ledger, tasks: service, owner: "e2e",
     resolveSender: (s) => { const u = known.get(identKey(s)); return u === undefined ? null : { userId: u }; },
-    admission: ({ userId }) => allowed.has(userId) ? { allowed: true } : { allowed: false, reason: "sender_not_allowed" },
+    provisionDingTalkAccount: (identity) => {
+      if (provision.mode === "disabled") return { refused: "disabled" };
+      const userId = randomUUID(); known.set(identKey(identity), userId); provision.created.push(userId);
+      return { userId, outcome: "created" };
+    },
+    admission: ({ userId, intake }) => decideChannelAdmission({ userId, intake, accountTaskPermission: permissions.get(userId) ?? null, settings: { isolation: { mode: "shared_host", localExecution: "allowed" } },
+      consoleIsolated: false, isolation: { dedicated: false, live: false, boundaryVerified: false } }),
     loadAgent: (ref) => registry.getAgent(ref.agentId),
     policyFor: () => ({ revision: 1, catalogRevision: 1, actionIds: ["dws.doc.search"] }),
   });
   service.setChannelPublisher(coordinator);
   const pump = new PrivateTaskDeliveryPump({ ledger, hostAccountId: PLATFORM_OWNER_ACCOUNT_ID, send: createChannelDeliverySend(dispatch.channel, undefined, undefined, id => registry.getConnection(id)), owner: "e2e-pump" });
-  const dispatcher = new Dispatcher({ ...dispatch.dependencies, privateTaskIntake: { port: createLedgerIntakePort(ledger), hostAccountId: PLATFORM_OWNER_ACCOUNT_ID } });
+  // R6-2: the host vouches for the sender exactly as the Console wires it: bound, provisionable (switch on) or open.
+  const inspectSender = (input: { sender: ChannelSender }) => known.has(identKey(input.sender))
+    ? { bound: true, personalExecution: true, selfRoute: "sender_registered" as const }
+    : { bound: false, personalExecution: false, selfRoute: provision.mode === "on" ? "sender_provisionable" as const : "provision_disabled" as const };
+  const dispatcher = new Dispatcher({ ...dispatch.dependencies, privateTaskIntake: { port: createLedgerIntakePort(ledger, inspectSender), hostAccountId: PLATFORM_OWNER_ACCOUNT_ID } });
   let n = 0;
   const say = (conversationId: string, kind: "direct" | "group", sender: string, text: string, mentioned = kind === "direct") =>
     registry.acceptEvent({
@@ -164,7 +178,7 @@ async function harness(scripts: Record<string, Step[]>) {
   const intakes = () => ledger.listIntake({ limit: 100 });
   const taskIds = () => intakes().map((r) => r.requestId).filter((id): id is string => id !== null);
   const trace = async (user: string, id: string) => (await service.trace(user, id, { after: 0, limit: 500 })).steps.map((s) => s.kind);
-  const user = (who: string, userId: string, allow = true) => { known.set(identKey({ clientId: connection.clientId, corpId: "corp", subjectKind: "staff", subjectId: who, displayName: who }), userId); if (allow) allowed.add(userId); };
+  const user = (who: string, userId: string, allow = true) => { known.set(identKey({ clientId: connection.clientId, corpId: "corp", subjectKind: "staff", subjectId: who, displayName: who }), userId); if (!allow) permissions.set(userId, false); };
   void clientId;
   cleanups.push(async () => {
     const db = new Database(join(root, "control/personal-tools.sqlite"), { readonly: true });
@@ -179,7 +193,7 @@ async function harness(scripts: Record<string, Step[]>) {
       await service.drain();
     } finally { db.close(); }
   });
-  return { dispatch, registry, service, ledger, coordinator, upstream, bind, say, sends, settle, quiet, tick, intakes, taskIds, trace, user, connectFor, allowed, dispatcher };
+  return { dispatch, registry, service, ledger, coordinator, upstream, bind, say, sends, settle, quiet, tick, intakes, taskIds, trace, user, connectFor, permissions, dispatcher, provision };
 }
 
 const textsTo = (h: Awaited<ReturnType<typeof harness>>, needle: string) => h.sends().filter((s) => s.target.includes(needle)).map((s) => s.text);
@@ -208,7 +222,7 @@ describe("DingTalk private tasks end to end (real executor child)", () => {
     });
     h.connectFor(U1, "dws");
     h.user("alice", U1); h.user("bob", U2); h.user("carol", U3, false);
-    h.bind("d-alice", "direct", "private_task"); h.bind("d-carol", "direct", "private_task"); h.bind("d-dave", "direct", "private_task");
+    h.bind("d-alice", "direct", "private_task"); h.bind("d-carol", "direct", "private_task"); h.bind("d-dave", "direct", "private_task"); h.bind("d-erin", "direct", "private_task");
     h.bind("g1", "group", "private_task"); h.bind("g-conv", "group", "conversation");
     const results = (conversation: string) => textsTo(h, conversation);
 
@@ -246,23 +260,47 @@ describe("DingTalk private tasks end to end (real executor child)", () => {
     await h.settle(() => results("d-alice").some((t) => t.includes("Done M-RECOVER")));
     expect(h.taskIds().length).toBeGreaterThan(before);
 
-    // unbound sender, bound but not allowed: no task exists
+    // R2: an unregistered staff (dave) is provisioned on first contact and his request simply runs; the welcome comes first.
     const tasksBefore = h.taskIds().length;
     h.say("d-dave", "direct", "dave", "M-HELLO");
-    h.say("d-carol", "direct", "carol", "M-HELLO");
-    await h.settle(() => results("d-dave").some(t => t.includes("15 分钟")) && results("d-carol").some(t => t.includes("尚未获得钉钉任务权限")));
-    expect(results("d-dave").join("\n")).toContain("15 分钟");
-    expect(results("d-dave").join("\n")).toContain("恢复原请求");
-    expect(results("d-carol").join("\n")).toContain("尚未获得钉钉任务权限");
-    expect(h.ledger.listIntake({ limit: 50 }).find((r) => r.conversationId === "d-carol")).toMatchObject({ state: "settled", outcome: "rejected", reason: "sender_not_allowed", requestId: null });
-    expect(h.taskIds().length).toBe(tasksBefore);
-    expect(results("d-dave").join("\n") + results("d-carol").join("\n")).not.toContain("Done");
-    expect(h.ledger.listIntake({ limit: 50 }).find((r) => r.conversationId === "d-dave")).toMatchObject({ state: "settled", outcome: "pending_binding" });
-    // dave binds (same exact identity) and the parked request continues by itself, for the bound user
-    h.user("dave", U2);
     await h.settle(() => results("d-dave").some((t) => t.includes("Done M-HELLO")));
-    expect(h.ledger.listIntake({ limit: 50 }).find((r) => r.conversationId === "d-dave")).toMatchObject({ outcome: "task", userId: U2 });
+    expect(results("d-dave")[0]).toContain("我已经认出你的钉钉企业身份并为你创建了 VoxLoom 帐号");
+    expect(results("d-dave").join("\n")).not.toContain("30 分钟");
+    expect(h.provision.created).toHaveLength(1);
+    expect(h.ledger.listIntake({ limit: 50 }).find((r) => r.conversationId === "d-dave")).toMatchObject({ outcome: "task", userId: h.provision.created[0] });
     expect(h.taskIds().length).toBe(tasksBefore + 1);
+    // the second message of dave is plain: no second welcome, no second account
+    h.say("d-dave", "direct", "dave", "M-MEM again");
+    await h.settle(() => results("d-dave").some((t) => t.includes("Done M-MEM")));
+    expect(results("d-dave").filter((t) => t.includes("为你创建了 VoxLoom 帐号"))).toHaveLength(1);
+    expect(h.provision.created).toHaveLength(1);
+
+    // provisioning off (operator switch): an unregistered sender is not a task, in a direct chat or a group. The read-only shared run answers
+    // (read capability only); no park, no guide, no receipt. Bound but with a disabled task-permission row still meets the coordinator's gate: no task.
+    h.provision.mode = "disabled";
+    const tasksBeforeGuide = h.taskIds().length;
+    h.dispatch.runtime.calls.length = 0;
+    h.say("d-erin", "direct", "erin", "M-HELLO");
+    h.say("d-carol", "direct", "carol", "M-HELLO");
+    await h.settle(() => h.dispatch.runtime.calls.length === 1 && results("d-carol").some(t => t.includes("管理员已关闭你的钉钉任务权限")));
+    expect(h.dispatch.runtime.calls[0]!.requestedCapabilities).toEqual(["read"]);
+    expect(results("d-erin").join("\n")).not.toContain("30 分钟");
+    expect(h.ledger.listIntake({ limit: 50 }).some((r) => r.conversationId === "d-erin")).toBe(false);
+    expect(results("d-carol").join("\n")).toContain("管理员已关闭你的钉钉任务权限");
+    expect(h.ledger.listIntake({ limit: 50 }).find((r) => r.conversationId === "d-carol")).toMatchObject({ state: "settled", outcome: "rejected", reason: "sender_not_allowed", requestId: null });
+    expect(h.taskIds().length).toBe(tasksBeforeGuide);
+    // R6-2 scene G: the same unregistered staff asking in a GROUP is not a task either; the shared run tells them to DM the bot.
+    h.say("g1", "group", "frida", "M-R3-GROUP hello", true);
+    await h.settle(() => h.dispatch.runtime.calls.length === 2);
+    expect(h.dispatch.runtime.calls[1]!.instructions.join("\n")).toContain("请私聊我（点我的头像），我会在私聊里引导你注册并继续。");
+    expect(results("g1").join("\n")).not.toContain("这件事需要用你自己的身份来做");
+    expect(h.ledger.listIntake({ limit: 50 }).some((r) => r.conversationId === "g1")).toBe(false);
+    // erin registers (the exact identity becomes known): her next message is her own task
+    h.user("erin", U2);
+    h.say("d-erin", "direct", "erin", "M-HELLO again");
+    await h.settle(() => results("d-erin").some((t) => t.includes("Done M-HELLO")));
+    expect(h.ledger.listIntake({ limit: 50 }).find((r) => r.conversationId === "d-erin")).toMatchObject({ outcome: "task", userId: U2 });
+    expect(h.taskIds().length).toBe(tasksBeforeGuide + 1);
 
     // two users in the same group each get their own task and delivery
     h.say("g1", "group", "alice", "M-TWO-A", true);

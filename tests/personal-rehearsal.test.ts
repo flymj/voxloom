@@ -72,7 +72,7 @@ function fakeUpstream(scripts: Record<string, Step[]>) {
   return { url: `http://127.0.0.1:${server.port}`, log };
 }
 
-async function fixture(options: { scripts?: Record<string, Step[]>; spawn?: boolean; boundary?: PersonalBoundaryVerifier; rehearsal?: boolean } = {}) {
+async function fixture(options: { scripts?: Record<string, Step[]>; spawn?: boolean; boundary?: PersonalBoundaryVerifier; rehearsal?: boolean; actionIds?: string[] } = {}) {
   hostStarts = spyOn(RuntimeHost, "start");
   const root = tmp("personal-rehearsal-");
   const paths = resolvePaths(root);
@@ -106,7 +106,7 @@ async function fixture(options: { scripts?: Record<string, Step[]>; spawn?: bool
   };
   const wiring = (rehearsal: boolean) => ({
     platformRoot: root, isUserEnabled: () => true,
-    resolveAgent: () => ({ revision: 1, catalogRevision: 1, actionIds: ["dws.doc.search", "dws.todo.self.create"] }),
+    resolveAgent: () => ({ revision: 1, catalogRevision: 1, actionIds: options.actionIds ?? ["dws.doc.search", "dws.todo.self.create"] }),
     ...(rehearsal ? { rehearsal: true } : {}),
     dws: { create: (store: PersonalControlStore) => { dwsCreated.count += 1; return createDwsProviderRuntime({ platformRoot: root, store, env: dwsEnv }); } },
     execution: { paths, executor: { link: () => (server === null ? null : observed), boundaryVerified: options.boundary ?? (() => true) }, loadAgent: (_p: unknown, ref: { agentId: string }) => registry.getAgent(ref.agentId) },
@@ -363,3 +363,12 @@ describe("rehearsal over the real executor child", () => {
     expect((await f.service.task(A, id)).request.revision).toBe(waiting.request.revision);
   }, 180_000);
 });
+
+test("A1 rehearsal keeps catalog and policy consistent through the real executor",async()=>{
+ const f=await fixture({actionIds:["a1.ci.run.get"],scripts:{"RH-A1":[{tool:"personal",args:{actionId:"a1.ci.run.get",arguments:{runId:"80660707",repository:"PPU-InferenceEngine/holmes"}}}]}});
+ const task=await f.service.createTask(A,f.input("RH-A1"));
+ const done=await f.until(task.request.requestId,terminal);
+ expect(done.status).toBe("completed");
+ expect(done.operations).toMatchObject([{actionId:"a1.ci.run.get",outcome:"completed",rehearsal:true}]);
+ noDwsTouched(f);noInProcessRuntime();
+},180_000);

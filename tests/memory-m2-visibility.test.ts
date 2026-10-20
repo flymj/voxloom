@@ -1,7 +1,9 @@
+import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { dirname } from "node:path";
 
 import { maintainWorkspaces } from "../src/app.ts";
+import { withFeatures } from "../src/config/features.ts";
 import { runCli } from "../src/cli.ts";
 import { Dispatcher } from "../src/dispatch/dispatcher.ts";
 import { DreamService } from "../src/dream/dream-service.ts";
@@ -58,11 +60,11 @@ test("M2-c: preference and member rows are refused on every write path; Dream ex
   await new DreamService({ registry: fixture.registry, workspaces: fixture.workspaceManager, now: () => now + 10, runtime })
     .dream(installation, fixture.registry.resolveInstallationAgent(installation)!, "2026-09-07");
   const dream = store.listDynamicCandidates().filter((entry) => entry.origin === "dream");
-  // Every human source is 张三: pending for a steward, retrieval only, never profile.
-  expect(dream).toEqual([expect.objectContaining({ status: "pending", kind: "solution", scope: "group", use: "retrieval", tier: null })]);
+  // Every human source is 张三: an automatic observation (S3b-1) that names its claimant, retrieval only, never profile.
+  expect(dream).toEqual([expect.objectContaining({ status: "active", kind: "solution", scope: "group", use: "retrieval", tier: "observation", claimedBy: "zhangsan", verified: null })]);
   expect(store.listDynamicCandidates().some(entry => entry.content.includes("privatemarker"))).toBe(false);
   expect(new KnowledgeRetriever(store).search("privatemarker").hits).toEqual([]);
-  // A member cannot confirm it in group (M3: stewards or the operator can).
+  // A member cannot promote it in group (M3: stewards or the operator can); it stays possibly personal.
   expect(await say(fixture, "confirm-dream", `确认沉淀 ${dream[0]!.shortCode}`, "lisi")).toContain("需要由管理人或操作者确认");
 });
 
@@ -154,7 +156,50 @@ test("M2-d: hourly cleanup covers retained installations: expired unconfirmed en
     learning: { sourceForgetEpoch: 0 }, createdAt: pending.expiresAt! + 2 })).toMatchObject({ outcome: "created" });
 });
 
-test("G1 (b) pre-M4 reuse rules: deactivated, expired or revised after creation, or an older forget epoch → not reusable", () => {
+test("M2-d: an active observation past expiry is swept (body and terms gone, forgotten, no tombstone) and the same content can be learned again", () => {
+  const { fixture, installation, store } = world();
+  const now = Date.now();
+  const content = "观察到的部署口令 activesweepmarker。";
+  const created = store.memory().create({ origin: "dream", sourceRuntimeRunId: "dream:sweep#1", title: "观察", content,
+    learning: { sourceForgetEpoch: 0 }, activate: { tier: "observation" }, createdAt: now });
+  if (created.outcome !== "created") throw new Error("created");
+  const id = created.entry.candidateId;
+  const expiresAt = created.entry.expiresAt!;
+  const confirmed = store.memory().create({ origin: "operator", sourceRuntimeRunId: "op:keep", title: "确认条目", content: "确认的内容 keepmarker。",
+    learning: null, activate: { tier: "confirmed", actor: operator, use: "retrieval" }, createdAt: now });
+  if (confirmed.outcome !== "created") throw new Error("confirmed");
+  // Hidden but still stored, and still blocking a non-human duplicate.
+  expect(store.memory().listVisible(expiresAt)).toEqual([expect.objectContaining({ candidateId: confirmed.entry.candidateId })]);
+  expect(store.memory().create({ origin: "dream", sourceRuntimeRunId: "dream:sweep#2", title: "观察", content,
+    learning: { sourceForgetEpoch: 0 }, activate: { tier: "observation" }, createdAt: expiresAt })).toEqual({ outcome: "suppressed", reason: "duplicate" });
+  fixture.registry.unbindInstallation(installation.installationId, installation.revision);
+  maintainWorkspaces(fixture.registry, fixture.workspaceManager, expiresAt + 1);
+  const db = new Database(store.paths.database, { readonly: true });
+  try {
+    expect(db.query("SELECT status,title,content,evidence_excerpt,source_refs_json FROM dynamic_candidates WHERE candidate_id=?").get(id))
+      .toEqual({ status: "forgotten", title: "", content: "", evidence_excerpt: "", source_refs_json: "[]" });
+    expect(db.query("SELECT COUNT(*) AS n FROM dynamic_terms WHERE candidate_id=?").get(id)).toEqual({ n: 0 });
+    expect(db.query("SELECT COUNT(*) AS n FROM dynamic_candidates WHERE content LIKE '%activesweepmarker%'").get()).toEqual({ n: 0 });
+    // Natural expiry writes no tombstone; the confirmed entry is untouched.
+    expect(db.query("SELECT COUNT(*) AS n FROM memory_tombstones").get()).toEqual({ n: 0 });
+    expect(db.query("SELECT status,content FROM dynamic_candidates WHERE candidate_id=?").get(confirmed.entry.candidateId))
+      .toEqual({ status: "active", content: "确认的内容 keepmarker。" });
+  } finally { db.close(); }
+  expect(store.memory().create({ origin: "dream", sourceRuntimeRunId: "dream:sweep#3", title: "观察", content,
+    learning: { sourceForgetEpoch: 0 }, activate: { tier: "observation" }, createdAt: expiresAt + 2 })).toMatchObject({ outcome: "created" });
+});
+
+test("R13: with group-memory off the hourly cleanup leaves expired unconfirmed entries alone (and cleans them again once the feature is on)", () => {
+  const { fixture, installation, store } = world();
+  const pending = pendingEntry(store, "关闭时不清理", "关闭时不清理的内容 offmarker。", "alice");
+  fixture.registry.unbindInstallation(installation.installationId, installation.revision);
+  withFeatures([], () => maintainWorkspaces(fixture.registry, fixture.workspaceManager, pending.expiresAt! + 1));
+  expect(store.memory().get(pending.candidateId)).toMatchObject({ status: "pending", title: "关闭时不清理" });
+  withFeatures(["group-memory"], () => maintainWorkspaces(fixture.registry, fixture.workspaceManager, pending.expiresAt! + 1));
+  expect(store.memory().get(pending.candidateId)).toMatchObject({ status: "forgotten", title: "" });
+});
+
+test("G1 (b) pre-M4 reuse rules (S5a): deactivated, expired or revised entries are observed only; an older forget epoch → not reusable", () => {
   const { store } = world();
   const memory = store.memory();
   const created = 1_000;
@@ -164,17 +209,17 @@ test("G1 (b) pre-M4 reuse rules: deactivated, expired or revised after creation,
   if (official.outcome !== "created") throw new Error("official");
   expect(memory.sessionReusable(session, 2_000)).toEqual({ reusable: true, reason: "" });
   memory.editActive(official.entry.candidateId, official.entry.revision, "规则", "规则内容（修订）。", operator, 1_500);
-  expect(memory.sessionReusable(session, 2_000)).toEqual({ reusable: false, reason: "entry_revised" });
+  expect(memory.sessionReusable(session, 2_000)).toEqual({ reusable: true, reason: "", observedChange: "entry_revised" });
   // A session created after the edit may be reused.
   expect(memory.sessionReusable({ createdAt: 1_600, createdForgetEpoch: 0 }, 2_000).reusable).toBe(true);
   memory.retire(official.entry.candidateId, operator, 1_700);
-  expect(memory.sessionReusable({ createdAt: 1_600, createdForgetEpoch: 0 }, 2_000)).toEqual({ reusable: false, reason: "entry_deactivated" });
+  expect(memory.sessionReusable({ createdAt: 1_600, createdForgetEpoch: 0 }, 2_000)).toEqual({ reusable: true, reason: "", observedChange: "entry_deactivated" });
   const observed = memory.create({ origin: "dream", sourceRuntimeRunId: "dream:g#1", title: "观察", content: "观察内容。",
     learning: { sourceForgetEpoch: 0 }, activate: { tier: "observation" }, createdAt: 1_800 });
   if (observed.outcome !== "created") throw new Error("observed");
   const expiry = observed.entry.expiresAt!;
   expect(memory.sessionReusable({ createdAt: 1_900, createdForgetEpoch: 0 }, expiry - 1).reusable).toBe(true);
-  expect(memory.sessionReusable({ createdAt: 1_900, createdForgetEpoch: 0 }, expiry)).toEqual({ reusable: false, reason: "entry_expired" });
+  expect(memory.sessionReusable({ createdAt: 1_900, createdForgetEpoch: 0 }, expiry)).toEqual({ reusable: true, reason: "", observedChange: "entry_expired" });
   memory.forget(observed.entry.candidateId, operator);
   const later = Date.now() + 60_000;
   expect(memory.sessionReusable({ createdAt: later, createdForgetEpoch: 0 }, later + 10)).toEqual({ reusable: false, reason: "forget_epoch" });

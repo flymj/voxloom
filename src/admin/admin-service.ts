@@ -1,3 +1,8 @@
+import { installationSkillChoices } from "../conversations/skill-choices.ts";
+import { normalizeRunPolicy, type InstallationRunPolicy } from "../conversations/run-policy.ts";
+import type { InstallationWebAccess } from "../web/resolve-web-access.ts";
+import { FEATURE_DISABLED_MESSAGE, featureEnabled, type Feature } from "../config/features.ts";
+import { mcpCredentialComplete } from "../mcp/credential-view.ts";
 import { z } from "zod";
 import {
   agentTeamCreateSchema,
@@ -10,11 +15,17 @@ import {
   type AgentTeam,
   type AgentTeamCreateInput,
   type ChannelConnection,
-  type CodingWorkspaceDefinition,
   type ConversationInstallation,
+  type InstallationTextGuards,
   type GroupShareMode,
+  type InstallationSharedMcpServer,
+  type InstallationShareSource,
   type Provider,
+  type ShareLevel,
 } from "../domain.ts";
+import { pendingShareItems, type PendingShareItem } from "../share-source.ts";
+import type { ShareNotice } from "../accounts/share-notice.ts";
+import { PLATFORM_OWNER_ACCOUNT_ID } from "../accounts/personal-tools/channel-ledger.ts";
 import {
   ASSISTANT_FIELDS, classifyAgentChange, confirmationKeys, patchFromDefinition,
   type AgentChangeItem, type AgentLike,
@@ -27,6 +38,7 @@ import {
 import { listMcpServers } from "../mcp/servers.ts";
 import {
   isShareExpansion,
+  isHighExpansion,
   isWriteExpansion,
   normalizeSharedMcp,
   sharedMcpEntryStatus,
@@ -66,11 +78,12 @@ import {
 } from "../storage/registry.ts";
 import type { WorkspaceManager } from "../workspaces/workspace-manager.ts";
 import { AgentSkillStore } from "../skills/agent-skill-store.ts";
+import { SkillLibraryError } from "../skills/skill-library.ts";
 import { AgentSkillManagerService } from "../skills/agent-skill-manager.ts";
+import { effectiveSkillSourceHosts } from "../config/skill-source-hosts.ts";
 import { createAgentSkillSourceResolver } from "../skills/agent-skill-source.ts";
 import { AgentSkillCatalogAdmin, type AgentSkillApplyInput, type AgentSkillApplyResult } from "../skills/skill-catalog-admin.ts";
 import type { SkillCatalogBrowseResult, SkillCatalogRoot, SkillCatalogScanResult } from "../skills/skill-catalog.ts";
-import type { RepositoryBindingsInput } from "./repository-bindings.ts";
 import { CodingTaskService } from "../coding/task-service.ts";
 import { createWaitingPromptAnchor } from "../coding/task-lineage.ts";
 import type { CodingTaskStatus } from "../coding/task-model.ts";
@@ -102,7 +115,7 @@ import type { MemoryActor, MemoryStatus, MemoryTier } from "../knowledge/memory-
 import { drainMemoryOutbox } from "../knowledge/memory-outbox.ts";
 import { MemoryDigestService } from "../knowledge/memory-digest.ts";
 import type { MemoryActionKind, MemoryActionStatus } from "../knowledge/memory-actions.ts";
-import type { MemoryPromptMode, SharedMcpWriteRecord } from "../storage/registry.ts";
+import type { AuditActor, MemoryPromptMode, SharedMcpWriteRecord } from "../storage/registry.ts";
 
 const OPERATOR_CLI: MemoryActor = { actorId: null, role: "operator", via: "cli" };
 import { KnowledgeImportService } from "../knowledge/import-service.ts";
@@ -213,6 +226,42 @@ export class AdminTeamError extends Error {
   }
 }
 
+/** Fixed-code 400 when a field of a feature this build does not include is set. */
+export class AdminFeatureDisabledError extends Error {
+  readonly status = 400;
+  readonly code = "feature_disabled";
+  constructor(readonly feature: Feature) {
+    super(`${FEATURE_DISABLED_MESSAGE}: ${feature}`);
+    this.name = "AdminFeatureDisabledError";
+  }
+}
+
+const A2A_FIELDS = ["a2aCardUrl", "a2aSkills", "a2aAuth", "a2aPublished"] as const;
+const QCA_FIELDS = ["qcaAgentId", "qcaEnvironmentId"] as const;
+
+/** Rejects setting a gated field to a non-default value that differs from the stored one; clearing is always allowed. */
+export function assertAgentFeatures(input: Partial<AgentCreateInput>, existing: AgentDefinition | null): void {
+  const record = input as Record<string, unknown>;
+  const was = (existing ?? {}) as Record<string, unknown>;
+  const changed = (key: string, off: unknown): boolean => {
+    const value = record[key];
+    if (value === undefined) return false;
+    const isOff = Array.isArray(off) ? Array.isArray(value) && value.length === 0 : value === off;
+    return !isOff && JSON.stringify(value) !== JSON.stringify(was[key]);
+  };
+  if (!featureEnabled("a2a") && (input.kind === "a2a" && existing?.kind !== "a2a"
+    || A2A_FIELDS.some((key) => changed(key, key === "a2aAuth" ? "none" : key === "a2aPublished" ? false : key === "a2aSkills" ? [] : "")))) {
+    throw new AdminFeatureDisabledError("a2a");
+  }
+  if (!featureEnabled("qca") && (input.kind === "qca" && existing?.kind !== "qca"
+    || QCA_FIELDS.some((key) => changed(key, "")))) {
+    throw new AdminFeatureDisabledError("qca");
+  }
+  if (!featureEnabled("channel:pzone") && changed("pzoneAccess", "off")) {
+    throw new AdminFeatureDisabledError("channel:pzone");
+  }
+}
+
 export class AdminKnowledgeSourceError extends Error {
   readonly status = 400;
   readonly code = "kb_source_unknown";
@@ -232,6 +281,22 @@ export function assertNoSelfWorkspaceChange(patch: Record<string, unknown>): voi
     error.message = "Agent 不能修改自己的工作目录";
     throw error;
   }
+}
+
+/** R13: a read-only Agent may only have read_only working directories. */
+export class AdminReadOnlyAgentError extends Error {
+  readonly status = 400;
+  readonly code = "read_only_agent";
+  constructor() {
+    super("只读 Agent 的工作目录必须全部为只读（read_only）。");
+    this.name = "AdminReadOnlyAgentError";
+  }
+}
+
+export function assertReadOnlyAgentDirectories(
+  readOnly: boolean, directories: readonly { access: string }[],
+): void {
+  if (readOnly && directories.some(entry => entry.access !== "read_only")) throw new AdminReadOnlyAgentError();
 }
 
 export class AdminMcpServerError extends Error {
@@ -285,6 +350,16 @@ export type InstallationGroupSharingView = InstallationSharedMcpView & {
   sharingStatus: SharingStatus;
   shareSourceDisplayName: string | null;
 };
+
+type PlannedSharedMcp = Omit<InstallationSharedMcpServer, "tools"> & { tools: Array<{ name: string; access: ShareLevel; level: ShareLevel }> };
+
+/** What was asked to be shared (per tool `access` = requested level), as opposed to the derived `sharedMcp` view (confirmed level). */
+function requestedMcpOf(source: ConversationInstallation["shareSource"]): InstallationSharedMcpServer[] {
+  return (source?.mcp ?? []).map((entry) => ({
+    serverId: entry.serverId, fingerprint: entry.fingerprint, confirmedAt: entry.confirmedAt ?? 0,
+    tools: entry.tools.map((tool) => ({ name: tool.name, access: tool.requestedLevel })),
+  }));
+}
 
 export type InstallationSharedMcpView = Omit<ConversationInstallation, "sharedMcp"> & {
   sharedMcp: (ConversationInstallation["sharedMcp"][number] & { status: SharedMcpStatus })[];
@@ -378,6 +453,8 @@ export interface AdminServiceOptions {
   sharedMcpTools?: SharedMcpToolsSource;
   /** Platform host only: resolves sharing source accounts, their plugins and MCP servers. */
   groupSharing?: GroupSharingPort;
+  /** Tells a source account in DingTalk when an operator asks to share its identity's writes (R6-1); absent: no message. */
+  shareNotice?: ShareNotice;
   /** Read-only run-log archive port for the board task log panel; null until the
    * host owns a log store. Writes stay with the execution worker. */
   opsRunLogs?: RunLogReadPort | null;
@@ -435,6 +512,7 @@ export class AdminService {
   readonly #now: () => number;
   readonly #sharedMcpTools: SharedMcpToolsSource | undefined;
   readonly #groupSharing: GroupSharingPort | undefined;
+  readonly #shareNotice: ShareNotice | undefined;
   readonly #accountHost: boolean;
   readonly #opsRunLogs: RunLogReadPort | null;
   readonly #opsExecutionAvailable: boolean;
@@ -447,6 +525,7 @@ export class AdminService {
     this.#credentials = options.credentials;
     this.#sharedMcpTools = options.sharedMcpTools;
     this.#groupSharing = options.groupSharing;
+    this.#shareNotice = options.shareNotice;
     this.#accountHost = options.ownerAccountId !== undefined;
     this.#paths = options.paths ?? null;
     this.#ownerAccountId = options.ownerAccountId ?? "platform";
@@ -707,11 +786,16 @@ export class AdminService {
   }
 
   createAgent(input: AgentCreateInput): AgentDefinition {
+    assertAgentFeatures(input, null);
     if ((input.skills?.length ?? 0) > 0) {
       throw new Error("Create the Agent before installing and selecting its skills");
     }
     this.#assertKnowledgeSources(input.knowloomKbs ?? [], []);
     this.#assertMcpServers(input.mcpServers ?? [], []);
+    if (input.readOnly === true) {
+      assertReadOnlyAgentDirectories(true, input.workspaceDirectories === undefined || input.workspaceDirectories.length === 0
+        ? [{ access: "read_only" }] : agentWorkspaceDirectoriesSchema.parse(input.workspaceDirectories));
+    }
     assertQcaSentinel(input.kind, input.modelId);
     const paths = this.#paths;
     if (paths === null) return this.#registry.createAgent(input);
@@ -766,6 +850,7 @@ export class AdminService {
     patch: Partial<AgentCreateInput>,
     audit?: { action: "agent.update" | "agent.restore"; detail: Record<string, unknown> },
   ): AgentDefinition {
+    assertAgentFeatures(patch, this.agent(agentId));
     if (patch.skills !== undefined && patch.skills.length > 0) {
       this.agent(agentId);
       new AgentSkillStore(this.#requirePaths().root).scope(agentId, patch.skills);
@@ -779,6 +864,13 @@ export class AdminService {
     // Only a conversion to qca is checked; existing qca Agents keep whatever modelId they were stored with.
     if (patch.kind === "qca" && this.agent(agentId).kind !== "qca") {
       assertQcaSentinel("qca", patch.modelId ?? this.agent(agentId).modelId);
+    }
+    {
+      const current = this.agent(agentId);
+      assertReadOnlyAgentDirectories(
+        patch.readOnly ?? current.readOnly,
+        patch.workspaceDirectories === undefined ? current.workspaceDirectories : agentWorkspaceDirectoriesSchema.parse(patch.workspaceDirectories),
+      );
     }
     if (patch.workspaceDirectories !== undefined) {
       const paths = this.#paths;
@@ -984,7 +1076,7 @@ export class AdminService {
   /** Host Skill management for this tenant's own Agents (worker route for personal runs). */
   hostSkillManager(): AgentSkillManagerService {
     return this.#hostSkillManager ??= new AgentSkillManagerService({
-      paths: this.#requirePaths(), registry: this.#registry, sourceResolver: createAgentSkillSourceResolver(this.#requirePaths()),
+      paths: this.#requirePaths(), registry: this.#registry, sourceResolver: createAgentSkillSourceResolver(this.#requirePaths(), { allowedHosts: () => effectiveSkillSourceHosts(this.#requirePaths()) }),
     });
   }
   #hostSkillManager: AgentSkillManagerService | null = null;
@@ -1018,7 +1110,9 @@ export class AdminService {
     const agent = this.agent(agentId);
     if (agent.kind !== "local") throw new Error("Remote Agents do not support local skill installation");
     const paths = this.#requirePaths();
-    const authorizedSource = assertAccountResourcePath(paths, source);
+    let authorizedSource: string;
+    try { authorizedSource = assertAccountResourcePath(paths, source); }
+    catch { throw new SkillLibraryError("skill_source_denied", "该路径不存在，或不在本账号可用的目录内；请选择工作目录下的技能目录，或改用链接 / 上传导入。"); }
     return new AgentSkillStore(paths.root).install(agentId, authorizedSource, options);
   }
 
@@ -1617,19 +1711,12 @@ export class AdminService {
     agentId: string;
     agentRevisionPolicy: ConversationInstallation["agentRevisionPolicy"];
     pinnedAgentRevision: number | null;
-    codingWorkspaceId?: string | null | undefined;
-    repositoryBindings?: RepositoryBindingsInput | undefined;
     dreamTimeOverride?: string | null;
     expectedRevision: number | null;
   }): ConversationInstallation {
     this.channel(input.connectionId);
-    this.#authorizeRepositoryInput(input);
     const existing = this.#registry.listInstallations().find(item =>
       item.connectionId === input.connectionId && item.conversationId === input.conversationId);
-    if (existing && input.repositoryBindings === undefined &&
-      (input.codingWorkspaceId === undefined || input.codingWorkspaceId === existing.codingWorkspaceId)) {
-      for (const binding of existing.repositoryBindings) this.#authorizeCodingWorkspace(binding.codingWorkspaceId);
-    }
     return revisionChecked(
       () => this.#registry.bindGroup(
         input.connectionId,
@@ -1639,8 +1726,6 @@ export class AdminService {
         {
           agentRevisionPolicy: input.agentRevisionPolicy,
           pinnedAgentRevision: input.pinnedAgentRevision,
-          ...(input.codingWorkspaceId === undefined ? {} : { codingWorkspaceId: input.codingWorkspaceId }),
-          ...(input.repositoryBindings === undefined ? {} : { repositoryBindings: input.repositoryBindings }),
           dreamTimeOverride: input.dreamTimeOverride ?? null,
         },
       ),
@@ -1658,9 +1743,6 @@ export class AdminService {
     expectedRevision: number,
   ): ConversationInstallation {
     const installation = this.installation(installationId);
-    if (action === "resume") {
-      for (const binding of installation.repositoryBindings) this.#authorizeCodingWorkspace(binding.codingWorkspaceId);
-    }
     return revisionChecked(
       () => {
         if (action === "pause") {
@@ -1701,6 +1783,23 @@ export class AdminService {
     );
   }
 
+  setInstallationTextGuards(
+    installationId: string,
+    textGuards: InstallationTextGuards,
+    expectedRevision: number,
+  ): ConversationInstallation {
+    this.installation(installationId);
+    return revisionChecked(
+      () =>
+        this.#registry.setInstallationTextGuards(
+          installationId,
+          textGuards,
+          expectedRevision,
+        ),
+      () => this.installation(installationId).revision,
+    );
+  }
+
   setInstallationTaskMode(
     installationId: string,
     taskMode: "conversation" | "private_task",
@@ -1718,27 +1817,57 @@ export class AdminService {
     );
   }
 
+  /** Who a configuration change is attributed to when the caller names no one: the account in its own host, else the operator token. */
+  #defaultActor(): AuditActor {
+    return this.#accountHost ? { kind: "account", id: this.#ownerAccountId } : { kind: "operator" };
+  }
+
+  installationSkillChoices(installationId: string): ReturnType<typeof installationSkillChoices> {
+    const installation = this.installation(installationId);
+    const agent = this.#registry.resolveInstallationAgent(installation) ?? notFound("Agent");
+    return installationSkillChoices(this.#paths?.root ?? null, this.#accountHost ? this.#ownerAccountId : PLATFORM_OWNER_ACCOUNT_ID, installation, agent, id => this.#groupSharing?.accountEnabled(id) === true);
+  }
+
+  setInstallationRunPolicy(installationId: string, policy: InstallationRunPolicy, expectedRevision: number): ConversationInstallation {
+    this.installation(installationId);
+    const normalized = normalizeRunPolicy(policy);
+    return revisionChecked(() => this.#registry.setInstallationRunPolicy(installationId, normalized, expectedRevision, this.#defaultActor()), () => this.installation(installationId).revision);
+  }
+
   setInstallationWebAccess(
     installationId: string,
-    webAccessEnabled: boolean,
+    webAccess: InstallationWebAccess,
     expectedRevision: number,
+    actor?: AuditActor,
   ): ConversationInstallation {
     this.installation(installationId);
     return revisionChecked(
       () =>
         this.#registry.setInstallationWebAccess(
           installationId,
-          webAccessEnabled,
+          webAccess,
           expectedRevision,
+          actor ?? this.#defaultActor(),
         ),
       () => this.installation(installationId).revision,
     );
+  }
+
+  /** Every persisted MCP tool-call decision (all tiers and outcomes) of one run of an installation, oldest first. */
+  installationMcpAudit(installationId: string, correlationId: string): ReturnType<Registry["listMcpAudit"]> {
+    this.installation(installationId);
+    return this.#registry.listMcpAudit({ correlationId, installationId });
   }
 
   /** Latest group-shared write calls (confirmation requests, decisions and upstream results) of one installation. */
   installationSharedMcpAudit(installationId: string, limit = 20): SharedMcpWriteRecord[] {
     this.installation(installationId);
     return this.#registry.listSharedMcpWrites(installationId, limit);
+  }
+
+  #credentialComplete(configs: ReturnType<typeof readSettings>["mcpServers"], credentials: CredentialStore, serverId: string): boolean {
+    const config = configs.find((item) => item.serverId === serverId);
+    return config !== undefined && config.auth.kind !== "none" && mcpCredentialComplete(config, credentials.getMcpCredential(serverId));
   }
 
   /** Where the installation's shared MCP entries resolve: the host's own scope, or (platform host) the source account's tenant. */
@@ -1752,7 +1881,7 @@ export class AdminService {
       return {
         owner: this.#sharedMcpTools?.ownerAccountId ?? "",
         configs: readSettings(this.#requirePaths()).mcpServers,
-        credentialConfigured: (serverId) => this.#credentials.getMcpCredential(serverId) !== null,
+        credentialConfigured: (serverId) => this.#credentialComplete(readSettings(this.#requirePaths()).mcpServers, this.#credentials, serverId),
       };
     }
     if (this.#accountHost) throw new SharedMcpError("group_share_source_must_be_host", "Sharing sources other than the account itself are not available here.");
@@ -1761,7 +1890,7 @@ export class AdminService {
     return {
       owner: source,
       configs: readSettings(tenant.paths).mcpServers,
-      credentialConfigured: (serverId) => credentials.getMcpCredential(serverId) !== null,
+      credentialConfigured: (serverId) => this.#credentialComplete(readSettings(tenant.paths).mcpServers, credentials, serverId),
     };
   }
 
@@ -1808,6 +1937,17 @@ export class AdminService {
     return { ...base, sharingStatus, shareSourceDisplayName: sourceName };
   }
 
+  /** Tells each newly pending item's source account (best effort) after a sharing write; returns the written installation. */
+  #notifyPending(before: ConversationInstallation, after: ConversationInstallation): ConversationInstallation {
+    const known = new Set(pendingShareItems(before.shareSource).map((item) => `${item.item}:${item.level}`));
+    const fresh = pendingShareItems(after.shareSource).filter((item) => !known.has(`${item.item}:${item.level}`));
+    const accountId = after.shareSource?.accountId ?? null;
+    if (fresh.length > 0 && accountId !== null) {
+      try { this.#shareNotice?.pending(after, accountId, fresh); } catch { /* the notice is best effort; the Console page still shows the pending items */ }
+    }
+    return after;
+  }
+
   #sourceDisplayName(accountId: string): string {
     if (this.#accountHost) return "本人";
     return this.#groupSharing?.displayName(accountId) ?? accountId;
@@ -1847,6 +1987,7 @@ export class AdminService {
     installationId: string,
     input: { mode: unknown; sourceAccountId?: string | null | undefined; pluginIds?: readonly string[] | undefined; expectedRevision: number; acknowledged?: readonly string[] | undefined },
     by?: string,
+    auditActor?: AuditActor,
   ): Promise<ConversationInstallation> {
     const installation = this.installation(installationId);
     const mode = input.mode;
@@ -1854,12 +1995,26 @@ export class AdminService {
       throw new SharedMcpError("group_share_invalid", "mode must be none, mcp, mcp_shared_only or account.");
     }
     const actor = by ?? (this.#accountHost ? this.#ownerAccountId : "operator");
+    const sharingOptions = { actor: auditActor ?? this.#defaultActor(), acknowledged: input.acknowledged ?? [] };
     if (mode === "none") {
       return revisionChecked(
-        () => this.#registry.setInstallationGroupSharing(installationId, { mode, sourceAccountId: null, pluginIds: [] }, input.expectedRevision, actor),
+        () => this.#registry.setInstallationGroupSharing(installationId, { mode, sourceAccountId: null, pluginIds: [] }, input.expectedRevision, actor, sharingOptions),
         () => this.installation(installationId).revision,
       );
     }
+    const plan = await this.#planGroupSharing(installation, mode, input);
+    return this.#notifyPending(installation, revisionChecked(
+      () => this.#registry.setInstallationGroupSharing(installationId, { mode, sourceAccountId: plan.sourceAccountId, pluginIds: plan.pluginIds }, input.expectedRevision, actor, { ...sharingOptions, platformOwnerAccountId: PLATFORM_OWNER_ACCOUNT_ID }),
+      () => this.installation(installationId).revision,
+    ));
+  }
+
+  /** Validates a non-'none' group-sharing request (provider, conversation kind, source, plugins, acknowledgement); throws, never writes. */
+  async #planGroupSharing(
+    installation: ConversationInstallation,
+    mode: "mcp" | "mcp_shared_only" | "account",
+    input: { sourceAccountId?: string | null | undefined; pluginIds?: readonly string[] | undefined; acknowledged?: readonly string[] | undefined },
+  ): Promise<{ sourceAccountId: string | null; pluginIds: string[] }> {
     if (installation.provider !== "dingtalk") {
       throw new SharedMcpError("group_share_provider_unsupported", "Group sharing is only available in DingTalk group conversations.");
     }
@@ -1907,7 +2062,9 @@ export class AdminService {
       }
     }
     const sameSource = installation.shareSourceAccountId === requestedSource;
-    const newSource = requestedSource !== null && !(sameSource && installation.groupShareMode === mode);
+    const sameMcpScope = (mode === "mcp" || mode === "mcp_shared_only")
+      && (installation.groupShareMode === "mcp" || installation.groupShareMode === "mcp_shared_only");
+    const newSource = requestedSource !== null && !(sameSource && (installation.groupShareMode === mode || sameMcpScope));
     const newPlugins = mode === "account" && (installation.groupShareMode !== "account" || !sameSource
       || pluginIds.some((id) => !installation.sharedPluginIds.includes(id)));
     // Sharing plugins always shows the preview (group members can act with them, writes included); pointing an account's
@@ -1916,22 +2073,111 @@ export class AdminService {
     if (expansion && !(input.acknowledged ?? []).includes("account_share")) {
       const name = sourceName ?? requestedSource ?? "";
       const preview = mode === "account"
-        ? `本群任何成员（含未绑定成员）@机器人提出需要个人能力的请求时，都会以账号「${name}」运行，并可使用 ${name} 的插件「${pluginIds.map((id) => pluginLabels.get(id) ?? id).join("、")}」执行它支持的任何操作（包括写入），与 ${name} 本人在私人任务中能做的相同。结果公开在本群。${name} 会在其 Console 看到这项共享和每一次使用，并可随时撤回。`
+        ? `本群成员 @机器人 时，如果成员本人没有连接插件「${pluginIds.map((id) => pluginLabels.get(id) ?? id).join("、")}」，其只读调用会通过账号「${name}」的连接执行，结果公开在本群；写操作仍然只用成员本人的身份，除非 ${name} 在「共享给群」里对某个插件确认了写级别（确认后成员仍会先被私下询问一次）。${name} 会在其 Console 看到这项共享和每一次使用，并可随时撤回。`
         : `将可选用账号「${name}」范围内的 MCP 服务与工具共享到本群（具体工具与读写另行选择并确认）。${name} 会在其 Console 看到这项共享，并可随时撤回。`;
       throw new AdminSharedMcpConfirmationError({ preview, changes: ["account_share"] });
     }
-    return revisionChecked(
-      () => this.#registry.setInstallationGroupSharing(installationId, { mode, sourceAccountId: requestedSource, pluginIds }, input.expectedRevision, actor),
-      () => this.installation(installationId).revision,
-    );
+    return { sourceAccountId: requestedSource, pluginIds };
   }
 
   async setInstallationSharedMcp(
     installationId: string,
     input: { servers: unknown; expectedRevision: number; acknowledged?: readonly string[] },
+    actor?: AuditActor,
   ): Promise<ConversationInstallation> {
     const installation = this.installation(installationId);
-    const requested = normalizeSharedMcp(input.servers);
+    const next = await this.#planSharedMcp(installation, installation.shareSourceAccountId, input.servers, input.acknowledged ?? [], requestedMcpOf(installation.shareSource));
+    return this.#notifyPending(installation, revisionChecked(
+      () => this.#registry.setInstallationSharedMcp(installationId, next, input.expectedRevision, { actor: actor ?? this.#defaultActor(), acknowledged: input.acknowledged ?? [], platformOwnerAccountId: PLATFORM_OWNER_ACCOUNT_ID }),
+      () => this.installation(installationId).revision,
+    ));
+  }
+
+  /**
+   * The unified sharing write (R6-1): one source account (or the host's own scope), the plugins it shares and the MCP tools with the level
+   * each is asked to run at. `shareSource: null` clears everything. Raising a tool to write/high is confirmed at once only when it needs
+   * nobody else's consent (see `Registry.setInstallationShareSource`); otherwise it is pending and the source account is told.
+   */
+  async setInstallationShareSource(
+    installationId: string,
+    input: { shareSource: unknown; expectedRevision: number; acknowledged?: readonly string[] },
+    actor?: AuditActor,
+  ): Promise<ConversationInstallation> {
+    const installation = this.installation(installationId);
+    const acknowledged = input.acknowledged ?? [];
+    const auditActor = actor ?? this.#defaultActor();
+    const options = { actor: auditActor, acknowledged, platformOwnerAccountId: PLATFORM_OWNER_ACCOUNT_ID, legacyAudit: true };
+    if (input.shareSource === null) {
+      return this.#notifyPending(installation, revisionChecked(
+        () => this.#registry.setInstallationShareSource(installationId, null, input.expectedRevision, options),
+        () => this.installation(installationId).revision,
+      ));
+    }
+    const body = input.shareSource as { accountId?: unknown; plugins?: unknown; mcp?: unknown; sharedOnly?: unknown } | undefined;
+    if (typeof body !== "object" || body === null || Array.isArray(body)) throw new SharedMcpError("group_share_invalid", "shareSource must be an object or null.");
+    if (body.sharedOnly !== undefined && typeof body.sharedOnly !== "boolean") throw new SharedMcpError("group_share_invalid", "sharedOnly must be a boolean.");
+    const accountId = body.accountId === undefined || body.accountId === null || body.accountId === "" ? null : body.accountId;
+    if (accountId !== null && typeof accountId !== "string") throw new SharedMcpError("group_share_invalid", "accountId must be a string or null.");
+    const levelOf = (value: unknown, what: string): ShareLevel => {
+      if (value === undefined) return "read";
+      if (value === "read" || value === "write" || value === "high") return value;
+      throw new SharedMcpError("group_share_invalid", `${what} must be read, write or high.`);
+    };
+    const pluginsRaw = body.plugins === undefined ? [] : body.plugins;
+    if (!Array.isArray(pluginsRaw)) throw new SharedMcpError("group_share_invalid", "plugins must be an array.");
+    const plugins = (pluginsRaw as unknown[]).map((item) => {
+      const entry = typeof item === "string" ? { pluginId: item } : item as { pluginId?: unknown; requestedLevel?: unknown } | null;
+      if (typeof entry?.pluginId !== "string") throw new SharedMcpError("group_share_invalid", "each plugin needs a pluginId.");
+      return { pluginId: entry.pluginId, requestedLevel: levelOf((entry as { requestedLevel?: unknown }).requestedLevel, "plugin requestedLevel") };
+    });
+    const mcpRaw = body.mcp === undefined ? [] : body.mcp;
+    if (!Array.isArray(mcpRaw)) throw new SharedMcpError("group_share_invalid", "mcp must be an array.");
+    if (body.sharedOnly === true && plugins.length > 0) throw new SharedMcpError("group_share_invalid", "Shared-only groups use MCP tools, not personal plugins.");
+    const mode = body.sharedOnly === true ? "mcp_shared_only" : plugins.length > 0 ? "account" : "mcp";
+    const plan = await this.#planGroupSharing(installation, mode, { sourceAccountId: accountId, pluginIds: plugins.map((plugin) => plugin.pluginId), acknowledged });
+    const servers = (mcpRaw as unknown[]).map((item) => {
+      const entry = item as { serverId?: unknown; tools?: unknown } | null;
+      const tools = Array.isArray(entry?.tools) ? entry!.tools as unknown[] : [];
+      return {
+        serverId: entry?.serverId,
+        tools: tools.map((tool) => {
+          if (typeof tool === "string") return tool;
+          const t = tool as { name?: unknown; requestedLevel?: unknown; access?: unknown };
+          return { name: t.name, access: t.requestedLevel ?? t.access ?? "read" };
+        }),
+      };
+    });
+    const sameSource = installation.shareSourceAccountId === plan.sourceAccountId && installation.groupShareMode !== "none";
+    const mcp = servers.length === 0 ? [] : await this.#planSharedMcp(installation, plan.sourceAccountId, servers, acknowledged, sameSource ? requestedMcpOf(installation.shareSource) : []);
+    const next: InstallationShareSource = {
+      accountId: plan.sourceAccountId,
+      ...(body.sharedOnly === true ? { sharedOnly: true as const } : {}),
+      plugins: plugins.map((plugin) => ({ pluginId: plugin.pluginId, confirmedLevel: "read" as ShareLevel, requestedLevel: plugin.requestedLevel })),
+      mcp: mcp.map((entry) => ({
+        serverId: entry.serverId, fingerprint: entry.fingerprint, confirmedAt: entry.confirmedAt,
+        tools: entry.tools.map((tool) => ({ name: tool.name, level: tool.level, requestedLevel: tool.access, confirmedLevel: "read" as ShareLevel })),
+      })),
+      confirmations: [],
+    };
+    return this.#notifyPending(installation, revisionChecked(
+      () => this.#registry.setInstallationShareSource(installationId, next, input.expectedRevision, options),
+      () => this.installation(installationId).revision,
+    ));
+  }
+
+  /**
+   * Validates a shared-MCP request against the live upstream (tools exist and have the claimed tier, server writable for write
+   * shares, authenticated) and the acknowledgement it needs; returns the entries to store (each tool with its judged level). Never writes.
+   * `previous` is what was REQUESTED before (a pending write counts as requested, so re-saving it is not a new expansion).
+   */
+  async #planSharedMcp(
+    installation: ConversationInstallation,
+    sourceAccountId: string | null,
+    servers: unknown,
+    acknowledged: readonly string[],
+    previousRequested: readonly InstallationSharedMcpServer[],
+  ): Promise<PlannedSharedMcp[]> {
+    const requested = normalizeSharedMcp(servers);
     if (requested.length > 0) {
       if (installation.provider !== "dingtalk") {
         throw new SharedMcpError("shared_mcp_provider_unsupported", "Shared MCP tools are only available in DingTalk group conversations.");
@@ -1944,9 +2190,11 @@ export class AdminService {
       }
     }
     const source = this.#sharedMcpTools;
-    const scope = requested.length === 0 ? null : this.#sharedScope(installation);
+    const scope = requested.length === 0 ? null : this.#sharedScope({ shareSourceAccountId: sourceAccountId });
     const configs = scope?.configs ?? [];
     const labels = new Map<string, string>();
+    const reasons = new Map<string, "destructive" | "external_send">();
+    const levels = new Map<string, ShareLevel>();
     const fingerprints = new Map<string, string>();
     for (const entry of requested) {
       const config = configs.find((item) => item.serverId === entry.serverId);
@@ -1974,13 +2222,19 @@ export class AdminService {
         if (found === undefined) {
           throw new SharedMcpError("shared_mcp_tool_unknown", `Tool ${tool} does not exist on ${entry.serverId}.`, { serverId: entry.serverId, tool });
         }
-        if (access === "write") {
+        if (found.reason !== undefined) reasons.set(`${entry.serverId}\0${tool}`, found.reason);
+        levels.set(`${entry.serverId}\0${tool}`, found.level);
+        if (access === "write" || access === "high") {
           if (config.readOnly !== false) {
             throw new SharedMcpError("shared_mcp_server_read_only", `MCP server ${entry.serverId} is read-only; its write tools cannot be shared.`, { serverId: entry.serverId, tool });
           }
           // `share` is the tier as if the server were writable.
           if (found.share !== "write") {
             throw new SharedMcpError("shared_mcp_tool_not_write", `Tool ${tool} on ${entry.serverId} is not a confirmable write tool.`, { serverId: entry.serverId, tool });
+          }
+          // A write entry needs a write-level tool; an upstream high-risk tool must be shared as high so it carries its own confirmation.
+          if (access === "write" && found.level === "high") {
+            throw new SharedMcpError("shared_mcp_tool_not_write", `Tool ${tool} on ${entry.serverId} is high risk; share it as a high-risk tool.`, { serverId: entry.serverId, tool });
           }
           continue;
         }
@@ -1992,25 +2246,29 @@ export class AdminService {
       labels.set(entry.serverId, config.label);
       fingerprints.set(entry.serverId, sharedMcpFingerprint(config));
     }
-    const previous = installation.sharedMcp;
+    const previous = previousRequested;
     // A changed upstream (URL or auth kind) is a new share even with the same tool names.
     const reconfirm = requested.some((entry) => {
       const before = previous.find((item) => item.serverId === entry.serverId);
       return before !== undefined && before.fingerprint !== fingerprints.get(entry.serverId);
     });
-    const acknowledged = input.acknowledged ?? [];
+    
+    const rekeyed = (entry: (typeof requested)[number]) => previous.find((item) => item.serverId === entry.serverId)?.fingerprint !== fingerprints.get(entry.serverId);
     const writeExpansion = isWriteExpansion(previous, requested)
-      || requested.some((entry) => entry.tools.some((tool) => tool.access === "write")
-        && previous.find((item) => item.serverId === entry.serverId)?.fingerprint !== fingerprints.get(entry.serverId));
-    // `group_share_write` is the stronger confirmation and also covers the group_share part of the same request.
-    const needShare = (reconfirm || isShareExpansion(previous, requested)) && !acknowledged.includes("group_share") && !acknowledged.includes("group_share_write");
-    const needWrite = writeExpansion && !acknowledged.includes("group_share_write");
-    if (needShare || needWrite) {
-      const previewOf = (entries: typeof requested) => sharedMcpPreviewText(entries.map((entry) => ({ ...entry, label: labels.get(entry.serverId) ?? entry.serverId })));
-      // A write change is confirmed with its own key (which also covers the read part of the same request).
+      || requested.some((entry) => entry.tools.some((tool) => tool.access !== "read") && rekeyed(entry));
+    const highExpansion = isHighExpansion(previous, requested)
+      || requested.some((entry) => entry.tools.some((tool) => tool.access === "high") && rekeyed(entry));
+    // Each stronger key also covers the weaker parts of the same request: group_share_high > group_share_write > group_share.
+    const has = (key: string) => acknowledged.includes(key);
+    const needHigh = highExpansion && !has("group_share_high");
+    const needShare = (reconfirm || isShareExpansion(previous, requested)) && !has("group_share") && !has("group_share_write") && !has("group_share_high");
+    const needWrite = writeExpansion && !has("group_share_write") && !has("group_share_high");
+    if (needHigh || needShare || needWrite) {
+      const previewOf = (entries: typeof requested) => sharedMcpPreviewText(entries.map((entry) => ({ ...entry, label: labels.get(entry.serverId) ?? entry.serverId })), reasons);
+      const readOnly = requested.map((entry) => ({ ...entry, tools: entry.tools.filter((tool) => tool.access === "read") })).filter((entry) => entry.tools.length > 0);
       throw new AdminSharedMcpConfirmationError({
-        changes: needWrite ? ["group_share_write"] : ["group_share"],
-        preview: previewOf(needWrite ? requested : requested.map((entry) => ({ ...entry, tools: entry.tools.filter((tool) => tool.access === "read") })).filter((entry) => entry.tools.length > 0)),
+        changes: needHigh ? ["group_share_high"] : needWrite ? ["group_share_write"] : ["group_share"],
+        preview: previewOf(needHigh || needWrite ? requested : readOnly),
       });
     }
     const now = Date.now();
@@ -2019,15 +2277,12 @@ export class AdminService {
       const unchanged = before !== undefined && entry.tools.every((tool) => before.tools.some((item) => item.name === tool.name && item.access === tool.access));
       return {
         serverId: entry.serverId,
-        tools: entry.tools,
+        tools: entry.tools.map((tool) => ({ ...tool, level: levels.get(`${entry.serverId}\0${tool.name}`) ?? tool.access })),
         fingerprint: fingerprints.get(entry.serverId)!,
         confirmedAt: unchanged && before !== undefined && before.fingerprint === fingerprints.get(entry.serverId) ? before.confirmedAt : now,
       };
     });
-    return revisionChecked(
-      () => this.#registry.setInstallationSharedMcp(installationId, next, input.expectedRevision),
-      () => this.installation(installationId).revision,
-    );
+    return next;
   }
 
   rebindInstallation(input: {
@@ -2036,16 +2291,9 @@ export class AdminService {
     expectedRevision: number;
     agentRevisionPolicy?: ConversationInstallation["agentRevisionPolicy"];
     pinnedAgentRevision?: number | null;
-    codingWorkspaceId?: string | null | undefined;
-    repositoryBindings?: RepositoryBindingsInput | undefined;
     dreamTimeOverride?: string | null | undefined;
   }): ConversationInstallation {
     const installation = this.installation(input.installationId);
-    this.#authorizeRepositoryInput(input);
-    if (input.repositoryBindings === undefined &&
-      (input.codingWorkspaceId === undefined || input.codingWorkspaceId === installation.codingWorkspaceId)) {
-      for (const binding of installation.repositoryBindings) this.#authorizeCodingWorkspace(binding.codingWorkspaceId);
-    }
     return revisionChecked(
       () => this.#registry.rebindInstallation(
         input.installationId,
@@ -2058,12 +2306,6 @@ export class AdminService {
           ...(input.pinnedAgentRevision === undefined
             ? {}
             : { pinnedAgentRevision: input.pinnedAgentRevision }),
-          ...(input.codingWorkspaceId === undefined
-            ? {}
-            : { codingWorkspaceId: input.codingWorkspaceId }),
-          ...(input.repositoryBindings === undefined
-            ? {}
-            : { repositoryBindings: input.repositoryBindings }),
           ...(input.dreamTimeOverride === undefined
             ? {}
             : { dreamTimeOverride: input.dreamTimeOverride }),
@@ -2075,38 +2317,6 @@ export class AdminService {
 
   accountWorkspaceRoot(): { rootPath: string } {
     return { rootPath: join(this.#requirePaths().root, "projects") };
-  }
-
-  listCodingWorkspaces(): CodingWorkspaceDefinition[] {
-    return this.#registry.listCodingWorkspaces();
-  }
-
-  codingWorkspace(codingWorkspaceId: string): CodingWorkspaceDefinition {
-    return this.#registry.getCodingWorkspace(codingWorkspaceId) ??
-      notFound("Coding workspace");
-  }
-
-  createCodingWorkspace(input: {
-    displayName: string;
-    rootPath: string;
-  }): CodingWorkspaceDefinition {
-    return this.#registry.createCodingWorkspace({ ...input, rootPath: this.#resourcePath(input.rootPath) });
-  }
-
-  setCodingWorkspaceEnabled(
-    codingWorkspaceId: string,
-    enabled: boolean,
-    expectedRevision: number,
-  ): CodingWorkspaceDefinition {
-    if (enabled) this.#authorizeCodingWorkspace(codingWorkspaceId);
-    return revisionChecked(
-      () => this.#registry.setCodingWorkspaceEnabled(
-        codingWorkspaceId,
-        enabled,
-        expectedRevision,
-      ),
-      () => this.codingWorkspace(codingWorkspaceId).revision,
-    );
   }
 
   listExecutionNodes() {
@@ -2309,7 +2519,8 @@ export class AdminService {
 
   searchKnowledge(installationId: string, query: string) {
     const installation = this.#activeInstallation(installationId);
-    return new KnowledgeRetriever(this.#workspaces.open(installation)).search(query);
+    // Operator search is explicit: unconfirmed observations are shown regardless of the auto-injection switch.
+    return new KnowledgeRetriever(this.#workspaces.open(installation), { unconfirmed: "include" }).search(query);
   }
 
   importStaticKnowledge(input: {
@@ -2858,7 +3069,12 @@ export class AdminService {
     /** Agent workspace writes without an OS sandbox; callers confirm the risk first (CLI --ack / Console dialog). */
     workspaceWriteWithoutSandbox?: boolean | undefined;
     skillRoots?: SkillRootSetting[] | undefined;
+    skillSourceHosts?: string[] | undefined;
+    gitHosts?: string[] | undefined;
+    repoCache?: { maxBytes?: number | undefined; maxAgeDays?: number | undefined } | undefined;
     agentCallLimits?: { maxChildrenPerTask?: number | undefined; maxDepth?: number | undefined } | undefined;
+    isolation?: { mode?: "shared_host" | "dedicated_executors" | undefined; localExecution?: "allowed" | "disabled" | undefined } | undefined;
+    dingtalkAutoProvision?: { enabled?: boolean | undefined; maxAccountsPerCorp?: number | null | undefined } | undefined;
   }): VoxLoomSettings {
     const next = writeSettings(this.#requirePaths(), patch, { accountWorker: this.#skillCatalogAccountWorker });
     this.#knowloomBridge = null;
@@ -3048,20 +3264,6 @@ export class AdminService {
   #resourcePath(candidate: string): string {
     if (process.env.VOXLOOM_ACCOUNT_WORKER !== "1") return candidate;
     return assertAccountResourcePath(this.#requirePaths(), candidate);
-  }
-
-  #authorizeCodingWorkspace(codingWorkspaceId: string | null): void {
-    if (codingWorkspaceId !== null && process.env.VOXLOOM_ACCOUNT_WORKER === "1") {
-      this.#resourcePath(this.codingWorkspace(codingWorkspaceId).rootPath);
-    }
-  }
-
-  #authorizeRepositoryInput(input: { codingWorkspaceId?: string | null | undefined; repositoryBindings?: RepositoryBindingsInput | undefined }): void {
-    if (input.codingWorkspaceId !== undefined && input.repositoryBindings !== undefined) {
-      throw new Error("codingWorkspaceId conflicts with repositoryBindings");
-    }
-    if (input.codingWorkspaceId !== undefined) this.#authorizeCodingWorkspace(input.codingWorkspaceId);
-    for (const binding of input.repositoryBindings ?? []) this.#authorizeCodingWorkspace(binding.codingWorkspaceId);
   }
 
   #requirePaths(): VoxLoomPaths {

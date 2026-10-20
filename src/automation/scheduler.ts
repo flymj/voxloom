@@ -1,8 +1,11 @@
 import { mkdirSync } from "node:fs";
 
+import { enabledTextGuards } from "../domain.ts";
 import type { VoxLoomPaths } from "../config/paths.ts";
-import { readSettings } from "../config/settings.ts";
+import { platformWebAccessEnabled } from "../web/platform-web-access.ts";
+import { resolveWebAccess } from "../web/resolve-web-access.ts";
 import { AUTHORIZED_CODING_AUTONOMY } from "../coding/autonomy-policy.ts";
+import { effectiveGitHosts } from "../config/git-hosts.ts";
 import { agentWorkspaceInstruction, agentWorkspaceRunScope, ensureAgentWorkspaces, type AgentWorkspaceRunScope } from "../workspaces/agent-workspaces.ts";
 import { workspaceWriteDecision } from "../workspaces/write-isolation.ts";
 import { redactSensitiveText } from "../secrets/credential-store.ts";
@@ -195,7 +198,7 @@ export class AutomationScheduler {
       if (routine === null || !routine.enabled || routine.deletedAt !== null || currentAgent?.enabled !== true) {
         throw new Error("scheduled task or Agent is no longer enabled");
       }
-      if (agent === null || agent.kind !== "local" || !agent.capabilityPacks.includes("assistant")) {
+      if (agent === null || agent.kind !== "local") {
         this.#registry.failAutomationJob(
           jobId,
           this.#workerId,
@@ -214,18 +217,14 @@ export class AutomationScheduler {
       let writeScope: AgentWorkspaceRunScope | null = null;
       let writeNote: string | null = null;
       if (routine.workspaceWrite) {
-        if (!agent.capabilityPacks.includes("coding")) {
-          writeNote = "Agent 没有 coding 能力";
-        } else {
-          try {
-            const decision = workspaceWriteDecision(this.#paths);
-            ensureAgentWorkspaces(this.#paths, agent);
-            const scope = agentWorkspaceRunScope(this.#paths, agent, decision);
-            if (scope.requestedCapabilities.includes("write")) writeScope = scope;
-            else writeNote = decision.reason;
-          } catch (error) {
-            writeNote = error instanceof Error ? error.message : String(error);
-          }
+        try {
+          const decision = workspaceWriteDecision(this.#paths);
+          ensureAgentWorkspaces(this.#paths, agent);
+          const scope = agentWorkspaceRunScope(this.#paths, agent, decision);
+          if (scope.requestedCapabilities.includes("write")) writeScope = scope;
+          else writeNote = decision.allowed ? "Agent 的工作目录都是只读" : decision.reason;
+        } catch (error) {
+          writeNote = error instanceof Error ? error.message : String(error);
         }
       }
       const result = await this.#runtime.run({
@@ -239,6 +238,8 @@ export class AutomationScheduler {
         instructionRevision: agent.revision,
         agentId: agent.agentId,
         ...(source === null ? {} : { knowledgeInstallationId: source.installationId }),
+        // Trusted: from the source installation record only; routines with no source installation never send it.
+        ...(source === null || enabledTextGuards(source.textGuards).length === 0 ? {} : { textGuards: source.textGuards }),
         telemetry: {
           source: "routine",
           ...(source === null ? {} : { installationId: source.installationId }),
@@ -257,13 +258,19 @@ export class AutomationScheduler {
         ] : [
           agent.instructions,
           "This is a scheduled background routine. Complete one bounded run and return a concise final result. You may read and modify files only inside the Agent working directories listed below; do not create schedules, change Agent configuration, request interactive approval, or send messages yourself; the host delivers the saved result to the approved destination.",
-          agentWorkspaceInstruction(writeScope),
+          agentWorkspaceInstruction(writeScope, { gitHosts: effectiveGitHosts(this.#paths), taskId: job.jobId }),
           AUTHORIZED_CODING_AUTONOMY,
         ],
         modelId: agent.modelId,
         thinkingEffort: agent.thinkingEffort,
         knowloomKbs: agent.knowloomKbs,
-        webAccessEnabled: source === null ? readSettings(this.#paths).webAccessEnabled : source.webAccessEnabled,
+        webAccessEnabled: resolveWebAccess({
+          settingsEnabled: platformWebAccessEnabled(this.#paths),
+          installation: source === null ? null : source.webAccess,
+          hostSupports: true,
+          bindingActive: source === null || (source.enabled && source.state === "active"),
+          agentReadOnly: agent.readOnly,
+        }).effective,
         message: job.message,
         limits: agent.limits.maxTaskRuntimeSeconds === null ? {} : { max_wall_seconds: agent.limits.maxTaskRuntimeSeconds },
         intentMode: "fast",

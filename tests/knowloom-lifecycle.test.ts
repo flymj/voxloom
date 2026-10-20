@@ -27,10 +27,9 @@ async function fixture(kind: "console" | "workbench", workerFailure = false) {
   const registry = Registry.open(paths.registryDb);
   cleanups.push(() => registry.close());
   const accounts = registry.accounts();
-  const invitation = accounts.createInvitation({ maxUses: 2 });
   const users: AccountUser[] = [];
   for (const username of ["alice", "bobby"]) {
-    const session = await accounts.register({ invitationCode: invitation.code, username, password: "Account-password-123" });
+    const session = await accounts.register({ username, password: "Account-password-123" });
     users.push(session.user);
   }
   const entered = Promise.withResolvers<void>();

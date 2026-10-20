@@ -397,7 +397,7 @@ test("backfills legacy partial rows without preserving partial as lifecycle", ()
     "SELECT sql FROM sqlite_master WHERE type='table' AND name='coding_tasks'",
   ).get() as { sql: string };
   expect(legacyTaskSql.sql).not.toContain("'partial'");
-  expect(reopened.identity().schemaVersion).toBe(24); // current workspace version (Codex fix D1)
+  expect(reopened.identity().schemaVersion).toBe(27); // current workspace version (Codex fix D1)
   schema.close();
   reopened.close();
 });
@@ -469,7 +469,7 @@ test("upgrades the v11 delivery shape and terminal constraint without losing del
     ...value.identity,
     now: () => 200,
   });
-  expect(reopened.identity().schemaVersion).toBe(24); // current workspace version (Codex fix D1)
+  expect(reopened.identity().schemaVersion).toBe(27); // current workspace version (Codex fix D1)
   expect(reopened.getCodingTaskDelivery(bundle.acceptanceDelivery.deliveryId))
     .toEqual(bundle.acceptanceDelivery);
   expect(reopened.listPendingCodingDeliveryScheduleIntents()).toEqual([{
@@ -707,7 +707,7 @@ test("migrates a v16 workspace to admit qca executors and the delegate column", 
     ...value.identity,
     now: () => 200,
   });
-  expect(reopened.identity().schemaVersion).toBe(24); // current workspace version (Codex fix D1)
+  expect(reopened.identity().schemaVersion).toBe(27); // current workspace version (Codex fix D1)
   expect(reopened.getCodingTask("legacy-mig")).toEqual({ ...legacy, delegate: null });
   expect(reopened.listCodingTaskEvents("legacy-mig")).toHaveLength(1);
   expect(reopened.getCodingTaskAttempt(bundle.attempt.attemptId)).toEqual(
@@ -761,7 +761,7 @@ test("an older Agent snapshot reads back with safe defaults", () => {
   const databasePath = value.store.paths.database;
   value.store.close();
 
-  // The row is what an older build wrote: no disclosure key, no execution mode.
+  // The row is what an older build wrote: no disclosure key (R11: execution mode is a task field, not an Agent one).
   // Nothing migrates the JSON itself, so the reader is the only place the record
   // type's promise can be kept.
   const raw = new Database(databasePath, { strict: true });
@@ -783,7 +783,7 @@ test("an older Agent snapshot reads back with safe defaults", () => {
   });
   const restored = reopened.getCodingTask(taskId)!.agentSnapshot;
   expect(restored.discloseCodePaths).toBe(false);
-  expect(restored.codingExecutionMode).toBe("background");
+  expect(restored).not.toHaveProperty("codingExecutionMode");
   expect(restored.thinkingEffort).toBeNull();
   reopened.close();
 });
@@ -865,8 +865,6 @@ function legacyTask(
       instructions: "Help",
       modelId: "model-1",
       thinkingEffort: null,
-      capabilityPacks: ["coding"],
-      codingExecutionMode: "background",
       limits: {
         maxConcurrentTasks: null,
         maxChildAgentsPerTask: null,

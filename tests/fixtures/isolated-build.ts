@@ -13,5 +13,15 @@ const built = await Bun.build({
   } })),
 });
 const result: FixtureBuildResult = { success: built.success, logs: built.logs.map(String) };
+// Bun's compiled Mach-O may retain an invalid signature. Match the shipped
+// build's ad-hoc signing before relocation, hashing or execution by a fixture.
+const compile = request.config.compile;
+if (built.success && process.platform === "darwin" && typeof compile === "object" && compile !== null && typeof compile.outfile === "string") {
+  const signed = Bun.spawnSync(["/usr/bin/codesign", "--force", "--sign", "-", compile.outfile], { stdout: "pipe", stderr: "pipe" });
+  if (signed.exitCode !== 0) {
+    result.success = false;
+    result.logs.push(`Cannot sign compiled fixture: ${signed.stderr.toString().trim()}`);
+  }
+}
 if (built.success && request.output === "text") result.outputText = await built.outputs[0]!.text();
 process.stdout.write(JSON.stringify(result));

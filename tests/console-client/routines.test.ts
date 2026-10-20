@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { Registry } from "../../src/storage/registry.ts";
 import { RoutineService } from "../../src/automation/routine-service.ts";
 
-const agent = { agentId: "agent-a", displayName: "Assistant", enabled: true, kind: "local", capabilityPacks: ["assistant"] };
+const agent = { agentId: "agent-a", displayName: "Assistant", enabled: true, kind: "local" };
 const target = { targetId: "installation:room-a", kind: "conversation", installationId: "room-a", displayName: "Team" };
 const schedule = { kind: "interval", everySeconds: 90, startAt: "2030-01-01T01:02:03.456Z", timezone: "Asia/Shanghai" };
 const routine = { routineId: "r1", displayName: "Daily report", agentId: agent.agentId, message: "Read only", revision: 7, status: "active", enabled: true, schedule, scheduleLabel: "Every 90 seconds", nextRunAt: 1893459723456, delivery: { kind: "conversation", installationId: "room-a" }, owner: { kind: "operator" } };
@@ -95,7 +95,7 @@ describe("routine legacy cutover coverage", () => {
     } finally { h.dispose(); next?.dispose(); }
   });
   test("creation filters unsupported Agents and keeps hostile title and requirement inert through rerender and confirmation", async () => {
-    const unsupported = [{ ...agent, agentId: "disabled", enabled: false }, { ...agent, agentId: "remote", kind: "qca" }, { ...agent, agentId: "coding-only", capabilityPacks: ["coding"] }], title = '<img src=x onerror="bad()">', requirement = "<script>bad()</script>";
+    const unsupported = [{ ...agent, agentId: "disabled", enabled: false }, { ...agent, agentId: "remote", kind: "qca" }], title = '<img src=x onerror="bad()">', requirement = "<script>bad()</script>";
     const h = await setup((p, o) => p === "/agents" ? [agent, ...unsupported] : p === "/routines/preview" ? { ...preview, schedule: o.body.schedule } : p === "/routines" && o?.method === "POST" ? { ...routine, ...o.body } : undefined);
     try {
       await createDraft(h); expect((h.byId("routine-name") as any).maxLength).toBe(120); expect(h.byId("routine-agent").options.map(node => node.value)).toEqual(["", "agent-a"]);

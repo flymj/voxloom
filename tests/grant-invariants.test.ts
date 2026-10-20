@@ -130,8 +130,8 @@ test("the resolver does not mutate the RunAuthority and actorFromAuthority maps 
   expect(r.forRun(a, ctx(), "skill").length).toBe(1);
   expect(JSON.stringify(a)).toBe(before); expect(describeAuthority(a)).toBe(desc);
   expect(r.actorFromAuthority(a)).toEqual({ kind: "account", accountId: "u1" });
-  const delegated: RunAuthority = { principal: { kind: "account", accountId: "p" }, requester: { kind: "account", accountId: "q" }, delegation: null };
+  const delegated: RunAuthority = { principal: { kind: "account", accountId: "p" }, requester: { kind: "account", accountId: "q" } };
   expect(r.actorFromAuthority(delegated)).toEqual({ kind: "account", accountId: "p" });
-  const host: RunAuthority = { principal: { kind: "host", hostAccountId: "h" }, requester: { kind: "account", accountId: "u1" }, delegation: null };
+  const host: RunAuthority = { principal: { kind: "host", hostAccountId: "h" }, requester: { kind: "account", accountId: "u1" } };
   expect(() => r.actorFromAuthority(host)).toThrow("run_authority_principal_not_account");
 });

@@ -9,7 +9,7 @@ const binding = (provider_id: string, operations: string[]): inProcess.HostCapab
 
 test("an unprivileged Agent knows builtin abilities and how to consult product docs without management grants", () => {
   const text = commonAgentAwareness({});
-  for (const concept of ["定时", "技能", "能力边界", "voxloom-product-guide", "voxloom-self-management", "skill.load", "当前运行", "后续", "回执"])
+  for (const concept of ["定时", "技能", "能力边界", "voxloom-product-guide", "voxloom-self-management", "skill.load", "当前运行", "后续", "回执", "使用中文"])
     expect(text).toContain(concept);
   expect(text).toContain("本轮管理工具入口：无");
   expect(text).not.toContain("private-agent-id");
@@ -51,4 +51,15 @@ test("external awareness transmits concepts but no local loader or authority cla
   expect(text).toContain("不会随任务消息传递");
   expect(text).toContain("当前执行环境");
   expect(text).not.toMatch(/private-|skill\.load|agent_self\.schedule_create/);
+});
+
+test("R12: runtime awareness carries the git rules in one line; chat and external awareness do not", () => {
+  const runtime = commonAgentAwareness({});
+  expect(runtime).toContain("projects/<主机>/<组织>/<仓库>");
+  expect(runtime).toContain("shell 没有 git 凭据");
+  expect(runtime).toContain("acode / gh");
+  expect(runtime).toContain("不使用 --force");
+  expect(runtime.split("\n").filter((line) => line.includes("git 仓库"))).toHaveLength(1);
+  expect(commonAgentAwareness({ mode: "chat" })).not.toContain("projects/<主机>");
+  expect(commonAgentAwareness({ mode: "external" })).not.toContain("projects/<主机>");
 });

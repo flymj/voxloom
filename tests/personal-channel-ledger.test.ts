@@ -720,8 +720,8 @@ describe("schema 10: workbench cards and owner decisions", () => {
   });
   const card = (state: string) => JSON.stringify({ kind: "status", requestId: REQUEST, state, since: 1, step: "" });
   const REQUEST = randomUUID();
-  test("schema version includes immutable ingress robot identity and the capability source", () => {
-    expect(CHANNEL_LEDGER_SCHEMA_VERSION).toBe(12);
+  test("schema version includes immutable ingress robot identity, the capability source and the correlation columns", () => {
+    expect(CHANNEL_LEDGER_SCHEMA_VERSION).toBe(16);
   });
   test("a card travels with its delivery and is cleared with the body once sent", () => {
     const root = tmp(); const l = ledger(root);
@@ -844,82 +844,209 @@ test("knowledge admission lookup requires the exact claimed channel source and A
   expect(l.findKnowledgeIntake(source, agent)?.intakeId).toBe(id);
 });
 
-describe("schema 12: capability source (account sharing)", () => {
-  const SOURCE = randomUUID();
-  const source = { accountId: SOURCE, pluginIds: ["a1", "dws"], bindingEpoch: 2 };
-  test("the source is stored, exposed on every view and claimed row, and absent on ordinary intake", () => {
+describe("schema 12: the retired capability-source column (R6-3)", () => {
+  test("nothing writes or exposes a capability source any more, and a submit that still carries one is refused", () => {
     const l = ledger(tmp());
-    const shared = l.submitIntake(intake({ conversationKind: "group", capabilitySource: source })).intakeId;
-    const plain = l.submitIntake(intake({ messageId: "m-plain" })).intakeId;
-    expect(l.getIntake(shared)?.capabilitySource).toEqual(source);
-    expect(l.getIntake(plain)?.capabilitySource).toBeNull();
-    expect(l.listIntake({ limit: 5 }).map(v => v.capabilitySource).sort((a, b) => Number(a === null) - Number(b === null))).toEqual([source, null]);
-    const claimed = l.claimIntake("w", { limit: 5, staleAfterMs: 1000 }).find(c => c.intakeId === shared)!;
-    expect(claimed.capabilitySource).toEqual(source);
+    const id = l.submitIntake(intake({ conversationKind: "group" })).intakeId;
+    expect("capabilitySource" in l.getIntake(id)!).toBe(false);
+    expect(code(() => l.submitIntake(intake({ messageId: "forged", capabilitySource: { accountId: randomUUID(), pluginIds: ["a1"], bindingEpoch: 1 } } as never)))).toBe("INVALID_INPUT");
   });
-  test("a redelivery with a different source keeps the stored one (first write wins, not part of the identity)", () => {
-    const l = ledger(tmp());
-    const id = l.submitIntake(intake({ capabilitySource: source })).intakeId;
-    expect(l.submitIntake(intake({ capabilitySource: { ...source, accountId: randomUUID(), pluginIds: ["github"] } }))).toEqual({ intakeId: id, created: false });
-    expect(l.submitIntake(intake())).toEqual({ intakeId: id, created: false });
-    expect(l.getIntake(id)?.capabilitySource).toEqual(source);
-  });
-  test("malformed sources are refused", () => {
-    const l = ledger(tmp());
-    for (const bad of [{ ...source, accountId: "not-a-uuid" }, { ...source, pluginIds: [] }, { ...source, bindingEpoch: -1 }, { ...source, extra: 1 }, { ...source, pluginIds: [""] }]) {
-      expect(code(() => l.submitIntake(intake({ capabilitySource: bad as never })))).toBe("INVALID_INPUT");
-    }
-  });
-  test("a v11 ledger without the column upgrades in place and keeps its rows", () => {
+  test("a v11 ledger without the column upgrades in place and keeps its rows; the column exists for old databases but stays empty", () => {
     const root = tmp(); const l = ledger(root);
     const id = l.submitIntake(intake()).intakeId;
     l.close();
     const db = new Database(dbPath(root)); db.exec("ALTER TABLE intake DROP COLUMN capability_source_json; PRAGMA user_version=11;"); db.close();
     const upgraded = ledger(root);
-    expect(upgraded.getIntake(id)).toMatchObject({ state: "queued", capabilitySource: null });
-    const shared = upgraded.submitIntake(intake({ messageId: "after", capabilitySource: source })).intakeId;
-    expect(upgraded.getIntake(shared)?.capabilitySource).toEqual(source);
+    expect(upgraded.getIntake(id)).toMatchObject({ state: "queued" });
+    const later = upgraded.submitIntake(intake({ messageId: "after" })).intakeId;
     const raw = new Database(dbPath(root), { readonly: true });
     expect(raw.query<{ user_version: number }, []>("PRAGMA user_version").get()?.user_version).toBe(CHANNEL_LEDGER_SCHEMA_VERSION);
+    expect(raw.query<{ capability_source_json: string | null }, [string]>("SELECT capability_source_json FROM intake WHERE intake_id=?").get(later)?.capability_source_json).toBeNull();
     raw.close();
   });
-  test("terminal shared cards release both slots while unfinished cards keep theirs", () => {
-    const l = ledger(tmp());
-    const make = (n: number) => {
-      const input = intake({ messageId: `stream-slot-${n}`, installationId: "shared-stream", conversationKind: "group", capabilitySource: source });
-      const id = l.submitIntake(input).intakeId;
-      l.claimIntake("w", { limit: 20, staleAfterMs: 1000 });
-      l.settleIntake("w", id, { outcome: "task", userId: SOURCE, requestId: randomUUID() });
-      l.ensureStreamRecord({ streamId: id, intakeId: id, targetKind: "conversation", hostAccountId: input.hostAccountId, connectionId: input.connectionId, conversationId: input.conversationId, conversationKind: input.conversationKind, mode: "streaming" });
-      return id;
-    };
-    const a = make(1), b = make(2);
-    const count = () => l.countOpenDelegated("shared-stream", randomUUID());
-    expect(count()).toBe(2);
-    l.markStreamTerminal(a, 1);
-    expect(count()).toBe(1);
-    l.markStreamTerminal(b, 2);
-    expect(count()).toBe(0);
-    const c = make(3);
-    expect(count()).toBe(1);
-    expect(l.countOpenDelegated("shared-stream", c)).toBe(0);
+});
+
+describe("correlation (v13)", () => {
+  test("inbox_id and correlation_id are stored once per message; correlation defaults to the inbox id; redelivery keeps the first", () => {
+    const root = tmp(), l = ledger(root);
+    const a = l.submitIntake(intake({ messageId: "c-1", inboxId: "inbox-1" }));
+    const view = l.getIntake(a.intakeId)!;
+    expect(view).toMatchObject({ inboxId: "inbox-1", correlationId: "inbox-1", scopeKey: null });
+    const again = l.submitIntake(intake({ messageId: "c-1", inboxId: "inbox-2", correlationId: "other" }));
+    expect(again).toEqual({ intakeId: a.intakeId, created: false });
+    expect(l.getIntake(a.intakeId)).toMatchObject({ inboxId: "inbox-1", correlationId: "inbox-1" });
+    const explicit = l.submitIntake(intake({ messageId: "c-2", inboxId: "inbox-3", correlationId: "corr-3" }));
+    expect(l.getIntake(explicit.intakeId)).toMatchObject({ inboxId: "inbox-3", correlationId: "corr-3" });
+    const bare = l.getIntake(l.submitIntake(intake({ messageId: "c-3" })).intakeId)!;
+    expect(bare.inboxId).toBeNull();
+    expect(bare.correlationId).toMatch(/^[0-9a-f]{32}$/);
+    const db = raw(root);
+    expect(db.query("SELECT inbox_id, correlation_id FROM intake WHERE intake_id=?").get(a.intakeId)).toEqual({ inbox_id: "inbox-1", correlation_id: "inbox-1" });
+    db.close();
   });
-  test("open delegated tasks count per installation, exclude the asking row, and end with a terminal delivery", () => {
-    const l = ledger(tmp());
-    const make = (n: number, installationId = "inst-1", withSource = true) => {
-      const id = l.submitIntake(intake({ messageId: `d-${n}`, installationId, ...(withSource ? { capabilitySource: source } : {}) })).intakeId;
-      l.claimIntake("w", { limit: 20, staleAfterMs: 1000 });
-      l.settleIntake("w", id, { outcome: "task", userId: SOURCE, requestId: randomUUID() });
-      return id;
-    };
-    const a = make(1), b = make(2); make(3, "inst-2"); make(4, "inst-1", false);
-    expect(l.countOpenDelegated("inst-1", randomUUID())).toBe(2);
-    expect(l.countOpenDelegated("inst-1", a)).toBe(1);
-    l.enqueueDelivery({ intakeId: b, dedupeKey: "result", kind: "result", audience: "public", text: "done" });
-    expect(l.countOpenDelegated("inst-1", randomUUID())).toBe(1);
-    const saved = clock;
-    clock += 25 * 3_600_000;
-    expect(l.countOpenDelegated("inst-1", randomUUID())).toBe(0);
-    clock = saved;
+
+  test("every outbox row repeats the intake's correlation id; the scope key is recorded once", () => {
+    const root = tmp(), l = ledger(root);
+    const { intakeId } = l.submitIntake(intake({ messageId: "c-4", inboxId: "inbox-4" }));
+    l.enqueueDelivery({ intakeId, dedupeKey: "ack", kind: "ack", audience: "initiator", text: "hi" });
+    l.enqueueDelivery({ intakeId, dedupeKey: "result", kind: "result", audience: "initiator", text: "done" });
+    expect(l.listDeliveries({ intakeId }).map(d => d.correlationId)).toEqual(["inbox-4", "inbox-4"]);
+    l.noteIntakeScope(intakeId, "a".repeat(64));
+    l.noteIntakeScope(intakeId, "b".repeat(64));
+    expect(l.getIntake(intakeId)!.scopeKey).toBe("a".repeat(64));
+    expect(code(() => l.noteIntakeScope(intakeId, "zz"))).toBe("INVALID_INPUT");
+    const db = raw(root);
+    expect(db.query("SELECT DISTINCT correlation_id FROM outbox WHERE intake_id=?").all(intakeId)).toEqual([{ correlation_id: "inbox-4" }]);
+    db.close();
+  });
+
+  test("a v12 file gains the columns and keeps its rows; legacy rows fall back to the intake id", () => {
+    const root = tmp(), l = ledger(root);
+    const { intakeId } = l.submitIntake(intake({ messageId: "c-5", inboxId: "inbox-5" }));
+    l.enqueueDelivery({ intakeId, dedupeKey: "ack", kind: "ack", audience: "initiator", text: "hi" });
+    l.close();
+    const old = new Database(dbPath(root));
+    old.exec("ALTER TABLE intake DROP COLUMN inbox_id; ALTER TABLE intake DROP COLUMN correlation_id; ALTER TABLE intake DROP COLUMN scope_key; ALTER TABLE outbox DROP COLUMN correlation_id; ALTER TABLE intake DROP COLUMN parked_at; ALTER TABLE intake DROP COLUMN park_reason; ALTER TABLE intake DROP COLUMN resume_count; PRAGMA user_version=12");
+    old.close();
+    const again = ledger(root);
+    expect(again.getIntake(intakeId)).toMatchObject({ inboxId: null, correlationId: intakeId, scopeKey: null });
+    expect(again.listDeliveries({ intakeId })[0]!.correlationId).toBeNull();
+    const db = raw(root);
+    expect(db.query("PRAGMA user_version").get()).toEqual({ user_version: 16 });
+    db.close();
+  });
+});
+
+describe("delivery attempts and trace marks (v14)", () => {
+  function claimOne(l: ChannelTaskLedger, deliveryText = "hi") {
+    const { intakeId } = l.submitIntake(intake({ messageId: `m-${Math.random()}`, inboxId: "inbox-x" }));
+    const { deliveryId } = l.enqueueDelivery({ intakeId, dedupeKey: "result", kind: "result", audience: "initiator", text: deliveryText });
+    const [claimed] = l.claimDeliveries("pump", { hostAccountId: PLATFORM_OWNER_ACCOUNT_ID, limit: 5 });
+    return { intakeId, deliveryId, claimed: claimed! };
+  }
+
+  test("a v13 file gains delivery_attempts and traced_at; settled history is not replayed into traces", () => {
+    const root = tmp(), l = ledger(root);
+    const { intakeId, deliveryId } = claimOne(l);
+    l.settleDelivery("pump", deliveryId, { status: "sent" });
+    const queued = l.enqueueDelivery({ intakeId, dedupeKey: "later", kind: "notice", audience: "initiator", text: "x" });
+    l.close();
+    const old = new Database(dbPath(root));
+    old.exec("DROP TABLE delivery_attempts; ALTER TABLE outbox DROP COLUMN traced_at; ALTER TABLE intake DROP COLUMN parked_at; ALTER TABLE intake DROP COLUMN park_reason; ALTER TABLE intake DROP COLUMN resume_count; PRAGMA user_version=13");
+    old.close();
+    const again = ledger(root);
+    expect(again.pendingDeliveryTraces(10)).toEqual([]);
+    again.recordDeliveryAttempt(queued.deliveryId, { attempt: 1, httpStatus: 200 });
+    expect(again.listDeliveryAttempts({ deliveryId: queued.deliveryId })).toHaveLength(1);
+    const db = raw(root);
+    expect(db.query("PRAGMA user_version").get()).toEqual({ user_version: 16 });
+    db.close();
+  });
+
+  test("attempt rows keep HTTP status and the provider code; free text is dropped", () => {
+    const root = tmp(), l = ledger(root);
+    const { deliveryId, intakeId } = claimOne(l);
+    l.recordDeliveryAttempt(deliveryId, { attempt: 1, httpStatus: 400, dingtalkCode: "chatbotId.notAllow.sendOTO", errorCode: "dingtalk_oto_not_allowed", detail: "permanent:ChannelSendError" });
+    l.recordDeliveryAttempt(deliveryId, { attempt: 2, dingtalkCode: "has spaces and secret=abc", detail: "ok" });
+    const rows = l.listDeliveryAttempts({ deliveryId });
+    expect(rows.map(r => [r.attempt, r.httpStatus, r.dingtalkCode, r.errorCode, r.detail])).toEqual([
+      [1, 400, "chatbotId.notAllow.sendOTO", "dingtalk_oto_not_allowed", "permanent:ChannelSendError"],
+      [2, null, null, null, "ok"],
+    ]);
+    expect(l.listDeliveryAttempts({ intakeId })).toHaveLength(2);
+    expect(code(() => l.recordDeliveryAttempt(deliveryId, { attempt: 3, httpStatus: 42 }))).toBe("INVALID_INPUT");
+  });
+
+  test("terminal deliveries are projected once; a re-queued status card is not a receipt; prune drops attempts", () => {
+    const root = tmp(), l = ledger(root);
+    const { deliveryId, intakeId } = claimOne(l);
+    expect(l.pendingDeliveryTraces(10)).toEqual([]);
+    l.settleDelivery("pump", deliveryId, { status: "sent" });
+    const pending = l.pendingDeliveryTraces(10);
+    expect(pending.map(p => p.delivery.deliveryId)).toEqual([deliveryId]);
+    expect(pending[0]).toMatchObject({ provider: "dingtalk", userId: null, taskId: null });
+    l.markDeliveryTraced(deliveryId);
+    expect(l.pendingDeliveryTraces(10)).toEqual([]);
+    expect(l.findIntakesByReference("inbox-x").map(i => i.intakeId)).toEqual([intakeId]);
+    expect(l.getDelivery(deliveryId)?.deliveryId).toBe(deliveryId);
+    l.recordDeliveryAttempt(deliveryId, { attempt: 1 });
+    l.claimIntake("w", { limit: 5, staleAfterMs: 1e9 });
+    l.settleIntake("w", intakeId, { outcome: "reply" });
+    clock += 10_000;
+    expect(l.prune({ olderThanMs: 5_000 })).toEqual({ intake: 1, deliveries: 1 });
+    expect(l.listDeliveryAttempts({ deliveryId })).toEqual([]);
+  });
+});
+
+describe("generic park (v15)", () => {
+  const park = (l: ChannelTaskLedger, over: Partial<SubmitIntakeInput> = {}, reason?: "unregistered" | `unconnected:${string}`) => {
+    const { intakeId } = l.submitIntake(intake(over));
+    l.claimIntake("w1", { limit: 1, staleAfterMs: 60_000 });
+    l.parkIntake("w1", intakeId, { expiresAt: clock + 1_800_000, ...(reason === undefined ? {} : { reason }) });
+    return intakeId;
+  };
+
+  test("a v14 file with a parked row: parked_at backfilled from updated_at, reason unregistered, resumes 0", () => {
+    const root = tmp(), l = ledger(root);
+    const id = park(l, { messageId: "v15-a" });
+    const plain = l.submitIntake(intake({ messageId: "v15-b" })).intakeId;
+    l.close();
+    const old = new Database(dbPath(root));
+    old.exec("ALTER TABLE intake DROP COLUMN parked_at; ALTER TABLE intake DROP COLUMN park_reason; ALTER TABLE intake DROP COLUMN resume_count; PRAGMA user_version=14");
+    const updated = (old.query("SELECT updated_at FROM intake WHERE intake_id=?").get(id) as { updated_at: number }).updated_at;
+    old.close();
+    const again = ledger(root);
+    expect(again.getIntake(id)).toMatchObject({ outcome: "pending_binding", parkedAt: updated, parkReason: "unregistered", resumeCount: 0 });
+    expect(again.getIntake(plain)).toMatchObject({ parkedAt: null, parkReason: null, resumeCount: 0 });
+    const db = raw(root);
+    expect(db.query("PRAGMA user_version").get()).toEqual({ user_version: 16 });
+    db.close();
+  });
+
+  test("a fresh park records parked_at and the reason; a re-park never overwrites parked_at", () => {
+    const root = tmp(), l = ledger(root);
+    const t0 = clock;
+    const id = park(l, { messageId: "v15-c" });
+    expect(l.getIntake(id)).toMatchObject({ parkedAt: t0, parkReason: "unregistered", resumeCount: 0 });
+    clock += 60_000;
+    const [c] = l.claimParkedIntake("w1", { limit: 5, now: clock });
+    expect(c).toMatchObject({ intakeId: id, parkedAt: t0, resumeCount: 1 });
+    l.parkIntake("w1", id, { expiresAt: clock + 1_800_000, reason: "unconnected:a1" });
+    expect(l.getIntake(id)).toMatchObject({ parkedAt: t0, parkReason: "unconnected:a1" });
+    clock += 60_000;
+  });
+
+  test("claimParkedIntake counts a resume; releasing a row that did not resume gives the count back", () => {
+    const root = tmp(), l = ledger(root);
+    const id = park(l, { messageId: "v15-d" });
+    for (let i = 0; i < 3; i++) {
+      const [c] = l.claimParkedIntake("w1", { limit: 5, now: clock });
+      expect(c!.resumeCount).toBe(1);
+      l.releaseParkedIntake("w1", id);
+      expect(l.getIntake(id)!.resumeCount).toBe(0);
+    }
+    l.claimParkedIntake("w1", { limit: 5, now: clock });
+    l.parkIntake("w1", id, { expiresAt: clock + 1_800_000 });
+    const [again] = l.claimParkedIntake("w1", { limit: 5, now: clock });
+    expect(again!.resumeCount).toBe(2);
+  });
+
+  test("the park reason is validated: unregistered or unconnected:<provider> only", () => {
+    const root = tmp(), l = ledger(root);
+    const ok = park(l, { messageId: "v15-e" }, "unconnected:github-2");
+    expect(l.getIntake(ok)!.parkReason).toBe("unconnected:github-2");
+    for (const [i, reason] of ["unconnected:", "unconnected:A1", "unconnected:" + "a".repeat(33), "registered", "x\ny", ""].entries()) {
+      const { intakeId } = l.submitIntake(intake({ messageId: `v15-bad-${i}` }));
+      l.claimIntake("w1", { limit: 1, staleAfterMs: 60_000 });
+      expect(code(() => l.parkIntake("w1", intakeId, { expiresAt: clock + 1000, reason: reason as never }))).toBe("INVALID_INPUT");
+    }
+  });
+
+  test("expiry keeps the park facts on the view", () => {
+    const root = tmp(), l = ledger(root);
+    const t0 = clock;
+    const id = park(l, { messageId: "v15-f" });
+    const [gone] = l.expireParkedIntake({ now: clock + 1_800_001, limit: 5 });
+    expect(gone).toMatchObject({ intakeId: id, parkedAt: t0, parkReason: "unregistered", resumeCount: 0, reason: "binding_expired" });
   });
 });

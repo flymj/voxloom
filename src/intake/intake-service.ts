@@ -1,4 +1,4 @@
-import type { CodingExecutionMode } from "../domain.ts";
+import type { CodingExecutionMode } from "../coding/task-model.ts";
 import { RuntimeHostError } from "../runtime/runtime-host.ts";
 import {
   DEFAULT_PUBLIC_PATH_POLICY,

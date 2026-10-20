@@ -12,3 +12,6 @@ export function session(pluginId = "fourth", revision = 1): any {
     step: { kind: "device_code", id: stepId, revision, expiresAt: Date.now() + 300000, verificationUrl: "https://example.com/verify", userCode: "CODE-OLD" } };
 }
 export function connected(id = "fourth"): any { return { provider: id, generation: 1, state: "connected", identity: { subjectId: "123", displayName: "Work User", organizationId: null }, checkedAt: null, capabilities: [{ id: "work.read", ready: true, reason: null }] }; }
+/** Plugin rows of the single 工作帐号 table (group header rows are excluded). */
+export const pluginRows = (h: any): any[] => h.page.node.querySelectorAll("tr").filter((tr: any) => tr.dataset.rowId !== undefined && !tr.dataset.rowId.startsWith("group:"));
+export const pluginRow = (h: any, id: string): any => pluginRows(h).find((tr: any) => tr.dataset.rowId === id);

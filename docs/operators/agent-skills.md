@@ -163,5 +163,5 @@ readable, while replay under a different Agent identity is rejected.
 
 Periodic curl/DWS collection still needs a Routine execution profile and KnowLoom
 publication receipts; installing a Skill does not enable scheduled knowledge
-refresh. See [multi-repository tasks](multi-repository-tasks.md) for repository
-bindings and their separate permissions.
+refresh. See [repositories in the Agent workspace](multi-repository-tasks.md) for how
+an Agent works with repositories.

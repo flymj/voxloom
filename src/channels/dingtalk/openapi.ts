@@ -154,14 +154,35 @@ const SAMPLE_FILE_TYPES = new Set([
   "json", "xml", "log", "zip", "rar", "mp3", "wav", "mp4", "mov", "avi",
 ]);
 
+/** The raw provider outcome of a failed call: HTTP status and DingTalk's own error code (a short token, never provider text). */
+export interface DingTalkFailureInfo { httpStatus?: number | undefined; providerCode?: string | undefined }
+
 export class DingTalkDeliveryError extends Error {
+  readonly httpStatus: number | undefined;
+  readonly providerCode: string | undefined;
   constructor(
     readonly classification: "transient" | "permanent",
     message: string,
+    info: DingTalkFailureInfo = {},
   ) {
     super(message);
     this.name = "DingTalkDeliveryError";
+    this.httpStatus = info.httpStatus;
+    this.providerCode = info.providerCode;
   }
+}
+
+export const DINGTALK_OTO_NOT_ALLOWED = "chatbotId.notAllow.sendOTO";
+const PROVIDER_CODE = /^[A-Za-z0-9_.:-]{1,80}$/u;
+/** HTTP status and raw DingTalk `code` of a response; the code is kept only when it is a plain token. */
+export function failureInfo(response: { status: number; payload: Record<string, unknown> }): DingTalkFailureInfo {
+  const raw = response.payload.code;
+  const code = typeof raw === "string" || typeof raw === "number" ? String(raw).trim() : "";
+  return { httpStatus: response.status, ...(PROVIDER_CODE.test(code) ? { providerCode: code } : {}) };
+}
+/** A card the bot may not send one-to-one is permanent; every other card failure may be retried. */
+function cardClassification(response: { status: number; payload: Record<string, unknown> }): "transient" | "permanent" {
+  return failureInfo(response).providerCode === DINGTALK_OTO_NOT_ALLOWED ? "permanent" : "transient";
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -346,6 +367,7 @@ export class DingTalkOpenApi implements DingTalkOpenApiPort {
           ? "transient"
           : "permanent",
         describeFailure("DingTalk proactive file send", response),
+        failureInfo(response),
       );
     }
     return receipt;
@@ -381,8 +403,9 @@ export class DingTalkOpenApi implements DingTalkOpenApiPort {
       stringList(response.payload.flowControlledStaffIdList).length > 0
     ) {
       throw new DingTalkDeliveryError(
-        response.payload.code === "chatbotId.notAllow.sendOTO" ? "permanent" : "transient",
+        response.payload.code === DINGTALK_OTO_NOT_ALLOWED ? "permanent" : "transient",
         describeFailure("DingTalk proactive direct send", response),
+        failureInfo(response),
       );
     }
     return receipt;
@@ -510,6 +533,7 @@ export class DingTalkOpenApi implements DingTalkOpenApiPort {
       throw new DingTalkDeliveryError(
         "transient",
         describeFailure("DingTalk task card creation", created),
+        failureInfo(created),
       );
     }
     return { outTrackId: input.streamId, created: true };
@@ -541,6 +565,7 @@ export class DingTalkOpenApi implements DingTalkOpenApiPort {
       throw new DingTalkDeliveryError(
         "transient",
         describeFailure("DingTalk task card delivery", delivered),
+        failureInfo(delivered),
       );
     }
     return input.streamId;
@@ -629,8 +654,9 @@ export class DingTalkOpenApi implements DingTalkOpenApiPort {
     });
     if ((created.status !== 200 || created.payload.success === false) && !isDuplicateCardInstance(created.payload)) {
       throw new DingTalkDeliveryError(
-        "transient",
+        cardClassification(created),
         describeFailure("DingTalk finalized card creation", created),
+        failureInfo(created),
       );
     }
     const delivered = await this.#post(
@@ -665,8 +691,9 @@ export class DingTalkOpenApi implements DingTalkOpenApiPort {
       deliveries.some((item) => isRecord(item) && item.success !== true)
     ) {
       throw new DingTalkDeliveryError(
-        "transient",
+        cardClassification(delivered),
         describeFailure("DingTalk finalized card delivery", delivered),
+        failureInfo(delivered),
       );
     }
     const streamed = await this.#put(
@@ -690,6 +717,7 @@ export class DingTalkOpenApi implements DingTalkOpenApiPort {
       throw new DingTalkDeliveryError(
         "transient",
         describeFailure("DingTalk finalized card content update", streamed),
+        failureInfo(streamed),
       );
     }
     return input.responseId;

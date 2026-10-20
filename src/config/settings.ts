@@ -19,7 +19,6 @@ export const DEFAULT_CODING_BRIEF_TIMEOUT_MS = 30_000;
 export const DEFAULT_CODING_BRIEF_SETTLEMENT_MARGIN_MS = 5_000;
 export const DEFAULT_MAX_CONCURRENT_INBOX = 4;
 export const MAX_CONCURRENT_INBOX = 32;
-export const MAX_CHANNEL_TASK_USERS = 100;
 
 export const KNOWLEDGE_SOURCE_ID_PATTERN = /^[a-z0-9][a-z0-9-]{0,63}$/u;
 export const MAX_KNOWLEDGE_SOURCES = 32;
@@ -77,7 +76,8 @@ export const MAX_MCP_SERVERS = 32;
 export const DEFAULT_MCP_TIMEOUT_MS = 30_000;
 const MAX_MCP_HEADERS = 16;
 const MAX_MCP_TOOL_PATTERNS = 64;
-const FORBIDDEN_MCP_HEADERS = new Set([
+export const MAX_MCP_SECRET_HEADERS = 8;
+export const FORBIDDEN_MCP_HEADERS = new Set([
   "authorization",
   "proxy-authorization",
   "cookie",
@@ -129,9 +129,16 @@ const mcpUrlSchema = (what: string) =>
 const mcpToolPatternSchema = z.string().min(1).max(128).regex(/^[A-Za-z0-9_.:*-]+$/u);
 const mcpToolPatternsSchema = z.array(mcpToolPatternSchema).max(MAX_MCP_TOOL_PATTERNS);
 
+export const MCP_TOOL_LEVELS = ["read", "write", "high"] as const;
+const mcpToolLevelsSchema = z
+  .record(z.string().min(1).max(128).regex(/^[A-Za-z0-9_.:-]+$/u), z.enum(MCP_TOOL_LEVELS))
+  .refine((levels) => Object.keys(levels).length <= MAX_MCP_TOOL_PATTERNS, "too many tool level overrides");
+
 const mcpAuthSchema = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("none") }).strict(),
   z.object({ kind: z.literal("bearer") }).strict(),
+  /** Secret request headers only (names in `secretHeaderNames`, values in the credential store). */
+  z.object({ kind: z.literal("headers") }).strict(),
   z
     .object({
       kind: z.literal("oauth"),
@@ -168,6 +175,20 @@ const mcpHeadersSchema = z
     }
   });
 
+/** Names of the secret request headers; the values live in the credential store (`mcp:<id>`), never in settings. */
+const mcpSecretHeaderNamesSchema = z
+  .array(z.string())
+  .superRefine((names, context) => {
+    if (names.length > MAX_MCP_SECRET_HEADERS) context.addIssue({ code: "custom", message: "too many MCP secret headers" });
+    const seen = new Set<string>();
+    for (const name of names) {
+      if (!/^[A-Za-z0-9!#$%&'*+.^_`|~-]{1,64}$/u.test(name)) context.addIssue({ code: "custom", message: "MCP secret header name is invalid" });
+      else if (FORBIDDEN_MCP_HEADERS.has(name.toLowerCase())) context.addIssue({ code: "custom", message: `MCP header ${name} is managed by VoxLoom` });
+      if (seen.has(name.toLowerCase())) context.addIssue({ code: "custom", message: `duplicate MCP secret header ${name}` });
+      seen.add(name.toLowerCase());
+    }
+  });
+
 const mcpServerSchema = z
   .object({
     serverId: z.string().regex(MCP_SERVER_ID_PATTERN),
@@ -176,13 +197,17 @@ const mcpServerSchema = z
     transport: z.literal("streamable-http").default("streamable-http"),
     auth: mcpAuthSchema.default({ kind: "none" }),
     headers: mcpHeadersSchema.optional(),
+    secretHeaderNames: mcpSecretHeaderNamesSchema.optional(),
     timeoutMs: z.number().int().min(1_000).max(300_000).default(DEFAULT_MCP_TIMEOUT_MS),
     readOnly: z.boolean().default(true),
     tools: z
       .object({
         allow: mcpToolPatternsSchema.optional(),
         deny: mcpToolPatternsSchema.optional(),
+        /** Legacy glob input: forces at least the `write` level. New writes use `levels`. */
         confirm: mcpToolPatternsSchema.optional(),
+        /** Exact tool name -> user override of the annotation-derived level. */
+        levels: mcpToolLevelsSchema.optional(),
       })
       .strict()
       .optional(),
@@ -197,6 +222,18 @@ const mcpServerSchema = z
   })
   .strict()
   .superRefine((server, context) => {
+    const secrets = server.secretHeaderNames ?? [];
+    if (secrets.length > 0 && server.auth.kind !== "bearer" && server.auth.kind !== "headers") {
+      context.addIssue({ code: "custom", message: "secret headers need bearer or headers authentication" });
+    }
+    if (server.auth.kind === "headers" && secrets.length === 0) {
+      context.addIssue({ code: "custom", message: "headers authentication needs at least one secret header name" });
+    }
+    const plain = new Set(Object.keys(server.headers ?? {}).map((name) => name.toLowerCase()));
+    for (const name of secrets) {
+      if (plain.has(name.toLowerCase())) context.addIssue({ code: "custom", message: `MCP header ${name} is both plain and secret` });
+    }
+    if (server.profile === "knowloom" && secrets.length > 0) context.addIssue({ code: "custom", message: "a knowloom MCP server takes no secret headers" });
     if (server.profile !== "knowloom") return;
     if (server.auth.kind !== "bearer") context.addIssue({ code: "custom", message: "a knowloom MCP server uses bearer authentication" });
     if (!server.readOnly) context.addIssue({ code: "custom", message: "a knowloom MCP server is read-only" });
@@ -241,10 +278,31 @@ const mcpServerListSchema = z
   .refine((items) => items.filter((item) => item.profile !== "knowloom").length <= MAX_MCP_SERVERS, "too many MCP servers")
   .refine((items) => items.filter((item) => item.profile === "knowloom").length <= MAX_KNOWLEDGE_SOURCES, "too many knowledge sources");
 
+/** Validate and normalize one MCP server entry (URL rules, auth, timeout) without touching settings. Throws ZodError. */
+export function parseMcpServerConfig(input: unknown): McpServerConfig { return mcpServerSchema.parse(input); }
 export type McpServerConfig = z.output<typeof mcpServerSchema>;
 export type McpServerInput = z.input<typeof mcpServerSchema>;
 
 export const MAX_SKILL_ROOTS = 16;
+/** Hosts a Skill link (git, archive, raw SKILL.md) may point at; operator-configured, platform scope. */
+export const DEFAULT_SKILL_SOURCE_HOSTS: readonly string[] = ["github.com", "gitlab.com", "code.alibaba-inc.com"];
+export const MAX_SKILL_SOURCE_HOSTS = 32;
+const skillSourceHostSchema = z.string().max(253).regex(/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$/u, "skill source hosts are lowercase hostnames");
+const skillSourceHostsSchema = z.array(skillSourceHostSchema).max(MAX_SKILL_SOURCE_HOSTS)
+  .refine((items) => new Set(items).size === items.length, "skill source hosts must be unique");
+
+/** Hosts the Agent's shell may clone from / push to (R12); same shape and validation as the Skill source hosts. */
+export const DEFAULT_GIT_HOSTS: readonly string[] = ["github.com", "gitlab.com", "code.alibaba-inc.com"];
+export const MAX_GIT_HOSTS = 32;
+const gitHostsSchema = z.array(skillSourceHostSchema).max(MAX_GIT_HOSTS)
+  .refine((items) => new Set(items).size === items.length, "git hosts must be unique");
+/** Repository checkouts under each Agent home's `projects/` are pruned by age and total size (R12). */
+export const DEFAULT_REPO_CACHE = { maxBytes: 20 * 1024 ** 3, maxAgeDays: 30 } as const;
+const repoCacheSchema = z.object({
+  maxBytes: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER),
+  maxAgeDays: z.number().int().min(0).max(36_500),
+}).strict();
+export type RepoCacheSetting = z.output<typeof repoCacheSchema>;
 
 const skillRootSchema = z
   .object({
@@ -264,6 +322,23 @@ const agentCallLimitsSchema = z
     maxDepth: z.number().int().min(1).max(4).default(2),
   })
   .strict();
+
+/** R2: a DingTalk staff identity on a trusted connection becomes an account on first contact; the cap counts auto-created accounts per corporation. */
+const isolationSchema = z
+  .object({
+    mode: z.enum(["shared_host", "dedicated_executors"]).default("shared_host"),
+    localExecution: z.enum(["allowed", "disabled"]).default("allowed"),
+  })
+  .strict();
+
+const dingtalkAutoProvisionSchema = z
+  .object({
+    enabled: z.boolean().default(true),
+    maxAccountsPerCorp: z.number().int().min(1).max(1_000_000).nullable().default(null),
+  })
+  .strict();
+
+export type DingTalkAutoProvisionSetting = z.output<typeof dingtalkAutoProvisionSchema>;
 
 export type AgentCallLimitsSetting = z.output<typeof agentCallLimitsSchema>;
 
@@ -293,9 +368,8 @@ const settingsSchema = z
       .min(1)
       .max(MAX_CONCURRENT_INBOX)
       .default(DEFAULT_MAX_CONCURRENT_INBOX),
-    webAccessEnabled: z.boolean().default(false),
+    webAccessEnabled: z.boolean().default(true),
     workspaceWriteWithoutSandbox: z.boolean().default(false),
-    personalRunEventStreaming: z.boolean().default(true),
     /**
      * Legacy key. Read forever, but migrated into `mcpServers` (profile `knowloom`) as soon as it is read, and never
      * written back. In a read result it is the derived view of the `knowloom`-profile servers.
@@ -320,27 +394,22 @@ const settingsSchema = z
       .default([])
       .refine((items) => new Set(items.map((item) => item.id)).size === items.length, "skill root ids must be unique")
       .refine((items) => new Set(items.map((item) => item.path)).size === items.length, "skill root paths must be unique"),
+    /** Platform whitelist of hosts Skill links may use (git, archive, raw SKILL.md, redirects). Workers receive the platform value. */
+    skillSourceHosts: skillSourceHostsSchema.default([...DEFAULT_SKILL_SOURCE_HOSTS]),
+    /** Platform whitelist of git hosts a run's shell may clone from or push to; local paths and `file://` are always allowed. Workers receive the platform value. */
+    gitHosts: gitHostsSchema.default([...DEFAULT_GIT_HOSTS]),
+    /** Repository checkout cache limits under each Agent home's `projects/` (LRU by last access). */
+    repoCache: repoCacheSchema.default({ ...DEFAULT_REPO_CACHE }),
     /**
-     * Admission policy of channel (DingTalk) private tasks: the account user ids allowed to start tasks from a chat.
-     * Legacy accounts without a database permission use this list. New accounts have transactional default grants. Lowercase UUIDs.
+     * Operator isolation (R7, D5). `shared_host`: every admitted sender runs on this host. `dedicated_executors`: the multi-user
+     * deployment shape; DingTalk private tasks are admitted only while every technical gate holds (see channel-admission.ts).
+     * `localExecution: disabled` forbids every model-controlled write or command in processes under the administrator's OS
+     * account. Mode is read on every decision; localExecution is read once at process start.
      */
-    channelTaskUsers: z
-      .array(z.string().regex(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u))
-      .max(MAX_CHANNEL_TASK_USERS)
-      .default([])
-      .refine((items) => new Set(items).size === items.length, "channel task users must be unique"),
-    /**
-     * Multi-user mode: `disabled` forbids every model-controlled write or command in processes running under
-     * the administrator's OS account (read-only conversation runs and no coding executors). Read once at start.
-     */
-    localExecution: z.enum(["allowed", "disabled"]).default("allowed"),
-    /**
-     * Who may start channel private tasks: `allowlist` (default) uses `channelTaskUsers`; `bound_users` admits any bound,
-     * enabled user but only while every multi-user gate holds (see channel-admission.ts). Read on every decision.
-     */
-    channelTaskAccess: z.enum(["allowlist", "bound_users"]).default("allowlist"),
+    isolation: isolationSchema.default({ mode: "shared_host", localExecution: "allowed" }),
     /** Global agent_call limits (per task); a team policy can only tighten them. Hard ceilings live in agent-call-limits.ts. */
     agentCallLimits: agentCallLimitsSchema.default({ maxChildrenPerTask: 6, maxDepth: 2 }),
+    dingtalkAutoProvision: dingtalkAutoProvisionSchema.default({ enabled: true, maxAccountsPerCorp: null }),
   })
   .strict();
 
@@ -379,6 +448,59 @@ function migrateKnowledgeSources(settings: VoxLoomSettings, createdAt: () => str
   return { ...settings, mcpServers, knowledgeSources: knowledgeSourcesOf(mcpServers) };
 }
 
+/**
+ * Keys removed by earlier slices, tolerated in existing files and dropped on the next write. R1: `personalRunEventStreaming`
+ * (always on). R7: `channelTaskAccess` / `channelTaskUsers` (the account's task-permission row is the only source; the user list is
+ * migrated into rows by {@link migrateLegacyChannelTaskUsers}) and the top-level `localExecution`, which moves under `isolation`.
+ * A legacy `bound_users` becomes `isolation.mode = dedicated_executors`, so its technical gates are not silently lost.
+ */
+function foldLegacyKeys(payload: Record<string, unknown>): void {
+  delete payload.personalRunEventStreaming;
+  const isObject = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === "object" && !Array.isArray(value);
+  const isolation = isObject(payload.isolation) ? { ...payload.isolation } : {};
+  if (payload.localExecution !== undefined && isolation.localExecution === undefined) isolation.localExecution = payload.localExecution;
+  if (payload.channelTaskAccess === "bound_users" && isolation.mode === undefined) isolation.mode = "dedicated_executors";
+  if (Object.keys(isolation).length > 0) payload.isolation = isolation;
+  delete payload.localExecution;
+  delete payload.channelTaskAccess;
+  delete payload.channelTaskUsers;
+}
+
+/** The pre-R7 `channelTaskUsers` ids still present in settings.json (empty once a write has dropped the key). */
+export function readLegacyChannelTaskUsers(paths: VoxLoomPaths): string[] {
+  const path = settingsPath(paths);
+  if (!existsSync(path)) return [];
+  try {
+    const payload = JSON.parse(readFileSync(path, "utf8")) as unknown;
+    const users = payload !== null && typeof payload === "object" ? (payload as Record<string, unknown>).channelTaskUsers : undefined;
+    return Array.isArray(users) ? [...new Set(users.filter((id): id is string => typeof id === "string").map((id) => id.toLowerCase()))] : [];
+  } catch { return []; }
+}
+
+/**
+ * R7: fold the legacy `channelTaskUsers` list into the account store. Every listed account that has no task-permission row gets an
+ * enabled one; an existing row (either value) is never touched. Then the key is dropped by rewriting settings.json. Idempotent:
+ * with the key gone it reads nothing. Returns the number of rows created.
+ */
+export function migrateLegacyChannelTaskUsers(paths: VoxLoomPaths, accounts: {
+  getUser(userId: string): unknown | null;
+  channelTaskPermission(userId: string): boolean | null;
+  setChannelTaskPermission(userId: string, enabled: boolean): void;
+}): number {
+  const legacy = readLegacyChannelTaskUsers(paths);
+  if (legacy.length === 0) return 0;
+  let created = 0;
+  for (const userId of legacy) {
+    try {
+      if (accounts.getUser(userId) === null || accounts.channelTaskPermission(userId) !== null) continue;
+      accounts.setChannelTaskPermission(userId, true);
+      created += 1;
+    } catch { /* an unknown or malformed id cannot hold a row */ }
+  }
+  writeSettings(paths, {});
+  return created;
+}
+
 export function readSettings(paths: VoxLoomPaths): VoxLoomSettings {
   const path = settingsPath(paths);
   if (!existsSync(path)) return settingsSchema.parse({});
@@ -388,6 +510,7 @@ export function readSettings(paths: VoxLoomPaths): VoxLoomSettings {
   } catch {
     throw new Error("VoxLoom settings file is invalid JSON");
   }
+  if (payload !== null && typeof payload === "object" && !Array.isArray(payload)) foldLegacyKeys(payload as Record<string, unknown>);
   const parsed = settingsSchema.safeParse(payload);
   if (!parsed.success) throw new Error("VoxLoom settings file is invalid");
   // Legacy entries have no creation time; the settings file's own is the best stand-in and is stable across reads.
@@ -403,15 +526,19 @@ export function writeSettings(
     maxConcurrentInbox?: number | undefined;
     webAccessEnabled?: boolean | undefined;
     workspaceWriteWithoutSandbox?: boolean | undefined;
-    personalRunEventStreaming?: boolean | undefined;
     knowledgeSources?: KnowledgeSourceSetting[] | undefined;
     mcpServers?: McpServerInput[] | undefined;
-    channelTaskUsers?: string[] | undefined;
-    localExecution?: "allowed" | "disabled" | undefined;
-    channelTaskAccess?: "allowlist" | "bound_users" | undefined;
+    /** Partial: only the named field changes. */
+    isolation?: { mode?: "shared_host" | "dedicated_executors" | undefined; localExecution?: "allowed" | "disabled" | undefined } | undefined;
     skillRoots?: SkillRootSetting[] | undefined;
+    skillSourceHosts?: string[] | undefined;
+    gitHosts?: string[] | undefined;
+    /** Partial: only the named field changes. */
+    repoCache?: { maxBytes?: number | undefined; maxAgeDays?: number | undefined } | undefined;
     /** Partial: only the named limit changes. */
     agentCallLimits?: { maxChildrenPerTask?: number | undefined; maxDepth?: number | undefined } | undefined;
+    /** Partial: only the named field changes; `maxAccountsPerCorp: null` removes the cap. */
+    dingtalkAutoProvision?: { enabled?: boolean | undefined; maxAccountsPerCorp?: number | null | undefined } | undefined;
   },
   options: SkillRootValidationOptions = {},
 ): VoxLoomSettings {
@@ -434,9 +561,6 @@ export function writeSettings(
   }
   if (patch.workspaceWriteWithoutSandbox !== undefined) {
     next.workspaceWriteWithoutSandbox = patch.workspaceWriteWithoutSandbox;
-  }
-  if (patch.personalRunEventStreaming !== undefined) {
-    next.personalRunEventStreaming = patch.personalRunEventStreaming;
   }
   if (patch.knowledgeSources !== undefined) {
     // Legacy patch: replaces the set of knowloom-profile servers; every other MCP server is untouched.
@@ -461,14 +585,11 @@ export function writeSettings(
     // Parsed here so defaults and URL normalization apply before the whole document is validated.
     next.mcpServers = mcpServerListSchema.parse(patch.mcpServers);
   }
-  if (patch.channelTaskUsers !== undefined) {
-    next.channelTaskUsers = patch.channelTaskUsers;
-  }
-  if (patch.localExecution !== undefined) {
-    next.localExecution = patch.localExecution;
-  }
-  if (patch.channelTaskAccess !== undefined) {
-    next.channelTaskAccess = patch.channelTaskAccess;
+  if (patch.isolation !== undefined) {
+    next.isolation = isolationSchema.parse({
+      ...current.isolation,
+      ...Object.fromEntries(Object.entries(patch.isolation).filter(([, value]) => value !== undefined)),
+    });
   }
   if (patch.agentCallLimits !== undefined) {
     next.agentCallLimits = {
@@ -476,11 +597,29 @@ export function writeSettings(
       ...Object.fromEntries(Object.entries(patch.agentCallLimits).filter(([, value]) => value !== undefined)),
     };
   }
+  if (patch.dingtalkAutoProvision !== undefined) {
+    next.dingtalkAutoProvision = dingtalkAutoProvisionSchema.parse({
+      ...current.dingtalkAutoProvision,
+      ...Object.fromEntries(Object.entries(patch.dingtalkAutoProvision).filter(([, value]) => value !== undefined)),
+    });
+  }
   if (patch.skillRoots !== undefined) {
     // Replaces the whole list. Throws SkillRootError (code + row index) before anything is written.
     const roots = z.array(skillRootSchema).max(MAX_SKILL_ROOTS).parse(patch.skillRoots);
     assertSkillRoots(paths.root, roots, options);
     next.skillRoots = roots;
+  }
+  if (patch.skillSourceHosts !== undefined) {
+    next.skillSourceHosts = skillSourceHostsSchema.parse(patch.skillSourceHosts.map((host) => host.trim().toLowerCase()));
+  }
+  if (patch.gitHosts !== undefined) {
+    next.gitHosts = gitHostsSchema.parse(patch.gitHosts.map((host) => host.trim().toLowerCase()));
+  }
+  if (patch.repoCache !== undefined) {
+    next.repoCache = repoCacheSchema.parse({
+      ...current.repoCache,
+      ...Object.fromEntries(Object.entries(patch.repoCache).filter(([, value]) => value !== undefined)),
+    });
   }
   next.knowledgeSources = knowledgeSourcesOf(next.mcpServers);
   const validated = settingsSchema.parse(next);

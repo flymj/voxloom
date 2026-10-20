@@ -37,21 +37,23 @@ test("autoScroll false leaves the viewport alone without changing form saves", a
   h.dispose();
 });
 
-test("manual settings editors still reveal themselves", async () => {
-  // The auto-mounted integrations form is now covered in personal-account.test.ts.
+test("manual settings editors open in a drawer and the runtime form is inline", async () => {
+  // The auto-mounted integrations form moved to 设置 (secret drawers); account has none.
   const h = await featureHarness("./features/settings/index.ts", "createSettingsPage", async path => {
     if (path === "/models") return { providers: {}, catalog: {} };
     return {};
-  });
+  }, true);
   const click = async (label: string) => { h.button(label).click(); await flush(); };
   await h.page.refresh(); await click("添加供应商");
-  expect(h.byId("provider").scrollIntoViewCalls).toEqual([{ connected: true, options: { block: "start", behavior: "smooth" } }]);
+  const drawerOf = () => h.document.body.querySelector(".vl-drawer");
+  expect(drawerOf()!.querySelector("#provider")).not.toBeNull(); expect(h.byId("provider").scrollIntoViewCalls).toEqual([]);
   await click("添加模型");
-  expect(h.byId("model").scrollIntoViewCalls).toHaveLength(1);
+  expect(drawerOf()!.querySelector("#model")).not.toBeNull(); expect(h.document.getElementById("provider")).toBeNull();
   await click("运行设置");
-  expect(h.byId("settings").scrollIntoViewCalls).toHaveLength(1);
+  expect(drawerOf()).toBeNull(); expect(h.page.node.querySelector("#settings")).not.toBeNull();
   h.dispose();
 });
+
 
 test("feature form keeps credentials write-only and submits one captured draft", async () => {
   const h = await form();
@@ -359,5 +361,27 @@ test("a section without checkboxes offers no bulk actions and no filter", async 
   expect(h.page.node.querySelectorAll("button").filter((b: TestNode) => b.textContent === "全选" || b.textContent === "清空")).toHaveLength(0);
   expect(h.page.node.querySelectorAll("input[type=search]")).toHaveLength(0);
   expect(repoCount(h)).toBe("已授权 1 / 2");
+  h.dispose();
+});
+
+test("fold groups the marked fields in one collapsed section placed after the plain ones; its summary follows the values and a save error opens it", async () => {
+  const definition = { id: "fold-form", title: "折叠", fields: [
+    { key: "name", label: "名称", required: true }, { key: "mode", label: "模式", kind: "select", options: [["a", "甲"], ["b", "乙"]], fold: "advanced" },
+    { key: "note", label: "备注", fold: "advanced" }, { key: "last", label: "最后" },
+  ], folds: { advanced: { title: "高级", summary: (v: Record<string, string>) => `模式 ${v.mode} · ${v.note || "无备注"}` } },
+    initial: { name: "n", mode: "a", note: "", last: "l" }, validate: (v: Record<string, string>) => v.note === "bad" ? "备注无效" : null, submit: async () => ({}) };
+  const h = await featureHarness("./ui/feature-form.ts", "createFeatureForm", async () => ({}), false, [definition]);
+  await flush();
+  const fold = h.page.node.querySelectorAll(".vl-fold")[0] as TestNode;
+  expect(h.page.node.querySelectorAll(".vl-fold")).toHaveLength(1);
+  expect(fold.className).not.toContain("open");
+  const inside = (id: string) => fold.querySelectorAll("*").some((n: TestNode) => n.id === id);
+  expect(inside("fold-form-mode")).toBe(true); expect(inside("fold-form-note")).toBe(true);
+  expect(inside("fold-form-name")).toBe(false); expect(inside("fold-form-last")).toBe(false);
+  expect(fold.querySelectorAll(".vl-fold-head")[0]!.textContent).toContain("高级 · 模式 a · 无备注");
+  h.input("fold-form-note", "bad");
+  expect(fold.querySelectorAll(".vl-fold-head")[0]!.textContent).toContain("模式 a · bad");
+  h.button("保存").click(); await flush();
+  expect(fold.className).toContain("open"); expect(h.page.node.textContent).toContain("备注无效");
   h.dispose();
 });

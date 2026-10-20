@@ -18,7 +18,7 @@ afterEach(() => {
   }
 });
 
-test("captures effective coding authorization in the deployment continuity digest", () => {
+test("captures effective Agent and installation configuration in the deployment continuity digest", () => {
   const dataDir = mkdtempSync(join(tmpdir(), "voxloom-continuity-data-"));
   const codeRoot = mkdtempSync(join(tmpdir(), "voxloom-continuity-code-"));
   roots.push(dataDir, codeRoot);
@@ -29,7 +29,6 @@ test("captures effective coding authorization in the deployment continuity diges
     displayName: "Builder",
     instructions: "Build safely.",
     modelId: "fixture:model",
-    capabilityPacks: ["assistant"],
   });
   registry.createConnection({
     connectionId: "connection-1",
@@ -60,38 +59,31 @@ test("captures effective coding authorization in the deployment continuity diges
     rootPath: join(codeRoot, "repo"),
   });
   const agentV2 = registry.updateAgent(agentV1.agentId, agentV1.revision, {
-    capabilityPacks: ["assistant", "coding"],
-    codingExecutionMode: "background",
+    instructions: "Build safely.",
   });
   const installationV2 = registry.rebindInstallation(
     installationV1.installationId,
     agentV2.agentId,
     installationV1.revision,
-    { codingWorkspaceId: codingWorkspace.codingWorkspaceId },
+    {},
   );
   const configuredDigest = registryContinuityDigest(registryPath);
   const snapshot = registryContinuitySnapshot(registryPath);
 
   expect(configuredDigest).not.toBe(initialDigest);
+  // R12: repository bindings and coding workspaces are no longer part of the effective configuration.
+  expect(snapshot).not.toHaveProperty("codingWorkspaces");
+  expect(snapshot.installations[0]).not.toHaveProperty("repositoryBindings");
+  expect(snapshot.installations[0]).not.toHaveProperty("codingWorkspaceId");
   expect(snapshot).toMatchObject({
     agents: [{
       agentId: agentV2.agentId,
-      capabilityPacks: ["assistant", "coding"],
-      codingExecutionMode: "background",
       enabled: true,
       instructions: "Build safely.",
       revision: agentV2.revision,
     }],
-    codingWorkspaces: [{
-      codingWorkspaceId: codingWorkspace.codingWorkspaceId,
-      displayName: "voxloom",
-      enabled: true,
-      revision: codingWorkspace.revision,
-      rootPath: codingWorkspace.rootPath,
-    }],
     installations: [{
       agentId: agentV2.agentId,
-      codingWorkspaceId: codingWorkspace.codingWorkspaceId,
       enabled: true,
       installationId: installationV2.installationId,
       revision: installationV2.revision,
@@ -110,7 +102,6 @@ test("preserves the continuity digest while upgrading a schema v26 registry", ()
     displayName: "Legacy assistant",
     instructions: "Answer from the bound knowledge base.",
     modelId: "fixture:model",
-    capabilityPacks: ["assistant"],
     knowloomKb: "legacy-kb",
   });
   registry.close();
@@ -147,7 +138,6 @@ test("prints the registry continuity digest for deployment scripts", () => {
     displayName: "Assistant",
     instructions: "Answer.",
     modelId: "fixture:model",
-    capabilityPacks: ["assistant"],
   });
   registry.close();
 
@@ -177,11 +167,10 @@ test("rejects a deployment when effective registry configuration changed", () =>
     displayName: "Assistant",
     instructions: "Answer.",
     modelId: "fixture:model",
-    capabilityPacks: ["assistant"],
   });
   const expectedDigest = registryContinuityDigest(registryPath);
   registry.updateAgent(agent.agentId, agent.revision, {
-    capabilityPacks: ["assistant", "coding"],
+    instructions: "Answer differently.",
   });
   registry.close();
 
@@ -201,4 +190,63 @@ test("rejects a deployment when effective registry configuration changed", () =>
   expect(result.stderr.toString()).toContain(
     "effective registry configuration changed during deployment",
   );
+});
+
+test("R6-1: sharing is part of the snapshot and survives the v70 -> v71 upgrade with an identical digest", () => {
+  const dataDir = mkdtempSync(join(tmpdir(), "voxloom-continuity-v70-"));
+  roots.push(dataDir);
+  const registryPath = join(dataDir, "registry.sqlite");
+  const registry = Registry.open(registryPath);
+  const agent = registry.createAgent({ displayName: "Helper", instructions: "x", modelId: "fixture:model" });
+  registry.createConnection({ connectionId: "c1", displayName: "DingTalk", clientId: "app-1", robotCode: "robot-1", secretRef: "dingtalk/c1", secretGeneration: 1 });
+  registry.discover({ provider: "dingtalk", connectionId: "c1", conversationId: "g1", conversationKind: "group", displayName: "G", seenAt: 1 });
+  const installation = registry.bindGroup("c1", "g1", agent.agentId, null);
+  registry.setInstallationSharedMcp(installation.installationId, [{
+    serverId: "crm", tools: [{ name: "lookup", access: "read" }, { name: "submit", access: "write" }], fingerprint: "fp", confirmedAt: 42,
+  }], installation.revision);
+  const shared = registryContinuitySnapshot(registryPath).installations[0]!;
+  expect(shared.shareSource!.accountId).toBeNull();
+  expect(shared.shareSource!.mcp[0]!.tools.map(tool => [tool.name, tool.confirmedLevel])).toEqual([["lookup", "read"], ["submit", "write"]]);
+  registry.close();
+
+  // back to a v70 database: only the legacy columns carry the share
+  const legacy = new Database(registryPath);
+  legacy.exec("ALTER TABLE installations DROP COLUMN share_source_json; UPDATE schema_meta SET version=70 WHERE singleton=1;");
+  legacy.close();
+  const beforeUpgrade = registryContinuityDigest(registryPath);
+  const legacySnapshot = registryContinuitySnapshot(registryPath).installations[0]!.shareSource;
+  expect(legacySnapshot!.mcp[0]!.tools).toEqual(shared.shareSource!.mcp[0]!.tools); // the old columns fold into the same shape
+  Registry.open(registryPath).close();
+  expect(registryContinuityDigest(registryPath)).toBe(beforeUpgrade);
+  expect(registryContinuitySnapshot(registryPath).installations[0]!.shareSource).toEqual(legacySnapshot);
+});
+
+test("GitLab shared-only legacy data retains its routing flag and continuity digest on migration", () => {
+  const dataDir = mkdtempSync(join(tmpdir(), "voxloom-continuity-v70-"));
+  roots.push(dataDir);
+  const registryPath = join(dataDir, "registry.sqlite");
+  const registry = Registry.open(registryPath);
+  const agent = registry.createAgent({ displayName: "Helper", instructions: "x", modelId: "fixture:model" });
+  registry.createConnection({ connectionId: "c1", displayName: "DingTalk", clientId: "app-1", robotCode: "robot-1", secretRef: "dingtalk/c1", secretGeneration: 1 });
+  registry.discover({ provider: "dingtalk", connectionId: "c1", conversationId: "g1", conversationKind: "group", displayName: "G", seenAt: 1 });
+  const installation = registry.bindGroup("c1", "g1", agent.agentId, null);
+  registry.setInstallationSharedMcp(installation.installationId, [{
+    serverId: "crm", tools: [{ name: "lookup", access: "read" }, { name: "submit", access: "write" }], fingerprint: "fp", confirmedAt: 42,
+  }], installation.revision);
+  const shared = registryContinuitySnapshot(registryPath).installations[0]!;
+  expect(shared.shareSource!.accountId).toBeNull();
+  expect(shared.shareSource!.mcp[0]!.tools.map(tool => [tool.name, tool.confirmedLevel])).toEqual([["lookup", "read"], ["submit", "write"]]);
+  registry.close();
+
+  // back to a v70 database: only the legacy columns carry the share
+  const legacy = new Database(registryPath);
+  legacy.exec("ALTER TABLE installations DROP COLUMN share_source_json; UPDATE installations SET group_share_mode='mcp_shared_only'; UPDATE schema_meta SET version=70 WHERE singleton=1;");
+  legacy.close();
+  const beforeUpgrade = registryContinuityDigest(registryPath);
+  const legacySnapshot = registryContinuitySnapshot(registryPath).installations[0]!.shareSource;
+  expect(legacySnapshot).toMatchObject({ sharedOnly: true });
+  expect(legacySnapshot!.mcp[0]!.tools).toEqual(shared.shareSource!.mcp[0]!.tools); // the old columns fold into the same shape
+  Registry.open(registryPath).close();
+  expect(registryContinuityDigest(registryPath)).toBe(beforeUpgrade);
+  expect(registryContinuitySnapshot(registryPath).installations[0]!.shareSource).toEqual(legacySnapshot);
 });

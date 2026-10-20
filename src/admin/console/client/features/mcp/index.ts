@@ -1,257 +1,239 @@
 import type { FeatureContext, FeaturePage } from "../types.ts";
-import { ApiError } from "../../core/errors.ts";
-import { button, el, note, status, tableScroll } from "../../ui/dom.ts";
-import { createFeatureForm, type FormValues } from "../../ui/feature-form.ts";
-import { SERVER_ID, errorInfo, TEST_REASONS, authLabel, filterSummary, hostOf, lines, parseHeaders, parseServers, parseTest, type McpServer, type McpTestOutcome } from "./model.ts";
+import { button, el } from "../../ui/dom.ts";
+import { dataTable, emptyState, errorBar, masterDetail, pageShell, relativeTime, statusBadge, toast, type MenuItem } from "../../ui/index.ts";
+import { isCancelled, putServer, serverPath } from "./actions.ts";
+import type { CredentialPartRef } from "./credential-lines.ts";
+import { openCredentialDrawer } from "./credential-drawer.ts";
+import { renderDetail, statusView, type ToolsState } from "./detail.ts";
+import { openServerDrawer } from "./form-drawer.ts";
+import { describeMcpError, REASON_TEXT } from "./messages.ts";
+import { countsText, hostOf, levelRank, needsAttention, parseServers, parseTested, parseTools, putBody, usedCount, usedNames, type Level, type McpServer } from "./model.ts";
 
-const base = (id: string) => "/mcp/servers/" + encodeURIComponent(id);
-const text = (v: FormValues, k: string) => String(v[k] ?? "").trim();
-function readable(error: unknown): string {
-  const info = errorInfo(error);
-  if (info) {
-    if (info.code === "request_failed" && (info.status === 400 || info.status === 422)) return "配置无效，请检查各字段后重试。";
-    return info.message || "操作未完成，请稍后重试。";
-  }
-  return "操作未完成，请检查网络后重试。";
-}
-const changesOf = (error: unknown): string[] | null => {
-  const info = errorInfo(error);
-  if (!info || info.status !== 409 || info.code !== "confirmation_required") return null;
-  return Array.isArray(info.extra.changes) ? info.extra.changes.filter((x): x is string => typeof x === "string") : [];
-};
-const rethrow = (error: unknown, message = readable(error)) => { const info = errorInfo(error); return new ApiError(info?.status ?? 0, info?.code ?? "request_failed", message); };
+const STATE_FILTER = [{ value: "", label: "全部" }, { value: "ok", label: "已连接" }, { value: "attention", label: "需处理" }, { value: "unchecked", label: "未检查" }];
 
-/** One page for both audiences: the server scopes `/mcp/servers` to the platform (operator) or the signed-in user. */
+/** The MCP page (spec §4.2): server list with cached status, detail pane with credentials and per-tool levels, add / edit / credential drawers. */
 export function createMcpPage(ctx: FeatureContext): FeaturePage {
-  const operator = ctx.session.operator;
-  const node = el("section", "feature-page"), header = el("header", "page-head"), content = el("section", "panel config-section");
-  node.dataset.feature = "mcp";
-  const message = status(), listHost = el("div"), panelHost = el("div");
-  const addButton = button("添加 MCP 服务", () => { void openForm(null); });
-  const reload = button("刷新列表", () => { void load(); }, "button small");
-  header.append(el("h1", "", operator ? "MCP 服务" : "我的 MCP"), reload);
-  content.append(note(operator ? "登记平台级 MCP 服务，供助手按需挂载。凭证仅保存在服务端，不会回显。" : "登记你自己的 MCP 服务，仅你的助手可以使用。凭证仅保存在服务端，不会回显。"), message, listHost, addButton, panelHost);
-  node.append(header, content);
-  let servers: McpServer[] | null = null, busy = false, disposed = false, epoch = 0;
-  let panel: { dispose(): void; isDirty(): boolean; isBusy(): boolean; beforeLeave(): Promise<boolean> } | null = null;
+  const node = el("section", "feature-page vl-page vm-page"); node.dataset.feature = "mcp";
+  let servers: McpServer[] | null = null, loadFailed = false, loading = false, disposed = false, busy = false, epoch = 0;
+  let updatedAt: number | null = null, search = "", stateFilter = "", selectedId: string | null = null;
+  let editLevels = false, pending: { tool: string; level: Level } | null = null;
+  const toolsCache = new Map<string, ToolsState>();
   const current = () => !disposed && ctx.isCurrent() && node.isConnected;
-  const scoped = (): FeatureContext => ({ ...ctx, isCurrent: current, guard() { ctx.guard(); if (!current()) throw new DOMException("Stale MCP scope", "AbortError"); } });
-  function check(): () => void { const scope = epoch; return () => { ctx.guard(); if (!current() || scope !== epoch) throw new DOMException("Stale MCP scope", "AbortError"); }; }
 
-  function paint() {
-    listHost.replaceChildren();
-    addButton.disabled = busy || servers === null;
-    if (servers === null) { listHost.append(note("MCP 服务列表读取失败；状态未知。")); return; }
-    if (!servers.length) { listHost.append(note("尚未添加 MCP 服务。")); return; }
-    for (const s of servers) {
-      const row = el("div", "kb-source-row"); row.setAttribute("data-server-id", s.serverId);
-      const result = el("div", "kb-source-result"); result.setAttribute("role", "status");
-      row.append(el("strong", "", s.label), el("span", "mono muted", s.serverId), el("span", "muted", hostOf(s.url)), el("span", "tag", authLabel(s.auth)),
-        el("span", "tag", s.readOnly ? "只读" : "可写"), el("span", "tag", s.auth.kind === "none" ? "无需凭证" : s.credentialConfigured ? "凭证已配置" : "凭证未配置"),
-        el("span", "muted", "工具过滤：" + filterSummary(s.tools)));
-      if (s.headerNames.length) row.append(el("span", "muted", "请求头：" + s.headerNames.join("、")));
-      const actions = el("div", "buttons");
-      const items = [button("测试连接", () => { void probe(s, result); }, "button small"), button("编辑", () => { void openForm(s); }, "button small")];
-      if (s.auth.kind !== "none") items.push(button("凭证", () => { void openCredential(s); }, "button small"));
-      items.push(button("删除", () => { void del(s); }, "button small"));
-      for (const b of items) { b.disabled = busy; actions.append(b); }
-      row.append(actions, result); listHost.append(row);
-    }
-  }
+  const shell = pageShell({
+    title: "MCP", subtitle: "",
+    primary: { label: "添加 MCP 服务", onClick: () => openAdd() },
+    refresh: { onClick: () => { void load("all"); }, updatedAt: () => updatedAt },
+  });
+  const errorHost = el("div", "vm-errors");
+  const emptyBox = el("div");
+  const rowsOf = (): McpServer[] => {
+    const q = search.trim().toLowerCase();
+    return (servers ?? []).filter(s => (!q || (s.label + " " + s.serverId + " " + s.url).toLowerCase().includes(q))
+      && (stateFilter === "" || (stateFilter === "ok" ? s.status.state === "connected" : stateFilter === "attention" ? needsAttention(s) : s.status.state === "unchecked")));
+  };
+  const table = dataTable<McpServer>({
+    columns: [
+      { key: "name", label: "名称 / 地址", render: s => { const c = el("div", "vm-name"); c.append(el("strong", "", s.label), el("span", "muted mono", hostOf(s.url))); return c; } },
+      { key: "status", label: "状态", render: s => {
+        const c = el("div", "vm-statuscell"), v = statusView(s);
+        c.append(statusBadge(v.kind, v.text));
+        if (s.status.checkedAt !== null) c.append(el("span", "muted", relativeTime(s.status.checkedAt)));
+        if (s.status.state === "missing_credential") c.append(button("配置凭据", () => openCredential(s), "button small text"));
+        return c;
+      } },
+      { key: "tools", label: "工具", render: s => countsText(s.status.counts) },
+      { key: "used", label: "用于", render: s => { const c = el("span", "", String(usedCount(s))); const names = usedNames(s); if (names.length) c.title = names.join("、"); return c; } },
+    ],
+    rows: [], rowId: s => s.serverId, empty: emptyBox,
+    onSelect: id => md.select(id),
+    rowMenu: s => [
+      { label: "测试连接", onClick: () => { void test(s); } }, { label: "编辑", onClick: () => openEdit(s) },
+      { label: "凭证", onClick: () => openCredential(s), disabled: s.auth.kind === "none" }, { label: "删除", onClick: () => { void remove(s); }, danger: true },
+    ] satisfies MenuItem[],
+    filterBar: { search: { placeholder: "搜索名称、标识或地址", onChange: v => { search = v; paintRows(); } },
+      filters: [{ key: "state", label: "状态", options: STATE_FILTER, onChange: v => { stateFilter = v; paintRows(); } }], counts: "" },
+  });
+  const detailHost = el("div", "vm-detail-host");
+  const md = masterDetail({ list: table.el, detail: detailHost, minListWidth: 440, drawerTitle: "MCP 服务详情" });
+  node.append(shell.el, errorHost, md.el);
+  md.onSelect(id => { selectedId = id; editLevels = false; pending = null; table.select(id); paintDetail(); const s = selected(); if (s) void loadTools(s, false); });
 
-  async function probe(s: McpServer, result: HTMLElement) {
-    if (!current() || busy) return;
-    const ok = check(); busy = true; paint(); result.textContent = "正在测试…";
-    let outcome: McpTestOutcome | null = null, failure = "";
-    try { outcome = parseTest(await ctx.request(base(s.serverId) + "/test", { method: "POST", body: {} })); ok(); }
-    catch (error) { if (!current()) return; failure = readable(error); }
-    busy = false; if (!current()) return;
-    paint();
-    const again = Array.from(listHost.querySelectorAll(".kb-source-row")).find(r => r.getAttribute("data-server-id") === s.serverId)?.querySelector(".kb-source-result");
-    if (!again) return;
-    if (!outcome) { again.textContent = "测试未完成：" + failure; return; }
-    if (!outcome.ok) { again.textContent = TEST_REASONS[outcome.reason] ? "测试失败：" + TEST_REASONS[outcome.reason] : "测试失败"; return; }
-    again.textContent = "连接成功" + (outcome.serverName ? "（" + outcome.serverName + "）" : "") + "，共 " + outcome.tools.length + " 个工具。";
-    if (!outcome.tools.length) return;
-    const table = el("table", "agents-table fluid dense"), head = el("tr"), body = el("tbody"), thead = el("thead");
-    for (const label of ["工具名", "只读", "写操作（需确认）", "已屏蔽"]) head.append(el("th", "", label));
-    thead.append(head);
-    for (const t of outcome.tools) {
-      const tr = el("tr"); tr.setAttribute("data-tool", t.name);
-      tr.append(el("td", "mono", t.name), el("td", "", t.readOnlyHint === true ? "是" : t.readOnlyHint === false ? "否" : "未声明"), el("td", "", t.confirm ? "需确认" : "—"), el("td", "", t.allowed ? "—" : "已屏蔽"));
-      body.append(tr);
-    }
-    table.append(thead, body); again.append(tableScroll(table));
-  }
+  const selected = (): McpServer | null => (servers ?? []).find(s => s.serverId === selectedId) ?? null;
+  const fail = (error: unknown) => { const d = describeMcpError(error); toast("error", d.message); };
 
-  async function del(s: McpServer) {
-    if (!current() || busy) return;
-    busy = true; paint();
-    let yes = "cancel";
-    try { yes = await ctx.dialogs.ask("删除 MCP 服务", "删除「" + s.label + "」（" + s.serverId + "）及其已保存的凭证。", [["cancel", "取消"], ["yes", "确认删除"]] as const, "cancel"); } catch { /* cancel */ }
-    if (!current() || yes !== "yes") { busy = false; if (current()) paint(); return; }
-    const ok = check();
-    try { await ctx.request(base(s.serverId), { method: "DELETE", body: {} }); ok(); message.textContent = "已删除 MCP 服务。"; ctx.notify("已删除 MCP 服务「" + s.label + "」。"); }
-    catch (error) {
-      if (!current()) return;
-      const info = errorInfo(error), agents = info?.code === "in_use" && Array.isArray(info.extra.agents) ? info.extra.agents as string[] : null;
-      message.textContent = info && agents ? info.message + (agents.length ? "使用中的助手：" + agents.join("、") + "。" : "") : "删除未完成：" + readable(error);
-    }
-    busy = false; if (current()) await load();
+  function paintEmpty() {
+    emptyBox.replaceChildren(
+      loading && servers === null ? el("p", "vl-empty-text", "正在读取 MCP 服务…")
+        : loadFailed && servers === null ? errorBar({ message: "MCP 服务列表读取失败，状态未知。", retry: () => { void load("stale"); } })
+        : (servers ?? []).length ? el("p", "vl-empty-text", "没有符合条件的服务。")
+        : emptyState({ message: "MCP 是 Agent 调用外部工具的服务。添加后可先读取并确认每个工具的读写级别，再交给 Agent 使用。", action: { label: "添加 MCP 服务", onClick: () => openAdd() } }));
   }
-
-  async function closePanel(): Promise<boolean> {
-    if (panel && !(await panel.beforeLeave())) return false;
-    panel?.dispose(); panel = null; panelHost.replaceChildren(); return true;
+  function paintRows() {
+    const all = servers ?? [], rows = rowsOf();
+    paintEmpty(); table.setRows(rows);
+    if (selectedId !== null) table.select(selectedId);
+    const attention = all.filter(needsAttention).length;
+    table.setCounts(`${rows.length} 个` + (attention ? ` · ${attention} 需处理` : ""));
+    shell.setSubtitle(servers === null ? "" : `${all.length} 个服务 · ${all.filter(s => s.status.state === "connected").length} 可用 · ${attention} 需处理`);
+    shell.tick();
   }
-  function mount(created: ReturnType<typeof createFeatureForm>) {
-    panel = created; panelHost.replaceChildren(created.node, button("取消", () => { void closePanel(); }, "button small"));
-  }
-
-  async function openForm(s: McpServer | null) {
-    if (!current() || busy || !(await closePanel()) || !current()) return;
-    const edit = s !== null;
-    const form = createFeatureForm(scoped(), {
-      id: "mcp-form", title: edit ? "编辑 MCP 服务" : "添加 MCP 服务", saveLabel: "保存 MCP 服务", leaveBehavior: "discard_only", autoScroll: false,
-      initial: { serverId: s?.serverId ?? "", label: s?.label ?? "", url: s?.url ?? "", authKind: s?.auth.kind ?? "none", bearer: "", resource: s?.auth.resource ?? "", authorizationServer: s?.auth.authorizationServer ?? "",
-        clientId: s?.auth.clientId ?? "", scopes: (s?.auth.scopes ?? []).join(" "), headlessEndpoint: s?.auth.headlessEndpoint ?? "", headlessTool: s?.auth.headlessTool ?? "", headlessCodeArgument: s?.auth.headlessCodeArgument ?? "",
-        headers: "", timeoutMs: s?.timeoutMs ? String(s.timeoutMs) : "", allowWrite: s ? !s.readOnly : false,
-        toolsAllow: (s?.tools.allow ?? []).join("\n"), toolsDeny: (s?.tools.deny ?? []).join("\n"), toolsConfirm: (s?.tools.confirm ?? []).join("\n") },
-      fields: [
-        { key: "serverId", label: "服务标识", required: true, disabled: edit, hint: edit ? "标识创建后不可修改。" : "小写字母、数字和连字符，最长 64 个字符。" },
-        { key: "label", label: "名称", required: true },
-        { key: "url", label: "MCP 地址", kind: "url", required: true },
-        { key: "authKind", label: "认证方式", kind: "select", options: [["none", "无认证"], ["bearer", "Bearer 令牌"], ["oauth", "OAuth"]] },
-        { key: "bearer", label: "Bearer 令牌", kind: "password", hint: edit ? "留空则保持不变" : "仅保存在服务端；也可稍后在「凭证」中设置。" },
-        { key: "resource", label: "OAuth 资源（resource）" },
-        { key: "authorizationServer", label: "授权服务器", kind: "url" },
-        { key: "clientId", label: "OAuth 客户端 ID" },
-        { key: "scopes", label: "OAuth 权限范围（scopes）", hint: "以空格分隔。" },
-        { key: "headlessEndpoint", label: "无头授权端点", kind: "url", hint: "无浏览器环境下用一次性授权码换取凭证。" },
-        { key: "headlessTool", label: "无头授权工具名" },
-        { key: "headlessCodeArgument", label: "授权码参数名" },
-        { key: "headers", label: "静态请求头", kind: "textarea", hint: (edit && s!.headerNames.length ? "已配置：" + s!.headerNames.join("、") + "；留空则保持不变。" : "") + "每行「名称=值」。仅限非机密请求头。" },
-        ...(edit && s!.headerNames.length ? [{ key: "clearHeaders", label: "清除已有请求头", kind: "checkbox" as const, hint: "勾选后保存会删除所有已配置的请求头（填写新值则忽略此项）。" }] : []),
-        { key: "timeoutMs", label: "超时（毫秒）", kind: "number", min: "1000", step: "1000" },
-        { key: "allowWrite", label: "允许写操作", kind: "checkbox", hint: "默认关闭（只读）。开启后写类工具在运行时需要用户在钉钉确认。" },
-        { key: "toolsAllow", label: "允许的工具", kind: "textarea", hint: "每行一个名称或通配符（如 search_*）；留空表示全部。" },
-        { key: "toolsDeny", label: "屏蔽的工具", kind: "textarea", hint: "每行一个名称或通配符。" },
-        { key: "toolsConfirm", label: "需确认的工具", kind: "textarea", hint: "每行一个名称或通配符；运行时需用户确认。" },
-      ],
-      validate(v) {
-        if (!edit && !SERVER_ID.test(text(v, "serverId"))) return "服务标识格式无效。";
-        if (text(v, "label").length > 200) return "名称过长。";
-        const t = text(v, "timeoutMs"); if (t && (!/^\d+$/.test(t) || Number(t) <= 0)) return "超时必须为正整数毫秒。";
-        return parseHeaders(String(v.headers)).error;
-      },
-      async submit(v) {
-        const kind = text(v, "authKind");
-        const auth: Record<string, unknown> = { kind };
-        if (kind === "oauth") {
-          for (const k of ["resource", "authorizationServer", "clientId"] as const) if (text(v, k)) auth[k] = text(v, k);
-          const scopes = text(v, "scopes").split(/[\s,]+/).filter(Boolean); if (scopes.length) auth.scopes = scopes;
-          if (text(v, "headlessEndpoint")) auth.headless = { endpoint: text(v, "headlessEndpoint"), ...(text(v, "headlessTool") ? { tool: text(v, "headlessTool") } : {}), ...(text(v, "headlessCodeArgument") ? { codeArgument: text(v, "headlessCodeArgument") } : {}) };
-        }
-        const body: Record<string, unknown> = { label: text(v, "label"), url: text(v, "url"), auth, readOnly: v.allowWrite !== true };
-        const headers = parseHeaders(String(v.headers)).headers;
-        if (Object.keys(headers).length) body.headers = headers;
-        else if (edit && v.clearHeaders === true) body.headers = {}; // `{}` clears; omitting keeps the stored values
-        if (text(v, "timeoutMs")) body.timeoutMs = Number(text(v, "timeoutMs"));
-        const tools: Record<string, string[]> = {};
-        for (const [k, key] of [["toolsAllow", "allow"], ["toolsDeny", "deny"], ["toolsConfirm", "confirm"]] as const) { const l = lines(String(v[k])); if (l.length) tools[key] = l; }
-        if (edit || Object.keys(tools).length) body.tools = tools;
-        if (kind === "bearer" && String(v.bearer)) body.bearer = String(v.bearer);
-        const path = base(edit ? s!.serverId : text(v, "serverId"));
-        try { await ctx.request(path, { method: "PUT", body }); }
-        catch (error) {
-          const changes = changesOf(error);
-          if (!changes || !changes.includes("write")) throw rethrow(error);
-          const yes = await ctx.dialogs.ask("确认允许写操作", "开启后，该服务中的写操作类工具在运行时需要用户在钉钉里确认后才会执行；只读工具不受影响。是否允许写操作？", [["cancel", "取消"], ["yes", "确认并保存"]] as const, "cancel");
-          if (yes !== "yes") throw new ApiError(0, "cancelled", "已取消，未保存。");
-          try { await ctx.request(path, { method: "PUT", body: { ...body, acknowledged: ["write"] } }); }
-          catch (second) { throw rethrow(second); }
-        }
-      },
-      async onSaved() { form.dispose(); if (panel === form) { panel = null; panelHost.replaceChildren(); } message.textContent = "MCP 服务已保存。"; ctx.notify("MCP 服务已保存。"); await load(); },
-    });
-    // Conditional fields follow the auth kind.
-    const row = (key: string) => form.node.querySelector("#mcp-form-" + key)?.closest(".field") as HTMLElement | null | undefined;
-    const sync = () => {
-      const kind = (form.node.querySelector("#mcp-form-authKind") as HTMLSelectElement).value;
-      const show: Record<string, boolean> = { bearer: kind === "bearer" };
-      for (const k of ["resource", "authorizationServer", "clientId", "scopes", "headlessEndpoint", "headlessTool", "headlessCodeArgument"]) show[k] = kind === "oauth";
-      for (const [k, on] of Object.entries(show)) { const r = row(k); if (r) r.hidden = !on; }
-    };
-    const authWarn = note("更改认证方式会丢弃该服务已保存的凭证，保存后需要重新配置。", "hint warning"); authWarn.hidden = true;
-    row("authKind")?.append(authWarn);
-    const syncWarn = () => { authWarn.hidden = !(s?.credentialConfigured && (form.node.querySelector("#mcp-form-authKind") as HTMLSelectElement).value !== s.auth.kind); };
-    form.node.querySelector("#mcp-form-authKind")?.addEventListener("change", () => { sync(); syncWarn(); }); sync(); syncWarn();
-    mount(form);
+  function paintDetail() {
+    const s = selected();
+    if (!s) { detailHost.replaceChildren(el("p", "vl-empty-text vm-placeholder", "选择左侧的服务查看详情。")); return; }
+    const tools = toolsCache.get(s.serverId) ?? { kind: "loading" as const, tools: [], error: "" };
+    detailHost.replaceChildren(renderDetail({ server: s, tools, editLevels, pending, busy }, {
+      test: () => { void test(s); }, edit: () => openEdit(s), credential: () => openCredential(s), remove: () => { void remove(s); },
+      rotate: () => openCredential(s), clear: part => { void clearPart(s, part); },
+      toggleEdit: () => { editLevels = !editLevels; pending = null; paintDetail(); },
+      setLevel: (tool, level) => { void setLevel(s, tool, level); }, confirmLevel: () => { void confirmLevel(s); }, cancelLevel: () => { pending = null; paintDetail(); },
+      setBlocked: (tool, blocked) => { void setBlocked(s, tool, blocked); }, setWrite: allow => { void mutate(s, { readOnly: !allow }); }, retryTools: () => { void loadTools(s, true); },
+    }));
   }
 
-  async function openCredential(s: McpServer) {
-    if (!current() || busy || !(await closePanel()) || !current()) return;
-    const oauthBrowser = s.auth.kind === "oauth" && !s.auth.headless;
-    const field = s.auth.kind === "bearer" ? { key: "secret", label: "Bearer 令牌", hint: "仅保存在服务端，保存后清空。" }
-      : s.auth.headless ? { key: "secret", label: "一次性授权码", hint: "由服务方提供，只能使用一次，保存后清空。" }
-      : { key: "secret", label: "授权码或回跳地址", hint: "完成浏览器授权后，粘贴返回的授权码或完整回跳地址。" };
-    let flowId = "";
-    const extra = el("div"), flowNote = note("", "hint");
-    const cred = createFeatureForm(scoped(), {
-      id: "mcp-credential", title: "凭证 · " + s.label, saveLabel: oauthBrowser ? "完成授权" : "保存凭证", leaveBehavior: "discard_only", autoScroll: false,
-      initial: { secret: "" }, fields: [{ ...field, kind: "password", required: true }], extra,
-      validate: () => oauthBrowser && !flowId ? "请先点击「开始授权」。" : null,
-      async submit(v) {
-        const secret = String(v.secret).trim();
-        try {
-          if (oauthBrowser) await ctx.request(base(s.serverId) + "/oauth/finish", { method: "POST", body: { flowId, code: secret } });
-          else await ctx.request(base(s.serverId) + "/credential", { method: "POST", body: s.auth.kind === "bearer" ? { bearer: secret } : { code: secret } });
-        } catch (error) {
-          const info = errorInfo(error);
-          if (info?.code === "flow_expired") flowId = "";
-          throw rethrow(error);
-        }
-      },
-      async onSaved() { cred.dispose(); if (panel === cred) { panel = null; panelHost.replaceChildren(); } message.textContent = "凭证已保存。"; ctx.notify("MCP 凭证已保存。"); await load(); },
-    });
-    if (oauthBrowser) {
-      extra.append(button("开始授权", () => { void begin(); }, "button small"), flowNote);
-      const begin = async () => {
-        if (!current()) return;
-        try {
-          const raw = await ctx.request(base(s.serverId) + "/oauth/begin", { method: "POST", body: {} }) as { flowId?: unknown; url?: unknown } | null;
-          if (!current() || typeof raw?.flowId !== "string" || typeof raw.url !== "string") return;
-          flowId = raw.flowId;
-          const link = el("a", "", "打开授权页面"); (link as HTMLAnchorElement).href = raw.url; link.setAttribute("target", "_blank"); link.setAttribute("rel", "noopener noreferrer");
-          flowNote.textContent = "请在浏览器中完成授权，然后把授权码或回跳地址粘贴到下方：";
-          flowNote.append(el("br"), link, el("br"), el("span", "mono", raw.url));
-        } catch (error) { if (current()) flowNote.textContent = readable(error); }
-      };
-    }
-    if (s.credentialConfigured) extra.append(button("清除凭证", () => { void clearCredential(s); }, "button small"));
-    mount(cred);
-  }
-  async function clearCredential(s: McpServer) {
-    if (!current() || busy) return;
-    const yes = await ctx.dialogs.ask("清除凭证", "清除「" + s.label + "」已保存的凭证后，需要重新配置才能使用。", [["cancel", "取消"], ["yes", "确认清除"]] as const, "cancel");
-    if (!current() || yes !== "yes") return;
-    try { await ctx.request(base(s.serverId) + "/credential", { method: "POST", body: { clear: true } }); if (!current()) return; panel?.dispose(); panel = null; panelHost.replaceChildren(); message.textContent = "凭证已清除。"; ctx.notify("MCP 凭证已清除。"); await load(); }
-    catch (error) { if (current()) message.textContent = "清除未完成：" + readable(error); }
-  }
-
-  async function load() {
+  // --- data ------------------------------------------------------------------------------------------------------
+  async function load(mode: "stale" | "all" | ""): Promise<void> {
     if (!current()) return;
-    epoch++; const ok = check();
-    reload.disabled = true;
-    try { const list = parseServers(await ctx.request("/mcp/servers")); ok(); servers = list; }
-    catch { try { ok(); } catch { return; } servers = null; message.textContent = "MCP 服务列表读取失败，请刷新重试。"; }
-    reload.disabled = false; paint();
+    const scope = ++epoch; loading = true; loadFailed = false; errorHost.replaceChildren(); if (servers === null) paintEmpty();
+    try {
+      const list = parseServers(await ctx.request("/mcp/servers" + (mode ? "?refresh=" + mode : "")));
+      if (!current() || scope !== epoch) return;
+      servers = list; updatedAt = Date.now();
+      if (selectedId !== null && !list.some(s => s.serverId === selectedId)) { selectedId = null; md.select(null); }
+    } catch (error) {
+      if (!current() || scope !== epoch) return;
+      loadFailed = true;
+      const d = describeMcpError(error);
+      errorHost.replaceChildren(errorBar({ code: d.detail, message: d.message, retry: () => { void load("stale"); } }));
+    } finally { if (scope === epoch) loading = false; }
+    if (!current()) return;
+    paintRows(); paintDetail();
   }
-  paint();
+  const refreshAfterChange = async () => { toolsCache.clear(); await load("stale"); const s = selected(); if (s) void loadTools(s, true); };
+
+  async function loadTools(s: McpServer, force: boolean): Promise<void> {
+    const have = toolsCache.get(s.serverId);
+    if (have && !force && have.kind !== "loading") { paintDetail(); return; }
+    if (s.credential.state === "missing" || s.credential.state === "partial") { toolsCache.set(s.serverId, { kind: "needs_credential", tools: [], error: "" }); paintDetail(); return; }
+    const mine: ToolsState = { kind: "loading", tools: [], error: "" }; toolsCache.set(s.serverId, mine); paintDetail();
+    try {
+      const tools = parseTools(await ctx.request(serverPath(s.serverId) + "/tools"));
+      if (!current() || toolsCache.get(s.serverId) !== mine) return;
+      toolsCache.set(s.serverId, { kind: "ready", tools, error: "" });
+    } catch (error) {
+      if (!current() || toolsCache.get(s.serverId) !== mine) return;
+      toolsCache.set(s.serverId, { kind: "error", tools: [], error: describeMcpError(error).message });
+    }
+    paintDetail();
+  }
+
+  // --- mutations -------------------------------------------------------------------------------------------------
+  async function mutate(s: McpServer, patch: { readOnly?: boolean; levels?: Record<string, Level>; deny?: string[] }, ack: string[] = []): Promise<void> {
+    if (!current() || busy) return;
+    busy = true; paintDetail();
+    try {
+      await putServer(ctx, s.serverId, putBody(s, patch), ack);
+      if (!current()) return;
+      pending = null; busy = false;
+      await refreshAfterChange();
+    } catch (error) {
+      if (!current()) return;
+      if (!isCancelled(error)) fail(error);
+    } finally { busy = false; if (current()) paintDetail(); }
+  }
+  async function setLevel(s: McpServer, tool: string, level: Level): Promise<void> {
+    const state = toolsCache.get(s.serverId), t = state?.tools.find(x => x.name === tool);
+    if (!t) return;
+    if (level === t.level) { pending = null; paintDetail(); return; }
+    if (levelRank(level) < levelRank(t.level)) { pending = { tool, level }; paintDetail(); return; }
+    await applyLevel(s, tool, level, []);
+  }
+  async function confirmLevel(s: McpServer): Promise<void> {
+    if (pending) await applyLevel(s, pending.tool, pending.level, ["tool_level:" + pending.tool]);
+  }
+  async function applyLevel(s: McpServer, tool: string, level: Level, ack: string[]): Promise<void> {
+    const t = toolsCache.get(s.serverId)?.tools.find(x => x.name === tool);
+    const levels = { ...s.tools.levels };
+    if (t && level === t.declaredLevel && t.levelSource !== "legacy_confirm") delete levels[tool]; else levels[tool] = level;
+    await mutate(s, { levels }, ack);
+  }
+  async function setBlocked(s: McpServer, tool: string, blocked: boolean): Promise<void> {
+    await mutate(s, { deny: blocked ? [...new Set([...s.tools.deny, tool])] : s.tools.deny.filter(x => x !== tool) });
+  }
+
+  async function test(s: McpServer): Promise<void> {
+    if (!current()) return;
+    toast("neutral", "正在测试「" + s.label + "」…", { ttlMs: 1500 });
+    try {
+      const r = parseTested(await ctx.request(serverPath(s.serverId) + "/test", { method: "POST", body: {} }));
+      if (!current()) return;
+      if (r.ok) toast("ok", `连接成功，共 ${r.toolCount} 个工具`); else toast("error", REASON_TEXT[r.reason] ?? REASON_TEXT["invalid_response"]!);
+      await load("");
+    } catch (error) { if (current()) fail(error); }
+  }
+  async function remove(s: McpServer): Promise<void> {
+    if (!current() || busy) return;
+    const yes = await ctx.dialogs.ask("删除 MCP 服务", "删除「" + s.label + "」（" + s.serverId + "）及其已保存的凭据。", [["cancel", "取消"], ["yes", "确认删除"]] as const, "cancel");
+    if (!current() || yes !== "yes") return;
+    try {
+      await ctx.request(serverPath(s.serverId), { method: "DELETE", body: {} });
+      if (!current()) return;
+      toast("ok", "已删除「" + s.label + "」"); ctx.notify("已删除 MCP 服务「" + s.label + "」。");
+      if (selectedId === s.serverId) { selectedId = null; md.select(null); }
+      toolsCache.delete(s.serverId); await load("");
+    } catch (error) {
+      if (!current()) return;
+      const e = error as { code?: unknown; extra?: { agents?: unknown } } | null;
+      if (e?.code === "in_use") {
+        const agents = [...new Set([...(Array.isArray(e.extra?.agents) ? e.extra!.agents as string[] : []), ...s.usedBy.agents.map(a => a.name)])];
+        const groups = s.usedBy.installations.map(i => i.label);
+        const parts = [agents.length ? "助手：" + agents.join("、") : "", groups.length ? "群会话：" + groups.join("、") : ""].filter(Boolean);
+        await load("");
+        errorHost.replaceChildren(errorBar({ code: "in_use", message: `无法删除「${s.label}」，仍被使用。${parts.join("；")}。请先取消这些关联。` }));
+      } else fail(error);
+    }
+  }
+  async function clearPart(s: McpServer, part: CredentialPartRef): Promise<void> {
+    const what = part.kind === "header" ? "请求头「" + part.name + "」的值" : "「" + s.label + "」已保存的全部凭据";
+    const yes = await ctx.dialogs.ask("清除凭据", "清除" + what + "后，需要重新配置才能使用。", [["cancel", "取消"], ["yes", "确认清除"]] as const, "cancel");
+    if (!current() || yes !== "yes") return;
+    try {
+      await ctx.request(serverPath(s.serverId) + "/credential", { method: "POST", body: part.kind === "header" ? { clearHeaders: [part.name] } : { clear: true } });
+      if (!current()) return;
+      toast("ok", "凭据已清除"); await refreshAfterChange();
+    } catch (error) { if (current()) fail(error); }
+  }
+
+  // --- drawers ---------------------------------------------------------------------------------------------------
+  function openCredential(s: McpServer, autoBegin = false) {
+    if (!current()) return;
+    openCredentialDrawer({ ctx, server: s, alive: current, autoBegin, onDone: () => { void refreshAfterChange(); } });
+  }
+  function openForm(s?: McpServer) {
+    if (!current() || servers === null) return;
+    openServerDrawer({
+      ctx, servers, server: s, alive: current,
+      onRotate: (server) => openCredential(server), onClear: (server, part) => { void clearPart(server, part); },
+      onSaved: ({ serverId, created, authorize }) => {
+        void (async () => {
+          toolsCache.delete(serverId); await load("stale");
+          if (!current()) return;
+          const saved = (servers ?? []).find(x => x.serverId === serverId);
+          if (created && saved) { md.select(serverId); table.select(serverId); }
+          toast("ok", created ? "已添加「" + (saved?.label ?? serverId) + "」" : "已保存"); ctx.notify(created ? "MCP 服务已添加。" : "MCP 服务已保存。");
+          if (authorize && saved) openCredential(saved, true);
+        })();
+      },
+    });
+  }
+  const openAdd = () => openForm();
+  const openEdit = (s: McpServer) => openForm(s);
+
+  paintRows(); paintDetail();
   return {
-    node, refresh: load,
-    isDirty: () => !!panel?.isDirty(), isBusy: () => busy || !!panel?.isBusy(),
-    beforeLeave: async () => panel ? panel.beforeLeave() : true,
-    dispose() { disposed = true; epoch++; panel?.dispose(); panel = null; node.replaceChildren(); },
+    node, refresh: () => load("stale"),
+    isDirty: () => false, isBusy: () => busy || loading,
+    beforeLeave: async () => true,
+    dispose() { disposed = true; epoch++; shell.dispose(); md.dispose(); node.replaceChildren(); },
   };
 }

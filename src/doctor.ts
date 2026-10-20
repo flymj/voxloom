@@ -1,3 +1,5 @@
+import { counterTotal } from "./telemetry/process-counters.ts";
+import { enabledFeatures, withFeatures } from "./config/features.ts";
 import { llmGateway } from "@aerie/agent-core";
 import { resolveLocalExecution } from "./config/local-execution.ts";
 import {
@@ -144,6 +146,7 @@ export interface DoctorReport {
   ok: boolean;
   version: string;
   binaryMode: string;
+  features: string[];
   dataDir: string;
   configuredRuntimeModel: string;
   credentialFileMode: string;
@@ -155,6 +158,8 @@ export interface DoctorReport {
   codingTaskDiagnostics: CodingTaskDiagnostics;
   codingProtocolRelease: CodingProtocolReleaseDiagnostics;
   intakeRouting: IntakeRoutingDiagnostics;
+  /** `trace.append_failed` events counted by this process (a short-lived doctor run sees 0; the long-running processes log each one). */
+  traceAppendFailed: number;
   codingExecutor: AerieReadinessReport;
   qca: QcaReadinessReport;
   runtime: RuntimeIdentity | { unavailable: true };
@@ -961,14 +966,11 @@ async function deepCodingChecks(input: {
     displayName: "Doctor coding capability",
     instructions: "Build and verify.",
     modelId: "fixture:model",
-    capabilityPacks: ["assistant", "coding"],
   });
   const foregroundCodingAgent = registry.createAgent({
     displayName: "Doctor foreground coding capability",
     instructions: "Build and verify in the current conversation.",
     modelId: "fixture:model",
-    capabilityPacks: ["assistant", "coding"],
-    codingExecutionMode: "foreground",
   });
   const codeRootA = join(root, "doctor-code-a");
   const codeRootB = join(root, "doctor-code-b");
@@ -990,7 +992,6 @@ async function deepCodingChecks(input: {
   });
   const install = (
     conversationId: string,
-    codingWorkspaceId: string,
     seenAt: number,
     agentId = codingAgent.agentId,
   ) => {
@@ -1007,22 +1008,19 @@ async function deepCodingChecks(input: {
       conversationId,
       agentId,
       null,
-      { codingWorkspaceId },
+      {},
     );
   };
   const installationA = install(
     "doctor-coding-group-a",
-    codingWorkspaceA.codingWorkspaceId,
     10_000,
   );
   const installationB = install(
     "doctor-coding-group-b",
-    codingWorkspaceB.codingWorkspaceId,
     10_001,
   );
   const installationC = install(
     "doctor-coding-group-c",
-    codingWorkspaceC.codingWorkspaceId,
     10_002,
     foregroundCodingAgent.agentId,
   );
@@ -1402,6 +1400,7 @@ async function deepCodingChecks(input: {
       source: "model",
     },
     backgroundAcknowledgement: "doctor background acknowledgement",
+    executionMode: "foreground",
     workerId: "doctor-crashed-foreground",
     leaseMs: 10,
     admittedAt: 40_000,
@@ -1457,20 +1456,19 @@ async function deepCodingChecks(input: {
     {
       agentRevisionPolicy: "follow_latest",
       pinnedAgentRevision: null,
-      codingWorkspaceId: codingWorkspaceA.codingWorkspaceId,
     },
   );
   const taskAfterRebind = workspaces.open(rebound).getCodingTask(taskA.taskId);
 
   const checks = {
     agentCapabilityDefaults:
-      JSON.stringify(defaultAgent.capabilityPacks) === JSON.stringify(["assistant"]) &&
       Object.values(defaultAgent.limits).every((value) => value === null),
     runtimeAuthorityIsolation:
       assistantInputs.length === 1 &&
+      // R12: with no Agent working directory in this fixture, the conversation run is read-only and carries no repository.
       JSON.stringify(assistantInputs[0]!.requestedCapabilities) ===
-        JSON.stringify(["read", "write"]) &&
-      assistantInputs[0]!.repositoryRoot === codingWorkspaceA.rootPath &&
+        JSON.stringify(["read"]) &&
+      assistantInputs[0]!.repositoryRoot === undefined &&
       codingInputs.length === 1 &&
       codingInputs[0]!.repositoryRoot === codingWorkspaceA.rootPath &&
       taskB.authoritySnapshot.capabilities[0] === "coding" &&
@@ -1585,13 +1583,11 @@ async function deepVerticalLoop(paths: VoxLoomPaths): Promise<DeepVerticalLoopRe
       displayName: "Doctor A",
       instructions: "A",
       modelId: "fixture:model",
-      capabilityPacks: ["assistant"],
     });
     const groupAgentB = registry.createAgent({
       displayName: "Doctor B",
       instructions: "B",
       modelId: "fixture:model",
-      capabilityPacks: ["assistant"],
     });
     registry.configureConnection(
       "doctor-connection",
@@ -1915,13 +1911,14 @@ async function deepVerticalLoop(paths: VoxLoomPaths): Promise<DeepVerticalLoopRe
     ) {
       throw new Error("deep workspace retention boundary is not isolated");
     }
-    const codingChecks = await deepCodingChecks({
+    // The fixtures below exercise the coding pipeline itself, so they run with the feature on whatever this build enables.
+    const codingChecks = await withFeatures([...new Set([...enabledFeatures(), "coding-pipeline" as const])], () => deepCodingChecks({
       root: deepRoot,
       registry,
       workspaces,
-      runtime,
+      runtime: runtime!,
       connectionId: "doctor-connection",
-    });
+    }));
     return {
       runtime: runtime.identity(),
       runtimeOutputProjection: "passed",
@@ -1976,7 +1973,6 @@ function prepareDoctorProcessRestart(paths: VoxLoomPaths): void {
       displayName: "Doctor restart Agent",
       instructions: "Answer the restart fixture.",
       modelId: "fixture:model",
-      capabilityPacks: ["assistant"],
     });
     registry.configureConnection(
       "doctor-restart-connection",
@@ -2280,7 +2276,8 @@ export async function runDoctor(
     }
   } else if (deep) {
     try {
-      const deepResult = await deepVerticalLoop(paths);
+      // The general-Agent fixtures run as the default build does (no coding pipeline); deepCodingChecks switches it on for itself.
+      const deepResult = await withFeatures(enabledFeatures().filter(feature => feature !== "coding-pipeline"), () => deepVerticalLoop(paths));
       runtime = deepResult.runtime;
       runtimeOutputProjection = deepResult.runtimeOutputProjection;
       messageLifecycle = deepResult.messageLifecycle;
@@ -2348,6 +2345,7 @@ export async function runDoctor(
     ok: issues.length === 0,
     version: BUILD_INFO.version,
     binaryMode: BUILD_INFO.binaryMode,
+    features: enabledFeatures(),
     dataDir: paths.root,
     configuredRuntimeModel,
     credentialFileMode,
@@ -2370,6 +2368,7 @@ export async function runDoctor(
         codingProtocolInspection.providerPresentationViolationCount,
       aerieContractCompatible,
     },
+    traceAppendFailed: counterTotal("trace.append_failed"),
     intakeRouting: {
       eventSchemaSupport: intakeRoutingInspection.eventSchemaSupport,
       unsupportedEventCount: intakeRoutingInspection.unsupportedEventCount,

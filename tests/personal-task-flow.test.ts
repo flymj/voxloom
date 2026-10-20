@@ -536,6 +536,8 @@ test("17 trace: a completed task records host, Runtime and operation steps in or
     "authorize.allow", "operation.started", "operation.completed", "run.completed", "run.settled", "task.finished"]);
   expect(steps.map((step) => step.seq)).toEqual(steps.map((_, index) => index + 1));
   expect(steps[0]).toMatchObject({ origin: "host", kind: "task.admitted", detail: { input: "Task MARK-17", mode: "in_process" } });
+  expect(steps[1]).toMatchObject({ origin: "host", kind: "authority.resolved", detail: { principal: { kind: "account", account_id: A }, requester: { kind: "account", account_id: A } } });
+  expect(steps.find((step) => step.kind === "authorize.allow")!.detail).toMatchObject({ action: "dws.doc.search", approval_class: expect.any(String) });
   const call = steps.find((step) => step.kind === "model.tool.request.completed")!;
   expect(call).toMatchObject({ origin: "runtime", detail: { name: "read_file", arguments: { path: "seed.txt" } } });
   expect(steps.find((step) => step.kind === "operation.completed")).toMatchObject({ origin: "host", level: "info", detail: { action: "dws.doc.search", outcome: "completed" } });
@@ -579,9 +581,9 @@ test("19 trace: a task that cannot start says why (Agent revision no longer runn
   const created = await f.service.createTask(A, { ...input, agent: { ...input.agent, revision: input.agent.revision + 7 } });
   expect(created.status).toBe("failed");
   const steps = await traceOf(f, created.request.requestId);
-  expect(kinds(steps)).toEqual(["task.admitted", "run.prepare_failed", "task.finished"]);
-  expect(steps[1]).toMatchObject({ level: "error", title: "无法准备运行：personal_agent_unavailable", detail: { code: "personal_agent_unavailable" } });
-  expect(steps[2]).toMatchObject({ level: "error", detail: { final: "failed", reason: "personal_agent_unavailable" } });
+  expect(kinds(steps)).toEqual(["task.admitted", "authority.resolved", "run.prepare_failed", "task.finished"]);
+  expect(steps[2]).toMatchObject({ level: "error", title: "无法准备运行：personal_agent_unavailable", detail: { code: "personal_agent_unavailable" } });
+  expect(steps[3]).toMatchObject({ level: "error", detail: { final: "failed", reason: "personal_agent_unavailable" } });
 });
 
 test("20 trace: question, reply and cancel are recorded; a resumed run adds no duplicate Runtime steps", async () => {

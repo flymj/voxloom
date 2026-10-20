@@ -27,6 +27,10 @@ import { readInboundFiles } from "../media/inbound-file-store.ts";
 import { CodingCommandService } from "./coding-command-service.ts";
 import { repositorySettlementStatus } from "./repository-evidence.ts";
 import { AUTHORIZED_CODING_AUTONOMY } from "./autonomy-policy.ts";
+import { builtinSkillBody } from "../skills/host-skills.ts";
+
+// A durable coding task is a coding delivery task: always carry the delivery method.
+const CODING_DELIVERY_METHOD = builtinSkillBody("voxloom-coding-delivery") ?? "";
 import type {
   CodingArtifact,
   CodingEvidence,
@@ -975,30 +979,14 @@ function resolveTaskRepositories(input: {
   ) {
     throw new Error("coding repository scope default changed after admission");
   }
-  const bindings = (
-    input.installation as ConversationInstallation & {
-      repositoryBindings?: readonly {
-        bindingId: string;
-        codingWorkspaceId: string;
-        revision: number;
-        accessMode: "read_only" | "controlled_write";
-      }[];
-    }
-  ).repositoryBindings ?? [];
   const seen = new Set<string>();
   return scope.repositories.map((frozen) => {
     if (seen.has(frozen.codingWorkspaceId)) {
       throw new Error("coding repository scope contains duplicate repositories");
     }
     seen.add(frozen.codingWorkspaceId);
-    const binding = bindings.find((item) => item.bindingId === frozen.bindingId);
     const workspace = input.registry.getCodingWorkspace(frozen.codingWorkspaceId);
     if (
-      binding === undefined ||
-      binding.codingWorkspaceId !== frozen.codingWorkspaceId ||
-      binding.revision !== frozen.bindingRevision ||
-      (frozen.accessMode === "controlled_write" &&
-        binding.accessMode !== "controlled_write") ||
       workspace === null ||
       !workspace.enabled ||
       workspace.revision !== frozen.codingWorkspaceRevision ||
@@ -1191,6 +1179,7 @@ function codingInstructions(
     return [
       task.agentSnapshot.instructions,
       AUTHORIZED_CODING_AUTONOMY,
+      CODING_DELIVERY_METHOD,
       [
         "Execute this durable coding task in the bound repository context and verify the result before completion.",
         task.authoritySnapshot.requiresWrite
@@ -1220,6 +1209,7 @@ function codingInstructions(
   return [
     task.agentSnapshot.instructions,
     AUTHORIZED_CODING_AUTONOMY,
+    CODING_DELIVERY_METHOD,
     [
       "Execute this durable coding task and verify the result before completion.",
       "Do not wait for Plan approval; execute with the available tools.",

@@ -13,7 +13,7 @@ import { CodingTaskOutboxReconciler } from "../src/coding/task-outbox-reconciler
 import { retainCodingTaskResultContext } from "../src/coding/task-context.ts";
 import { verifyCodingProjection } from "../src/coding/coding-projection-verifier.ts";
 
-test("positive card feedback is idempotent and creates one pending knowledge hint", async () => {
+test("positive card feedback is idempotent and creates one active observation", async () => {
   const fixture = makeDispatchFixture();
   const installation = fixture.bind("group-a", "Agent", "Answer from context");
   const inboxId = fixture.acceptMention(
@@ -51,8 +51,12 @@ test("positive card feedback is idempotent and creates one pending knowledge hin
   ).toHaveLength(1);
   expect(store.listDynamicCandidates()).toEqual([
     expect.objectContaining({
-      status: "pending",
       kind: "solution",
+      status: "active",
+      tier: "observation",
+      origin: "feedback",
+      claimedBy: "user",
+      use: "retrieval",
       title: "请解释架构层次",
     }),
   ]);
@@ -82,7 +86,6 @@ test("feedback cannot cross connection ownership", async () => {
 test("coding result feedback links delivery, attempt, and immutable result", async () => {
   const fixture = makeDispatchFixture();
   const installation = fixture.bind("group-coding-feedback", "Builder", "Build", {
-    capabilityPacks: ["coding"],
     codingWorkspace: true,
   });
   const inboxId = fixture.acceptMention(
@@ -92,9 +95,7 @@ test("coding result feedback links delivery, attempt, and immutable result", asy
   );
   const inbox = fixture.registry.getInbox(inboxId)!;
   const agent = fixture.registry.getAgent(installation.agentId)!;
-  const workspace = fixture.registry.getCodingWorkspace(
-    installation.codingWorkspaceId!,
-  )!;
+  const workspace = fixture.codingWorkspaceOf(installation);
   const legacy = new CodingTaskService(
     fixture.registry,
     fixture.workspaceManager,
@@ -264,7 +265,6 @@ test("coding result feedback links delivery, attempt, and immutable result", asy
 test("failure-card feedback links null result and creates no knowledge hint", async () => {
   const fixture = makeDispatchFixture();
   const installation = fixture.bind("group-failed-feedback", "Builder", "Build", {
-    capabilityPacks: ["coding"],
     codingWorkspace: true,
   });
   const inboxId = fixture.acceptMention(
@@ -274,9 +274,7 @@ test("failure-card feedback links null result and creates no knowledge hint", as
   );
   const inbox = fixture.registry.getInbox(inboxId)!;
   const agent = fixture.registry.getAgent(installation.agentId)!;
-  const workspace = fixture.registry.getCodingWorkspace(
-    installation.codingWorkspaceId!,
-  )!;
+  const workspace = fixture.codingWorkspaceOf(installation);
   const legacy = new CodingTaskService(
     fixture.registry,
     fixture.workspaceManager,

@@ -6,7 +6,9 @@ import { join } from "node:path";
 import { startAdminConsole } from "../src/admin/console-server.ts";
 import type { AccountUser } from "../src/accounts/store.ts";
 import { resolvePaths } from "../src/config/paths.ts";
-import { createGrantAdminHandler, GrantAccountHttp, GrantAdminService } from "../src/grants/http.ts";
+import { createGrantAdminHandler, GrantAccountHttp, GrantAdminService, skillGrantLevelsAt } from "../src/grants/http.ts";
+import { SkillLibrary } from "../src/skills/skill-library.ts";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { GRANT_PLATFORM_HOST_ID } from "../src/grants/model.ts";
 import { GrantStore } from "../src/grants/store.ts";
 import { Registry } from "../src/storage/registry.ts";
@@ -29,9 +31,8 @@ function setup() {
   const store = GrantStore.open(paths.root);
   cleanups.push(() => store.close());
   const accounts = registry.accounts();
-  const invitation = accounts.createInvitation({ maxUses: 3 });
   const users = new Map<string, AccountUser>();
-  const agent = registry.createAgent({ displayName: "Helper", instructions: "x", modelId: "fixture:model", capabilityPacks: ["assistant"] });
+  const agent = registry.createAgent({ displayName: "Helper", instructions: "x", modelId: "fixture:model" });
   registry.createConnection({ connectionId: "c1", displayName: "Chat", clientId: "app", robotCode: "robot", secretRef: "unused", secretGeneration: 1 });
   const install = (conversationId: string, kind: "group" | "direct" = "group") => {
     registry.discover({ provider: "dingtalk", connectionId: "c1", conversationId, conversationKind: kind, displayName: `name-${conversationId}`, seenAt: 1 });
@@ -39,6 +40,10 @@ function setup() {
   };
   const service = new GrantAdminService(store, registry);
   const admin = createGrantAdminHandler(service);
+  const levelsAdmin = createGrantAdminHandler(new GrantAdminService(store, registry, skillGrantLevelsAt(paths.root)));
+  const lop = async (method: string, path: string, body?: unknown) => (await levelsAdmin(new Request(`${ORIGIN}${path}`, {
+    method, headers: { "content-type": "application/json" }, ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+  })))!;
   const auth = { user: (request: Request): AccountUser | null => { const id = request.headers.get("x-test-user"); return id === null ? null : users.get(id) ?? null; } };
   const authHttp = new GrantAccountHttp({ auth, store, registry, origin: ORIGIN });
   const op = async (method: string, path: string, body?: unknown) => (await admin(new Request(`${ORIGIN}${path}`, {
@@ -47,13 +52,13 @@ function setup() {
   const as = (user: string | null, method: string, path: string, headers: Record<string, string> = {}, body?: unknown) =>
     authHttp.handle(new Request(`${ORIGIN}${path}`, { method, headers: { ...(user === null ? {} : { "x-test-user": user }), origin: ORIGIN, "content-type": "application/json", ...headers }, ...(body === undefined ? {} : { body: JSON.stringify(body) }) }))!;
   const makeUser = async (name: string): Promise<string> => {
-    const session = await accounts.register({ invitationCode: invitation.code, username: name, password: "Account-password-123" });
+    const session = await accounts.register({ username: name, password: "Account-password-123" });
     users.set(session.user.userId, session.user);
     return session.user.userId;
   };
   const body = (installationId: string, principal: unknown, extra: Record<string, unknown> = {}) => ({
     family: "skill", principal, audience: { kind: "installation_members", installationId }, items: SKILL_ITEMS, ...extra });
-  return { registry, store, install, op, as, makeUser, body };
+  return { registry, store, install, op, lop, as, makeUser, body, root: paths.root };
 }
 
 test("operator creates with a 409 preview first, then with acknowledgement; list filters and show returns audit", async () => {
@@ -213,4 +218,51 @@ test("root console serves the operator routes; an account worker answers 403 ope
     expect(denied.status).toBe(403);
     expect(await denied.json()).toMatchObject({ code: "operator_required" });
   }
+});
+
+test("skill levels over HTTP: write and high skills need grant:skill:write / grant:skill:high, maxLevel is stored and shown in the preview", async () => {
+  const f = setup();
+  const alice = await f.makeUser("alice");
+  const inst = f.install("g-levels");
+  const home = join(f.root, "users", alice);
+  const library = SkillLibrary.open(home);
+  const mk = (name: string, extra: string) => {
+    const dir = join(realpathSync(mkdtempSync(join(tmpdir(), "vox-grant-src-"))), name); cleanups.push(() => removeAccountTestRoot(join(dir, ".."))); mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "SKILL.md"), `---\nname: ${name}\ndescription: ${name} d\n${extra}---\nbody\n`);
+    library.install({ kind: "path", path: dir }, { actor: "t" });
+  };
+  mk("reader", "voxloom-access: read\n");
+  mk("runner", "voxloom-access: write\n");
+  mk("sender", "voxloom-access: high\n");
+  const create = (items: unknown[], acknowledged: string[], extra: Record<string, unknown> = {}) =>
+    f.lop("POST", "/api/admin/v1/grants", { ...f.body(inst.installationId, `account:${alice}`), items, acknowledged, ...extra });
+
+  const readOnly = await create([{ kind: "skill", name: "reader" }], ["grant:skill"]);
+  expect(readOnly.status).toBe(201);
+  const id = ((await readOnly.json()) as any).grant.grantId as string;
+  expect(f.store.get(id)!.policy.maxLevel).toBe("read");
+
+  const addWrite = await f.lop("PUT", `/api/admin/v1/grants/${id}`, { items: [{ kind: "skill", name: "reader" }, { kind: "skill", name: "runner" }], expectedRevision: 1, acknowledged: ["grant:skill"] });
+  expect(addWrite.status).toBe(409);
+  const aw = await addWrite.json() as any;
+  expect(aw.details.required).toEqual(["grant:skill", "grant:skill:write"]);
+  expect(aw.details.preview).toContain("runner「写」");
+  const okWrite = await f.lop("PUT", `/api/admin/v1/grants/${id}`, { items: [{ kind: "skill", name: "reader" }, { kind: "skill", name: "runner" }], expectedRevision: 1, acknowledged: ["grant:skill", "grant:skill:write"] });
+  expect(okWrite.status).toBe(200);
+  expect(((await okWrite.json()) as any).grant.policy.maxLevel).toBe("write");
+
+  // widening to the whole library: the preview reports the counts and the high skill needs its own key
+  const whole = await f.lop("PUT", `/api/admin/v1/grants/${id}`, { items: [{ kind: "skill_library", all: true }], expectedRevision: 2, acknowledged: ["grant:skill", "grant:skill:write"] });
+  expect(whole.status).toBe(409);
+  const wj = await whole.json() as any;
+  expect(wj.details.required).toEqual(["grant:skill", "grant:skill:high"]);
+  expect(wj.details.preview).toContain("库中当前有 1 个写、1 个高风险 Skill；以后加入库的高风险 Skill 需要重新确认");
+  const wholeOk = await f.lop("PUT", `/api/admin/v1/grants/${id}`, { items: [{ kind: "skill_library", all: true }], expectedRevision: 2, acknowledged: ["grant:skill", "grant:skill:high"] });
+  expect(wholeOk.status).toBe(200);
+  expect(f.store.get(id)!.policy.maxLevel).toBe("high");
+
+  // without the lookup (old wiring) the plain ack still works and leaves no ceiling
+  const inst2 = f.install("g-plain");
+  const plain = await f.op("POST", "/api/admin/v1/grants", { ...f.body(inst2.installationId, `account:${alice}`), items: [{ kind: "skill", name: "runner" }], acknowledged: ["grant:skill"] });
+  expect(plain.status).toBe(201);
 });

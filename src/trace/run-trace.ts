@@ -182,17 +182,63 @@ function parsedArguments(value: unknown): unknown {
   if (typeof value !== "string") return value;
   try { return JSON.parse(value) as unknown; } catch { return value; }
 }
+const RUN_STARTED_SCALARS = ["profile_id", "requested_mode", "interaction_mode", "domain", "execution_mode", "access_mode", "approval_mode"] as const;
+/** Safe profile facts only: identifiers, counters and boolean guards; never tokens, prompt bodies or instruction text. */
+function runStartedDetail(data: Record<string, unknown>): Record<string, unknown> {
+  const detail: Record<string, unknown> = { model: data.model_binding, harness: record(data.harness).id, algorithm: data.algorithm };
+  for (const key of RUN_STARTED_SCALARS) if (typeof data[key] === "string" && data[key] !== "") detail[key] = data[key];
+  for (const key of ["tool_exposure_count", "conversation_memory_bytes"]) if (typeof data[key] === "number" && Number.isFinite(data[key])) detail[key] = data[key];
+  const guards = data.text_guards;
+  if (guards !== null && typeof guards === "object" && !Array.isArray(guards)) {
+    const flags: Record<string, boolean> = {};
+    for (const [key, value] of Object.entries(guards)) if (typeof value === "boolean" && /^[a-z_]{1,64}$/u.test(key)) flags[key] = value;
+    detail.text_guards = flags;
+  }
+  return detail;
+}
+const RESPONSE_HEADER_ALLOW = /^(?:content-type|request-id|x-request-id|retry-after|cf-ray|anthropic-ratelimit-[a-z0-9-]{1,48})$/u;
+const SAFE_LABEL = /^[A-Za-z0-9_.:-]{1,64}$/u;
+/** Model failure diagnostics: keep the transport facts and drop everything else (no raw upstream bodies, no auth headers). */
+function modelFailureDetail(data: Record<string, unknown>): Record<string, unknown> {
+  const detail = tidy(data);
+  // A URL's query string can carry a credential: keep scheme, host and path only.
+  for (const [key, value] of Object.entries(detail)) if (typeof value === "string") detail[key] = value.replace(/(https?:\/\/[^\s?#"']*)[?#][^\s"']*/giu, "$1?[masked]");
+  const cause = record(data.transport_cause);
+  if (Object.keys(cause).length > 0) {
+    const kept: Record<string, unknown> = {};
+    for (const key of ["hop", "name", "code"]) if (typeof cause[key] === "string" && SAFE_LABEL.test(cause[key] as string)) kept[key] = cause[key];
+    if (typeof cause.local_idle_timeout === "boolean") kept.local_idle_timeout = cause.local_idle_timeout;
+    for (const key of ["elapsed_ms", "since_last_chunk_ms", "bytes", "chunks"]) if (typeof cause[key] === "number" && Number.isFinite(cause[key])) kept[key] = cause[key];
+    detail.transport_cause = kept;
+  } else delete detail.transport_cause;
+  if (data.upstream_error !== undefined) {
+    const upstream = record(data.upstream_error);
+    const kept: Record<string, unknown> = {};
+    if (typeof upstream.type === "string") kept.type = upstream.type.slice(0, 128);
+    if (typeof upstream.message === "string") kept.message = upstream.message.slice(0, 500).replace(/(https?:\/\/[^\s?#"']*)[?#][^\s"']*/giu, "$1?[masked]");
+    if (Object.keys(kept).length > 0) detail.upstream_error = kept; else delete detail.upstream_error;
+  }
+  if (data.response_headers !== undefined) {
+    const kept: Record<string, unknown> = {};
+    for (const [key, value] of Object.entries(record(data.response_headers))) {
+      const name = key.toLowerCase();
+      if (RESPONSE_HEADER_ALLOW.test(name) && typeof value === "string") kept[name] = value.slice(0, 200);
+    }
+    if (Object.keys(kept).length > 0) detail.response_headers = kept; else delete detail.response_headers;
+  }
+  return detail;
+}
 function describe(type: string, data: Record<string, unknown>): { level: TraceLevel; title: string; detail: Record<string, unknown> } {
   const detail = tidy(data);
   const tool = label(data.projected_tool_name, label(data.tool_id, label(data.name, "?")));
   switch (type) {
-    case "run.started": return { level: "info", title: `运行开始（模型 ${label(data.model_binding, "?")}）`, detail: { model: data.model_binding, harness: record(data.harness).id, algorithm: data.algorithm } };
+    case "run.started": return { level: "info", title: `运行开始（模型 ${label(data.model_binding, "?")}）`, detail: runStartedDetail(data) };
     case "model.requested": return { level: "info", title: `第 ${label(data.turn, "?")} 轮：请求模型`, detail };
     case "model.tool.request.completed": return { level: "info", title: `模型调用工具 ${label(data.name, "?")}`, detail: { name: data.name, call_id: data.call_id, arguments: parsedArguments(data.arguments) } };
     case "model.usage": return { level: "info", title: "模型用量", detail };
     case "model.stop": return { level: "info", title: `模型本轮结束（${label(data.reason, "?")}）`, detail };
-    case "model.error": return { level: "error", title: `模型错误：${label(data.code, "unknown")}`, detail };
-    case "model.request.attempt.failed": return { level: "warn", title: `模型请求失败，将重试：${label(data.code, label(data.status, "unknown"))}`, detail };
+    case "model.error": return { level: "error", title: `模型错误：${label(data.code, "unknown")}`, detail: modelFailureDetail(data) };
+    case "model.request.attempt.failed": return { level: "warn", title: `模型请求失败，将重试：${label(data.code, label(data.status, "unknown"))}`, detail: modelFailureDetail(data) };
     case "tool.requested": return { level: "info", title: `工具请求 ${tool}`, detail };
     case "tool.started": return { level: "info", title: `工具开始 ${tool}`, detail };
     case "tool.completed": return { level: "info", title: `工具完成 ${tool}`, detail };

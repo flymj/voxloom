@@ -2,11 +2,14 @@ import type { FeatureContext } from "../features/types.ts";
 import { ApiError } from "../core/errors.ts";
 import { button, check, el, field, input, note, select, status } from "./dom.ts";
 
-import type { FormValues, FormField, FormSection } from "./form-types.ts";
-export type { FormValues, FormField, FormSection } from "./form-types.ts";
+import { foldSection } from "./fold-section.ts";
+import type { FormValues, FormField, FormSection, FormFold } from "./form-types.ts";
+export type { FormValues, FormField, FormSection, FormFold } from "./form-types.ts";
 export interface FeatureFormDefinition {
   id: string; title: string; fields: FormField[]; initial?: FormValues; saveLabel?: string;
   sections?: Record<string, FormSection>;
+  /** Collapsed groups that `FormField.fold` refers to (rendered in place of their first field). */
+  folds?: Record<string, FormFold>;
   /** Host-owned control (e.g. the KB picker) rendered above the submit button; it reports its own dirtiness and discard. */
   extra?: HTMLElement; extraDirty?(): boolean; onDiscard?(): void;
   leaveBehavior?: "save_or_discard" | "discard_only";
@@ -37,6 +40,19 @@ export function createFeatureForm(context: FeatureContext, definition: FeatureFo
      meaning for a choice between three access modes. */
   interface Section { head: HTMLElement; grid: HTMLElement; count: HTMLElement | null; empty: HTMLElement; filter: HTMLInputElement | null; specs: FormField[]; cells: Map<string, HTMLElement>; countLabel: string }
   const sections = new Map<string, Section>();
+  // Folds: a collapsed group created at the position of its first field; later fields and sections join its body.
+  const foldViews = new Map<string, ReturnType<typeof foldSection>>();
+  const foldFor = (name: string | undefined) => {
+    if (!name || !definition.folds?.[name]) return null;
+    let view = foldViews.get(name);
+    if (!view) {
+      const spec = definition.folds[name]!;
+      view = foldSection({ title: spec.title, summary: () => controls.size < definition.fields.length ? "" : spec.summary?.(values()) ?? "" });
+      view.el.dataset.fold = name; foldViews.set(name, view); fields.append(view.el);
+    }
+    return view;
+  };
+  const hostFor = (name: string | undefined): HTMLElement => foldFor(name)?.body ?? fields;
   const isSelected = (spec: FormField) => {
     const control = controls.get(spec.key)!;
     return spec.kind === "checkbox" ? (control as HTMLInputElement).checked : (spec.selectedValues ?? []).includes(control.value);
@@ -60,6 +76,7 @@ export function createFeatureForm(context: FeatureContext, definition: FeatureFo
       if (section.count) section.count.textContent = `${section.countLabel} ${section.specs.filter(isSelected).length} / ${section.specs.length}`;
       applyFilter(name);
     }
+    for (const view of foldViews.values()) view.refresh();
   }
   // Select-all follows the filter so a matching family can be picked in one
   // click; clearing is total, so a filtered view can never hide a selection.
@@ -69,7 +86,7 @@ export function createFeatureForm(context: FeatureContext, definition: FeatureFo
     for (const spec of value ? visibleSpecs(section) : section.specs) (controls.get(spec.key) as HTMLInputElement).checked = value;
     revision++; message.textContent = ""; syncSections();
   }
-  function openSection(name: string): Section | null {
+  function openSection(name: string, foldName?: string): Section | null {
     const spec = definition.sections?.[name];
     if (!spec) return null;
     const existing = sections.get(name);
@@ -80,7 +97,7 @@ export function createFeatureForm(context: FeatureContext, definition: FeatureFo
     if (spec.hint) block.append(note(spec.hint));
     const empty = note("没有匹配项。", "hint section-empty"); empty.hidden = true;
     const grid = el("div", spec.wide ? "check-grid wide" : "check-grid");
-    block.append(empty, grid); fields.append(block);
+    block.append(empty, grid); hostFor(foldName).append(block);
     const section: Section = { head, grid, count: null, empty, filter: null, specs: [], cells: new Map(), countLabel: spec.countLabel ?? "已选" };
     sections.set(name, section);
     return section;
@@ -116,10 +133,10 @@ export function createFeatureForm(context: FeatureContext, definition: FeatureFo
     if (spec.min !== undefined) control.setAttribute("min", spec.min);
     if (spec.max !== undefined) control.setAttribute("max", spec.max);
     if (spec.step !== undefined) control.setAttribute("step", spec.step);
-    const changed = () => { if (disposed || busy || !context.isCurrent()) return; revision++; message.textContent = ""; if (spec.section) syncSections(); };
+    const changed = () => { if (disposed || busy || !context.isCurrent()) return; revision++; message.textContent = ""; if (spec.section) syncSections(); for (const view of foldViews.values()) view.refresh(); };
     control.addEventListener(spec.kind === "checkbox" || spec.kind === "select" ? "change" : "input", changed);
     controls.set(spec.key, control);
-    const section = spec.section ? openSection(spec.section) : null;
+    const section = spec.section ? openSection(spec.section, spec.fold) : null;
     if (spec.kind === "multiselect") {
       const dropdown = el("details", "capability-select"), summary = el("summary"), menu = el("div", "capability-options");
       menu.setAttribute("role", "group"); menu.setAttribute("aria-label", spec.label);
@@ -142,9 +159,9 @@ export function createFeatureForm(context: FeatureContext, definition: FeatureFo
       dropdown.append(summary, control, menu); sync(); multiViews.set(spec.key, sync);
       const row = el("div", "field"), caption = el("span", "field-label", spec.label);
       caption.id = id + "-label"; summary.setAttribute("aria-labelledby", caption.id);
-      row.append(caption, dropdown); if (spec.hint) row.append(note(spec.hint)); fields.append(row); continue;
+      row.append(caption, dropdown); if (spec.hint) row.append(note(spec.hint)); hostFor(spec.fold).append(row); continue;
     }
-    if (!section) { fields.append(field(spec.label, control, spec.hint ?? "")); continue; }
+    if (!section) { hostFor(spec.fold).append(field(spec.label, control, spec.hint ?? "")); continue; }
     // Checkbox cells are labels so the whole dense line stays clickable; other
     // controls keep an explicit label on the same line. Names and identifiers
     // ellipsize at narrow widths; the title keeps the full value one hover away.
@@ -174,7 +191,7 @@ export function createFeatureForm(context: FeatureContext, definition: FeatureFo
     const draft = values();
     const missing = definition.fields.find(spec => spec.required && typeof draft[spec.key] === "string" && !String(draft[spec.key]).trim());
     const error = missing ? "请填写" + missing.label + "。" : definition.validate?.(draft);
-    if (error) { clearSecrets(); message.textContent = error; definition.onError?.(); return false; }
+    if (error) { clearSecrets(); message.textContent = error; for (const view of foldViews.values()) view.toggle(true); definition.onError?.(); return false; }
     const captured = revision;
     busy = true; fields.disabled = true; message.textContent = "正在保存…";
     try {
@@ -195,6 +212,7 @@ export function createFeatureForm(context: FeatureContext, definition: FeatureFo
       if (!current() || captured !== revision) return false;
       clearSecrets();
       message.textContent = error instanceof ApiError ? error.message : "保存未完成，请重新读取状态后重试。";
+      for (const view of foldViews.values()) view.toggle(true);
       definition.onError?.();
       return false;
     } finally { busy = false; if (current()) fields.disabled = false; }

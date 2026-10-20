@@ -9,6 +9,8 @@ import { ChannelSendError, type MessageTarget, type SendReceipt, type FinalizedS
 import type { ChannelConnection, OutboundMessage } from "../domain.ts";
 import { robotPublicContent, robotPublicPolicy, type RobotPublicPolicy } from "../notify/robot-presentation.ts";
 import type { Registry } from "../storage/registry.ts";
+import { log, rateLimited } from "../observability/logger.ts";
+import { isOnboardingPrivateKey } from "../accounts/personal-tools/registration-help.ts";
 
 export const CONSOLE_UNREACHABLE_TEXT = "执行功能暂时没有响应，你的请求已排队；恢复后会继续处理。";
 const BACKOFF_MS = [2_000, 10_000, 30_000, 120_000] as const;
@@ -65,7 +67,6 @@ export class PrivateTaskDeliveryPump {
   readonly #noticed = new Set<string>();
   #timer: ReturnType<typeof setInterval> | null = null;
   #running = false;
-  #warned = false;
 
   constructor(ports: PrivateTaskDeliveryPumpPorts) {
     this.#p = ports;
@@ -97,8 +98,9 @@ export class PrivateTaskDeliveryPump {
       for (const delivery of claimed) {
         try { await this.#deliver(delivery); } catch { /* settle failed; the stale release re-queues it */ }
       }
-    } catch {
-      if (!this.#warned) { this.#warned = true; console.warn("VoxLoom private_task_delivery_tick_failed"); }
+    } catch (error) {
+      // Repeated failures stay visible: at most one line a minute, not one for the process lifetime.
+      if (rateLimited("private_task_delivery_tick_failed", 60_000)) log("warn", "private-task-delivery", "private_task_delivery_tick_failed", { error: error instanceof Error ? error.name : "unknown" });
     } finally { this.#running = false; }
   }
 
@@ -106,6 +108,7 @@ export class PrivateTaskDeliveryPump {
     const ledger = this.#p.ledger;
     const intake = ledger.getIntake(delivery.intakeId);
     if (intake === null) return ledger.settleDelivery(this.#owner, delivery.deliveryId, { status: "failed", errorCode: "send_rejected" });
+    if (intake.scheduleOrigin) return ledger.settleDelivery(this.#owner, delivery.deliveryId, { status: "failed", errorCode: "schedule_card_only" });
     try {
       assertRegistrationHelpDelivery(delivery, intake);
       // Taint wins: re-read at send time, because the session may have touched personal data after the delivery was queued.
@@ -113,12 +116,28 @@ export class PrivateTaskDeliveryPump {
       await this.#p.send(delivery, intake);
     } catch (error) {
       const max = this.#p.maxAttempts ?? 5;
+      this.#recordAttempt(delivery, error);
       if (!retryable(error)) return ledger.settleDelivery(this.#owner, delivery.deliveryId, { status: "failed", errorCode: rejectionCode(error) });
       if (delivery.attempts >= max) return ledger.settleDelivery(this.#owner, delivery.deliveryId, { status: "failed", errorCode: channelDeliveryCode(error) ?? "send_failed" });
       const delay = BACKOFF_MS[Math.min(delivery.attempts, BACKOFF_MS.length) - 1]!;
       return ledger.settleDelivery(this.#owner, delivery.deliveryId, { status: "retry", errorCode: channelDeliveryCode(error) ?? "send_failed", nextAttemptAt: (this.#p.now ?? Date.now)() + delay });
     }
+    this.#recordAttempt(delivery, null);
     ledger.settleDelivery(this.#owner, delivery.deliveryId, { status: "sent" });
+  }
+
+  /** One row per send attempt: the HTTP status and DingTalk's own error code when the adapter reported them. Never throws. */
+  #recordAttempt(delivery: ClaimedDelivery, error: unknown): void {
+    try {
+      const send = error instanceof ChannelSendError ? error : null;
+      this.#p.ledger.recordDeliveryAttempt(delivery.deliveryId, {
+        attempt: delivery.attempts,
+        httpStatus: send?.httpStatus ?? null,
+        dingtalkCode: send?.providerCode ?? null,
+        errorCode: error === null ? null : channelDeliveryCode(error) ?? (retryable(error) ? "send_failed" : "send_rejected"),
+        detail: error === null ? "sent" : `${send?.classification ?? (retryable(error) ? "retry" : "rejected")}:${error instanceof Error ? error.name : "unknown"}`,
+      });
+    } catch { /* attempt records are diagnostics; they never change the delivery outcome */ }
   }
 
   #assertSessionPublic(intake: IntakeView): void {
@@ -135,6 +154,7 @@ export class PrivateTaskDeliveryPump {
   #noticePass(now: number): void {
     const after = this.#p.unreachableAfterMs ?? 30_000;
     for (const intake of this.#p.ledger.listIntake({ limit: UNREACHABLE_SCAN, state: "queued" })) {
+      if (intake.scheduleOrigin) continue;
       if (intake.hostAccountId !== this.#p.hostAccountId || intake.receivedAt > now - after || this.#noticed.has(intake.intakeId)) continue;
       try {
         // The dedupe key makes this idempotent across restarts; the set only avoids re-asking every tick.
@@ -155,7 +175,7 @@ export function privateTaskSendTarget(delivery: ClaimedDelivery, intake: IntakeV
   assertRegistrationHelpDelivery(delivery, intake);
   assertDingTalkMessageDelivery(delivery, intake);
   const base = { connectionId: delivery.connectionId, conversationId: delivery.conversationId, inboundTransportEventId: `private-task:${delivery.deliveryId}`, replyToMessageId: null, addressing: "conversation" as const,
-    ...(delivery.dedupeKey === "registration_help:private" || delivery.dedupeKey?.startsWith('dingtalk-send:') ? { expectedDingTalkBot: { clientId: intake.sender.clientId, robotCode: intake.ingressRobotCode! } } : {}),
+    ...(isOnboardingPrivateKey(delivery.dedupeKey) || delivery.dedupeKey?.startsWith('dingtalk-send:') ? { expectedDingTalkBot: { clientId: intake.sender.clientId, robotCode: intake.ingressRobotCode! } } : {}),
   };
   // Workbench: the signed-in account's own conversation. The account is the identity; there is no employee to verify.
   if (intake.sender.subjectKind === "account") {
@@ -234,7 +254,7 @@ export function assertDingTalkMessageDelivery(delivery: ClaimedDelivery, intake:
 
 /** Onboarding is private to the original employee and cannot inherit publishing overrides. */
 export function assertRegistrationHelpDelivery(delivery: ClaimedDelivery, intake: IntakeView): void {
-  if (delivery.dedupeKey !== "registration_help:private") return;
+  if (!isOnboardingPrivateKey(delivery.dedupeKey)) return;
   const nonempty = (value: unknown) => typeof value === "string" && value.trim().length > 0;
   if (intake.provider !== "dingtalk" || intake.sender?.subjectKind !== "staff"
     || !nonempty(intake.sender.subjectId) || !nonempty(intake.sender.clientId) || !nonempty(intake.sender.corpId) || !nonempty(intake.ingressRobotCode)
@@ -252,7 +272,7 @@ export function assertRegistrationHelpDelivery(delivery: ClaimedDelivery, intake
 export function assertRegistrationHelpConnection(delivery: ClaimedDelivery, intake: IntakeView, getConnection?: PrivateTaskConnectionResolver): void {
   assertRegistrationHelpDelivery(delivery, intake);
   assertDingTalkMessageDelivery(delivery, intake);
-  if (delivery.dedupeKey !== "registration_help:private" && !delivery.dedupeKey?.startsWith('dingtalk-send:')) return;
+  if (!isOnboardingPrivateKey(delivery.dedupeKey) && !delivery.dedupeKey?.startsWith('dingtalk-send:')) return;
   try {
     const connection = getConnection?.(intake.connectionId);
     if (connection?.connectionId === intake.connectionId && connection.provider === "dingtalk"

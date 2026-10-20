@@ -41,9 +41,9 @@ import {
   type IntakeView,
   type SubmitIntakeInput,
 } from "./personal-tools/channel-ledger.ts";
-import type { DingTalkBindingIpcPort } from "./dingtalk-binding-channel.ts";
 import { parseRunUserEventsEnvelope, personalRunUserEventsSchema, RUN_USER_EVENTS_ENVELOPE_TYPE } from "./personal-tools/parent-port.ts";
 import type { AccountTenantLayout } from "./tenant-layout.ts";
+import { isOnboardingPrivateKey } from "./personal-tools/registration-help.ts";
 
 const INSPECT = "private_task_sender_context";
 const INSPECT_RESULT = "private_task_sender_context_result";
@@ -88,14 +88,13 @@ const intakeInput = z.strictObject({
   resultRobot: z.strictObject({ robotId: TEXT, bindingId: TEXT }).nullable().optional(),
   resultRobotNote: z.enum(["robot_ambiguous", "robot_unknown"]).nullable().optional(),
   ingressRobotCode: TEXT.optional(),
-  // Account sharing: the worker names it, the root verifies it against the tenant's own installation row before believing it.
-  capabilitySource: z.strictObject({ accountId: TEXT, pluginIds: z.array(TEXT).min(1).max(64), bindingEpoch: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER) }).optional(),
+  inboxId: TEXT.optional(), correlationId: TEXT.optional(),
   // Accepted so a worker running the same dispatcher code can send it, but never believed: the root restamps it.
   ingressIsolated: z.boolean().optional(),
 });
 const intakeRequest = z.strictObject({ type: z.literal(INTAKE), requestId: REQUEST_ID, input: intakeInput });
 const inspectionRequest = z.strictObject({ type: z.literal(INSPECT), requestId: REQUEST_ID, input: intakeInput });
-const senderContextSchema = z.strictObject({ bound: z.boolean(), personalExecution: z.boolean(), services: z.array(z.strictObject({ provider: z.enum(["a1", "dws", "github"]), connection: z.string().max(40), capabilities: z.array(z.string().max(80)).max(4) })).max(3).optional() })
+const senderContextSchema = z.strictObject({ bound: z.boolean(), accountId: z.string().min(1).max(128).optional(), personalExecution: z.boolean(), services: z.array(z.strictObject({ provider: z.enum(["a1", "dws", "github"]), connection: z.string().max(40), capabilities: z.array(z.string().max(80)).max(4) })).max(3).optional(), selfRoute: z.enum(["sender_registered", "sender_provisionable", "sender_open", "provision_disabled", "provision_capped"]).optional() })
   .refine(value => value.bound || !value.personalExecution);
 const inspectionResult = z.strictObject({ type: z.literal(INSPECT_RESULT), requestId: REQUEST_ID, context: senderContextSchema.nullable() });
 const intakeResult = z.union([
@@ -201,7 +200,12 @@ function requestIdOf(message: unknown): string | null {
 
 // ---------------------------------------------------------------- worker side
 
-export interface PrivateTaskIpcPort extends DingTalkBindingIpcPort {}
+export interface PrivateTaskIpcPort {
+  readonly connected: boolean;
+  send(message: unknown, callback?: (error: Error | null) => void): unknown;
+  on(event: "message" | "disconnect", listener: (message: unknown) => void): unknown;
+  removeListener(event: "message" | "disconnect", listener: (message: unknown) => void): unknown;
+}
 
 function processPort(): PrivateTaskIpcPort {
   return {
@@ -597,18 +601,6 @@ function intakeBelongsToTenant(layout: AccountTenantLayout, accountId: string, i
     if (installation === null || installation === undefined || installation.provider !== input.provider || installation.enabled !== 1
       || (workbench && installation.task_mode !== "private_task") || installation.connection_id !== input.connectionId
       || installation.conversation_id !== input.conversationId || installation.agent_id !== input.agentId) return "installation";
-    // A worker may only name its own account as the capability source, exactly as its installation row says.
-    if (input.capabilitySource !== undefined && input.capabilitySource !== null) {
-      const source = input.capabilitySource;
-      const row = db.query<{ group_share_mode: string; share_source_account_id: string | null; shared_plugin_ids_json: string; binding_epoch: number }, [string]>(
-        "SELECT group_share_mode, share_source_account_id, shared_plugin_ids_json, binding_epoch FROM installations WHERE installation_id = ?",
-      ).get(input.installationId);
-      let stored: unknown;
-      try { stored = JSON.parse(row?.shared_plugin_ids_json ?? "[]"); } catch { stored = []; }
-      if (workbench || row === null || row === undefined || row.group_share_mode !== "account" || source.accountId !== accountId
-        || row.share_source_account_id !== accountId || row.binding_epoch !== source.bindingEpoch || !Array.isArray(stored)
-        || stored.length !== source.pluginIds.length || stored.some((id, index) => id !== source.pluginIds[index])) return "installation";
-    }
     // The robot the worker chose must be an active binding of this installation's Agent; anything else is dropped.
     if (input.resultRobot !== undefined && input.resultRobot !== null) {
       const bound = db.query<{ one: number }, [string, string, string]>(
@@ -645,7 +637,11 @@ function handleSenderInspection(message: unknown, context: PrivateTaskIntakeCont
         const belongs = intakeBelongsToTenant(context.layout, context.accountId, input);
         if (belongs !== "connection" && belongs !== "installation" && context.allowed()) {
           const result = senderContextSchema.safeParse(context.inspectSender(input));
-          if (result.success) answer = result.data;
+          if (result.success) {
+            // A tenant worker learns an account id only for its own account: another person's id never crosses into a tenant.
+            const { accountId, ...rest } = result.data;
+            answer = accountId === context.accountId ? result.data : rest;
+          }
         }
       }
     }
@@ -825,7 +821,7 @@ export class PrivateTaskParentLink {
           },
           intake: {
             subjectKind: intake.sender.subjectKind, subjectId: intake.sender.subjectId,
-            ...(delivery.dedupeKey === "registration_help:private" || delivery.dedupeKey.startsWith('dingtalk-send:') ? { provider: intake.provider, hostAccountId: intake.hostAccountId,
+            ...(isOnboardingPrivateKey(delivery.dedupeKey) || delivery.dedupeKey.startsWith('dingtalk-send:') ? { provider: intake.provider, hostAccountId: intake.hostAccountId,
               connectionId: intake.connectionId, conversationId: intake.conversationId, conversationKind: intake.conversationKind,
               clientId: intake.sender.clientId, corpId: intake.sender.corpId,
               ...(typeof intake.ingressRobotCode === "string" ? { ingressRobotCode: intake.ingressRobotCode } : {}) } : {}),

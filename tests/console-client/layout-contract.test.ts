@@ -26,7 +26,7 @@ test("section panels that wrap an object list keep internal breathing room", () 
   expect(components).toContain(".object-list > .panel { padding: 14px 18px 16px; overflow-x: auto; }");
 });
 
-test("list-level actions stay on one row inside the v2 page head", async () => {
+test("list-level actions stay on one row inside the shared page head", async () => {
   const robot = { robotId: "r1", provider: "dingtalk_robot", createdAt: 0, updatedAt: 0, lastError: "", sendsLastMinute: 0, displayName: "Local label", aliases: [], enabled: true, revision: 5, securityMode: "sign", credentialStatus: "ok", credentialGeneration: 2, ratePerMinute: 15, health: "unknown", blockedUntil: 0, bindingCount: 0 };
   const h = await featureHarness("./features/robots/index.ts", "createRobotsPage", async path => {
     if (path === "/robots") return [robot];
@@ -37,9 +37,9 @@ test("list-level actions stay on one row inside the v2 page head", async () => {
   await h.page.refresh(); await flush();
   const add = h.button("添加群机器人");
   const row = add.parentNode;
-  expect(row?.className).toBe("buttons");
-  expect(row?.parentNode?.className).toBe("page-head");
-  expect(row?.children.map(child => child.textContent)).toEqual(["重新读取", "接受最新状态", "添加群机器人", "添加推送目标"]);
+  expect(row?.className).toBe("vl-page-actions");
+  expect(row?.parentNode?.className).toBe("vl-page-head");
+  expect(row?.children.map(child => child.textContent).slice(-2)).toEqual(["⟳", "添加群机器人"]);
   h.dispose();
 });
 

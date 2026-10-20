@@ -82,3 +82,20 @@ test('robot send and delivery status preserve typed results over the executor li
   expect(await invokeSelfThroughLink(client, 'run-1', 'dingtalk_message_status', { delivery_id: result.delivery_id }, context())).toEqual(result);
   expect(calls).toEqual([{ runRef: 'run-1', operation: 'send_dingtalk_message', args }, { runRef: 'run-1', operation: 'dingtalk_message_status', args: { delivery_id: result.delivery_id } }]);
 });
+
+test.each(['no_conversation_source', 'scheduled_run', 'legacy_source'] as const)('schedule destination reason %s survives the fixed-code executor link', async reason => {
+  const { server, client } = await pair();
+  const code = `self_destination_unsupported_${reason}`;
+  server.register('self.invoke', { params: linkSchemas.selfParams, codes: [code], handler: () => { throw new Error(code); } });
+  await expect(invokeSelfThroughLink(client, 'run-1', 'schedule_create', { message: 'm', schedule: {}, destination: 'conversation' }, context())).rejects.toMatchObject({
+    code: 'self_destination_unsupported', details: { reason, supported: ['task_page'] },
+  });
+});
+
+test('group schedule refusal retains the exact owner reason across the link', async () => {
+  const { server, client } = await pair();
+  server.register('self.invoke', { params: linkSchemas.selfParams, codes: ['self_schedule_forbidden'], handler: () => { throw new Error('self_schedule_forbidden'); } });
+  await expect(invokeSelfThroughLink(client, 'run-1', 'schedule_delete', { schedule_id: '11111111-1111-4111-8111-111111111111', expected_revision: 1 }, context())).rejects.toMatchObject({
+    code: 'self_schedule_forbidden', details: { reason: 'not_shared_identity_owner' },
+  });
+});

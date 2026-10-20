@@ -9,7 +9,7 @@ export class NodeStub {
   children: NodeStub[] = []; parentNode: NodeStub | null = null;
   attributes = new Map<string, string>(); listeners = new Map<string, Array<(event: any) => void>>();
   value = ""; checked = false; disabled = false; hidden = false; open = false;
-  validity = { badInput: false }; dataset: Record<string, string> = {};
+  validity = { badInput: false }; dataset: Record<string, string> = {}; style: Record<string, string> = {};
   type = ""; name = ""; id = ""; className = ""; scrollTop = 0; returnValue = "";
   private text = "";
   constructor(public tagName: string, public ownerDocument: any) {}
@@ -28,7 +28,7 @@ export class NodeStub {
   removeAttribute(key: string) { this.attributes.delete(key); }
   addEventListener(type: string, callback: (event: any) => void) { const callbacks = this.listeners.get(type) ?? []; callbacks.push(callback); this.listeners.set(type, callbacks); }
   removeEventListener(type: string, callback: (event: any) => void) { this.listeners.set(type, (this.listeners.get(type) ?? []).filter(fn => fn !== callback)); }
-  dispatch(type: string, extra: Record<string, unknown> = {}) { const event = { target: this, currentTarget: this, defaultPrevented: false, preventDefault() { this.defaultPrevented = true; }, ...extra }; for (const callback of [...(this.listeners.get(type) ?? [])]) callback(event); return event; }
+  dispatch(type: string, extra: Record<string, unknown> = {}) { const event = { target: this, currentTarget: this, defaultPrevented: false, preventDefault() { this.defaultPrevented = true; }, stopPropagation() {}, ...extra }; for (const callback of [...(this.listeners.get(type) ?? [])]) callback(event); return event; }
   click() { if (!this.disabled && !this.ancestors().some(node => node.tagName === "FIELDSET" && node.disabled)) this.dispatch("click"); }
   ancestors(): NodeStub[] { return this.parentNode ? [this.parentNode, ...this.parentNode.ancestors()] : []; }
   focus() { this.ownerDocument.activeElement = this; }
@@ -45,7 +45,7 @@ export const fakeQcaCatalog = { kind: "qca", status: "ready", endpointConfigured
 export const tick = async () => { for (let i = 0; i < 50; i++) await Promise.resolve(); };
 export const deferred = <T>() => { let resolve!: (value: T) => void; const promise = new Promise<T>(done => { resolve = done; }); return { promise, resolve }; };
 
-export async function harness(options: { agents?: ReturnType<typeof fakeAgent>[]; catalog?: unknown; hash?: string; stored?: Record<string, string>; failStorageWrites?: boolean; transport?: (path: string, init: any) => Promise<Response> | undefined } = {}) {
+export async function harness(options: { agents?: ReturnType<typeof fakeAgent>[]; catalog?: unknown; hash?: string; stored?: Record<string, string>; failStorageWrites?: boolean; operator?: boolean; transport?: (path: string, init: any) => Promise<Response> | undefined } = {}) {
   const document: any = { activeElement: null };
   document.createElement = (tag: string) => new NodeStub(tag.toUpperCase(), document);
   document.createTextNode = (text: string) => { const node = new NodeStub("#text", document); node.textContent = text; return node; };
@@ -56,7 +56,7 @@ export async function harness(options: { agents?: ReturnType<typeof fakeAgent>[]
   document.getElementById = (id: string) => [root, ...document.body.querySelectorAll("*")].find((node: NodeStub) => node.id === id) ?? null;
   document.querySelectorAll = (selector: string) => document.body.querySelectorAll(selector);
   const window = new NodeStub("WINDOW", document) as any;
-  const store = new Map([["voxloom.console.auth-mode", "signed_out"], ...Object.entries(options.stored ?? {})]);
+  const store = new Map([["voxloom.console.auth-mode", "signed_out"], ...(options.operator ? [["voxloom.console.token", "fixture-operator"] as [string, string]] : []), ...Object.entries(options.stored ?? {})]);
   window.localStorage = { getItem: (key: string) => store.get(key) ?? null, setItem: (key: string, value: string) => { if (options.failStorageWrites) throw new Error("fake storage unavailable"); store.set(key, value); }, removeItem: (key: string) => { if (options.failStorageWrites) throw new Error("fake storage unavailable"); store.delete(key); } };
   // Native stack semantics: push truncates Forward, replace changes only the
   // current entry, go moves asynchronously and emits popstate even for equal
@@ -107,7 +107,7 @@ export async function harness(options: { agents?: ReturnType<typeof fakeAgent>[]
     const body = init.body ? JSON.parse(init.body) : undefined;
     calls.push({ path, body, init, hash: location.hash });
     const custom = options.transport?.(path, init); if (custom) return custom;
-    if (path.endsWith("/session")) return Response.json({ operator: false, user: { userId: "user_fake", username: "fake-user", enabled: true } });
+    if (path.endsWith("/session")) return Response.json(options.operator ? { operator: true, user: null } : { operator: false, user: { userId: "user_fake", username: "fake-user", enabled: true } });
     if (path.endsWith("/login") || path.endsWith("/register") || path.endsWith("/logout")) return Response.json({ userId: "user_fake" });
     if (path.endsWith("/models")) return Response.json(options.catalog ?? fakeCatalog);
     if (path.endsWith("/qca/catalog")) return Response.json(fakeQcaCatalog);
@@ -122,13 +122,23 @@ export async function harness(options: { agents?: ReturnType<typeof fakeAgent>[]
   await tick();
   const byId = (id: string): NodeStub => { const node = document.getElementById(id); expect(node, `missing #${id}`).toBeTruthy(); return node; };
   const button = (text: string): NodeStub => { const node = document.body.querySelectorAll("button").find((node: NodeStub) => { if (node.ancestors().some(parent => parent.hidden)) return false; if (node.textContent === text) return true; const badge = node.children.find(child => child.className === "nav-count"); return !!badge && node.textContent === text + badge.textContent; }); expect(node, `missing button ${text}`).toBeTruthy(); return node; };
-  const input = (id: string, value: string, event = "input") => { const node = byId(id); node.value = value; node.dispatch(event); return node; };
-  // A participant who logs in now lands on Home. Most suites exercise the Agent
-  // configuration area, so by default login() steps onto it by replacing the
-  // landing entry (no extra history entry). Pass "home" to keep the real landing.
-  const login = async (landing: "agents" | "home" = "agents") => {
-    input("auth-username", "fake-user"); input("auth-password", "fake-password-only"); byId("auth-form").dispatch("submit"); await tick();
-    if (landing === "agents" && location.hash === "#home") { history.replaceState(history.state, "", "#agents"); window.dispatch("popstate"); await tick(); }
+  // The participant's avatar block is a menu (我的账号, 退出登录); open it, then find the item.
+  const menuButton = (text: string): NodeStub => {
+    const menu = document.body.querySelectorAll("div").find((node: NodeStub) => node.getAttribute("role") === "menu");
+    if (menu?.hidden) document.body.querySelectorAll("button").find((node: NodeStub) => node.getAttribute("aria-haspopup") === "menu")?.click();
+    return button(text);
   };
-  return { root, document, window, location, history, calls, store, byId, button, input, login };
+  const input = (id: string, value: string, event = "input") => { const node = byId(id); node.value = value; node.dispatch(event); return node; };
+  // A participant who logs in now lands on Home. Most suites exercise the Agent editor, so by default login() steps
+  // onto the first Agent's editor by replacing the landing entry (no extra history entry; the Agents list no longer
+  // redirects, this is only the test shortcut). Pass "agents" for the list, or "home" to keep the real landing.
+  const login = async (landing: "editor" | "agents" | "home" = "editor") => {
+    if (options.operator) { button("操作者令牌").click(); await tick(); button("使用本机已保存令牌").click(); await tick(); await tick(); }
+    else { input("auth-username", "fake-user"); input("auth-password", "fake-password-only"); byId("auth-form").dispatch("submit"); await tick(); }
+    if (landing !== "home" && (location.hash === "#home" || (options.operator && location.hash === "#health"))) {
+      const target = landing === "editor" && agents.length ? "#agents/" + encodeURIComponent(agents[0]!.agentId) + "/edit" : "#agents";
+      history.replaceState(history.state, "", target); window.dispatch("popstate"); await tick();
+    }
+  };
+  return { root, document, window, location, history, calls, store, byId, button, menuButton, input, login };
 }

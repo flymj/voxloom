@@ -38,12 +38,11 @@ test("board is an explicit provider without changing the existing provider ident
   expect(providerSchema.safeParse("untrusted-provider").success).toBe(false);
 });
 
-test("exec is an orthogonal capability with a three-capability ceiling", () => {
+test("the Agent definition carries no capability pack: the removed keys are ignored on read and absent from the result", () => {
   const base = { displayName: "Execution", modelId: "fixture:model" };
-  expect(agentCreateSchema.safeParse({ ...base, capabilityPacks: ["exec"] }).success).toBe(true);
-  expect(agentCreateSchema.safeParse({ ...base, capabilityPacks: ["assistant", "coding", "exec"] }).success).toBe(true);
-  expect(agentCreateSchema.safeParse({ ...base, capabilityPacks: ["exec", "exec"] }).success).toBe(false);
-  expect(agentCreateSchema.safeParse({ ...base, capabilityPacks: ["assistant", "coding", "exec", "other"] }).success).toBe(false);
+  expect(agentCreateSchema.safeParse({ ...base }).success).toBe(true);
+  const legacy = agentCreateSchema.parse({ ...base, capabilityPacks: ["exec"] });
+  expect(legacy).not.toHaveProperty("capabilityPacks");
 });
 
 test("a board connection and binding are separate from a conversation using the same Agent", () => {
@@ -71,7 +70,7 @@ test("a board connection and binding are separate from a conversation using the 
 
 test("exec-only Agents may bind to a board without acquiring a repository", () => {
   const { registry } = fixture();
-  const parsed = agentCreateSchema.safeParse({ displayName: "Ops only", modelId: "fixture:model", capabilityPacks: ["exec"] });
+  const parsed = agentCreateSchema.safeParse({ displayName: "Ops only", modelId: "fixture:model" });
   expect(parsed.success).toBe(true);
   if (!parsed.success) return;
   const agent = registry.createAgent(parsed.data);
@@ -80,9 +79,6 @@ test("exec-only Agents may bind to a board without acquiring a repository", () =
   const binding = registry.bindGroup(board.connectionId, "ops", agent.agentId, null);
   expect(binding.agentId).toBe(agent.agentId);
   expect(binding.provider).toBe("board");
-  expect(binding.codingWorkspaceId).toBeNull();
-  expect(binding.repositoryBindings).toEqual([]);
-  expect(registry.getAgent(agent.agentId)?.capabilityPacks).toEqual(["exec"]);
 });
 
 test("registry migration exposes persistent shared execution targets without changing Agent revisions", () => {

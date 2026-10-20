@@ -13,7 +13,7 @@ afterEach(async () => { for (const stop of stops.splice(0)) await stop(); for (c
 async function fixture() {
   const root = mkdtempSync(join(tmpdir(), "voxloom-routine-api-")); roots.push(root);
   const paths = resolvePaths(root), registry = Registry.open(paths.registryDb);
-  const agent = registry.createAgent({ displayName: "研究助手", modelId: "fixture:model", instructions: "Read only.", capabilityPacks: ["assistant"] }); registry.close();
+  const agent = registry.createAgent({ displayName: "研究助手", modelId: "fixture:model", instructions: "Read only." }); registry.close();
   const server = await startAdminConsole({ paths, hostname: "127.0.0.1", port: 0, token: "routine-test-token" }); stops.push(server.stop);
   const headers = { authorization: "Bearer routine-test-token", origin: server.origin, "content-type": "application/json" };
   const request = (path: string, method = "GET", body?: object, extra?: Record<string, string>) => fetch(server.origin + "/api/admin/v1" + path, { method, headers: { ...headers, ...extra }, ...(body ? { body: JSON.stringify(body) } : {}) });

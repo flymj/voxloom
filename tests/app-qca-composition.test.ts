@@ -10,6 +10,7 @@ import {
 } from "../src/coding/local-executor.ts";
 import type { AgentDefinition, AgentKind } from "../src/domain.ts";
 import { QcaClient } from "../src/qca/qca-client.ts";
+import { withFeatures } from "../src/config/features.ts";
 import { runsCodingLocally } from "../src/qca/remote-agent.ts";
 import { QcaTaskExecutor } from "../src/qca/qca-task-executor.ts";
 import { WorkspaceManager } from "../src/workspaces/workspace-manager.ts";
@@ -105,7 +106,6 @@ test("runsCodingLocally refuses to guess about an unrecognised kind", () => {
 function agent(overriding: {
   enabled?: boolean;
   kind?: AgentKind;
-  capabilityPacks?: AgentDefinition["capabilityPacks"];
   modelId?: string;
 }): AgentDefinition {
   return {
@@ -121,9 +121,8 @@ function agent(overriding: {
     a2aPublished: false,
     workspaceDirectories: [{ kind: "home", path: "", access: "read_write", isDefault: true }],
     mcpServers: [],
+    readOnly: false,
     thinkingEffort: null,
-    capabilityPacks: overriding.capabilityPacks ?? ["assistant"],
-    codingExecutionMode: "background",
     limits: {
       maxConcurrentTasks: null,
       maxChildAgentsPerTask: null,
@@ -152,20 +151,20 @@ test("requiresLocalCodingExecutor ignores remote Agents", () => {
   // local executor, so it must not make one mandatory at startup.
   expect(requiresLocalCodingExecutor([])).toBe(false);
   expect(requiresLocalCodingExecutor([
-    agent({ kind: "qca", capabilityPacks: ["coding"] }),
+    agent({ kind: "qca" }),
+  ])).toBe(false);
+  // R11: a local Agent needs the local executor only while the coding-pipeline feature is on.
+  expect(requiresLocalCodingExecutor([agent({})])).toBe(true);
+  expect(withFeatures([], () => requiresLocalCodingExecutor([agent({})]))).toBe(false);
+  expect(requiresLocalCodingExecutor([
+    agent({ enabled: false }),
   ])).toBe(false);
   expect(requiresLocalCodingExecutor([
-    agent({ capabilityPacks: ["assistant"] }),
-  ])).toBe(false);
-  expect(requiresLocalCodingExecutor([
-    agent({ enabled: false, capabilityPacks: ["coding"] }),
-  ])).toBe(false);
-  expect(requiresLocalCodingExecutor([
-    agent({ capabilityPacks: ["assistant", "coding"] }),
+    agent({}),
   ])).toBe(true);
   expect(requiresLocalCodingExecutor([
-    agent({ kind: "qca", capabilityPacks: ["coding"] }),
-    agent({ capabilityPacks: ["coding"] }),
+    agent({ kind: "qca" }),
+    agent({}),
   ])).toBe(true);
 });
 
@@ -177,11 +176,9 @@ test("localCodingAgents keeps a remote Agent's modelId out of the local set", ()
   // and can stop serve from starting once any local Agent also codes.
   const remote = agent({
     kind: "qca",
-    capabilityPacks: ["coding"],
     modelId: "qca:remote",
   });
   const local = agent({
-    capabilityPacks: ["coding"],
     modelId: "bailian:qwen3.8-flash",
   });
 

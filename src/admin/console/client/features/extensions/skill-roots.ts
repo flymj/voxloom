@@ -7,6 +7,8 @@ interface SkillRoot { id: string; label: string; path: string; error?: string }
 export interface SkillRoots {
   readonly node: HTMLElement;
   load(): Promise<void>;
+  /** Number of discovery roots currently loaded. */
+  count(): number;
   isDirty(): boolean;
   isBusy(): boolean;
   updateControls(): void;
@@ -134,7 +136,7 @@ export function createSkillRoots(ctx: FeatureContext, options: SkillRootsOptions
     } finally { if (live(token)) { busy = false; render(); options.onStateChange?.(); } }
   }
   render();
-  return { node, load, isDirty: () => browser.isOpen(), isBusy: () => busy || browser.isOpen(), updateControls: controls,
+  return { node, load, count: () => roots.length, isDirty: () => browser.isOpen(), isBusy: () => busy || browser.isOpen(), updateControls: controls,
     beforeLeave: async () => !current() || !busy && !browser.isOpen(),
     dispose() { disposed = true; browser.dispose(); epoch++; rendered++; busy = false; roots = []; clearSkillNodes(node); },
   };

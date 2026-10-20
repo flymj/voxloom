@@ -50,7 +50,8 @@ export interface KnowLoomScopeServerOptions {
   /** Current Agent + installation revisions; independent of the grant's pinned revision. */
   scopeVersion?: (grant: ScopeGrant) => string | null;
   /** Host privacy boundary; awaited before reading any protected upstream catalog or content. */
-  beforeAccess?: () => void | Promise<void>;
+  /** `kbIds` are the grant refs this request is for (the named KBs of a read; the whole allowed set for catalog and protocol methods). */
+  beforeAccess?: (access: { kbIds: readonly string[] }) => void | Promise<void>;
   fetchImpl?: ScopeFetch;
   port?: number;
   /** Bounded wait for a restarting predecessor to release the persisted port. */
@@ -412,7 +413,10 @@ export async function startKnowloomScopeServer(options: KnowLoomScopeServerOptio
             group.add(kbId);
           }
           const refOf = (key: string, kbId: string) => key === "self" ? kbId : `${key}/${kbId}`;
-          if (options.beforeAccess) await fence.wait(async () => { await options.beforeAccess!(); });
+          if (options.beforeAccess) {
+            const accessIds = call && call.name !== "list_kbs" ? [...call.ids] : [...allowed];
+            await fence.wait(async () => { await options.beforeAccess!({ kbIds: accessIds }); });
+          }
           // Query each source's catalog; a failing source contributes nothing unless
           // it is the only one in play. Fence failures are sticky and rethrown below.
           const queried = await Promise.all([...groups].map(async ([key, ids]) => {

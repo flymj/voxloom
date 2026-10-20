@@ -1,3 +1,4 @@
+import type { ScheduleOrigin } from "./schedule-conversation.ts";
 import { taskImages } from "./task-images.ts";
 import type { RuntimeImageAttachment } from "../../intake/intake-model.ts";
 /**
@@ -28,13 +29,11 @@ export class ChannelLedgerError extends Error {
 function fail(code: ChannelLedgerErrorCode): never { throw new ChannelLedgerError(code); }
 
 export const PLATFORM_OWNER_ACCOUNT_ID = "00000000-0000-4000-8000-000000000000";
-export const CHANNEL_LEDGER_SCHEMA_VERSION = 12;
+export const CHANNEL_LEDGER_SCHEMA_VERSION = 16;
 /** Largest card a delivery may carry (host-rendered approval items); the text body has its own bound. */
 export const CHANNEL_CARD_MAX_BYTES = 64 * 1024;
 /** Parked (unbound-sender) intake rows kept per exact identity; older ones expire at once. */
 export const PARKED_PER_IDENTITY = 5;
-/** A delegated task untouched for this long no longer holds a concurrency slot. */
-export const OPEN_DELEGATED_WINDOW_MS = 24 * 3_600_000;
 export const CHANNEL_INTAKE_BODY_MAX_BYTES = 64 * 1024;
 export const CHANNEL_OUTBOX_BODY_MAX_CHARS = 400_000;
 
@@ -50,6 +49,7 @@ export type DeliveryState = "queued" | "sending" | "sent" | "failed";
 
 export interface ChannelSender { clientId: string; corpId: string; subjectKind: SubjectKind; subjectId: string; displayName: string }
 export interface SubmitIntakeInput {
+  scheduleOrigin?: ScheduleOrigin;
   provider: ChannelProvider;
   hostAccountId: string;
   connectionId: string;
@@ -63,6 +63,9 @@ export interface SubmitIntakeInput {
   agentRevision: number;
   text: string;
   images?: readonly RuntimeImageAttachment[];
+  /** The dispatcher's inbox row for this message and the one correlation id that joins intake, task, trace, outbox and telemetry (defaults to `inboxId`, else generated). First write wins. */
+  inboxId?: string;
+  correlationId?: string;
   /** Host-decided at ingress from the person's own words; never model output. First write wins on redelivery. */
   resultRobot?: { robotId: string; bindingId: string } | null;
   resultRobotNote?: ResultRobotNote | null;
@@ -74,13 +77,12 @@ export interface SubmitIntakeInput {
    * Host-trusted account-share source (from the installation, never model output). First write wins on redelivery: it is NOT part
    * of the idempotency identity, so a redelivered message with a different value keeps the stored original.
    */
-  capabilitySource?: CapabilitySource | null;
 }
-export interface CapabilitySource { accountId: string; pluginIds: string[]; bindingEpoch: number }
 export const RESULT_ROBOT_NOTES = ["robot_ambiguous", "robot_unknown"] as const;
 export type ResultRobotNote = typeof RESULT_ROBOT_NOTES[number];
 /** Everything except the message text. */
 export interface IntakeView {
+  scheduleOrigin?: ScheduleOrigin;
   intakeId: string;
   sourceKey: string;
   provider: ChannelProvider;
@@ -112,10 +114,20 @@ export interface IntakeView {
   /** Legacy rows have no trusted bot snapshot and cannot receive proactive registration DMs. */
   ingressRobotCode?: string | null;
   /** Account-share delegation source captured at ingress; null for ordinary intakes. */
-  capabilitySource: CapabilitySource | null;
+  inboxId: string | null;
+  /** One per inbound message; legacy rows (before v13) fall back to the intake id. */
+  correlationId: string;
+  /** The session scope the intake was routed into; null until the coordinator opens it. */
+  scopeKey: string | null;
+  /** v15: first time the intake was parked (never overwritten by a re-park); null if it was never parked. */
+  parkedAt: number | null;
+  /** `unregistered` or `unconnected:<provider>`; null if never parked. */
+  parkReason: string | null;
+  /** How many times a parked intake was claimed back for processing. */
+  resumeCount: number;
 }
 export interface ClaimedIntake extends IntakeView { text: string; images?: readonly RuntimeImageAttachment[] }
-export interface SettleIntakeInput { outcome: IntakeOutcome; reason?: string; userId?: string; requestId?: string; expiresAt?: number }
+export interface SettleIntakeInput { outcome: IntakeOutcome; reason?: string; userId?: string; requestId?: string; expiresAt?: number; parkReason?: ParkReason }
 
 export interface EnqueueDeliveryInput {
   intakeId: string;
@@ -159,7 +171,11 @@ export interface DeliveryView {
   errorCode: string | null;
   createdAt: number;
   sentAt: number | null;
+  /** The intake's correlation id; null on rows written before v13. */
+  correlationId: string | null;
 }
+export interface DeliveryAttemptInput { attempt: number; httpStatus?: number | null; dingtalkCode?: string | null; errorCode?: string | null; detail?: string | null }
+export interface DeliveryAttemptView { deliveryId: string; attempt: number; at: number; httpStatus: number | null; dingtalkCode: string | null; errorCode: string | null; detail: string | null }
 export interface ClaimedDelivery extends DeliveryView { text: string; cardJson?: string | null }
 export type DeliveryResult =
   | { status: "sent" }
@@ -305,7 +321,14 @@ CREATE TABLE intake (
   ingress_isolated INTEGER NOT NULL DEFAULT 0,
   ingress_robot_code TEXT,
   knowledge_tainted_at INTEGER,
-  capability_source_json TEXT
+  capability_source_json TEXT, -- R6-3: no longer written (legacy account-mode shared runs are gone); kept for old databases
+  inbox_id TEXT,
+  correlation_id TEXT,
+  scope_key TEXT,
+  parked_at INTEGER,
+  park_reason TEXT,
+  schedule_origin_json TEXT,
+  resume_count INTEGER NOT NULL DEFAULT 0
 ) STRICT;
 CREATE INDEX intake_state_received ON intake(state, received_at);
 CREATE INDEX intake_sender ON intake(client_id, corp_id, subject_kind, subject_id, conversation_id, agent_owner_id, agent_id, updated_at);
@@ -336,6 +359,8 @@ CREATE TABLE outbox (
   created_at INTEGER NOT NULL,
   sent_at INTEGER,
   card_json TEXT,
+  correlation_id TEXT,
+  traced_at INTEGER,
   UNIQUE (intake_id, seq),
   UNIQUE (intake_id, dedupe_key),
   CHECK (target_kind <> 'direct' OR (recipient_subject_kind IS NOT NULL AND recipient_subject_id IS NOT NULL)),
@@ -369,6 +394,19 @@ CREATE INDEX stream_record_intake ON stream_record(intake_id);
  * v10: one owner decision per (request, approval) submitted from a workbench conversation. The serve root writes it after
  * re-checking the intake; the Console coordinator claims it, re-checks the intake again and settles it with a fixed code.
  */
+/** v14: one row per send attempt of an outbox delivery (the outbox row itself keeps only the last error code). `detail` is a short fixed token, never provider text. */
+const DELIVERY_ATTEMPTS_SCHEMA = `
+CREATE TABLE IF NOT EXISTS delivery_attempts (
+  delivery_id TEXT NOT NULL,
+  attempt INTEGER NOT NULL,
+  at INTEGER NOT NULL,
+  http_status INTEGER,
+  dingtalk_code TEXT,
+  error_code TEXT,
+  detail TEXT
+) STRICT;
+CREATE INDEX IF NOT EXISTS delivery_attempts_delivery ON delivery_attempts(delivery_id, at);
+`;
 const DECISION_SCHEMA = `
 CREATE TABLE IF NOT EXISTS decision (
   decision_id TEXT PRIMARY KEY NOT NULL,
@@ -453,6 +491,27 @@ function migrateLegacySchema(db: Database): void {
   rebuildForWorkbench(db);
   const outboxColumns = new Set(db.query<{ name: string }, []>("PRAGMA table_info(outbox)").all().map(row => row.name));
   if (!outboxColumns.has("card_json")) db.exec("ALTER TABLE outbox ADD COLUMN card_json TEXT;");
+  // v13: one correlation id per inbound message. Old rows stay NULL (views fall back to the intake id); nothing is backfilled.
+  for (const column of ["inbox_id", "correlation_id", "scope_key"]) {
+    if (!new Set(db.query<{ name: string }, []>("PRAGMA table_info(intake)").all().map(row => row.name)).has(column)) db.exec(`ALTER TABLE intake ADD COLUMN ${column} TEXT;`);
+  }
+  if (!outboxColumns.has("correlation_id")) db.exec("ALTER TABLE outbox ADD COLUMN correlation_id TEXT;");
+  // v14: per-attempt delivery records, and the marker that says a terminal delivery has been written to a trace.
+  db.exec(DELIVERY_ATTEMPTS_SCHEMA);
+  if (!new Set(db.query<{ name: string }, []>("PRAGMA table_info(outbox)").all().map(row => row.name)).has("traced_at")) {
+    db.exec("ALTER TABLE outbox ADD COLUMN traced_at INTEGER;");
+  }
+  // Deliveries that settled before v14 are history (this runs only when migrating); they are not replayed into traces.
+  db.exec("UPDATE outbox SET traced_at=COALESCE(sent_at,created_at) WHERE traced_at IS NULL AND state IN ('sent','failed');");
+  if (!db.query<{ name: string }, []>("PRAGMA table_info(intake)").all().some(column => column.name === "schedule_origin_json")) db.exec("ALTER TABLE intake ADD COLUMN schedule_origin_json TEXT;");
+  // v15: generic park. A row parked before v15 was always an unregistered sender; its first park time is the best evidence we have.
+  const parkedColumns = new Set(db.query<{ name: string }, []>("PRAGMA table_info(intake)").all().map(row => row.name));
+  if (!parkedColumns.has("parked_at")) {
+    db.exec("ALTER TABLE intake ADD COLUMN parked_at INTEGER;");
+    db.exec("ALTER TABLE intake ADD COLUMN park_reason TEXT;");
+    db.exec("ALTER TABLE intake ADD COLUMN resume_count INTEGER NOT NULL DEFAULT 0;");
+    db.exec("UPDATE intake SET parked_at=updated_at, park_reason='unregistered' WHERE outcome='pending_binding' OR reason='binding_expired';");
+  }
   db.exec(DECISION_SCHEMA);
 }
 /**
@@ -483,9 +542,13 @@ const SCOPE_KEY = /^[a-f0-9]{64}$/;
 function sessionView(r: SessionRow): SessionView {
   return { scopeKey: r.scope_key, epoch: r.epoch, sessionKey: digest(`${r.scope_key}:${r.epoch}`).slice(0, 64), taintedAt: r.tainted_at };
 }
+const PARK_REASON = /^(unregistered|unconnected:[a-z0-9_-]{1,32})$/u;
+export type ParkReason = "unregistered" | `unconnected:${string}`;
+function parkReason(value: unknown): ParkReason { if (typeof value !== "string" || !PARK_REASON.test(value)) fail("INVALID_INPUT"); return value as ParkReason; }
 function scopeKeyOf(value: unknown): string { if (typeof value !== "string" || !SCOPE_KEY.test(value)) fail("INVALID_INPUT"); return value; }
 
 interface IntakeRow {
+  schedule_origin_json: string | null;
   intake_id: string; source_key: string; provider: ChannelProvider; connection_scope: string; host_account_id: string;
   connection_id: string; installation_id: string; conversation_id: string; conversation_kind: ConversationKind; message_id: string;
   client_id: string; corp_id: string; subject_kind: SubjectKind; subject_id: string; display_name: string;
@@ -495,7 +558,8 @@ interface IntakeRow {
   result_robot_id: string | null; result_robot_binding_id: string | null; result_robot_note: ResultRobotNote | null;
   ingress_isolated: number;
   ingress_robot_code: string | null;
-  capability_source_json: string | null;
+  inbox_id: string | null; correlation_id: string | null; scope_key: string | null;
+  parked_at: number | null; park_reason: string | null; resume_count: number;
 }
 interface OutboxRow {
   delivery_id: string; intake_id: string; request_id: string | null; seq: number; dedupe_key: string; kind: DeliveryKind;
@@ -503,7 +567,7 @@ interface OutboxRow {
   conversation_kind: ConversationKind; recipient_subject_kind: SubjectKind | null; recipient_subject_id: string | null;
   robot_id: string | null; audience: DeliveryAudience; body: string | null; body_digest: string; state: DeliveryState;
   claim_owner: string | null; claimed_at: number | null; attempts: number; next_attempt_at: number; error_code: string | null;
-  created_at: number; sent_at: number | null; card_json: string | null;
+  created_at: number; sent_at: number | null; card_json: string | null; correlation_id: string | null;
 }
 interface DecisionRow {
   decision_id: string; request_id: string; approval_id: string; user_id: string; conversation_id: string; decision: "approve" | "reject";
@@ -535,18 +599,10 @@ function intakeView(r: IntakeRow): IntakeView {
     resultRobotNote: r.result_robot_note,
     ingressIsolated: r.ingress_isolated === 1,
     ingressRobotCode: r.ingress_robot_code,
-    capabilitySource: parseCapabilitySource(r.capability_source_json),
+    inboxId: r.inbox_id, correlationId: r.correlation_id ?? r.intake_id, scopeKey: r.scope_key,
+    ...(r.schedule_origin_json ? { scheduleOrigin: JSON.parse(r.schedule_origin_json) as ScheduleOrigin } : {}),
+    parkedAt: r.parked_at ?? null, parkReason: r.park_reason ?? null, resumeCount: r.resume_count ?? 0,
   };
-}
-function parseCapabilitySource(json: string | null | undefined): CapabilitySource | null {
-  if (json === null || json === undefined) return null;
-  try { return capabilitySourceOf(JSON.parse(json)); } catch { return null; }
-}
-function capabilitySourceOf(value: unknown): CapabilitySource {
-  const c = obj(value, ["accountId", "pluginIds", "bindingEpoch"]);
-  if (!Array.isArray(c.pluginIds) || c.pluginIds.length === 0 || c.pluginIds.length > 64) fail("INVALID_INPUT");
-  const pluginIds = [...new Set(c.pluginIds.map(id => ident(id)))];
-  return { accountId: uuid(c.accountId), pluginIds, bindingEpoch: int(c.bindingEpoch) };
 }
 function deliveryView(r: OutboxRow): DeliveryView {
   return {
@@ -557,7 +613,7 @@ function deliveryView(r: OutboxRow): DeliveryView {
       ? { subjectKind: r.recipient_subject_kind, subjectId: r.recipient_subject_id } : null,
     robotId: r.robot_id, audience: r.audience, bodyDigest: r.body_digest, state: r.state, claimOwner: r.claim_owner,
     claimedAt: r.claimed_at, attempts: r.attempts, nextAttemptAt: r.next_attempt_at, errorCode: r.error_code,
-    createdAt: r.created_at, sentAt: r.sent_at,
+    createdAt: r.created_at, sentAt: r.sent_at, correlationId: r.correlation_id,
   };
 }
 function streamRecordView(r: StreamRecordRow): StreamRecordView {
@@ -572,8 +628,8 @@ function streamRecordView(r: StreamRecordRow): StreamRecordView {
   };
 }
 // Column lists without `body`, so a view can never leak it.
-const INTAKE_COLS = "intake_id,source_key,provider,connection_scope,host_account_id,connection_id,installation_id,conversation_id,conversation_kind,message_id,client_id,corp_id,subject_kind,subject_id,display_name,agent_owner_id,agent_id,agent_revision,body_digest,state,claim_owner,claimed_at,outcome,reason,user_id,request_id,received_at,updated_at,expires_at,result_robot_id,result_robot_binding_id,result_robot_note,ingress_isolated,ingress_robot_code,capability_source_json";
-const OUTBOX_COLS = "delivery_id,intake_id,request_id,seq,dedupe_key,kind,target_kind,host_account_id,connection_id,conversation_id,conversation_kind,recipient_subject_kind,recipient_subject_id,robot_id,audience,body_digest,state,claim_owner,claimed_at,attempts,next_attempt_at,error_code,created_at,sent_at";
+const INTAKE_COLS = "intake_id,source_key,provider,connection_scope,host_account_id,connection_id,installation_id,conversation_id,conversation_kind,message_id,client_id,corp_id,subject_kind,subject_id,display_name,agent_owner_id,agent_id,agent_revision,body_digest,state,claim_owner,claimed_at,outcome,reason,user_id,request_id,received_at,updated_at,expires_at,result_robot_id,result_robot_binding_id,result_robot_note,ingress_isolated,ingress_robot_code,inbox_id,correlation_id,scope_key,parked_at,park_reason,resume_count,schedule_origin_json";
+const OUTBOX_COLS = "delivery_id,intake_id,request_id,seq,dedupe_key,kind,target_kind,host_account_id,connection_id,conversation_id,conversation_kind,recipient_subject_kind,recipient_subject_id,robot_id,audience,body_digest,state,claim_owner,claimed_at,attempts,next_attempt_at,error_code,created_at,sent_at,correlation_id";
 
 function guarded<T>(fn: () => T): T {
   try { return fn(); } catch (error) {
@@ -606,8 +662,11 @@ function storage(platformRoot: string): { dir: string; path: string } {
 export class ChannelTaskLedger {
   readonly #db: Database;
   readonly #now: () => number;
+  readonly #root: string;
   #closed = false;
-  private constructor(db: Database, now: () => number) { this.#db = db; this.#now = now; }
+  private constructor(db: Database, now: () => number, root: string) { this.#db = db; this.#now = now; this.#root = root; }
+  /** The platform data root this ledger lives under (the trace store uses the same root). */
+  get root(): string { return this.#root; }
 
   static open(platformRoot: string, options: ChannelLedgerOptions = {}): ChannelTaskLedger {
     return guarded(() => {
@@ -630,6 +689,7 @@ export class ChannelTaskLedger {
             database.exec(SCHEMA);
             database.exec(SESSIONS_SCHEMA);
             database.exec(DECISION_SCHEMA);
+            database.exec(DELIVERY_ATTEMPTS_SCHEMA);
             database.exec(`PRAGMA user_version=${CHANNEL_LEDGER_SCHEMA_VERSION}`);
           } else if (again >= 1 && again < CHANNEL_LEDGER_SCHEMA_VERSION) {
             migrateLegacySchema(database);
@@ -638,7 +698,7 @@ export class ChannelTaskLedger {
         }).immediate();
         if (migrating) database.exec("PRAGMA foreign_keys=ON;");
         for (const suffix of ["", "-wal", "-shm"]) privateFile(path + suffix);
-        return new ChannelTaskLedger(database, (opts.now as (() => number) | undefined) ?? Date.now);
+        return new ChannelTaskLedger(database, (opts.now as (() => number) | undefined) ?? Date.now, platformRoot);
       } catch (error) {
         try { db?.close(); } catch { /* keep cleanup details out of errors */ }
         throw error;
@@ -662,7 +722,7 @@ export class ChannelTaskLedger {
         db.exec("PRAGMA busy_timeout=2000;");
         const version = db.query<{ user_version: number }, []>("PRAGMA user_version").get()?.user_version ?? -1;
         if (version !== CHANNEL_LEDGER_SCHEMA_VERSION) fail("UNAVAILABLE");
-        return new ChannelTaskLedger(db, Date.now);
+        return new ChannelTaskLedger(db, Date.now, platformRoot);
       } catch (error) { try { db.close(); } catch { /* ignore */ } throw error; }
     });
   }
@@ -684,7 +744,9 @@ export class ChannelTaskLedger {
   // ---- intake ----
   submitIntake(input: SubmitIntakeInput): { intakeId: string; created: boolean } {
     const i = obj(input, ["provider", "hostAccountId", "connectionId", "installationId", "conversationId", "conversationKind",
-      "messageId", "sender", "agentOwnerId", "agentId", "agentRevision", "text", "images", "resultRobot", "resultRobotNote", "ingressIsolated", "ingressRobotCode", "capabilitySource"]);
+      "scheduleOrigin", "messageId", "sender", "agentOwnerId", "agentId", "agentRevision", "text", "images", "resultRobot", "resultRobotNote", "ingressIsolated", "ingressRobotCode", "inboxId", "correlationId"]);
+    const origin = i.scheduleOrigin === undefined ? null : obj(i.scheduleOrigin, ["scheduleId", "scheduledFor", "userId"]);
+    const scheduleOrigin = origin === null ? null : { scheduleId: uuid(origin.scheduleId), scheduledFor: int(origin.scheduledFor), userId: uuid(origin.userId) };
     const provider = oneOf(i.provider, PROVIDERS);
     const who = sender(i.sender);
     const row = {
@@ -703,7 +765,8 @@ export class ChannelTaskLedger {
     if (i.ingressIsolated !== undefined && typeof i.ingressIsolated !== "boolean") fail("INVALID_INPUT");
     const ingressIsolated = i.ingressIsolated === true ? 1 : 0;
     const ingressRobotCode = i.ingressRobotCode === undefined ? null : ident(i.ingressRobotCode);
-    const capabilityJson = i.capabilitySource === undefined || i.capabilitySource === null ? null : JSON.stringify(capabilitySourceOf(i.capabilitySource));
+    const inboxId = i.inboxId === undefined ? null : ident(i.inboxId);
+    const correlationId = i.correlationId === undefined ? inboxId ?? randomUUID().replaceAll("-", "") : ident(i.correlationId);
     const scope = connectionScope(provider, who);
     const sourceKey = JSON.stringify([provider, scope, row.conversation, row.message, row.owner, row.agent]);
     const bodyDigest = digest(imagesJson === null ? body : JSON.stringify([body, images]));
@@ -716,18 +779,28 @@ export class ChannelTaskLedger {
           && existing.subject_id === who.subjectId && existing.agent_revision === row.revision;
         // The result-robot fields are deliberately NOT part of the identity: bindings may change between redeliveries, so
         // the first write wins and a differing redelivered value is ignored (the stored row is the original decision).
-        if (!same) fail("CONFLICT");
+        if (!same || (existing.schedule_origin_json ?? null) !== (scheduleOrigin === null ? null : JSON.stringify(scheduleOrigin))) fail("CONFLICT");
         return { intakeId: existing.intake_id, created: false };
       }
       const intakeId = randomUUID();
       this.#db.query(`INSERT INTO intake (intake_id,source_key,provider,connection_scope,host_account_id,connection_id,installation_id,
         conversation_id,conversation_kind,message_id,client_id,corp_id,subject_kind,subject_id,display_name,agent_owner_id,agent_id,
-        agent_revision,body,body_digest,images_json,state,received_at,updated_at,result_robot_id,result_robot_binding_id,result_robot_note,ingress_isolated,ingress_robot_code,capability_source_json)
-        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'queued',?,?,?,?,?,?,?,?)`).run(
+        agent_revision,body,body_digest,images_json,state,received_at,updated_at,result_robot_id,result_robot_binding_id,result_robot_note,ingress_isolated,ingress_robot_code,inbox_id,correlation_id,schedule_origin_json)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'queued',?,?,?,?,?,?,?,?,?,?)`).run(
         intakeId, sourceKey, provider, scope, row.host, row.connection, row.installation, row.conversation, row.kind, row.message,
         who.clientId, who.corpId, who.subjectKind, who.subjectId, who.displayName, row.owner, row.agent, row.revision,
-        body, bodyDigest, imagesJson, now, now, resultRobot?.robotId ?? null, resultRobot?.bindingId ?? null, robotNote, ingressIsolated, ingressRobotCode, capabilityJson);
+        body, bodyDigest, imagesJson, now, now, resultRobot?.robotId ?? null, resultRobot?.bindingId ?? null, robotNote, ingressIsolated, ingressRobotCode, inboxId, correlationId, scheduleOrigin === null ? null : JSON.stringify(scheduleOrigin));
       return { intakeId, created: true };
+    });
+  }
+
+  claimIntakeById(owner: string, intakeId: string): ClaimedIntake | null {
+    const who = ident(owner), id = uuid(intakeId);
+    return this.#tx(now => {
+      const row = this.#db.query<IntakeRow, [string]>("SELECT * FROM intake WHERE intake_id=? AND state='queued'").get(id);
+      if (!row) return null;
+      this.#db.query("UPDATE intake SET state='claimed',claim_owner=?,claimed_at=?,updated_at=? WHERE intake_id=?").run(who, now, now, id);
+      return { ...intakeView({ ...row, state: "claimed", claim_owner: who, claimed_at: now, updated_at: now }), text: row.body ?? "" };
     });
   }
 
@@ -780,23 +853,25 @@ export class ChannelTaskLedger {
       for (const delivery of deliveries) this.enqueueDelivery({ ...delivery, intakeId });
       if (result.outcome === "pending_binding") {
         if (result.expiresAt === undefined || result.userId !== undefined || result.requestId !== undefined || result.reason !== undefined) fail("INVALID_INPUT");
-        this.parkIntake(owner, intakeId, { expiresAt: result.expiresAt });
+        this.parkIntake(owner, intakeId, { expiresAt: result.expiresAt, ...(result.parkReason === undefined ? {} : { reason: result.parkReason }) });
       } else this.settleIntake(owner, intakeId, result);
     });
   }
 
   // ---- parked intake (sender not bound yet; the body is kept, bounded by `expires_at`) ----
   /** Parks a claimed row: settled / `pending_binding` with the private body KEPT until `expiresAt`. Keeps the newest few per exact identity. */
-  parkIntake(owner: string, intakeId: string, options: { expiresAt: number }): void {
+  parkIntake(owner: string, intakeId: string, options: { expiresAt: number; reason?: ParkReason }): void {
     const who = ident(owner);
     const id = uuid(intakeId);
-    const expiresAt = int(obj(options, ["expiresAt"]).expiresAt);
+    const po = obj(options, ["expiresAt", "reason"]);
+    const expiresAt = int(po.expiresAt);
+    const reason = po.reason === undefined ? null : parkReason(po.reason); // absent: keep the earlier reason, else `unregistered`
     this.#tx((now) => {
       const row = this.#db.query<IntakeRow, [string]>("SELECT * FROM intake WHERE intake_id=?").get(id);
       if (!row) fail("NOT_FOUND");
       if (row.claim_owner !== who || row.state !== "claimed") fail("CONFLICT");
-      this.#db.query("UPDATE intake SET state='settled',outcome='pending_binding',reason=NULL,user_id=NULL,request_id=NULL,expires_at=?,updated_at=? WHERE intake_id=?")
-        .run(expiresAt, now, id);
+      this.#db.query("UPDATE intake SET state='settled',outcome='pending_binding',reason=NULL,user_id=NULL,request_id=NULL,expires_at=?,updated_at=?,parked_at=COALESCE(parked_at,?),park_reason=COALESCE(?,park_reason,'unregistered') WHERE intake_id=?")
+        .run(expiresAt, now, now, reason, id);
       // A sender that stays unbound cannot grow private text without limit: older parked rows of this exact identity expire now.
       this.#db.query(
         `UPDATE intake SET outcome='rejected',reason='binding_expired',body=NULL,images_json=NULL,updated_at=? WHERE intake_id IN (
@@ -816,11 +891,39 @@ export class ChannelTaskLedger {
       const rows = this.#db.query<IntakeRow, [number, number]>(
         `SELECT * FROM intake WHERE state='settled' AND outcome='pending_binding' AND expires_at>? AND body IS NOT NULL ORDER BY received_at, rowid LIMIT ?`,
       ).all(at, limit);
-      const update = this.#db.query("UPDATE intake SET state='claimed',outcome=NULL,claim_owner=?,claimed_at=?,updated_at=? WHERE intake_id=?");
+      const update = this.#db.query("UPDATE intake SET state='claimed',outcome=NULL,claim_owner=?,claimed_at=?,updated_at=?,resume_count=resume_count+1 WHERE intake_id=?");
       return rows.map((r) => {
         update.run(who, now, now, r.intake_id);
-        return { ...intakeView({ ...r, state: "claimed", outcome: null, claim_owner: who, claimed_at: now, updated_at: now }), text: r.body ?? "", ...(r.images_json === null ? {} : { images: taskImages(JSON.parse(r.images_json)) }) };
+        return { ...intakeView({ ...r, state: "claimed", outcome: null, claim_owner: who, claimed_at: now, updated_at: now, resume_count: (r.resume_count ?? 0) + 1 }), text: r.body ?? "", ...(r.images_json === null ? {} : { images: taskImages(JSON.parse(r.images_json)) }) };
       });
+    });
+  }
+
+  /**
+   * R4 scene D: a message whose task was admitted (outcome `task`) but could not do its job for want of a work account goes back to
+   * parked with its text restored from the caller's memory, so it can run again as a NEW task once the account is connected. Same
+   * bounds as any parked row (body kept only until `expiresAt`, newest few per identity). The queued deliveries commit with it.
+   */
+  reparkTaskIntake(intakeId: string, input: { text: string; images?: readonly RuntimeImageAttachment[]; expiresAt: number; parkReason: ParkReason }, deliveries: readonly Omit<EnqueueDeliveryInput, "intakeId">[]): void {
+    const id = uuid(intakeId);
+    const o = obj(input, ["text", "images", "expiresAt", "parkReason"]);
+    const body = text(o.text, CHANNEL_INTAKE_BODY_MAX_BYTES, undefined);
+    let images: readonly RuntimeImageAttachment[];
+    try { images = taskImages(o.images ?? []); } catch { fail("INVALID_INPUT"); }
+    const expiresAt = int(o.expiresAt);
+    const reason = parkReason(o.parkReason);
+    this.#tx((now) => {
+      const row = this.#db.query<IntakeRow, [string]>("SELECT * FROM intake WHERE intake_id=?").get(id);
+      if (!row) fail("NOT_FOUND");
+      if (row.state !== "settled" || row.outcome !== "task") fail("CONFLICT");
+      for (const delivery of deliveries) this.enqueueDelivery({ ...delivery, intakeId: id });
+      this.#db.query("UPDATE intake SET state='settled',outcome='pending_binding',reason=NULL,user_id=NULL,request_id=NULL,body=?,images_json=?,expires_at=?,updated_at=?,parked_at=?,park_reason=? WHERE intake_id=?")
+        .run(body, images.length ? JSON.stringify(images) : null, expiresAt, now, now, reason, id);
+      this.#db.query(
+        `UPDATE intake SET outcome='rejected',reason='binding_expired',body=NULL,images_json=NULL,updated_at=? WHERE intake_id IN (
+           SELECT intake_id FROM intake WHERE state='settled' AND outcome='pending_binding' AND client_id=? AND corp_id=? AND subject_kind=? AND subject_id=?
+           ORDER BY received_at DESC, rowid DESC LIMIT -1 OFFSET ?)`,
+      ).run(now, row.client_id, row.corp_id, row.subject_kind, row.subject_id, PARKED_PER_IDENTITY);
     });
   }
 
@@ -832,7 +935,8 @@ export class ChannelTaskLedger {
       const row = this.#db.query<IntakeRow, [string]>("SELECT * FROM intake WHERE intake_id=?").get(id);
       if (!row) fail("NOT_FOUND");
       if (row.claim_owner !== who || row.state !== "claimed" || row.expires_at === null || row.body === null) fail("CONFLICT");
-      this.#db.query("UPDATE intake SET state='settled',outcome='pending_binding',updated_at=? WHERE intake_id=?").run(now, id);
+      // The claim counted a resume that did not happen: the row goes back unchanged.
+      this.#db.query("UPDATE intake SET state='settled',outcome='pending_binding',updated_at=?,resume_count=MAX(0,resume_count-1) WHERE intake_id=?").run(now, id);
     });
   }
 
@@ -889,10 +993,10 @@ export class ChannelTaskLedger {
       const deliveryId = randomUUID();
       this.#db.query(`INSERT INTO outbox (delivery_id,intake_id,request_id,seq,dedupe_key,kind,target_kind,host_account_id,connection_id,
         conversation_id,conversation_kind,recipient_subject_kind,recipient_subject_id,robot_id,audience,body,body_digest,state,attempts,
-        next_attempt_at,created_at,card_json) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'queued',0,?,?,?)`).run(
+        next_attempt_at,created_at,card_json,correlation_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'queued',0,?,?,?,?)`).run(
         deliveryId, intakeId, requestId, seq, dedupeKey, kind, targetKind, host ?? intake.host_account_id,
         connection ?? intake.connection_id, conversation ?? intake.conversation_id, convKind ?? intake.conversation_kind,
-        to?.subjectKind ?? null, to?.subjectId ?? null, robotId ?? null, audience, body, bodyDigest, nextAt ?? now, now, card);
+        to?.subjectKind ?? null, to?.subjectId ?? null, robotId ?? null, audience, body, bodyDigest, nextAt ?? now, now, card, intake.correlation_id ?? intake.intake_id);
       return { deliveryId, created: true };
     });
   }
@@ -918,15 +1022,15 @@ export class ChannelTaskLedger {
       if (existing) {
         if (existing.state === "sending") return { deliveryId: existing.delivery_id, applied: false };
         this.#db.query(`UPDATE outbox SET seq=?,body=?,body_digest=?,card_json=?,state='queued',claim_owner=NULL,claimed_at=NULL,attempts=0,
-          next_attempt_at=?,error_code=NULL,created_at=?,sent_at=NULL WHERE delivery_id=?`).run(seq, body, bodyDigest, card, now, now, existing.delivery_id);
+          next_attempt_at=?,error_code=NULL,created_at=?,sent_at=NULL,traced_at=NULL WHERE delivery_id=?`).run(seq, body, bodyDigest, card, now, now, existing.delivery_id);
         return { deliveryId: existing.delivery_id, applied: true };
       }
       const deliveryId = randomUUID();
       this.#db.query(`INSERT INTO outbox (delivery_id,intake_id,request_id,seq,dedupe_key,kind,target_kind,host_account_id,connection_id,
         conversation_id,conversation_kind,recipient_subject_kind,recipient_subject_id,robot_id,audience,body,body_digest,state,attempts,
-        next_attempt_at,created_at,card_json) VALUES (?,?,?,?,?,'status','conversation',?,?,?,?,NULL,NULL,NULL,'conversation',?,?,'queued',0,?,?,?)`).run(
+        next_attempt_at,created_at,card_json,correlation_id) VALUES (?,?,?,?,?,'status','conversation',?,?,?,?,NULL,NULL,NULL,'conversation',?,?,'queued',0,?,?,?,?)`).run(
         deliveryId, intakeId, requestId, seq, dedupeKey, intake.host_account_id, intake.connection_id, intake.conversation_id,
-        intake.conversation_kind, body, bodyDigest, now, now, card);
+        intake.conversation_kind, body, bodyDigest, now, now, card, intake.correlation_id ?? intake.intake_id);
       return { deliveryId, applied: true };
     });
   }
@@ -1236,6 +1340,12 @@ export class ChannelTaskLedger {
     });
   }
 
+  /** Records the session scope an intake was routed into (first write wins; the scope key is a digest, never an id). */
+  noteIntakeScope(intakeId: string, scopeKey: string): void {
+    const id = uuid(intakeId), key = scopeKeyOf(scopeKey);
+    this.#tx(() => { this.#db.query("UPDATE intake SET scope_key=COALESCE(scope_key,?) WHERE intake_id=?").run(key, id); });
+  }
+
   /** Sets `tainted_at` once; a stale epoch (the session was reset since) changes nothing. Only `resetSession` ever clears it. */
   markSessionTainted(scopeKey: string, epoch: number): SessionView {
     const key = scopeKeyOf(scopeKey);
@@ -1258,6 +1368,13 @@ export class ChannelTaskLedger {
     });
   }
 
+  /** Read-only proof that this persisted scope was partitioned for a group shared identity. */
+  sessionUsesSharedIdentity(scopeKey: string, connectionScope: string): boolean {
+    const row = this.#db.query<{ connection_scope: string }, [string]>("SELECT connection_scope FROM sessions WHERE scope_key=?").get(scopeKey);
+    const prefix = `${connectionScope}:group-shared-v1:`;
+    return row !== null && row.connection_scope.startsWith(prefix) && /^[a-f0-9]{64}$/u.test(row.connection_scope.slice(prefix.length));
+  }
+
   getSession(scopeKey: string): SessionView | null {
     const key = scopeKeyOf(scopeKey);
     return this.#read(() => {
@@ -1275,6 +1392,10 @@ export class ChannelTaskLedger {
     });
   }
   /** Host-only lookup also covers preparation before the coordinator settles admission. */
+  findScheduleIntake(scheduleId: string, scheduledFor: number): IntakeView | null {
+    const row = this.#db.query<IntakeRow, [string, number]>(`SELECT ${INTAKE_COLS} FROM intake WHERE json_extract(schedule_origin_json,'$.scheduleId')=? AND json_extract(schedule_origin_json,'$.scheduledFor')=? LIMIT 1`).get(scheduleId, scheduledFor);
+    return row === null ? null : intakeView(row);
+  }
   findKnowledgeIntake(source: { connectionScope: string; conversationId: string; messageId: string }, agent: { ownerAccountId: string; agentId: string; revision: number }): IntakeView | null {
     return this.#read(() => {
       const rows = this.#db.query<IntakeRow, [string, string, string, string, string, number]>(
@@ -1316,14 +1437,75 @@ export class ChannelTaskLedger {
     const id = uuid(obj(options, ["intakeId"]).intakeId);
     return this.#read(() => this.#db.query<OutboxRow, [string]>(`SELECT ${OUTBOX_COLS} FROM outbox WHERE intake_id=? ORDER BY seq`).all(id).map(deliveryView));
   }
-  /** Only terminal registration DMs without a group receipt. Read all ages, so restarts and busy groups cannot lose one. */
-  pendingRegistrationReceipts(limit: number): Array<{ intakeId: string; sent: boolean }> {
+  /** One delivery by id; never includes a body. */
+  getDelivery(deliveryId: string): DeliveryView | null {
+    const id = uuid(deliveryId);
+    return this.#read(() => {
+      const row = this.#db.query<OutboxRow, [string]>(`SELECT ${OUTBOX_COLS} FROM outbox WHERE delivery_id=?`).get(id);
+      return row ? deliveryView(row) : null;
+    });
+  }
+  /**
+   * Every intake a reference could name: the intake id, the DingTalk message id (`transport_event_id`), the correlation id or
+   * the inbox id. A message can reach several Agents, so more than one row is possible. Newest first.
+   */
+  findIntakesByReference(reference: string, limit = 20): IntakeView[] {
+    const ref = ident(reference);
+    const bound = int(limit, 1, 200);
+    return this.#read(() => this.#db.query<IntakeRow, [string, string, string, string, number]>(
+      `SELECT ${INTAKE_COLS} FROM intake WHERE intake_id=? OR message_id=? OR correlation_id=? OR inbox_id=? ORDER BY received_at DESC, rowid DESC LIMIT ?`,
+    ).all(ref, ref, ref, ref, bound).map(intakeView));
+  }
+  /** Records one send attempt of a delivery. `detail` and the codes are short tokens; anything else is dropped, never stored. */
+  recordDeliveryAttempt(deliveryId: string, attempt: DeliveryAttemptInput): void {
+    const id = uuid(deliveryId);
+    const a = obj(attempt, ["attempt", "httpStatus", "dingtalkCode", "errorCode", "detail"]);
+    const n = int(a.attempt, 0, 10_000);
+    const http = a.httpStatus === undefined || a.httpStatus === null ? null : int(a.httpStatus, 100, 599);
+    const token = (value: unknown, pattern: RegExp): string | null => typeof value === "string" && pattern.test(value) ? value : null;
+    const provider = token(a.dingtalkCode, /^[A-Za-z0-9_.:-]{1,80}$/u);
+    const error = token(a.errorCode, CODE);
+    const detail = token(a.detail, /^[A-Za-z0-9_.:-]{1,120}$/u);
+    this.#tx((now) => {
+      this.#db.query("INSERT INTO delivery_attempts (delivery_id,attempt,at,http_status,dingtalk_code,error_code,detail) VALUES (?,?,?,?,?,?,?)")
+        .run(id, n, now, http, provider, error, detail);
+    });
+  }
+  /** Attempts of one delivery, or of every delivery of one intake, oldest first. */
+  listDeliveryAttempts(options: { deliveryId: string } | { intakeId: string }): DeliveryAttemptView[] {
+    const where = "deliveryId" in options ? "delivery_id=?" : "delivery_id IN (SELECT delivery_id FROM outbox WHERE intake_id=?)";
+    const id = uuid("deliveryId" in options ? options.deliveryId : options.intakeId);
+    return this.#read(() => this.#db.query<{ delivery_id: string; attempt: number; at: number; http_status: number | null; dingtalk_code: string | null; error_code: string | null; detail: string | null }, [string]>(
+      `SELECT delivery_id,attempt,at,http_status,dingtalk_code,error_code,detail FROM delivery_attempts WHERE ${where} ORDER BY at, rowid`).all(id)
+      .map(r => ({ deliveryId: r.delivery_id, attempt: r.attempt, at: r.at, httpStatus: r.http_status, dingtalkCode: r.dingtalk_code, errorCode: r.error_code, detail: r.detail })));
+  }
+  /**
+   * Terminal deliveries (sent / failed) whose outcome has not been written to a trace yet, oldest first, with what the trace
+   * writer needs from the intake. Workbench status cards are excluded: they are re-queued continuously and are not receipts.
+   */
+  pendingDeliveryTraces(limit: number): Array<{ delivery: DeliveryView; provider: ChannelProvider; installationId: string; userId: string | null; taskId: string | null }> {
     const bound = int(limit, 1, 1000);
-    return this.#read(() => this.#db.query<{ intake_id: string; state: string }, [number]>(`
-      SELECT d.intake_id, d.state FROM outbox d JOIN intake i ON i.intake_id=d.intake_id
-      WHERE d.dedupe_key='registration_help:private' AND d.state IN ('sent','failed') AND i.conversation_kind='group'
-        AND NOT EXISTS (SELECT 1 FROM outbox receipt WHERE receipt.intake_id=d.intake_id AND receipt.dedupe_key='registration_help:receipt')
-      ORDER BY d.created_at, d.rowid LIMIT ?`).all(bound).map(row => ({ intakeId: row.intake_id, sent: row.state === "sent" })));
+    return this.#read(() => this.#db.query<OutboxRow & { i_provider: ChannelProvider; i_installation: string; i_user: string | null; i_request: string | null }, [number]>(
+      `SELECT ${OUTBOX_COLS.split(",").map(c => `o.${c}`).join(",")}, i.provider AS i_provider, i.installation_id AS i_installation, i.user_id AS i_user, i.request_id AS i_request
+         FROM outbox o JOIN intake i ON i.intake_id=o.intake_id
+        WHERE o.traced_at IS NULL AND o.state IN ('sent','failed') AND o.dedupe_key NOT LIKE 'status:%'
+        ORDER BY o.created_at, o.rowid LIMIT ?`).all(bound)
+      .map(r => ({ delivery: deliveryView(r), provider: r.i_provider, installationId: r.i_installation, userId: r.i_user, taskId: r.request_id ?? r.i_request })));
+  }
+  /** Marks a terminal delivery as written to a trace; a re-queued delivery clears the mark again. */
+  markDeliveryTraced(deliveryId: string): void {
+    const id = uuid(deliveryId);
+    this.#tx((now) => { this.#db.query("UPDATE outbox SET traced_at=? WHERE delivery_id=? AND traced_at IS NULL").run(now, id); });
+  }
+
+  /** Only terminal registration DMs without a group receipt. Read all ages, so restarts and busy groups cannot lose one. */
+  pendingRegistrationReceipts(limit: number): Array<{ intakeId: string; sent: boolean; senderName: string }> {
+    const bound = int(limit, 1, 1000);
+    return this.#read(() => this.#db.query<{ intake_id: string; state: string; display_name: string }, [number]>(`
+      SELECT d.intake_id, d.state, i.display_name FROM outbox d JOIN intake i ON i.intake_id=d.intake_id
+      WHERE d.dedupe_key IN ('onboarding:private','registration_help:private') AND d.state IN ('sent','failed') AND i.conversation_kind='group'
+        AND NOT EXISTS (SELECT 1 FROM outbox receipt WHERE receipt.intake_id=d.intake_id AND receipt.dedupe_key IN ('onboarding:receipt','registration_help:receipt'))
+      ORDER BY d.created_at, d.rowid LIMIT ?`).all(bound).map(row => ({ intakeId: row.intake_id, sent: row.state === "sent", senderName: row.display_name })));
   }
   /** Only questions actually delivered privately to this exact authenticated sender can bridge back to a group task. */
   findPrivateQuestionIntakes(input: { sender: ChannelSender; hostAccountId: string; connectionId: string }): IntakeView[] {
@@ -1350,19 +1532,16 @@ export class ChannelTaskLedger {
     ).all(...args).map(intakeView));
   }
 
-  /**
-   * Delegated (account-share) tasks of one installation that have no terminal delivery or terminal streaming card yet, other than `exceptIntakeId`.
-   * Counts the `task` intakes only (a refused or reply intake never held a slot); rows untouched for a day are not live.
-   */
-  countOpenDelegated(installationId: string, exceptIntakeId: string): number {
-    const installation = ident(installationId);
-    const except = uuid(exceptIntakeId);
-    return this.#read(() => this.#db.query<{ n: number }, [string, string, number]>(`
-      SELECT COUNT(*) AS n FROM intake i WHERE i.installation_id=? AND i.capability_source_json IS NOT NULL AND i.outcome='task'
-        AND i.intake_id<>? AND i.updated_at>?
-        AND NOT EXISTS (SELECT 1 FROM outbox o WHERE o.intake_id=i.intake_id AND o.dedupe_key IN ('result','failure'))
-        AND NOT EXISTS (SELECT 1 FROM stream_record s WHERE s.intake_id=i.intake_id AND s.mode='streaming' AND s.terminal_version IS NOT NULL)`)
-      .get(installation, except, this.#now() - OPEN_DELEGATED_WINDOW_MS)?.n ?? 0);
+  /** R4: the newest intake of one DingTalk staff identity (a direct chat first), the anchor for a DM that has no message of its own. */
+  latestIntakeOfStaff(identity: { clientId: string; corpId: string; subjectId: string }): IntakeView | null {
+    const args = [ident(identity.clientId), ident(identity.corpId, true), ident(identity.subjectId)];
+    return this.#read(() => {
+      const row = this.#db.query<IntakeRow, string[]>(
+        `SELECT ${INTAKE_COLS} FROM intake WHERE provider='dingtalk' AND client_id=? AND corp_id=? AND subject_kind='staff' AND subject_id=?
+         ORDER BY (conversation_kind='direct') DESC, received_at DESC, rowid DESC LIMIT 1`,
+      ).get(...args);
+      return row === null || row === undefined ? null : intakeView(row);
+    });
   }
 
   /** Deletes settled intake rows last updated more than `olderThanMs` ago, with their (all terminal) deliveries. */
@@ -1373,6 +1552,7 @@ export class ChannelTaskLedger {
         AND NOT (i.outcome='pending_binding' AND i.expires_at>?)
         AND NOT EXISTS (SELECT 1 FROM outbox o WHERE o.intake_id=i.intake_id AND o.state IN ('queued','sending'))`;
       const cutoff = now - older;
+      this.#db.query(`DELETE FROM delivery_attempts WHERE delivery_id IN (SELECT delivery_id FROM outbox WHERE intake_id IN (${eligible}))`).run(cutoff, now);
       const deliveries = this.#db.query(`DELETE FROM outbox WHERE intake_id IN (${eligible})`).run(cutoff, now).changes;
       const intake = this.#db.query(`DELETE FROM intake WHERE intake_id IN (${eligible})`).run(cutoff, now).changes;
       this.#db.query("DELETE FROM decision WHERE state='settled' AND updated_at<=?").run(cutoff);

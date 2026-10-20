@@ -37,7 +37,7 @@ const answer: llmGateway.ModelStreamEvent[] = [
 ];
 const schemaName = (schema: unknown): string => { const s = schema as { function?: { name?: string }; name?: string }; return String(s.function?.name ?? s.name ?? ""); };
 
-async function fixture(options: { call?: { actionId: string; arguments: Record<string, unknown> } | null; connect?: PersonalProvider[]; noRuntimeCancel?: boolean } = {}) {
+async function fixture(options: { call?: { actionId: string; arguments: Record<string, unknown> } | null; connect?: PersonalProvider[]; noRuntimeCancel?: boolean; settlement?: { status: "partial" | "failed" | "cancelled"; reason: string; text: string } } = {}) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "personal-service-runtime-")));
   cleanups.push(() => removeBuiltinFixture(root));
   const paths = resolvePaths(root);
@@ -66,7 +66,13 @@ async function fixture(options: { call?: { actionId: string; arguments: Record<s
   const service = new PersonalToolsService({
     platformRoot: root, isUserEnabled: () => true,
     resolveAgent: () => ({ revision: 1, catalogRevision: 1, actionIds: ["a1.workitem.get", "dws.todo.self.create"] }),
-    execution: { paths, inProcessForTests: { runtime: async () => options.noRuntimeCancel ? { run: (...a: Parameters<RuntimeHost["run"]>) => host!.run(...a), runStatus: (id: string) => host!.runStatus(id), cancelCodingTask: async () => {} } : host! }, driver, loadAgent: (_paths, ref) => registry.getAgent(ref.agentId) },
+    execution: { paths, inProcessForTests: { runtime: async () => options.settlement ? {
+      run: async (input: { correlationId: string }, opts: { onEvent?: (event: Record<string, unknown>) => void }) => {
+        const value = options.settlement!;
+        opts.onEvent?.({ type: `run.${value.status}`, sequence: 1, occurred_at: Date.now() / 1000, data: { reason: value.reason, final_answer: value.text } });
+        return { correlationId: input.correlationId, runtimeSessionId: "settled-session", runtimeRunId: "settled-run", status: value.status === "cancelled" ? "failed" as const : value.status, resultText: value.text, errorText: "" };
+      }, runStatus: async () => options.settlement!.status, cancelCodingTask: async () => {},
+    } : options.noRuntimeCancel ? { run: (...a: Parameters<RuntimeHost["run"]>) => host!.run(...a), runStatus: (id: string) => host!.runStatus(id), cancelCodingTask: async () => {} } : host! }, driver, loadAgent: (_paths, ref) => registry.getAgent(ref.agentId) },
   });
   cleanups.push(() => service.close());
   const hostOptions = service.hostOptions()!;
@@ -181,7 +187,13 @@ test("an uncaptured account denies the original run; connecting requires a fresh
   expect(f.driverCalls).toHaveLength(0);
   expect(JSON.stringify(await f.service.trace(A, id, { after: 0, limit: 500 }))).toContain("personal_authority_changed");
   await expect(f.service.resumeTask(A, id, waiting.request.revision)).rejects.toMatchObject({ code: "CONFLICT" }); // nothing to bind yet
+  // R4 scene D: the denial names the provider the user has not connected; connecting it clears the need.
+  expect(f.service.connectionNeeded(A, id)).toBe("a1");
+  expect(f.service.connectionNeeded(B, id)).toBeNull();
+  expect(f.service.accountConnected(A, "a1")).toBe(false);
   f.connect("a1");
+  expect(f.service.connectionNeeded(A, id)).toBeNull();
+  expect(f.service.accountConnected(A, "a1")).toBe(true);
   await expect(f.service.resumeTask(A, id, waiting.request.revision + 5)).rejects.toMatchObject({ code: "CONFLICT" });
   await expect(f.service.resumeTask(B, id, waiting.request.revision)).rejects.toMatchObject({ code: "NOT_FOUND" });
   const current = await f.service.task(A, id);
@@ -343,3 +355,34 @@ test("a Runtime wait the flow cannot answer ends the task as failed instead of l
   expect(cancelled).toEqual(["r-1"]);
   await expect(service.replyTask(A, id, view.request.revision, "x")).rejects.toMatchObject({ code: "CONFLICT" });
 });
+
+for (const reason of ["no_effective_progress", "run_work_budget_exhausted", "forced_final_synthesis_missing_evidence"]) {
+  test(`guard partial keeps failed status and durable owner-only final body: ${reason}`, async () => {
+    const f = await fixture({ call: null, settlement: { status: "partial", reason, text: "Verified evidence; requested change remains incomplete." } });
+    const created = await f.service.createTask(A, f.input());
+    const id = created.request.requestId;
+    const done = await f.until(id, view => view.status === "failed");
+    expect(done.result).toBeNull();
+    expect(await f.service.channelTaskOutcome(A, id)).toMatchObject({ status: "failed", resultText: "Verified evidence; requested change remains incomplete." });
+    await expect(f.service.channelTaskOutcome(B, id)).rejects.toBeDefined();
+    const terminal = f.service.runEventLog.terminal(id)?.event;
+    expect(terminal).toMatchObject({ kind: "terminal", code: "failed", reasonCode: reason, resultOutputId: "result" });
+    await f.service.close();
+    const restarted = new PersonalToolsService({ platformRoot: f.root, isUserEnabled: () => true,
+      resolveAgent: () => ({ revision: 1, catalogRevision: 1, actionIds: [] }),
+      execution: { paths: f.paths, inProcessForTests: { runtime: async () => f.host }, driver: f.driver, loadAgent: (_p, ref) => f.registry.getAgent(ref.agentId) } });
+    cleanups.push(() => restarted.close());
+    expect(await restarted.channelTaskOutcome(A, id)).toMatchObject({ status: "failed", resultText: "Verified evidence; requested change remains incomplete." });
+    expect((await restarted.task(A, id)).result).toBeNull();
+  });
+}
+for (const status of ["failed", "cancelled", "partial"] as const) {
+  test(`unapproved ${status} final body is never published`, async () => {
+    const f = await fixture({ call: null, settlement: { status, reason: status === "partial" ? "completion_gate_rejected" : "no_effective_progress", text: "UNAPPROVED BODY" } });
+    const created = await f.service.createTask(A, f.input());
+    const id = created.request.requestId;
+    await f.until(id, view => view.status === "failed" || view.status === "cancelled");
+    expect((await f.service.channelTaskOutcome(A, id)).resultText).toBeNull();
+    expect(f.service.runEventLog.finalBody(id)).toBeNull();
+  });
+}

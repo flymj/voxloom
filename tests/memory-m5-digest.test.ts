@@ -207,7 +207,7 @@ test("M5 digest: A→B→A after queueing — the binding epoch differs, so it i
   const { fixture, installation, store, digests, scheduler, digestSends } = world();
   pending(store, "条目", today - 14 * HOUR);
   digests().tick(at);
-  const other = fixture.registry.createAgent({ displayName: "B", instructions: "B", modelId: "fixture:model", capabilityPacks: ["assistant"] });
+  const other = fixture.registry.createAgent({ displayName: "B", instructions: "B", modelId: "fixture:model" });
   let current = fixture.registry.getInstallation(installation.installationId)!;
   current = fixture.registry.rebindInstallation(current.installationId, other.agentId, current.revision);
   current = fixture.registry.rebindInstallation(current.installationId, installation.agentId, current.revision);

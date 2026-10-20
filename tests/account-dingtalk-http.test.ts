@@ -7,14 +7,14 @@ const origin = "https://console.example";
 const prefix = "/api/auth/v1/dingtalk";
 const databases: Database[] = [];
 afterEach(() => { for (const db of databases.splice(0)) db.close(); });
-async function fixture() {
+const identity = { clientId: "ding-app", corpId: "ding-corp", subjectKind: "staff" as const, subjectId: "staff-alice", displayName: "Alice DingTalk" };
+async function fixture(options: ConstructorParameters<typeof AccountHttp>[2] = {}) {
   const db = new Database(":memory:"); databases.push(db);
   db.exec("PRAGMA foreign_keys=ON"); db.exec(ACCOUNT_SCHEMA);
   const store = new AccountStore(db);
-  const invitation = store.createInvitation({ maxUses: 2 });
-  const alice = await store.register({ username: "alice", password: "Alice-password-123", invitationCode: invitation.code });
-  const bob = await store.register({ username: "bobby", password: "Bobby-password-123", invitationCode: invitation.code });
-  return { db, store, alice, bob, http: new AccountHttp(store, origin) };
+  const alice = await store.register({ username: "alice", password: "Alice-password-123" });
+  const bob = await store.register({ username: "bobby", password: "Bobby-password-123" });
+  return { db, store, alice, bob, http: new AccountHttp(store, origin, options) };
 }
 function request(session: AccountSession | null, suffix = "", method = "GET", body?: unknown) {
   return new Request(origin + prefix + suffix, {
@@ -24,121 +24,90 @@ function request(session: AccountSession | null, suffix = "", method = "GET", bo
     }, ...(body === undefined ? {} : { body: JSON.stringify(body) }),
   });
 }
-
-test("personal binding API issues a one-time command and never returns it from status", async () => {
-  const { http, alice } = await fixture();
-  const response = (await http.handle(request(alice, "/challenges", "POST", {})))!;
-  expect(response.status).toBe(201);
-  const issued = await response.json() as any;
-  expect(issued.code).toMatch(/^vlb_[A-Za-z0-9_-]{22}$/u);
-  expect(issued.command).toBe(`绑定 ${issued.code}`);
-  expect(issued.challenge.status).toBe("waiting");
-  expect(response.headers.get("cache-control")).toBe("no-store");
-  const status = (await http.handle(request(alice)))!;
-  expect(status.status).toBe(200);
-  const body = await status.json() as any;
-  expect(body.challenge.challengeId).toBe(issued.challenge.challengeId);
-  expect(body.bindings).toEqual([]);
-  expect(JSON.stringify(body)).not.toContain(issued.code);
-});
-
-const identity = { clientId: "ding-app", corpId: "ding-corp", subjectKind: "staff" as const, subjectId: "staff-alice", displayName: "Alice DingTalk" };
-async function issue(http: AccountHttp, session: AccountSession) {
-  const response = (await http.handle(request(session, "/challenges", "POST", {})))!;
-  expect(response.status).toBe(201);
-  return await response.json() as any;
+function legacyBinding(db: Database, userId: string, kind = "legacy", ident = identity) {
+  const bindingId = crypto.randomUUID();
+  db.query(`INSERT INTO account_dingtalk_bindings(binding_id,user_id,client_id,corp_id,subject_kind,subject_id,display_name,created_at,kind)
+    VALUES(?,?,?,?,?,?,?,?,?)`).run(bindingId, userId, ident.clientId, ident.corpId, ident.subjectKind, ident.subjectId, ident.displayName, Date.now(), kind);
+  return bindingId;
 }
 
-test("only the signed-in account can confirm an observed identity and unbind it", async () => {
-  const { http, store, alice, bob } = await fixture();
-  const issued = await issue(http, alice);
-  const path = `/challenges/${issued.challenge.challengeId}`;
-  const premature = (await http.handle(request(alice, path + "/confirm", "POST", {})))!;
-  expect(premature.status).toBe(409);
-  expect(store.dingtalkBindings().observe(issued.code, identity, "message-1")).toBe("observed");
-  expect((await http.handle(request(bob, path + "/confirm", "POST", {})))!.status).toBe(404);
-  const confirmed = (await http.handle(request(alice, path + "/confirm", "POST", {})))!;
-  expect(confirmed.status).toBe(200);
-  const { binding } = await confirmed.json() as any;
-  expect(binding.identity).toEqual(identity);
-  expect(store.dingtalkBindings().resolve(identity)?.userId).toBe(alice.user.userId);
-  expect((await http.handle(request(bob, `/bindings/${binding.bindingId}`, "DELETE")))!.status).toBe(404);
-  expect((await http.handle(request(alice, `/bindings/${binding.bindingId}`, "DELETE")))!.status).toBe(204);
-  expect(store.dingtalkBindings().resolve(identity)).toBeNull();
-  expect((await http.handle(request(alice, path + "/confirm", "POST", {})))!.status).not.toBe(200);
+test("status keeps bindings, accountOrigin and hasPassword, adds the robot names and has no challenge", async () => {
+  const { http, db, alice } = await fixture({ robotNames: () => ["VoxLoom 机器人", "备用机器人"] });
+  const empty = await (await http.handle(request(alice)))!.json() as any;
+  expect(empty).toEqual({ bindings: [], robots: ["VoxLoom 机器人", "备用机器人"], accountOrigin: "console", hasPassword: true });
+  expect("challenge" in empty).toBe(false);
+  const id = legacyBinding(db, alice.user.userId);
+  const body = await (await http.handle(request(alice)))!.json() as any;
+  expect(body.bindings).toMatchObject([{ bindingId: id, identity, kind: "legacy" }]);
+  const response = (await http.handle(request(alice)))!;
+  expect(response.headers.get("cache-control")).toBe("no-store");
+  expect(response.headers.get("referrer-policy")).toBe("no-referrer");
+  expect(response.headers.get("x-content-type-options")).toBe("nosniff");
 });
 
-test("cancel consumes the pending challenge without creating a binding", async () => {
-  const { http, store, alice } = await fixture();
-  const issued = await issue(http, alice);
-  expect((await http.handle(request(alice, `/challenges/${issued.challenge.challengeId}/cancel`, "POST", {})))!.status).toBe(204);
-  expect(store.dingtalkBindings().observe(issued.code, identity, "message-2")).toBe("unavailable");
-  const status = await (await http.handle(request(alice)))!.json() as any;
-  expect(status.challenge.status).toBe("cancelled");
-  expect(status.bindings).toEqual([]);
+test("a failing robot-name source does not break the status", async () => {
+  const { http, alice } = await fixture({ robotNames: () => { throw new Error("boom"); } });
+  expect(((await (await http.handle(request(alice)))!.json()) as any).robots).toEqual([]);
+});
+
+test("the challenge routes are gone", async () => {
+  const { http, alice } = await fixture();
+  for (const [suffix, method] of [["/challenges", "POST"], ["/challenges/6b2d3f10-0000-4000-8000-000000000000/confirm", "POST"],
+    ["/challenges/6b2d3f10-0000-4000-8000-000000000000/cancel", "POST"], ["/observe", "POST"]] as const) {
+    expect((await http.handle(request(alice, suffix, method, {})))!.status).toBe(404);
+  }
+});
+
+test("only the signed-in account can unbind its own binding", async () => {
+  const { http, db, store, alice, bob } = await fixture();
+  const id = legacyBinding(db, alice.user.userId, "linked");
+  expect((await http.handle(request(bob, `/bindings/${id}`, "DELETE")))!.status).toBe(404);
+  expect((await http.handle(request(alice, `/bindings/${id}`, "DELETE")))!.status).toBe(204);
+  expect(store.dingtalkBindings().resolve(identity)).toBeNull();
+  expect((await http.handle(request(alice, `/bindings/${id}`, "DELETE")))!.status).toBe(404);
+  expect((await http.handle(request(alice, "/bindings/not-a-uuid", "DELETE")))!.status).toBe(400);
+});
+
+test("the last identity of a dingtalk-created account cannot be unbound: 409 last_identity", async () => {
+  const { http, db, store } = await fixture();
+  const created = store.registerFromDingTalk({ clientId: "ding-app", corpId: "ding-corp", subjectId: "staff-auto", subjectKind: "staff", displayName: "Auto" }, Date.now());
+  if (created.outcome !== "created") throw new Error("fixture");
+  const link = store.issueLoginLink({ userId: created.user.userId, purpose: "login", identity: { clientId: "ding-app", corpId: "ding-corp", subjectId: "staff-auto" }, now: Date.now() });
+  const session = store.consumeLoginLink(link.token, { now: Date.now() }).session;
+  const status = await (await http.handle(request(session)))!.json() as any;
+  expect(status).toMatchObject({ accountOrigin: "dingtalk", hasPassword: false, bindings: [{ kind: "auto" }] });
+  const refused = (await http.handle(request(session, `/bindings/${status.bindings[0].bindingId}`, "DELETE")))!;
+  expect(refused.status).toBe(409);
+  expect(await refused.json()).toEqual({ code: "last_identity", message: "钉钉自动创建的帐号不能解除最后一个钉钉身份；如需停用请联系管理员。" });
+  expect(db.query("SELECT count(*) AS n FROM account_dingtalk_bindings WHERE user_id=?").get(created.user.userId)).toEqual({ n: 1 });
 });
 
 test("cookie session is required; chat and operator bearer credentials cannot manage bindings", async () => {
-  const { http, store, alice } = await fixture();
+  const { http, store, db, alice } = await fixture();
+  const id = legacyBinding(db, alice.user.userId);
   expect((await http.handle(request(null)))!.status).toBe(401);
   const access = store.issueAccessToken(alice.user.userId, origin);
   for (const token of [access.token, "operator-token-not-an-account"]) {
-    const req = request(alice, "/challenges", "POST", {});
+    const req = request(alice, `/bindings/${id}`, "DELETE");
     req.headers.set("authorization", `Bearer ${token}`);
     expect((await http.handle(req))!.status).toBe(401);
   }
   expect((await http.handle(request(alice)))!.status).toBe(200);
 });
 
-test("all binding writes require exact browser origin and current account marker", async () => {
-  const { http, alice, bob } = await fixture();
+test("unbinding requires exact browser origin and current account marker", async () => {
+  const { http, db, alice, bob } = await fixture();
+  const id = legacyBinding(db, alice.user.userId);
   for (const foreign of ["https://evil.example", "null", ""]) {
-    const req = request(alice, "/challenges", "POST", {});
+    const req = request(alice, `/bindings/${id}`, "DELETE");
     if (foreign) req.headers.set("origin", foreign); else req.headers.delete("origin");
     expect((await http.handle(req))!.status).toBe(403);
   }
-  const stale = request(bob, "/challenges", "POST", {});
+  const stale = request(bob, `/bindings/${id}`, "DELETE");
   stale.headers.set("x-voxloom-account-id", alice.user.userId);
   expect((await http.handle(stale))!.status).toBe(409);
-  const omitted = request(alice, "/challenges", "POST", {});
+  const omitted = request(alice, `/bindings/${id}`, "DELETE");
   omitted.headers.delete("x-voxloom-account-id");
   expect((await http.handle(omitted))!.status).toBe(409);
-  const status = await (await http.handle(request(alice)))!.json() as any;
-  expect(status.challenge).toBeNull();
-});
-
-test("identity cannot be supplied through a browser body or a public observe endpoint", async () => {
-  const { http, alice } = await fixture();
-  const forged = (await http.handle(request(alice, "/challenges", "POST", { identity, userId: "someone-else" })))!;
-  expect(forged.status).toBe(400);
-  expect((await http.handle(request(alice, "/observe", "POST", { code: "vlb_forged", identity })))!.status).toBe(404);
-  const status = await (await http.handle(request(alice)))!.json() as any;
-  expect(status.challenge).toBeNull();
-});
-
-test("mutations recheck the session after the request body has finished streaming", async () => {
-  const { http, store, alice } = await fixture();
-  let complete!: () => void;
-  const ready = new Promise<void>(resolve => { complete = resolve; });
-  const body = new ReadableStream({ async start(controller) { await ready; controller.enqueue(new TextEncoder().encode("{}")); controller.close(); } });
-  const seed = request(alice, "/challenges", "POST");
-  const req = new Request(seed.url, { method: "POST", headers: seed.headers, body });
-  const pending = http.handle(req);
-  store.logout(alice.sessionToken);
-  complete();
-  expect((await pending)!.status).toBe(401);
-  expect(store.dingtalkBindings().status(alice.user.userId).challenge).toBeNull();
-});
-
-test("binding requests reject malformed bodies and preserve private response headers", async () => {
-  const { http, alice } = await fixture();
-  const badType = request(alice, "/challenges", "POST", {}); badType.headers.set("content-type", "text/plain");
-  expect((await http.handle(badType))!.status).toBe(415);
-  const large = request(alice, "/challenges", "POST", { padding: "x".repeat(8192) });
-  expect((await http.handle(large))!.status).toBe(413);
-  const status = (await http.handle(request(alice)))!;
-  expect(status.headers.get("cache-control")).toBe("no-store");
-  expect(status.headers.get("referrer-policy")).toBe("no-referrer");
-  expect(status.headers.get("x-content-type-options")).toBe("nosniff");
-  expect((await http.handle(request(alice, "/challenges/not-a-uuid/confirm", "POST", {})))!.status).toBe(400);
+  expect(((await (await http.handle(request(alice)))!.json()) as any).bindings).toHaveLength(1);
 });

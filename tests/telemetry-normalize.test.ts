@@ -164,3 +164,52 @@ test("event validation preserves integer contract versions and exposes unsupport
   expect(newer).toMatchObject({ contractVersion: 99, unsupportedContract: true, data: {} });
   for (const patch of [{ sequence: 0 }, { occurred_at: NaN }, { run_id: "" }, { contract_version: "2" }]) expect(() => sanitizeRuntimeEvent({ ...event("model.usage", {}), ...patch })).toThrow();
 });
+
+test("harness intervention events keep identifier-shaped reason fields and counters, never free text", async () => {
+  const { sanitizeRuntimeEvent } = await module();
+  expect(sanitizeRuntimeEvent(event("model.retry", { code: "provider_timeout", scene: "answer", attempt: 2, message: "private prose" })).data).toEqual({ code: "provider_timeout", scene: "answer", attempt: 2 });
+  expect(sanitizeRuntimeEvent(event("run.output.discarded", { output_id: "out-1", reason_code: "incomplete_turn" })).data).toEqual({ output_id: "out-1", reason_code: "incomplete_turn" });
+  const partial = sanitizeRuntimeEvent(event("run.partial", { reason: "model_incomplete_turn", final_answer: "secret answer", next_step: "do x", reason_codes: ["a"] }));
+  expect(partial.data).toEqual({ reason: "model_incomplete_turn" });
+  expect(JSON.stringify(partial)).not.toContain("secret");
+  expect(sanitizeRuntimeEvent(event("phase.changed", { phase: "verify", reason: "tests ran with prose", turn: 3 })).data).toEqual({ phase: "verify", turn: 3 });
+  expect(sanitizeRuntimeEvent(event("phase.changed", { phase: "verify", reason: "tests_ran", turn: 3 })).data).toEqual({ phase: "verify", reason: "tests_ran", turn: 3 });
+  expect(sanitizeRuntimeEvent(event("some.unlisted.kind", { reason: "x", turn: 1 })).data).toEqual({});
+});
+
+test("run_queued keeps reason and a queued_behind count, never the run ids; absent fields are marked missing", async () => {
+  const { sanitizeRuntimeEvent } = await module();
+  const queued = sanitizeRuntimeEvent(event("run_queued", { reason: "same_asker", queued_behind: ["run-1", "run-2"], run: { prompt: "secret body" } }));
+  expect(queued.data).toEqual({ reason: "same_asker", queued_behind_count: 2 });
+  const bare = sanitizeRuntimeEvent(event("run_queued", {}));
+  expect(bare.data).toEqual({ missing: "reason" });
+  const lane = sanitizeRuntimeEvent(event("run_queued", { reason: "global_cap", queued_behind: [], lane_reason: "global_cap" }));
+  expect(lane.data).toEqual({ reason: "global_cap", queued_behind_count: 0, lane_reason: "global_cap" });
+});
+
+test("run.started keeps execution/access mode identifiers and only the names of enabled boolean text guards", async () => {
+  const { sanitizeRuntimeEvent } = await import("../src/telemetry/normalize.ts");
+  const started = sanitizeRuntimeEvent({ run_id: "run-1", sequence: 1, occurred_at: 1_800_000_000, contract_version: 2, type: "run.started",
+    data: { domain: "coding", execution_mode: "controlled_write", approval_mode: "full_access", text_guards: { language: true, fragmentary: false, bad: "x" }, system_prompt: "SECRET" } });
+  expect(started.data).toMatchObject({ domain: "coding", execution_mode: "controlled_write", approval_mode: "full_access", text_guards: "language" });
+  expect(JSON.stringify(started)).not.toContain("SECRET");
+});
+
+test("transport diagnostics flatten to scalars for attempt.failed and model.error without message text", async () => {
+  const { sanitizeRuntimeEvent } = await module();
+  const data = {
+    provider_id: "anthropic", upstream_model: "claude-x", base_url_host: "api.anthropic.com", backoff_ms: 1000, retry_decision: "retry", status: 0, message: "private-error",
+    transport_cause: { hop: "executor-relay", name: "Error", code: "ECONNRESET", local_idle_timeout: false, elapsed_ms: 12000, since_last_chunk_ms: 11900, bytes: 676, chunks: 2 },
+    upstream_error: { type: "x", message: "private-upstream-message" }, response_headers: { authorization: "Bearer sk-ant-SECRETVALUE0000" },
+  };
+  for (const kind of ["model.request.attempt.failed", "model.error"]) {
+    const out = sanitizeRuntimeEvent(event(kind, data)).data;
+    expect(out).toMatchObject({
+      provider_id: "anthropic", upstream_model: "claude-x", base_url_host: "api.anthropic.com", backoff_ms: 1000, retry_decision: "retry",
+      transport_hop: "executor-relay", transport_name: "Error", transport_code: "ECONNRESET", local_idle_timeout: false,
+      elapsed_ms: 12000, since_last_chunk_ms: 11900, bytes: 676, chunks: 2,
+    });
+    const text = JSON.stringify(out);
+    for (const forbidden of ["private-error", "private-upstream-message", "SECRETVALUE", "authorization"]) expect(text).not.toContain(forbidden);
+  }
+});

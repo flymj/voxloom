@@ -1,3 +1,4 @@
+import { installationRunContextSchema, type InstallationRunContext } from "../../conversations/run-policy.ts";
 import { PLUGIN_PREPARATIONS_SCHEMA, PLUGIN_SNAPSHOTS_SCHEMA, PluginSnapshotStore } from "./plugin-snapshots.ts";
 import type { PluginId, PluginResourceSelection } from "../../plugins/model.ts";
 import { PLUGIN_INSTALLATIONS_SCHEMA, PluginInstallationStore } from "./plugin-installations.ts";
@@ -13,7 +14,7 @@ import { preparePersonalAction } from "./actions.ts";
 import { A2A_ARTIFACT_V13_SCHEMA, A2A_INBOUND_SCHEMA, A2aArtifactLinkStore, A2aInboundStore } from "./a2a-inbound-store.ts";
 import { A2A_OUTBOUND_V14_SCHEMA, HANDOFF_V16_SCHEMA, MESSAGE_PARTS_V15_SCHEMA, PERSONAL_ARTIFACT_V12_SCHEMA, PERSONAL_COLLABORATION_SCHEMA, PersonalCollaborationStore } from "./collaboration-store.ts";
 import { ArtifactStore, type ArtifactStoreOptions } from "./artifact-store.ts";
-import { PERSONAL_SCHEDULE_SCHEMA, PersonalScheduleStore } from "./schedule-store.ts";
+import { PERSONAL_SCHEDULE_SCHEMA, SCHEDULE_DELIVERY_SCHEMA, PersonalScheduleStore } from "./schedule-store.ts";
 import { isRehearsalSource, PERSONAL_ACTION_CATALOG_REVISION, type PersonalAccountPin, type PersonalAccountView, type PersonalAuthSessionRecord, type PersonalAuthSessionStatus,
   type PersonalActionId, type PersonalAdmissionInput, type PersonalApprovalClass, type PersonalApprovalView,
   type PersonalAuthoritativeOperation, type PersonalAuthoritativeRequest, type PersonalCandidate,
@@ -394,7 +395,24 @@ CREATE TABLE personal_plugin_binding_resources (
 );`;
 export const SCHEMA_V21 = SCHEMA_V20.replace("PRAGMA user_version = 20;", PLUGIN_AUTH_SCHEMA + "PRAGMA user_version = 21;");
 export const SCHEMA_V22 = SCHEMA_V21.replace("PRAGMA user_version = 21;", PLUGIN_SNAPSHOTS_SCHEMA + "PRAGMA user_version = 22;");
-const SCHEMA = SCHEMA_V22.replace("PRAGMA user_version = 22;", PLUGIN_PREPARATIONS_SCHEMA + "PRAGMA user_version = 23;");
+export const SCHEMA_V23 = SCHEMA_V22.replace("PRAGMA user_version = 22;", PLUGIN_PREPARATIONS_SCHEMA + "PRAGMA user_version = 23;");
+/** v23 -> v24: who asked for the run (`authority.requester`, no display names), for every requester kind. Old rows keep SQL NULL. */
+const MIGRATE_V23_TO_V24 = "ALTER TABLE personal_requests ADD COLUMN requester_json TEXT;PRAGMA user_version=24;";
+/** Same migration, tolerant of a file that already has the column (a database rebuilt from a newer schema down to an older version). */
+function migrateRequesterColumn(db: Database): void {
+  const has = db.query<{ name: string }, []>("PRAGMA table_info(personal_requests)").all().some(column => column.name === "requester_json");
+  db.exec(has ? "PRAGMA user_version=24;" : MIGRATE_V23_TO_V24);
+}
+export const SCHEMA_V24 = SCHEMA_V23.replace("PRAGMA user_version = 23;", MIGRATE_V23_TO_V24);
+function migrateScheduleDelivery(db: Database): void {
+  const columns = new Set(db.query<{ name: string }, []>("PRAGMA table_info(personal_schedule_runs)").all().map(column => column.name));
+  for (const statement of SCHEDULE_DELIVERY_SCHEMA.trim().split(";").filter(Boolean)) {
+    const name = /ADD COLUMN (\w+)/u.exec(statement)?.[1];
+    if (name && !columns.has(name)) db.exec(statement);
+  }
+  db.exec("PRAGMA user_version=25;");
+}
+const SCHEMA = SCHEMA_V24.replace("PRAGMA user_version=24;", SCHEDULE_DELIVERY_SCHEMA + "PRAGMA user_version=25;");
 
 /** Rebuild the complete FK closure with enforcement continuously enabled. Leaf-first removal,
  * parent-first restore preserves every request/approval/claim/intent column and named object. */
@@ -477,7 +495,7 @@ interface RequestRow {
   request_id: string; user_id: string; source_key: string; idempotency_key: string; admission_json: string;
   source_json: string; agent_json: string; input: string; input_digest: string; policy_json: string; catalog_revision: number;
   created_at: number; revision: number; revoked_at: number | null; runtime_json: string | null; runtime_run_id: string | null;
-  team_context_json: string | null;
+  team_context_json: string | null; requester_json: string | null;
 }
 interface PinRow { request_id: string; user_id: string; provider: PersonalProvider; generation: number | null; identity_json: string | null; }
 interface OperationRow {
@@ -558,7 +576,7 @@ function openControlDatabase(platformRoot: string, expireAuth: boolean): Databas
     const database = db;
     database.transaction(() => {
       const version = database.query<{ user_version: number }, []>("PRAGMA user_version").get()?.user_version;
-      if (version !== 0 && version !== 4 && version !== 5 && version !== 6 && version !== 7 && version !== 8 && version !== 9 && version !== 10 && version !== 11 && version !== 12 && version !== 13 && version !== 14 && version !== 15 && version !== 16 && version !== 17 && version !== 18 && version !== 19 && version !== 20 && version !== 21 && version !== 22 && version !== 23) fail("UNAVAILABLE");
+      if (version !== 0 && version !== 4 && version !== 5 && version !== 6 && version !== 7 && version !== 8 && version !== 9 && version !== 10 && version !== 11 && version !== 12 && version !== 13 && version !== 14 && version !== 15 && version !== 16 && version !== 17 && version !== 18 && version !== 19 && version !== 20 && version !== 21 && version !== 22 && version !== 23 && version !== 24 && version !== 25) fail("UNAVAILABLE");
       if (version === 4) database.exec(MIGRATE_V4_TO_V5);
       if (version === 4 || version === 5) database.exec(MIGRATE_V5_TO_V6);
       if (version >= 4 && version <= 6) database.exec(MIGRATE_V6_TO_V7);
@@ -578,6 +596,8 @@ function openControlDatabase(platformRoot: string, expireAuth: boolean): Databas
       if (version >= 4 && version <= 20) database.exec(PLUGIN_AUTH_SCHEMA + "PRAGMA user_version=21;");
       if (version >= 4 && version <= 21) database.exec(PLUGIN_SNAPSHOTS_SCHEMA + "PRAGMA user_version=22;");
       if (version >= 4 && version <= 22) database.exec(PLUGIN_PREPARATIONS_SCHEMA + "PRAGMA user_version=23;");
+      if (version >= 4 && version <= 23) migrateRequesterColumn(database);
+      if (version >= 4 && version <= 24) migrateScheduleDelivery(database);
       if (version === 0) {
         if (database.query("SELECT name FROM sqlite_master WHERE name NOT GLOB 'sqlite_*'").get()) fail("UNAVAILABLE");
         database.exec(SCHEMA);
@@ -601,6 +621,12 @@ export function openPluginAdminStore(platformRoot: string): {registry: PluginReg
   const db=openControlDatabase(platformRoot,false);
   const store=new PluginRegistryStore(platformRoot,db);
   return {registry:new PluginRegistry(store),references:new PluginReferences(store),close:()=>db.close()};
+}
+
+/** Serve-side delivery fence only; does not expire auth or adopt runtime claims. */
+export function openScheduleDeliveryStore(platformRoot: string): { store: PersonalScheduleStore; close(): void } {
+  const db = openControlDatabase(platformRoot, false);
+  return { store: new PersonalScheduleStore(db), close: () => db.close() };
 }
 
 /** Static Chat document access never starts a second account/process lifecycle. */
@@ -684,9 +710,9 @@ export class PersonalControlStore {
         let version: number | undefined;
         try { version = db.query<{ user_version: number }, []>("PRAGMA user_version").get()?.user_version; } // takes a SHARED lock
         catch { throw new PersonalRecoveryError("STORE_BUSY"); }
-        if (version !== undefined && version >= 4 && version < 23) throw new PersonalRecoveryError("STORE_NEEDS_MIGRATION");
+        if (version !== undefined && version >= 4 && version < 25) throw new PersonalRecoveryError("STORE_NEEDS_MIGRATION");
         if (version === 0) throw new PersonalRecoveryError("NOTHING_TO_RECOVER"); // empty file: a real open would only create the schema
-        if (version !== 23) fail("UNAVAILABLE");
+        if (version !== 25) fail("UNAVAILABLE");
         return new PersonalControlStore(db, () => true, true);
       } catch (error) {
         try { db?.close(); } catch { /* Keep cleanup details out of errors. */ }
@@ -1658,9 +1684,9 @@ export class PersonalControlStore {
    * Immutable source+Agent and caller idempotency identity; replay never reauthorizes mutable pins. `teamContext` is the serialized
    * team envelope of a NEW row (a function is evaluated only on insert, never on a replay); a replay keeps the original envelope.
    */
-  admitRequest(userId: string, input: PersonalAdmissionInput, now?: number, options?: { requestId?: string; teamContext?: string | null | (() => string | null); pluginIds?: readonly string[] }): PersonalAdmittedRequest {
+  admitRequest(userId: string, input: PersonalAdmissionInput, now?: number, options?: { schedule?: import("./schedule-conversation.ts").ScheduleOrigin; requestId?: string; teamContext?: string | null | (() => string | null); pluginIds?: readonly string[]; correlationId?: string; requester?: Record<string, unknown>; installation?: { installationId: string; hostAccountId: string } }): PersonalAdmittedRequest {
     return this.#decision(userId, now, (time) => {
-      // `pluginIds` marks a delegated (group-shared account) task: its policy may legitimately be empty and its plugin snapshot is filtered.
+      // `pluginIds` marks a delegated-call scope (R6-3: the sharer's side of a member's shared-plugin calls): its policy may legitimately be empty and its plugin snapshot is filtered.
       const value = validateAdmission(input, { allowEmptyPolicy: options?.pluginIds !== undefined });
       const existing = this.#matchAdmitted(userId, value);
       if (existing !== null) return existing;
@@ -1678,9 +1704,9 @@ export class PersonalControlStore {
       if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(requestId)) fail("INVALID_INPUT");
       if (this.#db.query("SELECT 1 FROM personal_requests WHERE request_id=?").get(requestId) !== null) fail("CONFLICT");
       this.#db.query(`INSERT INTO personal_requests(request_id,user_id,source_key,idempotency_key,admission_json,
-        source_json,agent_json,input,input_digest,policy_json,catalog_revision,created_at,team_context_json,plugin_capture_eligible) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,1)`)
-        .run(requestId, userId, value.sourceKey, value.idempotencyKey, value.admission, JSON.stringify(value.source),
-          JSON.stringify(value.agent), value.input, value.digest, JSON.stringify(value.policy), value.policy.catalogRevision, time, teamContext);
+        source_json,agent_json,input,input_digest,policy_json,catalog_revision,created_at,team_context_json,plugin_capture_eligible,requester_json) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,1,?)`)
+        .run(requestId, userId, value.sourceKey, value.idempotencyKey, value.admission, JSON.stringify({ ...value.source, ...(options?.schedule === undefined ? {} : { schedule: options.schedule }), ...(options?.correlationId === undefined ? {} : { correlationId: options.correlationId }), ...(options?.installation === undefined ? {} : { installation: options.installation }) }),
+          JSON.stringify(value.agent), value.input, value.digest, JSON.stringify(value.policy), value.policy.catalogRevision, time, teamContext, options?.requester === undefined ? null : JSON.stringify(options.requester));
       for (const account of accounts) {
         const connected = account.state === "connected" && !this.#rehearsal; // a rehearsal request never pins a real account
         this.#db.query("INSERT INTO personal_request_accounts(request_id,user_id,provider,generation,identity_json) VALUES(?,?,?,?,?)")
@@ -1690,6 +1716,44 @@ export class PersonalControlStore {
         .run(requestId, descriptor.actionId, descriptor.provider, JSON.stringify(descriptor));
       this.snapshots().capture(requestId,userId,options?.pluginIds);
       return this.#requestView(this.#request(userId, requestId));
+    });
+  }
+  /** Freeze once; replay/restart preserves the original host-owned context, outside the caller's admission identity. */
+  freezeIngressContext(userId: string, requestId: string, input: InstallationRunContext): InstallationRunContext {
+    const context = installationRunContextSchema.parse(input);
+    return this.#decision(userId, undefined, () => {
+      const row = this.#request(userId, requestId);
+      const source = JSON.parse(row.source_json) as PersonalRequestSource;
+      if (source.ingressContext !== undefined) return installationRunContextSchema.parse(source.ingressContext);
+      this.#db.query("UPDATE personal_requests SET source_json=? WHERE request_id=? AND user_id=?")
+        .run(JSON.stringify({ ...source, ingressContext: context }), requestId, userId);
+      return context;
+    });
+  }
+
+  /** The requester recorded at admission (kind and ids only); null for rows from before v24. */
+  readRequester(userId: string, requestId: string): Record<string, unknown> | null {
+    return this.#decision(userId, undefined, () => {
+      const json = this.#request(userId, requestId).requester_json;
+      return json === null ? null : JSON.parse(json) as Record<string, unknown>;
+    });
+  }
+  /**
+   * Diagnostics lookup (read-only handle is enough): the tasks admitted for one message, by the correlation id recorded in
+   * `source_json`, or one task by id. Kind and ids only; never input text.
+   */
+  inspectTasks(ref: { correlationId: string } | { requestId: string }): Array<{ requestId: string; userId: string; createdAt: number; correlationId: string | null; provider: string | null; requester: Record<string, unknown> | null }> {
+    return guarded(() => {
+      type Row = { request_id: string; user_id: string; created_at: number; correlation: string | null; provider: string | null; requester_json: string | null };
+      const columns = "request_id,user_id,created_at,json_extract(source_json,'$.correlationId') AS correlation,json_extract(source_json,'$.provider') AS provider,requester_json";
+      const rows = "correlationId" in ref
+        ? this.#db.query<Row, [string]>(`SELECT ${columns} FROM personal_requests WHERE json_extract(source_json,'$.correlationId')=? ORDER BY created_at LIMIT 20`).all(text(ref.correlationId, 128))
+        : this.#db.query<Row, [string]>(`SELECT ${columns} FROM personal_requests WHERE request_id=? LIMIT 1`).all(text(ref.requestId, 128));
+      return rows.map(row => {
+        let requester: Record<string, unknown> | null = null;
+        try { requester = row.requester_json === null ? null : JSON.parse(row.requester_json) as Record<string, unknown>; } catch { requester = null; }
+        return { requestId: row.request_id, userId: row.user_id, createdAt: row.created_at, correlationId: row.correlation, provider: row.provider, requester };
+      });
     });
   }
   readRequest(userId: string, requestId: string): PersonalAdmittedRequest {
@@ -1703,19 +1767,11 @@ export class PersonalControlStore {
         const teamId = text(filter.teamId, 128);
         return this.#db.query<RequestRow, [string, string, number]>(`SELECT * FROM personal_requests WHERE user_id=?
           AND json_extract(team_context_json,'$.team.teamId')=? AND COALESCE(json_extract(source_json,'$.provider'),'')<>'agent'
+          AND json_extract(requester_json,'$.delegated_for') IS NULL
           ORDER BY created_at DESC,request_id ASC LIMIT ?`).all(userId, teamId, limit).map((row) => this.#requestView(row));
       }
-      return this.#db.query<RequestRow, [string, number]>("SELECT * FROM personal_requests WHERE user_id=? ORDER BY created_at DESC,request_id ASC LIMIT ?")
+      return this.#db.query<RequestRow, [string, number]>("SELECT * FROM personal_requests WHERE user_id=? AND json_extract(requester_json,'$.delegated_for') IS NULL ORDER BY created_at DESC,request_id ASC LIMIT ?")
         .all(userId, limit).map((row) => this.#requestView(row));
-    });
-  }
-  /** Newest first: tasks this account ran for one group installation that shares it (account sharing). */
-  listDelegatedRequests(userId: string, installationId: string, limit: number): PersonalAdmittedRequest[] {
-    return this.#decision(userId, undefined, () => {
-      integer(limit, 1); if (limit > 100) fail("INVALID_INPUT");
-      return this.#db.query<RequestRow, [string, string, number]>(`SELECT * FROM personal_requests WHERE user_id=?
-        AND json_extract(team_context_json,'$.delegation.installationId')=? ORDER BY created_at DESC,request_id ASC LIMIT ?`)
-        .all(userId, text(installationId, 512), limit).map((row) => this.#requestView(row));
     });
   }
   authoritativeRequest(userId: string, requestId: string): PersonalAuthoritativeRequest {

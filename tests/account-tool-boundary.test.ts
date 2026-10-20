@@ -69,7 +69,7 @@ test("root operator retains canonical external resource paths", () => {
 function copiedProgram(root: string) {
   const app = join(root, "shared-program");
   for (const relative of ["src/accounts/tenant-layout.ts", "src/accounts/shared-skill-roots.ts", "src/build-info.ts",
-    "src/config/paths.ts", "src/config/account-integrations.ts", "src/config/skill-roots.ts", "src/config/settings.ts"]) {
+    "src/config/paths.ts", "src/config/account-integrations.ts", "src/config/skill-roots.ts", "src/config/git-hosts.ts", "src/config/settings.ts", "src/web/platform-web-access.ts"]) {
     const target = join(app, relative);
     mkdirSync(dirname(target), { recursive: true });
     copyFileSync(join(import.meta.dir, "..", relative), target);

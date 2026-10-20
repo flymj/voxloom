@@ -30,7 +30,14 @@
 .rail-link:hover { background: #e4ebef; color: var(--ink); }
 .rail-link.active { color: var(--accent); font-weight: 600; }
 .rail-link.active svg { color: var(--accent); }
-.rail-person { display: flex; align-items: center; gap: 8px; margin-top: 10px; padding: 13px 9px 0; border-top: 1px solid #d5dfe5; }
+.rail-person { position: relative; margin-top: 10px; padding: 8px 0 0; border-top: 1px solid #d5dfe5; }
+.rail-person-trigger { display: flex; align-items: center; gap: 8px; width: 100%; padding: 5px 9px; border-radius: 5px; text-align: left; }
+.rail-person-trigger:hover { background: #e4ebef; }
+.rail-menu { position: absolute; left: 4px; right: 4px; bottom: 100%; display: flex; flex-direction: column; margin-bottom: 4px; padding: 4px; border: 1px solid var(--line); border-radius: 5px; background: var(--surface, #fff); box-shadow: 0 4px 14px rgba(20, 40, 55, .14); z-index: 5; }
+.rail-menu[hidden] { display: none; }
+.rail-menu-item { padding: 6px 9px; border-radius: 4px; text-align: left; font-size: 11px; color: var(--ink); }
+.rail-menu-item:hover { background: #e4ebef; }
+.rail-menu-item.active { color: var(--accent); font-weight: 600; }
 .rail-person strong { display: block; font-size: 11px; font-weight: 550; overflow-wrap: anywhere; }
 .rail-person small { display: block; font-size: 9px; color: var(--muted); }
 .rail-person .avatar { width: 27px; height: 27px; flex-shrink: 0; font-size: 11px; color: #526e7b; }
@@ -545,7 +552,6 @@ button.chip { cursor: pointer; }
 /* Inside the desk column the setup and its binding card take the full width; .page centring would shrink them. */
 .agent-config-desk > .page { margin:0; width:100%; max-width:none; }
 .agent-config-dense .agent-binding-lock, .agent-config-dense .agent-bindings-inline, .agent-bindings-inline .form-panel, .agent-bindings-inline .editor-form { width:100%; max-width:none; }
-.agent-config-dense .agent-capability-checks + .hint { margin:0 0 10px; }
 .agent-config-dense .editor-form { max-width:none; }
 /* Disclosure toggles are plain checkbox lines with their note beneath, not full-width cards. */
 .agent-config-dense .config-section > .check-row { display:flex; width:auto; min-height:0; margin:8px 0 0; padding:2px 0; border:0; background:none; font-size:12px; }
@@ -588,8 +594,6 @@ button.chip { cursor: pointer; }
 
 .agent-avatar-line { display:flex; align-items:center; gap:12px; margin-bottom:8px; }
 .agent-avatar-line .field { flex:1; margin:0; }
-.agent-capability-checks { display:flex; flex-wrap:wrap; gap:6px; }
-.agent-config-dense .agent-capability-checks .check-row { flex:1 1 110px; padding:6px 8px; margin:0; font-size:12px; }
 .agent-common-grid .field-hint { display:none; }
 .agent-location-add summary { padding:8px 0; color:var(--accent); cursor:pointer; font-size:12px; }
 

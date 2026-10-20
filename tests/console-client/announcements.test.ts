@@ -1,7 +1,7 @@
 import { describe, expect, spyOn, test } from "bun:test";
 import { deferred, featureHarness, flush } from "./support/feature-harness.ts";
 
-const agent = { agentId: "agent-a", displayName: "Assistant", enabled: true, kind: "local", capabilityPacks: ["assistant"] };
+const agent = { agentId: "agent-a", displayName: "Assistant", enabled: true, kind: "local" };
 const candidate = { targetId: "bare-uuid", kind: "conversation", installationId: "room-uuid", displayName: "Team", conversationId: "conversation", conversationKind: "group", provider: "dingtalk", senderId: "sender" };
 const robot = { targetId: "candidate-robot", kind: "robot", robotId: "robot-uuid", bindingId: "binding", displayName: "Robot" };
 const item = { announcementId: "a1", agentId: agent.agentId, agentRevision: 2, agentDisplayName: "Assistant", prompt: "Prompt", body: "Draft body", status: "draft", revision: 3, targetCount: 2, deliveredCount: 0, failedCount: 0, origin: "operator", title: "Title", links: [], request: null, createdAt: 1, confirmedAt: null, updatedAt: 2, targets: [{ ...candidate, targetId: "record-conversation", status: "draft", ordinal: 0, attemptCount: 0, providerMessageId: "receipt-full", lastError: "" }, { ...robot, targetId: "record-robot", status: "draft", ordinal: 1, attemptCount: 0, providerMessageId: "", lastError: "" }] };

@@ -1,76 +1,59 @@
 import { createSessionController, type AuthMode, type SessionView } from "./core/session.ts";
 import { createEditor, type EditorDocument } from "./core/editor.ts";
 import { ApiError, staleScope } from "./core/errors.ts";
-import { agentDraft, emptyAgentDraft, loadAgents, loadModels, saveAgent, toggleAgent, validateAgentDraft, validateAgentSelection, type AgentDraft, type AgentRecord, type ModelChoices } from "./features/agents/model.ts";
+import { agentDraft, emptyAgentDraft, loadAgents, loadSessionCounts, loadModels, saveAgent, toggleAgent, validateAgentDraft, validateAgentSelection, type AgentDraft, type AgentRecord, type ModelChoices } from "./features/agents/model.ts";
 import { createAgentEditor, createAgentList, type ListFilters } from "./features/agents/view.ts";
-import { servicePortrait } from "./features/agents/service-profile.ts";
-import { createAgentWorkspace } from "./features/agents/workspace.ts";
+import { linkExistingIdOf, mountLinkExisting } from "./features/link-existing/index.ts";
+import { openCreateAgentDrawer } from "./features/agents/create-drawer.ts";
 import { createAgentAssistantPage } from "./features/agent-assistant/index.ts";
+import { createAgentHistory } from "./features/agent-assistant/history.ts";
+import { drawer, type Drawer } from "./ui/drawer.ts";
 import { button, el, field, icon, input, note, status } from "./ui/dom.ts";
 import { createDialogs } from "./ui/dialog.ts";
 import { createContextualEditorHost, type ContextualEditorHost } from "./ui/contextual-editor.ts";
 import type { FeatureContext, FeaturePage } from "./features/types.ts";
-import { createRoutinesPage } from "./features/routines/index.ts";
-import { createRunsPage } from "./features/runs/index.ts";
-import { createTelemetryPage } from "./features/telemetry/index.ts";
-import { createAnnouncementsPage } from "./features/announcements/index.ts";
 import { createConnectionsPage } from "./features/connections/index.ts";
 import { createInstallationsPage } from "./features/installations/index.ts";
 import { createRobotsPage } from "./features/robots/index.ts";
 import { createPlatformKnowledgePage } from "./features/knowledge/platform.ts";
-import { createKnowledgePage } from "./features/knowledge/index.ts";
 import { createManagedKnowledgePage } from "./features/managed-knowledge/index.ts";
-import { createWorkspacesPage } from "./features/workspaces/index.ts";
 import { createMcpPage } from "./features/mcp/index.ts";
-import { createExtensionsPage } from "./features/extensions/index.ts";
 import { createOpsPage } from "./features/ops/index.ts";
 import { createExecutionTargetsPage } from "./features/execution-targets/index.ts";
 import { createSettingsPage } from "./features/settings/index.ts";
-import { createAccountsPage } from "./features/accounts/index.ts";
 import { createTeamsPage } from "./features/teams/index.ts";
-import { createGroupsPage } from "./features/groups/index.ts";
 import { createProvisionsPage } from "./features/provisions/index.ts";
 import { createAccessPage } from "./features/access/index.ts";
 import { createHealthPage } from "./features/health/index.ts";
 import { createRoomsPage } from "./features/rooms/index.ts";
-import { createOverviewPage } from "./features/overview/index.ts";
 import { createHomePage } from "./features/home/index.ts";
 import { createPersonalTasksPage } from "./features/personal-tasks/index.ts";
-import { createSkillLibraryPage } from "./features/skill-library/index.ts";
+import { createSkillsPage } from "./features/skills/index.ts";
 import { createCapabilitySharesPage } from "./features/capability-shares/index.ts";
 import { createPersonalResourcesPage } from "./features/personal-account/resources.ts";
 import { createPersonalAccountPage } from "./features/personal-account/index.ts";
-import { parseRoute, canonicalHash, agentListHash as listHash, agentEditHash as editHash, agentWorkspaceHash, workspaceRoutes, operatorRoutes, type Audience, type FeatureRoute, type Route } from "./core/routes.ts";
+import { parseRoute, canonicalHash, agentListHash as listHash, agentEditHash as editHash, sessionsForAgentHash, agentAssistantHash as assistantHash, workspaceRoutes, operatorRoutes, type Audience, type FeatureRoute, type Route } from "./core/routes.ts";
 import { createWorkspaceNavigation } from "./ui/feature-workspace.ts";
 
 const features = {
   home: { label: "首页", create: createHomePage, operatorOnly: false },
-  personalTasks: { label: "我的任务", create: createPersonalTasksPage, operatorOnly: false },
-  overview: { label: "运行概览", create: createOverviewPage, operatorOnly: false },
-  connections: { label: "连接", create: createConnectionsPage, operatorOnly: false },
+  personalTasks: { label: "任务", create: createPersonalTasksPage, operatorOnly: false },
+  personalSchedules: { label: "定时任务", create: (ctx: FeatureContext) => createPersonalTasksPage(ctx, undefined, undefined, "schedules"), operatorOnly: false },
+  connections: { label: "入站连接", create: createConnectionsPage, operatorOnly: true },
   installations: { label: "会话", create: createInstallationsPage, operatorOnly: false },
-  robots: { label: "推送机器人", create: createRobotsPage, operatorOnly: false },
-  routines: { label: "定时任务", create: createRoutinesPage, operatorOnly: false },
-  runs: { label: "运行记录", create: createRunsPage, operatorOnly: false },
-  telemetry: { label: "遥测", create: createTelemetryPage, operatorOnly: false },
-  announcements: { label: "主动广播", create: createAnnouncementsPage, operatorOnly: false },
-  library: { label: "个人知识库", create: createManagedKnowledgePage, operatorOnly: false },
+  robots: { label: "推送机器人", create: createRobotsPage, operatorOnly: true },
+  library: { label: "知识库", create: createManagedKnowledgePage, operatorOnly: false },
   platformKnowledge: { label: "知识库", create: createPlatformKnowledgePage, operatorOnly: true },
-  knowledge: { label: "知识与经验", create: createKnowledgePage, operatorOnly: false },
-  workspaces: { label: "工作区", create: createWorkspacesPage, operatorOnly: false },
-  extensions: { label: "技能", create: createExtensionsPage, operatorOnly: false },
-  skillLibrary: { label: "Skill 库", create: createSkillLibraryPage, operatorOnly: false },
-  personalMcp: { label: "我的 MCP", create: createMcpPage, operatorOnly: false },
+  skillLibrary: { label: "Skill", create: createSkillsPage, operatorOnly: false },
+  personalMcp: { label: "MCP", create: createMcpPage, operatorOnly: false },
   platformMcp: { label: "MCP 服务", create: createMcpPage, operatorOnly: true },
-  ops: { label: "任务看板", create: createOpsPage, operatorOnly: false },
-  targets: { label: "执行机器", create: createExecutionTargetsPage, operatorOnly: false },
+  healthBoards: { label: "任务看板", create: createOpsPage, operatorOnly: true },
+  targets: { label: "执行机器", create: createExecutionTargetsPage, operatorOnly: true },
   settings: { label: "设置", create: createSettingsPage, operatorOnly: false },
   workAccounts: { label: "工作帐号", create: createPersonalResourcesPage, operatorOnly: false },
-  capabilityShares: { label: "我的能力被共享到", create: createCapabilitySharesPage, operatorOnly: false },
-  teams: { label: "协作团队", create: createTeamsPage, operatorOnly: false },
+  capabilityShares: { label: "共享给群", create: createCapabilitySharesPage, operatorOnly: false },
+  teams: { label: "协作团队", create: createTeamsPage, operatorOnly: true },
   account: { label: "我的账号", create: createPersonalAccountPage, operatorOnly: false },
-  accounts: { label: "帐号管理", create: createAccountsPage, operatorOnly: true },
-  groups: { label: "用户组", create: createGroupsPage, operatorOnly: true },
   provisions: { label: "平台供给", create: createProvisionsPage, operatorOnly: true },
   accessAccounts: { label: "帐号", create: (ctx: FeatureContext) => createAccessPage(ctx, "accounts"), operatorOnly: true },
   accessGroups: { label: "用户组", create: (ctx: FeatureContext) => createAccessPage(ctx, "groups"), operatorOnly: true },
@@ -113,6 +96,9 @@ const groupOf = (root: string): { label: string; views: ReadonlyArray<{ view: st
   root in operatorRoutes ? operatorRoutes[root as keyof typeof operatorRoutes] : root in workspaceRoutes ? workspaceRoutes[root as keyof typeof workspaceRoutes] : null;
 
 export function startConsole(root: HTMLElement, fragmentToken?: string) {
+  // R4: the landing of a `link_existing` login link is its own tiny screen; the normal session controller never starts.
+  const linkId = linkExistingIdOf(window.location.hash);
+  if (linkId !== null) return mountLinkExisting(root, linkId, { fetch: (path, init) => window.fetch(path, init), navigate: url => window.location.replace(url) });
   let generation = 0, loadEpoch = 0, modelEpoch = 0, navEpoch = 0, actionEpoch = 0, editorViewEpoch = 0;
   let disposed = false, initialRestore = true, ready = false;
   let records: AgentRecord[] = [], models: ModelChoices = { options: [], efforts: {} };
@@ -140,7 +126,10 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
   let countHook: (() => void) | null = null;
   const navigationButtons = new Map<string, HTMLButtonElement>();
   let editorReloading = false;
-  let embeddedBinding: FeaturePage | null = null;
+  let sessionCounts: Map<string, number> | null = null, assistantRequested = false;
+  let createUI: { close(): void; refreshModels(): void } | null = null;
+  let assistantUI: { panel: Drawer; close(): void } | null = null;
+  let historyUI: ReturnType<typeof createAgentHistory> | null = null;
   const dialogs = createDialogs(root);
   function resetFeature() {
     featureEpoch++;
@@ -155,8 +144,8 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
     if (transaction) transaction.pending++;
     return () => { if (transaction) transaction.pending--; };
   }
-  const dirty = () => Boolean(editor?.view().dirty || activeFeature?.isDirty() || embeddedBinding?.isDirty() || contextualEditor?.isDirty());
-  const saving = () => editor?.view().status === "saving" || Boolean(activeFeature?.isBusy() || embeddedBinding?.isBusy() || contextualEditor?.isBusy());
+  const dirty = () => Boolean(editor?.view().dirty || activeFeature?.isDirty() || contextualEditor?.isDirty());
+  const saving = () => editor?.view().status === "saving" || Boolean(activeFeature?.isBusy() || contextualEditor?.isBusy());
   let position = historyPosition(window.history.state) ?? 0;
   let observed: HistoryEntry = { position, hash: window.location.hash };
   let historyNavigation: number | null = null;
@@ -209,7 +198,7 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
     return settled && valid();
   }
   function current(epoch: number) { return !disposed && epoch === generation && session.view().status === "ready"; }
-  function resetEditor() { embeddedBinding?.dispose(); embeddedBinding = null; if (editor) { contextualEditor?.dispose(); contextualEditor = null; } offEditor?.(); offEditor = null; editorUI?.dispose(); editor?.reset(); editor = null; editorUI = null; editorReloading = false; }
+  function resetEditor() { closeAssistant(); historyUI?.dispose(); historyUI = null; if (editor) { contextualEditor?.dispose(); contextualEditor = null; } offEditor?.(); offEditor = null; editorUI?.dispose(); editor?.reset(); editor = null; editorUI = null; editorReloading = false; }
   function reset() {
     generation++; loadEpoch++; modelEpoch++; navEpoch++; actionEpoch++;
     historyNavigation = null;
@@ -224,7 +213,7 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
     records = []; models = { options: [], efforts: {} }; loaded = false; loading = false;
     listMessage = ""; modelMessage = ""; actionBusy = false;
     filters = { search: "", kind: "all", enabled: "all" }; listScroll = 0; returnHash = "#agents";
-    listUI = null; pageHost = null; shellMessage = null;
+    listUI = null; pageHost = null; shellMessage = null; sessionCounts = null; assistantRequested = false; closeCreate();
     if (!initialRestore) { currentHash = "#agents"; landingPending = true; replaceHash(currentHash); }
   }
   const session = createSessionController({
@@ -281,6 +270,8 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
     });
     const message = status(); message.textContent = view.message || (view.status === "restoring" ? "正在恢复登录…" : ""); message.hidden = !message.textContent;
     form.append(fields); panel.append(modes, form, message);
+    // R4: the other way in, for people who work through the DingTalk robot.
+    if (view.mode !== "operator") panel.append(note("用钉钉机器人登录：私聊机器人发送「登录」即可收到一次性链接"));
     if (view.warning) panel.append(note(view.warning, "message warning"));
     screen.append(panel); root.append(screen);
   }
@@ -295,13 +286,21 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
       const result = await loadAgents(request);
       if (!current(epoch) || load !== loadEpoch) return;
       records = result; loaded = true;
+      if (audience === "participant") void loadCounts();
     } catch (error) { if (current(epoch) && load === loadEpoch) listMessage = errorMessage(error); }
     finally {
       if (current(epoch) && load === loadEpoch) {
         loading = false; updateList(); countHook?.();
-        if (!editor && (route(currentHash).page === "edit" || (audience === "participant" && route(currentHash).page === "list"))) renderRoute();
+        if (!editor && (route(currentHash).page === "edit" || (route(currentHash).page === "feature" && (route(currentHash) as { key?: string }).key === "agentAssistant"))) renderRoute();
       }
     }
+  }
+  /** Session counts are an enhancement: when /installations cannot be read the list shows a dash. */
+  async function loadCounts() {
+    const epoch = generation;
+    try { const counts = await loadSessionCounts(request); if (!current(epoch)) return; sessionCounts = counts; }
+    catch { if (!current(epoch)) return; sessionCounts = null; }
+    updateList(); if (editor) editorUI?.update(editor.view(), editorReloading);
   }
   async function reloadModels() {
     if (!ready) return;
@@ -309,7 +308,7 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
     const apply = (next: ModelChoices) => {
       if (!current(epoch) || load !== modelEpoch) return;
       models = next; modelMessage = next.modelMessage ?? "";
-      editorUI?.updateModels(models, modelMessage);
+      editorUI?.updateModels(models, modelMessage); createUI?.refreshModels();
     };
     try {
       apply(await loadModels(request, apply));
@@ -353,11 +352,11 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
     if (route(currentHash).page === "list" && route(next).page !== "list") { returnHash = currentHash; listScroll = window.scrollY; }
   }
   function hasWorkspaceNavigationFocus() {
-    const navigation = workspaceNavigation ?? Array.from(pageHost?.querySelectorAll("nav") ?? []).find(control => control.getAttribute("aria-label") === "创建与配置");
+    const navigation = workspaceNavigation;
     return Boolean(navigation?.isConnected && Array.from(navigation.querySelectorAll("button")).some(control => control === document.activeElement));
   }
   function focusNavigationDestination() {
-    const navigation = workspaceNavigation ?? Array.from(pageHost?.querySelectorAll("nav") ?? []).find(control => control.getAttribute("aria-label") === "创建与配置");
+    const navigation = workspaceNavigation;
     const selected = Array.from(navigation?.querySelectorAll("button") ?? []).find(control => control.getAttribute("aria-current") === "page");
     const target = selected ?? pageHost?.querySelector("h1");
     if (!target?.isConnected) return;
@@ -366,7 +365,7 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
   }
   async function navigate(hash: string, logout = false, toPersonal = false) {
     const next = canonical(hash), epoch = generation;
-    if (!ready || actionBusy || editorReloading || contextualEditor?.isBusy() || activeFeature?.isBusy() || embeddedBinding?.isBusy() || historyNavigation !== null || historyMove) {
+    if (!ready || actionBusy || editorReloading || contextualEditor?.isBusy() || activeFeature?.isBusy() || historyNavigation !== null || historyMove) {
       // A refused navigation must say why; a silent return reads as a dead console.
       if (!ready) return;
       if (actionBusy || editorReloading) notice("当前有操作正在进行，请等待完成后再切换。");
@@ -381,10 +380,6 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
     const restoreNavigationFocus = hasWorkspaceNavigationFocus();
     const navigation = ++navEpoch, finishLeave = beginFeatureLeave();
     try {
-      if (embeddedBinding) {
-        const child = embeddedBinding;
-        if (!(await contextualEditor?.beforeLeave() ?? true) || !(await child.beforeLeave()) || embeddedBinding !== child) { notice("会话配置有未保存修改，请先保存或取消。"); return; }
-      }
       if (editor) {
         const target = editor;
         if (!await target.leave(dirtyQuestion) || !current(epoch) || navigation !== navEpoch || editor !== target) return;
@@ -452,10 +447,6 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
       }
       if (!valid()) return;
       if (blocked) { notice("当前有操作正在进行，请等待完成后再返回。"); return; }
-      if (embeddedBinding) {
-        const child = embeddedBinding;
-        if (!(await contextualEditor?.beforeLeave() ?? true) || !(await child.beforeLeave()) || embeddedBinding !== child) { notice("会话配置有未保存修改，请先保存或取消。"); return; }
-      }
       if (editor) {
         const target = editor;
         if (!await target.leave(dirtyQuestion) || !valid() || editor !== target) return;
@@ -558,8 +549,8 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
     let agentsCount: HTMLElement | null = null;
     roomsBadge = null;
     const entries = participant
-      ? [["home", "首页", "agents"], ["tasks", "我的任务", "board"], ["personal", "个人资源", "tool"], ["account", features.account.label, "user"]] as const
-      : [["access", operatorRoutes.access.label, "user"], ["supply", operatorRoutes.supply.label, "library"], ["rooms", operatorRoutes.rooms.label, "board"], ["health", operatorRoutes.health.label, "tool"]] as const;
+      ? [["home", "首页", "agents"], ["tasks", "我的任务", "board"], ["agents", "Agents", "model"], ["personal", "个人资源", "tool"], ["channels", workspaceRoutes.channels.label, "chat"], ["shares", "共享给群", "link"]] as const
+      : [["access", operatorRoutes.access.label, "user"], ["supply", operatorRoutes.supply.label, "library"], ["rooms", operatorRoutes.rooms.label, "board"], ["health", operatorRoutes.health.label, "tool"], ["config", operatorRoutes.config.label, "settings"]] as const;
     for (const [key, label, symbol] of entries) {
       const control = button(label, () => { if (current(epoch)) void navigate("#" + key); });
       control.prepend(icon(symbol));
@@ -574,14 +565,25 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
     if (participant) {
       const help = el("p", "rail-help");
       help.append(el("span", "", "选择服务，开始对话。"), el("span", "", "个人定制只对自己生效。"));
-      const bottom = el("div", "rail-bottom"), secondary = el("nav", "rail-secondary");
-      secondary.setAttribute("aria-label", "次级入口");
-      const config = button("创建与配置 Agent", () => { if (current(epoch)) void navigate("#agents"); }, "rail-link");
-      config.prepend(icon("settings")); navigationButtons.set("config", config); secondary.append(config);
+      const bottom = el("div", "rail-bottom");
+      // The user block is a menu: 我的账号 (identity and keys) and 退出登录.
       const name = view.user?.displayName || view.user?.username || "", person = el("div", "rail-person"), who = el("div");
       who.append(el("strong", "", name), el("small", "", "参与者"));
-      person.append(el("span", "avatar", (name || "?").slice(0, 1)), who);
-      bottom.append(secondary, person); sidebar.append(help, bottom);
+      const trigger = el("button", "rail-person-trigger"); trigger.type = "button"; trigger.setAttribute("aria-haspopup", "menu"); trigger.setAttribute("aria-expanded", "false");
+      trigger.append(el("span", "avatar", (name || "?").slice(0, 1)), who);
+      const menu = el("div", "rail-menu"); menu.setAttribute("role", "menu"); menu.hidden = true;
+      const setMenu = (open: boolean) => { menu.hidden = !open; trigger.setAttribute("aria-expanded", String(open)); };
+      trigger.addEventListener("click", () => setMenu(menu.hidden));
+      const accountItem = button("我的账号", () => { setMenu(false); if (current(epoch)) void navigate("#account"); }, "rail-menu-item");
+      accountItem.dataset.base = "rail-menu-item"; accountItem.setAttribute("role", "menuitem"); navigationButtons.set("account", accountItem);
+      // R9: 设置 (模型 / 联网搜索 key / 密码) lives under the account menu, not in the sidebar.
+      const settingsItem = button("设置", () => { setMenu(false); if (current(epoch)) void navigate("#settings"); }, "rail-menu-item");
+      settingsItem.dataset.base = "rail-menu-item"; settingsItem.setAttribute("role", "menuitem"); navigationButtons.set("settings", settingsItem);
+      const logoutItem = button("退出登录", () => { setMenu(false); if (current(epoch)) void navigate(currentHash, true); }, "rail-menu-item"); logoutItem.setAttribute("role", "menuitem");
+      menu.append(accountItem, settingsItem, logoutItem); person.append(menu, trigger);
+      app.addEventListener("click", (event: Event) => { let node = event.target as Node | null; while (node && node !== person) node = node.parentNode; if (!node) setMenu(false); });
+      app.addEventListener("keydown", (event: KeyboardEvent) => { if (event.key === "Escape" && !menu.hidden) { setMenu(false); trigger.focus(); } });
+      bottom.append(person); sidebar.append(help, bottom);
     }
     const main = el("div", "shell"), topbar = el("header", "topbar");
     const identity = view.operator ? "平台操作者" : view.user?.displayName || view.user?.username || "";
@@ -594,8 +596,7 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
     const who = el("span", "identity");
     who.append(el("span", "avatar", (identity || "?").slice(0, 1)), document.createTextNode(identity));
     const logout = button("退出登录", () => { if (current(epoch)) void navigate(currentHash, true); });
-    if (participant) actions.append(who, logout);
-    else {
+    if (!participant) {
       const personal = button("切换到个人账号", () => { if (current(epoch)) void navigate(currentHash, true, true); });
       actions.append(who, personal, logout);
     }
@@ -648,49 +649,35 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
     } catch { if (current(epoch) && sequence === attentionEpoch) showAttention(0); }
   }
   function fallbackTarget(): readonly [string, string] { return audience === "participant" ? ["返回首页", "#home"] : ["返回运行与健康", "#health"]; }
-  /** Participant sidebar highlight: everything outside Home / 我的任务 / 我的账号 belongs to the configuration area. */
+  /** Participant sidebar highlight: one entry per top-level group; Agent list, editor and teams belong to Agents. */
   function participantNavKey(value: Route): string | null {
     if (value.page === "home") return "home";
     if (value.page === "task") return "tasks";
     if (value.page === "not-found") return null;
-    if (value.page !== "feature") return "config";
-    if (value.root === "account") return "account";
-    if (value.root === "personal") return "personal";
-    if (value.key === "personalTasks") return "tasks";
-    if (value.root === "platform") return null;
-    return "config";
+    if (value.page !== "feature") return "agents";
+    if (value.root === "teams" || value.root === "agents") return "agents";
+    return value.root;
   }
   function participantPageName(value: Route): string {
     switch (value.page) {
       case "home": return "首页";
-      case "task": return "任务详情";
+      case "task": return "我的任务 / 任务详情";
       case "not-found": return "未找到页面";
       case "feature": {
         if (value.root === "account") return "我的账号";
-        if (value.root === "teams") return "创建与配置 Agent / 协作团队";
-        if (value.key === "personalTasks") return "我的任务";
-        if (value.root === "platform") return "无权访问";
-        if (value.root === "personal") return "个人资源 / " + features[value.key].label;
-        if (value.key === "agentWorkspace" || value.key === "agentAssistant") return "创建与配置 Agent";
-        return "创建与配置 Agent / " + (groupOf(value.root)?.views.find(child => child.key === value.key)?.label ?? features[value.key].label);
+        if (value.root === "agents") return "Agents / 配置助手";
+        if (value.root === "shares") return "共享给群";
+        if (value.root === "settings") return "设置";
+        const group = groupOf(value.root);
+        return group ? group.views.length > 1 ? group.label + " / " + (group.views.find(child => child.key === value.key)?.label ?? features[value.key].label) : group.label : features[value.key].label;
       }
-      default: return "创建与配置 Agent";
+      default: return "Agents / 助手";
     }
-  }
-  /** Flat configuration navigation; existing resource URLs remain valid. */
-  function configNavigation(active: string): HTMLElement {
-    const epoch = generation, switcher = el("nav", "table-toolbar config-switch");
-    switcher.setAttribute("aria-label", "创建与配置");
-    for (const [key, label] of [["agents", "Agents"] as const, ["teams", "协作团队"] as const, ...workspaceRoutes.resources.views.map(child => ["resources/" + child.view, child.label] as const)]) {
-      const control = button(label, () => { if (current(epoch)) void navigate("#" + key); }, key === active ? "button primary" : "button");
-      control.setAttribute("aria-current", key === active ? "page" : "false"); switcher.append(control);
-    }
-    return switcher;
   }
   function renderFeature(value: FeatureRoute | HomeRoute, taskId?: string, taskTab?: "collab") {
     if (!pageHost) return;
     const key = value.key;
-    if (key !== "agentWorkspace" && key !== "agentAssistant" && features[key].operatorOnly && !session.view().operator) {
+    if (key !== "agentAssistant" && features[key].operatorOnly && !session.view().operator) {
       resetFeature();
       const denied = el("section", "page"), epoch = generation, [back, backHash] = fallbackTarget();
       denied.append(el("h1", "", "无权访问"), note("此页面仅供平台操作者使用。个人帐号不能读取或更改平台管理数据。"),
@@ -750,20 +737,25 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
     contextualEditor = overlay;
     let candidate: unknown, installed = false;
     try {
-      candidate = value.key === "workAccounts" ? createPersonalResourcesPage(context, {view: "pluginView" in value ? value.pluginView : "installed", ...("pluginId" in value && value.pluginId ? {pluginId: value.pluginId} : {})}) : value.key === "agentWorkspace" ? createAgentWorkspace(context, value.id) : value.key === "agentAssistant" ? createAgentAssistantPage(context, value.id) : value.key === "personalTasks" ? createPersonalTasksPage(context, taskId, taskTab) : value.key === "teams" ? createTeamsPage(context, "id" in value ? value.id : undefined) : features[value.key].create(context);
+      candidate = value.key === "workAccounts" ? createPersonalResourcesPage(context, {view: "pluginView" in value ? value.pluginView : "installed", ...("pluginId" in value && value.pluginId ? {pluginId: value.pluginId} : {})}) : value.key === "agentAssistant" ? createAgentAssistantPage(context, value.id) : value.key === "personalTasks" ? createPersonalTasksPage(context, taskId, taskTab) : value.key === "teams" ? createTeamsPage(context, "id" in value ? value.id : undefined) : features[value.key].create(context);
       guard();
       if (!isFeaturePage(candidate)) throw new Error("Invalid feature page");
       const page = candidate;
       activeFeature = page; activeFeatureRoute = currentHash; installed = true;
       page.node.setAttribute("data-feature", key);
-      // Participants never get the Task sub-view switcher: those pages are reachable only by
-      // deep link, inside the configuration area. Resource views use the flat config navigation.
-      const operatorRoot = value.root in operatorRoutes;
-      const subnav = value.root === "account" || value.root === "teams" || value.root === "home" || value.root === "agents" || (audience === "participant" && (value.root === "tasks" || value.root === "resources"))
-        || (operatorRoot && operatorRoutes[value.root as keyof typeof operatorRoutes].views.length < 2);
-      workspaceNavigation = subnav ? null : createWorkspaceNavigation(value.root as never, (value as { view: string }).view, hash => { if (live()) void navigate(hash); });
-      const config = audience === "participant" && (value.root === "resources" || value.root === "agents" || value.root === "teams") ? [configNavigation(value.root === "agents" ? "agents" : value.root === "teams" ? "teams" : "resources/" + (value as { view: string }).view)] : [];
-      pageHost.replaceChildren(...config, ...(workspaceNavigation ? [workspaceNavigation] : []), page.node);
+      // Participants get one tab row per group (spec §2): Agents, 我的任务, 个人资源, 会话与渠道. Hidden task views
+      // (deep links only), a routed task, Home, 共享给群, 设置 and 我的账号 have none.
+      const operatorRoot = value.root in operatorRoutes, view = (value as { view?: string }).view;
+      if (audience === "participant") {
+        workspaceNavigation = value.root === "tasks" ? (taskId === undefined && (view === "mine" || view === "schedules") ? createWorkspaceNavigation("tasks", view, hash => { if (live()) void navigate(hash); }) : null)
+          : value.root === "personal" ? createWorkspaceNavigation(value.root, view ?? null, hash => { if (live()) void navigate(hash); }) : null;
+      } else {
+        // 协作团队 keeps its own root (it navigates by `#teams/<id>`) but shows the 用户与授权 tab row.
+        const subnav = value.root === "account" || value.root === "home" || value.root === "agents" || (operatorRoot && operatorRoutes[value.root as keyof typeof operatorRoutes].views.length < 2);
+        workspaceNavigation = value.root === "teams" ? createWorkspaceNavigation("access", "teams", hash => { if (live()) void navigate(hash); })
+          : subnav ? null : createWorkspaceNavigation(value.root as never, view as string, hash => { if (live()) void navigate(hash); });
+      }
+      pageHost.replaceChildren(...(workspaceNavigation ? [workspaceNavigation] : []), page.node);
       void page.refresh().catch(error => { if (live()) notice(errorMessage(error)); });
     } catch {
       const owned = live();
@@ -794,29 +786,30 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
     notice("");
     const value = route(currentHash), epoch = generation, participant = audience === "participant";
     const selectedKey = participant ? participantNavKey(value)
-      : value.page === "feature" ? value.root : value.page === "task" ? "tasks" : value.page === "not-found" ? null : value.page === "home" ? null : audience === "operator" ? "access" : "agents";
+      : value.page === "feature" ? (value.root === "teams" ? "access" : value.root) : value.page === "task" ? "tasks" : value.page === "not-found" ? null : value.page === "home" ? null : audience === "operator" ? "access" : "agents";
     for (const [key, control] of navigationButtons) {
       const active = key === selectedKey;
-      control.className = key === "config" ? "rail-link" + (active ? " active" : "") : (key === "account" && !participant ? "button " : "") + (active ? "active" : "");
+      control.className = ((control.dataset.base ?? "") + (active ? " active" : "")).trim();
       control.setAttribute("aria-current", active ? "page" : "false");
     }
-    const group = value.page === "feature" && value.root !== "account" && value.root !== "agents" && value.root !== "teams" ? groupOf(value.root) : null;
+    const group = value.page === "feature" && value.root !== "account" && value.root !== "agents" && (value.root !== "teams" || !participant) ? groupOf(value.root === "teams" ? "access" : value.root) : null;
     if (participant) {
       if (breadcrumbPage) breadcrumbPage.textContent = participantPageName(value);
     } else {
       if (breadcrumbRoot) breadcrumbRoot.textContent = "平台管理";
       if (breadcrumbPage) breadcrumbPage.textContent = value.page === "feature"
-        ? group && group.views.length > 1 ? group.label + " / " + (group.views.find(child => child.key === value.key)?.label ?? "") : group?.label ?? (value.key === "agentWorkspace" || value.key === "agentAssistant" ? "Agents" : features[value.key].label)
+        ? group && group.views.length > 1 ? group.label + " / " + (group.views.find(child => child.key === value.key)?.label ?? "") : group?.label ?? (value.key === "agentAssistant" ? "Agents" : features[value.key].label)
         : value.page === "not-found" ? "未找到页面" : "平台管理";
     }
     // Home and My tasks both read the summary themselves (Home for the rehearsal banner), and that read feeds the badge.
     if (!tasksPageActive() && value.page !== "home") void refreshAttention();
     if (!participant && !(value.page === "feature" && (value.key === "healthExceptions" || value.key === "rooms"))) void refreshRooms();
-    if (value.page === "feature") { listUI = null; renderFeature(value); return; }
+    if (value.page === "feature" && value.key !== "agentAssistant") { listUI = null; closeCreate(); renderFeature(value); return; }
     if (value.page === "task") { listUI = null; renderFeature({ page: "feature", root: "tasks", view: "mine", key: "personalTasks" }, value.id, value.tab); return; }
     if (value.page === "home") { listUI = null; renderFeature({ page: "feature", root: "home", key: "home" }); return; }
     if (activeFeature) resetFeature();
     workspaceNavigation = null;
+    if (value.page !== "list" && value.page !== "new") closeCreate();
     if (value.page === "not-found") {
       listUI = null;
       const page = el("section", "page"), source = currentHash, [back, backHash] = fallbackTarget();
@@ -825,38 +818,97 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
         button(back, () => { if (live()) void navigate(backHash); }));
       pageHost.replaceChildren(page); return;
     }
-    if (participant && value.page === "list" && loaded && records.length) {
-      const id = value.selected ?? records[0]!.agentId;
-      currentHash = editHash(id); replaceHash(currentHash); renderRoute(); return;
-    }
-    if (value.page === "list") {
-      editorUI?.dispose(); editorUI = null;
-      const activeList = () => current(epoch) && listUI === list && route(currentHash).page === "list";
+    if (value.page === "list" || value.page === "new") {
+      editorUI?.dispose(); editorUI = null; closeAssistant();
+      const activeList = () => current(epoch) && listUI === list && (route(currentHash).page === "list" || route(currentHash).page === "new");
       const list = createAgentList(filters, {
-        knowledge: async path => { if (!activeList()) throw staleScope(); const result = await request(path); if (!activeList()) throw staleScope(); return result; },
-        ...(audience === "operator" ? { title: "平台 Agent", remove: (target: AgentRecord) => { if (activeList()) void removeAgent(target); } } : {}),
-        create: () => { if (activeList()) void navigate("#agents/new"); },
+        ...(audience === "operator" ? { title: "平台 Agent", remove: (target: AgentRecord) => { if (activeList()) void removeAgent(target); } } : { sessionCount: (id: string) => sessionCounts?.get(id) ?? (sessionCounts ? 0 : null) }),
+        create: () => { if (activeList()) openCreate(); },
         reload: () => { if (activeList()) void reloadList(); },
-        select: id => { if (activeList()) { currentHash = listHash(id); replaceHash(currentHash); updateList(); } },
+        select: id => { if (activeList() && route(currentHash).page === "list") { currentHash = listHash(id); replaceHash(currentHash); updateList(); } },
         edit: id => { if (activeList()) void navigate(editHash(id)); },
-        openWorkspace: id => { if (activeList()) void navigate(agentWorkspaceHash(id)); },
         toggle: target => { if (activeList()) void toggle(target); },
+        assistant: id => { if (activeList()) void navigate(assistantHash(id)); },
       });
       listUI = list;
-      pageHost.replaceChildren(...(participant ? [configNavigation("agents")] : []), list.node); updateList(); window.scrollTo(0, listScroll); return;
+      workspaceNavigation = null;
+      pageHost.replaceChildren(...(workspaceNavigation ? [workspaceNavigation] : []), list.node); updateList();
+      if (value.page === "new") openCreate(true);
+      return;
     }
-    listUI = null;
+    listUI = null; closeCreate();
+    const editId = value.page === "edit" ? value.id : value.page === "feature" && value.key === "agentAssistant" ? value.id : null;
+    if (value.page === "feature") assistantRequested = true;
     if (editor) { renderEditor(editor); return; }
-    if (value.page === "new") { openEditor(null); return; }
-    const record = records.find(item => item.agentId === value.id);
+    const record = editId === null ? undefined : records.find(item => item.agentId === editId);
     if (record) { openEditor(record); return; }
     const pending = el("section", "page"); pending.append(el("h1", "", "Agent 配置"), note(loading ? "正在读取配置…" : listMessage || (loaded ? "未找到这个 Agent，请重新加载或返回列表。" : "正在等待配置数据…")), button("返回列表", () => { void navigate("#agents"); }), button("重新加载", () => { void reloadList(); })); pageHost.replaceChildren(pending);
+  }
+  /** The Agent create drawer. `deepLink` is the #agents/new route: closing it settles on the plain list. */
+  function openCreate(deepLink = false) {
+    if (createUI || !pageHost) return;
+    const epoch = generation, listInstance = listUI;
+    const live = () => current(epoch) && listUI === listInstance && createUI !== null;
+    createUI = openCreateAgentDrawer({
+      catalog: () => models, modelMessage: () => modelMessage,
+      loadKbs: () => request("/knowledge/visible"),
+      async create(draft) {
+        if (!live()) throw staleScope();
+        const saved = await saveAgent(request, null, draft);
+        if (!live()) return;
+        upsert(saved); listMessage = "";
+        const handle = createUI; createUI = null; handle?.close();
+        void navigate(editHash(saved.agentId));
+      },
+      onClose() {
+        const wasOpen = createUI !== null; createUI = null;
+        if (wasOpen && current(epoch) && deepLink && currentHash === "#agents/new") { currentHash = "#agents"; replaceHash(currentHash); renderRoute(); }
+      },
+    });
+  }
+  function closeCreate() { const handle = createUI; createUI = null; handle?.close(); }
+  function closeAssistant() { const handle = assistantUI; assistantUI = null; handle?.close(); }
+  /** Opens the 配置助手 drawer over the current editor. Closing it from the #agents/:id/assistant route settles on the editor route. */
+  function openAssistant(agentId: string) {
+    if (assistantUI || !ready) return;
+    const epoch = generation;
+    // Tied to the drawer, not to one editor revision: the editor is rebuilt after every apply while the drawer stays open.
+    let open = true;
+    const live = () => open && current(epoch);
+    const ctx: FeatureContext = {
+      session: session.view(), isCurrent: live, guard: () => { if (!live()) throw staleScope(); },
+      request: async (path, options) => { if (!live()) throw staleScope(); const result = await request(path, options); if (!live()) throw staleScope(); return result; },
+      notify: message => { if (live()) notice(message); }, navigate: hash => { if (live()) void navigate(hash); },
+      dialogs: { ask: async (title, description, choices, fallback) => { if (!live()) return fallback; return dialogs.ask(title, description, choices, fallback); }, reset() {} } as FeatureContext["dialogs"],
+    };
+    const page = createAgentAssistantPage(ctx, agentId, {}, { onAgentChanged: agentChanged });
+    const panel = drawer({
+      title: "配置助手", width: 1040,
+      confirmClose: async () => await page.beforeLeave(),
+      onClose: () => {
+        open = false; if (assistantUI?.panel === panel) assistantUI = null;
+        page.dispose();
+        if (current(epoch) && route(currentHash).page === "feature" && currentHash === assistantHash(agentId)) { currentHash = editHash(agentId); replaceHash(currentHash); }
+      },
+    });
+    assistantUI = { panel, close: () => panel.close() };
+    panel.body.append(page.node); void page.refresh();
+  }
+  /** The assistant (or a restore) wrote a new revision: bring records, list and a clean editor up to date. */
+  function agentChanged(saved: AgentRecord, extra = "") {
+    if (disposed) return;
+    upsert(saved); updateList();
+    if (!editor || editor.view().objectId !== saved.agentId) return;
+    if (!editor.view().dirty && editor.view().status !== "saving") {
+      const keep = assistantUI; assistantUI = null; resetEditor(); assistantUI = keep;
+      openEditor(saved); notice("配置已更新到 v" + saved.revision + "。" + extra);
+    } else notice("服务器版本已更新到 v" + saved.revision + "；你的未保存修改基于旧版本，保存时会提示冲突，可再载入最新。" + extra);
   }
   function openEditor(record: AgentRecord | null) {
     const epoch = generation;
     let original = record ? structuredClone(record) : null;
     const instance = createEditor<AgentDraft>({
-      validate: value => embeddedBinding?.isDirty() || embeddedBinding?.isBusy() || contextualEditor?.isOpen() ? "请先保存或取消会话配置，再保存 Agent。" : validateAgentDraft(value, original === null) ?? validateAgentSelection(value, models, original),
+      validate: value => validateAgentDraft(value, original === null) ?? validateAgentSelection(value, models, original),
       async save(input: EditorDocument<AgentDraft>) {
         const sourcePosition = position;
         const assert = () => {
@@ -910,41 +962,57 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
     if (!pageHost || editor !== instance || !instance.view().draft) return;
     const epoch = generation, viewEpoch = ++editorViewEpoch, snapshot = instance.view();
     const section = editorUI?.section() ?? "basic";
-    embeddedBinding?.dispose(); embeddedBinding = null; contextualEditor?.dispose(); contextualEditor = null;
-    editorUI?.dispose();
+    contextualEditor?.dispose(); contextualEditor = null;
+    editorUI?.dispose(); historyUI?.dispose(); historyUI = null;
     const live = () => current(epoch) && editor === instance && viewEpoch === editorViewEpoch
       && instance.view().objectId === snapshot.objectId && instance.view().revision === snapshot.revision;
     const valid = () => live() && !editorReloading && !actionBusy;
     const guard = () => { if (!live()) throw staleScope(); };
-    if (audience === "participant" && snapshot.objectId) {
-      const bindingContext: FeatureContext = {
-        session: session.view(), isCurrent: live, guard,
-        request: async (path, options) => {
-          guard();
-          if (options?.method && options.method !== "GET" && (instance.view().dirty || instance.view().status === "saving" || actionBusy)) throw new Error("请先保存 Agent 配置，再修改会话。");
-          const result = await request(path, options); guard(); return result;
-        },
-        notify: message => { guard(); notice(message); }, navigate: hash => { guard(); void navigate(hash); }, dialogs,
-        openEditor: async options => { guard(); const result = await overlay.open(options); guard(); return result; },
-      };
-      const overlay = createContextualEditorHost(bindingContext, root); contextualEditor = overlay;
-      embeddedBinding = createAgentWorkspace(bindingContext, snapshot.objectId, true);
+    const participant = audience === "participant";
+    const agentId = snapshot.objectId;
+    const scope = () => ({ isCurrent: live, guard, request: async (path: string, options?: Parameters<typeof request>[1]) => { guard(); const result = await request(path, options); guard(); return result; } });
+    const savedRecord = () => records.find(item => item.agentId === agentId);
+    // 历史 sits in the header; it needs its own feature-style context because it opens a drawer and a confirmation.
+    let historyNode: HTMLElement | undefined;
+    if (agentId) {
+      const historyCtx: FeatureContext = { session: session.view(), isCurrent: live, guard, request: scope().request, notify: message => { if (live()) notice(message); }, navigate: hash => { if (live()) void navigate(hash); },
+        dialogs: { ask: async (title: string, description: string, choices: ReadonlyArray<readonly [string, string]>, fallback: string) => live() ? dialogs.ask(title, description, choices as ReadonlyArray<readonly [never, string]>, fallback as never) : fallback, reset() {} } as unknown as FeatureContext["dialogs"] };
+      historyUI = createAgentHistory(historyCtx, agentId, { current: savedRecord, onAgentChanged: agentChanged });
+      historyNode = historyUI.node;
     }
     editorUI = createAgentEditor(snapshot, models, modelMessage, {
-      compact: audience === "participant", workspaceStatus: () => records.find(item => item.agentId === snapshot.objectId)?.workspaceStatus, ...(embeddedBinding ? { bindings: embeddedBinding } : {}),
-      skills: { isCurrent: live, guard, request: async (path, options) => {
-        guard(); const result = await request(path, options); guard(); return result;
-      } },
-      kbs: { isCurrent: live, guard, request: async (path, options) => {
-        guard(); const result = await request(path, options); guard(); return result;
-      } },
-      mcp: { isCurrent: live, guard, request: async (path, options) => {
-        guard(); const result = await request(path, options); guard(); return result;
-      } },
+      workspaceStatus: () => savedRecord()?.workspaceStatus,
+      skills: scope(), kbs: scope(), mcp: scope(), operator: !participant,
+      manageSkills: () => { if (valid()) void navigate("#personal/skills"); },
+      ...(participant ? {
+        manageMcp: () => { if (valid()) void navigate("#personal/mcp"); },
+        sessions: { count: () => (agentId && sessionCounts ? sessionCounts.get(agentId) ?? 0 : null), manage: () => { if (valid() && agentId) void navigate(sessionsForAgentHash(agentId)); } },
+        schedules: () => { if (valid()) void navigate("#tasks/schedules"); },
+        tryIt: () => {
+          if (!valid() || !agentId) return;
+          const owner = session.view().user?.userId;
+          // Home remembers its chosen Agent per user in localStorage (key = owner NUL agent); a blocked store only loses the preselection.
+          try { if (owner) window.localStorage.setItem("voxloom.console.home-agent:" + owner, owner + "\u0000" + agentId); } catch { /* preselection is best effort */ }
+          void navigate("#home");
+        },
+      } : {}),
+      ...(agentId ? { openAssistant: () => { if (valid()) openAssistant(agentId); } } : {}),
+      ...(historyNode ? { history: historyNode } : {}),
+      ...(agentId ? { enabled: () => savedRecord()?.enabled ?? null, toggle: () => {
+        const target = savedRecord();
+        if (!target) return;
+        if (!valid() || instance.view().dirty) { notice("请先保存或取消当前修改，再更改启用状态。"); return; }
+        void toggle(target).then(() => {
+          if (!live()) return;
+          const latest = records.find(item => item.agentId === target.agentId);
+          if (latest && latest.revision !== snapshot.revision) { resetEditor(); openEditor(latest); }
+          else notice(listMessage);
+        });
+      } } : {}),
       change: draft => { if (valid()) { instance.change(draft); notice(""); } },
       save: () => { if (valid()) void instance.save(); },
       back: () => { if (valid()) void navigate(returnHash); },
-      reload: () => { if (valid() && !embeddedBinding?.isDirty() && !embeddedBinding?.isBusy() && !contextualEditor?.isOpen()) void reloadEditor(instance); },
+      reload: () => { if (valid() && !contextualEditor?.isOpen()) void reloadEditor(instance); },
       reloadModels: () => { if (valid()) void reloadModels(); },
       async confirmInstructionReset() {
         if (!valid()) return false;
@@ -952,37 +1020,13 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
         return valid() && decision === "confirm";
       },
     }, section);
-    if (audience === "participant") {
-      // One column: the Agent switcher is a compact bar above the setup, so the configuration gets the full width.
-      const desk = el("div", "agent-config-desk"), rail = el("nav", "agent-config-rail"), rows = el("div", "agent-config-rows"), tools = el("div", "agent-config-tools");
-      rail.setAttribute("aria-label", "选择 Agent");
-      const search = input("agent-search", filters.search, "search"); search.placeholder = "搜索 Agent"; search.setAttribute("aria-label", "搜索 Agent");
-      const renderRows = () => {
-        rows.replaceChildren();
-        for (const agent of records.filter(item => (item.displayName + " " + item.modelId).toLowerCase().includes(filters.search.toLowerCase()))) {
-          const choose = button("", () => { if (valid()) void navigate(editHash(agent.agentId)); }, "agent-config-choice" + (agent.agentId === snapshot.objectId ? " selected" : ""));
-          const copy = el("span"); copy.append(el("strong", "", agent.displayName), el("small", "", (agent.enabled ? "已启用" : "已停用") + " · " + agent.modelId));
-          choose.append(servicePortrait(agent.serviceProfile.portrait), copy); choose.setAttribute("aria-current", agent.agentId === snapshot.objectId ? "page" : "false"); rows.append(choose);
-        }
-      };
-      search.addEventListener("input", () => { if (live()) { filters.search = search.value; renderRows(); } }); renderRows();
-      const selectedAgent = records.find(item => item.agentId === snapshot.objectId);
-      if (selectedAgent) tools.append(button(selectedAgent.enabled ? "停用 Agent" : "启用 Agent", () => {
-        if (!valid() || instance.view().dirty || embeddedBinding?.isDirty() || embeddedBinding?.isBusy() || contextualEditor?.isOpen()) { notice("请先保存或取消当前修改，再更改启用状态。"); return; }
-        void toggle(selectedAgent).then(() => {
-          if (!live()) return;
-          const latest = records.find(item => item.agentId === selectedAgent.agentId);
-          if (latest && latest.revision !== snapshot.revision) { resetEditor(); openEditor(latest); }
-          else notice(listMessage);
-        });
-      }));
-      tools.prepend(search, button("创建 Agent", () => { if (valid()) void navigate("#agents/new"); }, "button primary"));
-      rail.append(rows, tools);
-      desk.append(rail, editorUI.node); pageHost.replaceChildren(configNavigation("agents"), desk);
-    } else pageHost.replaceChildren(editorUI.node);
+    // The editor fills the page: only its own right column scrolls.
+    workspaceNavigation = null;
+    pageHost.replaceChildren(...(workspaceNavigation ? [workspaceNavigation] : []), editorUI.node);
     editorUI.update(instance.view(), editorReloading);
-    void embeddedBinding?.refresh().catch(error => { if (live()) notice(errorMessage(error)); });
     void editorUI.load();
+    if (agentId && participant && sessionCounts === null) void loadCounts();
+    if (assistantRequested && agentId) { assistantRequested = false; openAssistant(agentId); }
   }
   async function reloadEditor(instance: Editor) {
     const epoch = generation, initial = instance.view(), navigation = ++navEpoch;

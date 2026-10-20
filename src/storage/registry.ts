@@ -1,3 +1,4 @@
+import { normalizeRunPolicy, type InstallationRunPolicy } from "../conversations/run-policy.ts";
 import { assertManagedModelSelection } from "../config/managed-model-selection.ts";
 import { Database, SQLiteError } from "bun:sqlite";
 import { createHash } from "node:crypto";
@@ -15,7 +16,6 @@ import {
   channelEventSchema,
   dreamTimeOverrideSchema,
   normalizePzoneBaseUrl,
-  MAX_INSTALLATION_REPOSITORY_BINDINGS,
   pzoneCursorScope,
   type AgentCreateInput,
   type AgentDefinition,
@@ -23,10 +23,15 @@ import {
   type ChannelConnection,
   type ChannelEvent,
   type CodingWorkspaceDefinition,
+  type ContextManifest,
   type ConversationInstallation,
   type GroupShareMode,
   type InstallationSharedMcpServer,
-  type InstallationRepositoryBinding,
+  type InstallationTextGuards,
+  parseTextGuards,
+  type InstallationShareSource,
+  type ShareConfirmation,
+  type ShareLevel,
   type DiscoveredConversation,
   type MessageEffectRecord,
   type OutputDisposition,
@@ -49,7 +54,8 @@ import { TaskGrantStore, type TaskGrantAuthority } from "../ops/task-grant.ts";
 import { TASK_GRANT_TABLES_DDL } from "../ops/task-grant-schema.ts";
 import { RobotSubscriptionStore, ROBOT_SUBSCRIPTION_TABLES_DDL } from "../ops/robot-subscription.ts";
 import { RobotOutboxStore, ROBOT_OUTBOX_TABLES_DDL } from "../ops/robot-outbox.ts";
-import { ACCOUNT_SCHEMA, AccountStore } from "../accounts/store.ts";
+import { ACCOUNT_SCHEMA, AccountStore, upgradeAppUsersTable } from "../accounts/store.ts";
+import { parseSharedMcp, parseStringList, legacyViewOf, mcpShareItem, minShareLevel, parseShareSource, pendingShareItems, pluginShareItem, shareLevelRank, shareSourceFromLegacy, type PendingShareItem } from "../share-source.ts";
 import { assertConversationFacadeAgent, canFrontConversation } from "../qca/remote-agent.ts";
 import {
   executionNodeCreateSchema,
@@ -73,13 +79,14 @@ import {
   type WorkspacePoolCreate,
 } from "../automation/model.ts";
 
+import { isInstallationWebAccess, type InstallationWebAccess } from "../web/resolve-web-access.ts";
 import { nextRoutineOccurrence, normalizeRoutineSchedule, type RoutineSchedule } from "../automation/schedule.ts";
 
 function foregroundInstallationId(scope: string): string | null {
   return /^([^:]+):foreground(?::|$)/u.exec(scope)?.[1] ?? null;
 }
 
-export const REGISTRY_SCHEMA_VERSION = 67;
+export const REGISTRY_SCHEMA_VERSION = 80;
 const SCHEMA_VERSION = REGISTRY_SCHEMA_VERSION;
 const ROUTINE_CONTROL_SCHEMA = `
 CREATE TABLE IF NOT EXISTS routine_run_grants(
@@ -293,6 +300,7 @@ CREATE TABLE IF NOT EXISTS agents(
   skills_json TEXT NOT NULL DEFAULT '[]',
   workspace_directories_json TEXT NOT NULL DEFAULT '[]',
   mcp_servers_json TEXT NOT NULL DEFAULT '[]',
+  read_only INTEGER NOT NULL DEFAULT 0 CHECK(read_only IN (0,1)),
   enabled INTEGER NOT NULL,
   revision INTEGER NOT NULL,
   created_at INTEGER NOT NULL,
@@ -324,6 +332,7 @@ CREATE TABLE IF NOT EXISTS agent_revisions(
   skills_json TEXT NOT NULL DEFAULT '[]',
   workspace_directories_json TEXT NOT NULL DEFAULT '[]',
   mcp_servers_json TEXT NOT NULL DEFAULT '[]',
+  read_only INTEGER NOT NULL DEFAULT 0 CHECK(read_only IN (0,1)),
   enabled INTEGER NOT NULL,
   created_at INTEGER NOT NULL,
   PRIMARY KEY(agent_id, revision)
@@ -485,11 +494,15 @@ CREATE TABLE IF NOT EXISTS installations(
   knowloom_kb TEXT,
   reply_mode TEXT NOT NULL DEFAULT 'mention_only',
   task_mode TEXT NOT NULL DEFAULT 'conversation',
+  text_guards TEXT NOT NULL DEFAULT '{}',
   web_access_enabled INTEGER NOT NULL DEFAULT 0,
+  web_access TEXT NOT NULL DEFAULT 'inherit',
+  run_policy_json TEXT NOT NULL DEFAULT '{"extraPrompt":"","skillMode":"inherit","skills":[]}',
   shared_mcp_json TEXT NOT NULL DEFAULT '[]',
   group_share_mode TEXT NOT NULL DEFAULT 'none',
   share_source_account_id TEXT,
   shared_plugin_ids_json TEXT NOT NULL DEFAULT '[]',
+  share_source_json TEXT,
   dream_time_override TEXT,
   enabled INTEGER NOT NULL,
   revision INTEGER NOT NULL,
@@ -783,6 +796,75 @@ CREATE INDEX IF NOT EXISTS idx_audit_entity_action
   ON audit(entity_type, entity_id, action, created_at);
 `;
 
+const MCP_AUDIT_DDL = `
+CREATE TABLE IF NOT EXISTS mcp_audit(
+  audit_id TEXT PRIMARY KEY,
+  at INTEGER NOT NULL,
+  correlation_id TEXT,
+  run_ref TEXT NOT NULL,
+  server_id TEXT NOT NULL,
+  tool TEXT NOT NULL,
+  tier TEXT NOT NULL,
+  level TEXT NOT NULL,
+  outcome TEXT NOT NULL,
+  installation_id TEXT,
+  sender_id TEXT,
+  principal_account_id TEXT,
+  requester_subject_id TEXT,
+  detail_json TEXT NOT NULL DEFAULT '{}'
+);
+CREATE INDEX IF NOT EXISTS idx_mcp_audit_correlation ON mcp_audit(correlation_id, at);
+CREATE INDEX IF NOT EXISTS idx_mcp_audit_installation ON mcp_audit(installation_id, at);
+`;
+
+/** R6-3: every delegated shared-plugin call (read via the sharer, or a sharer-confirmed write), one row per decision. */
+const PLUGIN_AUDIT_DDL = `
+CREATE TABLE IF NOT EXISTS plugin_audit(
+  audit_id TEXT PRIMARY KEY,
+  at INTEGER NOT NULL,
+  correlation_id TEXT,
+  run_ref TEXT NOT NULL,
+  installation_id TEXT NOT NULL,
+  plugin_id TEXT NOT NULL,
+  action_id TEXT NOT NULL,
+  level TEXT NOT NULL,
+  outcome TEXT NOT NULL,
+  principal_account_id TEXT,
+  requester_subject_id TEXT,
+  detail_json TEXT NOT NULL DEFAULT '{}'
+);
+CREATE INDEX IF NOT EXISTS idx_plugin_audit_correlation ON plugin_audit(correlation_id, at);
+CREATE INDEX IF NOT EXISTS idx_plugin_audit_installation ON plugin_audit(installation_id, at);
+`;
+
+/** Per-Run context manifest (digests and sizes only, never block bodies). */
+const RUN_CONTEXT_MANIFEST_DDL = `
+CREATE TABLE IF NOT EXISTS run_context_manifests(
+  inbox_id TEXT PRIMARY KEY,
+  installation_id TEXT,
+  runtime_session_id TEXT,
+  runtime_run_id TEXT,
+  manifest_json TEXT NOT NULL,
+  created_at INTEGER NOT NULL
+);
+`;
+
+/** Which sender a suspended Runtime question belongs to (binds Run + question + asker). */
+const PENDING_QUESTION_BINDING_DDL = `
+CREATE TABLE IF NOT EXISTS pending_question_bindings(
+  runtime_run_id TEXT NOT NULL,
+  question_id TEXT NOT NULL,
+  installation_id TEXT NOT NULL,
+  runtime_session_id TEXT NOT NULL,
+  inbox_id TEXT NOT NULL,
+  asker_subject_id TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  settled_at INTEGER,
+  PRIMARY KEY(runtime_run_id, question_id)
+);
+CREATE INDEX IF NOT EXISTS idx_pending_question_bindings_session ON pending_question_bindings(runtime_session_id);
+`;
+
 const GROUP_SHARING_ACTION = "installation.group_sharing";
 const SHARED_MCP_WRITE_ACTION = "installation.shared_mcp.write";
 
@@ -793,7 +875,64 @@ export interface SharedMcpWriteDetail {
   tool: string;
   inboxId?: string | undefined;
   argsSummary?: string | undefined;
+  /** Risk level of the tool; rows from before levels existed have none (they were all write). */
+  level?: "write" | "high" | undefined;
+  /** Confirmation id of the held call (never the confirmation code) and a short digest of the code issued or typed. */
+  approvalId?: string | undefined;
+  codeDigest?: string | undefined;
 }
+
+/** Who made a configuration change: the operator token, a signed-in account, the host itself, or a source account withdrawing its share. */
+/** Options of the single shareSource writer. */
+export interface ShareSourceWriteOptions {
+  actor?: AuditActor | undefined;
+  acknowledged?: readonly string[] | undefined;
+  /** The account id that counts as the platform owner: the operator may confirm shared writes of its identity. */
+  platformOwnerAccountId?: string | undefined;
+  /** Also write the legacy `installation.group_sharing` / `installation.shared_mcp` audit rows (the Console audit view reads them). */
+  legacyAudit?: boolean | undefined;
+}
+
+export class ShareItemError extends Error {
+  constructor(readonly code: "not_found" | "not_pending", readonly item?: string) {
+    super(code === "not_found" ? "share not found" : `share item is not pending: ${item ?? ""}`);
+    this.name = "ShareItemError";
+  }
+}
+
+export interface AuditActor { kind: "operator" | "account" | "system" | "source_withdrawn"; id?: string | undefined }
+
+/** One persisted MCP tool-call decision (`mcp_audit`): every outcome of every tier, written by the mount's audit sink. */
+export interface McpAuditInput {
+  correlationId?: string | undefined;
+  runRef: string;
+  serverId: string;
+  tool: string;
+  tier: string;
+  level: string;
+  outcome: string;
+  installationId?: string | undefined;
+  senderId?: string | undefined;
+  principalAccountId?: string | undefined;
+  requesterSubjectId?: string | undefined;
+  detail?: Record<string, unknown> | undefined;
+}
+export type McpAuditRecord = McpAuditInput & { auditId: string; at: number };
+
+/** One persisted delegated shared-plugin call decision (`plugin_audit`). `principalAccountId` is the sharer, `requesterSubjectId` the member. */
+export interface PluginAuditInput {
+  correlationId?: string | undefined;
+  runRef: string;
+  installationId: string;
+  pluginId: string;
+  actionId: string;
+  level: string;
+  outcome: string;
+  principalAccountId?: string | undefined;
+  requesterSubjectId?: string | undefined;
+  detail?: Record<string, unknown> | undefined;
+}
+export type PluginAuditRecord = PluginAuditInput & { auditId: string; at: number };
 export type SharedMcpWriteRecord = SharedMcpWriteDetail & { auditId: string; createdAt: number };
 
 const COUNTABLE_TABLES = new Set([
@@ -838,12 +977,6 @@ export class PersistenceConflictError extends Error {}
 export interface InstallationBindingOptions {
   agentRevisionPolicy?: ConversationInstallation["agentRevisionPolicy"];
   pinnedAgentRevision?: number | null;
-  codingWorkspaceId?: string | null;
-  repositoryBindings?: Array<{
-    codingWorkspaceId: string;
-    accessMode?: InstallationRepositoryBinding["accessMode"] | undefined;
-    isDefault?: boolean | undefined;
-  }> | undefined;
   dreamTimeOverride?: string | null;
 }
 
@@ -876,6 +1009,8 @@ export interface RuntimeSessionRecord {
   requestedCapabilitiesDigest: string;
   repositoryRootDigest: string;
   generation: number;
+  /** `max_parallel_runs` the Runtime session was created with; absent means the serial default. */
+  maxParallelRuns?: number | null;
   createdAt: number;
   updatedAt: number;
 }
@@ -1036,6 +1171,7 @@ interface AgentRow {
   service_profile_json?: string;
   workspace_directories_json?: string;
   mcp_servers_json?: string;
+  read_only?: number;
   instructions: string;
   model_id: string;
   thinking_effort: AgentDefinition["thinkingEffort"];
@@ -1214,14 +1350,17 @@ interface InstallationRow {
   agent_revision_policy: string;
   pinned_agent_revision: number | null;
   coding_workspace_id: string | null;
-  knowloom_kb: string | null;
   reply_mode: string;
   task_mode: string;
+  text_guards?: string | null;
   web_access_enabled: number;
+  web_access: string | null;
+  run_policy_json: string;
   shared_mcp_json: string;
   group_share_mode: string;
   share_source_account_id: string | null;
   shared_plugin_ids_json: string;
+  share_source_json: string | null;
   dream_time_override: string | null;
   enabled: number;
   revision: number;
@@ -1239,6 +1378,7 @@ interface InboxRow {
 }
 
 interface RuntimeSessionRow {
+  max_parallel_runs?: number | null;
   created_forget_epoch?: number | null;
   tracking_mode?: "legacy" | "precise";
   bound_epoch: number | null;
@@ -1408,6 +1548,9 @@ function parsePersistedKnowloomKbs(
   return single === "" ? [] : [single];
 }
 
+// R11: the capability_packs / coding_execution_mode columns stay for old databases but are no longer read; new rows get these constants.
+const LEGACY_CAPABILITY_PACKS_JSON = '["assistant"]';
+
 function agentFromRow(row: AgentRow): AgentDefinition {
   const parsed = agentCreateSchema.parse({
     displayName: row.display_name,
@@ -1417,8 +1560,6 @@ function agentFromRow(row: AgentRow): AgentDefinition {
     modelId: row.model_id,
     memoryModelId: row.memory_model_id ?? null,
     thinkingEffort: row.thinking_effort,
-    capabilityPacks: JSON.parse(row.capability_packs),
-    codingExecutionMode: row.coding_execution_mode,
     limits: JSON.parse(row.limits_json),
     knowloomKbs: parsePersistedKnowloomKbs(row.knowloom_kbs, row.knowloom_kb),
     dreamTime: row.dream_time ?? null,
@@ -1434,6 +1575,7 @@ function agentFromRow(row: AgentRow): AgentDefinition {
     skills: JSON.parse(row.skills_json),
     workspaceDirectories: JSON.parse(row.workspace_directories_json ?? "[]"),
     mcpServers: JSON.parse(row.mcp_servers_json ?? "[]"),
+    readOnly: (row.read_only ?? 0) === 1,
   });
   return {
     agentId: row.agent_id,
@@ -1606,10 +1748,7 @@ function discoveryFromRow(row: DiscoveryRow): DiscoveredConversation {
   };
 }
 
-function installationFromRow(
-  row: InstallationRow,
-  repositoryBindings: InstallationRepositoryBinding[],
-): ConversationInstallation {
+function installationFromRow(row: InstallationRow): ConversationInstallation {
   if (!['active', 'paused', 'unbound_retained'].includes(row.state)) {
     throw new Error(`invalid persisted installation state ${row.state}`);
   }
@@ -1618,6 +1757,14 @@ function installationFromRow(
       `invalid persisted Agent revision policy ${row.agent_revision_policy}`,
     );
   }
+  // A row written only through the legacy columns (an older binary, a raw update) still reads as the same share.
+  const legacyMode: GroupShareMode = row.group_share_mode === "mcp" || row.group_share_mode === "mcp_shared_only" || row.group_share_mode === "account" ? row.group_share_mode : "none";
+  const shareSource = row.share_source_json !== null && row.share_source_json !== undefined
+    ? parseShareSource(row.share_source_json)
+    : shareSourceFromLegacy({
+      mode: legacyMode, sourceAccountId: row.share_source_account_id ?? null, pluginIds: parseStringList(row.shared_plugin_ids_json),
+      sharedMcp: parseSharedMcp(row.shared_mcp_json), now: 0,
+    });
   return {
     installationId: row.installation_id,
     bindingEpoch: row.binding_epoch,
@@ -1630,60 +1777,17 @@ function installationFromRow(
     agentRevisionPolicy:
       row.agent_revision_policy as ConversationInstallation["agentRevisionPolicy"],
     pinnedAgentRevision: row.pinned_agent_revision,
-    codingWorkspaceId: row.coding_workspace_id,
-    repositoryBindings,
-    knowloomKb: row.knowloom_kb,
     replyMode: row.reply_mode === "adaptive" ? "adaptive" : "mention_only",
     taskMode: row.task_mode === "private_task" ? "private_task" : "conversation",
-    webAccessEnabled: row.web_access_enabled === 1,
-    sharedMcp: parseSharedMcp(row.shared_mcp_json),
-    groupShareMode: row.group_share_mode === "mcp" || row.group_share_mode === "mcp_shared_only" || row.group_share_mode === "account" ? row.group_share_mode : "none",
-    shareSourceAccountId: row.share_source_account_id ?? null,
-    sharedPluginIds: parseStringList(row.shared_plugin_ids_json),
+    textGuards: parseTextGuards(row.text_guards ?? null),
+    webAccess: isInstallationWebAccess(row.web_access) ? row.web_access : "inherit",
+    runPolicy: normalizeRunPolicy(JSON.parse(row.run_policy_json)),
+    shareSource,
+    ...legacyViewOf(shareSource),
     dreamTimeOverride: row.dream_time_override,
     enabled: row.state === "active" && row.enabled === 1,
     revision: row.revision,
   };
-}
-
-function parseStringList(raw: string | null | undefined): string[] {
-  if (typeof raw !== "string") return [];
-  try {
-    const parsed = JSON.parse(raw) as unknown;
-    return Array.isArray(parsed) ? parsed.filter((v): v is string => typeof v === "string") : [];
-  } catch {
-    return [];
-  }
-}
-
-function parseSharedMcp(raw: string | null | undefined): InstallationSharedMcpServer[] {
-  if (typeof raw !== "string") return [];
-  try {
-    const parsed = JSON.parse(raw) as unknown;
-    if (!Array.isArray(parsed)) return [];
-    const servers: InstallationSharedMcpServer[] = [];
-    for (const item of parsed as unknown[]) {
-      if (typeof item !== "object" || item === null) continue;
-      const { serverId, tools, fingerprint, confirmedAt } = item as Record<string, unknown>;
-      if (typeof serverId !== "string" || typeof fingerprint !== "string" || typeof confirmedAt !== "number") continue;
-      if (!Array.isArray(tools)) continue;
-      // Legacy rows stored plain tool names, which were always read.
-      const parsedTools: InstallationSharedMcpServer["tools"] = [];
-      let valid = true;
-      for (const tool of tools as unknown[]) {
-        const entry = tool as { name?: unknown; access?: unknown } | null;
-        if (typeof tool === "string") parsedTools.push({ name: tool, access: "read" });
-        else if (typeof entry === "object" && entry !== null && typeof entry.name === "string" && (entry.access === "read" || entry.access === "write")) {
-          parsedTools.push({ name: entry.name, access: entry.access });
-        } else valid = false;
-      }
-      if (!valid) continue;
-      servers.push({ serverId, tools: parsedTools, fingerprint, confirmedAt });
-    }
-    return servers;
-  } catch {
-    return [];
-  }
 }
 
 function parseAllowedPathLiterals(raw: string | null): string[] | null {
@@ -1755,6 +1859,7 @@ function runtimeSessionFromRow(row: RuntimeSessionRow): RuntimeSessionRecord {
       ? {}
       : { createdForgetEpoch: row.created_forget_epoch }),
     trackingMode: row.tracking_mode ?? "legacy",
+    ...(row.max_parallel_runs === null || row.max_parallel_runs === undefined ? {} : { maxParallelRuns: row.max_parallel_runs }),
   };
 }
 
@@ -1910,6 +2015,7 @@ function safeErrorDetail(error: string): string {
 function addColumnIfMissing(
   db: Database,
   table:
+    | "audit"
     | "agents"
     | "agent_revisions"
     | "connections"
@@ -1921,7 +2027,8 @@ function addColumnIfMissing(
     | "coding_delivery_schedule"
     | "outbound"
     | "robot_push_grants"
-    | "account_access_tokens",
+    | "account_access_tokens"
+    | "account_dingtalk_bindings",
   column: string,
   definition: string,
 ): void {
@@ -2020,6 +2127,8 @@ export class Registry {
     db.exec("PRAGMA foreign_keys=ON");
     // G3 C9: rewrites zero the freed bytes instead of leaving them in free pages.
     db.exec("PRAGMA secure_delete=ON");
+    // v69 -> v70 rebuilds app_users (nullable password_hash, origin); it needs foreign keys OFF, so it runs before the migration transaction.
+    upgradeAppUsersTable(db);
     db.transaction(() => {
       db.exec(SCHEMA);
       const version = db
@@ -3166,6 +3275,93 @@ export class Registry {
           db.exec("UPDATE installations SET group_share_mode='mcp' WHERE shared_mcp_json != '[]' AND group_share_mode='none'");
           current = 67;
         }
+        if (current === 67) {
+          // Three-state web access. The old boolean was effective only together with the operator flag, so the faithful mapping is
+          // 1 -> 'inherit' (follows the operator setting) and 0 -> 'off'; web_access_enabled stays for downgrades.
+          addColumnIfMissing(db, "installations", "web_access", "TEXT NOT NULL DEFAULT 'inherit'");
+          db.exec("UPDATE installations SET web_access='off' WHERE web_access_enabled=0");
+          current = 68;
+        }
+        if (current === 68) {
+          // Who changed a configuration (audit actor) and the persisted MCP tool-call audit (every outcome, every tier).
+          addColumnIfMissing(db, "audit", "actor_kind", "TEXT");
+          addColumnIfMissing(db, "audit", "actor_id", "TEXT");
+          db.exec(MCP_AUDIT_DDL);
+          current = 69;
+        }
+        if (current === 69) {
+          // app_users (nullable password_hash, origin) was rebuilt by upgradeAppUsersTable before this transaction; account_audit comes from SCHEMA.
+          current = 70;
+        }
+        if (current === 70) {
+          // R6-1: one shareSource per installation. Today's mode/source/plugins/shared MCP map 1:1 (none -> NULL); the legacy columns stay,
+          // kept in sync by the single writer, for downgrades.
+          addColumnIfMissing(db, "installations", "share_source_json", "TEXT");
+          const now = Date.now();
+          const rows = db.query("SELECT installation_id,group_share_mode,share_source_account_id,shared_plugin_ids_json,shared_mcp_json FROM installations").all() as
+            { installation_id: string; group_share_mode: string; share_source_account_id: string | null; shared_plugin_ids_json: string; shared_mcp_json: string }[];
+          for (const row of rows) {
+            const mode: GroupShareMode = row.group_share_mode === "mcp" || row.group_share_mode === "mcp_shared_only" || row.group_share_mode === "account" ? row.group_share_mode : "none";
+            const source = shareSourceFromLegacy({
+              mode, sourceAccountId: row.share_source_account_id, pluginIds: parseStringList(row.shared_plugin_ids_json),
+              sharedMcp: parseSharedMcp(row.shared_mcp_json), now,
+            });
+            db.query("UPDATE installations SET share_source_json=? WHERE installation_id=?").run(source === null ? null : JSON.stringify(source), row.installation_id);
+          }
+          current = 71;
+        }
+        if (current === 71) {
+          // R6-3: persisted audit of delegated shared-plugin calls (principal = the sharer, requester = the member).
+          db.exec(PLUGIN_AUDIT_DDL);
+          current = 72;
+        }
+        if (current === 72) {
+          // R5: how a DingTalk identity came to be bound. Rows of DingTalk-origin accounts are 'auto'; every row that existed before
+          // (a console account's old binding or an R4 link) stays 'legacy' and may be unbound. The challenge table is dropped by SCHEMA.
+          addColumnIfMissing(db, "account_dingtalk_bindings", "kind", "TEXT NOT NULL DEFAULT 'legacy' CHECK (kind IN ('auto','linked','legacy'))");
+          db.exec("UPDATE account_dingtalk_bindings SET kind='auto' WHERE user_id IN (SELECT user_id FROM app_users WHERE origin='dingtalk')");
+          current = 73;
+        }
+        if (current === 73) {
+          // R13: read-only (Q&A) Agents.
+          for (const table of ["agents", "agent_revisions"] as const) {
+            addColumnIfMissing(db, table, "read_only", "INTEGER NOT NULL DEFAULT 0 CHECK(read_only IN (0,1))");
+          }
+          current = 74;
+        }
+        if (current === 74) {
+          addColumnIfMissing(db, "installations", "run_policy_json", `TEXT NOT NULL DEFAULT '{"extraPrompt":"","skillMode":"inherit","skills":[]}'`);
+          current = 75;
+        }
+        if (current === 75) {
+          // Per-installation Runtime text-wording guards (off by default).
+          addColumnIfMissing(db, "installations", "text_guards", "TEXT NOT NULL DEFAULT '{}'");
+          current = 76;
+        }
+        if (current === 76) {
+          db.exec(RUN_CONTEXT_MANIFEST_DDL);
+          current = 77;
+        }
+        if (current === 77) {
+          db.exec(PENDING_QUESTION_BINDING_DDL);
+          current = 78;
+        }
+        if (current === 78) {
+          // Group session merge: a session created with parallel Runs records its limit; NULL is the serial default.
+          addColumnIfMissing(db, "runtime_sessions", "max_parallel_runs", "INTEGER");
+          current = 79;
+        }
+        if (current === 79) {
+          // Repair of the first v68 step, which mapped a group's old web_access_enabled=0 to 'inherit' (turning web on when the operator flag is on).
+          // Provable only for rows that cannot have been created after the 68 migration existed (created before the commit that introduced it,
+          // 2026-10-17 12:17 +08:00) and that no one has set since (no installation.web_access audit row of the three-state shape): their
+          // stored state is still the pre-68 'off'. Later-created rows with web_access_enabled=0 look identical to a default 'inherit' and are left alone.
+          db.exec(`UPDATE installations SET web_access='off'
+            WHERE web_access='inherit' AND web_access_enabled=0 AND created_at < 1792210630000
+              AND NOT EXISTS (SELECT 1 FROM audit WHERE audit.action='installation.web_access' AND audit.entity_type='installation'
+                AND audit.entity_id=installations.installation_id AND audit.detail_json LIKE '%"webAccess":%')`);
+          current = 80;
+        }
         if (current !== stored.version) {
           db.query("UPDATE schema_meta SET version=? WHERE singleton=1").run(current);
         }
@@ -3289,7 +3485,7 @@ export class Registry {
       assertManagedModelSelection(dirname(this.filePath),parsed);
       this.db
         .query(
-          "INSERT INTO agents(agent_id,display_name,instructions,model_id,memory_model_id,thinking_effort,capability_packs,coding_execution_mode,limits_json,knowloom_kb,knowloom_kbs,dream_time,kind,qca_agent_id,qca_environment_id,a2a_card_url,a2a_auth,a2a_skills_json,a2a_published,disclose_knowledge_sources,disclose_code_paths,skills_json,pzone_access,service_profile_json,workspace_directories_json,mcp_servers_json,enabled,revision,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,1,?,?)",
+          "INSERT INTO agents(agent_id,display_name,instructions,model_id,memory_model_id,thinking_effort,capability_packs,coding_execution_mode,limits_json,knowloom_kb,knowloom_kbs,dream_time,kind,qca_agent_id,qca_environment_id,a2a_card_url,a2a_auth,a2a_skills_json,a2a_published,disclose_knowledge_sources,disclose_code_paths,skills_json,pzone_access,service_profile_json,workspace_directories_json,mcp_servers_json,read_only,enabled,revision,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,1,?,?)",
         )
         .run(
           agentId,
@@ -3298,8 +3494,8 @@ export class Registry {
           parsed.modelId,
           parsed.memoryModelId,
           parsed.thinkingEffort,
-          JSON.stringify(parsed.capabilityPacks),
-          parsed.codingExecutionMode,
+          LEGACY_CAPABILITY_PACKS_JSON,
+          "background",
           JSON.stringify(parsed.limits),
           parsed.knowloomKbs[0] ?? null,
           JSON.stringify(parsed.knowloomKbs),
@@ -3318,6 +3514,7 @@ export class Registry {
           JSON.stringify(parsed.serviceProfile),
           JSON.stringify(parsed.workspaceDirectories),
           JSON.stringify(parsed.mcpServers),
+          parsed.readOnly ? 1 : 0,
           now,
           now,
         );
@@ -3451,9 +3648,6 @@ export class Registry {
         modelId: patch.modelId ?? current.modelId,
         memoryModelId: patch.memoryModelId === undefined ? current.memoryModelId : patch.memoryModelId,
         thinkingEffort: patch.thinkingEffort === undefined ? current.thinkingEffort : patch.thinkingEffort,
-        capabilityPacks: patch.capabilityPacks ?? current.capabilityPacks,
-        codingExecutionMode:
-          patch.codingExecutionMode ?? current.codingExecutionMode,
         limits:
           patch.limits === undefined
             ? current.limits
@@ -3474,6 +3668,7 @@ export class Registry {
         skills: patch.skills ?? current.skills,
         workspaceDirectories: patch.workspaceDirectories ?? current.workspaceDirectories,
         mcpServers: patch.mcpServers ?? current.mcpServers,
+        readOnly: patch.readOnly ?? current.readOnly,
       });
       if(current.enabled) assertManagedModelSelection(dirname(this.filePath),parsed);
       if (parsed.pzoneAccess !== "off" && !canFrontConversation(parsed)) {
@@ -3486,9 +3681,9 @@ export class Registry {
       const changed = this.db
         .query(
           `UPDATE agents
-           SET display_name=?,instructions=?,model_id=?,memory_model_id=?,thinking_effort=?,capability_packs=?,coding_execution_mode=?,limits_json=?,
+           SET display_name=?,instructions=?,model_id=?,memory_model_id=?,thinking_effort=?,limits_json=?,
                knowloom_kb=?,knowloom_kbs=?,dream_time=?,kind=?,qca_agent_id=?,qca_environment_id=?,a2a_card_url=?,a2a_auth=?,a2a_skills_json=?,a2a_published=?,
-               disclose_knowledge_sources=?,disclose_code_paths=?,skills_json=?,pzone_access=?,service_profile_json=?,workspace_directories_json=?,mcp_servers_json=?,
+               disclose_knowledge_sources=?,disclose_code_paths=?,skills_json=?,pzone_access=?,service_profile_json=?,workspace_directories_json=?,mcp_servers_json=?,read_only=?,
                revision=revision+1,updated_at=?
            WHERE agent_id=? AND revision=?`,
         )
@@ -3498,8 +3693,6 @@ export class Registry {
           parsed.modelId,
           parsed.memoryModelId,
           parsed.thinkingEffort,
-          JSON.stringify(parsed.capabilityPacks),
-          parsed.codingExecutionMode,
           JSON.stringify(parsed.limits),
           parsed.knowloomKbs[0] ?? null,
           JSON.stringify(parsed.knowloomKbs),
@@ -3518,6 +3711,7 @@ export class Registry {
           JSON.stringify(parsed.serviceProfile),
           JSON.stringify(parsed.workspaceDirectories),
           JSON.stringify(parsed.mcpServers),
+          parsed.readOnly ? 1 : 0,
           now,
           agentId,
           expectedRevision,
@@ -3621,12 +3815,12 @@ export class Registry {
         `INSERT INTO agent_revisions(
            agent_id,revision,display_name,instructions,model_id,memory_model_id,thinking_effort,
            capability_packs,coding_execution_mode,limits_json,knowloom_kb,knowloom_kbs,dream_time,
-           kind,qca_agent_id,qca_environment_id,a2a_card_url,a2a_auth,a2a_skills_json,a2a_published,disclose_knowledge_sources,disclose_code_paths,skills_json,pzone_access,service_profile_json,workspace_directories_json,mcp_servers_json,
+           kind,qca_agent_id,qca_environment_id,a2a_card_url,a2a_auth,a2a_skills_json,a2a_published,disclose_knowledge_sources,disclose_code_paths,skills_json,pzone_access,service_profile_json,workspace_directories_json,mcp_servers_json,read_only,
            enabled,created_at
          )
          SELECT agent_id,revision,display_name,instructions,model_id,memory_model_id,thinking_effort,
                 capability_packs,coding_execution_mode,limits_json,knowloom_kb,knowloom_kbs,dream_time,
-                kind,qca_agent_id,qca_environment_id,a2a_card_url,a2a_auth,a2a_skills_json,a2a_published,disclose_knowledge_sources,disclose_code_paths,skills_json,pzone_access,service_profile_json,workspace_directories_json,mcp_servers_json,
+                kind,qca_agent_id,qca_environment_id,a2a_card_url,a2a_auth,a2a_skills_json,a2a_published,disclose_knowledge_sources,disclose_code_paths,skills_json,pzone_access,service_profile_json,workspace_directories_json,mcp_servers_json,read_only,
                 enabled,?
          FROM agents WHERE agent_id=?`,
       )
@@ -3942,9 +4136,6 @@ export class Registry {
       const parsed = routineCreateSchema.parse({ ...input, schedule: input.schedule === undefined ? undefined : normalizeRoutineSchedule(input.schedule, now) });
       const agent = this.getAgent(parsed.agentId);
       if (agent === null || !agent.enabled) throw new Error("active Agent not found");
-      if (!agent.capabilityPacks.includes("assistant")) {
-        throw new Error("background routines currently require assistant capability");
-      }
       if (parsed.workspacePoolId !== null && this.getWorkspacePool(parsed.workspacePoolId) === null) {
         throw new Error("workspace pool not found");
       }
@@ -4028,8 +4219,8 @@ export class Registry {
         workspaceWrite: patch.workspaceWrite ?? current.workspaceWrite,
       });
       const agent = this.getAgent(parsed.agentId);
-      if (agent === null || !agent.enabled || !agent.capabilityPacks.includes("assistant")) {
-        throw new Error("background routines require an active assistant Agent");
+      if (agent === null || !agent.enabled) {
+        throw new Error("background routines require an active Agent");
       }
       if (parsed.workspacePoolId !== null && this.getWorkspacePool(parsed.workspacePoolId) === null) throw new Error("workspace pool not found");
       const schedule = parsed.schedule ?? current.schedule;
@@ -4239,8 +4430,7 @@ export class Registry {
         const scheduledFor = routine.nextRunAt;
         const runnable =
           agent !== null &&
-          agent.enabled &&
-          agent.capabilityPacks.includes("assistant");
+          agent.enabled;
         this.db
           .query(
             `INSERT OR IGNORE INTO automation_jobs(
@@ -4260,7 +4450,7 @@ export class Registry {
             runnable ? "queued" : "failed",
             scheduledFor,
             scheduledFor,
-            runnable ? "" : "routine Agent is unavailable or lacks assistant capability",
+            runnable ? "" : "routine Agent is unavailable",
             now,
             runnable ? null : now,
             now,
@@ -4294,10 +4484,9 @@ export class Registry {
       const agent = this.getAgent(routine.agentId);
       if (
         agent === null ||
-        !agent.enabled ||
-        !agent.capabilityPacks.includes("assistant")
+        !agent.enabled
       ) {
-        throw new Error("routine Agent is unavailable or lacks assistant capability");
+        throw new Error("routine Agent is unavailable");
       }
       const latest = this.db
         .query(
@@ -4481,7 +4670,7 @@ export class Registry {
           const routine = this.getRoutine(job.routineId);
           const agent = this.getAgent(job.agentId);
           const reason = routine === null || routine.deletedAt !== null ? "routine deleted" : !routine.enabled ? "routine paused" :
-            agent === null || !agent.enabled || !agent.capabilityPacks.includes("assistant") ? "routine Agent is unavailable or lacks assistant capability" : null;
+            agent === null || !agent.enabled ? "routine Agent is unavailable" : null;
           if (reason !== null) {
             this.#cancelQueuedRoutineJobs(job.routineId, reason, now);
             continue;
@@ -5065,9 +5254,9 @@ export class Registry {
           `INSERT INTO installations(
              installation_id,workspace_id,provider,connection_id,
              conversation_id,agent_id,state,agent_revision_policy,
-             pinned_agent_revision,coding_workspace_id,
+             pinned_agent_revision,
              enabled,revision,created_at,updated_at
-           ) VALUES(?,?,?,?,?,?,'active','follow_latest',NULL,NULL,1,1,?,?)`,
+           ) VALUES(?,?,?,?,?,?,'active','follow_latest',NULL,1,1,?,?)`,
         )
         .run(
           installationId,
@@ -5142,8 +5331,8 @@ export class Registry {
             `INSERT INTO installations(
                installation_id,workspace_id,provider,connection_id,conversation_id,
                agent_id,state,agent_revision_policy,pinned_agent_revision,
-               coding_workspace_id,dream_time_override,enabled,revision,created_at,updated_at
-             ) VALUES(?,?,?,?,?,?,'active',?,?,?,?,1,1,?,?)`,
+               dream_time_override,enabled,revision,created_at,updated_at
+             ) VALUES(?,?,?,?,?,?,'active',?,?,?,1,1,?,?)`,
           )
           .run(
             installationId,
@@ -5154,7 +5343,6 @@ export class Registry {
             agentId,
             binding.agentRevisionPolicy,
             binding.pinnedAgentRevision,
-            binding.codingWorkspaceId,
             binding.dreamTimeOverride,
             now,
             now,
@@ -5168,15 +5356,14 @@ export class Registry {
           .query(
             `UPDATE installations
              SET agent_id=?,binding_epoch=binding_epoch+1,state='active',agent_revision_policy=?,
-                 pinned_agent_revision=?,coding_workspace_id=?,dream_time_override=?,enabled=1,
-                 shared_mcp_json='[]',group_share_mode='none',share_source_account_id=NULL,shared_plugin_ids_json='[]',revision=revision+1,updated_at=?
+                 pinned_agent_revision=?,dream_time_override=?,enabled=1,
+                 shared_mcp_json='[]',group_share_mode='none',share_source_account_id=NULL,shared_plugin_ids_json='[]',share_source_json=NULL,revision=revision+1,updated_at=?
              WHERE installation_id=? AND revision=?`,
           )
           .run(
             agentId,
             binding.agentRevisionPolicy,
             binding.pinnedAgentRevision,
-            binding.codingWorkspaceId,
             binding.dreamTimeOverride,
             now,
             installationId,
@@ -5185,7 +5372,6 @@ export class Registry {
         this.#invalidateForegroundSessions(installationId, now);
         this.#revokeHostCapabilityGrants(installationId, now);
       }
-      this.#saveRepositoryBindings(installationId, binding.repositoryBindings);
       const installation = this.getInstallation(installationId)!;
       this.audit("group.bind", "installation", installationId, {
         connectionId,
@@ -5272,6 +5458,36 @@ export class Registry {
     }).immediate();
   }
 
+  setInstallationTextGuards(
+    installationId: string,
+    textGuards: InstallationTextGuards,
+    expectedRevision: number,
+  ): ConversationInstallation {
+    const normalized = parseTextGuards(textGuards);
+    return this.db.transaction(() => {
+      const current = this.getInstallation(installationId);
+      if (current === null || current.revision !== expectedRevision) {
+        throw new RevisionConflictError("binding revision conflict");
+      }
+      const changed = this.db
+        .query(
+          `UPDATE installations
+           SET text_guards=?,revision=revision+1,updated_at=?
+           WHERE installation_id=? AND revision=?`,
+        )
+        .run(JSON.stringify(normalized), Date.now(), installationId, expectedRevision);
+      if (Number(changed.changes) !== 1) {
+        throw new RevisionConflictError("binding revision conflict");
+      }
+      const installation = this.getInstallation(installationId)!;
+      this.audit("installation.text_guards", "installation", installationId, {
+        textGuards: normalized,
+        revision: installation.revision,
+      });
+      return installation;
+    }).immediate();
+  }
+
   setInstallationTaskMode(
     installationId: string,
     taskMode: "conversation" | "private_task",
@@ -5304,10 +5520,25 @@ export class Registry {
     }).immediate();
   }
 
+  setInstallationRunPolicy(installationId: string, input: InstallationRunPolicy, expectedRevision: number, actor?: AuditActor): ConversationInstallation {
+    const policy = normalizeRunPolicy(input);
+    return this.db.transaction(() => {
+      const current = this.getInstallation(installationId);
+      if (current === null || current.revision !== expectedRevision) throw new RevisionConflictError("binding revision conflict");
+      const changed = this.db.query("UPDATE installations SET run_policy_json=?,revision=revision+1,updated_at=? WHERE installation_id=? AND revision=?")
+        .run(JSON.stringify(policy), Date.now(), installationId, expectedRevision);
+      if (Number(changed.changes) !== 1) throw new RevisionConflictError("binding revision conflict");
+      const result = this.getInstallation(installationId)!;
+      this.audit("installation.run_policy", "installation", installationId, { promptChars: policy.extraPrompt.length, skillMode: policy.skillMode, skills: policy.skills, revision: result.revision }, actor);
+      return result;
+    }).immediate();
+  }
+
   setInstallationWebAccess(
     installationId: string,
-    webAccessEnabled: boolean,
+    webAccess: InstallationWebAccess,
     expectedRevision: number,
+    actor?: AuditActor,
   ): ConversationInstallation {
     return this.db.transaction(() => {
       const current = this.getInstallation(installationId);
@@ -5317,56 +5548,333 @@ export class Registry {
       const changed = this.db
         .query(
           `UPDATE installations
-           SET web_access_enabled=?,revision=revision+1,updated_at=?
+           SET web_access=?,revision=revision+1,updated_at=?
            WHERE installation_id=? AND revision=?`,
         )
-        .run(webAccessEnabled ? 1 : 0, Date.now(), installationId, expectedRevision);
+        .run(webAccess, Date.now(), installationId, expectedRevision);
       if (Number(changed.changes) !== 1) {
         throw new RevisionConflictError("binding revision conflict");
       }
       const installation = this.getInstallation(installationId)!;
       this.audit("installation.web_access", "installation", installationId, {
-        webAccessEnabled,
+        webAccess,
+        previous: current.webAccess,
         revision: installation.revision,
-      });
+      }, actor);
       return installation;
     }).immediate();
   }
 
+  /**
+   * The single writer of an installation's sharing (R6-1). `input` states what is requested; the confirmed level of every item is
+   * decided here, never taken from the caller:
+   *  - an item keeps its previous confirmed level (capped at the new request) while the server fingerprint is unchanged, else `read`;
+   *  - a raise to write/high is confirmed at once when it needs nobody else's consent (host scope, the acting account is the source,
+   *    or the operator acting for the platform owner), otherwise it stays `requestedLevel > confirmedLevel` (pending) until the source
+   *    account confirms through `confirmShareItems`.
+   * The legacy columns are rewritten from the derived view in the same statement (until R6-2 removes their readers).
+   */
+  setInstallationShareSource(
+    installationId: string,
+    input: InstallationShareSource | null,
+    expectedRevision: number,
+    options: ShareSourceWriteOptions = {},
+  ): ConversationInstallation {
+    return this.db.transaction(() => this.#writeShareSource(installationId, input, expectedRevision, options).installation).immediate();
+  }
+
+  #writeShareSource(
+    installationId: string,
+    input: InstallationShareSource | null,
+    expectedRevision: number,
+    options: ShareSourceWriteOptions,
+  ): { installation: ConversationInstallation; pending: PendingShareItem[] } {
+    const current = this.getInstallation(installationId);
+    if (current === null || current.revision !== expectedRevision) {
+      throw new RevisionConflictError("binding revision conflict");
+    }
+    const now = Date.now();
+    const actor = options.actor;
+    const events: Array<{ action: string; detail: Record<string, unknown> }> = [];
+    const by = { kind: actor?.kind ?? "system", ...(actor?.id === undefined ? {} : { id: actor.id }) };
+    let next: InstallationShareSource | null = null;
+    if (input !== null) {
+      const prev = current.shareSource;
+      const sameAccount = prev !== null && prev.accountId === input.accountId;
+      const immediate = input.accountId === null
+        || (actor?.kind === "account" && actor.id === input.accountId)
+        || (actor?.kind === "operator" && options.platformOwnerAccountId !== undefined && input.accountId === options.platformOwnerAccountId);
+      const confirmedBy: ShareConfirmation["confirmedBy"] = actor?.kind === "account" ? { kind: "account", ...(actor.id === undefined ? {} : { id: actor.id }) }
+        : { kind: "operator", ...(actor?.id === undefined ? {} : { id: actor.id }) };
+      const confirmations: ShareConfirmation[] = [];
+      const keep = (item: string, level: ShareLevel, fingerprint: string): void => {
+        // A lowered request keeps the original consent, re-stated at the lower level.
+        const old = sameAccount ? prev!.confirmations.find((c) => c.item === item && c.fingerprint === fingerprint && shareLevelRank(c.level) >= shareLevelRank(level)) : undefined;
+        if (old !== undefined) confirmations.push(old.level === level ? old : { ...old, level });
+      };
+      const mcp = input.mcp.map((entry) => {
+        const before = sameAccount ? prev!.mcp.find((item) => item.serverId === entry.serverId) : undefined;
+        const sameFingerprint = before !== undefined && before.fingerprint === entry.fingerprint;
+        const tools = entry.tools.map((tool) => {
+          const old = sameFingerprint ? before!.tools.find((item) => item.name === tool.name) : undefined;
+          const item = mcpShareItem(entry.serverId, tool.name);
+          let confirmedLevel: ShareLevel = old === undefined ? "read" : minShareLevel(old.confirmedLevel, tool.requestedLevel);
+          if (shareLevelRank(tool.requestedLevel) > shareLevelRank(confirmedLevel)) {
+            if (old?.requestedLevel !== tool.requestedLevel) {
+              events.push({ action: "share.requested", detail: { item, level: tool.requestedLevel, by, fingerprint: entry.fingerprint } });
+            }
+            if (immediate) {
+              confirmedLevel = tool.requestedLevel;
+              confirmations.push({ item, level: confirmedLevel, confirmedBy, confirmedAt: now, fingerprint: entry.fingerprint });
+              events.push({ action: "share.confirmed", detail: { item, level: confirmedLevel, confirmedBy, fingerprint: entry.fingerprint } });
+            }
+          }
+          if (confirmedLevel !== "read" && !confirmations.some((c) => c.item === item)) keep(item, confirmedLevel, entry.fingerprint);
+          return { name: tool.name, level: tool.level, requestedLevel: tool.requestedLevel, confirmedLevel };
+        });
+        return { serverId: entry.serverId, fingerprint: entry.fingerprint, ...(entry.confirmedAt === undefined ? {} : { confirmedAt: entry.confirmedAt }), tools };
+      });
+      const plugins = input.plugins.map((plugin) => {
+        const old = sameAccount ? prev!.plugins.find((item) => item.pluginId === plugin.pluginId) : undefined;
+        const item = pluginShareItem(plugin.pluginId);
+        const requestedLevel: ShareLevel = plugin.requestedLevel ?? old?.requestedLevel ?? "read";
+        let confirmedLevel: ShareLevel = old === undefined ? "read" : minShareLevel(old.confirmedLevel, requestedLevel);
+        if (shareLevelRank(requestedLevel) > shareLevelRank(confirmedLevel)) {
+          if ((old?.requestedLevel ?? "read") !== requestedLevel) events.push({ action: "share.requested", detail: { item, level: requestedLevel, by, fingerprint: "" } });
+          if (immediate) {
+            confirmedLevel = requestedLevel;
+            confirmations.push({ item, level: confirmedLevel, confirmedBy, confirmedAt: now, fingerprint: "" });
+            events.push({ action: "share.confirmed", detail: { item, level: confirmedLevel, confirmedBy, fingerprint: "" } });
+          }
+        }
+        if (confirmedLevel !== "read" && !confirmations.some((c) => c.item === item)) keep(item, confirmedLevel, "");
+        return { pluginId: plugin.pluginId, confirmedLevel, ...(requestedLevel === confirmedLevel && plugin.requestedLevel === undefined ? {} : { requestedLevel }) };
+      });
+      next = { accountId: input.accountId, plugins, mcp, confirmations, ...(input.sharedOnly === true ? { sharedOnly: true } : {}) };
+    } else if (current.shareSource !== null) {
+      events.push({ action: "share.withdrawn", detail: { by } });
+    }
+    const view = legacyViewOf(next);
+    const changed = this.db
+      .query(
+        `UPDATE installations
+         SET share_source_json=?,group_share_mode=?,share_source_account_id=?,shared_plugin_ids_json=?,shared_mcp_json=?,
+             revision=revision+1,updated_at=?
+         WHERE installation_id=? AND revision=?`,
+      )
+      .run(next === null ? null : JSON.stringify(next), view.groupShareMode, view.shareSourceAccountId, JSON.stringify(view.sharedPluginIds),
+        JSON.stringify(view.sharedMcp), now, installationId, expectedRevision);
+    if (Number(changed.changes) !== 1) {
+      throw new RevisionConflictError("binding revision conflict");
+    }
+    const installation = this.getInstallation(installationId)!;
+    for (const event of events) this.audit(event.action, "installation", installationId, { ...event.detail, revision: installation.revision }, actor);
+    if (options.legacyAudit === true) {
+      const acknowledged = [...(options.acknowledged ?? [])];
+      this.audit(GROUP_SHARING_ACTION, "installation", installationId, {
+        mode: view.groupShareMode, sourceAccountId: view.shareSourceAccountId, pluginIds: view.sharedPluginIds,
+        by: actor?.id ?? actor?.kind ?? "operator", acknowledged, account_share: acknowledged.includes("account_share"), revision: installation.revision,
+      }, actor);
+      if (view.sharedMcp.length > 0 || current.sharedMcp.length > 0) {
+        this.audit("installation.shared_mcp", "installation", installationId, {
+          servers: (input?.mcp ?? []).map((entry) => ({ serverId: entry.serverId, tools: entry.tools.map((tool) => ({ name: tool.name, access: tool.requestedLevel })), fingerprint: entry.fingerprint, confirmedAt: entry.confirmedAt })),
+          acknowledged, revision: installation.revision,
+        }, actor);
+      }
+    }
+    const before = new Set(pendingShareItems(current.shareSource).map((item) => `${item.item}:${item.level}`));
+    return { installation, pending: pendingShareItems(installation.shareSource).filter((item) => !before.has(`${item.item}:${item.level}`)) };
+  }
+
+  /** Like `setInstallationShareSource`, also telling which items just became pending (for the owner notification). */
+  setInstallationShareSourceDetailed(
+    installationId: string,
+    input: InstallationShareSource | null,
+    expectedRevision: number,
+    options: ShareSourceWriteOptions = {},
+  ): { installation: ConversationInstallation; newlyPending: PendingShareItem[] } {
+    const result = this.db.transaction(() => this.#writeShareSource(installationId, input, expectedRevision, options)).immediate();
+    return { installation: result.installation, newlyPending: result.pending };
+  }
+
+  /** The source account's consent: pending items named in `items` (with exactly their requested level) become confirmed. */
+  confirmShareItems(
+    installationId: string,
+    accountId: string,
+    items: readonly { item: string; level: ShareLevel }[],
+    options: { acknowledged?: readonly string[] | undefined } = {},
+  ): ConversationInstallation {
+    return this.db.transaction(() => {
+      const current = this.getInstallation(installationId);
+      const source = current?.shareSource ?? null;
+      if (current === null || source === null || source.accountId !== accountId) throw new ShareItemError("not_found");
+      const now = Date.now();
+      const actor: AuditActor = { kind: "account", id: accountId };
+      const confirmations = [...source.confirmations];
+      const events: Array<{ action: string; detail: Record<string, unknown> }> = [];
+      const wanted = new Map(items.map((item) => [item.item, item.level] as const));
+      for (const [item, level] of wanted) {
+        const pending = pendingShareItems(source).find((candidate) => candidate.item === item);
+        if (pending === undefined || pending.level !== level) throw new ShareItemError("not_pending", item);
+      }
+      const next: InstallationShareSource = {
+        ...source,
+        plugins: source.plugins.map((plugin) => {
+          const level = wanted.get(pluginShareItem(plugin.pluginId));
+          if (level === undefined) return plugin;
+          confirmations.push({ item: pluginShareItem(plugin.pluginId), level, confirmedBy: { kind: "account", id: accountId }, confirmedAt: now, fingerprint: "" });
+          events.push({ action: "share.confirmed", detail: { item: pluginShareItem(plugin.pluginId), level, confirmedBy: actor, fingerprint: "", acknowledged: [...(options.acknowledged ?? [])] } });
+          return { ...plugin, confirmedLevel: level };
+        }),
+        mcp: source.mcp.map((entry) => ({
+          ...entry,
+          tools: entry.tools.map((tool) => {
+            const item = mcpShareItem(entry.serverId, tool.name);
+            const level = wanted.get(item);
+            if (level === undefined) return tool;
+            const at = confirmations.findIndex((c) => c.item === item);
+            if (at >= 0) confirmations.splice(at, 1);
+            confirmations.push({ item, level, confirmedBy: { kind: "account", id: accountId }, confirmedAt: now, fingerprint: entry.fingerprint });
+            events.push({ action: "share.confirmed", detail: { item, level, confirmedBy: actor, fingerprint: entry.fingerprint, acknowledged: [...(options.acknowledged ?? [])] } });
+            return { ...tool, confirmedLevel: level };
+          }),
+        })),
+        confirmations,
+      };
+      return this.#storeShareSource(current, next, events, actor);
+    }).immediate();
+  }
+
+  /** The source account refuses pending items: the request is withdrawn down to what is confirmed. */
+  declineShareItems(installationId: string, accountId: string, items: readonly { item: string }[]): ConversationInstallation {
+    return this.db.transaction(() => {
+      const current = this.getInstallation(installationId);
+      const source = current?.shareSource ?? null;
+      if (current === null || source === null || source.accountId !== accountId) throw new ShareItemError("not_found");
+      const actor: AuditActor = { kind: "account", id: accountId };
+      const events: Array<{ action: string; detail: Record<string, unknown> }> = [];
+      const wanted = new Set(items.map((item) => item.item));
+      const pending = pendingShareItems(source);
+      for (const item of wanted) if (!pending.some((candidate) => candidate.item === item)) throw new ShareItemError("not_pending", item);
+      const next: InstallationShareSource = {
+        ...source,
+        plugins: source.plugins.map((plugin) => {
+          const item = pluginShareItem(plugin.pluginId);
+          if (!wanted.has(item)) return plugin;
+          events.push({ action: "share.declined", detail: { item, level: plugin.requestedLevel, by: actor } });
+          return { pluginId: plugin.pluginId, confirmedLevel: plugin.confirmedLevel };
+        }),
+        mcp: source.mcp.map((entry) => ({
+          ...entry,
+          tools: entry.tools.map((tool) => {
+            const item = mcpShareItem(entry.serverId, tool.name);
+            if (!wanted.has(item)) return tool;
+            events.push({ action: "share.declined", detail: { item, level: tool.requestedLevel, by: actor } });
+            return { ...tool, requestedLevel: tool.confirmedLevel };
+          }),
+        })),
+      };
+      return this.#storeShareSource(current, next, events, actor);
+    }).immediate();
+  }
+
+  /**
+   * A shared server's fingerprint no longer matches what its confirmations were given for: every confirmed write/high tool falls back to
+   * `read`, its confirmation is dropped and `share.confirmation_invalidated` is audited. Returns the invalidated items (empty = nothing to do).
+   */
+  invalidateShareConfirmations(installationId: string, serverId: string, reason: string): { installation: ConversationInstallation; items: string[] } | null {
+    return this.db.transaction(() => {
+      const current = this.getInstallation(installationId);
+      const source = current?.shareSource ?? null;
+      const entry = source?.mcp.find((item) => item.serverId === serverId);
+      if (current === null || source === null || entry === undefined || !entry.tools.some((tool) => tool.confirmedLevel !== "read")) return null;
+      const events: Array<{ action: string; detail: Record<string, unknown> }> = [];
+      const dropped = new Set<string>();
+      const next: InstallationShareSource = {
+        ...source,
+        mcp: source.mcp.map((candidate) => candidate.serverId !== serverId ? candidate : {
+          ...candidate,
+          tools: candidate.tools.map((tool) => {
+            if (tool.confirmedLevel === "read") return tool;
+            const item = mcpShareItem(serverId, tool.name);
+            dropped.add(item);
+            events.push({ action: "share.confirmation_invalidated", detail: { item, reason, level: tool.confirmedLevel } });
+            return { ...tool, confirmedLevel: "read" as ShareLevel };
+          }),
+        }),
+      };
+      next.confirmations = source.confirmations.filter((c) => !dropped.has(c.item));
+      const installation = this.#storeShareSource(current, next, events, { kind: "system" });
+      return { installation, items: [...dropped] };
+    }).immediate();
+  }
+
+  /** Persists a changed shareSource (and its legacy mirror) for confirm/decline/invalidate; bumps the revision. */
+  #storeShareSource(
+    current: ConversationInstallation,
+    next: InstallationShareSource,
+    events: Array<{ action: string; detail: Record<string, unknown> }>,
+    actor: AuditActor,
+  ): ConversationInstallation {
+    const view = legacyViewOf(next);
+    const changed = this.db
+      .query(
+        `UPDATE installations
+         SET share_source_json=?,group_share_mode=?,share_source_account_id=?,shared_plugin_ids_json=?,shared_mcp_json=?,
+             revision=revision+1,updated_at=?
+         WHERE installation_id=? AND revision=?`,
+      )
+      .run(JSON.stringify(next), view.groupShareMode, view.shareSourceAccountId, JSON.stringify(view.sharedPluginIds), JSON.stringify(view.sharedMcp),
+        Date.now(), current.installationId, current.revision);
+    if (Number(changed.changes) !== 1) throw new RevisionConflictError("binding revision conflict");
+    const installation = this.getInstallation(current.installationId)!;
+    for (const event of events) this.audit(event.action, "installation", current.installationId, { ...event.detail, revision: installation.revision }, actor);
+    return installation;
+  }
+
+  /** Adapter: the old `shared_mcp` body (servers with per-tool access) as a shareSource write; keeps the legacy audit row. */
   setInstallationSharedMcp(
     installationId: string,
-    servers: readonly InstallationSharedMcpServer[],
+    servers: readonly (Omit<InstallationSharedMcpServer, "tools"> & { tools: Array<{ name: string; access: ShareLevel; level?: ShareLevel | undefined }> })[],
     expectedRevision: number,
+    options: ShareSourceWriteOptions = {},
   ): ConversationInstallation {
     return this.db.transaction(() => {
       const current = this.getInstallation(installationId);
       if (current === null || current.revision !== expectedRevision) {
         throw new RevisionConflictError("binding revision conflict");
       }
-      const changed = this.db
-        .query(
-          `UPDATE installations
-           SET shared_mcp_json=?,revision=revision+1,updated_at=?
-           WHERE installation_id=? AND revision=?`,
-        )
-        .run(JSON.stringify(servers), Date.now(), installationId, expectedRevision);
-      if (Number(changed.changes) !== 1) {
-        throw new RevisionConflictError("binding revision conflict");
-      }
-      const installation = this.getInstallation(installationId)!;
+      const base = current.shareSource;
+      const input: InstallationShareSource = {
+        accountId: base?.accountId ?? current.shareSourceAccountId,
+        ...(base?.sharedOnly === true ? { sharedOnly: true as const } : {}),
+        plugins: base?.plugins ?? [],
+        mcp: servers.map((server) => ({
+          serverId: server.serverId, fingerprint: server.fingerprint, confirmedAt: server.confirmedAt,
+          tools: server.tools.map((tool) => ({
+            name: tool.name, level: tool.level ?? base?.mcp.find((s) => s.serverId === server.serverId)?.tools.find((t) => t.name === tool.name)?.level ?? tool.access,
+            requestedLevel: tool.access, confirmedLevel: "read" as ShareLevel,
+          })),
+        })),
+        confirmations: base?.confirmations ?? [],
+      };
+      const { installation } = this.#writeShareSource(installationId, input, expectedRevision, options);
       this.audit("installation.shared_mcp", "installation", installationId, {
-        servers: servers.map((server) => ({ serverId: server.serverId, tools: server.tools })),
+        servers: servers.map((server) => ({ serverId: server.serverId, tools: server.tools.map((tool) => ({ name: tool.name, access: tool.access })), fingerprint: server.fingerprint, confirmedAt: server.confirmedAt })),
+        acknowledged: [...(options.acknowledged ?? [])],
         revision: installation.revision,
-      });
+      }, options.actor);
       return installation;
     }).immediate();
   }
 
+  /** Adapter: the old group-sharing body (mode, source, plugin ids) as a shareSource write; keeps the legacy audit row. */
   setInstallationGroupSharing(
     installationId: string,
     sharing: { mode: GroupShareMode; sourceAccountId: string | null; pluginIds: readonly string[] },
     expectedRevision: number,
     by: string,
+    options: ShareSourceWriteOptions = {},
   ): ConversationInstallation {
     return this.db.transaction(() => {
       const current = this.getInstallation(installationId);
@@ -5376,25 +5884,27 @@ export class Registry {
       const sourceAccountId = sharing.mode === "none" ? null : sharing.sourceAccountId;
       const pluginIds = sharing.mode === "account" ? [...new Set(sharing.pluginIds)] : [];
       const clearMcp = sharing.mode === "none" || sourceAccountId !== current.shareSourceAccountId;
-      const changed = this.db
-        .query(
-          `UPDATE installations
-           SET group_share_mode=?,share_source_account_id=?,shared_plugin_ids_json=?,
-               ${clearMcp ? "shared_mcp_json='[]'," : ""}revision=revision+1,updated_at=?
-           WHERE installation_id=? AND revision=?`,
-        )
-        .run(sharing.mode, sourceAccountId, JSON.stringify(pluginIds), Date.now(), installationId, expectedRevision);
-      if (Number(changed.changes) !== 1) {
-        throw new RevisionConflictError("binding revision conflict");
-      }
-      const installation = this.getInstallation(installationId)!;
+      const base = current.shareSource;
+      const input: InstallationShareSource | null = sharing.mode === "none" ? null : {
+        accountId: sourceAccountId,
+        ...(sharing.mode === "mcp_shared_only" ? { sharedOnly: true as const } : {}),
+        plugins: pluginIds.map((pluginId) => {
+          const old = base?.accountId === sourceAccountId ? base.plugins.find((plugin) => plugin.pluginId === pluginId) : undefined;
+          return { pluginId, confirmedLevel: "read" as ShareLevel, ...(old?.requestedLevel === undefined ? {} : { requestedLevel: old.requestedLevel }) };
+        }),
+        mcp: clearMcp || base === null ? [] : base.mcp,
+        confirmations: base?.confirmations ?? [],
+      };
+      const { installation } = this.#writeShareSource(installationId, input, expectedRevision, options);
       this.audit(GROUP_SHARING_ACTION, "installation", installationId, {
         mode: sharing.mode,
         sourceAccountId,
         pluginIds,
         by,
+        acknowledged: [...(options.acknowledged ?? [])],
+        account_share: (options.acknowledged ?? []).includes("account_share"),
         revision: installation.revision,
-      });
+      }, options.actor);
       return installation;
     }).immediate();
   }
@@ -5419,10 +5929,12 @@ export class Registry {
     this.audit(SHARED_MCP_WRITE_ACTION, "installation", installationId, { ...detail });
   }
 
-  countSharedMcpWrites(installationId: string, filter: { outcome: string; since: number }): number {
+  countSharedMcpWrites(installationId: string, filter: { outcome: string; since: number; level?: "write" | "high" }): number {
+    // A row without a level predates levels and was a write.
+    const levelClause = filter.level === undefined ? "" : " AND COALESCE(json_extract(detail_json,'$.level'),'write')=?";
     const row = this.db
-      .query("SELECT COUNT(*) AS n FROM audit WHERE entity_type='installation' AND entity_id=? AND action=? AND created_at>=? AND json_extract(detail_json,'$.outcome')=?")
-      .get(installationId, SHARED_MCP_WRITE_ACTION, filter.since, filter.outcome) as { n: number };
+      .query(`SELECT COUNT(*) AS n FROM audit WHERE entity_type='installation' AND entity_id=? AND action=? AND created_at>=? AND json_extract(detail_json,'$.outcome')=?${levelClause}`)
+      .get(installationId, SHARED_MCP_WRITE_ACTION, filter.since, filter.outcome, ...(filter.level === undefined ? [] : [filter.level])) as { n: number };
     return row.n;
   }
 
@@ -5469,15 +5981,14 @@ export class Registry {
         .query(
           `UPDATE installations
            SET agent_id=?,binding_epoch=binding_epoch+1,state='active',agent_revision_policy=?,
-               pinned_agent_revision=?,coding_workspace_id=?,dream_time_override=?,enabled=1,
-               shared_mcp_json='[]',group_share_mode='none',share_source_account_id=NULL,shared_plugin_ids_json='[]',revision=revision+1,updated_at=?
+               pinned_agent_revision=?,dream_time_override=?,enabled=1,
+               shared_mcp_json='[]',group_share_mode='none',share_source_account_id=NULL,shared_plugin_ids_json='[]',share_source_json=NULL,revision=revision+1,updated_at=?
            WHERE installation_id=? AND revision=?`,
         )
         .run(
           agentId,
           binding.agentRevisionPolicy,
           binding.pinnedAgentRevision,
-          binding.codingWorkspaceId,
           binding.dreamTimeOverride,
           Date.now(),
           installationId,
@@ -5489,12 +6000,10 @@ export class Registry {
       this.#invalidateForegroundSessions(installationId, Date.now());
       // M6: every open grant of this installation dies with the old epoch.
       this.#revokeHostCapabilityGrants(installationId, Date.now());
-      this.#saveRepositoryBindings(installationId, binding.repositoryBindings);
       const installation = this.getInstallation(installationId)!;
       this.audit("installation.rebind", "installation", installationId, {
         agentId,
         agentRevisionPolicy: binding.agentRevisionPolicy,
-        hasCodingWorkspace: binding.codingWorkspaceId !== null,
         revision: installation.revision,
       });
       return installation;
@@ -5521,13 +6030,64 @@ export class Registry {
     const row = this.db
       .query("SELECT * FROM installations WHERE installation_id=?")
       .get(installationId) as InstallationRow | null;
-    return row === null ? null : installationFromRow(row, this.#repositoryBindings(row.installation_id));
+    return row === null ? null : installationFromRow(row);
   }
 
   listInstallations(): ConversationInstallation[] {
     return (this.db
       .query("SELECT * FROM installations ORDER BY created_at,installation_id")
-      .all() as InstallationRow[]).map((row) => installationFromRow(row, this.#repositoryBindings(row.installation_id)));
+      .all() as InstallationRow[]).map((row) => installationFromRow(row));
+  }
+
+  /**
+   * R12: conversation-level repository bindings are no longer read or written, but the stored rows are kept (no destructive
+   * migration). This lists, read-only, every installation whose stored bindings are non-empty so the operator can be told
+   * once what the conversation used to point at. Legacy single `coding_workspace_id` values count as one repository.
+   */
+  droppedRepositoryBindings(): Array<{ installationId: string; conversationId: string; agentId: string; repos: Array<{ displayName: string; rootPath: string }> }> {
+    const byInstallation = new Map<string, Array<{ displayName: string; rootPath: string }>>();
+    const add = (installationId: string, displayName: string, rootPath: string) => {
+      const list = byInstallation.get(installationId) ?? [];
+      if (!list.some((item) => item.rootPath === rootPath)) list.push({ displayName, rootPath });
+      byInstallation.set(installationId, list);
+    };
+    try {
+      const rows = this.db.query(
+        `SELECT b.installation_id AS installation_id, w.display_name AS display_name, w.root_path AS root_path
+         FROM installation_repository_bindings b JOIN coding_workspaces w ON w.coding_workspace_id=b.coding_workspace_id
+         ORDER BY b.installation_id,b.ordinal`,
+      ).all() as Array<{ installation_id: string; display_name: string; root_path: string }>;
+      for (const row of rows) add(row.installation_id, row.display_name, row.root_path);
+      const legacy = this.db.query(
+        `SELECT i.installation_id AS installation_id, w.display_name AS display_name, w.root_path AS root_path
+         FROM installations i JOIN coding_workspaces w ON w.coding_workspace_id=i.coding_workspace_id
+         WHERE i.coding_workspace_id IS NOT NULL ORDER BY i.installation_id`,
+      ).all() as Array<{ installation_id: string; display_name: string; root_path: string }>;
+      for (const row of legacy) add(row.installation_id, row.display_name, row.root_path);
+    } catch { return []; }
+    const out: Array<{ installationId: string; conversationId: string; agentId: string; repos: Array<{ displayName: string; rootPath: string }> }> = [];
+    for (const installation of this.listInstallations()) {
+      const repos = byInstallation.get(installation.installationId);
+      if (repos !== undefined && repos.length > 0) {
+        out.push({ installationId: installation.installationId, conversationId: installation.conversationId, agentId: installation.agentId, repos });
+      }
+    }
+    return out;
+  }
+
+  /** True when the one-time `repository_bindings_dropped` marker for this installation already exists in the audit table. */
+  hasRepositoryBindingsDroppedMarker(installationId: string): boolean {
+    return this.db.query("SELECT 1 AS one FROM audit WHERE action='installation.repository_bindings_dropped' AND entity_type='installation' AND entity_id=? LIMIT 1")
+      .get(installationId) !== null;
+  }
+
+  /** Writes the idempotency marker; callers log the event only when this returns true. */
+  markRepositoryBindingsDropped(installationId: string, detail: { repos: string[] }): boolean {
+    return this.db.transaction(() => {
+      if (this.hasRepositoryBindingsDroppedMarker(installationId)) return false;
+      this.audit("installation.repository_bindings_dropped", "installation", installationId, detail);
+      return true;
+    }).immediate();
   }
 
   findInstallation(
@@ -5540,7 +6100,7 @@ export class Registry {
         "SELECT * FROM installations WHERE provider=? AND connection_id=? AND conversation_id=?",
       )
       .get(provider, connectionId, conversationId) as InstallationRow | null;
-    return row === null ? null : installationFromRow(row, this.#repositoryBindings(row.installation_id));
+    return row === null ? null : installationFromRow(row);
   }
 
   acceptEvent(event: ChannelEvent): { inboxId: string; inserted: boolean } {
@@ -6412,8 +6972,8 @@ export class Registry {
              session_scope_id,created_instruction_revision,repository_id,
              runtime_session_id,requested_capabilities_digest,
              repository_root_digest,generation,created_at,updated_at,bound_epoch,invalidated_at,
-             created_forget_epoch,tracking_mode
-           ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+             created_forget_epoch,tracking_mode,max_parallel_runs
+           ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
         )
         .run(
           record.sessionScopeId,
@@ -6429,6 +6989,7 @@ export class Registry {
           record.invalidatedAt,
           record.createdForgetEpoch ?? null,
           record.trackingMode ?? "precise",
+          record.maxParallelRuns ?? null,
         );
       return record;
     }).immediate();
@@ -6451,7 +7012,7 @@ export class Registry {
            SET created_instruction_revision=?,repository_id=?,runtime_session_id=?,
                requested_capabilities_digest=?,repository_root_digest=?,
                generation=?,created_at=?,updated_at=?,bound_epoch=?,invalidated_at=NULL,
-               created_forget_epoch=?,tracking_mode=?
+               created_forget_epoch=?,tracking_mode=?,max_parallel_runs=?
            WHERE session_scope_id=? AND generation=?`,
         )
         .run(
@@ -6466,6 +7027,7 @@ export class Registry {
           record.boundEpoch,
           record.createdForgetEpoch ?? null,
           record.trackingMode ?? "precise",
+          record.maxParallelRuns ?? null,
           record.sessionScopeId,
           expectedGeneration,
         );
@@ -7800,6 +8362,60 @@ export class Registry {
     }
   }
 
+  /** Upserts the manifest of one Runtime run submission (keyed by inbox id; a retried submission replaces it). */
+  recordRunContextManifest(input: { inboxId: string; installationId: string | null; manifest: ContextManifest }): void {
+    this.db.query(
+      `INSERT INTO run_context_manifests(inbox_id,installation_id,runtime_session_id,runtime_run_id,manifest_json,created_at)
+       VALUES(?,?,?,?,?,?)
+       ON CONFLICT(inbox_id) DO UPDATE SET installation_id=excluded.installation_id,runtime_session_id=excluded.runtime_session_id,
+         runtime_run_id=excluded.runtime_run_id,manifest_json=excluded.manifest_json`,
+    ).run(input.inboxId, input.installationId, input.manifest.runtimeSessionId, input.manifest.runtimeRunId, JSON.stringify(input.manifest), Date.now());
+  }
+
+  /** Idempotent: a re-observed suspension keeps the first asker. */
+  recordPendingQuestionBinding(input: { runtimeRunId: string; questionId: string; installationId: string; runtimeSessionId: string; inboxId: string; askerSubjectId: string; now?: number }): void {
+    this.db.query(
+      `INSERT OR IGNORE INTO pending_question_bindings(runtime_run_id,question_id,installation_id,runtime_session_id,inbox_id,asker_subject_id,created_at)
+       VALUES(?,?,?,?,?,?,?)`,
+    ).run(input.runtimeRunId, input.questionId, input.installationId, input.runtimeSessionId, input.inboxId, input.askerSubjectId, input.now ?? Date.now());
+  }
+
+  /** Unsettled bindings of one Runtime session. */
+  listPendingQuestionBindings(runtimeSessionId: string): Array<{ runtimeRunId: string; questionId: string; installationId: string; runtimeSessionId: string; inboxId: string; askerSubjectId: string; createdAt: number }> {
+    const rows = this.db.query(
+      "SELECT * FROM pending_question_bindings WHERE runtime_session_id=? AND settled_at IS NULL ORDER BY created_at, question_id",
+    ).all(runtimeSessionId) as Array<{ runtime_run_id: string; question_id: string; installation_id: string; runtime_session_id: string; inbox_id: string; asker_subject_id: string; created_at: number }>;
+    return rows.map(row => ({ runtimeRunId: row.runtime_run_id, questionId: row.question_id, installationId: row.installation_id,
+      runtimeSessionId: row.runtime_session_id, inboxId: row.inbox_id, askerSubjectId: row.asker_subject_id, createdAt: row.created_at }));
+  }
+
+  settlePendingQuestionBinding(runtimeRunId: string, questionId: string, now: number): void {
+    this.db.query("UPDATE pending_question_bindings SET settled_at=COALESCE(settled_at,?) WHERE runtime_run_id=? AND question_id=?").run(now, runtimeRunId, questionId);
+  }
+
+  /** The newest runs of one Runtime session, newest first. */
+  listRecentRunsForRuntimeSession(runtimeSessionId: string, limit = 8): Array<{ inboxId: string; runtimeRunId: string }> {
+    const rows = this.db.query(
+      "SELECT inbox_id,runtime_run_id FROM runs WHERE runtime_session_id=? ORDER BY created_at DESC, rowid DESC LIMIT ?",
+    ).all(runtimeSessionId, limit) as Array<{ inbox_id: string; runtime_run_id: string }>;
+    return rows.map(row => ({ inboxId: row.inbox_id, runtimeRunId: row.runtime_run_id }));
+  }
+
+  getRunContextManifest(inboxId: string): ContextManifest | null {
+    const row = this.db.query("SELECT manifest_json FROM run_context_manifests WHERE inbox_id=?").get(inboxId) as { manifest_json: string } | null;
+    return row === null ? null : JSON.parse(row.manifest_json) as ContextManifest;
+  }
+
+  /** How many of these Runtime runs belong to the given Runtime session. */
+  countRunsInRuntimeSession(runtimeRunIds: readonly string[], runtimeSessionId: string): number {
+    const ids = [...new Set(runtimeRunIds)];
+    if (ids.length === 0) return 0;
+    const row = this.db.query(
+      `SELECT COUNT(DISTINCT runtime_run_id) AS n FROM runs WHERE runtime_session_id=? AND runtime_run_id IN (${ids.map(() => "?").join(",")})`,
+    ).get(runtimeSessionId, ...ids) as { n: number };
+    return Number(row.n);
+  }
+
   getRun(inboxId: string): RunReceipt | null {
     const row = this.db.query("SELECT * FROM runs WHERE inbox_id=?").get(inboxId) as
       | RunRow
@@ -7977,8 +8593,6 @@ export class Registry {
   ): {
     agentRevisionPolicy: ConversationInstallation["agentRevisionPolicy"];
     pinnedAgentRevision: number | null;
-    codingWorkspaceId: string | null;
-    repositoryBindings: InstallationRepositoryBinding[];
     dreamTimeOverride: string | null;
   } {
     const agentRevisionPolicy = options.agentRevisionPolicy ?? "follow_latest";
@@ -7995,89 +8609,14 @@ export class Registry {
     } else if (options.pinnedAgentRevision !== undefined && options.pinnedAgentRevision !== null) {
       throw new Error("latest Agent policy cannot pin a revision");
     }
-    if (options.repositoryBindings !== undefined && options.codingWorkspaceId !== undefined) {
-      throw new Error("repositoryBindings conflicts with codingWorkspaceId");
-    }
-    const previous = current?.repositoryBindings ?? [];
-    const requested = options.repositoryBindings !== undefined
-      ? options.repositoryBindings
-      : options.codingWorkspaceId === undefined ||
-          (current !== null && options.codingWorkspaceId === current.codingWorkspaceId)
-        ? previous
-        : options.codingWorkspaceId === null
-          ? []
-          : [{ codingWorkspaceId: options.codingWorkspaceId, isDefault: true }];
-    if (!Array.isArray(requested)) throw new Error("repository bindings must be an array");
-    if (requested.length > MAX_INSTALLATION_REPOSITORY_BINDINGS) {
-      throw new Error(`repository bindings cannot exceed ${MAX_INSTALLATION_REPOSITORY_BINDINGS}`);
-    }
-    const ids = new Set<string>();
-    const roots = new Set<string>();
-    const repositoryBindings: InstallationRepositoryBinding[] = requested.map((item, ordinal) => {
-      if (item === null || typeof item !== "object" || typeof item.codingWorkspaceId !== "string") {
-        throw new Error("repository binding workspace identity is invalid");
-      }
-      if (ids.has(item.codingWorkspaceId)) throw new Error("duplicate repository binding workspace");
-      ids.add(item.codingWorkspaceId);
-      const workspace = this.getCodingWorkspace(item.codingWorkspaceId);
-      if (workspace === null || !workspace.enabled) throw new Error("active coding workspace not found");
-      const root = realpathSync(workspace.rootPath);
-      if (!lstatSync(root).isDirectory()) throw new Error("coding workspace root must be a directory");
-      if (roots.has(root)) throw new Error("duplicate canonical repository root");
-      roots.add(root);
-      const accessMode = item.accessMode === undefined ? "controlled_write" : item.accessMode;
-      if (accessMode !== "read_only" && accessMode !== "controlled_write") {
-        throw new Error("repository binding access mode is invalid");
-      }
-      if (item.isDefault !== undefined && typeof item.isDefault !== "boolean") {
-        throw new Error("repository binding default is invalid");
-      }
-      const prior = previous.find((entry) => entry.codingWorkspaceId === item.codingWorkspaceId);
-      return {
-        bindingId: prior?.bindingId ?? crypto.randomUUID(),
-        codingWorkspaceId: item.codingWorkspaceId,
-        ordinal,
-        revision: prior === undefined ? 1 : prior.revision + (prior.accessMode === accessMode ? 0 : 1),
-        accessMode,
-        isDefault: item.isDefault ?? (requested.length === 1),
-      };
-    });
-    const defaults = repositoryBindings.filter((item) => item.isDefault);
-    if (defaults.length !== (repositoryBindings.length === 0 ? 0 : 1)) {
-      throw new Error("repository bindings require exactly one default repository");
-    }
-    const codingWorkspaceId = defaults[0]?.codingWorkspaceId ?? null;
     const dreamTimeOverride = dreamTimeOverrideSchema.parse(
       options.dreamTimeOverride ?? null,
     );
     return {
       agentRevisionPolicy,
       pinnedAgentRevision,
-      codingWorkspaceId,
-      repositoryBindings,
       dreamTimeOverride,
     };
-  }
-
-  #repositoryBindings(installationId: string): InstallationRepositoryBinding[] {
-    const rows = this.db.query(`SELECT binding_id,coding_workspace_id,ordinal,revision,access_mode,is_default
-      FROM installation_repository_bindings WHERE installation_id=? ORDER BY ordinal`).all(installationId) as Array<{
-      binding_id: string; coding_workspace_id: string; ordinal: number; revision: number;
-      access_mode: InstallationRepositoryBinding["accessMode"]; is_default: number;
-    }>;
-    return rows.map((row) => ({ bindingId: row.binding_id, codingWorkspaceId: row.coding_workspace_id,
-      ordinal: row.ordinal, revision: row.revision, accessMode: row.access_mode, isDefault: row.is_default === 1 }));
-  }
-
-  #saveRepositoryBindings(installationId: string, bindings: readonly InstallationRepositoryBinding[]): void {
-    // Called inside the installation's CAS transaction. Reinsert handles order/default
-    // swaps without transient UNIQUE conflicts while preserving retained binding IDs.
-    this.db.query("DELETE FROM installation_repository_bindings WHERE installation_id=?").run(installationId);
-    const insert = this.db.query(`INSERT INTO installation_repository_bindings
-      (binding_id,installation_id,coding_workspace_id,ordinal,revision,access_mode,is_default)
-      VALUES(?,?,?,?,?,?,?)`);
-    for (const item of bindings) insert.run(item.bindingId, installationId, item.codingWorkspaceId,
-      item.ordinal, item.revision, item.accessMode, item.isDefault ? 1 : 0);
   }
 
   #transitionInstallationState(
@@ -8099,7 +8638,7 @@ export class Registry {
       const changed = this.db
         .query(
           `UPDATE installations
-           SET state=?,enabled=?,${state === "unbound_retained" ? "shared_mcp_json='[]',group_share_mode='none',share_source_account_id=NULL,shared_plugin_ids_json='[]'," : ""}revision=revision+1,updated_at=?
+           SET state=?,enabled=?,${state === "unbound_retained" ? "shared_mcp_json='[]',group_share_mode='none',share_source_account_id=NULL,shared_plugin_ids_json='[]',share_source_json=NULL," : ""}revision=revision+1,updated_at=?
            WHERE installation_id=? AND revision=?`,
         )
         .run(
@@ -8152,15 +8691,21 @@ export class Registry {
     }).immediate();
   }
 
+  /** A user override of an MCP tool's risk level (`mcp.tool_level`); `from` / `to` are the previous and new override or "default". */
+  recordMcpToolLevelChange(detail: { serverId: string; tool: string; from: string; to: string; principal?: string | undefined }): void {
+    this.audit("mcp.tool_level", "mcp_server", detail.serverId, { ...detail });
+  }
+
   private audit(
     action: string,
     entityType: string,
     entityId: string,
     detail: Record<string, unknown>,
+    actor?: AuditActor,
   ): void {
     this.db
       .query(
-        "INSERT INTO audit(audit_id,action,entity_type,entity_id,detail_json,created_at) VALUES(?,?,?,?,?,?)",
+        "INSERT INTO audit(audit_id,action,entity_type,entity_id,detail_json,created_at,actor_kind,actor_id) VALUES(?,?,?,?,?,?,?,?)",
       )
       .run(
         crypto.randomUUID(),
@@ -8169,6 +8714,69 @@ export class Registry {
         entityId,
         JSON.stringify(detail),
         Date.now(),
+        actor?.kind ?? null,
+        actor?.id ?? null,
       );
+  }
+
+  /** Actor of the latest audit row of an entity/action (null when the row predates actors or none exists). */
+  latestAuditActor(entityType: string, entityId: string, action: string): AuditActor | null {
+    const row = this.db
+      .query("SELECT actor_kind,actor_id FROM audit WHERE entity_type=? AND entity_id=? AND action=? ORDER BY created_at DESC, rowid DESC LIMIT 1")
+      .get(entityType, entityId, action) as { actor_kind: string | null; actor_id: string | null } | null;
+    if (row === null || row.actor_kind === null) return null;
+    return { kind: row.actor_kind as AuditActor["kind"], ...(row.actor_id === null ? {} : { id: row.actor_id }) };
+  }
+
+  /** Persists one MCP tool-call decision. Never throws into the call path: the caller wraps it. */
+  recordMcpAudit(input: McpAuditInput): string {
+    const auditId = crypto.randomUUID();
+    this.db
+      .query("INSERT INTO mcp_audit(audit_id,at,correlation_id,run_ref,server_id,tool,tier,level,outcome,installation_id,sender_id,principal_account_id,requester_subject_id,detail_json) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
+      .run(auditId, Date.now(), input.correlationId ?? null, input.runRef, input.serverId, input.tool, input.tier, input.level, input.outcome,
+        input.installationId ?? null, input.senderId ?? null, input.principalAccountId ?? null, input.requesterSubjectId ?? null, JSON.stringify(input.detail ?? {}));
+    return auditId;
+  }
+
+  /** Persists one delegated shared-plugin decision. Never throws into the call path: the caller wraps it. */
+  recordPluginAudit(input: PluginAuditInput): string {
+    const auditId = crypto.randomUUID();
+    this.db
+      .query("INSERT INTO plugin_audit(audit_id,at,correlation_id,run_ref,installation_id,plugin_id,action_id,level,outcome,principal_account_id,requester_subject_id,detail_json) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)")
+      .run(auditId, Date.now(), input.correlationId ?? null, input.runRef, input.installationId, input.pluginId, input.actionId, input.level, input.outcome,
+        input.principalAccountId ?? null, input.requesterSubjectId ?? null, JSON.stringify(input.detail ?? {}));
+    return auditId;
+  }
+
+  listPluginAudit(filter: { correlationId?: string; runRef?: string; installationId?: string; limit?: number } = {}): PluginAuditRecord[] {
+    const where: string[] = []; const args: string[] = [];
+    if (filter.correlationId !== undefined) { where.push("correlation_id=?"); args.push(filter.correlationId); }
+    if (filter.runRef !== undefined) { where.push("run_ref=?"); args.push(filter.runRef); }
+    if (filter.installationId !== undefined) { where.push("installation_id=?"); args.push(filter.installationId); }
+    const limit = Math.max(1, Math.min(1000, Math.trunc(filter.limit ?? 200)));
+    const rows = this.db
+      .query(`SELECT * FROM plugin_audit ${where.length === 0 ? "" : `WHERE ${where.join(" AND ")}`} ORDER BY at ASC, rowid ASC LIMIT ${limit}`)
+      .all(...args) as Record<string, any>[];
+    return rows.map((r) => ({
+      auditId: r.audit_id, at: r.at, correlationId: r.correlation_id ?? undefined, runRef: r.run_ref, installationId: r.installation_id, pluginId: r.plugin_id,
+      actionId: r.action_id, level: r.level, outcome: r.outcome, principalAccountId: r.principal_account_id ?? undefined,
+      requesterSubjectId: r.requester_subject_id ?? undefined, detail: JSON.parse(r.detail_json),
+    }));
+  }
+
+  listMcpAudit(filter: { correlationId?: string; runRef?: string; installationId?: string; limit?: number } = {}): McpAuditRecord[] {
+    const where: string[] = []; const args: string[] = [];
+    if (filter.correlationId !== undefined) { where.push("correlation_id=?"); args.push(filter.correlationId); }
+    if (filter.runRef !== undefined) { where.push("run_ref=?"); args.push(filter.runRef); }
+    if (filter.installationId !== undefined) { where.push("installation_id=?"); args.push(filter.installationId); }
+    const limit = Math.max(1, Math.min(1000, Math.trunc(filter.limit ?? 200)));
+    const rows = this.db
+      .query(`SELECT * FROM mcp_audit ${where.length === 0 ? "" : `WHERE ${where.join(" AND ")}`} ORDER BY at ASC, rowid ASC LIMIT ${limit}`)
+      .all(...args) as Record<string, any>[];
+    return rows.map((r) => ({
+      auditId: r.audit_id, at: r.at, correlationId: r.correlation_id ?? undefined, runRef: r.run_ref, serverId: r.server_id, tool: r.tool, tier: r.tier,
+      level: r.level, outcome: r.outcome, installationId: r.installation_id ?? undefined, senderId: r.sender_id ?? undefined,
+      principalAccountId: r.principal_account_id ?? undefined, requesterSubjectId: r.requester_subject_id ?? undefined, detail: JSON.parse(r.detail_json),
+    }));
   }
 }

@@ -5,7 +5,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { startAdminConsole } from "../src/admin/console-server.ts";
 import { resolvePaths } from "../src/config/paths.ts";
-import { readSettings, writeSettings } from "../src/config/settings.ts";
 import { Registry } from "../src/storage/registry.ts";
 import { handleAccountAdminRequest } from "../src/accounts/admin-api.ts";
 
@@ -32,31 +31,23 @@ async function fixture() {
   return { registry, console, call, paths };
 }
 
-test("operator can issue and revoke invitation codes, but listing never returns the secret", async () => {
-  const { call } = await fixture();
-  const issued = await call("/invitations", { maxUses: 3 });
-  expect(issued.status).toBe(201);
-  const invitation = await issued.json() as { invitationId: string; code: string };
-  expect(invitation.code).toHaveLength(43);
-  const listed = await call("/invitations");
-  const body = await listed.json() as Array<{ maxUses: number }>;
-  expect(body[0]!.maxUses).toBe(3);
-  expect(JSON.stringify(body)).not.toContain(invitation.code);
-  expect((await call(`/invitations/${invitation.invitationId}/revoke`, {})).status).toBe(200);
-  const after = await (await call("/invitations")).json() as Array<{ revoked: boolean }>;
-  expect(after[0]!.revoked).toBe(true);
-});
-
 test("account sessions do not authorize administration, while admin reset and disable revoke them", async () => {
   const { registry, console, call } = await fixture();
   const accounts = registry.accounts();
-  const session = await accounts.register({ invitationCode: accounts.createInvitation().code, username: "alice", password: "Alice-password-123" });
+  const session = await accounts.register({ username: "alice", password: "Alice-password-123" });
   const unauthorized = await fetch(`${console.origin}/api/admin/v1/users`, {
     headers: { cookie: `voxloom_session=${session.sessionToken}` },
   });
   expect(unauthorized.status).toBe(403);
   const users = await (await call("/users")).json() as Array<{ userId: string }>;
   expect(users.map((item) => item.userId)).toEqual([session.user.userId]);
+  // R2: the listing says how each account was created; a password-less DingTalk account is listed and can get a password from the operator.
+  const auto = accounts.registerFromDingTalk({ clientId: "app", corpId: "corp", subjectKind: "staff", subjectId: "s1", displayName: "小王" });
+  if (auto.outcome !== "created") throw new Error("unreachable");
+  const listed = await (await call("/users")).json() as Array<{ userId: string; origin: string }>;
+  expect(Object.fromEntries(listed.map((item) => [item.userId, item.origin]))).toEqual({ [session.user.userId]: "console", [auto.user.userId]: "dingtalk" });
+  expect((await call(`/users/${auto.user.userId}/reset-password`, { password: "Operator-set-789" })).status).toBe(200);
+  expect(accounts.hasPassword(auto.user.userId)).toBe(true);
   expect((await call(`/users/${session.user.userId}/reset-password`, { password: "New-alice-password-456" })).status).toBe(200);
   expect(accounts.getSession(session.sessionToken)).toBeNull();
   const next = await accounts.login({ username: "alice", password: "New-alice-password-456" });
@@ -72,7 +63,7 @@ test("platform accounts do not expose the obsolete machine-catalog grant API", a
   expect(response?.status).toBe(404);
 });
 
-test("operator grants and revokes DingTalk tasks without changing other users or the access mode", async () => {
+test("operator grants and revokes DingTalk tasks without changing other users", async () => {
   const { registry, console, call } = await fixture();
   const accounts = registry.accounts();
   const first = await accounts.register({ username: "task-first", password: "password-long-123" });
@@ -80,9 +71,9 @@ test("operator grants and revokes DingTalk tasks without changing other users or
   const path = `/users/${first.user.userId}/channel-task-permission`;
   const change = (enabled: boolean) => call(path, { enabled });
   expect((await change(true)).status).toBe(200);
-  const users = await (await call("/users")).json() as Array<{ userId: string; channelTaskPermission: { mode: string; enabled: boolean } }>;
-  expect(users.find(user => user.userId === first.user.userId)?.channelTaskPermission).toEqual({ mode: "allowlist", enabled: true });
-  expect(users.find(user => user.userId === second.user.userId)?.channelTaskPermission).toEqual({ mode: "allowlist", enabled: true });
+  const users = await (await call("/users")).json() as Array<{ userId: string; channelTaskPermission: { enabled: boolean } }>;
+  expect(users.find(user => user.userId === first.user.userId)?.channelTaskPermission).toEqual({ enabled: true });
+  expect(users.find(user => user.userId === second.user.userId)?.channelTaskPermission).toEqual({ enabled: true });
   const denied = await fetch(`${console.origin}/api/admin/v1${path}`, { method: "POST", headers: { cookie: `voxloom_session=${first.sessionToken}`, origin: console.origin, "content-type": "application/json" }, body: JSON.stringify({ enabled: false }) });
   expect(denied.status).toBe(403);
   expect((await change(false)).status).toBe(200);
@@ -91,15 +82,6 @@ test("operator grants and revokes DingTalk tasks without changing other users or
   expect(accounts.channelTaskPermission(second.user.userId)).toBe(true);
   expect((await call("/users/missing/channel-task-permission", { enabled: true })).status).toBe(404);
   expect((await call(path, { enabled: "yes" })).status).toBe(400);
-});
-
-test("bound-user policy cannot be silently changed through the allowlist control", async () => {
-  const { registry, call, paths } = await fixture();
-  const account = await registry.accounts().register({ username: "bound-user", password: "password-long-123" });
-  writeSettings(paths, { channelTaskAccess: "bound_users" });
-  expect((await call(`/users/${account.user.userId}/channel-task-permission`, { enabled: true })).status).toBe(409);
-  expect(readSettings(paths).channelTaskAccess).toBe("bound_users");
-  expect(readSettings(paths).channelTaskUsers).toEqual([]);
 });
 
 test("Agent deletion API checks state and revision, and removes only the current definition", async () => {

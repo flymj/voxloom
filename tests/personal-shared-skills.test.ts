@@ -27,7 +27,7 @@ function skillDir(base: string, name: string): string {
   return dir;
 }
 
-async function world() {
+async function world(guards?: (installationId: string) => import("../src/domain.ts").InstallationTextGuards | null) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "personal-shared-skills-")));
   cleanups.push(() => removeBuiltinFixture(root));
   const paths = resolvePaths(root);
@@ -47,6 +47,7 @@ async function world() {
   const runs: Array<Record<string, any>> = [];
   const service = new PersonalToolsService({
     platformRoot: root, isUserEnabled: () => true,
+    ...(guards === undefined ? {} : { installationTextGuards: guards }),
     resolveAgent: () => ({ revision: 1, catalogRevision: 1, actionIds: ["dws.doc.search"] }),
     skillSharing: { grants: new GrantResolver(grants, { accountEnabled: () => true }), bindingEpoch: id => id === "inst-1" ? 1 : null },
     execution: {
@@ -61,7 +62,7 @@ async function world() {
   cleanups.push(() => service.close());
   const agentRef = { ownerAccountId: OWNER, agentId: agent.agentId, revision: agent.revision };
   const policy = { revision: 1, catalogRevision: 1, actionIds: ["dws.doc.search"] as never };
-  return { service, runs, agentRef, policy };
+  return { service, runs, agentRef, policy, registry };
 }
 const names = (run: Record<string, any>): string[] | undefined => run.extraSkillScope?.refs.map((r: { name: string }) => r.name).sort();
 
@@ -94,3 +95,43 @@ test("a Console task, and a task from another installation, get the owner's libr
   await until(() => w.runs.length === 2);
   for (const run of w.runs) expect(names(run)).toEqual(["own-one"]);
 });
+
+
+test("channel tasks read the ingress prompt and none selection without changing a Console task", async () => {
+  const w = await world();
+  w.registry.createConnection({ connectionId: "policy-c", displayName: "Policy", clientId: "app", robotCode: "robot", secretRef: "unused", secretGeneration: 1 });
+  w.registry.discover({ provider: "dingtalk", connectionId: "policy-c", conversationId: "g1", conversationKind: "group", displayName: "Group", seenAt: 1 });
+  const binding = w.registry.bindGroup("policy-c", "g1", w.agentRef.agentId, null);
+  w.registry.setInstallationRunPolicy(binding.installationId, { extraPrompt: "本群先列出可验证的事实", skillMode: "none", skills: [] }, binding.revision);
+  await w.service.admitChannelTask(OWNER, {
+    source: { provider: "dingtalk", connectionScope: "dingtalk:app:corp", conversationId: "g1", messageId: randomUUID() },
+    agent: w.agentRef, input: "go", policy: w.policy, idempotencyKey: randomUUID(), installation: { installationId: binding.installationId, hostAccountId: PLATFORM_OWNER_ACCOUNT_ID },
+  });
+  await until(() => w.runs.length === 1);
+  expect(w.runs[0]!.instructions.join("\n")).toContain("本群先列出可验证的事实");
+  expect(w.runs[0]!.skills).toEqual([]);
+  expect(w.runs[0]!.extraSkillScope).toBeUndefined();
+  await w.service.createTask(OWNER, { agent: w.agentRef, input: "console", idempotencyKey: randomUUID() });
+  await until(() => w.runs.length === 2);
+  expect(w.runs[1]!.instructions.join("\n")).not.toContain("本群先列出可验证的事实");
+  expect(names(w.runs[1]!)).toEqual(["own-one"]);
+});
+
+test("a private task from a group runs under the originating installation's text guards; others and Console tasks get none", async () => {
+  const on = { incompleteTurn: true, language: false, fragmentary: false, emptyDeliveryWording: false, conversationCollapse: false };
+  const w = await world(id => id === "inst-1" ? on : null);
+  const from = (installationId: string, conversationId: string) => w.service.admitChannelTask(OWNER, {
+    source: { provider: "dingtalk", connectionScope: "dingtalk:app:corp", conversationId, messageId: randomUUID() },
+    agent: w.agentRef, input: "go", policy: w.policy, idempotencyKey: randomUUID(),
+    installation: { installationId, hostAccountId: PLATFORM_OWNER_ACCOUNT_ID },
+  });
+  await from("inst-1", "g1");
+  await until(() => w.runs.length === 1);
+  await from("inst-2", "g2");
+  await w.service.createTask(OWNER, { agent: w.agentRef, input: "go", idempotencyKey: randomUUID() });
+  await until(() => w.runs.length === 3);
+  expect(w.runs[0]!.textGuards).toEqual(on);
+  expect(w.runs[1]).not.toHaveProperty("textGuards");
+  expect(w.runs[2]).not.toHaveProperty("textGuards");
+});
+

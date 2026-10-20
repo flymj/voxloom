@@ -15,7 +15,7 @@ async function fixture() {
   const registry = Registry.open(join(root, "registry.db"));
   cleanups.push(() => { registry.close(); rmSync(root, { recursive: true, force: true }); });
   const accounts = registry.accounts();
-  const make = async (username: string) => (await accounts.register({ invitationCode: accounts.createInvitation({ maxUses: 9 }).code, username, password: "Password-123456", displayName: username.toUpperCase() })).user.userId;
+  const make = async (username: string) => (await accounts.register({ username, password: "Password-123456", displayName: username.toUpperCase() })).user.userId;
   const a = await make("alpha"), b = await make("bravo"), off = await make("offline");
   accounts.setUserEnabled(off, false);
   const seen: Array<{ tenant: string; method: string; path: string; search: string; authorization: string | null; extra: string | null }> = [];

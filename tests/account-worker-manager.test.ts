@@ -53,6 +53,7 @@ class FakeChild implements AccountWorkerProcess {
 
   message(value: unknown = READY) { this.options.ipc(value); }
   crash() { this.finish(1); }
+  writeStderr(text: string) { this.controller.enqueue(new TextEncoder().encode(text)); }
   writeSensitiveError() { this.controller.enqueue(new TextEncoder().encode(TOKEN)); }
   disconnect() { this.disconnected = true; this.options.onDisconnect(); if (this.exitOnDisconnect) this.finish(0); }
   kill(signal: "SIGTERM" | "SIGKILL") {
@@ -78,7 +79,7 @@ async function fixture(kind: "console" | "serve" = "console", automatic: boolean
   const { accounts, ids, paths } = accountFixture();
   if (localExecution !== undefined) {
     const { writeSettings } = await import("../src/config/settings.ts");
-    writeSettings(paths, { localExecution });
+    writeSettings(paths, { isolation: { localExecution } });
   }
   // Fake children exercise lifecycle behavior without launching a platform sandbox.
   const command = spyOn(tenantLayout, "accountWorkerCommand").mockImplementation((layout, workerKind) => [
@@ -132,7 +133,7 @@ describe("account worker manager", () => {
     ]);
     expect(children[0]!.options.env.HOME).not.toBe(process.env.HOME);
     expect(children[0]!.options.stdin).toBe("ignore");
-    expect(children[0]!.options.stdout).toBe("ignore");
+    expect(children[0]!.options.stdout).toBe("pipe");
     expect(children[0]!.options.stderr).toBe("pipe");
     expect(children[0]!.options.detached).toBe(true);
     expect(await manager.ensure(ids[0]!)).toEqual(handles[0]!);
@@ -219,6 +220,46 @@ describe("account worker manager", () => {
     },
   );
 
+  test("worker stderr lines reach the root logger with component worker, the account id and redaction", async () => {
+    const { setLogWriterForTest, resetLoggerForTest } = await import("../src/observability/logger.ts");
+    resetLoggerForTest();
+    const lines: string[] = [];
+    const restore = setLogWriterForTest(line => lines.push(line));
+    try {
+      const { manager, children, ids } = await fixture();
+      const pending = manager.ensure(ids[0]!);
+      await until(() => children.length === 1);
+      children[0]!.message();
+      await pending;
+      children[0]!.writeStderr('{"level":"error","msg":"mcp_tool_call refused","correlation_id":"corr-w"}\npartial line with token: topsecretvalue\n');
+      await until(() => lines.length >= 2);
+      const records = lines.map(l => JSON.parse(l));
+      expect(records[0]).toMatchObject({ component: "worker", level: "error", account_id: ids[0], stream: "stderr", correlation_id: "corr-w" });
+      expect(records[1]).toMatchObject({ component: "worker", level: "warn", account_id: ids[0] });
+      expect(lines.join("")).not.toContain("topsecretvalue");
+    } finally { restore(); resetLoggerForTest(); }
+  });
+
+  test("a worker stderr line such as Bun's idle-timeout warning lands in logs/voxloom.log", async () => {
+    const { resetLoggerForTest, setLogWriterForTest } = await import("../src/observability/logger.ts");
+    const { installProcessLogMirror, tailProcessLog } = await import("../src/observability/process-log.ts");
+    resetLoggerForTest();
+    const restoreWriter = setLogWriterForTest(() => {});
+    const { manager, children, ids, paths } = await fixture();
+    const uninstall = installProcessLogMirror(paths.root);
+    try {
+      const pending = manager.ensure(ids[0]!);
+      await until(() => children.length === 1);
+      children[0]!.message();
+      await pending;
+      children[0]!.writeStderr("Bun.serve() timed out a request after 10 seconds. Pass `idleTimeout` to configure.\n");
+      await until(() => tailProcessLog(paths.root, 20).some(line => line.includes("timed out a request after 10 seconds")));
+      const line = tailProcessLog(paths.root, 20).find(item => item.includes("timed out a request"))!;
+      expect(line).toContain('"component":"worker"');
+      expect(line).toContain(ids[0]!);
+    } finally { uninstall(); restoreWriter(); resetLoggerForTest(); }
+  });
+
   test("reconcile starts enabled accounts without browser traffic and stops disabled accounts", async () => {
     const { manager, children, accounts, ids } = await fixture("serve");
     await manager.reconcile();
@@ -254,6 +295,18 @@ describe("account worker manager", () => {
     children[0]!.options.onDisconnect();
     await until(() => children[0]!.disconnected);
     await expect(manager.ensure(ids[0]!)).rejects.toThrow();
+  });
+
+  test("the removed DingTalk binding observation IPC is ignored: no reply, no state change", async () => {
+    const { manager, children, ids } = await fixture("serve");
+    await manager.ensure(ids[0]!);
+    const sent: unknown[] = [];
+    (children[0] as unknown as { send: (message: unknown) => void }).send = message => { sent.push(message); };
+    children[0]!.message({ type: "dingtalk_binding_observe", requestId: "r1", connectionId: "c", code: "x", identity: {}, eventId: "e" });
+    await Bun.sleep(10);
+    expect(sent).toEqual([]);
+    expect(await manager.ensure(ids[0]!)).toBeDefined();
+    expect(children).toHaveLength(1);
   });
 
   test("close cancels pending readiness, ignores late messages, and prevents new startup", async () => {

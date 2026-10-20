@@ -717,7 +717,7 @@ function renderThreads() {
 function workspaceLine(agent) {
   const ws = agent && agent.workspace;
   if (!ws) return "";
-  if (ws.source === "none") return "工作目录 · 无（Agent 没有 coding 能力）";
+  if (ws.source === "none") return "工作目录 · 无";
   const parts = (ws.directories || []).map(function(item) {
     return item.label + "（" + (item.access === "read_write" ? "读写" : "只读") + (item.isDefault ? "，默认" : "") + "）";
   });
@@ -758,10 +758,7 @@ function renderTranscript() {
     : "给 " + (team ? "团队 " + team.name : agent.displayName) + " 发消息";
   draft.disabled = false;
   send.disabled = false;
-  const packs = (agent.capabilityPacks || []).map(function(value) {
-    return value === "coding" ? "编程" : "问答";
-  }).join(" · ") || "问答";
-  pluginRow.innerHTML = '<span class="plug" aria-hidden="true">⌁</span><span>插件 · ' + esc(packs) + '</span>';
+  pluginRow.innerHTML = '<span class="plug" aria-hidden="true">⌁</span><span>插件</span>';
   const wsLine = workspaceLine(agent);
   workspaceRow.innerHTML = esc(wsLine);
   workspaceRow.hidden = !wsLine;

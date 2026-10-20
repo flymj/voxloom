@@ -1,4 +1,5 @@
 import { assertManagedModelSelection } from "../config/managed-model-selection.ts";
+import { memoryScopeKindOf, type MemoryScopeKind } from "./memory-scope-marker.ts";
 import { DreamLedger, ensureDreamLedgerSchema } from "./dream-ledger.ts";
 import { ensureMemorySchema } from "./memory-schema.ts";
 import { MemoryInjectionStore } from "../knowledge/memory-profile.ts";
@@ -84,7 +85,7 @@ function ensureDynamicCandidateShortCodes(database: Database, generate: () => st
   }
 }
 
-export const WORKSPACE_SCHEMA_VERSION = 24;
+export const WORKSPACE_SCHEMA_VERSION = 27;
 /**
  * M2-c/M2-d read filter for group memory: only active group rows that have
  * not expired. Expiry is checked at read time, not by the hourly cleanup.
@@ -1034,7 +1035,7 @@ export class WorkspaceStore {
           return;
         }
         if (
-          ![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, WORKSPACE_SCHEMA_VERSION].includes(existing.schema_version) ||
+          ![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, WORKSPACE_SCHEMA_VERSION].includes(existing.schema_version) ||
           existing.workspace_id !== workspaceId ||
           existing.installation_id !== installationId
         ) {
@@ -2374,7 +2375,12 @@ export class WorkspaceStore {
   memoryInjections(): MemoryInjectionStore {
     this.#assertOpen();
     const memory = this.memory();
-    return new MemoryInjectionStore(this.#database, this.#now, (id) => memory.get(id), (actorId) => memory.memberSettings(actorId));
+    return new MemoryInjectionStore(this.#database, this.#now, (id) => memory.get(id), (actorId) => memory.memberSettings(actorId), this.memoryScopeKind());
+  }
+
+  /** "personal" when the workspace carries a personal-memory scope marker (design 15), else "group". */
+  memoryScopeKind(): MemoryScopeKind {
+    return memoryScopeKindOf(this.paths.root);
   }
 
   memory(): MemoryLifecycleService {
@@ -4506,10 +4512,10 @@ export class WorkspaceStore {
     // are the restrictive ones rather than a lie about the stored value.
     const snapshot = JSON.parse(row.agent_snapshot_json) as Omit<
       CodingTaskRecord["agentSnapshot"],
-      "codingExecutionMode" | "discloseCodePaths" | "thinkingEffort"
+      "discloseCodePaths" | "thinkingEffort"
     > & Partial<Pick<
       CodingTaskRecord["agentSnapshot"],
-      "codingExecutionMode" | "discloseCodePaths" | "thinkingEffort"
+      "discloseCodePaths" | "thinkingEffort"
     >>;
     return {
       taskId: row.task_id,
@@ -4526,7 +4532,6 @@ export class WorkspaceStore {
       agentRevision: row.agent_revision,
       agentSnapshot: {
         ...snapshot,
-        codingExecutionMode: snapshot.codingExecutionMode ?? "background",
         discloseCodePaths: snapshot.discloseCodePaths ?? false,
         thinkingEffort: snapshot.thinkingEffort ?? null,
       },

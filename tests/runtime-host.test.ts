@@ -19,6 +19,7 @@ import {
   conversationRunAuthority,
   mapRuntimeRunStatus,
   runtimeRequestedMode,
+  codingTaskRequestedMode,
   RuntimeHost,
   RuntimeHostError,
   type GenericRunInput,
@@ -31,23 +32,28 @@ test("coding Runtime requests write-eligible Build (documented ceiling; repo sco
   expect(codingTaskRequestedCapabilities(true)).toEqual(["read", "write"]);
 });
 
-test("Build is requested only for write-eligible sessions; read-only stays on Aerie's Plan ceiling", () => {
-  expect(runtimeRequestedMode(["read"])).toBe("plan");
-  expect(runtimeRequestedMode(["read", "write"])).toBe("build");
+test("conversation Runs are general; the durable coding task keeps Build/Plan", () => {
+  expect(runtimeRequestedMode(["read"])).toBe("general");
+  expect(runtimeRequestedMode(["read", "write"])).toBe("general");
+});
+
+test("the durable coding task keeps Build only on a write-eligible session", () => {
+  expect(codingTaskRequestedMode(["read"])).toBe("plan");
+  expect(codingTaskRequestedMode(["read", "write"])).toBe("build");
 });
 
 test("conversation with a coding workspace requests the coding tool surface", () => {
-  expect(conversationRunAuthority({ hasCoding: false })).toEqual({
+  expect(conversationRunAuthority({ mayWrite: false })).toEqual({
     requestedCapabilities: ["read"],
   });
   expect(conversationRunAuthority({
-    hasCoding: true,
+    mayWrite: true,
     codingWorkspaceRoot: null,
   })).toEqual({
     requestedCapabilities: ["read"],
   });
   expect(conversationRunAuthority({
-    hasCoding: true,
+    mayWrite: true,
     codingWorkspaceRoot: "/authorized/repo",
   })).toEqual({
     requestedCapabilities: ["read", "write"],
@@ -96,7 +102,6 @@ test("unified intake resolves route and coding brief in one tool-free model comp
     modelId: "fixture:model",
     message: "我想理解一下voxloom和aerie的关系",
     currentTime: Date.UTC(2026, 7, 30),
-    capabilityPacks: ["assistant", "coding"],
     codingWorkspace: { available: true, displayName: "VoxLoom" },
   });
 
@@ -138,7 +143,6 @@ test("invalid unified intake projections carry a deterministic contract error", 
       instructionRevision: 1,
       modelId: "fixture:model",
       message: "解释实现",
-      capabilityPacks: ["assistant", "coding"],
       codingWorkspace: { available: true, displayName: "VoxLoom" },
     });
   } catch (error) {
@@ -173,7 +177,6 @@ test("unified intake recovers a fenced final decision instead of failing the inb
     instructionRevision: 1,
     modelId: "fixture:model",
     message: "所以你是单线程按顺序返回的吗？",
-    capabilityPacks: ["assistant", "coding"],
     codingWorkspace: { available: true, displayName: "VoxLoom" },
   })).resolves.toMatchObject({ route: "sync_answer", confidence: 0.9 });
 });
@@ -202,7 +205,6 @@ const intakeInput = {
   instructionRevision: 2,
   modelId: "fixture:model",
   message: "帮我确认这个开源库的许可证是否允许商用",
-  capabilityPacks: ["assistant", "coding"] as Array<"assistant" | "coding">,
   codingWorkspace: { available: true, displayName: "VoxLoom" },
 };
 
@@ -508,6 +510,85 @@ test("ordinary Runtime submission carries thinking effort in model_options only 
     expect(submissions[0]?.model_options).toEqual({ reasoning_effort: "max" });
     expect(submissions[1]).not.toHaveProperty("model_options");
     expect(profileChecks).toBe(2);
+  } finally {
+    await host.close();
+    registry.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("Runtime submission carries text_guards only for trusted installation opt-ins", async () => {
+  const root = mkdtempSync(join(tmpdir(), "voxloom-run-guards-"));
+  const paths = resolvePaths(root);
+  const registry = Registry.open(paths.registryDb);
+  const submissions: Record<string, unknown>[] = [];
+  const receipts = new Map<string, string>();
+  const runFor = (runId: string) => ({ run_id: runId, session_id: "session-thinking",
+    client_request_id: [...receipts].find(([, id]) => id === runId)?.[0],
+    mcp_scope: { schema_version: "flyclaw.runtime.mcp-scope.v1", server_ids: [] } });
+  let supportsMax = true;
+  let profileChecks = 0;
+  const handle = {
+    async dispatch(method: string, params: Record<string, unknown>) {
+      if (method === "runtime.coding.lookup_submission") {
+        const runId = receipts.get(String(params.client_request_id));
+        if (runId !== undefined) return { status: 200, payload: { ok: true, result: {
+          receipt: { run_id: runId }, run: runFor(runId),
+        } } };
+        return { status: 404, payload: { ok: false, error: { code: "not_found" } } };
+      }
+      if (method === "runtime.config.coding_models") {
+        profileChecks += 1;
+        return { status: 200, payload: { ok: true, result: { models: [{
+          model_id: "fixture:model",
+          reasoning_profile: { param_format: "moonshot_reasoning_effort", levels: supportsMax ? { max: 16384 } : { low: 1024 } },
+        }] } } };
+      }
+      const result = method === "runtime.coding.capabilities"
+        ? { runtime_protocol_capabilities: ["runtime.mcp-scope.v1"], mcp_scope_capability: {
+          schema_version: "flyclaw.runtime.mcp-scope.v1", max_servers: 64, max_server_id_length: 128,
+          empty_selection: "deny_all", unscoped_run_scoped_servers: "hidden", child_scope: "inherit_or_narrow",
+        } }
+        : method === "runtime.coding.mcp_status"
+          ? { inventory: { schema_version: "flyclaw.runtime.mcp-inventory.v1", complete: true, total: 0, servers: [] } }
+        : method === "runtime.coding.register_repository"
+        ? { repository: { repository_id: "repo-thinking" } }
+        : method === "runtime.coding.create_session"
+          ? { session: { session_id: "session-thinking", capability_defaults: ["read"] } }
+          : method === "runtime.coding.submit_run"
+            ? (() => {
+                submissions.push(params);
+                const runId = `run-thinking-${submissions.length}`;
+                receipts.set(String(params.client_request_id), runId);
+                return { receipt: { run_id: runId }, run: runFor(runId) };
+              })()
+            : method === "runtime.coding.get_run"
+              ? { run: runFor(String(params.run_id)), task: { status: "completed", message: "回答", error: "" } }
+              : (() => { throw new Error(`Unexpected Runtime dispatch: ${method}`); })();
+      return { status: 200, payload: { ok: true, result } };
+    },
+    async *followRunEvents() {},
+    async close() {},
+  };
+  const host = Reflect.construct(RuntimeHost, [handle, { paths, sessionStore: registry }, undefined, null]) as RuntimeHost;
+  const input = {
+    sessionScopeId: "scope-thinking",
+    workspaceId: "workspace-thinking",
+    instructionRevision: 1,
+    requestedCapabilities: ["read"] as const,
+    instructions: ["回答问题"],
+    modelId: "fixture:model",
+    message: "你好",
+  };
+  try {
+    const on = { incompleteTurn: true, language: false, fragmentary: false, emptyDeliveryWording: true, conversationCollapse: false };
+    const off = { incompleteTurn: false, language: false, fragmentary: false, emptyDeliveryWording: false, conversationCollapse: false };
+    await host.run({ ...input, correlationId: "g-on", textGuards: on });
+    await host.run({ ...input, correlationId: "g-off", textGuards: off });
+    await host.run({ ...input, correlationId: "g-none" });
+    expect(submissions[0]?.text_guards).toEqual({ incomplete_turn: true, language: false, fragmentary: false, empty_delivery_wording: true, conversation_collapse: false });
+    expect(submissions[1]).not.toHaveProperty("text_guards");
+    expect(submissions[2]).not.toHaveProperty("text_guards");
   } finally {
     await host.close();
     registry.close();
@@ -873,6 +954,7 @@ test("surfaces a real Plan transition approval without approving the transition"
       host.run({
         correlationId: "plan-inbox", sessionScopeId: "plan-scope", workspaceId: "plan-workspace",
         instructionRevision: 1, requestedCapabilities: ["read"], instructions: [],
+        codingTask: true, // Plan transitions gate only coding tasks; general Runs do not
         modelId: "fixture:model", message: "规划插件兼容修改。",
       }),
       new Promise<never>((_, reject) => {
@@ -1481,4 +1563,27 @@ test("tool-turn output progress does not abort the run or publish a final answer
       delta: "你好",
     },
   ]);
+});
+
+test("R12: gitCredentialPolicy points the process at the managed gitconfig only while the Runtime host is open", async () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "voxloom-git-policy-host-")));
+  const paths = resolvePaths(root);
+  const keys = ["GIT_CONFIG_GLOBAL", "GIT_ASKPASS", "GIT_TERMINAL_PROMPT", "GIT_SSH_COMMAND"] as const;
+  const before = keys.map((key) => process.env[key]);
+  const registry = Registry.open(paths.registryDb);
+  try {
+    const plain = await RuntimeHost.start({ paths, sessionStore: registry, modelGateway: new llmGateway.ScriptedCorpusGateway([[{ kind: "model.stop", payload: { reason: "stop" } }]]) });
+    expect(keys.map((key) => process.env[key])).toEqual(before);
+    await plain.close();
+    const host = await RuntimeHost.start({ paths, sessionStore: registry, gitCredentialPolicy: true, modelGateway: new llmGateway.ScriptedCorpusGateway([[{ kind: "model.stop", payload: { reason: "stop" } }]]) });
+    expect(process.env.GIT_CONFIG_GLOBAL).toBe(join(paths.root, "git", "gitconfig"));
+    expect(process.env.GIT_ASKPASS).toBe("/bin/false");
+    expect(process.env.GIT_TERMINAL_PROMPT).toBe("0");
+    expect(process.env.GIT_SSH_COMMAND).toContain("IdentityAgent=none");
+    await host.close();
+    expect(keys.map((key) => process.env[key])).toEqual(before);
+  } finally {
+    registry.close();
+    rmSync(root, { recursive: true, force: true });
+  }
 });

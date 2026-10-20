@@ -34,7 +34,7 @@ function forgetSomething(store: WorkspaceStore, marker: string): void {
 
 function codingWorld() {
   const fixture = makeDispatchFixture();
-  const installation = fixture.bind("g1", "Builder", "Help and build", { capabilityPacks: ["assistant", "coding"], codingWorkspace: true });
+  const installation = fixture.bind("g1", "Builder", "Help and build", { codingWorkspace: true });
   fixture.runtime.intentPreview = { selectedCapability: "coding", intent: "inspect", workflow: "plan", confidence: 0.99, requiresWrite: false };
   const store = fixture.workspaceManager.open(installation);
   return { fixture, installation, store };
@@ -95,9 +95,9 @@ test("F-INTAKE-OK: local coding intake with no forget keeps every layer at n and
   fixture.acceptText("g1", "event-obs", false, "决定：以后统一先跑测试", "alice");
   await new Dispatcher(fixture.dependencies).tick(Date.now());
   expect(fixture.runtime.knowledgeCalls.at(-1)!.messages.map((message) => message.messageId)).toContain(`coding-ack:${taskId}:attempt:1`);
-  // 👍 on the ordinary reply branch (task public projection): a pending candidate, no epoch audit.
+  // 👍 on the ordinary reply branch (task public projection): a human-sourced automatic observation (S3b-1), no epoch audit.
   await likeInbox(fixture, inbox, "like-ok");
-  expect(store.listDynamicCandidates().filter((entry) => entry.origin === "feedback")).toEqual([expect.objectContaining({ status: "pending" })]);
+  expect(store.listDynamicCandidates().filter((entry) => entry.origin === "feedback")).toEqual([expect.objectContaining({ status: "active", tier: "observation" })]);
   expect(store.memory().audits().some((event) => /forget_epoch/u.test(event.reason))).toBe(false);
 });
 
@@ -147,7 +147,7 @@ const probe: QcaDelegateProbe = {
 for (const forget of [false, true]) {
   test(`F-INTAKE ${forget ? "STALE" : "OK"} (delegated): admitDelegated takes the intake epoch; 👍 ${forget ? "refused" : "learns"}`, async () => {
     const fixture = makeDispatchFixture({ qcaDelegateProbe: probe });
-    const installation = fixture.bind("g1", "门面", "你是团队门面。", { capabilityPacks: ["assistant", "coding"] });
+    const installation = fixture.bind("g1", "门面", "你是团队门面。", {});
     const delegate = fixture.createQcaDelegateAgent();
     fixture.runtime.intakeDecision = delegateDecision(delegate.agentId);
     const store = fixture.workspaceManager.open(installation);
@@ -208,11 +208,11 @@ test("intake direct replies carry the intake input epoch, not the epoch at write
 
 test("retries and later runs never refresh the task epoch; referenced older results are dropped after a forget", () => {
   const fixture = makeDispatchFixture();
-  const installation = fixture.bind("g1", "Builder", "Build", { capabilityPacks: ["coding"], codingWorkspace: true });
+  const installation = fixture.bind("g1", "Builder", "Build", { codingWorkspace: true });
   const inboxId = fixture.acceptMention("g1", "event-old", "解释编程任务架构");
   const inbox = fixture.registry.getInbox(inboxId)!;
   const agent = fixture.registry.getAgent(installation.agentId)!;
-  const workspace = fixture.registry.getCodingWorkspace(installation.codingWorkspaceId!)!;
+  const workspace = fixture.codingWorkspaceOf(installation);
   const service = new CodingTaskService(fixture.registry, fixture.workspaceManager);
   const legacy = service.admit({ installation, inbox, agent, codingWorkspace: workspace, requiresWrite: false, admittedAt: 20, sourceForgetEpoch: 0 });
   const store = fixture.workspaceManager.open(installation);
@@ -248,7 +248,7 @@ test("admission interfaces take the epoch explicitly and never read the current 
   const inboxId = fixture.acceptMention("g1", "event-admit", "检查构建");
   const inbox = fixture.registry.getInbox(inboxId)!;
   const agent = fixture.registry.getAgent(installation.agentId)!;
-  const workspace = fixture.registry.getCodingWorkspace(installation.codingWorkspaceId!)!;
+  const workspace = fixture.codingWorkspaceOf(installation);
   const service = new CodingTaskService(fixture.registry, fixture.workspaceManager);
   const input = { installation, inbox, agent, codingWorkspace: workspace, brief: {
     schemaVersion: "voxloom.coding-task-brief.v1" as const, intention: "检查构建", steps: ["检查"], deliverables: [], source: "model" as const,

@@ -65,7 +65,6 @@ try {
     displayName: "Facade",
     instructions: "Delegate remote questions.",
     modelId: "live:unused",
-    capabilityPacks: ["assistant", "coding"],
     limits: {
       maxConcurrentTasks: null,
       maxChildAgentsPerTask: null,

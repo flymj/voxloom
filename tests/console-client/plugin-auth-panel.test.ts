@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { featureHarness, flush, deferred } from "./support/feature-harness.ts";
-import { catalogPath, plugin, session, sessionId, stepId, connected } from "./support/plugin-fixtures.ts";
+import { catalogPath, plugin, session, sessionId, stepId, connected, pluginRow } from "./support/plugin-fixtures.ts";
 const modulePath = "./features/personal-account/resources.ts";
 async function panel(request: (path: string, options?: any) => Promise<unknown>, item = plugin()) {
   return featureHarness(modulePath, "createPersonalResourcesPage", async (path, options) => path === catalogPath ? [item] : request(path, options), false, [{view: "manage", pluginId: item.id, pollMs: 10}]);
@@ -78,7 +78,7 @@ test("cancel fences held poll and only explicit cancellation sends DELETE", asyn
 test("plugin switch fences held poll and reads new owner catalog without auto-auth", async () => {
   const wait = deferred<any>(); const first = plugin("first"), second = plugin("second"); first.activeAuthSessionId = sessionId; let reads = 0; let signal: AbortSignal | undefined;
   const h = await featureHarness(modulePath, "createPersonalResourcesPage", async (path, options) => { if (path === catalogPath) return [first, second]; if (++reads === 1) return session("first"); signal = options.signal; return wait.promise; }, false, [{view: "manage", pluginId: "first", pollMs: 10}]);
-  await h.page.refresh(); await Bun.sleep(20); h.button("已安装").click(); await flush(); const secondRow = h.page.node.querySelectorAll(".plugin-row").find((n: any) => n.dataset.pluginId === "second"); secondRow.querySelector("button").click(); await flush(); wait.resolve(session("first")); await flush();
+  await h.page.refresh(); await Bun.sleep(20); pluginRow(h, "second").click(); await flush(); wait.resolve(session("first")); await flush();
   expect(signal?.aborted).toBe(true); expect(h.page.node.textContent).toContain("Plugin second"); expect(h.page.node.textContent).not.toContain("CODE-OLD"); expect(h.calls.filter(c => c.path.endsWith("/auth"))).toHaveLength(0); h.dispose();
 });
 test("lost auth-start result discovers owner active session and never starts another login", async () => {

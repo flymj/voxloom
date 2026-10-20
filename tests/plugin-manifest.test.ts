@@ -41,7 +41,7 @@ test.each(["../outside.md", "/tmp/outside.md", "C:/outside.md", "skills/../outsi
   const value = manifest(); value.skills[0].resources = [path];
   expect(() => parsePluginDefinition(value)).toThrow();
 });
-test.each(["voxloom-self-management", "voxloom-product-guide", "voxloom-connected-accounts"])("rejects reserved builtin name %s", name => {
+test.each(["voxloom-self-management", "voxloom-product-guide", "voxloom-connected-accounts", "voxloom-coding-delivery"])("rejects reserved builtin name %s", name => {
   const value = manifest(); value.skills[0].name = name;
   expect(() => parsePluginDefinition(value)).toThrow();
   expect(() => parsePluginDefinition({ ...manifest(), id: name })).toThrow();

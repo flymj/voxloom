@@ -1,4 +1,4 @@
-// Ported unchanged from aerie-desktop/webview/lib/ime/controller.test.ts: the Workbench bundles the same controller.
+// Contract tests for the sibling Aerie controller used by the Workbench IME build.
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { WORKBENCH_IME_INDEX_PATHS, WORKBENCH_PINYIN_DICTIONARY_PATHS } from "../src/channels/workbench/ime/indexes.ts";
@@ -172,10 +172,31 @@ describe("web wubi controller", () => {
 		expect(instance.snapshot()).toMatchObject({ active: true, scheme: "pinyin" });
 	});
 
-	test("Ctrl+Space without Shift does not change the scheme", () => {
-		const instance = controller();
-		expect(instance.feedKey(key({ key: " ", ctrlKey: true }), context)).toEqual({ handled: false });
+	test("Ctrl+Space turns the IME on and off and resumes the selected scheme", () => {
+		const instance = new WebImeController();
+		instance.arm(["pinyin", "wubi86"], false);
+		const power = key({ key: " ", ctrlKey: true });
+		expect(instance.feedKey(power, context)).toEqual({ handled: true });
+		expect(instance.snapshot()).toMatchObject({ active: true, scheme: "pinyin" });
+		expect(instance.feedKey(cycleKey(), context)).toEqual({ handled: true });
+		expect(instance.snapshot()).toMatchObject({ active: true, scheme: "wubi86" });
+		instance.setScheme(new WubiScheme(parseImeIndex(INDEX, { maxCodeLength: 4, lastCodeCharCode: 121 })));
+		for (const letter of "aaaa") instance.feedKey(key({ key: letter }), context);
+		expect(instance.snapshot().composing).toBe(true);
+		expect(instance.feedKey(power, context)).toEqual({ handled: true });
+		expect(instance.snapshot()).toMatchObject({ active: false, scheme: null, composing: false });
+		expect(instance.feedKey(power, context)).toEqual({ handled: true });
+		expect(instance.snapshot()).toMatchObject({ active: true, scheme: "wubi86", latin: false });
+		// Chrome can report this shortcut as a native IME event.
+		expect(instance.feedKey(key({ key: "Process", code: "Space", ctrlKey: true, keyCode: 229, isComposing: true }), context)).toEqual({ handled: true });
 		expect(instance.snapshot().active).toBe(false);
+	});
+
+	test("Ctrl+Space passes through when the host disables every IME scheme", () => {
+		const instance = new WebImeController();
+		instance.arm([], false);
+		expect(instance.feedKey(key({ key: " ", ctrlKey: true }), context)).toEqual({ handled: false });
+		expect(instance.snapshot()).toMatchObject({ active: false, scheme: null });
 	});
 
 	test("a bare Shift toggles Chinese and English without leaving the scheme", () => {

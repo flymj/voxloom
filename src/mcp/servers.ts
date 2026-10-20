@@ -9,7 +9,8 @@ import {
   type McpServerConfig,
   type McpServerInput,
 } from "../config/settings.ts";
-import type { CredentialStore, McpCredential } from "../secrets/credential-store.ts";
+import type { CredentialStore, McpCredential, McpCredentialInput } from "../secrets/credential-store.ts";
+import { mcpCredentialComplete, mcpCredentialView, mcpSecretHeadersOf, type McpCredentialView } from "./credential-view.ts";
 import { McpClient, McpError, type McpFetch, type McpTool, type TokenProvider } from "./client.ts";
 import {
   buildAuthorizationUrl,
@@ -35,7 +36,7 @@ export interface McpListedServer {
   url: string;
   transport: "streamable-http";
   auth: {
-    kind: "none" | "bearer" | "oauth";
+    kind: "none" | "bearer" | "headers" | "oauth";
     headless: boolean;
     clientId?: string;
     /** Non-secret OAuth settings, listed so an edit can round-trip the whole `auth` object. */
@@ -45,6 +46,10 @@ export interface McpListedServer {
     headlessConfig?: { endpoint: string; tool: string; codeArgument: string };
   };
   headerNames: string[];
+  /** Names of the secret request headers (values are write-only, in the credential store). */
+  secretHeaderNames: string[];
+  /** Secret-free state of the stored credential: per bearer / header / oauth part, last4 and update time. */
+  credential: McpCredentialView;
   timeoutMs: number;
   readOnly: boolean;
   /** `knowloom`: a KnowLoom knowledge source, reached through the knowledge scope rather than mounted into runs. */
@@ -62,6 +67,8 @@ export interface McpTestedTool {
   confirm: boolean;
   /** False when `tools.deny` / `tools.allow` exclude it. */
   allowed: boolean;
+  /** Effective risk level (read / write / high). */
+  level: McpToolLevel;
 }
 
 export type McpTestResult =
@@ -93,6 +100,7 @@ export function getMcpServer(paths: VoxLoomPaths, serverId: string): McpServerCo
 }
 
 function describe(config: McpServerConfig, store: CredentialStore): McpListedServer {
+  const credential = mcpCredentialView(config, store.getMcpCredential(config.serverId));
   return {
     serverId: config.serverId,
     label: config.label,
@@ -110,12 +118,14 @@ function describe(config: McpServerConfig, store: CredentialStore): McpListedSer
         : {}),
     },
     headerNames: Object.keys(config.headers ?? {}),
+    secretHeaderNames: [...(config.secretHeaderNames ?? [])],
+    credential,
     timeoutMs: config.timeoutMs,
     readOnly: config.readOnly,
     ...(config.profile === undefined ? {} : { profile: config.profile }),
     ...(config.migratedFrom === undefined ? {} : { migratedFrom: config.migratedFrom }),
     ...(config.tools === undefined ? {} : { tools: config.tools }),
-    credentialConfigured: store.getMcpCredential(config.serverId) !== null,
+    credentialConfigured: credential.state === "configured",
     createdAt: config.createdAt,
   };
 }
@@ -138,6 +148,23 @@ export interface AddMcpServerInput {
   profile?: "knowloom" | undefined;
   /** Bearer token to store with the server (kind `bearer` only). */
   bearerToken?: string | undefined;
+  /** Secret request headers (name -> value), stored in the credential store; their names are recorded in settings. */
+  secretHeaders?: Record<string, string> | undefined;
+  /** Secret header names to declare (values may be set later); a name set here without a value stays unconfigured. */
+  secretHeaderNames?: string[] | undefined;
+}
+
+/** One credential document from a bearer token and/or secret headers; null when there is nothing to store. */
+function composeCredential(bearer: string | undefined, headers: Record<string, string> | undefined): McpCredentialInput | null {
+  const secret = headers !== undefined && Object.keys(headers).length > 0 ? { headers } : {};
+  if (bearer !== undefined) return { kind: "bearer", accessToken: bearer, ...secret };
+  return "headers" in secret ? { kind: "headers", headers: headers! } : null;
+}
+
+function mergedNames(declared: readonly string[] | undefined, secretHeaders: Record<string, string> | undefined): string[] {
+  const names = [...(declared ?? [])];
+  for (const name of Object.keys(secretHeaders ?? {})) if (!names.some((item) => item.toLowerCase() === name.toLowerCase())) names.push(name);
+  return names;
 }
 
 export function addMcpServer(paths: VoxLoomPaths, store: CredentialStore, input: AddMcpServerInput): McpListedServer {
@@ -162,12 +189,14 @@ export function addMcpServer(paths: VoxLoomPaths, store: CredentialStore, input:
   if (input.bearerToken !== undefined && auth.kind !== "bearer") {
     throw new McpServerError("invalid_request", "A bearer token only applies to --auth bearer.");
   }
+  const secretNames = mergedNames(input.secretHeaderNames, input.secretHeaders);
   const candidate: McpServerInput = {
     serverId: input.serverId,
     label: input.label,
     url: input.url,
     transport: "streamable-http",
     auth,
+    ...(secretNames.length === 0 ? {} : { secretHeaderNames: secretNames }),
     ...(input.headers === undefined || Object.keys(input.headers).length === 0 ? {} : { headers: input.headers }),
     ...(input.timeoutMs === undefined ? {} : { timeoutMs: input.timeoutMs }),
     ...(input.readOnly === undefined ? {} : { readOnly: input.readOnly }),
@@ -182,9 +211,7 @@ export function addMcpServer(paths: VoxLoomPaths, store: CredentialStore, input:
       throw new McpServerError("invalid_request", (error as Error).message);
     }
   }
-  const credential: McpCredential | null = input.bearerToken === undefined
-    ? null
-    : { kind: "bearer", accessToken: input.bearerToken };
+  const credential = composeCredential(input.bearerToken, input.secretHeaders);
   if (credential !== null) {
     try {
       store.putMcpCredential(input.serverId, credential); // validates the token shape too
@@ -222,12 +249,17 @@ export function updateMcpServer(paths: VoxLoomPaths, store: CredentialStore, inp
     throw new McpServerError("invalid_request", "A bearer token only applies to bearer authentication.");
   }
   const headers = input.keepHeaders === true && input.headers === undefined ? existing.headers : input.headers;
+  const secretNames = mergedNames(
+    input.secretHeaderNames ?? (auth.kind === "bearer" || auth.kind === "headers" ? existing.secretHeaderNames : []),
+    input.secretHeaders,
+  );
   const candidate: McpServerInput = {
     serverId: existing.serverId,
     label: input.label,
     url: input.url,
     transport: "streamable-http",
     auth,
+    ...(secretNames.length === 0 ? {} : { secretHeaderNames: secretNames }),
     ...(headers === undefined || Object.keys(headers).length === 0 ? {} : { headers }),
     timeoutMs: input.timeoutMs ?? (input.keepTimeout === true ? existing.timeoutMs : undefined),
     ...(input.readOnly === undefined ? {} : { readOnly: input.readOnly }),
@@ -237,10 +269,24 @@ export function updateMcpServer(paths: VoxLoomPaths, store: CredentialStore, inp
   } as McpServerInput;
   if (candidate.timeoutMs === undefined) delete (candidate as { timeoutMs?: number }).timeoutMs;
   const previous = store.getMcpCredential(input.serverId);
-  const kindChanged = previous !== null && previous.kind !== auth.kind;
   try {
-    if (input.bearerToken !== undefined) store.putMcpCredential(input.serverId, { kind: "bearer", accessToken: input.bearerToken });
-    else if (kindChanged) store.deleteMcpCredential(input.serverId);
+    if (auth.kind === "oauth") {
+      if (previous !== null && previous.kind !== "oauth") store.deleteMcpCredential(input.serverId);
+    } else {
+      // Keep what still fits the new auth kind and header-name set; a new token / header value replaces its part.
+      const keptBearer = previous?.kind === "bearer" && auth.kind === "bearer" ? previous.accessToken : undefined;
+      const keptHeaders = Object.fromEntries(Object.entries(previous?.headers ?? {})
+        .filter(([name]) => secretNames.some((item) => item.toLowerCase() === name.toLowerCase())));
+      const merged = { ...keptHeaders, ...input.secretHeaders };
+      const target = composeCredential(input.bearerToken ?? keptBearer, merged);
+      const dropped = previous !== null && (previous.kind === "oauth" || (previous.kind === "bearer" && keptBearer === undefined)
+        || Object.keys(previous.headers ?? {}).length !== Object.keys(keptHeaders).length);
+      if (target === null) {
+        if (previous !== null) store.deleteMcpCredential(input.serverId);
+      } else if (input.bearerToken !== undefined || input.secretHeaders !== undefined || dropped) {
+        store.putMcpCredential(input.serverId, target);
+      }
+    }
   } catch (error) {
     throw new McpServerError("invalid_request", (error as Error).message);
   }
@@ -279,7 +325,7 @@ export function setMcpCredential(
   paths: VoxLoomPaths,
   store: CredentialStore,
   serverId: string,
-  credential: McpCredential,
+  credential: McpCredentialInput,
 ): McpListedServer {
   const config = find(paths, serverId);
   if (config.auth.kind === "none") throw new McpServerError("invalid_request", "This MCP server is configured without authentication.");
@@ -287,11 +333,75 @@ export function setMcpCredential(
     throw new McpServerError("invalid_request", `This MCP server uses ${config.auth.kind} authentication.`);
   }
   try {
-    store.putMcpCredential(serverId, credential);
+    // Rotating the bearer token keeps the secret headers stored with it.
+    const previous = store.getMcpCredential(serverId);
+    const keep = credential.kind === "bearer" && credential.headers === undefined && previous?.headers !== undefined
+      ? { headers: previous.headers } : {};
+    store.putMcpCredential(serverId, { ...credential, ...keep } as McpCredentialInput);
   } catch (error) {
     throw new McpServerError("invalid_request", (error as Error).message);
   }
   return describe(config, store);
+}
+
+const sameName = (left: string, right: string): boolean => left.toLowerCase() === right.toLowerCase();
+
+/** Set or rotate some secret headers; every name must already be declared in `secretHeaderNames`. */
+export function setMcpSecretHeaders(
+  paths: VoxLoomPaths,
+  store: CredentialStore,
+  serverId: string,
+  values: Record<string, string>,
+): McpListedServer {
+  const config = find(paths, serverId);
+  const declared = config.secretHeaderNames ?? [];
+  const entries = Object.entries(values);
+  if (entries.length === 0) throw new McpServerError("invalid_request", "No secret header was supplied.");
+  const canonical: Record<string, string> = {};
+  for (const [name, value] of entries) {
+    const match = declared.find((item) => sameName(item, name));
+    if (match === undefined) throw new McpServerError("invalid_request", `Secret header ${name} is not declared on this MCP server.`);
+    canonical[match] = value;
+  }
+  const previous = store.getMcpCredential(serverId);
+  try {
+    const headers = { ...(previous?.headers ?? {}), ...canonical };
+    if (previous?.kind === "bearer") store.putMcpCredential(serverId, { kind: "bearer", accessToken: previous.accessToken, headers });
+    else if (previous === null || previous.kind === "headers") store.putMcpCredential(serverId, { kind: "headers", headers });
+    else throw new Error("This MCP server uses oauth authentication.");
+  } catch (error) {
+    throw new McpServerError("invalid_request", (error as Error).message);
+  }
+  return describe(config, store);
+}
+
+/** Remove some secret headers (unknown names are ignored); the bearer token, if any, stays. */
+export function clearMcpSecretHeaders(
+  paths: VoxLoomPaths,
+  store: CredentialStore,
+  serverId: string,
+  names: readonly string[],
+): McpListedServer {
+  const config = find(paths, serverId);
+  const previous = store.getMcpCredential(serverId);
+  if (previous?.headers !== undefined) {
+    const headers = Object.fromEntries(Object.entries(previous.headers).filter(([name]) => !names.some((item) => sameName(item, name))));
+    if (Object.keys(headers).length !== Object.keys(previous.headers).length) {
+      if (previous.kind === "bearer") {
+        store.putMcpCredential(serverId, { kind: "bearer", accessToken: previous.accessToken, ...(Object.keys(headers).length === 0 ? {} : { headers }) });
+      } else if (Object.keys(headers).length === 0) store.deleteMcpCredential(serverId);
+      else store.putMcpCredential(serverId, { kind: "headers", headers });
+    }
+  }
+  return describe(config, store);
+}
+
+/** Level of an MCP tool ref `<serverId>__<tool>` from this scope's settings (overrides, legacy confirm); null when the server is unknown. */
+export function mcpToolRefLevel(servers: readonly McpServerConfig[], ref: string): McpToolLevel | null {
+  const at = ref.indexOf("__");
+  if (at <= 0) return null;
+  const config = servers.find((item) => item.serverId === ref.slice(0, at) && item.profile !== "knowloom");
+  return config === undefined ? null : resolveToolLevel(config, { name: ref.slice(at + 2) }).level;
 }
 
 function globToRegExp(pattern: string): RegExp {
@@ -302,45 +412,104 @@ function matchesAny(patterns: readonly string[] | undefined, name: string): bool
   return patterns?.some((pattern) => globToRegExp(pattern).test(name)) ?? false;
 }
 
+/** Three risk levels. `high` carries a reason: `destructive` (delete / overwrite / irreversible) or `external_send`. */
+export type McpToolLevel = "read" | "write" | "high";
+export type McpHighReason = "destructive" | "external_send";
+export type McpLevelSource = "annotation" | "undeclared" | "override" | "legacy_confirm";
+
+const LEVEL_RANK: Record<McpToolLevel, number> = { read: 0, write: 1, high: 2 };
+export const mcpLevelRank = (level: McpToolLevel): number => LEVEL_RANK[level];
+
+export interface McpToolLevelVerdict {
+  level: McpToolLevel;
+  source: McpLevelSource;
+  reason?: McpHighReason;
+  /** What the upstream annotations alone say (ignores overrides and legacy confirm). */
+  declared: { level: McpToolLevel; reason?: McpHighReason; undeclared: boolean };
+}
+
+type ToolLike = { name: string; annotations?: Record<string, unknown> | undefined };
+
+/** Annotation default: readOnlyHint true -> read; destructiveHint true -> high(destructive); openWorldHint true -> high(external_send); else write. */
+export function declaredToolLevel(tool: ToolLike): McpToolLevelVerdict["declared"] {
+  const flag = (key: string): boolean | undefined => {
+    const value = tool.annotations?.[key];
+    return typeof value === "boolean" ? value : undefined;
+  };
+  if (flag("readOnlyHint") === true) return { level: "read", undeclared: false };
+  if (flag("destructiveHint") === true) return { level: "high", reason: "destructive", undeclared: false };
+  if (flag("openWorldHint") === true) return { level: "high", reason: "external_send", undeclared: false };
+  return { level: "write", undeclared: flag("readOnlyHint") === undefined };
+}
+
+/**
+ * The effective level of one tool: the user's `tools.levels` override wins; otherwise the annotation default, raised to at
+ * least `write` when the name matches the legacy `tools.confirm` globs.
+ */
+export function resolveToolLevel(config: Pick<McpServerConfig, "tools">, tool: ToolLike): McpToolLevelVerdict {
+  const declared = declaredToolLevel(tool);
+  const override = config.tools?.levels?.[tool.name];
+  if (override !== undefined) {
+    const reason = override === "high" ? (declared.level === "high" ? declared.reason : undefined) : undefined;
+    return { level: override, source: "override", ...(reason === undefined ? {} : { reason }), declared };
+  }
+  if (declared.level === "read" && matchesAny(config.tools?.confirm, tool.name)) {
+    return { level: "write", source: "legacy_confirm", declared };
+  }
+  return {
+    level: declared.level,
+    source: declared.undeclared && declared.level === "write" ? "undeclared" : "annotation",
+    ...(declared.reason === undefined ? {} : { reason: declared.reason }),
+    declared,
+  };
+}
+
 export interface McpToolClassification {
   /** False when `deny` matches, or an `allow` list exists and nothing in it matches. */
   allowed: boolean;
   /**
-   * Write tier: the tool does not advertise `annotations.readOnlyHint === true`, or its name matches `tools.confirm`.
-   * A read-only mount hides and refuses write-tier tools; a writable mount holds every call for user confirmation.
+   * Write tier (level write or high). A read-only mount hides and refuses these; a writable mount holds every call
+   * for user confirmation.
    */
   confirm: boolean;
   readOnlyHint?: boolean;
+  level: McpToolLevel;
+  levelSource: McpLevelSource;
+  reason?: McpHighReason;
 }
 
 /**
- * Pure policy for one tool. `confirm` (write tier) when the name matches `tools.confirm`, or the tool does not
- * advertise `annotations.readOnlyHint === true`; independent of the server's `readOnly` switch, which only decides
- * whether write-tier tools are hidden (`readOnly`) or confirmed per call. Patterns allow `*`.
+ * Pure policy for one tool. `confirm` (write tier) when the effective level is not `read`; independent of the server's
+ * `readOnly` switch, which only decides whether write-tier tools are hidden (`readOnly`) or confirmed per call.
  */
 export function classifyTool(
   config: Pick<McpServerConfig, "readOnly" | "tools">,
-  tool: { name: string; annotations?: Record<string, unknown> | undefined },
+  tool: ToolLike,
 ): McpToolClassification {
   const hint = tool.annotations?.readOnlyHint;
   const readOnlyHint = typeof hint === "boolean" ? hint : undefined;
   const tools = config.tools;
   const allowed = !matchesAny(tools?.deny, tool.name)
     && (tools?.allow === undefined || tools.allow.length === 0 || matchesAny(tools.allow, tool.name));
-  const confirm = matchesAny(tools?.confirm, tool.name) || readOnlyHint !== true;
-  return { allowed, confirm, ...(readOnlyHint === undefined ? {} : { readOnlyHint }) };
+  const verdict = resolveToolLevel(config, tool);
+  return {
+    allowed, confirm: verdict.level !== "read", level: verdict.level, levelSource: verdict.source,
+    ...(verdict.reason === undefined ? {} : { reason: verdict.reason }),
+    ...(readOnlyHint === undefined ? {} : { readOnlyHint }),
+  };
 }
 
-/** read: runs freely; write: held for the user's confirmation on a writable server; denied: hidden and refused. */
+/** read: runs freely; write: held for the user's confirmation on a writable server (also for `high`); denied: hidden and refused. */
 export type McpToolTier = "read" | "write" | "denied";
 
 /**
  * The run-time tier of one tool, matching what the mount proxy shows: excluded by allow/deny, or write-tier on a read-only
- * server, is `denied` (not listed, not callable); write-tier on a writable server is `write`; everything else `read`.
+ * server, is `denied` (not listed, not callable); write-tier (level write or high) on a writable server is `write`;
+ * everything else `read`. The risk level is exposed separately by `classifyTool` / `resolveToolLevel`.
  */
 export function mcpToolTier(
   config: Pick<McpServerConfig, "readOnly" | "tools">,
-  tool: { name: string; annotations?: Record<string, unknown> | undefined },
+  tool: ToolLike,
 ): McpToolTier {
   const verdict = classifyTool(config, tool);
   if (!verdict.allowed || (config.readOnly && verdict.confirm)) return "denied";
@@ -366,7 +535,7 @@ export function mcpTokenProvider(
   config: McpServerConfig,
   options: McpServiceOptions = {},
 ): TokenProvider | undefined {
-  if (config.auth.kind === "none") return undefined;
+  if (config.auth.kind === "none" || config.auth.kind === "headers") return undefined;
   return credentialTokenProvider(store, config.serverId, {
     ...options,
     ...(config.auth.kind === "oauth"
@@ -385,6 +554,10 @@ export function createMcpClient(
     url: config.url,
     tokenProvider: mcpTokenProvider(store, config, options),
     headers: config.headers,
+    // Read from the store on every request, so a rotation applies to the next call of a long-lived client.
+    ...((config.secretHeaderNames?.length ?? 0) === 0 ? {} : {
+      secretHeaders: () => mcpSecretHeadersOf(config, store.getMcpCredential(config.serverId)),
+    }),
     timeoutMs: config.timeoutMs,
     handshake: options.handshake ?? "lazy",
     fetchImpl: options.fetchImpl as McpFetch | undefined,
@@ -412,8 +585,17 @@ export async function testMcpServer(
   serverId: string,
   options: McpServiceOptions = {},
 ): Promise<McpTestResult> {
-  const config = find(paths, serverId);
-  if (config.auth.kind !== "none" && store.getMcpCredential(serverId) === null) {
+  return testMcpConfig(find(paths, serverId), store, options);
+}
+
+/** The same probe for any config (saved or transient); `store` supplies the credential for `config.serverId`. */
+export async function testMcpConfig(
+  config: McpServerConfig,
+  store: CredentialStore,
+  options: McpServiceOptions = {},
+): Promise<McpTestResult> {
+  const serverId = config.serverId;
+  if (!mcpCredentialComplete(config, store.getMcpCredential(serverId))) {
     return { ok: false, serverInfo: null, tools: [], reason: "not_authenticated", detail: "No credential stored; run `voxloom mcp auth`." };
   }
   const client = createMcpClient(store, config, options);
@@ -432,6 +614,59 @@ export async function testMcpServer(
   }
 }
 
+/** Draft probe: a probe result plus the raw tool facts the add flow shows (hints, descriptions, tiers). Nothing is stored. */
+export async function probeMcpDraft(
+  config: McpServerConfig,
+  bearer: string | undefined,
+  options: McpServiceOptions = {},
+  secretHeaders?: Record<string, string> | undefined,
+): Promise<
+  | { ok: true; serverInfo: { name: string; version: string } | null; tools: Array<{ name: string; description: string; readOnlyHint: boolean | null; destructiveHint: boolean | null; openWorldHint: boolean | null; tier: McpToolTier; share: McpToolTier; level: McpToolLevel; levelSource: McpLevelSource; reason?: McpHighReason }> }
+  | { ok: false; reason: Extract<McpTestResult, { ok: false }>["reason"]; detail?: string }
+> {
+  const composed = composeCredential(bearer, secretHeaders);
+  const credential = composed === null ? null : { ...composed, updatedAt: null } as McpCredential;
+  if (!mcpCredentialComplete(config, credential)) return { ok: false, reason: "not_authenticated", detail: "No credential supplied." };
+  const transient = {
+    getMcpCredential: () => credential,
+    putMcpCredential: () => 0,
+    deleteMcpCredential: () => undefined,
+  } as unknown as CredentialStore;
+  const client = createMcpClient(transient, config, options);
+  const hint = (tool: McpTool, key: string): boolean | null => {
+    const value = tool.annotations?.[key];
+    return typeof value === "boolean" ? value : null;
+  };
+  try {
+    const info = await client.initialize();
+    const tools = await client.listTools();
+    return {
+      ok: true,
+      serverInfo: info?.serverInfo ?? null,
+      tools: tools.map((tool) => {
+        const verdict = resolveToolLevel(config, tool);
+        return {
+        name: tool.name,
+        description: tool.description.replace(/\s+/gu, " ").trim().slice(0, 160),
+        readOnlyHint: hint(tool, "readOnlyHint"),
+        destructiveHint: hint(tool, "destructiveHint"),
+        openWorldHint: hint(tool, "openWorldHint"),
+        tier: mcpToolTier(config, tool),
+        share: mcpToolTier({ ...config, readOnly: false }, tool),
+        level: verdict.level,
+        levelSource: verdict.source,
+        ...(verdict.reason === undefined ? {} : { reason: verdict.reason }),
+        };
+      }),
+    };
+  } catch (error) {
+    const failed = failure(error);
+    return { ok: false, reason: failed.reason, ...(failed.detail === undefined ? {} : { detail: failed.detail }) };
+  } finally {
+    await client.close().catch(() => undefined);
+  }
+}
+
 function describeTool(config: McpServerConfig, tool: McpTool): McpTestedTool {
   const verdict = classifyTool(config, tool);
   return {
@@ -439,6 +674,7 @@ function describeTool(config: McpServerConfig, tool: McpTool): McpTestedTool {
     ...(verdict.readOnlyHint === undefined ? {} : { readOnlyHint: verdict.readOnlyHint }),
     confirm: verdict.confirm,
     allowed: verdict.allowed,
+    level: verdict.level,
   };
 }
 

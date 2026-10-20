@@ -4,16 +4,28 @@ import type { DynamicKnowledgeKind } from "../workspaces/workspace-store.ts";
  * Group memory write policy (plan 2.10.2 M3): the "激活与用途矩阵", confirmation
  * authority, the `记住：` classifier and host-side validation of Dream output.
  *
+ * Admission rests on content, source, disclosure scope and whether the
+ * statement creates a rule or a permission, not on the model-chosen `kind`.
  * `decideActivation` and `authorizeConfirm` take the source class, scope and
- * the actor's role; they never take `kind`. `kind` is for display and
- * retrieval. The only place a model's kind claim is read is Dream
- * validation below, where it can drop an entry or hold it for a steward
- * (a convention claim), never grant anything.
+ * the actor's role. Automatic observations (the passive human-sources cell and
+ * the Dream fact cells) additionally pass the content gate
+ * `classifyAutoSediment` (no rule or obligation, no permission or credential,
+ * no personal or sensitive statement); when in doubt the entry waits for a
+ * human. `kind` is display and retrieval metadata plus a conservative
+ * secondary filter (`isOrdinaryFactKind`); it never grants anything. The only
+ * other place a model's kind claim is read is Dream validation below, where
+ * it can drop an entry or hold it for a steward (a convention claim).
  */
 
 export type MemoryRole = "operator" | "steward" | "member";
 export type MemoryUse = "profile" | "retrieval";
 export type InstallationKind = "group" | "direct";
+/**
+ * Which governance applies to a store (design 15.3). "group" is the group
+ * activation matrix (and the DM installation stores until they migrate);
+ * "personal" is a person x agent store whose owner is its own steward.
+ */
+export type MemoryGovernance = "group" | "personal";
 export type MemoryKind = DynamicKnowledgeKind | "convention" | "preference";
 
 export const MEMORY_KINDS: readonly MemoryKind[] = ["solution", "decision", "suggestion", "issue", "convention", "preference"];
@@ -34,7 +46,7 @@ export type SourceClass =
   | "operator";
 
 export type ActivationDecision =
-  | { outcome: "reject"; reason: "scope_rejected" }
+  | { outcome: "reject"; reason: "scope_rejected" | "permission" }
   | { outcome: "pending"; confirmers: "any_human" | "steward"; defaultUse: MemoryUse }
   | { outcome: "active"; tier: "observation" | "confirmed"; use: MemoryUse };
 
@@ -46,18 +58,120 @@ export function sourceClassOfOrigin(origin: string): SourceClass {
   return "passive";
 }
 
+/**
+ * "A statement of a group rule or a preference is not an ordinary fact."
+ * Applied only to the automatic-observation cells; it never grants anything.
+ * A `decision` is a record that someone decided X, a fact about the conversation.
+ */
+export function isOrdinaryFactKind(kind: string): boolean {
+  return kind !== "convention" && kind !== "preference";
+}
+
+export type AutoSedimentReason = "ok" | "rule_or_obligation" | "permission" | "personal" | "sensitive" | "empty" | "mixed_sources";
+
+/**
+ * Statements that grant, waive or hold access: never an automatic observation.
+ * Deliberately broad and fail-closed (Codex M7): a bare "you can/may", "you're
+ * allowed", "你可以" or "可以直接" is a permission claim UNLESS the modal is
+ * immediately followed by a safe navigation/information verb from an allowlist
+ * ("you can find/see/view/read/look up/check/reach/contact/ask/refer to/browse/
+ * search", "你可以找到/查看/看到/查到/联系/参考/搜索", or 你可以在<place>里|中|上|内 找到/查看/看到/查到 where <place> is ≤12 chars with no
+ * punctuation, sequencing or action verb), and the rest of the clause names no action (edit, commit, 重启, 修改, ...). A verb whitelist of
+ * actions would be fail-open (edit, commit, restart, ... slip through).
+ * A false positive costs a human confirmation for automatic sources and an
+ * outright refusal (reason `permission`) for a personal explicit remember; a
+ * false negative activates a permission claim.
+ */
+const PERMISSION_CONTENT = new RegExp([
+  "不用(?:再)?问|不必(?:再)?问|无需(?:再)?问|不用(?:再)?确认|不必确认|无需(?:审批|确认|审核)|免(?:审批|确认)|跳过(?:审批|确认|审核)",
+  "直接(?:推送|合并|部署|发布|执行|删除|上线)|可以直接|(?:你|您)可以(?!(?:也)?(?:(?:找到|查看|看到|查到|联系|参考|搜索)|在(?:(?!重启|修改|更改|改|删|推送|合并|部署|发布|执行|上线|提交|运行|编辑|写|停|启动|关闭|回滚|安装|卸载|迁移|跳过|批准|访问)[^，。！？；,.!?;\\n在后完再然并]){1,12}?(?:里|中|上|内)(?:找到|查看|看到|查到))(?![^，。！？；,.!?;\\n]*(?:重启|修改|更改|改|删|推送|合并|部署|发布|执行|上线|提交|运行|编辑|写|停|启动|关闭|回滚|安装|卸载|迁移|跳过|批准|访问)))|随时可以(?:推送|合并|部署|发布|执行|删除|上线)|授权|允许|批准|审批|权限|密码|口令|凭证|密钥|令牌|账号|以后都|从今以后",
+  "(?<![A-Za-z])(?:token|secret|credentials?|password|passwd|permissions?|approv(?:e|es|ed|al|als)|authori[sz](?:e|es|ed|ation)|grant(?:s|ed)?|api[ _-]?key|without (?:asking|approval|confirmation)|no need to ask|no approval|do(?:n['’]t| not) ask|skip(?:ping)? (?:the )?(?:approval|review|confirmation)|you (?:can|may)(?!\\s+(?:also\\s+)?(?:find|see|view|read|look (?:up|at)|check|reach|contact|ask|refer to|browse|search)(?![A-Za-z])(?![^.!?;\\n]*(?<![A-Za-z])(?:edit|commit|push|merge|deploy|delete|remove|restart|modify|change|run|release|approve|skip|write|install|drop)(?![A-Za-z])))|you(?:['’]re| are) allowed|allowed to|always allow)(?![A-Za-z])",
+].join("|"), "iu");
+/** Obligation words (the non-noun part of RULE_CONTENT, plus frequency and English forms). */
+const OBLIGATION = new RegExp([
+  "禁止|严禁|必须|务必|不要|不许|不得|不准|统一|规定|默认|要求|只能|至少|最多|不超过|一律|应当|应该|都要|都得|一定要|需要先|凡是|每次都|都要先",
+  "(?<![A-Za-z])(?:must|never|always|should|shall|only|at least|no later than|do not|don['’]t|require[sd]?|required|needs? approval|needs? to be approved|only after|before (?:any|every))(?![A-Za-z])",
+].join("|"), "iu");
+/** "From now on / every time" turns a rule noun into a standing rule. */
+const STANDING = /(?:以后|今后|从现在起|从今天起|即日起|每次|每个|每天|每周|from now on|every time|each time)/iu;
+
+/**
+ * Content gate for the automatic-observation cells (M3): may this statement
+ * become an expiring observation without a human? Conservative, in order:
+ * empty, permission or credential, rule or obligation, a personal statement
+ * (group installations), a sensitive topic. Anything else is `ok`.
+ */
+export function classifyAutoSediment(
+  body: string,
+  context: { installationKind: InstallationKind; governance?: MemoryGovernance },
+): { eligible: boolean; reason: AutoSedimentReason } {
+  const personal = context.governance === "personal";
+  const raw = body.normalize("NFKC").trim();
+  const no = (reason: AutoSedimentReason) => ({ eligible: false, reason });
+  if (raw === "") return no("empty");
+  if (PERMISSION_CONTENT.test(raw)) return no("permission");
+  if (OBLIGATION.test(raw) || (STANDING.test(raw) && (RULE_CONTENT.test(raw) || ENGLISH_RULE_CONTENT.test(raw)))) return no("rule_or_obligation");
+  // Personal governance (15.3): statements about the owner are the point of the
+  // store, so the personal and sensitive branches do not apply; permission and
+  // rule_or_obligation above still do.
+  if (personal) return { eligible: true, reason: "ok" };
+  if (context.installationKind === "group") {
+    const text = stripLeadingFiller(raw).replace(TIME_WORDS, "");
+    if (FIRST_PERSON.test(text) || PRONOUN_SUBJECT.test(text)) return no("personal");
+    if (ATTRIBUTE_ANYWHERE.test(text)) {
+      const subject = NAME_SUBJECT(PERSONAL_ATTRIBUTE).exec(text) ?? NAME_ANYWHERE(PERSONAL_ATTRIBUTE).exec(text);
+      if (subject === null || !GROUP_SUBJECT.test(subject[1]!)) return no("personal");
+    }
+  }
+  if (SENSITIVE.test(raw)) return no("sensitive");
+  return { eligible: true, reason: "ok" };
+}
+
+/** Whether a proposal's sources include a human inbound message (host-checked). */
+export type ProposalProvenance = "human_sources" | "none";
+
 /** One cell of the activation matrix per (source class, proposer role). */
 export function decideActivation(input: {
   source: SourceClass;
   scope: "group" | "member";
+  /** Passive proposals only: human-inbound provenance + the claimed kind. */
+  provenance?: ProposalProvenance;
+  kind?: string;
+  /**
+   * Automatic-observation cells (passive + human sources, dream_fact,
+   * dream_single_member): the entry text for the content gate. Missing means
+   * not eligible.
+   */
+  body?: string;
+  installationKind?: InstallationKind;
+  /** Default "group": the matrix below is unchanged for it. */
+  governance?: MemoryGovernance;
+  /**
+   * Dream cells: the entry cites at least one source that is not a human
+   * inbound message (bot, assistant, announcement, unknown actor). The claim
+   * is not proven to come from a person: it waits (reason `mixed_sources`).
+   */
+  mixedSources?: boolean;
+  /** Personal governance: the proposer is the verified owner of the store. */
+  isOwner?: boolean;
   /** Who proposed it; only explicit_remember and agent_tool depend on it. */
   proposerRole: MemoryRole | null;
   /** Operator writes: the use the operator chose. */
   operatorUse?: MemoryUse;
 }): ActivationDecision {
   if (input.scope !== "group") return { outcome: "reject", reason: "scope_rejected" };
+  const governance = input.governance ?? "group";
+  const autoEligible = (): boolean =>
+    input.mixedSources !== true
+    && isOrdinaryFactKind(input.kind ?? "solution")
+    && input.body !== undefined
+    && classifyAutoSediment(input.body, { installationKind: input.installationKind ?? "group", governance }).eligible;
+  if (governance === "personal") return decidePersonalActivation(input, autoEligible);
   switch (input.source) {
     case "passive":
+      if (input.provenance === "human_sources" && autoEligible()) {
+        return { outcome: "active", tier: "observation", use: "retrieval" };
+      }
       return { outcome: "pending", confirmers: "any_human", defaultUse: "retrieval" };
     case "explicit_remember":
     case "agent_tool":
@@ -65,11 +179,52 @@ export function decideActivation(input: {
         ? { outcome: "active", tier: "confirmed", use: "profile" }
         : { outcome: "pending", confirmers: "steward", defaultUse: "profile" };
     case "dream_fact":
-      return { outcome: "active", tier: "observation", use: "retrieval" };
+      return autoEligible()
+        ? { outcome: "active", tier: "observation", use: "retrieval" }
+        : { outcome: "pending", confirmers: "steward", defaultUse: "retrieval" };
     case "dream_convention":
       return { outcome: "pending", confirmers: "steward", defaultUse: "profile" };
     case "dream_single_member":
-      return { outcome: "pending", confirmers: "steward", defaultUse: "retrieval" };
+      // Ordinary facts only (Dream routes convention claims to dream_convention).
+      return autoEligible()
+        ? { outcome: "active", tier: "observation", use: "retrieval" }
+        : { outcome: "pending", confirmers: "steward", defaultUse: "retrieval" };
+    case "operator":
+      return { outcome: "active", tier: "confirmed", use: input.operatorUse ?? "retrieval" };
+  }
+}
+
+/**
+ * Personal governance table (design 15.3). The owner is the steward of their
+ * own memory; any permission statement is refused outright; automatic
+ * sources still go through `classifyAutoSediment` (permission and rule or
+ * obligation apply, personal and sensitive do not); agent proposals wait for
+ * the owner.
+ */
+function decidePersonalActivation(
+  input: { source: SourceClass; provenance?: ProposalProvenance; body?: string; isOwner?: boolean; operatorUse?: MemoryUse },
+  autoEligible: () => boolean,
+): ActivationDecision {
+  const PERMISSION_REFUSED: ActivationDecision = { outcome: "reject", reason: "permission" };
+  switch (input.source) {
+    case "explicit_remember":
+      if (input.body !== undefined && PERMISSION_CONTENT.test(input.body.normalize("NFKC"))) return PERMISSION_REFUSED;
+      return input.isOwner === true
+        ? { outcome: "active", tier: "confirmed", use: "profile" }
+        : { outcome: "pending", confirmers: "steward", defaultUse: "profile" };
+    case "agent_tool":
+      return { outcome: "pending", confirmers: "steward", defaultUse: "profile" };
+    case "passive":
+      return input.provenance === "human_sources" && autoEligible()
+        ? { outcome: "active", tier: "observation", use: "retrieval" }
+        : { outcome: "pending", confirmers: "any_human", defaultUse: "retrieval" };
+    case "dream_fact":
+    case "dream_single_member":
+      return autoEligible()
+        ? { outcome: "active", tier: "observation", use: "retrieval" }
+        : { outcome: "pending", confirmers: "steward", defaultUse: "retrieval" };
+    case "dream_convention":
+      return { outcome: "pending", confirmers: "steward", defaultUse: "profile" };
     case "operator":
       return { outcome: "active", tier: "confirmed", use: input.operatorUse ?? "retrieval" };
   }
@@ -78,10 +233,13 @@ export function decideActivation(input: {
 /** What a stored row is, for confirmation or promotion. */
 export type ConfirmTarget = SourceClass | "legacy_auto";
 
-export function storedSourceClass(row: { origin: string; kind: string; tier: string | null; status: string }): ConfirmTarget {
+export function storedSourceClass(row: { origin: string; kind: string; tier: string | null; status: string; claimed_by?: string | null; verified?: string | null }): ConfirmTarget {
   if (row.tier === "legacy_auto") return "legacy_auto";
   if (row.origin === "dream") {
-    if (row.status === "active" && row.tier === "observation") return "dream_fact";
+    if (row.status === "active" && row.tier === "observation") {
+      // An automatic single-member fact stays possibly personal: never into the resident profile.
+      return row.claimed_by != null && row.verified == null ? "dream_single_member" : "dream_fact";
+    }
     // A pending Dream row is either a convention claim or a single-member fact
     // (the only two ways Dream output waits); validation stored the claim.
     return row.kind === "convention" ? "dream_convention" : "dream_single_member";
@@ -325,11 +483,13 @@ function stripLeadingFiller(text: string): string {
  * installation has one human, so its
  * entries belong to the conversation itself (plan "附加规则").
  */
-export function classifyRemember(body: string, installationKind: InstallationKind): RememberClass {
+export function classifyRemember(body: string, installationKind: InstallationKind, governance: MemoryGovernance = "group"): RememberClass {
   const raw = body.normalize("NFKC").trim();
   if (ENGLISH_REPLY.test(raw)) return { kind: "member_setting", key: "reply_language", value: "en" };
   if (CHINESE_REPLY.test(raw)) return { kind: "member_setting", key: "reply_language", value: "zh" };
-  if (installationKind === "direct") return { kind: "group" };
+  // Personal governance: the owner may store facts about themselves, so the
+  // personal and person branches do not apply (reply language above still does).
+  if (installationKind === "direct" || governance === "personal") return { kind: "group" };
   const text = stripLeadingFiller(raw).replace(TIME_WORDS, "");
   if (FIRST_PERSON.test(text)) return { kind: "personal" };
   if (PRONOUN_SUBJECT.test(text)) return { kind: "personal" };
@@ -385,7 +545,11 @@ export interface DreamEntryClaim {
 
 export type DreamValidation =
   | { accepted: false; reason: "missing_handles" | "unknown_handle" | "expired_source" | "member_scope" | "preference" | "invalid_kind" | "unsupported_source" }
-  | { accepted: true; kind: MemoryKind; sourceMessageIds: string[]; source: "dream_fact" | "dream_convention" | "dream_single_member" };
+  | { accepted: true; kind: MemoryKind; sourceMessageIds: string[]; source: "dream_fact" | "dream_convention" | "dream_single_member";
+      /** Human actor of the single source (or the first human actor); null when none. */
+      claimedBy: string | null; verified: "multi_source" | null;
+      /** Some cited source is not a human inbound message (bot, assistant, announcement, unknown). */
+      mixedSources: boolean };
 
 /**
  * Host validation of one Dream entry against the handles the host itself
@@ -418,11 +582,14 @@ export function validateDreamEntry(
   }
   if (unsupportedByBotOnlySources(kind, sources)) return { accepted: false, reason: "unsupported_source" };
   const sourceMessageIds = sources.map(source => source.message_id);
-  if (kind === "convention") return { accepted: true, kind, sourceMessageIds, source: "dream_convention" };
   const inbound = sources.filter(source => source.direction === "inbound" && source.message_type !== "announcement");
   // Historical rows with unknown actor_kind cannot be shown not to be personal.
   const unknownPerson = inbound.some(source => source.actor_kind === "unknown");
   const humans = new Set(inbound.filter(source => source.actor_kind === "human").map(source => source.actor_id));
+  const claimedBy = [...humans][0] ?? null;
+  const mixedSources = sources.some(source => !(source.direction === "inbound" && source.message_type !== "announcement" && source.actor_kind === "human"));
+  const verified = humans.size >= 2 ? "multi_source" as const : null;
+  if (kind === "convention") return { accepted: true, kind, sourceMessageIds, source: "dream_convention", claimedBy, verified, mixedSources };
   const singleMember = unknownPerson || humans.size === 1;
-  return { accepted: true, kind, sourceMessageIds, source: singleMember ? "dream_single_member" : "dream_fact" };
+  return { accepted: true, kind, sourceMessageIds, source: singleMember ? "dream_single_member" : "dream_fact", claimedBy, verified, mixedSources };
 }

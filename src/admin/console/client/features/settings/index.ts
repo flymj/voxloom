@@ -1,14 +1,16 @@
 import type { FeatureContext, FeaturePage } from "../types.ts";
-import { button, check, el, note, sectionHeading, status, tableScroll } from "../../ui/dom.ts";
+import { button, check, el, field, input, note, sectionHeading, select, status, tableScroll } from "../../ui/dom.ts";
 import { createFeatureForm, type FeatureFormDefinition, type FormValues } from "../../ui/feature-form.ts";
 import { createSecondaryPanel } from "../../ui/secondary-panel.ts";
 import { ApiError } from "../../core/errors.ts";
 import { providerLabel } from "../../ui/provider-label.ts";
+import { describeError, drawer, pageShell, statusBadge, type Drawer } from "../../ui/index.ts";
+import { secretRow, secretState, type SecretState } from "./secret-row.ts";
 
 type Provider = { label: string; base_url: string; api_format: string; credential_status: string; shared: boolean };
 type Model = { provider: string; model: string; label: string; api_format: string; capabilities?: string[]; coding_ready: boolean; shared: boolean; capability_checks: RecordValue };
 type RecordValue = Record<string, unknown>;
-type Category = "models" | "settings";
+type Category = "models" | "settings" | "web" | "account";
 type ImportModel = { modelId: string; upstreamModel: string; label: string };
 type ImportPlan = { providerId: string; token: string; epoch: number; missing: ImportModel[]; selected: Set<string>; used: boolean; controls: HTMLFieldSetElement };
 const record = (value: unknown): RecordValue => typeof value === "object" && value !== null && !Array.isArray(value) ? value as RecordValue : {};
@@ -22,6 +24,10 @@ function checkedState(checks: RecordValue): TestState {
   if (["connectivity", "streaming", "tool_call"].every(key => checks[key] === "passed")) return "passed";
   return Object.values(checks).some(value => value === "passed") ? "failed" : "untested";
 }
+const HAS_CJK = /[㐀-鿿]/u;
+/** Chinese reason for a failed action: ApiError text goes through describeError, anything else uses the fixed fallback. */
+const reason = (error: unknown, fallback: string) => error instanceof ApiError ? describeError(error).message : fallback;
+function validQca(raw: string) { if (!raw) return true; try { const url = new URL(raw); return url.protocol === "https:" && !url.username && !url.password && !url.search && !url.hash; } catch { return false; } }
 const formats: Array<[string, string]> = [["openai", "OpenAI 兼容"], ["openai-responses", "OpenAI Responses"], ["anthropic", "Anthropic"]];
 function endpoint(value: unknown) {
   const raw = string(value); if (!raw) return "";
@@ -30,23 +36,25 @@ function endpoint(value: unknown) {
 }
 
 export function createSettingsPage(ctx: FeatureContext): FeaturePage {
-  const node = el("section", "page"), header = el("header", "page-head"), tabs = el("div", "table-toolbar"), content = el("div"), editor = el("div"), report = el("section", "panel"), message = status();
+  const node = el("section", "page settings-page"), tabs = el("div", "vs-tabs"), content = el("div"), editor = el("div"), formHost = el("div", "acct-inline-form"), report = el("section", "panel"), message = status();
   node.dataset.design = "v2";
   const testPanel = createSecondaryPanel({ title: "模型测试" });
   const testResults = new Map<string, TestState>();
-  let testingModel: string | undefined;
-  const titleWrap = el("div"), titleLine = el("div", "title-line");
-  titleLine.append(el("h1", "", "设置"));
-  titleWrap.append(titleLine, note("模型目录与高级运行参数；凭据只写不回显。个人身份与授权请前往我的账号。"));
-  header.append(titleWrap);
-  node.append(header, tabs, message, content, editor, report); report.hidden = true;
+  let testingModel: string | undefined, updatedAt: number | null = null;
+  // 重新读取 is the refresh icon beside the title (spec §3); the personal account lives in the avatar menu.
+  // R9: a participant's 设置 is 模型 / 联网搜索 key / 帐号 (密码, 钉钉身份); the platform parameters live on the operator's 平台设置.
+  const operatorPage = ctx.session.operator === true;
+  const shell = pageShell({ title: operatorPage ? "平台设置" : "设置", subtitle: operatorPage ? "平台模型目录、运行参数与集成；凭据只写不回显。" : "模型、联网搜索密钥与帐号；凭据只写不回显。", refresh: { onClick: () => { void refresh(); }, updatedAt: () => updatedAt } });
+  tabs.setAttribute("role", "tablist");
+  node.append(shell.el, tabs, message, content, editor, report); report.hidden = true;
   let category: Category = "models", disposed = false, loading = false, acting = false, switching = false, locked = false;
   let loadEpoch = 0, actionEpoch = 0, editorEpoch = 0, reportEpoch = 0;
   let importPlan: ImportPlan | undefined;
-  let providers: Record<string, Provider> = {}, catalog: Record<string, Model> = {}, settings: RecordValue = {}, knowloom: RecordValue = {};
+  let providers: Record<string, Provider> = {}, catalog: Record<string, Model> = {}, settings: RecordValue = {}, knowloom: RecordValue = {}, integrations: RecordValue = {};
+  let panel: Drawer | undefined;
   let form: ReturnType<typeof createFeatureForm> | undefined;
   const identity = ctx.session.user?.userId, operator = ctx.session.operator;
-  function dispose() { disposed = true; loadEpoch++; actionEpoch++; clearForm(); clearReport(); providers = {}; catalog = {}; settings = {}; knowloom = {}; testResults.clear(); node.replaceChildren(); }
+  function dispose() { disposed = true; loadEpoch++; actionEpoch++; clearForm(); clearReport(); providers = {}; catalog = {}; settings = {}; knowloom = {}; integrations = {}; testResults.clear(); shell.dispose(); node.replaceChildren(); }
   function current() {
     if (disposed) return false;
     if (!ctx.isCurrent() || identity !== ctx.session.user?.userId || operator !== ctx.session.operator) { dispose(); return false; }
@@ -54,7 +62,7 @@ export function createSettingsPage(ctx: FeatureContext): FeaturePage {
   }
   const busy = () => loading || acting || switching || !!form?.isBusy();
   function guard(epoch?: number) { ctx.guard(); if (!current() || (epoch !== undefined && epoch !== editorEpoch)) throw new DOMException("页面已失效", "AbortError"); }
-  function clearForm() { editorEpoch++; form?.dispose(); form = undefined; editor.replaceChildren(); }
+  function clearForm() { editorEpoch++; const old = panel; panel = undefined; form?.dispose(); form = undefined; editor.replaceChildren(); formHost.replaceChildren(); old?.close(); }
   function clearReport() {
     reportEpoch++; testPanel.close();
     if (importPlan) { importPlan.token = ""; importPlan.used = true; importPlan.selected.clear(); importPlan.controls.disabled = true; }
@@ -76,7 +84,9 @@ export function createSettingsPage(ctx: FeatureContext): FeaturePage {
   }
   async function confirm(impact: string) { return await ctx.dialogs.ask("确认设置操作", impact, [["cancel", "取消"], ["yes", "确认"]] as const, "cancel") === "yes"; }
   async function write(path: string, body: object, method: "POST" | "PUT" | "PATCH", epoch: number, impact?: string) {
-    guard(epoch); if (locked) throw new ApiError(0, "reload_required", "上次操作结果未确认，请先重新读取；不会自动重发。");
+    guard(epoch);
+    // Platform parameters (/settings) are never sent from a participant console.
+    if (!operator && path === "/settings") throw new ApiError(0, "operator_required", "该设置仅平台操作者可修改。"); if (locked) throw new ApiError(0, "reload_required", "上次操作结果未确认，请先重新读取；不会自动重发。");
     if (impact && !await confirm(impact)) throw new ApiError(0, "cancelled", "已取消，输入的密钥已清空。");
     guard(epoch);
     try { return await ctx.request(path, { method, body }); }
@@ -90,31 +100,52 @@ export function createSettingsPage(ctx: FeatureContext): FeaturePage {
       knowloom = { endpoint: endpoint(data.endpoint), reachable: data.reachable === true, serverName: string(data.serverName), serverVersion: string(data.serverVersion), tools: strings(data.tools), detail };
     } catch { if (current() && ticket === loadEpoch) knowloom = { reachable: false, detail: "连接检测失败，请重新测试。" }; }
   }
+  async function readIntegrations(ticket: number) {
+    const data = record(await ctx.request("/integrations"));
+    if (!current() || ticket !== loadEpoch) return;
+    // Keep only the safe DTO: no returned credential or authenticated URL becomes page state.
+    const address = string(data.qcaEndpoint);
+    integrations = { qcaEndpoint: validQca(address) ? address : "", qcaToken: secretState(data, "qcaToken"), exaApiKey: secretState(data, "exaApiKey"), braveApiKey: secretState(data, "braveApiKey") };
+  }
   async function load(renderPage = true) {
     if (!current()) return;
     const ticket = ++loadEpoch, target = category; loading = true;
     try {
-      const data = record(await ctx.request("/" + target));
-      if (!current() || ticket !== loadEpoch || target !== category) return;
       if (target === "models") {
+        const data = record(await ctx.request("/models"));
+        if (!current() || ticket !== loadEpoch || target !== category) return;
         providers = Object.fromEntries(Object.entries(record(data.providers)).map(([id, value]) => { const p = record(value); return [id, { label: string(p.label), base_url: p.shared === true ? "" : string(p.base_url), api_format: string(p.api_format), credential_status: string(p.credential_status), shared: p.shared === true }]; }));
         catalog = Object.fromEntries(Object.entries(record(data.catalog)).map(([id, value]) => { const m = record(value); return [id, { provider: string(m.provider), model: string(m.model), label: string(m.label), api_format: string(m.api_format), ...(Array.isArray(m.capabilities) ? { capabilities: strings(m.capabilities) } : {}), capability_checks: record(m.capability_checks), coding_ready: m.coding_ready === true, shared: m.shared === true || providers[string(m.provider)]?.shared === true }]; }));
       } else {
-        // Authenticated URLs are write-only drafts, never retained in page state.
-        settings = { schemaVersion: data.schemaVersion, webAccessEnabled: data.webAccessEnabled === true, endpoint: endpoint(data.knowloomMcpUrl), maxConcurrentInbox: data.maxConcurrentInbox, codingBriefTimeoutMs: data.codingBriefTimeoutMs, codingBriefSettlementMarginMs: data.codingBriefSettlementMarginMs, workspaceWriteWithoutSandbox: data.workspaceWriteWithoutSandbox === true, workspaceSandbox: string(data.workspaceSandbox) };
-        await readKnowloom(ticket);
+        // Only the operator's tabs read /settings; a participant's web tab only needs its own credentials.
+        if (operator && (target === "settings" || target === "web")) {
+          const data = record(await ctx.request("/settings"));
+          if (!current() || ticket !== loadEpoch || target !== category) return;
+          // Authenticated URLs are write-only drafts, never retained in page state.
+          settings = { schemaVersion: data.schemaVersion, webAccessEnabled: data.webAccessEnabled === true, endpoint: endpoint(data.knowloomMcpUrl), knowloomConfigured: string(data.knowloomMcpUrl).trim().length > 0, maxConcurrentInbox: data.maxConcurrentInbox, codingBriefTimeoutMs: data.codingBriefTimeoutMs, codingBriefSettlementMarginMs: data.codingBriefSettlementMarginMs, workspaceWriteWithoutSandbox: data.workspaceWriteWithoutSandbox === true, workspaceSandbox: string(data.workspaceSandbox), autoProvisionEnabled: record(data.dingtalkAutoProvision).enabled !== false, autoProvisionCap: typeof record(data.dingtalkAutoProvision).maxAccountsPerCorp === "number" ? record(data.dingtalkAutoProvision).maxAccountsPerCorp : null, isolationMode: record(data.isolation).mode === "dedicated_executors" ? "dedicated_executors" : "shared_host", isolationLocalExecution: record(data.isolation).localExecution === "disabled" ? "disabled" : "allowed", gitHosts: strings(data.gitHosts), repoCacheMaxBytes: typeof record(data.repoCache).maxBytes === "number" ? record(data.repoCache).maxBytes : null, repoCacheMaxAgeDays: typeof record(data.repoCache).maxAgeDays === "number" ? record(data.repoCache).maxAgeDays : null };
+        }
+        if (target === "account") { /* static links to 我的账号 */ }
+        else if (operator ? target === "settings" : target === "web") { await readIntegrations(ticket); if (!current() || ticket !== loadEpoch || target !== category) return; }
+        if (operator && target === "settings") await readKnowloom(ticket);
       }
       if (!current() || ticket !== loadEpoch || target !== category) return;
-      locked = false; message.textContent = ""; if (renderPage) render();
+      locked = false; message.textContent = ""; updatedAt = Date.now(); shell.tick(); if (renderPage) render();
     } catch { if (current() && ticket === loadEpoch) { locked = true; message.textContent = "设置读取失败，请重新读取。"; } throw new Error("读取失败"); }
     finally { if (ticket === loadEpoch) loading = false; }
   }
-  function open(definition: FeatureFormDefinition) {
+  /** Mounts the form in a right-side drawer (spec §3), or inline in `formHost` for always-visible settings. */
+  function open(definition: FeatureFormDefinition, inline = false) {
     const epoch = editorEpoch; let completed = false;
     // Completion can replace the editor without cancelling save-and-leave.
-    form = createFeatureForm({ ...ctx, isCurrent: () => current() && (completed || epoch === editorEpoch), guard: () => guard(epoch) }, { ...definition, async onSaved() {
+    const built = createFeatureForm({ ...ctx, isCurrent: () => current() && (completed || epoch === editorEpoch), guard: () => guard(epoch) }, { ...definition, autoScroll: false, async onSaved() {
       await load(false); if (!current() || epoch !== editorEpoch) return; completed = true; clearForm(); render();
-    } }); editor.append(form.node);
+    } });
+    form = built;
+    if (inline) { formHost.append(built.node); return; }
+    const own: Drawer = drawer({ title: definition.title, width: 520,
+      confirmClose: async () => !built.isBusy() && (built.isDirty() ? await built.beforeLeave() : true),
+      onClose: () => { if (panel !== own) return; panel = undefined; if (form === built) { built.dispose(); form = undefined; editorEpoch++; } if (current()) render(); } });
+    panel = own; own.body.append(built.node);
   }
   function providerForm(id?: string) {
     if (id !== undefined && !Object.hasOwn(providers, id)) { message.textContent = "供应商目标已变化：" + id + " 已不存在，请重新读取。"; return; }
@@ -155,20 +186,46 @@ export function createSettingsPage(ctx: FeatureContext): FeaturePage {
       await write("/models/" + encodeURIComponent(id ?? text(v, "modelId")), { providerId: text(v, "providerId"), upstreamModel: text(v, "upstreamModel"), label: text(v, "label"), ...(v.apiFormat ? { apiFormat: text(v, "apiFormat") } : {}), capabilities: JSON.parse(text(v, "capabilities")) as string[] }, "PUT", epoch);
     } });
   }
+  /** 群聊并发数 (and, for the platform operator only, the coding-brief timing) as one inline form. */
   function settingsForm() {
     const epoch = editorEpoch;
-    open({ id: "settings", title: "运行设置", fields: [
-      { key: "knowloomMcpUrl", label: "新的 KnowLoom MCP 地址", kind: "password", hint: "可填写含认证的地址；只写不回显。空白保留，使用单独按钮清除地址。最多 2000 字符。" },
+    const brief: Array<[string, number, number]> = operator ? [["codingBriefTimeoutMs", 1000, 300000], ["codingBriefSettlementMarginMs", 0, 60000]] : [];
+    open({ id: "settings", title: "并发与编程简报", fields: [
       { key: "maxConcurrentInbox", label: "群聊并发数", kind: "number", required: true, min: "1", max: "32", step: "1", hint: "立即生效；同一人的连续提问仍按顺序处理。" },
-      { key: "codingBriefTimeoutMs", label: "编程简报超时（毫秒）", kind: "number", required: true, min: "1000", max: "300000", step: "1" },
-      { key: "codingBriefSettlementMarginMs", label: "编程简报结算余量（毫秒）", kind: "number", required: true, min: "0", max: "60000", step: "1" },
-    ], initial: { maxConcurrentInbox: String(settings.maxConcurrentInbox ?? ""), codingBriefTimeoutMs: String(settings.codingBriefTimeoutMs ?? ""), codingBriefSettlementMarginMs: String(settings.codingBriefSettlementMarginMs ?? "") }, validate(v) {
-      for (const [key, min, max] of [["maxConcurrentInbox", 1, 32], ["codingBriefTimeoutMs", 1000, 300000], ["codingBriefSettlementMarginMs", 0, 60000]] as const) { const n = Number(v[key]); if (!Number.isInteger(n) || n < min || n > max) return "请按字段范围填写整数。"; }
-      return text(v, "knowloomMcpUrl").length > 2000 ? "MCP 地址不能超过 2000 字符。" : null;
+      ...(operator ? [
+        { key: "codingBriefTimeoutMs", label: "编程简报超时（毫秒）", kind: "number" as const, required: true, min: "1000", max: "300000", step: "1" },
+        { key: "codingBriefSettlementMarginMs", label: "编程简报结算余量（毫秒）", kind: "number" as const, required: true, min: "0", max: "60000", step: "1" },
+      ] : []),
+    ], initial: { maxConcurrentInbox: String(settings.maxConcurrentInbox ?? ""), ...(operator ? { codingBriefTimeoutMs: String(settings.codingBriefTimeoutMs ?? ""), codingBriefSettlementMarginMs: String(settings.codingBriefSettlementMarginMs ?? "") } : {}) }, validate(v) {
+      for (const [key, min, max] of [["maxConcurrentInbox", 1, 32] as [string, number, number], ...brief]) { const n = Number(v[key]); if (!Number.isInteger(n) || n < min || n > max) return "请按字段范围填写整数。"; }
+      return null;
     }, async submit(v) {
-      await write("/settings", { maxConcurrentInbox: Number(v.maxConcurrentInbox), codingBriefTimeoutMs: Number(v.codingBriefTimeoutMs), codingBriefSettlementMarginMs: Number(v.codingBriefSettlementMarginMs), ...(text(v, "knowloomMcpUrl") ? { knowloomMcpUrl: text(v, "knowloomMcpUrl") } : {}) }, "PATCH", epoch);
+      await write("/settings", { maxConcurrentInbox: Number(v.maxConcurrentInbox), ...(operator ? { codingBriefTimeoutMs: Number(v.codingBriefTimeoutMs), codingBriefSettlementMarginMs: Number(v.codingBriefSettlementMarginMs) } : {}) }, "PATCH", epoch);
+    } }, true);
+  }
+  /** One write-only value in a drawer: 配置 / 轮换. Blank is rejected; the value never comes back. */
+  function secretForm(spec: { id: string; title: string; key: string; label: string; kind: "password" | "url"; hint: string; path: "/settings" | "/integrations"; impact?: string; initial?: string; check?: (value: string) => string | null; max: number }) {
+    const epoch = editorEpoch;
+    open({ id: spec.id, title: spec.title, saveLabel: "保存", fields: [{ key: "value", label: spec.label, kind: spec.kind, required: true, hint: spec.hint }], initial: { value: spec.initial ?? "" }, validate(v) {
+      const value = spec.kind === "url" ? text(v, "value") : String(v.value);
+      if (!value.trim()) return "请填写" + spec.label + "。";
+      if (value.length > spec.max) return "内容超过长度限制。";
+      return spec.check?.(value) ?? null;
+    }, async submit(v) {
+      await write(spec.path, { [spec.key]: spec.kind === "url" ? text(v, "value") : String(v.value) }, "PATCH", epoch, spec.impact);
     } });
   }
+  async function clearValue(path: "/settings" | "/integrations", key: string, impact: string) {
+    await transition(async () => {
+      const epoch = editorEpoch; acting = true;
+      try {
+        await write(path, { [key]: "" }, "PATCH", epoch, impact);
+        guard(epoch); await load(false); guard(epoch); render();
+      } catch (error) { if (current()) { message.textContent = reason(error, "清除结果未确认，请重新读取。"); render(); } }
+      finally { acting = false; }
+    });
+  }
+  const reconnect = "后台会重新连接，可能中断正在执行的任务。";
   const privateProvider = (id: string) => Object.hasOwn(providers, id) && !providers[id]!.shared;
   const currentReport = (epoch: number) => current() && category === "models" && epoch === reportEpoch;
   const currentPlan = (plan: ImportPlan) => currentReport(plan.epoch) && importPlan === plan && privateProvider(plan.providerId);
@@ -247,14 +304,14 @@ export function createSettingsPage(ctx: FeatureContext): FeaturePage {
       }
     } finally { acting = false; if (currentPlan(plan) && !plan.used) plan.controls.disabled = false; }
   }
-  async function importProvider(id: string, epoch: number) {
+  async function importProvider(id: string, epoch: number, refresh = false) {
     let displayedEpoch = reportEpoch, received = false;
     try {
       // Explicit regeneration rereads uncertain state, never replays a decision.
       if (locked) await load(false);
       guard(epoch); if (!currentReport(displayedEpoch)) return;
       if (!privateProvider(id)) { unconfirmedImport(id, "供应商已变化或由平台共享，不能执行导入。请重新读取。"); return; }
-      const response = await write("/models/providers/" + encodeURIComponent(id) + "/import", { refresh: false }, "POST", epoch);
+      const response = await write("/models/providers/" + encodeURIComponent(id) + "/import", { refresh }, "POST", epoch);
       guard(epoch); if (!currentReport(displayedEpoch)) return; received = true;
       const synced = showImportReport(id, response); displayedEpoch = reportEpoch;
       if (synced) { await load(false); guard(epoch); if (currentReport(displayedEpoch)) render(); }
@@ -284,12 +341,12 @@ export function createSettingsPage(ctx: FeatureContext): FeaturePage {
     }
     if (kind !== "test") output.append(button("关闭结果", clearReport));
   }
-  async function modelAction(kind: "provider" | "model", id: string, action: "delete" | "discover" | "import" | "test") {
+  async function modelAction(kind: "provider" | "model", id: string, action: "delete" | "discover" | "import" | "refresh" | "test") {
     if (kind === "provider" ? providers[id]?.shared : catalog[id]?.shared && action !== "test") return;
     await transition(async () => {
       const epoch = editorEpoch; acting = true; let received = false;
       try {
-        if (action === "import") { await importProvider(id, epoch); return; }
+        if (action === "import" || action === "refresh") { await importProvider(id, epoch, action === "refresh"); return; }
         const impact = action === "test" ? `确认测试模型 ${id}？此操作会实际调用模型，可能产生费用，并更新探测能力。` : action === "delete" ? `删除${kind === "provider" ? "供应商" : "模型"} ${id}？${kind === "provider" ? "名下模型和凭据将一并移除。" : "将从目录移除，影响引用此模型的 Agent。"}` : undefined;
         if (action === "test") {
           if (!await confirm(impact!)) return;
@@ -306,20 +363,10 @@ export function createSettingsPage(ctx: FeatureContext): FeaturePage {
         guard(epoch); render();
         if (action === "delete") message.textContent = "已删除。";
       } catch (error) { if (current()) {
-        message.textContent = error instanceof ApiError ? error.message : received ? "操作已返回，但重新读取失败；请核对已有结果，不要重复执行。" : "操作未完成，请重新读取并核对状态。";
+        message.textContent = reason(error, received ? "操作已返回，但重新读取失败；请核对已有结果，不要重复执行。" : "操作未完成，请重新读取并核对状态。");
         if (action === "test" && testingModel && !received) { testPanel.fill([note(id, "mono"), note("测试结果未确认，请重新读取核对；不会自动重试。", "status error")], [button("关闭结果", () => testPanel.close())]); }
       } }
       finally { acting = false; testingModel = undefined; if (current()) render(); }
-    });
-  }
-  async function clearSetting() {
-    await transition(async () => {
-      const epoch = editorEpoch; acting = true;
-      try {
-        await write("/settings", { knowloomMcpUrl: "" }, "PATCH", epoch, "确认清除当前帐号的 MCP 地址？将改用帐号知识服务。");
-        guard(epoch); await load(false); guard(epoch); render();
-      } catch (error) { if (current()) { message.textContent = error instanceof ApiError ? error.message : "清除结果未确认，请重新读取。"; render(); } }
-      finally { acting = false; }
     });
   }
   async function testConnection() {
@@ -332,7 +379,7 @@ export function createSettingsPage(ctx: FeatureContext): FeaturePage {
       try {
         await write("/settings", { workspaceWriteWithoutSandbox: next }, "PATCH", epoch, next ? "Agent 命令将以当前系统账号权限运行，可访问该账号能访问的一切。确认启用？" : undefined);
         guard(epoch); await load(false); guard(epoch); render();
-      } catch (error) { if (current()) { message.textContent = error instanceof ApiError ? error.message : "操作结果未确认，请重新读取。"; render(); } }
+      } catch (error) { if (current()) { message.textContent = reason(error, "操作结果未确认，请重新读取。"); render(); } }
       finally { acting = false; }
     });
   }
@@ -342,14 +389,99 @@ export function createSettingsPage(ctx: FeatureContext): FeaturePage {
       try {
         await write("/settings", { webAccessEnabled: next }, "PATCH", epoch, next ? "允许网页搜索和访问外网；查询可能发送至外部服务。确认启用？" : undefined);
         guard(epoch); await load(false); guard(epoch); render();
-      } catch (error) { if (current()) { message.textContent = error instanceof ApiError ? error.message : "操作结果未确认，请重新读取。"; render(); } }
+      } catch (error) { if (current()) { message.textContent = reason(error, "操作结果未确认，请重新读取。"); render(); } }
       finally { acting = false; }
     });
   }
   function webAccessRow() {
     const box = el("div", "settings-web-access");
-    box.append(check("setting-web-access", "允许网页搜索和访问外网", settings.webAccessEnabled === true, value => { void setWebAccess(value); }), note("保存后需重启服务（个人账号需重启账号工作进程）生效；钉钉会话还需在「会话 → 管理」中启用网页访问。"));
+    box.append(check("setting-web-access", "允许网页搜索和访问外网", settings.webAccessEnabled === true, value => { void setWebAccess(value); }), note("这是平台默认值，对下一次运行立即生效，无需重启；单个会话可在「会话 → 管理」中改为开启或关闭。"));
     return box;
+  }
+  async function patchAutoProvision(patch: { enabled?: boolean; maxAccountsPerCorp?: number | null }, impact?: string) {
+    await transition(async () => {
+      const epoch = editorEpoch; acting = true;
+      try {
+        await write("/settings", { dingtalkAutoProvision: patch }, "PATCH", epoch, impact);
+        guard(epoch); await load(false); guard(epoch); render();
+      } catch (error) { if (current()) { message.textContent = reason(error, "操作结果未确认，请重新读取。"); render(); } }
+      finally { acting = false; }
+    });
+  }
+  /** R2: operator row — DingTalk staff identities become accounts on first contact; the cap limits auto-created accounts per corporation. */
+  function autoProvisionRow() {
+    const box = el("div", "settings-auto-provision");
+    box.append(check("setting-dingtalk-auto-provision", "钉钉企业成员首次联系机器人时自动创建帐号", settings.autoProvisionEnabled !== false,
+      value => { void patchAutoProvision({ enabled: value }, value ? undefined : "关闭后，尚无帐号的钉钉成员将回到引导注册；已有帐号不受影响。确认关闭？"); }));
+    const cap = input("setting-auto-provision-cap", typeof settings.autoProvisionCap === "number" ? String(settings.autoProvisionCap) : "");
+    cap.inputMode = "numeric"; cap.placeholder = "不限制";
+    box.append(field("每个企业最多自动创建的帐号数", cap, "留空表示不限制；只统计自动创建的帐号，已有帐号和跨连接关联不受影响。"),
+      button("保存上限", () => {
+        const text = cap.value.trim();
+        if (text !== "" && !/^[1-9][0-9]{0,6}$/u.test(text)) { message.textContent = "上限须为正整数，或留空表示不限制。"; return; }
+        void patchAutoProvision({ maxAccountsPerCorp: text === "" ? null : Number(text) });
+      }),
+      note("仅企业成员（staff）会自动建号；非企业身份和缺少企业信息的发送者仍按原流程处理。修改后立即生效。"));
+    return box;
+  }
+  /** R7: operator row — the isolation mode and local execution. Both are read at process start by the running services, so a restart is required. */
+  function isolationRow() {
+    const box = el("div", "settings-isolation");
+    const mode = select("setting-isolation-mode", [["shared_host", "shared_host（共享主机）"], ["dedicated_executors", "dedicated_executors（专属执行服务）"]], string(settings.isolationMode) || "shared_host");
+    const local = check("setting-isolation-local-execution", "禁止管理员账号下的本机执行（localExecution=disabled）", settings.isolationLocalExecution === "disabled", () => {});
+    box.append(field("隔离模式", mode, "shared_host：所有已开通钉钉任务权限的成员在本机运行。dedicated_executors：多人部署，每次钉钉任务都要满足本机执行已禁用、Console 与接收进程已隔离、发送者有在线且通过边界验证的专属执行服务。"), local,
+      button("保存隔离设置", () => {
+        const dedicated = mode.value === "dedicated_executors", disabled = local.querySelector("input")?.checked === true;
+        const impact = "隔离设置在 serve 和 Console 重启后生效。" + (dedicated ? "dedicated_executors 下，不满足条件的钉钉任务会被拒绝。" : "") + (disabled ? " localExecution=disabled 会关闭管理员账号下的编码任务和带写权限的对话。" : "") + "确认保存？";
+        void patchIsolation({ mode: mode.value as "shared_host" | "dedicated_executors", localExecution: disabled ? "disabled" : "allowed" }, impact);
+      }),
+      note("修改后需要重启 serve 和 Console 才生效。"));
+    return box;
+  }
+  async function patchIsolation(patch: { mode: "shared_host" | "dedicated_executors"; localExecution: "allowed" | "disabled" }, impact: string) {
+    await transition(async () => {
+      const epoch = editorEpoch; acting = true;
+      try {
+        await write("/settings", { isolation: patch }, "PATCH", epoch, impact);
+        guard(epoch); await load(false); guard(epoch); render();
+      } catch (error) { if (current()) { message.textContent = reason(error, "操作结果未确认，请重新读取。"); render(); } }
+      finally { acting = false; }
+    });
+  }
+  /** R12: operator row — hosts a run's shell may clone from or push to, and the repository checkout cache limits. */
+  function gitReposRow() {
+    const box = el("div", "settings-git-hosts");
+    const hosts = input("setting-git-hosts", Array.isArray(settings.gitHosts) ? (settings.gitHosts as string[]).join(", ") : "");
+    hosts.placeholder = "github.com, gitlab.com";
+    const gib = 1024 ** 3;
+    const maxGib = input("setting-repo-cache-max-gib", typeof settings.repoCacheMaxBytes === "number" ? String(Math.round((settings.repoCacheMaxBytes as number) / gib * 100) / 100) : "");
+    const maxDays = input("setting-repo-cache-max-age-days", typeof settings.repoCacheMaxAgeDays === "number" ? String(settings.repoCacheMaxAgeDays) : "");
+    maxGib.inputMode = "decimal"; maxDays.inputMode = "numeric";
+    box.append(
+      field("允许的仓库主机（gitHosts）", hosts, "逗号分隔，最多 32 个；Agent 的 shell 只能从这些主机克隆或推送，本地路径与 file:// 不受限制。下一次运行生效。"),
+      button("保存主机", () => {
+        const list = hosts.value.split(/[,\s]+/u).map(item => item.trim().toLowerCase()).filter(Boolean);
+        if (list.length > 32 || list.some(item => !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$/u.test(item)) || new Set(list).size !== list.length) { message.textContent = "主机须为不重复的小写域名，最多 32 个。"; return; }
+        void patchSetting({ gitHosts: list }, list.length === 0 ? "清空后，Agent 的 shell 不能访问任何远程仓库主机。确认保存？" : undefined);
+      }),
+      field("仓库检出缓存上限（GiB）", maxGib, "Agent 工作目录 projects/ 下的检出总大小；超出后按最近使用从旧到新清理，有未提交改动的检出不会被清理。"),
+      field("仓库检出保留天数", maxDays, "超过天数未使用的检出会被清理（每小时检查一次）。0 表示不按时间清理。"),
+      button("保存缓存设置", () => {
+        const g = Number(maxGib.value.trim()), d = Number(maxDays.value.trim());
+        if (maxGib.value.trim() === "" || !Number.isFinite(g) || g < 0 || g > 1_000_000 || maxDays.value.trim() === "" || !Number.isInteger(d) || d < 0 || d > 36_500) { message.textContent = "请填写有效的缓存上限（GiB）和保留天数。"; return; }
+        void patchSetting({ repoCache: { maxBytes: Math.round(g * gib), maxAgeDays: d } });
+      }));
+    return box;
+  }
+  async function patchSetting(patch: Record<string, unknown>, impact?: string) {
+    await transition(async () => {
+      const epoch = editorEpoch; acting = true;
+      try {
+        await write("/settings", patch, "PATCH", epoch, impact);
+        guard(epoch); await load(false); guard(epoch); render();
+      } catch (error) { if (current()) { message.textContent = reason(error, "操作结果未确认，请重新读取。"); render(); } }
+      finally { acting = false; }
+    });
   }
   const sandboxLabels: Record<string, string> = { active: "已启用", available: "可用未启用", unavailable: "不可用", off: "未启用" };
   function workspaceWriteRow() {
@@ -359,19 +491,65 @@ export function createSettingsPage(ctx: FeatureContext): FeaturePage {
     box.append(row, note("沙箱：" + (state ?? "未知") + "。未启用沙箱时，Agent 命令将以当前系统账号权限运行；默认关闭，Agent 工作目录按只读生效。"));
     return box;
   }
-  const connection = el("section", "panel");
-  function renderStatus() { const title = el("div", "panel-title"); title.append(el("h2", "", "KnowLoom 连接状态")); connection.replaceChildren(title, note("地址：" + (string(knowloom.endpoint) || string(settings.endpoint) || "帐号知识服务")), note(knowloom.reachable ? "可连接" : "不可连接"), note("服务：" + string(knowloom.serverName) + " " + string(knowloom.serverVersion)), note("工具：" + strings(knowloom.tools).join("、")), note("详情：" + string(knowloom.detail)), button("测试连接", () => { void testConnection(); })); }
+  const connection = el("div", "acct-status");
+  /** One status line plus 测试连接 (spec §6.13); server detail text is shown only when it is plain Chinese (no English words). */
+  function renderStatus() {
+    const reachable = knowloom.reachable === true, checked = Object.keys(knowloom).length > 0, detail = string(knowloom.detail);
+    const tools = strings(knowloom.tools), server = (string(knowloom.serverName) + " " + string(knowloom.serverVersion)).trim();
+    const where = settings.knowloomConfigured === true ? "个人知识服务" : "帐号知识服务";
+    const info = !checked ? "尚未检查" : reachable ? [server, tools.length ? tools.length + " 个工具" : ""].filter(Boolean).join(" · ") : HAS_CJK.test(detail) && !/[A-Za-z]{3,}/u.test(detail) ? detail : "请检查地址或稍后重试";
+    const line = el("span", "acct-status-text", where + (info ? " · " + info : ""));
+    connection.replaceChildren(statusBadge(!checked ? "neutral" : reachable ? "ok" : "error", !checked ? "未检查" : reachable ? "可连接" : "不可连接"), line, button("测试连接", () => { void testConnection(); }));
+  }
+  const heading = (text: string) => { const h = sectionHeading(text); h.className += " acct-heading"; return h; };
+  /** 个人知识服务地址: configured state, 轮换 and 清除地址 (only when configured), then the connection status line. */
+  function knowloomBlock() {
+    const configured = settings.knowloomConfigured === true, shown = string(settings.endpoint);
+    const state: SecretState = { configured };
+    const box = el("div", "acct-block");
+    box.append(secretRow({ key: "knowloomMcpUrl", label: "个人知识服务地址", state, detail: shown && !shown.startsWith("已配置") ? shown : "", setLabel: "轮换", clearLabel: "清除地址",
+      onSet: () => { void transition(() => secretForm({ id: "knowloom-url", title: configured ? "轮换知识服务地址" : "配置知识服务地址", key: "knowloomMcpUrl", label: "新的 KnowLoom MCP 地址", kind: "password", hint: "可填写含认证的地址；只写不回显，最多 2000 字符。", path: "/settings", max: 2000 })); },
+      onClear: () => { void clearValue("/settings", "knowloomMcpUrl", "确认清除当前帐号的 MCP 地址？将改用帐号知识服务。"); } }));
+    if (!configured) box.append(note("未配置时使用帐号知识服务。"));
+    renderStatus(); box.append(connection);
+    return box;
+  }
+  function qcaBlock() {
+    const box = el("div", "acct-block");
+    const address = string(integrations.qcaEndpoint), token = (integrations.qcaToken ?? { configured: false }) as SecretState;
+    const row = el("div", "acct-secret-row"); row.dataset.secretRow = "qcaEndpoint";
+    const actions = el("span", "acct-secret-actions");
+    const edit = button(address ? "修改" : "配置", () => { void transition(() => secretForm({ id: "qca-endpoint", title: "QCA 执行器地址", key: "qcaEndpoint", label: "QCA HTTPS 地址", kind: "url", hint: "仅 HTTPS，不能含用户名、密码、查询参数或片段。", path: "/integrations", impact: "保存当前帐号的 QCA 地址？" + reconnect, initial: address, max: 2000, check: v => validQca(v) ? null : "QCA 地址必须使用 HTTPS，且不能包含认证信息、查询参数或片段。" })); });
+    edit.dataset.secretAction = "set"; actions.append(edit);
+    if (address) { const clear = button("清除地址", () => { void clearValue("/integrations", "qcaEndpoint", "确认清除当前帐号的 QCA 地址？" + reconnect); }); clear.dataset.secretAction = "clear"; actions.append(clear); }
+    row.append(el("strong", "acct-secret-label", "QCA 地址"), el("span", "acct-secret-text mono", address || "未配置"), actions);
+    box.append(row, secretRow({ key: "qcaToken", label: "QCA Token", state: token,
+      onSet: () => { void transition(() => secretForm({ id: "qca-token", title: token.configured ? "轮换 QCA Token" : "配置 QCA Token", key: "qcaToken", label: "QCA Token", kind: "password", hint: "只写不回显。保存后替换原有值。", path: "/integrations", impact: "保存当前帐号的 QCA Token？" + reconnect, max: 8192 })); },
+      onClear: () => { void clearValue("/integrations", "qcaToken", "确认清除当前帐号的 QCA Token？" + reconnect); } }));
+    return box;
+  }
+  function webBlock() {
+    const box = el("div", "acct-block");
+    if (operator) { box.append(webAccessRow()); return box; }
+    for (const [key, label] of [["exaApiKey", "Exa API Key"], ["braveApiKey", "Brave API Key"]] as const) {
+      const state = (integrations[key] ?? { configured: false }) as SecretState;
+      box.append(secretRow({ key, label, state,
+        onSet: () => { void transition(() => secretForm({ id: "web-" + key, title: (state.configured ? "轮换 " : "配置 ") + label, key, label, kind: "password", hint: "只写不回显。保存后替换原有值。", path: "/integrations", impact: "保存当前帐号的 " + label + "？" + reconnect, max: 8192 })); },
+        onClear: () => { void clearValue("/integrations", key, `确认清除当前帐号的 ${label}？` + reconnect); } }));
+    }
+    return box;
+  }
   function render() {
     content.replaceChildren();
     if (category === "models") {
       const toolbar = el("div", "table-toolbar"); toolbar.append(button("添加供应商", () => { void transition(() => providerForm()); }, "button primary"), button("添加模型", () => { void transition(() => modelForm()); })); content.append(toolbar, sectionHeading("模型供应商"));
       const table = el("table", "agents-table fluid"), head = el("tr"); for (const label of ["供应商", "地址 / 格式", "凭据", "操作"]) head.append(el("th", "", label)); table.append(head);
       for (const [id, p] of Object.entries(providers)) {
-        const row = el("tr"), actions = el("td"); if (!p.shared) actions.append(button("编辑供应商 " + id, () => { void transition(() => providerForm(id)); }), button("发现模型 " + id, () => { void modelAction("provider", id, "discover"); }), button("导入模型 " + id, () => { void modelAction("provider", id, "import"); }), button("删除供应商 " + id, () => { void modelAction("provider", id, "delete"); }));
+        const row = el("tr"), actions = el("td"); if (!p.shared) actions.append(button("编辑供应商 " + id, () => { void transition(() => providerForm(id)); }), button("刷新模型列表 " + id, () => { void modelAction("provider", id, "refresh"); }), button("发现模型 " + id, () => { void modelAction("provider", id, "discover"); }), button("导入模型 " + id, () => { void modelAction("provider", id, "import"); }), button("删除供应商 " + id, () => { void modelAction("provider", id, "delete"); }));
         row.append(el("td", "", (p.label || id) + " · " + id), el("td", "mono", p.shared ? "平台共享 · 地址由平台管理" : (endpoint(p.base_url) || "默认地址") + " · " + (p.api_format || "openai")), el("td", "", p.shared ? "平台共享凭据" : p.credential_status === "available" ? "凭据已配置" : p.credential_status === "missing" ? "凭据缺失" : "未设置 API Key"), actions); table.append(row);
       }
       content.append(tableScroll(table)); if (!Object.keys(providers).length) content.append(note("尚无供应商，请先添加。")); content.append(sectionHeading("模型目录"));
-      const modelTable = el("table", "agents-table fluid model-table"), titles = el("tr"); for (const label of ["模型", "供应商 / 上游", "能力", "测试状态", "操作"]) titles.append(el("th", "", label)); modelTable.append(titles);
+      const modelTable = el("table", "agents-table fluid model-table model-catalog"), titles = el("tr"); for (const label of ["模型", "供应商 / 上游", "能力", "测试状态", "操作"]) titles.append(el("th", "", label)); modelTable.append(titles);
       for (const [id, m] of Object.entries(catalog)) {
         const row = el("tr"), actions = el("td", "model-actions"); row.dataset.modelId = id; if (!m.shared) actions.append(button("编辑", () => { void transition(() => modelForm(id)); })); actions.append(button("测试", () => { void modelAction("model", id, "test"); })); if (!m.shared) actions.append(button("删除", () => { void modelAction("model", id, "delete"); }));
         const name = el("td", "model-name", m.label || m.model || id); name.title = id;
@@ -381,14 +559,33 @@ export function createSettingsPage(ctx: FeatureContext): FeaturePage {
         stateCell.append(el("span", "model-test-state " + state, testingModel === id ? "测试中…" : { untested: "— 未测试", passed: "✓ 通过", failed: "✕ 失败" }[state]));
         row.append(name, upstream, capabilities, stateCell, actions); modelTable.append(row);
       }
-      content.append(tableScroll(modelTable)); if (!Object.keys(catalog).length) content.append(note("模型目录为空，可发现并导入或手动添加模型。"));
+      const catalogWrap = tableScroll(modelTable); catalogWrap.className = "table-scroll model-catalog-wrap"; content.append(catalogWrap); if (!Object.keys(catalog).length) content.append(note("模型目录为空，可发现并导入或手动添加模型。"));
     } else if (category === "settings") {
-      content.append(note("配置版本：" + String(settings.schemaVersion ?? "未知")), button("清除 MCP 地址", () => { void clearSetting(); })); content.append(operator ? webAccessRow() : note("网页搜索和网页读取为基础能力；在会话绑定中启用或关闭该会话的网页访问。"), workspaceWriteRow()); renderStatus(); content.append(connection); if (!form) settingsForm();
+      const skillSources = el("p", "hint acct-web-note");
+      skillSources.append("Skill 来源主机与发现目录（skillRoots / skillSourceHosts）在 供给 → Skill 库 中维护：", button("前往 Skill 库", () => { if (current()) ctx.navigate("#supply/skill-library"); }, "text-btn"));
+      content.append(heading("并发与编程简报"), formHost, heading("沙箱"), workspaceWriteRow(), heading("钉钉帐号"), autoProvisionRow(), heading("隔离"), isolationRow(), heading("代码仓库主机"), gitReposRow(), heading("知识服务地址"), knowloomBlock(), heading("QCA 执行器"), qcaBlock(), heading("Skill 来源"), skillSources);
+      if (!form) settingsForm();
+    } else if (category === "account") {
+      const link = el("p", "hint acct-web-note");
+      link.append("密码（可选）和钉钉身份在「我的账号」中查看与设置：", button("前往我的账号", () => { if (current()) ctx.navigate("#account"); }, "text-btn"));
+      content.append(heading("密码（可选）"), note("钉钉创建的帐号无需密码即可使用；设置后也可以在控制台用用户名和密码登录。"), heading("钉钉身份"), note("已关联的钉钉身份可以在「我的账号」中查看和解除。"), link);
+    } else {
+      const link = el("p", "hint acct-web-note");
+      link.append(operator ? "单个会话可在「会话管理」中改为开启或关闭：" : "单个会话能否访问外网，在该会话上开关：", button("前往会话", () => { if (current()) ctx.navigate(operator ? "#rooms" : "#channels/sessions"); }, "text-btn"));
+      content.append(heading(operator ? "网页访问" : "搜索服务密钥"), webBlock(), link);
     }
   }
   async function refresh() { if (!current()) return; await transition(async () => { try { await load(); } catch { /* Read failure is shown locally. */ } }); }
-  async function choose(target: Category) { await transition(async () => { category = target; content.replaceChildren(); try { await load(); } catch { /* Read failure is shown locally. */ } }); }
-  tabs.append(button("模型与供应商", () => { void choose("models"); }), button("我的账号", () => { if (current()) ctx.navigate("#account"); }), button("运行设置", () => { void choose("settings"); }), button("重新读取", () => { void refresh(); }));
+  async function choose(target: Category) { await transition(async () => { category = target; paintTabs(); content.replaceChildren(); try { await load(); } catch { /* Read failure is shown locally. */ } }); }
+  const tabButtons = new Map<Category, HTMLButtonElement>();
+  function paintTabs() { for (const [key, tab] of tabButtons) { const on = key === category; tab.className = on ? "vs-tab active" : "vs-tab"; tab.setAttribute("aria-selected", String(on)); } }
+  const tabList: ReadonlyArray<readonly [Category, string]> = operator
+    ? [["models", "模型与供应商"], ["settings", "运行设置"], ["web", "网页访问"]]
+    : [["models", "模型与供应商"], ["web", "网页搜索"], ["account", "帐号与密码"]];
+  for (const [key, label] of tabList) {
+    const tab = button(label, () => { void choose(key); }, "vs-tab"); tab.setAttribute("role", "tab"); tab.dataset.tab = key; tabButtons.set(key, tab); tabs.append(tab);
+  }
+  paintTabs();
   return { node, isBusy: busy, isDirty: () => !!form?.isDirty(), refresh,
     async beforeLeave() {
       if (!current()) return true; if (busy()) return false;

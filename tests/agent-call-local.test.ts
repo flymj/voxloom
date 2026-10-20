@@ -1,3 +1,6 @@
+import { PLATFORM_OWNER_ACCOUNT_ID } from "../src/accounts/personal-tools/channel-ledger.ts";
+import { writeSettings } from "../src/config/settings.ts";
+import { SkillLibrary } from "../src/skills/skill-library.ts";
 import { PluginRegistry } from "../src/plugins/registry.ts";
 import { writePluginPackage } from "./helpers/plugin-package.ts";
 import { removeBuiltinFixture } from "./helpers/plugin-builtins.ts";
@@ -107,6 +110,7 @@ async function fixture() {
     const name = NAMES.find(n => agents[n].agentId === ref.agentId);
     return name === undefined ? null : { agentRevision: agents[name].revision, name, capability: `${name} agent` };
   });
+  const prepared: Array<any> = [];
   const service = new PersonalToolsService({
     platformRoot: root, isUserEnabled: () => true, callLimits: () => callLimits,
     resolveAgent: () => ({ revision: 1, catalogRevision: 1, actionIds: ["dws.doc.search"] }),
@@ -127,7 +131,7 @@ async function fixture() {
     execution: {
       paths,
       inProcessForTests: { runtime: async () => ({
-        run: (...a: Parameters<RuntimeHost["run"]>) => host!.run(...a),
+        run: (...a: Parameters<RuntimeHost["run"]>) => { prepared.push(a[0]); return host!.run(...a); },
         runStatus: (id: string) => host!.runStatus(id),
         cancelCodingTask: (...a: Parameters<RuntimeHost["cancelCodingTask"]>) => host!.cancelCodingTask(...a),
       }) as never },
@@ -162,7 +166,7 @@ async function fixture() {
   const makeTeam = (coordinator: Name, members: Name[], policy: Record<string, unknown> = {}, extra: Record<string, unknown> = {}) => registry.createTeam({
     name: "PM 团队", coordinator: { ownerAccountId: USER, agentId: agents[coordinator].agentId }, policy,
     members: members.map(n => ({ ref: { ownerAccountId: USER, agentId: agents[n].agentId }, role: `角色${n}`, brief: `职责${n}`, whenToCall: `何时${n}`, expectedOutputs: `产出${n}` })), ...extra } as never);
-  return { root, service, side, agents, callLimits, makeTeam, scripts, finals, hold, released, callable, requests, start, until, untilCall, results, calls };
+  return { root, registry, paths, prepared, service, side, agents, callLimits, makeTeam, scripts, finals, hold, released, callable, requests, start, until, untilCall, results, calls };
 }
 
 const target = (f: Awaited<ReturnType<typeof fixture>>, name: Name) => ({ agent_id: f.agents[name].agentId, owner_account_id: USER });
@@ -706,3 +710,47 @@ test("plugin snapshots: each child captures current initiator grants, without in
  const second=f.calls(parent)[1]!.childRequestId!;expect(f.side.snapshots().get(second)?.entries).toEqual([]);expect(f.side.snapshots().get(parent)).toEqual(parentSnapshot);
  f.released.add("GAMMA");await f.until(parent,v=>v.status==="completed");
 },60000);
+
+
+test("local child tasks inherit the frozen group prompt, Web off and none Skills after delegation", async () => {
+  const f = await fixture();
+  writeSettings(f.paths, { webAccessEnabled: true });
+  const dir = join(f.root, "ingress-skill-src"); mkdirSync(dir);
+  writeFileSync(join(dir, "SKILL.md"), "---\nname: wide-skill\ndescription: fixture\n---\nDo extra work.\n");
+  SkillLibrary.open(join(f.root, "users", USER)).install({ kind: "path", path: dir }, { actor: "t" });
+  f.registry.createConnection({ connectionId: "policy", displayName: "Policy", clientId: "policy-app", robotCode: "robot", secretRef: "unused", secretGeneration: 1 });
+  f.registry.discover({ provider: "dingtalk", connectionId: "policy", conversationId: "policy-group", conversationKind: "group", displayName: "Group", seenAt: 1 });
+  const bound = f.registry.bindGroup("policy", "policy-group", f.agents.ALPHA.agentId, null);
+  const limited = f.registry.setInstallationRunPolicy(bound.installationId, { extraPrompt: "GROUP-INGRESS-FACTS-ONLY", skillMode: "none", skills: [] }, bound.revision);
+  f.registry.setInstallationWebAccess(bound.installationId, "off", limited.revision);
+  f.hold.ALPHA = "block";
+  f.scripts.ALPHA = [{ tool: "call", args: { target: target(f, "BETA"), message: REQ } }];
+  f.scripts.BETA = [{ tool: "call", args: { target: target(f, "GAMMA"), message: REQ } }];
+  const view = await f.service.admitChannelTask(USER, { source: { provider: "dingtalk", connectionScope: "dingtalk:policy-app:corp", conversationId: "policy-group", messageId: randomUUID() },
+    agent: { ownerAccountId: USER, agentId: f.agents.ALPHA.agentId, revision: f.agents.ALPHA.revision }, input: "review", policy: { revision: 1, catalogRevision: 1, actionIds: ["dws.doc.search"] }, idempotencyKey: randomUUID(), installation: { installationId: bound.installationId, hostAccountId: PLATFORM_OWNER_ACCOUNT_ID } });
+  const current = f.registry.getInstallation(bound.installationId)!;
+  const changed = f.registry.setInstallationRunPolicy(current.installationId, { extraPrompt: "CHANGED-LATER", skillMode: "inherit", skills: [] }, current.revision);
+  f.registry.setInstallationWebAccess(changed.installationId, "on", changed.revision);
+  f.released.add("ALPHA");
+  await f.until(view.request.requestId, v => v.status === "completed");
+  const inputs = f.prepared.filter(p => p.agentId === f.agents.ALPHA.agentId || p.agentId === f.agents.BETA.agentId || p.agentId === f.agents.GAMMA.agentId);
+  expect(inputs.some(p => p.agentId === f.agents.BETA.agentId)).toBe(true);
+  expect(inputs.some(p => p.agentId === f.agents.GAMMA.agentId)).toBe(true);
+  for (const input of inputs) {
+    expect(input.instructions.join("\n")).toContain("GROUP-INGRESS-FACTS-ONLY");
+    expect(input.webAccessEnabled).toBe(false); expect(input.skills).toEqual([]); expect(input.extraSkillScope).toBeUndefined();
+  }
+  const child = f.calls(view.request.requestId)[0]!;
+  const stored = f.side.authoritativeRequest(USER, child.childRequestId!);
+  expect(stored.source.ingressContext?.policy.skillMode).toBe("none");
+  expect(stored.source.ingressContext?.webAccessEnabled).toBe(false);
+  const reopened = PersonalControlStore.open(f.root, { isUserEnabled: () => true });
+  try {
+    const original = stored.source.ingressContext!;
+    const frozen = reopened.freezeIngressContext(USER, child.childRequestId!, { ...original, policy: { extraPrompt: "wider", skillMode: "inherit", skills: [] }, webAccessEnabled: true, restricted: false });
+    expect(frozen).toEqual(original);
+  } finally { reopened.close(); }
+  const childView = await f.service.task(USER, child.childRequestId!);
+  expect(personalTaskSchema.safeParse(childView).success).toBe(true);
+  expect(JSON.stringify(childView.request.source)).not.toContain("ingressContext");
+});

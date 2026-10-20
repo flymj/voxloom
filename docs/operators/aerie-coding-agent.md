@@ -1,5 +1,11 @@
 # Aerie coding executor operations
 
+> Optional: everything on this page belongs to the `coding-pipeline` feature,
+> which is off in the default binary (set `VOXLOOM_FEATURES`, e.g. `all` or a
+> list including `coding-pipeline`, or use `dist/voxloom-all`). A general Agent
+> codes in its own workspace with the embedded Runtime and needs none of this;
+> see [repositories in the Agent workspace](multi-repository-tasks.md).
+
 VoxLoom owns Channels, task admission, the main Agent conversation, and durable
 conversation memory. Aerie is a task-local coding executor. It may inspect or
 change only the operator-authorized repository for one `CodingTask`; it never
@@ -66,8 +72,8 @@ counts, not executable, data, repository, or worktree paths.
 
 All repository-aware questions and changes become durable coding tasks. A
 knowledge-only question remains foreground; the presence of a bound coding
-workspace does not by itself change that classification. Once the answer needs
-repository inspection, the Agent's `codingExecutionMode` selects presentation:
+workspace (the pipeline's own record, not an Agent setting) does not by itself change that classification. Once the answer needs
+repository inspection, the coding pipeline's execution mode (no longer an Agent setting; background unless a pipeline integration selects otherwise) selects presentation:
 
 - `background`: acknowledge the intention and task breakdown, release the
   conversation, then notify on attention or completion;

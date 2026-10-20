@@ -22,7 +22,7 @@ async function fixture() {
   const paths = resolvePaths(root);
   const platform = Registry.open(paths.registryDb); cleanups.push(() => platform.close());
   const accounts = platform.accounts();
-  const make = async (username: string, displayName: string) => (await accounts.register({ invitationCode: accounts.createInvitation({ maxUses: 99 }).code, username, password: "Password-123456", displayName })).user.userId;
+  const make = async (username: string, displayName: string) => (await accounts.register({ username, password: "Password-123456", displayName })).user.userId;
   const tenant = (userId: string) => {
     mkdirSync(join(root, "users", userId), { recursive: true });
     const registry = Registry.open(join(root, "users", userId, "registry.sqlite")); cleanups.push(() => registry.close());
@@ -38,7 +38,7 @@ async function fixture() {
   const stale = b.createConnection({ displayName: "stale-bot", clientId: "c3", robotCode: "r3", secretRef: "s3", secretGeneration: 1 });
   b.updateConnectionHealth(stale.connectionId, "ready", "");
   (b as unknown as { db: { query(sql: string): { run(...a: unknown[]): unknown } } }).db.query("UPDATE connections SET health_checked_at=1 WHERE connection_id=?").run(stale.connectionId);
-  const agent = b.createAgent({ displayName: "Assistant", modelId: "m", capabilityPacks: ["assistant"] });
+  const agent = b.createAgent({ displayName: "Assistant", modelId: "m" });
   const resources = ensureLocalAutomationResources(b, resolvePaths(join(root, "users", broken)), NOW);
   const routine = b.createRoutine({ displayName: "nightly", agentId: agent.agentId, message: "go", everySeconds: 3600, firstRunAt: NOW + 1_000, workspacePoolId: resources.workspacePoolId }, NOW);
   const queued = b.enqueueRoutineNow(routine.routineId, NOW + 5_000);
@@ -124,7 +124,7 @@ test("collection over 20 tenants stays cheap enough to call on every render", as
     const registry = f.tenant(id);
     const connection = registry.createConnection({ displayName: `bot${i}`, clientId: `bulk-${i}`, robotCode: `bulk-r-${i}`, secretRef: `bulk-s-${i}`, secretGeneration: 1 });
     registry.updateConnectionHealth(connection.connectionId, "ready", "");
-    registry.createAgent({ displayName: "A", modelId: "m", capabilityPacks: ["assistant"] });
+    registry.createAgent({ displayName: "A", modelId: "m" });
   }
   const started = performance.now();
   const health = collectPlatformHealth({ accounts: f.accounts, paths: f.paths, personal: f.personal, now: Date.now() });

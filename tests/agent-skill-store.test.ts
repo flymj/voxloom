@@ -53,7 +53,7 @@ function skillSource(
 const AGENT_A = "00000000-0000-4000-8000-000000000001";
 const AGENT_B = "00000000-0000-4000-8000-000000000002";
 
-test.each(["voxloom-self-management", "voxloom-product-guide", "voxloom-connected-accounts"])("rejects reserved builtin %s before user installation or selection", async name => {
+test.each(["voxloom-self-management", "voxloom-product-guide", "voxloom-connected-accounts", "voxloom-coding-delivery"])("rejects reserved builtin %s before user installation or selection", async name => {
   const root = temporary("voxloom-reserved-skill-");
   const source = skillSource(root, name, "A user package must not occupy a builtin identity.");
   const data = join(root, "data");
@@ -227,7 +227,7 @@ describe("read-only Agent Skill inspection", () => {
     const result = await inspect(join(source, "SKILL.md"), { maxTotalBytes: expectedBytes });
     expect(result).toEqual({
       name: "research", description: "research description", source,
-      totalBytes: expectedBytes, digest: expect.stringMatching(/^[a-f0-9]{64}$/),
+      totalBytes: expectedBytes, digest: expect.stringMatching(/^[a-f0-9]{64}$/), access: expect.anything(),
     });
     const data = join(root, "absent-data");
     expect(existsSync(data)).toBe(false);

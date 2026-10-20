@@ -5,6 +5,7 @@ import { dirname, join } from "node:path";
 import type { llmGateway } from "@aerie/agent-core";
 
 import { resolvePaths } from "../src/config/paths.ts";
+import { instructionBlock, type ContextManifest } from "../src/domain.ts";
 import { foregroundMemorySessionGuard } from "../src/dispatch/dispatcher.ts";
 import type { MemoryActor } from "../src/knowledge/memory-lifecycle.ts";
 import {
@@ -12,7 +13,7 @@ import {
   MEMORY_SECTIONS_SLOT,
   planForegroundMemory,
 } from "../src/knowledge/memory-profile.ts";
-import { RuntimeHost, type GenericRunInput } from "../src/runtime/runtime-host.ts";
+import { RuntimeHost, type GenericRunInput, type RuntimeSessionDecision } from "../src/runtime/runtime-host.ts";
 import { disposeDispatchFixtures, makeDispatchFixture } from "./helpers/dispatch-fixture.ts";
 
 // A cached helper's hooks belong to its first importing test file.
@@ -195,7 +196,7 @@ test("M4 manifest written, crash before sending: lookup misses and neither row i
   expect(h.injections(inbox).every(row => row.state === "submitted")).toBe(true);
 }, 60_000);
 
-test("M4 Runtime accepted → crash before local binding → entry retired → recovery binds (never drops); the next run replaces the session", async () => {
+test("M4 Runtime accepted → crash before local binding → entry retired → recovery binds (never drops); the next run keeps the session but sends no retired text", async () => {
   const h = await harness();
   const entry = h.profile("暗号", "部署暗号是 secretmarker");
   const original = h.fixture.registry.acceptInboxRunAdmission.bind(h.fixture.registry);
@@ -212,10 +213,10 @@ test("M4 Runtime accepted → crash before local binding → entry retired → r
   expect(h.injections(inbox)).toEqual([expect.objectContaining({ candidateId: entry.candidateId, state: "submitted", runtimeRunId: recovered!.acceptedRunId })]);
   h.fixture.registry.acceptInboxRunAdmission = original;
   expect(await h.forRun(recovered!.acceptedRunId!)).toContain("secretmarker");
-  // G1 (b) precise rule: the session carried the now-retired entry.
+  // S5a: retiring an injected entry no longer rotates the session; the per-Run recheck keeps the retired text out.
   const { result } = await h.run("after-retire", "下一个问题");
   const next = h.fixture.registry.getRuntimeSession(h.scope)!;
-  expect(next.runtimeSessionId).not.toBe(firstSession.runtimeSessionId);
+  expect(next.runtimeSessionId).toBe(firstSession.runtimeSessionId);
   expect(next.trackingMode).toBe("precise");
   expect(await h.forRun(result.runtimeRunId)).not.toContain("secretmarker");
 }, 60_000);
@@ -235,11 +236,10 @@ test("M4 retrieval channel: frozen and rechecked like the profile; an untouched 
   h.store.memory().retire(other.candidateId, operator);
   await h.run("q3", "还有别的吗");
   expect(h.fixture.registry.getRuntimeSession(h.scope)!.runtimeSessionId).toBe(session.runtimeSessionId);
-  // Retiring the injected one does; the new session's memory sections lack it,
-  // while the raw earlier turn may still appear in history (recent context).
+  // S5a: retiring the injected one does not rotate either; the next Run's memory sections simply lack it.
   h.store.memory().retire(fact.candidateId, operator);
   await h.run("q4", "端口呢");
-  expect(h.fixture.registry.getRuntimeSession(h.scope)!.runtimeSessionId).not.toBe(session.runtimeSessionId);
+  expect(h.fixture.registry.getRuntimeSession(h.scope)!.runtimeSessionId).toBe(session.runtimeSessionId);
   const q4 = h.requests.filter(item => item.label === "q4").map(item => item.request);
   expect(JSON.stringify(q4)).not.toContain("MEMORY_RETRIEVAL");
 }, 60_000);
@@ -255,7 +255,10 @@ test("M4 tool reads go only to memory_tool_reads, are not injections, and feed t
   expect(h.store.memoryInjections().list().some(row => row.candidateId === fact.candidateId)).toBe(false);
   expect(h.store.memoryInjections().useCount(fact.candidateId)).toBe(0);
   h.store.memory().retire(fact.candidateId, operator);
-  expect(h.store.memoryInjections().sessionDependenciesValid(session.runtimeSessionId)).toEqual({ reusable: false, reason: "injected_entry_retired" });
+  // S5a: a retired dependency is observed, not a rotation reason; only an erased (forgotten) one rotates.
+  expect(h.store.memoryInjections().sessionDependenciesValid(session.runtimeSessionId)).toEqual({ reusable: true, reason: "", observedChange: "injected_entry_retired" });
+  h.store.memory().forget(fact.candidateId, operator);
+  expect(h.store.memoryInjections().sessionDependenciesValid(session.runtimeSessionId)).toEqual({ reusable: false, reason: "injected_entry_forgotten" });
 }, 60_000);
 
 // ---- M4 upgrade boundary (plan M2-b "M4 升级边界", 2.8 cases) ----
@@ -321,4 +324,66 @@ test("M4 upgrade: a legacy session is never reusable, even with the marker prese
   expect(second).toMatchObject({ trackingMode: "precise", invalidatedAt: null });
   await h.run("third", "继续");
   expect(h.fixture.registry.getRuntimeSession(h.scope)!.runtimeSessionId).toBe(second.runtimeSessionId);
+}, 60_000);
+
+
+// ---- S5a: memory changes no longer rotate the session; the manifest carries the stable/dynamic split ----
+
+/** Runs with named blocks (stable identity first, per-Run recent window and memory slot after) and records manifests and session decisions. */
+function blockRunner(h: Awaited<ReturnType<typeof harness>>) {
+  const manifests: ContextManifest[] = [];
+  const decisions: RuntimeSessionDecision[] = [];
+  const run = async (name: string, text: string, recent: string) => {
+    const inbox = h.accept(text);
+    const base = h.input(inbox, text);
+    const blocks = [instructionBlock("agent_instructions", "协助群成员。"), instructionBlock("recent_conversation", recent), instructionBlock("memory_sections_slot", MEMORY_SECTIONS_SLOT)];
+    h.setLabel(name);
+    const result = await h.host.run({ ...base, instructions: blocks.map(block => block.text), instructionBlocks: blocks }, {
+      onContextManifest: (manifest) => { manifests.push({ ...manifest }); },
+      onSessionDecision: (info) => { decisions.push(info); },
+    });
+    return { inbox, result };
+  };
+  return { manifests, decisions, run };
+}
+
+test("S5a editing a profile entry between two Runs keeps the Runtime session, delivers the new text, and changes only the suffix digest", async () => {
+  const h = await harness();
+  const entry = h.profile("发布窗口", "发布窗口是周四 oldmarker");
+  const runner = blockRunner(h);
+  const first = await runner.run("e1", "你好", "RECENT_CONVERSATION_CONTEXT\nfirst window");
+  h.store.memory().editActive(entry.candidateId, entry.revision, "发布窗口", "发布窗口是周五 newmarker", operator);
+  const second = await runner.run("e2", "再问", "RECENT_CONVERSATION_CONTEXT\nfirst window\nsecond message");
+  expect(second.result.runtimeSessionId).toBe(first.result.runtimeSessionId);
+  expect(runner.decisions.map(d => [d.decision, d.reason, d.memoryChange])).toEqual([
+    ["created", "no_session", undefined], ["reused", "scope_unchanged", "injected_entry_edited"],
+  ]);
+  expect(h.serialized("e1")).toContain("oldmarker");
+  expect(h.serialized("e2")).toContain("newmarker");
+  const [m1, m2] = runner.manifests;
+  expect(m1!.prefixDigest).toBe(m2!.prefixDigest);
+  expect(m1!.suffixDigest).not.toBe(m2!.suffixDigest);
+  const digestOf = (m: ContextManifest, name: string) => m.blocks.find(block => block.name === name)!.digest;
+  expect(digestOf(m1!, "memory_profile")).not.toBe(digestOf(m2!, "memory_profile"));
+  expect(m2!.blocks.map(block => [block.name, block.stability])).toEqual([
+    ["agent_instructions", "prefix"], ["awareness", "prefix"], ["recent_conversation", "suffix"], ["memory_profile", "suffix"],
+  ]);
+  expect(m2!.memory).toEqual({ profile: 1, retrieval: 0 });
+}, 60_000);
+
+test("S5a a retired memory entry between two Runs does not rotate the session and is absent from the second manifest and request", async () => {
+  const h = await harness();
+  const keep = h.profile("保留", "保留条目 keepmarker");
+  const gone = h.profile("退休", "退休条目 retiredmarker");
+  const runner = blockRunner(h);
+  const first = await runner.run("r1", "你好", "RECENT_CONVERSATION_CONTEXT\nfirst");
+  expect(runner.manifests[0]!.memory.profile).toBe(2);
+  h.store.memory().retire(gone.candidateId, operator);
+  const second = await runner.run("r2", "再问", "RECENT_CONVERSATION_CONTEXT\nfirst\nsecond");
+  expect(second.result.runtimeSessionId).toBe(first.result.runtimeSessionId);
+  expect(runner.decisions[1]).toMatchObject({ decision: "reused", reason: "scope_unchanged", memoryChange: "injected_entry_retired" });
+  expect(runner.manifests[1]!.memory.profile).toBe(1);
+  expect(h.serialized("r2")).toContain("keepmarker");
+  expect(h.serialized("r2")).not.toContain("retiredmarker");
+  expect(keep.candidateId).not.toBe(gone.candidateId);
 }, 60_000);

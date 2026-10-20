@@ -160,15 +160,13 @@ describe("协作", () => {
     empty.dispose();
   });
 
-  test("the list marks a task with an unfinished child as 协作中 and can filter to it", async () => {
+  test("the list marks a task with an unfinished child as 协作中", async () => {
     const h = await open("running", withCollab);
     expect(cls(h, "collab-badge")).toHaveLength(1);
     expect(cls(h, "collab-badge")[0].textContent).toBe("协作中");
     h.dispose();
     const done = await open("running", { collaboration: summary([{ callId: callA, childRequestId: childId, state: "completed" }]) });
     expect(cls(done, "collab-badge")).toHaveLength(0);
-    const facet = done.byId("task-filter-collab"); facet.value = "1"; facet.dispatch("change");
-    expect(cls(done, "task-row")).toHaveLength(0);
     done.dispose();
   });
 });

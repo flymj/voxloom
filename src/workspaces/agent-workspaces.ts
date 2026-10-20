@@ -6,6 +6,7 @@ import type { AgentDefinition, AgentWorkspaceAccess, AgentWorkspaceDirectory } f
 import { AgentWorkspaceError, normalizeAgentWorkspaceDirectories, normalizeConfiguredPath } from "./agent-workspace-directories.ts";
 import type { VoxLoomPaths } from "../config/paths.ts";
 import type { WorkspaceWriteDecision } from "./write-isolation.ts";
+import { repositoryRulesInstruction, type RepoRulesOptions } from "./git-policy.ts";
 
 export type { AgentWorkspaceAccess, AgentWorkspaceDirectory } from "../domain.ts";
 
@@ -145,12 +146,12 @@ function existingRealPath(path: string): string {
   }
 }
 
-export function agentWorkspaceRunScope(paths: VoxLoomPaths, agent: WorkspaceAgent, decision: WorkspaceWriteDecision): AgentWorkspaceRunScope {
+export function agentWorkspaceRunScope(paths: VoxLoomPaths, agent: WorkspaceAgent & { readOnly?: boolean | undefined }, decision: WorkspaceWriteDecision): AgentWorkspaceRunScope {
   const directories = resolveAgentWorkspaces(paths, agent).map((directory) => ({ ...directory, path: existingRealPath(directory.path) }));
   const repositories = directories.map((directory) => ({
     repositoryId: directory.id,
     rootPath: directory.path,
-    accessMode: directory.access === "read_write" && decision.allowed ? "controlled_write" as const : "read_only" as const,
+    accessMode: directory.access === "read_write" && decision.allowed && agent.readOnly !== true ? "controlled_write" as const : "read_only" as const,
   }));
   const fallback = directories[0]!;
   const primary = directories.find((directory) => directory.isDefault) ?? fallback;
@@ -165,7 +166,8 @@ export function agentWorkspaceRunScope(paths: VoxLoomPaths, agent: WorkspaceAgen
   };
 }
 
-export function agentWorkspaceInstruction(scope: AgentWorkspaceRunScope): string {
+/** `options` feeds the repository rules, which are only added when a directory is writable in this run. */
+export function agentWorkspaceInstruction(scope: AgentWorkspaceRunScope, options: RepoRulesOptions = {}): string {
   const effective = (directory: ResolvedAgentWorkspace) =>
     scope.repositories.find((repository) => repository.repositoryId === directory.id)?.accessMode === "controlled_write" ? "读写" : "只读";
   const lines = scope.directories.map((directory) =>
@@ -176,6 +178,7 @@ export function agentWorkspaceInstruction(scope: AgentWorkspaceRunScope): string
     ...lines,
     "回复用户时用目录名称指代这些目录，不要重复机器上的绝对路径。",
     ...(downgraded ? [`部分目录配置为读写，但本次按只读生效：${scope.reason}。不要尝试修改它们，如需写入请告知用户原因。`] : []),
+    ...(scope.repositories.some((repository) => repository.accessMode === "controlled_write") ? [repositoryRulesInstruction(options)] : []),
   ].join("\n");
 }
 

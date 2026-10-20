@@ -164,3 +164,8 @@ describe("inspection methods", () => {
     await expect(bad.readiness(context(), { actionId: "a1.workitem.get" })).rejects.toThrow("personal_inspection_invalid");
   });
 });
+
+ test("production catalog omits legacy actions without an execution driver", () => {
+ const c=personalInspectionCatalog(["dws.doc.fetch", "dws.doc.search", "dws.todo.self.create"]);
+ expect(c.actions.map(a=>a.semantic.actionId).sort()).toEqual(["dws.doc.fetch", "dws.doc.search", "dws.todo.self.create"]);
+ });

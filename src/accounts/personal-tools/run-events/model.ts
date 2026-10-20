@@ -9,11 +9,12 @@ export const STATUS_TEXT: Record<StatusCode, string> = {
   waiting_approval: "等你确认",
   waiting_account: "等连接账号",
 };
+/** Short stage names for the console and protocol status. Stream cards do not use these as progress copy. */
 export const STAGE_TEXT: Record<StageCode, string> = {
-  run_started: "已开始执行",
-  tool_batch: "正在调用工具",
-  tool_batch_done: "工具调用完成",
-  reply_started: "正在处理下一步",
+  run_started: "已开始处理",
+  tool_batch: "正在执行步骤",
+  tool_batch_done: "步骤已返回",
+  reply_started: "正在生成回复",
 };
 export const TERMINAL_CODES = ["completed", "failed", "cancelled", "not_started", "stream_lost", "partial"] as const;
 export type TerminalCode = typeof TERMINAL_CODES[number];
@@ -23,9 +24,9 @@ export type UserRunEvent =
   | { kind: "body.start"; outputId: string }
   | { kind: "body.delta"; outputId: string; delta: string }
   | { kind: "body.reset"; outputId: string; reasonCode: string }
-  | { kind: "body.commit"; outputId: string; text: string }
+  | { kind: "body.commit"; outputId: string; text: string; purpose?: "progress" }
   | { kind: "question"; text: string }
-  | { kind: "terminal"; code: TerminalCode; reasonCode?: string; resultOutputId?: string };
+  | { kind: "terminal"; code: TerminalCode; reasonCode?: string; resultOutputId?: string; modelFailureLine?: string };
 export interface SourceIdentity { taskId: string; runRound: number; sourceSeq: number }
 export interface LoggedEvent { readSeq: number; source: SourceIdentity; event: UserRunEvent; at: number }
 export interface BodyCheckpoint {

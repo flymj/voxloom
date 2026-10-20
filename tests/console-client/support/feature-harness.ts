@@ -78,16 +78,19 @@ async function featureBundle(modulePath: string, exportName: string): Promise<st
       try {
         const client = join(root, "src/admin/console/client");
         await cp(resolve(import.meta.dir, "../../../src/admin/console/client"), client, { recursive: true });
-        await writeFile(join(client, "entry.ts"), `import { ${exportName} } from ${JSON.stringify(modulePath)};\nimport { createDialogs } from './ui/dialog.ts';\nObject.assign(window, { testFeatureFactory: ${exportName}, testDialogs: createDialogs });\n`);
+        await writeFile(join(client, "entry.ts"), `import { ${exportName} } from ${JSON.stringify(modulePath)};\nimport { createDialogs } from './ui/dialog.ts';\nimport { setEnabledFeatures } from './core/features.ts';\nObject.assign(window, { testFeatureFactory: ${exportName}, testDialogs: createDialogs, testSetFeatures: setEnabledFeatures });\n`);
         return (await buildConsoleBundle(root)).js;
       } finally { await rm(root, { recursive: true, force: true }); }
     })(); bundles.set(key, promise);
   }
   return promise;
 }
+/** The enabled-feature list the next featureHarness page sees (undefined = every feature, like a server that sends none). */
+let harnessFeatures: string[] | undefined;
+export function setHarnessFeatures(list: string[] | undefined): void { harnessFeatures = list; }
 export async function flush() { for (let i = 0; i < 60; i++) await Promise.resolve(); }
 export function deferred<T>() { let resolve!: (value: T) => void; let reject!: (error: unknown) => void; const promise = new Promise<T>((yes, no) => { resolve = yes; reject = no; }); return { promise, resolve, reject }; }
-export async function featureHarness(modulePath: string, exportName: string, request: (path: string, options?: any) => Promise<unknown>, operator = false, argumentsAfterContext: unknown[] = [], userId = "user_test") {
+export async function featureHarness(modulePath: string, exportName: string, request: (path: string, options?: any) => Promise<unknown>, operator = false, argumentsAfterContext: unknown[] = [], userId = "user_test", userEnabled = true) {
   const document: any = { activeElement: null };
   document.createElement = (tag: string) => new TestNode(tag.toUpperCase(), document);
   document.createTextNode = (text: string) => { const node = new TestNode("#text", document); node.textContent = text; return node; };
@@ -100,10 +103,11 @@ export async function featureHarness(modulePath: string, exportName: string, req
   const window: any = new TestNode("WINDOW", document); window.location = { hash: "", pathname: "/", search: "" };
   window.scrollTo = () => {};
   new Function("window", "document", await featureBundle(modulePath, exportName))(window, document);
+  window.testSetFeatures(harnessFeatures);
   let alive = true;
   const notices: string[] = [], navigations: string[] = [], calls: Array<{ path: string; options: any }> = [];
   const guard = () => { if (!alive) throw new DOMException("Stale feature", "AbortError"); };
-  const context: any = { session: { status: "ready", user: operator ? null : { userId, username: "test", enabled: true }, operator, busy: false },
+  const context: any = { session: { status: "ready", user: operator ? null : { userId, username: "test", enabled: userEnabled }, operator, busy: false },
     guard, isCurrent: () => alive, dialogs: window.testDialogs(document.body), notify: (text: string) => { guard(); notices.push(text); }, navigate: (hash: string) => { guard(); navigations.push(hash); },
     request: async (path: string, options?: any) => { guard(); calls.push({ path, options }); const result = await request(path, options); guard(); return result; } };
   const page: any = window.testFeatureFactory(context, ...argumentsAfterContext); document.body.append(page.node);

@@ -8,6 +8,7 @@ const approval = (state = "pending") => ({ operationId: approvalId, requestId: i
 const task = (id: string, status: string, extra: Record<string, unknown> = {}, input = "整理本周周报"): any => ({
   request: { requestId: id, userId: owner, source: { provider: "web", connectionScope: "private", conversationId: "c", messageId: "m" }, agent: { ownerAccountId: other, agentId: "a-one", revision: 3 }, policy: { revision: 1, catalogRevision: 1, actionIds: ["dws.doc.search"] }, inputDigest: "a".repeat(64), audience: "private", accountPins: [{ provider: "dws", generation: 3, identity: { subjectId: "external-person", displayName: "Selected worker", organizationId: "selected-org" } }], createdAt: Date.now() - 5 * 60_000, revision: 5, revokedAt: null },
   input, status, approvals: [], title: input.split("\n")[0], attention: null, result: null, question: null, ...extra });
+const otherKey = other + "\u0000a-one";
 const agentsValue = [{ ownerAccountId: other, agentId: "a-one", revision: 3, name: "周报助手", access: "use", serviceProfile: null }];
 
 interface Setup { tasks?: any[]; byFilter?: Record<string, any[]>; summary?: unknown; detail?: any; taskId?: string; agents?: unknown; listFails?: boolean }
@@ -33,89 +34,120 @@ async function open(setup: Setup = {}) {
 }
 const cls = (h: any, name: string) => h.page.node.querySelectorAll("." + name);
 const text = (h: any) => h.page.node.textContent as string;
-const rows = (h: any) => cls(h, "task-row");
+const rows = (h: any) => cls(h, "vl-row");
+const search = (h: any, value: string) => { const box = cls(h, "vl-search")[0]; box.value = value; box.dispatch("input"); };
+const facet = (h: any, key: string, value: string) => { const control = h.page.node.querySelector("select[data-filter=" + key + "]"); control.value = value; control.dispatch("change"); return control; };
+const cells = (row: any) => row.querySelectorAll("td").map((n: any) => n.textContent);
 const labels = (h: any) => h.page.node.querySelectorAll("button").map((b: any) => b.textContent);
 const body = (h: any) => cls(h, "task-body")[0].textContent as string;
 const tab = (h: any, name: string) => cls(h, "detail-tabs")[0].querySelectorAll("button").find((b: any) => b.textContent === name);
 const listCalls = (h: any) => h.calls.filter((c: any) => c.path.startsWith("/api/auth/v1/personal-tasks?")).map((c: any) => c.path);
 
-describe("header, notice and filters", () => {
-  test("head has the title and a start-new-task button that goes Home", async () => {
+describe("header and filters", () => {
+  test("head has the title, a refresh icon and a start-new-task button that goes Home", async () => {
     const { h } = await open();
     expect(text(h)).toContain("我的任务"); expect(text(h)).toContain("网页、Aerie 和钉钉发起的工作，统一归到本人。");
     h.button("开始新任务").click(); expect(h.navigations).toEqual(["#home"]);
+    expect(cls(h, "vl-refresh")).toHaveLength(1); expect(text(h)).toContain("刚刚更新");
+    const before = listCalls(h).length; cls(h, "vl-refresh")[0].click(); await flush(); expect(listCalls(h).length).toBe(before + 1);
   });
-  test("the amber notice shows the attention count and 去处理 applies the attention filter", async () => {
-    const { h } = await open({ byFilter: { attention: [task(ids[0]!, "waiting_for_input", { attention: "reply", question: "Q?" })] } });
-    expect(cls(h, "notice")).toHaveLength(1); expect(cls(h, "notice")[0].textContent).toContain("1 件任务需要你处理");
-    h.button("去处理").click(); await flush();
-    expect(listCalls(h).at(-1)).toBe("/api/auth/v1/personal-tasks?limit=20&filter=attention");
-    expect(rows(h)).toHaveLength(1);
-    expect(cls(h, "filters")[0].querySelectorAll("button").find((b: any) => b.getAttribute("aria-pressed") === "true").textContent).toContain("待我处理");
+  test("the table filter bar has search, 状态, 来源 and Agent, and a count with the waiting number", async () => {
+    const { h } = await open({ summary: { all: 3, attention: 1, running: 1, done: 1 } });
+    expect(cls(h, "vl-search")).toHaveLength(1);
+    const status = h.page.node.querySelector("select[data-filter=status]");
+    expect(status.options.map((o: any) => o.textContent)).toEqual(["全部状态", "运行中", "等待我", "已完成", "失败"]);
+    expect(h.page.node.querySelector("select[data-filter=source]").options.map((o: any) => o.textContent)).toEqual(expect.arrayContaining(["全部来源", "网页", "钉钉", "A2A 调用", "定时任务"]));
+    expect(h.page.node.querySelector("select[data-filter=agent]").options.map((o: any) => o.textContent)).toEqual(["全部 Agent", "周报助手"]);
+    expect(cls(h, "vl-counts")[0].textContent).toBe("3 个 · 1 等待我");
+    expect(cls(h, "notice")).toHaveLength(0);
   });
-  test("no notice when nothing needs attention or the count cannot be read", async () => {
-    const calm = await open({ tasks: [task(ids[1]!, "running")] }); expect(cls(calm.h, "notice")).toHaveLength(0);
-    const blind = await open({ summary: new Error("down") }); expect(cls(blind.h, "notice")).toHaveLength(0);
-  });
-  test("filters show server counts and request the matching ?filter=", async () => {
-    const { h } = await open({ summary: { all: 9, attention: 2, running: 3, done: 4 }, byFilter: { running: [task(ids[1]!, "running")], done: [task(ids[2]!, "completed", { result: null })] } });
+  test("the status filter asks the server for running, attention and done, and reads failed out of the unfiltered window", async () => {
+    const failed = task(ids[3]!, "failed", {}, "失败的任务");
+    const { h } = await open({ summary: { all: 9, attention: 2, running: 3, done: 4 }, byFilter: { all: [...Array(0), failed, task(ids[1]!, "running")], running: [task(ids[1]!, "running")], done: [task(ids[2]!, "completed", { result: null })], attention: [task(ids[0]!, "waiting_for_input", { attention: "reply", question: "Q?" })] } });
     expect(listCalls(h)).toEqual(["/api/auth/v1/personal-tasks?limit=20"]);
-    const names = cls(h, "filters")[0].querySelectorAll("button").map((b: any) => b.textContent);
-    expect(names).toEqual(["全部9", "待我处理2", "进行中3", "已完成4"]);
-    h.button("进行中3").click(); await flush(); expect(listCalls(h).at(-1)).toBe("/api/auth/v1/personal-tasks?limit=20&filter=running"); expect(rows(h)).toHaveLength(1);
-    h.button("已完成4").click(); await flush(); expect(listCalls(h).at(-1)).toBe("/api/auth/v1/personal-tasks?limit=20&filter=done");
-    h.button("全部9").click(); await flush(); expect(listCalls(h).at(-1)).toBe("/api/auth/v1/personal-tasks?limit=20"); expect(rows(h)).toHaveLength(3);
+    facet(h, "status", "running"); await flush(); expect(listCalls(h).at(-1)).toBe("/api/auth/v1/personal-tasks?limit=20&filter=running"); expect(rows(h)).toHaveLength(1);
+    facet(h, "status", "done"); await flush(); expect(listCalls(h).at(-1)).toBe("/api/auth/v1/personal-tasks?limit=20&filter=done");
+    facet(h, "status", "attention"); await flush(); expect(listCalls(h).at(-1)).toBe("/api/auth/v1/personal-tasks?limit=20&filter=attention"); expect(rows(h)).toHaveLength(1);
+    facet(h, "status", "failed"); await flush(); expect(listCalls(h).at(-1)).toBe("/api/auth/v1/personal-tasks?limit=20"); expect(rows(h)).toHaveLength(1); expect(rows(h)[0].textContent).toContain("失败的任务");
+    const calls = listCalls(h).length; facet(h, "status", "all"); await flush(); expect(listCalls(h).length).toBe(calls); expect(rows(h)).toHaveLength(2);
   });
-  test("without a readable summary the filters still work and show no counts", async () => {
+  test("without a readable summary the table still works and shows no waiting count", async () => {
     const { h } = await open({ summary: new Error("down") });
-    expect(cls(h, "filters")[0].querySelectorAll("button").map((b: any) => b.textContent)).toEqual(["全部", "待我处理", "进行中", "已完成"]);
+    expect(cls(h, "vl-counts")[0].textContent).toBe("3 个");
+    facet(h, "status", "running"); await flush(); expect(listCalls(h).at(-1)).toBe("/api/auth/v1/personal-tasks?limit=20&filter=running");
+  });
+  test("filters are remembered for the signed-in user when the page is opened again", async () => {
+    const { h } = await open();
+    facet(h, "source", "dingtalk"); search(h, "abc");
+    const next = h.window.testFeatureFactory(h.context, undefined); h.document.body.append(next.node);
+    expect(next.node.querySelector("select[data-filter=source]").value).toBe("dingtalk");
+    expect(next.node.querySelector(".vl-search").value).toBe("abc");
+    next.dispose();
   });
 });
 
-describe("search and list", () => {
-  test("rows show title, source and agent name, a shared badge and relative time", async () => {
+describe("table and list", () => {
+  test("columns are 任务 | Agent | 状态 | 来源 | 更新时间, with a status badge and relative time", async () => {
     const { h } = await open();
+    expect(h.page.node.querySelectorAll("th").map((n: any) => n.textContent).filter(Boolean)).toEqual(["任务", "Agent", "状态", "来源", "更新时间"]);
     expect(rows(h)).toHaveLength(3);
-    const first = rows(h)[0]; expect(first.querySelectorAll("strong")[0].textContent).toBe("整理本周周报");
-    expect(first.textContent).toContain("网页test周报助手"); expect(first.querySelectorAll(".wait")[0].textContent).toBe("待回复"); expect(first.textContent).toContain("5 分钟前");
-    expect(cls(h, "table-head")[0].textContent).toContain("任务来源发起者Agent");
+    expect(cells(rows(h)[0])).toEqual(["整理本周周报", "周报助手", "待回复", "网页", "5 分钟前"]);
+    expect(rows(h)[0].querySelectorAll(".vl-badge-warn")).toHaveLength(1);
+    expect(cells(rows(h)[1])[2]).toBe("运行中"); expect(rows(h)[1].querySelectorAll(".vl-badge-neutral")).toHaveLength(1);
+    expect(cells(rows(h)[2])[2]).toBe("已完成"); expect(rows(h)[2].querySelectorAll(".vl-badge-ok")).toHaveLength(1);
     expect(cls(h, "list-foot")[0].textContent).toContain("3 件任务");
   });
-  test("an unresolved agent leaves the source alone", async () => {
-    const { h } = await open({ agents: new Error("down") }); expect(rows(h)[0].querySelectorAll(".task-cell")[0].textContent).toBe("网页");
+  test("failed and cancelled tasks read as red and grey chips", async () => {
+    const { h } = await open({ tasks: [task(ids[0]!, "failed"), task(ids[1]!, "cancelled")] });
+    expect(rows(h)[0].querySelectorAll(".vl-badge-error")[0].textContent).toBe("失败");
+    expect(rows(h)[1].querySelectorAll(".vl-badge-neutral")[0].textContent).toBe("已取消");
+  });
+  test("no task shows a 发起人 badge any more: a group member's task is the member's own (R6-3)", async () => {
+    const { h } = await open({ tasks: [task(ids[0]!, "running", { delegatedRequester: { displayName: "小李", subjectSuffix: "1234" } }), task(ids[1]!, "running")] });
+    expect(rows(h)[0].querySelectorAll(".vt-requester")).toHaveLength(0);
+    expect(cls(h, "detail")[0].textContent).not.toContain("发起人");
+  });
+  test("an unresolved agent reads 助手, never an id", async () => {
+    const { h } = await open({ agents: new Error("down") }); expect(cells(rows(h)[0])[1]).toBe("助手");
   });
   test("search filters the loaded rows by title and input without a request", async () => {
     const { h } = await open(); const before = h.calls.length;
-    h.input("task-search", "流水线"); expect(rows(h)).toHaveLength(1); expect(rows(h)[0].textContent).toContain("分析流水线失败原因");
-    h.input("task-search", "没有这个"); expect(rows(h)).toHaveLength(0); expect(cls(h, "list-empty")[0].textContent).toContain("没有匹配的任务");
-    h.input("task-search", ""); expect(rows(h)).toHaveLength(3);
+    search(h, "流水线"); expect(rows(h)).toHaveLength(1); expect(rows(h)[0].textContent).toContain("分析流水线失败原因");
+    search(h, "没有这个"); expect(rows(h)).toHaveLength(0); expect(cls(h, "list-empty")[0].textContent).toContain("没有匹配的任务");
+    search(h, ""); expect(rows(h)).toHaveLength(3);
     expect(h.calls.slice(before).filter((c: any) => !c.path.includes("/events?"))).toHaveLength(0);
   });
   test("search also matches the request body, not only the title", async () => {
     const { h } = await open({ tasks: [task(ids[0]!, "running", { title: "短标题" }, "短标题\n正文里有 Orion 项目")] });
-    h.input("task-search", "orion"); expect(rows(h)).toHaveLength(1);
+    search(h, "orion"); expect(rows(h)).toHaveLength(1);
   });
 });
 
 describe("selection and routes", () => {
   test("#tasks selects the first task on wide screens without navigating", async () => {
     const { h } = await open(); expect(h.navigations).toEqual([]);
-    expect(rows(h)[0].classList.contains("active")).toBe(true); expect(rows(h)[0].getAttribute("aria-current")).toBe("true"); expect(rows(h)[1].classList.contains("active")).toBe(false);
+    expect(rows(h)[0].classList.contains("selected")).toBe(true); expect(rows(h)[0].getAttribute("aria-selected")).toBe("true"); expect(rows(h)[1].classList.contains("selected")).toBe(false);
     expect(cls(h, "detail")[0].querySelectorAll("h2")[0].textContent).toBe("整理本周周报");
   });
-  test("clicking a row navigates to #tasks/<id>", async () => {
+  test("clicking a row navigates to #tasks/<id> when the shell cannot swap the route in place", async () => {
     const { h } = await open(); rows(h)[1].click(); expect(h.navigations).toEqual(["#tasks/" + ids[1]]);
   });
   test("#tasks/<id> selects that task, shows it in the detail and reveals it on narrow screens", async () => {
     const { h } = await open({ taskId: ids[1]! });
     expect(h.calls[0]!.path).toBe("/api/auth/v1/personal-tasks/" + ids[1]);
-    expect(rows(h)[1].classList.contains("active")).toBe(true); expect(rows(h)[0].classList.contains("active")).toBe(false);
+    expect(rows(h)[1].classList.contains("selected")).toBe(true); expect(rows(h)[0].classList.contains("selected")).toBe(false);
     expect(cls(h, "detail")[0].querySelectorAll("h2")[0].textContent).toBe("分析流水线失败原因");
     expect(cls(h, "detail")[0].scrollIntoViewCalls).toHaveLength(0);
   });
   test("a selected task outside the current filter still shows its detail", async () => {
     const { h } = await open({ taskId: ids[1]!, detail: task(ids[1]!, "running", {}, "分析流水线失败原因"), tasks: [task(ids[0]!, "completed", { result: null })] });
-    expect(rows(h)).toHaveLength(1); expect(rows(h)[0].classList.contains("active")).toBe(false); expect(cls(h, "detail")[0].querySelectorAll("h2")[0].textContent).toContain("分析流水线失败原因");
+    expect(rows(h)).toHaveLength(1); expect(rows(h)[0].classList.contains("selected")).toBe(false); expect(cls(h, "detail")[0].querySelectorAll("h2")[0].textContent).toContain("分析流水线失败原因");
+  });
+  test("the detail sits in the pane beside the table, which scrolls on its own", async () => {
+    const { h } = await open();
+    const md = cls(h, "vl-md")[0]; expect(md.dataset.mode).toBe("split");
+    const pane = cls(h, "vl-md-detail")[0]; expect(pane.className).toContain("vl-scroll"); expect(pane.querySelectorAll("article")).toHaveLength(1);
+    expect(cls(h, "vl-md-list")[0].querySelectorAll("table")).toHaveLength(1); expect(cls(h, "vl-table-scroll")[0].className).toContain("vl-scroll");
   });
   test("detail head: badge, short TASK id, meta and task detail tabs", async () => {
     const { h } = await open({ taskId: ids[1]! });
@@ -233,19 +265,25 @@ describe("执行过程 tab", () => {
 });
 
 describe("empty and failure states", () => {
-  test("no tasks at all: first-use with a link to Home and no toolbar", async () => {
+  test("no tasks at all: a sentence and one button to Home, no table", async () => {
     const { h } = await open({ tasks: [] });
-    expect(cls(h, "first-use")[0].textContent).toContain("还没有任务"); expect(cls(h, "task-workspace")).toHaveLength(0); expect(cls(h, "filters")).toHaveLength(0);
-    cls(h, "first-use")[0].querySelectorAll("button")[0].click(); expect(h.navigations).toEqual(["#home"]);
+    expect(cls(h, "vl-empty")[0].textContent).toContain("还没有任务"); expect(cls(h, "vl-md")[0].hidden).toBe(true); expect(cls(h, "vl-filterbar")).toHaveLength(1);
+    cls(h, "vl-empty")[0].querySelectorAll("button")[0].click(); expect(h.navigations).toEqual(["#home"]);
   });
   test("a filter with no matches is a quiet list-empty, and the detail asks for a selection", async () => {
-    const { h } = await open({ byFilter: { running: [] } }); h.button("进行中1").click(); await flush();
-    expect(cls(h, "task-list")[0].querySelectorAll(".list-empty")[0].textContent).toContain("没有匹配的任务");
+    const { h } = await open({ byFilter: { running: [] } }); facet(h, "status", "running"); await flush();
+    expect(cls(h, "vl-md-list")[0].querySelectorAll(".list-empty")[0].textContent).toContain("没有匹配的任务");
     expect(cls(h, "detail")[0].querySelectorAll(".list-empty")[0].textContent).toContain("选择一件任务");
-    expect(cls(h, "first-use")).toHaveLength(0);
+    expect(cls(h, "vl-empty")).toHaveLength(0);
   });
-  test("a failed list read is an error, not an empty list", async () => {
-    const { h } = await open({ listFails: true }); expect(text(h)).toContain("读取失败"); expect(text(h)).not.toContain("还没有任务"); expect(text(h)).not.toContain("PRIVATE");
+  test("a failed list read is an error bar with a retry, not an empty list, and leaks nothing", async () => {
+    const { h } = await open({ listFails: true }); expect(cls(h, "vl-bar-error")).toHaveLength(1); expect(text(h)).toContain("个人任务读取失败"); expect(text(h)).not.toContain("还没有任务"); expect(text(h)).not.toContain("PRIVATE");
+    expect(cls(h, "vl-bar-error")[0].querySelectorAll("button")[0].textContent).toBe("重试");
+  });
+  test("a missing task is a Chinese error, not a raw code", async () => {
+    const h = await featureHarness("./features/personal-tasks/index.ts", "createPersonalTasksPage", async (path: string) => { if (path.endsWith("/summary")) return {}; if (path === "/api/auth/v1/agents") return agentsValue; const e: any = new Error("not_found"); e.status = 404; e.code = "not_found"; throw e; }, false, [ids[4]], owner);
+    await h.page.refresh(); await flush();
+    expect(text(h)).not.toContain("not_found"); expect(cls(h, "vl-bar-error")).toHaveLength(1);
   });
   test("a failed list with a good detail still shows the detail", async () => {
     const { h } = await open({ listFails: true, taskId: ids[1]! }); expect(cls(h, "detail")[0].querySelectorAll("h2")[0].textContent).toBe("分析流水线失败原因"); expect(text(h)).toContain("任务列表暂时无法读取");
@@ -281,9 +319,10 @@ describe("review fixes", () => {
   });
   test("rows are links to #tasks/<id> that route through the app on a plain click", async () => {
     const { h } = await open();
-    expect(rows(h)[1].tagName.toLowerCase()).toBe("a"); expect(rows(h)[1].getAttribute("href")).toBe("#tasks/" + ids[1]);
-    const event = rows(h)[1].dispatch("click"); expect(event.defaultPrevented).toBe(true); expect(h.navigations).toEqual(["#tasks/" + ids[1]]);
-    const modified = rows(h)[2].dispatch("click", { ctrlKey: true }); expect(modified.defaultPrevented).toBe(false); expect(h.navigations).toHaveLength(1);
+    const link = (row: any) => row.querySelectorAll("a")[0];
+    expect(link(rows(h)[1]).getAttribute("href")).toBe("#tasks/" + ids[1]);
+    const event = link(rows(h)[1]).dispatch("click"); expect(event.defaultPrevented).toBe(true); expect(h.navigations).toEqual(["#tasks/" + ids[1]]);
+    const modified = link(rows(h)[2]).dispatch("click", { ctrlKey: true }); expect(modified.defaultPrevented).toBe(false); expect(h.navigations).toHaveLength(1);
   });
   test("a short list says 显示最近 N 件 and 加载更多 raises the limit up to 100", async () => {
     const { h } = await open({ tasks: many(20), summary: { all: 45, attention: 0, running: 45, done: 0 } });
@@ -296,9 +335,9 @@ describe("review fixes", () => {
     expect(labels(h)).not.toContain("加载更多");
     const full = await open({ tasks: many(3) }); expect(labels(full.h)).not.toContain("加载更多"); expect(cls(full.h, "list-foot")[0].textContent).toBe("3 件任务");
   });
-  test("search says it covers the loaded tasks only", async () => {
-    const { h } = await open(); expect(cls(h, "search")[0].querySelectorAll("input")[0].getAttribute("placeholder")).toBe("在已加载的任务中搜索");
-    h.input("task-search", "流水线"); expect(cls(h, "list-foot")[0].textContent).toContain("在已加载的任务中搜索");
+  test("filtering says it covers the loaded tasks only", async () => {
+    const { h } = await open(); expect(cls(h, "vl-search")[0].placeholder).toBe("搜索任务标题或内容");
+    search(h, "流水线"); expect(cls(h, "list-foot")[0].textContent).toContain("在已加载的任务中筛选");
   });
   test("opening My tasks reads the summary once", async () => {
     const { h } = await open(); expect(h.calls.filter((c: any) => c.path.endsWith("/summary"))).toHaveLength(1);
@@ -308,21 +347,24 @@ describe("review fixes", () => {
  test("selection with an in-place route keeps the list and its scroll position", async () => {
   const { h } = await open();
   const hashes: string[] = []; h.context.replaceSubviewHash = (hash: string) => hashes.push(hash);
-  const list = cls(h, "task-rows")[0]; list.scrollTop = 125;
+  const list = cls(h, "vl-table-scroll")[0]; list.scrollTop = 125;
   rows(h)[1].click(); await flush();
   expect(hashes).toEqual(["#tasks/" + ids[1]]); expect(h.navigations).toEqual([]);
-  expect(cls(h, "task-rows")[0]).toBe(list); expect(list.scrollTop).toBe(125);
+  expect(cls(h, "vl-table-scroll")[0]).toBe(list); expect(list.scrollTop).toBe(125);
   expect(cls(h, "detail")[0].scrollIntoViewCalls).toHaveLength(0);
   expect(cls(h, "detail")[0].querySelectorAll("h2")[0].textContent).toBe("分析流水线失败原因");
 });
 
 test("source and Agent filters operate on loaded rows without fetching", async () => {
  const { h } = await open({ tasks: [task(ids[0]!, "completed"), task(ids[1]!, "completed", { request: { ...task(ids[1]!, "completed").request, source: { provider: "dingtalk", connectionScope: "private", conversationId: "c", messageId: "m" } } })] });
- const source = h.byId("task-filter-source"); source.value = "dingtalk"; source.dispatch("change");
+ const before = listCalls(h).length;
+ facet(h, "source", "dingtalk");
  expect(rows(h)).toHaveLength(1); expect(rows(h)[0].textContent).toContain("钉钉");
- source.value = ""; source.dispatch("change"); expect(rows(h)).toHaveLength(2);
- const agent = h.byId("task-filter-agent"); agent.value = "unknown-agent"; agent.dispatch("change"); expect(rows(h)).toHaveLength(0);
- agent.value = ""; agent.dispatch("change"); expect(rows(h)).toHaveLength(2);
+ facet(h, "source", ""); expect(rows(h)).toHaveLength(2);
+ facet(h, "agent", "unknown-agent"); expect(rows(h)).toHaveLength(0);
+ facet(h, "agent", otherKey); expect(rows(h)).toHaveLength(2);
+ facet(h, "agent", ""); expect(rows(h)).toHaveLength(2);
+ expect(listCalls(h).length).toBe(before);
 });
 
 test("detail loading keeps reply input closed until the final panel is ready", async () => {

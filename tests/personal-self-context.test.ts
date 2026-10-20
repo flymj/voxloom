@@ -19,6 +19,16 @@ test("owner section names identity, model, effort, skills, resources and source"
   expect(text).toContain("agent_self.describe");
 });
 
+test("schedule delivery awareness uses host-admitted group ownership and denied reasons", () => {
+  const line = (input: SelfContextInput) => selfContextSection(input).split("\n").find(line => line.includes("本次可用的定时任务投递位置"));
+  expect(line({ ...base, sourceProvider: "dingtalk", scheduleConversationKind: "group" })).toContain("conversation（本群共享身份所有者");
+  const denied = line({ ...base, sourceProvider: "dingtalk", scheduleConversationKind: null, scheduleConversationReason: "你不是本群共享身份的成员" });
+  expect(denied).toContain("task_page");
+  expect(denied).toContain("你不是本群共享身份的成员");
+  expect(denied).not.toContain("conversation");
+  expect(line({ ...base, scheduleConversationKind: "direct" })).not.toContain("conversation");
+});
+
 test("an owner of an interactive run sees update_config available", () => {
   const view = describeSelf(base);
   expect(view.available_operations).toEqual(["describe", "update_config", "host_skills.info", "host_skills.list", "host_skills.install", "host_skills.enable", "schedule_create", "schedule_list", "schedule_update", "schedule_pause", "schedule_resume", "schedule_delete", "schedule_history", "mcp_list", "mcp_tools"]);

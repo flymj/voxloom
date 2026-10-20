@@ -24,8 +24,7 @@ async function fixture() {
   const platform = Registry.open(paths.registryDb);
   cleanups.push(() => platform.close());
   const accounts = platform.accounts();
-  const invitation = accounts.createInvitation({ maxUses: 1 });
-  const owner = (await accounts.register({ username: "owner", password: "a-secure-password", invitationCode: invitation.code })).user.userId;
+  const owner = (await accounts.register({ username: "owner", password: "a-secure-password" })).user.userId;
   const ownerPaths = prepareAccountTenant(paths, owner).paths;
   const registry = Registry.open(ownerPaths.registryDb);
   cleanups.push(() => registry.close());
@@ -51,7 +50,7 @@ async function fixture() {
   writeFileSync(join(ownerPaths.root, "knowloom", "endpoint.json"), JSON.stringify({
     schema: "voxloom.knowloom.endpoint.v1", url: `http://127.0.0.1:${upstream.port}/mcp/`, token,
   }));
-  const prepare = async (beforeAccess: () => void | Promise<void> = () => {}) => {
+  const prepare = async (beforeAccess: (access: { kbIds: readonly string[] | null }) => void | Promise<void> = () => {}) => {
     const lease = await preparePersonalKnowledge({ platformPaths: paths, userId: owner, agent,
       requestedKbIds: ["manual"], isLive: () => true, beforeAccess });
     cleanups.push(() => lease.close());

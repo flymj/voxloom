@@ -112,7 +112,7 @@ async function fixture(options: { scripts?: Record<string, Step[]>; maxTaskRunti
   const kbSecret = "UPSTREAM-KNOWLEDGE-" + "z".repeat(40);
   if (options.realKnowledge) {
     const accounts = registry.accounts();
-    userId = (await accounts.register({ invitationCode: accounts.createInvitation({ maxUses: 1 }).code, username: "researcher", password: "Fixture-password-1234" })).user.userId;
+    userId = (await accounts.register({ username: "researcher", password: "Fixture-password-1234" })).user.userId;
     const tenant = prepareAccountTenant(paths, userId);
     agentRegistry = Registry.open(tenant.paths.registryDb); cleanups.push(() => agentRegistry.close());
     const kb = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(request) {
@@ -516,6 +516,35 @@ describe("personal tasks over the executor link (real executor child)", () => {
     expect(f.calls.dispatchArgs[1]!.session).toEqual(f.calls.dispatchArgs[2]!.session);
     expect([...f.upstream.log.toolNames].filter(n => /^mcp_knowloom/u.test(n))).toEqual([]);
     expect(f.kbCalls).toHaveLength(count);
+  }, 120_000);
+
+  test("a group installation's bound knowledge bases are reported group-authorized; the same read without an installation is private", async () => {
+    const f = await fixture({ realKnowledge: true, knowloomKbs: ["manual"], scripts: {
+      "MARK-KB-GROUP": [{ tool: "knowledge", operation: "search", args: { kb: "manual", question: "frost" } }],
+      "MARK-KB-DM": [{ tool: "knowledge", operation: "search", args: { kb: "manual", question: "frost" } }],
+    } });
+    const scopes: Array<{ requestId: string; scope: unknown }> = [];
+    f.service.setChannelPublisher({
+      protectKnowledge: (_userId, requestId, scope) => { scopes.push({ requestId, scope }); },
+      publishState: () => null, publish: () => { throw new Error("no sends in this fixture"); },
+    });
+    const admit = (marker: string, installation?: { installationId: string; hostAccountId: string }) => {
+      const input = f.input(marker);
+      return f.service.admitChannelTask(f.userId, { ...input,
+        source: { provider: "dingtalk", connectionScope: "fixture-channel", conversationId: "fixture-room", messageId: input.idempotencyKey },
+        policy: { revision: input.agent.revision, catalogRevision: 1, actionIds: ["dws.doc.search"] }, session: { key: "a".repeat(64) },
+        ...(installation === undefined ? {} : { installation }),
+      });
+    };
+    const group = await admit("MARK-KB-GROUP", { installationId: "inst-1", hostAccountId: f.userId });
+    expect((await f.until(group.request.requestId, v => ["completed", "failed"].includes(v.status))).status).toBe("completed");
+    const direct = await admit("MARK-KB-DM");
+    expect((await f.until(direct.request.requestId, v => ["completed", "failed"].includes(v.status))).status).toBe("completed");
+    const of = (id: string) => scopes.filter(entry => entry.requestId === id).map(entry => entry.scope);
+    expect(of(group.request.requestId).length).toBeGreaterThan(0);
+    expect(of(group.request.requestId).every(scope => JSON.stringify(scope) === JSON.stringify({ groupAuthorized: true }))).toBe(true);
+    expect(of(direct.request.requestId).length).toBeGreaterThan(0);
+    expect(of(direct.request.requestId).every(scope => scope === undefined)).toBe(true);
   }, 120_000);
 
   test("capability inventory: tools the model is offered inside an executor run (read+write, verified boundary)", async () => {
@@ -1507,8 +1536,8 @@ describe("cancelled executor execution closure",()=>{
       const task = await f.service.createTask(A, f.input("MARK-MCP-RO"));
       const done = await f.until(task.request.requestId, v => ["completed", "failed"].includes(v.status));
       expect(done.status).toBe("completed");
-      const grant = f.calls.dispatchArgs[0]!.mcp as { url: string; token: string; servers: Array<{ serverId: string; label: string; readOnly: boolean; tools?: Array<{ name: string; tier: string }>; more?: number }> };
-      expect(grant.servers).toEqual([{ serverId: "quotes", label: "Quotes", readOnly: true, tools: [{ name: "broken", tier: "read" }, { name: "get_quote", tier: "read" }], more: 0 }]);
+      const grant = f.calls.dispatchArgs[0]!.mcp as { url: string; token: string; servers: Array<{ serverId: string; label: string; readOnly: boolean; tools?: Array<{ name: string; tier: string; level?: string }>; more?: number }> };
+      expect(grant.servers).toEqual([{ serverId: "quotes", label: "Quotes", readOnly: true, tools: [{ name: "broken", tier: "read", level: "read" }, { name: "get_quote", tier: "read", level: "read" }], more: 0 }]);
       // The run instruction the model saw lists the visible tools by tier; the write-tier tool of a read-only mount is not named.
       const seen = f.upstream.log.lastMessages;
       expect(seen).toContain("quotes__get_quote");

@@ -11,7 +11,6 @@ import { makeDispatchFixture } from "./helpers/dispatch-fixture.ts";
 test("C1 concurrent knowledge questions: a failed Runtime turn is recoverable and does not pin the lane", async () => {
   const fixture = makeDispatchFixture();
   fixture.bind("group-a", "小志刚", "Answer from knowledge", {
-    capabilityPacks: ["assistant", "coding"],
     codingWorkspace: true,
   });
   fixture.runtime.intentPreview = {
@@ -73,7 +72,6 @@ test("C2 spoken coding acknowledgement stays a sentence, not an investigation fo
 test("C3 invalid intake JSON falls back to answering instead of a routing dead-end", async () => {
   const fixture = makeDispatchFixture();
   fixture.bind("group-a", "小志刚", "Answer from knowledge", {
-    capabilityPacks: ["assistant", "coding"],
     codingWorkspace: true,
   });
   fixture.runtime.malformedIntake = true;
@@ -93,9 +91,9 @@ test("C3 invalid intake JSON falls back to answering instead of a routing dead-e
   ).toContain("所以你是单线程按顺序返回的吗？");
 });
 
-test("C4 write-eligible hosted turns request Build; read-only cannot exceed Aerie's Plan ceiling", () => {
-  expect(runtimeRequestedMode(["read"])).toBe("plan");
-  expect(runtimeRequestedMode(["read", "write"])).toBe("build");
+test("C4 hosted turns request the general mode; access_mode carries the ceiling", () => {
+  expect(runtimeRequestedMode(["read"])).toBe("general");
+  expect(runtimeRequestedMode(["read", "write"])).toBe("general");
 });
 
 test("C5 the first follow-up can see an earlier request that was never answered", async () => {
@@ -154,4 +152,23 @@ test("C7 an unanswered request from the same sender is shown once the reply fail
   expect(
     fixture.workspaceManager.open(installation).listUnansweredRequestMessages({}),
   ).toHaveLength(1);
+});
+
+test("a failed foreground run whose model connection died says why in the final reply", async () => {
+  const fixture = makeDispatchFixture();
+  fixture.bind("group-a", "小志刚", "Answer from knowledge", { codingWorkspace: true });
+  fixture.runtime.runStatus = "failed";
+  fixture.runtime.emptyFailedResult = true;
+  const failed = { status: 0, retry_decision: "retry", transport_cause: { hop: "llm-proxy", name: "Error", code: "ECONNRESET", elapsed_ms: 12000 }, upstream_error: { type: "upstream_error", message: "sk-ant-SECRET" } };
+  fixture.runtime.runtimeEvents = [
+    { sequence: 1, type: "model.request.attempt.failed", occurred_at: 1, data: failed },
+    { sequence: 2, type: "model.error", occurred_at: 2, data: { ...failed, code: "upstream_error", retry_decision: "exhausted" } },
+  ];
+  fixture.acceptMention("group-a", "event-model-lost", "总结一下");
+
+  await new Dispatcher(fixture.dependencies).tick(1_000);
+
+  const content = fixture.channel.updates.at(-1)?.content ?? "";
+  expect(content).toBe(`${SERVICE_FAILURE_CONTENT}\n模型流中断：本地代理 ECONNRESET @12.0s，0 token（已重试 1 次）`);
+  expect(content).not.toContain("sk-ant");
 });

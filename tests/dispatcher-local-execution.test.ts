@@ -8,20 +8,20 @@ import { makeDispatchFixture } from "./helpers/dispatch-fixture.ts";
 const NOTICE = "此实例已开启多人私有任务模式，管理员账号下不执行编码任务。";
 
 test("conversationRunAuthority yields read-only authority when local execution is disabled", () => {
-  expect(conversationRunAuthority({ hasCoding: true, codingWorkspaceRoot: "/r", localExecutionDisabled: true }))
+  expect(conversationRunAuthority({ mayWrite: true, codingWorkspaceRoot: "/r", localExecutionDisabled: true }))
     .toEqual({ requestedCapabilities: ["read"] });
-  expect(conversationRunAuthority({ hasCoding: true, codingWorkspaceRoot: "/r", localExecutionDisabled: false }))
+  expect(conversationRunAuthority({ mayWrite: true, codingWorkspaceRoot: "/r", localExecutionDisabled: false }))
     .toEqual({ requestedCapabilities: ["read", "write"], repositoryRoot: "/r" });
 });
 
 test("disabled: a coding-capable Agent with a bound workspace still answers, read-only", async () => {
   const fixture = makeDispatchFixture();
-  const installed = fixture.bind("group-a", "Builder", "Build", { capabilityPacks: ["assistant", "coding"], codingWorkspace: true });
+  const installed = fixture.bind("group-a", "Builder", "Build", { codingWorkspace: true });
   fixture.acceptMention("group-a", "event-a", "PZ1 属于哪个 palladium");
   await new Dispatcher({ ...fixture.dependencies, localExecutionDisabled: true }).tick(1_000);
   expect(fixture.runtime.calls).toHaveLength(1);
   expect(fixture.runtime.calls[0]).toMatchObject({
-    sessionScopeId: conversationSessionScopeId(installed.installationId, "user"),
+    sessionScopeId: conversationSessionScopeId(installed.installationId, "user", "group"),
     requestedCapabilities: ["read"],
   });
   expect(fixture.runtime.calls[0]?.repositoryRoot).toBeUndefined();
@@ -29,7 +29,7 @@ test("disabled: a coding-capable Agent with a bound workspace still answers, rea
 
 test("disabled: a coding request gets the fixed text and creates no coding task", async () => {
   const fixture = makeDispatchFixture();
-  const installation = fixture.bind("group-a", "Builder", "Build", { capabilityPacks: ["coding"], codingWorkspace: true });
+  const installation = fixture.bind("group-a", "Builder", "Build", { codingWorkspace: true });
   fixture.runtime.intentPreview = { selectedCapability: "coding", intent: "change", workflow: "implementation", confidence: 0.99, requiresWrite: true };
   fixture.runtime.preparationResult = {
     status: "ready",

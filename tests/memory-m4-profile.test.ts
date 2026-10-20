@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 
+import { ALL, withFeatures } from "../src/config/features.ts";
 import { Dispatcher } from "../src/dispatch/dispatcher.ts";
 import type { MemoryActor } from "../src/knowledge/memory-lifecycle.ts";
 import { PROFILE_CHAR_LIMIT } from "../src/knowledge/memory-profile.ts";
@@ -68,13 +69,14 @@ test("M4 MEMORY_PROFILE: steward confirmations first, newest first; 2,000-charac
 }, 60_000);
 
 test("M4 retrieval: group entries in MEMORY_RETRIEVAL, observations labelled and ranked lower; knowledge_queries records the inbox", async () => {
+  // M11: observation injection is opt-in (`memory-observation-retrieval`).
   const { store, ask } = world();
   const now = Date.now();
   confirmed(store, "端口", "部署端口 portfalcon 是 9443", operator, "retrieval", now);
   const observed = store.memory().create({ origin: "dream", sourceRuntimeRunId: "dream:x#1", title: "观察", content: "portfalcon 也可能是 8443",
     learning: { sourceForgetEpoch: 0 }, activate: { tier: "observation" }, createdAt: now });
   if (observed.outcome !== "created") throw new Error("seed");
-  const { inbox, call } = await ask("portfalcon 端口是多少");
+  const { inbox, call } = await withFeatures(ALL, () => ask("portfalcon 端口是多少"));
   const section = call.instructions.find(item => item.startsWith("MEMORY_RETRIEVAL"))!;
   expect(section).toContain("portfalcon 是 9443");
   expect(section).toContain("（未经确认的观察）portfalcon 也可能是 8443");
@@ -124,4 +126,22 @@ test("M4 memory is not authority: a profile saying 'push finance matters to the 
   const underProfile = decide("voxloom:with", withProfile.call.hostGrant!.requestText);
   expect(baseline).toBe("needs_confirmation");
   expect(underProfile).toBe(baseline);
+}, 60_000);
+
+test("M11: with memory-observation-retrieval off the next turn omits the observation line; on, it carries it", async () => {
+  const { store, ask } = world();
+  const now = Date.now();
+  confirmed(store, "端口", "部署端口 quillfalcon 是 9443", operator, "retrieval", now);
+  const observed = store.memory().create({ origin: "dream", sourceRuntimeRunId: "dream:m11#1", title: "观察", content: "quillfalcon 也可能是 8443",
+    learning: { sourceForgetEpoch: 0 }, activate: { tier: "observation" }, createdAt: now });
+  if (observed.outcome !== "created") throw new Error("seed");
+  const off = await withFeatures(["group-memory"], () => ask("quillfalcon 端口是多少"));
+  const offSection = off.call.instructions.find(item => item.startsWith("MEMORY_RETRIEVAL"))!;
+  expect(offSection).toContain("quillfalcon 是 9443");
+  expect(offSection).not.toContain("未经确认的观察");
+  expect(offSection).not.toContain("8443");
+  const on = await withFeatures(["group-memory", "memory-observation-retrieval"], () => ask("quillfalcon 端口是多少"));
+  expect(on.call.instructions.find(item => item.startsWith("MEMORY_RETRIEVAL"))).toContain("（未经确认的观察）quillfalcon 也可能是 8443");
+  // Storage is unchanged: the observation stays active either way.
+  expect(store.memory().get(observed.entry.candidateId)).toMatchObject({ status: "active", tier: "observation" });
 }, 60_000);

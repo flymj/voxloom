@@ -115,7 +115,6 @@ describe("inspectAerieReadiness when only a remote Agent codes", () => {
         displayName: "远端编码专家",
         instructions: "在远端环境里执行编码工作。",
         modelId: "qca:remote",
-        capabilityPacks: ["coding"],
         kind: "qca",
         qcaAgentId: "agent_00o8tennlspa8gg24bn9",
         qcaEnvironmentId: "env_00o8t90v62cxtaibrvv3",
@@ -143,7 +142,6 @@ describe("inspectAerieReadiness when only a remote Agent codes", () => {
         displayName: "本地编码者",
         instructions: "在本机执行编码工作。",
         modelId: "bailian:qwen3.8-flash",
-        capabilityPacks: ["assistant", "coding"],
       });
 
       const report = await inspectAerieReadiness(paths, registry);

@@ -17,9 +17,9 @@ export interface AgentChangeClassification {
 
 export const ASSISTANT_FIELDS = [
   "displayName", "serviceProfile", "instructions", "dreamTime", "modelId", "memoryModelId",
-  "thinkingEffort", "limits", "skills", "knowloomKbs", "capabilityPacks",
-  "discloseKnowledgeSources", "discloseCodePaths", "pzoneAccess", "codingExecutionMode", "a2aPublished",
-  "workspaceDirectories", "mcpServers",
+  "thinkingEffort", "limits", "skills", "knowloomKbs",
+  "discloseKnowledgeSources", "discloseCodePaths", "pzoneAccess", "a2aPublished",
+  "workspaceDirectories", "mcpServers", "readOnly",
 ] as const;
 export type AssistantField = (typeof ASSISTANT_FIELDS)[number];
 
@@ -91,7 +91,7 @@ export function classifyAgentChange(before: AgentLike, after: AgentLike): AgentC
   for (const field of ["displayName", "serviceProfile", "instructions", "dreamTime"] as const) {
     if (!same(before[field], after[field])) push(field, field, "direct", before[field], after[field]);
   }
-  for (const field of ["modelId", "memoryModelId", "codingExecutionMode"] as const) {
+  for (const field of ["modelId", "memoryModelId"] as const) {
     if (before[field] !== after[field]) push(field, field, "confirm", before[field], after[field]);
   }
   if (before.thinkingEffort !== after.thinkingEffort) {
@@ -107,6 +107,8 @@ export function classifyAgentChange(before: AgentLike, after: AgentLike): AgentC
   for (const field of ["a2aPublished", "discloseKnowledgeSources", "discloseCodePaths"] as const) {
     if (before[field] !== after[field]) push(field, field, after[field] ? "confirm" : "direct", before[field], after[field]);
   }
+  // Leaving read-only widens what the Agent may do; entering it never does.
+  if (before.readOnly !== after.readOnly) push("readOnly", "readOnly", before.readOnly ? "confirm" : "direct", before.readOnly, after.readOnly);
   const limitNames = new Set([...Object.keys(before.limits), ...Object.keys(after.limits)]);
   for (const name of limitNames) {
     const from = (before.limits as Record<string, number | null>)[name] ?? null;
@@ -115,7 +117,6 @@ export function classifyAgentChange(before: AgentLike, after: AgentLike): AgentC
   }
   items.push(
     ...setItems("knowloomKbs", before.knowloomKbs, after.knowloomKbs, ref => ref),
-    ...setItems("capabilityPacks", before.capabilityPacks, after.capabilityPacks, pack => pack),
     ...setItems("skills", before.skills, after.skills, skill => skill.name),
     ...setItems("mcpServers", before.mcpServers, after.mcpServers, id => id),
     ...workspaceDirectoryItems(before.workspaceDirectories, after.workspaceDirectories),

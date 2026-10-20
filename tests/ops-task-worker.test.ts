@@ -109,7 +109,7 @@ function fixture() {
   const now = (): number => time;
   const admin = new OpsAdmin({ registry, credentials, operatorId: OPERATOR, now });
   const targetAdmin = new TargetAdmin({ registry: registry.executionTargets(), credentials, paths });
-  const agent = registry.createAgent({ displayName: "Ops", modelId: "fixture:model", capabilityPacks: ["assistant", "exec"] });
+  const agent = registry.createAgent({ displayName: "Ops", modelId: "fixture:model" });
   const board = admin.boards.createBoard({ displayName: "Ops board" });
   const slot = admin.boards.bindAgent({ boardId: board.boardId, agentId: agent.agentId, expectedRevision: null });
   targetAdmin.create({ targetId: "host-a", displayName: "Lab host", transport: "ssh", host: "lab.example.test",

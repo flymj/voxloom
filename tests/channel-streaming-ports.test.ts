@@ -64,14 +64,14 @@ test("mode input chooses streaming once verdict, template and producer line up",
   } finally { rmSync(f.root, { recursive: true, force: true }); }
 });
 
-test.each([true, "pending"] as const)("production group admission remains legacy with matching E0 and producer %s", (produces) => {
-  const f = fixture({ verdict: true, connection: DINGTALK, produces, drained: true });
+test("production group admission uses matching E0 and retries unknown producer support", () => {
+  const f = fixture({ verdict: true, connection: DINGTALK, produces: true, drained: true });
   try {
-    const input = f.ports.modeInput({ userId: "u1", intake: { connectionId: "conn-1", conversationKind: "group" } as never });
-    expect(chooseDeliveryMode(input)).toBe("legacy");
-    expect(input.connectionTemplateConfigured).toBe(false);
-    expect(input.producerSupported).toBe(false);
+    expect(chooseDeliveryMode(f.ports.modeInput({ userId: "u1", intake: { connectionId: "conn-1", conversationKind: "group" } as never }))).toBe("streaming");
   } finally { rmSync(f.root, { recursive: true, force: true }); }
+  const pending = fixture({ verdict: true, connection: DINGTALK, produces: "pending", drained: true });
+  try { expect(() => pending.ports.modeInput({ userId: "u1", intake: { connectionId: "conn-1", conversationKind: "group" } as never })).toThrow("run_event_support_pending"); }
+  finally { rmSync(pending.root, { recursive: true, force: true }); }
 });
 
 test("mode input rejects E0 evidence from another connection", () => {
@@ -144,11 +144,12 @@ test("a workbench intake stays legacy when the installation cannot produce run e
   } finally { rmSync(pending.root, { recursive: true, force: true }); }
 });
 
- test("a shared group task uses the verified card path rather than a second result card", () => {
+ test("group card admission ignores obsolete shared capability metadata", () => {
   const f = fixture({ verdict: true, connection: DINGTALK, produces: true, drained: true });
   try {
-    const input = f.ports.modeInput({ userId: "u1", intake: { connectionId: "conn-1", conversationKind: "group",
-      capabilitySource: { accountId: "u1", pluginIds: ["a1"], bindingEpoch: 1 } } as never });
+    const input = f.ports.modeInput({ userId: "u1", intake: { connectionId: "conn-1", conversationKind: "group" } as never });
     expect(chooseDeliveryMode(input)).toBe("streaming");
+    // even a stray capability source on an old row changes nothing
+    expect(chooseDeliveryMode(f.ports.modeInput({ userId: "u1", intake: { connectionId: "conn-1", conversationKind: "group", capabilitySource: { accountId: "u1", pluginIds: ["a1"], bindingEpoch: 1 } } as never }))).toBe("streaming");
   } finally { rmSync(f.root, { recursive: true, force: true }); }
 });

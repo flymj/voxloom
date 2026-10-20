@@ -1,3 +1,4 @@
+import { featureEnabled } from "../config/features.ts";
 import { GroupSkillRunStore, resolveSkillRunAuthority } from "../skills/group-skill-run-store.ts";
 import { currentGroupSkillGrants, groupSkillInstallAccount, groupSkillInstallArgsSchema, groupSkillInstallResult, installGroupLibrarySkill, type GroupSkillInstallScope } from "../skills/group-skill-install.ts";
 import { PLATFORM_OWNER_ACCOUNT_ID } from "../accounts/personal-tools/channel-ledger.ts";
@@ -26,12 +27,14 @@ import { assertAccountResourcePath } from "../accounts/tenant-layout.ts";
 import { RuntimeTelemetry } from "../telemetry/runtime-telemetry.ts";
 import { CompletionTelemetry } from "../telemetry/completion-collector.ts";
 import type { TelemetrySource } from "../telemetry/store.ts";
-import type { AgentDefinition, AgentSkillRef, RuntimeOutputEvent } from "../domain.ts";
+import { TEXT_GUARD_KEYS, blockStability, orderInstructionBlocks, type InstructionBlock, type ContextManifest, type AgentDefinition, type AgentSkillRef, type InstallationTextGuards, type RuntimeOutputEvent } from "../domain.ts";
 import { AgentSkillStore } from "../skills/agent-skill-store.ts";
 import { builtinSkillIndex, hostSkillScopeRoots, readBuiltinSkill } from "../skills/host-skills.ts";
 import { materializeExtraSkillScope, type ExtraSkillScope, type SkillOwner } from "../skills/run-skill-scope.ts";
 import { mergeDefaultProviderScope } from "../skills/default-provider-skills.ts";
 import { AgentSkillManagerService } from "../skills/agent-skill-manager.ts";
+import { effectiveSkillSourceHosts } from "../config/skill-source-hosts.ts";
+import { scopedGitCredentialPolicy } from "../workspaces/git-policy.ts";
 import { createAgentSkillSourceResolver } from "../skills/agent-skill-source.ts";
 import { RobotPushBroker, robotPushInstruction } from "../notify/robot-push-broker.ts";
 import { RoutineBroker, routineInstruction } from "../automation/routine-broker.ts";
@@ -63,6 +66,7 @@ import { resolveKnowLoomScopeConnection, type KnowLoomResolvedEndpoint } from ".
 import { isScopeServerId } from "../knowledge/scope-grants.ts";
 import { prepareExecutorKnowledge, type PersonalKnowledgeGrant } from "../executor/knowledge.ts";
 import { prepareExecutorMcp, type McpRunGrant } from "../executor/mcp-mount.ts";
+import { resolveWebAccess } from "../web/resolve-web-access.ts";
 import {
   appendWebAccessInstruction,
   warnWebAccessMcp,
@@ -99,7 +103,7 @@ import {
 import { Registry, type RuntimeSessionRecord } from "../storage/registry.ts";
 import { commonAgentAwareness } from "./agent-awareness.ts";
 import { completeBuiltinChat } from "./builtin-chat.ts";
-import { resolveMemorySlot, type ForegroundMemoryPort } from "../knowledge/memory-profile.ts";
+import { resolveMemoryBlocks, resolveMemorySlot, type ForegroundMemoryPort } from "../knowledge/memory-profile.ts";
 import {
   ASSISTANT_PACK_DIR,
   materializeRuntimePack,
@@ -193,9 +197,46 @@ export function unifiedIntakeInstructions(remoteDelegateCount: number, explicitR
   ].join("\n");
 }
 
+/** Fills the memory slot in `instructions` and, when present, in the blocks they derive from. */
+function withMemorySections(input: GenericRunInput, sections: readonly string[]): GenericRunInput {
+  const blocks = input.instructionBlocks !== undefined && input.instructionBlocks.length > 0 ? resolveMemoryBlocks(input.instructionBlocks, sections) : undefined;
+  return blocks === undefined
+    ? { ...input, instructions: resolveMemorySlot(input.instructions, sections) }
+    : { ...input, instructionBlocks: blocks, instructions: blocks.map(block => block.text) };
+}
+
 let activeHost = false;
+/** R12: puts back the process git environment changed for the active host (see scopedGitCredentialPolicy). */
+let releaseGitPolicy: (() => void) | null = null;
 
 export interface GenericRunInput {
+  /**
+   * The ContextManifest assembly contract: named blocks (stable prefix before per-Run suffix). When present the host builds
+   * the instructions it sends FROM these blocks and requires `instructions` to be exactly their texts in this order
+   * (a mismatch is a caller bug and throws a contract error). Callers without blocks keep `instruction_<i>` names.
+   */
+  instructionBlocks?: ReadonlyArray<InstructionBlock>;
+  /** Observation only: the recent-conversation window messages the caller put into `instructions`. */
+  sessionWindow?: ReadonlyArray<{ messageId: string; runtimeRunId: string | null; direction: string; bytes: number }>;
+  /**
+   * Trusted, host-set: the channel subject id of the person whose message started this Run; never from model output.
+   * A Run that suspends on a Runtime question is bound to this asker; unset (routines, self-tasks) means no binding.
+   */
+  askerSubjectId?: string;
+  /**
+   * Trusted, host-set: create (or require) the Runtime session with `concurrency.max_parallel_runs` = this value.
+   * Only a group-shared conversation session sets it; the value is part of the session's identity, so a change rotates.
+   */
+  sessionConcurrency?: number;
+  /**
+   * Trusted, host-set: the recent-conversation block in full and a variant without the messages the Runtime session
+   * already holds. The host swaps in `deduped.text` only when it reuses exactly `deduped.runtimeSessionId`.
+   */
+  recentConversation?: {
+    blockName: "recent_conversation";
+    full: string | null;
+    deduped: { runtimeSessionId: string; text: string | null; excludedMessageIds: string[] } | null;
+  };
   /** Trusted prepared object only; executor strips this field from raw run/resume input. */
   pluginResources?: PreparedPluginRunResources;
   /** Host-only authority, passed through trusted in-process dispatch options; strip from external run input. */
@@ -216,6 +257,8 @@ export interface GenericRunInput {
   externalMcp?: McpRunGrant;
   /** The Agent's mounted MCP server ids, read by the parent to issue a grant; never forwarded to or honoured by a Runtime. */
   mcpServers?: readonly string[];
+  /** R13: the Agent is read-only; the parent mounts its MCP servers under a read ceiling and offers no plugin actions. Never forwarded. */
+  readOnly?: boolean;
   agentId?: string;
   skills?: readonly AgentSkillRef[];
   /**
@@ -223,6 +266,11 @@ export interface GenericRunInput {
    * layered after the Agent's own selection. Names must not repeat the Agent's skills or builtins.
    */
   extraSkillScope?: ExtraSkillScope;
+  /**
+   * Trusted, host-set only: the installation's opt-in Runtime text-wording guards, derived from the trusted
+   * installation record. Never read from message text, model output or untrusted input; omitted for Chat.
+   */
+  textGuards?: InstallationTextGuards;
   // Shared Chat uses completion-only execution: no repository, native tools,
   // MCP servers, or capability packs may be activated by this request.
   chatIsolation?: boolean;
@@ -234,6 +282,8 @@ export interface GenericRunInput {
   workspaceRoot?: string;
   instructionRevision: number;
   requestedCapabilities: readonly RuntimeCapability[];
+  /** Set only by the durable coding task path; every other Run is `general`. */
+  codingTask?: boolean;
   repositoryRoot?: string;
   repositories?: CodingRuntimeTaskInput["repositories"];
   defaultRepositoryId?: string;
@@ -257,7 +307,7 @@ export interface GenericRunInput {
    */
   forgetEpoch?: { expected: number; current: () => number };
   /** G1 (b) reuse check for an existing foreground session (conservative before the M4 marker, precise after). */
-  sessionGuard?: (session: ForegroundSessionFacts) => { reusable: boolean; reason: string };
+  sessionGuard?: (session: ForegroundSessionFacts) => { reusable: boolean; reason: string; observedChange?: string };
   /**
    * M4 injection snapshot (plan "注入快照在提交之前冻结，受理之后再绑定 run").
    * The instructions carry MEMORY_SECTIONS_SLOT; the host freezes the
@@ -305,7 +355,21 @@ export function codingTaskRequestedCapabilities(
   return ["read", "write"];
 }
 
+/**
+ * Conversation, personal, ops-free background and isolated-chat Runs are
+ * submitted in the Runtime's `general` mode: VoxLoom no longer sends a coding
+ * mode (Plan/Build) for them. The capability ceiling is `access_mode`
+ * (`controlled_write` when write is requested, otherwise `read_only`) and the
+ * profile is `general`. Only the durable coding task (feature `coding-pipeline`)
+ * is explicitly a coding task and keeps Build/Plan via `codingTaskRequestedMode`.
+ */
 export function runtimeRequestedMode(
+  _capabilities: readonly RuntimeCapability[],
+): "general" {
+  return "general";
+}
+
+export function codingTaskRequestedMode(
   capabilities: readonly RuntimeCapability[],
 ): "plan" | "build" {
   // Aerie caps read_only / inspect at Plan. requested_mode=build on that
@@ -315,7 +379,8 @@ export function runtimeRequestedMode(
 }
 
 export function conversationRunAuthority(input: {
-  hasCoding: boolean;
+  /** The run may write to a bound repository root (R11: no longer an Agent pack; R12 removes the binding). */
+  mayWrite: boolean;
   codingWorkspaceRoot?: string | null;
   /** Multi-user mode: no write authority in an administrator-account process. */
   localExecutionDisabled?: boolean;
@@ -329,7 +394,7 @@ export function conversationRunAuthority(input: {
   // prompt/TaskSpec fence on derived coding_task runs.
   const root = input.codingWorkspaceRoot?.trim() ?? "";
   if (input.localExecutionDisabled === true) return { requestedCapabilities: ["read"] };
-  if (input.hasCoding && root !== "") {
+  if (input.mayWrite && root !== "") {
     return { requestedCapabilities: ["read", "write"], repositoryRoot: root };
   }
   return { requestedCapabilities: ["read"] };
@@ -388,6 +453,33 @@ export interface RuntimeRunOptions {
    * A resumed run is followed from `afterSequence` again, so an observer may see a sequence more than once.
    */
   onEvent?: (event: Record<string, unknown>) => void;
+  /** Reports how the conversation's Runtime session was chosen. Best effort and synchronous: a throwing observer is ignored. */
+  onSessionDecision?: (info: RuntimeSessionDecision) => void;
+  /**
+   * Observes the per-Run ContextManifest (block names, digests and sizes, never bodies) once the submission is
+   * assembled and before it is sent. Best effort and synchronous: a throwing observer is ignored.
+   */
+  onContextManifest?: (manifest: ContextManifest) => void;
+  /** Reports that persisting the manifest failed (code and inbox id only). The submit still proceeds; a throwing observer is ignored. */
+  onContextManifestRecordFailed?: (info: { code: string; inboxId: string }) => void;
+}
+
+export interface QuestionMatch {
+  matched: boolean;
+  reason: "bound_to_sender" | "run_asker" | "binding_conflict" | "unbound_legacy" | "no_asker_rejected" | "other_asker_excluded" | "none" | "ambiguous";
+  excluded: number;
+}
+
+export interface RuntimeSessionDecision {
+  correlationId: string;
+  sessionScopeId: string;
+  decision: "reused" | "replaced" | "created";
+  reason: string;
+  generation: number;
+  /** A reused session whose memory entries changed since it was created (observation only; never a rotation reason). */
+  memoryChange?: string;
+  /** The session's parallel Run ceiling; null for the serial default. */
+  maxParallelRuns: number | null;
 }
 
 export interface RuntimeSessionStore {
@@ -446,6 +538,11 @@ export interface RuntimeHostOptions {
    * executor's own host never sets this.
    */
   localExecutionDisabled?: boolean;
+  /**
+   * R12: point this process's git at the managed credential-free gitconfig before the Runtime spawns shell children
+   * (they inherit `process.env`). Production hosts set it; embedded test hosts leave the process environment alone.
+   */
+  gitCredentialPolicy?: boolean;
   /** Additional host-owned providers; their grants are supplied per run, never through public RPC input. */
   hostCapabilities?: readonly inProcess.HostCapabilityProvider[];
 }
@@ -716,9 +813,11 @@ export class RuntimeHost implements CodingRuntimePort {
   readonly capabilities: NonNullable<CodingRuntimePort["capabilities"]> = {};
   pluginCommandsSupported = false;
   readonly #handle: inProcess.InProcessRuntimeHandle;
+  readonly #sessionSelection = new Map<string, Promise<void>>();
   readonly #paths: VoxLoomPaths;
   #skillInstallRuns: GroupSkillRunStore | null = null;
   readonly #sessionStore: RuntimeSessionStore;
+  readonly #questionMatches = new Map<string, QuestionMatch>();
   readonly #workspaces: Pick<WorkspaceManager, "open">;
   readonly #agentSkillManager: AgentSkillManagerService | null;
   readonly #hostSkillForwarding: inProcess.HostSkillManagementPort | undefined;
@@ -815,11 +914,13 @@ export class RuntimeHost implements CodingRuntimePort {
         dataDir: options.paths.runtimeDataDir,
         experience: "none",
         memoryTools: "disabled",
+        // VoxLoom owns the configured web backend and its per-run MCP selection.
+        nativeWebToolsEnabled: false,
         modelProviderConnection: provisionModelProviderConnection(options.paths.root),
       };
       const agentSkillManager = options.sessionStore instanceof Registry
         ? new AgentSkillManagerService({ paths: options.paths, registry: options.sessionStore,
-          sourceResolver: createAgentSkillSourceResolver(options.paths) })
+          sourceResolver: createAgentSkillSourceResolver(options.paths, { allowedHosts: () => effectiveSkillSourceHosts(options.paths) }) })
         : null;
       let host: RuntimeHost;
       if (agentSkillManager !== null) runtimeOptions.hostSkillManagement = {
@@ -831,7 +932,8 @@ export class RuntimeHost implements CodingRuntimePort {
       const workspaces = options.workspaces ?? new WorkspaceManager(options.paths.workspacesDir);
       if (options.sessionStore instanceof Registry) {
         runtimeOptions.hostCapabilities = [
-          createGroupMemoryProvider(new GroupMemoryBroker({ registry: options.sessionStore, workspaces })),
+          // R13: the group_memory tool exists only in a build with the `group-memory` feature.
+          ...(featureEnabled("group-memory") ? [createGroupMemoryProvider(new GroupMemoryBroker({ registry: options.sessionStore, workspaces }))] : []),
           createRobotPushProvider(new RobotPushBroker({
             registry: options.sessionStore,
             ...(options.knownSecrets === undefined ? {} : { knownSecrets: options.knownSecrets }),
@@ -863,6 +965,10 @@ export class RuntimeHost implements CodingRuntimePort {
       // Runtime-managed commands inherit process.env: host-only secrets move
       // into a private map first (host readers use sealedSecret).
       sealShellSecrets();
+      if (options.gitCredentialPolicy === true) {
+        try { releaseGitPolicy = scopedGitCredentialPolicy(options.paths).release; }
+        catch (error) { console.warn(`git credential policy unavailable: ${error instanceof Error ? error.message.slice(0, 200) : "unknown"}`); }
+      }
       const handle = inProcess.startInProcessRuntime(runtimeOptions);
       host = new RuntimeHost(handle, options, previousPackRoots, agentSkillManager, workspaces);
       try {
@@ -870,6 +976,9 @@ export class RuntimeHost implements CodingRuntimePort {
         // Fail closed if an older Runtime silently ignores either host option.
         if (handle.context.experience !== "none" || handle.context.memoryTools !== "disabled") {
           throw new Error("Runtime does not enforce host memory isolation; agent-core 0.1.8 or later is required");
+        }
+        if (handle.context.nativeWebToolsEnabled !== false) {
+          throw new Error("Runtime does not enforce host web tool isolation; update agent-core");
         }
         if (process.env.VOXLOOM_ACCOUNT_WORKER !== "1") await assertPlatformModelsReady(options.paths.root);
         if(options.rootProcessRole && process.env.VOXLOOM_ACCOUNT_WORKER!=="1"){
@@ -887,6 +996,7 @@ export class RuntimeHost implements CodingRuntimePort {
           Array.isArray(advertised.runtime_protocol_capabilities) && advertised.runtime_protocol_capabilities.includes("runtime.repository-scope.v1")) {
           host.capabilities.repositoryScopeV1 = { maxRepositories: 16 };
         }
+        host.capabilities.sessionConcurrency = optionalRecord(advertised.lifecycle_capabilities).session_concurrency === true;
         host.#mcpScopeSupported = host.#supportsMcpScope(advertised);
         if (host.#knowledgeScopes === undefined && options.sessionStore instanceof Registry) {
           host.#knowledgeScopeFallback = {
@@ -927,6 +1037,7 @@ export class RuntimeHost implements CodingRuntimePort {
     } catch (error) {
       activeHost = false;
       unsealShellSecrets();
+      releaseGitPolicy?.(); releaseGitPolicy = null;
       if (previousPackRoots === undefined) delete process.env[PACK_ROOTS_ENV];
       else process.env[PACK_ROOTS_ENV] = previousPackRoots;
       throw error;
@@ -1025,7 +1136,14 @@ export class RuntimeHost implements CodingRuntimePort {
     );
   }
 
-  async hasPendingQuestion(sessionScopeId: string, correlationId?: string, currentForgetEpoch?: number): Promise<boolean> {
+  /** Why the last `hasPendingQuestion` for a correlation id answered as it did (read once by the dispatcher trace). */
+  takeQuestionMatch(correlationId: string): QuestionMatch | undefined {
+    const match = this.#questionMatches.get(correlationId);
+    this.#questionMatches.delete(correlationId);
+    return match;
+  }
+
+  async hasPendingQuestion(sessionScopeId: string, correlationId?: string, currentForgetEpoch?: number, askerSubjectId?: string): Promise<boolean> {
     const session = this.#sessionStore.getRuntimeSession(sessionScopeId);
     if (session === null || session.invalidatedAt !== null ||
       session.boundEpoch !== this.#sessionStore.getForegroundBindingEpoch(sessionScopeId)) return false;
@@ -1041,7 +1159,75 @@ export class RuntimeHost implements CodingRuntimePort {
         return true;
       }
     }
-    return (await this.#pendingQuestions(session.runtimeSessionId, questions)).length === 1;
+    const match = await this.#matchPendingQuestions(session.runtimeSessionId, questions, askerSubjectId, sessionScopeId);
+    if (correlationId !== undefined) {
+      this.#questionMatches.set(correlationId, { matched: match.pending.length === 1, reason: match.reason, excluded: match.excluded });
+      if (this.#questionMatches.size > 256) this.#questionMatches.delete(this.#questionMatches.keys().next().value!);
+    }
+    return match.pending.length === 1;
+  }
+
+  /**
+   * Pending questions that this asker may answer. The Run's persisted `asker_subject_id` is the authority (a binding is
+   * only a cache of it): a question whose Run names an asker is matchable by that asker alone. A Run without an asker
+   * (older Runs, routines, personal tasks) is matchable only in a legacy per-sender scope, whose key proves the asker;
+   * never in the shared installation scope. Callers without an asker (routines, self-tasks) keep scope matching.
+   */
+  async #matchPendingQuestions(runtimeSessionId: string, questions: Record<string, unknown>[], askerSubjectId: string | undefined, sessionScopeId?: string): Promise<{
+    pending: Record<string, unknown>[]; reason: QuestionMatch["reason"]; excluded: number;
+  }> {
+    const all = await this.#pendingQuestionRuns(runtimeSessionId, questions);
+    if (askerSubjectId === undefined || askerSubjectId === "") {
+      const reason = all.length === 0 ? "none" : all.length > 1 ? "ambiguous" : "unbound_legacy";
+      return { pending: all.map(item => item.question), reason, excluded: 0 };
+    }
+    const registry = this.#sessionStore instanceof Registry ? this.#sessionStore : null;
+    let bindings = new Map<string, { askerSubjectId: string }>();
+    try {
+      bindings = new Map((registry?.listPendingQuestionBindings(runtimeSessionId) ?? []).map(b => [`${b.runtimeRunId}\u0000${b.questionId}`, b]));
+    } catch { /* the binding is only an index of the Run's asker */ }
+    // A per-sender key (`<installation>:foreground:<sender>[:public-read]`) proves who may answer a Run without an asker.
+    const scopeSender = sessionScopeId === undefined ? undefined
+      : /^[^:]+:foreground:(.+?)(?::public-read)?$/u.exec(sessionScopeId)?.[1];
+    const pending: Record<string, unknown>[] = [];
+    let excluded = 0;
+    let bound = 0;
+    let fromRun = 0;
+    let rejected = 0;
+    let conflicts = 0;
+    for (const { question, runAsker } of all) {
+      const binding = bindings.get(`${String(question.run_id)}\u0000${String(question.question_id)}`);
+      // The Run is the authority; a binding never supplies or overrides ownership.
+      const owner = runAsker === "" ? undefined : runAsker;
+      if (owner !== undefined) {
+        if (binding !== undefined && binding.askerSubjectId !== owner) conflicts += 1;
+        if (owner !== askerSubjectId) { excluded += 1; continue; }
+        if (binding !== undefined && binding.askerSubjectId === owner) bound += 1; else fromRun += 1;
+      } else if (scopeSender !== undefined && scopeSender === askerSubjectId) {
+        // legacy per-sender scope: the key proves the asker (reported as unbound_legacy)
+      } else { rejected += 1; excluded += 1; continue; }
+      pending.push(question);
+    }
+    const reason: QuestionMatch["reason"] = pending.length > 1 ? "ambiguous"
+      : conflicts > 0 ? "binding_conflict"
+      : pending.length === 1 ? (bound === 1 ? "bound_to_sender" : fromRun === 1 ? "run_asker" : "unbound_legacy")
+      : rejected > 0 && excluded === rejected ? "no_asker_rejected" : excluded > 0 ? "other_asker_excluded" : "none";
+    return { pending, reason, excluded };
+  }
+
+  /** Binds the open questions of a Run that just suspended on the user to the person who started it. */
+  async #bindSuspendedQuestions(input: GenericRunInput, runtimeSessionId: string, runtimeRunId: string): Promise<void> {
+    if (!(this.#sessionStore instanceof Registry) || input.askerSubjectId === undefined || input.askerSubjectId === "") return;
+    try {
+      const installationId = /^([^:]+):foreground(?::|$)/u.exec(input.sessionScopeId)?.[1] ?? input.telemetry?.installationId ?? input.hostGrant?.installationId;
+      if (installationId === undefined) return;
+      const open = (await this.#sessionQuestions(runtimeSessionId)).filter(q => q.run_id === runtimeRunId && q.status === "open");
+      for (const question of open) {
+        if (typeof question.question_id !== "string") continue;
+        this.#sessionStore.recordPendingQuestionBinding({ runtimeRunId, questionId: question.question_id, installationId,
+          runtimeSessionId, inboxId: input.correlationId, askerSubjectId: input.askerSubjectId });
+      }
+    } catch (error) { console.warn(`pending question binding failed (ownership still follows the Run asker): ${error instanceof Error ? error.message : String(error)}`); }
   }
 
   /** Query the immutable submission identity before dispatcher resolves a live Agent. */
@@ -1122,6 +1308,15 @@ export class RuntimeHost implements CodingRuntimePort {
     memory.bind(inboxId, admission.submitManifest.admission_seq, admission.submitManifest.candidate_ids, runId);
   }
 
+  /** A caller that disagrees with its own manifest is a bug: `instructions` must be the block texts in block order. */
+  #assertManifestContract(input: GenericRunInput): void {
+    if (input.instructionBlocks === undefined || input.instructionBlocks.length === 0) return;
+    const derived = input.instructionBlocks.map(block => block.text);
+    if (derived.length !== input.instructions.length || derived.some((text, index) => text !== input.instructions[index])) {
+      throw runtimeContractError("Run instructions differ from their instructionBlocks");
+    }
+  }
+
   async run(
     input: GenericRunInput,
     options: RuntimeRunOptions = {},
@@ -1142,7 +1337,27 @@ export class RuntimeHost implements CodingRuntimePort {
       // The frozen submission belongs to another input epoch: reassemble.
       throw new ForgetEpochChangedError("replay");
     }
-    const session = frozen ?? await this.#ensureSession(input);
+    this.#assertManifestContract(input);
+    const decisionHolder: { decision: RuntimeSessionDecision["decision"] | null } = { decision: null };
+    const session = frozen ?? await this.#serializedSession(input.sessionScopeId, () => this.#ensureSession(input, (info) => {
+      decisionHolder.decision = info.decision;
+      options.onSessionDecision?.(info);
+    }));
+    let dedupedMessageIds: string[] = [];
+    const dedupe = input.recentConversation?.deduped;
+    if (frozen === null && decisionHolder.decision === "reused" && dedupe != null && dedupe.runtimeSessionId === session.runtimeSessionId) {
+      const full = input.recentConversation!.full;
+      if (full !== null) {
+        const swap = <T extends { text: string }>(blocks: readonly T[]): T[] => dedupe.text === null
+          ? blocks.filter(block => block.text !== full)
+          : blocks.map(block => block.text === full ? { ...block, text: dedupe.text! } : block);
+        // The block list is the contract: the swapped blocks produce the instructions.
+        input = input.instructionBlocks !== undefined && input.instructionBlocks.length > 0
+          ? (blocks => ({ ...input, instructionBlocks: blocks, instructions: blocks.map(block => block.text) }))(swap(input.instructionBlocks))
+          : { ...input, instructions: input.instructions.flatMap(text => text !== full ? [text] : dedupe.text === null ? [] : [dedupe.text]) };
+        dedupedMessageIds = [...dedupe.excludedMessageIds];
+      }
+    }
     const epoch = registry?.getForegroundBindingEpoch(input.sessionScopeId) ?? null;
     let clientRequestId = frozen?.clientRequestId ?? `voxloom:${input.correlationId}${epoch !== null && epoch > 1 ? `:epoch:${epoch}` : ""}`;
     if (frozen === null && registry !== null && epoch !== null && input.agentId !== undefined) {
@@ -1169,9 +1384,10 @@ export class RuntimeHost implements CodingRuntimePort {
     const admitted = frozen;
     // M4 steps 3–4, run only after lookup_submission missed: recheck the
     // frozen rows, persist the manifest, then render what is submitted.
+    let memorySections: string[] = [];
     const prepareSubmission = (): GenericRunInput => {
       if (memory === undefined || admitted === null || admitted.admissionFormat !== "m4" || admitted.admissionSeq === null) {
-        return { ...input, instructions: resolveMemorySlot(input.instructions, []) };
+        return withMemorySections(input, []);
       }
       if (foregroundEpoch !== undefined && admitted.sourceForgetEpoch !== null && foregroundEpoch.current() !== admitted.sourceForgetEpoch) {
         memory.dropBatch(input.correlationId, admitted.admissionSeq, "forget_epoch_changed");
@@ -1181,7 +1397,8 @@ export class RuntimeHost implements CodingRuntimePort {
       const checked = memory.recheck(input.correlationId, admitted.admissionSeq);
       registry!.writeSubmitManifest(input.correlationId, admitted.clientRequestId, { admission_seq: admitted.admissionSeq, candidate_ids: checked.candidateIds });
       this.onAfterManifest?.(input.correlationId);
-      return { ...input, instructions: resolveMemorySlot(input.instructions, checked.sections) };
+      memorySections = checked.sections;
+      return withMemorySections(input, checked.sections);
     };
     const telemetryKey = { runtimeSessionId: session.runtimeSessionId, clientRequestId };
     // Best effort at the request boundary. A ledger that cannot be written (a
@@ -1216,7 +1433,13 @@ export class RuntimeHost implements CodingRuntimePort {
       // rebound, so the record the admission was frozen from still exists).
       const sessionRecord = "repositoryId" in session ? session : registry!.getRuntimeSession(session.sessionScopeId);
       if (sessionRecord === null) throw runtimeContractError("Frozen admission has no recoverable session record");
-      submitted = await this.#lookupOrSubmit(session.runtimeSessionId, sessionRecord.repositoryId, clientRequestId, input, prepareSubmission, prepareTelemetry);
+      const observeManifest = (prepared: GenericRunInput, finalBlocks: ReadonlyArray<InstructionBlock>, params: Record<string, unknown>) =>
+        this.#observeContextManifest({
+          input: prepared, finalBlocks, params, memorySections, sessionRecord, runtimeSessionId: session.runtimeSessionId, dedupedMessageIds,
+          onContextManifest: options.onContextManifest,
+          onContextManifestRecordFailed: options.onContextManifestRecordFailed,
+        });
+      submitted = await this.#lookupOrSubmit(session.runtimeSessionId, sessionRecord.repositoryId, clientRequestId, input, prepareSubmission, prepareTelemetry, observeManifest);
     }
     const runtimeRunId = submitted.runtimeRunId;
     const assertScope = submitted.assertScope;
@@ -1246,6 +1469,10 @@ export class RuntimeHost implements CodingRuntimePort {
       resultText: runtimeSuspensionText(status, state),
       errorText: "",
     });
+    const suspended = async (status: string, state: Record<string, unknown>): Promise<RuntimeRunResult> => {
+      if (status === "waiting_user") await this.#bindSuspendedQuestions(input, session.runtimeSessionId, runtimeRunId);
+      return suspendedResult(status, state);
+    };
     // A resumed delivery may have already consumed the suspension event.
     // Runtime's event tail remains open for user/approval waits, so inspect
     // the durable state before following from any saved cursor.
@@ -1269,7 +1496,7 @@ export class RuntimeHost implements CodingRuntimePort {
       });
       const state = record(snapshot.delivery_state, "delivery state");
       if (isHostInputWait(state.status)) {
-        return suspendedResult(String(state.status), state);
+        return await suspended(String(state.status), state);
       }
     }
     let lastSequence = afterSequence;
@@ -1296,7 +1523,7 @@ export class RuntimeHost implements CodingRuntimePort {
             });
             const state = record(snapshot.delivery_state, "delivery state");
             if (isHostInputWait(state.status)) {
-              return suspendedResult(String(state.status), {
+              return await suspended(String(state.status), {
                 ...state,
                 wait: { ...optionalRecord(data.wait), ...optionalRecord(state.wait) },
               });
@@ -1313,7 +1540,7 @@ export class RuntimeHost implements CodingRuntimePort {
             if (obsolete) break;
             await new Promise<void>((resolve) => setTimeout(resolve, 10));
           }
-          if (!obsolete) return suspendedResult(String(data.status), data);
+          if (!obsolete) return await suspended(String(data.status), data);
         }
       }
       const output = projectOutputEvent(envelope);
@@ -1573,7 +1800,7 @@ export class RuntimeHost implements CodingRuntimePort {
           silent_repository_days: 90,
         },
         recent_conversation: input.conversationContext ?? [],
-        capabilities: input.capabilityPacks,
+        capabilities: ["assistant", "coding"],
         coding_workspace: {
           available: input.codingWorkspace.available,
           display_name: input.codingWorkspace.displayName,
@@ -1666,6 +1893,7 @@ export class RuntimeHost implements CodingRuntimePort {
       requestedCapabilities: codingTaskRequestedCapabilities(
         input.requiresWrite !== false,
       ),
+      codingTask: true,
       repositoryRoot: input.repositoryRoot,
       ...(input.repositories === undefined ? {} : { repositories: input.repositories }),
       ...(input.defaultRepositoryId === undefined ? {} : { defaultRepositoryId: input.defaultRepositoryId }),
@@ -1837,12 +2065,32 @@ export class RuntimeHost implements CodingRuntimePort {
       this.#skillInstallRuns = null;
       activeHost = false;
       unsealShellSecrets();
+      releaseGitPolicy?.(); releaseGitPolicy = null;
       if (this.#previousPackRoots === undefined) delete process.env[PACK_ROOTS_ENV];
       else process.env[PACK_ROOTS_ENV] = this.#previousPackRoots;
     }
   }
 
-  async #ensureSession(input: GenericRunInput): Promise<RuntimeSessionRecord> {
+  /**
+   * Members of one group share a session key, so two first messages can arrive together. Session selection for one key
+   * runs one at a time (create or rotate once, then reuse); submission is not serialized.
+   */
+  async #serializedSession<T>(sessionScopeId: string, select: () => Promise<T>): Promise<T> {
+    const previous = this.#sessionSelection.get(sessionScopeId) ?? Promise.resolve();
+    const current = previous.then(select, select);
+    const settled = current.then(() => undefined, () => undefined);
+    this.#sessionSelection.set(sessionScopeId, settled);
+    try { return await current; }
+    finally { if (this.#sessionSelection.get(sessionScopeId) === settled) this.#sessionSelection.delete(sessionScopeId); }
+  }
+
+  async #ensureSession(input: GenericRunInput, onDecision?: (info: RuntimeSessionDecision) => void): Promise<RuntimeSessionRecord> {
+    const decided = (decision: RuntimeSessionDecision["decision"], reason: string, session: RuntimeSessionRecord): RuntimeSessionRecord => {
+      try { onDecision?.({ correlationId: input.correlationId, sessionScopeId: input.sessionScopeId, decision, reason, generation: session.generation, ...(decision === "reused" && memoryChange !== undefined ? { memoryChange } : {}), maxParallelRuns: session.maxParallelRuns ?? null }); } catch { /* observer only */ }
+      return session;
+    };
+    let replaceReason: string | null = null;
+    let memoryChange: string | undefined;
     const repositoryMembers = this.#validateRepositoryInput(input);
     const capabilities = requestedCapabilities(input.requestedCapabilities);
     const capabilitiesDigest = digest(JSON.stringify(capabilities));
@@ -1882,6 +2130,11 @@ export class RuntimeHost implements CodingRuntimePort {
       root: runtimeRoot, default: input.defaultRepositoryId,
       repositories: [...repositoryMembers!].sort((a, b) => a.repositoryId.localeCompare(b.repositoryId)),
     }));
+    const maxParallelRuns = input.sessionConcurrency ?? null;
+    if (maxParallelRuns !== null) {
+      if (!Number.isInteger(maxParallelRuns) || maxParallelRuns < 1 || maxParallelRuns > 16) throw runtimeContractError("sessionConcurrency must be an integer from 1 to 16");
+      if (this.capabilities.sessionConcurrency !== true) throw runtimeContractError("Runtime does not support session concurrency");
+    }
     const boundEpoch = this.#sessionStore.getForegroundBindingEpoch(input.sessionScopeId);
     const forgetEpoch = FOREGROUND_SCOPE.test(input.sessionScopeId) ? input.forgetEpoch : undefined;
     let existing = this.#sessionStore.getRuntimeSession(input.sessionScopeId);
@@ -1897,14 +2150,17 @@ export class RuntimeHost implements CodingRuntimePort {
           ? { reusable: false, reason: "forget_epoch" }
           : input.sessionGuard?.({ runtimeSessionId: existing.runtimeSessionId, createdAt: existing.createdAt,
             createdForgetEpoch: existing.createdForgetEpoch ?? null, trackingMode: existing.trackingMode ?? "legacy" }) ?? { reusable: true, reason: "" };
+        if (guard.reusable && "observedChange" in guard && guard.observedChange !== undefined) memoryChange = guard.observedChange;
         if (!guard.reusable) {
+          replaceReason = guard.reason === "" ? "session_guard" : guard.reason;
           this.#sessionStore.invalidateRuntimeSession?.(input.sessionScopeId, Date.now());
           existing = this.#sessionStore.getRuntimeSession(input.sessionScopeId);
         }
       }
     }
     if (existing !== null && existing.invalidatedAt === null && existing.boundEpoch === boundEpoch) {
-      if (existing.repositoryRootDigest !== rootDigest || existing.requestedCapabilitiesDigest !== capabilitiesDigest) {
+      if (existing.repositoryRootDigest !== rootDigest || existing.requestedCapabilitiesDigest !== capabilitiesDigest ||
+        (existing.maxParallelRuns ?? null) !== maxParallelRuns) {
         const prior = await this.#dispatch("runtime.coding.lookup_submission", {
           session_id: existing.runtimeSessionId,
           client_request_id: `voxloom:${input.correlationId}`,
@@ -1916,7 +2172,7 @@ export class RuntimeHost implements CodingRuntimePort {
             this.#assertRepositoryScope(run, input);
             if (existing.requestedCapabilitiesDigest !== capabilitiesDigest) throw runtimeContractError("Existing repository Run has different capabilities");
             if (existing.repositoryRootDigest !== rootDigest) throw runtimeContractError("Existing repository scope differs from the task");
-            return existing;
+            return decided("reused", "prior_submission", existing);
           }
         } else {
           const error = record(prior.payload.error ?? {}, "lookup error");
@@ -1948,9 +2204,10 @@ export class RuntimeHost implements CodingRuntimePort {
       }
       if (
         existing.requestedCapabilitiesDigest === capabilitiesDigest &&
-        existing.repositoryRootDigest === rootDigest
+        existing.repositoryRootDigest === rootDigest &&
+        (existing.maxParallelRuns ?? null) === maxParallelRuns
       ) {
-        return existing;
+        return decided("reused", "scope_unchanged", existing);
       }
     }
 
@@ -1976,6 +2233,7 @@ export class RuntimeHost implements CodingRuntimePort {
       // the whole conversation turn.
       approval_mode: "full_access",
       default_model_id: input.modelId,
+      ...(maxParallelRuns === null ? {} : { concurrency: { max_parallel_runs: maxParallelRuns } }),
     });
     const runtimeSession = record(created.session, "created session");
     const capabilityDefaults = runtimeSession.capability_defaults;
@@ -1989,6 +2247,11 @@ export class RuntimeHost implements CodingRuntimePort {
       throw runtimeContractError(
         `Runtime created a session with unexpected capabilities: ${JSON.stringify(capabilityDefaults)}`,
       );
+    }
+    if (maxParallelRuns !== null) {
+      // The session wire document echoes the ceiling when it is not the serial default.
+      const echoed = optionalRecord(runtimeSession.concurrency).max_parallel_runs ?? 1;
+      if (echoed !== maxParallelRuns) throw runtimeContractError(`Runtime created a session with concurrency ${JSON.stringify(echoed)}, expected ${maxParallelRuns}`);
     }
     const now = Date.now();
     const recordToPersist: RuntimeSessionRecord = {
@@ -2004,15 +2267,16 @@ export class RuntimeHost implements CodingRuntimePort {
       requestedCapabilitiesDigest: capabilitiesDigest,
       repositoryRootDigest: rootDigest,
       generation: (existing?.generation ?? 0) + 1,
+      ...(maxParallelRuns === null ? {} : { maxParallelRuns }),
       createdAt: now,
       updatedAt: now,
     };
-    return existing === null
-      ? this.#sessionStore.recordRuntimeSession(recordToPersist)
-      : this.#sessionStore.replaceRuntimeSession(
-          recordToPersist,
-          existing.generation,
-        );
+    if (existing === null) return decided("created", "no_session", this.#sessionStore.recordRuntimeSession(recordToPersist));
+    const reason = replaceReason ?? (existing.invalidatedAt !== null ? "previously_invalidated"
+      : existing.boundEpoch !== boundEpoch ? "binding_epoch_changed"
+      : (existing.maxParallelRuns ?? null) !== maxParallelRuns && existing.repositoryRootDigest === rootDigest &&
+        existing.requestedCapabilitiesDigest === capabilitiesDigest ? "concurrency_changed" : "scope_changed");
+    return decided("replaced", reason, this.#sessionStore.replaceRuntimeSession(recordToPersist, existing.generation));
   }
 
   async #lookupOrSubmit(
@@ -2022,6 +2286,7 @@ export class RuntimeHost implements CodingRuntimePort {
     original: GenericRunInput,
     prepare?: () => GenericRunInput,
     beforeSubmission: () => unknown = () => {},
+    observeManifest?: (input: GenericRunInput, finalBlocks: ReadonlyArray<InstructionBlock>, submitParams: Record<string, unknown>) => (runtimeRunId: string) => void,
   ): Promise<{ runtimeRunId: string; assertScope: (actual: unknown) => void; questionContinuation?: boolean }> {
     let input = original;
     const lookup = await this.#dispatch("runtime.coding.lookup_submission", {
@@ -2066,9 +2331,9 @@ export class RuntimeHost implements CodingRuntimePort {
       return { runtimeRunId: requiredText(question.run_id, "question run_id"), questionContinuation: true,
         assertScope: await this.#knowledgeRunCheck(input, record(parent.run, "question run"), false) };
     }
-    const pendingQuestions = await this.#pendingQuestions(runtimeSessionId, questions);
+    const pendingQuestions = (await this.#matchPendingQuestions(runtimeSessionId, questions, input.askerSubjectId, input.sessionScopeId)).pending;
     if (pendingQuestions.length > 1) {
-      throw new RuntimeHostError("runtime_question_ambiguous", "The conversation has multiple unanswered Runtime questions", false);
+      throw new RuntimeHostError("runtime_question_ambiguous", "This asker has multiple unanswered Runtime questions", false);
     }
     if (pendingQuestions.length === 1) {
       const question = pendingQuestions[0]!;
@@ -2093,6 +2358,9 @@ export class RuntimeHost implements CodingRuntimePort {
         reply_id: clientRequestId,
       });
       const settled = record(replied.question, "answered question");
+      if (this.#sessionStore instanceof Registry) {
+        try { this.#sessionStore.settlePendingQuestionBinding(requiredText(question.run_id, "question run_id"), requiredText(question.question_id, "question_id"), Date.now()); } catch { /* binding bookkeeping only */ }
+      }
       if (
         settled.session_id !== runtimeSessionId ||
         settled.question_id !== question.question_id ||
@@ -2109,7 +2377,7 @@ export class RuntimeHost implements CodingRuntimePort {
     }
 
     // Lookup missed and no question takes the reply: this is a submission.
-    input = prepare?.() ?? { ...input, instructions: resolveMemorySlot(input.instructions, []) };
+    input = prepare?.() ?? withMemorySections(input, []);
     await this.#assertThinkingEffortSupported(input.modelId, input.thinkingEffort);
     await this.#assertImageInputSupported(input.modelId, input.attachments);
 
@@ -2146,43 +2414,52 @@ export class RuntimeHost implements CodingRuntimePort {
     }
     const hostCapabilityBinding = firstBinding === undefined ? undefined : { ...firstBinding, grants: capabilityBindings.flatMap(binding => binding.grants) };
     const knowledge = await this.#prepareKnowledgeScope(input, repositoryId);
+    // Host-appended blocks are named like the caller's; the final list is ordered prefix-then-suffix by block name.
+    const hostBlocks: Array<{ name: string; text: string }> = [
+      { name: "awareness", text: commonAgentAwareness({
+        modelId: input.modelId,
+        revision: input.instructionRevision,
+        skillNames: [...(input.skills ?? []), ...(input.extraSkillScope?.refs.filter(ref => ref.origin === "agent") ?? [])].map(skill => skill.name),
+        ...(hostCapabilityBinding === undefined ? {} : { hostCapabilityBinding }),
+        ...(hostSkillBinding === undefined ? {} : { hostSkillBinding }),
+        skillSources: hostSkillBinding !== undefined && hostSkillBinding === input.hostSkillBinding ? "git" : "local_and_git",
+      }) },
+      ...(groupMemory === undefined ? [] : [{ name: "group_memory", text: groupMemory.instruction }]),
+      ...(robotPush === undefined ? [] : [{ name: "robot_push", text: robotPush.instruction }]),
+      ...(routine === undefined ? [] : [{ name: "routine", text: routine.instruction }]),
+      ...inboundFileInstructions(input.files).map(text => ({ name: "inbound_files", text })),
+    ];
+    const beforeKnowloom = [...input.instructions, ...hostBlocks.map(block => block.text)];
+    const withKnowloom = appendKnowloomInstruction(beforeKnowloom, knowledge.kbIds);
+    if (withKnowloom.length > beforeKnowloom.length) hostBlocks.push({ name: "knowloom", text: withKnowloom[withKnowloom.length - 1]! });
+    const webConfig = this.#runWebAccess(input) ? this.#webAccessConfig() : null;
+    const withWebAccess = appendWebAccessInstruction(withKnowloom, webConfig);
+    if (withWebAccess.length > withKnowloom.length) hostBlocks.push({ name: "web_access", text: withWebAccess[withWebAccess.length - 1]! });
+    const callerBlocks: InstructionBlock[] = input.instructionBlocks !== undefined && input.instructionBlocks.length > 0
+      ? [...input.instructionBlocks]
+      : input.instructions.map((text, index) => ({ name: `instruction_${index}`, text, stability: "prefix" as const }));
+    const finalBlocks = orderInstructionBlocks([...callerBlocks, ...hostBlocks.map(block => ({ ...block, stability: blockStability(block.name) }))]);
+    const instructionTexts = finalBlocks.map(block => block.text);
     const submitParams: Record<string, unknown> = {
       skill_scope: skillScope,
       mcp_scope: knowledge.mcp_scope,
       ...(repositoryScope === undefined ? {} : { repository_scope: repositoryScope }),
       session_id: runtimeSessionId,
+      ...(input.askerSubjectId === undefined || input.askerSubjectId === "" || input.chatIsolation === true ? {} : { asker_subject_id: input.askerSubjectId }),
       contract_version: sessionManager.AGENT_RUN_CODING_CONTRACT_VERSION,
       message: input.message,
       model_id: input.modelId,
       ...(input.thinkingEffort == null ? {} : { model_options: input.thinkingEffort === "auto" ? { thinking: "auto" } : { reasoning_effort: input.thinkingEffort } }),
       client_request_id: clientRequestId,
       host_id: "voxloom",
-      requested_mode: runtimeRequestedMode(input.requestedCapabilities),
+      requested_mode: input.codingTask === true
+        ? codingTaskRequestedMode(input.requestedCapabilities)
+        : runtimeRequestedMode(input.requestedCapabilities),
       intent_mode: input.intentMode ?? "fast",
       access_mode: input.requestedCapabilities.includes("write")
         ? "controlled_write"
         : "read_only",
-      instructions: appendWebAccessInstruction(
-        appendKnowloomInstruction(
-          [
-            ...input.instructions,
-            commonAgentAwareness({
-              modelId: input.modelId,
-              revision: input.instructionRevision,
-              skillNames: [...(input.skills ?? []), ...(input.extraSkillScope?.refs.filter(ref => ref.origin === "agent") ?? [])].map(skill => skill.name),
-              ...(hostCapabilityBinding === undefined ? {} : { hostCapabilityBinding }),
-              ...(hostSkillBinding === undefined ? {} : { hostSkillBinding }),
-              skillSources: hostSkillBinding !== undefined && hostSkillBinding === input.hostSkillBinding ? "git" : "local_and_git",
-            }),
-            ...(groupMemory === undefined ? [] : [groupMemory.instruction]),
-            ...(robotPush === undefined ? [] : [robotPush.instruction]),
-            ...(routine === undefined ? [] : [routine.instruction]),
-            ...inboundFileInstructions(input.files),
-          ],
-          knowledge.kbIds,
-        ),
-        input.webAccessEnabled === true ? this.#webAccessConfig() : null,
-      ),
+      instructions: instructionTexts,
       negotiated_protocol_capabilities: [
         ...contracts.RUNTIME_INTENT_CAPABILITIES,
         ...intentResolution.RUNTIME_GOAL_CONTRACT_CAPABILITIES,
@@ -2192,6 +2469,16 @@ export class RuntimeHost implements CodingRuntimePort {
     };
     const limits = normalizedRuntimeLimits(input.limits);
     if (Object.keys(limits).length > 0) submitParams.limits = limits;
+    const textGuards = input.chatIsolation === true ? undefined : input.textGuards;
+    if (textGuards !== undefined && TEXT_GUARD_KEYS.some(key => textGuards[key] === true)) {
+      submitParams.text_guards = {
+        incomplete_turn: textGuards.incompleteTurn === true,
+        language: textGuards.language === true,
+        fragmentary: textGuards.fragmentary === true,
+        empty_delivery_wording: textGuards.emptyDeliveryWording === true,
+        conversation_collapse: textGuards.conversationCollapse === true,
+      };
+    }
     if ((input.attachments ?? []).length > 0) {
       submitParams.attachments = (input.attachments ?? []).map((item) => ({
         kind: "image",
@@ -2200,6 +2487,8 @@ export class RuntimeHost implements CodingRuntimePort {
         data: item.dataBase64,
       }));
     }
+    let manifestAccepted: ((runtimeRunId: string) => void) | undefined;
+    try { manifestAccepted = observeManifest?.(input, finalBlocks, submitParams); } catch { /* observation never fails a run */ }
     beforeSubmission();
     const submitted = await this.#dispatchResult(
       "runtime.coding.submit_run",
@@ -2212,7 +2501,80 @@ export class RuntimeHost implements CodingRuntimePort {
     const runtimeRunId = this.#runIdFromResult(submitted);
     const run = record(submitted.run, "submitted Run");
     if (run.run_id !== runtimeRunId || run.session_id !== runtimeSessionId) throw runtimeContractError("Runtime returned a different Run");
+    try { manifestAccepted?.(runtimeRunId); } catch { /* observation never fails a run */ }
     return { runtimeRunId, assertScope: await this.#knowledgeRunCheck(input, run, true, input.correlationId) };
+  }
+
+  /**
+   * Builds the ContextManifest for a submission about to be sent, reports it and (with a Registry session store)
+   * persists it. Returns the callback that records the Runtime run id once the submit result is known.
+   */
+  #observeContextManifest(args: {
+    input: GenericRunInput;
+    finalBlocks: ReadonlyArray<InstructionBlock>;
+    params: Record<string, unknown>;
+    memorySections: readonly string[];
+    sessionRecord: RuntimeSessionRecord;
+    runtimeSessionId: string;
+    dedupedMessageIds: readonly string[];
+    onContextManifest: ((manifest: ContextManifest) => void) | undefined;
+    onContextManifestRecordFailed?: ((info: { code: string; inboxId: string }) => void) | undefined;
+  }): (runtimeRunId: string) => void {
+    const { input } = args;
+    // The manifest describes exactly the list the instructions were built from.
+    const blocks = args.finalBlocks.map(block => ({
+      name: block.name,
+      digest: createHash("sha256").update(block.text, "utf8").digest("hex"),
+      bytes: Buffer.byteLength(block.text, "utf8"),
+      stability: block.stability,
+    }));
+    const groupDigest = (stability: "prefix" | "suffix") =>
+      createHash("sha256").update(blocks.filter(block => block.stability === stability).map(block => block.digest).join(""), "utf8").digest("hex");
+    const window = input.sessionWindow ?? [];
+    const registry = this.#sessionStore instanceof Registry ? this.#sessionStore : null;
+    const runIds = window.flatMap(message => message.runtimeRunId === null ? [] : [message.runtimeRunId]);
+    const memoryCount = (header: string) => args.memorySections
+      .filter(section => section.startsWith(header))
+      .reduce((total, section) => total + section.split("\n").filter(line => line.startsWith("- ")).length, 0);
+    const manifest: ContextManifest = {
+      schema: "voxloom.context-manifest.v1",
+      correlationId: input.correlationId,
+      runtimeSessionId: args.runtimeSessionId,
+      sessionGeneration: args.sessionRecord.generation,
+      runtimeRunId: null,
+      requestedMode: String(args.params.requested_mode ?? ""),
+      accessMode: String(args.params.access_mode ?? ""),
+      capabilitiesDigest: digest([...input.requestedCapabilities].sort().join(",")),
+      textGuards: TEXT_GUARD_KEYS.filter(key => input.chatIsolation !== true && input.textGuards?.[key] === true),
+      blocks,
+      prefixDigest: groupDigest("prefix"),
+      suffixDigest: groupDigest("suffix"),
+      sessionWindow: {
+        count: window.length,
+        bytes: window.reduce((total, message) => total + message.bytes, 0),
+        messageIds: window.map(message => message.messageId),
+        sameRuntimeSession: registry === null ? 0 : registry.countRunsInRuntimeSession(runIds, args.runtimeSessionId),
+        dedupedMessageIds: [...args.dedupedMessageIds],
+      },
+      memory: { profile: memoryCount("MEMORY_PROFILE"), retrieval: memoryCount("MEMORY_RETRIEVAL") },
+      skills: (input.skills?.length ?? 0) + (input.extraSkillScope?.refs.length ?? 0),
+      mcpServers: (input.mcpServers?.length ?? 0) + (input.externalMcp?.servers.length ?? 0),
+      attachments: input.attachments?.length ?? 0,
+      files: input.files?.length ?? 0,
+      model: input.modelId,
+    };
+    const installationId = input.telemetry?.installationId ?? input.hostGrant?.installationId ?? null;
+    const persist = () => {
+      try { registry?.recordRunContextManifest({ inboxId: input.correlationId, installationId, manifest }); } catch (error) {
+        // Observation only: the submit proceeds, but the failure is visible (code and inbox id, never bodies).
+        const code = typeof (error as { code?: unknown } | null)?.code === "string" ? (error as { code: string }).code : "manifest_record_failed";
+        console.warn(`context manifest record failed for ${input.correlationId}: ${code}`);
+        try { args.onContextManifestRecordFailed?.({ code, inboxId: input.correlationId }); } catch { /* observation only */ }
+      }
+    };
+    try { args.onContextManifest?.(manifest); } catch { /* observation only */ }
+    persist();
+    return (runtimeRunId) => { manifest.runtimeRunId = runtimeRunId; persist(); };
   }
 
   /**
@@ -2281,6 +2643,7 @@ export class RuntimeHost implements CodingRuntimePort {
    */
   #groupMemoryGrant(input: GenericRunInput, clientRequestId: string):
     { binding: inProcess.HostCapabilityBinding; instruction: string } | undefined {
+    if (!featureEnabled("group-memory")) return undefined;
     if (input.hostGrant === undefined || input.chatIsolation === true || input.agentId === undefined || !(this.#sessionStore instanceof Registry)) return undefined;
     if (input.hostGrant.capabilities !== undefined) return undefined; // a Chat push-intent run gets robot_push only
     if (input.hostGrant.source !== "conversation" && input.hostGrant.source !== "coding_task") return undefined;
@@ -2340,7 +2703,7 @@ export class RuntimeHost implements CodingRuntimePort {
     const agent = registry.getAgentRevision(input.agentId, input.instructionRevision);
     const current = registry.getAgent(input.agentId);
     const installation = registry.getInstallation(grant.installationId);
-    if (agent === null || agent.kind !== "local" || !agent.capabilityPacks.includes("assistant") || current?.enabled !== true || current.kind !== "local" ||
+    if (agent === null || agent.kind !== "local" || current?.enabled !== true || current.kind !== "local" ||
       installation === null || !installation.enabled || installation.state !== "active" || installation.agentId !== agent.agentId || !grant.senderId ||
       !humanTriggeredEvent({ provider: installation.provider, senderId: grant.senderId })) return undefined;
     registry.recordRoutineGrant({ clientRequestId, agentId: agent.agentId, agentRevision: agent.revision, installationId: grant.installationId,
@@ -2541,6 +2904,10 @@ export class RuntimeHost implements CodingRuntimePort {
   }
 
   async #questionRunStatus(runtimeSessionId: string, question: Record<string, unknown>): Promise<string> {
+    return (await this.#questionRun(runtimeSessionId, question)).status;
+  }
+
+  async #questionRun(runtimeSessionId: string, question: Record<string, unknown>): Promise<{ status: string; runAsker: string }> {
     const runId = requiredText(question.run_id, "question run_id");
     const result = await this.#dispatchResult("runtime.coding.get_run", { run_id: runId });
     const run = record(result.run, "question Run");
@@ -2549,7 +2916,23 @@ export class RuntimeHost implements CodingRuntimePort {
       run.run_id !== runId || run.session_id !== runtimeSessionId ||
       run.task_id !== question.task_id || task.task_id !== question.task_id
     ) throw runtimeContractError("Runtime question belongs to a different Run or session");
-    return requiredText(task.status, "question Run status");
+    return {
+      status: requiredText(task.status, "question Run status"),
+      runAsker: typeof run.asker_subject_id === "string" ? run.asker_subject_id : "",
+    };
+  }
+
+  async #pendingQuestionRuns(
+    runtimeSessionId: string,
+    questions: Record<string, unknown>[],
+  ): Promise<Array<{ question: Record<string, unknown>; runAsker: string }>> {
+    const pending: Array<{ question: Record<string, unknown>; runAsker: string }> = [];
+    for (const question of questions) {
+      if (question.status !== "open") continue;
+      const run = await this.#questionRun(runtimeSessionId, question);
+      if (run.status === "waiting_user") pending.push({ question, runAsker: run.runAsker });
+    }
+    return pending;
   }
 
   async #pendingQuestions(
@@ -2658,7 +3041,8 @@ export class RuntimeHost implements CodingRuntimePort {
     }
     // Public web tools remain installed; denial is per Run, never a repository-wide
     // disable that would invalidate another Agent's frozen selection.
-    if (input.webAccessEnabled === true) await this.#ensureWebAccessMcp(repositoryId, true);
+    const webOn = this.#runWebAccess(input);
+    if (webOn) await this.#ensureWebAccessMcp(repositoryId, true);
     const adapter = {
       upsert: (name: string, config: Record<string, unknown>) => this.#dispatchResult("runtime.coding.upsert_mcp", {
         repository_id: repositoryId, name, config,
@@ -2684,11 +3068,11 @@ export class RuntimeHost implements CodingRuntimePort {
       const base = await coordinator.prepare({
         ...identity,
         ...(input.knowloomKbs === undefined ? {} : { requestedKbIds: input.knowloomKbs }),
-        webAccessEnabled: input.webAccessEnabled === true,
+        webAccessEnabled: webOn,
       }, adapter);
       if (input.externalMcp === undefined) return base;
       // The run-scoped mount joins the coordinator's selection; the merged scope is what the Run is later checked against.
-      const merged = await prepareExecutorMcp(identity, input.externalMcp, tracked, base, input.webAccessEnabled === true);
+      const merged = await prepareExecutorMcp(identity, input.externalMcp, tracked, base, webOn);
       this.#publicScopes.set(JSON.stringify([identity.sessionScopeId, identity.correlationId]), { identity: JSON.stringify(identity), prepared: merged });
       return merged;
     }
@@ -2697,9 +3081,9 @@ export class RuntimeHost implements CodingRuntimePort {
     if (input.externalKnowledge !== undefined || input.externalMcp !== undefined) {
       await this.#retireLegacyKnowloom(repositoryId, adapter);
       let prepared = input.externalKnowledge === undefined ? null
-        : await prepareExecutorKnowledge(identity, input.externalKnowledge, tracked, input.webAccessEnabled === true);
+        : await prepareExecutorKnowledge(identity, input.externalKnowledge, tracked, webOn);
       // The MCP mount joins the knowledge scope of the same run instead of replacing it.
-      if (input.externalMcp !== undefined) prepared = await prepareExecutorMcp(identity, input.externalMcp, tracked, prepared, input.webAccessEnabled === true);
+      if (input.externalMcp !== undefined) prepared = await prepareExecutorMcp(identity, input.externalMcp, tracked, prepared, webOn);
       if (prepared === null) throw runtimeContractError("Executor scope is unavailable");
       this.#publicScopes.set(JSON.stringify([identity.sessionScopeId, identity.correlationId]), { identity: JSON.stringify(identity), prepared });
       return prepared;
@@ -2731,7 +3115,7 @@ export class RuntimeHost implements CodingRuntimePort {
         continue;
       }
       if (row.available && !row.run_scoped && row.id !== KNOWLOOM_SERVER_NAME &&
-        (input.webAccessEnabled === true || row.id !== WEB_ACCESS_SERVER_NAME)) selected.push(row.id);
+        (webOn || row.id !== WEB_ACCESS_SERVER_NAME)) selected.push(row.id);
     }
     const mcp_scope = normalizeReturnedRunScope({ mcp_scope: { schema_version: "flyclaw.runtime.mcp-scope.v1", server_ids: selected } })!;
     const prepared: PreparedRunKnowledgeScope = { scopeId: digest(JSON.stringify(identity)), kbIds: [], mcp_scope };
@@ -2776,6 +3160,17 @@ export class RuntimeHost implements CodingRuntimePort {
     };
     check(run);
     return check;
+  }
+
+  /**
+   * The caller (dispatcher, personal service, scheduler) already resolved operator setting and conversation override;
+   * this is the host-side half: no web MCP binding means no web tools, whatever was requested.
+   */
+  #runWebAccess(input: { webAccessEnabled?: boolean | undefined }): boolean {
+    return resolveWebAccess({
+      settingsEnabled: input.webAccessEnabled === true, installation: null,
+      hostSupports: this.#webAccessConfig() !== null, bindingActive: true,
+    }).effective;
   }
 
   #webAccessConfig(): WebAccessConfig | null {

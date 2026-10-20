@@ -1,0 +1,28 @@
+{
+  "schemaVersion": 1,
+  "strategy": "semantic-port-with-two-sided-sha-checkpoint",
+  "gitlab": {
+    "remote": "alibaba",
+    "branch": "master",
+    "baselineRevision": "05846b065b8729f04b4d71307842c3333aa6059c",
+    "semanticSource": "0fddf6893703cabbe704665b38442ec2bfe1ac84"
+  },
+  "origin": {
+    "remote": "origin",
+    "branch": "main",
+    "inputRevision": "bb99fa1bfd8e2dd32cf56d1772524d2001ab5116",
+    "testRepairRevision": "0f3e6ec8f1edd9301df96351384c150154a073c5",
+    "semanticPortRevision": "ede9c98a0d4ab2e5216f290f66d84d88d8bba817",
+    "comparisonAnchor": "first commit adding this file"
+  },
+  "superseded": [
+    {
+      "source": "3f9a3385",
+      "reason": "Origin 56eafab5 replaced intent classification with sender-based routing; shared-only is request-text independent"
+    }
+  ],
+  "historyJoined": false,
+  "treesIdentical": false,
+  "reverseIntegrationAuthorized": false,
+  "notes": "origin-gitlab-2026-10-18.md"
+}

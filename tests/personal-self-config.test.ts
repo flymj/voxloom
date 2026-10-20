@@ -47,7 +47,7 @@ describe("updateAgentConfig gates", () => {
   });
   test("forbidden and empty patches are self_invalid_input and never forwarded", async () => {
     const h = harness(async () => ({ status: 200, body: { revision: 2 } }));
-    for (const patch of [{ pzoneAccess: "off" }, { capabilityPacks: ["assistant"] }, { skills: [] }, { kind: "qca" }, { displayName: "x", extra: 1 }, {}]) {
+    for (const patch of [{ pzoneAccess: "off" }, {}, { skills: [] }, { kind: "qca" }, { displayName: "x", extra: 1 }, {}]) {
       await expect(updateAgentConfig(h.deps(request(), { expected_revision: 1, patch }))).rejects.toMatchObject({ code: "self_invalid_input" });
     }
     for (const bad of [{ expected_revision: 0, patch: { displayName: "x" } }, { patch: { displayName: "x" } }, { expected_revision: 1, patch: { displayName: "x" }, agentId: "other" }, null]) {

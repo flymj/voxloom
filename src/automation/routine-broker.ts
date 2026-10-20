@@ -57,7 +57,7 @@ export class RoutineBroker {
     if (!this.#registry.isAdmissionAuthorityCurrent(context.origin_client_request_id || context.client_request_id) ||
         !this.#registry.isLegacyGrantCurrent(grant.installationId, grant.agentId, grant.createdAt, context.origin_client_request_id || context.client_request_id)) { throw new RoutineServiceError("stale_binding", "The originating conversation binding is no longer current.", 403); }
     const agent = this.#registry.getAgent(grant.agentId);
-    if (agent === null || !agent.enabled || agent.kind !== "local" || !agent.capabilityPacks.includes("assistant")) throw new RoutineServiceError("agent_unavailable", "Agent is unavailable.", 403);
+    if (agent === null || !agent.enabled || agent.kind !== "local") throw new RoutineServiceError("agent_unavailable", "Agent is unavailable.", 403);
     const actor = { kind: "conversation" as const, agentId: grant.agentId, installationId: grant.installationId, senderId: grant.senderId, senderDisplayName: grant.senderDisplayName };
     this.#service.assertActor(actor);
     return actor;

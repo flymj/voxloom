@@ -21,7 +21,7 @@ export const AGENT_CALL_ERROR_CODES = [
   "agent_call_invalid_input", "agent_call_unavailable", "agent_call_target_unavailable", "agent_call_not_permitted",
   "agent_call_depth_exceeded", "agent_call_budget_exceeded", "agent_call_cycle", "agent_call_unknown_call",
   "agent_call_not_waiting", "agent_call_cancelled", "agent_call_timed_out", "agent_call_failed",
-  "agent_call_artifact_too_large", "agent_call_target_changed",
+  "agent_call_artifact_too_large", "agent_call_target_changed", "feature_disabled",
 ] as const;
 export type AgentCallErrorCode = (typeof AGENT_CALL_ERROR_CODES)[number];
 

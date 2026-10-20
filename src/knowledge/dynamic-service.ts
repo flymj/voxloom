@@ -9,8 +9,11 @@ import {
   type MemoryEntry,
 } from "./memory-lifecycle.ts";
 import {
+  classifyAutoSediment,
   decideActivation,
+  type ProposalProvenance,
   type InstallationKind,
+  type MemoryGovernance,
   type MemoryKind,
   type MemoryRole,
   type MemoryUse,
@@ -148,13 +151,17 @@ export class DynamicKnowledgeService {
       suggestion: "建议",
       issue: "问题线索",
     };
+    const sourceMessageIds = input.sourceMessageIds ?? [];
+    const content = `${labels[kind]}：${question}\n\n处理结果：${answer}`;
     return {
       origin,
       sourceRuntimeRunId: bounded(input.sourceRuntimeRunId, "source Runtime run", 512),
       kind,
-      sourceMessageIds: input.sourceMessageIds ?? [],
+      sourceMessageIds,
+      // `沉淀一下` is already a member-driven confirmation flow: it stays pending.
+      ...this.#automaticActivation(origin === "explicit_distill" ? "none" : sourceMessageIds, kind, `${question.slice(0, 120)}\n${content}`),
       title: question.slice(0, 120),
-      content: `${labels[kind]}：${question}\n\n处理结果：${answer}`,
+      content,
       proposerActorId: input.proposerActorId ?? null,
       createdByAgentId: input.createdByAgentId ?? null,
       learning: {
@@ -167,7 +174,9 @@ export class DynamicKnowledgeService {
 
   /** Test and seeding helper: a pending observer-style proposal. */
   proposeExtracted(input: ExtractedDynamicProposalInput): MemoryEntry {
-    const result = this.store.memory().create(this.#extracted(input));
+    // Seeding helper: always a pending proposal, whatever the provenance.
+    const { activate: _activate, autoSediment: _gate, ...pending } = this.#extracted(input);
+    const result = this.store.memory().create(pending);
     const entry = created(result);
     if (entry === null) throw new Error(`dynamic proposal ${result.outcome}`);
     return entry;
@@ -181,8 +190,34 @@ export class DynamicKnowledgeService {
     return this.store.memory().create(this.#extracted(input));
   }
 
+  /**
+   * Passive proposals with human inbound provenance and an ordinary kind become
+   * expiring observations; everything else keeps the pending cell. Provenance
+   * is read from the stored messages, never from the model's claim.
+   */
+  #governance(): MemoryGovernance {
+    return this.store.memoryScopeKind();
+  }
+
+  #automaticActivation(sources: readonly string[] | "none", kind: string, body: string): { activate?: { tier: "observation"; use: MemoryUse }; autoSediment?: string } {
+    const governance = this.#governance();
+    const installationKind: InstallationKind = governance === "personal" ? "direct" : "group";
+    const provenance: ProposalProvenance = sources !== "none" && this.store.memory().hasHumanInboundSource(sources) ? "human_sources" : "none";
+    const decision = decideActivation({ source: "passive", scope: "group", proposerRole: null, provenance, kind, body, installationKind, governance });
+    const gate = provenance === "human_sources" ? { autoSediment: classifyAutoSediment(body, { installationKind, governance }).reason } : {};
+    return decision.outcome === "active" && decision.tier === "observation" ? { activate: { tier: "observation", use: decision.use }, ...gate } : gate;
+  }
+
+  /** Fallback when the caller has no validation verdict: assistant replies and announcements are never human. */
+  #hasNonHumanSource(ids: readonly string[]): boolean {
+    const wanted = new Set(ids);
+    return this.store.listConversationMessages().some(row => wanted.has(row.messageId) && (row.direction !== "inbound" || row.messageType === "announcement"));
+  }
+
   #extracted(input: ExtractedDynamicProposalInput) {
     return {
+      // A raw transcript fallback needs an operator edit first: never automatic.
+      ...this.#automaticActivation((input.contentForm ?? (input.origin === "observer_fallback" ? "transcript" : "summary")) === "transcript" ? "none" : input.sourceMessageIds, input.kind, `${input.title}\n${input.content}`),
       origin: input.origin ?? "observer",
       sourceRuntimeRunId: bounded(input.sourceRuntimeRunId, "source Runtime run", 512),
       kind: input.kind,
@@ -196,7 +231,7 @@ export class DynamicKnowledgeService {
   }
 
   /**
-   * Dream output after host validation (M3): a fact with sources from more
+   * Dream output after host validation (M3): a fact of an ordinary kind becomes an expiring observation (S3b-1: provenance in claimed_by/verified); a fact with sources from more
    * than one member becomes an expiring observation; a convention claim or
    * a fact from a single member waits for a steward. Sources are the
    * entry's own host handles, so the expiry is the earliest of those.
@@ -211,18 +246,28 @@ export class DynamicKnowledgeService {
     kind: MemoryKind;
     source: "dream_fact" | "dream_convention" | "dream_single_member";
     installationKind: InstallationKind;
+    /** Validation's verdict: some cited source is not a human inbound message. Derived here when absent. */
+    mixedSources?: boolean;
   }): MemoryEntry | null {
-    const decision = decideActivation({ source: input.source, scope: "group", proposerRole: null });
+    const body = `${input.title}\n${input.content}`;
+    const mixedSources = input.mixedSources ?? this.#hasNonHumanSource(input.sourceMessageIds);
+    const governance = this.#governance();
+    const installationKind: InstallationKind = governance === "personal" ? "direct" : input.installationKind;
+    const decision = decideActivation({ source: input.source, scope: "group", proposerRole: null, kind: input.kind, body, installationKind, governance, mixedSources });
+    const content = input.source === "dream_convention" ? undefined : classifyAutoSediment(body, { installationKind, governance }).reason;
+    // Reason recorded for the audit: content gate first, then source attribution.
+    const gate = content === undefined ? {} : { autoSediment: content === "ok" && mixedSources ? "mixed_sources" : content };
     if (decision.outcome === "reject") return null;
     const result = this.store.memory().create({
       origin: "dream",
       sourceRuntimeRunId: bounded(input.sourceRuntimeRunId, "source Runtime run", 512),
       kind: input.kind,
-      installationKind: input.installationKind,
+      installationKind,
       title: bounded(input.title, "dynamic title", 120),
       content: bounded(input.content, "dynamic content", 64_000),
       sourceMessageIds: input.sourceMessageIds,
       learning: { sourceForgetEpoch: input.sourceForgetEpoch },
+      ...gate,
       ...(decision.outcome === "active" ? { activate: { tier: decision.tier, use: decision.use } } : {}),
       createdAt: input.createdAt,
     });

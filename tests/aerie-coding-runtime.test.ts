@@ -82,7 +82,7 @@ async function scopeFixture() {
   cleanup.push(() => rmSync(root, { recursive: true, force: true }));
   const registry = Registry.open(join(root, "registry.sqlite3"));
   cleanup.push(() => registry.close());
-  const agent = registry.createAgent({ displayName: "Agent", instructions: "Answer", modelId: "fixture:model", capabilityPacks: ["assistant"], knowloomKbs: ["kb_a", "kb_b"] });
+  const agent = registry.createAgent({ displayName: "Agent", instructions: "Answer", modelId: "fixture:model", knowloomKbs: ["kb_a", "kb_b"] });
   registry.createConnection({ connectionId: "c1", displayName: "D", clientId: "app-1", robotCode: "robot-1", secretRef: "dingtalk/c1", secretGeneration: 1 });
   registry.discover({ provider: "dingtalk", connectionId: "c1", conversationId: "g1", conversationKind: "group", displayName: "G", seenAt: 1 });
   const installation = registry.bindGroup("c1", "g1", agent.agentId, null);
@@ -189,7 +189,7 @@ async function legacyRetirementFixture(seedLegacyKnowloom: boolean, failRetireme
   cleanup.push(() => rmSync(root, { recursive: true, force: true }));
   const registry = Registry.open(join(root, "registry.sqlite3"));
   cleanup.push(() => registry.close());
-  const agent = registry.createAgent({ displayName: "Agent", instructions: "Answer", modelId: "fixture:model", capabilityPacks: ["assistant"], knowloomKbs: ["kb_a"] });
+  const agent = registry.createAgent({ displayName: "Agent", instructions: "Answer", modelId: "fixture:model", knowloomKbs: ["kb_a"] });
   registry.createConnection({ connectionId: "c1", displayName: "D", clientId: "app-1", robotCode: "robot-1", secretRef: "dingtalk/c1", secretGeneration: 1 });
   registry.discover({ provider: "dingtalk", connectionId: "c1", conversationId: "g1", conversationKind: "group", displayName: "G", seenAt: 1 });
   const installation = registry.bindGroup("c1", "g1", agent.agentId, null);

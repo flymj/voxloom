@@ -8,6 +8,8 @@ import { resolvePaths } from "../src/config/paths.ts";
 import { Registry } from "../src/storage/registry.ts";
 import { startup, type RunKnowledgeScopeCoordinator, type RunKnowledgeScopeIdentity } from "../src/knowledge/run-knowledge-scope.ts";
 import { mcpMountServerName, type McpRunGrant } from "../src/executor/mcp-mount.ts";
+import { startWebAccessServer } from "../src/web/access-server.ts";
+import { resolveWebAccessConfig } from "../src/web/access-config.ts";
 import { RuntimeHost, type GenericRunInput } from "../src/runtime/runtime-host.ts";
 
 const cleanup: Array<() => unknown | Promise<unknown>> = [];
@@ -27,7 +29,7 @@ const ask = () => [
 ];
 
 async function fixture(options: {
-  standalone?: boolean; ownCoordinator?: boolean; oldCapability?: boolean;
+  standalone?: boolean; ownCoordinator?: boolean; oldCapability?: boolean; web?: boolean;
   scripts?: ConstructorParameters<typeof llmGateway.ScriptedCorpusGateway>[0]; seed?: boolean;
 } = {}) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "vox-host-knowledge-")));
@@ -35,9 +37,9 @@ async function fixture(options: {
   const paths = resolvePaths(root);
   const registry = Registry.open(paths.registryDb);
   cleanup.push(() => registry.close());
-  const a = registry.createAgent({ displayName: "A", instructions: "Answer", modelId: "fixture:model", capabilityPacks: ["assistant"], knowloomKbs: ["kb_a"] });
-  const b = registry.createAgent({ displayName: "B", instructions: "Answer", modelId: "fixture:model", capabilityPacks: ["assistant"], knowloomKbs: ["kb_b"] });
-  const none = registry.createAgent({ displayName: "None", instructions: "Answer", modelId: "fixture:model", capabilityPacks: ["assistant"] });
+  const a = registry.createAgent({ displayName: "A", instructions: "Answer", modelId: "fixture:model", knowloomKbs: ["kb_a"] });
+  const b = registry.createAgent({ displayName: "B", instructions: "Answer", modelId: "fixture:model", knowloomKbs: ["kb_b"] });
+  const none = registry.createAgent({ displayName: "None", instructions: "Answer", modelId: "fixture:model" });
   const upstreamCalls: string[] = [];
   const server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(req) {
     if (req.method !== "POST") return new Response(null, { status: 405 });
@@ -108,6 +110,15 @@ async function fixture(options: {
   writeFileSync(join(paths.runtimeDataDir, "runtime-models.json"), JSON.stringify({ schema_version: "flyclaw.runtime.models.v1", providers: { fixture: { label: "Fixture", base_url: `${server.url.origin}/v1`, api_key: "fixture", api_format: "openai" } }, catalog: { "fixture:model": { id: "fixture:model", provider: "fixture", label: "Fixture", api_format: "openai", capabilities: ["text_generation"] } } }));
   const requests: llmGateway.ModelRequest[] = [];
   const scripted = new llmGateway.ScriptedCorpusGateway(options.scripts ?? Array.from({ length: 10 }, () => answer()));
+  const webRequests: string[] = [];
+  const webConfig = resolveWebAccessConfig({ enabled: true, exaApiKey: "fixture-exa", braveApiKey: null });
+  const web = options.web ? await startWebAccessServer({ config: webConfig, fetchImpl: (async (url, init) => {
+    webRequests.push(String(url));
+    if (new URL(String(url)).hostname !== "mcp.exa.ai") throw new Error("Unexpected paid or Bing search request");
+    const rpc = JSON.parse(String(init?.body));
+    return Response.json({ jsonrpc: "2.0", id: rpc.id, result: { content: [{ type: "text", text: "Title: News\nURL: https://example.com/news\nText: Current public news." }] } });
+  }) as typeof fetch }) : null;
+  if (web) cleanup.push(() => web.close());
   let host: RuntimeHost;
   try {
     host = await RuntimeHost.start({ paths,
@@ -118,6 +129,7 @@ async function fixture(options: {
         replaceRuntimeSession: (row, generation) => registry.replaceRuntimeSession(row, generation),
       } : registry,
       ...(options.standalone || options.ownCoordinator ? {} : { knowledgeScopes }),
+      ...(web === null ? {} : { webAccess: () => ({ url: web.url, token: web.token, config: webConfig }) }),
       knowloomConnection: () => ({ ...connection(), source: "tenant" as const }),
       modelGateway: { async *astream(request) { requests.push(request); yield* scripted.astream(request); } },
     });
@@ -125,10 +137,10 @@ async function fixture(options: {
   cleanup.push(() => host.close());
   const input = (extra: Partial<GenericRunInput> = {}): GenericRunInput => ({ correlationId: "first", sessionScopeId: "shared-session", workspaceId: "shared-repo", instructionRevision: a.revision, agentId: a.agentId, requestedCapabilities: ["read"], instructions: ["Answer"], modelId: "fixture:model", message: "Hello", knowloomKbs: ["kb_a"], ...extra });
   const names = (index: number) => requests[index]!.tool_schemas.map(schema => String((schema.function as Record<string, unknown>).name));
-  return { root, paths, registry, a, b, none, host, mountUrl: `http://127.0.0.1:${server.port}/mcp`, calls, requests, names, input, coordinator, preparations, lookups, upstreamCalls,
+  return { root, paths, registry, a, b, none, host, mountUrl: `http://127.0.0.1:${server.port}/mcp`, calls, requests, names, input, coordinator, preparations, lookups, upstreamCalls, webRequests,
     counts: () => ({ connectionReads, coordinatorCloses }),
     mutate: (hook: typeof mutate) => { mutate = hook; },
-    rpc: runtime.dispatch.bind(runtime),
+    context: runtime.context, rpc: runtime.dispatch.bind(runtime),
   };
 }
 
@@ -377,4 +389,30 @@ test("a run MCP mount joins the coordinator selection, is checked as merged, and
   const retired = f.calls.filter(call => call.method === "runtime.coding.upsert_mcp" && call.params.name === name).at(-1)!;
   expect(retired.params.config).toMatchObject({ enabled: false, run_scoped: true });
   expect(JSON.stringify(f.calls.filter(call => call.method === "runtime.coding.upsert_mcp" && call.params.name !== name))).not.toContain("A".repeat(43));
+});
+
+test("VoxLoom host omits native web tools when web access is disabled", async () => {
+  const f = await fixture({ web: true });
+  expect(f.context.nativeWebToolsEnabled).toBe(false);
+  await f.host.run(f.input({ knowloomKbs: [], webAccessEnabled: false }));
+  expect(f.names(0).some(name => /^web_search(?:_|$)/u.test(name))).toBe(false);
+  expect(f.names(0).some(name => /^web_fetch(?:_|$)/u.test(name))).toBe(false);
+  expect(f.names(0).some(name => name.includes("voxloom_web"))).toBe(false);
+  expect(f.calls.find(call => call.method === "runtime.coding.submit_run")!.params.mcp_scope).toEqual(scope(["public-notes"]));
+});
+
+test("enabled web access executes configured read-only web MCP without native web approval", async () => {
+  const f = await fixture({ web: true, scripts: [[
+    { kind: "model.request.started", payload: { request_id: "search" } },
+    { kind: "model.tool.request.completed", payload: { index: 0, call_id: "search", name: providerName("mcp.voxloom_web.web_search"), arguments: JSON.stringify({ query: "current news" }) } },
+    { kind: "model.stop", payload: { reason: "tool_calls" } },
+  ], answer()] });
+  const result = await f.host.run(f.input({ knowloomKbs: [], webAccessEnabled: true }));
+  expect(f.names(0).some(name => /^web_search(?:_|$)/u.test(name))).toBe(false);
+  expect(f.names(0).some(name => /^web_fetch(?:_|$)/u.test(name))).toBe(false);
+  expect(f.names(0)).toContain(providerName("mcp.voxloom_web.web_search"));
+  expect(f.names(0)).toContain(providerName("mcp.voxloom_web.web_fetch"));
+  expect(f.webRequests).toEqual(["https://mcp.exa.ai/mcp"]);
+  expect(result.status).toBe("completed");
+  expect(JSON.stringify(f.requests[1]?.messages)).toContain("Current public news.");
 });

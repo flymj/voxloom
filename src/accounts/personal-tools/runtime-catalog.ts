@@ -68,10 +68,12 @@ export function personalAdapterDefinition(actionId: PersonalActionId, prepare: P
 
 const json = <T>(value: T): T => JSON.parse(JSON.stringify(value)) as T;
 
-export function personalInspectionCatalog(): PersonalInspectionCatalog {
+export const PRODUCTION_PERSONAL_ACTION_IDS: readonly string[] = ["dws.doc.fetch", "dws.doc.search", "dws.todo.self.create"];
+
+export function personalInspectionCatalog(supportedActionIds?: readonly string[]): PersonalInspectionCatalog {
   return {
     revision: String(PERSONAL_ACTION_CATALOG_REVISION),
-    actions: listPersonalActions().map(({ actionId }) => {
+    actions: listPersonalActions().filter(a => supportedActionIds === undefined || supportedActionIds.includes(a.actionId)).map(({ actionId }) => {
       const semantic = catalogAction(actionId);
       return {
         semantic: json(semantic) as unknown as PersonalInspectionCatalog["actions"][number]["semantic"],
@@ -97,6 +99,7 @@ export type PersonalReadinessReader =
   (trusted: PersonalTrustedRunIdentity, actionId: PersonalActionId) => Promise<PersonalReadinessView> | PersonalReadinessView;
 
 export interface VoxInspectionOptions {
+  supportedActionIds?: readonly string[];
   readiness: PersonalReadinessReader;
   /** Defaults to preparePersonalAction. Must be a pure preparer: no I/O, execution or credentials. */
   preview?: Prepare;
@@ -138,7 +141,7 @@ export function personalInspectionMethods(options: VoxInspectionOptions): { read
 export function registerVoxPersonalInspection(options: VoxInspectionOptions): PersonalInspectionRegistration {
   const methods = personalInspectionMethods(options);
   return registerPersonalInspection({
-    catalog: personalInspectionCatalog(),
+    catalog: personalInspectionCatalog(options.supportedActionIds),
     readiness: (context, args) => methods.readiness(context, args),
     preview: (context, args) => methods.preview(context, args),
   });

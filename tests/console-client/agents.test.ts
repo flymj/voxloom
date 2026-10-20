@@ -117,8 +117,6 @@ test("Agent remote identity and effort rules match the current server contract",
   const m = await model(); const draft = m.emptyAgentDraft(); Object.assign(draft, { displayName: "Remote", modelId: "qca:remote", kind: "qca" });
   expect(m.validateAgentDraft(draft, true)).toBeString();
   draft.qcaAgentId = "agent_fixture"; draft.qcaEnvironmentId = "env_fixture";
-  expect(m.validateAgentDraft(draft, true)).toBeString();
-  draft.capabilityPacks = ["coding"];
   expect(m.validateAgentDraft(draft, true)).toBeNull();
   draft.thinkingEffort = "high"; expect(m.validateAgentDraft(draft, true)).toBeString();
 });
@@ -173,10 +171,10 @@ test("QCA catalog uses the actual server report and remote creation needs no loc
   const m = await model(), f = await fixture(true);
   const choices = await m.loadModels(f.request);
   expect(choices).toMatchObject({ options: [], qca: qcaReady });
-  const draft = { ...m.emptyAgentDraft(), displayName: "Remote", kind: "qca" as const, modelId: "qca:remote", capabilityPacks: ["coding" as const], qcaAgentId: "agent_remote", qcaEnvironmentId: "env_remote" };
+  const draft = { ...m.emptyAgentDraft(), displayName: "Remote", kind: "qca" as const, modelId: "qca:remote", qcaAgentId: "agent_remote", qcaEnvironmentId: "env_remote" };
   const saved = await m.saveAgent(f.request, null, draft);
-  expect(saved).toMatchObject({ kind: "qca", modelId: "qca:remote", capabilityPacks: ["coding"], thinkingEffort: null, skills: [] });
-  const local = { ...m.agentDraft(saved), kind: "local" as const, modelId: "manual:model", capabilityPacks: ["assistant" as const], qcaAgentId: "", qcaEnvironmentId: "" };
+  expect(saved).toMatchObject({ kind: "qca", modelId: "qca:remote", thinkingEffort: null, skills: [] });
+  const local = { ...m.agentDraft(saved), kind: "local" as const, modelId: "manual:model", qcaAgentId: "", qcaEnvironmentId: "" };
   const converted = await m.saveAgent(f.request, saved, local);
   expect(converted.kind).toBe("local");
   expect((await m.saveAgent(f.request, converted, { ...draft, instructions: converted.instructions })).kind).toBe("qca");
@@ -201,13 +199,13 @@ test("QCA report parser rejects malformed identities instead of inventing ready 
 });
 
 let editorBundle: Promise<string> | undefined;
-async function editorHarness(patch: Partial<AgentDraft> = {}, catalog: ModelChoices = { options: [], efforts: {}, qca: qcaReady }, existing = false, confirmInstructionReset?: () => Promise<boolean>, persistence?: { original: AgentRecord; request: AgentRequest }, kbs?: (path: string) => Promise<unknown>, mcp?: (path: string) => Promise<unknown>) {
+async function editorHarness(patch: Partial<AgentDraft> = {}, catalog: ModelChoices = { options: [], efforts: {}, qca: qcaReady }, existing = false, confirmInstructionReset?: () => Promise<boolean>, persistence?: { original: AgentRecord; request: AgentRequest }, kbs?: (path: string) => Promise<unknown>, mcp?: (path: string) => Promise<unknown>, skills?: (path: string) => Promise<unknown>, manageSkills?: () => void, manageMcp?: () => void, extra: Record<string, unknown> = {}) {
   editorBundle ??= (async () => {
     const root = mkdtempSync(join(tmpdir(), "voxloom-agent-editor-"));
     try {
       const client = join(root, "src/admin/console/client");
       await cp(resolve(import.meta.dir, "../../src/admin/console/client"), client, { recursive: true });
-      await writeFile(join(client, "entry.ts"), 'import { createAgentEditor } from "./features/agents/view.ts"; Object.assign(window, { createAgentEditor });');
+      await writeFile(join(client, "entry.ts"), 'import { createAgentEditor } from "./features/agents/view.ts"; import { setEnabledFeatures } from "./core/features.ts"; Object.assign(window, { createAgentEditor, setEnabledFeatures });');
       return (await buildConsoleBundle(root)).js;
     } finally { removeAccountTestRoot(root); }
   })();
@@ -217,6 +215,7 @@ async function editorHarness(patch: Partial<AgentDraft> = {}, catalog: ModelChoi
   document.createTextNode = (text: string) => { const node = new TestNode("#text", document); node.textContent = text; return node; };
   document.body = document.createElement("body"); const window: any = {};
   new Function("document", "window", await editorBundle)(document, window);
+  window.setEnabledFeatures(extra.features);
   const m = await model(); let draft = { ...m.emptyAgentDraft(), ...patch }; const changes: AgentDraft[] = []; let saves = 0;
   let original = persistence?.original ?? null, pendingSave = Promise.resolve(false);
   const controller = createEditor<AgentDraft>({
@@ -234,6 +233,10 @@ async function editorHarness(patch: Partial<AgentDraft> = {}, catalog: ModelChoi
     workspaceStatus: () => original?.workspaceStatus,
     ...(kbs ? { kbs: { isCurrent: () => true, guard() {}, request: kbs } } : {}),
     ...(mcp ? { mcp: { isCurrent: () => true, guard() {}, request: mcp } } : {}),
+    ...(skills ? { skills: { isCurrent: () => true, guard() {}, request: skills } } : {}),
+    ...(manageSkills ? { manageSkills } : {}), ...(manageMcp ? { manageMcp } : {}),
+    // R9: the platform-only options (kind, QCA/A2A, publish, chat access, 介绍...) are the operator's; participant cases pass { operator: false }.
+    operator: true, ...extra,
   });
   document.body.append(ui.node); controller.subscribe(state => { if (state.draft) draft = structuredClone(state.draft); ui.update(state); });
   const byId = (id: string): TestNode => { const node = document.body.querySelector("#" + id); expect(node, id).toBeTruthy(); return node!; };
@@ -302,7 +305,7 @@ test("unsupported reasoning parameter formats cannot offer local effort choices"
 });
 
 test("QCA ignores local reasoning metadata and cannot select a local effort", async () => {
-  const h = await persistedEditor({ kind: "qca", modelId: "qca:remote", capabilityPacks: ["coding"], qcaAgentId: "agent_remote", qcaEnvironmentId: "env_remote" }, {
+  const h = await persistedEditor({ kind: "qca", modelId: "qca:remote", qcaAgentId: "agent_remote", qcaEnvironmentId: "env_remote" }, {
     catalog: { "qca:remote": {} }, reasoningProfiles: { "qca:remote": { param_format: "openai_reasoning_effort", levels: ["low", "high"] } },
   });
   expect(h.byId("field-thinkingEffort").disabled).toBe(true); expect(h.byId("field-thinkingEffort").options.map(option => option.value)).toEqual([""]);
@@ -315,7 +318,7 @@ test("QCA ignores local reasoning metadata and cannot select a local effort", as
 // displayed policy never promises access to machine/system/private roots.
 test("both disclosure toggles save independent PATCHes and state the machine-path privacy floor", async () => {
   const h = await persistedEditor({}, { catalog: { "fixture:model": {} } });
-  h.button("知识与技能").click();
+  await h.ui.load();
   const sources = h.byId("field-discloseKnowledgeSources"), paths = h.byId("field-discloseCodePaths");
   expect(sources.type).toBe("checkbox"); expect(paths.type).toBe("checkbox"); expect(sources.checked).toBe(false); expect(paths.checked).toBe(false);
   expect(h.ui.node.textContent).toContain("机器路径、帐号目录、知识库标识与快照编号始终隐藏");
@@ -334,14 +337,9 @@ test("both disclosure toggles save independent PATCHes and state the machine-pat
   }
 });
 
-test("exec checkbox roundtrips alongside assistant and coding through the real Agent service", async () => {
-  const h = await persistedEditor({ capabilityPacks: ["assistant", "coding"] }, { catalog: { "fixture:model": {} } });
-  const exec = h.byId("field-capability-exec"); expect(exec.checked).toBe(false);
-  exec.checked = true; exec.dispatch("change"); h.button("保存配置").click(); expect(await h.saved()).toBe(true);
-  expect((await h.persisted()).capabilityPacks).toEqual(["assistant", "coding", "exec"]);
-  expect(h.draft().capabilityPacks).toEqual(["assistant", "coding", "exec"]);
-  exec.checked = false; exec.dispatch("change"); h.button("保存配置").click(); expect(await h.saved()).toBe(true);
-  expect((await h.persisted()).capabilityPacks).toEqual(["assistant", "coding"]);
+test("the editor has no capability-pack or coding-mode control", async () => {
+  const h = await persistedEditor({}, { catalog: { "fixture:model": {} } });
+  for (const id of ["field-capability-assistant", "field-capability-coding", "field-capability-exec", "field-codingExecutionMode"]) expect(h.document.body.querySelector("#" + id)).toBeNull();
 });
 
 test("guided QCA creation selects real remote catalog IDs and canonical execution fields", async () => {
@@ -351,7 +349,7 @@ test("guided QCA creation selects real remote catalog IDs and canonical executio
   expect(h.byId("field-qcaEnvironmentId").tagName).toBe("SELECT");
   expect(h.byId("field-qcaAgentId").textContent).toContain("Remote coder");
   h.input("field-qcaAgentId", "agent_remote", "change"); h.input("field-qcaEnvironmentId", "env_remote", "change");
-  expect(h.draft()).toMatchObject({ modelId: "qca:remote", capabilityPacks: ["coding"], thinkingEffort: null, skills: [], qcaAgentId: "agent_remote", qcaEnvironmentId: "env_remote" });
+  expect(h.draft()).toMatchObject({ modelId: "qca:remote", thinkingEffort: null, skills: [], qcaAgentId: "agent_remote", qcaEnvironmentId: "env_remote" });
   expect((await model()).validateAgentDraft(h.draft(), true)).toBeNull();
   expect(h.byId("field-modelId").disabled).toBe(true); expect(h.saves()).toBe(0);
 });
@@ -367,13 +365,13 @@ test("unready, empty and failed QCA catalogs block new conversions but keep loca
 });
 
 test("archived IDs and hidden remote fields survive rename and async catalog changes", async () => {
-  const h = await editorHarness({ kind: "qca", displayName: "Old", modelId: "legacy:remote", instructions: "Original", capabilityPacks: ["assistant"], qcaAgentId: "agent_archived", qcaEnvironmentId: "env_archived" }, { options: [], efforts: {}, qca: null }, true);
+  const h = await editorHarness({ kind: "qca", displayName: "Old", modelId: "legacy:remote", instructions: "Original", qcaAgentId: "agent_archived", qcaEnvironmentId: "env_archived" }, { options: [], efforts: {}, qca: null }, true);
   expect(h.byId("field-qcaAgentId").textContent).toContain("不在目录中");
   const name = h.input("field-displayName", "Rename"); name.focus();
   h.ui.updateModels({ options: [{ id: "new:model", label: "New" }], efforts: {}, qca: qcaReady }, "");
   expect(h.document.activeElement).toBe(name); expect(h.byId("field-displayName")).toBe(name);
   expect(h.byId("field-qcaAgentId").value).toBe("agent_archived"); expect(h.byId("field-qcaEnvironmentId").value).toBe("env_archived");
-  expect(h.draft()).toMatchObject({ displayName: "Rename", modelId: "legacy:remote", capabilityPacks: ["assistant"] });
+  expect(h.draft()).toMatchObject({ displayName: "Rename", modelId: "legacy:remote" });
   h.input("field-qcaAgentId", "agent_invented", "change"); expect(h.draft().qcaAgentId).toBe("agent_archived");
 });
 
@@ -382,11 +380,11 @@ test("existing local and QCA definitions can convert with independent per-kind d
   const h = await editorHarness(local, { options: [], efforts: {}, qca: qcaReady }, true);
   expect(h.byId("field-kind").disabled).toBe(false);
   h.input("field-kind", "qca", "change"); h.input("field-qcaAgentId", "agent_remote", "change"); h.input("field-qcaEnvironmentId", "env_remote", "change");
-  expect(h.draft()).toMatchObject({ kind: "qca", modelId: "qca:remote", capabilityPacks: ["coding"], thinkingEffort: null, skills: [], knowloomKbs: ["keep"] });
+  expect(h.draft()).toMatchObject({ kind: "qca", modelId: "qca:remote", thinkingEffort: null, skills: [], knowloomKbs: ["keep"] });
   expect(h.ui.node.textContent).toContain("执行模型"); expect(h.ui.node.textContent).toContain("不会自动授权");
   h.input("field-kind", "local", "change"); expect(h.draft()).toMatchObject(local); expect(h.draft().qcaAgentId).toBe("");
   h.input("field-kind", "qca", "change"); expect(h.draft().qcaAgentId).toBe("agent_remote");
-  const remote = await editorHarness({ kind: "qca", modelId: "qca:remote", capabilityPacks: ["coding"], qcaAgentId: "agent_archived", qcaEnvironmentId: "env_archived" }, { options: [], efforts: {}, qca: null }, true);
+  const remote = await editorHarness({ kind: "qca", modelId: "qca:remote", qcaAgentId: "agent_archived", qcaEnvironmentId: "env_archived" }, { options: [], efforts: {}, qca: null }, true);
   remote.input("field-kind", "local", "change"); expect(remote.draft()).toMatchObject({ kind: "local", modelId: "", qcaAgentId: "", qcaEnvironmentId: "" });
   remote.input("field-modelId-manual", "manual:local");
   remote.input("field-kind", "qca", "change"); expect(remote.draft().qcaAgentId).toBe("agent_archived");
@@ -429,7 +427,6 @@ test("service profile editor saves actual typed form values and reads back the p
   const original = await m.saveAgent(f.request, null, { ...m.emptyAgentDraft(), displayName: "Profile reader", modelId: "fixture:model" });
   const calls: Array<{ path: string; options: any }> = [];
   const h = await editorHarness(m.agentDraft(original), { options: [], efforts: {} }, true, undefined, { original, request: async (path, options) => { calls.push({ path, options }); return f.request(path, options); } });
-  h.button("服务介绍").click();
   h.input("field-service-portrait", "research", "change"); h.input("field-service-specialty", "资料研究"); h.input("field-service-tagline", "保留证据"); h.input("field-service-intro", "阅读授权材料，标清待验证的判断。"); h.input("field-service-example", "比较这两份材料的共同结论。");
   expect(h.controller.view().dirty).toBe(true);
   h.button("保存配置").click(); expect(await h.saved()).toBe(true);
@@ -444,13 +441,13 @@ test("service profile drafts survive refused and unknown saves and ignore late s
   const original = m.parseAgent({ ...m.emptyAgentDraft(), agentId: "profile", revision: 1, enabled: true, displayName: "Profile", instructions: "Internal", modelId: "fixture:model" });
   for (const failure of [new (await import("../../src/admin/console/client/core/errors.ts")).ApiError(409, "revision_conflict", "Conflict"), new Error("Unknown response")]) {
     const h = await editorHarness(m.agentDraft(original), { options: [], efforts: {} }, true, undefined, { original, request: async () => { throw failure; } });
-    h.button("服务介绍").click(); h.input("field-service-intro", "未保存的服务介绍"); h.button("保存配置").click(); expect(await h.saved()).toBe(false);
+    h.input("field-service-intro", "未保存的服务介绍"); h.button("保存配置").click(); expect(await h.saved()).toBe(false);
     expect(h.controller.view()).toMatchObject({ dirty: true, draft: { serviceProfile: { intro: "未保存的服务介绍" } } });
     expect(h.byId("field-service-intro").value).toBe("未保存的服务介绍");
   }
   const pending = deferred<unknown>();
   const h = await editorHarness(m.agentDraft(original), { options: [], efforts: {} }, true, undefined, { original, request: () => pending.promise });
-  h.button("服务介绍").click(); h.input("field-service-intro", "旧身份的草稿"); h.button("保存配置").click();
+  h.input("field-service-intro", "旧身份的草稿"); h.button("保存配置").click();
   h.controller.open({ objectId: "fresh", revision: 1, value: { ...m.agentDraft(original), displayName: "Fresh", serviceProfile: { portrait: "project", specialty: "", tagline: "", intro: "新身份的草稿", example: "" } } } as any, true);
   pending.resolve({ ...original, revision: 2, serviceProfile: { portrait: "research", specialty: "", tagline: "", intro: "旧身份的草稿", example: "" } });
   expect(await h.saved()).toBe(false); expect(h.controller.view()).toMatchObject({ objectId: "fresh", draft: { serviceProfile: { intro: "新身份的草稿" } } });
@@ -474,7 +471,7 @@ const kbRows = [
 ];
 async function kbEditor(refs: string[], kbs: (path: string) => Promise<unknown> = async () => ({ kbs: kbRows, sources: [] })) {
   const h = await editorHarness({ displayName: "A", instructions: "x", modelId: "fixture:model", knowloomKbs: refs }, undefined, true, undefined, undefined, kbs);
-  h.button("知识与技能").click(); await flush(); return h;
+  await h.ui.load(); await flush(); return h;
 }
 const kbBoxes = (h: any) => h.document.body.querySelectorAll("input").filter((n: TestNode) => n.name === "kb-ref");
 const kbBox = (h: any, ref: string) => kbBoxes(h).find((n: TestNode) => n.value === ref)!;
@@ -526,10 +523,10 @@ test("a failed listing falls back to the textarea with a warning", async () => {
 
 test("工作目录 tab adds, edits, defaults and removes entries and saves them through the real service", async () => {
   const h = await persistedEditor({}, { catalog: { "fixture:model": {} } });
-  h.button("工作目录").click();
-  expect(h.ui.node.textContent).toContain("默认工作目录（自动创建）");
-  expect(h.ui.node.textContent).toContain("agent-homes/" + h.original.agentId);
-  expect(h.ui.node.textContent).toContain("沙箱：");
+  expect(h.ui.node.textContent).toContain("工作目录（自动创建）");
+  expect(h.ui.node.textContent).not.toContain("agent-homes/"); expect(h.ui.node.textContent).not.toContain(h.root);
+  expect(h.ui.node.textContent).toContain("未启用沙箱：工作目录按只读生效，可在设置中开启无沙箱写入");
+  expect(h.ui.node.textContent).not.toContain("voxloom config");
   const path = h.byId("field-workspace-path");
   for (const bad of ["relative/dir", "/a/../b", ""]) { h.input("field-workspace-path", bad); h.button("添加目录").click(); expect(h.draft().workspaceDirectories).toHaveLength(1); }
   expect(h.ui.node.textContent).toContain("请输入不含 .. 的绝对路径");
@@ -539,6 +536,7 @@ test("工作目录 tab adds, edits, defaults and removes entries and saves them 
     { kind: "home", path: "", access: "read_write", isDefault: true },
     { kind: "path", path: repo, access: "read_write", isDefault: false },
   ]);
+  expect(h.ui.node.textContent).toContain("projects/repo-a"); expect(h.ui.node.textContent).not.toContain(h.root);
   h.input("field-workspace-path", repo); h.button("添加目录").click(); expect(h.draft().workspaceDirectories).toHaveLength(2);
   h.input("workspace-access-1", "read_only", "change"); expect(h.draft().workspaceDirectories[1]!.access).toBe("read_only");
   const radios = h.document.body.querySelectorAll("input").filter((node: TestNode) => node.name === "field-workspace-default");
@@ -582,20 +580,31 @@ const mcpAvailable = { servers: [
 ] };
 async function mcpEditor(selected: string[], list: (path: string) => Promise<unknown> = async () => mcpAvailable) {
   const h = await editorHarness({ displayName: "A", instructions: "x", modelId: "fixture:model", mcpServers: selected }, undefined, true, undefined, undefined, undefined, list);
-  h.button("知识与技能").click(); await flush(); return h;
+  await h.ui.load(); await flush(); return h;
 }
 test("MCP picker lists available services with read/write badges and a credential warning", async () => {
   const paths: string[] = [];
   const h = await mcpEditor(["docs"], async path => { paths.push(path); return mcpAvailable; });
-  expect(paths).toEqual(["/mcp/available"]);
+  expect(paths).toEqual(["/mcp/available", "/mcp/servers"]);
   const text = h.document.body.textContent;
-  expect(text).toContain("MCP 服务"); expect(text).toContain("Docs"); expect(text).toContain("CRM"); expect(text).toContain("只读"); expect(text).toContain("可写");
-  expect(text).toContain("凭证未配置");
+  expect(text).toContain("MCP · 已挂载"); expect(text).toContain("Docs"); expect(text).toContain("CRM"); expect(text).toContain("只读"); expect(text).toContain("可写");
+  expect(text).toContain("MCP · 已挂载 1/2"); expect(text).toContain("缺凭据"); expect(text).toContain("未检查"); expect(text).not.toContain("凭证未配置");
   expect(h.byId("field-mcp-docs").checked).toBe(true); expect(h.byId("field-mcp-crm").checked).toBe(false);
   h.byId("field-mcp-crm").checked = true; h.byId("field-mcp-crm").dispatch("change");
   expect(h.draft().mcpServers).toEqual(["docs", "crm"]);
+  h.ui.update({ ...h.controller.view(), draft: h.draft() }); expect(h.document.body.textContent).toContain("MCP · 已挂载 2/2");
   h.byId("field-mcp-docs").checked = false; h.byId("field-mcp-docs").dispatch("change");
   expect(h.draft().mcpServers).toEqual(["crm"]);
+});
+test("MCP rows show the live status from /mcp/servers and 去管理 opens the MCP page", async () => {
+  let managed = 0;
+  const server = (id: string, state: string) => ({ serverId: id, label: id, url: "https://x.example/mcp", auth: { kind: "none" }, readOnly: true, credential: { state: "not_needed" }, status: { state, checkedAt: 1, counts: null }, usedBy: { agents: [], installations: [] } });
+  const h = await editorHarness({ displayName: "A", instructions: "x", modelId: "fixture:model", mcpServers: ["docs"] }, undefined, true, undefined, undefined, undefined,
+    async path => path === "/mcp/servers" ? { servers: [server("docs", "connected"), server("crm", "unreachable")] } : mcpAvailable, undefined, undefined, () => { managed++; });
+  await h.ui.load(); await flush();
+  const text = h.document.body.textContent;
+  expect(text).toContain("已连接"); expect(text).toContain("不可达");
+  h.button("去管理").click(); expect(managed).toBe(1);
 });
 test("a bound MCP service that is no longer listed stays visible and removable; a failed listing keeps bindings", async () => {
   const h = await mcpEditor(["gone"]);
@@ -626,4 +635,160 @@ test("saving without MCP changes sends no mcpServers or acknowledged keys", asyn
   const original = m.parseAgent({ ...m.emptyAgentDraft(), agentId: "a", enabled: true, revision: 2, displayName: "A", modelId: "fixture:model", instructions: "I", mcpServers: ["docs"] });
   await m.saveAgent((async (_p: string, o: any) => { bodies.push(o.body); return { ...original, displayName: "B", revision: 3 }; }) as any, original, { ...m.agentDraft(original), displayName: "B" });
   expect(bodies).toEqual([{ expectedRevision: 2, displayName: "B" }]);
+});
+
+// --- Skill effective view (U4) ---
+const skillAccess = (level: string) => ({ declared: null, detected: { level, evidence: [] }, override: null, effective: level });
+const skillOverview = { owner: "account:u", library: [
+  { name: "dws-helper", digest: "c".repeat(64), description: "d", source: { kind: "upload", display: "dws.zip" }, installedAt: "2026-10-15T08:00:00.000Z", updateAvailable: null, access: skillAccess("high"), level: "high" },
+  { name: "runbook", digest: "b".repeat(64), description: "r", source: { kind: "upload", display: "r.zip" }, installedAt: "2026-10-15T08:00:00.000Z", updateAvailable: null, access: skillAccess("read"), level: "read" },
+], agents: [{ agentId: "existing", displayName: "A", installed: [
+  { name: "search", digest: "a".repeat(64), description: "Find", enabled: true, access: skillAccess("write"), level: "write" },
+  { name: "notes", digest: "e".repeat(64), description: "Notes", enabled: false, access: skillAccess("read"), level: "read" },
+] }], shared: [], effective: [] };
+test("Agent editor Skill section is the read-only effective view: counts, markers, 去管理 link and no discovery-directory block", async () => {
+  const paths: string[] = []; let managed = 0;
+  const h = await editorHarness({ displayName: "A", instructions: "x", modelId: "fixture:model", skills: [{ name: "search", digest: "a".repeat(64) }] }, undefined, true, undefined, undefined, undefined, undefined, async path => { paths.push(path); return skillOverview; }, () => { managed++; });
+  await h.ui.load(); await flush();
+  expect(paths.filter(path => path.startsWith("/skill-library"))).toEqual(["/skill-library/overview"]);
+  const text = h.document.body.textContent;
+  for (const part of ["Skill · 本 Agent 运行可见 3 个", "Agent 专属（已启用）：search", "已安装未启用：notes", "账号库（自动）：", "dws-helper 高", "runbook"]) expect(text).toContain(part);
+  expect(text).not.toContain("发现目录"); expect(text).not.toContain("/home/"); expect(text).not.toContain("技能选择");
+  h.button("去管理").click(); expect(managed).toBe(1);
+});
+test("启用… writes installed Skills into draft.skills with a retained selection; unticking restores the saved list", async () => {
+  const h = await editorHarness({ displayName: "A", instructions: "x", modelId: "fixture:model", skills: [{ name: "search", digest: "a".repeat(64) }] }, undefined, true, undefined, undefined, undefined, undefined, async () => skillOverview);
+  await h.ui.load(); await flush();
+  h.button("启用…").click();
+  const box = h.document.body.querySelectorAll("input").find((n: TestNode) => n.getAttribute("aria-label") === "启用 notes")!;
+  box.checked = true; box.dispatch("change");
+  expect(h.draft().skills).toEqual([{ name: "search", digest: "a".repeat(64) }, { name: "notes", digest: "e".repeat(64) }]);
+  expect((h.draft().pendingSkills?.retained ?? []).map(item => item.name)).toEqual(["search", "notes"]);
+  expect(h.document.body.textContent).toContain("Skill · 本 Agent 运行可见 4 个");
+  const again = h.document.body.querySelectorAll("input").find((n: TestNode) => n.getAttribute("aria-label") === "启用 notes")!;
+  again.checked = false; again.dispatch("change");
+  expect(h.draft().skills).toEqual([{ name: "search", digest: "a".repeat(64) }]); expect(h.draft().pendingSkills).toBeUndefined();
+});
+
+// --- Editor layout (V1, spec §6.1) ---
+const inFold = (node: TestNode) => node.ancestors().some(parent => parent.className.split(" ").includes("vl-fold"));
+const foldBody = (node: TestNode) => node.ancestors().find(parent => parent.className.split(" ").includes("vl-fold-body"));
+test("sections: anchor list in the left column and one scroll container; 指令 is a core field, not folded; 12 rows", async () => {
+  const h = await editorHarness({ displayName: "A", instructions: "x", modelId: "fixture:model" }, undefined, true);
+  const nav = h.document.body.querySelectorAll("nav").find((node: TestNode) => node.className === "va-nav")!;
+  expect(nav.querySelectorAll("button").map((node: TestNode) => node.textContent)).toEqual(["基本与模型", "指令", "能力", "工作目录", "介绍", "高级"]);
+  const instruction = h.byId("field-instructions");
+  expect(inFold(instruction)).toBe(false); expect((instruction as any).rows).toBe(12);
+  expect(instruction.ancestors().some((node: TestNode) => node.className.includes("vl-scroll"))).toBe(true);
+  // 介绍 and 高级 are folded closed.
+  expect(foldBody(h.byId("field-service-intro"))!.hidden).toBe(true);
+  expect(foldBody(h.byId("field-maxConcurrentTasks"))!.hidden).toBe(true);
+  expect(h.document.body.querySelectorAll("*").some((node: TestNode) => node.id === "section-capabilities")).toBe(true);
+});
+test("基本与模型 holds name, avatar, model and effort; the platform options (执行位置, A2A publish, chat access…) live in the operator's 高级 fold", async () => {
+  const h = await editorHarness({ displayName: "A", instructions: "x", modelId: "fixture:model" }, undefined, true);
+  const basic = h.byId("section-basic");
+  for (const id of ["field-displayName", "field-service-portrait", "field-modelId", "field-thinkingEffort"]) expect(basic.querySelectorAll("*").some((node: TestNode) => node.id === id), id).toBe(true);
+  for (const id of ["field-kind", "field-a2aPublished"]) expect(basic.querySelectorAll("*").some((node: TestNode) => node.id === id), id).toBe(false);
+  const advanced = h.byId("section-advanced");
+  for (const id of ["field-maxConcurrentTasks", "field-maxChildAgentsPerTask", "field-maxTaskRuntimeSeconds", "field-maxChildRuntimeSeconds", "field-maxToolCallsPerTask", "field-dreamTime",
+    "field-kind", "field-a2aPublished", "field-pzoneAccess", "field-discloseCodePaths"]) expect(advanced.querySelectorAll("*").some((node: TestNode) => node.id === id), id).toBe(true);
+  expect(advanced.textContent).toContain("所属团队");
+  expect(advanced.querySelectorAll("div").some((node: TestNode) => node.className === "va-grid3")).toBe(true);
+  expect(advanced.querySelectorAll("*").some((node: TestNode) => node.className === "vl-fold" || node.className === "vl-fold open")).toBe(true);
+});
+test("a participant's Agent is a local Agent: none of kind, QCA/A2A, publish, chat access, coding mode, code-path disclosure or the service profile is shown", async () => {
+  const h = await editorHarness({ displayName: "A", instructions: "x", modelId: "fixture:model" }, undefined, true, undefined, undefined, undefined, undefined, undefined, undefined, undefined, { operator: false });
+  const present = (id: string) => h.document.body.querySelectorAll("*").some((node: TestNode) => node.id === id);
+  for (const id of ["field-kind", "field-qcaAgentId", "field-qcaEnvironmentId", "field-a2aCardUrl", "field-a2aAuth", "field-a2aPublished", "field-pzoneAccess", "field-codingExecutionMode", "field-discloseCodePaths", "field-service-portrait"]) expect(present(id), id).toBe(false);
+  // The personal Agent keeps its name, model, limits and dream time; 介绍 is not a section.
+  for (const id of ["field-displayName", "field-modelId", "field-maxConcurrentTasks", "field-dreamTime", "field-discloseKnowledgeSources"]) expect(present(id), id).toBe(true);
+  expect(h.byId("section-advanced").textContent).not.toContain("所属团队");
+  expect(h.document.body.querySelectorAll("nav")[0]!.querySelectorAll("button").map((node: TestNode) => node.textContent)).toEqual(["基本与模型", "指令", "能力", "工作目录", "高级"]);
+});
+test("高级 summary counts the settings that differ from the defaults; 介绍 summary names the filled fields", async () => {
+  const h = await editorHarness({ displayName: "A", instructions: "x", modelId: "fixture:model" }, undefined, true);
+  const advancedHead = () => h.document.body.querySelectorAll("button").find((node: TestNode) => node.className === "vl-fold-head" && node.textContent.includes("高级"))!;
+  const introHead = () => h.document.body.querySelectorAll("button").find((node: TestNode) => node.className === "vl-fold-head" && node.textContent.includes("介绍"))!;
+  expect(advancedHead().textContent).toContain("已改 0 项"); expect(introHead().textContent).toContain("未填写");
+  h.input("field-maxConcurrentTasks", "3"); h.input("field-maxToolCallsPerTask", "9");
+  expect(advancedHead().textContent).toContain("已改 2 项");
+  h.input("field-maxConcurrentTasks", ""); expect(advancedHead().textContent).toContain("已改 1 项");
+  h.input("field-service-specialty", "客服"); h.input("field-service-intro", "说明");
+  expect(introHead().textContent).toContain("擅长方向"); expect(introHead().textContent).toContain("能力说明"); expect(introHead().textContent).not.toContain("一句话介绍");
+  advancedHead().click(); expect(foldBody(h.byId("field-maxConcurrentTasks"))!.hidden).toBe(false);
+});
+test("header row: name, revision, state, model, session count, and the 试一试 / 配置助手 / 保存配置 buttons", async () => {
+  const calls: string[] = [];
+  const catalog = { options: [{ id: "fixture:model", label: "fixture.model" }], efforts: {}, qca: qcaReady } as ModelChoices;
+  const h = await editorHarness({ displayName: "小王的助手", instructions: "x", modelId: "fixture:model" }, catalog, true, undefined, undefined, undefined, undefined, undefined, undefined, undefined, {
+    sessions: { count: () => 2, manage: () => calls.push("sessions") }, schedules: () => calls.push("schedules"), tryIt: () => calls.push("try"), openAssistant: () => calls.push("assistant"), enabled: () => true, toggle: () => calls.push("toggle"),
+  });
+  const head = h.document.body.querySelectorAll("header")[0]!.textContent;
+  for (const part of ["小王的助手", "v2", "已启用", "fixture.model", "已用于 2 个会话", "管理会话", "定时任务", "试一试", "配置助手", "取消修改", "保存配置"]) expect(head).toContain(part);
+  h.button("试一试").click(); h.button("配置助手").click(); h.button("管理会话").click(); h.button("定时任务").click(); h.button("停用 Agent").click();
+  expect(calls).toEqual(["try", "assistant", "sessions", "schedules", "toggle"]);
+});
+test("试一试 is disabled with a tooltip when the host has no route for it", async () => {
+  const h = await editorHarness({ displayName: "A", instructions: "x", modelId: "fixture:model" }, undefined, true);
+  expect(h.button("试一试").disabled).toBe(true); expect((h.button("试一试") as any).title).toContain("暂不支持");
+});
+test("the editor no longer carries the session-binding block or the schedule card, and shows no absolute path or CLI command", async () => {
+  const h = await persistedEditor({}, { catalog: { "fixture:model": {} } });
+  const text = h.ui.node.textContent;
+  for (const gone of ["会话与代码仓库", "添加会话", "保存后，即可在这里绑定", "Agent Skill sources", "编程工作区"]) expect(text).not.toContain(gone);
+  expect(text).not.toContain(h.root); expect(text).not.toContain("agent-homes"); expect(text).not.toContain("voxloom config");
+  expect(text).not.toMatch(/\/(home|tmp|var|root)\//);
+});
+test("a revision conflict shows the conflict bar with 查看差异 and 载入最新, not a raw error", async () => {
+  let reloaded = 0;
+  const h = await editorHarness({ displayName: "A", instructions: "x", modelId: "fixture:model" }, undefined, true);
+  const view = h.controller.view();
+  h.input("field-displayName", "改过的名字");
+  h.ui.update({ ...h.controller.view(), status: "conflict", error: "内容已变化，请核对最新版本。" });
+  const text = h.document.body.textContent;
+  expect(text).toContain("内容已在别处更新"); expect(h.button("查看差异")).toBeTruthy(); expect(h.button("载入最新")).toBeTruthy();
+  h.button("查看差异").click(); expect(h.document.body.textContent).toContain("你的未保存修改：名称");
+  expect(view.status).toBe("editing"); void reloaded;
+});
+test("validation messages appear as a bar and nothing is sent", async () => {
+  const h = await persistedEditor({}, { catalog: { "fixture:model": {} } });
+  h.input("field-displayName", ""); h.button("保存配置").click(); expect(await h.saved()).toBe(false);
+  expect(h.ui.node.textContent).toContain("请填写名称"); expect(h.calls.filter(call => (call.options as any)?.method === "PATCH")).toHaveLength(0);
+});
+
+// ---- R13: the read-only flag and the group-memory fields ----
+test("R13: the 只读问答 Agent flag saves with every working directory lowered to read_only; the server refuses a read_write directory", async () => {
+  const h = await persistedEditor({}, { catalog: { "fixture:model": {} } });
+  await h.ui.load();
+  const box = h.byId("field-readOnly");
+  expect(box.type).toBe("checkbox"); expect(box.checked).toBe(false);
+  expect(h.ui.node.textContent).toContain("开启后，这个 Agent 只回答问题");
+  box.checked = true; box.dispatch("change");
+  expect(h.draft().readOnly).toBe(true);
+  expect(h.draft().workspaceDirectories.every((entry: { access: string }) => entry.access === "read_only")).toBe(true);
+  expect(h.ui.node.textContent).toContain("已开启：只回答问题");
+  // A directory added while read-only is read_only too, and its access control only offers 只读.
+  expect(h.byId("workspace-access-0").options.map((option: { value: string }) => option.value)).toEqual(["read_only"]);
+  expect(h.byId("workspace-access-0").disabled).toBe(true);
+  h.button("保存配置").click(); expect(await h.saved()).toBe(true);
+  expect(h.calls.at(-1)).toEqual({ path: "/agents/" + h.original.agentId, options: { method: "PATCH", body: { expectedRevision: 1, workspaceDirectories: [{ kind: "home", path: "", access: "read_only", isDefault: true }], readOnly: true } } });
+  expect(await h.persisted()).toMatchObject({ readOnly: true, revision: 2 });
+});
+
+test("R13: validateAgentDraft refuses a read-only draft with a read_write directory", async () => {
+  const m = await model();
+  const draft = { ...m.emptyAgentDraft(), displayName: "A", instructions: "x", modelId: "fixture:model", readOnly: true };
+  expect(m.validateAgentDraft(draft, true)).toContain("只读 Agent 的工作目录必须全部为只读");
+  expect(m.validateAgentDraft({ ...draft, workspaceDirectories: m.readOnlyWorkspaceDirectories(draft.workspaceDirectories) }, true)).toBeNull();
+  expect(m.KB_QA_INSTRUCTIONS).toBe((await import("../../src/domain.ts")).KB_QA_INSTRUCTIONS);
+});
+
+test("R13: the dream-time field is offered only with the group-memory feature (the stored value is kept either way)", async () => {
+  const present = (h: any, id: string) => h.document.body.querySelectorAll("*").some((node: TestNode) => node.id === id);
+  const off = await editorHarness({ displayName: "A", instructions: "x", modelId: "fixture:model", dreamTime: "03:00" }, undefined, true, undefined, undefined, undefined, undefined, undefined, undefined, undefined, { features: ["teams"] });
+  expect(present(off, "field-dreamTime")).toBe(false);
+  expect(off.draft().dreamTime).toBe("03:00");
+  const on = await editorHarness({ displayName: "A", instructions: "x", modelId: "fixture:model" }, undefined, true, undefined, undefined, undefined, undefined, undefined, undefined, undefined, { features: ["group-memory"] });
+  expect(present(on, "field-dreamTime")).toBe(true);
 });

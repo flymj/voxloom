@@ -7,11 +7,11 @@ import { CLI_HELP, runCli } from "../src/cli.ts";
 const roots: string[] = [];
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
 
-async function setup(capabilities = "assistant,coding") {
+async function setup() {
   const dataDir = mkdtempSync(join(tmpdir(), "voxloom-agent-workspace-cli-"));
   roots.push(dataDir);
   const run = (...args: string[]) => runCli(["--data-dir", dataDir, ...args]);
-  const created = await run("agent", "add", "--name", "Ws", "--model", "fixture:a", "--capabilities", capabilities, "--json");
+  const created = await run("agent", "add", "--name", "Ws", "--model", "fixture:a", "--json");
   expect(created.code).toBe(0);
   const agent = JSON.parse(created.stdout) as { agentId: string; revision: number };
   const show = async () => JSON.parse((await run("agent", "show", "--agent", agent.agentId, "--json")).stdout);

@@ -1,6 +1,6 @@
 import { button, check, el, field, input, note, select, status } from "../../ui/dom.ts";
 import type { Conversation, Installation } from "./model.ts";
-import { sharedMcpApplies } from "./shared-mcp.ts";
+import { shareSourceApplies } from "./share-source.ts";
 
 interface Failure { status: number; code: string; message: string; extra?: Record<string, unknown> }
 const failure = (error: unknown): Failure | null => {
@@ -34,7 +34,7 @@ export const grantDescription = (grant: SkillGrant): string =>
   grant.items.some(i => i.kind === "skill_library") ? "整个 Skill 库（含以后新增）" : "指定 Skill：" + grant.items.flatMap(i => i.kind === "skill" ? [i.name] : []).join("、");
 
 export function createSharedSkillsSection(o: SharedSkillsSectionOptions): HTMLElement | null {
-  if (!o.operator || !sharedMcpApplies(o.item, o.conversation)) return null;
+  if (!o.operator || !shareSourceApplies(o.item, o.conversation)) return null;
   const section = el("div", "form-section"), currentBox = el("div"), editBox = el("div"), reviewBox = el("div"), msg = status();
   section.dataset.section = "shared-skills";
   let candidates: Candidate[] = [], grants: SkillGrant[] = [], source = "", pickMode: "all" | "pick" = "all";

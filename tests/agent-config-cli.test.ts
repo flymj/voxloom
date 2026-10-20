@@ -13,7 +13,7 @@ async function setup() {
   roots.push(dataDir);
   const run = (...args: string[]) => runCli(["--data-dir", dataDir, ...args]);
   const created = await run("agent", "add", "--name", "Cfg", "--model", "fixture:a", "--instructions", "v1",
-    "--capabilities", "assistant", "--thinking-effort", "medium", "--json");
+    "--thinking-effort", "medium", "--json");
   expect(created.code).toBe(0);
   const agent = JSON.parse(created.stdout) as { agentId: string; revision: number };
   const show = async () => JSON.parse((await run("agent", "show", "--agent", agent.agentId, "--json")).stdout);

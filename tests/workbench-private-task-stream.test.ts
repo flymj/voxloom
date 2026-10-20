@@ -28,7 +28,7 @@ async function fixture(options: { accountWorker?: boolean; privateMode?: boolean
   const workspaces = new WorkspaceManager(paths.workspacesDir);
   const credentials = CredentialStore.open(paths.credentialsFile);
   cleanups.push(() => { workspaces.close(); registry.close(); });
-  const agent = registry.createAgent({ displayName: "幕僚长", instructions: "Answer.", modelId: "fixture:model", capabilityPacks: ["assistant"] });
+  const agent = registry.createAgent({ displayName: "幕僚长", instructions: "Answer.", modelId: "fixture:model" });
   const connection = ensureWorkbenchConnection(registry, credentials);
   const inbound: string[] = [];
   const decisions: PrivateTaskDecisionInput[] = [];

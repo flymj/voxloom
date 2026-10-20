@@ -6,6 +6,7 @@ import type { McpApprovalView } from "./mcp-approvals.ts";
 import type { PersonalAccountView, PersonalApprovalView, PersonalProvider, PersonalRequestAgent, PersonalTaskRequest } from "./model.ts";
 import { traceStepSchema, type TraceStep } from "../../trace/run-trace.ts";
 import type { TeamCheckResult } from "./team-check.ts";
+import { scheduleDestinationViewSchema, type ScheduleDestinationView, type ScheduleDeliveryOutcome } from "./schedule-store.ts";
 
 /** Cookie-only parent session lookup. Never bind this port to a model or worker. */
 export interface PersonalHttpAuth {
@@ -77,8 +78,6 @@ export interface PersonalTaskView {
    * on every real task, so real-mode views are unchanged.
    */
   rehearsal?: true | undefined;
-  /** Set when the task ran on this account for a member of a group that shares it (account sharing); the owner sees who asked. */
-  delegatedRequester?: { displayName: string; subjectSuffix: string; installationId: string } | undefined;
   /** Agent-to-agent calls (agent_call): the call that started this task and the calls this task made. Absent when agent_call is not enabled. */
   collaboration?: PersonalCollaborationView | undefined;
 }
@@ -184,6 +183,8 @@ export interface PersonalAgentView {
   a2aAuth: "none" | "bearer";
   /** Published local Agents are reachable by A2A clients holding an a2a access key. */
   a2aPublished: boolean;
+  /** R13: read-only Q&A Agent (answers from knowledge; never runs tasks). */
+  readOnly?: boolean | undefined;
   /** Single-run time limit of the Agent; callers size agent_call waits from it. */
   maxTaskRuntimeSeconds: number | null;
 }
@@ -323,7 +324,7 @@ const actionId = z.enum(["a1.workitem.get", "a1.ci.run.get", "acode.project.get"
 const pin = z.object({ provider, generation: positive.nullable(), identity: identity.nullable() }).strict();
 const taskRequest = z.object({
   requestId: personalUuidSchema, userId: personalUuidSchema,
-  source: z.object({ provider: z.enum(["web", "dingtalk", "workbench", "routine", "agent", "a2a"]), connectionScope: text(512), conversationId: text(), messageId: text() }).strict(),
+  source: z.object({ provider: z.enum(["web", "dingtalk", "workbench", "routine", "agent", "a2a"]), connectionScope: text(512), conversationId: text(), messageId: text(), correlationId: text(128).optional() }).strict(),
   agent,
   policy: z.object({ revision: integer, catalogRevision: positive,
     actionIds: z.array(actionId).max(6).refine(value => new Set(value).size === value.length) }).strict(),
@@ -346,6 +347,7 @@ const mcpApproval = z.object({
   approvalId: personalUuidSchema, requestId: personalUuidSchema, kind: z.literal("mcp_tool"), agentName: z.string().max(120),
   state: z.enum(["pending", "approved", "rejected", "expired"]), revision: positive,
   serverId: z.string().min(1).max(64), tool: z.string().min(1).max(128), argsSummary: z.string().max(300), code: z.string().regex(/^[A-Z0-9]{6}$/u),
+  level: z.enum(["write", "high"]), reason: z.enum(["destructive", "external_send"]).optional(),
   createdAt: integer, expiresAt: integer, outcome: z.string().min(1).max(200).nullable(),
 }).strict() satisfies z.ZodType<McpApprovalView>;
 const approval = z.object({
@@ -386,7 +388,6 @@ export const personalTaskSchema = z.object({
   title: text(TITLE_MAX * 2),
   operations: z.array(operation).max(OPERATIONS_PER_TASK_MAX).optional(),
   rehearsal: z.literal(true).optional(),
-  delegatedRequester: z.object({ displayName: z.string().max(512), subjectSuffix: z.string().max(4), installationId: z.string().min(1).max(512) }).strict().optional(),
   collaboration: z.object({
     parent: z.object({ callId: personalUuidSchema, parentRequestId: personalUuidSchema, callerAgentId: text(200) }).strict().nullable(),
     children: z.array(z.object({
@@ -444,7 +445,7 @@ export const personalTaskSummarySchema = z.object({ all: integer, attention: int
 export const personalAgentSchema = z.object({
   ownerAccountId: personalUuidSchema, agentId: text(), revision: integer, name: text(120),
   access: z.enum(["off", "registered", "public"]), serviceProfile: agentServiceProfileSchema.nullable(),
-  kind: z.enum(["local", "a2a"]), a2aCardUrl: z.string().max(2048).nullable(), a2aAuth: z.enum(["none", "bearer"]), a2aPublished: z.boolean(),
+  kind: z.enum(["local", "a2a"]), a2aCardUrl: z.string().max(2048).nullable(), a2aAuth: z.enum(["none", "bearer"]), a2aPublished: z.boolean(), readOnly: z.boolean().optional(),
   maxTaskRuntimeSeconds: z.number().int().min(1).nullable(),
 }).strict() satisfies z.ZodType<PersonalAgentView>;
 /** The Console reads at most this many Agents; the HTTP layer truncates to it (own Agents first) before validating. */
@@ -461,9 +462,9 @@ export const personalPublishBodySchema = z.object({ target: z.enum(["conversatio
 /** Personal schedules as the Console sees them: the Agent name is resolved by the HTTP layer from the directory (else null). */
 export interface PersonalScheduleView {
   scheduleId: string; summary: string; agent: { ownerAccountId: string; agentId: string; name: string | null };
-  message: string; enabled: boolean; revision: number; nextRunAt: string | null; lastFiredAt: string | null; destination: { kind: "task_page" };
+  message: string; enabled: boolean; revision: number; nextRunAt: string | null; lastFiredAt: string | null; destination: ScheduleDestinationView; lastDeliveryOutcome: ScheduleDeliveryOutcome;
 }
-export interface PersonalScheduleRunView { scheduledFor: string; outcome: "pending" | "created" | "skipped"; reason: string | null; requestId: string | null }
+export interface PersonalScheduleRunView { scheduledFor: string; outcome: "pending" | "created" | "skipped"; reason: string | null; requestId: string | null; deliveryOutcome: ScheduleDeliveryOutcome }
 /** Reads and the three actions of the caller's own schedules. Throws PersonalScheduleError (not_found for foreign ids, stale with the current revision). */
 export interface PersonalSchedulesPort {
   list(userId: string): PersonalScheduleView[];
@@ -471,17 +472,18 @@ export interface PersonalSchedulesPort {
   act(userId: string, scheduleId: string, action: "pause" | "resume" | "delete", expectedRevision: number): PersonalScheduleView;
 }
 const isoWithZone = z.string().regex(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}[+-]\d{2}:\d{2}$/);
+const scheduleDeliveryOutcomeSchema = z.union([z.enum(["pending", "delivered"]), z.custom<`fallback:${string}`>(value => typeof value === "string" && /^fallback:[a-z0-9_]+(?::[a-z0-9_]+)*$/.test(value) && value.length <= 256)]);
 export const personalScheduleSchema = z.object({
   scheduleId: personalUuidSchema, summary: text(400),
   agent: z.object({ ownerAccountId: text(), agentId: text(), name: text(120).nullable() }).strict(),
   message: text(120), enabled: z.boolean(), revision: positive, nextRunAt: isoWithZone.nullable(), lastFiredAt: isoWithZone.nullable(),
-  destination: z.object({ kind: z.literal("task_page") }).strict(),
+  destination: scheduleDestinationViewSchema, lastDeliveryOutcome: scheduleDeliveryOutcomeSchema,
 }).strict() satisfies z.ZodType<PersonalScheduleView>;
 export const PERSONAL_SCHEDULES_MAX = 20;
 export const personalSchedulesSchema = z.object({ schedules: z.array(personalScheduleSchema).max(PERSONAL_SCHEDULES_MAX) }).strict();
 export const PERSONAL_SCHEDULE_RUNS_MAX = 50;
 export const personalScheduleRunsSchema = z.object({ runs: z.array(z.object({
-  scheduledFor: isoWithZone, outcome: z.enum(["pending", "created", "skipped"]), reason: text(64).nullable(), requestId: text(128).nullable(),
+  scheduledFor: isoWithZone, outcome: z.enum(["pending", "created", "skipped"]), reason: text(64).nullable(), requestId: text(128).nullable(), deliveryOutcome: scheduleDeliveryOutcomeSchema,
 }).strict() satisfies z.ZodType<PersonalScheduleRunView>).max(PERSONAL_SCHEDULE_RUNS_MAX) }).strict();
 
 export const personalAgentGrantsSchema = z.object({ groups: z.array(z.object({ groupId: text(), name: text(80) }).strict()).max(200) }).strict();

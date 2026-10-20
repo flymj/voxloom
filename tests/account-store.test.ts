@@ -54,7 +54,13 @@ describe("bounded account storage", () => {
     expect(session.user).toMatchObject({ username: "alice", displayName: "alice", enabled: true });
     expect(store.getSession(session.sessionToken, NOW)).toEqual(session.user);
     expect(db.query("SELECT count(*) AS count FROM account_sessions").get()).toEqual({ count: 1 });
-    expect(store.listInvitations()).toEqual([]);
+  });
+
+  test("the schema drops a legacy account_invitations table", () => {
+    const { db } = fixture();
+    db.exec("CREATE TABLE account_invitations (invitation_id TEXT PRIMARY KEY)");
+    db.exec(accounts.ACCOUNT_SCHEMA);
+    expect(db.query("SELECT name FROM sqlite_master WHERE name='account_invitations'").get()).toBeNull();
   });
 
   test("session creation clears expired sessions while preserving active sessions", async () => {
@@ -88,52 +94,10 @@ describe("bounded account storage", () => {
     ).run("a".repeat(64), "missing", NOW)).toThrow();
   });
 
-  test("invitations default to seven days and one use, storing only SHA256 digests", () => {
-    const { db, store } = fixture();
-    const first = store.createInvitation({}, NOW);
-    const second = store.createInvitation({ maxUses: 2, expiresAt: NOW + DAY }, NOW);
-    expect(first).toEqual({
-      invitationId: expect.any(String), code: expect.any(String), maxUses: 1,
-      uses: 0, expiresAt: NOW + 7 * DAY, revoked: false,
-    });
-    expect(first.code).toMatch(/^[A-Za-z0-9_-]{43}$/);
-    expect(Buffer.from(first.code, "base64url")).toHaveLength(32);
-    expect(second.code).not.toBe(first.code);
-    const rows = db.query("SELECT * FROM account_invitations").all();
-    expect(JSON.stringify(rows)).not.toContain(first.code);
-    expect(JSON.stringify(rows)).not.toContain(second.code);
-    expect(rows).toContainEqual(expect.objectContaining({ code_digest: digest(first.code) }));
-    const listed = store.listInvitations();
-    expect(listed).toHaveLength(2);
-    for (const invitation of listed) {
-      expect(Object.keys(invitation).sort()).toEqual([
-        "expiresAt", "invitationId", "maxUses", "revoked", "uses",
-      ]);
-    }
-    store.revokeInvitation(first.invitationId);
-    store.revokeInvitation(first.invitationId);
-    expect(store.listInvitations().find((value) => value.invitationId === first.invitationId)?.revoked).toBe(true);
-  });
-
-  test("invitation numeric limits reject invalid, expired and overflowing values", async () => {
-    const { store } = fixture();
-    for (const maxUses of [0, -1, 1.5, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1, "1", null]) {
-      await accountError(() => store.createInvitation({ maxUses: maxUses as number }, NOW), 400);
-    }
-    for (const expiresAt of [NOW, NOW - 1, -1, 1.5, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1, "1", null]) {
-      await accountError(() => store.createInvitation({ expiresAt: expiresAt as number }, NOW), 400);
-    }
-    for (const now of [-1, 1.5, NaN, Infinity, Number.MAX_SAFE_INTEGER, "1", null]) {
-      await accountError(() => store.createInvitation({}, now as number), 400);
-    }
-    expect(store.listInvitations()).toEqual([]);
-  });
-
   test("registration normalizes usernames and returns only public identity with a fresh session", async () => {
     const { db, store } = fixture();
-    const invitation = store.createInvitation({}, NOW);
     const session = await store.register({
-      invitationCode: invitation.code, username: "Alice.Name-1", password: PASSWORD, displayName: " Alice ",
+      username: "Alice.Name-1", password: PASSWORD, displayName: " Alice ",
     }, NOW);
     expect(session.user).toEqual({
       userId: expect.stringMatching(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/),
@@ -147,7 +111,6 @@ describe("bounded account storage", () => {
     expect(store.getUser("missing")).toBeNull();
     expect(store.listUsers()).toEqual([session.user]);
     expect(new accounts.AccountStore(db).getSession(session.sessionToken, NOW)).toEqual(session.user);
-    expect(store.listInvitations()[0]?.uses).toBe(0);
     const row = db.query("SELECT * FROM app_users").get() as { password_hash: string; created_at: number };
     expect(row.created_at).toBe(NOW);
     expect(row.password_hash).toStartWith("$argon2id$");
@@ -156,36 +119,12 @@ describe("bounded account storage", () => {
     expect(storedSessions).toEqual([{
       token_digest: digest(session.sessionToken), user_id: session.user.userId, expires_at: session.expiresAt,
     }]);
-    const stored = JSON.stringify([row, storedSessions, db.query("SELECT * FROM account_invitations").all()]);
-    for (const raw of [PASSWORD, session.sessionToken, invitation.code]) expect(stored).not.toContain(raw);
-    const publicData = JSON.stringify([session.user, store.listUsers(), store.listInvitations()]);
-    for (const secret of [PASSWORD, row.password_hash, session.sessionToken, invitation.code, digest(session.sessionToken)]) {
+    const stored = JSON.stringify([row, storedSessions]);
+    for (const raw of [PASSWORD, session.sessionToken]) expect(stored).not.toContain(raw);
+    const publicData = JSON.stringify([session.user, store.listUsers()]);
+    for (const secret of [PASSWORD, row.password_hash, session.sessionToken, digest(session.sessionToken)]) {
       expect(publicData).not.toContain(secret);
     }
-  });
-
-  test("legacy expired, revoked, exhausted and arbitrary invitation codes are ignored", async () => {
-    const { db, store } = fixture();
-    const expired = store.createInvitation({ expiresAt: NOW + 100 }, NOW);
-    const revoked = store.createInvitation({}, NOW);
-    store.revokeInvitation(revoked.invitationId);
-    const exhausted = store.createInvitation({}, NOW);
-    db.query("UPDATE account_invitations SET uses=max_uses WHERE invitation_id=?").run(exhausted.invitationId);
-    const before = store.listInvitations();
-    const codes = [expired.code, revoked.code, exhausted.code, "unknown-code", "", "!".repeat(128)];
-    for (const [index, invitationCode] of codes.entries()) {
-      const session = await store.register({ invitationCode, username: `legacy_${index}`, password: PASSWORD }, NOW + 100);
-      expect(store.getSession(session.sessionToken, NOW + 100)).toEqual(session.user);
-    }
-    expect(store.listUsers()).toHaveLength(codes.length);
-    expect(store.listInvitations()).toEqual(before);
-  });
-
-  test("registration never reads or writes invitation storage", async () => {
-    const { db, store } = fixture();
-    db.exec("DROP TABLE account_invitations");
-    const session = await store.register({ invitationCode: "legacy-ignored", username: "alice", password: PASSWORD }, NOW);
-    expect(store.getSession(session.sessionToken, NOW)).toEqual(session.user);
   });
 
   test("concurrent registrations create independent identities and sessions without invitations", async () => {
@@ -198,7 +137,6 @@ describe("bounded account storage", () => {
     expect(results.every((result) => result.status === "fulfilled")).toBe(true);
     expect(store.listUsers()).toHaveLength(2);
     expect(db.query("SELECT * FROM account_sessions").all()).toHaveLength(2);
-    expect(store.listInvitations()).toEqual([]);
   });
 
   test("case-insensitive duplicate usernames leave existing identity and sessions unchanged", async () => {
@@ -227,20 +165,6 @@ describe("bounded account storage", () => {
     expect(store.listUsers()).toHaveLength(1);
     expect(db.query("SELECT * FROM account_sessions").all()).toHaveLength(1);
     expect(store.authorizationVersion()).toBe(1);
-  });
-
-  test("legacy invitation revocation or expiry during password hashing does not block registration", async () => {
-    for (const change of ["revoke", "expire"]) {
-      const { db, store } = fixture();
-      const invitation = store.createInvitation({}, NOW);
-      const pending = store.register({ invitationCode: invitation.code, username: "alice", password: PASSWORD }, NOW);
-      if (change === "revoke") store.revokeInvitation(invitation.invitationId);
-      else db.query("UPDATE account_invitations SET expires_at=? WHERE invitation_id=?").run(NOW, invitation.invitationId);
-      const session = await pending;
-      expect(store.listUsers()).toEqual([session.user]);
-      expect(store.getSession(session.sessionToken, NOW)).toEqual(session.user);
-      expect(store.listInvitations()[0]?.uses).toBe(0);
-    }
   });
 
   test("registration timestamps identity and session at commit after password hashing", async () => {
@@ -417,15 +341,123 @@ describe("bounded account storage", () => {
 
   test("invalid operation timestamps are rejected before authentication or state changes", async () => {
     const { store, session } = await registered();
-    const invitation = store.createInvitation({}, NOW);
     for (const now of [-1, 1.5, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1, "1", null]) {
-      await accountError(() => store.register({ invitationCode: invitation.code, username: "bobby", password: PASSWORD }, now as number), 400);
+      await accountError(() => store.register({ username: "bobby", password: PASSWORD }, now as number), 400);
       await accountError(() => store.login({ username: "alice", password: PASSWORD }, now as number), 400);
       await accountError(() => store.getSession(session.sessionToken, now as number), 400);
     }
-    await accountError(() => store.register({ invitationCode: invitation.code, username: "bobby", password: PASSWORD }, Number.MAX_SAFE_INTEGER), 400);
+    await accountError(() => store.register({ username: "bobby", password: PASSWORD }, Number.MAX_SAFE_INTEGER), 400);
     await accountError(() => store.login({ username: "alice", password: PASSWORD }, Number.MAX_SAFE_INTEGER), 400);
-    expect(store.listInvitations().find((value) => value.invitationId === invitation.invitationId)?.uses).toBe(0);
+    expect(store.listUsers()).toHaveLength(1);
+  });
+});
+
+describe("R2 DingTalk identity as account", () => {
+  const id = (over: Partial<{ clientId: string; corpId: string; subjectKind: "staff" | "open"; subjectId: string; displayName: string }> = {}) =>
+    ({ clientId: "ding-a", corpId: "dingCORP1", subjectKind: "staff" as const, subjectId: "Staff_01", displayName: "小王", ...over });
+
+  test("migrates a v69 app_users table in place: password users kept, children intact, origin console", async () => {
+    const db = new Database(":memory:");
+    databases.push(db);
+    db.exec("PRAGMA foreign_keys = ON");
+    db.exec(`CREATE TABLE app_users (
+      user_id TEXT PRIMARY KEY NOT NULL,
+      username TEXT NOT NULL UNIQUE COLLATE NOCASE,
+      display_name TEXT NOT NULL,
+      password_hash TEXT NOT NULL,
+      enabled INTEGER NOT NULL DEFAULT 1,
+      created_at INTEGER NOT NULL);
+      CREATE TRIGGER account_authorization_user_insert AFTER INSERT ON app_users BEGIN SELECT 1; END;
+      INSERT INTO app_users VALUES('u1','alice','Alice','hash',1,5);`);
+    // children referencing app_users must survive the rebuild
+    db.exec(`CREATE TABLE account_sessions (token_digest TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES app_users(user_id) ON DELETE CASCADE, expires_at INTEGER NOT NULL);
+      INSERT INTO account_sessions VALUES('${"a".repeat(64)}','u1',99);`);
+    expect(accounts.upgradeAppUsersTable(db)).toBe(true);
+    expect(accounts.upgradeAppUsersTable(db)).toBe(false);
+    expect(db.query("SELECT user_id,password_hash,origin FROM app_users").all()).toEqual([{ user_id: "u1", password_hash: "hash", origin: "console" }]);
+    expect(db.query("SELECT count(*) AS n FROM account_sessions").get()).toEqual({ n: 1 });
+    expect((db.query("PRAGMA foreign_keys").get() as { foreign_keys: number }).foreign_keys).toBe(1);
+    expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
+    db.exec("INSERT INTO app_users(user_id,username,display_name,password_hash,created_at) VALUES('u2','bobby','Bob',NULL,6)");
+  });
+
+  test("registerFromDingTalk creates one password-less account with permission, binding and audit", () => {
+    const { store, db } = fixture();
+    const result = store.registerFromDingTalk(id(), NOW);
+    expect(result.outcome).toBe("created");
+    if (result.outcome !== "created") throw new Error("unreachable");
+    const hash = createHash("sha256").update("dingCORP1").digest("hex").slice(0, 8);
+    expect(result.user).toMatchObject({ username: `dt-${hash}-staff_01`, displayName: "小王", enabled: true });
+    expect(store.origin(result.user.userId)).toBe("dingtalk");
+    expect(store.hasPassword(result.user.userId)).toBe(false);
+    expect(store.channelTaskPermission(result.user.userId)).toBe(true);
+    expect(store.dingtalkBindings().resolve({ clientId: "ding-a", corpId: "dingCORP1", subjectKind: "staff", subjectId: "Staff_01" })?.userId).toBe(result.user.userId);
+    expect(store.auditEvents({ userId: result.user.userId })).toMatchObject([{ event: "account.auto_provisioned", detail: { corp_id: "dingCORP1", subject_id: "Staff_01", client_id: "ding-a" } }]);
+    expect(store.countDingTalkAccounts("dingCORP1")).toBe(1);
+    expect(db.query("SELECT count(*) AS n FROM app_users").get()).toEqual({ n: 1 });
+  });
+
+  test("username derivation replaces unsafe characters, truncates to 64 and disambiguates collisions", () => {
+    const { store } = fixture();
+    expect(accounts.dingTalkUsername({ corpId: "c", subjectId: "A b/ü@X" })).toMatch(/^dt-[0-9a-f]{8}-a-b--x$|^dt-[0-9a-f]{8}-a-b---x$/u);
+    expect(accounts.dingTalkUsername({ corpId: "c", subjectId: "x".repeat(200) })).toHaveLength(64);
+    const names = ["a.b", "A.B", "a/b", "a-b", "a b"].map(subjectId => (store.registerFromDingTalk(id({ subjectId }), NOW) as { user: { username: string } }).user.username);
+    expect(new Set(names).size).toBe(5);
+    expect(names[0]).toEndWith("-a.b");
+    expect(names[1]).toEndWith("-a.b-2");
+    expect(names[2]).toEndWith("-a-b");
+    expect(names[3]).toEndWith("-a-b-2");
+    expect(names[4]).toEndWith("-a-b-3");
+    const long = store.registerFromDingTalk(id({ subjectId: "x".repeat(200) }), NOW) as { user: { username: string } };
+    const long2 = store.registerFromDingTalk(id({ subjectId: "x".repeat(199) + "X" }), NOW) as { user: { username: string } };
+    expect(long.user.username).toHaveLength(64);
+    expect(long2.user.username).toHaveLength(64);
+    expect(long2.user.username).toEndWith("-2");
+  });
+
+  test("login refuses a password-less account like an unknown one; setPassword works once", async () => {
+    const { store } = fixture();
+    const created = store.registerFromDingTalk(id(), NOW);
+    if (created.outcome !== "created") throw new Error("unreachable");
+    await accountError(() => store.login({ username: created.user.username, password: PASSWORD }, NOW), 401, "INVALID_CREDENTIALS");
+    await accountError(() => store.login({ username: "nobody-here", password: PASSWORD }, NOW), 401, "INVALID_CREDENTIALS");
+    await store.setPassword(created.user.userId, PASSWORD);
+    expect(store.hasPassword(created.user.userId)).toBe(true);
+    expect((await store.login({ username: created.user.username, password: PASSWORD }, NOW)).user.userId).toBe(created.user.userId);
+    await accountError(() => store.setPassword(created.user.userId, `${PASSWORD} second`), 400);
+    await accountError(() => store.setPassword(created.user.userId, "short"), 400);
+    expect(store.auditEvents({ userId: created.user.userId }).map(e => e.event)).toEqual(["account.password_set", "account.auto_provisioned"]);
+  });
+
+  test("the same corp and staff on another connection links to the existing account", () => {
+    const { store } = fixture();
+    const created = store.registerFromDingTalk(id(), NOW);
+    if (created.outcome !== "created") throw new Error("unreachable");
+    const linked = store.registerFromDingTalk(id({ clientId: "ding-b" }), NOW + 1);
+    expect(linked).toMatchObject({ outcome: "linked", user: { userId: created.user.userId } });
+    expect(store.dingtalkBindings().status(created.user.userId).bindings).toHaveLength(2);
+    expect(store.listUsers()).toHaveLength(1);
+    expect(store.auditEvents({ userId: created.user.userId }).map(e => e.event)).toEqual(["binding.linked_connection", "account.auto_provisioned"]);
+    // a different corp is a different person
+    expect(store.registerFromDingTalk(id({ corpId: "dingCORP2" }), NOW).outcome).toBe("created");
+  });
+
+  test("refuses open subjects and staff without corp; enforces the per-corp cap on creation only", () => {
+    const { store } = fixture();
+    expect(() => store.registerFromDingTalk(id({ subjectKind: "open" }), NOW)).toThrow();
+    expect(() => store.registerFromDingTalk(id({ corpId: "" }), NOW)).toThrow();
+    expect(store.registerFromDingTalk(id({ subjectId: "s1" }), NOW, { maxPerCorp: 1 }).outcome).toBe("created");
+    expect(store.registerFromDingTalk(id({ subjectId: "s2" }), NOW, { maxPerCorp: 1 })).toEqual({ outcome: "refused", reason: "cap" });
+    expect(store.registerFromDingTalk(id({ subjectId: "s1", clientId: "ding-b" }), NOW, { maxPerCorp: 1 }).outcome).toBe("linked");
+    expect(store.registerFromDingTalk(id({ subjectId: "s2", corpId: "other" }), NOW, { maxPerCorp: 1 }).outcome).toBe("created");
+  });
+
+  test("a disabled owner is never shadowed by a second account", async () => {
+    const { store } = fixture();
+    const created = store.registerFromDingTalk(id(), NOW);
+    if (created.outcome !== "created") throw new Error("unreachable");
+    store.setUserEnabled(created.user.userId, false);
+    expect(store.registerFromDingTalk(id({ clientId: "ding-b" }), NOW)).toEqual({ outcome: "refused", reason: "account_disabled" });
     expect(store.listUsers()).toHaveLength(1);
   });
 });

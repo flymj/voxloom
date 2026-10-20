@@ -1,5 +1,5 @@
 import { installAccountTestPlugin, removeAccountTestRoot } from "./helpers/plugin-account.ts";
-// M4: multi-user acceptance for DingTalk private tasks in `bound_users` mode. REAL: Dispatcher, ledger, ChannelTaskCoordinator with the
+// M4: multi-user acceptance for DingTalk private tasks in `dedicated_executors` isolation mode. REAL: Dispatcher, ledger, ChannelTaskCoordinator with the
 // REAL decideChannelAdmission, PrivateTaskDeliveryPump, PersonalToolsService, and one REAL agent-executor child per bound user
 // (wired through `execution.executor.dedicated(userId)`). Fakes: the DingTalk adapter, the upstream model (scripted by a marker), the
 // provider action driver (records which user each personal operation ran for). The executors share this test's OS uid
@@ -16,7 +16,6 @@ import { decideChannelAdmission } from "../src/accounts/personal-tools/channel-a
 import { ChannelTaskLedger, PLATFORM_OWNER_ACCOUNT_ID, type ChannelSender } from "../src/accounts/personal-tools/channel-ledger.ts";
 import { PersonalControlStore } from "../src/accounts/personal-tools/control-store.ts";
 import { PersonalToolsService } from "../src/accounts/personal-tools/service.ts";
-import { TaskModeApprovals } from "../src/accounts/personal-tools/task-mode-approvals.ts";
 import { startPersonalExecutorLink } from "../src/admin/console-server.ts";
 import { ensureLlmProxy } from "../src/admin/llm-proxy.ts";
 import { resolvePaths } from "../src/config/paths.ts";
@@ -139,9 +138,10 @@ async function buildHarness() {
   const ledger = ChannelTaskLedger.open(root); cleanups.push(() => ledger.close());
   const connection = registry.getConnection("c1")!;
   const known = new Map<string, string>();
-  const settings = { channelTaskAccess: "bound_users" as "allowlist" | "bound_users", channelTaskUsers: [] as string[], localExecution: "disabled" as "allowed" | "disabled" };
+  const settings = { isolation: { mode: "dedicated_executors" as "shared_host" | "dedicated_executors", localExecution: "disabled" as "allowed" | "disabled" } };
+  /** The accounts' task-permission rows (absent = no row = enabled by default). */
+  const permissions = new Map<string, boolean>();
   const flags = { ingress: true };
-  const approvals = new TaskModeApprovals(root);
   const identKey = (s: ChannelSender) => [s.clientId, s.corpId, s.subjectKind, s.subjectId].join("|");
   const keyFor = (who: string, corp = "corp") => identKey({ clientId: connection.clientId, corpId: corp, subjectKind: "staff", subjectId: who, displayName: who });
   const coordinator = new ChannelTaskCoordinator({
@@ -149,11 +149,10 @@ async function buildHarness() {
     resolveSender: (s) => { const u = known.get(identKey(s)); return u === undefined ? null : { userId: u }; },
     // The REAL decision, wired exactly as the Console wires it.
     admission: async ({ userId, intake }) => {
-      const bound = settings.channelTaskAccess === "bound_users";
+      const dedicated = settings.isolation.mode === "dedicated_executors";
       return decideChannelAdmission({
-        userId, intake, settings, consoleIsolated: true,
-        isolation: bound ? await service.executorIsolation(userId) : { dedicated: false, live: false, boundaryVerified: false },
-        approved: bound && approvals.isApproved({ hostAccountId: intake.hostAccountId, installationId: intake.installationId, agentId: intake.agentId, agentRevision: intake.agentRevision }),
+        userId, intake, settings, consoleIsolated: true, accountTaskPermission: permissions.get(userId) ?? null,
+        isolation: dedicated ? await service.executorIsolation(userId) : { dedicated: false, live: false, boundaryVerified: false },
       });
     },
     loadAgent: (ref) => registry.getAgent(ref.agentId),
@@ -162,7 +161,10 @@ async function buildHarness() {
   service.setChannelPublisher(coordinator);
   const send = createChannelDeliverySend(dispatch.channel, undefined, undefined, id => registry.getConnection(id));
   const pumps = [PLATFORM_OWNER_ACCOUNT_ID, TENANT].map((host) => new PrivateTaskDeliveryPump({ ledger, hostAccountId: host, send, owner: `mu-pump-${host}` }));
-  const dispatcher = new Dispatcher({ ...dispatch.dependencies, privateTaskIntake: { port: createLedgerIntakePort(ledger), hostAccountId: PLATFORM_OWNER_ACCOUNT_ID, get ingressIsolated() { return flags.ingress; } } });
+  // R6-2: the host vouches for the sender: a registered identity runs as itself, every other one gets the read-only shared run (no auto-provisioning here).
+  const inspectSender = (input: { sender: ChannelSender }) => known.has(identKey(input.sender))
+    ? { bound: true, personalExecution: true, selfRoute: "sender_registered" as const } : { bound: false, personalExecution: false, selfRoute: "provision_disabled" as const };
+  const dispatcher = new Dispatcher({ ...dispatch.dependencies, privateTaskIntake: { port: createLedgerIntakePort(ledger, inspectSender), hostAccountId: PLATFORM_OWNER_ACCOUNT_ID, get ingressIsolated() { return flags.ingress; } } });
   let n = 0;
   const bindGroup = (conversationId: string, ag = agent) => {
     registry.discover({ provider: "dingtalk", connectionId: "c1", conversationId, conversationKind: "group", displayName: conversationId, seenAt: 1 });
@@ -190,7 +192,7 @@ async function buildHarness() {
   const trace = async (userId: string, id: string) => (await service.trace(userId, id, { after: 0, limit: 500 })).steps;
   const user = (who: string, userId: string, corp = "corp") => { known.set(keyFor(who, corp), userId); };
   return { dispatch, registry, service, ledger, upstream, say, sends, settle, quiet, tick, intakes, tasksOf, allTasks, status, trace, user, connectFor, startExecutor,
-    roots, servers, noDedicated, verified, settings, flags, approvals, driverLog, agent, tenantAgent, group, bindGroup, connection, root, pumps };
+    roots, servers, noDedicated, verified, settings, permissions, flags, driverLog, agent, tenantAgent, group, bindGroup, connection, root, pumps };
 }
 type H = Awaited<ReturnType<typeof buildHarness>>;
 
@@ -223,7 +225,7 @@ describe("multi-user acceptance (routing and logical isolation; executors share 
     h.say("A", "M-A1 find the roadmap"); h.say("B", "M-B1 find the roadmap");
     await h.settle(async () => h.tasksOf(A).length === 1 && h.tasksOf(B).length === 1
       && await h.status(A, h.tasksOf(A)[0]!) === "waiting_for_input" && await h.status(B, h.tasksOf(B)[0]!) === "waiting_for_input");
-    expect(h.settings.channelTaskUsers).toEqual([]);
+    expect(h.permissions.size).toBe(0);
     // Owned by the sender: each user can read only their own task.
     const [ta, tb] = [h.tasksOf(A)[0]!, h.tasksOf(B)[0]!];
     await expect(h.service.task(B, ta)).rejects.toMatchObject({ code: "NOT_FOUND" });
@@ -338,14 +340,14 @@ describe("multi-user acceptance (routing and logical isolation; executors share 
     await reasonFor("A", "M-A-GATE b", "ingress_not_isolated");
     h.flags.ingress = true;
     // (c) local execution allowed in settings
-    h.settings.localExecution = "allowed";
+    h.settings.isolation.localExecution = "allowed";
     await reasonFor("A", "M-A-GATE c", "local_execution_enabled");
-    h.settings.localExecution = "disabled";
+    h.settings.isolation.localExecution = "disabled";
     // (d) dedicated boundary verifier false
     h.verified.set(A, false);
     await reasonFor("A", "M-A-GATE d", "dedicated_executor_unverified");
     h.verified.delete(A);
-    // (e) an installation hosted by ANOTHER account. The worker IPC path would validate and write this row; it is written to the
+    // (e) an installation hosted by ANOTHER account (admitted without any approval). The worker IPC path would validate and write this row; it is written to the
     // ledger directly here, with the host account and Agent owner set to a tenant account.
     const inst = h.bindGroup("g-tenant", h.tenantAgent);
     const submit = (messageId: string, revision: number, text: string) => h.ledger.submitIntake({
@@ -354,62 +356,52 @@ describe("multi-user acceptance (routing and logical isolation; executors share 
       agentOwnerId: TENANT, agentId: h.tenantAgent.agentId, agentRevision: revision, text, ingressIsolated: true,
     });
     const tenantRows = () => h.intakes().filter((r) => r.hostAccountId === TENANT);
-    const tenantNotices = () => h.sends().filter((s) => s.text.includes("task_mode_not_approved")).length;
+    // No per-installation approval exists any more: another account's Agent installed by the operator runs as the sender.
     submit("tm-1", h.tenantAgent.revision, "M-T1 hello");
     await h.settle(() => tenantRows().some((r) => r.state === "settled"));
-    expect(tenantRows()[0]).toMatchObject({ outcome: "rejected", reason: "task_mode_not_approved" });
-    expect(tenantNotices()).toBe(1);
-    h.approvals.approve({ hostAccountId: TENANT, installationId: inst.installationId, agentId: h.tenantAgent.agentId, agentRevision: h.tenantAgent.revision });
-    submit("tm-2", h.tenantAgent.revision, "M-T1 hello again");
-    await h.settle(() => tenantRows().filter((r) => r.state === "settled").length === 2);
-    const admitted = tenantRows().find((r) => r.messageId === "tm-2")!;
+    const admitted = tenantRows().find((r) => r.messageId === "tm-1")!;
     expect(admitted).toMatchObject({ outcome: "task", userId: A });
     await h.settle(async () => await h.status(A, admitted.requestId!) === "completed");
-    // The approval pins the revision: after the Agent changes it no longer applies.
+    // A new Agent revision needs nothing either.
     const updated = h.registry.updateAgent(h.tenantAgent.agentId, h.tenantAgent.revision, { instructions: "Be brief, tenant, v2." });
-    expect(updated.revision).not.toBe(h.tenantAgent.revision);
-    submit("tm-3", updated.revision, "M-T2 after the change");
-    await h.settle(() => tenantRows().filter((r) => r.state === "settled").length === 3);
-    expect(tenantRows().find((r) => r.messageId === "tm-3")).toMatchObject({ outcome: "rejected", reason: "task_mode_not_approved" });
-    expect(tenantNotices()).toBe(2);
+    submit("tm-2", updated.revision, "M-T2 after the change");
+    await h.settle(() => tenantRows().filter((r) => r.state === "settled").length === 2);
+    expect(tenantRows().find((r) => r.messageId === "tm-2")).toMatchObject({ outcome: "task", userId: A });
   }, 240_000);
 
-  scenario("7. unbound colleague is parked with the binding notice; claimed only by the exact identity once bound and given an executor", async () => {
-    const tasks = h.allTasks().length;
+  scenario("7. an unbound colleague is not a task (the read-only shared run answers); once bound and given an executor their next message is their own task, and the same subject id from another corp stays open", async () => {
+    const tasks = h.allTasks().length, runs = h.dispatch.runtime.calls.length;
     h.say("C", "M-C1 hello"); h.say("C", "M-C1 hello", "other-corp");
-    await h.settle(() => rowsFor("g1").filter((r) => r.outcome === "pending_binding").length === 2);
-    expect(toUser("C").filter((t) => t.includes("15 分钟")).length).toBeGreaterThanOrEqual(2);
+    await h.settle(() => h.dispatch.runtime.calls.length === runs + 2);
+    expect(h.dispatch.runtime.calls.slice(runs).every((call) => call.requestedCapabilities?.join() === "read")).toBe(true);
+    expect(rowsFor("g1").filter((r) => r.sender.subjectId === "C")).toEqual([]);
     expect(h.allTasks().length).toBe(tasks);
-    const parked = (corp: string) => rowsFor("g1").find((r) => r.outcome === "pending_binding" && r.sender.subjectId === "C" && r.sender.corpId === corp)!;
-    const mine = parked("corp"), other = parked("other-corp");
-    // C binds (exact identity) and gets a dedicated executor: the next tick admits it for C.
+    // C binds (exact identity) and gets a dedicated executor: the next message is C's own task.
     h.user("C", C);
     await h.startExecutor(C);
-    await h.settle(() => h.intakes().find((r) => r.intakeId === mine.intakeId)?.outcome === "task");
-    const claimed = h.intakes().find((r) => r.intakeId === mine.intakeId)!;
-    expect(claimed).toMatchObject({ outcome: "task", userId: C });
-    await h.settle(async () => await h.status(C, claimed.requestId!) === "completed");
+    h.say("C", "M-C1 hello again");
+    await h.settle(() => h.tasksOf(C).length === 1);
+    const mine = h.tasksOf(C)[0]!;
+    await h.settle(async () => await h.status(C, mine) === "completed");
     expect(toUser("C").some((t) => t.includes("Done M-C1")) || toGroup().some((t) => t.includes("Done M-C1"))).toBe(true);
-    // D (same subject id, different corp) never claims or takes over C's parked request.
-    await h.quiet(8);
-    const stillOther = h.intakes().find((r) => r.intakeId === other.intakeId)!;
-    expect(stillOther.outcome).toBe("pending_binding");
-    expect(stillOther.userId).toBeNull();
-    expect(h.tasksOf(C)).toEqual([claimed.requestId!]);
+    // The same subject id from another corp is another identity: still open, still no task.
+    const runsAfter = h.dispatch.runtime.calls.length;
+    h.say("C", "M-C1 hello", "other-corp");
+    await h.settle(() => h.dispatch.runtime.calls.length === runsAfter + 1);
+    expect(rowsFor("g1").filter((r) => r.sender.subjectId === "C" && r.sender.corpId === "other-corp")).toEqual([]);
+    expect(h.tasksOf(C)).toEqual([mine]);
   }, 240_000);
 
-  scenario("8. channelTaskUsers is irrelevant in bound_users mode; switching back to allowlist restores sender_not_allowed", async () => {
-    expect(h.settings.channelTaskUsers).toEqual([]);
-    h.settings.channelTaskAccess = "allowlist";
+  scenario("8. a disabled task-permission row is rejected as sender_not_allowed in dedicated mode; enabling it again restores the task path", async () => {
+    h.permissions.set(A, false);
     const tasks = h.allTasks().length, before = toGroup().length;
     h.say("A", "M-A-LATE hello");
-    await h.settle(() => toGroup().slice(before).some((t) => t.includes("尚未获得钉钉任务权限")));
+    await h.settle(() => toGroup().slice(before).some((t) => t.includes("管理员已关闭你的钉钉任务权限")));
     await h.quiet(6);
     expect(h.allTasks().length).toBe(tasks);
     expect(h.intakes().filter((r) => r.reason === "sender_not_allowed")).toHaveLength(1);
     expect(h.intakes().find((r) => r.reason === "sender_not_allowed")).toMatchObject({ state: "settled", outcome: "rejected", requestId: null });
-    expect(h.settings.channelTaskUsers).toEqual([]);
-    h.settings.channelTaskAccess = "bound_users";
+    h.permissions.set(A, true);
   }, 120_000);
 
   test("scenarios 1-8 against one shared harness", async () => {

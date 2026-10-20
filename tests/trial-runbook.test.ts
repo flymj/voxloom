@@ -44,7 +44,7 @@ describe("single-user trial runbook stays in sync with the code", () => {
     for (const line of lines) for (const m of line.matchAll(re)) found.push([m[1]!, m[2]]);
     expect(found.length).toBeGreaterThan(5);
     // Two-level commands: the second word must be a real subcommand.
-    const SUB = new Set(["trial", "personal", "provisions", "agent-executor"]);
+    const SUB = new Set(["trial", "personal", "provisions", "agent-executor", "channel", "isolation"]);
     // Words after `voxloom` that are prose, not commands (checked in a sentence like "voxloom 单用户"; ASCII only here).
     const ALLOW = new Set<string>([]);
     for (const [command, sub] of found) {

@@ -34,5 +34,24 @@ export function parsePluginSession(value: unknown, pluginId: string, sessionId?:
   return {sessionId: parsedId, pluginId, status: oneOf(row.status, ["starting", "awaiting_user", "verifying", "connected", "failed", "cancelled", "expired"] as const), expiresAt: integer(row.expiresAt), errorCode: reason(row.errorCode), step};
 }
 export function canConnect(item: PluginCatalogItem): boolean { return item.installation.installed && item.availability.global === "enabled" && item.availability.dependencies.ready && item.authKinds.length > 0; }
-export function pluginStatus(item: PluginCatalogItem): string { const global = item.availability.global; if (global === "removed") return "已移除"; if (global === "disabled") return "已停用"; if (global === "documents_only") return "仅说明 · 执行未就绪"; if (!item.availability.dependencies.ready) return "依赖未就绪"; if (!item.availability.execution.supported) return "当前环境暂不支持执行"; if (item.account?.state === "connected") return "已连接"; if (item.account?.state === "expired") return "账号已过期"; return item.installation.installed ? "已安装" : "未安装"; }
+export type PluginBadge = {kind: "ok" | "warn" | "error" | "neutral"; text: string};
+/** Chinese-only row status (spec 6.7): no internal terms; the reason of 「不可执行」 is part of the text. */
+export function pluginBadge(item: PluginCatalogItem): PluginBadge {
+  const global = item.availability.global;
+  if (global === "removed") return {kind: "neutral", text: "已移除"};
+  if (global === "disabled") return {kind: "neutral", text: "已停用"};
+  if (global === "documents_only") return {kind: "error", text: "不可执行：执行器未就绪"};
+  if (!item.availability.dependencies.ready) return {kind: "error", text: "不可执行：所需工具未就绪"};
+  if (!item.availability.execution.supported) return {kind: "error", text: "不可执行：当前环境不支持"};
+  if (!item.installation.installed && !item.account) return {kind: "neutral", text: "未安装"};
+  const state = item.account?.state;
+  if (state === "connected") return {kind: "ok", text: "已连接"};
+  if (state === "expired") return {kind: "warn", text: "需授权"};
+  if (state === "revoking") return {kind: "neutral", text: "正在断开"};
+  if (state === "not_connected" || state === "unsupported") return {kind: "neutral", text: "未连接"};
+  return item.authKinds.length ? {kind: "warn", text: "需授权"} : {kind: "ok", text: "无需授权"};
+}
+export const pluginStatus = (item: PluginCatalogItem): string => pluginBadge(item).text;
+/** Plugin descriptions arrive in English from the catalog; the Console shows Chinese only. */
+export function pluginDescription(item: PluginCatalogItem): string { return /[\u3400-\u9fff]/u.test(item.display.description) ? item.display.description : "连接个人账号"; }
 export function friendlyReason(code: string | null): string { const reasons: Record<string, string> = {dependency_missing: "所需工具尚未准备好，请联系管理员。", dependency_unavailable: "所需工具暂不可用，请联系管理员。", execution_unsupported: "当前执行环境暂不支持此插件。", auth_expired: "授权已过期，请主动重新连接。", identity_mismatch: "账号身份发生变化，请检查连接。"}; return code && reasons[code] ? reasons[code]! : "暂不可用，请稍后重试或联系管理员。"; }

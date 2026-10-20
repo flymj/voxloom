@@ -22,7 +22,7 @@ test("registry owns additive board task and grant stores while retaining scoped 
   expect(factories.opsTasks).toBeFunction();
   expect(factories.taskGrants).toBeFunction();
   if (!factories.opsTasks || !factories.taskGrants) return;
-  const agent = registry.createAgent({ displayName: "Ops", modelId: "fixture:model", capabilityPacks: ["exec"] });
+  const agent = registry.createAgent({ displayName: "Ops", modelId: "fixture:model" });
   const scope = { provider: "board" as const, boardId: crypto.randomUUID(), installationId: crypto.randomUUID(),
     bindingEpoch: 1, agentId: agent.agentId, operatorId: "console:owner" };
   const tasks = factories.opsTasks.call(registry);

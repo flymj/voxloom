@@ -62,3 +62,23 @@ test("an unanswered approval expires, later decisions conflict, and a task end o
   long.abandon(b.view.approvalId);
   expect(await b.settled).toBe("expired");
 });
+
+test("a high-risk approval carries level and reason; the text is marked, names the reason and has no approve-all wording", () => {
+  const approvals = new McpApprovals();
+  const plain = approvals.create(input).view;
+  expect(plain.level).toBe("write");
+  expect(plain.reason).toBeUndefined();
+  const { view } = approvals.create({ ...input, level: "high", reason: "destructive" });
+  expect(view).toMatchObject({ level: "high", reason: "destructive", state: "pending" });
+  const text = mcpConfirmationText({ ...input, code: view.code, minutes: 4, level: "high", reason: "destructive" });
+  expect(text).toBe(`【高风险】flymj-runner 请求执行 quotes 的 submit_order（高风险：破坏性，执行后可能无法撤回）：{"symbol":"AAPL"}。每次都需要你单独确认：回复「确认 ${view.code}」执行，回复「取消 ${view.code}」拒绝，4 分钟内有效。`);
+  expect(mcpConfirmationText({ ...input, code: "ABCDEF", minutes: 4, level: "high", reason: "external_send" })).toContain("高风险：对外发送");
+  expect(mcpConfirmationText({ ...input, code: "ABCDEF", minutes: 4, level: "high" })).toContain("不可逆或影响较大");
+  for (const wording of ["本次任务", "全部同意", "总是", "approve all"]) expect(text).not.toContain(wording);
+  expect(mcpConfirmationGroupSafeText("abcd1234", "high")).toContain("高风险操作");
+  expect(mcpConfirmationGroupSafeText("abcd1234")).toContain("写操作");
+  // Deciding one call never settles another: each high call needs its own code.
+  const other = approvals.create({ ...input, level: "high", reason: "destructive" });
+  approvals.decideByCode("u1", "r1", view.code, "approve");
+  expect(approvals.list("u1", "r1").find(item => item.approvalId === other.view.approvalId)!.state).toBe("pending");
+});

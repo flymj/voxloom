@@ -811,6 +811,37 @@ test("preserves permanent card-send classification without sampleText fallback",
   expect(sampleCalls).toBe(0);
 });
 
+test("the card path maps chatbotId.notAllow.sendOTO to dingtalk_oto_not_allowed and carries the HTTP status and provider code", async () => {
+  const client = new FakeStreamClient();
+  const adapter = new DingTalkAdapter({
+    credentials: { getDingTalkSecret: () => ({ value: "client-secret", generation: 1 }) },
+    acceptInbound: async () => ({ inboxId: "inbox", duplicate: false }),
+    openApi: fakeOpenApi({
+      sendFinalizedCard: async () => {
+        throw new DingTalkDeliveryError("permanent", "card rejected", { httpStatus: 400, providerCode: "chatbotId.notAllow.sendOTO" });
+      },
+    }),
+    clientFactory: () => client,
+    accessTokenFetcher: defaultTokenFetcher,
+  });
+  await adapter.connect(connection);
+  let failure: unknown;
+  try {
+    await adapter.send({ connectionId: "c1", conversationId: "cid-direct-1", conversationKind: "direct", senderId: "staff-1", inboundTransportEventId: "msg-direct-1" }, { format: "text", text: "完成" });
+  } catch (error) { failure = error; }
+  expect(failure).toBeInstanceOf(ChannelSendError);
+  expect(failure).toMatchObject({ classification: "permanent", diagnosticCode: "dingtalk_oto_not_allowed", httpStatus: 400, providerCode: "chatbotId.notAllow.sendOTO" });
+});
+
+test("a finalized card rejected with the OTO code is permanent and exposes status and code; other card failures stay transient", async () => {
+  const respond = (status: number, payload: unknown) => new Response(JSON.stringify(payload), { status });
+  const input = { accessToken: "t", robotCode: "r", conversationId: "c", conversationKind: "direct" as const, senderId: "s", responseId: "x", templateId: "tpl", contentKey: "content", presentation: { kind: "text" as const, format: "text" as const, text: "hi" } };
+  const oto = await new DingTalkOpenApi(async () => respond(400, { code: "chatbotId.notAllow.sendOTO", message: "not allowed" })).sendFinalizedCard(input).catch(e => e);
+  expect(oto).toMatchObject({ classification: "permanent", httpStatus: 400, providerCode: "chatbotId.notAllow.sendOTO" });
+  const busy = await new DingTalkOpenApi(async () => respond(503, { code: "ServiceUnavailable" })).sendFinalizedCard(input).catch(e => e);
+  expect(busy).toMatchObject({ classification: "transient", httpStatus: 503, providerCode: "ServiceUnavailable" });
+});
+
 test("fails closed when DingTalk returns no card delivery result", async () => {
   const api = new DingTalkOpenApi(fakeTransport({
     "/v1.0/card/instances": { payload: { success: true } },
@@ -1784,6 +1815,26 @@ test("accepted media callbacks log one safe inbox-correlated diagnostic and text
   } finally {
     info.mockRestore(); await adapter.disconnect("c1");
   }
+});
+
+test("text that looks like an old binding command is ordinary intake: persisted, ACKed once, no reply", async () => {
+  const client = new FakeStreamClient();
+  const accepted: string[] = [];
+  const adapter = new DingTalkAdapter({
+    credentials: { getDingTalkSecret: () => ({ value: "client-secret", generation: 1 }) },
+    acceptInbound: async event => { accepted.push(event.text); return { inboxId: `inbox-${accepted.length}`, duplicate: false }; },
+    openApi: fakeOpenApi({ sendFinalizedCard: async () => { throw new Error("no binding reply may be sent"); }, sendDirect: async () => { throw new Error("no binding reply may be sent"); } }),
+    clientFactory: () => client,
+  });
+  const code = "vl" + "b_" + "a".repeat(22);
+  try {
+    await adapter.connect(connection);
+    for (const [index, content] of [`绑定 ${code}`, code, "请解释 " + "vl" + "b_utils.ts", "绑定"].entries()) {
+      await client.callback?.({ headers: { messageId: `frame-${index}` }, data: JSON.stringify({ ...mentioned, msgId: `msg-${index}`, text: { content } }) });
+    }
+    expect(accepted.map(text => text.replace(/^@\S+\s*/u, "").trim())).toEqual([`绑定 ${code}`, code, "请解释 " + "vl" + "b_utils.ts", "绑定"]);
+    expect(client.callbackResponses.map(r => r.body)).toEqual(Array(4).fill({ accepted: true, duplicate: false }));
+  } finally { await adapter.disconnect("c1"); }
 });
 
 test("a failed media diagnostic log never prevents the accepted callback ACK", async () => {

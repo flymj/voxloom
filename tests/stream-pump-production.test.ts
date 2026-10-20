@@ -5,18 +5,19 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { CHANNEL_LEDGER_SCHEMA_VERSION, ChannelTaskLedger, PLATFORM_OWNER_ACCOUNT_ID } from "../src/accounts/personal-tools/channel-ledger.ts";
+import type { UserRunEvent } from "../src/accounts/personal-tools/run-events/model.ts";
 import { RunEventLog } from "../src/accounts/personal-tools/run-events/log-store.ts";
-import { StreamDeliveryPump, type StreamSendPort, type StreamTraceStep } from "../src/dispatch/stream-pump.ts";
+import { formatGroupProgress, groupProgressLines, StreamDeliveryPump, type StreamSendPort, type StreamTraceStep } from "../src/dispatch/stream-pump.ts";
 
 const cleanup: Array<() => void> = [];
 afterEach(() => { for (const fn of cleanup.splice(0).reverse()) fn(); });
-function fixture() {
+function fixture(kind: "direct" | "group" = "direct") {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "vox-pump-production-")));
   cleanup.push(() => rmSync(root, { recursive: true, force: true }));
   const ledger = ChannelTaskLedger.open(root); cleanup.push(() => ledger.close());
   const log = new RunEventLog(root), user = randomUUID();
-  const { intakeId: id } = ledger.submitIntake({ provider: "dingtalk", hostAccountId: PLATFORM_OWNER_ACCOUNT_ID, connectionId: "conn", installationId: "inst", conversationId: "cv", conversationKind: "direct", messageId: "fixture-message", sender: { clientId: "app", corpId: "fixture", subjectKind: "staff", subjectId: "staff", displayName: "Test" }, agentOwnerId: user, agentId: "agent", agentRevision: 1, text: "Synthetic" });
-  ledger.ensureStreamRecord({ streamId: id, intakeId: id, targetKind: "direct", hostAccountId: PLATFORM_OWNER_ACCOUNT_ID, connectionId: "conn", conversationId: "cv", conversationKind: "direct", recipient: { subjectKind: "staff", subjectId: "staff" }, mode: "streaming" });
+  const { intakeId: id } = ledger.submitIntake({ provider: "dingtalk", hostAccountId: PLATFORM_OWNER_ACCOUNT_ID, connectionId: "conn", installationId: "inst", conversationId: "cv", conversationKind: kind, messageId: "fixture-message", sender: { clientId: "app", corpId: "fixture", subjectKind: "staff", subjectId: "staff", displayName: "Test" }, agentOwnerId: user, agentId: "agent", agentRevision: 1, text: "Synthetic" });
+  ledger.ensureStreamRecord({ streamId: id, intakeId: id, targetKind: kind === "group" ? "conversation" : "direct", hostAccountId: PLATFORM_OWNER_ACCOUNT_ID, connectionId: "conn", conversationId: "cv", conversationKind: kind, recipient: { subjectKind: "staff", subjectId: "staff" }, mode: "streaming" });
   let time = 0, seq = 0, updatesHang = false;
   const createGate = Promise.withResolvers<void>(); let holdCreate = false;
   const listeners = new Set<() => void>();
@@ -31,8 +32,8 @@ function fixture() {
   };
   const replies: Array<{ streamId: string; questionReadSeq: number }> = [];
   let reactionFails = false;
-  const pump = (conversationKind: "direct" | "group" = "direct", publicGroupResult = false) => {
-    const p = new StreamDeliveryPump({ ledger, log, send, replyStarted: async (record, window) => { replies.push({ streamId: record.streamId, ...window }); if (reactionFails) throw new Error("reaction unavailable"); }, visibility: () => ({ conversationKind, publicGroupResult, tainted: false, epoch: 1, approvalActive: true, recipientAddressable: true }), now, throttleMs: 1000, updateTimeoutMs: 500, trace: s => traces.push(s) });
+  const pump = (conversationKind: "direct" | "group" = "direct", publicGroupResult = false, tainted = false, consoleUrl?: string) => {
+    const p = new StreamDeliveryPump({ ledger, log, send, ...(consoleUrl === undefined ? {} : { consoleUrl }), replyStarted: async (record, window) => { replies.push({ streamId: record.streamId, ...window }); if (reactionFails) throw new Error("reaction unavailable"); }, visibility: () => ({ conversationKind, publicGroupResult, tainted, epoch: 1, approvalActive: true, recipientAddressable: true }), now, throttleMs: 1000, updateTimeoutMs: 500, trace: s => traces.push(s) });
     cleanup.push(() => p.stop()); p.start(); return p;
   };
   async function tick(ms = 1000) { time += ms; for (const fn of listeners) fn(); await Bun.sleep(0); }
@@ -233,4 +234,128 @@ test("a reset candidate that is absent from the actual card cannot clear the rea
   f.ledger.publishStreamVersion(f.id, 1, "reset"); f.pump(); await f.tick();
   expect(f.calls[0]!.content).not.toContain("Discarded");
   expect(f.replies).toEqual([]);
+});
+
+test("group progress is a ten-entry window, final streaming replaces it, and history remains durable",async()=>{
+ const f=fixture("group");let seq=0;
+ const append=(event:UserRunEvent)=>f.log.appendBatch(f.id,f.user,false,[{source:{taskId:f.id,runRound:1,sourceSeq:++seq},event}]);
+ for(let i=1;i<=12;i++)append({kind:"body.commit",purpose:"progress",outputId:`p${i}`,text:`进展${i}：已核对第${i}项事实，继续检查剩余事项。`});
+ f.ledger.publishStreamVersion(f.id,1,"progress");f.pump("group",true);await f.tick();
+ let card=f.calls.at(-1)!.content;expect(card).toContain("进展12：");expect(card).toContain("进展3：");expect(card).not.toContain("进展2：");
+ append({kind:"body.start",outputId:"final"});append({kind:"body.delta",outputId:"final",delta:"最终结论正在输出"});
+ f.ledger.publishStreamVersion(f.id,2,"answer");await f.tick();
+ card=f.calls.at(-1)!.content;expect(card).toContain("最终结论正在输出");expect(card).not.toContain("进展12：");
+ append({kind:"body.commit",outputId:"final",text:"完整最终结论"});append({kind:"terminal",code:"completed",resultOutputId:"final"});
+ f.ledger.publishStreamVersion(f.id,3,"done");f.ledger.markStreamTerminal(f.id,3);await f.tick();
+ card=f.calls.at(-1)!.content;expect(card).toContain("完整最终结论");expect(card).not.toContain("进展12：");expect(card).toContain("查看完整执行过程");
+ expect(f.log.readPage(f.id,0,100).events.filter(x=>x.event.kind==="body.commit")).toHaveLength(13);
+ expect(f.calls.filter(x=>x.op==="start")).toHaveLength(1);
+});
+
+test("shared group progress and streaming answer stay hidden after private taint",async()=>{
+ const f=fixture("group");
+ f.log.appendBatch(f.id,f.user,false,[{source:{taskId:f.id,runRound:1,sourceSeq:1},event:{kind:"body.commit",purpose:"progress",outputId:"p",text:"PRIVATE PROGRESS"}},{source:{taskId:f.id,runRound:1,sourceSeq:2},event:{kind:"body.delta",outputId:"a",delta:"PRIVATE ANSWER"}}]);
+ f.ledger.publishStreamVersion(f.id,1,"private");f.pump("group",true,true);await f.tick();
+ expect(f.calls.at(-1)!.content).not.toContain("PRIVATE");
+});
+
+test("group progress bounds each item while keeping the full original in the log",async()=>{
+ const f=fixture("group"),text="已确认事实。"+"长内容".repeat(200);
+ f.log.appendBatch(f.id,f.user,false,[{source:{taskId:f.id,runRound:1,sourceSeq:1},event:{kind:"body.commit",purpose:"progress",outputId:"p",text}}]);
+ f.ledger.publishStreamVersion(f.id,1,"bounded");f.pump("group",true);await f.tick();
+ expect(f.calls.at(-1)!.content.length).toBeLessThan(250);
+ expect(f.log.readPage(f.id,0,10).events[0]!.event).toMatchObject({text});
+});
+test("real tool-only trace produces a multiline informative group card without model prose",async()=>{
+ const {projectRunEnvelope}=await import("../src/accounts/personal-tools/run-events/projection.ts");
+ const f=fixture("group");let seq=0;
+ const append=(event:UserRunEvent)=>f.log.appendBatch(f.id,f.user,false,[{source:{taskId:f.id,runRound:1,sourceSeq:++seq},event}]);
+ append({kind:"status",code:"running"});
+ for(const command of ['gh auth status','gh api orgs/example/repos','gh api search/issues?q=is:issue']) {
+  for(const event of projectRunEnvelope({type:"tool.completed",data:{tool_id:"run_command",output:{argv:["/bin/zsh","-c",command],exit_code:0,stdout:"PRIVATE RAW DATA"}}}))append(event);
+ }
+ f.ledger.publishStreamVersion(f.id,1,"tool-only");f.pump("group",true);await f.tick();
+ const card=f.calls.at(-1)!.content;
+ expect(card).toContain("仓库清单查询已完成");expect(card).toContain("活跃问题检索已完成");
+ expect(card).toContain("执行中\n\n执行进展");expect(card).not.toContain("PRIVATE RAW DATA");expect(card).not.toContain("正在处理下一步");
+ expect(card).not.toContain("正在核对");
+ const lines = card.split("\n").filter(line => line.startsWith("- "));
+ expect(lines.length).toBeGreaterThan(1);
+ expect(lines.length).toBeLessThanOrEqual(10);
+});
+
+test("progress window keeps one line per newline and drops the oldest past ten", () => {
+  const lines = Array.from({ length: 12 }, (_, index) => `第${index + 1}行：已完成该步骤。`);
+  expect(groupProgressLines([`${lines[0]}\n${lines[1]}`, lines.slice(2).join("\n")])).toEqual(lines.slice(2));
+  const text = formatGroupProgress([lines.join("\n")]);
+  expect(text.split("\n").slice(1)).toEqual(lines.slice(2).map(line => `- ${line}`));
+  expect(text).not.toContain("第1行");
+  expect(text).not.toContain("第2行");
+  expect(text).toContain("第12行");
+});
+
+test("a direct card shows host traces and does not fall back to the fixed stage line", async () => {
+  const { projectRunEnvelope } = await import("../src/accounts/personal-tools/run-events/projection.ts");
+  const f = fixture("direct");
+  let seq = 0;
+  const append = (event: UserRunEvent) => f.log.appendBatch(f.id, f.user, false, [{ source: { taskId: f.id, runRound: 1, sourceSeq: ++seq }, event }]);
+  append({ kind: "status", code: "running" });
+  append({ kind: "stage", code: "reply_started" });
+  for (const event of projectRunEnvelope({ type: "tool.completed", data: { tool_id: "run_command", request_id: "direct-1", output: { argv: ["gh", "api", "orgs/example/repos"], exit_code: 0, stdout: "PRIVATE RAW DATA" } } })) append(event);
+  f.ledger.publishStreamVersion(f.id, 1, "direct-progress");
+  f.pump("direct", true);
+  await f.tick();
+  const card = f.calls.at(-1)!.content;
+  expect(card).toContain("仓库清单查询已完成，返回 1 条结果。");
+  expect(card).not.toContain("正在核对已获取的信息，准备下一步处理");
+  expect(card).not.toContain("PRIVATE RAW DATA");
+  expect(card.split("\n").filter(line => line.startsWith("- "))).toEqual(["- 仓库清单查询已完成，返回 1 条结果。"]);
+});
+
+
+test.each(["direct", "group"] as const)("%s card preserves the entire long streaming answer and terminal result", async kind => {
+  const f = fixture(kind);
+  const answer = "开头必须保留\n\n" + "核对完整正文🙂。\n".repeat(1600) + "\n结尾必须保留";
+  f.pump(kind, true);
+  f.publish(1, "正在核对"); await f.tick();
+  f.log.appendBatch(f.id, f.user, false, [
+    { source: { taskId: f.id, runRound: 1, sourceSeq: 2 }, event: { kind: "body.start", outputId: "answer" } },
+    { source: { taskId: f.id, runRound: 1, sourceSeq: 3 }, event: { kind: "body.delta", outputId: "answer", delta: answer } },
+  ]);
+  f.ledger.publishStreamVersion(f.id, 2, "long-answer"); await f.tick();
+  expect(f.calls.at(-1)?.content).toContain(answer);
+  f.log.appendBatch(f.id, f.user, true, [
+    { source: { taskId: f.id, runRound: 1, sourceSeq: 4 }, event: { kind: "body.commit", outputId: "answer", text: answer } },
+    { source: { taskId: f.id, runRound: 1, sourceSeq: 5 }, event: { kind: "terminal", code: "completed", resultOutputId: "answer" } },
+  ]);
+  f.ledger.publishStreamVersion(f.id, 3, "long-final"); f.ledger.markStreamTerminal(f.id, 3); await f.tick();
+  expect(f.calls.at(-1)?.content).toContain(answer);
+  expect(f.calls.at(-1)?.content).not.toContain("全文：");
+  expect(f.calls.filter(c => c.op === "start")).toHaveLength(1);
+  expect(f.calls.filter(c => c.op === "fallback")).toHaveLength(0);
+  expect(f.ledger.pendingStreamIds()).toEqual([]);
+});
+
+test.each(["direct", "group"] as const)("%s stream failure fallback preserves the entire long final answer", async kind => {
+  const f = fixture(kind);
+  f.pump(kind, true);
+  f.publish(1, "准备中"); await f.tick();
+  f.hangUpdates(); f.publish(2, "更新中"); await f.tick(); await f.tick();
+  const answer = "完整回答的开头\n" + "正文内容🙂\n".repeat(1600) + "完整回答的结尾";
+  f.publish(3, answer, true); await f.tick();
+  const fallback = f.calls.filter(c => c.op === "fallback");
+  expect(fallback).toHaveLength(1);
+  expect(fallback[0]?.content).toContain(answer);
+  expect(fallback[0]?.content).not.toContain("全文：");
+  expect(f.ledger.pendingStreamIds()).toEqual([]);
+});
+
+test.each([undefined, "https://console.example.test/"])("group history never publishes an unusable relative URL (%s)", async consoleUrl => {
+  const f = fixture("group");
+  f.publish(1, "完整回答", true); f.pump("group", true, false, consoleUrl); await f.tick();
+  const text = f.calls.at(-1)!.content;
+  expect(text).not.toContain("](/#tasks/");
+  expect(text).toContain("查看完整执行过程");
+  if (consoleUrl) expect(text).toContain(`](https://console.example.test/#tasks/${f.id})`);
+  else expect(text).toContain("Console");
 });

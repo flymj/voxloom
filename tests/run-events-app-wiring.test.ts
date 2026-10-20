@@ -14,7 +14,7 @@ import { RUN_USER_EVENTS_ENVELOPE_TYPE } from "../src/accounts/personal-tools/pa
 import { PersonalToolsService, type PersonalExecutorLink } from "../src/accounts/personal-tools/service.ts";
 import type { PersonalTaskView } from "../src/accounts/personal-tools/http-contract.ts";
 import { createCachedSyncStreamPort, type StreamCapabilities } from "../src/accounts/personal-tools/run-events/stream-port-cache.ts";
-import type { DingTalkBindingIpcPort } from "../src/accounts/dingtalk-binding-channel.ts";
+import type { PrivateTaskIpcPort } from "../src/accounts/private-task-channel.ts";
 import type { FinalizedSend, MessageTarget, StreamStart, StreamUpdate } from "../src/channels/contracts.ts";
 import { resolvePaths } from "../src/config/paths.ts";
 import { writeProvisionsRoot } from "../src/config/provisions.ts";
@@ -28,7 +28,7 @@ afterEach(() => { for (const cleanup of cleanups.splice(0).reverse()) { try { cl
 
 type IpcListener = (message: unknown) => void;
 
-interface IpcSide extends DingTalkBindingIpcPort {
+interface IpcSide extends PrivateTaskIpcPort {
   readonly listeners: Set<IpcListener>;
 }
 
@@ -172,7 +172,7 @@ test("resume round 2 worker envelope survives the service round filter", async (
   const service = new PersonalToolsService({
     platformRoot: root, isUserEnabled: () => true,
     resolveAgent: () => ({ revision: 1, catalogRevision: 1, actionIds: ["dws.doc.search", "dws.todo.self.create"] }) as never,
-    execution: { paths, executor: { link: () => link, boundaryVerified: () => true }, loadAgent: () => ({ agentId: "agent-1", revision: 1, enabled: true, kind: "local", capabilityPacks: ["assistant"], instructions: "Be brief.", skills: [], modelId: "fixture.model", limits: {}, knowloomKbs: [] }) as never },
+    execution: { paths, executor: { link: () => link, boundaryVerified: () => true }, loadAgent: () => ({ agentId: "agent-1", revision: 1, enabled: true, kind: "local", workspaceDirectories: [], instructions: "Be brief.", skills: [], modelId: "fixture.model", limits: {}, knowloomKbs: [] }) as never },
   });
   cleanups.push(() => service.close());
   const user = crypto.randomUUID();
@@ -272,7 +272,7 @@ test("console assembly binds the production sink and the root service receives w
   const service = new PersonalToolsService({
     platformRoot: root, isUserEnabled: () => true,
     resolveAgent: () => ({ revision: 1, catalogRevision: 1, actionIds: ["dws.doc.search", "dws.todo.self.create"] }) as never,
-    execution: { paths, executor: { link: () => link, boundaryVerified: () => true }, loadAgent: () => ({ agentId: "agent-1", revision: 1, enabled: true, kind: "local", capabilityPacks: ["assistant"], instructions: "Be brief.", skills: [], modelId: "fixture.model", limits: {}, knowloomKbs: [] }) as never },
+    execution: { paths, executor: { link: () => link, boundaryVerified: () => true }, loadAgent: () => ({ agentId: "agent-1", revision: 1, enabled: true, kind: "local", workspaceDirectories: [], instructions: "Be brief.", skills: [], modelId: "fixture.model", limits: {}, knowloomKbs: [] }) as never },
   });
   cleanups.push(() => service.close());
   bindParentLinkRunEventsSink(service);

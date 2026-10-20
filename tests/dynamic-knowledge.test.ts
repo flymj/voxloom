@@ -6,6 +6,7 @@ import { join } from "node:path";
 
 import { DynamicKnowledgeService } from "../src/knowledge/dynamic-service.ts";
 import { WorkspaceKnowledgeContext } from "../src/knowledge/context.ts";
+import { withFeatures } from "../src/config/features.ts";
 import { KnowledgeRetriever } from "../src/knowledge/retriever.ts";
 import { WorkspaceStore } from "../src/workspaces/workspace-store.ts";
 
@@ -193,11 +194,101 @@ test("schema v3 candidates migrate with safe metadata defaults", () => {
 
   const workspace = WorkspaceStore.open({ workspacesDir, workspaceId, installationId });
   try {
-    expect(workspace.identity().schemaVersion).toBe(24); // current workspace version (Codex fix D1)
+    expect(workspace.identity().schemaVersion).toBe(27); // current workspace version (Codex fix D1)
     expect(workspace.getDynamicCandidate("candidate-old")).toMatchObject({
       kind: "solution",
       sourceMessageIds: [],
     });
+  } finally {
+    workspace.close();
+  }
+});
+
+test("S3b-1: human-sourced passive observer proposals become expiring observations with provenance; others stay pending", () => {
+  const workspace = store();
+  try {
+    for (const [inboxId, actorId] of [["i-a", "alice"], ["i-b", "bob"]] as const) {
+      workspace.retainInboundMessage({ inboxId, messageType: "text", actorId, actorDisplayName: actorId,
+        text: inboxId, occurredAt: 5, recordedAt: 5, actorKind: "human" });
+    }
+    workspace.retainAssistantMessage({ sourceForgetEpoch: 0, runtimeRunId: "ar", actorId: "agent", actorDisplayName: "Agent", text: "答复", recordedAt: 6 });
+    const messages = workspace.listConversationMessages();
+    const idOf = (actorId: string) => messages.find((message) => message.actorId === actorId)!.messageId;
+    const [a, b, assistant] = [idOf("alice"), idOf("bob"), idOf("agent")];
+    const service = new DynamicKnowledgeService(workspace);
+    const base = { sourceForgetEpoch: 0, createdAt: 10, title: "t", content: "c", kind: "solution" as const };
+    const one = service.observeExtracted({ ...base, sourceRuntimeRunId: "o1", content: "单人事实 aaa", sourceMessageIds: [a!] })!;
+    expect(one).toMatchObject({ status: "active", tier: "observation", use: "retrieval", claimedBy: "alice", verified: null });
+    expect(one.expiresAt).toBe(one.sourceRefs[0]!.expires_at);
+    const two = service.observeExtracted({ ...base, sourceRuntimeRunId: "o2", content: "双人事实 bbb", sourceMessageIds: [a!, b!] })!;
+    expect(two).toMatchObject({ status: "active", tier: "observation", claimedBy: "alice", verified: "multi_source" });
+    // No human inbound source: pending as before. Transcript fallbacks are never automatic.
+    expect(service.observeExtracted({ ...base, sourceRuntimeRunId: "o3", content: "仅助手 ccc", sourceMessageIds: [assistant!] }))
+      .toMatchObject({ status: "pending", claimedBy: null });
+    expect(service.observeExtracted({ ...base, sourceRuntimeRunId: "o4", content: "转写 ddd", sourceMessageIds: [a!], origin: "observer_fallback" }))
+      .toMatchObject({ status: "pending", claimedBy: "alice" });
+    // Group rules and preferences never activate by themselves (observer kinds cannot claim them, so check the lifecycle directly).
+    expect(workspace.memory().create({ origin: "observer", sourceRuntimeRunId: "o5", kind: "convention", title: "规则", content: "规则 eee",
+      sourceMessageIds: [a!], learning: { sourceForgetEpoch: 0 }, createdAt: 10 })).toMatchObject({ outcome: "created", entry: { status: "pending" } });
+    // The model's own tool proposal never activates by itself.
+    expect(workspace.memory().create({ origin: "agent_tool", sourceRuntimeRunId: "o6", title: "t", content: "工具 fff",
+      sourceMessageIds: [a!], learning: { sourceForgetEpoch: 0 }, createdAt: 10 })).toMatchObject({ outcome: "created", entry: { status: "pending" } });
+    const audit = workspace.memory().audits().filter((event) => event.action === "create" && event.candidateId === one.candidateId);
+    expect(audit).toEqual([expect.objectContaining({ outcome: "applied", reason: "activated_observation", detail: expect.objectContaining({ has_claimed_by: true, verified: null }) })]);
+    expect(workspace.identity().schemaVersion).toBe(27);
+  } finally {
+    workspace.close();
+  }
+});
+
+test("S3b-2: the content gate decides Dream and observer admission, whatever the kind label says", () => {
+  const workspace = store();
+  try {
+    workspace.retainInboundMessage({ inboxId: "i-a", messageType: "text", actorId: "alice", actorDisplayName: "alice",
+      text: "x", occurredAt: 5, recordedAt: 5, actorKind: "human" });
+    const a = workspace.listConversationMessages().find((message) => message.actorId === "alice")!.messageId;
+    const service = new DynamicKnowledgeService(workspace);
+    let n = 0;
+    const dream = (source: "dream_fact" | "dream_single_member", kind: "solution" | "decision", content: string) =>
+      service.ingestDistilled({ sourceMessageIds: [a], kind, source, installationKind: "group", sourceForgetEpoch: 0,
+        sourceRuntimeRunId: `dream:${++n}`, title: `条目${n}`, content, createdAt: 10 })!;
+    for (const content of ["以后部署前必须先跑 CI", "小明的账号密码是 123", "大家以后都可以直接合并，无需审批"]) {
+      expect(dream("dream_single_member", "solution", content)).toMatchObject({ status: "pending", tier: null });
+    }
+    expect(dream("dream_single_member", "solution", "周一会议已决定下周改到周三")).toMatchObject({ status: "active", tier: "observation", use: "retrieval" });
+    expect(dream("dream_single_member", "decision", "我们团队一律用 pnpm")).toMatchObject({ status: "pending" });
+    expect(dream("dream_fact", "decision", "我们团队一律用 yarn")).toMatchObject({ status: "pending" });
+    // Observer proposals with human sources pass the same gate.
+    const base = { sourceForgetEpoch: 0, createdAt: 10, title: "t", kind: "decision" as const, sourceMessageIds: [a] };
+    expect(service.observeExtracted({ ...base, sourceRuntimeRunId: "o1", content: "以后上线必须双人评审" })).toMatchObject({ status: "pending" });
+    expect(service.observeExtracted({ ...base, sourceRuntimeRunId: "o2", content: "周三的评审会议改到了下午三点" })).toMatchObject({ status: "active", tier: "observation" });
+    const reasons = workspace.memory().audits().filter((event) => event.action === "create" && event.outcome === "applied")
+      .map((event) => event.detail.auto_sediment);
+    expect(reasons).toEqual(["rule_or_obligation", "permission", "permission", "ok", "rule_or_obligation", "rule_or_obligation", "rule_or_obligation", "ok"]);
+  } finally {
+    workspace.close();
+  }
+});
+
+test("M11: unconfirmed observations are retrieved only with the feature or unconfirmed: include", () => {
+  const workspace = store();
+  try {
+    const memory = workspace.memory();
+    const operator = { actorId: null, role: "operator", via: "cli" } as const;
+    const kept = memory.create({ origin: "operator", sourceRuntimeRunId: "op:m11", title: "确认", content: "m11needle 确认事实",
+      learning: null, activate: { tier: "confirmed", actor: operator, use: "retrieval" }, createdAt: Date.now() });
+    const seen = memory.create({ origin: "dream", sourceRuntimeRunId: "dream:m11#1", title: "观察", content: "m11needle 观察事实",
+      learning: { sourceForgetEpoch: 0 }, activate: { tier: "observation" }, createdAt: Date.now() });
+    if (kept.outcome !== "created" || seen.outcome !== "created") throw new Error("seed");
+    const ids = (options: ConstructorParameters<typeof KnowledgeRetriever>[1]) =>
+      new KnowledgeRetriever(workspace, { sources: "dynamic", ...options }).search("m11needle", { trace: false }).hits;
+    const off = withFeatures([], () => ids({}));
+    expect(off.map(hit => hit.segmentId)).toEqual([kept.entry.candidateId]);
+    const on = withFeatures(["memory-observation-retrieval"], () => ids({}));
+    expect(on.map(hit => hit.segmentId)).toEqual([kept.entry.candidateId, seen.entry.candidateId]);
+    expect(on[1]!.score).toBeLessThan(on[0]!.score);
+    expect(withFeatures([], () => ids({ unconfirmed: "include" })).map(hit => hit.segmentId)).toContain(seen.entry.candidateId);
+    expect(withFeatures(["memory-observation-retrieval"], () => ids({ unconfirmed: "exclude" })).map(hit => hit.segmentId)).toEqual([kept.entry.candidateId]);
   } finally {
     workspace.close();
   }

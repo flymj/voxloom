@@ -20,7 +20,7 @@ async function fixture(kbIds = ["kb_a", "kb_b"]) {
   let registry = Registry.open(join(root, "registry.sqlite3"));
   let registryClosed = false;
   cleanup.push(() => { if (!registryClosed) registry.close(); });
-  const createAgent = (kbIds: string[]) => registry.createAgent({ displayName: "Agent", instructions: "Answer", modelId: "fixture:model", capabilityPacks: ["assistant"], knowloomKbs: kbIds });
+  const createAgent = (kbIds: string[]) => registry.createAgent({ displayName: "Agent", instructions: "Answer", modelId: "fixture:model", knowloomKbs: kbIds });
   const a = createAgent(kbIds); const b = createAgent(["kb_c"]);
   const upstreamCalls: string[] = [];
   const upstreamAuth: string[] = [];

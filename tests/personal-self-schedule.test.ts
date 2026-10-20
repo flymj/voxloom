@@ -64,14 +64,14 @@ describe("runScheduleOperation gates", () => {
     const mine = await h.run("schedule_create", { message: "m", schedule: daily }) as { schedule_id: string };
     for (const [op, args] of [["schedule_update", { expected_revision: 1, patch: { message: "x" } }], ["schedule_pause", { expected_revision: 1 }], ["schedule_resume", { expected_revision: 1 }],
       ["schedule_delete", { expected_revision: 1 }], ["schedule_history", {}]] as const) {
-      await expect(h.run(op, { schedule_id: mine.schedule_id, ...args }, { userId: B })).rejects.toMatchObject({ code: "self_unavailable" });
-      await expect(h.run(op, { schedule_id: randomUUID(), ...args }, { userId: B })).rejects.toMatchObject({ code: "self_unavailable" });
+      await expect(h.run(op, { schedule_id: mine.schedule_id, ...args }, { userId: B })).rejects.toMatchObject({ code: "self_schedule_not_found" });
+      await expect(h.run(op, { schedule_id: randomUUID(), ...args }, { userId: B })).rejects.toMatchObject({ code: "self_schedule_not_found" });
     }
     expect(await h.run("schedule_list", {}, { userId: B })).toEqual({ schedules: [] });
   });
-  test("destination rules: conversation is refused with self_unavailable; extra or identity keys are invalid", async () => {
+  test("destination rules: conversation without a recorded installation has a precise refusal; extra or identity keys are invalid", async () => {
     const h = harness();
-    await expect(h.run("schedule_create", { message: "m", schedule: daily, destination: "conversation" }, { provider: "dingtalk" })).rejects.toMatchObject({ code: "self_unavailable" });
+    await expect(h.run("schedule_create", { message: "m", schedule: daily, destination: "conversation" }, { provider: "dingtalk" })).rejects.toMatchObject({ code: "self_destination_unsupported", details: { reason: "no_conversation_source", supported: ["task_page"] } });
     await expect(h.run("schedule_create", { message: "m", schedule: daily, destination: "task_page" }, { provider: "dingtalk" })).resolves.toMatchObject({ destination: { kind: "task_page" } });
     for (const bad of [{ message: "m", schedule: daily, agentId: "x" }, { message: "m", schedule: daily, destination: { kind: "conversation", conversationId: "c" } }, { message: "", schedule: daily },
       { message: "m", schedule: { kind: "interval", everySeconds: 60 } }, { message: "m", schedule: { kind: "once", at: "2020-01-01T00:00:00Z" } }]) {
@@ -174,10 +174,10 @@ describe("schedule_* through the service port", () => {
     const f = fixture();
     const { id, port } = await f.start();
     await expect(port.invoke("schedule_create" as never, { message: "m", schedule: { kind: "daily", time: "99:00" } }, ctx())).rejects.toMatchObject({ code: "self_invalid_input" });
-    await expect(port.invoke("schedule_pause" as never, { schedule_id: randomUUID(), expected_revision: 1 }, ctx())).rejects.toMatchObject({ code: "self_unavailable" });
+    await expect(port.invoke("schedule_pause" as never, { schedule_id: randomUUID(), expected_revision: 1 }, ctx())).rejects.toMatchObject({ code: "self_schedule_not_found" });
     expect((await f.notes(id)).map(n => n.detail)).toEqual([
       { operation: "schedule_create", outcome: "refused", code: "self_invalid_input" },
-      { operation: "schedule_pause", outcome: "refused", code: "self_unavailable" },
+      { operation: "schedule_pause", outcome: "refused", code: "self_schedule_not_found" },
     ]);
   });
 });

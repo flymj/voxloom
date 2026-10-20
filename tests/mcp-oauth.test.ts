@@ -71,7 +71,7 @@ test("refresh grant is form-encoded, rotates tokens and keeps the old refresh to
   const sameRefresh = await refreshAccessToken({ tokenEndpoint: "https://auth.example.com/token", refreshToken: "keep-this-refresh" }, {
     fetchImpl: async () => new Response(JSON.stringify({ access_token: "brand-new-access" }), { headers: { "content-type": "application/json" } }),
   });
-  expect(sameRefresh).toEqual({ kind: "oauth", accessToken: "brand-new-access", refreshToken: "keep-this-refresh" });
+  expect(sameRefresh).toMatchObject({ kind: "oauth", accessToken: "brand-new-access", refreshToken: "keep-this-refresh" });
 
   const error = await refreshAccessToken({ tokenEndpoint: `${server.origin}/oauth2/token`, refreshToken: "stale-refresh-token" }).then(() => null, (e: unknown) => e as McpError);
   expect(error?.code).toBe("unauthorized");
@@ -114,7 +114,7 @@ test("headless exchange accepts structuredContent and JSON text, and rejects oth
       code: "ONE-TIME-CODE",
       headers: { "x-example-mode": "demo" },
     }, { now: () => 5_000 });
-    expect(credential).toEqual({ kind: "oauth", accessToken: server.accessToken, refreshToken: server.refreshToken, expiresAt: 5_000 + 3_600_000 });
+    expect(credential).toMatchObject({ kind: "oauth", accessToken: server.accessToken, refreshToken: server.refreshToken, expiresAt: 5_000 + 3_600_000 });
     expect(server.calls.filter((call) => call.path === "/agent").every((call) => call.headers.authorization === undefined)).toBe(true);
     expect(server.rpcCalls("initialize")).toHaveLength(1);
     expect(server.calls.find((call) => call.tool === "authenticate")?.body).toMatchObject({ params: { name: "authenticate", arguments: { code: "ONE-TIME-CODE" } } });
@@ -146,8 +146,8 @@ test("headless exchange accepts structuredContent and JSON text, and rejects oth
 });
 
 test("extractCredential key variants", () => {
-  expect(extractCredential({ token: "plain-token-1", expiresAt: 2_000_000_000 })).toEqual({ kind: "oauth", accessToken: "plain-token-1", expiresAt: 2_000_000_000_000 });
-  expect(extractCredential({ accessToken: "camel-token-1", refreshToken: "camel-refresh-1", expiresIn: 10 }, 0)).toEqual({ kind: "oauth", accessToken: "camel-token-1", refreshToken: "camel-refresh-1", expiresAt: 10_000 });
+  expect(extractCredential({ token: "plain-token-1", expiresAt: 2_000_000_000 })).toMatchObject({ kind: "oauth", accessToken: "plain-token-1", expiresAt: 2_000_000_000_000 });
+  expect(extractCredential({ accessToken: "camel-token-1", refreshToken: "camel-refresh-1", expiresIn: 10 }, 0)).toMatchObject({ kind: "oauth", accessToken: "camel-token-1", refreshToken: "camel-refresh-1", expiresAt: 10_000 });
   expect(extractCredential({ data: { access_token: "nested-token-1", expires_at: "2030-01-01T00:00:00Z" } })).toMatchObject({ accessToken: "nested-token-1", expiresAt: Date.parse("2030-01-01T00:00:00Z") });
   expect(extractCredential({ message: "hello" })).toBeNull();
   expect(extractCredential({ access_token: "short" })).toBeNull();

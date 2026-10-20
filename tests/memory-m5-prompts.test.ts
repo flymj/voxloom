@@ -112,7 +112,7 @@ test("M5 switching immediate → digest → off → immediate: proactive prompts
   mode("off");
   await decide("决定：值班表放共享盘 offfalcon");
   expect(prompts()).toHaveLength(1);
-  expect(store.memory().list({ status: "pending" }).map(entry => entry.content)).toEqual(expect.arrayContaining([
+  expect(store.memory().list({ status: "active" }).map(entry => entry.content)).toEqual(expect.arrayContaining([
     expect.stringContaining("immediatefalcon"), expect.stringContaining("digestfalcon"), expect.stringContaining("offfalcon"),
   ]));
   // off: explicit commands still answer.

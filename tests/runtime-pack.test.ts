@@ -18,6 +18,10 @@ test("materializes assistant and embedded Aerie coding packs for unified deliver
     const assistant = readFileSync(join(root, ASSISTANT_PACK_DIR, "pack.yaml"), "utf8");
     const coding = readFileSync(join(root, CODING_PACK_DIR, "pack.yaml"), "utf8");
     expect(assistant).toContain("id: voxloom.assistant");
+    expect(assistant).toContain("version: 1.1.0");
+    expect(assistant).toContain("verify_if_applicable");
+    expect(assistant).toContain("evidence_conditions: {}");
+    expect(assistant).not.toContain("tests_pass");
     expect(coding).toContain("id: aerie.coding");
     expect(existsSync(join(root, CODING_PACK_DIR, "prompts", "task.md"))).toBe(true);
     expect(existsSync(join(root, CODING_PACK_DIR, "assets", "intent-capabilities.yaml"))).toBe(true);

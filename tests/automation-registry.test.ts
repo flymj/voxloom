@@ -18,7 +18,7 @@ function fixture() {
   const path = join(dir, "registry.sqlite");
   const registry = Registry.open(path);
   registries.push(registry);
-  const agent = registry.createAgent({ displayName: "Read agent", modelId: "fixture:model", instructions: "Read only", capabilityPacks: ["assistant"] });
+  const agent = registry.createAgent({ displayName: "Read agent", modelId: "fixture:model", instructions: "Read only" });
   const local = registry.ensureLocalExecutionNode();
   const node = registry.updateExecutionNode(local.nodeId, local.revision, { maxConcurrentRuns: 5 });
   const pool = registry.createWorkspacePool({ nodeId: node.nodeId, displayName: "pool", rootPath: dir, labels: [], maxConcurrentLeases: 5 });
@@ -171,7 +171,7 @@ describe("scheduled routine storage", () => {
 
   test("agent/message/schedule edits cancel queued snapshots; tombstones preserve running history", () => {
     const { registry, create, node, now } = fixture();
-    const otherAgent = registry.createAgent({ displayName: "Other", modelId: "fixture:model", instructions: "Read", capabilityPacks: ["assistant"] });
+    const otherAgent = registry.createAgent({ displayName: "Other", modelId: "fixture:model", instructions: "Read" });
     for (const patch of [{ agentId: otherAgent.agentId }, { message: "new message" }, { schedule: { kind: "daily" as const, time: "12:00", timezone: "UTC" } }]) {
       const routine = create();
       const queued = registry.enqueueRoutineNow(routine.routineId, now);
@@ -306,7 +306,7 @@ describe("bounded automation lists", () => {
     const { registry, agent, pool, now } = fixture();
     const owner = { kind: "conversation" as const, installationId: "group-a", senderId: "sender-a", senderDisplayName: "A" };
     const filter = { agentId: agent.agentId, installationId: owner.installationId, senderId: owner.senderId };
-    const foreignAgent = registry.createAgent({ displayName: "foreign", modelId: "fixture:model", instructions: "Read", capabilityPacks: ["assistant"] });
+    const foreignAgent = registry.createAgent({ displayName: "foreign", modelId: "fixture:model", instructions: "Read" });
     let sequence = 0;
     const add = (patch: Partial<RoutineCreate> = {}) => registry.createRoutine({ displayName: "Listed", agentId: agent.agentId, message: "long message ".repeat(100), everySeconds: 60, firstRunAt: now, workspacePoolId: pool.workspacePoolId, ...patch }, now + sequence++);
     add();

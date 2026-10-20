@@ -57,8 +57,6 @@ voxloom model list|upsert|delete|test --json
 ```bash
 voxloom agent add --name "研发助手" --model MODEL_ID \
   --instructions "完成任务并验证结果。" \
-  --capabilities assistant,coding \
-  --coding-execution-mode background \
   --knowloom-kb KB1,KB2 --dream-time 03:00 \
   --max-concurrent-tasks unbounded --max-child-agents 8 \
   --max-task-runtime-seconds 1800 --max-child-runtime-seconds 600 \

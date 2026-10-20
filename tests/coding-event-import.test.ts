@@ -61,8 +61,6 @@ function legacyTask(
       instructions: "Help",
       modelId: "model-1",
       thinkingEffort: null,
-      capabilityPacks: ["coding"],
-      codingExecutionMode: "background",
       limits: {
         maxConcurrentTasks: null,
         maxChildAgentsPerTask: null,

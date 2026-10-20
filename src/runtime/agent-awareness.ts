@@ -13,6 +13,7 @@ export interface AgentAwarenessInput {
 }
 
 const commonRules = [
+  "面向用户的回答、提问和可见进展使用中文。若本轮宿主资料明确指定了当前发送者的回复语言，以该指定为准。",
   "VoxLoom 通用能力与能力边界",
   "VoxLoom 支持通过对话配置定时任务（一次、间隔、每天、每周），以及技能（Skill）的安装、启用和查询。这些是产品的内置能力；知道规则不代表本轮有操作权限。",
   "用户要求定时或周期执行、安装启用技能或 reload 时，先查相应内置说明，再按当前工具和权限处理。定时计划需明确任务、时间和时区，并区分个人任务与普通会话的调度入口、参数及结果目的地。",
@@ -52,6 +53,7 @@ export function commonAgentAwareness(input: AgentAwarenessInput = {}): string {
     ...(mode === "runtime" && input.hostSkillBinding !== undefined ? [input.skillSources === "git"
       ? "本轮技能来源仅支持 HTTPS/SSH Git；调用方本地路径不可达。"
       : "技能来源、准备目录和版本以当前技能管理工具回执为准；不要猜测其他账号或执行器的路径。"] : []),
+    ...(mode === "runtime" ? ["工作目录里的 git 仓库：放在默认工作目录的 projects/<主机>/<组织>/<仓库>；shell 没有 git 凭据，推送与创建 MR/PR 只能通过发起人本人的插件命令行（acode / gh），不使用 --force。具体规则以工作目录说明为准。"] : []),
     "处理钉钉（DWS）、a1/acode、GitHub 或插件使用问题时，先查阅 voxloom-connected-accounts 及对应资料；已安装插件的资料由宿主按本轮安装快照独立提供，使用 pluginId:skillName 限定名称，不占 Agent 自选技能。",
     "可读说明不代表账号已连接、凭证已提供或执行入口可用；实际状态和入口以宿主本轮明确提供的快照及工具回执为准，不从技能名或安装状态推断。",
     "内置产品说明（仅内部按需读取，不出现在用户的安装/启用技能列表）：",

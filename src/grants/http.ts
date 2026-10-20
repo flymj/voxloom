@@ -4,8 +4,11 @@ import type { AccountUser } from "../accounts/store.ts";
 import type { Registry } from "../storage/registry.ts";
 import {
   GRANT_PLATFORM_HOST_ID, GrantFamilySchema,
-  type CapabilityGrant, type GrantActor, type GrantAudience, type GrantDraft, type GrantFamily, type GrantPatch, type GrantPrincipal, type GrantStatus,
+  type CapabilityGrant, type SkillGrantLevels, type GrantActor, type GrantAudience, type GrantDraft, type GrantFamily, type GrantPatch, type GrantPrincipal, type GrantStatus,
 } from "./model.ts";
+import { join } from "node:path";
+import { SkillLibrary } from "../skills/skill-library.ts";
+import { maxSkillLevel } from "../skills/skill-access.ts";
 import { GrantConfirmationRequired, GrantError, type GrantAuditRow, type GrantListFilter, type GrantStore } from "./store.ts";
 
 const ADMIN_PREFIX = "/api/admin/v1/grants";
@@ -26,9 +29,26 @@ export interface GrantInput {
   family: unknown; principal: unknown; audience: unknown; items: unknown; policy?: unknown; acknowledged?: readonly string[] | undefined;
 }
 
+/**
+ * Skill levels read from the principals' libraries under the platform data root (platform: the root itself, an
+ * account: `users/<id>`). An unreadable or missing library counts as empty.
+ */
+export function skillGrantLevelsAt(platformRoot: string): SkillGrantLevels {
+  const rootOf = (principal: GrantPrincipal): string => principal.kind === "platform" ? platformRoot : join(platformRoot, "users", principal.accountId);
+  const entries = (principal: GrantPrincipal) => { try { return SkillLibrary.open(rootOf(principal)).list(); } catch { return []; } };
+  return {
+    levelOf: (principal, name) => entries(principal).find((entry) => entry.name === name)?.level ?? null,
+    library: (principal) => {
+      const list = entries(principal);
+      const count = (level: string) => list.filter((entry) => entry.level === level).length;
+      return { read: count("read"), write: count("write"), high: count("high"), max: maxSkillLevel(...list.map((entry) => entry.level)) };
+    },
+  };
+}
+
 /** Operator-side grant operations shared by the HTTP routes and the CLI. */
 export class GrantAdminService {
-  constructor(readonly store: GrantStore, private readonly registry: GrantRegistry) {}
+  constructor(readonly store: GrantStore, private readonly registry: GrantRegistry, private readonly skillLevels?: SkillGrantLevels) {}
 
   list(filter: { family?: string | undefined; audience?: string | undefined; principal?: string | undefined; status?: string | undefined }): CapabilityGrant[] {
     const f: GrantListFilter = {};
@@ -60,7 +80,7 @@ export class GrantAdminService {
     const audience = this.#resolveAudience(input.audience);
     const draft = { family, principal, audience, items: input.items } as GrantDraft;
     if (input.policy !== undefined) draft.policy = input.policy as NonNullable<GrantDraft["policy"]>;
-    return this.store.create(OPERATOR, draft, { acknowledged: input.acknowledged ?? [] });
+    return this.store.create(OPERATOR, draft, { acknowledged: input.acknowledged ?? [], skillLevels: this.skillLevels });
   }
 
   update(id: string, patch: { items?: unknown; policy?: unknown }, expectedRevision: number, acknowledged: readonly string[] = []): CapabilityGrant {
@@ -70,7 +90,7 @@ export class GrantAdminService {
     const next: GrantPatch = {};
     if (patch.items !== undefined) next.items = patch.items as NonNullable<GrantPatch["items"]>;
     if (patch.policy !== undefined) next.policy = patch.policy as NonNullable<GrantPatch["policy"]>;
-    return this.store.update(OPERATOR, id, next, expectedRevision, { acknowledged });
+    return this.store.update(OPERATOR, id, next, expectedRevision, { acknowledged, skillLevels: this.skillLevels });
   }
 
   suspend(id: string, expectedRevision: number): CapabilityGrant { return this.store.suspend(OPERATOR, id, expectedRevision); }

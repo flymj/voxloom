@@ -14,7 +14,7 @@ sources:
 
 ```text
 voxloom [--data-dir PATH] init [--json]
-voxloom [--data-dir PATH] agent add --name NAME --model MODEL [--instructions TEXT] [--capabilities assistant,coding] [--coding-execution-mode background|foreground] [--knowloom-kb KB[,KB...]] [--dream-time HH:mm|none] [--disclose-knowledge-sources true|false] [--disclose-code-paths true|false] [limits] [--json]
+voxloom [--data-dir PATH] agent add --name NAME --model MODEL [--instructions TEXT] [--knowloom-kb KB[,KB...]] [--dream-time HH:mm|none] [--disclose-knowledge-sources true|false] [--disclose-code-paths true|false] [limits] [--json]
 voxloom [--data-dir PATH] agent list|show|update|enable|disable [options] [--json]
 voxloom [--data-dir PATH] agent update --agent ID --expected-revision N [config options] [--ack KEY ...] [--dry-run] [--json]  # 需确认项缺 --ack：预览 + 退出码 3，不写入
 voxloom [--data-dir PATH] agent revisions ID [--limit N] [--json]

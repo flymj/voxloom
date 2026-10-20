@@ -1,3 +1,4 @@
+import type { ScheduleConversationDelivery } from "./schedule-conversation.ts";
 import type { ChannelGuestAnswer } from "./channel-guest.ts";
 import type { RuntimeImageAttachment } from "../../intake/intake-model.ts";
 /**
@@ -12,19 +13,22 @@ import { SelfExecutionError } from './self-protocol.ts';
 import type { AgentDefinition } from "../../domain.ts";
 import type { EnqueueDeliveryInput } from "./channel-ledger.ts";
 import { ChannelLedgerError, type DecisionView, type ChannelSender, type ChannelTaskLedger, type ConversationKind, type DeliveryAudience, type DeliveryKind, type DeliveryTargetKind, type DeliveryView, type IntakeView, type ResultRobotNote, type SessionScope, type SessionView } from "./channel-ledger.ts";
-import { MCP_CANCELLED_TEXT, MCP_CONFIRMATION_UNKNOWN_TEXT, SELF_CANCELLED_TEXT, SELF_CONFIRMED_TEXT, SELF_CONFIRM_FAILED_TEXT, selfConfirmationConsoleText, selfConfirmationGroupSafeText, selfConfirmationText, MCP_CONFIRMED_TEXT, mcpConfirmationGroupSafeText, mcpConfirmationText, accountNeededText, childAccountNeededText, childApprovalNeededText, childGroupSafeText, childQuestionText, approvalNeededText, BINDING_EXPIRED_TEXT, WORKBENCH_APPROVAL_TEXT, WORKBENCH_DECISION_TEXT, failureText, groupSafeStatus, questionText, rejectionText, resultText, robotNoteLine, ROBOT_SKIPPED_TAINTED_LINE } from "./channel-messages.ts";
-import { buildRegistrationGuide, buildRegistrationGroupReply } from "./registration-help.ts";
+import { MCP_CANCELLED_TEXT, MCP_CONFIRMATION_UNKNOWN_TEXT, SELF_CANCELLED_TEXT, SELF_CONFIRMED_TEXT, SELF_CONFIRM_FAILED_TEXT, selfConfirmationConsoleText, selfConfirmationGroupSafeText, selfConfirmationText, MCP_CONFIRMED_TEXT, mcpConfirmationGroupSafeText, mcpConfirmationText, accountNeededText, childAccountNeededText, childApprovalNeededText, childGroupSafeText, childQuestionText, approvalNeededText, BINDING_EXPIRED_TEXT, WORKBENCH_APPROVAL_TEXT, WORKBENCH_DECISION_TEXT, failureText, groupAcceptedText, groupProgressText, groupSafeStatus, questionText, rejectionText, resultText, robotNoteLine, ROBOT_SKIPPED_TAINTED_LINE } from "./channel-messages.ts";
+import { buildRegistrationGuide, buildRegistrationGroupReply, isOnboardingPrivateKey, isOnboardingReceiptKey, ONBOARDING_PRIVATE_KEY, ONBOARDING_RECEIPT_KEY } from "./registration-help.ts";
 import { PersonalControlError } from "./control-store.ts";
 import { parseMcpConfirmationReply } from "./mcp-approvals.ts";
 import type { PersonalTaskPolicy } from "./model.ts";
 import type { PersonalToolsService } from "./service.ts";
-import type { TaskDelegation } from "./team-snapshot.ts";
+import { PersonalTraceStore } from "../../trace/trace-store.ts";
+import type { TraceJson, TraceStepInput } from "../../trace/run-trace.ts";
+import { log, rateLimited } from "../../observability/logger.ts";
 import { principalAccountId, type RunAuthority } from "../run-authority.ts";
 import type { ReadPage } from "./run-events/log-store.ts";
 import type { LoggedEvent } from "./run-events/model.ts";
 import { chooseDeliveryMode, type DeliveryMode, type DeliveryModeInput } from "./run-events/mode.ts";
 import { cardAfterQuestion, cardStartSeq } from "./run-events/card-segment.ts";
 import type { ParentEventSink } from "./run-events/parent-sink.ts";
+import { provisionableStaff } from "../channel-sender-context.ts";
 
 export type DeliveryContentKind = "question" | "approval_needed" | "account_needed" | "result" | "failure";
 export interface DeliveryPlan { targetKind: DeliveryTargetKind; audience: DeliveryAudience; text: string; dedupeSuffix: "" | ":private" | ":robot"; robotId?: string }
@@ -32,7 +36,6 @@ export type PublishTarget = "conversation" | "robot";
 export interface PublishState { conversationKind: ConversationKind; tainted: boolean; targets: Array<{ target: PublishTarget; state: "available" | "queued" | "sent" | "failed" }> }
 export type RobotDecision = "queued" | "skipped_tainted" | "none";
 /** At most this many account-share tasks of one installation run at the same time. */
-export const SHARED_TASKS_PER_INSTALLATION = 2;
 
 /**
  * Who sees what, decided by the host alone. A direct chat gets the full text. In a group, host-authored texts go to the
@@ -71,16 +74,6 @@ export function deliveryPlanWithRobot(input: { conversationKind: ConversationKin
   return { plans, robot: wantsRobot ? "skipped_tainted" : "none" };
 }
 
-/**
- * An account-share task is public by design: the full text goes to the group and a question is addressed to the requester in
- * the group (no private redirect, no taint downgrade, no robot copy).
- */
-export function sharedPlan(kind: DeliveryContentKind, text: string, requesterName: string): DeliveryPlan {
-  const name = requesterName.trim();
-  const body = (kind === "question" || kind === "approval_needed" || kind === "account_needed") && name !== "" ? `@${name} ${text}` : text;
-  return { targetKind: "conversation", audience: "public", text: body, dedupeSuffix: "" };
-}
-
 const modelTextKind = (kind: DeliveryContentKind): boolean => kind === "question" || kind === "result";
 
 function basePlan(input: { conversationKind: ConversationKind; kind: DeliveryContentKind; tainted: boolean; recipientAddressable: boolean; content: { text: string; safeText: string } }): DeliveryPlan[] {
@@ -102,48 +95,65 @@ export interface ChannelStreamingPorts {
   terminal?(taskId: string): LoggedEvent | null;
 }
 export interface ChannelTaskCoordinatorPorts {
+  schedules?: ScheduleConversationDelivery;
   ledger: ChannelTaskLedger;
   /** `intake` is the row being resolved; a workbench sender is an account that must equal the row's host account and Agent owner. */
   resolveSender(sender: ChannelSender, intake: IntakeView): { userId: string } | null;
   /**
-   * Account sharing: re-verifies the intake's capability source against the host's own record and names the account the task
-   * runs as. The platform host re-reads the registry installation; an account host only accepts its own account. A refusal is a
-   * stable reason code. Absent port: every account-share intake is refused.
+   * R3: whether a parked intake may resume now. Absent: it resumes when `resolveSender` finds the sender (today's behaviour). R4 plugs
+   * "the work account is connected" in here. The row still needs a resolvable sender to run; a `false` (or a throw) keeps it parked.
    */
-  resolveCapabilitySource?(intake: IntakeView): { accountId: string; pluginIds: string[] } | { refused: string };
+  parkedIntakeReady?(intake: IntakeView): boolean;
+  /**
+   * R2: a DingTalk staff identity on a trusted connection IS an account. Called only when `resolveSender` found nobody, the sender is
+   * `staff` with a corp id, on DingTalk. The host reads the auto-provision settings (enabled, per-corp cap) and the store creates (or
+   * links, across connections) the account. `refused` is a stable reason; null/throw leaves today's guest/park path untouched.
+   */
+  provisionDingTalkAccount?(identity: { clientId: string; corpId: string; subjectKind: "staff"; subjectId: string; displayName: string }, intake: IntakeView):
+    { userId: string; outcome: "created" | "linked" | "existing" } | { refused: "disabled" | "cap" | "account_disabled" } | null;
   admission(ctx: { userId: string; intake: IntakeView }): { allowed: true } | { allowed: false; reason: string } | Promise<{ allowed: true } | { allowed: false; reason: string }>;
   loadAgent(ref: { ownerAccountId: string; agentId: string }): AgentDefinition | null;
   policyFor(ctx: { userId: string; intake: IntakeView }): PersonalTaskPolicy;
   tasks: Pick<PersonalToolsService, "admitChannelTask" | "channelTaskOutcome" | "recordChannelStep" | "replyChannelTask" | "cancelTask">
     /** Workbench only: pending approvals (task), the owner's decision (decideApproval) and the latest host step (trace). Without them a workbench task shows no card or step. */
-    & Partial<Pick<PersonalToolsService, "task" | "decideApproval" | "trace" | "decideMcpConfirmation" | "decideSelfConfirmation">>;
+    & Partial<Pick<PersonalToolsService, "task" | "decideApproval" | "trace" | "decideMcpConfirmation" | "decideSelfConfirmation" | "channelSessionPartition">>;
   streaming?: ChannelStreamingPorts;
-  personalRunEventStreaming?: () => boolean;
+  /** Where deliveries without a task are traced (installation layout). Defaults to a trace store under the ledger's data root. */
+  installationTrace?: Pick<PersonalTraceStore, "appendTo">;
   /** Completion-only Q&A with host-scoped conversation knowledge. It MUST expose no execution tools. */
   guestAnswer?: (input: { intake: IntakeView; agent: AgentDefinition; text: string; images?: readonly RuntimeImageAttachment[]; senderContext?: { bound: true; taskDenialReason: string } }) => Promise<ChannelGuestAnswer>;
   /** Operator-configured reachable Console origin, never a value from the incoming message. */
   consoleOrigin?: string;
+  /**
+   * R4: issues a one-time Console login link (spec 5.5) for the account behind a bound DingTalk staff sender and returns the full
+   * URL. Throws a LINK_RATE_LIMITED error inside the 30-second cooldown. The coordinator only calls it for `staff` senders.
+   */
+  issueLoginLink?(userId: string, purpose: "login" | "link_existing" | `connect:${string}`, identity: { clientId: string; corpId: string; subjectId: string }): { url: string };
+  /**
+   * R4 scene D: the work-account provider a task that is `waiting_for_account` still lacks (null: none / unknown). This hooks the
+   * hold the personal runtime puts on a tool call whose pinned account is not connected (`parent-port.ts` `accountReady`), not a deny code.
+   */
+  needsConnection?(ctx: { userId: string; requestId: string }): string | null;
+  /** R4: whether the user's account for `provider` is connected right now (what the Console shows as 已连接). */
+  providerConnected?(userId: string, provider: string): boolean;
+  /** R4: re-checks a waiting task against the now-connected accounts and wakes it (the Console's 继续). True when it resumed. */
+  resumeConnected?(ctx: { userId: string; requestId: string }): Promise<boolean>;
   owner?: string;
   now?: () => number;
-  /** How long an intake of a not-yet-bound sender waits for the binding (default 15 minutes). */
+  /** How long an intake of a not-yet-bound sender waits for the binding (default 30 minutes). */
   bindingTtlMs?: number;
   pollMs?: number;
   staleAfterMs?: number;
 }
 
-interface Watch { intake: IntakeView; userId: string; requestId: string; scopeKey: string; epoch: number; taintNoted: boolean; last: string | null; counts: Record<"question" | "approval" | "account", number>; seeded: boolean; live: WorkbenchLive; mode: DeliveryMode | null; streamId: string; lastReadSeq: number; modePending: number; modePendingReason: string | null; childHinted: Set<string>; authority: RunAuthority; delegated: boolean }
+interface Watch { intake: IntakeView; userId: string; requestId: string; scopeKey: string; epoch: number; taintNoted: boolean; last: string | null; counts: Record<"question" | "approval" | "account", number>; seeded: boolean; live: WorkbenchLive; mode: DeliveryMode | null; streamId: string; lastReadSeq: number; modePending: number; modePendingReason: string | null; childHinted: Set<string>; authority: RunAuthority; connectProvider: string | null; reparked: boolean; request: { text: string; images?: readonly RuntimeImageAttachment[] } | null }
 /** What the coordinator remembers to keep a workbench conversation's running state and approval cards current. */
 interface WorkbenchLive { statusKey: string | null; step: string; stepAt: number; traceAfter: number; offered: Set<string> }
 /** A task the bound account runs itself. Workbench uses the same shape: the sender is the account, so requester.accountId equals the principal. */
 const ownAuthority = (sender: ChannelSender, userId: string): RunAuthority =>
-  ({ principal: { kind: "account", accountId: userId }, requester: { kind: "channel_member", sender, accountId: userId }, delegation: null });
-/** A group member's task on a shared account X: the member is the requester but carries no account of their own. */
-const sharedAuthority = (sender: ChannelSender, accountId: string, delegation: TaskDelegation): RunAuthority =>
-  ({ principal: { kind: "account", accountId }, requester: { kind: "channel_member", sender, accountId: null }, delegation });
-/** Rebuilds the authority of an already settled intake (restart). The shared plugin list is not persisted on the intake and is never read from a Watch, so it stays empty. */
-const authorityOfIntake = (intake: IntakeView, userId: string): RunAuthority =>
-  intake.capabilitySource === null ? ownAuthority(intake.sender, userId)
-    : sharedAuthority(intake.sender, userId, { kind: "account_share", installationId: intake.installationId, pluginIds: [], requester: { subjectKind: intake.sender.subjectKind, subjectId: intake.sender.subjectId, displayName: intake.sender.displayName } });
+  ({ principal: { kind: "account", accountId: userId }, requester: { kind: "channel_member", sender, accountId: userId } });
+/** Rebuilds the authority of an already settled intake (restart): always the member's own. */
+const authorityOfIntake = (intake: IntakeView, userId: string): RunAuthority => ownAuthority(intake.sender, userId);
 const freshLive = (): WorkbenchLive => ({ statusKey: null, step: "", stepAt: 0, traceAfter: 0, offered: new Set() });
 /** The task states a workbench conversation shows; the rest (terminal) clear the running state through the result delivery. */
 export const WORKBENCH_TASK_STATES = { queued: "queued", running: "running", waiting_for_input: "waiting_for_input", waiting_for_approval: "waiting_for_approval", waiting_for_account: "account_needed" } as const;
@@ -161,9 +171,14 @@ const STEP_CONTROL = /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/gu;
 const channelLabel = (provider: IntakeView["provider"]): string => provider === "workbench" ? "工作台" : "钉钉";
 const TERMINAL = new Set(["completed", "failed", "cancelled", "unavailable", "unknown"]);
 const CLAIM_LIMIT = 20;
-/** An intake of a sender with no bound user waits this long for the binding (6A.4). */
-export const BINDING_TTL_MS = 15 * 60_000;
+/** A parked intake (sender not registered / work account not connected yet) waits this long for the missing step (6A.4; 15 -> 30 minutes in R3). */
+export const BINDING_TTL_MS = 30 * 60_000;
 const PARKED_LIMIT = 50;
+/** A request parked for a work account is re-parked at most this many times (a connected account that is still refused is not the missing step). */
+const PARK_CONNECT_ROUNDS = 3;
+/** Scene C (spec 5.4): the first private message to an account that was just created from the sender's DingTalk identity. */
+export const onboardingWelcomeText = (agentName: string): string =>
+  `你好，我是 ${agentName.trim() === "" ? "VoxLoom" : agentName.trim()}。我已经认出你的钉钉企业身份并为你创建了 VoxLoom 帐号，现在可以直接给我派任务。需要我用你的工作帐号（a1 / GitHub / DWS）做事时，我会在这里发连接链接；你也可以随时说「连接 a1」。说「打开管理台」可以进 Console。`;
 const WATCH_LIMIT = 200;
 const REBUILD_SCAN = 500;
 const RECEIPT_LIMIT = 500;
@@ -172,20 +187,43 @@ const STREAM_SEED_PAGES = 20;
 const streamPayloadDigest = (kind: string, readSeqFrom: number, readSeqTo: number): string =>
   createHash("sha256").update(JSON.stringify({ kind, readSeqFrom, readSeqTo }), "utf8").digest("hex");
 
-/** A queued delivery whose outcome (sent / failed) is still to be written to the task trace. */
-interface PendingReceipt { provider: IntakeView["provider"]; intakeId: string; userId: string; requestId: string; kind: DeliveryKind }
+/** R4 scene D/E command texts (spec 5.4). The URL is the only variable part and appears nowhere but the card. */
+export const LOGIN_LINK_GROUP_TEXT = "请私聊我（点我的头像）发送这条指令。";
+export const CONSOLE_ORIGIN_MISSING_TEXT = "管理员尚未配置管理台地址。";
+export const LOGIN_LINK_RATE_LIMITED_TEXT = "刚刚已经发过链接了，请 30 秒后再试。";
+export const LOGIN_LINK_FAILED_TEXT = "暂时无法生成链接，请稍后再试。";
+const PROVIDER_LABELS: Readonly<Record<string, string>> = { a1: "a1", github: "GitHub", dws: "DWS" };
+export const providerLabel = (provider: string): string => PROVIDER_LABELS[provider] ?? provider;
+export const loginLinkCardText = (url: string): string => `这是你的管理台登录链接（10 分钟内有效，只能用一次，请勿转发）：${url}\n如需长期用密码登录，可在管理台「我的账号」里设置密码。`;
+export const connectCommandCardText = (provider: string, url: string): string => `点下面的链接，在浏览器里登录一次即可连接你的 ${providerLabel(provider)} 帐号（10 分钟内有效）：${url}`;
+export const linkExistingCardText = (url: string): string => `如果你已有用密码注册的 VoxLoom 帐号，点此链接（10 分钟内有效）用密码登录一次，就会把当前钉钉身份关联到那个帐号：${url}`;
+export const connectPromptText = (provider: string, url: string): string => `这一步需要用你的 ${providerLabel(provider)} 帐号。点链接在浏览器里登录一次即可连接（10 分钟内有效）：${url}\n连接后我会接着做。`;
+export const connectGroupReceiptText = (senderName: string, provider: string): string => {
+  // eslint-disable-next-line no-control-regex
+  const name = senderName.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/gu, " ").replace(/\s+/gu, " ").trim().slice(0, 40).trim();
+  return `${name === "" ? "" : `@${name} `}这件事需要用你自己的 ${providerLabel(provider)} 帐号。我已经私聊你了，请在私聊里连接后我会接着做。`;
+};
+interface LoginCommand { purpose: "login" | "link_existing" | `connect:${string}`; card(url: string): string }
+/** Exact-match commands only, after trimming and dropping width variants and punctuation, so 「登录。」 and 「连接 GitHub！」 match but 「帮我登录」 does not. */
+export function parseLoginCommand(text: string): LoginCommand | null {
+  const t = text.normalize("NFKC").replace(/[\s。.!！?？,，;；:：、~～…]+/gu, "").toLowerCase();
+  if (t === "登录" || t === "打开管理台") return { purpose: "login", card: loginLinkCardText };
+  if (t === "关联已有帐号" || t === "关联已有账号") return { purpose: "link_existing", card: linkExistingCardText };
+  const connect = /^连接(a1|github|dws)$/u.exec(t);
+  if (connect !== null) { const provider = connect[1]!; return { purpose: `connect:${provider}`, card: url => connectCommandCardText(provider, url) }; }
+  return null;
+}
 
 export class ChannelTaskCoordinator {
   readonly #p: ChannelTaskCoordinatorPorts;
   readonly #owner: string;
   readonly #watch = new Map<string, Watch>();
-  readonly #receipts = new Map<string, PendingReceipt>();
   #rebuilt = false;
   /** A task could not be watched because the list was full; the ledger still has it, so it is picked up by a later rebuild. */
   #overflow = false;
   #timer: ReturnType<typeof setInterval> | null = null;
   #running = false;
-  #warned = false;
+  #installationTrace: Pick<PersonalTraceStore, "appendTo"> | null = null;
 
   constructor(ports: ChannelTaskCoordinatorPorts) {
     this.#p = ports;
@@ -215,16 +253,32 @@ export class ChannelTaskCoordinator {
       await this.#decisionPass();
       this.#registrationReceiptPass();
       this.#receiptPass();
-    } catch {
-      if (!this.#warned) { this.#warned = true; console.warn("VoxLoom channel_coordinator_tick_failed"); }
+    } catch (error) {
+      // Repeated failures stay visible: at most one line a minute, not one for the process lifetime.
+      if (rateLimited("channel_coordinator_tick_failed", 60_000)) log("warn", "channel-coordinator", "channel_coordinator_tick_failed", { error: error instanceof Error ? error.name : "unknown" });
     } finally { this.#running = false; }
+  }
+
+  /** A scheduled prompt is a fresh task, never parsed as a chat command or a reply to another task. */
+  async admitScheduleIntake(intakeId: string): Promise<string | null> {
+    const row = this.#p.ledger.claimIntakeById(this.#owner, intakeId);
+    if (row) await this.#scheduled(row, row.text);
+    return this.#p.ledger.getIntake(intakeId)?.requestId ?? null;
+  }
+  async #scheduled(intake: IntakeView, text: string): Promise<void> {
+    const origin = intake.scheduleOrigin!;
+    if (!this.#p.schedules?.check(intake)) {
+      this.#p.ledger.settleIntake(this.#owner, intake.intakeId, { outcome: "rejected", reason: "schedule_changed" });
+      return;
+    }
+    await this.#proceed(intake, { principal: { kind: "account", accountId: origin.userId }, requester: { kind: "schedule", scheduleId: origin.scheduleId } }, text, false);
   }
 
   // ---- A. intake ----
   async #claimPass(): Promise<void> {
     const rows = this.#p.ledger.claimIntake(this.#owner, { limit: CLAIM_LIMIT, staleAfterMs: this.#p.staleAfterMs ?? 60_000 });
     for (const row of rows) {
-      try { await this.#handle(row, row.text, row.images); } catch { /* one bad row never blocks the others; it is re-claimed once stale */ }
+      try { if (row.scheduleOrigin) await this.#scheduled(row, row.text); else await this.#handle(row, row.text, row.images); } catch { /* one bad row never blocks the others; it is re-claimed once stale */ }
     }
   }
 
@@ -235,14 +289,25 @@ export class ChannelTaskCoordinator {
   async #parkedPass(): Promise<void> {
     const now = (this.#p.now ?? Date.now)();
     for (const gone of this.#p.ledger.expireParkedIntake({ now, limit: PARKED_LIMIT })) {
+      this.#onboardingStep(gone.installationId, gone.connectionId, gone.correlationId, "onboarding.expired", "等待中的请求已过期", { intake_id: gone.intakeId, waited_ms: Math.max(0, now - (gone.parkedAt ?? gone.receivedAt)) }, "warn");
       try { this.#p.ledger.enqueueDelivery({ intakeId: gone.intakeId, dedupeKey: "binding_expired", kind: "notice", audience: "conversation", targetKind: "conversation", text: BINDING_EXPIRED_TEXT }); } catch { /* the row is already final */ }
     }
     for (const row of this.#p.ledger.claimParkedIntake(this.#owner, { limit: PARKED_LIMIT, now })) {
       let who: { userId: string } | null = null;
       try { who = this.#p.resolveSender(row.sender, row); } catch { /* treated as still unbound */ }
+      let ready = who !== null;
+      if (who !== null && this.#p.parkedIntakeReady !== undefined) { try { ready = this.#p.parkedIntakeReady(row) === true; } catch { ready = false; } }
+      // R4: an `unconnected:<provider>` row waits for that work account (the Console's 已连接) on top of any custom readiness.
+      if (who !== null && ready && row.parkReason?.startsWith("unconnected:") === true) {
+        try { ready = this.#p.providerConnected?.(who.userId, row.parkReason.slice("unconnected:".length)) === true; } catch { ready = false; }
+      }
       try {
-        if (who === null) this.#p.ledger.releaseParkedIntake(this.#owner, row.intakeId);
-        else await this.#proceed(row, ownAuthority(row.sender, who.userId), row.text, true, row.images);
+        if (who === null || !ready) this.#p.ledger.releaseParkedIntake(this.#owner, row.intakeId);
+        else {
+          this.#onboardingStep(row.installationId, row.connectionId, row.correlationId, "onboarding.resumed", "等待中的请求已继续",
+            { intake_id: row.intakeId, waited_ms: Math.max(0, now - (row.parkedAt ?? row.receivedAt)), resume_count: row.resumeCount });
+          await this.#proceed(row, ownAuthority(row.sender, who.userId), row.text, true, row.images);
+        }
       } catch { /* a row left claimed is re-claimed once stale and goes through the normal path */ }
     }
   }
@@ -254,10 +319,16 @@ export class ChannelTaskCoordinator {
       && intake.sender.clientId.trim() !== "" && intake.sender.corpId.trim() !== "" && typeof intake.ingressRobotCode === "string" && intake.ingressRobotCode.trim() !== "";
     const deliveries: Array<Omit<EnqueueDeliveryInput, "intakeId">> = [];
     if (answer.trim() !== "") deliveries.push({ dedupeKey: "guest_answer", kind: "result", audience: "conversation", targetKind: "conversation", text: answer });
-    if (addressable) deliveries.push({ dedupeKey: "registration_help:private", kind: "notice", audience: "initiator", targetKind: "direct", text: buildRegistrationGuide(origin) });
-    else deliveries.push({ dedupeKey: "registration_help:receipt", kind: "notice", audience: "conversation", targetKind: "conversation", text: buildRegistrationGroupReply({ status: "no_address", ...origin }) });
-    // A row that was already parked keeps its original deadline.
-    this.#p.ledger.settleIntakeWithDeliveries(this.#owner, intake.intakeId, { outcome: "pending_binding", expiresAt: intake.expiresAt ?? now + (this.#p.bindingTtlMs ?? BINDING_TTL_MS) }, deliveries);
+    if (addressable) deliveries.push({ dedupeKey: ONBOARDING_PRIVATE_KEY, kind: "notice", audience: "initiator", targetKind: "direct", text: buildRegistrationGuide(origin) });
+    else deliveries.push({ dedupeKey: ONBOARDING_RECEIPT_KEY, kind: "notice", audience: "conversation", targetKind: "conversation", text: buildRegistrationGroupReply({ status: "no_address", senderName: intake.sender.displayName }) });
+    // A row that was already parked keeps its original deadline (and its first parked_at).
+    const reason = "unregistered";
+    const expiresAt = intake.expiresAt ?? now + (this.#p.bindingTtlMs ?? BINDING_TTL_MS);
+    this.#p.ledger.settleIntakeWithDeliveries(this.#owner, intake.intakeId, { outcome: "pending_binding", expiresAt, parkReason: reason }, deliveries);
+    if (intake.parkedAt === null) {
+      this.#onboardingStep(intake.installationId, intake.connectionId, intake.correlationId, "onboarding.parked", "请求已暂存，等待发起人完成所需步骤",
+        { intake_id: intake.intakeId, correlation_id: intake.correlationId, reason, expires_at: expiresAt });
+    }
   }
 
   #notice(intake: IntakeView, textCode: string): void {
@@ -265,7 +336,8 @@ export class ChannelTaskCoordinator {
   }
 
   #reject(intake: IntakeView, reason: string, textCode: string = reason): void {
-    this.#notice(intake, textCode);
+    if (!intake.scheduleOrigin) this.#notice(intake, textCode);
+    else this.#p.schedules?.record(intake, "fallback:binding_invalid:admission_failed");
     this.#p.ledger.settleIntake(this.#owner, intake.intakeId, { outcome: "rejected", reason });
   }
 
@@ -340,7 +412,7 @@ export class ChannelTaskCoordinator {
       return true;
     }
     if (fresh) {
-      try { this.#p.ledger.resetSession(this.#p.ledger.openSession(this.#sessionScope(authority, intake)).scopeKey); } catch { this.#reject(intake, "service_unavailable"); return true; }
+      try { this.#p.ledger.resetSession(this.#sessionFor(authority, intake).scopeKey); } catch { this.#reject(intake, "service_unavailable"); return true; }
       this.#notice(intake, "session_reset");
       settle("command", "session_reset");
       return true;
@@ -349,37 +421,203 @@ export class ChannelTaskCoordinator {
   }
 
   async #handle(intake: IntakeView, text: string, images?: readonly RuntimeImageAttachment[]): Promise<void> {
-    if (intake.capabilitySource !== null) return this.#handleShared(intake, text, images);
-    const who = this.#p.resolveSender(intake.sender, intake);
+    // R13: a read-only Agent is answered by the dispatcher's shared read route; reaching a task here (workbench, replay) is refused before any identity work.
+    if (this.#readOnlyAgent(intake)) return this.#reject(intake, "agent_read_only");
+    let who = this.#p.resolveSender(intake.sender, intake);
+    let provisioned: "created" | "linked" | "existing" | null = null;
+    if (who === null) {
+      const result = this.#provision(intake);
+      if (result !== null) { who = { userId: result.userId }; provisioned = result.outcome; }
+    }
     // A workbench sender is never "not bound yet": the account is the identity, so a mismatch is a refusal, not a parked wait.
     if (who === null) {
       if (intake.provider === "workbench") return this.#reject(intake, "workbench_identity_unavailable");
       // A stale reclaimed auth request must never repeat the guest answer. Its original deadline and identity survive.
       if (intake.expiresAt !== null || this.#p.guestAnswer === undefined) return this.#park(intake);
       const agent = this.#p.loadAgent({ ownerAccountId: intake.agentOwnerId, agentId: intake.agentId });
-      if (agent === null || !agent.enabled || agent.kind !== "local" || !agent.capabilityPacks.includes("assistant")) return this.#reject(intake, "agent_unavailable");
+      if (agent === null || !agent.enabled || agent.kind !== "local") return this.#reject(intake, "agent_unavailable");
       if (agent.revision !== intake.agentRevision) return this.#reject(intake, "agent_changed");
       const answer = await this.#p.guestAnswer({ intake, agent, text, ...(images?.length ? { images } : {}) });
       if (answer.authenticationRequired) return this.#park(intake, answer.answer);
       return this.#guestReply(intake, answer);
     }
+    if (provisioned === "created") this.#welcome(intake);
+    if (images?.length ? false : this.#loginCommand(intake, who.userId, text)) return;
     return this.#proceed(intake, ownAuthority(intake.sender, who.userId), text, intake.expiresAt !== null, images);
   }
 
   /**
-   * A group message for an account-share installation. The sender's own binding is irrelevant: the run account is the source
-   * account, but only after the host re-verified the source. Bound and unbound members are treated alike and nobody is parked.
+   * R2 auto-provisioning (spec D1). Only a trusted DingTalk `staff` identity with a corp id qualifies; `open` subjects and staff
+   * without a corp keep today's guest/park behaviour. Any refusal or failure returns null, so the old path runs unchanged.
    */
-  async #handleShared(intake: IntakeView, text: string, images?: readonly RuntimeImageAttachment[]): Promise<void> {
-    if (intake.provider !== "dingtalk" || intake.conversationKind !== "group") return this.#reject(intake, "share_unavailable");
-    let resolved: ReturnType<NonNullable<ChannelTaskCoordinatorPorts["resolveCapabilitySource"]>>;
-    try { resolved = this.#p.resolveCapabilitySource?.(intake) ?? { refused: "share_unavailable" }; } catch { resolved = { refused: "share_unavailable" }; }
-    if ("refused" in resolved) return this.#reject(intake, "share_unavailable");
-    const delegation: TaskDelegation = {
-      kind: "account_share", installationId: intake.installationId, pluginIds: resolved.pluginIds,
-      requester: { subjectKind: intake.sender.subjectKind, subjectId: intake.sender.subjectId, displayName: intake.sender.displayName },
+  #provision(intake: IntakeView): { userId: string; outcome: "created" | "linked" | "existing" } | null {
+    const s = intake.sender;
+    // The shape half of `senderCanRunAsSelf` (the dispatcher routes by the same rule); the port owns the live settings and the cap.
+    if (this.#p.provisionDingTalkAccount === undefined || !provisionableStaff(intake)) return null;
+    const detail = { corp_id: s.corpId, subject_id: s.subjectId, connection_id: intake.connectionId };
+    let result: ReturnType<NonNullable<ChannelTaskCoordinatorPorts["provisionDingTalkAccount"]>>;
+    try {
+      result = this.#p.provisionDingTalkAccount({ clientId: s.clientId, corpId: s.corpId, subjectKind: "staff", subjectId: s.subjectId, displayName: s.displayName }, intake);
+    } catch (error) {
+      const code = error instanceof Error ? error.name : "unknown";
+      this.#onboardingEvent(intake, "onboarding.provision_failed", "自动建号失败，按未注册处理", { ...detail, error: code }, "warn");
+      log("warn", "channel-coordinator", "onboarding.provision_failed", { correlation_id: intake.correlationId, ...detail, error: code });
+      return null;
+    }
+    if (result === null) return null;
+    if ("refused" in result) {
+      const reason = result.refused === "account_disabled" ? "disabled" : result.refused;
+      this.#onboardingEvent(intake, "onboarding.provision_refused", "未自动建号", { reason, ...detail });
+      log("info", "channel-coordinator", "onboarding.provision_refused", { correlation_id: intake.correlationId, reason, ...detail });
+      return null;
+    }
+    const event = { user_id: result.userId, ...detail };
+    if (result.outcome === "created") {
+      this.#onboardingEvent(intake, "onboarding.auto_provisioned", "已根据钉钉企业身份自动创建帐号", event);
+      log("info", "channel-coordinator", "onboarding.auto_provisioned", { correlation_id: intake.correlationId, ...event });
+    } else if (result.outcome === "linked") {
+      this.#onboardingEvent(intake, "onboarding.connection_linked", "已把此连接关联到同一企业身份的已有帐号", event);
+      log("info", "channel-coordinator", "onboarding.connection_linked", { correlation_id: intake.correlationId, ...event });
+    }
+    return result;
+  }
+
+  /** Scene C: the first contact of a freshly provisioned account in a DM gets one private welcome before the normal reply. */
+  #welcome(intake: IntakeView): void {
+    if (intake.conversationKind !== "direct") return;
+    let name = "";
+    try { name = this.#p.loadAgent({ ownerAccountId: intake.agentOwnerId, agentId: intake.agentId })?.displayName ?? ""; } catch { /* the default name below */ }
+    try {
+      this.#p.ledger.enqueueDelivery({ intakeId: intake.intakeId, dedupeKey: "onboarding:welcome", kind: "notice", audience: "initiator", targetKind: "direct", text: onboardingWelcomeText(name) });
+    } catch { /* the welcome is best effort; the task itself must still run */ }
+  }
+
+
+  // ---- R4: one-time login links and connecting a work account inside the private chat ----
+
+  /**
+   * 「登录」/「打开管理台」/「连接 a1|GitHub|DWS」/「关联已有帐号」 from a bound staff sender (exact messages, punctuation tolerant). A direct
+   * chat gets the link as a finalized card to the sender; a group gets one line pointing at the private chat and no link.
+   */
+  #loginCommand(intake: IntakeView, userId: string, text: string): boolean {
+    const command = parseLoginCommand(text);
+    if (command === null || intake.provider !== "dingtalk" || intake.sender.subjectKind !== "staff" || intake.sender.corpId.trim() === "") return false;
+    const settle = (reason: string, textBody: string, direct: boolean): boolean => {
+      const delivery: Omit<EnqueueDeliveryInput, "intakeId"> = { dedupeKey: "login_link", kind: "notice", audience: direct ? "initiator" : "conversation", targetKind: direct ? "direct" : "conversation", text: textBody };
+      this.#p.ledger.settleIntakeWithDeliveries(this.#owner, intake.intakeId, { outcome: "command", reason, userId }, [delivery]);
+      return true;
     };
-    return this.#proceed(intake, sharedAuthority(intake.sender, resolved.accountId, delegation), text, false, images);
+    try {
+      if (intake.conversationKind !== "direct") return settle("login_link_group", LOGIN_LINK_GROUP_TEXT, false);
+      if (this.#p.consoleOrigin === undefined || this.#p.issueLoginLink === undefined) return settle("login_link_no_origin", CONSOLE_ORIGIN_MISSING_TEXT, true);
+      let url: string;
+      try { url = this.#p.issueLoginLink(userId, command.purpose, { clientId: intake.sender.clientId, corpId: intake.sender.corpId, subjectId: intake.sender.subjectId }).url; }
+      catch (error) {
+        const code = error instanceof Error && "code" in error ? String((error as { code: unknown }).code) : "unknown";
+        return settle(`login_link_${code === "LINK_RATE_LIMITED" ? "rate_limited" : "failed"}`, code === "LINK_RATE_LIMITED" ? LOGIN_LINK_RATE_LIMITED_TEXT : LOGIN_LINK_FAILED_TEXT, true);
+      }
+      settle("login_link", command.card(url), true);
+      const delivery = this.#p.ledger.listDeliveries({ intakeId: intake.intakeId }).find(d => d.dedupeKey === "login_link");
+      this.#onboardingEvent(intake, "onboarding.link_issued", "已在私聊发送一次性登录链接", { purpose: command.purpose, delivery_id: delivery?.deliveryId ?? null });
+      return true;
+    } catch (error) {
+      // The ledger refused (row already final, restart in between): the normal path must not run a task from a command message.
+      if (error instanceof ChannelLedgerError) return true;
+      throw error;
+    }
+  }
+
+  /**
+   * A DM to a staff identity that has no message of its own to answer (e.g. a login link used twice). It rides on that person's
+   * newest intake, so it leaves through the same connection. Returns false when there is nobody to anchor it to; never throws.
+   */
+  notifyIdentity(identity: { clientId: string; corpId: string; subjectId: string }, dedupeKey: string, text: string): boolean {
+    try {
+      const anchor = this.#p.ledger.latestIntakeOfStaff(identity);
+      if (anchor === null) return false;
+      this.#p.ledger.enqueueDelivery({ intakeId: anchor.intakeId, dedupeKey, kind: "notice", audience: "initiator", targetKind: "direct", text });
+      return true;
+    } catch { return false; }
+  }
+
+  /**
+   * Scene D: the initiator's task lacks a work account (`ports.needsConnection`). Two cases, both with the connect card in the
+   * private chat (purpose `connect:<provider>`, once per task):
+   *  - the task is held in `waiting_for_account` (an account it was pinned to went stale): it stays alive and
+   *    `#resumeWhenConnected` wakes it once the account is connected ("prompted");
+   *  - the run was denied an action of a provider that was never connected at admission (a fresh admission is the only way to use
+   *    it later): the task is cancelled, the ORIGINAL request is parked again as `unconnected:<provider>` with its text, and
+   *    `#parkedPass` re-submits it as a new task when `ports.providerConnected` turns true ("reparked").
+   * "none": nothing was done and the generic behaviour applies.
+   */
+  async #connectHint(w: Watch, status: string): Promise<"none" | "prompted" | "reparked"> {
+    if (w.connectProvider !== null) return "prompted";
+    const intake = w.intake;
+    if (w.reparked || intake.provider !== "dingtalk" || intake.sender.subjectKind !== "staff" || intake.sender.corpId.trim() === ""
+      || this.#p.needsConnection === undefined || this.#p.issueLoginLink === undefined || this.#p.consoleOrigin === undefined) return "none";
+    if (status === "cancelled" || status === "unavailable" || status === "unknown") return "none";
+    let provider: string | null;
+    try { provider = this.#p.needsConnection({ userId: w.userId, requestId: w.requestId }); } catch { provider = null; }
+    if (provider === null || !/^[a-z0-9][a-z0-9_-]{0,31}$/u.test(provider)) return "none";
+    const waiting = status === "waiting_for_account";
+    // A denied run can only be redone from the retained text; after a restart (or too many rounds) the generic text stays.
+    if (!waiting && (w.request === null || intake.resumeCount >= PARK_CONNECT_ROUNDS)) return "none";
+    const key = `connect:${w.requestId}:${provider}`;
+    if (w.childHinted.has(key)) return "none"; // already tried and failed for this task
+    w.childHinted.add(key);
+    let url: string;
+    try { url = this.#p.issueLoginLink(w.userId, `connect:${provider}`, { clientId: intake.sender.clientId, corpId: intake.sender.corpId, subjectId: intake.sender.subjectId }).url; }
+    catch { return "none"; }
+    const card = connectPromptText(provider, url);
+    if (waiting) {
+      try {
+        this.#p.ledger.enqueueDelivery({ intakeId: intake.intakeId, requestId: w.requestId, dedupeKey: `connect:${provider}`, kind: "account_needed", audience: "initiator", targetKind: "direct", text: card });
+      } catch (error) {
+        if (!(error instanceof ChannelLedgerError && error.code === "CONFLICT")) return "none";
+      }
+      w.connectProvider = provider;
+      this.#onboardingEvent(intake, "onboarding.connect_prompted", "已私聊发送连接工作帐号的链接", { provider, intake_id: intake.intakeId });
+      return "prompted";
+    }
+    const now = (this.#p.now ?? Date.now)();
+    const expiresAt = now + (this.#p.bindingTtlMs ?? BINDING_TTL_MS);
+    // The denied run would only tell the person it could not do the job: stop it before it answers.
+    try { await this.#p.tasks.cancelTask(w.userId, w.requestId); } catch { /* it may already be over */ }
+    try {
+      // The private card keeps the onboarding key, so the group (if any) gets the same one-line receipt as every other parked request.
+      this.#p.ledger.reparkTaskIntake(intake.intakeId, { text: w.request!.text, ...(w.request!.images === undefined ? {} : { images: w.request!.images }), expiresAt, parkReason: `unconnected:${provider}` },
+        [{ dedupeKey: ONBOARDING_PRIVATE_KEY, kind: "account_needed", audience: "initiator", targetKind: "direct", text: card }]);
+    } catch { return "none"; }
+    w.reparked = true;
+    this.#step(w.userId, w.requestId, "channel.connect_prompted", "任务需要尚未连接的工作帐号，已私聊发送连接链接，请求暂存等待", { provider });
+    this.#onboardingEvent(intake, "onboarding.connect_prompted", "已私聊发送连接工作帐号的链接", { provider, intake_id: intake.intakeId });
+    this.#onboardingEvent(intake, "onboarding.parked", "请求已暂存，等待发起人完成所需步骤",
+      { intake_id: intake.intakeId, correlation_id: intake.correlationId, reason: `unconnected:${provider}`, expires_at: expiresAt });
+    return "reparked";
+  }
+
+  /** The prompted account is connected: wake the waiting task (what the Console's 继续 does). A task that is not resumable yet simply waits for the next pass. */
+  async #resumeWhenConnected(w: Watch): Promise<void> {
+    if (w.connectProvider === null || this.#p.providerConnected === undefined || this.#p.resumeConnected === undefined) return;
+    try {
+      if (!this.#p.providerConnected(w.userId, w.connectProvider)) return;
+      if (await this.#p.resumeConnected({ userId: w.userId, requestId: w.requestId })) {
+        this.#step(w.userId, w.requestId, "channel.connect_resumed", "工作帐号已连接，任务继续", { provider: w.connectProvider });
+        w.connectProvider = null;
+      }
+    } catch { /* retried next pass */ }
+  }
+
+  /** A task-less onboarding event (O6): the installation trace of the correlation id plus one log line. */
+  #onboardingStep(installationId: string, connectionId: string, correlationId: string, kind: string, title: string, detail: Record<string, unknown>, level: "info" | "warn" | "error" = "info"): void {
+    this.#installationStep(installationId, connectionId, correlationId, { at: (this.#p.now ?? Date.now)(), origin: "host", kind, level, title, detail: detail as TraceJson } as TraceStepInput);
+    try { log(level, "channel-coordinator", kind, { correlation_id: correlationId, ...detail }); } catch { /* logging never blocks the pass */ }
+  }
+
+  /** Task-less onboarding event: the installation trace of the message's correlation id (what `channel inspect` reads). */
+  #onboardingEvent(intake: IntakeView, kind: string, title: string, detail: Record<string, unknown>, level: "info" | "warn" | "error" = "info"): void {
+    this.#installationStep(intake.installationId, intake.connectionId, intake.correlationId,
+      { at: (this.#p.now ?? Date.now)(), origin: "host", kind, level, title, detail: detail as TraceJson } as TraceStepInput);
   }
 
   #guestReply(intake: IntakeView, answer: ChannelGuestAnswer): void {
@@ -430,18 +668,21 @@ export class ChannelTaskCoordinator {
   }
 
   /** From the admission check on: the normal path, also for an intake that was parked and has just been claimed back. */
+  /** R13: whether the intake's Agent is a read-only Q&A Agent (an unreadable Agent is left to the existing agent_unavailable checks). */
+  #readOnlyAgent(intake: IntakeView): boolean {
+    try { return this.#p.loadAgent({ ownerAccountId: intake.agentOwnerId, agentId: intake.agentId })?.readOnly === true; } catch { return false; }
+  }
+
   async #proceed(intake: IntakeView, authority: RunAuthority, text: string, claimedBack: boolean, images?: readonly RuntimeImageAttachment[]): Promise<void> {
-    const delegation = authority.delegation;
+    if (this.#readOnlyAgent(intake)) return this.#reject(intake, "agent_read_only");
     const userId = principalAccountId(authority);
-    if (delegation === null && await this.#privateQuestionReply(intake, authority, text, images)) return;
+    if (!intake.scheduleOrigin && await this.#privateQuestionReply(intake, authority, text, images)) return;
     const gate = await this.#p.admission({ userId, intake });
-    // The sender's own words never get a guest answer here: the shared account is not theirs to talk about.
-    if (!gate.allowed && delegation !== null) return this.#reject(intake, gate.reason, "share_account_unavailable");
     if (!gate.allowed) {
       // Task permission does not govern tool-free conversation Q&A. A bound sender never needs registration help.
-      if (intake.provider === "dingtalk" && this.#p.guestAnswer !== undefined) {
+      if (!intake.scheduleOrigin && intake.provider === "dingtalk" && this.#p.guestAnswer !== undefined) {
         const agent = this.#p.loadAgent({ ownerAccountId: intake.agentOwnerId, agentId: intake.agentId });
-        if (agent === null || !agent.enabled || agent.kind !== "local" || !agent.capabilityPacks.includes("assistant")) return this.#reject(intake, "agent_unavailable");
+        if (agent === null || !agent.enabled || agent.kind !== "local") return this.#reject(intake, "agent_unavailable");
         if (agent.revision !== intake.agentRevision) return this.#reject(intake, "agent_changed");
         const answer = await this.#p.guestAnswer({ intake, agent, text, senderContext: { bound: true, taskDenialReason: gate.reason }, ...(images?.length ? { images } : {}) });
         if (!answer.authenticationRequired) return this.#guestReply(intake, answer);
@@ -449,27 +690,29 @@ export class ChannelTaskCoordinator {
       return this.#reject(intake, gate.reason);
     }
     const agent = this.#p.loadAgent({ ownerAccountId: intake.agentOwnerId, agentId: intake.agentId });
-    if (agent === null || !agent.enabled || agent.kind !== "local"
-      || !agent.capabilityPacks.some(pack => pack === "assistant" || pack === "exec")) return this.#reject(intake, "agent_unavailable");
+    if (agent === null || !agent.enabled || agent.kind !== "local") return this.#reject(intake, "agent_unavailable");
     if (agent.revision !== intake.agentRevision) return this.#reject(intake, "agent_changed");
-    if (await this.#followUp(intake, authority, text, images)) return;
-    if (delegation !== null) {
-      let open: number;
-      try { open = this.#p.ledger.countOpenDelegated(intake.installationId, intake.intakeId); } catch { return this.#reject(intake, "service_unavailable"); }
-      if (open >= SHARED_TASKS_PER_INSTALLATION) return this.#reject(intake, "share_busy");
+    if (!intake.scheduleOrigin && await this.#followUp(intake, authority, text, images)) return;
+    if (intake.scheduleOrigin && !this.#p.schedules?.check(intake)) {
+      this.#p.ledger.settleIntake(this.#owner, intake.intakeId, { outcome: "rejected", reason: "schedule_changed" }); return;
     }
     let requestId: string;
     let session: SessionView;
     try {
-      session = this.#p.ledger.openSession(this.#sessionScope(authority, intake));
+      session = this.#sessionFor(authority, intake);
+      this.#p.ledger.noteIntakeScope(intake.intakeId, session.scopeKey);
       const view = await this.#p.tasks.admitChannelTask(userId, {
-        source: { provider: intake.provider, connectionScope: intake.connectionScope, conversationId: intake.conversationId, messageId: intake.messageId },
+        source: { provider: intake.scheduleOrigin ? "routine" : intake.provider, connectionScope: intake.connectionScope, conversationId: intake.conversationId, messageId: intake.messageId },
         agent: { ownerAccountId: intake.agentOwnerId, agentId: intake.agentId, revision: intake.agentRevision },
         resultDelivery: intake.resultRobot !== null ? "selected" : intake.resultRobotNote === "robot_ambiguous" ? "ambiguous" : intake.resultRobotNote === "robot_unknown" ? "unknown" : "none",
-        input: text, ...(images?.length ? { images } : {}), policy: this.#p.policyFor({ userId, intake }), idempotencyKey: intake.intakeId, session: { key: session.sessionKey },
-        ...(delegation === null ? { requester: authority.requester } : { delegation }),
+        input: text, ...(images?.length ? { images } : {}), policy: this.#p.policyFor({ userId, intake }),
+        // A request parked for a work account runs again as a NEW task: the original admission is not replayed.
+        idempotencyKey: intake.parkReason?.startsWith("unconnected:") === true ? `${intake.intakeId}:r${intake.resumeCount}` : intake.intakeId, session: { key: session.sessionKey },
+        correlationId: intake.correlationId,
+        ...(intake.scheduleOrigin ? { scheduleOrigin: intake.scheduleOrigin } : {}),
+        requester: authority.requester,
         // Carry the authenticated binding for web access in both direct and group conversations.
-        ...(intake.provider === "dingtalk" ? { installation: { installationId: intake.installationId, hostAccountId: intake.hostAccountId } } : {}),
+        ...(intake.provider === "dingtalk" ? { installation: { installationId: intake.installationId, hostAccountId: intake.hostAccountId, conversationKind: intake.conversationKind } } : {}),
       });
       requestId = view.request.requestId;
     } catch (error) {
@@ -481,25 +724,35 @@ export class ChannelTaskCoordinator {
     this.#p.ledger.settleIntake(this.#owner, intake.intakeId, { outcome: "task", userId, requestId });
     this.#step(userId, requestId, "channel.ingress", `${channelLabel(intake.provider)}消息已转为任务`,
       { provider: intake.provider, conversation_kind: intake.conversationKind, subject_kind: intake.sender.subjectKind });
-    if (claimedBack) this.#step(userId, requestId, "channel.binding_claimed", "钉钉身份完成绑定，等待中的请求已继续", { subject_kind: intake.sender.subjectKind });
-    this.#addWatch(intake, authority, requestId, session);
+    if (claimedBack) this.#step(userId, requestId, "channel.binding_claimed", intake.parkReason?.startsWith("unconnected:") === true ? "工作帐号已连接，等待中的请求已继续" : "钉钉身份完成绑定，等待中的请求已继续", { subject_kind: intake.sender.subjectKind });
+    this.#addWatch(intake, authority, requestId, session, { text, ...(images?.length ? { images } : {}) });
   }
 
-  /** An account-share session is private to the member: the conversation id carries the member, so members never share context. */
+  #sessionFor(authority: RunAuthority, intake: IntakeView): SessionView {
+    const admitted = intake.outcome === "task" && intake.scopeKey !== null ? this.#p.ledger.getSession(intake.scopeKey) : null;
+    return admitted ?? this.#p.ledger.openSession(this.#sessionScope(authority, intake));
+  }
+
   #sessionScope(authority: RunAuthority, intake: IntakeView): SessionScope {
-    // Delegation is set exactly for the shared path, which is exactly when capabilitySource is non-null.
-    const conversationId = authority.delegation === null ? intake.conversationId : `${intake.conversationId}#member:${intake.sender.subjectId}`;
-    return { userId: principalAccountId(authority), agentOwnerId: intake.agentOwnerId, agentId: intake.agentId, connectionScope: intake.connectionScope, conversationId };
+    const partition = intake.provider === "dingtalk" && intake.conversationKind === "group"
+      ? this.#p.tasks.channelSessionPartition?.(principalAccountId(authority), { installationId: intake.installationId, hostAccountId: intake.hostAccountId }) ?? null : null;
+    return { userId: principalAccountId(authority), agentOwnerId: intake.agentOwnerId, agentId: intake.agentId,
+      connectionScope: partition === null ? intake.connectionScope : `${intake.connectionScope}:group-shared-v1:${partition}`, conversationId: intake.scheduleOrigin ? `${intake.conversationId}:schedule:${intake.messageId}` : intake.conversationId };
   }
 
-  #addWatch(intake: IntakeView, authority: RunAuthority, requestId: string, session: SessionView): void {
+  #addWatch(intake: IntakeView, authority: RunAuthority, requestId: string, session: SessionView, request: { text: string; images?: readonly RuntimeImageAttachment[] } | null = null): void {
     const userId = principalAccountId(authority);
+    const mode = this.#modeFor(intake, userId, requestId);
+    if (!intake.scheduleOrigin && mode.mode === "legacy" && intake.provider === "dingtalk" && intake.conversationKind === "group") {
+      this.#p.ledger.enqueueDelivery({ intakeId: intake.intakeId, requestId, dedupeKey: `group:accepted:${requestId}`, kind: "notice",
+        audience: "conversation", targetKind: "conversation", text: groupAcceptedText(requestId.slice(0, 8)) });
+    }
     // The task can reuse private session context without making another KB call.
     // Preserve that provenance on the task before a later session reset clears it.
-    if (session.taintedAt !== null && intake.capabilitySource === null) this.#p.ledger.markRequestPrivateContext(userId, requestId);
+    if (session.taintedAt !== null) this.#p.ledger.markRequestPrivateContext(userId, requestId);
     if (this.#watch.has(intake.intakeId)) return;
     if (this.#watch.size >= WATCH_LIMIT) { this.#overflow = true; return; }
-    this.#watch.set(intake.intakeId, { intake, userId, requestId, scopeKey: session.scopeKey, epoch: session.epoch, taintNoted: false, last: null, counts: { question: 0, approval: 0, account: 0 }, seeded: false, live: freshLive(), lastReadSeq: 0, modePending: 0, modePendingReason: null, childHinted: new Set(), authority, delegated: authority.delegation !== null, ...this.#modeFor(intake, userId, requestId) });
+    this.#watch.set(intake.intakeId, { intake, userId, requestId, scopeKey: session.scopeKey, epoch: session.epoch, taintNoted: false, last: null, counts: { question: 0, approval: 0, account: 0 }, seeded: false, live: freshLive(), lastReadSeq: 0, modePending: 0, modePendingReason: null, childHinted: new Set(), authority, connectProvider: null, reparked: false, request, ...mode });
   }
 
   /**
@@ -513,7 +766,6 @@ export class ChannelTaskCoordinator {
     try {
       // An explicitly requested robot copy retains the established delivery plan.
       if (intake.resultRobot !== null) return { mode: "legacy", streamId };
-      if (this.#p.personalRunEventStreaming?.() === false) return { mode: "legacy", streamId };
       const persisted = this.#p.ledger.streamRecord(streamId);
       if (persisted !== null) return { mode: persisted.mode, streamId };
       const s = this.#p.streaming;
@@ -597,7 +849,7 @@ export class ChannelTaskCoordinator {
       if (stream !== null && stream.terminalVersion !== null && intake.provider !== "workbench") continue;
       // After a restart the session may already be in a later epoch; the task is then simply watched under that one.
       try { const authority = authorityOfIntake(intake, intake.userId);
-        this.#addWatch(intake, authority, intake.requestId, this.#p.ledger.openSession(this.#sessionScope(authority, intake))); } catch { this.#overflow = true; }
+        this.#addWatch(intake, authority, intake.requestId, this.#sessionFor(authority, intake)); } catch { this.#overflow = true; }
     }
   }
 
@@ -618,13 +870,16 @@ export class ChannelTaskCoordinator {
       const settled = this.#modeFor(w.intake, w.userId, w.requestId);
       w.mode = settled.mode;
       w.streamId = settled.streamId;
+      if (!w.intake.scheduleOrigin && w.mode === "legacy" && w.intake.provider === "dingtalk" && w.intake.conversationKind === "group") {
+        this.#p.ledger.enqueueDelivery({ intakeId: w.intake.intakeId, requestId: w.requestId, dedupeKey: `group:accepted:${w.requestId}`, kind: "notice", audience: "conversation", targetKind: "conversation", text: groupAcceptedText(w.requestId.slice(0, 8)) });
+      }
       if (w.mode === null) {
         this.#noteModePending(w, "mode_undecided", "投递模式未定，下一 tick 重试");
         return false;
       }
     }
     if (!w.seeded) {
-      if (w.mode === "streaming" && !this.#preview(w)) {
+      if (w.mode === "streaming" && !this.#preview(w) && !this.#groupCard(w)) {
         // After a restart, states already written to the event log must not be published again.
         const record = this.#p.ledger.streamRecord(w.streamId);
         const publishedTos: number[] = [];
@@ -647,9 +902,14 @@ export class ChannelTaskCoordinator {
       w.seeded = true;
     }
     const outcome = await this.#p.tasks.channelTaskOutcome(w.userId, w.requestId);
-    if (w.mode === "streaming" && !this.#preview(w)) this.#resumeCard(w, outcome.status);
+    if (w.intake.scheduleOrigin) {
+      const tainted = outcome.usedPersonalData || this.#p.ledger.requestUsedKnowledge(w.userId, w.requestId) || this.#p.ledger.getSession(w.scopeKey)?.taintedAt != null;
+      if (!this.#p.schedules?.check({ ...w.intake, requestId: w.requestId }, tainted)) return true;
+      if (w.mode === "legacy") { this.#p.schedules.record({ ...w.intake, requestId: w.requestId }, "fallback:binding_invalid:card_unavailable"); return true; }
+    }
+    if (w.mode === "streaming" && !this.#preview(w) && !this.#groupCard(w)) this.#resumeCard(w, outcome.status);
     // Taint goes from unset to set within an epoch and is checked on every observation, not only when the status changes.
-    if (outcome.usedPersonalData && !w.delegated) {
+    if (outcome.usedPersonalData) {
       const current = this.#p.ledger.getSession(w.scopeKey);
       if (current !== null && current.epoch === w.epoch && current.taintedAt === null) this.#p.ledger.markSessionTainted(w.scopeKey, w.epoch);
       if (!w.taintNoted) {
@@ -659,9 +919,17 @@ export class ChannelTaskCoordinator {
     }
     // A workbench conversation shows the running state and the approval cards; checked on every pass, not only on a change.
     if (w.intake.provider === "workbench") await this.#workbenchLive(w, outcome.status);
-    if (!w.delegated && outcome.child != null && (outcome.status === "running" || outcome.status === "queued")) this.#childHint(w, outcome.child, outcome.usedPersonalData);
-    if (!w.delegated && outcome.mcpConfirmation != null && outcome.status === "waiting_for_approval") this.#mcpHint(w, outcome.mcpConfirmation, outcome.usedPersonalData);
-    if (!w.delegated && w.intake.provider !== "workbench" && outcome.selfConfirmation != null && outcome.status === "waiting_for_approval") this.#selfHint(w, outcome.selfConfirmation);
+    if (outcome.child != null && (outcome.status === "running" || outcome.status === "queued")) this.#childHint(w, outcome.child, outcome.usedPersonalData);
+    if (outcome.mcpConfirmation != null && outcome.status === "waiting_for_approval") this.#mcpHint(w, outcome.mcpConfirmation, outcome.usedPersonalData);
+    if (w.intake.provider !== "workbench" && outcome.selfConfirmation != null && outcome.status === "waiting_for_approval") this.#selfHint(w, outcome.selfConfirmation);
+    if (outcome.status !== "waiting_for_account" && w.connectProvider !== null) w.connectProvider = null;
+    if (!w.reparked && w.intake.provider === "dingtalk") {
+      const hint = await this.#connectHint(w, outcome.status);
+      if (hint === "prompted") await this.#resumeWhenConnected(w);
+      // Parked again: a legacy exit queues nothing more for this task. A streaming card still gets its terminal state from the cancel.
+      else if (hint === "reparked" && w.mode !== "streaming") return true;
+    }
+    this.#groupProgress(w, outcome.status);
     if (outcome.status === w.last) {
       if (w.mode === "streaming") await this.#publishLogGrowth(w);
       return false;
@@ -670,8 +938,8 @@ export class ChannelTaskCoordinator {
     const kind = w.intake.conversationKind;
     const status = outcome.status;
     // Read after the marking above, so the result of the task that first touched personal data is already private.
-    const tainted = !w.delegated && (outcome.usedPersonalData || this.#p.ledger.requestUsedKnowledge(w.userId, w.requestId)
-      || this.#p.ledger.getSession(w.scopeKey)?.taintedAt != null);
+    const tainted = outcome.usedPersonalData || this.#p.ledger.requestUsedKnowledge(w.userId, w.requestId)
+      || this.#p.ledger.getSession(w.scopeKey)?.taintedAt != null;
     const addressable = w.intake.sender.subjectKind === "staff";
     const safeStatus = (what: "question" | "result"): string => groupSafeStatus(what, shortId, addressable ? "private" : "console");
     let queued: { key: string; kind: DeliveryContentKind; plans: DeliveryPlan[] } | null = null;
@@ -684,13 +952,12 @@ export class ChannelTaskCoordinator {
     };
     let robotDecision: RobotDecision = "none";
     const plan = (what: DeliveryContentKind, text: string, safeText: string): DeliveryPlan[] => {
-      if (w.delegated) return [sharedPlan(what, text, w.intake.sender.displayName)];
       const robot = what === "result" ? { robotId: w.intake.resultRobot?.robotId ?? null, note: w.intake.resultRobotNote } : undefined;
       const decided = deliveryPlanWithRobot({ conversationKind: kind, kind: what, tainted, recipientAddressable: addressable, content: { text, safeText }, ...(robot === undefined ? {} : { robot }) });
       robotDecision = decided.robot;
       return decided.plans;
     };
-    if (w.mode === "streaming" && !this.#preview(w)) {
+    if (w.mode === "streaming" && !this.#preview(w) && !this.#groupCard(w)) {
       // Questions and terminal states leave only through the stream record: the parent sink writes the event log first and
       // the published payload is a digest of the snapshot reference (kind plus the log readSeq range it covers).
       const sink = this.#p.streaming?.sink({ userId: w.userId, taskId: w.requestId }) ?? null;
@@ -745,11 +1012,18 @@ export class ChannelTaskCoordinator {
       w.last = status;
       return terminal;
     }
-    if (this.#preview(w)) await this.#previewStatusChange(w, status, outcome.question ?? "", restart);
+    if (this.#preview(w) || this.#groupCard(w)) await this.#previewStatusChange(w, status, outcome.question ?? "", restart);
     if (status === "waiting_for_input") {
-      const { n, fresh } = next("question");
-      if (fresh) queued = { key: `question:${n}`, kind: "question", plans: plan("question", questionText(outcome.question ?? ""), safeStatus("question")) };
-      w.counts.question = n;
+      if (this.#groupCard(w)) {
+        const question = this.#p.streaming?.readPage(w.requestId, 0, Number.MAX_SAFE_INTEGER).events.findLast(e => e.event.kind === "question");
+        if (question === undefined) throw new Error("stream_question_missing");
+        // A durable event identifies this clarification round even if its wording repeats after a reply and restart.
+        queued = { key: `question:stream:${question.readSeq}`, kind: "question", plans: plan("question", questionText(outcome.question ?? ""), safeStatus("question")) };
+      } else {
+        const { n, fresh } = next("question");
+        if (fresh) queued = { key: `question:${n}`, kind: "question", plans: plan("question", questionText(outcome.question ?? ""), safeStatus("question")) };
+        w.counts.question = n;
+      }
     } else if (status === "waiting_for_approval") {
       const { n, fresh } = next("approval");
       // A workbench conversation gets one card per approval from `#workbenchLive` instead of one numbered text.
@@ -757,7 +1031,10 @@ export class ChannelTaskCoordinator {
       w.counts.approval = n;
     } else if (status === "waiting_for_account") {
       const { n, fresh } = next("account");
-      if (fresh) queued = { key: `account:${n}`, kind: "account_needed", plans: plan("account_needed", accountNeededText(shortId), accountNeededText(shortId)) };
+      if (fresh && w.connectProvider !== null) {
+        // The private connect card already went out: a direct chat needs nothing more, a group gets one line pointing at it.
+        if (kind !== "direct") { const t = connectGroupReceiptText(w.intake.sender.displayName, w.connectProvider); queued = { key: `account:${n}`, kind: "account_needed", plans: plan("account_needed", t, t) }; }
+      } else if (fresh) queued = { key: `account:${n}`, kind: "account_needed", plans: plan("account_needed", accountNeededText(shortId), accountNeededText(shortId)) };
       w.counts.account = n;
     } else if (status === "completed") {
       terminal = true;
@@ -768,21 +1045,46 @@ export class ChannelTaskCoordinator {
     } else if (status === "failed" || status === "cancelled" || status === "unavailable" || status === "unknown") {
       terminal = true;
       // A cancelled task's trace reason can land after its status flips; only the owner can cancel, so that is the reason.
-      const text = failureText(outcome.reason ?? (status === "cancelled" ? "owner_cancelled" : status), shortId);
-      queued = { key: "failure", kind: "failure", plans: plan("failure", text, text) };
+      const reasonCode = outcome.reason ?? (status === "cancelled" ? "owner_cancelled" : status);
+      // A model-connection failure says why in one extra content-free line; every other failure keeps its template unchanged.
+      const text = failureText(reasonCode, shortId) + (status === "failed" && outcome.modelFailureLine != null ? `\n${outcome.modelFailureLine}` : "");
+      // A guard's authoritative partial final is model text: apply the same
+      // public/private policy as an answer, while retaining a failed delivery.
+      const partialBody = status === "failed" ? outcome.resultText : null;
+      queued = { key: "failure", kind: "failure", plans: partialBody === null ? plan("failure", text, text)
+        : deliveryPlan({ conversationKind: kind, kind: "result", tainted, recipientAddressable: addressable,
+          content: { text: `${text}\n\n${partialBody}`, safeText: `${text}\n${safeStatus("result")}` } }) };
     }
+    if (queued !== null && this.#groupCard(w)) {
+      // The single live card carries questions and public state/result; private copies keep their durable outbox path.
+      queued.plans = queued.plans.filter(p => p.targetKind !== "conversation");
+    }
+    if (w.intake.scheduleOrigin && queued !== null) queued.plans = [];
     if (queued !== null) {
       // The conversation-facing delivery (no suffix) goes in LAST: a restart treats `result` / `failure` as "finished", so the
       // private copy must already exist by then. Delivery order to the people is therefore: private copy, then the group status.
       for (const p of [...queued.plans].reverse()) {
         const { deliveryId } = this.#p.ledger.enqueueDelivery({ intakeId: w.intake.intakeId, requestId: w.requestId, dedupeKey: `${queued.key}${p.dedupeSuffix}`, kind: queued.kind as DeliveryKind,
           audience: p.audience, targetKind: p.targetKind, text: p.text, ...(p.robotId === undefined ? {} : { robotId: p.robotId }) });
-        this.#remember(deliveryId, { provider: w.intake.provider, intakeId: w.intake.intakeId, userId: w.userId, requestId: w.requestId, kind: queued.kind as DeliveryKind });
         this.#step(w.userId, w.requestId, "channel.delivery_queued", `已排队回复${channelLabel(w.intake.provider)}`,
           { kind: queued.kind, target_kind: p.targetKind, audience: p.audience, chars: p.text.length, tainted, ...(queued.kind === "result" ? { robot: robotDecision } : {}) });
       }
     }
     // The task is over: its live answer ends here, after the terminal message is queued (a restart in between still finds the delivery key).
+    if (terminal && this.#groupCard(w)) {
+      const sink = this.#p.streaming?.sink({ userId: w.userId, taskId: w.requestId }) ?? null;
+      if (sink === null) throw new Error("stream_sink_missing");
+      if (!this.#p.streaming?.producerDrained(w.requestId)) return false;
+      await sink.writeFinal(status === "completed" ? "completed" : status === "cancelled" ? "cancelled" : "failed", {
+        taskStatus: status === "completed" ? "completed" : status === "cancelled" ? "cancelled" : "failed",
+        text: status === "completed" || status === "failed" ? outcome.resultText : null,
+        ...(outcome.reason == null ? {} : { reasonCode: outcome.reason }),
+        ...(status === "failed" && outcome.modelFailureLine != null ? { modelFailureLine: outcome.modelFailureLine } : {}),
+      });
+      await this.#publishLogGrowth(w);
+      this.#closePreview(w.streamId);
+      if (this.#p.ledger.streamRecord(w.streamId)?.terminalVersion == null) return false;
+    }
     if (terminal && this.#preview(w)) this.#closePreview(w.streamId);
     w.last = status;
     return terminal;
@@ -803,14 +1105,14 @@ export class ChannelTaskCoordinator {
     const addressable = w.intake.sender.subjectKind === "staff";
     const plans: DeliveryPlan[] = w.intake.conversationKind === "direct"
       ? [{ targetKind: "direct", audience: "initiator", text: full, dedupeSuffix: "" }]
-      : [{ targetKind: "conversation", audience: "conversation", text: mcpConfirmationGroupSafeText(shortId), dedupeSuffix: "" },
+      : [{ targetKind: "conversation", audience: "conversation", text: mcpConfirmationGroupSafeText(shortId, mcp.level), dedupeSuffix: "" },
         ...(addressable ? [{ targetKind: "direct" as const, audience: "initiator" as const, text: full, dedupeSuffix: ":private" as const }] : [])];
     const decided = { plans };
     try {
       for (const p of [...decided.plans].reverse()) {
+        if (this.#groupCard(w) && addressable && p.targetKind === "conversation") continue;
         const { deliveryId } = this.#p.ledger.enqueueDelivery({ intakeId: w.intake.intakeId, requestId: w.requestId, dedupeKey: `${dedupeKey}${p.dedupeSuffix}`, kind: "approval_needed",
           audience: p.audience, targetKind: p.targetKind, text: p.text, ...(p.robotId === undefined ? {} : { robotId: p.robotId }) });
-        this.#remember(deliveryId, { provider: w.intake.provider, intakeId: w.intake.intakeId, userId: w.userId, requestId: w.requestId, kind: "approval_needed" });
       }
       w.childHinted.add(dedupeKey);
       this.#step(w.userId, w.requestId, "channel.delivery_queued", `已排队回复${channelLabel(w.intake.provider)}`, { kind: "approval_needed", approval_kind: "mcp_tool", target_kind: "mcp_confirmation" });
@@ -840,9 +1142,9 @@ export class ChannelTaskCoordinator {
         : [{ targetKind: "conversation", audience: "conversation", text: `${name === "" ? "" : `@${name} `}${selfConfirmationConsoleText(shortId)}`, dedupeSuffix: "" }];
     try {
       for (const p of [...plans].reverse()) {
+        if (this.#groupCard(w) && addressable && p.targetKind === "conversation") continue;
         const { deliveryId } = this.#p.ledger.enqueueDelivery({ intakeId: w.intake.intakeId, requestId: w.requestId, dedupeKey: `${dedupeKey}${p.dedupeSuffix}`, kind: "approval_needed",
           audience: p.audience, targetKind: p.targetKind, text: p.text });
-        this.#remember(deliveryId, { provider: w.intake.provider, intakeId: w.intake.intakeId, userId: w.userId, requestId: w.requestId, kind: "approval_needed" });
       }
       w.childHinted.add(dedupeKey);
       this.#step(w.userId, w.requestId, "channel.delivery_queued", `已排队回复${channelLabel(w.intake.provider)}`, { kind: "approval_needed", approval_kind: self.kind, target_kind: "self_confirmation" });
@@ -870,7 +1172,6 @@ export class ChannelTaskCoordinator {
       for (const p of [...decided.plans].reverse()) {
         const { deliveryId } = this.#p.ledger.enqueueDelivery({ intakeId: w.intake.intakeId, requestId: w.requestId, dedupeKey: `${dedupeKey}${p.dedupeSuffix}`, kind: what as DeliveryKind,
           audience: p.audience, targetKind: p.targetKind, text: p.text, ...(p.robotId === undefined ? {} : { robotId: p.robotId }) });
-        this.#remember(deliveryId, { provider: w.intake.provider, intakeId: w.intake.intakeId, userId: w.userId, requestId: w.requestId, kind: what as DeliveryKind });
       }
       w.childHinted.add(dedupeKey);
       this.#step(w.userId, w.requestId, "channel.delivery_queued", `已排队回复${channelLabel(w.intake.provider)}`, { kind: what, child_task_id: child.taskId, target_kind: "child_hint" });
@@ -886,20 +1187,31 @@ export class ChannelTaskCoordinator {
    * so the stored conversation is the same with or without a stream. The stream record only carries the answer text as it grows:
    * the serve root's pump turns its versions into a transient preview in the open conversation.
    */
+  #groupCard(w: Watch): boolean { return w.mode === "streaming" && w.intake.provider === "dingtalk" && w.intake.conversationKind === "group"; }
+
   #preview(w: Watch): boolean { return w.mode === "streaming" && w.intake.provider === "workbench"; }
 
   /** The log grew, or a question was asked: let the pump see it. The question also goes into the log, which ends the preview text. */
   async #previewStatusChange(w: Watch, status: string, question: string, restart: boolean): Promise<void> {
     try {
+      if (this.#groupCard(w) && status !== "waiting_for_input") {
+        const code = status === "running" ? "running" : status === "queued" ? "received" : status === "waiting_for_approval" ? "waiting_approval" : status === "waiting_for_account" ? "waiting_account" : null;
+        if (code !== null) await this.#p.streaming?.sink({ userId: w.userId, taskId: w.requestId })?.writeParentEvent({ kind: "status", code }, { taskId: w.requestId, runRound: 0, sourceSeq: 0 });
+      }
       if (status === "waiting_for_input") {
         const sink = this.#p.streaming?.sink({ userId: w.userId, taskId: w.requestId }) ?? null;
-        const existing = restart ? this.#loggedEvents(w).findLast((e) => e.event.kind === "question") : undefined;
-        if (sink !== null && !(existing?.event.kind === "question" && existing.event.text === question)) {
-          await sink.writeParentEvent({ kind: "question", text: question }, { taskId: w.requestId, runRound: 0, sourceSeq: 0 });
+        const groupCard = this.#groupCard(w);
+        // Question identity must include the current round even after the bounded progress scan has reached its cap.
+        const events = groupCard ? this.#p.streaming!.readPage(w.requestId, 0, Number.MAX_SAFE_INTEGER).events : this.#loggedEvents(w);
+        const runRound = groupCard ? events.reduce((max, e) => Math.max(max, e.source.runRound), 0) : 0;
+        const existing = restart || groupCard ? events.findLast((e) => e.event.kind === "question") : undefined;
+        if (groupCard && sink === null) throw new Error("stream_sink_missing");
+        if (sink !== null && !(existing?.event.kind === "question" && existing.event.text === question && (!groupCard || existing.source.runRound === runRound))) {
+          await sink.writeParentEvent({ kind: "question", text: question }, { taskId: w.requestId, runRound, sourceSeq: 0 });
         }
       }
       await this.#publishLogGrowth(w);
-    } catch { /* the preview is best effort; the durable messages do not depend on it */ }
+    } catch (error) { if (this.#groupCard(w)) throw error; /* A workbench preview is best effort. */ }
   }
 
   /** Ends the preview: the terminal version is the pump's last send for this stream. Idempotent. */
@@ -911,6 +1223,21 @@ export class ChannelTaskCoordinator {
       this.#p.ledger.publishStreamVersion(streamId, version, streamPayloadDigest("terminal", 0, version));
       this.#p.ledger.markStreamTerminal(streamId, version);
     } catch { /* a stream that cannot be closed here stays a stale preview at worst; the worker drops it when the terminal message lands */ }
+  }
+
+  /** Durable, content-free group updates. The outbox is the clock and dedupe source across restarts. */
+  #groupProgress(w: Watch, status: string): void {
+    if (this.#groupCard(w) || w.intake.provider !== "dingtalk" || w.intake.conversationKind !== "group" || (status !== "queued" && status !== "running")) return;
+    const notices = this.#p.ledger.listDeliveries({ intakeId: w.intake.intakeId })
+      .filter(d => d.requestId === w.requestId && (d.dedupeKey === `group:accepted:${w.requestId}` || d.dedupeKey.startsWith(`group:progress:${w.requestId}:`)));
+    const latest = notices.at(-1);
+    if (latest === undefined || (this.#p.now ?? Date.now)() - latest.createdAt < 60_000) return;
+    // Do not build a backlog when delivery is slow or retrying.
+    if (notices.some(d => d.state !== "sent" && d.state !== "failed")) return;
+    const stage = this.#loggedEvents(w).findLast(e => e.event.kind === "stage")?.event;
+    this.#p.ledger.enqueueDelivery({ intakeId: w.intake.intakeId, requestId: w.requestId,
+      dedupeKey: `group:progress:${w.requestId}:${notices.length}`, kind: "notice", audience: "conversation", targetKind: "conversation",
+      text: groupProgressText(w.requestId.slice(0, 8), status, stage?.kind === "stage" ? stage.code : undefined) });
   }
 
   // ---- B2. workbench: running state and approval cards ----
@@ -974,7 +1301,6 @@ export class ChannelTaskCoordinator {
         const { deliveryId } = this.#p.ledger.enqueueDelivery({ intakeId: w.intake.intakeId, requestId: w.requestId, dedupeKey: `approval:${approvalId}`, kind: "approval_needed",
           audience: "conversation", targetKind: "conversation", text: WORKBENCH_APPROVAL_TEXT, cardJson: JSON.stringify(card) });
         w.live.offered.add(approvalId);
-        this.#remember(deliveryId, { provider: w.intake.provider, intakeId: w.intake.intakeId, userId: w.userId, requestId: w.requestId, kind: "approval_needed" });
         this.#step(w.userId, w.requestId, "channel.delivery_queued", `已排队回复${channelLabel(w.intake.provider)}`, { kind: "approval_needed", approval_kind: card.approvalKind, target_kind: "conversation" });
       } catch (error) {
         // The same approval queued before a restart, with a card that has since changed: the stored one stands.
@@ -1017,12 +1343,15 @@ export class ChannelTaskCoordinator {
 
   // ---- D. explicit publication (the initiator's own Console decision) ----
   /** Persist the visibility fence before a protected MCP result can reach the model. */
-  protectKnowledge(userId: string, requestId: string): void {
+  protectKnowledge(userId: string, requestId: string, scope?: { groupAuthorized: true }): void {
     const intake = this.#ownIntake(userId, requestId);
     if (intake === null) throw new Error("personal_knowledge_visibility_unavailable");
     const watch = this.#watch.get(intake.intakeId);
-    const session = this.#p.ledger.openSession(this.#sessionScope(authorityOfIntake(intake, userId), intake));
+    const session = this.#sessionFor(authorityOfIntake(intake, userId), intake);
     if (watch && watch.epoch !== session.epoch) throw new Error("personal_knowledge_visibility_unavailable");
+    // The group's own authorized knowledge bases are what that group may see: reading them does not make the answer private.
+    // Anything else (a direct chat, a Workbench task, an access not attributed to those bases) is marked below.
+    if (scope?.groupAuthorized === true && intake.conversationKind === "group") return;
     this.#p.ledger.markRequestKnowledgeAccess(userId, requestId, session.scopeKey, session.epoch);
   }
 
@@ -1061,7 +1390,6 @@ export class ChannelTaskCoordinator {
       throw error;
     }
     if (queued.created) {
-      this.#remember(queued.deliveryId, { provider: intake.provider, intakeId: intake.intakeId, userId, requestId, kind: "result" });
       this.#step(userId, requestId, "channel.published", "你已决定把完整结果发布出去",
         { target: input.target, chars: Array.from(input.text).length, digest: createHash("sha256").update(input.text, "utf8").digest("hex") }, "warn");
     }
@@ -1090,7 +1418,6 @@ export class ChannelTaskCoordinator {
     if (deliveries.filter(row => row.dedupeKey.startsWith(DINGTALK_MESSAGE_PREFIX)).length >= 20) throw new SelfExecutionError('self_channel_limit');
     const queued = this.#p.ledger.enqueueDelivery({ intakeId: intake.intakeId, requestId, dedupeKey: key, kind: 'notice', audience: 'public',
       targetKind: 'direct', recipient: { subjectKind: 'staff', subjectId: args.user_id }, text: args.text });
-    this.#remember(queued.deliveryId, { provider: intake.provider, intakeId: intake.intakeId, userId, requestId, kind: 'notice' });
     this.#step(userId, requestId, 'channel.robot_message_queued', '已将机器人单聊消息加入通道投递队列', { delivery_id: queued.deliveryId });
     return this.dingTalkMessageStatus(userId, requestId, queued.deliveryId);
   }
@@ -1122,7 +1449,7 @@ export class ChannelTaskCoordinator {
       return safe.includes(result.bodyDigest);
     }
     try {
-      return this.#p.ledger.openSession(this.#sessionScope(authorityOfIntake(intake, intake.userId!), intake)).taintedAt !== null;
+      return this.#sessionFor(authorityOfIntake(intake, intake.userId!), intake).taintedAt !== null;
     } catch { return false; }
   }
 
@@ -1132,13 +1459,7 @@ export class ChannelTaskCoordinator {
     if (record === null || record.mode !== "streaming" || record.terminalVersion !== null) return;
     const fresh = this.#loggedEvents(w, w.lastReadSeq);
     const last = fresh[fresh.length - 1];
-    if (last === undefined) {
-      // Long tool calls may produce no events. Refresh this card every 30s, never queue another message.
-      const now = (this.#p.now ?? Date.now)();
-      if (!w.delegated || (w.last !== "running" && w.last !== "queued") || now - record.updatedAt < 30_000) return;
-      this.#p.ledger.publishStreamVersion(w.streamId, record.targetVersion + 1, streamPayloadDigest(`heartbeat:${now}`, w.lastReadSeq, w.lastReadSeq));
-      return;
-    }
+    if (last === undefined) return;
     const readSeqTo = last.readSeq;
     const readSeqFrom = Math.min(w.lastReadSeq + 1, readSeqTo);
     const version = record.targetVersion + 1;
@@ -1178,44 +1499,72 @@ export class ChannelTaskCoordinator {
   }
 
   // ---- C. delivery receipts ----
-  #remember(deliveryId: string, receipt: PendingReceipt): void {
-    this.#receipts.set(deliveryId, receipt);
-    while (this.#receipts.size > RECEIPT_LIMIT) this.#receipts.delete(this.#receipts.keys().next().value as string);
-  }
-
-  /** The serve process settles deliveries; the trace learns about it here, also after the task is terminal and unwatched. */
+  /**
+   * The serve process settles deliveries; the trace learns about it here. The outbox is the source of truth: every terminal
+   * delivery not yet written to a trace is projected (`traced_at` marks the ones that were), so receipts survive a restart and
+   * also cover deliveries that belong to no task (registration help, receipts, notices). A delivery with a task goes to the
+   * task's trace; every other one to the installation layout, filed under its correlation id.
+   */
   #receiptPass(): void {
-    if (this.#receipts.size === 0) return;
-    const byIntake = new Map<string, DeliveryView[]>();
-    for (const [id, r] of [...this.#receipts]) {
+    for (const item of this.#p.ledger.pendingDeliveryTraces(RECEIPT_LIMIT)) {
       try {
-        let rows = byIntake.get(r.intakeId);
-        if (rows === undefined) { rows = this.#p.ledger.listDeliveries({ intakeId: r.intakeId }); byIntake.set(r.intakeId, rows); }
-        const d = rows.find((x) => x.deliveryId === id);
-        if (d === undefined) { this.#receipts.delete(id); continue; }
-        if (d.state === "sent") {
-          this.#receipts.delete(id);
-          this.#step(r.userId, r.requestId, "channel.delivered", `已回复${channelLabel(r.provider)}`, { kind: r.kind, target_kind: d.targetKind, attempts: d.attempts });
-        } else if (d.state === "failed") {
-          this.#receipts.delete(id);
-          this.#step(r.userId, r.requestId, "channel.delivery_failed", `回复${channelLabel(r.provider)}失败`, { kind: r.kind, target_kind: d.targetKind, attempts: d.attempts, error_code: d.errorCode }, "error");
-        }
+        const d = item.delivery;
+        const correlationId = d.correlationId ?? d.intakeId;
+        const label = channelLabel(item.provider);
+        const delivered = d.state === "sent";
+        const detail: Record<string, TraceJson> = { delivery_id: d.deliveryId, correlation_id: correlationId, kind: d.kind, target_kind: d.targetKind, attempts: d.attempts, ...(delivered ? {} : { error_code: d.errorCode }) };
+        const kind = delivered ? "channel.delivered" : "channel.delivery_failed";
+        const title = delivered ? `已回复${label}` : `回复${label}失败`;
+        const level = delivered ? "info" : "error";
+        const wrote = item.userId !== null && item.taskId !== null && this.#stepTry(item.userId, item.taskId, kind, title, detail, level);
+        if (!wrote) this.#installationStep(item.installationId, d.connectionId, correlationId, { at: d.sentAt ?? (this.#p.now ?? Date.now)(), origin: "host", kind, level, title, detail });
+        if (isOnboardingPrivateKey(d.dedupeKey) || isOnboardingReceiptKey(d.dedupeKey)) this.#helpSent(item.installationId, d, correlationId, delivered);
+        this.#p.ledger.markDeliveryTraced(d.deliveryId);
       } catch { /* retried next tick */ }
     }
   }
 
+  /**
+   * O6 `onboarding.help_sent`. `private` is the guide DM. `receipt` is the group reply; its outcome is `no_address` when it
+   * went out without any private attempt (the sender could not be addressed), else `delivered` / `failed` for the receipt itself.
+   */
+  #helpSent(installationId: string, d: DeliveryView, correlationId: string, delivered: boolean): void {
+    const kind = isOnboardingPrivateKey(d.dedupeKey) ? "private" : "receipt";
+    let outcome: "delivered" | "failed" | "no_address" = delivered ? "delivered" : "failed";
+    if (kind === "receipt" && delivered) {
+      try { if (!this.#p.ledger.listDeliveries({ intakeId: d.intakeId }).some(x => isOnboardingPrivateKey(x.dedupeKey))) outcome = "no_address"; } catch { /* keep delivered */ }
+    }
+    this.#onboardingStep(installationId, d.connectionId, correlationId, "onboarding.help_sent", kind === "private" ? "已私聊发送引导" : "已在群里回复私聊提示",
+      { kind, delivery_id: d.deliveryId, outcome }, outcome === "failed" ? "warn" : "info");
+  }
+
+  /** The trace of a delivery with no task: the installation layout, one file per correlation id (`dm-<connection>` when the installation id cannot be a path segment). */
+  #installationStep(installationId: string, connectionId: string, correlationId: string, step: TraceStepInput): void {
+    const safe = (value: string): string => value.replace(/[^A-Za-z0-9_-]/gu, "_").slice(0, 120);
+    const valid = (value: string): boolean => /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/u.test(value);
+    const ownerId = valid(installationId) ? installationId : `dm-${safe(connectionId)}`;
+    const fileId = valid(correlationId) ? correlationId : safe(correlationId);
+    try {
+      this.#installationTrace ??= this.#p.installationTrace ?? new PersonalTraceStore(this.#p.ledger.root, { readonly: true });
+      this.#installationTrace.appendTo({ ownerKind: "installation", ownerId: valid(ownerId) ? ownerId : "dm-unknown", fileId: valid(fileId) ? fileId : "unknown" }, [step], { correlationId });
+    } catch { /* the trace is best effort */ }
+  }
+
   /** Durable receipts survive restarts. A queued/retrying private message is never called delivered in the group. */
   #registrationReceiptPass(): void {
-    const origin = this.#p.consoleOrigin === undefined ? {} : { consoleOrigin: this.#p.consoleOrigin };
     for (const receipt of this.#p.ledger.pendingRegistrationReceipts(RECEIPT_LIMIT)) {
       try {
-        this.#p.ledger.enqueueDelivery({ intakeId: receipt.intakeId, dedupeKey: "registration_help:receipt", kind: "notice", audience: "conversation", targetKind: "conversation",
-          text: buildRegistrationGroupReply({ status: receipt.sent ? "delivered" : "failed", ...origin }) });
+        this.#p.ledger.enqueueDelivery({ intakeId: receipt.intakeId, dedupeKey: ONBOARDING_RECEIPT_KEY, kind: "notice", audience: "conversation", targetKind: "conversation",
+          text: buildRegistrationGroupReply({ status: receipt.sent ? "delivered" : "failed", senderName: receipt.senderName }) });
       } catch { /* retry without inventing a successful receipt */ }
     }
   }
 
   #step(userId: string, taskId: string, kind: string, title: string, detail: Record<string, unknown>, level?: "info" | "warn" | "error"): void {
-    try { this.#p.tasks.recordChannelStep(userId, taskId, { kind, title, detail, ...(level === undefined ? {} : { level }) }); } catch { /* the trace is best effort */ }
+    this.#stepTry(userId, taskId, kind, title, detail, level);
+  }
+  /** Like {@link #step}, and says whether the task trace took the step. */
+  #stepTry(userId: string, taskId: string, kind: string, title: string, detail: Record<string, unknown>, level?: "info" | "warn" | "error"): boolean {
+    try { this.#p.tasks.recordChannelStep(userId, taskId, { kind, title, detail, ...(level === undefined ? {} : { level }) }); return true; } catch { return false; /* the trace is best effort */ }
   }
 }

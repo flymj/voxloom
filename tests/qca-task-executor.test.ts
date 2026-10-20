@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { QcaTaskExecutor, type QcaSessionClientPort } from "../src/qca/qca-task-executor.ts";
 import { QcaClientError, type QcaCreateSessionInput } from "../src/qca/qca-client.ts";
 import type { QcaSession, QcaSessionEvent, QcaTurnEndEventType } from "../src/qca/wire.ts";
-import type { ConversationInstallation, RuntimeOutputEvent } from "../src/domain.ts";
+import { DEFAULT_TEXT_GUARDS, type ConversationInstallation, type RuntimeOutputEvent } from "../src/domain.ts";
 import type { CodingTaskScheduleRecord } from "../src/storage/registry.ts";
 import type { CodingTaskRecord } from "../src/coding/task-model.ts";
 import { WorkspaceManager } from "../src/workspaces/workspace-manager.ts";
@@ -39,12 +39,11 @@ function installation(): ConversationInstallation {
     state: "active",
     agentRevisionPolicy: "follow_latest",
     pinnedAgentRevision: null,
-    codingWorkspaceId: null,
-    repositoryBindings: [],
-    knowloomKb: null,
     replyMode: "mention_only",
     taskMode: "conversation",
-    webAccessEnabled: false,
+    textGuards: { ...DEFAULT_TEXT_GUARDS },
+    webAccess: "inherit",
+    shareSource: null,
     sharedMcp: [],
     groupShareMode: "none", shareSourceAccountId: null, sharedPluginIds: [],
     dreamTimeOverride: null,
@@ -73,8 +72,6 @@ function qcaTask(taskId: string, sessionId = ""): CodingTaskRecord {
       instructions: "Delegate remote questions.",
       modelId: "model-1",
       thinkingEffort: null,
-      capabilityPacks: ["coding"],
-      codingExecutionMode: "background",
       limits: {
         maxConcurrentTasks: null,
         maxChildAgentsPerTask: null,

@@ -29,6 +29,7 @@ import { GrantStore } from "../grants/store.ts";
 import { GrantResolver } from "../grants/resolver.ts";
 import type { Registry } from "../storage/registry.ts";
 import { SkillLibrary } from "./skill-library.ts";
+import { effectiveSkillSourceHosts } from "../config/skill-source-hosts.ts";
 import { createAgentSkillSourceResolver } from "./agent-skill-source.ts";
 import { isAbsolute } from "node:path";
 import { importLibraryLink, installLibrarySource } from "./skill-library-import.ts";
@@ -55,7 +56,7 @@ export async function installGroupLibrarySkill(paths: VoxLoomPaths, input: Group
   const target = prepareAccountTenant(paths, input.accountId);
   const sourcePaths = input.agent.ownerAccountId === PLATFORM_OWNER_ACCOUNT_ID ? paths : prepareAccountTenant(paths, input.agent.ownerAccountId).paths;
   const library = SkillLibrary.open(target.root);
-  const resolver = createAgentSkillSourceResolver(sourcePaths, { allowCollection: true });
+  const resolver = createAgentSkillSourceResolver(sourcePaths, { allowCollection: true, allowedHosts: () => effectiveSkillSourceHosts(paths) });
   const beforeInstall = () => { input.signal.throwIfAborted(); if (!input.authorize()) throw new Error("group_skill_install_revoked"); };
   if (isAbsolute(input.args.source)) {
     const resolved = await resolver.resolve({ subjectId: input.agent.agentId, source: input.args.source,

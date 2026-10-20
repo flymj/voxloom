@@ -1,5 +1,11 @@
+import { filterRunSkills, normalizeRunPolicy, runPolicyInstruction, INGRESS_WEB_OFF_INSTRUCTION } from "../conversations/run-policy.ts";
+import { ModelFailureTracker } from "../runtime/model-failure-reason.ts";
+import { resolveWebAccess, type WebAccessResolution } from "../web/resolve-web-access.ts";
+import { GroupRunTrace, type GroupTraceSink } from "./group-run-trace.ts";
+import { authorityDetail } from "../accounts/run-authority.ts";
+import { PLATFORM_OWNER_ACCOUNT_ID } from "../accounts/personal-tools/channel-ledger.ts";
+import { traceFailure } from "../trace/run-trace.ts";
 import { groupSkillInstallAccount } from "../skills/group-skill-install.ts";
-import { classifyChannelIntent, type ChannelIntentCompletion } from "./channel-intent.ts";
 import type { SharedMcpPrompt } from "./shared-mcp-confirm.ts";
 import type { RunAuthority } from "../accounts/run-authority.ts";
 import type { GrantResolver } from "../grants/resolver.ts";
@@ -7,15 +13,18 @@ import { builtinSkillIndex } from "../skills/host-skills.ts";
 import { libraryEntriesAt, resolveRunSkillScope, type SkillOwner } from "../skills/run-skill-scope.ts";
 import { existsSync } from "node:fs";
 import { join as joinPath } from "node:path";
-import { currentSharedEntries, prepareSharedMcpRun, sharedMcpPrincipal, sharedToolsSummary, type SharedMcpDependency, type SharedMcpRun } from "./shared-mcp-run.ts";
+import { toolRouteStep } from "../mcp/mount-server.ts";
+import { currentSharedEntries, prepareSharedMcpRun, sharedMcpPrincipal, staleSharedServerIds, type SharedMcpDependency, type SharedMcpRun } from "./shared-mcp-run.ts";
 import { mcpMountServerName } from "../executor/mcp-mount.ts";
 import type { ChannelAdapter } from "../channels/contracts.ts";
 import { chatRoomPrompt, withChatPluginResources } from "../channels/chat/run-context.ts";
 import {
   effectiveCodingCardTemplateId,
+  enabledTextGuards,
+  instructionBlock,
+  orderInstructionBlocks,
   effectiveStreamingCardTemplateId,
   externalConversationKey,
-  isMcpGroupShareMode,
   type AgentDefinition,
   type ChannelEvent,
   type ConversationInstallation,
@@ -27,6 +36,7 @@ import {
   RuntimeHostError,
   type ForegroundSessionFacts,
   type GenericRunInput,
+  type RuntimeCapability,
   type RuntimeRunOptions,
   type RuntimeRunResult,
 } from "../runtime/runtime-host.ts";
@@ -57,6 +67,7 @@ import {
 } from "../knowledge/context.ts";
 import { DynamicKnowledgeService } from "../knowledge/dynamic-service.ts";
 import { handleMemoryCommand, memberSettingsInstruction } from "../knowledge/memory-commands.ts";
+import { migrateDirectInstallationMemory, personalMemoryMarker, repairDirectInstallationMemory, type PersonalMemoryKey } from "../knowledge/personal-memory.ts";
 import {
   ForegroundMemoryInjection,
   MEMORY_SECTIONS_SLOT,
@@ -67,6 +78,8 @@ import { KnowledgeRetriever } from "../knowledge/retriever.ts";
 import { M4_PRE_SESSION_INVALIDATION_MARKER } from "../storage/registry.ts";
 import { resolveSourceEpoch, sourceEpochSources } from "../knowledge/source-epoch.ts";
 import { ForgetEpochChangedError } from "../runtime/runtime-host.ts";
+import { featureEnabled } from "../config/features.ts";
+import { GROUP_SESSION_MAX_PARALLEL_RUNS, groupSessionMode } from "../config/group-session.ts";
 import {
   candidateConfirmationMessage,
   fallbackKnowledgeObservation,
@@ -87,13 +100,14 @@ import { humanTriggeredEvent } from "../runtime/host-grant.ts";
 import {
   PRIVATE_TASK_UNAVAILABLE_TEXT,
   decidePrivateTaskIntake,
+  type ChannelSenderContext,
   type PrivateTaskIntakePort,
 } from "./private-task-intake.ts";
 import type { CodingTaskExecutor } from "../coding/task-scheduler.ts";
 import type { CodingTaskRecord } from "../coding/task-model.ts";
-import { IntakeRouter } from "./intake-router.ts";
-import { conversationIdentityInstruction, serializeUntrustedConversationData } from "./conversation-identity.ts";
-import { recentConversationContext } from "./conversation-context.ts";
+import { IntakeRouter, type CodingRepositorySource } from "./intake-router.ts";
+import { conversationIdentityInstruction, senderIdentityInstruction, serializeUntrustedConversationData } from "./conversation-identity.ts";
+import { recentConversationWindow } from "./conversation-context.ts";
 import { InboundMediaError, inboundMediaDiagnostic, inboundMediaFailureHint, type InboundMediaDiagnostic, type InboundMediaStage } from "../media/inbound-media-error.ts";
 import type { QcaDelegateProbe } from "../qca/delegate-roster.ts";
 import { canFrontConversation } from "../qca/remote-agent.ts";
@@ -104,6 +118,8 @@ import {
 } from "../presentation/public-path-policy.ts";
 import { machinePathRoots, type VoxLoomPaths } from "../config/paths.ts";
 import { agentWorkspaceInstruction, agentWorkspaceRunScope, ensureAgentWorkspaces, type AgentWorkspaceRunScope } from "../workspaces/agent-workspaces.ts";
+import { agentProjectsDir, auditAgentRepos, ensureAgentGitConfig } from "../workspaces/git-policy.ts";
+import { effectiveGitHosts } from "../config/git-hosts.ts";
 import { workspaceWriteDecision } from "../workspaces/write-isolation.ts";
 import {
   publicReplyText,
@@ -127,6 +143,16 @@ import {
   WORKBENCH_TEAM_ROUTE_SCOPE,
 } from "../channels/workbench/team.ts";
 
+/** R6-2: why a message took the self-task or the shared read-only route (trace `route.decided`). */
+type RouteReason = "sender_registered" | "sender_provisionable" | "sender_open" | "provision_disabled" | "provision_capped" | "agent_read_only" | "group_shared_only";
+/** Scene G (spec 5.4): the one sentence the read-only shared route adds to its instruction. */
+export const SHARED_READ_GROUP_SENTENCE = "如果用户要求的事情需要写操作或本人身份，请直接说明：请私聊我（点我的头像），我会在私聊里引导你注册并继续。";
+/** The same sentence for a direct chat, where "DM me" would point at the chat the user is already in. */
+export const SHARED_READ_DIRECT_SENTENCE = "如果用户要求的事情需要写操作或本人身份，请直接说明：本企业成员私聊机器人即可自动创建帐号，已有密码帐号可发送「关联已有帐号」；之后在这个私聊里就可以直接让我办。";
+/** R13: a read-only Agent never offers registration or a task; this replaces the two sentences above. */
+export const SHARED_READ_AGENT_READ_ONLY_SENTENCE = "这个 Agent 是只读问答 Agent，只回答问题，不执行任务或写操作；用户要求这类事情时直接说明不支持，不要引导用户注册、绑定帐号或私聊。";
+/** The shared MCP of this group is configured but not mounted for this run. */
+export const SHARED_MCP_UNAVAILABLE_SENTENCE = "本群配置的共享工具这次暂不可用（来源帐号的凭据或服务异常），本轮没有挂载它们：不要假装使用过，如实告诉用户并请联系群管理员检查共享配置。";
 const SETUP_HINT =
   "这个群还没有绑定 VoxLoom Agent。管理员可以先运行 voxloom group discovered，再用 voxloom group bind 完成绑定。";
 const DIRECT_UNAVAILABLE_HINT =
@@ -142,14 +168,33 @@ const DEFAULT_POLL_MS = 250;
 const DEFAULT_DISPATCH_CONCURRENCY = 1;
 const MAX_DISPATCH_CONCURRENCY = 32;
 
+/**
+ * The Runtime session key of a conversation. A group's shared-identity session belongs to the group (no sender)
+ * unless the operator rolled back to per-sender sessions; a direct conversation is one person either way.
+ * `groupShared` is the resolved decision, so callers that must fall back (older Runtime) pass `false`.
+ */
 export function conversationSessionScopeId(
   installationId: string,
   senderId = "",
+  conversationKind: "group" | "direct" = "direct",
+  groupShared = groupSessionMode() === "shared",
 ): string {
   const sender = senderId.trim();
+  if (conversationKind === "group" && groupShared) return `${installationId}:foreground`;
   return sender === ""
     ? `${installationId}:foreground`
     : `${installationId}:foreground:${sender}`;
+}
+
+/** Trace label of a conversation session key: the installation-level shared key, a per-sender key, or the public-read key. */
+export function scopeKind(sessionScopeId: string, installationId: string): "installation" | "sender" | "public_read" {
+  if (sessionScopeId.endsWith(":public-read")) return "public_read";
+  return sessionScopeId === `${installationId}:foreground` ? "installation" : "sender";
+}
+
+/** The per-sender key a group conversation used before the merge (read-only fallback for old questions and replays). */
+export function legacySenderSessionScopeId(installationId: string, senderId: string): string {
+  return conversationSessionScopeId(installationId, senderId, "direct");
 }
 
 function resolveMaxConcurrentInbox(
@@ -160,11 +205,15 @@ function resolveMaxConcurrentInbox(
   return Math.min(MAX_DISPATCH_CONCURRENCY, raw);
 }
 
-export interface RuntimePort extends UnifiedIntakePort, ChannelIntentCompletion {
+export interface RuntimePort extends UnifiedIntakePort {
+  /** What the Runtime advertised; `sessionConcurrency === false` keeps group conversations on per-sender sessions. */
+  readonly capabilities?: { readonly sessionConcurrency?: boolean };
   prepareForegroundReplay?(inboxId: string, currentForgetEpoch?: number,
     memory?: import("../knowledge/memory-profile.ts").ForegroundMemoryPort): Promise<import("../storage/registry.ts").InboxRunAdmission | null>;
   supportsImageInput?(modelId: string): Promise<boolean>;
-  hasPendingQuestion?(sessionScopeId: string, correlationId?: string, currentForgetEpoch?: number): Promise<boolean>;
+  hasPendingQuestion?(sessionScopeId: string, correlationId?: string, currentForgetEpoch?: number, askerSubjectId?: string): Promise<boolean>;
+  /** Why the last `hasPendingQuestion` for this correlation id answered as it did (trace only). */
+  takeQuestionMatch?(correlationId: string): { matched: boolean; reason: string; excluded: number } | undefined;
   run(
     input: GenericRunInput,
     options?: RuntimeRunOptions,
@@ -202,6 +251,10 @@ export interface DispatcherDependencies {
   localExecutionDisabled?: boolean;
   /** Data-root paths; enables the default Agent working directories for unbound conversations. */
   paths?: VoxLoomPaths;
+  /** The operator's web access default, read fresh for every run. Without it `inherit` conversations get no web tools. */
+  webAccessDefault?: () => boolean;
+  /** Where dispatcher-started runs write their step trace (`traces/installations/<id>/<correlation>.jsonl`); absent: untraced. */
+  trace?: GroupTraceSink;
   /** Group-shared read-only MCP tools: the process-scope mount host and the account whose settings it reads. */
   sharedMcp?: SharedMcpDependency;
   /**
@@ -211,6 +264,10 @@ export interface DispatcherDependencies {
   sharedSkills?: { grants: GrantResolver | null; hostAccountId: string; localAccountId?: string | undefined };
   codingExecutorIdentity?: string;
   codingExecutorCapabilities?: CodingRuntimePort["capabilities"];
+  /** Test/pipeline seam (R11): the Agent no longer has a coding execution mode; unset means background. */
+  codingExecutionMode?: "background" | "foreground";
+  /** R12: pipeline-only repository source for intake (see IntakeRouter); the product wiring never sets it. */
+  codingRepositories?: CodingRepositorySource;
   codingBriefTimeoutMs?: number;
   codingBriefSettlementMarginMs?: number;
   qcaDelegateProbe?: QcaDelegateProbe;
@@ -222,6 +279,8 @@ export interface DispatcherDependencies {
   /** Where messages for `private_task` installations go; absent means such installations answer "unavailable". */
   /** `ingressIsolated`: this process resolved `localExecution` as disabled at its own start; stamped on every intake row. */
   privateTaskIntake?: { port: PrivateTaskIntakePort; hostAccountId: string; ingressIsolated?: boolean; workbenchAccountId?: string | null };
+  /** S5b-2b: the owner x agent personal memory stores; with feature `personal-memory` a bound owner's DM uses them instead of the installation workspace. */
+  personalMemory?: { open(key: PersonalMemoryKey): WorkspaceStore };
 }
 
 function errorText(error: unknown): string {
@@ -237,6 +296,12 @@ function retryableInboxError(error: unknown): boolean {
   // errors. Only the Runtime adapter may declare one of its own failures
   // deterministic; every unrelated failure keeps the normal retry policy.
   return !(error instanceof RuntimeHostError && !error.retryable);
+}
+
+/** Failed run, no partial answer: the standard failure reply plus the model-connection reason line. */
+function withModelFailureLine(run: RunReceipt, line: string | null): RunReceipt {
+  if (line === null || run.status !== "failed" || run.resultText.trim() !== "") return run;
+  return { ...run, resultText: `${publicReplyText(run)}\n${line}` };
 }
 
 function outboundBody(run: RunReceipt): OutboundMessage {
@@ -291,14 +356,18 @@ function unansweredRequestContext(
  * session is never reusable. Until the M4 marker exists the pre-M4
  * conservative rules apply; afterwards the precise rule checks the
  * session's own injections and tool reads. The forget-epoch rule is
- * enforced by the Runtime host before this guard runs.
+ * enforced by the Runtime host before this guard runs. Memory edits,
+ * retirements and expiries no longer rotate the session (S5a): they are
+ * reported as `observedChange` while the session stays reusable, and the
+ * per-Run recheck keeps the injected text fresh. Only erasure (forgotten
+ * entries, the forget epoch) still rotates.
  */
 export function foregroundMemorySessionGuard(
   registry: Pick<Registry, "hasMemoryUpgradeMarker">,
   workspace: WorkspaceStore,
   session: ForegroundSessionFacts,
   now: number,
-): { reusable: boolean; reason: string } {
+): { reusable: boolean; reason: string; observedChange?: string } {
   if (session.trackingMode === "legacy") return { reusable: false, reason: "legacy_session" };
   if (!registry.hasMemoryUpgradeMarker(M4_PRE_SESSION_INVALIDATION_MARKER)) {
     return workspace.memory().sessionReusable(session, now);
@@ -319,7 +388,6 @@ function foregroundRunAuthority(principal: RunAuthority["principal"], event: Cha
       // subjectId is event.senderId exactly (the confirmer id); the other fields are descriptive only.
       sender: { clientId: event.recipientClientId ?? "", corpId: event.senderCorpId ?? "", subjectKind: event.senderSubjectKind ?? "open", subjectId: event.senderId, displayName: event.senderDisplayName },
     },
-    delegation: null,
   };
 }
 
@@ -340,11 +408,15 @@ export class Dispatcher {
   readonly #admitInbox: DispatcherDependencies["admitInbox"];
   readonly #onRuntimeStarted: DispatcherDependencies["onRuntimeStarted"];
   readonly #privateTaskIntake: DispatcherDependencies["privateTaskIntake"];
+  readonly #personalMemory: DispatcherDependencies["personalMemory"];
   readonly #localExecutionDisabled: boolean;
   readonly #paths: VoxLoomPaths | undefined;
+  readonly #webAccessDefault: (() => boolean) | undefined;
+  readonly #traceSink: GroupTraceSink | undefined;
   readonly #sharedMcp: SharedMcpDependency | undefined;
   readonly #sharedSkills: DispatcherDependencies["sharedSkills"];
   readonly #workspaceWarned = new Set<string>();
+  #sessionConcurrencyWarned = false;
   readonly #maxConcurrentInbox: () => number;
   #timer: ReturnType<typeof setInterval> | null = null;
   readonly #foregroundLanes = new Map<string, Promise<void>>();
@@ -377,15 +449,20 @@ export class Dispatcher {
     this.#admitInbox = dependencies.admitInbox;
     this.#onRuntimeStarted = dependencies.onRuntimeStarted;
     this.#privateTaskIntake = dependencies.privateTaskIntake;
+    this.#personalMemory = dependencies.personalMemory;
     this.#localExecutionDisabled = dependencies.localExecutionDisabled === true;
     this.#paths = dependencies.paths;
+    this.#webAccessDefault = dependencies.webAccessDefault;
+    this.#traceSink = dependencies.trace;
     this.#sharedMcp = dependencies.sharedMcp;
     this.#sharedSkills = dependencies.sharedSkills;
     const maxConcurrentInbox = dependencies.maxConcurrentInbox;
     this.#maxConcurrentInbox = typeof maxConcurrentInbox === "function"
       ? maxConcurrentInbox
       : () => maxConcurrentInbox ?? DEFAULT_DISPATCH_CONCURRENCY;
-    this.#codingTasks = dependencies.workspaces === undefined
+    // R11: with the coding-pipeline feature off the Dispatcher owns no coding task service, coordinator or intake router.
+    const codingPipeline = featureEnabled("coding-pipeline");
+    this.#codingTasks = dependencies.workspaces === undefined || !codingPipeline
       ? null
       : new CodingTaskService(dependencies.registry, dependencies.workspaces, {
           executorKind: dependencies.codingExecutorKind ?? "runtime",
@@ -394,7 +471,7 @@ export class Dispatcher {
           knownSecrets: this.#knownSecrets,
         });
     this.#codingCoordinator =
-      dependencies.workspaces === undefined || dependencies.codingExecutor === undefined
+      dependencies.workspaces === undefined || dependencies.codingExecutor === undefined || !codingPipeline
         ? null
         : new CodingTaskExecutionCoordinator({
             registry: dependencies.registry,
@@ -424,6 +501,8 @@ export class Dispatcher {
             {
               localExecutionDisabled: dependencies.localExecutionDisabled === true,
               agentWorkspaces: dependencies.paths !== undefined,
+              ...(dependencies.codingExecutionMode === undefined ? {} : { executionMode: dependencies.codingExecutionMode }),
+              ...(dependencies.codingRepositories === undefined ? {} : { repositories: dependencies.codingRepositories }),
             },
           );
   }
@@ -486,6 +565,25 @@ export class Dispatcher {
    * A group member's 「确认/取消 CODE」 for a held shared-MCP write. It must not queue behind the sender's own lane: the run that
    * asked is occupying that lane while it waits for exactly this reply.
    */
+  /** One decision per run, from the operator setting read now and the conversation override. */
+  #resolveRunWebAccess(installation: ConversationInstallation, agentReadOnly = false): WebAccessResolution {
+    return resolveWebAccess({
+      settingsEnabled: this.#webAccessDefault?.() ?? false,
+      installation: installation.webAccess,
+      hostSupports: true,
+      bindingActive: installation.enabled && installation.state === "active",
+      agentReadOnly,
+    });
+  }
+
+  /** Whose credentials a dispatcher run acts as: the share source account for shared MCP, else the host's own scope. */
+  #runAuthority(installation: ConversationInstallation, event: ChannelEvent): RunAuthority {
+    const principal: RunAuthority["principal"] = this.#sharedMcp !== undefined
+      ? sharedMcpPrincipal(this.#sharedMcp, installation)
+      : { kind: "host", hostAccountId: this.#privateTaskIntake?.hostAccountId ?? PLATFORM_OWNER_ACCOUNT_ID };
+    return foregroundRunAuthority(principal, event);
+  }
+
   #interceptSharedMcpReply(inbox: InboxRecord, now: number): boolean {
     const confirmations = this.#sharedMcp?.confirmations;
     const event = inbox.event;
@@ -570,6 +668,20 @@ export class Dispatcher {
     });
     this.#outboundQueue = work.catch(() => {});
     await work;
+  }
+
+  /** Whether a group conversation shares one installation-level Runtime session (operator switch plus Runtime support). */
+  #groupSessionShared(event: ChannelEvent): boolean {
+    if (event.conversationKind !== "group" || groupSessionMode() !== "shared") return false;
+    // A host Runtime always reports its capabilities; only then is the advertisement required.
+    if (this.#runtime.capabilities !== undefined && this.#runtime.capabilities.sessionConcurrency !== true) {
+      if (!this.#sessionConcurrencyWarned) {
+        this.#sessionConcurrencyWarned = true;
+        console.warn("Runtime does not advertise session_concurrency; group conversations keep per-sender Runtime sessions");
+      }
+      return false;
+    }
+    return true;
   }
 
   #enqueueForeground(inbox: InboxRecord, now: number): Promise<void> {
@@ -670,6 +782,10 @@ export class Dispatcher {
 
   async #processInbox(inbox: InboxRecord, now: number): Promise<void> {
     const event = inbox.event;
+    // Step trace of this message's run (null until its installation is known); counters of the shared-MCP grant at close.
+    let trace: GroupRunTrace | null = null;
+    const modelFailures = new ModelFailureTracker();
+    let mcpBudget: { write_calls: number; high_calls: number; total_calls: number } | null = null;
     try {
       if (this.#admitInbox?.(inbox.inboxId) === false) return;
       const roomPrompt = event.provider === "chat" ? chatRoomPrompt(this.#registry, inbox.inboxId) : null;
@@ -747,73 +863,88 @@ export class Dispatcher {
         return;
       }
 
+      trace = new GroupRunTrace(this.#traceSink, installation.installationId, inbox.inboxId);
+      trace.step("channel.ingress", "收到渠道消息", {
+        provider: event.provider, conversation_kind: event.conversationKind, subject_kind: event.senderSubjectKind ?? "open", subject_id: event.senderId,
+        inbox_id: inbox.inboxId, attempt: inbox.attemptCount,
+      });
       const channelConversation = this.#privateTaskIntake !== undefined && event.provider === "dingtalk" && humanTriggeredEvent(event);
       const channelAgent = channelConversation ? this.#registry.resolveInstallationAgent(installation) : null;
       const trustedChannel = channelConversation && this.#trustedChannelIngress(event, installation, channelAgent);
-      const intentWorkspace = trustedChannel ? this.#workspaces?.open(installation) : undefined;
-      const privateQuestionReply = trustedChannel && this.#privateTaskIntake?.port.hasPrivateQuestion?.(event, this.#privateTaskIntake.hostAccountId) === true;
-      // Account sharing selects the execution identity for every group request.
-      // Classification must not divert public URLs or CI reads into a tool-free
-      // or host-owned answer before the coordinator validates the shared owner.
-      if (trustedChannel && event.conversationKind === "group" && installation.groupShareMode === "account") {
-        if (capabilitySourceOf(installation) === null) {
-          throw new RuntimeHostError("shared_capability_unavailable", "shared_capability_unavailable", false);
-        }
-        await this.#handlePrivateTaskInbox(inbox, installation, channelAgent!, now);
-        return;
-      }
-      // Identity and available authority precede intent. Read-only requests may still need personal plugins.
-      const senderProbe = trustedChannel ? decidePrivateTaskIntake({
+      const sharedOnlyConfigured = event.provider === "dingtalk" && humanTriggeredEvent(event)
+        && event.conversationKind === "group" && installation.shareSource?.sharedOnly === true;
+      // A failed personal ledger must never turn an opted-in shared group into a writable host run.
+      const sharedOnlyGroup = sharedOnlyConfigured
+        && this.#trustedChannelIngress(event, installation, channelAgent ?? this.#registry.resolveInstallationAgent(installation));
+      if (sharedOnlyConfigured && !sharedOnlyGroup) throw new RuntimeHostError("shared_capability_unavailable", "shared_capability_unavailable", false);
+      const privateQuestionReply = trustedChannel && !sharedOnlyGroup && this.#privateTaskIntake?.port.hasPrivateQuestion?.(event, this.#privateTaskIntake.hostAccountId) === true;
+      // R6-2: routing is by who the sender is, never by what they ask. A bound or provisionable sender runs as themselves (reads may
+      // still use the group's shared MCP, mounted into that run); everyone else gets the read-only shared route.
+      // R13: a read-only Agent answers everyone — group or direct, member or outsider — on the shared read route: no account, no park,
+      // no login link, no task. This is decided before (and instead of) the sender-based routing below.
+      const agentReadOnly = (channelAgent ?? this.#registry.resolveInstallationAgent(installation))?.readOnly === true;
+      const senderProbe = trustedChannel && !agentReadOnly && !sharedOnlyGroup ? decidePrivateTaskIntake({
         event: { ...event, messageType: "text", attachments: [], text: event.text.trim() || "[附件]" },
         hostAccountId: this.#privateTaskIntake!.hostAccountId, installationId: installation.installationId,
         agentId: channelAgent!.agentId, agentRevision: channelAgent!.revision, clientId: event.recipientClientId!,
         receiverRobotCode: event.recipientRobotCode,
       }) : null;
-      const probeSource = capabilitySourceOf(installation);
-      const senderContext = senderProbe?.action === "submit"
-        ? await this.#privateTaskIntake?.port.inspectSender?.(probeSource === null ? senderProbe.input : { ...senderProbe.input, capabilitySource: probeSource }) ?? null : null;
-      // Group-shared read-only tools may make a request answerable publicly; the classifier only sees their names.
-      const sharedEntries = trustedChannel && event.provider === "dingtalk" && event.conversationKind === "group" && event.mentioned
+      let routeDecision: { route: "self_task" | "shared_read"; reason: RouteReason } | null = null;
+      // The sender context the routing probe already obtained (undefined: not asked); reused for the personal memory scope.
+      let inspectedSender: ChannelSenderContext | null | undefined;
+      if (agentReadOnly) {
+        routeDecision = { route: "shared_read", reason: "agent_read_only" };
+        trace.step("route.decided", "已确定处理路径", { route: routeDecision.route, reason: routeDecision.reason, publicReadConversation: (trustedChannel || agentReadOnly) && routeDecision.route === "shared_read", agentReadOnly });
+      } else if (sharedOnlyGroup) {
+        routeDecision = { route: "shared_read", reason: "group_shared_only" };
+        trace.step("route.decided", "已确定处理路径", { route: routeDecision.route, reason: routeDecision.reason, publicReadConversation: (trustedChannel || agentReadOnly) && routeDecision.route === "shared_read", agentReadOnly });
+      } else if (trustedChannel) {
+        if (privateQuestionReply) routeDecision = { route: "self_task", reason: "sender_registered" };
+        // No identity to run as (not mentioned, no corp/connection facts): the message keeps the shared read-only route, which also retains
+        // it as room context; a conversation that only runs private tasks gets the intake's own answer (a silent drop or its refusal text).
+        else if (senderProbe?.action !== "submit") routeDecision = { route: installation.taskMode === "private_task" ? "self_task" : "shared_read", reason: "sender_open" };
+        else {
+          let inspected: ChannelSenderContext | null = null;
+          try { inspected = await this.#privateTaskIntake?.port.inspectSender?.(senderProbe.input) ?? null; } catch { inspected = null; }
+          inspectedSender = inspected;
+          // Fail closed: a sender the host could not vouch for (no inspector wired, timeout) is an open sender, never a task.
+          const reason: RouteReason = inspected === null ? "sender_open" : inspected.selfRoute ?? (inspected.bound ? "sender_registered" : "sender_open");
+          const canRunAsSelf = reason === "sender_registered" || reason === "sender_provisionable";
+          routeDecision = { route: canRunAsSelf ? "self_task" : "shared_read", reason };
+        }
+        trace.step("route.decided", "已确定处理路径", { route: routeDecision.route, reason: routeDecision.reason, publicReadConversation: (trustedChannel || agentReadOnly) && routeDecision.route === "shared_read", agentReadOnly });
+      }
+      const sharedEntries = (routeDecision?.route === "shared_read" && event.provider === "dingtalk" && event.conversationKind === "group" && event.mentioned
         && installation.state === "active" && installation.enabled
-        ? currentSharedEntries(this.#sharedMcp, this.#paths, installation) : [];
-      const configuredShared = trustedChannel && event.conversationKind === "group" && isMcpGroupShareMode(installation.groupShareMode)
-        ? installation.sharedMcp : [];
-      const intentSkills = trustedChannel ? this.#resolveSkillLayers({ agent: channelAgent!, installation, event, publicReadConversation: true, chatPushIntent: false }) : null;
-      const channelIntent = trustedChannel && !privateQuestionReply ? await classifyChannelIntent(this.#runtime, {
-        inboxId: inbox.inboxId,
-        modelId: channelAgent!.modelId,
-        message: event.text,
-        ...(senderContext === null ? {} : { senderContext }),
-        ...(configuredShared.length === 0 ? {} : { sharedTools: sharedToolsSummary(configuredShared) }),
-        sharedSkills: intentSkills?.extraSkillScope?.refs.filter(ref => ref.origin === "group_grant").map(ref => ref.name) ?? [],
-        context: recentConversationContext(intentWorkspace, this.#pathPolicy(installation), inbox.inboxId,
-          intentWorkspace?.memory().learningSnapshot({ limit: 12, excludeInboxId: inbox.inboxId }).messages),
-      }) : "personal_operation";
-      if (channelIntent === "unavailable") {
-        throw new RuntimeHostError("channel_intent_unavailable", "channel_intent_unavailable", false);
+        ? currentSharedEntries(this.#sharedMcp, this.#paths, installation) : [])
+        // R13: a read-only Agent's shared layer carries read tools only (writes would need a confirmation it can never ask for).
+        .map((entry) => agentReadOnly ? { ...entry, tools: entry.tools.filter((tool) => tool.access === "read") } : entry)
+        .filter((entry) => entry.tools.length > 0);
+      if (trustedChannel && event.provider === "dingtalk" && event.conversationKind === "group" && event.mentioned && installation.state === "active" && installation.enabled
+        && this.#sharedMcp?.onFingerprintStale !== undefined && installation.shareSource?.mcp.some((entry) => entry.tools.some((tool) => tool.confirmedLevel !== "read")) === true) {
+        const stale = staleSharedServerIds(this.#sharedMcp, this.#paths, installation);
+        if (stale.length > 0) { try { this.#sharedMcp.onFingerprintStale(installation, stale); } catch { /* the legacy path still drops the stale entry */ } }
       }
-      // mcp_shared_only: a group message never becomes a private task. Classification still runs above (it
-      // assembles context and keeps the shared-tools rules honest), but a personal request's route ends at
-      // the shared run, which answers honestly instead of guiding anyone to binding or a private task.
-      const sharedOnlyGroup = trustedChannel && event.conversationKind === "group" && installation.groupShareMode === "mcp_shared_only";
-      const publicReadConversation = trustedChannel && !privateQuestionReply && (sharedOnlyGroup || channelIntent !== "personal_operation");
-      if (channelIntent === "shared_operation" && configuredShared.length !== sharedEntries.length) {
-        throw new RuntimeHostError("shared_capability_unavailable", "shared_capability_unavailable", false);
-      }
-      // Classify the requested operation independently of the installation mode.
-      // The public route has only shared read authority; personal actions retain identity checks.
+      const publicReadConversation = (trustedChannel || agentReadOnly || sharedOnlyGroup) && routeDecision?.route === "shared_read";
       if (channelConversation && !publicReadConversation) {
         const channelAgent = this.#registry.resolveInstallationAgent(installation);
         if (!installation.enabled || channelAgent === null || !channelAgent.enabled) {
           this.#registry.completeInbox(inbox.inboxId);
           return;
         }
-        await this.#handlePrivateTaskInbox(inbox, installation, channelAgent, now);
+        await this.#handlePrivateTaskInbox(inbox, installation, channelAgent, now, trace);
         return;
       }
 
       // M1-e forget branch: an unaccepted freeze from an older forget epoch is dropped.
-      const replayStore = this.#workspaces?.open(installation);
+      const installationStore = this.#workspaces?.open(installation);
+      // S5b-2b: a bound owner's DM keeps its memory in the owner x agent store (feature `personal-memory`); everything else is unchanged.
+      const personalScope = await this.#personalMemoryScope(event, installation, channelAgent ?? this.#registry.resolveInstallationAgent(installation), trustedChannel, inspectedSender);
+      const personalStore = this.#openPersonalStore(personalScope, installation, installationStore, trace);
+      if (event.conversationKind === "direct" && this.#personalMemory !== undefined && featureEnabled("personal-memory")) {
+        trace.step("memory.scope", "记忆范围", { scope: personalStore === undefined ? "installation" : "personal", bound: personalScope !== null });
+      }
+      const replayStore = personalStore ?? installationStore;
       const replayEpoch = replayStore?.memory().forgetEpoch();
       // Codex N1: recovery binds the manifest (mode C step 5) here, with a
       // port over the frozen rows, so an inbox that ends early below (Agent or
@@ -828,11 +959,13 @@ export class Dispatcher {
         return;
       }
       if (!publicReadConversation && installation.taskMode === "private_task" && admission === null) {
-        await this.#handlePrivateTaskInbox(inbox, installation, agent, now);
+        await this.#handlePrivateTaskInbox(inbox, installation, agent, now, trace);
         return;
       }
-      const workspace = this.#workspaces?.open(installation);
-      workspace?.retainInboundMessage({
+      const workspace = installationStore;
+      // Memory lives in `memoryStore`; the installation workspace keeps the conversation (session continuity, replay).
+      const memoryStore = personalStore ?? workspace;
+      const inboundMessage = {
         inboxId: inbox.inboxId,
         messageType: event.messageType,
         actorId: event.senderId,
@@ -846,10 +979,15 @@ export class Dispatcher {
           (event.conversationKind === "direct" ||
             event.mentioned ||
             installation.replyMode !== "mention_only"),
-        actorKind: humanTriggeredEvent(event) ? "human" : event.senderKind === "bot" ? "bot" : "unknown",
-      });
-      const dynamic = workspace === undefined || roomPrompt !== null ? null : new DynamicKnowledgeService(workspace);
-      if (admission === null && dynamic !== null && workspace !== undefined && humanTriggeredEvent(event)) {
+        actorKind: humanTriggeredEvent(event) ? "human" as const : event.senderKind === "bot" ? "bot" as const : "unknown" as const,
+      };
+      workspace?.retainInboundMessage(inboundMessage);
+      // DM has only the owner and the bot: the owner's message is also retained in the personal store, the provenance of what is learned there.
+      if (personalStore !== undefined && humanTriggeredEvent(event)) personalStore.retainInboundMessage(inboundMessage);
+      // R13: with `group-memory` off there is no memory lifecycle, observer, candidates or 「记住/忘记」 commands in the conversation.
+      // The personal store is the person's own memory, not the group's: it needs only `personal-memory`.
+      const dynamic = memoryStore === undefined || roomPrompt !== null || (personalStore === undefined && !featureEnabled("group-memory")) ? null : new DynamicKnowledgeService(memoryStore);
+      if (admission === null && dynamic !== null && memoryStore !== undefined && humanTriggeredEvent(event)) {
         // M3: the one human of a direct chat is its steward; in a group only
         // registered stewards are. Operators never act from a message.
         const stewards = new Set(this.#registry.listMemoryStewards(installation.installationId).map(row => row.actorId));
@@ -857,24 +995,30 @@ export class Dispatcher {
         const control = dynamic.handleControl(event.text, now, event.senderId, memoryRole, stewards);
         const command = control.handled
           ? control
-          : handleMemoryCommand(workspace, {
+          : handleMemoryCommand(memoryStore, {
             text: event.text, senderId: event.senderId, now, role: memoryRole, inboxId: inbox.inboxId, stewards,
             installationKind: event.conversationKind === "direct" ? "direct" : "group",
           });
         if (command.handled) {
           this.#enqueuePlain(inbox, command.message, now);
-          workspace.retainAssistantMessage({
+          const controlMessage = {
             runtimeRunId: `control:${inbox.inboxId}`,
             actorId: agent.agentId,
             actorDisplayName: agent.displayName,
             text: command.message,
             recordedAt: now,
-            messageType: "control",
-            // Host-rendered control text: current epoch, with C5 references.
-            sourceForgetEpoch: workspace.memory().forgetEpoch(),
-            memoryRefs: command.memoryRefs,
-          });
-          workspace.markInboundMessageReplied(inbox.inboxId);
+            messageType: "control" as const,
+          };
+          // Host-rendered control text: current epoch, with C5 references (the refs name entries of `memoryStore`).
+          memoryStore.retainAssistantMessage({ ...controlMessage, sourceForgetEpoch: memoryStore.memory().forgetEpoch(), memoryRefs: command.memoryRefs });
+          if (personalStore !== undefined) workspace?.retainAssistantMessage({ ...controlMessage, sourceForgetEpoch: workspace.memory().forgetEpoch() });
+          // M3: the receipt's copy in the installation workspace has its own message id; record the link in the personal store so a
+          // later forget keeps that copy out of the context after the personal-side receipt rows are gone.
+          if (personalStore !== undefined && command.memoryRefs.length > 0) {
+            personalStore.memory().recordDisclosure(command.memoryRefs, { installationId: installation.installationId, inboxId: inbox.inboxId, runtimeRunId: controlMessage.runtimeRunId });
+          }
+          workspace?.markInboundMessageReplied(inbox.inboxId);
+          personalStore?.markInboundMessageReplied(inbox.inboxId);
           this.#registry.completeInbox(inbox.inboxId);
           return;
         }
@@ -996,22 +1140,49 @@ export class Dispatcher {
 
       // A clarification reply belongs to the suspended foreground Run. A new
       // intake can mistake the short answer for a different coding task.
-      const hasPendingForegroundQuestion = roomPrompt === null && (await this.#runtime.hasPendingQuestion?.(
-        conversationSessionScopeId(installation.installationId, event.senderId) + (publicReadConversation ? ":public-read" : ""),
+      const publicReadSuffix = publicReadConversation ? ":public-read" : "";
+      const groupShared = this.#groupSessionShared(event);
+      const sharedScopeId = conversationSessionScopeId(installation.installationId, event.senderId, event.conversationKind, groupShared) + publicReadSuffix;
+      // A replayed inbox keeps the session its frozen admission recorded, never the recomputed key.
+      let sessionScopeId = admission !== null ? admission.sessionScopeId : sharedScopeId;
+      let hasPendingForegroundQuestion = roomPrompt === null && (await this.#runtime.hasPendingQuestion?.(
+        sessionScopeId,
         inbox.inboxId,
         // L3: a pre-forget session's pending question no longer counts.
-        workspace?.memory().forgetEpoch(),
+        memoryStore?.memory().forgetEpoch(),
+        event.senderId,
       ) ?? false);
+      if (roomPrompt === null) {
+        const questionMatch = this.#runtime.takeQuestionMatch?.(inbox.inboxId);
+        if (questionMatch !== undefined) trace?.step("question.match", "待答问题匹配", { ...questionMatch, scope: scopeKind(sessionScopeId, installation.installationId) });
+      }
+      // Transition in both directions (merge and rollback): the other group key is consulted read-only, after the primary one.
+      // The reply is submitted to that session; nothing new is ever started there. Ownership is the Run's asker (M1).
+      if (roomPrompt === null && !hasPendingForegroundQuestion && admission === null && event.conversationKind === "group") {
+        const alternate = groupShared
+          ? { scopeId: legacySenderSessionScopeId(installation.installationId, event.senderId) + publicReadSuffix, kind: "legacy_sender" as const }
+          : { scopeId: `${installation.installationId}:foreground${publicReadSuffix}`, kind: "shared_alternate" as const };
+        if (alternate.scopeId !== sessionScopeId &&
+          (await this.#runtime.hasPendingQuestion?.(alternate.scopeId, inbox.inboxId, memoryStore?.memory().forgetEpoch(), event.senderId) ?? false)) {
+          sessionScopeId = alternate.scopeId;
+          hasPendingForegroundQuestion = true;
+          const alternateMatch = this.#runtime.takeQuestionMatch?.(inbox.inboxId);
+          trace?.step("question.match", "待答问题匹配", { ...(alternateMatch ?? { matched: true }), scope: alternate.kind });
+        } else {
+          this.#runtime.takeQuestionMatch?.(inbox.inboxId);
+        }
+      }
+      // The shared group session is always addressed with its ceiling, also when a rolled-back deployment answers into it.
+      const sessionConcurrency = event.conversationKind === "group" && sessionScopeId === `${installation.installationId}:foreground${publicReadSuffix}` &&
+          (groupShared || hasPendingForegroundQuestion || (admission !== null && event.senderId.trim() !== ""))
+        ? GROUP_SESSION_MAX_PARALLEL_RUNS : undefined;
       // The suspended Run already owns its original images. A text answer must
       // not look like a fresh upload to the text-only question reply RPC.
       const foregroundAttachments = hasPendingForegroundQuestion &&
           (event.attachments ?? []).length === 0
         ? []
         : inboundAttachments;
-      if (!publicReadConversation && admission === null && event.provider !== "chat" && agent.capabilityPacks.includes("coding") && !hasPendingForegroundQuestion) {
-        if (this.#intake === null) {
-          throw new Error("coding-capable intake requires installation workspaces");
-        }
+      if (!publicReadConversation && admission === null && event.provider !== "chat" && featureEnabled("coding-pipeline") && this.#intake !== null && !hasPendingForegroundQuestion) {
         if (workspace === undefined) {
           throw new Error("coding-capable intake requires an installation workspace");
         }
@@ -1239,9 +1410,9 @@ export class Dispatcher {
       // M4: group-memory retrieval is searched on its own and frozen per
       // submission (MEMORY_RETRIEVAL); the knowledge section is static only.
       let memoryRetrievalIds: string[] = [];
-      if (workspace !== undefined && roomPrompt === null && isKnowledgeQuestion(event.text)) {
+      if (memoryStore !== undefined && roomPrompt === null && (personalStore !== undefined || featureEnabled("group-memory")) && isKnowledgeQuestion(event.text)) {
         try {
-          memoryRetrievalIds = new KnowledgeRetriever(workspace, { sources: "dynamic" })
+          memoryRetrievalIds = new KnowledgeRetriever(memoryStore, { sources: "dynamic" })
             .search(event.text, { inboxId: inbox.inboxId, trace: false }).hits.map((hit) => hit.segmentId);
         } catch {
           memoryRetrievalIds = [];
@@ -1302,32 +1473,49 @@ export class Dispatcher {
         pathPolicy: answerPolicy,
         titlePathPolicy: this.#pathPolicy(installation),
       });
-      await delivery.start();
+      try {
+        await delivery.start();
+        trace.step("channel.delivered", "流式卡片已创建", { kind: "stream" });
+      } catch (error) {
+        trace.step("channel.delivery_failed", "流式卡片创建失败", { kind: "stream", code: traceFailure(error).code }, "error");
+        throw error;
+      }
 
       if (run === null || run.status === "running") {
         // L4 step 1: every message-derived context is read at one forget
         // epoch n in a single read transaction and filtered by L2.
         const assembleForeground = () => {
+          // M3: a bound owner's DM also keeps an installation copy of the chat (request, receipt, answer). What the personal
+          // store forgot is removed from that copy too; its exclusions are read first (two databases cannot share one transaction).
+          const alsoExclude = personalStore === undefined ? undefined : personalStore.memory().sourceExclusions();
           const snapshot = roomPrompt === null && workspace !== undefined
             ? workspace.readConsistent(() => {
                 const memory = workspace.memory();
-                const recent = memory.learningSnapshot({ limit: 12, excludeInboxId: inbox.inboxId });
-                const coding = memory.learningSnapshot({ limit: 8, where: "coding_context" });
+                const recent = memory.learningSnapshot({ limit: 12, excludeInboxId: inbox.inboxId, ...(alsoExclude === undefined ? {} : { alsoExclude }) });
+                const coding = memory.learningSnapshot({ limit: 8, where: "coding_context", ...(alsoExclude === undefined ? {} : { alsoExclude }) });
                 const unanswered = workspace.listUnansweredRequestMessages({
                   limit: UNANSWERED_REQUEST_LIMIT,
                   notBefore: Math.max(0, now - UNANSWERED_REQUEST_WINDOW_MS),
                   excludeInboxId: inbox.inboxId,
-                }).filter((request) => !recent.excluded.has(request.messageId));
+                }).filter((request) => !recent.excluded.has(request.messageId)
+                  && !(alsoExclude?.inboxIds.has(request.inboxId ?? "") ?? false)
+                  && !(alsoExclude?.messageIds.has(request.messageId) ?? false));
                 return { epoch: recent.epoch, recent: recent.messages, coding: coding.messages, unanswered };
               })
             : null;
+          // The forget epoch is the memory store's: the personal store's own for a bound owner's DM (read before its rows are listed).
+          const memoryEpoch = alsoExclude === undefined ? null : alsoExclude.epoch;
           return {
-            epoch: snapshot?.epoch ?? null,
-            recent: roomPrompt === null ? recentConversationContext(
+            epoch: snapshot === null ? null : memoryEpoch ?? snapshot.epoch,
+            recentWindow: roomPrompt === null ? recentConversationWindow(
               workspace,
               this.#pathPolicy(installation),
               inbox.inboxId,
               snapshot?.recent,
+            ) : { text: null, messages: [] },
+            recentDeduped: roomPrompt === null ? this.#dedupedRecentWindow(
+              workspace, installation, inbox.inboxId, snapshot?.recent,
+              sessionScopeId,
             ) : null,
             coding: roomPrompt === null ? mainAgentCodingContext(
               workspace,
@@ -1344,48 +1532,37 @@ export class Dispatcher {
             // rendered by the host from the frozen rows at submission time.
             // Completion-only Chat runs have no Runtime admission to freeze
             // against: they keep only the sender's settings template.
-            memberSettings: roomPrompt === null && workspace !== undefined && event.provider === "chat"
+            memberSettings: roomPrompt === null && workspace !== undefined && event.provider === "chat" && featureEnabled("group-memory") && personalStore === undefined
               ? memberSettingsInstruction(workspace, event.senderId)
               : null,
-            memory: roomPrompt === null && workspace !== undefined && event.provider !== "chat"
-              ? new ForegroundMemoryInjection(workspace.memoryInjections(), planForegroundMemory({
-                entries: workspace.memory().listVisible(now, ["active"]),
-                retrieval: memoryRetrievalIds.map((id) => workspace.memory().get(id)).filter((entry) => entry !== null),
+            memory: roomPrompt === null && memoryStore !== undefined && event.provider !== "chat" && (personalStore !== undefined || featureEnabled("group-memory"))
+              ? new ForegroundMemoryInjection(memoryStore.memoryInjections(), planForegroundMemory({
+                entries: memoryStore.memory().listVisible(now, ["active"]),
+                retrieval: memoryRetrievalIds.map((id) => memoryStore.memory().get(id)).filter((entry) => entry !== null),
                 senderId: event.senderId,
                 now,
               }))
               : null,
           };
         };
-        const codingWorkspace = installation.codingWorkspaceId === null
-          ? null
-          : this.#registry.getCodingWorkspace(installation.codingWorkspaceId);
         const authority = conversationRunAuthority({
           localExecutionDisabled: this.#localExecutionDisabled,
-          // Multi-repository installations keep the run a coding run instead of
-          // collapsing it to an unbound read-only session that resolves no MCP
-          // servers; the run anchors on the default binding through
-          // repositoryScopeMembers below.
-          hasCoding: !publicReadConversation && event.provider !== "chat" && agent.capabilityPacks.includes("coding"),
-          codingWorkspaceRoot: codingWorkspace !== null && codingWorkspace.enabled
-            ? codingWorkspace.rootPath
-            : null,
+          mayWrite: !publicReadConversation && event.provider !== "chat",
+          codingWorkspaceRoot: null,
         });
-        const publicRepositories = publicReadConversation ? installation.repositoryBindings.flatMap(binding => {
-          const repository = this.#registry.getCodingWorkspace(binding.codingWorkspaceId);
-          return repository?.enabled ? [{ repositoryId: repository.codingWorkspaceId, rootPath: repository.rootPath, accessMode: "read_only" as const }] : [];
-        }) : [];
-        // Unbound conversation with a coding Agent: its configured working directories are the run scope.
+        // R12: repositories are not configuration; the Agent's configured working directories are the run scope.
         let agentWorkspaceScope: AgentWorkspaceRunScope | null = null;
         if (
-          this.#paths !== undefined && codingWorkspace === null && installation.repositoryBindings.length === 0 &&
-          event.provider !== "chat" && agent.kind === "local" && agent.capabilityPacks.includes("coding") &&
+          this.#paths !== undefined &&
+          event.provider !== "chat" && agent.kind === "local" &&
           !this.#localExecutionDisabled && !publicReadConversation
         ) {
           try {
             const decision = workspaceWriteDecision(this.#paths);
             ensureAgentWorkspaces(this.#paths, agent);
             agentWorkspaceScope = agentWorkspaceRunScope(this.#paths, agent, decision);
+            // R12: the managed gitconfig also lives next to the checkouts (best effort; the process-wide policy is set at Runtime start).
+            if (agentWorkspaceScope.writeAllowed) ensureAgentGitConfig(this.#paths, agent.agentId);
           } catch (error) {
             if (!this.#workspaceWarned.has(agent.agentId)) {
               this.#workspaceWarned.add(agent.agentId);
@@ -1393,20 +1570,6 @@ export class Dispatcher {
             }
           }
         }
-        // Multi-repository aggregate anchor: the foreground run binds to the
-        // default repository and carries every enabled member, so read-only
-        // MCP tools and cross-repository reads resolve through the same
-        // registered scope the background coding run already uses. Single-
-        // binding runs keep their exact legacy shape (single root, or the
-        // fenced read-only scope at submission below).
-        const repositoryScopeMembers = !publicReadConversation && installation.repositoryBindings.length >= 2
-          ? installation.repositoryBindings.flatMap(binding => {
-            const repository = this.#registry.getCodingWorkspace(binding.codingWorkspaceId);
-            return repository?.enabled
-              ? [{ repositoryId: repository.codingWorkspaceId, rootPath: repository.rootPath, accessMode: binding.accessMode }]
-              : [];
-          })
-          : null;
         if (this.#admitInbox?.(inbox.inboxId) === false) return;
         const savedFiles = workspace === undefined ? null : readInboundFiles(workspace.paths.root, inbox.inboxId);
         let result: Awaited<ReturnType<RuntimePort["run"]>> | undefined;
@@ -1424,20 +1587,80 @@ export class Dispatcher {
             inboxId: inbox.inboxId, authority,
             conversation: { connectionId: event.connectionId, conversationId: event.conversationId, senderDisplayName: event.senderDisplayName, inboundTransportEventId: event.transportEventId },
             getInstallation: (id) => this.#registry.getInstallation(id),
+            onRoute: (line) => { const step = toolRouteStep(line); trace?.step("tool.route", step.title, step.detail, step.level); },
           });
-        }
-        if (channelIntent === "shared_operation" && sharedRun === null) {
-          throw new RuntimeHostError("shared_capability_unavailable", "shared_capability_unavailable", false);
         }
         // Skills beyond the Agent's own selection: the owner's library (platform root library, or the worker's own tenant) and,
         // in the root process only, skill grants for this group installation. The authority is used for resolution only.
         const skillLayers = this.#resolveSkillLayers({ agent, installation, event, publicReadConversation, chatPushIntent: chatPushIntent !== null });
+        // One web-access decision per run; it is traced here (effective value and where it came from).
+        const webAccess: WebAccessResolution = chatPushIntent === null ? this.#resolveRunWebAccess(installation, agent.readOnly) : { effective: false, source: "settings" };
+        const runCapabilities: readonly RuntimeCapability[] = publicReadConversation ? ["read"] : agentWorkspaceScope?.requestedCapabilities ?? authority.requestedCapabilities;
+        const runTrace = trace;
+        runTrace.step("run.identity", "运行身份范围", {
+          requestedCapabilities: [...runCapabilities], hasAgentWorkspaceScope: agentWorkspaceScope !== null,
+          writeAllowed: runCapabilities.includes("write"), sharedIdentity: sharedRun !== null || (installation.shareSource != null && publicReadConversation),
+        });
+        // Text-wording guards come only from the trusted installation record; Chat (no installation) never sends them.
+        const textGuards = event.provider === "chat" ? null : installation.textGuards;
+        runTrace.step("guards.source", "文本守卫来源", {
+          source: "installation", installationId: installation.installationId, revision: installation.revision,
+          enabled: textGuards === null ? [] : enabledTextGuards(textGuards),
+        });
+        runTrace.step("authority.resolved", "运行身份已确定", authorityDetail(this.#runAuthority(installation, event)) as unknown as Record<string, unknown>);
+        runTrace.step("run.prepared", "运行已准备", {
+          model: agent.modelId,
+          requestedMode: "general",
+          accessMode: runCapabilities.includes("write") ? "controlled_write" : "read_only",
+          web_access: { effective: webAccess.effective, source: webAccess.source },
+          skills: filterRunSkills(agent.skills, normalizeRunPolicy(installation.runPolicy)).map(skill => skill.name),
+          ingress_policy: { skill_mode: installation.runPolicy?.skillMode ?? "inherit", prompt_configured: !!installation.runPolicy?.extraPrompt.trim() },
+          capabilities: runCapabilities,
+          workspace: { dirs: agentWorkspaceScope?.directories.length ?? 0, write: runCapabilities.includes("write") },
+          ...(agent.readOnly ? { read_only: true } : {}),
+          shared_skill_refs: skillLayers?.extraSkillScope?.refs.length ?? 0,
+          mcp_servers: sharedRun?.serverIds ?? [],
+          knowloom_kbs: chatPushIntent === null ? agent.knowloomKbs.length : 0,
+        });
+        // Shared MCP is configured for this group but could not be mounted (credentials gone, source unreachable, mount failure): say so
+        // instead of answering as if the tools never existed.
+        const sharedUnavailable = publicReadConversation && sharedRun === null && event.conversationKind === "group" && installation.sharedMcp.length > 0;
+        if (sharedUnavailable) runTrace.step("mcp.shared_unavailable", "群共享 MCP 暂不可用，本次运行未挂载", { configured: installation.sharedMcp.length, valid: sharedEntries.length }, "warn");
+        if (sharedRun !== null) runTrace.step("mcp.attached", "已接入群共享 MCP 服务", { count: sharedRun.serverIds.length, servers: sharedRun.serverIds, write_enabled: sharedRun.grant.servers.some(server => !server.readOnly) });
+        runTrace.commit();
         try {
           for (let assembly = 0; result === undefined; assembly += 1) {
             const foreground = assembleForeground();
-            const recentConversationInstruction = foreground.recent;
+            const recentConversationInstruction = foreground.recentWindow.text;
             const codingContextInstruction = foreground.coding;
             const unansweredInstruction = foreground.unanswered;
+            // Named instruction blocks (the ContextManifest assembly contract): stable prefix first, per-Run suffix last;
+            // `instructions` is their text in that order and RuntimeHost rebuilds it from the blocks.
+            const namedBlocks: Array<{ name: string; text: string }> = [
+              { name: "agent_instructions", text: agent.instructions },
+              ...(chatPushIntent === null && installation.webAccess === "off" ? [{ name: "ingress_web_off", text: INGRESS_WEB_OFF_INSTRUCTION }] : []),
+              ...(chatPushIntent === null && runPolicyInstruction(normalizeRunPolicy(installation.runPolicy)) !== null ? [{ name: "ingress_run_policy", text: runPolicyInstruction(normalizeRunPolicy(installation.runPolicy))! }] : []),
+              ...(publicReadConversation ? [{ name: "public_read_notice", text: "当前为共享会话的只读问答：知识库问答和读取已绑定的共享代码仓库不需要注册或绑定个人帐号。你可以使用本轮提供的只读工具核对代码后回答。不得修改文件、运行命令或使用个人插件凭据；需要这些操作时，明确说明本轮具体的能力限制，请用户明确提出使用个人账号的后续请求；不要断言用户没有连接账号。不要将普通知识或代码问题引导到帐号绑定。" }, { name: "public_read_scope", text: sharedOnlyGroup ? "本群为仅共享群：群内消息不会创建个人任务，也不会使用或绑定成员的个人账号能力。仅使用本群已授权的共享 MCP 工具；共享范围不足时在原群说明缺少的能力和需要的授权，不要要求成员注册或绑定，不要静默切换个人帐号或改发私聊，也不要承诺稍后执行。" : agentReadOnly ? SHARED_READ_AGENT_READ_ONLY_SENTENCE : event.conversationKind === "group" ? SHARED_READ_GROUP_SENTENCE : SHARED_READ_DIRECT_SENTENCE }] : []),
+              ...(agentWorkspaceScope === null ? [] : [{ name: "agent_workspace", text: agentWorkspaceInstruction(agentWorkspaceScope, { gitHosts: effectiveGitHosts(this.#paths!), taskId: inbox.inboxId }) }]),
+              ...this.#workbenchInstructions(event, agent).map((text) => ({ name: "workbench", text })),
+              ...(sharedRun === null ? [] : [{ name: "shared_mcp", text: sharedRun.instruction }]),
+              ...(sharedUnavailable ? [{ name: "shared_mcp_unavailable", text: SHARED_MCP_UNAVAILABLE_SENTENCE }] : []),
+              ...(skillLayers === null ? [] : [{ name: "skill_layers", text: skillLayers.awareness }]),
+              ...(knowledgeInstruction === null ? [] : [{ name: "knowledge", text: knowledgeInstruction }]),
+              ...(recentConversationInstruction === null ? [] : [{ name: "recent_conversation", text: recentConversationInstruction }]),
+              ...(codingContextInstruction === null ? [] : [{ name: "coding_context", text: codingContextInstruction }]),
+              ...(unansweredInstruction === null ? [] : [{ name: "unanswered_requests", text: unansweredInstruction }]),
+              ...(foreground.memory === null ? [] : [{ name: "memory_sections_slot", text: MEMORY_SECTIONS_SLOT }]),
+              ...(foreground.memberSettings === null ? [] : [{ name: "member_settings", text: foreground.memberSettings }]),
+              ...(authority.repositoryRoot === undefined &&
+                !(agentWorkspaceScope?.requestedCapabilities.includes("write") ?? false) ? [] : [{ name: "authorized_coding_autonomy", text: AUTHORIZED_CODING_AUTONOMY }]),
+              ...(foregroundAttachments.length > 0 && (event.attachments ?? []).length === 0
+                ? [{ name: "foreground_attachments_note", text: "本次附带的图像是同一发送者在本会话最近发送的历史图片，用于支持追问；不是本条消息新上传的图片。结合当前问题和文字历史阅读原图，不要声称用户本轮重新发送了图片。" }]
+                : []),
+              roomPrompt !== null ? { name: "room_prompt", text: roomPrompt.instruction } : { name: "conversation_identity", text: conversationIdentityInstruction(event, agent) },
+              ...(roomPrompt !== null ? [] : [{ name: "sender_identity", text: senderIdentityInstruction(event) }]),
+            ];
+            const instructionBlocks = orderInstructionBlocks(namedBlocks.map((block) => instructionBlock(block.name, block.text)));
             try {
               const execute = (pluginResources?: import("../executor/plugin-resources.ts").PreparedPluginRunResources) => this.#runtime.run(
                 {
@@ -1471,10 +1694,8 @@ export class Dispatcher {
                   // A push-intent turn needs a Runtime run for its one tool;
                   // every other Chat turn stays completion-only.
                   ...(event.provider === "chat" && chatPushIntent === null ? { chatIsolation: true } : {}),
-                  sessionScopeId: conversationSessionScopeId(
-                    installation.installationId,
-                    event.senderId,
-                  ) + (publicReadConversation ? ":public-read" : ""),
+                  sessionScopeId,
+                  ...(sessionConcurrency === undefined ? {} : { sessionConcurrency }),
                   workspaceId: installation.workspaceId,
                   instructionRevision: agent.revision,
                   agentId: agent.agentId,
@@ -1483,10 +1704,11 @@ export class Dispatcher {
                     installationId: installation.installationId,
                   },
                   // A push-intent turn carries no Agent Skills, knowledge bases or web access.
-                  skills: chatPushIntent === null ? agent.skills : [],
+                  skills: chatPushIntent === null ? filterRunSkills(agent.skills, normalizeRunPolicy(installation.runPolicy)) : [],
                   ...(skillLayers?.extraSkillScope == null ? {} : { extraSkillScope: skillLayers.extraSkillScope }),
                   ...(skillLayers?.groupSkillInstall == null ? {} : { groupSkillInstall: skillLayers.groupSkillInstall }),
-                  requestedCapabilities: publicReadConversation ? ["read"] : agentWorkspaceScope?.requestedCapabilities ?? authority.requestedCapabilities,
+                  requestedCapabilities: runCapabilities,
+                  ...(textGuards === null || enabledTextGuards(textGuards).length === 0 ? {} : { textGuards }),
                   ...(agentWorkspaceScope !== null ? {
                     repositoryRoot: agentWorkspaceScope.repositoryRoot,
                     defaultRepositoryId: agentWorkspaceScope.defaultRepositoryId,
@@ -1494,44 +1716,11 @@ export class Dispatcher {
                   } : authority.repositoryRoot === undefined
                     ? {}
                     : { repositoryRoot: authority.repositoryRoot }),
-                  ...(authority.repositoryRoot !== undefined && repositoryScopeMembers !== null && codingWorkspace !== null ? {
-                    defaultRepositoryId: codingWorkspace.codingWorkspaceId,
-                    repositories: repositoryScopeMembers,
-                  } : {}),
-                  ...(authority.repositoryRoot !== undefined && repositoryScopeMembers === null && codingWorkspace !== null &&
-                    installation.repositoryBindings[0]?.accessMode === "read_only" ? {
-                      defaultRepositoryId: codingWorkspace.codingWorkspaceId,
-                      repositories: [{ repositoryId: codingWorkspace.codingWorkspaceId, rootPath: codingWorkspace.rootPath, accessMode: "read_only" as const }],
-                    } : {}),
-                  ...(publicReadConversation ? {
-                    ...(publicRepositories.length ? { repositoryRoot: publicRepositories[0]!.rootPath, defaultRepositoryId: publicRepositories[0]!.repositoryId, repositories: publicRepositories } : {}),
-                  } : {}),
-                  instructions:
-                    [
-                      agent.instructions,
-                      ...(publicReadConversation ? ["当前为共享会话的只读问答：知识库问答和读取已绑定的共享代码仓库不需要注册或绑定个人帐号。你可以使用本轮提供的只读工具核对代码后回答。不得修改文件、运行命令或使用个人插件凭据；需要这些操作时，明确说明本轮具体的能力限制，请用户明确提出使用个人账号的后续请求；不要断言用户没有连接账号。不要将普通知识或代码问题引导到帐号绑定。"] : []),
-                      ...(publicReadConversation && senderContext !== null ? [
-                        `宿主核对的发起人能力目录（不包含凭据，不是执行授权）：${JSON.stringify(senderContext)}`,
-                        "bound=true 表示身份已经绑定，不要要求重新注册或绑定。services是此人当前个人服务状态，不是Agent所有者的账号。当前共享只读工具没有挂载个人凭据；若需使用目录里的个人服务，明确指出具体需要，请用户明确提出使用个人账号的后续请求。不要将没有挂载说成用户没有连接。能力目录只用于选择工具，不要向群主动披露个人账号状态。",
-                      ] : []),
-                      ...(sharedOnlyGroup ? ["本群为「仅共享」群：群内任何消息都不会创建个人任务，也不会使用或绑定任何成员的个人账号能力。需要个人账号数据或个人操作的请求（例如查询我的待办、登录我的账号、使用个人插件凭据），不要要求注册、绑定或安装个人插件，也不要声称稍后会执行；如实说明群内会话没有个人账号能力，并建议发起人改用私聊（单聊）向机器人提出。"] : []),
-                      ...(agentWorkspaceScope === null ? [] : [agentWorkspaceInstruction(agentWorkspaceScope)]),
-                      ...this.#workbenchInstructions(event, agent),
-                      ...(sharedRun === null ? [] : [sharedRun.instruction]),
-                      ...(skillLayers === null ? [] : [skillLayers.awareness]),
-                      ...(knowledgeInstruction === null ? [] : [knowledgeInstruction]),
-                      ...(recentConversationInstruction === null ? [] : [recentConversationInstruction]),
-                      ...(codingContextInstruction === null ? [] : [codingContextInstruction]),
-                      ...(unansweredInstruction === null ? [] : [unansweredInstruction]),
-                      ...(foreground.memory === null ? [] : [MEMORY_SECTIONS_SLOT]),
-                      ...(foreground.memberSettings === null ? [] : [foreground.memberSettings]),
-                      ...(authority.repositoryRoot === undefined &&
-                        !(agentWorkspaceScope?.requestedCapabilities.includes("write") ?? false) ? [] : [AUTHORIZED_CODING_AUTONOMY]),
-                      ...(foregroundAttachments.length > 0 && (event.attachments ?? []).length === 0
-                        ? ["本次附带的图像是同一发送者在本会话最近发送的历史图片，用于支持追问；不是本条消息新上传的图片。结合当前问题和文字历史阅读原图，不要声称用户本轮重新发送了图片。"]
-                        : []),
-                      roomPrompt?.instruction ?? conversationIdentityInstruction(event, agent),
-                    ],
+                  instructions: instructionBlocks.map((block) => block.text),
+                  instructionBlocks,
+                  sessionWindow: foreground.recentWindow.messages,
+                  askerSubjectId: event.senderId,
+                  recentConversation: { blockName: "recent_conversation", full: recentConversationInstruction, deduped: foreground.recentDeduped },
                   modelId: agent.modelId,
                   thinkingEffort: agent.thinkingEffort,
                   message: roomPrompt?.message ?? event.text,
@@ -1541,16 +1730,20 @@ export class Dispatcher {
                     : { attachments: foregroundAttachments }),
                   ...(savedFiles !== null && savedFiles.length > 0 ? { files: savedFiles } : {}),
                   knowloomKbs: chatPushIntent === null ? agent.knowloomKbs : [],
-                  webAccessEnabled: chatPushIntent === null ? installation.webAccessEnabled : false,
+                  webAccessEnabled: webAccess.effective,
                   ...(sharedRun === null ? {} : { externalMcp: sharedRun.grant }),
                   ...(foreground.memory === null ? {} : { memory: foreground.memory }),
-                  ...(foreground.epoch === null || workspace === undefined ? {} : {
-                    forgetEpoch: { expected: foreground.epoch, current: () => workspace.memory().forgetEpoch() },
-                    sessionGuard: (session: ForegroundSessionFacts) => this.#memorySessionGuard(workspace, session),
+                  ...(foreground.epoch === null || memoryStore === undefined ? {} : {
+                    forgetEpoch: { expected: foreground.epoch, current: () => memoryStore.memory().forgetEpoch() },
+                    sessionGuard: (session: ForegroundSessionFacts) => this.#memorySessionGuard(memoryStore, session),
                   }),
                 },
                 {
                   afterSequence: delivery.afterSequence,
+                  onEvent: (envelope) => { modelFailures.observe(String(envelope.type ?? ""), envelope.data); runTrace.runtimeEvent(envelope); },
+                  onContextManifest: (manifest) => runTrace.step("context.manifest", "上下文清单", { ...manifest, sessionWindow: { ...manifest.sessionWindow, messageIds: manifest.sessionWindow.messageIds.slice(0, 50) } }),
+                  onContextManifestRecordFailed: (info) => runTrace.step("context.manifest.record_failed", "上下文清单记录失败", { code: info.code, inboxId: info.inboxId }),
+                  onSessionDecision: (info) => runTrace.step("runtime.session", "会话决策", { decision: info.decision, reason: info.reason, ...(info.memoryChange === undefined ? {} : { memoryChange: info.memoryChange }), generation: info.generation, scope: scopeKind(sessionScopeId, installation.installationId), maxParallelRuns: info.maxParallelRuns }),
                   ...(this.#onRuntimeStarted === undefined ? {} : {
                     onStarted: (started: { runtimeSessionId: string; runtimeRunId: string }) => this.#onRuntimeStarted!(inbox.inboxId, started),
                   }),
@@ -1567,6 +1760,7 @@ export class Dispatcher {
           }
         } finally {
           if (sharedRun !== null) {
+            try { mcpBudget = sharedRun.budget(); } catch { /* counters are best effort */ }
             try { await sharedRun.close(); } catch { /* revocation is also fenced by the guard */ }
             try { await this.#runtime.releaseExternalKnowledge?.(mcpMountServerName(sharedRun.grant)); } catch { /* retired on runtime close */ }
           }
@@ -1580,24 +1774,47 @@ export class Dispatcher {
           resultText: result.resultText,
           errorText: result.errorText,
         });
+        runTrace.step("run.settled", `运行结束（${result.status}）`, {
+          run_id: result.runtimeRunId, outcome: result.status,
+          ...(mcpBudget === null ? {} : { mcp: mcpBudget }),
+        }, result.status === "completed" ? "info" : result.status === "failed" ? "error" : "warn");
+        if (agentWorkspaceScope !== null && agentWorkspaceScope.writeAllowed && this.#paths !== undefined) {
+          // R12: the Runtime exposes no pre-effect command hook, so the git host whitelist is audited after the run.
+          try {
+            const audit = auditAgentRepos(agentProjectsDir(this.#paths, agent.agentId), effectiveGitHosts(this.#paths));
+            if (audit.repos.length > 0) {
+              runTrace.step("workspace.repos", `仓库检出（${audit.repos.length}）`, {
+                repos: audit.repos,
+                ...(audit.violations.length === 0 ? {} : { warnings: audit.violations.map((item) => item.message + "：" + item.repo) }),
+              }, audit.violations.length === 0 ? "info" : "warn");
+            }
+          } catch { /* the audit never affects the run */ }
+        }
       }
       // Routing is decided before execution. Answer text is untrusted and cannot
       // switch principals or replace an answer that has already been streamed.
       // L6: the reply carries its Run's immutable source epoch (lineage →
       // coding run → unknown); never the current epoch.
-      const answerEpoch = workspace === undefined ? null : resolveSourceEpoch(
-        sourceEpochSources(this.#registry, workspace),
+      const answerEpoch = memoryStore === undefined || workspace === undefined ? null : resolveSourceEpoch(
+        sourceEpochSources(this.#registry, memoryStore),
         installation.installationId,
         run.runtimeRunId,
       );
-      workspace?.retainAssistantMessage({
+      // A failed run that lost its model connection says why in one extra content-free line.
+      run = withModelFailureLine(run, modelFailures.line());
+      const answerMessage = {
         runtimeRunId: run.runtimeRunId,
         actorId: agent.agentId,
         actorDisplayName: agent.displayName,
         text: answerPolicy.sanitize(outboundBody(run).text),
         recordedAt: now,
-        sourceForgetEpoch: answerEpoch,
-      });
+      };
+      // Session continuity keeps the installation's own copy; a bound owner's answer is also the personal store's learning source.
+      if (personalStore === undefined) workspace?.retainAssistantMessage({ ...answerMessage, sourceForgetEpoch: answerEpoch });
+      else {
+        workspace?.retainAssistantMessage({ ...answerMessage, sourceForgetEpoch: workspace.memory().forgetEpoch() });
+        personalStore.retainAssistantMessage({ ...answerMessage, sourceForgetEpoch: answerEpoch });
+      }
       if (workspace !== undefined) {
         if (run.status === "failed") {
           workspace.markInboundMessageReplyFailed(inbox.inboxId);
@@ -1607,16 +1824,16 @@ export class Dispatcher {
       }
       this.#echoWorkbenchPeer(event, agent, outboundBody(run).text, now, answerPolicy);
       let candidate = null;
-      if (workspace !== undefined && dynamic !== null && run.status === "completed") {
+      if (memoryStore !== undefined && dynamic !== null && run.status === "completed") {
         const signalKind = knowledgeSignalKind(event.text);
-        const questionMessageId = workspace.inboundMessageId(inbox.inboxId);
+        const questionMessageId = memoryStore.inboundMessageId(inbox.inboxId);
         candidate = dynamic.observeCompletedTurn({
           sourceRuntimeRunId: run.runtimeRunId,
           question: event.text,
           answer: run.resultText,
           ...(signalKind === null ? {} : { kind: signalKind }),
           // The lifecycle drops X(current) and stale/unknown assistant IDs.
-          sourceMessageIds: workspace
+          sourceMessageIds: memoryStore
             .listRecentConversationMessages(12)
             .map((message) => message.messageId),
           // L7: the lineage epoch of the Run that produced this answer.
@@ -1630,11 +1847,14 @@ export class Dispatcher {
       // M5: the appended confirmation prompt is an immediate-mode prompt; the
       // pending entry itself is created in every mode.
       if (candidate !== null && this.#registry.memoryPrompts(installation.installationId) !== "immediate") candidate = null;
-      if (candidate !== null && workspace !== undefined) {
+      if (candidate !== null && memoryStore !== undefined) {
         // The appended confirmation prompt quotes the entry in this inbox's
         // registry card; record the reference (IDs only) so a forget can
         // redact that registry copy without adding a chat message.
-        workspace.memory().recordPromptRef(inbox.inboxId, [candidate.candidateId]);
+        memoryStore.memory().recordPromptRef(inbox.inboxId, [candidate.candidateId]);
+        if (personalStore !== undefined) {
+          personalStore.memory().recordDisclosure([candidate.candidateId], { installationId: installation.installationId, inboxId: inbox.inboxId });
+        }
       }
       const deliveredRun = candidate === null
         ? run
@@ -1642,11 +1862,28 @@ export class Dispatcher {
             ...run,
             resultText: `${run.resultText.trim()}\n\n${candidateConfirmationMessage(candidate.kind, candidate.title, candidate.shortCode)}`,
           };
-      const presentation = await delivery.finish(deliveredRun);
+      let presentation: Awaited<ReturnType<typeof delivery.finish>>;
+      try {
+        presentation = await delivery.finish(deliveredRun);
+      } catch (error) {
+        trace.step("channel.delivery_failed", "最终回复投递失败", { kind: "final", code: traceFailure(error).code }, "error");
+        throw error;
+      }
       if (!presentation.presented) {
         this.#enqueueRunResult(inbox, deliveredRun, now, answerPolicy);
-      } else this.#registry.completeInbox(inbox.inboxId);
+        trace.step("channel.delivered", "最终回复已入发送队列", { kind: "final", via: "outbox", delivery_id: this.#registry.getOutboundByInbox(inbox.inboxId)?.outboundId ?? null });
+      } else {
+        this.#registry.completeInbox(inbox.inboxId);
+        trace.step("channel.delivered", "最终回复已投递", { kind: "final", via: "stream" });
+      }
+      trace.flush(true);
     } catch (error) {
+      if (trace !== null) {
+        const failure = traceFailure(error);
+        trace.step("run.error", "运行出错", { code: failure.code, ...(failure.message === undefined ? {} : { message: failure.message }), ...(mcpBudget === null ? {} : { mcp: mcpBudget }) }, "error");
+        trace.flush(true);
+      }
+
       const effect = this.#registry.getMessageEffect(inbox.inboxId);
       if (
         effect !== null &&
@@ -1662,7 +1899,7 @@ export class Dispatcher {
         return;
       }
       if (!retryableInboxError(error) || inbox.attemptCount >= this.#maxAttempts) {
-        const terminal = this.#terminalFailure(inbox, error);
+        const terminal = withModelFailureLine(this.#terminalFailure(inbox, error), modelFailures.line());
         this.#markReplyFailed(event, inbox.inboxId);
         let presented = false;
         const connection = this.#registry.getConnection(event.connectionId);
@@ -1683,7 +1920,10 @@ export class Dispatcher {
               pathPolicy: this.#answerPathPolicyForInbox(inbox),
             });
             presented = (await recovery.finish(terminal)).presented;
+            if (presented) trace?.step("channel.delivered", "失败说明已投递", { kind: "final", via: "stream", recovery: true });
           } catch (recoveryError) {
+            trace?.step("channel.delivery_failed", "失败说明投递失败", { kind: "final", recovery: true, code: traceFailure(recoveryError).code }, "error");
+            trace?.flush(true);
             const recoveryEffect = this.#registry.getMessageEffect(inbox.inboxId);
             if (
               recoveryEffect !== null &&
@@ -1709,7 +1949,9 @@ export class Dispatcher {
             now,
             this.#answerPathPolicyForInbox(inbox),
           );
+          trace?.step("channel.delivered", "失败说明已入发送队列", { kind: "final", via: "outbox", recovery: true, delivery_id: this.#registry.getOutboundByInbox(inbox.inboxId)?.outboundId ?? null });
         }
+        trace?.flush(true);
       } else {
         this.#registry.retryInbox(
           inbox.inboxId,
@@ -1894,11 +2136,7 @@ export class Dispatcher {
     const resultText = error instanceof RuntimeHostError &&
         error.code === "runtime_question_attachments_unsupported"
       ? "当前待回答问题只支持文字回复；图片尚未提交，请用文字补充必要信息。"
-      : error instanceof RuntimeHostError && error.code === "shared_capability_unavailable"
-        ? "本群共享工具暂不可用，未执行操作。请联系群管理员检查共享配置和来源账号的凭据后重试。"
-        : error instanceof RuntimeHostError && error.code === "channel_intent_unavailable"
-          ? "无法可靠判断本次请求需要的共享能力，未执行操作，也未切换个人账号。请重试或补充要使用的工具。"
-          : "";
+      : "";
     return this.#registry.recordRun({
       inboxId: inbox.inboxId,
       installationId: installation.installationId,
@@ -1971,6 +2209,7 @@ export class Dispatcher {
     }
     const resolved = resolveRunSkillScope({
       agentSkills: input.agent.skills,
+      selection: normalizeRunPolicy(input.installation.runPolicy),
       builtinNames: builtinSkillIndex().map(skill => skill.name),
       ownerLibrary: { owner, entries: libraryEntriesAt(root) },
       groupGrants,
@@ -2393,6 +2632,7 @@ export class Dispatcher {
     installation: ConversationInstallation,
     agent: { agentId: string; revision: number },
     now: number,
+    trace: GroupRunTrace | null = null,
   ): Promise<void> {
     const event = inbox.event;
     const configured = this.#privateTaskIntake;
@@ -2400,6 +2640,7 @@ export class Dispatcher {
     const images = (event.attachments ?? []).some(item => item.kind === "image")
       ? await this.#resolveInboundAttachments({ inbox, workspace: undefined, now, allowHistoricalImages: false }) : [];
     if (images === null) return;
+    let handoff: Record<string, unknown> = { to: "private_task", correlation_id: inbox.inboxId };
     const decision = decidePrivateTaskIntake({
       images,
       event,
@@ -2416,22 +2657,29 @@ export class Dispatcher {
       robots: this.#registry.notifyRobots().activeRobotsForAgent(agent.agentId),
     });
     if (decision.action === "refuse") {
+      handoff = { ...handoff, outcome: "refused" };
       this.#enqueuePlain(inbox, decision.text, now);
     } else if (decision.action === "submit") {
       let created: boolean | null = null;
       try {
-        const capabilitySource = decision.input.provider === "dingtalk" && decision.input.conversationKind === "group" ? capabilitySourceOf(installation) : null;
         if (configured !== undefined) {
-          created = (await configured.port.submit({
-            ...decision.input, ingressIsolated: configured.ingressIsolated === true,
-            ...(capabilitySource === null ? {} : { capabilitySource }),
-          })).created;
+          const submitted = await configured.port.submit({
+            ...decision.input, ingressIsolated: configured.ingressIsolated === true, inboxId: inbox.inboxId, correlationId: inbox.inboxId,
+          });
+          created = submitted.created;
+          handoff = { ...handoff, outcome: submitted.created ? "submitted" : "duplicate", ...(submitted.intakeId === undefined ? {} : { intake_id: submitted.intakeId }) };
         }
-      } catch {
+      } catch (error) {
         created = null;
+        handoff = { ...handoff, outcome: "failed", code: traceFailure(error).code };
       }
       // The task card owns acceptance, progress and the final state. A separate acknowledgement would create a second card.
       if (created === null) this.#enqueuePlain(inbox, PRIVATE_TASK_UNAVAILABLE_TEXT, now);
+    }
+    if (trace !== null) {
+      trace.step("run.handoff", "已移交私人任务", handoff, handoff.outcome === "failed" ? "error" : "info");
+      trace.commit();
+      trace.flush(true);
     }
     this.#registry.completeInbox(inbox.inboxId);
   }
@@ -2469,8 +2717,99 @@ export class Dispatcher {
     });
   }
 
-  #memorySessionGuard(workspace: WorkspaceStore, session: ForegroundSessionFacts): { reusable: boolean; reason: string } {
+  /**
+   * S5b-2b: the owner x agent scope of a direct conversation, or null (installation memory as before). The account comes only from
+   * the host's sender lookup (`inspectSender`, the bound DingTalk identity), never from message text; reuses the routing probe's answer when there was one.
+   */
+  async #personalMemoryScope(
+    event: InboxRecord["event"],
+    installation: ConversationInstallation,
+    agent: { agentId: string; revision: number } | null,
+    trustedChannel: boolean,
+    inspected: ChannelSenderContext | null | undefined,
+  ): Promise<PersonalMemoryKey | null> {
+    if (this.#personalMemory === undefined || !featureEnabled("personal-memory") || agent === null) return null;
+    if (event.conversationKind !== "direct" || event.provider !== "dingtalk" || !humanTriggeredEvent(event) || !trustedChannel) return null;
+    let context = inspected;
+    if (context === undefined) {
+      const intake = this.#privateTaskIntake;
+      if (intake === undefined || intake.port.inspectSender === undefined) return null;
+      const probe = decidePrivateTaskIntake({
+        event: { ...event, messageType: "text", attachments: [], text: event.text.trim() || "[附件]" },
+        hostAccountId: intake.hostAccountId, installationId: installation.installationId,
+        agentId: agent.agentId, agentRevision: agent.revision, clientId: event.recipientClientId ?? null,
+        receiverRobotCode: event.recipientRobotCode,
+      });
+      if (probe.action !== "submit") return null;
+      try { context = await intake.port.inspectSender(probe.input); } catch { context = null; }
+    }
+    if (context === null || context === undefined || !context.bound || context.accountId === undefined || context.accountId === "") return null;
+    return { accountId: context.accountId, agentId: agent.agentId };
+  }
+
+  /**
+   * Opens the personal store and, once per DM installation, moves that installation's existing group-scope entries into it.
+   * A store that cannot be opened leaves the conversation on the installation's memory (traced).
+   */
+  #openPersonalStore(
+    scope: PersonalMemoryKey | null,
+    installation: ConversationInstallation,
+    installationStore: WorkspaceStore | undefined,
+    trace: GroupRunTrace,
+  ): WorkspaceStore | undefined {
+    if (scope === null || this.#personalMemory === undefined) return undefined;
+    let store: WorkspaceStore;
+    try { store = this.#personalMemory.open(scope); } catch (error) {
+      trace.step("memory.personal.unavailable", "个人记忆不可用", { code: traceFailure(error).code }, "error");
+      return undefined;
+    }
+    try {
+      const migrated = personalMemoryMarker(store)?.migratedFrom ?? [];
+      if (installationStore !== undefined && !migrated.includes(installation.installationId)) {
+        const result = migrateDirectInstallationMemory(installationStore, store, { installationId: installation.installationId });
+        trace.step("memory.personal.migrated", "会话记忆已迁入个人记忆", { copied: result.copied, skipped: result.skipped });
+      } else if (installationStore !== undefined) {
+        // M4: a migration that was interrupted (sealed but not imported) or a forget that did not reach the other side is finished
+        // on every open; with nothing pending this is one audit query on the installation store.
+        const result = repairDirectInstallationMemory(installationStore, store, { installationId: installation.installationId });
+        if (result.copied > 0) trace.step("memory.personal.migrated", "会话记忆已迁入个人记忆", { copied: result.copied, skipped: result.skipped, repaired: true });
+      }
+    } catch (error) {
+      trace.step("memory.personal.migration_failed", "会话记忆迁移失败", { code: traceFailure(error).code }, "error");
+    }
+    return store;
+  }
+
+  #memorySessionGuard(workspace: WorkspaceStore, session: ForegroundSessionFacts): { reusable: boolean; reason: string; observedChange?: string } {
     return foregroundMemorySessionGuard(this.#registry, workspace, session, Date.now());
+  }
+
+  /**
+   * The recent-conversation window without the turns the scope's current Runtime session already holds (its last 8 runs).
+   * Null when there is no valid session record; the host applies it only if it reuses exactly that session.
+   */
+  #dedupedRecentWindow(
+    workspace: WorkspaceStore | undefined,
+    installation: ConversationInstallation,
+    inboxId: string,
+    snapshot: Parameters<typeof recentConversationWindow>[3],
+    sessionScopeId: string,
+  ): { runtimeSessionId: string; text: string | null; excludedMessageIds: string[] } | null {
+    if (workspace === undefined) return null;
+    try {
+      const record = this.#registry.getRuntimeSession(sessionScopeId);
+      if (record === null || record.invalidatedAt !== null) return null;
+      const runs = this.#registry.listRecentRunsForRuntimeSession(record.runtimeSessionId, 8);
+      if (runs.length === 0) return null;
+      const exclude = { inboxIds: new Set(runs.map(run => run.inboxId)), runtimeRunIds: new Set(runs.map(run => run.runtimeRunId)) };
+      const policy = this.#pathPolicy(installation);
+      const full = recentConversationWindow(workspace, policy, inboxId, snapshot);
+      const excludedMessageIds = full.messages
+        .filter(message => (message.inboxId !== null && exclude.inboxIds.has(message.inboxId)) || (message.runtimeRunId !== null && exclude.runtimeRunIds.has(message.runtimeRunId)))
+        .map(message => message.messageId);
+      if (excludedMessageIds.length === 0) return null;
+      return { runtimeSessionId: record.runtimeSessionId, text: recentConversationWindow(workspace, policy, inboxId, snapshot, exclude).text, excludedMessageIds };
+    } catch { return null; }
   }
 
   #pathPolicy(
@@ -2479,10 +2818,6 @@ export class Dispatcher {
     allowedPathLiterals: readonly string[] = [],
   ): PublicPathPolicy {
     return new PublicPathPolicy({
-      roots: installation.repositoryBindings.flatMap(binding => {
-        const workspace = this.#registry.getCodingWorkspace(binding.codingWorkspaceId);
-        return workspace === null ? [] : [{ path: workspace.rootPath, displayName: workspace.displayName }];
-      }),
       systemRoots: this.#systemRoots(),
       knownSecrets: this.#knownSecrets(),
       discloseCodePaths: discloseCodePaths ??
@@ -2568,11 +2903,4 @@ function foregroundCodingResult(
     ? "集成时发生冲突，需要处理。"
     : "编程任务没有顺利完成。";
   return summary === "" ? conflict : `${conflict}\n\n${summary}`;
-}
-
-/** Account-share delegation source from the trusted installation record; null unless the group shares an account's plugins. */
-function capabilitySourceOf(installation: ConversationInstallation): { accountId: string; pluginIds: string[]; bindingEpoch: number } | null {
-  if (installation.groupShareMode !== "account" || installation.shareSourceAccountId === null
-    || installation.shareSourceAccountId === undefined || installation.sharedPluginIds.length === 0) return null;
-  return { accountId: installation.shareSourceAccountId, pluginIds: [...installation.sharedPluginIds], bindingEpoch: installation.bindingEpoch };
 }

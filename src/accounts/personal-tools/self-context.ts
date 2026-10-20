@@ -54,6 +54,9 @@ export interface SelfContextInput {
   owned: boolean;
   ownerDisplayName: string | null;
   sourceProvider: SelfSourceProvider;
+  /** Host-admitted schedule destination; a DingTalk source by itself is insufficient. */
+  scheduleConversationKind?: "direct" | "group" | null;
+  scheduleConversationReason?: string;
   machinesAvailable: boolean;
   /** Null when the host cannot observe the executor's optional provider bundle. */
   defaultProviderSkills: boolean | null;
@@ -71,6 +74,9 @@ const REASONS: Partial<Record<SelfErrorCode, string>> = {
   self_scheduled_run: "定时触发的运行不能修改自己",
   self_delegated_run: "由其他 Agent 或 A2A 发起的运行不能修改配置或技能",
   self_unavailable: "此部署暂未开放",
+  self_destination_unsupported: "本次运行没有可绑定的钉钉会话，请使用 task_page",
+  self_schedule_forbidden: "只有本群当前共享身份的所有者才能管理群投递计划",
+  self_schedule_not_found: "未找到你的定时任务，可能已删除",
 };
 const SOURCE_LABEL: Record<SelfSourceProvider, string> = { web: "web 任务页", dingtalk: "钉钉会话", workbench: "工作台会话", routine: "定时任务", agent: "另一个 Agent 的调用", a2a: "外部 A2A 调用方" };
 const SOURCE_RETURN: Record<SelfSourceProvider, string> = {
@@ -101,6 +107,10 @@ export function describeSelf(input: SelfContextInput): SelfDescribeResult {
   };
 }
 
+const DESTINATION_REASONS: Record<string, string> = {
+  no_conversation_source: "本次来源没有可投递的钉钉会话", scheduled_run: "定时触发的运行不能绑定新的会话投递",
+  legacy_source: "旧任务未记录会话类型，无法绑定会话投递", not_shared_identity_owner: "你不是本群当前共享身份的所有者",
+};
 export function selfContextSection(input: SelfContextInput): string {
   const identity = input.owned
     ? "由你的使用者拥有"
@@ -118,6 +128,9 @@ export function selfContextSection(input: SelfContextInput): string {
     `- 资源：绑定知识库 ${input.knowledgeBaseCount} 个（${input.knowledgeAttached ? "已挂载原生 MCP，可直接检索和读取" : "运行时按授权接入"}）；远程机器：${input.machinesAvailable ? "可用" : "不可用"}。`,
     ...(input.mcpServerIds === undefined ? [] : [`- MCP 服务：已挂载 ${input.mcpServerIds.length} 个${available.includes("mcp_list") ? "；agent_self.mcp_list 列出所有者范围内可挂载的服务，mcp_tools 查看某服务工具的分级（只读 / 写操作需确认 / 已禁用）。新增挂载只能通过 update_config 提议并由所有者批准" : ""}。`]),
     `- 任务来源：${SOURCE_LABEL[input.sourceProvider]}（source=${input.sourceProvider}）。${SOURCE_RETURN[input.sourceProvider]}`,
+    `- 本次可用的定时任务投递位置：task_page（结果只在 Console 任务页）${input.sourceProvider === "dingtalk" && input.scheduleConversationKind != null
+      ? `、conversation（${input.scheduleConversationKind === "direct" ? "当前钉钉私聊" : "本群共享身份所有者"}，每次结果以 AI 卡片发到创建它的钉钉会话）`
+      : `；原因：${(input.scheduleConversationReason === undefined ? undefined : DESTINATION_REASONS[input.scheduleConversationReason] ?? input.scheduleConversationReason) ?? (input.sourceProvider === "dingtalk" ? "尚未确认可用于定时任务投递的钉钉会话" : `当前来源是${SOURCE_LABEL[input.sourceProvider]}，未绑定可用于定时任务投递的钉钉会话`)}`}。`,
     `- 可用的自我管理操作：${available.join("、") || "无"}。不可用：${unavailable.join("；") || "无"}。`,
     ...(input.sourceProvider === "routine" && input.scheduleId !== undefined ? [`- 本次运行由定时任务 ${input.scheduleId} 触发；定时触发的运行不能修改自己或管理定时任务。`] : []),
     ...(input.sourceProvider === "a2a" ? ["- 本次运行由外部 A2A 调用方发起；结果经 A2A 返回给外部调用方。"] : []),

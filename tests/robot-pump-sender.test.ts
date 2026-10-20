@@ -26,7 +26,7 @@ function fixture() {
   const operatorId = "console-owner";
   const admin = new OpsAdmin({ registry, credentials, operatorId, now });
   const robots = new RobotAdmin(registry, credentials, now);
-  const agent = registry.createAgent({ displayName: "Ops", modelId: "fixture:model", capabilityPacks: ["exec"] });
+  const agent = registry.createAgent({ displayName: "Ops", modelId: "fixture:model" });
   const board = admin.boards.createBoard({ displayName: "Robot board" });
   const slot = admin.boards.bindAgent({ boardId: board.boardId, agentId: agent.agentId, expectedRevision: null });
   const robot = robots.add({ displayName: "Ops robot", securityMode: "keyword", accessToken: "synthetic-token-1", keyword: "ops" });

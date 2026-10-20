@@ -3,6 +3,7 @@ import { z } from "zod";
 
 import type { AgentDefinition, ConversationInstallation } from "../domain.ts";
 import { DynamicKnowledgeService } from "../knowledge/dynamic-service.ts";
+import { personalMemoryIdentity, personalMemoryMarker } from "../knowledge/personal-memory.ts";
 import { validateDreamEntry, type DreamHandle, type InstallationKind } from "../knowledge/memory-policy.ts";
 import type {
   GenericRunInput,
@@ -13,6 +14,7 @@ import type { WorkspaceManager } from "../workspaces/workspace-manager.ts";
 import type {
   ConversationMessageRecord,
   DreamJournalRecord,
+  WorkspaceStore,
 } from "../workspaces/workspace-store.ts";
 
 const MAX_CHUNK_CHARS = 24_000;
@@ -177,8 +179,19 @@ export class DreamService {
     installation: ConversationInstallation,
     agent: AgentDefinition,
     day: string,
+    /** A personal memory store (S5b-2b) dreamed in place of the installation's; the installation still supplies the Agent and model. */
+    personalStore?: WorkspaceStore,
   ): Promise<DreamJournalRecord> {
-    const store = this.#workspaces.open(installation);
+    const store = personalStore ?? this.#workspaces.open(installation);
+    // M5: a personal store dreams under its own account x agent identity, never the DM installation's (two accounts that
+    // successively bound the same DM must not share a Runtime session scope or workspace).
+    let personalIdentity: { workspaceId: string } | null = null;
+    if (personalStore !== undefined) {
+      const marker = personalMemoryMarker(personalStore);
+      if (marker === null) throw new Error("personal Dream requires a personal memory store");
+      personalIdentity = personalMemoryIdentity(marker.accountId, marker.agentId);
+    }
+    const scopeInstallationId = personalIdentity === null ? installation.installationId : `personal-memory:${personalIdentity.workspaceId}`;
     const ledger = store.dreamLedger();
     const state = store.getDreamState();
     const last = ledger.list().at(-1);
@@ -188,7 +201,7 @@ export class DreamService {
     ledger.plan(transcriptGroups(messages), last?.chunk_key ?? null, day, this.#now());
     const knowledge = new DynamicKnowledgeService(store);
     const memory = store.memory();
-    const installationKind: InstallationKind = this.#registry.installationConversationKind(installation);
+    const installationKind: InstallationKind = personalStore === undefined ? this.#registry.installationConversationKind(installation) : "direct";
     chunks: for (const planned of ledger.list()) {
       if (planned.status === "committed" || planned.status === "expired") continue;
       const range = {
@@ -239,11 +252,11 @@ export class DreamService {
       try {
         if (chunk.output_json === null) {
           const result = await this.#runtime.run({
-            correlationId: `dream:${installation.installationId}:${chunk.chunk_key}:${chunk.attempt}`,
+            correlationId: `dream:${scopeInstallationId}:${chunk.chunk_key}:${chunk.attempt}`,
             // L3: Dream sessions are split by forget epoch, so a replayed
             // session history never carries input from before a forget.
-            sessionScopeId: `${installation.installationId}:dream:${day}:fe${chunk.start_forget_epoch}`,
-            workspaceId: installation.workspaceId, instructionRevision: agent.revision,
+            sessionScopeId: `${scopeInstallationId}:dream:${day}:fe${chunk.start_forget_epoch}`,
+            workspaceId: personalIdentity?.workspaceId ?? installation.workspaceId, instructionRevision: agent.revision,
             agentId: agent.agentId, skills: agent.skills, requestedCapabilities: ["read"],
             telemetry: { source: "analysis", installationId: installation.installationId },
             instructions: [agent.instructions,DREAM_INSTRUCTION], modelId: agent.memoryModelId ?? agent.modelId,
@@ -266,6 +279,8 @@ export class DreamService {
             // L7: the segment's frozen start epoch, never the current one.
             sourceForgetEpoch: current.start_forget_epoch,
             sourceMessageIds: verdict.sourceMessageIds, kind: verdict.kind, source: verdict.source, installationKind,
+            // M7: a claim supported by any bot/assistant source stays pending for a steward.
+            mixedSources: verdict.mixedSources,
           });
         });
         if (outcome === "discarded_by_forget") break;

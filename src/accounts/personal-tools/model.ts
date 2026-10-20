@@ -1,3 +1,4 @@
+import type { InstallationRunContext } from "../../conversations/run-policy.ts";
 import type { PluginId } from "../../plugins/model.ts";
 /**
  * Public DTOs omit credentials, host paths, business bodies and runtime handles. Inputs accept only
@@ -98,11 +99,19 @@ export interface PersonalRevoke {
   state: "revoking";
 }
 export interface PersonalRequestSource {
+  /** Host-only immutable scheduled occurrence; never accepted from model input. */
+  schedule?: import("./schedule-conversation.ts").ScheduleOrigin;
+  /** Host-only frozen ingress settings; never part of caller task input or public task source. */
+  ingressContext?: InstallationRunContext;
   provider: "web" | "dingtalk" | "workbench" | "routine" | "agent" | "a2a";
   /** Configured application/organization namespace from trusted ingress; never a display-name lookup. */
   connectionScope: string;
   conversationId: string;
   messageId: string;
+  /** One id per inbound message or task (set at first admission, not part of the dedupe identity); absent on older rows. */
+  correlationId?: string | undefined;
+  /** R6-3: the group installation a DingTalk task came from (set at first admission, not part of the dedupe identity); absent on older rows. */
+  installation?: { installationId: string; hostAccountId: string; /** Recorded by the channel at admission; "group" tasks never receive the member's personal memory. */ conversationKind?: "direct" | "group" } | undefined;
 }
 /**
  * Rehearsal marker. A rehearsal task is admitted with this `connectionScope` prefix and the `web` provider. The source

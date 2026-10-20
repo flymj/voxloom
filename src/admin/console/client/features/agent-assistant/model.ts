@@ -17,11 +17,11 @@ const limitLabels: Record<string, string> = { maxConcurrentTasks: "并发任务�
 const fieldLabels: Record<string, string> = {
   displayName: "Agent 名称", serviceProfile: "服务介绍", instructions: "Agent 指令", dreamTime: "经验整理默认时间",
   modelId: "使用的模型", memoryModelId: "经验整理模型", thinkingEffort: "思考强度", limits: "权限与限制",
-  skills: "技能", knowloomKbs: "知识库", capabilityPacks: "允许的能力", discloseKnowledgeSources: "展示知识来源",
-  discloseCodePaths: "展示代码路径", pzoneAccess: "聊天访问范围", codingExecutionMode: "编程执行方式", a2aPublished: "对外发布（A2A）",
+  skills: "技能", knowloomKbs: "知识库", discloseKnowledgeSources: "展示知识来源",
+  discloseCodePaths: "展示代码路径", pzoneAccess: "聊天访问范围", a2aPublished: "对外发布（A2A）", readOnly: "只读问答",
   kind: "类型", qcaAgentId: "远端 Agent 标识", qcaEnvironmentId: "远端环境标识", a2aCardUrl: "Agent Card 地址", a2aAuth: "认证", a2aSkills: "外部技能", enabled: "状态",
 };
-export const definitionFields = ["displayName", "serviceProfile", "instructions", "dreamTime", "modelId", "memoryModelId", "thinkingEffort", "limits", "skills", "knowloomKbs", "capabilityPacks", "discloseKnowledgeSources", "discloseCodePaths", "pzoneAccess", "codingExecutionMode", "a2aPublished", "kind", "enabled"] as const;
+export const definitionFields = ["displayName", "serviceProfile", "instructions", "dreamTime", "modelId", "memoryModelId", "thinkingEffort", "limits", "skills", "knowloomKbs", "discloseKnowledgeSources", "discloseCodePaths", "pzoneAccess", "a2aPublished", "readOnly", "kind", "enabled"] as const;
 export const fieldLabel = (field: string): string => fieldLabels[field] ?? field;
 /** `limits.maxTaskRuntimeSeconds` -> the limit's own label; set keys (`knowloomKbs+:x`) -> the field label. */
 export function keyLabel(key: string): string {
@@ -42,14 +42,12 @@ export function summarizeKeys(keys: readonly string[], shown = 4): string {
 }
 export const sourceLabel = (source: RevisionSource): string => ({ assistant: "配置助手", restore: "恢复", console: "编辑器", self: "Agent 自身", cli: "CLI", unknown: "未知" } as const)[source];
 const accessLabels: Record<string, string> = { off: "仅自己", registered: "已登录用户", public: "匿名访客" };
-const modeLabels: Record<string, string> = { background: "后台任务", foreground: "前台执行" };
 
 export function formatValue(value: unknown, field = ""): string {
   if (value === null || value === undefined) return field.startsWith("limits") ? "继承默认" : "（无）";
   if (typeof value === "boolean") return value ? "开启" : "关闭";
   if (typeof value === "string") {
     if (field === "pzoneAccess") return accessLabels[value] ?? value;
-    if (field === "codingExecutionMode") return modeLabels[value] ?? value;
     return value === "" ? "（空）" : value;
   }
   if (typeof value === "number") return String(value);
@@ -69,17 +67,16 @@ export function confirmText(item: ChangeItem): string {
   if (set) {
     const name = nameOf(item.after);
     if (item.field === "knowloomKbs") return `我确认为该 Agent 新增知识库 ${name}`;
-    if (item.field === "capabilityPacks") return `我确认为该 Agent 新增能力 ${name}`;
     if (item.field === "skills") return set[2] === "+" ? `我确认为该 Agent 新增技能 ${name}` : `我确认更换技能 ${name} 的版本`;
   }
   const from = formatValue(item.before, item.key), to = formatValue(item.after, item.key);
   switch (item.field) {
     case "modelId": return `我确认将使用的模型由 ${from} 改为 ${to}`;
     case "memoryModelId": return `我确认将经验整理模型由 ${from} 改为 ${to}`;
-    case "codingExecutionMode": return `我确认将编程执行方式由 ${from} 改为 ${to}`;
     case "thinkingEffort": return `我确认将思考强度由 ${from} 提高为 ${to}`;
     case "pzoneAccess": return `我确认放宽聊天访问范围：${from} → ${to}`;
     case "a2aPublished": return "我确认对外发布此 Agent（A2A）";
+    case "readOnly": return "我确认取消只读限制，允许此 Agent 执行任务和写操作";
     case "discloseKnowledgeSources": return "我确认向对话方展示知识来源";
     case "discloseCodePaths": return "我确认向对话方展示代码路径";
     case "limits": return `我确认调高「${keyLabel(item.key)}」：${from} → ${to}`;

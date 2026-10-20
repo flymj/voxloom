@@ -26,6 +26,8 @@ export interface CodingRuntimeRepository {
 }
 
 export interface CodingRuntimeCapabilities {
+  /** The Runtime accepts `concurrency.max_parallel_runs` on sessions and `asker_subject_id` on Runs. */
+  sessionConcurrency?: boolean;
   repositoryScopeV1?: {
     maxRepositories: number;
   };

@@ -26,9 +26,8 @@ async function fixture() {
   const db = new Database(":memory:"); databases.push(db);
   db.exec("PRAGMA foreign_keys=ON"); db.exec(ACCOUNT_SCHEMA);
   const store = new AccountStore(db);
-  const invitation = store.createInvitation({ maxUses: 2 });
-  const alice = await store.register({ username: "alice", password: "Alice-password-123", invitationCode: invitation.code });
-  const bob = await store.register({ username: "bobby", password: "Bobby-password-123", invitationCode: invitation.code });
+  const alice = await store.register({ username: "alice", password: "Alice-password-123" });
+  const bob = await store.register({ username: "bobby", password: "Bobby-password-123" });
   const accountHttp = new AccountHttp(store, origin);
   const account: PersonalAccountView = {
     provider: "a1", generation: 1, state: "connected", checkedAt: 100,
@@ -1030,7 +1029,7 @@ test("schedules: runs are listed newest first with ISO times and a pending row",
   try {
     f.store.materializeDue(f.created.nextRunAt! + 10);
     const runs = await (await response(f.http, request(f.alice, `${schedules}/${f.created.scheduleId}/runs?limit=5`))).json() as { runs: Array<Record<string, unknown>> };
-    expect(runs.runs).toEqual([{ scheduledFor: expect.stringMatching(/\+08:00$/), outcome: "pending", reason: null, requestId: null }]);
+    expect(runs.runs).toEqual([{ scheduledFor: expect.stringMatching(/\+08:00$/), outcome: "pending", reason: null, requestId: null, deliveryOutcome: "pending" }]);
   } finally { f.close(); }
 });
 test("schedules: POST needs the exact Origin and the account marker; nothing changes otherwise", async () => {

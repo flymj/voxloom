@@ -1,5 +1,10 @@
 import { expect, test } from "bun:test";
 
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { resolvePaths } from "../src/config/paths.ts";
+import { writeSettings } from "../src/config/settings.ts";
 import { Dispatcher, conversationSessionScopeId } from "../src/dispatch/dispatcher.ts";
 import { SERVICE_FAILURE_CONTENT } from "../src/dispatch/stream-delivery.ts";
 import {
@@ -15,6 +20,10 @@ import { tokenize } from "../src/knowledge/tokenizer.ts";
 import { RuntimeHostError } from "../src/runtime/runtime-host.ts";
 import type { WorkspaceStore } from "../src/workspaces/workspace-store.ts";
 import { makeDispatchFixture } from "./helpers/dispatch-fixture.ts";
+import { enabledFeatures, withFeatures } from "../src/config/features.ts";
+
+/** The default build: no coding pipeline, so every Agent runs as a plain general run. */
+const withoutCoding = () => enabledFeatures().filter((feature) => feature !== "coding-pipeline");
 
 function seedKnowledge(store: WorkspaceStore, text: string): void {
   const bundleId = crypto.randomUUID();
@@ -49,7 +58,7 @@ function seedKnowledge(store: WorkspaceStore, text: string): void {
   );
 }
 
-test("one connection streams two explicitly bound group mentions", async () => {
+test("one connection streams two explicitly bound group mentions", async () => withFeatures(withoutCoding(), async () => {
   const fixture = makeDispatchFixture();
   const a = fixture.bind("group-a", "Agent A", "Instruction A");
   const b = fixture.bind("group-b", "Agent B", "Instruction B");
@@ -68,8 +77,8 @@ test("one connection streams two explicitly bound group mentions", async () => {
       call.instructions[0],
     ]),
   ).toEqual([
-    [`${conversationSessionScopeId(a.installationId, "user")}`, "Instruction A"],
-    [`${conversationSessionScopeId(b.installationId, "user")}`, "Instruction B"],
+    [`${conversationSessionScopeId(a.installationId, "user", "group")}`, "Instruction A"],
+    [`${conversationSessionScopeId(b.installationId, "user", "group")}`, "Instruction B"],
   ]);
   for (const [index, installation] of [a, b].entries()) {
     expect(fixture.runtime.calls[index]).toMatchObject({
@@ -84,12 +93,11 @@ test("one connection streams two explicitly bound group mentions", async () => {
   expect(fixture.channel.starts).toHaveLength(2);
   expect(fixture.channel.updates.filter((update) => update.final)).toHaveLength(2);
   expect(fixture.channel.sent).toHaveLength(0);
-});
+}));
 
 test("foreground conversation uses the Agent thinking effort without changing intake", async () => {
   const fixture = makeDispatchFixture();
   const installation = fixture.bind("group-thinking", "Thinking Agent", "Answer directly", {
-    capabilityPacks: ["assistant", "coding"],
     codingWorkspace: true,
   });
   const agent = fixture.registry.getAgent(installation.agentId)!;
@@ -131,8 +139,8 @@ test("configuration revision keeps the durable foreground Runtime session", asyn
   await dispatcher.tick(1_001);
 
   expect(fixture.runtime.calls.map((call) => call.sessionScopeId)).toEqual([
-    conversationSessionScopeId(installed.installationId, "user"),
-    conversationSessionScopeId(installed.installationId, "user"),
+    conversationSessionScopeId(installed.installationId, "user", "group"),
+    conversationSessionScopeId(installed.installationId, "user", "group"),
   ]);
 });
 
@@ -235,16 +243,11 @@ test("concurrent inbox limit lets different senders in one group start together"
     "alice question",
     "bob question",
   ]);
-  expect(fixture.runtime.calls.map((call) => call.sessionScopeId).sort()).toEqual([
-    conversationSessionScopeId(
-      fixture.registry.findInstallation("dingtalk", "c1", "group-a")!.installationId,
-      "alice",
-    ),
-    conversationSessionScopeId(
-      fixture.registry.findInstallation("dingtalk", "c1", "group-a")!.installationId,
-      "bob",
-    ),
-  ]);
+  // The group owns one Runtime session; the two members' Runs share it and keep their own asker.
+  const sharedScope = fixture.registry.findInstallation("dingtalk", "c1", "group-a")!.installationId + ":foreground";
+  expect(fixture.runtime.calls.map((call) => call.sessionScopeId)).toEqual([sharedScope, sharedScope]);
+  expect(fixture.runtime.calls.map((call) => call.askerSubjectId).sort()).toEqual(["alice", "bob"]);
+  expect(fixture.runtime.calls.map((call) => call.sessionConcurrency)).toEqual([4, 4]);
   releaseAlice();
   await tick;
 });
@@ -283,7 +286,7 @@ test("same sender in one group stays ordered under a concurrent inbox limit", as
   ]);
 });
 
-test("capability routing keeps assistant-only Agents out of intent preview", async () => {
+test("with the coding-pipeline feature off every Agent runs as a plain general run (no intent preview)", async () => withFeatures(withoutCoding(), async () => {
   const fixture = makeDispatchFixture();
   const installation = fixture.bind("group-a", "Assistant", "Answer only");
   fixture.acceptMention("group-a", "event-a", "请解释这个概念");
@@ -295,7 +298,7 @@ test("capability routing keeps assistant-only Agents out of intent preview", asy
   expect(
     fixture.workspaceManager.open(installation).listCodingTasks(),
   ).toHaveLength(0);
-});
+}));
 
 test("capability routing admits coding-only work before acknowledging it", async () => {
   const fixture = makeDispatchFixture();
@@ -303,7 +306,7 @@ test("capability routing admits coding-only work before acknowledging it", async
     "group-a",
     "Builder",
     "Build and verify",
-    { capabilityPacks: ["coding"], codingWorkspace: true },
+    { codingWorkspace: true },
   );
   fixture.runtime.intentPreview = {
     selectedCapability: "coding",
@@ -409,7 +412,7 @@ test("protocol-v1 admission replay keeps its legacy acknowledgement path", async
     "group-a",
     "Builder",
     "Build and verify",
-    { capabilityPacks: ["coding"], codingWorkspace: true },
+    { codingWorkspace: true },
   );
   const inboxId = fixture.acceptMention(
     "group-a",
@@ -418,9 +421,7 @@ test("protocol-v1 admission replay keeps its legacy acknowledgement path", async
   );
   const inbox = fixture.registry.getInbox(inboxId)!;
   const agent = fixture.registry.getAgent(installation.agentId)!;
-  const codingWorkspace = fixture.registry.getCodingWorkspace(
-    installation.codingWorkspaceId!,
-  )!;
+  const codingWorkspace = fixture.codingWorkspaceOf(installation);
   const task = new CodingTaskService(
     fixture.registry,
     fixture.workspaceManager,
@@ -453,15 +454,13 @@ test("protocol-v1 admission replay keeps its legacy acknowledgement path", async
 });
 
 test("foreground coding owns the durable task and finalizes the source stream", async () => {
-  const fixture = makeDispatchFixture();
+  const fixture = makeDispatchFixture({ codingExecutionMode: "foreground" });
   const installation = fixture.bind(
     "group-a",
     "Builder",
     "Build and verify",
     {
-      capabilityPacks: ["coding"],
       codingWorkspace: true,
-      codingExecutionMode: "foreground",
     },
   );
   fixture.runtime.intentPreview = {
@@ -519,15 +518,13 @@ test("foreground coding owns the durable task and finalizes the source stream", 
 });
 
 test("foreground coding presents a waiting result as resumable attention", async () => {
-  const fixture = makeDispatchFixture();
+  const fixture = makeDispatchFixture({ codingExecutionMode: "foreground" });
   const installation = fixture.bind(
     "group-a",
     "Builder",
     "Build and verify",
     {
-      capabilityPacks: ["coding"],
       codingWorkspace: true,
-      codingExecutionMode: "foreground",
     },
   );
   fixture.runtime.intentPreview = {
@@ -581,15 +578,13 @@ test("foreground coding presents a waiting result as resumable attention", async
 });
 
 test("foreground coding degrades visibly to background when installation capacity is full", async () => {
-  const fixture = makeDispatchFixture();
+  const fixture = makeDispatchFixture({ codingExecutionMode: "foreground" });
   const installation = fixture.bind(
     "group-a",
     "Builder",
     "Build and verify",
     {
-      capabilityPacks: ["coding"],
       codingWorkspace: true,
-      codingExecutionMode: "foreground",
     },
   );
   const agent = fixture.registry.getAgent(installation.agentId)!;
@@ -639,15 +634,13 @@ test("foreground coding degrades visibly to background when installation capacit
 });
 
 test("foreground coding degrades to proactive delivery when streaming is unavailable", async () => {
-  const fixture = makeDispatchFixture();
+  const fixture = makeDispatchFixture({ codingExecutionMode: "foreground" });
   const installation = fixture.bind(
     "group-a",
     "Builder",
     "Build and verify",
     {
-      capabilityPacks: ["coding"],
       codingWorkspace: true,
-      codingExecutionMode: "foreground",
     },
   );
   fixture.channel.streamingMessageCapability = false;
@@ -677,15 +670,13 @@ test("foreground coding degrades to proactive delivery when streaming is unavail
 });
 
 test("foreground replay never executes a task owned by another worker", async () => {
-  const fixture = makeDispatchFixture();
+  const fixture = makeDispatchFixture({ codingExecutionMode: "foreground" });
   const installation = fixture.bind(
     "group-a",
     "Builder",
     "Build and verify",
     {
-      capabilityPacks: ["coding"],
       codingWorkspace: true,
-      codingExecutionMode: "foreground",
     },
   );
   const inboxId = fixture.acceptMention(
@@ -700,9 +691,7 @@ test("foreground replay never executes a task owned by another worker", async ()
     installation,
     inbox: fixture.registry.getInbox(inboxId)!,
     agent: fixture.registry.getAgent(installation.agentId)!,
-    codingWorkspace: fixture.registry.getCodingWorkspace(
-      installation.codingWorkspaceId!,
-    )!,
+    codingWorkspace: fixture.codingWorkspaceOf(installation),
     brief: {
       schemaVersion: "voxloom.coding-task-brief.v1",
       intention: "修复问题",
@@ -711,6 +700,7 @@ test("foreground replay never executes a task owned by another worker", async ()
       source: "model",
     },
     backgroundAcknowledgement: "不会使用",
+    executionMode: "foreground",
     workerId: "foreign-worker",
     leaseMs: 1_000,
     admittedAt: 900,
@@ -727,15 +717,13 @@ test("foreground replay never executes a task owned by another worker", async ()
 });
 
 test("expired foreground replay acknowledges background recovery before execution", async () => {
-  const fixture = makeDispatchFixture();
+  const fixture = makeDispatchFixture({ codingExecutionMode: "foreground" });
   const installation = fixture.bind(
     "group-a",
     "Builder",
     "Build and verify",
     {
-      capabilityPacks: ["coding"],
       codingWorkspace: true,
-      codingExecutionMode: "foreground",
     },
   );
   const inboxId = fixture.acceptMention(
@@ -750,9 +738,7 @@ test("expired foreground replay acknowledges background recovery before executio
     installation,
     inbox: fixture.registry.getInbox(inboxId)!,
     agent: fixture.registry.getAgent(installation.agentId)!,
-    codingWorkspace: fixture.registry.getCodingWorkspace(
-      installation.codingWorkspaceId!,
-    )!,
+    codingWorkspace: fixture.codingWorkspaceOf(installation),
     brief: {
       schemaVersion: "voxloom.coding-task-brief.v1",
       intention: "修复问题",
@@ -761,6 +747,7 @@ test("expired foreground replay acknowledges background recovery before executio
       source: "model",
     },
     backgroundAcknowledgement: "不会使用",
+    executionMode: "foreground",
     workerId: "expired-worker",
     leaseMs: 50,
     admittedAt: 900,
@@ -787,15 +774,13 @@ test("expired foreground replay acknowledges background recovery before executio
 });
 
 test("foreground coding renders a bounded conflict result in the source stream", async () => {
-  const fixture = makeDispatchFixture();
+  const fixture = makeDispatchFixture({ codingExecutionMode: "foreground" });
   const installation = fixture.bind(
     "group-a",
     "Builder",
     "Build and verify",
     {
-      capabilityPacks: ["coding"],
       codingWorkspace: true,
-      codingExecutionMode: "foreground",
     },
   );
   fixture.runtime.intentPreview = {
@@ -838,15 +823,13 @@ test("foreground coding renders a bounded conflict result in the source stream",
 });
 
 test("foreground coding heartbeats its inbox while the same conversation waits", async () => {
-  const fixture = makeDispatchFixture();
+  const fixture = makeDispatchFixture({ codingExecutionMode: "foreground" });
   fixture.bind(
     "group-a",
     "Builder",
     "Build and verify",
     {
-      capabilityPacks: ["coding"],
       codingWorkspace: true,
-      codingExecutionMode: "foreground",
     },
   );
   fixture.runtime.intentPreview = {
@@ -892,7 +875,7 @@ test("coding task preparation may ask one clarification without creating work", 
     "group-a",
     "Builder",
     "Build and verify",
-    { capabilityPacks: ["assistant", "coding"], codingWorkspace: true },
+    { codingWorkspace: true },
   );
   fixture.runtime.intentPreview = {
     selectedCapability: "coding",
@@ -922,7 +905,6 @@ test("direct coding clarification replies on the source card instead of proactiv
     "Builder",
     "Build and verify",
     {
-      capabilityPacks: ["assistant", "coding"],
       codingWorkspace: true,
       conversationKind: "direct",
     },
@@ -962,9 +944,7 @@ test("direct background coding acceptance is one finalized reply without a strea
     "Builder",
     "Build and verify",
     {
-      capabilityPacks: ["assistant", "coding"],
       codingWorkspace: true,
-      codingExecutionMode: "background",
       conversationKind: "direct",
     },
   );
@@ -1054,9 +1034,7 @@ test("a finalized background ACK does not depend on reaction state", async () =>
     "Builder",
     "Build and verify",
     {
-      capabilityPacks: ["assistant", "coding"],
       codingWorkspace: true,
-      codingExecutionMode: "background",
       conversationKind: "direct",
     },
   );
@@ -1100,7 +1078,7 @@ test("a valid medium-confidence read-only intake is admitted without clarificati
     "group-a",
     "Builder",
     "Build and verify",
-    { capabilityPacks: ["assistant", "coding"], codingWorkspace: true },
+    { codingWorkspace: true },
   );
   fixture.runtime.intentPreview = {
     selectedCapability: "coding",
@@ -1133,7 +1111,7 @@ test("model write advice cannot widen explanation or inspection requests", async
       `read-only-${index}`,
       "Repository Expert",
       "Explain from source",
-      { capabilityPacks: ["assistant", "coding"], codingWorkspace: true },
+      { codingWorkspace: true },
     );
     fixture.runtime.intentPreview = {
       selectedCapability: "coding",
@@ -1184,7 +1162,7 @@ test("mentions of write effects are not treated as write authorization", async (
       `effect-question-${index}`,
       "Repository Expert",
       "Explain from source",
-      { capabilityPacks: ["assistant", "coding"], codingWorkspace: true },
+      { codingWorkspace: true },
     );
     fixture.runtime.intentPreview = {
       selectedCapability: "coding",
@@ -1225,7 +1203,7 @@ test("explicit effect requests retain controlled write authority", async () => {
       `effect-command-${index}`,
       "Builder",
       "Build and verify",
-      { capabilityPacks: ["assistant", "coding"], codingWorkspace: true },
+      { codingWorkspace: true },
     );
     fixture.runtime.intentPreview = {
       selectedCapability: "coding",
@@ -1255,7 +1233,7 @@ test("intake output cannot expose the internal model routing identity", async ()
     "model-id-redaction",
     "Repository Expert",
     "Explain from source",
-    { capabilityPacks: ["assistant", "coding"], codingWorkspace: true },
+    { codingWorkspace: true },
   );
   fixture.runtime.intentPreview = {
     selectedCapability: "coding",
@@ -1293,7 +1271,7 @@ test("a timed-out intake remains retryable and later admits exactly one task", a
     "group-a",
     "Builder",
     "Build and verify",
-    { capabilityPacks: ["assistant", "coding"], codingWorkspace: true },
+    { codingWorkspace: true },
   );
   fixture.runtime.intentPreview = {
     selectedCapability: "coding",
@@ -1359,39 +1337,13 @@ test("a timed-out intake remains retryable and later admits exactly one task", a
   ]);
 });
 
-test("capability routing asks for coding work when a coding-only Agent sees chat", async () => {
-  const fixture = makeDispatchFixture();
-  const installation = fixture.bind(
-    "group-a",
-    "Builder",
-    "Build and verify",
-    { capabilityPacks: ["coding"], codingWorkspace: true },
-  );
-  fixture.runtime.intentPreview = {
-    selectedCapability: "assistant",
-    intent: "conversation",
-    workflow: "conversation",
-    confidence: 0.9,
-    requiresWrite: false,
-  };
-  fixture.acceptMention("group-a", "event-a", "你好呀");
-
-  await new Dispatcher(fixture.dependencies).tick(1_000);
-
-  expect(fixture.runtime.calls).toHaveLength(0);
-  expect(
-    fixture.workspaceManager.open(installation).listCodingTasks(),
-  ).toHaveLength(0);
-  expect(fixture.channel.sent[0]?.message.text).toContain("编程任务");
-});
-
 test("capability routing lets a dual-capability Agent follow Runtime preview", async () => {
   const fixture = makeDispatchFixture();
   const installation = fixture.bind(
     "group-a",
     "Teammate",
     "Help and build",
-    { capabilityPacks: ["assistant", "coding"], codingWorkspace: true },
+    { codingWorkspace: true },
   );
   fixture.runtime.intentPreview = {
     selectedCapability: "coding",
@@ -1448,7 +1400,7 @@ test("read-only coding task is delegated without giving the main Agent a reposit
     "group-a",
     "Repository Expert",
     "Answer from evidence",
-    { capabilityPacks: ["assistant", "coding"], codingWorkspace: true },
+    { codingWorkspace: true },
   );
   fixture.runtime.intentPreview = {
     selectedCapability: "coding",
@@ -1503,7 +1455,7 @@ test("read-only coding task is delegated without giving the main Agent a reposit
     requestedOutputs: ["answer"],
   });
   expect(JSON.stringify(spec)).not.toContain(
-    fixture.registry.getCodingWorkspace(installation.codingWorkspaceId!)!.rootPath,
+    fixture.codingWorkspaceOf(installation).rootPath,
   );
   expect(fixture.registry.getCodingAttemptSchedule(attempt.attemptId)).toMatchObject({
     status: "queued",
@@ -1520,7 +1472,7 @@ test("an explicit read-only request overrides a mistaken write classification", 
     "group-read-only-override",
     "Repository Expert",
     "Answer from evidence",
-    { capabilityPacks: ["assistant", "coding"], codingWorkspace: true },
+    { codingWorkspace: true },
   );
   fixture.runtime.intentPreview = {
     selectedCapability: "coding",
@@ -1564,7 +1516,7 @@ test("a file-scoped do-not-modify clause does not remove write authority", async
     "group-write-with-local-guard",
     "Builder",
     "Build and verify",
-    { capabilityPacks: ["assistant", "coding"], codingWorkspace: true },
+    { codingWorkspace: true },
   );
   fixture.runtime.intentPreview = {
     selectedCapability: "coding",
@@ -1598,7 +1550,7 @@ test("an English file-scoped no-change clause does not remove write authority", 
     "group-write-with-english-local-guard",
     "Builder",
     "Build and verify",
-    { capabilityPacks: ["assistant", "coding"], codingWorkspace: true },
+    { codingWorkspace: true },
   );
   fixture.runtime.intentPreview = {
     selectedCapability: "coding",
@@ -1632,7 +1584,7 @@ test("a model-routed repository implementation question becomes a background rea
     "voxloom",
     "Repository Expert",
     "Answer from evidence",
-    { capabilityPacks: ["assistant", "coding"], codingWorkspace: true },
+    { codingWorkspace: true },
   );
   fixture.runtime.intentPreview = {
     selectedCapability: "coding",
@@ -1677,7 +1629,7 @@ test("a model-routed repository relationship question becomes a background read-
     "voxloom",
     "Repository Expert",
     "Answer from evidence",
-    { capabilityPacks: ["assistant", "coding"], codingWorkspace: true },
+    { codingWorkspace: true },
   );
   fixture.runtime.intakeDecision = {
     schemaVersion: "voxloom.intake-decision.v1",
@@ -1718,15 +1670,13 @@ test("a model-routed repository relationship question becomes a background read-
 });
 
 test("foreground Agent policy applies after the model routes an English repository question", async () => {
-  const fixture = makeDispatchFixture();
+  const fixture = makeDispatchFixture({ codingExecutionMode: "foreground" });
   const installation = fixture.bind(
     "flyclaw-runtime",
     "Repository Expert",
     "Answer from evidence",
     {
-      capabilityPacks: ["assistant", "coding"],
       codingWorkspace: true,
-      codingExecutionMode: "foreground",
     },
   );
   fixture.runtime.intentPreview = {
@@ -1760,7 +1710,7 @@ test("a generic repository-name token does not turn a knowledge question into co
     "acme-runtime",
     "Repository Expert",
     "Answer from evidence",
-    { capabilityPacks: ["assistant", "coding"], codingWorkspace: true },
+    { codingWorkspace: true },
   );
   fixture.runtime.intentPreview = {
     selectedCapability: "assistant",
@@ -1787,7 +1737,7 @@ test("an English domain question naming the workspace remains conversation", asy
     "flyclaw",
     "Repository Expert",
     "Answer from evidence",
-    { capabilityPacks: ["assistant", "coding"], codingWorkspace: true },
+    { codingWorkspace: true },
   );
   fixture.runtime.intentPreview = {
     selectedCapability: "assistant",
@@ -1814,7 +1764,7 @@ test("a model-routed short repository question becomes coding", async () => {
     "go",
     "Repository Expert",
     "Answer from evidence",
-    { capabilityPacks: ["assistant", "coding"], codingWorkspace: true },
+    { codingWorkspace: true },
   );
   fixture.runtime.intentPreview = {
     selectedCapability: "coding",
@@ -1844,7 +1794,7 @@ test("a deterministic Runtime contract error fails once and preserves diagnostic
     "group-a",
     "Assistant",
     "Answer only",
-    { capabilityPacks: ["assistant"] },
+    {},
   );
   fixture.runtime.runError = new RuntimeHostError(
     "runtime_contract_invalid",
@@ -1876,7 +1826,6 @@ test("a deterministic Runtime contract error fails once and preserves diagnostic
 test("an untyped failure that resembles a Runtime code remains retryable", async () => {
   const fixture = makeDispatchFixture({ runtimeFailures: 1 });
   fixture.bind("group-a", "Assistant", "Answer only", {
-    capabilityPacks: ["assistant"],
   });
   fixture.runtime.runError = new Error("upstream invalid_request transport failure");
   const inboxId = fixture.acceptMention(
@@ -1900,7 +1849,7 @@ test("repository inspection never falls back to a foreground Runtime code-eviden
     "group-a",
     "Repository Expert",
     "Answer from evidence",
-    { capabilityPacks: ["assistant", "coding"], codingWorkspace: true },
+    { codingWorkspace: true },
   );
   fixture.runtime.intentPreview = {
     selectedCapability: "coding",
@@ -1929,7 +1878,7 @@ test("a CodingTask outcome is available to the main Agent when the user asks why
     "group-a",
     "Teammate",
     "Help and build",
-    { capabilityPacks: ["assistant", "coding"], codingWorkspace: true },
+    { codingWorkspace: true },
   );
   fixture.runtime.intentPreview = {
     selectedCapability: "coding",
@@ -1982,7 +1931,7 @@ test("capability routing retries a transient intake failure without asking the u
     "group-a",
     "Teammate",
     "Help and build",
-    { capabilityPacks: ["assistant", "coding"], codingWorkspace: true },
+    { codingWorkspace: true },
   );
   fixture.runtime.intentFailuresRemaining = 1;
   fixture.runtime.intentPreview = {
@@ -2026,7 +1975,7 @@ test("a terminal intake failure falls back to a direct answer instead of a dead-
     "group-a",
     "Teammate",
     "Help and build",
-    { capabilityPacks: ["assistant", "coding"], codingWorkspace: true },
+    { codingWorkspace: true },
   );
   fixture.runtime.intentFailuresRemaining = 1;
   fixture.acceptMention("group-a", "event-a", "所以你是单线程按顺序返回的吗？");
@@ -2047,7 +1996,7 @@ test("background coding execution leaves same-group and other-group chat respons
     "group-a",
     "Teammate",
     "Help and build",
-    { capabilityPacks: ["assistant", "coding"], codingWorkspace: true },
+    { codingWorkspace: true },
   );
   fixture.runtime.intentPreview = {
     selectedCapability: "coding",
@@ -2139,35 +2088,37 @@ test("a pinned installation runs its immutable Agent revision", async () => {
   expect(fixture.runtime.calls).toHaveLength(1);
   expect(fixture.runtime.calls[0]?.instructions[0]).toBe("Instruction v1");
   expect(fixture.runtime.calls[0]).toMatchObject({
-    sessionScopeId: conversationSessionScopeId(installed.installationId, "user"),
+    sessionScopeId: conversationSessionScopeId(installed.installationId, "user", "group"),
     instructionRevision: 1,
     requestedCapabilities: ["read"],
   });
 });
 
-test("coding conversation with a bound workspace requests write tools and forwards KnowLoom kbs", async () => {
+test("R12: a conversation run takes its write tools from the Agent's working directory, not from a bound repository, and forwards KnowLoom kbs", async () => {
   const fixture = makeDispatchFixture();
-  const installed = fixture.bind(
-    "group-a",
-    "Builder",
-    "Build and verify",
-    {
-      capabilityPacks: ["assistant", "coding"],
-      codingWorkspace: true,
+  const dataDir = mkdtempSync(join(tmpdir(), "voxloom-conv-ws-"));
+  try {
+    const paths = resolvePaths(dataDir);
+    mkdirSync(paths.root, { recursive: true });
+    writeSettings(paths, { workspaceWriteWithoutSandbox: true });
+    const installed = fixture.bind(
+      "group-a",
+      "Builder",
+      "Build and verify",
+      { knowloomKbs: ["kb_9b2a4a05629b4261a31eafce396d7af5"] },
+    );
+    fixture.acceptMention("group-a", "event-a", "PZ1 属于哪个 palladium");
+
+    await new Dispatcher({ ...fixture.dependencies, paths }).tick(1_000);
+
+    expect(fixture.runtime.calls).toHaveLength(1);
+    expect(fixture.runtime.calls[0]).toMatchObject({
+      sessionScopeId: conversationSessionScopeId(installed.installationId, "user", "group"),
+      requestedCapabilities: ["read", "write"],
       knowloomKbs: ["kb_9b2a4a05629b4261a31eafce396d7af5"],
-    },
-  );
-  fixture.acceptMention("group-a", "event-a", "PZ1 属于哪个 palladium");
-
-  await new Dispatcher(fixture.dependencies).tick(1_000);
-
-  expect(fixture.runtime.calls).toHaveLength(1);
-  expect(fixture.runtime.calls[0]).toMatchObject({
-    sessionScopeId: conversationSessionScopeId(installed.installationId, "user"),
-    requestedCapabilities: ["read", "write"],
-    knowloomKbs: ["kb_9b2a4a05629b4261a31eafce396d7af5"],
-  });
-  expect(fixture.runtime.calls[0]?.repositoryRoot).toContain("repositories/group-a");
+    });
+    expect(fixture.runtime.calls[0]?.repositoryRoot).toContain(`agent-homes/${installed.agentId}`);
+  } finally { rmSync(dataDir, { recursive: true, force: true }); }
 });
 
 test("unbound and non-mentioned group events never reach Runtime", async () => {
@@ -2234,7 +2185,6 @@ test("direct conversations fall back to the built-in DingTalk card template", as
 test("terminal failure recovery streams through the built-in DingTalk template", async () => {
   const fixture = makeDispatchFixture();
   fixture.bind("group-a", "Teammate", "Help and build", {
-    capabilityPacks: ["assistant"],
   });
   fixture.clearStreamingTemplate();
   fixture.runtime.intentFailuresRemaining = 1;
@@ -2254,7 +2204,6 @@ test("terminal failure recovery streams through the built-in DingTalk template",
 test("terminal failure recovery falls back to plain text for feishu without a template", async () => {
   const fixture = makeDispatchFixture({ provider: "feishu" });
   fixture.bind("group-a", "Teammate", "Help and build", {
-    capabilityPacks: ["assistant"],
   });
   fixture.clearStreamingTemplate();
   fixture.runtime.intentFailuresRemaining = 1;
@@ -2274,15 +2223,13 @@ test("terminal failure recovery falls back to plain text for feishu without a te
 });
 
 test("foreground coding falls back to the built-in coding card template", async () => {
-  const fixture = makeDispatchFixture();
+  const fixture = makeDispatchFixture({ codingExecutionMode: "foreground" });
   fixture.bind(
     "group-a",
     "Builder",
     "Build and verify",
     {
-      capabilityPacks: ["coding"],
       codingWorkspace: true,
-      codingExecutionMode: "foreground",
     },
   );
   fixture.clearStreamingTemplate();
@@ -2305,15 +2252,13 @@ test("foreground coding falls back to the built-in coding card template", async 
 });
 
 test("foreground coding degrades for providers without a built-in coding template", async () => {
-  const fixture = makeDispatchFixture({ provider: "feishu" });
+  const fixture = makeDispatchFixture({ provider: "feishu", codingExecutionMode: "foreground" });
   const installation = fixture.bind(
     "group-a",
     "Builder",
     "Build and verify",
     {
-      capabilityPacks: ["coding"],
       codingWorkspace: true,
-      codingExecutionMode: "foreground",
     },
   );
   fixture.clearStreamingTemplate();
@@ -2368,7 +2313,7 @@ test("auto-installs and runs an unmentioned direct conversation", async () => {
   expect(fixture.channel.removals).toHaveLength(1);
 });
 
-test("keeps a finalized reply retryable until its reaction is removed", async () => {
+test("keeps a finalized reply retryable until its reaction is removed", async () => withFeatures(withoutCoding(), async () => {
   const fixture = makeDispatchFixture();
   fixture.createDefaultAgent();
   fixture.channel.removalFailuresRemaining = 3;
@@ -2391,9 +2336,9 @@ test("keeps a finalized reply retryable until its reaction is removed", async ()
   expect(fixture.runtime.calls).toHaveLength(1);
   expect(fixture.channel.starts).toHaveLength(1);
   expect(fixture.channel.updates.filter((item) => item.final)).toHaveLength(1);
-});
+}));
 
-test("keeps pre-output terminal failure retryable until its reaction is removed", async () => {
+test("keeps pre-output terminal failure retryable until its reaction is removed", async () => withFeatures(withoutCoding(), async () => {
   const fixture = makeDispatchFixture({ runtimeFailures: 1 });
   fixture.createDefaultAgent();
   fixture.channel.removalFailuresRemaining = 2;
@@ -2427,7 +2372,7 @@ test("keeps pre-output terminal failure retryable until its reaction is removed"
     final: true,
     error: false,
   });
-});
+}));
 
 test("a reaction apply failure is terminal and does not request removal", async () => {
   const fixture = makeDispatchFixture({ runtimeFailures: 1 });
@@ -2691,7 +2636,7 @@ test("dynamic knowledge propose and confirm controls never invoke Runtime", asyn
   );
 });
 
-test("a delivered non-mentioned suggestion becomes a pending typed candidate", async () => {
+test("a delivered non-mentioned suggestion becomes an automatic typed observation", async () => {
   const fixture = makeDispatchFixture();
   const installation = fixture.bind("group-a", "Agent", "Instruction");
   fixture.runtime.knowledgeResult = {
@@ -2718,7 +2663,8 @@ test("a delivered non-mentioned suggestion becomes a pending typed candidate", a
   expect(candidates[0]).toMatchObject({
     kind: "suggestion",
     title: "支持普通群聊沉淀",
-    status: "pending",
+    status: "active",
+    tier: "observation",
   });
   expect(candidates[0]!.sourceMessageIds).toHaveLength(1);
   expect(fixture.channel.sent.map((item) => item.message.text).join("\n")).toContain(
@@ -2769,8 +2715,8 @@ test("every fifth delivered non-mention gets semantic window analysis", async ()
   fixture.runtime.knowledgeResult = {
     sourceRuntimeRunId: "observer:window-5",
     kind: "decision",
-    title: "统一发布窗口",
-    content: "团队统一在每周二晚间发布。",
+    title: "发布窗口调整",
+    content: "本次发布窗口调整到周二晚间。",
     confidence: 0.88,
     sourceMessageIds: [],
   };
@@ -2791,8 +2737,9 @@ test("every fifth delivered non-mention gets semantic window analysis", async ()
   ]);
   expect(fixture.workspaceManager.open(installation).listDynamicCandidates()[0]).toMatchObject({
     kind: "decision",
-    title: "统一发布窗口",
-    status: "pending",
+    title: "发布窗口调整",
+    status: "active",
+    tier: "observation",
   });
 });
 
@@ -2808,7 +2755,9 @@ test("a mentioned suggestion is accumulated from the completed answer and prompt
   expect(fixture.workspaceManager.open(installation).listDynamicCandidates()[0]).toMatchObject({
     kind: "suggestion",
     title: "我建议加入代码能力",
+    // A first-person statement is not eligible for automatic sedimentation (M3 content gate).
     status: "pending",
+    tier: null,
   });
   expect(
     [...fixture.channel.updates].reverse().find((update) => update.final)?.content,
@@ -2834,4 +2783,42 @@ test("strong non-mention signals fall back to a local candidate when analysis fa
     status: "pending",
   });
   expect(fixture.registry.getInbox(inboxId)?.status).toBe("completed");
+});
+
+// ---- R13: the group-memory feature ----
+test("R13 group-memory off: no observer window, no candidates, no 「沉淀」 controls; the same text is an ordinary message", async () => {
+  await withFeatures([], async () => {
+    const fixture = makeDispatchFixture();
+    const installation = fixture.bind("group-a", "Agent", "Instruction");
+    fixture.runtime.knowledgeResult = {
+      sourceRuntimeRunId: "observer:event-suggestion", kind: "suggestion", title: "支持普通群聊沉淀",
+      content: "建议机器人在没有被 @ 时也整理待确认知识。", confidence: 0.95, sourceMessageIds: [],
+    };
+    fixture.acceptText("group-a", "event-suggestion", false, "我建议机器人在没有被@时也可以记下来");
+    await new Dispatcher(fixture.dependencies).tick(1_000);
+    expect(fixture.runtime.knowledgeCalls).toHaveLength(0);
+    expect(fixture.workspaceManager.open(installation).listDynamicCandidates()).toEqual([]);
+
+    const direct = makeDispatchFixture();
+    direct.createDefaultAgent();
+    direct.acceptDirect("direct-a", "event-question", "故障怎么处理");
+    const dispatcher = new Dispatcher(direct.dependencies);
+    await dispatcher.tick(1_000);
+    direct.acceptDirect("direct-a", "event-propose", "沉淀一下");
+    await dispatcher.tick(2_000);
+    expect(direct.runtime.calls).toHaveLength(2);
+    const bound = direct.registry.findInstallation("dingtalk", "c1", "direct-a")!;
+    expect(direct.workspaceManager.open(bound).listDynamicCandidates()).toEqual([]);
+  });
+});
+
+test("R13 group-memory off: a knowledge question still reaches KnowLoom retrieval (the Agent's knowledge bases are forwarded to the run)", async () => {
+  await withFeatures([], async () => {
+    const fixture = makeDispatchFixture();
+    fixture.bind("group-a", "KB Agent", "Answer from the knowledge bases only", { knowloomKbs: ["kb_9b2a4a05629b4261a31eafce396d7af5"] });
+    fixture.acceptMention("group-a", "event-a", "PZ1 属于哪个 palladium");
+    await new Dispatcher(fixture.dependencies).tick(1_000);
+    expect(fixture.runtime.calls).toHaveLength(1);
+    expect(fixture.runtime.calls[0]).toMatchObject({ knowloomKbs: ["kb_9b2a4a05629b4261a31eafce396d7af5"], requestedCapabilities: ["read"] });
+  });
 });

@@ -60,7 +60,8 @@ describe("Console and server type boundaries", () => {
     expect(scripts["typecheck:console"]).toBe("tsc --noEmit -p tsconfig.console.json");
     expect(scripts["typecheck:workbench-ime"]).toBe("tsc --noEmit -p tsconfig.workbench-ime.json");
     expect(scripts.typecheck).toBe("bun run typecheck:server && bun run typecheck:console && bun run typecheck:workbench-ime");
-    expect(scripts.verify).toBe("bun test && bun run typecheck && bun run compile && bun run smoke:compiled");
+    expect(scripts.verify).toBe("bun test && bun run typecheck && bun run compile && bun run smoke:compiled && bun run compile:all");
+    expect(scripts["compile:all"]).toBe("VOXLOOM_FEATURES=all bun scripts/build.ts");
   });
 
   test("browser tsc accepts DOM and DOM.Iterable with the actual inherited config", async () => {

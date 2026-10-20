@@ -789,3 +789,16 @@ test("20 reconcile skips a call of unknown outcome and never resends", async () 
   expect(r.get(c.callId).state).toBe("unknown");
   expect(p.executor.received).toEqual([]);
 }, 60_000);
+
+
+test("an ingress-restricted parent cannot send a new call to an unscoped remote Agent", async () => {
+  let sent = 0;
+  const c = new AgentCallCoordinator({ store: null as never,
+    callableAgents: () => [{ ownerAccountId: USER, agentId: "remote", revision: 1, name: "Remote", summary: "", maxTaskRuntimeSeconds: 300, kind: "a2a", a2aCardUrl: "https://remote.example.test/card" }],
+    startChild: async () => { throw new Error("unexpected local call"); }, replyChild: async () => {}, cancelChild: async () => {},
+    remote: { start: async () => { sent++; }, sendInput: async () => { sent++; }, cancel: async () => {} },
+  });
+  const port = c.port({ userId: USER, requestId: "22222222-2222-4222-8222-222222222222", agent: { ownerAccountId: USER, agentId: "parent" }, team: null, role: null, allowRemote: false, deadlineAt: () => null, runRound: () => 1, isLive: () => true });
+  await expect(port.invoke("submit", { target: { agent_id: "remote", owner_account_id: USER }, message: "do work" }, { toolCallId: "restricted", signal: new AbortController().signal, deadlineAt: null })).rejects.toMatchObject({ code: "agent_call_not_permitted" });
+  expect(sent).toBe(0);
+});

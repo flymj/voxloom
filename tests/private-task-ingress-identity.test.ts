@@ -18,21 +18,21 @@ test("DingTalk recipient identity is stamped only from the authenticated connect
   expect(untrusted).not.toHaveProperty("recipientRobotCode");
 });
 
-function fixture(mode: "conversation" | "private_task" = "private_task", coding = false, conversationKind: "direct" | "group" = "direct") {
+function fixture(mode: "conversation" | "private_task" = "private_task", coding = false, conversationKind: "direct" | "group" = "direct", registered = true) {
   const f = makeDispatchFixture();
-  const bound = f.bind("conv", "Assistant", "Answer", { conversationKind, ...(coding ? { capabilityPacks: ["assistant", "coding"], codingWorkspace: true } : {}) });
+  const bound = f.bind("conv", "Assistant", "Answer", { conversationKind, ...(coding ? { codingWorkspace: true } : {}) });
   const installation = mode === "private_task" ? f.registry.setInstallationTaskMode(bound.installationId, mode, bound.revision) : bound;
   const connection = f.registry.getConnection("c1")!;
   const event = normalizeDingTalkCallback("c1", JSON.stringify({ ...payload, conversationType: conversationKind === "direct" ? "1" : "2", isInAtList: true }), 1, connection).event;
   const inputs: SubmitIntakeInput[] = [];
-  Object.assign(f.runtime, { completePrompt: async () => JSON.stringify({ intent: "public_read" }) });
-  const dispatcher = new Dispatcher({ ...f.dependencies, privateTaskIntake: { hostAccountId: PLATFORM_OWNER_ACCOUNT_ID, port: { async submit(input) { inputs.push(input); return { created: true }; } } } });
+  // R6-2: the host vouches for the sender (registered) or not (open); that alone decides between their own task and the shared read-only run.
+  const inspectSender = () => registered ? { bound: true, personalExecution: true, selfRoute: "sender_registered" as const } : { bound: false, personalExecution: false, selfRoute: "sender_open" as const };
+  const dispatcher = new Dispatcher({ ...f.dependencies, privateTaskIntake: { hostAccountId: PLATFORM_OWNER_ACCOUNT_ID, port: { inspectSender, async submit(input) { inputs.push(input); return { created: true }; } } } });
   return { f, installation, connection, event, inputs, dispatcher };
 }
 
-test("personal operation intentions enter the identity-controlled coordinator without a Runtime Run", async () => {
+test("a registered sender's message enters the identity-controlled coordinator without a Runtime Run", async () => {
   const h = fixture();
-  Object.assign(h.f.runtime, { completePrompt: async () => JSON.stringify({ intent: "personal_operation" }) });
   h.f.registry.acceptEvent(h.event);
   await h.dispatcher.tick();
   expect(h.inputs).toHaveLength(1);
@@ -42,8 +42,8 @@ test("personal operation intentions enter the identity-controlled coordinator wi
   expect(h.f.workspaceManager.open(h.installation).inboundMessageCount()).toBe(0);
 });
 
-test.each((["conversation", "private_task"] as const).flatMap(mode => [false, true].flatMap(coding => (["direct", "group"] as const).map(kind => [mode, coding, kind] as const))))("ordinary DingTalk Q&A needs no binding and keeps only shared read authority (mode=%s, repository=%s, kind=%s)", async (mode, coding, kind) => {
-  const h = fixture(mode, coding, kind);
+test.each((["conversation", "private_task"] as const).flatMap(mode => [false, true].flatMap(coding => (["direct", "group"] as const).map(kind => [mode, coding, kind] as const))))("ordinary DingTalk Q&A needs no binding and keeps only shared read authority and ignores any stale repository record (mode=%s, record=%s, kind=%s)", async (mode, coding, kind) => {
+  const h = fixture(mode, coding, kind, false);
   h.f.registry.acceptEvent(h.event);
   await h.dispatcher.tick();
   expect(h.inputs).toEqual([]);
@@ -53,15 +53,14 @@ test.each((["conversation", "private_task"] as const).flatMap(mode => [false, tr
   expect(run.hostGrant).toBeUndefined();
   expect(run.sessionScopeId).toContain("public-read");
   expect(h.f.runtime.intakeCalls).toEqual([]);
-  if (coding) {
-    const repo = h.f.registry.getCodingWorkspace(h.installation.codingWorkspaceId!)!;
-    expect(run.repositoryRoot).toBe(repo.rootPath);
-    expect(run.repositories).toEqual([{ repositoryId: repo.codingWorkspaceId, rootPath: repo.rootPath, accessMode: "read_only" }]);
-  }
+  // R12: a shared read never mounts a repository; repositories are checkouts inside an Agent's own working directory.
+  expect(run.repositoryRoot).toBeUndefined();
+  expect(run.repositories).toBeUndefined();
+  if (coding) expect(h.f.codingWorkspaceOf(h.installation)).toBeDefined();
 });
 
 test("public conversation never resumes a previous write-capable foreground admission", async () => {
-  const h = fixture("conversation", true);
+  const h = fixture("conversation", true, "direct", false);
   let replayReads = 0;
   Object.assign(h.f.runtime, { prepareForegroundReplay: async () => { replayReads++; throw new Error("old write run must not resume"); } });
   h.f.registry.acceptEvent(h.event);
@@ -72,7 +71,6 @@ test("public conversation never resumes a previous write-capable foreground admi
 
 test("persisted normalized inbox identity survives a later bot configuration change and is rejected", async () => {
   const h = fixture();
-  Object.assign(h.f.runtime, { completePrompt: async () => JSON.stringify({ intent: "personal_operation" }) });
   h.f.registry.acceptEvent(h.event);
   h.f.registry.configureConnection("c1", { ...h.connection, clientId: "different-app", robotCode: "different-bot" }, h.connection.revision);
   await h.dispatcher.tick();
@@ -83,7 +81,6 @@ test("persisted normalized inbox identity survives a later bot configuration cha
 
 test("an inbox without a trusted recipient client cannot borrow the live connection identity", async () => {
   const h = fixture();
-  Object.assign(h.f.runtime, { completePrompt: async () => JSON.stringify({ intent: "personal_operation" }) });
   const { recipientClientId: _client, recipientRobotCode: _bot, ...event } = h.event;
   h.f.registry.acceptEvent(event);
   await h.dispatcher.tick();
@@ -94,7 +91,6 @@ test("an inbox without a trusted recipient client cannot borrow the live connect
 
 test("missing trusted bot code remains absent in intake so proactive DM can fail closed", async () => {
   const h = fixture();
-  Object.assign(h.f.runtime, { completePrompt: async () => JSON.stringify({ intent: "personal_operation" }) });
   const { recipientRobotCode: _bot, ...event } = h.event;
   h.f.registry.acceptEvent(event);
   await h.dispatcher.tick();
@@ -106,7 +102,6 @@ test("missing trusted bot code remains absent in intake so proactive DM can fail
 
 test("a persisted foreground replay cannot bypass DingTalk identity routing or select an old Agent revision", async () => {
   const h = fixture();
-  Object.assign(h.f.runtime, { completePrompt: async () => JSON.stringify({ intent: "personal_operation" }) });
   const current = h.f.registry.getAgent(h.installation.agentId)!;
   const changed = h.f.registry.updateAgent(current.agentId, current.revision, { instructions: "Current instructions" });
   const accepted = h.f.registry.acceptEvent(h.event);
@@ -125,32 +120,32 @@ test("a persisted foreground replay cannot bypass DingTalk identity routing or s
   expect(replayReads).toBe(0);
 });
 
-test("personal operations require identity even in conversation mode", async () => {
+test("a registered sender runs as themselves even in conversation mode; the shared run never starts", async () => {
   const h = fixture("conversation", true);
-  Object.assign(h.f.runtime, { completePrompt: async () => JSON.stringify({ intent: "personal_operation" }) });
   h.f.registry.acceptEvent({ ...h.event, text: "替我修改 rivet 的源码" });
   await h.dispatcher.tick();
   expect(h.inputs).toHaveLength(1);
   expect(h.f.runtime.calls).toEqual([]);
 });
 
-test("shared repository reads remain available when personal local execution is disabled", async () => {
+test("a shared read stays read-only with no repository mount when personal local execution is disabled", async () => {
   const h = fixture("private_task", true);
   const dispatcher = new Dispatcher({ ...h.f.dependencies, localExecutionDisabled: true,
-    privateTaskIntake: { hostAccountId: PLATFORM_OWNER_ACCOUNT_ID, port: { async submit(input) { h.inputs.push(input); return { created: true }; } } },
+    privateTaskIntake: { hostAccountId: PLATFORM_OWNER_ACCOUNT_ID, port: { inspectSender: () => ({ bound: false, personalExecution: false, selfRoute: "sender_open" as const }), async submit(input) { h.inputs.push(input); return { created: true }; } } },
   });
   h.f.registry.acceptEvent(h.event);
   await dispatcher.tick();
   expect(h.inputs).toEqual([]);
   expect(h.f.runtime.calls[0]?.requestedCapabilities).toEqual(["read"]);
-  expect(h.f.runtime.calls[0]?.repositories?.[0]?.accessMode).toBe("read_only");
+  expect(h.f.runtime.calls[0]?.repositories).toBeUndefined();
 });
 
-test("invalid intent completion cannot enter the shared read route", async () => {
-  const h = fixture("conversation", true);
-  Object.assign(h.f.runtime, { completePrompt: async () => 'unconfirmed' });
+test("a sender the host cannot vouch for (no inspector) is an open sender: shared read-only run, never a task", async () => {
+  const h = fixture("conversation", true, "group", true);
+  const dispatcher = new Dispatcher({ ...h.f.dependencies, privateTaskIntake: { hostAccountId: PLATFORM_OWNER_ACCOUNT_ID, port: { async submit(input) { h.inputs.push(input); return { created: true }; } } } });
   h.f.registry.acceptEvent(h.event);
-  await h.dispatcher.tick();
-  expect(h.inputs).toHaveLength(1);
-  expect(h.f.runtime.calls).toEqual([]);
+  await dispatcher.tick();
+  expect(h.inputs).toEqual([]);
+  expect(h.f.runtime.calls).toHaveLength(1);
+  expect(h.f.runtime.calls[0]!.requestedCapabilities).toEqual(["read"]);
 });

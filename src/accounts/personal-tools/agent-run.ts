@@ -20,7 +20,7 @@ import type { PersonalRequestAgent, PersonalRequestSource } from "./model.ts";
 import { selfContextSection, selfOperationStatuses, type SelfContextInput } from "./self-context.ts";
 
 export const PERSONAL_TASK_HOST_NOTE =
-  "This is the initiator's private task. Use only the personal account routes explicitly supplied by the host for this run. For the personal_tools route, write actions wait for the owner's confirmation in the Console; follow the current native CLI guidance when that route is available. For multi-step tasks, give concise user-facing progress updates before the next meaningful step and after important findings. State what you are doing, what you found, and what comes next; do not wait until the final answer to communicate. These updates are public task commentary, not hidden reasoning.";
+  "This is the initiator's private task. Use only the personal account routes explicitly supplied by the host for this run. For the personal_tools route, write actions wait for the owner's confirmation in the Console; follow the current native CLI guidance when that route is available. Write every user-facing reply, question, and progress update in Chinese. If the host memory profile for this sender explicitly sets a reply language, follow that setting. For multi-step tasks, give concise user-facing progress updates before the next meaningful step and after important findings. State which step finished, what was found or what failed, and what remains; do not use vague filler, and do not wait until the final answer to communicate. These updates are public task commentary, not hidden reasoning.";
 
 export type ResultDeliveryHint = "selected" | "ambiguous" | "unknown" | "none";
 
@@ -111,6 +111,10 @@ export interface PersonalSelfOptions {
   userId: string;
   ownerDisplayName?: string | null;
   machinesAvailable: boolean;
+  /** Host-admitted schedule delivery binding; source alone never establishes availability. */
+  scheduleConversationKind?: "direct" | "group" | null;
+  /** Host-safe explanation when the run cannot bind a schedule to its source conversation. */
+  scheduleConversationReason?: string;
   /** Operations this deployment can perform; defaults to everything the code implements. */
   implementedOperations?: ReadonlySet<string>;
 }
@@ -121,6 +125,8 @@ export interface PersonalAgentRun {
   input: GenericRunInput;
   maxWallSeconds: number | null;
   privateRoute?: PrivateModelRoute | null;
+  /** R11: what the Runtime capability request was derived from (traced on run.prepared). */
+  workspace: { dirs: number; write: boolean };
 }
 
 /**
@@ -180,8 +186,7 @@ export function buildPersonalAgentRun(options: {
   team?: PersonalTeamContext;
 }): PersonalAgentRun {
   const definition = (options.load ?? loadTenantAgentDefinition)(options.paths, options.agent);
-  if (definition === null || !definition.enabled || definition.kind !== "local"
-    || !definition.capabilityPacks.some(pack => pack === "assistant" || pack === "exec") || definition.revision !== options.agent.revision) {
+  if (definition === null || !definition.enabled || definition.kind !== "local" || definition.revision !== options.agent.revision) {
     throw new Error("personal_agent_unavailable");
   }
   const workspaceId = `personal-${options.requestId}`;
@@ -203,12 +208,18 @@ export function buildPersonalAgentRun(options: {
       thinkingEffort: definition.thinkingEffort ?? null, skillNames: definition.skills.map(skill => skill.name),
       knowledgeBaseCount: definition.knowloomKbs.length, mcpServerIds: definition.mcpServers, owned, ownerDisplayName: options.self.ownerDisplayName ?? null,
       sourceProvider, machinesAvailable: options.self.machinesAvailable, defaultProviderSkills,
+      ...(options.self.scheduleConversationKind === undefined ? {} : { scheduleConversationKind: options.self.scheduleConversationKind }),
+      ...(options.self.scheduleConversationReason === undefined ? {} : { scheduleConversationReason: options.self.scheduleConversationReason }),
       operations: selfOperationStatuses({ owned, sourceProvider, ...(options.self.implementedOperations === undefined ? {} : { implemented: options.self.implementedOperations }) }),
     };
   }
+  // R11: the Runtime capability comes from the workspace alone: write needs a read_write directory (and a verified executor).
+  const hasWritableDirectory = definition.workspaceDirectories.some(directory => directory.access === "read_write");
+  const requestedCapabilities: ["read"] | ["read", "write"] = options.executorVerified === true && hasWritableDirectory && !definition.readOnly ? ["read", "write"] : ["read"];
   return {
     maxWallSeconds,
     privateRoute,
+    workspace: { dirs: definition.workspaceDirectories.length, write: requestedCapabilities.length === 2 },
     ...(self === undefined ? {} : { self }),
     input: {
       correlationId: options.correlationId,
@@ -219,8 +230,7 @@ export function buildPersonalAgentRun(options: {
       agentId: definition.agentId,
       telemetry: { source: "analysis" },
       skills: definition.skills,
-      // The definition carries capability packs, not Runtime capabilities; the scheduler uses read-only too.
-      requestedCapabilities: options.executorVerified === true ? ["read", "write"] : ["read"],
+      requestedCapabilities,
       instructions: [definition.instructions, PERSONAL_TASK_HOST_NOTE, ...(options.source ? [taskDeliveryHint(options.source, options.resultDelivery)] : []),
         ...(self === undefined ? [] : [selfContextSection(self)]),
         ...(options.team === undefined ? [] : [renderTeamInstruction(options.team)])],
@@ -228,6 +238,7 @@ export function buildPersonalAgentRun(options: {
       thinkingEffort: definition.thinkingEffort,
       knowloomKbs: definition.knowloomKbs,
       mcpServers: definition.mcpServers,
+      ...(definition.readOnly ? { readOnly: true } : {}),
       // Public web tools are basic account capabilities; channel bindings gate individual runs.
       webAccessEnabled: true,
       message: options.message,

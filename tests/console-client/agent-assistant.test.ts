@@ -19,6 +19,7 @@ const revisions = [
   { revision: 1, createdAt: Date.UTC(2026, 9, 7, 3, 0, 0), changedKeys: [], source: "unknown" },
 ];
 type Handler = (path: string, options: any) => unknown;
+const changed: any[] = [];
 async function open(handler?: Handler, current = agent()) {
   const h = await featureHarness("./features/agent-assistant/index.ts", "createAgentAssistantPage", async (path, options) => {
     const custom = handler?.(path, options); if (custom !== undefined) return custom;
@@ -26,7 +27,8 @@ async function open(handler?: Handler, current = agent()) {
     if (path.startsWith(`/agents/${ID}/revisions?`)) return { revisions };
     if (path === `/agents/${ID}/revisions/2`) return agent({ revision: 2, displayName: "旧名字", instructions: "旧指令", limits: { maxConcurrentTasks: null, maxChildAgentsPerTask: null, maxTaskRuntimeSeconds: 300, maxChildRuntimeSeconds: null, maxToolCallsPerTask: null } });
     return {};
-  }, false, [ID]);
+  }, false, [ID, {}, { onAgentChanged: (value: any) => changed.push(value) }]);
+  changed.length = 0;
   await h.page.refresh(); await flush(); return h;
 }
 const posts = (h: any, suffix: string) => h.calls.filter((c: any) => c.options?.method === "POST" && c.path.endsWith(suffix));
@@ -38,18 +40,17 @@ const kbLabel = "我确认为该 Agent 新增知识库 kb-sales", modelLabel = "
 const applyButton = (h: any) => h.button("应用修改");
 
 describe("配置助手 header, history and wording", () => {
-  test("header shows the Agent name, revision and a link back; history rows list source, time and Chinese key summaries", async () => {
+  test("the drawer content shows the Agent name and revision; history moved to the editor header and the page has no back button", async () => {
     const h = await open();
     const t = text(h);
-    for (const part of ["配置助手 · 客服助手", "revision 3", "配置助手", "恢复", "编辑器", "未知", "新增知识库 kb-sales", "单任务执行上限（秒）"]) expect(t).toContain(part);
-    expect(t).toContain(new Date(revisions[0]!.createdAt).toLocaleString("zh-CN"));
-    expect(h.calls.find((c: any) => c.path.includes("/revisions?"))!.path).toBe(`/agents/${ID}/revisions?limit=50`);
-    h.button("返回工作区").click(); expect(h.navigations).toEqual(["#agents/" + ID]);
+    for (const part of ["配置助手 · 客服助手", "revision 3", "对话", "修改提议"]) expect(t).toContain(part);
+    for (const gone of ["版本记录", "恢复到此版本", "返回 Agent 配置"]) expect(t).not.toContain(gone);
+    expect(h.calls.some((c: any) => c.path.includes("/revisions"))).toBe(false);
+    expect(h.document.body.querySelectorAll("button").some((b: any) => b.textContent === "返回 Agent 配置")).toBe(false);
     h.dispose();
   });
   test("confirmation text is generated from the item, not from model text", () => {
     expect(confirmText(kbItem)).toBe(kbLabel);
-    expect(confirmText({ ...kbItem, key: "capabilityPacks+:coding", field: "capabilityPacks", after: "coding" })).toContain("新增能力 coding");
     expect(confirmText({ key: "limits.maxToolCallsPerTask", field: "limits", tier: "confirm", before: 10, after: null })).toBe("我确认调高「每任务工具调用次数」：10 → 继承默认");
     expect(confirmText({ key: "pzoneAccess", field: "pzoneAccess", tier: "confirm", before: "off", after: "public" })).toBe("我确认放宽聊天访问范围：仅自己 → 匿名访客");
     expect(summarizeKeys(["a", "b", "c", "d", "e"].map(k => "modelId"), 2)).toContain("等 5 项");
@@ -115,7 +116,7 @@ describe("对话与修改提议", () => {
     expect(call.options.body).toEqual({ expectedRevision: 3, patch: { displayName: "销售助手", knowloomKbs: ["kb-sales"] }, acknowledged: ["knowloomKbs+:kb-sales", "modelId"], source: "assistant" });
     expect(text(h)).toContain("已生成 revision 4"); expect(text(h)).toContain("revision 4");
     expect(h.document.body.querySelectorAll("button").some((b: any) => b.textContent === "应用修改")).toBe(false);
-    expect(h.calls.filter((c: any) => c.path.includes("/revisions?"))).toHaveLength(2);
+    expect(changed).toHaveLength(1); expect(changed[0].revision).toBe(4);
     // The next message uses the new revision.
     await say(h, "继续");
     expect(posts(h, "/assistant/message").at(-1).options.body.expectedRevision).toBe(4);
@@ -192,50 +193,3 @@ describe("对话与修改提议", () => {
   });
 });
 
-describe("版本记录、查看与恢复", () => {
-  test("view shows a revision's definition read-only", async () => {
-    const h = await open();
-    byLabel(h, "查看 revision 2 的配置").click(); await flush();
-    for (const part of ["revision 2（只读）", "旧名字", "旧指令", "单任务执行上限（秒）：300"]) expect(text(h)).toContain(part);
-    expect(h.calls.some((c: any) => c.path === `/agents/${ID}/revisions/2`)).toBe(true);
-    expect(byLabel(h, "恢复到 revision 3")).toBeUndefined(); // the current revision has no restore
-    h.dispose();
-  });
-  test("restore asks first, posts acknowledged [] and lists skipped fields", async () => {
-    const h = await open((path) => path.endsWith("/restore") ? { agent: agent({ revision: 4 }), items: [], skipped: ["enabled"] } : undefined);
-    byLabel(h, "恢复到 revision 2").click(); await flush();
-    expect(posts(h, "/restore")).toHaveLength(0);
-    h.button("取消").click(); await flush(); expect(posts(h, "/restore")).toHaveLength(0);
-    byLabel(h, "恢复到 revision 2").click(); await flush(); h.button("确认恢复").click(); await flush();
-    expect(posts(h, "/restore")[0].options.body).toEqual({ revision: 2, expectedRevision: 3, acknowledged: [] });
-    expect(text(h)).toContain("已恢复到 revision 2，生成 revision 4"); expect(text(h)).toContain("状态：需在 Agent 编辑器中修改");
-    h.dispose();
-  });
-  test("restore confirmation_required shows checkboxes and retries with the acknowledged keys", async () => {
-    let tries = 0;
-    const h = await open((path) => {
-      if (!path.endsWith("/restore")) return undefined;
-      if (tries++ === 0) throw apiError(409, "confirmation_required", { items: [kbItem, modelItem] });
-      return { agent: agent({ revision: 4 }), items: [kbItem, modelItem], skipped: ["kind"] };
-    });
-    byLabel(h, "恢复到 revision 2").click(); await flush(); h.button("确认恢复").click(); await flush();
-    expect(text(h)).toContain("恢复到 revision 2 需要确认"); expect(text(h)).toContain(kbLabel);
-    expect(h.button("确认并恢复").disabled).toBe(true);
-    box(h, kbLabel); expect(h.button("确认并恢复").disabled).toBe(true);
-    box(h, modelLabel); expect(h.button("确认并恢复").disabled).toBe(false);
-    h.button("确认并恢复").click(); await flush();
-    expect(posts(h, "/restore")[1].options.body).toEqual({ revision: 2, expectedRevision: 3, acknowledged: ["knowloomKbs+:kb-sales", "modelId"] });
-    expect(text(h)).toContain("生成 revision 4"); expect(text(h)).toContain("类型：需在 Agent 编辑器中修改"); expect(text(h)).not.toContain("需要确认");
-    h.dispose();
-  });
-});
-
-describe("入口", () => {
-  test("the Agent workspace has a 配置助手 button that navigates to the page", async () => {
-    const h = await featureHarness("./features/agents/workspace.ts", "createAgentWorkspace", async (path) => path === "/agents" ? [agent()] : [], false, [ID]);
-    await h.page.refresh(); await flush();
-    h.button("配置助手").click();
-    expect(h.navigations).toEqual(["#agents/" + ID + "/assistant"]);
-    h.dispose();
-  });
-});

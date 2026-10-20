@@ -17,12 +17,29 @@ ancestor is group/world writable. The data root itself must remain owned by
 the service user and not group/world writable; control and auth directories
 and credential files retain their private permissions.
 
+A DingTalk staff member (an enterprise identity on a trusted connection) who
+messages the robot gets an account automatically: no username or password step.
+The robot sends one welcome in the private chat and the request runs. Console
+registration stays available, and the account page offers an optional password
+for such accounts. `voxloom config set --dingtalk-auto-provision on|off
+[--max-auto-accounts-per-corp N|none]` (or Settings, run settings) turns this
+off or caps auto-created accounts per corporation; non-enterprise (`open`)
+senders are never given an account. The same corporation and staff id on a
+second connection joins the existing account. Accounts show their origin on the
+operator account page.
+
 New accounts registered in Console or Workbench are enabled and automatically
 receive DingTalk task permission. Operators can still revoke that permission.
-To bind an identity, generate a short-lived command on the account page and send
-it to the connected robot in a private chat. A valid command completes binding
-immediately: the robot replies **绑定成功**, with no further web confirmation.
-Expired or rejected commands reply **绑定未完成** and explain how to retry.
+To attach an existing password account to a DingTalk identity, the person
+messages the robot privately and sends **关联已有帐号**. The robot replies with a
+one-time link (10 minutes); they sign in once with that account's password, and
+the identity moves to it. An auto-created account that has no data yet is merged
+away (its empty tenant directory is removed); otherwise it stays and the person is
+told to ask the operator. The robot confirms with a private notice naming the
+account. On the account page, 钉钉身份 lists the bound identities (自动 or
+已关联); linked ones can be released with 解除, but the last identity of a
+DingTalk-created account cannot be (it would be unreachable). The old
+generate-a-code binding flow is gone.
 
 Build VoxLoom, then start the console against the same data directory used by
 the message service:
@@ -59,38 +76,70 @@ console can run while `voxloom serve` is active. Both use the same durable,
 revision-checked operations; neither process owns a private configuration
 copy.
 
+## Navigation: two shells
+
+The console shows one of two shells, chosen by who signed in. The principle is
+that the operator configures groups and the platform, and a person configures
+only themselves.
+
+**Participant shell** (a signed-in account): 首页 · 我的任务 (tabs 任务 / 定时任务)
+· Agents · 个人资源 (工作帐号 / MCP / Skill / 知识库) · 会话 · 共享给群. The
+account menu at the bottom of the sidebar holds 我的账号 (DingTalk identities,
+optional password), 设置 and 退出登录. 设置 shows only 模型与供应商, 网页搜索
+(Exa / Brave keys) and 帐号与密码 (a link to 我的账号). 会话 is a read-only view
+of the direct chats and groups you are in: which Agent answers, the reply mode,
+the effective 网页访问 value and what is shared. Binding, pausing and unbinding
+a session are operator actions. A personal Agent is a local Agent; QCA and A2A
+options, chat-access scope, code-path disclosure and the
+service profile are not shown.
+
+**Operator shell** (the console token): 用户与授权 (帐号 / 用户组 / 平台 Agent /
+协作团队) · 供给 (平台供给 / 知识库 / MCP 服务 / Skill 库 / 执行机器)
+· 群接入 (会话管理 / 帐号接入概览 / 入站连接 / 推送机器人) · 运行与健康 (需要处理 /
+任务看板 / 运行记录 / 诊断 / 定时任务 / 主动广播) · 平台设置. 平台设置 holds the
+platform model catalog and 运行设置: 群聊并发数, 编程简报超时与结算余量, 无沙箱写入,
+钉钉自动建号, 隔离, 代码仓库主机 (`gitHosts`, the hosts a run's shell may clone from or push to) with the checkout cache limits (`repoCache`), 知识服务地址 and the QCA executor; 网页访问 is its own tab. The Skill
+source hosts and discovery directories (`skillSourceHosts`, `skillRoots`) are under
+供给 → Skill 库. The session editor keeps 回复方式 and 网页访问 at the top and puts
+the revision policy and (with `group-memory`) the dream time in a collapsed 高级
+fold. Old participant links to a moved page open the same page in the operator
+shell, or the nearest personal page for a participant; the CLI and HTTP API are
+unchanged.
+
 ## Understand the objects
 
 The console deliberately separates a reusable Agent from a running instance:
 
 - **Agent** is a reusable definition containing a name, model, instructions,
-  capabilities, coding execution mode, one or more KnowLoom knowledge bases,
-  limits, enabled state, and revision.
+  workspace directories, one or more KnowLoom knowledge bases, Skills, MCP
+  servers, an optional 只读 flag, limits, enabled state, and revision.
 - **Channel** is one provider connection. One DingTalk Channel can receive many
   groups and direct chats.
 - **Discovered conversation** is a group or direct chat observed by a Channel.
 - **Conversation installation** is the isolated running instance for exactly
   one discovered conversation.
-- **Knowledge** and **coding tasks** belong to an installation, not to the
+- **Knowledge** and **tasks** belong to an installation, not to the
   reusable Agent or Channel.
-- **Coding workspace** is a local repository root authorized by an operator.
-  A chat member cannot supply an arbitrary local path.
+- Repositories are not objects: an Agent clones them into its own workspace
+  (`projects/<host>/<org>/<repo>`); see
+  [repositories in the Agent workspace](multi-repository-tasks.md).
 
 One Agent may be bound to many installations. Their messages, static
 knowledge, dynamic accumulation, task attribution, Runtime receipts, and
-coding state remain separate.
+task state remain separate.
 
 ## First setup
 
 1. Open **Agents** and create a reusable definition.
-2. Keep **问答助手** for normal knowledge-backed help. Add **编程** only when
-   the Agent should receive file, terminal, Git, and child-agent tools.
-   Choose **后台执行（可继续聊天）** for repository reading and code changes,
-   or explicitly enable **当前会话执行（等待完成）** when an operator needs it.
-   Knowledge-only answers remain immediate; read-only repository inspection is
-   still a Coding Task and follows the selected execution mode.
-3. If coding is enabled, open **编程空间** and authorize an existing absolute
-   repository directory.
+2. Fill in name, model and instructions. For a knowledge-only Agent choose
+   the 知识库问答 preset in the create drawer: it is read-only, asks for the
+   knowledge bases first and answers every sender only from them. For a
+   working Agent add workspace directories (a `read_write` directory is what
+   lets a run write), knowledge bases, Skills and MCP servers; personal
+   identity (a1 / acode / gh) comes from each requester's own plugin
+   connections.
+3. Repositories need no setup: members ask the Agent, which clones under its
+   workspace and pushes with the requester's own connection.
 4. Open **渠道与会话**, choose **接入钉钉**, and enter the Client ID, Robot
    Code, and Client Secret from the DingTalk application.
 5. The Client Secret is write-only. It is sent once to the local credential
@@ -99,8 +148,7 @@ coding state remain separate.
    content field, and tenant-valid reaction identifiers where needed.
 7. Run `voxloom serve`. Send the robot a direct message, or add it to a group
    and @ it, so the conversation appears under **已发现会话**.
-8. Choose **绑定 Agent**, select the Agent revision policy and optional coding
-   workspace, review the isolation statement, and save.
+8. Choose **绑定 Agent**, select the Agent revision policy, review the isolation statement, and save.
 
 A direct chat can be installed automatically when the Channel has a default
 Agent. Changing that default later does not silently rebind an existing direct
@@ -120,6 +168,15 @@ a DingTalk direct chat; a group room is answered when the bot is `@`-mentioned
 and otherwise retained as observation memory. Replies are posted inside the
 room and never reach the plaza.
 
+## Task permission and isolation
+
+On the **帐号** page, 钉钉任务 shows whether each account may start DingTalk
+tasks (default on) and toggles it. Operators set **隔离** under 平台设置 → 运行设置:
+`shared_host` (default) or `dedicated_executors`, plus whether local execution
+is disabled. Both settings are read at process start, so restart serve and the
+Console after saving. See `docs/operators/dingtalk.md` for what each mode
+requires.
+
 ## Proactive announcements
 
 Open **主动广播** when an Agent should publish one message to selected active
@@ -129,7 +186,7 @@ by default.
 
 Enter the publishing intent and select each recipient explicitly. The Agent
 creates an isolated Markdown draft using only that intent and audience labels;
-it does not inspect target chat history or a coding workspace. Creating or
+it does not inspect target chat history or an Agent workspace. Creating or
 editing the preview sends nothing. Review the frozen content and recipients,
 then use **确认发送** to queue the external effect.
 
@@ -139,6 +196,19 @@ back or resend successful conversations. Only a `dead_letter` target exposes a
 targeted retry action. A successful announcement is retained once in that
 installation's Agent conversation memory, allowing later messages in the same
 conversation to refer to it without exposing it to other installations.
+
+## Personal schedules
+
+Under **我的任务 → 定时任务**, each plan shows its result destination and latest
+delivery outcome. Open a plan for the consent time and recent runs. Destinations
+are **任务页**, **钉钉私聊** or **钉钉群**, with only the last four conversation ID
+characters visible. Binding failures, rejected sends and protected private group
+results fall back to the task page without retry. Pause and delete fence queued
+and in-flight sends before further channel delivery. Only the current group
+shared identity owner can create or manage group delivery; the schedule initiator
+can still pause a plan after ownership changes. See
+[个人定时任务与钉钉会话投递](personal-schedules.md) for self-tool arguments,
+consent, receipts and operating limits.
 
 ## Agent capabilities and limits
 
@@ -164,32 +234,20 @@ runs cannot borrow a channel. Protected personal-knowledge results cannot be
 published by the tool; protection is checked again at delivery time, even after a
 session reset. A refusal never falls back to the initiator's personal account.
 
-New Agents default to the `assistant` capability. This capability can answer
-questions and use the installation's read-only knowledge, but it does not
-receive coding tools.
+New Agents are general Agents: they answer questions, use the installation's
+knowledge and, through their workspace directories, read and change files and
+repositories. A read-only Agent (只读 badge) only answers.
 
 The create form preloads VoxLoom's built-in behavior instructions. Operators
 may edit them before saving. The saved text belongs to that Agent revision and
 does not change when a later VoxLoom version updates the built-in template;
 the edit form's **恢复内置模板** action is the explicit reset path.
 
-The `coding` capability adds durable coding tasks, repository tools, and
-bounded child-agent fan-out. The Agent must also be bound to an enabled coding
-workspace. **后台执行** immediately shows the understood intention and task
-breakdown, releases the conversation, then proactively reports completion.
-**当前会话执行** streams in the source conversation and occupies only that
-conversation lane; other installations remain responsive. If task capacity is
-full or the Channel cannot stream, VoxLoom says so and moves the task to the
-durable background queue. Optional limits cover concurrent tasks, child agents
-per task, task and child runtimes, and tool calls. Empty limits use the Runtime
-default rather than inventing a console-only value.
-
-For a read-only repository question, VoxLoom admits an independently scheduled
-Coding Task with read-only authority. The main Agent immediately acknowledges
-the understood intention and breakdown, remains available for conversation,
-and later sends the finalized result. A bound workspace is not a knowledge
-base: a question that requires reading it is never treated as an immediate
-knowledge answer.
+Optional limits cover concurrent tasks, child agents per task, task and child
+runtimes, and tool calls. Empty limits use the Runtime default rather than
+inventing a console-only value. The durable background coding-task pipeline
+(admission, breakdown acknowledgement, proactive completion report) exists only
+with the `coding-pipeline` feature.
 
 ## Team page
 
@@ -211,7 +269,7 @@ may propose a patch, but it never writes anything itself.
 - **Proposals.** Each proposal lists the changed fields with before and after
   values. Fields marked **直接生效** apply as they are. Fields marked
   **需要确认** widen what the Agent can do or spend: adding knowledge bases,
-  capability packs or skills, widening PZone access, publishing over A2A,
+  skills, widening PZone access, publishing over A2A,
   turning on source or path disclosure, changing the model or memory model,
   or raising thinking effort or a limit. Each such field needs its own tick
   before **应用修改** is enabled. The server classifies the change again on
@@ -219,7 +277,7 @@ may propose a patch, but it never writes anything itself.
   not acknowledged, so the model's text never grants anything.
 - **Out of reach.** The assistant cannot change the Agent kind, QCA or A2A
   connection and authentication, the A2A token, or enable/disable; use the
-  regular editor. Sessions, repositories, robot push, routines and teams are
+  regular editor. Sessions, robot push, routines and teams are
   configured on their own pages.
 - **Model.** The assistant uses the edited Agent's own model, which must be in
   the Console model catalog; otherwise the page says the model cannot be used.
@@ -230,7 +288,7 @@ may propose a patch, but it never writes anything itself.
   Earlier revisions are never modified, so installations pinned to them keep
   working. Assistant and restore writes are recorded in the audit table with
   actor, source and changed fields; edits made elsewhere show source 未知.
-- **试运行对比.** For local, enabled Agents with the `assistant` pack, up to
+- **试运行对比.** For local, enabled Agents up to
   three sample questions run as ordinary personal tasks against the current
   revision, and again after a change, shown side by side. They appear under
   我的任务 and count against the Agent's task limits.
@@ -351,3 +409,40 @@ remain separate Channel live gates.
 Registry and installation-workspace migrations are forward-only. Back up the
 data directory before an upgrade rehearsal; do not expect an older VoxLoom
 binary to open a migrated store.
+
+## Which pages exist in a build
+
+The operator pages for 协作团队, 主动广播, 会话推送计划, 执行机器 and 任务看板,
+and the Agent editor's QCA / A2A / A2A-publish / chat-access controls, are
+rendered only when the build enables the matching feature (`teams`,
+`announcements`, `routines`, `ops`, `qca`, `a2a`, `channel:pzone`). A hash for a
+page that is not in the build lands on the nearest enabled page of the same
+group. See "Optional features" in the README for the feature list and how to
+enable one.
+
+The `coding-pipeline` feature (off by default) owns the coding task pipeline. When
+it is off the overview shows no coding task states and the admin routes `coding`,
+`nodes`, `workspace-pools`, `jobs` and `leases` answer 404 `feature_disabled` (the
+CLI groups `coding`, `node`, `workspace-pool`, `job` and `lease` exit 2 with
+「该功能未在本构建中启用（VOXLOOM_FEATURES）」). The operator 代码仓库 page, the
+`coding-workspace` CLI group, `/api/admin/v1/coding-workspaces` and the session
+editors' repository grants no longer exist in any build (R12); old links to the
+page land on 供给. The Agent editor has no capability-pack or coding-mode
+control: an Agent has no packs, and its write ability comes from its
+`read_write` workspace directories. Repositories are the Agent's own business
+(`projects/<host>/<org>/<repo>` in its workspace); the operator settings are
+the 代码仓库主机 row (`gitHosts`) and `repoCache` in 平台设置 → 运行设置.
+
+The `group-memory` feature (off by default) owns group knowledge and Dream: with
+it off the session detail has no 群知识 or 自省日志 fold, the editors hide the
+dream-time fields (the stored values are kept and ignored), the admin routes
+`installations/:id/knowledge/candidates` and `installations/:id/dream-journal`
+answer 404 `feature_disabled`, and `knowledge candidate|forget|digest|member-setting`
+exit 2 with 「该功能未在本构建中启用（VOXLOOM_FEATURES）」. Deployments that use group
+knowledge must add `group-memory` to `VOXLOOM_FEATURES`.
+
+A read-only Agent (the 「知识库问答」 preset in the create drawer, or
+`voxloom agent add --read-only` / `--preset kb`) answers every sender on the
+shared read route: no registration, no tasks, no plugin actions, MCP read tools
+only, working directories read-only, and web access off unless a conversation
+turns it on.

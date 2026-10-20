@@ -53,7 +53,6 @@ function codingTaskCliFixture(status: "queued" | "failed" = "queued") {
     displayName: "Builder",
     instructions: "Build and verify.",
     modelId: "fixture:model",
-    capabilityPacks: ["assistant", "coding"],
   });
   registry.createConnection({
     connectionId: "task-connection",
@@ -80,7 +79,7 @@ function codingTaskCliFixture(status: "queued" | "failed" = "queued") {
     "task-group",
     agent.agentId,
     null,
-    { codingWorkspaceId: codingWorkspace.codingWorkspaceId },
+    {},
   );
   const accepted = registry.acceptEvent({
     provider: "dingtalk",
@@ -190,7 +189,6 @@ function knowledgeCliFixture(): {
     displayName: "Knowledge Agent",
     instructions: "Answer with references.",
     modelId: "fixture:model",
-    capabilityPacks: ["assistant"],
   });
   registry.createConnection({
     connectionId: "knowledge-connection",
@@ -265,6 +263,44 @@ test("config set carries the global agent call limits", async () => {
   expect(JSON.parse((await runCli(["--data-dir", dataDir, "config", "show", "--json"])).stdout).agentCallLimits).toEqual({ maxChildrenPerTask: 10, maxDepth: 1 });
 });
 
+test("R7: `isolation` and `channel users` replace the personal channel-access, local-execution, channel-users and task-mode commands", async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), "voxloom-cli-isolation-"));
+  roots.push(dataDir);
+  expect((await runCli(["--data-dir", dataDir, "init", "--json"])).code).toBe(0);
+  const show = await runCli(["--data-dir", dataDir, "isolation", "show", "--json"]);
+  expect(JSON.parse(show.stdout)).toMatchObject({ mode: "shared_host", localExecution: "allowed", gates: null, restartRequired: false });
+  const set = await runCli(["--data-dir", dataDir, "isolation", "set", "--mode", "dedicated_executors", "--local-execution", "disabled", "--json"]);
+  expect(JSON.parse(set.stdout)).toMatchObject({ mode: "dedicated_executors", localExecution: "disabled", restartRequired: true });
+  expect((await runCli(["--data-dir", dataDir, "isolation", "set", "--mode", "everyone", "--json"])).code).not.toBe(0);
+  const registry = Registry.open(resolvePaths(dataDir).registryDb);
+  const id = (await registry.accounts().register({ username: "cli-user", password: "Account-password-123" })).user.userId;
+  registry.close();
+  expect(JSON.parse((await runCli(["--data-dir", dataDir, "channel", "users", "list", "--json"])).stdout).users).toMatchObject([{ userId: id, taskPermission: "enabled" }]);
+  expect(JSON.parse((await runCli(["--data-dir", dataDir, "channel", "users", "disable", id, "--json"])).stdout).users).toMatchObject([{ userId: id, taskPermission: "disabled" }]);
+  expect(JSON.parse((await runCli(["--data-dir", dataDir, "channel", "users", "enable", id, "--json"])).stdout).users).toMatchObject([{ userId: id, taskPermission: "enabled" }]);
+  expect((await runCli(["--data-dir", dataDir, "channel", "users", "enable", "--json"])).code).not.toBe(0);
+  for (const old of ["channel-access", "channel-users", "local-execution", "task-mode"]) {
+    expect((await runCli(["--data-dir", dataDir, "personal", old, "show"])).code).not.toBe(0);
+  }
+});
+
+test("config set controls DingTalk auto-provisioning and its per-corp cap", async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), "voxloom-cli-auto-prov-"));
+  roots.push(dataDir);
+  expect((await runCli(["--data-dir", dataDir, "init", "--json"])).code).toBe(0);
+  expect(JSON.parse((await runCli(["--data-dir", dataDir, "config", "show", "--json"])).stdout).dingtalkAutoProvision).toEqual({ enabled: true, maxAccountsPerCorp: null });
+  const capped = await runCli(["--data-dir", dataDir, "config", "set", "--dingtalk-auto-provision", "on", "--max-auto-accounts-per-corp", "20", "--json"]);
+  expect(capped.code).toBe(0);
+  expect(JSON.parse(capped.stdout).dingtalkAutoProvision).toEqual({ enabled: true, maxAccountsPerCorp: 20 });
+  const off = await runCli(["--data-dir", dataDir, "config", "set", "--dingtalk-auto-provision", "off", "--json"]);
+  expect(JSON.parse(off.stdout).dingtalkAutoProvision).toEqual({ enabled: false, maxAccountsPerCorp: 20 });
+  const none = await runCli(["--data-dir", dataDir, "config", "set", "--max-auto-accounts-per-corp", "none", "--json"]);
+  expect(JSON.parse(none.stdout).dingtalkAutoProvision).toEqual({ enabled: false, maxAccountsPerCorp: null });
+  for (const bad of [["--dingtalk-auto-provision", "maybe"], ["--max-auto-accounts-per-corp", "0"], ["--max-auto-accounts-per-corp", "x"], ["--max-auto-accounts-per-corp", "1.5"]]) {
+    expect((await runCli(["--data-dir", dataDir, "config", "set", ...bad, "--json"])).code).not.toBe(0);
+  }
+});
+
 test("initializes and creates two distinct Agents", async () => {
   const dataDir = mkdtempSync(join(tmpdir(), "voxloom-cli-"));
   roots.push(dataDir);
@@ -300,7 +336,6 @@ test("initializes and creates two distinct Agents", async () => {
   expect(second.code).toBe(0);
   expect(JSON.parse(first.stdout).agentId).not.toBe(JSON.parse(second.stdout).agentId);
   expect(JSON.parse(first.stdout)).toMatchObject({
-    capabilityPacks: ["assistant"],
     knowloomKbs: [],
     limits: {
       maxConcurrentTasks: null,
@@ -366,7 +401,7 @@ test("creates an Agent with built-in behavior when instructions are omitted", as
   });
 });
 
-test("creates and revision-updates a coding-capable Agent", async () => {
+test("creates and revision-updates an Agent with limits", async () => {
   const dataDir = mkdtempSync(join(tmpdir(), "voxloom-cli-agent-config-"));
   roots.push(dataDir);
   const createdResult = await runCli([
@@ -375,7 +410,6 @@ test("creates and revision-updates a coding-capable Agent", async () => {
     "--name", "Builder",
     "--model", "fixture:model",
     "--instructions", "Build safely.",
-    "--capabilities", "assistant,coding",
     "--max-concurrent-tasks", "unbounded",
     "--max-child-agents", "8",
     "--json",
@@ -391,15 +425,12 @@ test("creates and revision-updates a coding-capable Agent", async () => {
     "agent", "update",
     "--agent", created.agentId,
     "--expected-revision", String(created.revision),
-    "--capabilities", "coding",
-    "--coding-execution-mode", "foreground",
     "--max-concurrent-tasks", "4",
     "--max-child-agents", "unbounded",
     "--max-task-runtime-seconds", "1200",
     "--max-child-runtime-seconds", "300",
     "--max-tool-calls", "500",
-    // Confirm-tier since the Agent-config assistant slice: execution mode change and an unbounded child limit.
-    "--ack", "codingExecutionMode",
+    // Confirm-tier since the Agent-config assistant slice: an unbounded child limit.
     "--ack", "limits.maxChildAgentsPerTask",
     "--json",
   ]);
@@ -407,8 +438,6 @@ test("creates and revision-updates a coding-capable Agent", async () => {
   expect(updatedResult.code).toBe(0);
   expect(JSON.parse(updatedResult.stdout)).toMatchObject({
     agentId: created.agentId,
-    capabilityPacks: ["coding"],
-    codingExecutionMode: "foreground",
     limits: {
       maxConcurrentTasks: 4,
       maxChildAgentsPerTask: null,
@@ -430,64 +459,28 @@ test("creates and revision-updates a coding-capable Agent", async () => {
   expect(stale.stderr).toContain("revision conflict");
 });
 
-test("configures and validates the Agent coding execution mode", async () => {
+test("the removed --capabilities and --coding-execution-mode options are refused on add and update", async () => {
   const dataDir = mkdtempSync(join(tmpdir(), "voxloom-cli-agent-mode-"));
   roots.push(dataDir);
-  const createdResult = await runCli([
-    "--data-dir", dataDir,
-    "agent", "add",
-    "--name", "Foreground Builder",
-    "--model", "fixture:model",
-    "--capabilities", "coding",
-    "--coding-execution-mode", "foreground",
-    "--json",
-  ]);
+  const refused = "该参数已移除：Agent 不再区分能力包";
+  for (const removed of [["--capabilities", "coding"], ["--coding-execution-mode", "foreground"]]) {
+    const added = await runCli(["--data-dir", dataDir, "agent", "add", "--name", "Builder", "--model", "fixture:model", ...removed, "--json"]);
+    expect(added.code).toBe(2);
+    expect(added.stderr).toContain(refused);
+  }
+  const createdResult = await runCli(["--data-dir", dataDir, "agent", "add", "--name", "Builder", "--model", "fixture:model", "--json"]);
   expect(createdResult.code).toBe(0);
-  const created = JSON.parse(createdResult.stdout) as {
-    agentId: string;
-    revision: number;
-    codingExecutionMode: string;
-  };
-  expect(created.codingExecutionMode).toBe("foreground");
-
-  const shown = await runCli([
-    "--data-dir", dataDir,
-    "agent", "show",
-    "--agent", created.agentId,
-    "--json",
-  ]);
-  const listed = await runCli([
-    "--data-dir", dataDir,
-    "agent", "list",
-    "--json",
-  ]);
-  expect(JSON.parse(shown.stdout).codingExecutionMode).toBe("foreground");
-  expect(JSON.parse(listed.stdout)[0].codingExecutionMode).toBe("foreground");
-
-  const invalid = await runCli([
-    "--data-dir", dataDir,
-    "agent", "update",
-    "--agent", created.agentId,
-    "--expected-revision", String(created.revision),
-    "--coding-execution-mode", "later",
-    "--json",
-  ]);
-  expect(invalid.code).toBe(2);
-
-  const updated = await runCli([
-    "--data-dir", dataDir,
-    "agent", "update",
-    "--agent", created.agentId,
-    "--expected-revision", String(created.revision),
-    "--coding-execution-mode", "background",
-    "--ack", "codingExecutionMode",
-    "--json",
-  ]);
-  expect(updated.code).toBe(0);
-  expect(JSON.parse(updated.stdout)).toMatchObject({
-    codingExecutionMode: "background",
-    revision: created.revision + 1,
-  });
+  const created = JSON.parse(createdResult.stdout) as Record<string, unknown> & { agentId: string; revision: number };
+  expect("capabilityPacks" in created).toBe(false);
+  expect("codingExecutionMode" in created).toBe(false);
+  for (const removed of [["--capabilities", "assistant"], ["--coding-execution-mode", "background"]]) {
+    const updated = await runCli(["--data-dir", dataDir, "agent", "update", "--agent", created.agentId,
+      "--expected-revision", String(created.revision), ...removed, "--json"]);
+    expect(updated.code).toBe(2);
+    expect(updated.stderr).toContain(refused);
+  }
+  const shown = JSON.parse((await runCli(["--data-dir", dataDir, "agent", "show", "--agent", created.agentId, "--json"])).stdout);
+  expect(shown.revision).toBe(created.revision);
 });
 
 test("sets and clears Agent thinking effort through the CLI", async () => {
@@ -519,7 +512,6 @@ test("configures and validates per-Agent path disclosure", async () => {
     "agent", "add",
     "--name", "Open Books",
     "--model", "fixture:model",
-    "--capabilities", "coding",
     "--disclose-knowledge-sources", "true",
     "--disclose-code-paths", "true",
     "--json",
@@ -723,7 +715,6 @@ test("conversation commands and legacy group aliases address the same installati
     displayName: "Helper",
     instructions: "Answer.",
     modelId: "fixture:model",
-    capabilityPacks: ["assistant"],
   });
   registry.createConnection({
     connectionId: "conversation-c",
@@ -924,7 +915,7 @@ test("configures dream schedules and reads the dream journal from the CLI", asyn
   expect(missingInstallation.code).not.toBe(0);
 });
 
-test("registers a coding workspace and manages a retained installation lifecycle", async () => {
+test("manages a retained installation lifecycle and rejects the removed repository options", async () => {
   const dataDir = mkdtempSync(join(tmpdir(), "voxloom-cli-installation-"));
   const codeRoot = mkdtempSync(join(tmpdir(), "voxloom-cli-code-"));
   roots.push(dataDir, codeRoot);
@@ -933,13 +924,11 @@ test("registers a coding workspace and manages a retained installation lifecycle
     displayName: "First",
     instructions: "Build.",
     modelId: "fixture:model",
-    capabilityPacks: ["assistant", "coding"],
   });
   const second = registry.createAgent({
     displayName: "Second",
     instructions: "Answer.",
     modelId: "fixture:model",
-    capabilityPacks: ["assistant"],
   });
   registry.createConnection({
     connectionId: "installation-c",
@@ -959,18 +948,6 @@ test("registers a coding workspace and manages a retained installation lifecycle
   });
   registry.close();
 
-  const workspaceResult = await runCli([
-    "--data-dir", dataDir,
-    "coding-workspace", "add",
-    "--name", "Product repository",
-    "--path", codeRoot,
-    "--json",
-  ]);
-  expect(workspaceResult.code).toBe(0);
-  const codingWorkspace = JSON.parse(workspaceResult.stdout) as {
-    codingWorkspaceId: string;
-  };
-
   const bindResult = await runCli([
     "--data-dir", dataDir,
     "group", "bind",
@@ -979,7 +956,6 @@ test("registers a coding workspace and manages a retained installation lifecycle
     "--agent", first.agentId,
     "--revision-policy", "pinned",
     "--agent-revision", String(first.revision),
-    "--coding-workspace", codingWorkspace.codingWorkspaceId,
     "--json",
   ]);
   expect(bindResult.code).toBe(0);
@@ -1017,7 +993,6 @@ test("registers a coding workspace and manages a retained installation lifecycle
     "--installation", bound.installationId,
     "--agent", second.agentId,
     "--revision-policy", "latest",
-    "--clear-coding-workspace",
     "--expected-revision", String(resumed.revision),
     "--json",
   ]);
@@ -1027,8 +1002,32 @@ test("registers a coding workspace and manages a retained installation lifecycle
     workspaceId: bound.workspaceId,
     agentId: second.agentId,
     agentRevisionPolicy: "follow_latest",
-    codingWorkspaceId: null,
   });
+
+  for (const removed of [["--coding-workspace", "00000000-0000-4000-8000-000000000001"], ["--repositories", "[]"], ["--clear-coding-workspace"]]) {
+    const refused = await runCli([
+      "--data-dir", dataDir,
+      "installation", "rebind",
+      "--installation", bound.installationId,
+      "--agent", second.agentId,
+      ...removed,
+      "--expected-revision", String(rebound.revision),
+    ]);
+    expect(refused.code).not.toBe(0);
+    expect(refused.stderr).toContain("该参数已移除：仓库由 Agent 在工作目录里自行管理");
+  }
+  const refusedBind = await runCli([
+    "--data-dir", dataDir,
+    "conversation", "bind",
+    "--connection", "installation-c",
+    "--conversation", "group-1",
+    "--agent", first.agentId,
+    "--coding-workspace", "00000000-0000-4000-8000-000000000001",
+  ]);
+  expect(refusedBind.code).not.toBe(0);
+  expect(refusedBind.stderr).toContain("该参数已移除：仓库由 Agent 在工作目录里自行管理");
+  const retiredGroup = await runCli(["--data-dir", dataDir, "coding-workspace", "list"]);
+  expect(retiredGroup.code).not.toBe(0);
 
   const unbindResult = await runCli([
     "--data-dir", dataDir,
@@ -1531,7 +1530,6 @@ test("Aerie executor readiness fails closed for coding Agents and supports Runti
     displayName: "Coding Agent",
     instructions: "Code.",
     modelId: "fixture:model",
-    capabilityPacks: ["coding"],
   });
   registry.close();
   await expect(AppHost.start(missingPaths)).rejects.toThrow("Aerie coding executor");
@@ -1594,7 +1592,6 @@ test("a remote-only installation does not make the Aerie executor mandatory", as
     displayName: "Remote delegate",
     instructions: "Delegates coding work to the platform.",
     modelId: "qca:remote",
-    capabilityPacks: ["coding"],
     kind: "qca",
     qcaAgentId: "agent_00o8tennlspa8gg24bn9",
     qcaEnvironmentId: "env_00o8t90v62cxtaibrvv3",
@@ -1751,3 +1748,25 @@ test("edits and confirms a dynamic candidate with revision checks", async () => 
     title: "新标题",
   });
 });
+
+test("version and doctor report the enabled features", async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), "voxloom-features-cli-"));
+  roots.push(dataDir);
+  await runCli(["--data-dir", dataDir, "init", "--json"]);
+  const prior = process.env["VOXLOOM_FEATURES"];
+  process.env["VOXLOOM_FEATURES"] = "routines,qca";
+  try {
+    const version = await runCli(["--data-dir", dataDir, "version"]);
+    expect(version.stdout).toContain("features: qca, routines");
+    expect(JSON.parse((await runCli(["--data-dir", dataDir, "version", "--json"])).stdout).features).toEqual(["qca", "routines"]);
+    const doctor = JSON.parse((await runCli(["--data-dir", dataDir, "doctor", "--json"])).stdout);
+    expect(doctor.features).toEqual(["qca", "routines"]);
+    process.env["VOXLOOM_FEATURES"] = "";
+    expect(JSON.parse((await runCli(["--data-dir", dataDir, "doctor", "--json"])).stdout).features).toEqual([]);
+    const gated = await runCli(["--data-dir", dataDir, "routine", "list"]);
+    expect(gated).toMatchObject({ code: 2, stderr: "该功能未在本构建中启用（VOXLOOM_FEATURES）" });
+  } finally {
+    if (prior === undefined) delete process.env["VOXLOOM_FEATURES"];
+    else process.env["VOXLOOM_FEATURES"] = prior;
+  }
+}, 30_000);

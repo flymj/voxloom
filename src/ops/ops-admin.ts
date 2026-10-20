@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { z } from "zod";
+import { featureEnabled } from "../config/features.ts";
 import { boundKnowloomKbs, type AgentDefinition } from "../domain.ts";
 import { BoardChannelService, boardSlotSchema, type Board, type BoardAgentBinding } from "../channels/board/adapter.ts";
 import type { CredentialStore } from "../secrets/credential-store.ts";
@@ -64,7 +65,7 @@ export interface BoardTaskGrantChange { task: OpsTask; grant: TaskGrant }
 export interface BoardTaskComposerContext {
   board: Board;
   binding: BoardAgentBinding;
-  agent: Pick<AgentDefinition, "agentId" | "displayName" | "revision" | "capabilityPacks" | "skills"> & {
+  agent: Pick<AgentDefinition, "agentId" | "displayName" | "revision" | "skills"> & {
     knowledgeBases: OpsTask["snapshot"]["knowledgeBases"];
   };
   targets: AgentTargetEligibility[];
@@ -117,7 +118,7 @@ export class OpsAdmin {
     return this.registry.atomic(() => {
       const { board, binding, agent } = this.activeSlot(slot);
       return { board, binding, agent: { agentId: agent.agentId, displayName: agent.displayName, revision: agent.revision,
-        capabilityPacks: [...agent.capabilityPacks], skills: structuredClone(agent.skills),
+        skills: structuredClone(agent.skills),
         knowledgeBases: boundKnowloomKbs(agent).map(kbId => ({ kbId, revision: null })) },
         targets: this.assignedTargets(agent), manualEffectApprovalAvailable: false };
     });
@@ -281,7 +282,7 @@ export class OpsAdmin {
         if (current === undefined || !current.target.enabled) throw new OpsTaskScopeError("target is not actively assigned");
         if (current.target.configVersion !== target.configVersion) throw new OpsTaskConflictError("stale target config version");
       }
-      if (input.targets.length > 0 && !agent.capabilityPacks.includes("exec")) throw new OpsTaskScopeError("Agent exec capability is required for targets");
+      if (input.targets.length > 0 && !featureEnabled("ops")) throw new OpsTaskScopeError("Agent exec capability is required for targets");
       if (input.targets.length === 0 && input.grant !== undefined) throw new OpsTaskScopeError("empty targets cannot request a grant");
       let task = this.tasks.admit({ ...this.request(input, binding, retryOfTaskId), snapshot: { agentRevision: agent.revision,
         skills: structuredClone(agent.skills), knowledgeBases: boundKnowloomKbs(agent).map(kbId => ({ kbId, revision: null })),
@@ -409,7 +410,7 @@ export class OpsAdmin {
         if (task === null || task.scope.operatorId !== this.operatorId || task.scope.provider !== "board") return false;
         try {
           const { agent, assigned } = this.currentTask(task);
-          if (!agent.capabilityPacks.includes("exec")) return false;
+          if (!featureEnabled("ops")) return false;
           return { task: { taskId: task.taskId, ...grantee(task) }, assignedTargets: eligibleVersions(assigned),
             admissionTargetVersions: structuredClone(task.snapshot.targets) } satisfies CurrentTaskGrantContext;
         } catch { return false; }
@@ -423,7 +424,7 @@ export class OpsAdmin {
         let assignedTargets: TaskGrantScope["targetIds"] = [];
         if (input.action !== "revoke") {
           const { agent, assigned } = this.currentTask(task);
-          if (!agent.capabilityPacks.includes("exec")) throw new OpsTaskScopeError("Agent exec capability required");
+          if (!featureEnabled("ops")) throw new OpsTaskScopeError("Agent exec capability required");
           if (input.expiresAt <= this.clock()) throw new OpsTaskConflictError("grant expired");
           this.assertScope(task, input.scope, assigned);
           assignedTargets = eligibleVersions(assigned);

@@ -2,12 +2,12 @@ import type { UserRunEvent } from "./model.ts";
 
 export interface VisibilityFacts {
   conversationKind: "direct" | "group";
+  /** Host-verified shared identity session; absent on legacy/private sessions. */
+  publicGroupResult?: boolean;
   tainted: boolean;
   epoch: number;
   approvalActive: boolean;
   recipientAddressable: boolean;
-  /** Only a host-authorized shared group task may expose its final result on the group card. */
-  publicGroupResult?: boolean;
 }
 
 export type Audience = "initiator" | "conversation" | null;

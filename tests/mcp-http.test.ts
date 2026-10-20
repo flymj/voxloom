@@ -1,6 +1,6 @@
 import { removeAccountTestRoot } from "./helpers/plugin-account.ts";
 import { afterEach, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, realpathSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -78,7 +78,7 @@ test("operator: create, ack for write, update in place, list, delete; bearer is 
   const listed = await (await f.call("/mcp/servers")).text();
   expect(listed).not.toContain(TOKEN);
   expect((await f.call("/mcp/available")).status).toBe(200);
-  expect(await (await f.call("/mcp/available")).json()).toEqual({ servers: [{ serverId: "quotes", label: "Quotes", readOnly: true, credentialConfigured: true }] });
+  expect(await (await f.call("/mcp/available")).json()).toEqual({ servers: [{ serverId: "quotes", label: "Quotes", readOnly: true, credentialConfigured: true, credentialState: "configured" }] });
   expect((await f.call("/mcp/servers/quotes", "DELETE", {})).status).toBe(204);
   expect((await f.call("/mcp/servers/quotes", "DELETE", {})).status).toBe(404);
   expect(f.store().getMcpCredential("quotes")).toBeNull();
@@ -265,12 +265,11 @@ async function accounts() {
   const registry = Registry.open(paths.registryDb);
   cleanups.push(() => registry.close());
   const users = registry.accounts();
-  const invitation = users.createInvitation({ maxUses: 2 });
   const leaves = new Map<string, { origin: string; token: string }>();
   const sessions = [];
   const leafPaths = new Map<string, ReturnType<typeof resolvePaths>>();
   for (const username of ["alice", "bobby"]) {
-    const session = await users.register({ invitationCode: invitation.code, username, password: "Account-password-123" });
+    const session = await users.register({ username, password: "Account-password-123" });
     sessions.push(session);
     const leaf = resolvePaths(join(root, username));
     mkdirSync(leaf.root, { recursive: true });
@@ -401,4 +400,190 @@ test("operator: GET then PUT with the listed auth is a no-op for a full OAuth se
   const put = await f.call("/mcp/servers/full", "PUT", { label: listed.label, url: listed.url, readOnly: listed.readOnly, auth: { ...rest, headless: headlessConfig } });
   expect(put.status).toBe(200);
   expect(readSettings(f.paths).mcpServers[0]).toEqual(before);
+});
+
+test("operator: tool levels in the listing; lowering needs a per-tool ack and is audited; raising does not", async () => {
+  const f = await operator();
+  const extra = [{ name: "wipe_all", annotations: { destructiveHint: true } }, { name: "send_mail", annotations: { openWorldHint: true } }];
+  const up = mock({ extraTools: extra });
+  const registry = Registry.open(f.paths.registryDb);
+  cleanups.push(() => registry.close());
+  await f.call("/mcp/servers/quotes", "PUT", body(up, { bearer: up.accessToken, readOnly: false, acknowledged: ["write"] }));
+  const tools = async () => (await (await f.call("/mcp/servers/quotes/tools")).json() as { tools: Array<Record<string, any>> }).tools;
+  const first = await tools();
+  expect(first.find((tool) => tool.name === "get_quote")).toMatchObject({ level: "read", levelSource: "annotation" });
+  expect(first.find((tool) => tool.name === "submit_order")).toMatchObject({ level: "write", levelSource: "undeclared", tier: "write" });
+  expect(first.find((tool) => tool.name === "wipe_all")).toMatchObject({ level: "high", reason: "destructive", tier: "write", share: "write" });
+  expect(first.find((tool) => tool.name === "send_mail")).toMatchObject({ level: "high", reason: "external_send" });
+  // Raising (write -> high) needs no acknowledgement.
+  const raise = await f.call("/mcp/servers/quotes", "PUT", body(up, { readOnly: false, tools: { levels: { submit_order: "high" } } }));
+  expect(raise.status).toBe(200);
+  expect((await tools()).find((tool) => tool.name === "submit_order")).toMatchObject({ level: "high", levelSource: "override", declared: { level: "write" } });
+  // Lowering needs the per-tool ack, and nothing is written without it.
+  const lower = { readOnly: false, tools: { levels: { submit_order: "write", wipe_all: "read" } } };
+  const refused = await f.call("/mcp/servers/quotes", "PUT", body(up, lower));
+  expect(refused.status).toBe(409);
+  const refusedBody = await refused.json() as { code: string; message: string; changes: string[]; details: { changes: string[] } };
+  expect(refusedBody).toMatchObject({ code: "confirmation_required", message: "你确认此工具不会修改数据或对外发送" });
+  expect(refusedBody.changes.sort()).toEqual(["tool_level:submit_order", "tool_level:wipe_all"]);
+  expect(refusedBody.details.changes.sort()).toEqual(refusedBody.changes.sort());
+  expect(readSettings(f.paths).mcpServers[0]!.tools?.levels).toEqual({ submit_order: "high" });
+  // Acknowledging only one still refuses the other.
+  const partial = await f.call("/mcp/servers/quotes", "PUT", body(up, { ...lower, acknowledged: ["tool_level:submit_order"] }));
+  expect(partial.status).toBe(409);
+  expect((await partial.json() as { changes: string[] }).changes).toEqual(["tool_level:wipe_all"]);
+  const ok = await f.call("/mcp/servers/quotes", "PUT", body(up, { ...lower, acknowledged: ["tool_level:submit_order", "tool_level:wipe_all"] }));
+  expect(ok.status).toBe(200);
+  expect(readSettings(f.paths).mcpServers[0]!.tools?.levels).toEqual({ submit_order: "write", wipe_all: "read" });
+  const rows = (registry as unknown as { db: { query: (sql: string) => { all: () => Array<{ detail_json: string; entity_id: string }> } } }).db
+    .query("SELECT detail_json, entity_id FROM audit WHERE action='mcp.tool_level'").all();
+  const details = rows.map((row) => JSON.parse(row.detail_json) as Record<string, string>);
+  expect(details.map((row) => [row.serverId, row.tool, row.from, row.to]).sort()).toEqual([
+    ["quotes", "submit_order", "default", "high"], ["quotes", "submit_order", "high", "write"], ["quotes", "wipe_all", "default", "read"],
+  ]);
+  // Removing an override that lowers (read override over a high declaration) is a lowering too; an unreachable lookup is judged conservatively.
+  const dropRead = await f.call("/mcp/servers/quotes", "PUT", body(up, { readOnly: false, tools: { levels: { submit_order: "write" } } }));
+  expect(dropRead.status).toBe(200); // wipe_all override removed -> back to high declared: raising
+  // Legacy confirm input is still accepted.
+  expect((await f.call("/mcp/servers/quotes", "PUT", body(up, { readOnly: false, tools: { confirm: ["get_*"] } }))).status).toBe(200);
+  expect(readSettings(f.paths).mcpServers[0]!.tools).toEqual({ confirm: ["get_*"] });
+});
+
+test("operator: an overridden tool whose upstream declaration changed is flagged declarationChanged", async () => {
+  const f = await operator();
+  const up = mock({ extraTools: [{ name: "sync_all", annotations: { destructiveHint: true } }] });
+  await f.call("/mcp/servers/quotes", "PUT", body(up, { bearer: up.accessToken, readOnly: false, acknowledged: ["write", "tool_level:sync_all", "tool_level:get_quote"], tools: { levels: { sync_all: "write", get_quote: "read" } } }));
+  const find = async (name: string) => ((await (await f.call("/mcp/servers/quotes/tools")).json() as { tools: Array<Record<string, any>> }).tools).find((tool) => tool.name === name)!;
+  const first = await find("sync_all");
+  expect(first).toMatchObject({ level: "write", levelSource: "override", declared: { level: "high", reason: "destructive" } });
+  expect(first.declarationChanged).toBeUndefined();
+  // The first sighting under an override is remembered per tool, and only overridden tools are tracked.
+  const file = join(f.paths.root, "control", "mcp-status", "quotes.declared.json");
+  expect(JSON.parse(readFileSync(file, "utf8"))).toEqual({ sync_all: "high:destructive", get_quote: "read:" });
+  // Earlier the upstream said plain write: the declaration has changed since.
+  writeFileSync(file, JSON.stringify({ sync_all: "write:", get_quote: "read:" }));
+  const changed = await find("sync_all");
+  expect(changed.declarationChanged).toBe(true);
+  expect((await find("get_quote")).declarationChanged).toBeUndefined();
+});
+
+const KEY1 = "api-key-secret-value-AAAA-1111";
+const KEY2 = "api-key-secret-value-BBBB-2222";
+const TENANT = "tenant-secret-value-CCCC-3333";
+const settingsText = (paths: ReturnType<typeof resolvePaths>) => JSON.stringify(readSettings(paths));
+
+test("secret headers: PUT is write-only, names live in settings, values only in the credential store, listing never shows a value", async () => {
+  const f = await operator();
+  const up = mock({ requiredHeaders: { "x-api-key": KEY1, "x-tenant": TENANT } });
+  const created = await f.call("/mcp/servers/keyed", "PUT", {
+    label: "Keyed", url: up.url, auth: { kind: "headers" }, readOnly: true, secretHeaders: { "X-API-Key": KEY1, "X-Tenant": TENANT },
+  });
+  expect(created.status).toBe(201);
+  const text = await created.text();
+  for (const secret of [KEY1, TENANT]) expect(text).not.toContain(secret);
+  const view = JSON.parse(text);
+  expect(view).toMatchObject({ auth: { kind: "headers" }, secretHeaderNames: ["X-API-Key", "X-Tenant"], credentialConfigured: true });
+  expect(view.credential).toMatchObject({
+    state: "configured", bearer: null, oauth: null,
+    headers: [{ name: "X-API-Key", configured: true, last4: "1111" }, { name: "X-Tenant", configured: true, last4: "3333" }],
+  });
+  expect(typeof view.credential.headers[0].updatedAt).toBe("number");
+  // settings hold names, never values
+  expect(readSettings(f.paths).mcpServers[0]!.secretHeaderNames).toEqual(["X-API-Key", "X-Tenant"]);
+  for (const secret of [KEY1, TENANT]) expect(settingsText(f.paths)).not.toContain(secret);
+  expect(f.store().getMcpCredential("keyed")).toMatchObject({ kind: "headers", headers: { "X-API-Key": KEY1, "X-Tenant": TENANT } });
+  // listing, available and tools never carry a value
+  const listed = await (await f.call("/mcp/servers")).text();
+  const available = await (await f.call("/mcp/available")).text();
+  for (const secret of [KEY1, TENANT]) { expect(listed).not.toContain(secret); expect(available).not.toContain(secret); }
+  expect(JSON.parse(listed).servers[0]).toMatchObject({ credentialState: "configured", credential: { state: "configured" } });
+  // the saved server is reachable only with the headers; the explicit test sends them
+  const tested = await (await f.call("/mcp/servers/keyed/test", "POST")).json();
+  expect(tested).toMatchObject({ ok: true });
+  expect(up.rpcCalls("initialize").every((call) => call.headers["x-api-key"] === KEY1 && call.headers["authorization"] === undefined)).toBe(true);
+  // an update that omits secretHeaders keeps every value
+  const kept = await f.call("/mcp/servers/keyed", "PUT", { label: "Keyed 2", url: up.url, auth: { kind: "headers" }, readOnly: true });
+  expect(kept.status).toBe(200);
+  expect(f.store().getMcpCredential("keyed")).toMatchObject({ headers: { "X-API-Key": KEY1, "X-Tenant": TENANT } });
+});
+
+test("secret headers: rotate, clear some, clear all go through the credential route", async () => {
+  const f = await operator();
+  const required = { "x-api-key": KEY1, "x-tenant": TENANT };
+  const up = mock({ requiredHeaders: required });
+  await f.call("/mcp/servers/keyed", "PUT", { label: "Keyed", url: up.url, auth: { kind: "headers" }, readOnly: true, secretHeaders: { "X-API-Key": KEY1, "X-Tenant": TENANT } });
+  const stamp = (name: string) => f.store().getMcpCredential("keyed")!.headerMeta![name]!.updatedAt!;
+  const tenantStamp = stamp("X-Tenant");
+  // undeclared names are refused and write nothing
+  const undeclared = await f.call("/mcp/servers/keyed/credential", "POST", { secretHeaders: { "X-Other": "other-secret-value-1" } });
+  expect(undeclared.status).toBe(400);
+  expect(f.store().getMcpCredential("keyed")!.headers).not.toHaveProperty("X-Other");
+  // rotate one header: the server accepts only the new value, the other stamp is untouched
+  required["x-api-key"] = KEY2;
+  await Bun.sleep(5);
+  const rotated = await f.call("/mcp/servers/keyed/credential", "POST", { secretHeaders: { "x-api-key": KEY2 } }); // names match case-insensitively
+  expect(rotated.status).toBe(200);
+  const rotatedText = await rotated.text();
+  for (const secret of [KEY1, KEY2, TENANT]) expect(rotatedText).not.toContain(secret);
+  expect(JSON.parse(rotatedText).credential.headers[0]).toMatchObject({ name: "X-API-Key", last4: "2222" });
+  expect(stamp("X-Tenant")).toBe(tenantStamp);
+  expect(stamp("X-API-Key")).toBeGreaterThan(tenantStamp);
+  expect(await (await f.call("/mcp/servers/keyed/test", "POST")).json()).toMatchObject({ ok: true });
+  // clear some: partial, which the U2 state counts as missing
+  const cleared = await f.call("/mcp/servers/keyed/credential", "POST", { clearHeaders: ["X-Tenant"] });
+  const partial = await cleared.json() as any;
+  expect(partial.credential).toMatchObject({ state: "partial", headers: [{ name: "X-API-Key", configured: true }, { name: "X-Tenant", configured: false, last4: null, updatedAt: null }] });
+  const listed = ((await (await f.call("/mcp/servers")).json()) as any).servers[0];
+  expect(listed).toMatchObject({ credentialState: "missing", status: { state: "missing_credential" } });
+  expect(await (await f.call("/mcp/servers/keyed/test", "POST")).json()).toMatchObject({ ok: false, reason: "not_authenticated" });
+  // clear all
+  const all = await (await f.call("/mcp/servers/keyed/credential", "POST", { clear: true })).json() as any;
+  expect(all.credential).toMatchObject({ state: "missing", headers: [{ configured: false }, { configured: false }] });
+  expect(f.store().getMcpCredential("keyed")).toBeNull();
+  // the names stay declared so a later set works
+  expect((await f.call("/mcp/servers/keyed/credential", "POST", { secretHeaders: { "X-API-Key": KEY1 } })).status).toBe(200);
+});
+
+test("secret headers: bearer plus headers; rotating the bearer keeps the headers; changing the name set drops removed values", async () => {
+  const f = await operator();
+  const up = mock();
+  const created = await f.call("/mcp/servers/both", "PUT", body(up, { bearer: up.accessToken, secretHeaders: { "X-Extra": "extra-secret-value-0001" } }));
+  expect(created.status).toBe(201);
+  const text = await created.text();
+  expect(text).not.toContain("extra-secret-value-0001");
+  expect(JSON.parse(text).credential).toMatchObject({ state: "configured", bearer: { configured: true }, headers: [{ name: "X-Extra", configured: true }] });
+  expect(await (await f.call("/mcp/servers/both/test", "POST")).json()).toMatchObject({ ok: true });
+  expect(up.rpcCalls("initialize").at(-1)!.headers["x-extra"]).toBe("extra-secret-value-0001");
+  // rotate the bearer: the secret header survives
+  up.accessToken = "rotated-bearer-token-0002";
+  expect((await f.call("/mcp/servers/both/credential", "POST", { bearer: up.accessToken })).status).toBe(200);
+  expect(f.store().getMcpCredential("both")).toMatchObject({ kind: "bearer", accessToken: "rotated-bearer-token-0002", headers: { "X-Extra": "extra-secret-value-0001" } });
+  // dropping the name from the declared set drops its value
+  const shrunk = await f.call("/mcp/servers/both", "PUT", body(up, { secretHeaderNames: [] }));
+  expect(shrunk.status).toBe(200);
+  expect(readSettings(f.paths).mcpServers[0]!.secretHeaderNames).toBeUndefined();
+  expect(f.store().getMcpCredential("both")!.headers).toBeUndefined();
+  expect(f.store().getMcpCredential("both")).toMatchObject({ kind: "bearer", accessToken: "rotated-bearer-token-0002" });
+  // forbidden names are refused with a field message and no secret echo
+  const forbidden = await f.call("/mcp/servers/bad", "PUT", body(up, { secretHeaders: { Authorization: "must-not-be-echoed-value" } }));
+  expect(forbidden.status).toBe(400);
+  expect(await forbidden.text()).not.toContain("must-not-be-echoed-value");
+  expect(readSettings(f.paths).mcpServers.map((s) => s.serverId)).toEqual(["both"]);
+});
+
+test("test-draft takes secretHeaders transiently and sends them upstream; nothing is stored", async () => {
+  const f = await operator();
+  const up = mock({ requiredHeaders: { "x-api-key": KEY1 } });
+  const draft = await f.call("/mcp/test-draft", "POST", { label: "Keyed", url: up.url, auth: { kind: "headers" }, readOnly: true, secretHeaders: { "X-API-Key": KEY1 } });
+  const text = await draft.text();
+  expect(JSON.parse(text)).toMatchObject({ ok: true, serverInfo: { name: "mock-mcp" } });
+  expect(text).not.toContain(KEY1);
+  expect(up.rpcCalls("initialize")[0]!.headers["x-api-key"]).toBe(KEY1);
+  expect(readSettings(f.paths).mcpServers).toEqual([]);
+  expect(f.store().getMcpCredential("draft")).toBeNull();
+  // a wrong or missing value is reported, not thrown
+  const wrong = await (await f.call("/mcp/test-draft", "POST", { label: "Keyed", url: up.url, auth: { kind: "headers" }, readOnly: true, secretHeaders: { "X-API-Key": "wrong-secret-value-0000" } })).json();
+  expect(wrong).toMatchObject({ ok: false, reason: "unauthorized" });
+  // headers authentication without any header cannot be a draft
+  expect((await f.call("/mcp/test-draft", "POST", { label: "Keyed", url: up.url, auth: { kind: "headers" }, readOnly: true })).status).toBe(400);
 });

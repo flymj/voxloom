@@ -1,12 +1,14 @@
 import { spawnSync } from "node:child_process";
-import { accessSync, chmodSync, constants, lstatSync, mkdirSync, realpathSync, writeFileSync } from "node:fs";
+import { accessSync, chmodSync, constants, lstatSync, mkdirSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, parse, resolve } from "node:path";
 
 import { BUILD_INFO } from "../build-info.ts";
 import { accountIntegrationEnvironment } from "../config/account-integrations.ts";
 import { resolvePaths, type VoxLoomPaths } from "../config/paths.ts";
-import { SHARED_SKILL_ROOTS_ENV, type SkillRootEntry } from "../config/skill-roots.ts";
-import { platformSharedSkillRoots } from "./shared-skill-roots.ts";
+import { GIT_HOSTS_ENV, REPO_CACHE_ENV } from "../config/git-hosts.ts";
+import { SHARED_SKILL_ROOTS_ENV, SKILL_SOURCE_HOSTS_ENV, type SkillRootEntry } from "../config/skill-roots.ts";
+import { platformGitHosts, platformRepoCache, platformSharedSkillRoots, platformSkillSourceHosts } from "./shared-skill-roots.ts";
+import { WEB_ACCESS_DEFAULT_ENV, platformWebAccessSnapshot } from "../web/platform-web-access.ts";
 
 export type AccountWorkerKind = "console" | "serve";
 
@@ -87,7 +89,29 @@ export function prepareAccountTenant(platformPaths: VoxLoomPaths, accountId: str
   return { accountId, platformRoot, root, home, temporary, paths: resolvePaths(root, {}) };
 }
 
-export function accountWorkerEnvironment(layout: AccountTenantLayout, options?: { sharedSkillRoots?: readonly SkillRootEntry[] }): Record<string, string> {
+/**
+ * Removes `users/<accountId>` only while it is exactly the seeded skeleton (`home/`, `tmp/`, `projects/` empty, and
+ * `settings.json`). Anything else, or any unexpected file type, keeps the directory: "kept". "absent": nothing to remove.
+ */
+export function removeSeededTenant(platformPaths: VoxLoomPaths, accountId: string): "removed" | "kept" | "absent" {
+  validateAccountId(accountId);
+  const root = join(platformPaths.root, "users", accountId);
+  let info;
+  try { info = lstatSync(root); } catch (error) { if (isMissing(error)) return "absent"; return "kept"; }
+  if (!info.isDirectory() || info.isSymbolicLink()) return "kept";
+  try {
+    for (const name of readdirSync(root)) {
+      const entry = lstatSync(join(root, name));
+      if (name === "settings.json") { if (!entry.isFile()) return "kept"; continue; }
+      if (!["home", "tmp", "projects"].includes(name) || !entry.isDirectory() || entry.isSymbolicLink()
+        || readdirSync(join(root, name)).length > 0) return "kept";
+    }
+    rmSync(root, { recursive: true, force: true });
+    return "removed";
+  } catch { return "kept"; }
+}
+
+export function accountWorkerEnvironment(layout: AccountTenantLayout, options?: { sharedSkillRoots?: readonly SkillRootEntry[]; skillSourceHosts?: readonly string[]; gitHosts?: readonly string[]; webAccessDefault?: "1" | "0" }): Record<string, string> {
   const environment: Record<string, string> = {};
   for (const key of ["PATH", "LANG", "LC_ALL", "TZ", "SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS", "VOXLOOM_A1_HTTP_PROXY", "VOXLOOM_DWS_HTTP_PROXY"]) {
     const value = process.env[key];
@@ -107,6 +131,10 @@ export function accountWorkerEnvironment(layout: AccountTenantLayout, options?: 
     VOXLOOM_ACCOUNT_ID: layout.accountId,
     VOXLOOM_PLATFORM_ROOT: layout.platformRoot,
     [SHARED_SKILL_ROOTS_ENV]: JSON.stringify(options?.sharedSkillRoots ?? platformSharedSkillRoots(layout.platformRoot)),
+    [SKILL_SOURCE_HOSTS_ENV]: JSON.stringify(options?.skillSourceHosts ?? platformSkillSourceHosts(layout.platformRoot)),
+    [GIT_HOSTS_ENV]: JSON.stringify(options?.gitHosts ?? platformGitHosts(layout.platformRoot)),
+    [REPO_CACHE_ENV]: JSON.stringify(platformRepoCache(layout.platformRoot)),
+    [WEB_ACCESS_DEFAULT_ENV]: options?.webAccessDefault ?? platformWebAccessSnapshot(layout.platformRoot),
   };
 }
 

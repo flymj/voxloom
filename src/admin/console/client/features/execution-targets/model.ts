@@ -160,7 +160,7 @@ export function targetWrite(original: TargetRecord | null, draft: TargetDraft, s
   if (config.hostKeyPolicy === "accept-new") { if (!confirmAcceptNew) throw new ApiError(0, "invalid_request", "必须明确确认此配置的首次使用信任（TOFU）。"); body.confirmAcceptNew = true; }
   return { method: creating ? "POST" : "PATCH", path: creating ? "/ops/targets" : `/ops/targets/${encodeURIComponent(config.targetId)}`, body };
 }
-export function canAssign(agent: AgentRecord, target: TargetRecord): boolean { return agent.kind === "local" && agent.enabled && agent.capabilityPacks.includes("exec") && target.enabled && target.retiredAt === null; }
+export function canAssign(agent: AgentRecord, target: TargetRecord): boolean { return agent.kind === "local" && agent.enabled && target.enabled && target.retiredAt === null; }
 
 export function parseTargetLogins(value: unknown, targets: TargetRecord[]): TargetLogin[] {
   const root = envelope(value, ["logins"]);

@@ -15,7 +15,7 @@ const html = `<!doctype html>
 const entry = `import { message } from "./message.ts";
 const root = document.getElementById("console-root");
 if (root) { root.textContent = message; root.setAttribute("aria-busy", "false"); }`;
-const styles = [":root { --ink: #223140; }", "body { margin: 0; }", "main { color: var(--ink); }"];
+const styles = [":root { --ink: #223140; }", "body { margin: 0; }", "main { color: var(--ink); }", ".vl-fill { flex: 1; }", ".vc-page { gap: 0; }", ".vt-list { gap: 0; }", ".va-page { gap: 0; }", ".vk-page { gap: 0; }", ".vr-page { gap: 0; }"];
 
 async function bundler() {
   // Keep a missing implementation a contract assertion during the first RED run.
@@ -36,7 +36,7 @@ async function fixture() {
   await put(client, "entry.ts", entry);
   await put(client, "message.ts", 'export const message = "控制台模块已就绪";');
   await put(client, "index.html", html);
-  for (const [index, name] of ["tokens", "layout", "components"].entries()) {
+  for (const [index, name] of ["tokens", "layout", "components", "ui", "channels", "tasks", "account", "knowledge", "resources"].entries()) {
     await put(client, `styles/${name}.css`, styles[index]!);
   }
   return { root, client };
@@ -248,7 +248,7 @@ export const message = state.Bun() === label && state.require === state.Buffer ?
     const pure = await import("../../src/agent-instructions.ts");
     expect(pure.BUILTIN_AGENT_INSTRUCTIONS).toBe(BUILTIN_AGENT_INSTRUCTIONS);
     // Frozen pre-extraction bytes from domain.ts, not a second mutable copy.
-    expect(new Bun.CryptoHasher("sha256").update(pure.BUILTIN_AGENT_INSTRUCTIONS).digest("hex")).toBe("92d10708383d83ce83e7f526fa5ac63169e1b5a6059bc49f8c2c754bd9cca454");
+    expect(new Bun.CryptoHasher("sha256").update(pure.BUILTIN_AGENT_INSTRUCTIONS).digest("hex")).toBe("24a36eb9393b0d5dca0cf0cf4c73cba3765b1701789f5fca3f672c4febde9648");
   });
 
   for (const specifier of ["voxloom:agent-instructions/other", "voxloom:agent-instructions?raw", "voxloom:domain", "node:fs", "bun:sqlite", "fs", "zod", "@scope/package", "https://example.com/code.js", "//example.com/code.js"]) {

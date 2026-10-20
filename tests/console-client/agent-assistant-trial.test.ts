@@ -28,22 +28,45 @@ function server(opts: { current?: () => ReturnType<typeof agent>; states?: Map<s
 }
 /** Controllable sleep between polls. */
 function sleeper() { const waits: Array<() => void> = []; return { sleep: () => new Promise<void>(go => waits.push(go)), release() { waits.splice(0).forEach(go => go()); }, get pending() { return waits.length; } }; }
-async function open(handler: (path: string, options?: any) => unknown, opts: Record<string, unknown> = {}, operator = false) {
+const foldHead = (h: any) => h.page.node.querySelectorAll("button").find((b: any) => b.className === "vl-fold-head" && b.textContent.includes("试运行对比"));
+async function open(handler: (path: string, options?: any) => unknown, opts: Record<string, unknown> = {}, operator = false, unfold = true) {
   const h = await featureHarness("./features/agent-assistant/index.ts", "createAgentAssistantPage", async (path, options) => handler(path, options) ?? {}, operator, [ID, { tickMs: 0, ...opts }], OWNER);
-  await h.page.refresh(); await flush(); return h;
+  await h.page.refresh(); await flush();
+  if (unfold) foldHead(h).click();
+  return h;
 }
 const text = (h: any) => h.page.node.textContent as string;
 const posts = (h: any) => h.calls.filter((c: any) => c.options?.method === "POST" && c.path === "/api/auth/v1/personal-tasks");
 const ask = (h: any, ...questions: string[]) => questions.forEach((q, i) => h.input(`trial-question-${i + 1}`, q));
 const panel = (h: any) => h.page.node.querySelectorAll("section").find((n: any) => n.getAttribute("aria-label") === "试运行对比");
 
+describe("试运行对比: fold and named fields", () => {
+  test("it is a closed fold; opening it shows 示例问题 / 期望要点 / 补充上下文 as named fields", async () => {
+    const h = await open(server().handler, {}, false, false);
+    expect(foldHead(h)).toBeDefined(); expect(panel(h).querySelector(".vl-fold-body") ?? panel(h).children.find((n: any) => n.className === "vl-fold-body")).toBeDefined();
+    expect(h.document.body.querySelectorAll("button").some((b: any) => b.textContent === "记录改前回答" && !b.ancestors().some((p: any) => p.hidden))).toBe(false);
+    foldHead(h).click();
+    for (const label of ["示例问题", "示例问题 2（可选）", "示例问题 3（可选）", "期望要点", "补充上下文"]) expect(panel(h).querySelectorAll("label").some((n: any) => n.textContent === label), label).toBe(true);
+    expect(h.button("记录改前回答")).toBeDefined(); h.dispose();
+  });
+  test("补充上下文 prefixes every question that is sent, and 期望要点 is shown with the comparison but never sent", async () => {
+    const s = server(); const h = await open(s.handler);
+    ask(h, "怎么退货？"); h.input("trial-context", "客户是会员"); h.input("trial-expectation", "提到七天无理由");
+    h.button("记录改前回答").click(); await flush();
+    expect(posts(h)[0].options.body.input).toBe("客户是会员\n\n怎么退货？");
+    expect(JSON.stringify(posts(h)[0].options.body)).not.toContain("七天无理由");
+    expect(text(h)).toContain("问题 1：怎么退货？"); expect(text(h)).toContain("期望要点：提到七天无理由");
+    h.dispose();
+  });
+});
+
 describe("试运行对比: availability", () => {
   test.each([
-    ["a2a agent", { kind: "a2a", modelId: "a2a:remote", a2aCardUrl: "https://example.com/card.json" }], ["qca agent", { kind: "qca", modelId: "qca:remote", capabilityPacks: ["coding"], qcaAgentId: "agent_remote", qcaEnvironmentId: "env_remote" }], ["disabled agent", { enabled: false }], ["no assistant pack", { capabilityPacks: ["coding"] }],
+    ["a2a agent", { kind: "a2a", modelId: "a2a:remote", a2aCardUrl: "https://example.com/card.json" }], ["qca agent", { kind: "qca", modelId: "qca:remote", qcaAgentId: "agent_remote", qcaEnvironmentId: "env_remote" }], ["disabled agent", { enabled: false }],
   ])("%s shows the reason and no trial buttons", async (_name, extra) => {
     const h = await open(server({ current: () => agent(extra as any) }).handler);
-    expect(text(h)).toContain("仅本地、已启用并包含 assistant 能力的 Agent 支持试运行");
-    expect(panel(h).querySelectorAll("button").filter((b: any) => !b.hidden && !b.ancestors().some((p: any) => p.hidden))).toHaveLength(0);
+    expect(text(h)).toContain("仅本地、已启用的 Agent 支持试运行");
+    expect(panel(h).querySelectorAll("button").filter((b: any) => b.className !== "vl-fold-head" && !b.hidden && !b.ancestors().some((p: any) => p.hidden))).toHaveLength(0);
     h.dispose();
   });
   test("an operator session gets the operator message and no buttons", async () => {
@@ -109,7 +132,7 @@ describe("试运行对比: baseline, after and comparison", () => {
     s.states.set(tid(1), done(tid(1), "a")); s.states.set(tid(2), done(tid(2), "b"));
     const h = await open(s.handler);
     ask(h, "q"); h.button("记录改前回答").click(); await flush();
-    revision = 9; h.button("重新读取").click(); await flush();
+    revision = 9; await h.page.refresh(); await flush();
     h.button("运行改后回答").click(); await flush();
     expect(posts(h)[1].options.body.agent.revision).toBe(9);
     expect(text(h)).toContain("改前（revision 3）"); expect(text(h)).toContain("改后（revision 9）");

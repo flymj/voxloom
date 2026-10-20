@@ -1,4 +1,8 @@
+import { openScheduleDeliveryStore } from "./accounts/personal-tools/control-store.ts";
+import { ScheduleConversationDelivery, scheduleStreamFence } from "./accounts/personal-tools/schedule-conversation.ts";
+import { scheduleRegistryFacts } from "./accounts/personal-tools/schedule-registry.ts";
 import { createPersonalReplyReactionHandler } from "./dispatch/personal-reply-reaction.ts";
+import { featureEnabled, providerEnabled } from "./config/features.ts";
 import { createAccountStreamSendPort } from "./dispatch/account-stream-routing.ts";
 import { ChatAdapter, ensureChatConnection } from "./channels/chat/adapter.ts";
 import { resolveLocalExecution } from "./config/local-execution.ts";
@@ -9,7 +13,6 @@ import { accessSync, constants, mkdirSync, realpathSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 import { applyTenantProvisions } from "./accounts/provision-applier.ts";
 import { DingTalkAdapter } from "./channels/dingtalk/adapter.ts";
-import { createDingTalkBindingChannel } from "./accounts/dingtalk-binding-channel.ts";
 import { attachWorkerPrivateTask } from "./accounts/private-task-channel.ts";
 import { FeishuAdapter } from "./channels/feishu/adapter.ts";
 import { PzoneAdapter } from "./channels/pzone/adapter.ts";
@@ -17,13 +20,18 @@ import { WorkbenchAdapter } from "./channels/workbench/adapter.ts";
 import { ensureWorkbenchConnection } from "./channels/workbench/ensure.ts";
 import { ChannelRouter } from "./channels/router.ts";
 import { ChannelSupervisor } from "./channels/supervisor.ts";
-import type { VoxLoomPaths } from "./config/paths.ts";
+import { personalMemoryDir, type VoxLoomPaths } from "./config/paths.ts";
+import { PersonalMemoryManager } from "./knowledge/personal-memory.ts";
+import { effectiveRepoCache } from "./config/git-hosts.ts";
+import { pruneRepoCaches } from "./workspaces/repo-cache.ts";
 import { readSettings } from "./config/settings.ts";
+import { platformWebAccessEnabled } from "./web/platform-web-access.ts";
 import { Dispatcher } from "./dispatch/dispatcher.ts";
 import { createSharedMcpConfirmationRouter, type SharedMcpConfirmationRouter } from "./dispatch/shared-mcp-confirm.ts";
 import { createMcpMountHost, type McpMountHost } from "./mcp/mount-host.ts";
 import { GrantStore } from "./grants/store.ts";
 import { GrantResolver } from "./grants/resolver.ts";
+import { createShareNotice, ledgerIdentityNotify, staffIdentitiesOf } from "./accounts/share-notice.ts";
 import { ChannelTaskLedger, PLATFORM_OWNER_ACCOUNT_ID } from "./accounts/personal-tools/channel-ledger.ts";
 import { inspectChannelSender } from "./accounts/channel-sender-context.ts";
 import { createLedgerIntakePort } from "./dispatch/private-task-intake.ts";
@@ -51,6 +59,7 @@ import { IntegrationCoordinator } from "./coding/integration-coordinator.ts";
 import { CodingNotificationScheduler } from "./coding/notification-service.ts";
 import { requiresLocalCodingExecutor } from "./coding/local-executor.ts";
 import { DreamScheduler } from "./dream/dream-scheduler.ts";
+import { createInstallationOwnerResolver } from "./dream/installation-owner.ts";
 import { DreamService } from "./dream/dream-service.ts";
 import { RuntimeHost } from "./runtime/runtime-host.ts";
 import type { CodingRuntimePort } from "./runtime/coding-task-runtime.ts";
@@ -90,6 +99,7 @@ import { AnnouncementScheduler } from "./announcements/scheduler.ts";
 import { RobotDeliverySink } from "./notify/robot-sink.ts";
 import { effectiveCodingCardTemplateId, type ChannelConnection } from "./domain.ts";
 import { PersonalTraceStore } from "./trace/trace-store.ts";
+import { createMcpAuditSink } from "./mcp/audit-sink.ts";
 
 export async function createAppStreamSendPort(options: {
   adapter: Pick<ChannelRouter, "capabilities" | "startStream" | "updateStream" | "sendFinalized">;
@@ -128,6 +138,32 @@ export async function createAppStreamSendPort(options: {
   };
 }
 
+/** The production card visibility resolver, shared by live delivery and recovery. */
+export function createAppStreamVisibility(ledger: ChannelTaskLedger, accountEnabled: (userId: string) => boolean, requestRevoked: (requestId: string) => boolean): StreamDeliveryPumpPorts["visibility"] {
+  return (streamId) => {
+    const record = ledger.streamRecord(streamId);
+    if (record === null) return { conversationKind: "direct", tainted: true, epoch: 0, approvalActive: false, recipientAddressable: false };
+    const recipientAddressable = record.recipient !== null;
+    const intake = ledger.getIntake(record.intakeId);
+    if (intake === null || intake.userId === null) return { conversationKind: record.conversationKind, tainted: true, epoch: 0, approvalActive: false, recipientAddressable };
+    // Persisted admission scope is authoritative, including after share edits or a restart.
+    const session = intake.scopeKey === null
+      ? ledger.openSession({ userId: intake.userId, agentOwnerId: intake.agentOwnerId, agentId: intake.agentId, connectionScope: intake.connectionScope, conversationId: intake.conversationId })
+      : ledger.getSession(intake.scopeKey);
+    if (session === null) return { conversationKind: record.conversationKind, tainted: true, epoch: 0, approvalActive: false, recipientAddressable };
+    const revoked = intake.requestId !== null && requestRevoked(intake.requestId);
+    const enabled = accountEnabled(intake.userId);
+    return {
+      conversationKind: record.conversationKind,
+      publicGroupResult: record.conversationKind === "group" && intake.scopeKey !== null && ledger.sessionUsesSharedIdentity(intake.scopeKey, intake.connectionScope),
+      tainted: session.taintedAt !== null || (intake.requestId !== null && ledger.requestUsedKnowledge(intake.userId, intake.requestId)),
+      epoch: session.epoch,
+      approvalActive: intake.state === "settled" && intake.outcome === "task" && enabled && !revoked,
+      recipientAddressable,
+    };
+  };
+}
+
 export function createAppStreamDeliveryPump(options: Omit<StreamDeliveryPumpPorts, "ledger" | "trace"> & { dataRoot: string; ledger: ChannelTaskLedger }): StreamDeliveryPump {
   const diagnostics: Record<string, { title: string; code: string }> = {
     "channel.stream_tick_failed": { title: "流式投递这一轮失败", code: "stream_tick_failed" },
@@ -142,6 +178,10 @@ export function createAppStreamDeliveryPump(options: Omit<StreamDeliveryPumpPort
   const traces = new PersonalTraceStore(options.dataRoot, { readonly: true });
   return new StreamDeliveryPump({
     ...options,
+    taskId: streamId => {
+      const record = options.ledger.streamRecord(streamId);
+      return record === null ? null : options.ledger.getIntake(record.intakeId)?.requestId ?? null;
+    },
     taskUrl: (streamId) => {
       const record = options.ledger.streamRecord(streamId);
       const intake = record === null ? null : options.ledger.getIntake(record.intakeId);
@@ -164,6 +204,25 @@ export function createAppStreamDeliveryPump(options: Omit<StreamDeliveryPumpPort
       }]);
     },
   });
+}
+
+/** Open only for scheduled streams; a missing/unreadable control store fails closed. */
+function createScheduleStreamFence(paths: VoxLoomPaths, registry: Registry, ledger: ChannelTaskLedger): ReturnType<typeof scheduleStreamFence> {
+  const call = <T>(run: (fence: ReturnType<typeof scheduleStreamFence>) => T): T => {
+    const handle = openScheduleDeliveryStore(paths.root);
+    try {
+      const traces = new PersonalTraceStore(paths.root, { readonly: true });
+      return run(scheduleStreamFence(new ScheduleConversationDelivery({ ledger, store: handle.store, ...scheduleRegistryFacts(paths, registry),
+        trace: (userId, requestId, outcome) => traces.append(userId, requestId, [{ at: Date.now(), origin: "host", level: "info", kind: "channel.schedule_delivery", title: "定时任务投递结果", detail: { outcome } }]) })));
+    } finally { handle.close(); }
+  };
+  return {
+    matches: record => ledger.getIntake(record.intakeId)?.scheduleOrigin !== undefined,
+    allowed: record => { try { return call(f => f.allowed(record)); } catch { return false; } },
+    before: (record, key) => { try { return call(f => f.before(record, key)); } catch { return false; } },
+    sent: (record, key, terminal) => call(f => f.sent(record, key, terminal)),
+    failed: (record, code) => call(f => f.failed(record, code)),
+  };
 }
 
 const WORKSPACE_MAINTENANCE_MS = 60 * 60 * 1_000;
@@ -224,9 +283,11 @@ export function maintainWorkspaces(
     try {
       const store = workspaces.open(installation);
       store.purgeExpiredMessages(now);
-      store.memory().expireUnconfirmed(now);
-      // Mode A retries for registry-side effects of earlier forgets.
-      drainMemoryOutbox(store, registry, now);
+      if (featureEnabled("group-memory")) {
+        store.memory().expireUnconfirmed(now);
+        // Mode A retries for registry-side effects of earlier forgets.
+        drainMemoryOutbox(store, registry, now);
+      }
     } catch {
       // Workspace identity/path failures stay isolated. Doctor and explicit
       // workspace commands surface the affected installation.
@@ -234,6 +295,15 @@ export function maintainWorkspaces(
   }
   try {
     registry.purgeRunLineage(now);
+  } catch {
+    // Retried by the next hourly pass.
+  }
+}
+
+/** R12: the repository checkout cache of every Agent home, on the same hourly tick as workspace maintenance (not Dream). */
+export function maintainRepoCache(paths: VoxLoomPaths, now: number): void {
+  try {
+    pruneRepoCaches({ paths, policy: effectiveRepoCache(paths), now });
   } catch {
     // Retried by the next hourly pass.
   }
@@ -322,7 +392,7 @@ export function createFeedbackAcceptance(
         const answerMessage = messages.find((message) =>
           message.retentionKey === `coding-result:${result.resultId}`
         );
-        if (question !== undefined) {
+        if (question !== undefined && featureEnabled("group-memory")) {
           new DynamicKnowledgeService(store).proposeAutomatic({
             sourceRuntimeRunId:
               `feedback:${result.resultDigest}:${feedback.actorId}`,
@@ -385,14 +455,14 @@ export function createFeedbackAcceptance(
         recordedAt,
       });
     }
-    if (feedback.sentiment === "negative") {
+    if (feedback.sentiment === "negative" && featureEnabled("group-memory")) {
       // M5 👎: a retire proposal for the entries this answer was submitted
       // with. Idempotent by the feedback event ID, so a replayed callback
       // (inserted=false) completes a proposal an interrupted first attempt
       // did not finish, and never creates a second one.
       handleNegativeFeedback({ registry, store, installation, inbox, feedback, now: recordedAt });
     }
-    if (recorded.inserted && feedback.sentiment === "positive") {
+    if (recorded.inserted && feedback.sentiment === "positive" && featureEnabled("group-memory")) {
       const messages = store.listConversationMessages();
       const question = messages.find(
         (message) => message.inboxId === inbox.inboxId,
@@ -638,14 +708,18 @@ export function parentLinkRunEventsSinkBound(): ReturnType<typeof parentLinkRunE
 export class AppHost {
   readonly readiness: AppReadiness;
   readonly workbenchOpenUrl: string | null;
+  /** R11: whether the coding pipeline (task scheduler, notifications, executor router) was started; false without the coding-pipeline feature. */
+  readonly codingPipelineStarted: boolean;
+  /** R13: the group-memory services (Dream scheduler) were started; false when the `group-memory` feature is off. */
+  readonly groupMemoryStarted: boolean;
   readonly #registry: Registry;
   readonly #runtime: RuntimeHost;
   readonly #dispatcher: Dispatcher;
-  readonly #taskScheduler: CodingTaskScheduler;
-  readonly #notificationScheduler: CodingNotificationScheduler;
+  readonly #taskScheduler: CodingTaskScheduler | null;
+  readonly #notificationScheduler: CodingNotificationScheduler | null;
   readonly #automationScheduler: AutomationScheduler;
   readonly #announcementScheduler: AnnouncementScheduler;
-  readonly #dreamScheduler: DreamScheduler;
+  readonly #dreamScheduler: DreamScheduler | null;
   readonly #channels: ChannelRouter;
   readonly #supervisor: ChannelSupervisor;
   readonly #workbench: WorkbenchAdapter;
@@ -653,9 +727,9 @@ export class AppHost {
   readonly #reconcileTimer: ReturnType<typeof setInterval> | null;
   readonly #maintenanceTimer: ReturnType<typeof setInterval> | null;
   readonly #workspaces: WorkspaceManager;
+  readonly #personalMemory: PersonalMemoryManager | null;
   readonly #webAccessServer: WebAccessServerHandle | null;
   readonly #knowledgeScopes: RunKnowledgeScopeCoordinator;
-  readonly #bindingChannel: ReturnType<typeof createDingTalkBindingChannel>;
   readonly #channelLedger: ChannelTaskLedger | null;
   readonly #grantStore: GrantStore | null;
   readonly #streamPump: StreamDeliveryPump | null;
@@ -668,11 +742,11 @@ export class AppHost {
     registry: Registry;
     runtime: RuntimeHost;
     dispatcher: Dispatcher;
-    taskScheduler: CodingTaskScheduler;
-    notificationScheduler: CodingNotificationScheduler;
+    taskScheduler: CodingTaskScheduler | null;
+    notificationScheduler: CodingNotificationScheduler | null;
     automationScheduler: AutomationScheduler;
     announcementScheduler: AnnouncementScheduler;
-    dreamScheduler: DreamScheduler;
+    dreamScheduler: DreamScheduler | null;
     channels: ChannelRouter;
     supervisor: ChannelSupervisor;
     workbench: WorkbenchAdapter;
@@ -681,9 +755,9 @@ export class AppHost {
     reconcileTimer?: ReturnType<typeof setInterval> | null;
     maintenanceTimer?: ReturnType<typeof setInterval> | null;
     workspaces: WorkspaceManager;
+    personalMemory?: PersonalMemoryManager | null;
     webAccessServer?: WebAccessServerHandle | null;
     knowledgeScopes: RunKnowledgeScopeCoordinator;
-    bindingChannel: ReturnType<typeof createDingTalkBindingChannel>;
     channelLedger?: ChannelTaskLedger | null;
     grantStore?: GrantStore | null;
     streamPump?: StreamDeliveryPump | null;
@@ -696,6 +770,8 @@ export class AppHost {
     this.#runtime = options.runtime;
     this.#dispatcher = options.dispatcher;
     this.#taskScheduler = options.taskScheduler;
+    this.codingPipelineStarted = options.taskScheduler !== null;
+    this.groupMemoryStarted = options.dreamScheduler !== null;
     this.#notificationScheduler = options.notificationScheduler;
     this.#automationScheduler = options.automationScheduler;
     this.#announcementScheduler = options.announcementScheduler;
@@ -707,6 +783,7 @@ export class AppHost {
     this.#reconcileTimer = options.reconcileTimer ?? null;
     this.#maintenanceTimer = options.maintenanceTimer ?? null;
     this.#workspaces = options.workspaces;
+    this.#personalMemory = options.personalMemory ?? null;
     this.#webAccessServer = options.webAccessServer ?? null;
     this.#channelLedger = options.channelLedger ?? null;
     this.#grantStore = options.grantStore ?? null;
@@ -715,7 +792,6 @@ export class AppHost {
     this.#privateTaskWorker = options.privateTaskWorker ?? null;
     this.#sharedMcpHost = options.sharedMcpHost ?? null;
     this.#knowledgeScopes = options.knowledgeScopes;
-    this.#bindingChannel = options.bindingChannel;
     this.readiness = options.readiness;
     this.workbenchOpenUrl = options.workbenchOpenUrl ?? null;
   }
@@ -748,12 +824,12 @@ export class AppHost {
     let sharedMcpHost: McpMountHost | null = null;
     let sharedMcpConfirmations: SharedMcpConfirmationRouter | null = null;
     let knowledgeScopes: RunKnowledgeScopeCoordinator | null = null;
-    const bindingChannel = createDingTalkBindingChannel({
-      accountWorker: options.accountWorker === true, chatWorker: options.chatWorker === true,
-      // Lazy: a tenant never evaluates or opens platform accounts through this closure.
-      accounts: () => registry.accounts(),
-    });
     const workspaces = new WorkspaceManager(paths.workspacesDir);
+    // S5b-2b: the owner x agent personal memory stores (DM conversations of bound owners; Dream); only with the `personal-memory` feature.
+    const personalMemory = featureEnabled("personal-memory") ? new PersonalMemoryManager(personalMemoryDir(paths), {
+      // M4: a forget of a migrated-in entry reaches its sealed source row in the DM installation's own store.
+      openInstallation: installationId => { const installation = registry.getInstallation(installationId); return installation === null ? null : workspaces.open(installation); },
+    }) : null;
     // Read once: an account worker takes its parent's value, a root process the platform settings.
     const localExecutionDisabled = resolveLocalExecution(paths, process.env).disabled;
     try {
@@ -764,19 +840,12 @@ export class AppHost {
       sharedMcpConfirmations = createSharedMcpConfirmationRouter({
         send: (prompt) => dispatcher?.sendSharedMcpPrompt(prompt),
         audit: (installationId, detail) => registry.recordSharedMcpWrite(installationId, detail),
-        countApprovedSince: (installationId, since) => registry.countSharedMcpWrites(installationId, { outcome: "approved", since }),
+        countApprovedSince: (installationId, since, level) => registry.countSharedMcpWrites(installationId, { outcome: "approved", since, level }),
       });
       sharedMcpHost = createMcpMountHost({
         paths, credentials, confirmation: sharedMcpConfirmations.port,
-        // Every line still goes to stdout; upstream results of group-shared writes are also kept in the registry audit.
-        audit: (line) => {
-          console.log(JSON.stringify(line));
-          if (line.tier !== "write" || line.installationId === undefined) return;
-          if (line.outcome !== "ok" && line.outcome !== "upstream_error" && line.outcome !== "budget_exceeded") return;
-          try {
-            registry.recordSharedMcpWrite(line.installationId, { outcome: line.outcome, senderId: line.senderId, serverId: line.serverId, tool: line.tool, inboxId: line.runRef });
-          } catch { /* auditing must never break a call */ }
-        },
+        // Every line still goes to stdout and is persisted in mcp_audit; upstream results of group-shared writes also stay in the registry audit.
+        audit: createMcpAuditSink(registry),
       });
       // Opened before the workbench adapter so its serve-kind account workers can lend it to the private-task IPC. An
       // account worker never opens it: it hands intake up to this process and sends deliveries it is handed.
@@ -805,9 +874,11 @@ export class AppHost {
         },
       };
       const knownSecrets = () => credentials.redactionSecrets();
+      // Provider keys only. Whether a run gets web tools is decided per run by resolveWebAccess (operator setting read
+      // at run time, then the conversation override), so the server itself is always available to approved runs.
       const webAccessConfig = (): WebAccessConfig =>
         resolveWebAccessConfig({
-          enabled: options.accountWorker === true || readSettings(paths).webAccessEnabled,
+          enabled: true,
           exaApiKey: readInjectedExaApiKey(),
           braveApiKey: readInjectedBraveApiKey(),
         });
@@ -824,6 +895,7 @@ export class AppHost {
         paths,
         sessionStore: registry,
         localExecutionDisabled,
+        gitCredentialPolicy: true,
         knowledgeScopes,
         // M6: group_memory reads and writes the same workspace connections as the dispatcher.
         // `knowloomConnection` is deliberately not passed: the coordinator above is
@@ -894,20 +966,34 @@ export class AppHost {
             : { publicOrigin: options.workbench.publicOrigin }),
         },
       });
+      // The chat transport also carries the account worker's own Workbench traffic, so a worker keeps it
+      // whatever the build includes; feishu/pzone/board are registered only when their feature is on.
+      const chatRegistered = featureEnabled("channel:chat") || options.accountWorker === true;
+      const providerRegistered = (provider: string): boolean =>
+        provider === "chat" ? chatRegistered : providerEnabled(provider);
       channels = new ChannelRouter({
-        dingtalk: new DingTalkAdapter({ ...adapterOptions, observeBinding: bindingChannel.observe, taskCardVerdict, streams: streamReceipts }),
-        feishu: new FeishuAdapter(adapterOptions),
-        pzone: new PzoneAdapter({ ...adapterOptions, cursors: registry }),
-        chat: chatAdapter,
+        dingtalk: new DingTalkAdapter({ ...adapterOptions, taskCardVerdict, streams: streamReceipts,
+          streamDeliveryAllowed: streamId => {
+            if (channelLedger === null) return true;
+            const record = channelLedger.streamRecord(streamId);
+            if (record === null || channelLedger.getIntake(record.intakeId)?.scheduleOrigin === undefined) return true;
+            return createScheduleStreamFence(paths, registry, channelLedger).allowed(record);
+          },
+        }),
+        ...(featureEnabled("channel:feishu") ? { feishu: new FeishuAdapter(adapterOptions) } : {}),
+        ...(featureEnabled("channel:pzone") ? { pzone: new PzoneAdapter({ ...adapterOptions, cursors: registry }) } : {}),
+        ...(chatRegistered ? { chat: chatAdapter } : {}),
         workbench: workbenchAdapter,
       });
-      const codingConfigured = options.chatWorker !== true && requiresLocalCodingExecutor(registry.listAgents());
-      const unfinishedAerieTasks = hasUnfinishedAerieTasks(registry, workspaces);
+      // R11: the coding pipeline (task service/scheduler/runner/coordinator, Aerie runtime, QCA task executor) exists only with the feature.
+      const codingPipeline = featureEnabled("coding-pipeline");
+      const codingConfigured = codingPipeline && options.chatWorker !== true && requiresLocalCodingExecutor(registry.listAgents());
+      const unfinishedAerieTasks = codingPipeline && hasUnfinishedAerieTasks(registry, workspaces);
       const aerieRequired = !localExecutionDisabled && (
         unfinishedAerieTasks || (paths.codingExecutor === "aerie" && codingConfigured));
       // Multi-user mode: no Aerie process or readiness probe under the admin account; unfinished Aerie
       // tasks are failed by the executor router instead of blocking startup.
-      const shouldCreateAerie = !localExecutionDisabled && (paths.codingExecutor === "aerie" || unfinishedAerieTasks);
+      const shouldCreateAerie = codingPipeline && !localExecutionDisabled && (paths.codingExecutor === "aerie" || unfinishedAerieTasks);
       const aerieReadiness = shouldCreateAerie
         ? await inspectAerieReadiness(paths, registry, { requireAerie: true })
         : null;
@@ -935,13 +1021,13 @@ export class AppHost {
         status: codingConfigured || unfinishedAerieTasks ? "ready" : "unused",
         identity: executorIdentity,
       };
-      const runtimeIntegration = new IntegrationCoordinator({
+      const runtimeIntegration = !codingPipeline ? null : new IntegrationCoordinator({
         registry,
         runtime,
         workerId: `voxloom-integration:runtime:${process.pid}`,
         leaseMs: 30_000,
       });
-      const runtimeExecutor = new TaskRunner({
+      const runtimeExecutor = runtimeIntegration === null ? null : new TaskRunner({
         registry,
         workspaces,
         runtime,
@@ -966,23 +1052,20 @@ export class AppHost {
       // agree on the credential, and two separate reads would make that
       // agreement a coincidence rather than a construction.
       const qcaToken = readInjectedQcaPat() ?? "";
-      const codingExecutor = new CodingTaskExecutorRouter({
+      const codingExecutor = runtimeExecutor === null ? null : new CodingTaskExecutorRouter({
         localExecutionDisabled,
         runtime: { identity: "runtime", executor: runtimeExecutor },
         ...(aerieExecutor === null
           ? {}
           : { aerie: { identity: aerieIdentity, executor: aerieExecutor } }),
-        ...qcaExecutorBinding({
-          endpoint: paths.qcaEndpoint,
-          token: qcaToken,
-          workspaces,
-        }),
+        ...(featureEnabled("qca")
+          ? qcaExecutorBinding({ endpoint: paths.qcaEndpoint, token: qcaToken, workspaces })
+          : {}),
       });
       const settings = readSettings(paths);
-      const delegateProbe = qcaDelegateProbe({
-        endpoint: paths.qcaEndpoint,
-        token: qcaToken,
-      });
+      const delegateProbe = codingPipeline && featureEnabled("qca")
+        ? qcaDelegateProbe({ endpoint: paths.qcaEndpoint, token: qcaToken })
+        : undefined;
       const workerAccountId = process.env.VOXLOOM_ACCOUNT_ID;
       if (options.accountWorker === true && options.chatWorker !== true && workerAccountId !== undefined && workerAccountId !== ""
         && process.connected === true) {
@@ -994,9 +1077,13 @@ export class AppHost {
         privateTaskWorker = attached;
         workbenchAdapter.setPrivateTaskDecider(input => attached.decide(input));
       }
+      let groupTraces: PersonalTraceStore | undefined;
+      try { groupTraces = new PersonalTraceStore(paths.root); } catch { /* group runs go untraced */ }
       dispatcher = new Dispatcher({
         localExecutionDisabled,
         paths,
+        ...(groupTraces === undefined ? {} : { trace: groupTraces }),
+        webAccessDefault: () => platformWebAccessEnabled(paths),
         sharedSkills: {
           grants: grantStore === null ? null : new GrantResolver(grantStore, { accountEnabled: id => registry.accounts().getUser(id)?.enabled === true }),
           hostAccountId: PLATFORM_OWNER_ACCOUNT_ID,
@@ -1004,6 +1091,19 @@ export class AppHost {
         },
         sharedMcp: {
           host: sharedMcpHost, ownerAccountId: PLATFORM_OWNER_ACCOUNT_ID, confirmations: sharedMcpConfirmations!,
+          // R6-1: a shared server changed under confirmed write levels: they fall back to read, and the identity owner is told in DingTalk.
+          onFingerprintStale: (installation, serverIds) => {
+            const notice = channelLedger === null ? null : createShareNotice({
+              conversationName: (item) => registry.getDiscovered(item.connectionId, item.conversationId)?.displayName ?? item.conversationId,
+              identities: (accountId) => staffIdentitiesOf(registry.accounts().dingtalkBindings(), accountId),
+              notify: ledgerIdentityNotify(channelLedger),
+            });
+            for (const serverId of serverIds) {
+              const result = registry.invalidateShareConfirmations(installation.installationId, serverId, "fingerprint_changed");
+              const owner = result?.installation.shareSource?.accountId ?? null;
+              if (result !== null && owner !== null) notice?.invalidated(result.installation, owner, result.items);
+            }
+          },
           // A worker's own tenant is its process scope (a share source equal to it is that scope); the root names source accounts.
           ...(options.accountWorker === true && workerAccountId !== undefined && workerAccountId !== ""
             ? { localAccountId: workerAccountId, hostLabel: "群所有者" }
@@ -1026,7 +1126,8 @@ export class AppHost {
         maxAttempts: 5,
         maxConcurrentInbox: () => readSettings(paths).maxConcurrentInbox,
         workspaces,
-        codingExecutor,
+        ...(personalMemory === null ? {} : { personalMemory }),
+        ...(codingExecutor === null ? {} : { codingExecutor }),
         codingExecutorKind: paths.codingExecutor,
         codingExecutorIdentity: executorIdentity,
         ...(paths.codingExecutor === "runtime" ? { codingExecutorCapabilities: runtime.capabilities } : {}),
@@ -1049,33 +1150,35 @@ export class AppHost {
           },
         }),
       });
-      const taskService = new CodingTaskService(registry, workspaces, {
-        executorKind: paths.codingExecutor,
-        executorIdentity,
-        ...(paths.codingExecutor === "runtime" ? { capabilities: runtime.capabilities } : {}),
-        knownSecrets,
-      });
-      for (const installation of registry.listInstallations()) {
-        if (installation.enabled) {
-          taskService.reconcileInstallation(installation, Date.now());
+      if (codingExecutor !== null) {
+        const taskService = new CodingTaskService(registry, workspaces, {
+          executorKind: paths.codingExecutor,
+          executorIdentity,
+          ...(paths.codingExecutor === "runtime" ? { capabilities: runtime.capabilities } : {}),
+          knownSecrets,
+        });
+        for (const installation of registry.listInstallations()) {
+          if (installation.enabled) {
+            taskService.reconcileInstallation(installation, Date.now());
+          }
         }
+        taskScheduler = new CodingTaskScheduler({
+          registry,
+          workspaces,
+          executor: codingExecutor,
+          workerId: `voxloom-coding:${process.pid}`,
+          leaseMs: 30_000,
+        });
+        notificationScheduler = new CodingNotificationScheduler({
+          registry,
+          workspaces,
+          channels,
+          workerId: `voxloom-notification:${process.pid}`,
+          leaseMs: 30_000,
+          maxAttempts: 5,
+          knownSecrets,
+        });
       }
-      taskScheduler = new CodingTaskScheduler({
-        registry,
-        workspaces,
-        executor: codingExecutor,
-        workerId: `voxloom-coding:${process.pid}`,
-        leaseMs: 30_000,
-      });
-      notificationScheduler = new CodingNotificationScheduler({
-        registry,
-        workspaces,
-        channels,
-        workerId: `voxloom-notification:${process.pid}`,
-        leaseMs: 30_000,
-        maxAttempts: 5,
-        knownSecrets,
-      });
       // Observer diagnostics only: a fixed safe code in the process log, never a path,
       // message body or credential, and never a reason to skip a send or a retry.
       const onTelemetryError = routineMetadataDiagnostic(paths.root);
@@ -1101,21 +1204,38 @@ export class AppHost {
         robots: new RobotDeliverySink({ registry, credentials }),
         scheduledTasks: new RoutineEffects({ registry, channels, knownSecrets, dataRoot: paths.root, onTelemetryError }),
       });
-      dreamScheduler = new DreamScheduler({
-        registry,
-        workspaces,
-        service: new DreamService({ registry, workspaces, runtime }),
-      });
+      // R13: Dream (and with it digests and the memory lifecycle ticks) only exists with the `group-memory` feature.
+      // S5b-2b: `personal-memory` alone also starts it, for the personal stores only (`installations: false`).
+      if (featureEnabled("group-memory") || personalMemory !== null) {
+        dreamScheduler = new DreamScheduler({
+          registry,
+          workspaces,
+          service: new DreamService({ registry, workspaces, runtime }),
+          ...(personalMemory === null ? {} : {
+            personalMemory,
+            // M5: a personal Dream runs only while its DM installation still belongs to the store's account.
+            resolveInstallationOwner: createInstallationOwnerResolver({
+              registry, hostAccountId: PLATFORM_OWNER_ACCOUNT_ID,
+              inspectSender: input => inspectChannelSender(input, registry.accounts(), readSettings(paths), paths.root),
+            }),
+            onPersonalSkipped: info => console.warn(`dream_personal_skipped:${info.reason}:${info.installationId}`),
+          }),
+          installations: featureEnabled("group-memory"),
+        });
+      }
       const adapter = channels;
       const supervisor = new ChannelSupervisor({
         registry,
         channels: adapter,
         readiness: readiness.channels,
+        providerEnabled: (provider) => providerRegistered(provider),
       });
       channelSupervisor = supervisor;
       maintainWorkspaces(registry, workspaces, Date.now());
+      maintainRepoCache(paths, Date.now());
       maintenanceTimer = setInterval(() => {
         maintainWorkspaces(registry, workspaces, Date.now());
+        maintainRepoCache(paths, Date.now());
       }, WORKSPACE_MAINTENANCE_MS);
       maintenanceTimer.unref?.();
       await supervisor.reconcile();
@@ -1141,7 +1261,7 @@ export class AppHost {
         });
         deliveryPump.start();
       }
-      if (channelLedger !== null && runEventLog !== null && options.chatWorker !== true && settings.personalRunEventStreaming) {
+      if (channelLedger !== null && runEventLog !== null && options.chatWorker !== true) {
         const ledger = channelLedger;
         const log = runEventLog;
         const rootSend: StreamSendPort = await createAppStreamSendPort({
@@ -1160,36 +1280,20 @@ export class AppHost {
             finalBody: (id) => log.finalBody(taskLogId(id)),
           },
           send,
+          scheduleFence: createScheduleStreamFence(paths, registry, ledger),
           replyStarted: (record, window) => replyReactions?.stream(record, window) ?? Promise.resolve(),
           // A workbench conversation's stream is a live preview of the answer; its stored messages are delivered separately.
           preview: (record) => ledger.getIntake(record.intakeId)?.provider === "workbench",
-          visibility: (streamId) => {
-            const record = ledger.streamRecord(streamId);
-            if (record === null) return { conversationKind: "direct", tainted: true, epoch: 0, approvalActive: false, recipientAddressable: false };
-            const recipientAddressable = record.recipient !== null;
-            const intake = ledger.getIntake(record.intakeId);
-            if (intake === null || intake.userId === null) return { conversationKind: record.conversationKind, tainted: true, epoch: 0, approvalActive: false, recipientAddressable };
-            const session = ledger.openSession({ userId: intake.userId, agentOwnerId: intake.agentOwnerId, agentId: intake.agentId, connectionScope: intake.connectionScope, conversationId: intake.capabilitySource === null ? intake.conversationId : `${intake.conversationId}#member:${intake.sender.subjectId}` });
-            const revoked = intake.requestId !== null && personalRequestRevoked(paths.root, intake.requestId) === true;
-            const enabled = registry.accounts().getUser(intake.userId)?.enabled === true;
-            return {
-              conversationKind: record.conversationKind,
-              publicGroupResult: intake.capabilitySource !== null,
-              tainted: session.taintedAt !== null || (intake.requestId !== null && ledger.requestUsedKnowledge(intake.userId, intake.requestId)),
-              epoch: session.epoch,
-              approvalActive: intake.state === "settled" && intake.outcome === "task" && enabled && !revoked,
-              recipientAddressable,
-            };
-          },
+          visibility: createAppStreamVisibility(ledger, userId => registry.accounts().getUser(userId)?.enabled === true, requestId => personalRequestRevoked(paths.root, requestId) === true),
         });
         streamPump.start();
       }
       if (options.chatWorker !== true) {
-        taskScheduler.start();
-        notificationScheduler.start();
-        automationScheduler.start();
-        announcementScheduler.start();
-        dreamScheduler.start();
+        taskScheduler?.start();
+        notificationScheduler?.start();
+        if (featureEnabled("routines")) automationScheduler.start();
+        if (featureEnabled("announcements")) announcementScheduler.start();
+        dreamScheduler?.start();
       }
       return new AppHost({
         registry,
@@ -1208,9 +1312,9 @@ export class AppHost {
         reconcileTimer,
         maintenanceTimer,
         workspaces,
+        personalMemory,
         webAccessServer,
         knowledgeScopes,
-        bindingChannel,
         channelLedger,
         grantStore,
         streamPump,
@@ -1223,7 +1327,6 @@ export class AppHost {
       deliveryPump?.stop();
       streamPump?.stop();
       privateTaskWorker?.close();
-      bindingChannel.close();
       await workbenchAdapter?.stopListening();
       if (webAccessServer !== null) await webAccessServer.close();
       if (healthTimer !== null) clearInterval(healthTimer);
@@ -1243,6 +1346,7 @@ export class AppHost {
       channelLedger?.close();
       grantStore?.close();
       workspaces.close();
+      personalMemory?.close();
       registry.close();
       throw error;
     }
@@ -1254,7 +1358,6 @@ export class AppHost {
     this.#deliveryPump?.stop();
     this.#streamPump?.stop();
     this.#privateTaskWorker?.close();
-    this.#bindingChannel.close();
     if (this.#healthTimer !== null) clearInterval(this.#healthTimer);
     if (this.#reconcileTimer !== null) clearInterval(this.#reconcileTimer);
     if (this.#maintenanceTimer !== null) clearInterval(this.#maintenanceTimer);
@@ -1262,11 +1365,11 @@ export class AppHost {
     const steps: Array<() => Promise<void>> = [
       () => this.#dispatcher.stop(),
       async () => { await this.#sharedMcpHost?.close(); },
-      () => this.#taskScheduler.stop(),
-      () => this.#notificationScheduler.stop(),
+      async () => { await this.#taskScheduler?.stop(); },
+      async () => { await this.#notificationScheduler?.stop(); },
       () => this.#automationScheduler.stop(),
       () => this.#announcementScheduler.stop(),
-      () => this.#dreamScheduler.stop(),
+      async () => { await this.#dreamScheduler?.stop(); },
       () => this.#supervisor.stop(),
       () => this.#runtime.close(),
       () => this.#knowledgeScopes.close(),
@@ -1285,6 +1388,7 @@ export class AppHost {
     try { this.#channelLedger?.close(); } catch (error) { failure ??= error; }
     try { this.#grantStore?.close(); } catch (error) { failure ??= error; }
     this.#workspaces.close();
+    this.#personalMemory?.close();
     this.#registry.close();
     if (failure !== null) throw failure;
   }

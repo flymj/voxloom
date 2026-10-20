@@ -17,8 +17,8 @@ async function fixture() {
   cleanups.push(() => removeAccountTestRoot(base));
   const paths = resolvePaths(join(base, "platform"), {});
   const registry = Registry.open(paths.registryDb); cleanups.push(() => registry.close());
-  const accounts = registry.accounts(), invitation = accounts.createInvitation({ maxUses: 2 });
-  const sessions = await Promise.all(["alice", "bobby"].map(username => accounts.register({ invitationCode: invitation.code, username, password: "Gateway-password-123" })));
+  const accounts = registry.accounts();
+  const sessions = await Promise.all(["alice", "bobby"].map(username => accounts.register({ username, password: "Gateway-password-123" })));
   const tenants = sessions.map(session => {
     const layout = prepareAccountTenant(paths, session.user.userId), store = Registry.open(layout.paths.registryDb);
     const agent = store.createAgent({ displayName: "Fixture", modelId: "fixture:model" }); store.close();

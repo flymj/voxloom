@@ -95,7 +95,7 @@ test("admin shares a KB through a group; member searches via the proxy; removal 
   cleanups.push(() => { registry.close(); rmSync(root, { recursive: true, force: true }); });
   const accounts = registry.accounts();
   const register = async (username: string) =>
-    (await accounts.register({ invitationCode: accounts.createInvitation({ maxUses: 5 }).code, username, password: "Password-123456" })).user.userId;
+    (await accounts.register({ username, password: "Password-123456" })).user.userId;
   const a = await register("owner-a");
   const b = await register("member-b");
 

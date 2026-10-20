@@ -138,17 +138,18 @@ test("A→B→A fences real brokers and host Skills, including origin continuati
 });
 
 import { Dispatcher } from "../src/dispatch/dispatcher.ts";
+import { withoutCodingPipeline } from "./helpers/no-coding.ts";
 
 test("dispatcher recovers original Agent output after acceptance crash and rebind", async () => {
   const f = setup(); const inboxId = f.acceptMention("g1","crash-event","hello");
   f.crash("after");
   const first = new Dispatcher({ ...f.dependencies, runtime:f.host() });
-  await first.tick(1000);
+  await withoutCodingPipeline(() => first.tick(1000));
   const admission = f.registry.getInboxRunAdmission(inboxId)!;
   expect(admission).toMatchObject({agentId:f.a.agentId,acceptedRunId:null});
   f.registry.rebindInstallation(f.a.installationId,f.b.agentId,f.installation.revision);
   const second = new Dispatcher({ ...f.dependencies, runtime:f.host() });
-  await second.tick(100000);
+  await withoutCodingPipeline(() => second.tick(100000));
   expect(f.count()).toBe(1);
   expect(f.registry.getInboxRunAdmission(inboxId)!.acceptedRunId).toBe("run-1");
   expect(f.workspaceManager.open(f.installation).listConversationMessages().filter(m=>m.direction === "assistant").map(m=>m.actorId)).toEqual([f.a.agentId]);

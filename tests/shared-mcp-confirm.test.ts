@@ -9,6 +9,7 @@ import { resolvePaths } from "../src/config/paths.ts";
 import { writeSettings, type McpServerConfig } from "../src/config/settings.ts";
 import { Dispatcher } from "../src/dispatch/dispatcher.ts";
 import {
+  confirmationCodeDigest,
   createSharedMcpConfirmationRouter,
   parseSharedMcpReply,
   type SharedMcpConfirmationAudit,
@@ -28,19 +29,23 @@ const context = (patch: Partial<SharedMcpRunContext> = {}): SharedMcpRunContext 
 });
 const request = (runRef = "run-1", signal = new AbortController().signal) => ({ runRef, serverId: "crm", tool: "submit", argsSummary: "id=7", signal });
 
-function router(options: { ttlMs?: number; count?: number; now?: () => number } = {}) {
+function router(options: { ttlMs?: number; count?: number | ((level: "write" | "high") => number); now?: () => number } = {}) {
   const prompts: SharedMcpPrompt[] = [];
   const audits: SharedMcpConfirmationAudit[] = [];
   const counted: number[] = [];
+  const countedLevels: string[] = [];
   const instance = createSharedMcpConfirmationRouter({
     approvals: new McpApprovals({ ttlMs: options.ttlMs ?? 240_000 }),
     ttlMs: options.ttlMs,
     send: prompt => { prompts.push(prompt); },
     audit: (_installation, detail) => { audits.push(detail); },
-    countApprovedSince: (_installation, since) => { counted.push(since); return options.count ?? 0; },
+    countApprovedSince: (_installation, since, level) => {
+      counted.push(since); countedLevels.push(level);
+      return typeof options.count === "function" ? options.count(level) : options.count ?? 0;
+    },
     ...(options.now === undefined ? {} : { now: options.now }),
   });
-  return { instance, prompts, audits, counted };
+  return { instance, prompts, audits, counted, countedLevels };
 }
 const codeOf = (prompt: SharedMcpPrompt) => /确认 ([A-Z0-9]{6})」/u.exec(prompt.text)![1]!;
 /** Inbox availability carries a few ms of ingress delay; a tick slightly ahead always claims. */
@@ -85,8 +90,15 @@ test("only the initiator's code settles; the reply may carry the @mention; every
   expect(h.instance.decideReply(reply("确认 ZZZZZZ"))).toBe("unknown_code");
   expect(h.instance.decideReply(reply(`@机器人 确认 ${code.toLowerCase()}`))).toBe("approved");
   await expect(pending).resolves.toBe("approved");
-  expect(h.audits.map(row => row.outcome)).toEqual(["requested", "approved"]);
+  expect(h.audits.map(row => row.outcome)).toEqual(["requested", "unknown_code", "approved"]);
   expect(h.audits[0]).toMatchObject({ senderId: "staff-1", serverId: "crm", tool: "submit", inboxId: "run-1", argsSummary: "id=7" });
+  // The approval id and a code digest are audited; the code itself never is.
+  expect(h.audits[0]!.approvalId).toBe(h.prompts[0]!.approvalId);
+  expect(h.audits[2]!.approvalId).toBe(h.prompts[0]!.approvalId);
+  expect(h.audits[0]!.codeDigest).toBe(confirmationCodeDigest(code));
+  expect(h.audits[1]).toMatchObject({ outcome: "unknown_code", senderId: "staff-1", inboxId: "run-1", codeDigest: confirmationCodeDigest("ZZZZZZ") });
+  expect(JSON.stringify(h.audits)).not.toContain(code);
+  expect(JSON.stringify(h.audits)).not.toContain("ZZZZZZ");
   // Nothing is pending any more: the same text now falls through.
   expect(h.instance.decideReply(reply(`确认 ${code}`))).toBeNull();
 });
@@ -111,6 +123,17 @@ test("unknown_code needs a pending record of that very sender; otherwise null", 
   expect(h.instance.decideReply(reply("确认 ABC234"))).toBe("unknown_code");
   h.instance.decideReply(reply(`确认 ${codeOf(h.prompts[0]!)}`));
   await pending;
+});
+
+test("a failed prompt send is audited as prompt_failed with the approval id", async () => {
+  const audits: SharedMcpConfirmationAudit[] = [];
+  const instance = createSharedMcpConfirmationRouter({
+    send: () => { throw new Error("card api down"); }, audit: (_i, detail) => { audits.push(detail); }, countApprovedSince: () => 0,
+  });
+  instance.register("run-1", context());
+  await expect(instance.port.request(request())).resolves.toBe("expired");
+  expect(audits.map(row => row.outcome)).toEqual(["requested", "prompt_failed", "expired"]);
+  expect(audits[1]!.approvalId).toBe(audits[0]!.approvalId);
 });
 
 test("an unanswered request expires and is audited", async () => {
@@ -170,7 +193,7 @@ const server = (): McpServerConfig => ({
 });
 const GRANT = { url: "http://127.0.0.1:4242/mcp", token: "T".repeat(43), servers: [{ serverId: "crm", label: "CRM", readOnly: false, tools: [{ name: "submit", tier: "write" as const }] }] };
 
-function setup(options: { credentialConfigured?: boolean; bound?: boolean; mountFailure?: "throw" | "null"; malformedIntent?: boolean } = {}) {
+function setup(options: { credentialConfigured?: boolean; bound?: boolean; mountFailure?: "throw" | "null" } = {}) {
   const f = makeDispatchFixture();
   const root = mkdtempSync(join(tmpdir(), "voxloom-shared-confirm-"));
   roots.push(root);
@@ -180,10 +203,6 @@ function setup(options: { credentialConfigured?: boolean; bound?: boolean; mount
   const entry: InstallationSharedMcpServer = { serverId: "crm", tools: [{ name: "submit", access: "write" }], fingerprint: sharedMcpFingerprint(server()), confirmedAt: 1 };
   const sharing = f.registry.setInstallationGroupSharing(bound.installationId, { mode: "mcp", sourceAccountId: null, pluginIds: [] }, bound.revision, "operator");
   const installation = f.registry.setInstallationSharedMcp(sharing.installationId, [entry], sharing.revision);
-  Object.assign(f.runtime, { completePrompt: async (input: { message: string }) => {
-    expect(JSON.parse(input.message).shared_tools).toMatchObject([{ server: "crm", tools: [{ name: "submit", access: "write" }] }]);
-    return options.malformedIntent ? "not JSON" : JSON.stringify({ intent: "shared_operation" });
-  } });
   let closes = 0;
   const host = {
     list: () => [{ serverId: "crm", label: "CRM", readOnly: false, credentialConfigured: options.credentialConfigured ?? true }],
@@ -293,51 +312,94 @@ test("another sender's reply is not intercepted and cannot settle the call", asy
   expect(h.f.runtime.calls).toHaveLength(2);
 });
 
-for (const bound of [false, true]) {
-  test(`unavailable shared credentials fail without personal fallback (${bound ? "bound" : "unbound"})`, async () => {
-    const h = setup({ credentialConfigured: false, bound });
-    const accepted = h.f.registry.acceptEvent(h.event("missing-shared-credentials", "提交订单"));
-    await h.dispatcher.tick();
-    expect(h.personalSubmissions()).toBe(0);
-    expect(h.f.runtime.calls).toHaveLength(0);
-    expect(h.f.registry.getRun(accepted.inboxId)).toMatchObject({ status: "failed" });
-    expect(h.f.channel.sent.at(-1)?.message.text).toContain("本群共享工具暂不可用");
-  });
-}
+// R6-2: there is no intent step. An open sender gets the read-only route; whatever cannot be mounted is said so in the run, never swapped
+// for a personal account. A registered sender runs as themselves instead (covered by the R6-2 invariants).
+test("unavailable shared credentials: the read-only run goes on without the tools, says so, and never falls back to a personal account", async () => {
+  const h = setup({ credentialConfigured: false });
+  const accepted = h.f.registry.acceptEvent(h.event("missing-shared-credentials", "提交订单"));
+  await h.dispatcher.tick();
+  expect(h.personalSubmissions()).toBe(0);
+  expect(h.f.runtime.calls).toHaveLength(1);
+  expect(h.f.runtime.calls[0]!.externalMcp).toBeUndefined();
+  expect(h.f.runtime.calls[0]!.instructions.some((text: string) => text.includes("共享工具这次暂不可用"))).toBe(true);
+  expect(h.f.registry.getRun(accepted.inboxId)).toMatchObject({ status: "completed" });
+});
 
 for (const mountFailure of ["throw", "null"] as const) {
-  test(`shared tool mount failure (${mountFailure}) is terminal`, async () => {
-    const h = setup({ mountFailure, bound: true });
-    const accepted = h.f.registry.acceptEvent(h.event("mount-failure", "提交订单"));
+  test(`shared tool mount failure (${mountFailure}) is told to the run, not leaked, and never swapped for a personal account`, async () => {
+    const h = setup({ mountFailure });
+    h.f.registry.acceptEvent(h.event("mount-failure", "提交订单"));
     await h.dispatcher.tick();
     expect(h.personalSubmissions()).toBe(0);
-    expect(h.f.runtime.calls).toHaveLength(0);
-    expect(h.f.registry.getRun(accepted.inboxId)).toMatchObject({ status: "failed" });
-    expect(h.f.channel.updates.at(-1)).toMatchObject({ final: true, error: false, terminalStatus: "failed" });
-    expect(h.f.channel.updates.at(-1)!.content).toContain("本群共享工具暂不可用");
+    expect(h.f.runtime.calls).toHaveLength(1);
+    expect(h.f.runtime.calls[0]!.externalMcp).toBeUndefined();
+    expect(h.f.runtime.calls[0]!.instructions.some((text: string) => text.includes("共享工具这次暂不可用"))).toBe(true);
+    expect(JSON.stringify(h.f.runtime.calls[0]!.instructions)).not.toContain("private-mcp-provider-error");
     expect(h.f.channel.updates.at(-1)!.content).not.toContain("private-mcp-provider-error");
   });
 }
-test("unreliable intent cannot switch a shared group to a personal account", async () => {
-  const h = setup({ malformedIntent: true, bound: true });
-  const accepted = h.f.registry.acceptEvent(h.event("intent-failure", "提交订单"));
+
+test("a registered sender is not the shared read-only route's: the message becomes their own task and no shared run starts", async () => {
+  const h = setup({ bound: true });
+  h.f.registry.acceptEvent(h.event("bound-sender", "提交订单"));
   await h.dispatcher.tick();
-  expect(h.personalSubmissions()).toBe(0);
+  expect(h.personalSubmissions()).toBe(1);
   expect(h.f.runtime.calls).toHaveLength(0);
-  expect(h.f.registry.getRun(accepted.inboxId)).toMatchObject({ status: "failed" });
-  expect(h.f.channel.sent.at(-1)?.message.text).toContain("未切换个人账号");
 });
 
-for (const bound of [false, true]) {
-  test(`a streamed group answer stays shared and intact (${bound ? "bound" : "unbound"})`, async () => {
-    const h = setup({ bound });
-    h.f.runtime.runResultText = "已用群共享能力完成分析；无需个人账号。";
-    h.f.registry.acceptEvent(h.event("shared-answer", "用群共享工具分析订单"));
-    await h.dispatcher.tick();
-    expect(h.f.runtime.calls).toHaveLength(1);
-    expect(h.f.runtime.calls[0]!.externalMcp).toEqual(GRANT);
-    expect(h.personalSubmissions()).toBe(0);
-    expect(h.f.channel.updates.some(update => !update.final && update.content.includes("已用群共享能力"))).toBe(true);
-    expect(h.f.channel.updates.at(-1)).toMatchObject({ content: h.f.runtime.runResultText, final: true, error: false });
-  });
-}
+test("a streamed group answer stays shared and intact for an open sender", async () => {
+  const h = setup({ bound: false });
+  h.f.runtime.runResultText = "已用群共享能力完成分析；无需个人账号。";
+  h.f.registry.acceptEvent(h.event("shared-answer", "用群共享工具分析订单"));
+  await h.dispatcher.tick();
+  expect(h.f.runtime.calls).toHaveLength(1);
+  expect(h.f.runtime.calls[0]!.externalMcp).toEqual(GRANT);
+  expect(h.f.runtime.calls[0]!.instructions.some((text: string) => text.includes("请私聊我（点我的头像）"))).toBe(true);
+  expect(h.personalSubmissions()).toBe(0);
+  expect(h.f.channel.updates.some(update => !update.final && update.content.includes("已用群共享能力"))).toBe(true);
+  expect(h.f.channel.updates.at(-1)).toMatchObject({ content: h.f.runtime.runResultText, final: true, error: false });
+});
+
+test("hourly caps are per level: write 20, high 5; the count is asked for the call's level", async () => {
+  // 5 approved high calls block a high call, but the same count still lets a write call through.
+  const h = router({ count: 5 });
+  h.instance.register("run-1", context());
+  await expect(h.instance.port.request({ ...request(), level: "high", reason: "destructive" })).resolves.toBe("rejected");
+  expect(h.countedLevels).toEqual(["high"]);
+  expect(h.audits).toMatchObject([{ outcome: "hourly_limit", level: "high" }]);
+  const write = router({ count: (level) => (level === "high" ? 5 : 19) });
+  write.instance.register("run-1", context());
+  const pending = write.instance.port.request(request());
+  await tick();
+  expect(write.countedLevels).toEqual(["write"]);
+  expect(write.audits[0]).toMatchObject({ outcome: "requested", level: "write" });
+  write.instance.decideReply(reply(`确认 ${codeOf(write.prompts[0]!)}`));
+  await expect(pending).resolves.toBe("approved");
+  // 4 high calls leave room for a fifth, which names the risk and the reason in the prompt.
+  const high = router({ count: (level) => (level === "high" ? 4 : 99) });
+  high.instance.register("run-1", context());
+  const fifth = high.instance.port.request({ ...request(), level: "high", reason: "external_send" });
+  await tick();
+  expect(high.prompts[0]!.text).toContain("高风险操作（对外发送）");
+  expect(high.prompts[0]!.text).toContain("「crm/submit」");
+  expect(high.audits[0]).toMatchObject({ outcome: "requested", level: "high" });
+  high.instance.decideReply(reply(`确认 ${codeOf(high.prompts[0]!)}`));
+  await expect(fifth).resolves.toBe("approved");
+  expect(high.audits.map(row => [row.outcome, row.level])).toEqual([["requested", "high"], ["approved", "high"]]);
+});
+
+test("the registry counts approved shared writes per level; rows without a level count as write", async () => {
+  const { Registry } = await import("../src/storage/registry.ts");
+  const { resolvePaths: resolve } = await import("../src/config/paths.ts");
+  const dir = mkdtempSync(join(tmpdir(), "voxloom-shared-level-"));
+  roots.push(dir);
+  const registry = Registry.open(resolve(dir).registryDb);
+  try {
+    const row = (outcome: string, level?: "write" | "high") => registry.recordSharedMcpWrite("inst-1", { outcome, serverId: "crm", tool: "t", ...(level === undefined ? {} : { level }) });
+    row("approved"); row("approved", "write"); row("approved", "high"); row("approved", "high"); row("rejected", "high");
+    const since = Date.now() - 1000;
+    expect(registry.countSharedMcpWrites("inst-1", { outcome: "approved", since, level: "high" })).toBe(2);
+    expect(registry.countSharedMcpWrites("inst-1", { outcome: "approved", since, level: "write" })).toBe(2);
+    expect(registry.countSharedMcpWrites("inst-1", { outcome: "approved", since })).toBe(4);
+  } finally { registry.close(); }
+});

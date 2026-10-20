@@ -7,7 +7,7 @@ const agentId = "11111111-1111-4111-8111-111111111111", otherId = "22222222-2222
 const fingerprint = "SHA256:" + "A".repeat(43);
 const target: TargetRecord = { targetId: "lab", displayName: "Lab reader", transport: "ssh", host: "lab.invalid", user: "reader", port: 22, hostKeyPolicy: "strict", hostKeyFingerprints: [fingerprint], defaultCwd: "/srv", enforcement: "restricted_ro", pathScopes: ["/srv"], limits: { timeoutMs: 30000, maxOutputBytes: 1048576, maxConcurrency: 1 }, attestationIntervalDays: 7, enabled: true, configVersion: 3, createdAt: 1, updatedAt: 2, retiredAt: null, attestationStatus: "missing", enforcementAttestation: null, credentialStatus: "needs_runtime_key_verification" };
 const binding: TargetBinding = { bindingId: "33333333-3333-4333-8333-333333333333", agentId, targetId: "lab", enabled: true, revision: 4, createdAt: 1, updatedAt: 2, unboundAt: null };
-const agent = { agentId, displayName: "Inspector", instructions: "Inspect safely", modelId: "test", thinkingEffort: null, capabilityPacks: ["exec"], codingExecutionMode: "background", limits: { maxConcurrentTasks: null, maxChildAgentsPerTask: null, maxTaskRuntimeSeconds: null, maxChildRuntimeSeconds: null, maxToolCallsPerTask: null }, knowloomKbs: [], discloseKnowledgeSources: false, discloseCodePaths: false, dreamTime: null, kind: "local", qcaAgentId: "", qcaEnvironmentId: "", pzoneAccess: "off", skills: [], enabled: true, revision: 2 };
+const agent = { agentId, displayName: "Inspector", instructions: "Inspect safely", modelId: "test", thinkingEffort: null, limits: { maxConcurrentTasks: null, maxChildAgentsPerTask: null, maxTaskRuntimeSeconds: null, maxChildRuntimeSeconds: null, maxToolCallsPerTask: null }, knowloomKbs: [], discloseKnowledgeSources: false, discloseCodePaths: false, dreamTime: null, kind: "local", qcaAgentId: "", qcaEnvironmentId: "", pzoneAccess: "off", skills: [], enabled: true, revision: 2 };
 const publicTarget = () => { const { credentialStatus, ...value } = target; return value; };
 const assigned = (value = binding) => ({ ...flags, bindings: [value], eligibility: value.unboundAt === null ? [{ binding: value, target: publicTarget(), eligible: false, reason: "attestation_missing" }] : [] });
 const syntheticKey = "-----BEGIN PRIVATE KEY-----\nSYNTHETIC_TEST_ONLY\n-----END PRIVATE KEY-----";
@@ -58,10 +58,10 @@ describe("execution target public contract", () => {
       expect(validateTargetDraft(original, changed, secrets)).not.toBeNull();
     }
   });
-  test("bindings require explicit local enabled exec Agent and an enabled nonretired profile", () => {
+  test("bindings require explicit local enabled Agent and an enabled nonretired profile", () => {
     const original = parseTargetEnvelope({ ...flags, target }, "lab");
     expect(canAssign(agent as any, original)).toBe(true);
-    for (const value of [{ ...agent, enabled: false }, { ...agent, kind: "qca" }, { ...agent, capabilityPacks: ["coding"] }]) expect(canAssign(value as any, original)).toBe(false);
+    for (const value of [{ ...agent, enabled: false }, { ...agent, kind: "qca" }]) expect(canAssign(value as any, original)).toBe(false);
     expect(canAssign(agent as any, { ...original, enabled: false })).toBe(false);
     expect(canAssign(agent as any, { ...original, retiredAt: 3 })).toBe(false);
   });
@@ -97,7 +97,9 @@ async function setup(handler?: (path: string, options: any, state: FixtureState)
 }
 type Harness = Awaited<ReturnType<typeof setup>>;
 const writes = (h: Harness) => h.calls.filter(call => ["POST", "PATCH", "DELETE"].includes(call.options?.method));
-async function edit(h: Harness) { await h.page.refresh(); h.button("Lab reader").click(); await flush(); }
+const rowOf = (h: Harness, name = "Lab reader") => h.page.node.querySelectorAll("tr").find((tr: any) => tr.dataset.rowId !== undefined && tr.textContent.includes(name));
+async function openRow(h: Harness, name = "Lab reader") { rowOf(h, name).click(); await flush(); h.button("编辑配置").click(); await flush(); }
+async function edit(h: Harness) { await h.page.refresh(); await openRow(h); }
 async function save(h: Harness) { h.button("保存").click(); await flush(); }
 async function chooseKey(h: Harness, value = syntheticKey) {
   const control = h.byId("target-key-file"); (control as any).files = [new File([value], "fixture-key")];
@@ -168,16 +170,47 @@ describe("machine table and login workflows", () => {
     await pasteKey(h); expect(h.document.body.textContent).not.toContain("无法导入私钥");
     await save(h); expect(writes(h)[0]?.options.body.privateKey).toBe(syntheticKey); h.dispose();
   });
-  test("clicking anywhere in a machine row opens its connection modal without probing or reading Agents", async () => {
+  test("selecting a machine row shows its detail without opening the editor, probing or reading Agents", async () => {
     const h = await setup(); await h.page.refresh();
     expect(h.page.node.querySelectorAll("tr")).toHaveLength(3);
     h.page.node.querySelectorAll("td")[1].click(); await flush();
+    expect(h.document.querySelectorAll("dialog")).toHaveLength(0);
+    expect(h.page.node.textContent).toContain("reader@lab.invalid:22"); expect(h.button("测试 SSH")).toBeTruthy();
+    expect(h.calls.map(call => call.path)).toEqual(["/ops/targets", "/ops/targets/test-logins"]);
+    h.button("编辑配置").click(); await flush();
     expect(h.byId("target-host").value).toBe("lab.invalid"); expect(h.byId("target-user").value).toBe("reader");
     expect(h.document.querySelectorAll("dialog")).toHaveLength(1);
     expect(h.document.querySelectorAll("input")).toHaveLength(6);
     expect(h.document.querySelectorAll("textarea")).toHaveLength(0);
     expect(h.calls.map(call => call.path)).toEqual(["/ops/targets", "/ops/targets/test-logins", "/ops/targets/lab"]);
     expect(writes(h)).toHaveLength(0); h.dispose();
+  });
+  test("page uses the shared skeleton: title, primary 添加机器, four-column table with status badges", async () => {
+    const h = await setup(); await h.page.refresh();
+    const node = h.page.node;
+    expect(node.classList.contains("vl-page")).toBe(true); expect(node.querySelector("h1").textContent).toBe("执行机器");
+    expect(node.querySelector(".vl-page-actions").querySelector(".primary").textContent).toBe("添加机器");
+    expect(node.querySelectorAll("th").map((n: any) => n.textContent).filter(Boolean)).toEqual(["机器", "主机", "状态", "最近检查"]);
+    expect(node.querySelectorAll(".vl-badge").map((n: any) => n.textContent)).toEqual(["未检查", "未检查"]);
+    expect(node.querySelector(".vl-page-subtitle").textContent).toBe("2 台机器");
+    expect(node.textContent).not.toContain("机器管理"); h.dispose();
+  });
+  test("detail 测试 SSH uses the saved version, flips the badge to 可连接 and shows when it was checked", async () => {
+    const h = await setup(); await h.page.refresh(); rowOf(h).click(); await flush();
+    h.button("测试 SSH").click(); await flush();
+    expect(writes(h)[0]).toMatchObject({ path: "/ops/targets/lab/test-login", options: { body: { expectedConfigVersion: 3 } } });
+    expect(rowOf(h).textContent).toContain("可连接"); expect(h.page.node.textContent).toContain("SSH 免密登录成功");
+    h.dispose();
+  });
+  test("failed SSH test reads 不可连接 in Chinese and never leaks the exception", async () => {
+    const h = await setup(path => path === "/ops/targets/lab/test-login" ? { ...flags, login: { targetId: "lab", configVersion: 3, checkedAt: 100, status: "failed" } } : undefined);
+    await h.page.refresh(); rowOf(h).click(); await flush(); h.button("测试 SSH").click(); await flush();
+    expect(rowOf(h).textContent).toContain("不可连接"); expect(h.page.node.textContent).toContain("无法免密登录"); h.dispose();
+  });
+  test("an empty list shows a sentence and 添加机器 instead of a bare table head", async () => {
+    const h = await setup(); h.state.targets = []; await h.page.refresh();
+    expect(h.page.node.textContent).toContain("还没有机器"); expect(h.page.node.querySelector(".vl-empty").querySelector(".primary").textContent).toBe("添加机器");
+    h.dispose();
   });
   test("HTTP without randomUUID can open and save a new machine", async () => {
     const h = await setup(); await h.page.refresh();
@@ -224,7 +257,7 @@ describe("machine table and login workflows", () => {
   test("unchanged edits are a no-op; replacing a key preserves legacy configuration", async () => {
     const h = await setup(); await edit(h); await save(h); expect(writes(h)).toHaveLength(0);
     expect(h.document.querySelectorAll("dialog")).toHaveLength(0);
-    h.button("Lab reader").click(); await flush();
+    await openRow(h);
     const key = await chooseKey(h); await save(h);
     expect(writes(h)[0]?.options.body).toEqual({ expectedConfigVersion: 3, privateKey: syntheticKey }); expect(key.value).toBe(""); h.dispose();
   });
@@ -272,7 +305,7 @@ describe("machine table and login workflows", () => {
     const h = await setup(); await edit(h); h.button("测试免密登录").click(); await flush(); h.button("取消").click(); await flush();
     expect(h.page.node.textContent).toContain("免密登录成功");
     h.state.targets[0] = { ...h.state.targets[0], host: "new.invalid", configVersion: 4 };
-    h.button("Lab reader").click(); await flush();
+    await openRow(h);
     expect(h.byId("target-host").value).toBe("new.invalid");
     expect(h.page.node.querySelector("table").textContent).toContain("new.invalid");
     expect(h.page.node.querySelector("table").textContent).not.toContain("免密登录成功"); h.dispose();
@@ -285,7 +318,7 @@ describe("machine table and login workflows", () => {
   test("failed reads preserve visible facts but prevent edits and never expose secrets", async () => {
     let bad = false; const h = await setup(path => bad && path === "/ops/targets" ? { ...flags, targets: [{ ...target, privateKey: syntheticKey }] } : undefined);
     await h.page.refresh(); bad = true; await h.page.refresh(); expect(h.page.node.textContent).toContain("数据已过期");
-    expect(h.button("Lab reader").disabled).toBe(true); expect(h.document.body.textContent).not.toContain(syntheticKey); h.dispose();
+    rowOf(h).click(); await flush(); expect(h.button("编辑配置").disabled).toBe(true); expect(h.document.body.textContent).not.toContain(syntheticKey); h.dispose();
   });
   test("busy and account-scope fences prevent duplicate writes and clear detached secrets", async () => {
     const pending = deferred<unknown>(); const h = await setup((path, options) => path === "/ops/targets/lab" && options.method === "PATCH" ? pending.promise : undefined);
@@ -304,6 +337,6 @@ describe("machine table and login workflows", () => {
 test("refresh restores a saved login receipt without executing a login test", async () => {
   const h = await setup(path => path === "/ops/targets/test-logins" ? { ...flags, logins: [{ targetId: "lab", configVersion: 3, checkedAt: 100, status: "connected" }] } : undefined);
   await h.page.refresh();
-  expect(h.page.node.textContent).toContain("免密登录成功");
+  expect(rowOf(h).textContent).toContain("可连接");
   expect(writes(h)).toHaveLength(0); h.dispose();
 });

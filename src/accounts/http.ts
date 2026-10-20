@@ -1,7 +1,10 @@
 import { z } from "zod";
-import { AccountError, type AccountStore, type AccountUser, type AgentGrantRef } from "./store.ts";
+import { AccountError, type AccountSession, type AccountStore, type AccountUser, type AgentGrantRef } from "./store.ts";
 import type { PersonalAgentView } from "./personal-tools/http-contract.ts";
 import { DingTalkBindingError } from "./dingtalk-bindings.ts";
+import { join } from "node:path";
+import type { VoxLoomPaths } from "../config/paths.ts";
+import { removeSeededTenant } from "./tenant-layout.ts";
 
 const COOKIE_NAME = "voxloom_session";
 const loginSchema = z.object({
@@ -9,9 +12,11 @@ const loginSchema = z.object({
   password: z.string().min(1).max(256),
 }).strict();
 const registerSchema = loginSchema.extend({
-  invitationCode: z.string().max(128).optional(),
   displayName: z.string().trim().min(1).max(120).optional(),
 }).strict();
+
+const linkExistingSchema = z.object({ linkId: z.string().uuid() }).strict();
+const passwordSchema = z.object({ password: z.string().min(1).max(256) }).strict();
 
 export class AccountHttpError extends Error {
   constructor(readonly status: number, readonly code: string, message: string) {
@@ -89,10 +94,38 @@ export class AccountHttp {
       afterRegister?: (userId: string) => Promise<void> | void;
       /** Resolves an Agent the user may use; required to mint a2a-scoped keys. */
       resolveAgent?: (userId: string, ref: AgentGrantRef) => PersonalAgentView | null;
+      /**
+       * R4 (spec 5.6): whether the auto-created account behind a `link_existing` link already owns anything (tasks, connected
+       * work accounts, MCP servers, skills, agents). Absent: assume it does, so nothing is ever merged away by accident.
+       */
+      accountHasData?: (userId: string) => Promise<boolean> | boolean;
+      /** Platform paths: the merged auto account's seeded tenant directory is removed from here. */
+      platformPaths?: VoxLoomPaths;
+      /** Display names of the enabled DingTalk robots, for the "no identity yet" instruction of 我的账号. */
+      robotNames?: () => string[];
+      /** DMs a staff identity (the coordinator's `notifyIdentity`). */
+      notifyIdentity?: (identity: { clientId: string; corpId: string; subjectId: string }, dedupeKey: string, text: string) => boolean;
     } = {},
   ) {
     this.#afterRegister = options.afterRegister;
     this.#resolveAgent = options.resolveAgent;
+    this.#accountHasData = options.accountHasData;
+    this.#platformPaths = options.platformPaths;
+    this.#robotNames = options.robotNames;
+    this.#notifyIdentity = options.notifyIdentity;
+  }
+
+  readonly #platformPaths: VoxLoomPaths | undefined;
+  readonly #robotNames: (() => string[]) | undefined;
+  readonly #notifyIdentity: ((identity: { clientId: string; corpId: string; subjectId: string }, dedupeKey: string, text: string) => boolean) | undefined;
+
+  readonly #accountHasData: ((userId: string) => Promise<boolean> | boolean) | undefined;
+
+  /** The session cookie of a session created outside login (a one-time login link). Ends the browser's previous session, as login does. */
+  adoptSession(request: Request, session: AccountSession): string {
+    const previousToken = this.sessionToken(request);
+    if (previousToken !== null && previousToken !== session.sessionToken) this.store.logout(previousToken);
+    return this.#cookie(session.sessionToken, Math.max(0, Math.floor((session.expiresAt - Date.now()) / 1000)));
   }
 
   sessionToken(request: Request): string | null {
@@ -153,6 +186,17 @@ export class AccountHttp {
         const { token, tokenId, expiresAt } = this.store.issueAccessToken(user.userId, this.origin, Date.now());
         return accountJson(201, { token, tokenId, expiresAt });
       }
+      if (request.method === "POST" && path === "/api/auth/v1/password") {
+        // R2: a password-less (DingTalk-provisioned) account may set its first password; accounts with one use the operator reset.
+        const body = passwordSchema.parse(await readAccountJson(request, 8 * 1024));
+        const user = this.#bindingManager(request);
+        const key = `password:${user.userId}`;
+        if (!this.#admit(key)) return accountJson(429, { code: "rate_limited", message: "Too many attempts. Try again later." }, { "retry-after": "900" });
+        if (this.store.hasPassword(user.userId)) throw new AccountHttpError(409, "password_exists", "This account already has a password.");
+        this.#active += 1;
+        try { await this.store.setPassword(user.userId, body.password); } finally { this.#active -= 1; }
+        return accountJson(200, { hasPassword: true });
+      }
       const tokenPath = /^\/api\/auth\/v1\/tokens\/([^/]+)$/u.exec(path);
       if (tokenPath !== null && request.method === "DELETE") {
         const user = this.#tokenManager(request);
@@ -209,38 +253,52 @@ export class AccountHttp {
   }
 
   async #dingtalkBinding(request: Request, path: string): Promise<Response> {
-    const challenge = /^\/challenges\/([^/]+)\/(confirm|cancel)$/u.exec(path);
+    if (path === "/link-existing" && request.method === "POST") return await this.#linkExisting(request);
     const binding = /^\/bindings\/([^/]+)$/u.exec(path);
     const status = path === "" && request.method === "GET";
-    const issue = path === "/challenges" && request.method === "POST";
-    const change = challenge !== null && request.method === "POST";
     const remove = binding !== null && request.method === "DELETE";
-    if (!status && !issue && !change && !remove) {
-      return accountJson(404, { code: "not_found", message: "Not found." });
-    }
-    if (request.method === "POST") {
-      z.object({}).strict().parse(await readAccountJson(request, 8 * 1024));
-    }
-    // Body streaming may outlive logout, account switching or a password reset.
+    if (!status && !remove) return accountJson(404, { code: "not_found", message: "Not found." });
     // Resolve the cookie again immediately before the synchronous transaction.
     const user = this.#bindingManager(request);
     const store = this.store.dingtalkBindings();
-    if (status) return accountJson(200, store.status(user.userId));
-    if (issue) {
-      const issued = store.issue(user.userId);
-      return accountJson(201, { ...issued, command: `绑定 ${issued.code}` });
-    }
-    if (change) {
-      const id = z.string().uuid().parse(decodeURIComponent(challenge![1]!));
-      if (challenge![2] === "confirm") {
-        return accountJson(200, { binding: store.confirm(user.userId, id) });
-      }
-      store.cancel(user.userId, id);
-    } else {
-      const id = z.string().uuid().parse(decodeURIComponent(binding![1]!));
-      store.unbind(user.userId, id);
-    }
+    if (status) return accountJson(200, { ...store.status(user.userId), robots: this.#robots(), accountOrigin: this.store.origin(user.userId) ?? "console", hasPassword: this.store.hasPassword(user.userId) });
+    store.unbind(user.userId, z.string().uuid().parse(decodeURIComponent(binding![1]!)));
     return new Response(null, { status: 204, headers: { "cache-control": "no-store", "referrer-policy": "no-referrer" } });
+  }
+
+  /**
+   * Spec 5.6. The caller just logged in with a password (that login ended the auto account's browser session); the link id from
+   * the landing page proves which auto account this browser was on. Moves its DingTalk binding to the caller's account.
+   */
+  async #linkExisting(request: Request): Promise<Response> {
+    const body = linkExistingSchema.parse(await readAccountJson(request, 8 * 1024));
+    const user = this.#bindingManager(request);
+    if (!this.#admit(`link-existing:${user.userId}`)) return accountJson(429, { code: "rate_limited", message: "Too many attempts. Try again later." }, { "retry-after": "900" });
+    const link = this.store.loginLink(body.linkId);
+    if (link === null || link.purpose !== "link_existing") throw new AccountError("LINK_INVALID");
+    let hasData = true;
+    try { hasData = this.#accountHasData === undefined ? true : await this.#accountHasData(link.userId); } catch { hasData = true; }
+    // The caller may have changed during the data check; resolve the cookie again before the transaction.
+    const again = this.#bindingManager(request);
+    const moved = this.store.linkExistingAccount({ linkId: body.linkId, targetUserId: again.userId, hasData });
+    // The merge is committed; neither the notice nor the directory cleanup may fail the request.
+    this.#afterLinked(moved);
+    return accountJson(200, { linked: true, userId: moved.toUserId });
+  }
+
+  #robots(): string[] {
+    try { return (this.#robotNames?.() ?? []).slice(0, 10); } catch { return []; }
+  }
+
+  #afterLinked(moved: { fromUserId: string; username: string; identities: Array<{ clientId: string; corpId: string; subjectId: string }> }): void {
+    for (const identity of moved.identities) {
+      try { this.#notifyIdentity?.(identity, `identity_linked:${moved.fromUserId}`, `你的钉钉身份已关联到帐号「${moved.username}」。如果不是你本人操作，请联系管理员。`); } catch { /* best effort */ }
+    }
+    if (this.#platformPaths === undefined) return;
+    try {
+      const outcome = removeSeededTenant(this.#platformPaths, moved.fromUserId);
+      if (outcome === "kept") console.warn(`link_existing_tenant_kept path=${join(this.#platformPaths.root, "users", moved.fromUserId)}`);
+    } catch { console.warn(`link_existing_tenant_cleanup_failed path=${join(this.#platformPaths.root, "users", moved.fromUserId)}`); }
   }
 
   #bindingManager(request: Request): AccountUser {

@@ -1,4 +1,5 @@
 import { ApiError } from "../../core/errors.ts";
+import { featureOn } from "../../core/features.ts";
 import type { ApiOptions } from "../../core/api.ts";
 import { providerLabel } from "../../ui/provider-label.ts";
 import { parseCatalog, sameRefs } from "../extensions/model.ts";
@@ -23,7 +24,7 @@ export interface WorkspaceStatus {
 }
 export const sandboxLabel = (state: string) => ({ active: "已启用", available: "可用未启用", unavailable: "不可用", off: "未启用" } as Record<string, string>)[state] ?? "未知";
 export function defaultWorkspaceDirectories(): WorkspaceDirectory[] { return [{ kind: "home", path: "", access: "read_write", isDefault: true }]; }
-/** Same rules as features/workspaces/model.ts validPath: absolute, no `..`, no control characters. */
+/** Same rules as the server: absolute, no `..`, no control characters. */
 export function validWorkspacePath(path: string): boolean {
   return path.length > 0 && path.length <= 1024 && path.startsWith("/") && !/[\u0000-\u001f\u007f\\]/u.test(path) && !path.split("/").includes("..");
 }
@@ -48,7 +49,6 @@ export interface AgentDraft {
   serviceProfile?: AgentServiceProfile;
 
   displayName: string; instructions: string; modelId: string; thinkingEffort: Effort | null;
-  capabilityPacks: Array<"assistant" | "coding" | "exec">; codingExecutionMode: "background" | "foreground";
   limits: AgentLimits; knowloomKbs: string[]; mcpServers: string[]; discloseKnowledgeSources: boolean; discloseCodePaths: boolean;
   dreamTime: string | null; kind: "local" | "qca" | "a2a"; qcaAgentId: string; qcaEnvironmentId: string;
   a2aCardUrl: string; a2aAuth: "none" | "bearer"; a2aSkills: string[];
@@ -56,6 +56,8 @@ export interface AgentDraft {
   a2aPublished: boolean;
   pzoneAccess: "off" | "registered" | "public"; skills: Array<{ name: string; digest: string }>;
   workspaceDirectories: WorkspaceDirectory[];
+  /** R13: a read-only (Q&A) Agent: no tasks, no writes, no plugin actions; every working directory must be read_only. */
+  readOnly: boolean;
   /** Editor-only provenance. Never part of an Agent create/PATCH payload. */
   pendingSkills?: SkillSelectionDraft | undefined;
 }
@@ -84,7 +86,7 @@ export function validateAgentSelection(draft: AgentDraft, catalog: ModelChoices,
     return draft.pzoneAccess !== "off" ? "外部 A2A Agent 不能接待会话，请明确将 PZone 可见范围设为不开放。" : null;
   }
   if (draft.kind !== "qca") return null;
-  if (original?.kind !== "qca" && (draft.modelId !== "qca:remote" || draft.capabilityPacks.length !== 1 || draft.capabilityPacks[0] !== "coding")) return "转换为 QCA 必须明确使用远端模型 qca:remote 与编程能力。";
+  if (original?.kind !== "qca" && draft.modelId !== "qca:remote") return "转换为 QCA 必须明确使用远端模型 qca:remote。";
   for (const key of ["qcaAgentId", "qcaEnvironmentId"] as const) {
     if (original?.kind === "qca" && draft[key] && original[key] === draft[key]) continue;
     const values = key === "qcaAgentId" ? catalog.qca?.agents : catalog.qca?.environments;
@@ -96,11 +98,16 @@ export function validateAgentSelection(draft: AgentDraft, catalog: ModelChoices,
 
 export function emptyAgentDraft(): AgentDraft {
   return { serviceProfile: emptyServiceProfile(), displayName: "", instructions: "", modelId: "", thinkingEffort: null,
-    capabilityPacks: ["assistant"], codingExecutionMode: "background",
     limits: { maxConcurrentTasks: null, maxChildAgentsPerTask: null, maxTaskRuntimeSeconds: null, maxChildRuntimeSeconds: null, maxToolCallsPerTask: null },
     knowloomKbs: [], mcpServers: [], discloseKnowledgeSources: false, discloseCodePaths: false, dreamTime: null,
-    kind: "local", qcaAgentId: "", qcaEnvironmentId: "", a2aCardUrl: "", a2aAuth: "none", a2aSkills: [], a2aPublished: false, pzoneAccess: "off", skills: [], workspaceDirectories: defaultWorkspaceDirectories() };
+    kind: "local", qcaAgentId: "", qcaEnvironmentId: "", a2aCardUrl: "", a2aAuth: "none", a2aSkills: [], a2aPublished: false, pzoneAccess: "off", skills: [], workspaceDirectories: defaultWorkspaceDirectories(), readOnly: false };
 }
+
+/** R13 preset 「知识库问答」: the instruction template (kept equal to the server's KB_QA_INSTRUCTIONS). */
+export const KB_QA_INSTRUCTIONS = "只根据已绑定的知识库回答；知识库里没有的内容请直接说明没有，不要猜测，也不要使用外部信息。";
+export type AgentPreset = "general" | "kb";
+/** The read-only variant of a working-directory list: every entry read_only. */
+export function readOnlyWorkspaceDirectories(list: readonly WorkspaceDirectory[]): WorkspaceDirectory[] { return list.map(entry => ({ ...entry, access: "read_only" as const })); }
 function object(value: unknown): value is Record<string, unknown> { return value !== null && typeof value === "object" && !Array.isArray(value); }
 function invalidResponse(): ApiError { return new ApiError(502, "invalid_response", "Agent 数据格式异常，请重新加载。"); }
 const bounded = (value: unknown, min: number, max: number): value is string => typeof value === "string" && value.trim().length >= min && value.trim().length <= max;
@@ -132,8 +139,6 @@ export function validateAgentDraft(value: AgentDraft, isNew: boolean): string | 
   if (!bounded(value.instructions, isNew ? 0 : 1, 64_000)) return "请检查指令内容（最多 64000 个字符）。";
   if (!["local", "qca", "a2a"].includes(value.kind) || !["off", "registered", "public"].includes(value.pzoneAccess)) return "Agent 类型或可见范围无效。";
   if (value.thinkingEffort !== null && !effortValues.includes(value.thinkingEffort)) return "思考强度无效。";
-  if (!Array.isArray(value.capabilityPacks) || value.capabilityPacks.length < 1 || value.capabilityPacks.length > 3 || new Set(value.capabilityPacks).size !== value.capabilityPacks.length || value.capabilityPacks.some(item => !["assistant", "coding", "exec"].includes(item))) return "至少选择一种能力。";
-  if (!["background", "foreground"].includes(value.codingExecutionMode)) return "编程执行方式无效。";
   if (!object(value.limits) || limitKeys.some(key => value.limits[key] !== null && (!Number.isSafeInteger(value.limits[key]) || value.limits[key]! <= 0))) return "限制必须为空或正整数。";
   if (!Array.isArray(value.knowloomKbs) || value.knowloomKbs.length > 16 || value.knowloomKbs.some(id => !bounded(id, 1, 512)) || new Set(value.knowloomKbs).size !== value.knowloomKbs.length) return "知识库标识无效或重复（最多 16 个）。";
   if (value.mcpServers !== undefined && (!Array.isArray(value.mcpServers) || value.mcpServers.length > 32 || value.mcpServers.some(id => !bounded(id, 1, 64)) || new Set(value.mcpServers).size !== value.mcpServers.length)) return "MCP 服务标识无效或重复。";
@@ -141,7 +146,9 @@ export function validateAgentDraft(value: AgentDraft, isNew: boolean): string | 
   if (value.dreamTime !== null && (typeof value.dreamTime !== "string" || !/^([01]\d|2[0-3]):[0-5]\d$/.test(value.dreamTime))) return "自省时间必须为 HH:mm。";
   if (!Array.isArray(value.skills) || value.skills.length > 64 || value.skills.some(skill => !object(skill) || typeof skill.name !== "string" || !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(skill.name) || skill.name.length > 128 || typeof skill.digest !== "string" || !/^[a-f0-9]{64}$/.test(skill.digest))) return "技能绑定格式无效。";
   if (isNew && value.skills.length > 0) return "请先创建 Agent，再安装或选择技能。";
+  if (value.readOnly !== undefined && typeof value.readOnly !== "boolean") return "只读选项无效。";
   if (value.workspaceDirectories !== undefined) { const workspaceError = validateWorkspaceDirectories(value.workspaceDirectories); if (workspaceError) return workspaceError; }
+  if (value.readOnly === true && value.workspaceDirectories?.some(entry => entry.access !== "read_only")) return "只读 Agent 的工作目录必须全部为只读。";
   value = { ...value, a2aCardUrl: value.a2aCardUrl ?? "", a2aAuth: value.a2aAuth ?? "none", a2aSkills: value.a2aSkills ?? [] };
   if (!["none", "bearer"].includes(value.a2aAuth) || !Array.isArray(value.a2aSkills) || value.a2aSkills.length > 64 || value.a2aSkills.some(id => !bounded(id, 1, 200))) return "A2A 认证方式或技能标识无效。";
   if (value.a2aPublished === true && value.kind !== "local") return "只有本地 Agent 可以对外发布（A2A）。";
@@ -157,7 +164,7 @@ export function validateAgentDraft(value: AgentDraft, isNew: boolean): string | 
   if (value.kind === "qca") {
     if (!/^agent_[A-Za-z0-9_-]{1,120}$/.test(value.qcaAgentId) || !/^env_[A-Za-z0-9_-]{1,120}$/.test(value.qcaEnvironmentId)) return "请填写远端 Agent 与环境标识。";
     if (value.thinkingEffort !== null || value.skills.length > 0) return "远端 Agent 不支持本地思考强度或技能绑定。";
-    if (isNew && (value.modelId !== "qca:remote" || value.capabilityPacks.length !== 1 || value.capabilityPacks[0] !== "coding")) return "新建 QCA Agent 使用远端模型 qca:remote 与编程能力。";
+    if (isNew && value.modelId !== "qca:remote") return "新建 QCA Agent 使用远端模型 qca:remote。";
   } else if (value.qcaAgentId !== "" || value.qcaEnvironmentId !== "") return "本地 Agent 不能带远端标识。";
   return null;
 }
@@ -327,10 +334,55 @@ export async function loadModels(request: AgentRequest, onUpdate?: (value: Model
       publish();
     })(),
     (async () => {
+      if (!featureOn("qca")) return;
       try { const qca = parseQcaCatalog(await request("/qca/catalog")); choices = { ...choices, qca, qcaMessage: "" }; }
       catch (error) { choices = { ...choices, qca: null, qcaMessage: error instanceof ApiError ? error.message : "QCA 目录不可用，请到设置检查集成凭据后重新读取。" }; }
       publish();
     })(),
   ]);
   return choices;
+}
+
+// --- editor / list display helpers (spec §6.1, §6.2) ---------------------------------------------------------------------
+/** Logical name of a working directory: never the absolute path (spec §3 隐私). */
+export function workspaceLabel(entry: Pick<WorkspaceDirectory, "kind" | "path">): string {
+  if (entry.kind === "home") return "工作目录（自动创建）";
+  const parts = entry.path.split("/").filter(Boolean);
+  return parts.slice(-2).join("/") || "工作目录";
+}
+/** One sentence on whether working directories are writable, built from the structured status (the server text carries a CLI command). */
+export function sandboxHint(status: Pick<WorkspaceStatus, "sandbox" | "writeAllowed" | "override">): string {
+  if (status.sandbox === "active") return "沙箱已启用：工作目录按所设访问权限生效";
+  if (status.override) return "已确认无沙箱写入：Agent 命令以当前系统账号权限运行";
+  return "未启用沙箱：工作目录按只读生效，可在设置中开启无沙箱写入";
+}
+/** How many 「高级」 settings differ from their defaults (limits unset, private chat, no dream time). */
+export function advancedChangedCount(draft: Pick<AgentDraft, "limits" | "pzoneAccess" | "dreamTime">): number {
+  return limitKeys.filter(key => draft.limits[key] !== null).length
+    + (draft.pzoneAccess !== "off" ? 1 : 0) + (draft.dreamTime !== null ? 1 : 0);
+}
+export const kindName = (kind: AgentDraft["kind"]): string => kind === "local" ? "本地" : kind === "a2a" ? "外部 A2A" : "QCA";
+/** Field labels where `draft` differs from the saved `original`, for the conflict bar's 「查看差异」. */
+export function changedFieldLabels(draft: AgentDraft, original: AgentDraft | null): string[] {
+  if (!original) return [];
+  const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
+  const checks: Array<[string, boolean]> = [
+    ["名称", draft.displayName !== original.displayName], ["模型", draft.modelId !== original.modelId || draft.kind !== original.kind], ["思考强度", draft.thinkingEffort !== original.thinkingEffort],
+    ["指令", draft.instructions !== original.instructions], ["Skill", !same(draft.skills, original.skills)],
+    ["MCP", !same(draft.mcpServers ?? [], original.mcpServers ?? [])], ["知识库", !same(draft.knowloomKbs, original.knowloomKbs)], ["工作目录", !same(draft.workspaceDirectories, original.workspaceDirectories)],
+    ["介绍", !same(draft.serviceProfile, original.serviceProfile)], ["高级", !same(draft.limits, original.limits) || draft.pzoneAccess !== original.pzoneAccess || draft.dreamTime !== original.dreamTime],
+    ["只读", draft.readOnly !== original.readOnly], ["对外发布", draft.a2aPublished !== original.a2aPublished], ["披露选项", draft.discloseKnowledgeSources !== original.discloseKnowledgeSources || draft.discloseCodePaths !== original.discloseCodePaths],
+  ];
+  return checks.filter(([, changed]) => changed).map(([label]) => label);
+}
+/** Active session bindings per Agent from GET /installations (participant side). Throws on a malformed payload. */
+export async function loadSessionCounts(request: AgentRequest): Promise<Map<string, number>> {
+  const payload = await request("/installations");
+  if (!Array.isArray(payload)) throw invalidResponse();
+  const counts = new Map<string, number>();
+  for (const row of payload) {
+    if (!object(row) || typeof row.agentId !== "string" || row.provider === "chat" || row.state === "unbound_retained") continue;
+    counts.set(row.agentId, (counts.get(row.agentId) ?? 0) + 1);
+  }
+  return counts;
 }

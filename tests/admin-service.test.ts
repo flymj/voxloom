@@ -75,7 +75,6 @@ test("shares revision-checked Agent and Channel administration without secret re
       displayName: "研发助手",
       instructions: "Build and verify.",
       modelId: "fixture:model",
-      capabilityPacks: ["assistant", "coding"],
     });
     const updated = value.service.updateAgent(agent.agentId, agent.revision, {
       displayName: "研发助手 2",
@@ -124,7 +123,6 @@ test("keeps per-Agent path disclosure closed unless an operator opens it", () =>
       displayName: "默认助手",
       instructions: "Answer questions.",
       modelId: "fixture:model",
-      capabilityPacks: ["assistant"],
     });
     expect(agent).toMatchObject({
       discloseKnowledgeSources: false,
@@ -276,7 +274,6 @@ test("binds one reusable Agent to isolated installations through one service", (
       agentId: agent.agentId,
       agentRevisionPolicy: "follow_latest",
       pinnedAgentRevision: null,
-      codingWorkspaceId: null,
       expectedRevision: null,
     });
     const second = value.service.bindInstallation({
@@ -285,7 +282,6 @@ test("binds one reusable Agent to isolated installations through one service", (
       agentId: agent.agentId,
       agentRevisionPolicy: "follow_latest",
       pinnedAgentRevision: null,
-      codingWorkspaceId: null,
       expectedRevision: null,
     });
 
@@ -305,7 +301,6 @@ test("keeps task list safe and exposes attribution only for exact detail", () =>
       displayName: "Builder",
       instructions: "Build.",
       modelId: "fixture:model",
-      capabilityPacks: ["assistant", "coding"],
     });
     value.registry.createConnection({
       connectionId: "c1",
@@ -323,7 +318,7 @@ test("keeps task list safe and exposes attribution only for exact detail", () =>
       displayName: "group-a",
       seenAt: 1,
     });
-    const codingWorkspace = value.service.createCodingWorkspace({
+    const codingWorkspace = value.registry.createCodingWorkspace({
       displayName: "Repository",
       rootPath: value.codeRoot,
     });
@@ -333,7 +328,6 @@ test("keeps task list safe and exposes attribution only for exact detail", () =>
       agentId: agent.agentId,
       agentRevisionPolicy: "follow_latest",
       pinnedAgentRevision: null,
-      codingWorkspaceId: codingWorkspace.codingWorkspaceId,
       expectedRevision: null,
     });
     const accepted = value.registry.acceptEvent({
@@ -440,7 +434,6 @@ test("mutates installation knowledge through revision-checked shared operations"
       agentId: agent.agentId,
       agentRevisionPolicy: "follow_latest",
       pinnedAgentRevision: null,
-      codingWorkspaceId: null,
       expectedRevision: null,
     });
 
@@ -523,7 +516,6 @@ test("administers dream schedules and exposes the per-installation dream journal
       agentId: agent.agentId,
       agentRevisionPolicy: "follow_latest",
       pinnedAgentRevision: null,
-      codingWorkspaceId: null,
       dreamTimeOverride: "none",
       expectedRevision: null,
     });
@@ -689,7 +681,7 @@ test("binding a non-self KB ref requires a source the account can resolve", () =
 
 test("a new qca Agent must use the qca:remote sentinel; stored legacy qca Agents keep updating", () => {
   const { service, registry } = fixture();
-  const qca = { displayName: "Q", kind: "qca" as const, capabilityPacks: ["coding" as const], qcaAgentId: "agent_x", qcaEnvironmentId: "env_x" };
+  const qca = { displayName: "Q", kind: "qca" as const, qcaAgentId: "agent_x", qcaEnvironmentId: "env_x" };
   expect(() => service.createAgent({ ...qca, modelId: "fixture:model" })).toThrow(z.ZodError);
   expect(service.createAgent({ ...qca, modelId: "qca:remote" }).modelId).toBe("qca:remote");
   // a legacy definition (written straight to the registry) is not rejected on ordinary updates
@@ -697,13 +689,13 @@ test("a new qca Agent must use the qca:remote sentinel; stored legacy qca Agents
   expect(service.updateAgent(legacy.agentId, legacy.revision, { displayName: "Q2" }).displayName).toBe("Q2");
   // converting a local Agent to qca is checked
   const local = service.createAgent({ displayName: "L", modelId: "m" });
-  expect(() => service.updateAgent(local.agentId, local.revision, { kind: "qca", qcaAgentId: "agent_y", qcaEnvironmentId: "env_y", capabilityPacks: ["coding"] })).toThrow(z.ZodError);
+  expect(() => service.updateAgent(local.agentId, local.revision, { kind: "qca", qcaAgentId: "agent_y", qcaEnvironmentId: "env_y" })).toThrow(z.ZodError);
 });
 
 test("A2A tokens are write-only, scoped to a2a Agents and reported as configured", () => {
   const { service, registry, credentials } = fixture();
   const local = service.createAgent({ displayName: "L", modelId: "m" });
-  const remote = service.createAgent({ displayName: "R", modelId: "a2a:remote", capabilityPacks: ["assistant"], kind: "a2a", a2aCardUrl: "https://a.example.com/c", a2aAuth: "bearer" });
+  const remote = service.createAgent({ displayName: "R", modelId: "a2a:remote", kind: "a2a", a2aCardUrl: "https://a.example.com/c", a2aAuth: "bearer" });
   expect(() => service.putA2aToken(local.agentId, "secret-token-1234")).toThrow("not found");
   expect(() => service.deleteA2aToken("missing")).toThrow("not found");
   expect(service.agentView(remote).a2aTokenConfigured).toBe(false);
@@ -723,8 +715,7 @@ test("agent working directories are ensured before the write, exposed in the vie
   const admin = new AdminService({ registry: value.registry, workspaces: value.workspaces, credentials: value.credentials, paths: value.paths });
   const external = join(value.codeRoot, "ext", "repo");
   const created = admin.createAgent({
-    displayName: "Dirs", modelId: "fixture:model", capabilityPacks: ["assistant", "coding"],
-    workspaceDirectories: [{ kind: "path", path: external, access: "read_only" }],
+    displayName: "Dirs", modelId: "fixture:model", workspaceDirectories: [{ kind: "path", path: external, access: "read_only" }],
   });
   expect(existsSync(external)).toBe(true);
   expect(existsSync(join(value.paths.agentHomesDir, created.agentId))).toBe(true);

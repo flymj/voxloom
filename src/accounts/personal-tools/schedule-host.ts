@@ -1,3 +1,4 @@
+import { ScheduleAdmissionPending } from "./schedule-conversation.ts";
 /**
  * Fires due personal schedules as ordinary personal tasks. A 1 s poll with one tick in flight; the store advances each
  * schedule when it materializes the occurrence, and PRIMARY KEY(schedule_id, scheduled_for) keeps re-firing idempotent.
@@ -70,12 +71,12 @@ export class PersonalScheduleHost {
     const ref = { ownerAccountId: schedule.ownerAccountId, agentId: schedule.agentId };
     const listed = this.#o.agents(schedule.userId).find(agent => agent.ownerAccountId === ref.ownerAccountId && agent.agentId === ref.agentId);
     const definition = listed === undefined ? null : this.#o.loadAgent(ref);
-    if (listed === undefined || definition === null || !definition.enabled || definition.kind !== "local" || !definition.capabilityPacks.includes("assistant")) return skip("agent_unavailable");
+    if (listed === undefined || definition === null || !definition.enabled || definition.kind !== "local") return skip("agent_unavailable");
     try { this.#o.resolveModel(ref.ownerAccountId, definition.modelId); } catch { return skip("model_unavailable"); }
     try {
       // Idempotent on (scheduleId, scheduledFor): a replay after a crash between admission and resolve returns the same task.
       const { requestId } = await this.#o.admit(schedule.userId, { scheduleId, scheduledFor, agent: { ...ref, revision: listed.revision }, input: schedule.message });
       return store.resolveRun(scheduleId, scheduledFor, "created", { requestId }, now) ? "created" : "recorded";
-    } catch { return skip("admission_failed"); }
+    } catch (error) { return error instanceof ScheduleAdmissionPending ? "recorded" : skip("admission_failed"); }
   }
 }

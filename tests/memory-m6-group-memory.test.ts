@@ -5,15 +5,19 @@ import { dirname, join } from "node:path";
 import { inProcess, type llmGateway } from "@aerie/agent-core";
 
 import { resolvePaths } from "../src/config/paths.ts";
+import { withFeatures } from "../src/config/features.ts";
 import { foregroundMemorySessionGuard } from "../src/dispatch/dispatcher.ts";
 import {
   createGroupMemoryProvider,
   GROUP_MEMORY_CAPABILITY,
   GroupMemoryBroker,
+  RECALL_ENTRY_CHAR_LIMIT,
+  RECALL_TOTAL_CHAR_LIMIT,
   STALE_FORGET_MESSAGE,
 } from "../src/knowledge/group-memory-tool.ts";
 import type { MemoryActor } from "../src/knowledge/memory-lifecycle.ts";
 import { ForegroundMemoryInjection, MEMORY_SECTIONS_SLOT, planForegroundMemory } from "../src/knowledge/memory-profile.ts";
+import { TRUNCATION_MARKER } from "../src/knowledge/memory-profile.ts";
 import { matchTombstone, tombstoneKey } from "../src/knowledge/memory-tombstones.ts";
 import { RuntimeHost, type GenericRunInput } from "../src/runtime/runtime-host.ts";
 import { REGISTRY_SCHEMA_VERSION, Registry } from "../src/storage/registry.ts";
@@ -180,7 +184,27 @@ test("M6 recall: group entries only — no member settings or member text — an
   expect(h.store.memoryInjections().useCount(entry.candidateId)).toBe(0);
 }, 60_000);
 
-test("M6 recall then retire: the session that read the entry is replaced before its next run", async () => {
+test("M6 recall without a query: at most 10 entries, bodies cut with the marker, total under the response budget", async () => {
+  const h = await harness();
+  h.active("巨大", "B".repeat(64_000));
+  for (let i = 0; i < 14; i++) h.active(`条目${i}`, `${i}`.padEnd(900, "c"));
+  const { admission } = await h.turn("recall", "都记得什么", { name: "group_memory.recall", args: {} });
+  type Recalled = { entries: Array<{ content: string; truncated?: boolean }>; omitted?: number; truncated?: boolean };
+  const result = (h.toolResults("recall")[0] as unknown as { output: Recalled }).output;
+  expect(result.entries.length).toBeLessThanOrEqual(10);
+  const total = result.entries.reduce((sum, entry) => sum + entry.content.length, 0);
+  expect(total).toBeLessThanOrEqual(RECALL_TOTAL_CHAR_LIMIT);
+  for (const entry of result.entries) expect(entry.content.length).toBeLessThanOrEqual(RECALL_ENTRY_CHAR_LIMIT + TRUNCATION_MARKER.length);
+  const huge = result.entries.find(entry => entry.content.includes("BBBB"))!;
+  expect(huge.truncated).toBe(true);
+  expect(huge.content.endsWith(TRUNCATION_MARKER)).toBe(true);
+  expect(result.omitted).toBeGreaterThan(0);
+  expect(result.truncated).toBe(true);
+  // Only the entries actually returned are recorded as read.
+  expect(h.store.memoryInjections().toolReads(admission!.runtimeSessionId).length).toBe(result.entries.length);
+}, 60_000);
+
+test("M6 recall then retire: the session that read the entry is kept (S5a); retirement is not erasure", async () => {
   const h = await harness();
   const entry = h.active("端口", "部署端口 portfalcon 是 9443");
   const first = await h.turn("first", "端口是多少", { name: "group_memory.recall", args: { query: "portfalcon" } });
@@ -188,7 +212,7 @@ test("M6 recall then retire: the session that read the entry is replaced before 
   expect(second.result.runtimeSessionId).toBe(first.result.runtimeSessionId);
   h.store.memory().retire(entry.candidateId, operator);
   const third = await h.turn("third", "第三次");
-  expect(third.result.runtimeSessionId).not.toBe(first.result.runtimeSessionId);
+  expect(third.result.runtimeSessionId).toBe(first.result.runtimeSessionId);
 }, 60_000);
 
 test("M6 per-call checks: rebind revokes; A→B→A refuses A's old grant (epoch) but A's new run works; disabled installation; forged subject", async () => {
@@ -203,7 +227,7 @@ test("M6 per-call checks: rebind revokes; A→B→A refuses A's old grant (epoch
   // No grant for an unknown origin.
   expect(await refusal(h.invoke("recall", {}, { clientRequestId: "voxloom:unknown" }))).toBe("run_not_eligible");
   // A → B: the old continuation (Runtime-issued id, same origin) is refused and the grant is revoked.
-  const agentB = h.fixture.registry.createAgent({ displayName: "B", instructions: "B", modelId: "fixture:model", capabilityPacks: ["assistant"] });
+  const agentB = h.fixture.registry.createAgent({ displayName: "B", instructions: "B", modelId: "fixture:model" });
   h.rebind(agentB.agentId);
   expect(h.fixture.registry.getHostCapabilityGrant(origin, GROUP_MEMORY_CAPABILITY)!.revokedAt).not.toBeNull();
   expect(await refusal(h.invoke("recall", {}, { clientRequestId: "resend:1", origin }))).toBe("stale_binding");
@@ -233,7 +257,7 @@ test("M6 Plan→Build successor inherits the original epochs and is refused afte
   expect(proposed).toMatchObject({ status: "pending" });
   // The successor has no grant row of its own: authority is the original one, epochs unchanged.
   expect(h.fixture.registry.getHostCapabilityGrant("transition:build-1", GROUP_MEMORY_CAPABILITY)).toBeNull();
-  const other = h.fixture.registry.createAgent({ displayName: "B", instructions: "B", modelId: "fixture:model", capabilityPacks: ["assistant"] });
+  const other = h.fixture.registry.createAgent({ displayName: "B", instructions: "B", modelId: "fixture:model" });
   h.rebind(other.agentId);
   expect(await refusal(h.invoke("recall", {}, successor))).toBe("stale_binding");
 }, 60_000);
@@ -337,7 +361,7 @@ test("M6 coding task: the grant takes source_forget_epoch from the task record, 
     actorId: "alice", actorDisplayName: "alice", request: "写个脚本", requestDigest: "fixture-digest",
     agentId: agent.agentId, agentRevision: agent.revision,
     agentSnapshot: { displayName: agent.displayName, instructions: agent.instructions, modelId: agent.modelId, thinkingEffort: null,
-      capabilityPacks: ["coding"], codingExecutionMode: "background", limits: agent.limits, discloseCodePaths: false },
+      limits: agent.limits, discloseCodePaths: false },
     agentSnapshotDigest: "snapshot-digest", codingWorkspaceId: "fixture-coding-workspace", codingWorkspaceRevision: 1,
     codingWorkspaceRootDigest: "root-digest", authoritySnapshot: { capabilities: ["coding"], requiresWrite: false,
       limits: agent.limits, toolCatalogDigest: "tools-digest", knowledgeRevisions: [] },
@@ -380,4 +404,18 @@ test("M6 + M5 👎: the reverse lookup also covers entries the answer read throu
   });
   expect(h.store.memoryActions().list()).toEqual([expect.objectContaining({ action: "retire", source: "feedback",
     targets: [{ candidate_id: entry.candidateId, revision: entry.revision }] })]);
+}, 60_000);
+
+test("R13 group-memory off: the run gets no group_memory tool, no instruction and no grant row; a tool call fails", async () => {
+  await withFeatures([], async () => {
+    const h = await harness();
+    const { inbox, result, admission } = await h.turn("recall", "端口是多少", { name: "group_memory.recall", args: { query: "portfalcon" } });
+    expect(result.status).toBe("completed");
+    const serialized = JSON.stringify(h.requests.filter(item => item.label === "recall").map(item => item.request));
+    expect(JSON.stringify(h.requests.filter(item => item.label === "recall").map(item => item.request.tool_schemas))).not.toContain("group_memory");
+    expect(serialized).not.toContain("群记忆工具（group_memory）");
+    expect(h.toolResults("recall").map(item => item.status)).toEqual(["failed"]);
+    expect(h.fixture.registry.getHostCapabilityGrant(admission!.clientRequestId, GROUP_MEMORY_CAPABILITY)).toBeNull();
+    expect(inbox).toBeTruthy();
+  });
 }, 60_000);

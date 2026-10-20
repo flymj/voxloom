@@ -170,7 +170,7 @@ test("creates an Agent with built-in behavior through the admin API", async () =
   });
 });
 
-test("persists the Agent coding execution mode through the admin API", async () => {
+test("the removed capabilityPacks and codingExecutionMode keys are refused on create and update, and never returned", async () => {
   const value = fixture();
   const console = await startAdminConsole({
     paths: value.paths,
@@ -180,40 +180,32 @@ test("persists the Agent coding execution mode through the admin API", async () 
   });
   stops.push(console.stop);
 
+  for (const removed of [{ capabilityPacks: ["assistant", "coding"] }, { codingExecutionMode: "foreground" }]) {
+    const refused = await fetch(`${console.origin}/api/admin/v1/agents`, {
+      method: "POST",
+      headers: headers(console.origin),
+      body: JSON.stringify({ displayName: "Builder", modelId: "fixture:model", ...removed }),
+    });
+    expect(refused.status).toBe(400);
+  }
   const createdResponse = await fetch(`${console.origin}/api/admin/v1/agents`, {
     method: "POST",
     headers: headers(console.origin),
-    body: JSON.stringify({
-      displayName: "Foreground Builder",
-      modelId: "fixture:model",
-      capabilityPacks: ["coding"],
-      codingExecutionMode: "foreground",
-    }),
+    body: JSON.stringify({ displayName: "Builder", modelId: "fixture:model" }),
   });
-  const created = await createdResponse.json() as {
-    agentId: string;
-    revision: number;
-    codingExecutionMode: string;
-  };
   expect(createdResponse.status).toBe(201);
-  expect(created.codingExecutionMode).toBe("foreground");
+  const created = await createdResponse.json() as Record<string, unknown> & { agentId: string; revision: number };
+  expect(created).not.toHaveProperty("capabilityPacks");
+  expect(created).not.toHaveProperty("codingExecutionMode");
 
-  const updatedResponse = await fetch(
-    `${console.origin}/api/admin/v1/agents/${created.agentId}`,
-    {
+  for (const removed of [{ capabilityPacks: ["coding"] }, { codingExecutionMode: "foreground" }]) {
+    const refused = await fetch(`${console.origin}/api/admin/v1/agents/${created.agentId}`, {
       method: "PATCH",
       headers: headers(console.origin),
-      body: JSON.stringify({
-        expectedRevision: created.revision,
-        codingExecutionMode: "background",
-      }),
-    },
-  );
-  expect(updatedResponse.status).toBe(200);
-  expect(await updatedResponse.json()).toMatchObject({
-    codingExecutionMode: "background",
-    revision: created.revision + 1,
-  });
+      body: JSON.stringify({ expectedRevision: created.revision, ...removed }),
+    });
+    expect(refused.status).toBe(400);
+  }
 });
 
 test("creates and updates an Agent thinking effort through the admin API", async () => {
@@ -232,7 +224,6 @@ test("creates and updates an Agent thinking effort through the admin API", async
     body: JSON.stringify({
       displayName: "Reasoning Helper",
       modelId: "fixture:reasoner",
-      capabilityPacks: ["assistant"],
       thinkingEffort: "medium",
     }),
   });
@@ -267,7 +258,6 @@ test("persists per-Agent path disclosure through the admin API", async () => {
     body: JSON.stringify({
       displayName: "Open Books",
       modelId: "fixture:model",
-      capabilityPacks: ["assistant", "coding"],
       discloseKnowledgeSources: true,
       discloseCodePaths: true,
     }),
@@ -323,7 +313,7 @@ test("round-trips Agent workspace directories, status and the no-sandbox setting
   const base = `${console.origin}/api/admin/v1`;
   const created = await (await fetch(`${base}/agents`, {
     method: "POST", headers: headers(console.origin),
-    body: JSON.stringify({ displayName: "Dirs", modelId: "fixture:model", capabilityPacks: ["assistant", "coding"] }),
+    body: JSON.stringify({ displayName: "Dirs", modelId: "fixture:model" }),
   })).json() as { agentId: string; revision: number; workspaceDirectories: unknown[]; workspaceStatus: { directories: Array<{ kind: string; path: string }>; writeAllowed: boolean; reason: string } };
   expect(created.workspaceDirectories).toEqual([{ kind: "home", path: "", access: "read_write", isDefault: true }]);
   expect(created.workspaceStatus.directories[0]).toMatchObject({ kind: "home", path: join(value.paths.agentHomesDir, created.agentId) });
@@ -375,7 +365,6 @@ test("binds non-loopback listeners explicitly and enforces same-origin mutations
     displayName: "Console Agent",
     modelId: "fixture:model",
     instructions: "Answer.",
-    capabilityPacks: ["assistant"],
   });
   const foreignOrigin = await fetch(`${local}/api/admin/v1/agents`, {
     method: "POST",
@@ -439,7 +428,6 @@ test("fails closed on origin, content type, unknown fields, and stale revisions"
     displayName: "Console Agent",
     modelId: "fixture:model",
     instructions: "Answer.",
-    capabilityPacks: ["assistant"],
   });
 
   const wrongOrigin = await fetch(`${console.origin}/api/admin/v1/agents`, {
@@ -467,7 +455,7 @@ test("fails closed on origin, content type, unknown fields, and stale revisions"
   });
   expect(unknown.status).toBe(400);
 
-  const duplicateCapability = await fetch(
+  const removedCapabilities = await fetch(
     `${console.origin}/api/admin/v1/agents`,
     {
       method: "POST",
@@ -478,7 +466,7 @@ test("fails closed on origin, content type, unknown fields, and stale revisions"
       }),
     },
   );
-  expect(duplicateCapability.status).toBe(400);
+  expect(removedCapabilities.status).toBe(400);
 
   const oversizedName = await fetch(`${console.origin}/api/admin/v1/agents`, {
     method: "POST",
@@ -639,7 +627,6 @@ test("exposes revision-checked lifecycle actions", async () => {
       displayName: "Lifecycle Agent",
       modelId: "fixture:model",
       instructions: "Answer.",
-      capabilityPacks: ["assistant"],
     }),
   }).then(async (response) => await response.json()) as {
     agentId: string;
@@ -660,34 +647,15 @@ test("exposes revision-checked lifecycle actions", async () => {
     revision: createdAgent.revision + 1,
   });
 
-  const createdWorkspace = await fetch(
-    `${console.origin}/api/admin/v1/coding-workspaces`,
-    {
-      method: "POST",
+  // R12: coding workspaces are no longer configuration; their routes are gone.
+  for (const [method, path] of [["GET", "coding-workspaces"], ["POST", "coding-workspaces"], ["POST", "coding-workspaces/00000000-0000-4000-8000-000000000001/disable"]] as const) {
+    const gone = await fetch(`${console.origin}/api/admin/v1/${path}`, {
+      method,
       headers: headers(console.origin),
-      body: JSON.stringify({
-        displayName: "Lifecycle Workspace",
-        rootPath: value.root,
-      }),
-    },
-  ).then(async (response) => await response.json()) as {
-    codingWorkspaceId: string;
-    enabled: boolean;
-    revision: number;
-  };
-  const disabledWorkspaceResponse = await fetch(
-    `${console.origin}/api/admin/v1/coding-workspaces/${createdWorkspace.codingWorkspaceId}/disable`,
-    {
-      method: "POST",
-      headers: headers(console.origin),
-      body: JSON.stringify({ expectedRevision: createdWorkspace.revision }),
-    },
-  );
-  expect(disabledWorkspaceResponse.status).toBe(200);
-  expect(await disabledWorkspaceResponse.json()).toMatchObject({
-    enabled: false,
-    revision: createdWorkspace.revision + 1,
-  });
+      ...(method === "POST" ? { body: JSON.stringify({ displayName: "x", rootPath: value.root, expectedRevision: 1 }) } : {}),
+    });
+    expect(gone.status).toBe(404);
+  }
 });
 
 test("edits and confirms installation-scoped knowledge through the API", async () => {
@@ -726,7 +694,6 @@ test("edits and confirms installation-scoped knowledge through the API", async (
     agentId: agent.agentId,
     agentRevisionPolicy: "follow_latest",
     pinnedAgentRevision: null,
-    codingWorkspaceId: null,
     expectedRevision: null,
   });
   const candidate = new DynamicKnowledgeService(
@@ -811,7 +778,6 @@ test("returns the knowledge import failure instead of a generic error", async ()
     agentId: agent.agentId,
     agentRevisionPolicy: "follow_latest",
     pinnedAgentRevision: null,
-    codingWorkspaceId: null,
     expectedRevision: null,
   });
   workspaces.close();
@@ -849,7 +815,6 @@ test("binds dream overrides and serves the dream journal through the API", async
     displayName: "Dream Agent",
     instructions: "Answer.",
     modelId: "fixture:model",
-    capabilityPacks: ["assistant"],
     dreamTime: "04:00",
   });
   registry.createConnection({
@@ -887,12 +852,23 @@ test("binds dream overrides and serves the dream journal through the API", async
       agentId: agent.agentId,
       agentRevisionPolicy: "follow_latest",
       pinnedAgentRevision: null,
-      codingWorkspaceId: null,
       dreamTimeOverride: "25:00",
       expectedRevision: null,
     }),
   });
   expect(invalid.status).toBe(400);
+  // R12: the removed repository fields are rejected by the strict bind schema.
+  for (const extra of [{ codingWorkspaceId: null }, { codingWorkspaceId: "00000000-0000-4000-8000-000000000001" }, { repositoryBindings: [] }]) {
+    const removed = await fetch(`${console.origin}/api/admin/v1/installations/bind`, {
+      method: "POST",
+      headers: headers(console.origin),
+      body: JSON.stringify({
+        connectionId: "dream-channel", conversationId: "dream-group", agentId: agent.agentId,
+        agentRevisionPolicy: "follow_latest", pinnedAgentRevision: null, dreamTimeOverride: "none", expectedRevision: null, ...extra,
+      }),
+    });
+    expect(removed.status).toBe(400);
+  }
 
   const boundResponse = await fetch(`${console.origin}/api/admin/v1/installations/bind`, {
     method: "POST",
@@ -903,7 +879,6 @@ test("binds dream overrides and serves the dream journal through the API", async
       agentId: agent.agentId,
       agentRevisionPolicy: "follow_latest",
       pinnedAgentRevision: null,
-      codingWorkspaceId: null,
       dreamTimeOverride: "none",
       expectedRevision: null,
     }),
@@ -927,8 +902,7 @@ test("binds dream overrides and serves the dream journal through the API", async
         agentId: agent.agentId,
         agentRevisionPolicy: "follow_latest",
         pinnedAgentRevision: null,
-        codingWorkspaceId: null,
-        dreamTimeOverride: "07:15",
+          dreamTimeOverride: "07:15",
       }),
     },
   );
@@ -1274,20 +1248,12 @@ test("disabling an account revokes its live LLM proxy token", async () => {
   const proxy = startLlmProxy(value.paths.root);
   stops.push(proxy.stop);
 
-  const invitation = await fetch(`${console.origin}/api/admin/v1/invitations`, {
-    method: "POST",
-    headers: headers(console.origin),
-    body: "{}",
-  });
-  expect(invitation.status).toBe(201);
-  const { code } = await invitation.json() as { code: string };
   const registered = await fetch(`${console.origin}/api/auth/v1/register`, {
     method: "POST",
     headers: { origin: console.origin, "content-type": "application/json" },
     body: JSON.stringify({
       username: "alice",
       password: "Alice-password-123",
-      invitationCode: code,
     }),
   });
   expect(registered.status).toBe(201);

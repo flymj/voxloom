@@ -53,6 +53,7 @@ export function streamPanel(load: EventLoader, options: { alive(): boolean; foll
       // The committed list already carries the result body; the end state adds only its wording.
       terminalBox.replaceChildren(el("p", "stream-terminal-text", TERMINAL_LABELS[state.terminal.code] ?? state.terminal.code));
       if (state.terminal.reasonCode) terminalBox.append(el("p", "stream-terminal-reason", "具体原因：" + state.terminal.reasonCode + "。请查看执行轨迹，重试前核对已完成的操作。"));
+      if (state.terminal.modelFailureLine) terminalBox.append(el("p", "stream-terminal-reason", state.terminal.modelFailureLine));
       if (!terminalFired) { terminalFired = true; options.onTerminal?.(); }
     }
   }

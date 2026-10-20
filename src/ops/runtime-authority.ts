@@ -1,4 +1,5 @@
 import type { inProcess } from "@aerie/agent-core";
+import { featureEnabled } from "../config/features.ts";
 import { boardConversationId } from "../channels/board/adapter.ts";
 import type { Registry } from "../storage/registry.ts";
 import { opsTaskIdSchema, opsTaskTimeSchema, type OpsTask } from "./ops-task-schema.ts";
@@ -38,7 +39,7 @@ export class OpsExecutionAuthority implements inProcess.RemoteExecutionHostServi
       const installation = this.registry.getInstallation(task.scope.installationId);
       const agent = this.registry.getAgent(task.scope.agentId);
       if (!installation || installation.state !== "active" || !installation.enabled || installation.agentId !== task.scope.agentId ||
-        installation.bindingEpoch !== task.scope.bindingEpoch || !agent?.enabled || agent.kind !== "local" || !agent.capabilityPacks.includes("exec")) unavailable();
+        installation.bindingEpoch !== task.scope.bindingEpoch || !agent?.enabled || agent.kind !== "local" || !featureEnabled("ops")) unavailable();
       return this.binding(task, grant);
     });
   }
@@ -66,7 +67,8 @@ export class OpsExecutionAuthority implements inProcess.RemoteExecutionHostServi
             active: !terminal(task) && task.cancellationRequestedAt === null && task.pendingActionId === null &&
               task.dispatch?.state === "bound" && task.runId !== null && task.sessionId !== null &&
               (task.status === "queued" || task.status === "running") },
-          agent: { agentId: agent.agentId, enabled: agent.enabled, capabilityPacks: [...agent.capabilityPacks] },
+          // The external Aerie protocol still carries the pack list; VoxLoom has no packs (R11), so it reports the fixed exec grant.
+          agent: { agentId: agent.agentId, enabled: agent.enabled, capabilityPacks: ["assistant", "exec"] },
           installation: { installationId: installation.installationId, agentId: installation.agentId,
             bindingEpoch: installation.bindingEpoch, enabled: installation.enabled,
             active: installation.state === "active", executionAllowed: agent.kind === "local" && installation.provider === "board" },

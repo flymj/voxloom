@@ -29,8 +29,7 @@ async function setup() {
     return { status: response.status, body: await response.json() as any };
   };
   const created = await call("POST", "", {
-    displayName: "Assist", modelId: "fixture:a", instructions: "v1", capabilityPacks: ["assistant"],
-    thinkingEffort: "medium", limits: { maxConcurrentTasks: 4 },
+    displayName: "Assist", modelId: "fixture:a", instructions: "v1", thinkingEffort: "medium", limits: { maxConcurrentTasks: 4 },
   });
   expect(created.status).toBe(201);
   const auditRows = () => {

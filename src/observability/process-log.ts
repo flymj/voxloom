@@ -7,6 +7,7 @@ import {
   statSync,
 } from "node:fs";
 import { join } from "node:path";
+import { addLogSink } from "./logger.ts";
 
 const MAX_LOG_BYTES = 4 * 1024 * 1024;
 
@@ -38,17 +39,33 @@ function stringify(value: unknown): string {
   }
 }
 
-export function installProcessLogMirror(root: string): void {
-  const originalLog = console.log.bind(console);
-  const originalError = console.error.bind(console);
+let mirrorInstalled: (() => void) | null = null;
+
+/**
+ * The one place that mirrors process output into `logs/voxloom.log`: every structured logger line (including re-emitted
+ * worker output) and every `console.log` / `console.error` call. Call once from the CLI for long-running commands; a second
+ * call is a no-op. Returns the uninstall function.
+ */
+export function installProcessLogMirror(root: string): () => void {
+  if (mirrorInstalled !== null) return mirrorInstalled;
+  const originalLog = console.log;
+  const originalError = console.error;
+  const removeSink = addLogSink(line => appendProcessLog(root, line.replace(/\n$/u, "")));
   console.log = (...args: unknown[]) => {
     appendProcessLog(root, `INFO ${args.map(stringify).join(" ")}`);
-    originalLog(...args);
+    originalLog.apply(console, args);
   };
   console.error = (...args: unknown[]) => {
     appendProcessLog(root, `ERROR ${args.map(stringify).join(" ")}`);
-    originalError(...args);
+    originalError.apply(console, args);
   };
+  mirrorInstalled = () => {
+    removeSink();
+    console.log = originalLog;
+    console.error = originalError;
+    mirrorInstalled = null;
+  };
+  return mirrorInstalled;
 }
 
 export function tailProcessLog(root: string, lines: number): string[] {

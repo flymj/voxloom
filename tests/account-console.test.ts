@@ -21,13 +21,12 @@ async function fixture() {
   const registry = Registry.open(paths.registryDb);
   cleanups.push(() => registry.close());
   const accounts = registry.accounts();
-  const invitation = accounts.createInvitation({ maxUses: 2 });
   const leaves = new Map<string, { origin: string; token: string }>();
   const stores = new Map<string, Registry>();
   const dispatches: Array<{ owner: string; method: string; params?: Record<string, unknown> }> = [];
   const sessions = [];
   for (const username of ["alice", "bobby"]) {
-    const session = await accounts.register({ invitationCode: invitation.code, username, password: "Account-password-123" });
+    const session = await accounts.register({ username, password: "Account-password-123" });
     sessions.push(session);
     const leafPaths = resolvePaths(join(root, username));
     mkdirSync(leafPaths.root, { recursive: true });
@@ -149,7 +148,9 @@ test("a provider form opened as Alice never submits its key into a later Bob log
   await settle();
   expect(responses.find(response => response.path.endsWith("/session"))).toMatchObject({ status: 200, payload: { user: f.alice.user, operator: false } });
   expect(responses.find(response => response.path.endsWith("/qca/catalog"))).toMatchObject({ status: 200, payload: { status: "unused" } });
-  h.button("创建与配置 Agent").click(); await settle(); h.button("模型与运行").click(); await settle();
+  // The participant lands on Home (the composer and 「需要你处理」); 设置 lives under the avatar menu.
+  h.button("首页").click(); await settle(); expect(h.location.hash).toBe("#home"); expect(h.root.textContent).toContain("需要你处理");
+  h.menuButton("设置").click(); await settle();
   h.button("编辑供应商 self").click(); await tick();
   expect(h.byId("provider-label").value).toBe("alice");
   const key = h.input("provider-apiKey", "alice-unsaved-key");
@@ -184,7 +185,9 @@ test("a provider form opened as Alice never submits its key into a later Bob log
   h.input("auth-username", "bobby"); h.input("auth-password", "Account-password-123");
   h.byId("auth-form").dispatch("submit"); await settle();
   expect(responses.filter(response => response.path.endsWith("/session")).at(-1)).toMatchObject({ status: 200, payload: { user: f.bob.user, operator: false } });
-  h.button("创建与配置 Agent").click(); await settle(); h.button("模型与运行").click(); await settle();
+  // The participant lands on Home (the composer and 「需要你处理」); 设置 lives under the avatar menu.
+  h.button("首页").click(); await settle(); expect(h.location.hash).toBe("#home"); expect(h.root.textContent).toContain("需要你处理");
+  h.menuButton("设置").click(); await settle();
   h.button("编辑供应商 self").click(); await tick();
   expect(h.byId("provider-label").value).toBe("bobby");
   expect(h.byId("provider-apiKey").value).toBe("");
@@ -256,20 +259,42 @@ test("fresh account knowledge stays disconnected instead of exposing the machine
 test("full-capability agents and channels are independent and foreign IDs cannot be modified", async () => {
   const f = await fixture();
   const created = await f.call(f.alice, "/agents", "POST", {
-    displayName: "Coding assistant", modelId: "self:model", capabilityPacks: ["assistant", "coding"], dreamTime: "03:00",
+    displayName: "Coding assistant", modelId: "self:model", dreamTime: "03:00",
   });
   expect(created.status).toBe(201);
-  const agent = await created.json() as { agentId: string; capabilityPacks: string[] };
-  expect(agent.capabilityPacks).toContain("coding");
+  const agent = await created.json() as { agentId: string };
+  expect(agent).not.toHaveProperty("capabilityPacks");
   expect(await (await f.call(f.bob, "/agents")).json()).toEqual([]);
   expect((await f.call(f.bob, `/agents/${agent.agentId}`, "PATCH", { expectedRevision: 1, displayName: "stolen" })).status).toBe(404);
   expect(f.registry.listAgents()).toHaveLength(0);
   expect(f.stores.get(f.alice.user.userId)!.listAgents()).toHaveLength(1);
   expect((await f.call(f.alice, "/channels", "POST", { provider: "workbench", displayName: "My workbench" })).status).toBe(201);
   expect(await (await f.call(f.bob, "/channels")).json()).toEqual([]);
-  for (const path of ["/overview", "/installations", "/coding-workspaces", "/tasks", "/announcements", "/settings"]) {
+  for (const path of ["/overview", "/installations", "/tasks", "/announcements", "/settings"]) {
     expect((await f.call(f.alice, path)).status).toBe(200);
   }
+});
+
+test("account session binding accepts owned resources and rejects another account's Agent or connection", async () => {
+  const f = await fixture();
+  const own = f.stores.get(f.alice.user.userId)!, other = f.stores.get(f.bob.user.userId)!;
+  const aliceAgent = own.createAgent({ displayName: "Alice Agent", modelId: "self:model" });
+  const bobAgent = other.createAgent({ displayName: "Bob Agent", modelId: "self:model" });
+  for (const [store, connectionId] of [[own, "alice-channel"], [other, "bob-channel"]] as const) {
+    store.createConnection({ connectionId, displayName: "Personal DingTalk", clientId: connectionId, robotCode: connectionId, secretRef: "fixture/" + connectionId, secretGeneration: 1 });
+    store.discover({ provider: "dingtalk", connectionId, conversationId: "fixture-group", conversationKind: "group", displayName: "Personal group", seenAt: 1 });
+  }
+  const binding = { conversationId: "fixture-group", agentRevisionPolicy: "follow_latest", pinnedAgentRevision: null, expectedRevision: null };
+  const foreignAgent = await f.call(f.alice, "/installations/bind", "POST", { ...binding, connectionId: "alice-channel", agentId: bobAgent.agentId });
+  expect(foreignAgent.status).toBe(404);
+  const foreignConnection = await f.call(f.alice, "/installations/bind", "POST", { ...binding, connectionId: "bob-channel", agentId: aliceAgent.agentId });
+  expect(foreignConnection.status).toBe(404);
+  expect(own.listInstallations()).toHaveLength(0); expect(other.listInstallations()).toHaveLength(0);
+  const response = await f.call(f.alice, "/installations/bind", "POST", { ...binding, connectionId: "alice-channel", agentId: aliceAgent.agentId });
+  expect(response.status).toBe(201);
+  expect(await response.json()).toMatchObject({ agentId: aliceAgent.agentId, connectionId: "alice-channel", state: "active" });
+  expect(await (await f.call(f.bob, "/installations")).json()).toEqual([]);
+  expect(f.registry.listInstallations()).toHaveLength(0);
 });
 
 test("platform-shared providers are visible and usable in account consoles but read-only and endpoint-masked", async () => {

@@ -1,0 +1,278 @@
+import { DingTalkAdapter } from "../src/channels/dingtalk/adapter.ts";
+import type { DingTalkOpenApiPort } from "../src/channels/dingtalk/openapi.ts";
+import type { StreamSendPort } from "../src/dispatch/stream-pump.ts";
+import { afterEach, expect, test } from 'bun:test';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { randomUUID } from 'node:crypto';
+import { PersonalControlStore } from '../src/accounts/personal-tools/control-store.ts';
+import { ChannelTaskLedger, type IntakeView } from '../src/accounts/personal-tools/channel-ledger.ts';
+import { ScheduleAdmissionPending, ScheduleConversationDelivery, scheduleStreamFence } from '../src/accounts/personal-tools/schedule-conversation.ts';
+import { ChannelTaskCoordinator } from '../src/accounts/personal-tools/channel-coordinator.ts';
+import { runScheduleOperation } from '../src/accounts/personal-tools/self-schedule.ts';
+import { RunEventLog } from '../src/accounts/personal-tools/run-events/log-store.ts';
+import { ParentEventSink } from '../src/accounts/personal-tools/run-events/parent-sink.ts';
+import { StreamDeliveryPump } from '../src/dispatch/stream-pump.ts';
+import { createAppStreamVisibility } from '../src/app.ts';
+import type { ChannelConnection, ConversationInstallation, AgentDefinition } from '../src/domain.ts';
+import type { StreamStart, StreamUpdate } from '../src/channels/contracts.ts';
+import type { PersonalRequestSource } from '../src/accounts/personal-tools/model.ts';
+
+const A = '11111111-1111-4111-8111-111111111111', B = '22222222-2222-4222-8222-222222222222';
+const NOW = Date.parse('2026-10-19T00:00:00Z');
+const cleanups: (() => void)[] = [];
+afterEach(() => { for (const cleanup of cleanups.splice(0).reverse()) cleanup(); });
+const flush = async () => { for (let i = 0; i < 12; i++) await Promise.resolve(); };
+
+function fixture(kind: 'direct' | 'group' = 'direct') {
+  const root = mkdtempSync(join(tmpdir(), 'schedule-conversation-')); cleanups.push(() => rmSync(root, { recursive: true, force: true }));
+  let control = PersonalControlStore.open(root, { isUserEnabled: () => true }); cleanups.push(() => control.close());
+  let ledger = ChannelTaskLedger.open(root); cleanups.push(() => ledger.close());
+  let store = control.schedules();
+  const agent = { agentId: 'agent', revision: 1, enabled: true, kind: 'local' } as AgentDefinition;
+  const installation = { installationId: 'installation', provider: 'dingtalk', connectionId: 'connection', conversationId: 'conversation-1234', agentId: 'agent', enabled: true, state: 'active', groupShareMode: 'account', shareSourceAccountId: A } as ConversationInstallation;
+  const connection = { connectionId: 'connection', provider: 'dingtalk', clientId: 'app', enabled: true } as ChannelConnection;
+  const state = { bound: true, tainted: false, status: 'completed', reject: false, gate: null as Promise<void> | null };
+  const traces: unknown[] = [], admissions: { source: PersonalRequestSource; installation?: unknown; scheduleOrigin?: unknown }[] = [];
+  const facts = { installation: () => installation, connection: () => connection, resolveSender: (sender: { subjectId: string }) => state.bound ? { userId: sender.subjectId === 'staff-a' ? A : B } : null,
+    trace: (userId: string, requestId: string, outcome: unknown) => { traces.push({ userId, requestId, outcome }); } };
+  let conversations = new ScheduleConversationDelivery({ ledger, store, ...facts });
+  const submitOrigin = (userId = A) => {
+    const { intakeId } = ledger.submitIntake({ provider: 'dingtalk', hostAccountId: A, connectionId: 'connection', installationId: 'installation', conversationId: installation.conversationId, conversationKind: kind,
+      messageId: randomUUID(), sender: { clientId: 'app', corpId: 'corp', subjectKind: 'staff', subjectId: userId === A ? 'staff-a' : 'staff-b', displayName: 'Owner' }, agentOwnerId: A, agentId: 'agent', agentRevision: 1, text: 'schedule here' });
+    ledger.claimIntakeById('origin', intakeId); ledger.settleIntake('origin', intakeId, { outcome: 'task', userId, requestId: randomUUID() });
+    const intake = ledger.getIntake(intakeId)!;
+    return { source: { provider: 'dingtalk' as const, connectionScope: intake.connectionScope, conversationId: intake.conversationId, messageId: intake.messageId,
+      installation: { installationId: intake.installationId, hostAccountId: A, conversationKind: kind } }, agent: { ownerAccountId: A, agentId: 'agent', revision: 1 } };
+  };
+  const request = submitOrigin();
+  const run = (operation: Parameters<typeof runScheduleOperation>[0]['operation'], args: unknown, userId = A, req: { source: PersonalRequestSource; agent: typeof request.agent } = request) => runScheduleOperation({ store, conversations, request: req, userId, requestId: 'creating-request', operation, args, now: NOW });
+  const create = async () => {
+    const receipt = await run('schedule_create', { message: 'digest', schedule: { kind: 'interval', everySeconds: 900 }, destination: 'conversation' });
+    return store.get(A, receipt.schedule_id as string)!;
+  };
+  const log = new RunEventLog(root);
+  const sinks = new Map<string, ParentEventSink>();
+  const tasks = {
+    admitChannelTask: async (_userId: string, input: { source: PersonalRequestSource; installation?: unknown; scheduleOrigin?: unknown }) => {
+      admissions.push(input); const requestId = randomUUID();
+      sinks.set(requestId, new ParentEventSink({ log, taskId: requestId, userId: A, isTerminal: () => false }));
+      return { request: { requestId } };
+    },
+    channelTaskOutcome: async () => ({ status: state.status, resultText: 'digest result', usedPersonalData: state.tainted }),
+    recordChannelStep: () => {}, replyChannelTask: async () => { throw new Error('unexpected reply'); }, cancelTask: async () => {},
+    channelSessionPartition: () => kind === 'group' ? 'a'.repeat(64) : null,
+  };
+  const coordinator = () => new ChannelTaskCoordinator({ ledger, schedules: conversations, tasks: tasks as never, resolveSender: facts.resolveSender,
+    admission: () => ({ allowed: true }), loadAgent: () => agent, policyFor: () => ({ revision: 1, catalogRevision: 1, actionIds: [] }),
+    streaming: { modeInput: () => ({ producerSupported: true, connectionTemplateConfigured: true, verdict: { verifiedAt: 1, connectionId: 'connection', templateId: 'template', createIdempotent: true, resumeUpdateByStreamId: true, terminalRetryOk: true, isolatesStaleUpdates: true, maxUpdateChars: 3000, minUpdateIntervalMs: 1, notes: '' } }),
+      sink: ({ taskId }) => sinks.get(taskId) ?? null, producerDrained: () => true, readPage: (taskId, after, limit) => log.readPage(taskId, after, limit), terminal: taskId => log.terminal(taskId) } });
+  let c = coordinator();
+  const occur = async (schedule: Awaited<ReturnType<typeof create>>, queued = false) => {
+    store.materializeDue(schedule.nextRunAt!);
+    const admission = conversations.admitOccurrence(A, { scheduleId: schedule.scheduleId, scheduledFor: schedule.nextRunAt!, agent: request.agent, input: schedule.message }, async intakeId => queued ? null : c.admitScheduleIntake(intakeId));
+    // A queued intake intentionally leaves the occurrence pending; it must not create a second task-page admission.
+    if (queued) await expect(admission).rejects.toBeInstanceOf(ScheduleAdmissionPending);
+    const id = queued ? null : await admission;
+    if (id) store.resolveRun(schedule.scheduleId, schedule.nextRunAt!, 'created', { requestId: id }, NOW);
+    if (!queued) await c.tick();
+    return ledger.findScheduleIntake(schedule.scheduleId, schedule.nextRunAt!);
+  };
+  const starts: StreamStart[] = [], updates: StreamUpdate[] = [], plain: unknown[] = [];
+  let tick = () => {};
+  const now = Object.assign(() => NOW, { subscribe: (listener: () => void) => { tick = listener; return () => { tick = () => {}; }; } });
+  const pump = (sendOverride?: StreamSendPort) => {
+    const p = new StreamDeliveryPump({ ledger, scheduleFence: scheduleStreamFence(conversations), now,
+      log: { readPage: (intakeId, after, limit) => log.readPage(ledger.getIntake(intakeId)?.requestId ?? intakeId, after, limit), finalBody: intakeId => log.finalBody(ledger.getIntake(intakeId)?.requestId ?? intakeId) },
+      visibility: createAppStreamVisibility(ledger, () => true, () => false),
+      send: sendOverride ?? { capabilities: () => ({ supportsStreaming: true, supportsFinalized: true, isolatesStaleUpdates: true }) as never,
+        startStream: async input => { starts.push(input); if (state.gate) await state.gate; if (state.reject) throw new Error('fake DingTalk rejection'); return { providerMessageId: 'card', mode: 'proactive' }; },
+        updateStream: async input => { updates.push(input); if (state.reject) throw new Error('fake DingTalk rejection'); return { providerMessageId: 'card', mode: 'proactive' }; },
+        sendFinalized: async input => { plain.push(input); throw new Error('scheduled results must never use plain sends'); } } });
+    p.start(); cleanups.push(() => p.stop()); return p;
+  };
+  const restart = () => { control.close(); ledger.close(); control = PersonalControlStore.open(root, { isUserEnabled: () => true }); ledger = ChannelTaskLedger.open(root); store = control.schedules(); conversations = new ScheduleConversationDelivery({ ledger, store, ...facts }); c = coordinator(); };
+  return { get store() { return store; }, get ledger() { return ledger; }, get conversations() { return conversations; }, get c() { return c; }, run, create, occur, pump, starts, updates, plain, state, installation, connection, traces, admissions, request, submitOrigin, restart,
+    send: async () => { tick(); await flush(); await Bun.sleep(0); }, outcome: (schedule: Awaited<ReturnType<typeof create>>) => store.listRuns(A, schedule.scheduleId, 1)[0] };
+}
+
+test.each(['direct', 'group'] as const)('%s binds consent and delivers the normal AI card to the exact conversation, once', async kind => {
+  const f = fixture(kind), s = await f.create();
+  expect(s.destination).toMatchObject({ kind: 'conversation', conversationKind: kind, consent: { at: NOW, requestId: 'creating-request' } });
+  const intake = await f.occur(s); expect(intake?.scheduleOrigin).toMatchObject({ scheduleId: s.scheduleId, scheduledFor: s.nextRunAt });
+  expect(f.admissions[0]).toMatchObject({ source: { provider: 'routine' }, installation: { conversationKind: kind }, scheduleOrigin: { scheduleId: s.scheduleId } });
+  f.pump(); await f.send(); await f.send();
+  expect(f.starts).toHaveLength(1); expect(f.starts[0]?.target).toMatchObject({ conversationId: 'conversation-1234', conversationKind: kind });
+  if (kind === 'direct') expect(f.starts[0]?.target.senderId).toBe('staff-a');
+  expect(f.starts[0]?.content).toContain('digest result');
+  expect(f.updates).toHaveLength(1); expect(f.updates[0]?.final).toBe(true);
+  expect(f.plain).toEqual([]); expect(f.ledger.listDeliveries({ intakeId: intake!.intakeId })).toEqual([]);
+  expect(f.outcome(s)?.deliveryOutcome).toBe('delivered');
+});
+
+test('group member cannot bind, and shared owner withdrawal causes task-page fallback', async () => {
+  const f = fixture('group');
+  await expect(f.run('schedule_create', { message: 'm', schedule: { kind: 'interval', everySeconds: 900 }, destination: 'conversation' }, B, f.submitOrigin(B))).rejects.toMatchObject({ code: 'self_schedule_forbidden', details: { reason: 'not_shared_identity_owner' } });
+  const s = await f.create(); f.installation.shareSourceAccountId = B;
+  expect(await f.occur(s)).toBeNull(); expect(f.outcome(s)?.reason).toBe('binding_invalid:not_shared_identity_owner');
+});
+
+test('tainted group result stays in task page with private_result and no private or group message', async () => {
+  const f = fixture('group'), s = await f.create(); f.state.tainted = true;
+  const intake = await f.occur(s); f.pump(); await f.send();
+  expect(f.outcome(s)?.reason).toBe('private_result'); expect(f.starts).toEqual([]); expect(f.plain).toEqual([]);
+  expect(f.ledger.listDeliveries({ intakeId: intake!.intakeId })).toEqual([]);
+  expect(f.traces).toContainEqual(expect.objectContaining({ outcome: 'fallback:private_result' }));
+});
+
+test.each(['installation', 'recipient', 'connection'] as const)('%s invalid at send time falls back without a send or retry', async invalid => {
+  const f = fixture(), s = await f.create(); await f.occur(s);
+  if (invalid === 'installation') f.installation.enabled = false;
+  if (invalid === 'recipient') f.state.bound = false;
+  if (invalid === 'connection') f.connection.enabled = false;
+  f.pump(); await f.send(); await f.send();
+  expect(f.starts).toEqual([]); expect(f.outcome(s)?.reason).toBe(`binding_invalid:${invalid === 'installation' ? 'installation_inactive' : invalid === 'recipient' ? 'recipient_unbound' : 'connection_disabled'}`);
+});
+
+test('fake DingTalk rejection is terminal across pump restart; no retry, OTO or batch send', async () => {
+  const f = fixture(), s = await f.create(); await f.occur(s); f.state.reject = true;
+  const p = f.pump(); await f.send(); await f.send(); p.stop(); f.pump(); await f.send();
+  expect(f.starts).toHaveLength(1); expect(f.updates).toEqual([]); expect(f.plain).toEqual([]);
+  expect(f.outcome(s)?.reason).toBe('send_rejected:send_rejected');
+});
+
+test.each(['pause', 'delete'] as const)('%s blocks an already queued occurrence at admission and an admitted one at send', async action => {
+  for (const queued of [false, true]) {
+    const f = fixture(), s = await f.create(); await f.occur(s, queued);
+    await f.run(`schedule_${action}`, { schedule_id: s.scheduleId, expected_revision: 1 });
+    await f.c.tick(); f.pump(); await f.send();
+    expect(f.starts).toEqual([]); if (queued) expect(f.admissions).toEqual([]);
+  }
+});
+
+test('pause during card creation fences the awaited final update', async () => {
+  const f = fixture(), s = await f.create(); await f.occur(s); const gate = Promise.withResolvers<void>(); f.state.gate = gate.promise;
+  f.pump(); await f.send(); expect(f.starts).toHaveLength(1);
+  await f.run('schedule_pause', { schedule_id: s.scheduleId, expected_revision: 1 }); gate.resolve(); await flush();
+  expect(f.updates).toEqual([]); expect(f.outcome(s)?.reason).toBe('binding_invalid:schedule_changed');
+});
+
+test('destination can change conversation → task page → conversation; stores reopen with binding intact', async () => {
+  const f = fixture(), s = await f.create();
+  await f.run('schedule_update', { schedule_id: s.scheduleId, expected_revision: 1, patch: { destination: 'task_page' } });
+  expect(f.store.get(A, s.scheduleId)?.destination).toEqual({ kind: 'task_page' });
+  await f.run('schedule_update', { schedule_id: s.scheduleId, expected_revision: 2, patch: { destination: 'conversation' } });
+  f.restart(); const restored = f.store.get(A, s.scheduleId)!;
+  await f.occur(restored); f.pump(); await f.send();
+  expect(f.starts).toHaveLength(1); expect(f.outcome(restored)?.deliveryOutcome).toBe('delivered');
+});
+
+test.each(['web', 'workbench', 'routine'] as const)('%s cannot choose conversation and receives supported destinations', async provider => {
+  const f = fixture();
+  const req = { ...f.request, source: { provider, connectionScope: provider, conversationId: A, messageId: 'message' } };
+  await expect(f.run('schedule_create', { message: 'm', schedule: { kind: 'interval', everySeconds: 900 }, destination: 'conversation' }, A, req)).rejects.toMatchObject({
+    code: 'self_destination_unsupported', details: { reason: 'no_conversation_source', supported: ['task_page'] },
+  });
+});
+
+test('legacy conversation and scheduled conversation have separate unsupported reasons', async () => {
+  const f = fixture();
+  const legacy = { ...f.request, source: { ...f.request.source, installation: { installationId: 'installation', hostAccountId: A } } };
+  await expect(runScheduleOperation({ store: f.store, conversations: f.conversations, request: legacy, userId: A, requestId: 'legacy', operation: 'schedule_create', args: { message: 'm', schedule: {}, destination: 'conversation' }, now: NOW })).rejects.toMatchObject({
+    code: 'self_destination_unsupported', details: { reason: 'legacy_source', supported: ['task_page'] },
+  });
+  const scheduled = { ...f.request, source: { ...f.request.source, schedule: { scheduleId: randomUUID(), scheduledFor: NOW, userId: A } } };
+  await expect(runScheduleOperation({ store: f.store, conversations: f.conversations, request: scheduled, userId: A, requestId: 'scheduled', operation: 'schedule_create', args: { message: 'm', schedule: {}, destination: 'conversation' }, now: NOW })).rejects.toMatchObject({
+    code: 'self_destination_unsupported', details: { reason: 'scheduled_run', supported: ['task_page'] },
+  });
+});
+
+test('group ownership is rechecked for changes that keep posting; the owner can always pause, delete or move to the task page', async () => {
+  const f = fixture('group'), s = await f.create();
+  expect(f.conversations.availability(f.request, A).scheduleConversationKind).toBe('group');
+  expect(f.conversations.availability(f.submitOrigin(B), B)).toMatchObject({ scheduleConversationKind: null, scheduleConversationReason: 'not_shared_identity_owner' });
+  f.installation.shareSourceAccountId = B;
+  for (const [operation, args] of [['schedule_update', { patch: { message: 'changed' } }], ['schedule_resume', {}]] as const) {
+    await expect(f.run(operation, { schedule_id: s.scheduleId, expected_revision: 1, ...args })).rejects.toMatchObject({ code: 'self_schedule_forbidden', details: { reason: 'not_shared_identity_owner' } });
+  }
+  expect(f.store.get(A, s.scheduleId)?.revision).toBe(1);
+  await f.run('schedule_pause', { schedule_id: s.scheduleId, expected_revision: 1 });
+  await f.run('schedule_update', { schedule_id: s.scheduleId, expected_revision: 2, patch: { destination: 'task_page' } });
+  expect(f.store.get(A, s.scheduleId)?.destination).toEqual({ kind: 'task_page' });
+  await f.run('schedule_delete', { schedule_id: s.scheduleId, expected_revision: 3 });
+  expect(f.store.get(A, s.scheduleId)).toBeNull();
+});
+
+test.each(['installation', 'recipient', 'connection'] as const)('%s invalid before occurrence creates no conversation intake and records fallback once', async invalid => {
+  const f = fixture(), s = await f.create();
+  if (invalid === 'installation') f.installation.enabled = false;
+  if (invalid === 'recipient') f.state.bound = false;
+  if (invalid === 'connection') f.connection.enabled = false;
+  expect(await f.occur(s)).toBeNull();
+  expect(await f.occur(s)).toBeNull();
+  expect(f.admissions).toEqual([]);
+  expect(f.outcome(s)?.deliveryOutcome).toMatch(/^fallback:binding_invalid:/);
+});
+
+test('uncertain card send after store restart never retries the occurrence', async () => {
+  const f = fixture(), s = await f.create(); const intake = await f.occur(s);
+  expect(f.store.beginSend(s.scheduleId, s.nextRunAt!, 'uncertain-before-crash')).toBe(true);
+  f.restart(); f.pump(); await f.send(); await f.send();
+  expect(f.starts).toEqual([]); expect(f.updates).toEqual([]); expect(f.plain).toEqual([]);
+  expect(f.outcome(s)?.reason).toBe('send_rejected:send_uncertain');
+  expect(f.ledger.getIntake(intake!.intakeId)?.requestId).toBe(intake!.requestId);
+});
+
+test('pause and resume cannot revive an already cancelled occurrence or duplicate its fallback trace', async () => {
+  const f = fixture(), s = await f.create(); await f.occur(s);
+  await f.run('schedule_pause', { schedule_id: s.scheduleId, expected_revision: 1 });
+  await f.run('schedule_resume', { schedule_id: s.scheduleId, expected_revision: 2 });
+  f.pump(); await f.send(); await f.send();
+  expect(f.starts).toEqual([]); expect(f.outcome(s)?.reason).toBe('binding_invalid:schedule_changed');
+  expect(f.traces.filter((trace: any) => trace.outcome === 'fallback:binding_invalid:schedule_changed')).toHaveLength(1);
+});
+
+async function fakeDingTalk(f: ReturnType<typeof fixture>, gate?: Promise<void>) {
+  const cards: unknown[] = [], deliveries: unknown[] = [], updates: unknown[] = [], forbidden: string[] = [];
+  const never = async (path: string): Promise<never> => { forbidden.push(path); throw new Error(`Forbidden fake send: ${path}`); };
+  const api: DingTalkOpenApiPort = {
+    sendDirect: () => never('OTO/batchSend'), sendGroup: () => never('group plain text'), sendFileMessage: () => never('file'),
+    sendFinalizedCard: () => never('finalized fallback'), uploadMedia: () => never('upload'),
+    replyEmotion: () => never('reaction'), recallEmotion: () => never('reaction'), updateCardParams: () => never('params'),
+    createStream: () => never('legacy stream'),
+    createTaskCard: async input => { cards.push(input); if (gate) await gate; return { outTrackId: input.streamId, created: true }; },
+    deliverTaskCard: async input => { deliveries.push(input); return input.streamId; },
+    updateStream: async input => { updates.push(input); },
+  };
+  const client = { connected: true, reconnecting: false, registerCallbackListener() { return this; }, registerAllEventListener() { return this; },
+    connect: async () => {}, disconnect: () => {}, socketCallBackResponse: () => {}, getAccessToken: async () => 'fake-token' };
+  const adapter = new DingTalkAdapter({ credentials: { getDingTalkSecret: () => ({ value: 'fake-secret', generation: 1 }) },
+    acceptInbound: async () => { throw new Error('No live ingress'); }, clientFactory: () => client, accessTokenFetcher: async () => 'fake-token', openApi: api,
+    streamDeliveryAllowed: id => { const record = f.ledger.streamRecord(id); return record !== null && scheduleStreamFence(f.conversations).allowed(record); },
+  });
+  await adapter.connect({ ...f.connection, robotCode: 'fake-robot', secretRef: 'fake-secret', secretGeneration: 1, revision: 1,
+    streamingCardTemplateId: 'template', codingCardTemplateId: 'template', streamingCardContentKey: 'content', reactionEmoji: null } as ChannelConnection);
+  cleanups.push(() => { void adapter.disconnect('connection'); });
+  f.pump({ capabilities: () => ({ ...adapter.capabilities('connection'), isolatesStaleUpdates: true }),
+    startStream: input => adapter.startStream(input), updateStream: input => adapter.updateStream(input), sendFinalized: input => adapter.sendFinalized(input) });
+  return { cards, deliveries, updates, forbidden };
+}
+
+test.each(['direct', 'group'] as const)('%s scheduled delivery uses the real adapter AI-card API and never OTO/batchSend', async kind => {
+  const f = fixture(kind), s = await f.create(); await f.occur(s);
+  const fake = await fakeDingTalk(f); await f.send(); await f.send();
+  expect(fake.cards).toHaveLength(1); expect(fake.deliveries).toHaveLength(1); expect(fake.updates).toHaveLength(1);
+  expect(fake.deliveries[0]).toMatchObject({ streamId: f.ledger.findScheduleIntake(s.scheduleId, s.nextRunAt!)!.intakeId,
+    robotCode: 'fake-robot', ...(kind === 'direct' ? { userId: 'staff-a' } : { groupConversationId: 'conversation-1234' }) });
+  expect(fake.forbidden).toEqual([]); expect(f.outcome(s)?.deliveryOutcome).toBe('delivered');
+});
+
+test.each(['pause', 'delete'] as const)('%s while DingTalk creates the card prevents its subsequent delivery', async action => {
+  const f = fixture(), s = await f.create(); await f.occur(s); const gate = Promise.withResolvers<void>();
+  const fake = await fakeDingTalk(f, gate.promise); await f.send(); expect(fake.cards).toHaveLength(1);
+  await f.run(`schedule_${action}`, { schedule_id: s.scheduleId, expected_revision: 1 }); gate.resolve(); await f.send();
+  expect(fake.deliveries).toEqual([]); expect(fake.updates).toEqual([]); expect(fake.forbidden).toEqual([]);
+  // Deleted schedules are hidden from the public history API; the durable occurrence still carries its cancellation.
+  expect(f.store.occurrence(s.scheduleId, s.nextRunAt!)?.deliveryOutcome).toBe('fallback:binding_invalid:schedule_changed');
+});

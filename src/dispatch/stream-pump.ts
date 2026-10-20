@@ -1,3 +1,4 @@
+import type { scheduleStreamFence } from "../accounts/personal-tools/schedule-conversation.ts";
 import type { ReplyWindow } from "./personal-reply-reaction.ts";
 import { cardPage, cardStartSeq } from "../accounts/personal-tools/run-events/card-segment.ts";
 import { failureText } from "../accounts/personal-tools/channel-messages.ts";
@@ -8,7 +9,7 @@ import type {
   StreamRecordView,
 } from "../accounts/personal-tools/channel-ledger.ts";
 import type { ReadPage } from "../accounts/personal-tools/run-events/log-store.ts";
-import { STAGE_TEXT, STATUS_TEXT, type StageCode, type StatusCode } from "../accounts/personal-tools/run-events/model.ts";
+import { STATUS_TEXT, type StatusCode } from "../accounts/personal-tools/run-events/model.ts";
 import {
   eventAudience,
   type VisibilityFacts,
@@ -30,7 +31,36 @@ export const PROGRESS_UNAVAILABLE_TEXT = "进度暂不可用，任务状态与�
 const OWNER = "stream-delivery-pump";
 const DEFAULT_THROTTLE_MS = 1000;
 const DEFAULT_UPDATE_TIMEOUT_MS = 5000;
-const CARD_BODY_LIMIT = 2000;
+export const GROUP_PROGRESS_LIMIT = 10;
+export const GROUP_PROGRESS_ITEM_CHARS = 120;
+
+/** Split progress commits on newlines, keep the newest ten non-empty lines, and cap each line. */
+export function groupProgressLines(texts: readonly string[]): string[] {
+  const lines: string[] = [];
+  for (const text of texts) {
+    for (const raw of text.split(/\r?\n/u)) {
+      const line = raw.replace(/[^\S\n]+/gu, " ").trim();
+      if (line !== "") lines.push(line);
+    }
+  }
+  const kept: string[] = [];
+  const seen = new Set<string>();
+  for (let index = lines.length - 1; index >= 0 && kept.length < GROUP_PROGRESS_LIMIT; index -= 1) {
+    const line = lines[index]!;
+    if (seen.has(line)) continue;
+    seen.add(line);
+    const clipped = line.length > GROUP_PROGRESS_ITEM_CHARS ? `${line.slice(0, GROUP_PROGRESS_ITEM_CHARS - 1)}…` : line;
+    kept.push(clipped);
+  }
+  kept.reverse();
+  return kept;
+}
+
+export function formatGroupProgress(texts: readonly string[]): string {
+  const lines = groupProgressLines(texts);
+  if (lines.length === 0) return "";
+  return `执行进展（最近 ${lines.length} 条）\n${lines.map(line => `- ${line}`).join("\n")}`;
+}
 const PREVIEW_THROTTLE_MS = 250;
 const PREVIEW_TITLE = "任务回复";
 
@@ -65,6 +95,7 @@ export interface StreamTraceStep {
 }
 
 export interface StreamDeliveryPumpPorts {
+  scheduleFence?: ReturnType<typeof scheduleStreamFence>;
   ledger: StreamLedgerPort;
   log: RunEventLogProjection;
   send: StreamSendPort;
@@ -74,6 +105,7 @@ export interface StreamDeliveryPumpPorts {
   updateTimeoutMs?: number;
   consoleUrl?: string;
   taskUrl?: (streamId: string) => string;
+  taskId?: (streamId: string) => string | null;
   trace?: (step: StreamTraceStep) => void;
   /**
    * True for a stream that is only a live preview of the answer text (a workbench conversation). Such a stream sends the current
@@ -92,6 +124,7 @@ export function buildCardPayload(input: {
   stageText: string;
   statusText?: string;
   question?: string | null;
+  separateParagraphs?: boolean;
 }): string {
   const lines: string[] = [];
   if (input.statusText !== undefined && input.statusText !== "") lines.push(input.statusText);
@@ -99,13 +132,13 @@ export function buildCardPayload(input: {
   if (input.question !== undefined && input.question !== null && input.question.trim() !== "") lines.push(input.question);
   if (input.degraded) {
     lines.push(PROGRESS_UNAVAILABLE_TEXT);
-    return lines.join("\n");
+    return lines.join(input.separateParagraphs ? "\n\n" : "\n");
   }
   for (const paragraph of input.committed) {
     if (paragraph.trim() !== "") lines.push(paragraph);
   }
   if (input.candidate !== null && input.candidate.trim() !== "") lines.push(input.candidate);
-  return lines.join("\n");
+  return lines.join(input.separateParagraphs ? "\n\n" : "\n");
 }
 
 interface InflightSend {
@@ -115,6 +148,7 @@ interface InflightSend {
 }
 
 export class StreamDeliveryPump {
+  readonly #scheduleFence: StreamDeliveryPumpPorts["scheduleFence"];
   readonly #ledger: StreamLedgerPort;
   readonly #log: RunEventLogProjection;
   readonly #send: StreamSendPort;
@@ -124,6 +158,7 @@ export class StreamDeliveryPump {
   readonly #updateTimeoutMs: number;
   readonly #consoleUrl: string;
   readonly #taskUrl: ((streamId: string) => string) | undefined;
+  readonly #taskId: StreamDeliveryPumpPorts["taskId"];
   readonly #tracePort: ((step: StreamTraceStep) => void) | undefined;
   readonly #preview: ((record: StreamRecordView) => boolean) | undefined;
   readonly #previewThrottleMs: number;
@@ -147,6 +182,7 @@ export class StreamDeliveryPump {
   #cursor = 0;
 
   constructor(ports: StreamDeliveryPumpPorts) {
+    this.#scheduleFence = ports.scheduleFence;
     this.#ledger = ports.ledger;
     this.#log = ports.log;
     this.#send = ports.send;
@@ -156,6 +192,7 @@ export class StreamDeliveryPump {
     this.#updateTimeoutMs = ports.updateTimeoutMs ?? DEFAULT_UPDATE_TIMEOUT_MS;
     this.#consoleUrl = ports.consoleUrl ?? "/";
     this.#taskUrl = ports.taskUrl;
+    this.#taskId = ports.taskId;
     this.#tracePort = ports.trace;
     this.#preview = ports.preview;
     this.#replyStarted = ports.replyStarted;
@@ -214,6 +251,7 @@ export class StreamDeliveryPump {
   #tickStream(streamId: string, now: number): void {
     const record = this.#ledger.streamRecord(streamId);
     if (record === null || record.mode !== "streaming") return;
+    if (this.#scheduleFence?.matches(record) && !this.#scheduleFence.allowed(record)) return;
     if (this.#quarantined.has(streamId) || record.fallbackState === "required" || record.fallbackState === "sent") {
       if (record.terminalVersion !== null && record.fallbackState !== "sent" && !this.#fallbackSent.has(streamId)) void this.#sendFallback(streamId, record.terminalVersion);
       return;
@@ -266,7 +304,7 @@ export class StreamDeliveryPump {
     const hasReply = card?.hasReply ?? false;
     if (preview) { this.#lastPreview.set(streamId, text); this.#lastUpdateAt.set(streamId, now); }
     if (!created) {
-      const create = this.#send.startStream({
+      const create = this.#scheduledSend(record, `${claim.version}:create`, false, () => this.#send.startStream({
         target: this.#target(record),
         streamId,
         templateId: "run-event-card",
@@ -274,16 +312,16 @@ export class StreamDeliveryPump {
         content: text,
         title: preview ? PREVIEW_TITLE : "任务进度",
         feedbackEnabled: false,
-      });
+      }));
       const finalizedCreate = claim.terminal ? create.then(async receipt => {
         if (this.#generation.get(streamId) !== gen) return receipt;
-        return await this.#send.updateStream({ connectionId: record.connectionId, streamId,
-          operationId: stableOperationId(streamId, claim.version), contentKey: "content", content: text, full: true, final: true, error: !preview && this.#terminalError(record) }) ?? receipt;
+        return await this.#scheduledSend(record, `${claim.version}:final`, true, () => this.#send.updateStream({ connectionId: record.connectionId, streamId,
+          operationId: stableOperationId(streamId, claim.version), contentKey: "content", content: text, full: true, final: true, error: !preview && this.#terminalError(record) })) ?? receipt;
       }) : create;
       void this.#deliver(streamId, claim, gen, finalizedCreate, "created", hasReply, record);
     } else {
       this.#lastUpdateAt.set(streamId, now);
-      void this.#deliver(streamId, claim, gen, this.#send.updateStream({
+      void this.#deliver(streamId, claim, gen, this.#scheduledSend(record, `${claim.version}:update`, claim.terminal, () => this.#send.updateStream({
         connectionId: record.connectionId,
         streamId,
         operationId: stableOperationId(streamId, claim.version),
@@ -292,8 +330,24 @@ export class StreamDeliveryPump {
         full: true,
         final: claim.terminal,
         error: !preview && claim.terminal && this.#terminalError(record),
-      }), "updated", hasReply, record);
+      })), "updated", hasReply, record);
     }
+  }
+
+  #scheduledSend<T>(record: StreamRecordView, key: string, terminal: boolean, send: () => Promise<T>): Promise<T> {
+    const fence = this.#scheduleFence;
+    if (!fence?.matches(record)) return send();
+    const sendKey = `${record.streamId}:${key}`;
+    return (async () => {
+      if (!fence.before(record, sendKey)) throw new Error("schedule_delivery_stopped");
+      try {
+        const receipt = await send();
+        // A question ends a card segment, but the occurrence is delivered only when the task itself ends.
+        const taskEnded = terminal && this.#cardPage(record).events.some(e => e.event.kind === "terminal");
+        fence.sent(record, sendKey, taskEnded);
+        return receipt;
+      } catch (error) { fence.failed(record, channelDeliveryCode(error) ?? "send_rejected"); throw error; }
+    })();
   }
 
   async #deliver(
@@ -323,6 +377,11 @@ export class StreamDeliveryPump {
       const code = channelDeliveryCode(error);
       this.#trace({ kind: "channel.stream_send_failed", title: "任务卡片投递失败", detail: { stream_id: streamId, error_code: code ?? "send_rejected" }, level: "error" });
       this.#inflight.delete(streamId);
+      if (this.#scheduleFence?.matches(record)) {
+        this.#scheduleFence.failed(record, code ?? "send_rejected");
+        this.#ledger.settleStreamSend(OWNER, streamId, claim.version, { status: "failed", errorCode: "send_rejected" });
+        return;
+      }
       if (code === undefined) {
         const retries = (this.#retries.get(streamId) ?? 0) + 1;
         this.#retries.set(streamId, retries);
@@ -351,6 +410,7 @@ export class StreamDeliveryPump {
     if (this.#fallbackInflight.has(streamId) || this.#fallbackSent.has(streamId)) return;
     const record = this.#ledger.streamRecord(streamId);
     if (record === null || record.terminalVersion === null || record.terminalVersion !== version || record.fallbackState === "sent") return;
+    if (this.#scheduleFence?.matches(record)) { this.#scheduleFence.failed(record, "card_unavailable"); return; }
     this.#fallbackInflight.add(streamId);
     try {
       // A previous send or receipt write can have failed before releasing its claim.
@@ -373,6 +433,13 @@ export class StreamDeliveryPump {
   }
 
   async #staleTimeout(streamId: string, inflight: InflightSend, record: StreamRecordView): Promise<void> {
+    if (this.#scheduleFence?.matches(record)) {
+      this.#scheduleFence.failed(record, "send_timeout");
+      this.#generation.set(streamId, (this.#generation.get(streamId) ?? 0) + 1);
+      this.#inflight.delete(streamId);
+      this.#ledger.settleStreamSend(OWNER, streamId, inflight.version, { status: "failed", errorCode: "send_rejected" });
+      return;
+    }
     this.#trace({ kind: "channel.stream_timeout", title: "任务卡片投递超时", detail: { stream_id: streamId, error_code: "send_timeout" }, level: "warn" });
     // A preview update replaces the whole text, so a late one is harmless: retry without asking the channel.
     const isolatesStaleUpdates = this.#isPreview(record) || this.#send.capabilities(record.connectionId).isolatesStaleUpdates;
@@ -388,6 +455,13 @@ export class StreamDeliveryPump {
     this.#quarantine(streamId, { streamId, version: record.terminalVersion ?? inflight.version, mode: record.mode, degraded: true, terminal: record.terminalVersion !== null });
   }
 
+  #historyLink(record: StreamRecordView): string {
+    const url = this.#taskUrl?.(record.streamId) ?? `${this.#consoleUrl}#tasks/${encodeURIComponent(record.intakeId)}`;
+    // A relative link works in Console but cannot be opened from a channel card.
+    if (!/^https?:\/\//u.test(url)) return "\n\n查看完整执行过程：请打开 Console「我的任务」。";
+    return `\n\n[查看完整执行过程](${url})`;
+  }
+
   async #fallback(streamId: string): Promise<SendReceipt | null> {
     const record = this.#ledger.streamRecord(streamId);
     if (record === null) return null;
@@ -395,12 +469,12 @@ export class StreamDeliveryPump {
     if (this.#isPreview(record)) return { providerMessageId: `${streamId}:preview`, mode: "proactive" };
     let bodyAllowed = false;
     let questionAllowed = false;
-    const question = this.#cardPage(record).events.find(e => e.event.kind === "question")?.event;
+    const page = this.#cardPage(record);
+    const question = record.conversationKind === "group" && page.events.some(e => e.event.kind === "terminal") ? undefined : page.events.find(e => e.event.kind === "question")?.event;
     try {
       const facts = this.#visibility(streamId);
       questionAllowed = !this.#bodyBlocked(streamId, facts) && question?.kind === "question" && eventAudience(question, facts) !== null;
-      bodyAllowed = !this.#bodyBlocked(streamId, facts) && (eventAudience({ kind: "body.commit", outputId: "o", text: "" }, facts) !== null
-        || (facts.publicGroupResult === true && !facts.tainted));
+      bodyAllowed = this.#committedAllowed(record, facts, this.#bodyBlocked(streamId, facts), record.terminalVersion !== null);
     } catch {
       this.#trace({
         kind: "channel.stream_fallback_visibility_failed",
@@ -409,9 +483,10 @@ export class StreamDeliveryPump {
         level: "warn",
       });
     }
-    const body = [bodyAllowed ? this.#cardFinalBody(record) : null, questionAllowed && question?.kind === "question" ? question.text : null].filter(Boolean).join("\n");
-    const clean = DEFAULT_PUBLIC_PATH_POLICY.sanitize(`${this.#terminalText(record)}\n${body === null || body.trim() === "" ? PROGRESS_UNAVAILABLE_TEXT : body}`);
-    const text = clean.length <= CARD_BODY_LIMIT ? clean : `${this.#terminalText(record)}\n${clean.slice(-CARD_BODY_LIMIT)}\n全文：${this.#taskUrl?.(streamId) ?? `${this.#consoleUrl}#tasks/${encodeURIComponent(record.intakeId)}`}`;
+    const finalBody = this.#cardFinalBody(record);
+    const body = [bodyAllowed ? finalBody : record.conversationKind === "group" && finalBody?.trim() ? "结果仅向发起人提供，请查看私聊或控制台。" : null, questionAllowed && question?.kind === "question" ? question.text : null].filter(Boolean).join("\n");
+    const clean = DEFAULT_PUBLIC_PATH_POLICY.sanitize(`${this.#terminalText(record)}\n${body === null || body.trim() === "" ? record.conversationKind === "group" && record.terminalVersion !== null ? "请在 Console 查看执行轨迹。" : PROGRESS_UNAVAILABLE_TEXT : body}`) + (record.conversationKind === "group" && record.terminalVersion !== null ? this.#historyLink(record) : "");
+    const text = clean;
     try {
       return await this.#send.sendFinalized({
         target: this.#target(record),
@@ -477,11 +552,15 @@ export class StreamDeliveryPump {
   }
 
   #cardPage(record: StreamRecordView): ReadPage {
-    return this.#isPreview(record) ? this.#tailPage(record.intakeId)
+    return this.#isPreview(record) || record.conversationKind === "group" ? this.#tailPage(record.intakeId)
       : cardPage(this.#tailPage(record.intakeId), record.intakeId, record.streamId);
   }
 
   #cardFinalBody(record: StreamRecordView): string | null {
+    if (record.conversationKind === "group") {
+      const terminal = this.#cardPage(record).events.findLast(e => e.event.kind === "terminal")?.event;
+      return terminal?.kind === "terminal" && terminal.resultOutputId !== undefined ? this.#log.finalBody(record.intakeId) : null;
+    }
     const page = this.#cardPage(record);
     const question = page.events.some(e => e.event.kind === "question");
     if (!question && cardStartSeq(record.intakeId, record.streamId) === 0) return this.#log.finalBody(record.intakeId);
@@ -502,8 +581,8 @@ export class StreamDeliveryPump {
   #terminalText(record: StreamRecordView): string {
     const event = this.#cardPage(record).events.findLast(e => e.event.kind === "terminal")?.event;
     const code = this.#terminalCode(record);
-    if (this.#cardPage(record).events.some(e => e.event.kind === "question")) return STATUS_TEXT.waiting_input;
-    if (event?.kind === "terminal" && event.reasonCode && code !== "completed") return failureText(event.reasonCode, record.intakeId.slice(0, 8));
+    if (record.conversationKind !== "group" && this.#cardPage(record).events.some(e => e.event.kind === "question")) return STATUS_TEXT.waiting_input;
+    if (event?.kind === "terminal" && event.reasonCode && code !== "completed") return failureText(event.reasonCode, (this.#taskId?.(record.streamId) ?? record.intakeId).slice(0, 8)) + (event.modelFailureLine ? `\n${event.modelFailureLine}` : "");
     return code === null ? "任务已结束" : code === "completed" ? "本轮运行已结束" : code === "cancelled" ? "任务已取消" : code === "not_started" ? "任务未开始"
       : code === "stream_lost" ? "进度记录已中断" : code === "partial" ? "任务未完成" : "任务失败";
   }
@@ -535,29 +614,44 @@ export class StreamDeliveryPump {
     return text.length <= CHANNEL_OUTBOX_BODY_MAX_CHARS ? text : text.slice(-CHANNEL_OUTBOX_BODY_MAX_CHARS);
   }
 
+  #committedAllowed(record: StreamRecordView, facts: VisibilityFacts, blocked: boolean, terminal: boolean): boolean {
+    if (blocked) return false;
+    if (record.conversationKind === "group") return (terminal || facts.publicGroupResult === true) && facts.conversationKind === "group" && !facts.tainted && facts.approvalActive;
+    return eventAudience({ kind: "body.commit", outputId: "o", text: "" }, facts) !== null;
+  }
+
   #cardContent(record: StreamRecordView, claim: StreamClaimView, facts: VisibilityFacts, blocked: boolean): { text: string; hasReply: boolean } {
     const page = this.#cardPage(record);
     const logMissing = page.expired || page.events.length === 0;
     const committed: string[] = [];
+    const progressById = new Map<string, string>();
     let candidate: string | null = null;
-    let stage: StageCode | null = null;
     let status: StatusCode | null = null;
     let question: string | null = null;
     for (const logged of page.events) {
       const event = logged.event;
-      if (event.kind === "stage") stage = event.code;
-      else if (event.kind === "status") { status = event.code; if (event.code === "running") question = null; }
+      if (event.kind === "status") { status = event.code; if (event.code === "running") question = null; }
       else if (event.kind === "question") { question = event.text; status = "waiting_input"; }
     }
     if (claim.terminal) {
+      if (record.conversationKind === "group" && page.events.some(e => e.event.kind === "terminal")) question = null;
       const final = this.#cardFinalBody(record);
       if (final !== null && final.trim() !== "") committed.push(final);
     } else {
       for (const logged of page.events) {
         const event = logged.event;
         if (event.kind === "body.commit") {
-          committed.push(event.text);
+          if (event.purpose === "progress") {
+            if (event.text.trim() !== "") { progressById.delete(event.outputId); progressById.set(event.outputId, event.text); }
+            if (record.conversationKind === "group") committed.length = 0;
+          } else {
+            if (record.conversationKind === "group") committed.length = 0;
+            committed.push(event.text);
+          }
           candidate = null;
+        } else if (event.kind === "body.start") {
+          candidate = "";
+          if (record.conversationKind === "group") committed.length = 0;
         } else if (event.kind === "body.delta") {
           candidate = `${candidate ?? ""}${event.delta}`;
         } else if (event.kind === "body.reset") {
@@ -565,25 +659,29 @@ export class StreamDeliveryPump {
         }
       }
     }
-    const allowsCommitted = !blocked && (eventAudience({ kind: "body.commit", outputId: "o", text: "" }, facts) !== null
-      || (claim.terminal && facts.publicGroupResult === true && !facts.tainted));
-    const allowsCandidate = !blocked && eventAudience({ kind: "body.delta", outputId: "o", delta: "" }, facts) !== null;
+    const allowsCommitted = this.#committedAllowed(record, facts, blocked, claim.terminal);
+    const allowsCandidate = record.conversationKind === "group" ? allowsCommitted : !blocked && eventAudience({ kind: "body.delta", outputId: "o", delta: "" }, facts) !== null;
     const allowsQuestion = !blocked && question !== null && eventAudience({ kind: "question", text: question }, facts) !== null;
     const degraded = claim.degraded || (logMissing && !claim.terminal);
     const hasReply = claim.terminal || allowsQuestion || (!degraded && (
       (allowsCommitted && committed.some(text => text.trim() !== "")) || (allowsCandidate && candidate !== null && candidate.trim() !== "")
     ));
+    const answerVisible = (allowsCommitted && committed.some(text => text.trim() !== "")) || (allowsCandidate && candidate !== null && candidate.trim() !== "");
+    const groupReply = record.conversationKind === "group" && answerVisible;
+    const progressText = !claim.terminal && allowsCommitted && !answerVisible ? formatGroupProgress([...progressById.values()]) : "";
     const payload = buildCardPayload({
-      committed: allowsCommitted ? committed : [],
+      separateParagraphs: record.conversationKind === "group",
+      committed: allowsCommitted ? [...(progressText ? [progressText] : []), ...committed] : [],
       candidate: allowsCandidate ? candidate : null,
       degraded,
-      stageText: claim.terminal || stage === null || (status !== null && status !== "running" && status !== "received") ? "" : STAGE_TEXT[stage],
-      statusText: claim.terminal ? this.#terminalText(record) : status === null ? "" : STATUS_TEXT[status],
+      stageText: "",
+      statusText: groupReply && (!claim.terminal || page.events.some(e=>e.event.kind === "terminal" && e.event.code === "completed")) ? "" : claim.terminal ? `${this.#terminalText(record)}${record.conversationKind === "group" && !allowsCommitted && committed.length > 0 ? "\n结果仅向发起人提供，请查看私聊或控制台。" : ""}` : status === null ? "" : `${STATUS_TEXT[status]}${record.conversationKind === "group" && (status === "waiting_approval" || (status === "waiting_input" && !allowsQuestion)) ? "\n请发起人查看私聊或控制台处理。" : ""}`,
       question: allowsQuestion ? question : null,
     });
-    const heartbeat = !claim.terminal && facts.publicGroupResult === true ? `\n状态更新：${new Date(this.#now()).toLocaleTimeString("zh-CN", { hour12: false })}` : "";
-    const clean = DEFAULT_PUBLIC_PATH_POLICY.sanitize(`${payload}${heartbeat}`);
-    if (clean.length <= CARD_BODY_LIMIT) return { text: clean, hasReply };
-    return { hasReply, text: `${claim.terminal ? `${this.#terminalText(record)}\n` : ""}${clean.slice(-CARD_BODY_LIMIT)}\n全文：${this.#taskUrl?.(record.streamId) ?? `${this.#consoleUrl}#tasks/${encodeURIComponent(record.intakeId)}`}` };
+    const history = record.conversationKind === "group" && claim.terminal ? this.#historyLink(record) : "";
+    const clean = DEFAULT_PUBLIC_PATH_POLICY.sanitize(payload) + history;
+    // The progress window is bounded above; the answer is never a lossy tail preview.
+    // Provider rejection must enter the existing delivery fallback/retry path.
+    return { text: clean, hasReply };
   }
 }

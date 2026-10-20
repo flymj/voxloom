@@ -1,5 +1,6 @@
 import type { FeatureContext, FeaturePage } from "../types.ts";
 import { button, el, note, status } from "../../ui/dom.ts";
+import { featureOn } from "../../core/features.ts";
 
 const nextActions = {
   create_agent: ["创建 Agent", "#agents/new", "先定义 Agent 的模型、指令与能力。"],
@@ -51,7 +52,7 @@ export function createOverviewPage(ctx: FeatureContext): FeaturePage {
     if (!data) { content.append(note("尚未取得概览；状态未知，不以零代替。")); return; }
     const summary = el("section", "panel detail-body");
     summary.append(el("h2", "", "运行状态"), note(`已启用 Agent：${data.agents.enabled} / ${data.agents.total}`), note(`活跃会话：${data.installations.active} / ${data.installations.total}`), note(`连接：${data.channels.enabled} / ${data.channels.total} 已启用 · 就绪 ${data.channels.ready} · 过期 ${data.channels.stale} · 停止 ${data.channels.stopped} · 连接中 ${data.channels.connecting} · 降级 ${data.channels.degraded}`), note(`待关注连接：${data.channels.needsAttention}`), note(`编程任务：${data.tasks.total}`), note(`通知失败：${data.notificationFailures}`));
-    for (const [state, count] of Object.entries(data.tasks.states)) summary.append(note(`${state}：${count}`));
+    if (featureOn("coding-pipeline")) for (const [state, count] of Object.entries(data.tasks.states)) summary.append(note(`${state}：${count}`));
     summary.append(navigate("查看会话", "#installations"), navigate("查看任务与投递", "#runs"));
     const next = el("section", "panel detail-body"), [label, target, description] = nextActions[data.nextAction];
     next.append(el("h2", "", "下一步"), note(description), navigate(label, target)); content.append(summary, next);

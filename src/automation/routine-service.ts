@@ -54,7 +54,7 @@ export class RoutineService {
   #agent(agentId: string) {
     const agent = this.#registry.getAgent(agentId);
     if (agent === null) throw new RoutineServiceError("not_found", "Agent 不存在。", 404);
-    if (!agent.enabled || agent.kind !== "local" || !agent.capabilityPacks.includes("assistant")) {
+    if (!agent.enabled || agent.kind !== "local") {
       throw new RoutineServiceError("agent_unavailable", "定时任务需要已启用的本地 assistant Agent。");
     }
     return agent;

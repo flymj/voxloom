@@ -161,7 +161,7 @@ test("public tool-turn commentary settles before the next turn and remains separ
   p.push(projectOutputEvent({kind:"accepted",outputId:"turn-2",sequence:5,occurredAt:2}));
   await p.flush();
   const events=sent.flatMap(batch=>batch.events);
-  expect(events).toContainEqual({kind:"body.commit",outputId:"turn-1",text:"已找到机器，接下来验证连接。"});
+  expect(events).toContainEqual({kind:"body.commit",outputId:"turn-1",text:"已找到机器，接下来验证连接。",purpose:"progress"});
   expect(events).toContainEqual({kind:"body.commit",outputId:"turn-2",text:"验证完成。"});
   expect(events).toContainEqual({kind:"stage",code:"reply_started"});
   expect(JSON.stringify(events)).not.toContain("NEVER_SHOW");

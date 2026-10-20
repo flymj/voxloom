@@ -4,6 +4,7 @@ import type {
   StaticCandidateRecord,
   WorkspaceStore,
 } from "../workspaces/workspace-store.ts";
+import { featureEnabled } from "../config/features.ts";
 import { tokenize } from "./tokenizer.ts";
 
 export interface KnowledgeRetrieverOptions {
@@ -13,6 +14,12 @@ export interface KnowledgeRetrieverOptions {
   now?: () => number;
   /** M4: the static knowledge section and the group-memory section search separately. */
   sources?: "all" | "static" | "dynamic";
+  /**
+   * M11: unconfirmed (observation / legacy_auto) dynamic rows. "exclude" drops
+   * them; "include" keeps them at UNCONFIRMED_MEMORY_WEIGHT. Omitted: follows
+   * the `memory-observation-retrieval` feature (default off).
+   */
+  unconfirmed?: "exclude" | "include";
 }
 
 /** Plan "注入契约": observation and legacy_auto entries rank below confirmed ones. */
@@ -55,6 +62,7 @@ export class KnowledgeRetriever {
   readonly #evidenceCharacters: number;
   readonly #now: () => number;
   readonly #sources: "all" | "static" | "dynamic";
+  readonly #unconfirmed: "exclude" | "include" | undefined;
 
   constructor(store: WorkspaceStore, options: KnowledgeRetrieverOptions = {}) {
     this.#store = store;
@@ -69,6 +77,7 @@ export class KnowledgeRetriever {
     );
     this.#now = options.now ?? Date.now;
     this.#sources = options.sources ?? "all";
+    this.#unconfirmed = options.unconfirmed;
   }
 
   /**
@@ -85,13 +94,16 @@ export class KnowledgeRetriever {
     if (!Number.isSafeInteger(now) || now < 0) throw new Error("knowledge clock is invalid");
     // Expired or non-active memory entries are filtered at read time (G1 (a)).
     const documentCount = Math.max(1, this.#store.activeStaticDocumentCount(now));
+    const includeUnconfirmed = (this.#unconfirmed ?? (featureEnabled("memory-observation-retrieval") ? "include" : "exclude")) === "include";
     const grouped = new Map<string, ScoredCandidate>();
     for (const row of this.#store.queryStaticCandidates(terms, now)) {
       const dynamic = row.segmentSet === "dynamic";
       if ((this.#sources === "static" && dynamic) || (this.#sources === "dynamic" && !dynamic)) continue;
+      const unconfirmed = dynamic && (row.memoryTier === "observation" || row.memoryTier === "legacy_auto");
+      if (unconfirmed && !includeUnconfirmed) continue;
       const key = `${row.bundleId}\0${row.segmentId}`;
       const current = grouped.get(key) ?? { candidate: row, score: 0 };
-      const weight = dynamic && (row.memoryTier === "observation" || row.memoryTier === "legacy_auto") ? UNCONFIRMED_MEMORY_WEIGHT : 1;
+      const weight = unconfirmed ? UNCONFIRMED_MEMORY_WEIGHT : 1;
       current.score += (Math.log((documentCount + 1) / (row.documentFrequency + 1)) + 1) * weight;
       grouped.set(key, current);
     }

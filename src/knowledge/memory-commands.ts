@@ -1,7 +1,7 @@
 import type { WorkspaceStore } from "../workspaces/workspace-store.ts";
 import type { MemoryAction, MemoryActionKind } from "./memory-actions.ts";
 import { MemoryLifecycleError, type MemoryActor } from "./memory-lifecycle.ts";
-import { classifyRemember, decideActivation, type InstallationKind, type MemoryRole } from "./memory-policy.ts";
+import { classifyRemember, decideActivation, type InstallationKind, type MemoryGovernance, type MemoryRole } from "./memory-policy.ts";
 
 /**
  * Group memory commands (plan 2.10.2 M2-e, M3) and member settings (M2-c).
@@ -24,6 +24,7 @@ const NOT_HANDLED: MemoryCommandResult = { handled: false, message: "", memoryRe
 const LANGUAGE: Record<string, "zh" | "en"> = { "中文": "zh", "英文": "en", "汉语": "zh", "英语": "en" };
 
 const FORBIDDEN_REPLY = "这条记忆由管理人或操作者确认，普通成员不能撤下或恢复。可以请管理人或操作者处理。";
+const PERMISSION_REPLY = "授权、权限或凭证类的内容不会被记住，授权需要在当下明确给出。";
 const PERSONAL_REPLY = "个人偏好不会在群里保存。可以用「设置我的回复语言 英文」这类指令设置回复语言。";
 
 export function handleMemoryCommand(store: WorkspaceStore, input: {
@@ -33,6 +34,13 @@ export function handleMemoryCommand(store: WorkspaceStore, input: {
   /** M3: the sender's memory role; defaults to an ordinary member. */
   role?: Exclude<MemoryRole, "operator">;
   installationKind?: InstallationKind;
+  /**
+   * Governance of the store; defaults to what the store itself says (a personal
+   * memory scope marker means "personal"). In personal governance the sender is
+   * taken as the owner when `role` is "steward" (the wiring passes it for the
+   * verified owner).
+   */
+  governance?: MemoryGovernance;
   /** The inbox of this command; its retained message is the source of `记住：`. */
   inboxId?: string;
   /** M3: current stewards, to tell steward-confirmed entries from member-confirmed ones. */
@@ -41,10 +49,12 @@ export function handleMemoryCommand(store: WorkspaceStore, input: {
   const command = input.text.normalize("NFKC").trim().replace(/[。！!]+$/u, "");
   const memory = store.memory();
   const role = input.role ?? "member";
-  const installationKind = input.installationKind ?? "group";
+  const governance: MemoryGovernance = input.governance ?? store.memoryScopeKind();
+  const installationKind = governance === "personal" ? "direct" : input.installationKind ?? "group";
   const member: MemoryActor = { actorId: input.senderId, role, via: "group", ...(input.stewards === undefined ? {} : { stewards: input.stewards }) };
 
-  if (/^查看群记忆$/u.test(command)) {
+  const personalStore = governance === "personal";
+  if (personalStore ? /^查看(个人|群)?记忆$/u.test(command) : /^查看群记忆$/u.test(command)) {
     const entries = memory.listVisible(input.now, ["active"]);
     const settings = memory.memberSettingsCount();
     const lines = entries.map(entry => `${entry.shortCode}：${entry.title}${entry.tier === "confirmed" ? "" : "（未经确认的观察）"}`);
@@ -52,8 +62,10 @@ export function handleMemoryCommand(store: WorkspaceStore, input: {
       handled: true,
       memoryRefs: entries.map(entry => entry.candidateId),
       message: [
-        entries.length === 0 ? "这个群目前没有生效的群记忆。" : `这个群目前有 ${entries.length} 条群记忆：\n${lines.join("\n")}`,
-        `成员个人设置：${settings} 条（不显示内容）。`,
+        personalStore
+          ? entries.length === 0 ? "你目前没有生效的个人记忆。" : `你目前有 ${entries.length} 条个人记忆：\n${lines.join("\n")}`
+          : entries.length === 0 ? "这个群目前没有生效的群记忆。" : `这个群目前有 ${entries.length} 条群记忆：\n${lines.join("\n")}`,
+        ...(personalStore && settings === 0 ? [] : [`成员个人设置：${settings} 条（不显示内容）。`]),
       ].join("\n"),
     };
   }
@@ -146,7 +158,7 @@ export function handleMemoryCommand(store: WorkspaceStore, input: {
     return {
       handled: true,
       memoryRefs: [],
-      message: `好的，之后我会用${language[1] === "英文" || language[1] === "英语" ? "英文" : "中文"}回复你。注意：群里其他人能从回复语言看出这项设置。发送「清除我的设置」可以随时删除。`,
+      message: `好的，之后我会用${language[1] === "英文" || language[1] === "英语" ? "英文" : "中文"}回复你。${personalStore ? "" : "注意：群里其他人能从回复语言看出这项设置。"}发送「清除我的设置」可以随时删除。`,
     };
   }
   if (/^清除我的设置$/u.test(command)) {
@@ -159,17 +171,17 @@ export function handleMemoryCommand(store: WorkspaceStore, input: {
   const remember = /^记住[:：]\s*([\s\S]+)$/u.exec(command);
   if (remember !== null) {
     const body = remember[1]!.trim();
-    const verdict = classifyRemember(body, installationKind);
+    const verdict = classifyRemember(body, installationKind, governance);
     if (verdict.kind === "member_setting") {
       memory.setMemberSetting(input.senderId, verdict.key, verdict.value, { ...member, role: "member" });
       return {
         handled: true,
         memoryRefs: [],
-        message: `已记为你的个人设置：用${verdict.value === "en" ? "英文" : "中文"}回复你。群里其他人能从回复语言看出这项设置。`,
+        message: `已记为你的个人设置：用${verdict.value === "en" ? "英文" : "中文"}回复你。${personalStore ? "" : "群里其他人能从回复语言看出这项设置。"}`,
       };
     }
     if (verdict.kind === "personal") return { handled: true, memoryRefs: [], message: PERSONAL_REPLY };
-    return rememberGroup(store, input, member, body, verdict.kind === "uncertain" ? verdict.reason : null);
+    return rememberGroup(store, { ...input, installationKind, governance }, member, body, verdict.kind === "uncertain" ? verdict.reason : null);
   }
   return NOT_HANDLED;
 }
@@ -197,7 +209,7 @@ function proposeFor(store: WorkspaceStore, kind: MemoryActionKind, candidateIds:
 
 function rememberGroup(
   store: WorkspaceStore,
-  input: { senderId: string; now: number; inboxId?: string; installationKind?: InstallationKind },
+  input: { senderId: string; now: number; inboxId?: string; installationKind?: InstallationKind; governance?: MemoryGovernance },
   actor: MemoryActor,
   body: string,
   /** Why the host rule holds it for a steward; null when it is a recognized group rule. */
@@ -208,8 +220,14 @@ function rememberGroup(
   // Content the host rule cannot place is held for a steward even when a
   // steward sent it (plan M3 "判断不了时…进入 pending，由管理人确认"; owner
   // Option A: only a recognized group rule goes through directly).
-  const decision = decideActivation({ source: "explicit_remember", scope: "group", proposerRole: uncertain !== null ? "member" : actor.role });
-  if (decision.outcome === "reject") return { handled: true, memoryRefs: [], message: PERSONAL_REPLY };
+  const personal = input.governance === "personal";
+  const decision = decideActivation({
+    source: "explicit_remember", scope: "group", proposerRole: uncertain !== null ? "member" : actor.role,
+    ...(personal ? { governance: "personal" as const, isOwner: actor.role !== "member", body } : {}),
+  });
+  if (decision.outcome === "reject") {
+    return { handled: true, memoryRefs: [], message: decision.reason === "permission" || personal ? PERMISSION_REPLY : PERSONAL_REPLY };
+  }
   const title = Array.from(body.replace(/\s+/gu, " ")).slice(0, 60).join("");
   const result = memory.create({
     origin: "explicit_remember",
@@ -235,7 +253,9 @@ function rememberGroup(
   }
   const entry = result.entry;
   if (entry.status === "active") {
-    return { handled: true, memoryRefs: [entry.candidateId], message: `已记下“${entry.title}”，放入群档案（${entry.shortCode}）。` };
+    return { handled: true, memoryRefs: [entry.candidateId], message: personal
+      ? `已记下“${entry.title}”，放入你的个人记忆（${entry.shortCode}）。`
+      : `已记下“${entry.title}”，放入群档案（${entry.shortCode}）。` };
   }
   return {
     handled: true,

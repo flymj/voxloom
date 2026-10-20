@@ -1,4 +1,5 @@
 import { preparePluginResources, validatePluginPreparationReceipts, type PreparedPluginRunResources } from "./plugin-resources.ts";
+import { parseTextGuards } from "../domain.ts";
 import { pluginSupportParamsSchema, pluginSupportResultSchema, pluginPrepareParamsSchema, pluginPrepareResultSchema, pluginCommandResultSchema, type PluginRunSnapshot } from "./plugin-contract.ts";
 import { pluginDispatchParamsSchema } from "./link-server.ts";
 import { MAX_FRAME_BYTES } from "./link-protocol.ts";
@@ -51,7 +52,7 @@ import { randomBytes } from "node:crypto";
 import { dirname, join } from "node:path";
 import type { GeneralPersonalToolsRequest, GeneralPersonalToolsRunRef } from "@aerie/agent-core/general-personal-tools";
 import { preparePersonalActionPolicy } from "@aerie/agent-core/general-personal-tools";
-import { registerVoxPersonalInspection, type PersonalReadinessView } from "../accounts/personal-tools/runtime-catalog.ts";
+import { PRODUCTION_PERSONAL_ACTION_IDS, registerVoxPersonalInspection, type PersonalReadinessView } from "../accounts/personal-tools/runtime-catalog.ts";
 import { projectOutputEvent, projectRunEnvelope } from "../accounts/personal-tools/run-events/projection.ts";
 import { resolvePaths, type VoxLoomPaths } from "../config/paths.ts";
 import { writeProvisionsStateRoot, writeSharedProvisionsRoot } from "../config/provisions.ts";
@@ -346,7 +347,9 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
     };
     relay = startModelRelay({ fetchToken });
 
-    const inspection = registerVoxPersonalInspection({
+    const inspections = new WeakMap<RunRecord, ReturnType<typeof registerVoxPersonalInspection>>();
+    const createInspection = (supportedActionIds: readonly string[]) => registerVoxPersonalInspection({
+      supportedActionIds,
       readiness: async (trusted, actionId) => {
         const record = byClient.get(trusted.clientRequestId) ?? byClient.get(trusted.originClientRequestId ?? "");
         const unknown: PersonalReadinessView = { state: "unknown", capabilityReady: false, reason: null };
@@ -423,6 +426,14 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
       record.taskId = run.taskId;
       record.hookSeen.resolve();
       if (record.personal === null) return null;
+      let inspection = inspections.get(record);
+      if (inspection === undefined) {
+        // The authenticated parent policy may include test/rehearsal adapters.
+        // Production policies already exclude unsupported legacy actions.
+        const allowed = record.personal.policyInput.allowedActionIds;
+        inspection = createInspection([...PRODUCTION_PERSONAL_ACTION_IDS, ...(Array.isArray(allowed) ? allowed.filter((id): id is string => typeof id === "string") : [])]);
+        inspections.set(record, inspection);
+      }
       try { record.policy ??= preparePersonalActionPolicy({ policy: record.personal.policyInput as never, inspection }); }
       catch {
         record.tracer.note("personal.hook.failed", "个人工具策略准备失败", { reason: "policy_prepare_failed" }, "error");
@@ -482,7 +493,8 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
       if (record.skillScope === null || record.skillRoots !== null) return;
       const roots: string[] = [];
       for (const ref of [...record.skillScope.agent, ...record.skillScope.extra]) {
-        const root = await skillCache.ensure({ name: ref.name, digest: ref.digest }, record.runRef);
+        const root = await skillCache.ensure({ name: ref.name, digest: ref.digest }, record.runRef,
+          outcome => record.tracer.note("skills.fetch", `Skill ${outcome.name}：${outcome.cache === "hit" ? "缓存命中" : "已从宿主取回"}`, { ...outcome }));
         if (!roots.includes(root)) roots.push(root);
       }
       record.skillRoots = roots;
@@ -492,6 +504,8 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
     const sanitize = (raw: Record<string, unknown>, record: RunRecord): GenericRunInput => {
       const input: Record<string, unknown> = { ...raw };
       for (const key of FORBIDDEN_INPUT) delete input[key];
+      // textGuards arrives only from the authenticated parent link (installation record); normalise to the five booleans.
+      if (input.textGuards !== undefined) input.textGuards = parseTextGuards(input.textGuards);
       if (typeof input.correlationId !== "string" || input.correlationId === "" || typeof input.modelId !== "string" || typeof input.message !== "string") {
         throw new Error("run_failed");
       }
@@ -861,6 +875,7 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
     }
     try {
       host = await bindRuntimeProxyEnvironment(relay, () => RuntimeHost.start({
+        gitCredentialPolicy: true,
         paths, sessionStore: new ExecutorSessionStore(join(paths.runtimeDataDir, "executor-sessions.json")), personalExecution: portProxy, generalPersonalTools: hook,
         hostCapabilities: [machineProvider, selfProvider, agentCallProvider, agentArtifactProvider], hostSkillManagement: skillsPort, hostProcessPath,
       }));

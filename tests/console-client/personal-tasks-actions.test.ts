@@ -25,7 +25,7 @@ for (const status of Object.keys(copy)) test(`status ${status} has its own copy;
 });
 
 /** The only buttons the read-only task page has: head, filters and detail tabs. No owner command is among them. */
-const layoutButtons = ["重新读取我的任务", "开始新任务", "全部1", "待我处理0", "进行中1", "已完成0", "任务与结果", "执行过程", "Telemetry"];
+const layoutButtons = ["⟳", "开始新任务", "任务与结果", "执行过程", "Telemetry"];
 test("pending approval shows frozen facts and approve/reject send the APPROVAL revision", async () => {
   const h = await open(reading(task("waiting_for_approval", { approvals: [approval()] })));
   for (const text of ["创建我的待办", "DWS", "Exact destination", "Create the TODO", "待确认", "到期"]) expect(h.page.node.textContent).toContain(text);

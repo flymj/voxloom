@@ -21,8 +21,7 @@ function fixture() {
   let time = Date.now() + 1000;
   const now = () => time;
   const admin = new OpsAdmin({ registry, credentials, operatorId: "console:owner", now });
-  const agent = registry.createAgent({ displayName: "Ops", modelId: "fixture:model", capabilityPacks: ["assistant", "exec"],
-    skills: [{ name: "inspect", digest: "a".repeat(64) }], knowloomKbs: ["团队资料/服务 A", "./configured/知识"] });
+  const agent = registry.createAgent({ displayName: "Ops", modelId: "fixture:model", skills: [{ name: "inspect", digest: "a".repeat(64) }], knowloomKbs: ["团队资料/服务 A", "./configured/知识"] });
   const board = admin.boards.createBoard({ displayName: "Ops board" });
   const binding = admin.boards.bindAgent({ boardId: board.boardId, agentId: agent.agentId, expectedRevision: null });
   const targets = registry.executionTargets();

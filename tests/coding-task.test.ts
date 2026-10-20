@@ -78,7 +78,6 @@ function fixture(
     displayName: "Builder",
     instructions: "Build and verify.",
     modelId: "fixture:model",
-    capabilityPacks: ["assistant", "coding"],
     limits: {
       maxConcurrentTasks: null,
       maxChildAgentsPerTask: 5,
@@ -112,7 +111,7 @@ function fixture(
     conversationId,
     agent.agentId,
     null,
-    { codingWorkspaceId: codingWorkspace.codingWorkspaceId },
+    {},
   );
   const accepted = registry.acceptEvent({
     provider: "dingtalk",
@@ -192,7 +191,9 @@ test("persists task content in one installation and only a minimal global schedu
     capabilities: ["coding"],
     limits: first.agent.limits,
   });
-  expect(admitted.agentSnapshot.codingExecutionMode).toBe("background");
+  expect(admitted.executionMode).toBe("background");
+  expect(admitted.agentSnapshot).not.toHaveProperty("capabilityPacks");
+  expect(admitted.agentSnapshot).not.toHaveProperty("codingExecutionMode");
 
   const schedule = first.registry.getCodingTaskSchedule(admitted.taskId)!;
   expect(schedule).toMatchObject({
@@ -270,27 +271,7 @@ test("rejects explicit repository scope before persistence when the executor lac
     displayName: "Secondary",
     rootPath: secondaryRoot,
   });
-  const installation = {
-    ...value.installation,
-    repositoryBindings: [
-      {
-        bindingId: "binding-default",
-        codingWorkspaceId: value.codingWorkspace.codingWorkspaceId,
-        ordinal: 0,
-        revision: 1,
-        accessMode: "controlled_write" as const,
-        isDefault: true,
-      },
-      {
-        bindingId: "binding-secondary",
-        codingWorkspaceId: secondary.codingWorkspaceId,
-        ordinal: 1,
-        revision: 1,
-        accessMode: "read_only" as const,
-        isDefault: false,
-      },
-    ],
-  };
+  const installation = value.installation;
   const service = new CodingTaskService(value.registry, value.workspaces, {
     executorKind: "aerie",
     executorIdentity: "legacy-aerie",
@@ -314,31 +295,6 @@ test("rejects explicit repository scope before persistence when the executor lac
   expect(value.workspaces.open(installation).count("coding_tasks")).toBe(0);
 });
 
-test("does not let an omitted scope regain write access from a read-only binding", () => {
-  const value = fixture("group-read-only-binding");
-  const installation = {
-    ...value.installation,
-    repositoryBindings: value.installation.repositoryBindings.map((binding) => ({
-      ...binding,
-      accessMode: "read_only" as const,
-    })),
-  };
-  const service = new CodingTaskService(value.registry, value.workspaces, {
-    executorKind: "runtime",
-    executorIdentity: "embedded-runtime",
-    capabilities: { repositoryScopeV1: { maxRepositories: 16 } },
-  });
-
-  expect(() => service.admit({
-    installation,
-    inbox: value.inbox,
-    agent: value.agent,
-    codingWorkspace: value.codingWorkspace,
-    admittedAt: 20,
-  })).toThrow(/explicit repository selection/u);
-  expect(value.workspaces.open(installation).count("coding_tasks")).toBe(0);
-});
-
 test("freezes an explicit selected repository set in a V2 attempt", () => {
   const value = fixture("group-multi-freeze");
   const secondaryRoot = mkdtempSync(join(tmpdir(), "voxloom-coding-repo-secondary-"));
@@ -347,27 +303,7 @@ test("freezes an explicit selected repository set in a V2 attempt", () => {
     displayName: "Secondary",
     rootPath: secondaryRoot,
   });
-  const installation = {
-    ...value.installation,
-    repositoryBindings: [
-      {
-        bindingId: "binding-default",
-        codingWorkspaceId: value.codingWorkspace.codingWorkspaceId,
-        ordinal: 0,
-        revision: 2,
-        accessMode: "controlled_write" as const,
-        isDefault: true,
-      },
-      {
-        bindingId: "binding-secondary",
-        codingWorkspaceId: secondary.codingWorkspaceId,
-        ordinal: 1,
-        revision: 3,
-        accessMode: "read_only" as const,
-        isDefault: false,
-      },
-    ],
-  };
+  const installation = value.installation;
   const service = new CodingTaskService(value.registry, value.workspaces, {
     executorKind: "runtime",
     executorIdentity: "embedded-runtime",
@@ -401,16 +337,16 @@ test("freezes an explicit selected repository set in a V2 attempt", () => {
       defaultRepositoryId: value.codingWorkspace.codingWorkspaceId,
       repositories: [
         {
-          bindingId: "binding-default",
-          bindingRevision: 2,
+          bindingId: `workspace:${value.codingWorkspace.codingWorkspaceId}`,
+          bindingRevision: 1,
           codingWorkspaceId: value.codingWorkspace.codingWorkspaceId,
           codingWorkspaceRevision: value.codingWorkspace.revision,
           accessMode: "controlled_write",
           displayName: value.codingWorkspace.displayName,
         },
         {
-          bindingId: "binding-secondary",
-          bindingRevision: 3,
+          bindingId: `workspace:${secondary.codingWorkspaceId}`,
+          bindingRevision: 1,
           codingWorkspaceId: secondary.codingWorkspaceId,
           codingWorkspaceRevision: secondary.revision,
           accessMode: "read_only",
@@ -437,20 +373,7 @@ test("allows a selected task default that differs from the installation default"
     displayName: "Secondary",
     rootPath: secondaryRoot,
   });
-  const installation = {
-    ...value.installation,
-    repositoryBindings: [
-      ...value.installation.repositoryBindings,
-      {
-        bindingId: "binding-secondary-default",
-        codingWorkspaceId: secondary.codingWorkspaceId,
-        ordinal: 1,
-        revision: 1,
-        accessMode: "controlled_write" as const,
-        isDefault: false,
-      },
-    ],
-  };
+  const installation = value.installation;
   const task = new CodingTaskService(value.registry, value.workspaces, {
     executorKind: "runtime",
     executorIdentity: "embedded-runtime",
@@ -488,27 +411,7 @@ test("executes one Runtime parent with the exact frozen repository scope", async
     displayName: "Secondary",
     rootPath: secondaryRoot,
   });
-  const installation = {
-    ...value.installation,
-    repositoryBindings: [
-      {
-        bindingId: "binding-default",
-        codingWorkspaceId: value.codingWorkspace.codingWorkspaceId,
-        ordinal: 0,
-        revision: 1,
-        accessMode: "controlled_write" as const,
-        isDefault: true,
-      },
-      {
-        bindingId: "binding-secondary",
-        codingWorkspaceId: secondary.codingWorkspaceId,
-        ordinal: 1,
-        revision: 1,
-        accessMode: "read_only" as const,
-        isDefault: false,
-      },
-    ],
-  };
+  const installation = value.installation;
   const capabilities = { repositoryScopeV1: { maxRepositories: 16 } };
   const task = new CodingTaskService(value.registry, value.workspaces, {
     executorKind: "runtime",
@@ -706,27 +609,7 @@ test("read-only governance denials keep a Runtime-completed run and its answer",
     displayName: "Secondary",
     rootPath: secondaryRoot,
   });
-  const installation = {
-    ...value.installation,
-    repositoryBindings: [
-      {
-        bindingId: "binding-default",
-        codingWorkspaceId: value.codingWorkspace.codingWorkspaceId,
-        ordinal: 0,
-        revision: 1,
-        accessMode: "read_only" as const,
-        isDefault: true,
-      },
-      {
-        bindingId: "binding-secondary",
-        codingWorkspaceId: secondary.codingWorkspaceId,
-        ordinal: 1,
-        revision: 1,
-        accessMode: "read_only" as const,
-        isDefault: false,
-      },
-    ],
-  };
+  const installation = value.installation;
   const capabilities = { repositoryScopeV1: { maxRepositories: 16 } };
   const task = new CodingTaskService(value.registry, value.workspaces, {
     executorKind: "runtime",
@@ -1126,83 +1009,6 @@ test("losing a repository lease cancels the active parent Run", async () => {
   });
 });
 
-test("rejects a continuation when one frozen repository binding revision changed", () => {
-  const value = fixture("group-multi-retry-revoked");
-  const secondaryRoot = mkdtempSync(join(tmpdir(), "voxloom-coding-repo-secondary-"));
-  roots.push(secondaryRoot);
-  const secondary = value.registry.createCodingWorkspace({
-    displayName: "Secondary",
-    rootPath: secondaryRoot,
-  });
-  const repositoryBindings = [
-    {
-      bindingId: "binding-default",
-      codingWorkspaceId: value.codingWorkspace.codingWorkspaceId,
-      ordinal: 0,
-      revision: 1,
-      accessMode: "controlled_write" as const,
-      isDefault: true,
-    },
-    {
-      bindingId: "binding-secondary",
-      codingWorkspaceId: secondary.codingWorkspaceId,
-      ordinal: 1,
-      revision: 1,
-      accessMode: "read_only" as const,
-      isDefault: false,
-    },
-  ];
-  const installation = { ...value.installation, repositoryBindings };
-  const service = new CodingTaskService(value.registry, value.workspaces, {
-    executorKind: "runtime",
-    executorIdentity: "embedded-runtime",
-    capabilities: { repositoryScopeV1: { maxRepositories: 16 } },
-  });
-  const task = service.admit({
-    installation,
-    inbox: value.inbox,
-    agent: value.agent,
-    codingWorkspace: value.codingWorkspace,
-    repositories: [
-      {
-        codingWorkspaceId: value.codingWorkspace.codingWorkspaceId,
-        accessMode: "controlled_write",
-      },
-      { codingWorkspaceId: secondary.codingWorkspaceId, accessMode: "read_only" },
-    ],
-    defaultRepositoryId: value.codingWorkspace.codingWorkspaceId,
-    admittedAt: 20,
-  });
-  value.registry.claimCodingTask("old-worker", 25, 1_000);
-  const store = value.workspaces.open(installation);
-  const failed = store.transitionCodingTask({
-    taskId: task.taskId,
-    expectedRevision: task.revision,
-    expectedStatus: "queued",
-    nextStatus: "failed",
-    updatedAt: 30,
-    eventType: "execution.failed",
-    detail: {},
-    patch: { errorText: "retry", completedAt: 30 },
-  });
-  value.registry.completeCodingTaskSchedule(task.taskId, "failed", 30);
-
-  expect(() => service.requestRetry({
-    installation: {
-      ...installation,
-      repositoryBindings: repositoryBindings.map((binding) =>
-        binding.bindingId === "binding-secondary"
-          ? { ...binding, revision: binding.revision + 1 }
-          : binding
-      ),
-    },
-    taskId: task.taskId,
-    expectedRevision: failed.revision,
-    now: 40,
-  })).toThrow(/repository scope authority changed/u);
-  expect(store.listCodingTaskAttempts(task.taskId)).toHaveLength(1);
-});
-
 test("migrates existing coding tasks to the runtime executor identity", () => {
   const value = fixture("group-a");
   const task = new CodingTaskService(value.registry, value.workspaces).admit({
@@ -1219,7 +1025,7 @@ test("migrates existing coding tasks to the runtime executor identity", () => {
   raw.close();
 
   const reopened = value.workspaces.open(value.installation);
-  expect(reopened.identity().schemaVersion).toBe(24); // current workspace version (Codex fix D1)
+  expect(reopened.identity().schemaVersion).toBe(27); // current workspace version (Codex fix D1)
   expect(reopened.getCodingTask(task.taskId)).toMatchObject({
     request: task.request,
     executorKind: "runtime",
@@ -2546,7 +2352,6 @@ test("general scheduler counts a live Dispatcher foreground lease against capaci
     value.agent.agentId,
     value.agent.revision,
     {
-      codingExecutionMode: "foreground",
       limits: { maxConcurrentTasks: 1 },
     },
   );
@@ -2564,6 +2369,7 @@ test("general scheduler counts a live Dispatcher foreground lease against capaci
       source: "model",
     },
     backgroundAcknowledgement: "后台回执",
+    executionMode: "foreground",
     workerId: "dispatcher-a",
     leaseMs: 1_000,
     admittedAt: 20,
@@ -2618,11 +2424,7 @@ test("general scheduler counts a live Dispatcher foreground lease against capaci
 
 test("foreground admission replay reports the existing live owner", () => {
   const value = fixture("group-a");
-  const foregroundAgent = value.registry.updateAgent(
-    value.agent.agentId,
-    value.agent.revision,
-    { codingExecutionMode: "foreground" },
-  );
+  const foregroundAgent = value.agent;
   const service = new CodingTaskService(value.registry, value.workspaces);
   const input = {
     installation: value.installation,
@@ -2637,6 +2439,7 @@ test("foreground admission replay reports the existing live owner", () => {
       source: "model" as const,
     },
     backgroundAcknowledgement: "后台回执",
+    executionMode: "foreground" as const,
     leaseMs: 1_000,
     admittedAt: 20,
   };
@@ -3016,11 +2819,7 @@ test("bounded recovery closes a failed Run before invoking a hanging executor ag
 
 test("coordinator suppresses public output and terminal writes after ownership loss", async () => {
   const value = fixture("group-a");
-  const foregroundAgent = value.registry.updateAgent(
-    value.agent.agentId,
-    value.agent.revision,
-    { codingExecutionMode: "foreground" },
-  );
+  const foregroundAgent = value.agent;
   const admitted = new CodingTaskService(
     value.registry,
     value.workspaces,
@@ -3037,6 +2836,7 @@ test("coordinator suppresses public output and terminal writes after ownership l
       source: "model",
     },
     backgroundAcknowledgement: "后台回执",
+    executionMode: "foreground",
     workerId: "dispatcher-a",
     leaseMs: 50,
     admittedAt: 20,
@@ -3109,11 +2909,7 @@ test("coordinator suppresses public output and terminal writes after ownership l
 
 test("scheduler reclaims an expired foreground task and switches completion to proactive delivery", async () => {
   const value = fixture("group-a");
-  const foregroundAgent = value.registry.updateAgent(
-    value.agent.agentId,
-    value.agent.revision,
-    { codingExecutionMode: "foreground" },
-  );
+  const foregroundAgent = value.agent;
   const admitted = new CodingTaskService(
     value.registry,
     value.workspaces,
@@ -3130,6 +2926,7 @@ test("scheduler reclaims an expired foreground task and switches completion to p
       source: "model",
     },
     backgroundAcknowledgement: "后台回执",
+    executionMode: "foreground",
     workerId: "crashed-dispatcher",
     leaseMs: 50,
     admittedAt: 20,
@@ -3295,6 +3092,8 @@ test.each(["human", "bot"] as const)("fans %s coding work through one Runtime pa
   expect(JSON.stringify(runtime.runCalls[0])).not.toContain(latestSkill.digest);
   expect(runtime.runCalls[0]?.instructions.some((instruction) =>
     instruction.startsWith("AUTHORIZED_CODING_AUTONOMY\n"))).toBe(true);
+  expect(runtime.runCalls[0]?.instructions.some((instruction) =>
+    instruction.includes("Red → Green → Refactor"))).toBe(true);
   expect(JSON.stringify(runtime.runCalls[0])).toContain("agent_task.spawn");
   expect(JSON.stringify(runtime.runCalls[0])).toContain("5");
   expect(JSON.stringify(runtime.runCalls[0])).toContain("180");

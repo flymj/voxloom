@@ -20,12 +20,14 @@ import {
   type AgentSkillPackage,
 } from "./agent-skill-store.ts";
 import { extractSkillArchive, SkillArchiveError } from "./skill-archive.ts";
+import { SkillAccessConfirmationRequired, type SkillAccess, type SkillAccessCheckOptions, type SkillAccessLevel } from "./skill-access.ts";
 
 export type SkillLibraryErrorCode =
-  | "skill_invalid" | "skill_exists" | "skill_source_denied" | "skill_archive_invalid" | "skill_not_found";
+  | "skill_invalid" | "skill_exists" | "skill_source_denied" | "skill_archive_invalid" | "skill_not_found"
+  | "skill_link_invalid" | "skill_ref_not_found" | "skill_link_not_skill_md" | "skill_source_unreachable" | "confirmation_required";
 
 export class SkillLibraryError extends Error {
-  constructor(readonly code: SkillLibraryErrorCode, message: string) {
+  constructor(readonly code: SkillLibraryErrorCode, message: string, readonly details?: Record<string, unknown>) {
     super(message);
     this.name = "SkillLibraryError";
   }
@@ -42,15 +44,21 @@ export interface SkillLibraryEntry {
   description: string;
   source: string;
   installedAt: string;
+  /** Declared / detected / override; `level` is the effective level. */
+  access: SkillAccess;
+  level: SkillAccessLevel;
 }
 
 export interface SkillLibraryAuditEntry {
   at: string;
   actor: string;
-  action: "install" | "remove";
+  action: "install" | "remove" | "access_override";
   name: string;
   digest: string;
   source: string;
+  /** access_override only: the level before and after, and the baseline (declared/detected) it was set against. */
+  from?: SkillAccessLevel;
+  to?: SkillAccessLevel | null;
 }
 
 export interface SkillLibraryScope {
@@ -76,7 +84,7 @@ export class SkillLibrary {
   readonly #root: string;
   readonly #store: SkillStore;
 
-  private constructor(dataRoot: string) {
+  private constructor(dataRoot: string, check: SkillAccessCheckOptions) {
     this.#dataRoot = canonicalDataDirectory(dataRoot);
     this.#root = join(this.#dataRoot, "skill-library");
     this.#store = new SkillStore({
@@ -87,11 +95,12 @@ export class SkillLibrary {
       snapshots: join(this.#root, "snapshots"),
       staging: join(this.#root, ".staging"),
       prepare: () => mkdirSync(this.#dataRoot, { recursive: true, mode: 0o700 }),
-    });
+    }, check);
   }
 
-  static open(dataRoot: string): SkillLibrary {
-    return new SkillLibrary(dataRoot);
+  /** `check.toolLevelOf` lets the static check price MCP tool refs found in a skill; without it they count as write. */
+  static open(dataRoot: string, check: SkillAccessCheckOptions = {}): SkillLibrary {
+    return new SkillLibrary(dataRoot, check);
   }
 
   get root(): string {
@@ -144,6 +153,25 @@ export class SkillLibrary {
     } finally {
       if (temporary !== undefined) rmSync(temporary, { recursive: true, force: true });
     }
+  }
+
+  /** Sets or clears the user's level override. Lowering needs `skill_level:<name>` in `acknowledged` and is audited. */
+  setAccessOverride(name: string, level: SkillAccessLevel | null, options: { actor: string; acknowledged?: readonly string[] | undefined }): SkillLibraryEntry {
+    const actor = this.#actor(options.actor);
+    let before: AgentSkillPackage | undefined;
+    try { before = this.#store.list().find((item) => item.name === name); }
+    catch (error) { throw new SkillLibraryError("skill_invalid", entryMessage(error)); }
+    if (before === undefined) throw new SkillLibraryError("skill_not_found", `Skill ${name} is not in the library`);
+    let after: AgentSkillPackage;
+    try { after = this.#store.setAccessOverride(name, level, { acknowledged: options.acknowledged }); }
+    catch (error) {
+      if (error instanceof SkillAccessConfirmationRequired) {
+        throw new SkillLibraryError("confirmation_required", error.message, { required: [error.key] });
+      }
+      throw new SkillLibraryError("skill_invalid", entryMessage(error));
+    }
+    this.#audit({ actor, action: "access_override", name, digest: after.digest, source: after.source, from: before.level, to: level });
+    return this.#entry(after);
   }
 
   remove(name: string, actor: string): void {
@@ -204,7 +232,7 @@ export class SkillLibrary {
 
   #entry(item: AgentSkillPackage): SkillLibraryEntry {
     const installedAt = new Date(lstatSync(join(this.#root, "metadata", `${item.name}.json`)).mtimeMs).toISOString();
-    return { name: item.name, digest: item.digest, description: item.description, source: item.source, installedAt };
+    return { name: item.name, digest: item.digest, description: item.description, source: item.source, installedAt, access: item.access, level: item.level };
   }
 
   /**

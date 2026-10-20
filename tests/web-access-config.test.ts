@@ -14,6 +14,7 @@ import {
   resolveWebAccessConfig,
   webAccessMcpServerConfig,
   webAccessToolInstruction,
+  webAccessProviderChain,
 } from "../src/web/access-config.ts";
 
 test("readInjectedBraveApiKey reads only the VoxLoom env var", () => {
@@ -30,7 +31,7 @@ test("readInjectedExaApiKey reads only the VoxLoom env var", () => {
   expect(readInjectedExaApiKey({})).toBeNull();
 });
 
-test("resolveWebAccessConfig prefers exa, then brave, then keyless", () => {
+test("resolveWebAccessConfig starts keyless and retains configured fallback keys", () => {
   expect(
     resolveWebAccessConfig({ enabled: false, exaApiKey: "k", braveApiKey: "b" }),
   ).toMatchObject({
@@ -54,7 +55,7 @@ test("resolveWebAccessConfig prefers exa, then brave, then keyless", () => {
     enabled: true,
     exaApiKey: "k",
     braveApiKey: null,
-    mode: "exa",
+    mode: "keyless",
   });
   expect(
     resolveWebAccessConfig({ enabled: true, exaApiKey: null, braveApiKey: " b " }),
@@ -62,7 +63,7 @@ test("resolveWebAccessConfig prefers exa, then brave, then keyless", () => {
     enabled: true,
     exaApiKey: null,
     braveApiKey: "b",
-    mode: "brave",
+    mode: "keyless",
   });
 });
 
@@ -71,7 +72,7 @@ test("web access MCP config is a bearer-protected loopback HTTP server", () => {
     type: "http",
     url: "http://127.0.0.1:1234/mcp",
     enabled: true,
-    timeout: 30,
+    timeout: 90,
     label: "VoxLoom Web",
     tool_prefix: "voxloom_web",
     headers: { authorization: "Bearer tok" },
@@ -101,18 +102,24 @@ test("web access instruction is appended only when enabled", () => {
   ]);
 });
 
-test("settings carry a webAccessEnabled flag that defaults to off", () => {
+test("settings carry a webAccessEnabled flag that defaults to on", () => {
   const root = mkdtempSync(join(tmpdir(), "voxloom-web-settings-"));
   try {
     const paths = resolvePaths(root);
-    expect(readSettings(paths).webAccessEnabled).toBe(false);
-    const updated = writeSettings(paths, { webAccessEnabled: true });
-    expect(updated.webAccessEnabled).toBe(true);
     expect(readSettings(paths).webAccessEnabled).toBe(true);
+    const updated = writeSettings(paths, { webAccessEnabled: false });
+    expect(updated.webAccessEnabled).toBe(false);
+    expect(readSettings(paths).webAccessEnabled).toBe(false);
     expect(() =>
       writeSettings(paths, { webAccessEnabled: "yes" as unknown as boolean }),
     ).toThrow();
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test("web access status lists keyless first and no providers when disabled", () => {
+  const config = resolveWebAccessConfig({ enabled: true, exaApiKey: "e", braveApiKey: "b" });
+  expect(webAccessProviderChain(config)).toEqual(["keyless", "exa", "brave"]);
+  expect(webAccessProviderChain({ ...config, enabled: false })).toEqual([]);
 });

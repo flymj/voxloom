@@ -24,9 +24,8 @@ async function fixture() {
   const paths = resolvePaths(root, {});
   const platform = Registry.open(paths.registryDb); cleanups.push(() => platform.close());
   const accounts = platform.accounts();
-  const invitation = accounts.createInvitation({ maxUses: 2 });
-  const alice = await accounts.register({ username: "alice", password: "long-alice-password", invitationCode: invitation.code });
-  const bob = await accounts.register({ username: "bobby", password: "long-bobby-password", invitationCode: invitation.code });
+  const alice = await accounts.register({ username: "alice", password: "long-alice-password" });
+  const bob = await accounts.register({ username: "bobby", password: "long-bobby-password" });
   const tenant = (userId: string) => {
     mkdirSync(join(paths.root, "users", userId), { recursive: true });
     const registry = Registry.open(join(paths.root, "users", userId, "registry.sqlite")); cleanups.push(() => registry.close());
@@ -135,12 +134,12 @@ test("each item has exactly the public fields, a revision, and leaks no configur
   expect(text).not.toMatch(/SECRET-INSTRUCTIONS|instructions|modelId|local:model|skills|resources|workspace|path/i);
   const items = JSON.parse(text) as Array<Record<string, unknown>>;
   for (const item of items) {
-    expect(Object.keys(item).sort()).toEqual(["a2aAuth", "a2aCardUrl", "a2aPublished", "access", "agentId", "kind", "maxTaskRuntimeSeconds", "name", "ownerAccountId", "revision", "serviceProfile"]);
+    expect(Object.keys(item).sort()).toEqual(["a2aAuth", "a2aCardUrl", "a2aPublished", "access", "agentId", "kind", "maxTaskRuntimeSeconds", "name", "ownerAccountId", "readOnly", "revision", "serviceProfile"]);
     expect(typeof item.revision).toBe("number");
   }
   const mine = items.find(i => i.agentId === f.aliceMine.agentId)!;
   expect(mine).toEqual({ ownerAccountId: f.alice.user.userId, agentId: f.aliceMine.agentId, revision: f.aliceMine.revision,
-    name: "Alice private", access: "off", serviceProfile: profile, kind: "local", a2aCardUrl: null, a2aAuth: "none", a2aPublished: false, maxTaskRuntimeSeconds: null });
+    name: "Alice private", access: "off", serviceProfile: profile, kind: "local", a2aCardUrl: null, a2aAuth: "none", a2aPublished: false, readOnly: false, maxTaskRuntimeSeconds: null });
 });
 
 test("a disabled account is refused", async () => {

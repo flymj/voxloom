@@ -17,19 +17,13 @@ async function fixture() {
   dbs.push(db);
   db.exec(ACCOUNT_SCHEMA);
   const accounts = new AccountStore(db);
-  const invite = accounts.createInvitation({
-    maxUses: 3,
-    expiresAt: Date.now() + 60_000,
-  });
   const a = await accounts.register({
     username: "alice",
     password: "long-password-alice",
-    invitationCode: invite.code,
   });
   const b = await accounts.register({
     username: "bob",
     password: "long-password-bob",
-    invitationCode: invite.code,
   });
   const agent: PublishedAgent = {
     id: `agent:${a.user.userId}:helper`,

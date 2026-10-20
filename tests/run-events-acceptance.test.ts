@@ -28,8 +28,8 @@ test("acceptance 1: first event starts card within 2000ms then stage and body up
     await h.settle();
     const before = updates(h.adapterCalls());
     expect(before).toBeGreaterThanOrEqual(2);
-    const sawStage = h.adapterCalls().some((c) => c.content?.includes(STAGE_TEXT.tool_batch) === true);
-    expect(sawStage).toBe(true);
+    expect(h.adapterCalls().some((c) => c.content?.includes(STAGE_TEXT.tool_batch) === true)).toBe(false);
+    expect(h.adapterCalls().some((c) => c.content?.includes("正在核对") === true)).toBe(false);
     const sawBody = h.adapterCalls().some((c) => c.content?.includes("hello world") === true);
     expect(sawBody).toBe(true);
     const bodyUpdates = h.adapterCalls().filter((c) => c.op === "update" && c.content?.includes("hello") === true);
@@ -220,7 +220,8 @@ test("acceptance 5: event log and outbound content carry no tool payloads or thi
     expect(raw).not.toContain("TOOL_SECRET_2");
     expect(raw).not.toContain("THINKING_SECRET");
     expect(raw).toContain("public answer");
-    expect(raw).toContain(STAGE_TEXT.tool_batch);
+    expect(raw).not.toContain(STAGE_TEXT.tool_batch);
+    expect(raw).not.toContain("正在核对已获取的信息");
   } finally {
     h.close();
   }
@@ -392,7 +393,7 @@ test("acceptance 9: duplicate and reordered batches keep result; gaps retransmit
   }
 });
 
-test("acceptance 10: body reset returns card to stage text and keeps committed paragraphs", async () => {
+test("acceptance 10: body reset keeps committed paragraphs and drops the discarded candidate", async () => {
   const h = createHarness();
   try {
     const t = h.task;
@@ -410,7 +411,8 @@ test("acceptance 10: body reset returns card to stage text and keeps committed p
     await h.settle();
     const last = h.adapterCalls().filter((c) => c.op === "update").at(-1);
     expect(last?.content).toContain("committed para");
-    expect(last?.content).toContain(STAGE_TEXT.reply_started);
+    expect(last?.content).not.toContain(STAGE_TEXT.reply_started);
+    expect(last?.content).not.toContain("正在核对已获取的信息");
     expect(last?.content).not.toContain("dropped candidate");
   } finally {
     h.close();
@@ -495,7 +497,7 @@ test("acceptance 11: lost create receipt retries one card; timeout branches; res
   }
 });
 
-test("acceptance 12: oversized body keeps tail and console entry; finalBody survives restart; prune expires", async () => {
+test("acceptance 12: long body remains complete in card and console; finalBody survives restart; prune expires", async () => {
   const h = createHarness();
   try {
     const t = h.task;
@@ -509,9 +511,9 @@ test("acceptance 12: oversized body keeps tail and console entry; finalBody surv
     h.clock.advance(1000);
     await h.settle();
     const content = h.adapterCalls().filter((c) => c.op === "update").at(-1)?.content ?? "";
-    expect(content.length).toBeLessThanOrEqual(2100);
-    expect(content).toContain("TAILMARK");
-    expect(content).toContain("全文：");
+    expect(content).toContain(long);
+    expect(content).toContain("more");
+    expect(content).not.toContain("全文：");
     expect(h.consoleLog().finalBody(t.taskId)).toBe(long);
     await h.setStatus(t, "completed", { resultText: long });
     h.clock.advance(1000);
@@ -681,7 +683,7 @@ test("native public commentary and the next tool step are visible before the fin
     t.pushEnvelope({ type: "tool.requested", data: { arguments: { secret: "TOOL_SECRET" } } });
     await t.drain(); h.clock.advance(2000); await h.settle();
     expect(h.adapterCalls().at(-1)?.content).toContain("已定位文件，下一步检查配置。");
-    expect(h.adapterCalls().at(-1)?.content).toContain(STAGE_TEXT.tool_batch);
+    expect(h.adapterCalls().at(-1)?.content).not.toContain(STAGE_TEXT.tool_batch);
     t.pushEnvelope({ type: "tool.completed" });
     t.pushEnvelope({ type: "model.requested" });
     t.push([{ kind: "body.start", outputId: "turn-2" }, { kind: "body.delta", outputId: "turn-2", delta: "配置确认正常，接下来验证连接。" }]);
@@ -690,7 +692,8 @@ test("native public commentary and the next tool step are visible before the fin
     const content = h.adapterCalls().at(-1)?.content;
     expect(content).toContain("已定位文件，下一步检查配置。");
     expect(content).toContain("配置确认正常，接下来验证连接。");
-    expect(content).toContain(STAGE_TEXT.reply_started);
+    expect(content).not.toContain(STAGE_TEXT.reply_started);
+    expect(content).not.toContain("正在核对");
     expect(JSON.stringify(h.adapterCalls())).not.toContain("TOOL_SECRET");
     expect(finals(h.adapterCalls())).toBe(0);
     await h.setStatus(t, "completed", { resultText: "验证完成。" });

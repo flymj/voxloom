@@ -2,6 +2,11 @@ import { afterEach, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { ACCOUNT_SCHEMA, AccountStore } from "../src/accounts/store.ts";
 import { AccountHttp } from "../src/accounts/http.ts";
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { resolvePaths } from "../src/config/paths.ts";
+import { prepareAccountTenant } from "../src/accounts/tenant-layout.ts";
 
 const databases: Database[] = [];
 const origin = "http://127.0.0.1:48791";
@@ -51,28 +56,11 @@ test("registration without an invitation establishes an HttpOnly session without
   const me = (await http.handle(request("me", undefined, cookie.split(";")[0])))!;
   expect(me.status).toBe(200);
   expect((await me.json() as { user: { userId: string } }).user.userId).toBe(body.user.userId);
-  expect(store.listInvitations()).toEqual([]);
 });
 
-test("HTTP registration ignores bounded legacy invitation codes regardless of their state", async () => {
-  const { db, store, http } = fixture();
-  const expired = store.createInvitation({ expiresAt: Date.now() + 60_000 });
-  db.query("UPDATE account_invitations SET expires_at=0 WHERE invitation_id=?").run(expired.invitationId);
-  const revoked = store.createInvitation(); store.revokeInvitation(revoked.invitationId);
-  const exhausted = store.createInvitation();
-  db.query("UPDATE account_invitations SET uses=max_uses WHERE invitation_id=?").run(exhausted.invitationId);
-  const before = store.listInvitations();
-  for (const [index, invitationCode] of [expired.code, revoked.code, exhausted.code, "not-a-token", "", "x".repeat(128)].entries()) {
-    const response = await http.handle(request("register", { username: `legacy_${index}`, password: "Legacy-password-123", invitationCode }));
-    expect(response?.status).toBe(201);
-    expect(http.user(request("me", undefined, response!.headers.get("set-cookie")!.split(";")[0]))?.username).toBe(`legacy_${index}`);
-  }
-  expect(store.listInvitations()).toEqual(before);
-});
-
-test("HTTP registration bounds legacy fields and rejects identity or role injection", async () => {
+test("HTTP registration rejects the removed invitationCode field and identity or role injection", async () => {
   const { store, http } = fixture();
-  for (const fields of [{ invitationCode: null }, { invitationCode: 123 }, { invitationCode: "x".repeat(129) }, { userId: "victim" }, { role: "admin" }]) {
+  for (const fields of [{ invitationCode: "legacy" }, { userId: "victim" }, { role: "admin" }]) {
     const response = await http.handle(request("register", { username: "alice", password: "Alice-password-123", ...fields }));
     expect(response?.status).toBe(400);
   }
@@ -93,7 +81,6 @@ test("registration failures remain rate limited without invitations", async () =
 test("logout revokes the cookie and old session, and credentials support a fresh login", async () => {
   const { store, http } = fixture();
   const session = await store.register({
-    invitationCode: store.createInvitation().code,
     username: "alice",
     password: "Alice-password-123",
   });
@@ -110,9 +97,8 @@ test("logout revokes the cookie and old session, and credentials support a fresh
 
 test("switching accounts revokes only the previous browser session", async () => {
   const { store, http } = fixture();
-  const invitation = store.createInvitation({ maxUses: 2 });
-  const alice = await store.register({ invitationCode: invitation.code, username: "alice", password: "Alice-password-123" });
-  const bob = await store.register({ invitationCode: invitation.code, username: "bobby", password: "Bobby-password-123" });
+  const alice = await store.register({ username: "alice", password: "Alice-password-123" });
+  const bob = await store.register({ username: "bobby", password: "Bobby-password-123" });
   const switched = await http.handle(request("login", { username: "bobby", password: "Bobby-password-123" }, `voxloom_session=${alice.sessionToken}`));
   expect(switched!.status).toBe(200);
   expect(store.getSession(alice.sessionToken)).toBeNull();
@@ -121,7 +107,7 @@ test("switching accounts revokes only the previous browser session", async () =>
 
 test("a stale-tab logout cannot revoke the new account cookie", async () => {
   const { store, http } = fixture();
-  const bob = await store.register({ invitationCode: store.createInvitation().code, username: "bobby", password: "Bobby-password-123" });
+  const bob = await store.register({ username: "bobby", password: "Bobby-password-123" });
   const stale = request("logout", {}, `voxloom_session=${bob.sessionToken}`);
   stale.headers.set("x-voxloom-account-id", "previous-alice-account");
   const response = await http.handle(stale);
@@ -132,7 +118,7 @@ test("a stale-tab logout cannot revoke the new account cookie", async () => {
 
 test("failed account switching leaves the current browser session valid", async () => {
   const { store, http } = fixture();
-  const alice = await store.register({ invitationCode: store.createInvitation().code, username: "alice", password: "Alice-password-123" });
+  const alice = await store.register({ username: "alice", password: "Alice-password-123" });
   const failed = await http.handle(request("login", { username: "bobby", password: "Invalid-password-123" }, `voxloom_session=${alice.sessionToken}`));
   expect(failed!.status).toBe(401);
   expect(store.getSession(alice.sessionToken)?.userId).toBe(alice.user.userId);
@@ -152,15 +138,13 @@ test("auth mutations require JSON content type regardless of origin", async () =
   expect(notJson!.status).toBe(415);
 });
 
-test("registration cannot choose its identity or role and never spends the invitation", async () => {
+test("registration cannot choose its identity or role", async () => {
   const { store, http } = fixture();
-  const invitation = store.createInvitation();
   const response = (await http.handle(request("register", {
-    invitationCode: invitation.code, username: "alice", password: "Alice-password-123", role: "admin", userId: "victim",
+    username: "alice", password: "Alice-password-123", role: "admin", userId: "victim",
   })))!;
   expect(response.status).toBe(400);
   expect(store.listUsers()).toHaveLength(0);
-  expect(store.listInvitations()[0]!.uses).toBe(0);
 });
 
 test("authentication rejects malformed and oversized streamed bodies without echoing input", async () => {
@@ -237,4 +221,147 @@ test("registration survives a synchronously failing knowledge hook", async () =>
   }));
   expect(response?.status).toBe(201);
   expect(await response!.text()).not.toContain("supervisor unavailable");
+});
+
+test("R2 password-less DingTalk account: the binding status reports origin, /password sets the first password once", async () => {
+  const { db, store, http } = fixture();
+  const created = store.registerFromDingTalk({ clientId: "app", corpId: "corp", subjectKind: "staff", subjectId: "s1", displayName: "小王" }, Date.now());
+  if (created.outcome !== "created") throw new Error("unreachable");
+  const raw = "A".repeat(43);
+  const { createHash } = await import("node:crypto");
+  db.query("INSERT INTO account_sessions(token_digest,user_id,expires_at) VALUES(?,?,?)").run(createHash("sha256").update(raw).digest("hex"), created.user.userId, Date.now() + 60_000);
+  const cookie = `voxloom_session=${raw}`;
+  const post = (path: string, body: unknown, headers: Record<string, string> = {}) => new Request(`${origin}/api/auth/v1/${path}`, {
+    method: "POST", headers: { origin, "content-type": "application/json", cookie, "x-voxloom-account-id": created.user.userId, ...headers }, body: JSON.stringify(body),
+  });
+  const info = await http.handle(request("dingtalk", undefined, cookie));
+  expect(await info!.json()).toMatchObject({ accountOrigin: "dingtalk", hasPassword: false, bindings: [{ identity: { subjectId: "s1" } }] });
+  // the login refuses it until a password exists
+  expect((await http.handle(request("login", { username: created.user.username, password: "Correct-horse-1234" })))!.status).toBe(401);
+  expect((await http.handle(post("password", { password: "short" })))!.status).toBe(400);
+  expect((await http.handle(post("password", { password: "Correct-horse-1234" }, { "x-voxloom-account-id": "someone-else" })))!.status).toBe(409);
+  expect((await http.handle(post("password", { password: "Correct-horse-1234", extra: 1 })))!.status).toBe(400);
+  const set = await http.handle(post("password", { password: "Correct-horse-1234" }));
+  expect(set!.status).toBe(200);
+  expect(JSON.stringify(await set!.json())).not.toContain("Correct");
+  expect((await http.handle(post("password", { password: "Another-horse-1234" })))!.status).toBe(409);
+  expect((await http.handle(request("login", { username: created.user.username, password: "Correct-horse-1234" })))!.status).toBe(200);
+  expect(await (await http.handle(request("dingtalk", undefined, cookie)))!.json()).toMatchObject({ accountOrigin: "dingtalk", hasPassword: true });
+  // without a session nothing is exposed
+  expect((await http.handle(request("dingtalk")))!.status).toBe(401);
+});
+
+// ---- R4 / spec 5.6: 关联已有帐号 ----
+const tempRoots: string[] = [];
+afterEach(() => { for (const root of tempRoots.splice(0)) rmSync(root, { recursive: true, force: true }); });
+async function linkExistingFixture(options: { hasData?: boolean | undefined; noHook?: boolean } = {}) {
+  const db = new Database(":memory:");
+  db.exec("PRAGMA foreign_keys=ON"); db.exec(ACCOUNT_SCHEMA); databases.push(db);
+  const store = new AccountStore(db);
+  const checked: string[] = [];
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "voxloom-link-existing-"))); tempRoots.push(root);
+  const paths = resolvePaths(root, {});
+  const dms: Array<{ identity: unknown; dedupeKey: string; text: string }> = [];
+  const http = new AccountHttp(store, origin, options.noHook === true ? {} : {
+    accountHasData: userId => { checked.push(userId); return options.hasData === true; },
+    platformPaths: paths, notifyIdentity: (identity, dedupeKey, text) => { dms.push({ identity, dedupeKey, text }); return true; },
+  });
+  const identity = { clientId: "app-a", corpId: "corp-a", subjectId: "staff-a" };
+  const auto = store.registerFromDingTalk({ ...identity, subjectKind: "staff", displayName: "Ada" });
+  if (auto.outcome !== "created") throw new Error("fixture");
+  const existing = await store.register({ username: "alice", password: "Alice-password-123" });
+  const tenant = prepareAccountTenant(paths, auto.user.userId);
+  const issued = store.issueLoginLink({ userId: auto.user.userId, purpose: "link_existing", identity });
+  const used = store.consumeLoginLink(issued.token);
+  // the browser then logs in with the password: that ends the auto account's session and starts alice's
+  const login = (await http.handle(request("login", { username: "alice", password: "Alice-password-123" }, `voxloom_session=${used.session.sessionToken}`)))!;
+  const cookie = login.headers.get("set-cookie")!.split(";")[0]!;
+  const link = (body: unknown, as = existing.user.userId) => new Request(`${origin}/api/auth/v1/dingtalk/link-existing`, {
+    method: "POST", headers: { origin, "content-type": "application/json", cookie, "x-voxloom-account-id": as }, body: JSON.stringify(body) });
+  return { db, store, http, auto: auto.user, existing: existing.user, linkId: used.linkId, cookie, checked, link, identity, tenant, dms };
+}
+
+test("link-existing moves the DingTalk binding to the logged-in password account and removes the empty auto account", async () => {
+  const f = await linkExistingFixture();
+  expect(f.store.getSession(f.cookie.split("=")[1]!)?.userId).toBe(f.existing.userId);
+  const response = (await f.http.handle(f.link({ linkId: f.linkId })))!;
+  expect(response.status).toBe(200);
+  expect(await response.json()).toEqual({ linked: true, userId: f.existing.userId });
+  expect(f.checked).toEqual([f.auto.userId]);
+  expect(f.store.getUser(f.auto.userId)).toBeNull();
+  expect(f.store.dingtalkBindings().resolve({ ...f.identity, subjectKind: "staff" })?.userId).toBe(f.existing.userId);
+  expect(f.store.auditEvents().find(e => e.event === "binding.linked_existing")?.detail).toEqual({ from_user_id: f.auto.userId, to_user_id: f.existing.userId });
+  expect(f.store.dingtalkBindings().status(f.existing.userId).bindings.map(b => b.kind)).toEqual(["linked"]);
+});
+
+test("a successful link DMs the identity and removes the untouched seeded tenant directory", async () => {
+  const f = await linkExistingFixture();
+  expect(existsSync(f.tenant.root)).toBe(true);
+  expect((await f.http.handle(f.link({ linkId: f.linkId })))!.status).toBe(200);
+  expect(f.dms).toEqual([{ identity: f.identity, dedupeKey: `identity_linked:${f.auto.userId}`, text: "你的钉钉身份已关联到帐号「alice」。如果不是你本人操作，请联系管理员。" }]);
+  expect(existsSync(f.tenant.root)).toBe(false);
+});
+
+test("a tenant directory with anything beyond the seeded skeleton is kept and a warning names its path", async () => {
+  for (const [name, touch] of [
+    ["extra file", (root: string) => writeFileSync(join(root, "registry.sqlite"), "x")],
+    ["file in home", (root: string) => writeFileSync(join(root, "home", "notes.txt"), "x")],
+    ["extra directory", (root: string) => mkdirSync(join(root, "skills"))],
+  ] as const) {
+    const f = await linkExistingFixture();
+    touch(f.tenant.root);
+    const warnings: string[] = [];
+    const original = console.warn; console.warn = (message: unknown) => { warnings.push(String(message)); };
+    try { expect((await f.http.handle(f.link({ linkId: f.linkId })))!.status, name).toBe(200); } finally { console.warn = original; }
+    expect(existsSync(f.tenant.root), name).toBe(true);
+    expect(warnings, name).toEqual([`link_existing_tenant_kept path=${f.tenant.root}`]);
+    expect(f.store.getUser(f.auto.userId)).toBeNull();
+    expect(f.dms).toHaveLength(1);
+  }
+});
+
+test("neither a refused merge nor a failing DM disturbs the tenant directory or the result", async () => {
+  const refused = await linkExistingFixture({ hasData: true });
+  expect((await refused.http.handle(refused.link({ linkId: refused.linkId })))!.status).toBe(409);
+  expect(existsSync(refused.tenant.root)).toBe(true);
+  expect(refused.dms).toEqual([]);
+  const f = await linkExistingFixture();
+  const throwing = new AccountHttp(f.store, origin, { accountHasData: () => false, notifyIdentity: () => { throw new Error("ledger down"); } });
+  expect((await throwing.handle(f.link({ linkId: f.linkId })))!.status).toBe(200);
+});
+
+test("link-existing needs the session of the account that receives the identity, a same-origin request and a known link", async () => {
+  const f = await linkExistingFixture();
+  const anonymous = new Request(`${origin}/api/auth/v1/dingtalk/link-existing`, { method: "POST", headers: { origin, "content-type": "application/json" }, body: JSON.stringify({ linkId: f.linkId }) });
+  expect((await f.http.handle(anonymous))!.status).toBe(401);
+  // wrong account: the page thought it was another account
+  expect((await f.http.handle(f.link({ linkId: f.linkId }, f.auto.userId)))!.status).toBe(409);
+  const crossOrigin = new Request(`${origin}/api/auth/v1/dingtalk/link-existing`, { method: "POST", headers: { origin: "https://evil.example", "content-type": "application/json", cookie: f.cookie, "x-voxloom-account-id": f.existing.userId }, body: JSON.stringify({ linkId: f.linkId }) });
+  expect((await f.http.handle(crossOrigin))!.status).toBe(403);
+  expect((await f.http.handle(f.link({ linkId: "00000000-0000-4000-8000-000000000000" })))!.status).toBe(401);
+  expect((await f.http.handle(f.link({ linkId: "not-a-uuid" })))!.status).toBe(400);
+  expect(f.store.getUser(f.auto.userId)).not.toBeNull();
+});
+
+test("an auto account that already has data is kept and the answer is 409 with the merge instruction", async () => {
+  const f = await linkExistingFixture({ hasData: true });
+  const response = (await f.http.handle(f.link({ linkId: f.linkId })))!;
+  expect(response.status).toBe(409);
+  expect((await response.json() as { message: string }).message).toBe("自动创建的帐号已有数据，请联系管理员合并");
+  expect(f.store.getUser(f.auto.userId)).not.toBeNull();
+  expect(f.store.dingtalkBindings().resolve({ ...f.identity, subjectKind: "staff" })?.userId).toBe(f.auto.userId);
+});
+
+test("without a data check the merge is refused rather than guessed", async () => {
+  const f = await linkExistingFixture({ noHook: true });
+  expect((await f.http.handle(f.link({ linkId: f.linkId })))!.status).toBe(409);
+  expect(f.store.getUser(f.auto.userId)).not.toBeNull();
+});
+
+test("a link that was not issued for link_existing cannot move a binding", async () => {
+  const f = await linkExistingFixture();
+  const other = f.store.issueLoginLink({ userId: f.auto.userId, purpose: "login", identity: { ...f.identity, subjectId: "staff-b" } });
+  const used = f.store.consumeLoginLink(other.token);
+  expect((await f.http.handle(f.link({ linkId: used.linkId })))!.status).toBe(401);
+  expect(f.store.getUser(f.auto.userId)).not.toBeNull();
 });

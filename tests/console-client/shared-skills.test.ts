@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { featureHarness, flush } from "./support/feature-harness.ts";
 
-const installation = { installationId: "i1", workspaceId: "workspace-i1", knowloomKb: null, provider: "dingtalk", connectionId: "c1", conversationId: "g1", agentId: "a1", state: "active", enabled: true, revision: 7, agentRevisionPolicy: "follow_latest", pinnedAgentRevision: null, repositoryBindings: [], codingWorkspaceId: null, dreamTimeOverride: null, replyMode: "mention_only", taskMode: "conversation", webAccessEnabled: false, sharedMcp: [], groupShareMode: "none" };
+const installation = { installationId: "i1", workspaceId: "workspace-i1", provider: "dingtalk", connectionId: "c1", conversationId: "g1", agentId: "a1", state: "active", enabled: true, revision: 7, agentRevisionPolicy: "follow_latest", pinnedAgentRevision: null, repositoryBindings: [], codingWorkspaceId: null, dreamTimeOverride: null, replyMode: "mention_only", taskMode: "conversation", webAccess: "inherit", sharedMcp: [], groupShareMode: "none" };
 const candidates = [{ accountId: "acc1", displayName: "Alice", plugins: [], mcpServers: [] }, { accountId: "acc2", displayName: "Bob", plugins: [], mcpServers: [] }];
 const grant = (extra: Record<string, unknown> = {}) => ({ grantId: "g-1", family: "skill", status: "active", revision: 3, principal: { kind: "account", accountId: "acc1" }, items: [{ kind: "skill", name: "alpha" }], ...extra });
 interface Opts { kind?: string; grants?: any[]; operator?: boolean; library?: string[]; write?: (path: string, options: any) => unknown }
@@ -18,7 +18,12 @@ async function open(opts: Opts = {}) {
     if (path === "/agents") return [{ agentId: "a1", displayName: "Agent", enabled: true, kind: "local", revision: 9, knowloomKbs: [] }];
     return [];
   }, opts.operator ?? true);
-  await h.page.refresh(); h.button("更换绑定").click(); await flush(); await flush(); return h;
+  await h.page.refresh();
+  (h.page.node.querySelectorAll("tr") as any[]).find(r => r.dataset.rowId === JSON.stringify(["c1", "g1"]))!.click(); await flush();
+  // The sharing section lives in the 群共享 fold of the session detail.
+  const head = (h.page.node.querySelectorAll(".vl-fold-head") as any[]).find(n => n.textContent.includes("群共享"));
+  if (head && !head.parentNode.className.includes("open")) { head.click(); await flush(); await flush(); }
+  return h;
 }
 const apiError = (code: string, extra: Record<string, unknown> = {}, status = 409) => Object.assign(new Error(code), { status, code, extra });
 const tick = (h: Awaited<ReturnType<typeof open>>, id: string, on = true) => { const box = h.byId(id); box.checked = on; box.dispatch("change"); };
@@ -27,7 +32,8 @@ const grantCalls = (h: Awaited<ReturnType<typeof open>>) => h.calls.filter((c: a
 test("the subsection shows for operators on group installations only", async () => {
   for (const [opts, shown] of [[{}, true], [{ kind: "direct" }, false], [{ operator: false }, false]] as const) {
     const h = await open(opts as Opts);
-    expect(h.page.node.textContent.includes("共享 Skill")).toBe(shown); h.dispose();
+    // A participant still reads a 共享 Skill summary line (R9); only the editable subsection is operator-only.
+    expect(h.page.node.querySelectorAll("*").some((n: any) => n.dataset?.section === "shared-skills")).toBe(shown); h.dispose();
   }
 });
 

@@ -38,8 +38,7 @@ function fixture(listen: WorkbenchListenOptions) {
     await adapter.disconnect(connection.connectionId);
     registry.close();
   });
-  const invitation = registry.accounts().createInvitation({ maxUses: 2 });
-  const registration = { username: "alice", password, invitationCode: invitation.code };
+  const registration = { username: "alice", password };
   return { adapter, connection, registration };
 }
 

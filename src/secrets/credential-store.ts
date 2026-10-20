@@ -89,16 +89,51 @@ function knowledgeSourceRef(sourceId: string): string {
 
 export const MCP_TOKEN_PATTERN = /^[\x21-\x7e]{8,8192}$/u;
 
+/** Metadata of one stored secret header (the value itself lives in `headers`). */
+export interface McpHeaderMeta {
+  /** Epoch ms of the last write of this header's value; null for a document written before updatedAt existed. */
+  updatedAt: number | null;
+  /** Last 4 characters, only for values of at least 12 characters. */
+  last4: string | null;
+}
+
+interface McpCredentialCommon {
+  /** Epoch ms of the last write of the primary secret (bearer / oauth token); null for a legacy document. */
+  updatedAt: number | null;
+  /** Secret request headers (name -> value) stored with the credential; never in settings. Bearer and headers kinds only. */
+  headers?: Record<string, string> | undefined;
+  headerMeta?: Record<string, McpHeaderMeta> | undefined;
+}
+
+/**
+ * One document per `mcp:<id>`. `bearer` may carry secret `headers` as well; `headers` is secret headers only (also used
+ * by a bearer server whose token is not set yet); `oauth` has no secret headers.
+ */
 export type McpCredential =
-  | { kind: "bearer"; accessToken: string }
-  | {
+  | (McpCredentialCommon & { kind: "bearer"; accessToken: string; last4: string | null })
+  | (McpCredentialCommon & { kind: "headers"; headers: Record<string, string> })
+  | (McpCredentialCommon & {
     kind: "oauth";
     accessToken: string;
+    last4: string | null;
     refreshToken?: string | undefined;
     /** Epoch milliseconds. */
     expiresAt?: number | undefined;
     tokenType?: string | undefined;
-  };
+  });
+
+type DistributiveOmit<T, K extends keyof never> = T extends unknown ? Omit<T, K> : never;
+/** What callers store: `updatedAt`, `last4` and `headerMeta` are computed by the store. */
+export type McpCredentialInput = DistributiveOmit<McpCredential, "updatedAt" | "last4" | "headerMeta">
+  & { updatedAt?: number | null | undefined; last4?: unknown; headerMeta?: unknown };
+
+/** Last 4 characters of a secret, only when it has at least 12. */
+export function secretLast4(value: string): string | null {
+  return value.length >= 12 ? value.slice(-4) : null;
+}
+
+export const MCP_SECRET_HEADER_NAME_PATTERN = /^[A-Za-z0-9!#$%&'*+.^_`|~-]{1,64}$/u;
+const MCP_SECRET_HEADER_VALUE_PATTERN = /^[\x21-\x7e]{1,2048}$/u;
 
 /** The access token of a stored bearer credential value, or null. */
 function bearerToken(raw: string | undefined): string | null {
@@ -119,7 +154,10 @@ function mcpRef(serverId: string): string {
   return `mcp:${serverId}`;
 }
 
-/** Validate and normalize a credential; throws a message that never contains the token. */
+/**
+ * Validate and normalize a credential; throws a message that never contains the token. `updatedAt` reads back as given
+ * (null when absent: legacy documents); `last4` and header meta are derived from the values.
+ */
 export function parseMcpCredential(value: unknown): McpCredential {
   if (typeof value !== "object" || value === null || Array.isArray(value)) throw new Error("MCP credential is invalid");
   const record = value as Record<string, unknown>;
@@ -128,10 +166,38 @@ export function parseMcpCredential(value: unknown): McpCredential {
     if (!MCP_TOKEN_PATTERN.test(text)) throw new Error(`MCP ${label} is invalid`);
     return text;
   };
+  const stamp = (candidate: unknown): number | null =>
+    typeof candidate === "number" && Number.isFinite(candidate) && candidate > 0 ? Math.trunc(candidate) : null;
+  const updatedAt = stamp(record.updatedAt);
+  let headers: Record<string, string> | undefined;
+  let headerMeta: Record<string, McpHeaderMeta> | undefined;
+  if (record.headers !== undefined) {
+    if (typeof record.headers !== "object" || record.headers === null || Array.isArray(record.headers)) throw new Error("MCP secret headers are invalid");
+    const entries = Object.entries(record.headers as Record<string, unknown>);
+    if (entries.length > 8) throw new Error("MCP secret headers are invalid");
+    const meta = typeof record.headerMeta === "object" && record.headerMeta !== null && !Array.isArray(record.headerMeta)
+      ? record.headerMeta as Record<string, { updatedAt?: unknown } | null>
+      : {};
+    headers = {};
+    headerMeta = {};
+    for (const [name, raw] of entries) {
+      const text = typeof raw === "string" ? raw.trim() : "";
+      if (!MCP_SECRET_HEADER_NAME_PATTERN.test(name) || !MCP_SECRET_HEADER_VALUE_PATTERN.test(text)) throw new Error("MCP secret header is invalid");
+      headers[name] = text;
+      headerMeta[name] = { updatedAt: stamp(meta[name]?.updatedAt) ?? updatedAt, last4: secretLast4(text) };
+    }
+    if (Object.keys(headers).length === 0) { headers = undefined; headerMeta = undefined; }
+  }
+  const extra = headers === undefined ? {} : { headers, headerMeta };
+  if (record.kind === "headers") {
+    if (headers === undefined) throw new Error("MCP secret headers are invalid");
+    return { kind: "headers", updatedAt, headers, headerMeta };
+  }
   const accessToken = token(record.accessToken, "access token");
-  if (record.kind === "bearer") return { kind: "bearer", accessToken };
+  if (record.kind === "bearer") return { kind: "bearer", accessToken, updatedAt, last4: secretLast4(accessToken), ...extra };
   if (record.kind !== "oauth") throw new Error("MCP credential kind is invalid");
-  const credential: McpCredential = { kind: "oauth", accessToken };
+  if (headers !== undefined) throw new Error("MCP credential is invalid");
+  const credential: McpCredential = { kind: "oauth", accessToken, updatedAt, last4: secretLast4(accessToken) };
   if (record.refreshToken !== undefined) credential.refreshToken = token(record.refreshToken, "refresh token");
   if (record.expiresAt !== undefined) {
     if (typeof record.expiresAt !== "number" || !Number.isFinite(record.expiresAt) || record.expiresAt <= 0) {
@@ -174,6 +240,33 @@ export class CredentialStore {
     chmodSync(parent, 0o700);
     if (existsSync(path)) chmodSync(path, 0o600);
     return new CredentialStore(path);
+  }
+
+  /**
+   * Every stored secret value (MCP access / refresh tokens and secret header values, A2A and CLI-session tokens, channel
+   * secrets) for the root process's redacting console. Values shorter than 8 characters are skipped: they would redact
+   * ordinary words. Never logged, never returned over a network.
+   */
+  secretValues(): string[] {
+    const out = new Set<string>();
+    const add = (value: unknown): void => { if (typeof value === "string" && value.length >= 8) out.add(value); };
+    let document: CredentialDocument;
+    try { document = this.read(); } catch { return []; }
+    for (const [ref, entry] of Object.entries(document.values)) {
+      const raw = entry?.value;
+      if (typeof raw !== "string") continue;
+      if (ref.startsWith("mcp:")) {
+        try {
+          const credential = parseMcpCredential(JSON.parse(raw));
+          if ("accessToken" in credential) add(credential.accessToken);
+          if (credential.kind === "oauth") add(credential.refreshToken);
+          for (const header of Object.values(credential.headers ?? {})) add(header);
+          continue;
+        } catch { /* fall through: treat a malformed document as one opaque secret */ }
+      }
+      add(raw);
+    }
+    return [...out];
   }
 
   private read(): CredentialDocument {
@@ -278,12 +371,29 @@ export class CredentialStore {
   }
 
   /** Generic MCP server credentials (JSON, see McpCredential) live under `mcp:<serverId>`. */
-  putMcpCredential(serverId: string, credential: McpCredential): number {
+  putMcpCredential(serverId: string, credential: McpCredentialInput, now: number = Date.now()): number {
     const ref = mcpRef(serverId);
-    const value = JSON.stringify(parseMcpCredential(credential));
+    const parsed = parseMcpCredential({ ...credential, updatedAt: undefined, headerMeta: undefined });
     return withCredentialLock(this.path, () => {
       const document = this.read();
-      const generation = (document.values[ref]?.generation ?? 0) + 1;
+      const stored = document.values[ref];
+      let previous: McpCredential | null = null;
+      try { previous = stored === undefined ? null : parseMcpCredential(JSON.parse(stored.value)); } catch { previous = null; }
+      // A value that did not change keeps its timestamp; a new or rotated one is stamped now.
+      const sameToken = previous !== null && previous.kind === parsed.kind && previous.kind !== "headers" && parsed.kind !== "headers"
+        && previous.accessToken === parsed.accessToken && previous.updatedAt !== null;
+      let updatedAt: number | null = sameToken ? previous!.updatedAt : now;
+      let headerMeta: Record<string, McpHeaderMeta> | undefined;
+      if (parsed.headers !== undefined) {
+        headerMeta = {};
+        for (const [name, headerValue] of Object.entries(parsed.headers)) {
+          const before = previous?.headers?.[name] === headerValue ? previous.headerMeta?.[name]?.updatedAt ?? null : null;
+          headerMeta[name] = { updatedAt: before ?? now, last4: secretLast4(headerValue) };
+        }
+      }
+      if (parsed.kind === "headers") updatedAt = Math.max(...Object.values(headerMeta!).map((meta) => meta.updatedAt ?? 0));
+      const value = JSON.stringify({ ...parsed, updatedAt, ...(headerMeta === undefined ? {} : { headerMeta }) });
+      const generation = (stored?.generation ?? 0) + 1;
       document.values[ref] = { value, generation };
       this.writeDocument(document);
       return generation;
@@ -323,7 +433,7 @@ export class CredentialStore {
     const ref = mcpRef(serverId);
     const legacyRef = knowledgeSourceRef(serverId);
     if (this.read().values[legacyRef] === undefined) return undefined;
-    const bearer = (token: string) => JSON.stringify({ kind: "bearer", accessToken: token });
+    const bearer = (token: string) => JSON.stringify({ kind: "bearer", accessToken: token }); // no updatedAt: shown as unknown
     try {
       return withCredentialLock(this.path, () => {
         const document = this.read();
@@ -458,9 +568,12 @@ function structuredSecretFields(value: string): string[] {
     const parsed = JSON.parse(text) as unknown;
     if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return [];
     // accessToken / refreshToken / any *_token / *Token field and "secret".
-    return Object.entries(parsed as Record<string, unknown>)
+    const record = parsed as Record<string, unknown>;
+    const headers = typeof record.headers === "object" && record.headers !== null && !Array.isArray(record.headers)
+      ? Object.values(record.headers as Record<string, unknown>) : [];
+    return [...Object.entries(record)
       .filter(([key]) => key === "secret" || /(?:_token|Token)$/u.test(key))
-      .map(([, item]) => item)
+      .map(([, item]) => item), ...headers]
       .filter((item): item is string => typeof item === "string" && item.trim().length >= 4)
       .map((item) => item.trim());
   } catch {
@@ -528,6 +641,11 @@ export function redact(value: unknown, secrets: readonly string[]): unknown {
   return visit(value);
 }
 
+/** VoxLoom's own bearer-style tokens: `vlu_` (user session), `vlg_` (chat grant), `vlb_` (binding code) plus a long random tail. */
+const VOXLOOM_TOKEN_PATTERN = /\bvl[a-z]_[A-Za-z0-9_-]{16,}/gu;
+/** R4 one-time login link: the token is the last segment of `/login/link/<token>` (a full URL or a bare path); nothing after the prefix survives. */
+const LOGIN_LINK_PATH_PATTERN = /(\/login\/link\/)[A-Za-z0-9_-]{8,}/gu;
+
 export function redactSensitiveText(
   value: unknown,
   knownSecrets: readonly string[],
@@ -536,6 +654,8 @@ export function redactSensitiveText(
   return String(redact(String(value), knownSecrets))
     .replace(/\bwss?:\/\/[^\s"'<>]+/giu, "[REDACTED]")
     .replace(/\bBearer\s+[^\s,;"']+/giu, "Bearer [REDACTED]")
+    .replace(VOXLOOM_TOKEN_PATTERN, "[REDACTED]")
+    .replace(LOGIN_LINK_PATH_PATTERN, "$1[REDACTED]")
     .replace(
       new RegExp(`((?:${labels})["']?\\s*[:=]\\s*)(?:"[^"]*"|'[^']*'|[^\\s,;]+)`, "giu"),
       "$1[REDACTED]",
@@ -653,6 +773,11 @@ function redactingConsoleMethod(
   return (...values) => {
     sink(...redactConsoleArguments(values, [...consoleSecrets]));
   };
+}
+
+/** Redacts with every secret the root console has registered through {@link installRedactingConsole}. */
+export function redactWithConsoleSecrets(value: string): string {
+  return redactSensitiveText(value, [...consoleSecrets]);
 }
 
 export function installRedactingConsole(knownSecrets: readonly string[]): void {

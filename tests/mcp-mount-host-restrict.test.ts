@@ -30,14 +30,14 @@ test("restricted prepare names allow-listed tools by access level; readOnly only
     runRef: "r1", serverIds: ["rw"], ownerAccountId: PLATFORM_OWNER_ACCOUNT_ID, confirmation,
     restrict: { tools: new Map([["rw", new Map<string, "read" | "write">([["get_quote", "read"], ["submit_order", "read"], ["missing", "read"]])]]) },
   });
-  expect(lease?.grant.servers).toEqual([{ serverId: "rw", label: "RW", readOnly: true, tools: [{ name: "get_quote", tier: "read" }], more: 0 }]);
+  expect(lease?.grant.servers).toEqual([{ serverId: "rw", label: "RW", readOnly: true, tools: [{ name: "get_quote", tier: "read", level: "read" }], more: 0 }]);
   await lease?.close();
   // A write entry is listed (write tier) on a writable server and flips readOnly off; a read entry on a write-tier tool is not.
   const withWrite = await host.prepare({
     runRef: "r2", serverIds: ["rw"], ownerAccountId: PLATFORM_OWNER_ACCOUNT_ID, confirmation,
     restrict: { tools: new Map([["rw", new Map<string, "read" | "write">([["get_quote", "read"], ["submit_order", "write"], ["broken", "write"]])]]) },
   });
-  expect(withWrite?.grant.servers).toEqual([{ serverId: "rw", label: "RW", readOnly: false, tools: [{ name: "get_quote", tier: "read" }, { name: "submit_order", tier: "write" }], more: 0 }]);
+  expect(withWrite?.grant.servers).toEqual([{ serverId: "rw", label: "RW", readOnly: false, tools: [{ name: "get_quote", tier: "read", level: "read" }, { name: "submit_order", tier: "write", level: "write" }], more: 0 }]);
   await withWrite?.close();
   // The tools catalogue reports what a share could offer even on a writable server.
   const catalogue = await host.tools(PLATFORM_OWNER_ACCOUNT_ID, "rw");
@@ -52,4 +52,36 @@ test("restricted prepare names allow-listed tools by access level; readOnly only
   await demoted?.close();
   const roCatalogue = await host.tools(PLATFORM_OWNER_ACCOUNT_ID, "rw");
   expect(roCatalogue.ok && roCatalogue.tools.map(tool => [tool.name, tool.tier, tool.share]).sort()).toEqual([["broken", "read", "read"], ["get_quote", "read", "read"], ["submit_order", "denied", "write"]]);
+});
+
+test("restricted prepare names high entries with their reason; a write entry whose upstream is high, and a high entry on a read-only server, are not named", async () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "mcp-host-restrict-high-"))); cleanups.push(() => rmSync(root, { recursive: true, force: true }));
+  const paths = resolvePaths(root);
+  const mock = startMockMcpServer({ extraTools: [{ name: "wipe_all", annotations: { destructiveHint: true } }, { name: "send_mail", annotations: { openWorldHint: true } }] });
+  cleanups.push(() => mock.stop());
+  const config = (readOnly: boolean) => ({ serverId: "rw", label: "RW", url: mock.url, transport: "streamable-http" as const, auth: { kind: "bearer" as const }, readOnly, timeoutMs: 5000, createdAt: new Date().toISOString() });
+  writeSettings(paths, { mcpServers: [config(false)] });
+  const store = CredentialStore.open(paths.credentialsFile);
+  store.putMcpCredential("rw", { kind: "bearer", accessToken: mock.accessToken });
+  const host = createMcpMountHost({ paths, credentials: store, audit: () => {} });
+  cleanups.push(() => host.close());
+  const confirmation = { request: async () => "rejected" as const };
+  const prepare = (runRef: string, entries: Array<[string, "read" | "write" | "high"]>) => host.prepare({
+    runRef, serverIds: ["rw"], ownerAccountId: PLATFORM_OWNER_ACCOUNT_ID, confirmation, restrict: { tools: new Map([["rw", new Map(entries)]]) },
+  });
+  const lease = await prepare("r1", [["get_quote", "read"], ["submit_order", "high"], ["wipe_all", "high"], ["send_mail", "write"]]);
+  expect(lease?.grant.servers[0]).toEqual({
+    serverId: "rw", label: "RW", readOnly: false, more: 0,
+    tools: [
+      { name: "get_quote", tier: "read", level: "read" }, { name: "submit_order", tier: "write", level: "write" },
+      { name: "wipe_all", tier: "write", level: "high", reason: "destructive" },
+    ],
+  });
+  await lease?.close();
+  const catalogue = await host.tools(PLATFORM_OWNER_ACCOUNT_ID, "rw");
+  expect(catalogue.ok && catalogue.tools.find(tool => tool.name === "send_mail")).toMatchObject({ tier: "write", share: "write", level: "high", reason: "external_send", levelSource: "annotation", declared: { level: "high", reason: "external_send" } });
+  writeSettings(paths, { mcpServers: [config(true)] });
+  const demoted = await prepare("r2", [["get_quote", "read"], ["wipe_all", "high"]]);
+  expect(demoted?.grant.servers[0]?.tools).toEqual([{ name: "get_quote", tier: "read", level: "read" }]);
+  await demoted?.close();
 });

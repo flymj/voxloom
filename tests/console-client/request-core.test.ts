@@ -136,7 +136,6 @@ describe("Console A2 scope and safe errors", () => {
     ["conflict", "内容已变化，请核对最新版本。"],
     ["not_found", "请求的资源已不存在。"],
     ["USERNAME_TAKEN", "用户名已被使用，请换一个。"],
-    ["INVALID_INVITATION", "邀请码无效、已到期或已用尽，请联系管理员。"],
     ["INVALID_CREDENTIALS", "用户名或密码不正确，请重新登录。"],
     ["INVALID_INPUT", "请检查输入内容。"],
   ] as const;

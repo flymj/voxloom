@@ -165,12 +165,11 @@ async function fixture() {
   }
   const admin = async <T = Record<string, unknown>>(account: Account, path: string, method = "GET", body?: unknown, status = 200) =>
     (await json<T>(consoleOrigin, "/api/admin/v1" + path, account.cookie, method, body, status, account.userId)).body;
-  const invitation = registry.accounts().createInvitation({ maxUses: 2 });
   const accounts: Account[] = [];
   for (const actor of actors) {
     const password = "Local-integration-password-123";
     const registered = await json<{ user: { userId: string } }>(consoleOrigin, "/api/auth/v1/register", "", "POST", {
-      username: actor.username, password, invitationCode: invitation.code,
+      username: actor.username, password, 
     }, 201);
     const login = await json<{ user: { userId: string } }>(consoleOrigin, "/api/auth/v1/login", "", "POST", { username: actor.username, password });
     expect(login.body.user.userId).toBe(registered.body.user.userId);
@@ -248,14 +247,12 @@ test.skipIf(!supportsRealWorkers())("real account workers: full console models a
   for (const [index, account] of f.accounts.entries()) {
     await f.admin(account, "/settings", "PATCH", { maxConcurrentInbox: index + 2 });
     agents.push(await f.admin<AgentDefinition>(account, "/agents", "POST", {
-      displayName: `${account.username} assistant`, modelId: "same:chat", capabilityPacks: ["assistant"],
-      instructions: "Answer this message directly. Do not call tools.", knowloomKbs: [], dreamTime: null,
+      displayName: `${account.username} assistant`, modelId: "same:chat", instructions: "Answer this message directly. Do not call tools.", knowloomKbs: [], dreamTime: null,
     }, 201));
   }
   const coding = await f.admin<AgentDefinition>(alice, "/agents", "POST", {
-    displayName: "Alice coding agent", modelId: "same:chat", capabilityPacks: ["assistant", "coding"], knowloomKbs: [], dreamTime: null,
+    displayName: "Alice coding agent", modelId: "same:chat", knowloomKbs: [], dreamTime: null,
   }, 201);
-  expect(coding.capabilityPacks).toEqual(["assistant", "coding"]);
   expect((await f.admin<AgentDefinition[]>(alice, "/agents")).map((agent) => agent.agentId)).toContain(coding.agentId);
   expect((await f.admin<AgentDefinition[]>(bob, "/agents")).map((agent) => agent.agentId)).toEqual([agents[1]!.agentId]);
   expect(f.registry.listAgents()).toEqual([]);

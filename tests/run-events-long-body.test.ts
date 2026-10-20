@@ -35,7 +35,7 @@ test.each(["accumulated", "direct"])("complete %s long body survives log reopen 
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
-test("long admitted body retains the card tail and its full-text entry", async () => {
+test("long admitted body reaches the card completely and remains durable", async () => {
   const h = createHarness();
   try {
     const text = `${"A".repeat(70_000)}END-MARKER`;
@@ -45,8 +45,8 @@ test("long admitted body retains the card tail and its full-text entry", async (
     await h.settle();
     const content = h.adapterCalls().at(-1)?.content ?? "";
     expect(content).toContain("END-MARKER");
-    expect(content).toContain("全文：");
-    expect(content.length).toBeLessThanOrEqual(2100);
+    expect(content).toContain(text);
+    expect(content).not.toContain("全文：");
     expect(h.consoleLog().finalBody(h.task.taskId)).toBe(text);
   } finally { h.close(); }
 });

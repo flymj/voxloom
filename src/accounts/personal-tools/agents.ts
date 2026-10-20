@@ -4,7 +4,7 @@ import type { PersonalAgentGrants, PersonalAgentView } from "./http-contract.ts"
 
 const view = (row: CatalogRow): PersonalAgentView => ({
   ownerAccountId: row.ownerAccountId, agentId: row.agentId, revision: row.revision, name: row.name, access: row.pzoneAccess, serviceProfile: { ...row.serviceProfile },
-  kind: row.kind, a2aCardUrl: row.kind === "a2a" ? row.a2aCardUrl : null, a2aAuth: row.a2aAuth, a2aPublished: row.a2aPublished,
+  kind: row.kind, a2aCardUrl: row.kind === "a2a" ? row.a2aCardUrl : null, a2aAuth: row.a2aAuth, a2aPublished: row.a2aPublished, readOnly: row.readOnly,
   maxTaskRuntimeSeconds: row.maxTaskRuntimeSeconds,
 });
 

@@ -1,3 +1,4 @@
+import { mcpCredentialComplete } from "./credential-view.ts";
 import { PLATFORM_OWNER_ACCOUNT_ID } from "../accounts/personal-tools/channel-ledger.ts";
 import { prepareAccountTenant } from "../accounts/tenant-layout.ts";
 import type { VoxLoomPaths } from "../config/paths.ts";
@@ -7,20 +8,41 @@ import { CredentialStore } from "../secrets/credential-store.ts";
 import {
   startMcpMountServer,
   type McpAuditLine,
+  type McpGrantBudget,
   type McpConfirmationPort,
   type McpGrantRestriction,
   type McpMountServerHandle,
+  type McpRouteLine,
 } from "./mount-server.ts";
 import { accountIntegrationEnvironment } from "../config/account-integrations.ts";
 import { WEB_ACCESS_SERVER_NAME, resolveWebAccessConfig } from "../web/access-config.ts";
 import { startWebAccessServer, type WebAccessServerHandle } from "../web/access-server.ts";
 import { McpClient, McpError, type McpTool } from "./client.ts";
-import { createMcpClient, mcpToolTier, type McpServiceOptions, type McpToolTier } from "./servers.ts";
+import {
+  classifyTool, createMcpClient, declaredToolLevel, mcpLevelRank, mcpToolTier,
+  type McpHighReason, type McpLevelSource, type McpServiceOptions, type McpToolLevel, type McpToolTier,
+} from "./servers.ts";
+import { McpStatusStore } from "./server-status.ts";
 
 /** One run's mount: the grant that goes to the executor, and the call that revokes it. */
 export interface McpMountLease {
   grant: McpRunGrant;
+  /** Layer server ids that were not mounted because the base (own) set already has a server with that id. */
+  skippedShared?: string[];
+  /** Call counters so far; null after the lease closed. */
+  budget?(): McpGrantBudget | null;
   close(): Promise<void>;
+}
+
+export interface McpMountLayer {
+  /** Whose MCP configuration the ids refer to. */
+  ownerAccountId: string;
+  principalAccountId?: string | undefined;
+  serverIds: readonly string[];
+  restrict: McpGrantRestriction;
+  confirmation?: McpConfirmationPort | undefined;
+  /** How the group names the source of these servers (the mount instruction says 「共享自 …」). */
+  sourceLabel?: string | undefined;
 }
 
 /** One server in an owner's scope, as an Agent may see it. Never carries a URL, header or token. */
@@ -37,6 +59,14 @@ export interface McpScopeTool {
   /** Tier if the server were writable: what a group share can offer (`read`, `write` or `denied`). */
   share: McpToolTier;
   description: string;
+  /** Effective risk level (read / write / high) and where it came from. */
+  level: McpToolLevel;
+  levelSource: McpLevelSource;
+  reason?: McpHighReason;
+  /** What the upstream annotations alone say, shown next to an override. */
+  declared: { level: McpToolLevel; reason?: McpHighReason };
+  /** True when an overridden tool's upstream declaration differs from what it was when first seen under the override. */
+  declarationChanged?: boolean;
 }
 
 export type McpScopeToolsResult =
@@ -60,6 +90,11 @@ export interface McpMountHost {
   /** Null when none of `serverIds` is a configured server any more. */
   prepare(input: {
     runRef: string;
+    /** Copied onto the grant's audit lines. */
+    correlationId?: string | undefined;
+    /** Copied onto the grant's audit lines: the account whose scope serves the call, and who asked for the run. */
+    principalAccountId?: string | undefined;
+    requesterSubjectId?: string | undefined;
     serverIds: readonly string[];
     /** Required unless the host was created with its own `confirmation` (the one port its proxy uses). */
     confirmation?: McpConfirmationPort | undefined;
@@ -70,6 +105,17 @@ export interface McpMountHost {
     ownerAccountId: string;
     /** Group-shared grant: allow-listed read tools (and confirmed write tools), with guard and budgets; see `McpGrantRestriction`. */
     restrict?: McpGrantRestriction | undefined;
+    /** R13: a read-only Agent. The base servers are mounted with a read ceiling: tools judged above read are refused (`refused_level`). */
+    readCeiling?: boolean | undefined;
+    /** Identity of the base servers when the grant is restricted (`shared`). */
+    identity?: "shared" | undefined;
+    /**
+     * R6-2: the group's shared servers inside a member's own run. Each layer reads ANOTHER account's scope under its own restriction
+     * and budgets; a server id the base already mounts is skipped (the member's own copy wins). The base servers become identity `self`.
+     */
+    layers?: readonly McpMountLayer[] | undefined;
+    /** Routing facts of every call of a grant with an identity (`tool.route`). */
+    onRoute?: ((line: McpRouteLine) => void) | undefined;
   }): Promise<McpMountLease | null>;
   close(): Promise<void>;
 }
@@ -148,7 +194,7 @@ export function createMcpMountHost(options: {
     const key = `${owner}\u0000${config.serverId}\u0000${config.url}`;
     const cached = toolCache.get(key);
     if (cached !== undefined && Date.now() - cached.at < TOOL_CACHE_MS) return cached.tools;
-    if (config.auth.kind !== "none" && scope.credentials.getMcpCredential(config.serverId) === null) throw new McpError("unauthorized", "not authenticated");
+    if (!mcpCredentialComplete(config, scope.credentials.getMcpCredential(config.serverId))) throw new McpError("unauthorized", "not authenticated");
     const client = clientFor(owner, scope, config);
     try {
       const tools = await client.listTools({ signal });
@@ -158,6 +204,30 @@ export function createMcpMountHost(options: {
     } finally {
       await client.close().catch(() => {});
     }
+  };
+  /**
+   * Tool names whose upstream declaration changed since they were first seen under a user override. The baseline is kept
+   * per server next to the status cache and dropped for tools that no longer have an override.
+   */
+  const declarationChanges = (root: string, config: McpServerConfig, tools: readonly McpTool[]): Set<string> => {
+    const changed = new Set<string>();
+    const levels = config.tools?.levels;
+    const store = new McpStatusStore(root);
+    try {
+      const before = store.readDeclared(config.serverId);
+      const next: Record<string, string> = {};
+      for (const tool of tools) {
+        if (levels?.[tool.name] === undefined) continue;
+        const declared = declaredToolLevel(tool);
+        const key = `${declared.level}:${declared.reason ?? ""}`;
+        next[tool.name] = before[tool.name] ?? key;
+        if (next[tool.name] !== key) changed.add(tool.name);
+      }
+      if (JSON.stringify(before) !== JSON.stringify(next)) store.writeDeclared(config.serverId, next);
+    } catch {
+      // best effort: a note about a changed declaration must never fail the listing
+    }
+    return changed;
   };
   let starting: Promise<McpMountServerHandle> | null = null;
   const server = (confirmation: McpConfirmationPort): Promise<McpMountServerHandle> => {
@@ -187,68 +257,103 @@ export function createMcpMountHost(options: {
         serverId: item.serverId,
         label: item.label,
         readOnly: item.readOnly,
-        credentialConfigured: scope.credentials.getMcpCredential(item.serverId) !== null,
+        credentialConfigured: mcpCredentialComplete(item, scope.credentials.getMcpCredential(item.serverId)) && item.auth.kind !== "none",
       }));
     },
     async tools(ownerAccountId, serverId, signal) {
       const scope = scopeOf(ownerAccountId);
       const config = readSettings(scope.paths).mcpServers.find((item) => item.serverId === serverId && mountable(item));
       if (config === undefined) return { ok: false, reason: "unknown_server" };
-      if (config.auth.kind !== "none" && scope.credentials.getMcpCredential(serverId) === null) return { ok: false, reason: "not_authenticated" };
+      if (!mcpCredentialComplete(config, scope.credentials.getMcpCredential(serverId))) return { ok: false, reason: "not_authenticated" };
       try {
         const raw = await fetchTools(ownerAccountId, scope, config, AbortSignal.any([...(signal === undefined ? [] : [signal]), AbortSignal.timeout(config.timeoutMs)]));
+        const changed = declarationChanges(scope.paths.root, config, raw);
         return {
           ok: true,
           server: { serverId: config.serverId, label: config.label, readOnly: config.readOnly },
-          tools: raw.map((tool) => ({
-            name: tool.name,
-            tier: mcpToolTier(config, tool),
-            share: mcpToolTier({ ...config, readOnly: false }, tool),
-            description: tool.description.replace(/\s+/gu, " ").trim().slice(0, DESCRIPTION_MAX),
-          })),
+          tools: raw.map((tool) => {
+            const verdict = classifyTool(config, tool);
+            return {
+              name: tool.name,
+              tier: mcpToolTier(config, tool),
+              share: mcpToolTier({ ...config, readOnly: false }, tool),
+              description: tool.description.replace(/\s+/gu, " ").trim().slice(0, DESCRIPTION_MAX),
+              level: verdict.level,
+              levelSource: verdict.levelSource,
+              ...(verdict.reason === undefined ? {} : { reason: verdict.reason }),
+              declared: (({ level, reason }) => ({ level, ...(reason === undefined ? {} : { reason }) }))(declaredToolLevel(tool)),
+              ...(changed.has(tool.name) ? { declarationChanged: true } : {}),
+            };
+          }),
         };
       } catch (error) {
         return { ok: false, reason: error instanceof McpError && error.code === "unauthorized" ? "unauthorized" : error instanceof McpError && error.code === "unreachable" ? "unreachable" : "failed" };
       }
     },
-    async prepare({ runRef, serverIds, confirmation, ownerAccountId, restrict }) {
+    async prepare({ runRef, correlationId, principalAccountId, requesterSubjectId, serverIds, confirmation, ownerAccountId, restrict, readCeiling, identity, layers, onRoute }) {
       const scope = scopeOf(ownerAccountId);
       if (supportsWebAccess && serverIds.includes(WEB_ACCESS_SERVER_NAME)) await ensureWeb(ownerAccountId, scope);
       const configured = configs(ownerAccountId, scope).filter(item => serverIds.includes(item.serverId));
-      if (configured.length === 0) return null;
+      // Layers: configured servers of each layer's own owner scope, minus ids the base already mounts (the member's own copy wins).
+      const baseIds = new Set(configured.map(item => item.serverId));
+      const skippedShared: string[] = [];
+      const layerPlans = (layers ?? []).map(layer => {
+        const layerScope = scopeOf(layer.ownerAccountId);
+        const items = configs(layer.ownerAccountId, layerScope).filter(item => layer.serverIds.includes(item.serverId));
+        const mounted = items.filter(item => { if (baseIds.has(item.serverId)) { skippedShared.push(item.serverId); return false; } baseIds.add(item.serverId); return true; });
+        return { layer, layerScope, items: mounted };
+      }).filter(plan => plan.items.length > 0);
+      if (configured.length === 0 && layerPlans.length === 0) return null;
       const handle = await server(options.confirmation ?? confirmation ?? { request: async () => "rejected" });
-      const issued = handle.issueGrant({ runRef, serverIds: configured.map((item) => item.serverId), scope: ownerAccountId, restrict });
+      const layered = layerPlans.length > 0;
+      const issued = handle.issueGrant({
+        runRef, correlationId, principalAccountId, requesterSubjectId, serverIds: configured.map((item) => item.serverId), scope: ownerAccountId, restrict,
+        ...(readCeiling === true ? { readCeiling: true } : {}),
+        ...(layered ? { identity: "self" as const } : identity === undefined ? {} : { identity }),
+        ...(layered ? { layers: layerPlans.map(plan => ({ serverIds: plan.items.map(item => item.serverId), scope: plan.layer.ownerAccountId, principalAccountId: plan.layer.principalAccountId,
+          restrict: plan.layer.restrict, confirmation: plan.layer.confirmation })) } : {}),
+        ...(onRoute === undefined ? {} : { onRoute }),
+      });
       // Tool tiers for the run instruction. Best effort: an unreachable server is listed without tools, never blocks the run.
       const signal = AbortSignal.timeout(GRANT_TOOLS_TIMEOUT_MS);
-      const servers = await Promise.all(configured.map(async (item) => {
-        const access = restrict?.tools.get(item.serverId);
+      const describe = async (owner: string, ownerScope: OwnerScope, item: McpServerConfig, restriction: McpGrantRestriction | undefined, tag: { identity?: "self" | "shared"; source?: string }) => {
+        const access = restriction?.tools.get(item.serverId);
         // Restricted: only allow-listed tools are named; `readOnly` is true only while every listed tool is a read.
         const base = {
           serverId: item.serverId, label: item.label,
-          readOnly: restrict === undefined ? item.readOnly : ![...(access?.values() ?? [])].includes("write"),
+          readOnly: restriction === undefined ? item.readOnly : ![...(access?.values() ?? [])].some((level) => level !== "read"),
+          ...(tag.identity === undefined ? {} : { identity: tag.identity }), ...(tag.source === undefined ? {} : { source: tag.source }),
         };
         try {
-          const visible = (await fetchTools(ownerAccountId, scope, item, signal))
-            .filter((tool) => restrict === undefined || access?.has(tool.name) === true)
-            .map((tool) => {
-              const level = access?.get(tool.name);
-              // A write entry is judged as on a writable server, and only counts while the server really is writable.
-              const tier = restrict === undefined ? mcpToolTier(item, tool)
-                : level === "write" ? (item.readOnly ? "denied" : mcpToolTier({ ...item, readOnly: false }, tool))
-                  : mcpToolTier({ ...item, readOnly: true }, tool);
-              return { name: tool.name, tier, level };
+          const visible = (await fetchTools(owner, ownerScope, item, signal))
+            .filter((tool) => restriction === undefined || access?.has(tool.name) === true)
+            .flatMap((tool) => {
+              const verdict = classifyTool({ ...item, readOnly: false }, tool);
+              const shared = access?.get(tool.name);
+              // Same rule as the proxy: a restricted entry counts only while the upstream level still fits it, and the server is writable.
+              const tier = restriction === undefined ? mcpToolTier(item, tool)
+                : !verdict.allowed ? "denied"
+                  : shared === "read" ? (verdict.level === "read" ? "read" : "denied")
+                    : shared === "write" ? (!item.readOnly && verdict.level === "write" ? "write" : "denied")
+                      : shared === "high" ? (!item.readOnly && verdict.level !== "read" ? "write" : "denied") : "denied";
+              if (tier === "denied" || !GRANT_TOOL_NAME.test(tool.name)) return [];
+              return [{ name: tool.name, tier, level: verdict.level, ...(verdict.level === "high" && verdict.reason !== undefined ? { reason: verdict.reason } : {}) }];
             })
-            .filter((tool): tool is { name: string; tier: "read" | "write"; level: "read" | "write" | undefined } =>
-              tool.tier !== "denied" && GRANT_TOOL_NAME.test(tool.name) && (restrict === undefined || tool.tier === tool.level))
-            .map(({ name, tier }) => ({ name, tier }))
-            .sort((a, b) => (a.tier === b.tier ? 0 : a.tier === "read" ? -1 : 1) || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+            .sort((a, b) => mcpLevelRank(a.level) - mcpLevelRank(b.level) || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
           return { ...base, tools: visible.slice(0, MCP_INSTRUCTION_TOOLS_PER_SERVER), more: Math.max(0, visible.length - MCP_INSTRUCTION_TOOLS_PER_SERVER) };
         } catch {
           return base;
         }
-      }));
+      };
+      const servers = await Promise.all([
+        ...configured.map((item) => describe(ownerAccountId, scope, readCeiling === true ? { ...item, readOnly: true } : item, restrict, layered ? { identity: "self" } : {})),
+        ...layerPlans.flatMap(plan => plan.items.map(item => describe(plan.layer.ownerAccountId, plan.layerScope, item, plan.layer.restrict,
+          { identity: "shared", ...(plan.layer.sourceLabel === undefined ? {} : { source: plan.layer.sourceLabel }) }))),
+      ]);
       return {
         grant: { url: handle.url, token: issued.token, servers },
+        ...(skippedShared.length === 0 ? {} : { skippedShared }),
+        budget: () => handle.grantBudget(issued.grantId),
         close: () => handle.revokeGrant(issued.grantId),
       };
     },

@@ -83,20 +83,20 @@ test("production pump persists failed card delivery on the owner's task trace wi
   expect(log.finalBody(TASK)).toBe("Durable task result");
 });
 
-test.each([undefined, "https://console.example/personal"])("production long-result card links to the actual owner task route with console base %s", async (consoleUrl) => {
+test.each([undefined, "https://console.example/personal"])("production full group result links to the actual owner task route with console base %s", async (consoleUrl) => {
   const dir = root();
   const ledger = ChannelTaskLedger.open(dir);
   cleanups.push(() => ledger.close());
-  const intakeId = ledger.submitIntake({ provider: "dingtalk", hostAccountId: PLATFORM_OWNER_ACCOUNT_ID, connectionId: "verified", installationId: "inst", conversationId: "cv", conversationKind: "direct", messageId: "long-result", sender: { clientId: "synthetic-client", corpId: "synthetic-corp", subjectKind: "staff", subjectId: "staff", displayName: "Fixture" }, agentOwnerId: USER, agentId: "agent", agentRevision: 1, text: "test" }).intakeId;
+  const intakeId = ledger.submitIntake({ provider: "dingtalk", hostAccountId: PLATFORM_OWNER_ACCOUNT_ID, connectionId: "verified", installationId: "inst", conversationId: "cv", conversationKind: "group", messageId: "long-result", sender: { clientId: "synthetic-client", corpId: "synthetic-corp", subjectKind: "staff", subjectId: "staff", displayName: "Fixture" }, agentOwnerId: USER, agentId: "agent", agentRevision: 1, text: "test" }).intakeId;
   expect(intakeId).not.toBe(TASK);
   ledger.claimIntake("console", { limit: 1, staleAfterMs: 0 });
   ledger.settleIntake("console", intakeId, { outcome: "task", userId: USER, requestId: TASK });
-  ledger.ensureStreamRecord({ streamId: intakeId, intakeId, targetKind: "direct", hostAccountId: PLATFORM_OWNER_ACCOUNT_ID, connectionId: "verified", conversationId: "cv", conversationKind: "direct", recipient: { subjectKind: "staff", subjectId: "staff" }, mode: "streaming" });
+  ledger.ensureStreamRecord({ streamId: intakeId, intakeId, targetKind: "conversation", hostAccountId: PLATFORM_OWNER_ACCOUNT_ID, connectionId: "verified", conversationId: "cv", conversationKind: "group", recipient: { subjectKind: "staff", subjectId: "staff" }, mode: "streaming" });
   ledger.markStreamTerminal(intakeId, 1);
   const log = new RunEventLog(dir);
   log.appendBatch(TASK, USER, true, [
     { source: { taskId: TASK, runRound: 1, sourceSeq: 1 }, event: { kind: "body.commit", outputId: "long", text: "L".repeat(4000) + "RESULT-TAIL" } },
-    { source: { taskId: TASK, runRound: 1, sourceSeq: 2 }, event: { kind: "terminal", code: "completed" } },
+    { source: { taskId: TASK, runRound: 1, sourceSeq: 2 }, event: { kind: "terminal", code: "completed", resultOutputId: "long" } },
   ]);
   const listeners = new Set<() => void>();
   const now = Object.assign(() => 1000, { subscribe(listener: () => void) { listeners.add(listener); return () => { listeners.delete(listener); }; } });
@@ -105,14 +105,51 @@ test.each([undefined, "https://console.example/personal"])("production long-resu
     dataRoot: dir, ledger, now, ...(consoleUrl === undefined ? {} : { consoleUrl }),
     log: { readPage: (_id, after, limit) => log.readPage(TASK, after, limit), finalBody: () => log.finalBody(TASK) },
     send: { capabilities: () => ({ ...caps, isolatesStaleUpdates: true }), startStream: async input => { contents.push(input.content); }, updateStream: async input => { contents.push(input.content); }, sendFinalized: async () => ({ providerMessageId: "unused", mode: "proactive" }) },
-    visibility: () => ({ conversationKind: "direct", tainted: false, epoch: 1, approvalActive: true, recipientAddressable: true }),
+    visibility: () => ({ conversationKind: "group", publicGroupResult: true, tainted: false, epoch: 1, approvalActive: true, recipientAddressable: true }),
   });
   cleanups.push(() => pump.stop());
   pump.start();
   for (const listener of listeners) listener();
   await Bun.sleep(10);
   expect(contents.length).toBeGreaterThan(0);
-  expect(contents[0]).toContain(`${consoleUrl ?? "/"}#tasks/${TASK}`);
+  if (consoleUrl) expect(contents[0]).toContain(`${consoleUrl}#tasks/${TASK}`);
+  else {
+    expect(contents[0]).not.toContain("/#tasks/");
+    expect(contents[0]).toContain("Console「我的任务」");
+  }
+  expect(contents[0]).toContain("L".repeat(4000) + "RESULT-TAIL");
   expect(contents[0]).not.toContain(`#tasks/${intakeId}`);
   expect(contents[0]).toContain("RESULT-TAIL");
+});
+
+
+test.each(["clean_shared", "private_shared", "missing_bound", "legacy"] as const)("production group card visibility uses the admitted session: %s", async (mode) => {
+  const dir = root(), ledger = ChannelTaskLedger.open(dir);
+  cleanups.push(() => ledger.close());
+  const intakeId = ledger.submitIntake({ provider:"dingtalk", hostAccountId:PLATFORM_OWNER_ACCOUNT_ID, connectionId:"verified", installationId:"inst", conversationId:"group", conversationKind:"group", messageId:mode, sender:{clientId:"app",corpId:"corp",subjectKind:"staff",subjectId:"staff",displayName:"Fixture"}, agentOwnerId:USER,agentId:"agent",agentRevision:1,text:"shared task" }).intakeId;
+  const intake = ledger.getIntake(intakeId)!;
+  const scope = {userId:USER,agentOwnerId:USER,agentId:"agent",connectionScope:intake.connectionScope,conversationId:"group"};
+  const old = ledger.openSession(scope);
+  ledger.resetSession(old.scopeKey);
+  ledger.markSessionTainted(old.scopeKey,2);
+  const shared = ledger.openSession({...scope,connectionScope:scope.connectionScope+":group-shared-v1:"+"a".repeat(64)});
+  if (mode === "private_shared") ledger.markSessionTainted(shared.scopeKey,shared.epoch);
+  if (mode !== "legacy") ledger.noteIntakeScope(intakeId,mode === "missing_bound" ? "a".repeat(64) : shared.scopeKey);
+  ledger.claimIntake("console",{limit:1,staleAfterMs:0});
+  ledger.settleIntake("console",intakeId,{outcome:"task",userId:USER,requestId:TASK});
+  ledger.ensureStreamRecord({streamId:"group-card",intakeId,targetKind:"conversation",hostAccountId:PLATFORM_OWNER_ACCOUNT_ID,connectionId:"verified",conversationId:"group",conversationKind:"group",recipient:{subjectKind:"staff",subjectId:"staff"},mode:"streaming"});
+  const visibility = app.createAppStreamVisibility(ledger,()=>true,()=>false);
+  expect(visibility("group-card")).toMatchObject(mode === "clean_shared" ? {tainted:false,epoch:1,approvalActive:true} : mode === "missing_bound" ? {tainted:true,approvalActive:false} : {tainted:true,approvalActive:true});
+  expect(visibility("group-card").publicGroupResult === true).toBe(mode === "clean_shared" || mode === "private_shared");
+  expect(ledger.getSession(old.scopeKey)?.taintedAt).not.toBeNull();
+  const log = new RunEventLog(dir);
+  log.appendBatch(TASK,USER,true,[{source:{taskId:TASK,runRound:1,sourceSeq:1},event:{kind:"body.commit",outputId:"final",text:"SHARED REVIEW RESULT"}},{source:{taskId:TASK,runRound:1,sourceSeq:2},event:{kind:"terminal",code:"completed",resultOutputId:"final"}}]);
+  ledger.markStreamTerminal("group-card",1);
+  const calls:string[]=[];
+  const listeners = new Set<()=>void>();
+  const now = Object.assign(()=>1000,{subscribe(listener:()=>void){listeners.add(listener);return()=>{listeners.delete(listener);};}});
+  const pump=app.createAppStreamDeliveryPump({dataRoot:dir,ledger,now,visibility,log:{readPage:(_id,after,limit)=>log.readPage(TASK,after,limit),finalBody:()=>log.finalBody(TASK)},send:{capabilities:()=>({...caps,isolatesStaleUpdates:true}),startStream:async p=>{calls.push(p.content);return {providerMessageId:"card",mode:"proactive"};},updateStream:async p=>{calls.push(p.content);return {providerMessageId:"card",mode:"proactive"};},sendFinalized:async()=>({providerMessageId:"fallback",mode:"proactive"})}});
+  cleanups.push(()=>pump.stop());pump.start();
+  for(let i=0;i<4;i++){for(const listener of listeners)listener();await Bun.sleep(0);}
+  expect(calls.some(c=>c.includes("SHARED REVIEW RESULT"))).toBe(mode === "clean_shared");
 });

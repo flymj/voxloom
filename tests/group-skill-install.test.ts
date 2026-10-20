@@ -26,9 +26,8 @@ async function fixture() {
   cleanups.push(() => rmSync(root,{recursive:true,force:true}));
   const paths = resolvePaths(root), registry = Registry.open(paths.registryDb);
   cleanups.push(() => registry.close());
-  const invitation = registry.accounts().createInvitation({maxUses:2});
-  const sourceAccount = (await registry.accounts().register({invitationCode:invitation.code,username:"source",password:"Account-password-123"})).user;
-  const requester = (await registry.accounts().register({invitationCode:invitation.code,username:"requester",password:"Account-password-123"})).user;
+  const sourceAccount = (await registry.accounts().register({username:"source",password:"Account-password-123"})).user;
+  const requester = (await registry.accounts().register({username:"requester",password:"Account-password-123"})).user;
   const sourcePaths = prepareAccountTenant(paths,sourceAccount.userId).paths;
   prepareAccountTenant(paths,requester.userId);
   const agent = registry.createAgent({displayName:"Group",modelId:"fixture.model",instructions:"Go"});
@@ -71,7 +70,7 @@ test.each(["valid","revoked","rebound","forged","owner-argument","subset"])("per
  let port:SkillsExecutionPort|null=null,self:SelfExecutionPort|null=null; const runs:GenericRunInput[]=[]; const extraPackages:Array<ReadonlyArray<{name:string}>>=[]; const done=Promise.withResolvers<{status:string}>();
  const link:PersonalExecutorLink={isLive:()=>true,dispatchRun:async a=>{port=a.skills??null;self=a.self??null;runs.push(a.input as never);extraPackages.push(a.skillPackages?.extra??[]);return{runRef:"ref",runtimeRunId:"rt",taskId:"task"};},resumeRun:async()=>({runtimeRunId:"rt",taskId:"task"}),runStatus:async()=>({status:"completed"}),cancelRun:async()=>{},awaitRun:()=>done.promise,releaseRun:()=>{}};
  const service=new PersonalToolsService({platformRoot:f.root,isUserEnabled:()=>true,resolveAgent:()=>({revision:1,catalogRevision:1,actionIds:["dws.doc.search"]}),skillSharing:{grants:resolver,bindingEpoch:()=>f.installation.bindingEpoch,groupInstallation:request=>mode==="forged"||request.agent.agentId!==f.agent.agentId?null:{...f.scope,bindingEpoch:mode==="rebound"&&port!==null?999:f.scope.bindingEpoch}},execution:{paths:f.paths,loadAgent:(_p,ref)=>f.registry.getAgent(ref.agentId),executor:{link:()=>link,boundaryVerified:()=>true}}}); cleanups.push(()=>service.close()); service.executorCallbacks();
- const admit=()=>service.admitChannelTask(f.requester.userId,{source:{provider:"dingtalk",connectionScope:"s",conversationId:"g",messageId:randomUUID()},agent:{ownerAccountId:PLATFORM_OWNER_ACCOUNT_ID,agentId:f.agent.agentId,revision:f.agent.revision},input:"install",policy:{revision:1,catalogRevision:1,actionIds:["dws.doc.search"]},idempotencyKey:randomUUID(),installation:f.scope,delegation:{kind:"account_share",installationId:f.installation.installationId,pluginIds:["dws"],requester:{subjectKind:"staff",subjectId:"sender",displayName:"Sender"}}});
+ const admit=()=>service.admitChannelTask(f.requester.userId,{source:{provider:"dingtalk",connectionScope:"s",conversationId:"g",messageId:randomUUID()},agent:{ownerAccountId:PLATFORM_OWNER_ACCOUNT_ID,agentId:f.agent.agentId,revision:f.agent.revision},input:"install",policy:{revision:1,catalogRevision:1,actionIds:["dws.doc.search"]},idempotencyKey:randomUUID(),installation:f.scope});
  const task=await admit();
  await until(()=>port!==null);
  if(mode==="revoked") f.grants.revoke({kind:"operator"},f.grant.grantId,f.grant.revision);
@@ -131,13 +130,13 @@ test("forget during a shared archive download fences the library write", async (
   const started = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
   const originalFetch = globalThis.fetch;
   globalThis.fetch = (async (url: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
-    if (String(url) !== "https://example.com/shared.zip") return originalFetch(url, init);
+    if (String(url) !== "https://github.com/org/shared/archive/main.zip") return originalFetch(url, init);
     started.resolve(); await release.promise;
     const { buildZip } = await import("./helpers/archive-builders.ts");
     return new Response(buildZip([{ name: "SKILL.md", data: "---\nname: group-installed\ndescription: Group skill\n---\nInstructions\n" }]));
   }) as typeof fetch;
   cleanups.push(() => { globalThis.fetch = originalFetch; });
-  const script = new llmGateway.ScriptedCorpusGateway([tool("host_skills.install", { source: "https://example.com/shared.zip" }, "download"),
+  const script = new llmGateway.ScriptedCorpusGateway([tool("host_skills.install", { source: "https://github.com/org/shared/archive/main.zip" }, "download"),
     [{ kind: "model.content.delta", payload: { delta: "refused" } }, { kind: "model.stop", payload: { reason: "stop" } }]]);
   const host = await RuntimeHost.start({ paths: f.paths, sessionStore: f.registry, modelGateway: script }); cleanups.push(() => host.close());
   const running = host.run({ correlationId: "forget-root", sessionScopeId: "forget-scope", workspaceId: f.installation.workspaceId,

@@ -10,6 +10,7 @@ import { codingTaskGenerationMeta } from "../src/coding/notification-service.ts"
 import type { AgentDefinition, ConversationInstallation } from "../src/domain.ts";
 import type { CodingTaskDelegate, CodingTaskRecord } from "../src/coding/task-model.ts";
 import { codingTaskResultActor } from "../src/coding/task-context.ts";
+import { withFeatures } from "../src/config/features.ts";
 import { CodingTaskScheduler } from "../src/coding/task-scheduler.ts";
 import { CodingTaskExecutorRouter } from "../src/coding/executor-router.ts";
 import {
@@ -44,7 +45,6 @@ function fixture(conversationId: string) {
     displayName: "Facade",
     instructions: "Delegate remote questions.",
     modelId: "fixture:model",
-    capabilityPacks: ["assistant", "coding"],
     limits: {
       maxConcurrentTasks: null,
       maxChildAgentsPerTask: 5,
@@ -57,7 +57,6 @@ function fixture(conversationId: string) {
     displayName: "远端专家",
     instructions: "Remote QCA expert.",
     modelId: "fixture:model",
-    capabilityPacks: ["assistant", "coding"],
     kind: "qca",
     qcaAgentId: "agent_00o8tennlspa8gg24bn9",
     qcaEnvironmentId: "env_00o8t90v62cxtaibrvv3",
@@ -252,7 +251,7 @@ test("refuses a delegated admission whose time, installation, or capability does
 
   const capability = "Agent does not grant coding capability";
   expect(admit({ agent: { ...value.facade, enabled: false } })).toThrow(capability);
-  expect(admit({ agent: { ...value.facade, capabilityPacks: ["assistant"] } })).toThrow(capability);
+  withFeatures([], () => expect(admit({ agent: { ...value.facade } })).toThrow(capability));
 });
 
 async function waitUntil(predicate: () => boolean): Promise<void> {

@@ -32,17 +32,15 @@ export type TeamSnapshot = z.output<typeof teamSnapshotSchema>;
 export type TeamSnapshotMember = TeamSnapshot["members"][number];
 
 /**
- * A task run on a group-shared account (design 2026-10-13 §4.3). Set once at admission by the trusted coordinator and stored
- * in the envelope, so it is as immutable as the team snapshot and survives restarts. The requester is a channel member, never
- * the account the task runs as.
+ * LEGACY, read-only (R6-3): old rows of tasks that ran AS a group-shared account carry this in their envelope. Nothing writes or acts on it
+ * any more (shared plugins are now delegated per call, see `delegated-actions.ts`); the field stays so those rows still parse.
  */
-export const taskDelegationSchema = z.object({
+const taskDelegationSchema = z.object({
   kind: z.literal("account_share"),
   installationId: z.string().min(1).max(512),
   pluginIds: z.array(z.string().min(1).max(128)).min(1).max(64),
   requester: z.object({ subjectKind: z.enum(["staff", "open", "account"]), subjectId: z.string().min(1).max(512), displayName: z.string().max(512) }).strict(),
 }).strict();
-export type TaskDelegation = z.output<typeof taskDelegationSchema>;
 
 export const teamContextEnvelopeSchema = z.object({ schemaVersion: z.literal(1), team: teamSnapshotSchema.nullable(), delegation: taskDelegationSchema.optional() }).strict();
 export type TeamContextEnvelope = z.output<typeof teamContextEnvelopeSchema>;
@@ -57,8 +55,8 @@ export function effectiveBriefOf(brief: string, capability: string): string {
 }
 
 /** The serialized envelope stored for a new request; `null` means "resolved: an ordinary task". */
-export function serializeTeamContext(team: TeamSnapshot | null, delegation?: TaskDelegation): string {
-  return JSON.stringify(teamContextEnvelopeSchema.parse({ schemaVersion: 1, team, ...(delegation === undefined ? {} : { delegation }) }));
+export function serializeTeamContext(team: TeamSnapshot | null): string {
+  return JSON.stringify(teamContextEnvelopeSchema.parse({ schemaVersion: 1, team }));
 }
 
 /**

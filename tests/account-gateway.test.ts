@@ -14,9 +14,8 @@ async function fixture() {
   db.exec(ACCOUNT_SCHEMA);
   cleanup.push(() => db.close());
   const accounts = new AccountStore(db);
-  const invitation = accounts.createInvitation({ maxUses: 2 });
-  const alice = await accounts.register({ invitationCode: invitation.code, username: "alice", password: "Alice-password-123" });
-  const bob = await accounts.register({ invitationCode: invitation.code, username: "bobby", password: "Bobby-password-123" });
+  const alice = await accounts.register({ username: "alice", password: "Alice-password-123" });
+  const bob = await accounts.register({ username: "bobby", password: "Bobby-password-123" });
   const requests: Array<{ userId: string; path: string; authorization: string | null; cookie: string | null; origin: string | null }> = [];
   const servers = new Map<string, { origin: string; token: string }>();
   for (const session of [alice, bob]) {
@@ -59,7 +58,7 @@ test("normal accounts retain the existing full console route surface but cannot 
     expect(response.status).toBe(200);
   }
   const before = f.requests.length;
-  for (const path of ["/users", "/invitations", "/users/other/disable", "/groups", "/groups/g1/members", "/provisions", "/provisions/knowledge/x", "/knowledge/catalog"]) {
+  for (const path of ["/users", "/users/other/disable", "/groups", "/groups/g1/members", "/provisions", "/provisions/knowledge/x", "/knowledge/catalog"]) {
     const response = await proxyAccountRequest(f.request(f.alice, "/api/admin/v1" + path), { auth: f.auth, workers: f.workers, kind: "console" });
     expect(response.status).toBe(403);
   }

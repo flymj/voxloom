@@ -22,14 +22,14 @@ describe("operator shell", () => {
     expect(primary(h).textContent).toContain("群接入");
     expect(h.root.textContent).not.toContain("未找到页面");
   });
-  test("the sidebar has exactly the four operator entries, in order, and none of the removed ones", async () => {
+  test("the sidebar has exactly the five operator entries, in order, and none of the removed ones", async () => {
     const h = await operator("");
     const text = primary(h).textContent;
-    const order = ["用户与授权", "供给", "群接入", "运行与健康"].map(label => text.indexOf(label));
+    const order = ["用户与授权", "供给", "群接入", "运行与健康", "平台设置"].map(label => text.indexOf(label));
     expect(order.every(index => index >= 0)).toBe(true);
     expect([...order].sort((a, b) => a - b)).toEqual(order);
-    for (const removed of ["Agents", "任务", "资源", "个人资源", "我的账号", "平台管理"]) expect(primary(h).querySelectorAll("button").map((b: any) => b.textContent).some((t: string) => t.includes(removed))).toBe(false);
-    expect(primary(h).querySelectorAll("button")).toHaveLength(4);
+    for (const removed of ["Agents", "任务", "资源", "个人资源", "我的账号", "平台管理", "执行机器", "代码仓库", "协作团队", "入站连接", "推送机器人"]) expect(primary(h).querySelectorAll("button").map((b: any) => b.textContent).some((t: string) => t.includes(removed))).toBe(false);
+    expect(primary(h).querySelectorAll("button")).toHaveLength(5);
   });
   test("the top bar names the operator, offers the personal-account switch and logout, and has no 我的账号", async () => {
     const h = await operator("");
@@ -90,6 +90,47 @@ describe("operator shell", () => {
     h.button("运行记录").click(); await tick(); await tick();
     expect(h.location.hash).toBe("#health/runs"); expect(mounted(h)).toContain("healthRuns");
   });
+  // R9: the pages that left the participant navigation live here.
+  test.each([
+    ["#supply/machines", "targets", "供给"], ["#rooms/connections", "connections", "群接入"], ["#rooms/robots", "robots", "群接入"],
+    ["#health/boards", "healthBoards", "运行与健康"], ["#config", "settings", "平台设置"], ["#teams", "teams", "用户与授权"],
+  ])("%s mounts %s under %s with a tab row", async (hash, feature, group) => {
+    const h = await operator(hash);
+    expect(h.location.hash).toBe(hash);
+    expect(mounted(h)).toContain(feature);
+    const active = primary(h).querySelectorAll("button").filter((b: any) => b.className.includes("active")).map((b: any) => b.textContent);
+    expect(active).toHaveLength(1); expect(active[0]).toContain(group);
+    expect(h.root.textContent).not.toContain("未找到页面");
+  });
+  test.each([
+    ["#targets", "#supply/machines"], ["#personal/machines", "#supply/machines"], ["#workspaces", "#supply"], ["#resources/repositories", "#supply"], ["#supply/repositories", "#supply"],
+    ["#connections", "#rooms/connections"], ["#channels/connections", "#rooms/connections"], ["#robots", "#rooms/robots"], ["#channels/robots", "#rooms/robots"],
+    ["#ops", "#health/boards"], ["#tasks/boards", "#health/boards"], ["#tasks/history", "#health/runs"], ["#tasks/diagnostics", "#health/diagnostics"], ["#tasks/routines", "#health/schedules"],
+    ["#tasks/announcements", "#health/announcements"], ["#tasks/overview", "#health"], ["#overview", "#health"],
+    ["#settings", "#config"], ["#resources/models", "#config"], ["#access/teams", "#teams"],
+    ["#platform/accounts", "#access/accounts"], ["#platform/user-groups", "#access/groups"], ["#platform/shared-resources", "#supply"],
+    ["#personal/skills", "#supply/skill-library"], ["#personal/mcp", "#supply/mcp"], ["#personal/libraries", "#supply/knowledge"], ["#channels/sessions", "#rooms"],
+  ])("the old participant link %s lands on %s in the operator shell", async (old, target) => {
+    const h = await operator(old);
+    expect(h.location.hash).toBe(target);
+    expect(h.root.textContent).not.toContain("未找到页面");
+  });
+  test("the 用户与授权 tab row offers 协作团队, and a team deep link keeps its own hash", async () => {
+    const h = await operator("#access/accounts");
+    h.button("协作团队").click(); await tick(); await tick();
+    expect(h.location.hash).toBe("#teams"); expect(mounted(h)).toContain("teams");
+    h.location.hash = "#teams/new"; await tick(); await tick();
+    expect(h.location.hash).toBe("#teams/new");
+  });
+  test("平台设置 is the operator's settings page: models, 运行设置 with every platform parameter, 网页访问", async () => {
+    const h = await operator("#config", (path, init) => init.method ? undefined : path.endsWith("/models") ? Promise.resolve(Response.json({ providers: {}, catalog: {} })) : path.endsWith("/settings") ? Promise.resolve(Response.json({ schemaVersion: 1, webAccessEnabled: true, maxConcurrentInbox: 4, codingBriefTimeoutMs: 30000, codingBriefSettlementMarginMs: 2000, workspaceWriteWithoutSandbox: false, knowloomMcpUrl: "", isolation: { mode: "shared_host", localExecution: "allowed" }, dingtalkAutoProvision: { enabled: true, maxAccountsPerCorp: null }, skillRoots: [], skillSourceHosts: [] })) : path.endsWith("/integrations") ? Promise.resolve(Response.json({ qcaEndpoint: "", qcaToken: { configured: false }, exaApiKey: { configured: false }, braveApiKey: { configured: false } })) : path.endsWith("/knowloom/status") ? Promise.resolve(Response.json({ reachable: false })) : undefined);
+    expect(h.root.textContent).toContain("平台设置"); expect(h.root.textContent).toContain("模型与供应商");
+    h.button("运行设置").click(); await tick(); await tick(); await tick();
+    for (const expected of ["并发与编程简报", "沙箱", "钉钉帐号", "隔离", "知识服务地址", "QCA 执行器", "Skill 来源"]) expect(h.root.textContent).toContain(expected);
+    for (const id of ["settings-maxConcurrentInbox", "setting-workspace-write", "setting-dingtalk-auto-provision", "setting-isolation-mode"]) expect(h.root.querySelectorAll("*").some((n: any) => n.id === id), id).toBe(true);
+    h.button("网页访问").click(); await tick(); await tick();
+    expect(h.root.querySelectorAll("*").some((n: any) => n.id === "setting-web-access")).toBe(true);
+  });
   test("切换到个人账号 signs out through the logout path and opens the account login", async () => {
     const h = await operator("");
     h.button("切换到个人账号").click(); await tick(); await tick(); await tick();
@@ -105,7 +146,7 @@ describe("operator shell", () => {
   });
 });
 
-test("operator catalog opens platform agent management and its capability editor", async () => {
+test("operator catalog opens platform agent management and its editor", async () => {
   const record = fakeAgent();
   const h = await operator("#access/agents", (path, init) => path.endsWith("/agents") && (!init.method || init.method === "GET") ? Promise.resolve(Response.json([record])) : undefined);
   expect(h.location.hash).toBe("#access/agents");
@@ -116,8 +157,6 @@ test("operator catalog opens platform agent management and its capability editor
   expect(h.byId("field-displayName").value).toBe("Fake Agent");
   expect(h.byId("field-modelId")).toBeTruthy();
   expect(h.byId("field-knowloomKbs")).toBeTruthy();
-  expect(h.byId("field-capability-assistant").disabled).toBe(false);
-  expect(h.byId("field-capability-exec").disabled).toBe(false);
   expect(h.button("保存配置")).toBeTruthy();
 });
 
@@ -127,7 +166,7 @@ test("operator deletes only a disabled Agent after explicit confirmation", async
     if (path.endsWith("/agents") && (!init.method || init.method === "GET")) return Promise.resolve(Response.json([record]));
     if (path.endsWith("/agents/" + record.agentId) && init.method === "DELETE") return Promise.resolve(Response.json({ deleted: true }));
   });
-  h.button("Fake Agent").click(); await tick();
+  h.root.querySelectorAll("tr").find(row => row.dataset.rowId === record.agentId)!.dispatch("click"); await tick();
   h.button("删除 Agent").click(); await tick();
   expect(h.calls.filter(call => call.init.method === "DELETE")).toHaveLength(0);
   h.button("确认删除").click(); await tick(); await tick();
@@ -145,10 +184,10 @@ test("operator knowledge entry lists names and links to Agent configuration", as
   expect(h.root.textContent).not.toContain("未找到页面");
 });
 
-test("Agent detail resolves knowledge labels instead of showing stored IDs", async () => {
+test("Agent summary pane shows counts and never the stored knowledge IDs", async () => {
   const record = fakeAgent({ knowloomKbs: ["kb_internal"] });
   const h = await operator("#access/agents", path => path.endsWith("/agents") ? Promise.resolve(Response.json([record])) : path.endsWith("/knowledge/visible") ? Promise.resolve(Response.json({ kbs: [{ ref: "kb_internal", source: "self", name: "产品文档" }] })) : undefined);
-  h.button("Fake Agent").click(); await tick(); await tick();
-  expect(h.root.textContent).toContain("产品文档");
+  h.root.querySelectorAll("tr").find(row => row.dataset.rowId === record.agentId)!.dispatch("click"); await tick(); await tick();
+  expect(h.root.textContent).toContain("知识库"); expect(h.root.textContent).toContain("1 个");
   expect(h.root.textContent).not.toContain("kb_internal");
 });

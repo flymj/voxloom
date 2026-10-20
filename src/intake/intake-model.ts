@@ -1,6 +1,6 @@
 import { z } from "zod";
 
-import type { AgentDefinition, CodingExecutionMode } from "../domain.ts";
+import type { CodingExecutionMode } from "../coding/task-model.ts";
 
 export const INTAKE_CONFIDENCE_THRESHOLD = 0.8;
 
@@ -184,7 +184,6 @@ export interface UnifiedIntakeInput {
   modelId: string;
   message: string;
   currentTime?: number;
-  capabilityPacks: Readonly<AgentDefinition["capabilityPacks"]>;
   codingWorkspace: { available: boolean; displayName: string };
   repositories?: readonly {
     codingWorkspaceId: string;

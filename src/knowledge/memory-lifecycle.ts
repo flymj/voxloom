@@ -74,6 +74,10 @@ export interface MemoryEntry extends DynamicKnowledgeCandidate {
   contentRevisedAt: number | null;
   deactivatedAt: number | null;
   sourceRefs: SourceRef[];
+  /** Human actor id of the single source (or the first human actor); null when none. */
+  claimedBy: string | null;
+  /** `multi_source`: at least two distinct human inbound actors support the entry. */
+  verified: "multi_source" | null;
 }
 
 export interface SourceRef {
@@ -170,6 +174,8 @@ export interface CreateMemoryInput {
   learning: LearningGate | null;
   /** Automatic activation (Dream observation) or operator activation. */
   activate?: { tier: "observation" | "confirmed"; actor?: MemoryActor; use?: MemoryUse };
+  /** Content-gate verdict of an automatic-observation cell, recorded in the create audit. */
+  autoSediment?: string;
   /** Explicit restore of a tombstoned body (human origins only). */
   restore?: boolean;
   createdAt: number;
@@ -210,6 +216,19 @@ export interface CascadeFromResult {
   skippedForbidden: string[];
 }
 
+/**
+ * M3: another store's forgotten sources, mapped onto this store's copies of the same conversation. Message ids differ per
+ * store, so the link is the inbox (inbound request, its `control:<inbox>` receipt) and the Runtime run (the answer).
+ */
+export interface SourceExclusions {
+  epoch: number;
+  messageIds: ReadonlySet<string>;
+  inboxIds: ReadonlySet<string>;
+  runtimeRunIds: ReadonlySet<string>;
+}
+
+export type AlsoExclude = Partial<Pick<SourceExclusions, "messageIds" | "inboxIds" | "runtimeRunIds">>;
+
 export interface LearningSnapshot {
   epoch: number;
   excluded: ReadonlySet<string>;
@@ -217,7 +236,7 @@ export interface LearningSnapshot {
   excludedCount: number;
 }
 
-interface CandidateRow {
+export interface CandidateRow {
   short_code: string;
   candidate_id: string;
   source_runtime_run_id: string;
@@ -251,6 +270,8 @@ interface CandidateRow {
   created_at: number;
   updated_at: number;
   activated_at: number | null;
+  claimed_by?: string | null;
+  verified?: "multi_source" | null;
 }
 
 interface MessageRow {
@@ -313,6 +334,8 @@ export function entryFromRow(row: CandidateRow): MemoryEntry {
     contentRevisedAt: row.content_revised_at,
     deactivatedAt: row.deactivated_at,
     sourceRefs: JSON.parse(row.source_refs_json) as SourceRef[],
+    claimedBy: row.claimed_by ?? null,
+    verified: row.verified ?? null,
   };
 }
 
@@ -360,6 +383,13 @@ export class MemoryLifecycleService {
   readonly #now: () => number;
   readonly #shortCode: (db: Database) => string;
   /** Test seam: observes the arguments of every L7 gate evaluation (all instances). */
+  /**
+   * Forget propagation (M4): a personal store registers a hook (by its installation id) that is called after a committed forget with
+   * the ids of the erased entries, so rows migrated in from a DM installation are forgotten at their source too.
+   */
+  static readonly forgetPropagators = new Map<string, (candidateIds: readonly string[]) => void>();
+  /** M4: a forget of a sealed (migrated-out) row in an installation store, by that installation id; forwards the ids to the person's store. */
+  static readonly sourceForgetPropagators = new Map<string, Map<string, (candidateIds: readonly string[]) => void>>();
   static onLearningGate: ((sourceForgetEpoch: number | null, currentEpoch: number) => void) | undefined;
 
   constructor(db: Database, installationId: string, now: () => number, shortCode: (db: Database) => string) {
@@ -385,6 +415,36 @@ export class MemoryLifecycleService {
       .all(epoch) as { message_id: string }[]).map(r => r.message_id));
   }
 
+  /** The forgotten sources at the current epoch (one read transaction), with the inbox/run each belongs to. */
+  sourceExclusions(): SourceExclusions {
+    return this.#db.transaction(() => {
+      const epoch = this.forgetEpoch();
+      const messageIds = this.#exclusions(epoch);
+      const inboxIds = new Set<string>();
+      const runtimeRunIds = new Set<string>();
+      // M3: receipts that disclosed a forgotten entry; they stay excluded after the receipt rows themselves are gone.
+      for (const row of this.#db.query("SELECT inbox_id,runtime_run_id FROM forget_disclosure_exclusions WHERE forget_epoch<=?").all(epoch) as Array<{ inbox_id: string; runtime_run_id: string }>) {
+        inboxIds.add(row.inbox_id);
+        runtimeRunIds.add(row.runtime_run_id);
+      }
+      const find = this.#db.query("SELECT inbox_id, runtime_run_id FROM conversation_messages WHERE message_id=?");
+      for (const id of messageIds) {
+        const row = find.get(id) as { inbox_id: string | null; runtime_run_id: string | null } | null;
+        if (row === null) continue;
+        if (row.inbox_id !== null) { inboxIds.add(row.inbox_id); runtimeRunIds.add(`control:${row.inbox_id}`); }
+        if (row.runtime_run_id !== null) runtimeRunIds.add(row.runtime_run_id);
+      }
+      return { epoch, messageIds, inboxIds, runtimeRunIds };
+    })();
+  }
+
+  static #alsoExcluded(row: { message_id: string; inbox_id: string | null; runtime_run_id: string | null }, also: AlsoExclude | undefined): boolean {
+    if (also === undefined) return false;
+    return (also.messageIds?.has(row.message_id) ?? false)
+      || (row.inbox_id !== null && (also.inboxIds?.has(row.inbox_id) ?? false))
+      || (row.runtime_run_id !== null && (also.runtimeRunIds?.has(row.runtime_run_id) ?? false));
+  }
+
   /** L2 (a)(b)(c): X(n), assistant rows from an older epoch, and assistant rows of unknown epoch. */
   static admissible(row: { message_id: string; direction: string; source_forget_epoch: number | null }, epoch: number, excluded: ReadonlySet<string>): boolean {
     if (excluded.has(row.message_id)) return false;
@@ -397,7 +457,7 @@ export class MemoryLifecycleService {
    * filtered in memory. `limit` bounds the window before filtering, matching
    * the existing "recent N messages" windows.
    */
-  learningSnapshot(input: { limit?: number; excludeInboxId?: string; where?: "all" | "coding_context" } = {}): LearningSnapshot {
+  learningSnapshot(input: { limit?: number; excludeInboxId?: string; where?: "all" | "coding_context"; alsoExclude?: AlsoExclude } = {}): LearningSnapshot {
     return this.#db.transaction(() => {
       const epoch = this.forgetEpoch();
       const excluded = this.#exclusions(epoch);
@@ -410,7 +470,8 @@ export class MemoryLifecycleService {
           ORDER BY recorded_at DESC, CASE direction WHEN 'inbound' THEN 0 ELSE 1 END DESC, message_id DESC
           LIMIT ?) ${CHRONOLOGICAL}`).all(limit) as MessageRow[];
       const window = input.excludeInboxId === undefined ? rows : rows.filter(r => r.inbox_id !== input.excludeInboxId);
-      const kept = window.filter(r => MemoryLifecycleService.admissible(r, epoch, excluded));
+      const kept = window.filter(r => MemoryLifecycleService.admissible(r, epoch, excluded)
+        && !MemoryLifecycleService.#alsoExcluded(r, input.alsoExclude));
       return { epoch, excluded, messages: kept.map(messageFromRow), excludedCount: window.length - kept.length };
     })();
   }
@@ -488,6 +549,149 @@ export class MemoryLifecycleService {
       VALUES(?,?,?,?,?,?,?,?,?)`).run(action, outcome, input.reason ?? "", input.candidateId ?? null,
       input.actor?.actorId ?? null, input.actor?.role ?? null, input.actor?.via ?? null,
       JSON.stringify(input.detail ?? {}), this.#now());
+  }
+
+  /** Personal-memory migration (design 15.2): a generic audit row; it never carries entry text. */
+  recordAudit(action: string, detail: Record<string, unknown>): void {
+    this.#audit(action, "applied", { detail });
+  }
+
+  /**
+   * Rows a direct installation may hand to a personal store: group-scope
+   * active and pending entries only. Forgotten, retired, superseded and
+   * rejected rows (and every tombstone) stay behind.
+   */
+  migratableRows(): CandidateRow[] {
+    return this.#db.query(`SELECT * FROM dynamic_candidates WHERE scope='group' AND status IN ('active','pending')
+      ORDER BY created_at,candidate_id`).all() as CandidateRow[];
+  }
+
+  /**
+   * Copies rows exported by `migratableRows` into this store, preserving origin,
+   * sources, revision, status, tier, use, claimed_by/verified and expiry. A row
+   * is skipped when it is already here (same candidate or source run), or when
+   * this store holds an active tombstone for its text (a withdrawn body is not
+   * resurrected). Short codes are allocated here. Idempotent.
+   */
+  importMigratedRows(rows: readonly CandidateRow[], from: { installationId: string; migrationId?: string }): { copied: string[]; skipped: number } {
+    return this.#db.transaction(() => {
+      const copied: string[] = [];
+      let skipped = 0;
+      for (const row of rows) {
+        const exists = this.#db.query("SELECT 1 FROM dynamic_candidates WHERE candidate_id=? OR source_runtime_run_id=?")
+          .get(row.candidate_id, row.source_runtime_run_id);
+        const tombstone = this.#tombstoneVerdict(tombstoneKey(row.title, row.content), row.origin, "group", null);
+        if (exists !== null || tombstone.verdict !== "clear" || (row.status !== "active" && row.status !== "pending") || row.scope !== "group") {
+          skipped += 1;
+          if (exists === null) this.#audit("migration.import_skipped", "applied", { candidateId: row.candidate_id, detail: { migration_id: from.migrationId ?? null, from_installation_id: from.installationId } });
+          continue;
+        }
+        const values: Record<string, unknown> = { ...row, short_code: this.#shortCode(this.#db) };
+        const names = Object.keys(values);
+        this.#db.query(`INSERT INTO dynamic_candidates(${names.join(",")}) VALUES(${names.map(() => "?").join(",")})`)
+          .run(...names.map(name => values[name] as never));
+        if (row.status === "active") this.#insertTerms(row.candidate_id, row.title, row.content);
+        copied.push(row.candidate_id);
+        this.#audit("migration.imported", "applied", { candidateId: row.candidate_id, detail: { migration_id: from.migrationId ?? null, from_installation_id: from.installationId } });
+      }
+      if (copied.length > 0) {
+        this.#audit("migration.direct_installation_in", "applied", { detail: { from_installation_id: from.installationId, copied: copied.length, skipped } });
+      }
+      return { copied, skipped };
+    }).immediate();
+  }
+
+  /**
+   * M4 (seal first): selects the migratable rows and seals them in ONE source transaction, so a concurrent forget either precedes the
+   * selection (the row is not offered) or follows the seal (the forget is replayed onto the target). A sealed row is `retired`
+   * (invisible to listVisible, retrieval and dedup, never re-migrated) and carries a `migration.sealed` audit row naming the target
+   * and the migration; `restore` refuses it. The audit keeps the original status/revision (never the text) so an interrupted import
+   * can be finished from the sealed rows alone. Returns the sealed candidate ids.
+   */
+  sealForMigration(target: { installationId: string }, migrationId: string): string[] {
+    return this.#db.transaction(() => {
+      const sealed: string[] = [];
+      const now = this.#now();
+      for (const row of this.migratableRows()) {
+        this.#db.query("UPDATE dynamic_candidates SET status='retired',deactivated_at=?,revision=revision+1,updated_at=? WHERE candidate_id=?")
+          .run(now, now, row.candidate_id);
+        this.#db.query("DELETE FROM dynamic_terms WHERE candidate_id=?").run(row.candidate_id);
+        this.#audit("migration.sealed", "applied", { candidateId: row.candidate_id, detail: {
+          migration_id: migrationId, to_installation_id: target.installationId, target_candidate_id: row.candidate_id,
+          original_status: row.status, original_revision: row.revision, original_deactivated_at: row.deactivated_at, original_updated_at: row.updated_at,
+        } });
+        sealed.push(row.candidate_id);
+      }
+      return sealed;
+    }).immediate();
+  }
+
+  /**
+   * Sealed rows that were handed to `targetInstallationId`, with the source status now and the row as it was before sealing
+   * (importable). One indexed audit query joined to the candidate rows.
+   */
+  sealedOutFor(targetInstallationId: string): Array<{ candidateId: string; migrationId: string | null; sourceStatus: string; row: CandidateRow }> {
+    const rows = this.#db.query(`SELECT a.candidate_id AS candidate_id, a.detail_json AS detail_json, c.* FROM memory_audit_events a
+      JOIN dynamic_candidates c ON c.candidate_id=a.candidate_id
+      WHERE a.action='migration.sealed' AND a.outcome='applied' ORDER BY a.sequence`).all() as Array<CandidateRow & { detail_json: string }>;
+    const found: Array<{ candidateId: string; migrationId: string | null; sourceStatus: string; row: CandidateRow }> = [];
+    for (const raw of rows) {
+      const { detail_json, ...row } = raw;
+      const detail = JSON.parse(detail_json) as { to_installation_id?: string; migration_id?: string | null; original_status?: string;
+        original_revision?: number; original_deactivated_at?: number | null; original_updated_at?: number };
+      if (detail.to_installation_id !== targetInstallationId) continue;
+      const original = { ...row } as CandidateRow;
+      if (detail.original_status === "active" || detail.original_status === "pending") original.status = detail.original_status;
+      if (typeof detail.original_revision === "number") original.revision = detail.original_revision;
+      if (detail.original_deactivated_at !== undefined) original.deactivated_at = detail.original_deactivated_at;
+      if (typeof detail.original_updated_at === "number") original.updated_at = detail.original_updated_at;
+      found.push({ candidateId: row.candidate_id, migrationId: detail.migration_id ?? null, sourceStatus: row.status, row: original });
+    }
+    return found;
+  }
+
+  /** Personal store side: for each id, whether it is already here (any status) or its import was withheld on purpose. */
+  migrationResolved(candidateIds: readonly string[]): Map<string, { status: string | null; skipped: boolean }> {
+    const result = new Map<string, { status: string | null; skipped: boolean }>();
+    const statusOf = this.#db.query("SELECT status FROM dynamic_candidates WHERE candidate_id=?");
+    const skippedAudit = this.#db.query("SELECT 1 FROM memory_audit_events WHERE action='migration.import_skipped' AND candidate_id=? LIMIT 1");
+    for (const id of candidateIds) {
+      const row = statusOf.get(id) as { status: string } | null;
+      result.set(id, { status: row?.status ?? null, skipped: skippedAudit.get(id) !== null });
+    }
+    return result;
+  }
+
+  /** Withholds sealed rows from the import (their source was forgotten): resolved without a copy, audited without text. */
+  recordImportSkipped(candidateIds: readonly string[], from: { installationId: string; migrationId: string | null }): void {
+    this.#db.transaction(() => {
+      for (const id of candidateIds) this.#audit("migration.import_skipped", "applied", { candidateId: id, detail: { migration_id: from.migrationId, from_installation_id: from.installationId, reason: "source_forgotten" } });
+    }).immediate();
+  }
+
+  isMigratedOut(candidateId: string): boolean {
+    return this.#db.query("SELECT 1 FROM memory_audit_events WHERE action='migration.sealed' AND outcome='applied' AND candidate_id=? LIMIT 1")
+      .get(candidateId) !== null;
+  }
+
+  /** Personal store side: which installation each migrated-in entry came from (per-row `migration.imported` audit rows). */
+  migratedInSources(): Array<{ candidateId: string; installationId: string }> {
+    return (this.#db.query("SELECT candidate_id,detail_json FROM memory_audit_events WHERE action='migration.imported' AND outcome='applied' ORDER BY sequence")
+      .all() as Array<{ candidate_id: string; detail_json: string }>)
+      .map(row => ({ candidateId: row.candidate_id, installationId: String((JSON.parse(row.detail_json) as { from_installation_id?: string }).from_installation_id ?? "") }))
+      .filter(item => item.installationId !== "");
+  }
+
+  isForgotten(candidateId: string): boolean {
+    const row = this.#db.query("SELECT status FROM dynamic_candidates WHERE candidate_id=?").get(candidateId) as { status: string } | null;
+    return row !== null && row.status === "forgotten";
+  }
+
+  /** Installation store side: forgets a sealed (migrated-out) row because its personal copy was forgotten. */
+  forgetMigratedOut(candidateId: string): boolean {
+    if (!this.isMigratedOut(candidateId) || this.isForgotten(candidateId)) return false;
+    this.forget(candidateId, { actorId: "system:migration", role: "operator", via: "cli" });
+    return true;
   }
 
   /** M3 host validation refused a Dream entry; the audit keeps the reason, never the text. */
@@ -591,6 +795,28 @@ export class MemoryLifecycleService {
     });
   }
 
+  /**
+   * Distinct human actors behind the human inbound (non-announcement) messages
+   * among `ids`, in first-seen order. Pure provenance: it grants nothing.
+   */
+  #humanInboundActors(ids: readonly string[], epoch: number): string[] {
+    const excluded = this.#exclusions(epoch);
+    const lookup = this.#db.query("SELECT * FROM conversation_messages WHERE message_id=?");
+    const actors: string[] = [];
+    for (const id of new Set(ids)) {
+      const row = lookup.get(id) as MessageRow | null;
+      if (row === null || !MemoryLifecycleService.admissible(row, epoch, excluded)) continue;
+      if (row.direction !== "inbound" || row.message_type === "announcement" || row.actor_kind !== "human") continue;
+      if (!actors.includes(row.actor_id)) actors.push(row.actor_id);
+    }
+    return actors;
+  }
+
+  /** Whether any of `ids` is a human inbound message (provenance for passive proposals). */
+  hasHumanInboundSource(ids: readonly string[]): boolean {
+    return this.#humanInboundActors(ids, this.forgetEpoch()).length > 0;
+  }
+
   create(input: CreateMemoryInput): CreateMemoryResult {
     const title = input.title.normalize("NFKC").trim();
     const content = input.content.normalize("NFKC").trim();
@@ -658,7 +884,14 @@ export class MemoryLifecycleService {
         return { outcome: "suppressed", reason: "unsupported_source" };
       }
       const earliest = refs.length === 0 ? null : Math.min(...refs.map(ref => ref.expires_at));
-      const activate = input.activate;
+      const humanActors = this.#humanInboundActors(refs.map(ref => ref.message_id), epoch);
+      // An automatic observation must carry human inbound provenance unless it
+      // is a Dream entry (validated against host handles) or an operator write.
+      const wantsActivation = input.activate;
+      const activate = wantsActivation?.tier === "observation" && input.origin !== "dream" && humanActors.length === 0
+        ? undefined : wantsActivation;
+      const claimedBy = humanActors[0] ?? null;
+      const verified = humanActors.length >= 2 ? "multi_source" : null;
       const status: MemoryStatus = activate === undefined ? "pending" : "active";
       const expiresAt = activate?.tier === "confirmed" ? null : earliest ?? input.createdAt + UNCONFIRMED_TTL_MS;
       const candidateId = crypto.randomUUID();
@@ -667,8 +900,8 @@ export class MemoryLifecycleService {
           candidate_id,short_code,source_runtime_run_id,kind,source_message_ids_json,title,content,content_digest,
           title_digest,content_form,status,tier,use,scope,subject_actor_id,origin,proposer_actor_id,
           confirmed_by_actor_id,confirmed_via,created_by_agent_id,restored_from,source_refs_json,expires_at,revision,
-          created_at,updated_at,activated_at)
-        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,'group',NULL,?,?,?,?,?,?,?,?,1,?,?,?)`)
+          created_at,updated_at,activated_at,claimed_by,verified)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,'group',NULL,?,?,?,?,?,?,?,?,1,?,?,?,?,?)`)
         .run(candidateId, this.#shortCode(this.#db), input.sourceRuntimeRunId, kind,
           JSON.stringify(refs.map(ref => ref.message_id)), title, content, rawDigest(content), memoryDigest(title),
           input.contentForm ?? "summary", status, activate?.tier ?? null,
@@ -676,10 +909,16 @@ export class MemoryLifecycleService {
           activate?.tier === "confirmed" ? activate.use ?? "retrieval" : "retrieval", input.origin,
           input.proposerActorId ?? null, confirmer?.actorId ?? null, confirmer?.via ?? null,
           input.createdByAgentId ?? null, restoredFrom, JSON.stringify(refs), expiresAt,
-          input.createdAt, input.createdAt, activate === undefined ? null : input.createdAt);
+          input.createdAt, input.createdAt, activate === undefined ? null : input.createdAt, claimedBy, verified);
       if (activate !== undefined) this.#insertTerms(candidateId, title, content);
       if (confirmer !== null) this.#freezeConfirmerRole(candidateId, confirmer);
-      this.#audit("create", "applied", { candidateId, actor: confirmer, detail: { origin: input.origin, status, tier: activate?.tier ?? null, restoredFrom } });
+      this.#audit("create", "applied", {
+        candidateId, actor: confirmer,
+        // A steward can see why something activated: the auto observation and its provenance.
+        ...(activate?.tier === "observation" ? { reason: "activated_observation" } : {}),
+        detail: { origin: input.origin, status, tier: activate?.tier ?? null, restoredFrom, has_claimed_by: claimedBy !== null, verified,
+          ...(input.autoSediment === undefined ? {} : { auto_sediment: input.autoSediment }) },
+      });
       return { outcome: "created", entry: this.get(candidateId)! };
     }).immediate();
   }
@@ -938,6 +1177,9 @@ export class MemoryLifecycleService {
   restore(candidateId: string, actor: MemoryActor, now = this.#now()): MemoryEntry {
     return this.#audited(() => this.#db.transaction(() => {
       const row = this.#row(candidateId);
+      if (this.isMigratedOut(candidateId)) {
+        throw new MemoryLifecycleError("invalid_state", "entry was migrated to a personal store and cannot be restored here");
+      }
       if (row.status === "forgotten") {
         throw new MemoryLifecycleError("forgotten_cannot_restore", "forgotten entries cannot be restored; write them again");
       }
@@ -1017,9 +1259,21 @@ export class MemoryLifecycleService {
         SELECT 1 FROM json_each(conversation_messages.memory_refs_json) WHERE json_each.value=?)`)
       .all(target.candidate_id) as Array<{ message_id: string; runtime_run_id: string | null; retention_key: string | null }>;
     const promptInboxes = new Set<string>();
+    // Receipts written before workspace 27 have no memory_disclosures rows, so the personal-side rows erased below are the only
+    // link to the installation's copy (same runtime run id, same inbox): persist those ids as disclosure exclusions first.
+    const insertDisclosure = this.#db.query(`INSERT OR IGNORE INTO forget_disclosure_exclusions(inbox_id,installation_id,runtime_run_id,forget_id,forget_epoch,created_at)
+      VALUES(?,?,?,?,?,?)`);
+    const excludeCopy = (inboxId: string, runId: string) => { insertDisclosure.run(inboxId, this.#installationId, runId, forgetId, epoch, now); };
     const inboxOf = (row: { runtime_run_id: string | null; retention_key: string | null }) => {
-      if (row.retention_key?.startsWith("prompt:") === true) promptInboxes.add(row.retention_key.slice("prompt:".length));
-      else if (row.runtime_run_id?.startsWith("control:") === true) promptInboxes.add(row.runtime_run_id.slice("control:".length));
+      if (row.retention_key?.startsWith("prompt:") === true) {
+        const inboxId = row.retention_key.slice("prompt:".length);
+        promptInboxes.add(inboxId);
+        excludeCopy(inboxId, row.runtime_run_id ?? `control:${inboxId}`);
+      } else if (row.runtime_run_id?.startsWith("control:") === true) {
+        const inboxId = row.runtime_run_id.slice("control:".length);
+        promptInboxes.add(inboxId);
+        excludeCopy(inboxId, row.runtime_run_id);
+      }
     };
     for (const row of referencing) {
       inboxOf(row);
@@ -1044,6 +1298,10 @@ export class MemoryLifecycleService {
       promptInboxes.add(ref.inbox_id);
     }
     this.#db.query("DELETE FROM memory_prompt_refs WHERE candidate_id=?").run(target.candidate_id);
+    // M3: the durable link to every other store's copy of a receipt that disclosed this entry (the rows carry ids only).
+    this.#db.query(`INSERT OR IGNORE INTO forget_disclosure_exclusions(inbox_id,installation_id,runtime_run_id,forget_id,forget_epoch,created_at)
+      SELECT inbox_id,installation_id,runtime_run_id,?,?,? FROM memory_disclosures WHERE candidate_id=?`).run(forgetId, epoch, now, target.candidate_id);
+    this.#db.query("DELETE FROM memory_disclosures WHERE candidate_id=?").run(target.candidate_id);
     // Registry copies of those prompts (outbound body, finalized card) are
     // redacted through mode A: the command carries inbox IDs only.
     if (promptInboxes.size > 0) {
@@ -1099,7 +1357,7 @@ export class MemoryLifecycleService {
 
   forget(candidateId: string, actor: MemoryActor, options: { cascade?: boolean; rebuildJournal?: () => void } = {}): ForgetResult {
     const now = this.#now();
-    return this.#audited(() => this.#withSecureDelete(() => {
+    const result = this.#audited(() => this.#withSecureDelete(() => {
       const target = this.#row(candidateId);
       this.#authorize("forget", target, actor);
       if (target.status === "forgotten") throw new MemoryLifecycleError("invalid_state", "entry is already forgotten");
@@ -1123,6 +1381,19 @@ export class MemoryLifecycleService {
       options.rebuildJournal?.();
       return { forgetId, forgetEpoch: epoch, report, forgotten };
     }));
+    this.#propagateForget(result.forgotten);
+    return result;
+  }
+
+  #propagateForget(candidateIds: readonly string[]): void {
+    if (candidateIds.length === 0) return;
+    try { MemoryLifecycleService.forgetPropagators.get(this.#installationId)?.(candidateIds); } catch { /* best effort; re-migration reconciles */ }
+    const targets = MemoryLifecycleService.sourceForgetPropagators.get(this.#installationId);
+    if (targets !== undefined) {
+      for (const [targetId, hook] of [...targets]) {
+        try { hook(candidateIds); } catch { targets.delete(targetId); /* closed or unreachable target; the repair on the next DM open reconciles */ }
+      }
+    }
   }
 
   #reportSources(row: CandidateRow, forgetId: string, epoch: number, now: number): void {
@@ -1137,7 +1408,7 @@ export class MemoryLifecycleService {
   /** --cascade-from: reads only the stored report; E's erased text is never consulted. */
   cascadeFrom(forgetId: string, actor: MemoryActor, options: { rebuildJournal?: () => void } = {}): CascadeFromResult {
     const now = this.#now();
-    return this.#withSecureDelete(() => {
+    const outcome = this.#withSecureDelete(() => {
       const report = this.forgetReport(forgetId);
       if (report === null) throw new MemoryLifecycleError("not_found", "forget report not found");
       const result: CascadeFromResult = { forgetId: null, forgotten: [], skippedChanged: [], skippedForgotten: [], skippedForbidden: [] };
@@ -1164,6 +1435,8 @@ export class MemoryLifecycleService {
       this.#audit("forget_cascade_from", "applied", { actor, detail: { forgetId, cascadeId, forgotten: result.forgotten, skippedChanged: result.skippedChanged } });
       return { ...result, forgetId: cascadeId };
     });
+    this.#propagateForget(outcome.forgotten);
+    return outcome;
   }
 
   forgetReport(forgetId: string): ForgetReport | null {
@@ -1187,7 +1460,7 @@ export class MemoryLifecycleService {
   forgetSubject(subjectActorId: string, actor: MemoryActor): { settingsDeleted: number; entriesForgotten: string[] } {
     if (actor.role !== "operator" && actor.actorId !== subjectActorId) throw new MemoryLifecycleError("forbidden", "forget_subject_requires_operator_or_self");
     const now = this.#now();
-    return this.#withSecureDelete(() => {
+    const outcome = this.#withSecureDelete(() => {
       const settings = this.#db.query("DELETE FROM member_settings WHERE actor_id=?").run(subjectActorId);
       const rows = this.#db.query("SELECT * FROM dynamic_candidates WHERE scope='member' AND subject_actor_id=? AND status<>'forgotten'")
         .all(subjectActorId) as CandidateRow[];
@@ -1205,12 +1478,27 @@ export class MemoryLifecycleService {
       this.#audit("forget_subject", "applied", { actor, detail: { settingsDeleted: Number(settings.changes), entries: forgotten.length } });
       return { settingsDeleted: Number(settings.changes), entriesForgotten: forgotten };
     });
+    this.#propagateForget(outcome.entriesForgotten);
+    return outcome;
   }
 
   /** C5 for prompts that exist only in a registry copy (e.g. appended to a streamed answer). */
   recordPromptRef(inboxId: string, candidateIds: readonly string[]): void {
     const insert = this.#db.query("INSERT OR IGNORE INTO memory_prompt_refs(inbox_id,candidate_id,created_at) VALUES(?,?,?)");
     for (const id of candidateIds) insert.run(inboxId, id, this.#now());
+  }
+
+  /**
+   * M3: a retained receipt rendered these entries' content. Recorded in this store (ids only) so a later forget can exclude the
+   * receipt's copies in other stores (the DM installation workspace) even after the receipt rows here are erased.
+   */
+  recordDisclosure(candidateIds: readonly string[], where: { installationId: string; inboxId: string; runtimeRunId?: string }): void {
+    if (candidateIds.length === 0) return;
+    const insert = this.#db.query("INSERT OR IGNORE INTO memory_disclosures(candidate_id,installation_id,inbox_id,runtime_run_id,recorded_at) VALUES(?,?,?,?,?)");
+    const runId = where.runtimeRunId ?? `control:${where.inboxId}`;
+    this.#db.transaction(() => {
+      for (const id of new Set(candidateIds)) insert.run(id, where.installationId, where.inboxId, runId, this.#now());
+    })();
   }
 
   // ---- member settings (M2-c) ----
@@ -1276,14 +1564,16 @@ export class MemoryLifecycleService {
   // ---- retention (M2-d) ----
 
   /**
-   * Hourly cleanup: expired unconfirmed entries become forgotten with their
+   * Hourly cleanup: expired unconfirmed entries (pending, and active observation / legacy_auto; confirmed never expire) become forgotten with their
    * text removed (expiry writes no tombstone), and journal summaries older
    * than 30 days are cleared.
    */
   expireUnconfirmed(now: number): { expired: number; summariesCleared: number } {
     this.#db.exec("PRAGMA secure_delete=ON");
     return this.#db.transaction(() => {
-      const rows = this.#db.query("SELECT candidate_id FROM dynamic_candidates WHERE status='pending' AND expires_at IS NOT NULL AND expires_at<=?")
+      const rows = this.#db.query(`SELECT candidate_id FROM dynamic_candidates
+        WHERE (status='pending' OR (status='active' AND tier IN ('observation','legacy_auto')))
+        AND expires_at IS NOT NULL AND expires_at<=?`)
         .all(now) as { candidate_id: string }[];
       for (const row of rows) {
         this.#db.query("DELETE FROM dynamic_terms WHERE candidate_id=?").run(row.candidate_id);
@@ -1302,22 +1592,22 @@ export class MemoryLifecycleService {
     }).immediate();
   }
 
-  // ---- G1 (b) session reuse check (pre-M4 rules plus the forget-epoch rule) ----
+  // ---- G1 (b) session reuse check: the forget-epoch rule rotates; entry changes are only reported (S5a) ----
 
-  sessionReusable(session: { createdAt: number; createdForgetEpoch: number | null }, now: number): { reusable: boolean; reason: string } {
+  sessionReusable(session: { createdAt: number; createdForgetEpoch: number | null }, now: number): { reusable: boolean; reason: string; observedChange?: string } {
     return this.#db.transaction(() => {
       const epoch = this.forgetEpoch();
       if ((session.createdForgetEpoch ?? 0) < epoch) return { reusable: false, reason: "forget_epoch" };
       const created = session.createdAt;
       const deactivated = this.#db.query(`SELECT 1 FROM dynamic_candidates WHERE scope='group' AND activated_at IS NOT NULL
         AND status<>'active' AND deactivated_at IS NOT NULL AND deactivated_at>? LIMIT 1`).get(created);
-      if (deactivated !== null) return { reusable: false, reason: "entry_deactivated" };
+      if (deactivated !== null) return { reusable: true, reason: "", observedChange: "entry_deactivated" };
       const expired = this.#db.query(`SELECT 1 FROM dynamic_candidates WHERE scope='group' AND activated_at IS NOT NULL
         AND expires_at IS NOT NULL AND expires_at>? AND expires_at<=? LIMIT 1`).get(created, now);
-      if (expired !== null) return { reusable: false, reason: "entry_expired" };
+      if (expired !== null) return { reusable: true, reason: "", observedChange: "entry_expired" };
       const revised = this.#db.query(`SELECT 1 FROM dynamic_candidates WHERE scope='group'
         AND content_revised_at IS NOT NULL AND content_revised_at>? LIMIT 1`).get(created);
-      if (revised !== null) return { reusable: false, reason: "entry_revised" };
+      if (revised !== null) return { reusable: true, reason: "", observedChange: "entry_revised" };
       return { reusable: true, reason: "" };
     })();
   }

@@ -1,4 +1,5 @@
-import type { AgentLimits, CodingExecutionMode } from "../domain.ts";
+import type { AgentLimits } from "../domain.ts";
+import type { CodingExecutionMode } from "./task-model.ts";
 import { canonicalDigest } from "./canonical-digest.ts";
 
 export type LogicalCodingTaskStatus = "open" | "closed";

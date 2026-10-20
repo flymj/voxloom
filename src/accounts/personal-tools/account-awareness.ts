@@ -61,6 +61,7 @@ export function connectedAccountContext(snapshot: ConnectedAccountAwareness, del
       ? "以上是宿主按本次任务发起人生成的状态快照；使用共享 Agent 也不会切换到其所有者的账号。快照不是操作授权。涉及相应服务时加载 skill.name 及其 reference 用法说明；已安装且本轮准备完成的说明无需连接账号也可以读取。"
       : `以上是宿主按本次任务的运行账号生成的状态快照；${delegation}快照不是操作授权。涉及相应服务时加载 skill.name 及其 reference 用法说明；已安装且本轮准备完成的说明无需连接账号也可以读取。`,
     "native_cli 非空才表示本轮已接入该原生 CLI；personal_actions 只列本轮策略内且当前就绪的固定 personal_tools 动作，不能扩展为整个平台的权限。null 或空列表表示本轮没有对应可用入口；不能换用脚本、其他账号或未授权通道绕过。",
+    "空 services/plugins 仅表示本轮未提供入口，不证明账号未连接。personal_provider_unavailable 表示旧动作没有执行实现，应使用本轮已授权的插件命令；personal_shared_scope_required 表示本群共享权限或入口不足；personal_authority_changed 表示运行授权已变化；personal_call_redacted 只表示细节被隐藏，不能推断登录过期或要求重新连接。",
     "账号可能过期、断开或撤销；agent_self.describe 可刷新状态，personal_tools.readiness 可检查固定动作，最终以每次工具执行的实时校验和回执为准。rehearsal=true 时只是演练，不代表真实服务操作。",
   ].join("\n");
 }

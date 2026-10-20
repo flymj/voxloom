@@ -17,9 +17,8 @@ test("readonly directory interprets unmigrated v40 public agents as registered, 
   const platform = Registry.open(paths.registryDb);
   cleanups.push(() => platform.close());
   const accounts = platform.accounts();
-  const invitation = accounts.createInvitation({ maxUses: 2 });
-  const owner = await accounts.register({ username: "owner", password: "long-owner-password", invitationCode: invitation.code });
-  const other = await accounts.register({ username: "other", password: "long-other-password", invitationCode: invitation.code });
+  const owner = await accounts.register({ username: "owner", password: "long-owner-password" });
+  const other = await accounts.register({ username: "other", password: "long-other-password" });
   const tenant = join(paths.root, "users", owner.user.userId);
   mkdirSync(tenant, { recursive: true });
   const db = new Database(join(tenant, "registry.sqlite"));
@@ -48,8 +47,7 @@ test("platform Agents follow public and registered Chat access without a platfor
   const platform = Registry.open(paths.registryDb);
   cleanups.push(() => platform.close());
   const accounts = platform.accounts();
-  const invitation = accounts.createInvitation();
-  const member = await accounts.register({ username: "member", password: "long-member-password", invitationCode: invitation.code });
+  const member = await accounts.register({ username: "member", password: "long-member-password" });
   const privateAgent = platform.createAgent({ displayName: "Private", modelId: "local:model", pzoneAccess: "off" });
   const registered = platform.createAgent({ displayName: "Registered", modelId: "local:model", pzoneAccess: "registered" });
   const publicAgent = platform.createAgent({ displayName: "Public", modelId: "local:model", pzoneAccess: "public" });
@@ -77,8 +75,7 @@ test("platform directory treats unmigrated v40 public Agents as registered", asy
   const platform = Registry.open(paths.registryDb);
   cleanups.push(() => platform.close());
   const accounts = platform.accounts();
-  const invitation = accounts.createInvitation();
-  const member = await accounts.register({ username: "member", password: "long-member-password", invitationCode: invitation.code });
+  const member = await accounts.register({ username: "member", password: "long-member-password" });
   const legacy = platform.createAgent({ displayName: "Old public", modelId: "local:model", pzoneAccess: "public" });
   platform.chatDatabase().query("UPDATE schema_meta SET version=40 WHERE singleton=1").run();
   const directory = new TenantAgentDirectory(paths, accounts);
@@ -98,8 +95,7 @@ test("directory reads platform and account Agents through a symlinked data direc
   const platform = Registry.open(resolvePaths(actual, {}).registryDb);
   cleanups.push(() => platform.close());
   const accounts = platform.accounts();
-  const invitation = accounts.createInvitation();
-  const owner = await accounts.register({ username: "owner", password: "long-owner-password", invitationCode: invitation.code });
+  const owner = await accounts.register({ username: "owner", password: "long-owner-password" });
   const platformAgent = platform.createAgent({ displayName: "Platform", modelId: "local:model", pzoneAccess: "public" });
   const tenantRoot = join(actual, "users", owner.user.userId);
   mkdirSync(tenantRoot, { recursive: true });

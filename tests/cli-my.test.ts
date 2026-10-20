@@ -23,13 +23,12 @@ async function fixture() {
   const registry = Registry.open(paths.registryDb);
   cleanups.push(() => registry.close());
   const accounts = registry.accounts();
-  const invitation = accounts.createInvitation({ maxUses: 2 });
   const leaves = new Map<string, { origin: string; token: string }>();
   const stores = new Map<string, Registry>();
   const dispatches: Array<{ owner: string; method: string; params?: Record<string, unknown> }> = [];
   const sessions = [];
   for (const username of ["alice", "bobby"]) {
-    const session = await accounts.register({ invitationCode: invitation.code, username, password: "Account-password-123" });
+    const session = await accounts.register({ username, password: "Account-password-123" });
     sessions.push(session);
     const leafPaths = resolvePaths(join(paths.root, "users", session.user.userId));
     mkdirSync(leafPaths.root, { recursive: true });
@@ -457,7 +456,7 @@ test("capability-shares list shows the groups borrowing my capabilities and with
   const { f, my, login } = await cli();
   await login();
   const alice = f.alice.user.userId;
-  const agent = f.registry.createAgent({ displayName: "Helper", instructions: "x", modelId: "fixture:model", capabilityPacks: ["assistant"] });
+  const agent = f.registry.createAgent({ displayName: "Helper", instructions: "x", modelId: "fixture:model" });
   f.registry.createConnection({ connectionId: "c1", displayName: "Chat", clientId: "app", robotCode: "robot", secretRef: "unused", secretGeneration: 1 });
   f.registry.discover({ provider: "dingtalk", connectionId: "c1", conversationId: "g1", conversationKind: "group", displayName: "销售群", seenAt: 1 });
   const bound = f.registry.bindGroup("c1", "g1", agent.agentId, null);
@@ -486,7 +485,7 @@ test("my grants list shows the grants I lend and withdraw revokes them; others' 
   const { f, my, login } = await cli();
   await login();
   const alice = f.alice.user.userId, bob = f.bob.user.userId;
-  const agent = f.registry.createAgent({ displayName: "Helper", instructions: "x", modelId: "fixture:model", capabilityPacks: ["assistant"] });
+  const agent = f.registry.createAgent({ displayName: "Helper", instructions: "x", modelId: "fixture:model" });
   f.registry.createConnection({ connectionId: "c1", displayName: "Chat", clientId: "app", robotCode: "robot", secretRef: "unused", secretGeneration: 1 });
   f.registry.discover({ provider: "dingtalk", connectionId: "c1", conversationId: "g1", conversationKind: "group", displayName: "销售群", seenAt: 1 });
   f.registry.discover({ provider: "dingtalk", connectionId: "c1", conversationId: "g2", conversationKind: "group", displayName: "运营群", seenAt: 1 });

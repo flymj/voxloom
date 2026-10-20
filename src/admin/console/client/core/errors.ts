@@ -28,14 +28,11 @@ const messages = Object.freeze({
   conflict: "内容已变化，请核对最新版本。",
   not_found: "请求的资源已不存在。",
   USERNAME_TAKEN: "用户名已被使用，请换一个。",
-  INVALID_INVITATION: "邀请码无效、已到期或已用尽，请联系管理员。",
   INVALID_CREDENTIALS: "用户名或密码不正确，请重新登录。",
   INVALID_INPUT: "请检查输入内容。",
-  CHALLENGE_NOT_FOUND: "绑定请求已不存在，请重新读取绑定状态。",
-  CHALLENGE_UNAVAILABLE: "绑定码已过期、已取消或尚未验证，请重新读取绑定状态。",
   BINDING_NOT_FOUND: "该钉钉绑定已不存在，请重新读取绑定状态。",
   BINDING_CONFLICT: "该钉钉身份已关联其他账号，请先在原账号中解绑。",
-  ISSUE_RATE_LIMITED: "生成绑定码过于频繁，请间隔至少 30 秒再试。",
+  last_identity: "钉钉自动创建的帐号不能解除最后一个钉钉身份；如需停用请联系管理员。",
   skill_root_invalid_path: "路径必须是规范的绝对路径。",
   skill_root_missing: "目录不存在。",
   skill_root_not_directory: "该路径不是目录。",
@@ -44,8 +41,16 @@ const messages = Object.freeze({
   skill_root_duplicate: "ID 或路径与其他根目录重复。",
   BINDING_OPERATION_FAILED: "绑定操作结果未确认，请重新读取绑定状态，不要直接重发。",
   skill_invalid: "Skill 内容无效：需要根目录有 SKILL.md（含 name 与 description），且文件数与大小在限制内。",
-  skill_exists: "库里已有同名 Skill；勾选「覆盖同名」后再上传。",
-  skill_source_denied: "该来源不允许使用。",
+  skill_exists: "库里已有同名 Skill；在预览中勾选该项的「覆盖」后再安装。",
+  skill_source_denied: "该来源不允许使用：主机不在允许列表、协议不是 https，或发生了跨主机跳转。",
+  skill_link_invalid: "无法识别这个链接：请粘贴仓库、目录（tree）或 SKILL.md（blob）的 https 链接。",
+  skill_ref_not_found: "链接中的分支或标签不存在，请核对后重试。",
+  skill_link_not_skill_md: "这个文件链接没有指向 SKILL.md，请改为指向 SKILL.md 或它所在的目录。",
+  skill_source_unreachable: "无法访问这个来源，可能是私有仓库。可以下载 ZIP 后改用「上传」。",
+  skill_source_unavailable: "无法读取来源：请确认链接、分支和子目录；私有仓库可以下载 ZIP 后改用「上传」。",
+  preview_expired: "预览已过期（5 分钟有效），请重新预览。",
+  preview_changed: "来源内容在预览之后发生了变化，请重新预览。",
+  skill_update_unavailable: "这个 Skill 没有可更新的来源（不是从链接导入，或来源中已找不到它），请重新导入。",
   skill_archive_invalid: "压缩包无效：只支持 .zip、.tar.gz、.tgz，且不能含越界路径、符号链接或过大的文件。",
   skill_not_found: "库里没有这个 Skill，请重新读取。",
   payload_too_large: "上传内容超过 64 MiB 上限。",
@@ -61,6 +66,11 @@ const messages = Object.freeze({
   grant_principal_invalid: "来源必须是已启用的账号。",
   grant_family_not_enforced: "暂不支持这种共享类型。",
   grant_forbidden: "没有权限执行这个共享操作。",
+  // --- V4 我的账号 / 设置 ---
+  invalid_request: "填写的内容无效，请检查后重试。",
+  settings_unavailable: "设置暂时无法读取，请重新读取。",
+  integrations_unavailable: "个人集成暂时无法读取，请重新读取。",
+  // --- end V4 ---
 });
 
 const skillMessages = Object.freeze({
@@ -208,7 +218,7 @@ export function responseError(status: number, payload: unknown): ApiError {
   const rawIndex = payload !== null && typeof payload === "object" ? (payload as { index?: unknown }).index : undefined;
   const index = typeof rawIndex === "number" && Number.isSafeInteger(rawIndex) && rawIndex >= 0 ? rawIndex : undefined;
   // An allowlisted server code wins over the 401 default: the auth endpoints
-  // report wrong passwords and bad invitations at status 401, and telling the
+  // report wrong passwords at status 401, and telling the
   // user their login expired when the password was wrong misdirects them.
   const allowlisted = typeof raw === "string" && Object.hasOwn(messages, raw) ? raw : undefined;
   const code = allowlisted ?? (status === 401 ? "unauthorized" : raw);

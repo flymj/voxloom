@@ -1064,7 +1064,6 @@ export class WorkbenchAdapter implements ChannelAdapter, WorkbenchCollaboration 
     agents: Array<{
       agentId: string;
       displayName: string;
-      capabilityPacks: readonly string[];
       conversationId: string;
       installationId: string | null;
       taskMode: "conversation" | "private_task";
@@ -1090,14 +1089,12 @@ export class WorkbenchAdapter implements ChannelAdapter, WorkbenchCollaboration 
         return {
           agentId: agent.agentId,
           displayName: agent.displayName,
-          capabilityPacks: agent.capabilityPacks,
           conversationId: summary.conversationId,
           installationId: summary.installationId,
           taskMode: summary.taskMode,
           installationRevision: summary.installationRevision,
           lastMessage: summary.lastMessage,
-          workspace: workbenchWorkspaceView(registry, this.#paths, agent,
-            registry.findInstallation("workbench", connectionId, summary.conversationId)),
+          workspace: workbenchWorkspaceView(this.#paths, agent),
         };
       }),
       teams: this.#sessionTeams(connectionId),
@@ -1153,7 +1150,7 @@ export class WorkbenchAdapter implements ChannelAdapter, WorkbenchCollaboration 
       messages: this.#messages(connectionId, conversationId),
       taskMode: installation.taskMode,
       installationRevision: installation.revision,
-      workspace: workbenchWorkspaceView(registry, this.#paths, agent, installation),
+      workspace: workbenchWorkspaceView(this.#paths, agent),
       ...this.#live(connectionId, conversationId),
     };
   }

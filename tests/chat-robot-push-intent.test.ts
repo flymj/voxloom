@@ -51,9 +51,8 @@ async function platform() {
   db.exec("PRAGMA foreign_keys=ON");
   db.exec(ACCOUNT_SCHEMA);
   const accounts = new AccountStore(db);
-  const invite = accounts.createInvitation({ maxUses: 3, expiresAt: Date.now() + 60_000 });
-  const alice = await accounts.register({ username: "alice", password: "long-password-alice", invitationCode: invite.code });
-  const bob = await accounts.register({ username: "bob", password: "long-password-bob", invitationCode: invite.code });
+  const alice = await accounts.register({ username: "alice", password: "long-password-alice" });
+  const bob = await accounts.register({ username: "bob", password: "long-password-bob" });
   const agent: PublishedAgent = {
     id: `agent:${alice.user.userId}:helper`, kind: "agent", handle: "helper", displayName: "Helper",
     ownerAccountId: alice.user.userId, agentId: "helper", ownerDisplayName: "Alice", pzoneAccess: "public", online: true, revision: 1,

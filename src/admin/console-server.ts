@@ -1,3 +1,9 @@
+import { ScheduleConversationDelivery } from "../accounts/personal-tools/schedule-conversation.ts";
+import { scheduleRegistryFacts } from "../accounts/personal-tools/schedule-registry.ts";
+import { installationRunPolicySchema } from "../conversations/run-policy.ts";
+import { PersonalTraceStore } from "../trace/trace-store.ts";
+import { FEATURE_DISABLED_MESSAGE, enabledFeatures, featureEnabled, type Feature } from "../config/features.ts";
+import { createMcpAuditSink } from "../mcp/audit-sink.ts";
 import { readPlatformModelReferences, readPlatformModelSyncStatus, syncPlatformModels } from "../config/platform-model-sync.ts";
 import { timingSafeEqual } from "node:crypto";
 import {
@@ -11,7 +17,6 @@ import {
 } from "node:fs";
 import { basename, join } from "node:path";
 import { z } from "zod";
-import { repositoryBindingsInputSchema } from "./repository-bindings.ts";
 import { handleOpsAdminRequest, isOpsAdminPath } from "./ops-admin-api.ts";
 import { RunLogStore } from "../runtime/run-log-store.ts";
 import { OpsRuntimeServices } from "../ops/runtime-services.ts";
@@ -21,15 +26,19 @@ import { RobotSubscriptionSender } from "../ops/robot-sender.ts";
 import { readTargetCredential, TargetConnectionResolver } from "../ops/target-credentials.ts";
 import { parseRobotCredential } from "../notify/robot-credentials.ts";
 
-import { resolvePaths, type VoxLoomPaths } from "../config/paths.ts";
+import { personalMemoryDir, resolvePaths, type VoxLoomPaths } from "../config/paths.ts";
+import { PersonalMemoryManager } from "../knowledge/personal-memory.ts";
 import {
   agentCreateObjectSchema,
+  READ_ONLY_AGENT_CODE,
   agentTeamCreateObjectSchema,
   agentTeamCreateSchema,
   agentTeamPolicyPatchSchema,
   type AgentTeamCreateInput,
   agentCreateSchema,
+  LEGACY_AGENT_KEYS,
   type AgentCreateInput,
+  parseTextGuards,
 } from "../domain.ts";
 import { RuntimeHost } from "../runtime/runtime-host.ts";
 import {
@@ -49,8 +58,7 @@ import { ensureLlmProxy, revokeLlmProxyToken, type LlmProxyHandle } from "./llm-
 import { createDedicatedBoundaryVerifier, createReportBoundaryVerifier } from "../executor/boundary-check.ts";
 import { readExecutorPool } from "../executor/executor-pool.ts";
 import { resolveLocalExecution } from "../config/local-execution.ts";
-import { computeRequireDedicated, decideChannelAdmission, decideWorkbenchAdmission, resolveWorkbenchSender } from "../accounts/personal-tools/channel-admission.ts";
-import { TaskModeApprovals } from "../accounts/personal-tools/task-mode-approvals.ts";
+import { computeRequireDedicated, decideChannelAdmission, taskPermissionSource, decideWorkbenchAdmission, resolveWorkbenchSender } from "../accounts/personal-tools/channel-admission.ts";
 import { buildExecutorModelConfig, startExecutorLinkServer, type ExecutorLinkServer } from "../executor/link-server.ts";
 import { AccountHttp } from "../accounts/http.ts";
 import { PersonalAgentResolver } from "../accounts/personal-tools/agents.ts";
@@ -58,6 +66,8 @@ import { CAPABILITY_MISSING_TEXT, publicCapabilitySummary } from "../accounts/ag
 import { narrowCallables, TeamResolver } from "../accounts/agent-teams.ts";
 import { AgentCatalog } from "../accounts/agent-catalog.ts";
 import { PersonalHttp } from "../accounts/personal-tools/http.ts";
+import { LOGIN_LINK_REPLAY_DM, LoginLinkHttp } from "../accounts/login-link-http.ts";
+import { SkillLibrary } from "../skills/skill-library.ts";
 import { A2aInboundServer } from "../accounts/personal-tools/a2a-server.ts";
 import { PersonalToolsService, type PersonalBoundaryVerifier, type PersonalExecutorCallbacks, type PersonalExecutorLink } from "../accounts/personal-tools/service.ts";
 import { AccountMachineDirectory } from "../accounts/machine-directory.ts";
@@ -68,14 +78,18 @@ import { createChannelGuestAnswer } from "../accounts/personal-tools/channel-gue
 import { createChannelGuestCompletion } from "../accounts/personal-tools/channel-guest-completion.ts";
 import { createChannelStreamingPorts } from "./channel-streaming-ports.ts";
 import { ChannelTaskLedger, PLATFORM_OWNER_ACCOUNT_ID } from "../accounts/personal-tools/channel-ledger.ts";
-import { resolveShareSource } from "../accounts/personal-tools/channel-share-source.ts";
 import { collectPlatformRooms } from "./platform-rooms.ts";
 import { collectPlatformHealth, type PersonalHealthPort } from "./platform-health.ts";
+import { logDroppedRepositoryBindings } from "./repository-bindings-notice.ts";
 import { createSchedulesPort } from "../accounts/personal-tools/schedule-views.ts";
 import { PersonalScheduleHost } from "../accounts/personal-tools/schedule-host.ts";
 import { loadTenantAgentDefinition, resolveDispatchModel } from "../accounts/personal-tools/agent-run.ts";
 import { resolveAdmissionTeam, type TeamAdmissionDeps } from "../accounts/personal-tools/team-admission.ts";
-import { readSettings } from "../config/settings.ts";
+import { migrateLegacyChannelTaskUsers, readSettings } from "../config/settings.ts";
+import { mcpToolRefLevel } from "../mcp/servers.ts";
+import { mcpCredentialView } from "../mcp/credential-view.ts";
+import { readSharedSkillSourceHosts } from "../config/skill-source-hosts.ts";
+import { readSharedGitHosts } from "../config/git-hosts.ts";
 import { readSharedSkillRoots, SkillRootError, skillRootFailure } from "../config/skill-roots.ts";
 import { browseSkillRootDirectories, parseSkillRootBrowseQuery, SkillRootBrowseError } from "../skills/skill-root-browser.ts";
 import { createDwsProviderRuntime } from "../accounts/personal-tools/provider-runtime.ts";
@@ -87,14 +101,23 @@ import type { AgentRef } from "../chat/model.ts";
 import { applyTenantProvisions } from "../accounts/provision-applier.ts";
 import { readManagedProviderProvisions } from "../accounts/provision-connection.ts";
 import { prepareAccountTenant } from "../accounts/tenant-layout.ts";
+import { provisionDingTalkAccount } from "../accounts/dingtalk-provisioning.ts";
+import { createPersonalSharedMcp } from "../accounts/personal-tools/shared-mcp-layer.ts";
+import { createPersonalSharedPlugins } from "../accounts/personal-tools/shared-plugin-layer.ts";
 import { handleKnowledgeAdminRequest, type KnowledgeCatalogLister } from "../knowledge/knowledge-admin-api.ts";
 import { KnowledgeProvisioner } from "../knowledge/knowledge-provisioner.ts";
 import { preparePersonalKnowledge } from "../knowledge/personal-knowledge.ts";
 import { createMcpHttpHandler } from "../mcp/servers-http.ts";
 import { CapabilityShares } from "../accounts/capability-shares.ts";
-import { createGrantAdminHandler, GrantAccountHttp, GrantAdminService } from "../grants/http.ts";
+import { createShareNotice, staffIdentitiesOf } from "../accounts/share-notice.ts";
+import { pendingShareItems } from "../share-source.ts";
+import { createGrantAdminHandler, GrantAccountHttp, GrantAdminService, skillGrantLevelsAt } from "../grants/http.ts";
 import { GrantStore } from "../grants/store.ts";
 import { GrantResolver } from "../grants/resolver.ts";
+import { AgentSkillStore, type AgentSkillPackage } from "../skills/agent-skill-store.ts";
+import { SkillLibraryError } from "../skills/skill-library.ts";
+import { SkillAccessConfirmationRequired } from "../skills/skill-access.ts";
+import { describeSkillSource, type SkillSourceDisplay } from "../skills/skill-source-display.ts";
 import { createSkillLibraryHandler, isSkillLibraryPath, isSkillLibraryUploadRequest, SKILL_UPLOAD_BODY_LIMIT } from "../skills/skill-library-http.ts";
 import { SharedMcpError } from "../mcp/shared-mcp.ts";
 import { createMcpMountHost, type McpMountHost, type McpScopeToolsResult } from "../mcp/mount-host.ts";
@@ -134,10 +157,12 @@ import {
   AdminAssistantUnavailableError,
   AdminConfirmationRequiredError,
   AdminMcpServerError,
+  AdminReadOnlyAgentError,
   AdminRevisionConflictError,
   AdminSharedMcpConfirmationError,
   AdminService,
   AdminTeamError,
+  AdminFeatureDisabledError,
   AdminAgentDeleteError,
   type RuntimeConfigDispatch,
 } from "./admin-service.ts";
@@ -147,6 +172,8 @@ import {
   CONSOLE_JS,
 } from "./console-assets.ts";
 
+/** The peer address of an in-flight request, for the login-link used_ip record (informational only). */
+const requestAddresses = new WeakMap<Request, string>();
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "::1", "localhost"]);
 const MAX_BODY_BYTES = 128 * 1024;
 const SECURITY_HEADERS = {
@@ -298,10 +325,20 @@ const settingsPatchSchema = z.object({
   codingBriefSettlementMarginMs: z.number().int().min(0).max(60_000).optional(),
   maxConcurrentInbox: z.number().int().min(1).max(32).optional(),
   workspaceWriteWithoutSandbox: z.boolean().optional(),
+  // Partial: only the named field changes; null removes the per-corporation cap.
+  dingtalkAutoProvision: z.object({
+    enabled: z.boolean().optional(),
+    maxAccountsPerCorp: z.number().int().min(1).max(1_000_000).nullable().optional(),
+  }).strict().optional(),
   // Partial: only the named limit changes; the ceilings are AGENT_CALL_LIMITS.
   agentCallLimits: z.object({
     maxChildrenPerTask: z.number().int().min(1).max(12).optional(),
     maxDepth: z.number().int().min(1).max(4).optional(),
+  }).strict().optional(),
+  // R7 (operator only): partial; read at process start, so a restart applies it.
+  isolation: z.object({
+    mode: z.enum(["shared_host", "dedicated_executors"]).optional(),
+    localExecution: z.enum(["allowed", "disabled"]).optional(),
   }).strict().optional(),
   // Replaces the whole list; path rules are enforced by writeSettings (fixed error codes + row index).
   skillRoots: z.array(z.object({
@@ -309,6 +346,14 @@ const settingsPatchSchema = z.object({
     label: z.string().trim().min(1).max(60),
     path: z.string().min(1).max(1_024),
   }).strict()).max(16).optional(),
+  // Operator-only platform whitelist of Skill link hosts (normalized and validated by writeSettings).
+  skillSourceHosts: z.array(z.string().max(253)).max(32).optional(),
+  // R12 (operator only): hosts a run's shell may clone from / push to, and the repository cache limits.
+  gitHosts: z.array(z.string().max(253)).max(32).optional(),
+  repoCache: z.object({
+    maxBytes: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER).optional(),
+    maxAgeDays: z.number().int().min(0).max(36_500).optional(),
+  }).strict().optional(),
 }).strict();
 const integrationsPatchSchema = z.object({
   qcaEndpoint: z.string().trim().max(2_000).optional(),
@@ -362,10 +407,6 @@ const providerImportSchema = z.object({
   deleteModelIds: z.array(z.string().trim().min(1).max(200)).max(4096)
     .refine(items => new Set(items).size === items.length, "Model IDs must be unique").optional(),
 }).strict().refine(value => (value.syncToken === undefined) === (value.deleteModelIds === undefined), "Sync token and deletion choices must be supplied together");
-const codingWorkspaceCreateSchema = z.object({
-  displayName: z.string().trim().min(1).max(200),
-  rootPath: z.string().trim().min(1).max(4_096),
-}).strict();
 const dreamTimeOverrideFieldSchema = z
   .string()
   .regex(/^(([01]\d|2[0-3]):[0-5]\d|none)$/u)
@@ -376,8 +417,6 @@ const bindSchema = z.object({
   agentId: z.string().uuid(),
   agentRevisionPolicy: z.enum(["follow_latest", "pinned"]),
   pinnedAgentRevision: z.number().int().positive().nullable(),
-  codingWorkspaceId: z.string().uuid().nullable().optional(),
-  repositoryBindings: repositoryBindingsInputSchema.optional(),
   dreamTimeOverride: dreamTimeOverrideFieldSchema.default(null),
   expectedRevision: z.number().int().positive().nullable(),
 }).strict();
@@ -386,8 +425,6 @@ const rebindSchema = z.object({
   agentId: z.string().uuid(),
   agentRevisionPolicy: z.enum(["follow_latest", "pinned"]),
   pinnedAgentRevision: z.number().int().positive().nullable(),
-  codingWorkspaceId: z.string().uuid().nullable().optional(),
-  repositoryBindings: repositoryBindingsInputSchema.optional(),
   dreamTimeOverride: dreamTimeOverrideFieldSchema.optional(),
 }).strict();
 const revisionSchema = z.object({
@@ -580,6 +617,10 @@ export async function startAdminConsole(options: {
     : persistentConsoleToken(options.paths.root));
   if (token.length < 16) throw new Error("administration console token is invalid");
   const registry = Registry.open(options.paths.registryDb);
+  // R7: legacy `channelTaskUsers` become task-permission rows once, then the key is dropped (idempotent).
+  try { migrateLegacyChannelTaskUsers(options.paths, registry.accounts()); } catch (error) { console.warn("VoxLoom channel_task_users_migration_failed", error instanceof Error ? error.message : error); }
+  // R12: repository bindings are gone; say once (marker row in the audit table) which conversations used to have one.
+  try { logDroppedRepositoryBindings(registry); } catch { /* the notice is also computed read-only for the 需要处理 page */ }
   const workspaces = new WorkspaceManager(options.paths.workspacesDir);
   const credentials = CredentialStore.open(options.paths.credentialsFile);
   // Board task archives live under the account data root and are written only by
@@ -608,6 +649,7 @@ export async function startAdminConsole(options: {
     if (runtimeHost === null) {
       runtimeHost = await RuntimeHost.start({
         rootProcessRole:"console",
+        gitCredentialPolicy: true,
         paths: options.paths,
         sessionStore: registry,
         workspaces,
@@ -616,6 +658,8 @@ export async function startAdminConsole(options: {
         localExecutionDisabled: resolveLocalExecution(options.paths, process.env).disabled,
       });
       const host = runtimeHost;
+      // The board task worker belongs to the ops feature; the Runtime host itself stays up for config dispatch.
+      if (featureEnabled("ops")) {
       opsWorker = new OpsTaskWorker({
         registry,
         credentials,
@@ -630,6 +674,7 @@ export async function startAdminConsole(options: {
         },
       });
       opsWorker.start();
+      }
     }
     return runtimeHost;
   };
@@ -651,11 +696,24 @@ export async function startAdminConsole(options: {
       runtimeQueue = result.catch(() => undefined);
       return result;
     });
+  // R6-1: the DM that tells a source account a group wants to use its identity for writes (or that a confirmation lapsed). The coordinator
+  // is created later in this function; the closure reads it at send time.
+  const shareNotice = options.accountWorker === true ? undefined : createShareNotice({
+    conversationName: (installation) => registry.getDiscovered(installation.connectionId, installation.conversationId)?.displayName ?? installation.conversationId,
+    identities: (accountId) => staffIdentitiesOf(registry.accounts().dingtalkBindings(), accountId),
+    notify: (identity, dedupeKey, text) => channelCoordinator?.notifyIdentity(identity, dedupeKey, text) ?? false,
+    loginLink: (accountId, identity) => {
+      if (publicOrigin === null) return null;
+      const issued = registry.accounts().issueLoginLink({ userId: accountId, purpose: "login", identity });
+      return `${publicOrigin}/login/link/${issued.token}`;
+    },
+  });
   const admin = new AdminService({
     registry,
     workspaces,
     credentials,
     paths: options.paths,
+    ...(shareNotice === undefined ? {} : { shareNotice }),
     ...(options.accountWorker === true && process.env.VOXLOOM_ACCOUNT_ID ? { ownerAccountId: process.env.VOXLOOM_ACCOUNT_ID } : {}),
     skillCatalogAccountWorker: options.accountWorker === true,
     // The MCP HTTP handler and the mount host both read options.paths/credentials (the tenant root inside a worker), so the
@@ -759,7 +817,6 @@ export async function startAdminConsole(options: {
   // shared executor (fail closed): nothing half-loaded, and no silent fall back to the one shared account.
   const executorPool = readExecutorPool(options.paths.root);
   const consoleLocalExecutionDisabled = resolveLocalExecution(options.paths, process.env).disabled;
-  const taskModeApprovals = new TaskModeApprovals(options.paths.root);
   if (executorPool.reason !== null) console.warn(`VoxLoom executor pool disabled: ${executorPool.reason}`);
   const dedicatedLinks = new Map<string, ExecutorLinkServer>();
   const poolUserIds = executorPool.executors.map((entry) => entry.userId);
@@ -767,22 +824,67 @@ export async function startAdminConsole(options: {
   const stopDedicatedLinks = () => { for (const link of dedicatedLinks.values()) link.stop(); dedicatedLinks.clear(); };
   let stopServer: (() => Promise<void>) | null = null;
   // Loopback proxy that mounts the Agents' configured MCP servers into personal runs; starts on first use.
-  const mcpMount: McpMountHost = createMcpMountHost({ paths: options.paths, credentials, webAccess: true });
+  const mcpMount: McpMountHost = createMcpMountHost({ paths: options.paths, credentials, webAccess: true, audit: createMcpAuditSink(registry) });
+  /** Prices MCP tool refs (`<server>__<tool>`) found in a skill from the MCP settings of the scope the skill is installed in. */
+  const mcpRefLevelIn = (paths: VoxLoomPaths) => (ref: string): "read" | "write" | "high" | null => {
+    try { return mcpToolRefLevel(readSettings(paths).mcpServers, ref); } catch { return null; }
+  };
+  const platformToolLevelOf = mcpRefLevelIn(options.paths);
   const accountContext: ConsoleAccountContext = {
     auth: null, personal: null, a2a: null, workers: null, worker: options.accountWorker === true,
     sources: { paths: options.paths, credentials },
-    skillLibrary: createSkillLibraryHandler(options.accountWorker === true
-      ? { kind: "worker", root: options.paths.root, accountId: basename(options.paths.root) }
-      : { kind: "root", paths: options.paths, accountExists: (id) => registry.accounts().getUser(id) != null }),
+    skillLibrary: createSkillLibraryHandler({
+      ...(options.accountWorker === true
+        ? { kind: "worker" as const, root: options.paths.root, accountId: basename(options.paths.root) }
+        : { kind: "root" as const, paths: options.paths, accountExists: (id: string) => registry.accounts().getUser(id) != null }),
+      // Agents live in this process only for the platform (root) or the worker's own account.
+      overview: {
+        agents: (owner) => {
+          if (options.accountWorker === true ? owner !== `account:${basename(options.paths.root)}` : owner !== "platform") return null;
+          const store = new AgentSkillStore(options.paths.root, { toolLevelOf: platformToolLevelOf });
+          return admin.listAgents().map((agent) => {
+            let installed: import("../skills/run-skill-scope.ts").LibraryEntryInfo[] = [];
+            try { installed = store.list(agent.agentId).map(({ name, digest, description, level, access }) => ({ name, digest, description, level, access })); } catch { /* unreadable store: none listed */ }
+            return { agentId: agent.agentId, displayName: agent.displayName, selected: agent.skills ?? [], installed };
+          });
+        },
+        ...(options.accountWorker === true ? {} : {
+          sharedGrants: (owner: string) => grantStore === null ? null : {
+            grants: grantStore.list({ family: "skill", principal: owner === "platform" ? { kind: "platform" } : { kind: "account", accountId: owner.slice("account:".length) } }),
+            installationLabel: (installationId: string) => admin.listInstallations().find((item) => item.installationId === installationId)?.conversationId ?? installationId,
+          },
+        }),
+      },
+      toolLevelOf: (owner, ref) => {
+        if (owner.startsWith("account:") && options.accountWorker !== true) {
+          try { return mcpRefLevelIn(prepareAccountTenant(options.paths, owner.slice("account:".length)).paths)(ref); } catch { return null; }
+        }
+        return platformToolLevelOf(ref);
+      },
+      agentConflict: (owner, name) => {
+        if (options.accountWorker === true ? owner !== `account:${basename(options.paths.root)}` : owner !== "platform") return null;
+        const store = new AgentSkillStore(options.paths.root, { toolLevelOf: platformToolLevelOf });
+        for (const agent of admin.listAgents()) {
+          try {
+            const found = store.list(agent.agentId).find((skill) => skill.name === name);
+            if (found !== undefined) return { where: `agent:${agent.agentId}`, digest: found.digest };
+          } catch { /* unreadable store */ }
+        }
+        return null;
+      },
+    }),
     mcp: createMcpHttpHandler({
       paths: options.paths,
       credentials,
       principal: options.accountWorker === true ? `account:${basename(options.paths.root)}` : "operator",
+      onToolLevelChange: (change) => registry.recordMcpToolLevelChange(change),
       tools: (serverId) => mcpMount.tools(PLATFORM_OWNER_ACCOUNT_ID, serverId),
       ...(options.accountWorker === true ? {} : {
         sourceTools: async (accountId: string, serverId: string): Promise<McpScopeToolsResult> =>
           registry.accounts().getUser(accountId)?.enabled === true ? await mcpMount.tools(accountId, serverId) : { ok: false, reason: "unknown_server" },
       }),
+      agentName: (agentId) => admin.listAgents().find((agent) => agent.agentId === agentId)?.displayName,
+      installationLabel: (installationId) => admin.listInstallations().find((item) => item.installationId === installationId)?.conversationId,
       agentsUsing: (serverId) => admin.listAgents().filter((agent) => agent.mcpServers.includes(serverId)).map((agent) => agent.agentId),
       installationsSharing: (serverId) => admin.listInstallations()
         .filter((installation) => (installation.shareSourceAccountId === null || options.accountWorker === true)
@@ -811,7 +913,7 @@ export async function startAdminConsole(options: {
     let agentResolver: PersonalAgentResolver | null = null;
     if (!accountContext.worker) {
       // One definition of "the Agents this person may use": grants of their groups plus their own (the PZone directory is separate).
-      accountContext.health = () => collectPlatformHealth({ accounts: registry.accounts(), paths: options.paths, ...(accountContext.healthPersonal === undefined ? {} : { personal: accountContext.healthPersonal }) });
+      accountContext.health = () => collectPlatformHealth({ accounts: registry.accounts(), paths: options.paths, host: registry, ...(accountContext.healthPersonal === undefined ? {} : { personal: accountContext.healthPersonal }) });
       accountContext.rooms = () => collectPlatformRooms({ accounts: registry.accounts(), paths: options.paths });
       const agentCatalog = accountContext.catalog = new AgentCatalog(options.paths, registry.accounts());
       const resolver = agentResolver = new PersonalAgentResolver(agentCatalog, registry.accounts());
@@ -827,19 +929,30 @@ export async function startAdminConsole(options: {
         usableAgents: id => resolver.list(id),
         factsOf: view => {
           const definition = loadTenantAgentDefinition(options.paths, { ownerAccountId: view.ownerAccountId, agentId: view.agentId, revision: 0 });
-          return definition === null ? undefined : { capabilities: [...definition.capabilityPacks], skills: definition.skills.map(skill => skill.name) };
+          return definition === null ? undefined : { capabilities: [], skills: definition.skills.map(skill => skill.name) };
         },
       };
       personalService = new PersonalToolsService({
         rehearsal: rehearsal.enabled,
+        // R7: recorded on every task.admitted step.
+        admissionFacts: userId => ({ isolationMode: readSettings(options.paths).isolation.mode, taskPermission: taskPermissionSource(registry.accounts().channelTaskPermission(userId)) }),
         // Resolve only the trusted root already opened by this host; private service/store inputs stay strict.
         platformRoot: personalRoot,
         // The grant store opens later in this function (root only); until then, and in account workers, no grants apply.
+        // Private tasks started from a group use that group's text-guard opt-ins (trusted installation record).
+        // One manager per host process; absent when the feature is off, so private tasks neither learn nor inject.
+        ...(featureEnabled("personal-memory") ? { personalMemory: new PersonalMemoryManager(personalMemoryDir(options.paths)) } : {}),
+        installationTextGuards: (installationId, hostAccountId) => {
+          if (hostAccountId === PLATFORM_OWNER_ACCOUNT_ID) return registry.getInstallation(installationId)?.textGuards ?? null;
+          const file = tenantRegistryFile(options.paths, hostAccountId);
+          const tenant = file === null ? null : Registry.openReadOnly(file);
+          try { return tenant?.getInstallation(installationId)?.textGuards ?? null; } finally { tenant?.close(); }
+        },
         skillSharing: {
           grants: { forRun: (authority, context, family) => grantStore === null ? [] : new GrantResolver(grantStore, { accountEnabled: id => registry.accounts().getUser(id)?.enabled === true }).forRun(authority, context, family) },
           bindingEpoch: installationId => registry.getInstallation(installationId)?.bindingEpoch ?? null,
           groupInstallation: request => {
-            if (request.source.provider !== "dingtalk") return null;
+            if (request.source.provider !== "dingtalk" && !request.source.schedule) return null;
             const intake = channelLedger?.findKnowledgeIntake(request.source, request.agent);
             if (!intake || intake.conversationKind !== "group" || intake.hostAccountId !== PLATFORM_OWNER_ACCOUNT_ID) return null;
             const installation = registry.getInstallation(intake.installationId);
@@ -850,6 +963,34 @@ export async function startAdminConsole(options: {
             return { installationId: installation.installationId, hostAccountId: intake.hostAccountId, bindingEpoch: installation.bindingEpoch };
           },
         },
+        // R6-2: the group's shared MCP servers inside a member's own run. A platform installation is read from this registry, an
+        // account worker's from its tenant registry (read-only: there the layer is clamped to reads).
+        sharedMcp: createPersonalSharedMcp({
+          paths: options.paths, host: mcpMount,
+          installation: (hostAccountId, installationId) => {
+            if (hostAccountId === PLATFORM_OWNER_ACCOUNT_ID) return registry.getInstallation(installationId);
+            const file = tenantRegistryFile(options.paths, hostAccountId);
+            const tenant = file === null ? null : Registry.openReadOnly(file);
+            try { return tenant?.getInstallation(installationId) ?? null; } finally { tenant?.close(); }
+          },
+          hourly: {
+            count: (installationId, sinceMs, level) => registry.countSharedMcpWrites(installationId, { outcome: "approved", since: sinceMs, level }),
+            record: (installationId, detail) => registry.recordSharedMcpWrite(installationId, detail),
+          },
+          accountLabel: accountId => registry.accounts().getUser(accountId)?.displayName ?? null,
+        }),
+        // R6-3: the group's shared plugins inside a member's own run (reads through the sharer's connection; decisions land in plugin_audit).
+        sharedPlugins: createPersonalSharedPlugins({
+          installation: (hostAccountId, installationId) => {
+            if (hostAccountId === PLATFORM_OWNER_ACCOUNT_ID) return registry.getInstallation(installationId);
+            const file = tenantRegistryFile(options.paths, hostAccountId);
+            const tenant = file === null ? null : Registry.openReadOnly(file);
+            try { return tenant?.getInstallation(installationId) ?? null; } finally { tenant?.close(); }
+          },
+          accountEnabled: accountId => registry.accounts().getUser(accountId)?.enabled === true,
+          accountLabel: accountId => registry.accounts().getUser(accountId)?.displayName ?? null,
+          record: row => { registry.recordPluginAudit(row); },
+        }),
         machines: userId => machines.forUser(userId),
         ownerDisplayName: accountId => registry.accounts().getUser(accountId)?.displayName ?? null,
         ...(accountContext.workers === null ? {} : { updateAgent: workerAgentUpdater(accountContext.workers), invokeAgentSkills: workerAgentSkills(accountContext.workers) }),
@@ -858,7 +999,7 @@ export async function startAdminConsole(options: {
         execution: { paths: options.paths, mcp: mcpMount,
           knowledge: input => preparePersonalKnowledge({ ...input, platformPaths: options.paths,
             platformChannel: () => {
-              if (input.source.provider !== "dingtalk") return null;
+              if (input.source.provider !== "dingtalk" && !input.source.schedule) return null;
               const intake = channelLedger?.findKnowledgeIntake(input.source, input.agent);
               if (!intake || intake.hostAccountId !== PLATFORM_OWNER_ACCOUNT_ID || intake.agentOwnerId !== PLATFORM_OWNER_ACCOUNT_ID || intake.sender.subjectKind === "account") return null;
               const connection = registry.getConnection(intake.connectionId);
@@ -876,7 +1017,7 @@ export async function startAdminConsole(options: {
             const verifier = dedicatedVerifiers.get(userId);
             return verifier === undefined ? null : { link: () => personalDispatchLink(dedicatedLinks.get(userId) ?? null), boundaryVerified: verifier };
           },
-          requireDedicated: () => computeRequireDedicated({ channelTaskAccess: readSettings(options.paths).channelTaskAccess, poolReason: executorPool.reason }),
+          requireDedicated: () => computeRequireDedicated({ isolationMode: readSettings(options.paths).isolation.mode, poolReason: executorPool.reason }),
         } },
         isUserEnabled: userId => registry.accounts().getUser(userId)?.enabled === true,
         // agent_call may only reach the Agents the initiator can already use.
@@ -953,9 +1094,19 @@ export async function startAdminConsole(options: {
       // Channel (DingTalk) private tasks: only the root console consumes the ledger; account workers never do.
       try {
         const ledger = channelLedger = ChannelTaskLedger.open(personalRoot);
+        const schedules = new ScheduleConversationDelivery({ ledger, store: personalService.schedules(), ...scheduleRegistryFacts(options.paths, registry),
+          trace: (userId, requestId, outcome) => personalService!.recordChannelStep(userId, requestId, { kind: "channel.schedule_delivery", title: "定时任务投递结果", detail: { outcome } }) });
         const coordinator = channelCoordinator = new ChannelTaskCoordinator({
-          ledger, tasks: personalService,
+          ledger, tasks: personalService, schedules,
           ...(publicOrigin === null ? {} : { consoleOrigin: publicOrigin }),
+          // R4: one-time login links go out only as private cards; the URL base is the operator-configured origin.
+          ...(publicOrigin === null ? {} : { issueLoginLink: (userId: string, purpose: "login" | "link_existing" | `connect:${string}`, identity: { clientId: string; corpId: string; subjectId: string }) => {
+            const issued = registry.accounts().issueLoginLink({ userId, purpose, identity });
+            return { url: `${publicOrigin}/login/link/${issued.token}` };
+          } }),
+          needsConnection: ({ userId, requestId }) => personalService?.connectionNeeded(userId, requestId) ?? null,
+          providerConnected: (userId, provider) => personalService?.accountConnected(userId, provider) ?? false,
+          resumeConnected: async ({ userId, requestId }) => await personalService?.resumeAfterConnect(userId, requestId) ?? false,
           guestAnswer: createChannelGuestAnswer({
             paths: options.paths, ...(publicOrigin === null ? {} : { consoleOrigin: publicOrigin }),
             complete: createChannelGuestCompletion({
@@ -969,30 +1120,27 @@ export async function startAdminConsole(options: {
             const user = registry.accounts().dingtalkBindings().resolve({ clientId: sender.clientId, corpId: sender.corpId, subjectKind: sender.subjectKind, subjectId: sender.subjectId });
             return user === null ? null : { userId: user.userId };
           },
-          // Account sharing: the intake's source is re-verified here, never believed. The platform host re-reads the registry's
-          // current installation; an account host may only name its own account (the root also checked the tenant row at intake).
-          resolveCapabilitySource: (intake) => resolveShareSource({
-            intake, accountEnabled: accountId => registry.accounts().getUser(accountId)?.enabled === true,
-            installation: installationId => registry.getInstallation(installationId),
+          // R2: a trusted DingTalk staff identity IS an account. Settings are read on every call (no restart); the store is one transaction.
+          provisionDingTalkAccount: (identity) => provisionDingTalkAccount({
+            paths: options.paths, accounts: registry.accounts(), identity,
+            afterCreate: userId => { if (!closed) { prepareAccountTenant(options.paths, userId); knowledge?.reconcile(); } },
           }),
-          // `allowlist` (default): the allow list is the whole policy. `bound_users`: every hard gate of design §6A. Settings,
-          // isolation and approvals are read on every decision; only the Console's own isolation flag is fixed at its start.
+          // R7: the account's task-permission row (default enabled) applies in every mode; `dedicated_executors` adds the four
+          // technical gates. Settings and isolation are read on every decision; only the Console's own isolation flag is fixed at its start.
           admission: async ({ userId, intake }) => {
             if (intake.provider === "workbench") {
               return decideWorkbenchAdmission({ userId, intake, userEnabled: registry.accounts().getUser(userId)?.enabled === true });
             }
             const settings = readSettings(options.paths);
-            const bound = settings.channelTaskAccess === "bound_users";
+            const dedicated = settings.isolation.mode === "dedicated_executors";
             return decideChannelAdmission({
               userId, intake, settings, accountTaskPermission: registry.accounts().channelTaskPermission(userId), consoleIsolated: consoleLocalExecutionDisabled,
-              isolation: bound && personalService !== null ? await personalService.executorIsolation(userId) : { dedicated: false, live: false, boundaryVerified: false },
-              approved: bound && taskModeApprovals.isApproved({ hostAccountId: intake.hostAccountId, installationId: intake.installationId, agentId: intake.agentId, agentRevision: intake.agentRevision }),
+              isolation: dedicated && personalService !== null ? await personalService.executorIsolation(userId) : { dedicated: false, live: false, boundaryVerified: false },
             });
           },
           // The loader ignores the revision; the coordinator compares the loaded revision itself.
           loadAgent: (ref) => loadTenantAgentDefinition(options.paths, { ...ref, revision: 0 }),
           policyFor: () => defaultPersonalTaskPolicy(),
-          personalRunEventStreaming: () => readSettings(options.paths).personalRunEventStreaming,
           streaming: createChannelStreamingPorts({
             service: personalService,
             getConnection: (connectionId, userId) => {
@@ -1005,6 +1153,7 @@ export async function startAdminConsole(options: {
           }),
         });
         // The initiator's explicit Console decision is the only path that may publish a tainted result.
+        personalService.setScheduleConversations(schedules, (userId, input) => schedules.admitOccurrence(userId, input, id => coordinator.admitScheduleIntake(id)));
         personalService.setChannelPublisher(coordinator);
         coordinator.start();
       } catch {
@@ -1017,7 +1166,9 @@ export async function startAdminConsole(options: {
       port,
       // The skill upload route is the one multipart route; everything else keeps the small JSON cap (see below).
       maxRequestBodySize: SKILL_UPLOAD_BODY_LIMIT,
-      fetch: async (request) => {
+      fetch: async (request, bunServer) => {
+        // Informational only (login-link used_ip); test doubles may not implement requestIP.
+        const peer = typeof bunServer?.requestIP === "function" ? bunServer.requestIP(request)?.address : undefined;
         if (!isSkillLibraryUploadRequest(request) && request.body !== null) {
           const declared = request.headers.get("content-length");
           if (declared !== null && (!Number.isSafeInteger(Number(declared)) || Number(declared) < 0 || Number(declared) > MAX_BODY_BYTES)) {
@@ -1044,6 +1195,7 @@ export async function startAdminConsole(options: {
           for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.byteLength; }
           request = new Request(request, { body: bytes });
         }
+        if (peer !== undefined) requestAddresses.set(request, peer);
         const response = await handleRequest(request, admin, registry, token, origin, loopback, accountContext, options.paths.root, options.paths.root);
         return await versionTelemetryErrorResponse(request, response);
       },
@@ -1058,19 +1210,55 @@ export async function startAdminConsole(options: {
           prepareAccountTenant(options.paths, userId);
           return knowledge?.reconcile();
         },
+        platformPaths: options.paths,
+        robotNames: () => registry.listConnections().filter(item => item.provider === "dingtalk" && item.enabled).map(item => item.displayName),
+        notifyIdentity: (identity, dedupeKey, text) => channelCoordinator?.notifyIdentity(identity, dedupeKey, text) ?? false,
+        // R4 / spec 5.6: an auto-created account is merged away only while it owns nothing at all; any doubt answers "has data".
+        accountHasData: async (userId) => {
+          if (personalService !== null) {
+            if ((await personalService.tasks(userId, 1)).length > 0) return true;
+            if ((await personalService.accounts(userId)).some(account => account.state !== "not_connected")) return true;
+          }
+          const tenant = prepareAccountTenant(options.paths, userId);
+          if (readSettings(tenant.paths).mcpServers.length > 0) return true;
+          if (SkillLibrary.open(tenant.paths.root).list().length > 0) return true;
+          return (agentResolver?.list(userId) ?? []).some(agent => agent.ownerAccountId === userId);
+        },
+      });
+      accountContext.loginLinks = new LoginLinkHttp({
+        store: registry.accounts(), auth: accountContext.auth,
+        ...(personalService === null ? {} : { authorize: (userId: string, provider: string) => personalService!.authorize(userId, provider as "a1") }),
+        // A used link used again: warn the person it was issued to, in their private chat.
+        onReplay: ({ identity, linkId }) => { channelCoordinator?.notifyIdentity(identity, `login_link_replayed:${linkId}`, LOGIN_LINK_REPLAY_DM); },
+        clientIp: request => requestAddresses.get(request) ?? null,
       });
       grantStore = GrantStore.open(options.paths.root);
-      accountContext.grants = createGrantAdminHandler(new GrantAdminService(grantStore, registry));
+      accountContext.grants = createGrantAdminHandler(new GrantAdminService(grantStore, registry, skillGrantLevelsAt(options.paths.root)));
       accountContext.grantShares = new GrantAccountHttp({ auth: accountContext.auth, store: grantStore, registry, origin });
       accountContext.capabilityShares = new CapabilityShares({ auth: accountContext.auth, registry, origin,
-        ...(personalService === null ? {} : { delegatedTasks: (accountId, installationId, limit) => personalService!.delegatedTasks(accountId, installationId, limit) }) });
+        pluginName: pluginId => personalService?.pluginDisplayName(pluginId) ?? null,
+        sharedServer: (accountId, serverId) => {
+          const tenant = prepareAccountTenant(options.paths, accountId);
+          const config = readSettings(tenant.paths).mcpServers.find((item) => item.serverId === serverId);
+          if (config === undefined) return null;
+          const view = mcpCredentialView(config, CredentialStore.open(tenant.paths.credentialsFile).getMcpCredential(serverId));
+          return {
+            label: config.label,
+            credential: {
+              state: view.state,
+              bearer: view.bearer === null ? null : { last4: view.bearer.last4, updatedAt: view.bearer.updatedAt },
+              headers: view.headers.filter((header) => header.configured).map(({ name, last4, updatedAt }) => ({ name, last4, updatedAt })),
+            },
+          };
+        },
+        });
       accountContext.personal = new PersonalHttp({ origin, auth: accountContext.auth, service: personalService!, plugins: personalService!.plugins(),
         agents: userId => agentResolver!.list(userId),
         ownedAgentGrants: (userId, agentId) => agentResolver!.grantsOfOwnAgent(userId, agentId),
         agentGrantsFor: (userId, refs) => agentResolver!.grantsFor(userId, refs),
-        schedules: createSchedulesPort(personalService!.schedules()),
+        schedules: createSchedulesPort(personalService!.schedules(), Date.now, (record, userId) => personalService!.assertScheduleGroupOwner(record, userId)),
         runEvents: { log: personalService!.runEventLog, approvalActive: (taskId) => personalService!.runEventApproval(taskId) } });
-      if (personalService !== null) {
+      if (personalService !== null && featureEnabled("a2a")) {
         const service = personalService;
         const resolver = agentResolver;
         const catalog = accountContext.catalog;
@@ -1139,9 +1327,11 @@ export async function startAdminConsole(options: {
         }
       })();
     };
-    pumpTick();
-    pumpTimer = setInterval(pumpTick, 5000);
-    pumpTimer.unref?.();
+    if (featureEnabled("ops")) {
+      pumpTick();
+      pumpTimer = setInterval(pumpTick, 5000);
+      pumpTimer.unref?.();
+    }
     return {
       origin,
       openUrl: `${origin}/#token=${encodeURIComponent(token)}`,
@@ -1359,6 +1549,8 @@ interface ConsoleAccountContext {
   /** Parent only: `/api/admin/v1/grants*` (operator) and the signed-in account's own grants / withdraw. */
   grants?: (request: Request) => Promise<Response | null>;
   grantShares?: GrantAccountHttp;
+  /** Parent only: `GET /login/link/:token`, the landing of a one-time login link (R4). */
+  loginLinks?: LoginLinkHttp;
 }
 
 function publicErrorMessage(error: unknown): string {
@@ -1391,6 +1583,8 @@ async function handleRequest(
   if (request.method === "GET" && url.pathname === "/assets/console.js") {
     return textResponse(CONSOLE_JS, "text/javascript; charset=utf-8");
   }
+  const loginLink = await accounts.loginLinks?.handle(request);
+  if (loginLink != null) return loginLink;
   const a2a = await accounts.a2a?.handle(request);
   if (a2a != null) return a2a;
   const personal = await accounts.personal?.handle(request);
@@ -1449,9 +1643,9 @@ async function handleRequest(
   }
   try {
     if (request.method === "GET" && url.pathname === "/api/admin/v1/session") {
-      return jsonResponse(200, { operator: true, user: null });
+      return jsonResponse(200, { operator: true, user: null, features: enabledFeatures() });
     }
-    if (accounts.worker && /^\/api\/admin\/v1\/(users|invitations|groups)(?:\/|$)/u.test(url.pathname)) {
+    if (accounts.worker && /^\/api\/admin\/v1\/(users|groups)(?:\/|$)/u.test(url.pathname)) {
       return jsonResponse(403, { code: "operator_required", message: "Platform administration is unavailable in account workers." });
     }
     if (accounts.worker && /^\/api\/admin\/v1\/(?:provisions|knowledge\/catalog)(?:\/|$)/u.test(url.pathname)) {
@@ -1511,7 +1705,7 @@ async function handleRequest(
     if (error instanceof AgentSkillCatalogAdminError) {
       return jsonResponse(error.status, error.toJSON());
     }
-    if (error instanceof AdminTeamError || error instanceof AdminAgentDeleteError) {
+    if (error instanceof AdminTeamError || error instanceof AdminAgentDeleteError || error instanceof AdminFeatureDisabledError) {
       return jsonResponse(error.status, { code: error.code, message: error.message });
     }
     if (error instanceof SharedMcpError) {
@@ -1521,6 +1715,9 @@ async function handleRequest(
       return jsonResponse(error.status, { code: error.code, message: error.message, details: error.details });
     }
     if (error instanceof AdminMcpServerError) {
+      return jsonResponse(error.status, { code: error.code, message: error.message });
+    }
+    if (error instanceof AdminReadOnlyAgentError) {
       return jsonResponse(error.status, { code: error.code, message: error.message });
     }
     if (error instanceof AdminKnowledgeSourceError) {
@@ -1559,11 +1756,17 @@ async function handleRequest(
         message: "This item changed. Refresh and review before saving again.",
       });
     }
+    if (error instanceof z.ZodError && error.issues.some(issue => issue.message.startsWith(READ_ONLY_AGENT_CODE))) {
+      return jsonResponse(400, { code: READ_ONLY_AGENT_CODE, message: "只读 Agent 的工作目录必须全部为只读（read_only）。" });
+    }
     if (error instanceof z.ZodError) {
       return jsonResponse(400, {
         code: "invalid_request",
         message: "One or more fields are invalid.",
       });
+    }
+    if (error instanceof SkillLibraryError) {
+      return jsonResponse(400, { code: error.code, message: error.message });
     }
     if (error instanceof Error && error.message.endsWith("not found")) {
       return jsonResponse(404, { code: "not_found", message: "Item not found." });
@@ -1573,6 +1776,12 @@ async function handleRequest(
       message: publicErrorMessage(error),
     });
   }
+}
+
+/** An Agent skill as the Console sees it: no server paths, only where it lives and what it came from. */
+function publicAgentSkill(skill: AgentSkillPackage): Omit<AgentSkillPackage, "path" | "source"> & { location: "agent"; source: SkillSourceDisplay } {
+  const { path: _path, source, ...rest } = skill;
+  return { ...rest, location: "agent", source: describeSkillSource(source) };
 }
 
 /** Same trusted owner label AdminService uses for its isolated account Registry. */
@@ -1636,6 +1845,24 @@ function originAllowed(
   }
 }
 
+
+/** Admin API surface of features this build does not include: answered 404 feature_disabled before any handler runs. */
+export function disabledRouteFeature(path: string): Feature | null {
+  const rules: Array<[RegExp, Feature]> = [
+    [/^\/api\/admin\/v1\/ops(\/|$)/u, "ops"],
+    [/^\/api\/admin\/v1\/teams(\/|$)/u, "teams"],
+    [/^\/api\/admin\/v1\/announcements(\/|$)/u, "announcements"],
+    [/^\/api\/admin\/v1\/(routines|routine-jobs)(\/|$)/u, "routines"],
+    [/^\/api\/admin\/v1\/qca(\/|$)/u, "qca"],
+    [/^\/api\/admin\/v1\/(coding|nodes|workspace-pools|jobs|leases)(\/|$)/u, "coding-pipeline"],
+    [/^\/api\/auth\/v1\/teams(\/|$)/u, "teams"],
+    // R13: group memory = candidates, digests, forget and stewards (the CLI-only parts have no HTTP route) plus the Dream journal.
+    [/^\/api\/admin\/v1\/installations\/[^/]+\/(knowledge\/(candidates|digests?|forget|stewards?)|dream-journal|memory)(\/|$)/u, "group-memory"],
+  ];
+  for (const [pattern, feature] of rules) if (pattern.test(path) && !featureEnabled(feature)) return feature;
+  return null;
+}
+
 async function routeRequest(
   request: Request,
   url: URL,
@@ -1644,6 +1871,10 @@ async function routeRequest(
   accountWorker: boolean,
   dataRoot: string,
 ): Promise<Response> {
+  const disabledFeature = disabledRouteFeature(url.pathname);
+  if (disabledFeature !== null) {
+    return jsonResponse(404, { code: "feature_disabled", feature: disabledFeature, message: FEATURE_DISABLED_MESSAGE });
+  }
   const ops = await handleOpsAdminRequest(request, url, () => admin.opsAdminApi());
   if (ops !== null) return jsonResponse(ops.status, ops.body);
   const telemetry = handleTelemetryRequest(request, url, dataRoot);
@@ -1685,6 +1916,11 @@ async function routeRequest(
   if (request.method === "POST" && path === "/api/admin/v1/agents") {
     const raw = await requestBody(request);
     const { acknowledged, ...fields } = (typeof raw === "object" && raw !== null ? raw : {}) as Record<string, unknown>;
+    // R11: the removed keys are refused here (PATCH refuses them through its strict schema); only stored JSON is read tolerantly.
+    const removedKeys = LEGACY_AGENT_KEYS.filter(key => Object.hasOwn(fields, key));
+    if (removedKeys.length > 0) {
+      throw new z.ZodError(removedKeys.map(key => ({ code: "unrecognized_keys" as const, keys: [key], path: [], message: "该字段已移除：Agent 不再区分能力包" })));
+    }
     const created = agentCreateSchema.parse(fields) as AgentCreateInput;
     const ack = mcpAckRequired([], created.mcpServers, z.array(z.string().max(500)).max(200).optional().parse(acknowledged));
     if (ack !== null) return ack;
@@ -1719,7 +1955,7 @@ async function routeRequest(
   if (agentSkills !== null) {
     const agentId = decodeURIComponent(agentSkills[1]!);
     if (request.method === "GET") {
-      return jsonResponse(200, { skills: admin.listAgentSkills(agentId), selected: admin.agent(agentId).skills ?? [] });
+      return jsonResponse(200, { skills: admin.listAgentSkills(agentId).map(publicAgentSkill), selected: admin.agent(agentId).skills ?? [] });
     }
     if (request.method === "POST") {
       const body = z.object({
@@ -1728,7 +1964,25 @@ async function routeRequest(
         force: z.boolean().default(false),
       }).strict().parse(await requestBody(request));
       const { source, ...options } = body;
-      return jsonResponse(201, { installed: admin.installAgentSkill(agentId, source, options) });
+      return jsonResponse(201, { installed: publicAgentSkill(admin.installAgentSkill(agentId, source, options)) });
+    }
+  }
+  const agentSkillAccess = path.match(/^\/api\/admin\/v1\/agents\/([^/]+)\/skills\/([^/]+)\/access$/u);
+  if (agentSkillAccess !== null && request.method === "PUT") {
+    const agentId = decodeURIComponent(agentSkillAccess[1]!);
+    admin.agent(agentId);
+    const body = z.object({
+      override: z.enum(["read", "write", "high"]).nullable(),
+      acknowledged: z.array(z.string().max(200)).max(20).optional(),
+    }).strict().parse(await requestBody(request));
+    try {
+      const updated = new AgentSkillStore(dataRoot).setAccessOverride(agentId, decodeURIComponent(agentSkillAccess[2]!), body.override, { acknowledged: body.acknowledged });
+      return jsonResponse(200, { skill: publicAgentSkill(updated) });
+    } catch (error) {
+      if (error instanceof SkillAccessConfirmationRequired) {
+        return jsonResponse(409, { code: "confirmation_required", message: error.message, details: { required: [error.key] } });
+      }
+      throw error;
     }
   }
   const agentSkillRemove = path.match(/^\/api\/admin\/v1\/agents\/([^/]+)\/skills\/([^/]+)$/u);
@@ -1923,14 +2177,18 @@ async function routeRequest(
   if (request.method === "GET" && path === "/api/admin/v1/settings") {
     const settings = admin.settings();
     // Live validation result per configured Skill root, so the settings page can flag roots that went stale.
-    return jsonResponse(200, { ...settings, workspaceSandbox: workspaceSandboxState(), ...(accountWorker ? { sharedSkillRoots: readSharedSkillRoots() } : {}), skillRootStatus: settings.skillRoots.map((root) => ({
+    return jsonResponse(200, { ...settings, ...(accountWorker ? { skillSourceHosts: readSharedSkillSourceHosts(), gitHosts: readSharedGitHosts() } : {}), workspaceSandbox: workspaceSandboxState(), ...(accountWorker ? { sharedSkillRoots: readSharedSkillRoots() } : {}), skillRootStatus: settings.skillRoots.map((root) => ({
       id: root.id, ...(() => { const code = skillRootFailure(dataRoot, root.path, { accountWorker, sharedRoot: true }); return code === null ? { ok: true } : { ok: false, error: code }; })(),
     })) });
   }
   if (request.method === "PATCH" && path === "/api/admin/v1/settings") {
     const body = await requestBody(request);
-    if (accountWorker && body !== null && typeof body === "object" && Object.hasOwn(body, "skillRoots")) {
-      return jsonResponse(403, { code: "operator_required", message: "Skill directory configuration requires operator access." });
+    if (accountWorker && body !== null && typeof body === "object" && (Object.hasOwn(body, "skillRoots") || Object.hasOwn(body, "skillSourceHosts") || Object.hasOwn(body, "gitHosts") || Object.hasOwn(body, "repoCache") || Object.hasOwn(body, "isolation"))) {
+      return jsonResponse(403, { code: "operator_required", message: "Skill directory and isolation configuration require operator access." });
+    }
+    // Coding-brief timing is operator-managed; participants have no UI for it (spec 2026-10-16 decision 3).
+    if (accountWorker && body !== null && typeof body === "object" && (Object.hasOwn(body, "codingBriefTimeoutMs") || Object.hasOwn(body, "codingBriefSettlementMarginMs"))) {
+      return jsonResponse(403, { code: "operator_required", message: "Coding brief timing requires operator access." });
     }
     const patch = settingsPatchSchema.parse(body);
     try {
@@ -2464,6 +2722,26 @@ async function routeRequest(
       body.expectedRevision,
     ));
   }
+  const installationTextGuards = path.match(
+    /^\/api\/admin\/v1\/installations\/([^/]+)\/text-guards$/u,
+  );
+  if (installationTextGuards !== null && request.method === "POST") {
+    const body = z.object({
+      expectedRevision: z.number(),
+      textGuards: z.object({
+        incompleteTurn: z.boolean().optional(),
+        language: z.boolean().optional(),
+        fragmentary: z.boolean().optional(),
+        emptyDeliveryWording: z.boolean().optional(),
+        conversationCollapse: z.boolean().optional(),
+      }).strict(),
+    }).parse(await requestBody(request));
+    return jsonResponse(200, admin.setInstallationTextGuards(
+      decodeURIComponent(installationTextGuards[1]!),
+      parseTextGuards(body.textGuards),
+      body.expectedRevision,
+    ));
+  }
   const installationTaskMode = path.match(
     /^\/api\/admin\/v1\/installations\/([^/]+)\/task-mode$/u,
   );
@@ -2478,19 +2756,54 @@ async function routeRequest(
       body.expectedRevision,
     ));
   }
+  const installationSkillChoices = path.match(/^\/api\/admin\/v1\/installations\/([^/]+)\/skill-choices$/u);
+  if (installationSkillChoices !== null && request.method === "GET") return jsonResponse(200, admin.installationSkillChoices(decodeURIComponent(installationSkillChoices[1]!)));
+  const installationRunPolicy = path.match(/^\/api\/admin\/v1\/installations\/([^/]+)\/run-policy$/u);
+  if (installationRunPolicy !== null && request.method === "POST") {
+    const body = z.object({ runPolicy: installationRunPolicySchema, expectedRevision: z.number().int().positive() }).strict().parse(await requestBody(request));
+    return jsonResponse(200, admin.setInstallationRunPolicy(decodeURIComponent(installationRunPolicy[1]!), body.runPolicy, body.expectedRevision));
+  }
   const installationWebAccess = path.match(
     /^\/api\/admin\/v1\/installations\/([^/]+)\/web-access$/u,
   );
   if (installationWebAccess !== null && request.method === "POST") {
     const body = z.object({
-      enabled: z.boolean(),
+      webAccess: z.enum(["inherit", "on", "off"]).optional(),
+      /** Legacy boolean body: true is `on`, false is `off`. */
+      enabled: z.boolean().optional(),
       expectedRevision: z.number(),
-    }).parse(await requestBody(request));
+    }).refine(value => (value.webAccess === undefined) !== (value.enabled === undefined), "webAccess is required")
+      .parse(await requestBody(request));
     return jsonResponse(200, admin.setInstallationWebAccess(
       decodeURIComponent(installationWebAccess[1]!),
-      body.enabled,
+      body.webAccess ?? (body.enabled ? "on" : "off"),
       body.expectedRevision,
     ));
+  }
+  const installationTraceList = path.match(/^\/api\/admin\/v1\/installations\/([^/]+)\/traces$/u);
+  if (installationTraceList !== null && request.method === "GET") {
+    const installationId = decodeURIComponent(installationTraceList[1]!);
+    admin.installation(installationId);
+    const limit = Math.min(200, Math.max(1, Number(url.searchParams.get("limit")) || 50));
+    try {
+      const files = new PersonalTraceStore(dataRoot, { readonly: true }).listOwners("installation", installationId).slice(0, limit);
+      return jsonResponse(200, { traces: files.map((file) => ({ correlationId: file.fileId, bytes: file.bytes, updatedAt: file.updatedAt })) });
+    } catch { return jsonResponse(404, { code: "not_found", message: "Not found." }); }
+  }
+  const installationTrace = path.match(/^\/api\/admin\/v1\/installations\/([^/]+)\/traces\/([^/]+)$/u);
+  if (installationTrace !== null && request.method === "GET") {
+    const installationId = decodeURIComponent(installationTrace[1]!);
+    const correlationId = decodeURIComponent(installationTrace[2]!);
+    admin.installation(installationId);
+    const after = Number(url.searchParams.get("after")) || 0;
+    const limit = Number(url.searchParams.get("limit")) || 200;
+    try {
+      const page = new PersonalTraceStore(dataRoot, { readonly: true }).readFrom({ ownerKind: "installation", ownerId: installationId, fileId: correlationId }, { after, limit });
+      return jsonResponse(200, { installationId, correlationId, ...page, mcpAudit: admin.installationMcpAudit(installationId, correlationId) });
+    } catch (error) {
+      if (error instanceof Error && error.message === "trace_id_invalid") return jsonResponse(404, { code: "not_found", message: "Not found." });
+      throw error;
+    }
   }
   const installationSharedMcpAudit = path.match(
     /^\/api\/admin\/v1\/installations\/([^/]+)\/shared-mcp\/audit$/u,
@@ -2513,6 +2826,26 @@ async function routeRequest(
       ...(body.acknowledged === undefined ? {} : { acknowledged: body.acknowledged }),
     });
     return jsonResponse(200, await admin.installationView(updated));
+  }
+  const installationShareSource = path.match(
+    /^\/api\/admin\/v1\/installations\/([^/]+)\/share-source$/u,
+  );
+  if (installationShareSource !== null && request.method === "PUT") {
+    const body = z.object({
+      shareSource: z.unknown(),
+      expectedRevision: z.number(),
+      acknowledged: z.array(z.string()).optional(),
+    }).parse(await requestBody(request));
+    const updated = await admin.setInstallationShareSource(decodeURIComponent(installationShareSource[1]!), {
+      shareSource: body.shareSource === undefined ? null : body.shareSource,
+      expectedRevision: body.expectedRevision,
+      ...(body.acknowledged === undefined ? {} : { acknowledged: body.acknowledged }),
+    });
+    return jsonResponse(200, await admin.installationView(updated));
+  }
+  if (installationShareSource !== null && request.method === "GET") {
+    const installation = admin.installation(decodeURIComponent(installationShareSource[1]!));
+    return jsonResponse(200, { shareSource: installation.shareSource, pending: pendingShareItems(installation.shareSource), revision: installation.revision });
   }
   const installationGroupSharing = path.match(
     /^\/api\/admin\/v1\/installations\/([^/]+)\/group-sharing$/u,
@@ -2604,25 +2937,6 @@ async function routeRequest(
         ? admin.confirmDynamicKnowledge(input)
         : admin.rejectDynamicKnowledge(input),
     );
-  }
-  if (request.method === "GET" && path === "/api/admin/v1/coding-workspaces") {
-    return jsonResponse(200, admin.listCodingWorkspaces());
-  }
-  if (request.method === "POST" && path === "/api/admin/v1/coding-workspaces") {
-    return jsonResponse(201, admin.createCodingWorkspace(
-      codingWorkspaceCreateSchema.parse(await requestBody(request)),
-    ));
-  }
-  const codingWorkspaceAction = path.match(
-    /^\/api\/admin\/v1\/coding-workspaces\/([^/]+)\/(enable|disable)$/u,
-  );
-  if (codingWorkspaceAction !== null && request.method === "POST") {
-    const body = revisionSchema.parse(await requestBody(request));
-    return jsonResponse(200, admin.setCodingWorkspaceEnabled(
-      decodeURIComponent(codingWorkspaceAction[1]!),
-      codingWorkspaceAction[2] === "enable",
-      body.expectedRevision,
-    ));
   }
   if (request.method === "GET" && path === "/api/admin/v1/tasks") {
     const installationId = url.searchParams.get("installationId");

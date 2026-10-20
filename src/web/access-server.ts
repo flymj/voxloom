@@ -18,7 +18,7 @@ const TOOL_DESCRIPTORS = [
   {
     name: "web_search",
     description:
-      "Search the public web and return titles, URLs, and snippets. Uses Exa when an Exa key is configured, Brave Search when a Brave key is configured, otherwise a keyless HTML search fallback.",
+      "Search the public web and return titles, URLs, and snippets. Tries keyless Exa public search with Bing HTML fallback first, then configured Exa and Brave Search if keyless search fails or returns no results.",
     inputSchema: {
       type: "object",
       properties: {
@@ -100,6 +100,8 @@ export async function startWebAccessServer(options: {
   const server = Bun.serve({
     port: options.port ?? 0,
     hostname: "127.0.0.1",
+    // Match the MCP budget: five sequential 15s search attempts plus overhead.
+    idleTimeout: 90,
     fetch: async (request: Request): Promise<Response> => {
       if (request.method !== "POST") {
         return new Response(JSON.stringify({ error: "method not allowed" }), {

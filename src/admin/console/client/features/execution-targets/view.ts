@@ -1,4 +1,5 @@
-import { button, el, field, input, note, status, tableScroll } from "../../ui/dom.ts";
+import { button, el, field, input, note, status } from "../../ui/dom.ts";
+import type { StatusKind } from "../../ui/badges.ts";
 import { targetDraft, type TargetLogin, type TargetDraft, type TargetRecord } from "./model.ts";
 
 export function endpoint(target: Pick<TargetRecord, "user" | "host" | "port">): string {
@@ -10,21 +11,12 @@ export function loginLabel(target: TargetRecord, login?: TargetLogin): string {
   if (["missing", "invalid"].includes(target.credentialStatus)) return "请配置密钥";
   return "待测试";
 }
-export function profileList(targets: TargetRecord[], choose: (target: TargetRecord) => void, logins: ReadonlyMap<string, TargetLogin>, disabled = false): HTMLElement {
-  const table = el("table", "agents-table fluid targets-table"), head = el("thead"), headings = el("tr"), body = el("tbody");
-  for (const label of ["机器名称", "地址", "登录用户", "免密登录"]) { const cell = el("th", "", label); cell.scope = "col"; headings.append(cell); }
-  head.append(headings);
-  for (const target of targets) {
-    const row = el("tr", "targets-row"), name = el("td");
-    const pick = button(target.displayName, () => { if (!disabled) choose(target); }, "name-button"); pick.disabled = disabled;
-    pick.setAttribute("aria-haspopup", "dialog"); name.append(pick);
-    row.addEventListener("click", event => { if (!disabled && !(event.target as HTMLElement).closest("button")) choose(target); });
-    const address = target.host.includes(":") ? `[${target.host}]` : target.host;
-    const login = logins.get(target.targetId), state = el("td", "", loginLabel(target, login));
-    if (login?.configVersion === target.configVersion) state.title = `测试于 ${new Date(login.checkedAt).toLocaleString()}`;
-    row.append(name, el("td", "targets-address", target.port === 22 ? address : `${address}:${target.port}`), el("td", "", target.user), state); body.append(row);
-  }
-  table.append(head, body); return tableScroll(table);
+/** One status per machine (spec 6.11): receipts only count for the saved configuration version. */
+export function machineStatus(target: TargetRecord, login?: TargetLogin): { kind: StatusKind; text: string; at: number | null } {
+  if (!target.enabled) return { kind: "neutral", text: "已停用", at: null };
+  if (["missing", "invalid"].includes(target.credentialStatus)) return { kind: "warn", text: "请配置密钥", at: null };
+  if (login?.configVersion === target.configVersion) return login.status === "connected" ? { kind: "ok", text: "可连接", at: login.checkedAt } : { kind: "error", text: "不可连接", at: login.checkedAt };
+  return { kind: "neutral", text: "未检查", at: null };
 }
 export function profileFacts(target: TargetRecord): HTMLElement {
   const box = el("div", "targets-facts");

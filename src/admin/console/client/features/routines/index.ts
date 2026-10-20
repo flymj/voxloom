@@ -12,7 +12,7 @@ export function createRoutinesPage(ctx: FeatureContext): FeaturePage {
   let disposed = false, epoch = 0, targetEpoch = 0, previewEpoch = 0, historyEpoch = 0, resultEpoch = 0, deliveryEpoch = 0;
   let busy = false, targetsLoading = false, targetsLoaded = false, previewLoading = false, conflict = false, requirePreview = false;
   let listLoaded = false;
-  let showDeleted = false, filter = "", items: Routine[] = [], agents: Array<{ agentId: string; displayName: string; enabled: boolean; kind: string; capabilityPacks: string[] }> = [];
+  let showDeleted = false, filter = "", items: Routine[] = [], agents: Array<{ agentId: string; displayName: string; enabled: boolean; kind: string }> = [];
   let original: Routine | null = null, latest: Routine | null = null, draft: Draft | null = null, baseline = "", targets: Target[] = [], preview: Preview | null = null, previewFingerprint = "";
   let jobs: JobSummary[] = [], offset = 0, jobsLoading = false, jobsLoaded = false;
   let syncForm: () => void = () => {};
@@ -72,7 +72,7 @@ export function createRoutinesPage(ctx: FeatureContext): FeaturePage {
   function previewValid() { return !!preview && Number.isSafeInteger(preview.nextRunAt) && preview.nextRunAt !== null && previewFingerprint === JSON.stringify(draft?.schedule); }
   function canSave() {
     if (!draft || busy || conflict || !targetsLoaded || targetsLoading || (original && !["active", "paused", "finished"].includes(original.status))) return false;
-    if (!agents.some(a => a.agentId === draft!.agentId && a.enabled && a.kind === "local" && a.capabilityPacks.includes("assistant"))) return false;
+    if (!agents.some(a => a.agentId === draft!.agentId && a.enabled && a.kind === "local")) return false;
     if ((!original || !sameSchedule(draft.schedule, original.schedule) || requirePreview) && !previewValid()) return false;
     try { routinePayload(draft, original, targets, previewValid() ? preview : null); return dirty() || requirePreview; } catch { return false; }
   }
@@ -95,7 +95,7 @@ export function createRoutinesPage(ctx: FeatureContext): FeaturePage {
       }); return control;
     };
     const name = wire(input("routine-name", draft.displayName), () => { draft!.displayName = name.value; }); name.maxLength = 120;
-    const agent = select("routine-agent", [["", "请选择本地问答 Agent"], ...agents.filter(a => a.enabled && a.kind === "local" && a.capabilityPacks.includes("assistant")).map(a => [a.agentId, a.displayName] as const)], draft.agentId); agent.disabled = busy;
+    const agent = select("routine-agent", [["", "请选择本地 Agent"], ...agents.filter(a => a.enabled && a.kind === "local").map(a => [a.agentId, a.displayName] as const)], draft.agentId); agent.disabled = busy;
     agent.addEventListener("change", () => { if (!current() || busy || !draft || !agent.isConnected) return; draft.agentId = agent.value; draft.targetId = ""; targets = []; targetsLoaded = false; void loadTargets(false); });
     const prompt = el("textarea"); prompt.id = "routine-message"; prompt.value = draft.message; prompt.maxLength = 4000; wire(prompt, () => { draft!.message = prompt.value; });
     const kind = select("routine-kind", [["once", "仅一次"], ["interval", "固定间隔"], ["daily", "每天"], ["weekly", "每周"]], schedule.kind);

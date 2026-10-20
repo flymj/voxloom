@@ -101,7 +101,6 @@ test("recent conversation windows are bounded and remain chronological", async (
 test("CodingTask context retention is idempotent and independently queryable", () => {
   const fixture = makeDispatchFixture();
   const installation = fixture.bind("group-a", "Builder", "Build", {
-    capabilityPacks: ["assistant", "coding"],
     codingWorkspace: true,
   });
   const store = fixture.workspaceManager.open(installation);
@@ -127,7 +126,6 @@ test("CodingTask context retention is idempotent and independently queryable", (
 test("retains one immutable result projection keyed by result identity", () => {
   const fixture = makeDispatchFixture();
   const installation = fixture.bind("group-a", "Builder", "Build", {
-    capabilityPacks: ["assistant", "coding"],
     codingWorkspace: true,
   });
   const store = fixture.workspaceManager.open(installation);
@@ -165,7 +163,7 @@ test("retains one immutable result projection keyed by result identity", () => {
       actorDisplayName: "User",
       intention: "解释调度架构",
       intentionDigest: "sha256:intention",
-      codingWorkspaceId: installation.codingWorkspaceId!,
+      codingWorkspaceId: fixture.codingWorkspaceOf(installation).codingWorkspaceId,
       executionMode: "background" as const,
       status: "closed" as const,
       latestAttemptId: attemptId,
@@ -222,8 +220,8 @@ test("keeps the foreground session scope stable across Agent revisions", async (
   await dispatcher.tick(2_000);
 
   expect(fixture.runtime.calls.map((call) => call.sessionScopeId)).toEqual([
-    conversationSessionScopeId(installation.installationId, "user"),
-    conversationSessionScopeId(installation.installationId, "user"),
+    conversationSessionScopeId(installation.installationId, "user", "group"),
+    conversationSessionScopeId(installation.installationId, "user", "group"),
   ]);
   expect(fixture.runtime.calls.map((call) => call.instructionRevision)).toEqual([1, 2]);
 });

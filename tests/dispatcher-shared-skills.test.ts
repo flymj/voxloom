@@ -66,7 +66,7 @@ test("a shared subset of the source library reaches a member's foreground run, o
   expect(run.extraSkillScope!.refs.find(r => r.name === "own-one")).toMatchObject({ origin: "account_library", owner: { kind: "platform" } });
   const text = run.instructions.join("\n");
   expect(text).toContain("SKILL 位置");
-  expect(text).toContain("群共享：alpha、gamma");
+  expect(text).toContain("群共享：alpha[写]、gamma[写]");
   expect(text).not.toContain(ALICE);
 });
 
@@ -101,4 +101,16 @@ test("an account worker (no grant resolver) still sees its own library", async (
   h.f.registry.acceptEvent(h.event);
   await h.dispatcher.tick();
   expect(names(h.f.runtime.calls[0] as never)).toEqual(["own-one"]);
+});
+
+
+test("each installation adds its own prompt and filters automatic skill layers", async () => {
+  const h = setup({ ownerSkills: ["own-one"], sourceSkills: ["alpha", "beta"] });
+  h.share(h.installation, [{ kind: "skill_library", all: true }]);
+  h.f.registry.setInstallationRunPolicy(h.installation.installationId, { extraPrompt: "仅对当前群解释 CI 事实", skillMode: "selected", skills: ["alpha"] }, h.installation.revision);
+  h.f.registry.acceptEvent(h.event); await h.dispatcher.tick();
+  const run = h.f.runtime.calls[0]! as unknown as { extraSkillScope?: { refs: { name: string }[] }; instructions: string[] };
+  expect(names(run)).toEqual(["alpha"]);
+  expect(run.instructions.join("\n")).toContain("仅对当前群解释 CI 事实");
+  expect(h.f.registry.getInstallation(h.other.installationId)?.runPolicy?.extraPrompt).toBe("");
 });

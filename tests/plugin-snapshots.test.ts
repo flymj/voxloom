@@ -85,7 +85,7 @@ test("preparation receipts join exact captured selection without mutating snapsh
 test("schema 22 migration preserves captured bytes and adds empty preparation facts",async()=>{
  const root=realpathSync(mkdtempSync(join(tmpdir(),"plugin-receipt-migration-")));roots.push(root);const store=open(root),run=admit(store);const file=join(root,"control/personal-tools.sqlite");
  const db=new Database(file);const before=db.query("SELECT snapshot_json FROM personal_plugin_snapshots WHERE request_id=?").get(run.requestId);db.exec("DROP TABLE personal_plugin_preparations; PRAGMA user_version=22;");db.close();
- const reopened=open(root);expect(reopened.snapshots().get(run.requestId)).toEqual(store.snapshots().get(run.requestId));const migrated=new Database(file);try{expect(migrated.query("PRAGMA user_version").get()).toEqual({user_version:23});expect(migrated.query("SELECT snapshot_json FROM personal_plugin_snapshots WHERE request_id=?").get(run.requestId)).toEqual(before);expect(migrated.query("SELECT count(*) AS n FROM personal_plugin_preparations").get()).toEqual({n:0});}finally{migrated.close();}
+ const reopened=open(root);expect(reopened.snapshots().get(run.requestId)).toEqual(store.snapshots().get(run.requestId));const migrated=new Database(file);try{expect(migrated.query("PRAGMA user_version").get()).toEqual({user_version:25});expect(migrated.query("SELECT snapshot_json FROM personal_plugin_snapshots WHERE request_id=?").get(run.requestId)).toEqual(before);expect(migrated.query("SELECT count(*) AS n FROM personal_plugin_preparations").get()).toEqual({n:0});}finally{migrated.close();}
 });
 
 test("a delegated admission captures only the selected installed plugins and may carry an empty policy", async () => {
@@ -101,5 +101,4 @@ test("a delegated admission captures only the selected installed plugins and may
  const none=store.admitRequest(A,admission({revision:1,catalogRevision:1,actionIds:[]},"none"),undefined,{pluginIds:["notinstalled"]});
  expect(store.snapshots().get(none.requestId)!.entries).toEqual([]);
  expect(()=>store.admitRequest(A,admission({revision:1,catalogRevision:1,actionIds:[]},"empty-without-delegation"))).toThrow();
- expect(store.listDelegatedRequests(A,"inst",5)).toEqual([]);
 });

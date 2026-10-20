@@ -1,4 +1,5 @@
 import { AccountHttpError, accountFailure, accountJson, readAccountJson, type AccountHttp } from "./http.ts";
+import { enabledFeatures } from "../config/features.ts";
 import type { AccountWorkerPool } from "./worker-manager.ts";
 import { isSkillLibraryUploadRequest, SKILL_UPLOAD_BODY_LIMIT } from "../skills/skill-library-http.ts";
 
@@ -118,7 +119,7 @@ export async function proxyAccountRequest(request: Request, options: ProxyOption
     if (options.kind === "console" && url.pathname === "/api/admin/v1/settings/skill-roots/browse") {
       return accountJson(403, { code: "operator_required", message: "Directory browsing requires operator access." });
     }
-    if (options.kind === "console" && /^\/api\/admin\/v1\/(users|invitations|groups|agent-catalog|platform|provisions|knowledge\/catalog)(?:\/|$)/u.test(decodeURIComponent(url.pathname))) {
+    if (options.kind === "console" && /^\/api\/admin\/v1\/(users|groups|agent-catalog|platform|provisions|knowledge\/catalog)(?:\/|$)/u.test(decodeURIComponent(url.pathname))) {
       return accountJson(403, { code: "operator_required", message: "Platform administration requires operator access." });
     }
     if (!["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"].includes(request.method)) {
@@ -137,7 +138,7 @@ export async function proxyAccountRequest(request: Request, options: ProxyOption
       requireUser();
     }
     if (options.kind === "console" && request.method === "GET" && url.pathname === "/api/admin/v1/session") {
-      return accountJson(200, { user, operator: false });
+      return accountJson(200, { user, operator: false, features: enabledFeatures() });
     }
     const worker = await options.workers.ensure(user.userId);
     requireUser();

@@ -39,9 +39,9 @@ function fakeHost(scopes: Record<string, typeof QUOTES[]>, failures: Record<stri
       const server = (scopes[owner] ?? []).find(item => item.serverId === serverId);
       if (server === undefined) return { ok: false, reason: "unknown_server" };
       return failures[serverId] ?? { ok: true, server, tools: [
-        { name: "get_quote", tier: "read", share: "read", description: "Read a quote" },
-        { name: "submit_order", tier: "write", share: "write", description: "Place an order" },
-        { name: "drop_all", tier: "denied", share: "denied", description: "Hidden" },
+        { name: "get_quote", tier: "read", share: "read", description: "Read a quote", level: "read", levelSource: "annotation", declared: { level: "read" } },
+        { name: "submit_order", tier: "write", share: "write", description: "Place an order", level: "write", levelSource: "undeclared", declared: { level: "write" } },
+        { name: "drop_all", tier: "denied", share: "denied", description: "Hidden", level: "write", levelSource: "undeclared", declared: { level: "write" } },
       ] };
     },
     prepare: async () => null, close: async () => {},
@@ -102,7 +102,7 @@ describe("runMcpOperation", () => {
   });
 
   test("tool lists are bounded", async () => {
-    const many = Array.from({ length: 120 }, (_, i) => ({ name: `tool_${String(i).padStart(3, "0")}`, tier: "read" as const, share: "read" as const, description: "x".repeat(500) }));
+    const many = Array.from({ length: 120 }, (_, i) => ({ name: `tool_${String(i).padStart(3, "0")}`, tier: "read" as const, share: "read" as const, description: "x".repeat(500), level: "read" as const, levelSource: "annotation" as const, declared: { level: "read" as const } }));
     const host: McpMountHost = { ...fakeHost({}).host, tools: async () => ({ ok: true, server: QUOTES, tools: many }) };
     const result = await runMcpOperation({ ...base, host, request: request(A), userId: A, operation: "mcp_tools", args: { server_id: "quotes" } }) as { tools: unknown[]; truncated: boolean };
     expect(result.tools).toHaveLength(80);
@@ -172,8 +172,8 @@ describe("owner-scoped listing on the real mount host", () => {
     // A grant carries visible tools only, with the same tiers; a dead upstream degrades to a server without tools.
     const lease = await host.prepare({ runRef: "run-1", serverIds: ["ro", "rw"], ownerAccountId: A, confirmation: { request: async () => "rejected" } as never });
     expect(lease!.grant.servers).toEqual([
-      { serverId: "ro", label: "RO", readOnly: true, tools: [{ name: "broken", tier: "read" }, { name: "get_quote", tier: "read" }], more: 0 },
-      { serverId: "rw", label: "RW", readOnly: false, tools: [{ name: "broken", tier: "read" }, { name: "get_quote", tier: "read" }, { name: "submit_order", tier: "write" }], more: 0 },
+      { serverId: "ro", label: "RO", readOnly: true, tools: [{ name: "broken", tier: "read", level: "read" }, { name: "get_quote", tier: "read", level: "read" }], more: 0 },
+      { serverId: "rw", label: "RW", readOnly: false, tools: [{ name: "broken", tier: "read", level: "read" }, { name: "get_quote", tier: "read", level: "read" }, { name: "submit_order", tier: "write", level: "write" }], more: 0 },
     ]);
     await lease!.close();
     mock.stop();

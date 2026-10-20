@@ -45,15 +45,24 @@ entry was confirmed by a steward is judged against the current steward list.
 
 | Source | Result | Who may confirm | `use` after confirmation |
 |---|---|---|---|
-| Observer, `沉淀一下`, 5-turn proposal, 👍 | pending | any human → `retrieval`; a steward or the operator may choose `profile` | as chosen, default `retrieval` |
+| Observer, 5-turn proposal or 👍 with a human message among its sources, ordinary fact (not a rule or preference) | observation (active, expires with its earliest source) | a steward or the operator may promote it | default `retrieval` |
+| The same without a human source, or a `convention`/`preference` claim; `沉淀一下` always | pending | any human → `retrieval`; a steward or the operator may choose `profile` | as chosen, default `retrieval` |
 | `记住：<recognized group rule>` from a steward (or the operator) | active at once | — | `profile` |
 | `记住：…` from an ordinary member | pending | stewards and the operator only | default `profile` |
 | `记住：…` not recognized as a group rule, or that might be about a person | pending, even from a steward | stewards and the operator only | default `profile` |
 | `记住：` about the sender (`我…`) or another person (`他在看病`) | not stored | — | — |
 | Dream fact from several members | observation (active, expires) | a steward or the operator may promote it | default `retrieval` |
-| Dream fact whose members are all one person | pending ("可能是个人信息") | stewards and the operator only | `retrieval` only |
+| Dream fact whose members are all one person | observation (active, expires), records `claimed_by`; stays possibly personal | a steward or the operator may promote it, `retrieval` only | `retrieval` only |
 | Dream convention | pending | stewards and the operator only | default `profile` |
 | Migrated `legacy_auto` rows | active, never modified by Dream | a steward or the operator may promote them | default `retrieval` |
+
+Automatic observations record where they came from: `claimed_by` is the human
+who said it, and `verified=multi_source` appears when at least two different
+people support it. The create audit event (`activated_observation`) keeps both,
+so a steward can see why something became active. They are shown to the model
+as unconfirmed observations and expire; conventions, preferences, rules and
+anything about permissions still need confirmation, and memory never grants
+authority: no entry, confirmed or not, widens what a member may do.
 
 `kind` (solution, decision, convention…) is only a display label: a rule an
 ordinary member confirms is `retrieval`, whatever it calls itself.
@@ -313,6 +322,35 @@ reach them. SQLite rollback-journal files are deleted when a transaction
 commits; the registry runs in WAL mode and is checkpointed with `TRUNCATE`
 after each redaction.
 
+## What may sediment automatically (content gate)
+
+An observer, Q&A or Dream entry with human sources becomes an expiring
+observation on its own only when its text passes a content gate, not because of
+the label the model gave it. Any of these keeps it pending for a human (the
+lexicon is deliberately broad; a false positive costs a confirmation, or for a personal explicit remember an outright refusal):
+
+- **Permission, waiver or credential**: "不用(再)问/确认", "免审批", "跳过审批",
+  "直接推送/合并/部署", any "你可以…"/"可以直接…" (fail-closed; only 你可以 + 找到/查看/看到/查到/联系/参考/搜索, or 你可以在<地点>里/中/上/内 + 找到/查看/看到/查到 with no action anywhere in the clause, is navigation), "授权/允许/批准/审批/权限", passwords, tokens,
+  keys, accounts; "without asking", "no need to ask", "skip the approval",
+  any "you can/may …" (fail-closed; only followed by find|see|view|read|look up/at|check|reach|contact|ask|refer to|browse|search is navigation), "allowed to", "permission", "approve/approval", "authorize",
+  "grant", "credential", "api key".
+- **Rule, obligation or standing rule**: "必须", "一律", "每次都", "先…再",
+  "以后…都…"; "must", "require(d)", "needs approval", "only after", "before
+  any/every", "always", "never".
+- **Mixed sources** (Dream only): the entry cites any bot, assistant,
+  announcement or unknown-actor message next to a human one. The claim is not
+  shown to come from a person, so it is `mixed_sources` and waits; a steward can
+  confirm it for retrieval only, never for the resident profile.
+- In a group, **a statement about one person** (first person, a pronoun, a
+  personal attribute) or a **sensitive topic**.
+
+Ordinary facts ("周一会议已决定下周改到周三", "The CI runner moved to the new
+cluster.") from human sources still sediment. The `kind` label is only a
+second, conservative filter (a convention or preference claim never activates
+by itself). The reason (`rule_or_obligation`, `permission`, `mixed_sources`,
+`personal`, `sensitive`, `empty`, or `ok`) is recorded as `auto_sediment` in the
+create audit event. When in doubt the entry is not eligible.
+
 ## What a run is given (M4)
 
 Every ordinary conversation run (not Chat rooms and not coding tasks) gets:
@@ -392,3 +430,7 @@ forgotten text; restoring it would bring the content back. Once an installation
 has been forgotten from, the only supported direction is forward. Delete the
 upgrade backup when it is no longer needed, since it is a copy forgetting cannot
 reach.
+
+## Automatic observations and retrieval
+
+Facts sedimented automatically become unconfirmed observations (`tier: observation`, or legacy `legacy_auto`). They are stored, active, and inspectable through the memory commands and Dream, but they are injected into `MEMORY_RETRIEVAL` only when `memory-observation-retrieval` is listed in `VOXLOOM_FEATURES`. The default is off, pending the product decision on automatic observation injection (design §0.2).

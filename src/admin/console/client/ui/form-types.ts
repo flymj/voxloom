@@ -11,5 +11,9 @@ export interface FormField {
   /* For non-checkbox section fields: the values that count as "selected" in
      the section counter (for example an access mode other than "off"). */
   selectedValues?: string[];
+  /* Name of a collapsed group (FeatureFormDefinition.folds) the field is rendered inside. A fold is for low-frequency,
+     safe-default fields only; it opens by itself when a save or validation error is shown. */
+  fold?: string;
 }
+export interface FormFold { title: string; summary?: (values: FormValues) => string; }
 export interface FormSection { title: string; hint?: string; filterable?: boolean; countLabel?: string; wide?: boolean; }

@@ -10,7 +10,7 @@
 - 先读后写：先做只读任务；每一个写操作都会弹出确认卡，你批准才会执行，没有“一次授权、长期有效”。
 - 任务结果和个人操作记录只保存在内存里：重启 Console 后，已完成任务显示「结果在此会话中不可用」，正在执行的任务会失败（不会自动重试）。任务的执行轨迹保存在本机文件里，重启后仍可查看（见 11.1）。
 - Linux 没有沙箱后端：`VOXLOOM_PERSONAL_PROVIDER_SANDBOX=required` 在 Linux 上会显示未就绪（`dws_sandbox_unavailable`）。默认不加沙箱，DWS 以你的用户权限运行，只适合单用户。macOS 可选 Seatbelt 沙箱，本试用不要求。
-- 内置 Aone / Code、GitHub 和钉钉 DWS 插件；本手册只验证 DWS。管理员统一提供插件包，用户在「个人资源」的「插件市场」为自己安装，再连接自己的账号。安装不等于授权成功。
+- 内置 Aone / Code、GitHub 和钉钉 DWS 插件；本手册只验证 DWS。管理员统一提供插件包，用户在「个人资源」的「工作帐号」页为自己安装（可安装的插件以「安装」按钮列在同一页），再连接自己的账号。安装不等于授权成功。
 - 「演练模式」是一个可选的预演开关：个人任务照常经执行服务运行、照常弹确认卡，但个人操作只返回示例数据，写操作确认后也不执行；不连接 DWS，不读任何凭据。它证明执行服务、模型、任务页面和确认流程是通的，不证明 DWS 真实输出、真实登录、隔离边界或真实写入。真实试用必须关闭它。
 
 ## 1. 构建与安装最新版
@@ -147,7 +147,7 @@ voxloom --data-dir "$HOME/.voxloom" provisions list
 没有时用 `voxloom --data-dir "$HOME/.voxloom" provisions add-provider --provider ID --label TEXT --base-url URL --api-key KEY --models ID,ID`，再 `voxloom --data-dir "$HOME/.voxloom" provisions share --provider ID`，然后重启 Console。
 - `voxloom trial check` 里的「共享模型」一项会给出已下发的模型数和提供方数（不显示密钥）。
 
-个人任务页面要用「帐号登录」，不能用操作者令牌（平台模式会提示「平台模式不能读取个人任务，请使用个人账号登录。」）。还没有个人账号时：退出操作者模式，在控制台或工作台用「注册帐号」填写用户名和密码即可，不需要邀请码。还需要有一个对你的用户组开放的助手（Agent），否则首页提示「你的用户组还没有可以使用的助手」。
+个人任务页面要用「帐号登录」，不能用操作者令牌（平台模式会提示「平台模式不能读取个人任务，请使用个人账号登录。」）。还没有个人账号时：退出操作者模式，在控制台或工作台用「注册帐号」填写用户名和密码即可，不需要任何邀请。还需要有一个对你的用户组开放的助手（Agent），否则首页提示「你的用户组还没有可以使用的助手」。
 
 ## 5. 预检：voxloom trial check
 
@@ -239,7 +239,7 @@ VOXLOOM_BIN="$PWD/dist/voxloom" VOXLOOM_CODING_EXECUTOR=runtime VOXLOOM_PERSONAL
 你会看到：
 
 - 首页和「我的任务」顶部的「演练模式」横幅：任务只使用示例数据，不会连接 DWS，也不会执行任何真实操作；写操作仍需你逐次确认，确认后也只返回“未执行”回执。
-- 演练任务使用示例账号与数据，无需真实 DWS 授权。插件市场中的账号连接是独立功能；预演时不要发起真实连接。
+- 演练任务使用示例账号与数据，无需真实 DWS 授权。「工作帐号」页中的账号连接是独立功能；预演时不要发起真实连接。
 - 任务和首页最近任务上有「演练」标记；读操作结果带「演练数据，非真实结果」，写操作回执是「演练：未执行任何真实操作」。
 - `console.err.log` 里有“VoxLoom 个人任务演练模式已开启”。
 - `voxloom trial check` 多一行「演练模式」（⚠️），结论变为“仅可演练，不能真实试用”或“演练模式已开启：任务不会执行任何真实操作。真实试用的条件已满足…”。
@@ -250,7 +250,7 @@ VOXLOOM_BIN="$PWD/dist/voxloom" VOXLOOM_CODING_EXECUTOR=runtime VOXLOOM_PERSONAL
 
 前提：`voxloom trial check` 没有 ❌，演练模式已关闭，已用个人账号登录。
 
-1. 打开「个人资源」→「插件市场」，找到钉钉 DWS，点「安装」。这只为当前用户启用插件，不会自动登录。若显示「仅说明 · 执行未就绪」或「依赖未就绪」，先由管理员按 `docs/plugins/README.md` 准备固定依赖并启用执行。
+1. 打开「个人资源」→「工作帐号」，找到钉钉 DWS，点「安装」。这只为当前用户启用插件，不会自动登录。若显示「不可执行：执行器未就绪」或「不可执行：所需工具未就绪」，先由管理员按 `docs/plugins/README.md` 准备固定依赖并启用执行。
 2. 在「已安装」中打开 DWS 的「连接账号」或「管理」，再点「连接账号」。面板显示「等待你完成授权」、验证码和「打开授权页面」；按面板显示的截止时间完成验证。
 3. 在钉钉授权页输入验证码并授权。面板自动更新为「正在确认授权」，成功后显示「授权完成」。离开页面后可以返回继续，不需要重新发起登录。
 4. 账号状态变为「已连接」，面板显示账号名称和身份编号。**核对这是你本人和正确的账号**；不对就点「断开账号」。
@@ -273,7 +273,7 @@ VOXLOOM_BIN="$PWD/dist/voxloom" VOXLOOM_CODING_EXECUTOR=runtime VOXLOOM_PERSONAL
 
 ## 8. 最小只读任务
 
-在首页选一个助手，输入（把关键词换成你确定存在的文档标题的一部分），点「开始任务」：
+在首页选一个助手，输入（把关键词换成你确定存在的文档标题的一部分），点「开始」：
 
 ```
 请在我的钉钉文档里搜索标题包含“<关键词>”的文档，列出前几条的标题和链接。只读，不要创建、修改或发送任何东西。
@@ -320,12 +320,12 @@ VOXLOOM_BIN="$PWD/dist/voxloom" VOXLOOM_CODING_EXECUTOR=runtime VOXLOOM_PERSONAL
 **前置条件**（缺一不可）：
 
 1. 执行服务已安装并通过验证（第 2～5 节，`voxloom trial check` 无失败项）。
-2. 你的钉钉身份已在 Console「设置」页的「钉钉绑定」绑定到你的 VoxLoom 账号。身份只认这份已验证的绑定，不认消息里的名字。
-3. 你的账号 id 已加入准入名单（这是单用户阶段的闸门，名单为空则入口关闭）：
+2. 你的钉钉身份已对应一个 VoxLoom 账号：本企业成员第一次私聊机器人就会自动建号，无需绑定；如果你已有用密码注册的账号，私聊机器人发送「关联已有帐号」，按链接用该账号的密码登录一次即可关联。关联结果在 Console「我的账号」的「钉钉身份」一栏查看。身份只认这份已验证的对应关系，不认消息里的名字。
+3. 你的账号的钉钉任务权限没有被关闭（默认开启；Console「帐号」页可开关）：
 
 ```bash
-voxloom personal channel-users add --user <你的账号 UUID>
-voxloom personal channel-users list
+voxloom channel users list
+voxloom channel users enable <你的账号 UUID>
 ```
 
 **切换安装**：管理员在 Console「安装」页面打开要用的安装，把「任务模式」从「普通对话」改为「私有任务」并保存。切回「普通对话」即恢复原行为。
@@ -349,33 +349,34 @@ voxloom personal channel-users list
 ```bash
 voxloom personal intake --limit 20     # 只读：最近的入口记录、原因码、每条投递的状态（不含消息正文和身份编号）
 voxloom personal trace --task <任务 id> # 任务的执行轨迹；也可在 Console「我的任务」查看
-voxloom trial check                     # 其中「钉钉私有任务」一节：名单、安装、账本积压
+voxloom trial check                     # 其中「钉钉私有任务」一节：任务权限、安装、账本积压
 ```
 
-`trial check` 里这一节在你没设置钉钉私有任务时显示为 ➖（跳过），不影响结论；一旦设置了却不通（例如有私有任务安装但名单为空，或入口消息排队超过 60 秒、投递停滞超过 5 分钟），会报失败。
+`trial check` 里这一节在你没设置钉钉私有任务时显示为 ➖（跳过），不影响结论；一旦设置了却不通（例如有私有任务安装但所有帐号的任务权限都已关闭，或入口消息排队超过 60 秒、投递停滞超过 5 分钟），会报失败。
 
 **当前限制**：
 
-- 仅单用户：靠准入名单放行，不开放多人。
+- 默认的 `shared_host` 隔离下所有成员共用本机；多人部署见 10.2。
 - 只处理文本消息；图片、文件、卡片回复都会被拒绝并提示。
 - Agent 配置的知识库在执行服务里不可用。
 - 重启 Console 或执行服务时正在运行的任务会如实失败；给同一聊天再发一条消息即可继续。
 
 ### 10.2 多人模式（尚需在真实主机上验证）
 
-多人模式（`channelTaskAccess` 设为 `bound_users`）让任何已绑定且启用的用户都能用钉钉发起私有任务，但每条请求都要同时满足全部硬条件，缺一就按固定原因码拒绝并如实回复到对话里。它没有任何绕过开关，唯一的退路是切回默认的 `allowlist`。
+多人模式（隔离模式设为 `dedicated_executors`）在帐号任务权限之外，对每条钉钉请求再加四个硬条件，缺一就按固定原因码拒绝并如实回复到对话里：本机执行已禁用、Console 与接收进程以隔离方式启动、发送者有在线的专属执行服务、且该服务的边界报告通过验证。没有任何绕过开关，退路是把模式改回默认的 `shared_host`。
 
 **开启步骤（按顺序）**
 
-1. `voxloom personal local-execution set --mode disabled`：关闭管理员账号下的本机执行。
+1. `voxloom isolation set --local-execution disabled`：关闭管理员账号下的本机执行。
 2. 为每位要用的用户配置一个专属执行服务（独立 OS 账号、独立边界报告），写入 `control/executor-pool.json`，步骤见 `deploy/agent-executor/README.md`。
-3. 如果有人要用别人账号下的 Agent：`voxloom personal task-mode approve --account UUID --installation ID`。命令会打印 Agent 名称、版本和指令摘要，请确认后再批准；指令一改，版本变化，批准自动失效。自己账号的 Agent 和平台自有的安装不需要批准。
-4. `voxloom personal channel-access set --mode bound_users`，再用 `voxloom personal channel-access show` 和 `trial check` 核对每一项。
-5. 重启 serve 和 Console。运行中改设置不会让已启动的进程生效，未重启的进程会以 `ingress_not_isolated` 或 `console_not_isolated` 拒绝请求。
+3. `voxloom isolation set --mode dedicated_executors`，再用 `voxloom isolation show` 和 `trial check` 核对每一项（也可在 Console「平台设置」页「运行设置」里的「隔离」操作）。
+4. 重启 serve 和 Console。运行中改设置不会让已启动的进程生效，未重启的进程会以 `ingress_not_isolated` 或 `console_not_isolated` 拒绝请求。
 
-**代价**：`localExecution` 为 `disabled` 时，管理员账号下的编码任务和带写权限的对话都不可用，`voxloom doctor --deep` 也会拒绝运行。
+别人账号下的 Agent 不需要逐个批准：由管理员安装到群里的 Agent 以发送者本人的身份运行。
 
-**未绑定的同事**：请求会保留 15 分钟，并提示对方去绑定；绑定完成后请求自动继续，超时则作废，需要绑定后重发。
+**代价**：本机执行为 `disabled` 时，管理员账号下的编码任务和带写权限的对话都不可用，`voxloom doctor --deep` 也会拒绝运行。
+
+**未绑定的同事**：请求会保留 30 分钟，并提示对方去绑定；绑定完成后请求自动继续，超时则作废，需要绑定后重发。
 
 **验证状态**：这个模式目前只通过本仓库的测试验证，没有在真实的多用户主机上跑过。上线前请先用两位真实用户按上面的步骤走一遍。
 

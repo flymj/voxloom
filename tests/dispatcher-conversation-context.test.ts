@@ -1,5 +1,10 @@
 import { expect, test } from "bun:test";
 
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { resolvePaths } from "../src/config/paths.ts";
+import { writeSettings } from "../src/config/settings.ts";
 import { Dispatcher, conversationSessionScopeId } from "../src/dispatch/dispatcher.ts";
 import { RuntimeHostError } from "../src/runtime/runtime-host.ts";
 import { makeDispatchFixture } from "./helpers/dispatch-fixture.ts";
@@ -22,7 +27,7 @@ function recentConversation(instructions: readonly string[]) {
 test("foreground continuation includes answered plugin JSON from another sender in the same installation", async () => {
   const fixture = makeDispatchFixture();
   const installation = fixture.bind("group-a", "Claudia", "Help and build", {
-    capabilityPacks: ["assistant", "coding"], codingWorkspace: true,
+    codingWorkspace: true,
   });
   fixture.bind("group-b", "Other assistant", "Answer directly");
   const pluginJson = JSON.stringify({
@@ -39,7 +44,7 @@ test("foreground continuation includes answered plugin JSON from another sender 
   await dispatcher.tick(1_002);
 
   const call = fixture.runtime.calls.find((input) => input.correlationId === currentInboxId)!;
-  expect(call.sessionScopeId).toBe(conversationSessionScopeId(installation.installationId, "alice"));
+  expect(call.sessionScopeId).toBe(conversationSessionScopeId(installation.installationId, "alice", "group"));
   const { messages } = recentConversation(call.instructions);
   expect(messages).toEqual([
     { direction: "inbound", actor_display_name: "bob", text: pluginJson },
@@ -84,28 +89,33 @@ test("foreground history escapes untrusted authors and messages and bounds recen
 });
 
 test.each([
-  { capabilityPacks: ["assistant", "coding"] as const, codingWorkspace: true, autonomous: true },
-  { capabilityPacks: ["assistant", "coding"] as const, codingWorkspace: false, autonomous: false },
-  { capabilityPacks: ["assistant"] as const, codingWorkspace: true, autonomous: false },
-])("foreground coding autonomy applies only to an authorized repository run: %j", async (scenario) => {
+  { writable: true, autonomous: true },
+  { writable: false, autonomous: false },
+])("foreground coding autonomy applies only to a run that may write the Agent's working directory: %j", async (scenario) => {
   const fixture = makeDispatchFixture();
-  fixture.bind("group-a", "Claudia", "Help and build", {
-    capabilityPacks: [...scenario.capabilityPacks], codingWorkspace: scenario.codingWorkspace,
-  });
-  fixture.acceptMention("group-a", "continue", "请继续刚才的工作");
-  await new Dispatcher(fixture.dependencies).tick(1_000);
+  const dataDir = mkdtempSync(join(tmpdir(), "voxloom-autonomy-"));
+  try {
+    const paths = resolvePaths(dataDir);
+    mkdirSync(paths.root, { recursive: true });
+    writeSettings(paths, { workspaceWriteWithoutSandbox: scenario.writable });
+    delete process.env.VOXLOOM_ACCOUNT_SANDBOX_ACTIVE;
+    fixture.bind("group-a", "Claudia", "Help and build");
+    fixture.acceptMention("group-a", "continue", "请继续刚才的工作");
+    await new Dispatcher({ ...fixture.dependencies, paths }).tick(1_000);
 
-  const instructions = fixture.runtime.calls[0]!.instructions;
-  const autonomy = instructions.find((instruction) => instruction.startsWith("AUTHORIZED_CODING_AUTONOMY\n"));
-  expect(autonomy !== undefined).toBe(scenario.autonomous);
+    const instructions = fixture.runtime.calls[0]!.instructions;
+    const autonomy = instructions.find((instruction) => instruction.startsWith("AUTHORIZED_CODING_AUTONOMY\n"));
+    expect(autonomy !== undefined).toBe(scenario.autonomous);
+  } finally { rmSync(dataDir, { recursive: true, force: true }); }
 });
 
 test("a pending foreground clarification bypasses intake only for its original sender", async () => {
   const fixture = makeDispatchFixture();
   const installation = fixture.bind("group-a", "Claudia", "Help and build", {
-    capabilityPacks: ["assistant", "coding"], codingWorkspace: true,
+    codingWorkspace: true,
   });
   const originalScope = conversationSessionScopeId(installation.installationId, "alice");
+  const sharedScope = conversationSessionScopeId(installation.installationId, "alice", "group");
   const checkedScopes: string[] = [];
   const runtime = Object.assign(fixture.runtime, {
     async hasPendingQuestion(sessionScopeId: string) {
@@ -130,16 +140,19 @@ test("a pending foreground clarification bypasses intake only for its original s
     sessionScopeId: originalScope,
     message: reply,
     allowQuestionReply: true,
-    requestedCapabilities: ["read", "write"],
-    repositoryRoot: fixture.registry.getCodingWorkspace(installation.codingWorkspaceId!)!.rootPath,
+    // R12: a coding workspace record no longer grants the conversation run a repository or write tools.
+    requestedCapabilities: ["read"],
   });
-  const identity = fixture.runtime.calls[0]!.instructions.find((instruction) => instruction.startsWith("CONVERSATION_IDENTITY\n"));
+  expect(fixture.runtime.calls[0]!.repositoryRoot).toBeUndefined();
+  const identity = fixture.runtime.calls[0]!.instructions.find((instruction) => instruction.startsWith("SENDER_IDENTITY\n"));
   expect(identity).toContain('"display_name": "alice"');
 
   fixture.acceptMention("group-a", "other-sender", "也选择第二种实现方式，继续修改", "bob");
   await dispatcher.tick(1_001);
+  // The group key is checked first, then the pre-merge per-sender key of the same asker (the question was asked there).
   expect(checkedScopes).toEqual([
-    originalScope, conversationSessionScopeId(installation.installationId, "bob"),
+    sharedScope, originalScope,
+    sharedScope, conversationSessionScopeId(installation.installationId, "bob"),
   ]);
   expect(fixture.runtime.intakeCalls).toHaveLength(1);
   expect(fixture.workspaceManager.open(installation).listCodingTasks()).toHaveLength(1);
@@ -149,7 +162,7 @@ test("a pending foreground clarification bypasses intake only for its original s
 test("a clarification delivery retry bypasses intake after its answer was already accepted", async () => {
   const fixture = makeDispatchFixture({ runtimeFailures: 1 });
   const installation = fixture.bind("group-a", "Claudia", "Help and build", {
-    capabilityPacks: ["assistant", "coding"], codingWorkspace: true,
+    codingWorkspace: true,
   });
   const originalScope = conversationSessionScopeId(installation.installationId, "alice");
   const inboxId = fixture.acceptMention("group-a", "clarification-retry", "第二种，继续修改", "alice");
@@ -177,7 +190,7 @@ test("a clarification delivery retry bypasses intake after its answer was alread
 
   expect(fixture.runtime.intakeCalls).toHaveLength(0);
   expect(fixture.runtime.calls).toHaveLength(2);
-  expect(checkedCorrelations).toEqual([inboxId, inboxId]);
+  expect(checkedCorrelations).toEqual([inboxId, inboxId, inboxId, inboxId]);
   expect(fixture.workspaceManager.open(installation).listCodingTasks()).toHaveLength(0);
   expect(fixture.registry.getInbox(inboxId)?.status).toBe("completed");
 });
@@ -208,7 +221,7 @@ test("a text clarification reply does not resubmit images already held by its or
 test("a fresh image clarification reply is retained and reports the text-only limitation", async () => {
   const fixture = makeDispatchFixture({ runtimeFailures: 1 });
   fixture.bind("group-a", "Claudia", "Read images", {
-    capabilityPacks: ["assistant", "coding"], codingWorkspace: true,
+    codingWorkspace: true,
   });
   fixture.channel.fetchInboundMedia = async () => ({
     mime: "image/png", bytes: new Uint8Array([0x89, 0x50, 0x4e, 0x47, 1]),
@@ -231,4 +244,23 @@ test("a fresh image clarification reply is retained and reports the text-only li
   expect(output).toContain("图片尚未提交");
   expect(output).toContain("请用文字补充必要信息");
   expect(fixture.registry.getInbox(inboxId)?.status).toBe("completed");
+});
+
+test("recentConversationWindow returns the included message ids and the same text as recentConversationContext", async () => {
+  const { recentConversationContext, recentConversationWindow } = await import("../src/dispatch/conversation-context.ts");
+  const { PublicPathPolicy } = await import("../src/presentation/public-path-policy.ts");
+  const rec = (messageId: string, direction: "inbound" | "assistant", text: string, runtimeRunId: string | null) => ({
+    messageId, retentionKey: null, inboxId: `inbox-${messageId}`, runtimeRunId, direction, messageType: "text",
+    actorId: "u", actorDisplayName: "U", text, occurredAt: 1, recordedAt: 1, expiresAt: 2,
+  });
+  const snapshot = [rec("m1", "inbound", "你好", null), rec("m2", "assistant", "收到", "run-2")];
+  const workspace = {} as never;
+  const policy = { sanitize: (text: string) => text } as unknown as InstanceType<typeof PublicPathPolicy>;
+  const window = recentConversationWindow(workspace, policy, "other", snapshot);
+  expect(window.messages).toEqual([
+    { messageId: "m1", inboxId: "inbox-m1", runtimeRunId: null, direction: "inbound", bytes: 6 },
+    { messageId: "m2", inboxId: "inbox-m2", runtimeRunId: "run-2", direction: "assistant", bytes: 6 },
+  ]);
+  expect(window.text).toBe(recentConversationContext(workspace, policy, "other", snapshot));
+  expect(recentConversationWindow(undefined, policy, "x")).toEqual({ text: null, messages: [] });
 });

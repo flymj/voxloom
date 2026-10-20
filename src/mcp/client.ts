@@ -54,6 +54,8 @@ export interface McpClientOptions {
   tokenProvider?: TokenProvider | undefined;
   /** Non-secret static headers (for example `x-example-mode`). */
   headers?: Readonly<Record<string, string>> | undefined;
+  /** Secret headers, read at send time of every request (so a rotation applies to the next call). */
+  secretHeaders?: (() => Readonly<Record<string, string>>) | undefined;
   timeoutMs?: number | undefined;
   /** `lazy` (default): `initialize` runs once before the first call. `none`: stateless server, never initialize. */
   handshake?: "lazy" | "none" | undefined;
@@ -232,6 +234,7 @@ export class McpClient {
   readonly url: string;
   readonly #provider: TokenProvider | undefined;
   readonly #headers: Record<string, string>;
+  readonly #secretHeaders: (() => Readonly<Record<string, string>>) | undefined;
   readonly #timeoutMs: number;
   readonly #handshake: "lazy" | "none";
   readonly #fetch: McpFetch;
@@ -263,6 +266,7 @@ export class McpClient {
     for (const [name, value] of Object.entries(options.headers ?? {})) {
       if (!FORBIDDEN_STATIC_HEADERS.has(name.toLowerCase())) this.#headers[name.toLowerCase()] = value;
     }
+    this.#secretHeaders = options.secretHeaders;
     this.#timeoutMs = options.timeoutMs ?? MCP_DEFAULT_TIMEOUT_MS;
     this.#handshake = options.handshake ?? "lazy";
     this.#fetch = options.fetchImpl ?? defaultFetch;
@@ -361,7 +365,7 @@ export class McpClient {
     try {
       const response = await this.#fetch(this.url, {
         method: "DELETE",
-        headers: { "mcp-session-id": session, "mcp-protocol-version": MCP_PROTOCOL_VERSION, ...this.#headers },
+        headers: { "mcp-session-id": session, "mcp-protocol-version": MCP_PROTOCOL_VERSION, ...this.#staticHeaders() },
         signal: controller.signal,
         redirect: "error",
       });
@@ -495,13 +499,26 @@ export class McpClient {
     }
   }
 
+  /** Plain static headers plus the secret headers as the store holds them right now. */
+  #staticHeaders(): Record<string, string> {
+    const merged = { ...this.#headers };
+    if (this.#secretHeaders !== undefined) {
+      let secrets: Readonly<Record<string, string>> = {};
+      try { secrets = this.#secretHeaders(); } catch { /* the call proceeds without them and the server rejects it */ }
+      for (const [name, value] of Object.entries(secrets)) {
+        if (!FORBIDDEN_STATIC_HEADERS.has(name.toLowerCase())) merged[name.toLowerCase()] = value;
+      }
+    }
+    return merged;
+  }
+
   async #postOnce(
     payload: Record<string, unknown>,
     signal: AbortSignal | undefined,
     expectResponse: boolean,
   ): Promise<Record<string, unknown> | null> {
     const headers: Record<string, string> = {
-      ...this.#headers,
+      ...this.#staticHeaders(),
       "content-type": "application/json",
       accept: "application/json, text/event-stream",
       "mcp-protocol-version": MCP_PROTOCOL_VERSION,

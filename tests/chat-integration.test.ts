@@ -80,21 +80,17 @@ test("standalone Chat HTTP with OS sandbox disabled routes to an owner worker an
   cleanups.push(() => rmSync(root, { recursive: true, force: true }));
   const platform = resources(root),
     accounts = platform.registry.accounts();
-  const invitation = accounts.createInvitation({ maxUses: 3 });
   const alice = await accounts.register({
     username: "alice",
     password: "long-password-alice",
-    invitationCode: invitation.code,
   });
   const bob = await accounts.register({
     username: "bob",
     password: "long-password-bob",
-    invitationCode: invitation.code,
   });
   const carol = await accounts.register({
     username: "carol",
     password: "long-password-carol",
-    invitationCode: invitation.code,
   });
   const worker = resources(
     prepareAccountTenant(platform.paths, alice.user.userId).root,

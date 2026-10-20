@@ -72,6 +72,46 @@ mutation, and samples both process trees for Python or sidecars:
 bun run smoke:compiled
 ```
 
+## Optional features (build-time switches)
+
+The default binary is the two main lines only: DingTalk and Workbench. These
+subsystems keep their code but are switched off unless the build (or, when
+running from source, the environment) enables them:
+
+| feature | what it turns on |
+|---|---|
+| `channel:feishu`, `channel:pzone`, `channel:chat`, `channel:board` | the Feishu / PZone / chat / board channel adapters (connections of a disabled provider stay in storage, are marked `provider_disabled` and are never connected) |
+| `a2a` | `kind: a2a` Agents, A2A publication, the inbound A2A server and the outbound A2A client |
+| `qca` | `kind: qca` Agents, the QCA executor, remote delegation and the QCA catalog |
+| `teams` | 协作团队 (Console page, API, `voxloom my team`, team-run admission) |
+| `announcements` | 主动广播 (Console page, API, `voxloom announcement`, scheduler) |
+| `routines` | 会话推送计划 (Console page, API, `routine`, `tick`, scheduler; `job`, `lease`, `node` and `workspace-pool` also need `coding-pipeline`) |
+| `ops` | 执行机器 and 任务看板 (Console pages, `/api/admin/v1/ops`, board task worker, robot progress pump) |
+| `coding-pipeline` | the coding task pipeline: coding task service / scheduler / runner / execution coordinator and notifications, the Aerie coding runtime, the QCA task executor, and the node / workspace-pool / job / lease groups (`/api/admin/v1/{coding,nodes,workspace-pools,jobs,leases}`, `coding`, `node`, `workspace-pool`, `job`, `lease`); without it every request is a general Agent run and write ability comes from the Agent's workspace directories |
+| `group-memory` | group knowledge and Dream: the conversation observer, memory lifecycle (candidates, expiry, tombstones, outbox), digests, the `group_memory` tool and Dream scheduler, the Console 群知识 / 自省日志 folds, `knowledge candidate\|forget\|forget-report\|digest\|action\|member-setting` and `conversation memory-steward\|memory-prompts` (admin routes under `/api/admin/v1/installations/:id/{knowledge/candidates,dream-journal}`); `dreamTime`, `dreamTimeOverride` and `memoryModelId` stay in the schema but are ignored. KnowLoom retrieval (`knowloomKbs`, personal knowledge) is not part of it |
+
+The account worker's internal chat transport is not a feature and stays on. The Console ships the enabled list to the client in the `features`
+field of `GET /api/admin/v1/session`; `voxloom version` and `voxloom doctor`
+print it, and the operator 需要处理 page shows a one-line notice when storage
+still holds connections, sessions or Agents of a disabled feature.
+
+Enable features when you compile (the list is then fixed in the binary):
+
+```bash
+VOXLOOM_FEATURES=routines,qca bun run compile   # dist/voxloom-qca+routines
+bun run compile:all                              # every feature -> dist/voxloom-all
+bun run compile                                  # main line only -> dist/voxloom
+```
+
+A non-default selection is written beside `dist/voxloom`, never over it. From
+source (`bun src/main.ts`) set `VOXLOOM_FEATURES` in the environment instead:
+`all`, a comma-separated list, or empty for none. Under `bun test` the default
+is `all`, so the suites keep covering every subsystem. A gated CLI command
+prints `该功能未在本构建中启用（VOXLOOM_FEATURES）` and exits 2; a gated API
+route answers 404 `feature_disabled`; creating or newly enabling a gated Agent
+field answers 400 `feature_disabled`. `bun run verify` compiles and smokes the
+default binary and also compiles the `all` variant.
+
 ## Local administration console
 
 Start the non-technical workbench from the same executable:
@@ -116,7 +156,7 @@ voxloom --data-dir /path/to/voxloom-data serve --workbench-port 8141
 pzone-chat --backend voxloom --server http://127.0.0.1:8141
 ```
 
-Register in the VoxLoom Console or Workbench without an invitation, then sign in
+Register in the VoxLoom Console or Workbench (no invitation is needed), then sign in
 inside the terminal with your account password or a 14-day chat-only user token.
 Agent owners do not automatically become members of their visitors' Rooms. Create group Rooms with humans and
 registered or public Agents, and mention Agents to speak. Agents can mention each other; every invocation
@@ -135,27 +175,28 @@ The normal setup order is:
    On embedded Runtime Runs, local Agents also know their own Skill directories
    and can install packages with `host_skills.install` and enable them with
    `host_skills.enable` for future Runs. Completion-only Chat is excluded.
-   For coding-capable Agents, choose whether repository-aware tasks run in the background
-   (the default) or wait and stream in their current conversation.
-2. Register pre-authorized coding workspaces where needed.
-3. Add a Channel connection and configure its card/reaction settings.
-4. Start VoxLoom so incoming conversations are discovered.
-5. Bind each group to one Agent definition, an Agent revision policy, and
-   optional [repository bindings](docs/operators/multi-repository-tasks.md), with
-   one default and a read/write ceiling for each repository.
-6. Inspect, cancel, or retry durable coding tasks by revision.
+   An Agent codes inside its own workspace directories with the embedded Runtime; a
+   `read_write` directory is what grants write ability. Repository-aware task
+   routing belongs to the optional
+   `coding-pipeline` feature.
+2. Add a Channel connection and configure its card/reaction settings.
+3. Start VoxLoom so incoming conversations are discovered.
+4. Bind each group to one Agent definition and an Agent revision policy.
+   Repositories are not bound: a member asks the Agent, which clones into its
+   own workspace under `projects/` and pushes with the requester's own
+   `acode` / `gh` connection (see
+   [repositories in the Agent workspace](docs/operators/multi-repository-tasks.md)).
+5. With the optional `coding-pipeline` feature, inspect, cancel, or retry
+   durable coding tasks by revision.
 
-The execution-mode setting applies to every repository-aware request, including
-code reading, explanation, review, diagnosis, planning, and implementation.
-Ordinary knowledge questions still answer immediately in the current
-conversation. Background tasks acknowledge the understood intent
-and initial breakdown before releasing the conversation; foreground tasks keep
-only that conversation lane occupied until the source stream completes.
-Capacity pressure or missing streaming support visibly degrades a foreground
-task to durable background execution.
+A 「知识库问答」 Agent (`voxloom agent add --read-only`, or the preset in the
+create drawer) answers every sender, registered or not, only from its bound
+knowledge bases.
 
 For background work, initialize the local resource inventory, create a Routine,
-then inspect its Jobs and Workspace Leases through the CLI. The operator Skill
+then inspect its Jobs and Workspace Leases through the CLI (the `job`,
+`lease`, `node` and `workspace-pool` groups need the `routines` and
+`coding-pipeline` features). The operator Skill
 under `skills/voxloom` records the current command and safety contract.
 
 The delivered boundary and target architecture are recorded in the

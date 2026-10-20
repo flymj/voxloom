@@ -9,8 +9,9 @@ import type { RobotSecurityMode } from "./notify/dingtalk-robot.ts";
 import { parseRobotAccessToken } from "./notify/robot-credentials.ts";
 
 import { serveApp, waitForShutdownSignal } from "./app.ts";
+import { installProcessLogMirror } from "./observability/process-log.ts";
 import { resolvePaths, setActiveDataDir, type VoxLoomPaths } from "./config/paths.ts";
-import { MCP_SERVER_ID_PATTERN } from "./config/settings.ts";
+import { DEFAULT_GIT_HOSTS, MCP_SERVER_ID_PATTERN } from "./config/settings.ts";
 import {
   mutateProvisionsRoot,
   presentProvisions,
@@ -22,31 +23,33 @@ import {
   type VoxLoomProvisions,
 } from "./config/provisions.ts";
 import type {
-  AgentCapability,
   AgentCreateInput,
   AgentLimits,
-  CodingExecutionMode,
   ThinkingEffort,
   Provider,
 } from "./domain.ts";
-import { thinkingEffortSchema } from "./domain.ts";
+import { KB_QA_INSTRUCTIONS, thinkingEffortSchema } from "./domain.ts";
 import { runDoctor } from "./doctor.ts";
+import { FEATURE_DISABLED_MESSAGE, describeFeatures, enabledFeatures, featureEnabled, providerEnabled, type Feature } from "./config/features.ts";
 import type { CodingTaskStatus } from "./coding/task-model.ts";
 import { verifyCodingProjection } from "./coding/coding-projection-verifier.ts";
 import {
   CredentialStore,
+  installRedactingConsole,
   readInjectedDingTalkSecret,
   readInjectedFeishuSecret,
   readInjectedPzoneToken,
   redact,
 } from "./secrets/credential-store.ts";
 import { Registry } from "./storage/registry.ts";
-import { GrantAdminService, GrantRequestError } from "./grants/http.ts";
+import { GrantAdminService, GrantRequestError, skillGrantLevelsAt } from "./grants/http.ts";
 import type { CapabilityGrant } from "./grants/model.ts";
 import { GrantConfirmationRequired, GrantError, GrantStore, type GrantRevisionConflict } from "./grants/store.ts";
 import type { InstallationBindingOptions } from "./storage/registry.ts";
 import { WorkspaceManager } from "./workspaces/workspace-manager.ts";
-import { PLATFORM_OWNER_ACCOUNT_ID } from "./accounts/personal-tools/channel-ledger.ts";
+import { ChannelTaskLedger, PLATFORM_OWNER_ACCOUNT_ID } from "./accounts/personal-tools/channel-ledger.ts";
+import { createShareNotice, ledgerIdentityNotify, staffIdentitiesOf } from "./accounts/share-notice.ts";
+import { pendingShareItems } from "./share-source.ts";
 import type { McpMountHost } from "./mcp/mount-host.ts";
 import { AdminConfirmationRequiredError, AdminService, AdminSharedMcpConfirmationError } from "./admin/admin-service.ts";
 import {
@@ -66,7 +69,6 @@ import {
   WORKSPACE_WRITE_ACK,
 } from "./agent-workspace-cli.ts";
 import { workspaceSandboxState, workspaceWriteDecision } from "./workspaces/write-isolation.ts";
-import { parseRepositoryBindings } from "./admin/repository-bindings.ts";
 import { startAdminConsole } from "./admin/console-server.ts";
 import { connectCommand, CONNECT_HELP, parseApiFormat } from "./connect-cli.ts";
 import {
@@ -119,9 +121,10 @@ const HELP = `Usage:
   voxloom [--data-dir PATH] plugin enable ID --version VERSION --expected-revision N [--json]
   voxloom [--data-dir PATH] plugin disable|remove ID --expected-revision N [--json]
   voxloom [--data-dir PATH] init [--json]
-  voxloom [--data-dir PATH] agent add --name NAME --model MODEL [--instructions TEXT] [--capabilities assistant,coding] [--coding-execution-mode background|foreground] [--thinking-effort auto|none|minimal|low|medium|high|xhigh|max|ultra|default] [--knowloom-kb KB[,KB...]] [--mcp-server ID[,ID...]|none] [--dream-time HH:mm|none] [--memory-model MODEL|none] [--disclose-knowledge-sources true|false] [--disclose-code-paths true|false] [limits] [--json]
+  voxloom [--data-dir PATH] agent add --name NAME --model MODEL [--read-only] [--preset kb|general] [--instructions TEXT] [--thinking-effort auto|none|minimal|low|medium|high|xhigh|max|ultra|default] [--knowloom-kb KB[,KB...]] [--mcp-server ID[,ID...]|none] [--dream-time HH:mm|none] [--memory-model MODEL|none] [--disclose-knowledge-sources true|false] [--disclose-code-paths true|false] [limits] [--json]
+  voxloom [--data-dir PATH] agent add|update ... [--read-only|--no-read-only]  # a read-only Agent only answers questions (every sender, group or direct): no tasks, no writes, no plugin actions, MCP read tools only, web off unless the conversation turns it on; all working directories must be read_only (lowered automatically). --preset kb = --read-only + the 「知识库问答」 instruction template (use with --knowloom-kb)
   voxloom [--data-dir PATH] agent list|show|update|enable|disable [options] [--skills NAME[,NAME...]] [--json]
-  voxloom [--data-dir PATH] agent update --agent ID --expected-revision N [config options] [--ack KEY ...] [--dry-run] [--json]  # changes that widen capabilities (new KB/pack/skill/MCP server, wider PZone, a2a publish, model, higher effort/limits, ...) need each key acknowledged with --ack; without it a preview is printed with the exact --ack flags, nothing is written, exit 3; --dry-run only previews (exit 0)
+  voxloom [--data-dir PATH] agent update --agent ID --expected-revision N [config options] [--ack KEY ...] [--dry-run] [--json]  # changes that widen capabilities (new KB/skill/MCP server, wider PZone, a2a publish, model, higher effort/limits, ...) need each key acknowledged with --ack; without it a preview is printed with the exact --ack flags, nothing is written, exit 3; --dry-run only previews (exit 0)
   voxloom [--data-dir PATH] agent revisions ID [--limit N] [--json]  # revision history, newest first: revision, time, source (CLI/console/assistant/restore), changed keys
   voxloom [--data-dir PATH] agent revision ID REV [--json]  # the stored definition of one revision
   voxloom [--data-dir PATH] agent restore ID REV [--expected-revision N] [--ack KEY ...] [--json]  # restore a revision's configuration as a new revision; same --ack rule (preview + exit 3 when confirmation is missing); kind/qca/a2a connection/enabled are never restored and are listed as skipped
@@ -130,7 +133,6 @@ const HELP = `Usage:
   voxloom [--data-dir PATH] agent workspace set --agent ID (--path PATH | --home) [--access read_write|read_only] [--default] --expected-revision N [--ack KEY ...] [--dry-run] [--json]  # widening read_only to read_write or making a directory the default needs --ack workspaceDirectories~:PATH|home (preview + exit 3 otherwise); narrowing is direct; --home edits the automatic default working directory
   voxloom [--data-dir PATH] agent workspace remove --agent ID --path PATH --expected-revision N [--json]  # direct (no ack); the directory itself is left on disk
   voxloom [--data-dir PATH] agent add|update ... [--workspace-dirs JSON]  # full replacement; JSON is an array of {kind?,path?,access?,isDefault?}; update uses the same --ack rule as agent workspace
-  voxloom [--data-dir PATH] coding-workspace add|list|show|enable|disable [options] [--json]
   voxloom [--data-dir PATH] node list|show|configure|enable|disable [options] [--json]
   voxloom [--data-dir PATH] workspace-pool add|list|show|configure|enable|disable [options] [--json]
   voxloom [--data-dir PATH] routine add|list|show|update|enable|disable|run-now [options] [--json]
@@ -145,7 +147,10 @@ const HELP = `Usage:
   voxloom [--data-dir PATH] config show|set [--knowloom-mcp-url URL] [--max-concurrent-inbox N]
   voxloom [--data-dir PATH] integrations show|set [--brave-api-key-stdin | --exa-api-key-stdin | --qca-token-stdin] [--qca-endpoint URL] [--json]  # per-account search/QCA keys (secret read from stdin, never shown); the account worker restarts on change
   voxloom [--data-dir PATH] config set --workspace-write-without-sandbox true|false [--ack workspace-write-without-sandbox]  # allow Agent working-directory writes without the OS sandbox (commands then run with this system account's permissions); enabling needs --ack workspace-write-without-sandbox (risk printed, exit 3 otherwise), disabling is direct; config show reports the setting and workspaceSandbox
-  voxloom [--data-dir PATH] config set --web-access true|false  # account-wide VoxLoom Web (web_search/web_fetch) switch; each conversation also needs "installation web-access"; restart the service (or account worker) to apply
+  voxloom [--data-dir PATH] config set --dingtalk-auto-provision on|off [--max-auto-accounts-per-corp N|none]  # a DingTalk staff identity on a trusted connection becomes a VoxLoom account on first contact (default on); the cap limits auto-created accounts per corporation
+  voxloom [--data-dir PATH] config set --git-hosts a.com,b.com|default  # hosts a run's shell may clone from or push to (default github.com,gitlab.com,code.alibaba-inc.com; at most 32); local paths and file:// are always allowed; applies to the next run
+  voxloom [--data-dir PATH] config set [--repo-cache-max-bytes N] [--repo-cache-max-age-days N]  # repository checkouts under each Agent home's projects/ are pruned hourly by age and total size (default 20 GiB / 30 days); dirty checkouts are never removed
+  voxloom [--data-dir PATH] config set --web-access true|false  # platform default for VoxLoom Web (web_search/web_fetch); conversations follow it unless "installation web-access" overrides; applies to the next run, no restart
     [--agent-call-max-children N] [--agent-call-max-depth N] [--json]
   voxloom [--data-dir PATH] provider list|upsert|delete|discover|import [options] [--json]
   voxloom [--data-dir PATH] model list|upsert|delete|test [options] [--json]
@@ -167,14 +172,17 @@ const HELP = `Usage:
   voxloom [--data-dir PATH] channel smoke --connection ID (--conversation ID | --user ID) [--json]
   ${CONNECT_HELP}
   voxloom [--data-dir PATH] conversation discovered|list|show [options] [--json]
-  voxloom [--data-dir PATH] conversation bind --connection ID --conversation ID --agent ID [--revision-policy latest|pinned] [--agent-revision N] [--coding-workspace ID | --repositories JSON] [--dream-time HH:mm|none|inherit] [--expected-revision N] [--json]
+  voxloom [--data-dir PATH] conversation bind --connection ID --conversation ID --agent ID [--revision-policy latest|pinned] [--agent-revision N] [--dream-time HH:mm|none|inherit] [--expected-revision N] [--json]
   voxloom [--data-dir PATH] conversation unbind --installation ID --expected-revision N [--json]
   voxloom [--data-dir PATH] conversation memory-steward add|remove|list --installation ID [--actor ID] [--json]
   voxloom [--data-dir PATH] conversation memory-prompts --installation ID [--mode immediate|digest|off] [--json]
-  voxloom [--data-dir PATH] installation pause|resume|rebind|unbind [options] [--repositories JSON] [--json]
-  voxloom [--data-dir PATH] installation web-access --installation ID --enabled true|false --expected-revision N [--json]  # web_search/web_fetch (VoxLoom Web) for this conversation and the routines it owns; restart not needed
+  voxloom [--data-dir PATH] installation pause|resume|rebind|unbind [options] [--json]
+  voxloom [--data-dir PATH] installation web-access --installation ID --mode inherit|on|off --expected-revision N [--json]  # web_search/web_fetch (VoxLoom Web) for this conversation and the routines it owns; inherit follows the platform setting (--enabled true|false is accepted as on|off)
   voxloom [--data-dir PATH] installation shared-mcp-audit --installation ID [--json]  # latest 20 group-shared write calls: confirmation requests, decisions, upstream results
-  voxloom [--data-dir PATH] installation group-sharing --installation ID --mode none|mcp|mcp_shared_only|account [--source ACCOUNT_ID] [--plugins a1,dws] --expected-revision N [--ack] [--json]  # how a DingTalk group shares capabilities: none, selected MCP tools (source = an account's MCP scope; omit for the platform's), mcp_shared_only (the same shared MCP tools, but a group message never becomes a private task — personal requests get an honest shared answer instead of binding guidance), or an account's installed plugins; the source account sees it and can withdraw; adding a source or plugin needs --ack (preview printed, nothing written, exit 2 otherwise); narrowing and none are direct
+  voxloom [--data-dir PATH] installation group-sharing --installation ID --mode none|mcp|mcp_shared_only|account [--source ACCOUNT_ID] [--plugins a1,dws] --expected-revision N [--ack] [--json]  # how a DingTalk group shares capabilities: none, selected MCP tools (source = an account's MCP scope; omit for the platform's), or an account's installed plugins; the source account sees it and can withdraw; adding a source or plugin needs --ack (preview printed, nothing written, exit 2 otherwise); narrowing and none are direct
+  voxloom [--data-dir PATH] installation share-source set --installation ID [--share-source JSON] [--source ACCOUNT_ID] [--plugin ID[:write|:high],…] --expected-revision N [--ack] [--ack-write] [--ack-high] [--json]  # the single sharing configuration: JSON {"accountId":null|"ACCOUNT_ID","plugins":[{"pluginId":"a1","requestedLevel":"read"}],"mcp":[{"serverId":"…","tools":[{"name":"…","requestedLevel":"read"|"write"|"high"}]}]}; --plugin (alone, it keeps the current source and MCP tools) sets the shared plugins and the level each may run at: a member without their own connection gets reads through the source account, writes only with the source's confirmed level and the member's own confirmation; a write/high request runs under the source account's identity only after that account confirms (immediately for the host scope or the platform owner); preview printed, nothing written, exit 2 without the matching --ack*
+  voxloom [--data-dir PATH] installation share-source clear --installation ID --expected-revision N [--json]  # stop sharing (withdraws every confirmation)
+  voxloom [--data-dir PATH] installation share-source show --installation ID [--json]  # the shareSource, each item's judged / requested / confirmed level and what waits for the source account
   voxloom [--data-dir PATH] installation shared-mcp --installation ID (--servers JSON | --clear) --expected-revision N [--ack] [--ack-write] [--json]  # share MCP tools with every member of a DingTalk group (JSON: [{"serverId":"…","tools":[{"name":"…","access":"read"|"write"}]}]; a plain string tool name means read); write tools need a writable server and run only after the initiator confirms in the group; adding servers or read tools needs --ack, adding or upgrading write tools needs --ack-write (preview printed, nothing written, exit 2 otherwise); shrinking and --clear are direct
   voxloom [--data-dir PATH] installation shared-skills --installation ID --source ACCOUNT_ID (--all | --skills a,b | --clear) [--ack] [--json]  # lend an account's skill library (all, or named skills) to a DingTalk group via a skill grant; creates or updates it, --clear revokes; a new or widened grant needs --ack (preview printed, exit 2 otherwise)
   voxloom [--data-dir PATH] grant list [--family F] [--audience installation:ID] [--principal account:ID|platform] [--status S] [--json]  # unified capability grants (phase 1: skill family only; mcp and plugin stay on installation group-sharing)
@@ -233,12 +241,11 @@ const HELP = `Usage:
   voxloom my capability-shares list|withdraw --installation ID  # groups that borrow your capabilities (read-only) and withdraw
   voxloom my task show|collaboration|cancel --task ID|reply --task ID --input TEXT|approve|reject --task ID --approval ID [--expected-revision N]
   voxloom [--data-dir PATH] personal recover --user UUID --provider dws [--dry-run] [--json]  # admin uid only; a real run needs the console stopped, --dry-run does not
-  voxloom [--data-dir PATH] personal trace [--task UUID] [--user UUID] [--after N] [--limit N] [--errors] [--json]  # read-only; without --task lists recent trace files, with it prints that task's step trace
-  voxloom [--data-dir PATH] personal intake [--limit N] [--json]  # read-only; recent DingTalk private-task intake rows with reason codes and deliveries, never message text or ids
-  voxloom [--data-dir PATH] personal channel-users list|add --user UUID|remove --user UUID [--json]  # the single-user-phase gate for DingTalk private tasks (channelTaskUsers); empty means closed
-  voxloom [--data-dir PATH] personal channel-access show|set --mode allowlist|bound_users [--json]  # multi-user DingTalk private tasks (design 6A); bound_users needs every hard gate; restart serve and Console after set
-  voxloom [--data-dir PATH] personal local-execution show|set --mode allowed|disabled [--json]  # disabled turns off coding tasks and write-capable conversations under the admin account; restart every instance
-  voxloom [--data-dir PATH] personal task-mode list|approve --account UUID --installation ID|revoke --account UUID --installation ID [--json]  # approve another account's Agent (pins its revision) for private tasks
+  voxloom [--data-dir PATH] personal trace [--task UUID] [--user UUID] [--after N] [--limit N] [--errors] [--json]  # read-only; without --task lists recent trace files, with it prints that task's step trace; --correlation ID prints every trace file of one message (task and installation layouts) and the trace.append_failed counter
+  voxloom [--data-dir PATH] channel inspect <message_id|intake_id|correlation_id|delivery_id> [--json]  # read-only; one timeline: inbox, intake, task, trace steps, outbox rows and per-attempt delivery records (HTTP status, DingTalk code)
+  voxloom [--data-dir PATH] personal intake [--limit N] [--json]  # read-only; recent DingTalk private-task intake rows with reason codes, intake/correlation/delivery ids and deliveries, never message text or sender/conversation ids
+  voxloom [--data-dir PATH] channel users list|enable ID|disable ID [--json]  # the DingTalk task permission of each account (default enabled; the account row is the only source)
+  voxloom [--data-dir PATH] isolation show|set [--mode shared_host|dedicated_executors] [--local-execution allowed|disabled] [--json]  # operator isolation; dedicated_executors applies the technical gates to DingTalk private tasks; restart serve and Console after set
   voxloom [--data-dir PATH] doctor [--deep] [--json]
   voxloom version [--json]
   voxloom update [--check] [--yes] [--url URL] [--family-root PATH] [--set-url URL] [--json]`;
@@ -282,6 +289,21 @@ function parseInvocation(argv: readonly string[]): ParsedInvocation {
   return { paths, command, json, dataDirExplicit: dataDir !== undefined };
 }
 
+/** `--plugin a1,dws:write,github:high`: plugin ids with the level each is asked to be shared at (default read). */
+export function parsePluginSpecs(raw: string): Array<{ pluginId: string; requestedLevel: "read" | "write" | "high" }> {
+  const seen = new Set<string>();
+  const plugins: Array<{ pluginId: string; requestedLevel: "read" | "write" | "high" }> = [];
+  for (const part of raw.split(",").map((item) => item.trim()).filter((item) => item !== "")) {
+    const [pluginId = "", level = "read", ...rest] = part.split(":");
+    if (rest.length > 0 || pluginId === "" || (level !== "read" && level !== "write" && level !== "high")) throw new Error(`--plugin entries are ID[:write|:high], got ${part}`);
+    if (seen.has(pluginId)) throw new Error(`--plugin names ${pluginId} twice`);
+    seen.add(pluginId);
+    plugins.push({ pluginId, requestedLevel: level });
+  }
+  if (plugins.length === 0) throw new Error("--plugin requires at least one plugin id");
+  return plugins;
+}
+
 function integer(options: ParsedOptions, name: string, requiredValue = true): number | null {
   const raw = options.values.get(name);
   if (raw === undefined && !requiredValue) return null;
@@ -311,7 +333,25 @@ const AGENT_CONFIG_OPTIONS = [
   "--max-tool-calls",
   "--workspace-dirs",
   "--mcp-server",
+  "--preset",
 ] as const;
+
+// R13 flags of `agent add|update`: --read-only / --no-read-only (and the --preset kb template, which implies --read-only).
+const AGENT_READ_ONLY_FLAGS = ["--read-only", "--no-read-only"] as const;
+function agentReadOnlyFlag(options: ParsedOptions): boolean | undefined {
+  const on = options.flags.has("--read-only"), off = options.flags.has("--no-read-only");
+  if (on && off) throw new Error("--read-only and --no-read-only cannot be used together");
+  if (on) return true;
+  if (off) return false;
+  return undefined;
+}
+function agentPreset(options: ParsedOptions): "kb" | undefined {
+  const raw = options.values.get("--preset");
+  if (raw === undefined) return undefined;
+  if (raw === "kb") return "kb";
+  if (raw === "general") return undefined;
+  throw new Error("--preset must be kb or general");
+}
 
 // A value rather than a bare flag, so `agent update` can tell "leave it alone"
 // from "turn it off".
@@ -353,30 +393,11 @@ function agentMcpServers(options: ParsedOptions): string[] | undefined {
   return items;
 }
 
-function agentCapabilities(options: ParsedOptions): AgentCapability[] | undefined {
-  const raw = options.values.get("--capabilities");
-  if (raw === undefined) return undefined;
-  const values = raw.split(",").map((item) => item.trim());
-  if (
-    values.length === 0 ||
-    values.some((item) => item !== "assistant" && item !== "coding")
-  ) {
-    throw new Error("--capabilities must contain assistant and/or coding");
+// R11: the Agent no longer has capability packs or a coding execution mode.
+function rejectRemovedAgentOptions(options: ParsedOptions): void {
+  if (options.values.has("--capabilities") || options.values.has("--coding-execution-mode")) {
+    throw new Error("该参数已移除：Agent 不再区分能力包");
   }
-  return values as AgentCapability[];
-}
-
-function agentCodingExecutionMode(
-  options: ParsedOptions,
-): CodingExecutionMode | undefined {
-  const value = options.values.get("--coding-execution-mode");
-  if (value === undefined) return undefined;
-  if (value !== "background" && value !== "foreground") {
-    throw new Error(
-      "--coding-execution-mode must be background or foreground",
-    );
-  }
-  return value;
 }
 
 function agentThinkingEffort(options: ParsedOptions): ThinkingEffort | null | undefined {
@@ -584,12 +605,11 @@ async function agentCommand(
 ): Promise<CliResult> {
   const action = args[0] ?? "";
   if (action === "add") {
-    const options = parseOptions(args.slice(1), AGENT_CONFIG_OPTIONS);
+    const options = parseOptions(args.slice(1), AGENT_CONFIG_OPTIONS, AGENT_READ_ONLY_FLAGS);
     if ((options.values.get("--skills") ?? "").trim() !== "") {
       throw new Error("Create the Agent first, then install its skills and select them with agent update --skills");
     }
-    const capabilities = agentCapabilities(options);
-    const codingExecutionMode = agentCodingExecutionMode(options);
+    rejectRemovedAgentOptions(options);
     const thinkingEffort = agentThinkingEffort(options);
     const limits = agentLimits(options);
     const knowloomKbs = agentKnowloomKbs(options);
@@ -600,14 +620,14 @@ async function agentCommand(
       displayName: required(options, "--name"),
       modelId: required(options, "--model"),
     };
-    const instructions = options.values.get("--instructions");
+    const preset = agentPreset(options);
+    const readOnly = agentReadOnlyFlag(options) ?? (preset === "kb" ? true : undefined);
+    if (readOnly === true) input.readOnly = true;
+    // --preset kb applies the 「知识库问答」 template unless --instructions says otherwise.
+    const instructions = options.values.get("--instructions") ?? (preset === "kb" ? KB_QA_INSTRUCTIONS : undefined);
     if (instructions !== undefined) input.instructions = instructions;
     const memoryModelId = agentMemoryModel(options);
     if (memoryModelId !== undefined) input.memoryModelId = memoryModelId;
-    if (capabilities !== undefined) input.capabilityPacks = capabilities;
-    if (codingExecutionMode !== undefined) {
-      input.codingExecutionMode = codingExecutionMode;
-    }
     if (thinkingEffort !== undefined) input.thinkingEffort = thinkingEffort;
     if (limits !== undefined) input.limits = limits;
     if (knowloomKbs !== undefined) input.knowloomKbs = knowloomKbs;
@@ -647,8 +667,17 @@ async function agentCommand(
       "--agent",
       "--expected-revision",
       ...AGENT_CONFIG_OPTIONS,
-    ], ["--dry-run"]);
+    ], ["--dry-run", ...AGENT_READ_ONLY_FLAGS]);
     const patch: Partial<AgentCreateInput> = {};
+    if (options.values.has("--preset")) throw new Error("--preset applies to agent add only; use --read-only on update");
+    const updateReadOnly = agentReadOnlyFlag(options);
+    if (updateReadOnly !== undefined) {
+      patch.readOnly = updateReadOnly;
+      // Turning read-only on lowers every working directory to read_only in the same write (unless the caller gave the full list).
+      if (updateReadOnly && !options.values.has("--workspace-dirs")) {
+        patch.workspaceDirectories = admin.agent(required(options, "--agent")).workspaceDirectories.map((entry) => ({ ...entry, access: "read_only" as const }));
+      }
+    }
     if (options.values.has("--skills")) {
       const names = (options.values.get("--skills") ?? "").split(",").map((name) => name.trim()).filter(Boolean);
       patch.skills = admin.resolveAgentSkills(required(options, "--agent"), names);
@@ -656,8 +685,7 @@ async function agentCommand(
     const displayName = options.values.get("--name");
     const modelId = options.values.get("--model");
     const instructions = options.values.get("--instructions");
-    const capabilities = agentCapabilities(options);
-    const codingExecutionMode = agentCodingExecutionMode(options);
+    rejectRemovedAgentOptions(options);
     const thinkingEffort = agentThinkingEffort(options);
     const limits = agentLimits(options);
     const knowloomKbs = agentKnowloomKbs(options);
@@ -669,10 +697,6 @@ async function agentCommand(
     const memoryModelId = agentMemoryModel(options);
     if (memoryModelId !== undefined) patch.memoryModelId = memoryModelId;
     if (instructions !== undefined) patch.instructions = instructions;
-    if (capabilities !== undefined) patch.capabilityPacks = capabilities;
-    if (codingExecutionMode !== undefined) {
-      patch.codingExecutionMode = codingExecutionMode;
-    }
     if (thinkingEffort !== undefined) patch.thinkingEffort = thinkingEffort;
     if (limits !== undefined) patch.limits = limits;
     if (knowloomKbs !== undefined) patch.knowloomKbs = knowloomKbs;
@@ -911,48 +935,17 @@ async function channelCommand(
   throw new Error("unknown channel command");
 }
 
-async function codingWorkspaceCommand(
-  admin: AdminService,
-  args: readonly string[],
-  json: boolean,
-): Promise<CliResult> {
-  const action = args[0] ?? "";
-  if (action === "add") {
-    const options = parseOptions(args.slice(1), ["--name", "--path"]);
-    return success(
-      admin.createCodingWorkspace({
-        displayName: required(options, "--name"),
-        rootPath: required(options, "--path"),
-      }),
-      json,
-    );
+const REMOVED_REPOSITORY_OPTION_MESSAGE = "该参数已移除：仓库由 Agent 在工作目录里自行管理";
+
+/** R12: conversation-level repository configuration no longer exists. */
+function rejectRemovedRepositoryOptions(options: ParsedOptions): void {
+  if (
+    options.values.has("--coding-workspace") ||
+    options.values.has("--repositories") ||
+    options.flags.has("--clear-coding-workspace")
+  ) {
+    throw new Error(REMOVED_REPOSITORY_OPTION_MESSAGE);
   }
-  if (action === "list") {
-    parseOptions(args.slice(1), []);
-    return success(admin.listCodingWorkspaces(), json);
-  }
-  if (action === "show") {
-    const options = parseOptions(args.slice(1), ["--coding-workspace"]);
-    return success(
-      admin.codingWorkspace(required(options, "--coding-workspace")),
-      json,
-    );
-  }
-  if (action === "enable" || action === "disable") {
-    const options = parseOptions(args.slice(1), [
-      "--coding-workspace",
-      "--expected-revision",
-    ]);
-    return success(
-      admin.setCodingWorkspaceEnabled(
-        required(options, "--coding-workspace"),
-        action === "enable",
-        integer(options, "--expected-revision")!,
-      ),
-      json,
-    );
-  }
-  throw new Error("unknown coding workspace command");
 }
 
 function robotSecurityOption(options: ParsedOptions, fallback?: RobotSecurityMode): RobotSecurityMode {
@@ -1635,11 +1628,11 @@ async function integrationsCommand(
   const action = args[0] ?? "";
   const withChain = (value: ReturnType<AdminService["integrations"]>) => ({
     ...value,
-    // Order web_search tries (Exa → Brave → keyless); the first is the reported mode.
+    // Order web_search tries (keyless → Exa → Brave); the first is the reported mode.
     webSearchChain: [
+      "keyless",
       ...(value.exaApiKeyConfigured ? ["exa"] : []),
       ...(value.braveApiKeyConfigured ? ["brave"] : []),
-      "keyless",
     ],
   });
   if (action === "show") {
@@ -1685,6 +1678,11 @@ async function configCommand(
       "--agent-call-max-children",
       "--agent-call-max-depth",
       "--web-access",
+      "--dingtalk-auto-provision",
+      "--max-auto-accounts-per-corp",
+      "--git-hosts",
+      "--repo-cache-max-bytes",
+      "--repo-cache-max-age-days",
     ]);
     const knowloomMcpUrl = options.values.get("--knowloom-mcp-url");
     const maxConcurrentInboxText = options.values.get("--max-concurrent-inbox");
@@ -1694,6 +1692,9 @@ async function configCommand(
       webAccessEnabled?: boolean;
       workspaceWriteWithoutSandbox?: boolean;
       agentCallLimits?: { maxChildrenPerTask?: number; maxDepth?: number };
+      dingtalkAutoProvision?: { enabled?: boolean; maxAccountsPerCorp?: number | null };
+      gitHosts?: string[];
+      repoCache?: { maxBytes?: number; maxAgeDays?: number };
     } = {};
     const limitOption = (flag: string, label: string): number | undefined => {
       const text = options.values.get(flag);
@@ -1711,6 +1712,35 @@ async function configCommand(
       };
     }
     if (knowloomMcpUrl !== undefined) patch.knowloomMcpUrl = knowloomMcpUrl;
+    const autoProvision = options.values.get("--dingtalk-auto-provision");
+    const autoCap = options.values.get("--max-auto-accounts-per-corp");
+    if (autoProvision !== undefined || autoCap !== undefined) {
+      if (autoProvision !== undefined && autoProvision !== "on" && autoProvision !== "off") throw new Error("--dingtalk-auto-provision must be on or off");
+      let cap: number | null | undefined;
+      if (autoCap !== undefined) {
+        if (autoCap === "none") cap = null;
+        else {
+          cap = Number(autoCap);
+          if (!/^[0-9]+$/u.test(autoCap) || !Number.isSafeInteger(cap) || cap < 1) throw new Error("--max-auto-accounts-per-corp must be a positive integer or none");
+        }
+      }
+      patch.dingtalkAutoProvision = {
+        ...(autoProvision === undefined ? {} : { enabled: autoProvision === "on" }),
+        ...(cap === undefined ? {} : { maxAccountsPerCorp: cap }),
+      };
+    }
+    const gitHosts = options.values.get("--git-hosts");
+    if (gitHosts !== undefined) {
+      patch.gitHosts = gitHosts.trim() === "default" ? [...DEFAULT_GIT_HOSTS] : gitHosts.split(",").map((host) => host.trim()).filter((host) => host !== "");
+    }
+    const repoCacheBytes = limitOption("--repo-cache-max-bytes", "repo cache max bytes");
+    const repoCacheDays = limitOption("--repo-cache-max-age-days", "repo cache max age days");
+    if (repoCacheBytes !== undefined || repoCacheDays !== undefined) {
+      patch.repoCache = {
+        ...(repoCacheBytes === undefined ? {} : { maxBytes: repoCacheBytes }),
+        ...(repoCacheDays === undefined ? {} : { maxAgeDays: repoCacheDays }),
+      };
+    }
     const webAccess = options.values.get("--web-access");
     if (webAccess !== undefined) {
       if (webAccess !== "true" && webAccess !== "false") throw new Error("--web-access must be true or false");
@@ -1739,7 +1769,7 @@ async function configCommand(
       );
     }
     if (Object.keys(patch).length === 0) {
-      throw new Error("config set requires --knowloom-mcp-url, --max-concurrent-inbox, --web-access, --workspace-write-without-sandbox, --agent-call-max-children or --agent-call-max-depth");
+      throw new Error("config set requires --knowloom-mcp-url, --max-concurrent-inbox, --web-access, --workspace-write-without-sandbox, --agent-call-max-children, --agent-call-max-depth, --dingtalk-auto-provision, --max-auto-accounts-per-corp, --git-hosts, --repo-cache-max-bytes or --repo-cache-max-age-days");
     }
     return success(admin.updateSettings(patch), json);
   }
@@ -2049,13 +2079,8 @@ async function conversationCommand(
       "--repositories",
       "--expected-revision",
     ]);
+    rejectRemovedRepositoryOptions(options);
     const binding = bindingOptions(options, true);
-    if (options.values.has("--repositories")) {
-      if (options.values.has("--coding-workspace")) throw new Error("--repositories conflicts with --coding-workspace");
-      binding.repositoryBindings = parseRepositoryBindings(required(options, "--repositories"));
-    } else if (options.values.has("--coding-workspace")) {
-      binding.codingWorkspaceId = required(options, "--coding-workspace");
-    }
     return success(
       admin.bindInstallation({
         connectionId: required(options, "--connection"),
@@ -2064,8 +2089,6 @@ async function conversationCommand(
         agentRevisionPolicy:
           binding.agentRevisionPolicy ?? "follow_latest",
         pinnedAgentRevision: binding.pinnedAgentRevision ?? null,
-        ...(binding.codingWorkspaceId === undefined ? {} : { codingWorkspaceId: binding.codingWorkspaceId }),
-        ...(binding.repositoryBindings === undefined ? {} : { repositoryBindings: binding.repositoryBindings }),
         dreamTimeOverride: dreamTimeOverrideOption(options) ?? null,
         expectedRevision: integer(options, "--expected-revision", false),
       }),
@@ -2140,7 +2163,8 @@ async function grantCommand(service: GrantAdminService, args: readonly string[],
       const grant = service.create({
         family, principal: required(options, "--principal"), audience: required(options, "--audience"),
         items: grantJson(required(options, "--items"), "--items"), policy: grantJson(options.values.get("--policy"), "--policy"),
-        acknowledged: options.flags.has("--ack") ? [`grant:${family}`] : [],
+        // A skill grant may also need the level keys (P2); --ack means the operator read the preview, so send them all.
+        acknowledged: options.flags.has("--ack") ? (family === "skill" ? ["grant:skill", "grant:skill:write", "grant:skill:high"] : [`grant:${family}`]) : [],
       });
       return success(json ? { grant } : grantLine(grant), json);
     }
@@ -2194,7 +2218,7 @@ async function sharedSkillsCommand(service: GrantAdminService, args: readonly st
     const names = skills === undefined ? [] : [...new Set(skills.split(",").map((name) => name.trim()).filter((name) => name !== ""))];
     if (skills !== undefined && names.length === 0) throw new Error("--skills needs at least one skill name");
     const items = skills === undefined ? [{ kind: "skill_library", all: true }] : names.map((name) => ({ kind: "skill", name }));
-    const acknowledged = options.flags.has("--ack") ? ["grant:skill"] : [];
+    const acknowledged = options.flags.has("--ack") ? ["grant:skill", "grant:skill:write", "grant:skill:high"] : [];
     const grant = existing === undefined
       ? service.create({ family: "skill", principal, audience: `installation:${installation}`, items, acknowledged })
       : service.update(existing.grantId, { items }, existing.revision, acknowledged);
@@ -2248,6 +2272,59 @@ async function installationCommand(
       throw error;
     }
   }
+  if (action === "share-source") {
+    const sub = args[1] ?? "";
+    if (sub === "show") {
+      const options = parseOptions(args.slice(2), ["--installation"]);
+      const installation = admin.installation(required(options, "--installation"));
+      const view = { shareSource: installation.shareSource, pending: pendingShareItems(installation.shareSource), revision: installation.revision };
+      if (json) return success(view, true);
+      const source = installation.shareSource;
+      if (source === null) return success(`nothing shared (revision ${installation.revision})`, false);
+      const lines = [`source: ${source.accountId ?? "host scope"} (revision ${installation.revision})`];
+      for (const plugin of source.plugins) lines.push(`plugin ${plugin.pluginId}: confirmed ${plugin.confirmedLevel}${plugin.requestedLevel === undefined ? "" : ` requested ${plugin.requestedLevel}`}`);
+      for (const entry of source.mcp) for (const tool of entry.tools) {
+        lines.push(`mcp ${entry.serverId}/${tool.name}: judged ${tool.level} requested ${tool.requestedLevel} confirmed ${tool.confirmedLevel}${tool.requestedLevel !== tool.confirmedLevel ? " (pending source confirmation)" : ""}`);
+      }
+      return success(lines.join("\n"), false);
+    }
+    if (sub !== "set" && sub !== "clear") throw new Error("installation share-source requires set, clear or show");
+    const options = parseOptions(args.slice(2), sub === "set" ? ["--installation", "--share-source", "--source", "--plugin", "--expected-revision"] : ["--installation", "--expected-revision"], ["--ack", "--ack-write", "--ack-high"]);
+    let shareSource: unknown = null;
+    if (sub === "set") {
+      const rawJson = options.values.get("--share-source");
+      const rawPlugins = options.values.get("--plugin");
+      if (rawJson === undefined && rawPlugins === undefined) throw new Error("pass --share-source JSON and/or --plugin");
+      let base: Record<string, unknown>;
+      if (rawJson !== undefined) {
+        try { base = JSON.parse(rawJson) as Record<string, unknown>; } catch { throw new Error("--share-source must be valid JSON"); }
+        if (typeof base !== "object" || base === null || Array.isArray(base)) throw new Error("--share-source must be a JSON object");
+      } else {
+        // Plugins alone: keep the current source and MCP tools, replace the plugin list.
+        const current = admin.installation(required(options, "--installation")).shareSource;
+        base = { accountId: current?.accountId ?? null, ...(current?.sharedOnly === true ? { sharedOnly: true } : {}),
+          mcp: (current?.mcp ?? []).map((entry) => ({ serverId: entry.serverId, tools: entry.tools.map((tool) => ({ name: tool.name, requestedLevel: tool.requestedLevel })) })) };
+      }
+      const source = options.values.get("--source");
+      if (source !== undefined) base.accountId = source === "" ? null : source;
+      if (rawPlugins !== undefined) base.plugins = parsePluginSpecs(rawPlugins);
+      shareSource = base;
+    }
+    try {
+      const updated = await admin.setInstallationShareSource(required(options, "--installation"), {
+        shareSource,
+        expectedRevision: integer(options, "--expected-revision")!,
+        acknowledged: [...(options.flags.has("--ack") ? ["account_share", "group_share"] : []), ...(options.flags.has("--ack-write") ? ["group_share_write"] : []), ...(options.flags.has("--ack-high") ? ["group_share_high"] : [])],
+      });
+      return success(updated, json);
+    } catch (error) {
+      if (error instanceof AdminSharedMcpConfirmationError) {
+        const flag = error.details.changes.includes("group_share_high") ? "--ack-high" : error.details.changes.includes("group_share_write") ? "--ack-write" : "--ack";
+        return { code: 2, stdout: "", stderr: `${error.details.preview}\n需要确认：加上 ${flag} 重新执行以启用共享。\n` };
+      }
+      throw error;
+    }
+  }
   if (action === "shared-mcp") {
     const options = parseOptions(args.slice(1), ["--installation", "--servers", "--expected-revision"], ["--clear", "--ack", "--ack-write"]);
     const clear = options.flags.has("--clear");
@@ -2292,17 +2369,19 @@ async function installationCommand(
   if (action === "web-access") {
     const options = parseOptions(args.slice(1), [
       "--installation",
+      "--mode",
       "--enabled",
       "--expected-revision",
     ]);
-    const enabled = required(options, "--enabled");
-    if (enabled !== "true" && enabled !== "false") {
-      throw new Error("--enabled must be true or false");
-    }
+    const mode = options.values.get("--mode");
+    const legacy = options.values.get("--enabled");
+    if ((mode === undefined) === (legacy === undefined)) throw new Error("installation web-access requires exactly one of --mode inherit|on|off or --enabled true|false");
+    if (mode !== undefined && mode !== "inherit" && mode !== "on" && mode !== "off") throw new Error("--mode must be inherit, on or off");
+    if (legacy !== undefined && legacy !== "true" && legacy !== "false") throw new Error("--enabled must be true or false");
     return success(
       admin.setInstallationWebAccess(
         required(options, "--installation"),
-        enabled === "true",
+        mode ?? (legacy === "true" ? "on" : "off"),
         integer(options, "--expected-revision")!,
       ),
       json,
@@ -2323,24 +2402,8 @@ async function installationCommand(
       ],
       ["--clear-coding-workspace"],
     );
-    if (
-      options.flags.has("--clear-coding-workspace") &&
-      options.values.has("--coding-workspace")
-    ) {
-      throw new Error("--coding-workspace conflicts with --clear-coding-workspace");
-    }
+    rejectRemovedRepositoryOptions(options);
     const binding = bindingOptions(options, false);
-    if (options.values.has("--repositories")) {
-      if (options.values.has("--coding-workspace") || options.flags.has("--clear-coding-workspace")) {
-        throw new Error("--repositories conflicts with --coding-workspace and --clear-coding-workspace");
-      }
-      binding.repositoryBindings = parseRepositoryBindings(required(options, "--repositories"));
-    }
-    if (options.flags.has("--clear-coding-workspace")) {
-      binding.codingWorkspaceId = null;
-    } else if (options.values.has("--coding-workspace")) {
-      binding.codingWorkspaceId = options.values.get("--coding-workspace")!;
-    }
     const dreamTimeOverride = dreamTimeOverrideOption(options);
     if (dreamTimeOverride !== undefined) {
       binding.dreamTimeOverride = dreamTimeOverride;
@@ -2889,6 +2952,35 @@ async function codingCommand(
   return report.matches ? rendered : { ...rendered, code: 1 };
 }
 
+// Commands whose whole surface belongs to one non-main-line feature.
+function cliCommandFeatures(command: string, args: readonly string[]): Feature[] {
+  // R11: the coding pipeline owns the coding task, repository workspace, node, pool, job and lease groups.
+  if (command === "coding") return ["coding-pipeline"];
+  if (command === "job" || command === "lease" || command === "node" || command === "workspace-pool") return ["routines", "coding-pipeline"];
+  const single = cliCommandFeature(command, args);
+  return single === undefined ? [] : [single];
+}
+
+function cliCommandFeature(command: string, args: readonly string[]): Feature | undefined {
+  if (command === "routine" || command === "tick") {
+    return "routines";
+  }
+  if (command === "announcement") return "announcements";
+  // R13: candidates, forget, digests, actions and member settings are the group-memory feature; KB search/import/sources are not.
+  if (command === "knowledge" && ["candidate", "forget", "forget-report", "member-setting", "action", "digest"].includes(args[0] ?? "")) return "group-memory";
+  if ((command === "conversation" || command === "group") && (args[0] === "memory-steward" || args[0] === "memory-prompts")) return "group-memory";
+  if (command === "my" && args[0] === "team") return "teams";
+  const flags = args.filter((arg) => arg.startsWith("--"));
+  if (command === "integrations" && flags.some((flag) => flag.startsWith("--qca-"))) return "qca";
+  if (command === "channel" && args[0] === "add") {
+    const provider = args[args.indexOf("--provider") + 1];
+    if (args.includes("--provider") && provider !== undefined && !providerEnabled(provider)) {
+      return provider === "feishu" ? "channel:feishu" : provider === "pzone" ? "channel:pzone" : provider === "chat" ? "channel:chat" : "channel:board";
+    }
+  }
+  return undefined;
+}
+
 export async function runCli(
   argv: readonly string[],
   seams: { announcementDraft?: AnnouncementDraftPort } = {},
@@ -2912,10 +3004,15 @@ export async function runCli(
             sourceDirty: BUILD_INFO.voxloomSourceDirty,
             runtimeRevision: BUILD_INFO.runtimeSourceRevision,
             runtimeDirty: BUILD_INFO.runtimeSourceDirty,
+            features: enabledFeatures(),
           }
-          : `voxloom ${BUILD_INFO.version}${compiled ? " (self-contained)" : ""}`,
+          : `voxloom ${BUILD_INFO.version}${compiled ? " (self-contained)" : ""}\nfeatures: ${describeFeatures()}`,
         invocation.json,
       );
+    }
+    const gatedFeature = cliCommandFeatures(command, args).find((feature) => !featureEnabled(feature));
+    if (gatedFeature !== undefined) {
+      return { code: 2, stdout: "", stderr: FEATURE_DISABLED_MESSAGE };
     }
     if (command === "platform-models") {
       if (!["migrate","release-session-defaults"].includes(args[0]??"")) throw new Error("unknown platform-models command");
@@ -2968,11 +3065,39 @@ export async function runCli(
         stderr: "",
       };
     }
+    if (command === "channel" && args[0] === "inspect") {
+      // Read-only like `personal intake`: creates nothing, so it runs before the mkdir below.
+      const reference = args[1];
+      if (reference === undefined || reference.startsWith("--")) throw new Error("usage: channel inspect <message_id|intake_id|correlation_id|delivery_id> [--json]");
+      const { runChannelInspect, renderChannelInspect } = await import("./accounts/personal-tools/channel-cli.ts");
+      const report = runChannelInspect({ root: invocation.paths.root, registryDb: invocation.paths.registryDb, reference });
+      return success(invocation.json ? report : renderChannelInspect(report), invocation.json);
+    }
+    if (command === "channel" && args[0] === "users") {
+      const action = args[1];
+      if (action !== "list" && action !== "enable" && action !== "disable") throw new Error("usage: channel users list|enable ID|disable ID");
+      const { runChannelUsers, renderChannelUsers } = await import("./accounts/personal-tools/channel-cli.ts");
+      const report = runChannelUsers({ paths: invocation.paths, action, user: args[2] });
+      return success(invocation.json ? report : renderChannelUsers(report), invocation.json);
+    }
+    if (command === "isolation") {
+      const action = args[0];
+      if (action !== "show" && action !== "set") throw new Error("usage: isolation show|set [--mode shared_host|dedicated_executors] [--local-execution allowed|disabled]");
+      const options = parseOptions(args.slice(1), ["--mode", "--local-execution"], []);
+      const { runIsolation, renderIsolation } = await import("./accounts/personal-tools/isolation-cli.ts");
+      const report = runIsolation({ paths: invocation.paths, action, mode: options.values.get("--mode"), localExecution: options.values.get("--local-execution") });
+      return success(invocation.json ? report : renderIsolation(report), invocation.json);
+    }
     if (command === "personal") {
       // Before the mkdir below: recover (notably --dry-run) and trace must not create a missing data directory.
       if (args[0] === "trace") {
-        const options = parseOptions(args.slice(1), ["--task", "--user", "--after", "--limit"], ["--errors"]);
-        const { runPersonalTrace, renderPersonalTrace } = await import("./trace/trace-cli.ts");
+        const options = parseOptions(args.slice(1), ["--task", "--user", "--after", "--limit", "--correlation"], ["--errors"]);
+        const { runPersonalTrace, renderPersonalTrace, runPersonalTraceByCorrelation, renderCorrelationTrace } = await import("./trace/trace-cli.ts");
+        const correlation = options.values.get("--correlation");
+        if (correlation !== undefined) {
+          const report = runPersonalTraceByCorrelation({ root: invocation.paths.root, correlationId: correlation, errorsOnly: options.flags.has("--errors") });
+          return success(invocation.json ? report : renderCorrelationTrace(report), invocation.json);
+        }
         const report = runPersonalTrace({
           root: invocation.paths.root, taskId: options.values.get("--task"), userId: options.values.get("--user"),
           after: integer(options, "--after", false) ?? undefined, limit: integer(options, "--limit", false) ?? undefined,
@@ -2985,37 +3110,6 @@ export async function runCli(
         const { runPersonalIntake, renderPersonalIntake } = await import("./accounts/personal-tools/channel-cli.ts");
         const report = runPersonalIntake({ root: invocation.paths.root, limit: integer(options, "--limit", false) ?? undefined });
         return success(invocation.json ? report : renderPersonalIntake(report), invocation.json);
-      }
-      if (args[0] === "channel-users") {
-        const action = args[1];
-        if (action !== "list" && action !== "add" && action !== "remove") throw new Error("usage: personal channel-users list|add --user UUID|remove --user UUID");
-        const options = parseOptions(args.slice(2), ["--user"], []);
-        const { runChannelUsers, renderChannelUsers } = await import("./accounts/personal-tools/channel-cli.ts");
-        const report = runChannelUsers({ paths: invocation.paths, action, user: options.values.get("--user") });
-        return success(invocation.json ? report : renderChannelUsers(report), invocation.json);
-      }
-      if (args[0] === "channel-access" || args[0] === "local-execution") {
-        const access = args[0] === "channel-access";
-        const action = args[1];
-        if (action !== "show" && action !== "set") throw new Error(`usage: personal ${args[0]} show|set --mode ${access ? "allowlist|bound_users" : "allowed|disabled"}`);
-        const options = parseOptions(args.slice(2), ["--mode"], []);
-        const mod = await import("./accounts/personal-tools/channel-access-cli.ts");
-        const mode = options.values.get("--mode");
-        if (action === "set" && mode === undefined) throw new Error("--mode is required for set");
-        if (access) {
-          const report = mod.runChannelAccess({ paths: invocation.paths, action, mode });
-          return success(invocation.json ? report : mod.renderChannelAccess(report), invocation.json);
-        }
-        const report = mod.runLocalExecution({ paths: invocation.paths, action, mode });
-        return success(invocation.json ? report : mod.renderLocalExecution(report), invocation.json);
-      }
-      if (args[0] === "task-mode") {
-        const action = args[1];
-        if (action !== "list" && action !== "approve" && action !== "revoke") throw new Error("usage: personal task-mode list|approve --account UUID --installation ID|revoke --account UUID --installation ID");
-        const options = parseOptions(args.slice(2), ["--account", "--installation"], []);
-        const mod = await import("./accounts/personal-tools/channel-access-cli.ts");
-        const report = mod.runTaskMode({ paths: invocation.paths, action, account: options.values.get("--account"), installation: options.values.get("--installation") });
-        return success(invocation.json ? report : mod.renderTaskMode(report), invocation.json);
       }
       if (args[0] !== "recover") throw new Error("unknown personal command");
       const options = parseOptions(args.slice(1), ["--user", "--provider"], ["--dry-run"]);
@@ -3038,6 +3132,7 @@ export async function runCli(
     }
     mkdirSync(invocation.paths.root, { recursive: true });
     if (command === "serve" || command === "app") {
+      installRootProcessLogging(invocation.paths);
       const application = command === "app";
       const options = parseOptions(
         args,
@@ -3065,6 +3160,7 @@ export async function runCli(
       return success(application ? "VoxLoom app stopped" : "VoxLoom stopped", false);
     }
     if (command === "console") {
+      installRootProcessLogging(invocation.paths);
       const options = parseOptions(args, ["--port", "--host", "--public-origin"]);
       const hostname = options.values.get("--host");
       const publicOrigin = options.values.get("--public-origin");
@@ -3107,6 +3203,15 @@ export async function runCli(
         list: () => { throw new Error("not supported in the CLI"); },
         tools: async (owner, serverId) => (await sharedHost()).tools(owner, serverId),
       },
+      // A pending shared write asks its source account in DingTalk (through the ledger; no sign-in link without a Console origin).
+      shareNotice: createShareNotice({
+        conversationName: (item) => registry.getDiscovered(item.connectionId, item.conversationId)?.displayName ?? item.conversationId,
+        identities: (accountId) => staffIdentitiesOf(registry.accounts().dingtalkBindings(), accountId),
+        notify: (identity, key, text) => {
+          let ledger: ChannelTaskLedger | null = null;
+          try { ledger = ChannelTaskLedger.open(invocation.paths.root); return ledgerIdentityNotify(ledger)(identity, key, text); } catch { return false; } finally { try { ledger?.close(); } catch { /* best effort */ } }
+        },
+      }),
       groupSharing: {
         accountEnabled: (id) => registry.accounts().getUser(id)?.enabled === true,
         displayName: (id) => registry.accounts().getUser(id)?.displayName ?? null,
@@ -3143,9 +3248,6 @@ export async function runCli(
       }
       if (command === "connect") {
         return await connectCommand(invocation.paths, registry, admin, args, invocation.json);
-      }
-      if (command === "coding-workspace") {
-        return await codingWorkspaceCommand(admin, args, invocation.json);
       }
       if (command === "node") {
         return await nodeCommand(admin, args, invocation.json);
@@ -3247,7 +3349,7 @@ export async function runCli(
       }
       if (command === "installation" && args[0] === "shared-skills") {
         const grants = GrantStore.open(invocation.paths.root);
-        try { return await sharedSkillsCommand(new GrantAdminService(grants, registry), args.slice(1), invocation.json); } finally { grants.close(); }
+        try { return await sharedSkillsCommand(new GrantAdminService(grants, registry, skillGrantLevelsAt(invocation.paths.root)), args.slice(1), invocation.json); } finally { grants.close(); }
       }
       if (command === "installation") {
         return await installationCommand(admin, args, invocation.json);
@@ -3257,7 +3359,7 @@ export async function runCli(
       }
       if (command === "grant") {
         const grants = GrantStore.open(invocation.paths.root);
-        try { return await grantCommand(new GrantAdminService(grants, registry), args, invocation.json); } finally { grants.close(); }
+        try { return await grantCommand(new GrantAdminService(grants, registry, skillGrantLevelsAt(invocation.paths.root)), args, invocation.json); } finally { grants.close(); }
       }
       if (command === "mcp") return await (await import("./mcp/cli.ts")).mcpCommand(invocation.paths, credentials, args, invocation.json);
       if (command === "knowledge" && args[0] === "source") {
@@ -3305,6 +3407,19 @@ export async function runCli(
       stderr: String(redact(error instanceof Error ? error.message : String(error), knownSecrets)),
     };
   }
+}
+
+/**
+ * The root process's logging: structured lines and console output are mirrored into `logs/voxloom.log`, and the console redacts
+ * every stored credential value plus VoxLoom token shapes. The mirror goes first so the redacting console wraps it.
+ */
+function installRootProcessLogging(paths: VoxLoomPaths): void {
+  installProcessLogMirror(paths.root);
+  const secrets = (): string[] => { try { return CredentialStore.open(paths.credentialsFile).secretValues(); } catch { return []; } };
+  installRedactingConsole(secrets());
+  // Credentials added while the process runs (an MCP token pasted in the Console) are picked up within a minute.
+  const timer = setInterval(() => installRedactingConsole(secrets()), 60_000);
+  (timer as { unref?: () => void }).unref?.();
 }
 
 export { HELP as CLI_HELP };

@@ -54,3 +54,28 @@ test("sharedMcpInstruction lists read and write groups and explains the confirma
   expect(readOnly).toContain("写操作（需发起人在群里确认）：（无）");
   expect(readOnly).not.toContain("submit_order");
 });
+
+test("three groups: read / write (needs confirmation) / high-risk with reasons; a high tool never appears under write", async () => {
+  const { sharedMcpInstruction } = await import("../src/executor/mcp-mount.ts");
+  const servers: McpRunGrant["servers"] = [{
+    serverId: "quotes", label: "Quotes", readOnly: false, more: 0,
+    tools: [
+      { name: "get_quote", tier: "read", level: "read" }, { name: "submit_order", tier: "write", level: "write" },
+      { name: "wipe_all", tier: "write", level: "high", reason: "destructive" }, { name: "send_mail", tier: "write", level: "high", reason: "external_send" },
+    ],
+  }];
+  const text = mcpMountInstruction(grant(servers));
+  expect(text).toContain("  只读：quotes__get_quote");
+  expect(text).toContain("  写操作（需钉钉确认）：quotes__submit_order\n");
+  expect(text).toContain("  高风险（需钉钉逐次确认，原因）：quotes__wipe_all（破坏性）、quotes__send_mail（对外发送）");
+  expect(text).toContain("高风险工具（破坏性或对外发送）同样会暂停，且每次调用都要单独确认");
+  const shared = sharedMcpInstruction(grant(servers)).split("\n");
+  expect(shared).toContain("写操作（需发起人在群里确认）：quotes__submit_order");
+  expect(shared).toContain("高风险（需发起人在群里逐次确认，原因）：quotes__wipe_all（破坏性）、quotes__send_mail（对外发送）");
+  // a read-only server shows no write or high group; tools without a level follow their tier; truncation closes the last group
+  expect(mcpMountInstruction(grant([{ serverId: "n", label: "N", readOnly: true, tools: [{ name: "s", tier: "read" }], more: 0 }]))).not.toContain("高风险（");
+  const truncated = mcpMountInstruction(grant([{ ...servers[0]!, more: 5 }]));
+  expect(truncated).toContain("quotes__send_mail（对外发送）…等 5 个");
+  expect(truncated).not.toContain("quotes__submit_order…等");
+  expect(mcpRunGrantSchema.safeParse({ url: "http://127.0.0.1:4000/mcp", token: "A".repeat(43), servers: [{ serverId: "q", label: "Q", readOnly: false, tools: [{ name: "x", tier: "write", level: "critical" }] }] }).success).toBe(false);
+});

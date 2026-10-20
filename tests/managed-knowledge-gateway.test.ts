@@ -44,9 +44,8 @@ async function fixture() {
   });
   cleanups.push(() => parent.stop());
   const accounts = registry.accounts();
-  const invitation = accounts.createInvitation({ maxUses: 2 });
-  const alice = await accounts.register({ username: "alice", displayName: "Same name", password: "Disposable-password-123", invitationCode: invitation.code });
-  const bob = await accounts.register({ username: "bobby", displayName: "Same name", password: "Disposable-password-123", invitationCode: invitation.code });
+  const alice = await accounts.register({ username: "alice", displayName: "Same name", password: "Disposable-password-123" });
+  const bob = await accounts.register({ username: "bobby", displayName: "Same name", password: "Disposable-password-123" });
   const managedCalls: Seen[] = [];
   const supervisorCalls: Seen[] = [];
   let managedReply: (seen: Seen) => Response | Promise<Response> = () => Response.json({ kbs: [] });

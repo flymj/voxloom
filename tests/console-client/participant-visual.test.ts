@@ -37,42 +37,38 @@ describe("participant shell structure", () => {
     expect(counts.some((count: any) => count.parentNode.parentNode === nav && count.parentNode.textContent.startsWith("我的任务") && count.textContent === "2，2 件待处理")).toBe(true);
     for (const name of ["brand", "workspace-label", "rail-help", "rail-person"]) expect(within(first(sidebar, name), "sidebar"), name).toBe(true);
     expect(first(sidebar, "brand").querySelectorAll("*").filter((n: any) => hasClass(n.parentNode, "brand-symbol")).length).toBe(3);
-    expect(childOf(first(sidebar, "avatar"), "rail-person")).toBe(true);
+    expect(within(first(sidebar, "avatar"), "rail-person")).toBe(true);
     expect(byClass(h.root, "topbar").length).toBe(1);
     expect(byClass(first(h.root, "topbar"), "breadcrumbs").length).toBe(1);
   });
 });
 
 describe("home structure", () => {
-  test("page > page-head + home-grid(picker: pick-list > pick-service, compose: composer) + home-recent > recent-list > recent-row", async () => {
+  test("page > page head + compose row(select, textarea, 开始) + body(需要你处理 | 最近任务 > recent-list > recent-row)", async () => {
     const handler = async (path: string) => {
       if (path === "/api/auth/v1/agents") return agentList;
-      if (path === "/api/auth/v1/personal-tasks?limit=5") return [task(ids[0]!, "completed", { result: { text: "r", completedAt: Date.now() } })];
+      if (path === "/api/auth/v1/personal-tasks?limit=30") return [task(ids[0]!, "completed", { result: { text: "r", completedAt: Date.now() } }), task(ids[1]!, "waiting_for_input", { attention: "reply", question: "Q?" })];
+      if (path === "/api/auth/v1/personal-tasks?limit=20&filter=attention") return [task(ids[1]!, "waiting_for_input", { attention: "reply", question: "Q?" })];
       throw new Error("unexpected " + path);
     };
     const h = await featureHarness("./features/home/index.ts", "createHomePage", handler, false, [], owner);
     await h.page.refresh(); await flush();
     const page = h.page.node;
-    expect(hasClass(page, "page") && hasClass(page, "participant-home")).toBe(true);
-    expect(childOf(first(page, "page-head"), "page")).toBe(true);
-    expect(first(page, "page-head").querySelectorAll("h1").length).toBe(1);
-    const grid = first(page, "home-grid"); expect(grid.parentNode).toBe(page);
-    expect(childOf(first(page, "home-picker"), "home-grid")).toBe(true);
-    expect(childOf(first(page, "home-compose"), "home-grid")).toBe(true);
-    const list = first(first(page, "home-picker"), "pick-list");
-    const cards = byClass(list, "pick-service");
-    expect(cards.length).toBe(1); expect(cards[0].parentNode.parentNode).toBe(list);
-    for (const part of ["agent-portrait", "pick-name", "pick-intro"]) expect(within(first(cards[0], part), "pick-service"), part).toBe(true);
-    expect(cards[0].querySelectorAll("input").filter((n: any) => n.type === "radio").length).toBe(1);
-    const composer = first(first(page, "home-compose"), "composer");
-    expect(composer.querySelectorAll("textarea").length).toBe(1);
-    expect(childOf(first(composer, "composer-bottom"), "composer")).toBe(true);
-    const recent = first(page, "home-recent");
-    expect(childOf(first(recent, "recent-list"), "home-recent")).toBe(true);
-    const row = first(recent, "recent-row"); expect(childOf(row, "recent-list")).toBe(true);
-    for (const part of ["recent-title", "recent-agent", "badge", "recent-time"]) expect(childOf(first(row, part), "recent-row"), part).toBe(true);
-    // home-recent sits outside the picker/composer grid, below it.
-    expect(within(recent, "home-grid")).toBe(false);
+    expect(hasClass(page, "vl-page") && hasClass(page, "participant-home")).toBe(true);
+    expect(childOf(first(page, "vl-page-head"), "vl-page")).toBe(true);
+    expect(first(page, "vl-page-head").querySelectorAll("h1").length).toBe(1);
+    const compose = first(page, "vh-compose"), row = first(compose, "vh-composer");
+    expect(row.children.map((n: any) => n.tagName.toLowerCase())).toEqual(["select", "textarea", "button"]);
+    expect(page.children.indexOf(compose)).toBeLessThan(page.children.indexOf(first(page, "vh-body")));
+    const body = first(page, "vh-body");
+    expect(childOf(first(body, "vh-needs"), "vh-body")).toBe(true); expect(childOf(first(body, "vh-recent"), "vh-body")).toBe(true);
+    const need = first(first(body, "vh-needs"), "vh-need-row");
+    for (const part of ["vh-need-copy", "vh-need-actions"]) expect(childOf(first(need, part), "vh-need-row"), part).toBe(true);
+    const recent = first(body, "vh-recent");
+    expect(childOf(first(recent, "recent-list"), "vh-recent")).toBe(true);
+    const item = first(recent, "recent-row"); expect(childOf(item, "recent-list")).toBe(true);
+    for (const part of ["recent-title", "vl-badge", "recent-time"]) expect(childOf(first(item, part), "recent-row"), part).toBe(true);
+    expect(byClass(page, "pick-service").length).toBe(0);
   });
 });
 
@@ -92,29 +88,27 @@ async function openTasks(tasks: any[], taskId?: string) {
 }
 
 describe("tasks structure", () => {
-  test("page-head, notice, task-workspace > task-list(tools + table-head + task-rows) + detail", async () => {
+  test("page head, then master-detail: table(filter bar + sticky head + rows) in the list pane, detail in its own scrolling pane", async () => {
     const h = await openTasks([task(ids[0]!, "waiting_for_input", { attention: "reply", question: "Which project?" }), task(ids[2]!, "completed", { result: { text: "结果正文", completedAt: Date.now() } })], ids[0]);
     const page = h.page.node;
-    expect(hasClass(page, "page") && hasClass(page, "participant-tasks")).toBe(true);
-    expect(childOf(first(page, "page-head"), "page")).toBe(true);
-    const notice = first(page, "notice"); expect(notice.querySelectorAll("svg").length).toBeGreaterThan(0); expect(byClass(notice, "text-btn").length).toBeGreaterThan(0);
-    const tools = first(page, "task-tools");
-    const filters = first(tools, "filters"); expect(filters.querySelectorAll("button").length).toBeGreaterThanOrEqual(4);
-    expect(filters.querySelectorAll("button").some((b: any) => hasClass(b, "active"))).toBe(true);
-    expect(byClass(filters, "count").length).toBeGreaterThan(0);
-    expect(childOf(first(tools, "search"), "task-tools")).toBe(true);
-    const workspace = first(page, "task-workspace");
-    const list = first(workspace, "task-list"), detail = first(workspace, "detail");
-    expect(list.parentNode).toBe(workspace); expect(detail.parentNode).toBe(workspace);
-    expect(tools.parentNode).toBe(list);
-    expect(workspace.children.indexOf(list)).toBeLessThan(workspace.children.indexOf(detail));
-    expect(childOf(first(list, "table-head"), "task-list")).toBe(true);
-    const rows = byClass(list, "task-row"); expect(rows.length).toBe(2);
-    for (const row of rows) { expect(within(row, "task-list")).toBe(true); expect(within(first(row, "task-row-title"), "task-row")).toBe(true); expect(within(first(row, "time"), "task-row")).toBe(true); }
-    expect(rows.filter((row: any) => hasClass(row, "active")).length).toBe(1);
-    // detail: top (badge + id), title, tabs, body
+    expect(hasClass(page, "vl-page") && hasClass(page, "participant-tasks")).toBe(true);
+    expect(childOf(first(page, "vl-page-head"), "vl-page")).toBe(true);
+    const md = first(page, "vl-md"); expect(md.parentNode).toBe(page);
+    const listPane = first(md, "vl-md-list"), detailPane = first(md, "vl-md-detail");
+    expect(md.children.indexOf(listPane)).toBeLessThan(md.children.indexOf(detailPane));
+    expect(hasClass(detailPane, "vl-scroll")).toBe(true);
+    const table = first(listPane, "vl-table"), bar = first(table, "vl-filterbar");
+    expect(childOf(bar, "vl-table")).toBe(true);
+    expect(bar.querySelectorAll("select").length).toBe(3); expect(bar.querySelectorAll("input").length).toBe(1);
+    expect(hasClass(first(table, "vl-table-scroll"), "vl-scroll")).toBe(true);
+    expect(first(table, "vl-thead-sticky").tagName.toLowerCase()).toBe("thead");
+    const rows = byClass(table, "vl-row"); expect(rows.length).toBe(2);
+    for (const row of rows) { expect(row.querySelectorAll("td").length).toBe(5); expect(row.querySelectorAll(".vl-badge").length).toBe(1); }
+    expect(rows.filter((row: any) => hasClass(row, "selected")).length).toBe(1);
+    const detail = first(detailPane, "detail");
     expect(childOf(first(detail, "detail-top"), "detail")).toBe(true);
     expect(within(first(first(detail, "detail-top"), "badge"), "detail-top")).toBe(true);
+    const attention = byClass(first(detail, "detail-top"), "vl-badge-warn"); expect(attention.map((n: any) => n.textContent)).toContain("需要你处理");
     const tabs = first(detail, "detail-tabs"); expect(tabs.tagName.toLowerCase()).toBe("div"); expect(tabs.getAttribute("role")).toBe("tablist");
     expect(tabs.querySelectorAll("button").map((b: any) => b.textContent)).toEqual(["任务与结果", "执行过程", "Telemetry"]);
     expect(hasClass(tabs.querySelectorAll("button")[0], "active")).toBe(true);
@@ -147,38 +141,29 @@ describe("tasks structure", () => {
     const running = await openTasks([task(ids[1]!, "running")], ids[1]);
     expect(childOf(first(running.page.node, "running"), "task-body")).toBe(true);
     const empty = await openTasks([]);
-    expect(byClass(empty.page.node, "first-use").length + byClass(empty.page.node, "list-empty").length).toBeGreaterThan(0);
-    expect(byClass(empty.page.node, "task-row").length).toBe(0);
+    expect(byClass(empty.page.node, "vl-empty").length + byClass(empty.page.node, "list-empty").length).toBeGreaterThan(0);
+    expect(byClass(empty.page.node, "vl-row").length).toBe(0);
   });
 });
 
 describe("account structure", () => {
-  test("page > page-head + account-layout > account-main(identity, sections, account-row, advanced) + account-aside", async () => {
+  test("page > shell head + identity line + Key table section + DingTalk identities section (no layout columns, no advanced block)", async () => {
     const h = await featureHarness("./features/personal-account/index.ts", "createPersonalAccountPage", async (path: string) => {
-      if (path === "/integrations") return { qcaEndpoint: "https://qca.test", qcaTokenConfigured: true, exaApiKeyConfigured: false, braveApiKeyConfigured: false };
       if (path === "/api/auth/v1/tokens") return { tokens: [] };
-      if (path === "/api/auth/v1/personal-accounts") return ["a1", "dws"].map(provider => ({ provider, generation: 2, state: "not_connected", identity: null, checkedAt: null, capabilities: (provider === "a1" ? ["a1", "acode"] : ["dws"]).map(id => ({ id, ready: false, reason: null })) }));
-      if (path === "/api/auth/v1/dingtalk") return { challenge: null, bindings: [] };
+      if (path === "/api/auth/v1/dingtalk") return { bindings: [], robots: [] };
       throw new Error("unexpected " + path);
     });
     await h.page.refresh(); await flush();
     const page = h.page.node;
     expect(hasClass(page, "page") && hasClass(page, "participant-account")).toBe(true);
-    expect(childOf(first(page, "page-head"), "page")).toBe(true);
-    const layout = first(page, "account-layout");
-    const main = first(layout, "account-main"), aside = first(layout, "account-aside");
-    expect(main.parentNode).toBe(layout); expect(aside.parentNode).toBe(layout);
-    expect(layout.children.indexOf(main)).toBeLessThan(layout.children.indexOf(aside));
-    expect(childOf(first(main, "account-identity"), "account-main")).toBe(true);
-    expect(within(first(first(main, "account-identity"), "avatar"), "account-identity")).toBe(true);
-    expect(byClass(main, "section-head").length).toBeGreaterThan(0);
-    const rows = byClass(main, "account-row"); expect(rows.length).toBeGreaterThan(0);
-    for (const row of rows) for (const part of ["account-icon", "account-copy", "account-state", "account-action"]) expect(childOf(first(row, part), "account-row"), part).toBe(true);
-    const advanced = first(main, "account-advanced");
-    expect(advanced.tagName.toLowerCase()).toBe("details"); expect(advanced.children[0].tagName.toLowerCase()).toBe("summary");
-    expect(byClass(aside, "account-note").length + aside.querySelectorAll("p").length).toBeGreaterThan(0);
+    expect(childOf(first(page, "vl-page-head"), "page")).toBe(true);
+    const identity = first(page, "account-identity");
+    expect(childOf(identity, "page")).toBe(true); expect(within(first(identity, "avatar"), "account-identity")).toBe(true);
+    const keys = h.byId("personal-access-keys"), binding = h.byId("dingtalk-identities");
+    expect(page.children.indexOf(identity)).toBeLessThan(page.children.indexOf(keys));
+    expect(binding.textContent).toContain("关联已有帐号");
     // the old owner-account layout is gone
-    for (const dead of ["personal-account-layout", "personal-account-main", "personal-account-aside"]) expect(byClass(page, dead).length).toBe(0);
+    for (const dead of ["account-layout", "account-main", "account-aside", "account-advanced", "personal-account-layout"]) expect(byClass(page, dead).length).toBe(0);
   });
 });
 

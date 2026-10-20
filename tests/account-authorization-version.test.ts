@@ -91,18 +91,15 @@ test("rolled-back authorization writes leave the persisted version unchanged", (
   expect(accounts.authorizationVersion()).toBe(initial);
 });
 
-test("unrelated Agent, invitation, session and token writes do not advance authorization", async () => {
+test("unrelated Agent, session and token writes do not advance authorization", async () => {
   const root = mkdtempSync(join(tmpdir(), "account-authorization-version-"));
   cleanups.push(() => rmSync(root, { recursive: true, force: true }));
   const registry = Registry.open(join(root, "registry.sqlite"));
   cleanups.push(() => registry.close());
   const accounts = registry.accounts();
-  const invitation = accounts.createInvitation({ maxUses: 2 });
-  const session = await accounts.register({ invitationCode: invitation.code, username: "owner", password: "a-secure-password" });
+  const session = await accounts.register({ username: "owner", password: "a-secure-password" });
   const initial = accounts.authorizationVersion();
   registry.createAgent({ displayName: "Unrelated", modelId: "local:model" });
-  accounts.createInvitation();
-  accounts.revokeInvitation(invitation.invitationId);
   const login = await accounts.login({ username: "owner", password: "a-secure-password" });
   accounts.logout(login.sessionToken);
   const accessToken = accounts.issueAccessToken(session.user.userId, "http://localhost:3000");
@@ -127,6 +124,9 @@ test("Registry schema 61 upgrades account authority without changing existing us
   const upgraded = Registry.open(path);
   cleanups.push(() => upgraded.close());
   expect(upgraded.schemaVersion()).toBe(REGISTRY_SCHEMA_VERSION);
+  // The chain ends at v80: v75 run_policy; v76 text_guards; v77 run_context_manifests; v78 pending_question_bindings; v79 max_parallel_runs; v80 web_access inherit→off repair.
+  expect(REGISTRY_SCHEMA_VERSION).toBe(80);
+  expect(upgraded.listPluginAudit({})).toEqual([]);
   const accounts = upgraded.accounts();
   expect(accounts.getUser("owner")?.enabled).toBe(true);
   expect(accounts.authorizationVersion()).toBe(0);

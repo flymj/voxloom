@@ -1,4 +1,7 @@
-import type { AgentDefinition, AgentSkillRef, AgentLimits, CodingExecutionMode } from "../domain.ts";
+import type { AgentDefinition, AgentSkillRef, AgentLimits } from "../domain.ts";
+
+// R11: no longer an Agent setting; coding tasks of the (feature-gated) pipeline always run in the background.
+export type CodingExecutionMode = "background" | "foreground";
 
 interface CodingTaskBriefBase {
   intention: string;
@@ -107,8 +110,9 @@ export interface CodingTaskRecord {
     modelId: string;
     // Older durable snapshots omit this key; null is the execution fallback.
     thinkingEffort?: AgentDefinition["thinkingEffort"];
-    capabilityPacks: AgentDefinition["capabilityPacks"];
-    codingExecutionMode: CodingExecutionMode;
+    // R11: no longer written; durable snapshots of earlier tasks still carry them.
+    capabilityPacks?: string[];
+    codingExecutionMode?: CodingExecutionMode;
     limits: AgentLimits;
     /**
      * Frozen at admission so a long-running task keeps the disclosure it was

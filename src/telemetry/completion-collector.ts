@@ -31,7 +31,8 @@ const MAX_KIND = 128;
 const UNINTERPRETED_CONTRACT = 3;
 const ROW_SKIPPED = "telemetry_completion_row_skipped";
 const bindingFields = ["provider_id", "provider_attempt", "upstream_model", "api_format", "endpoint_kind", "purpose", "tool_count"];
-const errorFields = [...bindingFields, "code", "provider_code", "retryable", "status_code", "status"];
+const errorFields = [...bindingFields, "code", "provider_code", "retryable", "status_code", "status",
+  "transport_cause", "stream_timing", "base_url_host", "backoff_ms", "retry_decision"];
 // Only the source's event-specific scalar metadata may reach the standard
 // sanitizer. In particular, no receipt_id/content hash is retained or hashed.
 const fields: Record<string, readonly string[]> = {
