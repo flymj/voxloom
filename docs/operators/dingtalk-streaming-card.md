@@ -23,7 +23,12 @@ compact 👍/👎 feedback footer.
    - a public Markdown variable named `generationMeta`;
    - a hidden string variable named `flowStatus`;
    - a completed-state `Feedback` component with like/dislike enabled;
-   - pending, writing, completed, and failed states.
+   - pending, writing, completed, and failed states;
+   - a native `AIPending` activity indicator after the writing-state content.
+     Keep it mounted throughout `flowStatus=2`, including gaps between progress
+     or answer frames. Terminal branches do not render it. The indicator runs
+     in the client, so no synthetic progress messages or heartbeat updates are
+     needed to keep it animated.
 5. Save and publish the template, then copy the generated template ID. An
    existing published template is not changed merely by upgrading VoxLoom:
    re-import this asset and publish the new template revision before testing
