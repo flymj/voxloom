@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { fetchDirectLoopback, isLoopbackHttpUrl } from "@aerie/agent-core";
+import { KNOWLOOM_REQUEST_TIMEOUT_MS } from "./knowloom-runtime.ts";
 import { ScopeGrantStore, isBareKbId, isScopeKbId, parseKbRef, type IssuedScope, type ScopeGrant } from "./scope-grants.ts";
 import { BodyLimitError, isObject, postScopeRpc, readBoundedText, requestFence, type JsonObject, type ScopeFetch } from "./scope-mcp-transport.ts";
 
@@ -223,7 +224,7 @@ function rpcError(id: unknown, code: number, message: string): Response {
 }
 
 export async function startKnowloomScopeServer(options: KnowLoomScopeServerOptions): Promise<KnowLoomScopeServerHandle> {
-  const timeoutMs = options.timeoutMs ?? 30000;
+  const timeoutMs = options.timeoutMs ?? KNOWLOOM_REQUEST_TIMEOUT_MS;
   if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 300000) throw new Error("invalid scope request timeout");
   if (options.port !== undefined && (!Number.isSafeInteger(options.port) || options.port < 0 || options.port > 65535)) throw new Error("invalid listener port");
   if ((options.sources === undefined) === (options.connection === undefined)) throw new Error("exactly one of sources or connection is required");

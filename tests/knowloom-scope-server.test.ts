@@ -1,8 +1,11 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { startKnowloomScopeServer } from "../src/knowledge/knowloom-scope-server.ts";
+import { KnowLoomBridge } from "../src/knowledge/knowloom-bridge.ts";
+import { knowloomMcpServerConfig } from "../src/knowledge/knowloom-runtime.ts";
+import { McpClient } from "../src/mcp/client.ts";
 import type { ScopeGrant } from "../src/knowledge/scope-grants.ts";
 import { postScopeRpc, requestFence } from "../src/knowledge/scope-mcp-transport.ts";
 import { mcpCallTool, mcpDiscoverServer, mcpServerConfigFromDict } from "../node_modules/@aerie/agent-core/src/rpc-server/mcp-client.ts";
@@ -151,6 +154,53 @@ test("the Runtime MCP client discovers and calls scoped knowledge with its negot
   expect(f.calls.findLast(call => call.params.name === "query")?.params).toEqual({
     name: "query", arguments: { kb: "kb_a", question: "needle" },
   });
+});
+
+test("an explicit bridge timeout still aborts a pending deep query", async () => {
+  const release = deferred();
+  const f = await fixture({ handler: async (body) => {
+    if (body.params.name === "list_kbs") return textResult(JSON.stringify(catalog()));
+    await release.promise;
+    return textResult("Late deep answer");
+  } });
+  const bridge = new KnowLoomBridge({ endpoint: f.proxy.url, authorization: f.issued.token, timeoutMs: 40 });
+  try {
+    await expect(bridge.query({ kb: "kb_a", question: "Explain the architecture", mode: "deep" })).rejects.toThrow("aborted");
+  } finally { release.resolve(); }
+});
+
+test("75-second deep answers survive the bridge, scope proxy, and Runtime KnowLoom deadlines", async () => {
+  // Scale the actual transport deadlines and upstream latency equally: the old
+  // 30/60-second defaults must abort before a successful 75-second deep answer.
+  const realSetTimeout = globalThis.setTimeout;
+  const clock = spyOn(globalThis, "setTimeout").mockImplementation(Object.assign((...args: Parameters<typeof setTimeout>) => {
+    const [callback, delay, ...rest] = args;
+    return realSetTimeout(callback, delay === undefined ? undefined : delay / 100, ...rest);
+  }, { __promisify__: realSetTimeout.__promisify__ }));
+  try {
+    const f = await fixture({ handler: async (body) => {
+      if (body.params.name === "list_kbs") return textResult(JSON.stringify(catalog()));
+      if (body.params.name !== "query" || body.params.arguments.mode !== "deep") throw new Error("expected a deep query");
+      await new Promise<void>(resolve => setTimeout(resolve, 75_000));
+      return textResult("Complete deep answer with evidence");
+    } });
+    const runtimeSettings = knowloomMcpServerConfig(f.proxy.url, f.issued.token);
+    const runtimeConfig = mcpServerConfigFromDict(f.issued.serverId, { ...runtimeSettings, transport: "http" });
+    const bridge = new KnowLoomBridge({ endpoint: f.proxy.url, authorization: f.issued.token });
+    const generic = new McpClient({ url: f.proxy.url, tokenProvider: { header: async () => `Bearer ${f.issued.token}` } });
+    const args = { kb: "kb_a", question: "Explain the architecture", mode: "deep" };
+    const [bridgeAnswer, runtimeAnswer, genericAnswer] = await Promise.allSettled([
+      bridge.query({ kb: args.kb, question: args.question, mode: args.mode }),
+      mcpCallTool(runtimeConfig, "query", args, { timeout: Number(runtimeSettings.timeout) }),
+      generic.callTool("query", args),
+    ]);
+    expect(bridgeAnswer).toEqual({ status: "fulfilled", value: "Complete deep answer with evidence" });
+    expect(runtimeAnswer).toEqual({ status: "fulfilled", value: { ok: true, text: "Complete deep answer with evidence" } });
+    // Ordinary MCP servers retain their shorter default instead of inheriting
+    // the KnowLoom deep-query budget.
+    expect(genericAnswer.status).toBe("rejected");
+    if (genericAnswer.status === "rejected") expect(genericAnswer.reason.message).toContain("timed out");
+  } finally { clock.mockRestore(); }
 });
 
 test("MCP request metadata is accepted without forwarding it or granting knowledge authority", async () => {

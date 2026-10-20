@@ -1,6 +1,8 @@
 import { createDiagnosticLimiter } from "../observability/diagnostic-limiter.ts";
 
 export const KNOWLOOM_SERVER_NAME = "knowloom";
+// Deep recipes can spend 120 seconds upstream; allow transport overhead too.
+export const KNOWLOOM_REQUEST_TIMEOUT_MS = 180_000;
 
 export function normalizeKnowloomKbIds(
   value: readonly string[] | string | null | undefined,
@@ -18,7 +20,7 @@ export function knowloomMcpServerConfig(url: string, authorization?: string | nu
     type: "http",
     url,
     enabled: true,
-    timeout: 30,
+    timeout: KNOWLOOM_REQUEST_TIMEOUT_MS / 1000,
     label: "KnowLoom",
     tool_prefix: KNOWLOOM_SERVER_NAME,
     ...(authorization ? { headers: { Authorization: `Bearer ${authorization}` } } : {}),
