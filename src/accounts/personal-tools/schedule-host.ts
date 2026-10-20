@@ -13,7 +13,7 @@ export interface ScheduleHostOptions {
   /** Admits one occurrence as a personal task (PersonalToolsService.admitScheduledTask). */
   admit(userId: string, input: { scheduleId: string; scheduledFor: number; agent: { ownerAccountId: string; agentId: string; revision: number }; input: string }): Promise<{ requestId: string }>;
   isUserEnabled(userId: string): boolean;
-  /** The Agents the user may currently use (the same directory the web agents route lists). */
+  /** Personal task-page Agents. Conversation occurrences use their bound channel admission instead. */
   agents(userId: string): ReadonlyArray<{ ownerAccountId: string; agentId: string; revision: number }>;
   loadAgent(ref: { ownerAccountId: string; agentId: string }): AgentDefinition | null;
   /** Throws when the model no longer resolves exactly as a dispatch would resolve it. */
@@ -69,13 +69,17 @@ export class PersonalScheduleHost {
     if (!this.#o.isUserEnabled(schedule.userId)) { store.pauseUser(schedule.userId, now); return skip("user_disabled"); }
     if (!schedule.enabled) return skip("schedule_changed");
     const ref = { ownerAccountId: schedule.ownerAccountId, agentId: schedule.agentId };
-    const listed = this.#o.agents(schedule.userId).find(agent => agent.ownerAccountId === ref.ownerAccountId && agent.agentId === ref.agentId);
-    const definition = listed === undefined ? null : this.#o.loadAgent(ref);
-    if (listed === undefined || definition === null || !definition.enabled || definition.kind !== "local") return skip("agent_unavailable");
+    const conversation = schedule.destination.kind === "conversation";
+    const listed = conversation ? undefined : this.#o.agents(schedule.userId).find(agent => agent.ownerAccountId === ref.ownerAccountId && agent.agentId === ref.agentId);
+    // A bound chat may authorize a platform Agent absent from the personal directory. Loading it here is
+    // only a liveness/model preflight: admitScheduledTask still validates the binding and channel permission.
+    const definition = listed === undefined && !conversation ? null : this.#o.loadAgent(ref);
+    if (definition === null || !definition.enabled || definition.kind !== "local") return skip("agent_unavailable");
+    const revision = conversation ? definition.revision : listed!.revision;
     try { this.#o.resolveModel(ref.ownerAccountId, definition.modelId); } catch { return skip("model_unavailable"); }
     try {
       // Idempotent on (scheduleId, scheduledFor): a replay after a crash between admission and resolve returns the same task.
-      const { requestId } = await this.#o.admit(schedule.userId, { scheduleId, scheduledFor, agent: { ...ref, revision: listed.revision }, input: schedule.message });
+      const { requestId } = await this.#o.admit(schedule.userId, { scheduleId, scheduledFor, agent: { ...ref, revision }, input: schedule.message });
       return store.resolveRun(scheduleId, scheduledFor, "created", { requestId }, now) ? "created" : "recorded";
     } catch (error) { return error instanceof ScheduleAdmissionPending ? "recorded" : skip("admission_failed"); }
   }
