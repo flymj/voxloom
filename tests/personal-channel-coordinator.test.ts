@@ -1690,6 +1690,25 @@ const groupStreaming = (f: Awaited<ReturnType<typeof fixture>>): NonNullable<Cha
   readPage: (taskId, after, limit) => f.service.runEventLog.readPage(taskId, after, limit),
   producerDrained: () => true,
 });
+test("direct progress-only history still commits the authoritative fallback result", async () => {
+  const f = await fixture({ "PROGRESS-ONLY": "hold" });
+  const w = watched(f);
+  let completed = false;
+  const tasks = { ...w.tasks, channelTaskOutcome: async (u: string, t: string) => ({
+    ...await w.tasks.channelTaskOutcome(u, t),
+    ...(completed ? { status: "completed" as const, resultText: "AUTHORITATIVE FALLBACK" } : {}),
+    usedPersonalData: false,
+  }) };
+  const id = f.submit("PROGRESS-ONLY");
+  const c = fresh(f.ports({ tasks, streaming: groupStreaming(f) }));
+  await f.pump(c, () => (f.ledger.streamRecord(id)?.targetVersion ?? 0) > 0);
+  const task = f.ledger.getIntake(id)!.requestId!;
+  await f.service.taskEventSink(task, U1)!.writeParentEvent({ kind: "body.commit", outputId: "host-progress:test", purpose: "progress", text: "已确认当前步骤。" }, { taskId: task, runRound: 0, sourceSeq: 0 });
+  completed = true;
+  await f.pump(c, () => f.ledger.streamRecord(id)?.terminalVersion != null);
+  expect(f.service.runEventLog.finalBody(task)).toBe("AUTHORITATIVE FALLBACK");
+  expect(f.service.runEventLog.terminal(task)?.event).toMatchObject({ kind: "terminal", code: "completed", resultOutputId: "result" });
+});
 for (const tainted of [false, true]) {
   test(`group live card keeps one identity and private final delivery (tainted=${tainted})`, async () => {
     const f = await fixture({ "CARD-HOLD": "hold" }, { "CARD-HOLD": "FINAL CARD RESULT" });
