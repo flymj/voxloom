@@ -705,3 +705,18 @@ test("shared readiness does not confuse a configured share with a connected sour
  await open(w);await w.bind();
  expect(await w.callbacks.readiness({runRef:"ref-1"},"dws.doc.search")).toMatchObject({capabilityReady:false});
 });
+
+
+test('shared identity command preserves stdin without using the member credentials', async()=>{
+  const w=await sharedPluginWorld(cleanups,{plugins:['a1'],level:'high',memberConnected:true,nativeCommands:true});
+  await w.admit(MEMBER);const {run}=await w.bind();const p=run.plugins!;
+  const ready=await preparePluginResources({root:join(w.root,'executor-prepared-stdin'),preparationId:'test-shared-stdin',packages:p.packages});
+  p.prepared({sessionId:'session',preparationId:'test-shared-stdin',receipts:ready.receipts});
+  const binding=p.snapshot.flatMap(e=>e.commandBindings).find(b=>b.alias==='a1')!;
+  const body='共享身份的完整正文\r\n'+ '数据🙂'.repeat(2000);
+  const result=await p.execute(binding.id,['stdin-echo'],{signal:new AbortController().signal,stdinBase64:Buffer.from(body).toString('base64')});
+  expect(result).toMatchObject({status:'completed',returncode:0});
+  expect(result.stdout).toContain(SOURCE);expect(result.stdout).not.toContain(MEMBER);expect(result.stdout.endsWith(body)).toBe(true);
+  w.share('high',[]);
+  expect(await p.execute(binding.id,['stdin-echo'],{signal:new AbortController().signal,stdinBase64:Buffer.from(body).toString('base64')})).toMatchObject({status:'failed',reason:'personal_shared_scope_required',stdout:''});
+});

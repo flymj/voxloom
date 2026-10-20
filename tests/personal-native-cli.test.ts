@@ -4,7 +4,7 @@ import {bootstrapBuiltinPlugins} from '../src/plugins/builtin-packages.ts';
 import { afterEach, describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { createHash, randomUUID } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PersonalControlStore } from "../src/accounts/personal-tools/control-store.ts";
@@ -49,6 +49,7 @@ MODE=$(cat "$D/mode" 2>/dev/null || echo ok)
 case "$MODE" in
   fail) echo "boom" >&2; exit 3 ;;
   slow) echo $$ > "$D/parent.pid"; sleep 30 & echo $! > "$D/child.pid"; wait ;;
+  stdin) cat; exit 0 ;;
   output-only) printf '%s' ${quoteSh(echoLine ?? "")}; exit 0 ;;
 esac
 case "$1 $2" in
@@ -79,7 +80,7 @@ function fixture(options: { configured?: boolean; sandbox?: boolean; connect?: "
       "  int fd = open(PROBE_PATH, O_RDONLY);",
       "  if (fd >= 0) { close(fd); printf(\"PROBE=read\\n\"); } else { printf(\"PROBE=denied\\n\"); }",
       "#endif",
-      "  fflush(stdout); return 0;", "}", "",
+      "  int c; while ((c = getchar()) != EOF) putchar(c);\n  fflush(stdout); return 0;", "}", "",
     ].join("\n"), { mode: 0o600 });
     binary = join(scratch, "dws");
     const cc = Bun.spawnSync(["/usr/bin/clang", "-O0", ...(probe === null ? [] : [`-DPROBE_PATH="${probe}"`]), source, "-o", binary],
@@ -124,8 +125,8 @@ function fixture(options: { configured?: boolean; sandbox?: boolean; connect?: "
       };
     } finally { db.close(); }
   };
-  const run = (userId: string, argv: readonly string[], extra: { signal?: AbortSignal; deadlineMs?: number; runScope?:ReturnType<typeof pluginRunScope> } = {}) =>
-    host.execute({ userId, cli: "dws", argv, signal: extra.signal ?? new AbortController().signal,
+  const run = (userId: string, argv: readonly string[], extra: { stdinBase64?: string; signal?: AbortSignal; deadlineMs?: number; runScope?:ReturnType<typeof pluginRunScope> } = {}) =>
+    host.execute({ userId, cli: "dws", argv, ...(extra.stdinBase64 === undefined ? {} : {stdinBase64:extra.stdinBase64}), signal: extra.signal ?? new AbortController().signal,
       deadlineAt: Date.now() + (extra.deadlineMs ?? 8_000), runTag: `native-${randomUUID()}`, runScope:extra.runScope??pluginRunScope(store,userId) });
   return { root, fake, store, runtime, host, generations, mode, argvLog, open, run,connect };
 }
@@ -604,4 +605,27 @@ test("generic command binding cannot select a captured alias with a foreign bind
 test("captured authorization refusals never qualify for ambient PATH fallback",async()=>{
  const f=fixture({connect:"none"});const result=await f.run(USER_A,["doc","search"]);
  expect(isNativeCliDeploymentGapReason(result.reason??"")).toBe(false);expect(f.argvLog()).toEqual([]);
+});
+
+
+test('native credential CLI receives bounded stdin bytes and cleans temporary body files', async () => {
+  const f = fixture(); f.mode('stdin');
+  const body = Buffer.from('完整报告\r\n' + '正文🙂'.repeat(6000));
+  const outcome = await f.run(USER_A, ['doc', '+create', '--content', '-'], {stdinBase64:body.toString('base64')});
+  expect(outcome.status).toBe('completed');
+  expect(outcome.returncode).toBe(0);
+  expect(outcome.stdout.endsWith(body.toString())).toBe(true);
+  expect(f.open()).toEqual({intents:0,claims:0});
+  expect(readdirSync(join(f.root, "personal-auth-invocations"))).toEqual([]);
+});
+
+
+test('sandboxed CLI retains isolation while receiving stdin and cleans the private input', async () => {
+  if (process.platform !== 'darwin' || !getPersonalIsolationCapabilities().backendAvailable) return;
+  const f=fixture({sandbox:true});
+  const body=Buffer.from('沙盒正文\r\n完整输入🙂');
+  const outcome=await f.run(USER_A,['doc','read'],{stdinBase64:body.toString('base64')});
+  expect(outcome.status).toBe('completed');expect(outcome.returncode).toBe(0);
+  expect(outcome.stdout.endsWith(body.toString())).toBe(true);
+  expect(readdirSync(join(f.root,'personal-auth-invocations'))).toEqual([]);
 });

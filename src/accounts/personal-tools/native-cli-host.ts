@@ -1,3 +1,4 @@
+import { validNativeCliStdin } from "../../executor/native-cli-stdin.ts";
 import { PluginCommandHost } from '../../plugins/command-host.ts';
 import type { PersonalControlStore, PersonalRunScope } from './control-store.ts';
 import type { PersonalProviderClaim } from './model.ts';
@@ -16,6 +17,7 @@ export interface NativeCliExecInput {
     preparation?: {sessionId:string;preparationId:string};
     /** Model/general-exec argv WITHOUT the CLI name; the host prepends its own identity selector. */
     argv: readonly string[];
+    stdinBase64?: string;
     signal: AbortSignal;
     deadlineAt: number | null;
     runTag: string;
@@ -70,6 +72,7 @@ export function createNativeCliHost(options: NativeCliHostOptions): {
     return { async execute(input) {
             const authorized = () => { try { return input.authorize?.() !== false; } catch { return false; } };
             if (!authorized()) return refused("personal_shared_scope_required");
+            if (input.stdinBase64!==undefined && !validNativeCliStdin(input.stdinBase64)) return refused("native_cli_stdin_invalid");
             if (!validArgv(input.argv) && !(input.bindingId!==undefined && input.argv.length===0))
                 return refused('native_cli_arg_forbidden');
             if (input.signal.aborted)
@@ -108,7 +111,7 @@ export function createNativeCliHost(options: NativeCliHostOptions): {
                     host = new PluginCommandHost(store, runtime ? { dirs: runtime.dirs, processHost: runtime.host, policy: runtime.policy } : {});
                     hosts.set(provider, host);
                 }
-                const launch = await host.prepare({ userId: input.userId, pluginId: provider, generation: authless?null:account!.generation, claim, selection: capture.selection, config: capture.config, identity: authless?null:account!.identity, purpose: 'command', signal, deadline: Math.min(input.deadlineAt ?? Infinity, (options.clock ?? Date.now)() + (options.lifetimeMs ?? 120000)), argv: input.argv, alias: input.cli });
+                const launch = await host.prepare({ userId: input.userId, pluginId: provider, generation: authless?null:account!.generation, claim, selection: capture.selection, config: capture.config, identity: authless?null:account!.identity, purpose: 'command', signal, deadline: Math.min(input.deadlineAt ?? Infinity, (options.clock ?? Date.now)() + (options.lifetimeMs ?? 120000)), argv: input.argv, ...(input.stdinBase64===undefined?{}:{stdinBase64:input.stdinBase64}), alias: input.cli });
                 pending.set(claim,{host,launch});
                 const outcome = await host.runPrepared(launch, () => { if (!authorized()) throw Error("personal_shared_scope_required"); const intent = store.armExec(claim, authless?null:account!.generation, input.runScope); armed = true; return intent; }, undefined, NATIVE_CLI_MAX_OUTPUT_BYTES);
                 if (outcome.cleanup !== 'confirmed')

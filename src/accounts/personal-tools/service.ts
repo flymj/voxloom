@@ -199,7 +199,7 @@ export interface PersonalExecutorCallbacks {
    */
   nativeCli?: (
     trustedRun: { runRef: string }, cli: "dws" | "a1" | "gh", argv: string[],
-    ctx: { signal: AbortSignal },
+    ctx: { signal: AbortSignal; stdinBase64?: string },
   ) => Promise<NativeCliOutcome>;
 }
 /** Host-only options for the lazily started RuntimeHost. */
@@ -993,7 +993,7 @@ export class PersonalToolsService implements PersonalHttpService {
   #sharedCommandAvailable(tracked: Tracked): boolean {
     return tracked.input?.readOnly !== true && this.#nativeCli !== null && this.#executor?.mode === "local" && tracked.target !== null && !tracked.target.dedicated;
   }
-  async #runSharedCommand(tracked: Tracked, cli: string, argv: string[], context: {signal:AbortSignal}, prepared?: {bindingId:string;preparation:PluginPreparationFact}): Promise<NativeCliOutcome> {
+  async #runSharedCommand(tracked: Tracked, cli: string, argv: string[], context: {signal:AbortSignal;stdinBase64?:string}, prepared?: {bindingId:string;preparation:PluginPreparationFact}): Promise<NativeCliOutcome> {
     const layer = tracked.sharedPlugins;
     const refused = (): NativeCliOutcome => ({status:"failed",stdout:"",stderr:"本群仅使用配置的共享身份；该插件未获完整身份授权、授权已撤回或执行入口不可用。",returncode:null,truncated:false,reason:"personal_shared_scope_required"});
     const callerLive = () => tracked.final===null && !tracked.retired && !this.#revoked(tracked)
@@ -1011,7 +1011,7 @@ export class PersonalToolsService implements PersonalHttpService {
     const started = Date.now();
     this.#note(tracked,"native_cli.started",`使用群共享身份执行 ${cli}`,{cli,identity:"shared",principal_account_id:source.userId,argument_count:argv.length});
     try {
-      const result = await this.#nativeCli!.execute({userId:source.userId,cli,argv,
+      const result = await this.#nativeCli!.execute({userId:source.userId,cli,argv,...(context.stdinBase64===undefined?{}:{stdinBase64:context.stdinBase64}),
         ...(prepared===undefined?{}:{bindingId:prepared.bindingId,preparation:prepared.preparation}),
         signal:AbortSignal.any([context.signal,cancellation.signal]),deadlineAt:tracked.deadlineAt,
         runTag:tracked.runRef??tracked.requestId,runScope:source.runScope,authorize});
@@ -1069,7 +1069,7 @@ export class PersonalToolsService implements PersonalHttpService {
         }
         const started = Date.now();
         this.#note(tracked, "native_cli.started", `执行 ${cli} 原生命令`, { cli, argument_count: argv.length });
-        const result = await this.#nativeCli!.execute({ userId: principalAccountId(tracked.authority), cli, argv,
+        const result = await this.#nativeCli!.execute({ userId: principalAccountId(tracked.authority), cli, argv, ...(ctx.stdinBase64===undefined?{}:{stdinBase64:ctx.stdinBase64}),
           signal: ctx.signal, deadlineAt: tracked.deadlineAt, runTag: runRef, runScope: {runtimeClaim:tracked.claim,connection:tracked.connection} });
         if(tracked.final!==null)this.#retryCleanup(tracked);
         this.#note(tracked, "native_cli.finished", `${cli} 原生命令${result.status === "completed" ? "完成" : "未完成"}`, { cli, status: result.status, exit_code: result.returncode, reason: result.reason, elapsed_ms: Date.now() - started, stdout_bytes: Buffer.byteLength(result.stdout), stderr_bytes: Buffer.byteLength(result.stderr) }, result.status === "completed" ? "info" : "error");
@@ -2105,7 +2105,7 @@ export class PersonalToolsService implements PersonalHttpService {
             const binding=entry?.commandBindings.find(b=>b.id===bindingId);
             if(!entry || !binding)throw Error("plugin_command_refused");
             this.#store.snapshots().assertGrant(tracked.requestId,entry.ref.pluginId);
-            const result=await this.#nativeCli!.execute({userId:principalAccountId(tracked.authority),cli:binding.alias,bindingId,preparation,argv,signal:context.signal,deadlineAt:tracked.deadlineAt,runTag:tracked.runRef??tracked.requestId,runScope:{runtimeClaim:tracked.claim,connection:tracked.connection}});
+            const result=await this.#nativeCli!.execute({userId:principalAccountId(tracked.authority),cli:binding.alias,bindingId,preparation,argv,...(context.stdinBase64===undefined?{}:{stdinBase64:context.stdinBase64}),signal:context.signal,deadlineAt:tracked.deadlineAt,runTag:tracked.runRef??tracked.requestId,runScope:{runtimeClaim:tracked.claim,connection:tracked.connection}});
             if(tracked.final!==null)this.#retryCleanup(tracked);
             return result;
           },

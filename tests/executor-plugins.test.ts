@@ -115,3 +115,14 @@ test("parent preserves legacy native RPC for an original legacy dispatch",async(
  await f.client.call("personal.bindRun",{runRef:started.runRef,runtimeRunId:"runtime-1",executionRunId:"task-1"});
  expect(await f.client.call("personal.nativeCli",{runRef:started.runRef,cli:"dws",argv:["doc","search"]})).toMatchObject({status:"completed",stdout:"legacy-executed"});expect(f.legacyCalls).toHaveLength(1);
 });
+
+
+test("authenticated plugin execution carries private stdin only to its captured binding",async()=>{
+ const f=await fixture();let captured:unknown;
+ f.args.plugins.execute=async(id:string,argv:string[],ctx?:any)=>{captured={id,argv,stdinBase64:ctx.stdinBase64};return {status:"completed",stdout:"ok",stderr:"",returncode:0,truncated:false,reason:null};};
+ const started=await f.server.dispatchRun(f.args);await f.client.call("personal.bindRun",{runRef:started.runRef,runtimeRunId:"runtime-1",executionRunId:"task-1"});
+ const stdinBase64=Buffer.from("完整正文\r\n🙂").toString("base64");
+ expect(await f.client.call("plugins.execute",{runRef:started.runRef,bindingId:"binding-1",argv:["doc","+update","--content","-"],stdinBase64})).toMatchObject({stdout:"ok"});
+ expect(captured).toEqual({id:"binding-1",argv:["doc","+update","--content","-"],stdinBase64});
+ await expect(f.client.call("plugins.execute",{runRef:started.runRef,bindingId:"foreign",argv:[],stdinBase64})).rejects.toThrow();
+});

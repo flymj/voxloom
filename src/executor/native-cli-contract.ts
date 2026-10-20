@@ -1,3 +1,4 @@
+import { validNativeCliStdin } from "./native-cli-stdin.ts";
 export const NATIVE_CLI_NAMES = ["dws", "a1", "gh"] as const;
 export type NativeCliName = (typeof NATIVE_CLI_NAMES)[number];
 
@@ -19,6 +20,7 @@ export interface NativeCliRouteRequest {
   runRef: string;
   cli: NativeCliName;
   argv: string[];
+  stdinBase64?: string;
 }
 
 /** The reserved role flag shared by main's dispatch, the shim exec line and the shim content probe. */
@@ -29,7 +31,7 @@ export const NATIVE_CLI_MAX_ARG_BYTES = 4096;
 /** Matches the isolation ceiling for one joined argv; every endpoint enforces the same triple. */
 export const NATIVE_CLI_MAX_JOINED_ARGV_BYTES = 65_536;
 /** Strictly above the worst-case JSON framing (\uXXXX escaping) of a legal request line. */
-export const NATIVE_CLI_MAX_REQUEST_LINE_BYTES = 512_000;
+export const NATIVE_CLI_MAX_REQUEST_LINE_BYTES = 2 * 1024 * 1024;
 /** Bun's Socket.timeout is seconds-valued: pre-request idle reclaim window. */
 export const NATIVE_CLI_SOCKET_IDLE_TIMEOUT_SECONDS = 30;
 /** Bun's Socket.timeout is seconds-valued: post-request window while the route (parent link included) resolves. */
@@ -107,7 +109,8 @@ export function parseNativeCliRouteRequest(line: string): NativeCliRouteRequest 
   try { value = JSON.parse(line); } catch { return null; }
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
   const record = value as Record<string, unknown>;
-  if(Object.keys(record).sort().join(",")!=="argv,cli,runRef")return null;
+  if(Object.keys(record).some(key=>!["argv","cli","runRef","stdinBase64"].includes(key)))return null;
+  if(record.stdinBase64!==undefined && !validNativeCliStdin(record.stdinBase64))return null;
   const { runRef, cli, argv } = record;
   if (typeof runRef !== "string" || !NATIVE_CLI_RUN_REF.test(runRef)) return null;
   if (!isNativeCliName(cli)) return null;
@@ -115,5 +118,5 @@ export function parseNativeCliRouteRequest(line: string): NativeCliRouteRequest 
   if (argv.some((arg) => typeof arg !== "string" || nativeCliArgTooLong(arg))) return null;
   const args = argv as string[];
   if (joinedArgvBytes(args) > NATIVE_CLI_MAX_JOINED_ARGV_BYTES) return null;
-  return { runRef, cli, argv: args };
+  return { runRef, cli, argv: args, ...(record.stdinBase64===undefined?{}:{stdinBase64:record.stdinBase64}) };
 }
