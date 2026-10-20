@@ -1,5 +1,6 @@
 /** Console projections of personal schedules. Every call is scoped by the authenticated user id; a foreign id is not_found. */
-import type { PersonalScheduleRunView, PersonalScheduleView, PersonalSchedulesPort } from "./http-contract.ts";
+import { createHash } from "node:crypto";
+import type { PersonalScheduleCreateInput, PersonalScheduleRunView, PersonalScheduleView, PersonalSchedulesPort } from "./http-contract.ts";
 import { describeSchedule, isoWithZone, scheduleDestinationView, PersonalScheduleError, type PersonalScheduleStore, type ScheduleRecord } from "./schedule-store.ts";
 
 const PREVIEW = 120;
@@ -22,8 +23,21 @@ function view(store: PersonalScheduleStore, record: ScheduleRecord, detail = fal
     lastDeliveryOutcome: store.listRuns(record.userId, record.scheduleId, 1)[0]?.deliveryOutcome ?? "pending",
   };
 }
-export function createSchedulesPort(store: PersonalScheduleStore, now: () => number = Date.now, authorizeAction?: (record: ScheduleRecord, userId: string) => void): PersonalSchedulesPort {
+export function createSchedulesPort(store: PersonalScheduleStore, now: () => number = Date.now, authorizeAction?: (record: ScheduleRecord, userId: string) => void, authorizeCreate?: (userId: string, agent: PersonalScheduleCreateInput["agent"]) => void): PersonalSchedulesPort {
   return {
+    create: (userId, input) => {
+      if (!authorizeCreate) throw new PersonalScheduleError("invalid_input");
+      authorizeCreate(userId, input.agent);
+      const prefix = "console:" + input.idempotencyKey + ":";
+      const command = prefix + createHash("sha256").update(JSON.stringify(input)).digest("hex");
+      const existing = store.findCreation(userId, prefix);
+      if (existing) {
+        if (existing.deleted || existing.schedule.createdFromRequestId !== command) throw new PersonalScheduleError("invalid_input");
+        return view(store, existing.schedule, true);
+      }
+      return view(store, store.create({ userId, ownerAccountId: input.agent.ownerAccountId, agentId: input.agent.agentId,
+        message: input.message, schedule: input.schedule, destination: { kind: "task_page" }, createdFromRequestId: command, now: now() }), true);
+    },
     list: userId => store.list(userId).map(record => view(store, record)),
     get: (userId, scheduleId) => {
       const record = store.get(userId, scheduleId);

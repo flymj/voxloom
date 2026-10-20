@@ -126,3 +126,11 @@ test("service refuses old schema without reinterpreting persisted storage", () =
   const db = new Database(join(f.root, "control/personal-tools.sqlite")); db.exec("PRAGMA user_version=3"); db.close();
   expect(() => new PersonalToolsService(f.options)).toThrow();
 });
+
+test("Console schedule creation rechecks the active account and Agent grant without starting a run", () => {
+ const f=fixture(); expect(()=>f.service.assertScheduleCreate(A,f.input.agent)).not.toThrow();
+ expect(f.service.schedules().list(A)).toHaveLength(0);
+ f.policy(null);expect(()=>f.service.assertScheduleCreate(A,f.input.agent)).toThrow();
+ f.disabled.add(A);expect(()=>f.service.assertScheduleCreate(A,f.input.agent)).toThrow();
+ const rehearsal=fixture(true);expect(()=>rehearsal.service.assertScheduleCreate(A,rehearsal.input.agent)).toThrow();
+});

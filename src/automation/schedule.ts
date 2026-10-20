@@ -11,7 +11,7 @@ const timezone = z.string().min(1).refine((value) => {
   catch { return false; }
 }, "invalid timezone").default("Asia/Shanghai");
 const time = z.string().regex(/^(?:[01]\d|2[0-3]):[0-5]\d$/);
-const inputSchema = z.discriminatedUnion("kind", [
+export const routineScheduleDefinitionSchema = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("once"), at: z.string(), timezone }).strict(),
   z.object({ kind: z.literal("interval"), everySeconds: z.number().int().min(60).max(365 * 86_400), startAt: z.string().optional(), timezone }).strict(),
   z.object({ kind: z.literal("daily"), time, timezone }).strict(),
@@ -67,7 +67,7 @@ function parseInstant(text: string, zone: string): number {
 
 export function normalizeRoutineSchedule(input: unknown, now: number): RoutineSchedule {
   if (!Number.isSafeInteger(now) || now < 0) throw new Error("invalid schedule time");
-  const parsed = inputSchema.parse(input);
+  const parsed = routineScheduleDefinitionSchema.parse(input);
   if (parsed.kind === "once") {
     const at = parseInstant(parsed.at, parsed.timezone);
     if (at <= now) throw new Error("once time must be in the future");
@@ -81,7 +81,7 @@ export function normalizeRoutineSchedule(input: unknown, now: number): RoutineSc
   return parsed.kind === "weekly" ? { ...parsed, daysOfWeek: [...parsed.daysOfWeek].sort((a, b) => a - b) } : parsed;
 }
 
-export const routineScheduleInputSchema = inputSchema.transform((input, context): RoutineSchedule => {
+export const routineScheduleInputSchema = routineScheduleDefinitionSchema.transform((input, context): RoutineSchedule => {
   // Schemas canonicalize persisted instants without expiring them. Creation
   // and schedule edits enforce future times using their caller's clock.
   try { return normalizeRoutineSchedule(input, input.kind === "interval" && input.startAt === undefined ? Date.now() : 0); }

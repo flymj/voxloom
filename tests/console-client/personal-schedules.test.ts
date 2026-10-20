@@ -1,3 +1,4 @@
+import { ApiError } from "../../src/admin/console/client/core/errors.ts";
 import { expect, test } from "bun:test";
 import { featureHarness, flush } from "./support/feature-harness.ts";
 import { harness as appHarness, tick } from "./support/app-harness.ts";
@@ -8,18 +9,18 @@ const schedule = (extra: Record<string, unknown> = {}, id = scheduleId): any => 
   scheduleId: id, summary: "每天 09:00（Asia/Shanghai）", agent: { ownerAccountId: owner, agentId: "agent-one", name: "Helper" }, message: "run the nightly check",
   enabled: true, revision: 3, nextRunAt: new Date(Date.now() + 3 * 3_600_000).toISOString().replace(/\.\d+Z$/, "+00:00"), lastFiredAt: null, destination: { kind: "task_page" }, lastDeliveryOutcome: "pending", ...extra,
 });
-function server(state: { schedules: any[] | Error; runs?: any[]; detail?: any; patch?: (body: any) => unknown; post?: (path: string) => unknown }) {
+function server(state: { schedules: any[] | Error; runs?: any[]; detail?: any; patch?: (body: any) => unknown; agents?: unknown; post?: (path: string, body?: any) => unknown }) {
   return async (path: string, options?: any): Promise<unknown> => {
     if (path.startsWith(schedulesPath)) {
       if (options?.method === "PATCH") { const reply = state.patch?.(options.body); if (reply instanceof Error) throw reply; return reply; }
-      if (options?.method === "POST") { const reply = state.post?.(path); if (reply instanceof Error) throw reply; return reply; }
+      if (options?.method === "POST") { const reply = state.post?.(path, options.body); if (reply instanceof Error) throw reply; return reply; }
       if (path.includes("/runs")) return { runs: state.runs ?? [] };
       if (state.schedules instanceof Error) throw state.schedules;
       if (path !== schedulesPath) return state.detail ?? state.schedules.find(item => path.endsWith(item.scheduleId));
       return { schedules: state.schedules };
     }
     if (path.endsWith("/summary")) return { all: 0, attention: 0, running: 0, done: 0 };
-    if (path === "/api/auth/v1/agents") return [];
+    if (path === "/api/auth/v1/agents") return state.agents ?? [];
     if (path.includes("personal-tasks")) return [];
     throw new Error("unexpected " + path);
   };
@@ -110,12 +111,12 @@ test("selecting a schedule shows its last five runs", async () => {
   expect(rowsOf(h)[0].classList.contains("selected")).toBe(true);
   h.dispose();
 });
-test("an empty list keeps scheduling discoverable and opens a conversation without creating a task", async () => {
+test("an empty list keeps schedule creation discoverable without creating a task", async () => {
   const h = await open({ schedules: [] });
   expect(h.page.node.querySelector(".vl-empty")).not.toBeNull(); expect(rowsOf(h)).toHaveLength(0);
-  for (const part of ["暂无定时任务", "每天 9 点", "到首页对话"]) expect(h.page.node.querySelector(".vl-empty").textContent).toContain(part);
-  h.button("到首页对话").click();
-  expect(h.navigations).toEqual(["#home"]);
+  for (const part of ["暂无定时任务", "创建一个计划", "新建定时任务"]) expect(h.page.node.querySelector(".vl-empty").textContent).toContain(part);
+  h.button("新建定时任务").click(); await flush();
+  expect(h.navigations).toEqual([]);
   expect(posts(h)).toEqual([]);
   expect(h.page.node.textContent).not.toContain("定时任务暂时无法读取"); h.dispose();
 });
@@ -286,4 +287,32 @@ test("disposing a mobile editor removes its detached drawer and clears prompt co
   rowsOf(h)[0].click(); await flush(); h.button("编辑提示词").click();
   const editor = h.document.querySelector("textarea"); editor.value = "private local draft"; editor.dispatch("input");
   h.dispose(); expect(h.document.querySelector(".vl-drawer")).toBeNull(); expect(editor.value).toBe("");
+});
+
+test("create schedule from an empty page, keep full prompt and open the created detail", async () => {
+  const full = "每天核对仓库\n" + "详细报告".repeat(70);
+  const state:any = {schedules:[],agents:[{ownerAccountId:owner,agentId:"agent-one",revision:4,name:"Helper",serviceProfile:null}],post:(_p:string,b:any)=> {const created=schedule({message:b.message,revision:1});state.schedules=[created];return created;}};
+  const h=await open(state); h.button("新建定时任务").click(); await flush();
+  h.input("schedule-message",full); h.input("schedule-time","09:30");
+  h.button("创建定时任务").click(); await flush();
+  expect(posts(h)).toHaveLength(1);
+  expect(posts(h)[0].path).toBe(schedulesPath);
+  expect(posts(h)[0].options.body).toMatchObject({agent:{ownerAccountId:owner,agentId:"agent-one",revision:4},message:full,schedule:{kind:"daily",time:"09:30",timezone:"Asia/Shanghai"}});
+  expect(h.page.node.textContent).toContain(full); h.dispose();
+});
+test("invalid once time keeps the draft; request failure preserves draft and retry key", async () => {
+  const state:any = {schedules:[],agents:[{ownerAccountId:owner,agentId:"agent-one",revision:4,name:"Helper"}],post:()=>new ApiError(503,"unavailable","PRIVATE")};
+  const h=await open(state);h.button("新建定时任务").click();await flush();h.input("schedule-message","草稿");
+  const kind=h.byId("schedule-kind");kind.value="once";kind.dispatch("change");h.input("schedule-at","2020-01-01T15:00");h.button("创建定时任务").click();await flush();expect(posts(h)).toHaveLength(0);
+  kind.value="daily";kind.dispatch("change");h.button("创建定时任务").click();await flush();h.button("创建定时任务").click();await flush();
+  expect(posts(h)).toHaveLength(2);expect(posts(h)[0].options.body.idempotencyKey).toBe(posts(h)[1].options.body.idempotencyKey);expect(h.byId("schedule-message").value).toBe("草稿");expect(h.page.node.textContent).not.toContain("PRIVATE");h.dispose();
+});
+
+test("mobile creation opens a visible drawer and protects an unsaved prompt", async () => {
+ const h=await open({schedules:[],agents:[{ownerAccountId:owner,agentId:"agent-one",revision:4,name:"Helper"}]});
+ h.window.innerWidth=500;h.window.dispatch("resize");h.button("新建定时任务").click();await flush();
+ expect(h.document.querySelector(".vl-drawer")).not.toBeNull();h.input("schedule-message","未保存正文");
+ const close=h.document.querySelector(".vl-drawer").querySelectorAll("button").find((b:any)=>b.getAttribute("aria-label")==="关闭");
+ close.click();await flush();h.button("继续编辑").click();await flush();expect(h.document.querySelector(".vl-drawer")).not.toBeNull();expect(h.byId("schedule-message").value).toBe("未保存正文");
+ close.click();await flush();h.button("放弃修改").click();await flush();expect(h.document.querySelector(".vl-drawer")).toBeNull();expect(h.page.isDirty()).toBe(false);h.dispose();
 });

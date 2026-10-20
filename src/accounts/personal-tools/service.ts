@@ -1321,6 +1321,11 @@ export class PersonalToolsService implements PersonalHttpService {
 
   /** The durable schedules of this service's control store (every method is scoped by user id). */
   schedules(): PersonalScheduleStore { return this.#store.schedules(); }
+  /** Console creation uses the same current Agent authorization as an ordinary personal task. */
+  assertScheduleCreate(userId: string, agent: PersonalRequestAgent): void {
+    if (this.#rehearsal || !this.#isUserEnabled(userId)) fail("UNAVAILABLE");
+    if (this.#resolveAgent(userId, agent) === null) fail("UNAVAILABLE");
+  }
 
   /**
    * Admits one scheduled occurrence as an ordinary personal task (same admission, policy, executor, approvals and trace).

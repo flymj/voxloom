@@ -108,6 +108,25 @@ describe("composer row", () => {
     expect(typeof posts[0].idempotencyKey).toBe("string"); expect(posts[0].idempotencyKey.length).toBeGreaterThan(8);
     expect(h.navigations).toEqual(["#tasks/" + taskA]);
   });
+  test("Enter submits and releases the navigation guard before opening the task conversation", async () => {
+    const { h, posts } = await open();
+    let busyOnNavigate: boolean | undefined;
+    const navigate = h.navigations.push.bind(h.navigations);
+    h.navigations.push = (...paths: string[]) => { busyOnNavigate = h.page.isBusy(); return navigate(...paths); };
+    type(h, "看看流水线");
+    h.byId("home-input").dispatch("keydown", { key: "Enter" }); await flush();
+    expect(posts).toHaveLength(1);
+    expect(h.navigations).toEqual(["#tasks/" + taskA]);
+    expect(busyOnNavigate).toBe(false);
+  });
+  test("Shift+Enter and IME confirmation never submit", async () => {
+    const { h, posts } = await open(); type(h, "中文草稿");
+    for (const event of [{ key: "Enter", shiftKey: true }, { key: "Enter", isComposing: true }, { key: "Enter", keyCode: 229 }]) {
+      h.byId("home-input").dispatch("keydown", event); await flush();
+    }
+    expect(posts).toHaveLength(0);
+    expect(h.byId("home-input").value).toBe("中文草稿");
+  });
   test("Ctrl+Enter in the input submits", async () => {
     const { h, posts } = await open();
     type(h, "快速提交");

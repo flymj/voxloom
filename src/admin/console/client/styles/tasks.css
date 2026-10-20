@@ -52,3 +52,9 @@
 .vt-schedule-prompt { white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; line-height: 1.6; margin: 0; }
 .vt-schedule-editor { display: block; box-sizing: border-box; width: 100%; min-height: 300px; resize: vertical; font: inherit; line-height: 1.6; }
 .vt-schedule-edit > button { margin: 8px 8px 0 0; }
+
+.vt-schedule-create { padding: 16px; }
+.vt-schedule-create h2 { margin: 0 0 18px; font-size: 16px; }
+.vt-schedule-create .field { margin-bottom: 12px; }
+.vt-schedule-create textarea { min-height: 160px; }
+.vt-schedule-create > button { margin: 8px 8px 0 0; }

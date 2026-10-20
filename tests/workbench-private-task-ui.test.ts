@@ -51,7 +51,7 @@ async function fixture(options: { accountWorker?: boolean; privateMode?: boolean
   const call = (path: string, init: RequestInit = {}) => fetch(`${origin}/api/workbench/v1${path}`, { headers, ...init });
   const post = (path: string, body: unknown) => call(path, { method: "POST", body: JSON.stringify(body) });
   const opened = await (await post("/threads", { agentId: agent.agentId })).json() as { installationId: string; taskMode: string; installationRevision: number };
-  if (options.privateMode !== false) registry.setInstallationTaskMode(opened.installationId, "private_task", opened.installationRevision);
+  if (options.privateMode !== undefined) registry.setInstallationTaskMode(opened.installationId, options.privateMode ? "private_task" : "conversation", opened.installationRevision);
   const messages = async () => await (await call(`/conversations/${encodeURIComponent(conversationId)}/messages`)).json() as { messages: Array<Record<string, any>>; busy: { label: string } | null; task: Record<string, any> | null };
   const events: WorkbenchPushEvent[] = [];
   cleanups.push(adapter.hub.subscribe(conversationId, event => events.push(event)));
@@ -239,6 +239,16 @@ describe("decision route", () => {
 });
 
 describe("task-mode switch", () => {
+  test("a new personal conversation defaults to private, reopening preserves an explicit ordinary choice", async () => {
+    const f = await fixture();
+    const read = async () => await (await f.post("/threads", { agentId: f.agent.agentId })).json() as { taskMode: string; installationRevision: number };
+    const first = await read(); expect(first.taskMode).toBe("private_task");
+    await f.post(`/conversations/${encodeURIComponent(f.conversationId)}/task-mode`, { taskMode: "conversation", expectedRevision: first.installationRevision });
+    expect((await read()).taskMode).toBe("conversation");
+    const root = await fixture({ accountWorker: false });
+    expect(root.registry.getInstallation(root.installationId)!.taskMode).toBe("conversation");
+  });
+
   test("the owner's worker flips the installation's mode with the revision check; the session and thread report it; the root answers 404", async () => {
     const f = await fixture({ privateMode: false });
     const session = await (await f.call("/session")).json() as { agents: Array<{ taskMode: string; installationRevision: number }> };
