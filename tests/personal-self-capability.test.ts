@@ -184,3 +184,19 @@ test("mcp_list and mcp_tools take strict arguments and their results are validat
   expect(provider.operations.mcp_tools!.description).toContain("确认");
   expect(JSON.stringify(provider.operations.update_config!.parameters)).toContain("mcpServers");
 });
+
+
+test("schedule_get exposes complete requirements through the admitted capability", async () => {
+  const record = run(); const message = "完整要求".repeat(500);
+  const result = { schedule_id: "11111111-1111-4111-8111-111111111111", revision: 1, enabled: true, message,
+    schedule: { kind: "daily", time: "09:00", timezone: "Asia/Shanghai" }, timezone: "Asia/Shanghai",
+    summary: "每天 09:00", next_run_at: "2026-10-21T09:00:00+08:00", destination: { kind: "task_page" } };
+  const calls: unknown[] = [];
+  const provider = createSelfCapabilityProvider({ runForClientRequestId: () => record, async invoke(...args) { calls.push(args); return result; } });
+  const request = context();
+  expect(await provider.invoke(request, "schedule_get", { schedule_id: result.schedule_id })).toEqual(result);
+  expect(provider.operations.schedule_list!.description).toContain("schedule_get");
+  expect(provider.operations.schedule_get!.description).toContain("完整原文");
+  await expect(provider.invoke(context(), "schedule_get", { schedule_id: result.schedule_id, userId: "forged" })).rejects.toMatchObject({ code: "self_invalid_input" });
+  expect(calls).toHaveLength(1);
+});

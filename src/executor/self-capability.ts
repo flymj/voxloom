@@ -115,7 +115,8 @@ export function createSelfCapabilityProvider(options: SelfCapabilityOptions): in
         parameters: { type: "object", additionalProperties: false, required: ["message", "schedule"], properties: {
           message: { type: "string", minLength: 1, maxLength: 8_192 }, schedule: { type: "object" }, destination: { enum: ["task_page", "conversation", "initiator"] } } },
       },
-      schedule_list: { description: "列出你的定时任务及其 revision、状态和下次运行时间（用于获取 expected_revision）。", parameters: { type: "object", properties: {}, additionalProperties: false } },
+      schedule_list: { description: "列出你的定时任务及其 revision、状态和下次运行时间（用于获取 expected_revision）。message 只是前 200 字摘要；用户询问完整要求时，必须按 schedule_id 调用 schedule_get，不要依靠历史对话猜测。", parameters: { type: "object", properties: {}, additionalProperties: false } },
+      schedule_get: { description: "读取你的单个定时任务完整要求、时间规则、时区、投递位置和当前状态。schedule_id 来自 schedule_list；message 是保存的完整原文。schedule_history 仅用于运行记录，不能替代计划详情。", parameters: { type: "object", additionalProperties: false, required: ["schedule_id"], properties: { schedule_id: { type: "string" } } } },
       schedule_update: {
         description: `修改定时任务的 message、schedule 或 destination。expected_revision 来自 schedule_list；时间按 schedule 中的时区解释。destination 的含义：${SCHEDULE_DESTINATION_DESCRIPTION}返回新的 revision 与 next_run_at。`,
         parameters: { type: "object", additionalProperties: false, required: ["schedule_id", "expected_revision", "patch"], properties: {

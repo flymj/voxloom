@@ -48,7 +48,7 @@ import { mcpRunGrantSchema, type McpRunGrant } from "./mcp-mount.ts";
 import { questionChoiceLabelsSchema, questionEventInteractionSchema, STAGE_CODES, STATUS_CODES, TERMINAL_CODES } from "../accounts/personal-tools/run-events/model.ts";
 import { RUN_EVENT_BODY_MAX_CHARS } from "../admin/console/client/shared/run-event-body-bounds.ts";
 import { TRACE_LIMITS, traceWireStepSchema, type TraceWireStep } from "../trace/run-trace.ts";
-import { SELF_ERROR_CODES, SELF_DESTINATION_LINK_CODES, SelfExecutionError, mcpToolsArgsSchema, selfDescribeArgsSchema, selfDescribeResultSchema, selfResultSchema, selfUpdateConfigArgsSchema, scheduleCreateArgsSchema, scheduleHistoryArgsSchema, scheduleRevisionArgsSchema, scheduleUpdateArgsSchema, skillsResultSchema, SKILLS_OPERATIONS, type SelfExecutionPort, type SkillsExecutionPort } from "../accounts/personal-tools/self-protocol.ts";
+import { SELF_ERROR_CODES, SELF_DESTINATION_LINK_CODES, SelfExecutionError, mcpToolsArgsSchema, selfDescribeArgsSchema, selfDescribeResultSchema, selfResultSchema, selfUpdateConfigArgsSchema, scheduleGetArgsSchema, scheduleCreateArgsSchema, scheduleHistoryArgsSchema, scheduleRevisionArgsSchema, scheduleUpdateArgsSchema, skillsResultSchema, SKILLS_OPERATIONS, type SelfExecutionPort, type SkillsExecutionPort } from "../accounts/personal-tools/self-protocol.ts";
 import { dingTalkMessageArgsSchema, dingTalkMessageStatusArgsSchema } from '../accounts/personal-tools/dingtalk-message-protocol.ts';
 import { AGENT_CALL_ERROR_CODES, AgentCallError, AGENT_CALL_OPERATIONS, agentCallResultSchema, type AgentCallExecutionPort } from "../accounts/personal-tools/agent-call-protocol.ts";
 import { AGENT_ARTIFACT_ERROR_CODES, AGENT_ARTIFACT_OPERATIONS, AgentArtifactError, agentArtifactLinkPublishSchema, agentArtifactLinkReadResultSchema, agentArtifactHandoffResultSchema, agentArtifactListResultSchema, agentArtifactPublishResultSchema, type AgentArtifactExecutionPort } from "../accounts/personal-tools/agent-artifact-protocol.ts";
@@ -164,6 +164,7 @@ export const linkSchemas = {
     z.object({ runRef, operation: z.literal("update_config"), args: selfUpdateConfigArgsSchema }).strict(),
     z.object({ runRef, operation: z.literal("schedule_create"), args: scheduleCreateArgsSchema }).strict(),
     z.object({ runRef, operation: z.literal("schedule_list"), args: selfDescribeArgsSchema }).strict(),
+    z.object({ runRef, operation: z.literal("schedule_get"), args: scheduleGetArgsSchema }).strict(),
     z.object({ runRef, operation: z.literal("schedule_update"), args: scheduleUpdateArgsSchema }).strict(),
     z.object({ runRef, operation: z.literal("schedule_pause"), args: scheduleRevisionArgsSchema }).strict(),
     z.object({ runRef, operation: z.literal("schedule_resume"), args: scheduleRevisionArgsSchema }).strict(),

@@ -2171,7 +2171,7 @@ export class PersonalToolsService implements PersonalHttpService {
             }
           }
           if ((SCHEDULE_OPERATIONS as readonly string[]).includes(operation)) {
-            const mutating = operation !== "schedule_list" && operation !== "schedule_history";
+            const mutating = operation !== "schedule_list" && operation !== "schedule_get" && operation !== "schedule_history";
             const detail = (result: Record<string, unknown> | null, code?: string) => ({ operation, outcome: result === null ? "refused" : "applied", ...(code === undefined ? {} : { code }),
               ...(result !== null && typeof result.schedule_id === "string" ? { schedule_id: result.schedule_id } : {}),
               ...(result !== null && operation === "schedule_create" && typeof result.next_run_at === "string" ? { next_run_at: result.next_run_at } : {}) });

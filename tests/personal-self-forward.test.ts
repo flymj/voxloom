@@ -99,3 +99,16 @@ test('group schedule refusal retains the exact owner reason across the link', as
     code: 'self_schedule_forbidden', details: { reason: 'not_shared_identity_owner' },
   });
 });
+
+
+test("schedule_get crosses the production executor link with full requirements", async () => {
+  const { server, client } = await pair();
+  const id = "11111111-1111-4111-8111-111111111111";
+  const result = { schedule_id: id, revision: 1, enabled: true, message: "完整要求".repeat(2000),
+    schedule: { kind: "daily", time: "09:00", timezone: "Asia/Shanghai" }, timezone: "Asia/Shanghai",
+    summary: "每天 09:00", next_run_at: "2026-10-21T09:00:00+08:00", destination: { kind: "task_page" } };
+  server.register("self.invoke", { params: linkSchemas.selfParams, codes: [], handler: params => {
+    expect(params).toMatchObject({ runRef: "run-1", operation: "schedule_get", args: { schedule_id: id } }); return result;
+  } });
+  expect(await invokeSelfThroughLink(client, "run-1", "schedule_get", { schedule_id: id }, context())).toEqual(result);
+});

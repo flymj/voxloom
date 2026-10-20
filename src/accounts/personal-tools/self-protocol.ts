@@ -6,7 +6,7 @@ import { MCP_SERVER_ID_PATTERN } from "../../config/settings.ts";
 import { connectedAccountAwarenessSchema } from "./account-awareness.ts";
 import { dingTalkMessageArgsSchema, dingTalkMessageStatusArgsSchema, dingTalkMessageResultSchema, type DingTalkMessageOperation } from './dingtalk-message-protocol.ts';
 
-export const SCHEDULE_OPERATIONS = ["schedule_create", "schedule_list", "schedule_update", "schedule_pause", "schedule_resume", "schedule_delete", "schedule_history"] as const;
+export const SCHEDULE_OPERATIONS = ["schedule_create", "schedule_list", "schedule_get", "schedule_update", "schedule_pause", "schedule_resume", "schedule_delete", "schedule_history"] as const;
 export type ScheduleOperation = (typeof SCHEDULE_OPERATIONS)[number];
 export const MCP_OPERATIONS = ["mcp_list", "mcp_tools"] as const;
 export type McpOperation = (typeof MCP_OPERATIONS)[number];
@@ -58,6 +58,7 @@ export const scheduleUpdateArgsSchema = z.object({
   }).strict().refine(value => Object.values(value).some(entry => entry !== undefined), "empty_patch"),
 }).strict();
 export const scheduleRevisionArgsSchema = z.object({ schedule_id: scheduleId, expected_revision: expectedRevision }).strict();
+export const scheduleGetArgsSchema = z.object({ schedule_id: scheduleId }).strict();
 export const scheduleHistoryArgsSchema = z.object({ schedule_id: scheduleId, limit: z.number().int().min(1).max(20).optional() }).strict();
 export const mcpToolsArgsSchema = z.object({ server_id: z.string().regex(MCP_SERVER_ID_PATTERN) }).strict();
 export const selfInvocationSchema = z.discriminatedUnion("operation", [
@@ -65,6 +66,7 @@ export const selfInvocationSchema = z.discriminatedUnion("operation", [
   z.object({ operation: z.literal('dingtalk_message_status'), args: dingTalkMessageStatusArgsSchema }).strict(),
   z.object({ operation: z.literal("schedule_create"), args: scheduleCreateArgsSchema }).strict(),
   z.object({ operation: z.literal("schedule_list"), args: z.object({}).strict() }).strict(),
+  z.object({ operation: z.literal("schedule_get"), args: scheduleGetArgsSchema }).strict(),
   z.object({ operation: z.literal("schedule_update"), args: scheduleUpdateArgsSchema }).strict(),
   z.object({ operation: z.literal("schedule_pause"), args: scheduleRevisionArgsSchema }).strict(),
   z.object({ operation: z.literal("schedule_resume"), args: scheduleRevisionArgsSchema }).strict(),
@@ -135,14 +137,19 @@ export const scheduleStateResultSchema = z.object({ schedule_id: scheduleId, rev
 export const scheduleListResultSchema = z.object({ schedules: z.array(z.object({
   schedule_id: scheduleId, revision: z.number().int().min(1), enabled: z.boolean(), summary: z.string().max(400), next_run_at: iso.nullable(), message: z.string().max(200), destination: scheduleDestinationViewSchema, last_delivery_outcome: z.string().max(128),
 }).strict()).max(20) }).strict();
+export const scheduleGetResultSchema = z.object({
+  schedule_id: scheduleId, revision: z.number().int().min(1), enabled: z.boolean(),
+  message: z.string().min(1).max(8_192), schedule: z.record(z.string(), z.unknown()), timezone: z.string().max(128),
+  summary: z.string().max(400), next_run_at: iso.nullable(), destination: scheduleDestinationViewSchema,
+}).strict();
 export const scheduleHistoryResultSchema = z.object({ schedule_id: scheduleId, runs: z.array(z.object({
   scheduled_for: iso, outcome: z.enum(["pending", "created", "skipped"]), reason: z.string().max(64).nullable(), request_id: z.string().max(128).nullable(), delivery_outcome: z.string().max(128),
 }).strict()).max(20) }).strict();
 export const scheduleResultSchemas = {
-  schedule_create: scheduleCreateResultSchema, schedule_list: scheduleListResultSchema, schedule_update: scheduleStateResultSchema, schedule_pause: scheduleStateResultSchema,
+  schedule_create: scheduleCreateResultSchema, schedule_list: scheduleListResultSchema, schedule_get: scheduleGetResultSchema, schedule_update: scheduleStateResultSchema, schedule_pause: scheduleStateResultSchema,
   schedule_resume: scheduleStateResultSchema, schedule_delete: scheduleStateResultSchema, schedule_history: scheduleHistoryResultSchema,
 } as const;
-export const selfResultSchema = z.union([selfDescribeResultSchema, selfUpdateConfigResultSchema, mcpListResultSchema, mcpToolsResultSchema, scheduleCreateResultSchema, scheduleListResultSchema, scheduleStateResultSchema, scheduleHistoryResultSchema, dingTalkMessageResultSchema]);
+export const selfResultSchema = z.union([selfDescribeResultSchema, selfUpdateConfigResultSchema, mcpListResultSchema, mcpToolsResultSchema, scheduleCreateResultSchema, scheduleListResultSchema, scheduleGetResultSchema, scheduleStateResultSchema, scheduleHistoryResultSchema, dingTalkMessageResultSchema]);
 export type SelfUpdateConfigResult = z.output<typeof selfUpdateConfigAppliedSchema>;
 export type SelfAwaitingApproval = z.output<typeof selfAwaitingApprovalSchema>;
 export type SelfDescribeResult = z.output<typeof selfDescribeResultSchema>;

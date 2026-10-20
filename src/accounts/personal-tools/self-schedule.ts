@@ -6,7 +6,7 @@ import type { ScheduleConversationDelivery } from "./schedule-conversation.ts";
 import type { PersonalTaskRequest } from "./model.ts";
 import { describeSchedule, isoWithZone, scheduleDestinationView, PersonalScheduleError, type PersonalScheduleStore, type ScheduleDestination, type ScheduleRecord } from "./schedule-store.ts";
 import {
-  SelfExecutionError, scheduleCreateArgsSchema, scheduleHistoryArgsSchema, scheduleRevisionArgsSchema, scheduleUpdateArgsSchema,
+  SelfExecutionError, scheduleGetArgsSchema, scheduleCreateArgsSchema, scheduleHistoryArgsSchema, scheduleRevisionArgsSchema, scheduleUpdateArgsSchema,
   type ScheduleOperation,
 } from "./self-protocol.ts";
 
@@ -68,6 +68,14 @@ export async function runScheduleOperation(input: {
         const created = store.create({ userId, ownerAccountId: request.agent.ownerAccountId, agentId: request.agent.agentId, message: args.message,
           schedule: args.schedule, destination, createdFromRequestId: input.requestId, now });
         return { schedule_id: created.scheduleId, next_run_at: when(created), summary: describeSchedule(created), destination: scheduleDestinationView(created.destination), revision: created.revision };
+      }
+      case "schedule_get": {
+        const args = parse(scheduleGetArgsSchema, input.args);
+        const row = store.get(userId, args.schedule_id);
+        if (!row) throw new SelfExecutionError("self_schedule_not_found");
+        return { schedule_id: row.scheduleId, revision: row.revision, enabled: row.enabled,
+          message: row.message, schedule: row.schedule, timezone: row.timezone, summary: describeSchedule(row),
+          next_run_at: when(row), destination: scheduleDestinationView(row.destination) };
       }
       case "schedule_list":
         return { schedules: store.list(userId).map(row => ({ schedule_id: row.scheduleId, revision: row.revision, enabled: row.enabled, summary: describeSchedule(row), next_run_at: when(row), message: row.message.slice(0, 200), destination: scheduleDestinationView(row.destination), last_delivery_outcome: store.listRuns(userId, row.scheduleId, 1)[0]?.deliveryOutcome ?? "pending" })) };

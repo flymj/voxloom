@@ -14,10 +14,10 @@ export interface SelfOperationStatus { op: string; available: boolean; code: Sel
 export const ALL_SELF_OPERATIONS = [
   ...DINGTALK_MESSAGE_OPERATIONS,
   "describe", "update_config", "host_skills.info", "host_skills.list", "host_skills.install", "host_skills.enable",
-  "schedule_create", "schedule_list", "schedule_update", "schedule_pause", "schedule_resume", "schedule_delete", "schedule_history",
+  "schedule_create", "schedule_list", "schedule_get", "schedule_update", "schedule_pause", "schedule_resume", "schedule_delete", "schedule_history",
   "mcp_list", "mcp_tools",
 ] as const;
-export const IMPLEMENTED_SELF_OPERATIONS: ReadonlySet<string> = new Set(["describe", "update_config", "schedule_create", "schedule_list", "schedule_update", "schedule_pause", "schedule_resume", "schedule_delete", "schedule_history", "host_skills.info", "host_skills.list", "host_skills.install", "host_skills.enable", "mcp_list", "mcp_tools"]);
+export const IMPLEMENTED_SELF_OPERATIONS: ReadonlySet<string> = new Set(["describe", "update_config", "schedule_create", "schedule_list", "schedule_get", "schedule_update", "schedule_pause", "schedule_resume", "schedule_delete", "schedule_history", "host_skills.info", "host_skills.list", "host_skills.install", "host_skills.enable", "mcp_list", "mcp_tools"]);
 /** Never available to a run another Agent (agent_call) or an external A2A caller started. */
 const CONFIG_WRITES = new Set(["update_config", "host_skills.install", "host_skills.enable"]);
 const OWNER_ONLY = new Set(["update_config", "mcp_list", "mcp_tools", "host_skills.info", "host_skills.list", "host_skills.install", "host_skills.enable"]);
