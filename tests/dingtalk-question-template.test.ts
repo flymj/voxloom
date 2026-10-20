@@ -46,6 +46,8 @@ for (const filename of ['voxloom-ai-card-template.json', 'voxloom-code-review-ca
       expect(editor.variableList.find((v:any)=>v.name===`progressLine${i}`)).toMatchObject({type:'string',private:false});
       expect(rows.find(n=>n.id===`node_voxloom_progress_line_${i}`)).toMatchObject({componentName:'BaseText',props:{text:{content:'${progressLine'+i+'}'},maxLine:{value:1}}});
       expect(document.widgetInfo).toContain(`data.cardData.progressLine${i}`);
+      const nativeRow=document.widgetInfo.match(new RegExp(`<FastTextView userId="node_voxloom_progress_line_${i}"[^>]*>`))?.[0];
+      expect(nativeRow).toContain("data.cardData.flowStatus");
     }
   });
 }
