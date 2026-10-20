@@ -1,6 +1,7 @@
 import { existsSync, readFileSync } from "node:fs";
 
 export interface TaskCardVerdict {
+  structuredProgress?: boolean;
   verifiedAt: number;
   connectionId: string;
   templateId: string | null;
@@ -29,6 +30,7 @@ export function parseTaskCardVerdict(raw: unknown): TaskCardVerdict {
     terminalRetryOk: boo("terminalRetryOk"), isolatesStaleUpdates: boo("isolatesStaleUpdates"),
     maxUpdateChars: num("maxUpdateChars"), minUpdateIntervalMs: num("minUpdateIntervalMs"),
     notes: String(o.notes),
+    ...(o.structuredProgress === undefined ? {} : { structuredProgress: boo("structuredProgress") }),
   };
 }
 export function loadTaskCardVerdict(path: string): TaskCardVerdict | null {
@@ -47,6 +49,7 @@ export function taskCardPolicy(v: TaskCardVerdict, identity?: TaskCardIdentity) 
   const streamingEnabled = matches && v.templateId !== null && v.createIdempotent && v.resumeUpdateByStreamId && v.terminalRetryOk;
   return {
     streamingEnabled,
+    structuredProgress: streamingEnabled && v.structuredProgress === true,
     isolatesStaleUpdates: streamingEnabled && v.isolatesStaleUpdates,
     maxUpdateChars: v.maxUpdateChars,
     minUpdateIntervalMs: Math.max(1000, v.minUpdateIntervalMs),

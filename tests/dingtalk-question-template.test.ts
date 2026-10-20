@@ -34,3 +34,18 @@ for (const filename of ['voxloom-ai-card-template.json', 'voxloom-code-review-ca
     expect(document.widgetInfo).toContain('voxloom_question_reply');
   });
 }
+
+
+for (const filename of ['voxloom-ai-card-template.json', 'voxloom-code-review-card-template.json']) {
+  test(`${filename} keeps progress in five plain native rows outside streamed Markdown`, () => {
+    const document = JSON.parse(readFileSync(new URL(`../assets/dingtalk/${filename}`, import.meta.url), 'utf8'));
+    const editor = JSON.parse(document.editorData);
+    const rows = nodes(editor.schema.componentsTree).filter(n=>/^node_voxloom_progress_line_[1-5]$/.test(n.id));
+    expect(rows).toHaveLength(5);
+    for (let i=1;i<=5;i++) {
+      expect(editor.variableList.find((v:any)=>v.name===`progressLine${i}`)).toMatchObject({type:'string',private:false});
+      expect(rows.find(n=>n.id===`node_voxloom_progress_line_${i}`)).toMatchObject({componentName:'BaseText',props:{text:{content:'${progressLine'+i+'}'},maxLine:{value:1}}});
+      expect(document.widgetInfo).toContain(`data.cardData.progressLine${i}`);
+    }
+  });
+}

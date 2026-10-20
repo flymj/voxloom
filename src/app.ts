@@ -114,7 +114,9 @@ export async function createAppStreamSendPort(options: {
       connectionId,
       templateId: connection === null ? null : effectiveCodingCardTemplateId(connection),
     });
-    return { ...options.adapter.capabilities(connectionId), isolatesStaleUpdates: policy?.isolatesStaleUpdates ?? false };
+    const { structuredProgress: _adapterProgress, ...adapterCaps } = options.adapter.capabilities(connectionId);
+    return { ...adapterCaps, isolatesStaleUpdates: policy?.isolatesStaleUpdates ?? false,
+      ...(policy?.structuredProgress === true ? { structuredProgress: true } : {}) };
   };
   const cached = await createCachedSyncStreamPort({
     port: {
@@ -128,10 +130,12 @@ export async function createAppStreamSendPort(options: {
   });
   return {
     // Registry template changes must revoke stale-update trust even when the verdict file did not change.
-    capabilities: (connectionId: string) => ({
-      ...cached.capabilities(connectionId),
-      isolatesStaleUpdates: capabilities(connectionId).isolatesStaleUpdates,
-    }),
+    capabilities: (connectionId: string) => {
+      const { structuredProgress: _cachedProgress, ...cachedCaps } = cached.capabilities(connectionId);
+      const current = capabilities(connectionId);
+      return { ...cachedCaps, isolatesStaleUpdates: current.isolatesStaleUpdates,
+        ...(current.structuredProgress === true ? { structuredProgress: true } : {}) };
+    },
     prefetch: (connectionIds?: readonly string[]) => cached.prefetch(connectionIds),
     startStream: (input: Parameters<StreamSendPort["startStream"]>[0]) => cached.startStream(input),
     updateStream: (input: Parameters<StreamSendPort["updateStream"]>[0]) => cached.updateStream(input),

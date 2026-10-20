@@ -1,3 +1,4 @@
+import { taskProgressParams } from "./task-progress.ts";
 import type { OutboundMessage } from "../../domain.ts";
 import type { FinalizedPresentation } from "../contracts.ts";
 import { InboundMediaError } from "../../media/inbound-media-error.ts";
@@ -92,6 +93,7 @@ export interface DingTalkStreamUpdate {
 }
 
 export interface DingTalkTaskCardCreate {
+  progress?: readonly string[];
   accessToken: string;
   streamId: string;
   templateId: string;
@@ -537,6 +539,7 @@ export class DingTalkOpenApi implements DingTalkOpenApiPort {
           [input.contentKey]: input.content,
           title: input.title,
           feedbackEnabled: input.feedbackEnabled ? "true" : "false",
+          ...(input.progress === undefined ? {} : taskProgressParams(input.progress)),
           flowStatus: input.waitingForInput ? "3" : "2",
           ...questionChoicesParam(input),
           ...aiCardLayoutParams(input.contentKey),

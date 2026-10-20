@@ -568,10 +568,10 @@ describe("sender inspection over the worker IPC", () => {
 });
 
 
-test("worker stream IPC accepts optional native question metadata", async () => {
+test("worker stream IPC preserves native question metadata and five progress rows", async () => {
  const {createWorkerStreamHandler}=await import("../src/accounts/private-task-channel.ts");const replies:unknown[]=[],starts:unknown[]=[],updates:unknown[]=[];
  const handler=createWorkerStreamHandler({capabilities:()=>({} as any),startStream:async input=>{starts.push(input);},updateStream:async input=>{updates.push(input);}},reply=>replies.push(reply));
- const metadata={waitingForInput:true,questionInteraction:{token:"10000000-0000-4000-8000-000000000001",choices:["确认创建"]}};
+ const metadata={progress:["一","二","三","四","五"],waitingForInput:true,questionInteraction:{token:"10000000-0000-4000-8000-000000000001",choices:["确认创建"]}};
  handler({type:"private_task_stream_start",requestId:"start-question",input:{target:{connectionId:"c",conversationId:"cv",inboundTransportEventId:"m",conversationKind:"group",senderId:"staff"},streamId:"s",templateId:"tpl",contentKey:"content",content:"确认？",title:"等你回复",feedbackEnabled:false,...metadata}});
  handler({type:"private_task_stream_update",requestId:"update-question",input:{connectionId:"c",streamId:"s",operationId:"o",contentKey:"content",content:"确认？",full:true,final:false,error:false,...metadata}});
  await Bun.sleep(0);expect(starts[0]).toMatchObject(metadata);expect(updates[0]).toMatchObject(metadata);expect(replies).toHaveLength(2);

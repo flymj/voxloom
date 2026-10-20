@@ -196,3 +196,42 @@ test("question metadata changes update unchanged text once and retry until ackno
     expect(api.terminalPatches.at(-1)).toMatchObject({flowStatus:"2",questionChoices:"[]"});
   }finally{await adapter.disconnect("c");}
 });
+
+
+test("native progress-only rolling updates never replay the streaming answer body", async () => {
+  let now = 1000;
+  const { adapter, api } = dingtalkTaskCardAdapter({now:()=>now,taskCardVerdict:{...verdict,maxUpdateChars:3000,structuredProgress:true}});
+  const first = ["一","二","三","四","五"];
+  try {
+    await adapter.startStream({target:{connectionId:"c",conversationId:"cv",inboundTransportEventId:"l",conversationKind:"group",senderId:"u1",replyToMessageId:null},streamId:"rows",templateId:"tpl",contentKey:"content",content:"",progress:first,title:"思考中",feedbackEnabled:false});
+    await adapter.updateStream({connectionId:"c",streamId:"rows",operationId:"sixth",contentKey:"content",content:"",progress:["二","三","四","五","六"],full:true,final:false,error:false});
+    expect(api.updates).toHaveLength(0);
+    expect(api.terminalPatches.at(-1)).toMatchObject({progressLine1:"二",progressLine2:"三",progressLine3:"四",progressLine4:"五",progressLine5:"六"});
+    expect(api.terminalPatches.at(-1)?.content).toBeUndefined();
+    now += 1000;
+    await adapter.updateStream({connectionId:"c",streamId:"rows",operationId:"answer",contentKey:"content",content:"最终答复",progress:["二","三","四","五","六"],full:true,final:false,error:false});
+    await adapter.updateStream({connectionId:"c",streamId:"rows",operationId:"end",contentKey:"content",content:"最终答复",progress:[],full:true,final:true,error:false});
+    expect(api.updates.map(x=>({content:x.content,full:x.full,final:x.final}))).toEqual([{content:"最终答复",full:false,final:false},{content:"",full:false,final:true}]);
+  } finally {await adapter.disconnect("c");}
+});
+
+
+test.each(["", "private answer"])("revoked delivery never patches native progress, body %s", async content => {
+ let allowed=true;
+ const {adapter,api}=dingtalkTaskCardAdapter({streamDeliveryAllowed:()=>allowed,taskCardVerdict:{...verdict,structuredProgress:true}});
+ try {
+  await adapter.startStream({target:{connectionId:"c",conversationId:"cv",inboundTransportEventId:"l",conversationKind:"group",senderId:"u1",replyToMessageId:null},streamId:"fenced",templateId:"tpl",contentKey:"content",content:"",progress:[],title:"思考中",feedbackEnabled:false});
+  allowed=false;
+  await expect(adapter.updateStream({connectionId:"c",streamId:"fenced",operationId:"blocked",contentKey:"content",content,progress:["private progress"],full:true,final:false,error:false})).rejects.toThrow();
+  expect(api.terminalPatches).toHaveLength(0);expect(api.updates).toHaveLength(0);
+ }finally{await adapter.disconnect("c");}
+});
+
+test("terminal update clears previously acknowledged native rows without relying on current capability",async()=>{
+ const {adapter,api}=dingtalkTaskCardAdapter({taskCardVerdict:{...verdict,structuredProgress:true}});
+ try{
+  await adapter.startStream({target:{connectionId:"c",conversationId:"cv",inboundTransportEventId:"l",conversationKind:"group",senderId:"u1",replyToMessageId:null},streamId:"cleanup",templateId:"tpl",contentKey:"content",content:"结论",progress:["已核对"],title:"思考中",feedbackEnabled:false});
+  await adapter.updateStream({connectionId:"c",streamId:"cleanup",operationId:"done",contentKey:"content",content:"结论",full:true,final:true,error:false});
+  expect(api.terminalPatches.some(p=>p.progressLine1===""&&p.content===undefined)).toBe(true);
+ }finally{await adapter.disconnect("c");}
+});
