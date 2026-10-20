@@ -31,10 +31,10 @@ export const PROGRESS_UNAVAILABLE_TEXT = "进度暂不可用，任务状态与�
 const OWNER = "stream-delivery-pump";
 const DEFAULT_THROTTLE_MS = 1000;
 const DEFAULT_UPDATE_TIMEOUT_MS = 5000;
-export const GROUP_PROGRESS_LIMIT = 10;
+export const GROUP_PROGRESS_LIMIT = 5;
 export const GROUP_PROGRESS_ITEM_CHARS = 120;
 
-/** Split progress commits on newlines, keep the newest ten non-empty lines, and cap each line. */
+/** Split progress commits on newlines, keep the newest five non-empty lines, and cap each line. */
 export function groupProgressLines(texts: readonly string[]): string[] {
   const lines: string[] = [];
   for (const text of texts) {
