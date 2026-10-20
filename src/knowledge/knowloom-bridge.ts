@@ -1,6 +1,8 @@
 import { lstatSync, readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 
+import { KNOWLOOM_REQUEST_TIMEOUT_MS } from "./knowloom-runtime.ts";
+
 import { MCP_RESPONSE_TOO_LARGE, McpClient, McpError, type McpFetch, type McpTool } from "../mcp/client.ts";
 
 // KnowLoom-specific wrapper over the generic MCP client (src/mcp/client.ts): it
@@ -10,7 +12,6 @@ import { MCP_RESPONSE_TOO_LARGE, McpClient, McpError, type McpFetch, type McpToo
 // not issued; a stateful server's is still echoed by the client.
 const KNOWN_QUERY_MODES = new Set(["fast", "answer", "deep", "research"]);
 const BRIDGE_CLIENT_INFO = { name: "voxloom", version: "0.1.4" } as const;
-const BRIDGE_TIMEOUT_MS = 60_000;
 
 export type FetchLike = (
   url: string,
@@ -193,7 +194,7 @@ export class KnowLoomBridge {
     const authorization = options.authorization?.trim() ?? "";
     this.#authorization = authorization === "" ? null : authorization;
     this.#fetchFn = options.fetchFn;
-    this.#timeoutMs = options.timeoutMs ?? BRIDGE_TIMEOUT_MS;
+    this.#timeoutMs = options.timeoutMs ?? KNOWLOOM_REQUEST_TIMEOUT_MS;
   }
 
   /** Built on first use so an invalid endpoint surfaces as a call failure (status() reports it), as before. */

@@ -40,7 +40,7 @@ test("KnowLoom MCP config is an enabled HTTP server", () => {
     type: "http",
     url: "http://127.0.0.1:8100/mcp/",
     enabled: true,
-    timeout: 30,
+    timeout: 180,
     label: "KnowLoom",
     tool_prefix: "knowloom",
   });
@@ -48,7 +48,7 @@ test("KnowLoom MCP config is an enabled HTTP server", () => {
     type: "http",
     url: "http://127.0.0.1:8100/mcp/",
     enabled: true,
-    timeout: 30,
+    timeout: 180,
     label: "KnowLoom",
     tool_prefix: "knowloom",
     headers: { Authorization: "Bearer token" },
