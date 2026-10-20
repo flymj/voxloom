@@ -7,7 +7,8 @@ import {
 } from "../src/accounts/personal-tools/channel-coordinator.ts";
 import { ChannelTaskLedger, PLATFORM_OWNER_ACCOUNT_ID, type SubmitIntakeInput } from "../src/accounts/personal-tools/channel-ledger.ts";
 import { PersonalTraceStore } from "../src/trace/trace-store.ts";
-import { AccountError } from "../src/accounts/store.ts";
+import { Database } from "bun:sqlite";
+import { AccountError, AccountStore, ACCOUNT_SCHEMA } from "../src/accounts/store.ts";
 
 const cleanup: (() => void)[] = [];
 afterEach(() => { for (const close of cleanup.splice(0).reverse()) close(); });
@@ -417,4 +418,51 @@ test("group repark admits a new request and keeps its watch after restart withou
   f.state.status = "completed";
   await restarted.tick();
   expect(f.ledger.listDeliveries({ intakeId: id }).some(d => d.requestId === requestId && d.kind === "result")).toBe(true);
+});
+
+describe("first-contact account binding", () => {
+  for (const group of [false, true]) test(`a newcomer's ordinary first ${group ? "group" : "direct"} message proactively includes a private binding link`, async () => {
+    const f = fixture(); let bound = false;
+    f.state.needs = null; f.state.status = "running";
+    f.ports.resolveSender = () => bound ? { userId: USER } : null;
+    f.ports.provisionDingTalkAccount = () => { bound = true; return { userId: USER, outcome: "created" }; };
+    const c = f.coordinator();
+    const id = f.submit("帮我看看这个任务", group ? f.group : {});
+    await c.tick();
+    const deliveries = f.bodies(id), welcome = deliveries.find(d => d.dedupeKey === "onboarding:welcome")!;
+    expect(welcome).toBeDefined();
+    expect(welcome).toMatchObject({ targetKind: "direct", audience: "initiator" });
+    expect(welcome.text).toMatch(URL_RE);
+    expect(f.issued.map(link => link.purpose)).toEqual(["link_existing"]);
+    expect(f.state.admitted).toBe(1);
+    expect(deliveries.filter(d => d.targetKind === "conversation").every(d => !URL_RE.test(d.text))).toBe(true);
+    expect(JSON.stringify(f.events(id))).not.toContain("TOKEN");
+    const second = f.submit("继续", group ? f.group : {}); await c.tick();
+    expect(f.bodies(second).some(d => d.dedupeKey === "onboarding:welcome")).toBe(false);
+    expect(f.issued).toHaveLength(1);
+  });
+});
+
+test("a first ordinary request with real link cooldowns can immediately connect its missing provider and resume", async () => {
+  const f = fixture();
+  const db = new Database(":memory:"); cleanup.push(() => db.close());
+  db.exec(ACCOUNT_SCHEMA); const accounts = new AccountStore(db);
+  f.ports.resolveSender = (sender) => {
+    if (sender.subjectKind !== "staff" && sender.subjectKind !== "open") return null;
+    const user = accounts.dingtalkBindings().resolve({ ...sender, subjectKind: sender.subjectKind }); return user === null ? null : { userId: user.userId };
+  };
+  f.ports.provisionDingTalkAccount = (identity) => {
+    const result = accounts.registerFromDingTalk(identity, f.clock.t);
+    return "user" in result ? { userId: result.user.userId, outcome: result.outcome } : { refused: result.reason };
+  };
+  f.ports.issueLoginLink = (userId, purpose, identity) => {
+    f.issued.push({ userId, purpose, identity });
+    return { url: `${ORIGIN}/login/link/${accounts.issueLoginLink({ userId, purpose, identity, now: f.clock.t }).token}` };
+  };
+  const id = f.submit("查一下我的 a1 工作项"), c = f.coordinator();
+  await c.tick(); await c.tick();
+  expect(f.bodies(id).find(d => d.dedupeKey === "connect:a1")).toBeDefined();
+  expect(f.issued.map(link => link.purpose)).toEqual(["link_existing", "connect:a1"]);
+  f.state.connected = true; await c.tick();
+  expect(f.state.resumed).toBe(1);
 });

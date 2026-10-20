@@ -256,3 +256,12 @@ test("publish: nothing is fetched for a task that is not completed", async () =>
   const h = await open(reading(task("running"))); await flush(); await flush();
   expect(h.calls.some((c: any) => String(c.path).endsWith("/publish"))).toBe(false); h.dispose();
 });
+
+test("linked history displays its retained task but cannot reply, cancel or approve with the target account", async () => {
+  const h = await open(reading(task("waiting_for_input", { linkedHistory: true, question: "Original question" })));
+  expect(h.page.node.textContent).toContain("已关联帐号的历史任务");
+  expect(h.page.node.textContent).toContain("Original private request");
+  for (const action of ["回复", "取消任务", "批准", "重试"]) expect(buttons(h)).not.toContain(action);
+  expect(posts(h)).toEqual([]);
+  h.dispose();
+});

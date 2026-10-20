@@ -318,11 +318,12 @@ export type CollaborationInput = Omit<CollaborationOptions, "live"> & { load(): 
 export interface DetailOptions { collaboration?: CollaborationInput; caller: string; agentName: string | undefined; tab: DetailTab; onTab(tab: DetailTab): void; actions: TaskActions; interactive: boolean; trace?: TraceInput; events?: EventsInput; publish?: PublishInput }
 /** The right-hand detail: head, meta, tabs. Both tab bodies are built once, so a reply draft survives a tab switch. */
 export function taskDetail(task: TaskView, options: DetailOptions): HTMLElement[] {
-  const live = options.interactive && task.revokedAt === null && task.state !== "unavailable";
+  const live = options.interactive && !task.linkedHistory && task.revokedAt === null && task.state !== "unavailable";
   const top = el("div", "detail-top"), needsYou = live && (task.attention !== null || task.state === "waiting_for_input" || task.state === "waiting_for_approval" || task.state === "waiting_for_account");
   top.append(taskBadgeNode(task));
   if (needsYou) top.append(statusBadge("warn", "需要你处理"));
   if (task.rehearsal) top.append(rehearsalBadge());
+  if (task.linkedHistory) top.append(statusBadge("neutral", "已关联帐号的历史任务"));
   top.append(el("span", "detail-id", "TASK " + task.id.slice(0, 8)));
   const meta = rows("detail-meta", [["来源", sources[task.source]], ["发起者", options.caller], ["Agent", options.agentName ?? "助手"], ["范围", "仅本人可见"]]);
   // The trace is read only when Telemetry is first shown (or the owner asks why a task stopped), never on every list render.

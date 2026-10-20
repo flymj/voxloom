@@ -86,7 +86,7 @@ function foregroundInstallationId(scope: string): string | null {
   return /^([^:]+):foreground(?::|$)/u.exec(scope)?.[1] ?? null;
 }
 
-export const REGISTRY_SCHEMA_VERSION = 80;
+export const REGISTRY_SCHEMA_VERSION = 81;
 const SCHEMA_VERSION = REGISTRY_SCHEMA_VERSION;
 const ROUTINE_CONTROL_SCHEMA = `
 CREATE TABLE IF NOT EXISTS routine_run_grants(
@@ -3361,6 +3361,10 @@ export class Registry {
               AND NOT EXISTS (SELECT 1 FROM audit WHERE audit.action='installation.web_access' AND audit.entity_type='installation'
                 AND audit.entity_id=installations.installation_id AND audit.detail_json LIKE '%"webAccess":%')`);
           current = 80;
+        }
+        if (current === 80) {
+          // ACCOUNT_SCHEMA creates the durable link/history relation without rewriting any task data.
+          current = 81;
         }
         if (current !== stored.version) {
           db.query("UPDATE schema_meta SET version=? WHERE singleton=1").run(current);

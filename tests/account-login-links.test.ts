@@ -89,6 +89,14 @@ describe("one-time login links (R4)", () => {
     expect(() => store.issueLoginLink({ userId: user.userId, purpose: "login", identity: IDENTITY, now: NOW + 30_000 })).not.toThrow();
   });
 
+  test("a welcome binding link does not block the first task's provider connection, while each cooldown still applies", () => {
+    const { store, user } = fixture();
+    store.issueLoginLink({ userId: user.userId, purpose: "link_existing", identity: IDENTITY, now: NOW });
+    expect(() => store.issueLoginLink({ userId: user.userId, purpose: "connect:a1", identity: IDENTITY, now: NOW + 1 })).not.toThrow();
+    expect(() => store.issueLoginLink({ userId: user.userId, purpose: "link_existing", identity: IDENTITY, now: NOW + 2 })).toThrow();
+    expect(() => store.issueLoginLink({ userId: user.userId, purpose: "connect:dws", identity: IDENTITY, now: NOW + 2 })).toThrow();
+  });
+
   test("purposes are validated", () => {
     const { store, user } = fixture();
     for (const purpose of ["admin", "connect:", "connect:A1", "connect:a1/../x"]) {
@@ -150,12 +158,35 @@ describe("link_existing merge (spec 5.6)", () => {
     expect((thrown(() => f.store.linkExistingAccount({ linkId: f.linkId, targetUserId: f.existing.userId, hasData: false, now: NOW + 3 })) as accounts.AccountError).code).toBe("LINK_INVALID");
   });
 
-  test("an auto account with data stays untouched: 409 and nothing moves", async () => {
+  test("linking a nonempty account preserves its history owner and revokes old login credentials", async () => {
     const f = await withPasswordAccount();
-    const error = thrown(() => f.store.linkExistingAccount({ linkId: f.linkId, targetUserId: f.existing.userId, hasData: true, now: NOW + 2 })) as accounts.AccountError;
-    expect(error).toMatchObject({ code: "AUTO_ACCOUNT_HAS_DATA", status: 409, message: "自动创建的帐号已有数据，请联系管理员合并" });
+    const old = f.store.issueLoginLink({ userId: f.user.userId, purpose: "login", identity: { ...IDENTITY, subjectId: "other" }, now: NOW });
+    const session = f.store.consumeLoginLink(old.token, { now: NOW + 1 }).session;
+    const token = f.store.issueAccessToken(f.user.userId, "http://localhost", NOW);
+    const moved = f.store.linkExistingAccount({ linkId: f.linkId, targetUserId: f.existing.userId, hasData: true, now: NOW + 2 });
+    expect(moved.toUserId).toBe(f.existing.userId);
     expect(f.store.getUser(f.user.userId)).not.toBeNull();
+    expect(f.store.linkedHistoryOwners(f.existing.userId)).toEqual([f.user.userId]);
+    expect(f.store.linkedHistoryOwners(f.user.userId)).toEqual([]);
+    expect(f.store.dingtalkBindings().resolve({ ...IDENTITY, subjectKind: "staff" })?.userId).toBe(f.existing.userId);
+    expect(f.store.getSession(session.sessionToken, NOW + 3)).toBeNull();
+    expect(() => f.store.issueAccessToken(f.user.userId, "http://localhost", NOW + 3)).toThrow();
+    expect(() => f.store.issueLoginLink({ userId: f.user.userId, purpose: "login", identity: IDENTITY, now: NOW + MIN })).toThrow();
+    expect((f.db.query("SELECT revoked FROM account_access_tokens WHERE token_id=?").get(token.tokenId) as { revoked: number }).revoked).toBe(1);
+    // Retrying a committed merge is safe even after the original link expired.
+    expect(f.store.linkExistingAccount({ linkId: f.linkId, targetUserId: f.existing.userId, hasData: true, now: NOW + DAY })).toEqual(moved);
+    expect(f.store.auditEvents().filter(e => e.event === "binding.linked_existing")).toHaveLength(1);
+    const other = await f.store.register({ username: "other", password: "another correct password" }, NOW);
+    expect(() => f.store.linkExistingAccount({ linkId: f.linkId, targetUserId: other.user.userId, hasData: true, now: NOW + 3 })).toThrow();
+    expect(f.store.linkedHistoryOwners(other.user.userId)).toEqual([]);
+  });
+
+  test("a failed merge rolls the binding and history relation back together", async () => {
+    const f = await withPasswordAccount();
+    f.db.exec("CREATE TRIGGER reject_merge BEFORE INSERT ON account_linked_history BEGIN SELECT RAISE(ABORT, 'disk error'); END");
+    expect(() => f.store.linkExistingAccount({ linkId: f.linkId, targetUserId: f.existing.userId, hasData: true, now: NOW + 2 })).toThrow();
     expect(f.store.dingtalkBindings().resolve({ ...IDENTITY, subjectKind: "staff" })?.userId).toBe(f.user.userId);
+    expect(f.store.linkedHistoryOwners(f.existing.userId)).toEqual([]);
   });
 
   test("refuses an unused link, a wrong purpose, an expired link, the same account and a console-origin 'auto' account", async () => {

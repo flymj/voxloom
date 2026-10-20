@@ -177,8 +177,9 @@ const PARKED_LIMIT = 50;
 /** A request parked for a work account is re-parked at most this many times (a connected account that is still refused is not the missing step). */
 const PARK_CONNECT_ROUNDS = 3;
 /** Scene C (spec 5.4): the first private message to an account that was just created from the sender's DingTalk identity. */
-export const onboardingWelcomeText = (agentName: string): string =>
-  `你好，我是 ${agentName.trim() === "" ? "VoxLoom" : agentName.trim()}。我已经认出你的钉钉企业身份并为你创建了 VoxLoom 帐号，现在可以直接给我派任务。需要我用你的工作帐号（a1 / GitHub / DWS）做事时，我会在这里发连接链接；你也可以随时说「连接 a1」。说「打开管理台」可以进 Console。`;
+export const onboardingWelcomeText = (agentName: string, bindingUrl?: string): string => bindingUrl === undefined ?
+  `你好，我是 ${agentName.trim() === "" ? "VoxLoom" : agentName.trim()}。我已经认出你的钉钉企业身份并为你创建了 VoxLoom 帐号，现在可以直接给我派任务。需要我用你的工作帐号（a1 / GitHub / DWS）做事时，我会在这里发连接链接；你也可以随时说「连接 a1」。说「打开管理台」可以进 Console。` :
+  `你好，我是 ${agentName.trim() === "" ? "VoxLoom" : agentName.trim()}。现在可以直接给我派任务。\n这是你的帐号绑定入口（10 分钟内有效，只能使用一次，请勿转发）：${bindingUrl}\n已有 VoxLoom 帐号：打开链接，用原帐号密码登录即可关联，已有任务会保留。没有已有帐号：在页面选择「没有已有帐号，直接使用」。`;
 const WATCH_LIMIT = 200;
 const REBUILD_SCAN = 500;
 const RECEIPT_LIMIT = 500;
@@ -441,7 +442,7 @@ export class ChannelTaskCoordinator {
       if (answer.authenticationRequired) return this.#park(intake, answer.answer);
       return this.#guestReply(intake, answer);
     }
-    if (provisioned === "created") this.#welcome(intake);
+    if (provisioned === "created") this.#welcome(intake, who.userId, parseLoginCommand(text) !== null);
     if (images?.length ? false : this.#loginCommand(intake, who.userId, text)) return;
     return this.#proceed(intake, ownAuthority(intake.sender, who.userId), text, intake.expiresAt !== null, images);
   }
@@ -482,13 +483,28 @@ export class ChannelTaskCoordinator {
     return result;
   }
 
-  /** Scene C: the first contact of a freshly provisioned account in a DM gets one private welcome before the normal reply. */
-  #welcome(intake: IntakeView): void {
-    if (intake.conversationKind !== "direct") return;
+  /** First contact proactively supplies a private binding link; group tasks keep their original result audience. */
+  #welcome(intake: IntakeView, userId: string, explicitLoginCommand: boolean): void {
+    // Explicit commands already return their requested link; issuing another would consume the same identity's cooldown.
+    let bindingUrl: string | undefined;
+    if (!explicitLoginCommand && this.#p.issueLoginLink !== undefined && this.#p.consoleOrigin !== undefined) {
+      try {
+        bindingUrl = this.#p.issueLoginLink(userId, "link_existing", {
+          clientId: intake.sender.clientId, corpId: intake.sender.corpId, subjectId: intake.sender.subjectId,
+        }).url;
+      } catch { /* welcome and the original task still proceed when the link service is unavailable */ }
+    }
+    if (intake.conversationKind !== "direct" && bindingUrl === undefined) return;
     let name = "";
     try { name = this.#p.loadAgent({ ownerAccountId: intake.agentOwnerId, agentId: intake.agentId })?.displayName ?? ""; } catch { /* the default name below */ }
     try {
-      this.#p.ledger.enqueueDelivery({ intakeId: intake.intakeId, dedupeKey: "onboarding:welcome", kind: "notice", audience: "initiator", targetKind: "direct", text: onboardingWelcomeText(name) });
+      this.#p.ledger.enqueueDelivery({ intakeId: intake.intakeId, dedupeKey: "onboarding:welcome", kind: "notice", audience: "initiator", targetKind: "direct", text: onboardingWelcomeText(name, bindingUrl) });
+      if (bindingUrl !== undefined) {
+        this.#onboardingEvent(intake, "onboarding.link_issued", "已在首次欢迎中提供帐号绑定入口", { purpose: "link_existing" });
+        if (intake.conversationKind === "group") this.#p.ledger.enqueueDelivery({ intakeId: intake.intakeId,
+          dedupeKey: "onboarding:binding-receipt", kind: "notice", audience: "conversation", targetKind: "conversation",
+          text: "帐号绑定入口会通过机器人私聊发给你；本群任务继续在这里处理。" });
+      }
     } catch { /* the welcome is best effort; the task itself must still run */ }
   }
 

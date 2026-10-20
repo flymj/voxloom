@@ -320,11 +320,11 @@ test("a tenant directory with anything beyond the seeded skeleton is kept and a 
   }
 });
 
-test("neither a refused merge nor a failing DM disturbs the tenant directory or the result", async () => {
+test("retaining nonempty history and a failing DM both leave data intact", async () => {
   const refused = await linkExistingFixture({ hasData: true });
-  expect((await refused.http.handle(refused.link({ linkId: refused.linkId })))!.status).toBe(409);
+  expect((await refused.http.handle(refused.link({ linkId: refused.linkId })))!.status).toBe(200);
   expect(existsSync(refused.tenant.root)).toBe(true);
-  expect(refused.dms).toEqual([]);
+  expect(refused.dms).toHaveLength(1);
   const f = await linkExistingFixture();
   const throwing = new AccountHttp(f.store, origin, { accountHasData: () => false, notifyIdentity: () => { throw new Error("ledger down"); } });
   expect((await throwing.handle(f.link({ linkId: f.linkId })))!.status).toBe(200);
@@ -343,18 +343,20 @@ test("link-existing needs the session of the account that receives the identity,
   expect(f.store.getUser(f.auto.userId)).not.toBeNull();
 });
 
-test("an auto account that already has data is kept and the answer is 409 with the merge instruction", async () => {
+test("an auto account with data links successfully, preserves history, and permits a safe retry", async () => {
   const f = await linkExistingFixture({ hasData: true });
   const response = (await f.http.handle(f.link({ linkId: f.linkId })))!;
-  expect(response.status).toBe(409);
-  expect((await response.json() as { message: string }).message).toBe("自动创建的帐号已有数据，请联系管理员合并");
+  expect(response.status).toBe(200);
+  expect(await response.json()).toEqual({ linked: true, userId: f.existing.userId });
+  expect((await f.http.handle(f.link({ linkId: f.linkId })))!.status).toBe(200);
+  expect(f.store.linkedHistoryOwners(f.existing.userId)).toEqual([f.auto.userId]);
   expect(f.store.getUser(f.auto.userId)).not.toBeNull();
-  expect(f.store.dingtalkBindings().resolve({ ...f.identity, subjectKind: "staff" })?.userId).toBe(f.auto.userId);
+  expect(f.store.dingtalkBindings().resolve({ ...f.identity, subjectKind: "staff" })?.userId).toBe(f.existing.userId);
 });
 
-test("without a data check the merge is refused rather than guessed", async () => {
+test("without a data check the source is retained unconditionally", async () => {
   const f = await linkExistingFixture({ noHook: true });
-  expect((await f.http.handle(f.link({ linkId: f.linkId })))!.status).toBe(409);
+  expect((await f.http.handle(f.link({ linkId: f.linkId })))!.status).toBe(200);
   expect(f.store.getUser(f.auto.userId)).not.toBeNull();
 });
 

@@ -12,6 +12,7 @@ export interface TaskOperation { operationId: string; actionId: typeof actionIds
 export const OPERATIONS_MAX = 20;
 const RESULT_JSON_MAX = 70_000;
 export interface TaskView {
+  linkedHistory?: boolean;
   id: string; owner: string; input: string; source: "web" | "dingtalk" | "workbench" | "routine" | "agent" | "a2a";
   agent: { ownerAccountId: string; agentId: string; revision: number };
   state: typeof taskStates[number]; createdAt: number; revision: number; revokedAt: number | null;
@@ -89,7 +90,7 @@ export function taskView(value: unknown, owner: string, expectedId?: string): Ta
   const rawResult = dto.result === null || dto.result === undefined ? null : record(dto.result);
   const result = rawResult === null ? null : { text: prose(rawResult.text, 20_000), completedAt: integer(rawResult.completedAt) };
   if (result !== null && state !== "completed") throw new Error("Invalid task");
-  return { id, owner: userId, question, result, ...collaborationSummary(dto.collaboration), attention, attentionSource, operations, rehearsal: rehearsalFlag(dto.rehearsal), title: dto.title === undefined ? (input.split(/\r?\n/).find(line => line.trim()) ?? "").trim().slice(0, 80) : text(dto.title, 160), input, source: sourceProvider, agent: agentRef, state, createdAt: integer(request.createdAt), revision: integer(request.revision, 1), revokedAt: nullableInteger(request.revokedAt), pins, approvals, selfApprovals };
+  return { id, owner: userId, linkedHistory: rehearsalFlag(dto.linkedHistory), question, result, ...collaborationSummary(dto.collaboration), attention, attentionSource, operations, rehearsal: rehearsalFlag(dto.rehearsal), title: dto.title === undefined ? (input.split(/\r?\n/).find(line => line.trim()) ?? "").trim().slice(0, 80) : text(dto.title, 160), input, source: sourceProvider, agent: agentRef, state, createdAt: integer(request.createdAt), revision: integer(request.revision, 1), revokedAt: nullableInteger(request.revokedAt), pins, approvals, selfApprovals };
 }
 const callStateNames = ["submitted", "running", "input_required", "auth_required", "completed", "failed", "cancelled", "unknown"] as const;
 function collaborationSummary(value: unknown): { collaboration: TaskView["collaboration"]; collaborating: boolean } {

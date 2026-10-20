@@ -382,6 +382,8 @@ export interface PersonalToolsServiceOptions {
   /** Optional here because the coordinator needs this service first; {@link PersonalToolsService.setChannelPublisher} wires it later. */
   channelPublisher?: ChannelPublisherPort;
   isUserEnabled: (userId: string) => boolean;
+  /** Host-authorized history owners linked to this account. Read access only; never used for execution or approvals. */
+  linkedHistoryOwners?: (userId: string) => string[];
   resolveAgent: (userId: string, agent: PersonalRequestAgent) => PersonalTaskPolicy | null;
   /** Run-event logs of these tasks are exempt from pruning (see {@link PersonalToolsService.setRunEventRetain} for late binding). */
   retainRunEvents?: (taskId: string) => boolean;
@@ -627,6 +629,7 @@ export class PersonalToolsService implements PersonalHttpService {
   /** Finished-then-dropped runs: a lingering shell child must fail closed, never fall through to ambient credentials. */
   readonly #releasedRunRefs = new Set<string>();
   readonly #isUserEnabled: (userId: string) => boolean;
+  readonly #linkedHistoryOwners: (userId: string) => string[];
   readonly #machines: PersonalToolsServiceOptions["machines"];
   readonly #ownerDisplayName: PersonalToolsServiceOptions["ownerDisplayName"];
   readonly #updateAgent: PersonalToolsServiceOptions["updateAgent"];
@@ -678,6 +681,7 @@ export class PersonalToolsService implements PersonalHttpService {
     if (options.trace !== false) { try { traces = new PersonalTraceStore(options.platformRoot, { masks: this.#traceMasks }); } catch { /* tasks run untraced */ } }
     this.#traces = traces;
     this.#isUserEnabled = options.isUserEnabled;
+    this.#linkedHistoryOwners = options.linkedHistoryOwners ?? (() => []);
     this.#resolveTeam = options.resolveTeam ?? null;
     this.#collaborationLink = options.collaborationLink ?? null;
     this.#teamTools = options.teamTools ?? null;
@@ -937,6 +941,7 @@ export class PersonalToolsService implements PersonalHttpService {
   }
   /** The owner's own step trace of one task, oldest first. NOT_FOUND for a task that is not the caller's. */
   async trace(userId: string, taskId: string, options: { after: number; limit: number }): Promise<PersonalTraceView> {
+    userId = this.#historyOwner(userId, taskId);
     return guarded(() => {
       this.#store.readRequest(userId, taskId);
       let page: TracePage = { steps: [], nextAfter: options.after, hasMore: false, total: 0 };
@@ -1286,6 +1291,7 @@ export class PersonalToolsService implements PersonalHttpService {
 
   /** One page of the user-visible run events of a task of `userId`; a foreign or unknown task is NOT_FOUND. */
   taskEventsPage(userId: string, taskId: string, after: number, limit: number): ReturnType<RunEventLog["readPage"]> {
+    userId = this.#historyOwner(userId, taskId);
     guarded(() => this.#store.readRequest(userId, taskId));
     return this.#runEventLog.readPage(taskId, after, limit);
   }
@@ -2776,10 +2782,29 @@ export class PersonalToolsService implements PersonalHttpService {
       return found?.pkg.definition.display.name ?? null;
     } catch { return null; }
   }
+  /** Only read endpoints call this resolver. Mutation and execution paths keep their original exact-owner checks. */
+  #historyOwner(userId: string, taskId: string): string {
+    if (!this.#isUserEnabled(userId)) return fail("NOT_FOUND");
+    for (const owner of [userId, ...this.#linkedHistoryOwners(userId).filter(owner => this.#isUserEnabled(owner))]) {
+      try { this.#store.readRequest(owner, taskId); return owner; }
+      catch (error) { if (!(error instanceof PersonalControlError) || error.code !== "NOT_FOUND") throw error; }
+    }
+    return fail("NOT_FOUND");
+  }
+
+  #historyView(userId: string, owner: string, taskId: string, detail = true): PersonalTaskView {
+    const view = this.#view(owner, taskId, detail);
+    return owner === userId ? view : { ...view, request: { ...view.request, userId }, linkedHistory: true };
+  }
+
   async tasks(userId: string, limit: number, filter: PersonalTaskFilter = "all", teamId?: string): Promise<PersonalTaskView[]> {
     // A filter applies to the newest SUMMARY_SCAN_LIMIT tasks first, then the limit: the same window the summary counts.
-    const requests = this.#store.listRequests(userId, filter === "all" ? limit : SUMMARY_SCAN_LIMIT, teamId === undefined ? undefined : { teamId });
-    const views = requests.map(request => this.#view(userId, request.requestId, false));
+    if (!this.#isUserEnabled(userId)) return fail("NOT_FOUND");
+    const scan = filter === "all" ? limit : SUMMARY_SCAN_LIMIT;
+    const requests = [userId, ...this.#linkedHistoryOwners(userId).filter(owner => this.#isUserEnabled(owner))].flatMap(owner =>
+      this.#store.listRequests(owner, scan, teamId === undefined ? undefined : { teamId }));
+    requests.sort((a, b) => b.createdAt - a.createdAt || a.requestId.localeCompare(b.requestId));
+    const views = requests.slice(0, scan).map(request => this.#historyView(userId, request.userId, request.requestId, false));
     // The attention filter and the summary use the aggregated value of a root. Child rows (source.provider "agent") stay listed
     // with their own attention, so one pending child question shows on the root AND on its own row: the list is left unchanged
     // on purpose, because the child row is where the owner acts and hiding it would break the per-row actions.
@@ -2788,8 +2813,7 @@ export class PersonalToolsService implements PersonalHttpService {
   /** Counts over the caller's newest SUMMARY_SCAN_LIMIT tasks, so `all` never exceeds that. */
   async taskSummary(userId: string): Promise<PersonalTaskSummary> {
     const counts: PersonalTaskSummary = { all: 0, attention: 0, running: 0, done: 0 };
-    for (const request of this.#store.listRequests(userId, SUMMARY_SCAN_LIMIT)) {
-      const { status, attention } = this.#view(userId, request.requestId, false);
+    for (const { status, attention } of await this.tasks(userId, SUMMARY_SCAN_LIMIT)) {
       counts.all += 1;
       if (attention !== null) counts.attention += 1;
       for (const key of ["running", "done"] as const) if (taskMatchesFilter(status, key)) counts[key] += 1;
@@ -2797,7 +2821,7 @@ export class PersonalToolsService implements PersonalHttpService {
     if (this.#rehearsal) counts.rehearsal = true;
     return counts;
   }
-  async task(userId: string, taskId: string): Promise<PersonalTaskView> { return this.#view(userId, taskId); }
+  async task(userId: string, taskId: string): Promise<PersonalTaskView> { return this.#historyView(userId, this.#historyOwner(userId, taskId), taskId); }
 
   // ------------------------------------------------------------------ team limits, check and preview (root routes)
 
@@ -2847,6 +2871,7 @@ export class PersonalToolsService implements PersonalHttpService {
    * `revision_id=` mentions of its report resolved against that readable set. Everything comes from the durable stores, so it survives restarts.
    */
   async collaboration(userId: string, taskId: string): Promise<PersonalCollaborationDetail> {
+    userId = this.#historyOwner(userId, taskId);
     const view = this.#view(userId, taskId, false);
     if (this.#agentCalls === null) fail("UNAVAILABLE");
     const store = this.#store.collaboration(), artifacts = this.#artifacts;
@@ -2893,6 +2918,7 @@ export class PersonalToolsService implements PersonalHttpService {
 
   /** Bytes of a revision this task can read. A foreign task, a missing revision and an unreadable one are all the same NOT_FOUND. */
   async artifactDownload(userId: string, taskId: string, revisionId: string): Promise<PersonalArtifactDownload> {
+    userId = this.#historyOwner(userId, taskId);
     guarded(() => this.#store.readRequest(userId, taskId));
     const artifacts = this.#artifacts;
     if (artifacts === null) return fail("NOT_FOUND");
