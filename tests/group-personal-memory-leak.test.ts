@@ -166,6 +166,10 @@ test("the conversation kind survives in the stored source (restart rebuilds a gr
   const c = fresh(f.ports());
   await c.tick();
   const requestId = f.ledger.getIntake(id)!.requestId!;
-  const view = await f.service.task(U1, requestId);
-  expect((view.request.source.installation as { conversationKind?: string } | undefined)?.conversationKind).toBe("group");
+  const db = new Database(join(f.root, "control/personal-tools.sqlite"), { readonly: true });
+  try {
+    const row = db.query("SELECT source_json FROM personal_requests WHERE request_id=?").get(requestId) as { source_json: string };
+    expect(JSON.parse(row.source_json).installation.conversationKind).toBe("group");
+  } finally { db.close(); }
+  expect((await f.service.task(U1, requestId)).request.source.installation).toBeUndefined();
 }), 60000);

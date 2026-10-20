@@ -3,11 +3,20 @@ import type { PersonalScheduleRunView, PersonalScheduleView, PersonalSchedulesPo
 import { describeSchedule, isoWithZone, scheduleDestinationView, PersonalScheduleError, type PersonalScheduleStore, type ScheduleRecord } from "./schedule-store.ts";
 
 const PREVIEW = 120;
+/** The Console preview is one line and at most 120 UTF-16 units; never split an emoji. */
+function messagePreview(message: string): string {
+  let preview = "";
+  for (const point of message.replace(/\s+/gu, " ").trim()) {
+    if (preview.length + point.length > PREVIEW) break;
+    preview += point;
+  }
+  return preview;
+}
 function view(store: PersonalScheduleStore, record: ScheduleRecord): PersonalScheduleView {
   return {
     scheduleId: record.scheduleId, summary: describeSchedule(record),
     agent: { ownerAccountId: record.ownerAccountId, agentId: record.agentId, name: null },
-    message: Array.from(record.message).slice(0, PREVIEW).join(""), enabled: record.enabled, revision: record.revision,
+    message: messagePreview(record.message), enabled: record.enabled, revision: record.revision,
     nextRunAt: record.nextRunAt === null ? null : isoWithZone(record.nextRunAt, record.timezone),
     lastFiredAt: record.lastFiredAt === null ? null : isoWithZone(record.lastFiredAt, record.timezone), destination: scheduleDestinationView(record.destination),
     lastDeliveryOutcome: store.listRuns(record.userId, record.scheduleId, 1)[0]?.deliveryOutcome ?? "pending",

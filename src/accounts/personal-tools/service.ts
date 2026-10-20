@@ -2690,7 +2690,12 @@ export class PersonalToolsService implements PersonalHttpService {
     let team: ReturnType<typeof teamSummary> | undefined;
     // A malformed envelope never hides the task: its history stays readable and only the summary is left out.
     try { const snapshot = parseTeamContext(teamContext)?.team; if (snapshot) team = teamSummary(snapshot); } catch { /* summary omitted */ }
-    const { ingressContext: _internalIngress, ...publicSource } = stored.source;
+    // Public DTOs are an allowlist: execution-only source metadata stays in the durable request.
+    const publicSource: PersonalTaskRequest["source"] = {
+      provider: stored.source.provider, connectionScope: stored.source.connectionScope,
+      conversationId: stored.source.conversationId, messageId: stored.source.messageId,
+      ...(stored.source.correlationId === undefined ? {} : { correlationId: stored.source.correlationId }),
+    };
     const request: PersonalTaskRequest = { ...stored, source: publicSource, ...(team === undefined ? {} : { team }) };
     // Status first: it may retire an interrupted run and drop its open approvals.
     const status = this.#status(userId, request, this.#store.listApprovals(userId, taskId, 100));

@@ -1652,7 +1652,12 @@ test("R6-3: a group message is always the member's own task with the group insta
   const task = await f.service.task(U1, view.requestId!);
   expect(task.request.userId).toBe(U1);
   // the stored source is what a restarted process rebuilds the shared MCP and plugin layers from
-  expect(task.request.source.installation).toEqual({ installationId: "inst-group", hostAccountId: PLATFORM_OWNER_ACCOUNT_ID, conversationKind: "group" });
+  expect(task.request.source.installation).toBeUndefined();
+  const db = new Database(join(f.root, "control/personal-tools.sqlite"), { readonly: true });
+  try {
+    const row = db.query("SELECT source_json FROM personal_requests WHERE request_id=?").get(view.requestId!) as { source_json: string };
+    expect(JSON.parse(row.source_json).installation).toEqual({ installationId: "inst-group", hostAccountId: PLATFORM_OWNER_ACCOUNT_ID, conversationKind: "group" });
+  } finally { db.close(); }
   const resolved = (await f.service.trace(U1, view.requestId!, { after: 0, limit: 200 })).steps.find((step) => step.kind === "authority.resolved")!.detail as Record<string, unknown>;
   expect(resolved.principal).toEqual({ kind: "account", account_id: U1 });
   expect(resolved.requester).toMatchObject({ kind: "channel_member", subject_id: "id1", account_id: U1 });
