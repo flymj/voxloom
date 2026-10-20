@@ -595,6 +595,32 @@ test("knowledge access is task-durable, owner-bound and refuses a stale session 
   expect(restarted.getSession(session.scopeKey)?.taintedAt).toBeNull();
 });
 
+test.each(["schedule", "group-partition"] as const)("knowledge access follows the admitted %s scope without widening ownership or epoch", partition => {
+  const root = tmp(), l = ledger(root), requestId = randomUUID();
+  const input = intake(), { intakeId } = l.submitIntake(input);
+  l.claimIntake("console", { limit: 1, staleAfterMs: 1000 });
+  const base = { userId: OWNER, agentOwnerId: OWNER, agentId: input.agentId, connectionScope: "dingtalk:ding-app:corp-1", conversationId: input.conversationId };
+  const ordinary = l.openSession(base);
+  const isolated = l.openSession({ ...base, ...(partition === "schedule"
+    ? { conversationId: `${base.conversationId}:schedule:occurrence` }
+    : { connectionScope: `${base.connectionScope}:group-shared-v1:partition` }) });
+  l.noteIntakeScope(intakeId, isolated.scopeKey);
+  l.settleIntake("console", intakeId, { outcome: "task", userId: OWNER, requestId });
+  for (const [user, key, epoch] of [
+    [randomUUID(), isolated.scopeKey, isolated.epoch],
+    [OWNER, ordinary.scopeKey, ordinary.epoch],
+    [OWNER, isolated.scopeKey, isolated.epoch + 1],
+  ] as const) expect(code(() => l.markRequestKnowledgeAccess(user, requestId, key, epoch))).toBe("CONFLICT");
+  expect(l.requestUsedKnowledge(OWNER, requestId)).toBe(false);
+  l.markRequestKnowledgeAccess(OWNER, requestId, isolated.scopeKey, isolated.epoch);
+  expect(l.requestUsedKnowledge(OWNER, requestId)).toBe(true);
+  expect(l.getSession(isolated.scopeKey)?.taintedAt).not.toBeNull();
+  expect(l.getSession(ordinary.scopeKey)?.taintedAt).toBeNull();
+  l.resetSession(isolated.scopeKey);
+  expect(code(() => l.markRequestKnowledgeAccess(OWNER, requestId, isolated.scopeKey, isolated.epoch))).toBe("CONFLICT");
+  expect(l.getSession(isolated.scopeKey)?.taintedAt).toBeNull();
+});
+
 describe("independent release-line migrations", () => {
   // GitLab v4/v5/v6 added streams/fallback/images; Origin v4/v5/v6 added
   // ingress isolation/streams/fallback. Equal versions do not mean equal schemas.

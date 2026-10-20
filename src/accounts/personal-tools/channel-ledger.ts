@@ -1310,10 +1310,13 @@ export class ChannelTaskLedger {
   markRequestKnowledgeAccess(userId: string, requestId: string, scopeKey: string, epoch: number): void {
     const user = uuid(userId), request = uuid(requestId), key = scopeKeyOf(scopeKey), e = int(epoch, 1);
     this.#tx((now) => {
+      // Admission records the actual scope, including schedule/group partitions.
+      // Only historical intakes without a recorded scope use the original channel tuple.
       const task = this.#db.query<{ intake_id: string }, [string, string, string, number]>(`
         SELECT i.intake_id FROM intake i JOIN sessions s
           ON s.user_id=i.user_id AND s.agent_owner_id=i.agent_owner_id AND s.agent_id=i.agent_id
-          AND s.connection_scope=i.connection_scope AND s.conversation_id=i.conversation_id
+          AND (s.scope_key=i.scope_key OR (i.scope_key IS NULL
+            AND s.connection_scope=i.connection_scope AND s.conversation_id=i.conversation_id))
         WHERE i.user_id=? AND i.request_id=? AND i.outcome='task' AND s.scope_key=? AND s.epoch=?
         LIMIT 1`).get(user, request, key, e);
       if (!task) fail("CONFLICT");
