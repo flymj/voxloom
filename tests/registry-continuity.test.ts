@@ -129,6 +129,26 @@ test("preserves the continuity digest while upgrading a schema v26 registry", ()
   ]);
 });
 
+test.each([0, 1])("schema v67 preserves legacy web access %i in the continuity digest", (enabled) => {
+  const dataDir = mkdtempSync(join(tmpdir(), "voxloom-continuity-v67-"));
+  roots.push(dataDir);
+  const registryPath = join(dataDir, "registry.sqlite");
+  const registry = Registry.open(registryPath);
+  const agent = registry.createAgent({ displayName: "Legacy", instructions: "Answer.", modelId: "fixture:model" });
+  registry.createConnection({ connectionId: "c1", displayName: "Chat", clientId: "app-1", robotCode: "robot-1", secretRef: "dingtalk/c1", secretGeneration: 1 });
+  registry.discover({ provider: "dingtalk", connectionId: "c1", conversationId: "g1", conversationKind: "group", displayName: "Group", seenAt: 1 });
+  registry.bindGroup("c1", "g1", agent.agentId, null);
+  registry.close();
+  const legacy = new Database(registryPath);
+  legacy.query("UPDATE installations SET web_access_enabled=?").run(enabled);
+  legacy.exec("ALTER TABLE installations DROP COLUMN web_access; UPDATE schema_meta SET version=67 WHERE singleton=1;");
+  legacy.close();
+  const before = registryContinuityDigest(registryPath);
+  expect(registryContinuitySnapshot(registryPath).installations[0]?.webAccess).toBe(enabled === 0 ? "off" : "inherit");
+  Registry.open(registryPath).close();
+  expect(registryContinuityDigest(registryPath)).toBe(before);
+});
+
 test("prints the registry continuity digest for deployment scripts", () => {
   const dataDir = mkdtempSync(join(tmpdir(), "voxloom-continuity-cli-"));
   roots.push(dataDir);
