@@ -57,12 +57,14 @@ export function modelFailureReasonLine(attempts: readonly AttemptFailure[]): str
   // `model.error` repeats the final attempt: count each retry the Runtime actually took.
   const decided = attempts.some(a => a.retryDecision !== undefined);
   const retries = decided ? attempts.filter(a => a.retryDecision === "retry").length : Math.max(0, attempts.filter(a => a.code !== "model_error").length - 1);
-  const tail = retries === 0 ? "（未重试）" : `（已重试 ${retries} 次）`;
+  const retrySummary = retries === 0 ? "未重试" : `已重试 ${retries} 次`;
+  const tail = `（${retrySummary}）`;
   const last = attempts[attempts.length - 1]!;
   const hop = last.hop === undefined ? "" : HOPS[last.hop] ?? "";
   if (last.localIdleTimeout === true) return `模型连接中断：${hop === "" ? "本地" : hop}空闲超时${tail}`;
-  if (last.upstreamType !== undefined && last.upstreamType !== "upstream_error") return `模型服务返回错误：${last.upstreamType}${tail}`;
-  if (last.status !== undefined && last.status > 0) return `模型服务返回 HTTP ${Math.trunc(last.status)}${tail}`;
+  const upstreamType = last.upstreamType !== "upstream_error" ? last.upstreamType : undefined;
+  if (last.status !== undefined && last.status > 0) return `模型服务返回 HTTP ${Math.trunc(last.status)}${upstreamType === undefined ? tail : `（${upstreamType}；${retrySummary}）`}`;
+  if (upstreamType !== undefined) return `模型服务返回错误：${upstreamType}${tail}`;
   const what = last.causeCode ?? last.name;
   if (what === undefined) return null;
   const at = last.elapsedMs === undefined ? "" : ` @${(last.elapsedMs / 1000).toFixed(1)}s`;

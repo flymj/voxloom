@@ -23,6 +23,23 @@ test("provider error and HTTP status", () => {
   expect(modelFailureReasonLine([a({ status: 529, retry_decision: "exhausted" })])).toBe("模型服务返回 HTTP 529（未重试）");
 });
 
+test("HTTP status remains visible alongside a provider error type", () => {
+  expect(modelFailureReasonLine([a({ status: 413, retry_decision: "fail_fast", upstream_error: { type: "invalid_request_error", message: "request rejected" } })]))
+    .toBe("模型服务返回 HTTP 413（invalid_request_error；未重试）");
+  expect(modelFailureReasonLine([a({ status: 429, retry_decision: "retry" }), a({ status: 429, retry_decision: "exhausted", upstream_error: { type: "rate_limit_error" } })]))
+    .toBe("模型服务返回 HTTP 429（rate_limit_error；已重试 1 次）");
+  expect(modelFailureReasonLine([a({ status: 503, upstream_error: { type: "overloaded_error" } })]))
+    .toBe("模型服务返回 HTTP 503（overloaded_error；未重试）");
+});
+
+test("HTTP details still omit unsafe fields and the synthetic provider marker", () => {
+  const evil = "sk-ant-SECRET https://h/p?key=1 \n stack at x";
+  expect(modelFailureReasonLine([a({ status: 413, upstream_error: { type: evil, message: evil }, host: evil, headers: { authorization: evil } })]))
+    .toBe("模型服务返回 HTTP 413（未重试）");
+  expect(modelFailureReasonLine([a({ status: 502, upstream_error: { type: "upstream_error", message: evil } })]))
+    .toBe("模型服务返回 HTTP 502（未重试）");
+});
+
 test("nothing known yields no line; the synthetic marker is not a provider error", () => {
   expect(modelFailureReasonLine([])).toBeNull();
   expect(modelFailureReasonLine([a({ status: 0, upstream_error: { type: "upstream_error", message: "x" } })])).toBeNull();
