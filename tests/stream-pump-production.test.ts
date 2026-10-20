@@ -11,7 +11,7 @@ import { formatGroupProgress, groupProgressLines, StreamDeliveryPump, type Strea
 
 const cleanup: Array<() => void> = [];
 afterEach(() => { for (const fn of cleanup.splice(0).reverse()) fn(); });
-function fixture(kind: "direct" | "group" = "direct") {
+function fixture(kind: "direct" | "group" = "direct", structuredProgress = false) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "vox-pump-production-")));
   cleanup.push(() => rmSync(root, { recursive: true, force: true }));
   const ledger = ChannelTaskLedger.open(root); cleanup.push(() => ledger.close());
@@ -22,12 +22,12 @@ function fixture(kind: "direct" | "group" = "direct") {
   const createGate = Promise.withResolvers<void>(); let holdCreate = false;
   const listeners = new Set<() => void>();
   const now = Object.assign(() => time, { subscribe: (fn: () => void) => { listeners.add(fn); return () => { listeners.delete(fn); }; } });
-  const calls: Array<{ op: string; content: string; final?: boolean; error?: boolean }> = [], traces: StreamTraceStep[] = [];
+  const calls: Array<{ op: string; content: string; final?: boolean; error?: boolean; progress?: readonly string[] }> = [], traces: StreamTraceStep[] = [];
   const fallback = Promise.withResolvers<void>(); let holdFallback = false;
   const send: StreamSendPort = {
-    capabilities: () => ({ reaction: false, streamingMessage: true, directSend: true, nativeReply: false, finalizedResultCard: true, feedbackActions: false, templateRevision: null, templateDigest: null, isolatesStaleUpdates: false }),
-    startStream: async p => { calls.push({ op: "start", content: p.content }); if (holdCreate) await createGate.promise; return { providerMessageId: "one", mode: "proactive" }; },
-    updateStream: async p => { calls.push({ op: "update", content: p.content, final: p.final, error: p.error }); if (updatesHang) await new Promise(() => {}); return { providerMessageId: "one", mode: "proactive" }; },
+    capabilities: () => ({ reaction: false, streamingMessage: true, directSend: true, nativeReply: false, finalizedResultCard: true, feedbackActions: false, templateRevision: null, templateDigest: null, isolatesStaleUpdates: false, structuredProgress }),
+    startStream: async p => { calls.push({ op: "start", content: p.content, ...(p.progress === undefined ? {} : {progress:p.progress}) }); if (holdCreate) await createGate.promise; return { providerMessageId: "one", mode: "proactive" }; },
+    updateStream: async p => { calls.push({ op: "update", content: p.content, final: p.final, error: p.error, ...(p.progress === undefined ? {} : {progress:p.progress}) }); if (updatesHang) await new Promise(() => {}); return { providerMessageId: "one", mode: "proactive" }; },
     sendFinalized: async p => { calls.push({ op: "fallback", content: p.presentation.kind === "text" ? p.presentation.text : "" }); if (holdFallback) await fallback.promise; return { providerMessageId: "finalized", mode: "proactive" }; },
   };
   const replies: Array<{ streamId: string; questionReadSeq: number }> = [];
@@ -256,11 +256,11 @@ test("group progress is a five-entry window, final streaming replaces it, and hi
  expect(f.calls.filter(x=>x.op==="start")).toHaveLength(1);
 });
 
-test("shared group progress and streaming answer stay hidden after private taint",async()=>{
- const f=fixture("group");
+test.each([false,true])("shared group progress and streaming answer stay hidden after private taint (native %s)",async(native)=>{
+ const f=fixture("group",native);
  f.log.appendBatch(f.id,f.user,false,[{source:{taskId:f.id,runRound:1,sourceSeq:1},event:{kind:"body.commit",purpose:"progress",outputId:"p",text:"PRIVATE PROGRESS"}},{source:{taskId:f.id,runRound:1,sourceSeq:2},event:{kind:"body.delta",outputId:"a",delta:"PRIVATE ANSWER"}}]);
  f.ledger.publishStreamVersion(f.id,1,"private");f.pump("group",true,true);await f.tick();
- expect(f.calls.at(-1)!.content).not.toContain("PRIVATE");
+ expect(JSON.stringify(f.calls)).not.toContain("PRIVATE");
 });
 
 test("group progress bounds each item while keeping the full original in the log",async()=>{
@@ -369,4 +369,35 @@ test.each([undefined, "https://console.example.test/"])("group history never pub
 test("progress headings stay stable as each entry arrives", () => {
   expect(formatGroupProgress(["先核对限制"]).startsWith("进展\n")).toBe(true);
   expect(formatGroupProgress(["先核对限制", "再确认方案"]).startsWith("进展\n")).toBe(true);
+});
+
+
+test("native progress rows remain visible across unclassified streamed tool-turn prose", async () => {
+  const f = fixture("group", true); let seq = 0; let version = 0;
+  const append = (event: UserRunEvent) => f.log.appendBatch(f.id, f.user, false, [{ source: { taskId: f.id, runRound: 1, sourceSeq: ++seq }, event }]);
+  const flush = async () => { f.ledger.publishStreamVersion(f.id, ++version, `native-${version}`); await f.tick(); };
+  for (let i = 1; i <= 5; i++) append({kind:"body.commit",purpose:"progress",outputId:`p${i}`,text:`已确认事实${i}`});
+  f.pump("group",true); await flush();
+  expect(f.calls.at(-1)?.progress).toEqual([1,2,3,4,5].map(i=>`已确认事实${i}`));
+  expect(f.calls.at(-1)?.content).not.toContain("已确认事实");
+  append({kind:"body.start",outputId:"next"}); append({kind:"body.delta",outputId:"next",delta:"接下来核对剩余边界。"}); await flush();
+  expect(f.calls.at(-1)?.progress).toEqual([1,2,3,4,5].map(i=>`已确认事实${i}`));
+  expect(f.calls.at(-1)?.content).toContain("接下来核对剩余边界。");
+  append({kind:"body.commit",purpose:"progress",outputId:"next",text:"接下来核对剩余边界。"}); await flush();
+  expect(f.calls.at(-1)?.progress).toEqual(["已确认事实2","已确认事实3","已确认事实4","已确认事实5","接下来核对剩余边界。"]);
+  append({kind:"body.start",outputId:"answer"}); append({kind:"body.delta",outputId:"answer",delta:"最终答复"}); await flush();
+  expect(f.calls.at(-1)?.progress).toHaveLength(5);
+  append({kind:"body.commit",outputId:"answer",text:"最终答复"}); append({kind:"terminal",code:"completed",resultOutputId:"answer"});
+  f.ledger.publishStreamVersion(f.id, ++version, "native-final"); f.ledger.markStreamTerminal(f.id,version); await f.tick();
+  expect(f.calls.at(-1)?.progress).toEqual([]);
+  expect(f.calls.at(-1)?.content).toContain("最终答复");
+});
+
+
+test("native progress sanitizes local paths before clipping", async () => {
+ const f=fixture("group",true);
+ f.log.appendBatch(f.id,f.user,false,[{source:{taskId:f.id,runRound:1,sourceSeq:1},event:{kind:"body.commit",purpose:"progress",outputId:"p",text:"已读取 /home/flymj/.voxloom/data/private.json"}}]);
+ f.ledger.publishStreamVersion(f.id,1,"sanitized");f.pump("group",true);await f.tick();
+ expect(f.calls.at(-1)!.progress).toHaveLength(1);
+ expect(JSON.stringify(f.calls)).not.toContain("/home/flymj");
 });

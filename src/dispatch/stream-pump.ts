@@ -310,6 +310,7 @@ export class StreamDeliveryPump {
         templateId: "run-event-card",
         contentKey: "content",
         content: text,
+        ...(card?.progress === undefined ? {} : { progress: card.progress }),
         title: preview ? PREVIEW_TITLE : card?.waitingForInput ? "等你回复" : "思考中",
         ...(card?.waitingForInput ? { waitingForInput: true } : {}),
         ...(card?.questionInteraction ? { questionInteraction: card.questionInteraction } : {}),
@@ -318,7 +319,7 @@ export class StreamDeliveryPump {
       const finalizedCreate = claim.terminal ? create.then(async receipt => {
         if (this.#generation.get(streamId) !== gen) return receipt;
         return await this.#scheduledSend(record, `${claim.version}:final`, true, () => this.#send.updateStream({ connectionId: record.connectionId, streamId,
-          operationId: stableOperationId(streamId, claim.version), contentKey: "content", content: text, full: true, final: true, ...(card?.waitingForInput ? { waitingForInput: true } : {}),
+          operationId: stableOperationId(streamId, claim.version), contentKey: "content", content: text, ...(card?.progress === undefined ? {} : { progress: card.progress }), full: true, final: true, ...(card?.waitingForInput ? { waitingForInput: true } : {}),
           ...(card?.questionInteraction ? { questionInteraction: card.questionInteraction } : {}), error: !preview && this.#terminalError(record) })) ?? receipt;
       }) : create;
       void this.#deliver(streamId, claim, gen, finalizedCreate, "created", hasReply, record);
@@ -330,6 +331,7 @@ export class StreamDeliveryPump {
         operationId: stableOperationId(streamId, claim.version),
         contentKey: "content",
         content: text,
+        ...(card?.progress === undefined ? {} : { progress: card.progress }),
         full: true,
         final: claim.terminal,
         ...(card?.waitingForInput ? { waitingForInput: true } : {}),
@@ -625,7 +627,7 @@ export class StreamDeliveryPump {
     return eventAudience({ kind: "body.commit", outputId: "o", text: "" }, facts) !== null;
   }
 
-  #cardContent(record: StreamRecordView, claim: StreamClaimView, facts: VisibilityFacts, blocked: boolean): { text: string; hasReply: boolean; waitingForInput: boolean; questionInteraction?: StreamStart["questionInteraction"] } {
+  #cardContent(record: StreamRecordView, claim: StreamClaimView, facts: VisibilityFacts, blocked: boolean): { text: string; hasReply: boolean; waitingForInput: boolean; questionInteraction?: StreamStart["questionInteraction"]; progress?: readonly string[] } {
     const page = this.#cardPage(record);
     const logMissing = page.expired || page.events.length === 0;
     const committed: string[] = [];
@@ -677,7 +679,9 @@ export class StreamDeliveryPump {
     ));
     const answerVisible = (allowsCommitted && committed.some(text => text.trim() !== "")) || (allowsCandidate && candidate !== null && candidate.trim() !== "");
     const groupReply = record.conversationKind === "group" && answerVisible;
-    const progressText = !claim.terminal && allowsCommitted && !answerVisible ? formatGroupProgress([...progressById.values()]) : "";
+    const structuredProgress = record.conversationKind === "group" && this.#send.capabilities(record.connectionId).structuredProgress === true;
+    const progress = structuredProgress ? (!claim.terminal && !allowsQuestion && allowsCommitted && !degraded ? groupProgressLines([...progressById.values()].map(text => DEFAULT_PUBLIC_PATH_POLICY.sanitize(text))) : []) : undefined;
+    const progressText = !structuredProgress && !claim.terminal && allowsCommitted && !answerVisible ? formatGroupProgress([...progressById.values()]) : "";
     const payload = buildCardPayload({
       separateParagraphs: record.conversationKind === "group",
       committed: allowsCommitted ? [...(progressText ? [progressText] : []), ...committed] : [],
@@ -701,6 +705,6 @@ export class StreamDeliveryPump {
     }
     if (questionInteraction?.token !== activeToken) questionInteraction = undefined;
     const waitingForInput = allowsQuestion && !page.events.some(e => e.event.kind === "terminal");
-    return { text: clean, hasReply, waitingForInput, ...(waitingForInput && questionInteraction ? { questionInteraction } : {}) };
+    return { text: clean, hasReply, waitingForInput, ...(progress === undefined ? {} : { progress }), ...(waitingForInput && questionInteraction ? { questionInteraction } : {}) };
   }
 }

@@ -28,6 +28,8 @@ export interface MessageTarget extends SendTarget {
 }
 
 export interface ChannelCapabilities {
+  /** Template renders five independently updated non-streaming progress rows. */
+  structuredProgress?: boolean;
   reaction: boolean;
   streamingMessage: boolean;
   directSend: boolean;
@@ -58,6 +60,7 @@ export interface FinalizedSend {
 }
 
 export interface StreamStart {
+  progress?: readonly string[];
   target: MessageTarget;
   streamId: string;
   templateId: string;
@@ -73,6 +76,7 @@ export interface StreamStart {
 }
 
 export interface StreamUpdate {
+  progress?: readonly string[];
   connectionId: string;
   streamId: string;
   operationId: string;

@@ -118,7 +118,7 @@ function createTransport(api: TaskCardApi, cards: Map<string, string>, delivered
   };
 }
 
-export function dingtalkTaskCardAdapter(options: { otoRejected?: boolean; taskCardVerdict?: TaskCardVerdict | null; now?: () => number } = {}): {
+export function dingtalkTaskCardAdapter(options: { otoRejected?: boolean; streamDeliveryAllowed?: (id: string) => boolean; taskCardVerdict?: TaskCardVerdict | null; now?: () => number } = {}): {
   adapter: DingTalkAdapter;
   api: TaskCardApi;
 } {
@@ -160,6 +160,7 @@ export function dingtalkTaskCardAdapter(options: { otoRejected?: boolean; taskCa
     accessTokenFetcher: async () => "access-token",
     now: options.now ?? (() => 1_000),
     ...(options.taskCardVerdict === undefined ? {} : { taskCardVerdict: options.taskCardVerdict }),
+    ...(options.streamDeliveryAllowed === undefined ? {} : {streamDeliveryAllowed: options.streamDeliveryAllowed}),
     localMediaRoots: [],
   });
   void adapter.connect(connection).catch(() => {});

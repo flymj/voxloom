@@ -25,19 +25,22 @@ function root(): string {
 test("production async and sync capability ports bind isolation to the actual connection and template", async () => {
   const dir = root();
   const verdictPath = join(dir, "verdict.json");
-  writeFileSync(verdictPath, JSON.stringify(verdict));
+  writeFileSync(verdictPath, JSON.stringify({...verdict,structuredProgress:true}));
   const connections = new Map([
     ["verified", { provider: "dingtalk", codingCardTemplateId: "tpl", streamingCardTemplateId: null } as ChannelConnection],
     ["other", { provider: "dingtalk", codingCardTemplateId: "tpl", streamingCardTemplateId: null } as ChannelConnection],
   ]);
   const port = await app.createAppStreamSendPort({
     verdictPath, getConnection: id => connections.get(id) ?? null,
-    adapter: { capabilities: () => caps, startStream: async () => {}, updateStream: async () => {}, sendFinalized: async () => ({ providerMessageId: "result", mode: "proactive" as const }) },
+    adapter: { capabilities: () => ({...caps,structuredProgress:true}), startStream: async () => {}, updateStream: async () => {}, sendFinalized: async () => ({ providerMessageId: "result", mode: "proactive" as const }) },
   });
   await port.prefetch(["verified", "other"]);
   expect(port.capabilities("verified").isolatesStaleUpdates).toBe(true);
+  expect(port.capabilities("verified").structuredProgress).toBe(true);
   expect(port.capabilities("other").isolatesStaleUpdates).toBe(false);
+  expect(port.capabilities("other").structuredProgress).not.toBe(true);
   connections.get("verified")!.codingCardTemplateId = "replacement";
+  expect(port.capabilities("verified").structuredProgress).not.toBe(true);
   expect(port.capabilities("verified").isolatesStaleUpdates).toBe(false);
   writeFileSync(verdictPath, JSON.stringify({ ...verdict, notes: "new evidence file" }));
   const later = new Date(Date.now() + 5000);

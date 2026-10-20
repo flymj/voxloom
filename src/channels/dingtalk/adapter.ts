@@ -1,3 +1,4 @@
+import { taskProgressParams } from "./task-progress.ts";
 import { normalizeDingTalkQuestionAction } from "./payload.ts";
 import {
   DWClient,
@@ -534,6 +535,7 @@ export class DingTalkAdapter implements ChannelAdapter {
   readonly #taskPending = new Map<string, StreamUpdate>();
   // Only acknowledged provider snapshots are a safe base for incremental updates.
   readonly #taskContent = new Map<string, string>();
+  readonly #taskProgress = new Map<string, string>();
   readonly #taskAttempt = new Map<string, { operationId: string; snapshot: string; content: string; full: boolean }>();
   readonly #taskCardVerdict: TaskCardVerdict | null;
   readonly #streams: TaskStreamReceiptStore | null;
@@ -703,6 +705,9 @@ export class DingTalkAdapter implements ChannelAdapter {
     for (const key of this.#taskContent.keys()) {
       if (key.startsWith(prefix)) this.#taskContent.delete(key);
     }
+    for (const key of this.#taskProgress.keys()) {
+      if (key.startsWith(prefix)) this.#taskProgress.delete(key);
+    }
     for (const key of this.#taskPending.keys()) {
       if (key.startsWith(prefix)) this.#taskPending.delete(key);
     }
@@ -806,9 +811,11 @@ export class DingTalkAdapter implements ChannelAdapter {
     const templateId = connection === undefined
       ? null
       : effectiveCodingCardTemplateId(connection);
+    const verdict = taskCardVerdictForIdentity(this.#taskCardVerdict, { connectionId, templateId });
     return {
       reaction: (connection?.reactionEmoji?.trim() ?? "") !== "",
       streamingMessage: true,
+      ...(verdict !== null && taskCardPolicy(verdict).structuredProgress ? { structuredProgress: true } : {}),
       directSend: true,
       nativeReply: false,
       finalizedResultCard: templateId !== null && this.#finalizedCardsEnabled,
@@ -1034,6 +1041,7 @@ export class DingTalkAdapter implements ChannelAdapter {
         templateId,
         contentKey: input.contentKey,
         content: input.content,
+        ...(input.progress === undefined ? {} : { progress: input.progress }),
         title: input.title,
         feedbackEnabled: input.feedbackEnabled,
         ...(input.waitingForInput ? { waitingForInput: true } : {}),
@@ -1050,6 +1058,7 @@ export class DingTalkAdapter implements ChannelAdapter {
       });
       if (created.created) {
         rememberTaskStreamValue(this.#taskContent, streamKey, input.content);
+        if (input.progress !== undefined) rememberTaskStreamValue(this.#taskProgress, streamKey, JSON.stringify(taskProgressParams(input.progress)));
         rememberTaskStreamValue(this.#questionMetadata, streamKey, JSON.stringify({ waitingForInput: !!input.waitingForInput, questionInteraction: input.questionInteraction ?? null }));
       }
     } catch (error) {
@@ -1096,6 +1105,19 @@ export class DingTalkAdapter implements ChannelAdapter {
     const accessToken = await this.#accessToken(input.connectionId, state);
     await this.#withStreamLock(streamKey, async () => {
       this.#assertSameConnection(input.connectionId, state);
+      this.#assertStreamDelivery(input.streamId);
+      const progress = input.final && this.#taskProgress.has(streamKey) ? [] : input.progress;
+      if (progress !== undefined) {
+        const params = taskProgressParams(progress);
+        const serialized = JSON.stringify(params);
+        const previousProgress = this.#taskProgress.get(streamKey);
+        if (previousProgress !== serialized) {
+          const prior = previousProgress === undefined ? {} : JSON.parse(previousProgress) as Record<string, string>;
+          const changed = Object.fromEntries(Object.entries(params).filter(([key, value]) => prior[key] !== value));
+          await this.#openApi.updateCardParams({ accessToken, outTrackId: input.streamId, cardParamMap: changed });
+          rememberTaskStreamValue(this.#taskProgress, streamKey, serialized);
+        }
+      }
       const acknowledged = this.#taskContent.get(streamKey);
       if (input.full && !input.final && !refreshQuestionState && acknowledged === content && !input.attachments?.length) return;
       // A prefix extension can append without replaying the existing Markdown.

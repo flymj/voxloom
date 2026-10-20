@@ -155,6 +155,7 @@ export type PrivateTaskQuestionActionHandler = (event: QuestionCardActionEvent, 
 const streamMeta = {
   waitingForInput: z.boolean().optional(),
   questionInteraction: questionEventInteractionSchema.optional(),
+  progress: z.array(z.string().max(120)).max(5).optional(),
   generationMeta: z.string().max(4096).optional(),
   attachments: z.array(z.string().max(2048)).max(16).optional(),
 };
@@ -189,6 +190,7 @@ const streamCapabilitiesRequest = z.strictObject({ type: z.literal(STREAM_CAPABI
 const streamCapabilitiesPayload = z.strictObject({
   reaction: z.boolean(), streamingMessage: z.boolean(), directSend: z.boolean(), nativeReply: z.boolean(),
   finalizedResultCard: z.boolean(), feedbackActions: z.boolean(),
+  structuredProgress: z.boolean().optional(),
   templateRevision: z.string().max(512).nullable(), templateDigest: z.string().max(512).nullable(),
   isolatesStaleUpdates: z.boolean(),
 });
