@@ -12,11 +12,11 @@ function messagePreview(message: string): string {
   }
   return preview;
 }
-function view(store: PersonalScheduleStore, record: ScheduleRecord): PersonalScheduleView {
+function view(store: PersonalScheduleStore, record: ScheduleRecord, detail = false): PersonalScheduleView {
   return {
     scheduleId: record.scheduleId, summary: describeSchedule(record),
     agent: { ownerAccountId: record.ownerAccountId, agentId: record.agentId, name: null },
-    message: messagePreview(record.message), enabled: record.enabled, revision: record.revision,
+    message: detail ? record.message : messagePreview(record.message), enabled: record.enabled, revision: record.revision,
     nextRunAt: record.nextRunAt === null ? null : isoWithZone(record.nextRunAt, record.timezone),
     lastFiredAt: record.lastFiredAt === null ? null : isoWithZone(record.lastFiredAt, record.timezone), destination: scheduleDestinationView(record.destination),
     lastDeliveryOutcome: store.listRuns(record.userId, record.scheduleId, 1)[0]?.deliveryOutcome ?? "pending",
@@ -25,6 +25,17 @@ function view(store: PersonalScheduleStore, record: ScheduleRecord): PersonalSch
 export function createSchedulesPort(store: PersonalScheduleStore, now: () => number = Date.now, authorizeAction?: (record: ScheduleRecord, userId: string) => void): PersonalSchedulesPort {
   return {
     list: userId => store.list(userId).map(record => view(store, record)),
+    get: (userId, scheduleId) => {
+      const record = store.get(userId, scheduleId);
+      if (!record) throw new PersonalScheduleError("not_found");
+      return view(store, record, true);
+    },
+    update: (userId, scheduleId, patch) => {
+      const record = store.get(userId, scheduleId);
+      if (!record) throw new PersonalScheduleError("not_found");
+      authorizeAction?.(record, userId);
+      return view(store, store.update(userId, scheduleId, patch.expectedRevision, { message: patch.message }, now()), true);
+    },
     runs: (userId, scheduleId, limit): PersonalScheduleRunView[] => {
       const zone = store.get(userId, scheduleId)?.timezone;
       if (zone === undefined) throw new PersonalScheduleError("not_found");

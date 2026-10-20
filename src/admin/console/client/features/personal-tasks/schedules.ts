@@ -26,18 +26,29 @@ function destination(value: unknown): ScheduleDestination {
     conversationKind: oneOf(row.conversationKind, ["direct", "group"] as const), conversationId, consentAt: integer(row.consentAt) };
 }
 /** Strict read of GET /personal-schedules. A malformed answer is an error, never a guess. */
+function scheduleItem(raw: unknown, full = false): ScheduleItem {
+  const row = record(raw), agent = record(row.agent);
+  if (typeof row.enabled !== "boolean") throw new Error("Invalid schedule");
+  let message: string;
+  if (full) {
+    if (typeof row.message !== "string" || !row.message.trim() || !row.message.isWellFormed() || row.message.length > 8192 || /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/u.test(row.message)) throw new Error("Invalid schedule");
+    message = row.message;
+  } else message = text(row.message, 120);
+  return { id: id(row.scheduleId), summary: text(row.summary, 400), agentId: text(agent.agentId), ownerAccountId: text(agent.ownerAccountId), agentName: agent.name === null ? null : text(agent.name, 120), message,
+    enabled: row.enabled, revision: integer(row.revision, 1), nextRunAt: row.nextRunAt === null ? null : iso(row.nextRunAt), destination: destination(row.destination), lastDeliveryOutcome: deliveryOutcome(row.lastDeliveryOutcome) };
+}
 export function scheduleList(value: unknown): ScheduleItem[] {
   const rows = record(value).schedules;
   if (!Array.isArray(rows) || rows.length > SCHEDULES_MAX) throw new Error("Invalid schedule");
-  const items = rows.map((raw): ScheduleItem => {
-    const row = record(raw), agent = record(row.agent);
-    if (typeof row.enabled !== "boolean") throw new Error("Invalid schedule");
-    const agentId = text(agent.agentId), ownerAccountId = text(agent.ownerAccountId);
-    return { id: id(row.scheduleId), summary: text(row.summary, 400), agentId, ownerAccountId, agentName: agent.name === null ? null : text(agent.name, 120), message: text(row.message, 120),
-      enabled: row.enabled, revision: integer(row.revision, 1), nextRunAt: row.nextRunAt === null ? null : iso(row.nextRunAt), destination: destination(row.destination), lastDeliveryOutcome: deliveryOutcome(row.lastDeliveryOutcome) };
-  });
+  const items = rows.map(raw => scheduleItem(raw));
   if (new Set(items.map(item => item.id)).size !== items.length) throw new Error("Invalid schedule");
   return items;
+}
+/** Detail is independent of the list's one-line, 120-character preview. */
+export function scheduleRecord(value: unknown, expectedId: string): ScheduleItem {
+  const item = scheduleItem(value, true);
+  if (item.id !== expectedId) throw new Error("Invalid schedule");
+  return item;
 }
 export function scheduleRuns(value: unknown): ScheduleRun[] {
   const rows = record(value).runs;
@@ -99,7 +110,9 @@ export function planCell(item: ScheduleItem): HTMLElement {
 export function scheduleDetail(item: ScheduleItem, runs: readonly ScheduleRun[] | null, now = Date.now()): HTMLElement {
   const box = el("div", "vt-schedule-detail"), head = el("div", "vt-schedule-head");
   head.append(el("h2", "", item.summary), scheduleStatus(item));
-  box.append(head, note((item.agentName ?? "助手") + "：" + item.message));
+  const prompt = el("section", "vt-schedule-prompt-section");
+  prompt.append(el("h3", "", "完整提示词"), el("pre", "vt-schedule-prompt", item.message));
+  box.append(head, note(item.agentName ?? "助手"), prompt);
   box.append(note(item.enabled && item.nextRunAt ? "下次运行：" + untilText(item.nextRunAt, now) + "，" + wallText(item.nextRunAt) : "下次运行：—"));
   box.append(note("结果去向：" + destinationText(item.destination)));
   if (item.destination.kind === "conversation") {

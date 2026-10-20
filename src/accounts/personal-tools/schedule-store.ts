@@ -149,7 +149,8 @@ export class PersonalScheduleStore {
       const schedule = patch.schedule === undefined ? (JSON.parse(row.schedule_json) as RoutineSchedule) : checkedSchedule(patch.schedule, now);
       const destination = patch.destination === undefined ? (JSON.parse(row.destination_json) as ScheduleDestination) : checkedDestination(patch.destination);
       if (patch.destination !== undefined) this.#cancelDeliveries(scheduleId);
-      const next = row.enabled === 1 ? nextRoutineOccurrence(schedule, now) : null;
+      // Editing the prompt must not move a due occurrence past the scheduler.
+      const next = patch.schedule === undefined ? row.next_run_at : row.enabled === 1 ? nextRoutineOccurrence(schedule, now) : null;
       this.#db.query("UPDATE personal_schedules SET message=?,schedule_json=?,timezone=?,destination_json=?,next_run_at=?,revision=revision+1,updated_at=? WHERE schedule_id=?")
         .run(message, JSON.stringify(schedule), schedule.timezone, JSON.stringify(destination), next, now, scheduleId);
       return record(this.#row(userId, scheduleId)!);

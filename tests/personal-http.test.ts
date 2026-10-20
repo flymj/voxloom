@@ -947,9 +947,10 @@ import { tmpdir as scheduleTmpdir } from "node:os";
 import { join as scheduleJoin } from "node:path";
 import { PersonalControlStore } from "../src/accounts/personal-tools/control-store.ts";
 import { createSchedulesPort } from "../src/accounts/personal-tools/schedule-views.ts";
+import { SelfExecutionError } from "../src/accounts/personal-tools/self-protocol.ts";
 
 const schedules = root + "personal-schedules";
-async function scheduleFixture() {
+async function scheduleFixture(authorizeAction?: Parameters<typeof createSchedulesPort>[2], now = Date.now) {
   const f = await fixture();
   const dir = scheduleReal(scheduleTmp(scheduleJoin(scheduleTmpdir(), "personal-http-schedules-")));
   const control = PersonalControlStore.open(dir, { isUserEnabled: () => true });
@@ -957,7 +958,7 @@ async function scheduleFixture() {
   const ownerAccountId = f.bob.user.userId;
   const agents = (userId: string) => userId === f.alice.user.userId
     ? [{ ownerAccountId, agentId: "assistant", revision: 1, name: "Helper", access: "off" as const, serviceProfile: null, kind: "local" as const, a2aCardUrl: null, a2aAuth: "none" as const, a2aPublished: false, maxTaskRuntimeSeconds: 300 }] : [];
-  const http = new PersonalHttp({ origin, auth: f.accountHttp, service: f.service, agents, schedules: createSchedulesPort(store) });
+  const http = new PersonalHttp({ origin, auth: f.accountHttp, service: f.service, agents, schedules: createSchedulesPort(store, now, authorizeAction) });
   const created = store.create({ userId: f.alice.user.userId, ownerAccountId, agentId: "assistant", message: "m".repeat(300), schedule: { kind: "daily", time: "09:00", timezone: "Asia/Shanghai" },
     destination: { kind: "task_page" }, createdFromRequestId: "req-1", now: Date.now() });
   const close = () => { control.close(); scheduleRm(dir, { recursive: true, force: true }); };
@@ -983,7 +984,7 @@ test("schedules: a foreign or missing id is the same 404 for runs and every acti
   const f = await scheduleFixture();
   try {
     const missing = "eeeeeeee-1111-2222-3333-444444444444";
-    for (const [path, method, body] of [["/runs", "GET"], ["/pause", "POST", { expectedRevision: 1 }], ["/resume", "POST", { expectedRevision: 1 }], ["/delete", "POST", { expectedRevision: 1 }]] as const) {
+    for (const [path, method, body] of [["", "GET"], ["", "PATCH", { expectedRevision: 1, message: "changed" }], ["/runs", "GET"], ["/pause", "POST", { expectedRevision: 1 }], ["/resume", "POST", { expectedRevision: 1 }], ["/delete", "POST", { expectedRevision: 1 }]] as const) {
       const foreign = await response(f.http, request(f.bob, `${schedules}/${f.created.scheduleId}${path}`, method, body));
       const absent = await response(f.http, request(f.bob, `${schedules}/${missing}${path}`, method, body));
       expect([foreign.status, absent.status]).toEqual([404, 404]);
@@ -996,7 +997,7 @@ test("schedules: strict query, ids and bodies", async () => {
   const f = await scheduleFixture();
   try {
     const id = f.created.scheduleId;
-    for (const path of [schedules + "?limit=1", schedules + `/${id}/runs?limit=0`, schedules + `/${id}/runs?limit=51`, schedules + `/${id}/runs?foo=1`, schedules + `/${id}/runs?limit=1&limit=2`, schedules + "/not-a-uuid/runs"]) {
+    for (const path of [schedules + "?limit=1", schedules + `/${id}?limit=1`, schedules + "/not-a-uuid", schedules + `/${id}/runs?limit=0`, schedules + `/${id}/runs?limit=51`, schedules + `/${id}/runs?foo=1`, schedules + `/${id}/runs?limit=1&limit=2`, schedules + "/not-a-uuid/runs"]) {
       expect((await response(f.http, request(f.alice, path))).status).toBe(400);
     }
     expect((await response(f.http, request(f.alice, schedules + `/${id}/runs?limit=50`))).status).toBe(200);
@@ -1134,4 +1135,81 @@ test("an unknown team is a 404 without detail, and a stale preview revision is 4
   // A malformed service answer is never forwarded.
   f.recorder.reply = () => ({ revision: 2, status: "ready", blocking: [], warnings: [], leaked: true });
   expect((await response(f.http, request(f.alice, teams + `/${taskId}/check`))).status).toBe(503);
+});
+
+test("schedules: detail and CAS editing preserve complete multiline emoji prompts", async () => {
+  const f = await scheduleFixture();
+  try {
+    const id = f.created.scheduleId, path = `${schedules}/${id}`;
+    const original = `  开始\r\n\t${"🧶".repeat(90)}\n结束  `;
+    f.store.update(f.alice.user.userId, id, 1, { message: original }, Date.now());
+    const detail = await response(f.http, request(f.alice, path));
+    expect(detail.status).toBe(200);
+    expect(await detail.json()).toMatchObject({ message: original, revision: 2, agent: { name: "Helper" } });
+    const edited = ` \t编辑\r\n${"🧵".repeat(100)}\n `;
+    const updated = await response(f.http, request(f.alice, path, "PATCH", { expectedRevision: 2, message: edited }));
+    expect(updated.status).toBe(200);
+    expect(await updated.json()).toMatchObject({ message: edited, revision: 3 });
+    expect(f.store.get(f.alice.user.userId, id)).toMatchObject({ message: edited, revision: 3, schedule: f.created.schedule, destination: f.created.destination });
+    const stale = await response(f.http, request(f.alice, path, "PATCH", { expectedRevision: 2, message: "stale" }));
+    expect(stale.status).toBe(409);
+    expect(await stale.json()).toMatchObject({ code: "revision_conflict", currentRevision: 3 });
+    const list = await (await response(f.http, request(f.alice, schedules))).json() as { schedules: { message: string }[] };
+    expect(list.schedules[0]!.message.length).toBeLessThanOrEqual(120);
+    expect(list.schedules[0]!.message).not.toMatch(/[\r\n\t]/);
+    for (const method of ["GET", "PATCH"]) {
+      expect((await response(f.http, request(f.bob, path, method, method === "PATCH" ? { expectedRevision: 3, message: "foreign" } : undefined))).status).toBe(404);
+    }
+  } finally { f.close(); }
+});
+
+test("schedules: prompt editing validates text and mutation boundaries without changing the record", async () => {
+  const f = await scheduleFixture();
+  try {
+    const path = `${schedules}/${f.created.scheduleId}`;
+    for (const body of [{ expectedRevision: 1, message: "\u0000" }, { expectedRevision: 1, message: "\u0085" }, { expectedRevision: 1, message: "\ud800" }, { expectedRevision: 1, message: " \t\r\n" }, { expectedRevision: 1, message: "x".repeat(8193) }, { expectedRevision: 1, message: "valid", destination: { kind: "task_page" } }, { expectedRevision: 0, message: "valid" }]) {
+      expect((await response(f.http, request(f.alice, path, "PATCH", body))).status).toBe(400);
+    }
+    for (const [headers, status] of [[{ origin: "https://evil.example", "x-voxloom-account-id": f.alice.user.userId }, 403], [{ origin }, 409], [{ origin, "x-voxloom-account-id": f.alice.user.userId, "content-type": "text/plain" }, 415]] as const) {
+      const req = new Request(origin + path, { method: "PATCH", headers: { "content-type": "application/json", cookie: `voxloom_session=${f.alice.sessionToken}`, ...headers }, body: JSON.stringify({ expectedRevision: 1, message: "changed" }) });
+      expect((await response(f.http, req)).status).toBe(status);
+    }
+    expect(f.store.get(f.alice.user.userId, f.created.scheduleId)).toMatchObject({ revision: 1, message: "m".repeat(300) });
+    const message = "🧵".repeat(4096);
+    const maximum = await response(f.http, request(f.alice, path, "PATCH", { expectedRevision: 1, message }));
+    expect(maximum.status).toBe(200);
+    expect(await maximum.json()).toMatchObject({ message, revision: 2 });
+    const escaped = "x" + "\t".repeat(8191);
+    expect((await response(f.http, request(f.alice, path, "PATCH", { expectedRevision: 2, message: escaped }))).status).toBe(200);
+    expect(f.store.get(f.alice.user.userId, f.created.scheduleId)!.message).toBe(escaped);
+  } finally { f.close(); }
+});
+
+
+test("schedules: a revoked delivery authority blocks prompt edits through HTTP", async () => {
+  const f = await scheduleFixture(() => { throw new SelfExecutionError("self_schedule_forbidden"); });
+  try {
+    const path = `${schedules}/${f.created.scheduleId}`;
+    const rejected = await response(f.http, request(f.alice, path, "PATCH", { expectedRevision: 1, message: "unauthorized edit" }));
+    expect(rejected.status).toBe(403);
+    expect(await rejected.json()).toMatchObject({ code: "self_schedule_forbidden" });
+    expect(f.store.get(f.alice.user.userId, f.created.scheduleId)).toMatchObject({ revision: 1, message: "m".repeat(300) });
+    expect((await response(f.http, request(f.alice, path))).status).toBe(200);
+    expect((await response(f.http, request(f.bob, path, "PATCH", { expectedRevision: 1, message: "foreign" }))).status).toBe(404);
+  } finally { f.close(); }
+});
+
+
+test("schedules: saving a prompt after its due time preserves the pending occurrence", async () => {
+  let clock = Date.now();
+  const f = await scheduleFixture(undefined, () => clock);
+  try {
+    clock = f.created.nextRunAt! + 60_000;
+    const updated = await response(f.http, request(f.alice, `${schedules}/${f.created.scheduleId}`, "PATCH", { expectedRevision: 1, message: "revised due prompt" }));
+    expect(updated.status).toBe(200);
+    const persisted = f.store.get(f.alice.user.userId, f.created.scheduleId)!;
+    expect(persisted).toMatchObject({ nextRunAt: f.created.nextRunAt, lastFiredAt: f.created.lastFiredAt, schedule: f.created.schedule, destination: f.created.destination });
+    f.store.materializeDue(clock);
+    expect(f.store.listRuns(f.alice.user.userId, f.created.scheduleId, 1)[0]!.scheduledFor).toBe(f.created.nextRunAt!);
+  } finally { f.close(); }
 });

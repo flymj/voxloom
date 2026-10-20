@@ -6,7 +6,7 @@ import type { McpApprovalView } from "./mcp-approvals.ts";
 import type { PersonalAccountView, PersonalApprovalView, PersonalProvider, PersonalRequestAgent, PersonalTaskRequest } from "./model.ts";
 import { traceStepSchema, type TraceStep } from "../../trace/run-trace.ts";
 import type { TeamCheckResult } from "./team-check.ts";
-import { scheduleDestinationViewSchema, type ScheduleDestinationView, type ScheduleDeliveryOutcome } from "./schedule-store.ts";
+import { SCHEDULE_MESSAGE_MAX, scheduleDestinationViewSchema, type ScheduleDestinationView, type ScheduleDeliveryOutcome } from "./schedule-store.ts";
 
 /** Cookie-only parent session lookup. Never bind this port to a model or worker. */
 export interface PersonalHttpAuth {
@@ -465,9 +465,11 @@ export interface PersonalScheduleView {
   message: string; enabled: boolean; revision: number; nextRunAt: string | null; lastFiredAt: string | null; destination: ScheduleDestinationView; lastDeliveryOutcome: ScheduleDeliveryOutcome;
 }
 export interface PersonalScheduleRunView { scheduledFor: string; outcome: "pending" | "created" | "skipped"; reason: string | null; requestId: string | null; deliveryOutcome: ScheduleDeliveryOutcome }
-/** Reads and the three actions of the caller's own schedules. Throws PersonalScheduleError (not_found for foreign ids, stale with the current revision). */
+/** Owner-scoped schedule reads, prompt edits and lifecycle actions. Throws PersonalScheduleError (not_found for foreign ids, stale with the current revision). */
 export interface PersonalSchedulesPort {
   list(userId: string): PersonalScheduleView[];
+  get(userId: string, scheduleId: string): PersonalScheduleView;
+  update(userId: string, scheduleId: string, patch: { expectedRevision: number; message: string }): PersonalScheduleView;
   runs(userId: string, scheduleId: string, limit: number): PersonalScheduleRunView[];
   act(userId: string, scheduleId: string, action: "pause" | "resume" | "delete", expectedRevision: number): PersonalScheduleView;
 }
@@ -479,6 +481,11 @@ export const personalScheduleSchema = z.object({
   message: text(120), enabled: z.boolean(), revision: positive, nextRunAt: isoWithZone.nullable(), lastFiredAt: isoWithZone.nullable(),
   destination: scheduleDestinationViewSchema, lastDeliveryOutcome: scheduleDeliveryOutcomeSchema,
 }).strict() satisfies z.ZodType<PersonalScheduleView>;
+/** Full stored prompt: preserve whitespace and UTF-16 exactly, using the store's message constraints. */
+export const personalScheduleMessageSchema = z.string().min(1).max(SCHEDULE_MESSAGE_MAX)
+  .refine(value => value.trim() !== "" && value.isWellFormed() && !/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/u.test(value));
+export const personalScheduleDetailSchema = personalScheduleSchema.extend({ message: personalScheduleMessageSchema }).strict() satisfies z.ZodType<PersonalScheduleView>;
+export const personalScheduleUpdateSchema = z.object({ expectedRevision: positive, message: personalScheduleMessageSchema }).strict();
 export const PERSONAL_SCHEDULES_MAX = 20;
 export const personalSchedulesSchema = z.object({ schedules: z.array(personalScheduleSchema).max(PERSONAL_SCHEDULES_MAX) }).strict();
 export const PERSONAL_SCHEDULE_RUNS_MAX = 50;

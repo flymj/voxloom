@@ -9,7 +9,7 @@ import { PersonalControlError } from "./control-validation.ts";
 import { PersonalScheduleError } from "./schedule-store.ts";
 import {
   personalAccountsSchema, personalAccountSchema, personalAuthSessionSchema, personalCallbackSchema,
-  personalAgentsSchema, personalAgentGrantsSchema, personalAgentGrantsQuerySchema, PERSONAL_AGENT_GRANTS_MAX_REFS, type PersonalAgentGrants, PERSONAL_AGENTS_MAX, personalScheduleSchema, personalScheduleRunsSchema, personalSchedulesSchema, PERSONAL_SCHEDULE_RUNS_MAX, type PersonalSchedulesPort, personalDecisionSchema, personalEmptySchema, personalPublishBodySchema, personalPublishStateSchema, personalReplySchema, personalResumeSchema, personalTaskCreateSchema,
+  personalAgentsSchema, personalAgentGrantsSchema, personalAgentGrantsQuerySchema, PERSONAL_AGENT_GRANTS_MAX_REFS, type PersonalAgentGrants, PERSONAL_AGENTS_MAX, personalScheduleSchema, personalScheduleDetailSchema, personalScheduleUpdateSchema, personalScheduleRunsSchema, personalSchedulesSchema, PERSONAL_SCHEDULE_RUNS_MAX, type PersonalSchedulesPort, personalDecisionSchema, personalEmptySchema, personalPublishBodySchema, personalPublishStateSchema, personalReplySchema, personalResumeSchema, personalTaskCreateSchema,
   personalCollaborationDetailSchema, personalTaskFilterSchema, personalTaskSchema, personalTaskSummarySchema, personalTeamCheckSchema, personalTeamLimitsSchema, personalTeamPreviewSchema, personalTraceSchema, personalUuidSchema, PERSONAL_TRACE_PAGE,
   type PersonalAgentView, type PersonalArtifactDownload, type PersonalHttpAuth, type PersonalHttpService, type PersonalTaskFilter, type PersonalTaskView, TeamRevisionConflict,
 } from "./http-contract.ts";
@@ -112,7 +112,7 @@ export interface PersonalRunEventsPort {
 type Route =
   | PluginRoute
   | { kind: "accounts" | "tasks" | "createTask" | "taskSummary" | "agents" | "schedules" }
-  | { kind: "scheduleRuns"; id: string }
+  | { kind: "scheduleRuns" | "scheduleDetail" | "scheduleUpdate"; id: string }
   | { kind: "agentGrants"; agentId: string }
   | { kind: "agentGrantsQuery" }
   | { kind: "teamLimits" }
@@ -141,6 +141,8 @@ function route(path: string, method: string): Route {
   if (team && method === "GET") return { kind: team[2] === "check" ? "teamCheck" : "teamPreview", id: input(personalUuidSchema, team[1]) };
   const grants = /^\/api\/auth\/v1\/agents\/([A-Za-z0-9._-]{1,128})\/grants$/.exec(path);
   if (grants && method === "GET") return { kind: "agentGrants", agentId: grants[1]! };
+  const scheduleDetail = /^\/api\/auth\/v1\/personal-schedules\/([^/]+)$/.exec(path);
+  if (scheduleDetail && (method === "GET" || method === "PATCH")) return { kind: method === "GET" ? "scheduleDetail" : "scheduleUpdate", id: input(personalUuidSchema, scheduleDetail[1]) };
   const schedule = /^\/api\/auth\/v1\/personal-schedules\/([^/]+)\/(runs|pause|resume|delete)$/.exec(path);
   if (schedule) {
     if (schedule[2] === "runs" && method === "GET") return { kind: "scheduleRuns", id: input(personalUuidSchema, schedule[1]) };
@@ -375,9 +377,9 @@ export class PersonalHttp {
   async #body(request: Request, selected: Route, userId: string): Promise<unknown> {
     try {
       if (request.method === "DELETE") return await emptyBody(request);
-      // JSON escaping may expand a valid 64 KiB input (or 8192-unit callback) sixfold.
+      // JSON escaping may expand a valid 64 KiB input (or 8192-unit callback/prompt) sixfold.
       const maximum = selected.kind === "plugins" ? pluginBodyMaximum(selected) : selected.kind === "createTask" || selected.kind === "replyTask" ? 6 * 65_536 + 8192
-        : selected.kind === "callback" ? 6 * 8192 + 1024 : 8192;
+        : selected.kind === "callback" || selected.kind === "scheduleUpdate" ? 6 * 8192 + 1024 : 8192;
       return await readAccountJson(request, maximum);
     } catch (error) {
       switch (ownErrorCode(error, AccountHttpError.prototype)) {
@@ -521,6 +523,11 @@ export class PersonalHttp {
           return await reply(() => read(userId, selected.id, revision), personalTeamPreviewSchema);
         }
         case "schedules": return await reply(async () => ({ schedules: this.#named(this.#schedules().list(userId), userId) }), personalSchedulesSchema);
+        case "scheduleDetail": return await reply(async () => this.#named([this.#scheduleCall(() => this.#schedules().get(userId, selected.id))], userId)[0]!, personalScheduleDetailSchema.refine(value => value.scheduleId === selected.id));
+        case "scheduleUpdate": {
+          const data = input(personalScheduleUpdateSchema, body);
+          return await reply(async () => this.#named([this.#scheduleCall(() => this.#schedules().update(userId, selected.id, data))], userId)[0]!, personalScheduleDetailSchema.refine(value => value.scheduleId === selected.id));
+        }
         case "scheduleRuns": {
           const limit = runsQuery(url);
           return await reply(async () => ({ runs: this.#scheduleCall(() => this.#schedules().runs(userId, selected.id, limit)) }), personalScheduleRunsSchema);

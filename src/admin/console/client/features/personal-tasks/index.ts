@@ -11,7 +11,7 @@ import { liveStates, taskDetail, type DetailTab, type TaskActions } from "./deta
 import type { PublishInput } from "./publish.ts";
 import { TRACE_PAGE_LIMIT, tracePage } from "./trace.ts";
 import { EVENT_PAGE_LIMIT, eventPage } from "./event-stream.ts";
-import { nextRunCell, planCell, scheduleDetail, scheduleList, scheduleRuns, scheduleStatus, type ScheduleItem, type ScheduleRun } from "./schedules.ts";
+import { nextRunCell, planCell, scheduleDetail, scheduleRecord, scheduleList, scheduleRuns, scheduleStatus, type ScheduleItem, type ScheduleRun } from "./schedules.ts";
 import { taskStatusBadge } from "./badge-view.ts";
 import { listEmpty, matchesQuery, serverFilter, sources, statusOptions, taskLink, type TaskStatusFilter } from "./view.ts";
 
@@ -36,9 +36,20 @@ export function createPersonalTasksPage(ctx: FeatureContext, taskId?: string, in
   let names = new Map<string, string>(), namesLoaded = false, shownAgents = 0;
   let schedules: ScheduleItem[] | null = null, schedulesFailed = false, openSchedule: { id: string | null; runs: ScheduleRun[] | null } = { id: null, runs: null };
   let shownDetail: string | null = null;
+  let scheduleRecordValue: ScheduleItem | null = null, scheduleLoading = false, scheduleError = "", scheduleEpoch = 0;
+  let editing = false, draft = "", conflict = false;
+  const dirtySchedule = () => editing && draft !== scheduleRecordValue?.message;
+  async function discardSchedule(): Promise<boolean> {
+    if (!current()) return true;
+    if (acting || selecting) return false;
+    if (!dirtySchedule()) return true;
+    selecting = true;
+    try { return await ctx.dialogs.ask("放弃未保存的提示词？", "当前修改尚未保存。", [["stay", "继续编辑"], ["discard", "放弃修改"]] as const, "stay") === "discard" && current(); }
+    finally { selecting = false; }
+  }
   // A task whose event log reached its terminal event is reloaded once per request revision: the key carries the revision, so a later round of the same task is a new key. The two deletes (non-live render, live re-entry) re-arm it; the set stops a refresh loop if the server still calls it live.
   const terminalTasks = new Set<string>(), lastLive = new Map<string, boolean>();
-  function dispose() { if (disposed) return; disposed = true; epoch++; renderEpoch++; loading = false; shell.dispose(); scrub(node); }
+  function dispose() { if (disposed) return; disposed = true; epoch++; renderEpoch++; scheduleEpoch++; editing = false; draft = ""; scheduleRecordValue = null; loading = false; shell.dispose(); md.dispose(); scrub(detailBox); scrub(node); }
   function current() { if (disposed) return false; if (!ctx.isCurrent() || ctx.session.user?.userId !== owner || ctx.session.operator !== operator) { dispose(); return false; } return true; }
 
   const shell = pageShell({
@@ -99,8 +110,13 @@ export function createPersonalTasksPage(ctx: FeatureContext, taskId?: string, in
   });
   const table = (taskTable ?? scheduleTable)!;
   listBox.append(table.el, foot);
-  const md = masterDetail({ list: listBox, detail: detailBox, minListWidth: 480, drawerTitle: onlySchedules ? "定时任务详情" : "任务详情" });
-  md.onSelect(id => { if (id !== null) return; chosen = null; if (!onlySchedules) { taskId = undefined; detail = null; ctx.replaceSubviewHash?.("#tasks"); } else openSchedule = { id: null, runs: null }; table.select(null); });
+  const md = masterDetail({ list: listBox, detail: detailBox, minListWidth: 480, drawerTitle: onlySchedules ? "定时任务详情" : "任务详情", confirmClose: onlySchedules ? async () => { if (!await discardSchedule()) return false; editing = false; return true; } : undefined });
+  md.onSelect(id => { if (id !== null) return; chosen = null; if (!onlySchedules) { taskId = undefined; detail = null; ctx.replaceSubviewHash?.("#tasks"); } else { void (async () => {
+      const old = openSchedule.id;
+      if (!await discardSchedule()) { if (current() && old) { md.select(old); table.select(old); } return; }
+      if (!current()) return;
+      scheduleEpoch++; editing = false; scheduleRecordValue = null; openSchedule = { id: null, runs: null }; paintSchedules();
+    })(); return; } table.select(null); });
   node.append(shell.el, mode, errorHost, message, md.el, emptyPage);
   if (operator) { md.el.hidden = true; message.textContent = "平台模式不能读取个人任务，请使用个人账号登录。"; }
   // The initial values of the filter controls come from the remembered state.
@@ -117,31 +133,53 @@ export function createPersonalTasksPage(ctx: FeatureContext, taskId?: string, in
     if (operator || !scheduleTable) return;
     scrub(emptyPage);
     const rows = schedules ?? [];
-    if (!rows.length && !schedulesFailed && schedules !== null) {
+    if (!rows.length && !schedulesFailed && schedules !== null && !editing) {
       showPage(emptyState({ message: "暂无定时任务。选择一个助手，告诉它「每天 9 点帮我……」，确认时间后即可设置。执行结果会保存在「我的任务」。", action: { label: "到首页对话", onClick: () => { if (current() && !acting && !loading) ctx.navigate("#home"); } } }));
       return;
     }
     showPage(null);
     emptyBox.replaceChildren(schedulesFailed ? listEmpty("定时任务暂时无法读取", "请点击右上角刷新图标重新读取。") : listEmpty("正在读取定时任务…", ""));
     scheduleTable.setRows(rows); scheduleTable.select(openSchedule.id); scheduleTable.setCounts(rows.length + " 个" + (rows.some(item => !item.enabled) ? " · " + rows.filter(item => !item.enabled).length + " 已暂停" : ""));
-    scrub(detailBox);
-    const open = rows.find(item => item.id === openSchedule.id);
-    detailBox.replaceChildren(open ? scheduleDetail(open, openSchedule.runs) : listEmpty("选择一个定时任务", "在这里查看计划和最近的运行记录。"));
+    paintScheduleDetail();
+  }
+  function paintScheduleDetail() {
+    if (editing && detailBox.querySelector("textarea")) return;
+    if (!openSchedule.id) { detailBox.replaceChildren(listEmpty("选择一个定时任务", "在这里查看计划、完整提示词和最近的运行记录。")); return; }
+    if (!scheduleRecordValue) {
+      detailBox.replaceChildren(note(scheduleLoading ? "正在读取完整提示词…" : scheduleError || "完整提示词暂时无法读取。"));
+      if (!scheduleLoading) detailBox.append(button("重新读取详情", () => { void readSchedule(openSchedule.id!); }));
+      return;
+    }
+    const box = scheduleDetail(scheduleRecordValue, openSchedule.runs);
+    const prompt = box.querySelector("pre")!, promptHost = prompt.parentNode as HTMLElement;
+    if (editing) {
+      const input = el("textarea", "vt-schedule-editor"); input.value = draft; input.setAttribute("aria-label", "完整提示词"); input.rows = 16;
+      const save = button("保存提示词", () => { void saveSchedule(); });
+      save.disabled = conflict || !dirtySchedule();
+      input.addEventListener("input", () => { if (!current() || acting) return; draft = input.value; save.disabled = conflict || !dirtySchedule(); });
+      const editor = el("div", "vt-schedule-edit");
+      editor.append(input, note("最多 8192 个字符；仅修改提示词，时间和结果去向保持原配置。保存后用于后续运行，已开始的任务不受影响。"), save,
+        button("取消编辑", () => { void (async () => { if (await discardSchedule() && current()) { editing = false; conflict = false; paintScheduleDetail(); } })(); }));
+      if (conflict) editor.append(note("定时任务已变化，草稿仍保留。请重新读取最新内容后再编辑。"), button("重新读取最新内容", () => { void (async () => { if (await discardSchedule() && current()) await readSchedule(openSchedule.id!); })(); }));
+      promptHost.replaceChildren(el("h3", "", "完整提示词"), editor);
+    } else promptHost.replaceChildren(el("h3", "", "完整提示词"), button("编辑提示词", () => { if (!current() || acting || loading || scheduleLoading) return; editing = true; conflict = false; draft = scheduleRecordValue!.message; paintScheduleDetail(); }), prompt);
+    detailBox.replaceChildren(box); if (acting) lock(true);
   }
   function applySchedules(read: { ok: true; value: unknown } | { ok: false; error: unknown }) {
     schedules = null; schedulesFailed = false;
     if (read.ok) { try { schedules = scheduleList(read.value); } catch { schedulesFailed = true; } } else schedulesFailed = true;
-    if (openSchedule.id !== null && !(schedules ?? []).some(item => item.id === openSchedule.id)) openSchedule = { id: null, runs: null };
+    if (!editing && !schedulesFailed && openSchedule.id !== null && !(schedules ?? []).some(item => item.id === openSchedule.id)) { scheduleEpoch++; scheduleRecordValue = null; openSchedule = { id: null, runs: null }; }
     updatedAt = Date.now(); shell.tick();
     paintSchedules();
   }
   async function loadSchedules(): Promise<void> {
     if (operator || !current()) return;
     const read = await settle(ctx.request(schedulesPath));
-    if (current()) applySchedules(read);
+    if (current()) { applySchedules(read); if (openSchedule.id && !editing) await readSchedule(openSchedule.id); }
   }
   async function scheduleAct(item: ScheduleItem, action: "pause" | "resume" | "delete") {
-    if (!current() || acting || loading) return;
+    if (!current() || acting || loading || !await discardSchedule()) return;
+    editing = false;
     acting = true; lock(true); message.textContent = "正在提交…";
     try {
       await ctx.request(schedulesPath + "/" + item.id + "/" + action, { method: "POST", body: { expectedRevision: item.revision } });
@@ -160,16 +198,45 @@ export function createPersonalTasksPage(ctx: FeatureContext, taskId?: string, in
     await scheduleAct(item, "delete");
   }
   async function scheduleHistory(item: ScheduleItem) {
-    if (!current()) return;
-    openSchedule = { id: item.id, runs: null }; md.select(item.id); paintSchedules();
-    try {
-      const runs = scheduleRuns(await ctx.request(schedulesPath + "/" + item.id + "/runs?limit=5"));
-      if (!current() || openSchedule.id !== item.id) return;
-      openSchedule = { id: item.id, runs };
-    } catch (error) { if (!current()) return; openSchedule = { id: item.id, runs: [] }; message.textContent = failText(error, "运行记录读取失败，请重新读取。"); }
+    if (!current() || acting || loading || selecting || openSchedule.id === item.id) return;
+    if (!await discardSchedule() || !current()) { scheduleTable?.select(openSchedule.id); return; }
+    md.select(item.id); await readSchedule(item.id);
+  }
+  async function readSchedule(id: string) {
+    if (!current() || acting) return;
+    const ticket = ++scheduleEpoch;
+    editing = false; conflict = false; scheduleRecordValue = null; scheduleLoading = true; scheduleError = "";
+    openSchedule = { id, runs: null }; paintSchedules();
+    const [one, history] = await Promise.all([settle(ctx.request(schedulesPath + "/" + id)), settle(ctx.request(schedulesPath + "/" + id + "/runs?limit=5"))]);
+    if (!current() || ticket !== scheduleEpoch || openSchedule.id !== id) return;
+    scheduleLoading = false;
+    if (one.ok) { try { scheduleRecordValue = scheduleRecord(one.value, id); } catch { scheduleError = "完整提示词格式无效，请重新读取。"; } }
+    else scheduleError = failText(one.error, "完整提示词读取失败，请重新读取。");
+    try { openSchedule.runs = history.ok ? scheduleRuns(history.value) : []; } catch { openSchedule.runs = []; }
+    if (!history.ok) message.textContent = "运行记录读取失败，请重新读取。";
     paintSchedules();
   }
-  function lock(value: boolean) { for (const control of md.el.querySelectorAll<HTMLButtonElement | HTMLTextAreaElement>("button, textarea")) control.disabled = value; }
+  async function saveSchedule() {
+    const item = scheduleRecordValue;
+    if (!current() || acting || loading || !editing || !item || conflict || !dirtySchedule()) return;
+    if (!draft.trim() || !draft.isWellFormed() || draft.length > 8192 || /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/u.test(draft)) { message.textContent = "请输入有效提示词，最多 8192 个字符。"; return; }
+    acting = true; lock(true); message.textContent = "正在保存提示词…";
+    try {
+      const saved = scheduleRecord(await ctx.request(schedulesPath + "/" + item.id, { method: "PATCH", body: { expectedRevision: item.revision, message: draft } }), item.id);
+      if (!current()) return;
+      scheduleRecordValue = saved; editing = false; conflict = false;
+      schedules = schedules?.map(row => row.id === saved.id ? { ...saved, message: saved.message.replace(/\s+/g, " ").slice(0, 120) } : row) ?? null;
+      message.textContent = "提示词已保存。";
+    } catch (error) {
+      if (!current()) return;
+      if (error instanceof ApiError && error.status === 409) { conflict = true; message.textContent = "定时任务已变化，草稿仍保留。请重新读取最新内容。"; }
+      else message.textContent = failText(error, "保存未确认，草稿仍保留；请核对后重试。");
+    } finally {
+      acting = false;
+      if (current()) { detailBox.replaceChildren(); paintSchedules(); }
+    }
+  }
+  function lock(value: boolean) { for (const host of [md.el, detailBox]) for (const control of host.querySelectorAll<HTMLButtonElement | HTMLTextAreaElement>("button, textarea")) control.disabled = value; }
 
   // --- 任务 -----------------------------------------------------------------------------------------------------
   const splitMode = () => md.el.dataset.mode !== "drawer";
@@ -342,12 +409,13 @@ export function createPersonalTasksPage(ctx: FeatureContext, taskId?: string, in
   }
   /** The 定时任务 tab: only the schedules are read; the task list and summary belong to the 任务 tab. */
   async function refreshSchedules(notice = "") {
-    if (!current() || operator || !owner || loading) return;
+    if (!current() || operator || !owner || loading || acting || selecting) return;
     const ticket = ++epoch; loading = true; errorHost.replaceChildren(); message.textContent = "正在读取定时任务…";
     try {
       const read = await settle(ctx.request(schedulesPath));
       if (!current() || ticket !== epoch) return;
       applySchedules(read);
+      if (openSchedule.id && !editing && !schedulesFailed) await readSchedule(openSchedule.id);
       if (schedulesFailed) showError("定时任务暂时无法读取，请重新读取。");
       message.textContent = notice;
     } finally { if (current() && ticket === epoch) loading = false; }
@@ -388,5 +456,5 @@ export function createPersonalTasksPage(ctx: FeatureContext, taskId?: string, in
       }
     } finally { if (current() && ticket === epoch) loading = false; }
   }
-  return { node, refresh, dispose, isDirty: () => false, isBusy: () => current() && (loading || acting), beforeLeave: async () => !current() || !(loading || acting) };
+  return { node, refresh, dispose, isDirty: dirtySchedule, isBusy: () => current() && (loading || acting || selecting), beforeLeave: async () => !current() || (!(loading || acting) && await discardSchedule()) };
 }
