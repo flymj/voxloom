@@ -73,6 +73,7 @@ export function startNativeCliSocketServer(options: NativeCliSocketServerOptions
             return;
           }
           const line = state.buffer.slice(0, index);
+          if (Buffer.byteLength(line) > NATIVE_CLI_MAX_REQUEST_LINE_BYTES) return respond(socket, { error: "native_cli_invalid_request" });
           state.buffer = "";
           state.phase = "routing";
           let plugin: PluginCommandRequest | null = null;

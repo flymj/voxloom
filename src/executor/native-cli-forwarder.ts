@@ -1,3 +1,5 @@
+import { isatty } from "node:tty";
+import { NATIVE_CLI_MAX_STDIN_BYTES } from "./native-cli-stdin.ts";
 import { pluginCommandRequestSchema, pluginCommandResultSchema } from "./plugin-contract.ts";
 import { closeSync, openSync, readSync, realpathSync, statSync, writeSync } from "node:fs";
 import {
@@ -68,9 +70,27 @@ const pluginMode=pluginRunRef!==null || bindingId!==null;
 if ((!pluginMode && !isNativeCliName(cli)) || (pluginMode && (cli===null || !/^[a-z][a-z0-9-]{0,63}$/.test(cli))) || socket === null) fail("native_cli_forwarder_args_invalid",64);
 const match = RUN_REF_FROM_CWD.exec(process.cwd());
 if (!pluginMode && match === null) fail("native_cli_run_unknown",4);
-const parsedPlugin=pluginMode?pluginCommandRequestSchema.safeParse({runRef:pluginRunRef,bindingId,argv:rest}):null;
+// A terminal remains interactive on PATH replay; pipes/files are captured before dispatch.
+// Do not launch a command with a partial body when input is oversized or never reaches EOF.
+async function captureStdin(): Promise<Buffer | undefined> {
+  if (isatty(0)) return undefined;
+  const timer = setTimeout(() => fail("native_cli_stdin_timeout", 5), 30_000);
+  try {
+    const chunks: Buffer[] = []; let total = 0;
+    for await (const chunk of Bun.stdin.stream()) {
+      total += chunk.byteLength;
+      if (total > NATIVE_CLI_MAX_STDIN_BYTES) fail("native_cli_stdin_too_large", 5);
+      chunks.push(Buffer.from(chunk));
+    }
+    return total === 0 ? undefined : Buffer.concat(chunks, total);
+  } catch { return fail("native_cli_stdin_unavailable", 5); }
+  finally { clearTimeout(timer); }
+}
+const stdinBytes = await captureStdin();
+const stdin = stdinBytes === undefined ? {} : { stdinBase64: stdinBytes.toString("base64") };
+const parsedPlugin=pluginMode?pluginCommandRequestSchema.safeParse({runRef:pluginRunRef,bindingId,argv:rest,...stdin}):null;
 if(parsedPlugin!==null&&!parsedPlugin.success)fail("plugin_command_refused",5);
-const request=parsedPlugin?.success?parsedPlugin.data:{runRef:match![1]!,cli,argv:rest};
+const request=parsedPlugin?.success?parsedPlugin.data:{runRef:match![1]!,cli,argv:rest,...stdin};
 // A replay child re-entering the shim means a PATH loop: stop instead of spawning forever.
 if (process.env[NATIVE_CLI_FALLTHROUGH_GUARD_ENV] === "1") fail("native_cli_fallthrough_loop", 127);
 
@@ -118,7 +138,7 @@ async function fallThrough(reason: string): Promise<boolean> {
   }
   env[NATIVE_CLI_FALLTHROUGH_GUARD_ENV] = "1";
   writeSync(2, `${NATIVE_CLI_FALLTHROUGH_MARKER} ${reason}\n`);
-  const child = Bun.spawn([binary, ...rest], { stdio: ["inherit", "inherit", "inherit"], cwd: process.cwd(), env });
+  const child = Bun.spawn([binary, ...rest], { stdin: stdinBytes ?? "inherit", stdout: "inherit", stderr: "inherit", cwd: process.cwd(), env });
   settled = true;
   process.exitCode = await child.exited;
   return true;

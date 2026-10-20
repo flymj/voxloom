@@ -358,3 +358,24 @@ test("per-run plugin aliases isolate bindings from cwd and never replay ambient 
  await wiring.close();const disconnected=await invoke(b.prependPath[0]);expect(disconnected.code).not.toBe(0);expect(disconnected.out).toBe("");
  chmodSync(a.prependPath[0],0o700);chmodSync(b.prependPath[0],0o700);
 });
+
+
+for (const fallback of [false,true]) test(`legacy stdin survives ${fallback ? 'PATH replay' : 'exact-limit socket transport'}`, async () => {
+  const {NATIVE_CLI_MAX_STDIN_BYTES}=await import('../src/executor/native-cli-stdin.ts');
+  const {createHash}=await import('node:crypto');
+  const root=realpathSync(mkdtempSync(join(tmpdir(),'legacy-stdin-')));roots.push(root);
+  const body=Buffer.alloc(fallback?65000:NATIVE_CLI_MAX_STDIN_BYTES);for(let i=0;i<body.length;i++)body[i]=i%256;
+  const digest=(bytes:Uint8Array)=>createHash('sha256').update(bytes).digest('hex');let calls=0;
+  const wiring=setupExecutorNativeCli({executorRoot:root,hasRun:()=>true,route:async request=>{
+    calls++;expect(digest(Buffer.from(request.stdinBase64!,'base64'))).toBe(digest(body));
+    return fallback?{status:'failed',stdout:'',stderr:'',returncode:null,truncated:false,reason:'native_cli_unconfigured'}
+      :{status:'completed',stdout:digest(Buffer.from(request.stdinBase64!,'base64')),stderr:'',returncode:0,truncated:false,reason:null};
+  }});closers.push(wiring);
+  const real=join(root,'real');mkdirSync(real);writeFileSync(join(real,'dws'),'#!/bin/sh\nexec /bin/cat\n',{mode:0o755});
+  const cwd=join(root,'workspaces/personal/run-stdin');mkdirSync(cwd,{recursive:true});
+  const child=Bun.spawn(['dws','doc','+create','--content','-'],{cwd,env:{...process.env,PATH:`${wiring.binDir}:${real}:/usr/bin:/bin`},stdin:body,stdout:'pipe',stderr:'pipe'});
+  const [out,err,code]=await Promise.all([new Response(child.stdout).arrayBuffer(),new Response(child.stderr).text(),child.exited]);
+  expect(code).toBe(0);expect(calls).toBe(1);
+  if(fallback){expect(digest(new Uint8Array(out))).toBe(digest(body));expect(err).toContain('native_cli_fell_through');}
+  else {expect(Buffer.from(out).toString()).toBe(digest(body));expect(err).toBe('');}
+});

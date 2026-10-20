@@ -1,5 +1,6 @@
+import { validNativeCliStdin } from "../executor/native-cli-stdin.ts";
 import { randomUUID } from 'node:crypto';
-import { lstatSync, mkdtempSync, realpathSync, rmSync } from 'node:fs';
+import { lstatSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { isAbsolute, join, relative } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { agentRun } from '@aerie/agent-core';
@@ -58,6 +59,7 @@ export interface PluginCommandRequest {
     signal: AbortSignal;
     deadline: number;
     argv: readonly string[];
+    stdinBase64?: string;
     alias?: string;
 }
 interface IssuedLaunch {
@@ -139,6 +141,7 @@ export class PluginCommandHost {
     async prepare(request: PluginCommandRequest): Promise<IssuedLaunch> {
         this.#assert(request);
         validArgv(request.argv);
+        if(request.stdinBase64!==undefined && (request.purpose!=="command" || !validNativeCliStdin(request.stdinBase64))) throw Error("native_cli_stdin_invalid");
         const pkg = await this.#registry.resolve(request.selection.ref);
         this.#assert(request);
         const entry = request.alias ? pkg.definition.commands.find(c => c.alias === request.alias) : pkg.definition.commands[0];
@@ -154,7 +157,7 @@ export class PluginCommandHost {
         if(authless && (request.purpose!=='command'||pkg.definition.auth!==null||request.identity!==null))throw Error('plugin_launch_refused');
         const credentialRoot=authless?null:join(this.dirs.root,request.userId,request.pluginId,`generation-${request.generation}`);
         if(credentialRoot!==null) {try {privatePath(credentialRoot,credentialRoot);}catch{throw Error('plugin_credentials_missing');}}
-        const temporaryRoot=authless||policy==='seatbelt'?mkdtempSync(join(this.dirs.ensureInvocationRoot(),'plugin-')):null;
+        const temporaryRoot=authless||policy==='seatbelt'||request.stdinBase64!==undefined?mkdtempSync(join(this.dirs.ensureInvocationRoot(),'plugin-')):null;
         const root=credentialRoot??temporaryRoot!;
         const plans = new Map<PreparedPersonalIsolation, {
             snapshot: PreparedPersonalIsolation;
@@ -213,6 +216,13 @@ export class PluginCommandHost {
                 throw Error('plugin_launch_plan_invalid');
             if (!Number.isFinite(launch.deadlineAt) || launch.deadlineAt > request.deadline || launch.deadlineAt <= Date.now() || typeof launch.cleanup !== 'function' || !Array.isArray(launch.credentialMasks) || launch.credentialMasks.some(s => typeof s !== 'string'))
                 throw Error('plugin_launch_invalid');
+            // The host owns both the file and this fixed exec-only wrapper. Body bytes never
+            // become shell source/argv, and the existing sandbox/credential plan is preserved.
+            if (request.stdinBase64 !== undefined) {
+                const inputPath = join(temporaryRoot!, "stdin.bin");
+                writeFileSync(inputPath, Buffer.from(request.stdinBase64, "base64"), { flag: "wx", mode: 0o600 });
+                plan.snapshot.command = ["/bin/sh", "-c", 'input=$1; shift; exec "$@" < "$input"', "voxloom-cli-stdin", inputPath, ...plan.snapshot.command];
+            }
             const hook = launch.cleanup.bind(launch), refresh = launch.refreshCredentialMasks?.bind(launch);
             let cleaned = false;
             const cleanup = async () => { if (cleaned)

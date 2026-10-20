@@ -1,3 +1,4 @@
+import { nativeCliStdinSchema } from "./native-cli-stdin.ts";
 import { pluginSupportParamsSchema, pluginSupportResultSchema, pluginPrepareParamsSchema, pluginPrepareResultSchema, pluginCommandRequestSchema, pluginCommandResultSchema, pluginRunSnapshotSchema, type PluginRunSnapshot, type PluginResourceTransfer, type PluginPreparationFact } from "./plugin-contract.ts";
 import { validatePluginPreparationReceipts, validatePluginResourceTransfers } from "./plugin-resources.ts";
 /**
@@ -214,7 +215,7 @@ export const linkSchemas = {
     action: personalAction,
   }).strict(),
   nativeCliParams: z.object({
-    runRef, cli: z.enum(NATIVE_CLI_NAMES),
+    runRef, cli: z.enum(NATIVE_CLI_NAMES), stdinBase64: nativeCliStdinSchema.optional(),
     argv: z.array(z.string().max(NATIVE_CLI_MAX_ARG_BYTES).refine(arg => !nativeCliArgTooLong(arg))).max(NATIVE_CLI_MAX_ARGV_COUNT)
       .refine(args => joinedArgvBytes(args) <= NATIVE_CLI_MAX_JOINED_ARGV_BYTES),
   }).strict(),
@@ -354,7 +355,7 @@ export interface PluginDispatch {
   snapshot: PluginRunSnapshot;
   packages: PluginResourceTransfer[];
   prepared(fact: PluginPreparationFact): void;
-  execute(bindingId:string,argv:string[],ctx:{signal:AbortSignal}):Promise<import("./native-cli-contract.ts").NativeCliWireResult>;
+  execute(bindingId:string,argv:string[],ctx:{signal:AbortSignal;stdinBase64?:string}):Promise<import("./native-cli-contract.ts").NativeCliWireResult>;
 }
 
 export interface ExecutorReadinessView { state: string; capabilityReady: boolean; reason: string | null }
@@ -382,7 +383,7 @@ export interface ExecutorLinkServerOptions {
    */
   nativeCli?: (
     trustedRun: { runRef: string }, cli: "dws" | "a1" | "gh", argv: string[],
-    ctx: { signal: AbortSignal },
+    ctx: { signal: AbortSignal; stdinBase64?: string },
   ) => Promise<{ status: "completed" | "failed" | "cancelled" | "timeout" | "cleanup_pending"; stdout: string; stderr: string; returncode: number | null; truncated: boolean; reason: string | null }>;
   /** Fresh LLM-proxy token and the proxy's current loopback origin; called on every `model.token` request. */
   modelToken: () => { token: string; url: string } | Promise<{ token: string; url: string }>;
@@ -821,7 +822,7 @@ export async function startExecutorLinkServer(options: ExecutorLinkServerOptions
         if(!entry || entry.refused || entry.bound===null || entry.plugins===null ||
           (entry.deadlineAt!==null && entry.deadlineAt<=Date.now()) ||
           !entry.plugins.snapshot.some(e=>e.preparation?.documentsReady && e.commandBindings.some(b=>b.id===p.bindingId))) throw new Error("plugin_command_refused");
-        try { return pluginCommandResultSchema.parse(await entry.plugins.execute(p.bindingId,p.argv,{signal:AbortSignal.any([ctx.signal,entry.machineAbort.signal])})); }
+        try { return pluginCommandResultSchema.parse(await entry.plugins.execute(p.bindingId,p.argv,{signal:AbortSignal.any([ctx.signal,entry.machineAbort.signal]),...(p.stdinBase64===undefined?{}:{stdinBase64:p.stdinBase64})})); }
         catch {throw new Error("plugin_command_failed");}
       },
     });
@@ -836,7 +837,7 @@ export async function startExecutorLinkServer(options: ExecutorLinkServerOptions
         if (entry.deadlineAt !== null && entry.deadlineAt <= Date.now()) throw new Error("personal_native_cli_failed");
         if (options.nativeCli === undefined) throw new Error("personal_native_cli_failed");
         try {
-          const result = await options.nativeCli({ runRef: p.runRef }, p.cli, p.argv, { signal: ctx.signal });
+          const result = await options.nativeCli({ runRef: p.runRef }, p.cli, p.argv, { signal: ctx.signal, ...(p.stdinBase64===undefined?{}:{stdinBase64:p.stdinBase64}) });
           return linkSchemas.nativeCliResult.parse(result);
         } catch (error) {
           if (error instanceof Error && error.message === "personal_native_cli_failed") throw error;

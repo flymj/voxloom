@@ -90,7 +90,7 @@ export async function sharedPluginWorld(cleanups: Array<() => void | Promise<voi
   }
   if (options.nativeCommands) {
     const binary=join(root,"shared-command-probe");
-    const text='#!/bin/sh\nif [ "$1" = hold ]; then printf started > "$A1_CONFIG_DIR/started"; while [ ! -f "$A1_CONFIG_DIR/release" ]; do /bin/sleep 0.01; done; fi\nprintf "IDENTITY=%s\\n" "$A1_CONFIG_DIR"\nprintf "ARGV="\nprintf "<%s>" "$@"\nprintf "\\n"\n';
+    const text='#!/bin/sh\nif [ "$1" = hold ]; then printf started > "$A1_CONFIG_DIR/started"; while [ ! -f "$A1_CONFIG_DIR/release" ]; do /bin/sleep 0.01; done; fi\nprintf "IDENTITY=%s\\n" "$A1_CONFIG_DIR"\nprintf "ARGV="\nprintf "<%s>" "$@"\nprintf "\\n"\ncase "$*" in *stdin-echo*) /bin/cat ;; esac\n';
     writeFileSync(binary,text,{mode:0o700});
     const registry=new PluginRegistry(store.plugins());
     const active=store.plugins().active("a1")!;

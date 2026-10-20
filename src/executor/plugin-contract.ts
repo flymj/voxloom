@@ -1,3 +1,4 @@
+import { nativeCliStdinSchema } from "./native-cli-stdin.ts";
 import { z } from "zod";
 import { pluginDigestSchema, pluginPackageRefSchema, pluginPreparationReceiptSchema, pluginRelativePathSchema, pluginSkillIdSchema } from "../plugins/model.ts";
 import { NATIVE_CLI_MAX_ARGV_COUNT, NATIVE_CLI_MAX_JOINED_ARGV_BYTES, NATIVE_CLI_MAX_OUTPUT_BYTES, NATIVE_CLI_RUN_REF, NATIVE_CLI_STATUSES, joinedArgvBytes, nativeCliArgTooLong } from "./native-cli-contract.ts";
@@ -22,6 +23,7 @@ export const pluginPrepareParamsSchema = z.object({preparationId:z.string().rege
 export const pluginPrepareResultSchema = z.array(pluginPreparationReceiptSchema).max(PLUGIN_MAX_PACKAGES);
 export const pluginCommandRequestSchema = z.object({
   runRef:z.string().regex(NATIVE_CLI_RUN_REF), bindingId:z.string().min(1).max(256).regex(/^[A-Za-z0-9_.:-]+$/),
+  stdinBase64:nativeCliStdinSchema.optional(),
   argv:z.array(z.string().refine(arg=>!nativeCliArgTooLong(arg) && !/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(arg))).max(NATIVE_CLI_MAX_ARGV_COUNT).refine(argv=>joinedArgvBytes(argv)<=NATIVE_CLI_MAX_JOINED_ARGV_BYTES),
 }).strict();
 export type PluginCommandRequest = z.infer<typeof pluginCommandRequestSchema>;
