@@ -2,7 +2,7 @@ import { DingTalkAdapter } from "../src/channels/dingtalk/adapter.ts";
 import type { DingTalkOpenApiPort } from "../src/channels/dingtalk/openapi.ts";
 import type { StreamSendPort } from "../src/dispatch/stream-pump.ts";
 import { afterEach, expect, test } from 'bun:test';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -26,7 +26,7 @@ afterEach(() => { for (const cleanup of cleanups.splice(0).reverse()) cleanup();
 const flush = async () => { for (let i = 0; i < 12; i++) await Promise.resolve(); };
 
 function fixture(kind: 'direct' | 'group' = 'direct') {
-  const root = mkdtempSync(join(tmpdir(), 'schedule-conversation-')); cleanups.push(() => rmSync(root, { recursive: true, force: true }));
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'schedule-conversation-'))); cleanups.push(() => rmSync(root, { recursive: true, force: true }));
   let control = PersonalControlStore.open(root, { isUserEnabled: () => true }); cleanups.push(() => control.close());
   let ledger = ChannelTaskLedger.open(root); cleanups.push(() => ledger.close());
   let store = control.schedules();

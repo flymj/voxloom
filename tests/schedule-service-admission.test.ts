@@ -1,6 +1,6 @@
 import { removeBuiltinFixture } from "./helpers/plugin-builtins.ts";
 import { afterEach, expect, test } from 'bun:test';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { PersonalToolsService } from '../src/accounts/personal-tools/service.ts';
@@ -15,7 +15,7 @@ const USER = '11111111-1111-4111-8111-111111111111', NOW = Date.parse('2026-10-1
 const cleanups: (() => void)[] = [];
 afterEach(() => { for (const close of cleanups.splice(0).reverse()) close(); });
 function fixture(kind: 'group' | 'direct' = 'direct') {
-  const root = mkdtempSync(join(tmpdir(), 'schedule-service-admission-')); cleanups.push(() => removeBuiltinFixture(root));
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'schedule-service-admission-'))); cleanups.push(() => removeBuiltinFixture(root));
   const service = new PersonalToolsService({ platformRoot: root, isUserEnabled: () => true,
     resolveAgent: () => ({ revision: 1, catalogRevision: 1, actionIds: ['dws.doc.search'] }) }); cleanups.push(() => service.close());
   const ledger = ChannelTaskLedger.open(root); cleanups.push(() => ledger.close());
