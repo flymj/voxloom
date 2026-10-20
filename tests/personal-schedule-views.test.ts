@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PersonalControlStore } from "../src/accounts/personal-tools/control-store.ts";
@@ -12,7 +12,7 @@ const now = Date.parse("2026-10-07T00:00:00Z");
 const cleanups: (() => void)[] = [];
 afterEach(() => { for (const close of cleanups.splice(0)) close(); });
 function fixture() {
-  const path = mkdtempSync(join(tmpdir(), "schedule-views-"));
+  const path = realpathSync(mkdtempSync(join(tmpdir(), "schedule-views-")));
   const control = PersonalControlStore.open(path, { isUserEnabled: () => true });
   cleanups.push(() => { control.close(); rmSync(path, { recursive: true, force: true }); });
   const store = control.schedules();

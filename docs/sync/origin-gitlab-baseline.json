@@ -4,16 +4,17 @@
   "gitlab": {
     "remote": "alibaba",
     "branch": "master",
-    "baselineRevision": "05846b065b8729f04b4d71307842c3333aa6059c",
+    "baselineRevision": "691f433e93f97734a3ddd962d25d823cd9cffe93",
     "semanticSource": "0fddf6893703cabbe704665b38442ec2bfe1ac84"
   },
   "origin": {
     "remote": "origin",
     "branch": "main",
-    "inputRevision": "bb99fa1bfd8e2dd32cf56d1772524d2001ab5116",
-    "testRepairRevision": "0f3e6ec8f1edd9301df96351384c150154a073c5",
+    "inputRevision": "3734bc85221adf2f55815151094b961a6402c7ff",
+    "testRepairRevision": "acd1fa9c43d01b1244821ef589f376dae3fbd1ae",
     "semanticPortRevision": "ede9c98a0d4ab2e5216f290f66d84d88d8bba817",
-    "comparisonAnchor": "first commit adding this file"
+    "comparisonAnchor": "first commit recording this October 20 checkpoint",
+    "deliveryRepairRevision": "3734bc85221adf2f55815151094b961a6402c7ff"
   },
   "superseded": [
     {
@@ -22,7 +23,13 @@
     }
   ],
   "historyJoined": false,
-  "treesIdentical": false,
-  "reverseIntegrationAuthorized": false,
-  "notes": "origin-gitlab-2026-10-18.md"
+  "treesIdentical": true,
+  "reverseIntegrationAuthorized": true,
+  "notes": "origin-gitlab-2026-10-20.md",
+  "previousCheckpoint": {
+    "date": "2026-10-18",
+    "gitlabRevision": "05846b065b8729f04b4d71307842c3333aa6059c",
+    "originInputRevision": "bb99fa1bfd8e2dd32cf56d1772524d2001ab5116",
+    "originSemanticPortRevision": "ede9c98a0d4ab2e5216f290f66d84d88d8bba817"
+  }
 }
