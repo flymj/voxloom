@@ -53,14 +53,14 @@ export function createHomePage(ctx: FeatureContext): FeaturePage {
   // One compact row: [助手 ▾] [这次要做什么……] [开始].
   const agentSelect = select("home-agent", [], ""); agentSelect.setAttribute("aria-label", "选择助手"); agentSelect.className = "vh-agent";
   const textarea = el("textarea", "vh-input"); textarea.id = "home-input"; textarea.name = "home-input"; textarea.rows = 1;
-  textarea.setAttribute("placeholder", "这次要做什么……"); textarea.setAttribute("aria-label", "这次要做什么");
+  textarea.setAttribute("placeholder", "这次要做什么……"); textarea.setAttribute("title", "Enter 发送，Shift+Enter 换行"); textarea.setAttribute("aria-label", "这次要做什么");
   const submitButton = button("开始", () => { void submit(); }, "button primary");
   const row = el("div", "vh-composer"), limit = el("p", "home-limit error"), example = button("", () => useExample(), "pick-prompt"), firstUse = el("div", "first-use");
   limit.hidden = true; example.hidden = true; firstUse.hidden = true;
   row.append(agentSelect, textarea, submitButton);
   composeBox.append(row, limit, example, firstUse);
   textarea.addEventListener("input", () => { if (current()) sync(); });
-  textarea.addEventListener("keydown", (event: KeyboardEvent) => { if (event.key === "Enter" && (event.ctrlKey || event.metaKey)) { event.preventDefault(); void submit(); } });
+  textarea.addEventListener("keydown", (event: KeyboardEvent) => { if (event.key === "Enter" && !event.shiftKey && !event.isComposing && event.keyCode !== 229) { event.preventDefault(); void submit(); } });
   agentSelect.addEventListener("change", () => { if (current()) choose(agentSelect.value); });
 
   const selectedAgent = () => agents.find(item => item.key === selected) ?? null;
@@ -219,7 +219,7 @@ export function createHomePage(ctx: FeatureContext): FeaturePage {
       const request = (value && typeof value === "object" ? (value as { request?: { requestId?: unknown } }).request : undefined) ?? {};
       const id = uuid(request.requestId);
       if (!current() || ticket !== epoch) return;
-      draft = null; ctx.navigate("#tasks/" + id);
+      draft = null; submitting = false; ctx.navigate("#tasks/" + id);
     } catch (error) {
       if (!current()) return;
       if (failure(error).status === 409) {

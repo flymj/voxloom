@@ -380,7 +380,7 @@ describe("workbench private tasks end to end (real executor child)", () => {
 });
 
 describe("approval cards in the workbench conversation (real executor child, real workbench adapter)", () => {
-  test("switch on, send a task that proposes a capability-widening self change, see the card and the running state, approve it in the conversation, and a reload keeps everything", async () => {
+  test("default private mode, send a task that proposes a capability-widening self change, see the card and the running state, approve it in the conversation, and a reload keeps everything", async () => {
     const h = await harness({ "M-SELF": ["self", "hold"] }, { workbench: true });
     const w = h.live!;
     const api = (path: string, init: RequestInit = {}) => fetch(`${w.origin}/api/workbench/v1${path}`, { headers: w.headers, ...init });
@@ -388,9 +388,9 @@ describe("approval cards in the workbench conversation (real executor child, rea
     const cid = encodeURIComponent(w.conversationId);
     const read = async () => await (await api(`/conversations/${cid}/messages`)).json() as { messages: Array<Record<string, any>>; task: Record<string, any> | null; busy: unknown };
 
-    // the owner opens the conversation and turns 私有任务 on from the header switch
+    // A new personal conversation is private by default; explicitly enabling it again remains supported.
     const opened = await (await post("/threads", { agentId: h.agent.agentId })).json() as { taskMode: string; installationRevision: number };
-    expect(opened.taskMode).toBe("conversation");
+    expect(opened.taskMode).toBe("private_task");
     const on = await post(`/conversations/${cid}/task-mode`, { taskMode: "private_task", expectedRevision: opened.installationRevision });
     expect(on.status).toBe(200);
     expect((await on.json() as { taskMode: string }).taskMode).toBe("private_task");

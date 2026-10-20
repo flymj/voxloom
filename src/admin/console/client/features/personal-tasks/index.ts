@@ -1,3 +1,4 @@
+import { scheduleCreateForm } from "./schedule-create.ts";
 import type { FeatureContext, FeaturePage } from "../types.ts";
 import { button, el, note, status } from "../../ui/dom.ts";
 import { dataTable, describeError, emptyState, errorBar, masterDetail, pageShell, relativeTime } from "../../ui/index.ts";
@@ -37,11 +38,12 @@ export function createPersonalTasksPage(ctx: FeatureContext, taskId?: string, in
   let schedules: ScheduleItem[] | null = null, schedulesFailed = false, openSchedule: { id: string | null; runs: ScheduleRun[] | null } = { id: null, runs: null };
   let shownDetail: string | null = null;
   let scheduleRecordValue: ScheduleItem | null = null, scheduleLoading = false, scheduleError = "", scheduleEpoch = 0;
+  let creator: ReturnType<typeof scheduleCreateForm> | null = null;
   let editing = false, draft = "", conflict = false;
-  const dirtySchedule = () => editing && draft !== scheduleRecordValue?.message;
+  const dirtySchedule = () => creator?.isDirty() || (editing && draft !== scheduleRecordValue?.message);
   async function discardSchedule(): Promise<boolean> {
     if (!current()) return true;
-    if (acting || selecting) return false;
+    if (acting || selecting || creator?.isBusy()) return false;
     if (!dirtySchedule()) return true;
     selecting = true;
     try { return await ctx.dialogs.ask("放弃未保存的提示词？", "当前修改尚未保存。", [["stay", "继续编辑"], ["discard", "放弃修改"]] as const, "stay") === "discard" && current(); }
@@ -55,7 +57,7 @@ export function createPersonalTasksPage(ctx: FeatureContext, taskId?: string, in
   const shell = pageShell({
     title: onlySchedules ? "定时任务" : "我的任务",
     subtitle: onlySchedules ? "按计划自动运行的助手任务；执行结果会保存在「我的任务」。" : "网页、Aerie 和钉钉发起的工作，统一归到本人。",
-    primary: { label: onlySchedules ? "到首页对话" : "开始新任务", onClick: () => { if (current() && !loading) ctx.navigate("#home"); } },
+    primary: { label: onlySchedules ? "新建定时任务" : "开始新任务", onClick: () => { if (onlySchedules) void startSchedule(); else if (current() && !loading) ctx.navigate("#home"); } },
     refresh: { onClick: () => { if (current()) void refresh(); }, updatedAt: () => updatedAt },
   });
   const emptyBox = el("div"), emptyPage = el("div", "vt-empty-page"), listBox = el("div", "vt-list"), foot = el("div", "list-foot"), detailBox = el("article", "detail vt-detail");
@@ -110,12 +112,12 @@ export function createPersonalTasksPage(ctx: FeatureContext, taskId?: string, in
   });
   const table = (taskTable ?? scheduleTable)!;
   listBox.append(table.el, foot);
-  const md = masterDetail({ list: listBox, detail: detailBox, minListWidth: 480, drawerTitle: onlySchedules ? "定时任务详情" : "任务详情", confirmClose: onlySchedules ? async () => { if (!await discardSchedule()) return false; editing = false; return true; } : undefined });
+  const md = masterDetail({ list: listBox, detail: detailBox, minListWidth: 480, drawerTitle: onlySchedules ? "定时任务详情" : "任务详情", confirmClose: onlySchedules ? async () => { if (!await discardSchedule()) return false; editing = false; creator = null; return true; } : undefined });
   md.onSelect(id => { if (id !== null) return; chosen = null; if (!onlySchedules) { taskId = undefined; detail = null; ctx.replaceSubviewHash?.("#tasks"); } else { void (async () => {
       const old = openSchedule.id;
       if (!await discardSchedule()) { if (current() && old) { md.select(old); table.select(old); } return; }
       if (!current()) return;
-      scheduleEpoch++; editing = false; scheduleRecordValue = null; openSchedule = { id: null, runs: null }; paintSchedules();
+      scheduleEpoch++; creator = null; editing = false; scheduleRecordValue = null; openSchedule = { id: null, runs: null }; paintSchedules();
     })(); return; } table.select(null); });
   node.append(shell.el, mode, errorHost, message, md.el, emptyPage);
   if (operator) { md.el.hidden = true; message.textContent = "平台模式不能读取个人任务，请使用个人账号登录。"; }
@@ -129,20 +131,40 @@ export function createPersonalTasksPage(ctx: FeatureContext, taskId?: string, in
   function showError(text: string) { errorHost.replaceChildren(errorBar({ message: text, retry: () => { if (current()) void refresh(); } })); }
 
   // --- 定时任务 --------------------------------------------------------------------------------------------------
+  async function startSchedule() {
+    if (!current() || operator || loading || acting || selecting || creator?.isBusy()) return;
+    if (!await discardSchedule() || !current()) return;
+    loading = true; message.textContent = "正在读取助手…";
+    try {
+      const directory = homeAgents(await ctx.request(agentsPath));
+      if (!current()) return;
+      if (!directory.length) { message.textContent = "暂无可用助手，请先配置一个助手。"; return; }
+      editing = false; openSchedule = {id:null,runs:null}; scheduleRecordValue = null; scheduleEpoch++;
+      creator = scheduleCreateForm(ctx, directory, { current, saved: async item => {
+        if (!current()) return;
+        creator = null; loading = false;
+        await refreshSchedules("定时任务已创建。");
+        if (current()) { md.select(item.id); await readSchedule(item.id); }
+      }, cancel: () => { void (async () => { if (await discardSchedule() && current()) { creator = null; md.select(null); paintSchedules(); } })(); } });
+      message.textContent = ""; md.select("new-schedule"); paintSchedules();
+    } catch { if (current()) message.textContent = "助手列表暂时无法读取，请重试。"; }
+    finally { loading = false; }
+  }
   function paintSchedules() {
     if (operator || !scheduleTable) return;
     scrub(emptyPage);
     const rows = schedules ?? [];
-    if (!rows.length && !schedulesFailed && schedules !== null && !editing) {
-      showPage(emptyState({ message: "暂无定时任务。选择一个助手，告诉它「每天 9 点帮我……」，确认时间后即可设置。执行结果会保存在「我的任务」。", action: { label: "到首页对话", onClick: () => { if (current() && !acting && !loading) ctx.navigate("#home"); } } }));
+    if (!rows.length && !schedulesFailed && schedules !== null && !editing && !creator) {
+      showPage(emptyState({ message: "暂无定时任务。创建一个计划，让助手按时执行；结果保存在「我的任务」。", action: { label: "新建定时任务", onClick: () => { void startSchedule(); } } }));
       return;
     }
     showPage(null);
-    emptyBox.replaceChildren(schedulesFailed ? listEmpty("定时任务暂时无法读取", "请点击右上角刷新图标重新读取。") : listEmpty("正在读取定时任务…", ""));
+    emptyBox.replaceChildren(schedulesFailed ? listEmpty("定时任务暂时无法读取", "请点击右上角刷新图标重新读取。") : listEmpty(schedules === null ? "正在读取定时任务…" : "暂无定时任务", ""));
     scheduleTable.setRows(rows); scheduleTable.select(openSchedule.id); scheduleTable.setCounts(rows.length + " 个" + (rows.some(item => !item.enabled) ? " · " + rows.filter(item => !item.enabled).length + " 已暂停" : ""));
     paintScheduleDetail();
   }
   function paintScheduleDetail() {
+    if (creator) { detailBox.replaceChildren(creator.node); return; }
     if (editing && detailBox.querySelector("textarea")) return;
     if (!openSchedule.id) { detailBox.replaceChildren(listEmpty("选择一个定时任务", "在这里查看计划、完整提示词和最近的运行记录。")); return; }
     if (!scheduleRecordValue) {
@@ -205,7 +227,7 @@ export function createPersonalTasksPage(ctx: FeatureContext, taskId?: string, in
   async function readSchedule(id: string) {
     if (!current() || acting) return;
     const ticket = ++scheduleEpoch;
-    editing = false; conflict = false; scheduleRecordValue = null; scheduleLoading = true; scheduleError = "";
+    creator = null; editing = false; conflict = false; scheduleRecordValue = null; scheduleLoading = true; scheduleError = "";
     openSchedule = { id, runs: null }; paintSchedules();
     const [one, history] = await Promise.all([settle(ctx.request(schedulesPath + "/" + id)), settle(ctx.request(schedulesPath + "/" + id + "/runs?limit=5"))]);
     if (!current() || ticket !== scheduleEpoch || openSchedule.id !== id) return;
@@ -456,5 +478,5 @@ export function createPersonalTasksPage(ctx: FeatureContext, taskId?: string, in
       }
     } finally { if (current() && ticket === epoch) loading = false; }
   }
-  return { node, refresh, dispose, isDirty: dirtySchedule, isBusy: () => current() && (loading || acting || selecting), beforeLeave: async () => !current() || (!(loading || acting) && await discardSchedule()) };
+  return { node, refresh, dispose, isDirty: dirtySchedule, isBusy: () => current() && (loading || acting || selecting || !!creator?.isBusy()), beforeLeave: async () => !current() || (!(loading || acting || creator?.isBusy()) && await discardSchedule()) };
 }

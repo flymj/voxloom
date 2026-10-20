@@ -999,7 +999,7 @@ export class WorkbenchAdapter implements ChannelAdapter, WorkbenchCollaboration 
     return {
       conversationId,
       installationId: installation?.installationId ?? null,
-      taskMode: installation?.taskMode ?? "conversation",
+      taskMode: installation?.taskMode ?? (this.#accountWorker ? "private_task" : "conversation"),
       installationRevision: installation?.revision ?? null,
       lastMessage: lastMessage === null
         ? null
@@ -1137,7 +1137,7 @@ export class WorkbenchAdapter implements ChannelAdapter, WorkbenchCollaboration 
       connectionId,
       conversationId,
     );
-    const installation = existing === null
+    let installation = existing === null
       ? registry.bindGroup(connectionId, conversationId, agentId, null)
       : existing.state !== "active" ||
           existing.agentId !== agentId ||
@@ -1149,6 +1149,9 @@ export class WorkbenchAdapter implements ChannelAdapter, WorkbenchCollaboration 
         existing.revision,
       )
       : existing;
+    if (existing === null && this.#accountWorker) {
+      installation = registry.setInstallationTaskMode(installation.installationId, "private_task", installation.revision);
+    }
     return {
       conversationId,
       installationId: installation.installationId,

@@ -71,3 +71,19 @@ test("Console prompt edits recheck group authorization before mutation and conce
   expect(() => port.get(other, schedule.scheduleId)).toThrow("not_found");
   expect(store.get(owner, schedule.scheduleId)).toMatchObject({ revision: 1, message: "check" });
 });
+
+test("Console creates an authorized schedule once per command, preserves full prompt and validates time", () => {
+  const {store} = fixture(); const authorized: string[] = [];
+  const port = createSchedulesPort(store, () => now, undefined, (userId, agent) => { authorized.push(userId); if (agent.agentId !== "assistant") throw new Error("agent_denied"); });
+  const input = {agent:{ownerAccountId:owner,agentId:"assistant",revision:1},message:"完整提示词\n"+"报告".repeat(200),schedule:{kind:"daily",time:"09:30",timezone:"Asia/Shanghai"} as const,idempotencyKey:"33333333-3333-4333-8333-333333333333"};
+  const first=port.create!(owner,input), again=port.create!(owner,input);
+  expect(first.scheduleId).toBe(again.scheduleId); expect(first.message).toBe(input.message); expect(first.destination).toEqual({kind:"task_page"}); expect(store.list(owner)).toHaveLength(2);
+  expect(authorized).toEqual([owner,owner]);
+  expect(()=>port.create!(owner,{...input,message:"changed"})).toThrow("invalid_input");
+  expect(()=>port.create!(owner,{...input,idempotencyKey:"44444444-4444-4444-8444-444444444444",schedule:{kind:"once",at:"2020-01-01T15:00",timezone:"Asia/Shanghai"}})).toThrow("invalid_input");
+  expect(()=>port.create!(owner,{...input,agent:{...input.agent,agentId:"denied"}})).toThrow("agent_denied");
+  expect(()=>createSchedulesPort(store).create!(owner,input)).toThrow();
+  store.remove(owner,first.scheduleId,first.revision,now);
+  expect(()=>port.create!(owner,input)).toThrow("invalid_input");
+  expect(store.list(owner)).toHaveLength(1);
+});

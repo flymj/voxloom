@@ -9,7 +9,7 @@ import { PersonalControlError } from "./control-validation.ts";
 import { PersonalScheduleError } from "./schedule-store.ts";
 import {
   personalAccountsSchema, personalAccountSchema, personalAuthSessionSchema, personalCallbackSchema,
-  personalAgentsSchema, personalAgentGrantsSchema, personalAgentGrantsQuerySchema, PERSONAL_AGENT_GRANTS_MAX_REFS, type PersonalAgentGrants, PERSONAL_AGENTS_MAX, personalScheduleSchema, personalScheduleDetailSchema, personalScheduleUpdateSchema, personalScheduleRunsSchema, personalSchedulesSchema, PERSONAL_SCHEDULE_RUNS_MAX, type PersonalSchedulesPort, personalDecisionSchema, personalEmptySchema, personalPublishBodySchema, personalPublishStateSchema, personalReplySchema, personalResumeSchema, personalTaskCreateSchema,
+  personalAgentsSchema, personalAgentGrantsSchema, personalAgentGrantsQuerySchema, PERSONAL_AGENT_GRANTS_MAX_REFS, type PersonalAgentGrants, PERSONAL_AGENTS_MAX, personalScheduleSchema, personalScheduleDetailSchema, personalScheduleUpdateSchema, personalScheduleCreateSchema, personalScheduleRunsSchema, personalSchedulesSchema, PERSONAL_SCHEDULE_RUNS_MAX, type PersonalSchedulesPort, personalDecisionSchema, personalEmptySchema, personalPublishBodySchema, personalPublishStateSchema, personalReplySchema, personalResumeSchema, personalTaskCreateSchema,
   personalCollaborationDetailSchema, personalTaskFilterSchema, personalTaskSchema, personalTaskSummarySchema, personalTeamCheckSchema, personalTeamLimitsSchema, personalTeamPreviewSchema, personalTraceSchema, personalUuidSchema, PERSONAL_TRACE_PAGE,
   type PersonalAgentView, type PersonalArtifactDownload, type PersonalHttpAuth, type PersonalHttpService, type PersonalTaskFilter, type PersonalTaskView, TeamRevisionConflict,
 } from "./http-contract.ts";
@@ -28,6 +28,7 @@ const EVENTS_MAX_LIMIT = 200;
 const EVENTS_DEFAULT_LIMIT = 50;
 const HEADERS = { "cache-control": "no-store", "x-content-type-options": "nosniff", "referrer-policy": "no-referrer" };
 const FAILURES = {
+  schedule_limit: [409, "Schedule limit reached."],
   unauthorized: [401, "Sign in to continue."],
   account_changed: [409, "The active account changed. Reload before continuing."],
   origin_rejected: [403, "Request origin was rejected."],
@@ -111,7 +112,7 @@ export interface PersonalRunEventsPort {
 
 type Route =
   | PluginRoute
-  | { kind: "accounts" | "tasks" | "createTask" | "taskSummary" | "agents" | "schedules" }
+  | { kind: "accounts" | "tasks" | "createTask" | "taskSummary" | "agents" | "schedules" | "scheduleCreate" }
   | { kind: "scheduleRuns" | "scheduleDetail" | "scheduleUpdate"; id: string }
   | { kind: "agentGrants"; agentId: string }
   | { kind: "agentGrantsQuery" }
@@ -134,6 +135,7 @@ function route(path: string, method: string): Route {
   if (path === TASKS && method === "POST") return { kind: "createTask" };
   if (path === TASKS + "/summary" && method === "GET") return { kind: "taskSummary" };
   if (path === AGENTS && method === "GET") return { kind: "agents" };
+  if (path === SCHEDULES && method === "POST") return { kind: "scheduleCreate" };
   if (path === SCHEDULES && method === "GET") return { kind: "schedules" };
   if (path === AGENT_GRANTS && method === "GET") return { kind: "agentGrantsQuery" };
   if (path === TEAMS + "/limits" && method === "GET") return { kind: "teamLimits" };
@@ -363,6 +365,7 @@ export class PersonalHttp {
       switch (ownErrorCode(error, PersonalScheduleError.prototype)) {
         case "not_found": return fail("not_found");
         case "invalid_input": return fail("invalid_request");
+        case "schedule_limit": return fail("schedule_limit");
         case "stale": throw new ScheduleConflict(typeof (error as PersonalScheduleError).currentRevision === "number" ? (error as PersonalScheduleError).currentRevision! : 0);
       }
       throw error;
@@ -379,7 +382,7 @@ export class PersonalHttp {
       if (request.method === "DELETE") return await emptyBody(request);
       // JSON escaping may expand a valid 64 KiB input (or 8192-unit callback/prompt) sixfold.
       const maximum = selected.kind === "plugins" ? pluginBodyMaximum(selected) : selected.kind === "createTask" || selected.kind === "replyTask" ? 6 * 65_536 + 8192
-        : selected.kind === "callback" || selected.kind === "scheduleUpdate" ? 6 * 8192 + 1024 : 8192;
+        : selected.kind === "callback" || selected.kind === "scheduleUpdate" || selected.kind === "scheduleCreate" ? 6 * 8192 + 1024 : 8192;
       return await readAccountJson(request, maximum);
     } catch (error) {
       switch (ownErrorCode(error, AccountHttpError.prototype)) {
@@ -521,6 +524,12 @@ export class PersonalHttp {
           if (read === undefined) return fail("unavailable");
           const revision = previewRevision(url);
           return await reply(() => read(userId, selected.id, revision), personalTeamPreviewSchema);
+        }
+        case "scheduleCreate": {
+          const data = input(personalScheduleCreateSchema, body);
+          const port = this.#schedules();
+          if (!port.create) fail("unavailable");
+          return await reply(async () => this.#named([this.#scheduleCall(() => port.create!(userId, data))], userId)[0]!, personalScheduleDetailSchema, 201);
         }
         case "schedules": return await reply(async () => ({ schedules: this.#named(this.#schedules().list(userId), userId) }), personalSchedulesSchema);
         case "scheduleDetail": return await reply(async () => this.#named([this.#scheduleCall(() => this.#schedules().get(userId, selected.id))], userId)[0]!, personalScheduleDetailSchema.refine(value => value.scheduleId === selected.id));

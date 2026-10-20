@@ -134,6 +134,13 @@ export class PersonalScheduleStore {
       return record(this.#row(userId, scheduleId)!);
     }).immediate();
   }
+  /** Includes tombstones so a delayed browser retry cannot resurrect a deleted creation command. */
+  findCreation(userId: string, prefix: string): { schedule: ScheduleRecord; deleted: boolean } | null {
+    const row = this.#db.query<Row & { deleted_at: number | null }, [string, number, string]>(
+      "SELECT * FROM personal_schedules WHERE user_id=? AND substr(created_from_request_id,1,?)=? LIMIT 1"
+    ).get(userId, prefix.length, prefix);
+    return row ? { schedule: record(row), deleted: row.deleted_at !== null } : null;
+  }
   get(userId: string, scheduleId: string): ScheduleRecord | null {
     const row = this.#row(userId, scheduleId);
     return row === null ? null : record(row);

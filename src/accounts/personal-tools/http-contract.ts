@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { routineScheduleDefinitionSchema } from "../../automation/schedule.ts";
 import { agentServiceProfileSchema, type AgentServiceProfile } from "../../domain.ts";
 import type { MessagePart } from "./collaboration-store.ts";
 import type { SelfApprovalView } from "./self-approvals.ts";
@@ -467,6 +468,7 @@ export interface PersonalScheduleView {
 export interface PersonalScheduleRunView { scheduledFor: string; outcome: "pending" | "created" | "skipped"; reason: string | null; requestId: string | null; deliveryOutcome: ScheduleDeliveryOutcome }
 /** Owner-scoped schedule reads, prompt edits and lifecycle actions. Throws PersonalScheduleError (not_found for foreign ids, stale with the current revision). */
 export interface PersonalSchedulesPort {
+  create?(userId: string, input: PersonalScheduleCreateInput): PersonalScheduleView;
   list(userId: string): PersonalScheduleView[];
   get(userId: string, scheduleId: string): PersonalScheduleView;
   update(userId: string, scheduleId: string, patch: { expectedRevision: number; message: string }): PersonalScheduleView;
@@ -485,6 +487,11 @@ export const personalScheduleSchema = z.object({
 export const personalScheduleMessageSchema = z.string().min(1).max(SCHEDULE_MESSAGE_MAX)
   .refine(value => value.trim() !== "" && value.isWellFormed() && !/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/u.test(value));
 export const personalScheduleDetailSchema = personalScheduleSchema.extend({ message: personalScheduleMessageSchema }).strict() satisfies z.ZodType<PersonalScheduleView>;
+export const personalScheduleCreateSchema = z.object({
+  agent: personalTaskCreateSchema.shape.agent, message: personalScheduleMessageSchema,
+  schedule: routineScheduleDefinitionSchema, idempotencyKey: personalUuidSchema,
+}).strict();
+export type PersonalScheduleCreateInput = z.input<typeof personalScheduleCreateSchema>;
 export const personalScheduleUpdateSchema = z.object({ expectedRevision: positive, message: personalScheduleMessageSchema }).strict();
 export const PERSONAL_SCHEDULES_MAX = 20;
 export const personalSchedulesSchema = z.object({ schedules: z.array(personalScheduleSchema).max(PERSONAL_SCHEDULES_MAX) }).strict();

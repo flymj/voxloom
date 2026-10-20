@@ -958,7 +958,9 @@ async function scheduleFixture(authorizeAction?: Parameters<typeof createSchedul
   const ownerAccountId = f.bob.user.userId;
   const agents = (userId: string) => userId === f.alice.user.userId
     ? [{ ownerAccountId, agentId: "assistant", revision: 1, name: "Helper", access: "off" as const, serviceProfile: null, kind: "local" as const, a2aCardUrl: null, a2aAuth: "none" as const, a2aPublished: false, maxTaskRuntimeSeconds: 300 }] : [];
-  const http = new PersonalHttp({ origin, auth: f.accountHttp, service: f.service, agents, schedules: createSchedulesPort(store, now, authorizeAction) });
+  const http = new PersonalHttp({ origin, auth: f.accountHttp, service: f.service, agents, schedules: createSchedulesPort(store, now, authorizeAction, (userId, ref) => {
+    if (!agents(userId).some(agent => agent.ownerAccountId === ref.ownerAccountId && agent.agentId === ref.agentId && agent.revision === ref.revision)) throw new Error("agent_not_authorized");
+  }) });
   const created = store.create({ userId: f.alice.user.userId, ownerAccountId, agentId: "assistant", message: "m".repeat(300), schedule: { kind: "daily", time: "09:00", timezone: "Asia/Shanghai" },
     destination: { kind: "task_page" }, createdFromRequestId: "req-1", now: Date.now() });
   const close = () => { control.close(); scheduleRm(dir, { recursive: true, force: true }); };
@@ -1211,5 +1213,20 @@ test("schedules: saving a prompt after its due time preserves the pending occurr
     expect(persisted).toMatchObject({ nextRunAt: f.created.nextRunAt, lastFiredAt: f.created.lastFiredAt, schedule: f.created.schedule, destination: f.created.destination });
     f.store.materializeDue(clock);
     expect(f.store.listRuns(f.alice.user.userId, f.created.scheduleId, 1)[0]!.scheduledFor).toBe(f.created.nextRunAt!);
+  } finally { f.close(); }
+});
+
+test("schedules: create is cookie-owned, accepts the complete prompt, validates schedule and deduplicates retries", async () => {
+  const f = await scheduleFixture();
+  try {
+    const body={agent:{ownerAccountId:f.ownerAccountId,agentId:"assistant",revision:1},message:"\t完整提示词\n"+"报告🙂".repeat(800),schedule:{kind:"once",at:"2099-10-20T15:00",timezone:"Asia/Shanghai"},idempotencyKey:crypto.randomUUID()};
+    expect((await response(f.http,request(null,schedules,"POST",body))).status).toBe(401);
+    const one=await response(f.http,request(f.alice,schedules,"POST",body));expect(one.status).toBe(201);const created=await one.json() as any;
+    expect(created.message).toBe(body.message);expect(created.nextRunAt).toBe("2099-10-20T15:00:00+08:00");expect(created.agent.name).toBe("Helper");
+    const retry=await response(f.http,request(f.alice,schedules,"POST",body));expect(retry.status).toBe(201);expect((await retry.json() as any).scheduleId).toBe(created.scheduleId);expect(f.store.list(f.alice.user.userId)).toHaveLength(2);
+    for (const change of [{message:"changed"},{schedule:{kind:"once",at:"2020-01-01T15:00",timezone:"Asia/Shanghai"}},{schedule:{kind:"interval",everySeconds:60,timezone:"Asia/Shanghai"}},{destination:{kind:"conversation",conversationId:"forged"}}]) {
+      expect((await response(f.http,request(f.alice,schedules,"POST",{...body,...change}))).status).toBe(400);
+    }
+    const wrong=await response(f.http,request(f.bob,schedules,"POST",body));expect(wrong.status).not.toBe(201);expect(f.store.list(f.bob.user.userId)).toHaveLength(0);
   } finally { f.close(); }
 });
