@@ -73,14 +73,14 @@ test("schedule operations validate strict args and round-trip; identity keys are
   expect(calls).toHaveLength(1);
 });
 
-test("schedule schemas explain both destinations while keeping their stable enum", () => {
+test("schedule schemas explain conversation and authenticated initiator destinations", () => {
   const provider = createSelfCapabilityProvider({ runForClientRequestId: () => run(), async invoke() { return {}; } });
   for (const operation of ["schedule_create", "schedule_update"] as const) {
     const definition = provider.operations[operation]!;
     expect(definition.description).toContain("task_page: 结果只在 Console 任务页（任何来源可用）");
     expect(definition.description).toContain("conversation: 每次结果以 AI 卡片发到创建它的钉钉会话");
     expect(definition.description).toContain("self_destination_unsupported / self_schedule_forbidden");
-    expect(JSON.stringify(definition.parameters)).toContain('"enum":["task_page","conversation"]');
+    expect(JSON.stringify(definition.parameters)).toContain('"enum":["task_page","conversation","initiator"]');
     expect(definition.description).not.toContain("目前只支持 task_page");
   }
 });

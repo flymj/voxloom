@@ -279,11 +279,12 @@ describe("agent-executor process", () => {
   }, 120_000);
 
   test("a question parks the run; resume continues the same run id", async () => {
-    const f = await fixture({ script: [{ tool: "ask", args: { prompt: "Which project?" } }, { tool: "personal", args: READ }] });
+    const f = await fixture({ script: [{ tool: "ask", args: { prompt: "Which project?", choices: [{ label: "Project X" }, { label: "Project Y" }] } }, { tool: "personal", args: READ }] });
     const input = f.input();
     const started = await f.server.dispatchRun({ input, personal: f.personal() });
     const parked = await finalOf(f, started.runRef);
     expect(parked.waitingStatus).toBe("waiting_user");
+    expect(parked.questionInteraction).toEqual({ questionId: expect.stringMatching(/^question:/), choices: ["Project X", "Project Y"] });
     expect(await f.server.runStatus(started.runRef)).toEqual({ status: "waiting_user" });
     const resumed = await f.server.resumeRun(started.runRef, { ...input, correlationId: `${String(input.correlationId)}:reply:1`, message: "Project X", allowQuestionReply: true });
     expect(resumed.runtimeRunId).toBe(started.runtimeRunId);

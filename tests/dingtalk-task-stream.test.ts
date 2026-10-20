@@ -166,3 +166,33 @@ test("failed streams persist the complete readable failure body when transport e
     expect(api.terminalPatches.at(-1)).toMatchObject({content:"任务失败：需要重新授权",flowStatus:"3",title:"任务未完成"});
   } finally {await adapter.disconnect("c");}
 });
+
+
+test("a waiting question finalizes its card segment with waiting metadata", async () => {
+  const { adapter, api } = dingtalkTaskCardAdapter();
+  try {
+    await adapter.startStream({ target: { connectionId: "c", conversationId: "cv", inboundTransportEventId: "l", conversationKind: "group", senderId: "u1", replyToMessageId: null }, streamId: "waiting-question", templateId: "tpl", contentKey: "content", content: "确认创建？", title: "等你回复", feedbackEnabled: false, waitingForInput: true });
+    await adapter.updateStream({ connectionId: "c", streamId: "waiting-question", operationId: "question-final", contentKey: "content", content: "确认创建？", full: true, final: true, error: false, waitingForInput: true });
+    expect(api.terminalPatches.at(-1)).toMatchObject({ title: "等你回复", flowStatus: "3" });
+    expect(api.terminalPatches.at(-1)?.content).toBeUndefined();
+  } finally { await adapter.disconnect("c"); }
+});
+
+test("question metadata changes update unchanged text once and retry until acknowledged", async () => {
+  const { adapter, api } = dingtalkTaskCardAdapter();
+  const questionInteraction={token:"10000000-0000-4000-8000-000000000001",choices:["确认创建","修改时间"]};
+  const update={connectionId:"c",streamId:"question-state",operationId:"waiting",contentKey:"content",content:"确认创建？",full:true,final:false,error:false,waitingForInput:true,questionInteraction};
+  try {
+    await adapter.startStream({target:{connectionId:"c",conversationId:"cv",inboundTransportEventId:"m",conversationKind:"group",senderId:"u1",replyToMessageId:null},streamId:"question-state",templateId:"tpl",contentKey:"content",content:"确认创建？",title:"思考中",feedbackEnabled:false});
+    api.failNextFinalizePatch=true;
+    await expect(adapter.updateStream(update)).rejects.toThrow();
+    await adapter.updateStream(update);
+    expect(api.terminalPatches.at(-1)).toMatchObject({title:"等你回复",flowStatus:"3"});
+    expect(JSON.parse(String(api.terminalPatches.at(-1)?.questionChoices))).toHaveLength(2);
+    const count=api.terminalPatches.length;
+    await adapter.updateStream({...update,operationId:"waiting-more",content:"确认创建？请选择"});
+    expect(api.terminalPatches).toHaveLength(count);
+    await adapter.updateStream({...update,operationId:"resumed",content:"确认创建？请选择",waitingForInput:false});
+    expect(api.terminalPatches.at(-1)).toMatchObject({flowStatus:"2",questionChoices:"[]"});
+  }finally{await adapter.disconnect("c");}
+});

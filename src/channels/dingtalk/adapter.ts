@@ -1,3 +1,4 @@
+import { normalizeDingTalkQuestionAction } from "./payload.ts";
 import {
   DWClient,
   EventAck,
@@ -13,6 +14,7 @@ import { InboundMediaError } from "../../media/inbound-media-error.ts";
 import type {
   AcceptInbound,
   AcceptFeedback,
+  AcceptQuestionAction,
   ChannelAdapter,
   ChannelCapabilities,
   ChannelHealth,
@@ -124,6 +126,7 @@ export interface DingTalkAdapterOptions {
   credentials: Pick<CredentialStore, "getDingTalkSecret">;
   acceptInbound: AcceptInbound;
   acceptFeedback?: AcceptFeedback;
+  acceptQuestionAction?: AcceptQuestionAction;
   openApi?: DingTalkOpenApiPort;
   clientFactory?: DingTalkClientFactory;
   // OpenAPI access tokens go through the IPv4-pinned transport by default
@@ -507,6 +510,7 @@ export class DingTalkAdapter implements ChannelAdapter {
   readonly #credentials: Pick<CredentialStore, "getDingTalkSecret">;
   readonly #acceptInbound: AcceptInbound;
   readonly #acceptFeedback: AcceptFeedback;
+  readonly #acceptQuestionAction: AcceptQuestionAction | undefined;
   readonly #openApi: DingTalkOpenApiPort;
   readonly #clientFactory: DingTalkClientFactory;
   readonly #accessTokenFetcher: AccessTokenFetcher;
@@ -525,6 +529,7 @@ export class DingTalkAdapter implements ChannelAdapter {
   readonly #tokens = new Map<string, CachedToken>();
   readonly #health = new Map<string, ChannelHealth>();
   readonly #taskStreams = new Map<string, string>();
+  readonly #questionMetadata = new Map<string, string>();
   readonly #taskUpdateAt = new Map<string, number>();
   readonly #taskPending = new Map<string, StreamUpdate>();
   // Only acknowledged provider snapshots are a safe base for incremental updates.
@@ -537,6 +542,7 @@ export class DingTalkAdapter implements ChannelAdapter {
     this.#streamDeliveryAllowed = options.streamDeliveryAllowed;
     this.#credentials = options.credentials;
     this.#acceptInbound = options.acceptInbound;
+    this.#acceptQuestionAction = options.acceptQuestionAction;
     this.#acceptFeedback = options.acceptFeedback ?? (async () => ({
       inboxId: "feedback-unhandled",
       duplicate: false,
@@ -621,6 +627,14 @@ export class DingTalkAdapter implements ChannelAdapter {
         });
       });
       client.registerCallbackListener(DINGTALK_CARD_CALLBACK_TOPIC, async (frame) => {
+        let question;
+        try { question = normalizeDingTalkQuestionAction(connection.connectionId, frame.headers.messageId, frame.data, this.#now()); }
+        catch { client.socketCallBackResponse(frame.headers.messageId, { accepted: false, duplicate: false }); return; }
+        if (question !== null) {
+          const accepted = this.#acceptQuestionAction ? await this.#acceptQuestionAction({ ...question, receiver: { clientId: connection.clientId, robotCode: connection.robotCode } }) : { accepted: false, duplicate: false };
+          client.socketCallBackResponse(frame.headers.messageId, accepted);
+          return;
+        }
         const feedback = normalizeDingTalkFeedback(
           connection.connectionId,
           frame.headers.messageId,
@@ -894,12 +908,15 @@ export class DingTalkAdapter implements ChannelAdapter {
           content: prepared.text,
           title: input.title,
           feedbackEnabled: input.feedbackEnabled,
+          ...(input.waitingForInput ? { waitingForInput: true } : {}),
+          ...(input.questionInteraction ? { questionInteraction: input.questionInteraction } : {}),
           generationMeta: input.generationMeta ?? "",
           attachments,
         });
       } catch (error) {
         throw new Error(this.#redactError(error, state, [accessToken]));
       }
+      rememberTaskStreamValue(this.#questionMetadata, streamKey, JSON.stringify({ waitingForInput: !!input.waitingForInput, questionInteraction: input.questionInteraction ?? null }));
       this.#rememberStreamMedia(
         streamKey,
         attachments,
@@ -949,11 +966,13 @@ export class DingTalkAdapter implements ChannelAdapter {
           accessToken,
           ...input,
           content: prepared.text,
+          refreshQuestionState: this.#questionMetadata.get(streamKey) !== JSON.stringify({ waitingForInput: !!input.waitingForInput, questionInteraction: input.questionInteraction ?? null }),
           attachments,
         });
       } catch (error) {
         throw new Error(this.#redactError(error, state, [accessToken]));
       }
+      rememberTaskStreamValue(this.#questionMetadata, streamKey, JSON.stringify({ waitingForInput: !!input.waitingForInput, questionInteraction: input.questionInteraction ?? null }));
       // The remote update above already landed; failing here is transient
       // semantics only, and a caller retry may repeat the same update.
       this.#assertSameConnection(input.connectionId, state);
@@ -1017,6 +1036,8 @@ export class DingTalkAdapter implements ChannelAdapter {
         content: input.content,
         title: input.title,
         feedbackEnabled: input.feedbackEnabled,
+        ...(input.waitingForInput ? { waitingForInput: true } : {}),
+        ...(input.questionInteraction ? { questionInteraction: input.questionInteraction } : {}),
       });
       this.#assertSameConnection(input.target.connectionId, state);
       this.#assertStreamDelivery(input.streamId);
@@ -1027,7 +1048,10 @@ export class DingTalkAdapter implements ChannelAdapter {
         robotCode: state.connection.robotCode,
         ...(input.target.conversationKind === "group" ? { groupConversationId: input.target.conversationId } : {}),
       });
-      if (created.created) rememberTaskStreamValue(this.#taskContent, streamKey, input.content);
+      if (created.created) {
+        rememberTaskStreamValue(this.#taskContent, streamKey, input.content);
+        rememberTaskStreamValue(this.#questionMetadata, streamKey, JSON.stringify({ waitingForInput: !!input.waitingForInput, questionInteraction: input.questionInteraction ?? null }));
+      }
     } catch (error) {
       if (error instanceof ChannelSendError) throw error;
       throw new ChannelSendError(
@@ -1050,10 +1074,12 @@ export class DingTalkAdapter implements ChannelAdapter {
       templateId: effectiveCodingCardTemplateId(state.connection),
     });
     const policy = verdict === null ? null : taskCardPolicy(verdict);
+    const questionMetadata = JSON.stringify({ waitingForInput: !!input.waitingForInput, questionInteraction: input.questionInteraction ?? null });
+    const refreshQuestionState = this.#questionMetadata.get(streamKey) !== questionMetadata;
     const now = this.#now();
     const previous = this.#taskPending.get(streamKey)?.content ?? null;
     if (
-      policy !== null && !input.final &&
+      policy !== null && !input.final && !refreshQuestionState &&
       now - (this.#taskUpdateAt.get(streamKey) ?? 0) < policy.minUpdateIntervalMs
     ) {
       this.#taskPending.set(streamKey, {
@@ -1071,7 +1097,7 @@ export class DingTalkAdapter implements ChannelAdapter {
     await this.#withStreamLock(streamKey, async () => {
       this.#assertSameConnection(input.connectionId, state);
       const acknowledged = this.#taskContent.get(streamKey);
-      if (input.full && !input.final && acknowledged === content && !input.attachments?.length) return;
+      if (input.full && !input.final && !refreshQuestionState && acknowledged === content && !input.attachments?.length) return;
       // A prefix extension can append without replaying the existing Markdown.
       // A rolling-window eviction, replacement or restart needs a complete snapshot.
       const append = input.full && acknowledged !== undefined && content.startsWith(acknowledged);
@@ -1091,9 +1117,11 @@ export class DingTalkAdapter implements ChannelAdapter {
           ...input,
           content: attempt.content,
           full: attempt.full,
-          ...(input.full && input.final ? { settledContent: content } : {}),
+          refreshQuestionState,
+          ...(input.full && (input.final || refreshQuestionState) ? { settledContent: content } : {}),
           attachments: input.attachments ?? [],
         });
+        rememberTaskStreamValue(this.#questionMetadata, streamKey, questionMetadata);
         if (input.full && !input.final) rememberTaskStreamValue(this.#taskContent, streamKey, content);
       } catch (error) {
         // An ambiguous append failure must recover with a snapshot, never append twice.

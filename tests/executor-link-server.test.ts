@@ -878,3 +878,17 @@ test.each(["no_conversation_source", "scheduled_run", "legacy_source"] as const)
     code: "self_destination_unsupported", details: { reason, supported: ["task_page"] },
   });
 });
+
+
+test("question interactions survive the final wire schema while invalid choices and action tokens are refused", () => {
+  const questionInteraction = { questionId: "question-current", choices: ["确认创建", "取消"] };
+  expect(linkSchemas.final.parse({ status: "partial", waitingStatus: "waiting_user", questionInteraction })).toEqual({ status: "partial", waitingStatus: "waiting_user", questionInteraction });
+  expect(linkSchemas.final.parse({ status: "completed" })).toEqual({ status: "completed" });
+  const token = "b416466a-ae8a-4d80-baa1-262904702ceb";
+  const event = { runRef: "run", runRound: 1, batchSeq: 1, events: [{ kind: "question" as const, text: "确认？", interaction: { token, choices: ["确认创建", "取消"] } }] };
+  expect(linkSchemas.eventsParams.parse(event)).toEqual(event);
+  for (const choices of [[], [""], [" "], ["x", "x"], [" x"], ["x".repeat(201)], Array.from({ length: 9 }, (_, n) => String(n))]) {
+    expect(linkSchemas.final.safeParse({ status: "partial", questionInteraction: { questionId: "q", choices } }).success).toBe(false);
+  }
+  expect(linkSchemas.eventsParams.safeParse({ ...event, events: [{ kind: "question", text: "q", interaction: { token: "invalid", choices: ["确认"] } }] }).success).toBe(false);
+});

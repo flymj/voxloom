@@ -848,6 +848,8 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
             status: closureStatus??result.status,
             ...(settled.eventDelivery === undefined ? {} : { eventDelivery: settled.eventDelivery }),
             ...(closureStatus===undefined && result.waitingForInput === true && result.waitingStatus ? { waitingStatus: result.waitingStatus } : {}),
+            ...(closureStatus === undefined && result.waitingForInput === true && result.waitingStatus === "waiting_user" && result.questionInteraction !== undefined
+              ? { questionInteraction: result.questionInteraction } : {}),
             ...(resultText ? { resultText } : {}),
           };
         },

@@ -65,7 +65,7 @@ import { ParentEventSink } from "./run-events/parent-sink.ts";
 import { RunEventProducer } from "./run-events/producer.ts";
 import { RUN_EVENT_BODY_MAX_CHARS, RunEventBodyLimitError } from "../../admin/console/client/shared/run-event-body-bounds.ts";
 import { projectOutputEvent, projectRunEnvelope } from "./run-events/projection.ts";
-import type { UserRunEvent } from "./run-events/model.ts";
+import type { QuestionEventInteraction, UserRunEvent } from "./run-events/model.ts";
 import { PRODUCTION_PERSONAL_ACTION_IDS, generalPolicyInput, registerVoxPersonalInspection } from "./runtime-catalog.ts";
 import {
   OPERATION_RESULT_MAX_BYTES, OPERATIONS_PER_TASK_MAX, personalTaskCreateSchema, RESULT_TEXT_MAX, SUMMARY_SCAN_LIMIT, taskAttention, taskMatchesFilter, taskTitle,
@@ -218,6 +218,7 @@ interface ExecutionOutcome {
   runtimeRunId: string; status: string; resultText: string;
   /** Non-null when the execution is parked on a Runtime wait (the wait kind). */
   waitingStatus: string | null;
+  questionInteraction?: RuntimeRunResult["questionInteraction"];
   /** The Run row's status projection, consulted when the execution is not parked. */
   projectedStatus: () => Promise<string>;
 }
@@ -327,6 +328,7 @@ interface Tracked {
   waitingForInput: boolean;
   /** The Runtime's suspension text while parked; cleared on reply and finish. */
   question: string | null;
+  questionInteraction: QuestionEventInteraction | null;
   /** Final text of the run that completed, set just before `#finish`; moves to `#finals` when the task retires. */
   result: PersonalTaskView["result"];
   finalBody: string | null;
@@ -831,12 +833,16 @@ export class PersonalToolsService implements PersonalHttpService {
    */
   #requesterUserId(tracked: Tracked): string { return requesterAccountId(tracked.authority) ?? principalAccountId(tracked.authority); }
   /** Operations this deployment can actually perform; the rest are reported as self_unavailable. */
-  #implementedSelfOperations(): ReadonlySet<string> {
+  #implementedSelfOperations(tracked?: Tracked): ReadonlySet<string> {
     const ops = new Set<string>(["describe", ...SCHEDULE_OPERATIONS]);
     if (this.#channelPublisher?.sendDingTalkMessage && this.#channelPublisher?.dingTalkMessageStatus && !this.#rehearsal) for (const op of DINGTALK_MESSAGE_OPERATIONS) ops.add(op);
     if (this.#updateAgent !== undefined) ops.add("update_config");
     if (this.#execution?.mcp !== undefined) for (const op of MCP_OPERATIONS) ops.add(op);
     if (this.#invokeAgentSkills !== undefined) for (const op of ["info", "list", "install", "enable"]) ops.add(`host_skills.${op}`);
+    if (tracked?.sharedPlugins != null) {
+      ops.delete("update_config");
+      for (const op of MCP_OPERATIONS) ops.delete(op);
+    }
     return ops;
   }
 
@@ -1555,7 +1561,7 @@ export class PersonalToolsService implements PersonalHttpService {
       target: target === "required" ? null : target,
       authority, sharedPlugins: null, routes: new Map(), delegatedCalls: { total: 0, write: 0, high: 0 }, installationRef, requestId: request.requestId, correlationId, clientRequestId: `voxloom:${correlationId}`, claim, connection: {},
       maxWallSeconds: null, runtimeRunId: null, ref: null, hook: null, runRef: null, dispatching: null, bound: false, retired: false, final: null,
-      input: null, deadlineAt: null, waitingForInput: false, question: null, result: null, finalBody: null, diagnosticReason: null, modelFailures: new ModelFailureTracker(), streamLost: false, finishing: null, replies: 0,
+      input: null, deadlineAt: null, waitingForInput: false, question: null, questionInteraction: null, result: null, finalBody: null, diagnosticReason: null, modelFailures: new ModelFailureTracker(), streamLost: false, finishing: null, replies: 0,
       rehearsalWrite: this.#rehearsal && this.#inProcess === null && verified,
       sessionKey: session?.key ?? null, privateRoute: null, self: null, latestRevision: null, groupSkillInstall: null, projector: new RunTraceProjector(this.#traceMasks),
       deadlineCapAt: options?.deadlineCapAt ?? null,
@@ -1653,8 +1659,21 @@ export class PersonalToolsService implements PersonalHttpService {
         tracked.maxWallSeconds = Math.max(5, Math.min(tracked.maxWallSeconds ?? Infinity, Math.floor((tracked.deadlineCapAt - Date.now()) / 1000)));
         input = { ...input, limits: { ...input.limits, max_wall_seconds: tracked.maxWallSeconds } };
       } tracked.input = input; tracked.privateRoute = built.privateRoute ?? null; tracked.self = built.self === undefined ? null : built.self;
+      // Admission may have awaited executor readiness since the schedule's first binding check.
+      // Recheck before resolving shared execution so a withdrawn share can never become a personal fallback.
+      if (request.source.schedule !== undefined) {
+        const origin = request.source.schedule;
+        const occurrence = this.#store.schedules().occurrence(origin.scheduleId, origin.scheduledFor);
+        if (occurrence?.destination.kind === "conversation" && occurrence.destination.deliveryTarget === "initiator"
+          && (this.#scheduleConversations == null || this.#scheduleConversations.validate(occurrence.destination) !== null)) throw new Error("schedule_execution_binding_changed");
+      }
       tracked.sharedPlugins = this.#sharedPluginLayer(tracked, request);
       if (tracked.sharedPlugins !== null) {
+        if (tracked.self !== null) {
+          tracked.self.operations = selfOperationStatuses({ owned: tracked.self.owned, sourceProvider: tracked.self.sourceProvider, implemented: this.#implementedSelfOperations(tracked) });
+          input = { ...input, instructions: input.instructions.map(section => section.startsWith("关于你自己\n") ? selfContextSection(tracked.self!) : section) };
+          tracked.input = input;
+        }
         this.#note(tracked, "plugins.shared", "本群共享身份已挂载（不回退个人帐号）", { installation_id: tracked.sharedPlugins.installationId,
           source_account_id: tracked.sharedPlugins.sourceAccountId, plugins: [...tracked.sharedPlugins.plugins].map(([id, level]) => `${id}:${level}`), fingerprint: tracked.sharedPlugins.fingerprint.slice(0, 16) });
       }
@@ -1826,10 +1845,11 @@ export class PersonalToolsService implements PersonalHttpService {
       if (status === "waiting_user" && !this.#revoked(tracked)) {
         // The only wait with a reply path here: the owner answers through replyTask. The task stays live.
         const question = safeQuestion(result.resultText);
+        const interaction = result.questionInteraction === undefined ? null : { token: randomUUID(), choices: [...result.questionInteraction.choices] };
+        tracked.waitingForInput = true; tracked.question = question; tracked.questionInteraction = interaction; parked = true;
         try {
-          await tracked.sink?.writeParentEvent({ kind: "question", text: question ?? "" }, { taskId: tracked.requestId, runRound: 0, sourceSeq: 0 });
+          await tracked.sink?.writeParentEvent({ kind: "question", text: question ?? "", ...(interaction === null ? {} : { interaction }) }, { taskId: tracked.requestId, runRound: tracked.runRound, sourceSeq: 0 });
         } catch { this.#lostEvents(tracked); }
-        tracked.waitingForInput = true; tracked.question = question; parked = true;
         this.#note(tracked, "task.waiting_for_input", "等待你的回复", undefined, "warn");
         // A child's question goes to the calling Agent (ignored for tasks that are not agent_call children).
         this.#agentCalls?.onChildQuestion(tracked.requestId, question ?? "");
@@ -1902,6 +1922,7 @@ export class PersonalToolsService implements PersonalHttpService {
     return {
       runtimeRunId: result.runtimeRunId, status: result.status, resultText: result.resultText,
       waitingStatus: result.waitingForInput === true ? result.waitingStatus ?? "waiting" : null,
+      ...(result.questionInteraction === undefined ? {} : { questionInteraction: result.questionInteraction }),
       projectedStatus: () => runtime.runStatus(result.runtimeRunId),
     };
   }
@@ -2107,10 +2128,9 @@ export class PersonalToolsService implements PersonalHttpService {
         } } satisfies MachineExecutionPort }),
         // Self-knowledge of the tracked run. The subject Agent and initiator come from the tracked request, never from arguments.
         self: { invoke: async (operation, args, context) => {
-          // Personal configuration/schedules/discovery are outside the group's shared authority.
-          // A run under the group's shared identity never manages schedules: they belong to the sharer, and the group owner's
-          // own (non-shared) task is where a group-delivering schedule is created.
-          if (tracked.sharedPlugins !== null && !["describe", "send_dingtalk_message", "dingtalk_message_status"].includes(operation)) throw new SelfExecutionError("self_unavailable");
+          // Schedules belong to the tracked initiator, independent of the external account used for plugin calls.
+          // Destination binding still enforces the group owner's public-delivery authority and the initiator's private target.
+          if (tracked.sharedPlugins !== null && !["describe", "send_dingtalk_message", "dingtalk_message_status", ...SCHEDULE_OPERATIONS].includes(operation)) throw new SelfExecutionError("self_unavailable");
           const live = () => this.#store.readRequest(principalAccountId(tracked.authority), tracked.requestId);
           const usable = () => this.#selfUsable(tracked);
           const execution = this.#execution;
@@ -2191,7 +2211,7 @@ export class PersonalToolsService implements PersonalHttpService {
             connectedAccounts: accountAwareness(),plugins:this.#runPluginAwareness(tracked),
             ownerDisplayName: owned ? null : tracked.self.ownerDisplayName,
             ...(tracked.latestRevision === null ? {} : { latestRevision: tracked.latestRevision }),
-            operations: selfOperationStatuses({ owned, sourceProvider, implemented: this.#implementedSelfOperations() }),
+            operations: selfOperationStatuses({ owned, sourceProvider, implemented: this.#implementedSelfOperations(tracked) }),
           });
         } } satisfies SelfExecutionPort,
         // agent_call: identity, permission, limits and the child task are the parent's; the executor only relays.
@@ -2299,6 +2319,7 @@ export class PersonalToolsService implements PersonalHttpService {
     return {
       runtimeRunId: tracked.runtimeRunId ?? runRef, status: done.status, resultText: done.resultText ?? "",
       waitingStatus: done.waitingStatus ?? null,
+      ...(done.questionInteraction === undefined ? {} : { questionInteraction: done.questionInteraction }),
       projectedStatus: async () => (await link.runStatus(runRef)).status,
     };
   }
@@ -2476,7 +2497,7 @@ export class PersonalToolsService implements PersonalHttpService {
     this.#note(tracked, "task.finished", final === "completed" ? "本轮运行已结束" : final === "cancelled" ? `任务已取消：${reason}` : `任务失败：${reason}`,
       { final, reason, ...(tracked.runtimeRunId === null ? {} : { run_id: tracked.runtimeRunId }), replies: tracked.replies },
       final === "completed" ? "info" : final === "cancelled" ? "warn" : "error");
-    tracked.waitingForInput = false; tracked.question = null;
+    tracked.waitingForInput = false; tracked.question = null; tracked.questionInteraction = null;
     if (tracked.ref !== null) { this.#runs!.end(tracked.ref); tracked.ref = null; }
     this.#retire(tracked, final);
   }
@@ -3016,12 +3037,25 @@ export class PersonalToolsService implements PersonalHttpService {
       if (answer === "" || Array.from(answer).length > 4_000) fail("INVALID_INPUT");
       tracked.replies += 1;
       this.#note(tracked, "task.reply", `收到你的回复（第 ${tracked.replies} 次）`, { text: answer });
-      tracked.waitingForInput = false; tracked.question = null; // Synchronously: a second reply sees a running task and conflicts.
+      tracked.waitingForInput = false; tracked.question = null; tracked.questionInteraction = null; // Synchronously: a second reply sees a running task and conflicts.
       tracked.deadlineAt = tracked.maxWallSeconds === null ? null : Date.now() + tracked.maxWallSeconds * 1000;
       if (tracked.deadlineCapAt !== null) tracked.deadlineAt = Math.min(tracked.deadlineAt ?? Infinity, tracked.deadlineCapAt);
       const { attachments: _initialImages, ...base } = tracked.input;
       void this.#execute(tracked, { ...base, correlationId: `${base.correlationId}:reply:${tracked.replies}`, message: answer, allowQuestionReply: true });
       return this.#view(userId, taskId);
+    });
+  }
+
+  /** A native card click can answer only the exact host-issued question token, never a newer wait. */
+  async replyQuestionChoice(userId: string, taskId: string, token: string, choiceIndex: number): Promise<PersonalTaskView> {
+    return guarded(() => {
+      const request = this.#store.readRequest(userId, taskId);
+      const tracked = this.#tracked.get(taskId);
+      const interaction = tracked?.questionInteraction;
+      if (!tracked || !tracked.waitingForInput || interaction == null || interaction.token !== token) fail("CONFLICT");
+      if (!Number.isSafeInteger(choiceIndex) || choiceIndex < 0 || choiceIndex >= interaction.choices.length) fail("INVALID_INPUT");
+      // replyTask clears the wait synchronously, fencing concurrent clicks before any resume awaits.
+      return this.replyTask(userId, taskId, request.revision, interaction.choices[choiceIndex]!);
     });
   }
 
@@ -3127,7 +3161,7 @@ export class PersonalToolsService implements PersonalHttpService {
     const layer = tracked.sharedPlugins;
     if (layer === null) return undefined;
     const plugins = [...layer.plugins].map(([id, level]) => `${id}（${level === "read" ? "只读" : level === "write" ? "含写，共享人已确认" : "含高危写，共享人已确认"}）`).join("、");
-    return `本群配置了共享身份「${layer.sourceLabel}」，已授权插件：${plugins || "无"}。本轮仅按群共享权限执行，包括共享人本人发起的任务，结果公开在本群。不使用发起人的个人连接、个人 MCP 或个人知识库。超出共享级别、未共享、授权变更或共享帐号不可用时，明确说明原因并请共享人调整群共享配置，禁止偷偷切换个人帐号。完整身份授权（high）的插件通过通用命令执行，不按旧版动作清单逐条开放；可自行使用帮助选择所需功能。只读或未确认的既有共享不自动扩大。不要建议成员登录个人帐号绕过身份边界。业务结果回原群。`;
+    return `本群配置了共享身份「${layer.sourceLabel}」，已授权插件：${plugins || "无"}。本轮仅按群共享权限执行，包括共享人本人发起的任务，结果默认公开在本群。不使用发起人的个人连接、个人 MCP 或个人知识库。超出共享级别、未共享、授权变更或共享帐号不可用时，明确说明原因并请共享人调整群共享配置，禁止偷偷切换个人帐号。完整身份授权（high）的插件通过通用命令执行，不按旧版动作清单逐条开放；可自行使用帮助选择所需功能。只读或未确认的既有共享不自动扩大。不要建议成员登录个人帐号绕过身份边界。业务结果默认回原群；只有用户明确要求定时私发给自己时，才使用宿主绑定本次发起人的 initiator 投递位置，仍由当前通道机器人发送，不切换个人账号。`;
   }
 
   /** Whether the group's share currently lets the member's run use `actionId` through the sharer (read model for inspection; caps not counted). */

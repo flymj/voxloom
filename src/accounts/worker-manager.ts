@@ -16,7 +16,7 @@ import { PLATFORM_CHAT_OWNER_ID } from "../chat/model.ts";
 import { readSettings } from "../config/settings.ts";
 import { inspectChannelSender } from "./channel-sender-context.ts";
 import type { AccountStore } from "./store.ts";
-import { createRootStreamPort, PrivateTaskParentLink, type PrivateTaskStreamSendPort } from "./private-task-channel.ts";
+import { createRootStreamPort, PrivateTaskParentLink, type PrivateTaskStreamSendPort, type PrivateTaskQuestionActionHandler } from "./private-task-channel.ts";
 import { parentLinkRunEventsSinkBound } from "../app.ts";
 import type { ChannelTaskLedger } from "./personal-tools/channel-ledger.ts";
 import { log } from "../observability/logger.ts";
@@ -194,6 +194,7 @@ export class AccountWorkerManager implements AccountWorkerPool {
   readonly #chatOnly: boolean;
   readonly #localExecutionDisabled: boolean;
   readonly #knowledge: ((accountId: string) => SharedKnowledgeProvision[]) | null;
+  readonly #questionAction: PrivateTaskQuestionActionHandler | undefined;
   readonly #ledger: (() => ChannelTaskLedger | null) | null;
   readonly #workers = new Map<string, Worker>();
   readonly #failures = new Map<string, { count: number; retryAt: number; integrationDigest: string | null; sharedSkillRoots: string | null }>();
@@ -206,7 +207,9 @@ export class AccountWorkerManager implements AccountWorkerPool {
     provisions?: boolean; proxyRoot?: string; chatOnly?: boolean;
     knowledge?: (accountId: string) => SharedKnowledgeProvision[];
     /** The serve root's platform channel ledger; only a serve-kind, non-chat manager ever uses it. */
-    privateTaskLedger?: () => ChannelTaskLedger | null }) {
+    privateTaskLedger?: () => ChannelTaskLedger | null;
+    privateTaskQuestionAction?: PrivateTaskQuestionActionHandler }) {
+    this.#questionAction = options.privateTaskQuestionAction;
     this.#paths = options.paths;
     this.#accounts = options.accounts;
     this.#kind = options.kind;
@@ -397,6 +400,7 @@ export class AccountWorkerManager implements AccountWorkerPool {
         });
         worker.privateTask = new PrivateTaskParentLink({
           streams: worker.privateStreams,
+          ...(this.#questionAction ? { acceptQuestionAction: this.#questionAction } : {}),
           inspectSender: input => inspectChannelSender(input, this.#accounts, readSettings(this.#paths), this.#paths.root),
           accountId: worker.userId, layout: prepared, ledger, ingressIsolated: this.#localExecutionDisabled,
           allowed: () => !this.#closed && !worker.stopped && this.#workers.get(worker.userId) === worker

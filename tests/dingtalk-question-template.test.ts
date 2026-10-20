@@ -1,0 +1,36 @@
+import { expect, test } from 'bun:test';
+import { readFileSync } from 'node:fs';
+
+function nodes(value: unknown): Array<Record<string, any>> {
+  if (Array.isArray(value)) return value.flatMap(nodes);
+  if (typeof value !== 'object' || value === null) return [];
+  const node = value as Record<string, any>;
+  return [...(node.componentName && node.props ? [node] : []), ...Object.values(node).flatMap(nodes)];
+}
+
+for (const filename of ['voxloom-ai-card-template.json', 'voxloom-code-review-card-template.json']) {
+  test(`${filename} compiles question choices as native host-token callbacks`, () => {
+    const document = JSON.parse(readFileSync(new URL(`../assets/dingtalk/${filename}`, import.meta.url), 'utf8'));
+    const editor = JSON.parse(document.editorData);
+    const variable = editor.variableList.find((v: any) => v.name === 'questionChoices');
+    expect(variable).toMatchObject({ type: 'loopArray', private: false });
+    expect(variable.schema.map((v: any) => [v.name, v.type])).toEqual([['label', 'string'], ['token', 'string'], ['choiceIndex', 'number']]);
+    const loops = nodes(editor.schema.componentsTree).filter(n => n.componentName === 'Loop' && n.props.listData?.variable === 'questionChoices');
+    expect(loops.length).toBeGreaterThan(0);
+    for (const loop of loops) {
+      const button = nodes(loop.children).find(n => n.componentName === 'SingleButton');
+      expect(button?.props).toMatchObject({ actionType: 'request', disabledWhileForward: true,
+        actionId: { content: 'voxloom_question_reply' }, text: { content: '${loop.label}' } });
+      expect(button?.props.params.map((v: any) => [v.name, v.variable, v.variableType])).toEqual([
+        ['token', 'questionChoices[0].token', 'loop'], ['choiceIndex', 'questionChoices[0].choiceIndex', 'loop'],
+      ]);
+    }
+    expect(editor.mockData.cardData.questionChoices).toEqual([]);
+    // The compiled client template must carry the same data source and callback,
+    // so publishing the export does not silently drop editor-only components.
+    expect(document.widgetInfo).toContain('<ListLayout');
+    expect(document.widgetInfo).toContain('data.cardData.questionChoices');
+    expect(document.widgetInfo).toContain('dtSendOutData');
+    expect(document.widgetInfo).toContain('voxloom_question_reply');
+  });
+}

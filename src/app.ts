@@ -1,3 +1,4 @@
+import { QuestionCardActionQueue, createQuestionCardActionAcceptor } from "./dispatch/question-card-actions.ts";
 import { openScheduleDeliveryStore } from "./accounts/personal-tools/control-store.ts";
 import { ScheduleConversationDelivery, scheduleStreamFence } from "./accounts/personal-tools/schedule-conversation.ts";
 import { scheduleRegistryFacts } from "./accounts/personal-tools/schedule-registry.ts";
@@ -731,6 +732,7 @@ export class AppHost {
   readonly #webAccessServer: WebAccessServerHandle | null;
   readonly #knowledgeScopes: RunKnowledgeScopeCoordinator;
   readonly #channelLedger: ChannelTaskLedger | null;
+  readonly #questionActionQueue: QuestionCardActionQueue | null;
   readonly #grantStore: GrantStore | null;
   readonly #streamPump: StreamDeliveryPump | null;
   readonly #deliveryPump: PrivateTaskDeliveryPump | null;
@@ -759,6 +761,7 @@ export class AppHost {
     webAccessServer?: WebAccessServerHandle | null;
     knowledgeScopes: RunKnowledgeScopeCoordinator;
     channelLedger?: ChannelTaskLedger | null;
+    questionActionQueue?: QuestionCardActionQueue | null;
     grantStore?: GrantStore | null;
     streamPump?: StreamDeliveryPump | null;
     deliveryPump?: PrivateTaskDeliveryPump | null;
@@ -786,6 +789,7 @@ export class AppHost {
     this.#personalMemory = options.personalMemory ?? null;
     this.#webAccessServer = options.webAccessServer ?? null;
     this.#channelLedger = options.channelLedger ?? null;
+    this.#questionActionQueue = options.questionActionQueue ?? null;
     this.#grantStore = options.grantStore ?? null;
     this.#streamPump = options.streamPump ?? null;
     this.#deliveryPump = options.deliveryPump ?? null;
@@ -806,6 +810,7 @@ export class AppHost {
     let channelLedger: ChannelTaskLedger | null = null;
     let grantStore: GrantStore | null = null;
     let runEventLog: RunEventLog | null = null;
+    let questionActionQueue: QuestionCardActionQueue | null = null;
     let streamPump: StreamDeliveryPump | null = null;
     let deliveryPump: PrivateTaskDeliveryPump | null = null;
     let privateTaskWorker: ReturnType<typeof attachWorkerPrivateTask> | null = null;
@@ -863,6 +868,7 @@ export class AppHost {
         try { runEventLog = new RunEventLog(realpathSync(paths.root)); }
         catch { console.warn("run_event_log_unavailable"); }
       }
+      if (channelLedger !== null && runEventLog !== null) questionActionQueue = new QuestionCardActionQueue(paths.root);
       const taskCardVerdictPath = join(paths.root, "control", "task-card-verdict.json");
       // The platform owns E0 evidence; tenant sandboxes cannot read it and only execute parent-approved sends.
       const taskCardVerdict = options.accountWorker === true ? null : loadTaskCardVerdict(taskCardVerdictPath);
@@ -923,6 +929,8 @@ export class AppHost {
         },
         channels: {},
       };
+      const acceptQuestionAction = questionActionQueue === null || channelLedger === null || runEventLog === null ? null
+        : createQuestionCardActionAcceptor({ queue: questionActionQueue, ledger: channelLedger, log: runEventLog, registry, scopedRegistry: scheduleRegistryFacts(paths, registry) });
       const adapterOptions = {
         credentials,
         finalizedCardsEnabled: true,
@@ -931,6 +939,9 @@ export class AppHost {
           return { inboxId: accepted.inboxId, duplicate: !accepted.inserted };
         },
         acceptFeedback: createFeedbackAcceptance(registry, workspaces),
+        acceptQuestionAction: async (event: import("./channels/contracts.ts").QuestionCardActionEvent) => acceptQuestionAction !== null
+          ? acceptQuestionAction(event)
+          : privateTaskWorker?.questionAction(event) ?? { accepted: false, duplicate: false },
         onHealth: (connectionId: string, health: ChannelHealth) => {
           registry.updateConnectionHealth(connectionId, health.state, health.detail);
           readiness.channels[connectionId] = health;
@@ -957,6 +968,11 @@ export class AppHost {
         paths,
         accountWorker: options.accountWorker === true,
         privateTaskLedger: () => channelLedger,
+        privateTaskQuestionAction: async (event, hostAccountId) => {
+          const stream = channelLedger?.streamRecord(event.streamId);
+          if (!stream || channelLedger?.getIntake(stream.intakeId)?.hostAccountId !== hostAccountId || acceptQuestionAction === null) return { accepted: false, duplicate: false };
+          return acceptQuestionAction(event);
+        },
         chat: chatAdapter,
         listen: {
           hostname: options.workbench?.hostname ?? "127.0.0.1",
@@ -1318,6 +1334,7 @@ export class AppHost {
         channelLedger,
         grantStore,
         streamPump,
+        questionActionQueue,
         deliveryPump,
         privateTaskWorker,
         sharedMcpHost,
@@ -1343,6 +1360,7 @@ export class AppHost {
       try { if (runtime !== null) await runtime.close(); }
       finally { if (knowledgeScopes !== null) await knowledgeScopes.close(); }
       if (webAccessServer !== null) await webAccessServer.close();
+      questionActionQueue?.close();
       channelLedger?.close();
       grantStore?.close();
       workspaces.close();
@@ -1385,6 +1403,7 @@ export class AppHost {
         failure ??= error;
       }
     }
+    try { this.#questionActionQueue?.close(); } catch (error) { failure ??= error; }
     try { this.#channelLedger?.close(); } catch (error) { failure ??= error; }
     try { this.#grantStore?.close(); } catch (error) { failure ??= error; }
     this.#workspaces.close();

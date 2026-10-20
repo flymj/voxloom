@@ -233,3 +233,14 @@ test.each([true, false])('group run instructions reflect the actual shared-ident
   else { expect(line).not.toContain('conversation'); expect(line).toContain('你不是本群当前共享身份的所有者'); }
   expect(line).not.toContain('private-');
 });
+
+
+test("DingTalk builder carries host-admitted private initiator delivery without a raw userId", () => {
+  const f = fixture();
+  const built = buildPersonalAgentRun({ paths: f.paths, requestId: 'initiator', correlationId: 'c',
+    agent: { ownerAccountId: OWNER, agentId: f.agent.agentId, revision: f.agent.revision }, message: 'remind me privately',
+    source: { provider: 'dingtalk', connectionScope: 'scope', conversationId: 'group', messageId: 'm' },
+    self: { userId: OWNER, machinesAvailable: false, scheduleInitiatorAvailable: true } });
+  expect(built.self?.scheduleInitiatorAvailable).toBe(true);
+  expect(built.input.instructions.join('\n')).toContain('initiator（');
+});

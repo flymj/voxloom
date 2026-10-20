@@ -577,6 +577,7 @@ test("builds official reaction, direct, and streaming card requests", async () =
           feedbackEnabled: "true",
           generationMeta: "",
           flowStatus: "2",
+          questionChoices: "[]",
           config: JSON.stringify({ autoLayout: true }),
           sys_full_json_obj: JSON.stringify({ order: ["content"] }),
         },
@@ -595,6 +596,7 @@ test("builds official reaction, direct, and streaming card requests", async () =
           feedbackEnabled: "true",
           generationMeta: "",
           flowStatus: "2",
+          questionChoices: "[]",
           config: JSON.stringify({ autoLayout: true }),
           sys_full_json_obj: JSON.stringify({ order: ["content"] }),
         },
@@ -672,6 +674,7 @@ test("builds official reaction, direct, and streaming card requests", async () =
         generationMeta: "8.3 秒 · 124 字/秒 · 生成于 15:42",
         title: "任务已结束",
         flowStatus: "3",
+        questionChoices: "[]",
         config: JSON.stringify({ autoLayout: true }),
         sys_full_json_obj: JSON.stringify({ order: ["content"] }),
       },
@@ -2637,4 +2640,63 @@ test("onboarding finalized card cannot bypass the receiving bot fence", async ()
     await expect(adapter.sendFinalized({ target: { connectionId: "c1", conversationId: "origin", conversationKind: "direct", senderId: "employee-A", inboundTransportEventId: "onboarding", expectedDingTalkBot: { clientId: "client-id", robotCode: "robot-1" } }, idempotencyKey: "onboarding", replyToMessageId: "onboarding", presentation: { kind: "text", format: "text", text: "PRIVATE" } })).rejects.toMatchObject({ classification: "permanent" });
     expect(network).toEqual([]);
   } finally { await adapter.disconnect("c1"); }
+});
+
+
+test("question card stops writing and keeps waiting title when its segment finalizes", async () => {
+  const server = fakeTransport({
+    "/v1.0/card/instances": { payload: { success: true } },
+    "/v1.0/card/streaming": { payload: { success: true, result: true } },
+  });
+  const api = new DingTalkOpenApi(server.transport);
+  await api.createTaskCard({ accessToken: "token", streamId: "question-card", templateId: "tpl", contentKey: "content", content: "确认创建？", title: "等你回复", feedbackEnabled: false, waitingForInput: true });
+  expect((server.requests.at(-1)!.body as any).cardData.cardParamMap.flowStatus).toBe("3");
+  await api.updateStream({ accessToken: "token", streamId: "question-card", operationId: "question-final", contentKey: "content", content: "确认创建？", full: true, final: true, error: false, waitingForInput: true });
+  expect((server.requests.at(-1)!.body as any).cardData.cardParamMap).toMatchObject({ title: "等你回复", flowStatus: "3", generationMeta: "" });
+  await api.createTaskCard({ accessToken: "token", streamId: "resumed-card", templateId: "tpl", contentKey: "content", content: "继续执行", title: "思考中", feedbackEnabled: false });
+  expect((server.requests.at(-1)!.body as any).cardData.cardParamMap.flowStatus).toBe("2");
+});
+
+
+test('native question choices persist while waiting and clear on terminal or next segment', async () => {
+  const server = fakeTransport({ '/v1.0/card/instances': { payload: { success: true } }, '/v1.0/card/streaming': { payload: { success: true, result: true } } });
+  const api = new DingTalkOpenApi(server.transport);
+  const questionInteraction = { token: '11111111-1111-4111-8111-111111111111', choices: ['确认创建', '暂不创建'] };
+  const options = { accessToken: 'token', streamId: 'question-card', templateId: 'tpl', contentKey: 'content', content: '确认创建？', title: '等你回复', feedbackEnabled: false, waitingForInput: true, questionInteraction };
+  await api.createTaskCard(options);
+  const choices = [{ label: '确认创建', token: questionInteraction.token, choiceIndex: 0 }, { label: '暂不创建', token: questionInteraction.token, choiceIndex: 1 }];
+  expect(JSON.parse((server.requests.at(-1)!.body as any).cardData.cardParamMap.questionChoices)).toEqual(choices);
+  await api.updateStream({ accessToken: 'token', streamId: 'question-card', operationId: 'question', contentKey: 'content', content: '确认创建？', full: true, final: true, error: false, waitingForInput: true, questionInteraction });
+  expect(JSON.parse((server.requests.at(-1)!.body as any).cardData.cardParamMap.questionChoices)).toEqual(choices);
+  for (const error of [false, true]) {
+    await api.updateStream({ accessToken: 'token', streamId: 'question-card', operationId: `done-${error}`, contentKey: 'content', content: 'done', full: true, final: true, error, questionInteraction });
+    expect((server.requests.at(-1)!.body as any).cardData.cardParamMap.questionChoices).toBe('[]');
+  }
+  await api.createTaskCard({ ...options, streamId: 'next-segment', waitingForInput: false });
+  expect((server.requests.at(-1)!.body as any).cardData.cardParamMap.questionChoices).toBe('[]');
+});
+
+test("normalizes host question choices without accepting callback answer text", async () => {
+  const { normalizeDingTalkQuestionAction } = await import("../src/channels/dingtalk/payload.ts");
+  const event = normalizeDingTalkQuestionAction("c", "event", JSON.stringify({ outTrackId: "card", userId: "staff", content: { cardPrivateData: { actionIds: ["voxloom_question_reply"], params: { token: "10000000-0000-4000-8000-000000000001", choiceIndex: "1", answer: "spoofed" } } } }), 10);
+  expect(event).toEqual({connectionId:"c",providerEventId:"event",streamId:"card",actorId:"staff",token:"10000000-0000-4000-8000-000000000001",choiceIndex:1,occurredAt:10});
+  expect(normalizeDingTalkQuestionAction("c","event",JSON.stringify({content:{actionId:"positive"}}),10)).toBeNull();
+});
+
+for (const configured of [false,true]) test(`question card callbacks use their handler and reject safely without one (${configured})`, async () => {
+ const client=new FakeStreamClient();let calls=0;
+ const adapter=new DingTalkAdapter({credentials:{getDingTalkSecret:()=>({value:"secret",generation:1})},acceptInbound:async()=>({inboxId:"i",duplicate:false}),acceptFeedback:async()=>{throw new Error("question must not reach feedback");},...(configured?{acceptQuestionAction:async()=>{calls++;return {accepted:true,duplicate:false};}}:{}),openApi:fakeOpenApi(),clientFactory:()=>client,accessTokenFetcher:defaultTokenFetcher});
+ try {await adapter.connect(connection);await client.feedbackCallback?.({headers:{messageId:"question-frame"},data:JSON.stringify({outTrackId:"card",userId:"staff",content:{cardPrivateData:{actionIds:["voxloom_question_reply"],params:{token:"10000000-0000-4000-8000-000000000001",choiceIndex:0}}}})});expect(calls).toBe(configured?1:0);expect(client.callbackResponses.at(-1)).toEqual({messageId:"question-frame",body:{accepted:configured,duplicate:false}});}finally{await adapter.disconnect(connection.connectionId);}
+});
+
+
+test('question metadata clears on explicit resume refresh while ordinary deltas remain one request', async () => {
+  const server = fakeTransport({ '/v1.0/card/instances': { payload: { success: true } }, '/v1.0/card/streaming': { payload: { success: true, result: true } } });
+  const api = new DingTalkOpenApi(server.transport);
+  const input = { accessToken: 'token', streamId: 'question-card', operationId: 'delta', contentKey: 'content', content: 'working', full: false, final: false, error: false };
+  await api.updateStream(input);
+  expect(server.requests).toHaveLength(1);
+  await api.updateStream({ ...input, operationId: 'resume', refreshQuestionState: true });
+  expect(server.requests).toHaveLength(3);
+  expect((server.requests.at(-1)!.body as any).cardData.cardParamMap).toMatchObject({ questionChoices: '[]', flowStatus: '2', title: '思考中' });
 });

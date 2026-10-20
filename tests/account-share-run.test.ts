@@ -551,9 +551,36 @@ test("shared group identity never mounts the sharer's personal knowledge, MCP or
   expect(run.nativeCliGuidance).toBeUndefined();
   expect(run.input.knowloomKbs).toEqual([]);
   expect(run.agents).toBeUndefined();
-  for (const operation of ["schedule_list", "update_config", "mcp_list"])
-    await expect(run.self!.invoke(operation as never, {}, {signal:new AbortController().signal,deadlineAt:null} as never)).rejects.toMatchObject({code:"self_unavailable"});
+  const context = { signal: new AbortController().signal, deadlineAt: null };
+  const created = await run.self!.invoke("schedule_create", { message: "shared-scope reminder", schedule: { kind: "daily", time: "15:00", timezone: "Asia/Shanghai" } }, context);
+  expect(w.service.schedules().get(X, String(created.schedule_id))).toMatchObject({ userId: X, ownerAccountId: X, agentId: w.agent.agentId });
+  expect(await run.self!.invoke("schedule_list", {}, context)).toMatchObject({ schedules: [{ schedule_id: created.schedule_id }] });
+  const described = await run.self!.invoke("describe", {}, context);
+  expect(described.available_operations).toEqual(expect.arrayContaining(["schedule_create", "schedule_list"]));
+  expect(described.available_operations).not.toContain("update_config");
+  expect(described.available_operations).not.toContain("mcp_list");
+  const selfInstructions = (run.input.instructions as string[]).find(section => section.startsWith("关于你自己\n"))!;
+  expect(selfInstructions.split("- 可用的自我管理操作：")[1]!.split("。不可用：")[0]).not.toContain("mcp_list");
+  for (const operation of ["update_config", "mcp_list"])
+    await expect(run.self!.invoke(operation as never, {}, context)).rejects.toMatchObject({code:"self_unavailable"});
   expect((run.input.hostCapabilityBinding as {grants?:Array<{provider_id:string}>} | undefined)?.grants?.some(grant => grant.provider_id === "voxloom.agent-call")).not.toBe(true);
+});
+test("shared plugin schedules belong to the initiating member, never to the credential sharer", async () => {
+  const w = await sharedPluginWorld(cleanups);
+  await w.admit();
+  await w.bind();
+  const run = w.dispatches[0]!;
+  const context = { signal: new AbortController().signal, deadlineAt: null };
+  const schedule = { kind: "daily", time: "15:00", timezone: "Asia/Shanghai" };
+  const foreign = w.service.schedules().create({ userId: SOURCE, ownerAccountId: SOURCE, agentId: "private-agent", message: "sharer private reminder", schedule,
+    destination: { kind: "task_page" }, createdFromRequestId: "sharer-private", now: Date.now() });
+  const created = await run.self!.invoke("schedule_create", { message: "member reminder", schedule }, context);
+  expect(w.service.schedules().get(MEMBER, String(created.schedule_id))).toMatchObject({ userId: MEMBER, message: "member reminder" });
+  expect(w.service.schedules().get(SOURCE, String(created.schedule_id))).toBeNull();
+  const list = await run.self!.invoke("schedule_list", {}, context);
+  expect(list).toMatchObject({ schedules: [{ schedule_id: created.schedule_id, message: "member reminder" }] });
+  expect(JSON.stringify(list)).not.toContain("sharer private reminder");
+  await expect(run.self!.invoke("schedule_delete", { schedule_id: foreign.scheduleId, expected_revision: 1 }, context)).rejects.toMatchObject({ code: "self_schedule_not_found" });
 });
 test("the legacy native CLI bridge explicitly refuses a shared run instead of using the sender", async () => {
   const w=await sharedPluginWorld(cleanups,{memberConnected:true});

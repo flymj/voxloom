@@ -350,3 +350,27 @@ export function normalizeDingTalkFeedback(
     occurredAt,
   };
 }
+
+/** Question replies are a separate callback kind, never feedback or an ordinary incoming message. */
+export function normalizeDingTalkQuestionAction(connectionId: string, providerEventId: string, data: string, occurredAt: number): Omit<import("../contracts.ts").QuestionCardActionEvent, "receiver"> | null {
+  const payload = object(JSON.parse(data) as unknown, "DingTalk card callback");
+  const raw = payload.content ?? payload.value;
+  let content: Record<string, unknown> = {};
+  if (typeof raw === "string") {
+    try { content = object(JSON.parse(raw) as unknown, "DingTalk card content"); }
+    catch { return null; } // Compact built-in feedback values are handled by the feedback parser.
+  } else if (typeof raw === "object" && raw !== null) content = object(raw, "DingTalk card content");
+  const privateData = typeof content.cardPrivateData === "object" && content.cardPrivateData !== null ? object(content.cardPrivateData, "DingTalk card private data") : {};
+  const action = content.actionId ?? privateData.actionId;
+  const actions = privateData.actionIds ?? content.actionIds;
+  if (action !== "voxloom_question_reply" && !(Array.isArray(actions) && actions.includes("voxloom_question_reply"))) return null;
+  const params = object(content.params ?? privateData.params, "DingTalk question parameters");
+  const token = requiredString(params.token, "question token");
+  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu.test(token)) throw new Error("DingTalk question token is invalid");
+  const rawIndex=params.choiceIndex;
+  if (typeof rawIndex !== "number" && !(typeof rawIndex === "string" && /^(0|[1-9]\d*)$/u.test(rawIndex))) throw new Error("DingTalk choice index is invalid");
+  const choiceIndex=Number(rawIndex);
+  if (!Number.isSafeInteger(choiceIndex)||choiceIndex<0||choiceIndex>99) throw new Error("DingTalk choice index is invalid");
+  if (!Number.isSafeInteger(occurredAt)||occurredAt<0) throw new Error("DingTalk callback time is invalid");
+  return {connectionId:requiredString(connectionId,"connectionId"),providerEventId:requiredString(providerEventId,"providerEventId"),streamId:requiredString(payload.outTrackId,"outTrackId"),actorId:requiredString(payload.userId,"question userId"),token,choiceIndex,occurredAt};
+}

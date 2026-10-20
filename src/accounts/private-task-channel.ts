@@ -1,3 +1,4 @@
+import { questionEventInteractionSchema } from "./personal-tools/run-events/model.ts";
 import { taskImagesSchema } from "./personal-tools/task-images.ts";
 /**
  * Private-task IPC between a serve-kind account worker and the serve root. The worker never opens the platform
@@ -13,7 +14,7 @@ import { isAbsolute, join, parse, resolve } from "node:path";
 import { z } from "zod";
 import {
   ChannelSendError, type ChannelCapabilities, type FinalizedSend, type MessageTarget, type SendReceipt,
-  type StreamStart, type StreamUpdate,
+  type StreamStart, type StreamUpdate, type QuestionCardActionEvent, type AcceptQuestionAction,
 } from "../channels/contracts.ts";
 import type { OutboundMessage } from "../domain.ts";
 import {
@@ -56,10 +57,12 @@ const STREAM_UPDATE = "private_task_stream_update";
 const STREAM_FINALIZED = "private_task_stream_finalized";
 const STREAM_RESULT = "private_task_stream_result";
 const STREAM_CAPABILITIES = "private_task_stream_capabilities";
+const QUESTION_ACTION = "private_task_question_action";
+const QUESTION_ACTION_RESULT = "private_task_question_action_result";
 const DECISION = "private_task_decision";
 const DECISION_RESULT = "private_task_decision_result";
 const TYPES: readonly unknown[] = [
-  INSPECT, INSPECT_RESULT, INTAKE, INTAKE_RESULT, DELIVERY, DELIVERY_RESULT, DECISION, DECISION_RESULT, STREAM_FINALIZED, STREAM_START, STREAM_UPDATE, STREAM_RESULT, STREAM_CAPABILITIES,
+  QUESTION_ACTION, QUESTION_ACTION_RESULT, INSPECT, INSPECT_RESULT, INTAKE, INTAKE_RESULT, DELIVERY, DELIVERY_RESULT, DECISION, DECISION_RESULT, STREAM_FINALIZED, STREAM_START, STREAM_UPDATE, STREAM_RESULT, STREAM_CAPABILITIES,
   RUN_USER_EVENTS_ENVELOPE_TYPE,
 ];
 const MAX_PENDING = 64;
@@ -141,7 +144,17 @@ const deliveryResult = z.strictObject({
   type: z.literal(DELIVERY_RESULT), requestId: REQUEST_ID, result: z.enum(["sent", "retry", "rejected"]),
   code: z.enum(CHANNEL_DELIVERY_CODES).optional(),
 });
+const questionActionEvent = z.strictObject({
+  connectionId: TEXT, providerEventId: TEXT, streamId: TEXT, actorId: TEXT,
+  receiver: z.strictObject({ clientId: TEXT, robotCode: TEXT }),
+  token: z.string().uuid(), choiceIndex: z.number().int().min(0).max(7), occurredAt: z.number().int().nonnegative(),
+});
+const questionActionRequest = z.strictObject({ type: z.literal(QUESTION_ACTION), requestId: REQUEST_ID, event: questionActionEvent });
+const questionActionResult = z.strictObject({ type: z.literal(QUESTION_ACTION_RESULT), requestId: REQUEST_ID, accepted: z.boolean(), duplicate: z.boolean() });
+export type PrivateTaskQuestionActionHandler = (event: QuestionCardActionEvent, hostAccountId: string) => ReturnType<AcceptQuestionAction>;
 const streamMeta = {
+  waitingForInput: z.boolean().optional(),
+  questionInteraction: questionEventInteractionSchema.optional(),
   generationMeta: z.string().max(4096).optional(),
   attachments: z.array(z.string().max(2048)).max(16).optional(),
 };
@@ -437,12 +450,32 @@ export function createWorkerStreamHandler(
   };
 }
 
+export function createWorkerQuestionActionPort(send: (message: unknown) => void, options: { timeoutMs?: number } = {}): {
+  submit: AcceptQuestionAction; receive(message: unknown): boolean; close(): void;
+} {
+  const pending = new Map<string, { timer: ReturnType<typeof setTimeout>; resolve(value: {accepted:boolean;duplicate:boolean}): void }>();
+  let closed = false;
+  const rejected = {accepted:false,duplicate:false};
+  const finish = (id:string,value:{accepted:boolean;duplicate:boolean}) => { const p=pending.get(id); if(p){clearTimeout(p.timer);pending.delete(id);p.resolve(value);} };
+  return {
+    submit: event => new Promise(resolve => {
+      if(closed || pending.size>=MAX_PENDING || !questionActionEvent.safeParse(event).success){resolve(rejected);return;}
+      const requestId=randomUUID();
+      const timer=setTimeout(()=>finish(requestId,rejected),Math.max(1,options.timeoutMs??INTAKE_TIMEOUT_MS));
+      pending.set(requestId,{timer,resolve});
+      try{send({type:QUESTION_ACTION,requestId,event});}catch{finish(requestId,rejected);}
+    }),
+    receive(message) { if(typeOf(message)!==QUESTION_ACTION_RESULT)return false; const parsed=questionActionResult.safeParse(message);if(parsed.success)finish(parsed.data.requestId,{accepted:parsed.data.accepted,duplicate:parsed.data.duplicate});return true; },
+    close(){closed=true;for(const id of pending.keys())finish(id,rejected);},
+  };
+}
+
 /** Wires intake and delivery on the worker's parent IPC. */
 export function attachWorkerPrivateTask(
   channels: PrivateTaskChannelDeliveryPort & Partial<PrivateTaskStreamAdapter>,
   ipc: PrivateTaskIpcPort = processPort(),
   options: { timeoutMs?: number; robot?: RobotAnnouncementSend; isolatesStaleUpdates?: boolean; workbench?: WorkbenchPrivateTaskSink; getConnection?: PrivateTaskConnectionResolver } = {},
-): { port: PrivateTaskIntakePort; decide(input: PrivateTaskDecisionInput): Promise<"ok" | PrivateTaskDecisionRefusal>; sendRunEvents(envelope: unknown): boolean; close(): void } {
+): { port: PrivateTaskIntakePort; questionAction: AcceptQuestionAction; decide(input: PrivateTaskDecisionInput): Promise<"ok" | PrivateTaskDecisionRefusal>; sendRunEvents(envelope: unknown): boolean; close(): void } {
   const send = (message: unknown): void => {
     if (!ipc.connected) throw new Error("private_task_unavailable");
     ipc.send(message);
@@ -450,6 +483,7 @@ export function attachWorkerPrivateTask(
   const intake = createWorkerIntakePort(send, options);
   const deliveries = createWorkerDeliveryHandler(channels, send, options.robot, options.workbench, options.getConnection);
   const decisions = createWorkerDecisionPort(send, options);
+  const questionActions = createWorkerQuestionActionPort(send, options);
   const streams = channels.startStream !== undefined && channels.updateStream !== undefined && channels.capabilities !== undefined
     ? createWorkerStreamHandler({
       startStream: input => channels.startStream!(input),
@@ -458,13 +492,14 @@ export function attachWorkerPrivateTask(
       ...(channels.sendFinalized === undefined ? {} : { sendFinalized: input => channels.sendFinalized!(input) }),
     }, send, options)
     : () => false;
-  const listener = (message: unknown): void => { if (!intake.receive(message) && !decisions.receive(message)) { if (!deliveries(message)) streams(message); } };
-  const disconnect = (): void => { intake.close(); decisions.close(); };
+  const listener = (message: unknown): void => { if (!intake.receive(message) && !decisions.receive(message) && !questionActions.receive(message)) { if (!deliveries(message)) streams(message); } };
+  const disconnect = (): void => { intake.close(); decisions.close(); questionActions.close(); };
   ipc.on("message", listener);
   ipc.on("disconnect", disconnect);
   return {
     port: intake.port,
     decide: input => decisions.submit(input),
+    questionAction: event => questionActions.submit(event),
     /** The worker's onOutput projection hands its Task 2 event envelopes here; invalid envelopes are dropped. */
     sendRunEvents(envelope: unknown): boolean {
       if (!personalRunUserEventsSchema.safeParse(envelope).success) return false;
@@ -475,6 +510,7 @@ export function attachWorkerPrivateTask(
       ipc.removeListener("disconnect", disconnect);
       intake.close();
       decisions.close();
+      questionActions.close();
     },
   };
 }
@@ -569,7 +605,7 @@ function canonicalFile(path: string): Stats {
 }
 
 /** Read-only check against the worker tenant's own registry, never against a path the message names. */
-function intakeBelongsToTenant(layout: AccountTenantLayout, accountId: string, input: SubmitIntakeInput): boolean | "connection" | "installation" | "robot" {
+function intakeBelongsToTenant(layout: AccountTenantLayout, accountId: string, input: Pick<SubmitIntakeInput, "provider" | "connectionId" | "installationId" | "conversationId" | "conversationKind" | "sender" | "agentId" | "resultRobot"> & { ingressRobotCode?: string | null }): boolean | "connection" | "installation" | "robot" {
   if (layout.accountId !== accountId || layout.root !== join(layout.platformRoot, "users", accountId)
     || layout.paths.registryDb !== join(layout.root, "registry.sqlite")) return "connection";
   const path = layout.paths.registryDb;
@@ -732,6 +768,7 @@ export interface PrivateTaskParentLinkOptions extends PrivateTaskIntakeContext {
   pump?: Partial<Pick<PrivateTaskDeliveryPumpPorts, "pollMs" | "now" | "maxAttempts" | "staleAfterMs" | "unreachableAfterMs">>;
   streams?: { receive(message: unknown): boolean; close(): void };
   runEvents?: (envelope: RunUserEventsEnvelope) => void;
+  acceptQuestionAction?: PrivateTaskQuestionActionHandler;
 }
 
 interface PendingDelivery { timer: ReturnType<typeof setTimeout>; resolve(answer: DeliveryAnswerWire): void; reject(error: Error): void }
@@ -751,6 +788,23 @@ export class PrivateTaskParentLink {
     if (typeOf(message) === INSPECT) return handleSenderInspection(message, this.#o);
     if (typeOf(message) === INTAKE) return handlePrivateTaskIntake(message, this.#o);
     if (typeOf(message) === DECISION) return handlePrivateTaskDecision(message, this.#o);
+    if (typeOf(message) === QUESTION_ACTION) {
+      const requestId=requestIdOf(message);if(requestId===null)return true;
+      void (async()=>{
+        let result={accepted:false,duplicate:false};
+        try {
+          const parsed=questionActionRequest.safeParse(message), ledger=this.#o.ledger();
+          if(parsed.success && ledger && !this.#stopped && this.#o.allowed() && this.#o.acceptQuestionAction) {
+            const event=parsed.data.event, stream=ledger.streamRecord(event.streamId), intake=stream?ledger.getIntake(stream.intakeId):null;
+            if(stream?.hostAccountId===this.#o.accountId && intake?.hostAccountId===this.#o.accountId && intake.connectionId===event.connectionId && stream.connectionId===event.connectionId
+              && intake.provider==="dingtalk" && intake.sender.subjectKind==="staff" && intake.sender.subjectId===event.actorId && intake.ingressRobotCode===event.receiver.robotCode && intake.sender.clientId===event.receiver.clientId
+              && intakeBelongsToTenant(this.#o.layout,this.#o.accountId,intake)===true && this.#o.allowed()) result=await this.#o.acceptQuestionAction(event,this.#o.accountId);
+          }
+        }catch { /* No durable acceptance means no success acknowledgement. */ }
+        try{this.#o.send({type:QUESTION_ACTION_RESULT,requestId,...result});}catch{ /* worker timeout rejects */ }
+      })();
+      return true;
+    }
     if (typeOf(message) === DELIVERY_RESULT) {
       const parsed = deliveryResult.safeParse(message);
       if (parsed.success) this.#settle(parsed.data.requestId, { result: parsed.data.result, ...(parsed.data.code === undefined ? {} : { code: parsed.data.code }) });

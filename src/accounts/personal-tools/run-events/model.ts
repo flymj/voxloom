@@ -1,3 +1,14 @@
+import { z } from "zod";
+
+/** Frozen button labels; wire callers must already normalize whitespace. */
+export const questionChoiceLabelsSchema = z.array(z.string().min(1).refine(value =>
+  value === value.trim() && Array.from(value).length <= 200 && !/[\p{Cc}\p{Cf}]/u.test(value)
+)).min(1).max(8).refine(values => new Set(values).size === values.length);
+export const questionEventInteractionSchema = z.object({
+  token: z.string().uuid(), choices: questionChoiceLabelsSchema,
+}).strict();
+export type QuestionEventInteraction = z.infer<typeof questionEventInteractionSchema>;
+
 export const STATUS_CODES = ["received", "running", "waiting_input", "waiting_approval", "waiting_account"] as const;
 export type StatusCode = typeof STATUS_CODES[number];
 export const STAGE_CODES = ["run_started", "tool_batch", "tool_batch_done", "reply_started"] as const;
@@ -25,7 +36,7 @@ export type UserRunEvent =
   | { kind: "body.delta"; outputId: string; delta: string }
   | { kind: "body.reset"; outputId: string; reasonCode: string }
   | { kind: "body.commit"; outputId: string; text: string; purpose?: "progress" }
-  | { kind: "question"; text: string }
+  | { kind: "question"; text: string; interaction?: QuestionEventInteraction }
   | { kind: "terminal"; code: TerminalCode; reasonCode?: string; resultOutputId?: string; modelFailureLine?: string };
 export interface SourceIdentity { taskId: string; runRound: number; sourceSeq: number }
 export interface LoggedEvent { readSeq: number; source: SourceIdentity; event: UserRunEvent; at: number }

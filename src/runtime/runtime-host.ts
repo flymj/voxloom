@@ -1,3 +1,4 @@
+import { questionChoiceLabelsSchema } from "../accounts/personal-tools/run-events/model.ts";
 import { featureEnabled } from "../config/features.ts";
 import { GroupSkillRunStore, resolveSkillRunAuthority } from "../skills/group-skill-run-store.ts";
 import { currentGroupSkillGrants, groupSkillInstallAccount, groupSkillInstallArgsSchema, groupSkillInstallResult, installGroupLibrarySkill, type GroupSkillInstallScope } from "../skills/group-skill-install.ts";
@@ -400,6 +401,8 @@ export function conversationRunAuthority(input: {
   return { requestedCapabilities: ["read"] };
 }
 
+export interface RuntimeQuestionInteraction { questionId: string; choices: string[] }
+
 export interface RuntimeRunResult {
   correlationId: string;
   runtimeSessionId: string;
@@ -411,6 +414,7 @@ export interface RuntimeRunResult {
   waitingForInput?: true;
   /** The Runtime wait kind behind `waitingForInput` (`waiting_user`, `waiting_approval`, ...). */
   waitingStatus?: string;
+  questionInteraction?: RuntimeQuestionInteraction;
 }
 
 export interface KnowledgeAnalysisInput {
@@ -660,6 +664,34 @@ function isHostInputWait(status: unknown): boolean {
     status === "waiting_workspace_binding";
 }
 
+/** Only an unambiguous single-select wait can become a native button choice. */
+function runtimeQuestionInteraction(state: Record<string, unknown>): RuntimeQuestionInteraction | undefined {
+  const wait = optionalRecord(state.wait);
+  const waitId = typeof wait.question_id === "string" ? wait.question_id.trim() : "";
+  const records = Array.isArray(state.questions) ? state.questions.map(optionalRecord).filter(question =>
+    question.status === "open" && (waitId === "" || question.question_id === waitId)
+  ) : [];
+  if (records.length > 1) return undefined;
+  const record = records[0] ?? wait;
+  const nested = Array.isArray(record.questions) ? record.questions.map(optionalRecord) : null;
+  if (nested !== null && nested.length !== 1) return undefined;
+  const question = nested?.[0] ?? record;
+  const questionId = waitId || (typeof record.question_id === "string" ? record.question_id.trim() : "")
+    || (typeof question.question_id === "string" ? question.question_id.trim() : "");
+  if (questionId === "" || questionId.length > 512 || /[\p{Cc}\p{Cf}]/u.test(questionId)) return undefined;
+  if ([wait, record, question].some(item => item.multi_select === true || item.multiSelect === true)) return undefined;
+  const prompt = question.question ?? question.prompt;
+  if (typeof prompt !== "string" || prompt.trim() === "") return undefined;
+  const options = question.options ?? question.choices;
+  if (!Array.isArray(options)) return undefined;
+  const choices = options.map(option => {
+    const label = optionalRecord(option).label;
+    return typeof label === "string" ? label.trim() : "";
+  });
+  const parsed = questionChoiceLabelsSchema.safeParse(choices);
+  return parsed.success ? { questionId, choices: parsed.data } : undefined;
+}
+
 function runtimeSuspensionText(status: string, state: Record<string, unknown>): string {
   const wait = optionalRecord(state.wait);
   const questionId = typeof wait.question_id === "string" ? wait.question_id : "";
@@ -684,9 +716,11 @@ function runtimeSuspensionText(status: string, state: Record<string, unknown>): 
   const source = questions.length > 0 ? questions : [wait];
   const rendered = source.slice(0, 10).flatMap((question) => {
     const nested = Array.isArray(question.questions)
-      ? question.questions.slice(0, 10).map(optionalRecord).map(renderQuestion)
+      ? question.questions.slice(0, 10).map(optionalRecord).map(renderQuestion).filter(Boolean)
       : [];
-    return [renderQuestion(question), ...nested];
+    // Runtime exposes the first canonical question again as a legacy prompt/choices
+    // summary. Render the structured collection once, retaining every question.
+    return nested.length > 0 ? nested : [renderQuestion(question)];
   }).filter(Boolean).join("\n\n").slice(0, 6_000);
   if (rendered !== "") return rendered;
   if (status === "waiting_workspace" || status === "waiting_workspace_binding") {
@@ -1459,16 +1493,20 @@ export class RuntimeHost implements CodingRuntimePort {
     const suspendedResult = (
       status: string,
       state: Record<string, unknown>,
-    ): RuntimeRunResult => ({
-      correlationId: input.correlationId,
-      runtimeSessionId: session.runtimeSessionId,
-      runtimeRunId,
-      status: "partial",
-      waitingForInput: true,
-      waitingStatus: status,
-      resultText: runtimeSuspensionText(status, state),
-      errorText: "",
-    });
+    ): RuntimeRunResult => {
+      const questionInteraction = status === "waiting_user" ? runtimeQuestionInteraction(state) : undefined;
+      return {
+        correlationId: input.correlationId,
+        runtimeSessionId: session.runtimeSessionId,
+        runtimeRunId,
+        status: "partial",
+        waitingForInput: true,
+        waitingStatus: status,
+        resultText: runtimeSuspensionText(status, state),
+        ...(questionInteraction === undefined ? {} : { questionInteraction }),
+        errorText: "",
+      };
+    };
     const suspended = async (status: string, state: Record<string, unknown>): Promise<RuntimeRunResult> => {
       if (status === "waiting_user") await this.#bindSuspendedQuestions(input, session.runtimeSessionId, runtimeRunId);
       return suspendedResult(status, state);
