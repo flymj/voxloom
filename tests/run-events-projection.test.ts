@@ -91,24 +91,15 @@ test("merging projected stages cannot mutate later envelope projections", async 
   expect(producer.pendingBatches()[0]?.events).toEqual([{ kind: "stage", code: "reply_started" }]);
   expect(projectRunEnvelope({ type: "tool.requested" })).toEqual([{ kind: "stage", code: "tool_batch" }]);
 });
-test("host facts produce informative progress even when the model emits no commentary",()=>{
- const projected=projectRunEnvelope({type:"tool.completed",data:{tool_id:"run_command",request_id:"call1",output:{argv:["/bin/zsh","-c","gh api orgs/t-head/repos --jq secret"],exit_code:0,stdout:"PRIVATE",stderr:"TOKEN"}}});
- expect(projected).toContainEqual(expect.objectContaining({kind:"body.commit",purpose:"progress",outputId:"host-progress:call1",text:"仓库清单查询已完成，返回 1 条结果。"}));
- expect(JSON.stringify(projected)).not.toMatch(/PRIVATE|TOKEN|t-head|--jq|正在核对/);
- const failure=projectRunEnvelope({type:"tool.failed",data:{tool_id:"mcp.mcp.voxloom-web__web_fetch",error_code:"PRIVATE"}});
- const failureText=JSON.stringify(failure) ?? "";
- expect(failureText).toContain("资料检索尚未成功");expect(failureText).not.toContain("PRIVATE");expect(failureText).not.toContain("正在核对");
- const timedOut=projectRunEnvelope({type:"tool.completed",data:{tool_id:"run_command",request_id:"call2",output:{argv:["gh","api","repos/org/repo/issues"],timed_out:true,stdout:"SECRET"}}});
- expect(JSON.stringify(timedOut)).toContain("活跃问题检索超时，尚未成功");
- expect(JSON.stringify(timedOut)).not.toContain("SECRET");
- const exited=projectRunEnvelope({type:"tool.completed",data:{tool_id:"run_command",output:{argv:["gh","pr","list"],exit_code:2,stderr:"token"}}});
- expect(JSON.stringify(exited)).toContain("PR 检索尚未成功（退出码 2）");
- expect(JSON.stringify(exited)).not.toMatch(/token|正在核对/);
-});
-
-test("repository API issue and pull endpoints retain their own activity",()=>{
- for(const [endpoint,label] of [["repos/org/repo/issues","活跃问题"],["repos/org/repo/pulls","PR"]] as const){
- const events=projectRunEnvelope({type:"tool.completed",data:{tool_id:"run_command",output:{argv:["gh","api",endpoint],exit_code:0}}});
- expect(JSON.stringify(events)).toContain(label);expect(JSON.stringify(events)).not.toContain("仓库清单");
- }
+test.each([
+  { type: "run.started", data: {} },
+  ...["run_command", "read_file", "mcp.mcp.voxloom-web__web_fetch", "unknown_tool"].flatMap(tool_id => [
+    { type: "tool.completed", data: { tool_id, request_id: "call1", output: { argv: ["gh", "api", "orgs/example/repos"], exit_code: 0, stdout: "" } } },
+    { type: "tool.completed", data: { tool_id, output: { exit_code: 0, stdout: '["PRIVATE"]' } } },
+    { type: "tool.failed", data: { tool_id, output: { exit_code: 2, stderr: "TOKEN" } } },
+    { type: "tool.completed", data: { tool_id, output: { timed_out: true, stdout: "SECRET" } } },
+  ]),
+])("host lifecycle facts remain stages without manufactured progress ($type)", envelope => {
+  const events = projectRunEnvelope(envelope);
+  expect(events).toEqual([{ kind: "stage", code: envelope.type === "run.started" ? "run_started" : "tool_batch_done" }]);
 });

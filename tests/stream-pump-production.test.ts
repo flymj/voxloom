@@ -266,22 +266,19 @@ test("group progress bounds each item while keeping the full original in the log
  expect(f.calls.at(-1)!.content.length).toBeLessThan(250);
  expect(f.log.readPage(f.id,0,10).events[0]!.event).toMatchObject({text});
 });
-test("real tool-only trace produces a multiline informative group card without model prose",async()=>{
- const {projectRunEnvelope}=await import("../src/accounts/personal-tools/run-events/projection.ts");
- const f=fixture("group");let seq=0;
- const append=(event:UserRunEvent)=>f.log.appendBatch(f.id,f.user,false,[{source:{taskId:f.id,runRound:1,sourceSeq:++seq},event}]);
- append({kind:"status",code:"running"});
- for(const command of ['gh auth status','gh api orgs/example/repos','gh api search/issues?q=is:issue']) {
-  for(const event of projectRunEnvelope({type:"tool.completed",data:{tool_id:"run_command",output:{argv:["/bin/zsh","-c",command],exit_code:0,stdout:"PRIVATE RAW DATA"}}}))append(event);
- }
- f.ledger.publishStreamVersion(f.id,1,"tool-only");f.pump("group",true);await f.tick();
- const card=f.calls.at(-1)!.content;
- expect(card).toContain("仓库清单查询已完成");expect(card).toContain("活跃问题检索已完成");
- expect(card).toContain("执行中\n\n执行进展");expect(card).not.toContain("PRIVATE RAW DATA");expect(card).not.toContain("正在处理下一步");
- expect(card).not.toContain("正在核对");
- const lines = card.split("\n").filter(line => line.startsWith("- "));
- expect(lines.length).toBeGreaterThan(1);
- expect(lines.length).toBeLessThanOrEqual(10);
+test.each(["direct", "group"] as const)("%s tool-only activity keeps a live card without manufacturing progress", async kind => {
+  const { projectRunEnvelope } = await import("../src/accounts/personal-tools/run-events/projection.ts");
+  const f = fixture(kind); let seq = 0;
+  const append = (event: UserRunEvent) => f.log.appendBatch(f.id, f.user, false, [{ source: { taskId: f.id, runRound: 1, sourceSeq: ++seq }, event }]);
+  append({ kind: "status", code: "running" });
+  for (const envelope of [
+    { type: "run.started" },
+    { type: "tool.completed", data: { tool_id: "run_command", output: { exit_code: 0, stdout: "" } } },
+    { type: "tool.completed", data: { tool_id: "unknown", output: { stdout: "PRIVATE" } } },
+  ]) for (const event of projectRunEnvelope(envelope)) append(event);
+  f.ledger.publishStreamVersion(f.id, 1, "tool-only"); f.pump(kind, true); await f.tick();
+  expect(f.calls.at(-1)?.content).toBe("执行中");
+  expect(f.calls.at(-1)?.final).not.toBe(true);
 });
 
 test("progress window keeps one line per newline and drops the oldest past ten", () => {
@@ -294,24 +291,26 @@ test("progress window keeps one line per newline and drops the oldest past ten",
   expect(text).toContain("第12行");
 });
 
-test("a direct card shows host traces and does not fall back to the fixed stage line", async () => {
-  const { projectRunEnvelope } = await import("../src/accounts/personal-tools/run-events/projection.ts");
-  const f = fixture("direct");
-  let seq = 0;
+test.each(["direct", "group"] as const)("%s restored progress shows direction while retaining host receipts only in history", async kind => {
+  const f = fixture(kind); let seq = 0;
   const append = (event: UserRunEvent) => f.log.appendBatch(f.id, f.user, false, [{ source: { taskId: f.id, runRound: 1, sourceSeq: ++seq }, event }]);
+  const direction = "已找到两种启动方式；接下来核对版本限制，确认哪种适合当前环境。";
   append({ kind: "status", code: "running" });
-  append({ kind: "stage", code: "reply_started" });
-  for (const event of projectRunEnvelope({ type: "tool.completed", data: { tool_id: "run_command", request_id: "direct-1", output: { argv: ["gh", "api", "orgs/example/repos"], exit_code: 0, stdout: "PRIVATE RAW DATA" } } })) append(event);
-  f.ledger.publishStreamVersion(f.id, 1, "direct-progress");
-  f.pump("direct", true);
-  await f.tick();
-  const card = f.calls.at(-1)!.content;
-  expect(card).toContain("仓库清单查询已完成，返回 1 条结果。");
-  expect(card).not.toContain("正在核对已获取的信息，准备下一步处理");
-  expect(card).not.toContain("PRIVATE RAW DATA");
-  expect(card.split("\n").filter(line => line.startsWith("- "))).toEqual(["- 仓库清单查询已完成，返回 1 条结果。"]);
+  append({ kind: "body.commit", purpose: "progress", outputId: "host-progress:started", text: "已开始处理本次请求。" });
+  append({ kind: "body.commit", purpose: "progress", outputId: "direction", text: direction });
+  append({ kind: "body.commit", purpose: "progress", outputId: "host-progress:command", text: "命令执行已完成，没有返回结果。" });
+  append({ kind: "body.commit", purpose: "progress", outputId: "host-progress:step", text: "当前步骤已完成。" });
+  f.ledger.publishStreamVersion(f.id, 1, "restored"); f.pump(kind, true); await f.tick();
+  expect(f.calls.at(-1)?.content).toContain(direction);
+  expect(f.calls.at(-1)?.content).not.toMatch(/已开始处理|当前步骤已完成|命令执行已完成|没有返回结果/);
+  expect(f.log.readPage(f.id, 0, 20).events).toHaveLength(5);
+  append({ kind: "body.start", outputId: "answer" });
+  append({ kind: "body.delta", outputId: "answer", delta: "应选择第二种方式" });
+  append({ kind: "body.commit", purpose: "progress", outputId: "host-progress:late", text: "当前步骤已完成。" });
+  f.ledger.publishStreamVersion(f.id, 2, "answer"); await f.tick();
+  expect(f.calls.at(-1)?.content).toContain("应选择第二种方式");
+  expect(f.calls.at(-1)?.content).not.toContain("当前步骤已完成");
 });
-
 
 test.each(["direct", "group"] as const)("%s card preserves the entire long streaming answer and terminal result", async kind => {
   const f = fixture(kind);

@@ -32,14 +32,16 @@ const lastRevision = (input: string): Record<string, unknown> => ({ revision_id:
 const ASK: Step = { tool: "ask", args: { prompt: "Which project?" } };
 const CREATE: Step = { tool: "personal", args: { actionId: "dws.todo.self.create", arguments: { title: "Review" } } };
 const FINAL = "Final answer for the client.";
+const PROGRESS = "先核对请求中的约束，再整理适用方案和需要注意的边界。";
 const FILE_BYTES = Buffer.from([0, 1, 2, 255, 254, 128, 65, 66]);
 const flat = (name: string) => name.replace(/[._-]/g, "");
 
 const schemaName = (schema: unknown): string => { const s = schema as { function?: { name?: string }; name?: string }; return String(s.function?.name ?? s.name ?? ""); };
-const toolCall = (name: string, args: Record<string, unknown>, id: string): llmGateway.ModelStreamEvent[] => {
+const toolCall = (name: string, args: Record<string, unknown>, id: string, progress?: string): llmGateway.ModelStreamEvent[] => {
   const json = JSON.stringify(args);
   return [
     { kind: "model.request.started", payload: { request_id: id } },
+    ...(progress === undefined ? [] : [{ kind: "model.content.delta" as const, payload: { delta: progress } }]),
     { kind: "model.tool.request.started", payload: { index: 0, call_id: id, name } },
     { kind: "model.tool.arguments.delta", payload: { index: 0, call_id: id, delta: json } },
     { kind: "model.tool.request.completed", payload: { index: 0, call_id: id, name, arguments: json } },
@@ -58,7 +60,7 @@ async function fixture() {
     schema_version: "flyclaw.runtime.models.v1", providers: { fixture: { label: "Fixture" } },
     catalog: { "fixture:model": { id: "fixture:model", provider: "fixture", label: "Fixture", capabilities: ["text_generation"] } },
   }));
-  const scripts: Record<string, Step[]> = { "MARK-4": [ASK], "MARK-8": [CREATE], "MARK-22": [], "MARK-20": [{ tool: "list", args: {} }, { tool: "read", args: lastRevision }], "MARK-21": [ASK, { tool: "read", args: lastRevision }], "MARK-9": [
+  const scripts: Record<string, Step[]> = { "MARK-3": [{ tool: "list", args: {} }], "MARK-4": [ASK], "MARK-8": [CREATE], "MARK-22": [], "MARK-20": [{ tool: "list", args: {} }, { tool: "read", args: lastRevision }], "MARK-21": [ASK, { tool: "read", args: lastRevision }], "MARK-9": [
     { tool: "publish", args: { kind: "json", name: "findings", description: "structured findings", data: { open: 2, hosts: ["a", "b"] }, source: { machine: "m1" } } },
     { tool: "publish", args: { kind: "file", name: "evidence.bin", media_type: "application/x-voxloom-test", path: "out/evidence.bin" } },
   ] };
@@ -91,7 +93,7 @@ async function fixture() {
         const names = request.tool_schemas.map(schemaName);
         const name = step.tool === "ask" ? "ask_user_question" : step.tool === "publish" || step.tool === "list" || step.tool === "read" ? names.find(n => flat(n) === `agentartifacts${step.tool}`) : names.find(n => n.startsWith("personal_tools_execute"));
         expect(name).toBeDefined();
-        yield* toolCall(name!, typeof step.args === "function" ? step.args(text) : step.args, `call-${marker}-${index}`);
+        yield* toolCall(name!, typeof step.args === "function" ? step.args(text) : step.args, `call-${marker}-${index}`, marker === "MARK-3" ? PROGRESS : undefined);
         return;
       }
       // The answer arrives in three deltas: a partial body must never reach the wire.
@@ -244,7 +246,8 @@ test("3 streaming: SUBMITTED, WORKING, one committed artifact, COMPLETED; no par
   expect(kinds.at(-1)).toBe("status:TASK_STATE_COMPLETED");
   const progress = events.filter(ev => ev.payload?.$case === "statusUpdate")
     .map(ev => textOf(ev.payload?.$case === "statusUpdate" ? ev.payload.value.status?.message : undefined));
-  expect(progress).toContain("已开始处理本次请求。");
+  expect(progress).not.toContain("已开始处理本次请求。");
+  expect(progress).toContain(PROGRESS);
   const artifacts = kinds.filter(k => k.startsWith("artifact:"));
   expect(artifacts).toEqual([`artifact:${FINAL}`]);
   expect(kinds.indexOf(`artifact:${FINAL}`)).toBeLessThan(kinds.indexOf("status:TASK_STATE_COMPLETED"));
