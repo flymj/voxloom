@@ -103,7 +103,10 @@ For an eligible direct message or a mentioned, bound group message:
 
 1. DingTalk shows a 👀 reaction on the incoming message.
 2. The first visible answer text creates one card and removes the reaction.
-3. Further text updates that same card.
+3. Further text updates that same card. Progress keeps the latest five
+   meaningful lines, replacing the oldest as new findings arrive. Tool
+   completion, empty results and generic started/finished receipts are not
+   progress copy; describe the direction, the next step and the intended goal.
 4. The terminal update contains the Runtime's canonical accepted answer.
 5. The completed card shows 👍/👎; a click is durably stored before the Stream
    callback is acknowledged. A later click by the same user updates the current

@@ -236,19 +236,23 @@ test("a reset candidate that is absent from the actual card cannot clear the rea
   expect(f.replies).toEqual([]);
 });
 
-test("group progress is a ten-entry window, final streaming replaces it, and history remains durable",async()=>{
+test("group progress is a five-entry window, final streaming replaces it, and history remains durable",async()=>{
  const f=fixture("group");let seq=0;
  const append=(event:UserRunEvent)=>f.log.appendBatch(f.id,f.user,false,[{source:{taskId:f.id,runRound:1,sourceSeq:++seq},event}]);
  for(let i=1;i<=12;i++)append({kind:"body.commit",purpose:"progress",outputId:`p${i}`,text:`进展${i}：已核对第${i}项事实，继续检查剩余事项。`});
  f.ledger.publishStreamVersion(f.id,1,"progress");f.pump("group",true);await f.tick();
- let card=f.calls.at(-1)!.content;expect(card).toContain("进展12：");expect(card).toContain("进展3：");expect(card).not.toContain("进展2：");
+ let card=f.calls.at(-1)!.content;expect(card).toContain("进展12：");expect(card).toContain("进展8：");expect(card).not.toContain("进展7：");
+ append({kind:"body.commit",purpose:"progress",outputId:"p13",text:"进展13：已确认边界，接下来整理适用方案。"});
+ f.ledger.publishStreamVersion(f.id,2,"progress-next");await f.tick();
+ card=f.calls.at(-1)!.content;expect(card).toContain("进展13：");expect(card).toContain("进展9：");expect(card).not.toContain("进展8：");
+ expect(card.split("\n").filter(line=>line.startsWith("- "))).toHaveLength(5);
  append({kind:"body.start",outputId:"final"});append({kind:"body.delta",outputId:"final",delta:"最终结论正在输出"});
- f.ledger.publishStreamVersion(f.id,2,"answer");await f.tick();
+ f.ledger.publishStreamVersion(f.id,3,"answer");await f.tick();
  card=f.calls.at(-1)!.content;expect(card).toContain("最终结论正在输出");expect(card).not.toContain("进展12：");
  append({kind:"body.commit",outputId:"final",text:"完整最终结论"});append({kind:"terminal",code:"completed",resultOutputId:"final"});
- f.ledger.publishStreamVersion(f.id,3,"done");f.ledger.markStreamTerminal(f.id,3);await f.tick();
+ f.ledger.publishStreamVersion(f.id,4,"done");f.ledger.markStreamTerminal(f.id,4);await f.tick();
  card=f.calls.at(-1)!.content;expect(card).toContain("完整最终结论");expect(card).not.toContain("进展12：");expect(card).toContain("查看完整执行过程");
- expect(f.log.readPage(f.id,0,100).events.filter(x=>x.event.kind==="body.commit")).toHaveLength(13);
+ expect(f.log.readPage(f.id,0,100).events.filter(x=>x.event.kind==="body.commit")).toHaveLength(14);
  expect(f.calls.filter(x=>x.op==="start")).toHaveLength(1);
 });
 
@@ -281,13 +285,15 @@ test.each(["direct", "group"] as const)("%s tool-only activity keeps a live card
   expect(f.calls.at(-1)?.final).not.toBe(true);
 });
 
-test("progress window keeps one line per newline and drops the oldest past ten", () => {
+test("progress window keeps the latest five lines and refreshes the same window", () => {
   const lines = Array.from({ length: 12 }, (_, index) => `第${index + 1}行：已完成该步骤。`);
-  expect(groupProgressLines([`${lines[0]}\n${lines[1]}`, lines.slice(2).join("\n")])).toEqual(lines.slice(2));
+  expect(groupProgressLines([`${lines[0]}\n${lines[1]}`, lines.slice(2).join("\n")])).toEqual(lines.slice(7));
   const text = formatGroupProgress([lines.join("\n")]);
-  expect(text.split("\n").slice(1)).toEqual(lines.slice(2).map(line => `- ${line}`));
+  expect(text.split("\n").slice(1)).toEqual(lines.slice(7).map(line => `- ${line}`));
   expect(text).not.toContain("第1行");
   expect(text).not.toContain("第2行");
+  expect(text).not.toContain("第7行");
+  expect(text).toContain("第8行");
   expect(text).toContain("第12行");
 });
 
