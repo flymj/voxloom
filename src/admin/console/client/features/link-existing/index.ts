@@ -63,7 +63,8 @@ export function mountLinkExisting(root: HTMLElement, linkId: string, deps: LinkE
       }
     })();
   });
-  panel.append(el("div", "brand", "VoxLoom"), el("h1", "", "关联已有帐号"), note(LINK_EXISTING_BANNER), form, message);
+  panel.append(el("div", "brand", "VoxLoom"), el("h1", "", "关联已有帐号"), note(LINK_EXISTING_BANNER), form,
+    button("没有已有帐号，直接使用", () => { if (!disposed && !busy) deps.navigate("/?via=link#home"); }), message);
   screen.append(panel); root.append(screen);
   return { dispose() { disposed = true; } };
 }

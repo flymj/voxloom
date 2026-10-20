@@ -37,6 +37,8 @@ export interface PersonalTaskCreateInput {
 
 /** Parent-private owner API, NOT a shared/model DTO. No Runtime result contract yet. */
 export interface PersonalTaskView {
+  /** Read-only history linked from a former DingTalk account; persisted execution ownership stays unchanged. */
+  linkedHistory?: true | undefined;
   request: PersonalTaskRequest;
   /** Sourced from Runtime/service, never inferred by this HTTP controller. */
   status: "waiting_for_account" | "waiting_for_approval" | "waiting_for_input" | "queued" | "running" | "completed" | "failed" | "cancelled" | "unknown" | "unavailable";
@@ -377,6 +379,7 @@ const operation = z.object({
   rehearsal: z.literal(true).optional(),
 }).strict().refine(value => value.result === null || value.outcome === "completed") satisfies z.ZodType<PersonalOperationView>;
 export const personalTaskSchema = z.object({
+  linkedHistory: z.literal(true).optional(),
   request: taskRequest,
   status: z.enum(["waiting_for_account", "waiting_for_approval", "waiting_for_input", "queued", "running", "completed", "failed", "cancelled", "unknown", "unavailable"]),
   // Bounded owner-private review batch. Larger histories need a future explicit pagination contract.

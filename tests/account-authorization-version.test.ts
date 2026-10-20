@@ -125,7 +125,7 @@ test("Registry schema 61 upgrades account authority without changing existing us
   cleanups.push(() => upgraded.close());
   expect(upgraded.schemaVersion()).toBe(REGISTRY_SCHEMA_VERSION);
   // The chain ends at v80: v75 run_policy; v76 text_guards; v77 run_context_manifests; v78 pending_question_bindings; v79 max_parallel_runs; v80 web_access inherit→off repair.
-  expect(REGISTRY_SCHEMA_VERSION).toBe(80);
+  expect(REGISTRY_SCHEMA_VERSION).toBe(81);
   expect(upgraded.listPluginAudit({})).toEqual([]);
   const accounts = upgraded.accounts();
   expect(accounts.getUser("owner")?.enabled).toBe(true);

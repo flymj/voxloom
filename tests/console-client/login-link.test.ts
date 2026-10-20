@@ -59,3 +59,11 @@ describe("R4 Console login page and link-existing screen", () => {
     expect(h.root.textContent).not.toContain("关联已有帐号");
   });
 });
+
+test("a newcomer without an existing password account can continue using the auto-created session", async () => {
+  const h = await harness({ hash: `#account/link?lid=${LID}` });
+  const left: string[] = []; (h.location as { replace?: (url: string) => void }).replace = url => { left.push(url); };
+  h.button("没有已有帐号，直接使用").click(); await tick();
+  expect(left).toEqual(["/?via=link#home"]);
+  expect(h.calls).toEqual([]);
+});

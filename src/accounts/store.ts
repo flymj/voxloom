@@ -151,6 +151,16 @@ BEGIN UPDATE account_authorization_version SET revision=revision+1 WHERE singlet
 ${DINGTALK_BINDING_SCHEMA}
 ${AUDIT_SCHEMA}
 ${LOGIN_LINK_SCHEMA}
+-- Preserve immutable task ownership, resources and credentials after linking a nonempty DingTalk account.
+CREATE TABLE IF NOT EXISTS account_linked_history (
+  source_user_id TEXT PRIMARY KEY NOT NULL REFERENCES app_users(user_id),
+  target_user_id TEXT NOT NULL REFERENCES app_users(user_id),
+  link_id TEXT NOT NULL UNIQUE,
+  identities_json TEXT NOT NULL CHECK(json_valid(identities_json)),
+  linked_at INTEGER NOT NULL,
+  CHECK(source_user_id <> target_user_id)
+);
+CREATE INDEX IF NOT EXISTS account_linked_history_target ON account_linked_history(target_user_id);
 CREATE TABLE IF NOT EXISTS account_channel_task_permissions (
   user_id TEXT PRIMARY KEY NOT NULL REFERENCES app_users(user_id) ON DELETE CASCADE,
   enabled INTEGER NOT NULL CHECK (enabled IN (0,1))
@@ -673,7 +683,7 @@ export class AccountStore {
       const expiresAt = timestamp(now + SESSION_LIFETIME);
       return this.db.transaction(() => {
         const user = this.getUser(userId);
-        if (user === null || !user.enabled) throw new AccountError("INVALID_CREDENTIALS");
+        if (user === null || !user.enabled || this.isLinkedHistoryAccount(userId)) throw new AccountError("INVALID_CREDENTIALS");
         // The type prefix prevents accidentally accepting session, root, worker or Bot credentials.
         const token = `vlu_${randomBytes(32).toString("base64url")}`;
         const tokenId = randomUUID();
@@ -908,9 +918,10 @@ export class AccountStore {
       const token = randomBytes(32).toString("base64url");
       const linkId = randomUUID();
       this.db.transaction(() => {
-        if (this.db.query("SELECT 1 FROM app_users WHERE user_id=? AND enabled=1").get(input.userId) === null) throw new AccountError("USER_NOT_FOUND");
-        const last = this.db.query("SELECT max(issued_at) AS at FROM account_login_links WHERE client_id=? AND corp_id=? AND subject_id=?")
-          .get(clientId, corpId, subjectId) as { at: number | null };
+        if (this.isLinkedHistoryAccount(input.userId) || this.db.query("SELECT 1 FROM app_users WHERE user_id=? AND enabled=1").get(input.userId) === null) throw new AccountError("USER_NOT_FOUND");
+        // Binding onboarding must not consume the cooldown for the first task's provider connection.
+        const last = this.db.query("SELECT max(issued_at) AS at FROM account_login_links WHERE client_id=? AND corp_id=? AND subject_id=? AND (purpose='link_existing')=?")
+          .get(clientId, corpId, subjectId, input.purpose === "link_existing" ? 1 : 0) as { at: number | null };
         if (last.at !== null && now - last.at < LOGIN_LINK_COOLDOWN_MS && now >= last.at) throw new AccountError("LINK_RATE_LIMITED");
         this.db.query("DELETE FROM account_login_links WHERE (used_at IS NOT NULL AND used_at<?) OR expires_at<?").run(now - LOGIN_LINK_RETENTION_MS, now - LOGIN_LINK_RETENTION_MS);
         this.db.query(`INSERT INTO account_login_links(link_id,token_digest,user_id,purpose,client_id,corp_id,subject_id,issued_at,expires_at) VALUES(?,?,?,?,?,?,?,?,?)`)
@@ -966,20 +977,35 @@ export class AccountStore {
     });
   }
 
-  /**
-   * Spec 5.6: moves the DingTalk binding(s) of the auto-created account behind a `link_existing` link to `targetUserId` (the
-   * password account the caller just logged in to) and deletes the auto account. `hasData` is the caller's check of everything
-   * outside this store (tasks, plugins, MCP servers, skills, agents); any data keeps the auto account and nothing moves
-   * (AUTO_ACCOUNT_HAS_DATA, 409). The link must have been used already (that is what created the browser session), still be
-   * inside its 10 minutes, and its account must be a password-less DingTalk-origin account.
-   */
+  /** Accounts retained for history have no login credentials; only the linked target may read their tasks. */
+  isLinkedHistoryAccount(userId: string): boolean {
+    return guarded(() => this.db.query("SELECT 1 FROM account_linked_history WHERE source_user_id=?").get(identifier(userId)) !== null);
+  }
+
+  linkedHistoryOwners(userId: string): string[] {
+    return guarded(() => {
+      if (this.getUser(userId)?.enabled !== true || this.isLinkedHistoryAccount(userId)) return [];
+      return (this.db.query("SELECT source_user_id FROM account_linked_history WHERE target_user_id=? ORDER BY linked_at,source_user_id")
+        .all(identifier(userId)) as Array<{ source_user_id: string }>).map(row => row.source_user_id);
+    });
+  }
+
+  /** Link identities atomically. Nonempty sources remain intact as history owners; empty sources keep the original cleanup. */
   linkExistingAccount(input: { linkId: string; targetUserId: string; hasData: boolean; now?: number }): {
     fromUserId: string; toUserId: string; username: string; identities: Array<{ clientId: string; corpId: string; subjectId: string }>;
+    historyRetained?: true;
   } {
     return guarded(() => {
       const now = timestamp(input.now ?? Date.now());
       identifier(input.linkId); identifier(input.targetUserId);
       return this.db.transaction(() => {
+        const previous = this.db.query("SELECT source_user_id,target_user_id,identities_json FROM account_linked_history WHERE link_id=?").get(input.linkId) as { source_user_id: string; target_user_id: string; identities_json: string } | null;
+        if (previous !== null) {
+          const target = this.getUser(input.targetUserId);
+          if (previous.target_user_id !== input.targetUserId || target?.enabled !== true) throw new AccountError("LINK_INVALID");
+          return { fromUserId: previous.source_user_id, toUserId: target.userId, username: target.username,
+            identities: JSON.parse(previous.identities_json) as Array<{ clientId: string; corpId: string; subjectId: string }>, historyRetained: true as const };
+        }
         const row = this.db.query("SELECT * FROM account_login_links WHERE link_id=?").get(input.linkId) as LoginLinkRow | null;
         if (row === null || row.purpose !== "link_existing" || row.used_at === null || row.expires_at <= now) throw new AccountError("LINK_INVALID");
         const fromUserId = row.user_id;
@@ -987,15 +1013,24 @@ export class AccountStore {
         const auto = this.db.query("SELECT origin,password_hash FROM app_users WHERE user_id=?").get(fromUserId) as { origin: AccountOrigin; password_hash: string | null } | null;
         const target = this.db.query("SELECT password_hash FROM app_users WHERE user_id=? AND enabled=1").get(input.targetUserId) as { password_hash: string | null } | null;
         if (auto === null || auto.origin !== "dingtalk" || auto.password_hash !== null || target === null || target.password_hash === null) throw new AccountError("LINK_INVALID");
-        if (input.hasData) throw new AccountError("AUTO_ACCOUNT_HAS_DATA");
+        if (this.isLinkedHistoryAccount(fromUserId) || this.isLinkedHistoryAccount(input.targetUserId)) throw new AccountError("LINK_INVALID");
         const moved = this.db.query("SELECT client_id,corp_id,subject_id FROM account_dingtalk_bindings WHERE user_id=? AND subject_kind='staff' ORDER BY created_at,binding_id")
           .all(fromUserId) as Array<{ client_id: string; corp_id: string; subject_id: string }>;
         const username = (this.db.query("SELECT username FROM app_users WHERE user_id=?").get(input.targetUserId) as { username: string }).username;
         this.db.query("UPDATE account_dingtalk_bindings SET user_id=?,kind='linked' WHERE user_id=?").run(input.targetUserId, fromUserId);
-        this.db.query("DELETE FROM app_users WHERE user_id=?").run(fromUserId);
+        if (input.hasData) {
+          this.db.query("INSERT INTO account_linked_history(source_user_id,target_user_id,link_id,identities_json,linked_at) VALUES(?,?,?,?,?)")
+            .run(fromUserId, input.targetUserId, input.linkId, JSON.stringify(moved.map(row => ({ clientId: row.client_id, corpId: row.corp_id, subjectId: row.subject_id }))), now);
+          this.db.query("DELETE FROM account_sessions WHERE user_id=?").run(fromUserId);
+          this.db.query("UPDATE account_access_tokens SET revoked=1 WHERE user_id=?").run(fromUserId);
+          this.db.query("DELETE FROM account_login_links WHERE user_id=?").run(fromUserId);
+        } else {
+          this.db.query("DELETE FROM app_users WHERE user_id=?").run(fromUserId);
+        }
         this.#audit("binding.linked_existing", input.targetUserId, { from_user_id: fromUserId, to_user_id: input.targetUserId }, now);
         return {
           fromUserId, toUserId: input.targetUserId, username,
+          ...(input.hasData ? { historyRetained: true as const } : {}),
           identities: moved.map(row => ({ clientId: row.client_id, corpId: row.corp_id, subjectId: row.subject_id })),
         };
       }).immediate();
@@ -1017,6 +1052,7 @@ export class AccountStore {
   }
 
   #createSession(user: AccountUser, now: number): AccountSession {
+    if (this.isLinkedHistoryAccount(user.userId)) throw new AccountError("INVALID_CREDENTIALS");
     const sessionToken = randomBytes(32).toString("base64url");
     const expiresAt = timestamp(now + SESSION_LIFETIME);
     this.db.query(`DELETE FROM account_sessions WHERE token_digest IN (

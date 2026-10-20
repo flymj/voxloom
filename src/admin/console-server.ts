@@ -1029,6 +1029,7 @@ export async function startAdminConsole(options: {
           requireDedicated: () => computeRequireDedicated({ isolationMode: readSettings(options.paths).isolation.mode, poolReason: executorPool.reason }),
         } },
         isUserEnabled: userId => registry.accounts().getUser(userId)?.enabled === true,
+        linkedHistoryOwners: userId => registry.accounts().linkedHistoryOwners(userId),
         // agent_call may only reach the Agents the initiator can already use.
         callLimits: () => readSettings(options.paths).agentCallLimits,
         // The task's frozen team (resolved at admission) narrows what its Agents may call; the initiator's usable set is read live.
@@ -1229,17 +1230,7 @@ export async function startAdminConsole(options: {
         platformPaths: options.paths,
         robotNames: () => registry.listConnections().filter(item => item.provider === "dingtalk" && item.enabled).map(item => item.displayName),
         notifyIdentity: (identity, dedupeKey, text) => channelCoordinator?.notifyIdentity(identity, dedupeKey, text) ?? false,
-        // R4 / spec 5.6: an auto-created account is merged away only while it owns nothing at all; any doubt answers "has data".
-        accountHasData: async (userId) => {
-          if (personalService !== null) {
-            if ((await personalService.tasks(userId, 1)).length > 0) return true;
-            if ((await personalService.accounts(userId)).some(account => account.state !== "not_connected")) return true;
-          }
-          const tenant = prepareAccountTenant(options.paths, userId);
-          if (readSettings(tenant.paths).mcpServers.length > 0) return true;
-          if (SkillLibrary.open(tenant.paths.root).list().length > 0) return true;
-          return (agentResolver?.list(userId) ?? []).some(agent => agent.ownerAccountId === userId);
-        },
+        // Retain the source unconditionally: no asynchronous empty-account check can race with new task admission.
       });
       accountContext.loginLinks = new LoginLinkHttp({
         store: registry.accounts(), auth: accountContext.auth,

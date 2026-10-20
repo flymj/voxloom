@@ -95,8 +95,8 @@ export class AccountHttp {
       /** Resolves an Agent the user may use; required to mint a2a-scoped keys. */
       resolveAgent?: (userId: string, ref: AgentGrantRef) => PersonalAgentView | null;
       /**
-       * R4 (spec 5.6): whether the auto-created account behind a `link_existing` link already owns anything (tasks, connected
-       * work accounts, MCP servers, skills, agents). Absent: assume it does, so nothing is ever merged away by accident.
+       * Legacy empty-source cleanup hook. Production omits it and retains both accounts unconditionally, avoiding admission races.
+       * True, absent or failed checks retain the source and link its history instead of deleting data.
        */
       accountHasData?: (userId: string) => Promise<boolean> | boolean;
       /** Platform paths: the merged auto account's seeded tenant directory is removed from here. */
@@ -275,9 +275,9 @@ export class AccountHttp {
     const user = this.#bindingManager(request);
     if (!this.#admit(`link-existing:${user.userId}`)) return accountJson(429, { code: "rate_limited", message: "Too many attempts. Try again later." }, { "retry-after": "900" });
     const link = this.store.loginLink(body.linkId);
-    if (link === null || link.purpose !== "link_existing") throw new AccountError("LINK_INVALID");
+    if (link !== null && link.purpose !== "link_existing") throw new AccountError("LINK_INVALID");
     let hasData = true;
-    try { hasData = this.#accountHasData === undefined ? true : await this.#accountHasData(link.userId); } catch { hasData = true; }
+    try { hasData = link === null || this.#accountHasData === undefined ? true : await this.#accountHasData(link.userId); } catch { hasData = true; }
     // The caller may have changed during the data check; resolve the cookie again before the transaction.
     const again = this.#bindingManager(request);
     const moved = this.store.linkExistingAccount({ linkId: body.linkId, targetUserId: again.userId, hasData });
@@ -290,11 +290,11 @@ export class AccountHttp {
     try { return (this.#robotNames?.() ?? []).slice(0, 10); } catch { return []; }
   }
 
-  #afterLinked(moved: { fromUserId: string; username: string; identities: Array<{ clientId: string; corpId: string; subjectId: string }> }): void {
+  #afterLinked(moved: { fromUserId: string; username: string; identities: Array<{ clientId: string; corpId: string; subjectId: string }>; historyRetained?: true }): void {
     for (const identity of moved.identities) {
       try { this.#notifyIdentity?.(identity, `identity_linked:${moved.fromUserId}`, `你的钉钉身份已关联到帐号「${moved.username}」。如果不是你本人操作，请联系管理员。`); } catch { /* best effort */ }
     }
-    if (this.#platformPaths === undefined) return;
+    if (moved.historyRetained || this.#platformPaths === undefined) return;
     try {
       const outcome = removeSeededTenant(this.#platformPaths, moved.fromUserId);
       if (outcome === "kept") console.warn(`link_existing_tenant_kept path=${join(this.#platformPaths.root, "users", moved.fromUserId)}`);
