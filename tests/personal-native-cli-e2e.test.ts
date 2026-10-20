@@ -1,3 +1,4 @@
+import { removeBuiltinFixture } from "./helpers/plugin-builtins.ts";
 // C3 e2e: a real shell child of the executor PATH resolves `dws` to the forwarder,
 // which reaches the executor-local socket and replays the parent-owned outcome.
 import { afterEach, describe, expect, test } from "bun:test";
@@ -11,7 +12,7 @@ const roots: string[] = [];
 const closers: Array<{ close(): Promise<void> | void }> = [];
 afterEach(async () => {
   for (const c of closers.splice(0)) await c.close();
-  for (const p of roots.splice(0)) rmSync(p, { recursive: true, force: true });
+  for (const p of roots.splice(0)) removeBuiltinFixture(p);
 });
 
 describe("personal native CLI e2e", () => {
