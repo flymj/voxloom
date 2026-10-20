@@ -4,7 +4,7 @@ export const STAGE_CODES = ["run_started", "tool_batch", "tool_batch_done", "rep
 export type StageCode = typeof STAGE_CODES[number];
 export const STATUS_TEXT: Record<StatusCode, string> = {
   received: "已接收",
-  running: "执行中",
+  running: "思考中",
   waiting_input: "等你回复",
   waiting_approval: "等你确认",
   waiting_account: "等连接账号",

@@ -63,7 +63,97 @@ test("DingTalk streaming request carries the full long answer on the same group 
     for (const final of [false, true]) await adapter.updateStream({ connectionId: "c", streamId: "long", operationId: `long-${final}`, contentKey: "content", content: answer, full: true, final, error: false });
     expect(api.createdCards).toHaveLength(1);
     expect(api.createdCards[0]?.space).toBe("dtv1.card//IM_GROUP.cv");
-    expect(api.updates.map(update => update.content)).toEqual([answer, answer]);
+    expect(api.updates.map(update => update.content)).toEqual([answer, ""]);
     expect(api.updates.at(-1)?.final).toBe(true);
   } finally { await adapter.disconnect("c"); }
+});
+
+
+test("task snapshots append new progress, replace only a rolling window, and finalize without replay", async () => {
+  const { adapter, api } = dingtalkTaskCardAdapter();
+  const start = { target: { connectionId: "c", conversationId: "cv", inboundTransportEventId: "l", conversationKind: "group" as const, senderId: "u1", replyToMessageId: null }, streamId: "rolling", templateId: "tpl", contentKey: "content", content: "思考中\n\n进展\n- 第1条", title: "思考中", feedbackEnabled: false };
+  const update = (content: string, operationId: string, final = false) => adapter.updateStream({ connectionId: "c", streamId: "rolling", operationId, contentKey: "content", content, full: true, final, error: false });
+  try {
+    await adapter.startStream(start);
+    await update(start.content + "\n- 第2条", "second");
+    await update(start.content + "\n- 第2条", "unchanged");
+    await update(start.content + "\n- 第2条\n- 第3条\n- 第4条\n- 第5条", "fifth");
+    await update("思考中\n\n进展\n- 第2条\n- 第3条\n- 第4条\n- 第5条\n- 第6条", "sixth");
+    await update("最终结论", "answer");
+    await update("最终结论：适用", "answer-next");
+    await update("最终结论：适用", "final", true);
+    expect(api.updates.map(({content,full,final}) => ({content,full,final}))).toEqual([
+      {content:"\n- 第2条",full:false,final:false},
+      {content:"\n- 第3条\n- 第4条\n- 第5条",full:false,final:false},
+      {content:"思考中\n\n进展\n- 第2条\n- 第3条\n- 第4条\n- 第5条\n- 第6条",full:true,final:false},
+      {content:"最终结论",full:true,final:false},
+      {content:"：适用",full:false,final:false},
+      {content:"",full:false,final:true},
+    ]);
+    expect(api.terminalPatches.at(-1)?.content).toBeUndefined();
+    expect(api.terminalPatches.at(-1)?.flowStatus).toBe("3");
+  } finally { await adapter.disconnect("c"); }
+});
+
+
+test("an ambiguous append failure recovers with a full snapshot", async () => {
+  const { adapter, api } = dingtalkTaskCardAdapter();
+  const start = { target: { connectionId: "c", conversationId: "cv", inboundTransportEventId: "l", conversationKind: "group" as const, senderId: "u1", replyToMessageId: null }, streamId: "recover", templateId: "tpl", contentKey: "content", content: "第一条", title: "思考中", feedbackEnabled: false };
+  const update = (content: string, operationId: string) => adapter.updateStream({ connectionId: "c", streamId: "recover", operationId, contentKey: "content", content, full: true, final: false, error: false });
+  try {
+    await adapter.startStream(start);
+    api.failNextUpdate = true;
+    await expect(update("第一条\n第二条", "second")).rejects.toThrow();
+    await update("第一条\n第二条\n第三条", "third");
+    expect(api.updates.map(({content,full}) => ({content,full}))).toEqual([
+      {content:"\n第二条",full:false},
+      {content:"第一条\n第二条\n第三条",full:true},
+    ]);
+  } finally { await adapter.disconnect("c"); }
+});
+
+test("throttled snapshot updates append all coalesced entries before final metadata", async () => {
+  let now = 1000;
+  const { adapter, api } = dingtalkTaskCardAdapter({now: () => now, taskCardVerdict: {...verdict,maxUpdateChars:3000}});
+  const update = (content: string, operationId: string, final = false) => adapter.updateStream({ connectionId: "c", streamId: "coalesced", operationId, contentKey: "content", content, full: true, final, error: false });
+  try {
+    await adapter.startStream({ target: { connectionId: "c", conversationId: "cv", inboundTransportEventId: "l", conversationKind: "group", senderId: "u1", replyToMessageId: null }, streamId: "coalesced", templateId: "tpl", contentKey: "content", content: "一", title: "思考中", feedbackEnabled: false });
+    await update("一二", "second");
+    now = 1500; await update("一二三", "third");
+    now = 2500; await update("一二三四", "fourth");
+    await update("一二三四", "final", true);
+    expect(api.updates.map(({content,full,final}) => ({content,full,final}))).toEqual([
+      {content:"二",full:false,final:false},
+      {content:"三四",full:false,final:false},
+      {content:"",full:false,final:true},
+    ]);
+  } finally { await adapter.disconnect("c"); }
+});
+
+
+test("a metadata failure retries the identical terminal delta and never replays the answer", async () => {
+  const { adapter, api } = dingtalkTaskCardAdapter();
+  const final = { connectionId: "c", streamId: "metadata-retry", operationId: "final", contentKey: "content", content: "结论：适用", full: true, final: true, error: false };
+  try {
+    await adapter.startStream({ target: { connectionId: "c", conversationId: "cv", inboundTransportEventId: "l", conversationKind: "group", senderId: "u1", replyToMessageId: null }, streamId: "metadata-retry", templateId: "tpl", contentKey: "content", content: "结论：适用", title: "思考中", feedbackEnabled: false });
+    api.failNextFinalizePatch = true;
+    await expect(adapter.updateStream(final)).rejects.toThrow();
+    await adapter.updateStream(final);
+    expect(api.updates.map(({content,full,final}) => ({content,full,final}))).toEqual([
+      {content:"",full:false,final:true},
+      {content:"",full:false,final:true},
+    ]);
+    expect(api.terminalPatches).toHaveLength(2);
+    expect(api.terminalPatches.every(patch => patch.content === undefined && patch.flowStatus === "3")).toBe(true);
+  } finally { await adapter.disconnect("c"); }
+});
+
+
+test("an evicted append base recovers its complete snapshot instead of losing earlier progress", async () => {
+  const {adapter,api} = dingtalkTaskCardAdapter();
+  try {
+    for (let i = 0; i < 129; i++) await adapter.startStream({target:{connectionId:"c",conversationId:"cv",inboundTransportEventId:"l",conversationKind:"group",senderId:"u1",replyToMessageId:null},streamId:`bounded-${i}`,templateId:"tpl",contentKey:"content",content:"第一条",title:"思考中",feedbackEnabled:false});
+    await adapter.updateStream({connectionId:"c",streamId:"bounded-0",operationId:"next",contentKey:"content",content:"第一条\n第二条",full:true,final:false,error:false});
+    expect(api.updates.at(-1)).toMatchObject({content:"第一条\n第二条",full:true});
+  } finally {await adapter.disconnect("c");}
 });

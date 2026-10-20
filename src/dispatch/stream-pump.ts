@@ -59,7 +59,7 @@ export function groupProgressLines(texts: readonly string[]): string[] {
 export function formatGroupProgress(texts: readonly string[]): string {
   const lines = groupProgressLines(texts);
   if (lines.length === 0) return "";
-  return `执行进展（最近 ${lines.length} 条）\n${lines.map(line => `- ${line}`).join("\n")}`;
+  return `进展\n${lines.map(line => `- ${line}`).join("\n")}`;
 }
 const PREVIEW_THROTTLE_MS = 250;
 const PREVIEW_TITLE = "任务回复";
@@ -310,7 +310,7 @@ export class StreamDeliveryPump {
         templateId: "run-event-card",
         contentKey: "content",
         content: text,
-        title: preview ? PREVIEW_TITLE : "任务进度",
+        title: preview ? PREVIEW_TITLE : "思考中",
         feedbackEnabled: false,
       }));
       const finalizedCreate = claim.terminal ? create.then(async receipt => {

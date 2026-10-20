@@ -281,7 +281,7 @@ test.each(["direct", "group"] as const)("%s tool-only activity keeps a live card
     { type: "tool.completed", data: { tool_id: "unknown", output: { stdout: "PRIVATE" } } },
   ]) for (const event of projectRunEnvelope(envelope)) append(event);
   f.ledger.publishStreamVersion(f.id, 1, "tool-only"); f.pump(kind, true); await f.tick();
-  expect(f.calls.at(-1)?.content).toBe("执行中");
+  expect(f.calls.at(-1)?.content).toBe("思考中");
   expect(f.calls.at(-1)?.final).not.toBe(true);
 });
 
@@ -363,4 +363,10 @@ test.each([undefined, "https://console.example.test/"])("group history never pub
   expect(text).toContain("查看完整执行过程");
   if (consoleUrl) expect(text).toContain(`](https://console.example.test/#tasks/${f.id})`);
   else expect(text).toContain("Console");
+});
+
+
+test("progress headings stay stable as each entry arrives", () => {
+  expect(formatGroupProgress(["先核对限制"]).startsWith("进展\n")).toBe(true);
+  expect(formatGroupProgress(["先核对限制", "再确认方案"]).startsWith("进展\n")).toBe(true);
 });

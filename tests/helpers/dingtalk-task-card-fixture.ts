@@ -20,6 +20,9 @@ export interface TaskCardUpdate {
 
 export interface TaskCardApi {
   readonly createdCards: CreatedTaskCard[];
+  readonly terminalPatches: Record<string, unknown>[];
+  failNextUpdate: boolean;
+  failNextFinalizePatch: boolean;
   readonly updates: TaskCardUpdate[];
   otoRequests: number;
   otoRejected: boolean;
@@ -98,7 +101,18 @@ function createTransport(api: TaskCardApi, cards: Map<string, string>, delivered
         full: body.isFull === true,
         final: body.isFinalize === true,
       });
+      if (api.failNextUpdate) {
+        api.failNextUpdate = false;
+        return json(500, { message: "ambiguous provider update failure" });
+      }
       return json(200, { success: true, result: true });
+    }
+    if (path === "/v1.0/card/instances" && method === "PUT") {
+      api.terminalPatches.push((body.cardData as { cardParamMap: Record<string, unknown> }).cardParamMap);
+      if (api.failNextFinalizePatch) {
+        api.failNextFinalizePatch = false;
+        return json(500, { message: "terminal metadata failed" });
+      }
     }
     return json(200, {});
   };
@@ -110,6 +124,9 @@ export function dingtalkTaskCardAdapter(options: { otoRejected?: boolean; taskCa
 } {
   const api: TaskCardApi = {
     createdCards: [],
+    terminalPatches: [],
+    failNextUpdate: false,
+    failNextFinalizePatch: false,
     updates: [],
     otoRequests: 0,
     otoRejected: options.otoRejected ?? false,

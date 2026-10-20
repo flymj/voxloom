@@ -117,3 +117,6 @@ For an eligible direct message or a mentioned, bound group message:
 If no card appears, first check the published template ID and the `content`
 key. Then run the deep doctor and inspect the connection health. Never paste a
 ClientSecret into command-line arguments or diagnostic output.
+
+
+进展使用同一张卡，保留最近 5 条，标题与运行状态显示“思考中”。条目到达时追加新增文本；内容相同不发送更新。超过 5 条移除最早条目、正文被更正或进程恢复后，使用完整快照恢复卡片。流式回答收尾只确认完成和更新状态，不重新发送已显示的正文。
