@@ -641,6 +641,9 @@ export class StreamDeliveryPump {
       for (const logged of page.events) {
         const event = logged.event;
         if (event.kind === "body.commit") {
+          // Older event logs contain synthetic tool receipts. Keep their audit
+          // history, but do not render them or let them clear an answer draft.
+          if (event.purpose === "progress" && event.outputId.startsWith("host-progress:")) continue;
           if (event.purpose === "progress") {
             if (event.text.trim() !== "") { progressById.delete(event.outputId); progressById.set(event.outputId, event.text); }
             if (record.conversationKind === "group") committed.length = 0;

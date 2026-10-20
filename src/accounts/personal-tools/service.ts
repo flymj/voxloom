@@ -2049,7 +2049,7 @@ export class PersonalToolsService implements PersonalHttpService {
         allowedActionIds: actionIds, rehearsal: this.#rehearsal,
       });
       wire.instructions = [...wire.instructions, connectedAccountContext(accountAwareness(), this.#sharedPluginSentence(tracked)),
-        "较长任务在阶段发生实质进展时，用一到两句面向用户的简短说明交代：已确认的事实、当前步骤、还差什么。不要逐条播报工具，不输出内部推理，不编造进展；同一阶段没有新信息就保持安静。最终答案直接给出结果，不重复过程日志。只描述本轮获准向当前会话公开的信息。"
+        "多步骤任务开始时，先用一到两句公开进展说明本轮要解决什么、准备从哪个方向推进、希望得到什么结论或交付物。发现重要事实、改变方案或遇到影响目标的阻碍时，再说明这一发现意味着什么，以及下一步将核对或完成什么。进展要让用户知道我们在做什么、接下来做什么、要达到什么，不是工具流水账。不要发送“已开始处理”“当前步骤已完成”“命令执行已完成”“没有返回结果”“返回 N 条结果”等无方向、无实质发现的状态文案；工具完成和空结果本身不值得播报。失败只有在影响目标、需要改变方向或需要用户处理时才说明实际影响和下一步。不要逐条播报工具，不输出内部推理，不编造计划、发现或成功；没有新信息就保持安静，由卡片动态提示表示仍在运行。最终答案直接给出结果，不重复过程日志。只描述本轮获准向当前会话公开的信息。"
       ];
       let plugins: PluginDispatch | undefined;
 
