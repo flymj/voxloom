@@ -12,7 +12,7 @@ import { el } from "./dom.ts";
  *  dispose(). Closing the drawer deselects (callbacks get null). */
 export function masterDetail(options: {
   list: HTMLElement; detail: HTMLElement; minListWidth?: number;
-  mode?: "auto" | "split" | "drawer"; breakpoint?: number; drawerTitle?: string; drawerWidth?: number;
+  mode?: "auto" | "split" | "drawer"; breakpoint?: number; drawerTitle?: string; drawerWidth?: number; confirmClose?: (() => boolean | Promise<boolean>) | undefined;
 }) {
   const root = el("div", "vl-md vl-fill");
   const listPane = el("div", "vl-md-list"); listPane.append(options.list);
@@ -28,7 +28,7 @@ export function masterDetail(options: {
     const mode = narrow() ? "drawer" : "split";
     root.dataset.mode = mode;
     if (mode === "drawer" && selected !== null && !panel) {
-      const opened: Drawer = drawer({ title: options.drawerTitle ?? "详情", width: options.drawerWidth, onClose: () => {
+      const opened: Drawer = drawer({ title: options.drawerTitle ?? "详情", width: options.drawerWidth, ...(options.confirmClose ? { confirmClose: options.confirmClose } : {}), onClose: () => {
         if (panel === opened) { panel = null; detailPane.append(options.detail); if (selected !== null) { selected = null; sync(); emit(); } }
       } });
       panel = opened; opened.body.append(options.detail);

@@ -62,3 +62,12 @@ test("Console resume and delete recheck group authority while pause remains avai
   expect(() => port.act(other, schedule.scheduleId, "delete", 2)).toThrow("not_found");
   expect(calls).toHaveLength(2);
 });
+
+test("Console prompt edits recheck group authorization before mutation and conceal foreign ids", () => {
+  const { store, schedule } = fixture();
+  const port = createSchedulesPort(store, () => now, () => { throw new Error("revoked_group_authority"); });
+  expect(() => port.update(owner, schedule.scheduleId, { expectedRevision: 1, message: "changed" })).toThrow("revoked_group_authority");
+  expect(() => port.update(other, schedule.scheduleId, { expectedRevision: 1, message: "changed" })).toThrow("not_found");
+  expect(() => port.get(other, schedule.scheduleId)).toThrow("not_found");
+  expect(store.get(owner, schedule.scheduleId)).toMatchObject({ revision: 1, message: "check" });
+});

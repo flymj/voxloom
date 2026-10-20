@@ -8,12 +8,14 @@ const schedule = (extra: Record<string, unknown> = {}, id = scheduleId): any => 
   scheduleId: id, summary: "每天 09:00（Asia/Shanghai）", agent: { ownerAccountId: owner, agentId: "agent-one", name: "Helper" }, message: "run the nightly check",
   enabled: true, revision: 3, nextRunAt: new Date(Date.now() + 3 * 3_600_000).toISOString().replace(/\.\d+Z$/, "+00:00"), lastFiredAt: null, destination: { kind: "task_page" }, lastDeliveryOutcome: "pending", ...extra,
 });
-function server(state: { schedules: any[] | Error; runs?: any[]; post?: (path: string) => unknown }) {
+function server(state: { schedules: any[] | Error; runs?: any[]; detail?: any; patch?: (body: any) => unknown; post?: (path: string) => unknown }) {
   return async (path: string, options?: any): Promise<unknown> => {
     if (path.startsWith(schedulesPath)) {
+      if (options?.method === "PATCH") { const reply = state.patch?.(options.body); if (reply instanceof Error) throw reply; return reply; }
       if (options?.method === "POST") { const reply = state.post?.(path); if (reply instanceof Error) throw reply; return reply; }
       if (path.includes("/runs")) return { runs: state.runs ?? [] };
       if (state.schedules instanceof Error) throw state.schedules;
+      if (path !== schedulesPath) return state.detail ?? state.schedules.find(item => path.endsWith(item.scheduleId));
       return { schedules: state.schedules };
     }
     if (path.endsWith("/summary")) return { all: 0, attention: 0, running: 0, done: 0 };
@@ -175,4 +177,113 @@ test("unredacted conversation ids are rejected before rendering", async () => {
   const h = await open({ schedules: [schedule({ destination: { kind: "conversation", provider: "dingtalk", conversationKind: "direct", conversationId: "private-conversation-id", consentAt: 1791331200000 } })] });
   expect(h.page.node.textContent).toContain("定时任务暂时无法读取");
   expect(h.page.node.textContent).not.toContain("private-conversation-id"); h.dispose();
+});
+
+test("detail fetches complete multiline prompt and saves exact draft with its detail revision", async () => {
+  const original = "完整提示词\r\n\t" + "内容🙂".repeat(180) + "\n结束";
+  const draft = original + "\n新增";
+  const state: any = { schedules: [schedule({ message: "摘要" })], detail: schedule({ message: original, revision: 7 }), patch: (body: any) => schedule({ message: body.message, revision: 8 }) };
+  const h = await open(state);
+  rowsOf(h)[0].click(); await flush();
+  expect(h.calls.some((c: any) => c.path === `${schedulesPath}/${scheduleId}`)).toBe(true);
+  expect(h.page.node.querySelector(".vt-schedule-prompt").textContent).toBe(original);
+  h.button("编辑提示词").click(); await flush();
+  const input = h.page.node.querySelector("textarea"); expect(input.value).toBe(original);
+  input.value = draft; input.dispatch("input"); expect(h.page.isDirty()).toBe(true);
+  h.button("保存提示词").click(); await flush();
+  expect(h.calls.find((c: any) => c.options?.method === "PATCH")).toEqual({ path: `${schedulesPath}/${scheduleId}`, options: { method: "PATCH", body: { expectedRevision: 7, message: draft } } });
+  expect(h.page.node.querySelector(".vt-schedule-prompt").textContent).toBe(draft); expect(h.page.isDirty()).toBe(false);
+  expect(rowsOf(h)[0].textContent).not.toContain("新增"); h.dispose();
+});
+test("draft survives list refresh and protects row selection and navigation", async () => {
+  const h = await open({ schedules: [schedule(), schedule({}, other)] });
+  rowsOf(h)[0].click(); await flush(); h.button("编辑提示词").click();
+  const input = h.page.node.querySelector("textarea"); input.value = "保留草稿"; input.dispatch("input");
+  await h.page.refresh(); await flush(); expect(h.page.node.querySelector("textarea").value).toBe("保留草稿");
+  rowsOf(h)[1].click(); await flush(); h.button("继续编辑").click(); await flush();
+  expect(h.page.node.querySelector("textarea").value).toBe("保留草稿");
+  const leaving = h.page.beforeLeave(); await flush(); h.button("继续编辑").click(); expect(await leaving).toBe(false);
+  h.button("取消编辑").click(); await flush(); h.button("放弃修改").click(); await flush();
+  expect(h.page.isDirty()).toBe(false); expect(await h.page.beforeLeave()).toBe(true); h.dispose();
+});
+test("a failed detail read never exposes the list preview as editable full prompt", async () => {
+  const h = await open({ schedules: [schedule()], detail: { invalid: true } });
+  rowsOf(h)[0].click(); await flush();
+  expect(h.page.node.textContent).toContain("完整提示词格式无效");
+  expect(h.page.node.querySelector(".vt-schedule-prompt")).toBeNull();
+  expect(h.page.node.querySelectorAll("button").some((b: any) => b.textContent === "编辑提示词")).toBe(false);
+  h.dispose();
+});
+test("late detail and failed history responses cannot replace a newer selection", async () => {
+  let reply!: (value: unknown) => void, fail!: (error: unknown) => void;
+  const late = new Promise(resolve => { reply = resolve; }), failed = new Promise((_, reject) => { fail = reject; });
+  const regular = server({ schedules: [schedule(), schedule({}, other)] });
+  const h = await featureHarness("./features/personal-tasks/index.ts", "createPersonalTasksPage", async (path, init) => {
+    if (path === `${schedulesPath}/${scheduleId}`) return late;
+    if (path === `${schedulesPath}/${scheduleId}/runs?limit=5`) return failed;
+    return regular(path, init);
+  }, false, [undefined, undefined, "schedules"], owner);
+  await h.page.refresh(); rowsOf(h)[0].click(); await flush(); rowsOf(h)[1].click(); await flush();
+  expect(h.page.node.querySelector(".vt-schedule-prompt").textContent).toBe("run the nightly check");
+  reply(schedule({ message: "STALE PROMPT" })); fail(new Error("late history failure")); await flush();
+  expect(h.page.node.querySelector(".vt-schedule-prompt").textContent).not.toContain("STALE");
+  expect(rowsOf(h)[1].classList.contains("selected")).toBe(true); h.dispose();
+});
+test("mobile drawer close protects the draft before removing the panel", async () => {
+  const h = await open({ schedules: [schedule()] });
+  h.window.innerWidth = 500; h.window.dispatch("resize");
+  rowsOf(h)[0].click(); await flush(); h.button("编辑提示词").click();
+  const editor = h.document.querySelector("textarea"); editor.value = "手机草稿"; editor.dispatch("input");
+  h.button("×").click(); await flush();
+  expect(h.document.querySelector(".vl-drawer")).not.toBeNull();
+  h.button("继续编辑").click(); await flush(); expect(h.document.querySelector("textarea").value).toBe("手机草稿");
+  h.button("×").click(); await flush(); h.button("放弃修改").click(); await flush();
+  expect(h.document.querySelector(".vl-drawer")).toBeNull(); expect(h.page.isDirty()).toBe(false); h.dispose();
+});
+test("revision conflict preserves draft and requires explicit reload before another save", async () => {
+  let revision = 3, saved = "original prompt", patchCount = 0;
+  const h = await (appHarness as any)({ hash: "#tasks/schedules", stored: { "voxloom.console.auth-mode": "" }, transport: (path: string, init: any) => {
+    if (path.endsWith("/session")) return Promise.resolve(Response.json({ operator: false, user: { userId: owner, username: "owner", enabled: true } }));
+    if (path === schedulesPath) return Promise.resolve(Response.json({ schedules: [schedule({ message: "摘要", revision })] }));
+    if (path.includes("/runs")) return Promise.resolve(Response.json({ runs: [] }));
+    if (path === `${schedulesPath}/${scheduleId}`) {
+      if (init.method === "PATCH") { patchCount++; revision++; saved = "remote changed"; return Promise.resolve(Response.json({ code: "revision_conflict" }, { status: 409 })); }
+      return Promise.resolve(Response.json(schedule({ message: saved, revision })));
+    }
+    return undefined;
+  } });
+  h.root.querySelectorAll("tr")[1].click(); await tick(); h.button("编辑提示词").click();
+  const editor = h.root.querySelector("textarea"); editor.value = "local draft"; editor.dispatch("input");
+  h.button("保存提示词").click(); await tick(); await tick();
+  expect(h.root.querySelector("textarea").value).toBe("local draft"); expect(h.root.textContent).toContain("草稿仍保留");
+  expect(h.button("保存提示词").disabled).toBe(true); expect(patchCount).toBe(1);
+  h.button("重新读取最新内容").click(); await tick(); h.button("继续编辑").click(); await tick();
+  expect(h.root.querySelector("textarea").value).toBe("local draft");
+  h.button("重新读取最新内容").click(); await tick(); h.button("放弃修改").click(); await tick(); await tick();
+  expect(h.root.querySelector("pre").textContent).toBe("remote changed");
+});
+for (const invalid of ["   \r\n\t", "x".repeat(8193), "broken\ud800", "control\u0000"]) test(`invalid prompt is rejected locally (${invalid.length} code units)`, async () => {
+  const h = await open({ schedules: [schedule()] }); rowsOf(h)[0].click(); await flush(); h.button("编辑提示词").click();
+  const editor = h.page.node.querySelector("textarea"); editor.value = invalid; editor.dispatch("input");
+  h.button("保存提示词").click(); await flush();
+  expect(h.calls.some((c: any) => c.options?.method === "PATCH")).toBe(false);
+  expect(h.page.node.textContent).toContain("请输入有效提示词"); expect(editor.value).toBe(invalid); h.dispose();
+});
+test("saving locks mobile editor and refuses refresh, selection and navigation until completion", async () => {
+  let reply!: (value: unknown) => void;
+  const pending = new Promise(resolve => { reply = resolve; });
+  const h = await open({ schedules: [schedule(), schedule({}, other)], patch: () => pending });
+  h.window.innerWidth = 500; h.window.dispatch("resize"); rowsOf(h)[0].click(); await flush(); h.button("编辑提示词").click();
+  const editor = h.document.querySelector("textarea"); editor.value = "changed"; editor.dispatch("input"); h.button("保存提示词").click(); await flush();
+  expect(editor.disabled).toBe(true); expect(await h.page.beforeLeave()).toBe(false);
+  const count = reads(h); await h.page.refresh(); rowsOf(h)[1].click(); await flush();
+  expect(reads(h)).toBe(count); expect(h.calls.filter((c: any) => c.path === `${schedulesPath}/${other}`)).toHaveLength(0);
+  reply(schedule({ message: "changed", revision: 4 })); await flush();
+  expect(h.document.querySelector(".vt-schedule-prompt").textContent).toBe("changed"); expect(h.page.isDirty()).toBe(false); h.dispose();
+});
+test("disposing a mobile editor removes its detached drawer and clears prompt controls", async () => {
+  const h = await open({ schedules: [schedule()] }); h.window.innerWidth = 500; h.window.dispatch("resize");
+  rowsOf(h)[0].click(); await flush(); h.button("编辑提示词").click();
+  const editor = h.document.querySelector("textarea"); editor.value = "private local draft"; editor.dispatch("input");
+  h.dispose(); expect(h.document.querySelector(".vl-drawer")).toBeNull(); expect(editor.value).toBe("");
 });
