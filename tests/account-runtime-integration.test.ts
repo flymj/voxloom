@@ -264,7 +264,13 @@ test.skipIf(!supportsRealWorkers())("real account workers: full console models a
     expect(session).toMatchObject({ operator: false, user: { userId: account.userId } });
     expect(session.agents.map((agent) => agent.agentId)).toContain(agents[index]!.agentId);
     expect(session.agents.map((agent) => agent.agentId)).not.toContain(agents[1 - index]!.agentId);
-    threads.push(await workbench(account, "/threads", "POST", { agentId: agents[index]!.agentId }) as { conversationId: string; installationId: string });
+    const thread = await workbench<{ conversationId: string; installationId: string; installationRevision: number }>(account, "/threads", "POST", { agentId: agents[index]!.agentId });
+    // This fixture qualifies each account's sandboxed conversation Runtime. New personal threads now default to private tasks,
+    // whose parent executor is covered separately; explicitly choose the conversation Runtime exercised below.
+    await workbench(account, `/conversations/${encodeURIComponent(thread.conversationId)}/task-mode`, "POST", {
+      taskMode: "conversation", expectedRevision: thread.installationRevision,
+    });
+    threads.push(thread);
   }
   // Successful authenticated gateway requests establish worker readiness even if an initial warm-up was retried.
   const workers = ownedWorkers(f.root).filter((child) => child.parent === process.pid);

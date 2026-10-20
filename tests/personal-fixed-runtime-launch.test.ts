@@ -1,6 +1,7 @@
 import { expect, test, spyOn } from "bun:test";
 import { mkdtempSync, realpathSync, rmSync, chmodSync, mkdirSync, renameSync, readdirSync, symlinkSync } from "node:fs";
 import { join } from "node:path";
+import { tmpdir } from "node:os";
 import { Database } from "bun:sqlite";
 import * as cp from "node:child_process";
 import * as fs from "node:fs";
@@ -154,7 +155,7 @@ test.skipIf(process.platform !== "darwin")("installed consumer alias drift refus
 
 
 test("fixed source linkage rejects a changed public export even when its resolver still has the original target", () => {
-  const root=realpathSync(mkdtempSync("/private/tmp/vox-fixed-export-"));
+  const root=realpathSync(mkdtempSync(join(tmpdir(), "vox-fixed-export-")));
   const packagePath=realpathSync(new URL("../node_modules/@aerie/agent-core/package.json",import.meta.url).pathname);
   const original=fs.readFileSync;
   // Read-only synthetic observation; installed files and resolver are unchanged.
