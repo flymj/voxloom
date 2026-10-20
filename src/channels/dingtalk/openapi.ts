@@ -604,7 +604,7 @@ export class DingTalkOpenApi implements DingTalkOpenApiPort {
       outTrackId: input.streamId,
       cardData: {
         cardParamMap: {
-          ...(input.settledContent === undefined ? { [input.contentKey]: input.content } : {}),
+          ...(input.settledContent === undefined || input.error || input.terminalStatus === "failed" ? { [input.contentKey]: finalContent } : {}),
           generationMeta: input.error || input.terminalStatus === "failed" ? "" : input.generationMeta ?? "",
           title: input.error || input.terminalStatus === "failed" ? "任务未完成" : finalContent.startsWith("任务已取消") ? "任务已取消"
             : finalContent.startsWith("任务未开始") ? "任务未开始"

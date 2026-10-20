@@ -157,3 +157,12 @@ test("an evicted append base recovers its complete snapshot instead of losing ea
     expect(api.updates.at(-1)).toMatchObject({content:"第一条\n第二条",full:true});
   } finally {await adapter.disconnect("c");}
 });
+
+test("failed streams persist the complete readable failure body when transport error hides streaming text", async () => {
+  const {adapter,api} = dingtalkTaskCardAdapter();
+  try {
+    await adapter.startStream({target:{connectionId:"c",conversationId:"cv",inboundTransportEventId:"l",conversationKind:"group",senderId:"u1",replyToMessageId:null},streamId:"failed",templateId:"tpl",contentKey:"content",content:"思考中",title:"思考中",feedbackEnabled:false});
+    await adapter.updateStream({connectionId:"c",streamId:"failed",operationId:"failed-final",contentKey:"content",content:"任务失败：需要重新授权",full:true,final:true,error:true});
+    expect(api.terminalPatches.at(-1)).toMatchObject({content:"任务失败：需要重新授权",flowStatus:"3",title:"任务未完成"});
+  } finally {await adapter.disconnect("c");}
+});
