@@ -242,6 +242,9 @@ test("3 streaming: SUBMITTED, WORKING, one committed artifact, COMPLETED; no par
   expect(kinds[0]).toBe("task:TASK_STATE_SUBMITTED");
   expect(kinds).toContain("status:TASK_STATE_WORKING");
   expect(kinds.at(-1)).toBe("status:TASK_STATE_COMPLETED");
+  const progress = events.filter(ev => ev.payload?.$case === "statusUpdate")
+    .map(ev => textOf(ev.payload?.$case === "statusUpdate" ? ev.payload.value.status?.message : undefined));
+  expect(progress).toContain("已开始处理本次请求。");
   const artifacts = kinds.filter(k => k.startsWith("artifact:"));
   expect(artifacts).toEqual([`artifact:${FINAL}`]);
   expect(kinds.indexOf(`artifact:${FINAL}`)).toBeLessThan(kinds.indexOf("status:TASK_STATE_COMPLETED"));

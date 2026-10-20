@@ -921,7 +921,10 @@ class Projector implements AgentExecutor {
         this.#status(c.sink, c.taskId, c.contextId, TaskState.TASK_STATE_WORKING, agentMessage(c.taskId, c.contextId, [textPart(STAGE_TEXT[event.code]), dataPart({ stage: event.code })]));
         return null;
       case "body.commit":
-        this.#artifact(c, event.outputId, event.text, committed);
+        if (event.purpose === "progress") {
+          c.lastState = TaskState.TASK_STATE_WORKING;
+          this.#status(c.sink, c.taskId, c.contextId, TaskState.TASK_STATE_WORKING, agentMessage(c.taskId, c.contextId, [textPart(event.text)]));
+        } else this.#artifact(c, event.outputId, event.text, committed);
         return null;
       case "question":
         c.lastState = TaskState.TASK_STATE_INPUT_REQUIRED;

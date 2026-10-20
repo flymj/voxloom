@@ -1475,7 +1475,7 @@ export class ChannelTaskCoordinator {
     if (terminal?.event.kind === "terminal") return terminal.event.resultOutputId;
     let outputId: string | undefined;
     for (const event of this.#loggedEvents(w)) {
-      if (event.event.kind === "body.commit" && event.event.text.trim() !== "") outputId = event.event.outputId;
+      if (event.event.kind === "body.commit" && event.event.purpose !== "progress" && event.event.text.trim() !== "") outputId = event.event.outputId;
     }
     if (outputId !== undefined || resultText === null || resultText.trim() === "") return outputId;
     const logged = await sink.writeParentEvent({ kind: "body.commit", outputId: "result", text: resultText }, { taskId: w.requestId, runRound: 0, sourceSeq: 0 });
