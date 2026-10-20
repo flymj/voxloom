@@ -24,6 +24,19 @@ describe("routine schedules", () => {
     expect(nextRoutineOccurrence(interval, now + 3_600_123)).toBe(now + 3_660_000);
   });
 
+  test("interprets local ISO seconds in the requested timezone for reminders and interval starts", () => {
+    const admittedAt = Date.parse("2026-10-20T12:44:00+08:00");
+    expect(normalizeRoutineSchedule({ kind: "once", at: "2026-10-20T15:00:00", timezone: "Asia/Shanghai" }, admittedAt))
+      .toEqual({ kind: "once", at: "2026-10-20T07:00:00.000Z", timezone: "Asia/Shanghai" });
+    expect(normalizeRoutineSchedule({ kind: "interval", everySeconds: 900, startAt: "2026-10-20T15:00:45", timezone: "Asia/Shanghai" }, admittedAt))
+      .toMatchObject({ startAt: "2026-10-20T07:00:45.000Z" });
+    expect(normalizeRoutineSchedule({ kind: "once", at: "2026-11-01T01:30:45", timezone: "America/New_York" }, now))
+      .toMatchObject({ at: "2026-11-01T05:30:45.000Z" });
+    for (const at of ["2026-02-30T12:00:00", "2026-03-08T02:30:45", "2026-10-20T15:00:60"]) {
+      expect(() => normalizeRoutineSchedule({ kind: "once", at, timezone: "America/New_York" }, now)).toThrow();
+    }
+  });
+
   test("daily and weekly respect timezone, weekdays, month and year boundaries", () => {
     const daily = normalizeRoutineSchedule({ kind: "daily", time: "09:30" }, now);
     expect(iso(nextRoutineOccurrence(daily, Date.parse("2026-12-31T01:30Z")))).toBe("2027-01-01T01:30:00.000Z");

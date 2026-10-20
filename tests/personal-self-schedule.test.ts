@@ -59,6 +59,17 @@ describe("runScheduleOperation gates", () => {
     h.store().materializeDue(at + 10);
     expect(await h.run("schedule_history", { schedule_id: created.schedule_id })).toMatchObject({ runs: [{ outcome: "pending", reason: null, request_id: null }] });
   });
+  test("a reminder with model-produced local ISO seconds returns a durable creation receipt", async () => {
+    const h = harness();
+    const created = await h.run("schedule_create", {
+      message: "下午3点提醒", schedule: { kind: "once", at: "2026-10-20T15:00:00", timezone: "Asia/Shanghai" },
+    }) as { schedule_id: string; next_run_at: string };
+    expect(created.next_run_at).toBe("2026-10-20T15:00:00+08:00");
+    expect(h.store().get(A, created.schedule_id)).toMatchObject({
+      schedule: { kind: "once", at: "2026-10-20T07:00:00.000Z", timezone: "Asia/Shanghai" },
+      nextRunAt: Date.parse("2026-10-20T07:00:00Z"),
+    });
+  });
   test("a foreign schedule id is self_unavailable for every operation and never reveals existence", async () => {
     const h = harness();
     const mine = await h.run("schedule_create", { message: "m", schedule: daily }) as { schedule_id: string };

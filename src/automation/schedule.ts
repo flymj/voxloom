@@ -54,11 +54,11 @@ function localInstant(wall: WallTime, zone: string): number | null {
   return candidates.size === 0 ? null : Math.min(...candidates);
 }
 function parseInstant(text: string, zone: string): number {
-  const local = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})$/.exec(text);
+  const local = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::([0-5]\d))?$/.exec(text);
   const offset = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::([0-5]\d)(?:\.\d{1,3})?)?(Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/.exec(text);
   const match = local ?? offset;
-  if (!match) throw new Error("instant must be ISO with offset or local YYYY-MM-DDTHH:mm");
-  const wall: WallTime = { year: Number(match[1]), month: Number(match[2]), day: Number(match[3]), hour: Number(match[4]), minute: Number(match[5]), second: offset ? Number(offset[6] ?? 0) : 0 };
+  if (!match) throw new Error("instant must be ISO with offset or local YYYY-MM-DDTHH:mm[:ss]");
+  const wall: WallTime = { year: Number(match[1]), month: Number(match[2]), day: Number(match[3]), hour: Number(match[4]), minute: Number(match[5]), second: Number(match[6] ?? 0) };
   if (!sameWall(wallTime(wallEpoch(wall), "UTC"), wall)) throw new Error("invalid calendar date or time");
   const result = local ? localInstant(wall, zone) : Date.parse(text);
   if (result === null || !Number.isFinite(result)) throw new Error("local time does not exist in timezone");
