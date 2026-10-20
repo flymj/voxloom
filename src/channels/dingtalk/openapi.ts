@@ -69,6 +69,8 @@ export interface DingTalkStreamCreate {
 }
 
 export interface DingTalkStreamUpdate {
+  /** Complete body already written by this stream; terminal metadata must not replay it. */
+  settledContent?: string;
   accessToken: string;
   streamId: string;
   operationId: string;
@@ -597,16 +599,17 @@ export class DingTalkOpenApi implements DingTalkOpenApiPort {
     // which the streaming endpoint does not drive; persist the terminal state
     // explicitly once the stream finalizes. Render the finalized body even for errors: status 5
     // in installed templates hides it behind a fixed legacy code-review failure message.
+    const finalContent = input.settledContent ?? input.content;
     const settled = await this.#put("/v1.0/card/instances", input.accessToken, {
       outTrackId: input.streamId,
       cardData: {
         cardParamMap: {
-          [input.contentKey]: input.content,
+          ...(input.settledContent === undefined ? { [input.contentKey]: input.content } : {}),
           generationMeta: input.error || input.terminalStatus === "failed" ? "" : input.generationMeta ?? "",
-          title: input.error || input.terminalStatus === "failed" ? "任务未完成" : input.content.startsWith("任务已取消") ? "任务已取消"
-            : input.content.startsWith("任务未开始") ? "任务未开始"
-            : input.content.startsWith("本轮运行已结束") ? "本轮运行已结束"
-            : input.content.startsWith("任务已完成") ? "任务已完成" : "任务已结束",
+          title: input.error || input.terminalStatus === "failed" ? "任务未完成" : finalContent.startsWith("任务已取消") ? "任务已取消"
+            : finalContent.startsWith("任务未开始") ? "任务未开始"
+            : finalContent.startsWith("本轮运行已结束") ? "本轮运行已结束"
+            : finalContent.startsWith("任务已完成") ? "任务已完成" : "任务已结束",
           flowStatus: "3",
           ...aiCardLayoutParams(input.contentKey),
           ...loopArrayParam(input.attachments),

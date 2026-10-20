@@ -487,6 +487,13 @@ function streamMediaSignature(attachments: readonly string[]): string {
   return JSON.stringify(attachments);
 }
 
+// Eviction only removes an optimization: the next update recovers with a snapshot.
+function rememberTaskStreamValue<T>(cache: Map<string, T>, key: string, value: T): void {
+  cache.delete(key);
+  cache.set(key, value);
+  while (cache.size > 128) cache.delete(cache.keys().next().value!);
+}
+
 function mergeTaskContent(previous: string | null, input: StreamUpdate, maxChars: number): string {
   const merged = previous === null || input.full ? input.content : previous + input.content;
   if (merged.length > maxChars) {
@@ -520,6 +527,9 @@ export class DingTalkAdapter implements ChannelAdapter {
   readonly #taskStreams = new Map<string, string>();
   readonly #taskUpdateAt = new Map<string, number>();
   readonly #taskPending = new Map<string, StreamUpdate>();
+  // Only acknowledged provider snapshots are a safe base for incremental updates.
+  readonly #taskContent = new Map<string, string>();
+  readonly #taskAttempt = new Map<string, { operationId: string; snapshot: string; content: string; full: boolean }>();
   readonly #taskCardVerdict: TaskCardVerdict | null;
   readonly #streams: TaskStreamReceiptStore | null;
 
@@ -672,6 +682,12 @@ export class DingTalkAdapter implements ChannelAdapter {
     }
     for (const key of this.#taskUpdateAt.keys()) {
       if (key.startsWith(prefix)) this.#taskUpdateAt.delete(key);
+    }
+    for (const key of this.#taskAttempt.keys()) {
+      if (key.startsWith(prefix)) this.#taskAttempt.delete(key);
+    }
+    for (const key of this.#taskContent.keys()) {
+      if (key.startsWith(prefix)) this.#taskContent.delete(key);
     }
     for (const key of this.#taskPending.keys()) {
       if (key.startsWith(prefix)) this.#taskPending.delete(key);
@@ -993,7 +1009,7 @@ export class DingTalkAdapter implements ChannelAdapter {
     const accessToken = await this.#accessToken(input.target.connectionId, state);
     try {
       this.#assertStreamDelivery(input.streamId);
-      await createTaskCard.call(this.#openApi, {
+      const created = await createTaskCard.call(this.#openApi, {
         accessToken,
         streamId: input.streamId,
         templateId,
@@ -1011,6 +1027,7 @@ export class DingTalkAdapter implements ChannelAdapter {
         robotCode: state.connection.robotCode,
         ...(input.target.conversationKind === "group" ? { groupConversationId: input.target.conversationId } : {}),
       });
+      if (created.created) rememberTaskStreamValue(this.#taskContent, streamKey, input.content);
     } catch (error) {
       if (error instanceof ChannelSendError) throw error;
       throw new ChannelSendError(
@@ -1053,15 +1070,33 @@ export class DingTalkAdapter implements ChannelAdapter {
     const accessToken = await this.#accessToken(input.connectionId, state);
     await this.#withStreamLock(streamKey, async () => {
       this.#assertSameConnection(input.connectionId, state);
+      const acknowledged = this.#taskContent.get(streamKey);
+      if (input.full && !input.final && acknowledged === content && !input.attachments?.length) return;
+      // A prefix extension can append without replaying the existing Markdown.
+      // A rolling-window eviction, replacement or restart needs a complete snapshot.
+      const append = input.full && acknowledged !== undefined && content.startsWith(acknowledged);
+      const previousAttempt = this.#taskAttempt.get(streamKey);
+      const attempt = input.full && previousAttempt?.operationId === input.operationId && previousAttempt.snapshot === content
+        ? previousAttempt
+        : { operationId: input.operationId, snapshot: content, content: append ? content.slice(acknowledged.length) : content, full: append ? false : input.full };
+      // Keep the exact request across partial success (stream accepted, metadata failed).
+      // The provider's operation ID must never be retried with a different delta.
+      if (input.full) rememberTaskStreamValue(this.#taskAttempt, streamKey, attempt);
+      else this.#taskAttempt.delete(streamKey);
+      this.#taskContent.delete(streamKey);
       try {
         this.#assertStreamDelivery(input.streamId);
         await this.#openApi.updateStream({
           accessToken,
           ...input,
-          content,
+          content: attempt.content,
+          full: attempt.full,
+          ...(input.full && input.final ? { settledContent: content } : {}),
           attachments: input.attachments ?? [],
         });
+        if (input.full && !input.final) rememberTaskStreamValue(this.#taskContent, streamKey, content);
       } catch (error) {
+        // An ambiguous append failure must recover with a snapshot, never append twice.
         throw new Error(this.#redactError(error, state, [accessToken]));
       }
     });
