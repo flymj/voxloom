@@ -125,7 +125,9 @@ export function registryContinuitySnapshot(
     `).all() as AgentContinuityRow[];
     const webAccessProjection = tableHasColumn(db, "installations", "web_access")
       ? "web_access"
-      : "'inherit' AS web_access";
+      : tableHasColumn(db, "installations", "web_access_enabled")
+        ? "CASE WHEN web_access_enabled=0 THEN 'off' ELSE 'inherit' END AS web_access"
+        : "'inherit' AS web_access";
     const runPolicyProjection = tableHasColumn(db, "installations", "run_policy_json")
       ? "run_policy_json" : `'${JSON.stringify(normalizeRunPolicy(undefined))}' AS run_policy_json`;
     const taskModeProjection = tableHasColumn(db, "installations", "task_mode")

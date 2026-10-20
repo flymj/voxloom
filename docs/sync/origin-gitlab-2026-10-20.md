@@ -24,7 +24,7 @@ Refresh the generated Console and Workbench IME bundles with Bun 1.3.14 against 
 
 Deployment retains existing configuration and credentials, backs up SQLite state before migration, updates the embedded Runtime source to the verified revision, and restarts serve, Console and the local executor together. The independent PZone installation and optional external Aerie installation are outside this update. Verify binary provenance, service health and registry continuity after replacement. Preserve unrelated local and remote source changes.
 
-The October 18 document and prior JSON checkpoint remain historical evidence of that narrower request. The current JSON checkpoint records the October 20 authorization and the reconciled, byte-identical code tips `3734bc85` (Origin) and `691f433e` (GitLab), before this shared audit-only update. Future incremental reviews start after those two pinned commits; later test/document-only commits are cherry-picked to both lines.
+The October 18 document and prior JSON checkpoint remain historical evidence of that narrower request. The current JSON checkpoint records the October 20 authorization and the reconciled, byte-identical code tips `c8a769b5` (Origin) and `930035a1` (GitLab), before the final deployment-tool compatibility fix. Future incremental reviews start after those two pinned commits; later test/document-only commits are cherry-picked to both lines.
 
 ## Verification repairs
 
@@ -39,3 +39,9 @@ The Console schedule-view fixture needed the same canonical temporary-path corre
 A default macOS full-suite scan and an unchanged standalone replay observed the existing relocated compiled-supervision fixture exit before producing native facts (`CLEANUP_PENDING`). Earlier scans of the same fixture passed; an enriched diagnostic with the same compiled harness/import graph passed source and compiled variants (68 assertions), and five further executions of that diagnostic artifact completed with confirmed cleanup. October 18 logs also record a prior startup failure and later passing replay. These observations do not establish the current root cause. No readiness condition, 5-second startup bound, 300-ms grace or 15-second fixture lifetime is relaxed.
 
 The final complete release qualification uses Bun's bounded per-test retry (`bun test --retry 1`), followed by the same typechecks, compiled smoke and all-feature build as `bun run verify`. A retry re-executes the original assertions; it does not skip the process-safety test. Actual final totals and any retries are retained in the execution receipt.
+
+## Deployment continuity compatibility
+
+The server still used registry schema 67: 16 installations had legacy web access disabled and 13 followed the operator setting. Schema 68 faithfully maps those values to `off` and `inherit`. The deployment snapshot previously treated a missing new column as `inherit` for every row, so it falsely rejected the correct upgrade and rolled back. The snapshot now reads `web_access_enabled` when `web_access` is absent; exact before/after digest equality remains required. A two-value schema-67 regression pins both the effective setting and identical digest through migration. This helper is used by deployment scripts and tests, not the shipped CLI. No migration or permission boundary is changed.
+
+The final complete CI-shard run covered all 666 original test files exactly once: 10,514 passed, 4 skipped, 5 TODO, zero failed attempts and no retries used. The deployment-helper follow-up has its own focused registry/migration verification and typecheck, followed by fresh compiled artifacts and smoke verification.

@@ -4,13 +4,13 @@
   "gitlab": {
     "remote": "alibaba",
     "branch": "master",
-    "baselineRevision": "691f433e93f97734a3ddd962d25d823cd9cffe93",
+    "baselineRevision": "930035a18036a1c70cf92c942e63e61264044be8",
     "semanticSource": "0fddf6893703cabbe704665b38442ec2bfe1ac84"
   },
   "origin": {
     "remote": "origin",
     "branch": "main",
-    "inputRevision": "3734bc85221adf2f55815151094b961a6402c7ff",
+    "inputRevision": "c8a769b5378b57f1d668f85f0e2c904189e6c5a6",
     "testRepairRevision": "acd1fa9c43d01b1244821ef589f376dae3fbd1ae",
     "semanticPortRevision": "ede9c98a0d4ab2e5216f290f66d84d88d8bba817",
     "comparisonAnchor": "first commit recording this October 20 checkpoint",
