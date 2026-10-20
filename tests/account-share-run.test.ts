@@ -5,6 +5,7 @@ import { preparePluginResources } from "../src/executor/plugin-resources.ts";
 // Only the provider driver is a recording double (see tests/helpers/shared-plugin-world.ts); the legacy "run the whole task as the source
 // account" path (#handleShared / delegatedPolicy / capabilitySource) no longer exists.
 import { afterEach, describe, expect, test } from "bun:test";
+import { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
 import { existsSync, writeFileSync, mkdtempSync, realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -475,8 +476,12 @@ describe("the installation rides on the task (R6-3 gap from R6-2)", () => {
   test("source_json records {installationId, hostAccountId}", async () => {
     const w = await sharedPluginWorld(cleanups);
     const requestId = await open(w);
-    const request = (await w.service.task(MEMBER, requestId)).request;
-    expect(request.source.installation).toEqual({ installationId: w.installation().installationId, hostAccountId: PLATFORM_OWNER_ACCOUNT_ID });
+    const db = new Database(join(w.root, "control/personal-tools.sqlite"), { readonly: true });
+    let source: { installation?: unknown };
+    try { source = JSON.parse((db.query("SELECT source_json FROM personal_requests WHERE request_id=?").get(requestId) as { source_json: string }).source_json); }
+    finally { db.close(); }
+    expect((await w.service.task(MEMBER, requestId)).request.source.installation).toBeUndefined();
+    expect(source.installation).toEqual({ installationId: w.installation().installationId, hostAccountId: PLATFORM_OWNER_ACCOUNT_ID });
   });
 
   test("a self task admitted while the executor was down starts after a restart with its shared plugin layer rebuilt from the stored row alone", async () => {
