@@ -995,12 +995,17 @@ export class AccountStore {
     return guarded(() => {
       identifier(userId); identifier(linkId);
       if (this.getUser(userId)?.enabled !== true) return false;
+      const bindings = this.dingtalkBindings().status(userId).bindings;
+      const currentLink = this.loginLink(linkId);
+      if (currentLink?.userId === userId && currentLink.purpose === "link_existing" && currentLink.usedAt !== null
+        && this.hasPassword(userId) && bindings.some(binding => binding.kind === "linked"
+          && binding.identity.clientId === currentLink.identity.clientId && binding.identity.corpId === currentLink.identity.corpId
+          && binding.identity.subjectId === currentLink.identity.subjectId)) return true;
       const histories = this.db.query(`SELECT identities_json FROM account_linked_history h
         WHERE h.target_user_id=? AND (h.link_id=? OR EXISTS (
           SELECT 1 FROM account_audit a WHERE a.user_id=h.source_user_id
             AND a.event='login_link.used' AND json_extract(a.detail_json,'$.purpose')='link_existing'
             AND json_extract(a.detail_json,'$.link_id')=?))`).all(userId, linkId, linkId) as Array<{ identities_json: string }>;
-      const bindings = this.dingtalkBindings().status(userId).bindings;
       return histories.some(row => (JSON.parse(row.identities_json) as LoginLinkIdentity[]).length > 0
         && (JSON.parse(row.identities_json) as LoginLinkIdentity[]).every(identity =>
         bindings.some(binding => binding.identity.clientId === identity.clientId

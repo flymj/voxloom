@@ -393,3 +393,13 @@ test("completed binding is recognized through an older consumed link without rep
   expect(await (await f.http.handle(get(f.cookie)))!.json()).toEqual({ linked: false });
   expect((await f.http.handle(f.link({ linkId: used.linkId })))!.status).toBe(401);
 });
+
+test("a fresh binding link issued to the already linked password account confirms its current identity", async () => {
+  const f = await linkExistingFixture({ noHook: true });
+  f.store.linkExistingAccount({ linkId: f.linkId, targetUserId: f.existing.userId, hasData: true });
+  const now = Date.now() + 31_000;
+  const issued = f.store.issueLoginLink({ userId: f.existing.userId, purpose: "link_existing", identity: f.identity, now });
+  const used = f.store.consumeLoginLink(issued.token, { now: now + 1 });
+  expect(await (await f.http.handle(request(`dingtalk/link-existing?linkId=${used.linkId}`, undefined, f.cookie)))!.json()).toEqual({ linked: true, username: "alice" });
+  expect(await (await f.http.handle(f.link({ linkId: used.linkId })))!.json()).toMatchObject({ linked: true, alreadyLinked: true });
+});
