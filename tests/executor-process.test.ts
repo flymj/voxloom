@@ -427,6 +427,79 @@ describe("agent-executor private sessions", () => {
     expect(second).toContain("persisted-text");
   }, 240_000);
 
+  test("adopting a legacy writer workspace preserves its existing conversation through scoped restart", async () => {
+    const token = "legacy-conversation-token-9f21c7";
+    const f = await fixture({ script: [], bySession: {
+      "MIGRATION-TEACH": [WRITE("baseline.txt", "legacy-baseline-without-conversation-token")],
+      "MIGRATION-RECALL": [READFILE("baseline.txt")],
+      "MIGRATION-RESTART": [READFILE("baseline.txt")],
+    } });
+    const workspace = { version: 1 as const, accountId: "migration-account", agentOwnerId: "migration-owner", agentId: "migration-agent", contextKey: "9".repeat(64) };
+    const sessionRecord = () => {
+      const data = JSON.parse(readFileSync(join(f.root, "runtime", "executor-sessions.json"), "utf8")) as {
+        sessions: Array<{ sessionScopeId: string; runtimeSessionId: string; repositoryRootDigest: string; generation: number }>;
+      };
+      const saved = data.sessions.find(row => row.sessionScopeId === `executor:s:${KEY_A}`);
+      expect(saved).toBeDefined();
+      return { runtimeSessionId: saved!.runtimeSessionId, repositoryRootDigest: saved!.repositoryRootDigest, generation: saved!.generation };
+    };
+    expect((await run(f, `MIGRATION-TEACH Remember this conversation token: ${token}`, KEY_A)).final.status).toBe("completed");
+    const legacy = sessionRecord();
+    const adopted = await f.server.dispatchRun({ input: f.input({ message: "MIGRATION-RECALL Recall the token from our earlier conversation.", ...writeCaps }), personal: f.personal(), session: { key: KEY_A }, workspace });
+    expect((await finalOf(f, adopted.runRef)).status).toBe("completed");
+    const afterAdoption = sessionRecord(), adoptionMessages = lastRequestText(f);
+    await f.restart();
+    const restarted = await f.server.dispatchRun({ input: f.input({ message: "MIGRATION-RESTART Recall the original conversation token again.", ...writeCaps }), personal: f.personal(), session: { key: KEY_A }, workspace });
+    expect((await finalOf(f, restarted.runRef)).status).toBe("completed");
+    const afterRestart = sessionRecord(), restartedMessages = lastRequestText(f);
+    expect(readFileSync(join(f.root, "workspaces", "personal", `s-${KEY_A}`, "baseline.txt"), "utf8")).toBe("legacy-baseline-without-conversation-token");
+    expect(adoptionMessages).toContain("legacy-baseline-without-conversation-token");
+    expect(restartedMessages).toContain("legacy-baseline-without-conversation-token");
+    // The secret exists only in the original user message, never in a workspace file or later prompt.
+    expect(adoptionMessages).toContain(token);
+    expect(restartedMessages).toContain(token);
+    expect(afterAdoption).toEqual(legacy);
+    expect(afterRestart).toEqual(legacy);
+  }, 240_000);
+
+  test("adopting a legacy read-only workspace preserves its relative files and conversation through scoped restart", async () => {
+    const token = "legacy-read-conversation-token-7c681d", baseline = "legacy-read-baseline-ea9342";
+    const f = await fixture({ script: [], bySession: {
+      "READ-MIGRATION-TEACH": [READFILE("baseline.txt")],
+      "READ-MIGRATION-RECALL": [READFILE("baseline.txt")],
+      "READ-MIGRATION-RESTART": [READFILE("baseline.txt")],
+    } });
+    const oldRoot = join(f.root, "workspaces", "personal", `s-${KEY_A}`, "runtime-root");
+    mkdirSync(oldRoot, { recursive: true });
+    writeFileSync(join(oldRoot, "baseline.txt"), baseline);
+    const workspace = { version: 1 as const, accountId: "read-migration-account", agentOwnerId: "migration-owner", agentId: "migration-agent", contextKey: "8".repeat(64) };
+    const sessionId = () => {
+      const data = JSON.parse(readFileSync(join(f.root, "runtime", "executor-sessions.json"), "utf8")) as {
+        sessions: Array<{ sessionScopeId: string; runtimeSessionId: string }>;
+      };
+      return data.sessions.find(row => row.sessionScopeId === `executor:s:${KEY_A}`)!.runtimeSessionId;
+    };
+    const dispatch = async (message: string, scoped: boolean) => {
+      const started = await f.server.dispatchRun({ input: f.input({ message, requestedCapabilities: ["read"] }), personal: f.personal(), session: { key: KEY_A }, ...(scoped ? { workspace } : {}) });
+      expect((await finalOf(f, started.runRef)).status).toBe("completed");
+      return { sessionId: sessionId(), messages: lastRequestText(f) };
+    };
+    const legacy = await dispatch(`READ-MIGRATION-TEACH Remember this conversation token: ${token}`, false);
+    expect(legacy.messages).toContain(baseline);
+    const adopted = await dispatch("READ-MIGRATION-RECALL Recall the earlier token and read the same relative baseline.txt.", true);
+    await f.restart();
+    const restarted = await dispatch("READ-MIGRATION-RESTART Recall the original token and read the same relative baseline.txt.", true);
+    expect(readFileSync(join(oldRoot, "baseline.txt"), "utf8")).toBe(baseline);
+    expect({
+      adoptedSessionId: adopted.sessionId, restartedSessionId: restarted.sessionId,
+      adoptedConversation: adopted.messages.includes(token), restartedConversation: restarted.messages.includes(token),
+      adoptedRelativeBaseline: adopted.messages.includes(baseline), restartedRelativeBaseline: restarted.messages.includes(baseline),
+    }).toEqual({
+      adoptedSessionId: legacy.sessionId, restartedSessionId: legacy.sessionId,
+      adoptedConversation: true, restartedConversation: true, adoptedRelativeBaseline: true, restartedRelativeBaseline: true,
+    });
+  }, 240_000);
+
   test("a second dispatch on a key whose run is parked on a question is refused and the first run is unaffected", async () => {
     const f = await fixture({ script: [], bySession: { "MARK-ASK": [{ tool: "ask", args: { prompt: "Which project?" } }], "MARK-BUSY": [] } });
     const input = f.input({ message: "MARK-ASK", ...writeCaps });

@@ -26,6 +26,30 @@ test("adopts legacy session directory in place and rejects conflicting owner", (
   expect(() => store.resolve(scope({ accountId: "other" }), "b".repeat(64))).toThrow("workspace_binding_conflict");
   expect(() => store.adopt(scope(), join(dir, "workspaces", "personal", "different"))).toThrow(); store.close();
 });
+test("trusted legacy read-only adoption binds the existing effective child root in place", () => {
+  const dir = root(), key = "c".repeat(64), legacy = join(dir, "workspaces", "personal", `s-${key}`), child = join(legacy, "runtime-root");
+  mkdirSync(child, { recursive: true }); writeFileSync(join(child, "baseline.txt"), "preserved");
+  let store = new ExecutorWorkspaceBindings(dir);
+  expect(store.resolve(scope(), key, { legacyReadOnly: true }).path).toBe(child);
+  store.close(); store = new ExecutorWorkspaceBindings(dir);
+  expect(store.resolve(scope(), key, { legacyReadOnly: true }).path).toBe(child);
+  expect(readFileSync(join(child, "baseline.txt"), "utf8")).toBe("preserved"); store.close();
+});
+test("trusted legacy read-only adoption rejects missing child, symlinks and contradictory ownership", () => {
+  const dir = root(), key = "d".repeat(64), legacy = join(dir, "workspaces", "personal", `s-${key}`), child = join(legacy, "runtime-root");
+  mkdirSync(legacy, { recursive: true }); const store = new ExecutorWorkspaceBindings(dir);
+  expect(() => store.resolve(scope(), key, { legacyReadOnly: true })).toThrow("workspace_binding_missing");
+  expect(existsSync(child)).toBe(false);
+  symlinkSync(root(), child);
+  expect(() => store.resolve(scope(), key, { legacyReadOnly: true })).toThrow("workspace_binding_invalid");
+  rmSync(child); mkdirSync(child);
+  store.adopt(scope(), legacy);
+  expect(() => store.resolve(scope(), key, { legacyReadOnly: true })).toThrow("workspace_binding_conflict");
+  expect(store.resolve(scope()).path).toBe(legacy);
+  expect(() => store.resolve(scope({ accountId: "other" }), key, { legacyReadOnly: true })).toThrow("workspace_binding_conflict");
+  expect(() => store.resolve(scope(), undefined, { legacyReadOnly: true })).toThrow("workspace_binding_invalid");
+  store.close();
+});
 test("operator adoption is restricted to executor workspaces and rejects symlink ancestors", () => {
   const dir = root(); const store = new ExecutorWorkspaceBindings(dir); const outside = root();
   expect(() => store.adopt(scope(), outside)).toThrow("workspace_binding_invalid");

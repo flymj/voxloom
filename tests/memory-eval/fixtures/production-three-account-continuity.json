@@ -1,0 +1,105 @@
+{
+  "version": 1,
+  "provenance": "Synthetic reconstruction of read-only production structure; no production identifiers, hashes or memory text.",
+  "accounts": [
+    {
+      "id": "account-a",
+      "ownedAgents": 0,
+      "usesSharedAgent": true,
+      "directScope": "direct-a",
+      "canonicalPersonalStoreExists": false
+    },
+    {
+      "id": "account-b",
+      "linkedSource": "account-b-old",
+      "ownedAgents": 2,
+      "usesSharedAgent": true,
+      "directScope": "direct-b",
+      "canonicalPersonalStoreExists": false
+    },
+    {
+      "id": "account-c",
+      "ownedAgents": 1,
+      "usesSharedAgent": true,
+      "directScope": "direct-c",
+      "canonicalPersonalStoreExists": false
+    }
+  ],
+  "scopes": [
+    {
+      "id": "direct-a",
+      "kind": "direct",
+      "pending": 2,
+      "active": 0,
+      "forgotten": 0,
+      "rejected": 0,
+      "tombstones": 0
+    },
+    {
+      "id": "direct-b",
+      "kind": "direct",
+      "pending": 0,
+      "active": 0,
+      "forgotten": 0,
+      "rejected": 0,
+      "tombstones": 0
+    },
+    {
+      "id": "direct-c",
+      "kind": "direct",
+      "pending": 5,
+      "active": 3,
+      "forgotten": 7,
+      "rejected": 1,
+      "tombstones": 1
+    },
+    {
+      "id": "observed-group-a",
+      "kind": "group",
+      "pending": 5,
+      "active": 2,
+      "forgotten": 0,
+      "rejected": 0,
+      "tombstones": 0
+    },
+    {
+      "id": "shared-group-b-c",
+      "kind": "group",
+      "pending": 14,
+      "active": 4,
+      "forgotten": 16,
+      "rejected": 0,
+      "tombstones": 0
+    },
+    {
+      "id": "historical-mixed-tiers",
+      "kind": "group",
+      "pending": 2,
+      "active": 4,
+      "forgotten": 0,
+      "rejected": 0,
+      "tombstones": 0,
+      "activeTiers": [
+        "confirmed",
+        "legacy_auto",
+        "observation",
+        "confirmed"
+      ],
+      "expiredPending": 2,
+      "expiredActive": 1,
+      "syntheticExtension": true,
+      "note": "Observed tiers and two expired pending rows are combined for coverage. The expired active row is a synthetic boundary control; production active rows were not expired."
+    }
+  ],
+  "sharedReferences": {
+    "account-b": "shared-group-b-c",
+    "account-c": "shared-group-b-c"
+  },
+  "constraints": [
+    "Legacy direct installation stores have group governance and no personal marker.",
+    "A shared group store is one resource even when two accounts participated.",
+    "Historical participation alone does not grant personal ownership or access.",
+    "Forgotten and rejected rows must never become active after reopening or workspace adoption.",
+    "Linked source and canonical account memory identities remain distinct; history access is not a credential or memory merge."
+  ]
+}
