@@ -28,12 +28,23 @@ export class ExecutorWorkspaceBindings {
     this.#db.exec("PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS workspace_bindings (scope_id TEXT PRIMARY KEY, physical_path TEXT NOT NULL UNIQUE, origin TEXT NOT NULL, created_at INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS blocked_workspaces (scope_id TEXT PRIMARY KEY, reason TEXT NOT NULL)");
   }
   close(): void { this.#db.close(); }
-  resolve(scope: ExecutorWorkspaceScope, legacySessionKey?: string | null): ExecutorWorkspaceBinding {
+  resolve(scope: ExecutorWorkspaceScope, legacySessionKey?: string | null, options: { legacyReadOnly?: boolean } = {}): ExecutorWorkspaceBinding {
     const id = identity(scope);
     const blocked = this.#db.query<{ reason: string }, [string]>("SELECT reason FROM blocked_workspaces WHERE scope_id=?").get(id);
     if (blocked) throw Error(blocked.reason);
+    // Host-proven legacy read sessions used this child as their actual file root.
+    // Never reinterpret an already owned parent or bootstrap a missing baseline.
+    let legacyReadRoot: string | null = null;
+    if (options.legacyReadOnly) {
+      if (legacySessionKey == null || !/^[a-f0-9]{32,64}$/.test(legacySessionKey)) throw Error("workspace_binding_invalid");
+      legacyReadRoot = join(this.#root, "workspaces", "personal", `s-${legacySessionKey}`, "runtime-root");
+    }
     const existing = this.#row(id);
-    if (existing) { this.#assertDirectory(existing.physical_path, true); return this.#result(id, existing.physical_path); }
+    if (existing) {
+      if (legacyReadRoot !== null && existing.physical_path !== legacyReadRoot) throw Error("workspace_binding_conflict");
+      this.#assertDirectory(existing.physical_path, true); return this.#result(id, existing.physical_path);
+    }
+    if (legacyReadRoot !== null) { this.#assertDirectory(legacyReadRoot, true); return this.adopt(scope, legacyReadRoot); }
     if (legacySessionKey != null) {
       if (!/^[a-f0-9]{32,64}$/.test(legacySessionKey)) throw Error("workspace_binding_invalid");
       const legacy = join(this.#root, "workspaces", "personal", `s-${legacySessionKey}`);

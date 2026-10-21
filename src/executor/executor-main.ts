@@ -51,7 +51,7 @@ import { materializePluginCliBin } from "./native-cli-process.ts";
  * every other run is forced to [read] with the allocation root.
  */
 import { chmodSync, lstatSync, mkdirSync, realpathSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { dirname, join } from "node:path";
 import type { GeneralPersonalToolsRequest, GeneralPersonalToolsRunRef } from "@aerie/agent-core/general-personal-tools";
 import { preparePersonalActionPolicy } from "@aerie/agent-core/general-personal-tools";
@@ -314,6 +314,7 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
     const paths = resolvePaths(args["--data-dir"], {});
     mkdirSync(paths.workspacesDir, { recursive: true, mode: 0o700 });
     workspaceBindings = new ExecutorWorkspaceBindings(paths.root);
+    const sessionStore = new ExecutorSessionStore(join(paths.runtimeDataDir, "executor-sessions.json"));
 
     let channel: LinkChannel | null = null;
     const runs = new Map<string, RunRecord>();
@@ -578,7 +579,14 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
       }
       // A session key (dispatch-level only) selects a stable directory/scope; otherwise everything is per run.
       const leaf = record.sessionKey === null ? record.runRef : `s-${record.sessionKey}`;
-      const binding = record.workspace === null ? null : workspaceBindings!.resolve(record.workspace, record.sessionKey);
+      const priorSession = record.sessionKey === null ? null : sessionStore.getRuntimeSession(`${DURABLE_SESSION_PREFIX}${record.sessionKey}`);
+      const digest = (text: string) => `sha256:${createHash("sha256").update(text).digest("hex")}`;
+      const legacyReadRoot = join(paths.workspacesDir, "personal", leaf, "runtime-root");
+      let canonicalLegacyReadRoot = legacyReadRoot;
+      try { canonicalLegacyReadRoot = realpathSync(legacyReadRoot); } catch { /* Missing proven legacy state must fail closed in resolve. */ }
+      const legacyReadOnly = priorSession !== null && priorSession.requestedCapabilitiesDigest === digest(JSON.stringify(["read"])) &&
+        [legacyReadRoot, canonicalLegacyReadRoot].some(root => priorSession.repositoryRootDigest === digest(root));
+      const binding = record.workspace === null ? null : workspaceBindings!.resolve(record.workspace, record.sessionKey, { legacyReadOnly });
       const dir = binding?.path ?? join(paths.workspacesDir, record.kind, leaf);
       mkdirSync(dir, { recursive: true, mode: 0o700 });
       const st = lstatSync(dir);
@@ -605,8 +613,7 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
       record.workspaceDir = wantsWrite || binding !== null ? selectedRoot : join(dir, "runtime-root");
       record.workspaceWrite = wantsWrite;
       record.workspaceActive = true;
-      if (!wantsWrite && binding !== null) return { ...base, requestedCapabilities: ["read"], repositoryRoot: realpathSync(dir),
-        defaultRepositoryId: binding.workspaceId, repositories: [{ repositoryId: binding.workspaceId, rootPath: realpathSync(dir), accessMode: "read_only" }] } as unknown as GenericRunInput;
+      if (!wantsWrite && binding !== null) return { ...base, requestedCapabilities: ["read"], repositoryRoot: realpathSync(dir) } as unknown as GenericRunInput;
       if (!wantsWrite) return { ...base, requestedCapabilities: ["read"], workspaceRoot: dir } as unknown as GenericRunInput;
       return { ...base, requestedCapabilities: ["read", "write"], repositoryRoot: realpathSync(dir) } as unknown as GenericRunInput;
     };
@@ -941,7 +948,7 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
     try {
       host = await bindRuntimeProxyEnvironment(relay, () => RuntimeHost.start({
         gitCredentialPolicy: true,
-        paths, sessionStore: new ExecutorSessionStore(join(paths.runtimeDataDir, "executor-sessions.json")), personalExecution: portProxy, generalPersonalTools: hook,
+        paths, sessionStore, personalExecution: portProxy, generalPersonalTools: hook,
         hostCapabilities: [machineProvider, selfProvider, agentCallProvider, agentArtifactProvider], hostSkillManagement: skillsPort, hostProcessPath,
       }));
     } catch (error) { hostReady.reject(error); throw error; }

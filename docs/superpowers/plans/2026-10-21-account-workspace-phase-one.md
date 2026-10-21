@@ -64,3 +64,14 @@ Files: src/accounts/personal-tools/workspace-scope.ts, service.ts, tests; regist
 
 - Fresh file-dependency installs require the existing Runtime fixture layout: `node_modules/@aerie/migration_fixtures` points to the pinned Runtime migration_fixtures directory. This is dependency setup, not a product source change.
 - A dispatch start timeout retains the workspace fence and private model registration until actual Runtime settlement; late starts cancel the exact original run.
+
+## Local-only continuity follow-up
+
+- The production rollout is paused at the user's request. Keep production services on their original binary. Collect source evidence read-only; install and test follow-up changes on the local machine only.
+- Rebuild migration decisions from the alias-only production fixtures. Do not reuse the initial operator cutover proposal: creator reports and repository caches are not proof of a valid monitor cursor, and a valid external state file is not proof that an installed Skill points to it.
+- Preserve exhausted once schedules, deleted schedules, occurrence keys, delivery receipts, revisions and destinations exactly. `enabled` alone does not mean a schedule has a future occurrence; migration must never resume exhausted schedules.
+- Preserve shared group memory as one installation-owned resource. Participation and nullable historical Agent provenance do not establish personal ownership. Retain pending, active, forgotten, rejected, expiration and tombstone state without cloning a shared group into private stores.
+- Retain linked-source ownership; history visibility does not move old requests, credentials or file roots into the canonical account's namespace.
+- Before adopting a legacy directory, verify the effective Runtime root and session. A legacy read-only allocation used its `runtime-root` child; adopting its parent loses relative file and transcript visibility even when the bytes still exist. Use the host-persisted session digest to adopt the exact existing child and refuse contradictory bindings.
+- Admission authority needs an independent check. A platform Agent reachable through a channel binding is not automatically granted to personal task-page schedules. File migration must not invent such a grant.
+- Synthetic local cases cover observed schedule shapes, cursor schemas, shared memory lifecycle, linking history and the read/write upgrade boundary. They contain no real identity IDs, private paths, prompts or memory bodies. Private operator reports remain outside this repository.
