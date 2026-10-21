@@ -1,3 +1,4 @@
+import { persistedCodingStore } from "../coding/historical-workspace.ts";
 import { installationSkillChoices } from "../conversations/skill-choices.ts";
 import { normalizeRunPolicy, type InstallationRunPolicy } from "../conversations/run-policy.ts";
 import type { InstallationWebAccess } from "../web/resolve-web-access.ts";
@@ -2809,8 +2810,8 @@ export class AdminService {
       return { total: states.length, states: counts };
     }
     const installation = this.installation(input.installationId);
-    const store = this.#workspaces.open(installation);
-    const tasks = store
+    const stores = this.#registry.listInstallationWorkspaces(installation.installationId).map(identity => this.#workspaces.open(identity));
+    const tasks = stores.flatMap(store => store
       .listCodingTasks()
       .filter((task) => input.state === null || task.status === input.state)
       .map((task) => ({
@@ -2828,12 +2829,12 @@ export class AdminService {
         startedAt: task.startedAt,
         completedAt: task.completedAt,
         updatedAt: task.updatedAt,
-      }));
+      })));
     return { installationId: input.installationId, tasks };
   }
 
   taskDetail(taskId: string) {
-    const context = this.#taskContext(taskId);
+    const context = this.#taskContext(taskId, true);
     const logicalTask = context.store.getLogicalCodingTask(taskId);
     const attempts = logicalTask === null
       ? []
@@ -3287,11 +3288,13 @@ export class AdminService {
     return this.#qcaReadiness;
   }
 
-  #taskContext(taskId: string) {
+  #taskContext(taskId: string, allowArchived = false) {
     const schedule = this.#registry.getCodingTaskSchedule(taskId) ??
       notFound("Coding task");
     const installation = this.installation(schedule.installationId);
-    const store = this.#workspaces.open(installation);
+    const store = persistedCodingStore(this.#registry, this.#workspaces, installation.installationId,
+      candidate => candidate.getCodingTask(taskId) !== null) ?? notFound("Coding task");
+    if (!allowArchived && store.identity().workspaceId !== installation.workspaceId) throw new Error("binding_changed");
     const task = store.getCodingTask(taskId) ?? notFound("Coding task");
     if (task.installationId !== installation.installationId) {
       throw new Error("coding task installation mismatch");

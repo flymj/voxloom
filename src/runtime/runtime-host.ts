@@ -2708,7 +2708,10 @@ export class RuntimeHost implements CodingRuntimePort {
       // and without either gets no grant. Never the epoch at grant time, so a
       // task first started after A→B→A cannot obtain the new epoch.
       try {
-        const store = this.#workspaces.open(installation);
+        const stores = registry.listInstallationWorkspaces(installation.installationId)
+          .map(identity => this.#workspaces.open(identity));
+        const store = stores.find(candidate => candidate.getCodingTask(grant.sourceId) !== null || candidate.getLogicalCodingTask(grant.sourceId) !== null);
+        if (store === undefined) return undefined;
         sourceForgetEpoch = store.getCodingTaskSourceForgetEpoch(grant.sourceId);
         const frozen = store.getCodingTaskBindingEpoch(grant.sourceId);
         const sourceInboxId = store.getCodingTask(grant.sourceId)?.sourceInboxId ?? store.getLogicalCodingTask(grant.sourceId)?.sourceInboxId;

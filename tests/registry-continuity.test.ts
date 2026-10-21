@@ -270,3 +270,35 @@ test("GitLab shared-only legacy data retains its routing flag and continuity dig
   expect(registryContinuityDigest(registryPath)).toBe(beforeUpgrade);
   expect(registryContinuitySnapshot(registryPath).installations[0]!.shareSource).toEqual(legacySnapshot);
 });
+
+
+test("additive workspace history initializes without changing existing identities or continuity", () => {
+  const dataDir = mkdtempSync(join(tmpdir(), "voxloom-workspace-history-upgrade-"));
+  roots.push(dataDir);
+  const path = join(dataDir, "registry.sqlite");
+  const original = Registry.open(path);
+  const agent = original.createAgent({ displayName: "Existing", instructions: "Preserve state", modelId: "fixture:model" });
+  original.createConnection({ connectionId: "legacy", displayName: "Legacy", clientId: "app", robotCode: "robot", secretRef: "legacy/secret", secretGeneration: 1 });
+  original.discover({ provider: "dingtalk", connectionId: "legacy", conversationId: "group", conversationKind: "group", displayName: "Group", seenAt: 1 });
+  const installation = original.bindGroup("legacy", "group", agent.agentId, null);
+  original.close();
+  const old = new Database(path);
+  old.exec("DROP TABLE installation_workspace_history");
+  old.close();
+  const before = registryContinuityDigest(path);
+  const readonly = Registry.openReadOnly(path)!;
+  expect(readonly.listInstallationWorkspaces(installation.installationId)).toEqual([{ installationId: installation.installationId, workspaceId: installation.workspaceId }]);
+  expect(readonly.installationWorkspaceAtEpoch(installation.installationId, 1)?.workspaceId).toBe(installation.workspaceId);
+  readonly.close();
+  const upgraded = Registry.open(path);
+  expect(upgraded.getInstallation(installation.installationId)).toEqual(installation);
+  expect(registryContinuityDigest(path)).toBe(before);
+  const other = upgraded.createAgent({ displayName: "New", instructions: "Independent", modelId: "fixture:model" });
+  const rebound = upgraded.rebindInstallation(installation.installationId, other.agentId, installation.revision);
+  upgraded.close();
+  const reopened = Registry.openReadOnly(path)!;
+  expect(reopened.installationWorkspaceAtEpoch(installation.installationId, 1)?.workspaceId).toBe(installation.workspaceId);
+  expect(reopened.installationWorkspaceAtEpoch(installation.installationId, rebound.bindingEpoch)?.workspaceId).toBe(rebound.workspaceId);
+  expect(reopened.listInstallationWorkspaces(installation.installationId)).toHaveLength(2);
+  reopened.close();
+});

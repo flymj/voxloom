@@ -5,7 +5,7 @@ import { inventoryRows, type PreparedRunKnowledgeScope, type RunKnowledgeScopeAd
 import { WEB_ACCESS_SERVER_NAME } from "../web/access-config.ts";
 import { MCP_SERVER_ID_PATTERN } from "../config/settings.ts";
 
-/** Runtime server name and tool prefix of the single mounted MCP entry (tool ids become `mcp.mcp.<serverId>__<tool>`). */
+/** Base namespace; each grant receives its own deterministic prefix within a shared repository. */
 export const MCP_MOUNT_TOOL_PREFIX = "mcp";
 /** The Runtime rejects an MCP request timeout above 300 seconds. */
 export const MCP_MOUNT_TIMEOUT_SECONDS = 300;
@@ -42,6 +42,11 @@ export type McpRunGrant = z.infer<typeof mcpRunGrantSchema>;
 /** Deterministic, secret-free Runtime server name for a grant. */
 export function mcpMountServerName(grant: Pick<McpRunGrant, "token">): string {
   return `mcp-mount-${createHash("sha256").update(grant.token).digest("hex").slice(0, 24)}`;
+}
+
+/** Secret-free, stable tool namespace for exactly one captured grant. */
+export function mcpMountToolPrefix(grant: Pick<McpRunGrant, "token">): string {
+  return `${MCP_MOUNT_TOOL_PREFIX}_${mcpMountServerName(grant).slice("mcp-mount-".length, "mcp-mount-".length + 16)}`;
 }
 
 const REASON_LABEL = { destructive: "破坏性", external_send: "对外发送" } as const;
@@ -84,6 +89,7 @@ export function mcpMountInstruction(grant: McpRunGrant): string {
   return [
     "MCP SERVERS",
     "本次运行挂载了下列外部 MCP 服务，工具名为 <serverId>__<工具名>：",
+    `本轮完整 Runtime 工具前缀为 mcp.${mcpMountToolPrefix(grant)}，请使用当前工具清单中的完整名称。`,
     ...lines,
     ...(grant.servers.some(server => server.serverId === WEB_ACCESS_SERVER_NAME)
       ? ["基础网页访问：请使用当前工具清单中包含 voxloom-web__web_search 和 voxloom-web__web_fetch 的完整工具名，不调用没有该服务标记的同名 Runtime 内置工具。"] : []),
@@ -135,7 +141,7 @@ export async function prepareExecutorMcp(
   try {
     await adapter.upsert(name, {
       type: "http", url: accepted.url, headers: { Authorization: `Bearer ${accepted.token}` }, enabled: true,
-      timeout: MCP_MOUNT_TIMEOUT_SECONDS, label: "MCP", tool_prefix: MCP_MOUNT_TOOL_PREFIX, run_scoped: true,
+      timeout: MCP_MOUNT_TIMEOUT_SECONDS, label: "MCP", tool_prefix: mcpMountToolPrefix(accepted), run_scoped: true,
     });
     rows = inventoryRows(await adapter.inventory([...(base?.serverId === undefined ? [] : [base.serverId]), name]));
   } catch {

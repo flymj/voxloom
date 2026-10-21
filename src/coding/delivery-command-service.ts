@@ -1,3 +1,4 @@
+import { persistedCodingStore } from "./historical-workspace.ts";
 import type {
   ChannelCapabilities,
   ChannelHealth,
@@ -64,10 +65,12 @@ export class CodingDeliveryCommandService {
     ) return false;
     const installation = this.#registry.getInstallation(scheduled.installationId);
     if (installation === null) return false;
-    const store = this.#workspaces.open(installation);
+    const store = persistedCodingStore(this.#registry, this.#workspaces, installation.installationId,
+      candidate => deliveryRequest(candidate, scheduled.deliveryId) !== null);
+    if (store === null) return false;
     const request = deliveryRequest(store, scheduled.deliveryId);
     if (request === null) return false;
-    if (request.stage === "terminal") {
+    if (request.stage === "terminal" && store.identity().workspaceId === installation.workspaceId) {
       const acceptance = store.getCodingTaskDelivery(
         `${request.attemptId}:delivery:acceptance`,
       );
@@ -84,7 +87,8 @@ export class CodingDeliveryCommandService {
       this.#leaseMs,
     );
     if (claimed === null) return false;
-    await this.#deliverClaimed(store, request, claimed.responseId, claimed.attemptCount, now);
+    await this.#deliverClaimed(store, request, claimed.responseId, claimed.attemptCount, now,
+      store.identity().workspaceId !== installation.workspaceId);
     return true;
   }
 
@@ -94,6 +98,7 @@ export class CodingDeliveryCommandService {
     responseId: string,
     attemptNumber: number,
     now: number,
+    bindingChanged = false,
   ): Promise<void> {
     const attempt = store.getCodingTaskAttempt(request.attemptId);
     const task = attempt === null ? null : store.getLogicalCodingTask(attempt.taskId);
@@ -122,6 +127,7 @@ export class CodingDeliveryCommandService {
       },
     });
     try {
+      if (bindingChanged) throw new ChannelSendError("permanent", "binding_changed");
       const health = this.#channels.health(task.connectionId);
       if (health.state !== "ready") {
         throw new ChannelSendError("transient", `channel_${health.state}`);
@@ -203,7 +209,7 @@ export class CodingDeliveryCommandService {
         payload: {
           deliveryId: request.deliveryId,
           classification,
-          reasonCode: error instanceof ChannelSendError
+          reasonCode: bindingChanged ? "binding_changed" : error instanceof ChannelSendError
             ? `channel_${error.classification}`
             : "provider_send_failed",
           retryAt,

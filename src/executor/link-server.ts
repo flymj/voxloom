@@ -1,3 +1,4 @@
+import { executorWorkspaceScopeSchema, type ExecutorWorkspaceScope } from "./workspace-bindings.ts";
 import { nativeCliStdinSchema } from "./native-cli-stdin.ts";
 import { pluginSupportParamsSchema, pluginSupportResultSchema, pluginPrepareParamsSchema, pluginPrepareResultSchema, pluginCommandRequestSchema, pluginCommandResultSchema, pluginRunSnapshotSchema, type PluginRunSnapshot, type PluginResourceTransfer, type PluginPreparationFact } from "./plugin-contract.ts";
 import { validatePluginPreparationReceipts, validatePluginResourceTransfers } from "./plugin-resources.ts";
@@ -119,6 +120,8 @@ const authContext = { runRef, runtimeRunId: id256, executionRunId: id256, callId
 export const linkSchemas = {
   dispatchParams: z.object({
     runRef, input: jsonObject,
+    /** Trusted logical directory identity, independent of the Runtime session. */
+    workspace: executorWorkspaceScopeSchema.optional(),
     /** Parent-gated native CLI guidance; null while the bridge is unavailable so the executor injects nothing. */
     nativeCliGuidance: z.string().max(8192).nullable().optional(),
     /** Presence grants account machine tools; the parent retains the actual account port. */
@@ -450,6 +453,7 @@ export interface ExecutorLinkServer {
      * restarts). Personal runs only. Omitted on the wire when absent, so an executor from before this field still
      * accepts every non-session dispatch; against such an executor a session dispatch fails `executor_call_failed`.
      */
+    workspace?: ExecutorWorkspaceScope;
     session?: { key: string } | null;
     /** Scoped proxy authority for this personal run; older dispatch schemas fail `executor_knowledge_unsupported`. */
     knowledge?: PersonalKnowledgeGrant | null;
@@ -1021,7 +1025,7 @@ export async function startExecutorLinkServer(options: ExecutorLinkServerOptions
     eventSupport: () => current !== null && current.live && !current.ended ? current.eventSupport : null,
     pluginSupport:()=>current!==null&&current.live&&!current.ended?current.pluginSupported??null:null,
     probePluginSupport:()=>probePluginSupport(liveSession()),
-    async dispatchRun({ plugins, input, nativeCliGuidance, personal, privateModel, trace, events, machines, self, agents, artifacts, skills, session: privateSession, knowledge, mcp, skillPackages }) {
+    async dispatchRun({ plugins, input, nativeCliGuidance, personal, privateModel, trace, events, machines, self, agents, artifacts, skills, workspace, session: privateSession, knowledge, mcp, skillPackages }) {
       if ((machines !== undefined || self !== undefined || agents !== undefined || artifacts !== undefined || skills !== undefined) && personal === null) throw new ExecutorLinkError("executor_call_failed");
       const parsedKnowledge = knowledge == null ? null : personalKnowledgeGrantSchema.safeParse(knowledge);
       if (parsedKnowledge !== null && (personal === null || !parsedKnowledge.success)) throw new ExecutorLinkError("executor_call_failed");
@@ -1037,6 +1041,7 @@ export async function startExecutorLinkServer(options: ExecutorLinkServerOptions
       if (privateSession !== undefined && privateSession !== null && (personal === null || !linkSchemas.dispatchParams.shape.session.unwrap().unwrap().safeParse(privateSession).success)) {
         throw new ExecutorLinkError("executor_call_failed");
       }
+      if (workspace !== undefined && (personal === null || !executorWorkspaceScopeSchema.safeParse(workspace).success)) throw new ExecutorLinkError("executor_call_failed");
       const session = liveSession();
       const ref = randomBytes(24).toString("base64url");
       let grantId: string | null = null;
@@ -1067,6 +1072,7 @@ export async function startExecutorLinkServer(options: ExecutorLinkServerOptions
         const params = {
           ...(pluginFields ?? {}),
           runRef: ref, input,
+          ...(workspace === undefined ? {} : { workspace: executorWorkspaceScopeSchema.parse(workspace) }),
           ...(nativeCliGuidance === undefined || nativeCliGuidance === null ? {} : { nativeCliGuidance }),
           ...(machines === undefined ? {} : { machines: true }),
           ...(self === undefined ? {} : { self: true }),

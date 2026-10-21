@@ -562,7 +562,7 @@ export class CodingTaskExecutionCoordinator {
   }
 }
 
-function settleTerminalExecution(input: {
+export function settleTerminalExecution(input: {
   registry: Registry;
   workspaces: WorkspaceManager;
   store: ReturnType<WorkspaceManager["open"]>;

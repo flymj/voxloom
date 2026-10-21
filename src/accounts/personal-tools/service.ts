@@ -1,3 +1,4 @@
+import { personalWorkspaceScope } from "./workspace-scope.ts";
 import type { ScheduleConversationDelivery, ScheduleOrigin } from "./schedule-conversation.ts";
 import { filterRunSkills, normalizeRunPolicy, runPolicyInstruction, INGRESS_WEB_OFF_INSTRUCTION, installationRunContextSchema, type InstallationRunContext, type InstallationRunPolicy } from "../../conversations/run-policy.ts";
 import { ModelFailureTracker } from "../../runtime/model-failure-reason.ts";
@@ -1969,6 +1970,35 @@ export class PersonalToolsService implements PersonalHttpService {
     return { agent, extra, sources };
   }
 
+  /** File state follows the original admitted scene, not the occurrence's fresh Runtime conversation. */
+  #workspaceForRequest(tracked: Tracked, request: PersonalAdmittedRequest) {
+    const accountId = principalAccountId(tracked.authority);
+    let contextSource = request.source;
+    let installation = tracked.installationRef;
+    const origin = request.source.schedule;
+    if (origin !== undefined) {
+      const schedule = this.schedules().get(accountId, origin.scheduleId);
+      if (schedule?.destination.kind === "conversation") {
+        const d = schedule.destination;
+        contextSource = { provider: "dingtalk", connectionScope: d.connectionScope, conversationId: d.conversationId, messageId: "workspace",
+          installation: { installationId: d.installationId, hostAccountId: d.hostAccountId, conversationKind: d.conversationKind } };
+        installation = contextSource.installation!;
+      } else if (schedule?.createdFromRequestId) {
+        try {
+          const creator = this.#store.readRequest(accountId, schedule.createdFromRequestId);
+          if (creator.agent.ownerAccountId === request.agent.ownerAccountId && creator.agent.agentId === request.agent.agentId) {
+            contextSource = creator.source;
+            installation = installationOfSource(creator.source);
+          }
+        } catch { /* Missing historical provenance stays in its own stable routine scope. */ }
+      }
+    }
+    const partition = installation?.conversationKind === "group" ? this.channelSessionPartition(accountId, installation) : null;
+    return personalWorkspaceScope({ accountId, agent: request.agent, source: request.source, contextSource, installation,
+      bindingEpoch: tracked.ingressContext?.bindingEpoch ?? contextSource.ingressContext?.bindingEpoch ?? 0, partition,
+      ...(origin === undefined ? {} : { scheduleId: origin.scheduleId }) });
+  }
+
   async #runViaExecutor(tracked: Tracked, input: GenericRunInput): Promise<ExecutionOutcome | null> {
     // Checked again at dispatch (and resume): the gate may have closed since the task was admitted.
     const link = tracked.ownerLink ?? tracked.target?.link() ?? null;
@@ -2282,6 +2312,7 @@ export class PersonalToolsService implements PersonalHttpService {
         trace: (steps) => this.#noteSteps(tracked, steps),
         events: (batch) => this.#acceptExecutorEvents(tracked, batch),
         input: wire,
+        workspace: this.#workspaceForRequest(tracked, request),
         // Only a live bridge earns agent-facing native CLI prose; otherwise the executor advertises nothing.
         ...(nativeBridge ? { nativeCliGuidance: NATIVE_CLI_EXECUTOR_GUIDANCE } : sharedScope!==null ? {nativeCliGuidance:"本轮通过已授权插件命令使用群共享身份，可自行查阅命令帮助并选择工具，不受旧版 personal_tools 动作清单限制。a1 的仓库与 MR 命令在 a1 repo 下（例如 a1 repo mr view / diff），具体参数以本机帮助为准。结果回原群，不使用发起人的个人帐号。"} : {}),
         ...(tracked.sessionKey === null ? {} : { session: { key: tracked.sessionKey } }),

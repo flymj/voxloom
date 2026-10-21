@@ -11,6 +11,8 @@ import type {
 } from "../src/channels/contracts.ts";
 import { ChannelSendError } from "../src/channels/contracts.ts";
 import { CodingCommandService } from "../src/coding/coding-command-service.ts";
+import { CodingNotificationScheduler } from "../src/coding/notification-service.ts";
+import { CodingTaskScheduler } from "../src/coding/task-scheduler.ts";
 import { CodingDeliveryCommandService } from "../src/coding/delivery-command-service.ts";
 import { CodingTaskOutboxReconciler } from "../src/coding/task-outbox-reconciler.ts";
 import { CodingTaskService } from "../src/coding/task-service.ts";
@@ -27,7 +29,7 @@ afterEach(() => {
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
 
-function fixture() {
+function fixture(eventSourced = true) {
   const root = mkdtempSync(join(tmpdir(), "voxloom-coding-delivery-"));
   const codeRoot = mkdtempSync(join(tmpdir(), "voxloom-coding-delivery-repo-"));
   roots.push(root, codeRoot);
@@ -99,7 +101,7 @@ function fixture() {
     agent,
     codingWorkspace,
     acknowledgement: "收到，已经交给后台 Coding Agent。",
-    eventSourced: true,
+    eventSourced,
     messageProtocolVersion: 2,
     requiresWrite: false,
     admittedAt: 100,
@@ -305,4 +307,46 @@ test("a transient provider failure retries the same idempotency key without reop
       "CodingDeliverySucceeded",
     ]);
   expect(value.registry.getCodingDeliverySchedule(deliveryId)?.status).toBe("completed");
+});
+
+
+test("Agent rebind settles old queued tasks and deliveries in their original workspace", async () => {
+  const value = fixture();
+  const other = value.registry.createAgent({ displayName: "Other", instructions: "Independent", modelId: "fixture:model" });
+  const current = value.registry.rebindInstallation(value.installation.installationId, other.agentId, value.installation.revision);
+  const channel = provider();
+  const deliveryId = `${value.attempt.attemptId}:delivery:acceptance`;
+  const delivery = new CodingDeliveryCommandService({ registry: value.registry, workspaces: value.workspaces, channels: channel.port,
+    workerId: "old-delivery", leaseMs: 1000, maxAttempts: 3 });
+  expect(await delivery.tick(110)).toBe(true);
+  expect(value.registry.getCodingDeliverySchedule(deliveryId)?.status).toBe("dead_letter");
+  expect(value.store.getCodingTaskDelivery(deliveryId)?.lastError).toBe("binding_changed");
+  expect(channel.sends).toHaveLength(0);
+  let executed = false;
+  const scheduler = new CodingTaskScheduler({ registry: value.registry, workspaces: value.workspaces,
+    executor: { async execute() { executed = true; throw new Error("old task must not execute"); } }, workerId: "old-task", leaseMs: 1000 });
+  await scheduler.tick(111);
+  expect(executed).toBe(false);
+  expect(value.registry.getCodingTaskSchedule(value.admitted.taskId)?.status).toBe("cancelled");
+  expect(value.store.getCodingTask(value.admitted.taskId)?.errorText).toBe("binding_changed");
+  expect(value.workspaces.open(current).getCodingTask(value.admitted.taskId)).toBeNull();
+  await scheduler.stop();
+});
+
+
+test("legacy message scheduling resolves archived records and refuses delivery after Agent switch", async () => {
+  const value = fixture(false);
+  const other = value.registry.createAgent({ displayName: "Other", instructions: "Independent", modelId: "fixture:model" });
+  value.registry.rebindInstallation(value.installation.installationId, other.agentId, value.installation.revision);
+  const channel = provider();
+  const scheduler = new CodingNotificationScheduler({ registry: value.registry, workspaces: value.workspaces, channels: channel.port,
+    workerId: "archived-notification", leaseMs: 1000, maxAttempts: 3 });
+  await scheduler.tick(110);
+  const effect = value.store.getCodingTaskMessageEffect(value.admitted.taskId, "acceptance")!;
+  expect(effect.state).toBe("failed");
+  expect(effect.lastError).toBe("binding_changed");
+  expect(value.registry.getCodingTaskMessageSchedule(value.admitted.taskId, "acceptance")?.status).toBe("failed");
+  expect(channel.sends).toHaveLength(0);
+  expect(channel.legacySends).toHaveLength(0);
+  await scheduler.stop();
 });

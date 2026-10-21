@@ -153,6 +153,22 @@ test("dispatcher recovers original Agent output after acceptance crash and rebin
   expect(f.count()).toBe(1);
   expect(f.registry.getInboxRunAdmission(inboxId)!.acceptedRunId).toBe("run-1");
   expect(f.workspaceManager.open(f.installation).listConversationMessages().filter(m=>m.direction === "assistant").map(m=>m.actorId)).toEqual([f.a.agentId]);
+  const current = f.registry.getInstallation(f.installation.installationId)!;
+  expect(current.workspaceId).not.toBe(f.installation.workspaceId);
+  expect(f.workspaceManager.open(current).listConversationMessages()).toHaveLength(0);
+});
+
+test("unaccepted replay after rebind starts the new Agent only in its new workspace", async () => {
+  const f = setup(); const inboxId = f.acceptMention("g1", "unaccepted-rebind", "hello");
+  f.crash("before");
+  await withoutCodingPipeline(() => new Dispatcher({ ...f.dependencies, runtime: f.host() }).tick(1000));
+  expect(f.registry.getInboxRunAdmission(inboxId)!.acceptedRunId).toBeNull();
+  const current = f.registry.rebindInstallation(f.a.installationId, f.b.agentId, f.installation.revision);
+  await withoutCodingPipeline(() => new Dispatcher({ ...f.dependencies, runtime: f.host() }).tick(100000));
+  expect(f.count()).toBe(1);
+  expect(f.registry.getInboxRunAdmission(inboxId)!.agentId).toBe(f.b.agentId);
+  expect(f.workspaceManager.open(current).listConversationMessages().filter(m => m.direction === "assistant").map(m => m.actorId)).toEqual([f.b.agentId]);
+  expect(f.workspaceManager.open(f.installation).listConversationMessages().filter(m => m.direction === "assistant")).toHaveLength(0);
 });
 
 test("question reply after a crashed submission recovers without duplicate reply or resubmission", async () => {

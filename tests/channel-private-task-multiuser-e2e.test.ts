@@ -36,8 +36,13 @@ const UPSTREAM_KEY = "sk-live-UPSTREAM-KEY-multiuser-9f8e7d6c5b4a39281716";
 const cleanups: Array<() => void | Promise<void>> = [];
 afterAll(async () => { for (const cleanup of cleanups.splice(0).reverse()) { try { await cleanup(); } catch { /* best effort */ } } });
 const tmp = (prefix: string) => { const dir = realpathSync(mkdtempSync(join(tmpdir(), prefix))); cleanups.push(() => removeAccountTestRoot(dir)); return dir; };
-// Each personal session gets its own directory under `workspaces/personal` inside the executor that runs it.
-const listing = (dir: string): string[] => { try { return readdirSync(join(dir, "workspaces", "personal")).map(String).sort(); } catch { return []; } };
+// Inventory persistent context leaves, retaining the account/Agent prefixes to prove separation.
+const listing = (dir: string): string[] => {
+  const root = join(dir, "workspaces", "accounts");
+  const children = (path: string): string[] => { try { return readdirSync(path, { withFileTypes: true }).filter(entry => entry.isDirectory()).map(entry => entry.name).sort(); } catch { return []; } };
+  return children(root).flatMap(account => children(join(root, account, "agents")).flatMap(agent =>
+    children(join(root, account, "agents", agent, "contexts")).map(context => join(account, "agents", agent, "contexts", context)))).sort();
+};
 
 type Step = "search" | "ask" | "create" | "hold";
 /** Upstream script per marker found in the conversation text; the final answer is `Done <marker>`. */
@@ -411,9 +416,9 @@ describe("multi-user acceptance (routing and logical isolation; executors share 
       try { await run(); } catch (error) { failures.push(`${name}: ${error instanceof Error ? error.message : String(error)}`); }
     }
     expect(failures).toEqual([]);
-    // Across every scenario, each executor still holds only its own user's session directory.
+    // Across every scenario, each executor still holds only its own user's context roots.
     const roots = [A, B, C].map((u) => listing(h.roots.get(u)!));
-    // A has two sessions (the group, and the tenant-hosted installation of scenario 6e); B and C one each; no name is shared.
+    // A has two contexts (the group and the tenant-hosted installation of scenario 6e); B and C one each; no root is shared.
     expect(roots.map((r) => r.length)).toEqual([2, 1, 1]);
     expect(new Set(roots.flat()).size).toBe(4);
   }, 1_200_000);
