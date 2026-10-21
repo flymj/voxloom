@@ -1,3 +1,4 @@
+import { personalScheduleCreateSchema } from "../../src/accounts/personal-tools/http-contract.ts";
 import { ApiError } from "../../src/admin/console/client/core/errors.ts";
 import { expect, test } from "bun:test";
 import { featureHarness, flush } from "./support/feature-harness.ts";
@@ -315,4 +316,29 @@ test("mobile creation opens a visible drawer and protects an unsaved prompt", as
  const close=h.document.querySelector(".vl-drawer").querySelectorAll("button").find((b:any)=>b.getAttribute("aria-label")==="关闭");
  close.click();await flush();h.button("继续编辑").click();await flush();expect(h.document.querySelector(".vl-drawer")).not.toBeNull();expect(h.byId("schedule-message").value).toBe("未保存正文");
  close.click();await flush();h.button("放弃修改").click();await flush();expect(h.document.querySelector(".vl-drawer")).toBeNull();expect(h.page.isDirty()).toBe(false);h.dispose();
+});
+
+for (const mode of ["random-values", "no-methods", "no-crypto"] as const) test(`15-minute schedule creation honors server validation without randomUUID: ${mode}`, async () => {
+  const state:any = {schedules:[],agents:[{ownerAccountId:owner,agentId:"agent-one",revision:4,name:"Jennifer"}],post:(_p:string, body:unknown) => {
+    const input = personalScheduleCreateSchema.parse(body);
+    expect(input.schedule).toEqual({kind:"interval",everySeconds:900,timezone:"Asia/Shanghai"});
+    const created = schedule({message:input.message,revision:1}); state.schedules=[created]; return created;
+  }};
+  const h = await open(state);
+  const descriptor = Object.getOwnPropertyDescriptor(globalThis,"crypto");
+  const fallback = {getRandomValues(bytes:Uint8Array){return bytes.fill(17);}};
+  Object.defineProperty(globalThis,"crypto",{configurable:true,value:mode==="random-values"?fallback:mode==="no-methods"?{}:undefined});
+  try {
+    h.button("新建定时任务").click(); await flush();
+    h.input("schedule-message","运行日常检查");
+    const kind=h.byId("schedule-kind");kind.value="interval";kind.dispatch("change");h.input("schedule-interval","15");
+    expect(posts(h)).toHaveLength(0);
+    h.button("创建定时任务").click();await flush();
+    expect(posts(h)).toHaveLength(1);expect(state.schedules).toHaveLength(1);
+    expect(h.page.node.textContent).toContain("运行日常检查");
+    expect(h.page.node.textContent).not.toContain("创建未成功");
+    expect(h.page.node.querySelector(".vt-schedule-create")).toBeNull();
+  } finally {
+    if(descriptor)Object.defineProperty(globalThis,"crypto",descriptor);else Reflect.deleteProperty(globalThis,"crypto");h.dispose();
+  }
 });
