@@ -253,6 +253,12 @@ export class AccountHttp {
   }
 
   async #dingtalkBinding(request: Request, path: string): Promise<Response> {
+    if (path === "/link-existing" && request.method === "GET") {
+      const user = this.#bindingManager(request);
+      const linkId = z.string().uuid().parse(new URL(request.url).searchParams.get("linkId"));
+      const linked = this.store.completedAccountLink(user.userId, linkId);
+      return accountJson(200, linked ? { linked: true, username: user.username } : { linked: false });
+    }
     if (path === "/link-existing" && request.method === "POST") return await this.#linkExisting(request);
     const binding = /^\/bindings\/([^/]+)$/u.exec(path);
     const status = path === "" && request.method === "GET";
@@ -273,6 +279,9 @@ export class AccountHttp {
   async #linkExisting(request: Request): Promise<Response> {
     const body = linkExistingSchema.parse(await readAccountJson(request, 8 * 1024));
     const user = this.#bindingManager(request);
+    if (this.store.completedAccountLink(user.userId, body.linkId)) {
+      return accountJson(200, { linked: true, alreadyLinked: true, userId: user.userId, username: user.username });
+    }
     if (!this.#admit(`link-existing:${user.userId}`)) return accountJson(429, { code: "rate_limited", message: "Too many attempts. Try again later." }, { "retry-after": "900" });
     const link = this.store.loginLink(body.linkId);
     if (link !== null && link.purpose !== "link_existing") throw new AccountError("LINK_INVALID");
