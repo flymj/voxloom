@@ -80,7 +80,7 @@ test("a granted Agent appears even with PZone off, own Agents come first, and a 
   f.accounts.setGroupAgents(group.groupId, []);
   expect(await list(f, f.alice)).not.toContain(f.bobPrivate.agentId);
 });
-test("a grant whose Agent is disabled, deleted or whose owner is disabled is dropped, and the platform pseudo-owner never appears", async () => {
+test("a grant whose Agent is disabled, deleted or whose owner is disabled is dropped", async () => {
   const f = await fixture();
   const group = f.accounts.createGroup({ name: "Team" });
   f.accounts.setGroupMembers(group.groupId, [f.alice.user.userId]);
@@ -94,7 +94,21 @@ test("a grant whose Agent is disabled, deleted or whose owner is disabled is dro
   expect(await list(f, f.alice)).toContain(f.bobPrivate.agentId);
   f.accounts.setUserEnabled(f.bob.user.userId, false);
   expect(await list(f, f.alice)).not.toContain(f.bobPrivate.agentId);
+  expect(await list(f, f.alice)).toContain(f.platformPublic.agentId);
+});
+
+test("platform Agents require an explicit group grant, which is live and never grants another user or Agent", async () => {
+  const f = await fixture();
+  const ref = { ownerAccountId: "00000000-0000-4000-8000-000000000000", agentId: f.platformPrivate.agentId };
+  expect(f.resolver.get(f.alice.user.userId, ref)).toBeNull();
+  const group = f.accounts.createGroup({ name: "Explicit platform access" });
+  f.accounts.setGroupMembers(group.groupId, [f.alice.user.userId]);
+  f.accounts.setGroupAgents(group.groupId, [ref]);
+  expect(f.resolver.get(f.alice.user.userId, ref)).toMatchObject(ref);
+  expect(f.resolver.get(f.bob.user.userId, ref)).toBeNull();
   expect(await list(f, f.alice)).not.toContain(f.platformPublic.agentId);
+  f.accounts.setGroupAgents(group.groupId, []);
+  expect(f.resolver.get(f.alice.user.userId, ref)).toBeNull();
 });
 test("the resolver's get is the same visibility as list (one definition)", async () => {
   const f = await fixture();

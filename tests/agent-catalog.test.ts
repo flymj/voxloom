@@ -49,17 +49,18 @@ test("disabled Agents stay listed with enabled false; accounts without a registr
   const f = await fixture();
   expect(f.catalog.rows().find(row => row.agentId === f.a2.agentId)).toMatchObject({ enabled: false });
   expect(f.catalog.rowsOf(f.carol)).toEqual([]);
-  expect(f.catalog.rows().map(row => row.ownerAccountId).sort()).toEqual([f.alice, f.alice, f.bob].sort());
+  expect(f.catalog.rows().map(row => row.ownerAccountId).sort()).toEqual([PLATFORM_CHAT_OWNER_ID, f.alice, f.alice, f.bob].sort());
 });
-test("a disabled owner and the platform pseudo-owner are excluded", async () => {
+test("disabled owners are excluded while the platform is available for explicit operator grants", async () => {
   const f = await fixture();
   f.accounts.setUserEnabled(f.bob, false);
   const owners = new Set(f.catalog.rows().map(row => row.ownerAccountId));
   expect(owners.has(f.bob)).toBe(false);
-  expect(owners.has(PLATFORM_CHAT_OWNER_ID)).toBe(false);
-  expect(f.catalog.rows().some(row => row.agentId === f.platformAgent.agentId)).toBe(false);
+  expect(owners.has(PLATFORM_CHAT_OWNER_ID)).toBe(true);
+  expect(f.catalog.rows().some(row => row.agentId === f.platformAgent.agentId)).toBe(true);
   expect(f.catalog.get({ ownerAccountId: f.bob, agentId: f.b1.agentId })).toBeNull();
-  expect(f.catalog.get({ ownerAccountId: PLATFORM_CHAT_OWNER_ID, agentId: f.platformAgent.agentId })).toBeNull();
+  expect(f.catalog.get({ ownerAccountId: PLATFORM_CHAT_OWNER_ID, agentId: f.platformAgent.agentId }))
+    .toMatchObject({ ownerDisplayName: "VoxLoom", agentId: f.platformAgent.agentId });
   expect(f.catalog.get({ ownerAccountId: f.alice, agentId: f.a1.agentId })?.name).toBe("Alice helper");
 });
 
