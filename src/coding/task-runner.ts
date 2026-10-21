@@ -94,6 +94,10 @@ export class TaskRunner implements CodingTaskExecutor {
     onPublicOutput?: CodingRuntimeTaskInput["onOutput"];
   }): Promise<CodingTaskExecutionOutcome> {
     const { installation, task } = input;
+    const currentBinding = this.#registry.getInstallation(installation.installationId);
+    if (currentBinding === null || currentBinding.workspaceId !== installation.workspaceId || currentBinding.agentId !== task.agentId) {
+      throw new Error("binding_changed");
+    }
     if (
       input.schedule.taskId !== task.taskId ||
       input.schedule.installationId !== installation.installationId ||

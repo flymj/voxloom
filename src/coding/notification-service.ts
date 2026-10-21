@@ -1,3 +1,4 @@
+import { persistedCodingStore } from "./historical-workspace.ts";
 import { createHash } from "node:crypto";
 
 import {
@@ -366,7 +367,9 @@ export class CodingNotificationScheduler {
       ) continue;
       const installation = this.#registry.getInstallation(scheduled.installationId);
       if (installation === null) continue;
-      const store = this.#workspaces.open(installation);
+      const store = persistedCodingStore(this.#registry, this.#workspaces, installation.installationId,
+        candidate => candidate.getCodingTaskDelivery(scheduled.deliveryId) !== null);
+      if (store === null) continue;
       if (
         store.domainEvents().readAggregate("coding_delivery", scheduled.deliveryId)
           .some((event) =>
@@ -399,7 +402,7 @@ export class CodingNotificationScheduler {
         (acceptanceDelivery === null &&
           acceptanceEffect === null &&
           legacyTask.executionMode === "foreground");
-      if (!acceptanceSettled) continue;
+      if (!acceptanceSettled && store.identity().workspaceId === installation.workspaceId) continue;
       const claimed = this.#registry.claimCodingDeliveryFor(
         scheduled.deliveryId,
         this.#workerId,
@@ -431,7 +434,9 @@ export class CodingNotificationScheduler {
       ) continue;
       const installation = this.#registry.getInstallation(scheduled.installationId);
       if (installation === null) continue;
-      const store = this.#workspaces.open(installation);
+      const store = persistedCodingStore(this.#registry, this.#workspaces, installation.installationId,
+        candidate => candidate.getCodingTaskDelivery(scheduled.deliveryId) !== null);
+      if (store === null) continue;
       if (
         store.domainEvents().readAggregate("coding_delivery", scheduled.deliveryId)
           .some((event) =>
@@ -495,7 +500,8 @@ export class CodingNotificationScheduler {
       this.#registry.completeCodingNotification(schedule.taskId, "failed", now);
       return true;
     }
-    const store = this.#workspaces.open(installation);
+    const store = persistedCodingStore(this.#registry, this.#workspaces, installation.installationId, candidate => candidate.getCodingTask(schedule.taskId) !== null);
+    if (store === null) { this.#registry.completeCodingNotification(schedule.taskId, "failed", now); return true; }
     const task = store.getCodingTask(schedule.taskId);
     let notification = store.getCodingTaskNotification(schedule.taskId);
     if (task === null || notification === null || !isReportable(task)) {
@@ -511,7 +517,7 @@ export class CodingNotificationScheduler {
       return true;
     }
     if (
-      task.messageProtocolVersion === 1 &&
+      store.identity().workspaceId === installation.workspaceId && task.messageProtocolVersion === 1 &&
       task.taskBrief.intention !== "" &&
       this.#registry.codingTaskAcknowledgementState(task.sourceInboxId) !==
         "terminal"
@@ -531,6 +537,7 @@ export class CodingNotificationScheduler {
       updatedAt: now,
     });
     try {
+      if (store.identity().workspaceId !== installation.workspaceId) throw new ChannelSendError("permanent", "binding_changed");
       const health = this.#channels.health(task.connectionId);
       if (health.state !== "ready") {
         throw new ChannelSendError("transient", `channel ${health.state}`);
@@ -561,7 +568,7 @@ export class CodingNotificationScheduler {
         : "transient";
       const detail = error instanceof Error ? error.message : String(error);
       if (
-        classification === "permanent" &&
+        classification === "permanent" && detail !== "binding_changed" &&
         notification.targetKind === "direct" &&
         task.conversationKind === "group"
       ) {
@@ -627,7 +634,8 @@ async function deliverClaimedCodingTaskMessage(options: {
     );
     return;
   }
-  const store = workspaces.open(installation);
+  const store = persistedCodingStore(registry, workspaces, installation.installationId, candidate => candidate.getCodingTask(schedule.taskId) !== null);
+  if (store === null) { registry.completeCodingTaskMessageSchedule(schedule.taskId, schedule.kind, "failed", now); return; }
   const task = store.getCodingTask(schedule.taskId);
   let effect = store.getCodingTaskMessageEffect(schedule.taskId, schedule.kind);
   const eventSourced = store.domainEvents().readAggregate(
@@ -678,6 +686,7 @@ async function deliverClaimedCodingTaskMessage(options: {
   });
   updateNotificationRollup(store, task.taskId, now);
   try {
+    if (store.identity().workspaceId !== installation.workspaceId) throw new ChannelSendError("permanent", "binding_changed");
     const health = channels.health(task.connectionId);
     if (health.state !== "ready") {
       throw new ChannelSendError("transient", `channel ${health.state}`);
@@ -771,7 +780,8 @@ async function deliverClaimedCodingTaskDelivery(options: {
     registry.completeCodingDeliverySchedule(schedule.deliveryId, "dead_letter", now);
     return;
   }
-  const store = workspaces.open(installation);
+  const store = persistedCodingStore(registry, workspaces, installation.installationId, candidate => candidate.getCodingTaskDelivery(schedule.deliveryId) !== null);
+  if (store === null) { registry.completeCodingDeliverySchedule(schedule.deliveryId, "dead_letter", now); return; }
   let delivery = store.getCodingTaskDelivery(schedule.deliveryId);
   const attempt = delivery === null
     ? null
@@ -847,6 +857,7 @@ async function deliverClaimedCodingTaskDelivery(options: {
     updatedAt: now,
   });
   try {
+    if (store.identity().workspaceId !== installation.workspaceId) throw new ChannelSendError("permanent", "binding_changed");
     const health = channels.health(logicalTask.connectionId);
     if (health.state !== "ready") {
       throw new ChannelSendError("transient", `channel ${health.state}`);

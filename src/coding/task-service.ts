@@ -75,6 +75,8 @@ function resolveExecutionTier(input: {
 }
 
 export interface CodingTaskSchedulePort {
+  /** Host-only storage inventory; absence keeps compatibility with simple test/admission ports. */
+  listInstallationWorkspaces?(installationId: string): Array<{ installationId: string; workspaceId: string }>;
   getCodingWorkspace?(codingWorkspaceId: string): CodingWorkspaceDefinition | null;
   listWorkspacePools?(): readonly { rootPath: string }[];
   ensureCodingTaskSchedule(input: {
@@ -1297,9 +1299,9 @@ export class CodingTaskService {
     installation: ConversationInstallation,
     inboxId: string,
   ): CodingTaskRecord | null {
-    const task = this.workspaces
-      .open(installation)
-      .getCodingTask(codingTaskIdForInbox(inboxId));
+    const identities = this.schedule.listInstallationWorkspaces?.(installation.installationId) ?? [installation];
+    const task = identities.map(identity => this.workspaces.open(identity).getCodingTask(codingTaskIdForInbox(inboxId)))
+      .find(candidate => candidate !== null) ?? null;
     if (task === null) return null;
     this.schedule.ensureCodingTaskSchedule({
       taskId: task.taskId,
@@ -1313,6 +1315,11 @@ export class CodingTaskService {
     installation: ConversationInstallation,
     now: number,
   ): number {
+    const identities = this.schedule.listInstallationWorkspaces?.(installation.installationId) ?? [installation];
+    return identities.reduce((total, identity) => total + this.#reconcileWorkspace({ ...installation, workspaceId: identity.workspaceId }, now), 0);
+  }
+
+  #reconcileWorkspace(installation: ConversationInstallation, now: number): number {
     if (!Number.isSafeInteger(now) || now < 0) {
       throw new Error("coding task reconciliation time is invalid");
     }

@@ -398,6 +398,12 @@ test("keeps task list safe and exposes attribution only for exact detail", () =>
       "CodingAttemptQueued",
       "AcceptanceDeliveryRequested",
     ]);
+    const other = value.registry.createAgent({ displayName: "Other", instructions: "Independent", modelId: "fixture:model" });
+    value.registry.rebindInstallation(installation.installationId, other.agentId, installation.revision);
+    expect(value.service.taskDetail(task.taskId).task.request).toBe("sensitive coding request");
+    const archived = value.service.listTasks({ installationId: installation.installationId, state: null });
+    expect("tasks" in archived && archived.tasks.some(item => item.taskId === task.taskId)).toBe(true);
+    expect(() => value.service.retryTask(task.taskId, 1, `${task.taskId}:attempt:1`, 1)).toThrow("binding_changed");
   } finally {
     value.workspaces.close();
     value.registry.close();

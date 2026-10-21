@@ -480,6 +480,15 @@ CREATE TABLE IF NOT EXISTS discovered_conversations(
   setup_hint_at INTEGER,
   PRIMARY KEY(provider, connection_id, conversation_id)
 );
+-- Historical workspace ownership is retained when an installation switches Agents.
+-- These bindings support immutable replay/history lookup, never current execution authorization.
+CREATE TABLE IF NOT EXISTS installation_workspace_history(
+  installation_id TEXT NOT NULL,
+  workspace_id TEXT NOT NULL,
+  agent_id TEXT NOT NULL,
+  through_binding_epoch INTEGER NOT NULL,
+  PRIMARY KEY(installation_id,workspace_id)
+);
 CREATE TABLE IF NOT EXISTS installations(
   installation_id TEXT PRIMARY KEY,
   workspace_id TEXT NOT NULL UNIQUE,
@@ -5356,16 +5365,19 @@ export class Registry {
           throw new RevisionConflictError("binding revision conflict");
         }
         installationId = existing.installationId;
+        this.#archiveInstallationWorkspace(existing, agentId);
         this.db
           .query(
             `UPDATE installations
-             SET agent_id=?,binding_epoch=binding_epoch+1,state='active',agent_revision_policy=?,
+             SET agent_id=?,workspace_id=?,binding_epoch=binding_epoch+1,state='active',agent_revision_policy=?,
                  pinned_agent_revision=?,dream_time_override=?,enabled=1,
                  shared_mcp_json='[]',group_share_mode='none',share_source_account_id=NULL,shared_plugin_ids_json='[]',share_source_json=NULL,revision=revision+1,updated_at=?
              WHERE installation_id=? AND revision=?`,
           )
           .run(
             agentId,
+            // An Agent switch must not inherit the prior Agent's group memory. Keep its store on disk for history.
+            existing.agentId === agentId ? existing.workspaceId : crypto.randomUUID(),
             binding.agentRevisionPolicy,
             binding.pinnedAgentRevision,
             binding.dreamTimeOverride,
@@ -5382,6 +5394,8 @@ export class Registry {
         conversationId,
         agentId,
         revision: installation.revision,
+        workspaceId: installation.workspaceId,
+        ...(existing === null || existing.workspaceId === installation.workspaceId ? {} : { previousWorkspaceId: existing.workspaceId }),
       });
       return installation;
     }).immediate();
@@ -5981,16 +5995,19 @@ export class Registry {
         bindingInput.pinnedAgentRevision = options.pinnedAgentRevision;
       }
       const binding = this.#validateBinding(agentId, bindingInput, current);
+      this.#archiveInstallationWorkspace(current, agentId);
       const changed = this.db
         .query(
           `UPDATE installations
-           SET agent_id=?,binding_epoch=binding_epoch+1,state='active',agent_revision_policy=?,
+           SET agent_id=?,workspace_id=?,binding_epoch=binding_epoch+1,state='active',agent_revision_policy=?,
                pinned_agent_revision=?,dream_time_override=?,enabled=1,
                shared_mcp_json='[]',group_share_mode='none',share_source_account_id=NULL,shared_plugin_ids_json='[]',share_source_json=NULL,revision=revision+1,updated_at=?
            WHERE installation_id=? AND revision=?`,
         )
         .run(
           agentId,
+          // Preserve same-Agent continuity; another Agent starts with its own memory store.
+          current.agentId === agentId ? current.workspaceId : crypto.randomUUID(),
           binding.agentRevisionPolicy,
           binding.pinnedAgentRevision,
           binding.dreamTimeOverride,
@@ -6009,9 +6026,41 @@ export class Registry {
         agentId,
         agentRevisionPolicy: binding.agentRevisionPolicy,
         revision: installation.revision,
+        workspaceId: installation.workspaceId,
+        ...(current.workspaceId === installation.workspaceId ? {} : { previousWorkspaceId: current.workspaceId }),
       });
       return installation;
     }).immediate();
+  }
+
+  #archiveInstallationWorkspace(current: ConversationInstallation, nextAgentId: string): void {
+    if (current.agentId === nextAgentId) return;
+    this.db.query(`INSERT INTO installation_workspace_history(installation_id,workspace_id,agent_id,through_binding_epoch)
+      VALUES(?,?,?,?)`).run(current.installationId, current.workspaceId, current.agentId, current.bindingEpoch);
+  }
+
+  /** Host-only historical storage lookup. This does not authorize a run or restore revoked grants. */
+  listInstallationWorkspaces(installationId: string): Array<{ installationId: string; workspaceId: string }> {
+    const current = this.getInstallation(installationId);
+    if (current === null) return [];
+    if (!this.db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='installation_workspace_history'").get()) {
+      return [{ installationId, workspaceId: current.workspaceId }];
+    }
+    const old = this.db.query(`SELECT workspace_id AS workspaceId FROM installation_workspace_history
+      WHERE installation_id=? ORDER BY through_binding_epoch`).all(installationId) as Array<{ workspaceId: string }>;
+    return [...old, { workspaceId: current.workspaceId }].map(row => ({ installationId, workspaceId: row.workspaceId }));
+  }
+
+  installationWorkspaceAtEpoch(installationId: string, bindingEpoch: number): { installationId: string; workspaceId: string } | null {
+    const current = this.getInstallation(installationId);
+    if (current === null || !Number.isSafeInteger(bindingEpoch) || bindingEpoch < 0 || bindingEpoch > current.bindingEpoch) return null;
+    if (!this.db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='installation_workspace_history'").get()) {
+      return { installationId, workspaceId: current.workspaceId };
+    }
+    const old = this.db.query(`SELECT workspace_id AS workspaceId FROM installation_workspace_history
+      WHERE installation_id=? AND through_binding_epoch>=? ORDER BY through_binding_epoch LIMIT 1`)
+      .get(installationId, bindingEpoch) as { workspaceId: string } | null;
+    return { installationId, workspaceId: old?.workspaceId ?? current.workspaceId };
   }
 
   resolveInstallationAgent(

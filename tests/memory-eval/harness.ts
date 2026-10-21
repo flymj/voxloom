@@ -94,8 +94,8 @@ export async function replay(scenario: ReplayFixture, options: ReplayOptions = {
     const prompts = options.memoryPrompts?.[group];
     if (prompts !== undefined) registry.setMemoryPrompts({ installationId: installation.installationId, mode: prompts, changedBy: "operator:replay" });
   }
-  function snapshot(group: string) {
-    const workspace = store(group);
+  function snapshot(group: string, workspaceId?: string) {
+    const workspace = workspaceId === undefined ? store(group) : fixture.workspaceManager.open({ installationId: installations.get(group)!, workspaceId });
     const db = new Database(join(root, "workspaces", workspace.identity().workspaceId, "workspace.sqlite"), { readonly: true });
     try {
       const tables: Record<string, unknown[]> = {};
@@ -256,6 +256,8 @@ export async function replay(scenario: ReplayFixture, options: ReplayOptions = {
       }
     }
     return { runs, observerCalls, dreams, checkpoints,
+      archivedGroups: Object.fromEntries([...installations.keys()].map(group => [group, registry.listInstallationWorkspaces(installations.get(group)!)
+        .slice(0, -1).map(identity => snapshot(group, identity.workspaceId))])),
       groups: Object.fromEntries([...installations.keys()].map(group => [group, snapshot(group)])),
       outbound: fixture.channel.sent.map(item => ({ ...item })),
       streams: fixture.channel.updates.filter(update => update.final),

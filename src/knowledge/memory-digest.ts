@@ -93,7 +93,15 @@ export class MemoryDigestService {
     if (target === undefined || target.kind !== "conversation") return null;
     const installation = this.registry.getInstallation(target.installationId);
     if (installation === null) return null;
-    return { installation, store: this.workspaces.open(installation) };
+    const stores = this.registry.listInstallationWorkspaces(installation.installationId)
+      .map(identity => this.workspaces.open(identity));
+    const store = stores.find(candidate => candidate.memoryDigests().byAnnouncement(announcement.announcementId) !== null)
+      ?? stores.find(candidate => {
+        const commandId = this.registry.announcements().listEvents(announcement.announcementId)
+          .find(event => event.type === "draft_created")?.commandId;
+        return commandId !== undefined && candidate.memoryDigests().byCommand(commandId) !== null;
+      });
+    return { installation, store: store ?? this.workspaces.open(installation) };
   }
 
   /**

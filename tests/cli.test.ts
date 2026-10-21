@@ -965,6 +965,13 @@ test("manages a retained installation lifecycle and rejects the removed reposito
     revision: number;
   };
 
+  const oldMemory = new WorkspaceManager(resolvePaths(dataDir).workspacesDir);
+  const oldStore = oldMemory.open({ workspaceId: bound.workspaceId, installationId: bound.installationId });
+  const oldDatabase = oldStore.paths.database;
+  const retainedMarker = join(oldStore.paths.root, "preserved-memory.txt");
+  writeFileSync(retainedMarker, "memory from the first Agent");
+  oldMemory.close();
+
   const pauseResult = await runCli([
     "--data-dir", dataDir,
     "installation", "pause",
@@ -997,9 +1004,13 @@ test("manages a retained installation lifecycle and rejects the removed reposito
     "--json",
   ]);
   expect(rebindResult.code).toBe(0);
-  const rebound = JSON.parse(rebindResult.stdout) as { revision: number };
+  const rebound = JSON.parse(rebindResult.stdout) as { revision: number; workspaceId: string };
+  expect(rebound.workspaceId).not.toBe(bound.workspaceId);
+  expect(rebound.workspaceId).toMatch(/^[0-9a-f-]{36}$/u);
+  expect(existsSync(oldDatabase)).toBe(true);
+  expect(readFileSync(retainedMarker, "utf8")).toBe("memory from the first Agent");
+  expect(existsSync(join(resolvePaths(dataDir).workspacesDir, rebound.workspaceId, "preserved-memory.txt"))).toBe(false);
   expect(JSON.parse(rebindResult.stdout)).toMatchObject({
-    workspaceId: bound.workspaceId,
     agentId: second.agentId,
     agentRevisionPolicy: "follow_latest",
   });
@@ -1038,7 +1049,7 @@ test("manages a retained installation lifecycle and rejects the removed reposito
   ]);
   expect(unbindResult.code).toBe(0);
   expect(JSON.parse(unbindResult.stdout)).toMatchObject({
-    workspaceId: bound.workspaceId,
+    workspaceId: rebound.workspaceId,
     state: "unbound_retained",
   });
 });

@@ -1,3 +1,4 @@
+import { ExecutorWorkspaceBindings, type ExecutorWorkspaceScope } from "./workspace-bindings.ts";
 import { preparePluginResources, validatePluginPreparationReceipts, type PreparedPluginRunResources } from "./plugin-resources.ts";
 import { parseTextGuards } from "../domain.ts";
 import { pluginSupportParamsSchema, pluginSupportResultSchema, pluginPrepareParamsSchema, pluginPrepareResultSchema, pluginCommandResultSchema, type PluginRunSnapshot } from "./plugin-contract.ts";
@@ -42,7 +43,9 @@ import { materializePluginCliBin } from "./native-cli-process.ts";
  *
  * Trust notes for the parent (E4): the executor ignores the parent's workspace paths. For every run it creates
  * `executorRoot/workspaces/<personal|general>/<runRef>` (0700) and overrides workspaceRoot, workspaceId and
- * sessionScopeId; it also drops repositoryRoot/repositories/defaultRepositoryId/hostGrant and the in-process-only
+ * sessionScopeId. A trusted versioned workspace scope can instead select an executor-local persistent binding,
+ * adopting a legacy session directory in place when unclaimed; it never accepts a parent-supplied physical path.
+ * It also drops repositoryRoot/repositories/defaultRepositoryId/hostGrant and the in-process-only
  * callbacks (forgetEpoch, sessionGuard, memory). Capabilities: only a personal run asking for exactly [read, write] gets
  * write, and then `repositoryRoot` = its own workspace directory (a write session cannot use an allocation root);
  * every other run is forced to [read] with the allocation root.
@@ -199,6 +202,9 @@ type PrivateModelWire = NonNullable<z.infer<typeof linkSchemas.dispatchParams>["
 interface RunRecord extends MachineCapabilityRun, Omit<SelfCapabilityRun, "runRef" | "personal" | "deadlineAt" | "final" | "cancelled">, Omit<AgentCallCapabilityRun, "runRef" | "personal" | "deadlineAt" | "final" | "cancelled">, Omit<AgentArtifactCapabilityRun, "runRef" | "personal" | "deadlineAt" | "final" | "cancelled"> {
   /** The run's workspace directory once computed (the only place agent_artifacts reads or writes files); null before. */
   workspaceDir: string | null;
+  workspaceWrite: boolean;
+  /** Active execution lease; parked Runtime questions retain paths but release this lease. */
+  workspaceActive: boolean;
   /** The parent gave this personal run a forwarded host_skills.* port. */
   skillsEnabled: boolean;
   runRef: string;
@@ -217,6 +223,7 @@ interface RunRecord extends MachineCapabilityRun, Omit<SelfCapabilityRun, "runRe
   privateModel: PrivateModelWire | null;
   /** Durable private session key (personal runs only); set by the dispatch, never by run input. */
   sessionKey: string | null;
+  workspace: ExecutorWorkspaceScope | null;
   /** Captured from authenticated dispatch, never accepted from run/resume input. */
   knowledge: PersonalKnowledgeGrant | null;
   /** Captured from authenticated dispatch, never accepted from run/resume input. */
@@ -262,7 +269,7 @@ export async function awaitExecutorExecution(
   return settled;
 }
 
-const FORBIDDEN_INPUT = ["pluginSnapshot", "pluginPreparationId", "pluginResources", "hostProcessPath", "host_process_path", "pluginBinding", "pluginRoot", "workspaceRoot", "repositoryRoot", "repositories", "defaultRepositoryId", "hostGrant", "hostCapabilityBinding", "host_capability_binding", "hostSkillBinding", "host_skill_binding", "forgetEpoch", "sessionGuard", "memory", "chatIsolation", "externalKnowledge", "externalMcp", "mcpServers", "knowledgeInstallationId", "extraSkillScope"] as const;
+const FORBIDDEN_INPUT = ["workspace","pluginSnapshot", "pluginPreparationId", "pluginResources", "hostProcessPath", "host_process_path", "pluginBinding", "pluginRoot", "workspaceRoot", "repositoryRoot", "repositories", "defaultRepositoryId", "hostGrant", "hostCapabilityBinding", "host_capability_binding", "hostSkillBinding", "host_skill_binding", "forgetEpoch", "sessionGuard", "memory", "chatIsolation", "externalKnowledge", "externalMcp", "mcpServers", "knowledgeInstallationId", "extraSkillScope"] as const;
 // extraSkillScope is re-added only from the authenticated dispatch record (record.skillScope, fetched into skill-cache); never from input.
 const MAX_RESULT_TEXT = 1_048_576;
 const LEGACY_MAX_RESULT_TEXT = 400_000;
@@ -300,11 +307,13 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
   let relay: ModelRelay | null = null;
   let nativeCli: ReturnType<typeof setupExecutorNativeCli> | null = null;
   let host: RuntimeHost | null = null;
+  let workspaceBindings: ExecutorWorkspaceBindings | null = null;
   try {
     const args = parseExecutorArgs(argv);
     const secret = checkStartup(args);
     const paths = resolvePaths(args["--data-dir"], {});
     mkdirSync(paths.workspacesDir, { recursive: true, mode: 0o700 });
+    workspaceBindings = new ExecutorWorkspaceBindings(paths.root);
 
     let channel: LinkChannel | null = null;
     const runs = new Map<string, RunRecord>();
@@ -569,12 +578,13 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
       }
       // A session key (dispatch-level only) selects a stable directory/scope; otherwise everything is per run.
       const leaf = record.sessionKey === null ? record.runRef : `s-${record.sessionKey}`;
-      const dir = join(paths.workspacesDir, record.kind, leaf);
+      const binding = record.workspace === null ? null : workspaceBindings!.resolve(record.workspace, record.sessionKey);
+      const dir = binding?.path ?? join(paths.workspacesDir, record.kind, leaf);
       mkdirSync(dir, { recursive: true, mode: 0o700 });
       const st = lstatSync(dir);
       if (!st.isDirectory() || st.isSymbolicLink()) throw new Error("run_failed");
       chmodSync(dir, 0o700);
-      const base: Record<string, unknown> = { ...input, workspaceId: `${record.kind}-${leaf}`, sessionScopeId: record.sessionKey === null ? `executor:${record.runRef}` : `${DURABLE_SESSION_PREFIX}${record.sessionKey}` };
+      const base: Record<string, unknown> = { ...input, workspaceId: binding?.workspaceId ?? `${record.kind}-${leaf}`, sessionScopeId: record.sessionKey === null ? `executor:${record.runRef}` : `${DURABLE_SESSION_PREFIX}${record.sessionKey}` };
       if (record.privateModel !== null) {
         base.modelId = `private:${record.runRef}`;
       }
@@ -585,105 +595,136 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
       const wantsWrite = record.personal !== null && JSON.stringify(raw.requestedCapabilities) === JSON.stringify(["read", "write"]);
       // The model's relative paths resolve against the Runtime's root: `<dir>/runtime-root` for an allocation (read-only)
       // session, the directory itself when it is the repository root of a write session. agent_artifacts uses the same root.
-      record.workspaceDir = wantsWrite ? realpathSync(dir) : join(dir, "runtime-root");
+      const selectedRoot = realpathSync(dir);
+      // Readers may run together; a writer excludes every other active execution.
+      // Compare canonical roots rather than session keys so adopted aliases cannot bypass the fence.
+      if ([...runs.values()].some(other => other !== record && other.workspaceActive && other.workspaceDir !== null && (other.workspaceDir === selectedRoot || other.workspaceDir.startsWith(`${selectedRoot}/`) || selectedRoot.startsWith(`${other.workspaceDir}/`)) && (wantsWrite || other.workspaceWrite))) {
+        record.tracer.note("executor.workspace_busy", "该工作区已有运行正在使用，请在其结束后重试", { reason: "workspace_busy" }, "warn");
+        throw Error("workspace_busy");
+      }
+      record.workspaceDir = wantsWrite || binding !== null ? selectedRoot : join(dir, "runtime-root");
+      record.workspaceWrite = wantsWrite;
+      record.workspaceActive = true;
+      if (!wantsWrite && binding !== null) return { ...base, requestedCapabilities: ["read"], repositoryRoot: realpathSync(dir),
+        defaultRepositoryId: binding.workspaceId, repositories: [{ repositoryId: binding.workspaceId, rootPath: realpathSync(dir), accessMode: "read_only" }] } as unknown as GenericRunInput;
       if (!wantsWrite) return { ...base, requestedCapabilities: ["read"], workspaceRoot: dir } as unknown as GenericRunInput;
       return { ...base, requestedCapabilities: ["read", "write"], repositoryRoot: realpathSync(dir) } as unknown as GenericRunInput;
     };
 
     const execute = async (record: RunRecord, raw: Record<string, unknown>): Promise<{ runtimeRunId: string; taskId: string }> => {
-      if(record.cancelled)throw new Error("run_failed");
+      if(record.cancelled || record.workspaceActive)throw new Error("run_failed");
       const version=++record.executionVersion;
-      let runtime: RuntimeHost;
-      try { runtime = await runtimeFor(); }
-      catch (error) { await traceFailure(record, "executor.runtime_unavailable", "执行服务内的 Runtime 未能启动", error); throw error; }
-      try { await resolveSkills(record); }
-      catch (error) {
-        await traceFailure(record, "executor.skill_fetch_failed", "执行服务未能取得本次运行的 Skill", error);
-        throw new Error("run_failed");
+      let executionStarted = false;
+      try {
+        let runtime: RuntimeHost;
+        try { runtime = await runtimeFor(); }
+        catch (error) { await traceFailure(record, "executor.runtime_unavailable", "执行服务内的 Runtime 未能启动", error); throw error; }
+        try { await resolveSkills(record); }
+        catch (error) {
+          await traceFailure(record, "executor.skill_fetch_failed", "执行服务未能取得本次运行的 Skill", error);
+          throw new Error("run_failed");
+        }
+        if(record.cancelled || record.executionVersion!==version)throw new Error("run_failed");
+        let input: GenericRunInput;
+        try { input = sanitize(raw, record); }
+        catch (error) { await traceFailure(record, "executor.input_rejected", "执行服务拒绝了运行输入", error); throw new Error("run_failed"); }
+        record.tracer.note("executor.run.accepted", record.current === null ? "执行服务已接收运行" : "执行服务继续运行（收到回复）", {
+          kind: record.kind, capabilities: input.requestedCapabilities, model: input.modelId, private_model: record.privateModel !== null,
+          max_wall_seconds: (input.limits as { max_wall_seconds?: unknown } | undefined)?.max_wall_seconds,
+        });
+        const clientRequestId = `voxloom:${input.correlationId}`;
+        const existing = byClient.get(clientRequestId);
+        if (existing !== undefined && existing !== record) throw new Error("run_failed");
+        record.clientRequestIds.add(clientRequestId);
+        byClient.set(clientRequestId, record);
+        record.hookSeen = Promise.withResolvers<void>();
+        record.final = false;
+        const stampedRound = raw.runRound;
+        const runRound = typeof stampedRound === "number" && Number.isInteger(stampedRound) && stampedRound >= 1 ? stampedRound : 1;
+        const events = new RunEventSender({
+          runRound,
+          send: (batch, options) => {
+            if (channel === null || channel.isClosed) throw new LinkError("link_closed");
+            return channel.call(PARENT_METHODS.events, { runRef: record.runRef, ...batch }, { ...options, result: linkSchemas.empty });
+          },
+          onLoss: loss => {
+            record.tracer.note("executor.events.lost", "运行事件无法确认，进度流已停止", {
+              reason_code: loss.reasonCode, run_round: loss.runRound, batch_seq: loss.batchSeq,
+            }, "warn");
+            process.stderr.write("agent-executor: run_event_delivery_lost\n");
+          },
+        });
+        const started = Promise.withResolvers<string>();
+        if(record.cancelled || record.executionVersion!==version)throw new Error("run_failed");
+        const execution = runtime.run(input, {
+          onStarted: async ({ runtimeRunId, runtimeSessionId, pluginResourceDigest }) => {
+            if(record.pluginIdentity!==null && (record.pluginIdentity.runId!==runtimeRunId || record.pluginIdentity.sessionId!==runtimeSessionId)) throw Error("run_failed");
+            if(record.pluginResources!==null) {
+              if(!pluginResourceDigest || (record.pluginResourceDigest!==null&&record.pluginResourceDigest!==pluginResourceDigest))throw Error("run_failed");
+              record.pluginResourceDigest=pluginResourceDigest;
+            }
+            if (record.runtimeRunId !== null && record.runtimeRunId !== runtimeRunId) { started.reject(new Error("run_failed")); throw new Error("run_failed"); }
+            record.runtimeRunId = runtimeRunId;
+            started.resolve(runtimeRunId);
+            // A failed dispatch can time out before this identity becomes known.
+            // Cancel that exact late-starting run while retaining its lease until settlement.
+            if (record.cancelled) {
+              try { await runtime.cancelCodingTask({ runtimeRunId, operationId: `executor-cancel:${record.runRef}` }); }
+              catch { /* Keep observing the original execution; a failed cancel is not closure. */ }
+            }
+          },
+          onOutput: async (event) => { await events.send(projectOutputEvent(event)); },
+          onEvent: (event) => { record.tracer.event(event); void events.send(projectRunEnvelope(event)); },
+        });
+        executionStarted = true;
+        let rejected = false;
+        let startFailure = "run_failed";
+        // The trace reaches the parent before the result does: `run.await` answers only after this settles.
+        const settled: Promise<Settled> = execution.then(async (result) => {
+          // Revoke before any producer/trace drain; waiting executions retain the same binding.
+          record.final=result.waitingForInput!==true && !result.status.startsWith("waiting_");
+          await events.flush();
+          if (!events.legacyParent && (result.resultText?.length ?? 0) > MAX_RESULT_TEXT) events.markLost();
+          const waiting = result.waitingForInput === true ? result.waitingStatus ?? "waiting" : null;
+          record.tracer.note("executor.run.settled", waiting !== null ? `运行已挂起（${waiting}）` : `运行结束（${result.status}）`,
+            { status: result.status, ...(waiting === null ? {} : { waiting_status: waiting }), ...(result.errorText ? { error: result.errorText } : {}) },
+            waiting !== null || result.status === "partial" ? "warn" : result.status === "completed" ? "info" : "error");
+          await record.tracer.flush();
+          record.final = waiting === null && !result.status.startsWith("waiting_");
+          if (record.final) await releaseScoped(runtime, record);
+          return { ok: true as const, result, legacyParent: events.legacyParent,
+            ...(events.deliveryLoss === undefined ? {} : { eventDelivery: events.deliveryLoss }) };
+        }, async (error) => {
+          rejected = true;
+          if(error instanceof Error && error.message === "plugin_skill_conflict") startFailure = "plugin_namespace_conflict";
+          record.final = true;
+          await releaseScoped(runtime, record);
+          await events.flush();
+          await traceFailure(record, "executor.run.rejected", "运行在执行服务内异常结束", error);
+          return { ok: false as const };
+        }).finally(() => {
+          // Tool work and producer drains are quiescent, including a parked question.
+          // An old promise must never release a newer execution's lease.
+          if (record.executionVersion === version && record.currentVersion === version) record.workspaceActive = false;
+        });
+        record.current = settled;record.currentVersion=version;
+        void settled.then((value) => { if (!value.ok) started.reject(new Error(startFailure)); });
+        started.promise.catch(() => {});
+        let runtimeRunId: string;
+        try { runtimeRunId = await bounded(started.promise, RUNTIME_START_WAIT_MS); }
+        catch {
+          // A rejected run has already said why; only a run that is still pending here actually timed out.
+          if (!rejected) await traceFailure(record, "executor.run.start_failed", `Runtime 未能在 ${RUNTIME_START_WAIT_MS / 1000} 秒内开始运行`);
+          throw new Error(startFailure);
+        }
+        await Promise.race([record.hookSeen.promise, settled, sleep(HOOK_WAIT_MS)]);
+        return { runtimeRunId, taskId: record.taskId ?? runtimeRunId };
+      } catch (error) {
+        // Preparation failures have no Runtime promise to release the reservation.
+        // Once execution starts, retain it until that execution actually settles.
+        if (!executionStarted && record.executionVersion === version) record.workspaceActive = false;
+        throw error;
       }
-      let input: GenericRunInput;
-      try { input = sanitize(raw, record); }
-      catch (error) { await traceFailure(record, "executor.input_rejected", "执行服务拒绝了运行输入", error); throw new Error("run_failed"); }
-      record.tracer.note("executor.run.accepted", record.current === null ? "执行服务已接收运行" : "执行服务继续运行（收到回复）", {
-        kind: record.kind, capabilities: input.requestedCapabilities, model: input.modelId, private_model: record.privateModel !== null,
-        max_wall_seconds: (input.limits as { max_wall_seconds?: unknown } | undefined)?.max_wall_seconds,
-      });
-      const clientRequestId = `voxloom:${input.correlationId}`;
-      const existing = byClient.get(clientRequestId);
-      if (existing !== undefined && existing !== record) throw new Error("run_failed");
-      record.clientRequestIds.add(clientRequestId);
-      byClient.set(clientRequestId, record);
-      record.hookSeen = Promise.withResolvers<void>();
-      record.final = false;
-      const stampedRound = raw.runRound;
-      const runRound = typeof stampedRound === "number" && Number.isInteger(stampedRound) && stampedRound >= 1 ? stampedRound : 1;
-      const events = new RunEventSender({
-        runRound,
-        send: (batch, options) => {
-          if (channel === null || channel.isClosed) throw new LinkError("link_closed");
-          return channel.call(PARENT_METHODS.events, { runRef: record.runRef, ...batch }, { ...options, result: linkSchemas.empty });
-        },
-        onLoss: loss => {
-          record.tracer.note("executor.events.lost", "运行事件无法确认，进度流已停止", {
-            reason_code: loss.reasonCode, run_round: loss.runRound, batch_seq: loss.batchSeq,
-          }, "warn");
-          process.stderr.write("agent-executor: run_event_delivery_lost\n");
-        },
-      });
-      const started = Promise.withResolvers<string>();
-      if(record.cancelled || record.executionVersion!==version)throw new Error("run_failed");
-      const execution = runtime.run(input, {
-        onStarted: async ({ runtimeRunId, runtimeSessionId, pluginResourceDigest }) => {
-          if(record.pluginIdentity!==null && (record.pluginIdentity.runId!==runtimeRunId || record.pluginIdentity.sessionId!==runtimeSessionId)) throw Error("run_failed");
-          if(record.pluginResources!==null) {
-            if(!pluginResourceDigest || (record.pluginResourceDigest!==null&&record.pluginResourceDigest!==pluginResourceDigest))throw Error("run_failed");
-            record.pluginResourceDigest=pluginResourceDigest;
-          }
-          if (record.runtimeRunId !== null && record.runtimeRunId !== runtimeRunId) { started.reject(new Error("run_failed")); throw new Error("run_failed"); }
-          record.runtimeRunId = runtimeRunId;
-          started.resolve(runtimeRunId);
-        },
-        onOutput: async (event) => { await events.send(projectOutputEvent(event)); },
-        onEvent: (event) => { record.tracer.event(event); void events.send(projectRunEnvelope(event)); },
-      });
-      let rejected = false;
-      let startFailure = "run_failed";
-      // The trace reaches the parent before the result does: `run.await` answers only after this settles.
-      const settled: Promise<Settled> = execution.then(async (result) => {
-        // Revoke before any producer/trace drain; waiting executions retain the same binding.
-        record.final=result.waitingForInput!==true && !result.status.startsWith("waiting_");
-        await events.flush();
-        if (!events.legacyParent && (result.resultText?.length ?? 0) > MAX_RESULT_TEXT) events.markLost();
-        const waiting = result.waitingForInput === true ? result.waitingStatus ?? "waiting" : null;
-        record.tracer.note("executor.run.settled", waiting !== null ? `运行已挂起（${waiting}）` : `运行结束（${result.status}）`,
-          { status: result.status, ...(waiting === null ? {} : { waiting_status: waiting }), ...(result.errorText ? { error: result.errorText } : {}) },
-          waiting !== null || result.status === "partial" ? "warn" : result.status === "completed" ? "info" : "error");
-        await record.tracer.flush();
-        record.final = waiting === null && !result.status.startsWith("waiting_");
-        if (record.final) await releaseScoped(runtime, record);
-        return { ok: true as const, result, legacyParent: events.legacyParent,
-          ...(events.deliveryLoss === undefined ? {} : { eventDelivery: events.deliveryLoss }) };
-      }, async (error) => {
-        rejected = true;
-        if(error instanceof Error && error.message === "plugin_skill_conflict") startFailure = "plugin_namespace_conflict";
-        record.final = true;
-        await releaseScoped(runtime, record);
-        await events.flush();
-        await traceFailure(record, "executor.run.rejected", "运行在执行服务内异常结束", error);
-        return { ok: false as const };
-      });
-      record.current = settled;record.currentVersion=version;
-      void settled.then((value) => { if (!value.ok) started.reject(new Error(startFailure)); });
-      started.promise.catch(() => {});
-      let runtimeRunId: string;
-      try { runtimeRunId = await bounded(started.promise, RUNTIME_START_WAIT_MS); }
-      catch {
-        // A rejected run has already said why; only a run that is still pending here actually timed out.
-        if (!rejected) await traceFailure(record, "executor.run.start_failed", `Runtime 未能在 ${RUNTIME_START_WAIT_MS / 1000} 秒内开始运行`);
-        throw new Error(startFailure);
-      }
-      await Promise.race([record.hookSeen.promise, settled, sleep(HOOK_WAIT_MS)]);
-      return { runtimeRunId, taskId: record.taskId ?? runtimeRunId };
     };
 
     const find = (runRef: string): RunRecord => {
@@ -747,7 +788,7 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
         async handler(p) {
           if (runs.has(p.runRef)) throw new Error("run_failed");
           const sessionKey = p.session?.key ?? null;
-          if (sessionKey !== null && p.personal === null) throw new Error("run_failed");
+          if ((sessionKey !== null || p.workspace !== undefined) && p.personal === null) throw new Error("run_failed");
           const knowledge = p.knowledge ?? null;
           if (knowledge !== null && p.personal === null) throw new Error("run_failed");
           const mcp = p.mcp ?? null;
@@ -778,10 +819,10 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
             personal: p.personal === null ? null : { policyInput: p.personal.policyInput, durationMs: p.personal.deadlineAt === null ? null : Math.max(1, p.personal.deadlineAt - now) },
             deadlineAt: p.personal?.deadlineAt ?? null, clientRequestIds: new Set(), runtimeRunId: null, taskId: null,
             hookSeen: Promise.withResolvers<void>(), current: null, executionVersion:0, currentVersion:0, policy: null,
-            privateModel: p.privateModel ?? null, sessionKey, knowledge, mcp, skillScope: p.personal === null ? null : p.skillScope ?? null, skillRoots: null, final: false, tracer,
+            privateModel: p.privateModel ?? null, sessionKey, workspace: p.workspace ?? null, knowledge, mcp, skillScope: p.personal === null ? null : p.skillScope ?? null, skillRoots: null, final: false, tracer,
             nativeCliGuidance: typeof p.nativeCliGuidance === "string" ? p.nativeCliGuidance : null,
             machinesEnabled: p.machines === true && p.personal !== null, machineBinding: null, cancelled: false,
-            selfEnabled: p.self === true && p.personal !== null, selfBinding: null, agentsEnabled: p.agents === true && p.personal !== null, agentsBinding: null, artifactsEnabled: p.artifacts === true && p.personal !== null, artifactsBinding: null, workspaceDir: null, skillsEnabled: p.skills === true && p.personal !== null,
+            selfEnabled: p.self === true && p.personal !== null, selfBinding: null, agentsEnabled: p.agents === true && p.personal !== null, agentsBinding: null, artifactsEnabled: p.artifacts === true && p.personal !== null, artifactsBinding: null, workspaceDir: null, workspaceWrite: false, workspaceActive: false, skillsEnabled: p.skills === true && p.personal !== null,
           };
           if(pluginSnapshot!==null) {
             record.pluginBin=materializePluginCliBin({executorRoot:paths.root,socketPath:nativeCli!.socketPath,bun:process.execPath,runRef:p.runRef,bindings:pluginSnapshot.flatMap(e=>e.commandBindings)});
@@ -795,10 +836,32 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
             return await execute(record, p.input);
           }
           catch (error) {
-            if (record.privateModel !== null) {
-              unregisterPrivateModel(paths, record.runRef);
+            if (record.current === null) prune(record);
+            else {
+              // The caller never received a runRef, so no later run.await will clean it up.
+              // A start timeout is not execution closure: retain all local resources and
+              // the workspace fence until the original promise has actually settled.
+              record.cancelled = true;
+              void (async () => {
+                const settled = await record.current!.catch(() => null);
+                const waiting = settled?.ok === true && (settled.result.waitingForInput === true ||
+                  settled.result.waitingStatus || settled.result.status.startsWith("waiting_"));
+                if (waiting) {
+                  // Cancellation can race the initial waiting snapshot. Only a terminal
+                  // status of this settled execution proves that its parked run is closed.
+                  for (;;) {
+                    try {
+                      const closed = await awaitExecutorExecution(record, async id => (await runtimeFor()).runStatus(id));
+                      if (closed.closureStatus !== undefined) break;
+                    } catch { /* An unavailable status is not positive closure. */ }
+                    await sleep(200);
+                  }
+                }
+                try { if (host !== null) await releaseScoped(host, record); }
+                finally { prune(record); }
+              })().catch(() => {});
             }
-            runs.delete(p.runRef); for (const id of record.clientRequestIds) byClient.delete(id); throw error;
+            throw error;
           }
         },
       });
@@ -827,7 +890,7 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
           const record = find(p.runRef);
           record.cancelled = true;
           record.tracer.note("executor.run.cancel", "执行服务收到取消请求", undefined, "warn");
-          if (host !== null) await releaseScoped(host, record);
+          if (host !== null && !record.workspaceActive) await releaseScoped(host, record);
           if (record.runtimeRunId === null) return {};
           const runtime = await runtimeFor();
           try { await runtime.cancelCodingTask({ runtimeRunId: record.runtimeRunId, operationId: `executor-cancel:${record.runRef}` }); } catch { throw new Error("run_failed"); }
@@ -955,6 +1018,7 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
     if (error instanceof Refusal) return fatal(error.code, error.exit);
     return fatal("executor_failed", EXECUTOR_EXIT.failed);
   } finally {
+    workspaceBindings?.close();
     await nativeCli?.close();
     relay?.stop();
     const closing = host?.close();

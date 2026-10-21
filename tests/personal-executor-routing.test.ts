@@ -617,7 +617,7 @@ describe("personal tasks over the executor link (real executor child)", () => {
     expect(f.calls.dispatch[0]!.requestedCapabilities).toEqual(["read", "write"]);
     expect(f.driverCalls).toHaveLength(1); // exactly one personal execute
     expect(f.driverCalls[0]!.action).toMatchObject({ actionId: "dws.doc.search" });
-    const written = [...files(join(f.executorRoot, "workspaces", "personal"))].filter((p) => p.endsWith("/notes.txt"));
+    const written = [...files(join(f.executorRoot, "workspaces", "accounts"))].filter((p) => p.endsWith("/notes.txt"));
     expect(written).toHaveLength(1);
     expect(readFileSync(written[0]!, "utf8")).toBe("hello-e7\n");
     // Nothing was written into the admin root's workspaces, and no Runtime started in the admin process.
@@ -625,7 +625,7 @@ describe("personal tasks over the executor link (real executor child)", () => {
     // The command and the read-back both saw the content; the command ran inside the executor workspace.
     const results = f.upstream.log.toolResults.join("\n");
     expect(results).toContain("hello-e7");
-    expect(results).toContain(join(f.executorRoot, "workspaces", "personal"));
+    expect(results).toContain(join(f.executorRoot, "workspaces", "accounts"));
     noInProcessRuntime();
   }, 180_000);
 
@@ -637,7 +637,7 @@ describe("personal tasks over the executor link (real executor child)", () => {
     const results = f.upstream.log.toolResults.join("\n");
     const cwd = /CWD_IS=(\/[^\s"\\]+)/.exec(results)?.[1];
     expect(cwd).toBeDefined();
-    expect(cwd!.startsWith(join(f.executorRoot, "workspaces", "personal") + "/")).toBe(true);
+    expect(cwd!.startsWith(join(f.executorRoot, "workspaces", "accounts") + "/")).toBe(true);
     expect(cwd!.startsWith(f.root)).toBe(false);
     expect(join(f.root, "control", "personal-tools.sqlite").startsWith(cwd!)).toBe(false);
     noInProcessRuntime();
@@ -1254,7 +1254,7 @@ describe("bind lifecycle (stub link)", () => {
     ] });
     const registry = Registry.open(paths.registryDb); cleanups.push(() => registry.close());
     const agent = registry.createAgent({ displayName: "Assistant", modelId: "fixture.model", instructions: "Be brief." });
-    const state = { live: true, dispatches: [] as Array<{ session?: { key: string } | null }>, binds: [] as Array<(ids: { runtimeRunId: string; executionRunId: string }) => Promise<string>>, cancelled: 0, released: 0, ended: [] as string[],
+    const state = { live: true, dispatches: [] as Array<{ session?: { key: string } | null; workspace?: { version: number; accountId: string; agentOwnerId: string; agentId: string; contextKey: string } }>, binds: [] as Array<(ids: { runtimeRunId: string; executionRunId: string }) => Promise<string>>, cancelled: 0, released: 0, ended: [] as string[],
       await: Promise.withResolvers<{ status: string; waitingStatus?: string; resultText?: string }>() };
     const link: PersonalExecutorLink = {
       isLive: () => state.live,
@@ -1300,6 +1300,30 @@ describe("bind lifecycle (stub link)", () => {
     await until(() => f.state.dispatches.length === 2);
     expect(f.state.dispatches[1]!.session ?? null).toBeNull();
     for (const bad of ["short", "XY".repeat(32), "ab".repeat(33)]) await expect(f.service.admitChannelTask(A, channelInput(f, { key: bad }))).rejects.toThrow();
+  });
+
+  test("trusted workspace survives channel session resets, isolates groups and follows a schedule creator", async () => {
+    const f = stubFixture();
+    const installation = { installationId: "group-install", hostAccountId: A, conversationKind: "group" as const };
+    const first = await f.service.admitChannelTask(A, { ...channelInput(f, { key: "ab".repeat(32) }), installation });
+    await until(() => f.state.dispatches.length === 1);
+    expect(f.state.dispatches[0]!.workspace).toMatchObject({version:1,accountId:A,agentOwnerId:A,agentId:f.input().agent.agentId});
+    await f.service.admitChannelTask(A, { ...channelInput(f, { key: "cd".repeat(32) }), installation });
+    await until(() => f.state.dispatches.length === 2);
+    expect(f.state.dispatches[1]!.workspace).toEqual(f.state.dispatches[0]!.workspace);
+    const secondGroup = channelInput(f);
+    await f.service.admitChannelTask(A, { ...secondGroup, source: { ...secondGroup.source, conversationId: "another-group" }, installation: {...installation,installationId:"another-install"} });
+    await until(() => f.state.dispatches.length === 3);
+    expect(f.state.dispatches[2]!.workspace).not.toEqual(f.state.dispatches[0]!.workspace);
+    const schedule = f.service.schedules().create({userId:A,ownerAccountId:A,agentId:f.input().agent.agentId,message:"monitor",schedule:{kind:"interval",everySeconds:900},destination:{kind:"task_page"},createdFromRequestId:first.request.requestId,now:1_000});
+    await f.service.admitScheduledTask(A,{scheduleId:schedule.scheduleId,scheduledFor:schedule.nextRunAt!,agent:f.input().agent,input:"monitor"});
+    await until(() => f.state.dispatches.length === 4);
+    expect(f.state.dispatches[3]!.session ?? null).toBeNull();
+    expect(f.state.dispatches[3]!.workspace).toMatchObject({accountId:A,agentOwnerId:A,agentId:f.input().agent.agentId});
+    expect(f.state.dispatches[3]!.workspace).not.toEqual(f.state.dispatches[0]!.workspace);
+    await f.service.admitScheduledTask(A,{scheduleId:schedule.scheduleId,scheduledFor:schedule.nextRunAt!+900_000,agent:f.input().agent,input:"monitor"});
+    await until(() => f.state.dispatches.length === 5);
+    expect(f.state.dispatches[4]!.workspace).toEqual(f.state.dispatches[3]!.workspace);
   });
 
   test("channelTaskOutcome.usedPersonalData is false until an operation is released, then true", async () => {

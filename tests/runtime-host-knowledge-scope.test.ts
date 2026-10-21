@@ -7,7 +7,7 @@ import { inProcess, llmGateway } from "@aerie/agent-core";
 import { resolvePaths } from "../src/config/paths.ts";
 import { Registry } from "../src/storage/registry.ts";
 import { startup, type RunKnowledgeScopeCoordinator, type RunKnowledgeScopeIdentity } from "../src/knowledge/run-knowledge-scope.ts";
-import { mcpMountServerName, type McpRunGrant } from "../src/executor/mcp-mount.ts";
+import { mcpMountServerName, mcpMountToolPrefix, type McpRunGrant } from "../src/executor/mcp-mount.ts";
 import { startWebAccessServer } from "../src/web/access-server.ts";
 import { resolveWebAccessConfig } from "../src/web/access-config.ts";
 import { RuntimeHost, type GenericRunInput } from "../src/runtime/runtime-host.ts";
@@ -378,7 +378,7 @@ test("a run MCP mount joins the coordinator selection, is checked as merged, and
   expect(ids).toContain(name);
   expect(ids).toContain("public-notes");
   expect(ids.length).toBeGreaterThan(2);
-  expect(f.names(0)).toContain(providerName("mcp.mcp.read_note"));
+  expect(f.names(0)).toContain(providerName(`mcp.${mcpMountToolPrefix(grant)}.read_note`));
   // The merged selection is what question replies are validated against.
   const resumed = await f.host.run({ ...input, correlationId: "reply", message: "The first one" });
   expect(resumed.runtimeRunId).toBe(waiting.runtimeRunId);
@@ -415,4 +415,23 @@ test("enabled web access executes configured read-only web MCP without native we
   expect(f.webRequests).toEqual(["https://mcp.exa.ai/mcp"]);
   expect(result.status).toBe("completed");
   expect(JSON.stringify(f.requests[1]?.messages)).toContain("Current public news.");
+});
+
+test("two run MCP grants coexist in one repository while each Run selects only its own mount", async () => {
+  const f = await fixture({ scripts: [ask(), answer("Second finished"), answer("First resumed")] });
+  const firstGrant: McpRunGrant = { url: f.mountUrl, token: "A".repeat(43), servers: [{ serverId: "first", label: "First", readOnly: true }] };
+  const secondGrant: McpRunGrant = { ...firstGrant, token: "B".repeat(43), servers: [{ serverId: "second", label: "Second", readOnly: true }] };
+  const firstInput = f.input({ allowQuestionReply: true, externalMcp: firstGrant });
+  const parked = await f.host.run(firstInput);
+  expect(parked.waitingForInput).toBe(true);
+  expect((await f.host.run(f.input({ correlationId: "second", sessionScopeId: "second-session", externalMcp: secondGrant }))).status).toBe("completed");
+  const submissions = f.calls.filter(call => call.method === "runtime.coding.submit_run");
+  const selected = submissions.map(call => (call.params.mcp_scope as { server_ids: string[] }).server_ids);
+  const [firstName, secondName] = [mcpMountServerName(firstGrant), mcpMountServerName(secondGrant)];
+  expect(selected[0]).toContain(firstName); expect(selected[0]).not.toContain(secondName);
+  expect(selected[1]).toContain(secondName); expect(selected[1]).not.toContain(firstName);
+  const upserts = f.calls.filter(call => call.method === "runtime.coding.upsert_mcp" && [firstName, secondName].includes(String(call.params.name)));
+  expect(new Set(upserts.map(call => call.params.repository_id)).size).toBe(1);
+  expect(new Set(upserts.map(call => (call.params.config as { tool_prefix: string }).tool_prefix)).size).toBe(2);
+  expect((await f.host.run({ ...firstInput, correlationId: "reply", message: "Continue" })).runtimeRunId).toBe(parked.runtimeRunId);
 });

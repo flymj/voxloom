@@ -34,16 +34,19 @@ test("MEM-03 keeps member speech distinguishable from persisted free-text memory
   expect(result.runs.at(-1)!.input.hostGrant?.senderId).toBe("bob");
 });
 
-test("MEM-04 same Agent knowledge does not escape the installation and survives rebind", async () => {
+test("MEM-04 Agent switches isolate memory while retaining archived knowledge", async () => {
   const result = await replay(fixture(4));
   expect(result.runs[0]!.input.instructions.join("\n")).not.toContain("copperfalcon");
   expect(result.groups.g2!.candidates).toHaveLength(0);
-  expect(result.groups.g1!.candidates[0]!.content).toContain("copperfalcon");
+  expect(result.groups.g1!.candidates).toHaveLength(0);
+  expect(result.archivedGroups.g1![0]!.candidates[0]!.content).toContain("copperfalcon");
   const ownRuns = result.runs.slice(1);
   expect(result.runs[0]!.input.agentId).toBe(ownRuns[0]!.input.agentId);
   expect(ownRuns[0]!.input.agentId).not.toBe(ownRuns[1]!.input.agentId);
   expect(ownRuns[0]!.input.agentId).toBe(ownRuns[2]!.input.agentId);
-  expect(ownRuns[2]!.sections.retrieval.join("\n")).toContain("copperfalcon");
+  expect(ownRuns[0]!.sections.retrieval.join("\n")).toContain("copperfalcon");
+  expect(ownRuns[1]!.sections.retrieval.join("\n")).not.toContain("copperfalcon");
+  expect(ownRuns[2]!.sections.retrieval.join("\n")).not.toContain("copperfalcon");
 });
 
 test("MEM-05 full Dream failure keeps input available after storage reopen and same-day retry", async () => {
@@ -141,11 +144,14 @@ test("MEM-04 / M4: injections stay in their installation across A→B→A; the o
   const other = result.runs[0]!;
   expect([...other.sections.profile, ...other.sections.retrieval, ...other.sections.other].join("\n")).not.toContain("copperfalcon");
   expect(result.groups.g2!.tables.memory_injections).toEqual([]);
-  const own = result.groups.g1!.tables.memory_injections as Array<{ candidate_id: string; state: string; runtime_session_id: string }>;
-  const candidate = result.groups.g1!.candidates[0]!.candidateId;
-  // One retrieval injection per g1 question (before, during, after), each bound to its submission.
-  expect(own.map(row => [row.candidate_id, row.state])).toEqual([[candidate, "submitted"], [candidate, "submitted"], [candidate, "submitted"]]);
-  expect(result.runs.slice(1).every(run => run.sections.retrieval.join("\n").includes("copperfalcon"))).toBe(true);
+  const original = result.archivedGroups.g1![0]!;
+  const own = original.tables.memory_injections as Array<{ candidate_id: string; state: string; runtime_session_id: string }>;
+  const candidate = original.candidates[0]!.candidateId;
+  expect(own.map(row => [row.candidate_id, row.state])).toEqual([[candidate, "submitted"]]);
+  expect(result.groups.g1!.tables.memory_injections).toEqual([]);
+  expect(result.archivedGroups.g1![1]!.tables.memory_injections).toEqual([]);
+  expect(result.runs[1]!.sections.retrieval.join("\n")).toContain("copperfalcon");
+  expect(result.runs.slice(2).every(run => !run.sections.retrieval.join("\n").includes("copperfalcon"))).toBe(true);
 });
 
 test("MEM-08 / M1-b: rejected text is not reactivated by nightly Dream", async () => {

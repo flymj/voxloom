@@ -10,6 +10,7 @@ import {
   Registry,
   RevisionConflictError,
 } from "../src/storage/registry.ts";
+import { WorkspaceManager } from "../src/workspaces/workspace-manager.ts";
 import type { AgentKind } from "../src/domain.ts";
 import { canFrontConversation } from "../src/qca/remote-agent.ts";
 import { registryContinuityDigest, registryContinuitySnapshot } from "../src/deploy/registry-continuity.ts";
@@ -894,7 +895,7 @@ describe("registry", () => {
     expect(registry.getAgent(created.agentId)).toEqual(updated);
   });
 
-  test("rebinds without changing workspace identity", () => {
+  test("switching a group to a different Agent allocates an isolated workspace", () => {
     const registry = createRegistry();
     const firstAgent = registry.createAgent({
       displayName: "A",
@@ -924,16 +925,34 @@ describe("registry", () => {
     });
 
     const first = registry.bindGroup("c1", "g1", firstAgent.agentId, null);
+    const workspacesRoot = mkdtempSync(join(tmpdir(), "voxloom-rebind-memory-"));
+    roots.push(workspacesRoot);
+    const manager = new WorkspaceManager(workspacesRoot);
+    const oldStore = manager.open(first);
+    oldStore.memory().create({ origin: "operator", sourceRuntimeRunId: "legacy", title: "Old Agent memory", content: "Private baseline", learning: null,
+      activate: { tier: "confirmed", actor: { actorId: null, role: "operator", via: "cli" }, use: "profile" }, createdAt: 1 });
+    const same = registry.rebindInstallation(first.installationId, first.agentId, first.revision);
+    expect(same.workspaceId).toBe(first.workspaceId);
     const rebound = registry.bindGroup(
       "c1",
       "g1",
       secondAgent.agentId,
-      first.revision,
+      same.revision,
     );
 
-    expect(rebound.workspaceId).toBe(first.workspaceId);
+    expect(rebound.workspaceId).not.toBe(first.workspaceId);
     expect(rebound.installationId).toBe(first.installationId);
     expect(rebound.agentId).toBe(secondAgent.agentId);
+    expect(manager.open(rebound).memory().list()).toHaveLength(0);
+    expect(oldStore.memory().list().map(entry => entry.content)).toEqual(["Private baseline"]);
+    const third = registry.rebindInstallation(rebound.installationId, firstAgent.agentId, rebound.revision);
+    expect(third.workspaceId).not.toBe(rebound.workspaceId);
+    expect(third.workspaceId).not.toBe(first.workspaceId);
+    expect(manager.open(third).memory().list()).toHaveLength(0);
+    expect(manager.open(first).memory().list()).toHaveLength(1);
+    const unchanged = registry.bindGroup("c1", "g1", firstAgent.agentId, third.revision);
+    expect(unchanged.workspaceId).toBe(third.workspaceId);
+    manager.close();
   });
 
   test("pins Agent revisions and retains installation data through lifecycle changes", () => {
@@ -1009,7 +1028,6 @@ describe("registry", () => {
     );
     expect(rebound).toMatchObject({
       installationId: pinned.installationId,
-      workspaceId: pinned.workspaceId,
       agentId: secondAgent.agentId,
       state: "active",
       agentRevisionPolicy: "follow_latest",
@@ -1026,7 +1044,7 @@ describe("registry", () => {
     );
     expect(unbound).toMatchObject({
       installationId: pinned.installationId,
-      workspaceId: pinned.workspaceId,
+      workspaceId: rebound.workspaceId,
       state: "unbound_retained",
       enabled: false,
     });

@@ -937,7 +937,10 @@ export class Dispatcher {
       }
 
       // M1-e forget branch: an unaccepted freeze from an older forget epoch is dropped.
-      const installationStore = this.#workspaces?.open(installation);
+      const frozenAdmission = this.#registry.getInboxRunAdmission(inbox.inboxId);
+      const replayWorkspace = frozenAdmission === null ? null
+        : this.#registry.installationWorkspaceAtEpoch(installation.installationId, frozenAdmission.bindingEpoch);
+      let installationStore = this.#workspaces?.open(replayWorkspace ?? installation);
       // S5b-2b: a bound owner's DM keeps its memory in the owner x agent store (feature `personal-memory`); everything else is unchanged.
       const personalScope = await this.#personalMemoryScope(event, installation, channelAgent ?? this.#registry.resolveInstallationAgent(installation), trustedChannel, inspectedSender);
       const personalStore = this.#openPersonalStore(personalScope, installation, installationStore, trace);
@@ -952,6 +955,11 @@ export class Dispatcher {
       const replayPort = replayStore === undefined ? undefined
         : new ForegroundMemoryInjection(replayStore.memoryInjections(), planForegroundMemory({ entries: [], retrieval: [], senderId: event.senderId, now }));
       const admission = publicReadConversation ? null : await this.#runtime.prepareForegroundReplay?.(inbox.inboxId, replayEpoch, replayPort) ?? null;
+      // Legacy receipts may recover their immutable admission only during the lookup above.
+      // A rejected frozen submission instead uses the current binding, never the archived store.
+      const acceptedWorkspace = admission === null ? null
+        : this.#registry.installationWorkspaceAtEpoch(installation.installationId, admission.bindingEpoch);
+      installationStore = this.#workspaces?.open(acceptedWorkspace ?? installation);
       const agent = admission === null ? this.#registry.resolveInstallationAgent(installation)
         : this.#registry.getAgentRevision(admission.agentId, admission.agentRevision);
       if (!installation.enabled || agent === null || !agent.enabled) {
@@ -1696,7 +1704,7 @@ export class Dispatcher {
                   ...(event.provider === "chat" && chatPushIntent === null ? { chatIsolation: true } : {}),
                   sessionScopeId,
                   ...(sessionConcurrency === undefined ? {} : { sessionConcurrency }),
-                  workspaceId: installation.workspaceId,
+                  workspaceId: workspace?.identity().workspaceId ?? installation.workspaceId,
                   instructionRevision: agent.revision,
                   agentId: agent.agentId,
                   telemetry: {

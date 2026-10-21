@@ -6,7 +6,9 @@ import { installAccountTestPlugin, removeAccountTestRoot } from "./helpers/plugi
 //   VOXLOOM_PROVIDER_SKILLS_DIR=<printed bundle path> bun test tests/personal-executor-agent-call.test.ts
 // If the executor child cannot start (environment), the tests FAIL with the child's stderr; they never pass silently.
 import { afterEach, expect, spyOn, test } from "bun:test";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+import { Database } from "bun:sqlite";
+import type { ExecutorWorkspaceScope } from "../src/executor/workspace-bindings.ts";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -113,9 +115,10 @@ async function fixture() {
   const driver: PersonalActionDriver = { async *execute() { yield { kind: "completed", payload: { ok: true } }; } };
   let server: ExecutorLinkServer | null = null;
   const runRefs: string[] = [];
+  const runScopes = new Map<string, ExecutorWorkspaceScope>();
   const observed: PersonalExecutorLink = {
     isLive: () => server?.isLive() === true,
-    dispatchRun: input => { const p = server!.dispatchRun(input); void p.then(r => { runRefs.push(r.runRef); }, () => undefined); return p; },
+    dispatchRun: input => { const p = server!.dispatchRun(input); void p.then(r => { runRefs.push(r.runRef); if (input.workspace !== undefined) runScopes.set(r.runRef, input.workspace); }, () => undefined); return p; },
     resumeRun: (ref, input) => server!.resumeRun(ref, input),
     runStatus: ref => server!.runStatus(ref),
     cancelRun: ref => server!.cancelRun(ref),
@@ -175,9 +178,20 @@ async function fixture() {
     const limit = Date.now() + 60_000;
     for (;;) { const found = calls(parentId); if (found.length > 0 && pick(found[0]!.state)) return found; if (Date.now() > limit) throw new Error("call timeout: " + found.map(c => c.state)); await Bun.sleep(25); }
   };
-  /** The executor-owned run workspace of a dispatched run. A personal run is dispatched with read+write, so the workspace is the
-   *  per-run directory itself (a read-only run would resolve paths under `<dir>/runtime-root` instead). */
-  const workspaceOf = (runRef: string) => join(executorRoot, "workspaces", "personal", runRef);
+  /** Read the binding actually admitted by the executor; the fixture must not allocate its own replacement directory. */
+  const workspaceOf = (runRef: string) => {
+    const scope = runScopes.get(runRef);
+    if (scope === undefined) throw new Error("missing trusted workspace dispatch");
+    const scopeId = createHash("sha256").update(JSON.stringify([scope.version, scope.accountId, scope.agentOwnerId, scope.agentId, scope.contextKey])).digest("hex");
+    const bindings = new Database(join(executorRoot, "workspace-bindings.sqlite"), { readonly: true });
+    try {
+      const row = bindings.query<{ physical_path: string }, [string]>("SELECT physical_path FROM workspace_bindings WHERE scope_id=?").get(scopeId);
+      if (row === null) throw new Error("executor did not persist its trusted workspace binding");
+      expect(row.physical_path.startsWith(join(executorRoot, "workspaces", "accounts") + "/")).toBe(true);
+      expect(row.physical_path).not.toBe(join(executorRoot, "workspaces", "personal", runRef));
+      return row.physical_path;
+    } finally { bindings.close(); }
+  };
   return { root, executorRoot, upstream, service, side, agents, runRefs, start, until, calls, untilCall, workspaceOf, stderr };
 }
 type Fixture = Awaited<ReturnType<typeof fixture>>;

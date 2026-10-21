@@ -1,3 +1,4 @@
+import { persistedCodingStore } from "./historical-workspace.ts";
 import type {
   ConversationInstallation,
   RuntimeOutputEvent,
@@ -11,7 +12,7 @@ import {
   ensureCodingTaskNotification,
   materializeCodingTaskCompletionEffects,
 } from "./notification-service.ts";
-import { CodingTaskExecutionCoordinator } from "./task-execution-coordinator.ts";
+import { CodingTaskExecutionCoordinator, settleTerminalExecution } from "./task-execution-coordinator.ts";
 import type { CodingTaskRecord } from "./task-model.ts";
 import type {
   CodingArtifact,
@@ -132,9 +133,9 @@ export class CodingTaskScheduler {
       this.#registry.retryCodingTaskSchedule(schedule.taskId, now + this.#pollMs);
       return;
     }
-    const store = this.#workspaces.open(installation);
-    let task = store.getCodingTask(schedule.taskId);
-    if (task === null) {
+    const store = persistedCodingStore(this.#registry, this.#workspaces, installation.installationId, candidate => candidate.getCodingTask(schedule.taskId) !== null);
+    let task = store?.getCodingTask(schedule.taskId) ?? null;
+    if (task === null || store === null) {
       this.#registry.retryCodingTaskSchedule(schedule.taskId, now + this.#pollMs);
       return;
     }
@@ -142,6 +143,24 @@ export class CodingTaskScheduler {
     const latestAttempt = logicalTask === null
       ? null
       : store.getCodingTaskAttempt(logicalTask.latestAttemptId);
+    if (store.identity().workspaceId !== installation.workspaceId) {
+      if (logicalTask !== null && latestAttempt !== null && !["completed", "failed", "cancelled"].includes(task.status)) {
+        settleTerminalExecution({ registry: this.#registry, workspaces: this.#workspaces, store,
+          installation: { ...installation, workspaceId: store.identity().workspaceId }, task, logicalTask, attempt: latestAttempt,
+          status: "cancelled", detail: "binding_changed", completedAt: now });
+      } else {
+        if (!["completed", "failed", "cancelled"].includes(task.status)) store.transitionCodingTask({ taskId: task.taskId,
+          expectedRevision: task.revision, expectedStatus: task.status, nextStatus: "cancelled", updatedAt: now,
+          eventType: "binding.changed", detail: { reason: "binding_changed" }, patch: { errorText: "binding_changed", completedAt: now } });
+        this.#registry.completeCodingTaskSchedule(task.taskId,
+          task.status === "completed" || task.status === "failed" || task.status === "cancelled" ? task.status : "cancelled", now);
+      }
+      if (latestAttempt !== null) {
+        const pending = this.#registry.getCodingAttemptSchedule(latestAttempt.attemptId);
+        if (pending !== null && !["completed", "failed", "cancelled"].includes(pending.status)) this.#registry.requestCodingAttemptCancellation(latestAttempt.attemptId, now);
+      }
+      return;
+    }
     const eventSourcedAttemptPending = latestAttempt !== null &&
       !["completed", "failed", "cancelled"].includes(latestAttempt.status) &&
       store.domainEvents().readAggregate("coding_task", task.taskId)

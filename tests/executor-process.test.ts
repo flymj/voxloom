@@ -33,7 +33,7 @@ function fakeLlm(script: Step[], accept: () => string, bySession?: SessionScript
     hostname: "127.0.0.1", port: 0,
     async fetch(request) {
       const url = new URL(request.url);
-      if (url.pathname !== "/p/fixture/chat/completions") return new Response("no", { status: 404 });
+      if (url.pathname !== "/p/fixture/chat/completions" && url.pathname !== "/u/fixture-private/chat/completions") return new Response("no", { status: 404 });
       const auth = request.headers.get("authorization") ?? "";
       log.auth.push(auth);
       if (auth !== `Bearer ${accept()}`) { log.unauthorized += 1; return Response.json({ error: { message: "bad token" } }, { status: 401 }); }
@@ -89,7 +89,7 @@ function fakePort() {
   return { port, log, state };
 }
 
-async function fixture(options: { script: Step[]; modelTokens?: string[]; deadUrlFirst?: boolean; accept?: () => string; env?: Record<string, string>; skipSpawn?: boolean; bySession?: SessionScripts; slow?: { hold: boolean } } = { script: [] }) {
+async function fixture(options: { script: Step[]; modelTokens?: string[]; deadUrlFirst?: boolean; accept?: () => string; env?: Record<string, string>; skipSpawn?: boolean; bySession?: SessionScripts; slow?: { hold: boolean }; delayStarted?: boolean } = { script: [] }) {
   const linkDir = tmp("exe-link-"); chmodSync(linkDir, 0o750);
   const root = tmp("exe-root-"); chmodSync(root, 0o700);
   const secretFile = join(tmp("exe-sec-"), "secret"); writeFileSync(secretFile, SECRET, { mode: 0o400 });
@@ -104,6 +104,8 @@ async function fixture(options: { script: Step[]; modelTokens?: string[]; deadUr
     // The proxy's current origin travels with the token; `deadUrlFirst` simulates a proxy that moved.
     modelToken: () => { const n = tokenCalls++; return { token: tokens[Math.min(n, tokens.length - 1)]!, url: options.deadUrlFirst && n === 0 ? "http://127.0.0.1:1" : llm.url }; },
     heartbeat: { intervalMs: 200, missLimit: 3 },
+    grantPrivateModel: () => "fixture-private",
+    revokePrivateModel: () => {},
   });
   let server = await startLinkServer();
   cleanup.push(() => server.stop());
@@ -122,8 +124,27 @@ async function fixture(options: { script: Step[]; modelTokens?: string[]; deadUr
   const env = { PATH: process.env.PATH ?? "", HOME: root, VOXLOOM_EXECUTOR_ALLOW_SAME_UID_LINK: "1", ...(options.env ?? {}) };
   let proc: ReturnType<typeof Bun.spawn> | null = null;
   const stderr = { text: "" };
+  const releaseStarted = join(root, "release-started");
+  const reachedStarted = join(root, "reached-started");
+  const runtimeSettled = join(root, "runtime-settled");
+  const preload = join(root, "delay-started.ts");
+  if (options.delayStarted) writeFileSync(preload, `
+import { RuntimeHost } from ${JSON.stringify(join(REPO, "src/runtime/runtime-host.ts"))};
+import { existsSync, writeFileSync } from "node:fs";
+const original = RuntimeHost.prototype.run;
+RuntimeHost.prototype.run = async function(input, options = {}) {
+  if (input.message !== "DELAY-STARTED") return original.call(this, input, options);
+  try {
+    return await original.call(this, input, { ...options, onStarted: async (ids) => {
+      writeFileSync(${JSON.stringify(reachedStarted)}, "reached");
+      while (!existsSync(${JSON.stringify(releaseStarted)})) await Bun.sleep(10);
+      await options.onStarted?.(ids);
+    } });
+  } finally { writeFileSync(${JSON.stringify(runtimeSettled)}, "settled"); }
+};
+`);
   const spawn = async () => {
-    const child = Bun.spawn([process.execPath, join(REPO, "src/main.ts"), ...args], { cwd: REPO, env, stdout: "pipe", stderr: "pipe" });
+    const child = Bun.spawn([process.execPath, ...(options.delayStarted ? ["--preload", preload] : []), join(REPO, "src/main.ts"), ...args], { cwd: REPO, env, stdout: "pipe", stderr: "pipe" });
     proc = child;
     cleanup.push(() => { child.kill("SIGKILL"); });
     void (async () => { for await (const c of child.stderr as ReadableStream<Uint8Array>) stderr.text += new TextDecoder().decode(c); })();
@@ -147,7 +168,7 @@ async function fixture(options: { script: Step[]; modelTokens?: string[]; deadUr
     deadlineAt: Date.now() + 120_000,
     bind: async (ids: { runtimeRunId: string; executionRunId: string }) => { binds.push(ids); return ADMISSION; },
   });
-  return { get server() { return server; }, restartServer, root, linkDir, secretFile, llm, fp, ended, get proc() { return proc; }, restart, stderr, input, personal, args, env, tokenCalls: () => tokenCalls };
+  return { get server() { return server; }, restartServer, root, linkDir, secretFile, llm, fp, ended, get proc() { return proc; }, restart, stderr, input, personal, args, env, releaseStarted, reachedStarted, runtimeSettled, tokenCalls: () => tokenCalls };
 }
 /** awaitRun with a diagnostic on timeout (never prints secrets: ops and counts only). */
 async function finalOf(f: Awaited<ReturnType<typeof fixture>>, runRef: string, ms = 60_000) {
@@ -513,3 +534,92 @@ test("real executor negotiates prepared plugins and forwards a captured fourth a
  const resumed=await f.server.resumeRun(started.runRef,{...input,correlationId:`${String(input.correlationId)}:reply:1`,message:"Continue",allowQuestionReply:true});expect(resumed.runtimeRunId).toBe(started.runtimeRunId);
  const result=await finalOf(f,started.runRef);expect(result.status).toBe("completed");expect(executed).toEqual([{bindingId:"captured-fourth",argv:["read"]},{bindingId:"captured-fourth",argv:["read"]}]);expect(JSON.stringify(f.llm.log.bodies)).toContain("fourth-through-parent");
 },60000);
+
+
+describe("executor stable scoped workspaces", () => {
+  test("trusted scopes retain files across fresh sessions, isolate groups, and ignore raw path hints", async () => {
+    const named = (name: string, args: Record<string, unknown>): Step => ({ tool: "named", name, args });
+    const f = await fixture({ script: [], bySession: {
+      "SCOPE-WRITE": [named("write_file", { path: "baseline.json", content: "retained-baseline" })],
+      "SCOPE-READ": [named("read_file", { path: "baseline.json" })],
+      "OTHER-GROUP": [named("read_file", { path: "baseline.json" })],
+    } });
+    const workspace = { version: 1 as const, accountId: "account-a", agentOwnerId: "owner-a", agentId: "agent-a", contextKey: "a".repeat(64) };
+    const run = async (message: string, contextKey = workspace.contextKey, writable = true) => {
+      const started = await f.server.dispatchRun({ input: f.input({ message, requestedCapabilities: writable ? ["read", "write"] : ["read"], workspaceRoot: "/forged/root", repositoryRoot: "/forged/repository", workspace: { ...workspace, contextKey: "f".repeat(64) } }), personal: f.personal(), workspace: { ...workspace, contextKey } });
+      expect((await finalOf(f, started.runRef)).status).toBe("completed");
+    };
+    await run("SCOPE-WRITE"); await f.restart(); await run("SCOPE-READ", workspace.contextKey, false);
+    expect(JSON.stringify(f.llm.log.bodies.at(-1))).toContain("retained-baseline");
+    expect(JSON.stringify(f.llm.log.bodies.at(-1))).not.toContain("SCOPE-WRITE");
+    await run("OTHER-GROUP", "b".repeat(64));
+    expect(JSON.stringify(f.llm.log.bodies.at(-1))).not.toContain("retained-baseline");
+    await expect(f.server.dispatchRun({ input: f.input(), personal: null, workspace })).rejects.toThrow("executor_call_failed");
+  }, 240_000);
+});
+
+test("a live writer fences the stable workspace across different Runtime sessions until completion", async () => {
+  const slow = { hold: true }; const f = await fixture({ script: [], slow });
+  const workspace = { version: 1 as const, accountId: "account-lock", agentOwnerId: "owner", agentId: "agent", contextKey: "c".repeat(64) };
+  const dispatch = (key: string, trace?: (steps: TraceWireStep[]) => void, write = true) => f.server.dispatchRun({ input: f.input({ requestedCapabilities: write ? ["read", "write"] : ["read"] }), personal: f.personal(), workspace, session: { key }, ...(trace ? { trace } : {}) });
+  const first = await dispatch("a".repeat(64));
+  const steps: TraceWireStep[] = [];
+  await expect(dispatch("b".repeat(64), batch => steps.push(...batch))).rejects.toThrow("executor_run_failed");
+  expect(steps.some(step => step.kind === "executor.workspace_busy")).toBe(true);
+  // A reader is also refused while a writer is active: it must not observe a partially updated baseline.
+  await expect(dispatch("d".repeat(64), undefined, false)).rejects.toThrow("executor_run_failed");
+  slow.hold = false; expect((await finalOf(f, first.runRef)).status).toBe("completed");
+  const next = await dispatch("b".repeat(64)); expect((await finalOf(f, next.runRef)).status).toBe("completed");
+}, 240_000);
+
+test("a parked question releases its workspace lease and resume reacquires it", async () => {
+  const slow = { hold: false };
+  const f = await fixture({ script: [], slow, bySession: {
+    "LEASE-QUESTION": [{ tool: "ask", args: { prompt: "Continue?", choices: [{ label: "Yes" }] } }],
+    "LEASE-ACTIVE": [],
+    "LEASE-RESUME": [],
+  } });
+  const workspace = { version: 1 as const, accountId: "lease-account", agentOwnerId: "owner", agentId: "agent", contextKey: "e".repeat(64) };
+  const input = f.input({ message: "LEASE-QUESTION", requestedCapabilities: ["read", "write"] });
+  const first = await f.server.dispatchRun({ input, personal: f.personal(), workspace, session: { key: "a".repeat(64) } });
+  expect((await finalOf(f, first.runRef)).waitingStatus).toBe("waiting_user");
+  slow.hold = true;
+  const second = await f.server.dispatchRun({ input: f.input({ message: "LEASE-ACTIVE", requestedCapabilities: ["read", "write"] }), personal: f.personal(), workspace, session: { key: "b".repeat(64) } });
+  const reply = { ...input, correlationId: `${String(input.correlationId)}:reply:1`, message: "LEASE-RESUME", allowQuestionReply: true };
+  await expect(f.server.resumeRun(first.runRef, reply)).rejects.toThrow("executor_run_failed");
+  expect(await f.server.runStatus(first.runRef)).toEqual({ status: "waiting_user" });
+  slow.hold = false;
+  expect((await finalOf(f, second.runRef)).status).toBe("completed");
+  const resumed = await f.server.resumeRun(first.runRef, reply);
+  expect(resumed.runtimeRunId).toBe(first.runtimeRunId);
+  expect((await finalOf(f, first.runRef)).status).toBe("completed");
+}, 240_000);
+
+test("a delayed Runtime start retains its workspace lease after dispatch timeout until actual settlement", async () => {
+  const slow = { hold: true };
+  const f = await fixture({ script: [], slow, delayStarted: true });
+  const workspace = { version: 1 as const, accountId: "timeout-account", agentOwnerId: "owner", agentId: "agent", contextKey: "f".repeat(64) };
+  const dispatch = (message: string, trace?: (steps: TraceWireStep[]) => void) => f.server.dispatchRun({
+    input: f.input({ message, requestedCapabilities: ["read", "write"] }), personal: f.personal(), workspace,
+    ...(message === "DELAY-STARTED" ? { privateModel: { route: { tenantRoot: f.root, modelId: "fixture:model", providerId: "fixture", model: "model", requestProfile: "standard" as const }, apiFormat: "openai" as const, entry: { capabilities: ["text_generation", "streaming", "tool_use"] } } } : {}),
+    ...(trace ? { trace } : {}),
+  });
+  const privateModels = () => Object.keys(JSON.parse(readFileSync(join(f.root, "runtime/runtime-models.json"), "utf8")).catalog).filter(key => key.startsWith("private:"));
+  const first = dispatch("DELAY-STARTED");
+  // Attach rejection handling immediately: this intentionally exercises the production 30-second timeout.
+  const refused = expect(first).rejects.toThrow("executor_run_failed");
+  await until(() => existsSync(f.reachedStarted));
+  await refused;
+  expect(existsSync(f.runtimeSettled)).toBe(false);
+  expect(privateModels()).toHaveLength(1);
+  const steps: TraceWireStep[] = [];
+  await expect(dispatch("CONCURRENT", batch => steps.push(...batch))).rejects.toThrow("executor_run_failed");
+  expect(steps.some(step => step.kind === "executor.workspace_busy")).toBe(true);
+  slow.hold = false;
+  writeFileSync(f.releaseStarted, "release");
+  await until(() => existsSync(f.runtimeSettled));
+  // A timed-out caller cannot run await/release; eventual retirement must happen autonomously.
+  await until(() => privateModels().length === 0);
+  const next = await dispatch("AFTER-SETTLEMENT");
+  expect((await finalOf(f, next.runRef)).status).toBe("completed");
+}, 90_000);
