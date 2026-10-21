@@ -990,6 +990,24 @@ export class AccountStore {
     });
   }
 
+  /** Confirm a completed link only to its target, including older tabs consumed before an operator linked it. */
+  completedAccountLink(userId: string, linkId: string): boolean {
+    return guarded(() => {
+      identifier(userId); identifier(linkId);
+      if (this.getUser(userId)?.enabled !== true) return false;
+      const histories = this.db.query(`SELECT identities_json FROM account_linked_history h
+        WHERE h.target_user_id=? AND (h.link_id=? OR EXISTS (
+          SELECT 1 FROM account_audit a WHERE a.user_id=h.source_user_id
+            AND a.event='login_link.used' AND json_extract(a.detail_json,'$.purpose')='link_existing'
+            AND json_extract(a.detail_json,'$.link_id')=?))`).all(userId, linkId, linkId) as Array<{ identities_json: string }>;
+      const bindings = this.dingtalkBindings().status(userId).bindings;
+      return histories.some(row => (JSON.parse(row.identities_json) as LoginLinkIdentity[]).length > 0
+        && (JSON.parse(row.identities_json) as LoginLinkIdentity[]).every(identity =>
+        bindings.some(binding => binding.identity.clientId === identity.clientId
+          && binding.identity.corpId === identity.corpId && binding.identity.subjectId === identity.subjectId)));
+    });
+  }
+
   /** Link identities atomically. Nonempty sources remain intact as history owners; empty sources keep the original cleanup. */
   linkExistingAccount(input: { linkId: string; targetUserId: string; hasData: boolean; now?: number }): {
     fromUserId: string; toUserId: string; username: string; identities: Array<{ clientId: string; corpId: string; subjectId: string }>;
@@ -1002,7 +1020,8 @@ export class AccountStore {
         const previous = this.db.query("SELECT source_user_id,target_user_id,identities_json FROM account_linked_history WHERE link_id=?").get(input.linkId) as { source_user_id: string; target_user_id: string; identities_json: string } | null;
         if (previous !== null) {
           const target = this.getUser(input.targetUserId);
-          if (previous.target_user_id !== input.targetUserId || target?.enabled !== true) throw new AccountError("LINK_INVALID");
+          if (previous.target_user_id !== input.targetUserId || target?.enabled !== true
+            || !this.completedAccountLink(input.targetUserId, input.linkId)) throw new AccountError("LINK_INVALID");
           return { fromUserId: previous.source_user_id, toUserId: target.userId, username: target.username,
             identities: JSON.parse(previous.identities_json) as Array<{ clientId: string; corpId: string; subjectId: string }>, historyRetained: true as const };
         }

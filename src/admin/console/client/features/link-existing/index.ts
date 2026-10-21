@@ -26,7 +26,7 @@ async function errorText(response: Response, fallback: string): Promise<string> 
 
 /** The login form with the banner; on a successful password login it asks the server to move the DingTalk identity to that account. */
 export function mountLinkExisting(root: HTMLElement, linkId: string, deps: LinkExistingDeps): { dispose(): void } {
-  let disposed = false, busy = false;
+  let disposed = false, busy = false, loginAttempted = false;
   root.replaceChildren();
   const screen = el("section", "auth-screen"), panel = el("div", "auth-panel panel");
   const form = el("form"); form.id = "auth-form";
@@ -38,13 +38,19 @@ export function mountLinkExisting(root: HTMLElement, linkId: string, deps: LinkE
   fields.append(field("用户名", username), field("密码", password), submit);
   form.append(fields);
   const show = (text: string) => { message.textContent = text; message.hidden = text === ""; };
+  const showLinked = (name: string) => {
+    if (disposed) return;
+    panel.replaceChildren(el("div", "brand", "VoxLoom"), el("h1", "", "已绑定"),
+      note(`你的钉钉身份已绑定到帐号「${name}」，无需重复操作。已有任务和数据均已保留。`),
+      button("进入管理台", () => { if (!disposed) deps.navigate("/?via=link#home"); }));
+  };
   form.addEventListener("submit", event => {
     event.preventDefault();
     if (disposed || busy) return;
     const values = { username: username.value.trim(), password: password.value };
     password.value = "";
     if (values.username === "" || values.password === "") { show("请填写用户名和密码。"); return; }
-    busy = true; fields.disabled = true; show("正在确认登录…");
+    busy = true; loginAttempted = true; fields.disabled = true; show("正在确认登录…");
     void (async () => {
       try {
         const login = await deps.fetch("/api/auth/v1/login", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(values) });
@@ -54,6 +60,8 @@ export function mountLinkExisting(root: HTMLElement, linkId: string, deps: LinkE
         const linked = await deps.fetch("/api/auth/v1/dingtalk/link-existing", { method: "POST",
           headers: { "content-type": "application/json", "x-voxloom-account-id": accountId }, body: JSON.stringify({ linkId }) });
         if (!linked.ok) { show(await errorText(linked, "链接已失效，请回钉钉重新发送「关联已有帐号」。")); return; }
+        const result = await linked.json() as { alreadyLinked?: boolean; username?: string };
+        if (result.alreadyLinked === true && typeof result.username === "string") { showLinked(result.username); return; }
         show("已关联。正在进入管理台…");
         if (!disposed) deps.navigate("/?via=link#home");
       } catch {
@@ -66,5 +74,13 @@ export function mountLinkExisting(root: HTMLElement, linkId: string, deps: LinkE
   panel.append(el("div", "brand", "VoxLoom"), el("h1", "", "关联已有帐号"), note(LINK_EXISTING_BANNER), form,
     button("没有已有帐号，直接使用", () => { if (!disposed && !busy) deps.navigate("/?via=link#home"); }), message);
   screen.append(panel); root.append(screen);
+  void (async () => {
+    try {
+      const response = await deps.fetch(`/api/auth/v1/dingtalk/link-existing?linkId=${encodeURIComponent(linkId)}`, { method: "GET" });
+      if (!response.ok || disposed || loginAttempted) return;
+      const result = await response.json() as { linked?: boolean; username?: string };
+      if (!disposed && !loginAttempted && result.linked === true && typeof result.username === "string") showLinked(result.username);
+    } catch { /* An expired browser session still gets the password form. */ }
+  })();
   return { dispose() { disposed = true; } };
 }

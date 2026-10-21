@@ -367,3 +367,29 @@ test("a link that was not issued for link_existing cannot move a binding", async
   expect((await f.http.handle(f.link({ linkId: used.linkId })))!.status).toBe(401);
   expect(f.store.getUser(f.auto.userId)).not.toBeNull();
 });
+
+test("completed binding is recognized through an older consumed link without replaying notices or leaking the target", async () => {
+  const f = await linkExistingFixture({ noHook: true });
+  // The user has an earlier tab open; an operator later completes linking with a fresh link.
+  const older = f.linkId;
+  const later = f.store.issueLoginLink({ userId: f.auto.userId, purpose: "link_existing", identity: f.identity, now: Date.now() + 31_000 });
+  const used = f.store.consumeLoginLink(later.token, { now: Date.now() + 31_001 });
+  f.store.linkExistingAccount({ linkId: used.linkId, targetUserId: f.existing.userId, hasData: true, now: Date.now() + 31_002 });
+  expect(f.store.loginLink(older)).toBeNull();
+  const get = (cookie?: string, id = older) => request(`dingtalk/link-existing?linkId=${id}`, undefined, cookie);
+  expect((await f.http.handle(get()))!.status).toBe(401);
+  const status = (await f.http.handle(get(f.cookie)))!;
+  expect(status.status).toBe(200);
+  expect(await status.json()).toEqual({ linked: true, username: "alice" });
+  const retry = (await f.http.handle(f.link({ linkId: older })))!;
+  expect(retry.status).toBe(200);
+  expect(await retry.json()).toMatchObject({ linked: true, alreadyLinked: true, username: "alice" });
+  expect(f.dms).toEqual([]);
+  const stranger = await f.store.register({ username: "stranger", password: "Stranger-password-123" });
+  expect(await (await f.http.handle(get(`voxloom_session=${stranger.sessionToken}`)))!.json()).toEqual({ linked: false });
+  expect(await (await f.http.handle(get(f.cookie, crypto.randomUUID())))!.json()).toEqual({ linked: false });
+  const binding = f.store.dingtalkBindings().status(f.existing.userId).bindings[0]!;
+  f.store.dingtalkBindings().unbind(f.existing.userId, binding.bindingId);
+  expect(await (await f.http.handle(get(f.cookie)))!.json()).toEqual({ linked: false });
+  expect((await f.http.handle(f.link({ linkId: used.linkId })))!.status).toBe(401);
+});
