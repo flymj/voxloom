@@ -19,7 +19,14 @@ test("foreground question reply and replay retain parent lineage without a new m
      { kind: "model.stop", payload: { reason: "tool_calls" } }],
     [{ kind: "model.content.delta", payload: { delta: "已完成说明" } }, { kind: "model.stop", payload: { reason: "stop" } }],
   ]);
-  const host = await RuntimeHost.start({ paths, sessionStore: f.registry, modelGateway: { async *astream(request) { calls++; yield* corpus.astream(request); } } });
+  const host = await RuntimeHost.start({ paths, sessionStore: f.registry, modelGateway: { async *astream(request) {
+    if (request.purpose === "completion_confirmation") {
+      yield { kind: "model.content.delta", payload: { delta: '{"aligned":true,"gaps":[]}' } };
+      yield { kind: "model.stop", payload: { reason: "stop" } };
+      return;
+    }
+    calls++; yield* corpus.astream(request);
+  } } });
   const agent = f.registry.getAgent(installation.agentId)!;
   const base = { sessionScopeId: `${installation.installationId}:foreground:user`, workspaceId: installation.workspaceId,
     instructionRevision: agent.revision, agentId: agent.agentId, modelId: "fixture:model", requestedCapabilities: ["read"] as const,
