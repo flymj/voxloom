@@ -1,0 +1,72 @@
+{
+  "id": "gerrit",
+  "version": "0.1.0",
+  "hostApiVersion": 1,
+  "display": {
+    "name": "Gerrit",
+    "description": "查询变更、查看代码与评审，使用已连接的 Gerrit 账号",
+    "icon": "code"
+  },
+  "configFields": [
+    {
+      "key": "baseUrl",
+      "label": "Gerrit HTTPS 地址（可包含部署路径）",
+      "type": "text",
+      "required": true
+    },
+    {
+      "key": "username",
+      "label": "Gerrit 用户名",
+      "type": "text",
+      "required": true
+    }
+  ],
+  "auth": {
+    "adapter": "auth/adapter.ts",
+    "allowedAuthorizationOrigins": [],
+    "kinds": [
+      "credential_input"
+    ]
+  },
+  "capabilities": [
+    "gerrit"
+  ],
+  "skills": [
+    {
+      "name": "usage",
+      "description": "查询 Gerrit 变更、代码差异和评审，调用已连接实例的 REST API",
+      "entry": "skills/usage/SKILL.md",
+      "resources": []
+    }
+  ],
+  "scripts": [
+    "scripts/cli.ts"
+  ],
+  "commands": [
+    {
+      "alias": "gerrit",
+      "adapter": "commands/adapter.ts",
+      "executable": "cli",
+      "platforms": [
+        "darwin",
+        "linux"
+      ]
+    }
+  ],
+  "dependencies": [
+    {
+      "id": "cli",
+      "source": "deployment",
+      "executable": true,
+      "verification": "sha256"
+    },
+    {
+      "id": "script",
+      "source": "package",
+      "path": "scripts/cli.ts",
+      "sha256": "5e0d1723d3f1d7043ad29a7ca6bf36019cb1d0a45df372fc6e52f6e05be3d7e6",
+      "executable": false
+    }
+  ],
+  "credentialFormat": "gerrit-v1"
+}

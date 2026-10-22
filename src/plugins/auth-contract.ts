@@ -2,6 +2,11 @@ import type { PersonalExternalIdentity, PersonalHealthResult } from '../accounts
 import type { PersonalProcessOutcome } from '../accounts/personal-tools/process-host.ts';
 import type { PluginId } from './model.ts';
 export type PluginAuthPrompt = {
+    kind: 'credential_input';
+    label: string;
+    description: string;
+    expiresAt: number;
+} | {
     kind: 'browser_authorization';
     authorizationUrl: string;
     acceptsCallback: boolean;

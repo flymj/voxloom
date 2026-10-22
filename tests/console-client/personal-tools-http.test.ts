@@ -155,7 +155,7 @@ test("mounted marketplace authenticates fourth package without a DWS binary and 
   const f = await marketplaceFixture();
   expect(process.env.VOXLOOM_DWS_BINARY).toBeUndefined();
   const before = await catalog(f);
-  expect(before.map(item => item.id).sort()).toEqual(["a1", "dws", "fourth", "github"]);
+  expect(before.map(item => item.id).sort()).toEqual(["a1", "dws", "fourth", "gerrit", "github"]);
   expect(before.find(item => item.id === "fourth")).toMatchObject({ account: null, activeAuthSessionId: null });
   expect((await f.call(f.alice, `${PLUGINS}/fourth/auth`, { method: "POST", body: {} })).status).toBe(409);
   expect(f.fourth.loginCount()).toBe(0);

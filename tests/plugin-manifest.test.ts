@@ -7,6 +7,13 @@ import { pluginIdSchema, pluginSkillIdSchema } from "../src/plugins/model.ts";
 import { writePluginPackage } from "./helpers/plugin-package.ts";
 
 const roots: string[] = [];
+test('credential-only authentication needs no browser origin but browser authentication does', () => {
+  const value = manifest();
+  value.auth = { adapter: 'auth.js', allowedAuthorizationOrigins: [], kinds: ['credential_input'] };
+  expect(parsePluginDefinition(value).auth?.kinds).toEqual(['credential_input']);
+  value.auth.kinds.push('browser_authorization');
+  expect(() => parsePluginDefinition(value)).toThrow();
+});
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
 function manifest(): any {
   const root = mkdtempSync(join(tmpdir(), "voxloom-plugin-manifest-")); roots.push(root);
