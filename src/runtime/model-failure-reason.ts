@@ -44,6 +44,10 @@ export class ModelFailureTracker {
   #attempts: AttemptFailure[] = [];
   observe(type: string, data: unknown): void {
     if (RESET_KINDS.has(type)) { this.#attempts = []; return; }
+    if (type === "model.retry" && rec(data).scene === "provider_output_discarded") {
+      this.#attempts.push({ retryDecision: "retry" });
+      return;
+    }
     if (FAILURE_KINDS.has(type)) this.#attempts.push({ ...attemptFailureFromData(data), ...(type === "model.error" ? { code: safe(rec(data).code) ?? "model_error" } : {}) });
   }
   get attempts(): readonly AttemptFailure[] { return this.#attempts; }

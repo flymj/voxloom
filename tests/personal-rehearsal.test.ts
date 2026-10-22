@@ -55,7 +55,7 @@ function fakeUpstream(scripts: Record<string, Step[]>) {
       const marker = Object.keys(scripts).find((m) => text.includes(m));
       const step = marker === undefined ? undefined : scripts[marker]![body.messages.filter((m) => m.role === "tool").length];
       const names = (body.tools ?? []).map((t) => String(t.function?.name ?? ""));
-      log.toolResults = body.messages.filter((m) => m.role === "tool").map((m) => JSON.stringify(m.content));
+      log.toolResults.push(...body.messages.filter((m) => m.role === "tool").map((m) => JSON.stringify(m.content)));
       const name = step === undefined ? undefined : names.find((n) => n.startsWith("personal_tools_execute"));
       const chunk = (delta: Record<string, unknown>, finish: string | null) => ({ id: "c1", object: "chat.completion.chunk", created: 1, model: "m", choices: [{ index: 0, delta, finish_reason: finish }] });
       const chunks = step !== undefined && name !== undefined

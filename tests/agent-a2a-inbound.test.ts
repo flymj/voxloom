@@ -70,6 +70,11 @@ async function fixture() {
   const flags = { loopback: false };
   const gateway: llmGateway.ModelGateway = {
     async *astream(request) {
+      if (request.purpose === "completion_confirmation") {
+        yield { kind: "model.content.delta", payload: { delta: '{"aligned":true,"gaps":[]}' } };
+        yield { kind: "model.stop", payload: { reason: "stop" } };
+        return;
+      }
       // The run workspace is allocated by the service; seed the file a "publish" step reads (as personal-task-flow does).
       const base = join(paths.resourceWorkspacesDir, "personal");
       try { for (const dir of readdirSync(base)) { mkdirSync(join(base, dir, "runtime-root", "out"), { recursive: true }); writeFileSync(join(base, dir, "runtime-root", "out", "evidence.bin"), FILE_BYTES); } } catch { /* none yet */ }

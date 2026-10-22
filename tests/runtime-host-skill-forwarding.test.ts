@@ -49,7 +49,7 @@ function setup(options: { providerSkills?: boolean } = {}) {
   const binding: inProcess.HostSkillBinding = { schema_version: "flyclaw.runtime.host-skill-binding.v1", subject_id: "5ebf05b3-b536-4d02-bef9-f6397e412156", subject_revision: 3 };
   return { paths, gateway, requests, calls, port, input, binding };
 }
-const toolResults = (requests: llmGateway.ModelRequest[]) => requests.at(-1)!.messages.filter(item => item.role === "tool").map(item => JSON.parse(String(item.content)));
+const toolResults = (requests: llmGateway.ModelRequest[]) => requests.filter(request => request.purpose !== "completion_confirmation").at(-1)!.messages.filter(item => item.role === "tool").map(item => JSON.parse(String(item.content)));
 
 test("the trusted field exposes host_skills.* through the forwarding port with a path-free instruction", async () => {
   const f = setup();

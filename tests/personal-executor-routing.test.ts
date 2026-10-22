@@ -65,23 +65,29 @@ function fakeUpstream(scripts: Record<string, Step[]>) {
       if (url.pathname !== "/chat/completions") return new Response("no", { status: 404 });
       log.auth.push(request.headers.get("authorization") ?? "");
       log.requests += 1;
-      const body = await request.json() as { messages: Array<{ role: string }>; tools?: Array<{ function?: { name?: string } }>; stream?: boolean };
+      const body = await request.json() as { messages: Array<{ role: string; content?: unknown }>; tools?: Array<{ function?: { name?: string } }>; stream?: boolean; response_format?: { type?: string } };
       const text = JSON.stringify(body.messages);
-      log.lastMessages = text;
+      let confirmationPayload: Record<string, unknown> | null = null;
+      try { confirmationPayload = JSON.parse(String(body.messages.findLast(message => message.role === "user")?.content)) as Record<string, unknown>; } catch {}
+      const confirmation = (body.tools?.length ?? 0) === 0 && confirmationPayload !== null
+        && typeof confirmationPayload.final_answer === "string" && Array.isArray(confirmationPayload.goals) && Array.isArray(confirmationPayload.actions);
+      if (!confirmation) log.lastMessages = text;
       const messageTexts = body.messages.map(message => JSON.stringify(message));
       const markerIndex = body.messages.findLastIndex((message, i) => message.role === "user" && Object.keys(scripts).some(marker => messageTexts[i]!.includes(marker)));
       const marker = markerIndex < 0 ? undefined : Object.keys(scripts).find(marker => messageTexts[markerIndex]!.includes(marker));
       const step = marker === undefined ? undefined : scripts[marker]![body.messages.slice(markerIndex).filter((m) => m.role === "tool").length];
       const names = (body.tools ?? []).map((t) => String(t.function?.name ?? ""));
       for (const n of names) log.toolNames.add(n);
-      log.toolResults = (body.messages as Array<{ role: string; content?: unknown }>).filter((m) => m.role === "tool").map((m) => JSON.stringify(m.content));
+      if (!confirmation) log.toolResults = (body.messages as Array<{ role: string; content?: unknown }>).filter((m) => m.role === "tool").map((m) => JSON.stringify(m.content));
       const nativeName = step?.tool === "knowledge" ? `mcp.${log.knowledgeServerId}.${step.operation}` : "";
       // The provider's public function name is bounded; the full MCP operation lives behind a hash suffix.
       const knowledgeName = nativeName.replace(/[^A-Za-z0-9_-]/gu, "_").slice(0, 51) + "_" + createHash("sha256").update(`flyclaw.${nativeName}@1`).digest("hex").slice(0, 12);
       const name = step === undefined ? undefined : step.tool === "knowledge" ? names.find(n => n === knowledgeName) : step.tool === "named" ? names.find((n) => step.match.test(n)) : step.tool === "personal" ? names.find((n) => n.startsWith("personal_tools_execute")) : "ask_user_question";
-      if (step !== undefined && step.tool === "named" && name === undefined) log.toolNames.add("NO_MATCH:" + step.match.source);
+      if (!confirmation && step !== undefined && step.tool === "named" && name === undefined) log.toolNames.add("NO_MATCH:" + step.match.source);
       const chunk = (delta: Record<string, unknown>, finish: string | null) => ({ id: "c1", object: "chat.completion.chunk", created: 1, model: "m", choices: [{ index: 0, delta, finish_reason: finish }] });
-      const chunks = step !== undefined && name !== undefined
+      const chunks = confirmation
+        ? [chunk({ role: "assistant", content: '{"aligned":true,"gaps":[]}' }, null), chunk({}, "stop")]
+        : step !== undefined && name !== undefined
         ? [chunk({ role: "assistant", tool_calls: [{ index: 0, id: `call-${log.requests}`, type: "function", function: { name, arguments: JSON.stringify(step.tool === "named" ? step.args([...log.toolNames]) : step.args) } }] }, null), chunk({}, "tool_calls")]
         : [chunk({ role: "assistant", content: text.includes("Fixture evidence: frost is blue")
           ? "Frost is blue. [Design source](https://example.test/manual#design)" : "Done." }, null), chunk({}, "stop")];

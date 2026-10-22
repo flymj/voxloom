@@ -27,7 +27,7 @@ test("actual Runtime freezes qualified plugin docs and reads original entry/refe
  const host=await RuntimeHost.start({paths:f.paths,sessionStore:new ExecutorSessionStore(join(f.paths.runtimeDataDir,"sessions.json")),modelGateway:gateway(calls,requests)});cleanups.push(()=>host.close());let started:any;
  const result=await host.run(f.input,{onStarted:async(value)=>{started=value;}});
  expect({status:result.status,error:result.errorText}).toEqual({status:"completed",error:""});
- const outputs=requests.at(-1)!.messages.filter(m=>m.role==="tool").map(m=>JSON.parse(String(m.content)));
+ const outputs=requests.findLast(request => request.purpose !== "completion_confirmation")!.messages.filter(m=>m.role==="tool").map(m=>JSON.parse(String(m.content)));
  expect(outputs).toHaveLength(6);expect(outputs.every(o=>o.status==="completed")).toBe(true);
  for(let i=0;i<3;i++)expect(outputs[i+1].output.content).toContain(`Original ${["dws","a1","github"][i]} bytes`);
  expect(outputs[4].output.content).toBe("API exact\n");expect(outputs[5].output.content).toBe("print('exact')\n");
@@ -37,7 +37,7 @@ test("actual started Runtime advertises the mounted process path and routes run_
  const f=await fixture(),dir=join(f.root,"bin");mkdirSync(dir);writeFileSync(join(dir,"fourth"),"#!/bin/sh\necho trusted-fourth\n",{mode:0o755});const contexts:inProcess.HostProcessPathContext[]=[];const requests:llmGateway.ModelRequest[]=[];
  const host=await RuntimeHost.start({paths:f.paths,sessionStore:new ExecutorSessionStore(join(f.paths.runtimeDataDir,"sessions.json")),modelGateway:gateway([{name:"bash",args:{argv:["fourth"],purpose:"Verify trusted path",environment:{PATH:""}}}],requests),hostProcessPath:{forRun(context:inProcess.HostProcessPathContext){contexts.push(context);return {prependPath:[dir],bindingDigest:`sha256:${sha("binding")}`};}}} as any);cleanups.push(()=>host.close());
  expect(host.pluginCommandsSupported).toBe(true);let started:any;const result=await host.run({...f.input,requestedCapabilities:["read","write"],repositoryRoot:f.root},{onStarted:async value=>{started=value;}});
- expect(result.status).toBe("completed");expect(contexts.length).toBeGreaterThan(0);expect(contexts[0]).toEqual({runId:started.runtimeRunId,sessionId:started.runtimeSessionId,clientRequestId:"voxloom:plugin-test"});expect(JSON.stringify(requests.at(-1)!.messages)).toContain("trusted-fourth");
+ expect(result.status).toBe("completed");expect(contexts.length).toBeGreaterThan(0);expect(contexts[0]).toEqual({runId:started.runtimeRunId,sessionId:started.runtimeSessionId,clientRequestId:"voxloom:plugin-test"});expect(JSON.stringify(requests.findLast(request => request.purpose !== "completion_confirmation")!.messages)).toContain("trusted-fourth");
 });
 
 test("actual Runtime refuses a selected user Skill colliding with a qualified plugin before admission",async()=>{

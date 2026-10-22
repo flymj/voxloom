@@ -102,7 +102,7 @@ async function fixture(options: { call?: { actionId: string; arguments: Record<s
 
 const WRITE = { actionId: "dws.todo.self.create", arguments: { title: "Review WI-1" } };
 const toolResults = (f: { requests: llmGateway.ModelRequest[] }) =>
-  f.requests.at(-1)!.messages.filter((m) => m.role === "tool").map((m) => String(m.content));
+  f.requests.findLast(request => request.purpose !== "completion_confirmation")!.messages.filter((m) => m.role === "tool").map((m) => String(m.content));
 const SECRET = /admissionRef|proofDigest|credential|vox-inprocess|runtimeAssignment|executionRunId|runtimeRunId/;
 
 test("read action: one run, completes, driver once; replay of the same admission submits nothing", async () => {

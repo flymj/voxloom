@@ -40,6 +40,15 @@ function fakeLlm(script: Step[], accept: () => string, bySession?: SessionScript
       log.requests += 1;
       const body = await request.json() as { messages: Array<{ role: string }>; tools?: Array<{ function?: { name?: string } }>; stream?: boolean };
       const messages = body.messages as Array<{ role: string; content?: unknown }>;
+      // The independent completion examiner must not overwrite the conversation observation.
+      let confirmation: Record<string, unknown> | null = null;
+      try { confirmation = JSON.parse(String(messages.findLast(m => m.role === "user")?.content)); } catch {}
+      if ((body.tools?.length ?? 0) === 0 && typeof confirmation?.final_answer === "string" && Array.isArray(confirmation?.goals) && Array.isArray(confirmation?.actions)) {
+        const delta = { role: "assistant", content: '{"aligned":true,"gaps":[]}' };
+        if (body.stream === false) return Response.json({ id: "confirmation", object: "chat.completion", model: "m", choices: [{ index: 0, message: delta, finish_reason: "stop" }] });
+        const event = { id: "confirmation", object: "chat.completion.chunk", model: "m", choices: [{ index: 0, delta, finish_reason: null }] };
+        return new Response(`data: ${JSON.stringify(event)}\n\ndata: [DONE]\n\n`, { headers: { "content-type": "text/event-stream" } });
+      }
       log.bodies.push(messages);
       let step = script[body.messages.filter((m) => m.role === "tool").length];
       if (bySession !== undefined) {
