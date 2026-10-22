@@ -131,7 +131,14 @@ async function fixture(options: {
       ...(options.standalone || options.ownCoordinator ? {} : { knowledgeScopes }),
       ...(web === null ? {} : { webAccess: () => ({ url: web.url, token: web.token, config: webConfig }) }),
       knowloomConnection: () => ({ ...connection(), source: "tenant" as const }),
-      modelGateway: { async *astream(request) { requests.push(request); yield* scripted.astream(request); } },
+      modelGateway: { async *astream(request) {
+        if (request.purpose === "completion_confirmation") {
+          yield { kind: "model.content.delta", payload: { delta: '{"aligned":true,"gaps":[]}' } };
+          yield { kind: "model.stop", payload: { reason: "stop" } };
+          return;
+        }
+        requests.push(request); yield* scripted.astream(request);
+      } },
     });
   } finally { intercepted.mockRestore(); }
   cleanup.push(() => host.close());

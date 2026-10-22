@@ -144,7 +144,14 @@ test("embedded Runtime does not carry Agent A transcript into B or back into A a
     { kind: "model.stop" as const, payload: { reason: "stop" } },
   ]));
   const host = await RuntimeHost.start({ paths, sessionStore: registry, modelGateway: {
-    async *astream(request) { requests.push(request); yield* delegate.astream(request); },
+    async *astream(request) {
+      if (request.purpose === "completion_confirmation") {
+        yield { kind: "model.content.delta", payload: { delta: '{"aligned":true,"gaps":[]}' } };
+        yield { kind: "model.stop", payload: { reason: "stop" } };
+        return;
+      }
+      requests.push(request); yield* delegate.astream(request);
+    },
   } });
   const scope = `${installation.installationId}:foreground:alice`;
   const input: GenericRunInput = { correlationId: "a", sessionScopeId: scope, workspaceId: installation.workspaceId,

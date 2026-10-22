@@ -64,7 +64,15 @@ function fakeUpstream(scripts: Record<string, Step[]>, selfCall?: () => Record<s
     hostname: "127.0.0.1", port: 0,
     async fetch(request) {
       if (new URL(request.url).pathname !== "/chat/completions") return new Response("no", { status: 404 });
-      const body = await request.json() as { messages: Array<{ role: string }>; tools?: Array<{ function?: { name?: string } }>; stream?: boolean };
+      const body = await request.json() as { messages: Array<{ role: string; content?: unknown }>; tools?: Array<{ function?: { name?: string } }>; stream?: boolean };
+      let confirmation: Record<string, unknown> | null = null;
+      try { confirmation = JSON.parse(String(body.messages.findLast(message => message.role === "user")?.content)); } catch {}
+      if ((body.tools?.length ?? 0) === 0 && typeof confirmation?.final_answer === "string" && Array.isArray(confirmation?.goals) && Array.isArray(confirmation?.actions)) {
+        const message = { role: "assistant", content: '{"aligned":true,"gaps":[]}' };
+        if (body.stream === false) return Response.json({ id: "confirmation", object: "chat.completion", model: "m", choices: [{ index: 0, message, finish_reason: "stop" }] });
+        const event = { id: "confirmation", object: "chat.completion.chunk", model: "m", choices: [{ index: 0, delta: message, finish_reason: null }] };
+        return new Response(`data: ${JSON.stringify(event)}\n\ndata: [DONE]\n\n`, { headers: { "content-type": "text/event-stream" } });
+      }
       const text = JSON.stringify(body.messages);
       log.requests.push(text);
       const marker = Object.keys(scripts).filter((m) => text.includes(m)).sort((a, b) => text.lastIndexOf(b) - text.lastIndexOf(a))[0];
