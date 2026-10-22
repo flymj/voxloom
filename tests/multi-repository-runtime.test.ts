@@ -69,7 +69,7 @@ test("VoxLoom consumer reads two actual Runtime repositories and replays the one
     const result = await f.host.runCodingTask(f.input);
     expect(result.status).toBe("completed");
     expect(result.repositoryResults?.map(item => [item.repositoryId, item.status])).toEqual([["alpha", "completed"], ["bravo", "completed"]]);
-    const toolResults = f.requests.at(-1)!.messages.filter(item => item.role === "tool").map(item => JSON.parse(String(item.content)));
+    const toolResults = f.requests.findLast(request => request.purpose !== "completion_confirmation")!.messages.filter(item => item.role === "tool").map(item => JSON.parse(String(item.content)));
     expect(toolResults.map(item => item.status)).toEqual(["completed", "completed"]);
     expect(JSON.stringify(toolResults[0].output)).toContain("alpha");
     expect(JSON.stringify(toolResults[1].output)).toContain("bravo");
@@ -158,7 +158,7 @@ test("one selected Agent Skill and two repositories execute in the same parent R
     const messages = JSON.stringify(f.requests.map(request => request.messages));
     expect(messages).toContain("PRIVATE_MULTI_REPO instructions");
     expect(messages).toContain("PRIVATE_MULTI_REPO resource");
-    const toolResults = f.requests.at(-1)!.messages
+    const toolResults = f.requests.findLast(request => request.purpose !== "completion_confirmation")!.messages
       .filter(item => item.role === "tool")
       .map(item => JSON.parse(String(item.content)));
     expect(toolResults.map(item => item.status)).toEqual([
@@ -196,7 +196,7 @@ test("one parent changes both repositories and validates the real sibling mappin
     expect({ status: result.status, error: result.errorText }).toEqual({ status: "completed", error: "" });
     expect(result.repositoryResults?.every(item => item.status === "completed")).toBe(true);
     for (const repo of f.repos) expect(JSON.parse(readFileSync(join(repo.rootPath, "value.json"), "utf8"))).toEqual({ value: "compatible" });
-    const toolResults = f.requests.at(-1)!.messages.filter(item => item.role === "tool").map(item => JSON.parse(String(item.content)));
+    const toolResults = f.requests.findLast(request => request.purpose !== "completion_confirmation")!.messages.filter(item => item.role === "tool").map(item => JSON.parse(String(item.content)));
     expect(toolResults.map(item => item.status)).toEqual(["completed", "completed", "completed"]);
     expect(JSON.stringify(toolResults[2].output)).toContain("SIBLING_CONSUMER_PASS");
     expect(new Set(f.requests.map(item => item.run_id)).size).toBe(1);
@@ -212,7 +212,7 @@ test("scoped coding questions preserve waiting and continue the same parent with
   try {
     const waiting = await f.host.runCodingTask(f.input);
     expect({ status: waiting.status, text: waiting.resultText, error: waiting.errorText,
-      tools: f.requests.at(-1)?.messages.filter(item => item.role === "tool").map(item => JSON.parse(String(item.content))),
+      tools: f.requests.findLast(request => request.purpose !== "completion_confirmation")?.messages.filter(item => item.role === "tool").map(item => JSON.parse(String(item.content))),
     }).toMatchObject({ status: "waiting" });
     expect(waiting.resultText).toContain("哪个接口版本");
     expect(waiting.repositoryResults?.find(item => item.repositoryId === "bravo")?.status).toBe("partial");

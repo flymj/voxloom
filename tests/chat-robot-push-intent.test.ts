@@ -642,7 +642,7 @@ test("RuntimeHost binds robot_push (and nothing else) only for a Chat push-inten
     workspaceId: agent.agentId, requestedCapabilities: ["read"], modelId: agent.modelId, instructions: ["Probe."], message: id,
     limits: { max_wall_seconds: 30, max_effects: 16 },
   });
-  const lastToolStatus = () => requests.at(-1)!.messages.filter((item) => item.role === "tool").map((item) => JSON.parse(String(item.content)));
+  const lastToolStatus = () => requests.findLast(request => request.purpose !== "completion_confirmation")!.messages.filter((item) => item.role === "tool").map((item) => JSON.parse(String(item.content)));
   try {
     // Chat without the policy: no tool.
     expect((await host.run(input("chat-plain", chatInstallation.installationId, {}))).status).toBe("completed");

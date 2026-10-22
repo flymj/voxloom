@@ -63,6 +63,11 @@ async function fixture(options: { scripts: Record<string, Step[]>; finals?: Reco
   const requests = new Map<string, llmGateway.ModelRequest[]>();
   const gateway: llmGateway.ModelGateway = {
     async *astream(request) {
+      if (request.purpose === "completion_confirmation") {
+        yield { kind: "model.content.delta", payload: { delta: '{"aligned":true,"gaps":[]}' } };
+        yield { kind: "model.stop", payload: { reason: "stop" } };
+        return;
+      }
       const base = join(paths.resourceWorkspacesDir, "personal");
       try { for (const dir of readdirSync(base)) { mkdirSync(join(base, dir, "runtime-root"), { recursive: true }); writeFileSync(join(base, dir, "runtime-root", "seed.txt"), SEED); } } catch { /* none yet */ }
       const text = JSON.stringify(request.messages);

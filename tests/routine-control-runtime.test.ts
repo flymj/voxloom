@@ -45,7 +45,7 @@ test("human conversation gets independent schedule capability without any robot 
     requestedCapabilities: ["read"], modelId: agent.modelId, instructions: ["Probe"], message: "列出定时任务", limits: { max_wall_seconds: 30, max_effects: 16 },
     ...(source === undefined ? {} : { hostGrant: { source: source as "conversation", sourceId: id, installationId: installation.installationId, senderId: "alice", senderDisplayName: "Alice", requestText: "列出定时任务" } }),
   });
-  const status = () => JSON.parse(String(requests.at(-1)!.messages.findLast(message => message.role === "tool")!.content)).status;
+  const status = () => JSON.parse(String(requests.findLast(request => request.purpose !== "completion_confirmation")!.messages.findLast(message => message.role === "tool")!.content)).status;
   try {
     expect((await host.run(input("human", "conversation"))).status).toBe("completed");
     expect(status()).toBe("completed");

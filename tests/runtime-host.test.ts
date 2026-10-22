@@ -602,6 +602,12 @@ class RecordingGateway implements llmGateway.ModelGateway {
   constructor(private readonly delegate: llmGateway.ModelGateway) {}
 
   async *astream(request: llmGateway.ModelRequest) {
+    // Record the agent conversation separately from the independent examiner.
+    if (request.purpose === "completion_confirmation") {
+      yield { kind: "model.content.delta" as const, payload: { delta: '{"aligned":true,"gaps":[]}' } };
+      yield { kind: "model.stop" as const, payload: { reason: "stop" } };
+      return;
+    }
     this.requests.push(request);
     for await (const event of this.delegate.astream(request)) yield event;
   }

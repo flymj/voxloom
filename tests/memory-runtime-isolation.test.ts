@@ -68,7 +68,7 @@ try {
   lane = "reopen-a";
   statuses[lane] = (await host.run({ ...input, correlationId: "reopen-a", message: "Continue inspecting copperfalcon repository" })).status;
   const first = (name: string) => JSON.stringify(captured[name]?.[0]);
-  const results = (name: string) => captured[name]?.at(-1)?.messages.filter(message => message.role === "tool").map(message => JSON.parse(String(message.content))) ?? [];
+  const results = (name: string) => captured[name]?.filter(request => request.purpose !== "completion_confirmation").at(-1)?.messages.filter(message => message.role === "tool").map(message => JSON.parse(String(message.content))) ?? [];
   const a = results("a"), b = results("b");
   const queue = join(process.env.AERIE_HOME, "experience", "queue", "runs.jsonl");
   const forgotten = await port.forget(scope, seeded.id);

@@ -62,3 +62,16 @@ test("the tracker forgets failures once the model worked again", () => {
   t.observe("model.error", { code: "provider_http_error", status: 502, retry_decision: "exhausted" });
   expect(t.line()).toBe("模型服务返回 HTTP 502（已重试 1 次）");
 });
+
+test("discarded-response harness retries are counted without double-counting gateway failures", () => {
+  const t = new ModelFailureTracker();
+  const failure = { code: "provider_error", retry_decision: "fail_fast", upstream_error: { type: "internal_server_error" } };
+  t.observe("model.request.attempt.failed", failure);
+  t.observe("model.error", failure);
+  t.observe("model.retry", { code: "provider_error", scene: "provider_output_discarded", attempt: 1 });
+  t.observe("model.request.attempt.failed", failure);
+  t.observe("model.error", failure);
+  expect(t.line()).toBe("模型服务返回错误：internal_server_error（已重试 1 次）");
+  t.observe("model.request.attempt.completed", {});
+  expect(t.line()).toBeNull();
+});

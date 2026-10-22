@@ -56,7 +56,7 @@ test("RuntimeHost makes host-supplied machine grants usable by the isolated Runt
       limits: { max_wall_seconds: 30, max_effects: 8 }, hostCapabilityBinding: binding,
     };
     expect((await host.run(input)).status).toBe("completed");
-    const toolResults = requests.at(-1)!.messages.filter(item => item.role === "tool").map(item => JSON.parse(String(item.content)));
+    const toolResults = requests.filter(request => request.purpose !== "completion_confirmation").at(-1)!.messages.filter(item => item.role === "tool").map(item => JSON.parse(String(item.content)));
     expect(toolResults).toEqual([expect.objectContaining({ status: "completed", output: { machines: [] } })]);
     expect(calls[0]).toMatchObject({ provider_id: "voxloom.machines", subject_id: binding.subject_id, subject_revision: 1, client_request_id: "voxloom:machine-probe" });
   } finally { await host.close(); rmSync(root, { recursive: true, force: true }); }
@@ -128,7 +128,7 @@ test("an unbounded Runtime run recovers from partial machine command timeout wit
     expect(result.resultText).toBe("Collected sample-1 and sample-2.");
     expect(started).toEqual([result.runtimeRunId]);
     expect(commands).toEqual(["collect-all", "collect-next --after sample-1"]);
-    expect(requests).toHaveLength(3);
+    expect(requests.filter(request => request.purpose !== "completion_confirmation")).toHaveLength(3);
     expect(contexts.map(context => context.run_id)).toEqual([result.runtimeRunId, result.runtimeRunId]);
     expect(contexts.map(context => context.client_request_id)).toEqual([clientRequestId, clientRequestId]);
   } finally { await host.close(); rmSync(root, { recursive: true, force: true }); }

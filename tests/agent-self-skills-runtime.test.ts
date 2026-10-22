@@ -126,12 +126,12 @@ test("host Skill management is granted only to human-triggered runs", async () =
   });
   try {
     expect((await host.run(input("dream:installation-1:2026-09-27:1", false))).status).toBe("completed");
-    const dreamTools = requests.at(-1)!.messages.filter(item => item.role === "tool").map(item => JSON.parse(String(item.content)));
+    const dreamTools = requests.findLast(request => request.purpose !== "completion_confirmation")!.messages.filter(item => item.role === "tool").map(item => JSON.parse(String(item.content)));
     expect(dreamTools.map(item => item.status)).toEqual(["failed"]);
     expect(JSON.stringify(requests[0]!.messages)).not.toContain(join(paths.root, "agents", agent.agentId, "skills"));
     requests.length = 0;
     expect((await host.run(input("inbox-human", true))).status).toBe("completed");
-    const humanTools = requests.at(-1)!.messages.filter(item => item.role === "tool").map(item => JSON.parse(String(item.content)));
+    const humanTools = requests.findLast(request => request.purpose !== "completion_confirmation")!.messages.filter(item => item.role === "tool").map(item => JSON.parse(String(item.content)));
     expect(humanTools.map(item => item.status)).toEqual(["completed"]);
   } finally { await host.close(); registry.close(); rmSync(root, { recursive: true, force: true }); }
 }, 60_000);

@@ -67,7 +67,7 @@ test("robot_push is bound only to human-triggered runs of Agents with robot bind
     requestedCapabilities: ["read"], modelId: agent.modelId, instructions: ["Probe."],
     message: id, limits: { max_wall_seconds: 30, max_effects: 16 },
   });
-  const toolStatuses = () => requests.at(-1)!.messages.filter(item => item.role === "tool").map(item => JSON.parse(String(item.content)).status);
+  const toolStatuses = () => requests.findLast(request => request.purpose !== "completion_confirmation")!.messages.filter(item => item.role === "tool").map(item => JSON.parse(String(item.content)).status);
   try {
     expect((await host.run(input(bound, "dream:installation-1:1", false))).status).toBe("completed");
     expect(toolStatuses()).toEqual(["failed"]);
@@ -158,7 +158,7 @@ test("console registration and binding reach the Agent tool and durable robot de
       hostGrant: { source: "conversation", sourceId: "fixture-inbox", installationId: installation.installationId, senderId: "requester", senderDisplayName: "测试发起人", requestText: "分析完成后把结论推送到发布通知群" },
     });
     expect(result.status).toBe("completed");
-    const toolResults = requests.at(-1)!.messages.filter(item => item.role === "tool").map(item => JSON.parse(String(item.content)));
+    const toolResults = requests.findLast(request => request.purpose !== "completion_confirmation")!.messages.filter(item => item.role === "tool").map(item => JSON.parse(String(item.content)));
     expect(toolResults).toEqual([expect.objectContaining({ status: "completed", output: expect.objectContaining({ status: "queued" }) })]);
     const queued = registry.announcements().list().find(item => item.origin === "agent_request")!;
     expect(queued.status).toBe("queued");
