@@ -1,3 +1,4 @@
+import type { PublicConversation } from "./channel-public-context.ts";
 import { personalWorkspaceScope } from "./workspace-scope.ts";
 import type { ScheduleConversationDelivery, ScheduleOrigin } from "./schedule-conversation.ts";
 import { filterRunSkills, normalizeRunPolicy, runPolicyInstruction, INGRESS_WEB_OFF_INSTRUCTION, installationRunContextSchema, type InstallationRunContext, type InstallationRunPolicy } from "../../conversations/run-policy.ts";
@@ -1288,7 +1289,7 @@ export class PersonalToolsService implements PersonalHttpService {
    * Admits a task a channel (DingTalk) sender asked for. The caller has already resolved the sender to `userId`, validated the
    * installed Agent and chosen the policy; this does not consult the browser-oriented Agent directory. Web tasks only in rehearsal.
    */
-  async admitChannelTask(userId: string, input: { source: PersonalRequestSource; agent: PersonalRequestAgent; input: string; policy: PersonalTaskPolicy; idempotencyKey: string; images?: readonly RuntimeImageAttachment[]; resultDelivery?: ResultDeliveryHint; session?: { key: string };
+  async admitChannelTask(userId: string, input: { publicConversation?: PublicConversation; source: PersonalRequestSource; agent: PersonalRequestAgent; input: string; policy: PersonalTaskPolicy; idempotencyKey: string; images?: readonly RuntimeImageAttachment[]; resultDelivery?: ResultDeliveryHint; session?: { key: string };
     /** Workbench-only owner execution, restricted to explicitly shared plugins. */
     delegation?: TaskDelegation;
     /** Who asked (the group member behind the run); omitted means the account itself. */
@@ -1317,6 +1318,7 @@ export class PersonalToolsService implements PersonalHttpService {
       {
         ...(delegation === undefined ? {} : { delegation, requester: { kind: "account" as const, accountId: delegation.requester.subjectId } }),
         ...(input.scheduleOrigin === undefined ? {} : { schedule: input.scheduleOrigin }),
+        ...(input.publicConversation === undefined ? {} : { publicConversation: input.publicConversation }),
         ...(delegation !== undefined || input.requester === undefined ? {} : { requester: input.requester }),
         ...(input.installation === undefined || (input.source.provider !== "dingtalk" && !input.scheduleOrigin) ? {} : { installation: input.installation }),
         ...(input.correlationId === undefined ? {} : { correlationId: input.correlationId }),
@@ -1527,7 +1529,7 @@ export class PersonalToolsService implements PersonalHttpService {
 
   /** Shared admission + start of createTask and admitChannelTask. `choose` supplies the policy and the immutable source. */
   async #admitAndStart(userId: string, input: PersonalTaskCreateInput,
-    choose: (data: PersonalTaskCreateInput) => { policy: PersonalTaskPolicy; source: PersonalRequestSource }, session?: { key: string }, resultDelivery?: ResultDeliveryHint, images?: readonly RuntimeImageAttachment[], options?: { delegation?: TaskDelegation; schedule?: ScheduleOrigin; deadlineCapAt?: number | null; requestId?: string; teamContext?: string; ingressContext?: InstallationRunContext; requester?: RunRequester; installation?: { installationId: string; hostAccountId: string; conversationKind?: "direct" | "group" }; correlationId?: string }): Promise<PersonalTaskView> {
+    choose: (data: PersonalTaskCreateInput) => { policy: PersonalTaskPolicy; source: PersonalRequestSource }, session?: { key: string }, resultDelivery?: ResultDeliveryHint, images?: readonly RuntimeImageAttachment[], options?: { publicConversation?: PublicConversation; delegation?: TaskDelegation; schedule?: ScheduleOrigin; deadlineCapAt?: number | null; requestId?: string; teamContext?: string; ingressContext?: InstallationRunContext; requester?: RunRequester; installation?: { installationId: string; hostAccountId: string; conversationKind?: "direct" | "group" }; correlationId?: string }): Promise<PersonalTaskView> {
     // Resolved before the synchronous admit-reserve-submit step so a concurrent replay still sees the tracker.
     const target = this.#target(userId);
     const gate = await this.#gate(target);
@@ -1551,6 +1553,7 @@ export class PersonalToolsService implements PersonalHttpService {
           // R6-3: the group installation rides in source_json, so a task resumed after a restart rebuilds its shared layers from the row.
           ...(options?.installation === undefined || (admission.source.provider !== "dingtalk" && !options?.schedule) ? {} : { installation: options.installation }),
           // Recorded on the new row only; a replay keeps the original correlation and requester.
+          ...(options?.publicConversation === undefined ? {} : { publicConversation: options.publicConversation }),
           correlationId: options?.correlationId ?? newCorrelationId(), requester: requesterDetail(options?.requester ?? { kind: "account", accountId: userId }) as unknown as Record<string, unknown> });
       if (options?.ingressContext !== undefined) {
         this.#store.freezeIngressContext(userId, request.requestId, options.ingressContext);

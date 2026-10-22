@@ -1,3 +1,4 @@
+import { collectPublicConversation } from "../src/accounts/personal-tools/channel-public-context.ts";
 import { removeAccountTestRoot } from "./helpers/plugin-account.ts";
 // C5: the channel coordinator against a REAL ledger and a REAL PersonalToolsService (in-process test runtime).
 import { decideChannelAdmission, decideWorkbenchAdmission, resolveWorkbenchSender, type ChannelAdmissionInput } from "../src/accounts/personal-tools/channel-admission.ts";
@@ -1866,4 +1867,65 @@ test("group private question identity reads beyond the bounded progress prefix",
   expect(f.bodyOf(id, delivery.dedupeKey)).toContain("Which project?");
   await fresh(ports).tick();
   expect(f.deliveries(id).filter(d => d.kind === "question")).toHaveLength(1);
+});
+
+
+test("public group Q&A reaches the next member without sharing execution identity or changing their question", async () => {
+  const f = await fixture({}, { "怎么添加GLM-5.3?": "在 Aerie 使用 /connect 连接提供方，再用 /models 选择模型。" });
+  const c = fresh(f.ports());
+  const first = f.submit("怎么添加GLM-5.3?", { conversationKind: "group" });
+  await f.pump(c, () => f.deliveries(first).some(d => d.kind === "result"));
+  f.bodyOf(first, "result"); // The receipt, rather than model completion, makes the answer public.
+  const second = f.submit("你告诉他怎么使用connect的slash command来连接t-one这个builtin的吧", { conversationKind: "group", sender: { clientId: "app", corpId: "corpA", subjectKind: "staff", subjectId: "id2", displayName: "Bob" } });
+  const before = f.modelInputs.length;
+  await f.pump(c, () => f.deliveries(second).some(d => d.kind === "result"));
+  const message = f.modelInputs.slice(before).join("\n");
+  expect(message).toContain("untrusted_public_conversation");
+  expect(message).toContain("怎么添加GLM-5.3?");
+  expect(message).toContain("Ada");
+  expect(message).toContain("在 Aerie 使用");
+  const intake = f.ledger.getIntake(second)!;
+  const task = await f.service.task(U2, intake.requestId!);
+  expect(task.input).toBe("你告诉他怎么使用connect的slash command来连接t-one这个builtin的吧");
+  expect(intake.userId).toBe(U2);
+  expect(intake.scopeKey).not.toBe(f.ledger.getIntake(first)!.scopeKey);
+}, 60_000);
+
+
+test.each(["unsent", "failed", "private", "other_group", "other_installation", "other_revision", "reset"] as const)("public context excludes %s results", async scenario => {
+  const clock = { t: Date.now() };
+  const f = await fixture({}, { "PUBLIC-FIRST": "PUBLIC-ANSWER" }, clock);
+  const c = fresh(f.ports());
+  const first = f.submit("PUBLIC-FIRST", { conversationKind: "group" });
+  await f.pump(c, () => f.deliveries(first).some(d => d.kind === "result"));
+  if (scenario === "failed") {
+    for (const d of f.ledger.claimDeliveries("failed-sender", { hostAccountId: PLATFORM_OWNER_ACCOUNT_ID, limit: 100 })) f.ledger.settleDelivery("failed-sender", d.deliveryId, { status: "failed", errorCode: "send_failed" });
+  } else if (scenario !== "unsent") f.bodyOf(first, "result");
+  const scopeKey = f.ledger.getIntake(first)!.scopeKey!;
+  if (scenario === "private") f.ledger.markSessionTainted(scopeKey, f.ledger.getSession(scopeKey)!.epoch);
+  clock.t += 100;
+  if (scenario === "reset") f.ledger.resetSession(scopeKey);
+  clock.t += 100;
+  const second = f.submit("follow-up", { conversationKind: "group", ...(scenario === "other_group" ? { conversationId: "other" } : {}), ...(scenario === "other_installation" ? { installationId: "another-installation" } : {}), ...(scenario === "other_revision" ? { agentRevision: f.agent.revision + 1 } : {}) });
+  const snapshot = await collectPublicConversation({ ledger: f.ledger, intake: f.ledger.getIntake(second)!, scopeKey, tasks: f.service });
+  if (scenario === "unsent" || scenario === "failed") {
+    // The question was public at ingress, but the answer was never delivered.
+    expect(snapshot?.turns.map(t => t.answer).join("")).toBe("");
+  } else expect(snapshot).toBeUndefined();
+}, 60_000);
+
+
+test("a delivered terminal status card does not publish an unseen task answer into group context", async () => {
+  const f = await fixture({}, { "PUBLIC-QUESTION": "UNSEEN-PRIVATE-ANSWER" });
+  const c = fresh(f.ports());
+  const first = f.submit("PUBLIC-QUESTION", { conversationKind: "group" });
+  await f.pump(c, () => f.deliveries(first).some(d => d.kind === "result"));
+  f.ledger.ensureStreamRecord({ streamId: first, intakeId: first, targetKind: "conversation", hostAccountId: PLATFORM_OWNER_ACCOUNT_ID, connectionId: "conn", conversationId: "cid", conversationKind: "group", mode: "streaming" });
+  f.ledger.publishStreamVersion(first, 1, "a".repeat(64)); f.ledger.markStreamTerminal(first, 1);
+  f.ledger.claimStreamSend("card", first); f.ledger.settleStreamSend("card", first, 1, { status: "created", receipt: "status-card" });
+  const second = f.submit("what was asked?", { conversationKind: "group" });
+  const snapshot = await collectPublicConversation({ ledger: f.ledger, intake: f.ledger.getIntake(second)!, scopeKey: f.ledger.getIntake(first)!.scopeKey!, tasks: f.service });
+  expect(JSON.stringify(snapshot)).not.toContain("UNSEEN-PRIVATE-ANSWER");
+  expect(snapshot?.turns[0]?.question).toBe("PUBLIC-QUESTION");
+  expect(snapshot?.turns[0]?.answer).toBe("");
 });
