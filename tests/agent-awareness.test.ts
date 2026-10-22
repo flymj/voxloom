@@ -63,3 +63,11 @@ test("R12: runtime awareness carries the git rules in one line; chat and externa
   expect(commonAgentAwareness({ mode: "chat" })).not.toContain("projects/<主机>");
   expect(commonAgentAwareness({ mode: "external" })).not.toContain("projects/<主机>");
 });
+
+
+test.each(["runtime", "chat", "external"] as const)("%s awareness separates the host from the subject and the user's environment", mode => {
+  const text = commonAgentAwareness({ mode });
+  expect(text).toContain("宿主不是用户正在询问的产品");
+  expect(text).toContain("服务器配置不能当作用户环境");
+  expect(text).toContain("被问产品");
+});

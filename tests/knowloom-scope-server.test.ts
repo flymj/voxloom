@@ -669,11 +669,15 @@ test("the proxy keeps KnowLoom's answer mode and its retrieval guidance", async 
   // retrieval and made cross-concept questions miss.
   expect(query.inputSchema.properties.mode?.enum).toEqual(["fast", "answer", "deep", "research"]);
   expect(query.description).toContain("cross-concept");
+  expect(query.description).toContain("multiple KB IDs, use deep or research");
   expect(search.description).toContain("not yet known");
+  expect(query.description).toContain("Document names are not required");
   const result = await reply(await f.tool("query", { question: "为什么 fast 检索会漏", kb: "kb_a", mode: "answer" }));
   expect(result.result.isError).toBeUndefined();
   expect(result.result.content[0].text).toBe("answered");
   expect(seen[0]).toMatchObject({ mode: "answer" });
+  await f.tool("query", { question: "跨库用法", kbs: ["kb_a", "kb_b"], mode: "deep" });
+  expect(seen[1]).toMatchObject({ kbs: ["kb_a", "kb_b"], mode: "deep" });
 });
 
 // ---- multi-source routing ----

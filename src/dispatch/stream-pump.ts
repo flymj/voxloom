@@ -174,7 +174,7 @@ export class StreamDeliveryPump {
   readonly #lastAttempt = new Map<string, number>();
   readonly #fallbackSent = new Set<string>();
   readonly #fallbackInflight = new Set<string>();
-  readonly #fallbackReceipts = new Map<string, SendReceipt>();
+  readonly #fallbackReceipts = new Map<string, SendReceipt & { publicReply?: string }>();
   readonly #bodyHeld = new Set<string>();
   readonly #known = new Set<string>();
   #unsubscribe: (() => void) | null = null;
@@ -322,7 +322,7 @@ export class StreamDeliveryPump {
           operationId: stableOperationId(streamId, claim.version), contentKey: "content", content: text, ...(card?.progress === undefined ? {} : { progress: card.progress }), full: true, final: true, ...(card?.waitingForInput ? { waitingForInput: true } : {}),
           ...(card?.questionInteraction ? { questionInteraction: card.questionInteraction } : {}), error: !preview && this.#terminalError(record) })) ?? receipt;
       }) : create;
-      void this.#deliver(streamId, claim, gen, finalizedCreate, "created", hasReply, record);
+      void this.#deliver(streamId, claim, gen, finalizedCreate, "created", hasReply, record, card?.publicReply);
     } else {
       this.#lastUpdateAt.set(streamId, now);
       void this.#deliver(streamId, claim, gen, this.#scheduledSend(record, `${claim.version}:update`, claim.terminal, () => this.#send.updateStream({
@@ -337,7 +337,7 @@ export class StreamDeliveryPump {
         ...(card?.waitingForInput ? { waitingForInput: true } : {}),
         ...(card?.questionInteraction ? { questionInteraction: card.questionInteraction } : {}),
         error: !preview && claim.terminal && this.#terminalError(record),
-      })), "updated", hasReply, record);
+      })), "updated", hasReply, record, card?.publicReply);
     }
   }
 
@@ -365,6 +365,7 @@ export class StreamDeliveryPump {
     status: "created" | "updated",
     hasReply: boolean,
     record: StreamRecordView,
+    publicReply?: string,
   ): Promise<void> {
     try {
       const receipt = await call;
@@ -372,6 +373,7 @@ export class StreamDeliveryPump {
       const receiptId = typeof receipt === "object" && receipt !== null ? receipt.providerMessageId : undefined;
       this.#ledger.settleStreamSend(OWNER, streamId, claim.version, {
         status,
+        ...(publicReply === undefined ? {} : { publicReply }),
         ...(receiptId === undefined ? {} : { receipt: receiptId }),
       });
       this.#inflight.delete(streamId);
@@ -430,7 +432,7 @@ export class StreamDeliveryPump {
         return;
       }
       this.#fallbackReceipts.set(streamId, receipt);
-      this.#ledger.settleStreamSend(OWNER, streamId, version, { status: "finalized", receipt: receipt.providerMessageId });
+      this.#ledger.settleStreamSend(OWNER, streamId, version, { status: "finalized", receipt: receipt.providerMessageId, ...(receipt.publicReply === undefined ? {} : { publicReply: receipt.publicReply }) });
       this.#fallbackSent.add(streamId);
       this.#notifyReplyStarted(record);
       this.#fallbackReceipts.delete(streamId);
@@ -469,7 +471,7 @@ export class StreamDeliveryPump {
     return `\n\n[查看完整执行过程](${url})`;
   }
 
-  async #fallback(streamId: string): Promise<SendReceipt | null> {
+  async #fallback(streamId: string): Promise<(SendReceipt & { publicReply?: string }) | null> {
     const record = this.#ledger.streamRecord(streamId);
     if (record === null) return null;
     // A preview has no finalized copy: the answer reaches the conversation as its own delivery, so there is nothing to fall back to.
@@ -495,12 +497,13 @@ export class StreamDeliveryPump {
     const clean = DEFAULT_PUBLIC_PATH_POLICY.sanitize(`${this.#terminalText(record)}\n${body === null || body.trim() === "" ? record.conversationKind === "group" && record.terminalVersion !== null ? "请在 Console 查看执行轨迹。" : PROGRESS_UNAVAILABLE_TEXT : body}`) + (record.conversationKind === "group" && record.terminalVersion !== null ? this.#historyLink(record) : "");
     const text = clean;
     try {
-      return await this.#send.sendFinalized({
+      const receipt = await this.#send.sendFinalized({
         target: this.#target(record),
         idempotencyKey: `${streamId}:finalized`,
         replyToMessageId: record.intakeId,
         presentation: { kind: "text", text, format: "markdown" },
       });
+      return { ...receipt, ...(record.conversationKind === "group" && bodyAllowed && finalBody?.trim() && page.events.some(e => e.event.kind === "terminal" && e.event.code === "completed") ? { publicReply: clean } : {}) };
     } catch (error) {
       this.#trace({
         kind: "channel.stream_fallback_failed",
@@ -627,7 +630,7 @@ export class StreamDeliveryPump {
     return eventAudience({ kind: "body.commit", outputId: "o", text: "" }, facts) !== null;
   }
 
-  #cardContent(record: StreamRecordView, claim: StreamClaimView, facts: VisibilityFacts, blocked: boolean): { text: string; hasReply: boolean; waitingForInput: boolean; questionInteraction?: StreamStart["questionInteraction"]; progress?: readonly string[] } {
+  #cardContent(record: StreamRecordView, claim: StreamClaimView, facts: VisibilityFacts, blocked: boolean): { text: string; hasReply: boolean; publicReply?: string; waitingForInput: boolean; questionInteraction?: StreamStart["questionInteraction"]; progress?: readonly string[] } {
     const page = this.#cardPage(record);
     const logMissing = page.expired || page.events.length === 0;
     const committed: string[] = [];
@@ -705,6 +708,6 @@ export class StreamDeliveryPump {
     }
     if (questionInteraction?.token !== activeToken) questionInteraction = undefined;
     const waitingForInput = allowsQuestion && !page.events.some(e => e.event.kind === "terminal");
-    return { text: clean, hasReply, waitingForInput, ...(progress === undefined ? {} : { progress }), ...(waitingForInput && questionInteraction ? { questionInteraction } : {}) };
+    return { text: clean, hasReply, waitingForInput, ...(claim.terminal && groupReply && !degraded && page.events.some(e => e.event.kind === "terminal" && e.event.code === "completed") ? { publicReply: clean } : {}), ...(progress === undefined ? {} : { progress }), ...(waitingForInput && questionInteraction ? { questionInteraction } : {}) };
   }
 }

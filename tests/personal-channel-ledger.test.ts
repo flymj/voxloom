@@ -747,7 +747,7 @@ describe("schema 10: workbench cards and owner decisions", () => {
   const card = (state: string) => JSON.stringify({ kind: "status", requestId: REQUEST, state, since: 1, step: "" });
   const REQUEST = randomUUID();
   test("schema version includes immutable ingress robot identity, the capability source and the correlation columns", () => {
-    expect(CHANNEL_LEDGER_SCHEMA_VERSION).toBe(16);
+    expect(CHANNEL_LEDGER_SCHEMA_VERSION).toBe(17);
   });
   test("a card travels with its delivery and is cleared with the body once sent", () => {
     const root = tmp(); const l = ledger(root);
@@ -943,7 +943,7 @@ describe("correlation (v13)", () => {
     expect(again.getIntake(intakeId)).toMatchObject({ inboxId: null, correlationId: intakeId, scopeKey: null });
     expect(again.listDeliveries({ intakeId })[0]!.correlationId).toBeNull();
     const db = raw(root);
-    expect(db.query("PRAGMA user_version").get()).toEqual({ user_version: 16 });
+    expect(db.query("PRAGMA user_version").get()).toEqual({ user_version: CHANNEL_LEDGER_SCHEMA_VERSION });
     db.close();
   });
 });
@@ -970,7 +970,7 @@ describe("delivery attempts and trace marks (v14)", () => {
     again.recordDeliveryAttempt(queued.deliveryId, { attempt: 1, httpStatus: 200 });
     expect(again.listDeliveryAttempts({ deliveryId: queued.deliveryId })).toHaveLength(1);
     const db = raw(root);
-    expect(db.query("PRAGMA user_version").get()).toEqual({ user_version: 16 });
+    expect(db.query("PRAGMA user_version").get()).toEqual({ user_version: CHANNEL_LEDGER_SCHEMA_VERSION });
     db.close();
   });
 
@@ -1030,7 +1030,7 @@ describe("generic park (v15)", () => {
     expect(again.getIntake(id)).toMatchObject({ outcome: "pending_binding", parkedAt: updated, parkReason: "unregistered", resumeCount: 0 });
     expect(again.getIntake(plain)).toMatchObject({ parkedAt: null, parkReason: null, resumeCount: 0 });
     const db = raw(root);
-    expect(db.query("PRAGMA user_version").get()).toEqual({ user_version: 16 });
+    expect(db.query("PRAGMA user_version").get()).toEqual({ user_version: CHANNEL_LEDGER_SCHEMA_VERSION });
     db.close();
   });
 
@@ -1080,4 +1080,31 @@ describe("generic park (v15)", () => {
     const [gone] = l.expireParkedIntake({ now: clock + 1_800_001, limit: 5 });
     expect(gone).toMatchObject({ intakeId: id, parkedAt: t0, parkReason: "unregistered", resumeCount: 0, reason: "binding_expired" });
   });
+});
+
+
+test("only an acknowledged terminal public stream body becomes a public reply receipt", () => {
+  const l = ledger(tmp());
+  const id = l.submitIntake(intake({ conversationKind: "group" })).intakeId;
+  l.ensureStreamRecord({ streamId: id, intakeId: id, targetKind: "conversation", hostAccountId: PLATFORM_OWNER_ACCOUNT_ID, connectionId: "conn-1", conversationId: "cid-1", conversationKind: "group", mode: "streaming" });
+  l.publishStreamVersion(id, 1, "a".repeat(64));
+  l.claimStreamSend("sender", id);
+  expect(code(() => l.settleStreamSend("sender", id, 1, { status: "created", receipt: "p", publicReply: "not terminal" }))).toBe("CONFLICT");
+  expect(l.publicReply(id)).toBeNull();
+  l.markStreamTerminal(id, 1);
+  l.settleStreamSend("sender", id, 1, { status: "created", receipt: "p", publicReply: "ACTUALLY SENT" });
+  expect(l.publicReply(id)?.body).toBe("ACTUALLY SENT");
+});
+
+test.each(['large', 'fallback'] as const)('public reply receipt handles a successful %s send without failing the acknowledgement', scenario => {
+  const l = ledger(tmp());
+  const id = l.submitIntake(intake({ conversationKind: 'group' })).intakeId;
+  l.ensureStreamRecord({ streamId: id, intakeId: id, targetKind: 'conversation', hostAccountId: PLATFORM_OWNER_ACCOUNT_ID, connectionId: 'conn-1', conversationId: 'cid-1', conversationKind: 'group', mode: 'streaming' });
+  l.publishStreamVersion(id, 1, 'a'.repeat(64)); l.markStreamTerminal(id, 1);
+  if (scenario === 'fallback') l.requireStreamFallback(id);
+  l.claimStreamSend('sender', id);
+  l.settleStreamSend('sender', id, 1, { status: scenario === 'fallback' ? 'finalized' : 'created', receipt: 'sent', publicReply: scenario === 'large' ? 'A'.repeat(400001) : 'FALLBACK PUBLIC BODY' });
+  expect(l.streamRecord(id)!.ackedVersion).toBe(1);
+  expect(l.publicReply(id)?.body).toContain(scenario === 'large' ? 'A' : 'FALLBACK PUBLIC BODY');
+  expect(l.publicReply(id)!.body.length).toBeLessThanOrEqual(4000);
 });

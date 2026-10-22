@@ -1,3 +1,4 @@
+import { collectPublicConversation } from "./channel-public-context.ts";
 import type { ScheduleConversationDelivery } from "./schedule-conversation.ts";
 import type { ChannelGuestAnswer } from "./channel-guest.ts";
 import type { RuntimeImageAttachment } from "../../intake/intake-model.ts";
@@ -768,6 +769,7 @@ export class ChannelTaskCoordinator {
     try {
       session = this.#sessionFor(authority, intake);
       this.#p.ledger.noteIntakeScope(intake.intakeId, session.scopeKey);
+      const publicConversation = await collectPublicConversation({ ledger: this.#p.ledger, intake, scopeKey: session.scopeKey, tasks: this.#p.tasks });
       const view = await this.#p.tasks.admitChannelTask(userId, {
         source: { provider: intake.scheduleOrigin ? "routine" : intake.provider, connectionScope: intake.connectionScope, conversationId: intake.conversationId, messageId: intake.messageId },
         agent: { ownerAccountId: intake.agentOwnerId, agentId: intake.agentId, revision: intake.agentRevision },
@@ -776,6 +778,7 @@ export class ChannelTaskCoordinator {
         // A request parked for a work account runs again as a NEW task: the original admission is not replayed.
         idempotencyKey: intake.parkReason?.startsWith("unconnected:") === true ? `${intake.intakeId}:r${intake.resumeCount}` : intake.intakeId, session: { key: session.sessionKey },
         correlationId: intake.correlationId,
+        ...(publicConversation === undefined ? {} : { publicConversation }),
         ...(intake.scheduleOrigin ? { scheduleOrigin: intake.scheduleOrigin } : {}),
         ...(delegation === undefined ? { requester: authority.requester } : { delegation }),
         // Carry the authenticated binding for web access in both direct and group conversations.

@@ -1,3 +1,4 @@
+import { DEFAULT_PUBLIC_PATH_POLICY } from "../../presentation/public-path-policy.ts";
 import type { ScheduleOrigin } from "./schedule-conversation.ts";
 import { taskImages } from "./task-images.ts";
 import type { RuntimeImageAttachment } from "../../intake/intake-model.ts";
@@ -29,7 +30,7 @@ export class ChannelLedgerError extends Error {
 function fail(code: ChannelLedgerErrorCode): never { throw new ChannelLedgerError(code); }
 
 export const PLATFORM_OWNER_ACCOUNT_ID = "00000000-0000-4000-8000-000000000000";
-export const CHANNEL_LEDGER_SCHEMA_VERSION = 16;
+export const CHANNEL_LEDGER_SCHEMA_VERSION = 17;
 /** Largest card a delivery may carry (host-rendered approval items); the text body has its own bound. */
 export const CHANNEL_CARD_MAX_BYTES = 64 * 1024;
 /** Parked (unbound-sender) intake rows kept per exact identity; older ones expire at once. */
@@ -224,7 +225,7 @@ export interface StreamRecordView {
   updatedAt: number;
 }
 export interface StreamClaimView { streamId: string; version: number; mode: "legacy" | "streaming"; degraded: boolean; terminal: boolean }
-export interface SettleStreamSendInput { status: "created" | "updated" | "finalized" | "retry" | "failed"; receipt?: string; errorCode?: string }
+export interface SettleStreamSendInput { publicReply?: string; status: "created" | "updated" | "finalized" | "retry" | "failed"; receipt?: string; errorCode?: string }
 export interface FindSenderInput {
   clientId: string; corpId: string; subjectKind: SubjectKind; subjectId: string;
   conversationId: string; agentOwnerId: string; agentId: string;
@@ -271,6 +272,10 @@ function cardText(value: unknown): string {
   try { parsed = JSON.parse(value); } catch { fail("INVALID_INPUT"); }
   if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) fail("INVALID_INPUT");
   return value;
+}
+function publicReplyPrefix(value: string): string {
+  const clean = DEFAULT_PUBLIC_PATH_POLICY.sanitize(value);
+  return clean.length <= 4000 ? clean : clean.slice(0, 3998).replace(/[\uD800-\uDBFF]$/u, "") + "…";
 }
 const digest = (value: string): string => createHash("sha256").update(value, "utf8").digest("hex");
 function sender(value: unknown): ChannelSender {
@@ -399,6 +404,14 @@ CREATE INDEX stream_record_intake ON stream_record(intake_id);
  * v10: one owner decision per (request, approval) submitted from a workbench conversation. The serve root writes it after
  * re-checking the intake; the Console coordinator claims it, re-checks the intake again and settles it with a fixed code.
  */
+/** v17: only successfully delivered public reply text, never reconstructed from private task results. */
+const PUBLIC_REPLIES_SCHEMA = `CREATE TABLE IF NOT EXISTS public_replies (
+  intake_id TEXT PRIMARY KEY REFERENCES intake(intake_id) ON DELETE CASCADE,
+  body TEXT NOT NULL,
+  sent_at INTEGER NOT NULL
+) STRICT;
+CREATE INDEX IF NOT EXISTS intake_public_context ON intake(connection_scope,installation_id,conversation_id,agent_owner_id,agent_id,agent_revision,received_at);`;
+
 /** v14: one row per send attempt of an outbox delivery (the outbox row itself keeps only the last error code). `detail` is a short fixed token, never provider text. */
 const DELIVERY_ATTEMPTS_SCHEMA = `
 CREATE TABLE IF NOT EXISTS delivery_attempts (
@@ -518,6 +531,7 @@ function migrateLegacySchema(db: Database): void {
     db.exec("UPDATE intake SET parked_at=updated_at, park_reason='unregistered' WHERE outcome='pending_binding' OR reason='binding_expired';");
   }
   db.exec(DECISION_SCHEMA);
+  db.exec(PUBLIC_REPLIES_SCHEMA);
 }
 /**
  * v9: `workbench` provider and `account` subject kind widen CHECK constraints, which SQLite cannot alter in place. Rebuild
@@ -707,6 +721,7 @@ export class ChannelTaskLedger {
             database.exec(SESSIONS_SCHEMA);
             database.exec(DECISION_SCHEMA);
             database.exec(DELIVERY_ATTEMPTS_SCHEMA);
+            database.exec(PUBLIC_REPLIES_SCHEMA);
             database.exec(`PRAGMA user_version=${CHANNEL_LEDGER_SCHEMA_VERSION}`);
           } else if (again >= 1 && again < CHANNEL_LEDGER_SCHEMA_VERSION) {
             migrateLegacySchema(database);
@@ -1096,7 +1111,12 @@ export class ChannelTaskLedger {
         fail("CONFLICT");
       }
       if (row.state !== "sending") fail("CONFLICT");
-      if (status === "sent") this.#db.query("UPDATE outbox SET state='sent',body=NULL,card_json=NULL,error_code=NULL,sent_at=? WHERE delivery_id=?").run(now, id);
+      if (status === "sent") {
+        if (row.kind === "result" && row.target_kind === "conversation" && row.conversation_kind === "group" && row.audience === "conversation" && row.body) {
+          this.#db.query("INSERT OR REPLACE INTO public_replies(intake_id,body,sent_at) VALUES(?,?,?)").run(row.intake_id, publicReplyPrefix(row.body), now);
+        }
+        this.#db.query("UPDATE outbox SET state='sent',body=NULL,card_json=NULL,error_code=NULL,sent_at=? WHERE delivery_id=?").run(now, id);
+      }
       else if (status === "failed") this.#db.query("UPDATE outbox SET state='failed',body=NULL,card_json=NULL,error_code=? WHERE delivery_id=?").run(errorCode, id);
       else this.#db.query("UPDATE outbox SET state='queued',error_code=?,next_attempt_at=? WHERE delivery_id=?").run(errorCode, nextAt, id);
     });
@@ -1208,20 +1228,28 @@ export class ChannelTaskLedger {
     const who = ident(owner);
     const id = ident(streamId);
     const v = int(version, 0);
-    const r = obj(result, ["status", "receipt", "errorCode"]);
+    const r = obj(result, ["status", "receipt", "errorCode", "publicReply"]);
     const status = oneOf(r.status, ["created", "updated", "finalized", "retry", "failed"] as const);
     if ((status === "created" || status === "updated" || status === "finalized") && r.errorCode !== undefined) fail("INVALID_INPUT");
     if ((status === "retry" || status === "failed") && r.receipt !== undefined) fail("INVALID_INPUT");
     const receipt = r.receipt === undefined ? null : ident(r.receipt);
     if (r.errorCode !== undefined) code(r.errorCode);
+    const publicReply = r.publicReply === undefined ? null : text(r.publicReply, undefined, 1_048_576);
+    if (publicReply !== null && status !== "created" && status !== "updated" && status !== "finalized") fail("INVALID_INPUT");
     this.#tx((now) => {
       const row = this.#db.query<StreamRecordRow, [string]>("SELECT * FROM stream_record WHERE stream_id=?").get(id);
       if (!row) fail("NOT_FOUND");
       if (row.inflight_owner !== who) fail("CONFLICT");
+      if (publicReply !== null && (row.terminal_version !== v || row.target_kind !== "conversation" || row.conversation_kind !== "group")) fail("CONFLICT");
       if (status === "finalized") {
         if (row.terminal_version === null || row.fallback_state !== "required" || v !== row.terminal_version) fail("CONFLICT");
+        if (publicReply !== null) this.#db.query("INSERT OR REPLACE INTO public_replies(intake_id,body,sent_at) VALUES(?,?,?)").run(row.intake_id, publicReplyPrefix(publicReply), now);
         this.#db.query("UPDATE stream_record SET fallback_state='sent',provider_receipt=?,acked_version=MAX(acked_version,?),inflight_owner=NULL,updated_at=? WHERE stream_id=?").run(receipt ?? row.provider_receipt, v, now, id);
       } else if (status === "created" || status === "updated") {
+        if (publicReply !== null) {
+          if (row.terminal_version !== v || row.target_kind !== "conversation" || row.conversation_kind !== "group") fail("CONFLICT");
+          this.#db.query("INSERT OR REPLACE INTO public_replies(intake_id,body,sent_at) VALUES(?,?,?)").run(row.intake_id, publicReplyPrefix(publicReply), now);
+        }
         this.#db.query(`UPDATE stream_record SET create_state='created',provider_receipt=?,acked_version=MAX(acked_version,?),
           inflight_owner=NULL,updated_at=? WHERE stream_id=?`).run(receipt ?? row.provider_receipt, v, now, id);
       } else if (status === "retry") {
@@ -1442,6 +1470,29 @@ export class ChannelTaskLedger {
     return this.#read(() => this.#db.query<IntakeRow, [string]>(
       `SELECT ${INTAKE_COLS} FROM intake WHERE request_id=? AND state='settled' AND outcome='reply' ORDER BY received_at, rowid`
     ).all(id).map(intakeView));
+  }
+
+  /** Actual public text written atomically with a successful delivery acknowledgement. */
+  publicReply(intakeId: string): { body: string; sentAt: number } | null {
+    const id = uuid(intakeId);
+    return this.#read(() => {
+      const row = this.#db.query<{ body: string; sent_at: number }, [string]>("SELECT body,sent_at FROM public_replies WHERE intake_id=?").get(id);
+      return row ? { body: row.body, sentAt: row.sent_at } : null;
+    });
+  }
+
+  /** Prior tasks from the exact public scene. Private bodies never leave the ledger. */
+  conversationContextCandidates(intakeId: string, scopeKey: string): IntakeView[] {
+    const id = uuid(intakeId), key = scopeKeyOf(scopeKey);
+    return this.#read(() => {
+      const current = this.#db.query<IntakeRow, [string]>("SELECT * FROM intake WHERE intake_id=?").get(id);
+      if (!current || current.provider !== "dingtalk" || current.conversation_kind !== "group") return [];
+      const since = this.#db.query<{ since: number }, [string]>("SELECT CASE WHEN epoch>1 THEN updated_at ELSE 0 END AS since FROM sessions WHERE scope_key=?").get(key)?.since ?? current.received_at;
+      return this.#db.query<IntakeRow, [string, string, string, string, string, string, number, number, number, string]>(`SELECT ${INTAKE_COLS} FROM intake WHERE provider='dingtalk' AND conversation_kind='group' AND state='settled' AND outcome='task'
+        AND connection_scope=? AND installation_id=? AND host_account_id=? AND conversation_id=? AND agent_owner_id=? AND agent_id=? AND agent_revision=?
+        AND received_at>=? AND received_at<=? AND intake_id<>? ORDER BY received_at DESC,rowid DESC LIMIT 24`)
+        .all(current.connection_scope, current.installation_id, current.host_account_id, current.conversation_id, current.agent_owner_id, current.agent_id, current.agent_revision, since, current.received_at, id).map(intakeView);
+    });
   }
 
   listIntake(options: { limit: number; state?: IntakeState }): IntakeView[] {

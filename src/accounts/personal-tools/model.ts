@@ -99,6 +99,8 @@ export interface PersonalRevoke {
   state: "revoking";
 }
 export interface PersonalRequestSource {
+  /** Host-frozen, receipt-gated public Q&A. Never accepted from task HTTP input or shared as execution state. */
+  publicConversation?: import("./channel-public-context.ts").PublicConversation;
   /** Host-only immutable scheduled occurrence; never accepted from model input. */
   schedule?: import("./schedule-conversation.ts").ScheduleOrigin;
   /** Host-only frozen ingress settings; never part of caller task input or public task source. */
