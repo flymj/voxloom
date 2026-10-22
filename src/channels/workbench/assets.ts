@@ -53,6 +53,7 @@ export const WORKBENCH_HTML = `<!doctype html>
       <div class="space-bar">
         <div><p class="eyebrow">VOXLOOM</p><strong id="space-identity">个人空间</strong></div>
         <div class="space-actions">
+          <button type="button" class="quiet-btn" id="room-create" hidden>新建讨论</button>
           <button type="button" class="quiet-btn mobile-threads" id="toggle-threads" aria-expanded="false" aria-controls="thread-list">会话</button>
           <a class="quiet-btn" id="console-link" href="/">管理控制台</a>
           <button type="button" class="quiet-btn" id="logout">退出登录</button>
@@ -68,6 +69,8 @@ export const WORKBENCH_HTML = `<!doctype html>
         </div>
         <div class="stage-actions">
           <button type="button" class="quiet-btn task-toggle" id="task-mode-toggle" aria-pressed="false" hidden>私有任务：关</button>
+          <button type="button" class="quiet-btn" id="agent-share-toggle" hidden>组内共享</button>
+          <button type="button" class="quiet-btn" id="room-members-toggle" hidden>群成员</button>
           <div class="team-chips" id="team-chips"></div>
         </div>
         <div class="busy-bar" aria-hidden="true"></div>
@@ -83,10 +86,44 @@ export const WORKBENCH_HTML = `<!doctype html>
   <div id="feedback" class="feedback" role="status" hidden></div>
   <script defer src="/assets/workbench-ime.js"></script>
   <script type="module" src="/assets/workbench.js"></script>
+<dialog id="agent-share-dialog" class="workbench-dialog" aria-labelledby="agent-share-title">
+  <form id="agent-share-form">
+    <h2 id="agent-share-title">组内共享</h2>
+    <p>组成员可以在 Workbench 调用这个 Agent，使用你在这里选定的账号。每个人的会话相互独立。</p>
+    <fieldset><legend>可见 Group</legend><div id="agent-share-groups"></div></fieldset>
+    <fieldset><legend>允许使用的账号</legend><div id="agent-share-accounts"></div></fieldset>
+    <p>未选账号时仅共享 Agent。选中账号会开放该账号的插件能力，包括插件支持的写操作；凭据保存在服务端。需要所有者确认的操作不会交给成员代为批准。</p>
+    <p id="agent-share-error" role="status"></p>
+    <div class="actions"><button type="button" class="quiet-btn" id="agent-share-close">取消</button><button type="submit" class="primary-btn" id="agent-share-save">保存</button></div>
+  </form>
+</dialog>
+<dialog id="room-dialog" class="workbench-dialog" aria-labelledby="room-dialog-title">
+  <form id="room-form">
+    <h2 id="room-dialog-title">新建讨论</h2>
+    <label>讨论名称 <input id="room-title" required maxlength="120" autocomplete="off"></label>
+    <label>所属 Group <select id="room-group" required></select></label>
+    <p>邀请本 Group 的成员和已共享的 Agent。群消息对群成员可见，@Agent 时由它回复；单聊历史保持独立。</p>
+    <fieldset><legend>成员</legend><div id="room-people"></div></fieldset>
+    <fieldset><legend>Agent</legend><div id="room-agents"></div></fieldset>
+    <p id="room-error" role="status"></p>
+    <div class="actions"><button type="button" class="quiet-btn" id="room-close">取消</button><button type="submit" class="primary-btn" id="room-save">创建讨论</button></div>
+  </form>
+</dialog>
 </body>
 </html>`;
 
 export const WORKBENCH_CSS = `
+  .workbench-dialog { width: min(480px, calc(100vw - 32px)); max-height: 85vh; overflow: auto; border: 1px solid var(--line); border-radius: 12px; padding: 24px; color: var(--ink); background: var(--panel); }
+  .workbench-dialog::backdrop { background: rgb(25 30 25 / 25%); }
+  .workbench-dialog p { font-size: 13px; line-height: 1.7; color: var(--muted); }
+  .workbench-dialog fieldset { margin: 16px 0; padding: 12px; border: 1px solid var(--line); border-radius: 6px; }
+  .workbench-dialog legend { font-size: 13px; }
+  .workbench-dialog label { display: flex; align-items: center; gap: 8px; padding: 6px 0; font-size: 14px; }
+  .workbench-dialog .actions { display: flex; justify-content: flex-end; gap: 8px; }
+  #agent-share-error { color: #ff8a7a !important; }
+  .workbench-dialog input:not([type="checkbox"]), .workbench-dialog select { min-width: 0; width: 100%; padding: 8px; border: 1px solid var(--line); border-radius: 6px; color: var(--ink); background: var(--bg); }
+  #room-form > label { align-items: start; flex-direction: column; }
+  #room-error { color: #ff8a7a; }
 :root {
   --bg: #111111; --rail: #171717; --panel: #1c1c1c; --ink: #ececec;
   --muted: #8a8a8a; --line: rgba(255,255,255,.08); --bubble: #2a2a2a;
@@ -425,6 +462,8 @@ function clearConversation() {
   draft.value = ""; draft.style.height = "auto";
 }
 function clearSession() {
+  document.querySelector("#agent-share-dialog").close();
+  document.querySelector("#room-dialog").close();
   state.generation += 1;
   clearConversation();
   state.token = ""; state.operator = false; state.user = null; state.connectionId = "";
@@ -631,8 +670,9 @@ function toggleTeam(teamId) {
 // Agents that @mention chips offer for the current conversation: the selected
 // team's other openable members, otherwise every other Agent.
 function chipMates(agent) {
+  if (agent.isRoom) return (agent.members || []).filter(function(member) { return member.kind === "agent"; }).map(function(member) { return { displayName: member.handle }; });
   const team = selectedTeam();
-  if (!team) return state.agents.filter(function(item) { return item.agentId !== agent.agentId; });
+  if (!team) return state.agents.filter(function(item) { return !item.shared && item.agentId !== agent.agentId; });
   const seen = {};
   const mates = [];
   team.members.forEach(function(member) {
@@ -705,7 +745,7 @@ function renderThreads() {
     const busy = Boolean(active) && isBusy();
     return '<button type="button" class="thread' + active + '" data-agent="' + esc(item.agentId) + '">' +
       '<span class="avatar ' + avatarClass(item.agentId) + (busy ? " is-busy" : "") + '">' + mark(item.displayName) + '</span>' +
-      '<span><strong>' + esc(item.displayName) + '</strong><small>' + esc(snippetOf(item.lastMessage, busy)) + '</small></span></button>';
+      '<span><strong>' + esc(item.displayName) + '</strong><small>' + esc(item.isRoom ? "讨论群 · " + item.ownerDisplayName : item.shared ? "组内共享 · " + item.ownerDisplayName : snippetOf(item.lastMessage, busy)) + '</small></span></button>';
   });
   if (!teamHtml.length && !agentHtml.length) {
     threadList.innerHTML = query ? '<p class="empty-copy">没有匹配的 Agent</p>' : '<p class="empty-copy">还没有可对话的 Agent。请在管理控制台创建。</p>';
@@ -715,6 +755,7 @@ function renderThreads() {
     (teamHtml.length && agentHtml.length ? '<h3 class="rail-heading">Agents</h3>' : "") + agentHtml.join("");
 }
 function workspaceLine(agent) {
+  if (agent && agent.shared) return "";
   const ws = agent && agent.workspace;
   if (!ws) return "";
   if (ws.source === "none") return "工作目录 · 无";
@@ -727,6 +768,9 @@ function workspaceLine(agent) {
 }
 function renderTranscript() {
   const agent = selectedAgent();
+  document.querySelector("#agent-share-toggle").hidden = !(agent && !agent.shared && !state.operator && state.sharingAvailable);
+  document.querySelector("#room-members-toggle").hidden = !(agent && agent.isRoom);
+  document.querySelector("#room-create").hidden = !(state.sharingAvailable && !state.operator);
   renderIdentity();
   if (!agent) {
     stageTitle.textContent = "选择一个 Agent";
@@ -748,17 +792,17 @@ function renderTranscript() {
     stageAvatar.innerHTML = TEAM_ICON;
     stageAvatar.className = "avatar team-avatar";
   } else {
-    stageTitle.textContent = agent.displayName;
+    stageTitle.textContent = (agent.isRoom ? "讨论 · " : "") + agent.displayName;
     stageAvatar.textContent = String(agent.displayName || "·").slice(0, 1);
     stageAvatar.className = "avatar " + avatarClass(agent.agentId);
   }
-  const mates = chipMates(agent);
-  draft.placeholder = mates.length
+  const mates = agent.shared && !agent.isRoom ? [] : chipMates(agent);
+  draft.placeholder = agent.isRoom ? "在 " + agent.displayName + " 讨论，@Agent 请它回复" : mates.length
     ? "给 " + (team ? "团队 " + team.name : agent.displayName) + " 发消息，或 @同事 转交"
     : "给 " + (team ? "团队 " + team.name : agent.displayName) + " 发消息";
   draft.disabled = false;
   send.disabled = false;
-  pluginRow.innerHTML = '<span class="plug" aria-hidden="true">⌁</span><span>插件</span>';
+  pluginRow.innerHTML = '<span class="plug" aria-hidden="true">⌁</span><span>' + esc(agent.isRoom ? "讨论群 · " + (agent.members || []).length + " 位成员 · " + agent.ownerDisplayName : agent.shared ? "组内共享 · 使用 " + agent.ownerDisplayName + " 选定的账号" : "插件") + '</span>';
   const wsLine = workspaceLine(agent);
   workspaceRow.innerHTML = esc(wsLine);
   workspaceRow.hidden = !wsLine;
@@ -773,15 +817,15 @@ function renderTranscript() {
   setBusyChrome(agent, busy, label);
   renderTaskToggle(agent);
   if (!state.messages.length && !state.stream && !state.activity && !state.task) {
-    transcript.innerHTML = '<p class="empty-copy">给 ' + esc(agent.displayName) +
+    transcript.innerHTML = agent.isRoom ? '<p class="empty-copy">与群成员一起讨论，@Agent 时由它回复。</p>' : '<p class="empty-copy">给 ' + esc(agent.displayName) +
       (mates.length ? ' 发消息，或点右上角 @同事 把任务转交。' : ' 发一条消息。') + '</p>';
     return;
   }
   const rows = state.messages.map(function(message) {
     if (message.messageType === "approval_card" && message.card) return approvalCardMarkup(message, agent);
     const mine = message.direction === "inbound" &&
-      (!message.actorId || message.actorId === "local-operator");
-    const peer = !mine && message.actorId && message.actorId !== agent.agentId;
+      (!message.actorId || message.actorId === "local-operator" || state.user && message.actorId === state.user.userId);
+    const peer = !agent.isRoom && !mine && message.actorId && message.actorId !== agent.agentId;
     const klass = mine ? "is-user" : peer ? "is-peer" : "is-bot";
     const meta = mine
       ? ""
@@ -807,7 +851,7 @@ const TASK_TOGGLE_HINT = "开启后，你在这个会话里发的消息会作为
 function renderTaskToggle(agent) {
   const toggle = document.querySelector("#task-mode-toggle");
   if (!toggle) return;
-  const show = Boolean(agent && !state.operator && state.user && agent.installationId);
+  const show = Boolean(agent && !agent.shared && !state.operator && state.user && agent.installationId);
   toggle.hidden = !show;
   if (!show) return;
   const on = agent.taskMode === "private_task";
@@ -948,6 +992,8 @@ async function syncConversation(conversationId, abort, generation) {
   const payload = await api("/conversations/" + encodeURIComponent(conversationId) + "/messages", { signal: abort.signal });
   guard(generation);
   if (abort.signal.aborted) return;
+  const selected = selectedAgent();
+  if (selected && selected.isRoom && payload.members) { selected.members = payload.members; selected.memberIds = payload.memberIds || []; selected.agentRefs = payload.agentRefs || []; selected.canManage = Boolean(payload.canManage); }
   applySnapshot(payload.messages || [], payload);
   renderThreads();
   renderTranscript();
@@ -962,6 +1008,7 @@ async function listen(conversationId) {
       await syncConversation(conversationId, abort, generation);
       guard(generation);
       if (abort.signal.aborted) return;
+      if ((selectedAgent() || {}).shared) { await new Promise(function(resolve) { setTimeout(resolve, 800); }); continue; }
       const response = await api("/conversations/" + encodeURIComponent(conversationId) + "/events", {
         stream: true,
         signal: abort.signal,
@@ -990,6 +1037,7 @@ async function listen(conversationId) {
     } catch (error) {
       if (abort.signal.aborted) return;
       if (error && error.status === 401) throw error;
+      if (error && error.status === 404 && (selectedAgent() || {}).shared) { clearConversation(); await boot(false); return; }
     }
     if (abort.signal.aborted) return;
     await new Promise(function(resolve) { setTimeout(resolve, 800); });
@@ -1015,6 +1063,10 @@ async function openAgent(agentId, teamId) {
     agent.taskMode = opened.taskMode || "conversation";
     agent.installationRevision = opened.installationRevision;
     if (opened.workspace) agent.workspace = opened.workspace;
+    if (opened.members) agent.members = opened.members;
+    if (opened.memberIds) agent.memberIds = opened.memberIds;
+    if (opened.agentRefs) agent.agentRefs = opened.agentRefs;
+    if (typeof opened.canManage === "boolean") agent.canManage = opened.canManage;
   }
   shell.classList.remove("threads-open");
   document.querySelector("#toggle-threads").setAttribute("aria-expanded", "false");
@@ -1032,6 +1084,7 @@ async function boot(autoOpen = true) {
   state.consoleOrigin = session.consoleOrigin || "";
   state.user = session.user || null;
   state.operator = Boolean(session.operator);
+  state.sharingAvailable = Boolean(session.sharingAvailable);
   if (!state.operator) state.token = "";
   state.agents = session.agents || [];
   state.teams = session.teams || [];
@@ -1081,6 +1134,100 @@ transcript.addEventListener("click", function(event) {
   if (button) decideApproval(button.dataset.approvalId, button.dataset.approvalAct).catch(reportError);
 });
 document.querySelector("#task-mode-toggle").addEventListener("click", function() { toggleTaskMode().catch(reportError); });
+let roomEditor = null;
+function renderRoomChoices() {
+  if (!roomEditor) return;
+  const group = roomEditor.groups.find(function(value) { return value.groupId === document.querySelector("#room-group").value; });
+  const disabled = !roomEditor.editable ? " disabled" : "";
+  document.querySelector("#room-people").innerHTML = !group ? '<p>请先加入一个 Group。</p>' : group.members.map(function(member) {
+    const mine = state.user && member.userId === state.user.userId;
+    return '<label><input type="checkbox" name="room-user" value="' + esc(member.userId) + '"' + (mine || roomEditor.memberIds.includes(member.userId) ? " checked" : "") + (mine ? " disabled" : disabled) + '>' + esc(member.displayName) + (mine ? "（我）" : "") + '</label>';
+  }).join("");
+  document.querySelector("#room-agents").innerHTML = !group || !group.agents.length ? '<p>暂无共享到本 Group 的 Agent。所有者可以先打开 Agent 的「组内共享」。</p>' : group.agents.map(function(agent) {
+    const chosen = roomEditor.agentRefs.some(function(ref) { return ref.ownerAccountId === agent.ownerAccountId && ref.agentId === agent.agentId; });
+    return '<label><input type="checkbox" name="room-agent" value="' + esc(JSON.stringify({ ownerAccountId: agent.ownerAccountId, agentId: agent.agentId })) + '"' + (chosen ? " checked" : "") + disabled + '>' + esc(agent.name + " · " + agent.ownerDisplayName) + '</label>';
+  }).join("");
+  document.querySelector("#room-save").disabled = !group;
+}
+async function openRoomEditor(room) {
+  const generation = state.generation;
+  const options = await api("/rooms/options");
+  const current = room ? (await api("/rooms/" + encodeURIComponent(room.roomId))).room : null;
+  guard(generation);
+  const editable = !current || current.canManage;
+  roomEditor = { room: current, groups: options.groups || [], editable: editable, memberIds: current ? current.memberIds : [], agentRefs: current ? current.agentRefs : [] };
+  document.querySelector("#room-dialog-title").textContent = current ? "群成员 · " + current.displayName : "新建讨论";
+  document.querySelector("#room-title").value = current ? current.displayName : "";
+  document.querySelector("#room-title").disabled = Boolean(current);
+  const groupSelect = document.querySelector("#room-group");
+  groupSelect.innerHTML = roomEditor.groups.map(function(group) { return '<option value="' + esc(group.groupId) + '">' + esc(group.name) + '</option>'; }).join("");
+  if (current) groupSelect.value = current.groupId;
+  groupSelect.disabled = Boolean(current);
+  document.querySelector("#room-save").hidden = !editable;
+  document.querySelector("#room-save").textContent = current ? "保存成员" : "创建讨论";
+  document.querySelector("#room-error").textContent = roomEditor.groups.length ? "" : "你尚未加入 Group，请联系管理员添加成员。";
+  renderRoomChoices();
+  document.querySelector("#room-dialog").showModal();
+  if (!current) document.querySelector("#room-title").focus();
+}
+document.querySelector("#room-create").addEventListener("click", function() { openRoomEditor(null).catch(reportError); });
+document.querySelector("#room-members-toggle").addEventListener("click", function() { const agent = selectedAgent(); if (agent && agent.isRoom) openRoomEditor(agent).catch(reportError); });
+document.querySelector("#room-group").addEventListener("change", renderRoomChoices);
+document.querySelector("#room-close").addEventListener("click", function() { document.querySelector("#room-dialog").close(); });
+document.querySelector("#room-form").addEventListener("submit", async function(event) {
+  event.preventDefault();
+  if (!roomEditor || !roomEditor.editable) return;
+  const generation = state.generation, button = document.querySelector("#room-save");
+  const memberIds = Array.from(document.querySelectorAll('#room-form input[name="room-user"]:checked')).map(function(input) { return input.value; });
+  const agentRefs = Array.from(document.querySelectorAll('#room-form input[name="room-agent"]:checked')).map(function(input) { return JSON.parse(input.value); });
+  button.disabled = true;
+  try {
+    const current = roomEditor.room;
+    const result = await api(current ? "/rooms/" + encodeURIComponent(current.roomId) + "/members" : "/rooms", { method: current ? "PUT" : "POST", body: current
+      ? { memberIds: memberIds, agentRefs: agentRefs }
+      : { groupId: document.querySelector("#room-group").value, title: document.querySelector("#room-title").value.trim(), memberIds: memberIds, agentRefs: agentRefs } });
+    guard(generation);
+    document.querySelector("#room-dialog").close();
+    await boot(false);
+    guard(generation);
+    await openAgent(result.room.agentId);
+  } catch (error) { if (generation === state.generation) document.querySelector("#room-error").textContent = error.message || "保存讨论失败，请重试。"; }
+  finally { button.disabled = false; }
+});
+let sharingAgentId = "";
+document.querySelector("#agent-share-toggle").addEventListener("click", async function() {
+  const agent = selectedAgent();
+  if (!agent || agent.shared) return;
+  const generation = state.generation;
+  try {
+    const config = await api("/shares/" + encodeURIComponent(agent.agentId));
+    guard(generation);
+    if (selectedAgent() !== agent) return;
+    sharingAgentId = agent.agentId;
+    document.querySelector("#agent-share-title").textContent = "共享 " + agent.displayName;
+    document.querySelector("#agent-share-groups").innerHTML = config.groups.length ? config.groups.map(function(group) {
+      return '<label><input type="checkbox" name="group" value="' + esc(group.groupId) + '"' + (config.groupIds.includes(group.groupId) ? " checked" : "") + '>' + esc(group.name) + '</label>';
+    }).join("") : '<p>你还没有加入 Group，请联系管理员在控制台添加成员。</p>';
+    document.querySelector("#agent-share-accounts").innerHTML = config.accounts.length ? config.accounts.map(function(account) {
+      return '<label><input type="checkbox" name="account" value="' + esc(account.provider) + '"' + (config.pluginIds.includes(account.provider) ? " checked" : "") + '>' + esc(account.label) + '</label>';
+    }).join("") : '<p>暂无已连接账号，可先在控制台连接账号。</p>';
+    document.querySelector("#agent-share-error").textContent = "";
+    document.querySelector("#agent-share-dialog").showModal();
+  } catch (error) { if (generation === state.generation) reportError(error); }
+});
+document.querySelector("#agent-share-close").addEventListener("click", function() { document.querySelector("#agent-share-dialog").close(); });
+document.querySelector("#agent-share-form").addEventListener("submit", async function(event) {
+  event.preventDefault();
+  const generation = state.generation, button = document.querySelector("#agent-share-save");
+  const values = function(name) { return Array.from(document.querySelectorAll('#agent-share-form input[name="' + name + '"]:checked')).map(function(input) { return input.value; }); };
+  button.disabled = true;
+  try {
+    await api("/shares/" + encodeURIComponent(sharingAgentId), { method: "PUT", body: { groupIds: values("group"), pluginIds: values("account") } });
+    guard(generation);
+    document.querySelector("#agent-share-dialog").close();
+  } catch (error) { if (generation === state.generation) document.querySelector("#agent-share-error").textContent = error.message || "保存失败，请重试。"; }
+  finally { button.disabled = false; }
+});
 document.querySelector("#logout").addEventListener("click", logout);
 document.querySelector("#toggle-threads").addEventListener("click", function(event) { const open = shell.classList.toggle("threads-open"); event.currentTarget.setAttribute("aria-expanded", String(open)); });
 teamChips?.addEventListener("click", function(event) {

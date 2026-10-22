@@ -13,6 +13,10 @@ import { createHash } from "node:crypto";
 
 import { AccountHttp, AccountHttpError, readAccountJson } from "../../accounts/http.ts";
 import { AccountError } from "../../accounts/store.ts";
+import { AgentCatalog } from "../../accounts/agent-catalog.ts";
+import { PersonalControlStore } from "../../accounts/personal-tools/control-store.ts";
+import { WorkbenchGroupSharing } from "./group-sharing.ts";
+import { WorkbenchRooms } from "./rooms.ts";
 import { proxyAccountRequest } from "../../accounts/gateway.ts";
 import { AccountWorkerManager, type AccountWorkerPool } from "../../accounts/worker-manager.ts";
 import type { ChannelTaskLedger } from "../../accounts/personal-tools/channel-ledger.ts";
@@ -246,6 +250,8 @@ export interface WorkbenchSessionTeam {
 }
 
 export class WorkbenchAdapter implements ChannelAdapter, WorkbenchCollaboration {
+  #groupSharing: WorkbenchGroupSharing | null = null;
+  #rooms: WorkbenchRooms | null = null;
   readonly #credentials: Pick<CredentialStore, "getDingTalkSecret">;
   readonly #acceptInbound: AcceptInbound;
   readonly #now: () => number;
@@ -321,6 +327,8 @@ export class WorkbenchAdapter implements ChannelAdapter, WorkbenchCollaboration 
     this.#privateTasks ??= new WorkbenchPrivateTasks({
       store: registry.workbenchPrivate(), hub: this.hub, now: this.#now,
       conversationAvailable: (connectionId, conversationId) => {
+        if (conversationId.startsWith("roomtask:")) return this.#connections.has(connectionId) && this.#rooms?.availableExecution(connectionId, conversationId) === true;
+        if (conversationId.startsWith("shared:")) return this.#connections.has(connectionId) && this.#groupSharing?.available(connectionId, conversationId) === true;
         try { this.#requireConversation(connectionId, conversationId); return this.#connections.has(connectionId); } catch { return false; }
       },
       onOutput: (conversationId) => { this.#busy.delete(conversationId); },
@@ -675,6 +683,22 @@ export class WorkbenchAdapter implements ChannelAdapter, WorkbenchCollaboration 
       });
     this.#openUrl = `${this.#origin}/#token=${encodeURIComponent(apiToken)}`;
     if (!this.#accountWorker) {
+      if (this.#paths !== undefined && this.#registry !== undefined) {
+        const paths = this.#paths, registry = this.#registry;
+        this.#rooms = new WorkbenchRooms({ registry, catalog: new AgentCatalog(paths, registry.accounts()), ledger: () => this.#privateTaskLedger?.() ?? null,
+          shareInGroup: (groupId, ref) => registry.accounts().workbenchShareInGroup(groupId, ref) });
+        this.#groupSharing = new WorkbenchGroupSharing({ registry, catalog: new AgentCatalog(paths, registry.accounts()),
+          ledger: () => this.#privateTaskLedger?.() ?? null,
+          accountChoices: userId => {
+            let store: PersonalControlStore | null = null;
+            try {
+              store = PersonalControlStore.openReadOnly(paths.root);
+              return store.accounts(userId).filter(account => account.state === "connected").map(account => ({ provider: account.provider,
+                label: `${account.provider} · ${account.identity?.displayName ?? "已连接"}` }));
+            } catch { throw new AccountHttpError(503, "accounts_unavailable", "账号服务暂时不可用，请稍后重试。"); }
+            finally { store?.close(); }
+          } });
+      }
       const workers = this.#providedAccountWorkers ??
         (this.#paths === undefined || this.#registry === undefined ? null : new AccountWorkerManager({
           paths: this.#paths, accounts: this.#registry.accounts(), kind: "serve",
@@ -765,9 +789,25 @@ export class WorkbenchAdapter implements ChannelAdapter, WorkbenchCollaboration 
       if (this.#accountWorkers === null) {
         return jsonResponse(503, { code: "worker_unavailable", message: "Account worker is unavailable." });
       }
-      return await proxyAccountRequest(request, {
+      const user = auth.user(request)!;
+      if (this.#groupSharing !== null) {
+        const mutation = request.method !== "GET" && request.method !== "HEAD";
+        if (mutation && !originAllowed(request, this.#origin, loopback)) return jsonResponse(403, { code: "origin_rejected" });
+        const bootstrap = request.method === "GET" && url.pathname === "/api/workbench/v1/session";
+        if ((!bootstrap || request.headers.has("x-voxloom-account-id")) && request.headers.get("x-voxloom-account-id") !== user.userId) return jsonResponse(409, { code: "account_changed" });
+        const room = await this.#rooms?.handle(request, user, connectionId, () => auth.user(request)?.userId === user.userId);
+        if (room != null) return room;
+        const shared = await this.#groupSharing.handle(request, user, connectionId, () => auth.user(request)?.userId === user.userId);
+        if (shared !== null) return shared;
+      }
+      const response = await proxyAccountRequest(request, {
         auth, workers: this.#accountWorkers, kind: "serve",
       });
+      if (response.ok && request.method === "GET" && url.pathname === "/api/workbench/v1/session" && this.#groupSharing !== null) {
+        const session = await response.json() as { agents?: unknown[] };
+        return jsonResponse(200, { ...session, sharingAvailable: true, agents: [...(session.agents ?? []), ...(this.#rooms?.entries(user.userId, connectionId) ?? []), ...this.#groupSharing.entries(user.userId, connectionId)] });
+      }
+      return response;
     }
     const mutation = request.method !== "GET" && request.method !== "HEAD";
     if (mutation && !originAllowed(request, this.#origin, loopback)) {

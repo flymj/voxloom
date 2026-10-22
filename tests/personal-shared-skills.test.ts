@@ -64,6 +64,16 @@ async function world(guards?: (installationId: string) => import("../src/domain.
   const policy = { revision: 1, catalogRevision: 1, actionIds: ["dws.doc.search"] as never };
   return { service, runs, agentRef, policy, registry };
 }
+
+test("Workbench sharing does not inherit the owner's unselected skill library", async () => {
+  const w = await world();
+  await w.service.admitChannelTask(OWNER, { agent: w.agentRef, policy: w.policy, input: "work", idempotencyKey: randomUUID(),
+    source: { provider: "workbench", connectionScope: "wb:shared", conversationId: "shared-session", messageId: randomUUID() },
+    delegation: { kind: "account_share", installationId: "shared", pluginIds: [], requester: { subjectKind: "account", subjectId: SOURCE, displayName: "Member" } },
+  });
+  await until(() => w.runs.length === 1);
+  expect(w.runs[0]!.extraSkillScope).toBeUndefined();
+});
 const names = (run: Record<string, any>): string[] | undefined => run.extraSkillScope?.refs.map((r: { name: string }) => r.name).sort();
 
 test("a private task from the group installation gets the shared skills, frozen with roots, plus the owner's library", async () => {

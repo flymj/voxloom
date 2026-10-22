@@ -25,6 +25,8 @@ import { removeBuiltinFixture } from "./helpers/plugin-builtins.ts";
 import { writePluginPackage } from "./helpers/plugin-package.ts";
 import { MEMBER, OTHER, READ_ACTION, SOURCE, WRITE_ACTION, sharedPluginWorld, type SharedPluginWorld } from "./helpers/shared-plugin-world.ts";
 
+const U1 = "22222222-2222-4222-8222-222222222222";
+const delegation = (over: Partial<import("../src/accounts/personal-tools/team-snapshot.ts").TaskDelegation> = {}): import("../src/accounts/personal-tools/team-snapshot.ts").TaskDelegation => ({ kind: "account_share", installationId: "wbshare:inst-1", pluginIds: ["example"], requester: { subjectKind: "account", subjectId: U1, displayName: "Ada" }, ...over });
 const X = "11111111-1111-4111-8111-111111111111";
 const cleanups: Array<() => void | Promise<void>> = [];
 afterEach(async () => { HIGH_LEVEL_ACTIONS.clear(); for (const cleanup of cleanups.splice(0).reverse()) { try { await cleanup(); } catch { /* best effort */ } } });
@@ -33,7 +35,7 @@ const until = async (check: () => boolean | Promise<boolean>) => { for (let i = 
 type Dispatch = Parameters<PersonalExecutorLink["dispatchRun"]>[0];
 
 /** A world with account X (plugins `example` and `other` installed), an Agent owned by X with MCP and knowledge configured, and a recording executor. */
-async function world(options: { agentOwner?: string; basicWeb?: boolean } = {}) {
+async function world(options: { agentOwner?: string; basicWeb?: boolean; shareLive?: () => boolean; privateMcp?: boolean } = {}) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "account-share-run-")));
   cleanups.push(() => removeBuiltinFixture(root));
   const paths = resolvePaths(root);
@@ -55,13 +57,13 @@ async function world(options: { agentOwner?: string; basicWeb?: boolean } = {}) 
   store.close();
 
   const dispatches: Dispatch[] = [];
-  const state = { await: Promise.withResolvers<{ status: string; waitingStatus?: string; resultText?: string }>(), cancelled: 0, resumes: [] as string[] };
+  const state = { await: Promise.withResolvers<{ status: string; waitingStatus?: string; resultText?: string }>(), cancelled: 0, resumes: [] as string[], bindings: [] as Promise<string>[] };
   const link: PersonalExecutorLink = {
     isLive: () => true,
     dispatchRun: async (args) => {
       dispatches.push(args);
       // The parent only learns the run once the executor binds it.
-      void args.personal?.bind({ runtimeRunId: `rt-${dispatches.length}`, executionRunId: `task-${dispatches.length}` });
+      if (args.personal) state.bindings.push(args.personal.bind({ runtimeRunId: `rt-${dispatches.length}`, executionRunId: `task-${dispatches.length}` }));
       return { runRef: `ref-${dispatches.length}`, runtimeRunId: `rt-${dispatches.length}`, taskId: `task-${dispatches.length}` };
     },
     resumeRun: async (_ref, wire) => { state.resumes.push(JSON.stringify(wire)); return { runtimeRunId: "rt-1", taskId: "task-1" }; },
@@ -73,6 +75,7 @@ async function world(options: { agentOwner?: string; basicWeb?: boolean } = {}) 
   const calls = { knowledge: 0, mcp: 0, machines: 0, mcpIds: [] as string[][] };
   const service = new PersonalToolsService({
     platformRoot: root, isUserEnabled: () => true,
+    ...(options.shareLive === undefined ? {} : { isWorkbenchShareLive: options.shareLive }),
     ownerDisplayName: id => id === X ? "Xavier" : null,
     sharedPlugins: createPersonalSharedPlugins({installation: (_host,id) => registry.getInstallation(id),accountEnabled:()=>true,record:()=>{}}),
     resolveAgent: () => ({ revision: 1, catalogRevision: 1, actionIds: ["dws.doc.search"] }),
@@ -82,7 +85,7 @@ async function world(options: { agentOwner?: string; basicWeb?: boolean } = {}) 
       paths, loadAgent: (_p, ref) => registry.getAgent(ref.agentId),
       executor: { link: () => link, boundaryVerified: () => true },
       knowledge: async () => { calls.knowledge += 1; return { grant: { kbIds: ["kb-1"] }, close: async () => {} } as never; },
-      mcp: { supportsWebAccess: options.basicWeb === true, prepare: async (input: {serverIds: readonly string[]}) => { calls.mcp += 1; calls.mcpIds.push([...input.serverIds]); return null; }, list: () => [], tools: async () => ({ ok: false, reason: "failed" }), close: async () => {} } as never,
+      mcp: { supportsWebAccess: options.basicWeb === true, prepare: async (input: {serverIds: readonly string[]}) => { calls.mcp += 1; calls.mcpIds.push([...input.serverIds]); return null; }, list: () => options.privateMcp ? [{ serverId: "private-owner-mcp", label: "Owner private service", readOnly: true }] : [], tools: async () => ({ ok: false, reason: "failed" }), close: async () => {} } as never,
     },
   });
   cleanups.push(() => service.close());
@@ -101,6 +104,56 @@ const admit = (w: World, extra: { messageId?: string; installation?: { installat
   ...(extra.requester === undefined ? {} : { requester: extra.requester }),
 });
 const waitDispatch = async (w: World, count: number) => { await until(() => w.dispatches.length >= count); return w.dispatches[count - 1]!; };
+
+describe("a delegated run through the service", () => {
+  test("Workbench group calls run as the Agent owner with only selected plugins", async () => {
+    const w = await world({ privateMcp: true });
+    const task = await w.service.admitChannelTask(X, {
+      source: { provider: "workbench", connectionScope: "workbench:shared", conversationId: `shared:${U1}:${X}:${w.agent.agentId}`, messageId: randomUUID() },
+      agent: { ownerAccountId: X, agentId: w.agent.agentId, revision: w.agent.revision },
+      input: "check release", policy: { revision: 1, catalogRevision: 1, actionIds: ALL_ACTIONS }, idempotencyKey: randomUUID(),
+      delegation: delegation({ requester: { subjectKind: "account", subjectId: U1, displayName: "Ada" } }),
+    });
+    expect(task.request.userId).toBe(X);
+    const run = await waitDispatch(w, 1);
+    expect(run.input.agentId).toBe(w.agent.agentId);
+    expect(run.input.knowloomKbs ?? []).toEqual([]);
+    expect(run.input.mcpServers ?? []).toEqual([]);
+    expect(run.plugins!.snapshot.map(entry => entry.ref.pluginId)).toEqual(["example"]);
+    expect(run.agents).toBeUndefined();
+    expect(run.machines).toBeUndefined();
+    expect((run.input.instructions as string[]).join("\n")).toContain("发起人是 Ada");
+    expect((run.input.instructions as string[]).join("\n")).not.toContain("使用共享 Agent 也不会切换到其所有者的账号");
+    expect(w.calls.knowledge).toBe(0);
+    const ctx = { runId: "rt-1", callId: "c1", signal: new AbortController().signal } as never;
+    const described = await run.self!.invoke("describe", {}, ctx);
+    expect(JSON.stringify(described)).not.toContain("private-owner-mcp");
+    expect(described.available_operations).toEqual(["describe"]);
+    for (const operation of ["info", "list"]) await expect(run.skills!.invoke(operation as never, {}, ctx)).rejects.toMatchObject({ code: "self_unavailable" });
+  });
+  test("withdrawn Workbench sharing fences executor tool calls immediately", async () => {
+    let live = true;
+    const w = await world({ shareLive: () => live });
+    await w.service.admitChannelTask(X, {
+      source: { provider: "workbench", connectionScope: "workbench:shared", conversationId: `shared:${U1}:${X}:${w.agent.agentId}`, messageId: randomUUID() },
+      agent: { ownerAccountId: X, agentId: w.agent.agentId, revision: w.agent.revision }, input: "check release",
+      policy: { revision: 1, catalogRevision: 1, actionIds: ALL_ACTIONS }, idempotencyKey: randomUUID(),
+      delegation: delegation({ requester: { subjectKind: "account", subjectId: U1, displayName: "Ada" } }),
+    });
+    const run = await waitDispatch(w, 1);
+    const admissionRef = await w.state.bindings[0]!;
+    live = false;
+    await expect(run.self!.invoke("describe", {}, { runId: "rt-1", callId: "c1", signal: new AbortController().signal } as never)).rejects.toMatchObject({ code: "self_unavailable" });
+    const callbacks = w.service.executorCallbacks()!;
+    const binding = { admissionRef }, context = { runtimeRunId: "rt-1", executionRunId: "task-1", callId: "legacy-call", deadlineAt: null, signal: new AbortController().signal };
+    const action = { actionId: "dws.doc.search", arguments: { query: "private" } };
+    expect(await callbacks.parentPort.authorize(binding, context, action, "pre")).toEqual({ status: "deny", code: "personal_request_revoked" });
+    const events = [];
+    for await (const event of callbacks.parentPort.execute(binding, { ...context, attemptId: "attempt", leaseGeneration: 1, cancellationRevision: 0 }, action)) events.push(event);
+    expect(events).toMatchObject([{ kind: "failed", payload: { error_code: "personal_request_revoked" } }]);
+    await expect(callbacks.nativeCli!({ runRef: "ref-1" }, "gh", ["issue", "list"], { signal: context.signal })).rejects.toThrow("personal_request_revoked");
+  });
+});
 
 describe("web access of a member's own run follows the trusted installation", () => {
   for (const globalWeb of [false, true]) for (const groupWeb of [false, true]) {
@@ -719,4 +772,49 @@ test('shared identity command preserves stdin without using the member credentia
   expect(result.stdout).toContain(SOURCE);expect(result.stdout).not.toContain(MEMBER);expect(result.stdout.endsWith(body)).toBe(true);
   w.share('high',[]);
   expect(await p.execute(binding.id,['stdin-echo'],{signal:new AbortController().signal,stdinBase64:Buffer.from(body).toString('base64')})).toMatchObject({status:'failed',reason:'personal_shared_scope_required',stdout:''});
+});
+
+for (const transport of ["plugin", "legacy"] as const) test(`Workbench ${transport} command discards owner output after sharing is withdrawn`, async () => {
+  // Reuse the real connected A1 package and held CLI probe; this task has no DingTalk shared layer.
+  const w = await sharedPluginWorld(cleanups, { plugins: ["a1"], nativeCommands: true });
+  await w.service.close();
+  let live = true;
+  const dispatches: Dispatch[] = [];
+  const link: PersonalExecutorLink = {
+    isLive: () => true,
+    dispatchRun: async args => { dispatches.push(args); return { runRef: "wb-ref", runtimeRunId: "wb-rt", taskId: "wb-task" }; },
+    resumeRun: async () => ({ runtimeRunId: "wb-rt", taskId: "wb-task" }),
+    runStatus: async () => ({ status: "running" }), cancelRun: async () => {},
+    awaitRun: () => new Promise(() => {}), releaseRun: () => {},
+  };
+  const service = new PersonalToolsService({ platformRoot: w.root, isUserEnabled: () => true,
+    isWorkbenchShareLive: () => live, nativeCliMultiUser: true,
+    resolveAgent: () => ({ revision: 1, catalogRevision: 1, actionIds: ALL_ACTIONS }),
+    execution: { paths: w.paths, loadAgent: () => w.agent, executor: { mode: "local", link: () => link, boundaryVerified: () => true } },
+  });
+  cleanups.push(() => service.close());
+  const callbacks = service.executorCallbacks()!;
+  await service.admitChannelTask(SOURCE, {
+    source: { provider: "workbench", connectionScope: "workbench:shared", conversationId: `shared:${MEMBER}:${SOURCE}:${w.agent.agentId}`, messageId: randomUUID() },
+    agent: { ownerAccountId: SOURCE, agentId: w.agent.agentId, revision: w.agent.revision }, input: "hold command",
+    policy: { revision: 1, catalogRevision: 1, actionIds: ALL_ACTIONS }, idempotencyKey: randomUUID(),
+    delegation: delegation({ pluginIds: ["a1"] }),
+  });
+  await until(() => dispatches.length === 1);
+  const run = dispatches[0]!;
+  await run.personal!.bind({ runtimeRunId: "wb-rt", executionRunId: "wb-task" });
+  const plugin = run.plugins!;
+  const ready = await preparePluginResources({ root: join(w.root, "workbench-command-prepared"), preparationId: "workbench-command", packages: plugin.packages });
+  plugin.prepared({ sessionId: "session", preparationId: "workbench-command", receipts: ready.receipts });
+  const binding = plugin.snapshot.flatMap(entry => entry.commandBindings).find(binding => binding.alias === "a1")!;
+  expect(binding).toBeDefined();
+  const signal = new AbortController().signal;
+  const execution = transport === "plugin" ? plugin.execute(binding.id, ["hold"], { signal })
+    : callbacks.nativeCli!({ runRef: "wb-ref" }, "a1", ["hold"], { signal });
+  const account = (await service.accounts(SOURCE)).find(account => account.provider === "a1")!;
+  const config = join(w.root, "personal-auth", SOURCE, "a1", `generation-${account.generation}`, "a1");
+  await until(() => existsSync(join(config, "started")));
+  live = false;
+  writeFileSync(join(config, "release"), "release");
+  expect(await execution).toMatchObject({ status: "failed", reason: "personal_request_revoked", stdout: "", stderr: "" });
 });

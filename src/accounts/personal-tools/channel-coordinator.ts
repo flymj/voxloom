@@ -17,6 +17,7 @@ import { MCP_CANCELLED_TEXT, MCP_CONFIRMATION_UNKNOWN_TEXT, SELF_CANCELLED_TEXT,
 import { buildRegistrationGuide, buildRegistrationGroupReply, isOnboardingPrivateKey, isOnboardingReceiptKey, ONBOARDING_PRIVATE_KEY, ONBOARDING_RECEIPT_KEY } from "./registration-help.ts";
 import { PersonalControlError } from "./control-store.ts";
 import { parseMcpConfirmationReply } from "./mcp-approvals.ts";
+import type { TaskDelegation } from "./team-snapshot.ts";
 import type { PersonalTaskPolicy } from "./model.ts";
 import type { PersonalToolsService } from "./service.ts";
 import { PersonalTraceStore } from "../../trace/trace-store.ts";
@@ -35,7 +36,8 @@ export interface DeliveryPlan { targetKind: DeliveryTargetKind; audience: Delive
 export type PublishTarget = "conversation" | "robot";
 export interface PublishState { conversationKind: ConversationKind; tainted: boolean; targets: Array<{ target: PublishTarget; state: "available" | "queued" | "sent" | "failed" }> }
 export type RobotDecision = "queued" | "skipped_tainted" | "none";
-/** At most this many account-share tasks of one installation run at the same time. */
+/** At most this many Workbench shared tasks of one installation run at the same time. */
+export const SHARED_TASKS_PER_INSTALLATION = 2;
 
 /**
  * Who sees what, decided by the host alone. A direct chat gets the full text. In a group, host-authored texts go to the
@@ -111,6 +113,9 @@ export interface ChannelTaskCoordinatorPorts {
    */
   provisionDingTalkAccount?(identity: { clientId: string; corpId: string; subjectKind: "staff"; subjectId: string; displayName: string }, intake: IntakeView):
     { userId: string; outcome: "created" | "linked" | "existing" } | { refused: "disabled" | "cap" | "account_disabled" } | null;
+  /** Workbench-only: verify the owner-selected share against the current host record. */
+  resolveCapabilitySource?(intake: IntakeView): { accountId: string; pluginIds: string[] } | { refused: string };
+  workbenchRoomInput?(intake: IntakeView): { message: string; input: string } | null;
   admission(ctx: { userId: string; intake: IntakeView }): { allowed: true } | { allowed: false; reason: string } | Promise<{ allowed: true } | { allowed: false; reason: string }>;
   loadAgent(ref: { ownerAccountId: string; agentId: string }): AgentDefinition | null;
   policyFor(ctx: { userId: string; intake: IntakeView }): PersonalTaskPolicy;
@@ -146,14 +151,20 @@ export interface ChannelTaskCoordinatorPorts {
   staleAfterMs?: number;
 }
 
-interface Watch { intake: IntakeView; userId: string; requestId: string; scopeKey: string; epoch: number; taintNoted: boolean; last: string | null; counts: Record<"question" | "approval" | "account", number>; seeded: boolean; live: WorkbenchLive; mode: DeliveryMode | null; streamId: string; lastReadSeq: number; modePending: number; modePendingReason: string | null; childHinted: Set<string>; authority: RunAuthority; connectProvider: string | null; reparked: boolean; request: { text: string; images?: readonly RuntimeImageAttachment[] } | null }
+type WorkbenchAuthority = RunAuthority & { delegation?: TaskDelegation };
+interface Watch { intake: IntakeView; userId: string; requestId: string; scopeKey: string; epoch: number; taintNoted: boolean; last: string | null; counts: Record<"question" | "approval" | "account", number>; seeded: boolean; live: WorkbenchLive; mode: DeliveryMode | null; streamId: string; lastReadSeq: number; modePending: number; modePendingReason: string | null; childHinted: Set<string>; authority: WorkbenchAuthority; delegated: boolean; connectProvider: string | null; reparked: boolean; request: { text: string; images?: readonly RuntimeImageAttachment[] } | null }
 /** What the coordinator remembers to keep a workbench conversation's running state and approval cards current. */
 interface WorkbenchLive { statusKey: string | null; step: string; stepAt: number; traceAfter: number; offered: Set<string> }
 /** A task the bound account runs itself. Workbench uses the same shape: the sender is the account, so requester.accountId equals the principal. */
 const ownAuthority = (sender: ChannelSender, userId: string): RunAuthority =>
   ({ principal: { kind: "account", accountId: userId }, requester: { kind: "channel_member", sender, accountId: userId } });
-/** Rebuilds the authority of an already settled intake (restart): always the member's own. */
-const authorityOfIntake = (intake: IntakeView, userId: string): RunAuthority => ownAuthority(intake.sender, userId);
+const sharedAuthority = (sender: ChannelSender, accountId: string, delegation: TaskDelegation): WorkbenchAuthority =>
+  ({ principal: { kind: "account", accountId }, requester: { kind: "channel_member", sender, accountId: null }, delegation });
+/** Restart reconstructs only addressing; persisted task admission owns the selected capabilities. */
+const authorityOfIntake = (intake: IntakeView, userId: string): WorkbenchAuthority =>
+  intake.provider === "workbench" && intake.capabilitySource !== null
+    ? sharedAuthority(intake.sender, userId, { kind: "account_share", installationId: intake.installationId, pluginIds: [], requester: { subjectKind: intake.sender.subjectKind, subjectId: intake.sender.subjectId, displayName: intake.sender.displayName } })
+    : ownAuthority(intake.sender, userId);
 const freshLive = (): WorkbenchLive => ({ statusKey: null, step: "", stepAt: 0, traceAfter: 0, offered: new Set() });
 /** The task states a workbench conversation shows; the rest (terminal) clear the running state through the result delivery. */
 export const WORKBENCH_TASK_STATES = { queued: "queued", running: "running", waiting_for_input: "waiting_for_input", waiting_for_approval: "waiting_for_approval", waiting_for_account: "account_needed" } as const;
@@ -424,6 +435,7 @@ export class ChannelTaskCoordinator {
   async #handle(intake: IntakeView, text: string, images?: readonly RuntimeImageAttachment[]): Promise<void> {
     // R13: a read-only Agent is answered by the dispatcher's shared read route; reaching a task here (workbench, replay) is refused before any identity work.
     if (this.#readOnlyAgent(intake)) return this.#reject(intake, "agent_read_only");
+    if (intake.provider === "workbench" && intake.capabilitySource !== null) return this.#handleShared(intake, text, images);
     let who = this.#p.resolveSender(intake.sender, intake);
     let provisioned: "created" | "linked" | "existing" | null = null;
     if (who === null) {
@@ -643,6 +655,24 @@ export class ChannelTaskCoordinator {
       { at: (this.#p.now ?? Date.now)(), origin: "host", kind, level, title, detail: detail as TraceJson } as TraceStepInput);
   }
 
+  async #handleShared(intake: IntakeView, text: string, images?: readonly RuntimeImageAttachment[]): Promise<void> {
+    if (!(intake.provider === "workbench" && (intake.conversationKind === "direct" || intake.conversationKind === "group" && intake.conversationId.startsWith("roomtask:")) && intake.sender.subjectKind === "account")) return this.#reject(intake, "share_unavailable");
+    let resolved: ReturnType<NonNullable<ChannelTaskCoordinatorPorts["resolveCapabilitySource"]>>;
+    try { resolved = this.#p.resolveCapabilitySource?.(intake) ?? { refused: "share_unavailable" }; } catch { resolved = { refused: "share_unavailable" }; }
+    if ("refused" in resolved) return this.#reject(intake, "share_unavailable");
+    const delegation: TaskDelegation = {
+      kind: "account_share", installationId: intake.installationId, pluginIds: resolved.pluginIds,
+      shareRevision: intake.capabilitySource!.bindingEpoch,
+      requester: { subjectKind: intake.sender.subjectKind, subjectId: intake.sender.subjectId, displayName: intake.sender.displayName },
+    };
+    if (intake.conversationKind === "group") {
+      const room = this.#p.workbenchRoomInput?.(intake);
+      if (!room) return this.#reject(intake, "share_unavailable");
+      return this.#proceed(intake, sharedAuthority(intake.sender, resolved.accountId, delegation), room.message, false, images, room.input);
+    }
+    return this.#proceed(intake, sharedAuthority(intake.sender, resolved.accountId, delegation), text, false, images);
+  }
+
   #guestReply(intake: IntakeView, answer: ChannelGuestAnswer): void {
     const failed = answer.failureReason !== undefined;
     this.#p.ledger.settleIntakeWithDeliveries(this.#owner, intake.intakeId,
@@ -707,11 +737,13 @@ export class ChannelTaskCoordinator {
     try { return this.#p.loadAgent({ ownerAccountId: intake.agentOwnerId, agentId: intake.agentId })?.readOnly === true; } catch { return false; }
   }
 
-  async #proceed(intake: IntakeView, authority: RunAuthority, text: string, claimedBack: boolean, images?: readonly RuntimeImageAttachment[]): Promise<void> {
+  async #proceed(intake: IntakeView, authority: WorkbenchAuthority, text: string, claimedBack: boolean, images?: readonly RuntimeImageAttachment[], runInput?: string): Promise<void> {
     if (this.#readOnlyAgent(intake)) return this.#reject(intake, "agent_read_only");
+    const delegation = authority.delegation;
     const userId = principalAccountId(authority);
-    if (!intake.scheduleOrigin && await this.#privateQuestionReply(intake, authority, text, images)) return;
+    if (delegation === undefined && !intake.scheduleOrigin && await this.#privateQuestionReply(intake, authority, text, images)) return;
     const gate = await this.#p.admission({ userId, intake });
+    if (!gate.allowed && delegation !== undefined) return this.#reject(intake, gate.reason, "share_account_unavailable");
     if (!gate.allowed) {
       // Task permission does not govern tool-free conversation Q&A. A bound sender never needs registration help.
       if (!intake.scheduleOrigin && intake.provider === "dingtalk" && this.#p.guestAnswer !== undefined) {
@@ -730,6 +762,7 @@ export class ChannelTaskCoordinator {
     if (intake.scheduleOrigin && !this.#p.schedules?.check(intake)) {
       this.#p.ledger.settleIntake(this.#owner, intake.intakeId, { outcome: "rejected", reason: "schedule_changed" }); return;
     }
+    if (delegation !== undefined && this.#p.ledger.countOpenDelegated(intake.installationId, intake.intakeId) >= SHARED_TASKS_PER_INSTALLATION) return this.#reject(intake, "share_busy");
     let requestId: string;
     let session: SessionView;
     try {
@@ -739,12 +772,12 @@ export class ChannelTaskCoordinator {
         source: { provider: intake.scheduleOrigin ? "routine" : intake.provider, connectionScope: intake.connectionScope, conversationId: intake.conversationId, messageId: intake.messageId },
         agent: { ownerAccountId: intake.agentOwnerId, agentId: intake.agentId, revision: intake.agentRevision },
         resultDelivery: intake.resultRobot !== null ? "selected" : intake.resultRobotNote === "robot_ambiguous" ? "ambiguous" : intake.resultRobotNote === "robot_unknown" ? "unknown" : "none",
-        input: text, ...(images?.length ? { images } : {}), policy: this.#p.policyFor({ userId, intake }),
+        input: runInput ?? text, ...(images?.length ? { images } : {}), policy: this.#p.policyFor({ userId, intake }),
         // A request parked for a work account runs again as a NEW task: the original admission is not replayed.
         idempotencyKey: intake.parkReason?.startsWith("unconnected:") === true ? `${intake.intakeId}:r${intake.resumeCount}` : intake.intakeId, session: { key: session.sessionKey },
         correlationId: intake.correlationId,
         ...(intake.scheduleOrigin ? { scheduleOrigin: intake.scheduleOrigin } : {}),
-        requester: authority.requester,
+        ...(delegation === undefined ? { requester: authority.requester } : { delegation }),
         // Carry the authenticated binding for web access in both direct and group conversations.
         ...(intake.provider === "dingtalk" ? { installation: { installationId: intake.installationId, hostAccountId: intake.hostAccountId, conversationKind: intake.conversationKind } } : {}),
       });
@@ -771,10 +804,10 @@ export class ChannelTaskCoordinator {
     const partition = intake.provider === "dingtalk" && intake.conversationKind === "group"
       ? this.#p.tasks.channelSessionPartition?.(principalAccountId(authority), { installationId: intake.installationId, hostAccountId: intake.hostAccountId }) ?? null : null;
     return { userId: principalAccountId(authority), agentOwnerId: intake.agentOwnerId, agentId: intake.agentId,
-      connectionScope: partition === null ? intake.connectionScope : `${intake.connectionScope}:group-shared-v1:${partition}`, conversationId: intake.scheduleOrigin ? `${intake.conversationId}:schedule:${intake.messageId}` : intake.conversationId };
+      connectionScope: partition === null ? intake.connectionScope : `${intake.connectionScope}:group-shared-v1:${partition}`, conversationId: intake.scheduleOrigin ? `${intake.conversationId}:schedule:${intake.messageId}` : intake.provider === "workbench" && intake.capabilitySource !== null ? `${intake.conversationId}#member:${intake.sender.subjectId}` : intake.conversationId };
   }
 
-  #addWatch(intake: IntakeView, authority: RunAuthority, requestId: string, session: SessionView, request: { text: string; images?: readonly RuntimeImageAttachment[] } | null = null): void {
+  #addWatch(intake: IntakeView, authority: WorkbenchAuthority, requestId: string, session: SessionView, request: { text: string; images?: readonly RuntimeImageAttachment[] } | null = null): void {
     const userId = principalAccountId(authority);
     const mode = this.#modeFor(intake, userId, requestId);
     if (!intake.scheduleOrigin && mode.mode === "legacy" && intake.provider === "dingtalk" && intake.conversationKind === "group") {
@@ -783,10 +816,10 @@ export class ChannelTaskCoordinator {
     }
     // The task can reuse private session context without making another KB call.
     // Preserve that provenance on the task before a later session reset clears it.
-    if (session.taintedAt !== null) this.#p.ledger.markRequestPrivateContext(userId, requestId);
+    if (session.taintedAt !== null && authority.delegation === undefined) this.#p.ledger.markRequestPrivateContext(userId, requestId);
     if (this.#watch.has(intake.intakeId)) return;
     if (this.#watch.size >= WATCH_LIMIT) { this.#overflow = true; return; }
-    this.#watch.set(intake.intakeId, { intake, userId, requestId, scopeKey: session.scopeKey, epoch: session.epoch, taintNoted: false, last: null, counts: { question: 0, approval: 0, account: 0 }, seeded: false, live: freshLive(), lastReadSeq: 0, modePending: 0, modePendingReason: null, childHinted: new Set(), authority, connectProvider: null, reparked: false, request, ...mode });
+    this.#watch.set(intake.intakeId, { intake, userId, requestId, scopeKey: session.scopeKey, epoch: session.epoch, taintNoted: false, last: null, counts: { question: 0, approval: 0, account: 0 }, seeded: false, live: freshLive(), lastReadSeq: 0, modePending: 0, modePendingReason: null, childHinted: new Set(), authority, delegated: authority.delegation !== undefined, connectProvider: null, reparked: false, request, ...mode });
   }
 
   /**
@@ -900,6 +933,11 @@ export class ChannelTaskCoordinator {
 
   /** True when the task is terminal and its message is queued. */
   async #observe(w: Watch): Promise<boolean> {
+    if (w.delegated && w.intake.provider === "workbench") {
+      let allowed = false;
+      try { allowed = !Object.hasOwn(this.#p.resolveCapabilitySource?.(w.intake) ?? { refused: "share_unavailable" }, "refused"); } catch { /* Fail closed. */ }
+      if (!allowed) await this.#p.tasks.cancelTask(w.userId, w.requestId);
+    }
     if (w.mode === null) {
       const settled = this.#modeFor(w.intake, w.userId, w.requestId);
       w.mode = settled.mode;
@@ -943,7 +981,7 @@ export class ChannelTaskCoordinator {
     }
     if (w.mode === "streaming" && !this.#preview(w) && !this.#groupCard(w)) this.#resumeCard(w, outcome.status);
     // Taint goes from unset to set within an epoch and is checked on every observation, not only when the status changes.
-    if (outcome.usedPersonalData) {
+    if (outcome.usedPersonalData && !w.delegated) {
       const current = this.#p.ledger.getSession(w.scopeKey);
       if (current !== null && current.epoch === w.epoch && current.taintedAt === null) this.#p.ledger.markSessionTainted(w.scopeKey, w.epoch);
       if (!w.taintNoted) {
@@ -953,8 +991,8 @@ export class ChannelTaskCoordinator {
     }
     // A workbench conversation shows the running state and the approval cards; checked on every pass, not only on a change.
     if (w.intake.provider === "workbench") await this.#workbenchLive(w, outcome.status);
-    if (outcome.child != null && (outcome.status === "running" || outcome.status === "queued")) this.#childHint(w, outcome.child, outcome.usedPersonalData);
-    if (outcome.mcpConfirmation != null && outcome.status === "waiting_for_approval") this.#mcpHint(w, outcome.mcpConfirmation, outcome.usedPersonalData);
+    if (!w.delegated && outcome.child != null && (outcome.status === "running" || outcome.status === "queued")) this.#childHint(w, outcome.child, outcome.usedPersonalData);
+    if (!w.delegated && outcome.mcpConfirmation != null && outcome.status === "waiting_for_approval") this.#mcpHint(w, outcome.mcpConfirmation, outcome.usedPersonalData);
     if (w.intake.provider !== "workbench" && outcome.selfConfirmation != null && outcome.status === "waiting_for_approval") this.#selfHint(w, outcome.selfConfirmation);
     if (outcome.status !== "waiting_for_account" && w.connectProvider !== null) w.connectProvider = null;
     if (!w.reparked && w.intake.provider === "dingtalk") {
@@ -972,8 +1010,8 @@ export class ChannelTaskCoordinator {
     const kind = w.intake.conversationKind;
     const status = outcome.status;
     // Read after the marking above, so the result of the task that first touched personal data is already private.
-    const tainted = outcome.usedPersonalData || this.#p.ledger.requestUsedKnowledge(w.userId, w.requestId)
-      || this.#p.ledger.getSession(w.scopeKey)?.taintedAt != null;
+    const tainted = !w.delegated && (outcome.usedPersonalData || this.#p.ledger.requestUsedKnowledge(w.userId, w.requestId)
+      || this.#p.ledger.getSession(w.scopeKey)?.taintedAt != null);
     const addressable = w.intake.sender.subjectKind === "staff";
     const safeStatus = (what: "question" | "result"): string => groupSafeStatus(what, shortId, addressable ? "private" : "console");
     let queued: { key: string; kind: DeliveryContentKind; plans: DeliveryPlan[] } | null = null;
@@ -986,6 +1024,7 @@ export class ChannelTaskCoordinator {
     };
     let robotDecision: RobotDecision = "none";
     const plan = (what: DeliveryContentKind, text: string, safeText: string): DeliveryPlan[] => {
+      if (w.delegated) return [{ targetKind: "conversation", audience: w.intake.conversationKind === "group" ? "conversation" : "initiator", text, dedupeSuffix: "" }];
       const robot = what === "result" ? { robotId: w.intake.resultRobot?.robotId ?? null, note: w.intake.resultRobotNote } : undefined;
       const decided = deliveryPlanWithRobot({ conversationKind: kind, kind: what, tainted, recipientAddressable: addressable, content: { text, safeText }, ...(robot === undefined ? {} : { robot }) });
       robotDecision = decided.robot;
