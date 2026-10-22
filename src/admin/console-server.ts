@@ -68,6 +68,8 @@ import { PersonalAgentResolver } from "../accounts/personal-tools/agents.ts";
 import { CAPABILITY_MISSING_TEXT, publicCapabilitySummary } from "../accounts/agent-capability.ts";
 import { narrowCallables, TeamResolver } from "../accounts/agent-teams.ts";
 import { AgentCatalog } from "../accounts/agent-catalog.ts";
+import { resolveWorkbenchGroupSource } from "../channels/workbench/group-sharing.ts";
+import { WorkbenchRooms } from "../channels/workbench/rooms.ts";
 import { PersonalHttp } from "../accounts/personal-tools/http.ts";
 import { LOGIN_LINK_REPLAY_DM, LoginLinkHttp } from "../accounts/login-link-http.ts";
 import { SkillLibrary } from "../skills/skill-library.ts";
@@ -925,6 +927,8 @@ export async function startAdminConsole(options: {
       accountContext.health = () => collectPlatformHealth({ accounts: registry.accounts(), paths: options.paths, host: registry, ...(accountContext.healthPersonal === undefined ? {} : { personal: accountContext.healthPersonal }) });
       accountContext.rooms = () => collectPlatformRooms({ accounts: registry.accounts(), paths: options.paths });
       const agentCatalog = accountContext.catalog = new AgentCatalog(options.paths, registry.accounts());
+      const workbenchRooms = new WorkbenchRooms({ registry, catalog: agentCatalog, ledger: () => channelLedger,
+        shareInGroup: (groupId, ref) => registry.accounts().workbenchShareInGroup(groupId, ref) });
       const resolver = agentResolver = new PersonalAgentResolver(agentCatalog, registry.accounts());
       const teamResolver = new TeamResolver(options.paths, registry.accounts());
       const personalRoot = realpathSync(options.paths.root);
@@ -942,6 +946,14 @@ export async function startAdminConsole(options: {
         },
       };
       personalService = new PersonalToolsService({
+        isWorkbenchShareLive: (request, delegation) => {
+          if (request.source.conversationId.startsWith("roomtask:")) return workbenchRooms.liveDelegation(request, delegation);
+          if (delegation.requester.subjectKind !== "account") return false;
+          const share = registry.accounts().workbenchShareFor(delegation.requester.subjectId, request.agent);
+          const row = agentCatalog.get(request.agent);
+          return share !== null && row?.enabled === true && share.revision === delegation.shareRevision
+            && JSON.stringify([...share.pluginIds].sort()) === JSON.stringify([...delegation.pluginIds].sort());
+        },
         rehearsal: rehearsal.enabled,
         // R7: recorded on every task.admitted step.
         admissionFacts: userId => ({ isolationMode: readSettings(options.paths).isolation.mode, taskPermission: taskPermissionSource(registry.accounts().channelTaskPermission(userId)) }),
@@ -1130,7 +1142,11 @@ export async function startAdminConsole(options: {
             const user = registry.accounts().dingtalkBindings().resolve({ clientId: sender.clientId, corpId: sender.corpId, subjectKind: sender.subjectKind, subjectId: sender.subjectId });
             return user === null ? null : { userId: user.userId };
           },
-          // R2: a trusted DingTalk staff identity IS an account. Settings are read on every call (no restart); the store is one transaction.
+          workbenchRoomInput: intake => workbenchRooms.inputFor(intake),
+          resolveCapabilitySource: intake => intake.provider === "workbench"
+            ? intake.conversationId.startsWith("roomtask:") ? workbenchRooms.resolveSource(intake) : resolveWorkbenchGroupSource(registry.accounts(), intake)
+            : { refused: "share_unavailable" },
+          // R2: provision trusted DingTalk identities under the current account policy.
           provisionDingTalkAccount: (identity) => provisionDingTalkAccount({
             paths: options.paths, accounts: registry.accounts(), identity,
             afterCreate: userId => { if (!closed) { prepareAccountTenant(options.paths, userId); knowledge?.reconcile(); } },
@@ -1139,6 +1155,10 @@ export async function startAdminConsole(options: {
           // technical gates. Settings and isolation are read on every decision; only the Console's own isolation flag is fixed at its start.
           admission: async ({ userId, intake }) => {
             if (intake.provider === "workbench") {
+              if (intake.capabilitySource !== null) {
+                const source = intake.conversationId.startsWith("roomtask:") ? workbenchRooms.resolveSource(intake) : resolveWorkbenchGroupSource(registry.accounts(), intake);
+                return "refused" in source || source.accountId !== userId ? { allowed: false, reason: "share_unavailable" } : { allowed: true };
+              }
               return decideWorkbenchAdmission({ userId, intake, userEnabled: registry.accounts().getUser(userId)?.enabled === true });
             }
             const settings = readSettings(options.paths);

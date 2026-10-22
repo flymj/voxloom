@@ -32,15 +32,18 @@ export type TeamSnapshot = z.output<typeof teamSnapshotSchema>;
 export type TeamSnapshotMember = TeamSnapshot["members"][number];
 
 /**
- * LEGACY, read-only (R6-3): old rows of tasks that ran AS a group-shared account carry this in their envelope. Nothing writes or acts on it
- * any more (shared plugins are now delegated per call, see `delegated-actions.ts`); the field stays so those rows still parse.
+ * Legacy DingTalk envelopes remain readable. Workbench Group sharing uses this host-built
+ * envelope for owner execution with explicitly selected plugin accounts; DingTalk shares remain per-call.
  */
-const taskDelegationSchema = z.object({
+export const taskDelegationSchema = z.object({
   kind: z.literal("account_share"),
+  shareRevision: z.number().int().positive().optional(),
   installationId: z.string().min(1).max(512),
-  pluginIds: z.array(z.string().min(1).max(128)).min(1).max(64),
+  pluginIds: z.array(z.string().min(1).max(128)).max(64),
   requester: z.object({ subjectKind: z.enum(["staff", "open", "account"]), subjectId: z.string().min(1).max(512), displayName: z.string().max(512) }).strict(),
 }).strict();
+
+export type TaskDelegation = z.output<typeof taskDelegationSchema>;
 
 export const teamContextEnvelopeSchema = z.object({ schemaVersion: z.literal(1), team: teamSnapshotSchema.nullable(), delegation: taskDelegationSchema.optional() }).strict();
 export type TeamContextEnvelope = z.output<typeof teamContextEnvelopeSchema>;
@@ -55,8 +58,8 @@ export function effectiveBriefOf(brief: string, capability: string): string {
 }
 
 /** The serialized envelope stored for a new request; `null` means "resolved: an ordinary task". */
-export function serializeTeamContext(team: TeamSnapshot | null): string {
-  return JSON.stringify(teamContextEnvelopeSchema.parse({ schemaVersion: 1, team }));
+export function serializeTeamContext(team: TeamSnapshot | null, delegation?: TaskDelegation): string {
+  return JSON.stringify(teamContextEnvelopeSchema.parse({ schemaVersion: 1, team, ...(delegation === undefined ? {} : { delegation }) }));
 }
 
 /**

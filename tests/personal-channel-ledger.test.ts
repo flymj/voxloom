@@ -870,11 +870,16 @@ test("knowledge admission lookup requires the exact claimed channel source and A
   expect(l.findKnowledgeIntake(source, agent)?.intakeId).toBe(id);
 });
 
-describe("schema 12: the retired capability-source column (R6-3)", () => {
-  test("nothing writes or exposes a capability source any more, and a submit that still carries one is refused", () => {
-    const l = ledger(tmp());
+describe("schema 12: DingTalk capability-source retirement (R6-3)", () => {
+  test("DingTalk rejects capability sources and exposes no legacy authority; Workbench uses the field separately", () => {
+    const root = tmp(), l = ledger(root);
     const id = l.submitIntake(intake({ conversationKind: "group" })).intakeId;
-    expect("capabilitySource" in l.getIntake(id)!).toBe(false);
+    // The DTO carries this field for Workbench shares, but DingTalk must never honor the retired authority.
+    expect(l.getIntake(id)?.capabilitySource).toBeNull();
+    const db = new Database(dbPath(root));
+    db.query("UPDATE intake SET capability_source_json=? WHERE intake_id=?").run(JSON.stringify({ accountId: OWNER, pluginIds: ["a1"], bindingEpoch: 1 }), id);
+    db.close();
+    expect(l.getIntake(id)?.capabilitySource).toBeNull();
     expect(code(() => l.submitIntake(intake({ messageId: "forged", capabilitySource: { accountId: randomUUID(), pluginIds: ["a1"], bindingEpoch: 1 } } as never)))).toBe("INVALID_INPUT");
   });
   test("a v11 ledger without the column upgrades in place and keeps its rows; the column exists for old databases but stays empty", () => {

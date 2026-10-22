@@ -1270,7 +1270,7 @@ export class AppHost {
       dispatcher.start();
       const replyReactions = channelLedger === null ? null : createPersonalReplyReactionHandler({ registry, ledger: channelLedger, channels: adapter });
       if (channelLedger !== null && options.chatWorker !== true) {
-        const sendPersonal = createChannelDeliverySend(adapter, createRobotAnnouncementSend({ registry, knownSecrets }), undefined, id => registry.getConnection(id));
+        const sendPersonal = createChannelDeliverySend(adapter, createRobotAnnouncementSend({ registry, knownSecrets }), workbenchAdapter.privateTaskSink() ?? undefined, id => registry.getConnection(id));
         deliveryPump = new PrivateTaskDeliveryPump({
           ledger: channelLedger,
           hostAccountId: PLATFORM_OWNER_ACCOUNT_ID,

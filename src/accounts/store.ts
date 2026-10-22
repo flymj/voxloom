@@ -122,6 +122,15 @@ CREATE TABLE IF NOT EXISTS account_group_agents (
   PRIMARY KEY (group_id, owner_account_id, agent_id)
 );
 CREATE INDEX IF NOT EXISTS account_group_agents_agent ON account_group_agents(owner_account_id, agent_id);
+CREATE TABLE IF NOT EXISTS workbench_agent_shares (
+  owner_account_id TEXT NOT NULL REFERENCES app_users(user_id) ON DELETE CASCADE,
+  agent_id TEXT NOT NULL,
+  group_id TEXT NOT NULL REFERENCES account_groups(group_id) ON DELETE CASCADE,
+  plugin_ids_json TEXT NOT NULL CHECK(json_valid(plugin_ids_json)),
+  revision INTEGER NOT NULL,
+  PRIMARY KEY(owner_account_id, agent_id, group_id)
+);
+CREATE INDEX IF NOT EXISTS workbench_agent_shares_group ON workbench_agent_shares(group_id);
 CREATE TABLE IF NOT EXISTS account_authorization_version (
   singleton INTEGER PRIMARY KEY NOT NULL CHECK (singleton = 1),
   revision INTEGER NOT NULL CHECK (typeof(revision) = 'integer' AND revision BETWEEN 0 AND 9007199254740991)
@@ -549,6 +558,71 @@ export class AccountStore {
     return guarded(() => (this.db.query("SELECT owner_account_id,agent_id FROM account_group_agents WHERE group_id=? ORDER BY owner_account_id,agent_id")
       .all(identifier(groupId)) as Array<{ owner_account_id: string; agent_id: string }>)
       .map((row) => ({ ownerAccountId: row.owner_account_id, agentId: row.agent_id })));
+  }
+
+  /** Owner consent is independent of administrator grants. Only groups the owner belongs to may receive it. */
+  setWorkbenchAgentShare(ownerAccountId: string, agentId: string, groupIds: string[], pluginIds: string[]): void {
+    guarded(() => {
+      identifier(ownerAccountId); identifier(agentId);
+      if (!Array.isArray(groupIds) || !Array.isArray(pluginIds) || groupIds.length > 64 || pluginIds.length > 64) throw new AccountError("INVALID_INPUT");
+      const groups = [...new Set(groupIds.map(identifier))], plugins = [...new Set(pluginIds.map(identifier))];
+      this.db.transaction(() => {
+        if (this.getUser(ownerAccountId)?.enabled !== true || groups.some(id => !this.groupsOf(ownerAccountId).some(group => group.groupId === id))) throw new AccountError("INVALID_INPUT");
+        this.db.query("DELETE FROM workbench_agent_shares WHERE owner_account_id=? AND agent_id=?").run(ownerAccountId, agentId);
+        this.db.query("UPDATE account_authorization_version SET revision=revision+1 WHERE singleton=1").run();
+        const revision = this.authorizationVersion();
+        const insert = this.db.query("INSERT INTO workbench_agent_shares(owner_account_id,agent_id,group_id,plugin_ids_json,revision) VALUES(?,?,?,?,?)");
+        for (const groupId of groups) {
+          insert.run(ownerAccountId, agentId, groupId, JSON.stringify(plugins), revision);
+        }
+        this.db.query("UPDATE account_authorization_version SET revision=revision+1 WHERE singleton=1").run();
+      }).immediate();
+    });
+  }
+
+  workbenchAgentShare(ownerAccountId: string, agentId: string): { groupIds: string[]; pluginIds: string[] } {
+    return guarded(() => {
+      const rows = this.db.query("SELECT group_id,plugin_ids_json FROM workbench_agent_shares WHERE owner_account_id=? AND agent_id=? ORDER BY group_id")
+        .all(identifier(ownerAccountId), identifier(agentId)) as Array<{ group_id: string; plugin_ids_json: string }>;
+      return { groupIds: rows.map(row => row.group_id), pluginIds: [...new Set(rows.flatMap(row => JSON.parse(row.plugin_ids_json) as string[]))] };
+    });
+  }
+
+  /** Owner-account sharing does not create ordinary Agent grants used by personal tasks and schedules. */
+  workbenchAgentsGrantedTo(userId: string): AgentGrantRef[] {
+    return guarded(() => {
+      if (this.getUser(userId)?.enabled !== true) return [];
+      return (this.db.query(`SELECT DISTINCT s.owner_account_id,s.agent_id FROM workbench_agent_shares s
+        JOIN account_group_members m ON m.group_id=s.group_id
+        JOIN account_group_members o ON o.group_id=s.group_id AND o.user_id=s.owner_account_id
+        JOIN app_users u ON u.user_id=s.owner_account_id AND u.enabled=1
+        WHERE m.user_id=? ORDER BY s.owner_account_id,s.agent_id`).all(identifier(userId)) as Array<{ owner_account_id: string; agent_id: string }>)
+        .map(row => ({ ownerAccountId: row.owner_account_id, agentId: row.agent_id }));
+    });
+  }
+
+  workbenchShareFor(userId: string, ref: AgentGrantRef): { pluginIds: string[]; revision: number } | null {
+    return guarded(() => {
+      if (this.getUser(userId)?.enabled !== true || this.getUser(ref.ownerAccountId)?.enabled !== true) return null;
+      const rows = this.db.query(`SELECT s.plugin_ids_json,s.revision FROM workbench_agent_shares s
+        JOIN account_group_members m ON m.group_id=s.group_id
+        JOIN account_group_members o ON o.group_id=s.group_id AND o.user_id=s.owner_account_id
+        WHERE m.user_id=? AND s.owner_account_id=? AND s.agent_id=?`)
+        .all(identifier(userId), identifier(ref.ownerAccountId), identifier(ref.agentId)) as Array<{ plugin_ids_json: string; revision: number }>;
+      return rows.length === 0 ? null : { pluginIds: [...new Set(rows.flatMap(row => JSON.parse(row.plugin_ids_json) as string[]))].sort(), revision: Math.max(...rows.map(row => row.revision)) };
+    });
+  }
+
+  /** Room calls must use the consent of the room's exact Group, never a different Group the caller belongs to. */
+  workbenchShareInGroup(groupId: string, ref: AgentGrantRef): { pluginIds: string[]; revision: number } | null {
+    return guarded(() => {
+      if (this.getUser(ref.ownerAccountId)?.enabled !== true) return null;
+      const row = this.db.query(`SELECT s.plugin_ids_json,s.revision FROM workbench_agent_shares s
+        JOIN account_group_members o ON o.group_id=s.group_id AND o.user_id=s.owner_account_id
+        WHERE s.group_id=? AND s.owner_account_id=? AND s.agent_id=?`)
+        .get(identifier(groupId), identifier(ref.ownerAccountId), identifier(ref.agentId)) as { plugin_ids_json: string; revision: number } | null;
+      return row === null ? null : { pluginIds: JSON.parse(row.plugin_ids_json) as string[], revision: row.revision };
+    });
   }
 
   /** Distinct Agents granted to any group the user belongs to. */

@@ -45,10 +45,10 @@ function fixture() {
     return { status: 200, body: { revision: def.revision, items } };
   };
   const held = Promise.withResolvers<{ status: string }>();
-  const state = { self: null as SelfExecutionPort | null, skills: null as unknown };
+  const state = { self: null as SelfExecutionPort | null, skills: null as unknown, inputs: [] as string[] };
   const link: PersonalExecutorLink = {
     isLive: () => true,
-    dispatchRun: async (a) => { state.self = a.self ?? null; return { runRef: "ref-1", runtimeRunId: "rt-1", taskId: "task-1" }; },
+    dispatchRun: async (a) => { state.self = a.self ?? null; state.inputs.push(String(a.input.message)); return { runRef: "ref-1", runtimeRunId: "rt-1", taskId: "task-1" }; },
     resumeRun: async () => ({ runtimeRunId: "rt-1", taskId: "task-1" }),
     runStatus: async () => ({ status: "completed" }), cancelRun: async () => {}, awaitRun: () => held.promise, releaseRun: () => {},
   };
@@ -98,6 +98,64 @@ function fixture() {
 }
 const statuses = (sent: ClaimedDelivery[]) => sent.filter(d => d.kind === "status").map(d => JSON.parse(d.cardJson!) as Record<string, any>);
 const cards = (sent: ClaimedDelivery[]) => sent.filter(d => d.kind === "approval_needed");
+
+test("tool-free Workbench shares survive ledger reopen and keep the first source on replay", () => {
+  const root = mkdtempSync(join(tmpdir(), "wb-empty-share-"));
+  cleanups.push(() => rmSync(root, { recursive: true, force: true }));
+  let ledger = ChannelTaskLedger.open(root);
+  cleanups.push(() => ledger.close());
+  const source = { accountId: B, pluginIds: [], bindingEpoch: 7 };
+  const input = {
+    provider: "workbench" as const, hostAccountId: A, connectionId: "c1", installationId: "shared:test",
+    conversationId: "shared:test", conversationKind: "direct" as const, messageId: "m1",
+    sender: { clientId: "c1", corpId: A, subjectKind: "account" as const, subjectId: A, displayName: "Op" },
+    agentOwnerId: B, agentId: "agent", agentRevision: 1, text: "hello", capabilitySource: source,
+  };
+  const first = ledger.submitIntake(input);
+  expect(ledger.getIntake(first.intakeId)?.capabilitySource).toEqual(source);
+  ledger.close();
+  ledger = ChannelTaskLedger.open(root);
+  expect(ledger.submitIntake({ ...input, capabilitySource: { ...source, pluginIds: ["dws"], bindingEpoch: 8 } })).toEqual({ ...first, created: false });
+  expect(ledger.claimIntakeById("worker", first.intakeId)?.capabilitySource).toEqual(source);
+  expect(ledger.getIntake(first.intakeId)?.capabilitySource).toEqual(source);
+});
+
+test("room commands use the raw addressed message while new tasks receive Group context", async () => {
+  const f = fixture();
+  let raw = "go";
+  const c = new ChannelTaskCoordinator(f.ports({
+    resolveCapabilitySource: () => ({ accountId: B, pluginIds: ["dws"] }), admission: () => ({ allowed: true }),
+    workbenchRoomInput: () => ({ message: raw, input: "Group context for new task" }),
+  }));
+  const scope = { agentOwnerId: B, conversationId: "roomtask:test", conversationKind: "group", capabilitySource: { accountId: B, pluginIds: ["dws"], bindingEpoch: 1 } };
+  const first = f.submit("wrapped Group context go", scope);
+  await until(async () => { await c.tick(); return f.ledger.getIntake(first)?.requestId != null; });
+  await until(() => f.state.inputs.length === 1);
+  expect(f.state.inputs[0]).toBe("Group context for new task");
+  raw = "取消";
+  const cancel = f.submit("wrapped Group context cancel", scope);
+  await f.tick(c);
+  expect(f.ledger.getIntake(cancel)?.outcome).toBe("command");
+  expect((await f.service.task(B, f.ledger.getIntake(first)!.requestId!)).request.revokedAt).not.toBeNull();
+  f.held.resolve({ status: "cancelled" });
+});
+
+test("Group-shared Workbench calls use the owner's principal and cancel when sharing is withdrawn", async () => {
+  const f = fixture();
+  let shared = true;
+  const c = new ChannelTaskCoordinator(f.ports({
+    resolveCapabilitySource: () => shared ? { accountId: B, pluginIds: ["dws"] } : { refused: "share_changed" },
+    admission: () => ({ allowed: true }),
+  }));
+  const intakeId = f.submit("go", { agentOwnerId: B, capabilitySource: { accountId: B, pluginIds: ["dws"], bindingEpoch: 1 } });
+  await until(async () => { await c.tick(); return f.ledger.getIntake(intakeId)?.requestId != null; });
+  expect(f.ledger.getIntake(intakeId)!.userId).toBe(B);
+  const requestId = f.ledger.getIntake(intakeId)!.requestId!;
+  shared = false;
+  await f.tick(c);
+  expect((await f.service.task(B, requestId)).request.revokedAt).not.toBeNull();
+  f.held.resolve({ status: "cancelled" });
+});
 
 describe("running state", () => {
   test("a status delivery carries state, constant start time and the latest host step; only the latest survives; terminal states add none", async () => {
