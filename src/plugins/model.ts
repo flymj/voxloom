@@ -54,8 +54,8 @@ export const pluginDefinitionSchema = z.object({
   configFields: z.array(pluginConfigFieldSchema),
   auth: z.object({
     adapter: pluginRelativePathSchema,
-    allowedAuthorizationOrigins: z.array(authorizationOrigin).min(1),
-    kinds: z.array(z.enum(["browser_authorization", "device_code"])).min(1),
+    allowedAuthorizationOrigins: z.array(authorizationOrigin),
+    kinds: z.array(z.enum(["browser_authorization", "device_code", "credential_input"])).min(1),
   }).strict().nullable(),
   capabilities: z.array(z.string().regex(/^[a-z][a-z0-9._:-]{0,127}$/)),
   skills: z.array(z.object({ name: skillNameSchema, description: text, entry: pluginRelativePathSchema, resources: z.array(pluginRelativePathSchema) }).strict()),
@@ -83,6 +83,9 @@ export const pluginDefinitionSchema = z.object({
   unique(definition.scripts, "script");
   if (definition.auth) {
     unique(definition.auth.kinds, "authorization kind");
+    if (definition.auth.kinds.some(kind => kind !== "credential_input") && !definition.auth.allowedAuthorizationOrigins.length) {
+      context.addIssue({ code: z.ZodIssueCode.custom, message: "Browser authorization requires an allowed origin" });
+    }
     unique(definition.auth.allowedAuthorizationOrigins, "authorization origin");
   }
   for (const command of definition.commands) {

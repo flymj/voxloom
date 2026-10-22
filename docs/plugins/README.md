@@ -4,7 +4,7 @@
 
 ## 全局包与个人安装
 
-管理员统一保存、选择版本、启停和移除全局包。普通用户在「个人资源」的插件市场中安装所需插件，再按需要配置或连接自己的账号。首版内置 Aone / Code、GitHub、钉钉 DWS；管理员加入的合规包也进入同一目录，目录不限于这三项。普通用户首版没有上传自定义包的界面。
+管理员统一保存、选择版本、启停和移除全局包。普通用户在「个人资源」的插件市场中安装所需插件，再按需要配置或连接自己的账号。内置 Aone / Code、GitHub、钉钉 DWS、Gerrit；管理员加入的合规包也进入同一目录，目录不限于这些插件。普通用户首版没有上传自定义包的界面。
 
 市场的「安装」只改变当前用户的安装关系，不改全局版本、不影响其他用户、不修改 Agent 自选 Skills，也不自动登录或执行业务操作。账号按任务发起人解析，共享 Agent 不继承所有者的个人连接。配置是清单 schema 定义的非秘密数据；凭据、验证码和一次性回调不是配置。
 
@@ -121,7 +121,7 @@ ID 和 Skill 名使用小写字母开头、后接小写字母/数字/连字符�
 
 ## 有认证或命令的包
 
-有认证需求时，把 `auth` 改为包含 `adapter`、`allowedAuthorizationOrigins`、`kinds` 的对象：适配器入口使用可加载的 `auth/adapter.js`，允许地址是无凭据的 HTTPS origin，步骤类型为 `browser_authorization` 或 `device_code`。模块导出 `createAuthAdapter`，遵守宿主认证契约；连接后须验证真实身份才能激活。未连接时仍可解释已准入且准备好的说明。
+有认证需求时，把 `auth` 改为包含 `adapter`、`allowedAuthorizationOrigins`、`kinds` 的对象：适配器入口使用可加载的 `auth/adapter.js`，浏览器允许地址是无凭据的 HTTPS origin，步骤类型为 `browser_authorization`、`device_code` 或 `credential_input`。仅使用 `credential_input` 时允许地址可为空；该步骤只声明 label、description 和 expiresAt，由宿主密码输入框收集一次性输入，沿用会话所有权、步骤修订和过期检查。秘密不得加入 configFields。模块导出 `createAuthAdapter`，遵守宿主认证契约；连接后须验证真实身份才能激活。未连接时仍可解释已准入且准备好的说明。
 
 `auth: null` 表示无需账号认证，也可声明命令；它不表示伪造一个“已连接”账号。此类命令保留空账号/凭据上下文，仍须通过个人安装授权、固定包与依赖、当前运行准备、命令绑定及执行环境检查。有认证声明的命令则还需要本轮捕获且仍有效的账号连接；之后登录不能给旧运行补发身份。是否可调用必须看实际宿主支持和本轮回执，不能仅凭清单判定。
 
@@ -138,3 +138,22 @@ ID 和 Skill 名使用小写字母开头、后接小写字母/数字/连字符�
 公共产品说明对所有 Agent 可用；插件说明按当前发起人的安装关系独立发现，不写入 Agent 自选 Skills。实际正文只能从本轮已确认的固定资源按需读取，说明与执行权限分开。只读 Chat 可解释，不获得命令入口。Aerie 或远端执行器没有确认资源准备时不能声称就绪，父宿主有包不代表远端已部署。
 
 当前原生命令桥仍限定为可信、已固定当前用户的共享本机执行目标；专用/远端目标不因此取得父宿主凭据。插件安装不提供多用户隔离，也不额外授予 shell、网络或写入权限。只有实际工具和运行回执能确认可执行能力。
+
+## Gerrit
+
+Gerrit 包随 VoxLoom 内置，使用现有插件市场、个人安装与群共享账号机制。它通过用户名和 HTTP token / HTTP password 连接任意配置的 HTTPS Gerrit 实例，支持部署路径；连接时调用 `accounts/self/detail` 校验真实账号。普通配置只保存 `baseUrl` 和 `username`，token 经密码框写入该账号代次的私有凭据目录。配置修改后重新连接才会切换实例；进行中的任务仍使用捕获的连接。
+
+管理员为 Gerrit 的 `cli` 依赖绑定独立 Bun 可执行文件（建议与构建使用的 Bun 版本一致，当前验证为 1.3.14）。插件自带编译后的 `scripts/cli.js`，运行不需要源码或 node_modules。首次引入内置包时可以配置：
+
+```text
+VOXLOOM_GERRIT_BINARY=<独立 Bun 可执行文件的规范绝对路径>
+VOXLOOM_GERRIT_SHA256=<该文件的 SHA-256>
+```
+
+这里的运行时必须是独立 Bun，不能填写编译后的 VoxLoom 二进制。缺依赖时市场仍提供说明；管理员随后按前述 `bind` / `enable` 流程绑定并启用。既有部署不会因环境变量变化自动重绑。内置包由 `scripts/build-plugin-packages.ts` 打包，无需从源码目录安装；该脚本输出的是宿主不可变存储，外部分发须仅导出清单和声明资产，不得包含保留的 `.voxloom-package.json` 库存文件。
+
+用户安装后保存实例地址与用户名，点击「连接账号」，从 Gerrit Settings → HTTP Credentials（旧版 HTTP Password）生成并填写 token。登录与业务请求要求 HTTPS，固定连接地址且拒绝重定向。断开删除本地连接；远端 token 不自动撤销，可在 Gerrit 设置中手动删除。
+
+原生命令 `gerrit api <endpoint> [--method GET|POST|PUT|DELETE] [--data JSON]` 提供通用 REST 能力；endpoint 省略 `/a/`，默认 GET，写操作显式指定方法。查询、变更详情、文件差异、评审、投票和提交等由 Gerrit 实际权限决定。输出移除 XSSI 前缀并序列化为 JSON，单次响应上限 4 MiB、请求超时 60 秒，不自动重试。Git push 仍使用原有 Git 工作流。完整示例见插件的 `gerrit:usage` Skill。
+
+协议参考：[Gerrit REST API](https://gerrit-review.googlesource.com/Documentation/rest-api.html)。

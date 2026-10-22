@@ -2,6 +2,24 @@ import { expect, test } from "bun:test";
 import { featureHarness, flush, deferred } from "./support/feature-harness.ts";
 import { catalogPath, plugin, session, sessionId, stepId, connected, pluginRow } from "./support/plugin-fixtures.ts";
 const modulePath = "./features/personal-account/resources.ts";
+test('credential input is masked, submitted once and scrubbed without entering configuration', async () => {
+  const item = plugin('gerrit'); item.authKinds = ['credential_input']; item.activeAuthSessionId = sessionId;
+  const state = session('gerrit'); state.step = {kind: 'credential_input', id: stepId, revision: 1,
+    expiresAt: state.expiresAt, label: 'HTTP token', description: '从 Gerrit 设置中生成 token'};
+  const h = await panel(async path => path.endsWith('/input') ? {...state, status: 'verifying', step: null} : state, item);
+  try {
+    await h.page.refresh();
+    const control = h.input('plugin-auth-input', 'synthetic-secret');
+    expect(control.getAttribute('type')).toBe('password');
+    expect(h.page.node.querySelector('a')).toBe(null);
+    h.button('提交').click(); await flush();
+    expect(h.calls.filter(c => c.path.endsWith('/input'))).toHaveLength(1);
+    expect(h.calls.find(c => c.path.endsWith('/input'))?.options.body.value).toBe('synthetic-secret');
+    expect(control.value).toBe('');
+    expect(h.calls.some(c => c.path.endsWith('/config'))).toBe(false);
+    expect(h.page.node.textContent).not.toContain('synthetic-secret');
+  } finally { h.dispose(); }
+});
 async function panel(request: (path: string, options?: any) => Promise<unknown>, item = plugin()) {
   return featureHarness(modulePath, "createPersonalResourcesPage", async (path, options) => path === catalogPath ? [item] : request(path, options), false, [{view: "manage", pluginId: item.id, pollMs: 10}]);
 }

@@ -10,7 +10,7 @@ import type { NativeAccountProvider, NativeAccountRuntime } from './native-accou
 function legacy(view: PluginAuthSessionView): PersonalAuthSessionView {
     const step = view.step;
     return { sessionId: view.sessionId, provider: view.pluginId, expiresAt: view.expiresAt, errorCode: view.errorCode, status: view.status,
-        step: step?.kind === 'browser_authorization' ? { kind: 'a1_callback', authorizationUrl: step.authorizationUrl } : step ? { kind: 'github_device', verificationUrl: step.verificationUrl, userCode: step.userCode } : null };
+        step: step?.kind === 'browser_authorization' ? { kind: 'a1_callback', authorizationUrl: step.authorizationUrl } : step?.kind === 'device_code' ? { kind: 'github_device', verificationUrl: step.verificationUrl, userCode: step.userCode } : null };
 }
 /** Thin legacy HTTP/service facade. Package bootstrap and personal installation are required. */
 export class NativeAccountLifecycle {

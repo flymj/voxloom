@@ -1,20 +1,34 @@
 import { readFileSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
+import { createHash } from 'node:crypto';
 import { stageEmbeddedPluginPackageSync, type EmbeddedPluginPackage } from '../src/plugins/package-store.ts';
 import type { PluginPackageRef } from '../src/plugins/model.ts';
 /** Build package-local entrypoints into standalone Bun modules; no runtime source-tree imports. */
 export async function compileBuiltinAssets(sourceRoot: string): Promise<EmbeddedPluginPackage[]> {
     const assets: EmbeddedPluginPackage[] = [];
-    for (const id of ['a1', 'github', 'dws']) {
+    for (const id of ['a1', 'github', 'dws', 'gerrit']) {
         const root = join(sourceRoot, id), definition = JSON.parse(readFileSync(join(root, 'plugin.json'), 'utf8'));
         const files: EmbeddedPluginPackage['files'] = {};
-        for (const entry of [definition.auth, ...definition.commands]) {
+        for (const entry of [definition.auth, ...definition.commands].filter(Boolean)) {
             const source = entry.adapter, target = source.replace(/\.ts$/, '.js');
             const result = await Bun.build({ entrypoints: [join(root, source)], root: sourceRoot, target: 'bun', format: 'esm', minify: true });
             if (!result.success || result.outputs.length !== 1)
                 throw Error('Plugin adapter build failed');
             files[target] = { text: await result.outputs[0]!.text(), executable: false };
             entry.adapter = target;
+        }
+        for (let i = 0; i < definition.scripts.length; i++) {
+            const source = definition.scripts[i], target = source.replace(/\.ts$/, '.js');
+            const result = await Bun.build({ entrypoints: [join(root, source)], root: sourceRoot, target: 'bun', format: 'esm', minify: true });
+            if (!result.success || result.outputs.length !== 1) throw Error('Plugin script build failed');
+            const text = await result.outputs[0]!.text();
+            files[target] = { text, executable: false };
+            definition.scripts[i] = target;
+            for (const dependency of definition.dependencies)
+                if (dependency.source === 'package' && dependency.path === source) {
+                    dependency.path = target;
+                    dependency.sha256 = createHash('sha256').update(text).digest('hex');
+                }
         }
         for (const skill of definition.skills)
             for (const path of [skill.entry, ...skill.resources])

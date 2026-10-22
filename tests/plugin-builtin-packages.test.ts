@@ -11,7 +11,7 @@ test('a1 and github work without dws configuration and builtin bootstrap preserv
     try {
         builtins.bootstrapBuiltinPlugins(store, {});
         const registry = new PluginRegistry(store.plugins());
-        for (const id of ['a1', 'github', 'dws']) {
+        for (const id of ['a1', 'github', 'dws', 'gerrit']) {
             const captured = registry.capture(id);
             expect(captured?.selection.ref.version).toBe('0.1.0');
             expect(captured?.commandsReady).toBe(false);
@@ -35,7 +35,6 @@ import { writeFileSync, mkdirSync } from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
 import { installBuiltinFixture, removeBuiltinFixture } from './helpers/plugin-builtins.ts';
 import { PluginReferences } from '../src/plugins/references.ts';
-import { buildPluginPackages } from '../scripts/build-plugin-packages.ts';
 import * as supplements from '../src/plugins/supplemental-package.ts';
 test('history-suppressed bootstrap restores hidden cleanup resources even with no executable', async () => {
     const root = realpathSync(mkdtempSync(join(tmpdir(), 'plugin-backfill-'))), store = PersonalControlStore.open(root, { isUserEnabled: () => true }), user = randomUUID();
@@ -65,7 +64,11 @@ test('history-suppressed bootstrap restores hidden cleanup resources even with n
 test('source build and embedded materialization produce byte-identical refs', async () => {
     const root = realpathSync(mkdtempSync(join(tmpdir(), 'plugin-build-')));
     try {
-        expect(await buildPluginPackages(new URL('../plugins', import.meta.url).pathname, join(root, 'built'))).toEqual(await builtins.materializeBuiltinPlugins(root));
+        // Exercise the publishing entrypoint in its own process, as deployment does.
+        const build = Bun.spawnSync([process.execPath, new URL('../scripts/build-plugin-packages.ts', import.meta.url).pathname,
+            new URL('../plugins', import.meta.url).pathname, join(root, 'built')]);
+        expect(build.exitCode).toBe(0);
+        expect(JSON.parse(build.stdout.toString())).toEqual(await builtins.materializeBuiltinPlugins(root));
     }
     finally {
         removeBuiltinFixture(root);

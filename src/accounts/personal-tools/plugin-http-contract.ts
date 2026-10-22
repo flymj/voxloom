@@ -33,7 +33,7 @@ export interface PluginCatalogItem {
   installation: PluginPublicInstallation;
   account: PersonalAccountView | null;
   activeAuthSessionId: string | null;
-  authKinds: ('browser_authorization' | 'device_code')[];
+  authKinds: ('browser_authorization' | 'device_code' | 'credential_input')[];
   configFields: PluginConfigField[];
 }
 export const pluginExecutionSupportSchema = z.object({supported:z.boolean(),reason:reason.nullable()}).strict().refine(value => value.supported ? value.reason === null : value.reason !== null);
@@ -41,7 +41,7 @@ export const pluginCatalogItemSchema = z.object({
   id:pluginIdSchema,display:z.object({name:ordinaryText(1),description:ordinaryText(1),icon:z.enum(['package','code','office'])}).strict(),
   availability:z.object({global:z.enum(['enabled','documents_only','disabled','removed']),dependencies:z.object({ready:z.boolean(),reason:reason.nullable()}).strict().refine(value=>value.ready?value.reason===null:value.reason!==null),execution:pluginExecutionSupportSchema}).strict(),
   installation:pluginInstallationSchema,account:pluginAccountSchema.nullable(),activeAuthSessionId:pluginUuidSchema.nullable(),
-  authKinds:z.array(z.enum(['browser_authorization','device_code'])).max(2).refine(unique),
+  authKinds:z.array(z.enum(['browser_authorization','device_code','credential_input'])).max(3).refine(unique),
   configFields:z.array(pluginPublicConfigFieldSchema).max(64).refine(fields=>unique(fields.map(field=>field.key))),
 }).strict().refine(item => item.installation.pluginId === item.id && (item.account === null || item.account.provider === item.id)) satisfies z.ZodType<PluginCatalogItem>;
 export const pluginCatalogSchema = z.array(pluginCatalogItemSchema).max(256).refine(items=>unique(items.map(item=>item.id)));
@@ -53,6 +53,7 @@ const step = {id:pluginUuidSchema,revision:integer.min(1),expiresAt:integer};
 export const pluginAuthSessionSchema = z.object({
   sessionId:pluginUuidSchema,pluginId:pluginIdSchema,status:z.enum(['starting','awaiting_user','verifying','connected','failed','cancelled','expired']),expiresAt:integer,errorCode:reason.nullable(),
   step:z.discriminatedUnion('kind',[
+    z.object({...step,kind:z.literal('credential_input'),label:text(),description:text()}).strict(),
     z.object({...step,kind:z.literal('browser_authorization'),authorizationUrl:httpsUrl,acceptsCallback:z.boolean()}).strict(),
     z.object({...step,kind:z.literal('device_code'),verificationUrl:httpsUrl,userCode:text(256),verificationUriComplete:httpsUrl.optional()}).strict(),
   ]).nullable(),

@@ -510,7 +510,7 @@ function safeCode(error: unknown, p: string):string {
     return error instanceof Error && /^[a-z][a-z0-9_]{0,63}$/.test(error.message) && new RegExp(`^${p}_[a-z0-9_]{1,48}$`).test(error.message) ? error.message : failureCode(p,'auth_failed');
 }
 function validatePrompt(prompt: PluginAuthPrompt, pkg: StoredPluginPackage, deadline: number): PluginAuthPrompt {
-    const value = fields(prompt, prompt.kind === 'browser_authorization' ? ['kind', 'authorizationUrl', 'acceptsCallback', 'expiresAt'] : Object.hasOwn(prompt, 'verificationUriComplete') ? ['kind', 'verificationUrl', 'userCode', 'verificationUriComplete', 'expiresAt'] : ['kind', 'verificationUrl', 'userCode', 'expiresAt']);
+    const value = fields(prompt, prompt.kind === 'credential_input' ? ['kind', 'label', 'description', 'expiresAt'] : prompt.kind === 'browser_authorization' ? ['kind', 'authorizationUrl', 'acceptsCallback', 'expiresAt'] : Object.hasOwn(prompt, 'verificationUriComplete') ? ['kind', 'verificationUrl', 'userCode', 'verificationUriComplete', 'expiresAt'] : ['kind', 'verificationUrl', 'userCode', 'expiresAt']);
     if (!pkg.definition.auth?.kinds.includes(value.kind as any) || !Number.isSafeInteger(value.expiresAt) || Number(value.expiresAt) <= Date.now() || Number(value.expiresAt) > deadline)
         fail('INVALID_INPUT');
     const url = (v: unknown) => { if (typeof v !== 'string' || v.length > 8192 || !v.isWellFormed() || /[\x00-\x20\x7f]/.test(v))
@@ -521,7 +521,12 @@ function validatePrompt(prompt: PluginAuthPrompt, pkg: StoredPluginPackage, dead
         fail('INVALID_INPUT');
     } if (parsed.username || parsed.password || !pkg.definition.auth!.allowedAuthorizationOrigins.includes(parsed.origin))
         fail('INVALID_INPUT'); };
-    if (value.kind === 'browser_authorization') {
+    if (value.kind === 'credential_input') {
+        for (const text of [value.label, value.description])
+            if (typeof text !== 'string' || !text.trim() || text.length > 4096 || /[\x00-\x1f\x7f]/.test(text))
+                fail('INVALID_INPUT');
+    }
+    else if (value.kind === 'browser_authorization') {
         url(value.authorizationUrl);
         if (typeof value.acceptsCallback !== 'boolean')
             fail('INVALID_INPUT');
