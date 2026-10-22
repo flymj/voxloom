@@ -1557,6 +1557,7 @@ async function deepVerticalLoop(paths: VoxLoomPaths): Promise<DeepVerticalLoopRe
     ...scriptedTurnSet("doctor-direct-answer-b"),
     ...scriptedTurnSet("doctor-coding-recovery"),
   ];
+  const scriptedGateway = new llmGateway.ScriptedCorpusGateway(turns);
   const registry = Registry.open(deepPaths.registryDb);
   const workspaces = new WorkspaceManager(deepPaths.workspacesDir);
   let runtime: RuntimeHost | null = null;
@@ -1565,7 +1566,18 @@ async function deepVerticalLoop(paths: VoxLoomPaths): Promise<DeepVerticalLoopRe
       paths: deepPaths,
       sessionStore: registry,
       workspaces,
-      modelGateway: new llmGateway.ScriptedCorpusGateway(turns),
+      modelGateway: {
+        async *astream(request) {
+          // Completion confirmation is an independent model call, not one of
+          // the channel turns exercised by this deterministic health probe.
+          if (request.purpose === "completion_confirmation") {
+            yield { kind: "model.content.delta", payload: { delta: '{"aligned":true,"gaps":[]}' } };
+            yield { kind: "model.stop", payload: { reason: "stop" } };
+            return;
+          }
+          yield* scriptedGateway.astream(request);
+        },
+      },
     });
     const observeMs = Number(process.env.VOXLOOM_PROCESS_TREE_OBSERVE_MS ?? "0");
     if (Number.isSafeInteger(observeMs) && observeMs > 0 && observeMs <= 10_000) {

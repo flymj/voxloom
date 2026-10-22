@@ -67,6 +67,11 @@ test("actual Skill tools use Agent-selected packages and explicit empty scope ex
   const requests: Record<string, llmGateway.ModelRequest[]> = { alpha: [], bravo: [], empty: [] };
   const gateway: llmGateway.ModelGateway = {
     async *astream(request) {
+      if (request.purpose === "completion_confirmation") {
+        yield { kind: "model.content.delta", payload: { delta: '{"aligned":true,"gaps":[]}' } };
+        yield { kind: "model.stop", payload: { reason: "stop" } };
+        return;
+      }
       const id = Object.keys(scripts).find((key) => request.messages.some((message) => message.role === "user" && String(message.content).includes(`case:${key}`)))!;
       requests[id]!.push(request); yield* scripts[id]!.astream(request);
     },

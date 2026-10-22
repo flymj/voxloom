@@ -130,6 +130,11 @@ test("a reused Runtime session delivers the current nickname to each actual mode
   const requests: llmGateway.ModelRequest[] = [];
   const gateway: llmGateway.ModelGateway = {
     async *astream(request) {
+      if (request.purpose === "completion_confirmation") {
+        yield { kind: "model.content.delta", payload: { delta: '{"aligned":true,"gaps":[]}' } };
+        yield { kind: "model.stop", payload: { reason: "stop" } };
+        return;
+      }
       requests.push(request);
       yield { kind: "model.request.started", payload: { request_id: request.request_id } };
       yield { kind: "model.content.delta", payload: { delta: "你好。" } };
