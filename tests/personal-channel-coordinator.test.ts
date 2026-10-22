@@ -1607,6 +1607,28 @@ describe("R2 DingTalk identity as account (provisioning port)", () => {
     expect(keys).not.toContain("onboarding:receipt");
   });
 
+  test.each([true, false])("first group task with a binding-link service: shared identity=%s keeps results in the group", async (shared) => {
+    const f = await fixture({}, { "MARK-SHARED-WELCOME": "GROUP RESULT" });
+    const issued: string[] = [];
+    f.service.channelSessionPartition = () => shared ? "shared-fingerprint" : null;
+    const c = fresh(f.ports({
+      ...provisioning(f), consoleOrigin: "https://voxloom.example",
+      issueLoginLink: (_userId, purpose) => {
+        issued.push(purpose);
+        return { url: "https://voxloom.example/login/link/test" };
+      },
+    }));
+    const id = f.submit("please MARK-SHARED-WELCOME", { sender: STRANGER, conversationKind: "group", conversationId: "grp" });
+    await f.pump(c, () => f.deliveries(id).some(d => d.kind === "result"));
+    expect(f.ledger.getIntake(id)).toMatchObject({ outcome: "task", userId: U3 });
+    const out = f.deliveries(id);
+    expect(out.find(d => d.kind === "result")).toMatchObject({ targetKind: "conversation", audience: "conversation" });
+    expect(f.bodyOf(id, "result")).toContain("GROUP RESULT");
+    expect(out.filter(d => d.targetKind === "direct")).toHaveLength(shared ? 0 : 1);
+    expect(out.some(d => d.dedupeKey === "onboarding:binding-receipt")).toBe(!shared);
+    expect(issued).toEqual(shared ? [] : ["link_existing"]);
+  });
+
   test("open subjects and staff without a corp never reach the port and keep the park path", async () => {
     const f = await fixture();
     const calls: unknown[] = [];

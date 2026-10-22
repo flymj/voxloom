@@ -485,6 +485,13 @@ export class ChannelTaskCoordinator {
 
   /** First contact proactively supplies a private binding link; group tasks keep their original result audience. */
   #welcome(intake: IntakeView, userId: string, explicitLoginCommand: boolean): void {
+    // Shared group tasks need only the host's sender record, not personal onboarding.
+    // Use the same authoritative share lookup that partitions their task sessions.
+    if (!explicitLoginCommand && intake.provider === "dingtalk" && intake.conversationKind === "group") {
+      try {
+        if (this.#p.tasks.channelSessionPartition?.(userId, { installationId: intake.installationId, hostAccountId: intake.hostAccountId }) != null) return;
+      } catch { return; } // An unavailable share lookup must not cause an unsolicited binding DM.
+    }
     // Explicit commands already return their requested link; issuing another would consume the same identity's cooldown.
     let bindingUrl: string | undefined;
     if (!explicitLoginCommand && this.#p.issueLoginLink !== undefined && this.#p.consoleOrigin !== undefined) {
