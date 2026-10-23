@@ -119,6 +119,8 @@ export interface ChannelTaskCoordinatorPorts {
   workbenchRoomInput?(intake: IntakeView): { message: string; input: string } | null;
   admission(ctx: { userId: string; intake: IntakeView }): { allowed: true } | { allowed: false; reason: string } | Promise<{ allowed: true } | { allowed: false; reason: string }>;
   loadAgent(ref: { ownerAccountId: string; agentId: string }): AgentDefinition | null;
+  /** QA-lane S2: whether the intake's conversation is 「仅问答」 (`taskMode: answer_only`). Absent: only the deprecated Agent flag is consulted. */
+  answerOnlyInstallation?(installationId: string): boolean;
   policyFor(ctx: { userId: string; intake: IntakeView }): PersonalTaskPolicy;
   tasks: Pick<PersonalToolsService, "admitChannelTask" | "channelTaskOutcome" | "recordChannelStep" | "replyChannelTask" | "cancelTask">
     /** Workbench only: pending approvals (task), the owner's decision (decideApproval) and the latest host step (trace). Without them a workbench task shows no card or step. */
@@ -434,8 +436,8 @@ export class ChannelTaskCoordinator {
   }
 
   async #handle(intake: IntakeView, text: string, images?: readonly RuntimeImageAttachment[]): Promise<void> {
-    // R13: a read-only Agent is answered by the dispatcher's shared read route; reaching a task here (workbench, replay) is refused before any identity work.
-    if (this.#readOnlyAgent(intake)) return this.#reject(intake, "agent_read_only");
+    // An answer-only conversation is answered by the dispatcher's shared read route; reaching a task here (workbench, replay) is refused before any identity work.
+    if (this.#answerOnly(intake)) return this.#reject(intake, "answer_only");
     if (intake.provider === "workbench" && intake.capabilitySource !== null) return this.#handleShared(intake, text, images);
     let who = this.#p.resolveSender(intake.sender, intake);
     let provisioned: "created" | "linked" | "existing" | null = null;
@@ -733,13 +735,16 @@ export class ChannelTaskCoordinator {
   }
 
   /** From the admission check on: the normal path, also for an intake that was parked and has just been claimed back. */
-  /** R13: whether the intake's Agent is a read-only Q&A Agent (an unreadable Agent is left to the existing agent_unavailable checks). */
-  #readOnlyAgent(intake: IntakeView): boolean {
-    try { return this.#p.loadAgent({ ownerAccountId: intake.agentOwnerId, agentId: intake.agentId })?.readOnly === true; } catch { return false; }
+  /** Whether the intake's conversation only answers (installation `answer_only`, or the deprecated Agent readOnly flag until S4); an unreadable record is left to the existing agent_unavailable checks. */
+  #answerOnly(intake: IntakeView): boolean {
+    try {
+      if (this.#p.answerOnlyInstallation?.(intake.installationId) === true) return true;
+      return this.#p.loadAgent({ ownerAccountId: intake.agentOwnerId, agentId: intake.agentId })?.readOnly === true;
+    } catch { return false; }
   }
 
   async #proceed(intake: IntakeView, authority: WorkbenchAuthority, text: string, claimedBack: boolean, images?: readonly RuntimeImageAttachment[], runInput?: string): Promise<void> {
-    if (this.#readOnlyAgent(intake)) return this.#reject(intake, "agent_read_only");
+    if (this.#answerOnly(intake)) return this.#reject(intake, "answer_only");
     const delegation = authority.delegation;
     const userId = principalAccountId(authority);
     if (delegation === undefined && !intake.scheduleOrigin && await this.#privateQuestionReply(intake, authority, text, images)) return;

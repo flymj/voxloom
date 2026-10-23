@@ -1803,7 +1803,7 @@ export class AdminService {
 
   setInstallationTaskMode(
     installationId: string,
-    taskMode: "conversation" | "private_task",
+    taskMode: "conversation" | "private_task" | "answer_only",
     expectedRevision: number,
   ): ConversationInstallation {
     this.installation(installationId);

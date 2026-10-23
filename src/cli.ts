@@ -177,6 +177,7 @@ const HELP = `Usage:
   voxloom [--data-dir PATH] conversation memory-steward add|remove|list --installation ID [--actor ID] [--json]
   voxloom [--data-dir PATH] conversation memory-prompts --installation ID [--mode immediate|digest|off] [--json]
   voxloom [--data-dir PATH] installation pause|resume|rebind|unbind [options] [--json]
+  voxloom [--data-dir PATH] installation task-mode --installation ID --mode conversation|private_task|answer_only --expected-revision N [--json]  # answer_only: every sender (member or outsider, group or DM) gets a read-only answer from the bound knowledge bases and read tools; no task, no account, no login link, web off unless the installation turns it on
   voxloom [--data-dir PATH] installation web-access --installation ID --mode inherit|on|off --expected-revision N [--json]  # web_search/web_fetch (VoxLoom Web) for this conversation and the routines it owns; inherit follows the platform setting (--enabled true|false is accepted as on|off)
   voxloom [--data-dir PATH] installation shared-mcp-audit --installation ID [--json]  # latest 20 group-shared write calls: confirmation requests, decisions, upstream results
   voxloom [--data-dir PATH] installation group-sharing --installation ID --mode none|mcp|mcp_shared_only|account [--source ACCOUNT_ID] [--plugins a1,dws] --expected-revision N [--ack] [--json]  # how a DingTalk group shares capabilities: none, selected MCP tools (source = an account's MCP scope; omit for the platform's), or an account's installed plugins; the source account sees it and can withdraw; adding a source or plugin needs --ack (preview printed, nothing written, exit 2 otherwise); narrowing and none are direct
@@ -2365,6 +2366,12 @@ async function installationCommand(
       expectedRevision,
     );
     return success(result, json);
+  }
+  if (action === "task-mode") {
+    const options = parseOptions(args.slice(1), ["--installation", "--mode", "--expected-revision"]);
+    const mode = options.values.get("--mode");
+    if (mode !== "conversation" && mode !== "private_task" && mode !== "answer_only") throw new Error("--mode must be conversation, private_task or answer_only");
+    return success(admin.setInstallationTaskMode(required(options, "--installation"), mode, integer(options, "--expected-revision")!), json);
   }
   if (action === "web-access") {
     const options = parseOptions(args.slice(1), [

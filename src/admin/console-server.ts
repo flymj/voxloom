@@ -1170,6 +1170,7 @@ export async function startAdminConsole(options: {
           },
           // The loader ignores the revision; the coordinator compares the loaded revision itself.
           loadAgent: (ref) => loadTenantAgentDefinition(options.paths, { ...ref, revision: 0 }),
+          answerOnlyInstallation: (installationId) => registry.getInstallation(installationId)?.taskMode === "answer_only",
           policyFor: () => defaultPersonalTaskPolicy(),
           streaming: createChannelStreamingPorts({
             service: personalService,
@@ -2774,7 +2775,7 @@ async function routeRequest(
   );
   if (installationTaskMode !== null && request.method === "POST") {
     const body = z.object({
-      taskMode: z.enum(["conversation", "private_task"]),
+      taskMode: z.enum(["conversation", "private_task", "answer_only"]),
       expectedRevision: z.number(),
     }).parse(await requestBody(request));
     return jsonResponse(200, admin.setInstallationTaskMode(

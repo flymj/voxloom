@@ -11,6 +11,7 @@ Subtraction program (analysis: `docs/superpowers/specs/2026-10-17-voxloom-subtra
 
 ### Added
 
+- QA-lane S2 (`docs/superpowers/specs/2026-10-23-kb-qa-lane-design.md`): 「仅问答」 is a property of the conversation, not of the Agent. `taskMode: answer_only` on an installation answers every sender (member or outsider, group or DM) on the shared read route with the bound knowledge bases and read tools only: no task, no account, no login link, web off unless the installation turns it on. Console 任务模式 and `voxloom installation task-mode --mode conversation|private_task|answer_only`; trace `route.decided installation_answer_only` and `run.prepared.answer_only`. Registry v82 turns every installation of a read-only Agent into `answer_only`; the Agent flag still routes until S4 removes it.
 - R2: a DingTalk staff identity is an account. The first private message auto-creates it (task permission on, no password) and the robot sends one welcome; setting a password later is optional. Setting `dingtalkAutoProvision` (on/off, per-corporation cap) in 运行设置 and `voxloom config set --dingtalk-auto-provision`.
 - R3: unregistered or unconnected senders are parked with a reason for 30 minutes; the group only sees a receipt that hands off to the private chat.
 - R4: one-time login links (10 minutes, single use). In a DM, 「登录」 opens the Console, 「连接 a1|GitHub|DWS」 connects a work account and the parked task continues, 「关联已有帐号」 attaches the identity to a password account.
@@ -26,6 +27,7 @@ Subtraction program (analysis: `docs/superpowers/specs/2026-10-17-voxloom-subtra
 
 ### Changed
 
+- QA-lane S1: a Runtime run no longer carries the host's account-wide KnowLoom pre-search beside the run-scoped KnowLoom tools (the two contradicted each other whenever the pre-search failed or met a provisioned/user-source ref); Runtime runs get the tools and the KB briefs, the tool-free Chat completion keeps the host search. The builtin product skills and the VoxLoom capability essay are injected only on product turns (questions about VoxLoom, schedules, skills, accounts, plugins); bound knowledge bases are introduced by title and KnowLoom summary.
 - R13: the group knowledge / memory machinery and Dream are the feature `group-memory`, off by default; `dreamTime`, `dreamTimeOverride` and `memoryModelId` stay in the schema and are ignored while it is off.
 - R12: repositories are workspace behaviour: an Agent clones into its own `projects/` and pushes with the requester's own connection; Runtime write ability follows the workspace's `read_write` directories.
 - R11: every Agent is a general Agent; Runtime `requestedCapabilities` is derived from the workspace scope (`["read","write"]` only with a write-effective `read_write` directory, `["read"]` otherwise and under `localExecution=disabled`).

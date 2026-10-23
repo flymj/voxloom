@@ -86,7 +86,7 @@ function foregroundInstallationId(scope: string): string | null {
   return /^([^:]+):foreground(?::|$)/u.exec(scope)?.[1] ?? null;
 }
 
-export const REGISTRY_SCHEMA_VERSION = 81;
+export const REGISTRY_SCHEMA_VERSION = 82;
 const SCHEMA_VERSION = REGISTRY_SCHEMA_VERSION;
 const ROUTINE_CONTROL_SCHEMA = `
 CREATE TABLE IF NOT EXISTS routine_run_grants(
@@ -1787,7 +1787,7 @@ function installationFromRow(row: InstallationRow): ConversationInstallation {
       row.agent_revision_policy as ConversationInstallation["agentRevisionPolicy"],
     pinnedAgentRevision: row.pinned_agent_revision,
     replyMode: row.reply_mode === "adaptive" ? "adaptive" : "mention_only",
-    taskMode: row.task_mode === "private_task" ? "private_task" : "conversation",
+    taskMode: row.task_mode === "private_task" || row.task_mode === "answer_only" ? row.task_mode : "conversation",
     textGuards: parseTextGuards(row.text_guards ?? null),
     webAccess: isInstallationWebAccess(row.web_access) ? row.web_access : "inherit",
     runPolicy: normalizeRunPolicy(JSON.parse(row.run_policy_json)),
@@ -3374,6 +3374,13 @@ export class Registry {
         if (current === 80) {
           // ACCOUNT_SCHEMA creates the durable link/history relation without rewriting any task data.
           current = 81;
+        }
+        if (current === 81) {
+          // QA-lane design S2: 「仅问答」 moves from the Agent (read_only) to the conversation. Every installation bound to a
+          // read-only Agent keeps its behaviour as task_mode='answer_only'; the Agent flag is deprecated and stops routing in S4.
+          db.query(`UPDATE installations SET task_mode='answer_only', updated_at=?
+            WHERE task_mode!='answer_only' AND agent_id IN (SELECT agent_id FROM agents WHERE read_only=1)`).run(Date.now());
+          current = 82;
         }
         if (current !== stored.version) {
           db.query("UPDATE schema_meta SET version=? WHERE singleton=1").run(current);
@@ -5508,10 +5515,10 @@ export class Registry {
 
   setInstallationTaskMode(
     installationId: string,
-    taskMode: "conversation" | "private_task",
+    taskMode: "conversation" | "private_task" | "answer_only",
     expectedRevision: number,
   ): ConversationInstallation {
-    if (taskMode !== "conversation" && taskMode !== "private_task") {
+    if (taskMode !== "conversation" && taskMode !== "private_task" && taskMode !== "answer_only") {
       throw new Error("installation task mode is invalid");
     }
     return this.db.transaction(() => {

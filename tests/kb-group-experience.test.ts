@@ -23,11 +23,9 @@ function setup(options: { readOnly: boolean; bound: boolean; web?: "inherit" | "
   const root = realpathSync(mkdtempSync(join(tmpdir(), "voxloom-kb-group-")));
   roots.push(root);
   const paths = resolvePaths(root);
-  const initial = f.bind("conv", "知识库问答", "Answer from the knowledge bases.", { conversationKind: "group", knowloomKbs: KBS });
-  if (options.readOnly) {
-    const current = f.registry.getAgent(initial.agentId)!;
-    f.registry.updateAgent(current.agentId, current.revision, { readOnly: true, workspaceDirectories: [{ kind: "home", path: "", access: "read_only", isDefault: true }] });
-  }
+  const bound = f.bind("conv", "知识库问答", "Answer from the knowledge bases.", { conversationKind: "group", knowloomKbs: KBS });
+  // QA-lane S2: 「仅问答」 is the conversation's task mode; the Agent keeps its full definition.
+  const initial = options.readOnly ? f.registry.setInstallationTaskMode(bound.installationId, "answer_only", bound.revision) : bound;
   const web = options.web ?? "inherit";
   const installation = web === "inherit" ? initial : f.registry.setInstallationWebAccess(initial.installationId, web, initial.revision);
   const connection = f.registry.getConnection("c1")!;
@@ -68,14 +66,14 @@ const sentTexts = (h: ReturnType<typeof setup>) => [
 ];
 
 for (const [label, bound] of [["a guest (open sender)", false], ["a registered member", true]] as const) {
-  test(`read-only KB group: ${label} takes the shared read path, with only the group's bases and the answer in the group`, async () => {
+  test(`answer-only KB group: ${label} takes the shared read path, with only the group's bases and the answer in the group`, async () => {
     const h = setup({ readOnly: true, bound });
     const { before, after } = await ask(h);
     // Point 1 of the requirement: same path for everyone, no account / park / login link / task.
     expect(h.f.runtime.calls).toHaveLength(1);
     const run = h.f.runtime.calls[0]!;
     const steps = h.traceOf(run.correlationId);
-    expect(steps.find(step => step.kind === "route.decided")!.detail).toMatchObject({ route: "shared_read", reason: "agent_read_only" });
+    expect(steps.find(step => step.kind === "route.decided")!.detail).toMatchObject({ route: "shared_read", reason: "installation_answer_only" });
     expect(h.intents).toEqual([]);
     expect(h.inspections()).toBe(0);
     expect(after).toEqual(before);
@@ -83,7 +81,7 @@ for (const [label, bound] of [["a guest (open sender)", false], ["a registered m
     expect(run.requestedCapabilities).toEqual(["read"]);
     // Only the group's authorized knowledge bases.
     expect(run.knowloomKbs).toEqual(KBS);
-    expect(steps.find(step => step.kind === "run.prepared")!.detail).toMatchObject({ knowloom_kbs: KBS.length, read_only: true });
+    expect(steps.find(step => step.kind === "run.prepared")!.detail).toMatchObject({ knowloom_kbs: KBS.length, answer_only: true });
     // The answer returns to the group conversation, with no login or registration text.
     const texts = sentTexts(h).join("\n");
     expect(texts).toContain(ANSWER);
@@ -97,7 +95,7 @@ for (const [label, bound] of [["a guest (open sender)", false], ["a registered m
 for (const [web, platformWeb, effective] of [
   ["inherit", true, false], ["off", true, false], ["on", true, true], ["on", false, true], ["inherit", false, false],
 ] as const) {
-  test(`read-only KB group: web access installation=${web}, platform=${platformWeb ? "on" : "off"} resolves to ${effective}`, async () => {
+  test(`answer-only KB group: web access installation=${web}, platform=${platformWeb ? "on" : "off"} resolves to ${effective}`, async () => {
     const h = setup({ readOnly: true, bound: false, web, platformWeb });
     await ask(h);
     const run = h.f.runtime.calls[0]!;

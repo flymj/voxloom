@@ -7,6 +7,18 @@ import { AgentWorkspaceError, normalizeAgentWorkspaceDirectories } from "./works
 import { MCP_SERVER_ID_PATTERN } from "./config/settings.ts";
 import type { InstallationWebAccess } from "./web/resolve-web-access.ts";
 
+/**
+ * How a conversation installation treats requests. `conversation` and `private_task` decide where an open sender's message
+ * goes; `answer_only` (QA-lane design S2, 2026-10-23) answers every sender on the shared read route: no task, no account,
+ * no login link, read tools only, web off unless the installation turns it on. 「仅问答」 is a property of the conversation,
+ * not of the Agent: the same Agent may code in one group and only answer in another.
+ */
+export type InstallationTaskMode = "conversation" | "private_task" | "answer_only";
+export const INSTALLATION_TASK_MODES = ["conversation", "private_task", "answer_only"] as const;
+export function isInstallationTaskMode(value: unknown): value is InstallationTaskMode {
+  return value === "conversation" || value === "private_task" || value === "answer_only";
+}
+
 export const idSchema = z.string().uuid();
 export const providerSchema = z.enum(["dingtalk", "feishu", "workbench", "pzone", "chat", "board"]);
 
@@ -706,7 +718,7 @@ export interface ConversationInstallation {
   agentRevisionPolicy: "follow_latest" | "pinned";
   pinnedAgentRevision: number | null;
   replyMode: "mention_only" | "adaptive";
-  taskMode: "conversation" | "private_task";
+  taskMode: InstallationTaskMode;
   textGuards: InstallationTextGuards;
   /** `inherit` follows the operator setting; `on`/`off` override it for this conversation. */
   webAccess: InstallationWebAccess;

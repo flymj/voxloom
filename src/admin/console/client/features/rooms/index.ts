@@ -7,7 +7,7 @@ const REASONS: Record<string, string> = {
 };
 const STATE: Record<string, string> = { active: "运行中", paused: "已暂停" };
 const REPLY: Record<string, string> = { mention_only: "仅提及", adaptive: "自适应" };
-const TASK: Record<string, string> = { conversation: "群内会话", private_task: "私人任务" };
+const TASK: Record<string, string> = { conversation: "群内会话", private_task: "私人任务", answer_only: "仅问答" };
 const POLICY: Record<string, string> = { follow_latest: "跟随最新", pinned: "固定版本" };
 type Pending = { accountId: string; accountDisplayName: string; channelKey: string; conversationId: string; displayName: string; firstSeenAt: number; lastSeenAt: number };
 type Active = { accountId: string; accountDisplayName: string; channelKey: string; installationId: string; displayName: string; agent: { name: string; enabled: boolean }; state: string; replyMode: string; taskMode: string; revisionPolicy: string };

@@ -1680,10 +1680,10 @@ export class PersonalToolsService implements PersonalHttpService {
       try {
         const settingsEnabled = platformWebAccessEnabled(execution.paths);
         if (inheritedIngress !== null) {
-          webAccess = resolveWebAccess({ settingsEnabled, installation: inheritedIngress.webAccessEnabled ? "on" : "off", hostSupports: true, bindingActive: ingressActive, agentReadOnly: input.readOnly === true });
+          webAccess = resolveWebAccess({ settingsEnabled, installation: inheritedIngress.webAccessEnabled ? "on" : "off", hostSupports: true, bindingActive: ingressActive, answerOnly: input.readOnly === true });
         } else if (request.source.provider === "dingtalk") {
-          webAccess = resolveWebAccess({ settingsEnabled, installation: ingressWeb, hostSupports: true, bindingActive: ingressActive, agentReadOnly: input.readOnly === true });
-        } else webAccess = resolveWebAccess({ settingsEnabled, installation: null, hostSupports: true, bindingActive: true, agentReadOnly: input.readOnly === true });
+          webAccess = resolveWebAccess({ settingsEnabled, installation: ingressWeb, hostSupports: true, bindingActive: ingressActive, answerOnly: input.readOnly === true });
+        } else webAccess = resolveWebAccess({ settingsEnabled, installation: null, hostSupports: true, bindingActive: true, answerOnly: input.readOnly === true });
       } catch (error) {
         // Never silent: the failure is traced, and a run that cannot prove its binding gets no network tools.
         this.#noteFailure(ids, "web_access.error", "网页访问判定失败，本次运行不开放联网", error, "warn");
