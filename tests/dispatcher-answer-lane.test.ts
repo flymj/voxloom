@@ -54,13 +54,18 @@ test("answerLaneInput keeps the Agent, ingress and conversation blocks and drops
   } as unknown as GenericRunInput;
   const lane = answerLaneInput(full, { discloseSources: true, discloseCodePaths: false });
   expect(lane.answerLane).toEqual({ discloseSources: true, discloseCodePaths: false });
+  // S5: memory and its slot block stay with the lane.
+  const memoryPort = { freeze: () => 1, recheck: () => ({ candidateIds: [], sections: [] }), bind: () => {}, dropBatch: () => {} };
+  const withMemory = answerLaneInput({ ...full, memory: memoryPort, instructions: ["a", "<<MEMORY>>"], instructionBlocks: [{ name: "agent_instructions", text: "a", stability: "prefix" }, { name: "memory_sections_slot", text: "<<MEMORY>>", stability: "suffix" }] } as unknown as GenericRunInput, { discloseSources: false, discloseCodePaths: false });
+  expect(withMemory.memory).toBe(memoryPort);
+  expect(withMemory.instructionBlocks?.map((block) => block.name)).toEqual(["agent_instructions", "memory_sections_slot"]);
   expect(lane.requestedCapabilities).toEqual(["read"]);
   expect(lane.skills).toEqual([]);
   expect(lane.webAccessEnabled).toBe(false);
   expect(lane.instructionBlocks?.map((block) => block.name)).toEqual(["agent_instructions", "recent_conversation", "sender_identity"]);
   expect(lane.instructions).toEqual(["a", "c", "d"]);
   expect(lane.knowloomKbs).toEqual(["kb"]);
-  for (const key of ["hostGrant", "repositoryRoot", "files", "textGuards", "memory", "externalMcp", "extraSkillScope"]) expect(lane).not.toHaveProperty(key);
+  for (const key of ["hostGrant", "repositoryRoot", "files", "textGuards", "externalMcp", "extraSkillScope"]) expect(lane).not.toHaveProperty(key);
 });
 
 test("a knowledge question to a KB-bound Agent runs on the QA lane: read capability, lane blocks only, lane.decided traced", async () => {
@@ -68,7 +73,7 @@ test("a knowledge question to a KB-bound Agent runs on the QA lane: read capabil
   await h.dispatcher.tick(1_000);
   expect(h.f.runtime.calls).toHaveLength(1);
   const run = h.f.runtime.calls[0]!;
-  expect(run.answerLane).toEqual({ discloseSources: false, discloseCodePaths: false });
+  expect(run.answerLane).toEqual({ discloseSources: false, discloseCodePaths: false, recentTurns: [] });
   expect(run.requestedCapabilities).toEqual(["read"]);
   expect(run.knowloomKbs).toEqual(["kb_manual", "p:eng/kb_p1"]);
   const names = run.instructionBlocks?.map((block) => block.name) ?? [];
@@ -117,4 +122,26 @@ test("when the model escalates, the same message takes the general run in the sa
   expect(h.step("lane.decided")).toMatchObject({ lane: "qa" });
   expect(h.step("lane.escalated")).toMatchObject({ reason: "需要修改文件" });
   expect(h.f.channel.updates.map((update) => update.content).join("\n")).toContain("ANSWER");
+});
+
+test("S5: a follow-up on the QA lane sees the previous answer in the window and carries the last turns into retrieval", async () => {
+  const f = makeDispatchFixture();
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "voxloom-answer-lane-followup-")));
+  roots.push(root);
+  f.bind("conv", "KB Agent", "Answer.", { conversationKind: "group", knowloomKbs: ["kb_manual"] });
+  const dispatcher = new Dispatcher({ ...f.dependencies, paths: resolvePaths(root), trace: new PersonalTraceStore(root) });
+  f.runtime.runResultText = "FIRST-ANSWER: 审批人是张三。";
+  f.acceptMention("conv", "e1", "发布流程的审批人是谁？");
+  await dispatcher.tick(1_000);
+  f.runtime.runResultText = "SECOND-ANSWER";
+  f.acceptMention("conv", "e2", "那他的备岗是谁？");
+  await dispatcher.tick(2_000);
+  expect(f.runtime.calls).toHaveLength(2);
+  const second = f.runtime.calls[1]!;
+  expect(second.answerLane).toBeDefined();
+  expect(second.instructionBlocks?.find((block) => block.name === "recent_conversation")?.text).toContain("FIRST-ANSWER");
+  expect(second.answerLane?.recentTurns).toEqual([
+    { direction: "inbound", text: "发布流程的审批人是谁？" },
+    { direction: "assistant", text: "FIRST-ANSWER: 审批人是张三。" },
+  ]);
 });

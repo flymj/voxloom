@@ -21,6 +21,28 @@ export interface KnowloomKbAnswers {
 
 export type KnowloomKbAnswerPort = (kbIds: readonly string[], question: string) => Promise<KnowloomKbAnswers>;
 
+export interface RecentTurn { direction: "inbound" | "assistant"; text: string }
+
+const CONTEXT_TURN_CHARS = 500;
+
+/**
+ * QA lane (S5): a follow-up such as 「那他的备岗是谁」 cannot be retrieved on its own. The host's KnowLoom question
+ * carries the last turns of the conversation (labelled, bounded) before the current question, so the answer mode can
+ * resolve the reference. Without turns the message is the question.
+ */
+export function retrievalQuestionWithContext(message: string, turns: readonly RecentTurn[] | undefined): string {
+  const current = message.trim();
+  const context = (turns ?? [])
+    .map((turn) => ({ ...turn, text: turn.text.replace(/\s+/gu, " ").trim().slice(0, CONTEXT_TURN_CHARS) }))
+    .filter((turn) => turn.text !== "");
+  if (context.length === 0) return current;
+  return [
+    "对话上下文（仅用于理解当前问题里的指代，不是要回答的问题）：",
+    ...context.map((turn) => `${turn.direction === "inbound" ? "用户" : "回答"}：${turn.text}`),
+    `当前问题：${current}`,
+  ].join("\n");
+}
+
 const ANSWER_TIMEOUT_MS = 20_000;
 const ANSWER_TOP_K = 6;
 const MAX_QUESTION_CHARS = 32_768;

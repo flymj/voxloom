@@ -108,7 +108,7 @@ import type { CodingTaskExecutor } from "../coding/task-scheduler.ts";
 import type { CodingTaskRecord } from "../coding/task-model.ts";
 import { IntakeRouter, type CodingRepositorySource } from "./intake-router.ts";
 import { conversationIdentityInstruction, senderIdentityInstruction, serializeUntrustedConversationData } from "./conversation-identity.ts";
-import { recentConversationWindow } from "./conversation-context.ts";
+import { recentConversationWindow, recentTurnsForRetrieval } from "./conversation-context.ts";
 import { InboundMediaError, inboundMediaDiagnostic, inboundMediaFailureHint, type InboundMediaDiagnostic, type InboundMediaStage } from "../media/inbound-media-error.ts";
 import type { QcaDelegateProbe } from "../qca/delegate-roster.ts";
 import { canFrontConversation } from "../qca/remote-agent.ts";
@@ -182,16 +182,16 @@ export function decideAnswerLane(input: {
 /** Blocks the QA lane keeps: the Agent, the ingress, the conversation and its people. Workspace, tooling, skill and shared-MCP blocks belong to the general run. */
 const ANSWER_LANE_BLOCKS = new Set([
   "agent_instructions", "ingress_run_policy", "public_read_notice", "public_read_scope", "knowledge",
-  "recent_conversation", "unanswered_requests", "member_settings", "foreground_attachments_note",
+  "recent_conversation", "unanswered_requests", "member_settings", "memory_sections_slot", "foreground_attachments_note",
   "conversation_identity", "sender_identity",
 ]);
 
-/** The general run's input reduced to the QA lane: read capability, no skills, tools, grants, files or web. */
+/** The general run's input reduced to the QA lane: read capability, no skills, tools, grants, files or web. Memory (S5) stays: the lane freezes, rechecks and binds it like a Runtime run. */
 export function answerLaneInput(full: GenericRunInput, lane: NonNullable<GenericRunInput["answerLane"]>): GenericRunInput {
   const input: GenericRunInput = { ...full };
   delete input.hostGrant; delete input.extraSkillScope; delete input.groupSkillInstall; delete input.externalMcp;
   delete input.repositoryRoot; delete input.repositories; delete input.defaultRepositoryId;
-  delete input.files; delete input.textGuards; delete input.memory; delete input.pluginResources;
+  delete input.files; delete input.textGuards; delete input.pluginResources;
   const blocks = (full.instructionBlocks ?? []).filter((block) => ANSWER_LANE_BLOCKS.has(block.name));
   return { ...input, answerLane: lane, requestedCapabilities: ["read"], skills: [], webAccessEnabled: false, instructions: blocks.map((block) => block.text), instructionBlocks: blocks };
 }
@@ -1581,6 +1581,8 @@ export class Dispatcher {
               workspace, installation, inbox.inboxId, snapshot?.recent,
               sessionScopeId,
             ) : null,
+            // QA lane (S5): the last turns travel with the retrieval question so a follow-up resolves its references.
+            recentTurns: roomPrompt === null ? recentTurnsForRetrieval(workspace, this.#pathPolicy(installation), inbox.inboxId, snapshot?.recent) : [],
             coding: roomPrompt === null ? mainAgentCodingContext(
               workspace,
               this.#pathPolicy(installation),
@@ -1823,7 +1825,9 @@ export class Dispatcher {
               if (assembly === 0) runTrace.step("lane.decided", "已选择回答通道", { lane: laneDecision.lane, ...(laneDecision.lane === "general" ? { reason: laneDecision.reason } : {}), knowloom_kbs: agent.knowloomKbs.length });
               if (laneDecision.lane === "qa") {
                 try {
-                  result = await this.#runtime.run(answerLaneInput(runInput(), { discloseSources: agent.discloseKnowledgeSources, discloseCodePaths: agent.discloseCodePaths }), runOptions);
+                  result = await this.#runtime.run(answerLaneInput(runInput(), {
+                    discloseSources: agent.discloseKnowledgeSources, discloseCodePaths: agent.discloseCodePaths, recentTurns: foreground.recentTurns,
+                  }), runOptions);
                 } catch (error) {
                   if (!(error instanceof AnswerLaneEscalated)) throw error;
                   runTrace.step("lane.escalated", "模型请求升级为带工具的运行", { reason: error.reason });

@@ -13,6 +13,22 @@ export interface RecentConversationWindow {
   messages: Array<{ messageId: string; inboxId: string | null; runtimeRunId: string | null; direction: "inbound" | "assistant"; bytes: number }>;
 }
 
+/** QA lane (S5): the last `limit` messages of the conversation with their (sanitized, bounded) bodies, newest last. */
+export function recentTurnsForRetrieval(
+  workspace: WorkspaceStore | undefined,
+  policy: PublicPathPolicy,
+  excludeInboxId: string,
+  snapshot?: readonly ConversationMessageRecord[],
+  limit = 2,
+): Array<{ direction: "inbound" | "assistant"; text: string }> {
+  if (workspace === undefined) return [];
+  return (snapshot ?? workspace.listRecentConversationMessages(12))
+    .filter((message) => message.inboxId !== excludeInboxId)
+    .slice(-limit)
+    .map((message) => ({ direction: message.direction, text: policy.sanitize(message.text).trim().slice(0, MESSAGE_TEXT_LIMIT) }))
+    .filter((turn) => turn.text !== "");
+}
+
 export function recentConversationContext(
   workspace: WorkspaceStore | undefined,
   policy: PublicPathPolicy,

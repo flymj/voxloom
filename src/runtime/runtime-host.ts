@@ -105,7 +105,7 @@ import {
 import { Registry, type RuntimeSessionRecord } from "../storage/registry.ts";
 import { answerLaneAwareness, commonAgentAwareness } from "./agent-awareness.ts";
 import { renderKnowloomAnswerFacts } from "../knowledge/context.ts";
-import type { KnowloomKbAnswers } from "../knowledge/kb-answers.ts";
+import { retrievalQuestionWithContext, type KnowloomKbAnswers, type RecentTurn } from "../knowledge/kb-answers.ts";
 import { completeBuiltinChat } from "./builtin-chat.ts";
 import { isVoxloomProductTurn } from "./product-turn.ts";
 import { resolveMemoryBlocks, resolveMemorySlot, type ForegroundMemoryPort } from "../knowledge/memory-profile.ts";
@@ -283,7 +283,7 @@ export interface GenericRunInput {
    * escalate (`{"voxloom_escalate": ...}`), which surfaces as `AnswerLaneEscalated` before anything is emitted so
    * the caller can run the general path for the same message.
    */
-  answerLane?: { discloseSources: boolean; discloseCodePaths: boolean };
+  answerLane?: { discloseSources: boolean; discloseCodePaths: boolean; recentTurns?: ReadonlyArray<RecentTurn> };
   correlationId: string;
   sessionScopeId: string;
   workspaceId: string;
@@ -1700,6 +1700,20 @@ export class RuntimeHost implements CodingRuntimePort {
         });
       }
     }
+    // QA lane (S5): MEMORY_PROFILE / MEMORY_RETRIEVAL enter the completion the way they enter a Runtime run — frozen now,
+    // rechecked before rendering, bound once the answer is accepted, dropped when the turn escalates. Completion-only Chat
+    // keeps no memory (unchanged).
+    const laneMemory = lane !== undefined && FOREGROUND_SCOPE.test(input.sessionScopeId) ? input.memory : undefined;
+    let memoryBatch: { admissionSeq: number; candidateIds: string[]; sections: string[] } | null = null;
+    if (laneMemory !== undefined) {
+      const admissionSeq = laneMemory.freeze({ inboxId: input.correlationId, runtimeSessionId, sourceForgetEpoch: chatEpoch?.expected ?? null });
+      if (chatEpoch !== undefined && chatEpoch.current() !== chatEpoch.expected) {
+        laneMemory.dropBatch(input.correlationId, admissionSeq, "forget_epoch_changed");
+        throw new ForgetEpochChangedError("after_freeze");
+      }
+      const checked = laneMemory.recheck(input.correlationId, admissionSeq);
+      memoryBatch = { admissionSeq, candidateIds: checked.candidateIds, sections: checked.sections };
+    }
     const db = this.#chatCompletionStore();
     // Generated context can grow after a retry, but the admitted human input,
     // Agent revision, model, and explicit thinking effort are immutable for
@@ -1760,7 +1774,7 @@ export class RuntimeHost implements CodingRuntimePort {
           const facts = lane === undefined ? null : await this.#answerLaneFacts(input, lane);
           const answer = await completeBuiltinChat({
             systemPrompt: [
-              ...resolveMemorySlot(input.instructions, []),
+              ...resolveMemorySlot(input.instructions, memoryBatch?.sections ?? []),
               lane === undefined
                 ? commonAgentAwareness({ mode: "chat", message: input.message, modelId: input.modelId, revision: input.instructionRevision })
                 : answerLaneAwareness({ modelId: input.modelId, revision: input.instructionRevision }),
@@ -1793,12 +1807,16 @@ export class RuntimeHost implements CodingRuntimePort {
             db.query(`UPDATE chat_completions SET answer=?,completed_at=?
               WHERE runtime_run_id=? AND answer IS NULL`).run(answer, Date.now(), runtimeRunId);
             completion = load();
+            if (laneMemory !== undefined && memoryBatch !== null) laneMemory.bind(input.correlationId, memoryBatch.admissionSeq, memoryBatch.candidateIds, runtimeRunId);
           }
           await deltaTail.current;
         }
       } catch (error) {
         // The gate held the marker, so nothing reached the card; forget the attempt so a replay decides the lane again.
-        if (error instanceof AnswerLaneEscalated) db.query("DELETE FROM chat_completions WHERE runtime_run_id=? AND answer IS NULL").run(runtimeRunId);
+        if (error instanceof AnswerLaneEscalated) {
+          db.query("DELETE FROM chat_completions WHERE runtime_run_id=? AND answer IS NULL").run(runtimeRunId);
+          if (laneMemory !== undefined && memoryBatch !== null) laneMemory.dropBatch(input.correlationId, memoryBatch.admissionSeq, "rebound");
+        }
         throw error;
       } finally {
         await deltaTail.current;
@@ -1843,7 +1861,8 @@ export class RuntimeHost implements CodingRuntimePort {
     const ids = normalizeKnowloomKbIds(input.knowloomKbs);
     let result: KnowloomKbAnswers = { answers: [], failed: [], unresolved: ids };
     if (ids.length > 0 && this.#kbAnswer !== undefined) {
-      try { result = await this.#kbAnswer(ids, input.message); } catch { result = { answers: [], failed: ids, unresolved: [] }; }
+      const question = retrievalQuestionWithContext(input.message, lane.recentTurns);
+      try { result = await this.#kbAnswer(ids, question); } catch { result = { answers: [], failed: ids, unresolved: [] }; }
     }
     const allowed = new Set(ids);
     const answers = result.answers.filter((answer) => allowed.has(answer.ref) && answer.text.trim() !== "").map((answer) => answer.text);

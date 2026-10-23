@@ -8,7 +8,7 @@ import { writeSettings } from "../src/config/settings.ts";
 import { writeSharedProvisionsRoot } from "../src/config/provisions.ts";
 import { KNOWLOOM_ENDPOINT_SCHEMA } from "../src/knowledge/endpoint.ts";
 import { renderKnowloomAnswerFacts } from "../src/knowledge/context.ts";
-import { answerFromBoundKnowloomKbs } from "../src/knowledge/kb-answers.ts";
+import { answerFromBoundKnowloomKbs, retrievalQuestionWithContext } from "../src/knowledge/kb-answers.ts";
 import type { FetchLike } from "../src/knowledge/knowloom-bridge.ts";
 import { CredentialStore } from "../src/secrets/credential-store.ts";
 
@@ -80,4 +80,21 @@ test("renderKnowloomAnswerFacts guards the answers, strips provenance, budgets e
   const disclosed = renderKnowloomAnswerFacts({ answers: ["见 guide.md:3-4 的说明。"], unavailable: false, discloseSources: true });
   expect(disclosed).toContain("guide.md:3-4");
   expect(disclosed).toContain("本轮允许在确有依据时给出出处");
+});
+
+test("S5: the retrieval question carries the last turns, labelled and bounded; without turns it is the message itself", () => {
+  expect(retrievalQuestionWithContext("  选择比怎么算？ ", undefined)).toBe("选择比怎么算？");
+  expect(retrievalQuestionWithContext("那他的备岗是谁？", [])).toBe("那他的备岗是谁？");
+  const question = retrievalQuestionWithContext("那他的备岗是谁？", [
+    { direction: "inbound", text: "发布流程的审批人是谁？" },
+    { direction: "assistant", text: "审批人是张三。\n" + "x".repeat(900) },
+    { direction: "inbound", text: "   " },
+  ]);
+  expect(question.startsWith("对话上下文")).toBe(true);
+  expect(question).toContain("用户：发布流程的审批人是谁？");
+  const answerLine = question.split("\n").find((line) => line.startsWith("回答："))!;
+  expect(answerLine.startsWith("回答：审批人是张三。 xxx")).toBe(true);
+  expect(answerLine.length).toBe("回答：".length + 500);
+  expect(question).not.toContain("x".repeat(600));
+  expect(question.endsWith("当前问题：那他的备岗是谁？")).toBe(true);
 });

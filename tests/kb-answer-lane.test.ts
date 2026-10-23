@@ -7,6 +7,7 @@ import { resolvePaths } from "../src/config/paths.ts";
 import type { KnowloomKbAnswers } from "../src/knowledge/kb-answers.ts";
 import type { KnowloomKbBrief } from "../src/knowledge/kb-briefs.ts";
 import { AnswerLaneEscalated, RuntimeHost, type RuntimeOutputEvent } from "../src/runtime/runtime-host.ts";
+import { MEMORY_SECTIONS_SLOT } from "../src/knowledge/memory-profile.ts";
 import { Registry } from "../src/storage/registry.ts";
 
 test("QA lane: one completion over the host's KnowLoom answers, no tools or product text; an escalation marker emits nothing and leaves no attempt behind", async () => {
@@ -76,7 +77,35 @@ test("QA lane: one completion over the host's KnowLoom answers, no tools or prod
     expect(again.status).toBe("completed");
     expect(again.resultText).toBe("直接回答。");
 
+    // S5: a foreground lane turn freezes, rechecks and binds memory like a Runtime run, and its retrieval question carries the last turns.
+    const memoryLog: string[] = [];
+    const memory = {
+      freeze: (frozen: { inboxId: string; runtimeSessionId: string; sourceForgetEpoch: number | null }) => { memoryLog.push(`freeze:${frozen.inboxId}:${frozen.runtimeSessionId.startsWith("qa-session:")}:${frozen.sourceForgetEpoch}`); return 7; },
+      recheck: (inboxId: string, seq: number) => { memoryLog.push(`recheck:${inboxId}:${seq}`); return { candidateIds: ["c1"], sections: ["MEMORY_PROFILE\n- 用户偏好简短回答。"] }; },
+      bind: (inboxId: string, seq: number, ids: readonly string[], runId: string) => { memoryLog.push(`bind:${inboxId}:${seq}:${ids.join(",")}:${runId.startsWith("qa-run:")}`); },
+      dropBatch: (inboxId: string, seq: number, reason: string) => { memoryLog.push(`drop:${inboxId}:${seq}:${reason}`); },
+    };
+    reply = "备岗是李四。";
+    const remembered = await host.run({
+      ...base, sessionScopeId: "inst-1:foreground", correlationId: "follow", message: "那他的备岗是谁？", memory,
+      instructions: ["只根据已绑定的工艺资料回答。", MEMORY_SECTIONS_SLOT],
+      answerLane: { discloseSources: false, discloseCodePaths: false, recentTurns: [{ direction: "inbound", text: "发布流程的审批人是谁？" }, { direction: "assistant", text: "审批人是张三。" }] },
+    });
+    expect(remembered.status).toBe("completed");
+    expect(prompts.at(-1)).toContain("用户偏好简短回答");
+    expect(prompts.at(-1)).not.toContain(MEMORY_SECTIONS_SLOT);
+    expect(asked.at(-1)!.question).toContain("用户：发布流程的审批人是谁？");
+    expect(asked.at(-1)!.question).toContain("回答：审批人是张三。");
+    expect(asked.at(-1)!.question).toContain("当前问题：那他的备岗是谁？");
+    expect(memoryLog).toEqual(["freeze:follow:true:null", "recheck:follow:7", "bind:follow:7:c1:true"]);
+    // An escalated turn drops its frozen batch instead of binding it.
+    reply = '{"voxloom_escalate":"要改文件"}';
+    memoryLog.length = 0;
+    await expect(host.run({ ...base, sessionScopeId: "inst-1:foreground", correlationId: "follow-2", message: "那把备岗写进文档？", memory, instructions: ["x", MEMORY_SECTIONS_SLOT] })).rejects.toBeInstanceOf(AnswerLaneEscalated);
+    expect(memoryLog).toEqual(["freeze:follow-2:true:null", "recheck:follow-2:7", "drop:follow-2:7:rebound"]);
+
     // Retrieval failure is said, not guessed around.
+    reply = "按资料回答。";
     failAnswers = true;
     const down = await host.run({ ...base, correlationId: "down", message: "终点检测怎么做？" });
     expect(down.status).toBe("completed");
