@@ -153,7 +153,8 @@ describe("a shared plugin read, from the group message to the sharer's page", ()
     expect(w.groupTrace(inboxId).find(step => step.kind === "route.decided")?.detail).toMatchObject({ route: "self_task", reason: "sender_registered", publicReadConversation: false, answerOnly: false });
     const row = w.ledger.listIntake({ limit: 5 }).find(item => item.requestId !== null)!;
     expect(row).toMatchObject({ outcome: "task", userId: MEMBER });
-    expect("capabilitySource" in row).toBe(false);
+    // DingTalk shares are resolved from the installation; Workbench-only authority stays absent.
+    expect(row.capabilitySource).toBeNull();
     // the model asks for the plugin read; the member has no connection, the group shares dws
     const { pre, events } = await w.callTool(1, "c1", READ);
     expect(pre.status).toBe("allow");
