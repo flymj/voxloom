@@ -89,7 +89,8 @@ test("account-prefixed senders use ordinary intake, full Runtime authority and s
     expect(instructions).toContain(own.agent.instructions);
     expect(instructions).not.toContain(other.peer.displayName);
     expect(instructions).not.toContain(other.agent.instructions);
-    expect(own.knowledge).toEqual([own.agent.knowloomKbs]);
+    // Bound KBs travel on the Runtime input above; the legacy local builder gets no remote KBs.
+    expect(own.knowledge).toEqual([[]]);
     expect(own.channel.starts).toHaveLength(1);
     expect(own.channel.updates.some((update) => update.final)).toBe(true);
     expect(own.registry.getRun(accepted.inboxId)?.status).toBe("completed");

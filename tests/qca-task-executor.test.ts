@@ -338,9 +338,9 @@ test("delegates a fresh task: pins the agent, binds the session before sending, 
   expect(delegatedEventsAtSend).toBe(1);
   expect(client.sentMessages).toHaveLength(1);
   expect(client.sentMessages[0]).toStartWith(`${SESSION_ID}:${value.task.request}\n\n`);
-  expect(client.sentMessages[0]).toMatch(/定时任务|scheduled tasks/i);
-  expect(client.sentMessages[0]).toMatch(/skill/i);
-  expect(client.sentMessages[0]).toMatch(/reload/i);
+  expect(client.sentMessages[0]).not.toMatch(/定时任务|scheduled tasks|reload/i);
+  expect(client.sentMessages[0]).toContain("接收方可使用自己的授权能力");
+  expect(client.sentMessages[0]).toContain("未在接收执行器确认准备的插件资料不可读");
   expect(client.sentMessages[0]).not.toContain(INSTALLATION_ID);
   expect(client.sentMessages[0]).not.toContain(WORKSPACE_ID);
   expect(client.sentMessages[0]).not.toContain("host_skills.load");
