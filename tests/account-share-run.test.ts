@@ -595,6 +595,24 @@ describe("group shared identity is authoritative", () => {
   });
 });
 
+for (const plugins of [[], [{ pluginId: "example", confirmedLevel: "read" as const, requestedLevel: "read" as const }]])
+  test(`shared group identity mounts its platform Agent's bound knowledge (${plugins.length} shared plugins)`, async () => {
+    const w = await world({ agentOwner: PLATFORM_OWNER_ACCOUNT_ID });
+    w.registry.createConnection({ connectionId: "c1", displayName: "Chat", clientId: "app", robotCode: "robot", secretRef: "unused", secretGeneration: 1 });
+    w.registry.discover({ provider: "dingtalk", connectionId: "c1", conversationId: "g1", conversationKind: "group", displayName: "G", seenAt: 1 });
+    const binding = w.registry.bindGroup("c1", "g1", w.agent.agentId, null);
+    w.registry.setInstallationShareSource(binding.installationId, { accountId: X, plugins, mcp: [], confirmations: [] }, binding.revision, { actor: { kind: "account", id: X } });
+    await admit(w, { installation: { installationId: binding.installationId, hostAccountId: PLATFORM_OWNER_ACCOUNT_ID }, requester: { kind: "channel_member", accountId: X, sender: { clientId: "app", corpId: "corp", subjectKind: "staff", subjectId: "owner", displayName: "Owner" } } });
+    const run = await waitDispatch(w, 1);
+    expect(w.calls.knowledge).toBe(1);
+    expect(run.input.knowloomKbs).toEqual(["kb-1"]);
+    expect(run.knowledge?.kbIds).toEqual(["kb-1"]);
+    const described = await run.self!.invoke("describe", {}, { signal: new AbortController().signal, deadlineAt: null });
+    expect(described.resources).toMatchObject({ knowledge_bases: 1, knowledge_attached: true });
+    expect(w.calls.mcpIds).toEqual([]);
+    expect(run.plugins).toBeUndefined();
+  });
+
 test("shared group identity never mounts the sharer's personal knowledge, MCP or command packages", async () => {
   const w = await world();
   w.registry.createConnection({connectionId:"c1",displayName:"Chat",clientId:"app",robotCode:"robot",secretRef:"unused",secretGeneration:1});
