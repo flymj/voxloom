@@ -27,6 +27,10 @@ test("ordinary knowledge questions are not VoxLoom product turns", () => {
     "这个知识库里关于光刻胶的厚度要求是什么？",
     "如何配置 Jenkins 的插件？",
     "定时器电路的原理是什么",
+    "每天喝多少水合适？",
+    "GitHub Actions 的 matrix 怎么写",
+    "说明一下 CI 每天跑的流程是什么意思",
+    "Read docs",
     "",
   ]) expect(isVoxloomProductTurn(message)).toBe(false);
 });
@@ -40,6 +44,14 @@ test("explicit VoxLoom usage, schedules, skills, accounts and plugins activate t
     "技能怎么启用",
     "你有什么能力",
     "Manage skills.",
+    "连接 GitHub 后怎么使用？",
+    "How do I use GitHub with my connected account?",
+    "每天早上8点提醒我看邮件",
+    "每周一上午发一下周报",
+    "帮我 reload 一下",
+    "schedule a daily digest",
+    "remind me tomorrow at 9",
+    "what can you do?",
   ]) expect(isVoxloomProductTurn(message)).toBe(true);
 });
 
