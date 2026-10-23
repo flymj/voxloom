@@ -484,9 +484,10 @@ describe("Aerie coding Runtime adapter", () => {
 
     const prompt = process.calls[1]!.stdin;
     expect(prompt).toContain("inspect the requested change");
-    expect(prompt).toMatch(/定时任务|scheduled tasks/i);
-    expect(prompt).toMatch(/skill/i);
-    expect(prompt).toMatch(/reload/i);
+    // PR #4: external runs get the host boundary rules; the VoxLoom capability essay only on a product turn.
+    expect(prompt).toContain("不会随任务消息传递");
+    expect(prompt).not.toMatch(/定时任务|scheduled tasks/i);
+    expect(prompt).toMatch(/技能|skill/i);
     expect(prompt).not.toContain("private-host-identity");
     expect(prompt).not.toContain("/private/host-data");
     expect(prompt).not.toContain("host_skills.load");
@@ -546,7 +547,8 @@ describe("Aerie coding Runtime adapter", () => {
       { kind: "image", mime: "image/png", filename: "screen.png", data: "cGl4ZWxz" },
     ]);
     expect(payload.message).toContain("inspect this screenshot");
-    expect(payload.message).toMatch(/定时任务|scheduled tasks/i);
+    expect(payload.message).toContain("不会随任务消息传递");
+    expect(payload.message).not.toMatch(/定时任务|scheduled tasks/i);
     expect(payload.message).not.toContain("cGl4ZWxz");
     expect(command.args.join(" ")).not.toContain("cGl4ZWxz");
     expect(startedRun).toBe("run-1");

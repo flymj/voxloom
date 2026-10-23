@@ -434,9 +434,10 @@ test("11 the artifacts argument forwards a readable json revision to the remote 
   const context = parts[3]!.content;
   expect(context?.$case).toBe("text");
   const awareness = context?.$case === "text" ? context.value : "";
-  expect(awareness).toMatch(/定时任务|scheduled tasks/i);
-  expect(awareness).toMatch(/skill/i);
-  expect(awareness).toMatch(/reload/i);
+  // PR #4: the forwarded context carries the host boundary rules; the capability essay only when the task asks about VoxLoom.
+  expect(awareness).toContain("不会随任务消息传递");
+  expect(awareness).not.toMatch(/定时任务|scheduled tasks/i);
+  expect(awareness).toMatch(/技能|skill/i);
   expect(awareness).not.toContain(USER);
   expect(awareness).not.toContain("host_skills.load");
 }, 60_000);
