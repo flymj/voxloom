@@ -4,6 +4,18 @@ import { completeBuiltinChat } from "../src/runtime/builtin-chat.ts";
 const skills = [{ name: "voxloom-product-guide", description: "Product documentation" }];
 const request = (path = "SKILL.md") => JSON.stringify({ voxloom_builtin_read: [{ skill: skills[0]!.name, path }] });
 
+test("an empty document list does not advertise the builtin read protocol", async () => {
+  let prompt = "";
+  const answer = await completeBuiltinChat({
+    systemPrompt: "只根据资料回答", skills: [], cancelled: () => false, onDelta: () => {},
+    read: () => { throw new Error("ordinary answers have no documents"); },
+    complete: async ({ systemPrompt, onDelta }) => { prompt = systemPrompt; onDelta("答案"); return "答案"; },
+  });
+  expect(answer).toBe("答案");
+  expect(prompt).toBe("只根据资料回答");
+  expect(prompt).not.toContain("voxloom_builtin_read");
+});
+
 test("ordinary Chat answers stream immediately in a single completion", async () => {
   const deltas: string[] = [];
   let calls = 0;
