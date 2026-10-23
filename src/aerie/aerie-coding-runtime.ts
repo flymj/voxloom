@@ -107,7 +107,7 @@ function taskPrompt(input: CodingRuntimeTaskInput): string {
         ]),
     "",
     "EXECUTION PLAN AND CONSTRAINTS",
-    commonAgentAwareness({ mode: "external" }),
+    commonAgentAwareness({ mode: "external", message: input.message }),
     ...appendKnowloomInstruction(input.instructions, input.knowloomKbs),
     "",
     "USER REQUEST",

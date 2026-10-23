@@ -42,7 +42,8 @@ import { RoutineBroker, routineInstruction } from "../automation/routine-broker.
 import { createRoutineProvider, ROUTINE_OPERATIONS, ROUTINE_PROVIDER_ID } from "../automation/routine-provider.ts";
 import { humanTriggeredEvent, ownerSurfaceEvent } from "./host-grant.ts";
 import { ROBOT_PUSH_OPERATIONS, ROBOT_PUSH_PROVIDER_ID, createRobotPushProvider } from "../notify/robot-push-provider.ts";
-import { appendKnowloomInstruction, KNOWLOOM_SERVER_NAME, warnKnowloomMcpBounded } from "../knowledge/knowloom-runtime.ts";
+import { briefsFromKnowledgeGrant, renderKnowloomKbBriefs, type KnowloomKbBrief } from "../knowledge/kb-briefs.ts";
+import { appendKnowloomInstruction, KNOWLOOM_SERVER_NAME, normalizeKnowloomKbIds, warnKnowloomMcpBounded } from "../knowledge/knowloom-runtime.ts";
 import {
   startup as startKnowledgeScopes,
   normalizeReturnedRunScope,
@@ -104,6 +105,7 @@ import {
 import { Registry, type RuntimeSessionRecord } from "../storage/registry.ts";
 import { commonAgentAwareness } from "./agent-awareness.ts";
 import { completeBuiltinChat } from "./builtin-chat.ts";
+import { isVoxloomProductTurn } from "./product-turn.ts";
 import { resolveMemoryBlocks, resolveMemorySlot, type ForegroundMemoryPort } from "../knowledge/memory-profile.ts";
 import {
   ASSISTANT_PACK_DIR,
@@ -508,6 +510,12 @@ export interface RuntimeHostOptions {
   knowledgeScopes?: RunKnowledgeScopeCoordinator;
   knowloomMcpUrl?: () => string;
   knowloomConnection?: () => KnowLoomResolvedEndpoint & { version?: string };
+  /**
+   * Titles and summaries for the Agent's bound knowledge bases. The host keeps
+   * only refs that belong to this run. Absent, a scoped executor grant is read
+   * instead; chat without either source gets no invented catalog text.
+   */
+  knowloomKbCatalog?: (kbIds: readonly string[]) => Promise<readonly KnowloomKbBrief[]>;
   webAccess?: () => WebAccessBinding | null;
   /** Credential values that must never leave in a robot push (robot_push dry-run checks). */
   knownSecrets?: () => readonly string[];
@@ -869,6 +877,7 @@ export class RuntimeHost implements CodingRuntimePort {
   /** Private executor MCP rows that still hold a scoped bearer; no credentials are copied into this index. */
   readonly #externalKnowledgeServers = new Map<string, Set<string>>();
   readonly #webAccess: (() => WebAccessBinding | null) | undefined;
+  readonly #kbCatalog: RuntimeHostOptions["knowloomKbCatalog"] | undefined;
   readonly #webAccessMcpState = new Map<
     string,
     { url: string; enabled: boolean; probedAt: number }
@@ -911,9 +920,43 @@ export class RuntimeHost implements CodingRuntimePort {
     this.#agentSkillManager = agentSkillManager;
     this.#hostSkillForwarding = options.hostSkillManagement;
     this.#knowledgeScopes = options.knowledgeScopes;
+    this.#kbCatalog = options.knowloomKbCatalog;
     this.#webAccess = options.webAccess;
     this.#previousPackRoots = previousPackRoots;
     this.#localExecutionDisabled = options.localExecutionDisabled === true;
+  }
+
+  #builtinSkillRoots(message: string, codingTask: boolean): string[] {
+    const roots = hostSkillScopeRoots(this.#paths.root);
+    if (isVoxloomProductTurn(message)) return roots;
+    if (codingTask) return roots.filter((root) => root.endsWith("/voxloom-coding-delivery"));
+    return [];
+  }
+
+  /** Catalog rows for this run's kb ids only. Failures leave the run without a brief. */
+  async #knowloomBriefs(
+    kbIds: readonly string[] | undefined,
+    grant?: GenericRunInput["externalKnowledge"],
+  ): Promise<KnowloomKbBrief[]> {
+    const ids = normalizeKnowloomKbIds(kbIds);
+    if (ids.length === 0) return [];
+    const allowed = new Set(ids);
+    let rows: readonly KnowloomKbBrief[] = [];
+    try {
+      if (grant !== undefined) rows = await briefsFromKnowledgeGrant(grant, ids);
+      else if (this.#kbCatalog !== undefined) rows = await this.#kbCatalog(ids);
+    } catch {
+      return [];
+    }
+    const byRef = new Map<string, KnowloomKbBrief>();
+    for (const row of rows) {
+      if (!allowed.has(row.ref) || byRef.has(row.ref) || row.title.trim() === "") continue;
+      byRef.set(row.ref, row);
+    }
+    return ids.flatMap((id) => {
+      const row = byRef.get(id);
+      return row === undefined ? [] : [row];
+    });
   }
 
   #refuseLocalExecution(): never {
@@ -1677,11 +1720,13 @@ export class RuntimeHost implements CodingRuntimePort {
       try {
         if (!state.cancelled && completion.answer === null && storedDeltas().length === 0) {
           generated = true;
+          const productTurn = isVoxloomProductTurn(input.message);
+          const kbBrief = renderKnowloomKbBriefs(await this.#knowloomBriefs(input.knowloomKbs));
           const answer = await completeBuiltinChat({
             systemPrompt: [...resolveMemorySlot(input.instructions, []), commonAgentAwareness({
-              mode: "chat", modelId: input.modelId, revision: input.instructionRevision,
-            })].join("\n\n"),
-            skills: [...builtinSkillIndex(),...(pluginDocuments===null?[]:pluginSkillIndex(pluginDocuments))],
+              mode: "chat", message: input.message, modelId: input.modelId, revision: input.instructionRevision,
+            }), ...(kbBrief === null ? [] : [kbBrief])].join("\n\n"),
+            skills: [...(productTurn ? builtinSkillIndex() : []), ...(pluginDocuments===null?[]:pluginSkillIndex(pluginDocuments))],
             signal:state.controller.signal,
             read:(name,path="SKILL.md",signal)=>name.includes(":") ? pluginDocuments===null?null:readRunPluginResource(pluginDocuments,name,path,signal===undefined?{}:{signal}) : readBuiltinSkill(name,path),
             onDelta: remember, cancelled: () => state.cancelled || this.#closed,
@@ -2431,7 +2476,7 @@ export class RuntimeHost implements CodingRuntimePort {
       : new AgentSkillStore(this.#paths.root).scope(input.agentId, input.skills ?? []);
     const extraRoots = this.#extraSkillRoots(input, builtinNames);
     let skillScope = mergeDefaultProviderScope(
-      hostSkillScopeRoots(this.#paths.root),
+      this.#builtinSkillRoots(input.message, input.codingTask === true),
       [...customSkillScope.roots, ...extraRoots],
     );
     if(input.pluginResources!==undefined) {
@@ -2455,6 +2500,8 @@ export class RuntimeHost implements CodingRuntimePort {
     // Host-appended blocks are named like the caller's; the final list is ordered prefix-then-suffix by block name.
     const hostBlocks: Array<{ name: string; text: string }> = [
       { name: "awareness", text: commonAgentAwareness({
+        message: input.message,
+        codingTask: input.codingTask === true,
         modelId: input.modelId,
         revision: input.instructionRevision,
         skillNames: [...(input.skills ?? []), ...(input.extraSkillScope?.refs.filter(ref => ref.origin === "agent") ?? [])].map(skill => skill.name),
@@ -2468,7 +2515,8 @@ export class RuntimeHost implements CodingRuntimePort {
       ...inboundFileInstructions(input.files).map(text => ({ name: "inbound_files", text })),
     ];
     const beforeKnowloom = [...input.instructions, ...hostBlocks.map(block => block.text)];
-    const withKnowloom = appendKnowloomInstruction(beforeKnowloom, knowledge.kbIds);
+    const kbBrief = renderKnowloomKbBriefs(await this.#knowloomBriefs(knowledge.kbIds, input.externalKnowledge));
+    const withKnowloom = appendKnowloomInstruction(beforeKnowloom, knowledge.kbIds, kbBrief);
     if (withKnowloom.length > beforeKnowloom.length) hostBlocks.push({ name: "knowloom", text: withKnowloom[withKnowloom.length - 1]! });
     const webConfig = this.#runWebAccess(input) ? this.#webAccessConfig() : null;
     const withWebAccess = appendWebAccessInstruction(withKnowloom, webConfig);

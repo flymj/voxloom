@@ -274,6 +274,11 @@ export class KnowLoomBridge {
     return { markdown, kbs: parseKbTable(markdown) };
   }
 
+  /** Raw `list_kbs` body with JSON requested. Callers parse and fall back to the markdown table. */
+  async listKbCatalogText(): Promise<string> {
+    return await this.#tool("list_kbs", { response_format: "json" });
+  }
+
   async query(input: KnowLoomQueryInput): Promise<string> {
     const question = input.question.trim();
     if (question === "") throw new Error("KnowLoom query question is required");

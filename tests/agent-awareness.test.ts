@@ -7,12 +7,21 @@ const binding = (provider_id: string, operations: string[]): inProcess.HostCapab
   schema_version: "flyclaw.runtime.host-capability-binding.v1", ...subject, grants: [{ provider_id, operations }],
 });
 
-test("an unprivileged Agent knows builtin abilities and how to consult product docs without management grants", () => {
-  const text = commonAgentAwareness({});
-  for (const concept of ["定时", "技能", "能力边界", "voxloom-product-guide", "voxloom-self-management", "skill.load", "当前运行", "后续", "回执", "使用中文"])
+test("an ordinary turn does not advertise builtin product skills or the capability essay", () => {
+  const text = commonAgentAwareness({ message: "蚀刻工艺的选择比怎么计算？" });
+  expect(text).toContain("使用中文");
+  expect(text).toContain("本轮管理工具入口：无");
+  expect(text).toContain("宿主不是用户正在询问的产品");
+  for (const concept of ["VoxLoom 通用能力与能力边界", "voxloom-product-guide", "voxloom-self-management", "voxloom-connected-accounts", "voxloom-coding-delivery", "skill.load"])
+    expect(text).not.toContain(concept);
+  expect(text).not.toContain("private-agent-id");
+});
+
+test("an explicit VoxLoom question still lists builtin product skills without management grants", () => {
+  const text = commonAgentAwareness({ message: "VoxLoom 怎么配置定时任务和技能？" });
+  for (const concept of ["定时", "技能", "能力边界", "voxloom-product-guide", "voxloom-self-management", "voxloom-connected-accounts", "voxloom-coding-delivery", "skill.load", "当前运行", "后续", "回执", "使用中文"])
     expect(text).toContain(concept);
   expect(text).toContain("本轮管理工具入口：无");
-  expect(text).not.toContain("private-agent-id");
 });
 
 test("runtime awareness lists only bound management entries and distinguishes the two scheduling APIs", () => {
@@ -37,20 +46,28 @@ test("skill operation subset and forwarded source limit are retained without pat
   expect(text).not.toContain(subject.subject_id);
 });
 
-test("tool-free chat ignores even supplied management bindings and uses embedded read-only documents", () => {
-  const text = commonAgentAwareness({ mode: "chat", hostCapabilityBinding: binding("voxloom.agent-self", ["schedule_create"]) });
-  expect(text).toContain("本轮管理工具入口：无");
-  expect(text).toContain("只读");
-  expect(text).toContain("voxloom-product-guide");
-  expect(text).not.toContain("skill.load");
-  expect(text).not.toContain("agent_self.schedule_create");
+test("tool-free chat ignores management bindings and withholds product docs unless the message asks for them", () => {
+  const ordinary = commonAgentAwareness({ mode: "chat", message: "薄膜沉积的原理是什么？", hostCapabilityBinding: binding("voxloom.agent-self", ["schedule_create"]) });
+  expect(ordinary).toContain("本轮管理工具入口：无");
+  expect(ordinary).toContain("只读");
+  expect(ordinary).not.toContain("voxloom-product-guide");
+  expect(ordinary).not.toContain("skill.load");
+  expect(ordinary).not.toContain("agent_self.schedule_create");
+  const product = commonAgentAwareness({ mode: "chat", message: "如何在 VoxLoom 里绑定钉钉并安装技能？" });
+  expect(product).toContain("只读");
+  expect(product).toContain("voxloom-product-guide");
+  expect(product).not.toContain("skill.load");
 });
 
-test("external awareness transmits concepts but no local loader or authority claims", () => {
-  const text = commonAgentAwareness({ mode: "external", modelId: "private-model", skillNames: ["private-skill"], hostCapabilityBinding: binding("voxloom.agent-self", ["schedule_create"]) });
+test("external awareness transmits boundaries but not the product essay unless the task asks about VoxLoom", () => {
+  const text = commonAgentAwareness({ mode: "external", message: "比较两份工艺记录", modelId: "private-model", skillNames: ["private-skill"], hostCapabilityBinding: binding("voxloom.agent-self", ["schedule_create"]) });
   expect(text).toContain("不会随任务消息传递");
   expect(text).toContain("当前执行环境");
-  expect(text).not.toMatch(/private-|skill\.load|agent_self\.schedule_create/);
+  expect(text).not.toContain("VoxLoom 通用能力与能力边界");
+  expect(text).not.toMatch(/private-|skill\.load|agent_self\.schedule_create|voxloom-product-guide/);
+  const product = commonAgentAwareness({ mode: "external", message: "说明 VoxLoom 的定时任务怎么配置" });
+  expect(product).toContain("VoxLoom 通用能力与能力边界");
+  expect(product).not.toContain("voxloom-product-guide");
 });
 
 test("R12: runtime awareness carries the git rules in one line; chat and external awareness do not", () => {
@@ -66,8 +83,16 @@ test("R12: runtime awareness carries the git rules in one line; chat and externa
 
 
 test.each(["runtime", "chat", "external"] as const)("%s awareness separates the host from the subject and the user's environment", mode => {
-  const text = commonAgentAwareness({ mode });
+  const text = commonAgentAwareness({ mode, message: "光刻胶厚度要求是多少？" });
   expect(text).toContain("宿主不是用户正在询问的产品");
   expect(text).toContain("服务器配置不能当作用户环境");
   expect(text).toContain("被问产品");
+  expect(text).not.toContain("voxloom-product-guide");
+});
+
+test("a coding task may name the delivery skill without opening the product guide", () => {
+  const text = commonAgentAwareness({ codingTask: true, message: "给仓库补一个回归测试" });
+  expect(text).toContain("voxloom-coding-delivery");
+  expect(text).not.toContain("voxloom-product-guide");
+  expect(text).not.toContain("VoxLoom 通用能力与能力边界");
 });

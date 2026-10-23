@@ -29,9 +29,11 @@ export function knowloomMcpServerConfig(url: string, authorization?: string | nu
 
 export function knowloomToolInstruction(
   kbIds: readonly string[] | string | null | undefined,
+  briefText: string | null = null,
 ): string | null {
   const kbs = normalizeKnowloomKbIds(kbIds);
   if (kbs.length === 0) return null;
+  const extra = briefText?.trim() ?? "";
   return [
     "KNOWLOOM",
     `Bound knowledge bases: ${kbs.join(", ")}.`,
@@ -41,14 +43,16 @@ export function knowloomToolInstruction(
     "Use only this Run's scoped KnowLoom tools (list_kbs, search, query, get_document, list_documents) for these kb_ids.",
     "If those tools are unavailable or access is denied, report that knowledge retrieval is unavailable. Do not use a CLI, filesystem, alternate MCP server, or direct HTTP to bypass this scope, and do not delegate knowledge retrieval to a sub-agent or another tool.",
     "Do not mention kb_ids, snapshots, tool names, or retrieval mechanics to the user.",
+    ...(extra === "" ? [] : [extra]),
   ].join("\n");
 }
 
 export function appendKnowloomInstruction(
   instructions: readonly string[],
   kbIds: readonly string[] | string | null | undefined,
+  briefText: string | null = null,
 ): string[] {
-  const extra = knowloomToolInstruction(kbIds);
+  const extra = knowloomToolInstruction(kbIds, briefText);
   return extra === null ? [...instructions] : [...instructions, extra];
 }
 

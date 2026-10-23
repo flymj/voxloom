@@ -1,9 +1,14 @@
 /** Shared product awareness. This describes host facts; it never creates a tool grant. */
 import type { inProcess } from "@aerie/agent-core";
 import { builtinSkillIndex } from "../skills/host-skills.ts";
+import { isVoxloomProductTurn } from "./product-turn.ts";
 
 export interface AgentAwarenessInput {
   mode?: "runtime" | "chat" | "external";
+  /** The user message for this turn. Product skills stay hidden unless it asks about VoxLoom. */
+  message?: string;
+  /** Durable coding task. Exposes only the delivery skill, not the product guide. */
+  codingTask?: boolean;
   modelId?: string;
   revision?: number;
   skillNames?: readonly string[];
@@ -12,11 +17,14 @@ export interface AgentAwarenessInput {
   skillSources?: "git" | "local_and_git";
 }
 
-const commonRules = [
+const baselineRules = [
   "面向用户的回答、提问和可见进展使用中文。若本轮宿主资料明确指定了当前发送者的回复语言，以该指定为准。",
   "宿主与答疑对象：VoxLoom 是承载当前 Agent 的宿主。宿主不是用户正在询问的产品；你的职责与被问产品由 Agent 指令、当前对话和用户问题确定。宿主的工具、自管理能力和说明文档不改变该职责。",
   "环境证据边界：执行服务器配置不能当作用户环境。普通知识答疑、操作方法和产品使用咨询，不要读取执行服务器的 HOME、安装目录、配置或运行状态来推断提问者的机器。只有用户明确要求操作或排查指定环境，且本轮工具获准访问该环境时，才查对应环境；用户给出的配置片段是用户资料，宿主状态只是宿主事实，知识文档是产品规则，三者不得互相冒充。",
   "知识答疑先回答被问产品的问题。结合当前问题、Agent 职责与公开对话识别省略的产品名；不确定时做一次简短澄清，不默认跳到宿主。说明如何操作不等于请求代为执行；不要主动改配置、记录建议、创建任务或扩展后续回复格式。",
+];
+
+const productCapabilityRules = [
   "VoxLoom 通用能力与能力边界",
   "VoxLoom 支持通过对话配置定时任务（一次、间隔、每天、每周），以及技能（Skill）的安装、启用和查询。这些是产品的内置能力；知道规则不代表本轮有操作权限。",
   "用户要求定时或周期执行、安装启用技能或 reload 时，先查相应内置说明，再按当前工具和权限处理。定时计划需明确任务、时间和时区，并区分个人任务与普通会话的调度入口、参数及结果目的地。",
@@ -38,25 +46,27 @@ function managementEntries(input: AgentAwarenessInput): string[] {
   return [...new Set(entries)];
 }
 
+const PRODUCT_SKILL_NAMES = ["voxloom-product-guide", "voxloom-self-management", "voxloom-connected-accounts", "voxloom-coding-delivery"] as const;
+
+function productSurface(input: AgentAwarenessInput): boolean {
+  return isVoxloomProductTurn(input.message ?? "");
+}
+
 export function commonAgentAwareness(input: AgentAwarenessInput = {}): string {
   const mode = input.mode ?? "runtime";
-  if (mode === "external") return [
-    ...commonRules,
+  const product = productSurface(input);
+  const externalBoundary = [
     "调用方 VoxLoom 的本机技能、目录和操作权限不会随任务消息传递；以当前执行环境提供的工具和授权为准。接收方可使用自己的授权能力，不继承调用方权限。",
     "未在接收执行器确认准备的插件资料不可读、命令不可执行。调用方的产品配置细节由调用方宿主查阅内置说明后提供；此消息没有提供本机文档加载器、真实配置值或自管理工具。",
+  ];
+  if (mode === "external") return [
+    ...baselineRules,
+    ...(product ? productCapabilityRules : []),
+    ...externalBoundary,
   ].join("\n");
 
   const entries = mode === "chat" ? [] : managementEntries(input);
-  return [
-    ...commonRules,
-    `本轮管理工具入口：${entries.join("、") || "无"}。入口已绑定当前身份；宿主仍会逐次校验所有权、任务来源和操作权限。`,
-    ...(entries.includes("agent_self.describe") ? ["个人任务的最新可用/不可用操作以宿主“关于你自己”状态及 agent_self.describe 回执为准；已列出不可用的操作不要尝试。"] : []),
-    ...(input.modelId === undefined ? [] : [`本轮模型：${JSON.stringify(input.modelId)}；Agent 修订：${input.revision ?? "未提供"}。`]),
-    ...(input.skillNames === undefined ? [] : [`本轮选择的用户技能：${JSON.stringify(input.skillNames)}；内置说明独立提供，不占用户技能选择。`]),
-    ...(mode === "runtime" && input.hostSkillBinding !== undefined ? [input.skillSources === "git"
-      ? "本轮技能来源仅支持 HTTPS/SSH Git；调用方本地路径不可达。"
-      : "技能来源、准备目录和版本以当前技能管理工具回执为准；不要猜测其他账号或执行器的路径。"] : []),
-    ...(mode === "runtime" ? ["工作目录里的 git 仓库：放在默认工作目录的 projects/<主机>/<组织>/<仓库>；shell 没有 git 凭据，推送与创建 MR/PR 只能通过发起人本人的插件命令行（acode / gh），不使用 --force。具体规则以工作目录说明为准。"] : []),
+  const productSkills = product ? [
     "用户明确在询问 VoxLoom 宿主的账号或插件接入，或要求使用本轮这些能力时，先查阅 voxloom-connected-accounts 及对应资料；已安装插件的资料由宿主按本轮安装快照独立提供，使用 pluginId:skillName 限定名称，不占 Agent 自选技能。",
     "可读说明不代表账号已连接、凭证已提供或执行入口可用；实际状态和入口以宿主本轮明确提供的快照及工具回执为准，不从技能名或安装状态推断。",
     "内置产品说明（仅内部按需读取，不出现在用户的安装/启用技能列表）：",
@@ -65,5 +75,30 @@ export function commonAgentAwareness(input: AgentAwarenessInput = {}): string {
       ? "本轮为工具隔离的 Chat：可按宿主提供的只读文档协议查阅上述说明，不能执行定时、安装、配置、账号命令或任意文件读取；个人插件状态只以宿主明确提供的本轮快照为准；匿名对话没有个人插件状态。"
       : "只有明确询问 VoxLoom 宿主、本 Agent 的能力或要求宿主操作时，才使用 skill.load 加载对应内置技能，并按索引用 skill.read_resource 读取所需资料。被问产品的配置、连接和使用问题，应查该产品的获准知识资料；这些内置技能不能作为其他产品的使用说明。",
     "内置说明提供产品规则，不代表当前部署的真实配置。真实配置值、资源和权限以宿主明确提供的状态及工具回执为准；不主动泄露内部路径、账号信息、凭证或向用户叙述内部加载过程。",
+  ] : [
+    mode === "chat"
+      ? "本轮为工具隔离的 Chat：只读，不能执行定时、安装、配置、账号命令或任意文件读取；个人插件状态只以宿主明确提供的本轮快照为准；匿名对话没有个人插件状态。"
+      : "已安装插件的资料由宿主按本轮安装快照独立提供，使用 pluginId:skillName 限定名称，不占 Agent 自选技能。不要把这些资料或宿主说明当作其他产品的使用手册。",
+  ];
+  const codingDelivery = !product && input.codingTask === true && mode === "runtime"
+    ? ["本轮是代码改动任务。需要交付方法时才用 skill.load 加载 voxloom-coding-delivery；不要用它回答知识库或其他产品的问题。"]
+    : [];
+  return [
+    ...baselineRules,
+    ...(product ? productCapabilityRules : []),
+    `本轮管理工具入口：${entries.join("、") || "无"}。入口已绑定当前身份；宿主仍会逐次校验所有权、任务来源和操作权限。`,
+    ...(entries.includes("agent_self.describe") ? ["个人任务的最新可用/不可用操作以宿主“关于你自己”状态及 agent_self.describe 回执为准；已列出不可用的操作不要尝试。"] : []),
+    ...(input.modelId === undefined ? [] : [`本轮模型：${JSON.stringify(input.modelId)}；Agent 修订：${input.revision ?? "未提供"}。`]),
+    ...(input.skillNames === undefined ? [] : [`本轮选择的用户技能：${JSON.stringify(input.skillNames)}；内置说明独立提供，不占用户技能选择。`]),
+    ...(mode === "runtime" && input.hostSkillBinding !== undefined ? [input.skillSources === "git"
+      ? "本轮技能来源仅支持 HTTPS/SSH Git；调用方本地路径不可达。"
+      : "技能来源、准备目录和版本以当前技能管理工具回执为准；不要猜测其他账号或执行器的路径。"] : []),
+    ...(mode === "runtime" ? ["工作目录里的 git 仓库：放在默认工作目录的 projects/<主机>/<组织>/<仓库>；shell 没有 git 凭据，推送与创建 MR/PR 只能通过发起人本人的插件命令行（acode / gh），不使用 --force。具体规则以工作目录说明为准。"] : []),
+    ...codingDelivery,
+    ...productSkills,
   ].join("\n");
+}
+
+export function productSkillNames(): readonly string[] {
+  return PRODUCT_SKILL_NAMES;
 }
