@@ -269,7 +269,7 @@ export class AutomationScheduler {
           installation: source === null ? null : source.webAccess,
           hostSupports: true,
           bindingActive: source === null || (source.enabled && source.state === "active"),
-          answerOnly: agent.readOnly || source?.taskMode === "answer_only",
+          answerOnly: source?.taskMode === "answer_only",
         }).effective,
         message: job.message,
         limits: agent.limits.maxTaskRuntimeSeconds === null ? {} : { max_wall_seconds: agent.limits.maxTaskRuntimeSeconds },

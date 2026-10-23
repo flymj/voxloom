@@ -86,7 +86,7 @@ function foregroundInstallationId(scope: string): string | null {
   return /^([^:]+):foreground(?::|$)/u.exec(scope)?.[1] ?? null;
 }
 
-export const REGISTRY_SCHEMA_VERSION = 82;
+export const REGISTRY_SCHEMA_VERSION = 83;
 const SCHEMA_VERSION = REGISTRY_SCHEMA_VERSION;
 const ROUTINE_CONTROL_SCHEMA = `
 CREATE TABLE IF NOT EXISTS routine_run_grants(
@@ -3381,6 +3381,12 @@ export class Registry {
           db.query(`UPDATE installations SET task_mode='answer_only', updated_at=?
             WHERE task_mode!='answer_only' AND agent_id IN (SELECT agent_id FROM agents WHERE read_only=1)`).run(Date.now());
           current = 82;
+        }
+        if (current === 82) {
+          // QA-lane S4: the Agent read_only flag is deprecated (accepted, ignored). v82 already moved its meaning to the
+          // installations; the stored value is cleared so nothing can read it back as a role.
+          db.exec("UPDATE agents SET read_only=0 WHERE read_only=1");
+          current = 83;
         }
         if (current !== stored.version) {
           db.query("UPDATE schema_meta SET version=? WHERE singleton=1").run(current);

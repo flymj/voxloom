@@ -735,12 +735,9 @@ export class ChannelTaskCoordinator {
   }
 
   /** From the admission check on: the normal path, also for an intake that was parked and has just been claimed back. */
-  /** Whether the intake's conversation only answers (installation `answer_only`, or the deprecated Agent readOnly flag until S4); an unreadable record is left to the existing agent_unavailable checks. */
+  /** Whether the intake's conversation only answers (installation `taskMode: answer_only`); an unreadable record is left to the existing checks. */
   #answerOnly(intake: IntakeView): boolean {
-    try {
-      if (this.#p.answerOnlyInstallation?.(intake.installationId) === true) return true;
-      return this.#p.loadAgent({ ownerAccountId: intake.agentOwnerId, agentId: intake.agentId })?.readOnly === true;
-    } catch { return false; }
+    try { return this.#p.answerOnlyInstallation?.(intake.installationId) === true; } catch { return false; }
   }
 
   async #proceed(intake: IntakeView, authority: WorkbenchAuthority, text: string, claimedBack: boolean, images?: readonly RuntimeImageAttachment[], runInput?: string): Promise<void> {

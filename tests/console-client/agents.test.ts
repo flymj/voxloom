@@ -758,29 +758,18 @@ test("validation messages appear as a bar and nothing is sent", async () => {
 });
 
 // ---- R13: the read-only flag and the group-memory fields ----
-test("R13: the 只读问答 Agent flag saves with every working directory lowered to read_only; the server refuses a read_write directory", async () => {
+test("S4: the editor has no read-only switch; 「仅问答」 is pointed at the conversation's task mode", async () => {
   const h = await persistedEditor({}, { catalog: { "fixture:model": {} } });
   await h.ui.load();
-  const box = h.byId("field-readOnly");
-  expect(box.type).toBe("checkbox"); expect(box.checked).toBe(false);
-  expect(h.ui.node.textContent).toContain("开启后，这个 Agent 只回答问题");
-  box.checked = true; box.dispatch("change");
-  expect(h.draft().readOnly).toBe(true);
-  expect(h.draft().workspaceDirectories.every((entry: { access: string }) => entry.access === "read_only")).toBe(true);
-  expect(h.ui.node.textContent).toContain("已开启：只回答问题");
-  // A directory added while read-only is read_only too, and its access control only offers 只读.
-  expect(h.byId("workspace-access-0").options.map((option: { value: string }) => option.value)).toEqual(["read_only"]);
-  expect(h.byId("workspace-access-0").disabled).toBe(true);
-  h.button("保存配置").click(); expect(await h.saved()).toBe(true);
-  expect(h.calls.at(-1)).toEqual({ path: "/agents/" + h.original.agentId, options: { method: "PATCH", body: { expectedRevision: 1, workspaceDirectories: [{ kind: "home", path: "", access: "read_only", isDefault: true }], readOnly: true } } });
-  expect(await h.persisted()).toMatchObject({ readOnly: true, revision: 2 });
+  expect(h.document.body.querySelectorAll("*").some((node: TestNode) => node.id === "field-readOnly")).toBe(false);
+  expect(h.ui.node.textContent).toContain("在「会话」详情的任务模式里选择「仅问答」");
+  expect(h.ui.node.textContent).not.toContain("只读问答 Agent");
 });
 
-test("R13: validateAgentDraft refuses a read-only draft with a read_write directory", async () => {
+test("S4: validateAgentDraft no longer ties readOnly to the working directories; the preset template still matches the server", async () => {
   const m = await model();
   const draft = { ...m.emptyAgentDraft(), displayName: "A", instructions: "x", modelId: "fixture:model", readOnly: true };
-  expect(m.validateAgentDraft(draft, true)).toContain("只读 Agent 的工作目录必须全部为只读");
-  expect(m.validateAgentDraft({ ...draft, workspaceDirectories: m.readOnlyWorkspaceDirectories(draft.workspaceDirectories) }, true)).toBeNull();
+  expect(m.validateAgentDraft(draft, true)).toBeNull();
   expect(m.KB_QA_INSTRUCTIONS).toBe((await import("../../src/domain.ts")).KB_QA_INSTRUCTIONS);
 });
 

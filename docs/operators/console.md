@@ -112,7 +112,7 @@ The console deliberately separates a reusable Agent from a running instance:
 
 - **Agent** is a reusable definition containing a name, model, instructions,
   workspace directories, one or more KnowLoom knowledge bases, Skills, MCP
-  servers, an optional 只读 flag, limits, enabled state, and revision.
+  servers, limits, enabled state, and revision.
 - **Channel** is one provider connection. One DingTalk Channel can receive many
   groups and direct chats.
 - **Discovered conversation** is a group or direct chat observed by a Channel.
@@ -132,8 +132,9 @@ task state remain separate.
 
 1. Open **Agents** and create a reusable definition.
 2. Fill in name, model and instructions. For a knowledge-only Agent choose
-   the 知识库问答 preset in the create drawer: it is read-only, asks for the
-   knowledge bases first and answers every sender only from them. For a
+   the 知识库问答 preset in the create drawer: it asks for the knowledge bases
+   first and applies the Q&A instruction template; knowledge questions are then
+   answered directly from those bases (the QA lane). For a
    working Agent add workspace directories (a `read_write` directory is what
    lets a run write), knowledge bases, Skills and MCP servers; personal
    identity (a1 / acode / gh) comes from each requester's own plugin
@@ -236,7 +237,8 @@ session reset. A refusal never falls back to the initiator's personal account.
 
 New Agents are general Agents: they answer questions, use the installation's
 knowledge and, through their workspace directories, read and change files and
-repositories. A read-only Agent (只读 badge) only answers.
+repositories. Whether a conversation only answers is that conversation's task
+mode (仅问答 in the 会话 detail), not an Agent role.
 
 The create form preloads VoxLoom's built-in behavior instructions. Operators
 may edit them before saving. The saved text belongs to that Agent revision and
@@ -441,8 +443,15 @@ answer 404 `feature_disabled`, and `knowledge candidate|forget|digest|member-set
 exit 2 with 「该功能未在本构建中启用（VOXLOOM_FEATURES）」. Deployments that use group
 knowledge must add `group-memory` to `VOXLOOM_FEATURES`.
 
-A read-only Agent (the 「知识库问答」 preset in the create drawer, or
-`voxloom agent add --read-only` / `--preset kb`) answers every sender on the
+A conversation in the 仅问答 task mode (会话 detail → 任务模式, or
+`voxloom installation task-mode --mode answer_only`) answers every sender on the
 shared read route: no registration, no tasks, no plugin actions, MCP read tools
-only, working directories read-only, and web access off unless a conversation
-turns it on.
+only, and web access off unless the conversation turns it on. The Agent itself
+keeps its full definition and works normally in other conversations. In an
+ordinary conversation, a knowledge question to an Agent with bound knowledge
+bases is answered on the QA lane (one completion over the host's KnowLoom
+answers, no tools); the model escalates to the general run when the request
+needs action. The 问答通道 switch in the 会话 run policy turns the lane off for
+one conversation. The former Agent `readOnly` flag is deprecated: it is still
+accepted by the API and CLI for one release, ignored, and existing read-only
+Agents' conversations were migrated to 仅问答.

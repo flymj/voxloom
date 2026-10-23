@@ -1019,12 +1019,11 @@ describe("R6-2 group routing: reads with the sharer, writes with yourself", () =
     for (const row of w.ledger.listIntake({ limit: 20 })) expect("capabilitySource" in row).toBe(false);
   });
 
-  test("(f) R13: a read-only Agent never produces a task and never requests write, for a registered member, an open sender and a shared-plugin group alike", async () => {
+  test("(f) S2: an answer_only group never produces a task and never requests write, for a registered member, an open sender and a shared-plugin group alike", async () => {
     const w = await groupSelfRunWorld(cleanups);
     const current = w.f.registry.getInstallation(w.installation.installationId)!;
     const shared = w.f.registry.setInstallationGroupSharing(current.installationId, { mode: "account", sourceAccountId: SHARE_SOURCE, pluginIds: ["a1"] }, current.revision, "operator");
-    const agent = w.f.registry.getAgent(shared.agentId)!;
-    w.f.registry.updateAgent(agent.agentId, agent.revision, { readOnly: true, workspaceDirectories: [{ kind: "home", path: "", access: "read_only", isDefault: true }] });
+    w.f.registry.setInstallationTaskMode(shared.installationId, "answer_only", shared.revision);
     const registered = await w.send("m1", "清空数据", REGISTERED_STAFF);
     const open = await w.send("m2", "清空数据", OPEN_STAFF);
     for (let i = 0; i < 10; i += 1) { await w.coordinator.tick(); await Bun.sleep(10); }

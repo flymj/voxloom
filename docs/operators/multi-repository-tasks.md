@@ -24,8 +24,8 @@ in its workspace instruction:
   keys, so `git push` fails unless the requester connected their own account.
   Never `--force`.
 - Write ability comes from the workspace: a run can modify files only if the
-  Agent has a write-effective `read_write` directory. A read-only Agent (the
-  「知识库问答」 preset) never does.
+  Agent has a write-effective `read_write` directory. A conversation in the
+  仅问答 (`answer_only`) task mode never does.
 
 If an operator wants an Agent to know its usual repositories, write them into
 the Agent's instructions ("常用仓库：https://github.com/acme/app"). Groups that

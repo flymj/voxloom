@@ -39,6 +39,7 @@ test("decideAnswerLane: knowledge questions to a KB-bound Agent take the lane; e
   expect(decideAnswerLane({ ...base, provider: "chat" })).toEqual({ lane: "general", reason: "chat_provider" });
   expect(decideAnswerLane({ ...base, roomPrompt: true })).toEqual({ lane: "general", reason: "room_prompt" });
   expect(decideAnswerLane({ ...base, pushIntent: true })).toEqual({ lane: "general", reason: "push_intent" });
+  expect(decideAnswerLane({ ...base, laneDisabled: true })).toEqual({ lane: "general", reason: "lane_disabled" });
 });
 
 test("answerLaneInput keeps the Agent, ingress and conversation blocks and drops tooling, grants, files and web", () => {
@@ -89,6 +90,21 @@ test("a product turn and an Agent without knowledge bases stay on the general ru
   await plain.dispatcher.tick(1_000);
   expect(plain.f.runtime.calls[0]).not.toHaveProperty("answerLane");
   expect(plain.step("lane.decided")).toMatchObject({ lane: "general", reason: "no_knowledge_bases" });
+});
+
+test("runPolicy.qaLane = never keeps a knowledge question on the general run", async () => {
+  const f = makeDispatchFixture();
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "voxloom-answer-lane-off-")));
+  roots.push(root);
+  const installed = f.bind("conv", "KB Agent", "Answer.", { conversationKind: "group", knowloomKbs: ["kb_manual"] });
+  f.registry.setInstallationRunPolicy(installed.installationId, { extraPrompt: "", skillMode: "inherit", skills: [], qaLane: "never" }, installed.revision);
+  const traces = new PersonalTraceStore(root);
+  const dispatcher = new Dispatcher({ ...f.dependencies, paths: resolvePaths(root), trace: traces });
+  const inboxId = f.acceptMention("conv", "event-1", "发布流程是什么？");
+  await dispatcher.tick(1_000);
+  expect(f.runtime.calls[0]).not.toHaveProperty("answerLane");
+  const steps = traces.readFrom({ ownerKind: "installation", ownerId: installed.installationId, fileId: inboxId }).steps;
+  expect(steps.find((entry) => entry.kind === "lane.decided")?.detail).toMatchObject({ lane: "general", reason: "lane_disabled" });
 });
 
 test("when the model escalates, the same message takes the general run in the same turn without user confirmation", async () => {

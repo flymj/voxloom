@@ -53,7 +53,7 @@ export function parseShareSource(value: unknown): ShareSourceModel | null {
 }
 export type SharingStatus = "active" | "inactive_source_disabled" | "inactive_no_plugins" | "withdrawn" | "none";
 export const SHARING_STATUS_LABELS: Record<SharingStatus, string> = { active: "生效", inactive_source_disabled: "来源账号已停用", inactive_no_plugins: "未选择插件", withdrawn: "已被来源账号撤回", none: "未共享" };
-export interface InstallationRunPolicy { extraPrompt: string; skillMode: "inherit" | "selected" | "none"; skills: string[] }
+export interface InstallationRunPolicy { extraPrompt: string; skillMode: "inherit" | "selected" | "none"; skills: string[]; qaLane?: "auto" | "never" }
 export interface Installation {
   runPolicy?: InstallationRunPolicy;
   installationId: string; provider: string; connectionId: string; conversationId: string; agentId: string;

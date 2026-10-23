@@ -189,9 +189,12 @@ The normal setup order is:
 5. With the optional `coding-pipeline` feature, inspect, cancel, or retry
    durable coding tasks by revision.
 
-A 「知识库问答」 Agent (`voxloom agent add --read-only`, or the preset in the
-create drawer) answers every sender, registered or not, only from its bound
-knowledge bases.
+A 「知识库问答」 Agent (`voxloom agent add --preset kb --knowloom-kb …`, or the
+preset in the create drawer) answers knowledge questions directly from its bound
+knowledge bases, through the QA lane. To make one group or direct chat answer-only
+for everyone, set that conversation's task mode to 仅问答
+(`voxloom installation task-mode --mode answer_only`); the same Agent keeps
+working normally in its other conversations.
 
 For background work, initialize the local resource inventory, create a Routine,
 then inspect its Jobs and Workspace Leases through the CLI (the `job`,

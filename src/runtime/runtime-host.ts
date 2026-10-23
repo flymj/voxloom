@@ -262,8 +262,6 @@ export interface GenericRunInput {
   externalMcp?: McpRunGrant;
   /** The Agent's mounted MCP server ids, read by the parent to issue a grant; never forwarded to or honoured by a Runtime. */
   mcpServers?: readonly string[];
-  /** R13: the Agent is read-only; the parent mounts its MCP servers under a read ceiling and offers no plugin actions. Never forwarded. */
-  readOnly?: boolean;
   agentId?: string;
   skills?: readonly AgentSkillRef[];
   /**

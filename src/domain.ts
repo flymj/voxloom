@@ -110,11 +110,6 @@ function foldKnowloomInput(value: unknown): unknown {
     });
   }
   delete record.knowloomKb;
-  // R13: a read-only Agent's default home is read-only too (an explicit read_write entry is rejected by validation).
-  if (record.readOnly === true && (record.workspaceDirectories === undefined
-    || (Array.isArray(record.workspaceDirectories) && record.workspaceDirectories.length === 0))) {
-    record.workspaceDirectories = [{ kind: "home", path: "", access: "read_only", isDefault: true }];
-  }
   return record;
 }
 
@@ -234,8 +229,9 @@ export const agentCreateObjectSchema = z
     workspaceDirectories: agentWorkspaceDirectoriesSchema,
     // Ids of settings `mcpServers` entries this Agent may mount (existence is checked where the write happens).
     mcpServers: agentMcpServersSchema,
-    // R13: a read-only (Q&A) Agent answers from knowledge; it never writes, runs plugin actions or runs tasks.
-    readOnly: z.boolean().default(false),
+    // Deprecated (QA-lane S4, 2026-10-23): 「仅问答」 is the conversation's task mode (`Installation.taskMode: answer_only`),
+    // not an Agent role. The key is still accepted for one release and ignored; the stored definition always reads false.
+    readOnly: z.boolean().optional().transform(() => false),
   })
   .strict();
 
@@ -266,13 +262,6 @@ function validateAgentKindIdentity(
   },
   ctx: z.RefinementCtx,
 ): void {
-  if (value.readOnly && value.workspaceDirectories.some(entry => entry.access !== "read_only")) {
-    ctx.addIssue({
-      code: z.ZodIssueCode.custom,
-      path: ["workspaceDirectories"],
-      message: `${READ_ONLY_AGENT_CODE}: a read-only Agent may only have read_only working directories`,
-    });
-  }
   if (value.a2aPublished && value.kind !== "local") {
     ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["a2aPublished"], message: "only a local Agent may be published over A2A" });
   }

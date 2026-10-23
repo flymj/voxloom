@@ -56,18 +56,21 @@ voxloom agent add \
   --json
 ```
 
-For a knowledge-only Agent that answers every sender (registered or not) from its
-bound knowledge bases and never acts:
+For a knowledge Agent, bind the knowledge bases with the 「知识库问答」 template;
+knowledge questions are then answered directly from them (the QA lane). To make a
+group or direct chat answer every sender (registered or not) without ever acting,
+set that conversation's task mode to `answer_only`:
 
 ```bash
 voxloom agent add --name "制度问答" --model MODEL_ID --preset kb --knowloom-kb KB_ID --json
-# same as: voxloom agent add --read-only ...
+voxloom installation task-mode --installation INSTALLATION_ID --mode answer_only --expected-revision N --json
 ```
 
 An Agent has no capability packs (R11): it works inside its own workspace
-directories, and a `read_write` directory is what lets a run write. A read-only
-Agent (`--read-only`) has only read directories, offers no plugin actions and
-mounts MCP servers with a read ceiling. `--capabilities` and
+directories, and a `read_write` directory is what lets a run write. An
+`answer_only` conversation offers no plugin actions, mounts shared MCP servers
+with a read ceiling and never creates a task; the Agent `--read-only` flag is
+deprecated and ignored (it is still accepted for one release). `--capabilities` and
 `--coding-execution-mode` were removed and are refused. Update, enable, and
 disable operations require the current Agent revision:
 

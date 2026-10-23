@@ -123,3 +123,14 @@ Agent 绑 KB + 可写工作目录；群 `taskMode: conversation`，能力共享�
 2. `conversation` 接入里 QA 通道默认开启（推荐），还是逐群 opt-in？
 3. 升级到 general Run 是否无需用户确认（推荐：是，权限检查相同）？
 4. `Agent.readOnly`：接受并忽略一个版本（推荐）还是直接拒绝入参？
+
+## 11. 实施状态（2026-10-23）
+
+| 切片 | 提交 | 落地内容 | 偏差 |
+|---|---|---|---|
+| S1 | `0b04f22b`（origin/main，含 PR #4 三个提交） | Runtime run 不再注入宿主 `knowledge` 块（本地知识包仍搜索；Chat 隔离路径仍由宿主搜 KnowLoom）；PR #4 分类器修复 | — |
+| S2 | `e041a2c7`（分支 `kb-qa-lane`） | `Installation.taskMode: answer_only`、registry v82 迁移、路由 reason `installation_answer_only` / trace `answerOnly` / `run.prepared.answer_only`、coordinator `answer_only` 拒绝、Console 任务模式与房间列表、`voxloom installation task-mode`、Workbench 接受 | 未新增 `channel` 级 CLI，使用已有的 `installation` 命令组 |
+| S3 | `6b5a4272` | `decideAnswerLane` / `answerLaneInput`、`lane.decided` / `lane.escalated`、`src/knowledge/kb-answers.ts`（各来源 answer 模式）、`renderKnowloomAnswerFacts`、RuntimeHost `answerLane` 分支（`qa-run:` id、延后 `started`）、`builtin-chat` 保留键 `voxloom_escalate` 与 `escalate` 钩子 | QA 通道暂不带 MEMORY 片段（与 Chat 隔离路径一致）；未写 `run_context_manifests`，以 trace 记录 |
+| S4 | 本提交 | `Agent.readOnly` 弃用（schema 读回恒为 false，registry v83 清零；API/CLI 接受并忽略，CLI 打印弃用提示）；Console 去掉只读开关与徽标；预设「知识库问答」= 绑 KB + 指令模板；`runPolicy.qaLane: auto|never`（Console 问答通道开关、`lane.decided` reason `lane_disabled`）；docs / CHANGELOG | 弃用字段保留一个版本后删除 |
+
+既有环境性失败（基线 origin/main 同样失败，与本程序无关）：`tests/run-authority-invariants.test.ts` R6-2 (e) 与 `tests/e2e-shared-plugin-read.test.ts` 的 `capabilitySource in row` 断言。

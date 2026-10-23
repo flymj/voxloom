@@ -56,7 +56,8 @@ test("schema 82: every installation of a read-only Agent becomes answer_only; ot
   const file = f.paths.registryDb;
   f.registry.close();
   const db = new Database(file);
-  // A pre-S2 registry: the flag lives on the Agent only.
+  // A pre-S2 registry: the flag lives on the Agent only (S4 no longer stores it, so the row is set by hand).
+  db.exec(`UPDATE agents SET read_only=1 WHERE agent_id='${f.kbAgent.agentId}'`);
   db.exec("UPDATE installations SET task_mode='conversation' WHERE conversation_id IN ('g2')");
   db.exec("UPDATE schema_meta SET version=81");
   db.close();

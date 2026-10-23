@@ -154,7 +154,7 @@ type RouteReason = "sender_registered" | "sender_provisionable" | "sender_open" 
  */
 export type AnswerLaneDecision =
   | { lane: "qa" }
-  | { lane: "general"; reason: "push_intent" | "chat_provider" | "room_prompt" | "no_knowledge_bases" | "pending_question" | "file_attachments" | "product_turn" | "not_a_question" };
+  | { lane: "general"; reason: "push_intent" | "chat_provider" | "room_prompt" | "lane_disabled" | "no_knowledge_bases" | "pending_question" | "file_attachments" | "product_turn" | "not_a_question" };
 
 export function decideAnswerLane(input: {
   provider: string;
@@ -164,10 +164,13 @@ export function decideAnswerLane(input: {
   text: string;
   pendingQuestion: boolean;
   files: number;
+  /** `runPolicy.qaLane === "never"`: this installation always takes the general run. */
+  laneDisabled?: boolean;
 }): AnswerLaneDecision {
   if (input.pushIntent) return { lane: "general", reason: "push_intent" };
   if (input.provider === "chat") return { lane: "general", reason: "chat_provider" };
   if (input.roomPrompt) return { lane: "general", reason: "room_prompt" };
+  if (input.laneDisabled === true) return { lane: "general", reason: "lane_disabled" };
   if (input.knowloomKbs.length === 0) return { lane: "general", reason: "no_knowledge_bases" };
   if (input.pendingQuestion) return { lane: "general", reason: "pending_question" };
   if (input.files > 0) return { lane: "general", reason: "file_attachments" };
@@ -929,8 +932,8 @@ export class Dispatcher {
       // still use the group's shared MCP, mounted into that run); everyone else gets the read-only shared route.
       // R13: a read-only Agent answers everyone — group or direct, member or outsider — on the shared read route: no account, no park,
       // no login link, no task. This is decided before (and instead of) the sender-based routing below.
-      // QA-lane S2: 「仅问答」 is the conversation's task mode. The deprecated Agent readOnly flag still counts until S4 drops it.
-      const answerOnly = installation.taskMode === "answer_only" || (channelAgent ?? this.#registry.resolveInstallationAgent(installation))?.readOnly === true;
+      // QA-lane S2/S4: 「仅问答」 is the conversation's task mode; the Agent carries no such role (its readOnly flag is deprecated and ignored).
+      const answerOnly = installation.taskMode === "answer_only";
       const senderProbe = trustedChannel && !answerOnly && !sharedOnlyGroup ? decidePrivateTaskIntake({
         event: { ...event, messageType: "text", attachments: [], text: event.text.trim() || "[附件]" },
         hostAccountId: this.#privateTaskIntake!.hostAccountId, installationId: installation.installationId,
@@ -1815,6 +1818,7 @@ export class Dispatcher {
               const laneDecision = decideAnswerLane({
                 provider: event.provider, pushIntent: chatPushIntent !== null, roomPrompt: roomPrompt !== null,
                 knowloomKbs: agent.knowloomKbs, text: event.text, pendingQuestion: hasPendingForegroundQuestion, files: savedFiles?.length ?? 0,
+                laneDisabled: normalizeRunPolicy(installation.runPolicy).qaLane === "never",
               });
               if (assembly === 0) runTrace.step("lane.decided", "已选择回答通道", { lane: laneDecision.lane, ...(laneDecision.lane === "general" ? { reason: laneDecision.reason } : {}), knowloom_kbs: agent.knowloomKbs.length });
               if (laneDecision.lane === "qa") {

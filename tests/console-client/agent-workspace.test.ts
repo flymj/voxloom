@@ -112,14 +112,14 @@ test("the operator list keeps 删除 for a stopped Agent and the 平台 Agent ti
   rowOf(h, first.agentId).dispatch("click"); await tick(); expect(h.button("删除 Agent").disabled).toBe(true);
 });
 
-// ---- R13: the 知识库问答 preset, the 只读 badge ----
+// ---- the 知识库问答 preset (S4: knowledge bases + template; 「仅问答」 is the conversation's task mode) ----
 const kbListing = { kbs: [
   { ref: "kb_alpha", source: "self", sourceId: "self", label: "本账号", kbId: "kb_alpha", name: "产品文档", queryable: true, docs: 4 },
   { ref: "kb_beta", source: "self", sourceId: "self", label: "本账号", kbId: "kb_beta", name: "运维手册", queryable: true, docs: 2 },
 ] };
 const TEMPLATE = "只根据已绑定的知识库回答；知识库里没有的内容请直接说明没有，不要猜测，也不要使用外部信息。";
 
-test("R13: the create drawer offers 通用 / 知识库问答; the latter shows the KB selection first, pre-fills the instructions and creates a read-only Agent", async () => {
+test("the create drawer offers 通用 / 知识库问答; the latter shows the KB selection first, pre-fills the instructions and creates an ordinary Agent bound to the bases", async () => {
   const h = await list({ transport: path => path.endsWith("/knowledge/visible") ? Promise.resolve(Response.json(kbListing)) : undefined });
   h.button("创建 Agent").click(); await tick();
   const preset = h.byId("create-preset");
@@ -130,6 +130,8 @@ test("R13: the create drawer offers 通用 / 知识库问答; the latter shows t
   h.input("create-preset", "kb", "change"); await tick(); await tick();
   expect(h.byId("create-kb").hidden).toBe(false);
   expect(h.byId("create-instructions").value).toBe(TEMPLATE);
+  // S4: the preset explains that 「仅问答」 is the conversation's task mode, not an Agent role.
+  expect(h.root.ownerDocument.body.textContent).toContain("在该会话的任务模式里选择「仅问答」");
   // The KB selection comes before the name field in the drawer.
   const order = h.root.ownerDocument.body.querySelectorAll("*").map((node: any) => node.id);
   expect(order.indexOf("create-kb")).toBeGreaterThan(-1);
@@ -142,12 +144,12 @@ test("R13: the create drawer offers 通用 / 知识库问答; the latter shows t
   h.input("create-displayName", "文档问答"); h.input("create-modelId", "fake-model", "change");
   h.root.ownerDocument.body.querySelectorAll("button").filter((node: any) => node.textContent === "创建 Agent").at(-1)!.click(); await tick(); await tick();
   const post = h.calls.find(call => call.init.method === "POST" && call.path.endsWith("/agents"))!;
-  expect(post.body).toMatchObject({ displayName: "文档问答", readOnly: true, knowloomKbs: ["kb_alpha"], instructions: TEMPLATE + " 回答用中文。" });
-  expect(post.body.workspaceDirectories.every((entry: any) => entry.access === "read_only")).toBe(true);
+  expect(post.body).toMatchObject({ displayName: "文档问答", readOnly: false, knowloomKbs: ["kb_alpha"], instructions: TEMPLATE + " 回答用中文。" });
+  expect(post.body.workspaceDirectories.some((entry: any) => entry.access === "read_write")).toBe(true);
   logout(h);
 });
 
-test("R13: switching the preset back to 通用 clears an untouched template and creates a normal Agent", async () => {
+test("switching the preset back to 通用 clears an untouched template and creates a normal Agent", async () => {
   const h = await list({ transport: path => path.endsWith("/knowledge/visible") ? Promise.resolve(Response.json(kbListing)) : undefined });
   h.button("创建 Agent").click(); await tick();
   h.input("create-preset", "kb", "change"); await tick();
@@ -162,12 +164,11 @@ test("R13: switching the preset back to 通用 clears an untouched template and 
   logout(h);
 });
 
-test("R13: the Agent list marks a read-only Agent with a 只读 badge (and only that one)", async () => {
+test("S4: the Agent list shows no 只读 badge any more (a stored legacy flag is ignored)", async () => {
   const qa = fakeAgent({ agentId: "qa", displayName: "Docs QA", readOnly: true, workspaceDirectories: [{ kind: "home", path: "", access: "read_only", isDefault: true }] });
   const h = await harness({ agents: [first, qa] }); await h.login("agents"); await tick(); await tick();
-  expect(rowOf(h, "qa").textContent).toContain("只读");
-  expect(rowOf(h, first.agentId).textContent).not.toContain("只读");
+  expect(rowOf(h, "qa").textContent).not.toContain("只读");
   rowOf(h, "qa").dispatch("click"); await tick();
-  expect(h.root.textContent).toContain("只读问答");
+  expect(h.root.textContent).not.toContain("只读问答");
   logout(h);
 });

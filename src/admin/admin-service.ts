@@ -284,7 +284,7 @@ export function assertNoSelfWorkspaceChange(patch: Record<string, unknown>): voi
   }
 }
 
-/** R13: a read-only Agent may only have read_only working directories. */
+/** Deprecated with `AgentDefinition.readOnly` (QA-lane S4): nothing raises it any more; kept exported for one release. */
 export class AdminReadOnlyAgentError extends Error {
   readonly status = 400;
   readonly code = "read_only_agent";
@@ -292,12 +292,6 @@ export class AdminReadOnlyAgentError extends Error {
     super("只读 Agent 的工作目录必须全部为只读（read_only）。");
     this.name = "AdminReadOnlyAgentError";
   }
-}
-
-export function assertReadOnlyAgentDirectories(
-  readOnly: boolean, directories: readonly { access: string }[],
-): void {
-  if (readOnly && directories.some(entry => entry.access !== "read_only")) throw new AdminReadOnlyAgentError();
 }
 
 export class AdminMcpServerError extends Error {
@@ -793,10 +787,7 @@ export class AdminService {
     }
     this.#assertKnowledgeSources(input.knowloomKbs ?? [], []);
     this.#assertMcpServers(input.mcpServers ?? [], []);
-    if (input.readOnly === true) {
-      assertReadOnlyAgentDirectories(true, input.workspaceDirectories === undefined || input.workspaceDirectories.length === 0
-        ? [{ access: "read_only" }] : agentWorkspaceDirectoriesSchema.parse(input.workspaceDirectories));
-    }
+    // `readOnly` is deprecated and ignored (the schema reads it back as false): 「仅问答」 is the conversation's task mode.
     assertQcaSentinel(input.kind, input.modelId);
     const paths = this.#paths;
     if (paths === null) return this.#registry.createAgent(input);
@@ -865,13 +856,6 @@ export class AdminService {
     // Only a conversion to qca is checked; existing qca Agents keep whatever modelId they were stored with.
     if (patch.kind === "qca" && this.agent(agentId).kind !== "qca") {
       assertQcaSentinel("qca", patch.modelId ?? this.agent(agentId).modelId);
-    }
-    {
-      const current = this.agent(agentId);
-      assertReadOnlyAgentDirectories(
-        patch.readOnly ?? current.readOnly,
-        patch.workspaceDirectories === undefined ? current.workspaceDirectories : agentWorkspaceDirectoriesSchema.parse(patch.workspaceDirectories),
-      );
     }
     if (patch.workspaceDirectories !== undefined) {
       const paths = this.#paths;
