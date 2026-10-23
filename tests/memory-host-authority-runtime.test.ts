@@ -50,7 +50,7 @@ test("M1-f real Dream and observer refuse host Skills and robot push despite hos
     for (const name of ["dream","observer"]) {
       const turns=requests[name]!;
       expect(turns.length).toBeGreaterThanOrEqual(3);
-      const results=turns.at(-1)!.messages.filter(m=>m.role==="tool").map(m=>JSON.parse(String(m.content)) as {status:string});
+      const results=turns.findLast(request => request.purpose !== "completion_confirmation")!.messages.filter(m=>m.role==="tool").map(m=>JSON.parse(String(m.content)) as {status:string});
       expect(results.map(r=>r.status)).toEqual(["failed","failed"]);
       expect(JSON.stringify(turns[0]!.messages)).not.toContain("群机器人推送（robot_push）");
       expect(JSON.stringify(turns[0]!.messages)).not.toContain(join(paths.root,"agents",agent.agentId,"skills"));

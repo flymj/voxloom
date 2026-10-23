@@ -265,8 +265,8 @@ test("a1b with a public origin a file is a {url, filename, mediaType} part on th
   expect(String(parts[1]!.url)).toMatch(/^https:\/\/voxloom\.example\.test\/a2a\/artifacts\/[A-Za-z0-9_-]{43}$/);
   expect(parts[1]!.raw).toBeUndefined();
   expect(parts[2]).toMatchObject({ filename: "voxloom-context.txt", mediaType: "text/plain" });
-  expect(parts[2]!.text).toMatch(/定时任务|scheduled tasks/i);
-  expect(parts[2]!.text).toMatch(/reload/i);
+  expect(parts[2]!.text).not.toMatch(/定时任务|scheduled tasks|reload/i);
+  expect(parts[2]!.text).toContain("接收方可使用自己的授权能力");
 }, 60_000);
 
 test("a1c without one it is a {raw (base64), filename, mediaType} part", async () => {

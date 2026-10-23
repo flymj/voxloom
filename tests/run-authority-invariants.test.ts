@@ -1016,7 +1016,7 @@ describe("R6-2 group routing: reads with the sharer, writes with yourself", () =
     expect(shared).not.toHaveProperty("pluginResources");
     expect(shared.hostGrant).toBeUndefined();
     // No intake of either sender carries a capability source any more.
-    for (const row of w.ledger.listIntake({ limit: 20 })) expect("capabilitySource" in row).toBe(false);
+    for (const row of w.ledger.listIntake({ limit: 20 })) expect(row.capabilitySource).toBeNull();
   });
 
   test("(f) S2: an answer_only group never produces a task and never requests write, for a registered member, an open sender and a shared-plugin group alike", async () => {
