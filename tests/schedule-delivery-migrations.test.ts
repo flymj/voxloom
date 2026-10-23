@@ -133,7 +133,7 @@ describe("scheduled conversation delivery migrations", () => {
 
     const migrated = ledger(path);
     const check = raw(file);
-    expect(check.query("PRAGMA user_version").get()).toEqual({ user_version: 16 });
+    expect(check.query("PRAGMA user_version").get()).toEqual({ user_version: 17 });
     expect(check.query("PRAGMA foreign_key_check").all()).toEqual([]);
     for (const [index, table] of tables.entries()) {
       expect(check.query(`SELECT * FROM ${table}`).all()).toEqual(table === "intake"

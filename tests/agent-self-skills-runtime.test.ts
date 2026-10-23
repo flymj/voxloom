@@ -70,7 +70,7 @@ test("readonly Agent knows its Skill directory, installs for its next Run, and p
     const firstInput = input("install");
     const first = await host.run(firstInput);
     expect({ status: first.status, error: first.errorText }).toEqual({ status: "completed", error: "" });
-    const tools = requests.install!.at(-1)!.messages.filter(item => item.role === "tool").map(item => JSON.parse(String(item.content)));
+    const tools = requests.install!.findLast(request => request.purpose !== "completion_confirmation")!.messages.filter(item => item.role === "tool").map(item => JSON.parse(String(item.content)));
     expect(tools.map(item => item.status)).toEqual(["completed", "completed", "completed"]);
     expect(JSON.stringify(requests.install![0]!.messages)).toContain("host_skills.info");
     expect(JSON.stringify(requests.install![0]!.messages)).not.toContain(join(paths.root, "agents", a.agentId, "skills"));
