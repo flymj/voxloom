@@ -99,6 +99,18 @@ export function commonAgentAwareness(input: AgentAwarenessInput = {}): string {
   ].join("\n");
 }
 
+/**
+ * QA lane (spec §5): the baseline host rules plus the lane's own boundary. No tool entries, skill index,
+ * management or git text: the completion has none of those, and the knowledge facts follow this block.
+ */
+export function answerLaneAwareness(input: { modelId?: string; revision?: number } = {}): string {
+  return [
+    ...baselineRules,
+    "本轮为知识问答直答：没有工具，不能执行操作、读取文件或联网；只根据 Agent 指令、当前对话和下方宿主提供的资料回答。资料里没有的内容直接说明没有，不要猜测，也不要用宿主说明代替被问产品的事实。",
+    ...(input.modelId === undefined ? [] : [`本轮模型：${JSON.stringify(input.modelId)}；Agent 修订：${input.revision ?? "未提供"}。`]),
+  ].join("\n");
+}
+
 export function productSkillNames(): readonly string[] {
   return PRODUCT_SKILL_NAMES;
 }

@@ -48,6 +48,7 @@ import type { RuntimePort } from "./dispatch/dispatcher.ts";
 import { WorkspaceKnowledgeContext } from "./knowledge/context.ts";
 import { KnowLoomBridge } from "./knowledge/knowloom-bridge.ts";
 import { describeBoundKnowloomKbs } from "./knowledge/kb-briefs.ts";
+import { answerFromBoundKnowloomKbs } from "./knowledge/kb-answers.ts";
 import { resolveKnowLoomEndpoint, resolveKnowLoomScopeSources } from "./knowledge/endpoint.ts";
 import { startup as startRunKnowledgeScopes, type RunKnowledgeScopeCoordinator } from "./knowledge/run-knowledge-scope.ts";
 import {
@@ -909,6 +910,8 @@ export class AppHost {
         gitCredentialPolicy: true,
         knowledgeScopes,
         knowloomKbCatalog: (kbIds) => describeBoundKnowloomKbs({ paths, credentials }, kbIds),
+        // QA lane: the host answers from the bound bases itself (every source, answer mode) and the model gets facts, not tools.
+        knowloomKbAnswer: (kbIds, question) => answerFromBoundKnowloomKbs({ paths, credentials }, kbIds, question),
         // M6: group_memory reads and writes the same workspace connections as the dispatcher.
         // `knowloomConnection` is deliberately not passed: the coordinator above is
         // built with the scoped connection resolver, and the account-wide endpoint

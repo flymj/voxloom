@@ -285,3 +285,40 @@ test("ordinary provider errors still reject Chat completion", async () => {
     complete: async () => { throw error; },
   })).rejects.toBe(error);
 });
+
+test("QA lane: the escalation marker is held back from the stream and handed to the escalate hook", async () => {
+  const deltas: string[] = [];
+  const reasons: string[] = [];
+  const answer = await completeBuiltinChat({
+    systemPrompt: "qa", skills: [], cancelled: () => false, onDelta: (delta) => deltas.push(delta), read: () => null,
+    complete: async ({ onDelta }) => { for (const part of ['{"voxloom_', 'escalate":"需要', '修改文件"}']) onDelta(part); return '{"voxloom_escalate":"需要修改文件"}'; },
+    escalate: (value) => { reasons.push(value); },
+  });
+  expect(answer).toBeNull();
+  expect(reasons).toEqual(["需要修改文件"]);
+  expect(deltas).toEqual([]);
+  // A fenced marker is still a marker; an ordinary JSON answer is not.
+  await completeBuiltinChat({
+    systemPrompt: "qa", skills: [], cancelled: () => false, onDelta: () => {}, read: () => null,
+    complete: async () => '```json\n{"voxloom_escalate":"要联网"}\n```', escalate: (value) => { reasons.push(value); },
+  });
+  expect(reasons).toEqual(["需要修改文件", "要联网"]);
+  const plain: string[] = [];
+  const ordinary = await completeBuiltinChat({
+    systemPrompt: "qa", skills: [], cancelled: () => false, onDelta: (delta) => plain.push(delta), read: () => null,
+    complete: async ({ onDelta }) => { onDelta('{"total": 3}'); return '{"total": 3}'; }, escalate: () => { throw new Error("must not escalate"); },
+  });
+  expect(ordinary).toBe('{"total": 3}');
+  expect(plain).toEqual(['{"total": 3}']);
+});
+
+test("without an escalate hook the marker is an invalid document request and the model is asked again", async () => {
+  const prompts: string[] = [];
+  let round = 0;
+  const answer = await completeBuiltinChat({
+    systemPrompt: "chat", skills: [], cancelled: () => false, onDelta: () => {}, read: () => null,
+    complete: async ({ systemPrompt }) => { prompts.push(systemPrompt); return round++ === 0 ? '{"voxloom_escalate":"x"}' : "答案"; },
+  });
+  expect(answer).toBe("答案");
+  expect(prompts[1]).toContain("voxloom_builtin_read_result");
+});

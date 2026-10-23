@@ -99,8 +99,10 @@ for (const [web, platformWeb, effective] of [
     const h = setup({ readOnly: true, bound: false, web, platformWeb });
     await ask(h);
     const run = h.f.runtime.calls[0]!;
-    expect(run.webAccessEnabled).toBe(effective);
+    // The resolution is traced for the conversation; the QA lane itself (a knowledge question here) runs without any tool, web included.
     expect(h.traceOf(run.correlationId).find(step => step.kind === "run.prepared")!.detail).toMatchObject({ web_access: { effective } });
+    expect(run.answerLane).toBeDefined();
+    expect(run.webAccessEnabled).toBe(false);
   });
 }
 

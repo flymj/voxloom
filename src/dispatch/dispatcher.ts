@@ -77,7 +77,8 @@ import { isKnowledgeQuestion } from "../knowledge/intent.ts";
 import { KnowledgeRetriever } from "../knowledge/retriever.ts";
 import { M4_PRE_SESSION_INVALIDATION_MARKER } from "../storage/registry.ts";
 import { resolveSourceEpoch, sourceEpochSources } from "../knowledge/source-epoch.ts";
-import { ForgetEpochChangedError } from "../runtime/runtime-host.ts";
+import { AnswerLaneEscalated, ForgetEpochChangedError } from "../runtime/runtime-host.ts";
+import { isVoxloomProductTurn } from "../runtime/product-turn.ts";
 import { featureEnabled } from "../config/features.ts";
 import { GROUP_SESSION_MAX_PARALLEL_RUNS, groupSessionMode } from "../config/group-session.ts";
 import {
@@ -145,6 +146,52 @@ import {
 
 /** R6-2: why a message took the self-task or the shared read-only route (trace `route.decided`). */
 type RouteReason = "sender_registered" | "sender_provisionable" | "sender_open" | "provision_disabled" | "provision_capped" | "installation_answer_only" | "group_shared_only";
+
+/**
+ * QA lane (spec §4): which execution shape answers this turn. This is never a permission decision — the lane
+ * only picks a direct completion over host-retrieved knowledge instead of the general agent loop, and the
+ * general run stays the fallback (the model escalates with `voxloom_escalate`, or the lane does not apply).
+ */
+export type AnswerLaneDecision =
+  | { lane: "qa" }
+  | { lane: "general"; reason: "push_intent" | "chat_provider" | "room_prompt" | "no_knowledge_bases" | "pending_question" | "file_attachments" | "product_turn" | "not_a_question" };
+
+export function decideAnswerLane(input: {
+  provider: string;
+  pushIntent: boolean;
+  roomPrompt: boolean;
+  knowloomKbs: readonly string[];
+  text: string;
+  pendingQuestion: boolean;
+  files: number;
+}): AnswerLaneDecision {
+  if (input.pushIntent) return { lane: "general", reason: "push_intent" };
+  if (input.provider === "chat") return { lane: "general", reason: "chat_provider" };
+  if (input.roomPrompt) return { lane: "general", reason: "room_prompt" };
+  if (input.knowloomKbs.length === 0) return { lane: "general", reason: "no_knowledge_bases" };
+  if (input.pendingQuestion) return { lane: "general", reason: "pending_question" };
+  if (input.files > 0) return { lane: "general", reason: "file_attachments" };
+  if (isVoxloomProductTurn(input.text)) return { lane: "general", reason: "product_turn" };
+  if (!isKnowledgeQuestion(input.text)) return { lane: "general", reason: "not_a_question" };
+  return { lane: "qa" };
+}
+
+/** Blocks the QA lane keeps: the Agent, the ingress, the conversation and its people. Workspace, tooling, skill and shared-MCP blocks belong to the general run. */
+const ANSWER_LANE_BLOCKS = new Set([
+  "agent_instructions", "ingress_run_policy", "public_read_notice", "public_read_scope", "knowledge",
+  "recent_conversation", "unanswered_requests", "member_settings", "foreground_attachments_note",
+  "conversation_identity", "sender_identity",
+]);
+
+/** The general run's input reduced to the QA lane: read capability, no skills, tools, grants, files or web. */
+export function answerLaneInput(full: GenericRunInput, lane: NonNullable<GenericRunInput["answerLane"]>): GenericRunInput {
+  const input: GenericRunInput = { ...full };
+  delete input.hostGrant; delete input.extraSkillScope; delete input.groupSkillInstall; delete input.externalMcp;
+  delete input.repositoryRoot; delete input.repositories; delete input.defaultRepositoryId;
+  delete input.files; delete input.textGuards; delete input.memory; delete input.pluginResources;
+  const blocks = (full.instructionBlocks ?? []).filter((block) => ANSWER_LANE_BLOCKS.has(block.name));
+  return { ...input, answerLane: lane, requestedCapabilities: ["read"], skills: [], webAccessEnabled: false, instructions: blocks.map((block) => block.text), instructionBlocks: blocks };
+}
 /** Scene G (spec 5.4): the one sentence the read-only shared route adds to its instruction. */
 export const SHARED_READ_GROUP_SENTENCE = "如果用户要求的事情需要写操作或本人身份，请直接说明：请私聊我（点我的头像），我会在私聊里引导你注册并继续。";
 /** The same sentence for a direct chat, where "DM me" would point at the chat the user is already in. */
@@ -1676,8 +1723,7 @@ export class Dispatcher {
             ];
             const instructionBlocks = orderInstructionBlocks(namedBlocks.map((block) => instructionBlock(block.name, block.text)));
             try {
-              const execute = (pluginResources?: import("../executor/plugin-resources.ts").PreparedPluginRunResources) => this.#runtime.run(
-                {
+              const runInput = (pluginResources?: import("../executor/plugin-resources.ts").PreparedPluginRunResources): GenericRunInput => ({
                   correlationId: inbox.inboxId,
                   ...(pluginResources === undefined ? {} : { pluginResources }),
                   ...(publicReadConversation ? {} : chatPushIntent !== null ? {
@@ -1751,8 +1797,8 @@ export class Dispatcher {
                     forgetEpoch: { expected: foreground.epoch, current: () => memoryStore.memory().forgetEpoch() },
                     sessionGuard: (session: ForegroundSessionFacts) => this.#memorySessionGuard(memoryStore, session),
                   }),
-                },
-                {
+              });
+              const runOptions: RuntimeRunOptions = {
                   afterSequence: delivery.afterSequence,
                   onEvent: (envelope) => { modelFailures.observe(String(envelope.type ?? ""), envelope.data); runTrace.runtimeEvent(envelope); },
                   onContextManifest: (manifest) => runTrace.step("context.manifest", "上下文清单", { ...manifest, sessionWindow: { ...manifest.sessionWindow, messageIds: manifest.sessionWindow.messageIds.slice(0, 50) } }),
@@ -1762,9 +1808,24 @@ export class Dispatcher {
                     onStarted: (started: { runtimeSessionId: string; runtimeRunId: string }) => this.#onRuntimeStarted!(inbox.inboxId, started),
                   }),
                   onOutput: async (output) => await delivery.onOutput(output),
-                },
-              );
-              result = event.provider === "chat" && chatPushIntent === null ? await withChatPluginResources(this.#registry, inbox.inboxId, execute) : await execute();
+              };
+              const execute = (pluginResources?: import("../executor/plugin-resources.ts").PreparedPluginRunResources) => this.#runtime.run(runInput(pluginResources), runOptions);
+              // QA lane (spec §4): a knowledge question to an Agent with bound bases is answered directly over the host's
+              // KnowLoom answers; the model may escalate, and then the same message takes the general run below.
+              const laneDecision = decideAnswerLane({
+                provider: event.provider, pushIntent: chatPushIntent !== null, roomPrompt: roomPrompt !== null,
+                knowloomKbs: agent.knowloomKbs, text: event.text, pendingQuestion: hasPendingForegroundQuestion, files: savedFiles?.length ?? 0,
+              });
+              if (assembly === 0) runTrace.step("lane.decided", "已选择回答通道", { lane: laneDecision.lane, ...(laneDecision.lane === "general" ? { reason: laneDecision.reason } : {}), knowloom_kbs: agent.knowloomKbs.length });
+              if (laneDecision.lane === "qa") {
+                try {
+                  result = await this.#runtime.run(answerLaneInput(runInput(), { discloseSources: agent.discloseKnowledgeSources, discloseCodePaths: agent.discloseCodePaths }), runOptions);
+                } catch (error) {
+                  if (!(error instanceof AnswerLaneEscalated)) throw error;
+                  runTrace.step("lane.escalated", "模型请求升级为带工具的运行", { reason: error.reason });
+                }
+              }
+              if (result === undefined) result = event.provider === "chat" && chatPushIntent === null ? await withChatPluginResources(this.#registry, inbox.inboxId, execute) : await execute();
             } catch (error) {
               // L4: a forget landed between assembly and submission; reassemble
               // at most three times, then leave the inbox retryable.

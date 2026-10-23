@@ -1,6 +1,8 @@
 import { PLUGIN_DOCUMENT_MAX_BYTES, PLUGIN_CHAT_MAX_BYTES } from "../skills/plugin-skills.ts";
 /** Completion-only access to immutable builtin documents. This is not a tool executor. */
-const REQUEST_KEY = '"voxloom_builtin_read"';
+/** Reserved JSON keys the host interprets instead of showing: document requests and the QA lane's escalation. */
+const REQUEST_KEYS = ['"voxloom_builtin_read"', '"voxloom_escalate"'] as const;
+const MAX_ESCALATION_REASON_CHARS = 200;
 const MAX_PREFIX_LENGTH = 256;
 const MAX_REQUEST_LENGTH = 8_192;
 const MAX_DOCUMENTS = 4;
@@ -16,6 +18,12 @@ export interface BuiltinChatOptions {
   complete: (request: { systemPrompt: string; round: number; onDelta: (delta: string) => void }) => Promise<string>;
   onDelta: (delta: string) => void;
   cancelled: () => boolean;
+  /**
+   * QA lane: the model answered with `{"voxloom_escalate": "<reason>"}` instead of text. Nothing was streamed;
+   * the hook decides what happens next (the RuntimeHost throws so the dispatcher runs the general path).
+   * Without the hook the marker is an invalid document request and the model is told so.
+   */
+  escalate?: (reason: string) => void;
 }
 
 function protocolInstructions(skills: BuiltinChatOptions["skills"]): string {
@@ -54,8 +62,8 @@ function prefixKind(prefix: string, final = false): PrefixKind {
   if (rest[0] !== "{") return "answer";
   rest = rest.slice(1).replace(/^[ \t\r\n]*/u, "");
   if (!rest) return "pending";
-  if (rest.startsWith(REQUEST_KEY)) return "request";
-  if (!REQUEST_KEY.startsWith(rest)) return "answer";
+  if (REQUEST_KEYS.some((key) => rest.startsWith(key))) return "request";
+  if (!REQUEST_KEYS.some((key) => key.startsWith(rest))) return "answer";
   // A truncated reserved namespace is an internal request failure, while a
   // lone brace or a short, ambiguous ordinary JSON key remains user output.
   return final && rest.startsWith('"voxloom_') ? "request" : "pending";
@@ -118,20 +126,36 @@ function readDocument(options:BuiltinChatOptions,skill:string,path?:string):Prom
   });
 }
 
-async function resolveDocuments(answer: string, options: BuiltinChatOptions, budget: {bytes:number}): Promise<string> {
-  if (answer.length > MAX_REQUEST_LENGTH) return UNAVAILABLE;
+/** The JSON object a reserved request carries, with an optional Markdown JSON fence removed; undefined when it is not one. */
+function requestPayload(answer: string): Record<string, unknown> | undefined {
+  if (answer.length > MAX_REQUEST_LENGTH) return undefined;
   let payload = answer.trim();
   const opening = /^(`{3,}|~{3,})[ \t]*(?:json)?[ \t]*\r?\n/iu.exec(payload);
   if (opening) {
     const marker = opening[1]!;
     payload = payload.slice(opening[0].length);
     const closing = new RegExp(`\\r?\\n${marker[0]}{${marker.length},}[ \\t]*$`, "u").exec(payload);
-    if (!closing) return UNAVAILABLE;
+    if (!closing) return undefined;
     payload = payload.slice(0, closing.index).trim();
   }
   let value: unknown;
-  try { value = JSON.parse(payload); } catch { return UNAVAILABLE; }
-  if (value === null || typeof value !== "object" || Array.isArray(value) ||
+  try { value = JSON.parse(payload); } catch { return undefined; }
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return undefined;
+  return value as Record<string, unknown>;
+}
+
+/** The escalation reason when the whole answer is `{"voxloom_escalate": "<reason>"}`; null otherwise. */
+export function parseEscalation(answer: string): string | null {
+  const value = requestPayload(answer);
+  if (value === undefined || Object.keys(value).length !== 1 || typeof value.voxloom_escalate !== "string") return null;
+  const reason = value.voxloom_escalate.replace(/[\u0000-\u001f\u007f]/gu, " ").replace(/\s+/gu, " ").trim();
+  return reason === "" ? "unspecified" : reason.slice(0, MAX_ESCALATION_REASON_CHARS);
+}
+
+async function resolveDocuments(answer: string, options: BuiltinChatOptions, budget: {bytes:number}): Promise<string> {
+  const value = requestPayload(answer);
+  if (value === undefined) return UNAVAILABLE;
+  if (
     Object.keys(value).length !== 1 || !("voxloom_builtin_read" in value)) return UNAVAILABLE;
   const requests = value.voxloom_builtin_read;
   if (!Array.isArray(requests) || requests.length === 0 || requests.length > MAX_DOCUMENTS) return UNAVAILABLE;
@@ -175,6 +199,8 @@ export async function completeBuiltinChat(options: BuiltinChatOptions): Promise<
     }
     if (options.cancelled() || options.signal?.aborted) return null;
     if (gate.finish(answer) === "answer") return answer;
+    const escalation = parseEscalation(answer);
+    if (escalation !== null && options.escalate !== undefined) { options.escalate(escalation); return null; }
     if (round === MAX_LOAD_ROUNDS) { emit(EXHAUSTED); return EXHAUSTED; }
     const documentContext = await resolveDocuments(answer, options, budget);
     if(options.cancelled() || options.signal?.aborted)return null;

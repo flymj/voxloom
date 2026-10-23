@@ -2107,7 +2107,8 @@ test("R12: a conversation run takes its write tools from the Agent's working dir
       "Build and verify",
       { knowloomKbs: ["kb_9b2a4a05629b4261a31eafce396d7af5"] },
     );
-    fixture.acceptMention("group-a", "event-a", "PZ1 属于哪个 palladium");
+    // A task phrasing: a knowledge question to a KB-bound Agent would take the QA lane (read-only completion) instead.
+    fixture.acceptMention("group-a", "event-a", "把 PZ1 的 palladium 归属写进 README");
 
     await new Dispatcher({ ...fixture.dependencies, paths }).tick(1_000);
 
