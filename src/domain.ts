@@ -7,6 +7,18 @@ import { AgentWorkspaceError, normalizeAgentWorkspaceDirectories } from "./works
 import { MCP_SERVER_ID_PATTERN } from "./config/settings.ts";
 import type { InstallationWebAccess } from "./web/resolve-web-access.ts";
 
+/**
+ * How a conversation installation treats requests. `conversation` and `private_task` decide where an open sender's message
+ * goes; `answer_only` (QA-lane design S2, 2026-10-23) answers every sender on the shared read route: no task, no account,
+ * no login link, read tools only, web off unless the installation turns it on. 「仅问答」 is a property of the conversation,
+ * not of the Agent: the same Agent may code in one group and only answer in another.
+ */
+export type InstallationTaskMode = "conversation" | "private_task" | "answer_only";
+export const INSTALLATION_TASK_MODES = ["conversation", "private_task", "answer_only"] as const;
+export function isInstallationTaskMode(value: unknown): value is InstallationTaskMode {
+  return value === "conversation" || value === "private_task" || value === "answer_only";
+}
+
 export const idSchema = z.string().uuid();
 export const providerSchema = z.enum(["dingtalk", "feishu", "workbench", "pzone", "chat", "board"]);
 
@@ -98,11 +110,6 @@ function foldKnowloomInput(value: unknown): unknown {
     });
   }
   delete record.knowloomKb;
-  // R13: a read-only Agent's default home is read-only too (an explicit read_write entry is rejected by validation).
-  if (record.readOnly === true && (record.workspaceDirectories === undefined
-    || (Array.isArray(record.workspaceDirectories) && record.workspaceDirectories.length === 0))) {
-    record.workspaceDirectories = [{ kind: "home", path: "", access: "read_only", isDefault: true }];
-  }
   return record;
 }
 
@@ -222,8 +229,9 @@ export const agentCreateObjectSchema = z
     workspaceDirectories: agentWorkspaceDirectoriesSchema,
     // Ids of settings `mcpServers` entries this Agent may mount (existence is checked where the write happens).
     mcpServers: agentMcpServersSchema,
-    // R13: a read-only (Q&A) Agent answers from knowledge; it never writes, runs plugin actions or runs tasks.
-    readOnly: z.boolean().default(false),
+    // Deprecated (QA-lane S4, 2026-10-23): 「仅问答」 is the conversation's task mode (`Installation.taskMode: answer_only`),
+    // not an Agent role. The key is still accepted for one release and ignored; the stored definition always reads false.
+    readOnly: z.boolean().optional().transform(() => false),
   })
   .strict();
 
@@ -254,13 +262,6 @@ function validateAgentKindIdentity(
   },
   ctx: z.RefinementCtx,
 ): void {
-  if (value.readOnly && value.workspaceDirectories.some(entry => entry.access !== "read_only")) {
-    ctx.addIssue({
-      code: z.ZodIssueCode.custom,
-      path: ["workspaceDirectories"],
-      message: `${READ_ONLY_AGENT_CODE}: a read-only Agent may only have read_only working directories`,
-    });
-  }
   if (value.a2aPublished && value.kind !== "local") {
     ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["a2aPublished"], message: "only a local Agent may be published over A2A" });
   }
@@ -706,7 +707,7 @@ export interface ConversationInstallation {
   agentRevisionPolicy: "follow_latest" | "pinned";
   pinnedAgentRevision: number | null;
   replyMode: "mention_only" | "adaptive";
-  taskMode: "conversation" | "private_task";
+  taskMode: InstallationTaskMode;
   textGuards: InstallationTextGuards;
   /** `inherit` follows the operator setting; `on`/`off` override it for this conversation. */
   webAccess: InstallationWebAccess;

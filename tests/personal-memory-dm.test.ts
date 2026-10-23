@@ -33,13 +33,14 @@ function world() {
   const f = makeDispatchFixture();
   const root = mkdtempSync(join(tmpdir(), "pm-dm-"));
   dirs.push(root);
-  const first = f.bind("d1", "Agent", "协助。", { conversationKind: "direct" });
-  const current = f.registry.getAgent(first.agentId)!;
-  f.registry.updateAgent(current.agentId, current.revision, { readOnly: true, workspaceDirectories: [{ kind: "home", path: "", access: "read_only", isDefault: true }] });
+  const bound = f.bind("d1", "Agent", "协助。", { conversationKind: "direct" });
+  // 「仅问答」 is the conversation's task mode (S2), not an Agent flag.
+  const first = f.registry.setInstallationTaskMode(bound.installationId, "answer_only", bound.revision);
   const installations = [first];
   for (const id of ["d2", "d3"]) {
     f.registry.discover({ provider: "dingtalk", connectionId: "c1", conversationId: id, conversationKind: "direct", displayName: id, seenAt: 1 });
-    installations.push(f.registry.bindGroup("c1", id, first.agentId, null, {}));
+    const direct = f.registry.bindGroup("c1", id, first.agentId, null, {});
+    installations.push(f.registry.setInstallationTaskMode(direct.installationId, "answer_only", direct.revision));
   }
   const manager = new PersonalMemoryManager(join(root, "personal"));
   managers.push(manager);

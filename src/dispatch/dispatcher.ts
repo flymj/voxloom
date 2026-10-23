@@ -77,7 +77,8 @@ import { isKnowledgeQuestion } from "../knowledge/intent.ts";
 import { KnowledgeRetriever } from "../knowledge/retriever.ts";
 import { M4_PRE_SESSION_INVALIDATION_MARKER } from "../storage/registry.ts";
 import { resolveSourceEpoch, sourceEpochSources } from "../knowledge/source-epoch.ts";
-import { ForgetEpochChangedError } from "../runtime/runtime-host.ts";
+import { AnswerLaneEscalated, ForgetEpochChangedError } from "../runtime/runtime-host.ts";
+import { isVoxloomProductTurn } from "../runtime/product-turn.ts";
 import { featureEnabled } from "../config/features.ts";
 import { GROUP_SESSION_MAX_PARALLEL_RUNS, groupSessionMode } from "../config/group-session.ts";
 import {
@@ -107,7 +108,7 @@ import type { CodingTaskExecutor } from "../coding/task-scheduler.ts";
 import type { CodingTaskRecord } from "../coding/task-model.ts";
 import { IntakeRouter, type CodingRepositorySource } from "./intake-router.ts";
 import { conversationIdentityInstruction, senderIdentityInstruction, serializeUntrustedConversationData } from "./conversation-identity.ts";
-import { recentConversationWindow } from "./conversation-context.ts";
+import { recentConversationWindow, recentTurnsForRetrieval } from "./conversation-context.ts";
 import { InboundMediaError, inboundMediaDiagnostic, inboundMediaFailureHint, type InboundMediaDiagnostic, type InboundMediaStage } from "../media/inbound-media-error.ts";
 import type { QcaDelegateProbe } from "../qca/delegate-roster.ts";
 import { canFrontConversation } from "../qca/remote-agent.ts";
@@ -144,13 +145,62 @@ import {
 } from "../channels/workbench/team.ts";
 
 /** R6-2: why a message took the self-task or the shared read-only route (trace `route.decided`). */
-type RouteReason = "sender_registered" | "sender_provisionable" | "sender_open" | "provision_disabled" | "provision_capped" | "agent_read_only" | "group_shared_only";
+type RouteReason = "sender_registered" | "sender_provisionable" | "sender_open" | "provision_disabled" | "provision_capped" | "installation_answer_only" | "group_shared_only";
+
+/**
+ * QA lane (spec §4): which execution shape answers this turn. This is never a permission decision — the lane
+ * only picks a direct completion over host-retrieved knowledge instead of the general agent loop, and the
+ * general run stays the fallback (the model escalates with `voxloom_escalate`, or the lane does not apply).
+ */
+export type AnswerLaneDecision =
+  | { lane: "qa" }
+  | { lane: "general"; reason: "push_intent" | "chat_provider" | "room_prompt" | "lane_disabled" | "no_knowledge_bases" | "pending_question" | "file_attachments" | "product_turn" | "not_a_question" };
+
+export function decideAnswerLane(input: {
+  provider: string;
+  pushIntent: boolean;
+  roomPrompt: boolean;
+  knowloomKbs: readonly string[];
+  text: string;
+  pendingQuestion: boolean;
+  files: number;
+  /** `runPolicy.qaLane === "never"`: this installation always takes the general run. */
+  laneDisabled?: boolean;
+}): AnswerLaneDecision {
+  if (input.pushIntent) return { lane: "general", reason: "push_intent" };
+  if (input.provider === "chat") return { lane: "general", reason: "chat_provider" };
+  if (input.roomPrompt) return { lane: "general", reason: "room_prompt" };
+  if (input.laneDisabled === true) return { lane: "general", reason: "lane_disabled" };
+  if (input.knowloomKbs.length === 0) return { lane: "general", reason: "no_knowledge_bases" };
+  if (input.pendingQuestion) return { lane: "general", reason: "pending_question" };
+  if (input.files > 0) return { lane: "general", reason: "file_attachments" };
+  if (isVoxloomProductTurn(input.text)) return { lane: "general", reason: "product_turn" };
+  if (!isKnowledgeQuestion(input.text)) return { lane: "general", reason: "not_a_question" };
+  return { lane: "qa" };
+}
+
+/** Blocks the QA lane keeps: the Agent, the ingress, the conversation and its people. Workspace, tooling, skill and shared-MCP blocks belong to the general run. */
+const ANSWER_LANE_BLOCKS = new Set([
+  "agent_instructions", "ingress_run_policy", "public_read_notice", "public_read_scope", "knowledge",
+  "recent_conversation", "unanswered_requests", "member_settings", "memory_sections_slot", "foreground_attachments_note",
+  "conversation_identity", "sender_identity",
+]);
+
+/** The general run's input reduced to the QA lane: read capability, no skills, tools, grants, files or web. Memory (S5) stays: the lane freezes, rechecks and binds it like a Runtime run. */
+export function answerLaneInput(full: GenericRunInput, lane: NonNullable<GenericRunInput["answerLane"]>): GenericRunInput {
+  const input: GenericRunInput = { ...full };
+  delete input.hostGrant; delete input.extraSkillScope; delete input.groupSkillInstall; delete input.externalMcp;
+  delete input.repositoryRoot; delete input.repositories; delete input.defaultRepositoryId;
+  delete input.files; delete input.textGuards; delete input.pluginResources;
+  const blocks = (full.instructionBlocks ?? []).filter((block) => ANSWER_LANE_BLOCKS.has(block.name));
+  return { ...input, answerLane: lane, requestedCapabilities: ["read"], skills: [], webAccessEnabled: false, instructions: blocks.map((block) => block.text), instructionBlocks: blocks };
+}
 /** Scene G (spec 5.4): the one sentence the read-only shared route adds to its instruction. */
 export const SHARED_READ_GROUP_SENTENCE = "如果用户要求的事情需要写操作或本人身份，请直接说明：请私聊我（点我的头像），我会在私聊里引导你注册并继续。";
 /** The same sentence for a direct chat, where "DM me" would point at the chat the user is already in. */
 export const SHARED_READ_DIRECT_SENTENCE = "如果用户要求的事情需要写操作或本人身份，请直接说明：本企业成员私聊机器人即可自动创建帐号，已有密码帐号可发送「关联已有帐号」；之后在这个私聊里就可以直接让我办。";
 /** R13: a read-only Agent never offers registration or a task; this replaces the two sentences above. */
-export const SHARED_READ_AGENT_READ_ONLY_SENTENCE = "这个 Agent 是只读问答 Agent，只回答问题，不执行任务或写操作；用户要求这类事情时直接说明不支持，不要引导用户注册、绑定帐号或私聊。";
+export const SHARED_READ_ANSWER_ONLY_SENTENCE = "本会话为仅问答模式：只回答问题，不执行任务或写操作；用户要求这类事情时直接说明本会话不支持，不要引导用户注册、绑定帐号或私聊。";
 /** The shared MCP of this group is configured but not mounted for this run. */
 export const SHARED_MCP_UNAVAILABLE_SENTENCE = "本群配置的共享工具这次暂不可用（来源帐号的凭据或服务异常），本轮没有挂载它们：不要假装使用过，如实告诉用户并请联系群管理员检查共享配置。";
 const SETUP_HINT =
@@ -566,13 +616,13 @@ export class Dispatcher {
    * asked is occupying that lane while it waits for exactly this reply.
    */
   /** One decision per run, from the operator setting read now and the conversation override. */
-  #resolveRunWebAccess(installation: ConversationInstallation, agentReadOnly = false): WebAccessResolution {
+  #resolveRunWebAccess(installation: ConversationInstallation, answerOnly = false): WebAccessResolution {
     return resolveWebAccess({
       settingsEnabled: this.#webAccessDefault?.() ?? false,
       installation: installation.webAccess,
       hostSupports: true,
       bindingActive: installation.enabled && installation.state === "active",
-      agentReadOnly,
+      answerOnly,
     });
   }
 
@@ -882,8 +932,9 @@ export class Dispatcher {
       // still use the group's shared MCP, mounted into that run); everyone else gets the read-only shared route.
       // R13: a read-only Agent answers everyone — group or direct, member or outsider — on the shared read route: no account, no park,
       // no login link, no task. This is decided before (and instead of) the sender-based routing below.
-      const agentReadOnly = (channelAgent ?? this.#registry.resolveInstallationAgent(installation))?.readOnly === true;
-      const senderProbe = trustedChannel && !agentReadOnly && !sharedOnlyGroup ? decidePrivateTaskIntake({
+      // QA-lane S2/S4: 「仅问答」 is the conversation's task mode; the Agent carries no such role (its readOnly flag is deprecated and ignored).
+      const answerOnly = installation.taskMode === "answer_only";
+      const senderProbe = trustedChannel && !answerOnly && !sharedOnlyGroup ? decidePrivateTaskIntake({
         event: { ...event, messageType: "text", attachments: [], text: event.text.trim() || "[附件]" },
         hostAccountId: this.#privateTaskIntake!.hostAccountId, installationId: installation.installationId,
         agentId: channelAgent!.agentId, agentRevision: channelAgent!.revision, clientId: event.recipientClientId!,
@@ -892,12 +943,12 @@ export class Dispatcher {
       let routeDecision: { route: "self_task" | "shared_read"; reason: RouteReason } | null = null;
       // The sender context the routing probe already obtained (undefined: not asked); reused for the personal memory scope.
       let inspectedSender: ChannelSenderContext | null | undefined;
-      if (agentReadOnly) {
-        routeDecision = { route: "shared_read", reason: "agent_read_only" };
-        trace.step("route.decided", "已确定处理路径", { route: routeDecision.route, reason: routeDecision.reason, publicReadConversation: (trustedChannel || agentReadOnly) && routeDecision.route === "shared_read", agentReadOnly });
+      if (answerOnly) {
+        routeDecision = { route: "shared_read", reason: "installation_answer_only" };
+        trace.step("route.decided", "已确定处理路径", { route: routeDecision.route, reason: routeDecision.reason, publicReadConversation: (trustedChannel || answerOnly) && routeDecision.route === "shared_read", answerOnly });
       } else if (sharedOnlyGroup) {
         routeDecision = { route: "shared_read", reason: "group_shared_only" };
-        trace.step("route.decided", "已确定处理路径", { route: routeDecision.route, reason: routeDecision.reason, publicReadConversation: (trustedChannel || agentReadOnly) && routeDecision.route === "shared_read", agentReadOnly });
+        trace.step("route.decided", "已确定处理路径", { route: routeDecision.route, reason: routeDecision.reason, publicReadConversation: (trustedChannel || answerOnly) && routeDecision.route === "shared_read", answerOnly });
       } else if (trustedChannel) {
         if (privateQuestionReply) routeDecision = { route: "self_task", reason: "sender_registered" };
         // No identity to run as (not mentioned, no corp/connection facts): the message keeps the shared read-only route, which also retains
@@ -912,20 +963,20 @@ export class Dispatcher {
           const canRunAsSelf = reason === "sender_registered" || reason === "sender_provisionable";
           routeDecision = { route: canRunAsSelf ? "self_task" : "shared_read", reason };
         }
-        trace.step("route.decided", "已确定处理路径", { route: routeDecision.route, reason: routeDecision.reason, publicReadConversation: (trustedChannel || agentReadOnly) && routeDecision.route === "shared_read", agentReadOnly });
+        trace.step("route.decided", "已确定处理路径", { route: routeDecision.route, reason: routeDecision.reason, publicReadConversation: (trustedChannel || answerOnly) && routeDecision.route === "shared_read", answerOnly });
       }
       const sharedEntries = (routeDecision?.route === "shared_read" && event.provider === "dingtalk" && event.conversationKind === "group" && event.mentioned
         && installation.state === "active" && installation.enabled
         ? currentSharedEntries(this.#sharedMcp, this.#paths, installation) : [])
         // R13: a read-only Agent's shared layer carries read tools only (writes would need a confirmation it can never ask for).
-        .map((entry) => agentReadOnly ? { ...entry, tools: entry.tools.filter((tool) => tool.access === "read") } : entry)
+        .map((entry) => answerOnly ? { ...entry, tools: entry.tools.filter((tool) => tool.access === "read") } : entry)
         .filter((entry) => entry.tools.length > 0);
       if (trustedChannel && event.provider === "dingtalk" && event.conversationKind === "group" && event.mentioned && installation.state === "active" && installation.enabled
         && this.#sharedMcp?.onFingerprintStale !== undefined && installation.shareSource?.mcp.some((entry) => entry.tools.some((tool) => tool.confirmedLevel !== "read")) === true) {
         const stale = staleSharedServerIds(this.#sharedMcp, this.#paths, installation);
         if (stale.length > 0) { try { this.#sharedMcp.onFingerprintStale(installation, stale); } catch { /* the legacy path still drops the stale entry */ } }
       }
-      const publicReadConversation = (trustedChannel || agentReadOnly || sharedOnlyGroup) && routeDecision?.route === "shared_read";
+      const publicReadConversation = (trustedChannel || answerOnly || sharedOnlyGroup) && routeDecision?.route === "shared_read";
       if (channelConversation && !publicReadConversation) {
         const channelAgent = this.#registry.resolveInstallationAgent(installation);
         if (!installation.enabled || channelAgent === null || !channelAgent.enabled) {
@@ -1428,6 +1479,11 @@ export class Dispatcher {
       }
       let allowedPathLiterals = this.#registry.ensureMessageEffect(inbox.inboxId)
         .allowedPathLiterals;
+      // A Runtime run retrieves from its bound knowledge bases through the run-scoped KnowLoom tools (and the KB briefs the
+      // RuntimeHost injects). The host's own account-wide pre-search would duplicate that retrieval and, when it fails or cannot
+      // resolve a provisioned/user-source ref, inject "暂不可用" next to tools that say to retrieve. Only the tool-free Chat
+      // completion still needs the host to search KnowLoom; local workspace bundles are searched on every path.
+      const hostSearchedKbs = event.provider === "chat" && chatPushIntent === null ? agent.knowloomKbs : [];
       if (run === null || run.status === "running") {
         try {
           if (workspace !== undefined && roomPrompt === null) {
@@ -1441,14 +1497,14 @@ export class Dispatcher {
               knowledgeInstruction = await this.#knowledge.build(
                 workspace,
                 event.text,
-                agent.knowloomKbs,
+                hostSearchedKbs,
                 options,
               );
             } else {
               const context = await this.#knowledge.buildForRun(
                 workspace,
                 event.text,
-                agent.knowloomKbs,
+                hostSearchedKbs,
                 options,
               );
               knowledgeInstruction = context.instruction;
@@ -1525,6 +1581,8 @@ export class Dispatcher {
               workspace, installation, inbox.inboxId, snapshot?.recent,
               sessionScopeId,
             ) : null,
+            // QA lane (S5): the last turns travel with the retrieval question so a follow-up resolves its references.
+            recentTurns: roomPrompt === null ? recentTurnsForRetrieval(workspace, this.#pathPolicy(installation), inbox.inboxId, snapshot?.recent) : [],
             coding: roomPrompt === null ? mainAgentCodingContext(
               workspace,
               this.#pathPolicy(installation),
@@ -1602,7 +1660,7 @@ export class Dispatcher {
         // in the root process only, skill grants for this group installation. The authority is used for resolution only.
         const skillLayers = this.#resolveSkillLayers({ agent, installation, event, publicReadConversation, chatPushIntent: chatPushIntent !== null });
         // One web-access decision per run; it is traced here (effective value and where it came from).
-        const webAccess: WebAccessResolution = chatPushIntent === null ? this.#resolveRunWebAccess(installation, agent.readOnly) : { effective: false, source: "settings" };
+        const webAccess: WebAccessResolution = chatPushIntent === null ? this.#resolveRunWebAccess(installation, answerOnly) : { effective: false, source: "settings" };
         const runCapabilities: readonly RuntimeCapability[] = publicReadConversation ? ["read"] : agentWorkspaceScope?.requestedCapabilities ?? authority.requestedCapabilities;
         const runTrace = trace;
         runTrace.step("run.identity", "运行身份范围", {
@@ -1625,7 +1683,7 @@ export class Dispatcher {
           ingress_policy: { skill_mode: installation.runPolicy?.skillMode ?? "inherit", prompt_configured: !!installation.runPolicy?.extraPrompt.trim() },
           capabilities: runCapabilities,
           workspace: { dirs: agentWorkspaceScope?.directories.length ?? 0, write: runCapabilities.includes("write") },
-          ...(agent.readOnly ? { read_only: true } : {}),
+          ...(answerOnly ? { answer_only: true } : {}),
           shared_skill_refs: skillLayers?.extraSkillScope?.refs.length ?? 0,
           mcp_servers: sharedRun?.serverIds ?? [],
           knowloom_kbs: chatPushIntent === null ? agent.knowloomKbs.length : 0,
@@ -1648,7 +1706,7 @@ export class Dispatcher {
               { name: "agent_instructions", text: agent.instructions },
               ...(chatPushIntent === null && installation.webAccess === "off" ? [{ name: "ingress_web_off", text: INGRESS_WEB_OFF_INSTRUCTION }] : []),
               ...(chatPushIntent === null && runPolicyInstruction(normalizeRunPolicy(installation.runPolicy)) !== null ? [{ name: "ingress_run_policy", text: runPolicyInstruction(normalizeRunPolicy(installation.runPolicy))! }] : []),
-              ...(publicReadConversation ? [{ name: "public_read_notice", text: "当前为共享会话的只读问答：知识库问答和读取已绑定的共享代码仓库不需要注册或绑定个人帐号。你可以使用本轮提供的只读工具核对代码后回答。不得修改文件、运行命令或使用个人插件凭据；需要这些操作时，明确说明本轮具体的能力限制，请用户明确提出使用个人账号的后续请求；不要断言用户没有连接账号。不要将普通知识或代码问题引导到帐号绑定。" }, { name: "public_read_scope", text: sharedOnlyGroup ? "本群为仅共享群：群内消息不会创建个人任务，也不会使用或绑定成员的个人账号能力。仅使用本群已授权的共享 MCP 工具；共享范围不足时在原群说明缺少的能力和需要的授权，不要要求成员注册或绑定，不要静默切换个人帐号或改发私聊，也不要承诺稍后执行。" : agentReadOnly ? SHARED_READ_AGENT_READ_ONLY_SENTENCE : event.conversationKind === "group" ? SHARED_READ_GROUP_SENTENCE : SHARED_READ_DIRECT_SENTENCE }] : []),
+              ...(publicReadConversation ? [{ name: "public_read_notice", text: "当前为共享会话的只读问答：知识库问答和读取已绑定的共享代码仓库不需要注册或绑定个人帐号。你可以使用本轮提供的只读工具核对代码后回答。不得修改文件、运行命令或使用个人插件凭据；需要这些操作时，明确说明本轮具体的能力限制，请用户明确提出使用个人账号的后续请求；不要断言用户没有连接账号。不要将普通知识或代码问题引导到帐号绑定。" }, { name: "public_read_scope", text: sharedOnlyGroup ? "本群为仅共享群：群内消息不会创建个人任务，也不会使用或绑定成员的个人账号能力。仅使用本群已授权的共享 MCP 工具；共享范围不足时在原群说明缺少的能力和需要的授权，不要要求成员注册或绑定，不要静默切换个人帐号或改发私聊，也不要承诺稍后执行。" : answerOnly ? SHARED_READ_ANSWER_ONLY_SENTENCE : event.conversationKind === "group" ? SHARED_READ_GROUP_SENTENCE : SHARED_READ_DIRECT_SENTENCE }] : []),
               ...(agentWorkspaceScope === null ? [] : [{ name: "agent_workspace", text: agentWorkspaceInstruction(agentWorkspaceScope, { gitHosts: effectiveGitHosts(this.#paths!), taskId: inbox.inboxId }) }]),
               ...this.#workbenchInstructions(event, agent).map((text) => ({ name: "workbench", text })),
               ...(sharedRun === null ? [] : [{ name: "shared_mcp", text: sharedRun.instruction }]),
@@ -1670,8 +1728,7 @@ export class Dispatcher {
             ];
             const instructionBlocks = orderInstructionBlocks(namedBlocks.map((block) => instructionBlock(block.name, block.text)));
             try {
-              const execute = (pluginResources?: import("../executor/plugin-resources.ts").PreparedPluginRunResources) => this.#runtime.run(
-                {
+              const runInput = (pluginResources?: import("../executor/plugin-resources.ts").PreparedPluginRunResources): GenericRunInput => ({
                   correlationId: inbox.inboxId,
                   ...(pluginResources === undefined ? {} : { pluginResources }),
                   ...(publicReadConversation ? {} : chatPushIntent !== null ? {
@@ -1745,8 +1802,8 @@ export class Dispatcher {
                     forgetEpoch: { expected: foreground.epoch, current: () => memoryStore.memory().forgetEpoch() },
                     sessionGuard: (session: ForegroundSessionFacts) => this.#memorySessionGuard(memoryStore, session),
                   }),
-                },
-                {
+              });
+              const runOptions: RuntimeRunOptions = {
                   afterSequence: delivery.afterSequence,
                   onEvent: (envelope) => { modelFailures.observe(String(envelope.type ?? ""), envelope.data); runTrace.runtimeEvent(envelope); },
                   onContextManifest: (manifest) => runTrace.step("context.manifest", "上下文清单", { ...manifest, sessionWindow: { ...manifest.sessionWindow, messageIds: manifest.sessionWindow.messageIds.slice(0, 50) } }),
@@ -1756,9 +1813,27 @@ export class Dispatcher {
                     onStarted: (started: { runtimeSessionId: string; runtimeRunId: string }) => this.#onRuntimeStarted!(inbox.inboxId, started),
                   }),
                   onOutput: async (output) => await delivery.onOutput(output),
-                },
-              );
-              result = event.provider === "chat" && chatPushIntent === null ? await withChatPluginResources(this.#registry, inbox.inboxId, execute) : await execute();
+              };
+              const execute = (pluginResources?: import("../executor/plugin-resources.ts").PreparedPluginRunResources) => this.#runtime.run(runInput(pluginResources), runOptions);
+              // QA lane (spec §4): a knowledge question to an Agent with bound bases is answered directly over the host's
+              // KnowLoom answers; the model may escalate, and then the same message takes the general run below.
+              const laneDecision = decideAnswerLane({
+                provider: event.provider, pushIntent: chatPushIntent !== null, roomPrompt: roomPrompt !== null,
+                knowloomKbs: agent.knowloomKbs, text: event.text, pendingQuestion: hasPendingForegroundQuestion, files: savedFiles?.length ?? 0,
+                laneDisabled: normalizeRunPolicy(installation.runPolicy).qaLane === "never",
+              });
+              if (assembly === 0) runTrace.step("lane.decided", "已选择回答通道", { lane: laneDecision.lane, ...(laneDecision.lane === "general" ? { reason: laneDecision.reason } : {}), knowloom_kbs: agent.knowloomKbs.length });
+              if (laneDecision.lane === "qa") {
+                try {
+                  result = await this.#runtime.run(answerLaneInput(runInput(), {
+                    discloseSources: agent.discloseKnowledgeSources, discloseCodePaths: agent.discloseCodePaths, recentTurns: foreground.recentTurns,
+                  }), runOptions);
+                } catch (error) {
+                  if (!(error instanceof AnswerLaneEscalated)) throw error;
+                  runTrace.step("lane.escalated", "模型请求升级为带工具的运行", { reason: error.reason });
+                }
+              }
+              if (result === undefined) result = event.provider === "chat" && chatPushIntent === null ? await withChatPluginResources(this.#registry, inbox.inboxId, execute) : await execute();
             } catch (error) {
               // L4: a forget landed between assembly and submission; reassemble
               // at most three times, then leave the inbox retryable.

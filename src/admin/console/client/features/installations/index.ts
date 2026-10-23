@@ -251,9 +251,10 @@ export function createInstallationsPage(ctx: FeatureContext): FeaturePage {
       if (!mine || !latest) { await ctx.dialogs.ask("查看差异", "这个会话的绑定已在别处被移除。载入最新后列表会更新。", [["ok", "知道了"]] as const, "ok"); return; }
       const label = (i: Installation) => ({
         Agent: agentName(i.agentId), 状态: STATE_TEXT[i.state], 修订策略: i.agentRevisionPolicy === "pinned" ? `固定修订 ${i.pinnedAgentRevision}` : "跟随最新",
-        回复方式: i.replyMode === "adaptive" ? "自适应回复" : "仅提及时回复", 任务模式: i.taskMode === "private_task" ? "私有任务" : "普通对话", 网页访问: ({ inherit: "跟随平台设置", on: "开启", off: "关闭" } as const)[i.webAccess],
+        回复方式: i.replyMode === "adaptive" ? "自适应回复" : "仅提及时回复", 任务模式: ({ conversation: "普通对话", private_task: "私有任务", answer_only: "仅问答" } as const)[i.taskMode], 网页访问: ({ inherit: "跟随平台设置", on: "开启", off: "关闭" } as const)[i.webAccess],
         接入附加指令: i.runPolicy?.extraPrompt || "无",
         接入技能范围: i.runPolicy?.skillMode === "none" ? "禁用自定义技能" : i.runPolicy?.skillMode === "selected" ? "仅使用：" + i.runPolicy.skills.join("、") : "继承现有技能",
+        问答通道: i.runPolicy?.qaLane === "never" ? "关闭" : "自动",
         ...(featureOn("group-memory") ? { 梦境时刻: i.dreamTimeOverride ?? "继承" } : {}),
       } as Record<string, string>);
       const before = label(mine), after = label(latest);

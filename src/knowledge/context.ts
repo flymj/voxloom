@@ -267,6 +267,30 @@ function stripProvenance(line: string): string {
     .replace(/[ \t]{2,}/gu, " ");
 }
 
+const ANSWER_FACTS_MAX_CHARS = 48_000;
+const ANSWER_FACTS_MIN_PER_SECTION = 2_000;
+
+/**
+ * QA lane (spec §5): the host's synthesised KnowLoom answers, one per bound base, as the run's facts block.
+ * The same guard and provenance projection as the search-hit path apply; the total is budgeted and the
+ * budget is shared evenly across the bases that answered. No answer at all renders the explicit
+ * "unavailable" (retrieval failed) or "insufficient" (nothing found) notice instead of silence.
+ */
+export function renderKnowloomAnswerFacts(input: {
+  answers: readonly string[];
+  unavailable: boolean;
+  discloseSources?: boolean;
+  discloseCodePaths?: boolean;
+  maxChars?: number;
+}): string {
+  const project = input.discloseSources === true ? permissiveFacts : internalFacts;
+  const sections = input.answers.map((answer) => project(answer)).filter((facts): facts is string => facts !== null);
+  if (sections.length === 0) return input.unavailable ? UNAVAILABLE : NO_EVIDENCE;
+  const perSection = Math.max(ANSWER_FACTS_MIN_PER_SECTION, Math.floor((input.maxChars ?? ANSWER_FACTS_MAX_CHARS) / sections.length));
+  const guard = `${input.discloseSources === true ? PERMISSIVE_GUARD : GUARD}${input.discloseCodePaths === true ? `\n${PATH_DISCLOSURE_GUARD}` : ""}`;
+  return `${guard}\n\n${sections.map((section) => section.length > perSection ? section.slice(0, perSection) : section).join("\n\n---\n\n")}`;
+}
+
 export class WorkspaceKnowledgeContext implements KnowledgeContextPort {
   readonly #factory: KnowledgeRetrieverFactory;
   readonly #knowloom: KnowloomSearcher | null;

@@ -59,7 +59,8 @@ test("isolated chat ignores filesystem authority and MCP, even when the model re
     expect(messages).toHaveLength(2);
     expect(messages[0]!.role).toBe("system");
     expect(messages[0]!.content).toStartWith("Agent instructions\n\nExplicit Room context\n\n");
-    expect(messages[0]!.content).toContain("voxloom_builtin_read");
+    expect(messages[0]!.content).not.toContain("voxloom_builtin_read");
+    expect(messages[0]!.content).not.toContain("voxloom-product-guide");
     expect(messages[0]!.content).toContain("本轮管理工具入口：无");
     expect(messages[0]!.content).not.toContain("private-kb");
     expect(messages[0]!.content).not.toContain(input.repositoryRoot);

@@ -1,7 +1,7 @@
 /** The per-conversation switch. `inherit` follows the operator setting (settings.json `webAccessEnabled`). */
 export type InstallationWebAccess = "inherit" | "on" | "off";
 
-export type WebAccessSource = "installation" | "settings" | "host_unsupported" | "binding_inactive" | "agent_read_only";
+export type WebAccessSource = "installation" | "settings" | "host_unsupported" | "binding_inactive" | "installation_answer_only";
 
 export interface WebAccessResolution {
   effective: boolean;
@@ -23,14 +23,14 @@ export function resolveWebAccess(input: {
   installation: InstallationWebAccess | null;
   hostSupports: boolean;
   bindingActive: boolean;
-  /** R13: the Agent is a read-only Q&A Agent: `inherit` (and no installation) resolve to off; an installation `on` still wins. */
-  agentReadOnly?: boolean | undefined;
+  /** The run only answers (installation `taskMode: answer_only`, or the deprecated Agent readOnly flag): `inherit` (and no installation) resolve to off; an installation `on` still wins. */
+  answerOnly?: boolean | undefined;
 }): WebAccessResolution {
   if (!input.bindingActive) return { effective: false, source: "binding_inactive" };
   if (!input.hostSupports) return { effective: false, source: "host_unsupported" };
   if (input.installation === "on" || input.installation === "off") {
     return { effective: input.installation === "on", source: "installation" };
   }
-  if (input.agentReadOnly === true) return { effective: false, source: "agent_read_only" };
+  if (input.answerOnly === true) return { effective: false, source: "installation_answer_only" };
   return { effective: input.settingsEnabled, source: "settings" };
 }

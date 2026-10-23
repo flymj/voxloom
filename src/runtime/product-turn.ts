@@ -1,0 +1,55 @@
+/**
+ * Whether this user message is asking about VoxLoom itself.
+ * Ordinary questions about a bound knowledge base stay off this path.
+ *
+ * The product surface covers four areas the builtin skills document: the host
+ * by name, schedules and reminders, skill management, and connected accounts or
+ * plugins. A miss here withholds those documents for the turn, so the patterns
+ * lean towards recall for request-shaped messages while leaving domain
+ * questions ("定时器电路", "Jenkins 的插件") alone.
+ */
+const PRODUCT_NAME = /(?<![\p{L}\p{N}_])voxloom(?![\p{L}\p{N}_])/iu;
+
+/** Services VoxLoom connects to through its own account or plugin flows. */
+const CONNECTED_SERVICE = "(?:github|gitlab|gerrit|dingtalk|钉钉|acode|gh|codeup)";
+
+const PRODUCT_OPERATIONS: readonly RegExp[] = [
+  // Schedules and reminders.
+  /定时任务|定时计划|周期任务|周期执行|定时提醒|计划任务/,
+  /(?:设置|创建|配置|添加|取消|删除|暂停|安排|新建|查看|列出).{0,6}(?:定时|提醒|周期)/,
+  /定时.{0,6}(?:任务|计划|执行|提醒|发送|推送)/,
+  /提醒我|给我(?:发|推送)(?:一[个条下])?提醒/,
+  /每(?:天|日|周|星期|月|小时|分钟|隔|个工作日|工作日)[^，。,.!？?]{0,16}(?:提醒|发送|发|推送|汇总|总结|通知|生成|同步|播报|报告|统计|整理)(?:一[下份条])?(?:给我|我)?/,
+  /(?:安排|设置|新建).{0,4}(?:任务|提醒)/,
+  /\b(?:schedule|scheduled|reschedule|cron|remind(?:er)?s?|recurring)\b/iu,
+  /\b(?:every|each)\s+(?:day|morning|evening|night|week|weekday|month|hour|monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b/iu,
+  /\b(?:daily|weekly|monthly|hourly)\s+(?:digest|report|summary|reminder|check|sync|run|update|brief)\b/iu,
+  // Skills.
+  /(?:安装|启用|停用|卸载|重载|reload|装|管理|查看|列出)(?:一[个下])?(?:哪些)?技能/iu,
+  /技能(?:怎么|如何|的)?(?:安装|启用|停用|卸载|管理|列表|加载)/,
+  /内置技能|自我管理|host_skills|agent_self|skill\.load/iu,
+  /\breload\b/iu,
+  /\b(?:install|enable|disable|uninstall|manage|list|load)\s+(?:a\s+|the\s+|my\s+|some\s+)?(?:plugins?|skills?|schedules?|tasks?)\b/iu,
+  // Accounts and plugins.
+  /关联已有帐号|关联已有账号/,
+  /(?:绑定|关联|连接|接入|授权|登录)(?:一[个下])?(?:我的)?\s*(?:钉钉|帐号|账号|账户)/,
+  /(?:钉钉|帐号|账号|账户)(?:怎么|如何)?(?:绑定|关联|连接|接入|授权|登录)/,
+  new RegExp(`(?:绑定|关联|连接|接入|授权|登录|配置)\\s*${CONNECTED_SERVICE}`, "iu"),
+  new RegExp(`${CONNECTED_SERVICE}\\s*(?:账号|帐号|账户|插件|连接|授权|绑定|接入|登录)`, "iu"),
+  new RegExp(`\\b(?:connect(?:ed|ing)?|link(?:ed)?|bind|authori[sz]e|log\\s*in\\s+to)\\b[^.?!]{0,40}\\b(?:${CONNECTED_SERVICE}|accounts?)\\b`, "iu"),
+  new RegExp(`\\b(?:${CONNECTED_SERVICE})\\b[^.?!]{0,40}\\b(?:connected|connection|account|plugin|token|credentials?|authori[sz]ation)\\b`, "iu"),
+  /\b(?:connected|linked)\s+accounts?\b|\bmy\s+accounts?\b/iu,
+  /(?:安装|启用|停用|卸载|连接|配置|管理|查看)(?:一[个下])?(?:哪些)?插件/,
+  /插件(?:怎么|如何)?(?:安装|启用|连接|配置|管理|列表)/,
+  // Capabilities of this Agent.
+  /你(?:能|可以|会)(?:做|干|帮我做|帮我干)?(?:什么|哪些|啥)/,
+  /你有(?:哪些|什么)(?:能力|功能|技能)/,
+  /\bwhat\s+can\s+you\s+do\b|\bwhat\s+(?:are\s+)?you(?:r)?\s+(?:capabilit|abilit|skills|features)/iu,
+];
+
+export function isVoxloomProductTurn(message: string): boolean {
+  const text = message.normalize("NFKC").trim();
+  if (text === "") return false;
+  if (PRODUCT_NAME.test(text)) return true;
+  return PRODUCT_OPERATIONS.some((pattern) => pattern.test(text));
+}

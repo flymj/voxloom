@@ -931,7 +931,7 @@ describe("R6-2 group routing: reads with the sharer, writes with yourself", () =
     expect("delegation" in resolved).toBe(false);
     // the dispatcher's trace names the route
     const routed = w.groupTrace(sent.inboxId).find(step => step.kind === "route.decided");
-    expect(routed?.detail).toMatchObject({ route: "self_task", reason: "sender_registered", publicReadConversation: false, agentReadOnly: false });
+    expect(routed?.detail).toMatchObject({ route: "self_task", reason: "sender_registered", publicReadConversation: false, answerOnly: false });
     expect(w.groupTrace(sent.inboxId).map(step => step.kind)).not.toContain("intent.classified");
     // (b) the shared calls: principal = share source (or the host), requester = the member's subject
     const grant = w.dispatches[0]!.mcp!;
@@ -979,7 +979,7 @@ describe("R6-2 group routing: reads with the sharer, writes with yourself", () =
     expect(run.requestedCapabilities).toEqual(["read"]);
     expect(run.hostGrant).toBeUndefined();
     expect(run.instructions.join("\n")).toContain("请私聊我（点我的头像），我会在私聊里引导你注册并继续。");
-    expect(w.groupTrace(sent.inboxId).find(step => step.kind === "route.decided")?.detail).toMatchObject({ route: "shared_read", reason: "sender_open", publicReadConversation: true, agentReadOnly: false });
+    expect(w.groupTrace(sent.inboxId).find(step => step.kind === "route.decided")?.detail).toMatchObject({ route: "shared_read", reason: "sender_open", publicReadConversation: true, answerOnly: false });
   });
 
   test("(d2) an open sender's shared MCP calls are routed to the shared identity in the group-run trace, and a write waits for the in-group confirmation", async () => {
@@ -1004,8 +1004,8 @@ describe("R6-2 group routing: reads with the sharer, writes with yourself", () =
     const registered = await w.send("m1", "查 CI", REGISTERED_STAFF);
     const open = await w.send("m2", "查 CI", OPEN_STAFF);
     await eventually(w, () => w.dispatches.length === 1, "registered member dispatch");
-    expect(w.groupTrace(registered.inboxId).find(step => step.kind === "route.decided")?.detail).toMatchObject({ route: "self_task", reason: "sender_registered", publicReadConversation: false, agentReadOnly: false });
-    expect(w.groupTrace(open.inboxId).find(step => step.kind === "route.decided")?.detail).toMatchObject({ route: "shared_read", reason: "sender_open", publicReadConversation: true, agentReadOnly: false });
+    expect(w.groupTrace(registered.inboxId).find(step => step.kind === "route.decided")?.detail).toMatchObject({ route: "self_task", reason: "sender_registered", publicReadConversation: false, answerOnly: false });
+    expect(w.groupTrace(open.inboxId).find(step => step.kind === "route.decided")?.detail).toMatchObject({ route: "shared_read", reason: "sender_open", publicReadConversation: true, answerOnly: false });
     // One task, the registered member's own; the open sender produced none and the shared run has no personal tool surface at all.
     const rows = taskRows(w);
     expect(rows).toHaveLength(1);
@@ -1019,12 +1019,11 @@ describe("R6-2 group routing: reads with the sharer, writes with yourself", () =
     for (const row of w.ledger.listIntake({ limit: 20 })) expect("capabilitySource" in row).toBe(false);
   });
 
-  test("(f) R13: a read-only Agent never produces a task and never requests write, for a registered member, an open sender and a shared-plugin group alike", async () => {
+  test("(f) S2: an answer_only group never produces a task and never requests write, for a registered member, an open sender and a shared-plugin group alike", async () => {
     const w = await groupSelfRunWorld(cleanups);
     const current = w.f.registry.getInstallation(w.installation.installationId)!;
     const shared = w.f.registry.setInstallationGroupSharing(current.installationId, { mode: "account", sourceAccountId: SHARE_SOURCE, pluginIds: ["a1"] }, current.revision, "operator");
-    const agent = w.f.registry.getAgent(shared.agentId)!;
-    w.f.registry.updateAgent(agent.agentId, agent.revision, { readOnly: true, workspaceDirectories: [{ kind: "home", path: "", access: "read_only", isDefault: true }] });
+    w.f.registry.setInstallationTaskMode(shared.installationId, "answer_only", shared.revision);
     const registered = await w.send("m1", "清空数据", REGISTERED_STAFF);
     const open = await w.send("m2", "清空数据", OPEN_STAFF);
     for (let i = 0; i < 10; i += 1) { await w.coordinator.tick(); await Bun.sleep(10); }
@@ -1037,7 +1036,7 @@ describe("R6-2 group routing: reads with the sharer, writes with yourself", () =
       expect(run).not.toHaveProperty("pluginResources");
     }
     for (const sent of [registered, open]) {
-      expect(w.groupTrace(sent.inboxId).find(step => step.kind === "route.decided")?.detail).toMatchObject({ route: "shared_read", reason: "agent_read_only", publicReadConversation: true, agentReadOnly: true });
+      expect(w.groupTrace(sent.inboxId).find(step => step.kind === "route.decided")?.detail).toMatchObject({ route: "shared_read", reason: "installation_answer_only", publicReadConversation: true, answerOnly: true });
     }
   });
 });

@@ -316,7 +316,7 @@ test("web access is three-state and shows where the effective value comes from",
 test("task mode select shows the current value and sends only the changed value to the dedicated route", async () => {
   const h = await setup(); await h.page.refresh(); await pick(h);
   const select = h.byId("installation-taskMode");
-  expect(select.value).toBe("conversation"); expect(select.options.map((option: TestNode) => option.textContent)).toEqual(["普通对话", "私有任务（发起人身份）"]);
+  expect(select.value).toBe("conversation"); expect(select.options.map((option: TestNode) => option.textContent)).toEqual(["普通对话", "私有任务（发起人身份）", "仅问答（所有人只读直答）"]);
   expect(text(h)).toContain("私有任务模式下，发给 Agent 的请求会成为发起人本人的私有任务，使用发起人自己绑定的工作账号。");
   h.button("保存任务模式").click(); await flush(); expect(writes(h)).toHaveLength(0);
   h.input("installation-taskMode", "private_task", "change"); h.button("保存任务模式").click(); await flush();

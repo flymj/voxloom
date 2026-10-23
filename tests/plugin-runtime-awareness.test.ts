@@ -128,7 +128,7 @@ test("actual tool-free Chat reads trusted prepared installed documents and unpre
   const input={chatIsolation:true,correlationId:"prepared",sessionScopeId:"shared:prepared",workspaceId:"room",instructionRevision:1,requestedCapabilities:["read"] as const,instructions:["Agent"],modelId:"fixture:chat",message:"Read docs"};
   expect((await host.run({...input,pluginResources:resources})).resultText).toBe("prepared answer");
   expect((await host.run({...input,correlationId:"anonymous",sessionScopeId:"shared:anonymous"})).resultText).toBe("core only");
-  expect(prompts[0]).toContain("github:usage");expect(prompts[2]).not.toContain("github:usage");expect(prompts[2]).toContain("voxloom-product-guide");
+  expect(prompts[0]).toContain("github:usage");expect(prompts[2]).not.toContain("github:usage");expect(prompts[2]).not.toContain("voxloom-product-guide");
  }finally{await host?.close();registry.close();await provider.stop(true);}
 },15000);
 

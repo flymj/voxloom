@@ -151,7 +151,7 @@ export function agentWorkspaceRunScope(paths: VoxLoomPaths, agent: WorkspaceAgen
   const repositories = directories.map((directory) => ({
     repositoryId: directory.id,
     rootPath: directory.path,
-    accessMode: directory.access === "read_write" && decision.allowed && agent.readOnly !== true ? "controlled_write" as const : "read_only" as const,
+    accessMode: directory.access === "read_write" && decision.allowed ? "controlled_write" as const : "read_only" as const,
   }));
   const fallback = directories[0]!;
   const primary = directories.find((directory) => directory.isDefault) ?? fallback;

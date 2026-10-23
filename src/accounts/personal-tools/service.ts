@@ -1032,7 +1032,7 @@ export class PersonalToolsService implements PersonalHttpService {
       layer:{installationId:layer.installationId,hostAccountId:layer.hostAccountId,sourceAccountId:layer.sourceAccountId,plugins:new Set(layer.plugins.keys())} };
   }
   #sharedCommandAvailable(tracked: Tracked): boolean {
-    return tracked.input?.readOnly !== true && this.#nativeCli !== null && this.#executor?.mode === "local" && tracked.target !== null && !tracked.target.dedicated;
+    return this.#nativeCli !== null && this.#executor?.mode === "local" && tracked.target !== null && !tracked.target.dedicated;
   }
   async #runSharedCommand(tracked: Tracked, cli: string, argv: string[], context: {signal:AbortSignal;stdinBase64?:string}, prepared?: {bindingId:string;preparation:PluginPreparationFact}): Promise<NativeCliOutcome> {
     const layer = tracked.sharedPlugins;
@@ -1680,10 +1680,10 @@ export class PersonalToolsService implements PersonalHttpService {
       try {
         const settingsEnabled = platformWebAccessEnabled(execution.paths);
         if (inheritedIngress !== null) {
-          webAccess = resolveWebAccess({ settingsEnabled, installation: inheritedIngress.webAccessEnabled ? "on" : "off", hostSupports: true, bindingActive: ingressActive, agentReadOnly: input.readOnly === true });
+          webAccess = resolveWebAccess({ settingsEnabled, installation: inheritedIngress.webAccessEnabled ? "on" : "off", hostSupports: true, bindingActive: ingressActive });
         } else if (request.source.provider === "dingtalk") {
-          webAccess = resolveWebAccess({ settingsEnabled, installation: ingressWeb, hostSupports: true, bindingActive: ingressActive, agentReadOnly: input.readOnly === true });
-        } else webAccess = resolveWebAccess({ settingsEnabled, installation: null, hostSupports: true, bindingActive: true, agentReadOnly: input.readOnly === true });
+          webAccess = resolveWebAccess({ settingsEnabled, installation: ingressWeb, hostSupports: true, bindingActive: ingressActive });
+        } else webAccess = resolveWebAccess({ settingsEnabled, installation: null, hostSupports: true, bindingActive: true });
       } catch (error) {
         // Never silent: the failure is traced, and a run that cannot prove its binding gets no network tools.
         this.#noteFailure(ids, "web_access.error", "网页访问判定失败，本次运行不开放联网", error, "warn");
@@ -1963,7 +1963,7 @@ export class PersonalToolsService implements PersonalHttpService {
     if (this.#revoked(tracked)) return null;
     const request = this.#store.readRequest(principalAccountId(tracked.authority), tracked.requestId);
     const delegation = this.#workbenchDelegation(tracked);
-    const captured=input.readOnly===true?null:this.#store.snapshots().get(tracked.requestId);
+    const captured=this.#store.snapshots().get(tracked.requestId);
     if(captured!==null && tracked.sharedPlugins===null) {
       const transfers=await buildPluginResourceTransfers(captured.entries.map(e=>this.#store.plugins().version(e.ref).pkg));
       const resources=await preparePluginResources({root:join(this.#store.plugins().platformRoot,"plugin-run-resources"),preparationId:tracked.requestId,packages:transfers});
@@ -2071,7 +2071,7 @@ export class PersonalToolsService implements PersonalHttpService {
     }
     // The executor owns the workspace: no admin-side workspace identity or path is sent.
     // extraSkillScope carries parent-side snapshot paths: the executor gets refs through the trusted dispatch record instead.
-    const { workspaceRoot: _root, workspaceId: _id, mcpServers: _mcpServers, readOnly: _readOnly, extraSkillScope: _extraSkills, ...rest } = input;
+    const { workspaceRoot: _root, workspaceId: _id, mcpServers: _mcpServers, extraSkillScope: _extraSkills, ...rest } = input;
     const wire = { ...rest, runRound: tracked.runRound };
     if (tracked.sharedPlugins !== null) wire.knowloomKbs = [];
     if (tracked.runRef === null) {
@@ -2127,7 +2127,6 @@ export class PersonalToolsService implements PersonalHttpService {
             principalAccountId: principalAccountId(tracked.authority), requesterSubjectId: requesterSubject,
             serverIds: [...new Set([...ownIds, ...(basicWeb ? [WEB_ACCESS_SERVER_NAME] : [])])],
             confirmation: this.#mcpConfirmation, ownerAccountId: principalAccountId(tracked.authority),
-            ...(input.readOnly === true ? { readCeiling: true } : {}),
             ...(shared === null ? {} : {
               layers: [{ ownerAccountId: shared.ownerAccountId, principalAccountId: shared.principalAccountId, serverIds: shared.serverIds, restrict: shared.restrict,
                 sourceLabel: shared.sourceLabel, confirmation: this.#sharedConfirmation(shared) }],
@@ -2149,7 +2148,7 @@ export class PersonalToolsService implements PersonalHttpService {
       this.#note(tracked, "run.dispatch", "向执行服务派发运行", { max_wall_seconds: tracked.maxWallSeconds, capabilities: input.requestedCapabilities, model: input.modelId, ...(tracked.sessionKey === null ? {} : { private_session: true }) });
       const nativeBridge = tracked.sharedPlugins === null && this.#nativeBridgeRefusal(principalAccountId(tracked.authority), tracked.target) === null;
       // R13: a read-only Agent is offered no plugin actions at all.
-      const actionIds = input.readOnly === true ? [] : applyLegacyWrapperPolicy(request.policy.actionIds, nativeBridge).filter(id => this.#actionImplemented(id));
+      const actionIds = applyLegacyWrapperPolicy(request.policy.actionIds, nativeBridge).filter(id => this.#actionImplemented(id));
       // Use the captured initiator and policy, never the shared Agent owner or model-supplied input.
       // A refresh may remove routes but cannot acquire a bridge/legacy action missing at dispatch.
       const sharedScope = tracked.sharedPlugins !== null && this.#delegated !== null && this.#sharedCommandAvailable(tracked)

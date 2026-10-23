@@ -3,6 +3,8 @@ import { z } from "zod";
 export const installationRunPolicySchema = z.object({
   extraPrompt: z.string().max(16_000),
   skillMode: z.enum(["inherit", "selected", "none"]),
+  /** QA lane (spec §4): `auto` (default) answers knowledge questions to a KB-bound Agent directly; `never` keeps every message on the general run. */
+  qaLane: z.enum(["auto", "never"]).optional(),
   skills: z.array(z.string().min(1).max(256).refine(name => name === name.trim() && !/[\u0000-\u001f]/u.test(name))).max(256),
 }).strict().superRefine((p, ctx) => {
   if (new Set(p.skills).size !== p.skills.length || (p.skillMode === "selected" ? p.skills.length === 0 : p.skills.length !== 0)) {

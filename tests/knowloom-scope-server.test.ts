@@ -124,6 +124,22 @@ test("catalog is reconstructed from allowed JSON records, never unscoped fields 
   expect(f.calls.every((call) => call.params.arguments.response_format === "json")).toBe(true);
 });
 
+test("catalog keeps a KnowLoom summary and still drops paths and unknown fields", async () => {
+  const f = await fixture({ handler: () => textResult(JSON.stringify({
+    ...catalog(),
+    knowledge_bases: [
+      { ...record("kb_a", "Alpha"), summary: "刻蚀与薄膜的内部规范", path: "SECRET-PATH", unknown: "SECRET-EXTRA" },
+      record("kb_b", "Beta"),
+      record("kb_secret", "SECRET-CATALOG"),
+    ],
+  })) });
+  const result = await reply(await f.tool("list_kbs", { response_format: "json" }));
+  const parsed = JSON.parse(result.result.content[0].text) as { knowledge_bases: Array<Record<string, unknown>> };
+  expect(parsed.knowledge_bases.map((row) => row.kb_id)).toEqual(["kb_a", "kb_b"]);
+  expect(parsed.knowledge_bases[0]).toMatchObject({ name: "Alpha", summary: "刻蚀与薄膜的内部规范" });
+  expect(JSON.stringify(parsed)).not.toContain("SECRET");
+});
+
 test("explicit subset search, query, and document reads forward only validated arguments", async () => {
   const f = await fixture();
   const cases: Array<[string, Record<string, unknown>]> = [

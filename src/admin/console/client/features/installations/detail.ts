@@ -37,7 +37,7 @@ export interface DetailOptions {
 }
 
 const MODE_TEXT = { mention_only: "仅提及时回复", adaptive: "自适应回复" } as const;
-const TASK_TEXT = { conversation: "普通对话", private_task: "私有任务（发起人身份）" } as const;
+const TASK_TEXT = { conversation: "普通对话", private_task: "私有任务（发起人身份）", answer_only: "仅问答（所有人只读直答）" } as const;
 
 /** 当前生效的网页访问: the explicit per-session value, or the platform default when it follows the platform. */
 export function webAccessEffective(item: Pick<Installation, "webAccess">, platform: boolean | null): string {
@@ -131,7 +131,7 @@ export function buildSessionDetail(o: DetailOptions) {
     const reply = select("installation-replyMode", Object.entries(MODE_TEXT), item!.replyMode);
     line("回复方式", reply, "保存回复方式", () => { if (reply.value !== item!.replyMode) o.act("reply-mode", reply.value); });
     const task = select("installation-taskMode", Object.entries(TASK_TEXT), item!.taskMode);
-    line("任务模式", task, "保存任务模式", () => { if (task.value !== item!.taskMode) o.act("task-mode", task.value); }, "私有任务模式下，发给 Agent 的请求会成为发起人本人的私有任务，使用发起人自己绑定的工作账号。");
+    line("任务模式", task, "保存任务模式", () => { if (task.value !== item!.taskMode) o.act("task-mode", task.value); }, "私有任务模式下，发给 Agent 的请求会成为发起人本人的私有任务，使用发起人自己绑定的工作账号。仅问答模式下，所有发送者都只得到基于已绑定知识库和只读工具的回答：不建任务、不建号、不写文件、不用插件；同一个 Agent 在其他会话里仍可正常执行任务。");
     if (o.canManage) box.append(textGuardsBlock());
     return box;
   }

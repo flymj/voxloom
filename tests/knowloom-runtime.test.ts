@@ -33,6 +33,10 @@ test("appends a private KnowLoom tool instruction for bound kbs", () => {
     "Be concise.",
     bound,
   ]);
+  const withBrief = knowloomToolInstruction(["kb_a"], "已绑定知识库\n- 工艺手册");
+  expect(withBrief).toContain("已绑定知识库");
+  expect(withBrief).toContain("工艺手册");
+  expect(knowloomToolInstruction(["kb_a"], "  ")).toBe(bound);
 });
 
 test("KnowLoom MCP config is an enabled HTTP server", () => {

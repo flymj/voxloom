@@ -2,7 +2,7 @@ import { button, check, el, field, input, note, select } from "../../ui/dom.ts";
 import { describeError, drawer, errorBar } from "../../ui/index.ts";
 import { createKbPicker, parseVisibleKbs, type KbPicker } from "../../ui/kb-picker.ts";
 import { servicePortrait } from "./service-profile.ts";
-import { emptyAgentDraft, emptyServiceProfile, KB_QA_INSTRUCTIONS, readOnlyWorkspaceDirectories, validateAgentDraft, type AgentDraft, type AgentPreset, type ModelChoices } from "./model.ts";
+import { emptyAgentDraft, emptyServiceProfile, KB_QA_INSTRUCTIONS, validateAgentDraft, type AgentDraft, type AgentPreset, type ModelChoices } from "./model.ts";
 
 const portraits = [["engineering", "研发协作"], ["project", "项目协作"], ["research", "资料研究"], ["panda", "熊猫"], ["fox", "狐狸"], ["cat", "猫咪"], ["robot", "机器人"]] as const;
 type Portrait = typeof portraits[number][0];
@@ -46,7 +46,7 @@ export function openCreateAgentDrawer(options: {
   model.addEventListener("change", () => { draft.modelId = model.value; });
   manual.addEventListener("input", () => { draft.modelId = manual.value.trim(); });
   paintModels();
-  // R13 presets: 「通用」 is the plain Agent; 「知识库问答」 is a read-only Agent bound to knowledge bases, with an editable instruction template.
+  // Presets: 「通用」 is the plain Agent; 「知识库问答」 binds knowledge bases and applies an editable instruction template. Whether a conversation only answers is its task mode (「仅问答」), not an Agent role.
   let preset: AgentPreset = "general";
   const presetSelect = select("create-preset", [["general", "通用"], ["kb", "知识库问答"]], preset);
   const presetNote = note("", "hint");
@@ -82,10 +82,8 @@ export function openCreateAgentDrawer(options: {
     if (next === "kb" && instructions.value.trim() === "") { instructions.value = KB_QA_INSTRUCTIONS; draft.instructions = KB_QA_INSTRUCTIONS; }
     if (next === "general" && instructions.value.trim() === KB_QA_INSTRUCTIONS) { instructions.value = ""; draft.instructions = ""; }
     preset = next;
-    draft.readOnly = next === "kb";
-    draft.workspaceDirectories = next === "kb" ? readOnlyWorkspaceDirectories(draft.workspaceDirectories) : draft.workspaceDirectories.map(entry => ({ ...entry, access: "read_write" as const }));
     kbSection.hidden = next !== "kb";
-    presetNote.textContent = next === "kb" ? "只读问答 Agent：只根据已绑定的知识库回答，不执行任务，不写文件，不使用插件，默认不联网。" : "";
+    presetNote.textContent = next === "kb" ? "知识库问答 Agent：绑定知识库并使用问答指令模板。知识问题会直接按资料作答；要让某个群或私聊只答不干，在该会话的任务模式里选择「仅问答」。" : "";
     presetNote.hidden = !presetNote.textContent;
     if (next === "kb") void loadKbs();
   });

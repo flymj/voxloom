@@ -121,8 +121,8 @@ const HELP = `Usage:
   voxloom [--data-dir PATH] plugin enable ID --version VERSION --expected-revision N [--json]
   voxloom [--data-dir PATH] plugin disable|remove ID --expected-revision N [--json]
   voxloom [--data-dir PATH] init [--json]
-  voxloom [--data-dir PATH] agent add --name NAME --model MODEL [--read-only] [--preset kb|general] [--instructions TEXT] [--thinking-effort auto|none|minimal|low|medium|high|xhigh|max|ultra|default] [--knowloom-kb KB[,KB...]] [--mcp-server ID[,ID...]|none] [--dream-time HH:mm|none] [--memory-model MODEL|none] [--disclose-knowledge-sources true|false] [--disclose-code-paths true|false] [limits] [--json]
-  voxloom [--data-dir PATH] agent add|update ... [--read-only|--no-read-only]  # a read-only Agent only answers questions (every sender, group or direct): no tasks, no writes, no plugin actions, MCP read tools only, web off unless the conversation turns it on; all working directories must be read_only (lowered automatically). --preset kb = --read-only + the 「知识库问答」 instruction template (use with --knowloom-kb)
+  voxloom [--data-dir PATH] agent add --name NAME --model MODEL [--preset kb|general] [--instructions TEXT] [--thinking-effort auto|none|minimal|low|medium|high|xhigh|max|ultra|default] [--knowloom-kb KB[,KB...]] [--mcp-server ID[,ID...]|none] [--dream-time HH:mm|none] [--memory-model MODEL|none] [--disclose-knowledge-sources true|false] [--disclose-code-paths true|false] [limits] [--json]
+  voxloom [--data-dir PATH] agent add|update ... [--read-only|--no-read-only]  # DEPRECATED and ignored (accepted for one release): 「仅问答」 is the conversation's task mode, see installation task-mode --mode answer_only. --preset kb = the 「知识库问答」 instruction template (use with --knowloom-kb); knowledge questions are answered on the QA lane
   voxloom [--data-dir PATH] agent list|show|update|enable|disable [options] [--skills NAME[,NAME...]] [--json]
   voxloom [--data-dir PATH] agent update --agent ID --expected-revision N [config options] [--ack KEY ...] [--dry-run] [--json]  # changes that widen capabilities (new KB/skill/MCP server, wider PZone, a2a publish, model, higher effort/limits, ...) need each key acknowledged with --ack; without it a preview is printed with the exact --ack flags, nothing is written, exit 3; --dry-run only previews (exit 0)
   voxloom [--data-dir PATH] agent revisions ID [--limit N] [--json]  # revision history, newest first: revision, time, source (CLI/console/assistant/restore), changed keys
@@ -177,6 +177,7 @@ const HELP = `Usage:
   voxloom [--data-dir PATH] conversation memory-steward add|remove|list --installation ID [--actor ID] [--json]
   voxloom [--data-dir PATH] conversation memory-prompts --installation ID [--mode immediate|digest|off] [--json]
   voxloom [--data-dir PATH] installation pause|resume|rebind|unbind [options] [--json]
+  voxloom [--data-dir PATH] installation task-mode --installation ID --mode conversation|private_task|answer_only --expected-revision N [--json]  # answer_only: every sender (member or outsider, group or DM) gets a read-only answer from the bound knowledge bases and read tools; no task, no account, no login link, web off unless the installation turns it on
   voxloom [--data-dir PATH] installation web-access --installation ID --mode inherit|on|off --expected-revision N [--json]  # web_search/web_fetch (VoxLoom Web) for this conversation and the routines it owns; inherit follows the platform setting (--enabled true|false is accepted as on|off)
   voxloom [--data-dir PATH] installation shared-mcp-audit --installation ID [--json]  # latest 20 group-shared write calls: confirmation requests, decisions, upstream results
   voxloom [--data-dir PATH] installation group-sharing --installation ID --mode none|mcp|mcp_shared_only|account [--source ACCOUNT_ID] [--plugins a1,dws] --expected-revision N [--ack] [--json]  # how a DingTalk group shares capabilities: none, selected MCP tools (source = an account's MCP scope; omit for the platform's), or an account's installed plugins; the source account sees it and can withdraw; adding a source or plugin needs --ack (preview printed, nothing written, exit 2 otherwise); narrowing and none are direct
@@ -336,8 +337,10 @@ const AGENT_CONFIG_OPTIONS = [
   "--preset",
 ] as const;
 
-// R13 flags of `agent add|update`: --read-only / --no-read-only (and the --preset kb template, which implies --read-only).
+// Deprecated flags of `agent add|update` (QA-lane S4): accepted for one release, ignored, and answered with a hint.
+// 「仅问答」 is the conversation's task mode (`installation task-mode --mode answer_only`); --preset kb is the instruction template only.
 const AGENT_READ_ONLY_FLAGS = ["--read-only", "--no-read-only"] as const;
+const READ_ONLY_FLAG_DEPRECATED = "--read-only / --no-read-only 已弃用且被忽略：只回答、不执行任务是会话的任务模式，请使用 `voxloom installation task-mode --installation ID --mode answer_only --expected-revision N`。\n";
 function agentReadOnlyFlag(options: ParsedOptions): boolean | undefined {
   const on = options.flags.has("--read-only"), off = options.flags.has("--no-read-only");
   if (on && off) throw new Error("--read-only and --no-read-only cannot be used together");
@@ -621,8 +624,7 @@ async function agentCommand(
       modelId: required(options, "--model"),
     };
     const preset = agentPreset(options);
-    const readOnly = agentReadOnlyFlag(options) ?? (preset === "kb" ? true : undefined);
-    if (readOnly === true) input.readOnly = true;
+    const deprecatedFlag = agentReadOnlyFlag(options) !== undefined;
     // --preset kb applies the 「知识库问答」 template unless --instructions says otherwise.
     const instructions = options.values.get("--instructions") ?? (preset === "kb" ? KB_QA_INSTRUCTIONS : undefined);
     if (instructions !== undefined) input.instructions = instructions;
@@ -641,6 +643,7 @@ async function agentCommand(
     return success(
       admin.createAgent(input),
       json,
+      deprecatedFlag ? READ_ONLY_FLAG_DEPRECATED : "",
     );
   }
   if (action === "list") {
@@ -669,15 +672,9 @@ async function agentCommand(
       ...AGENT_CONFIG_OPTIONS,
     ], ["--dry-run", ...AGENT_READ_ONLY_FLAGS]);
     const patch: Partial<AgentCreateInput> = {};
-    if (options.values.has("--preset")) throw new Error("--preset applies to agent add only; use --read-only on update");
-    const updateReadOnly = agentReadOnlyFlag(options);
-    if (updateReadOnly !== undefined) {
-      patch.readOnly = updateReadOnly;
-      // Turning read-only on lowers every working directory to read_only in the same write (unless the caller gave the full list).
-      if (updateReadOnly && !options.values.has("--workspace-dirs")) {
-        patch.workspaceDirectories = admin.agent(required(options, "--agent")).workspaceDirectories.map((entry) => ({ ...entry, access: "read_only" as const }));
-      }
-    }
+    if (options.values.has("--preset")) throw new Error("--preset applies to agent add only");
+    const deprecatedFlag = agentReadOnlyFlag(options) !== undefined;
+    const deprecation = deprecatedFlag ? READ_ONLY_FLAG_DEPRECATED : "";
     if (options.values.has("--skills")) {
       const names = (options.values.get("--skills") ?? "").split(",").map((name) => name.trim()).filter(Boolean);
       patch.skills = admin.resolveAgentSkills(required(options, "--agent"), names);
@@ -715,6 +712,8 @@ async function agentCommand(
     const expectedRevision = integer(options, "--expected-revision")!;
     if (Object.keys(patch).length === 0) {
       if (dryRun) return dryRunResult(previewOf([], acks), json);
+      // Only the deprecated flag was given: nothing to write; answer with the current definition and the hint.
+      if (deprecatedFlag) return success(admin.agent(agentId), json, deprecation);
       return success(admin.updateAgent(agentId, expectedRevision, patch), json);
     }
     const { items } = admin.classifyAgentPatch(agentId, patch);
@@ -726,6 +725,7 @@ async function agentCommand(
       return success(
         admin.updateAgentConfirmed({ agentId, expectedRevision, patch, acknowledged: acks, actor: "cli" }).agent,
         json,
+        deprecation,
       );
     } catch (error) {
       if (error instanceof AdminConfirmationRequiredError) {
@@ -2365,6 +2365,12 @@ async function installationCommand(
       expectedRevision,
     );
     return success(result, json);
+  }
+  if (action === "task-mode") {
+    const options = parseOptions(args.slice(1), ["--installation", "--mode", "--expected-revision"]);
+    const mode = options.values.get("--mode");
+    if (mode !== "conversation" && mode !== "private_task" && mode !== "answer_only") throw new Error("--mode must be conversation, private_task or answer_only");
+    return success(admin.setInstallationTaskMode(required(options, "--installation"), mode, integer(options, "--expected-revision")!), json);
   }
   if (action === "web-access") {
     const options = parseOptions(args.slice(1), [

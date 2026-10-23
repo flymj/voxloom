@@ -988,7 +988,7 @@ export class WorkbenchAdapter implements ChannelAdapter, WorkbenchCollaboration 
     const installation = this.#registry.findInstallation("workbench", connectionId, conversationId);
     if (installation === null) throw new AccountHttpError(404, "not_found", "Not found.");
     const body = await readAccountJson(request) as { taskMode?: unknown; expectedRevision?: unknown };
-    const mode = body.taskMode === "conversation" || body.taskMode === "private_task" ? body.taskMode : null;
+    const mode = body.taskMode === "conversation" || body.taskMode === "private_task" || body.taskMode === "answer_only" ? body.taskMode : null;
     if (mode === null || typeof body.expectedRevision !== "number" || !Number.isSafeInteger(body.expectedRevision)) {
       throw new AccountHttpError(400, "invalid_request", "taskMode and expectedRevision are required.");
     }
@@ -1018,7 +1018,7 @@ export class WorkbenchAdapter implements ChannelAdapter, WorkbenchCollaboration 
   #threadSummary(connectionId: string, agentId: string): {
     conversationId: string;
     installationId: string | null;
-    taskMode: "conversation" | "private_task";
+    taskMode: "conversation" | "private_task" | "answer_only";
     installationRevision: number | null;
     lastMessage: { text: string; direction: string; occurredAt: number } | null;
   } {
@@ -1111,7 +1111,7 @@ export class WorkbenchAdapter implements ChannelAdapter, WorkbenchCollaboration 
       displayName: string;
       conversationId: string;
       installationId: string | null;
-      taskMode: "conversation" | "private_task";
+      taskMode: "conversation" | "private_task" | "answer_only";
       installationRevision: number | null;
       lastMessage: { text: string; direction: string; occurredAt: number } | null;
       workspace: WorkbenchWorkspaceView;
@@ -1150,7 +1150,7 @@ export class WorkbenchAdapter implements ChannelAdapter, WorkbenchCollaboration 
     conversationId: string;
     installationId: string;
     messages: WorkbenchStoredMessage[];
-    taskMode: "conversation" | "private_task";
+    taskMode: "conversation" | "private_task" | "answer_only";
     installationRevision: number;
     busy: WorkbenchLiveState["busy"];
     task: WorkbenchLiveState["task"];

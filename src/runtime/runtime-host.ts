@@ -42,7 +42,8 @@ import { RoutineBroker, routineInstruction } from "../automation/routine-broker.
 import { createRoutineProvider, ROUTINE_OPERATIONS, ROUTINE_PROVIDER_ID } from "../automation/routine-provider.ts";
 import { humanTriggeredEvent, ownerSurfaceEvent } from "./host-grant.ts";
 import { ROBOT_PUSH_OPERATIONS, ROBOT_PUSH_PROVIDER_ID, createRobotPushProvider } from "../notify/robot-push-provider.ts";
-import { appendKnowloomInstruction, KNOWLOOM_SERVER_NAME, warnKnowloomMcpBounded } from "../knowledge/knowloom-runtime.ts";
+import { briefsFromKnowledgeGrant, renderKnowloomKbBriefs, type KnowloomKbBrief } from "../knowledge/kb-briefs.ts";
+import { appendKnowloomInstruction, KNOWLOOM_SERVER_NAME, normalizeKnowloomKbIds, warnKnowloomMcpBounded } from "../knowledge/knowloom-runtime.ts";
 import {
   startup as startKnowledgeScopes,
   normalizeReturnedRunScope,
@@ -102,8 +103,11 @@ import {
   type KnowledgeObservation,
 } from "../knowledge/conversation-observer.ts";
 import { Registry, type RuntimeSessionRecord } from "../storage/registry.ts";
-import { commonAgentAwareness } from "./agent-awareness.ts";
+import { answerLaneAwareness, commonAgentAwareness } from "./agent-awareness.ts";
+import { renderKnowloomAnswerFacts } from "../knowledge/context.ts";
+import { retrievalQuestionWithContext, type KnowloomKbAnswers, type RecentTurn } from "../knowledge/kb-answers.ts";
 import { completeBuiltinChat } from "./builtin-chat.ts";
+import { isVoxloomProductTurn } from "./product-turn.ts";
 import { resolveMemoryBlocks, resolveMemorySlot, type ForegroundMemoryPort } from "../knowledge/memory-profile.ts";
 import {
   ASSISTANT_PACK_DIR,
@@ -258,8 +262,6 @@ export interface GenericRunInput {
   externalMcp?: McpRunGrant;
   /** The Agent's mounted MCP server ids, read by the parent to issue a grant; never forwarded to or honoured by a Runtime. */
   mcpServers?: readonly string[];
-  /** R13: the Agent is read-only; the parent mounts its MCP servers under a read ceiling and offers no plugin actions. Never forwarded. */
-  readOnly?: boolean;
   agentId?: string;
   skills?: readonly AgentSkillRef[];
   /**
@@ -275,6 +277,13 @@ export interface GenericRunInput {
   // Shared Chat uses completion-only execution: no repository, native tools,
   // MCP servers, or capability packs may be activated by this request.
   chatIsolation?: boolean;
+  /**
+   * QA lane (spec §5; host-set, stripped from untrusted input): answer this turn with one completion over the
+   * host's KnowLoom answers for `knowloomKbs`. No tools, no Runtime session, no examiner. The model may ask to
+   * escalate (`{"voxloom_escalate": ...}`), which surfaces as `AnswerLaneEscalated` before anything is emitted so
+   * the caller can run the general path for the same message.
+   */
+  answerLane?: { discloseSources: boolean; discloseCodePaths: boolean; recentTurns?: ReadonlyArray<RecentTurn> };
   correlationId: string;
   sessionScopeId: string;
   workspaceId: string;
@@ -403,6 +412,22 @@ export function conversationRunAuthority(input: {
 
 export interface RuntimeQuestionInteraction { questionId: string; choices: string[] }
 
+/** QA lane: the model asked for the general run. Nothing was emitted or recorded for the lane attempt. */
+export class AnswerLaneEscalated extends Error {
+  readonly reason: string;
+  constructor(reason: string) {
+    super(`answer lane escalated: ${reason}`);
+    this.name = "AnswerLaneEscalated";
+    this.reason = reason;
+  }
+}
+
+const ANSWER_LANE_ESCALATION_PROTOCOL = [
+  "升级规则（宿主协议）：本轮只能直接回答。若用户的请求需要执行操作（修改或读取文件、运行命令、调用工具、创建或修改定时与任务、安装技能、联网检索、操作账号或插件），或者必须依赖上述资料和当前对话之外的材料才能可靠回答，不要作答也不要解释，只输出一行 JSON：",
+  '{"voxloom_escalate":"<二十字以内的原因>"}',
+  "宿主会改用带工具的运行处理这条消息。知识问答、解释、对比、总结、翻译和基于资料的建议都直接回答，不要输出该 JSON。",
+].join("\n");
+
 export interface RuntimeRunResult {
   correlationId: string;
   runtimeSessionId: string;
@@ -508,6 +533,14 @@ export interface RuntimeHostOptions {
   knowledgeScopes?: RunKnowledgeScopeCoordinator;
   knowloomMcpUrl?: () => string;
   knowloomConnection?: () => KnowLoomResolvedEndpoint & { version?: string };
+  /**
+   * Titles and summaries for the Agent's bound knowledge bases. The host keeps
+   * only refs that belong to this run. Absent, a scoped executor grant is read
+   * instead; chat without either source gets no invented catalog text.
+   */
+  knowloomKbCatalog?: (kbIds: readonly string[]) => Promise<readonly KnowloomKbBrief[]>;
+  /** QA lane: synthesised answers from the bound knowledge bases for one question. Absent, the lane answers from the Agent instructions and conversation only and says the facts are unavailable. */
+  knowloomKbAnswer?: (kbIds: readonly string[], question: string) => Promise<KnowloomKbAnswers>;
   webAccess?: () => WebAccessBinding | null;
   /** Credential values that must never leave in a robot push (robot_push dry-run checks). */
   knownSecrets?: () => readonly string[];
@@ -869,6 +902,8 @@ export class RuntimeHost implements CodingRuntimePort {
   /** Private executor MCP rows that still hold a scoped bearer; no credentials are copied into this index. */
   readonly #externalKnowledgeServers = new Map<string, Set<string>>();
   readonly #webAccess: (() => WebAccessBinding | null) | undefined;
+  readonly #kbCatalog: RuntimeHostOptions["knowloomKbCatalog"] | undefined;
+  readonly #kbAnswer: RuntimeHostOptions["knowloomKbAnswer"] | undefined;
   readonly #webAccessMcpState = new Map<
     string,
     { url: string; enabled: boolean; probedAt: number }
@@ -911,9 +946,44 @@ export class RuntimeHost implements CodingRuntimePort {
     this.#agentSkillManager = agentSkillManager;
     this.#hostSkillForwarding = options.hostSkillManagement;
     this.#knowledgeScopes = options.knowledgeScopes;
+    this.#kbCatalog = options.knowloomKbCatalog;
+    this.#kbAnswer = options.knowloomKbAnswer;
     this.#webAccess = options.webAccess;
     this.#previousPackRoots = previousPackRoots;
     this.#localExecutionDisabled = options.localExecutionDisabled === true;
+  }
+
+  #builtinSkillRoots(message: string, codingTask: boolean): string[] {
+    const roots = hostSkillScopeRoots(this.#paths.root);
+    if (isVoxloomProductTurn(message)) return roots;
+    if (codingTask) return roots.filter((root) => root.endsWith("/voxloom-coding-delivery"));
+    return [];
+  }
+
+  /** Catalog rows for this run's kb ids only. Failures leave the run without a brief. */
+  async #knowloomBriefs(
+    kbIds: readonly string[] | undefined,
+    grant?: GenericRunInput["externalKnowledge"],
+  ): Promise<KnowloomKbBrief[]> {
+    const ids = normalizeKnowloomKbIds(kbIds);
+    if (ids.length === 0) return [];
+    const allowed = new Set(ids);
+    let rows: readonly KnowloomKbBrief[] = [];
+    try {
+      if (grant !== undefined) rows = await briefsFromKnowledgeGrant(grant, ids);
+      else if (this.#kbCatalog !== undefined) rows = await this.#kbCatalog(ids);
+    } catch {
+      return [];
+    }
+    const byRef = new Map<string, KnowloomKbBrief>();
+    for (const row of rows) {
+      if (!allowed.has(row.ref) || byRef.has(row.ref) || row.title.trim() === "") continue;
+      byRef.set(row.ref, row);
+    }
+    return ids.flatMap((id) => {
+      const row = byRef.get(id);
+      return row === undefined ? [] : [row];
+    });
   }
 
   #refuseLocalExecution(): never {
@@ -1357,7 +1427,7 @@ export class RuntimeHost implements CodingRuntimePort {
   ): Promise<RuntimeRunResult> {
     if (this.#closed) throw new Error("VoxLoom RuntimeHost is closed");
     if (this.#localExecutionDisabled && input.requestedCapabilities.includes("write")) this.#refuseLocalExecution();
-    if (input.chatIsolation === true) return await this.#runIsolatedChat(input, options);
+    if (input.chatIsolation === true || input.answerLane !== undefined) return await this.#runIsolatedChat(input, options);
     const registry = this.#sessionStore instanceof Registry ? this.#sessionStore : null;
     const foregroundEpoch = FOREGROUND_SCOPE.test(input.sessionScopeId) ? input.forgetEpoch : undefined;
     const memory = registry !== null && FOREGROUND_SCOPE.test(input.sessionScopeId) ? input.memory : undefined;
@@ -1610,8 +1680,10 @@ export class RuntimeHost implements CodingRuntimePort {
     if (!Number.isInteger(afterSequence) || afterSequence < 0) {
       throw new Error("afterSequence must be a non-negative integer");
     }
-    const runtimeSessionId = `chat-session:${digest(input.sessionScopeId).slice(7)}`;
-    const runtimeRunId = `chat-run:${digest(JSON.stringify([input.sessionScopeId, input.correlationId])).slice(7)}`;
+    const lane = input.answerLane;
+    const idPrefix = lane === undefined ? "chat" : "qa";
+    const runtimeSessionId = `${idPrefix}-session:${digest(input.sessionScopeId).slice(7)}`;
+    const runtimeRunId = `${idPrefix}-run:${digest(JSON.stringify([input.sessionScopeId, input.correlationId])).slice(7)}`;
     const outputId = `${runtimeRunId}:answer`;
     if (this.#chatCompletions.has(runtimeRunId)) throw new Error("Chat completion is already active");
     // L4/L6 for completion-only chat: there is no Runtime session history, so
@@ -1627,6 +1699,20 @@ export class RuntimeHost implements CodingRuntimePort {
           sourceKind: "foreground", inboxId: input.correlationId, codingTaskId: null, createdAt: Date.now(),
         });
       }
+    }
+    // QA lane (S5): MEMORY_PROFILE / MEMORY_RETRIEVAL enter the completion the way they enter a Runtime run — frozen now,
+    // rechecked before rendering, bound once the answer is accepted, dropped when the turn escalates. Completion-only Chat
+    // keeps no memory (unchanged).
+    const laneMemory = lane !== undefined && FOREGROUND_SCOPE.test(input.sessionScopeId) ? input.memory : undefined;
+    let memoryBatch: { admissionSeq: number; candidateIds: string[]; sections: string[] } | null = null;
+    if (laneMemory !== undefined) {
+      const admissionSeq = laneMemory.freeze({ inboxId: input.correlationId, runtimeSessionId, sourceForgetEpoch: chatEpoch?.expected ?? null });
+      if (chatEpoch !== undefined && chatEpoch.current() !== chatEpoch.expected) {
+        laneMemory.dropBatch(input.correlationId, admissionSeq, "forget_epoch_changed");
+        throw new ForgetEpochChangedError("after_freeze");
+      }
+      const checked = laneMemory.recheck(input.correlationId, admissionSeq);
+      memoryBatch = { admissionSeq, candidateIds: checked.candidateIds, sections: checked.sections };
     }
     const db = this.#chatCompletionStore();
     // Generated context can grow after a retry, but the admitted human input,
@@ -1652,9 +1738,15 @@ export class RuntimeHost implements CodingRuntimePort {
     const result = (status: RuntimeRunResult["status"], resultText: string, errorText = ""): RuntimeRunResult => ({
       correlationId: input.correlationId, runtimeSessionId, runtimeRunId, status, resultText, errorText,
     });
-    try {
+    // The QA lane announces itself only once the model is answering: an escalated turn leaves nothing in the
+    // card or the registry, and the general run that follows starts clean.
+    let started: Promise<void> | null = null;
+    const ensureStarted = (): Promise<void> => started ??= (async () => {
       await options.onStarted?.({ runtimeSessionId, runtimeRunId });
       await emit({ kind: "started", sequence: 1, outputId, occurredAt: completion.started_at });
+    })();
+    try {
+      if (lane === undefined) await ensureStarted();
       const storedDeltas = () => db.query(
         `SELECT sequence, delta, occurred_at FROM chat_completion_deltas
          WHERE runtime_run_id=? ORDER BY sequence`,
@@ -1669,7 +1761,7 @@ export class RuntimeHost implements CodingRuntimePort {
         const occurredAt = Date.now();
         db.query(`INSERT OR IGNORE INTO chat_completion_deltas(runtime_run_id,sequence,delta,occurred_at)
           VALUES(?,?,?,?)`).run(runtimeRunId, next, delta, occurredAt);
-        deltaTail.current = deltaTail.current.then(() => emit({
+        deltaTail.current = deltaTail.current.then(ensureStarted).then(() => emit({
           kind: "delta", delta, sequence: next, outputId, occurredAt,
         })).catch((error) => { deliveryError = error; });
       };
@@ -1677,11 +1769,20 @@ export class RuntimeHost implements CodingRuntimePort {
       try {
         if (!state.cancelled && completion.answer === null && storedDeltas().length === 0) {
           generated = true;
+          const productTurn = lane === undefined && isVoxloomProductTurn(input.message);
+          const kbBrief = renderKnowloomKbBriefs(await this.#knowloomBriefs(input.knowloomKbs));
+          const facts = lane === undefined ? null : await this.#answerLaneFacts(input, lane);
           const answer = await completeBuiltinChat({
-            systemPrompt: [...resolveMemorySlot(input.instructions, []), commonAgentAwareness({
-              mode: "chat", modelId: input.modelId, revision: input.instructionRevision,
-            })].join("\n\n"),
-            skills: [...builtinSkillIndex(),...(pluginDocuments===null?[]:pluginSkillIndex(pluginDocuments))],
+            systemPrompt: [
+              ...resolveMemorySlot(input.instructions, memoryBatch?.sections ?? []),
+              lane === undefined
+                ? commonAgentAwareness({ mode: "chat", message: input.message, modelId: input.modelId, revision: input.instructionRevision })
+                : answerLaneAwareness({ modelId: input.modelId, revision: input.instructionRevision }),
+              ...(kbBrief === null ? [] : [kbBrief]),
+              ...(facts === null ? [] : [facts, ANSWER_LANE_ESCALATION_PROTOCOL]),
+            ].join("\n\n"),
+            skills: lane !== undefined ? [] : [...(productTurn ? builtinSkillIndex() : []), ...(pluginDocuments===null?[]:pluginSkillIndex(pluginDocuments))],
+            ...(lane === undefined ? {} : { escalate: (reason: string) => { throw new AnswerLaneEscalated(reason); } }),
             signal:state.controller.signal,
             read:(name,path="SKILL.md",signal)=>name.includes(":") ? pluginDocuments===null?null:readRunPluginResource(pluginDocuments,name,path,signal===undefined?{}:{signal}) : readBuiltinSkill(name,path),
             onDelta: remember, cancelled: () => state.cancelled || this.#closed,
@@ -1692,7 +1793,7 @@ export class RuntimeHost implements CodingRuntimePort {
                 return await this.completePrompt({
                   signal: state.controller.signal,
                   requestId,
-                  telemetry: { source: "chat", agentRevision: input.instructionRevision, correlationId: input.correlationId,
+                  telemetry: { source: lane === undefined ? "chat" : "conversation", agentRevision: input.instructionRevision, correlationId: input.correlationId,
                     ...(input.agentId === undefined ? {} : { agentId: input.agentId }),
                     ...(input.telemetry?.installationId === undefined ? {} : { installationId: input.telemetry.installationId }) },
                   modelId: input.modelId, thinkingEffort: input.thinkingEffort ?? null,
@@ -1706,13 +1807,22 @@ export class RuntimeHost implements CodingRuntimePort {
             db.query(`UPDATE chat_completions SET answer=?,completed_at=?
               WHERE runtime_run_id=? AND answer IS NULL`).run(answer, Date.now(), runtimeRunId);
             completion = load();
+            if (laneMemory !== undefined && memoryBatch !== null) laneMemory.bind(input.correlationId, memoryBatch.admissionSeq, memoryBatch.candidateIds, runtimeRunId);
           }
           await deltaTail.current;
         }
+      } catch (error) {
+        // The gate held the marker, so nothing reached the card; forget the attempt so a replay decides the lane again.
+        if (error instanceof AnswerLaneEscalated) {
+          db.query("DELETE FROM chat_completions WHERE runtime_run_id=? AND answer IS NULL").run(runtimeRunId);
+          if (laneMemory !== undefined && memoryBatch !== null) laneMemory.dropBatch(input.correlationId, memoryBatch.admissionSeq, "rebound");
+        }
+        throw error;
       } finally {
         await deltaTail.current;
       }
       if (deliveryError) throw deliveryError;
+      await ensureStarted();
       if (state.cancelled || this.#closed) {
         await emit({ kind: "discarded", reasonCode: "cancelled", sequence: sequence + 1, outputId, occurredAt: Date.now() });
         return result("failed", "", "Chat completion cancelled");
@@ -1744,6 +1854,24 @@ export class RuntimeHost implements CodingRuntimePort {
     } finally {
       this.#chatCompletions.delete(runtimeRunId);
     }
+  }
+
+  /** QA lane: the host's KnowLoom answers for the run's bound bases, projected under the knowledge guard. */
+  async #answerLaneFacts(input: GenericRunInput, lane: NonNullable<GenericRunInput["answerLane"]>): Promise<string> {
+    const ids = normalizeKnowloomKbIds(input.knowloomKbs);
+    let result: KnowloomKbAnswers = { answers: [], failed: [], unresolved: ids };
+    if (ids.length > 0 && this.#kbAnswer !== undefined) {
+      const question = retrievalQuestionWithContext(input.message, lane.recentTurns);
+      try { result = await this.#kbAnswer(ids, question); } catch { result = { answers: [], failed: ids, unresolved: [] }; }
+    }
+    const allowed = new Set(ids);
+    const answers = result.answers.filter((answer) => allowed.has(answer.ref) && answer.text.trim() !== "").map((answer) => answer.text);
+    return renderKnowloomAnswerFacts({
+      answers,
+      unavailable: answers.length === 0 && result.failed.length > 0,
+      discloseSources: lane.discloseSources,
+      discloseCodePaths: lane.discloseCodePaths,
+    });
   }
 
   #chatCompletionStore(): Database {
@@ -2431,7 +2559,7 @@ export class RuntimeHost implements CodingRuntimePort {
       : new AgentSkillStore(this.#paths.root).scope(input.agentId, input.skills ?? []);
     const extraRoots = this.#extraSkillRoots(input, builtinNames);
     let skillScope = mergeDefaultProviderScope(
-      hostSkillScopeRoots(this.#paths.root),
+      this.#builtinSkillRoots(input.message, input.codingTask === true),
       [...customSkillScope.roots, ...extraRoots],
     );
     if(input.pluginResources!==undefined) {
@@ -2455,6 +2583,8 @@ export class RuntimeHost implements CodingRuntimePort {
     // Host-appended blocks are named like the caller's; the final list is ordered prefix-then-suffix by block name.
     const hostBlocks: Array<{ name: string; text: string }> = [
       { name: "awareness", text: commonAgentAwareness({
+        message: input.message,
+        codingTask: input.codingTask === true,
         modelId: input.modelId,
         revision: input.instructionRevision,
         skillNames: [...(input.skills ?? []), ...(input.extraSkillScope?.refs.filter(ref => ref.origin === "agent") ?? [])].map(skill => skill.name),
@@ -2468,7 +2598,8 @@ export class RuntimeHost implements CodingRuntimePort {
       ...inboundFileInstructions(input.files).map(text => ({ name: "inbound_files", text })),
     ];
     const beforeKnowloom = [...input.instructions, ...hostBlocks.map(block => block.text)];
-    const withKnowloom = appendKnowloomInstruction(beforeKnowloom, knowledge.kbIds);
+    const kbBrief = renderKnowloomKbBriefs(await this.#knowloomBriefs(knowledge.kbIds, input.externalKnowledge));
+    const withKnowloom = appendKnowloomInstruction(beforeKnowloom, knowledge.kbIds, kbBrief);
     if (withKnowloom.length > beforeKnowloom.length) hostBlocks.push({ name: "knowloom", text: withKnowloom[withKnowloom.length - 1]! });
     const webConfig = this.#runWebAccess(input) ? this.#webAccessConfig() : null;
     const withWebAccess = appendWebAccessInstruction(withKnowloom, webConfig);

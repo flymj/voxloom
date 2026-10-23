@@ -103,11 +103,9 @@ export function emptyAgentDraft(): AgentDraft {
     kind: "local", qcaAgentId: "", qcaEnvironmentId: "", a2aCardUrl: "", a2aAuth: "none", a2aSkills: [], a2aPublished: false, pzoneAccess: "off", skills: [], workspaceDirectories: defaultWorkspaceDirectories(), readOnly: false };
 }
 
-/** R13 preset 「知识库问答」: the instruction template (kept equal to the server's KB_QA_INSTRUCTIONS). */
+/** Preset 「知识库问答」: the instruction template (kept equal to the server's KB_QA_INSTRUCTIONS). */
 export const KB_QA_INSTRUCTIONS = "只根据已绑定的知识库回答；知识库里没有的内容请直接说明没有，不要猜测，也不要使用外部信息。";
 export type AgentPreset = "general" | "kb";
-/** The read-only variant of a working-directory list: every entry read_only. */
-export function readOnlyWorkspaceDirectories(list: readonly WorkspaceDirectory[]): WorkspaceDirectory[] { return list.map(entry => ({ ...entry, access: "read_only" as const })); }
 function object(value: unknown): value is Record<string, unknown> { return value !== null && typeof value === "object" && !Array.isArray(value); }
 function invalidResponse(): ApiError { return new ApiError(502, "invalid_response", "Agent 数据格式异常，请重新加载。"); }
 const bounded = (value: unknown, min: number, max: number): value is string => typeof value === "string" && value.trim().length >= min && value.trim().length <= max;
@@ -148,7 +146,6 @@ export function validateAgentDraft(value: AgentDraft, isNew: boolean): string | 
   if (isNew && value.skills.length > 0) return "请先创建 Agent，再安装或选择技能。";
   if (value.readOnly !== undefined && typeof value.readOnly !== "boolean") return "只读选项无效。";
   if (value.workspaceDirectories !== undefined) { const workspaceError = validateWorkspaceDirectories(value.workspaceDirectories); if (workspaceError) return workspaceError; }
-  if (value.readOnly === true && value.workspaceDirectories?.some(entry => entry.access !== "read_only")) return "只读 Agent 的工作目录必须全部为只读。";
   value = { ...value, a2aCardUrl: value.a2aCardUrl ?? "", a2aAuth: value.a2aAuth ?? "none", a2aSkills: value.a2aSkills ?? [] };
   if (!["none", "bearer"].includes(value.a2aAuth) || !Array.isArray(value.a2aSkills) || value.a2aSkills.length > 64 || value.a2aSkills.some(id => !bounded(id, 1, 200))) return "A2A 认证方式或技能标识无效。";
   if (value.a2aPublished === true && value.kind !== "local") return "只有本地 Agent 可以对外发布（A2A）。";
@@ -371,7 +368,7 @@ export function changedFieldLabels(draft: AgentDraft, original: AgentDraft | nul
     ["指令", draft.instructions !== original.instructions], ["Skill", !same(draft.skills, original.skills)],
     ["MCP", !same(draft.mcpServers ?? [], original.mcpServers ?? [])], ["知识库", !same(draft.knowloomKbs, original.knowloomKbs)], ["工作目录", !same(draft.workspaceDirectories, original.workspaceDirectories)],
     ["介绍", !same(draft.serviceProfile, original.serviceProfile)], ["高级", !same(draft.limits, original.limits) || draft.pzoneAccess !== original.pzoneAccess || draft.dreamTime !== original.dreamTime],
-    ["只读", draft.readOnly !== original.readOnly], ["对外发布", draft.a2aPublished !== original.a2aPublished], ["披露选项", draft.discloseKnowledgeSources !== original.discloseKnowledgeSources || draft.discloseCodePaths !== original.discloseCodePaths],
+    ["对外发布", draft.a2aPublished !== original.a2aPublished], ["披露选项", draft.discloseKnowledgeSources !== original.discloseKnowledgeSources || draft.discloseCodePaths !== original.discloseCodePaths],
   ];
   return checks.filter(([, changed]) => changed).map(([label]) => label);
 }

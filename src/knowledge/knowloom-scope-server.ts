@@ -181,8 +181,21 @@ function textContent(result: JsonObject): Array<{ type: "text"; text: string }> 
 interface CatalogRecord {
   kb_id: string; name: string; document_count: number; state: string; queryable: boolean;
   reason_codes: string[]; active_job_id: string | null;
+  /** Optional prose already published by KnowLoom. Absent when the catalog has none. */
+  summary?: string;
   /** Present only on merged multi-source listings. */
   source?: string;
+}
+
+function catalogSummary(row: Record<string, unknown>): string | undefined {
+  for (const key of ["summary", "description", "brief"] as const) {
+    const value = row[key];
+    if (typeof value !== "string") continue;
+    const text = value.replace(/[\u0000-\u001f\u007f]/gu, " ").replace(/\s+/gu, " ").trim().slice(0, 500);
+    if (text === "" || /^(?:\/|~\/)/u.test(text) || text.includes("..") || /\bbearer\s+/iu.test(text)) continue;
+    return text;
+  }
+  return undefined;
 }
 function parseCatalog(result: JsonObject): CatalogRecord[] {
   const content = textContent(result);
@@ -201,8 +214,11 @@ function parseCatalog(result: JsonObject): CatalogRecord[] {
     seen.add(row.kb_id);
     // Reconstruct the whole payload. No upstream paths, instructions, _meta,
     // structuredContent, annotations or extra catalog fields survive this boundary.
+    // A prose summary/description/brief is the one optional field that is kept.
+    const summary = catalogSummary(row);
     return { kb_id: row.kb_id, name: row.name, document_count: row.document_count as number,
-      state: row.state, queryable: row.queryable, reason_codes: [...row.reason_codes] as string[], active_job_id: row.active_job_id };
+      state: row.state, queryable: row.queryable, reason_codes: [...row.reason_codes] as string[], active_job_id: row.active_job_id,
+      ...(summary === undefined ? {} : { summary }) };
   });
 }
 function catalogText(rows: CatalogRecord[], responseFormat: unknown): string {
