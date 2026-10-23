@@ -2073,12 +2073,16 @@ export class PersonalToolsService implements PersonalHttpService {
     // extraSkillScope carries parent-side snapshot paths: the executor gets refs through the trusted dispatch record instead.
     const { workspaceRoot: _root, workspaceId: _id, mcpServers: _mcpServers, extraSkillScope: _extraSkills, ...rest } = input;
     const wire = { ...rest, runRound: tracked.runRound };
-    if (tracked.sharedPlugins !== null) wire.knowloomKbs = [];
+    const request = this.#store.readRequest(principalAccountId(tracked.authority), tracked.requestId);
+    // A platform Agent's channel-bound KBs are group resources, not the sharer's private knowledge.
+    // The knowledge preparer still verifies the admitted channel, live binding and each requested KB.
+    const allowBoundKnowledge = tracked.sharedPlugins === null
+      || request.agent.ownerAccountId === PLATFORM_OWNER_ACCOUNT_ID && tracked.sharedPlugins.hostAccountId === PLATFORM_OWNER_ACCOUNT_ID;
+    if (!allowBoundKnowledge) wire.knowloomKbs = [];
     if (tracked.runRef === null) {
-      const request = this.#store.readRequest(principalAccountId(tracked.authority), tracked.requestId);
       const delegation = this.#workbenchDelegation(tracked);
       tracked.deadlineAt = tracked.maxWallSeconds === null ? null : Date.now() + tracked.maxWallSeconds * 1000;
-      if (tracked.sharedPlugins === null && (input.knowloomKbs?.length ?? 0) > 0) {
+      if (allowBoundKnowledge && (input.knowloomKbs?.length ?? 0) > 0) {
         const prepare = this.#execution?.knowledge;
         if (!prepare || this.#rehearsal) throw new Error("personal_knowledge_unavailable");
         tracked.knowledge = await prepare({
