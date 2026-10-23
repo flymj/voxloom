@@ -2822,3 +2822,19 @@ test("R13 group-memory off: a knowledge question still reaches KnowLoom retrieva
     expect(fixture.runtime.calls[0]).toMatchObject({ knowloomKbs: ["kb_9b2a4a05629b4261a31eafce396d7af5"], requestedCapabilities: ["read"] });
   });
 });
+
+test("S1: a Runtime run never carries the host's KnowLoom pre-search (the run-scoped tools retrieve); a failing searcher cannot inject 暂不可用", async () => {
+  const fixture = makeDispatchFixture();
+  fixture.bind("group-a", "KB Agent", "Answer from the knowledge bases only", { knowloomKbs: ["p:eng/kb_9b2a4a05629b4261a31eafce396d7af5"] });
+  fixture.acceptMention("group-a", "event-a", "PZ1 属于哪个 palladium");
+  let searched = 0;
+  const knowledge = new WorkspaceKnowledgeContext(undefined, { search: async () => { searched += 1; throw new Error("account endpoint cannot resolve p:eng"); } });
+  await new Dispatcher({ ...fixture.dependencies, knowledge }).tick(1_000);
+  expect(searched).toBe(0);
+  expect(fixture.runtime.calls).toHaveLength(1);
+  expect(fixture.runtime.calls[0]).toMatchObject({ knowloomKbs: ["p:eng/kb_9b2a4a05629b4261a31eafce396d7af5"] });
+  const text = fixture.runtime.calls[0]!.instructions.join("\n");
+  expect(text).not.toContain("内部背景事实暂不可用");
+  expect(text).not.toContain("内部背景事实不足");
+  expect(fixture.runtime.calls[0]!.instructionBlocks?.map((block) => block.name) ?? []).not.toContain("knowledge");
+});

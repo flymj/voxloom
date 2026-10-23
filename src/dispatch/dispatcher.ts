@@ -1428,6 +1428,11 @@ export class Dispatcher {
       }
       let allowedPathLiterals = this.#registry.ensureMessageEffect(inbox.inboxId)
         .allowedPathLiterals;
+      // A Runtime run retrieves from its bound knowledge bases through the run-scoped KnowLoom tools (and the KB briefs the
+      // RuntimeHost injects). The host's own account-wide pre-search would duplicate that retrieval and, when it fails or cannot
+      // resolve a provisioned/user-source ref, inject "暂不可用" next to tools that say to retrieve. Only the tool-free Chat
+      // completion still needs the host to search KnowLoom; local workspace bundles are searched on every path.
+      const hostSearchedKbs = event.provider === "chat" && chatPushIntent === null ? agent.knowloomKbs : [];
       if (run === null || run.status === "running") {
         try {
           if (workspace !== undefined && roomPrompt === null) {
@@ -1441,14 +1446,14 @@ export class Dispatcher {
               knowledgeInstruction = await this.#knowledge.build(
                 workspace,
                 event.text,
-                agent.knowloomKbs,
+                hostSearchedKbs,
                 options,
               );
             } else {
               const context = await this.#knowledge.buildForRun(
                 workspace,
                 event.text,
-                agent.knowloomKbs,
+                hostSearchedKbs,
                 options,
               );
               knowledgeInstruction = context.instruction;
