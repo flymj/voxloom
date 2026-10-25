@@ -28,8 +28,9 @@ function setup() {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "production-continuity-")));
   cleanup.push(() => rmSync(root, { recursive: true, force: true }));
   const platformRoot = join(root, "platform"), executorRoot = join(root, "executor");
-  mkdirSync(platformRoot, { recursive: true });
-  mkdirSync(join(executorRoot, "workspaces", "personal"), { recursive: true });
+  mkdirSync(platformRoot, { recursive: true, mode: 0o700 });
+  mkdirSync(executorRoot, { recursive: true, mode: 0o700 });
+  mkdirSync(join(executorRoot, "workspaces", "personal"), { recursive: true, mode: 0o700 });
   const control = PersonalControlStore.open(platformRoot, { isUserEnabled: () => true });
   cleanup.push(() => control.close());
   const schedules = control.schedules(), dbFile = join(platformRoot, "control", "personal-tools.sqlite");
