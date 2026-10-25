@@ -712,7 +712,11 @@ describe("row 7 Scheduled", () => {
 
   test("the admitted task is the owner's: routine source, no requester account, only the owner sees it", async () => {
     const w = await world();
-    const scheduleId = randomUUID();
+    const schedule = w.service.schedules().create({ userId: X, ownerAccountId: agentRef(w).ownerAccountId, agentId: agentRef(w).agentId,
+      message: "scheduled", schedule: { kind: "once", at: new Date(1_800_000_000_000).toISOString(), timezone: "UTC" },
+      destination: { kind: "task_page" }, createdFromRequestId: "console:fixture-schedule", now: 1_799_999_940_000 });
+    w.service.schedules().materializeDue(1_800_000_000_000);
+    const scheduleId = schedule.scheduleId;
     const view = await w.service.admitScheduledTask(X, { scheduleId, scheduledFor: 1_800_000_000_000, agent: agentRef(w), input: "scheduled" });
     const run = await waitDispatch(w, 1);
     expect(view.request.userId).toBe(X);
@@ -867,7 +871,11 @@ describe("O3 every admitted personal task has exactly one authority.resolved ste
 
   test("scheduled occurrence: requester is the schedule", async () => {
     const w = await world();
-    const scheduleId = randomUUID();
+    const schedule = w.service.schedules().create({ userId: X, ownerAccountId: agentRef(w).ownerAccountId, agentId: agentRef(w).agentId,
+      message: "scheduled", schedule: { kind: "once", at: new Date(1_800_000_000_000).toISOString(), timezone: "UTC" },
+      destination: { kind: "task_page" }, createdFromRequestId: "console:fixture-schedule", now: 1_799_999_940_000 });
+    w.service.schedules().materializeDue(1_800_000_000_000);
+    const scheduleId = schedule.scheduleId;
     const view = await w.service.admitScheduledTask(X, { scheduleId, scheduledFor: 1_800_000_000_000, agent: agentRef(w), input: "scheduled" });
     const detail = resolvedOf(await stepsOf(w, X, view.request.requestId));
     expect(detail.requester).toEqual({ kind: "schedule", subject_kind: "schedule", subject_id: scheduleId });

@@ -5,6 +5,8 @@ import { randomUUID } from "node:crypto";
 import { mkdtempSync, realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { ChannelTaskLedger } from "../src/accounts/personal-tools/channel-ledger.ts";
+import { ScheduleConversationDelivery } from "../src/accounts/personal-tools/schedule-conversation.ts";
 import { PersonalToolsService } from "../src/accounts/personal-tools/service.ts";
 import { personalMemoryDir, resolvePaths } from "../src/config/paths.ts";
 import { withFeatures } from "../src/config/features.ts";
@@ -69,7 +71,7 @@ async function world(withMemory: boolean) {
     }
     throw new Error("task did not finish");
   };
-  return { service, runs, state, agent1, agent2, manager, ask, settle };
+  return { root, registry, service, runs, state, agent1, agent2, manager, ask, settle };
 }
 const memoryBlock = (run: Record<string, any>): string | undefined => (run.instructions as string[]).find(text => text.startsWith("personal_memory"));
 
@@ -176,11 +178,21 @@ test('a scheduled group occurrence neither reads existing personal memory nor re
   const store = w.manager.open({ accountId: A, agentId: w.agent1.agentId });
   const beforeMessages = store.listConversationMessages().length, beforeMemory = store.memory().list().length;
   const count = w.runs.length;
-  const scheduleId = randomUUID();
+  w.registry.createConnection({ connectionId: 'memory-bot', clientId: 'app', displayName: 'Bot', robotCode: 'robot', secretRef: 'unused', secretGeneration: 1 });
+  w.registry.discover({ provider: 'dingtalk', connectionId: 'memory-bot', conversationId: 'group', conversationKind: 'group', displayName: 'G', seenAt: 1 });
+  const installation = w.registry.bindGroup('memory-bot', 'group', w.agent1.agentId, null);
+  const ledger = ChannelTaskLedger.open(w.root); cleanups.push(() => ledger.close());
+  const delivery = new ScheduleConversationDelivery({ ledger, store: w.service.schedules(), installation: (_host, id) => w.registry.getInstallation(id), connection: (_host, id) => w.registry.getConnection(id), resolveSender: () => ({ userId: A }) });
+  w.service.setScheduleConversations(delivery, async () => null);
+  const source = { kind: 'conversation' as const, provider: 'dingtalk' as const, installationId: installation.installationId, hostAccountId: A, connectionId: 'memory-bot', connectionScope: 'dingtalk:app:corp', conversationId: 'group', conversationKind: 'group' as const, agentId: w.agent1.agentId, ownerAccountId: A, bindingEpoch: installation.bindingEpoch,
+    recipient: { clientId: 'app', corpId: 'corp', subjectKind: 'staff' as const, subjectId: 'owner', displayName: 'Owner' } };
+  const schedule = w.service.schedules().create({ userId: A, ownerAccountId: A, agentId: w.agent1.agentId, message: 'group memory question', schedule: { kind: 'interval', everySeconds: 900 }, executionSource: source, destination: { kind: 'task_page' }, createdFromRequestId: 'fixture-group-creator', now: 1000 });
+  w.service.schedules().materializeDue(schedule.nextRunAt!);
+  const scheduleId = schedule.scheduleId;
   const view = await w.service.admitChannelTask(A, {
-    source: { provider: 'routine', connectionScope: 'dingtalk:app:corp', conversationId: 'group', messageId: `schedule:${scheduleId}:1000` },
-    scheduleOrigin: { scheduleId, scheduledFor: 1000, userId: A }, requester: { kind: 'schedule', scheduleId },
-    installation: { installationId: 'group-installation', hostAccountId: 'platform', conversationKind: 'group' },
+    source: { provider: 'routine', connectionScope: 'dingtalk:app:corp', conversationId: 'group', messageId: `schedule:${scheduleId}:${schedule.nextRunAt}` },
+    scheduleOrigin: { scheduleId, scheduledFor: schedule.nextRunAt!, userId: A }, requester: { kind: 'schedule', scheduleId },
+    installation: { installationId: installation.installationId, hostAccountId: A, conversationKind: 'group' },
     agent: { ownerAccountId: A, agentId: w.agent1.agentId, revision: w.agent1.revision }, input: '杭州的发布流水线用的什么部署方式？',
     idempotencyKey: randomUUID(), policy: { revision: 1, catalogRevision: 1, actionIds: ['dws.doc.search'] },
   });

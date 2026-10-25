@@ -1308,7 +1308,7 @@ describe("bind lifecycle (stub link)", () => {
     for (const bad of ["short", "XY".repeat(32), "ab".repeat(33)]) await expect(f.service.admitChannelTask(A, channelInput(f, { key: bad }))).rejects.toThrow();
   });
 
-  test("trusted workspace survives channel session resets, isolates groups and follows a schedule creator", async () => {
+  test("trusted workspace survives channel session resets, isolates groups and follows a personal schedule creator", async () => {
     const f = stubFixture();
     const installation = { installationId: "group-install", hostAccountId: A, conversationKind: "group" as const };
     const first = await f.service.admitChannelTask(A, { ...channelInput(f, { key: "ab".repeat(32) }), installation });
@@ -1321,15 +1321,19 @@ describe("bind lifecycle (stub link)", () => {
     await f.service.admitChannelTask(A, { ...secondGroup, source: { ...secondGroup.source, conversationId: "another-group" }, installation: {...installation,installationId:"another-install"} });
     await until(() => f.state.dispatches.length === 3);
     expect(f.state.dispatches[2]!.workspace).not.toEqual(f.state.dispatches[0]!.workspace);
-    const schedule = f.service.schedules().create({userId:A,ownerAccountId:A,agentId:f.input().agent.agentId,message:"monitor",schedule:{kind:"interval",everySeconds:900},destination:{kind:"task_page"},createdFromRequestId:first.request.requestId,now:1_000});
-    await f.service.admitScheduledTask(A,{scheduleId:schedule.scheduleId,scheduledFor:schedule.nextRunAt!,agent:f.input().agent,input:"monitor"});
+    const creator = await f.service.createTask(A, f.input());
     await until(() => f.state.dispatches.length === 4);
-    expect(f.state.dispatches[3]!.session ?? null).toBeNull();
-    expect(f.state.dispatches[3]!.workspace).toMatchObject({accountId:A,agentOwnerId:A,agentId:f.input().agent.agentId});
-    expect(f.state.dispatches[3]!.workspace).not.toEqual(f.state.dispatches[0]!.workspace);
-    await f.service.admitScheduledTask(A,{scheduleId:schedule.scheduleId,scheduledFor:schedule.nextRunAt!+900_000,agent:f.input().agent,input:"monitor"});
+    const schedule = f.service.schedules().create({userId:A,ownerAccountId:A,agentId:f.input().agent.agentId,message:"monitor",schedule:{kind:"interval",everySeconds:900},destination:{kind:"task_page"},createdFromRequestId:creator.request.requestId,now:1_000});
+    f.service.schedules().materializeDue(schedule.nextRunAt!);
+    await f.service.admitScheduledTask(A,{scheduleId:schedule.scheduleId,scheduledFor:schedule.nextRunAt!,agent:f.input().agent,input:"monitor"});
     await until(() => f.state.dispatches.length === 5);
-    expect(f.state.dispatches[4]!.workspace).toEqual(f.state.dispatches[3]!.workspace);
+    expect(f.state.dispatches[4]!.session ?? null).toBeNull();
+    expect(f.state.dispatches[4]!.workspace).toMatchObject({accountId:A,agentOwnerId:A,agentId:f.input().agent.agentId});
+    expect(f.state.dispatches[4]!.workspace).not.toEqual(f.state.dispatches[3]!.workspace);
+    f.service.schedules().materializeDue(schedule.nextRunAt!+900_000);
+    await f.service.admitScheduledTask(A,{scheduleId:schedule.scheduleId,scheduledFor:schedule.nextRunAt!+900_000,agent:f.input().agent,input:"monitor"});
+    await until(() => f.state.dispatches.length === 6);
+    expect(f.state.dispatches[5]!.workspace).toEqual(f.state.dispatches[4]!.workspace);
   });
 
   test("channelTaskOutcome.usedPersonalData is false until an operation is released, then true", async () => {
