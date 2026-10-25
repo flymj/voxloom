@@ -1393,23 +1393,29 @@ export class PersonalToolsService implements PersonalHttpService {
     if (!/^[0-9a-f-]{36}$/u.test(input.scheduleId) || !Number.isSafeInteger(input.scheduledFor)) fail("INVALID_INPUT");
     const occurrence = createHash("sha256").update(`${input.scheduleId}:${input.scheduledFor}`).digest("hex");
     const scheduled = this.schedules().occurrence(input.scheduleId, input.scheduledFor);
-    const bound = scheduled?.destination.kind === "conversation" ? scheduled.destination : null;
+    const source = scheduled?.executionSource ?? (scheduled?.schedule ? this.#scheduleConversations?.executionSource(scheduled.schedule) : undefined);
+    if (scheduled && !source) throw new Error("schedule_execution_source_unavailable");
+    if (scheduled?.schedule && (scheduled.schedule.userId !== userId || scheduled.schedule.ownerAccountId !== input.agent.ownerAccountId || scheduled.schedule.agentId !== input.agent.agentId)) fail("UNAVAILABLE");
+    if (source) this.schedules().captureOccurrenceSource(input.scheduleId, input.scheduledFor, source);
+    if (source?.kind === "personal" && scheduled?.destination.kind === "conversation") throw new Error("schedule_execution_source_unavailable");
+    const bound = source?.kind === "conversation" ? source : null;
     if (scheduled && !scheduled.schedule?.enabled) fail("UNAVAILABLE");
     if (bound && this.#admitScheduleConversation) {
       const requestId = await this.#admitScheduleConversation(userId, input);
       if (requestId !== null) return this.task(userId, requestId);
+      // Losing source authority is terminal. A personal fallback would change the execution identity.
+      throw new Error("schedule_admission_failed");
     }
+    if (bound) throw new Error("schedule_execution_source_unavailable");
 
     const result = await this.#admitAndStart(userId, { agent: input.agent, input: input.input, idempotencyKey: occurrence }, (data) => {
       const policy = this.#resolveAgent(userId, data.agent);
       if (policy === null) fail("UNAVAILABLE");
       return { policy, source: { provider: "routine", connectionScope: `routine:${input.scheduleId}`, conversationId: userId, messageId: occurrence } };
     }, undefined, undefined, undefined, { requester: { kind: "schedule", scheduleId: input.scheduleId },
-      schedule: { scheduleId: input.scheduleId, scheduledFor: input.scheduledFor, userId },
-      ...(bound === null ? {} : { installation: { installationId: bound.installationId, hostAccountId: bound.hostAccountId, conversationKind: bound.conversationKind } }) });
+      schedule: { scheduleId: input.scheduleId, scheduledFor: input.scheduledFor, userId } });
     if (scheduled) {
-      if (bound && !this.#admitScheduleConversation) this.schedules().recordDelivery(input.scheduleId, input.scheduledFor, "fallback:binding_invalid:channel_unavailable");
-      if (!bound) this.schedules().recordDelivery(input.scheduleId, input.scheduledFor, "delivered");
+      if (scheduled.destination.kind === "task_page") this.schedules().recordDelivery(input.scheduleId, input.scheduledFor, "delivered");
       const outcome = this.schedules().occurrence(input.scheduleId, input.scheduledFor)?.deliveryOutcome;
       if (outcome && outcome !== "pending" && this.schedules().deliveryNeedsTrace(input.scheduleId, input.scheduledFor)) {
         this.recordChannelStep(userId, result.request.requestId, { kind: "channel.schedule_delivery", title: "定时任务投递结果", detail: { outcome } });
@@ -2034,20 +2040,21 @@ export class PersonalToolsService implements PersonalHttpService {
     let installation = tracked.installationRef;
     const origin = request.source.schedule;
     if (origin !== undefined) {
-      const schedule = this.schedules().get(accountId, origin.scheduleId);
-      if (schedule?.destination.kind === "conversation") {
-        const d = schedule.destination;
+      const occurrence = this.schedules().occurrence(origin.scheduleId, origin.scheduledFor);
+      const source = occurrence?.executionSource;
+      if (source?.kind === "conversation") {
+        const d = source;
         contextSource = { provider: "dingtalk", connectionScope: d.connectionScope, conversationId: d.conversationId, messageId: "workspace",
           installation: { installationId: d.installationId, hostAccountId: d.hostAccountId, conversationKind: d.conversationKind } };
         installation = contextSource.installation!;
-      } else if (schedule?.createdFromRequestId) {
+      } else if (source?.kind === "personal" && occurrence?.schedule?.createdFromRequestId) {
         try {
-          const creator = this.#store.readRequest(accountId, schedule.createdFromRequestId);
+          const creator = this.#store.readRequest(accountId, occurrence.schedule.createdFromRequestId);
           if (creator.agent.ownerAccountId === request.agent.ownerAccountId && creator.agent.agentId === request.agent.agentId) {
             contextSource = creator.source;
             installation = installationOfSource(creator.source);
           }
-        } catch { /* Missing historical provenance stays in its own stable routine scope. */ }
+        } catch { /* Personal schedules without a retained request keep their stable routine scope. */ }
       }
     }
     const partition = installation?.conversationKind === "group" ? this.channelSessionPartition(accountId, installation) : null;

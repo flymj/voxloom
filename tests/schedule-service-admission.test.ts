@@ -50,15 +50,13 @@ test.each(['direct', 'group'] as const)('%s scheduled channel admission is one r
   expect(await f.service.tasks(USER, 20)).toHaveLength(1);
 });
 
-test('invalid group owner creates exactly one task-page result and a persistent fallback trace', async () => {
+test('lost execution-source authority cannot fall back to a personal task', async () => {
   const f = fixture('group'); f.installation.shareSourceAccountId = null;
-  const first = await f.service.admitScheduledTask(USER, f.input), second = await f.service.admitScheduledTask(USER, f.input);
-  expect(second.request.requestId).toBe(first.request.requestId);
+  await expect(f.service.admitScheduledTask(USER, f.input)).rejects.toThrow('schedule_admission_failed');
+  await expect(f.service.admitScheduledTask(USER, f.input)).rejects.toThrow('schedule_admission_failed');
   expect(f.ledger.findScheduleIntake(f.schedule.scheduleId, f.schedule.nextRunAt!)).toBeNull();
   expect(f.service.schedules().occurrence(f.schedule.scheduleId, f.schedule.nextRunAt!)?.deliveryOutcome).toBe('fallback:binding_invalid:not_shared_identity_owner');
-  const trace = await f.service.trace(USER, first.request.requestId, { after: 0, limit: 200 });
-  expect(trace.steps.filter(step => step.kind === 'channel.schedule_delivery').map(step => step.detail)).toEqual([{ outcome: 'fallback:binding_invalid:not_shared_identity_owner' }]);
-  expect(await f.service.tasks(USER, 20)).toHaveLength(1);
+  expect(await f.service.tasks(USER, 20)).toHaveLength(0);
 });
 
 test('a pending ledger admission stays pending in the scheduler, then resumes as one task', async () => {

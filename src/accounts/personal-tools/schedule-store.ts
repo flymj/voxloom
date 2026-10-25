@@ -25,7 +25,7 @@ export const scheduleDestinationSchema = z.discriminatedUnion("kind", [
     agentId: bindingText, ownerAccountId: bindingText, consent: z.object({ at: z.number().int().nonnegative(), requestId: bindingText }).strict(),
   }).strict(),
 ]).superRefine((destination, context) => {
-  if (destination.kind === "conversation" && destination.deliveryTarget === "initiator" && (!destination.robotCode || destination.recipient.subjectKind !== "staff" || (destination.conversationKind === "group" && !destination.executionBinding))) {
+  if (destination.kind === "conversation" && destination.deliveryTarget === "initiator" && (!destination.robotCode || destination.recipient.subjectKind !== "staff")) {
     context.addIssue({ code: z.ZodIssueCode.custom, message: "initiator_requires_staff_and_robot" });
   }
 });
@@ -129,8 +129,9 @@ export class PersonalScheduleStore {
     const schedule = checkedSchedule(input.schedule, input.now);
     const destination = checkedDestination(input.destination);
     if (destination.kind === "conversation" && (destination.agentId !== input.agentId || destination.ownerAccountId !== input.userId)) return fail("invalid_input");
-    const parsedSource = scheduleExecutionSourceSchema.safeParse(input.executionSource ?? (destination.kind === "conversation" ? executionSourceFromBinding(destination) : { kind: "personal" }));
-    if (!parsedSource.success || (parsedSource.data.kind === "conversation" && (parsedSource.data.agentId !== input.agentId || parsedSource.data.ownerAccountId !== input.userId))) return fail("invalid_input");
+    const parsedSource = scheduleExecutionSourceSchema.nullable().safeParse(input.executionSource === undefined
+      ? (destination.kind === "conversation" ? executionSourceFromBinding(destination) : { kind: "personal" }) : input.executionSource);
+    if (!parsedSource.success || (parsedSource.data?.kind === "conversation" && (parsedSource.data.agentId !== input.agentId || parsedSource.data.ownerAccountId !== input.userId))) return fail("invalid_input");
     const userId = text(input.userId), owner = text(input.ownerAccountId), agentId = text(input.agentId), requestId = text(input.createdFromRequestId);
     return this.#db.transaction(() => {
       const live = this.#db.query<{ n: number }, [string]>("SELECT COUNT(*) AS n FROM personal_schedules WHERE user_id=? AND deleted_at IS NULL").get(userId)!.n;
@@ -141,7 +142,7 @@ export class PersonalScheduleStore {
         VALUES(?,?,?,?,?,?,?,?,1,1,?,NULL,?,?,?,NULL)`).run(scheduleId, userId, owner, agentId, message, JSON.stringify(schedule), schedule.timezone, JSON.stringify(destination), next, requestId, input.now, input.now);
       // Older-schema test/import handles can still create genuine legacy records.
       if (this.#db.query<{ name: string }, []>("PRAGMA table_info(personal_schedules)").all().some(column => column.name === "execution_source_json")) {
-        this.#db.query("UPDATE personal_schedules SET execution_source_json=? WHERE schedule_id=?").run(JSON.stringify(parsedSource.data), scheduleId);
+        this.#db.query("UPDATE personal_schedules SET execution_source_json=? WHERE schedule_id=?").run(parsedSource.data === null ? null : JSON.stringify(parsedSource.data), scheduleId);
       }
       return record(this.#row(userId, scheduleId)!);
     }).immediate();
