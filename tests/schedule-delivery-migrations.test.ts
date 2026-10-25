@@ -16,8 +16,9 @@ const handles: Array<{ close(): void }> = [];
 
 test("v25 migration preserves delivery and history without guessing an execution source from another Agent", () => {
   const path = root();
-  mkdirSync(join(path, "control"));
+  mkdirSync(join(path, "control"), { mode: 0o700 });
   const file = join(path, "control", "personal-tools.sqlite"), old = raw(file);
+  chmodSync(file, 0o600);
   old.exec(SCHEMA_V25);
   const schedules = new PersonalScheduleStore(old);
   const created = schedules.create({ userId: USER, ownerAccountId: USER, agentId: "original", message: "report",
