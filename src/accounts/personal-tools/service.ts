@@ -1735,12 +1735,7 @@ export class PersonalToolsService implements PersonalHttpService {
       }
       // Admission may have awaited executor readiness since the schedule's first binding check.
       // Recheck before resolving shared execution so a withdrawn share can never become a personal fallback.
-      if (request.source.schedule !== undefined) {
-        const origin = request.source.schedule;
-        const occurrence = this.#store.schedules().occurrence(origin.scheduleId, origin.scheduledFor);
-        if (occurrence?.destination.kind === "conversation" && occurrence.destination.deliveryTarget === "initiator"
-          && (this.#scheduleConversations == null || this.#scheduleConversations.validate(occurrence.destination) !== null)) throw new Error("schedule_execution_binding_changed");
-      }
+      if (!this.#scheduledAuthorityLive(request)) throw new Error("schedule_execution_binding_changed");
       tracked.sharedPlugins = this.#sharedPluginLayer(tracked, request);
       if (tracked.sharedPlugins !== null) {
         if (tracked.self !== null) {
@@ -2076,6 +2071,7 @@ export class PersonalToolsService implements PersonalHttpService {
       this.#note(tracked, "run.gate_closed", "隔离边界不再有效，无法派发运行", { reason: PERSONAL_BOUNDARY_UNVERIFIED }, "error");
       throw new Error("executor_unavailable");
     }
+    if (this.#revoked(tracked)) return null;
     // The executor owns the workspace: no admin-side workspace identity or path is sent.
     // extraSkillScope carries parent-side snapshot paths: the executor gets refs through the trusted dispatch record instead.
     const { workspaceRoot: _root, workspaceId: _id, mcpServers: _mcpServers, extraSkillScope: _extraSkills, ...rest } = input;
@@ -2595,7 +2591,11 @@ export class PersonalToolsService implements PersonalHttpService {
     this.#fenceTracked(tracked);
     tracked.final=final;
     await this.#closeScoped(tracked);
-    if (final !== "completed" && this.#revoked(tracked)) { final = "cancelled"; reason = "owner_cancelled"; }
+    if (final !== "completed" && this.#revoked(tracked)) {
+      const request = this.#store.readRequest(principalAccountId(tracked.authority), tracked.requestId);
+      if (!this.#scheduledAuthorityLive(request)) { final = "failed"; reason = "schedule_execution_binding_changed"; }
+      else { final = "cancelled"; reason = "owner_cancelled"; }
+    }
     await this.#drainProducer(tracked);
     if ((tracked.producer?.pendingBatches().length ?? 0) > 0) this.#lostEvents(tracked);
     const sink = tracked.sink ?? this.taskEventSink(tracked.requestId, principalAccountId(tracked.authority));
@@ -2693,10 +2693,22 @@ export class PersonalToolsService implements PersonalHttpService {
     if (this.#finals.size > 1000) this.#finals.delete(this.#finals.keys().next().value!);
   }
 
+  #scheduledAuthorityLive(request: PersonalAdmittedRequest): boolean {
+    const origin = request.source.schedule;
+    if (origin === undefined) return true;
+    const occurrence = this.#store.schedules().occurrence(origin.scheduleId, origin.scheduledFor);
+    const schedule = occurrence?.schedule, source = occurrence?.executionSource;
+    if (!schedule?.enabled || origin.userId !== request.userId || schedule.userId !== request.userId
+      || schedule.ownerAccountId !== request.agent.ownerAccountId || schedule.agentId !== request.agent.agentId
+      || source == null || JSON.stringify(schedule.executionSource) !== JSON.stringify(source)) return false;
+    if (source.kind === "personal") return request.source.installation === undefined;
+    return this.#scheduleConversations?.executionAllowed(request.userId, request) === true;
+  }
+
   #revoked(tracked: Tracked): boolean {
     try {
       const request = this.#store.readRequest(principalAccountId(tracked.authority), tracked.requestId), delegation = this.#workbenchDelegation(tracked);
-      return request.revokedAt !== null || (request.source.provider === "workbench" && delegation !== null
+      return request.revokedAt !== null || !this.#scheduledAuthorityLive(request) || (request.source.provider === "workbench" && delegation !== null
         && this.#isWorkbenchShareLive !== undefined && !this.#isWorkbenchShareLive(request, delegation));
     } catch { return true; }
   }

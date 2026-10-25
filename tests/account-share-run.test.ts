@@ -37,7 +37,7 @@ const until = async (check: () => boolean | Promise<boolean>) => { for (let i = 
 type Dispatch = Parameters<PersonalExecutorLink["dispatchRun"]>[0];
 
 /** A world with account X (plugins `example` and `other` installed), an Agent owned by X with MCP and knowledge configured, and a recording executor. */
-async function world(options: { agentOwner?: string; basicWeb?: boolean; shareLive?: () => boolean; privateMcp?: boolean } = {}) {
+async function world(options: { agentOwner?: string; basicWeb?: boolean; shareLive?: () => boolean; privateMcp?: boolean; ready?: () => Promise<boolean> } = {}) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "account-share-run-")));
   cleanups.push(() => removeBuiltinFixture(root));
   const paths = resolvePaths(root);
@@ -85,7 +85,7 @@ async function world(options: { agentOwner?: string; basicWeb?: boolean; shareLi
     agentCalls: { callableAgents: () => [] },
     execution: {
       paths, loadAgent: (_p, ref) => registry.getAgent(ref.agentId),
-      executor: { link: () => link, boundaryVerified: () => true },
+      executor: { link: () => link, boundaryVerified: options.ready ?? (() => true) },
       knowledge: async input => { calls.knowledge += 1; calls.knowledgeSources.push(input.source); return { grant: { kbIds: ["kb-1"] }, close: async () => {} } as never; },
       mcp: { supportsWebAccess: options.basicWeb === true, prepare: async (input: {serverIds: readonly string[]}) => { calls.mcp += 1; calls.mcpIds.push([...input.serverIds]); return null; }, list: () => options.privateMcp ? [{ serverId: "private-owner-mcp", label: "Owner private service", readOnly: true }] : [], tools: async () => ({ ok: false, reason: "failed" }), close: async () => {} } as never,
     },
@@ -106,6 +106,42 @@ const admit = (w: World, extra: { messageId?: string; installation?: { installat
   ...(extra.requester === undefined ? {} : { requester: extra.requester }),
 });
 const waitDispatch = async (w: World, count: number) => { await until(() => w.dispatches.length >= count); return w.dispatches[count - 1]!; };
+
+test.each([1, 2])('executor readiness gate %s preserves scheduled source authority', async gateNumber => {
+ for (const change of ['withdraw', 'replace', 'disable-direct'] as const) {
+  const entered = Promise.withResolvers<void>(), ready = Promise.withResolvers<boolean>();
+  let gates = 0;
+  const w = await world({ agentOwner: PLATFORM_OWNER_ACCOUNT_ID, ready: async () => { if (++gates !== gateNumber) return true; entered.resolve(); return ready.promise; } });
+  const kind = change === 'disable-direct' ? 'direct' : 'group';
+  w.registry.createConnection({ connectionId: 'source-bot', displayName: 'Bot', clientId: 'app', robotCode: 'robot', secretRef: 'unused', secretGeneration: 1 });
+  w.registry.discover({ provider: 'dingtalk', connectionId: 'source-bot', conversationId: 'source-chat', conversationKind: kind, displayName: 'Source', seenAt: 1 });
+  let installation = w.registry.bindGroup('source-bot', 'source-chat', w.agent.agentId, null);
+  if (kind === 'group') installation = w.registry.setInstallationGroupSharing(installation.installationId, { mode: 'account', sourceAccountId: X, pluginIds: ['example'] }, installation.revision, 'operator');
+  const ledger = ChannelTaskLedger.open(w.root); cleanups.push(() => ledger.close());
+  const delivery = new ScheduleConversationDelivery({ ledger, store: w.service.schedules(), installation: (_host, id) => w.registry.getInstallation(id),
+    connection: (_host, id) => w.registry.getConnection(id), resolveSender: () => ({ userId: X }) });
+  const coordinator = new ChannelTaskCoordinator({ ledger, tasks: w.service, schedules: delivery, resolveSender: () => ({ userId: X }),
+    admission: () => ({ allowed: true }), loadAgent: ref => w.registry.getAgent(ref.agentId), policyFor: () => ({ revision: 1, catalogRevision: 1, actionIds: ALL_ACTIONS }) });
+  w.service.setScheduleConversations(delivery, (user, input) => delivery.admitOccurrence(user, input, id => coordinator.admitScheduleIntake(id)));
+  const now = Date.now(), source = { kind: 'conversation' as const, provider: 'dingtalk' as const, hostAccountId: PLATFORM_OWNER_ACCOUNT_ID,
+    installationId: installation.installationId, connectionId: 'source-bot', connectionScope: 'dingtalk:app:corp', conversationId: 'source-chat', conversationKind: kind,
+    recipient: { clientId: 'app', corpId: 'corp', subjectKind: 'staff' as const, subjectId: 'staff', displayName: 'Owner' }, agentId: w.agent.agentId, ownerAccountId: X,
+    ...(kind === 'group' ? { executionBinding: { epoch: installation.bindingEpoch, mode: installation.groupShareMode, shareSourceAccountId: installation.shareSourceAccountId } } : {}) };
+  const address = source;
+  const plan = w.service.schedules().create({ userId: X, ownerAccountId: PLATFORM_OWNER_ACCOUNT_ID, agentId: w.agent.agentId, message: 'read report', schedule: { kind: 'interval', everySeconds: 900 }, executionSource: source,
+    destination: { ...address, deliveryTarget: 'initiator', robotCode: 'robot', consent: { at: now, requestId: 'creator' } }, createdFromRequestId: 'creator', now });
+  w.service.schedules().materializeDue(plan.nextRunAt!);
+  const pending = w.service.admitScheduledTask(X, { scheduleId: plan.scheduleId, scheduledFor: plan.nextRunAt!, agent: { ownerAccountId: PLATFORM_OWNER_ACCOUNT_ID, agentId: w.agent.agentId, revision: w.agent.revision }, input: plan.message });
+  await entered.promise;
+  if (change === 'disable-direct') w.registry.unbindInstallation(installation.installationId, installation.revision);
+  else w.registry.setInstallationGroupSharing(installation.installationId, { mode: change === 'withdraw' ? 'none' : 'account', sourceAccountId: change === 'withdraw' ? null : U1, pluginIds: change === 'withdraw' ? [] : ['example'] }, installation.revision, 'operator');
+  ready.resolve(true);
+  const task = await pending;
+  await until(async () => w.dispatches.length > 0 || ['failed', 'cancelled'].includes((await w.service.task(X, task.request.requestId)).status));
+  expect(w.dispatches).toEqual([]);
+  expect(w.calls.knowledge).toBe(0); expect(w.calls.mcp).toBe(0);
+ }
+});
 
 test("scheduled executor workspace and knowledge scene survive a cross-Agent delivery edit", async () => {
   const w = await world({ agentOwner: PLATFORM_OWNER_ACCOUNT_ID });

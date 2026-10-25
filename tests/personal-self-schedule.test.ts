@@ -100,6 +100,11 @@ describe("runScheduleOperation gates", () => {
       await expect(h.run("schedule_create", bad)).rejects.toMatchObject({ code: "self_invalid_input" });
     }
   });
+  test("a legacy DingTalk source without an authenticated intake stays unresolved instead of acquiring personal authority", async () => {
+    const h = harness();
+    const created = await h.run("schedule_create", { message: "daily report", schedule: daily, destination: "task_page" }, { provider: "dingtalk" }) as { schedule_id: string };
+    expect(h.store().get(A, created.schedule_id)?.executionSource).toBeNull();
+  });
   test("the 21st schedule is refused with self_schedule_limit", async () => {
     const h = harness();
     for (let i = 0; i < 20; i += 1) await h.run("schedule_create", { message: `m${i}`, schedule: daily });

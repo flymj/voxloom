@@ -37,6 +37,7 @@ export class ScheduleConversationDelivery {
       installationId: intake.installationId, connectionId: intake.connectionId, connectionScope: intake.connectionScope,
       conversationId: intake.conversationId, conversationKind: intake.conversationKind,
       recipient: { ...intake.sender, subjectKind: intake.sender.subjectKind }, agentId: request.agent.agentId, ownerAccountId: userId,
+      ...(Number.isSafeInteger(installation.bindingEpoch) ? { bindingEpoch: installation.bindingEpoch } : {}),
       ...(intake.conversationKind === 'group' ? { executionBinding: { epoch: installation.bindingEpoch, mode: installation.groupShareMode, shareSourceAccountId: installation.shareSourceAccountId } } : {}) };
     return this.validateSource(source) === null ? source : null;
   }
@@ -59,6 +60,8 @@ export class ScheduleConversationDelivery {
       if (this.validateSource(source) !== null) return null;
     }
     if (!source) return null;
+    if (source.kind === 'conversation' && source.conversationKind === 'direct' && creator?.source.ingressContext?.bindingEpoch === undefined
+      && source.bindingEpoch !== undefined && source.bindingEpoch > 1) return null;
     if (!this.ports.store.captureExecutionSource(schedule, source)) return this.ports.store.get(schedule.userId, schedule.scheduleId)?.executionSource ?? null;
     return source;
   }
@@ -66,6 +69,7 @@ export class ScheduleConversationDelivery {
     const i = this.ports.installation(source.hostAccountId, source.installationId);
     if (!i || !i.enabled || i.state !== 'active') return 'installation_inactive';
     if (i.provider !== 'dingtalk' || i.connectionId !== source.connectionId || i.conversationId !== source.conversationId || i.agentId !== source.agentId) return 'installation_changed';
+    if (source.bindingEpoch !== undefined && i.bindingEpoch !== source.bindingEpoch) return 'execution_binding_changed';
     if (source.executionBinding && (i.bindingEpoch !== source.executionBinding.epoch || i.groupShareMode !== source.executionBinding.mode || i.shareSourceAccountId !== source.executionBinding.shareSourceAccountId)) return 'execution_binding_changed';
     const c = this.ports.connection(source.hostAccountId, source.connectionId);
     if (!c?.enabled || c.provider !== 'dingtalk' || c.clientId !== source.recipient.clientId) return 'connection_disabled';
@@ -73,6 +77,26 @@ export class ScheduleConversationDelivery {
     if (this.ports.isUserEnabled?.(source.ownerAccountId) === false) return 'user_disabled';
     if (this.ports.resolveSender(source.recipient)?.userId !== source.ownerAccountId) return 'recipient_unbound';
     return null;
+  }
+  /** Source-only fence, safe to call before/after awaits and from scoped tool liveness callbacks. */
+  executionAllowed(userId: string, request: { source: PersonalRequestSource; agent: { ownerAccountId: string; agentId: string } }): boolean {
+    const origin = request.source.schedule;
+    if (!origin || origin.userId !== userId) return false;
+    const occurrence = this.ports.store.occurrence(origin.scheduleId, origin.scheduledFor);
+    const schedule = occurrence?.schedule, source = occurrence?.executionSource;
+    if (!schedule?.enabled || schedule.userId !== userId || schedule.ownerAccountId !== request.agent.ownerAccountId
+      || schedule.agentId !== request.agent.agentId || source?.kind !== 'conversation'
+      || JSON.stringify(schedule.executionSource) !== JSON.stringify(source)) return false;
+    return source.ownerAccountId === userId && source.agentId === request.agent.agentId
+      && request.source.connectionScope === source.connectionScope && request.source.conversationId === source.conversationId
+      && request.source.installation?.hostAccountId === source.hostAccountId && request.source.installation?.installationId === source.installationId
+      && request.source.installation?.conversationKind === source.conversationKind && this.validateSource(source) === null;
+  }
+  audienceAllowed(source: ScheduleExecutionSource, destination: import('./schedule-store.ts').ScheduleDestination): boolean {
+    return source.kind !== 'conversation' || source.conversationKind !== 'group' || destination.kind !== 'conversation'
+      || destination.deliveryTarget === 'initiator' || destination.conversationKind === 'direct'
+      || (source.hostAccountId === destination.hostAccountId && source.installationId === destination.installationId
+        && source.connectionId === destination.connectionId && source.conversationId === destination.conversationId);
   }
   /** Presentation-only view. It must never be used for task admission or knowledge authority. */
   deliveryIntake(intake: IntakeView): IntakeView | null {
@@ -149,6 +173,7 @@ export class ScheduleConversationDelivery {
     const invalid = !schedule?.enabled || schedule.userId !== userId ? "schedule_changed"
       : source === null ? 'execution_source_unavailable'
       : source.kind !== 'conversation' || source.agentId !== input.agent.agentId || schedule.ownerAccountId !== input.agent.ownerAccountId ? 'execution_agent_changed'
+      : !this.audienceAllowed(source, d) ? 'source_audience_changed'
       : (d.kind === 'conversation' ? this.validate(d) : null) ?? (sourceError === null ? null : `execution_source:${sourceError}`);
     if (invalid) { this.ports.store.recordDelivery(input.scheduleId, input.scheduledFor, `fallback:binding_invalid:${invalid}`); return null; }
     if (source?.kind !== 'conversation') return null;
@@ -178,6 +203,7 @@ export class ScheduleConversationDelivery {
       || executionSource.hostAccountId !== intake.hostAccountId || executionSource.connectionId !== intake.connectionId
       || executionSource.conversationId !== intake.conversationId || executionSource.conversationKind !== intake.conversationKind
       || JSON.stringify(schedule.executionSource) !== JSON.stringify(executionSource)) reason = 'binding_invalid:execution_source_changed';
+    else if (!this.audienceAllowed(executionSource, destination)) reason = 'binding_invalid:source_audience_changed';
     else if (destination.kind === 'conversation' && destination.conversationKind === 'group' && destination.deliveryTarget !== 'initiator' && tainted) reason = 'private_result';
     else {
       const code = destination.kind === 'conversation' ? this.validate(destination) : null;

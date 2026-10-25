@@ -66,7 +66,7 @@ export async function runScheduleOperation(input: {
         const args = parse(scheduleCreateArgsSchema, input.args);
         const destination = destinationOf(args.destination);
         const executionSource = input.conversations?.capture(request, userId)
-          ?? (request.source.provider === "dingtalk" && request.source.installation ? null : { kind: "personal" as const });
+          ?? (request.source.provider === "dingtalk" ? null : { kind: "personal" as const });
         if (destination.kind === "conversation" && executionSource?.kind !== "conversation") throw new SelfExecutionError("self_destination_unsupported", { reason: "no_conversation_source", supported: ["task_page"] });
         const created = store.create({ userId, ownerAccountId: request.agent.ownerAccountId, agentId: request.agent.agentId, message: args.message,
           schedule: args.schedule, destination, executionSource, createdFromRequestId: input.requestId, now });
@@ -92,6 +92,7 @@ export async function runScheduleOperation(input: {
           if (!current) throw new SelfExecutionError("self_schedule_not_found");
           const source = current.executionSource ?? input.conversations?.executionSource(current);
           if (!source || source.kind !== "conversation") throw new SelfExecutionError("self_destination_unsupported", { reason: "no_conversation_source", supported: ["task_page"] });
+          if (!input.conversations?.audienceAllowed(source, destination)) throw new SelfExecutionError("self_schedule_forbidden", { reason: "source_audience_changed" });
         }
         return state(store.update(userId, args.schedule_id, args.expected_revision, {
           ...(args.patch.message === undefined ? {} : { message: args.patch.message }),
