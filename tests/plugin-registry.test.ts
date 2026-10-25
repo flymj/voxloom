@@ -165,7 +165,7 @@ test("v17 admin migration preserves live auth rows and shared foreign keys",()=>
   try {
     raw.exec("DROP TRIGGER personal_capture_eligibility_immutable; DROP TRIGGER personal_consumer_claim_insert; DROP TRIGGER personal_consumer_claim_bind; DROP TRIGGER personal_consumer_intent_immutable; DROP TRIGGER personal_consumer_intent_insert; DROP INDEX personal_claim_consumer; DROP INDEX personal_intent_consumer; ALTER TABLE personal_requests DROP COLUMN plugin_capture_eligible; ALTER TABLE personal_provider_claims DROP COLUMN consumer_request_id; ALTER TABLE personal_provider_claims DROP COLUMN consumer_runtime_ticket; ALTER TABLE personal_process_intents DROP COLUMN consumer_request_id; DROP TABLE personal_plugin_preparations; DROP TABLE personal_plugin_snapshots; DROP TABLE personal_plugin_claim_resources; DROP TABLE personal_plugin_binding_resources; DROP TABLE personal_plugin_commands; DROP TABLE personal_plugin_installations; DROP TABLE plugin_dependency_references; DROP TABLE plugin_dependency_selections; DROP TABLE plugin_dependency_bindings; DROP TABLE plugin_bootstrap; DROP TABLE plugin_lifecycle_history; DROP TABLE plugin_references; DROP TABLE plugin_active; DROP TABLE plugin_versions; PRAGMA user_version=17;");
     const admin=openPluginAdminStore(root);handles.push(admin);
-    expect(raw.query("PRAGMA user_version").get()).toEqual({user_version:25});
+    expect(raw.query("PRAGMA user_version").get()).toEqual({user_version:26});
     expect(raw.query("PRAGMA foreign_key_check").all()).toEqual([]);
     expect(personal.readAuthSession(user,session.sessionId,1001).status).toBe("active");
   } finally {raw.close();}
