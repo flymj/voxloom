@@ -45,7 +45,7 @@ test('frozen legacy evidence migrates once, preserves rows and skips zero placeh
         handles.push(reopened);
         expect(reopened.installations().get(A, 'github').installed).toBe(false);
     }
-    expect(db.query('PRAGMA user_version').get()).toEqual({ user_version: 25 });
+    expect(db.query('PRAGMA user_version').get()).toEqual({ user_version: 26 });
 });
 test('fourth and removed IDs allow retained storage and safe directory cleanup', () => {
     const { root, db } = fixture();

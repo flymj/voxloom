@@ -3,7 +3,7 @@ import { Database } from "bun:sqlite";
 import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { PersonalControlStore, SCHEMA_V24 } from "../src/accounts/personal-tools/control-store.ts";
+import { PersonalControlStore, SCHEMA_V24, SCHEMA_V25 } from "../src/accounts/personal-tools/control-store.ts";
 import { PersonalScheduleStore, type ConversationDestination } from "../src/accounts/personal-tools/schedule-store.ts";
 import { ChannelTaskLedger, type SubmitIntakeInput } from "../src/accounts/personal-tools/channel-ledger.ts";
 
@@ -13,6 +13,27 @@ const NOW = Date.parse("2026-10-07T00:00:00Z");
 const DAY = 86_400_000;
 const roots: string[] = [];
 const handles: Array<{ close(): void }> = [];
+
+test("v25 migration preserves delivery and history without guessing an execution source from another Agent", () => {
+  const path = root();
+  mkdirSync(join(path, "control"));
+  const file = join(path, "control", "personal-tools.sqlite"), old = raw(file);
+  old.exec(SCHEMA_V25);
+  const schedules = new PersonalScheduleStore(old);
+  const created = schedules.create({ userId: USER, ownerAccountId: USER, agentId: "original", message: "report",
+    schedule: { kind: "interval", everySeconds: 900 }, destination: { kind: "task_page" }, createdFromRequestId: "missing-creator", now: NOW });
+  old.query("UPDATE personal_schedules SET destination_json=? WHERE schedule_id=?").run(JSON.stringify({ ...destination, agentId: "other-agent" }), created.scheduleId);
+  old.query("INSERT INTO personal_schedule_runs(schedule_id,scheduled_for,outcome,created_at,delivery_outcome) VALUES(?,?,'skipped',?,'delivered')").run(created.scheduleId, NOW, NOW);
+  const before = old.query("SELECT * FROM personal_schedules").all(), runs = old.query("SELECT * FROM personal_schedule_runs").all();
+  old.close();
+  const migrated = control(path), check = raw(file); handles.push(check);
+  expect(check.query("SELECT * FROM personal_schedules").all()).toEqual(before.map(row => ({ ...row as object, execution_source_json: null })));
+  expect(check.query("SELECT * FROM personal_schedule_runs").all()).toEqual(runs.map(row => ({ ...row as object, execution_source_json: null })));
+  const plan = migrated.schedules().get(USER, created.scheduleId)!;
+  expect(plan.executionSource).toBeNull();
+  expect(migrated.schedules().creationRequest(plan)).toBeNull();
+  expect(check.query("PRAGMA foreign_key_check").all()).toEqual([]);
+});
 afterEach(() => {
   for (const handle of handles.splice(0)) handle.close();
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
@@ -73,7 +94,7 @@ describe("scheduled conversation delivery migrations", () => {
 
     const migrated = control(path);
     const check = raw(file);
-    expect(check.query("PRAGMA user_version").get()).toEqual({ user_version: 25 });
+    expect(check.query("PRAGMA user_version").get()).toEqual({ user_version: 26 });
     expect(check.query("PRAGMA foreign_key_check").all()).toEqual([]);
     expect(check.query("SELECT * FROM personal_accounts").all()).toEqual(accountBefore);
     expect(migrated.schedules().get(USER, created.scheduleId)).toEqual(scheduleBefore);

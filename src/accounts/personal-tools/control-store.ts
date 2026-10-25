@@ -16,6 +16,7 @@ import { A2A_ARTIFACT_V13_SCHEMA, A2A_INBOUND_SCHEMA, A2aArtifactLinkStore, A2aI
 import { A2A_OUTBOUND_V14_SCHEMA, HANDOFF_V16_SCHEMA, MESSAGE_PARTS_V15_SCHEMA, PERSONAL_ARTIFACT_V12_SCHEMA, PERSONAL_COLLABORATION_SCHEMA, PersonalCollaborationStore } from "./collaboration-store.ts";
 import { ArtifactStore, type ArtifactStoreOptions } from "./artifact-store.ts";
 import { PERSONAL_SCHEDULE_SCHEMA, SCHEDULE_DELIVERY_SCHEMA, PersonalScheduleStore } from "./schedule-store.ts";
+import { SCHEDULE_EXECUTION_SOURCE_SCHEMA } from "./schedule-source.ts";
 import { isRehearsalSource, PERSONAL_ACTION_CATALOG_REVISION, type PersonalAccountPin, type PersonalAccountView, type PersonalAuthSessionRecord, type PersonalAuthSessionStatus,
   type PersonalActionId, type PersonalAdmissionInput, type PersonalApprovalClass, type PersonalApprovalView,
   type PersonalAuthoritativeOperation, type PersonalAuthoritativeRequest, type PersonalCandidate,
@@ -413,7 +414,16 @@ function migrateScheduleDelivery(db: Database): void {
   }
   db.exec("PRAGMA user_version=25;");
 }
-const SCHEMA = SCHEMA_V24.replace("PRAGMA user_version=24;", SCHEDULE_DELIVERY_SCHEMA + "PRAGMA user_version=25;");
+export const SCHEMA_V25 = SCHEMA_V24.replace("PRAGMA user_version=24;", SCHEDULE_DELIVERY_SCHEMA + "PRAGMA user_version=25;");
+function migrateScheduleSources(db: Database): void {
+  for (const table of ["personal_schedules", "personal_schedule_runs"]) {
+    if (!db.query<{ name: string }, []>(`PRAGMA table_info(${table})`).all().some(column => column.name === "execution_source_json")) {
+      db.exec(`ALTER TABLE ${table} ADD COLUMN execution_source_json TEXT;`);
+    }
+  }
+  db.exec("PRAGMA user_version=26;");
+}
+const SCHEMA = SCHEMA_V25.replace("PRAGMA user_version=25;", SCHEDULE_EXECUTION_SOURCE_SCHEMA + "PRAGMA user_version=26;");
 
 /** Rebuild the complete FK closure with enforcement continuously enabled. Leaf-first removal,
  * parent-first restore preserves every request/approval/claim/intent column and named object. */
@@ -577,7 +587,7 @@ function openControlDatabase(platformRoot: string, expireAuth: boolean): Databas
     const database = db;
     database.transaction(() => {
       const version = database.query<{ user_version: number }, []>("PRAGMA user_version").get()?.user_version;
-      if (version !== 0 && version !== 4 && version !== 5 && version !== 6 && version !== 7 && version !== 8 && version !== 9 && version !== 10 && version !== 11 && version !== 12 && version !== 13 && version !== 14 && version !== 15 && version !== 16 && version !== 17 && version !== 18 && version !== 19 && version !== 20 && version !== 21 && version !== 22 && version !== 23 && version !== 24 && version !== 25) fail("UNAVAILABLE");
+      if (version !== 0 && version !== 4 && version !== 5 && version !== 6 && version !== 7 && version !== 8 && version !== 9 && version !== 10 && version !== 11 && version !== 12 && version !== 13 && version !== 14 && version !== 15 && version !== 16 && version !== 17 && version !== 18 && version !== 19 && version !== 20 && version !== 21 && version !== 22 && version !== 23 && version !== 24 && version !== 25 && version !== 26) fail("UNAVAILABLE");
       if (version === 4) database.exec(MIGRATE_V4_TO_V5);
       if (version === 4 || version === 5) database.exec(MIGRATE_V5_TO_V6);
       if (version >= 4 && version <= 6) database.exec(MIGRATE_V6_TO_V7);
@@ -599,6 +609,7 @@ function openControlDatabase(platformRoot: string, expireAuth: boolean): Databas
       if (version >= 4 && version <= 22) database.exec(PLUGIN_PREPARATIONS_SCHEMA + "PRAGMA user_version=23;");
       if (version >= 4 && version <= 23) migrateRequesterColumn(database);
       if (version >= 4 && version <= 24) migrateScheduleDelivery(database);
+      if (version >= 4 && version <= 25) migrateScheduleSources(database);
       if (version === 0) {
         if (database.query("SELECT name FROM sqlite_master WHERE name NOT GLOB 'sqlite_*'").get()) fail("UNAVAILABLE");
         database.exec(SCHEMA);

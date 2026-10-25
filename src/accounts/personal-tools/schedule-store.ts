@@ -6,6 +6,8 @@ import { z } from "zod";
 import type { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
 import { nextRoutineOccurrence, normalizeRoutineSchedule, summarizeRoutineSchedule, type RoutineSchedule } from "../../automation/schedule.ts";
+import { executionSourceFromBinding, scheduleExecutionSourceSchema, type ScheduleExecutionSource } from "./schedule-source.ts";
+import type { PersonalRequestAgent, PersonalRequestSource } from "./model.ts";
 
 export const SCHEDULE_LIMIT = 20;
 export const SCHEDULE_MESSAGE_MAX = 8_192;
@@ -41,6 +43,8 @@ export function scheduleDestinationView(destination: ScheduleDestination): Sched
 export interface ScheduleRecord {
   scheduleId: string; userId: string; ownerAccountId: string; agentId: string; message: string;
   schedule: RoutineSchedule; timezone: string; destination: ScheduleDestination;
+  /** null means historical provenance has not yet been verified. */
+  executionSource: ScheduleExecutionSource | null;
   enabled: boolean; revision: number; nextRunAt: number | null; lastFiredAt: number | null;
   createdFromRequestId: string; createdAt: number; updatedAt: number;
 }
@@ -60,11 +64,13 @@ interface Row {
   schedule_id: string; user_id: string; owner_account_id: string; agent_id: string; message: string; schedule_json: string; timezone: string;
   destination_json: string; enabled: number; revision: number; next_run_at: number | null; last_fired_at: number | null;
   created_from_request_id: string; created_at: number; updated_at: number;
+  execution_source_json?: string | null;
 }
 function record(row: Row): ScheduleRecord {
   return {
     scheduleId: row.schedule_id, userId: row.user_id, ownerAccountId: row.owner_account_id, agentId: row.agent_id, message: row.message,
     schedule: JSON.parse(row.schedule_json) as RoutineSchedule, timezone: row.timezone, destination: JSON.parse(row.destination_json) as ScheduleDestination,
+    executionSource: row.execution_source_json == null ? null : scheduleExecutionSourceSchema.parse(JSON.parse(row.execution_source_json)),
     enabled: row.enabled === 1, revision: row.revision, nextRunAt: row.next_run_at, lastFiredAt: row.last_fired_at,
     createdFromRequestId: row.created_from_request_id, createdAt: row.created_at, updatedAt: row.updated_at,
   };
@@ -118,11 +124,13 @@ export class PersonalScheduleStore {
     return row;
   }
 
-  create(input: { userId: string; ownerAccountId: string; agentId: string; message: unknown; schedule: unknown; destination: unknown; createdFromRequestId: string; now: number }): ScheduleRecord {
+  create(input: { userId: string; ownerAccountId: string; agentId: string; message: unknown; schedule: unknown; destination: unknown; executionSource?: unknown; createdFromRequestId: string; now: number }): ScheduleRecord {
     const message = checkedMessage(input.message);
     const schedule = checkedSchedule(input.schedule, input.now);
     const destination = checkedDestination(input.destination);
     if (destination.kind === "conversation" && (destination.agentId !== input.agentId || destination.ownerAccountId !== input.userId)) return fail("invalid_input");
+    const parsedSource = scheduleExecutionSourceSchema.safeParse(input.executionSource ?? (destination.kind === "conversation" ? executionSourceFromBinding(destination) : { kind: "personal" }));
+    if (!parsedSource.success || (parsedSource.data.kind === "conversation" && (parsedSource.data.agentId !== input.agentId || parsedSource.data.ownerAccountId !== input.userId))) return fail("invalid_input");
     const userId = text(input.userId), owner = text(input.ownerAccountId), agentId = text(input.agentId), requestId = text(input.createdFromRequestId);
     return this.#db.transaction(() => {
       const live = this.#db.query<{ n: number }, [string]>("SELECT COUNT(*) AS n FROM personal_schedules WHERE user_id=? AND deleted_at IS NULL").get(userId)!.n;
@@ -131,6 +139,10 @@ export class PersonalScheduleStore {
       const next = nextRoutineOccurrence(schedule, input.now);
       this.#db.query(`INSERT INTO personal_schedules(schedule_id,user_id,owner_account_id,agent_id,message,schedule_json,timezone,destination_json,enabled,revision,next_run_at,last_fired_at,created_from_request_id,created_at,updated_at,deleted_at)
         VALUES(?,?,?,?,?,?,?,?,1,1,?,NULL,?,?,?,NULL)`).run(scheduleId, userId, owner, agentId, message, JSON.stringify(schedule), schedule.timezone, JSON.stringify(destination), next, requestId, input.now, input.now);
+      // Older-schema test/import handles can still create genuine legacy records.
+      if (this.#db.query<{ name: string }, []>("PRAGMA table_info(personal_schedules)").all().some(column => column.name === "execution_source_json")) {
+        this.#db.query("UPDATE personal_schedules SET execution_source_json=? WHERE schedule_id=?").run(JSON.stringify(parsedSource.data), scheduleId);
+      }
       return record(this.#row(userId, scheduleId)!);
     }).immediate();
   }
@@ -144,6 +156,24 @@ export class PersonalScheduleStore {
   get(userId: string, scheduleId: string): ScheduleRecord | null {
     const row = this.#row(userId, scheduleId);
     return row === null ? null : record(row);
+  }
+  /** Recovery is scoped to the original request and Agent, never the current delivery consent. */
+  creationRequest(schedule: ScheduleRecord): { source: PersonalRequestSource; agent: PersonalRequestAgent } | null {
+    const row = this.#db.query<{ source_json: string; agent_json: string }, [string, string]>(
+      "SELECT source_json,agent_json FROM personal_requests WHERE request_id=? AND user_id=?").get(schedule.createdFromRequestId, schedule.userId);
+    if (!row) return null;
+    try {
+      const agent = JSON.parse(row.agent_json) as PersonalRequestAgent;
+      if (agent.ownerAccountId !== schedule.ownerAccountId || agent.agentId !== schedule.agentId) return null;
+      return { source: JSON.parse(row.source_json) as PersonalRequestSource, agent };
+    } catch { return null; }
+  }
+  /** One-time evidence-based capture; ordinary updates have no execution-source field. */
+  captureExecutionSource(schedule: ScheduleRecord, input: ScheduleExecutionSource): boolean {
+    const source = scheduleExecutionSourceSchema.parse(input);
+    if (source.kind === "conversation" && (source.agentId !== schedule.agentId || source.ownerAccountId !== schedule.userId)) return fail("invalid_input");
+    return this.#db.query("UPDATE personal_schedules SET execution_source_json=? WHERE schedule_id=? AND user_id=? AND revision=? AND execution_source_json IS NULL")
+      .run(JSON.stringify(source), schedule.scheduleId, schedule.userId, schedule.revision).changes === 1;
   }
   list(userId: string): ScheduleRecord[] {
     return this.#db.query<Row, [string]>("SELECT * FROM personal_schedules WHERE user_id=? AND deleted_at IS NULL ORDER BY created_at,schedule_id").all(userId).map(record);
@@ -212,7 +242,7 @@ export class PersonalScheduleStore {
         for (const missed of occurrences.slice(0, -1)) this.#insertRun(row.schedule_id, missed, "skipped", { reason: "missed_while_down" }, now);
         // Durable before it is acted on: a crash after this commit leaves a pending row the next tick picks up.
         this.#insertRun(row.schedule_id, latest, "pending", {}, now);
-        this.#db.query("UPDATE personal_schedule_runs SET destination_json=? WHERE schedule_id=? AND scheduled_for=? AND destination_json IS NULL").run(row.destination_json, row.schedule_id, latest);
+        this.#db.query("UPDATE personal_schedule_runs SET destination_json=?,execution_source_json=? WHERE schedule_id=? AND scheduled_for=? AND destination_json IS NULL").run(row.destination_json, row.execution_source_json ?? null, row.schedule_id, latest);
         due.push({ schedule: record({ ...row, next_run_at: next, last_fired_at: latest }), scheduledFor: latest, missed: occurrences.length - 1 });
       }
       return due;
@@ -238,10 +268,14 @@ export class PersonalScheduleStore {
   #cancelDeliveries(scheduleId: string): void {
     this.#db.query("UPDATE personal_schedule_runs SET delivery_outcome='fallback:binding_invalid:schedule_changed',reason='binding_invalid:schedule_changed' WHERE schedule_id=? AND delivery_outcome='pending'").run(scheduleId);
   }
-  occurrence(scheduleId: string, scheduledFor: number): { schedule: ScheduleRecord | null; destination: ScheduleDestination; deliveryOutcome: ScheduleDeliveryOutcome; sendKey: string | null } | null {
-    const row = this.#db.query<{ user_id: string; destination_json: string | null; delivery_outcome: ScheduleDeliveryOutcome; send_key: string | null }, [string, number]>(
-      "SELECT s.user_id,r.destination_json,r.delivery_outcome,r.send_key FROM personal_schedule_runs r JOIN personal_schedules s USING(schedule_id) WHERE schedule_id=? AND scheduled_for=?").get(scheduleId, scheduledFor);
-    return row === null ? null : { schedule: this.get(row.user_id, scheduleId), destination: row.destination_json === null ? { kind: "task_page" } : checkedDestination(JSON.parse(row.destination_json)), deliveryOutcome: row.delivery_outcome, sendKey: row.send_key };
+  occurrence(scheduleId: string, scheduledFor: number): { schedule: ScheduleRecord | null; destination: ScheduleDestination; executionSource: ScheduleExecutionSource | null; deliveryOutcome: ScheduleDeliveryOutcome; sendKey: string | null } | null {
+    const row = this.#db.query<{ user_id: string; destination_json: string | null; execution_source_json: string | null; delivery_outcome: ScheduleDeliveryOutcome; send_key: string | null }, [string, number]>(
+      "SELECT s.user_id,r.destination_json,r.execution_source_json,r.delivery_outcome,r.send_key FROM personal_schedule_runs r JOIN personal_schedules s USING(schedule_id) WHERE schedule_id=? AND scheduled_for=?").get(scheduleId, scheduledFor);
+    return row === null ? null : { schedule: this.get(row.user_id, scheduleId), destination: row.destination_json === null ? { kind: "task_page" } : checkedDestination(JSON.parse(row.destination_json)), executionSource: row.execution_source_json === null ? null : scheduleExecutionSourceSchema.parse(JSON.parse(row.execution_source_json)), deliveryOutcome: row.delivery_outcome, sendKey: row.send_key };
+  }
+  captureOccurrenceSource(scheduleId: string, scheduledFor: number, source: ScheduleExecutionSource): void {
+    this.#db.query("UPDATE personal_schedule_runs SET execution_source_json=? WHERE schedule_id=? AND scheduled_for=? AND outcome='pending' AND execution_source_json IS NULL")
+      .run(JSON.stringify(scheduleExecutionSourceSchema.parse(source)), scheduleId, scheduledFor);
   }
   recordDelivery(scheduleId: string, scheduledFor: number, outcome: Exclude<ScheduleDeliveryOutcome, "pending">): boolean {
     return this.#db.query("UPDATE personal_schedule_runs SET delivery_outcome=?,reason=CASE WHEN ? LIKE 'fallback:%' THEN substr(?,10) ELSE reason END,send_key=NULL WHERE schedule_id=? AND scheduled_for=? AND delivery_outcome='pending'")
