@@ -812,10 +812,12 @@ export class DingTalkAdapter implements ChannelAdapter {
       ? null
       : effectiveCodingCardTemplateId(connection);
     const verdict = taskCardVerdictForIdentity(this.#taskCardVerdict, { connectionId, templateId });
+    const policy = verdict === null ? null : taskCardPolicy(verdict);
     return {
       reaction: (connection?.reactionEmoji?.trim() ?? "") !== "",
       streamingMessage: true,
       ...(verdict !== null && taskCardPolicy(verdict).structuredProgress ? { structuredProgress: true } : {}),
+      ...(policy?.streamingEnabled && Number.isSafeInteger(policy.maxUpdateChars) && policy.maxUpdateChars > 0 && policy.maxUpdateChars <= 1_048_576 ? { streamingMaxChars: policy.maxUpdateChars } : {}),
       directSend: true,
       nativeReply: false,
       finalizedResultCard: templateId !== null && this.#finalizedCardsEnabled,

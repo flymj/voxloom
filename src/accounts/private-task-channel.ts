@@ -191,6 +191,7 @@ const streamCapabilitiesPayload = z.strictObject({
   reaction: z.boolean(), streamingMessage: z.boolean(), directSend: z.boolean(), nativeReply: z.boolean(),
   finalizedResultCard: z.boolean(), feedbackActions: z.boolean(),
   structuredProgress: z.boolean().optional(),
+  streamingMaxChars: z.number().int().positive().max(1_048_576).optional(),
   templateRevision: z.string().max(512).nullable(), templateDigest: z.string().max(512).nullable(),
   isolatesStaleUpdates: z.boolean(),
 });

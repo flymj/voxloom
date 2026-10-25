@@ -104,6 +104,16 @@ import { effectiveCodingCardTemplateId, type ChannelConnection } from "./domain.
 import { PersonalTraceStore } from "./trace/trace-store.ts";
 import { createMcpAuditSink } from "./mcp/audit-sink.ts";
 
+/** Public entry point for owner-authenticated task pages, supplied only by host configuration. */
+export function trustedConsoleOrigin(value: string | undefined): string | undefined {
+  if (value === undefined) return undefined;
+  try {
+    const url = new URL(value);
+    if (!["http:", "https:"].includes(url.protocol) || url.username || url.password || (value !== url.origin && value !== url.origin + "/")) throw new Error();
+    return url.origin;
+  } catch { throw new Error("console_origin_invalid"); }
+}
+
 export async function createAppStreamSendPort(options: {
   adapter: Pick<ChannelRouter, "capabilities" | "startStream" | "updateStream" | "sendFinalized">;
   getConnection(connectionId: string): ChannelConnection | null;
@@ -116,9 +126,10 @@ export async function createAppStreamSendPort(options: {
       connectionId,
       templateId: connection === null ? null : effectiveCodingCardTemplateId(connection),
     });
-    const { structuredProgress: _adapterProgress, ...adapterCaps } = options.adapter.capabilities(connectionId);
+    const { structuredProgress: _adapterProgress, streamingMaxChars: _adapterMax, ...adapterCaps } = options.adapter.capabilities(connectionId);
     return { ...adapterCaps, isolatesStaleUpdates: policy?.isolatesStaleUpdates ?? false,
-      ...(policy?.structuredProgress === true ? { structuredProgress: true } : {}) };
+      ...(policy?.structuredProgress === true ? { structuredProgress: true } : {}),
+      ...(policy?.streamingEnabled && Number.isSafeInteger(policy.maxUpdateChars) && policy.maxUpdateChars > 0 && policy.maxUpdateChars <= 1_048_576 ? { streamingMaxChars: policy.maxUpdateChars } : {}) };
   };
   const cached = await createCachedSyncStreamPort({
     port: {
@@ -133,10 +144,11 @@ export async function createAppStreamSendPort(options: {
   return {
     // Registry template changes must revoke stale-update trust even when the verdict file did not change.
     capabilities: (connectionId: string) => {
-      const { structuredProgress: _cachedProgress, ...cachedCaps } = cached.capabilities(connectionId);
+      const { structuredProgress: _cachedProgress, streamingMaxChars: _cachedMax, ...cachedCaps } = cached.capabilities(connectionId);
       const current = capabilities(connectionId);
       return { ...cachedCaps, isolatesStaleUpdates: current.isolatesStaleUpdates,
-        ...(current.structuredProgress === true ? { structuredProgress: true } : {}) };
+        ...(current.structuredProgress === true ? { structuredProgress: true } : {}),
+        ...(current.streamingMaxChars === undefined ? {} : { streamingMaxChars: current.streamingMaxChars }) };
     },
     prefetch: (connectionIds?: readonly string[]) => cached.prefetch(connectionIds),
     startStream: (input: Parameters<StreamSendPort["startStream"]>[0]) => cached.startStream(input),
@@ -599,6 +611,8 @@ function boundedShutdownStep(step: () => Promise<void>): Promise<void> {
 }
 
 export interface AppHostOptions {
+  /** Reachable Console origin; VOXLOOM_CONSOLE_ORIGIN supplies it for a separate serve process. */
+  consoleOrigin?: string;
   accountWorker?: boolean;
   chatWorker?: boolean;
   workbench?: {
@@ -810,6 +824,7 @@ export class AppHost {
     paths: VoxLoomPaths,
     options: AppHostOptions = {},
   ): Promise<AppHost> {
+    const consoleOrigin = trustedConsoleOrigin(options.consoleOrigin ?? process.env.VOXLOOM_CONSOLE_ORIGIN);
     const registry = Registry.open(paths.registryDb);
     let runtime: RuntimeHost | null = null;
     let dispatcher: Dispatcher | null = null;
@@ -1300,6 +1315,7 @@ export class AppHost {
         streamPump = createAppStreamDeliveryPump({
           dataRoot: paths.root,
           ledger,
+          ...(consoleOrigin === undefined ? {} : { consoleUrl: consoleOrigin }),
           log: {
             readPage: (id, after, limit) => log.readPage(taskLogId(id), after, limit),
             finalBody: (id) => log.finalBody(taskLogId(id)),

@@ -28,6 +28,8 @@ export interface MessageTarget extends SendTarget {
 }
 
 export interface ChannelCapabilities {
+  /** Verified upper bound for one streaming card's content, tied to this connection/template. */
+  streamingMaxChars?: number;
   /** Template renders five independently updated non-streaming progress rows. */
   structuredProgress?: boolean;
   reaction: boolean;
