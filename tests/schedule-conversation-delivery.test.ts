@@ -34,9 +34,10 @@ function fixture(kind: 'direct' | 'group' = 'direct') {
   const agent = { agentId: 'agent', revision: 1, enabled: true, kind: 'local' } as AgentDefinition;
   const installation = { installationId: 'installation', provider: 'dingtalk', connectionId: 'connection', conversationId: 'conversation-1234', agentId: 'agent', enabled: true, state: 'active', bindingEpoch: 1, groupShareMode: 'account', shareSourceAccountId: A } as ConversationInstallation;
   const connection = { connectionId: 'connection', provider: 'dingtalk', clientId: 'app', robotCode: 'fake-robot', enabled: true } as ChannelConnection;
+  const installations = new Map([[installation.installationId, installation]]);
   const state = { userEnabled: true, bound: true, tainted: false, status: 'completed', reject: false, gate: null as Promise<void> | null };
   const traces: unknown[] = [], admissions: { source: PersonalRequestSource; installation?: unknown; scheduleOrigin?: unknown }[] = [];
-  const facts = { isUserEnabled: () => state.userEnabled, installation: () => installation, connection: () => connection, resolveSender: (sender: { subjectId: string }) => state.bound ? { userId: sender.subjectId === 'staff-a' ? A : B } : null,
+  const facts = { isUserEnabled: () => state.userEnabled, installation: (_host: string, id: string) => installations.get(id) ?? null, connection: () => connection, resolveSender: (sender: { subjectId: string }) => state.bound ? { userId: sender.subjectId === 'staff-a' ? A : B } : null,
     trace: (userId: string, requestId: string, outcome: unknown) => { traces.push({ userId, requestId, outcome }); } };
   let conversations = new ScheduleConversationDelivery({ ledger, store, ...facts });
   const submitOrigin = (userId = A, subjectKind: "staff" | "open" = "staff") => {
@@ -48,6 +49,18 @@ function fixture(kind: 'direct' | 'group' = 'direct') {
       installation: { installationId: intake.installationId, hostAccountId: A, conversationKind: kind } }, agent: { ownerAccountId: A, agentId: 'agent', revision: 1 } };
   };
   const request = submitOrigin();
+  const otherConversation = () => {
+    const other = { ...installation, installationId: 'other-installation', conversationId: 'other-group', agentId: 'other-agent' };
+    installations.set(other.installationId, other);
+    const { intakeId } = ledger.submitIntake({ provider: 'dingtalk', hostAccountId: A, connectionId: 'connection', installationId: other.installationId,
+      conversationId: other.conversationId, conversationKind: 'group', messageId: randomUUID(), ingressRobotCode: 'fake-robot',
+      sender: { clientId: 'app', corpId: 'corp', subjectKind: 'staff', subjectId: 'staff-a', displayName: 'Owner' },
+      agentOwnerId: A, agentId: 'other-agent', agentRevision: 1, text: 'change delivery only' });
+    ledger.claimIntakeById('other-origin', intakeId); ledger.settleIntake('other-origin', intakeId, { outcome: 'task', userId: A, requestId: randomUUID() });
+    const intake = ledger.getIntake(intakeId)!;
+    return { source: { provider: 'dingtalk' as const, connectionScope: intake.connectionScope, conversationId: intake.conversationId, messageId: intake.messageId,
+      installation: { installationId: other.installationId, hostAccountId: A, conversationKind: 'group' as const } }, agent: { ownerAccountId: A, agentId: 'other-agent', revision: 1 }, binding: other };
+  };
   const run = (operation: Parameters<typeof runScheduleOperation>[0]['operation'], args: unknown, userId = A, req: { source: PersonalRequestSource; agent: typeof request.agent } = request) => runScheduleOperation({ store, conversations, request: req, userId, requestId: 'creating-request', operation, args, now: NOW });
   const create = async () => {
     const receipt = await run('schedule_create', { message: 'digest', schedule: { kind: 'interval', everySeconds: 900 }, destination: 'conversation' });
@@ -95,7 +108,7 @@ function fixture(kind: 'direct' | 'group' = 'direct') {
     activePumps.push(p); p.start(); cleanups.push(() => p.stop()); return p;
   };
   const restart = () => { for (const pump of activePumps.splice(0)) pump.stop(); control.close(); ledger.close(); control = PersonalControlStore.open(root, { isUserEnabled: () => true }); ledger = ChannelTaskLedger.open(root); store = control.schedules(); conversations = new ScheduleConversationDelivery({ ledger, store, ...facts }); c = coordinator(); };
-  return { get store() { return store; }, get ledger() { return ledger; }, get conversations() { return conversations; }, get c() { return c; }, run, create, occur, pump, starts, updates, plain, state, installation, connection, traces, admissions, request, submitOrigin, restart,
+  return { get store() { return store; }, get ledger() { return ledger; }, get conversations() { return conversations; }, get c() { return c; }, run, create, occur, pump, starts, updates, plain, state, installation, connection, traces, admissions, request, submitOrigin, otherConversation, restart,
     send: async () => { tick(); await flush(); await Bun.sleep(0); }, outcome: (schedule: Awaited<ReturnType<typeof create>>) => store.listRuns(A, schedule.scheduleId, 1)[0] };
 }
 
@@ -111,6 +124,57 @@ test.each(['direct', 'group'] as const)('%s binds consent and delivers the norma
   expect(f.updates).toHaveLength(1); expect(f.updates[0]?.final).toBe(true);
   expect(f.plain).toEqual([]); expect(f.ledger.listDeliveries({ intakeId: intake!.intakeId })).toEqual([]);
   expect(f.outcome(s)?.deliveryOutcome).toBe('delivered');
+});
+
+test('changing delivery in another Agent conversation keeps original task admission and sends only privately', async () => {
+  const f = fixture(), original = await f.create(), request = f.otherConversation();
+  await f.run('schedule_update', { schedule_id: original.scheduleId, expected_revision: 1, patch: { destination: 'initiator' } }, A, request);
+  const schedule = f.store.get(A, original.scheduleId)!;
+  expect(schedule.executionSource).toMatchObject({ conversationId: 'conversation-1234', agentId: 'agent' });
+  f.restart();
+  const intake = await f.occur(schedule);
+  expect(intake).toMatchObject({ installationId: 'installation', conversationId: 'conversation-1234', conversationKind: 'direct', agentId: 'agent' });
+  expect(f.admissions[0]).toMatchObject({ source: { conversationId: 'conversation-1234' }, installation: { installationId: 'installation' } });
+  const fake = await fakeDingTalk(f); await f.send(); await f.send();
+  expect(fake.deliveries).toHaveLength(1);
+  expect(fake.deliveries[0]).toMatchObject({ userId: 'staff-a' });
+  expect(fake.deliveries[0]).not.toHaveProperty('groupConversationId');
+  expect(f.outcome(schedule)?.deliveryOutcome).toBe('delivered');
+});
+
+test('revoking original execution binding blocks a task even while its independent delivery binding is valid', async () => {
+  const f = fixture(), original = await f.create(), request = f.otherConversation();
+  await f.run('schedule_update', { schedule_id: original.scheduleId, expected_revision: 1, patch: { destination: 'initiator' } }, A, request);
+  f.installation.enabled = false;
+  const schedule = f.store.get(A, original.scheduleId)!;
+  expect(await f.occur(schedule)).toBeNull();
+  expect(f.admissions).toEqual([]);
+  expect(f.outcome(schedule)?.reason).toBe('binding_invalid:execution_source:installation_inactive');
+});
+
+test('private delivery does not acquire execution dependencies on the conversation used to edit the recipient', async () => {
+  const f = fixture(), original = await f.create(), request = f.otherConversation();
+  await f.run('schedule_update', { schedule_id: original.scheduleId, expected_revision: 1, patch: { destination: 'initiator' } }, A, request);
+  request.binding.groupShareMode = 'none'; request.binding.shareSourceAccountId = null; request.binding.agentId = 'replacement';
+  const schedule = f.store.get(A, original.scheduleId)!;
+  const intake = await f.occur(schedule);
+  expect(intake).toMatchObject({ agentId: 'agent', conversationId: 'conversation-1234' });
+  const fake = await fakeDingTalk(f); await f.send();
+  expect(fake.deliveries).toHaveLength(1);
+  expect(fake.deliveries[0]).toMatchObject({ userId: 'staff-a' });
+  expect(fake.deliveries[0]).not.toHaveProperty('groupConversationId');
+});
+
+test('a conversation-created task still executes in its source when delivery is changed to task page', async () => {
+  const f = fixture('group'), original = await f.create();
+  await f.run('schedule_update', { schedule_id: original.scheduleId, expected_revision: 1, patch: { destination: 'task_page' } });
+  const schedule = f.store.get(A, original.scheduleId)!;
+  const intake = await f.occur(schedule);
+  expect(intake).toMatchObject({ installationId: 'installation', conversationKind: 'group' });
+  expect(f.admissions).toHaveLength(1);
+  f.pump(); await f.send();
+  expect(f.starts).toEqual([]); expect(f.plain).toEqual([]);
+  expect(f.outcome(schedule)?.deliveryOutcome).toBe('delivered');
 });
 
 test.each(['direct', 'group'] as const)('%s scheduled knowledge access uses the admitted isolated session and keeps the visibility fence', async kind => {
@@ -151,7 +215,7 @@ test.each(['installation', 'recipient', 'connection'] as const)('%s invalid at s
   if (invalid === 'recipient') f.state.bound = false;
   if (invalid === 'connection') f.connection.enabled = false;
   f.pump(); await f.send(); await f.send();
-  expect(f.starts).toEqual([]); expect(f.outcome(s)?.reason).toBe(`binding_invalid:${invalid === 'installation' ? 'installation_inactive' : invalid === 'recipient' ? 'recipient_unbound' : 'connection_disabled'}`);
+  expect(f.starts).toEqual([]); expect(f.outcome(s)?.reason).toBe(`binding_invalid:${invalid === 'installation' ? 'execution_source:installation_inactive' : invalid === 'recipient' ? 'recipient_unbound' : 'connection_disabled'}`);
 });
 
 test('fake DingTalk rejection is terminal across pump restart; no retry, OTO or batch send', async () => {
@@ -307,7 +371,8 @@ test.each([A, B])('group initiator %s receives a private scheduled AI card after
   expect(s.destination).toMatchObject({ conversationKind: 'group', conversationId: 'conversation-1234', deliveryTarget: 'initiator', recipient: { subjectId: userId === A ? 'staff-a' : 'staff-b' } });
   f.restart();
   const intake = await f.occur(s);
-  expect(intake?.conversationKind).toBe('direct');
+  expect(intake?.conversationKind).toBe('group');
+  expect(f.admissions[0]).toMatchObject({ installation: { installationId: 'installation', conversationKind: 'group' } });
   expect(intake?.sender.subjectId).toBe(userId === A ? 'staff-a' : 'staff-b');
   const fake = await fakeDingTalk(f); await f.send(); await f.send();
   expect(fake.deliveries).toHaveLength(1);
@@ -378,5 +443,5 @@ test.each(["withdraw", "replace", "epoch"] as const)("private scheduled delivery
   if (change === "epoch") f.installation.bindingEpoch += 1;
   expect(await f.occur(schedule)).toBeNull();
   expect(f.admissions).toEqual([]);
-  expect(f.outcome(schedule)?.reason).toBe("binding_invalid:execution_binding_changed");
+  expect(f.outcome(schedule)?.reason).toBe("binding_invalid:execution_source:execution_binding_changed");
 });

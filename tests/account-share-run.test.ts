@@ -11,7 +11,9 @@ import { existsSync, writeFileSync, mkdtempSync, realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { HIGH_LEVEL_ACTIONS } from "../src/accounts/personal-tools/control-validation.ts";
-import { PLATFORM_OWNER_ACCOUNT_ID } from "../src/accounts/personal-tools/channel-ledger.ts";
+import { ChannelTaskLedger, PLATFORM_OWNER_ACCOUNT_ID } from "../src/accounts/personal-tools/channel-ledger.ts";
+import { ScheduleConversationDelivery } from "../src/accounts/personal-tools/schedule-conversation.ts";
+import { ChannelTaskCoordinator } from "../src/accounts/personal-tools/channel-coordinator.ts";
 import { PersonalControlStore } from "../src/accounts/personal-tools/control-store.ts";
 import { PersonalToolsService, type PersonalExecutorLink } from "../src/accounts/personal-tools/service.ts";
 import { setLogWriterForTest } from "../src/observability/logger.ts";
@@ -72,7 +74,7 @@ async function world(options: { agentOwner?: string; basicWeb?: boolean; shareLi
     awaitRun: () => state.await.promise,
     releaseRun: () => {},
   };
-  const calls = { knowledge: 0, mcp: 0, machines: 0, mcpIds: [] as string[][] };
+  const calls = { knowledge: 0, knowledgeSources: [] as unknown[], mcp: 0, machines: 0, mcpIds: [] as string[][] };
   const service = new PersonalToolsService({
     platformRoot: root, isUserEnabled: () => true,
     ...(options.shareLive === undefined ? {} : { isWorkbenchShareLive: options.shareLive }),
@@ -84,7 +86,7 @@ async function world(options: { agentOwner?: string; basicWeb?: boolean; shareLi
     execution: {
       paths, loadAgent: (_p, ref) => registry.getAgent(ref.agentId),
       executor: { link: () => link, boundaryVerified: () => true },
-      knowledge: async () => { calls.knowledge += 1; return { grant: { kbIds: ["kb-1"] }, close: async () => {} } as never; },
+      knowledge: async input => { calls.knowledge += 1; calls.knowledgeSources.push(input.source); return { grant: { kbIds: ["kb-1"] }, close: async () => {} } as never; },
       mcp: { supportsWebAccess: options.basicWeb === true, prepare: async (input: {serverIds: readonly string[]}) => { calls.mcp += 1; calls.mcpIds.push([...input.serverIds]); return null; }, list: () => options.privateMcp ? [{ serverId: "private-owner-mcp", label: "Owner private service", readOnly: true }] : [], tools: async () => ({ ok: false, reason: "failed" }), close: async () => {} } as never,
     },
   });
@@ -104,6 +106,47 @@ const admit = (w: World, extra: { messageId?: string; installation?: { installat
   ...(extra.requester === undefined ? {} : { requester: extra.requester }),
 });
 const waitDispatch = async (w: World, count: number) => { await until(() => w.dispatches.length >= count); return w.dispatches[count - 1]!; };
+
+test("scheduled executor workspace and knowledge scene survive a cross-Agent delivery edit", async () => {
+  const w = await world({ agentOwner: PLATFORM_OWNER_ACCOUNT_ID });
+  w.registry.createConnection({ connectionId: "source-bot", displayName: "Bot", clientId: "app", robotCode: "robot", secretRef: "unused", secretGeneration: 1 });
+  for (const [id, kind] of [["original-chat", "direct"], ["delivery-group", "group"]] as const) {
+    w.registry.discover({ provider: "dingtalk", connectionId: "source-bot", conversationId: id, conversationKind: kind, displayName: id, seenAt: 1 });
+  }
+  const source = w.registry.bindGroup("source-bot", "original-chat", w.agent.agentId, null);
+  const other = w.registry.createAgent({ displayName: "Delivery Agent", modelId: "fixture.model" });
+  const target = w.registry.bindGroup("source-bot", "delivery-group", other.agentId, null);
+  const ledger = ChannelTaskLedger.open(w.root); cleanups.push(() => ledger.close());
+  const delivery = new ScheduleConversationDelivery({ ledger, store: w.service.schedules(),
+    installation: (_host, id) => w.registry.getInstallation(id), connection: (_host, id) => w.registry.getConnection(id), resolveSender: () => ({ userId: X }) });
+  const coordinator = new ChannelTaskCoordinator({ ledger, tasks: w.service, schedules: delivery, resolveSender: () => ({ userId: X }),
+    admission: () => ({ allowed: true }), loadAgent: ref => w.registry.getAgent(ref.agentId), policyFor: () => ({ revision: 1, catalogRevision: 1, actionIds: ALL_ACTIONS }) });
+  w.service.setScheduleConversations(delivery, (user, input) => delivery.admitOccurrence(user, input, id => coordinator.admitScheduleIntake(id)));
+  const now = Date.now(), recipient = { clientId: "app", corpId: "corp", subjectKind: "staff" as const, subjectId: "staff", displayName: "Owner" };
+  const destination = { kind: "conversation" as const, provider: "dingtalk" as const, hostAccountId: PLATFORM_OWNER_ACCOUNT_ID,
+    installationId: source.installationId, connectionId: "source-bot", connectionScope: "dingtalk:app:corp", conversationId: "original-chat", conversationKind: "direct" as const,
+    recipient, agentId: w.agent.agentId, ownerAccountId: X, consent: { at: now, requestId: "creating-request" } };
+  const schedule = w.service.schedules().create({ userId: X, ownerAccountId: PLATFORM_OWNER_ACCOUNT_ID, agentId: w.agent.agentId, message: "daily report",
+    schedule: { kind: "interval", everySeconds: 900 }, destination, createdFromRequestId: "creating-request", now });
+  const execute = async (scheduledFor: number) => {
+    w.service.schedules().materializeDue(scheduledFor);
+    return await w.service.admitScheduledTask(X, { scheduleId: schedule.scheduleId, scheduledFor, agent: { ownerAccountId: PLATFORM_OWNER_ACCOUNT_ID, agentId: w.agent.agentId, revision: w.agent.revision }, input: "daily report" });
+  };
+  const first = await execute(schedule.nextRunAt!), firstDispatch = await waitDispatch(w, 1);
+  w.state.await.resolve({ status: "completed", resultText: "report" });
+  await until(async () => (await w.service.task(X, first.request.requestId)).status === "completed");
+  const changed = w.service.schedules().update(X, schedule.scheduleId, 1, { destination: { ...destination,
+    installationId: target.installationId, conversationId: "delivery-group", conversationKind: "group", agentId: other.agentId,
+    deliveryTarget: "initiator", robotCode: "robot", executionBinding: { epoch: target.bindingEpoch, mode: target.groupShareMode, shareSourceAccountId: target.shareSourceAccountId } } }, now + 1);
+  const second = await execute(changed.nextRunAt!), secondDispatch = await waitDispatch(w, 2);
+  expect(firstDispatch.workspace).toBeDefined();
+  expect(secondDispatch.workspace).toEqual(firstDispatch.workspace);
+  expect(second.request.source).toMatchObject({ conversationId: "original-chat" });
+  expect(w.calls.knowledgeSources.at(-1)).toMatchObject({ conversationId: "original-chat", installation: { installationId: source.installationId, conversationKind: "direct" } });
+  expect(second.request.agent.agentId).toBe(w.agent.agentId);
+  expect(w.calls.knowledge).toBe(2);
+  expect(ledger.findScheduleIntake(schedule.scheduleId, changed.nextRunAt!)?.agentId).toBe(w.agent.agentId);
+});
 
 describe("a delegated run through the service", () => {
   test("Workbench group calls run as the Agent owner with only selected plugins", async () => {

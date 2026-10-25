@@ -842,12 +842,14 @@ export class ChannelTaskCoordinator {
       if (persisted !== null) return { mode: persisted.mode, streamId };
       const s = this.#p.streaming;
       if (s === undefined) return { mode: "legacy", streamId };
-      const chosen = chooseDeliveryMode(s.modeInput({ userId, intake }));
+      const presentation = intake.scheduleOrigin ? this.#p.schedules?.deliveryIntake(intake) ?? null : intake;
+      if (presentation === null) return { mode: "legacy", streamId };
+      const chosen = chooseDeliveryMode(s.modeInput({ userId, intake: presentation }));
       // A workbench conversation never waits on the stream: its messages are delivered either way, so a missing sink only means no live preview.
       if (chosen === "streaming" && s.sink({ userId, taskId: requestId }) === null) return { mode: intake.provider === "workbench" ? "legacy" : null, streamId };
-      this.#p.ledger.ensureStreamRecord({ streamId, intakeId: intake.intakeId, targetKind: intake.conversationKind === "direct" ? "direct" : "conversation",
-        hostAccountId: intake.hostAccountId, connectionId: intake.connectionId, conversationId: intake.conversationId, conversationKind: intake.conversationKind,
-        ...(intake.conversationKind === "direct" ? { recipient: { subjectKind: intake.sender.subjectKind, subjectId: intake.sender.subjectId } } : {}), mode: chosen });
+      this.#p.ledger.ensureStreamRecord({ streamId, intakeId: intake.intakeId, targetKind: presentation.conversationKind === "direct" ? "direct" : "conversation",
+        hostAccountId: presentation.hostAccountId, connectionId: presentation.connectionId, conversationId: presentation.conversationId, conversationKind: presentation.conversationKind,
+        ...(presentation.conversationKind === "direct" ? { recipient: { subjectKind: presentation.sender.subjectKind, subjectId: presentation.sender.subjectId } } : {}), mode: chosen });
       const stored = this.#p.ledger.streamRecord(streamId);
       return { mode: stored !== null ? stored.mode : chosen, streamId };
     } catch (error) {
@@ -938,6 +940,14 @@ export class ChannelTaskCoordinator {
 
   /** True when the task is terminal and its message is queued. */
   async #observe(w: Watch): Promise<boolean> {
+    if (w.intake.scheduleOrigin && this.#p.schedules?.deliveryIntake(w.intake) === null) {
+      if (!this.#p.schedules.check(w.intake)) return true;
+      const outcome = await this.#p.tasks.channelTaskOutcome(w.userId, w.requestId);
+      if (["completed", "failed", "cancelled", "unavailable", "unknown"].includes(outcome.status)) {
+        this.#p.schedules.record(w.intake, "delivered"); return true;
+      }
+      return false;
+    }
     if (w.delegated && w.intake.provider === "workbench") {
       let allowed = false;
       try { allowed = !Object.hasOwn(this.#p.resolveCapabilitySource?.(w.intake) ?? { refused: "share_unavailable" }, "refused"); } catch { /* Fail closed. */ }
@@ -996,11 +1006,11 @@ export class ChannelTaskCoordinator {
     }
     // A workbench conversation shows the running state and the approval cards; checked on every pass, not only on a change.
     if (w.intake.provider === "workbench") await this.#workbenchLive(w, outcome.status);
-    if (!w.delegated && outcome.child != null && (outcome.status === "running" || outcome.status === "queued")) this.#childHint(w, outcome.child, outcome.usedPersonalData);
-    if (!w.delegated && outcome.mcpConfirmation != null && outcome.status === "waiting_for_approval") this.#mcpHint(w, outcome.mcpConfirmation, outcome.usedPersonalData);
-    if (w.intake.provider !== "workbench" && outcome.selfConfirmation != null && outcome.status === "waiting_for_approval") this.#selfHint(w, outcome.selfConfirmation);
+    if (!w.intake.scheduleOrigin && !w.delegated && outcome.child != null && (outcome.status === "running" || outcome.status === "queued")) this.#childHint(w, outcome.child, outcome.usedPersonalData);
+    if (!w.intake.scheduleOrigin && !w.delegated && outcome.mcpConfirmation != null && outcome.status === "waiting_for_approval") this.#mcpHint(w, outcome.mcpConfirmation, outcome.usedPersonalData);
+    if (!w.intake.scheduleOrigin && w.intake.provider !== "workbench" && outcome.selfConfirmation != null && outcome.status === "waiting_for_approval") this.#selfHint(w, outcome.selfConfirmation);
     if (outcome.status !== "waiting_for_account" && w.connectProvider !== null) w.connectProvider = null;
-    if (!w.reparked && w.intake.provider === "dingtalk") {
+    if (!w.intake.scheduleOrigin && !w.reparked && w.intake.provider === "dingtalk") {
       const hint = await this.#connectHint(w, outcome.status);
       if (hint === "prompted") await this.#resumeWhenConnected(w);
       // Parked again: a legacy exit queues nothing more for this task. A streaming card still gets its terminal state from the cancel.
@@ -1264,7 +1274,7 @@ export class ChannelTaskCoordinator {
    * so the stored conversation is the same with or without a stream. The stream record only carries the answer text as it grows:
    * the serve root's pump turns its versions into a transient preview in the open conversation.
    */
-  #groupCard(w: Watch): boolean { return w.mode === "streaming" && w.intake.provider === "dingtalk" && w.intake.conversationKind === "group"; }
+  #groupCard(w: Watch): boolean { return w.mode === "streaming" && w.intake.provider === "dingtalk" && this.#p.ledger.streamRecord(w.streamId)?.conversationKind === "group"; }
 
   #preview(w: Watch): boolean { return w.mode === "streaming" && w.intake.provider === "workbench"; }
 
@@ -1304,6 +1314,7 @@ export class ChannelTaskCoordinator {
 
   /** Durable, content-free group updates. The outbox is the clock and dedupe source across restarts. */
   #groupProgress(w: Watch, status: string): void {
+    if (w.intake.scheduleOrigin) return;
     if (this.#groupCard(w) || w.intake.provider !== "dingtalk" || w.intake.conversationKind !== "group" || (status !== "queued" && status !== "running")) return;
     const notices = this.#p.ledger.listDeliveries({ intakeId: w.intake.intakeId })
       .filter(d => d.requestId === w.requestId && (d.dedupeKey === `group:accepted:${w.requestId}` || d.dedupeKey.startsWith(`group:progress:${w.requestId}:`)));

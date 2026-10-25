@@ -7,7 +7,7 @@ import { ScheduleAdmissionPending } from "./schedule-conversation.ts";
 import type { AgentDefinition } from "../../domain.ts";
 import type { PersonalScheduleStore, PendingRun } from "./schedule-store.ts";
 
-export type ScheduleSkipReason = "user_disabled" | "agent_unavailable" | "model_unavailable" | "admission_failed" | "schedule_changed";
+export type ScheduleSkipReason = "user_disabled" | "agent_unavailable" | "model_unavailable" | "admission_failed" | "schedule_changed" | "execution_source_unavailable";
 export interface ScheduleHostOptions {
   store: PersonalScheduleStore;
   /** Admits one occurrence as a personal task (PersonalToolsService.admitScheduledTask). */
@@ -69,7 +69,8 @@ export class PersonalScheduleHost {
     if (!this.#o.isUserEnabled(schedule.userId)) { store.pauseUser(schedule.userId, now); return skip("user_disabled"); }
     if (!schedule.enabled) return skip("schedule_changed");
     const ref = { ownerAccountId: schedule.ownerAccountId, agentId: schedule.agentId };
-    const conversation = schedule.destination.kind === "conversation";
+    // An unresolved legacy source is checked against original provenance at admission, never against delivery.
+    const conversation = schedule.executionSource === null || schedule.executionSource.kind === "conversation";
     const listed = conversation ? undefined : this.#o.agents(schedule.userId).find(agent => agent.ownerAccountId === ref.ownerAccountId && agent.agentId === ref.agentId);
     // A bound chat may authorize a platform Agent absent from the personal directory. Loading it here is
     // only a liveness/model preflight: admitScheduledTask still validates the binding and channel permission.
@@ -81,6 +82,6 @@ export class PersonalScheduleHost {
       // Idempotent on (scheduleId, scheduledFor): a replay after a crash between admission and resolve returns the same task.
       const { requestId } = await this.#o.admit(schedule.userId, { scheduleId, scheduledFor, agent: { ...ref, revision }, input: schedule.message });
       return store.resolveRun(scheduleId, scheduledFor, "created", { requestId }, now) ? "created" : "recorded";
-    } catch (error) { return error instanceof ScheduleAdmissionPending ? "recorded" : skip("admission_failed"); }
+    } catch (error) { return error instanceof ScheduleAdmissionPending ? "recorded" : skip(error instanceof Error && error.message === "schedule_execution_source_unavailable" ? "execution_source_unavailable" : "admission_failed"); }
   }
 }

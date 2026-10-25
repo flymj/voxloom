@@ -65,8 +65,11 @@ export async function runScheduleOperation(input: {
       case "schedule_create": {
         const args = parse(scheduleCreateArgsSchema, input.args);
         const destination = destinationOf(args.destination);
+        const executionSource = input.conversations?.capture(request, userId)
+          ?? (request.source.provider === "dingtalk" && request.source.installation ? null : { kind: "personal" as const });
+        if (destination.kind === "conversation" && executionSource?.kind !== "conversation") throw new SelfExecutionError("self_destination_unsupported", { reason: "no_conversation_source", supported: ["task_page"] });
         const created = store.create({ userId, ownerAccountId: request.agent.ownerAccountId, agentId: request.agent.agentId, message: args.message,
-          schedule: args.schedule, destination, createdFromRequestId: input.requestId, now });
+          schedule: args.schedule, destination, executionSource, createdFromRequestId: input.requestId, now });
         return { schedule_id: created.scheduleId, next_run_at: when(created), summary: describeSchedule(created), destination: scheduleDestinationView(created.destination), revision: created.revision };
       }
       case "schedule_get": {
@@ -84,6 +87,12 @@ export async function runScheduleOperation(input: {
         // Moving a group schedule back to the task page only stops group posts; every other change needs the shared identity.
         if (args.patch.destination !== "task_page") authorize(args.schedule_id);
         const destination = args.patch.destination === undefined ? undefined : destinationOf(args.patch.destination);
+        if (destination?.kind === "conversation") {
+          const current = store.get(userId, args.schedule_id);
+          if (!current) throw new SelfExecutionError("self_schedule_not_found");
+          const source = current.executionSource ?? input.conversations?.executionSource(current);
+          if (!source || source.kind !== "conversation") throw new SelfExecutionError("self_destination_unsupported", { reason: "no_conversation_source", supported: ["task_page"] });
+        }
         return state(store.update(userId, args.schedule_id, args.expected_revision, {
           ...(args.patch.message === undefined ? {} : { message: args.patch.message }),
           ...(args.patch.schedule === undefined ? {} : { schedule: args.patch.schedule }),
