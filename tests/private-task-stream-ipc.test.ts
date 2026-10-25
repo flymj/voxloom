@@ -21,3 +21,8 @@ test("finalized fallback returns the worker's real send receipt", async () => {
   expect(receipt).toEqual({ providerMessageId: "final-1", mode: "proactive" });
   expect(worker.adapter.ops).toEqual(["finalized"]);
 });
+
+ test("verified card length survives the worker capability boundary", async () => {
+  const { root } = createStreamIpcPair({ isolatesStaleUpdates: true, streamingMaxChars: 3000 });
+  expect((await root.capabilities("c")).streamingMaxChars).toBe(3000);
+});

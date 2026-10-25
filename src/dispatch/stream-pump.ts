@@ -65,6 +65,8 @@ const PREVIEW_THROTTLE_MS = 250;
 const PREVIEW_TITLE = "任务回复";
 
 export interface StreamSendPort {
+  /** Resolve through the stream owner; connection ids alone may collide across accounts. */
+  streamingMaxChars?(streamId: string, connectionId: string): Promise<number | undefined>;
   capabilities(connectionId: string): ChannelCapabilities & { isolatesStaleUpdates: boolean };
   startStream(input: StreamStart): Promise<SendReceipt | void>;
   updateStream(input: StreamUpdate): Promise<SendReceipt | void>;
@@ -299,7 +301,23 @@ export class StreamDeliveryPump {
     this.#generation.set(streamId, gen);
     this.#lastAttempt.set(streamId, now);
     this.#inflight.set(streamId, { version: claim.version, startedAt: now, terminal: claim.terminal });
-    const card = content === null ? this.#cardContent(record, claim, facts, blocked) : null;
+    if (!preview && record.conversationKind === "direct" && record.targetKind !== "robot" && this.#send.streamingMaxChars !== undefined) {
+      void this.#send.streamingMaxChars(streamId, record.connectionId).then(maxChars => {
+        if (this.#generation.get(streamId) !== gen || !this.#inflight.has(streamId)) return;
+        // Capability resolution crosses the worker boundary: refresh visibility, then fence the actual send.
+        const currentFacts = this.#visibility(streamId), held = this.#bodyBlocked(streamId, currentFacts);
+        this.#facts.set(streamId, currentFacts);
+        this.#sendClaim(record, claim, gen, created, now, false, null, currentFacts, held, maxChars);
+      }).catch(error => { void this.#deliver(streamId, claim, gen, Promise.reject(error), created ? "updated" : "created", false, record); });
+      return;
+    }
+    this.#sendClaim(record, claim, gen, created, now, preview, content, facts, blocked, this.#send.capabilities(record.connectionId).streamingMaxChars);
+  }
+
+  #sendClaim(record: StreamRecordView, claim: StreamClaimView, gen: number, created: boolean, now: number, preview: boolean,
+    content: string | null, facts: VisibilityFacts, blocked: boolean, maxChars?: number): void {
+    const streamId = record.streamId;
+    const card = content === null ? this.#cardContent(record, claim, facts, blocked, maxChars) : null;
     const text = content ?? card!.text;
     const hasReply = card?.hasReply ?? false;
     if (preview) { this.#lastPreview.set(streamId, text); this.#lastUpdateAt.set(streamId, now); }
@@ -630,7 +648,7 @@ export class StreamDeliveryPump {
     return eventAudience({ kind: "body.commit", outputId: "o", text: "" }, facts) !== null;
   }
 
-  #cardContent(record: StreamRecordView, claim: StreamClaimView, facts: VisibilityFacts, blocked: boolean): { text: string; hasReply: boolean; publicReply?: string; waitingForInput: boolean; questionInteraction?: StreamStart["questionInteraction"]; progress?: readonly string[] } {
+  #cardContent(record: StreamRecordView, claim: StreamClaimView, facts: VisibilityFacts, blocked: boolean, maxChars?: number): { text: string; hasReply: boolean; publicReply?: string; waitingForInput: boolean; questionInteraction?: StreamStart["questionInteraction"]; progress?: readonly string[] } {
     const page = this.#cardPage(record);
     const logMissing = page.expired || page.events.length === 0;
     const committed: string[] = [];
@@ -695,7 +713,14 @@ export class StreamDeliveryPump {
       question: allowsQuestion ? question : null,
     });
     const history = record.conversationKind === "group" && claim.terminal ? this.#historyLink(record) : "";
-    const clean = DEFAULT_PUBLIC_PATH_POLICY.sanitize(payload) + history;
+    let clean = DEFAULT_PUBLIC_PATH_POLICY.sanitize(payload) + history;
+    // Private task pages enforce the owner's access. Keep the full durable answer there,
+    // and update this same card with its entry point instead of exceeding a verified limit.
+    // Group answers retain their existing audience/delivery behavior.
+    if (record.conversationKind === "direct" && record.targetKind !== "robot" && maxChars !== undefined && Number.isSafeInteger(maxChars) && maxChars > 0 && clean.length > maxChars) {
+      const entry = `${claim.terminal ? this.#terminalText(record) : "任务正在执行"}\n\n内容超过卡片显示长度，请在任务页查看全文。${this.#historyLink(record)}`;
+      if (entry.length <= maxChars) clean = entry;
+    }
     // The progress window is bounded above; the answer is never a lossy tail preview.
     // Provider rejection must enter the existing delivery fallback/retry path.
     // Direct-chat cards end at a question; inspect the complete durable log as

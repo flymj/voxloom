@@ -13,3 +13,14 @@ test('personal stream sends use the account recorded in the ledger, including fi
   await expect(port.updateStream({streamId:'s1',connectionId:'foreign'} as any)).rejects.toThrow();
   expect(calls).toEqual(['start','update','final']);
 });
+
+test('card budgets resolve through the recorded owner even when connection ids collide', async () => {
+  const root = { capabilities: () => ({ streamingMaxChars: 5000 }) } as any;
+  const records: Record<string, any> = { a: { hostAccountId: 'alice', connectionId: 'same' }, b: { hostAccountId: 'bob', connectionId: 'same' }, p: { hostAccountId: 'platform', connectionId: 'same' } };
+  const port = createAccountStreamSendPort({ root, platformOwnerId: 'platform', ledger: { streamRecord: (id: string) => records[id] ?? null } as any,
+    forAccount: async owner => ({ capabilities: async () => ({ streamingMaxChars: owner === 'alice' ? 3000 : 4000 }) }) as any });
+  expect(await port.streamingMaxChars!('a', 'same')).toBe(3000);
+  expect(await port.streamingMaxChars!('b', 'same')).toBe(4000);
+  expect(await port.streamingMaxChars!('p', 'same')).toBe(5000);
+  await expect(port.streamingMaxChars!('a', 'foreign')).rejects.toThrow();
+});

@@ -37,9 +37,12 @@ test("production async and sync capability ports bind isolation to the actual co
   await port.prefetch(["verified", "other"]);
   expect(port.capabilities("verified").isolatesStaleUpdates).toBe(true);
   expect(port.capabilities("verified").structuredProgress).toBe(true);
+  expect(port.capabilities("verified").streamingMaxChars).toBe(3000);
   expect(port.capabilities("other").isolatesStaleUpdates).toBe(false);
   expect(port.capabilities("other").structuredProgress).not.toBe(true);
+  expect(port.capabilities("other").streamingMaxChars).toBeUndefined();
   connections.get("verified")!.codingCardTemplateId = "replacement";
+  expect(port.capabilities("verified").streamingMaxChars).toBeUndefined();
   expect(port.capabilities("verified").structuredProgress).not.toBe(true);
   expect(port.capabilities("verified").isolatesStaleUpdates).toBe(false);
   writeFileSync(verdictPath, JSON.stringify({ ...verdict, notes: "new evidence file" }));
@@ -155,4 +158,12 @@ test.each(["clean_shared", "private_shared", "missing_bound", "legacy"] as const
   cleanups.push(()=>pump.stop());pump.start();
   for(let i=0;i<4;i++){for(const listener of listeners)listener();await Bun.sleep(0);}
   expect(calls.some(c=>c.includes("SHARED REVIEW RESULT"))).toBe(mode === "clean_shared");
+});
+
+test('task-page origin accepts only a trusted http origin without credentials or a path', () => {
+  expect(app.trustedConsoleOrigin('http://30.21.200.104:47821')).toBe('http://30.21.200.104:47821');
+  expect(app.trustedConsoleOrigin('https://console.example/')).toBe('https://console.example');
+  expect(app.trustedConsoleOrigin(undefined)).toBeUndefined();
+  for (const value of ['https://user:password@console.example', 'https://console.example/leak', 'https://console.example/?token=secret', 'javascript:alert(1)'])
+    expect(() => app.trustedConsoleOrigin(value)).toThrow('console_origin_invalid');
 });

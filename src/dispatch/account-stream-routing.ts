@@ -17,6 +17,7 @@ export function createAccountStreamSendPort(options: {
   return {
     // Unknown personal channels conservatively advertise no stale-write isolation.
     capabilities: id => options.root.capabilities(id),
+    streamingMaxChars: async (streamId, connectionId) => (await (await route(streamId, connectionId)).capabilities(connectionId)).streamingMaxChars,
     startStream: async input => (await route(input.streamId, input.target.connectionId)).startStream(input),
     updateStream: async input => (await route(input.streamId, input.connectionId)).updateStream(input),
     sendFinalized: async input => {

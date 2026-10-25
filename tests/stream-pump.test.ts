@@ -403,3 +403,63 @@ test.each(['active', 'resumed', 'terminal', 'private-group'] as const)('question
   }
   pump.stop();
 });
+
+test("an oversized private answer uses its complete task page without truncating or failing the card", async () => {
+  const led = fakeStreamLedger(), port = fakeStreamPort({ isolatesStaleUpdates: true });
+  const capabilities = port.capabilities.bind(port);
+  port.capabilities = id => ({ ...capabilities(id), streamingMaxChars: 3000 });
+  const full = '完整日报正文。'.repeat(600);
+  led.publish({ version: 1, body: full }); led.publishTerminal(2);
+  const pump = new StreamDeliveryPump({ ledger: led, log: led.log, send: port, visibility: () => led.facts, now: led.now,
+    consoleUrl: 'https://console.example/', taskUrl: () => 'https://console.example/#tasks/t1' });
+  pump.start(); led.advance(3000);
+  for (let i=0;i<12;i++) await Promise.resolve();
+  pump.stop();
+  expect(port.calls.length).toBeGreaterThan(0);
+  for (const call of port.calls) {
+    expect(call.content?.length ?? 0).toBeLessThanOrEqual(3000);
+    expect(call.content).toContain('https://console.example/#tasks/t1');
+    expect(call.content).not.toContain('完整日报正文');
+  }
+  expect(led.log.finalBody('t1')).toBe(full);
+  expect(led.record('s1').quarantined).toBe(false);
+  expect(port.finalizedCount).toBe(0);
+});
+
+ test("a group answer never switches to an owner's private task page because of length", async () => {
+  const led = fakeStreamLedger(), port = fakeStreamPort({ isolatesStaleUpdates: true });
+  const read = led.streamRecord.bind(led);
+  led.streamRecord = id => { const r=read(id); return r===null?r:{...r,conversationKind:"group",targetKind:"conversation"}; };
+  led.facts.conversationKind="group"; led.facts.publicGroupResult=true;
+  const page=led.log.readPage.bind(led.log);led.log.readPage=(id,after,limit)=>{const p=page(id,after,limit);return {...p,events:p.events.map(e=>e.event.kind==="terminal"?{...e,event:{...e.event,resultOutputId:"o1"}}:e)};};
+  const capabilities=port.capabilities.bind(port);port.capabilities=id=>({...capabilities(id),streamingMaxChars:3000});
+  const full="Group body stays in the approved audience. ".repeat(100);
+  led.publish({version:1,body:full});led.publishTerminal(2);
+  const pump=new StreamDeliveryPump({ledger:led,log:led.log,send:port,visibility:()=>led.facts,now:led.now,consoleUrl:"https://console.example/"});
+  pump.start();led.advance(3000);for(let i=0;i<12;i++)await Promise.resolve();pump.stop();
+  expect(port.calls.some(c=>c.content?.includes(full))).toBe(true);
+  expect(port.calls.some(c=>c.content?.includes("内容超过卡片显示长度"))).toBe(false);
+});
+
+test('private send awaits the actual owner budget instead of a same-id root connection', async () => {
+  const led=fakeStreamLedger(),port=fakeStreamPort({isolatesStaleUpdates:true});
+  const capabilities=port.capabilities.bind(port);
+  const send={...port,capabilities:(id:string)=>({...capabilities(id),streamingMaxChars:5000}),streamingMaxChars:async()=>3000};
+  const full='owner report '.repeat(320);led.publish({version:1,body:full});led.publishTerminal(2);
+  const pump=new StreamDeliveryPump({ledger:led,log:led.log,send,visibility:()=>led.facts,now:led.now,consoleUrl:'https://console.example/'});
+  pump.start();led.advance(2000);for(let i=0;i<20;i++)await Promise.resolve();pump.stop();
+  expect(port.calls.length).toBeGreaterThan(0);
+  expect(port.calls.every(c=>(c.content?.length??0)<=3000)).toBe(true);
+  expect(port.calls.some(c=>c.content?.includes('内容超过卡片显示长度'))).toBe(true);
+  expect(led.log.finalBody('t1')).toBe(full);
+});
+
+test('schedule revocation while resolving a worker budget prevents every provider send', async () => {
+  const led=fakeStreamLedger(),port=fakeStreamPort({isolatesStaleUpdates:true});
+  const budget=Promise.withResolvers<number>();let live=true;
+  led.publish({version:1,body:'private answer'});led.publishTerminal(2);
+  const pump=new StreamDeliveryPump({ledger:led,log:led.log,send:{...port,streamingMaxChars:()=>budget.promise},visibility:()=>led.facts,now:led.now,
+    scheduleFence:{matches:()=>true,allowed:()=>live,before:()=>live,sent:()=>{},failed:()=>{}}});
+  pump.start();live=false;budget.resolve(3000);for(let i=0;i<20;i++)await Promise.resolve();pump.stop();
+  expect(port.calls).toEqual([]);
+});

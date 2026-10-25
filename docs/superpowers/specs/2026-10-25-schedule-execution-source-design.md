@@ -19,3 +19,9 @@ Rejecting all cross-conversation delivery changes would prevent a legitimate use
 ## Validation
 
 Regression coverage must exercise cross-Agent delivery edits, private delivery with group execution, execution-source revocation, unknown and mismatched legacy provenance, task-page delivery, queued/restarted occurrences, and workspace continuity. Run frozen dependency install, full tests, typecheck and the shipped binary verification. Submit to both unrelated remote histories and deploy the verified source with the existing Runtime revision.
+
+## Verified private-card budget
+
+A private answer can exceed a connection/template's experimentally verified card limit even after execution succeeds. Propagate that verified limit through the worker capability boundary and resolve it using the stream's recorded owner, since connection IDs may collide across accounts. Before sending, refresh visibility and apply the normal schedule fence. If private content exceeds the limit, update the same card with its owner-authenticated Console task-page entry; preserve the complete durable answer. Do not truncate the stored answer, increase unverified provider limits, revive a failed delivery, or change group audience behavior.
+
+A separate serve process may set `VOXLOOM_CONSOLE_ORIGIN=https://console.example` to its reachable Console origin. Accept only an HTTP(S) origin without credentials, path, query, or fragment. Without a configured origin, keep the existing text instruction to open the Console rather than inventing a URL.

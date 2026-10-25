@@ -10,7 +10,7 @@ export interface StreamIpcWorkerView {
 }
 
 /** In-memory stand-in for the serve root ↔ account worker IPC: the root side speaks the real client semantics. */
-export function createStreamIpcPair(options: { isolatesStaleUpdates?: boolean; failWith?: Error } = {}): {
+export function createStreamIpcPair(options: { isolatesStaleUpdates?: boolean; streamingMaxChars?: number; failWith?: Error } = {}): {
   root: PrivateTaskStreamSendPort;
   worker: StreamIpcWorkerView;
 } {
@@ -23,6 +23,7 @@ export function createStreamIpcPair(options: { isolatesStaleUpdates?: boolean; f
   const adapter: PrivateTaskStreamAdapter = {
     capabilities: (): ChannelCapabilities => ({
       reaction: false, streamingMessage: true, directSend: true, nativeReply: true,
+      ...(options.streamingMaxChars === undefined ? {} : { streamingMaxChars: options.streamingMaxChars }),
       finalizedResultCard: false, feedbackActions: false, templateRevision: null, templateDigest: null,
     }),
     startStream: async (_input: StreamStart): Promise<void> => {
