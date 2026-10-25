@@ -28,7 +28,7 @@ export type SelfErrorCode = (typeof SELF_ERROR_CODES)[number];
 
 /** Fixed codes only: never attach causes, paths or identifiers. */
 export class SelfExecutionError extends Error {
-  constructor(readonly code: SelfErrorCode, readonly details?: { current_revision?: number; reason?: "no_conversation_source" | "scheduled_run" | "legacy_source" | "not_shared_identity_owner"; supported?: ("task_page" | "conversation")[] }) { super(code); this.name = "SelfExecutionError"; }
+  constructor(readonly code: SelfErrorCode, readonly details?: { current_revision?: number; reason?: "no_conversation_source" | "scheduled_run" | "legacy_source" | "not_shared_identity_owner" | "source_audience_changed"; supported?: ("task_page" | "conversation")[] }) { super(code); this.name = "SelfExecutionError"; }
 }
 
 export const selfDescribeArgsSchema = z.object({}).strict();

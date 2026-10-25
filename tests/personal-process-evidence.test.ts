@@ -83,7 +83,7 @@ describe("schema v9", () => {
     expect(recover(root, deps({ bootTimeMs: () => LATER_BOOT })).code).toBe("recovered");
   });
 
-  test.each([26, 27, 99])("refuses schema version %s without clobbering the database", async (version) => {
+  test.each([27, 28, 99])("refuses schema version %s without clobbering the database", async (version) => {
     const { root } = crashed(null);
     const db = new Database(dbFile(root)); db.exec(`PRAGMA user_version=${version}`); db.close();
     const before = await Bun.file(dbFile(root)).bytes();

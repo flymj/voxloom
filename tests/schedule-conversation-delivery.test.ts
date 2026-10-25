@@ -165,6 +165,29 @@ test('private delivery does not acquire execution dependencies on the conversati
   expect(fake.deliveries[0]).not.toHaveProperty('groupConversationId');
 });
 
+test('source-group authority cannot be republished into a different public group by changing delivery', async () => {
+  const f = fixture('group');
+  const created = await f.run('schedule_create', { message: 'read group knowledge', schedule: { kind: 'interval', everySeconds: 900 }, destination: 'initiator' });
+  const original = f.store.get(A, created.schedule_id as string)!, request = f.otherConversation();
+  await expect(f.run('schedule_update', { schedule_id: original.scheduleId, expected_revision: 1, patch: { destination: 'conversation' } }, A, request))
+    .rejects.toMatchObject({ code: 'self_schedule_forbidden', details: { reason: 'source_audience_changed' } });
+  // The send/admission fence also protects records written before this update check existed.
+  f.store.update(A, original.scheduleId, 1, { destination: f.conversations.bind(request, A, 'changing-delivery', NOW) }, NOW);
+  const schedule = f.store.get(A, original.scheduleId)!;
+  expect(await f.occur(schedule)).toBeNull();
+  expect(f.admissions).toEqual([]);
+  expect(f.outcome(schedule)?.reason).toBe('binding_invalid:source_audience_changed');
+});
+
+test('a direct source rebound from A to B and back to A does not revive the old schedule', async () => {
+  const f = fixture(), schedule = await f.create();
+  f.installation.agentId = 'replacement'; f.installation.bindingEpoch += 1;
+  f.installation.agentId = 'agent'; f.installation.bindingEpoch += 1;
+  expect(await f.occur(schedule)).toBeNull();
+  expect(f.admissions).toEqual([]);
+  expect(f.outcome(schedule)?.reason).toBe('binding_invalid:execution_source:execution_binding_changed');
+});
+
 test('a conversation-created task still executes in its source when delivery is changed to task page', async () => {
   const f = fixture('group'), original = await f.create();
   await f.run('schedule_update', { schedule_id: original.scheduleId, expected_revision: 1, patch: { destination: 'task_page' } });

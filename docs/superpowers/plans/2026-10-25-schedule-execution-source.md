@@ -1,6 +1,6 @@
 # Schedule Execution Source Implementation Plan
 
-> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [x]`) syntax for tracking.
 
 **Goal:** Preserve the confirmed execution conversation when scheduled delivery changes, then restore and verify the two production daily reports.
 
@@ -31,9 +31,9 @@
 
 **Interfaces:** Produces typed immutable schedule execution source, occurrence source snapshots and authenticated legacy recovery. Consumes original request/Agent and matching channel intake.
 
-- [ ] Write store/migration tests for immutable source, source snapshots, cross-Agent update and missing legacy provenance; run and observe failures.
-- [ ] Add source schema and transactional migration/recovery without rewriting delivery or history.
-- [ ] Run focused store/migration tests; commit source persistence.
+- [x] Write store/migration tests for immutable source, source snapshots, cross-Agent update and missing legacy provenance; run and observe failures.
+- [x] Add source schema and transactional migration/recovery without rewriting delivery or history.
+- [x] Run focused store/migration tests; commit source persistence.
 
 ### Task 2: Independent admission, workspace and delivery
 
@@ -41,9 +41,9 @@
 
 **Interfaces:** Consumes Task 1 execution source; produces source-based channel admission and destination-based stream records. Live authority must independently validate both.
 
-- [ ] Write failing cross-conversation, private group, source revocation, restart and workspace-continuity regressions.
-- [ ] Capture source at creation; use the occurrence's source for task context and independent destination for every send.
-- [ ] Run focused integration tests and typecheck; commit behavior fix.
+- [x] Write failing cross-conversation, private group, source revocation, restart and workspace-continuity regressions.
+- [x] Capture source at creation; use the occurrence's source for task context and independent destination for every send.
+- [x] Run focused integration tests and typecheck; commit behavior fix.
 
 ### Task 3: Review, submit, recover and verify production
 

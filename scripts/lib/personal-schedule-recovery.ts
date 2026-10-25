@@ -38,7 +38,8 @@ export function recoverPersonalScheduleSources(db: Database, ledger: ChannelTask
     if (plan.executionSource !== null && JSON.stringify(plan.executionSource) !== JSON.stringify(source)) return fail("source_conflict");
     const connection = facts.connection(source.hostAccountId, source.connectionId);
     if (!connection?.robotCode) return fail("source_unavailable");
-    const destination: ConversationDestination = { ...source, deliveryTarget: "initiator", robotCode: connection.robotCode,
+    const { bindingEpoch: _epoch, executionBinding: _share, ...address } = source;
+    const destination: ConversationDestination = { ...address, deliveryTarget: "initiator", robotCode: connection.robotCode,
       consent: { at: options.now, requestId: `operator-source-recovery:${plan.scheduleId}:${options.now}` } };
     if (conversations.validate(destination) !== null) return fail("destination_unavailable");
     if (options.enqueueAt !== undefined && db.query("SELECT 1 FROM personal_schedule_runs r LEFT JOIN personal_runtime_slots s ON s.request_id=r.request_id WHERE r.schedule_id=? AND (r.outcome='pending' OR s.phase IN ('reserved','starting','bound','cleanup_pending')) LIMIT 1").get(plan.scheduleId)) return fail("occurrence_busy");

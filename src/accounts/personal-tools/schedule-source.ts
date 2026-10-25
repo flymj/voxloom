@@ -13,7 +13,7 @@ export const scheduleChannelBindingShape = {
 /** Execution authority captured at creation, never derived from a later delivery edit. */
 export const scheduleExecutionSourceSchema = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("personal") }).strict(),
-  z.object({ kind: z.literal("conversation"), ...scheduleChannelBindingShape }).strict(),
+  z.object({ kind: z.literal("conversation"), ...scheduleChannelBindingShape, bindingEpoch: z.number().int().nonnegative().optional() }).strict(),
 ]);
 export type ScheduleExecutionSource = z.infer<typeof scheduleExecutionSourceSchema>;
 export type ScheduleConversationSource = Extract<ScheduleExecutionSource, { kind: "conversation" }>;
