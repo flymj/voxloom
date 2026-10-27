@@ -16,6 +16,9 @@ export interface ApiOptions {
   readonly body?: unknown;
   /** Multipart body (skill library upload); the browser sets the boundary content type. Exclusive with `body`. */
   readonly form?: FormData;
+  /** Raw chunk upload (knowledge create wizard): sent as application/octet-stream with the chunk's hex sha256 in
+   * x-content-sha256. PUT only, exclusive with `body` and `form`. */
+  readonly octet?: { readonly bytes: Uint8Array; readonly sha256: string };
   readonly accountId?: string;
   readonly preserveSession?: boolean;
   readonly signal?: AbortSignal;
@@ -162,14 +165,20 @@ export function createConsoleApi(deps: ApiDependencies) {
         || !["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"].includes(method)
         || (responseType === "bytes" && method !== "GET")) throw invalidRequest();
       const headers = new Headers();
-      let body: string | FormData | undefined;
+      let body: string | FormData | Uint8Array | undefined;
       try {
         const accountId = options.accountId ?? (context.principal.kind === "account" ? context.principal.userId : undefined);
         if (accountId !== undefined) headers.set("x-voxloom-account-id", accountId);
         if (target.admin && context.principal.kind === "operator") {
           headers.set("Authorization", "Bearer " + context.principal.token);
         }
-        if (options.form !== undefined) {
+        if (options.octet !== undefined) {
+          if (options.body !== undefined || options.form !== undefined || method !== "PUT" || !/^[0-9a-f]{64}$/.test(options.octet.sha256)
+            || !(options.octet.bytes instanceof Uint8Array)) throw invalidRequest();
+          body = options.octet.bytes;
+          headers.set("Content-Type", "application/octet-stream");
+          headers.set("x-content-sha256", options.octet.sha256);
+        } else if (options.form !== undefined) {
           if (options.body !== undefined || method !== "POST") throw invalidRequest();
           body = options.form;
         } else if (options.body !== undefined) {
