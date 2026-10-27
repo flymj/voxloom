@@ -257,3 +257,30 @@ S1 到 S3 可以先上线，不依赖钉钉；S4 依赖 DWS 命令核实的结�
 - **构建时间**：`minimal_fts` 不调用模型，但几千个文件的解析可能要十几分钟，所以进度视图要明确告诉用户「可以关闭」。KnowLoom 任务**没有**宿主侧超时；只要还在产生事件就继续等。连续 10 分钟没有新事件时，再查一次任务状态，并在界面上标注「KnowLoom 无响应」，不会自动取消。
 - **文件数**：原定 1000 个，按 1 GiB 等比例放宽到 5000 个。钉钉预览的节点上限同步提高到 5000，超时提高到 180 秒。
 - KnowLoom 侧没有按租户的配额，不用改 KnowLoom。
+
+## §A DWS 命令对照表（1.0.62，来自 --help 与随包文档）
+
+来源：npm 包 `dingtalk-workspace-cli@1.0.62` 的 Linux amd64 二进制（校验和已核对）的 `--help`，以及随包的 `skills/references/products/{wiki,doc,drive}.md`。本机没有登录，**输出 JSON 的真实字段没有抓到过**。实现里把这张表放在 `src/knowledge/kb-create/dingtalk.ts` 的常量 `DWS_COMMANDS`，注释标注 `LIVE-CAPTURE`。
+
+所有调用都经 `src/accounts/personal-tools/dws-export.ts` 的导出入口：以用户本人的 DWS 登录（`--profile <orgId>:<subjectId>`）运行，每次只持有 provider 一次调用，输出上限 24 MiB（对话动作仍是 64 KB），每个用户每秒不超过 2 次调用。
+
+| 用途 | argv（省略 `--profile`） | 读取的字段 | 核实情况 |
+|---|---|---|---|
+| 链接解析、类型、元数据 | `doc info --node <id｜/i/nodes/ URL｜document/edit?dentryKey=… URL> --format json` | `nodeId`、`name｜title`、`contentType`（`ALIDOC`｜`DOCUMENT`…）、`extension`（`adoc`｜`axls`｜`able`｜`pdf`｜`dlink`…）、`nodeType`、修改时间、版本 | 命令与参数：help／文档；字段名：文档文字描述，**未抓包** |
+| 知识库名称 | `wiki space get --workspace <id> --format json` | `name｜title｜workspaceName` | 同上 |
+| 知识库根或其中文件夹的子节点 | `wiki node list --workspace <ws> [--folder <nodeId>] --limit 50 [--cursor <c>] --format json` | 列表数组（`items｜nodes｜nodeList｜…`）、`nextCursor｜nextPageToken｜pageToken`、`hasMore` | 命令与分页参数：help（`--cursor` 取上次的 `pageToken`）；输出形态：**未抓包** |
+| 文档文件夹的子节点（`/i/nodes/` 链接指向文件夹） | `doc +list --folder <nodeId> --limit 50 [--cursor <c>] --format json` | 同上；help 写明分页游标是 `nextPageToken` | 同上 |
+| 在线文档正文（Markdown） | `doc read --node <id> --format json`（`doc +fetch --node` 也存在，对话动作在用；导出用更简单的 `read`） | `content｜markdown｜text｜body｜data｜result` 中的字符串 | 命令：help／文档（只返回 Markdown，仅限有「下载」权限的文档）；字段：**未抓包** |
+| 钉盘文件大小、时间 | `drive info --node <fileId> [--space-id <n>] --format json` | `fileSize`、修改时间 | 命令：help；help 另写明 `doc info` 可能不返回大小 |
+| 下载钉盘文件 | `drive download --node <fileId> --output <path/file.ext> [--space-id <n>]` | 落盘到 `--output`（临时目录在用户的 DWS tmp 下，导入后即删） | 命令：help／文档（大文件自动分片、断点续传） |
+
+识别规则（`describe`）：`extension=adoc` → 文档；`axls`、`able` → 跳过 `sheet`；其他 ALIDOC 类型（脑图 `amind`、白板 `adraw`、演示 `appt`、快捷方式 `dlink`）和音视频、图片 → 跳过 `unsupported`；`pdf｜doc｜docx｜xlsx｜md｜markdown｜html｜htm｜txt` → 钉盘文件原样下载；无扩展名或未知 → `unsupported`。文件夹由 `nodeType｜type｜dentryType` 为 folder 判定。
+
+链接规范化：接受 `alidocs.dingtalk.com/i/nodes/<id>`、`/i/spaces/<ws>/overview`、`/document/edit｜preview?dentryKey=<k>`（只保留 `dentryKey`，其余查询串和 `#` 丢弃）。`/i/p/…` 分享短链被 DWS 明确不支持，预览报 `share_link_unsupported`。`/i/spaces/<ws>/<段>/<nodeId>` 形式按「空间内的单个节点」处理，**未核实**。
+
+错误分类（`dws-export.ts`）：登录过期复用对话驱动的判断（stderr 与结构化错误码）；限流 `429｜rate limit｜too many requests｜限流｜频率…` → 退避 5 次后该篇记 `rate_limited`；`forbidden.accessDenied｜not found｜NodeNotExist｜无权限｜已删除…` → 该篇记 `no_permission`。这些措辞同样**未抓包**。
+
+### 已核实与待核实
+
+- 已核实（help／随包文档）：上表全部子命令与参数名、`--profile`、`--format json`、`--cursor` 分页、`drive download --output`、`doc read` 返回 Markdown、`hasMore／nextCursor／nextPageToken` 分页约定（`references/global-reference.md`）、`doc info` 的 `contentType／extension／nodeType` 路由规则。
+- 待在 box 上用已登录账号核实：各命令 JSON 的真实字段名（尤其是修改时间、版本号、`fileSize`、列表数组的键名和游标键名）、`/i/spaces/` 子路径链接格式、限流与无权限的报错措辞、`wiki node list` 返回的文件夹节点能否继续用同一 workspace 展开、知识库里的上传文件能否用 `drive download` 下载（可能需要 `--space-id`）。实现对未知形态一律保守：该节点记 `unsupported`，不会让任务崩溃。

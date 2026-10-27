@@ -54,6 +54,7 @@ import { preparePersonalAction } from "./actions.ts";
 import { DwsAccountLifecycle } from "./dws-auth.ts";
 import { createDwsActionDriver } from "./dws-driver.ts";
 import { DwsInflightRegistry } from "./dws-inflight.ts";
+import { createDwsExportRunner, type DwsExportRunner } from "./dws-export.ts";
 import { createNativeCliHost, type NativeCliOutcome } from "./native-cli-host.ts";
 import { NATIVE_CLI_EXECUTOR_GUIDANCE } from "../../skills/default-provider-skills.ts";
 import { applyLegacyWrapperPolicy } from "./actions.ts";
@@ -651,6 +652,7 @@ export class PersonalToolsService implements PersonalHttpService {
   #pruneTimer: ReturnType<typeof setInterval> | null = null;
   readonly #operations = new OperationRecords();
   readonly #dws: DwsAccountLifecycle | null = null;
+  readonly #dwsExport: DwsExportRunner | null = null;
   readonly #pluginBootstrap: BuiltinBootstrapResult[] = [];
   readonly #nativeCliOwner: string | null | (() => string | null);
   readonly #nativeCliMultiUser: boolean;
@@ -723,6 +725,7 @@ export class PersonalToolsService implements PersonalHttpService {
         const inflight=new DwsInflightRegistry();
         this.#dws=new DwsAccountLifecycle({store:this.#store,runtime,inflight,...(options.dws?.lifetimeMs===undefined?{}:{lifetimeMs:options.dws.lifetimeMs})});
         dwsDriver=createDwsActionDriver({store:this.#store,runtime,inflight});
+        this.#dwsExport=createDwsExportRunner({store:this.#store,runtime,inflight});
         for(const provider of ['a1','github'] as const)this.#nativeAccounts.set(provider,new NativeAccountLifecycle(this.#store,createNativeAccountRuntime({platformRoot:options.platformRoot,store:this.#store,provider}),inflight));
         this.#nativeCli=createNativeCliHost({store:this.#store,runtime,inflight,a1:()=>this.#nativeAccounts.get('a1')?.runtime,github:()=>this.#nativeAccounts.get('github')?.runtime,...(options.dws?.lifetimeMs===undefined?{}:{lifetimeMs:options.dws.lifetimeMs})});
       }catch(error){this.#store.close();throw error;}
@@ -1123,6 +1126,8 @@ export class PersonalToolsService implements PersonalHttpService {
   }
   /** Passed to RuntimeHost.start. Null when personal execution is not configured. */
   hostOptions(): PersonalHostOptions | null { return this.#hostOptions; }
+  /** One-DWS-command-per-call runner for the DingTalk knowledge-base import; null when DWS is not part of this service (rehearsal). */
+  dwsExport(): DwsExportRunner | null { return this.#dwsExport; }
   /** Stops every in-flight provider process and waits for positive closure. Call before {@link close}. */
   async drain(): Promise<void> { await Promise.all([this.#dws?.drain(), ...[...this.#nativeAccounts.values()].map(account => account.drain())]);
     await this.#nativeCli?.reconcile();for(const tracked of this.#tracked.values())if(tracked.final!==null)this.#retryCleanup(tracked);

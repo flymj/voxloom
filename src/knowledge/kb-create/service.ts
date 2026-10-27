@@ -246,7 +246,7 @@ export class KbCreateService {
     const timeout = AbortSignal.timeout(180_000);
     try { return await collector.preview(accountId, links, AbortSignal.any([signal, timeout])); }
     catch (error) {
-      if (error instanceof JobFailure && error.code === "dws_login_required") throw new ApiError(409, "dws_login_required");
+      if (error instanceof JobFailure && (error.code === "dws_login_required" || error.code === "dws_auth_expired")) throw new ApiError(409, error.code);
       throw new ApiError(502, "dingtalk_failed");
     }
   }
