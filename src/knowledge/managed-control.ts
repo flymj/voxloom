@@ -39,7 +39,7 @@ export function isManagedKnowledgePath(path: string): boolean {
   return path === MANAGED_KNOWLEDGE_PREFIX || path.startsWith(`${MANAGED_KNOWLEDGE_PREFIX}/`);
 }
 
-class GatewayError extends Error {
+export class GatewayError extends Error {
   constructor(readonly status: number, readonly code: string) { super(code); }
 }
 const fail = (status: number, code: string): never => { throw new GatewayError(status, code); };
@@ -84,7 +84,7 @@ function managedQuery(request: Request, suffix: string): string {
   return "?" + keys.filter(key => values.has(key)).map(key => `${key}=${values.get(key)}`).join("&");
 }
 
-function supervisorConfig(): { origin: string; token: string } {
+export function supervisorConfig(): { origin: string; token: string } {
   const raw = (process.env.VOXLOOM_KNOWLOOM_SUPERVISE_URL ?? "").trim();
   const token = (sealedSecret("VOXLOOM_KNOWLOOM_SUPERVISE_TOKEN") ?? "").trim();
   const match = /^http:\/\/127\.0\.0\.1(?::([1-9][0-9]{0,4}))?\/?$/u.exec(raw);
@@ -94,12 +94,12 @@ function supervisorConfig(): { origin: string; token: string } {
   return { origin: new URL(raw).origin, token };
 }
 
-function parseJson(bytes: Uint8Array, status: number, code: string): unknown {
+export function parseJson(bytes: Uint8Array, status: number, code: string): unknown {
   try { return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)); }
   catch { return fail(status, code); }
 }
 
-function connection(value: unknown, accountId: string): { url: string; token: string } {
+export function connection(value: unknown, accountId: string): { url: string; token: string } {
   if (value === null || typeof value !== "object" || Array.isArray(value)) return fail(502, "managed_descriptor_invalid");
   const dto = value as Record<string, unknown>;
   const keys = ["schema_version", "account_id", "generation", "management_url", "token"];
@@ -116,8 +116,17 @@ function connection(value: unknown, accountId: string): { url: string; token: st
   return { url: dto.management_url, token: dto.token };
 }
 
-function jsonContent(response: Response): boolean {
+export function jsonContent(response: Response): boolean {
   return /^application\/json(?:\s*;[^\r\n]*)?$/iu.test(response.headers.get("content-type") ?? "");
+}
+
+export const MANAGED_MAX_DESCRIPTOR = MAX_DESCRIPTOR;
+
+/** The one supervisor call that mints a managed connection descriptor for an account. */
+export function fetchManagedDescriptor(config: { origin: string; token: string }, owner: string, signal: AbortSignal): Promise<Response> {
+  return fetchDirectLoopback(`${config.origin}/v1/tenants/${owner}/management`, {
+    method: "POST", headers: { "X-KnowLoom-Supervise-Token": config.token }, signal, redirect: "error",
+  });
 }
 
 function upstreamFailure(status: number): Response {
@@ -229,9 +238,7 @@ export async function proxyManagedKnowledgeRequest(request: Request, options: {
     }
     const config = supervisorConfig();
     phase = "supervisor";
-    const descriptor = await wait(fetchDirectLoopback(`${config.origin}/v1/tenants/${owner}/management`, {
-      method: "POST", headers: { "X-KnowLoom-Supervise-Token": config.token }, signal: abort.signal, redirect: "error",
-    }));
+    const descriptor = await wait(fetchManagedDescriptor(config, owner, abort.signal));
     checkpoint();
     if (descriptor.status !== 200) { void descriptor.body?.cancel().catch(() => {}); return failure(503, "managed_supervisor_unavailable"); }
     if (!jsonContent(descriptor)) fail(502, "managed_descriptor_invalid");
