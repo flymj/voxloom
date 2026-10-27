@@ -17,3 +17,37 @@
 .vk-steps-body > [hidden] { display: none; }
 .vk-form { display: grid; gap: 10px; margin-top: 12px; }
 .vk-advanced summary { cursor: pointer; font-size: 11px; color: var(--muted); margin-bottom: 6px; }
+
+/* One-click creation wizard (create-wizard.ts / create-progress.ts). */
+.vk-page .vk-simple .vk-stepper, .vk-page .vk-simple .vk-steps-body { display: none; }
+.vk-advanced-bar { display: flex; gap: 8px; margin-top: 12px; }
+.vk-tabs { display: flex; gap: 4px; margin: 12px 0 10px; border-bottom: 1px solid var(--line); }
+.vk-tab { border: 0; background: none; padding: 6px 12px; cursor: pointer; border-bottom: 2px solid transparent; color: var(--muted); }
+.vk-tab.active { color: inherit; border-bottom-color: currentColor; }
+.vk-tab-body { display: grid; gap: 10px; }
+.vk-drop { border: 1px dashed var(--line); border-radius: 8px; padding: 14px; text-align: center; }
+.vk-drop-over { background: var(--line); }
+.vk-drop-actions { display: flex; gap: 8px; justify-content: center; flex-wrap: wrap; margin: 8px 0; }
+.vk-files, .vk-phases { list-style: none; margin: 0; padding: 0; }
+.vk-files { max-height: 240px; overflow: auto; }
+.vk-file, .vk-node { display: flex; align-items: center; gap: 8px; padding: 3px 0; font-size: 11px; }
+.vk-file-path, .vk-node-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.vk-grey { opacity: .55; }
+.vk-reason { color: var(--muted); font-size: 11px; }
+.vk-tree { max-height: 320px; overflow: auto; border: 1px solid var(--line); border-radius: 6px; padding: 6px 8px; }
+.vk-summary { margin: 6px 0 0; font-size: 12px; }
+.vk-fail { margin: 6px 0 0; font-size: 12px; color: var(--danger, #c0392b); }
+.vk-progress-head { display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 6px; }
+.vk-bar { height: 8px; border-radius: 4px; background: var(--line); overflow: hidden; }
+.vk-bar-fill { height: 100%; background: var(--accent, #2563eb); transition: width .3s; }
+.vk-bar-failed .vk-bar-fill { background: var(--danger, #c0392b); }
+.vk-phases { margin: 12px 0; display: grid; gap: 4px; }
+.vk-phase { display: flex; gap: 8px; font-size: 12px; }
+.vk-phase-mark { width: 14px; text-align: center; }
+.vk-phase-label { flex: 1; }
+.vk-phase[data-state="pending"] { color: var(--muted); }
+.vk-status-cell { display: inline-flex; align-items: center; gap: 6px; }
+.vk-mini-bar { display: inline-block; width: 48px; height: 4px; border-radius: 2px; background: var(--line); overflow: hidden; }
+.vk-mini-fill { display: block; height: 100%; background: var(--accent, #2563eb); }
+.vk-report { margin-top: 10px; font-size: 12px; }
+.vk-report-list ul { max-height: 200px; overflow: auto; padding-left: 18px; }

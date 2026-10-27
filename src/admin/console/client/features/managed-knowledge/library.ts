@@ -1,7 +1,7 @@
 import type { StatusKind } from "../../ui/index.ts";
 
 /** 知识库 list rows (spec §6.9): own managed KBs, own KnowLoom sources and read-only platform shares. */
-export type RowKind = "kb" | "source" | "shared";
+export type RowKind = "kb" | "source" | "shared" | "job";
 export interface LibraryStatus { kind: StatusKind; text: string }
 export const STATUS = {
   ready: { kind: "ok", text: "可用" } as LibraryStatus,
@@ -15,6 +15,8 @@ export interface LibraryRow {
   id: string; kind: RowKind; name: string; origin: "本人" | "平台共享"; status: LibraryStatus;
   /** Every ref an Agent may bind this row's knowledge under (see GET /knowledge/visible). */
   refs: string[]; updatedAt: number | null; sourceId?: string; kbId?: string; label?: string; docs?: number;
+  /** 创建中 rows (one-click wizard): job id and the 0..100 shown in the mini bar. */
+  jobId?: string; progress?: number;
 }
 
 /** The managed build flow, rendered as the detail stepper. */

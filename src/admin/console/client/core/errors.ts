@@ -196,6 +196,31 @@ function sharedMcpError(status: number, payload: unknown): ApiError | null {
   return null;
 }
 
+/** One-click knowledge base creation codes (src/knowledge/kb-create). `received`, `details` and `limits` ride along as inert data. */
+const kbCreateMessages = Object.freeze({
+  limit_exceeded: "超过上限：总量 1 GiB、5000 个文件、单个文件 16 MiB。",
+  unsupported_type: "有文件格式暂不支持，请取消勾选或移除后重试。",
+  insufficient_disk: "服务器磁盘空间不足，暂时无法接收这批文件。",
+  job_active: "已有一个知识库正在创建，请等它完成后再新建。",
+  offset_mismatch: "上传位置与服务器不一致，将从服务器已收到的位置继续。",
+  upload_incomplete: "还有文件没有传完，请继续上传。",
+  dws_login_required: "需要先登录钉钉（DWS）才能读取文档。",
+  dingtalk_unavailable: "钉钉文档来源暂不可用，请稍后重试或改用上传。",
+  dingtalk_failed: "读取钉钉失败，请稍后重试。",
+});
+function kbCreateError(status: number, payload: unknown): ApiError | null {
+  if (status < 400 || status > 599 || status === 401 || !payload || typeof payload !== "object" || Array.isArray(payload)) return null;
+  const row = payload as Record<string, unknown>;
+  if (typeof row.code !== "string" || !Object.hasOwn(kbCreateMessages, row.code)) return null;
+  const extra: Record<string, unknown> = {};
+  if (typeof row.received === "number" && Number.isSafeInteger(row.received) && row.received >= 0) extra.received = row.received;
+  if (Array.isArray(row.details)) extra.details = row.details.slice(0, 200).flatMap(item => {
+    const d = item as { relPath?: unknown; reason?: unknown } | null;
+    return d && typeof d.relPath === "string" && typeof d.reason === "string" ? [{ relPath: d.relPath.slice(0, 1024), reason: d.reason.slice(0, 64) }] : [];
+  });
+  return new ApiError(status, row.code, kbCreateMessages[row.code as keyof typeof kbCreateMessages], undefined, undefined, Object.freeze(extra));
+}
+
 export function responseError(status: number, payload: unknown): ApiError {
   if (payload && typeof payload === "object" && (payload as {code?:unknown}).code === "platform_model_in_use") {
     const refs = (payload as {references?:unknown}).references;
@@ -206,6 +231,8 @@ export function responseError(status: number, payload: unknown): ApiError {
     return new ApiError(status,"platform_model_in_use","模型仍被引用，请先调整："+labels.join("；"));
   }
 
+  const kbCreate = kbCreateError(status, payload);
+  if (kbCreate !== null) return kbCreate;
   const shared = sharedMcpError(status, payload);
   if (shared !== null) return shared;
   const assistant = assistantError(status, payload);

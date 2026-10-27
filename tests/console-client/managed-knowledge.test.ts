@@ -73,7 +73,7 @@ async function setup(handler = fixture().handler, operator = false) {
   };
   const input = h.input;
   h.input = (id: string, value: string, event?: string) => {
-    if (id === "managed-create-name" && !h.document.getElementById(id)) base("新建知识库").click();
+    if (id === "managed-create-name" && !h.document.getElementById(id)) base("高级：手动新建").click();
     return input(id, value, event);
   };
   return h;
@@ -87,7 +87,7 @@ const file = (name = "notes.md", text = "abc") => ({ name, size: text.length, ar
 const writes = (h: Harness) => h.calls.filter(c => c.options?.method && c.options.method !== "GET");
 
 test("managed page is lazy, personal-only, and unavailable is not an empty catalog", async () => {
-  const h = await setup(); expect(h.calls).toHaveLength(0); await h.page.refresh(); expect(selectedKb(h)).toBe(""); expect(h.calls.every(c => c.path === P + "/capabilities" || c.path === P + "/kbs" || c.path.startsWith("/knowledge/s") || c.path === "/knowledge/visible" || c.path === "/agents")).toBe(true); h.dispose();
+  const h = await setup(); expect(h.calls).toHaveLength(0); await h.page.refresh(); expect(selectedKb(h)).toBe(""); expect(h.calls.every(c => c.path === P + "/capabilities" || c.path === P + "/kbs" || c.path.startsWith("/knowledge/s") || c.path === "/knowledge/visible" || c.path === "/agents" || c.path === "/knowledge/create-jobs")).toBe(true); h.dispose();
   const op = await setup(undefined, true); await op.page.refresh(); expect(op.calls).toHaveLength(0); expect(op.page.node.textContent).toContain("个人账号"); op.dispose();
   const bad = await setup(async () => { throw { status: 503, message: "SECRET" }; }); await bad.page.refresh(); expect(bad.page.node.textContent).toContain("不可用"); expect(bad.page.node.textContent).not.toContain("暂无知识库"); expect(bad.page.node.textContent).not.toContain("SECRET"); bad.dispose();
 });
@@ -349,7 +349,7 @@ test("missing capabilities and an unavailable refresh block subsequent stale mut
 
 test("capability omission never authorizes hidden reads or writes and unavailable refresh locks stale actions", async () => {
   const f = fixture(); let down = false;
-  const h = await setup(async (path, options) => { if (down) throw { status: 503 }; if (path === P + "/capabilities") return { schema_version: "knowloom.managed-capabilities.v1", features: ["kb.list", "kb.get"] }; return f.handler(path, options); }); await h.page.refresh(); await choose(h); const agentReads = h.calls.filter(c => c.path === "/agents").length; h.button("读取可关联 Agent").click(); await flush(); expect(h.calls.filter(c => c.path === "/agents").length).toBe(agentReads); down = true; await h.page.refresh(); h.button("新建知识库").click(); await flush(); expect(h.document.body.querySelector(".vl-drawer")).toBeNull(); expect(h.page.node.textContent).toContain("不可用"); h.dispose();
+  const h = await setup(async (path, options) => { if (down) throw { status: 503 }; if (path === P + "/capabilities") return { schema_version: "knowloom.managed-capabilities.v1", features: ["kb.list", "kb.get"] }; return f.handler(path, options); }); await h.page.refresh(); await choose(h); const agentReads = h.calls.filter(c => c.path === "/agents").length; h.button("读取可关联 Agent").click(); await flush(); expect(h.calls.filter(c => c.path === "/agents").length).toBe(agentReads); down = true; await h.page.refresh(); h.button("高级：手动新建").click(); await flush(); expect(h.document.body.querySelector(".vl-drawer")).toBeNull(); expect(h.page.node.textContent).toContain("不可用"); h.dispose();
 });
 
 test("operator library page names the concrete path to personal knowledge", async () => {
