@@ -95,10 +95,12 @@ export function openCreateWizard(deps: WizardDeps): Wizard {
   }
   function nodeRow(node: DtNode, depth: number): HTMLElement {
     const row = el("div", "vk-node" + (node.includable ? "" : " vk-grey")); row.style.paddingLeft = depth * 18 + "px"; row.dataset.nodeId = node.nodeId;
-    const box = check("kb-node-" + node.nodeId, "", node.includable && !excluded.has(node.nodeId), on => { if (on) excluded.delete(node.nodeId); else excluded.add(node.nodeId); renderFooter(); renderSummary(); });
-    const control = box.querySelector("input") as HTMLInputElement; control.disabled = !node.includable;
+    const control = input("kb-node-" + node.nodeId, "", "checkbox"); control.className = "vk-node-box";
+    control.checked = node.includable && !excluded.has(node.nodeId); control.disabled = !node.includable;
+    control.setAttribute("aria-label", node.title);
+    control.addEventListener("change", () => { if (control.checked) excluded.delete(node.nodeId); else excluded.add(node.nodeId); renderFooter(); renderSummary(); });
     const label = el("span", "vk-node-title", node.title); label.title = node.title;
-    row.append(box, label, el("span", "muted", TYPE_TEXT[node.type] ?? "其他"));
+    row.append(control, label, el("span", "muted", TYPE_TEXT[node.type] ?? "其他"));
     if (!node.includable) row.append(el("span", "vk-reason", reasonText(node.skipReason ?? "unsupported")));
     return row;
   }
@@ -281,6 +283,7 @@ export function openCreateWizard(deps: WizardDeps): Wizard {
       if (tab === "upload") for (const item of sendable) deps.picked.set(pickedKey(item.relPath, item.size), item);
       deps.onJob(job);
       body.replaceChildren(); footer.replaceChildren();
+      const heading = panel.root.querySelector("h2"); if (heading) heading.textContent = "创建进度";
       handle = mountProgress({ ctx, body, footer, visible: deps.visible, pollMs: deps.pollMs, picked: deps.picked, onJob: deps.onJob, close: () => { void panel.close(); } }, job);
     } catch (error) {
       try { ok(); } catch { return; }
