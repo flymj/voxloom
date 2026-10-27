@@ -132,6 +132,8 @@ import { issueKnowLoomTenantToken, revokeKnowLoomTenantToken } from "../knowledg
 import { KnowLoomTenantReconciler } from "../knowledge/tenant-reconciler.ts";
 import { proxyAccountRequest } from "../accounts/gateway.ts";
 import { isManagedKnowledgePath, proxyManagedKnowledgeRequest } from "../knowledge/managed-control.ts";
+import { handleKbCreateRequest, isKbCreatePath } from "../knowledge/kb-create/http.ts";
+import { KbCreateService, type KbCreateOptions } from "../knowledge/kb-create/service.ts";
 import { handleTelemetryRequest, versionTelemetryErrorResponse } from "../telemetry/http.ts";
 import {
   PROVISIONS_STATE_FILE,
@@ -573,6 +575,8 @@ export async function startAdminConsole(options: {
   publicOrigin?: string;
   accountWorker?: boolean;
   accountWorkers?: AccountWorkerPool;
+  /** Root only: overrides for the one-click knowledge base job service (DingTalk collector, tests). */
+  kbCreate?: Partial<Omit<KbCreateOptions, "dataRoot">>;
   /** Explicit trusted host policy; Agent publication/access alone never grants personal actions. */
   personalTaskPolicy?: (userId: string, agent: AgentRef) => PersonalTaskPolicy | null;
   /**
@@ -1207,7 +1211,7 @@ export async function startAdminConsole(options: {
       fetch: async (request, bunServer) => {
         // Informational only (login-link used_ip); test doubles may not implement requestIP.
         const peer = typeof bunServer?.requestIP === "function" ? bunServer.requestIP(request)?.address : undefined;
-        if (!isSkillLibraryUploadRequest(request) && request.body !== null) {
+        if (!isSkillLibraryUploadRequest(request) && !isKbCreatePath(new URL(request.url).pathname) && request.body !== null) {
           const declared = request.headers.get("content-length");
           if (declared !== null && (!Number.isSafeInteger(Number(declared)) || Number(declared) < 0 || Number(declared) > MAX_BODY_BYTES)) {
             return jsonResponse(413, { code: "payload_too_large", message: "Request body is too large." });
@@ -1263,6 +1267,8 @@ export async function startAdminConsole(options: {
       grantStore = GrantStore.open(options.paths.root);
       accountContext.grants = createGrantAdminHandler(new GrantAdminService(grantStore, registry, skillGrantLevelsAt(options.paths.root)));
       accountContext.grantShares = new GrantAccountHttp({ auth: accountContext.auth, store: grantStore, registry, origin });
+      accountContext.kbCreate = new KbCreateService({ ...options.kbCreate, dataRoot: options.paths.root });
+      accountContext.kbCreate.start();
       accountContext.capabilityShares = new CapabilityShares({ auth: accountContext.auth, registry, origin,
         pluginName: pluginId => personalService?.pluginDisplayName(pluginId) ?? null,
         sharedServer: (accountId, serverId) => {
@@ -1384,6 +1390,7 @@ export async function startAdminConsole(options: {
         await personalService?.drain().catch(() => {});
         personalService?.close();
         machineDirectory?.close();
+        await accountContext.kbCreate?.stop();
         grantStore?.close();
         bindParentLinkRunEventsSink(null);
         await Promise.all([closingKnowledge, accountContext.workers?.close()]);
@@ -1406,6 +1413,7 @@ export async function startAdminConsole(options: {
     await personalService?.drain().catch(() => {});
     personalService?.close();
     machineDirectory?.close();
+    await accountContext.kbCreate?.stop();
     grantStore?.close();
     bindParentLinkRunEventsSink(null);
     await Promise.all([knowledge?.close(), accountContext.workers?.close()]);
@@ -1579,6 +1587,8 @@ interface ConsoleAccountContext {
   grantShares?: GrantAccountHttp;
   /** Parent only: `GET /login/link/:token`, the landing of a one-time login link (R4). */
   loginLinks?: LoginLinkHttp;
+  /** Parent only: the one-click knowledge base job service (`/knowledge/create-jobs`, `/knowledge/dingtalk/preview`). */
+  kbCreate?: KbCreateService;
 }
 
 function publicErrorMessage(error: unknown): string {
@@ -1636,6 +1646,13 @@ async function handleRequest(
       if (accounts.auth === null) return jsonResponse(401, { code: "unauthorized" });
       return await proxyManagedKnowledgeRequest(request, { auth: accounts.auth, origin });
     }
+    // The one-click KB wizard shares the gateway's root-only, cookie-only contract (its own body limits, octet-stream chunks).
+    if (isKbCreatePath(url.pathname)) {
+      if (accounts.worker) return jsonResponse(403, { code: "personal_account_required" });
+      if (accounts.auth === null) return jsonResponse(401, { code: "unauthorized" });
+      if (accounts.kbCreate === undefined) return jsonResponse(503, { code: "unavailable" });
+      return await handleKbCreateRequest(request, { auth: accounts.auth, origin, service: accounts.kbCreate });
+    }
     if (accounts.auth !== null && accounts.workers !== null) {
       // The proxy rewrites Origin for the private worker. Validate the browser's
       // Origin first for ops mutations; a worker cannot recover that evidence.
@@ -1651,7 +1668,7 @@ async function handleRequest(
     });
   }
   // A valid operator or private worker bearer must not impersonate a cookie user.
-  if (isManagedKnowledgePath(url.pathname)) {
+  if (isManagedKnowledgePath(url.pathname) || isKbCreatePath(url.pathname)) {
     return jsonResponse(403, { code: "personal_account_required" });
   }
   const mutation = request.method !== "GET" && request.method !== "HEAD";
