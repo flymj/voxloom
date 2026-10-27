@@ -51,3 +51,13 @@
 .vk-mini-fill { display: block; height: 100%; background: var(--accent, #2563eb); }
 .vk-report { margin-top: 10px; font-size: 12px; }
 .vk-report-list ul { max-height: 200px; overflow: auto; padding-left: 18px; }
+
+/* Tree checkboxes stay native-size; rows are compact. */
+.vk-node { gap: 6px; padding: 2px 0; line-height: 1.4; }
+.vk-node-box { appearance: auto; width: 14px; height: 14px; min-height: 0; margin: 0; padding: 0; border: 0; flex: 0 0 auto; accent-color: var(--accent); }
+/* List: the name column keeps a floor, other columns never break mid-word, the mini bar is small. */
+.vk-page .vl-grid td:first-child { min-width: 140px; }
+.vk-page .vl-grid td:first-child strong { overflow-wrap: anywhere; word-break: normal; }
+.vk-page .vl-grid td:not(:first-child) { white-space: nowrap; }
+.vk-mini-bar { width: 32px; flex: 0 0 32px; }
+@media (max-width: 600px) { .vk-mini-bar { display: none; } }
