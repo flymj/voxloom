@@ -29,7 +29,7 @@ export const DWS_RESULT_MAX_BYTES = 64 * 1024;
 export const DWS_RESULT_MAX_DEPTH = 8;
 const SELECTOR_PART = /^[A-Za-z0-9][A-Za-z0-9_.@-]{0,127}$/;
 /** Keys that look like credentials are dropped at any depth. */
-const CREDENTIAL_KEY = /token|secret|cookie|authorization|password|passwd|credential|api[_-]?key/i;
+export const CREDENTIAL_KEY = /token|secret|cookie|authorization|password|passwd|credential|api[_-]?key/i;
 /**
  * LIVE-CAPTURE: heuristics for "the login is no longer valid"; the real wording is not captured yet.
  * READS may use the broad pattern, but only against STDERR (never stdout or a JSON body, where business text such as a
@@ -48,7 +48,9 @@ function authCode(value: unknown): boolean {
   const record = value as Record<string, unknown>;
   return [record.error_code, record.code].some((c) => (typeof c === "string" || typeof c === "number") && AUTH_CODES.has(String(c).toUpperCase()));
 }
-const HOST_PRE_START = new Set(["INVALID_INPUT", "NOT_READY", "CANCELLED", "START_DENIED"]);
+/** Read-side auth-expiry check shared with the DingTalk export runner: stderr only, plus a structured auth code in the JSON body. */
+export function dwsAuthExpired(stderr: string, body: unknown): boolean { return AUTH_EXPIRED.test(stderr) || authCode(body); }
+export const HOST_PRE_START = new Set(["INVALID_INPUT", "NOT_READY", "CANCELLED", "START_DENIED"]);
 
 export interface DwsActionDriverOptions {
   store: PersonalControlStore;

@@ -7,6 +7,8 @@ import { runtimeProcessGroupId } from "./process-evidence.ts";
 import { PersonalProcessHost, type PersonalProcessSupervisor } from "./process-host.ts";
 import { resolveProviderRunMode, type ProviderRunMode } from "./provider-runner.ts";
 
+/** 16 MiB of document content plus JSON envelope and escaping slack. */
+export const DWS_EXPORT_OUTPUT_BYTES = 24 * 1024 * 1024;
 export type DwsNotReadyReason =
   | "dws_binary_unconfigured" | "dws_binary_invalid" | "dws_binary_mismatch"
   | "dws_sandbox_unavailable" | "dws_sandbox_setting_invalid" | "dws_credential_root_invalid";
@@ -45,6 +47,8 @@ export interface DwsProviderRuntimeOptions extends DwsReadinessOptions {
 export interface DwsProviderRuntime {
   readonly host: PersonalProcessHost;
   readonly capturedHost?: PersonalProcessHost;
+  /** Same store and supervision as `host`, with a 24 MiB output ceiling: only the DingTalk document export uses it. */
+  readonly exportHost?: PersonalProcessHost;
   readonly dirs: PersonalCredentialDirs;
   readiness(): DwsReadiness;
   /** Synchronously throws Error(reason code) unless DWS is ready. */
@@ -82,6 +86,7 @@ export function createDwsProviderRuntime(options: DwsProviderRuntimeOptions): Dw
   }
   const capturedHost = new PersonalProcessHost({ store, assertReady: () => { dirs.assertRootValid(); const mode=resolveProviderRunMode(env,options.platform??process.platform);if(typeof mode==="object")throw Error(mode.notReady); }, ...(supervisor ? { supervisor } : {}) });
   const host=new PersonalProcessHost({store,assertReady,...(supervisor?{supervisor}:{})});
-  return { host, capturedHost, dirs, readiness, assertReady, verifyBinary: () => verifyDwsBinary({ env }),
+  const exportHost=new PersonalProcessHost({store,assertReady,maxOutputBytes:DWS_EXPORT_OUTPUT_BYTES,...(supervisor?{supervisor}:{})});
+  return { host, capturedHost, exportHost, dirs, readiness, assertReady, verifyBinary: () => verifyDwsBinary({ env }),
     shutdown: async () => { await service?.shutdown(); } };
 }

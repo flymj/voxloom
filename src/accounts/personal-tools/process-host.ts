@@ -57,6 +57,8 @@ export interface PersonalProcessHostOptions {
   assertReady: () => void;
   /** Host deadline/uncertainty clock only; the store keeps its own transaction-time clock. */
   clock?: () => number;
+  /** Retained-output ceiling per run (default 1 MiB). Only the DingTalk export host raises it; chat actions keep the default. */
+  maxOutputBytes?: number;
 }
 
 export class PersonalProcessHostError extends Error {
@@ -146,7 +148,7 @@ function isSupervisorHandle(value: unknown): value is string {
   return typeof value === "string" && value.length <= 128
     && /^[A-Za-z0-9_-]{16,128}$/.test(value) && !/^\d+$/.test(value);
 }
-function validate(input: PersonalProcessRunInput, now: number): PersonalProcessRunInput {
+function validate(input: PersonalProcessRunInput, now: number, maxOutput = MAX_OUTPUT_BYTES): PersonalProcessRunInput {
   // Reject malformed/deserialized shapes before readiness or any spawn callback.
   record(input, INPUT_KEYS);
   const onOutput = input.onOutput;
@@ -159,7 +161,7 @@ function validate(input: PersonalProcessRunInput, now: number): PersonalProcessR
     || input.deadlineAt <= now || input.deadlineAt - now > MAX_LIFETIME_MS) invalid();
   if (types.isProxy(input.signal) || !(input.signal instanceof AbortSignal) || typeof input.signal.aborted !== "boolean") invalid();
   const limit = input.outputLimitBytes === undefined ? DEFAULT_OUTPUT_BYTES : input.outputLimitBytes;
-  if (!Number.isSafeInteger(limit) || limit < 1 || limit > MAX_OUTPUT_BYTES) invalid();
+  if (!Number.isSafeInteger(limit) || limit < 1 || limit > maxOutput) invalid();
   record(input.prepared, PREPARED_KEYS);
   const { command, environment, cwd } = input.prepared;
   if (!Array.isArray(command) || types.isProxy(command) || command.length < 1 || command.length > 512) invalid();
@@ -231,6 +233,7 @@ export class PersonalProcessHost {
   readonly #assertReady: () => void;
   readonly #usesRuntimeSupervision: boolean;
   readonly #clock: () => number;
+  readonly #maxOutput: number;
   readonly #owned = new WeakMap<PersonalProcessIntent, OwnedProcess>();
   // Strongly retain every unresolved owner/handle, even if its caller drops the intent.
   // This is cleanup retention, not a host-wide admission barrier or work queue.
@@ -247,6 +250,9 @@ export class PersonalProcessHost {
     this.#supervisor = supervisor ?? new agentRun.ProcessControlService();
     this.#assertReady = options.assertReady;
     this.#clock = options.clock ?? Date.now;
+    const maxOutput = options.maxOutputBytes ?? MAX_OUTPUT_BYTES;
+    if (!Number.isSafeInteger(maxOutput) || maxOutput < MAX_OUTPUT_BYTES || maxOutput > 64 * MAX_OUTPUT_BYTES) throw new PersonalProcessHostError("INVALID_INPUT");
+    this.#maxOutput = maxOutput;
   }
 
   #boot: BootIdentity | null | undefined;
@@ -272,7 +278,7 @@ export class PersonalProcessHost {
   async run(value: PersonalProcessRunInput): Promise<PersonalProcessOutcome> {
     let input: PersonalProcessRunInput;
     let now: number;
-    try { now = this.#now(); input = validate(value, now); } catch { invalid(); }
+    try { now = this.#now(); input = validate(value, now, this.#maxOutput); } catch { invalid(); }
     if (this.#owned.has(input.intent)) throw new PersonalProcessHostError("CONFLICT");
     const entry: OwnedProcess = { intent: input.intent, runId: input.runId, outputLimit: input.outputLimitBytes!,
       attempted: false, inFlight: true, stop: false, gateFailed: false, authority: "valid", lastSuccessfulRead: now,

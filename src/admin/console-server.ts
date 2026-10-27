@@ -134,6 +134,7 @@ import { proxyAccountRequest } from "../accounts/gateway.ts";
 import { isManagedKnowledgePath, proxyManagedKnowledgeRequest } from "../knowledge/managed-control.ts";
 import { handleKbCreateRequest, isKbCreatePath } from "../knowledge/kb-create/http.ts";
 import { KbCreateService, type KbCreateOptions } from "../knowledge/kb-create/service.ts";
+import { DwsDingTalkCollector } from "../knowledge/kb-create/dingtalk.ts";
 import { handleTelemetryRequest, versionTelemetryErrorResponse } from "../telemetry/http.ts";
 import {
   PROVISIONS_STATE_FILE,
@@ -1267,7 +1268,8 @@ export async function startAdminConsole(options: {
       grantStore = GrantStore.open(options.paths.root);
       accountContext.grants = createGrantAdminHandler(new GrantAdminService(grantStore, registry, skillGrantLevelsAt(options.paths.root)));
       accountContext.grantShares = new GrantAccountHttp({ auth: accountContext.auth, store: grantStore, registry, origin });
-      accountContext.kbCreate = new KbCreateService({ ...options.kbCreate, dataRoot: options.paths.root });
+      const dwsExport = personalService?.dwsExport() ?? null;
+      accountContext.kbCreate = new KbCreateService({ ...(dwsExport === null ? {} : { collector: new DwsDingTalkCollector({ runner: dwsExport }) }), ...options.kbCreate, dataRoot: options.paths.root });
       accountContext.kbCreate.start();
       accountContext.capabilityShares = new CapabilityShares({ auth: accountContext.auth, registry, origin,
         pluginName: pluginId => personalService?.pluginDisplayName(pluginId) ?? null,
