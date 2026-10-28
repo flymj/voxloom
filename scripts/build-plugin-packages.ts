@@ -17,13 +17,14 @@ export async function compileBuiltinAssets(sourceRoot: string): Promise<Embedded
             files[target] = { text: await result.outputs[0]!.text(), executable: false };
             entry.adapter = target;
         }
-        for (let i = 0; i < definition.scripts.length; i++) {
-            const source = definition.scripts[i], target = source.replace(/\.ts$/, '.js');
+        const scripts = [...new Set<string>([...definition.scripts, ...definition.dependencies.filter((dependency: { source: string; path?: string }) => dependency.source === 'package' && dependency.path?.endsWith('.ts')).map((dependency: { path: string }) => dependency.path)])];
+        for (const source of scripts) {
+            const target = source.replace(/\.ts$/, '.js');
             const result = await Bun.build({ entrypoints: [join(root, source)], root: sourceRoot, target: 'bun', format: 'esm', minify: true });
             if (!result.success || result.outputs.length !== 1) throw Error('Plugin script build failed');
             const text = await result.outputs[0]!.text();
             files[target] = { text, executable: false };
-            definition.scripts[i] = target;
+            definition.scripts = definition.scripts.map((path: string) => path === source ? target : path);
             for (const dependency of definition.dependencies)
                 if (dependency.source === 'package' && dependency.path === source) {
                     dependency.path = target;

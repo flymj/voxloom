@@ -33,9 +33,7 @@
       "resources": []
     }
   ],
-  "scripts": [
-    "scripts/cli.ts"
-  ],
+  "scripts": [],
   "commands": [
     {
       "alias": "gitlab",

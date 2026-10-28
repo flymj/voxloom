@@ -24,6 +24,7 @@ import { workbenchMarkdownBrowserSource } from "../src/channels/workbench/markdo
 type FetchStub = (path: string, options: RequestInit) => Promise<Response>;
 const user = { userId: "alice", username: "alice", displayName: "Alice", enabled: true };
 function baseResponse(path: string) {
+  if (path.endsWith("/loops")) return { loops: [], enabled: false };
   if (path.endsWith("/session")) return { user, operator: false, agents: [], connectionId: "local" };
   if (path.endsWith("/overview")) return { agents: {}, channels: {}, installations: {}, tasks: { states: {} } };
   if (path.endsWith("/models")) return { providers: {}, catalog: {} };
@@ -36,14 +37,16 @@ function baseResponse(path: string) {
 // Execute the shipped workbench script with a minimal DOM.
 function harness(fetcher: FetchStub = async path => Response.json(baseResponse(path))) {
   const nodes = new Map<string, any>();
+  let document: any;
+  let created = 0;
   function node(selector: string): any {
     if (!nodes.has(selector)) nodes.set(selector, {
       value: "", innerHTML: "", textContent: "", hidden: false, disabled: false,
-      dataset: {}, style: {}, open: false, classList: { toggle() {}, add() {}, remove() {} },
+      ownerDocument: document, dataset: {}, style: {}, open: false, classList: { toggle() {}, add() {}, remove() {} },
       listeners: new Map(),
       addEventListener(name: string, callback: Function) { this.listeners.set(name, callback); },
       focus() {}, select() {}, setAttribute(name: string, value: string) { this[name] = value; }, removeAttribute() {},
-      querySelector: node, querySelectorAll: () => [], replaceChildren() { this.innerHTML = ""; },
+      querySelector: node, querySelectorAll: () => [], append() {}, remove() {}, replaceChildren() { this.innerHTML = ""; },
       reportValidity: () => true,
       reset() {}, close() { this.open = false; this.listeners.get("close")?.({ target: this }); }, showModal() { this.open = true; },
     });
@@ -55,7 +58,9 @@ function harness(fetcher: FetchStub = async path => Response.json(baseResponse(p
     setItem: (key: string, value: string) => stored.set(key, value),
     removeItem: (key: string) => stored.delete(key),
   }, confirm: () => true, scrollTo() {} };
-  const document = { querySelector: node, querySelectorAll: () => [], body: node("body"), listeners: new Map(), addEventListener(name: string, callback: Function) { this.listeners.set(name, callback); } };
+  document = { querySelector: node, querySelectorAll: () => [], createElement: (tag: string) => node(`created:${tag}:${++created}`), body: null as any, listeners: new Map(), addEventListener(name: string, callback: Function) { this.listeners.set(name, callback); } };
+  document.body = node("body");
+  const testGlobal = Object.assign(Object.create(globalThis), { setTimeout: () => 0, clearTimeout: () => {} });
   const source = WORKBENCH_JS.replace(/(?:restoreSession|boot)\(\);\s*$/, "");
   const ui = new Function("document", "window", "location", "fetch", "history", "FormData", "setTimeout", "globalThis", source + `
     return { state, api, boot, openAgent, renderTranscript, renderThreads, applyWorkbenchEvent,
@@ -64,7 +69,7 @@ function harness(fetcher: FetchStub = async path => Response.json(baseResponse(p
       setAuthMode: typeof setAuthMode === "function" ? setAuthMode : null,
       clearSession: typeof clearSession === "function" ? clearSession : null,
       authenticationBody: typeof authenticationBody === "function" ? authenticationBody : null };
-  `)(document, window, window.location, fetcher, { replaceState() {} }, function(form: { values: FormData }) { return form.values; }, () => 0, globalThis);
+  `)(document, window, window.location, fetcher, { replaceState() {} }, function(form: { values: FormData }) { return form.values; }, () => 0, testGlobal);
   function form(kind: string, values: Record<string, string> = {}) {
     const result = node("form:" + kind); result.dataset = { kind, generation: String(ui.state.generation) }; result.values = new FormData();
     for (const [key, value] of Object.entries(values)) result.values.set(key, value);
