@@ -122,6 +122,7 @@ function agent(overriding: {
     workspaceDirectories: [{ kind: "home", path: "", access: "read_write", isDefault: true }],
     mcpServers: [],
     readOnly: false,
+    continuousTask: { enabled: false },
     thinkingEffort: null,
     limits: {
       maxConcurrentTasks: null,

@@ -1,3 +1,4 @@
+import { LoopScheduler } from "../src/loops/scheduler.ts";
 import { Database } from "bun:sqlite";
 import { removeAccountTestRoot } from "./helpers/plugin-account.ts";
 // Workbench private tasks end to end (slices W1+W2): the DingTalk C12 harness with a workbench connection and a signed-in account. REAL: Dispatcher, ledger, ChannelTaskCoordinator, PrivateTaskDeliveryPump,
@@ -52,8 +53,9 @@ const HOLD = Symbol("hold");
 /** Text a model response streams, by the number of tool results already in the conversation (0 = the first model call). */
 type Streams = Record<string, Record<number, Array<string | typeof HOLD>>>;
 /** Upstream script per marker found in the conversation text; the final answer is `Done <marker>` unless `streams` gives it text. */
-function fakeUpstream(scripts: Record<string, Step[]>, selfCall?: () => Record<string, unknown>, streams: Streams = {}) {
-  const log = { requests: [] as string[] };
+function fakeUpstream(scripts: Record<string, Step[]>, selfCall?: () => Record<string, unknown>, streams: Streams = {}, loop?: { url: string }) {
+  const log = { requests: [] as string[], loopErrors: [] as string[] };
+  let loopStep = 0;
   let release!: () => void;
   const gate = new Promise<void>((resolve) => { release = resolve; });
   releases.push(release);
@@ -72,6 +74,29 @@ function fakeUpstream(scripts: Record<string, Step[]>, selfCall?: () => Record<s
         if (body.stream === false) return Response.json({ id: "confirmation", object: "chat.completion", model: "m", choices: [{ index: 0, message, finish_reason: "stop" }] });
         const event = { id: "confirmation", object: "chat.completion.chunk", model: "m", choices: [{ index: 0, delta: message, finish_reason: null }] };
         return new Response(`data: ${JSON.stringify(event)}\n\ndata: [DONE]\n\n`, { headers: { "content-type": "text/event-stream" } });
+      }
+      if (loop) {
+        log.requests.push(JSON.stringify(body.messages));
+        const plans: Array<{ operation?: string; args?: Record<string, unknown>; final?: string }> = [
+          { operation: "start", args: { goal: "持续跟进 LOOP-REAL issue" } },
+          { operation: "run_command", args: { purpose: "检查外部 issue 并核对结果", command: "/usr/bin/curl -sf " + loop.url + "/issue" } },
+          { operation: "wait", args: { delay_seconds: 15, checkpoint: "LOOP-REAL checked issue once; read before writing", summary: "等待下一轮检查" } },
+          { final: "已保存检查点。" },
+          { operation: "run_command", args: { purpose: "检查外部 issue 并核对结果", command: "/usr/bin/curl -sf " + loop.url + "/issue" } },
+          { operation: "run_command", args: { purpose: "检查外部 issue 并核对结果", command: "/usr/bin/curl -sf -X POST " + loop.url + "/comment --data 'processed'" } },
+          { operation: "complete", args: { summary: "LOOP-REAL 已读取两轮并回写评论" } },
+          { final: "LOOP-REAL 已处理。" },
+        ];
+        const plan = plans[loopStep++];
+        if (!plan) { log.loopErrors.push("Unexpected extra loop model turn " + loopStep); return new Response("Unexpected extra loop model turn", { status: 500 }); }
+        const names = (body.tools ?? []).map(t => t.function?.name ?? "");
+        const name = plan.operation === "run_command" ? names.find(n => n === "bash") : names.find(n => n.startsWith("agent_loop_" + plan.operation + "_"));
+        if (plan.operation && !name) { log.loopErrors.push("Missing loop tool " + plan.operation + ": " + names.join(",")); return new Response(log.loopErrors.at(-1), { status: 500 }); }
+        const message = name ? { role: "assistant", tool_calls: [{ id: `loop-call-${loopStep}`, type: "function", function: { name, arguments: JSON.stringify(plan.args) } }] } : { role: "assistant", content: plan.final };
+        const finish = name ? "tool_calls" : "stop";
+        if (body.stream === false) return Response.json({ id: "loop", object: "chat.completion", model: "m", choices: [{ index: 0, message, finish_reason: finish }] });
+        const chunk = { id: "loop", object: "chat.completion.chunk", model: "m", choices: [{ index: 0, delta: message, finish_reason: null }] };
+        return new Response(`data: ${JSON.stringify(chunk)}\n\ndata: ${JSON.stringify({ ...chunk, choices: [{ index: 0, delta: {}, finish_reason: finish }] })}\n\ndata: [DONE]\n\n`, { headers: { "content-type": "text/event-stream" } });
       }
       const text = JSON.stringify(body.messages);
       log.requests.push(text);
@@ -117,18 +142,18 @@ function fakeUpstream(scripts: Record<string, Step[]>, selfCall?: () => Record<s
   return { url: `http://127.0.0.1:${server.port}`, log, go };
 }
 
-async function harness(scripts: Record<string, Step[]>, options: { workbench?: boolean; stream?: Streams } = {}) {
+async function harness(scripts: Record<string, Step[]>, options: { workbench?: boolean; stream?: Streams; loop?: { url: string } } = {}) {
   const dispatch = makeDispatchFixture({ provider: "workbench" });
   const root = tmp("wb-e2e-");
   const paths = resolvePaths(root);
   let selfAgent: { agentId: string; revision: number } | null = null;
-  const upstream = fakeUpstream(scripts, () => ({ expected_revision: selfAgent!.revision, patch: { knowloomKbs: ["kb-e2e"], displayName: "Renamed by self" } }), options.stream ?? {});
+  const upstream = fakeUpstream(scripts, () => ({ expected_revision: selfAgent!.revision, patch: { knowloomKbs: ["kb-e2e"], displayName: "Renamed by self" } }), options.stream ?? {}, options.loop);
   writeProvisionsRoot(root, { schemaVersion: 1, revision: 1, channels: [], providers: [
     { providerId: "fixture", label: "Fixture", baseUrl: upstream.url, apiKey: UPSTREAM_KEY, apiFormat: "openai", models: ["model"], sharedModels: ["model"] },
   ] });
   const proxy = ensureLlmProxy(root); cleanups.push(() => proxy.stop());
   const registry = dispatch.registry;
-  const agent = registry.createAgent({ displayName: "Assistant", modelId: "fixture.model", instructions: "Be brief." });
+  const agent = registry.createAgent({ displayName: "Assistant", modelId: "fixture.model", instructions: "Be brief.", continuousTask: { enabled: options.loop !== undefined } });
   selfAgent = agent;
   // The owner worker's self-apply, as the Console serves it: classified, acknowledged, audited with source "self" and the approving user.
   const credentials = CredentialStore.open(join(tmp("wb-cred-"), "credentials.json"));
@@ -649,3 +674,31 @@ describe("streamed answers in the workbench conversation (real executor child, r
     expect(h.streamOps).not.toContain("finalized");
   }, 240_000);
 });
+
+
+test("continuous Agent uses the production executor to read, wait, read unchanged state, write and complete", async () => {
+  let reads = 0, writes = 0;
+  const external = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(request) {
+    if (new URL(request.url).pathname === "/issue") { reads++; return Response.json({ iid: 7, text: "unchanged issue" }); }
+    if (request.method === "POST" && new URL(request.url).pathname === "/comment") { writes++; return Response.json({ id: 42 }); }
+    return new Response("missing", { status: 404 });
+  } });
+  cleanups.push(() => external.stop(true));
+  const h = await harness({}, { loop: { url: `http://127.0.0.1:${external.port}` } });
+  const conversation = "loop-real"; h.bind(conversation, "private_task"); h.say(conversation, "持续跟进 LOOP-REAL issue");
+  let loopId = "";
+  await h.settle(() => {
+    if (h.upstream.log.loopErrors.length) throw new Error(h.upstream.log.loopErrors.join("\n"));
+    const first = h.taskIds()[0]; const loop = first ? h.service.loops().byCycleRequest(first) : null;
+    if (loop?.status !== "waiting") return false; loopId = loop.loopId; return true;
+  }, 60_000);
+  if (reads !== 1) throw new Error("No external read: " + h.upstream.log.requests.map(raw => (JSON.parse(raw) as Array<{role:string;content?:unknown}>).filter(m => m.role === "tool").map(m => String(m.content).slice(0, 1200))).slice(-3).flat().join(" | "));
+  expect(reads).toBe(1); expect(writes).toBe(0);
+  const waiting = h.service.loops().get(loopId)!; expect(waiting.checkpoint).toContain("read before writing");
+  const scheduler = new LoopScheduler(h.service.loops(), { authorize: loop => h.coordinator.validateLoopSource(loop), admit: loop => h.coordinator.admitLoopCycle(loop) });
+  expect(await scheduler.tick(waiting.nextWakeAt!)).toBe(true);
+  await h.settle(() => h.service.loops().get(loopId)?.status === "completed", 60_000);
+  expect(reads).toBe(2); expect(writes).toBe(1);
+  expect(h.upstream.log.requests.some(text => text.includes("read before writing"))).toBe(true);
+  expect(h.service.loops().get(loopId)?.summary).toContain("已读取两轮");
+}, 150_000);

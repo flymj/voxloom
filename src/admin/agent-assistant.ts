@@ -70,6 +70,7 @@ patch 可用字段（${ASSISTANT_FIELDS.join("、")}）：
 - skills: [{name, digest}]，完整的目标列表，只能取 context.installedSkills 中已安装的 name 与 digest（最多 64 个）
 - knowloomKbs: string[]，完整的目标列表，最多 16 个且不重复，每项取 context.visibleKnowledgeBases 的 ref（形如 kbId、p:<knowledgeId>/<kbId> 或 u:<sourceId>/<kbId>）
 - discloseKnowledgeSources / discloseCodePaths / a2aPublished: boolean
+- continuousTask: {enabled: boolean}；本地 Agent 的持续任务能力；开启只允许接受持续目标，不会自行启动任务
 - pzoneAccess: "off"|"registered"|"public"
 - workspaceDirectories: [{kind: "home"|"path", path: 绝对路径（home 为空字符串）, access: "read_write"|"read_only", isDefault: boolean}]，完整的目标列表，最多 16 项，必须保留一个 home 项且恰有一个默认目录；新增目录或放宽为读写需用户确认
 - mcpServers: string[]，完整的目标列表，最多 16 个且不重复，每项必须取 context.availableMcpServers 的 id（已在宿主配置的 MCP 服务；readOnly 为 false 的服务可执行写操作，写操作仍需用户在钉钉逐次确认；credentialConfigured 为 false 的服务尚未配置凭据，需提醒用户先在 Console「MCP 服务」/「我的 MCP」完成）。你可以建议新增或移除挂载，但新增挂载需用户确认

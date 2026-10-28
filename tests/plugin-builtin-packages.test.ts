@@ -11,7 +11,7 @@ test('a1 and github work without dws configuration and builtin bootstrap preserv
     try {
         builtins.bootstrapBuiltinPlugins(store, {});
         const registry = new PluginRegistry(store.plugins());
-        for (const id of ['a1', 'github', 'dws', 'gerrit']) {
+        for (const id of ['a1', 'github', 'dws', 'gerrit', 'gitlab']) {
             const captured = registry.capture(id);
             expect(captured?.selection.ref.version).toBe('0.1.0');
             expect(captured?.commandsReady).toBe(false);

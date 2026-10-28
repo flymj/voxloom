@@ -86,7 +86,7 @@ function foregroundInstallationId(scope: string): string | null {
   return /^([^:]+):foreground(?::|$)/u.exec(scope)?.[1] ?? null;
 }
 
-export const REGISTRY_SCHEMA_VERSION = 83;
+export const REGISTRY_SCHEMA_VERSION = 84;
 const SCHEMA_VERSION = REGISTRY_SCHEMA_VERSION;
 const ROUTINE_CONTROL_SCHEMA = `
 CREATE TABLE IF NOT EXISTS routine_run_grants(
@@ -300,6 +300,7 @@ CREATE TABLE IF NOT EXISTS agents(
   skills_json TEXT NOT NULL DEFAULT '[]',
   workspace_directories_json TEXT NOT NULL DEFAULT '[]',
   mcp_servers_json TEXT NOT NULL DEFAULT '[]',
+  continuous_task_enabled INTEGER NOT NULL DEFAULT 0 CHECK(continuous_task_enabled IN (0,1)),
   read_only INTEGER NOT NULL DEFAULT 0 CHECK(read_only IN (0,1)),
   enabled INTEGER NOT NULL,
   revision INTEGER NOT NULL,
@@ -332,6 +333,7 @@ CREATE TABLE IF NOT EXISTS agent_revisions(
   skills_json TEXT NOT NULL DEFAULT '[]',
   workspace_directories_json TEXT NOT NULL DEFAULT '[]',
   mcp_servers_json TEXT NOT NULL DEFAULT '[]',
+  continuous_task_enabled INTEGER NOT NULL DEFAULT 0 CHECK(continuous_task_enabled IN (0,1)),
   read_only INTEGER NOT NULL DEFAULT 0 CHECK(read_only IN (0,1)),
   enabled INTEGER NOT NULL,
   created_at INTEGER NOT NULL,
@@ -1180,6 +1182,7 @@ interface AgentRow {
   service_profile_json?: string;
   workspace_directories_json?: string;
   mcp_servers_json?: string;
+  continuous_task_enabled?: number;
   read_only?: number;
   instructions: string;
   model_id: string;
@@ -1584,6 +1587,7 @@ function agentFromRow(row: AgentRow): AgentDefinition {
     skills: JSON.parse(row.skills_json),
     workspaceDirectories: JSON.parse(row.workspace_directories_json ?? "[]"),
     mcpServers: JSON.parse(row.mcp_servers_json ?? "[]"),
+    continuousTask: { enabled: row.continuous_task_enabled === 1 },
     readOnly: (row.read_only ?? 0) === 1,
   });
   return {
@@ -3388,6 +3392,12 @@ export class Registry {
           db.exec("UPDATE agents SET read_only=0 WHERE read_only=1");
           current = 83;
         }
+        if (current === 83) {
+          for (const table of ["agents", "agent_revisions"] as const) {
+            addColumnIfMissing(db, table, "continuous_task_enabled", "INTEGER NOT NULL DEFAULT 0 CHECK(continuous_task_enabled IN (0,1))");
+          }
+          current = 84;
+        }
         if (current !== stored.version) {
           db.query("UPDATE schema_meta SET version=? WHERE singleton=1").run(current);
         }
@@ -3511,7 +3521,7 @@ export class Registry {
       assertManagedModelSelection(dirname(this.filePath),parsed);
       this.db
         .query(
-          "INSERT INTO agents(agent_id,display_name,instructions,model_id,memory_model_id,thinking_effort,capability_packs,coding_execution_mode,limits_json,knowloom_kb,knowloom_kbs,dream_time,kind,qca_agent_id,qca_environment_id,a2a_card_url,a2a_auth,a2a_skills_json,a2a_published,disclose_knowledge_sources,disclose_code_paths,skills_json,pzone_access,service_profile_json,workspace_directories_json,mcp_servers_json,read_only,enabled,revision,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,1,?,?)",
+          "INSERT INTO agents(agent_id,display_name,instructions,model_id,memory_model_id,thinking_effort,capability_packs,coding_execution_mode,limits_json,knowloom_kb,knowloom_kbs,dream_time,kind,qca_agent_id,qca_environment_id,a2a_card_url,a2a_auth,a2a_skills_json,a2a_published,disclose_knowledge_sources,disclose_code_paths,skills_json,pzone_access,service_profile_json,workspace_directories_json,mcp_servers_json,continuous_task_enabled,read_only,enabled,revision,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,1,?,?)",
         )
         .run(
           agentId,
@@ -3540,6 +3550,7 @@ export class Registry {
           JSON.stringify(parsed.serviceProfile),
           JSON.stringify(parsed.workspaceDirectories),
           JSON.stringify(parsed.mcpServers),
+          parsed.continuousTask.enabled ? 1 : 0,
           parsed.readOnly ? 1 : 0,
           now,
           now,
@@ -3694,6 +3705,7 @@ export class Registry {
         skills: patch.skills ?? current.skills,
         workspaceDirectories: patch.workspaceDirectories ?? current.workspaceDirectories,
         mcpServers: patch.mcpServers ?? current.mcpServers,
+        continuousTask: patch.continuousTask ?? current.continuousTask,
         readOnly: patch.readOnly ?? current.readOnly,
       });
       if(current.enabled) assertManagedModelSelection(dirname(this.filePath),parsed);
@@ -3709,7 +3721,7 @@ export class Registry {
           `UPDATE agents
            SET display_name=?,instructions=?,model_id=?,memory_model_id=?,thinking_effort=?,limits_json=?,
                knowloom_kb=?,knowloom_kbs=?,dream_time=?,kind=?,qca_agent_id=?,qca_environment_id=?,a2a_card_url=?,a2a_auth=?,a2a_skills_json=?,a2a_published=?,
-               disclose_knowledge_sources=?,disclose_code_paths=?,skills_json=?,pzone_access=?,service_profile_json=?,workspace_directories_json=?,mcp_servers_json=?,read_only=?,
+               disclose_knowledge_sources=?,disclose_code_paths=?,skills_json=?,pzone_access=?,service_profile_json=?,workspace_directories_json=?,mcp_servers_json=?,continuous_task_enabled=?,read_only=?,
                revision=revision+1,updated_at=?
            WHERE agent_id=? AND revision=?`,
         )
@@ -3737,6 +3749,7 @@ export class Registry {
           JSON.stringify(parsed.serviceProfile),
           JSON.stringify(parsed.workspaceDirectories),
           JSON.stringify(parsed.mcpServers),
+          parsed.continuousTask.enabled ? 1 : 0,
           parsed.readOnly ? 1 : 0,
           now,
           agentId,
@@ -3841,12 +3854,12 @@ export class Registry {
         `INSERT INTO agent_revisions(
            agent_id,revision,display_name,instructions,model_id,memory_model_id,thinking_effort,
            capability_packs,coding_execution_mode,limits_json,knowloom_kb,knowloom_kbs,dream_time,
-           kind,qca_agent_id,qca_environment_id,a2a_card_url,a2a_auth,a2a_skills_json,a2a_published,disclose_knowledge_sources,disclose_code_paths,skills_json,pzone_access,service_profile_json,workspace_directories_json,mcp_servers_json,read_only,
+           kind,qca_agent_id,qca_environment_id,a2a_card_url,a2a_auth,a2a_skills_json,a2a_published,disclose_knowledge_sources,disclose_code_paths,skills_json,pzone_access,service_profile_json,workspace_directories_json,mcp_servers_json,continuous_task_enabled,read_only,
            enabled,created_at
          )
          SELECT agent_id,revision,display_name,instructions,model_id,memory_model_id,thinking_effort,
                 capability_packs,coding_execution_mode,limits_json,knowloom_kb,knowloom_kbs,dream_time,
-                kind,qca_agent_id,qca_environment_id,a2a_card_url,a2a_auth,a2a_skills_json,a2a_published,disclose_knowledge_sources,disclose_code_paths,skills_json,pzone_access,service_profile_json,workspace_directories_json,mcp_servers_json,read_only,
+                kind,qca_agent_id,qca_environment_id,a2a_card_url,a2a_auth,a2a_skills_json,a2a_published,disclose_knowledge_sources,disclose_code_paths,skills_json,pzone_access,service_profile_json,workspace_directories_json,mcp_servers_json,continuous_task_enabled,read_only,
                 enabled,?
          FROM agents WHERE agent_id=?`,
       )

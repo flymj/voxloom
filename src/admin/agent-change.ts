@@ -19,7 +19,7 @@ export const ASSISTANT_FIELDS = [
   "displayName", "serviceProfile", "instructions", "dreamTime", "modelId", "memoryModelId",
   "thinkingEffort", "limits", "skills", "knowloomKbs",
   "discloseKnowledgeSources", "discloseCodePaths", "pzoneAccess", "a2aPublished",
-  "workspaceDirectories", "mcpServers", "readOnly",
+  "workspaceDirectories", "mcpServers", "readOnly", "continuousTask",
 ] as const;
 export type AssistantField = (typeof ASSISTANT_FIELDS)[number];
 
@@ -106,6 +106,9 @@ export function classifyAgentChange(before: AgentLike, after: AgentLike): AgentC
   }
   for (const field of ["a2aPublished", "discloseKnowledgeSources", "discloseCodePaths"] as const) {
     if (before[field] !== after[field]) push(field, field, after[field] ? "confirm" : "direct", before[field], after[field]);
+  }
+  if (!same(before.continuousTask, after.continuousTask)) {
+    push("continuousTask", "continuousTask", after.continuousTask?.enabled ? "confirm" : "direct", before.continuousTask, after.continuousTask);
   }
   // Leaving read-only widens what the Agent may do; entering it never does.
   if (before.readOnly !== after.readOnly) push("readOnly", "readOnly", before.readOnly ? "confirm" : "direct", before.readOnly, after.readOnly);

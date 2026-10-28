@@ -30,7 +30,7 @@ export class ChannelLedgerError extends Error {
 function fail(code: ChannelLedgerErrorCode): never { throw new ChannelLedgerError(code); }
 
 export const PLATFORM_OWNER_ACCOUNT_ID = "00000000-0000-4000-8000-000000000000";
-export const CHANNEL_LEDGER_SCHEMA_VERSION = 17;
+export const CHANNEL_LEDGER_SCHEMA_VERSION = 19;
 /** Largest card a delivery may carry (host-rendered approval items); the text body has its own bound. */
 export const CHANNEL_CARD_MAX_BYTES = 64 * 1024;
 /** Parked (unbound-sender) intake rows kept per exact identity; older ones expire at once. */
@@ -52,7 +52,9 @@ export interface CapabilitySource { accountId: string; pluginIds: string[]; bind
 export const OPEN_DELEGATED_WINDOW_MS = 24 * 3_600_000;
 
 export interface ChannelSender { clientId: string; corpId: string; subjectKind: SubjectKind; subjectId: string; displayName: string }
+export interface LoopOrigin { loopId: string; generation: number; requestId: string }
 export interface SubmitIntakeInput {
+  loopOrigin?: LoopOrigin;
   scheduleOrigin?: ScheduleOrigin;
   provider: ChannelProvider;
   hostAccountId: string;
@@ -87,6 +89,7 @@ export const RESULT_ROBOT_NOTES = ["robot_ambiguous", "robot_unknown"] as const;
 export type ResultRobotNote = typeof RESULT_ROBOT_NOTES[number];
 /** Everything except the message text. */
 export interface IntakeView {
+  loopOrigin?: LoopOrigin;
   scheduleOrigin?: ScheduleOrigin;
   intakeId: string;
   sourceKey: string;
@@ -266,6 +269,10 @@ function text(value: unknown, maxBytes: number | undefined, maxChars: number | u
   if (maxBytes !== undefined && Buffer.byteLength(value, "utf8") > maxBytes) fail("INVALID_INPUT");
   return value;
 }
+function loopSummary(value: unknown): string {
+  if (typeof value !== "string" || value.length > 8192 || !value.isWellFormed() || value.includes("\u0000")) fail("INVALID_INPUT");
+  return value;
+}
 function cardText(value: unknown): string {
   if (typeof value !== "string" || !value.isWellFormed() || Buffer.byteLength(value, "utf8") > CHANNEL_CARD_MAX_BYTES) fail("INVALID_INPUT");
   let parsed: unknown;
@@ -338,6 +345,7 @@ CREATE TABLE intake (
   parked_at INTEGER,
   park_reason TEXT,
   schedule_origin_json TEXT,
+  loop_origin_json TEXT,
   resume_count INTEGER NOT NULL DEFAULT 0
 ) STRICT;
 CREATE INDEX intake_state_received ON intake(state, received_at);
@@ -522,6 +530,7 @@ function migrateLegacySchema(db: Database): void {
   // Deliveries that settled before v14 are history (this runs only when migrating); they are not replayed into traces.
   db.exec("UPDATE outbox SET traced_at=COALESCE(sent_at,created_at) WHERE traced_at IS NULL AND state IN ('sent','failed');");
   if (!db.query<{ name: string }, []>("PRAGMA table_info(intake)").all().some(column => column.name === "schedule_origin_json")) db.exec("ALTER TABLE intake ADD COLUMN schedule_origin_json TEXT;");
+  if (!db.query<{ name: string }, []>("PRAGMA table_info(intake)").all().some(column => column.name === "loop_origin_json")) db.exec("ALTER TABLE intake ADD COLUMN loop_origin_json TEXT;");
   // v15: generic park. A row parked before v15 was always an unregistered sender; its first park time is the best evidence we have.
   const parkedColumns = new Set(db.query<{ name: string }, []>("PRAGMA table_info(intake)").all().map(row => row.name));
   if (!parkedColumns.has("parked_at")) {
@@ -568,6 +577,7 @@ function scopeKeyOf(value: unknown): string { if (typeof value !== "string" || !
 
 interface IntakeRow {
   schedule_origin_json: string | null;
+  loop_origin_json: string | null;
   intake_id: string; source_key: string; provider: ChannelProvider; connection_scope: string; host_account_id: string;
   connection_id: string; installation_id: string; conversation_id: string; conversation_kind: ConversationKind; message_id: string;
   client_id: string; corp_id: string; subject_kind: SubjectKind; subject_id: string; display_name: string;
@@ -621,6 +631,7 @@ function intakeView(r: IntakeRow): IntakeView {
     ingressRobotCode: r.ingress_robot_code,
     capabilitySource: r.provider === "workbench" ? parseCapabilitySource(r.capability_source_json, true) : null,
     inboxId: r.inbox_id, correlationId: r.correlation_id ?? r.intake_id, scopeKey: r.scope_key,
+    ...(r.loop_origin_json ? { loopOrigin: JSON.parse(r.loop_origin_json) as LoopOrigin } : {}),
     ...(r.schedule_origin_json ? { scheduleOrigin: JSON.parse(r.schedule_origin_json) as ScheduleOrigin } : {}),
     parkedAt: r.parked_at ?? null, parkReason: r.park_reason ?? null, resumeCount: r.resume_count ?? 0,
   };
@@ -659,7 +670,7 @@ function streamRecordView(r: StreamRecordRow): StreamRecordView {
   };
 }
 // Column lists without `body`, so a view can never leak it.
-const INTAKE_COLS = "capability_source_json,intake_id,source_key,provider,connection_scope,host_account_id,connection_id,installation_id,conversation_id,conversation_kind,message_id,client_id,corp_id,subject_kind,subject_id,display_name,agent_owner_id,agent_id,agent_revision,body_digest,state,claim_owner,claimed_at,outcome,reason,user_id,request_id,received_at,updated_at,expires_at,result_robot_id,result_robot_binding_id,result_robot_note,ingress_isolated,ingress_robot_code,inbox_id,correlation_id,scope_key,parked_at,park_reason,resume_count,schedule_origin_json";
+const INTAKE_COLS = "capability_source_json,intake_id,source_key,provider,connection_scope,host_account_id,connection_id,installation_id,conversation_id,conversation_kind,message_id,client_id,corp_id,subject_kind,subject_id,display_name,agent_owner_id,agent_id,agent_revision,body_digest,state,claim_owner,claimed_at,outcome,reason,user_id,request_id,received_at,updated_at,expires_at,result_robot_id,result_robot_binding_id,result_robot_note,ingress_isolated,ingress_robot_code,inbox_id,correlation_id,scope_key,parked_at,park_reason,resume_count,schedule_origin_json,loop_origin_json";
 const OUTBOX_COLS = "delivery_id,intake_id,request_id,seq,dedupe_key,kind,target_kind,host_account_id,connection_id,conversation_id,conversation_kind,recipient_subject_kind,recipient_subject_id,robot_id,audience,body_digest,state,claim_owner,claimed_at,attempts,next_attempt_at,error_code,created_at,sent_at,correlation_id";
 
 function guarded<T>(fn: () => T): T {
@@ -727,6 +738,7 @@ export class ChannelTaskLedger {
             migrateLegacySchema(database);
             database.exec(`PRAGMA user_version=${CHANNEL_LEDGER_SCHEMA_VERSION}`);
           } else if (again !== CHANNEL_LEDGER_SCHEMA_VERSION) fail("UNAVAILABLE");
+          database.exec("CREATE TABLE IF NOT EXISTS loop_stream_state (stream_id TEXT PRIMARY KEY, loop_id TEXT NOT NULL UNIQUE, status TEXT NOT NULL, summary TEXT NOT NULL, next_wake_at INTEGER)");
         }).immediate();
         if (migrating) database.exec("PRAGMA foreign_keys=ON;");
         for (const suffix of ["", "-wal", "-shm"]) privateFile(path + suffix);
@@ -776,9 +788,11 @@ export class ChannelTaskLedger {
   // ---- intake ----
   submitIntake(input: SubmitIntakeInput): { intakeId: string; created: boolean } {
     const i = obj(input, ["provider", "hostAccountId", "connectionId", "installationId", "conversationId", "conversationKind",
-      "scheduleOrigin", "messageId", "sender", "agentOwnerId", "agentId", "agentRevision", "text", "images", "resultRobot", "resultRobotNote", "ingressIsolated", "ingressRobotCode", "capabilitySource", "inboxId", "correlationId"]);
+      "loopOrigin", "scheduleOrigin", "messageId", "sender", "agentOwnerId", "agentId", "agentRevision", "text", "images", "resultRobot", "resultRobotNote", "ingressIsolated", "ingressRobotCode", "capabilitySource", "inboxId", "correlationId"]);
     const origin = i.scheduleOrigin === undefined ? null : obj(i.scheduleOrigin, ["scheduleId", "scheduledFor", "userId"]);
     const scheduleOrigin = origin === null ? null : { scheduleId: uuid(origin.scheduleId), scheduledFor: int(origin.scheduledFor), userId: uuid(origin.userId) };
+    const loopRaw = i.loopOrigin === undefined ? null : obj(i.loopOrigin, ["loopId", "generation", "requestId"]);
+    const loopOrigin = loopRaw === null ? null : { loopId: uuid(loopRaw.loopId), generation: int(loopRaw.generation, 1), requestId: uuid(loopRaw.requestId) };
     const provider = oneOf(i.provider, PROVIDERS);
     const who = sender(i.sender);
     const row = {
@@ -813,19 +827,32 @@ export class ChannelTaskLedger {
           && existing.subject_id === who.subjectId && existing.agent_revision === row.revision;
         // The result-robot fields are deliberately NOT part of the identity: bindings may change between redeliveries, so
         // the first write wins and a differing redelivered value is ignored (the stored row is the original decision).
-        if (!same || (existing.schedule_origin_json ?? null) !== (scheduleOrigin === null ? null : JSON.stringify(scheduleOrigin))) fail("CONFLICT");
+        if (!same || (existing.loop_origin_json ?? null) !== (loopOrigin === null ? null : JSON.stringify(loopOrigin)) || (existing.schedule_origin_json ?? null) !== (scheduleOrigin === null ? null : JSON.stringify(scheduleOrigin))) fail("CONFLICT");
         return { intakeId: existing.intake_id, created: false };
       }
       const intakeId = randomUUID();
       this.#db.query(`INSERT INTO intake (intake_id,source_key,provider,connection_scope,host_account_id,connection_id,installation_id,
         conversation_id,conversation_kind,message_id,client_id,corp_id,subject_kind,subject_id,display_name,agent_owner_id,agent_id,
-        agent_revision,body,body_digest,images_json,state,received_at,updated_at,result_robot_id,result_robot_binding_id,result_robot_note,ingress_isolated,ingress_robot_code,inbox_id,correlation_id,schedule_origin_json,capability_source_json)
-        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'queued',?,?,?,?,?,?,?,?,?,?,?)`).run(
+        agent_revision,body,body_digest,images_json,state,received_at,updated_at,result_robot_id,result_robot_binding_id,result_robot_note,ingress_isolated,ingress_robot_code,inbox_id,correlation_id,schedule_origin_json,capability_source_json,loop_origin_json)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'queued',?,?,?,?,?,?,?,?,?,?,?,?)`).run(
         intakeId, sourceKey, provider, scope, row.host, row.connection, row.installation, row.conversation, row.kind, row.message,
         who.clientId, who.corpId, who.subjectKind, who.subjectId, who.displayName, row.owner, row.agent, row.revision,
-        body, bodyDigest, imagesJson, now, now, resultRobot?.robotId ?? null, resultRobot?.bindingId ?? null, robotNote, ingressIsolated, ingressRobotCode, inboxId, correlationId, scheduleOrigin === null ? null : JSON.stringify(scheduleOrigin), capabilityJson);
+        body, bodyDigest, imagesJson, now, now, resultRobot?.robotId ?? null, resultRobot?.bindingId ?? null, robotNote, ingressIsolated, ingressRobotCode, inboxId, correlationId, scheduleOrigin === null ? null : JSON.stringify(scheduleOrigin), capabilityJson, loopOrigin === null ? null : JSON.stringify(loopOrigin));
       return { intakeId, created: true };
     });
+  }
+
+  /** Register the trusted human source without ever exposing it to the ordinary intake consumer. */
+  registerLoopAnchor(input: SubmitIntakeInput): IntakeView {
+    if (input.provider !== "workbench" || input.loopOrigin || input.scheduleOrigin) fail("INVALID_INPUT");
+    return this.#db.transaction(() => {
+      const result=this.submitIntake(input);
+      if (!result.created) fail("CONFLICT");
+      const claimed=this.claimIntakeById("loop-anchor",result.intakeId);
+      if (!claimed) fail("CONFLICT");
+      this.settleIntake("loop-anchor",result.intakeId,{outcome:"command",reason:"loop_anchor"});
+      return this.getIntake(result.intakeId)!;
+    }).immediate();
   }
 
   claimIntakeById(owner: string, intakeId: string): ClaimedIntake | null {
@@ -1159,6 +1186,46 @@ export class ChannelTaskLedger {
         acked_version,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?, 'none',0,0,?)`).run(
         streamId, intakeId, targetKind, host, connection, conversation, convKind,
         recipient?.subjectKind ?? null, recipient?.subjectId ?? null, mode, now);
+    });
+  }
+
+  setLoopStreamState(streamId: string, state: {loopId:string;status:string;summary:string;nextWakeAt:number|null}): void {
+    const id=ident(streamId), loopId=uuid(state.loopId), status=ident(state.status), summary=loopSummary(state.summary);
+    const wake=state.nextWakeAt === null ? null : int(state.nextWakeAt,0);
+    this.#tx(() => { if (!this.#db.query("SELECT 1 FROM stream_record WHERE stream_id=?").get(id)) fail("NOT_FOUND");
+      this.#db.query("INSERT INTO loop_stream_state VALUES(?,?,?,?,?) ON CONFLICT(stream_id) DO UPDATE SET status=excluded.status,summary=excluded.summary,next_wake_at=excluded.next_wake_at WHERE loop_id=excluded.loop_id").run(id,loopId,status,summary,wake); });
+  }
+  publishLoopStreamState(streamId:string, state:{loopId:string;status:string;summary:string;nextWakeAt:number|null}, terminal=false): void {
+    const id=ident(streamId), loopId=uuid(state.loopId), status=ident(state.status), summary=loopSummary(state.summary), wake=state.nextWakeAt === null ? null : int(state.nextWakeAt,0);
+    this.#tx(now => {
+      const row=this.#db.query<StreamRecordRow,[string]>("SELECT * FROM stream_record WHERE stream_id=?").get(id);
+      const current=this.#db.query<{loop_id:string},[string]>("SELECT loop_id FROM loop_stream_state WHERE stream_id=?").get(id);
+      if (!row || !current || current.loop_id !== loopId || row.terminal_version !== null) fail("CONFLICT");
+      this.#db.query("UPDATE loop_stream_state SET status=?,summary=?,next_wake_at=? WHERE stream_id=?").run(status,summary,wake,id);
+      this.#db.query("UPDATE stream_record SET target_version=target_version+1,terminal_version=CASE WHEN ? THEN target_version+1 ELSE NULL END,updated_at=? WHERE stream_id=?").run(terminal?1:0,now,id);
+    });
+  }
+  loopStreamState(streamId: string): {loopId:string;status:string;summary:string;nextWakeAt:number|null} | null {
+    const id=ident(streamId); return this.#read(() => { const row=this.#db.query<{loop_id:string;status:string;summary:string;next_wake_at:number|null},[string]>("SELECT loop_id,status,summary,next_wake_at FROM loop_stream_state WHERE stream_id=?").get(id); return row ? {loopId:row.loop_id,status:row.status,summary:row.summary,nextWakeAt:row.next_wake_at} : null; });
+  }
+  listLoopStreams(): Array<{stream:StreamRecordView;state:{loopId:string;status:string;summary:string;nextWakeAt:number|null}}> {
+    return this.#read(() => this.#db.query<{stream_id:string;loop_id:string;status:string;summary:string;next_wake_at:number|null},[]>("SELECT stream_id,loop_id,status,summary,next_wake_at FROM loop_stream_state ORDER BY rowid LIMIT 1000").all().flatMap(row => { const stream=this.streamRecord(row.stream_id); return stream ? [{stream,state:{loopId:row.loop_id,status:row.status,summary:row.summary,nextWakeAt:row.next_wake_at}}] : []; }));
+  }
+  findLoopStream(loopId: string): StreamRecordView | null {
+    const id=uuid(loopId); return this.#read(() => { const row=this.#db.query<StreamRecordRow,[string]>("SELECT s.* FROM stream_record s JOIN loop_stream_state l ON l.stream_id=s.stream_id WHERE l.loop_id=?").get(id); return row ? streamRecordView(row) : null; });
+  }
+
+  /** Retarget an open logical card only after its previous version has been delivered. */
+  retargetStream(streamId: string, previousIntakeId: string, nextIntakeId: string): void {
+    const id = ident(streamId), previous = uuid(previousIntakeId), next = uuid(nextIntakeId);
+    this.#tx(now => {
+      const row = this.#db.query<StreamRecordRow, [string]>("SELECT * FROM stream_record WHERE stream_id=?").get(id);
+      const old = this.getIntake(previous), fresh = this.getIntake(next);
+      if (!row || !old || !fresh) fail("NOT_FOUND");
+      if (row.intake_id === next) return;
+      if (row.intake_id !== previous || row.terminal_version !== null || row.inflight_owner !== null || row.target_version !== row.acked_version || row.fallback_state !== "none" ||
+          old.provider !== fresh.provider || old.hostAccountId !== fresh.hostAccountId || old.connectionId !== fresh.connectionId || old.installationId !== fresh.installationId || old.conversationId !== fresh.conversationId || old.conversationKind !== fresh.conversationKind || old.agentOwnerId !== fresh.agentOwnerId || old.agentId !== fresh.agentId) fail("CONFLICT");
+      this.#db.query("UPDATE stream_record SET intake_id=?,updated_at=? WHERE stream_id=?").run(next,now,id);
     });
   }
 

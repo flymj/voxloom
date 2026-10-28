@@ -1,3 +1,5 @@
+import { WorkbenchLoopTransport, requestWorkbenchLoop } from './loops/workbench-transport.ts';
+import { AccountHttpError } from './accounts/http.ts';
 import { QuestionCardActionQueue, createQuestionCardActionAcceptor } from "./dispatch/question-card-actions.ts";
 import { openScheduleDeliveryStore } from "./accounts/personal-tools/control-store.ts";
 import { ScheduleConversationDelivery, scheduleStreamFence } from "./accounts/personal-tools/schedule-conversation.ts";
@@ -753,6 +755,7 @@ export class AppHost {
   readonly #knowledgeScopes: RunKnowledgeScopeCoordinator;
   readonly #channelLedger: ChannelTaskLedger | null;
   readonly #questionActionQueue: QuestionCardActionQueue | null;
+  readonly #loopTransport: WorkbenchLoopTransport | null;
   readonly #grantStore: GrantStore | null;
   readonly #streamPump: StreamDeliveryPump | null;
   readonly #deliveryPump: PrivateTaskDeliveryPump | null;
@@ -782,6 +785,7 @@ export class AppHost {
     knowledgeScopes: RunKnowledgeScopeCoordinator;
     channelLedger?: ChannelTaskLedger | null;
     questionActionQueue?: QuestionCardActionQueue | null;
+    loopTransport?: WorkbenchLoopTransport | null;
     grantStore?: GrantStore | null;
     streamPump?: StreamDeliveryPump | null;
     deliveryPump?: PrivateTaskDeliveryPump | null;
@@ -810,6 +814,7 @@ export class AppHost {
     this.#webAccessServer = options.webAccessServer ?? null;
     this.#channelLedger = options.channelLedger ?? null;
     this.#questionActionQueue = options.questionActionQueue ?? null;
+    this.#loopTransport = options.loopTransport ?? null;
     this.#grantStore = options.grantStore ?? null;
     this.#streamPump = options.streamPump ?? null;
     this.#deliveryPump = options.deliveryPump ?? null;
@@ -832,6 +837,7 @@ export class AppHost {
     let grantStore: GrantStore | null = null;
     let runEventLog: RunEventLog | null = null;
     let questionActionQueue: QuestionCardActionQueue | null = null;
+    let loopTransport: WorkbenchLoopTransport | null = null;
     let streamPump: StreamDeliveryPump | null = null;
     let deliveryPump: PrivateTaskDeliveryPump | null = null;
     let privateTaskWorker: ReturnType<typeof attachWorkerPrivateTask> | null = null;
@@ -1006,6 +1012,14 @@ export class AppHost {
             : { publicOrigin: options.workbench.publicOrigin }),
         },
       });
+      if (options.accountWorker !== true && channelLedger !== null) {
+        loopTransport = new WorkbenchLoopTransport(realpathSync(paths.root));
+        const transport = loopTransport;
+        workbenchAdapter.setLoopGateway(async ({isCurrent, ...command}) => {
+          try {return await requestWorkbenchLoop(transport, command, isCurrent);}
+          catch (error) {if (error instanceof AccountHttpError) throw error; throw new AccountHttpError(503, "loop_unavailable", "Continuous tasks are unavailable.");}
+        });
+      }
       // The chat transport also carries the account worker's own Workbench traffic, so a worker keeps it
       // whatever the build includes; feishu/pzone/board are registered only when their feature is on.
       const chatRegistered = featureEnabled("channel:chat") || options.accountWorker === true;
@@ -1360,6 +1374,7 @@ export class AppHost {
         grantStore,
         streamPump,
         questionActionQueue,
+        loopTransport,
         deliveryPump,
         privateTaskWorker,
         sharedMcpHost,
@@ -1367,6 +1382,7 @@ export class AppHost {
       });
     } catch (error) {
       deliveryPump?.stop();
+      loopTransport?.close();
       streamPump?.stop();
       privateTaskWorker?.close();
       await workbenchAdapter?.stopListening();
@@ -1428,6 +1444,7 @@ export class AppHost {
         failure ??= error;
       }
     }
+    try { this.#loopTransport?.close(); } catch (error) { failure ??= error; }
     try { this.#questionActionQueue?.close(); } catch (error) { failure ??= error; }
     try { this.#channelLedger?.close(); } catch (error) { failure ??= error; }
     try { this.#grantStore?.close(); } catch (error) { failure ??= error; }

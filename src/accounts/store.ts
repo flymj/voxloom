@@ -735,6 +735,15 @@ export class AccountStore {
     });
   }
 
+  /** Revalidate a root-issued session fingerprint without carrying the bearer cookie across IPC. */
+  getSessionByDigest(value: string, now = Date.now()): AccountUser | null {
+    return guarded(() => {
+      timestamp(now); if (!/^[a-f0-9]{64}$/u.test(value)) return null;
+      const row = this.db.query(`SELECT u.user_id,u.username,u.display_name,u.enabled FROM account_sessions s JOIN app_users u ON u.user_id=s.user_id WHERE s.token_digest=? AND s.expires_at>? AND u.enabled=1`).get(value,now) as UserRow | null;
+      return row === null ? null : userFromRow(row);
+    });
+  }
+
   logout(rawToken: string): void {
     guarded(() => {
       if (validToken(rawToken)) this.db.query("DELETE FROM account_sessions WHERE token_digest=?").run(digest(rawToken));

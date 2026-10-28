@@ -1,3 +1,7 @@
+import { WorkbenchLoopTransport } from '../loops/workbench-transport.ts';
+import { startWorkbenchLoopConsumer } from '../loops/workbench-gateway.ts';
+import { WorkbenchGroupSharing } from '../channels/workbench/group-sharing.ts';
+import { LoopScheduler } from '../loops/scheduler.ts';
 import { QuestionCardActionQueue } from "../dispatch/question-card-actions.ts";
 import { createQuestionCardActionConsumer } from "../accounts/personal-tools/question-card-consumer.ts";
 import { RunEventLog } from "../accounts/personal-tools/run-events/log-store.ts";
@@ -813,11 +817,21 @@ export async function startAdminConsole(options: {
   let grantStore: GrantStore | null = null;
   let machineDirectory: AccountMachineDirectory | null = null;
   let channelCoordinator: ChannelTaskCoordinator | null = null;
+  let loopScheduler: LoopScheduler | null = null;
+  let workbenchLoopTransport: WorkbenchLoopTransport | null = null;
+  let workbenchLoopConsumer: ReturnType<typeof startWorkbenchLoopConsumer> | null = null;
   let channelLedger: ChannelTaskLedger | null = null;
   let questionActionQueue: QuestionCardActionQueue | null = null;
   let questionActionConsumer: ReturnType<typeof createQuestionCardActionConsumer> | null = null;
   let scheduleHost: PersonalScheduleHost | null = null;
   const closeChannelTasks = async (): Promise<void> => {
+    await workbenchLoopConsumer?.stop();
+    workbenchLoopConsumer = null;
+    workbenchLoopTransport?.close();
+    workbenchLoopTransport = null;
+    personalService?.setLoopLeaseGuard(() => false);
+    await loopScheduler?.stop();
+    loopScheduler = null;
     await questionActionConsumer?.stop();
     questionActionConsumer = null;
     questionActionQueue?.close();
@@ -1148,6 +1162,7 @@ export async function startAdminConsole(options: {
             return user === null ? null : { userId: user.userId };
           },
           workbenchRoomInput: intake => workbenchRooms.inputFor(intake),
+          deriveWorkbenchLoopIntake: (anchor, messageId, text) => workbenchRooms.deriveLoopSource(anchor, messageId, text),
           resolveCapabilitySource: intake => intake.provider === "workbench"
             ? intake.conversationId.startsWith("roomtask:") ? workbenchRooms.resolveSource(intake) : resolveWorkbenchGroupSource(registry.accounts(), intake)
             : { refused: "share_unavailable" },
@@ -1198,7 +1213,15 @@ export async function startAdminConsole(options: {
           replyChoice: (userId, requestId, token, choiceIndex) => personalService!.replyQuestionChoice(userId, requestId, token, choiceIndex),
         });
         questionActionConsumer.start();
+        const loopSharing = new WorkbenchGroupSharing({registry, catalog:agentCatalog, ledger:()=>channelLedger, accountChoices:()=>[]});
+        workbenchLoopTransport = new WorkbenchLoopTransport(personalRoot);
+        workbenchLoopConsumer = startWorkbenchLoopConsumer({transport:workbenchLoopTransport,ledger,coordinator,service:personalService,rooms:workbenchRooms,sharing:loopSharing,registry,paths:options.paths});
+        loopScheduler = new LoopScheduler(personalService.loops(), {authorize: loop => coordinator.validateLoopSource(loop), admit: loop => coordinator.admitLoopCycle(loop)});
+        loopScheduler.recover();
+        const activeLoopScheduler = loopScheduler;
+        personalService.setLoopLeaseGuard(() => activeLoopScheduler.ownsLease());
         coordinator.start();
+        loopScheduler.start();
       } catch {
         console.warn("VoxLoom channel_tasks_unavailable");
         await closeChannelTasks();

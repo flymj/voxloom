@@ -781,3 +781,21 @@ test("R13: the dream-time field is offered only with the group-memory feature (t
   const on = await editorHarness({ displayName: "A", instructions: "x", modelId: "fixture:model" }, undefined, true, undefined, undefined, undefined, undefined, undefined, undefined, undefined, { features: ["group-memory"] });
   expect(present(on, "field-dreamTime")).toBe(true);
 });
+
+test("continuous task capability is explicit in the Agent editor and survives draft round trips", async () => {
+  const m = await model();
+  expect(m.emptyAgentDraft()).toHaveProperty("continuousTask", { enabled: false });
+  const h = await editorHarness({ displayName: "A", instructions: "x", modelId: "fixture:model" });
+  const toggle = h.byId("field-continuousTask");
+  expect(toggle.checked).toBe(false);
+  toggle.checked = true; toggle.dispatch("change");
+  expect(h.draft()).toHaveProperty("continuousTask", { enabled: true });
+  expect(m.agentDraft(h.draft())).toHaveProperty("continuousTask", { enabled: true });
+  expect(m.validateAgentDraft({ ...h.draft(), kind: "qca" }, false)).toContain("持续任务");
+});
+
+test("an unavailable QCA choice preserves the local continuous-task capability", async () => {
+  const h = await editorHarness({ displayName: "A", instructions: "x", modelId: "fixture:model", continuousTask: { enabled: true } }, { options: [], efforts: {}, qca: null });
+  const kind = h.byId("field-kind"); kind.value = "qca"; kind.dispatch("change");
+  expect(h.draft()).toMatchObject({ kind: "local", continuousTask: { enabled: true } });
+});

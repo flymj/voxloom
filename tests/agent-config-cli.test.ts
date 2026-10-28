@@ -184,3 +184,19 @@ test("--mcp-server mounts configured servers: unknown refused, add is confirm-ti
   expect(removed.code).toBe(0);
   expect((await show()).mcpServers).toEqual([]);
 });
+
+test("continuous task capability is revisioned and explicitly acknowledged through the CLI", async () => {
+  const { run, agent, show } = await setup();
+  expect((await show()).continuousTask).toEqual({ enabled: false });
+  const args = ["agent", "update", "--agent", agent.agentId, "--expected-revision", String(agent.revision), "--continuous-task", "true", "--json"];
+  const preview = await run(...args);
+  expect(preview.code).toBe(3);
+  expect(JSON.parse(preview.stdout).requiredAcks).toEqual(["continuousTask"]);
+  expect((await show()).continuousTask).toEqual({ enabled: false });
+  const applied = await run(...args, "--ack", "continuousTask");
+  expect(applied.code).toBe(0);
+  expect((await show()).continuousTask).toEqual({ enabled: true });
+  const disabled = await run("agent", "update", "--agent", agent.agentId, "--expected-revision", String(agent.revision + 1), "--continuous-task", "false", "--json");
+  expect(disabled.code).toBe(0);
+  expect((await show()).continuousTask).toEqual({ enabled: false });
+});

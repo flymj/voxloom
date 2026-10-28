@@ -203,13 +203,13 @@ export function createAgentEditor(initial: EditorView<AgentDraft>, catalog: Mode
       control.value = draft[key];
     }
   }
-  type ExecutionDraft = Pick<AgentDraft, "modelId" | "thinkingEffort" | "skills" | "qcaAgentId" | "qcaEnvironmentId">;
-  const executionDraft = (value: AgentDraft): ExecutionDraft => structuredClone({ modelId: value.modelId, thinkingEffort: value.thinkingEffort, skills: value.skills, qcaAgentId: value.qcaAgentId, qcaEnvironmentId: value.qcaEnvironmentId });
+  type ExecutionDraft = Pick<AgentDraft, "modelId" | "thinkingEffort" | "skills" | "qcaAgentId" | "qcaEnvironmentId" | "continuousTask">;
+  const executionDraft = (value: AgentDraft): ExecutionDraft => structuredClone({ modelId: value.modelId, thinkingEffort: value.thinkingEffort, skills: value.skills, continuousTask: value.continuousTask ?? { enabled: false }, qcaAgentId: value.qcaAgentId, qcaEnvironmentId: value.qcaEnvironmentId });
   let localDraft = executionDraft(draft.kind === "local" ? draft : state.original?.kind === "local" ? state.original : emptyAgentDraft());
   let a2aStash: Pick<AgentDraft, "a2aCardUrl" | "a2aAuth" | "a2aSkills"> = { a2aCardUrl: "", a2aAuth: "none", a2aSkills: [] };
   const remoteDrafts: Record<"qca" | "a2a", ExecutionDraft> = {
-    qca: draft.kind === "qca" ? executionDraft(draft) : { modelId: "qca:remote", thinkingEffort: null, skills: [], qcaAgentId: "", qcaEnvironmentId: "" },
-    a2a: draft.kind === "a2a" ? executionDraft(draft) : { modelId: "a2a:remote", thinkingEffort: null, skills: [], qcaAgentId: "", qcaEnvironmentId: "" },
+    qca: draft.kind === "qca" ? executionDraft(draft) : { continuousTask: { enabled: false }, modelId: "qca:remote", thinkingEffort: null, skills: [], qcaAgentId: "", qcaEnvironmentId: "" },
+    a2a: draft.kind === "a2a" ? executionDraft(draft) : { continuousTask: { enabled: false }, modelId: "a2a:remote", thinkingEffort: null, skills: [], qcaAgentId: "", qcaEnvironmentId: "" },
   };
   kind.addEventListener("change", () => {
     const next = kind.value === "qca" ? "qca" : kind.value === "a2a" ? "a2a" : "local";
@@ -281,6 +281,17 @@ export function createAgentEditor(initial: EditorView<AgentDraft>, catalog: Mode
   basic.append(grid, wide(catalogNote), button("重新读取模型目录", actions.reloadModels, "button small"));
   // 「仅问答」 is a conversation setting (installation task mode answer_only), not an Agent role: the former read-only flag has no control here.
   basic.append(note("只回答、不执行任务，是会话的设置：在「会话」详情的任务模式里选择「仅问答」。同一个 Agent 可以在一个群里改代码、在另一个群里只答问题。"));
+  const continuousRow = check("field-continuousTask", "允许持续任务", draft.continuousTask?.enabled === true, enabled => change({ continuousTask: { enabled } }));
+  const continuousHint = note("Agent 可按你的目标持续检查、处理并等待下一轮；开启能力后，由你交给它具体任务。", "hint");
+  function renderContinuous() {
+    const control = continuousRow.querySelector("input")!;
+    control.disabled = draft.kind !== "local";
+    control.checked = draft.continuousTask?.enabled === true;
+    continuousRow.hidden = draft.kind !== "local";
+    continuousHint.hidden = draft.kind !== "local";
+  }
+  basic.append(continuousRow, continuousHint); renderContinuous();
+
   const platformHost = operator ? operatorBlock : draft.kind !== "local" ? basic : null;
   if (qcaOn || a2aOn) platformHost?.append(field("执行位置", kind), wide(readiness), qcaReload, remote, a2a, conversion);
   if (featureOn("a2a") || draft.a2aPublished === true) platformHost?.append(publishRow, publishHint);
@@ -537,7 +548,7 @@ export function createAgentEditor(initial: EditorView<AgentDraft>, catalog: Mode
     dispose() { disposed = true; disposeEffective(); },
     updateModels(next: ModelChoices, message: string) {
       catalog = next; modelMessage = message;
-      refreshModels(); renderRemote(); paintHeader();
+      refreshModels(); renderRemote(); renderContinuous(); paintHeader();
       save.disabled = fields.disabled || !!selectionError() || (state.objectId !== null && !state.dirty);
       showMessage(state.error || selectionError() || "");
     },
@@ -556,7 +567,7 @@ export function createAgentEditor(initial: EditorView<AgentDraft>, catalog: Mode
         for (const [key, control] of profileControls) control.value = profile[key]; renderPortrait();
         renderSkills(); void loadSkills(); void loadKbs();
       }
-      renderWorkspaces();
+      renderContinuous(); renderWorkspaces();
       if (mcpRows !== null) { for (const [id, box] of mcpBoxes) { box.checked = (draft.mcpServers ?? []).includes(id); box.disabled = saving; } renderMcpHead(); }
       if (kbPicker) { if (JSON.stringify(kbPicker.selected()) !== JSON.stringify(draft.knowloomKbs)) kbPicker.setSelected(draft.knowloomKbs); kbPicker.setBusy(saving); }
       if (effective && effectiveBusy !== saving) { effectiveBusy = saving; effective.setBusy(saving); } else effective?.render();

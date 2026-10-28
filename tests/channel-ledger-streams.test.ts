@@ -36,3 +36,26 @@ test("terminal barrier rejects later publishes", () => {
     expect(() => l.publishStreamVersion("s2", 2, "d")).toThrow(ChannelLedgerError);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
+test('a logical loop stream can retarget only after its previous update settles', () => {
+ const {dir,l,base}=ledger();
+ try {
+  const next=l.submitIntake({provider:'dingtalk',hostAccountId:PLATFORM_OWNER_ACCOUNT_ID,connectionId:'c',installationId:'inst',conversationId:'cv',conversationKind:'direct',messageId:'m-2',sender:{clientId:'app',corpId:'corp',subjectKind:'staff',subjectId:'staff-1',displayName:'Ada'},agentOwnerId:PLATFORM_OWNER_ACCOUNT_ID,agentId:'assistant',agentRevision:1,text:'next'}).intakeId;
+  l.ensureStreamRecord({streamId:'loop-card',...base,mode:'streaming'});
+  l.publishStreamVersion('loop-card',1,'d');
+  expect(() => l.retargetStream('loop-card',base.intakeId,next)).toThrow();
+  l.claimStreamSend('owner','loop-card'); l.settleStreamSend('owner','loop-card',1,{status:'created',receipt:'receipt'});
+  l.retargetStream('loop-card',base.intakeId,next);
+  expect(l.streamRecord('loop-card')).toMatchObject({intakeId:next,createState:'created',providerReceipt:'receipt',terminalVersion:null});
+ } finally {l.close();rmSync(dir,{recursive:true,force:true});}
+});
+test('loop card state survives retarget and reopening the ledger', () => {
+ const {dir,l,base}=ledger();
+ const id='22222222-2222-4222-8222-222222222222';
+ l.ensureStreamRecord({streamId:'loop-card',...base,mode:'streaming'});
+ l.setLoopStreamState('loop-card',{loopId:id,status:'running',summary:'',nextWakeAt:null});
+ l.setLoopStreamState('loop-card',{loopId:id,status:'waiting',summary:'Checked',nextWakeAt:123});
+ expect(l.findLoopStream(id)?.streamId).toBe('loop-card'); l.close();
+ const reopened=ChannelTaskLedger.open(dir);
+ try {expect(reopened.loopStreamState('loop-card')).toEqual({loopId:id,status:'waiting',summary:'Checked',nextWakeAt:123});}
+ finally {reopened.close();rmSync(dir,{recursive:true,force:true});}
+});

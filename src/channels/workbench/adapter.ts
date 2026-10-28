@@ -142,6 +142,12 @@ interface StreamState {
 const BUSY_MAX_MS = 6 * 60 * 60_000;
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u;
 /** The worker's way to hand an owner decision to the serve root (set once the private-task IPC is attached). */
+export type WorkbenchLoopGatewayInput = {
+  accountId: string; sessionDigest: string; connectionId: string; conversationId: string; isCurrent: () => boolean;
+} & ({action: "list"} | {action: "create"; goal: string; resources?: string[]} | {action: "pause" | "resume" | "stop" | "wake"; loopId: string; expectedRevision: number});
+/** The root gateway must independently revalidate current source, membership, and loop ownership. */
+export type WorkbenchLoopGateway = (input: WorkbenchLoopGatewayInput) => Promise<Record<string, unknown>>;
+
 export type WorkbenchPrivateTaskDecider = (input: PrivateTaskDecisionInput) => Promise<"ok" | PrivateTaskDecisionRefusal>;
 
 function templateDigest(templateId: string, contentKey: string): string {
@@ -288,6 +294,7 @@ export class WorkbenchAdapter implements ChannelAdapter, WorkbenchCollaboration 
   readonly #busy = new Map<string, { label: string; since: number }>();
   #privateTasks: WorkbenchPrivateTasks | null = null;
   #decider: WorkbenchPrivateTaskDecider | null = null;
+  #loopGateway: WorkbenchLoopGateway | null = null;
   #server: ReturnType<typeof Bun.serve> | null = null;
   #accountHttp: AccountHttp | null = null;
   #origin = "";
@@ -335,6 +342,10 @@ export class WorkbenchAdapter implements ChannelAdapter, WorkbenchCollaboration 
       hasConnection: (connectionId) => this.#connections.has(connectionId),
     });
     return this.#privateTasks;
+  }
+
+  setLoopGateway(gateway: WorkbenchLoopGateway | null): void {
+    this.#loopGateway = gateway;
   }
 
   setPrivateTaskDecider(decider: WorkbenchPrivateTaskDecider | null): void {
@@ -790,6 +801,31 @@ export class WorkbenchAdapter implements ChannelAdapter, WorkbenchCollaboration 
         return jsonResponse(503, { code: "worker_unavailable", message: "Account worker is unavailable." });
       }
       const user = auth.user(request)!;
+      const loopPath = url.pathname.match(/^\/api\/workbench\/v1\/conversations\/([^/]+)\/loops(?:\/([^/]+)\/(pause|resume|stop|wake))?$/u);
+      if (loopPath !== null) {
+        if (request.headers.get("x-voxloom-account-id") !== user.userId) return jsonResponse(409, {code: "account_changed"});
+        if (request.method !== "GET" && !originAllowed(request, this.#origin, loopback)) return jsonResponse(403, {code: "origin_rejected"});
+        if (request.method !== "GET" && !/^application\/json(?:;|$)/iu.test(request.headers.get("content-type") ?? "")) return jsonResponse(415, {code: "json_required"});
+        const gateway = this.#loopGateway;
+        if (gateway === null) throw new AccountHttpError(503, "loop_unavailable", "Continuous tasks are unavailable.");
+        let conversationId: string, loopId: string | undefined;
+        try { conversationId = decodeURIComponent(loopPath[1]!); loopId = loopPath[2] === undefined ? undefined : decodeURIComponent(loopPath[2]); }
+        catch { throw new AccountHttpError(400, "invalid_request", "Invalid identifier."); }
+        if (!conversationId || conversationId.length > 512 || (loopId !== undefined && (!loopId || loopId.length > 512))) throw new AccountHttpError(400, "invalid_request", "Invalid identifier.");
+        const session = auth.sessionToken(request);
+        if (session === null) throw new AccountHttpError(401, "unauthorized", "Workbench authorization is required.");
+        const common = { accountId: user.userId, sessionDigest: createHash("sha256").update(session).digest("hex"), connectionId, conversationId, isCurrent: () => auth.user(request)?.userId === user.userId };
+        if (request.method === "GET" && loopId === undefined) return jsonResponse(200, await gateway({...common, action: "list"}));
+        if (request.method !== "POST") return jsonResponse(404, {code: "not_found"});
+        const body = await readAccountJson(request) as Record<string, unknown>;
+        if (!common.isCurrent()) throw new AccountHttpError(401, "unauthorized", "Workbench authorization is required.");
+        if (loopId === undefined) {
+          if (!body || typeof body.goal !== "string" || !body.goal.trim() || body.goal.length > 8192 || (body.resources !== undefined && (!Array.isArray(body.resources) || body.resources.length > 32 || body.resources.some(v => typeof v !== "string" || !v || v.length > 2048))) || Object.keys(body).some(k => k !== "goal" && k !== "resources")) throw new AccountHttpError(400, "invalid_request", "Invalid goal or resources.");
+          return jsonResponse(200, await gateway({...common, action: "create", goal: body.goal.trim(), ...(body.resources === undefined ? {} : {resources: body.resources as string[]})}));
+        }
+        if (!body || !Number.isSafeInteger(body.expectedRevision) || (body.expectedRevision as number) < 1 || Object.keys(body).some(k => k !== "expectedRevision")) throw new AccountHttpError(400, "invalid_request", "Invalid revision.");
+        return jsonResponse(200, await gateway({...common, action: loopPath[3] as "pause" | "resume" | "stop" | "wake", loopId, expectedRevision: body.expectedRevision as number}));
+      }
       if (this.#groupSharing !== null) {
         const mutation = request.method !== "GET" && request.method !== "HEAD";
         if (mutation && !originAllowed(request, this.#origin, loopback)) return jsonResponse(403, { code: "origin_rejected" });

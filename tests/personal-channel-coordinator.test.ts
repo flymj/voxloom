@@ -1158,6 +1158,17 @@ describe("workbench intake through the coordinator", () => {
     ...over,
   });
 
+  test("a waiting loop cycle does not append a Workbench result", async () => {
+    const f = await fixture({"WB-LOOP-HOLD":"hold"}), w=watched(f); let loop:any=null, waiting=false;
+    const tasks={...w.tasks,loops:()=>({byCycleRequest:()=>loop,get:()=>loop,list:()=>[]}),channelTaskOutcome:async (u:string,t:string)=>({...await w.tasks.channelTaskOutcome(u,t),...(waiting?{status:"completed" as const,resultText:null}:{}),usedPersonalData:false})};
+    const id=wbSubmit(f,"WB-LOOP-HOLD"); const ports=wbPorts(f,()=>true,{tasks:tasks as never,streaming:wbStreaming(f)}), c=fresh(ports);
+    await f.pump(c,()=>!!f.ledger.getIntake(id)?.requestId && f.ledger.streamRecord(id)!==null);
+    loop={loopId:"22222222-2222-4222-8222-222222222222",status:"waiting",summary:"",nextWakeAt:Date.now()+15000,requestId:null}; waiting=true;
+    await c.tick(); await fresh(ports).tick();
+    expect(f.deliveries(id).filter(d=>d.kind==="result")).toHaveLength(0);
+    expect(f.ledger.streamRecord(id)?.terminalVersion).not.toBeNull();
+  }, 15000);
+
   test("a workbench task is chosen for streaming without a card verdict, yet every message still goes out as a delivery and the stream is closed at the end", async () => {
     const f = await fixture({ "MARK-Q": "ask" }, { "MARK-Q": "RESULT-Q" });
     const id = wbSubmit(f, "MARK-Q please");
@@ -1928,3 +1939,55 @@ test("a delivered terminal status card does not publish an unseen task answer in
   expect(snapshot?.turns[0]?.question).toBe("PUBLIC-QUESTION");
   expect(snapshot?.turns[0]?.answer).toBe("");
 });
+
+test('a two-cycle loop updates one group card without announcing a wait as completion', async () => {
+ const f=await fixture({}, {'LOOP-FIRST':'first','LOOP-SECOND':'second'}), w=watched(f);
+ let loop:any=null, waiting=false;
+ const store={byCycleRequest: (_id:string) => loop, get:(_id:string)=>loop, list:()=>[]};
+ const tasks={...w.tasks,loops:()=>store,channelTaskOutcome:async (u:string,t:string)=>({...await w.tasks.channelTaskOutcome(u,t),...(waiting?{status:'completed' as const,resultText:null}:{}),usedPersonalData:false})};
+ const ports=f.ports({tasks:tasks as never,streaming:groupStreaming(f)}), c=fresh(ports);
+ const first=f.submit('LOOP-FIRST',GROUP);
+ await f.pump(c,()=>!!f.ledger.getIntake(first)?.requestId && (f.ledger.streamRecord(first)?.targetVersion??0)>0);
+ const request=f.ledger.getIntake(first)!.requestId!;
+ loop={loopId:'22222222-2222-4222-8222-222222222222',status:'waiting',summary:'checked',nextWakeAt:Date.now()+15000,source:{request:{requestId:request}}}; waiting=true;
+ await c.tick();
+ expect(f.ledger.streamRecord(first)?.terminalVersion).toBeNull();
+ expect(f.deliveries(first).filter(d=>d.kind==='result')).toHaveLength(0);
+ expect(f.ledger.loopStreamState(first)).toMatchObject({loopId:loop.loopId,status:'waiting'});
+ const claim=f.ledger.claimStreamSend('pump',first)!; f.ledger.settleStreamSend('pump',first,claim.version,{status:'created',receipt:'one-card'});
+ loop={...loop,status:'paused',nextWakeAt:null}; await c.tick();
+ expect(f.ledger.loopStreamState(first)?.status).toBe('paused');
+ const pauseClaim=f.ledger.claimStreamSend('pump',first)!; f.ledger.settleStreamSend('pump',first,pauseClaim.version,{status:'updated'});
+ for(let i=0;i<200;i++){if((await f.service.channelTaskOutcome(U1,request)).status==='completed')break; await Bun.sleep(25);}
+ waiting=false; loop={...loop,status:'running',nextWakeAt:null};
+ const second=f.submit('LOOP-SECOND',GROUP);
+ for (let i=0;i<40;i++){await c.tick();await Bun.sleep(25);if(f.ledger.streamRecord(first)?.intakeId===second)break;}
+ expect(f.ledger.getIntake(second)).toMatchObject({state:'settled',outcome:'task'});
+ expect(f.ledger.listStreamRecords(second)).toHaveLength(1);
+ expect(f.ledger.streamRecord(first)).toMatchObject({intakeId:second,providerReceipt:'one-card',terminalVersion:null});
+ expect(f.ledger.listStreamRecords(first)).toHaveLength(0);
+ waiting=true; loop={...loop,status:'waiting',summary:'still checked',nextWakeAt:Date.now()+15000,requestId:null};
+ await c.tick();
+ expect(f.ledger.loopStreamState(first)).toMatchObject({status:'waiting',summary:'still checked'});
+ expect(f.ledger.streamRecord(first)?.terminalVersion).toBeNull();
+ expect(f.deliveries(first).concat(f.deliveries(second)).filter(d=>d.kind==='result')).toHaveLength(0);
+ loop={...loop,status:'stopped',nextWakeAt:null}; await c.tick();
+ expect(f.ledger.loopStreamState(first)?.status).toBe('stopped');
+ expect(f.ledger.streamRecord(first)?.terminalVersion).not.toBeNull();
+}, 15000);
+
+test("a loop wake in a direct chat cannot answer a pending private group question", async () => {
+  const f=await fixture({"TAINT-LOOP-WAKE":"ask"});
+  const w=watched(f);
+  const c=fresh(f.ports({tasks:{...w.tasks,loops:()=>f.service.loops(),verifyLoopCycle: origin=>f.service.verifyLoopCycle(origin)}}));
+  const group=f.submit("TAINT-LOOP-WAKE",GROUP);
+  await f.pump(c,()=>f.deliveries(group).some(d=>d.kind === "question" && d.targetKind === "direct"));
+  f.bodyOf(group,"question:1:private");
+  const groupRequest=f.ledger.getIntake(group)!.requestId!;
+  const requestId=crypto.randomUUID();
+  const loop=f.service.loops().start({conversationKey:"cycle",agentId:f.agent.agentId,goal:"monitor",source:{},sessionKey:"s",requestId,now:Date.now()});
+  const wake=f.submit("automated external content",{conversationId:"private-chat",loopOrigin:{loopId:loop.loopId,generation:1,requestId}});
+  await c.tick();
+  expect(f.ledger.getIntake(wake)?.outcome).not.toBe("reply");
+  expect((await f.service.task(U1,groupRequest)).status).toBe("waiting_for_input");
+},60_000);

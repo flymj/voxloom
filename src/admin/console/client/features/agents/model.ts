@@ -48,6 +48,7 @@ export interface AgentDraft {
   /** Optional for pre-profile fixtures/drafts; parsed records always normalize it. */
   serviceProfile?: AgentServiceProfile;
 
+  continuousTask?: { enabled: boolean };
   displayName: string; instructions: string; modelId: string; thinkingEffort: Effort | null;
   limits: AgentLimits; knowloomKbs: string[]; mcpServers: string[]; discloseKnowledgeSources: boolean; discloseCodePaths: boolean;
   dreamTime: string | null; kind: "local" | "qca" | "a2a"; qcaAgentId: string; qcaEnvironmentId: string;
@@ -97,7 +98,7 @@ export function validateAgentSelection(draft: AgentDraft, catalog: ModelChoices,
 }
 
 export function emptyAgentDraft(): AgentDraft {
-  return { serviceProfile: emptyServiceProfile(), displayName: "", instructions: "", modelId: "", thinkingEffort: null,
+  return { continuousTask: { enabled: false }, serviceProfile: emptyServiceProfile(), displayName: "", instructions: "", modelId: "", thinkingEffort: null,
     limits: { maxConcurrentTasks: null, maxChildAgentsPerTask: null, maxTaskRuntimeSeconds: null, maxChildRuntimeSeconds: null, maxToolCallsPerTask: null },
     knowloomKbs: [], mcpServers: [], discloseKnowledgeSources: false, discloseCodePaths: false, dreamTime: null,
     kind: "local", qcaAgentId: "", qcaEnvironmentId: "", a2aCardUrl: "", a2aAuth: "none", a2aSkills: [], a2aPublished: false, pzoneAccess: "off", skills: [], workspaceDirectories: defaultWorkspaceDirectories(), readOnly: false };
@@ -129,6 +130,8 @@ export function validateAgentSkills(value: AgentDraft, isNew: boolean): string |
   return selectionIssues(value.pendingSkills)[0] ?? (!sameRefs(value.skills, selectionValue(value.pendingSkills).skills) ? "技能预览与选择草稿不一致，请重新检查。" : null);
 }
 export function validateAgentDraft(value: AgentDraft, isNew: boolean): string | null {
+  if (value.continuousTask !== undefined && (!object(value.continuousTask) || Object.keys(value.continuousTask).length !== 1 || typeof value.continuousTask.enabled !== "boolean")) return "持续任务选项无效。";
+  if (value.continuousTask?.enabled && value.kind !== "local") return "持续任务能力仅支持本地 Agent。";
   if (value.serviceProfile !== undefined && !validServiceProfile(value.serviceProfile)) return "服务介绍格式无效：请选择预设头像，使用限长纯文本，不含 HTML 或控制字符。";
   const skillError = validateAgentSkills(value, isNew);
   if (skillError) return skillError;
@@ -192,7 +195,7 @@ export function agentDraft(agent: AgentRecord | AgentDraft): AgentDraft {
   const draft = emptyAgentDraft();
   for (const key of Object.keys(draft) as Array<keyof AgentDraft>) {
     if (agent[key] === undefined && key.startsWith("a2a")) continue;
-    (draft as unknown as Record<string, unknown>)[key] = structuredClone(key === "serviceProfile" && agent[key] === undefined ? emptyServiceProfile() : key === "mcpServers" && agent[key] === undefined ? [] : key === "workspaceDirectories" && agent[key] === undefined ? defaultWorkspaceDirectories() : agent[key]);
+    (draft as unknown as Record<string, unknown>)[key] = structuredClone(key === "continuousTask" && agent[key] === undefined ? { enabled: false } : key === "serviceProfile" && agent[key] === undefined ? emptyServiceProfile() : key === "mcpServers" && agent[key] === undefined ? [] : key === "workspaceDirectories" && agent[key] === undefined ? defaultWorkspaceDirectories() : agent[key]);
   }
   return draft;
 }
@@ -366,6 +369,7 @@ export function changedFieldLabels(draft: AgentDraft, original: AgentDraft | nul
   const checks: Array<[string, boolean]> = [
     ["名称", draft.displayName !== original.displayName], ["模型", draft.modelId !== original.modelId || draft.kind !== original.kind], ["思考强度", draft.thinkingEffort !== original.thinkingEffort],
     ["指令", draft.instructions !== original.instructions], ["Skill", !same(draft.skills, original.skills)],
+    ["持续任务", !same(draft.continuousTask ?? { enabled: false }, original.continuousTask ?? { enabled: false })],
     ["MCP", !same(draft.mcpServers ?? [], original.mcpServers ?? [])], ["知识库", !same(draft.knowloomKbs, original.knowloomKbs)], ["工作目录", !same(draft.workspaceDirectories, original.workspaceDirectories)],
     ["介绍", !same(draft.serviceProfile, original.serviceProfile)], ["高级", !same(draft.limits, original.limits) || draft.pzoneAccess !== original.pzoneAccess || draft.dreamTime !== original.dreamTime],
     ["对外发布", draft.a2aPublished !== original.a2aPublished], ["披露选项", draft.discloseKnowledgeSources !== original.discloseKnowledgeSources || draft.discloseCodePaths !== original.discloseCodePaths],

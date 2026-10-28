@@ -463,3 +463,12 @@ test('schedule revocation while resolving a worker budget prevents every provide
   pump.start();live=false;budget.resolve(3000);for(let i=0;i<20;i++)await Promise.resolve();pump.stop();
   expect(port.calls).toEqual([]);
 });
+test('a loop waiting between cycles keeps the card open and shows the next wake', async () => {
+ const led=fakeStreamLedger(), port=fakeStreamPort({isolatesStaleUpdates:true});
+ const ledger={...led,loopStreamState:()=>({loopId:'loop',status:'waiting',summary:'已检查',nextWakeAt:Date.UTC(2030,0,1)})};
+ const pump=new StreamDeliveryPump({ledger,log:led.log,send:port,visibility:()=>led.facts,now:led.now,throttleMs:1000});
+ pump.start();led.publish({version:1,body:'previous cycle'});led.advance(1000);
+ expect(port.calls[0]?.content).toContain('等待下次检查');
+ expect(port.calls[0]?.content).toContain('已检查');
+ expect(port.calls[0]?.op).toBe('start');pump.stop();
+});

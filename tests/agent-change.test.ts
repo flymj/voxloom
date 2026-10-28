@@ -13,6 +13,7 @@ const base: AgentLike = {
   workspaceDirectories: [{ kind: "home", path: "", access: "read_write", isDefault: true }],
   mcpServers: [],
   readOnly: false,
+  continuousTask: { enabled: false },
   kind: "local", qcaAgentId: "", qcaEnvironmentId: "", a2aCardUrl: "", a2aAuth: "none", a2aSkills: [], enabled: true,
 };
 const tiers = (after: Partial<AgentLike>, before: AgentLike = base) =>
