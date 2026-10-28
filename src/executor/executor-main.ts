@@ -1,3 +1,5 @@
+import { inProcess } from "@aerie/agent-core";
+import { agentLoopBindingForDispatch, createAgentLoopCapabilityProvider, type AgentLoopCapabilityRun } from "./agent-loop-capability.ts";
 import { ExecutorWorkspaceBindings, type ExecutorWorkspaceScope } from "./workspace-bindings.ts";
 import { preparePluginResources, validatePluginPreparationReceipts, type PreparedPluginRunResources } from "./plugin-resources.ts";
 import { parseTextGuards } from "../domain.ts";
@@ -199,7 +201,7 @@ export function checkStartup(args: Record<(typeof OPTIONS)[number], string>): st
 
 type Settled = { ok: true; result: RuntimeRunResult; legacyParent: boolean; eventDelivery?: RunEventDeliveryLoss } | { ok: false };
 type PrivateModelWire = NonNullable<z.infer<typeof linkSchemas.dispatchParams>["privateModel"]>;
-interface RunRecord extends MachineCapabilityRun, Omit<SelfCapabilityRun, "runRef" | "personal" | "deadlineAt" | "final" | "cancelled">, Omit<AgentCallCapabilityRun, "runRef" | "personal" | "deadlineAt" | "final" | "cancelled">, Omit<AgentArtifactCapabilityRun, "runRef" | "personal" | "deadlineAt" | "final" | "cancelled"> {
+interface RunRecord extends MachineCapabilityRun, Omit<AgentLoopCapabilityRun, "runRef" | "personal" | "deadlineAt" | "final" | "cancelled">, Omit<SelfCapabilityRun, "runRef" | "personal" | "deadlineAt" | "final" | "cancelled">, Omit<AgentCallCapabilityRun, "runRef" | "personal" | "deadlineAt" | "final" | "cancelled">, Omit<AgentArtifactCapabilityRun, "runRef" | "personal" | "deadlineAt" | "final" | "cancelled"> {
   /** The run's workspace directory once computed (the only place agent_artifacts reads or writes files); null before. */
   workspaceDir: string | null;
   workspaceWrite: boolean;
@@ -413,6 +415,18 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
       },
     });
 
+    const loopRunControl = new inProcess.HostRunControl();
+    const loopProvider = createAgentLoopCapabilityProvider({
+      terminate: key => loopRunControl.terminate(key),
+      runForClientRequestId: id => byClient.get(id),
+      invoke: async (runRef, operation, args, context) => {
+        if (channel === null || channel.isClosed) throw new LinkError("link_closed");
+        return await channel.call(PARENT_METHODS.loopsInvoke, { runRef, toolCallId: context.toolCallId, operation, args }, {
+          result: linkSchemas.loopsResult, signal: context.signal, deadlineAt: context.deadlineAt,
+        }) as Record<string, unknown>;
+      },
+    });
+
     const skillsPort = createHostSkillForwardingPort({
       runForRuntimeRunId: runId => [...runs.values()].find(record => !record.final && record.runtimeRunId === runId),
       invoke: async (runRef, context, operation, args, deadlineAt) => {
@@ -563,11 +577,12 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
         enabled: record.artifactsEnabled, personal: record.personal, clientRequestId: `voxloom:${input.correlationId}`,
         instructionRevision: typeof input.instructionRevision === "number" ? input.instructionRevision : 0,
       });
+      record.loopBinding ??= agentLoopBindingForDispatch({ enabled: record.loopEnabled, personal: record.personal, clientRequestId: `voxloom:${input.correlationId}`, instructionRevision: typeof input.instructionRevision === "number" ? input.instructionRevision : 0 });
       // The skill-management identity is the run's own Agent; set here after the raw input was stripped, never accepted from it.
       const skillBinding = hostSkillBindingForDispatch({ enabled: record.skillsEnabled, personal: record.personal, agentId: input.agentId, instructionRevision: input.instructionRevision });
       if (skillBinding !== null) input.hostSkillBinding = skillBinding;
       // Both providers share one subject, so their grants merge into the single binding the Runtime accepts.
-      const bindings = [record.machineBinding, record.selfBinding, record.agentsBinding, record.artifactsBinding].filter(binding => binding !== null);
+      const bindings = [record.machineBinding, record.selfBinding, record.agentsBinding, record.artifactsBinding, record.loopBinding].filter(binding => binding !== null);
       if (bindings.length > 0) {
         input.hostCapabilityBinding = { ...bindings[0]!, grants: bindings.flatMap(binding => binding.grants) };
         if (!Array.isArray(input.instructions)) throw new Error("run_failed");
@@ -746,7 +761,7 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
         unregisterPrivateModel(paths, record.runRef);
       }
       if (runs.get(record.runRef) === record) runs.delete(record.runRef);
-      for (const id of record.clientRequestIds) if (byClient.get(id) === record) { if(record.pluginSnapshot!==null)revokedPluginClients.add(id); byClient.delete(id); }
+      for (const id of record.clientRequestIds) { loopRunControl.forget(id); if (byClient.get(id) === record) { if(record.pluginSnapshot!==null)revokedPluginClients.add(id); byClient.delete(id); } }
     };
     const pruneSoon = (record: RunRecord): void => {
       const timer = setTimeout(() => prune(record), FINAL_RUN_GRACE_MS);
@@ -829,7 +844,7 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
             privateModel: p.privateModel ?? null, sessionKey, workspace: p.workspace ?? null, knowledge, mcp, skillScope: p.personal === null ? null : p.skillScope ?? null, skillRoots: null, final: false, tracer,
             nativeCliGuidance: typeof p.nativeCliGuidance === "string" ? p.nativeCliGuidance : null,
             machinesEnabled: p.machines === true && p.personal !== null, machineBinding: null, cancelled: false,
-            selfEnabled: p.self === true && p.personal !== null, selfBinding: null, agentsEnabled: p.agents === true && p.personal !== null, agentsBinding: null, artifactsEnabled: p.artifacts === true && p.personal !== null, artifactsBinding: null, workspaceDir: null, workspaceWrite: false, workspaceActive: false, skillsEnabled: p.skills === true && p.personal !== null,
+            selfEnabled: p.self === true && p.personal !== null, selfBinding: null, agentsEnabled: p.agents === true && p.personal !== null, agentsBinding: null, artifactsEnabled: p.artifacts === true && p.personal !== null, artifactsBinding: null, workspaceDir: null, workspaceWrite: false, workspaceActive: false, skillsEnabled: p.skills === true && p.personal !== null, loopEnabled: p.loop === true && p.personal !== null, loopBinding: null,
           };
           if(pluginSnapshot!==null) {
             record.pluginBin=materializePluginCliBin({executorRoot:paths.root,socketPath:nativeCli!.socketPath,bun:process.execPath,runRef:p.runRef,bindings:pluginSnapshot.flatMap(e=>e.commandBindings)});
@@ -949,7 +964,7 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
       host = await bindRuntimeProxyEnvironment(relay, () => RuntimeHost.start({
         gitCredentialPolicy: true,
         paths, sessionStore, personalExecution: portProxy, generalPersonalTools: hook,
-        hostCapabilities: [machineProvider, selfProvider, agentCallProvider, agentArtifactProvider], hostSkillManagement: skillsPort, hostProcessPath,
+        hostCapabilities: [machineProvider, selfProvider, agentCallProvider, agentArtifactProvider, loopProvider], hostRunControl: {control: loopRunControl, terminalTools: ["agent_loop.wait", "agent_loop.complete"]}, hostSkillManagement: skillsPort, hostProcessPath,
       }));
     } catch (error) { hostReady.reject(error); throw error; }
     hostReady.resolve(host);

@@ -45,10 +45,10 @@ function fixture() {
     return { status: 200, body: { revision: def.revision, items } };
   };
   const held = Promise.withResolvers<{ status: string }>();
-  const state = { self: null as SelfExecutionPort | null, skills: null as unknown, inputs: [] as string[] };
+  const state = { onDispatch: null as null | ((port: import("../src/loops/protocol.ts").LoopExecutionPort | null) => Promise<void>), loop: null as import("../src/loops/protocol.ts").LoopExecutionPort | null, self: null as SelfExecutionPort | null, skills: null as unknown, inputs: [] as string[] };
   const link: PersonalExecutorLink = {
     isLive: () => true,
-    dispatchRun: async (a) => { state.self = a.self ?? null; state.inputs.push(String(a.input.message)); return { runRef: "ref-1", runtimeRunId: "rt-1", taskId: "task-1" }; },
+    dispatchRun: async (a) => { state.loop = a.loop ?? null; state.self = a.self ?? null; state.inputs.push(String(a.input.message)); await state.onDispatch?.(state.loop); return { runRef: "ref-1", runtimeRunId: "rt-1", taskId: "task-1" }; },
     resumeRun: async () => ({ runtimeRunId: "rt-1", taskId: "task-1" }),
     runStatus: async () => ({ status: "completed" }), cancelRun: async () => {}, awaitRun: () => held.promise, releaseRun: () => {},
   };
@@ -370,4 +370,145 @@ describe("the owner's decision", () => {
     await f.tick(c, 2);
     expect(f.writes).toHaveLength(1);
   });
+});
+
+test("queued Workbench loop revalidates its source and admits a generation as an ordinary Agent run", async () => {
+  const f=fixture();
+  f.registry.updateAgent(f.agent.agentId,f.agent.revision,{continuousTask:{enabled:true}});
+  const c=new ChannelTaskCoordinator(f.ports());
+  const anchorId=f.submit("monitor issues");
+  const claimed=f.ledger.claimIntakeById("anchor",anchorId)!;
+  f.ledger.settleIntake("anchor",anchorId,{outcome:"command",userId:A});
+  const view=await c.reserveWorkbenchLoop(f.ledger.getIntake(anchorId)!,A,"monitor issues");
+  const loop=f.service.loops().claimDue(f.clock.t)!;
+  expect(loop.loopId).toBe(view.loopId);
+  expect(await c.validateLoopSource(loop)).toBe(true);
+  await c.admitLoopCycle(loop);
+  await until(async()=>{await c.tick();return f.state.inputs.length>0;});
+  expect(f.state.inputs[0]).toContain("monitor issues");
+  expect(f.service.loops().get(loop.loopId)?.requestId).toBe(loop.requestId);
+  f.held.resolve({status:"failed"});
+});
+
+
+test("production service binds the loop to the current run and seals wait only after closure", async () => {
+  const f=fixture();
+  const enabled=f.registry.updateAgent(f.agent.agentId,f.agent.revision,{continuousTask:{enabled:true}});
+  const c=new ChannelTaskCoordinator(f.ports());
+  const intake=f.submit("Keep monitoring issues",{agentRevision:enabled.revision});
+  await until(async()=>{await c.tick();return f.state.loop !== null;});
+  const context={toolCallId:"call",signal:new AbortController().signal,deadlineAt:null};
+  const started=await f.state.loop!.invoke("start",{goal:"Keep monitoring issues"},context);
+  const loopId=String(started.loopId);
+  await f.state.loop!.invoke("wait",{delay_seconds:15,checkpoint:"checked",summary:"unchanged"},context);
+  expect(f.service.loops().get(loopId)?.status).toBe("running");
+  f.held.resolve({status:"completed"});
+  await until(()=>f.service.loops().get(loopId)?.status === "waiting");
+  expect(f.service.loops().get(loopId)?.checkpoint).toBe("checked");
+});
+
+test("disabling continuous tasks pauses a queued loop before its first Agent run", async () => {
+  const f=fixture();
+  const enabled=f.registry.updateAgent(f.agent.agentId,f.agent.revision,{continuousTask:{enabled:true}});
+  const c=new ChannelTaskCoordinator(f.ports());
+  const anchor=f.ledger.registerLoopAnchor({provider:"workbench",hostAccountId:A,connectionId:"c1",installationId:"inst",conversationId:"priv",conversationKind:"direct",messageId:"create-loop",sender:{clientId:"c1",corpId:A,subjectKind:"account",subjectId:A,displayName:"Op"},agentOwnerId:A,agentId:f.agent.agentId,agentRevision:enabled.revision,text:"monitor"});
+  const view=await c.reserveWorkbenchLoop(anchor,A,"monitor");
+  f.registry.updateAgent(f.agent.agentId,enabled.revision,{continuousTask:{enabled:false}});
+  const { LoopScheduler }=await import("../src/loops/scheduler.ts");
+  const scheduler=new LoopScheduler(f.service.loops(),{authorize:loop=>c.validateLoopSource(loop),admit:loop=>c.admitLoopCycle(loop)});
+  await scheduler.tick(f.clock.t);
+  expect(f.service.loops().get(view.loopId)?.status).toBe("paused");
+  expect(f.state.inputs).toEqual([]);
+});
+
+
+test("two due cycles execute the Agent in the same session even when the checkpoint is unchanged", async () => {
+  const f=fixture();
+  const enabled=f.registry.updateAgent(f.agent.agentId,f.agent.revision,{continuousTask:{enabled:true}});
+  const c=new ChannelTaskCoordinator(f.ports());
+  const anchor=f.ledger.registerLoopAnchor({provider:"workbench",hostAccountId:A,connectionId:"c1",installationId:"inst",conversationId:"priv",conversationKind:"direct",messageId:"cycle-create",sender:{clientId:"c1",corpId:A,subjectKind:"account",subjectId:A,displayName:"Op"},agentOwnerId:A,agentId:f.agent.agentId,agentRevision:enabled.revision,text:"monitor"});
+  const view=await c.reserveWorkbenchLoop(anchor,A,"monitor");
+  const { LoopScheduler }=await import("../src/loops/scheduler.ts");
+  const scheduler=new LoopScheduler(f.service.loops(),{authorize:loop=>c.validateLoopSource(loop),admit:loop=>c.admitLoopCycle(loop)});
+  f.state.onDispatch=async port=>{if(!port) throw new Error("loop missing"); await port.invoke("wait",{delay_seconds:15,checkpoint:"same",summary:"unchanged"},{toolCallId:"wait",signal:new AbortController().signal,deadlineAt:null});};
+  await scheduler.tick(f.clock.t);
+  await until(async()=>{await c.tick();return f.state.inputs.length===1;});
+  f.held.resolve({status:"completed"});
+  await until(()=>f.service.loops().get(view.loopId)?.status === "waiting");
+  await scheduler.tick(f.clock.t+100000);
+  await until(async()=>{await c.tick();return f.state.inputs.length===2;});
+  await until(()=>f.service.loops().get(view.loopId)?.status === "waiting");
+  expect(f.service.loops().get(view.loopId)?.generation).toBe(2);
+  expect(f.state.inputs[1]).toContain("same");
+});
+
+test("shared Workbench source revocation pauses a queued loop without falling back to the member account", async () => {
+  const f=fixture();
+  const enabled=f.registry.updateAgent(f.agent.agentId,f.agent.revision,{continuousTask:{enabled:true}});
+  let shared=true;
+  const c=new ChannelTaskCoordinator(f.ports({resolveCapabilitySource:()=>shared ? {accountId:B,pluginIds:["dws"]} : {refused:"revoked"},admission:()=>({allowed:true})}));
+  const anchor=f.ledger.registerLoopAnchor({provider:"workbench",hostAccountId:A,connectionId:"c1",installationId:"shared",conversationId:"shared:1",conversationKind:"direct",messageId:"shared-loop",sender:{clientId:"c1",corpId:A,subjectKind:"account",subjectId:A,displayName:"Op"},agentOwnerId:B,agentId:f.agent.agentId,agentRevision:enabled.revision,text:"monitor",capabilitySource:{accountId:B,pluginIds:["dws"],bindingEpoch:1}});
+  const view=await c.reserveWorkbenchLoop(anchor,A,"monitor");
+  shared=false;
+  const { LoopScheduler }=await import("../src/loops/scheduler.ts");
+  const scheduler=new LoopScheduler(f.service.loops(),{authorize:loop=>c.validateLoopSource(loop),admit:loop=>c.admitLoopCycle(loop)});
+  await scheduler.tick(f.clock.t);
+  expect(f.service.loops().get(view.loopId)?.status).toBe("paused");
+  expect(f.state.inputs).toEqual([]);
+});
+
+test("capability revocation during a cycle pauses it after the run closes", async () => {
+  const f=fixture();
+  const enabled=f.registry.updateAgent(f.agent.agentId,f.agent.revision,{continuousTask:{enabled:true}});
+  const c=new ChannelTaskCoordinator(f.ports());
+  f.submit("Keep monitoring",{agentRevision:enabled.revision});
+  await until(async()=>{await c.tick();return f.state.loop !== null;});
+  const ctx={toolCallId:"call",signal:new AbortController().signal,deadlineAt:null};
+  const started=await f.state.loop!.invoke("start",{goal:"monitor"},ctx);
+  f.registry.updateAgent(f.agent.agentId,enabled.revision,{continuousTask:{enabled:false}});
+  await expect(f.state.loop!.invoke("wait",{delay_seconds:15,checkpoint:"x",summary:"x"},ctx)).rejects.toThrow();
+  f.held.resolve({status:"completed"});
+  await until(()=>f.service.loops().get(String(started.loopId))?.status === "paused");
+  expect(f.service.loops().get(String(started.loopId))?.status).toBe("paused");
+});
+
+test("disabling the capability before an uncooperative run exits leaves the loop paused", async () => {
+ const f=fixture(); const enabled=f.registry.updateAgent(f.agent.agentId,f.agent.revision,{continuousTask:{enabled:true}}); const c=new ChannelTaskCoordinator(f.ports());
+ f.submit("monitor",{agentRevision:enabled.revision}); await until(async()=>{await c.tick();return f.state.loop!==null;});
+ const started=await f.state.loop!.invoke("start",{goal:"monitor"},{toolCallId:"x",signal:new AbortController().signal,deadlineAt:null});
+ f.registry.updateAgent(f.agent.agentId,enabled.revision,{continuousTask:{enabled:false}});f.held.resolve({status:"completed"});
+ await until(()=>!["running","pausing"].includes(f.service.loops().get(String(started.loopId))?.status ?? "running"));
+ expect(f.service.loops().get(String(started.loopId))?.status).toBe("paused");
+});
+
+test("a human cancellation stops the active loop and its underlying run", async()=>{
+ const f=fixture();const enabled=f.registry.updateAgent(f.agent.agentId,f.agent.revision,{continuousTask:{enabled:true}});const c=new ChannelTaskCoordinator(f.ports());
+ f.submit("monitor",{agentRevision:enabled.revision});await until(async()=>{await c.tick();return f.state.loop!==null;});
+ const created=await f.state.loop!.invoke("start",{goal:"monitor"},{toolCallId:"x",signal:new AbortController().signal,deadlineAt:null});
+ f.submit("取消",{agentRevision:enabled.revision});await c.tick();
+ expect(f.service.loops().get(String(created.loopId))?.status).toBe("stopping");
+ f.held.resolve({status:"cancelled"});
+ await until(()=>f.service.loops().get(String(created.loopId))?.status === "stopped");
+});
+
+test("a run whose scheduler lease was taken over can no longer use loop tools",async()=>{
+ const f=fixture();const enabled=f.registry.updateAgent(f.agent.agentId,f.agent.revision,{continuousTask:{enabled:true}});const c=new ChannelTaskCoordinator(f.ports());
+ f.submit("monitor",{agentRevision:enabled.revision});await until(async()=>{await c.tick();return f.state.loop!==null;});
+ const ctx={toolCallId:"x",signal:new AbortController().signal,deadlineAt:null};
+ await f.state.loop!.invoke("start",{goal:"monitor"},ctx);
+ f.service.setLoopLeaseGuard(()=>false);
+ await expect(f.state.loop!.invoke("wait",{delay_seconds:15,checkpoint:"x",summary:"x"},ctx)).rejects.toThrow();
+ f.held.resolve({status:"cancelled"});
+});
+
+test("a human cancellation stops a sleeping loop even without a live task",async()=>{
+ const f=fixture();const enabled=f.registry.updateAgent(f.agent.agentId,f.agent.revision,{continuousTask:{enabled:true}});const c=new ChannelTaskCoordinator(f.ports());
+ const anchorId=f.submit("monitor",{agentRevision:enabled.revision});f.ledger.claimIntakeById("anchor",anchorId);f.ledger.settleIntake("anchor",anchorId,{outcome:"command",userId:A});
+ const anchor=f.ledger.getIntake(anchorId)!;
+ const {loopConversationKey}=await import("../src/loops/channel-steering.ts");
+ const key=loopConversationKey({principal:A,provider:anchor.provider,connectionScope:anchor.connectionScope,conversationId:anchor.conversationId,ownerAccountId:anchor.agentOwnerId,agentId:anchor.agentId});
+ const loop=f.service.loops().start({conversationKey:key,agentId:anchor.agentId,goal:"monitor",source:{},sessionKey:"s",requestId:crypto.randomUUID(),now:f.clock.t});
+ f.service.loops().wait(loop.loopId,1,{wakeAt:f.clock.t+30000,checkpoint:"x",summary:"x"},f.clock.t);f.service.loops().settle(loop.loopId,1,loop.requestId!,f.clock.t);
+ const cancel=f.submit("取消",{agentRevision:enabled.revision});await c.tick();
+ expect(f.ledger.getIntake(cancel)?.reason).toBe("cancelled");expect(f.service.loops().get(loop.loopId)?.status).toBe("stopped");
 });

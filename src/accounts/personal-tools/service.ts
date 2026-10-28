@@ -1,3 +1,5 @@
+import { loopConversationKey } from "../../loops/channel-steering.ts";
+import { createLoopExecutionPort } from "../../loops/execution-port.ts";
 import type { PublicConversation } from "./channel-public-context.ts";
 import { personalWorkspaceScope } from "./workspace-scope.ts";
 import type { ScheduleConversationDelivery, ScheduleOrigin } from "./schedule-conversation.ts";
@@ -663,6 +665,7 @@ export class PersonalToolsService implements PersonalHttpService {
   readonly #rehearsal: boolean;
   readonly #traces: PersonalTraceStore | null;
   readonly #correlations = new Map<string, string>();
+  #loopLeaseGuard: (() => boolean) | null = null;
   #scheduleConversations: ScheduleConversationDelivery | undefined;
   #admitScheduleConversation: ((userId: string, input: { scheduleId: string; scheduledFor: number; agent: PersonalRequestAgent; input: string }) => Promise<string | null>) | undefined;
   #channelPublisher: ChannelPublisherPort | null = null;
@@ -1302,7 +1305,7 @@ export class PersonalToolsService implements PersonalHttpService {
     /** The group installation the task came from (trusted coordinator only); enables that installation's skill grants. */
     installation?: { installationId: string; hostAccountId: string; conversationKind?: "direct" | "group" };
     /** The ledger intake's correlation id (one per inbound message); recorded on the new task's source. */
-    correlationId?: string; scheduleOrigin?: ScheduleOrigin }): Promise<PersonalTaskView> {
+    correlationId?: string; scheduleOrigin?: ScheduleOrigin; loopRequestId?: string }): Promise<PersonalTaskView> {
     if (input.source.provider !== "dingtalk" && input.source.provider !== "workbench" && !(input.source.provider === "routine" && input.scheduleOrigin)) fail("INVALID_INPUT");
     if (input.correlationId !== undefined && !CORRELATION_ID.test(input.correlationId)) fail("INVALID_INPUT");
     let delegation: TaskDelegation | undefined;
@@ -1327,6 +1330,7 @@ export class PersonalToolsService implements PersonalHttpService {
         ...(delegation !== undefined || input.requester === undefined ? {} : { requester: input.requester }),
         ...(input.installation === undefined || (input.source.provider !== "dingtalk" && !input.scheduleOrigin) ? {} : { installation: input.installation }),
         ...(input.correlationId === undefined ? {} : { correlationId: input.correlationId }),
+        ...(input.loopRequestId === undefined ? {} : { requestId: input.loopRequestId }),
       });
   }
 
@@ -1380,6 +1384,13 @@ export class PersonalToolsService implements PersonalHttpService {
   }
   activeAuthProviders(userId: string, now: number): ReadonlySet<string> { return this.#store.activeAuthProviders(userId, now); }
 
+  setLoopLeaseGuard(guard: (() => boolean) | null): void { this.#loopLeaseGuard=guard; }
+  /** Parent-only loop storage; callers must independently authorize the conversation. */
+  loops(): import("../../loops/store.ts").LoopStore { return this.#store.loops(); }
+  verifyLoopCycle(origin: {loopId:string;generation:number;requestId:string}): boolean {
+    const row=this.#store.loops().get(origin.loopId);
+    return row?.status === "running" && row.generation === origin.generation && row.requestId === origin.requestId;
+  }
   /** The durable schedules of this service's control store (every method is scoped by user id). */
   schedules(): PersonalScheduleStore { return this.#store.schedules(); }
   /** Console creation uses the same current Agent authorization as an ordinary personal task. */
@@ -2063,6 +2074,27 @@ export class PersonalToolsService implements PersonalHttpService {
       ...(origin === undefined ? {} : { scheduleId: origin.scheduleId }) });
   }
 
+  /** The loop is bound solely from the trusted, already-admitted channel run. */
+  #loopPort(tracked: Tracked, request: PersonalAdmittedRequest) {
+    if (this.#execution === null || tracked.sessionKey === null || !["dingtalk", "workbench"].includes(request.source.provider) || this.#rehearsal) return undefined;
+    const enabled = () => {
+      try {
+        const current = (this.#execution!.loadAgent ?? loadTenantAgentDefinition)(this.#execution!.paths, request.agent);
+        const configured = current?.enabled === true && current.kind === "local" && current.continuousTask.enabled === true;
+        if (!configured) {
+          const loop=this.#store.loops().byRequest(tracked.requestId);
+          if (loop?.status === "running") { try { this.#store.loops().pauseRevoked(loop.loopId,loop.revision,Date.now()); } catch { /* concurrent control wins */ } }
+        }
+        return configured && (this.#loopLeaseGuard?.() ?? true) && tracked.final === null && !tracked.retired && !this.#revoked(tracked);
+      } catch { return false; }
+    };
+    if (!enabled()) return undefined;
+    const conversationKey = loopConversationKey({principal:principalAccountId(tracked.authority),provider:request.source.provider,connectionScope:request.source.connectionScope,conversationId:request.source.conversationId,ownerAccountId:request.agent.ownerAccountId,agentId:request.agent.agentId});
+    return createLoopExecutionPort({store:this.#store.loops(),conversationKey,agentId:request.agent.agentId,sessionKey:tracked.sessionKey,requestId:tracked.requestId,
+      source:{request,authority:tracked.authority,delegation:this.#workbenchDelegation(tracked)},authorize:enabled,now:Date.now,
+      onStop: loop => { if (loop.requestId) void this.cancelTask(principalAccountId(tracked.authority),loop.requestId).catch(() => undefined); }});
+  }
+
   async #runViaExecutor(tracked: Tracked, input: GenericRunInput): Promise<ExecutionOutcome | null> {
     // Checked again at dispatch (and resume): the gate may have closed since the task was admitted.
     const link = tracked.ownerLink ?? tracked.target?.link() ?? null;
@@ -2089,6 +2121,7 @@ export class PersonalToolsService implements PersonalHttpService {
     if (!allowBoundKnowledge) wire.knowloomKbs = [];
     if (tracked.runRef === null) {
       const delegation = this.#workbenchDelegation(tracked);
+      const loopPort = this.#loopPort(tracked, request);
       tracked.deadlineAt = tracked.maxWallSeconds === null ? null : Date.now() + tracked.maxWallSeconds * 1000;
       if (allowBoundKnowledge && (input.knowloomKbs?.length ?? 0) > 0) {
         const prepare = this.#execution?.knowledge;
@@ -2381,6 +2414,7 @@ export class PersonalToolsService implements PersonalHttpService {
             throw error instanceof SelfExecutionError ? error : new SelfExecutionError("self_failed");
           }
         } } satisfies SkillsExecutionPort,
+        ...(loopPort === undefined ? {} : { loop: loopPort }),
         // What the executor reports for this run lands on the task's trace; nothing else reads it.
         trace: (steps) => this.#noteSteps(tracked, steps),
         events: (batch) => this.#acceptExecutorEvents(tracked, batch),
@@ -2596,6 +2630,20 @@ export class PersonalToolsService implements PersonalHttpService {
     this.#fenceTracked(tracked);
     tracked.final=final;
     await this.#closeScoped(tracked);
+    // A loop intent is committed only after the executor proves the entire run closed.
+    try {
+      let loop = this.#store.loops().byRequest(tracked.requestId);
+      if (loop && loop.requestId === tracked.requestId) {
+        if (loop.status === "running" && this.#execution !== null) {
+          const request=this.#store.readRequest(principalAccountId(tracked.authority),tracked.requestId);
+          const agent=(this.#execution.loadAgent ?? loadTenantAgentDefinition)(this.#execution.paths,request.agent);
+          if (!agent || !agent.enabled || agent.kind !== "local" || !agent.continuousTask.enabled) loop=this.#store.loops().pauseRevoked(loop.loopId,loop.revision,Date.now());
+        }
+        if (tracked.runtimeClosureProven && !this.#operations.list(tracked.requestId).some(operation => operation.outcome === "unknown") && (final === "completed" || loop.status === "pausing" || loop.status === "stopping")) this.#store.loops().settle(loop.loopId,loop.generation,tracked.requestId,Date.now());
+        else this.#store.loops().block(loop.loopId,loop.generation,tracked.requestId,"Run outcome requires reconciliation",Date.now());
+      }
+    } catch { /* Concurrent pause/stop or a stale generation cannot be overwritten. */ }
+
     if (final !== "completed" && this.#revoked(tracked)) {
       const request = this.#store.readRequest(principalAccountId(tracked.authority), tracked.requestId);
       if (!this.#scheduledAuthorityLive(request)) { final = "failed"; reason = "schedule_execution_binding_changed"; }
@@ -2713,7 +2761,8 @@ export class PersonalToolsService implements PersonalHttpService {
   #revoked(tracked: Tracked): boolean {
     try {
       const request = this.#store.readRequest(principalAccountId(tracked.authority), tracked.requestId), delegation = this.#workbenchDelegation(tracked);
-      return request.revokedAt !== null || !this.#scheduledAuthorityLive(request) || (request.source.provider === "workbench" && delegation !== null
+      const loop=this.#store.loops().byRequest(tracked.requestId);
+      return (loop !== null && !(this.#loopLeaseGuard?.() ?? true)) || loop?.status === "stopping" || request.revokedAt !== null || !this.#scheduledAuthorityLive(request) || (request.source.provider === "workbench" && delegation !== null
         && this.#isWorkbenchShareLive !== undefined && !this.#isWorkbenchShareLive(request, delegation));
     } catch { return true; }
   }

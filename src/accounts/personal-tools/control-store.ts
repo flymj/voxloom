@@ -1,3 +1,4 @@
+import { LoopStore } from "../../loops/store.ts";
 import { publicConversationSchema, type PublicConversation } from "./channel-public-context.ts";
 import { installationRunContextSchema, type InstallationRunContext } from "../../conversations/run-policy.ts";
 import { PLUGIN_PREPARATIONS_SCHEMA, PLUGIN_SNAPSHOTS_SCHEMA, PluginSnapshotStore } from "./plugin-snapshots.ts";
@@ -683,6 +684,7 @@ export class PersonalControlStore {
   readonly #rehearsal: boolean;
   readonly #db: Database;
   #schedules: PersonalScheduleStore | null = null;
+  #loops: LoopStore | null = null;
   #plugins: PluginRegistryStore | null = null;
   #collaboration: PersonalCollaborationStore | null = null;
   #a2aInbound: A2aInboundStore | null = null;
@@ -842,6 +844,13 @@ export class PersonalControlStore {
       provider(p);integer(generation,1);
       new PluginReferences(this.plugins()).releasePluginRefs({kind:"account_cleanup",id:`${userId}:${p}:${generation}`});
       this.#db.query("DELETE FROM personal_plugin_binding_resources WHERE user_id=? AND plugin_id=? AND generation=?").run(userId,p,generation);
+    });
+  }
+  /** Loop state is accessible only from the trusted parent control store. */
+  loops(): LoopStore {
+    return guarded(() => {
+      if (this.#closed || this.#readOnly) fail("UNAVAILABLE");
+      return this.#loops ??= new LoopStore(this.#db);
     });
   }
   /** Personal schedules share this database; every method of the returned store is scoped by user id. */

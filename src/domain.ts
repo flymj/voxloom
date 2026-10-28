@@ -207,6 +207,7 @@ export const agentCreateObjectSchema = z
     memoryModelId: z.string().trim().min(1).max(200).nullable().default(null),
     thinkingEffort: thinkingEffortSchema.nullable().default(null),
     limits: agentLimitsSchema,
+    continuousTask: z.object({ enabled: z.boolean().default(false) }).strict().default({ enabled: false }),
     // Query-time KnowLoom retrieval: every conversation bound to this Agent
     // searches the same set of KBs.
     knowloomKbs: knowloomKbsSchema.default([]),
@@ -259,9 +260,13 @@ function validateAgentKindIdentity(
     thinkingEffort: z.infer<typeof thinkingEffortSchema> | null;
     readOnly: boolean;
     workspaceDirectories: AgentWorkspaceDirectory[];
+    continuousTask: { enabled: boolean };
   },
   ctx: z.RefinementCtx,
 ): void {
+  if (value.continuousTask.enabled && value.kind !== "local") {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["continuousTask"], message: "continuous tasks require a local Agent" });
+  }
   if (value.a2aPublished && value.kind !== "local") {
     ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["a2aPublished"], message: "only a local Agent may be published over A2A" });
   }

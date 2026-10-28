@@ -477,3 +477,39 @@ test("session lists teams with coordinator, openable members and last message, f
   const root = await (await value.request("/api/workbench/v1/session", { headers: value.operator })).json() as { teams: unknown[] };
   expect(root.teams).toEqual([]);
 });
+
+test('loop routes use the authenticated parent gateway before proxying and reject foreign, stale and disabled operations', async () => {
+  const v = await fixture(); const calls: any[] = [];
+  v.adapter.setLoopGateway(async input => {
+    calls.push(input);
+    if (input.conversationId !== 'shared-room' || input.accountId !== v.alice.user.userId) throw new (await import('../src/accounts/http.ts')).AccountHttpError(404, 'not_found', 'Not found.');
+    if (input.action === 'list') return {loops: [], enabled: false};
+    if (input.action === 'create') throw new (await import('../src/accounts/http.ts')).AccountHttpError(403, 'loop_disabled', 'Disabled.');
+    throw new (await import('../src/accounts/http.ts')).AccountHttpError(409, 'revision_conflict', 'Stale.');
+  });
+  const path = '/api/workbench/v1/conversations/shared-room/loops';
+  expect((await v.request(path)).status).toBe(401);
+  const list = await v.request(path, {headers:v.alice.headers});
+  expect(list.status).toBe(200); expect(await list.json()).toEqual({loops:[],enabled:false});
+  expect(calls[0]).toMatchObject({accountId:v.alice.user.userId, connectionId:v.connection.connectionId, conversationId:'shared-room',action:'list'});
+  expect((await v.request(path, {headers:v.bob.headers})).status).toBe(404);
+  expect((await v.post(path,{goal:'follow issues'},v.alice.headers)).status).toBe(403);
+  expect((await v.post(`${path}/l1/pause`,{expectedRevision:1},v.alice.headers)).status).toBe(409);
+  expect((await v.post(`${path}/l1/pause`,{expectedRevision:0},v.alice.headers)).status).toBe(400);
+  expect((await v.post(path,{goal:'x'}, {...v.alice.headers, 'x-voxloom-account-id':v.bob.user.userId})).status).toBe(409);
+  expect((await v.request(path,{method:'POST',headers:{...v.alice.headers,origin:'http://evil.example','content-type':'application/json'},body:'{"goal":"x"}'})).status).toBe(403);
+  expect(v.ensures).toEqual([]);
+});
+
+test('loop gateway receives validated creation and control inputs and returns the parent views', async () => {
+  const v = await fixture(); const seen: any[] = [];
+  const view = {loopId:'l1',goal:'follow issues',status:'waiting',revision:2,nextWakeAt:123,summary:'waiting',updatedAt:100};
+  v.adapter.setLoopGateway(async input => { seen.push(input); expect(input.isCurrent()).toBe(true); return input.action === 'list' ? {loops:[view],enabled:true} : {loop:view}; });
+  const path = '/api/workbench/v1/conversations/own/loops';
+  expect(await (await v.post(path,{goal:' follow issues ',resources:['project/1']},v.alice.headers)).json()).toEqual({loop:view});
+  expect(seen[0]).toMatchObject({action:'create',goal:'follow issues',resources:['project/1'],accountId:v.alice.user.userId});
+  expect(await (await v.post(`${path}/l1/wake`,{expectedRevision:2},v.alice.headers)).json()).toEqual({loop:view});
+  expect(seen[1]).toMatchObject({action:'wake',loopId:'l1',expectedRevision:2});
+  expect((await v.post(path,{goal:'x',accountId:v.bob.user.userId},v.alice.headers)).status).toBe(400);
+  expect((await v.post(`${path}/l1/stop`,{expectedRevision:2,accountId:v.bob.user.userId},v.alice.headers)).status).toBe(400);
+});

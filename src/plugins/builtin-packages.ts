@@ -23,7 +23,7 @@ export function bootstrapBuiltinPlugins(store: PersonalControlStore, env: Readon
         reason: string | null;
     }>();
     for (const pkg of packages) {
-        const prefix = ({ a1: 'A1', github: 'GH', dws: 'DWS', gerrit: 'GERRIT' } as Record<string, string>)[pkg.ref.pluginId]!;
+        const prefix = ({ a1: 'A1', github: 'GH', dws: 'DWS', gerrit: 'GERRIT', gitlab: 'GITLAB' } as Record<string, string>)[pkg.ref.pluginId]!;
         const previous = verified[pkg.ref.pluginId];
         const result = previous?.ok ? verifyFixedFile({ path: previous.path, sha256: previous.sha256, executable: true, canonical: true }) : verifyFixedFile({ path: env[`VOXLOOM_${prefix}_BINARY`], sha256: env[`VOXLOOM_${prefix}_SHA256`], executable: true, canonical: true });
         if (!result.ok) {

@@ -1,3 +1,6 @@
+import { loopView } from "../../loops/execution-port.ts";
+import type { LoopRecord } from "../../loops/store.ts";
+import { loopConversationKey, queueChannelSteering } from "../../loops/channel-steering.ts";
 import { collectPublicConversation } from "./channel-public-context.ts";
 import type { ScheduleConversationDelivery } from "./schedule-conversation.ts";
 import type { ChannelGuestAnswer } from "./channel-guest.ts";
@@ -12,7 +15,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { DINGTALK_MESSAGE_PREFIX, dingTalkMessageArgsSchema, type DingTalkMessageArgs, type DingTalkMessageResult } from './dingtalk-message-protocol.ts';
 import { SelfExecutionError } from './self-protocol.ts';
 import type { AgentDefinition } from "../../domain.ts";
-import type { EnqueueDeliveryInput } from "./channel-ledger.ts";
+import type { EnqueueDeliveryInput, SubmitIntakeInput } from "./channel-ledger.ts";
 import { ChannelLedgerError, type DecisionView, type ChannelSender, type ChannelTaskLedger, type ConversationKind, type DeliveryAudience, type DeliveryKind, type DeliveryTargetKind, type DeliveryView, type IntakeView, type ResultRobotNote, type SessionScope, type SessionView } from "./channel-ledger.ts";
 import { MCP_CANCELLED_TEXT, MCP_CONFIRMATION_UNKNOWN_TEXT, SELF_CANCELLED_TEXT, SELF_CONFIRMED_TEXT, SELF_CONFIRM_FAILED_TEXT, selfConfirmationConsoleText, selfConfirmationGroupSafeText, selfConfirmationText, MCP_CONFIRMED_TEXT, mcpConfirmationGroupSafeText, mcpConfirmationText, accountNeededText, childAccountNeededText, childApprovalNeededText, childGroupSafeText, childQuestionText, approvalNeededText, BINDING_EXPIRED_TEXT, WORKBENCH_APPROVAL_TEXT, WORKBENCH_DECISION_TEXT, failureText, groupAcceptedText, groupProgressText, groupSafeStatus, questionText, rejectionText, resultText, robotNoteLine, ROBOT_SKIPPED_TAINTED_LINE } from "./channel-messages.ts";
 import { buildRegistrationGuide, buildRegistrationGroupReply, isOnboardingPrivateKey, isOnboardingReceiptKey, ONBOARDING_PRIVATE_KEY, ONBOARDING_RECEIPT_KEY } from "./registration-help.ts";
@@ -116,6 +119,7 @@ export interface ChannelTaskCoordinatorPorts {
     { userId: string; outcome: "created" | "linked" | "existing" } | { refused: "disabled" | "cap" | "account_disabled" } | null;
   /** Workbench-only: verify the owner-selected share against the current host record. */
   resolveCapabilitySource?(intake: IntakeView): { accountId: string; pluginIds: string[] } | { refused: string };
+  deriveWorkbenchLoopIntake?(anchor:IntakeView, messageId:string, text:string):SubmitIntakeInput;
   workbenchRoomInput?(intake: IntakeView): { message: string; input: string } | null;
   admission(ctx: { userId: string; intake: IntakeView }): { allowed: true } | { allowed: false; reason: string } | Promise<{ allowed: true } | { allowed: false; reason: string }>;
   loadAgent(ref: { ownerAccountId: string; agentId: string }): AgentDefinition | null;
@@ -124,7 +128,7 @@ export interface ChannelTaskCoordinatorPorts {
   policyFor(ctx: { userId: string; intake: IntakeView }): PersonalTaskPolicy;
   tasks: Pick<PersonalToolsService, "admitChannelTask" | "channelTaskOutcome" | "recordChannelStep" | "replyChannelTask" | "cancelTask">
     /** Workbench only: pending approvals (task), the owner's decision (decideApproval) and the latest host step (trace). Without them a workbench task shows no card or step. */
-    & Partial<Pick<PersonalToolsService, "task" | "decideApproval" | "trace" | "decideMcpConfirmation" | "decideSelfConfirmation" | "channelSessionPartition">>;
+    & Partial<Pick<PersonalToolsService, "task" | "decideApproval" | "trace" | "decideMcpConfirmation" | "decideSelfConfirmation" | "channelSessionPartition" | "loops" | "verifyLoopCycle">>;
   streaming?: ChannelStreamingPorts;
   /** Where deliveries without a task are traced (installation layout). Defaults to a trace store under the ledger's data root. */
   installationTrace?: Pick<PersonalTraceStore, "appendTo">;
@@ -265,6 +269,7 @@ export class ChannelTaskCoordinator {
       await this.#claimPass();
       await this.#parkedPass();
       await this.#watchPass();
+      this.#syncLoopStreams();
       await this.#decisionPass();
       this.#registrationReceiptPass();
       this.#receiptPass();
@@ -287,6 +292,84 @@ export class ChannelTaskCoordinator {
       return;
     }
     await this.#proceed(intake, { principal: { kind: "account", accountId: origin.userId }, requester: { kind: "schedule", scheduleId: origin.scheduleId } }, text, false);
+  }
+
+  /** Reserve a loop for an explicit authenticated Workbench request after normal admission checks. */
+  async reserveWorkbenchLoop(intake: IntakeView, requesterAccountId:string, goal:string, resources:string[] = [], isCurrent:()=>boolean = () => true): Promise<ReturnType<typeof loopView>> {
+    if (intake.provider !== "workbench" || intake.sender.subjectKind !== "account" || intake.sender.subjectId !== requesterAccountId || this.#answerOnly(intake)
+      || !goal.trim() || goal.length > 8192 || resources.length > 32 || resources.some(x=>typeof x !== "string" || !x || x.length > 2048)) throw new Error("loop_invalid_input");
+    const agent=this.#p.loadAgent({ownerAccountId:intake.agentOwnerId,agentId:intake.agentId});
+    if (!agent || !agent.enabled || agent.kind !== "local" || !agent.continuousTask.enabled) throw new Error("loop_unavailable");
+    let authority:WorkbenchAuthority;
+    let delegation:TaskDelegation | null=null;
+    if (intake.capabilitySource !== null) {
+      const source=this.#p.resolveCapabilitySource?.(intake);
+      if (!source || "refused" in source) throw new Error("loop_unavailable");
+      delegation={kind:"account_share",installationId:intake.installationId,pluginIds:source.pluginIds,shareRevision:intake.capabilitySource.bindingEpoch,
+        requester:{subjectKind:intake.sender.subjectKind,subjectId:intake.sender.subjectId,displayName:intake.sender.displayName}};
+      authority=sharedAuthority(intake.sender,source.accountId,delegation);
+    } else {
+      const sender=this.#p.resolveSender(intake.sender,intake);
+      if (!sender || sender.userId !== requesterAccountId) throw new Error("loop_unavailable");
+      authority=ownAuthority(intake.sender,sender.userId);
+    }
+    const principal=principalAccountId(authority);
+    if (!(await this.#p.admission({userId:principal,intake})).allowed) throw new Error("loop_unavailable");
+    const session=this.#sessionFor(authority,intake);
+    const key=loopConversationKey({principal,provider:intake.provider,connectionScope:intake.connectionScope,conversationId:intake.conversationId,ownerAccountId:intake.agentOwnerId,agentId:intake.agentId});
+    const source={intake,request:{userId:principal,agent:{ownerAccountId:intake.agentOwnerId,agentId:intake.agentId},source:{provider:intake.provider,connectionScope:intake.connectionScope,conversationId:intake.conversationId}},delegation};
+    if (!this.#p.tasks.loops) throw new Error("loop_unavailable");
+    const currentAgent=this.#p.loadAgent({ownerAccountId:intake.agentOwnerId,agentId:intake.agentId});
+    if (!isCurrent() || !currentAgent || !currentAgent.enabled || currentAgent.kind !== "local" || !currentAgent.continuousTask.enabled) throw new Error("loop_unavailable");
+    const loop=this.#p.tasks.loops().createQueued({conversationKey:key,agentId:intake.agentId,goal,resources,source,sessionKey:session.sessionKey,now:(this.#p.now ?? Date.now)()});
+    return loopView(loop);
+  }
+
+  /** Re-derive the original human/channel authority before every scheduled cycle. */
+  async validateLoopSource(loop: LoopRecord): Promise<boolean> {
+    const frozen = loop.source as {request?: {requestId?:string; userId?:string; agent?:{ownerAccountId:string;agentId:string};source?:{provider:string;connectionScope:string;conversationId:string}}; delegation?: TaskDelegation | null; intake?:IntakeView};
+    const request = frozen?.request;
+    if (!request?.userId || !request.agent || !request.source) return false;
+    const intake = request.requestId ? this.#p.ledger.findIntakeByRequest(request.requestId) : frozen.intake ?? null;
+    if (!intake || (intake.userId !== null && intake.userId !== request.userId) || intake.agentOwnerId !== request.agent.ownerAccountId || intake.agentId !== request.agent.agentId
+      || intake.provider !== request.source.provider || intake.connectionScope !== request.source.connectionScope || intake.conversationId !== request.source.conversationId || this.#answerOnly(intake)) return false;
+    const agent = this.#p.loadAgent(request.agent);
+    if (!agent || !agent.enabled || agent.kind !== "local" || !agent.continuousTask.enabled) return false;
+    let authority: WorkbenchAuthority;
+    if (intake.capabilitySource !== null) {
+      const resolved = this.#p.resolveCapabilitySource?.(intake);
+      if (!resolved || "refused" in resolved || resolved.accountId !== request.userId || !frozen.delegation || frozen.delegation.shareRevision !== intake.capabilitySource.bindingEpoch
+        || JSON.stringify([...resolved.pluginIds].sort()) !== JSON.stringify([...frozen.delegation.pluginIds].sort())) return false;
+      authority=sharedAuthority(intake.sender,resolved.accountId,frozen.delegation);
+    } else {
+      const sender=this.#p.resolveSender(intake.sender,intake);
+      if (!sender || sender.userId !== request.userId || frozen.delegation) return false;
+      authority=ownAuthority(intake.sender,sender.userId);
+    }
+    const allowed=await this.#p.admission({userId:request.userId,intake});
+    if (!allowed.allowed) return false;
+    try { return this.#sessionFor(authority,intake).sessionKey === loop.sessionKey; } catch { return false; }
+  }
+
+  /** Submit a durable host-origin intake: it is revalidated again when claimed. */
+  async admitLoopCycle(loop: LoopRecord): Promise<void> {
+    if (!await this.validateLoopSource(loop) || !loop.requestId || !this.#p.tasks.loops) throw new Error("loop_source_changed");
+    const frozen=loop.source as {intake?:IntakeView;request:{requestId?:string;agent:{ownerAccountId:string;agentId:string}}};
+    const anchor=frozen.request.requestId ? this.#p.ledger.findIntakeByRequest(frozen.request.requestId) : frozen.intake ?? null;
+    const agent=this.#p.loadAgent(frozen.request.agent);
+    if (!anchor || !agent || !this.#p.tasks.verifyLoopCycle?.({loopId:loop.loopId,generation:loop.generation,requestId:loop.requestId})) throw new Error("loop_source_changed");
+    const steering=this.#p.tasks.loops().takeSteering(loop.loopId,loop.generation);
+    const text = `继续执行持续任务。目标：${loop.goal}\n资源：${JSON.stringify(loop.resources)}\n上次检查点：${loop.checkpoint ?? ""}\n上次摘要：${loop.summary}\n人的补充说明：${JSON.stringify(steering.map(item=>item.text))}\n请自主检查并使用 agent_loop.wait 或 agent_loop.complete 结束本轮。`;
+    const messageId=`loop:${loop.loopId}:${loop.generation}`;
+    const origin={loopId:loop.loopId,generation:loop.generation,requestId:loop.requestId};
+    if (anchor.provider === "workbench" && anchor.conversationId.startsWith("roomtask:")) {
+      if (!this.#p.deriveWorkbenchLoopIntake) throw new Error("loop_source_changed");
+      this.#p.ledger.submitIntake({...this.#p.deriveWorkbenchLoopIntake(anchor,messageId,text),loopOrigin:origin});
+    } else this.#p.ledger.submitIntake({provider:anchor.provider,hostAccountId:anchor.hostAccountId,connectionId:anchor.connectionId,installationId:anchor.installationId,
+      conversationId:anchor.conversationId,conversationKind:anchor.conversationKind,messageId,sender:anchor.sender,
+      agentOwnerId:anchor.agentOwnerId,agentId:anchor.agentId,agentRevision:agent.revision,text,loopOrigin:origin,
+      ...(anchor.capabilitySource === null ? {} : {capabilitySource:anchor.capabilitySource}),
+      ...(anchor.ingressRobotCode === null ? {} : {ingressRobotCode:anchor.ingressRobotCode})});
   }
 
   // ---- A. intake ----
@@ -351,6 +434,9 @@ export class ChannelTaskCoordinator {
   }
 
   #reject(intake: IntakeView, reason: string, textCode: string = reason): void {
+    if (intake.loopOrigin) {
+      try { this.#p.tasks.loops?.().block(intake.loopOrigin.loopId,intake.loopOrigin.generation,intake.loopOrigin.requestId,`Channel admission failed: ${reason}`,(this.#p.now ?? Date.now)()); } catch { /* a newer generation owns the loop */ }
+    }
     if (!intake.scheduleOrigin) this.#notice(intake, textCode);
     else this.#p.schedules?.record(intake, "fallback:binding_invalid:admission_failed");
     this.#p.ledger.settleIntake(this.#owner, intake.intakeId, { outcome: "rejected", reason });
@@ -402,9 +488,16 @@ export class ChannelTaskCoordinator {
       return true;
     }
     if (cancel) {
-      if (live === null) { this.#notice(intake, "nothing_to_cancel"); settle("command", "nothing_to_cancel"); return true; }
-      try { await this.#p.tasks.cancelTask(userId, live.requestId); } catch { this.#reject(intake, "service_unavailable"); return true; }
-      settle("command", "cancelled", live.requestId);
+      const store=this.#p.tasks.loops?.();
+      const key=loopConversationKey({principal:userId,provider:intake.provider,connectionScope:intake.connectionScope,conversationId:intake.conversationId,ownerAccountId:intake.agentOwnerId,agentId:intake.agentId});
+      const loop=live ? store?.byRequest(live.requestId) : store?.list(key).find(row=>!["completed","stopped"].includes(row.status));
+      if (live === null && !loop) { this.#notice(intake, "nothing_to_cancel"); settle("command", "nothing_to_cancel"); return true; }
+      try {
+        if (loop && loop.status !== "stopping") store!.control(loop.loopId,loop.revision,"stop",(this.#p.now ?? Date.now)());
+        const requestId=loop?.requestId ?? live?.requestId;
+        if (requestId) await this.#p.tasks.cancelTask(userId,requestId);
+      } catch { this.#reject(intake, "service_unavailable"); return true; }
+      settle("command", "cancelled", live?.requestId ?? loop?.requestId ?? undefined);
       return true;
     }
     if (live !== null && !fresh && live.status === "waiting_for_input") {
@@ -421,6 +514,16 @@ export class ChannelTaskCoordinator {
       this.#step(userId, live.requestId, "channel.reply", `${channelLabel(intake.provider)}消息作为回复送达任务`, { chars: Array.from(t).length });
       return true;
     }
+    // Only authenticated channel intake reaches this branch; issue text never becomes a human follow-up.
+    if (!fresh && !images?.length && this.#p.tasks.loops !== undefined) {
+      const key = loopConversationKey({principal:userId,provider:intake.provider,connectionScope:intake.connectionScope,conversationId:intake.conversationId,ownerAccountId:intake.agentOwnerId,agentId:intake.agentId});
+      const loop = queueChannelSteering(this.#p.tasks.loops(),key,intake.intakeId,text,(this.#p.now ?? Date.now)());
+      if (loop !== null) {
+        settle("reply", "loop_steering_queued", live?.requestId);
+        if (live) this.#step(userId,live.requestId,"channel.loop_steering","补充说明已加入持续任务",{});
+        return true;
+      }
+    }
     if (live !== null) {
       const code = live.status === "waiting_for_approval" ? "task_in_progress_approval" : live.status === "waiting_for_account" ? "task_in_progress_account" : "task_in_progress";
       this.#reject(intake, "task_in_progress", code);
@@ -436,6 +539,7 @@ export class ChannelTaskCoordinator {
   }
 
   async #handle(intake: IntakeView, text: string, images?: readonly RuntimeImageAttachment[]): Promise<void> {
+    if (intake.loopOrigin && this.#p.tasks.verifyLoopCycle?.(intake.loopOrigin) !== true) return this.#reject(intake,"loop_changed");
     // An answer-only conversation is answered by the dispatcher's shared read route; reaching a task here (workbench, replay) is refused before any identity work.
     if (this.#answerOnly(intake)) return this.#reject(intake, "answer_only");
     if (intake.provider === "workbench" && intake.capabilitySource !== null) return this.#handleShared(intake, text, images);
@@ -744,7 +848,11 @@ export class ChannelTaskCoordinator {
     if (this.#answerOnly(intake)) return this.#reject(intake, "answer_only");
     const delegation = authority.delegation;
     const userId = principalAccountId(authority);
-    if (delegation === undefined && !intake.scheduleOrigin && await this.#privateQuestionReply(intake, authority, text, images)) return;
+    if (delegation === undefined && !intake.scheduleOrigin && !intake.loopOrigin && await this.#privateQuestionReply(intake, authority, text, images)) return;
+    if (intake.loopOrigin) {
+      const loop=this.#p.tasks.loops?.().get(intake.loopOrigin.loopId);
+      if (!loop || !this.#p.tasks.verifyLoopCycle?.(intake.loopOrigin) || !await this.validateLoopSource(loop)) return this.#reject(intake,"loop_changed");
+    }
     const gate = await this.#p.admission({ userId, intake });
     if (!gate.allowed && delegation !== undefined) return this.#reject(intake, gate.reason, "share_account_unavailable");
     if (!gate.allowed) {
@@ -761,7 +869,7 @@ export class ChannelTaskCoordinator {
     const agent = this.#p.loadAgent({ ownerAccountId: intake.agentOwnerId, agentId: intake.agentId });
     if (agent === null || !agent.enabled || agent.kind !== "local") return this.#reject(intake, "agent_unavailable");
     if (agent.revision !== intake.agentRevision) return this.#reject(intake, "agent_changed");
-    if (!intake.scheduleOrigin && await this.#followUp(intake, authority, text, images)) return;
+    if (!intake.scheduleOrigin && !intake.loopOrigin && await this.#followUp(intake, authority, text, images)) return;
     if (intake.scheduleOrigin && !this.#p.schedules?.check(intake)) {
       this.#p.ledger.settleIntake(this.#owner, intake.intakeId, { outcome: "rejected", reason: "schedule_changed" }); return;
     }
@@ -780,6 +888,7 @@ export class ChannelTaskCoordinator {
         // A request parked for a work account runs again as a NEW task: the original admission is not replayed.
         idempotencyKey: intake.parkReason?.startsWith("unconnected:") === true ? `${intake.intakeId}:r${intake.resumeCount}` : intake.intakeId, session: { key: session.sessionKey },
         correlationId: intake.correlationId,
+        ...(intake.loopOrigin === undefined ? {} : { loopRequestId: intake.loopOrigin.requestId }),
         ...(publicConversation === undefined ? {} : { publicConversation }),
         ...(intake.scheduleOrigin ? { scheduleOrigin: intake.scheduleOrigin } : {}),
         ...(delegation === undefined ? { requester: authority.requester } : { delegation }),
@@ -812,10 +921,15 @@ export class ChannelTaskCoordinator {
       connectionScope: partition === null ? intake.connectionScope : `${intake.connectionScope}:group-shared-v1:${partition}`, conversationId: intake.scheduleOrigin ? `${intake.conversationId}:schedule:${intake.messageId}` : intake.provider === "workbench" && intake.capabilitySource !== null ? `${intake.conversationId}#member:${intake.sender.subjectId}` : intake.conversationId };
   }
 
+  #loopFor(intake: IntakeView, requestId: string): LoopRecord | null {
+    const store = this.#p.tasks.loops?.();
+    return intake.loopOrigin ? store?.get(intake.loopOrigin.loopId) ?? null : store?.byCycleRequest?.(requestId) ?? null;
+  }
+
   #addWatch(intake: IntakeView, authority: WorkbenchAuthority, requestId: string, session: SessionView, request: { text: string; images?: readonly RuntimeImageAttachment[] } | null = null): void {
     const userId = principalAccountId(authority);
     const mode = this.#modeFor(intake, userId, requestId);
-    if (!intake.scheduleOrigin && mode.mode === "legacy" && intake.provider === "dingtalk" && intake.conversationKind === "group") {
+    if (!intake.scheduleOrigin && !intake.loopOrigin && mode.mode === "legacy" && intake.provider === "dingtalk" && intake.conversationKind === "group") {
       this.#p.ledger.enqueueDelivery({ intakeId: intake.intakeId, requestId, dedupeKey: `group:accepted:${requestId}`, kind: "notice",
         audience: "conversation", targetKind: "conversation", text: groupAcceptedText(requestId.slice(0, 8)) });
     }
@@ -834,8 +948,15 @@ export class ChannelTaskCoordinator {
    * selection is retried on a later tick instead of silently falling back to the legacy exit.
    */
   #modeFor(intake: IntakeView, userId: string, requestId: string): { mode: DeliveryMode | null; streamId: string } {
-    const streamId = this.#latestStreamId(intake.intakeId);
+    let streamId = this.#latestStreamId(intake.intakeId);
     try {
+      const loop = this.#loopFor(intake, requestId);
+      const existing = loop && intake.provider === "dingtalk" ? this.#p.ledger.findLoopStream(loop.loopId) : null;
+      if (existing && existing.intakeId !== intake.intakeId) {
+        try { this.#p.ledger.retargetStream(existing.streamId, existing.intakeId, intake.intakeId); }
+        catch { return {mode:null, streamId:existing.streamId}; }
+        streamId=existing.streamId;
+      }
       // An explicitly requested robot copy retains the established delivery plan.
       if (intake.resultRobot !== null) return { mode: "legacy", streamId };
       const persisted = this.#p.ledger.streamRecord(streamId);
@@ -911,6 +1032,13 @@ export class ChannelTaskCoordinator {
   #rebuild(): void {
     for (const intake of this.#p.ledger.listIntake({ limit: REBUILD_SCAN, state: "settled" })) {
       if (intake.outcome !== "task" || intake.userId === null || intake.requestId === null) continue;
+      const loop = this.#loopFor(intake, intake.requestId);
+      if (loop && loop.requestId !== intake.requestId && !["completed", "stopped"].includes(loop.status)) {
+        const bound = intake.provider === "dingtalk" ? this.#p.ledger.findLoopStream(loop.loopId) : null;
+        const preview = intake.provider === "workbench" ? this.#p.ledger.streamRecord(this.#latestStreamId(intake.intakeId)) : null;
+        // Do not lose an initial wait if the parent stopped before binding/publishing its card.
+        if (bound !== null || preview?.terminalVersion != null) continue;
+      }
       const keys = this.#p.ledger.listDeliveries({ intakeId: intake.intakeId }).map((d) => d.dedupeKey);
       if (keys.includes("result") || keys.includes("failure")) {
         // A workbench preview whose task ended just before a restart: its live answer must not outlive the task.
@@ -924,6 +1052,19 @@ export class ChannelTaskCoordinator {
       // After a restart the session may already be in a later epoch; the task is then simply watched under that one.
       try { const authority = authorityOfIntake(intake, intake.userId);
         this.#addWatch(intake, authority, intake.requestId, this.#sessionFor(authority, intake)); } catch { this.#overflow = true; }
+    }
+  }
+
+  /** Keep sleeping or user-controlled loops visible even when there is no active cycle watch. */
+  #syncLoopStreams(): void {
+    const store=this.#p.tasks.loops?.(); if (!store) return;
+    for (const {stream,state} of this.#p.ledger.listLoopStreams()) {
+      if (stream.terminalVersion !== null || [...this.#watch.values()].some(w => w.streamId === stream.streamId)) continue;
+      const loop=store.get(state.loopId); if (!loop) continue;
+      if (state.status === loop.status && state.summary === loop.summary && state.nextWakeAt === loop.nextWakeAt) continue;
+      try {
+        this.#p.ledger.publishLoopStreamState(stream.streamId,{loopId:loop.loopId,status:loop.status,summary:loop.summary,nextWakeAt:loop.nextWakeAt},loop.status === "stopped");
+      } catch { /* A concurrent publish or terminal is retried on the next pass. */ }
     }
   }
 
@@ -957,7 +1098,7 @@ export class ChannelTaskCoordinator {
       const settled = this.#modeFor(w.intake, w.userId, w.requestId);
       w.mode = settled.mode;
       w.streamId = settled.streamId;
-      if (!w.intake.scheduleOrigin && w.mode === "legacy" && w.intake.provider === "dingtalk" && w.intake.conversationKind === "group") {
+      if (!w.intake.scheduleOrigin && !w.intake.loopOrigin && w.mode === "legacy" && w.intake.provider === "dingtalk" && w.intake.conversationKind === "group") {
         this.#p.ledger.enqueueDelivery({ intakeId: w.intake.intakeId, requestId: w.requestId, dedupeKey: `group:accepted:${w.requestId}`, kind: "notice", audience: "conversation", targetKind: "conversation", text: groupAcceptedText(w.requestId.slice(0, 8)) });
       }
       if (w.mode === null) {
@@ -994,7 +1135,7 @@ export class ChannelTaskCoordinator {
       if (!this.#p.schedules?.check({ ...w.intake, requestId: w.requestId }, tainted)) return true;
       if (w.mode === "legacy") { this.#p.schedules.record({ ...w.intake, requestId: w.requestId }, "fallback:binding_invalid:card_unavailable"); return true; }
     }
-    if (w.mode === "streaming" && !this.#preview(w) && !this.#groupCard(w)) this.#resumeCard(w, outcome.status);
+    if (w.mode === "streaming" && !this.#preview(w) && !this.#groupCard(w) && !this.#loopFor(w.intake, w.requestId)) this.#resumeCard(w, outcome.status);
     // Taint goes from unset to set within an epoch and is checked on every observation, not only when the status changes.
     if (outcome.usedPersonalData && !w.delegated) {
       const current = this.#p.ledger.getSession(w.scopeKey);
@@ -1016,6 +1157,22 @@ export class ChannelTaskCoordinator {
       // Parked again: a legacy exit queues nothing more for this task. A streaming card still gets its terminal state from the cancel.
       else if (hint === "reparked" && w.mode !== "streaming") return true;
     }
+    const loop = this.#loopFor(w.intake, w.requestId);
+    if (loop && w.mode === "streaming" && w.intake.provider === "dingtalk") {
+      const record = this.#p.ledger.streamRecord(w.streamId);
+      if (record && record.terminalVersion === null) this.#p.ledger.setLoopStreamState(w.streamId, {loopId:loop.loopId,status:loop.status,summary:loop.summary,nextWakeAt:loop.nextWakeAt});
+    }
+    // The task may report terminal just before the parent commits the cycle intent.
+    if (loop && TERMINAL.has(outcome.status) && loop.requestId === w.requestId && ["running", "pausing", "stopping"].includes(loop.status)) return false;
+    // A clean cycle that entered durable waiting is not a completed conversation task.
+    if (loop && TERMINAL.has(outcome.status) && !["completed", "stopped"].includes(loop.status)) {
+      if (w.mode === "streaming" && w.intake.provider === "dingtalk") {
+        const record = this.#p.ledger.streamRecord(w.streamId);
+        if (record && record.terminalVersion === null) this.#p.ledger.publishLoopStreamState(w.streamId,{loopId:loop.loopId,status:loop.status,summary:loop.summary,nextWakeAt:loop.nextWakeAt});
+      }
+      if (this.#preview(w)) this.#closePreview(w.streamId);
+      return true;
+    }
     this.#groupProgress(w, outcome.status);
     if (outcome.status === w.last) {
       if (w.mode === "streaming") await this.#publishLogGrowth(w);
@@ -1028,7 +1185,7 @@ export class ChannelTaskCoordinator {
     const tainted = !w.delegated && (outcome.usedPersonalData || this.#p.ledger.requestUsedKnowledge(w.userId, w.requestId)
       || this.#p.ledger.getSession(w.scopeKey)?.taintedAt != null);
     const addressable = w.intake.sender.subjectKind === "staff";
-    const safeStatus = (what: "question" | "result"): string => groupSafeStatus(what, shortId, addressable ? "private" : "console");
+    const safeStatus = (what: "question" | "result"): string => loop && kind === "group" ? `此持续任务的${what === "question" ? "问题" : "结果"}需要授权，请在 Console 查看。` : groupSafeStatus(what, shortId, addressable ? "private" : "console");
     let queued: { key: string; kind: DeliveryContentKind; plans: DeliveryPlan[] } | null = null;
     let terminal = false;
     const restart = w.last === null;
@@ -1039,6 +1196,7 @@ export class ChannelTaskCoordinator {
     };
     let robotDecision: RobotDecision = "none";
     const plan = (what: DeliveryContentKind, text: string, safeText: string): DeliveryPlan[] => {
+      if (loop && kind === "group" && tainted) return [{targetKind:"conversation",audience:"conversation",text:safeText,dedupeSuffix:""}];
       if (w.delegated) return [{ targetKind: "conversation", audience: w.intake.conversationKind === "group" ? "conversation" : "initiator", text, dedupeSuffix: "" }];
       const robot = what === "result" ? { robotId: w.intake.resultRobot?.robotId ?? null, note: w.intake.resultRobotNote } : undefined;
       const decided = deliveryPlanWithRobot({ conversationKind: kind, kind: what, tainted, recipientAddressable: addressable, content: { text, safeText }, ...(robot === undefined ? {} : { robot }) });

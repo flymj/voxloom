@@ -3,7 +3,7 @@ import { z } from "zod";
 import type { AgentCatalog } from "../../accounts/agent-catalog.ts";
 import { accountFailure, accountJson, AccountHttpError, readAccountJson } from "../../accounts/http.ts";
 import type { AccountUser, AgentGrantRef } from "../../accounts/store.ts";
-import { PLATFORM_OWNER_ACCOUNT_ID, type ChannelTaskLedger, type IntakeView } from "../../accounts/personal-tools/channel-ledger.ts";
+import { PLATFORM_OWNER_ACCOUNT_ID, type ChannelTaskLedger, type IntakeView, type SubmitIntakeInput } from "../../accounts/personal-tools/channel-ledger.ts";
 import type { PersonalAdmittedRequest } from "../../accounts/personal-tools/model.ts";
 import type { TaskDelegation } from "../../accounts/personal-tools/team-snapshot.ts";
 import { mentionedAgents } from "../../chat/mentions.ts";
@@ -116,6 +116,61 @@ export class WorkbenchRooms {
   entries(userId: string, _connectionId: string) {
     const rooms = this.db.query("SELECT * FROM workbench_discussion_rooms ORDER BY rowid").all() as Room[];
     return rooms.filter(room => this.allowed(room, userId)).map(room => this.entry(room, userId));
+  }
+  /** Root-only source construction for an authenticated human's explicit continuous-task request. */
+  loopAnchor(user: AccountUser, connectionId: string, conversationId: string, goal: string): SubmitIntakeInput {
+    if (!conversationId.startsWith("room:") || !goal.trim() || goal.length > 8192 || !connectionId) throw new AccountHttpError(400, "invalid_request", "Invalid continuous goal.");
+    const room = this.room(conversationId.slice(5));
+    if (!this.allowed(room, user.userId)) missing();
+    const members = this.members(room), selected = mentionedAgents(goal, members);
+    const candidates = selected.length ? selected : members.filter(member => member.kind === "agent");
+    if (candidates.length !== 1) throw new AccountHttpError(400, "agent_ambiguous", "请用 @ 指定一个 Agent 来承担持续任务。");
+    const actor = candidates[0]!, ref = { ownerAccountId: actor.ownerAccountId!, agentId: actor.agentId! };
+    const agent = this.options.catalog.get(ref), share = this.options.shareInGroup(room.group_id, ref);
+    if (!agent || !agent.enabled || agent.kind !== "local" || !share || !this.validAgent(room.group_id, ref)) missing();
+    const executionId = `roomtask:${room.room_id}:${user.userId}:${ref.ownerAccountId}:${encodeURIComponent(ref.agentId)}`, sourceId = randomUUID();
+    const message = currentMessage(goal, members) || goal.trim();
+    const input = `讨论群：${room.title}\n成员：${members.map(member => `${member.displayName} (@${member.handle})`).join("、").slice(0, 800)}\n用户明确要求 Agent 持续处理以下目标：\n${message}`;
+    this.options.registry.atomic(() => {
+      this.db.query("INSERT INTO workbench_discussion_executions VALUES(?,?,?,?,?,?,?,?,?,?,?)").run(room.room_id, connectionId, executionId, sourceId, user.userId, ref.ownerAccountId, ref.agentId, agent.name, agent.revision, share.revision, JSON.stringify(share.pluginIds));
+      this.db.query("INSERT INTO workbench_discussion_inputs VALUES(?,?,?,?,?,?)").run(connectionId, executionId, sourceId, goal, message, input);
+    });
+    return { provider: "workbench", hostAccountId: PLATFORM_OWNER_ACCOUNT_ID, connectionId,
+      installationId: installation(executionId), conversationId: executionId, conversationKind: "group", messageId: sourceId,
+      sender: { clientId: connectionId, corpId: user.userId, subjectKind: "account", subjectId: user.userId, displayName: user.displayName },
+      agentOwnerId: ref.ownerAccountId, agentId: ref.agentId, agentRevision: agent.revision, text: message,
+      capabilitySource: { accountId: ref.ownerAccountId, pluginIds: share.pluginIds, bindingEpoch: share.revision } };
+  }
+  /** Parent-only continuation: the trusted source survives through a distinct host wake identity. */
+  deriveLoopSource(anchor: IntakeView, messageId: string, text: string): SubmitIntakeInput {
+    if (!/^loop:[0-9a-f-]{36}:[1-9][0-9]*$/u.test(messageId) || !text.trim() || text.length > 64000 || "refused" in this.resolveSource(anchor)) missing();
+    const execution = this.db.query("SELECT * FROM workbench_discussion_executions WHERE connection_id=? AND conversation_id=? AND message_id=?").get(anchor.connectionId, anchor.conversationId, anchor.messageId) as Execution;
+    const original = this.db.query("SELECT * FROM workbench_discussion_inputs WHERE connection_id=? AND conversation_id=? AND message_id=?").get(anchor.connectionId, anchor.conversationId, anchor.messageId) as {raw_message:string;message:string;input:string} | null;
+    const agent = this.options.catalog.get({ ownerAccountId: execution.owner_id, agentId: execution.agent_id });
+    if (!agent || !agent.enabled || agent.kind !== "local" || !original) missing();
+    const input = `持续任务的系统唤醒（不是新的用户消息或授权）：\n${text}\n\n创建任务时的原会话上下文：\n${original.input}`;
+    this.options.registry.atomic(() => {
+      const prior = this.db.query("SELECT * FROM workbench_discussion_executions WHERE connection_id=? AND conversation_id=? AND message_id=?").get(anchor.connectionId, anchor.conversationId, messageId) as Execution | null;
+      if (prior) {
+        const priorInput = this.db.query("SELECT input FROM workbench_discussion_inputs WHERE connection_id=? AND conversation_id=? AND message_id=?").get(anchor.connectionId, anchor.conversationId, messageId) as {input:string} | null;
+        if (prior.room_id !== execution.room_id || prior.requester_id !== execution.requester_id || prior.owner_id !== execution.owner_id || prior.agent_id !== execution.agent_id || prior.agent_revision !== agent.revision || prior.share_revision !== execution.share_revision || prior.plugins_json !== execution.plugins_json || priorInput?.input !== input) throw new AccountHttpError(409, "source_changed", "Loop execution source changed.");
+        return;
+      }
+      this.db.query("INSERT INTO workbench_discussion_executions VALUES(?,?,?,?,?,?,?,?,?,?,?)").run(execution.room_id, anchor.connectionId, anchor.conversationId, messageId, execution.requester_id, execution.owner_id, execution.agent_id, agent.name, agent.revision, execution.share_revision, execution.plugins_json);
+      this.db.query("INSERT INTO workbench_discussion_inputs VALUES(?,?,?,?,?,?)").run(anchor.connectionId, anchor.conversationId, messageId, original.raw_message, text, input);
+    });
+    return { provider: "workbench", hostAccountId: PLATFORM_OWNER_ACCOUNT_ID, connectionId: anchor.connectionId,
+      installationId: anchor.installationId, conversationId: anchor.conversationId, conversationKind: "group", messageId,
+      sender: { ...anchor.sender }, agentOwnerId: execution.owner_id, agentId: execution.agent_id, agentRevision: agent.revision, text,
+      capabilitySource: { accountId: execution.owner_id, pluginIds: JSON.parse(execution.plugins_json) as string[], bindingEpoch: execution.share_revision } };
+  }
+  /** Visibility is re-derived from the current room, never from a supplied UI id alone. */
+  canAccessLoop(userId: string, conversationId: string, intake: IntakeView): boolean {
+    if (!conversationId.startsWith("room:")) return false;
+    const room = this.room(conversationId.slice(5));
+    if (!this.allowed(room, userId)) return false;
+    const execution = this.db.query("SELECT * FROM workbench_discussion_executions WHERE connection_id=? AND conversation_id=? AND message_id=?").get(intake.connectionId, intake.conversationId, intake.messageId) as Execution | null;
+    return execution !== null && execution.room_id === room.room_id && !("refused" in this.resolveSource(intake));
   }
   private validateRoster(groupId: string, creator: string, body: z.output<typeof roster>) {
     const accounts = this.options.registry.accounts(), group = accounts.getGroup(groupId), memberIds = [...new Set([creator, ...body.memberIds])];

@@ -99,7 +99,7 @@ export function createAgentList(filters: ListFilters, actions: {
     const count = actions.sessionCount?.(agent.agentId);
     const rows: Array<[string, string]> = [
       ["类型", kindText(agent)], ["Skill", agent.skills.length ? `${agent.skills.length} 个 · ${agent.skills.map(skill => skill.name).join("、")}` : "未启用"],
-      ["MCP", `${agent.mcpServers?.length ?? 0} 个`], ["知识库", agent.knowloomKbs.length ? `${agent.knowloomKbs.length} 个` : "未关联"],
+      ["持续任务", agent.continuousTask?.enabled ? "已开启" : "未开启"], ["MCP", `${agent.mcpServers?.length ?? 0} 个`], ["知识库", agent.knowloomKbs.length ? `${agent.knowloomKbs.length} 个` : "未关联"],
       ...(actions.sessionCount ? [["用于会话", count === null || count === undefined ? "—" : `${count} 个`] as [string, string]] : []),
       ["修订", "v" + agent.revision], ...(agent.kind === "local" ? [["对外发布（A2A）", agent.a2aPublished ? "已发布" : "未发布"] as [string, string]] : []),
     ];

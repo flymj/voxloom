@@ -1,0 +1,73 @@
+import { expect, test } from "bun:test";
+import { Database } from "bun:sqlite";
+import { LoopStore } from "./store.ts";
+import { LoopScheduler } from "./scheduler.ts";
+
+test("scheduler admits one real run and leaves settlement to its terminal boundary", async () => {
+  const store = new LoopStore(new Database(":memory:"));
+  const loop=store.start({conversationKey:"c",agentId:"a",goal:"g",source:{},sessionKey:"s",requestId:"r",now:0});
+  store.wait(loop.loopId,1,{wakeAt:1,checkpoint:"old",summary:"none"},0);store.settle(loop.loopId,1,"r",1);
+  let admitted:string[]=[];
+  const scheduler=new LoopScheduler(store,{authorize:async()=>true,admit:async cycle=>{admitted.push(cycle.requestId!);}});
+  await scheduler.tick(15000);await scheduler.tick(15000);
+  expect(admitted).toHaveLength(1);
+  expect(store.get(loop.loopId)?.status).toBe("running");
+  expect(store.get(loop.loopId)?.requestId).toBe(admitted[0]);
+});
+
+test("revoked capability pauses a sleeping loop before its next wake", async () => {
+  const store=new LoopStore(new Database(":memory:"));
+  const loop=store.start({conversationKey:"c",agentId:"a",goal:"g",source:{},sessionKey:"s",requestId:"r",now:0});
+  store.wait(loop.loopId,1,{wakeAt:100000,checkpoint:"x",summary:"x"},0);store.settle(loop.loopId,1,"r",1);
+  const scheduler=new LoopScheduler(store,{authorize:async()=>false,admit:async()=>{throw new Error("unexpected");}});
+  await scheduler.tick(2);
+  expect(store.get(loop.loopId)?.status).toBe("paused");
+  expect(store.get(loop.loopId)?.lastError).toBe("Execution authority revoked");
+});
+
+test("startup fences a pre-existing uncertain run instead of replaying it",()=>{
+  const store=new LoopStore(new Database(":memory:"));
+  const loop=store.start({conversationKey:"c",agentId:"a",goal:"g",source:{},sessionKey:"s",requestId:"r",now:0});
+  const scheduler=new LoopScheduler(store,{authorize:async()=>true,admit:async()=>{}});
+  scheduler.recover(100);
+  expect(store.get(loop.loopId)?.status).toBe("blocked");
+  expect(store.get(loop.loopId)?.lastError).toContain("reconciliation");
+});
+
+test("shutdown waits for an admitted cycle to finish its parent-side handoff",async()=>{
+ const store=new LoopStore(new Database(":memory:"));
+ const loop=store.createQueued({conversationKey:"c",agentId:"a",goal:"g",source:{},sessionKey:"s",now:0});
+ const started=Promise.withResolvers<void>(), release=Promise.withResolvers<void>();
+ const scheduler=new LoopScheduler(store,{authorize:async()=>true,admit:async()=>{started.resolve();await release.promise;}});
+ const tick=scheduler.tick(0);await started.promise;
+ let stopped=false;const stop=scheduler.stop().then(()=>{stopped=true;});
+ await Promise.resolve();expect(stopped).toBe(false);
+ release.resolve();await Promise.all([tick,stop]);
+ expect(stopped).toBe(true);expect(store.get(loop.loopId)?.status).toBe("running");
+});
+
+test("another live scheduler cannot fence a running cycle; expired owner takeover blocks uncertain work",()=>{
+ const root=import.meta.dir + "/.loop-lease-test-"+crypto.randomUUID()+".sqlite";
+ const a=new Database(root), b=new Database(root);
+ try {
+  const first=new LoopStore(a), second=new LoopStore(b);
+  const s1=new LoopScheduler(first,{authorize:async()=>true,admit:async()=>{}});
+  const s2=new LoopScheduler(second,{authorize:async()=>true,admit:async()=>{}});
+  s1.recover(0);
+  const loop=first.start({conversationKey:"c",agentId:"a",goal:"g",source:{},sessionKey:"s",requestId:"r",now:1});
+  s2.recover(2);
+  expect(second.get(loop.loopId)?.status).toBe("running");
+  s2.recover(30001);
+  expect(second.get(loop.loopId)?.status).toBe("blocked");
+  expect(()=>first.settle(loop.loopId,1,"r",30002)).toThrow();
+ } finally {a.close();b.close();require("node:fs").rmSync(root,{force:true});}
+});
+
+test("an expired owner cannot silently renew an old running cycle",()=>{
+ const store=new LoopStore(new Database(":memory:"));
+ const scheduler=new LoopScheduler(store,{authorize:async()=>true,admit:async()=>{}});
+ scheduler.recover(0);
+ const loop=store.start({conversationKey:"c",agentId:"a",goal:"g",source:{},sessionKey:"s",requestId:"r",now:1});
+ scheduler.recover(30001);
+ expect(store.get(loop.loopId)?.status).toBe("blocked");
+});

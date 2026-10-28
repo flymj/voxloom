@@ -1,0 +1,66 @@
+{
+  "id": "gitlab",
+  "version": "0.1.0",
+  "hostApiVersion": 1,
+  "display": {
+    "name": "GitLab",
+    "description": "使用已连接的 GitLab 账号访问实例 REST API",
+    "icon": "code"
+  },
+  "configFields": [
+    {
+      "key": "baseUrl",
+      "label": "GitLab HTTPS 地址（可包含部署路径）",
+      "type": "text",
+      "required": true
+    }
+  ],
+  "auth": {
+    "adapter": "auth/adapter.ts",
+    "allowedAuthorizationOrigins": [],
+    "kinds": [
+      "credential_input"
+    ]
+  },
+  "capabilities": [
+    "gitlab"
+  ],
+  "skills": [
+    {
+      "name": "usage",
+      "description": "使用已连接实例的 GitLab REST API",
+      "entry": "skills/usage/SKILL.md",
+      "resources": []
+    }
+  ],
+  "scripts": [
+    "scripts/cli.ts"
+  ],
+  "commands": [
+    {
+      "alias": "gitlab",
+      "adapter": "commands/adapter.ts",
+      "executable": "cli",
+      "platforms": [
+        "darwin",
+        "linux"
+      ]
+    }
+  ],
+  "dependencies": [
+    {
+      "id": "cli",
+      "source": "deployment",
+      "executable": true,
+      "verification": "sha256"
+    },
+    {
+      "id": "script",
+      "source": "package",
+      "path": "scripts/cli.ts",
+      "sha256": "df882be8925fd88f10374b2f1881eb53da4a3335c36037a32964fe89b1f5da92",
+      "executable": false
+    }
+  ],
+  "credentialFormat": "gitlab-v1"
+}

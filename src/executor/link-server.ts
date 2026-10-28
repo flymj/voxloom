@@ -1,3 +1,4 @@
+import { AGENT_LOOP_OPERATIONS, LOOP_ERROR_CODES, LoopExecutionError, loopArgsSchemas, loopResultSchema, type LoopExecutionPort } from "../loops/protocol.ts";
 import { executorWorkspaceScopeSchema, type ExecutorWorkspaceScope } from "./workspace-bindings.ts";
 import { nativeCliStdinSchema } from "./native-cli-stdin.ts";
 import { pluginSupportParamsSchema, pluginSupportResultSchema, pluginPrepareParamsSchema, pluginPrepareResultSchema, pluginCommandRequestSchema, pluginCommandResultSchema, pluginRunSnapshotSchema, type PluginRunSnapshot, type PluginResourceTransfer, type PluginPreparationFact } from "./plugin-contract.ts";
@@ -72,6 +73,7 @@ export const PARENT_METHODS = Object.freeze({
   selfDescribeContext: "self.describe_context",
   agentsInvoke: "agents.invoke",
   artifactsInvoke: "artifacts.invoke",
+  loopsInvoke: "loops.invoke",
   skillsInvoke: "skills.invoke",
   skillsFetch: "skills.fetch",
 } as const);
@@ -134,6 +136,7 @@ export const linkSchemas = {
     artifacts: z.boolean().optional(),
     /** Presence grants the forwarded host_skills.* tools; the parent retains the actual port. */
     skills: z.boolean().optional(),
+    loop: z.boolean().optional(),
     personal: z.object({ policyInput: jsonObject, deadlineAt: z.number().finite().nullable() }).strict().nullable(),
     privateModel: z.object({
       grantId: z.string().regex(/^[A-Za-z0-9_-]{1,128}$/),
@@ -183,6 +186,8 @@ export const linkSchemas = {
   // Publish args are re-validated with agentArtifactLinkPublishSchema in the handler, before the port sees them.
   artifactsParams: z.object({ runRef, toolCallId: callId, operation: z.enum(AGENT_ARTIFACT_OPERATIONS), args: jsonObject }).strict(),
   artifactsResult: z.union([agentArtifactListResultSchema, agentArtifactPublishResultSchema, agentArtifactLinkReadResultSchema, agentArtifactHandoffResultSchema]),
+  loopsParams: z.object({ runRef, toolCallId: callId, operation: z.enum(AGENT_LOOP_OPERATIONS), args: jsonObject }).strict(),
+  loopsResult: loopResultSchema,
   skillsParams: z.object({
     runRef,
     context: z.object({ subject_id: z.string().min(1).max(512), subject_revision: z.number().int().nonnegative(), session_id: z.string().min(1).max(512),
@@ -448,6 +453,7 @@ export interface ExecutorLinkServer {
     artifacts?: AgentArtifactExecutionPort;
     /** Host-only forwarded host_skills.* port bound to the tracked task. Never serialized to the executor. */
     skills?: SkillsExecutionPort;
+    loop?: LoopExecutionPort;
     /**
      * Run inside this durable private session (same Runtime session and working directory across runs and executor
      * restarts). Personal runs only. Omitted on the wire when absent, so an executor from before this field still
@@ -504,6 +510,7 @@ interface RunEntry {
   agents: AgentCallExecutionPort | null;
   artifacts: AgentArtifactExecutionPort | null;
   skills: SkillsExecutionPort | null;
+  loop: LoopExecutionPort | null;
   /** `<digest>/<name>` -> snapshot directory the executor may fetch for this run; absent entries are refused. */
   skillSources: ReadonlyMap<string, string>;
   machineAbort: AbortController;
@@ -720,6 +727,27 @@ export async function startExecutorLinkServer(options: ExecutorLinkServerOptions
           if (error instanceof AgentArtifactError) throw new AgentArtifactError(error.code);
           throw new AgentArtifactError("agent_artifact_failed");
         } finally { if (timer !== null) clearTimeout(timer); }
+      },
+    });
+    channel.register(PARENT_METHODS.loopsInvoke, {
+      params: linkSchemas.loopsParams, result: linkSchemas.loopsResult, codes: [...LOOP_ERROR_CODES],
+      async handler(p, ctx) {
+        const entry = lookup(session, p.runRef);
+        if (!entry || entry.refused || entry.bound === null || entry.loop === null || entry.machineAbort.signal.aborted) throw new LoopExecutionError("agent_loop_unavailable");
+        if (entry.deadlineAt !== null && entry.deadlineAt <= Date.now()) throw new LoopExecutionError("agent_loop_timed_out");
+        const parsed = loopArgsSchemas[p.operation].safeParse(p.args);
+        if (!parsed.success) throw new LoopExecutionError("agent_loop_invalid_input");
+        const expiry = new AbortController();
+        const timer = entry.deadlineAt === null ? null : setTimeout(() => expiry.abort(), Math.min(entry.deadlineAt - Date.now(), 2_147_483_647));
+        timer?.unref?.();
+        const signal = AbortSignal.any([ctx.signal, entry.machineAbort.signal, expiry.signal]);
+        try {
+          const result = await entry.loop.invoke(p.operation, parsed.data, { toolCallId: p.toolCallId, signal, deadlineAt: entry.deadlineAt });
+          if (lookup(session, p.runRef) !== entry || entry.machineAbort.signal.aborted || ctx.signal.aborted) throw new LoopExecutionError("agent_loop_cancelled");
+          if (expiry.signal.aborted || (entry.deadlineAt !== null && entry.deadlineAt <= Date.now())) throw new LoopExecutionError("agent_loop_timed_out");
+          return loopResultSchema.parse(result);
+        } catch (error) { if (error instanceof LoopExecutionError) throw error; throw new LoopExecutionError("agent_loop_failed"); }
+        finally { if (timer !== null) clearTimeout(timer); }
       },
     });
     channel.register(PARENT_METHODS.skillsInvoke, {
@@ -1025,8 +1053,8 @@ export async function startExecutorLinkServer(options: ExecutorLinkServerOptions
     eventSupport: () => current !== null && current.live && !current.ended ? current.eventSupport : null,
     pluginSupport:()=>current!==null&&current.live&&!current.ended?current.pluginSupported??null:null,
     probePluginSupport:()=>probePluginSupport(liveSession()),
-    async dispatchRun({ plugins, input, nativeCliGuidance, personal, privateModel, trace, events, machines, self, agents, artifacts, skills, workspace, session: privateSession, knowledge, mcp, skillPackages }) {
-      if ((machines !== undefined || self !== undefined || agents !== undefined || artifacts !== undefined || skills !== undefined) && personal === null) throw new ExecutorLinkError("executor_call_failed");
+    async dispatchRun({ plugins, input, nativeCliGuidance, personal, privateModel, trace, events, machines, self, agents, artifacts, skills, loop, workspace, session: privateSession, knowledge, mcp, skillPackages }) {
+      if ((machines !== undefined || self !== undefined || agents !== undefined || artifacts !== undefined || skills !== undefined || loop !== undefined) && personal === null) throw new ExecutorLinkError("executor_call_failed");
       const parsedKnowledge = knowledge == null ? null : personalKnowledgeGrantSchema.safeParse(knowledge);
       if (parsedKnowledge !== null && (personal === null || !parsedKnowledge.success)) throw new ExecutorLinkError("executor_call_failed");
       const parsedMcp = mcp == null ? null : mcpRunGrantSchema.safeParse(mcp);
@@ -1049,7 +1077,7 @@ export async function startExecutorLinkServer(options: ExecutorLinkServerOptions
         if (!options.grantPrivateModel) throw new Error("private_model_unavailable");
         grantId = options.grantPrivateModel({ principal: "agent-executor", route: privateModel.route });
       }
-      const entry: RunEntry = { plugins: null, bind: personal?.bind ?? null, binding: null, bound: null, refused: false, deadlineAt: personal?.deadlineAt ?? null, grantId, trace: trace ?? null, events: events ?? null, machines: machines ?? null, self: self ?? null, agents: agents ?? null, artifacts: artifacts ?? null, skills: skills ?? null, skillSources, machineAbort: new AbortController() };
+      const entry: RunEntry = { plugins: null, bind: personal?.bind ?? null, binding: null, bound: null, refused: false, deadlineAt: personal?.deadlineAt ?? null, grantId, trace: trace ?? null, events: events ?? null, machines: machines ?? null, self: self ?? null, agents: agents ?? null, artifacts: artifacts ?? null, skills: skills ?? null, loop: loop ?? null, skillSources, machineAbort: new AbortController() };
       session.runs.set(ref, entry);
       let dispatchSent = false;
       try {
@@ -1079,6 +1107,7 @@ export async function startExecutorLinkServer(options: ExecutorLinkServerOptions
           ...(agents === undefined ? {} : { agents: true }),
           ...(artifacts === undefined ? {} : { artifacts: true }),
           ...(skills === undefined ? {} : { skills: true }),
+          ...(loop === undefined ? {} : { loop: true }),
           personal: personal === null ? null : { policyInput: personal.policyInput, deadlineAt: personal.deadlineAt },
           ...(privateSession === undefined || privateSession === null ? {} : { session: { key: privateSession.key } }),
           ...(parsedKnowledge?.success === true ? { knowledge: parsedKnowledge.data } : {}),

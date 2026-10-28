@@ -6,7 +6,7 @@ import type { PluginPackageRef } from '../src/plugins/model.ts';
 /** Build package-local entrypoints into standalone Bun modules; no runtime source-tree imports. */
 export async function compileBuiltinAssets(sourceRoot: string): Promise<EmbeddedPluginPackage[]> {
     const assets: EmbeddedPluginPackage[] = [];
-    for (const id of ['a1', 'github', 'dws', 'gerrit']) {
+    for (const id of ['a1', 'github', 'dws', 'gerrit', 'gitlab']) {
         const root = join(sourceRoot, id), definition = JSON.parse(readFileSync(join(root, 'plugin.json'), 'utf8'));
         const files: EmbeddedPluginPackage['files'] = {};
         for (const entry of [definition.auth, ...definition.commands].filter(Boolean)) {

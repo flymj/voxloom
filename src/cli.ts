@@ -121,7 +121,7 @@ const HELP = `Usage:
   voxloom [--data-dir PATH] plugin enable ID --version VERSION --expected-revision N [--json]
   voxloom [--data-dir PATH] plugin disable|remove ID --expected-revision N [--json]
   voxloom [--data-dir PATH] init [--json]
-  voxloom [--data-dir PATH] agent add --name NAME --model MODEL [--preset kb|general] [--instructions TEXT] [--thinking-effort auto|none|minimal|low|medium|high|xhigh|max|ultra|default] [--knowloom-kb KB[,KB...]] [--mcp-server ID[,ID...]|none] [--dream-time HH:mm|none] [--memory-model MODEL|none] [--disclose-knowledge-sources true|false] [--disclose-code-paths true|false] [limits] [--json]
+  voxloom [--data-dir PATH] agent add --name NAME --model MODEL [--preset kb|general] [--instructions TEXT] [--thinking-effort auto|none|minimal|low|medium|high|xhigh|max|ultra|default] [--knowloom-kb KB[,KB...]] [--mcp-server ID[,ID...]|none] [--dream-time HH:mm|none] [--memory-model MODEL|none] [--disclose-knowledge-sources true|false] [--disclose-code-paths true|false] [--continuous-task true|false] [limits] [--json]
   voxloom [--data-dir PATH] agent add|update ... [--read-only|--no-read-only]  # DEPRECATED and ignored (accepted for one release): 「仅问答」 is the conversation's task mode, see installation task-mode --mode answer_only. --preset kb = the 「知识库问答」 instruction template (use with --knowloom-kb); knowledge questions are answered on the QA lane
   voxloom [--data-dir PATH] agent list|show|update|enable|disable [options] [--skills NAME[,NAME...]] [--json]
   voxloom [--data-dir PATH] agent update --agent ID --expected-revision N [config options] [--ack KEY ...] [--dry-run] [--json]  # changes that widen capabilities (new KB/skill/MCP server, wider PZone, a2a publish, model, higher effort/limits, ...) need each key acknowledged with --ack; without it a preview is printed with the exact --ack flags, nothing is written, exit 3; --dry-run only previews (exit 0)
@@ -327,6 +327,7 @@ const AGENT_CONFIG_OPTIONS = [
   "--dream-time",
   "--disclose-knowledge-sources",
   "--disclose-code-paths",
+  "--continuous-task",
   "--max-concurrent-tasks",
   "--max-child-agents",
   "--max-task-runtime-seconds",
@@ -636,6 +637,8 @@ async function agentCommand(
     if (dreamTime !== undefined) input.dreamTime = dreamTime;
     if (discloseKnowledgeSources !== undefined) input.discloseKnowledgeSources = discloseKnowledgeSources;
     if (discloseCodePaths !== undefined) input.discloseCodePaths = discloseCodePaths;
+    const continuousTask = agentDisclosure(options, "--continuous-task");
+    if (continuousTask !== undefined) input.continuousTask = { enabled: continuousTask };
     const workspaceDirs = options.values.get("--workspace-dirs");
     if (workspaceDirs !== undefined) input.workspaceDirectories = parseWorkspaceDirsJson(workspaceDirs);
     const mcpServers = agentMcpServers(options);
@@ -700,6 +703,8 @@ async function agentCommand(
     if (dreamTime !== undefined) patch.dreamTime = dreamTime;
     if (discloseKnowledgeSources !== undefined) patch.discloseKnowledgeSources = discloseKnowledgeSources;
     if (discloseCodePaths !== undefined) patch.discloseCodePaths = discloseCodePaths;
+    const continuousTask = agentDisclosure(options, "--continuous-task");
+    if (continuousTask !== undefined) patch.continuousTask = { enabled: continuousTask };
     const workspaceDirs = options.values.get("--workspace-dirs");
     if (workspaceDirs !== undefined) patch.workspaceDirectories = parseWorkspaceDirsJson(workspaceDirs);
     const mcpServers = agentMcpServers(options);

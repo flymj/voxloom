@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PersonalControlStore, SCHEMA_V24, SCHEMA_V25 } from "../src/accounts/personal-tools/control-store.ts";
 import { PersonalScheduleStore, type ConversationDestination } from "../src/accounts/personal-tools/schedule-store.ts";
-import { ChannelTaskLedger, type SubmitIntakeInput } from "../src/accounts/personal-tools/channel-ledger.ts";
+import { ChannelTaskLedger, CHANNEL_LEDGER_SCHEMA_VERSION, type SubmitIntakeInput } from "../src/accounts/personal-tools/channel-ledger.ts";
 
 const USER = "11111111-1111-4111-8111-111111111111";
 const SCHEDULE = "22222222-2222-4222-8222-222222222222";
@@ -155,7 +155,7 @@ describe("scheduled conversation delivery migrations", () => {
 
     const migrated = ledger(path);
     const check = raw(file);
-    expect(check.query("PRAGMA user_version").get()).toEqual({ user_version: 17 });
+    expect(check.query("PRAGMA user_version").get()).toEqual({ user_version: CHANNEL_LEDGER_SCHEMA_VERSION });
     expect(check.query("PRAGMA foreign_key_check").all()).toEqual([]);
     for (const [index, table] of tables.entries()) {
       expect(check.query(`SELECT * FROM ${table}`).all()).toEqual(table === "intake"

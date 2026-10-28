@@ -582,6 +582,7 @@ export interface RuntimeHostOptions {
   gitCredentialPolicy?: boolean;
   /** Additional host-owned providers; their grants are supplied per run, never through public RPC input. */
   hostCapabilities?: readonly inProcess.HostCapabilityProvider[];
+  hostRunControl?: inProcess.InProcessRuntimeOptions["hostRunControl"];
 }
 
 export interface WebAccessBinding {
@@ -1051,6 +1052,7 @@ export class RuntimeHost implements CodingRuntimePort {
       if (options.hostCapabilities !== undefined) {
         runtimeOptions.hostCapabilities = [...(runtimeOptions.hostCapabilities ?? []), ...options.hostCapabilities];
       }
+      if (options.hostRunControl !== undefined) runtimeOptions.hostRunControl = options.hostRunControl;
       if (options.modelGateway !== undefined) {
         runtimeOptions.modelGateway = llmGateway.guardedModelGateway(options.paths.runtimeDataDir,options.modelGateway);
       }

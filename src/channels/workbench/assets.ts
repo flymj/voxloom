@@ -1,3 +1,4 @@
+import { workbenchLoopBrowserSource } from "./loop-client.ts";
 import { workbenchMarkdownBrowserSource } from "./markdown.ts";
 export { WORKBENCH_IME_JS } from "./ime/generated.ts";
 
@@ -75,6 +76,7 @@ export const WORKBENCH_HTML = `<!doctype html>
         </div>
         <div class="busy-bar" aria-hidden="true"></div>
       </header>
+      <section id="loop-panel" class="loop-panel" aria-label="持续任务" hidden></section>
       <section class="transcript" id="transcript" aria-live="polite"></section>
       <form class="composer" id="composer" data-web-ime-anchor>
         <button type="button" class="icon-btn" disabled title="附件稍后支持" aria-label="附件">+</button>
@@ -199,7 +201,7 @@ body { background: var(--bg); }
 .workspace-row[hidden] { display: none; }
 .plugin-row, .who { display: flex; gap: .7rem; align-items: center; color: var(--muted); font-size: .9rem; }
 .plug { width: 2.1rem; height: 2.1rem; display: grid; place-items: center; border-radius: .7rem; background: #222; color: var(--ink); }
-.stage { display: grid; grid-template-rows: auto 1fr auto; min-width: 0; min-height: 0; background: var(--bg); }
+.stage { display: grid; grid-template-rows: auto auto auto minmax(0, 1fr) auto; min-width: 0; min-height: 0; background: var(--bg); }
 .stage-head {
   position: relative; display: flex; align-items: center; justify-content: space-between;
   gap: .75rem; padding: .85rem 1.1rem; border-bottom: 1px solid var(--line);
@@ -290,6 +292,18 @@ body { background: var(--bg); }
 .approval-card .tier.is-direct { color: var(--muted); }
 .approval-card .expiry, .approval-card .outcome { font-size: .8rem; color: var(--muted); }
 .approval-card .actions { display: flex; gap: .5rem; }
+.stage > .space-bar { grid-row: 1; }
+.stage > .stage-head { grid-row: 2; }
+.stage > .loop-panel { grid-row: 3; }
+.stage > .transcript { grid-row: 4; }
+.stage > .composer { grid-row: 5; }
+.loop-panel { margin: .5rem 1.5rem; max-height: 34vh; overflow: auto; border: 1px solid var(--line); border-radius: 12px; padding: .8rem; }
+.loop-panel[hidden] { display: none; }
+.loop-card { border-top: 1px solid var(--line); padding: .7rem 0; overflow-wrap: anywhere; }
+.loop-card p { margin: .4rem 0; }
+.loop-controls { display: flex; gap: .4rem; flex-wrap: wrap; margin-top: .5rem; }
+.loop-create { display: flex; gap: .5rem; align-items: end; }
+.loop-create textarea { flex: 1; min-width: 0; resize: vertical; background: var(--panel); color: inherit; border: 1px solid var(--line); border-radius: 8px; padding: .5rem; }
 .composer {
   margin: 0 8% 1.1rem; display: grid; grid-template-columns: auto 1fr auto;
   gap: .45rem; align-items: end; background: #1a1a1a; border: 1px solid var(--line);
@@ -400,6 +414,7 @@ const state = {
   filter: "",
 };
 let clockTimer = null;
+const loopPanel = ${workbenchLoopBrowserSource}({ container: document.querySelector("#loop-panel"), request: api });
 
 function esc(value) {
   return String(value == null ? "" : value)
@@ -456,6 +471,7 @@ function showLogin(message) {
 }
 function hideLogin() { loginVeil.hidden = true; shell.inert = false; }
 function clearConversation() {
+  void loopPanel.select(null);
   state.selection += 1;
   if (state.abort) state.abort.abort();
   state.abort = null; state.selectedAgentId = ""; state.selectedTeamId = ""; state.messages = []; state.stream = null; state.activity = null; state.task = null; state.submitting = {};
@@ -1073,6 +1089,7 @@ async function openAgent(agentId, teamId) {
   renderThreads();
   renderTranscript();
   draft.focus();
+  if (state.user) void loopPanel.select(opened.conversationId);
   listen(opened.conversationId).catch(reportError);
 }
 

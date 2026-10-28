@@ -157,3 +157,9 @@ VOXLOOM_GERRIT_SHA256=<该文件的 SHA-256>
 原生命令 `gerrit api <endpoint> [--method GET|POST|PUT|DELETE] [--data JSON]` 提供通用 REST 能力；endpoint 省略 `/a/`，默认 GET，写操作显式指定方法。查询、变更详情、文件差异、评审、投票和提交等由 Gerrit 实际权限决定。输出移除 XSSI 前缀并序列化为 JSON，单次响应上限 4 MiB、请求超时 60 秒，不自动重试。Git push 仍使用原有 Git 工作流。完整示例见插件的 `gerrit:usage` Skill。
 
 协议参考：[Gerrit REST API](https://gerrit-review.googlesource.com/Documentation/rest-api.html)。
+
+## GitLab
+
+GitLab 内置插件使用绑定账号的 access token 和 HTTPS 实例地址，支持 GitLab 相对部署路径；连接与检查通过 `/api/v4/user` 验证身份。普通配置只保存地址，token 通过密码输入保存到账号私有凭据目录，断开删除本地凭据，服务端 token 需自行撤销。实例配置变更后重新连接才会生效。
+
+首次引入时可设置 `VOXLOOM_GITLAB_BINARY`（独立 Bun 的规范绝对路径）和 `VOXLOOM_GITLAB_SHA256`；依赖、后续绑定和固定版本机制与 Gerrit 一致。命令 `gitlab api <endpoint> [--method GET|HEAD|POST|PUT|PATCH|DELETE] [--data JSON]` 使用绑定实例 `/api/v4/` 下的相对路径，返回 `data` 和分页信息。插件提供通用 REST 能力，权限取决于 token，拒绝跨实例地址和重定向；请求超时 60 秒、响应上限 4 MiB、JSON 输出上限 850,000 字节。请求不自动重试，写入结果未知时先读取外部状态核对。

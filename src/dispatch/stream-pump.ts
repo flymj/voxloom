@@ -78,6 +78,7 @@ export interface StreamLedgerPort {
   settleStreamSend(owner: string, streamId: string, version: number, result: SettleStreamSendInput): void;
   markStreamTerminal(streamId: string, version: number): void;
   streamRecord(streamId: string): StreamRecordView | null;
+  loopStreamState?(streamId: string): {loopId:string;status:string;summary:string;nextWakeAt:number|null} | null;
   setStreamDegraded(streamId: string, degraded: boolean): void;
   requireStreamFallback?(streamId: string): void;
   pendingStreamIds?(): readonly string[];
@@ -311,7 +312,7 @@ export class StreamDeliveryPump {
       }).catch(error => { void this.#deliver(streamId, claim, gen, Promise.reject(error), created ? "updated" : "created", false, record); });
       return;
     }
-    this.#sendClaim(record, claim, gen, created, now, preview, content, facts, blocked, this.#send.capabilities(record.connectionId).streamingMaxChars);
+    this.#sendClaim(record, claim, gen, created, now, preview, content, facts, blocked, preview ? undefined : this.#send.capabilities(record.connectionId).streamingMaxChars);
   }
 
   #sendClaim(record: StreamRecordView, claim: StreamClaimView, gen: number, created: boolean, now: number, preview: boolean,
@@ -580,7 +581,7 @@ export class StreamDeliveryPump {
   }
 
   #cardPage(record: StreamRecordView): ReadPage {
-    return this.#isPreview(record) || record.conversationKind === "group" ? this.#tailPage(record.intakeId)
+    return this.#isPreview(record) || record.conversationKind === "group" || this.#ledger.loopStreamState?.(record.streamId) ? this.#tailPage(record.intakeId)
       : cardPage(this.#tailPage(record.intakeId), record.intakeId, record.streamId);
   }
 
@@ -649,6 +650,15 @@ export class StreamDeliveryPump {
   }
 
   #cardContent(record: StreamRecordView, claim: StreamClaimView, facts: VisibilityFacts, blocked: boolean, maxChars?: number): { text: string; hasReply: boolean; publicReply?: string; waitingForInput: boolean; questionInteraction?: StreamStart["questionInteraction"]; progress?: readonly string[] } {
+    const loop = this.#ledger.loopStreamState?.(record.streamId);
+    if (loop && ((!claim.terminal && ["waiting", "paused", "pausing", "stopping", "blocked"].includes(loop.status)) || (claim.terminal && loop.status === "stopped"))) {
+      const labels: Record<string,string> = {waiting:"等待下次检查",paused:"持续任务已暂停",pausing:"正在暂停",stopping:"正在停止",stopped:"持续任务已停止",blocked:"持续任务需要处理，请查看 Console"};
+      const wakeDate = loop.nextWakeAt === null ? null : new Date(loop.nextWakeAt);
+      const wake = loop.status === "waiting" && wakeDate !== null && Number.isFinite(wakeDate.getTime()) ? `\n下次检查：${wakeDate.toISOString()}` : "";
+      const allowed = !blocked && eventAudience({kind:"body.delta",outputId:"loop",delta:""},facts) !== null;
+      const summary = allowed && loop.summary.trim() ? `\n${loop.summary}` : "";
+      return {text:DEFAULT_PUBLIC_PATH_POLICY.sanitize(`${labels[loop.status]}${wake}${summary}`) + (claim.terminal && record.conversationKind === "group" ? this.#historyLink(record) : ""),hasReply:true,waitingForInput:false,...(record.conversationKind === "group" && this.#send.capabilities(record.connectionId).structuredProgress === true ? {progress:[]} : {})};
+    }
     const page = this.#cardPage(record);
     const logMissing = page.expired || page.events.length === 0;
     const committed: string[] = [];

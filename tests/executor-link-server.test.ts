@@ -892,3 +892,19 @@ test("question interactions survive the final wire schema while invalid choices 
   }
   expect(linkSchemas.eventsParams.safeParse({ ...event, events: [{ kind: "question", text: "q", interaction: { token: "invalid", choices: ["确认"] } }] }).success).toBe(false);
 });
+
+describe('agent_loop bridge', () => {
+  test('only a bound granted run reaches the port; malformed identity and released calls are refused', async () => {
+    const {server, dir} = await startServer(); const executor = await connectReady(server, dir); const calls: unknown[] = [];
+    const {runRef} = await server.dispatchRun({...dispatchArgs(), loop:{async invoke(operation,args,context) { calls.push({operation,args,toolCallId:context.toolCallId}); return {ok:true}; }}});
+    expect(executor.dispatches[0]!.loop).toBe(true);
+    const invoke = (ref=runRef, args:Record<string,unknown>={goal:'follow'}) => executor.channel.call('loops.invoke',{runRef:ref,toolCallId:'tc',operation:'start',args});
+    await expect(invoke()).rejects.toThrow('agent_loop_unavailable');
+    await executor.channel.call('personal.bindRun',{runRef,...IDS});
+    expect(await invoke()).toEqual({ok:true});
+    await expect(invoke(runRef,{goal:'follow',account:'other'})).rejects.toThrow('agent_loop_invalid_input');
+    await expect(invoke('unknown')).rejects.toThrow('agent_loop_unavailable');
+    server.releaseRun(runRef); await expect(invoke()).rejects.toThrow('agent_loop_unavailable');
+    expect(calls).toEqual([{operation:'start',args:{goal:'follow'},toolCallId:'tc'}]);
+  });
+});

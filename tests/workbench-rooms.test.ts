@@ -137,3 +137,52 @@ test("room input preserves command and short-reply text independently of bounded
   }
   f.revoke(); expect(f.rooms.inputFor(f.ledger.listIntake({ limit: 1 })[0]!)).toBeNull();
 });
+
+test("loop anchors persist exact room authority without dispatching an ordinary chat task", async () => {
+  const f = await fixture(), room = await f.create();
+  const input = f.rooms.loopAnchor(f.member, "connection", room.conversationId, "持续跟进 issue");
+  const anchor = f.ledger.registerLoopAnchor(input);
+  expect(anchor.conversationId).toContain("roomtask:");
+  expect(anchor.conversationKind).toBe("group");
+  expect(f.rooms.resolveSource(anchor)).toEqual({ accountId: f.owner.userId, pluginIds: ["github"] });
+  expect(f.rooms.inputFor(anchor)?.message).toBe("持续跟进 issue");
+  expect(f.ledger.claimIntake("ordinary", { limit: 10, staleAfterMs: 1000 })).toEqual([]);
+  f.revoke(); expect(f.rooms.resolveSource(anchor)).toHaveProperty("refused");
+  expect(() => f.rooms.loopAnchor(f.member, "connection", room.conversationId, "another")).toThrow();
+  expect(() => f.rooms.loopAnchor(f.outsider, "connection", room.conversationId, "another")).toThrow();
+});
+
+test("loop creation refuses an ambiguous room Agent until one is mentioned", async () => {
+  const f = await fixture(true), room = await f.create();
+  await f.call(`/rooms/${room.roomId}/members`, { memberIds: [f.member.userId], agentRefs: [f.ref, f.ref2] }, f.owner, "PUT");
+  expect(() => f.rooms.loopAnchor(f.member, "connection", room.conversationId, "持续跟进")).toThrow();
+  const entry = f.rooms.entries(f.member.userId, "connection")[0]!;
+  const selected = entry.members.find(member => member.kind === "agent" && member.ownerAccountId === f.owner.userId)!;
+  const input = f.rooms.loopAnchor(f.member, "connection", room.conversationId, `@${selected.handle} 持续跟进`);
+  expect(input.agentOwnerId).toBe(f.owner.userId); expect(input.agentId).toBe(f.ref.agentId);
+});
+
+test("loop visibility is tied to current room membership and the persisted execution source", async () => {
+  const f = await fixture(), room = await f.create();
+  const intake = f.ledger.registerLoopAnchor(f.rooms.loopAnchor(f.member, "connection", room.conversationId, "持续跟进"));
+  expect(f.rooms.canAccessLoop(f.owner.userId, room.conversationId, intake)).toBe(true);
+  expect(f.rooms.canAccessLoop(f.outsider.userId, room.conversationId, intake)).toBe(false);
+  expect(f.rooms.canAccessLoop(f.owner.userId, "room:other", intake)).toBe(false);
+  expect(f.rooms.canAccessLoop(f.owner.userId, room.conversationId, { ...intake, messageId: "forged" })).toBe(false);
+  f.revoke(); expect(f.rooms.canAccessLoop(f.owner.userId, room.conversationId, intake)).toBe(false);
+});
+
+test("derived loop cycles preserve room provenance and never reinterpret wake data as a human message", async () => {
+  const f = await fixture(), room = await f.create();
+  const anchor = f.ledger.registerLoopAnchor(f.rooms.loopAnchor(f.member, "connection", room.conversationId, "持续跟进 issue"));
+  const messageId = `loop:${crypto.randomUUID()}:2`;
+  const input = f.rooms.deriveLoopSource(anchor, messageId, "检查点：继续读取，不要重复回写");
+  expect(input.sender).toEqual(anchor.sender); expect(input.capabilitySource).toEqual(anchor.capabilitySource);
+  const cycle = f.ledger.registerLoopAnchor(input);
+  expect(f.rooms.resolveSource(cycle)).toEqual({ accountId: f.owner.userId, pluginIds: ["github"] });
+  expect(f.rooms.inputFor(cycle)?.input).toContain("系统唤醒");
+  expect(f.rooms.inputFor(cycle)?.input).toContain("持续跟进 issue");
+  expect(f.rooms.deriveLoopSource(anchor, messageId, "检查点：继续读取，不要重复回写")).toEqual(input);
+  expect(() => f.rooms.deriveLoopSource(anchor, messageId, "changed replay")).toThrow();
+  f.revoke(); expect(() => f.rooms.deriveLoopSource(anchor, `loop:${crypto.randomUUID()}:3`, "again")).toThrow();
+});
