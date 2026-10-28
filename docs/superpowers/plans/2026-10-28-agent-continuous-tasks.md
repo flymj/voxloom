@@ -72,8 +72,12 @@
 ### Task 5: Integration review, validation and submission (root + Terra review)
 
 **Files:** integration fixes, docs/operators/agent-continuous-tasks.md, task evidence.
-- [ ] Review each ownership slice for spec and quality; fix material findings with focused regressions.
-- [ ] Validate scripted Agent chooses read/wait/read/write/read/complete, plus source revoke, stop/restart and one card.
-- [ ] Run frozen install, relevant test groups, typecheck, then complete full suite and verify; compare baseline failures by name. Repair defects in touched chains and report other baseline failures honestly.
-- [ ] Review whole change with Terra, apply fixes, rerun affected checks; stage only task files.
-- [ ] Commit complete work and cherry-pick onto other remote line in isolated publishing checkout; push explicit HEAD:master and HEAD:main, verify contents on both. Preserve original checkout dirty state and attach/reuse active implementation worktree.
+- [x] Review each ownership slice for spec and quality; fix material findings with focused regressions.
+- [x] Validate scripted Agent chooses read/wait/read/write/read/complete, plus source revoke, stop/restart and one card.
+- [x] Run frozen install, relevant test groups, typecheck, then complete full suite and verify; compare baseline failures by name. Repair defects in touched chains and report other baseline failures honestly.
+- [x] Review whole change with Terra, apply fixes, rerun affected checks; stage only task files.
+- [x] Commit complete work and cherry-pick onto other remote line in isolated publishing checkout; push explicit HEAD:master and HEAD:main, verify contents on both. Preserve original checkout dirty state and attach/reuse active implementation worktree.
+
+## Delivery evidence
+
+Implementation and independent Terra review are complete. Validation results, baseline failures and remaining host limitations are recorded in [the verification receipt](../verification/2026-10-28-agent-continuous-tasks.md). A checked validation step records execution and classification; it does not mean the pre-existing full suite is green.
