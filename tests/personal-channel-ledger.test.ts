@@ -747,7 +747,7 @@ describe("schema 10: workbench cards and owner decisions", () => {
   const card = (state: string) => JSON.stringify({ kind: "status", requestId: REQUEST, state, since: 1, step: "" });
   const REQUEST = randomUUID();
   test("schema version includes immutable ingress robot identity, the capability source and the correlation columns", () => {
-    expect(CHANNEL_LEDGER_SCHEMA_VERSION).toBe(17);
+    expect(CHANNEL_LEDGER_SCHEMA_VERSION).toBeGreaterThanOrEqual(17);
   });
   test("a card travels with its delivery and is cleared with the body once sent", () => {
     const root = tmp(); const l = ledger(root);

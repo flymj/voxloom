@@ -1,3 +1,6 @@
+import { PersonalControlStore } from "../src/accounts/personal-tools/control-store.ts";
+import { bootstrapBuiltinPlugins } from "../src/plugins/builtin-packages.ts";
+import { createPersonalCredentialDirs } from "../src/accounts/personal-tools/credential-dirs.ts";
 import { LoopScheduler } from "../src/loops/scheduler.ts";
 import { Database } from "bun:sqlite";
 import { removeAccountTestRoot } from "./helpers/plugin-account.ts";
@@ -5,8 +8,8 @@ import { removeAccountTestRoot } from "./helpers/plugin-account.ts";
 // PersonalToolsService and the REAL agent-executor child process. Fakes: the DingTalk channel adapter (records sends),
 // the upstream model behind the real LLM proxy, the provider action driver and the identity table.
 import { afterEach, describe, expect, test } from "bun:test";
-import { randomUUID } from "node:crypto";
-import { chmodSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
+import { chmodSync, mkdtempSync, realpathSync, rmSync, writeFileSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { PersonalActionDriver } from "../src/accounts/personal-tools/action-driver.ts";
@@ -53,7 +56,7 @@ const HOLD = Symbol("hold");
 /** Text a model response streams, by the number of tool results already in the conversation (0 = the first model call). */
 type Streams = Record<string, Record<number, Array<string | typeof HOLD>>>;
 /** Upstream script per marker found in the conversation text; the final answer is `Done <marker>` unless `streams` gives it text. */
-function fakeUpstream(scripts: Record<string, Step[]>, selfCall?: () => Record<string, unknown>, streams: Streams = {}, loop?: { url: string }) {
+function fakeUpstream(scripts: Record<string, Step[]>, selfCall?: () => Record<string, unknown>, streams: Streams = {}, loop?: { url: string; commands?: string[] }) {
   const log = { requests: [] as string[], loopErrors: [] as string[] };
   let loopStep = 0;
   let release!: () => void;
@@ -79,11 +82,12 @@ function fakeUpstream(scripts: Record<string, Step[]>, selfCall?: () => Record<s
         log.requests.push(JSON.stringify(body.messages));
         const plans: Array<{ operation?: string; args?: Record<string, unknown>; final?: string }> = [
           { operation: "start", args: { goal: "持续跟进 LOOP-REAL issue" } },
-          { operation: "run_command", args: { purpose: "检查外部 issue 并核对结果", command: "/usr/bin/curl -sf " + loop.url + "/issue" } },
+          { operation: "run_command", args: { purpose: "检查外部 issue 并核对结果", command: (loop.commands?.[0] ?? "/usr/bin/curl -sf " + loop.url + "/issue") } },
           { operation: "wait", args: { delay_seconds: 15, checkpoint: "LOOP-REAL checked issue once; read before writing", summary: "等待下一轮检查" } },
           { final: "已保存检查点。" },
-          { operation: "run_command", args: { purpose: "检查外部 issue 并核对结果", command: "/usr/bin/curl -sf " + loop.url + "/issue" } },
-          { operation: "run_command", args: { purpose: "检查外部 issue 并核对结果", command: "/usr/bin/curl -sf -X POST " + loop.url + "/comment --data 'processed'" } },
+          { operation: "run_command", args: { purpose: "检查外部 issue 并核对结果", command: (loop.commands?.[1] ?? "/usr/bin/curl -sf " + loop.url + "/issue") } },
+          { operation: "run_command", args: { purpose: "检查外部 issue 并核对结果", command: (loop.commands?.[2] ?? "/usr/bin/curl -sf -X POST " + loop.url + "/comment --data 'processed'") } },
+          { operation: "run_command", args: { purpose: "核对写入结果", command: (loop.commands?.[3] ?? "/usr/bin/curl -sf " + loop.url + "/comment/42") } },
           { operation: "complete", args: { summary: "LOOP-REAL 已读取两轮并回写评论" } },
           { final: "LOOP-REAL 已处理。" },
         ];
@@ -142,7 +146,7 @@ function fakeUpstream(scripts: Record<string, Step[]>, selfCall?: () => Record<s
   return { url: `http://127.0.0.1:${server.port}`, log, go };
 }
 
-async function harness(scripts: Record<string, Step[]>, options: { workbench?: boolean; stream?: Streams; loop?: { url: string } } = {}) {
+async function harness(scripts: Record<string, Step[]>, options: { workbench?: boolean; stream?: Streams; loop?: { url: string; commands?: string[] }; plugin?: { id: "a1" | "gitlab"; binary: string; token: string; baseUrl?: string } } = {}) {
   const dispatch = makeDispatchFixture({ provider: "workbench" });
   const root = tmp("wb-e2e-");
   const paths = resolvePaths(root);
@@ -172,10 +176,29 @@ async function harness(scripts: Record<string, Step[]>, options: { workbench?: b
   const driver: PersonalActionDriver = { async *execute() { yield { kind: "completed", payload: { ok: true } }; } };
   let server: ExecutorLinkServer | null = null;
   const enabled = new Map<string, boolean>([[U1, true], [U2, true]]);
+  if (options.plugin) {
+    const plugin = options.plugin, store = PersonalControlStore.open(root, {isUserEnabled: id => id === U1 || id === U2});
+    try {
+      const prefix = plugin.id === "a1" ? "A1" : "GITLAB";
+      const sha = createHash("sha256").update(readFileSync(plugin.binary)).digest("hex");
+      bootstrapBuiltinPlugins(store, {[`VOXLOOM_${prefix}_BINARY`]:plugin.binary,[`VOXLOOM_${prefix}_SHA256`]:sha});
+      store.installations().setInstalled(U1,plugin.id,{installed:true,expectedRevision:0,idempotencyKey:randomUUID()});
+      if (plugin.id === "gitlab") {
+        if (!plugin.baseUrl) throw Error("GitLab fixture requires an instance");
+        store.installations().configure(U1,plugin.id,{baseUrl:plugin.baseUrl},1);
+      }
+      const claim=store.claimProvider(U1,plugin.id,"auth"), attempt=randomUUID(), candidate=store.beginCandidate(claim,attempt);
+      const dir=createPersonalCredentialDirs(root).ensureGenerationDir(U1,plugin.id,candidate.generation).dir;
+      if (plugin.id === "gitlab") writeFileSync(join(dir,"connection.json"),JSON.stringify({baseUrl:plugin.baseUrl,token:plugin.token}),{mode:0o600});
+      else writeFileSync(join(dir,"a1-token"),plugin.token,{mode:0o600});
+      store.activateCandidate(claim,attempt,candidate.generation,{subjectId:"fixture",displayName:"Fixture",organizationId:null},(plugin.id === "a1" ? ["a1","acode"] : ["gitlab"]).map(id=>({id,ready:true,reason:null})));
+      store.releaseClaim(claim);
+    } finally {store.close();}
+  }
   const service = new PersonalToolsService({
-    platformRoot: root, isUserEnabled: (userId) => enabled.get(userId) === true, ...(options.workbench === true ? { updateAgent } : {}),
+    platformRoot: root, ...(options.plugin ? {nativeCliOwner: U1} : {}), isUserEnabled: (userId) => enabled.get(userId) === true, ...(options.workbench === true ? { updateAgent } : {}),
     resolveAgent: () => ({ revision: 1, catalogRevision: 1, actionIds: ["dws.doc.search"] }),
-    execution: { paths, executor: { link: () => server, boundaryVerified: () => true }, driver, loadAgent: (_p, ref) => registry.getAgent(ref.agentId) },
+    execution: { paths, executor: { ...(options.plugin ? {mode: "local" as const} : {}), link: () => server, boundaryVerified: () => true }, driver, loadAgent: (_p, ref) => registry.getAgent(ref.agentId) },
   });
   cleanups.push(() => service.close());
   const linkDir = tmp("exe-link-"); chmodSync(linkDir, 0o750);
@@ -677,10 +700,11 @@ describe("streamed answers in the workbench conversation (real executor child, r
 
 
 test("continuous Agent uses the production executor to read, wait, read unchanged state, write and complete", async () => {
-  let reads = 0, writes = 0;
+  let reads = 0, writes = 0, checks = 0;
   const external = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(request) {
     if (new URL(request.url).pathname === "/issue") { reads++; return Response.json({ iid: 7, text: "unchanged issue" }); }
     if (request.method === "POST" && new URL(request.url).pathname === "/comment") { writes++; return Response.json({ id: 42 }); }
+    if (request.method === "GET" && new URL(request.url).pathname === "/comment/42") { checks++; return Response.json({ id:42, body:"processed" }); }
     return new Response("missing", { status: 404 });
   } });
   cleanups.push(() => external.stop(true));
@@ -698,7 +722,55 @@ test("continuous Agent uses the production executor to read, wait, read unchange
   const scheduler = new LoopScheduler(h.service.loops(), { authorize: loop => h.coordinator.validateLoopSource(loop), admit: loop => h.coordinator.admitLoopCycle(loop) });
   expect(await scheduler.tick(waiting.nextWakeAt!)).toBe(true);
   await h.settle(() => h.service.loops().get(loopId)?.status === "completed", 60_000);
-  expect(reads).toBe(2); expect(writes).toBe(1);
+  expect(reads).toBe(2); expect(writes).toBe(1); expect(checks).toBe(1);
   expect(h.upstream.log.requests.some(text => text.includes("read before writing"))).toBe(true);
   expect(h.service.loops().get(loopId)?.summary).toContain("已读取两轮");
 }, 150_000);
+
+for (const provider of ['a1', 'gitlab'] as const) test(`continuous Agent uses the bound ${provider} command across two cycles and checks its write`, async () => {
+  const dir=tmp(`loop-${provider}-`), token=`synthetic-${provider}-token`, calls:Array<{method:string;path:string;token:string|null}> = [];
+  let tls: {cert:ReturnType<typeof Bun.file>;key:ReturnType<typeof Bun.file>}|undefined;
+  let binary:string;
+  if(provider==='gitlab') {
+    const config=join(dir,'openssl.cnf'), cert=join(dir,'ca.pem'), key=join(dir,'key.pem');
+    writeFileSync(config,'[req]\nprompt=no\ndistinguished_name=dn\nx509_extensions=ext\n[dn]\nCN=127.0.0.1\n[ext]\nsubjectAltName=IP:127.0.0.1\nbasicConstraints=critical,CA:TRUE\nkeyUsage=critical,digitalSignature,keyEncipherment,keyCertSign\n');
+    const made=Bun.spawnSync(['/usr/bin/openssl','req','-x509','-newkey','rsa:2048','-nodes','-days','1','-keyout',key,'-out',cert,'-config',config],{stdout:'pipe',stderr:'pipe'});
+    if(made.exitCode!==0)throw Error('TLS fixture setup failed: '+made.stderr.toString());
+    tls={cert:Bun.file(cert),key:Bun.file(key)};
+    binary=join(dir,'bun-with-fixture-ca');
+    const quote=(s:string)=>"'"+s.replaceAll("'", "'\\''")+"'";
+    writeFileSync(binary,`#!/bin/sh\nexport SSL_CERT_FILE=${quote(cert)}\nexport NODE_EXTRA_CA_CERTS=${quote(cert)}\nexec ${quote(process.execPath)} "$@"\n`,{mode:0o700});
+  } else binary=join(dir,'a1-fixture');
+  const external=Bun.serve({hostname:'127.0.0.1',port:0,...(tls ? {tls}:{}), async fetch(request) {
+    const path=new URL(request.url).pathname, credential=request.headers.get(provider==='gitlab'?'private-token':'x-a1-token');
+    calls.push({method:request.method,path,token:credential});
+    if(credential!==token)return Response.json({message:'unauthorized'},{status:401});
+    const issue=provider==='gitlab'?'/api/v4/projects/1/issues/7':'/workitem/7';
+    const comment=provider==='gitlab'?`${issue}/notes`:`${issue}/comments`;
+    if(path===issue && request.method==='GET')return Response.json({iid:7,title:'unchanged issue'});
+    if(path===comment && request.method==='POST')return Response.json({id:42,body:'processed'},{status:201});
+    if(path===`${comment}/42` && request.method==='GET')return Response.json({id:42,body:'processed'});
+    return Response.json({message:'missing'},{status:404});
+  }});cleanups.push(()=>external.stop(true));
+  const url=`${tls?'https':'http'}://127.0.0.1:${external.port}`;
+  if(provider==='a1') {
+    writeFileSync(binary,`#!/bin/sh\ntoken=$(/bin/cat "$A1_CONFIG_DIR/../a1-token") || exit 8\ncase "$*" in\n  'project workitem get 7') exec /usr/bin/curl -sf -H "X-A1-Token: $token" '${url}/workitem/7';;\n  'project workitem comment 7') exec /usr/bin/curl -sf -X POST -H "X-A1-Token: $token" '${url}/workitem/7/comments' --data 'processed';;\n  'project workitem comment get 7 42') exec /usr/bin/curl -sf -H "X-A1-Token: $token" '${url}/workitem/7/comments/42';;\n  *) echo fixture-unexpected-command >&2; exit 9;;\nesac\n`,{mode:0o700});
+  }
+  const commands=provider==='gitlab' ? [
+    'gitlab api projects/1/issues/7', 'gitlab api projects/1/issues/7',
+    `gitlab api projects/1/issues/7/notes --method POST --data '{"body":"processed"}'`, 'gitlab api projects/1/issues/7/notes/42',
+  ] : ['a1 project workitem get 7','a1 project workitem get 7','a1 project workitem comment 7','a1 project workitem comment get 7 42'];
+  const h=await harness({}, {loop:{url,commands},plugin:{id:provider,binary,token,...(provider==='gitlab'?{baseUrl:url}: {})}});
+  const conversation=`loop-bound-${provider}`;h.bind(conversation,'private_task');h.say(conversation,'持续跟进 LOOP-REAL issue');
+  let loopId='';
+  await h.settle(()=>{if(h.upstream.log.loopErrors.length)throw Error(h.upstream.log.loopErrors.join('\n'));const first=h.taskIds()[0],loop=first?h.service.loops().byCycleRequest(first):null;if(loop?.status!=='waiting')return false;loopId=loop.loopId;return true;},60000);
+  if(calls.length!==1) throw Error('Expected initial plugin read; tool output: '+h.upstream.log.requests.map(raw=>(JSON.parse(raw) as Array<{role:string;content?:unknown}>).filter(m=>m.role==='tool').map(m=>String(m.content).slice(0,1200))).slice(-3).flat().join(' | '));
+  expect(calls.map(c=>c.method)).toEqual(['GET']);
+  const waiting=h.service.loops().get(loopId)!;
+  const scheduler=new LoopScheduler(h.service.loops(),{authorize:loop=>h.coordinator.validateLoopSource(loop),admit:loop=>h.coordinator.admitLoopCycle(loop)});
+  expect(await scheduler.tick(waiting.nextWakeAt!)).toBe(true);
+  await h.settle(()=>h.service.loops().get(loopId)?.status==='completed',60000);
+  const issue=provider==='gitlab'?'/api/v4/projects/1/issues/7':'/workitem/7', comment=provider==='gitlab'?`${issue}/notes`:`${issue}/comments`;
+  expect(calls).toEqual([{method:'GET',path:issue,token},{method:'GET',path:issue,token},{method:'POST',path:comment,token},{method:'GET',path:`${comment}/42`,token}]);
+  expect(h.upstream.log.requests.some(text=>text.includes('read before writing'))).toBe(true);
+},150000);

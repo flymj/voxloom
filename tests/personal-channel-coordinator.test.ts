@@ -1160,7 +1160,7 @@ describe("workbench intake through the coordinator", () => {
 
   test("a waiting loop cycle does not append a Workbench result", async () => {
     const f = await fixture({"WB-LOOP-HOLD":"hold"}), w=watched(f); let loop:any=null, waiting=false;
-    const tasks={...w.tasks,loops:()=>({byCycleRequest:()=>loop,get:()=>loop,list:()=>[]}),channelTaskOutcome:async (u:string,t:string)=>({...await w.tasks.channelTaskOutcome(u,t),...(waiting?{status:"completed" as const,resultText:null}:{}),usedPersonalData:false})};
+    const tasks={...w.tasks,loops:()=>({byCycleRequest:()=>loop,get:()=>loop,list:()=>[],steerAndWake:()=>null}),channelTaskOutcome:async (u:string,t:string)=>({...await w.tasks.channelTaskOutcome(u,t),...(waiting?{status:"completed" as const,resultText:null}:{}),usedPersonalData:false})};
     const id=wbSubmit(f,"WB-LOOP-HOLD"); const ports=wbPorts(f,()=>true,{tasks:tasks as never,streaming:wbStreaming(f)}), c=fresh(ports);
     await f.pump(c,()=>!!f.ledger.getIntake(id)?.requestId && f.ledger.streamRecord(id)!==null);
     loop={loopId:"22222222-2222-4222-8222-222222222222",status:"waiting",summary:"",nextWakeAt:Date.now()+15000,requestId:null}; waiting=true;
@@ -1943,7 +1943,7 @@ test("a delivered terminal status card does not publish an unseen task answer in
 test('a two-cycle loop updates one group card without announcing a wait as completion', async () => {
  const f=await fixture({}, {'LOOP-FIRST':'first','LOOP-SECOND':'second'}), w=watched(f);
  let loop:any=null, waiting=false;
- const store={byCycleRequest: (_id:string) => loop, get:(_id:string)=>loop, list:()=>[]};
+ const store={byCycleRequest: (_id:string) => loop, get:(_id:string)=>loop, list:()=>[],steerAndWake:()=>null};
  const tasks={...w.tasks,loops:()=>store,channelTaskOutcome:async (u:string,t:string)=>({...await w.tasks.channelTaskOutcome(u,t),...(waiting?{status:'completed' as const,resultText:null}:{}),usedPersonalData:false})};
  const ports=f.ports({tasks:tasks as never,streaming:groupStreaming(f)}), c=fresh(ports);
  const first=f.submit('LOOP-FIRST',GROUP);

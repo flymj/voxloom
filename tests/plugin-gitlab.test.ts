@@ -144,3 +144,16 @@ test('GitLab command masks JSON-escaped tokens emitted by the script', async () 
     expect(launch.credentialMasks).toContain(JSON.stringify(token).slice(1,-1));
   } finally {removeBuiltinFixture(root);}
 });
+
+test('GitLab runtime resources expose the usage guide but keep the executable bridge private', async () => {
+  const {stageBuiltinPlugins}=await import('../src/plugins/builtin-packages.ts');
+  const {buildPluginResourceTransfer}=await import('../src/executor/plugin-resources.ts');
+  const root=realpathSync(mkdtempSync(join(tmpdir(),'gitlab-transfer-')));
+  try {
+    const pkg=stageBuiltinPlugins(root).find(p=>p.ref.pluginId==='gitlab')!;
+    const transfer=await buildPluginResourceTransfer(pkg);
+    expect(transfer.declaration.skills.map(s=>s.id)).toEqual(['gitlab:usage']);
+    expect(transfer.files.map(f=>f.path)).not.toContain('scripts/cli.js');
+    expect(pkg.definition.dependencies.find(d=>d.id==='script')).toMatchObject({source:'package',path:'scripts/cli.js'});
+  } finally {removeBuiltinFixture(root);}
+});
