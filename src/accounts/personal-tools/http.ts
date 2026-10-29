@@ -310,6 +310,7 @@ async function emptyBody(request: Request): Promise<void> {
  */
 export class PersonalHttp {
   private readonly origin: string;
+  private readonly allowOrigin: ((request: Request) => boolean) | null;
   private readonly auth: PersonalHttpAuth;
   private readonly service: PersonalHttpService;
   private readonly plugins: PersonalPluginHttpService | null;
@@ -324,7 +325,7 @@ export class PersonalHttp {
    * handler, because it shares this controller's cookie-only auth, account-marker checks, no-store headers and strict
    * output parsing. Without it the route answers 503.
    */
-  constructor(options: { origin: string; auth: PersonalHttpAuth; service: PersonalHttpService; plugins?: PersonalPluginHttpService; agents?: (userId: string) => PersonalAgentView[]; runEvents?: PersonalRunEventsPort; schedules?: PersonalSchedulesPort; ownedAgentGrants?: (userId: string, agentId: string) => Array<{ groupId: string; name: string }> | null; agentGrantsFor?: (userId: string, refs: Array<{ ownerAccountId: string; agentId: string }>) => PersonalAgentGrants }) {
+  constructor(options: { origin: string; allowOrigin?: (request: Request) => boolean; auth: PersonalHttpAuth; service: PersonalHttpService; plugins?: PersonalPluginHttpService; agents?: (userId: string) => PersonalAgentView[]; runEvents?: PersonalRunEventsPort; schedules?: PersonalSchedulesPort; ownedAgentGrants?: (userId: string, agentId: string) => Array<{ groupId: string; name: string }> | null; agentGrantsFor?: (userId: string, refs: Array<{ ownerAccountId: string; agentId: string }>) => PersonalAgentGrants }) {
     let canonical = false;
     try {
       const url = new URL(options.origin);
@@ -332,6 +333,7 @@ export class PersonalHttp {
     } catch {}
     if (!canonical || !options.auth || !options.service) throw new TypeError("Personal HTTP requires a canonical origin, session port and service.");
     this.origin = options.origin;
+    this.allowOrigin = options.allowOrigin ?? null;
     this.auth = options.auth;
     this.service = options.service;
     this.plugins = options.plugins ?? null;
@@ -350,7 +352,10 @@ export class PersonalHttp {
     if (previous !== undefined && user.userId !== previous) fail("account_changed");
     const marker = request.headers.get("x-voxloom-account-id");
     if ((request.method !== "GET" || marker !== null) && marker !== user.userId) fail("account_changed");
-    if (request.method !== "GET" && request.headers.get("origin") !== this.origin) fail("origin_rejected");
+    if (request.method !== "GET") {
+      const allowed = this.allowOrigin?.(request) ?? request.headers.get("origin") === this.origin;
+      if (!allowed) fail("origin_rejected");
+    }
     return user.userId;
   }
 

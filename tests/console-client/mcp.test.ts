@@ -112,12 +112,13 @@ test("allow-write switch: a 409 write confirmation is asked once and resent with
   expect(writes(h)[1]!.options.body).toMatchObject({ readOnly: false, acknowledged: ["write"] });
   h.dispose();
 });
-test("add drawer: http outside loopback is blocked in the address field, no request is sent", async () => {
+test("add drawer: remote http is accepted while unsupported protocols stay blocked", async () => {
   const h = await setup(); h.button("添加 MCP 服务").click();
   h.input("mcp-url", "http://example.org/mcp"); h.button("连接并读取工具").click(); await flush();
-  expect(text(h)).toContain("地址须为 https（回环地址除外）"); expect(h.calls.some(c => c.path === "/mcp/test-draft")).toBe(false);
-  h.input("mcp-url", "http://127.0.0.1:9000/mcp"); h.button("连接并读取工具").click(); await flush();
-  expect(h.calls.some(c => c.path === "/mcp/test-draft")).toBe(true);
+  expect(h.calls.filter(c => c.path === "/mcp/test-draft")).toHaveLength(1);
+  expect(h.calls.find(c => c.path === "/mcp/test-draft")?.options.body.url).toBe("http://example.org/mcp");
+  h.input("mcp-url", "ftp://example.org/mcp"); h.button("连接并读取工具").click(); await flush();
+  expect(text(h)).toContain("地址须为 http 或 https"); expect(h.calls.filter(c => c.path === "/mcp/test-draft")).toHaveLength(1);
   h.dispose();
 });
 test("add drawer: draft test shows tools with levels, defaults read-only, saves with suggestedId and level overrides", async () => {

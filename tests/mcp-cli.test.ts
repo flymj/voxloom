@@ -219,17 +219,18 @@ test("secrets on argv are rejected without echoing them; help documents mcp", as
   expect(unknown.code).toBe(2);
 });
 
-test("add validation: duplicates, https, limits, inconsistent options", async () => {
+test("add validation: duplicates, http/https, limits, inconsistent options", async () => {
   const { server, run } = setup();
   expect((await run(["add", "--id", "a", "--label", "A", "--url", server.url])).code).toBe(0);
   expect((await run(["add", "--id", "a", "--label", "A", "--url", server.url])).code).toBe(2);
-  expect((await run(["add", "--id", "b", "--label", "B", "--url", "http://remote.example.com/mcp"])).code).toBe(2);
+  expect((await run(["add", "--id", "b", "--label", "B", "--url", "http://remote.example.com/mcp"])).code).toBe(0);
   expect((await run(["add", "--id", "c", "--label", "C", "--url", server.url, "--oauth-client-id", "x"])).code).toBe(2);
   expect((await run(["add", "--id", "c", "--label", "C", "--url", server.url, "--auth", "basic"])).code).toBe(2);
   expect((await run(["add", "--id", "c", "--label", "C", "--url", server.url, "--header", "authorization=Bearer x"])).code).toBe(2);
   expect((await run(["add", "--id", "c", "--label", "C", "--url", server.url, "--bearer-stdin", "--auth", "oauth"], "tok-tok-tok-1")).code).toBe(2);
   expect((await run(["add", "--id", "c", "--label", "C", "--url", server.url, "--bearer-stdin"], "short")).code).toBe(2);
-  const listed = JSON.parse((await run(["list"])).stdout) as unknown[];
-  expect(listed).toHaveLength(1);
+  const listed = JSON.parse((await run(["list"])).stdout) as Array<{ serverId: string; url: string }>;
+  expect(listed).toHaveLength(2);
+  expect(listed.find(item => item.serverId === "b")?.url).toBe("http://remote.example.com/mcp");
   expect((await run(["add", "--id", "c", "--label", "C"])).code).toBe(2);
 });
