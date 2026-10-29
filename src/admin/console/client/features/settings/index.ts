@@ -51,10 +51,11 @@ export function createSettingsPage(ctx: FeatureContext): FeaturePage {
   let loadEpoch = 0, actionEpoch = 0, editorEpoch = 0, reportEpoch = 0;
   let importPlan: ImportPlan | undefined;
   let providers: Record<string, Provider> = {}, catalog: Record<string, Model> = {}, settings: RecordValue = {}, knowloom: RecordValue = {}, integrations: RecordValue = {};
+  let modelsManaged = false;
   let panel: Drawer | undefined;
   let form: ReturnType<typeof createFeatureForm> | undefined;
   const identity = ctx.session.user?.userId, operator = ctx.session.operator;
-  function dispose() { disposed = true; loadEpoch++; actionEpoch++; clearForm(); clearReport(); providers = {}; catalog = {}; settings = {}; knowloom = {}; integrations = {}; testResults.clear(); shell.dispose(); node.replaceChildren(); }
+  function dispose() { disposed = true; loadEpoch++; actionEpoch++; clearForm(); clearReport(); providers = {}; catalog = {}; settings = {}; knowloom = {}; integrations = {}; modelsManaged = false; testResults.clear(); shell.dispose(); node.replaceChildren(); }
   function current() {
     if (disposed) return false;
     if (!ctx.isCurrent() || identity !== ctx.session.user?.userId || operator !== ctx.session.operator) { dispose(); return false; }
@@ -90,7 +91,10 @@ export function createSettingsPage(ctx: FeatureContext): FeaturePage {
     if (impact && !await confirm(impact)) throw new ApiError(0, "cancelled", "已取消，输入的密钥已清空。");
     guard(epoch);
     try { return await ctx.request(path, { method, body }); }
-    catch { if (current()) { locked = true; message.textContent = "操作结果未确认，请重新读取并核对；不会自动重发。"; } throw new Error("操作未确认"); }
+    catch (error) {
+      if (error instanceof ApiError && error.code === "platform_models_managed_by_provisions") throw error;
+      if (current()) { locked = true; message.textContent = "操作结果未确认，请重新读取并核对；不会自动重发。"; } throw new Error("操作未确认");
+    }
   }
   async function readKnowloom(ticket: number) {
     try {
@@ -114,6 +118,8 @@ export function createSettingsPage(ctx: FeatureContext): FeaturePage {
       if (target === "models") {
         const data = record(await ctx.request("/models"));
         if (!current() || ticket !== loadEpoch || target !== category) return;
+        const syncState = string(record(data.modelSync).state);
+        modelsManaged = syncState !== "" && syncState !== "unmanaged";
         providers = Object.fromEntries(Object.entries(record(data.providers)).map(([id, value]) => { const p = record(value); return [id, { label: string(p.label), base_url: p.shared === true ? "" : string(p.base_url), api_format: string(p.api_format), credential_status: string(p.credential_status), shared: p.shared === true }]; }));
         catalog = Object.fromEntries(Object.entries(record(data.catalog)).map(([id, value]) => { const m = record(value); return [id, { provider: string(m.provider), model: string(m.model), label: string(m.label), api_format: string(m.api_format), ...(Array.isArray(m.capabilities) ? { capabilities: strings(m.capabilities) } : {}), capability_checks: record(m.capability_checks), coding_ready: m.coding_ready === true, shared: m.shared === true || providers[string(m.provider)]?.shared === true }]; }));
       } else {
@@ -542,7 +548,11 @@ export function createSettingsPage(ctx: FeatureContext): FeaturePage {
   function render() {
     content.replaceChildren();
     if (category === "models") {
-      const toolbar = el("div", "table-toolbar"); toolbar.append(button("添加供应商", () => { void transition(() => providerForm()); }, "button primary"), button("添加模型", () => { void transition(() => modelForm()); })); content.append(toolbar, sectionHeading("模型供应商"));
+      const toolbar = el("div", "table-toolbar");
+      if (modelsManaged) toolbar.append(button("前往平台供给", () => { if (current()) ctx.navigate("#supply/offer"); }, "button primary"));
+      else toolbar.append(button("添加供应商", () => { void transition(() => providerForm()); }, "button primary"));
+      toolbar.append(button("添加模型", () => { void transition(() => modelForm()); }));
+      content.append(toolbar, ...(modelsManaged ? [note("模型供应商已由平台供给统一管理。")] : []), sectionHeading("模型供应商"));
       const table = el("table", "agents-table fluid"), head = el("tr"); for (const label of ["供应商", "地址 / 格式", "凭据", "操作"]) head.append(el("th", "", label)); table.append(head);
       for (const [id, p] of Object.entries(providers)) {
         const row = el("tr"), actions = el("td"); if (!p.shared) actions.append(button("编辑供应商 " + id, () => { void transition(() => providerForm(id)); }), button("刷新模型列表 " + id, () => { void modelAction("provider", id, "refresh"); }), button("发现模型 " + id, () => { void modelAction("provider", id, "discover"); }), button("导入模型 " + id, () => { void modelAction("provider", id, "import"); }), button("删除供应商 " + id, () => { void modelAction("provider", id, "delete"); }));

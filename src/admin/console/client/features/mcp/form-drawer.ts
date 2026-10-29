@@ -70,7 +70,7 @@ export function openServerDrawer(o: ServerDrawerOptions): void {
     ...(clearHeaders ? [clearHeaders] : []), field("超时（毫秒）", timeout), oauthBox);
   for (const control of [headers, timeout]) control.addEventListener("input", () => fold.refresh());
 
-  const urlField = field("地址", url, "https 地址；本机调试可用 http://127.0.0.1 或 localhost。");
+  const urlField = field("地址", url, "http 或 https 地址；HTTP 为明文传输，请仅在可信网络中使用。");
   const idField = field("服务标识", id, edit ? "标识创建后不可修改。" : "由名称自动生成，可修改；小写字母、数字和连字符。");
   connect.append(errorHost, urlField, field("名称", label), idField, field("认证", authSel), authWarn, bearerField, headersBox, credBox, fold.el);
 

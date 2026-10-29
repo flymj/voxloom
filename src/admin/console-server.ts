@@ -1311,7 +1311,7 @@ export async function startAdminConsole(options: {
           };
         },
         });
-      accountContext.personal = new PersonalHttp({ origin, auth: accountContext.auth, service: personalService!, plugins: personalService!.plugins(),
+      accountContext.personal = new PersonalHttp({ origin, allowOrigin: request => originAllowed(request, origin, loopback), auth: accountContext.auth, service: personalService!, plugins: personalService!.plugins(),
         agents: userId => agentResolver!.list(userId),
         ownedAgentGrants: (userId, agentId) => agentResolver!.grantsOfOwnAgent(userId, agentId),
         agentGrantsFor: (userId, refs) => agentResolver!.grantsFor(userId, refs),
@@ -2497,6 +2497,7 @@ async function routeRequest(
     return jsonResponse(200, {
       ...config,
       ...(Object.keys(reasoningProfiles).length > 0 ? { reasoningProfiles } : {}),
+      modelSync: readPlatformModelSyncStatus(provisionsRoot),
     });
   }
   if (!accountWorker && readPlatformModelSyncStatus(provisionsRoot).state !== "unmanaged" &&

@@ -501,6 +501,26 @@ describe("正式设置页", () => {
     expect(() => h.button("导入模型 shared")).toThrow(); expect(() => h.button("发现模型 shared")).toThrow();
     expect(() => h.button("个人集成")).toThrow(); expect(h.calls.some(c => c.path === "/integrations")).toBe(false); h.dispose();
   });
+  test("managed platform models route provider creation to platform provisions", async () => {
+    const h = await harness(p => p === "/models" ? { ...catalog(), modelSync: { state: "applied", desiredRevision: "sha256:managed", appliedRevision: "sha256:managed" } } : undefined, true);
+    await h.page.refresh();
+    expect(h.page.node.textContent).toContain("模型供应商已由平台供给统一管理");
+    expect(() => h.button("添加供应商")).toThrow();
+    await click(h, "前往平台供给");
+    expect(h.navigations).toEqual(["#supply/offer"]);
+    expect(drawerOf(h)).toBeNull();
+    expect(writes(h)).toHaveLength(0);
+    h.dispose();
+  });
+  test("a stale provider editor shows the managed-by-provisions rejection instead of a generic save failure", async () => {
+    let h!: Awaited<ReturnType<typeof harness>>;
+    h = await harness(p => p === "/models/providers/new" ? Promise.reject(new h.window.testApiError(409, "platform_models_managed_by_provisions", "请在平台模型供给中管理该配置。")) : undefined, true);
+    await h.page.refresh(); await click(h, "添加供应商"); h.input("provider-providerId", "new"); await click(h, "保存");
+    expect(drawerOf(h).textContent).toContain("请在平台模型供给中管理该配置。");
+    expect(drawerOf(h).textContent).not.toContain("保存未完成");
+    expect(h.page.node.textContent).not.toContain("操作结果未确认");
+    h.dispose();
+  });
   test("provider create/update/discover/import/delete use exact payloads and real reports", async () => {
     const h = await harness((p) => p.endsWith("/discover") ? { models: [{ label: "发现模型", upstream_model: "found" }] } : p.endsWith("/import") ? syncResult() : undefined);
     await h.page.refresh(); await click(h, "添加供应商"); h.input("provider-providerId", "new:provider"); h.input("provider-label", "新增"); await click(h, "保存");

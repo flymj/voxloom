@@ -78,7 +78,7 @@ async function featureBundle(modulePath: string, exportName: string): Promise<st
       try {
         const client = join(root, "src/admin/console/client");
         await cp(resolve(import.meta.dir, "../../../src/admin/console/client"), client, { recursive: true });
-        await writeFile(join(client, "entry.ts"), `import { ${exportName} } from ${JSON.stringify(modulePath)};\nimport { createDialogs } from './ui/dialog.ts';\nimport { setEnabledFeatures } from './core/features.ts';\nObject.assign(window, { testFeatureFactory: ${exportName}, testDialogs: createDialogs, testSetFeatures: setEnabledFeatures });\n`);
+        await writeFile(join(client, "entry.ts"), `import { ${exportName} } from ${JSON.stringify(modulePath)};\nimport { createDialogs } from './ui/dialog.ts';\nimport { setEnabledFeatures } from './core/features.ts';\nimport { ApiError } from './core/errors.ts';\nObject.assign(window, { testFeatureFactory: ${exportName}, testDialogs: createDialogs, testSetFeatures: setEnabledFeatures, testApiError: ApiError });\n`);
         return (await buildConsoleBundle(root)).js;
       } finally { await rm(root, { recursive: true, force: true }); }
     })(); bundles.set(key, promise);

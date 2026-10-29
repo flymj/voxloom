@@ -61,6 +61,11 @@ test("provisions API reports applied revisions and rejects referenced deletion",
   expect(body.modelSync.state).toBe("applied");
   expect(body.modelSync.appliedRevision).toBe(body.modelSync.desiredRevision);
   expect(JSON.stringify(body)).not.toContain("private-key");
+  const modelsResponse = await fetch(host.origin + "/api/admin/v1/models", { headers });
+  const modelsBody = await modelsResponse.json() as any;
+  expect(modelsResponse.status).toBe(200);
+  expect(modelsBody.modelSync).toMatchObject({ state: "applied", appliedRevision: body.modelSync.appliedRevision });
+  expect(JSON.stringify(modelsBody)).not.toContain("private-key");
   const db = new Database(join(root, "registry.sqlite"));
   db.query(
     "INSERT INTO agents(agent_id,display_name,instructions,model_id,capability_packs,coding_execution_mode,limits_json,enabled,revision,created_at,updated_at) VALUES('a','A','','p:m','[]','background','{}',1,1,0,0)",

@@ -1,7 +1,7 @@
 import { describeError, type DescribedError } from "../../ui/index.ts";
 
 /** MCP-specific user-facing texts (spec §4.4 failure table, §5.1 level sources). Chinese only, no server text. */
-export const URL_FORMAT_TEXT = "地址须为 https（回环地址除外）";
+export const URL_FORMAT_TEXT = "地址须为 http 或 https";
 export const REASON_TEXT: Record<string, string> = {
   unauthorized: "凭据被拒绝，请重新填写或重新授权",
   unreachable: "连不上服务，检查地址和网络",
