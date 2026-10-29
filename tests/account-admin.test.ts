@@ -1,12 +1,14 @@
 import { removeAccountTestRoot } from "./helpers/plugin-account.ts";
 import { afterEach, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { startAdminConsole } from "../src/admin/console-server.ts";
 import { resolvePaths } from "../src/config/paths.ts";
 import { Registry } from "../src/storage/registry.ts";
 import { handleAccountAdminRequest } from "../src/accounts/admin-api.ts";
+import { PersonalControlStore } from "../src/accounts/personal-tools/control-store.ts";
+import { PersonalTraceStore } from "../src/trace/trace-store.ts";
 
 const fixtures: Array<{ root: string; registry: Registry; stop: () => Promise<void> }> = [];
 afterEach(async () => {
@@ -18,7 +20,7 @@ afterEach(async () => {
 });
 
 async function fixture() {
-  const root = mkdtempSync(join(tmpdir(), "voxloom-account-admin-"));
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "voxloom-account-admin-")));
   const paths = resolvePaths(root);
   const console = await startAdminConsole({ paths, port: 0, token: "operator-fixture-token" });
   const registry = Registry.open(paths.registryDb);
@@ -30,6 +32,38 @@ async function fixture() {
   });
   return { registry, console, call, paths };
 }
+
+test("operators read a group task trace by task id with bounded pagination; personal and anonymous sessions cannot", async () => {
+  const { registry, console, call, paths } = await fixture();
+  const session = await registry.accounts().register({ username: "trace-owner", password: "Trace-owner-pass-123" });
+  const owner = session.user.userId;
+  const control = PersonalControlStore.open(paths.root, { isUserEnabled: () => true });
+  let taskId: string;
+  try {
+    taskId = control.admitRequest(owner, {
+      source: { provider: "dingtalk", connectionScope: "configured-app:org", conversationId: "holmes-group", messageId: "trace-message" },
+      agent: { ownerAccountId: owner, agentId: "assistant", revision: 1 }, input: "这个流水为什么失败",
+      policy: { revision: 0, catalogRevision: 1, actionIds: ["a1.ci.run.get"] }, idempotencyKey: "trace-admission",
+    }, Date.now()).requestId;
+  } finally { control.close(); }
+  new PersonalTraceStore(paths.root).append(owner, taskId, [
+    { at: 1, origin: "host", kind: "task.admitted", level: "info", title: "任务已接收" },
+    { at: 2, origin: "runtime", kind: "model.stop", level: "warn", title: "模型返回", detail: { effective_model: "from-security-guard" } },
+  ]);
+  const path = "/platform/tasks/" + taskId + "/trace";
+  const first = await call(path + "?after=0&limit=1");
+  expect(first.status).toBe(200);
+  expect(await first.json()).toMatchObject({ taskId, total: 2, hasMore: true, nextAfter: 1, steps: [{ seq: 1, title: "任务已接收" }] });
+  const next = await (await call(path + "?after=1&limit=1")).json();
+  expect(next).toMatchObject({ taskId, total: 2, hasMore: false, nextAfter: 2, steps: [{ seq: 2, detail: { effective_model: "from-security-guard" } }] });
+  expect(JSON.stringify(next)).not.toContain(owner);
+  expect((await call(path, {})).status).toBe(405);
+  for (const query of ["after=-1", "after=1.2", "limit=501", "limit=0", "after=1e9", "userId=other"]) expect((await call(path + "?" + query)).status).toBe(400);
+  expect((await call("/platform/tasks/00000000-0000-4000-8000-000000000001/trace")).status).toBe(404);
+  expect((await call("/platform/tasks/not-a-uuid/trace")).status).toBe(404);
+  expect((await fetch(console.origin + "/api/admin/v1" + path)).status).toBe(401);
+  expect((await fetch(console.origin + "/api/admin/v1" + path, { headers: { cookie: "voxloom_session=" + session.sessionToken } })).status).toBe(403);
+});
 
 test("account sessions do not authorize administration, while admin reset and disable revoke them", async () => {
   const { registry, console, call } = await fixture();
