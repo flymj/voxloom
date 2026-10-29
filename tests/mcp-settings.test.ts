@@ -32,7 +32,7 @@ test("settings validation matrix", () => {
   expect(set(server("a", "http://127.0.0.1:8100/mcp")).mcpServers).toHaveLength(1);
   expect(set(server("a", "http://localhost:1")).mcpServers).toHaveLength(1);
   expect(set(server("a", "http://[::1]:1/x")).mcpServers).toHaveLength(1);
-  expect(() => set(server("a", "http://mcp.example.com"))).toThrow();
+  expect(set(server("a", "http://mcp.example.com")).mcpServers[0]?.url).toBe("http://mcp.example.com/");
   expect(() => set(server("a", "ftp://mcp.example.com"))).toThrow();
   expect(() => set(server("a", "https://u:p@mcp.example.com"))).toThrow();
   expect(() => set(server("a", "https://mcp.example.com/x?k=1"))).toThrow();
@@ -65,7 +65,9 @@ test("oauth auth, headers and tool patterns validate and default", () => {
   expect(bad({ headers: { "mcp-session-id": "x" } })).toThrow();
   expect(bad({ headers: { "x-a": "line\nbreak" } })).toThrow();
   expect(bad({ tools: { allow: ["bad pattern"] } })).toThrow();
-  expect(bad({ auth: { kind: "oauth", headless: { endpoint: "http://remote.example.com/agent" } as never } })).toThrow();
+  expect(writeSettings(paths, { mcpServers: [server("broker", "http://remote.example.com/mcp", {
+    auth: { kind: "oauth", headless: { endpoint: "http://remote.example.com/agent" } as never },
+  })] }).mcpServers[0]?.auth).toMatchObject({ kind: "oauth", headless: { endpoint: "http://remote.example.com/agent" } });
 });
 
 test("classifyTool: read-only default, hints, patterns", () => {

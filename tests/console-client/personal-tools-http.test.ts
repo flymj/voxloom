@@ -19,7 +19,7 @@ import { removeAccountTestRoot } from "../helpers/plugin-account.ts";
 import { featureHarness } from "./support/feature-harness.ts";
 const cleanups: Array<() => void | Promise<void>> = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
-async function fixture(options: { executor?: ExecutorConsoleOptions } = {}) {
+async function fixture(options: { executor?: ExecutorConsoleOptions; hostname?: string } = {}) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "personal-client-http-"))); cleanups.push(() => removeAccountTestRoot(root));
   const paths = resolvePaths(root, {}), registry = Registry.open(paths.registryDb); cleanups.push(() => registry.close());
   const accounts = registry.accounts();
@@ -59,7 +59,7 @@ test("bundled private list/detail reload real persisted owner request while fore
 });
 
 /** Real parent composition; the package adapter has local input only and never starts a process or network login. */
-async function marketplaceFixture(options: { executor?: ExecutorConsoleOptions } = {}) {
+async function marketplaceFixture(options: { executor?: ExecutorConsoleOptions; hostname?: string } = {}) {
   const keys = ["VOXLOOM_DWS_BINARY", "VOXLOOM_DWS_SHA256", "VOXLOOM_PERSONAL_REHEARSAL"] as const;
   const previous = keys.map(key => process.env[key]);
   for (const key of keys) delete process.env[key];
@@ -201,6 +201,32 @@ test("mounted marketplace guards cookie owners and preserves installation CAS re
   expect((await catalog(f, f.bob)).find(item => item.id === "fourth")!.installation).toMatchObject({ installed: false, revision: 0 });
   expect(f.fourth.loginCount()).toBe(0);
   expect(f.workerCalls()).toBe(0);
+});
+
+test("Gerrit installation accepts a same-origin alias on a non-loopback listener and still rejects foreign origins", async () => {
+  const f = await marketplaceFixture({ hostname: "0.0.0.0" });
+  const alias = `http://127.0.0.1:${new URL(f.host.origin).port}`;
+  const body = { installed: true, expectedRevision: 0, idempotencyKey: randomUUID() };
+  const installGerrit = (origin: string) => fetch(`${alias}${PLUGINS}/gerrit/installation`, {
+    method: "PUT",
+    headers: {
+      cookie: `voxloom_session=${f.alice.sessionToken}`,
+      "x-voxloom-account-id": f.alice.user.userId,
+      origin,
+      "content-type": "application/json",
+    },
+    body: JSON.stringify(body),
+  });
+
+  const foreign = await installGerrit("https://foreign.example");
+  expect(foreign.status).toBe(403);
+  expect(await foreign.json()).toMatchObject({ code: "origin_rejected" });
+  expect(f.store.installations().get(f.alice.user.userId, "gerrit")).toMatchObject({ installed: false, revision: 0 });
+
+  const response = await installGerrit(alias);
+  expect(response.status).toBe(200);
+  expect((await response.json() as PluginCatalogItem).installation).toMatchObject({ installed: true, revision: 1 });
+  expect(f.store.installations().get(f.alice.user.userId, "gerrit")).toMatchObject({ installed: true, revision: 1 });
 });
 
 test("mounted marketplace resumes one owned session, rejects stale input and never restarts cancelled or expired auth", async () => {

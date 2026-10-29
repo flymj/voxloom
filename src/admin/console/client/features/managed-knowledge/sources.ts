@@ -4,7 +4,7 @@ import { button, el, field, input, note } from "../../ui/dom.ts";
 import { describeError, drawer, fieldError, stepper, toast, type Drawer } from "../../ui/index.ts";
 import { parseVisibleKbs, type VisibleKb } from "../../ui/kb-picker.ts";
 import { ID_TAKEN_TEXT, REASON_TEXT } from "../mcp/messages.ts";
-import { hostLabel, suggestId, urlError } from "../mcp/model.ts";
+import { hostLabel, knowledgeSourceUrlError, suggestId } from "../mcp/model.ts";
 
 export interface KbSource { sourceId: string; label: string; url: string; tokenConfigured: boolean }
 /** Outcome of the last 测试连接 for one source; kept in memory only. */
@@ -150,7 +150,7 @@ export function createSourcesController(ctx: FeatureContext, hooks: SourcesHooks
     function validate(): boolean {
       clearErrors();
       if (!rotate) {
-        const addressError = urlError(url.value); if (addressError) { fail(url, addressError); return false; }
+        const addressError = knowledgeSourceUrlError(url.value); if (addressError) { fail(url, addressError); return false; }
         if (!label.value.trim() || label.value.trim().length > 200) { fail(label, label.value.trim() ? "名称过长" : "请填写名称"); return false; }
         if (!ID.test(idInput.value.trim())) { fail(idInput, "来源标识格式无效"); return false; }
         if (mode === "add" && taken(idInput.value.trim())) { fail(idInput, ID_TAKEN_TEXT); return false; }

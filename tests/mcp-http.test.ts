@@ -69,8 +69,12 @@ test("operator: create, ack for write, update in place, list, delete; bearer is 
   expect(f.store().getMcpCredential("quotes")).toMatchObject({ accessToken: TOKEN });
   // flipping back to read-only needs no acknowledgement
   expect((await f.call("/mcp/servers/quotes", "PUT", body(up, { readOnly: true }))).status).toBe(200);
+  const remoteHttp = await f.call("/mcp/servers/remote-http", "PUT", body(up, { url: "http://example.com/mcp", bearer: TOKEN }));
+  expect(remoteHttp.status).toBe(201);
+  expect(readSettings(f.paths).mcpServers.find(item => item.serverId === "remote-http")?.url).toBe("http://example.com/mcp");
+  expect((await f.call("/mcp/servers/remote-http", "DELETE", {})).status).toBe(204);
   // validation errors
-  const bad = await f.call("/mcp/servers/bad", "PUT", body(up, { url: "http://example.com/mcp" }));
+  const bad = await f.call("/mcp/servers/bad", "PUT", body(up, { url: "ftp://example.com/mcp" }));
   expect(bad.status).toBe(400);
   expect(await bad.json()).toMatchObject({ code: "invalid_request" });
   expect((await f.call("/mcp/servers/Bad Id", "PUT", body(up))).status).toBe(400);

@@ -94,7 +94,7 @@ export const FORBIDDEN_MCP_HEADERS = new Set([
 ]);
 
 /**
- * Normalize a generic MCP server (or auth) URL. https only, except loopback hosts which may use http;
+ * Normalize a generic MCP server (or auth) URL. http and https are accepted;
  * no credentials, query or fragment. The path is kept as given.
  */
 export function normalizeMcpServerUrl(value: string, what = "MCP server URL"): string {
@@ -104,11 +104,7 @@ export function normalizeMcpServerUrl(value: string, what = "MCP server URL"): s
   } catch {
     throw new Error(`${what} must be a valid URL`);
   }
-  const host = url.hostname.replace(/^\[|\]$/gu, "");
-  const loopback = host === "127.0.0.1" || host === "localhost" || host === "::1";
-  if (url.protocol === "http:") {
-    if (!loopback) throw new Error(`${what} must use https unless it is loopback`);
-  } else if (url.protocol !== "https:") {
+  if (url.protocol !== "http:" && url.protocol !== "https:") {
     throw new Error(`${what} must use http or https`);
   }
   if (url.username !== "" || url.password !== "") throw new Error(`${what} must not contain credentials`);

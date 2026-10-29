@@ -119,8 +119,14 @@ export const usedCount = (s: McpServer): number => s.usedBy.agents.length + s.us
 export const usedNames = (s: McpServer): string[] => [...s.usedBy.agents.map(a => a.name), ...s.usedBy.installations.map(i => i.label)];
 
 // --- input checks ------------------------------------------------------------------------------------------------
-const LOOPBACK = new Set(["127.0.0.1", "localhost", "[::1]", "::1"]);
 export function urlError(raw: string): string | null {
+  let u: URL;
+  try { u = new URL(raw.trim()); } catch { return "请填写完整的服务地址，例如 https://example.com/mcp"; }
+  if (u.protocol === "https:" || u.protocol === "http:") return null;
+  return "地址须为 http 或 https";
+}
+const LOOPBACK = new Set(["127.0.0.1", "localhost", "[::1]", "::1"]);
+export function knowledgeSourceUrlError(raw: string): string | null {
   let u: URL;
   try { u = new URL(raw.trim()); } catch { return "请填写完整的服务地址，例如 https://example.com/mcp"; }
   if (u.protocol === "https:") return null;

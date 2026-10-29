@@ -59,6 +59,12 @@ test("routes model configuration reads and writes through the runtime dispatch",
   expect(await listed.json()).toEqual({
     providers: {},
     catalog: { "demo:one": { provider: "demo" } },
+    modelSync: {
+      state: "unmanaged",
+      desiredRevision: "",
+      appliedRevision: null,
+      processAdoption: { state: "unverified", roles: [] },
+    },
   });
 
   const upserted = await fetch(`${origin}/api/admin/v1/models/providers/demo`, {
