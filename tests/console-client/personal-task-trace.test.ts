@@ -120,6 +120,22 @@ describe("执行轨迹", () => {
     expect(traceCalls(h)).toHaveLength(calls); // the finished trace is not polled again
     h.dispose();
   }, 15_000);
+
+  test("manual retry after a temporary read failure resumes following a running task", async () => {
+    let unavailable = true, available = 2;
+    const h = await open("running", after => unavailable ? new Error("temporarily unavailable") : page(failedSteps.slice(0, available).filter(item => item.seq > after)));
+    try {
+      tab(h, "Telemetry").click(); await flush();
+      expect(cls(h, "trace-status")[0].textContent).toBe("轨迹读取失败，请重试。");
+      unavailable = false;
+      h.button("刷新轨迹").click(); await flush();
+      expect(cls(h, "trace-status")[0].textContent).toBe("共 2 步 · 自动刷新中");
+      available = 5;
+      await new Promise(resolve => setTimeout(resolve, 2_700)); await flush();
+      expect(cls(h, "telemetry-row")).toHaveLength(5);
+      expect(cls(h, "trace-status")[0].textContent).toBe("共 5 步");
+    } finally { h.dispose(); }
+  }, 10_000);
 });
 
  test("failure reason is visible without clicking a diagnostics button", async () => {
