@@ -145,7 +145,7 @@ export function tracePanel(load: TraceLoader, options: { live: boolean; alive():
     content.append(note("已记录的全部 " + steps.length + " 个事件，不受表格筛选影响。"), el("pre", "telemetry-raw", steps.map(step => JSON.stringify(step)).join("\n")));
     modal("完整 trace", content, complete);
   }, "text-btn");
-  bar.append(status, button("刷新轨迹", () => { void refresh(); }, "text-btn"), filter, complete);
+  bar.append(status, button("刷新轨迹", () => { if (!busy) { follow = options.live; void refresh(); } }, "text-btn"), filter, complete);
   const visibility = options.audience === "operator" ? "平台操作者只读" : "仅本人可见";
   node.append(el("h3", "", "任务 Telemetry"), note((options.taskId ? "任务 " + options.taskId + " · " : "") + visibility), note("一行一个事件，点击查看详情。运行中的任务自动刷新。"), bar, scroll);
   return { node, start() { if (started) return; started = true; status.textContent = "正在读取轨迹…"; void refresh(); } };
