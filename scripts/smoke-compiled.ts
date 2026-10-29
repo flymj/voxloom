@@ -220,6 +220,43 @@ if (
   );
 }
 
+// The Workbench is a separate listener (`serve --workbench-port`), not the
+// console. Prove the embedded fonts are readable from the compiled bunfs and
+// that the served CSS declares them.
+const workbenchPort = await reserveLoopbackPort();
+const workbenchProcess = Bun.spawn(
+  [binary, "--data-dir", join(root, "workbench-data"), "serve", "--workbench-port", String(workbenchPort)],
+  { cwd: sourceFreeCwd, env: environment, stdout: "pipe", stderr: "pipe" },
+);
+const workbenchStderrPromise = new Response(workbenchProcess.stderr).text();
+try {
+  const workbenchOrigin = `http://127.0.0.1:${workbenchPort}`;
+  let cssResponse: Response | undefined;
+  for (let attempt = 0; attempt < 100 && cssResponse === undefined; attempt += 1) {
+    try { cssResponse = await fetch(`${workbenchOrigin}/assets/workbench.css`); } catch { await Bun.sleep(100); }
+  }
+  if (cssResponse === undefined) throw new Error("compiled Workbench did not start");
+  const cssBody = await cssResponse.text();
+  const fontResponse = await fetch(`${workbenchOrigin}/assets/fonts/inter-latin.var.woff2`);
+  const fontBytes = new Uint8Array(await fontResponse.arrayBuffer());
+  if (
+    cssResponse.status !== 200 ||
+    !cssBody.includes("@font-face") ||
+    !cssBody.includes("Noto Sans SC") ||
+    fontResponse.status !== 200 ||
+    fontResponse.headers.get("content-type") !== "font/woff2" ||
+    fontResponse.headers.get("cache-control")?.includes("immutable") !== true ||
+    // wOF2 magic: the bunfs copy is the real font, not an empty or HTML body.
+    new TextDecoder().decode(fontBytes.slice(0, 4)) !== "wOF2"
+  ) {
+    throw new Error("compiled Workbench font gate failed");
+  }
+} finally {
+  if (workbenchProcess.exitCode === null) workbenchProcess.kill("SIGTERM");
+  await workbenchProcess.exited;
+  void workbenchStderrPromise;
+}
+
 const consolePort = await reserveLoopbackPort();
 const consoleProcess = Bun.spawn(
   [
