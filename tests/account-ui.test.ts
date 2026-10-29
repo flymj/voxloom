@@ -63,7 +63,7 @@ function harness(fetcher: FetchStub = async path => Response.json(baseResponse(p
   const testGlobal = Object.assign(Object.create(globalThis), { setTimeout: () => 0, clearTimeout: () => {} });
   const source = WORKBENCH_JS.replace(/(?:restoreSession|boot)\(\);\s*$/, "");
   const ui = new Function("document", "window", "location", "fetch", "history", "FormData", "setTimeout", "globalThis", source + `
-    return { state, api, boot, openAgent, renderTranscript, renderThreads, applyWorkbenchEvent,
+    return { state, api, boot, openAgent, renderTranscript, renderThreads, applyWorkbenchEvent, formatRailTime,
       restoreSession: typeof restoreSession === "function" ? restoreSession : null,
       logout: typeof logout === "function" ? logout : null,
       setAuthMode: typeof setAuthMode === "function" ? setAuthMode : null,
@@ -277,8 +277,13 @@ const teamFixture = (enabled = true) => ({ teamId: "t1", name: "产品组", enab
   { agentId: "coder", ownerAccountId: "o", role: "研发", displayName: "研发助手", openable: true, isCoordinator: false },
   { agentId: "far", ownerAccountId: "o", role: "远端", displayName: "远端专家", openable: false, isCoordinator: false },
 ] });
-function sidebarClick(node: (selector: string) => any, kind: "toggle" | "button", dataset: Record<string, string>) {
-  const target = { closest: (selector: string) => (selector.includes("data-toggle-team") ? (kind === "toggle" ? { dataset } : null) : (kind === "button" ? { dataset } : null)) };
+function sidebarClick(node: (selector: string) => any, kind: "toggle" | "section" | "create" | "button", dataset: Record<string, string> = {}) {
+  const target = { closest: (selector: string) => {
+    if (selector.includes("data-toggle-team")) return kind === "toggle" ? { dataset } : null;
+    if (selector.includes("data-toggle-section")) return kind === "section" ? { dataset } : null;
+    if (selector.includes("room-create")) return kind === "create" ? { dataset } : null;
+    return kind === "button" ? { dataset } : null;
+  } };
   node("#thread-list").listeners.get("click")({ target });
 }
 
@@ -295,8 +300,8 @@ test("sidebar renders a team node with indented members, then standalone Agents"
   expect(html.indexOf("幕僚长")).toBeLessThan(html.indexOf("研发助手"));
   expect(html).toContain("<small>研发</small>");
   // standalone section lists only Agents outside enabled teams
-  const standalone = html.slice(html.indexOf("rail-heading"));
-  expect(standalone).toContain("Agents"); expect(standalone).toContain("独行侠");
+  const standalone = html.slice(html.indexOf('data-rail-group="direct"'));
+  expect(standalone).toContain("私聊"); expect(standalone).toContain("独行侠");
   expect(standalone).not.toContain("研发助手");
 });
 
@@ -316,7 +321,7 @@ test("disabled team shows a badge and its members stay standalone-free", () => {
   const html = node("#thread-list").innerHTML as string;
   expect(html).toContain("已停用");
   // a disabled team does not claim its members: they also appear under Agents
-  expect(html.slice(html.indexOf("rail-heading"))).toContain("研发助手");
+  expect(html.slice(html.indexOf('data-rail-group="direct"'))).toContain("研发助手");
 });
 
 test("clicking a team opens the coordinator conversation with team header and team-only chips", async () => {
@@ -346,7 +351,7 @@ test("team collapse is remembered per viewer and survives a storage failure", ()
   Object.assign(ui.state, { user, agents: teamAgents, teams: [teamFixture()] });
   ui.renderThreads();
   sidebarClick(node, "toggle", { toggleTeam: "t1" });
-  expect(JSON.parse(stored.get("voxloom.workbench.collapsed-teams")!)).toEqual(["t1"]);
+  expect(JSON.parse(stored.get("voxloom.workbench.rail.collapsed")!)).toEqual({ sections: [], teams: ["t1"] });
   expect(node("#thread-list").innerHTML).toContain('aria-expanded="false"');
   expect(node("#thread-list").innerHTML).toContain(" hidden");
   ui.renderThreads(); expect(node("#thread-list").innerHTML).toContain('aria-expanded="false"');
@@ -579,4 +584,140 @@ test("rail footer renders the workspace line per source", () => {
   row = render({ source: "bindings", writeAllowed: true, sandbox: "", reason: "", directories: [{ label: "repo-b", path: "/z", access: "read_write", isDefault: true }] });
   expect(row.innerHTML).toBe("工作目录 · repo-b（读写，默认）");
   row = render(undefined); expect(row.hidden).toBe(true);
+});
+
+// ---- Rail information architecture (S2) ----
+const NOW = new Date(2026, 9, 30, 15, 0).getTime();
+const at = (days: number, h = 10, m = 5) => new Date(2026, 9, 30 - days, h, m).getTime();
+const railRoom = (id: string, name: string, occurredAt: number | null, extra: Record<string, unknown> = {}) => ({
+  agentId: id, displayName: name, isRoom: true, members: [{ kind: "human" }, { kind: "agent" }], ownerDisplayName: "产研组",
+  lastMessage: occurredAt === null ? null : { text: "摘要" + name, direction: "assistant", occurredAt }, ...extra });
+const railAgent = (id: string, name: string, occurredAt: number | null, extra: Record<string, unknown> = {}) => ({
+  agentId: id, displayName: name, lastMessage: occurredAt === null ? null : { text: "说了" + name, direction: "assistant", occurredAt }, ...extra });
+function groupHtml(html: string, section: string) {
+  const start = html.indexOf(`data-rail-group="${section}"`);
+  if (start < 0) return "";
+  const next = html.indexOf("data-rail-group=", start + 10);
+  return html.slice(start, next < 0 ? undefined : next);
+}
+
+test("rail renders 群聊, 团队, 私聊 in order with counts, rooms by recency then title", () => {
+  const { ui, node } = harness();
+  Object.assign(ui.state, { user, teams: [teamFixture()], agents: [
+    ...teamAgents,
+    railRoom("r-none-b", "乙群", null), railRoom("r-old", "旧群", 100), railRoom("r-none-a", "甲群", null), railRoom("r-new", "新群", 900),
+  ] });
+  ui.renderThreads();
+  const html = node("#thread-list").innerHTML as string;
+  const order = ["rooms", "teams", "direct"].map(s => html.indexOf(`data-rail-group="${s}"`));
+  expect(order[0]!).toBeGreaterThanOrEqual(0); expect(order[0]!).toBeLessThan(order[1]!); expect(order[1]!).toBeLessThan(order[2]!);
+  expect(groupHtml(html, "rooms")).toContain("群聊</span><span class=\"count\">(4)");
+  const rooms = groupHtml(html, "rooms");
+  const pos = ["新群", "旧群", "甲群", "乙群"].map(n => rooms.indexOf(`<strong>${n}</strong>`));
+  expect(pos.every(p => p >= 0)).toBe(true); expect([...pos].sort((a, b) => a - b)).toEqual(pos);
+  expect(rooms).toContain("room-avatar"); expect(rooms).toContain("2 位成员 · 产研组"); expect(rooms).toContain("摘要新群");
+  // team members never repeat in 私聊
+  const direct = groupHtml(html, "direct");
+  expect(direct).toContain("独行侠"); expect(direct).not.toContain("研发助手"); expect(direct).not.toContain("幕僚长");
+  expect(direct).toContain("(1)");
+});
+
+test("rail direct group puts own Agents before shared, each by recency; shared rows carry the pill", () => {
+  const { ui, node } = harness();
+  Object.assign(ui.state, { user, teams: [], agents: [
+    railAgent("s1", "共享新", 900, { shared: true, ownerDisplayName: "王五" }),
+    railAgent("o1", "自有旧", 100), railAgent("o2", "自有新", 500), railAgent("o3", "无消息", null),
+  ] });
+  ui.renderThreads();
+  const html = node("#thread-list").innerHTML as string;
+  expect(html).not.toContain('data-rail-group="rooms"'); expect(html).not.toContain('data-rail-group="teams"');
+  const names = ["自有新", "自有旧", "无消息", "共享新"].map(n => html.indexOf(`<strong>${n}`));
+  expect([...names].sort((a, b) => a - b)).toEqual(names);
+  expect(html).toContain("组内共享 · 王五"); expect(html).toContain('<em class="badge is-shared">共享</em>');
+  expect(html).toContain("还没有消息");
+  expect(html).toContain('<i class="dot" hidden></i>');
+});
+
+test("rail room subtitle marks the viewer's own last message", () => {
+  const { ui, node } = harness();
+  Object.assign(ui.state, { user, teams: [], agents: [railRoom("r", "讨论", 5, { lastMessage: { text: "我的话", direction: "inbound", occurredAt: 5 } })] });
+  ui.renderThreads();
+  expect(node("#thread-list").innerHTML).toContain("我：我的话");
+});
+
+test("rail group visibility: operator without rooms has no 群聊; sharing members get an empty header with the new-room button", () => {
+  const { ui, node } = harness();
+  Object.assign(ui.state, { user, teams: [], agents: [railAgent("a", "助手", 1)], operator: true, sharingAvailable: true });
+  ui.renderThreads();
+  let html = node("#thread-list").innerHTML as string;
+  expect(html).not.toContain('data-rail-group="rooms"'); expect(html).not.toContain("room-create");
+  Object.assign(ui.state, { operator: false, sharingAvailable: false });
+  ui.renderThreads(); html = node("#thread-list").innerHTML;
+  expect(html).not.toContain('data-rail-group="rooms"');
+  Object.assign(ui.state, { sharingAvailable: true });
+  ui.renderThreads(); html = node("#thread-list").innerHTML;
+  const rooms = groupHtml(html, "rooms");
+  expect(rooms).toContain("群聊"); expect(rooms).toContain("(0)"); expect(rooms).toContain('id="room-create"');
+  // with rooms but no sharing, the group shows without the button
+  Object.assign(ui.state, { sharingAvailable: false, agents: [railRoom("r", "群", 1)] });
+  ui.renderThreads(); html = node("#thread-list").innerHTML;
+  expect(groupHtml(html, "rooms")).toContain("群"); expect(html).not.toContain("room-create");
+  expect(html).toContain("还没有可对话的 Agent");
+});
+
+test("the group-header + opens the room editor through the list click handler", async () => {
+  const calls: string[] = [];
+  const { ui, node } = harness(async path => { calls.push(path); return Response.json(baseResponse(path)); });
+  Object.assign(ui.state, { user, teams: [], agents: [], sharingAvailable: true });
+  ui.renderThreads();
+  sidebarClick(node, "create");
+  await new Promise(resolve => setTimeout(resolve, 20));
+  expect(calls.some(path => path.includes("/rooms/options"))).toBe(true);
+});
+
+test("rail group folds persist as { sections, teams } and a search forces everything open", () => {
+  const { ui, node, stored } = harness();
+  Object.assign(ui.state, { user, teams: [teamFixture()], agents: [...teamAgents, railRoom("r", "周报讨论", 5)] });
+  ui.renderThreads();
+  sidebarClick(node, "section", { toggleSection: "rooms" });
+  expect(JSON.parse(stored.get("voxloom.workbench.rail.collapsed")!)).toEqual({ sections: ["rooms"], teams: [] });
+  let html = node("#thread-list").innerHTML as string;
+  expect(groupHtml(html, "rooms")).toContain('aria-expanded="false"'); expect(groupHtml(html, "rooms")).toContain(" hidden");
+  sidebarClick(node, "toggle", { toggleTeam: "t1" });
+  expect(JSON.parse(stored.get("voxloom.workbench.rail.collapsed")!)).toEqual({ sections: ["rooms"], teams: ["t1"] });
+  // search: forced open, only hits, counts follow the hits
+  ui.state.filter = "周报"; ui.renderThreads(); html = node("#thread-list").innerHTML;
+  expect(groupHtml(html, "rooms")).toContain('aria-expanded="true"'); expect(groupHtml(html, "rooms")).toContain("(1)");
+  expect(html).not.toContain('data-rail-group="teams"'); expect(html).not.toContain('data-rail-group="direct"');
+  ui.state.filter = "研发"; ui.renderThreads(); html = node("#thread-list").innerHTML;
+  expect(groupHtml(html, "teams")).toContain('aria-expanded="true"'); expect(groupHtml(html, "teams")).toContain("研发助手");
+  expect(html).not.toContain('data-rail-group="rooms"');
+  ui.state.filter = "没有这个"; ui.renderThreads();
+  expect(node("#thread-list").innerHTML).toContain("没有匹配的 Agent");
+  // unfolding via a second click removes the section again
+  ui.state.filter = ""; sidebarClick(node, "section", { toggleSection: "rooms" });
+  expect(JSON.parse(stored.get("voxloom.workbench.rail.collapsed")!).sections).toEqual([]);
+});
+
+test("the legacy collapsed-teams array migrates into the new shape", () => {
+  const { ui, node, stored } = harness();
+  stored.set("voxloom.workbench.collapsed-teams", JSON.stringify(["t1"]));
+  Object.assign(ui.state, { user, teams: [teamFixture()], agents: teamAgents });
+  ui.renderThreads();
+  expect(groupHtml(node("#thread-list").innerHTML, "teams")).toContain('aria-expanded="false" aria-controls="team-members-t1"');
+  sidebarClick(node, "section", { toggleSection: "direct" });
+  expect(JSON.parse(stored.get("voxloom.workbench.rail.collapsed")!)).toEqual({ sections: ["direct"], teams: ["t1"] });
+});
+
+test("formatRailTime: today, yesterday, weekday, same year, other year, missing", () => {
+  const { ui } = harness();
+  const f = ui.formatRailTime;
+  expect(f(at(0, 9, 5), NOW)).toBe("09:05");
+  expect(f(at(1, 23, 59), NOW)).toBe("昨天");
+  expect(f(at(2), NOW)).toBe("周三"); // 2026-10-28
+  expect(f(at(6), NOW)).toBe("周六"); // 2026-10-24
+  expect(f(at(7), NOW)).toBe("10-23");
+  expect(f(new Date(2026, 0, 3, 8).getTime(), NOW)).toBe("01-03");
+  expect(f(new Date(2025, 11, 31, 8).getTime(), NOW)).toBe("2025-12-31");
+  expect(f(undefined, NOW)).toBe(""); expect(f(null, NOW)).toBe("");
 });

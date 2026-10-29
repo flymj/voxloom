@@ -77,7 +77,6 @@ export const WORKBENCH_HTML = `<!doctype html>
           <button type="button" class="quiet-btn" id="agent-share-toggle" hidden>组内共享</button>
           <button type="button" class="quiet-btn" id="room-members-toggle" hidden>群成员</button>
           <div class="team-chips" id="team-chips"></div>
-          <button type="button" class="quiet-btn" id="room-create" hidden>新建讨论</button>
           <button type="button" class="quiet-btn mobile-threads" id="toggle-threads" aria-expanded="false" aria-controls="thread-list">会话</button>
         </div>
         <div class="busy-bar" aria-hidden="true"></div>
@@ -208,38 +207,64 @@ body { background: var(--bg); color: var(--ink); font-size: var(--fs-base); line
   padding: 4px 8px 16px; display: grid; gap: 2px; align-content: start;
 }
 .thread {
-  display: grid; grid-template-columns: 32px minmax(0, 1fr); gap: 10px;
-  align-items: center; padding: 8px 10px; border-radius: var(--r-2);
+  display: grid; grid-template-columns: 24px minmax(0, 1fr) auto; gap: 10px;
+  align-items: center; height: 44px; padding: 0 10px; border-radius: var(--r-2);
   color: inherit; text-decoration: none; border: 0; background: transparent;
   text-align: left; cursor: pointer; font: inherit; min-width: 0;
 }
-.thread > span:last-child { min-width: 0; }
-.thread strong { display: block; font-size: 13px; line-height: 1.4; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.thread:hover, .thread.is-active { background: var(--panel-2); }
+.thread-text { min-width: 0; }
+.thread strong { display: block; font-size: 13px; font-weight: 600; line-height: 1.4; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.thread:hover { background: var(--panel-2); }
+.thread.is-active { background: var(--panel-2); box-shadow: inset 2px 0 var(--accent); }
 .thread small { display: block; color: var(--muted); font-size: 12px; line-height: 1.4; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.thread-meta { display: flex; align-items: center; gap: 6px; flex: none; color: var(--muted-2); font-size: 12px; font-variant-numeric: tabular-nums; }
+.thread-meta .dot { width: 6px; height: 6px; border-radius: var(--r-pill); background: var(--accent); }
+.thread-meta .dot[hidden] { display: none; }
 .avatar {
-  width: 32px; height: 32px; border-radius: var(--r-pill); display: grid; place-items: center;
-  font-size: 13px; font-weight: 700; color: var(--bg); background: var(--muted); flex: none;
+  width: 24px; height: 24px; border-radius: var(--r-pill); display: grid; place-items: center;
+  font-size: 12px; font-weight: 700; color: var(--bg); background: var(--muted); flex: none;
 }
 .avatar.team-avatar { background: var(--peer); color: var(--link); }
+.avatar.team-avatar svg { width: 16px; height: 16px; }
+.avatar.room-avatar { border-radius: var(--r-1); background: var(--panel-2); color: var(--ink-2); box-shadow: inset 0 0 0 1px var(--line-2); }
 .avatar.tone-0 { background: #d2a085; } .avatar.tone-1 { background: #8ebba3; }
 .avatar.tone-2 { background: #8db7cf; } .avatar.tone-3 { background: #b6a5cc; }
 .avatar.tone-4 { background: #cfa5bb; } .avatar.tone-5 { background: #c4b885; }
 .avatar.is-busy { box-shadow: 0 0 0 2px var(--accent); }
 .team-node { display: grid; gap: 2px; }
-.team-row { display: grid; grid-template-columns: 24px minmax(0, 1fr); align-items: center; gap: 2px; }
+.team-row { display: grid; grid-template-columns: 20px minmax(0, 1fr); align-items: center; gap: 2px; }
 .team-row > .thread { min-width: 0; }
 .team-toggle { border: 0; background: transparent; color: var(--muted); cursor: pointer; padding: 6px 0; border-radius: var(--r-1); font: inherit; }
 .team-toggle:hover { color: var(--ink); background: var(--panel-2); }
-.team-members { display: grid; gap: 2px; margin-left: 30px; padding-left: 8px; border-left: 1px solid var(--line); }
+.team-members { display: grid; gap: 2px; margin-left: 26px; padding-left: 8px; border-left: 1px solid var(--line); }
 .team-members[hidden] { display: none; }
-.thread.member { grid-template-columns: 26px minmax(0, 1fr); gap: 9px; padding: 6px 8px; }
-.thread.member .avatar { width: 26px; height: 26px; font-size: 11px; }
+.thread.member { grid-template-columns: 24px minmax(0, 1fr); gap: 9px; padding: 0 8px; }
+.thread.member .avatar { font-size: 11px; }
 .thread.is-disabled { opacity: .5; cursor: not-allowed; }
 .thread.is-disabled:hover { background: transparent; }
+.badge.is-shared { background: var(--panel-2); color: var(--ink-2); }
 .badge { margin-left: 6px; padding: 1px 6px; border-radius: var(--r-pill); background: var(--good-soft); color: var(--good); font-size: 10px; font-style: normal; font-weight: 600; vertical-align: middle; }
 .badge.is-off { background: var(--warn-soft); color: var(--warn); }
-.rail-heading { margin: 10px 6px 2px; font-size: 11px; letter-spacing: .08em; color: var(--muted); font-weight: 600; }
+.rail-group { display: grid; gap: 2px; align-content: start; }
+.rail-heading {
+  position: sticky; top: 0; z-index: 1; background: var(--rail); height: 28px; margin: 0;
+  display: flex; align-items: center; gap: 4px; padding: 0 2px; min-width: 0;
+  font-size: 11px; letter-spacing: .08em; color: var(--muted); font-weight: 600;
+}
+.rail-group-toggle {
+  flex: 1; min-width: 0; display: flex; align-items: center; gap: 6px; height: 28px; padding: 0 4px;
+  border: 0; background: transparent; color: inherit; font: inherit; letter-spacing: inherit; text-align: left; cursor: pointer; border-radius: var(--r-1);
+}
+.rail-group-toggle:hover { color: var(--ink); }
+.rail-group-toggle .count { font-variant-numeric: tabular-nums; }
+.rail-group-add {
+  flex: none; width: 22px; height: 22px; display: grid; place-items: center; border: 0; border-radius: var(--r-1);
+  background: transparent; color: var(--muted); font: inherit; font-size: 15px; line-height: 1; cursor: pointer;
+}
+.rail-group-add:hover { color: var(--ink); background: var(--panel-2); }
+.rail-group-add[hidden] { display: none; }
+.rail-group-body[hidden] { display: none; }
+.rail-group-body { display: grid; gap: 2px; }
 .empty-copy { color: var(--muted); text-align: center; padding: 64px 16px; }
 .rail-foot { border-top: 1px solid var(--line); padding: 12px; display: grid; gap: 10px; position: relative; }
 .workspace-row { color: var(--muted); font-size: 12px; line-height: 1.4; overflow-wrap: anywhere; }
@@ -776,26 +801,55 @@ function scheduleClock() {
 }
 const TEAM_ICON = '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><circle cx="9" cy="8" r="3"/><circle cx="17" cy="9" r="2.4"/><path d="M3 19c0-3.2 2.7-5.2 6-5.2s6 2 6 5.2"/><path d="M15.5 14.2c3 0 5.5 1.7 5.5 4.6"/></svg>';
 const COLLAPSED_TEAMS_KEY = "voxloom.workbench.collapsed-teams";
-function readCollapsedTeams() {
-  try {
-    const parsed = JSON.parse(window.localStorage.getItem(COLLAPSED_TEAMS_KEY) || "[]");
-    return Array.isArray(parsed) ? parsed.filter(function(item) { return typeof item === "string"; }) : [];
-  } catch (error) { return []; }
+const RAIL_COLLAPSED_KEY = "voxloom.workbench.rail.collapsed";
+function stringList(value) {
+  return Array.isArray(value) ? value.filter(function(item) { return typeof item === "string"; }) : [];
 }
-function writeCollapsedTeams(ids) {
-  try { window.localStorage.setItem(COLLAPSED_TEAMS_KEY, JSON.stringify(ids)); } catch (error) { /* per-viewer convenience only */ }
+// Folded rail state: { sections: [...], teams: [...] }. The pre-redesign key held a bare
+// array of team ids; it is read as "teams" until the first write under the new key.
+function readRailCollapsed() {
+  try {
+    const raw = window.localStorage.getItem(RAIL_COLLAPSED_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return { sections: stringList(parsed.sections), teams: stringList(parsed.teams) };
+    }
+    const legacy = window.localStorage.getItem(COLLAPSED_TEAMS_KEY);
+    return { sections: [], teams: legacy ? stringList(JSON.parse(legacy)) : [] };
+  } catch (error) { return { sections: [], teams: [] }; }
+}
+function writeRailCollapsed(value) {
+  try { window.localStorage.setItem(RAIL_COLLAPSED_KEY, JSON.stringify({ sections: value.sections, teams: value.teams })); } catch (error) { /* per-viewer convenience only */ }
+}
+const WEEKDAYS = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"];
+function pad2(value) { return (value < 10 ? "0" : "") + value; }
+// Right-aligned rail time: HH:mm today, 昨天, 周X within 7 days, MM-dd this year, YYYY-MM-dd otherwise.
+function formatRailTime(ms, now) {
+  if (typeof ms !== "number" || !isFinite(ms)) return "";
+  const at = new Date(ms);
+  const current = new Date(typeof now === "number" ? now : Date.now());
+  const startOf = function(date) { return new Date(date.getFullYear(), date.getMonth(), date.getDate()).getTime(); };
+  const days = Math.round((startOf(current) - startOf(at)) / 86400000);
+  if (days <= 0) return pad2(at.getHours()) + ":" + pad2(at.getMinutes());
+  if (days === 1) return "昨天";
+  if (days < 7) return WEEKDAYS[at.getDay()];
+  const monthDay = pad2(at.getMonth() + 1) + "-" + pad2(at.getDate());
+  return at.getFullYear() === current.getFullYear() ? monthDay : at.getFullYear() + "-" + monthDay;
 }
 function selectedTeam() {
   if (!state.selectedTeamId) return null;
   return (state.teams || []).find(function(item) { return item.teamId === state.selectedTeamId; }) || null;
 }
-function toggleTeam(teamId) {
-  const ids = readCollapsedTeams();
-  const index = ids.indexOf(teamId);
-  if (index >= 0) ids.splice(index, 1); else ids.push(teamId);
-  writeCollapsedTeams(ids);
+function toggleRailEntry(kind, id) {
+  const folded = readRailCollapsed();
+  const ids = folded[kind];
+  const index = ids.indexOf(id);
+  if (index >= 0) ids.splice(index, 1); else ids.push(id);
+  writeRailCollapsed(folded);
   renderThreads();
 }
+function toggleTeam(teamId) { toggleRailEntry("teams", teamId); }
+function toggleSection(section) { toggleRailEntry("sections", section); }
 // Agents that @mention chips offer for the current conversation: the selected
 // team's other openable members, otherwise every other Agent.
 function chipMates(agent) {
@@ -817,6 +871,10 @@ function snippetOf(lastMessage, busy) {
   if (busy) return "正在思考…";
   return lastMessage && lastMessage.text ? lastMessage.text : "还没有消息";
 }
+function railTimeMarkup(lastMessage) {
+  const at = lastMessage ? formatRailTime(lastMessage.occurredAt, Date.now()) : "";
+  return '<span class="thread-meta">' + (at ? '<time>' + esc(at) + '</time>' : "") + '<i class="dot" hidden></i></span>';
+}
 function memberRowMarkup(team, member, query) {
   const label = member.isCoordinator ? "协调" : (member.role || "");
   const badge = member.isCoordinator ? '<em class="badge">协调</em>' : "";
@@ -826,11 +884,59 @@ function memberRowMarkup(team, member, query) {
     const why = "无法在此打开：该成员是远程 Agent、其他帐号授权的 Agent，或已停用。";
     return '<span class="thread member is-disabled" aria-disabled="true" tabindex="0" title="' + esc(why) + '" aria-label="' +
       esc(member.displayName + (label ? "（" + label + "）" : "") + "：" + why) + '">' + avatar +
-      '<span><strong>' + esc(member.displayName) + badge + '</strong>' + role + '</span></span>';
+      '<span class="thread-text"><strong>' + esc(member.displayName) + badge + '</strong>' + role + '</span></span>';
   }
   const active = !state.selectedTeamId && member.agentId === state.selectedAgentId ? " is-active" : "";
   return '<button type="button" class="thread member' + active + '" data-agent="' + esc(member.agentId) + '">' + avatar +
-    '<span><strong>' + esc(member.displayName) + badge + '</strong>' + role + '</span></button>';
+    '<span class="thread-text"><strong>' + esc(member.displayName) + badge + '</strong>' + role + '</span></button>';
+}
+function lastAt(item) { return item.lastMessage && typeof item.lastMessage.occurredAt === "number" ? item.lastMessage.occurredAt : -1; }
+function byTitle(left, right) { return String(left.displayName || "").localeCompare(String(right.displayName || ""), "zh-Hans-CN"); }
+function byRecent(left, right) { return lastAt(right) - lastAt(left) || byTitle(left, right); }
+function roomSnippet(room) {
+  const last = room.lastMessage;
+  if (last && last.text) return (last.direction === "inbound" ? "我：" : "") + last.text;
+  return (room.members || []).length + " 位成员 · " + (room.ownerDisplayName || "");
+}
+function roomRowMarkup(room) {
+  const active = !state.selectedTeamId && room.agentId === state.selectedAgentId ? " is-active" : "";
+  return '<button type="button" class="thread room' + active + '" data-agent="' + esc(room.agentId) + '">' +
+    '<span class="avatar room-avatar" aria-hidden="true">#</span>' +
+    '<span class="thread-text"><strong>' + esc(room.displayName) + '</strong><small>' + esc(roomSnippet(room)) + '</small></span>' +
+    railTimeMarkup(room.lastMessage) + '</button>';
+}
+function agentRowMarkup(item) {
+  const active = !state.selectedTeamId && item.agentId === state.selectedAgentId ? " is-active" : "";
+  const busy = Boolean(active) && isBusy();
+  const badge = item.shared ? '<em class="badge is-shared">共享</em>' : "";
+  const sub = item.shared ? "组内共享 · " + (item.ownerDisplayName || "") : snippetOf(item.lastMessage, busy);
+  return '<button type="button" class="thread' + (item.shared ? " shared" : "") + active + '" data-agent="' + esc(item.agentId) + '">' +
+    '<span class="avatar ' + avatarClass(item.agentId) + (busy ? " is-busy" : "") + '">' + mark(item.displayName) + '</span>' +
+    '<span class="thread-text"><strong>' + esc(item.displayName) + badge + '</strong><small>' + esc(sub) + '</small></span>' +
+    railTimeMarkup(item.lastMessage) + '</button>';
+}
+function teamNodeMarkup(team, members, open) {
+  const active = team.teamId === state.selectedTeamId ? " is-active" : "";
+  const busy = Boolean(active) && isBusy();
+  const panel = "team-members-" + team.teamId;
+  const toggle = '<button type="button" class="team-toggle" data-toggle-team="' + esc(team.teamId) + '" aria-expanded="' + open +
+    '" aria-controls="' + esc(panel) + '" aria-label="' + (open ? "收起团队 " : "展开团队 ") + esc(team.name) + '"><span class="chev" aria-hidden="true">' + (open ? "▾" : "▸") + '</span></button>';
+  const disabledBadge = team.enabled ? "" : '<em class="badge is-off">已停用</em>';
+  const body = '<span class="avatar team-avatar">' + TEAM_ICON + '</span><span class="thread-text"><strong>' + esc(team.name) + disabledBadge + '</strong><small>' +
+    esc(snippetOf(team.lastMessage, busy)) + '</small></span>' + railTimeMarkup(team.lastMessage);
+  const head = team.conversationId
+    ? '<button type="button" class="thread team-open' + active + '" data-team="' + esc(team.teamId) + '" data-agent="' + esc(team.coordinatorAgentId) + '">' + body + '</button>'
+    : '<span class="thread team-open is-disabled" aria-disabled="true" tabindex="0" title="无法在此打开：团队协调人不可用。">' + body + '</span>';
+  return '<section class="team-node" data-team-node="' + esc(team.teamId) + '"><div class="team-row">' + toggle + head + '</div>' +
+    '<div class="team-members" id="' + esc(panel) + '" role="group" aria-label="' + esc(team.name + " 的成员") + '"' + (open ? "" : " hidden") + '>' +
+    members.map(function(member) { return memberRowMarkup(team, member); }).join("") + '</div></section>';
+}
+function groupMarkup(section, label, count, open, rows, action) {
+  const body = "rail-group-" + section;
+  return '<section class="rail-group" data-rail-group="' + section + '"><h3 class="rail-heading">' +
+    '<button type="button" class="rail-group-toggle" data-toggle-section="' + section + '" aria-expanded="' + open + '" aria-controls="' + body + '">' +
+    '<span class="chev" aria-hidden="true">' + (open ? "▾" : "▸") + '</span><span>' + label + '</span><span class="count">(' + count + ')</span></button>' +
+    (action || "") + '</h3><div class="rail-group-body" id="' + body + '"' + (open ? "" : " hidden") + '>' + rows + '</div></section>';
 }
 function renderThreads() {
   const query = state.filter.trim().toLowerCase();
@@ -841,47 +947,43 @@ function renderThreads() {
     if (!team.enabled) return;
     team.members.forEach(function(member) { inTeam[member.agentId] = true; });
   });
-  const collapsed = readCollapsedTeams();
-  const teamHtml = [];
+  const folded = readRailCollapsed();
+  // A search reveals every matching row, regardless of the saved folds.
+  const isOpen = function(section) { return query ? true : folded.sections.indexOf(section) < 0; };
+  const groups = [];
+  const canCreateRoom = Boolean(state.sharingAvailable && !state.operator);
+
+  const rooms = state.agents.filter(function(item) { return item.isRoom && (!query || matches(item.displayName)); }).sort(byRecent);
+  if (rooms.length || (canCreateRoom && !query)) {
+    const add = canCreateRoom ? '<button type="button" class="rail-group-add" id="room-create" aria-label="新建讨论" title="新建讨论">+</button>' : "";
+    groups.push(groupMarkup("rooms", "群聊", rooms.length, isOpen("rooms"), rooms.map(roomRowMarkup).join(""), add));
+  }
+
+  const teamRows = [];
   teams.forEach(function(team) {
     const nameHit = !query || matches(team.name);
     const members = team.members.filter(function(member) {
       return nameHit || matches(member.displayName) || matches(member.role);
     });
     if (!members.length) return;
-    // A search always reveals matching members, regardless of the saved fold.
-    const open = query ? true : collapsed.indexOf(team.teamId) < 0;
-    const active = team.teamId === state.selectedTeamId ? " is-active" : "";
-    const busy = Boolean(active) && isBusy();
-    const panel = "team-members-" + team.teamId;
-    const toggle = '<button type="button" class="team-toggle" data-toggle-team="' + esc(team.teamId) + '" aria-expanded="' + open +
-      '" aria-controls="' + esc(panel) + '" aria-label="' + (open ? "收起团队 " : "展开团队 ") + esc(team.name) + '"><span class="chev" aria-hidden="true">' + (open ? "▾" : "▸") + '</span></button>';
-    const disabledBadge = team.enabled ? "" : '<em class="badge is-off">已停用</em>';
-    const body = '<span class="avatar team-avatar">' + TEAM_ICON + '</span><span><strong>' + esc(team.name) + disabledBadge + '</strong><small>' +
-      esc(snippetOf(team.lastMessage, busy)) + '</small></span>';
-    const head = team.conversationId
-      ? '<button type="button" class="thread team-open' + active + '" data-team="' + esc(team.teamId) + '" data-agent="' + esc(team.coordinatorAgentId) + '">' + body + '</button>'
-      : '<span class="thread team-open is-disabled" aria-disabled="true" tabindex="0" title="无法在此打开：团队协调人不可用。">' + body + '</span>';
-    teamHtml.push('<section class="team-node" data-team-node="' + esc(team.teamId) + '"><div class="team-row">' + toggle + head + '</div>' +
-      '<div class="team-members" id="' + esc(panel) + '" role="group" aria-label="' + esc(team.name + " 的成员") + '"' + (open ? "" : " hidden") + '>' +
-      members.map(function(member) { return memberRowMarkup(team, member, query); }).join("") + '</div></section>');
+    teamRows.push(teamNodeMarkup(team, members, query ? true : folded.teams.indexOf(team.teamId) < 0));
   });
-  const agents = state.agents.filter(function(item) {
-    return (!query || matches(item.displayName)) && !inTeam[item.agentId];
+  if (teamRows.length) groups.push(groupMarkup("teams", "团队", teamRows.length, isOpen("teams"), teamRows.join("")));
+
+  const direct = state.agents.filter(function(item) {
+    return !item.isRoom && !inTeam[item.agentId] && (!query || matches(item.displayName));
   });
-  const agentHtml = agents.map(function(item) {
-    const active = !state.selectedTeamId && item.agentId === state.selectedAgentId ? " is-active" : "";
-    const busy = Boolean(active) && isBusy();
-    return '<button type="button" class="thread' + active + '" data-agent="' + esc(item.agentId) + '">' +
-      '<span class="avatar ' + avatarClass(item.agentId) + (busy ? " is-busy" : "") + '">' + mark(item.displayName) + '</span>' +
-      '<span><strong>' + esc(item.displayName) + '</strong><small>' + esc(item.isRoom ? "讨论群 · " + item.ownerDisplayName : item.shared ? "组内共享 · " + item.ownerDisplayName : snippetOf(item.lastMessage, busy)) + '</small></span></button>';
-  });
-  if (!teamHtml.length && !agentHtml.length) {
-    threadList.innerHTML = query ? '<p class="empty-copy">没有匹配的 Agent</p>' : '<p class="empty-copy">还没有可对话的 Agent。请在管理控制台创建。</p>';
-    return;
+  const own = direct.filter(function(item) { return !item.shared; }).sort(byRecent);
+  const shared = direct.filter(function(item) { return item.shared; }).sort(byRecent);
+  const directRows = own.concat(shared);
+  if (directRows.length) groups.push(groupMarkup("direct", "私聊", directRows.length, isOpen("direct"), directRows.map(agentRowMarkup).join("")));
+
+  if (!directRows.length && !query) {
+    groups.push('<p class="empty-copy">还没有可对话的 Agent。请在管理控制台创建。</p>');
+  } else if (!groups.length) {
+    groups.push('<p class="empty-copy">没有匹配的 Agent</p>');
   }
-  threadList.innerHTML = teamHtml.join("") +
-    (teamHtml.length && agentHtml.length ? '<h3 class="rail-heading">Agents</h3>' : "") + agentHtml.join("");
+  threadList.innerHTML = groups.join("");
 }
 function workspaceLine(agent) {
   if (agent && agent.shared) return "";
@@ -899,7 +1001,6 @@ function renderTranscript() {
   const agent = selectedAgent();
   document.querySelector("#agent-share-toggle").hidden = !(agent && !agent.shared && !state.operator && state.sharingAvailable);
   document.querySelector("#room-members-toggle").hidden = !(agent && agent.isRoom);
-  document.querySelector("#room-create").hidden = !(state.sharingAvailable && !state.operator);
   renderIdentity();
   if (!agent) {
     stageTitle.textContent = "选择一个 Agent";
@@ -1256,6 +1357,9 @@ async function logout() {
 threadList.addEventListener("click", function(event) {
   const toggle = event.target.closest("button[data-toggle-team]");
   if (toggle) { toggleTeam(toggle.dataset.toggleTeam); return; }
+  const section = event.target.closest("button[data-toggle-section]");
+  if (section) { toggleSection(section.dataset.toggleSection); return; }
+  if (event.target.closest("#room-create")) { openRoomEditor(null).catch(reportError); return; }
   const button = event.target.closest("button[data-agent]");
   if (button) openAgent(button.dataset.agent, button.dataset.team || "").catch(reportError);
 });
@@ -1300,7 +1404,6 @@ async function openRoomEditor(room) {
   document.querySelector("#room-dialog").showModal();
   if (!current) document.querySelector("#room-title").focus();
 }
-document.querySelector("#room-create").addEventListener("click", function() { openRoomEditor(null).catch(reportError); });
 document.querySelector("#room-members-toggle").addEventListener("click", function() { const agent = selectedAgent(); if (agent && agent.isRoom) openRoomEditor(agent).catch(reportError); });
 document.querySelector("#room-group").addEventListener("change", renderRoomChoices);
 document.querySelector("#room-close").addEventListener("click", function() { document.querySelector("#room-dialog").close(); });
