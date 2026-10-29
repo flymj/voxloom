@@ -2,6 +2,11 @@ import { workbenchLoopBrowserSource } from "./loop-client.ts";
 import { workbenchMarkdownBrowserSource } from "./markdown.ts";
 export { WORKBENCH_IME_JS } from "./ime/generated.ts";
 
+import type { FontName } from "./fonts.ts";
+
+/** Placeholder for the `?v=` digest of a preloaded font; `renderWorkbenchHtml` substitutes it. */
+const FONT_V = (name: FontName) => `{{font-v:${name}}}`;
+
 export const WORKBENCH_HTML = `<!doctype html>
 <html lang="zh-CN">
 <head>
@@ -16,6 +21,9 @@ export const WORKBENCH_HTML = `<!doctype html>
   <link rel="manifest" href="/manifest.webmanifest">
   <link rel="icon" href="/assets/app.svg" type="image/svg+xml">
   <link rel="apple-touch-icon" href="/assets/app.svg">
+  <link rel="preload" as="font" type="font/woff2" crossorigin href="/assets/fonts/inter-latin.var.woff2?v=${FONT_V("inter-latin.var.woff2")}">
+  <link rel="preload" as="font" type="font/woff2" crossorigin href="/assets/fonts/jetbrains-mono-latin.var.woff2?v=${FONT_V("jetbrains-mono-latin.var.woff2")}">
+  <link rel="preload" as="font" type="font/woff2" crossorigin href="/assets/fonts/noto-sans-sc-400.a.woff2?v=${FONT_V("noto-sans-sc-400.a.woff2")}">
   <link rel="stylesheet" href="/assets/workbench.css">
 </head>
 <body>
@@ -122,6 +130,11 @@ export const WORKBENCH_HTML = `<!doctype html>
 </body>
 </html>`;
 
+/** The page with each preloaded font's `?v=` filled in, so it matches the URLs in the served CSS. */
+export function renderWorkbenchHtml(versions: Record<FontName, string>): string {
+  return WORKBENCH_HTML.replace(/\{\{font-v:([^}]+)\}\}/gu, (_m, name: string) => versions[name as FontName] ?? "");
+}
+
 export const WORKBENCH_CSS = `
 /*
  * IME invariant: .shell, .stage and .composer (and every ancestor of #draft) must never get
@@ -144,7 +157,7 @@ export const WORKBENCH_CSS = `
   --shadow-pop: 0 8px 24px rgba(0,0,0,.45);
   /* shape */
   --r-1: 6px; --r-2: 10px; --r-3: 14px; --r-pill: 999px;
-  /* fonts (the @font-face declarations arrive in a later slice) */
+  /* fonts (the @font-face block is prepended by the server: see fonts.ts) */
   --sans: "Inter", "Noto Sans SC", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
   --mono: "JetBrains Mono", ui-monospace, "SF Mono", Menlo, Consolas, monospace;
   /* scale */
@@ -353,7 +366,7 @@ body { background: var(--bg); color: var(--ink); font-size: var(--fs-base); line
 .msg.is-bot, .msg.is-peer { justify-self: start; }
 .msg.is-peer { background: var(--peer); border-radius: var(--r-3); padding: 10px 14px; }
 .msg a { color: var(--link); }
-.msg code { font-family: var(--mono); background: var(--panel-2); padding: 1px 5px; border-radius: var(--r-1); font-size: 13px; }
+.msg code { font-variant-ligatures: none; font-family: var(--mono); background: var(--panel-2); padding: 1px 5px; border-radius: var(--r-1); font-size: 13px; }
 .msg .meta { color: var(--muted); font-size: 12px; margin-bottom: 4px; }
 .msg .md > :first-child { margin-top: 0; }
 .msg .md > :last-child { margin-bottom: 0; }
@@ -372,7 +385,7 @@ body { background: var(--bg); color: var(--ink); font-size: var(--fs-base); line
 .msg .md pre {
   margin: .65em 0; padding: 12px 14px; overflow-x: auto; max-width: 100%;
   background: var(--panel-2); border: 1px solid var(--line); border-radius: var(--r-2);
-  font-family: var(--mono); font-size: 13px; line-height: 1.55;
+  font-family: var(--mono); font-size: 13px; line-height: 1.55; font-variant-ligatures: none;
 }
 .msg .md pre code { background: none; padding: 0; font-size: inherit; }
 .msg .md img { max-width: 100%; height: auto; max-height: 60vh; display: block; border-radius: var(--r-2); }
@@ -381,7 +394,7 @@ body { background: var(--bg); color: var(--ink); font-size: var(--fs-base); line
   border-left: 3px solid var(--accent); color: var(--muted);
 }
 .msg .md hr { border: 0; border-top: 1px solid var(--line); margin: .9em 0; }
-.msg .md table { border-collapse: collapse; margin: .6em 0; width: max-content; max-width: 100%; display: block; overflow-x: auto; }
+.msg .md table { border-collapse: collapse; margin: .6em 0; width: max-content; max-width: 100%; display: block; overflow-x: auto; font-variant-numeric: tabular-nums; }
 .msg .md th, .msg .md td { border: 1px solid var(--line); padding: 5px 10px; }
 .msg .md th { background: var(--panel); font-weight: 650; }
 .msg .md del { color: var(--muted); }
