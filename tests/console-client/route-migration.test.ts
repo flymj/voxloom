@@ -134,7 +134,9 @@ describe("pure route contract", () => {
     expect(canonicalHash("#tasks/" + uuid + "/collab", "participant")).toBe("#tasks/" + uuid + "/collab");
     expect(canonicalHash("#tasks/" + uuid)).toBe("#tasks/" + uuid);
     for (const hash of ["#tasks/" + uuid + "/process", "#tasks/" + uuid + "/collab/x", "#tasks/" + uuid + "/collab?x=1", "#tasks/not-a-uuid/collab"]) expect(parseRoute(hash)).toEqual({ page: "not-found" });
-    expect(parseRoute("#tasks/" + uuid + "/collab", "operator")).toEqual({ page: "not-found" });
+    expect(parseRoute("#tasks/" + uuid + "/collab", "operator")).toEqual({ page: "task", id: uuid, tab: "collab" });
+    expect(parseRoute("#tasks/" + uuid, "operator")).toEqual({ page: "task", id: uuid });
+    for (const hash of ["#tasks/not-a-uuid", "#tasks/" + uuid + "/extra", "#tasks/" + uuid + "?owner=other"]) expect(parseRoute(hash, "operator")).toEqual({ page: "not-found" });
   });
   test("the plain Agent link opens the editor with validated encoded IDs and never takes new or malformed links", () => {
     for (const id of ["agent_fake_one", "Legacy.Agent-01:local", "旧 Agent+one"]) {
@@ -392,7 +394,7 @@ export const operatorMatrix: ReadonlyArray<readonly [string, string]> = [
 ];
 /** Old tenant-workspace routes with no operator destination: a recoverable not-found, never a silent reset. */
 export const operatorNotFound: readonly string[] = [
-  "#tasks", "#tasks/mine", "#personalTasks", "#tasks/" + uuid, "#account", "#home",
+  "#tasks", "#tasks/mine", "#personalTasks", "#account", "#home",
   "#personal", "#personal/accounts",
   "#health/bogus", "#access/bogus", "#bogus", "#agents/%FF", "#agents/%2f/edit",
 ];
