@@ -50,7 +50,7 @@
 
 审批方式生成可持久化的待发送草稿；只有 owner 可以批准/拒绝，批准必须匹配草稿 revision/digest，按现状重验权限。自动方式使用同一出站状态机，只省略人工批准。默认草稿 24 小时过期。关群、换身份、撤权使草稿失效。
 
-确认 owner 已回应同一触发消息时取消待发代答；只用可靠 reply/thread 关联，无法证明关联不能把 owner 任意一条群发言当成全部问题已回答。发送 ledger 至少区分 pending/awaiting_approval/sending/sent/rejected/cancelled/expired/failed/unknown。成功必须有实际 provider 成功回执；超时且可能已投递为 unknown，不自动重复发送。尽可能沿用 provider 支持的幂等键。
+确认 owner 已回应同一触发消息时取消待发代答；只用可靠 reply/thread 关联，无法证明关联不能把 owner 任意一条群发言当成全部问题已回答。发送 ledger 至少区分 pending/awaiting_approval/sending/accepted/sent/rejected/cancelled/expired/failed/unknown。成功必须有实际 provider 成功回执；超时且可能已投递为 unknown，不自动重复发送。平台明确接收但未证明送达时持久化为 accepted，展示“已提交发送，送达未确认”，同样不自动重发；不能根据无语义保证的 status 字符串猜送达。精确 read-back 有可信证据时可进一步确认，基本 accepted 状态不依赖历史轮询。尽可能沿用 provider 支持的幂等键。
 
 终态回复发送到绑定的原群，不另发私聊。第一版允许普通文本最终回复，进度和完整轨迹在个人 Console 展示；如果实现渠道进度，必须更新同一张卡、完成后隐去过程，不逐工具刷屏。
 

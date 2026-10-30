@@ -3,6 +3,7 @@ import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PersonalControlStore } from "../src/accounts/personal-tools/control-store.ts";
+import { TwinListener } from "../src/accounts/personal-tools/digital-twin/listener.ts";
 
 test("joins group and at-me events in either order exactly once, excluding other groups and self", () => {
   const path = realpathSync(mkdtempSync(join(tmpdir(), "twin-ingest-")));
@@ -72,4 +73,100 @@ test("late mention joins evicted ordinary evidence and survives reopen without d
     expect(store.ingest(identity, { type: "message", ...event }, "self")).toBeNull();
     expect(store.pendingTriggers(identity)).toHaveLength(1);
   } finally { control.close(); rmSync(path, { recursive: true, force: true }); }
+});
+
+test("listener degrades before opening a stream when self exclusion is not proven", async () => {
+  const path=realpathSync(mkdtempSync(join(tmpdir(),"twin-self-unavailable-"))), control=PersonalControlStore.open(path,{isUserEnabled:()=>true});
+  const identity={ownerAccountId:"11111111-1111-4111-8111-111111111111",organizationId:"org",subjectId:"user",generation:1};
+  try {
+    const store=control.digitalTwins(); store.saveConfig(identity.ownerAccountId,{agentId:"agent",identity},0);
+    const [candidate]=store.saveCandidates(identity,[{conversationId:"room",name:"Room"}],Date.now());
+    const [group]=store.selectGroups(identity,[candidate!.id],Date.now());store.updateGroup(identity.ownerAccountId,group!.id,{enabled:true},group!.revision);
+    store.saveConfig(identity.ownerAccountId,{agentId:"agent",identity,enabled:true},1);
+    let opens=0;
+    const port={searchGroups:async()=>({candidates:[],complete:true}),async *listen(){opens++;yield {type:"ready" as const};},send:async()=>({status:"failed" as const,reason:"unused"})};
+    const listener=new TwinListener(store,port,identity.ownerAccountId);
+    await listener.reconcile();
+    expect(listener.status()).toMatchObject({state:"degraded",reason:"self_identity_unverified"});
+    expect(opens).toBe(0); expect(store.context(identity,"room")).toEqual([]);
+    await listener.stop();
+  } finally {control.close();rmSync(path,{recursive:true,force:true});}
+});
+
+test("stop while self verification is pending cannot start a listener later",async()=>{
+  const path=realpathSync(mkdtempSync(join(tmpdir(),"twin-self-stop-"))), control=PersonalControlStore.open(path,{isUserEnabled:()=>true});
+  const identity={ownerAccountId:"11111111-1111-4111-8111-111111111111",organizationId:"org",subjectId:"user",generation:1};
+  try {
+    const store=control.digitalTwins();store.saveConfig(identity.ownerAccountId,{agentId:"agent",identity},0);
+    const [candidate]=store.saveCandidates(identity,[{conversationId:"room",name:"Room"}],Date.now());
+    const [group]=store.selectGroups(identity,[candidate!.id],Date.now());store.updateGroup(identity.ownerAccountId,group!.id,{enabled:true},group!.revision);
+    store.saveConfig(identity.ownerAccountId,{agentId:"agent",identity,enabled:true},1);
+    let release!:(value:string)=>void;const proof=new Promise<string>(resolve=>{release=resolve;});let opens=0;
+    const port={searchGroups:async()=>({candidates:[],complete:true}),async *listen(){opens++;yield {type:"ready" as const};},send:async()=>({status:"failed" as const,reason:"unused"})};
+    const listener=new TwinListener(store,port,identity.ownerAccountId,{verifiedSelf:()=>proof,isKnownSent:async()=>false});
+    const reconcile=listener.reconcile(); await Promise.resolve(); await listener.stop(); release("self"); await reconcile;
+    expect(opens).toBe(0);expect(listener.status()).toEqual({state:"stopped"});
+  } finally {control.close();rmSync(path,{recursive:true,force:true});}
+});
+
+test.each([[false,1],[true,3],[undefined,2]] as const)("listener bounds retryable=%s to %s attempts",async(retryable,want)=>{
+  const path=realpathSync(mkdtempSync(join(tmpdir(),"twin-retry-"))),control=PersonalControlStore.open(path,{isUserEnabled:()=>true});
+  const identity={ownerAccountId:"11111111-1111-4111-8111-111111111111",organizationId:"org",subjectId:"user",generation:1};
+  try {
+    const store=control.digitalTwins();store.saveConfig(identity.ownerAccountId,{agentId:"agent",identity},0);
+    const [candidate]=store.saveCandidates(identity,[{conversationId:"room",name:"Room"}],Date.now());
+    const [group]=store.selectGroups(identity,[candidate!.id],Date.now());store.updateGroup(identity.ownerAccountId,group!.id,{enabled:true},group!.revision);
+    store.saveConfig(identity.ownerAccountId,{agentId:"agent",identity,enabled:true},1);
+    let opens=0;
+    const port={searchGroups:async()=>({candidates:[],complete:true}),async *listen(){opens++;yield {type:"error" as const,reason:"provider_failure",...(retryable===undefined?{}:{retryable}),retryAfterMs:0};},send:async()=>({status:"failed" as const,reason:"unused"})};
+    const listener=new TwinListener(store,port,identity.ownerAccountId,{verifiedSelf:async()=>"self",isKnownSent:async()=>false});
+    await listener.reconcile();const deadline=Date.now()+1000;while(opens<want && Date.now()<deadline)await Bun.sleep(5);await Bun.sleep(30);
+    expect(opens).toBe(want);expect(listener.status()).toEqual({state:"degraded",reason:"provider_failure",coverage:"uncertain"});await listener.stop();
+  } finally {control.close();rmSync(path,{recursive:true,force:true});}
+});
+
+test("lifecycle drain reports uncertain subscription cleanup",async()=>{
+  const path=realpathSync(mkdtempSync(join(tmpdir(),"twin-drain-"))),control=PersonalControlStore.open(path,{isUserEnabled:()=>true});
+  const identity={ownerAccountId:"11111111-1111-4111-8111-111111111111",organizationId:"org",subjectId:"user",generation:1};
+  try {
+    const store=control.digitalTwins();store.saveConfig(identity.ownerAccountId,{agentId:"agent",identity},0);
+    const [candidate]=store.saveCandidates(identity,[{conversationId:"room",name:"Room"}],Date.now());
+    const [group]=store.selectGroups(identity,[candidate!.id],Date.now());store.updateGroup(identity.ownerAccountId,group!.id,{enabled:true},group!.revision);
+    store.saveConfig(identity.ownerAccountId,{agentId:"agent",identity,enabled:true},1);
+    const port={searchGroups:async()=>({candidates:[],complete:true}),async *listen(_identity:typeof identity,_groups:string[],signal:AbortSignal){yield {type:"ready" as const};await new Promise<void>(resolve=>signal.addEventListener("abort",()=>resolve(),{once:true}));throw Error("cleanup_pending");},send:async()=>({status:"failed" as const,reason:"unused"})};
+    const listener=new TwinListener(store,port,identity.ownerAccountId,{verifiedSelf:async()=>"self",isKnownSent:async()=>false});
+    await listener.reconcile();while(listener.status().state!=="ready")await Bun.sleep(5);
+    await expect(listener.drain(identity.ownerAccountId,"dws")).rejects.toThrow("cleanup_pending");
+    expect(listener.status()).toEqual({state:"degraded",reason:"cleanup_pending",coverage:"uncertain"});
+  } finally {control.close();rmSync(path,{recursive:true,force:true});}
+});
+
+test("a provider terminal hold is visible and does not retry",async()=>{
+  const path=realpathSync(mkdtempSync(join(tmpdir(),"twin-hold-"))),control=PersonalControlStore.open(path,{isUserEnabled:()=>true});
+  const identity={ownerAccountId:"11111111-1111-4111-8111-111111111111",organizationId:"org",subjectId:"user",generation:1};
+  try {
+    const store=control.digitalTwins();store.saveConfig(identity.ownerAccountId,{agentId:"agent",identity},0);
+    const [candidate]=store.saveCandidates(identity,[{conversationId:"room",name:"Room"}],Date.now());
+    const [group]=store.selectGroups(identity,[candidate!.id],Date.now());store.updateGroup(identity.ownerAccountId,group!.id,{enabled:true},group!.revision);
+    store.saveConfig(identity.ownerAccountId,{agentId:"agent",identity,enabled:true},1);let opens=0;
+    const port={searchGroups:async()=>({candidates:[],complete:true}),async *listen(){opens++;yield {type:"error" as const,reason:"personal_subscription_terminal_hold",retryable:false};},send:async()=>({status:"failed" as const,reason:"unused"})};
+    const listener=new TwinListener(store,port,identity.ownerAccountId,{verifiedSelf:async()=>"self",isKnownSent:async()=>false});await listener.reconcile();await Bun.sleep(20);
+    expect(opens).toBe(1);expect(listener.status()).toEqual({state:"held",reason:"personal_subscription_terminal_hold",coverage:"uncertain"});await listener.stop();
+  } finally {control.close();rmSync(path,{recursive:true,force:true});}
+});
+
+test("stop while sent-ledger lookup is pending does not ingest the late result",async()=>{
+  const path=realpathSync(mkdtempSync(join(tmpdir(),"twin-late-ledger-"))),control=PersonalControlStore.open(path,{isUserEnabled:()=>true});
+  const identity={ownerAccountId:"11111111-1111-4111-8111-111111111111",organizationId:"org",subjectId:"user",generation:1};
+  try {
+    const store=control.digitalTwins();store.saveConfig(identity.ownerAccountId,{agentId:"agent",identity},0);
+    const [candidate]=store.saveCandidates(identity,[{conversationId:"room",name:"Room"}],Date.now());
+    const [group]=store.selectGroups(identity,[candidate!.id],Date.now());store.updateGroup(identity.ownerAccountId,group!.id,{enabled:true},group!.revision);
+    store.saveConfig(identity.ownerAccountId,{agentId:"agent",identity,enabled:true},1);
+    let release!:(value:boolean)=>void,checking=false;const lookup=new Promise<boolean>(resolve=>{release=resolve;});
+    const port={searchGroups:async()=>({candidates:[],complete:true}),async *listen(){yield {type:"message" as const,conversationId:"room",messageId:"m",senderId:"other",text:"hello"};},send:async()=>({status:"failed" as const,reason:"unused"})};
+    const listener=new TwinListener(store,port,identity.ownerAccountId,{verifiedSelf:async()=>"self",isKnownSent:()=>{checking=true;return lookup;}});
+    await listener.reconcile();while(!checking)await Bun.sleep(5);const stopping=listener.stop();release(false);await stopping;
+    expect(store.context(identity,"room")).toEqual([]);
+  } finally {control.close();rmSync(path,{recursive:true,force:true});}
 });
