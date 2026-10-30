@@ -133,9 +133,10 @@ export class ManagedTwinDwsPort implements TwinDwsPort {
 
 /** Composition root supplies its durable send-ledger lookup; HTTP inputs cannot provide it. */
 export function createManagedTwinListener(store:PersonalControlStore,managed:ReturnType<typeof createManagedDwsContractHost>,owner:string,
-  isKnownSent:(identity:TwinIdentity,conversationId:string,messageId:string)=>Promise<boolean>,options:{windowMs?:number; agents?: { list(owner: string): Array<{ownerAccountId: string; agentId: string; revision: number}> }}={}):TwinListener {
+  isKnownSent:(identity:TwinIdentity,conversationId:string,messageId:string)=>Promise<boolean>,options:{windowMs?:number; agents?: { list(owner: string): Array<{ownerAccountId: string; agentId: string; revision: number}> }; observeOwnerReply?:(identity:TwinIdentity,conversationId:string,triggerMessageId:string,messageId:string)=>void}={}):TwinListener {
   let self:string|null=null;
   const port=new ManagedTwinDwsPort(store,managed,undefined,(identity,selection)=>self!==null && managed.selfMatchesSelection(identity,selection,self),options);
   return new TwinListener(store.digitalTwins(),port,owner,{verifiedSelf:async(identity,signal)=>(self=await managed.resolveSelf(identity,signal)),isKnownSent,
-    agentRevision: (id, agentId) => options.agents?.list(id).find(agent => agent.ownerAccountId === id && agent.agentId === agentId)?.revision ?? null });
+    agentRevision: (id, agentId) => options.agents?.list(id).find(agent => agent.ownerAccountId === id && agent.agentId === agentId)?.revision ?? null,
+    ...(options.observeOwnerReply ? {observeOwnerReply:options.observeOwnerReply} : {}) });
 }

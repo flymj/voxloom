@@ -1,4 +1,5 @@
 import type { TwinIdentity, TwinGroup } from "./model.ts";
+import type { TwinDeliveryAuthority } from "./model.ts";
 import type { TwinTransportRecord } from "./dws-port.ts";
 import type { TwinStore } from "./store.ts";
 
@@ -14,6 +15,8 @@ export interface TwinAdmissionPort {
   isCurrent?(taskId: string): boolean;
   isIdentityCurrent?(identity: TwinIdentity): boolean;
   currentAgent?(identity: TwinIdentity): { agentId: string; revision: number } | null;
+  /** Original immutable admission, not a reconstruction from current configuration. */
+  snapshot?(taskId: string): TwinDeliveryAuthority;
 }
 export class TwinAdmissionInvalidError extends Error {
   constructor(readonly reason: "agent_unavailable" | "agent_changed" | "identity_changed") { super(reason); }

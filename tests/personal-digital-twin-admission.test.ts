@@ -78,6 +78,7 @@ test("trusted twin admission retains the real sender and reuses the task after a
     await expect(service.admitDigitalTwinTask({ ...input, agent: { ...input.agent, ownerAccountId: "22222222-2222-4222-8222-222222222222" } })).rejects.toThrow();
     await expect(service.admitDigitalTwinTask({ ...input, group: { ...group, id: "unselected" } })).rejects.toThrow();
     expect(port.isCurrent(first.request.requestId)).toBe(true);
+    expect(port.snapshot(first.request.requestId)).toMatchObject({ identity, conversationId: "room", triggerMessageId: "m1", senderId: "external-open-id", configRevision: 2, groupRevision: group.revision, replyMode: "approval", agentId: "agent", agentRevision: 1 });
     store.saveConfig(identity.ownerAccountId, { agentId: "agent", identity, enabled: false }, 2);
     store.saveConfig(identity.ownerAccountId, { agentId: "agent", identity, enabled: true }, 3);
     expect(port.isCurrent(first.request.requestId)).toBe(false);

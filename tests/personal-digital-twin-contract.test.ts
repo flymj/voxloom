@@ -9,6 +9,7 @@ import { createPersonalCredentialDirs } from "../src/accounts/personal-tools/cre
 import { createManagedDwsContractHost, parseSelfOpenId } from "../src/accounts/personal-tools/digital-twin/managed-contract.ts";
 import { ManagedTwinDwsPort, createManagedTwinListener } from "../src/accounts/personal-tools/digital-twin/managed-port.ts";
 import { TwinService } from "../src/accounts/personal-tools/digital-twin/service.ts";
+import { TwinDelivery } from "../src/accounts/personal-tools/digital-twin/delivery.ts";
 import { removeAccountTestRoot } from "./helpers/plugin-account.ts";
 import { PluginCommandHost } from "../src/plugins/command-host.ts";
 import { PersonalProcessHost } from "../src/accounts/personal-tools/process-host.ts";
@@ -32,7 +33,7 @@ test.each(["normal", "revoked", "live-revoke", "startup-drain", "unsupported"] a
     .replace("subscribe_id=group' >&2",`subscribe_id=group' >&2; echo x >> "$HOME/windows"; ${events}; if [ -f "$HOME/burst" ]; then head -c 600000 /dev/zero; exit 0; fi; if [ -f "$HOME/failure" ]; then printf '{\\n  "error": {"operation":"event.consume.personal.subscribe", "reason":"personal_subscription_terminal_hold", "retryable":true}\\n}\\n' >&2; exit 1; fi; if [ -f "$HOME/hold" ]; then trap 'exit 0' TERM; while :; do sleep 1; done; fi`)
     .replace("subscribe_id=mention' >&2",`subscribe_id=mention' >&2; echo '${line("user_im_message_receive_at","go","other")}'`)
     .replace("echo '[event] ready event_key=user_im_message_receive_group bus_pid=1 subscribe_id=group' >&2",`if [ -f "$HOME/missing" ]; then echo '[event] ready event_count=1 bus_pid=1' >&2; else echo '[event] ready event_key=user_im_message_receive_group bus_pid=1 subscribe_id=group' >&2; fi`)
-    .replace("*) exit 8 ;; esac",`*' chat +messages-reply --conversation-id room --message-id go --text hello --idempotency-key key --yes') echo '{"contractVersion":"im.message-reply.v1","conversationId":"room","referencedMessage":{"messageId":"go","senderOpenDingTalkId":"other"},"idempotencyKey":"key","deliveryStatus":"accepted","deliveryStatusKnown":true}' ;;\n*' chat thread get') echo '{"success":true}' ;;\n*) exit 8 ;; esac`);
+    .replace("*) exit 8 ;; esac",`*' chat +messages-reply --conversation-id room --message-id go --text hello --idempotency-key key --yes') echo '{"contractVersion":"im.message-reply.v1","conversationId":"room","referencedMessage":{"messageId":"go","senderOpenDingTalkId":"other"},"idempotencyKey":"key","deliveryStatus":"accepted","deliveryStatusKnown":true}' ;;\n*' chat +messages-reply --conversation-id room --message-id go --text hello --idempotency-key '* ) while [ "$#" -gt 0 ]; do if [ "$1" = "--idempotency-key" ]; then shift; key="$1"; break; fi; shift; done; printf '{"contractVersion":"im.message-reply.v1","conversationId":"room","referencedMessage":{"messageId":"go","senderOpenDingTalkId":"other"},"idempotencyKey":"%s","deliveryStatus":"accepted","deliveryStatusKnown":true,"messageId":"out-id"}' "$key" ;;\n*' chat thread get') echo '{"success":true}' ;;\n*) exit 8 ;; esac`);
   writeFileSync(binary,scriptWithEvents); chmodSync(binary,0o700);
   const store=PersonalControlStore.open(root,{isUserEnabled:()=>true}), user="11111111-1111-4111-8111-111111111111";
   const managed=createManagedDwsContractHost(store);
@@ -76,6 +77,15 @@ test.each(["normal", "revoked", "live-revoke", "startup-drain", "unsupported"] a
       expect(group).toMatchObject({conversationId:"room",enabled:false});
       store.digitalTwins().updateGroup(user,group!.id,{enabled:true},group!.revision);
       store.digitalTwins().saveConfig(user,{agentId:"agent",identity,enabled:true},1);
+      if(mode==="live-revoke") {
+        const current=store.digitalTwins().listGroups(user).find(item=>item.id===group!.id)!;
+        const captured={identity,conversationId:"room",triggerMessageId:"go",senderId:"other",groupId:current.id,configRevision:2,groupRevision:current.revision,replyMode:current.replyMode,agentId:"agent",agentRevision:1,scopeFingerprint:current.shareScope.fingerprint};
+        const consumer={recoverActive:()=>[{identity,conversationId:"room",messageId:"go",senderId:"other",taskId:"task-delivery"}],result:async()=>({status:"completed",text:"hello"}),complete:async()=>{}};
+        const delivery=new TwinDelivery(store.digitalTwins(),consumer,{snapshot:()=>captured,isCurrent:()=>true},permits=>new ManagedTwinDwsPort(store,managed,permits));
+        const draft=await delivery.onTaskResult("task-delivery",{status:"completed",text:"hello"});
+        const sent=await delivery.decide(user,draft.id,{revision:draft.revision,digest:draft.digest,decision:"approve"});
+        expect(sent.status).toBe("accepted");expect(await delivery.isKnownSent(identity,"room","out-id")).toBe(true);await delivery.drain();
+      }
       const records=[];
       for await(const record of new ManagedTwinDwsPort(store,managed).listen(identity,["room"],new AbortController().signal)) records.push(record);
       expect(records).toContainEqual({type:"error",reason:"coverage_uncertain_stream_closed"});
