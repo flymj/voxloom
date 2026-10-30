@@ -18,9 +18,40 @@ import { Database } from "bun:sqlite";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { SkillLibrary } from "../src/skills/skill-library.ts";
+import { createHash } from "node:crypto";
+import { TwinDelivery, deliveryAuthorityFromAdmission } from "../src/accounts/personal-tools/digital-twin/delivery.ts";
 
 const cleanups: Array<() => void | Promise<void>> = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
+
+test("real completed twin run retains its result proof and approval across a service restart", async () => {
+  const world=await sharedPluginWorld(cleanups),dispatches:Array<Parameters<PersonalExecutorLink["dispatchRun"]>[0]>=[];
+  let finish!:(value:{status:"completed";resultText:string})=>void;
+  const finished=new Promise<{status:"completed";resultText:string}>(resolve=>{finish=resolve;});
+  const link:PersonalExecutorLink={isLive:()=>true,dispatchRun:async args=>{dispatches.push(args);return {runRef:"ref",runtimeRunId:"rt",taskId:"execution"};},resumeRun:async()=>({runtimeRunId:"rt",taskId:"execution"}),runStatus:async()=>({status:"completed"}),cancelRun:async()=>{},awaitRun:()=>finished,releaseRun:()=>{}};
+  const build=()=>new PersonalToolsService({platformRoot:world.root,isUserEnabled:id=>world.enabled.has(id),resolveAgent:()=>({revision:1,catalogRevision:1,actionIds:["dws.doc.search"]}),execution:{paths:world.paths,loadAgent:(_paths,ref)=>world.registry.getAgent(ref.agentId),executor:{link:()=>link,boundaryVerified:()=>true}}});
+  const control=PersonalControlStore.open(world.root,{isUserEnabled:()=>true});cleanups.push(()=>control.close());
+  let service=build();cleanups.push(()=>service.close());service.executorCallbacks();
+  const dws=control.accounts(SOURCE).find(item=>item.provider==="dws")!,identity={ownerAccountId:SOURCE,organizationId:dws.identity!.organizationId!,subjectId:dws.identity!.subjectId,generation:dws.generation},store=control.digitalTwins();
+  store.saveConfig(SOURCE,{agentId:world.agent.agentId,identity},0);store.saveConfig(SOURCE,{agentId:world.agent.agentId,identity,enabled:true},1);
+  const [candidate]=store.saveCandidates(identity,[{conversationId:"real-room",name:"Room"}],Date.now());const [selected]=store.selectGroups(identity,[candidate!.id],Date.now());store.updateGroup(SOURCE,selected!.id,{enabled:true},1);
+  const event={conversationId:"real-room",messageId:"question",senderId:"requester",text:"question"};store.ingest(identity,{type:"message",...event},"self",Date.now(),world.agent.revision);store.ingest(identity,{type:"mention",...event},"self",Date.now(),world.agent.revision);
+  const agents={list:()=>[{ownerAccountId:SOURCE,agentId:world.agent.agentId,revision:world.agent.revision}]};
+  let port=service.twinAdmissionPort(SOURCE,agents),consumer=new TwinTriggerConsumer(store,identity,port);
+  const active=await consumer.consumeNext();expect(active).not.toBeNull();await world.until(()=>dispatches.length===1);
+  await dispatches[0]!.personal!.bind({runtimeRunId:"rt",executionRunId:"execution"});finish({status:"completed",resultText:"  answer  "});
+  await world.until(()=>control.runtimeSlotPhase(SOURCE,active!.taskId)==="closed");
+  const digest=createHash("sha256").update("answer").digest("hex");
+  for(let i=0;i<400 && (await port.result(active!.taskId)).status!=="completed";i++)await Bun.sleep(10);
+  expect(port.isResultCurrent!(active!.taskId,digest)).toBe(true);
+  const first=new TwinDelivery(store,consumer,deliveryAuthorityFromAdmission(port),()=>({send:async()=>({status:"failed",reason:"unexpected"})}));
+  const draft=await first.onTaskResult(active!.taskId,{status:"completed",text:"answer"});expect(draft.status).toBe("awaiting_approval");
+  await first.drain();await consumer.drain();await service.close();
+  service=build();service.executorCallbacks();port=service.twinAdmissionPort(SOURCE,agents);consumer=new TwinTriggerConsumer(store,identity,port);let sends=0;
+  const reopened=new TwinDelivery(store,consumer,deliveryAuthorityFromAdmission(port),permits=>({send:async(identity,input)=>{if(!permits.acquire({identity,input})?.isCurrent())throw Error("denied");sends++;return {status:"accepted"};}}));
+  expect((await reopened.decide(SOURCE,draft.id,{revision:draft.revision,digest:draft.digest,decision:"approve"})).status).toBe("accepted");expect(sends).toBe(1);
+  await reopened.drain();await consumer.drain();
+});
 
 test("reconciliation starts the same persisted twin task once when the executor gate reopens", async () => {
   const world = await sharedPluginWorld(cleanups);

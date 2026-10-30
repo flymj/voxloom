@@ -81,10 +81,20 @@ test.each(["normal", "revoked", "live-revoke", "startup-drain", "unsupported"] a
         const current=store.digitalTwins().listGroups(user).find(item=>item.id===group!.id)!;
         const captured={identity,conversationId:"room",triggerMessageId:"go",senderId:"other",groupId:current.id,configRevision:2,groupRevision:current.revision,replyMode:current.replyMode,agentId:"agent",agentRevision:1,scopeFingerprint:current.shareScope.fingerprint};
         const consumer={recoverActive:()=>[{identity,conversationId:"room",messageId:"go",senderId:"other",taskId:"task-delivery"}],result:async()=>({status:"completed",text:"hello"}),complete:async()=>{}};
-        const delivery=new TwinDelivery(store.digitalTwins(),consumer,{snapshot:()=>captured,isCurrent:()=>true},permits=>new ManagedTwinDwsPort(store,managed,permits));
+        const delivery=new TwinDelivery(store.digitalTwins(),consumer,{snapshot:()=>captured,isCurrent:()=>true,isResultCurrent:()=>true},permits=>new ManagedTwinDwsPort(store,managed,permits));
         const draft=await delivery.onTaskResult("task-delivery",{status:"completed",text:"hello"});
         const sent=await delivery.decide(user,draft.id,{revision:draft.revision,digest:draft.digest,decision:"approve"});
         expect(sent.status).toBe("accepted");expect(await delivery.isKnownSent(identity,"room","out-id")).toBe(true);await delivery.drain();
+        let resultCurrent=true;
+        const pollConsumer={recoverActive:()=>[{identity,conversationId:"room",messageId:"go",senderId:"other",taskId:"task-poll"}],result:async()=>({status:"completed",text:"hello"}),complete:async()=>{}};
+        const pollDelivery=new TwinDelivery(store.digitalTwins(),pollConsumer,{snapshot:()=>captured,isCurrent:()=>true,isResultCurrent:()=>resultCurrent},permits=>new ManagedTwinDwsPort(store,managed,permits));
+        const pollDraft=await pollDelivery.onTaskResult("task-poll",{status:"completed",text:"hello"});
+        writeFileSync(join(dirs.home,"slowreply"),"1");
+        const pollSend=pollDelivery.decide(user,pollDraft.id,{revision:pollDraft.revision,digest:pollDraft.digest,decision:"approve"});
+        const sendUntil=Date.now()+3000;while(!existsSync(join(dirs.home,"replystarted")) && Date.now()<sendUntil)await Bun.sleep(10);
+        expect(existsSync(join(dirs.home,"replystarted"))).toBe(true);resultCurrent=false;
+        expect((await pollSend).status).toBe("unknown");await pollDelivery.drain();
+        unlinkSync(join(dirs.home,"slowreply"));unlinkSync(join(dirs.home,"replystarted"));
       }
       const records=[];
       for await(const record of new ManagedTwinDwsPort(store,managed).listen(identity,["room"],new AbortController().signal)) records.push(record);
