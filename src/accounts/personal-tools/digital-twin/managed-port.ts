@@ -99,7 +99,11 @@ export class ManagedTwinDwsPort implements TwinDwsPort {
     try {permit=this.sendPermits?.acquire(frozen)??null;}catch {permit=null;}
     const authorized=()=>{try{return permit?.isCurrent()===true;}catch{return false;}};
     if(!authorized()) return {status:"failed",reason:"twin_send_not_authorized"};
-    if(!await this.managed.probe(frozen.identity,signal)) return {status:"failed",reason:"twin_contract_unavailable"};
+    try {
+      if(!await this.managed.probe(frozen.identity,signal)) return {status:"failed",reason:"twin_contract_unavailable"};
+    } catch(error) {
+      return {status:"failed",reason:error instanceof Error && error.message==="cleanup_pending" ? "cleanup_pending" : "twin_contract_unavailable"};
+    }
     let claim:ReturnType<PersonalControlStore["claimProvider"]>|undefined, armed=false;
     try {
       const account=this.store.currentBinding(frozen.identity.ownerAccountId,"dws",frozen.identity.generation);
