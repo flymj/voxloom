@@ -111,6 +111,40 @@ test("reconciliation starts the same persisted twin task once when the executor 
   await consumer.drain();
 });
 
+for (const changed of [true, false]) test(changed ? "resume refreshes remote MCP metadata before dispatch and fences changed scope" : "resume refreshes unchanged remote MCP metadata and dispatches the same task once", async () => {
+  const world = await sharedPluginWorld(cleanups);
+  const options = { extraTools: [{ name: "get_quote", annotations: { readOnlyHint: true, destructiveHint: false } }] };
+  const mock = startMockMcpServer(options); cleanups.push(() => mock.stop());
+  const tenant = prepareAccountTenant(world.paths, SOURCE);
+  const config: McpServerConfig = { serverId: "quotes", label: "Quotes", url: mock.url, transport: "streamable-http", auth: { kind: "bearer" }, readOnly: false, timeoutMs: 5000, createdAt: new Date().toISOString() };
+  writeSettings(tenant.paths, { mcpServers: [config] }); CredentialStore.open(tenant.paths.credentialsFile).putMcpCredential("quotes", { kind: "bearer", accessToken: mock.accessToken });
+  const mount = createMcpMountHost({ paths: world.paths, credentials: CredentialStore.open(world.paths.credentialsFile) }); cleanups.push(() => mount.close());
+  let live = false, dispatches = 0;
+  const link: PersonalExecutorLink = { isLive: () => live, dispatchRun: async () => { dispatches++; return { runRef: "resume-ref", runtimeRunId: "runtime", taskId: "execution" }; }, resumeRun: async () => ({ runtimeRunId: "runtime", taskId: "execution" }), runStatus: async () => ({ status: "running" }), cancelRun: async () => {}, awaitRun: () => new Promise(() => {}), releaseRun: () => {} };
+  const service = new PersonalToolsService({ platformRoot: world.root, isUserEnabled: id => world.enabled.has(id), resolveAgent: () => ({ revision: 1, catalogRevision: 1, actionIds: ["dws.doc.search"] }), execution: { paths: world.paths, loadAgent: (_paths, ref) => world.registry.getAgent(ref.agentId), executor: { link: () => link, boundaryVerified: () => true }, mcp: mount } }); cleanups.push(() => service.close()); service.executorCallbacks();
+  const control = PersonalControlStore.open(world.root, { isUserEnabled: () => true }); cleanups.push(() => control.close());
+  const account = control.accounts(SOURCE).find(item => item.provider === "dws")!, identity = { ownerAccountId: SOURCE, organizationId: account.identity!.organizationId!, subjectId: account.identity!.subjectId, generation: account.generation }, store = control.digitalTwins();
+  store.saveConfig(SOURCE, { agentId: world.agent.agentId, identity }, 0); store.saveConfig(SOURCE, { agentId: world.agent.agentId, identity, enabled: true }, 1);
+  const [candidate] = store.saveCandidates(identity, [{ conversationId: "room", name: "Room" }], Date.now()); const [selected] = store.selectGroups(identity, [candidate!.id], Date.now());
+  const agents = { list: () => [{ ownerAccountId: SOURCE, agentId: world.agent.agentId, revision: world.agent.revision, kind: "local" }] }, host = service.createTwinHost(agents, world.paths, mount); cleanups.push(async () => { await host.stop(); host.close(); });
+  const plan = await host.sharePlan(SOURCE, selected!.id, { expectedRevision: 1, skills: [], plugins: [], mcp: [{ serverId: "quotes", tools: [{ name: "get_quote", level: "read" }] }] });
+  await host.confirmShare(SOURCE, selected!.id, { expectedRevision: 1, token: plan.token }); const group = store.updateGroup(SOURCE, selected!.id, { enabled: true }, 2); expect(await host.prepareForAdmission(SOURCE, group)).toBe(true);
+  const event = { conversationId: "room", messageId: "m1", senderId: "member", text: "question" }; store.ingest(identity, { type: "message", ...event }, "self", Date.now(), world.agent.revision); store.ingest(identity, { type: "mention", ...event }, "self", Date.now(), world.agent.revision);
+  const port = service.twinAdmissionPort(SOURCE, agents), consumer = new TwinTriggerConsumer(store, identity, port); const active = await consumer.consumeNext();
+  expect(active).not.toBeNull(); expect(dispatches).toBe(0); expect(store.activeForOwner(SOURCE)[0]?.taskId).toBe(active!.taskId);
+  const before = mock.rpcCalls("tools/list").length; if (changed) options.extraTools[0]!.annotations = { readOnlyHint: false, destructiveHint: true };
+  live = true; await consumer.reconcileActive(); await consumer.reconcileActive();
+  expect(mock.rpcCalls("tools/list").length).toBeGreaterThan(before);
+  if (changed) {
+    expect(dispatches).toBe(0); expect(port.isCurrent!(active!.taskId)).toBe(false);
+    expect((await port.result(active!.taskId)).status).toBe("cancelled");
+    const notice = store.noticeForTask(active!.taskId, port.snapshot!(active!.taskId), "resource_changed")!;
+    expect(notice).toMatchObject({ kind: "resource_notice", status: "awaiting_approval", authority: { triggerMessageId: "m1", senderId: "member" } }); expect(port.isNoticeCurrent!(notice)).toBe(true);
+  }
+  else { await world.until(() => dispatches === 1); expect(dispatches).toBe(1); expect(store.activeForOwner(SOURCE)[0]?.taskId).toBe(active!.taskId); }
+  await consumer.drain();
+});
+
 test("trigger admission rejects a DWS generation revoked after intake", async () => {
   const world = await sharedPluginWorld(cleanups);
   const control = PersonalControlStore.open(world.root, { isUserEnabled: () => true }); cleanups.push(() => control.close());
@@ -128,6 +162,29 @@ test("trigger admission rejects a DWS generation revoked after intake", async ()
   control.beginRevoke(SOURCE, "dws");
   await expect(world.service.admitDigitalTwinTask({ group, trigger, agent: { ownerAccountId: SOURCE, agentId: world.agent.agentId, revision: world.agent.revision } })).rejects.toThrow();
   expect(await world.service.tasks(SOURCE, 10)).toEqual([]);
+});
+
+test("drain joins a dropped run's deferred MCP cleanup and terminal persistence", async () => {
+  const world = await sharedPluginWorld(cleanups), closeGate = Promise.withResolvers<void>(), startedClose = Promise.withResolvers<void>(), runDone = Promise.withResolvers<{ status: string }>();
+  const agent = world.registry.createAgent({ displayName: "MCP agent", modelId: "fixture.model", mcpServers: ["quotes"] });
+  const link: PersonalExecutorLink = { isLive: () => true, dispatchRun: async () => ({ runRef: "drop-ref", runtimeRunId: "runtime", taskId: "execution" }), resumeRun: async () => ({ runtimeRunId: "runtime", taskId: "execution" }), runStatus: async () => ({ status: "failed" }), cancelRun: async () => {}, awaitRun: () => runDone.promise, releaseRun: () => {} };
+  const mount = { prepare: async () => ({ grant: { url: "http://127.0.0.1:1", token: "fixture", servers: [] }, close: async () => { startedClose.resolve(); await closeGate.promise; } }) };
+  const service = new PersonalToolsService({ platformRoot: world.root, isUserEnabled: () => true, resolveAgent: () => ({ revision: 1, catalogRevision: 1, actionIds: ["dws.doc.search"] }), execution: { paths: world.paths, loadAgent: (_paths, ref) => world.registry.getAgent(ref.agentId), executor: { link: () => link, boundaryVerified: () => true }, mcp: mount as never } });
+  const callbacks = service.executorCallbacks()!;
+  try {
+    const task = await service.createTask(SOURCE, { agent: { ownerAccountId: SOURCE, agentId: agent.agentId, revision: agent.revision }, input: "question", idempotencyKey: "shutdown-test" });
+    await world.until(() => service.runEventLog.owner(task.request.requestId) === SOURCE && service.runEventLog.terminal(task.request.requestId) === null);
+    await Bun.sleep(20); callbacks.onRunDropped("drop-ref"); await startedClose.promise;
+    let drained = false; const waiting = service.drain().then(() => { drained = true; }); await Bun.sleep(25);
+    expect(drained).toBe(false); expect(service.runEventLog.terminal(task.request.requestId)).toBeNull();
+    closeGate.resolve(); await waiting; expect(service.runEventLog.terminal(task.request.requestId)).not.toBeNull();
+    let stopped = false; const shutdown = service.shutdown(), repeated = service.shutdown(); expect(shutdown).toBe(repeated);
+    void shutdown.then(() => { stopped = true; }); await Bun.sleep(20); expect(stopped).toBe(false);
+    runDone.resolve({ status: "failed" }); await shutdown; expect(stopped).toBe(true);
+    service.close(); callbacks.onRunDropped("drop-ref"); service.pushRunUserEvents(task.request.requestId, {});
+    expect(await callbacks.readiness({ runRef: "drop-ref" }, "dws.doc.search")).toMatchObject({ state: "unknown", capabilityReady: false });
+    await expect(callbacks.nativeCli!({ runRef: "drop-ref" }, "dws", [], { signal: new AbortController().signal })).rejects.toThrow();
+  } finally { closeGate.resolve(); runDone.resolve({ status: "failed" }); await service.shutdown(); service.close(); }
 });
 
 test("shared MCP reaches the real mount, requires owner approval for writes, and revokes the next call", async () => {

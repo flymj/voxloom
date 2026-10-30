@@ -796,6 +796,7 @@ export async function startAdminConsole(options: {
     knownSecrets: () => opsKnownSecretValues(registry, credentials),
   });
   let closed = false;
+  let stopPromise: Promise<void> | null = null;
   let origin = "";
   let reconcileTimer: ReturnType<typeof setInterval> | null = null;
   let pumpTimer: ReturnType<typeof setInterval> | null = null;
@@ -1399,9 +1400,10 @@ export async function startAdminConsole(options: {
       origin,
       openUrl: `${origin}/#token=${encodeURIComponent(token)}`,
       token,
-      async stop() {
-        if (closed) return;
+      stop() {
+        if (stopPromise) return stopPromise;
         closed = true;
+        return stopPromise = (async () => {
         if (reconcileTimer !== null) clearInterval(reconcileTimer);
         if (pumpTimer !== null) clearInterval(pumpTimer);
         // Let an in-flight push settle before the registry closes, so a delivery is
@@ -1416,9 +1418,9 @@ export async function startAdminConsole(options: {
         await scheduleHost?.stop();
         executorLink?.stop();
         stopDedicatedLinks();
+        await personalService?.shutdown();
         await mcpMount.close().catch(() => {});
         await accountContext.a2a?.close(); // stop projecting before the service goes away: a failing poll would mark the task failed
-        await personalService?.drain().catch(() => {});
         twinHost?.close();
         personalService?.close();
         machineDirectory?.close();
@@ -1430,6 +1432,7 @@ export async function startAdminConsole(options: {
         workspaces.close();
         registry.close();
         if (twinStopError) throw twinStopError;
+        })();
       },
     };
   } catch (error) {
@@ -1442,9 +1445,9 @@ export async function startAdminConsole(options: {
     await scheduleHost?.stop();
     executorLink?.stop();
     stopDedicatedLinks();
+    await personalService?.shutdown();
     await mcpMount.close().catch(() => {});
     await accountContext.a2a?.close();
-    await personalService?.drain().catch(() => {});
     twinHost?.close();
     personalService?.close();
     machineDirectory?.close();
