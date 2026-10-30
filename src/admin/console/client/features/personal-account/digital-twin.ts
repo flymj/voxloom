@@ -19,14 +19,21 @@ export function createDigitalTwin(ctx: FeatureContext): FeaturePage {
   const node = el("section", "acct-section personal-panel"), body = el("div"), message = status();
   node.id = "personal-digital-twin"; node.append(el("h2", "", "钉钉数字分身"), note("先选择本人启用的 Agent 并保存配置，再搜索群；新配置和新群默认关闭。"), message, body);
   const owner = ctx.session.user?.userId;
-  let disposed = false, busy = false, epoch = 0, config: Config | null = null, groups: Group[] = [], drafts: Draft[] = [], candidates: Candidate[] = [], complete = true, searched = false;
+  let disposed = false, busy = false, epoch = 0, config: Config | null = null, groups: Group[] = [], drafts: Draft[] = [], candidates: Candidate[] = [], complete = true, searched = false, queryText = "", searchError = "";
   let agents: Array<{ id: string; name: string }> = [];
   let editor: { groupId: string; selection: Selection; catalog: { skills: Array<{ name: string; level: Level }>; plugins: Array<{ id: string; name: string }>; mcp: Array<{ id: string; name: string; available: boolean; tools: Array<{ name: string; level: Level; share: "read" | "write"; readOnly: boolean }> }> }; plan: { token: string; preview: string[] } | null } | null = null;
   let listener: { state: string; reason: string | null; coverage: string | null; history: Array<{ reason: string; recordedAt: number }>; resourceIssues: Array<{ groupName: string; reason: "changed" | "unavailable" }> } | null = null;
   const chosen = new Set<string>();
   function dispose() { if (disposed) return; disposed = true; epoch++; chosen.clear(); candidates = []; agents = []; drafts = []; editor = null; scrub(node); }
   function current() { if (disposed) return false; if (!ctx.isCurrent() || !owner || ctx.session.operator || ctx.session.user?.userId !== owner) { dispose(); return false; } return true; }
-  async function action(fn: () => Promise<void>) { if (!current() || busy) return; busy = true; const ticket = ++epoch; try { await fn(); if (!current() || ticket !== epoch) return; message.textContent = ""; } catch (error) { if (current() && ticket === epoch) message.textContent = error instanceof ApiError && error.code === "twin_group_limit" ? "当前身份最多选择 500 个群；请联系管理员检查群配置。" : "操作未确认，请重新读取并检查账号授权后再试。"; } finally { if (current() && ticket === epoch) { busy = false; render(); } } }
+  function failureText(error: unknown): string {
+    if (error instanceof ApiError) {
+      if (error.status === 401) return "授权已失效，请重新连接钉钉 DWS。";
+      if (error.code.startsWith("twin_") || error.code === "conflict" || error.code === "not_found" || error.code === "unavailable") return error.message;
+    }
+    return "操作未确认，请重新读取并检查账号授权后再试。";
+  }
+  async function action(fn: () => Promise<void>, sink: "page" | "search" = "page") { if (!current() || busy) return; busy = true; const ticket = ++epoch; try { await fn(); if (!current() || ticket !== epoch) return; if (sink === "search") searchError = ""; else message.textContent = ""; } catch (error) { if (current() && ticket === epoch) { const text = failureText(error); if (sink === "search") searchError = text; else message.textContent = text; } } finally { if (current() && ticket === epoch) { busy = false; render(); } } }
   async function read() {
     if (!current()) return;
     const [rawAgents, rawConfig, rawGroups, rawDrafts, rawStatus] = await Promise.all([ctx.request("/api/auth/v1/agents"), ctx.request(base + "/config"), ctx.request(base + "/groups"), ctx.request(base + "/drafts"), ctx.request(base + "/status")]);
@@ -55,13 +62,14 @@ export function createDigitalTwin(ctx: FeatureContext): FeaturePage {
     body.append(button("保存分身配置", () => void action(async () => { if (!picker.value) throw Error("missing agent"); const box = enabled.querySelector("input") as HTMLInputElement; await ctx.request(base + "/config", { method: "PATCH", body: { agentId: picker.value, enabled: box.checked, expectedRevision: config?.revision ?? 0 } }); await read(); })));
     body.append(button("连接钉钉 DWS", () => ctx.navigate("#personal/accounts/plugins/dws")));
     if (config) {
-      const query = input("twin-search", ""); body.append(field("群名称", query));
+      const query = input("twin-search", queryText); query.addEventListener("input", () => { queryText = query.value; }); body.append(field("群名称", query));
       body.append(button("搜索群", () => void action(async () => {
         const r = record(await ctx.request(base + "/group-search", { method: "POST", body: { query: query.value } }));
         if (!Array.isArray(r.candidates) || r.candidates.length > 500) throw Error("invalid candidates");
         candidates = r.candidates.map(item => { const c = record(item); return { id: uuid(c.id), name: text(c.name, 512), hint: text(c.hint, 32), expiresAt: integer(c.expiresAt) }; });
-        complete = boolean(r.complete); searched = true; chosen.clear();
-      })));
+        complete = boolean(r.complete); searched = true; chosen.clear(); searchError = "";
+      }, "search")));
+      const searchMessage = status(); searchMessage.id = "twin-search-message"; searchMessage.textContent = searchError; body.append(searchMessage);
       if (searched && !candidates.length) body.append(note("没有找到可选择的群。"));
       if (candidates.length || !complete) {
         if (!complete) body.append(note("搜索结果可能不完整，请检查钉钉权限或缩小搜索范围。"));

@@ -12,6 +12,12 @@ const ERRORS = {
   CONFLICT: { status: 409, message: "Personal control operation conflicts with current state." },
   UNAVAILABLE: { status: 503, message: "Personal control operation unavailable." },
   twin_group_limit: { status: 409, message: "Personal digital twin group limit reached." },
+  twin_contract_unavailable: { status: 503, message: "Personal digital twin DWS contract is unavailable." },
+  twin_dws_not_connected: { status: 409, message: "Personal digital twin DWS account is not connected." },
+  twin_dws_not_ready: { status: 503, message: "Personal digital twin DWS commands are not ready." },
+  twin_dws_busy: { status: 409, message: "Personal digital twin DWS is running another operation." },
+  twin_dws_authority_invalid: { status: 503, message: "Personal digital twin DWS authority is invalid." },
+  twin_dws_command_failed: { status: 503, message: "Personal digital twin DWS probe command failed." },
   /** The Agent coordinates several enabled teams and the request named none (design 2026-10-10 §4.1). */
   team_selection_required: { status: 409, message: "The Agent coordinates several teams; choose one." },
   /** The named team (or the team lookup itself) cannot be used now; never downgraded to an ordinary task. */

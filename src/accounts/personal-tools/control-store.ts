@@ -1389,7 +1389,7 @@ export class PersonalControlStore {
       if(authorize()!==true) fail("CONFLICT");
       if (this.#db.query("SELECT 1 FROM personal_provider_claims WHERE user_id=? AND provider='dws' AND released_at IS NULL AND claim_kind='ordinary'").get(userId)) throw new TwinSendBusyError();
       const claim=this.claimProvider(userId,"dws","operation");
-      const argv=["chat","+messages-reply","--conversation-id",input.conversationId,"--message-id",input.replyToMessageId,"--text",input.text,"--idempotency-key",input.idempotencyKey];
+      const argv=["chat","+messages-reply","--group",input.conversationId,"--message-id",input.replyToMessageId,"--content",input.text,"--idempotency-key",input.idempotencyKey];
       this.#claimOwner(claim).twinSend={generation,...config,conversationId:input.conversationId,senderHash:snapshotHash(input.expectedSenderId),argv,authorize};
       return claim;
     });
