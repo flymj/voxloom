@@ -1,5 +1,19 @@
 import { expect, test } from "bun:test";
-import { DwsEventDecoder } from "../src/accounts/personal-tools/digital-twin/dws-port.ts";
+import { DwsEventDecoder, parseDwsGroupSearch } from "../src/accounts/personal-tools/digital-twin/dws-port.ts";
+import { PersonalControlStore } from "../src/accounts/personal-tools/control-store.ts";
+import { installAccountTestPlugin, removeAccountTestRoot } from "./helpers/plugin-account.ts";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, realpathSync, unlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createHash, randomUUID } from "node:crypto";
+import { bootstrapBuiltinPlugins } from "../src/plugins/builtin-packages.ts";
+import { createPersonalCredentialDirs } from "../src/accounts/personal-tools/credential-dirs.ts";
+import { PluginCommandHost } from "../src/plugins/command-host.ts";
+import { createDwsProviderRuntime } from "../src/accounts/personal-tools/provider-runtime.ts";
+import { createNativeCliHost } from "../src/accounts/personal-tools/native-cli-host.ts";
+import { pluginRunScope } from "./helpers/plugin-run.ts";
+import { PluginAccountHost } from "../src/plugins/account-host.ts";
+import { PersonalProcessHost } from "../src/accounts/personal-tools/process-host.ts";
 
 test("fragmented event lines recover after malformed input and ready is distinct from subscription", () => {
   const decoder = new DwsEventDecoder();
@@ -10,8 +24,134 @@ test("fragmented event lines recover after malformed input and ready is distinct
   expect(decoder.stdout("llo\"}\n")).toEqual([{ type: "message", conversationId: "room", messageId: "m", senderId: "u", text: "hello" }]);
 });
 
+test("the captured executable runs in a private profile and SIGTERM closes its stream", async () => {
+  const root=realpathSync(mkdtempSync(join(tmpdir(),"twin-child-")));
+  const binary=join(root,"dws-fixture");
+  const script=`#!/bin/sh\ncase " $* " in *' event stop s --yes '*) if [ -f "$HOME/stopfail" ]; then exit 7; fi; echo 'cancelled personal subscription s; personal bus still running'; exit 0 ;; *' event consume '*) ;; *) echo '{"success":true}'; exit 0 ;; esac\nprintf '%s\\n' "$*" > "$HOME/argv"\ntrap 'echo terminated > "$HOME/terminated"; exit 0' TERM\nif [ -f "$HOME/burst" ]; then head -c 120000 /dev/zero; fi\nprintf '[event] ready event_key=user_im_message_receive_group bus_pid=1 subscribe_id=s\\n' >&2\nwhile :; do sleep 1; done\n`;
+  writeFileSync(binary,script); chmodSync(binary,0o700);
+  const store=PersonalControlStore.open(root,{isUserEnabled:()=>true});
+  const host=new PluginCommandHost(store,{verifyTwinContract:()=>true}); const controller=new AbortController();
+  const user="11111111-1111-4111-8111-111111111111";
+  try {
+    bootstrapBuiltinPlugins(store,{VOXLOOM_DWS_BINARY:binary,VOXLOOM_DWS_SHA256:createHash("sha256").update(script).digest("hex")});
+    store.installations().setInstalled(user,"dws",{installed:true,expectedRevision:0,idempotencyKey:randomUUID()});
+    const auth=store.claimProvider(user,"dws","auth"); const {generation}=store.beginCandidate(auth,"login");
+    const principal={subjectId:"person",organizationId:"org",displayName:"Alice"};
+    store.activateCandidate(auth,"login",generation,principal,[{id:"dws",ready:true,reason:null}]); store.releaseClaim(auth);
+    const dirs=createPersonalCredentialDirs(root).ensureGenerationDir(user,"dws",generation);
+    const identity={ownerAccountId:user,organizationId:"org",subjectId:"person",generation}; const twins=store.digitalTwins();
+    twins.saveConfig(user,{agentId:"agent",identity},0);
+    const candidates=twins.saveCandidates(identity,[{conversationId:"room",name:"Room"}],Date.now());
+    const [group]=twins.selectGroups(identity,[candidates[0]!.id],Date.now()); twins.updateGroup(user,group!.id,{enabled:true},group!.revision);
+    twins.saveConfig(user,{agentId:"agent",identity,enabled:true},1);
+    const stream=store.claimTwinStream(user,generation); const claim=stream.groups[0]!.claim; const capture=store.claimPluginResources(claim)!;
+    await expect(new PluginCommandHost(store).prepare({userId:user,pluginId:"dws",generation,claim,selection:capture.selection,config:{...capture.config},identity:principal,purpose:"twin_stream",signal:controller.signal,deadline:Date.now()+10_000,argv:["event","consume","user_im_message_receive_group","--group","room","--flatten"]})).rejects.toThrow("twin_contract_unavailable");
+    const launch=await host.prepare({userId:user,pluginId:"dws",generation,claim,selection:capture.selection,config:{...capture.config},identity:principal,purpose:"twin_stream",signal:controller.signal,deadline:Date.now()+10_000,argv:["event","consume","user_im_message_receive_group","--group","room","--flatten"]});
+    let ready=false;
+    const running=host.runPrepared(launch,()=>store.armTwinStream(claim,generation),(_stream,chunk)=>{if(chunk.includes("[event] ready")) ready=true;});
+    const deadline=Date.now()+5000; while(!ready && Date.now()<deadline) await Bun.sleep(10);
+    expect(ready).toBe(true);
+    store.recordTwinSubscription(claim,"s");
+    expect(readFileSync(join(dirs.home,"argv"),"utf8")).toContain("--profile org:person event consume user_im_message_receive_group --group room --flatten");
+    const runtime=createDwsProviderRuntime({platformRoot:root,store,env:{VOXLOOM_DWS_BINARY:binary,VOXLOOM_DWS_SHA256:createHash("sha256").update(script).digest("hex")}});
+    try {
+      const generic=await createNativeCliHost({store,runtime}).execute({userId:user,cli:"dws",argv:["chat","thread","get"],signal:new AbortController().signal,deadlineAt:Date.now()+5000,runTag:`native-${randomUUID()}`,runScope:pluginRunScope(store,user)});
+      expect(generic.status).toBe("completed"); expect(generic.stdout).toContain('"success":true');
+    } finally { await runtime.shutdown(); }
+    const search=store.claimTwinSearch(user,generation,"project"); const searchCapture=store.claimPluginResources(search)!;
+    const searchLaunch=await host.prepare({userId:user,pluginId:"dws",generation,claim:search,selection:searchCapture.selection,config:{...searchCapture.config},identity:principal,purpose:"twin_search",signal:new AbortController().signal,deadline:Date.now()+5000,argv:["chat","+chat-search","--query","project","--page-all","--page-limit","10","-f","json"]});
+    const searchResult=await host.runPrepared(searchLaunch,()=>store.armTwinSearch(search,generation));
+    expect(searchResult.cleanup).toBe("confirmed"); expect(searchResult.stdout).toContain('"success":true');
+    store.releaseClaim(search);
+    const lifecycle=new PluginAccountHost(store,{dirs:createPersonalCredentialDirs(root),processHost:new PersonalProcessHost({store,assertReady:()=>{}}),commandHost:host,
+      drainTwinStreams:async()=>{
+        controller.abort(); await running;
+        expect(()=>store.releaseTwinStream(stream)).toThrow();
+        writeFileSync(join(dirs.home,"stopfail"),"yes");
+        const failedStop=await host.prepare({userId:user,pluginId:"dws",generation,claim,selection:capture.selection,config:{...capture.config},identity:principal,purpose:"twin_stop",signal:new AbortController().signal,deadline:Date.now()+5000,argv:["event","stop","s"]});
+        const failure=await host.runPrepared(failedStop,()=>store.armTwinStop(claim,generation));
+        expect(failure.publicError).toBe("STREAM_CLEANUP_UNVERIFIED"); expect(()=>store.releaseTwinStream(stream)).toThrow();
+        unlinkSync(join(dirs.home,"stopfail"));
+        const stop=await host.prepare({userId:user,pluginId:"dws",generation,claim,selection:capture.selection,config:{...capture.config},identity:principal,purpose:"twin_stop",signal:new AbortController().signal,deadline:Date.now()+5000,argv:["event","stop","s"]});
+        const stopped=await host.runPrepared(stop,()=>store.armTwinStop(claim,generation));
+        expect(stopped.cleanup).toBe("confirmed"); expect(stopped.returncode).toBe(0);
+        store.releaseTwinStream(stream);
+      }});
+    await lifecycle.check(user,"dws");
+    const result=await running;
+    expect(result.cleanup).toBe("confirmed"); expect(existsSync(join(dirs.home,"terminated"))).toBe(true);
+    writeFileSync(join(dirs.home,"burst"),"yes");
+    const saturated=store.claimTwinStream(user,generation), saturatedClaim=saturated.groups[0]!.claim, saturatedCapture=store.claimPluginResources(saturatedClaim)!;
+    const saturatedLaunch=await host.prepare({userId:user,pluginId:"dws",generation,claim:saturatedClaim,selection:saturatedCapture.selection,config:{...saturatedCapture.config},identity:principal,purpose:"twin_stream",signal:new AbortController().signal,deadline:Date.now()+3000,argv:["event","consume","user_im_message_receive_group","--group","room","--flatten"]});
+    const saturatedResult=await host.runPrepared(saturatedLaunch,()=>store.armTwinStream(saturatedClaim,generation),()=>{});
+    expect(saturatedResult.publicError).toBe("STREAM_OUTPUT_SATURATED");
+    expect(saturatedResult.cleanup).toBe("confirmed");
+    expect(()=>store.releaseTwinStream(saturated)).toThrow();
+  } finally { controller.abort(); await host.shutdown(); store.close(); removeAccountTestRoot(root); }
+});
+
 test("at-me uses the provider event type and stable identifiers, not text", () => {
   const decoder = new DwsEventDecoder();
   expect(decoder.stdout(JSON.stringify({ type: "user_im_message_receive_at", conversation_id: "room", message_id: "m", sender_open_dingtalk_id: "u", content: "hello" }) + "\n"))
     .toEqual([{ type: "mention", conversationId: "room", messageId: "m", senderId: "u", text: "hello" }]);
+});
+
+test("search preserves source-documented partial candidates on a pagination failure", () => {
+  const fixture={query:"project",count:2,chats:[{openConversationId:"room-1",name:"Team"},{openConversationId:"room-2",name:"Team"}],pagesFetched:1,paginationKnown:true,complete:false,hasMore:true,nextCursor:"next",stopReason:"page_failed",truncatedByPageLimit:false,failedCount:1,failures:[{reason:"unavailable"}],partial:true,requestedPageSize:20,effectivePageSize:20};
+  expect(parseDwsGroupSearch(JSON.stringify(fixture), 1)).toEqual({candidates:[{conversationId:"room-1",name:"Team"},{conversationId:"room-2",name:"Team"}],complete:false});
+  expect(()=>parseDwsGroupSearch(JSON.stringify({...fixture,chats:[{id:"guessed",name:"Team"}]}),1)).toThrow();
+  expect(()=>parseDwsGroupSearch(JSON.stringify({...fixture,complete:true}),1)).toThrow();
+});
+
+test("a stream survives short-operation fences but prevents another stream and lifecycle mutation until positively closed", () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "twin-stream-")));
+  const store = PersonalControlStore.open(root, { isUserEnabled: () => true });
+  const other = PersonalControlStore.open(root, { isUserEnabled: () => true });
+  const user = "11111111-1111-4111-8111-111111111111";
+  try {
+    installAccountTestPlugin(store, user, "dws");
+    const auth = store.claimProvider(user, "dws", "auth");
+    const { generation } = store.beginCandidate(auth, "login");
+    store.activateCandidate(auth, "login", generation, { subjectId: "person", organizationId: "org", displayName: "Alice" }, [{ id: "dws", ready: true, reason: null }]);
+    store.releaseClaim(auth);
+    const identity = { ownerAccountId: user, organizationId: "org", subjectId: "person", generation };
+    const twins = store.digitalTwins();
+    twins.saveConfig(user, { agentId: "agent", identity }, 0);
+    const candidates = twins.saveCandidates(identity, [{ conversationId: "room-a", name: "A" }, { conversationId: "room-b", name: "B" }], Date.now());
+    const groups = twins.selectGroups(identity, candidates.map(c => c.id), Date.now());
+    for (const group of groups) twins.updateGroup(user, group.id, { enabled: true }, group.revision);
+    twins.saveConfig(user, { agentId: "agent", identity, enabled: true }, 1);
+    const existingOperation = other.claimProvider(user, "dws", "operation");
+    const stream = store.claimTwinStream(user, generation);
+    other.releaseClaim(existingOperation);
+    expect(other.inspectProviderClaim(user, "dws")).toBeNull();
+    expect(() => store.armHealth(stream.mention, generation)).toThrow();
+    expect(() => store.assertPluginLaunch(stream.mention, user, "dws", generation, "health")).toThrow();
+    expect(stream.groups.map(g => g.conversationId).sort()).toEqual(["room-a", "room-b"]);
+    const intent = store.armTwinStream(stream.groups[0]!.claim, generation);
+    const second = store.armTwinStream(stream.groups[1]!.claim, generation);
+    const mention = store.armTwinStream(stream.mention, generation);
+    store.startClaimedProcess(intent, randomUUID);
+    store.startClaimedProcess(second, randomUUID);
+    store.startClaimedProcess(mention, randomUUID);
+    store.recordTwinSubscription(stream.groups[0]!.claim,"sub-a");
+    expect(()=>store.recordTwinSubscription(stream.groups[1]!.claim,"sub-a")).toThrow();
+    expect(store.readClaimAuthority(intent)).toBe("allowed");
+    expect(() => other.claimTwinStream(user, generation)).toThrow();
+    expect(() => other.claimProvider(user, "dws", "auth")).toThrow();
+    const operation = other.claimProvider(user, "dws", "operation");
+    expect(store.readClaimAuthority(intent)).toBe("allowed");
+    other.releaseClaim(operation);
+    const revoke = other.beginRevoke(user, "dws");
+    expect(store.readClaimAuthority(intent)).toBe("cancel");
+    expect(() => other.finishRevoke(user, "dws", revoke.generation)).toThrow();
+    expect(() => store.releaseTwinStream(stream)).toThrow();
+    store.acknowledgeClaimClosed(intent);
+    expect(() => store.releaseTwinStream(stream)).toThrow();
+    store.acknowledgeClaimClosed(mention);
+    expect(() => store.releaseTwinStream(stream)).toThrow();
+    store.acknowledgeClaimClosed(second);
+    expect(() => store.releaseTwinStream(stream)).toThrow();
+    expect(() => other.finishRevoke(user, "dws", revoke.generation)).toThrow();
+  } finally { store.close(); other.close(); removeAccountTestRoot(root); }
 });

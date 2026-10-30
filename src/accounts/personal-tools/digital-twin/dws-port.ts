@@ -5,11 +5,32 @@ export type TwinTransportRecord = { type: "ready" } | { type: "error"; reason: s
   type: "message" | "mention"; conversationId: string; messageId: string; senderId: string; text: string;
   senderName?: string; replyToMessageId?: string;
 };
-export type TwinSendReceipt = { status: "sent"; messageId: string } | { status: "failed" | "unknown"; reason: string };
+export type TwinSendReceipt = { status: "sent"; messageId?: string } | { status: "failed" | "unknown"; reason: string };
 export interface TwinDwsPort {
   searchGroups(identity: TwinIdentity, query: string, signal: AbortSignal): Promise<{ candidates: TwinGroupCandidate[]; complete: boolean }>;
   listen(identity: TwinIdentity, groupIds: string[], signal: AbortSignal): AsyncIterable<TwinTransportRecord>;
   send(identity: TwinIdentity, input: { conversationId: string; replyToMessageId: string; text: string; idempotencyKey: string }, signal: AbortSignal): Promise<TwinSendReceipt>;
+}
+
+/** Fixed 70323e1 public shortcut projection; callers must first verify the managed contract. */
+export function parseDwsGroupSearch(stdout: string, returncode: number): {candidates:TwinGroupCandidate[];complete:boolean} {
+  if(typeof stdout!=="string" || Buffer.byteLength(stdout)>1_048_576 || !Number.isSafeInteger(returncode)) throw Error("dws_search_unsupported");
+  let value: unknown; try { value=JSON.parse(stdout); } catch { throw Error("dws_search_unsupported"); }
+  if(!value || typeof value!=="object" || Array.isArray(value)) throw Error("dws_search_unsupported");
+  const result=value as Record<string,unknown>;
+  if(!Array.isArray(result.chats) || result.chats.length>500 || !Number.isSafeInteger(result.count) || result.count!==result.chats.length
+    || typeof result.complete!=="boolean" || typeof result.hasMore!=="boolean" || typeof result.partial!=="boolean"
+    || !Number.isSafeInteger(result.failedCount) || !Array.isArray(result.failures) || result.failedCount!==result.failures.length
+    || (result.complete && (result.hasMore || result.partial || result.failures.length!==0))
+    || (returncode!==0 && (result.complete || !result.partial || result.failures.length===0))) throw Error("dws_search_unsupported");
+  const seen=new Set<string>(); const candidates:TwinGroupCandidate[]=[];
+  for(const item of result.chats) {
+    if(!item || typeof item!=="object" || Array.isArray(item)) throw Error("dws_search_unsupported");
+    const group=item as Record<string,unknown>, id=group.openConversationId, name=group.name;
+    if(typeof id!=="string" || !id.trim() || id.length>512 || typeof name!=="string" || !name.trim() || name.length>512 || seen.has(id)) throw Error("dws_search_unsupported");
+    seen.add(id); candidates.push({conversationId:id,name});
+  }
+  return {candidates,complete:result.complete};
 }
 
 /** Decoder for the documented flattened consume contract. A bad or oversized line is discarded in isolation. */
