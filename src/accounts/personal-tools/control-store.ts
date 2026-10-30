@@ -1,4 +1,5 @@
 import { LoopStore } from "../../loops/store.ts";
+import { TWIN_SCHEMA, TwinStore } from "./digital-twin/store.ts";
 import { publicConversationSchema, type PublicConversation } from "./channel-public-context.ts";
 import { installationRunContextSchema, type InstallationRunContext } from "../../conversations/run-policy.ts";
 import { PLUGIN_PREPARATIONS_SCHEMA, PLUGIN_SNAPSHOTS_SCHEMA, PluginSnapshotStore } from "./plugin-snapshots.ts";
@@ -424,7 +425,8 @@ function migrateScheduleSources(db: Database): void {
   }
   db.exec("PRAGMA user_version=26;");
 }
-const SCHEMA = SCHEMA_V25.replace("PRAGMA user_version=25;", SCHEDULE_EXECUTION_SOURCE_SCHEMA + "PRAGMA user_version=26;");
+export const SCHEMA_V26 = SCHEMA_V25.replace("PRAGMA user_version=25;", SCHEDULE_EXECUTION_SOURCE_SCHEMA + "PRAGMA user_version=26;");
+const SCHEMA = SCHEMA_V26.replace("PRAGMA user_version=26;", TWIN_SCHEMA + "PRAGMA user_version=27;");
 
 /** Rebuild the complete FK closure with enforcement continuously enabled. Leaf-first removal,
  * parent-first restore preserves every request/approval/claim/intent column and named object. */
@@ -588,7 +590,7 @@ function openControlDatabase(platformRoot: string, expireAuth: boolean): Databas
     const database = db;
     database.transaction(() => {
       const version = database.query<{ user_version: number }, []>("PRAGMA user_version").get()?.user_version;
-      if (version !== 0 && version !== 4 && version !== 5 && version !== 6 && version !== 7 && version !== 8 && version !== 9 && version !== 10 && version !== 11 && version !== 12 && version !== 13 && version !== 14 && version !== 15 && version !== 16 && version !== 17 && version !== 18 && version !== 19 && version !== 20 && version !== 21 && version !== 22 && version !== 23 && version !== 24 && version !== 25 && version !== 26) fail("UNAVAILABLE");
+      if (version !== 0 && (version === undefined || version < 4 || version > 27)) fail("UNAVAILABLE");
       if (version === 4) database.exec(MIGRATE_V4_TO_V5);
       if (version === 4 || version === 5) database.exec(MIGRATE_V5_TO_V6);
       if (version >= 4 && version <= 6) database.exec(MIGRATE_V6_TO_V7);
@@ -611,6 +613,7 @@ function openControlDatabase(platformRoot: string, expireAuth: boolean): Databas
       if (version >= 4 && version <= 23) migrateRequesterColumn(database);
       if (version >= 4 && version <= 24) migrateScheduleDelivery(database);
       if (version >= 4 && version <= 25) migrateScheduleSources(database);
+      if (version >= 4 && version <= 26) database.exec(TWIN_SCHEMA + "PRAGMA user_version=27;");
       if (version === 0) {
         if (database.query("SELECT name FROM sqlite_master WHERE name NOT GLOB 'sqlite_*'").get()) fail("UNAVAILABLE");
         database.exec(SCHEMA);
@@ -724,9 +727,9 @@ export class PersonalControlStore {
         let version: number | undefined;
         try { version = db.query<{ user_version: number }, []>("PRAGMA user_version").get()?.user_version; } // takes a SHARED lock
         catch { throw new PersonalRecoveryError("STORE_BUSY"); }
-        if (version !== undefined && version >= 4 && version < 26) throw new PersonalRecoveryError("STORE_NEEDS_MIGRATION");
+        if (version !== undefined && version >= 4 && version < 27) throw new PersonalRecoveryError("STORE_NEEDS_MIGRATION");
         if (version === 0) throw new PersonalRecoveryError("NOTHING_TO_RECOVER"); // empty file: a real open would only create the schema
-        if (version !== 26) fail("UNAVAILABLE");
+        if (version !== 27) fail("UNAVAILABLE");
         return new PersonalControlStore(db, () => true, true);
       } catch (error) {
         try { db?.close(); } catch { /* Keep cleanup details out of errors. */ }
@@ -745,6 +748,10 @@ export class PersonalControlStore {
       if (this.#closed || this.#readOnly) fail("UNAVAILABLE");
       return this.#plugins ??= new PluginRegistryStore(this.platformRoot,this.#db);
     });
+  }
+  digitalTwins(): TwinStore {
+    if (this.#closed || this.#readOnly) fail("UNAVAILABLE");
+    return new TwinStore(this.#db, this.#isUserEnabled);
   }
   /** Recovery repairs reference facts and reports exact missing assets, never runtime ownership. */
   recoverPluginReferences():{missing:PluginResourceSelection[];retained:number} {
