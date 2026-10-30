@@ -14,23 +14,30 @@ export class TwinListener {
   private state:TwinListenerStatus={state:"stopped"};
   private controller:AbortController|undefined;
   private task:Promise<void>|undefined;
+  private startup:Promise<string|null|undefined>|undefined;
   private epoch=0;
   private cleanupPending=false;
   constructor(private readonly store:TwinStore,private readonly port:TwinDwsPort,private readonly owner:string,private readonly evidence?:TwinSelfEvidence) {}
   status():TwinListenerStatus {return {...this.state};}
   async reconcile():Promise<void> {
-    const epoch=++this.epoch, previous=this.controller, pending=this.task;
-    previous?.abort();await pending;
+    const epoch=++this.epoch, previous=this.controller, pending=this.task, previousStartup=this.startup;
+    previous?.abort();await Promise.allSettled([pending,previousStartup]);
     if(epoch!==this.epoch) return;
     if(this.cleanupPending) {this.state={state:"degraded",reason:"cleanup_pending",coverage:"uncertain"};throw Error("cleanup_pending");}
-    this.controller=undefined;this.task=undefined;this.state={state:"stopped"};
+    this.controller=undefined;this.task=undefined;this.startup=undefined;this.state={state:"stopped"};
     const config=this.store.getConfig(this.owner);
     if(!config?.enabled) return;
     const groups=this.store.listGroups(this.owner).filter(g=>g.enabled && JSON.stringify(g.identity)===JSON.stringify(config.identity));
     if(!groups.length) {this.state={state:"degraded",reason:"no_enabled_groups"};return;}
     const controller=new AbortController();this.controller=controller;
-    const self=await this.evidence?.verifiedSelf(config.identity,controller.signal);
+    const startup=Promise.resolve().then(()=>this.evidence?.verifiedSelf(config.identity,controller.signal)).catch(error=>{
+      if(error instanceof Error && error.message==="cleanup_pending")this.cleanupPending=true;
+      return null;
+    });
+    this.startup=startup;const self=await startup;
+    if(this.startup===startup)this.startup=undefined;
     if(epoch!==this.epoch || controller.signal.aborted) return;
+    if(this.cleanupPending){this.state={state:"degraded",reason:"cleanup_pending",coverage:"uncertain"};return;}
     if(JSON.stringify(this.store.getConfig(this.owner))!==JSON.stringify(config) || JSON.stringify(this.store.listGroups(this.owner).filter(g=>g.enabled && JSON.stringify(g.identity)===JSON.stringify(config.identity)))!==JSON.stringify(groups)) {this.state={state:"degraded",reason:"selection_changed"};return;}
     if(!self || !this.evidence) {this.state={state:"degraded",reason:"self_identity_unverified"};return;}
     this.state={state:"connecting",coverage:"uncertain"};
@@ -68,7 +75,7 @@ export class TwinListener {
       if(!signal.aborted)this.state={state:"connecting",coverage:"uncertain"};
     }
   }
-  async stop():Promise<void> {const epoch=++this.epoch,controller=this.controller,task=this.task;controller?.abort();await task;if(epoch!==this.epoch)return;this.controller=undefined;this.task=undefined;if(this.cleanupPending){this.state={state:"degraded",reason:"cleanup_pending",coverage:"uncertain"};throw Error("cleanup_pending");}this.state={state:"stopped"};}
+  async stop():Promise<void> {const epoch=++this.epoch,controller=this.controller,task=this.task,startup=this.startup;controller?.abort();await Promise.allSettled([task,startup]);if(epoch!==this.epoch)return;this.controller=undefined;this.task=undefined;this.startup=undefined;if(this.cleanupPending){this.state={state:"degraded",reason:"cleanup_pending",coverage:"uncertain"};throw Error("cleanup_pending");}this.state={state:"stopped"};}
   /** Account-host lifecycle hook. It drains the only owner before credential mutation. */
   async drain(user:string,plugin:string):Promise<void> {if(user===this.owner && plugin==="dws")await this.stop();}
 }

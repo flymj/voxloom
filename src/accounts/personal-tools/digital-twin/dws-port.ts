@@ -6,10 +6,12 @@ export type TwinTransportRecord = { type: "ready"; eventKey?: string; subscripti
   senderName?: string; replyToMessageId?: string;
 };
 export type TwinSendReceipt = { status: "sent"; messageId?: string } | { status: "accepted"; messageId?: string } | { status: "failed" | "unknown"; reason: string };
+/** expectedSenderId comes from the verified triggering message, never from a client-supplied alias. */
+export interface TwinSendInput { conversationId:string; replyToMessageId:string; expectedSenderId:string; text:string; idempotencyKey:string }
 export interface TwinDwsPort {
   searchGroups(identity: TwinIdentity, query: string, signal: AbortSignal): Promise<{ candidates: TwinGroupCandidate[]; complete: boolean }>;
   listen(identity: TwinIdentity, groupIds: string[], signal: AbortSignal): AsyncIterable<TwinTransportRecord>;
-  send(identity: TwinIdentity, input: { conversationId: string; replyToMessageId: string; text: string; idempotencyKey: string }, signal: AbortSignal): Promise<TwinSendReceipt>;
+  send(identity: TwinIdentity, input: TwinSendInput, signal: AbortSignal): Promise<TwinSendReceipt>;
 }
 /** Each child may deliver only its own group or the selected groups' at-me records. */
 export function matchesDwsEventSlot(record:Extract<TwinTransportRecord,{type:"message"|"mention"}>,group:string|null,selected:readonly string[]):boolean {

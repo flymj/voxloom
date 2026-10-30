@@ -80,7 +80,7 @@ export function createManagedDwsContractHost(store: PersonalControlStore) {
       if(!accepts(outputs)) return false;
       verified.add(key); return true;
     } catch { return false; }
-    finally {if(claim) try {store.releaseClaim(claim);} catch {/* Uncertain process closure retains the claim. */}}
+    finally {if(claim) try {store.releaseClaim(claim);} catch {throw Error("cleanup_pending");}}
   }
   async function resolveSelf(identity:TwinIdentity,signal:AbortSignal):Promise<string|null> {
     if(!await probe(identity,signal)) return null;
@@ -101,7 +101,7 @@ export function createManagedDwsContractHost(store: PersonalControlStore) {
       if(openId) selfCache.set(key,openId);
       return openId;
     } catch {return null;}
-    finally {if(claim) try {store.releaseClaim(claim);} catch {/* Uncertain closure retains the claim. */}}
+    finally {if(claim) try {store.releaseClaim(claim);} catch {throw Error("cleanup_pending");}}
   }
   function selfMatchesSelection(identity:TwinIdentity,selection:PluginResourceSelection,openId:string):boolean {
     return selfCache.get(cacheKey(selection,identity.ownerAccountId,identity.generation,identity.organizationId,identity.subjectId))===openId;

@@ -15,6 +15,7 @@ import { pluginRunScope } from "./helpers/plugin-run.ts";
 import { PluginAccountHost } from "../src/plugins/account-host.ts";
 import { PersonalProcessHost } from "../src/accounts/personal-tools/process-host.ts";
 import { agentRun } from "@aerie/agent-core";
+import { createManagedDwsContractHost } from "../src/accounts/personal-tools/digital-twin/managed-contract.ts";
 
 test("fragmented event lines recover after malformed input and ready is distinct from subscription", () => {
   const decoder = new DwsEventDecoder();
@@ -225,4 +226,22 @@ test("a stream survives short-operation fences but prevents another stream and l
     expect(() => store.releaseTwinStream(stream)).toThrow();
     expect(() => other.finishRevoke(user, "dws", revoke.generation)).toThrow();
   } finally { store.close(); other.close(); removeAccountTestRoot(root); }
+});
+
+test("an owner abandoned before any arm is fenced and released after reopen",async()=>{
+  const root=realpathSync(mkdtempSync(join(tmpdir(),"twin-unarmed-recovery-"))),user="11111111-1111-4111-8111-111111111111";
+  let store=PersonalControlStore.open(root,{isUserEnabled:()=>true});
+  try {
+    installAccountTestPlugin(store,user,"dws");const auth=store.claimProvider(user,"dws","auth"),{generation}=store.beginCandidate(auth,"login");
+    store.activateCandidate(auth,"login",generation,{subjectId:"person",organizationId:"org",displayName:"Alice"},[{id:"dws",ready:true,reason:null}]);store.releaseClaim(auth);
+    const identity={ownerAccountId:user,organizationId:"org",subjectId:"person",generation},twins=store.digitalTwins();
+    twins.saveConfig(user,{agentId:"agent",identity},0);const [candidate]=twins.saveCandidates(identity,[{conversationId:"room",name:"Room"}],Date.now());
+    const [group]=twins.selectGroups(identity,[candidate!.id],Date.now());twins.updateGroup(user,group!.id,{enabled:true},group!.revision);twins.saveConfig(user,{agentId:"agent",identity,enabled:true},1);
+    store.claimTwinStream(user,generation);store.close();store=PersonalControlStore.open(root,{isUserEnabled:()=>true});
+    const managed=createManagedDwsContractHost(store);
+    try {
+      expect(await managed.recoverOwner(user,new AbortController().signal)).toEqual({state:"recovered"});
+      const fresh=store.claimTwinStream(user,generation);store.releaseTwinStream(fresh);
+    } finally {await managed.host.shutdown();}
+  } finally {store.close();removeAccountTestRoot(root);}
 });
