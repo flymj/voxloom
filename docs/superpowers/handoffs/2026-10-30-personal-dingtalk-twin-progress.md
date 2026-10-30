@@ -2,9 +2,9 @@
 
 负责人：Sol；实施：Terra。分支：`codex/personal-dingtalk-twin`。
 
-更新时间：2026-10-30 18:32（中国标准时间）。此页由 Sol 持续维护。
+更新时间：2026-10-30 18:34（中国标准时间）。此页由 Sol 持续维护。
 
-按用户最新要求，已停止扩建严格Linux隔离、relay和通用broker。当前交付采用已有的非root可信个人工作环境模式：平台认可的单用户/显式共享UID部署，加每群owner明确授权，默认不开放。生产guard与每群可自定义的多个触发名已完成并冻结于`5b3cb5fb`；`kafe`只是示例。完整`verify`已结束并保留真实非零结果，两处旧夹具已修复且84项目标测试通过，现完成最后构建验证。
+本轮可信个人模式、每群显式授权及可自定义的多个触发名已实现，生产源码冻结于`5b3cb5fb`；`kafe`只是示例。最终安装、typecheck、默认编译、compiled smoke和全功能编译均通过。完整测试snapshot存在已确认基线与旧fixture失败，结果如下如实保留，不宣称整仓全绿。配置默认关闭，未启用真实群、未发送真实钉钉消息，未推送或合并。
 
 | 阶段 | 状态 | 已验证事实 |
 |---|---|---|
@@ -13,8 +13,8 @@
 | 3. 个人 Agent 与共享权限 | 已通过整体审查 | 最终798fc405，无未关闭Important；通用插件/真实SkillLibrary/MCP/Bash/同群串行与恢复均已验证，冻结31项203断言与类型检查通过，负责人同组复跑通过 |
 | 4. 审批与自动发送 | 已通过审查 | 最终d399b22d，无未关闭Important；冻结60项425断言与类型检查通过，负责人另跑30项143断言通过；真实executor完成并重开服务后仍可审批 |
 | 5. 个人 Console 与装配 | 已通过审查 | 最终c4087e6c，无未关闭Important；49项291断言、类型检查及执行器12项通过，负责人另跑32项217断言通过；根进程、个人面板、共享授权、原群notice已接入 |
-| 6. 全流程验证 | 全分支审查发现OS隔离缺口，修复中 | 首轮完整测试11162通过/28失败/1额外错误已归因；本次迁移/UI/重复授权遗留修复a3476b90已复审通过。新增Important：不同cwd不能约束同UID Bash读取私有/其他群目录，正实现显式scope executor部署与验证gate；尚未最终复验 |
-| 7. 可信个人环境授权 | 已修复并冻结，最终复审中 | 5b3cb5fb修复v33恢复、原owner pin和real/effective UID共同门槛；focused28项159断言、迁移10文件170项1201断言通过，typecheck三项及Console构建检查通过；root/strict/未授权默认拒绝 |
+| 6. 全流程验证 | 完整snapshot及构建检查已完成 | 完整snapshot11229通过/6失败；4项已证基线，2项旧fixture已test-only修订且两个完整目标文件84通过。typecheck/compile/smoke/compile:all退出0，不宣称最终HEAD整套全绿 |
+| 7. 可信个人环境授权 | 已实现，阻断审查项清零 | 5b3cb5fb修复v33恢复、原owner pin和real/effective UID共同门槛；focused28项159断言、迁移10文件170项1201断言通过；root/strict/未授权默认拒绝。逐群明确同意共享工作环境，非OS隔离模式 |
 | 8. 按群别名触发 | 已完成受控全流程验证 | 普通fake DWS消息`@kafe`经Console配置、执行器到原群approval链路，持久triggerReason为text_alias；完整受控E2E15项297断言通过。长消息匹配已改单遍扫描，96KB约12ms，修复URL片段误触发。无真实钉钉调用 |
 
 最近提交：`28109f05` 配置与存储；`8bc04774` 显式多候选选择测试；`efa2edb5` 持久化群消息接收基础；`fdce6d20` 晚到@与迁移回归修复。
@@ -41,13 +41,13 @@
 
 最终完整snapshot结果（生产源码`5b3cb5fb`）：11229 pass、4 skip、5 todo、6 fail、无额外error；11244项测试、729个文件、1249.38秒，`verify`退出1。6项失败为4项已证基线（知识库source-pin、ZIP中文文件名、两项Runtime MCP返回形状）及2项旧fixture。后者仅改测试，两个完整文件84 pass、1358断言、92.41秒，Astra增量审查通过；不重复整套，不宣称最终HEAD整仓全绿。
 
-最后构建检查：typecheck三项退出0，默认compile退出0。首个smoke被未提交的本任务文档导致的dirty provenance拦住，Runtime源码树干净；提交文档后重新编译并复验smoke和compile:all，不绕过校验或修改无关文件。
+最后构建检查：frozen-lockfile安装、typecheck三项、默认compile、smoke:compiled、compile:all全部退出0。首个smoke曾被未提交的本任务文档导致的dirty provenance拦住；提交文档后以干净源码重新编译，smoke通过了compiled Runtime深检、持久恢复及Console页面/API验证，forbidden/persistent descendants均为空；未绕过校验或修改无关文件。
 
 独立复审已关闭本轮3项Important与原URL误触发项。保留1项非阻断限制：alias与后续URL挤在同一无空白片段时会保守不触发；请使用 `@kafe 看看 https://example.com`。按用户加快交付要求，此轮不再修改冻结源码。
 
 本次复用已有个人帐号通用工具路径，继续保持群共享权限、实际发起人、确认、撤权和原群交付。owner必须明确同意在本人可访问的工作环境执行：这会共享该OS账号的文件/工作区访问，也可能触及本地工具凭据，不提供OS隔离或凭据绝对保密保证；仅适合可信部署与可信群。root通用CLI仍拒绝，未知资源不可假称已具隔离。
 
-当前生产实现已冻结，完整验证及最终交付仍在进行；尚未做真实钉钉群监听与外发验证，未推送或合并主线。
+当前生产实现与本轮验证已完成；尚未做真实钉钉租户验收，未推送或合并主线。两远端发布须按仓库要求分别历史cherry-pick及显式refspec进行，本次未执行。
 
 当前接入限制：监听采用有界窗口，旧窗口确认清理后开启新窗口，正常轮换不计入错误重试次数。窗口间缺少连续覆盖证明时显示 `coverage_uncertain`，不承诺无缝收齐全部消息。固定 DWS 版本和真实租户兼容性将在最终报告说明。
 
