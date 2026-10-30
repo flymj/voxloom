@@ -4,7 +4,7 @@ import { z } from "zod";
 import { GrantItemSchema, itemsProblem } from "../../../grants/model.ts";
 import { SHARED_MCP_HIGH_HOURLY_LIMIT, SHARED_MCP_WRITE_HOURLY_LIMIT } from "../../../mcp/shared-mcp.ts";
 import { fail, integer, text } from "../control-validation.ts";
-import type { TwinCandidate, TwinCandidateInput, TwinConfig, TwinConfigInput, TwinDraft, TwinDraftStatus, TwinGroup, TwinGroupPatch, TwinIdentity, TwinShareScope, TwinShareSelection } from "./model.ts";
+import type { TwinCandidate, TwinCandidateInput, TwinConfig, TwinConfigInput, TwinDeliveryAuthority, TwinDraft, TwinDraftStatus, TwinGroup, TwinGroupPatch, TwinIdentity, TwinShareScope, TwinShareSelection } from "./model.ts";
 import type { TwinTransportRecord } from "./dws-port.ts";
 
 export const TWIN_SCHEMA = `
@@ -27,6 +27,12 @@ CREATE INDEX twin_drafts_reply ON twin_drafts(identity_json,conversation_id,trig
 CREATE TABLE twin_owner_replies(identity_json TEXT NOT NULL,conversation_id TEXT NOT NULL,trigger_message_id TEXT NOT NULL,observed_message_id TEXT NOT NULL, observed_at INTEGER NOT NULL, ambiguous INTEGER NOT NULL, PRIMARY KEY(identity_json,conversation_id,trigger_message_id,observed_message_id));
 CREATE TABLE twin_result_facts(task_id TEXT NOT NULL, status TEXT NOT NULL, reason TEXT, recorded_at INTEGER NOT NULL, PRIMARY KEY(task_id,status));
 `;
+export const TWIN_NOTICE_SCHEMA = `
+CREATE TABLE twin_resource_notices(notice_id TEXT PRIMARY KEY, draft_id TEXT NOT NULL UNIQUE, identity_json TEXT NOT NULL, conversation_id TEXT NOT NULL, trigger_message_id TEXT NOT NULL, sender_id TEXT NOT NULL, reason TEXT NOT NULL CHECK(reason IN ('resource_changed','resource_unavailable')), source TEXT NOT NULL CHECK(source IN ('trigger','task')), authority_json TEXT NOT NULL, UNIQUE(identity_json,conversation_id,trigger_message_id));
+`;
+const noticeText = (reason: "resource_changed" | "resource_unavailable", source: "trigger" | "task") => source === "task"
+  ? reason === "resource_changed" ? "本次结果未发送：本群共享授权已发生变化，请共享所有者重新确认授权。" : "本次结果未发送：本群共享授权暂时无法验证，请共享所有者检查连接和授权。"
+  : reason === "resource_changed" ? "本次请求未执行：本群共享授权已发生变化，请共享所有者重新确认授权后重新 @。" : "本次请求未执行：本群共享授权暂时无法验证，请共享所有者检查连接和授权后重新 @。";
 const level = z.enum(["read", "write", "high"]);
 const scopeSchema = z.object({
   plugins: z.array(z.object({ pluginId: z.string().min(1).max(128), confirmedLevel: level, requestedLevel: level.optional() }).strict()).max(256),
@@ -57,6 +63,15 @@ const groupView = (r: GroupRow): TwinGroup => ({ id: r.id, identity: JSON.parse(
 
 export class TwinStore {
   constructor(private readonly db: Database, private readonly isEnabled: (owner: string) => boolean) {}
+  /** Keep host result evidence while a durable consumer or send can still need it. */
+  retainsRun(taskId: string, now = Date.now()): boolean {
+    if (this.db.query("SELECT 1 FROM twin_active_tasks WHERE task_id=? LIMIT 1").get(taskId)) return true;
+    const row = this.db.query<{status:string;draft_json:string}, [string]>("SELECT status,draft_json FROM twin_drafts WHERE task_id=?").get(taskId);
+    if (!row) return false;
+    if (row.status === "sending") return true;
+    if (row.status !== "pending" && row.status !== "awaiting_approval") return false;
+    try { return JSON.parse(row.draft_json).expiresAt > now; } catch { return true; }
+  }
   deliveryDraft(id: string): TwinDraft | null {
     const row = this.db.query<{draft_json:string}, [string]>("SELECT draft_json FROM twin_drafts WHERE id=?").get(id);
     return row ? JSON.parse(row.draft_json) as TwinDraft : null;
@@ -102,6 +117,10 @@ export class TwinStore {
   }
   deliverySending(owner:string): TwinDraft[] { return this.db.query<{draft_json:string}, [string]>("SELECT draft_json FROM twin_drafts WHERE owner=? AND status='sending'").all(owner).map(r => JSON.parse(r.draft_json)); }
   deliveryPending(owner:string): TwinDraft[] { return this.db.query<{draft_json:string}, [string]>("SELECT draft_json FROM twin_drafts WHERE owner=? AND status IN ('pending','awaiting_approval')").all(owner).map(r => JSON.parse(r.draft_json)); }
+  deliveryHistory(owner: string, limit = 100): TwinDraft[] {
+    text(owner); integer(limit, 1); if (limit > 200) fail("INVALID_INPUT");
+    return this.db.query<{draft_json:string}, [string,number]>("SELECT draft_json FROM twin_drafts WHERE owner=? ORDER BY rowid DESC LIMIT ?").all(owner,limit).map(row => JSON.parse(row.draft_json));
+  }
   recordTwinResult(taskId:string,status:"completed"|"failed"|"cancelled",reason:string|null,now:number):void {
     this.db.query("INSERT OR IGNORE INTO twin_result_facts VALUES(?,?,?,?)").run(taskId,status,reason,now);
   }
@@ -256,12 +275,68 @@ export class TwinStore {
     }).immediate();
   }
   releaseTrigger(i: TwinIdentity, token: string, now = Date.now()): void { this.finishTrigger(i, token, now, false); }
-  cancelTrigger(i: TwinIdentity, token: string, reason: "agent_unavailable" | "agent_changed" | "identity_changed", now = Date.now()): void {
+  cancelTrigger(i: TwinIdentity, token: string, reason: "agent_unavailable" | "agent_changed" | "identity_changed" | "resource_changed" | "resource_unavailable", now = Date.now()): void {
     const ident = this.current(i); text(token); integer(now);
     this.db.transaction(() => {
       if (!this.db.query("SELECT 1 FROM twin_triggers WHERE identity_json=? AND claim_token=? AND claim_until>?").get(ident,token,now)) fail("CONFLICT");
       this.terminate("identity_json=? AND claim_token=? AND claim_until>?", [ident,token,now], reason, now);
     }).immediate();
+  }
+  /** Atomically preserve the trusted source and fixed public notice before erasing the trigger. */
+  refuseWithNotice(i: TwinIdentity, token: string, reason: "resource_changed" | "resource_unavailable", now = Date.now()): TwinDraft {
+    const ident = this.current(i); text(token); integer(now);
+    if (reason !== "resource_changed" && reason !== "resource_unavailable") fail("INVALID_INPUT");
+    return this.db.transaction(() => {
+      const row = this.db.query<{conversation_id:string;message_id:string;message_json:string;agent_revision:number}, [string,string,number]>("SELECT conversation_id,message_id,message_json,agent_revision FROM twin_triggers WHERE identity_json=? AND claim_token=? AND claim_until>?").get(ident,token,now);
+      if (!row) fail("CONFLICT");
+      const config = this.getConfig(i.ownerAccountId), group = this.listGroups(i.ownerAccountId).find(item => item.enabled && item.conversationId === row.conversation_id && identity(item.identity) === ident);
+      const account = this.db.query<{state:string;generation:number;identity_json:string|null}, [string]>("SELECT state,generation,identity_json FROM personal_accounts WHERE user_id=? AND provider='dws'").get(i.ownerAccountId);
+      const principal = account?.identity_json ? JSON.parse(account.identity_json) : null;
+      if (!config?.enabled || identity(config.identity) !== ident || !group || account?.state !== "connected" || account.generation !== i.generation || principal?.subjectId !== i.subjectId || principal?.organizationId !== i.organizationId) fail("CONFLICT");
+      const sender = text(JSON.parse(row.message_json).senderId), noticeId = randomUUID(), draftId = randomUUID(), textBody = noticeText(reason, "trigger");
+      const authority = { identity: i, conversationId: row.conversation_id, triggerMessageId: row.message_id, senderId: sender, groupId: group.id, configRevision: config.revision, groupRevision: group.revision, replyMode: group.replyMode, agentId: config.agentId, agentRevision: row.agent_revision, scopeFingerprint: group.shareScope.fingerprint };
+      const replied = this.db.query("SELECT 1 FROM twin_owner_replies WHERE identity_json=? AND conversation_id=? AND trigger_message_id=? AND ambiguous=0 LIMIT 1").get(ident,row.conversation_id,row.message_id);
+      const draft: TwinDraft = { kind: "resource_notice", id: draftId, taskId: noticeId, authority, text: textBody, digest: createHash("sha256").update(textBody).digest("hex"), revision: 1, status: replied ? "cancelled" : group.replyMode === "approval" ? "awaiting_approval" : "pending", createdAt: now, updatedAt: now, expiresAt: now + 86_400_000, idempotencyKey: draftId };
+      this.db.query("INSERT INTO twin_resource_notices VALUES(?,?,?,?,?,?,?,?,?)").run(noticeId,draftId,ident,row.conversation_id,row.message_id,sender,reason,"trigger",JSON.stringify(authority));
+      this.db.query("INSERT INTO twin_drafts(id,task_id,owner,identity_json,conversation_id,trigger_message_id,status,revision,draft_json) VALUES(?,?,?,?,?,?,?,?,?)").run(draftId,noticeId,i.ownerAccountId,ident,row.conversation_id,row.message_id,draft.status,1,JSON.stringify(draft));
+      this.terminate("identity_json=? AND claim_token=? AND claim_until>?", [ident,token,now], reason, now);
+      return draft;
+    }).immediate();
+  }
+  /** The caller supplies only the host admission snapshot; durable active/draft records corroborate it. */
+  noticeForTask(taskId: string, authority: TwinDeliveryAuthority, reason: "resource_changed" | "resource_unavailable", now = Date.now()): TwinDraft | null {
+    text(taskId); integer(now);
+    return this.db.transaction(() => {
+      const ident = identity(authority.identity);
+      const prior = this.deliveryForTask(taskId);
+      const active = this.db.query<{identity_json:string;conversation_id:string;message_id:string;sender_id:string}, [string]>("SELECT identity_json,conversation_id,message_id,sender_id FROM twin_active_tasks WHERE task_id=?").get(taskId);
+      if (prior && (prior.kind === "resource_notice" || !["pending", "awaiting_approval", "cancelled"].includes(prior.status) || this.deliveryAttempt(prior.id))) return null;
+      if (prior && JSON.stringify(prior.authority) !== JSON.stringify(authority)) fail("CONFLICT");
+      if (active && (active.identity_json !== ident || active.conversation_id !== authority.conversationId || active.message_id !== authority.triggerMessageId || active.sender_id !== authority.senderId)) fail("CONFLICT");
+      if (!active && !prior) fail("CONFLICT");
+      const existing = this.db.query<{draft_id:string}, [string,string,string]>("SELECT draft_id FROM twin_resource_notices WHERE identity_json=? AND conversation_id=? AND trigger_message_id=?").get(ident, authority.conversationId, authority.triggerMessageId);
+      if (existing) return this.deliveryDraft(existing.draft_id);
+      const probe: TwinDraft = { id: "probe", taskId, authority, text: "", digest: "", revision: 1, status: "pending", createdAt: now, updatedAt: now, expiresAt: now + 1, idempotencyKey: "probe" };
+      if (!this.deliveryCurrent(probe)) return null;
+      const account = this.db.query<{state:string;generation:number;identity_json:string|null}, [string]>("SELECT state,generation,identity_json FROM personal_accounts WHERE user_id=? AND provider='dws'").get(authority.identity.ownerAccountId);
+      const principal = account?.identity_json ? JSON.parse(account.identity_json) : null;
+      if (account?.state !== "connected" || account.generation !== authority.identity.generation || principal?.subjectId !== authority.identity.subjectId || principal?.organizationId !== authority.identity.organizationId) return null;
+      const noticeId = randomUUID(), draftId = randomUUID(), body = noticeText(reason, "task");
+      const replied = this.db.query("SELECT 1 FROM twin_owner_replies WHERE identity_json=? AND conversation_id=? AND trigger_message_id=? AND ambiguous=0 LIMIT 1").get(ident, authority.conversationId, authority.triggerMessageId);
+      const draft: TwinDraft = { kind: "resource_notice", id: draftId, taskId: noticeId, authority, text: body, digest: createHash("sha256").update(body).digest("hex"), revision: 1, status: replied ? "cancelled" : authority.replyMode === "approval" ? "awaiting_approval" : "pending", createdAt: now, updatedAt: now, expiresAt: now + 86_400_000, idempotencyKey: draftId };
+      if (prior && (prior.status === "pending" || prior.status === "awaiting_approval")) this.transitionDelivery(prior.id, prior.revision, prior.status, "cancelled", now);
+      this.db.query("INSERT INTO twin_resource_notices VALUES(?,?,?,?,?,?,?,?,?)").run(noticeId, draftId, ident, authority.conversationId, authority.triggerMessageId, authority.senderId, reason, "task", JSON.stringify(authority));
+      this.db.query("INSERT INTO twin_drafts(id,task_id,owner,identity_json,conversation_id,trigger_message_id,status,revision,draft_json) VALUES(?,?,?,?,?,?,?,?,?)").run(draftId, noticeId, authority.identity.ownerAccountId, ident, authority.conversationId, authority.triggerMessageId, draft.status, 1, JSON.stringify(draft));
+      return draft;
+    }).immediate();
+  }
+  noticeCurrent(draft: TwinDraft): boolean {
+    try {
+      if (draft.kind !== "resource_notice" || !this.deliveryCurrent(draft)) return false;
+      const row = this.db.query<{draft_id:string;identity_json:string;conversation_id:string;trigger_message_id:string;sender_id:string;reason:"resource_changed"|"resource_unavailable";source:"trigger"|"task";authority_json:string}, [string]>("SELECT * FROM twin_resource_notices WHERE notice_id=?").get(draft.taskId);
+      if (!row || row.draft_id !== draft.id || row.identity_json !== identity(draft.authority.identity) || row.conversation_id !== draft.authority.conversationId || row.trigger_message_id !== draft.authority.triggerMessageId || row.sender_id !== draft.authority.senderId || row.authority_json !== JSON.stringify(draft.authority)) return false;
+      const body = noticeText(row.reason, row.source); return draft.text === body && draft.digest === createHash("sha256").update(body).digest("hex") && draft.idempotencyKey === draft.id;
+    } catch { return false; }
   }
   markTriggerAdmitted(i: TwinIdentity, token: string, taskId: string, now = Date.now()): void {
     text(token); text(taskId); integer(now);

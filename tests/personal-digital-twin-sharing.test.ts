@@ -24,8 +24,13 @@ import { TwinDelivery, deliveryAuthorityFromAdmission } from "../src/accounts/pe
 const cleanups: Array<() => void | Promise<void>> = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
 
-test("real completed twin run retains its result proof and approval across a service restart", async () => {
+for (const tamper of [false, true]) test(tamper ? "changed shared skill prevents a completed twin result from sending" : "real completed twin run retains its result proof and approval across a service restart", async () => {
   const world=await sharedPluginWorld(cleanups),dispatches:Array<Parameters<PersonalExecutorLink["dispatchRun"]>[0]>=[];
+  const skillSource = mkdtempSync(join(tmpdir(), "twin-completed-skill-")); cleanups.push(() => rmSync(skillSource, { recursive: true, force: true }));
+  const skillDir = join(skillSource, "shared-reader"); mkdirSync(skillDir);
+  writeFileSync(join(skillDir, "SKILL.md"), "---\nname: shared-reader\ndescription: shared reader\nvoxloom-access: read\n---\nRead shared information.\n");
+  SkillLibrary.open(prepareAccountTenant(world.paths, SOURCE).root).install({ kind: "path", path: skillDir }, { actor: SOURCE });
+  const mount = createMcpMountHost({ paths: world.paths, credentials: CredentialStore.open(world.paths.credentialsFile) }); cleanups.push(() => mount.close());
   let finish!:(value:{status:"completed";resultText:string})=>void;
   const finished=new Promise<{status:"completed";resultText:string}>(resolve=>{finish=resolve;});
   const link:PersonalExecutorLink={isLive:()=>true,dispatchRun:async args=>{dispatches.push(args);return {runRef:"ref",runtimeRunId:"rt",taskId:"execution"};},resumeRun:async()=>({runtimeRunId:"rt",taskId:"execution"}),runStatus:async()=>({status:"completed"}),cancelRun:async()=>{},awaitRun:()=>finished,releaseRun:()=>{}};
@@ -34,11 +39,16 @@ test("real completed twin run retains its result proof and approval across a ser
   let service=build();cleanups.push(()=>service.close());service.executorCallbacks();
   const dws=control.accounts(SOURCE).find(item=>item.provider==="dws")!,identity={ownerAccountId:SOURCE,organizationId:dws.identity!.organizationId!,subjectId:dws.identity!.subjectId,generation:dws.generation},store=control.digitalTwins();
   store.saveConfig(SOURCE,{agentId:world.agent.agentId,identity},0);store.saveConfig(SOURCE,{agentId:world.agent.agentId,identity,enabled:true},1);
-  const [candidate]=store.saveCandidates(identity,[{conversationId:"real-room",name:"Room"}],Date.now());const [selected]=store.selectGroups(identity,[candidate!.id],Date.now());store.updateGroup(SOURCE,selected!.id,{enabled:true},1);
+  const [candidate]=store.saveCandidates(identity,[{conversationId:"real-room",name:"Room"}],Date.now());const [selected]=store.selectGroups(identity,[candidate!.id],Date.now());
+  const agents={list:()=>[{ownerAccountId:SOURCE,agentId:world.agent.agentId,revision:world.agent.revision,kind:"local"}]};
+  let twinHost=service.createTwinHost(agents,world.paths,mount);cleanups.push(async()=>{await twinHost.stop();twinHost.close();});
+  const plan=await twinHost.sharePlan(SOURCE,selected!.id,{expectedRevision:1,plugins:[],skills:["shared-reader"],mcp:[]});
+  await twinHost.confirmShare(SOURCE,selected!.id,{expectedRevision:1,token:plan.token});
+  const group=store.updateGroup(SOURCE,selected!.id,{enabled:true},2);expect(await twinHost.prepareForAdmission(SOURCE,group)).toBe(true);
   const event={conversationId:"real-room",messageId:"question",senderId:"requester",text:"question"};store.ingest(identity,{type:"message",...event},"self",Date.now(),world.agent.revision);store.ingest(identity,{type:"mention",...event},"self",Date.now(),world.agent.revision);
-  const agents={list:()=>[{ownerAccountId:SOURCE,agentId:world.agent.agentId,revision:world.agent.revision}]};
   let port=service.twinAdmissionPort(SOURCE,agents),consumer=new TwinTriggerConsumer(store,identity,port);
   const active=await consumer.consumeNext();expect(active).not.toBeNull();await world.until(()=>dispatches.length===1);
+  expect(dispatches[0]!.skillPackages?.sources.map(item=>item.name)).toContain("shared-reader");
   await dispatches[0]!.personal!.bind({runtimeRunId:"rt",executionRunId:"execution"});finish({status:"completed",resultText:"  answer  "});
   await world.until(()=>control.runtimeSlotPhase(SOURCE,active!.taskId)==="closed");
   const digest=createHash("sha256").update("answer").digest("hex");
@@ -46,11 +56,34 @@ test("real completed twin run retains its result proof and approval across a ser
   expect(port.isResultCurrent!(active!.taskId,digest)).toBe(true);
   const first=new TwinDelivery(store,consumer,deliveryAuthorityFromAdmission(port),()=>({send:async()=>({status:"failed",reason:"unexpected"})}));
   const draft=await first.onTaskResult(active!.taskId,{status:"completed",text:"answer"});expect(draft.status).toBe("awaiting_approval");
-  await first.drain();await consumer.drain();await service.close();
-  service=build();service.executorCallbacks();port=service.twinAdmissionPort(SOURCE,agents);consumer=new TwinTriggerConsumer(store,identity,port);let sends=0;
+  await first.drain();await consumer.drain();await twinHost.stop();twinHost.close();await service.close();
+  service=build();service.executorCallbacks();twinHost=service.createTwinHost(agents,world.paths,mount);expect(await twinHost.prepareForAdmission(SOURCE,group)).toBe(true);port=service.twinAdmissionPort(SOURCE,agents);consumer=new TwinTriggerConsumer(store,identity,port);let sends=0;
   const reopened=new TwinDelivery(store,consumer,deliveryAuthorityFromAdmission(port),permits=>({send:async(identity,input)=>{if(!permits.acquire({identity,input})?.isCurrent())throw Error("denied");sends++;return {status:"accepted"};}}));
-  expect((await reopened.decide(SOURCE,draft.id,{revision:draft.revision,digest:draft.digest,decision:"approve"})).status).toBe("accepted");expect(sends).toBe(1);
+  const installedSkill = join(prepareAccountTenant(world.paths, SOURCE).root, "skill-library", "skills", "shared-reader", "SKILL.md");
+  const originalSkill = readFileSync(installedSkill, "utf8");
+  if (tamper) writeFileSync(installedSkill, "altered");
+  expect((await reopened.decide(SOURCE,draft.id,{revision:draft.revision,digest:draft.digest,decision:"approve"})).status).toBe(tamper ? "cancelled" : "accepted");expect(sends).toBe(tamper ? 0 : 1);
+  if (tamper) {
+    const notice = store.noticeForTask(active!.taskId, port.snapshot!(active!.taskId), "resource_changed")!;
+    expect(notice).toMatchObject({ kind: "resource_notice", status: "awaiting_approval", authority: { conversationId: "real-room", triggerMessageId: "question", senderId: "requester" } });
+    expect(notice.text).toContain("结果未发送"); expect(notice.text).not.toContain("answer");
+    expect(port.isNoticeCurrent!(notice)).toBe(true);
+    writeFileSync(installedSkill, originalSkill); expect(await twinHost.prepareForAdmission(SOURCE, group)).toBe(false);
+  }
   await reopened.drain();await consumer.drain();
+  if (tamper) {
+    await twinHost.stop(); twinHost.close(); await service.drain(); service.close();
+    service = build(); service.executorCallbacks(); twinHost = service.createTwinHost(agents, world.paths, mount);
+    expect(await twinHost.prepareForAdmission(SOURCE, group)).toBe(false);
+    const disabled = store.updateGroup(SOURCE, group.id, { enabled: false }, group.revision);
+    const enabled = store.updateGroup(SOURCE, group.id, { enabled: true }, disabled.revision);
+    expect(await twinHost.prepareForAdmission(SOURCE, enabled)).toBe(false);
+    const renewed = await twinHost.sharePlan(SOURCE, group.id, { expectedRevision: enabled.revision, skills: ["shared-reader"], plugins: [], mcp: [] });
+    await twinHost.confirmShare(SOURCE, group.id, { expectedRevision: enabled.revision, token: renewed.token });
+    const changed = store.listGroups(SOURCE).find(item => item.id === group.id)!;
+    expect(changed.shareScope.fingerprint).not.toBe(group.shareScope.fingerprint);
+    expect(await twinHost.prepareForAdmission(SOURCE, changed)).toBe(true);
+  }
 });
 
 test("reconciliation starts the same persisted twin task once when the executor gate reopens", async () => {
@@ -118,7 +151,12 @@ test("shared MCP reaches the real mount, requires owner approval for writes, and
   store.saveConfig(SOURCE, { agentId: world.agent.agentId, identity, enabled: true }, 1);
   const [candidate] = store.saveCandidates(identity, [{ conversationId: "mcp-room", name: "Room" }], Date.now());
   const [selected] = store.selectGroups(identity, [candidate!.id], Date.now());
-  const group = store.updateGroup(SOURCE, selected!.id, { enabled: true, replyMode: "automatic", shareScope: { plugins: [], confirmations: [], skills: { items: [], maxLevel: "read" }, mcp: [{ serverId: "quotes", fingerprint: sharedMcpFingerprint(config), tools: [{ name: "get_quote", level: "read", requestedLevel: "read", confirmedLevel: "read" }, { name: "submit_order", level: "write", requestedLevel: "write", confirmedLevel: "write" }] }] } }, 1);
+  const twinHost = service.createTwinHost({ list: () => [{ ownerAccountId: SOURCE, agentId: world.agent.agentId, revision: world.agent.revision, kind: "local" }] }, world.paths, host);
+  cleanups.push(async () => { await twinHost.stop(); twinHost.close(); });
+  const plan = await twinHost.sharePlan(SOURCE, selected!.id, { expectedRevision: 1, plugins: [], skills: [], mcp: [{ serverId: "quotes", tools: [{ name: "get_quote", level: "read" }, { name: "submit_order", level: "write" }] }] });
+  await twinHost.confirmShare(SOURCE, selected!.id, { expectedRevision: 1, token: plan.token });
+  const group = store.updateGroup(SOURCE, selected!.id, { enabled: true, replyMode: "automatic" }, 2);
+  expect(await twinHost.prepareForAdmission(SOURCE, group)).toBe(true);
   const event = { conversationId: "mcp-room", messageId: "m1", senderId: "external", text: "quote" };
   store.ingest(identity, { type: "message", ...event }, "self", Date.now(), world.agent.revision); store.ingest(identity, { type: "mention", ...event }, "self", Date.now(), world.agent.revision);
   const task = await service.admitDigitalTwinTask({ group, trigger: store.pendingTriggers(identity)[0]!, agent: { ownerAccountId: SOURCE, agentId: world.agent.agentId, revision: world.agent.revision } });
@@ -153,7 +191,10 @@ test("shared MCP reaches the real mount, requires owner approval for writes, and
   expect((await rpc("tools/call", { name: "quotes__get_quote", arguments: { symbol: "AAPL" } })).isError).toBe(true);
   const [candidate2] = store.saveCandidates(identity, [{ conversationId: "mcp-room-2", name: "Room 2" }], Date.now());
   const [selected2] = store.selectGroups(identity, [candidate2!.id], Date.now());
-  const group2 = store.updateGroup(SOURCE, selected2!.id, { enabled: true, shareScope: { plugins: [], confirmations: [], skills: { items: [], maxLevel: "read" }, mcp: [{ serverId: "quotes", fingerprint: sharedMcpFingerprint(config), tools: [{ name: "get_quote", level: "read", requestedLevel: "read", confirmedLevel: "read" }, { name: "submit_order", level: "write", requestedLevel: "write", confirmedLevel: "read" }] }] } }, 1);
+  const plan2 = await twinHost.sharePlan(SOURCE, selected2!.id, { expectedRevision: 1, plugins: [], skills: [], mcp: [{ serverId: "quotes", tools: [{ name: "get_quote", level: "read" }] }] });
+  await twinHost.confirmShare(SOURCE, selected2!.id, { expectedRevision: 1, token: plan2.token });
+  const group2 = store.updateGroup(SOURCE, selected2!.id, { enabled: true }, 2);
+  expect(await twinHost.prepareForAdmission(SOURCE, group2)).toBe(true);
   const event2 = { ...event, conversationId: "mcp-room-2", messageId: "m2", senderId: "owner-open" };
   store.ingest(identity, { type: "message", ...event2 }, "self", Date.now(), world.agent.revision); store.ingest(identity, { type: "mention", ...event2 }, "self", Date.now(), world.agent.revision);
   await service.admitDigitalTwinTask({ group: group2, trigger: store.pendingTriggers(identity).find(item => item.messageId === "m2")!, agent: { ownerAccountId: SOURCE, agentId: world.agent.agentId, revision: world.agent.revision } });
@@ -182,7 +223,12 @@ test("unregistered group sender reaches the real generic command adapter and los
   store.saveConfig(SOURCE, { agentId: world.agent.agentId, identity, enabled: true }, 1);
   const [candidate] = store.saveCandidates(identity, [{ conversationId: "twin-room", name: "Room" }], Date.now());
   const [selected] = store.selectGroups(identity, [candidate!.id], Date.now());
-  const group = store.updateGroup(SOURCE, selected!.id, { enabled: true, shareScope: { plugins: [{ pluginId: "a1", confirmedLevel: "high" }], mcp: [], confirmations: [], skills: { items: [{ kind: "skill", name: "shared-reader" }], maxLevel: "read" } } }, 1);
+  const mount = createMcpMountHost({ paths: world.paths, credentials: CredentialStore.open(world.paths.credentialsFile) }); cleanups.push(() => mount.close());
+  const twinHost = world.service.createTwinHost({ list: () => [{ ownerAccountId: SOURCE, agentId: world.agent.agentId, revision: world.agent.revision, kind: "local" }] }, world.paths, mount); cleanups.push(async () => { await twinHost.stop(); twinHost.close(); });
+  const plan = await twinHost.sharePlan(SOURCE, selected!.id, { expectedRevision: 1, plugins: [{ id: "a1", level: "high" }], skills: ["shared-reader"], mcp: [] });
+  await twinHost.confirmShare(SOURCE, selected!.id, { expectedRevision: 1, token: plan.token });
+  const group = store.updateGroup(SOURCE, selected!.id, { enabled: true }, 2);
+  expect(await twinHost.prepareForAdmission(SOURCE, group)).toBe(true);
   const event = { conversationId: "twin-room", messageId: "m1", senderId: "unregistered-open-id", text: "inspect" };
   store.ingest(identity, { type: "message", ...event }, "self", Date.now(), world.agent.revision);
   store.ingest(identity, { type: "mention", ...event }, "self", Date.now(), world.agent.revision);

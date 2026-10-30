@@ -86,7 +86,7 @@ export interface McpMountHost {
   /** The non-knowledge servers configured in the owner's scope (platform settings for the platform owner, else that user's tenant). Throws for an unusable owner. */
   list(ownerAccountId: string): McpScopeServer[];
   /** `tools/list` of one server in the owner's scope with run-time tiers; failures map to fixed reasons. */
-  tools(ownerAccountId: string, serverId: string, signal?: AbortSignal): Promise<McpScopeToolsResult>;
+  tools(ownerAccountId: string, serverId: string, signal?: AbortSignal, options?: { fresh?: boolean }): Promise<McpScopeToolsResult>;
   /** Null when none of `serverIds` is a configured server any more. */
   prepare(input: {
     runRef: string;
@@ -190,10 +190,10 @@ export function createMcpMountHost(options: {
   };
   // Raw tools/list per owner+server for a short while; tiers are recomputed from the current policy on every read.
   const toolCache = new Map<string, { at: number; tools: McpTool[] }>();
-  const fetchTools = async (owner: string, scope: OwnerScope, config: McpServerConfig, signal: AbortSignal): Promise<McpTool[]> => {
+  const fetchTools = async (owner: string, scope: OwnerScope, config: McpServerConfig, signal: AbortSignal, fresh = false): Promise<McpTool[]> => {
     const key = `${owner}\u0000${config.serverId}\u0000${config.url}`;
     const cached = toolCache.get(key);
-    if (cached !== undefined && Date.now() - cached.at < TOOL_CACHE_MS) return cached.tools;
+    if (!fresh && cached !== undefined && Date.now() - cached.at < TOOL_CACHE_MS) return cached.tools;
     if (!mcpCredentialComplete(config, scope.credentials.getMcpCredential(config.serverId))) throw new McpError("unauthorized", "not authenticated");
     const client = clientFor(owner, scope, config);
     try {
@@ -260,13 +260,13 @@ export function createMcpMountHost(options: {
         credentialConfigured: mcpCredentialComplete(item, scope.credentials.getMcpCredential(item.serverId)) && item.auth.kind !== "none",
       }));
     },
-    async tools(ownerAccountId, serverId, signal) {
+    async tools(ownerAccountId, serverId, signal, options) {
       const scope = scopeOf(ownerAccountId);
       const config = readSettings(scope.paths).mcpServers.find((item) => item.serverId === serverId && mountable(item));
       if (config === undefined) return { ok: false, reason: "unknown_server" };
       if (!mcpCredentialComplete(config, scope.credentials.getMcpCredential(serverId))) return { ok: false, reason: "not_authenticated" };
       try {
-        const raw = await fetchTools(ownerAccountId, scope, config, AbortSignal.any([...(signal === undefined ? [] : [signal]), AbortSignal.timeout(config.timeoutMs)]));
+        const raw = await fetchTools(ownerAccountId, scope, config, AbortSignal.any([...(signal === undefined ? [] : [signal]), AbortSignal.timeout(config.timeoutMs)]), options?.fresh === true);
         const changed = declarationChanges(scope.paths.root, config, raw);
         return {
           ok: true,

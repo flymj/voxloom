@@ -66,7 +66,7 @@ import { createPersonalCredentialDirs } from '../src/accounts/personal-tools/cre
 import { PersonalProcessHost, type PersonalProcessSupervisor } from '../src/accounts/personal-tools/process-host.ts';
 import { createNativeAccountRuntime } from '../src/accounts/personal-tools/native-account-runtime.ts';
 import { createHash } from 'node:crypto';
-async function hosted(validator = 'if(value!=="valid") throw Error("private-input");', delay = 60000, supervisor?: PersonalProcessSupervisor, disconnect = 'return {providerRevoked:false};', prelude = '', pluginId = 'fourth') {
+async function hosted(validator = 'if(value!=="valid") throw Error("private-input");', delay = 60000, supervisor?: PersonalProcessSupervisor, disconnect = 'return {providerRevoked:false};', prelude = '', pluginId = 'fourth', beginTwinChange?: (user: string, plugin: string, mode: "authorize" | "check" | "revoke") => Promise<() => void>) {
     const f = await fixture();
     const script = '#!/bin/sh\nset -eu\nprintf \'{"subjectId":"fourth","displayName":"Fourth","organizationId":null}\'\n';
     const source = writePluginPackage(f.root, { id: pluginId, files: { 'cli.sh': script, 'auth/adapter.ts': `export function createAuthAdapter(){return {
@@ -84,10 +84,34 @@ async function hosted(validator = 'if(value!=="valid") throw Error("private-inpu
     f.store.installations().setInstalled(f.user, pluginId, { installed: true, expectedRevision: 0, idempotencyKey: randomUUID() });
     const runtime = createNativeAccountRuntime({ platformRoot: f.root, store: f.store, provider: 'github', ...(supervisor ? { supervisor } : {}), env: { VOXLOOM_GH_BINARY: join(source, 'cli.sh'), VOXLOOM_GH_SHA256: createHash('sha256').update(script).digest('hex') } });
     const { PluginAccountHost } = await import('../src/plugins/account-host.ts');
-    const host = new PluginAccountHost(f.store, { dirs: runtime.dirs, processHost: runtime.host,
+    const host = new PluginAccountHost(f.store, { dirs: runtime.dirs, processHost: runtime.host, ...(beginTwinChange ? { beginTwinChange } : {}),
         prepare: ({ userId, pluginId, generation, dependencies, argv }: any) => { const paths = runtime.dirs.ensureGenerationDir(userId, pluginId, generation); return { command: [dependencies.cli.path, ...argv], environment: { HOME: paths.home, PATH: '/usr/bin:/bin' }, cwd: paths.home }; }, shutdown: () => runtime.shutdown() });
     return { ...f, host, pkg, source, script };
 }
+test('account lifecycle holds a twin fence through authorization cancellation and health check', async () => {
+    const events: string[] = [];
+    let unblock!: () => void;
+    let gate = new Promise<void>(resolve => { unblock = resolve; });
+    const f = await hosted(undefined, undefined, undefined, undefined, undefined, undefined, async (_user, _plugin, mode) => {
+        events.push('begin:' + mode); await gate; return () => events.push('end:' + mode);
+    });
+    try {
+        const opening = f.host.authorize(f.user, 'fourth');
+        expect(events).toEqual(['begin:authorize']);
+        unblock(); const session = await opening; await prompt(f, session.sessionId);
+        expect(events).toEqual(['begin:authorize']);
+        await f.host.cancel(f.user, session.sessionId);
+        expect(events).toEqual(['begin:authorize', 'end:authorize']);
+        gate = Promise.resolve();
+        const connected = await f.host.authorize(f.user, 'fourth'); const step = await prompt(f, connected.sessionId);
+        await f.host.submitInput(f.user, connected.sessionId, step.id, step.revision, 'valid');
+        for (let i = 0; i < 200 && f.host.session(f.user, connected.sessionId).status !== 'connected'; i++) await Bun.sleep(5);
+        await f.host.check(f.user, 'fourth');
+        expect(events).toContain('begin:check'); expect(events).toContain('end:check');
+        await f.host.revoke(f.user, 'fourth');
+        expect(events).toContain('begin:revoke'); expect(events).toContain('end:revoke');
+    } finally { await f.host.drain(); }
+});
 async function prompt(f: Awaited<ReturnType<typeof hosted>>, id: string) { for (let i = 0; i < 200; i++) {
     const view = f.host.session(f.user, id);
     if (view.status === 'awaiting_user')

@@ -1,5 +1,5 @@
 import type { TwinIdentity, TwinGroup } from "./model.ts";
-import type { TwinDeliveryAuthority } from "./model.ts";
+import type { TwinDeliveryAuthority, TwinDraft } from "./model.ts";
 import type { TwinTransportRecord } from "./dws-port.ts";
 import type { TwinStore } from "./store.ts";
 
@@ -15,13 +15,14 @@ export interface TwinAdmissionPort {
   isCurrent?(taskId: string): boolean;
   /** Synchronous host proof of the closed completed task and its exact captured final-result digest. */
   isResultCurrent?(taskId: string, digest: string): boolean;
+  isNoticeCurrent?(draft: TwinDraft): boolean;
   isIdentityCurrent?(identity: TwinIdentity): boolean;
   currentAgent?(identity: TwinIdentity): { agentId: string; revision: number } | null;
   /** Original immutable admission, not a reconstruction from current configuration. */
   snapshot?(taskId: string): TwinDeliveryAuthority;
 }
 export class TwinAdmissionInvalidError extends Error {
-  constructor(readonly reason: "agent_unavailable" | "agent_changed" | "identity_changed") { super(reason); }
+  constructor(readonly reason: "agent_unavailable" | "agent_changed" | "identity_changed" | "resource_changed" | "resource_unavailable") { super(reason); }
 }
 
 /** The result owner must durably persist its draft before calling complete; no send occurs here. */
@@ -30,7 +31,7 @@ export class TwinTriggerConsumer {
   private retentionWork: Promise<void> | null = null;
   private stopping = false;
   private readonly inFlight = new Set<Promise<unknown>>();
-  constructor(private readonly store: TwinStore, private readonly identity: TwinIdentity, private readonly admission: TwinAdmissionPort) {}
+  constructor(private readonly store: TwinStore, private readonly identity: TwinIdentity, private readonly admission: TwinAdmissionPort, private readonly options: { resourceNotices?: boolean } = {}) {}
 
   private assertRunning(): void { if (this.stopping) throw new Error("twin_consumer_stopped"); }
   private run<T>(work: () => Promise<T>): Promise<T> {
@@ -59,7 +60,8 @@ export class TwinTriggerConsumer {
       return { conversationId: group.conversationId, messageId: claim.record.messageId, senderId: claim.record.senderId, taskId: result.taskId };
     } catch (error) {
       try {
-        if (error instanceof TwinAdmissionInvalidError) this.store.cancelTrigger(this.identity, claim.token, error.reason, clock());
+        if (error instanceof TwinAdmissionInvalidError && this.options.resourceNotices && (error.reason === "resource_changed" || error.reason === "resource_unavailable")) this.store.refuseWithNotice(this.identity, claim.token, error.reason, clock());
+        else if (error instanceof TwinAdmissionInvalidError) this.store.cancelTrigger(this.identity, claim.token, error.reason, clock());
         else this.store.releaseTrigger(this.identity, claim.token, clock());
       } catch { /* revocation or lease expiry preserves the durable task */ }
       throw error;

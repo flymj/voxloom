@@ -1,5 +1,7 @@
 import { loopConversationKey } from "../../loops/channel-steering.ts";
 import { TwinAdmissionInvalidError } from "./digital-twin/admission.ts";
+import { TwinHost } from "./digital-twin/composition.ts";
+import { TwinResourceAuthority } from "./digital-twin/resource-authority.ts";
 import { createLoopExecutionPort } from "../../loops/execution-port.ts";
 import type { PublicConversation } from "./channel-public-context.ts";
 import { personalWorkspaceScope } from "./workspace-scope.ts";
@@ -633,6 +635,7 @@ export class PersonalToolsService implements PersonalHttpService {
   readonly #sharedPlugins: PersonalSharedPluginPort | undefined;
   #delegated: DelegatedActionBroker | null = null;
   readonly #runEventLog: RunEventLog;
+  #twinHost: TwinHost | null = null;
   readonly #tracked = new Map<string, Tracked>();
   readonly #byClient = new Map<string, Tracked>();
   /** Bounded record of final statuses of runs that ended in this process (oldest dropped first). */
@@ -714,7 +717,7 @@ export class PersonalToolsService implements PersonalHttpService {
     this.#updateAgent = options.updateAgent;
     this.#invokeAgentSkills = options.invokeAgentSkills;
     this.#store = PersonalControlStore.open(options.platformRoot, { isUserEnabled: options.isUserEnabled, ...(this.#rehearsal ? { rehearsal: true as const } : {}) });
-    this.#runEventLog = new RunEventLog(options.platformRoot, options.retainRunEvents === undefined ? undefined : { retain: options.retainRunEvents });
+    this.#runEventLog = new RunEventLog(options.platformRoot, { retain: taskId => this.#store.digitalTwins().retainsRun(taskId) || options.retainRunEvents?.(taskId) === true });
     try { this.#runEventLog.prune(Date.now()); } catch { /* retention is best effort */ }
     this.#pruneTimer = setInterval(() => {
       try { this.#runEventLog.prune(Date.now()); } catch { /* retention is best effort */ }
@@ -737,10 +740,11 @@ export class PersonalToolsService implements PersonalHttpService {
         const runtime=options.dws?.create(this.#store)??createDwsProviderRuntime({platformRoot:options.platformRoot,store:this.#store});
         this.#pluginBootstrap = bootstrapBuiltinPlugins(this.#store,process.env,{dws:runtime.verifyBinary()});
         const inflight=new DwsInflightRegistry();
-        this.#dws=new DwsAccountLifecycle({store:this.#store,runtime,inflight,...(options.dws?.lifetimeMs===undefined?{}:{lifetimeMs:options.dws.lifetimeMs})});
+        const beginTwinChange = async (user: string, plugin: string, mode: "authorize" | "check" | "revoke") => this.#twinHost?.beginAccountChange(user, plugin, mode) ?? (() => {});
+        this.#dws=new DwsAccountLifecycle({store:this.#store,runtime,inflight,beginTwinChange,...(options.dws?.lifetimeMs===undefined?{}:{lifetimeMs:options.dws.lifetimeMs})});
         dwsDriver=createDwsActionDriver({store:this.#store,runtime,inflight});
         this.#dwsExport=createDwsExportRunner({store:this.#store,runtime,inflight});
-        for(const provider of ['a1','github'] as const)this.#nativeAccounts.set(provider,new NativeAccountLifecycle(this.#store,createNativeAccountRuntime({platformRoot:options.platformRoot,store:this.#store,provider}),inflight));
+        for(const provider of ['a1','github'] as const)this.#nativeAccounts.set(provider,new NativeAccountLifecycle(this.#store,createNativeAccountRuntime({platformRoot:options.platformRoot,store:this.#store,provider}),inflight,beginTwinChange));
         this.#nativeCli=createNativeCliHost({store:this.#store,runtime,inflight,a1:()=>this.#nativeAccounts.get('a1')?.runtime,github:()=>this.#nativeAccounts.get('github')?.runtime,...(options.dws?.lifetimeMs===undefined?{}:{lifetimeMs:options.dws.lifetimeMs})});
       }catch(error){this.#store.close();throw error;}
     }
@@ -1140,6 +1144,11 @@ export class PersonalToolsService implements PersonalHttpService {
   }
   /** Passed to RuntimeHost.start. Null when personal execution is not configured. */
   hostOptions(): PersonalHostOptions | null { return this.#hostOptions; }
+  /** Assembles, but does not start, the personal twin against this service's existing store. */
+  createTwinHost(agents: { list(owner: string): Array<{ ownerAccountId: string; agentId: string; revision: number; kind?: string }> }, paths: VoxLoomPaths, mcp: Pick<McpMountHost, "list" | "tools">): TwinHost {
+    if (this.#rehearsal) fail("UNAVAILABLE");
+    return this.#twinHost ??= new TwinHost(this.#store, this, agents, new TwinResourceAuthority(this.#store, paths, mcp));
+  }
   /** One-DWS-command-per-call runner for the DingTalk knowledge-base import; null when DWS is not part of this service (rehearsal). */
   dwsExport(): DwsExportRunner | null { return this.#dwsExport; }
   /** Stops every in-flight provider process and waits for positive closure. Call before {@link close}. */
@@ -1357,8 +1366,9 @@ export class PersonalToolsService implements PersonalHttpService {
         if (group.identity.ownerAccountId !== owner) fail("NOT_FOUND");
         if (!this.#twinIdentityLive(group.identity)) throw new TwinAdmissionInvalidError("identity_changed");
         const config = this.#store.digitalTwins().getConfig(owner);
-        const agent = agents.list(owner).find(item => item.ownerAccountId === owner && item.agentId === config?.agentId);
-        if (!agent) throw new TwinAdmissionInvalidError("agent_unavailable");
+        const selectedAgent = agents.list(owner).find(item => item.ownerAccountId === owner && item.agentId === config?.agentId);
+        if (!selectedAgent) throw new TwinAdmissionInvalidError("agent_unavailable");
+        const agent = { ownerAccountId: selectedAgent.ownerAccountId, agentId: selectedAgent.agentId, revision: selectedAgent.revision };
         try { if (this.#resolveAgent(owner, agent) === null) throw new TwinAdmissionInvalidError("agent_unavailable"); }
         catch { throw new TwinAdmissionInvalidError("agent_unavailable"); }
         if (this.#store.digitalTwins().triggerAgentRevision(group.identity, group.conversationId, trigger.messageId) !== agent.revision) throw new TwinAdmissionInvalidError("agent_changed");
@@ -1381,6 +1391,14 @@ export class PersonalToolsService implements PersonalHttpService {
         this.#start(owner, current, stored.input, true, verified, gate, undefined, target);
       },
       isCurrent: taskId => { try { return this.#twinAuthorityLive(requestOf(taskId)); } catch { return false; } },
+      isNoticeCurrent: draft => {
+        try {
+          const a = draft.authority;
+          if (a.identity.ownerAccountId !== owner || !this.#store.digitalTwins().noticeCurrent(draft) || !this.#twinIdentityLive(a.identity) || this.#twinHost?.noticeTransportCurrent(owner) !== true) return false;
+          const selected = agents.list(owner).find(agent => agent.ownerAccountId === owner && agent.agentId === a.agentId && agent.revision === a.agentRevision);
+          return !!selected && this.#resolveAgent(owner, { ownerAccountId: owner, agentId: a.agentId, revision: a.agentRevision }) !== null;
+        } catch { return false; }
+      },
       isResultCurrent: (taskId, digest) => {
         try {
           const request=requestOf(taskId);
@@ -1504,7 +1522,9 @@ export class PersonalToolsService implements PersonalHttpService {
   a2aArtifactLinks(): ReturnType<PersonalControlStore["a2aArtifactLinks"]> { return this.#store.a2aArtifactLinks(); }
 
   /** Installs the "keep this task's run events" hook (a consumer that projects the log, built after the service). */
-  setRunEventRetain(retain: ((taskId: string) => boolean) | null): void { this.#runEventLog.setRetain(retain); }
+  setRunEventRetain(retain: ((taskId: string) => boolean) | null): void {
+    this.#runEventLog.setRetain(taskId => this.#store.digitalTwins().retainsRun(taskId) || retain?.(taskId) === true);
+  }
 
   /** Live personal tasks that are parked waiting for a work account (operator health). In-memory by nature: a hold is not durable. */
   waitingForAccount(): Array<{ userId: string; requestId: string; providers: string[] }> {
@@ -2921,7 +2941,7 @@ export class PersonalToolsService implements PersonalHttpService {
       const group = this.#store.digitalTwins().listGroups(twin.identity.ownerAccountId).find(item => item.id === twin.groupId);
       return config?.enabled === true && config.revision === twin.configRevision && config.agentId === twin.agentId && JSON.stringify(config.identity) === JSON.stringify(twin.identity)
         && group?.enabled === true && group.conversationId === request.source.conversationId && group.revision === twin.groupRevision && group.replyMode === twin.replyMode && JSON.stringify(group.identity) === JSON.stringify(twin.identity)
-        && group.shareScope.fingerprint === twin.scopeFingerprint && this.#resolveAgent(twin.identity.ownerAccountId, request.agent) !== null
+        && group.shareScope.fingerprint === twin.scopeFingerprint && (this.#twinHost ? this.#twinHost.resourcesCurrent(twin.identity.ownerAccountId, group) : !group.shareScope.plugins.length && !group.shareScope.mcp.length && !group.shareScope.skills.items.length && !group.shareScope.confirmations.length) && this.#resolveAgent(twin.identity.ownerAccountId, request.agent) !== null
         && this.#twinIdentityLive(twin.identity);
     } catch { return false; }
   }

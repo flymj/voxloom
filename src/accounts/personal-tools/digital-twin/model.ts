@@ -21,6 +21,7 @@ export interface TwinDeliveryAuthority {
 }
 export type TwinDraftStatus = "pending" | "awaiting_approval" | "sending" | "accepted" | "sent" | "rejected" | "cancelled" | "expired" | "failed" | "unknown";
 export interface TwinDraft {
+  kind?: "resource_notice";
   id: string; taskId: string; authority: TwinDeliveryAuthority; text: string; digest: string;
   revision: number; status: TwinDraftStatus; createdAt: number; updatedAt: number;
   expiresAt: number; idempotencyKey: string; receipt?: { status: "accepted" | "sent" | "failed" | "unknown"; messageId?: string; reason?: string };

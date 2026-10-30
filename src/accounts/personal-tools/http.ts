@@ -4,6 +4,7 @@ import { featureEnabled } from "../../config/features.ts";
 import type { PersonalPluginHttpService } from "./plugin-http-contract.ts";
 import { isProxy } from "node:util/types";
 import { z } from "zod";
+import { twinConfigInput, twinConfigView, twinSearchInput, twinCandidates, twinSelectionInput, twinGroupView, twinGroupPatch, twinDecisionInput, twinDraftView, twinStatusView, twinShareRequest, twinSharePlanView, twinShareConfirm, twinCatalogView, type TwinHttpPort } from "./digital-twin/http.ts";
 import { AccountHttpError, readAccountJson } from "../http.ts";
 import { PersonalControlError } from "./control-validation.ts";
 import { PersonalScheduleError } from "./schedule-store.ts";
@@ -18,6 +19,7 @@ import type { RunEventLog } from "./run-events/log-store.ts";
 import { TERMINAL_CODES } from "./run-events/model.ts";
 
 const ACCOUNTS = "/api/auth/v1/personal-accounts";
+const TWIN = "/api/auth/v1/personal-digital-twin";
 const SESSIONS = "/api/auth/v1/personal-auth-sessions";
 const TASKS = "/api/auth/v1/personal-tasks";
 const AGENTS = "/api/auth/v1/agents";
@@ -112,6 +114,8 @@ export interface PersonalRunEventsPort {
 
 type Route =
   | PluginRoute
+  | { kind: "twinConfig" | "twinSaveConfig" | "twinSearch" | "twinSelectGroups" | "twinGroups" | "twinDrafts" | "twinStatus" | "twinCatalog" }
+  | { kind: "twinDecide" | "twinUpdateGroup" | "twinSharePlan" | "twinShareConfirm"; id: string }
   | { kind: "accounts" | "tasks" | "createTask" | "taskSummary" | "agents" | "schedules" | "scheduleCreate" }
   | { kind: "scheduleRuns" | "scheduleDetail" | "scheduleUpdate"; id: string }
   | { kind: "agentGrants"; agentId: string }
@@ -128,6 +132,20 @@ type Route =
 function route(path: string, method: string): Route {
   const plugin = pluginRoute(path, method, input);
   if (plugin) return plugin;
+  if (path === TWIN + "/config" && method === "GET") return { kind: "twinConfig" };
+  if (path === TWIN + "/status" && method === "GET") return { kind: "twinStatus" };
+  if (path === TWIN + "/resources" && method === "GET") return { kind: "twinCatalog" };
+  if (path === TWIN + "/config" && method === "PATCH") return { kind: "twinSaveConfig" };
+  if (path === TWIN + "/group-search" && method === "POST") return { kind: "twinSearch" };
+  if (path === TWIN + "/groups" && method === "POST") return { kind: "twinSelectGroups" };
+  if (path === TWIN + "/groups" && method === "GET") return { kind: "twinGroups" };
+  const twinGroup = /^\/api\/auth\/v1\/personal-digital-twin\/groups\/([^/]+)$/.exec(path);
+  if (twinGroup && method === "PATCH") return { kind: "twinUpdateGroup", id: input(personalUuidSchema, twinGroup[1]) };
+  const twinShare = /^\/api\/auth\/v1\/personal-digital-twin\/groups\/([^/]+)\/(share-plan|share-confirm)$/.exec(path);
+  if (twinShare && method === "POST") return { kind: twinShare[2] === "share-plan" ? "twinSharePlan" : "twinShareConfirm", id: input(personalUuidSchema, twinShare[1]) };
+  if (path === TWIN + "/drafts" && method === "GET") return { kind: "twinDrafts" };
+  const twinDecision = /^\/api\/auth\/v1\/personal-digital-twin\/drafts\/([^/]+)\/decision$/.exec(path);
+  if (twinDecision && method === "POST") return { kind: "twinDecide", id: input(personalUuidSchema, twinDecision[1]) };
   // Teams are not part of this build: the personal team routes are plain 404s.
   if ((path === TEAMS || path.startsWith(TEAMS + "/")) && !featureEnabled("teams")) fail("not_found");
   if (path === ACCOUNTS && method === "GET") return { kind: "accounts" };
@@ -319,13 +337,14 @@ export class PersonalHttp {
   private readonly schedules: PersonalSchedulesPort | null;
   private readonly agentGrantsFor: ((userId: string, refs: Array<{ ownerAccountId: string; agentId: string }>) => PersonalAgentGrants) | null;
   private readonly ownedAgentGrants: ((userId: string, agentId: string) => Array<{ groupId: string; name: string }> | null) | null;
+  private readonly twin: TwinHttpPort | null;
 
   /**
    * `agents` lists the Agents the caller may use (the chat directory projection). The route lives here, not in a separate
    * handler, because it shares this controller's cookie-only auth, account-marker checks, no-store headers and strict
    * output parsing. Without it the route answers 503.
    */
-  constructor(options: { origin: string; allowOrigin?: (request: Request) => boolean; auth: PersonalHttpAuth; service: PersonalHttpService; plugins?: PersonalPluginHttpService; agents?: (userId: string) => PersonalAgentView[]; runEvents?: PersonalRunEventsPort; schedules?: PersonalSchedulesPort; ownedAgentGrants?: (userId: string, agentId: string) => Array<{ groupId: string; name: string }> | null; agentGrantsFor?: (userId: string, refs: Array<{ ownerAccountId: string; agentId: string }>) => PersonalAgentGrants }) {
+  constructor(options: { origin: string; allowOrigin?: (request: Request) => boolean; auth: PersonalHttpAuth; service: PersonalHttpService; plugins?: PersonalPluginHttpService; agents?: (userId: string) => PersonalAgentView[]; runEvents?: PersonalRunEventsPort; schedules?: PersonalSchedulesPort; twin?: TwinHttpPort; ownedAgentGrants?: (userId: string, agentId: string) => Array<{ groupId: string; name: string }> | null; agentGrantsFor?: (userId: string, refs: Array<{ ownerAccountId: string; agentId: string }>) => PersonalAgentGrants }) {
     let canonical = false;
     try {
       const url = new URL(options.origin);
@@ -338,6 +357,7 @@ export class PersonalHttp {
     this.service = options.service;
     this.plugins = options.plugins ?? null;
     this.agents = options.agents ?? null;
+    this.twin = options.twin ?? null;
     this.runEvents = options.runEvents ?? null;
     this.schedules = options.schedules ?? null;
     this.ownedAgentGrants = options.ownedAgentGrants ?? null;
@@ -464,7 +484,7 @@ export class PersonalHttp {
 
   async handle(request: Request): Promise<Response | null> {
     const url = new URL(request.url);
-    if (![...PLUGIN_HTTP_PREFIXES, ACCOUNTS, SESSIONS, TASKS, AGENTS, AGENT_GRANTS, SCHEDULES, TEAMS].some(prefix => url.pathname === prefix || url.pathname.startsWith(prefix + "/"))) return null;
+    if (![...PLUGIN_HTTP_PREFIXES, ACCOUNTS, SESSIONS, TASKS, AGENTS, AGENT_GRANTS, SCHEDULES, TEAMS, TWIN].some(prefix => url.pathname === prefix || url.pathname.startsWith(prefix + "/"))) return null;
     try {
       const selected = route(url.pathname, request.method);
       const userId = this.#user(request); // Authenticate before acquiring/reading any body stream.
@@ -475,6 +495,18 @@ export class PersonalHttp {
       const sessionSchema = personalAuthSessionSchema.refine(value => !("id" in selected) || value.sessionId === selected.id);
       const reply = <T>(effect: () => Promise<T>, schema: z.ZodType<T>, status = 200) => this.#reply(request, userId, effect, schema, status);
       switch (selected.kind) {
+        case "twinConfig": if (!this.twin) return fail("unavailable"); return await reply(() => this.twin!.config(userId), twinConfigView.nullable());
+        case "twinStatus": if (!this.twin) return fail("unavailable"); return await reply(() => this.twin!.status(userId), twinStatusView);
+        case "twinCatalog": if (!this.twin) return fail("unavailable"); return await reply(() => this.twin!.catalog(userId), twinCatalogView);
+        case "twinSaveConfig": if (!this.twin) return fail("unavailable"); return await reply(() => this.twin!.saveConfig(userId, input(twinConfigInput, body)), twinConfigView);
+        case "twinSearch": if (!this.twin) return fail("unavailable"); return await reply(() => this.twin!.search(userId, input(twinSearchInput, body).query), twinCandidates);
+        case "twinSelectGroups": if (!this.twin) return fail("unavailable"); return await reply(() => this.twin!.selectGroups(userId, input(twinSelectionInput, body).candidateIds), z.array(twinGroupView).max(500));
+        case "twinGroups": if (!this.twin) return fail("unavailable"); return await reply(() => this.twin!.groups(userId), z.array(twinGroupView).max(500));
+        case "twinUpdateGroup": if (!this.twin) return fail("unavailable"); return await reply(() => this.twin!.updateGroup(userId, selected.id, input(twinGroupPatch, body)), twinGroupView);
+        case "twinSharePlan": if (!this.twin) return fail("unavailable"); return await reply(() => this.twin!.sharePlan(userId, selected.id, input(twinShareRequest, body)), twinSharePlanView);
+        case "twinShareConfirm": if (!this.twin) return fail("unavailable"); return await reply(() => this.twin!.confirmShare(userId, selected.id, input(twinShareConfirm, body)), twinGroupView);
+        case "twinDrafts": if (!this.twin) return fail("unavailable"); return await reply(() => this.twin!.drafts(userId), z.array(twinDraftView).max(200));
+        case "twinDecide": if (!this.twin) return fail("unavailable"); return await reply(() => this.twin!.decide(userId, selected.id, input(twinDecisionInput, body)), twinDraftView);
         case "plugins":
           if (this.plugins === null) return fail("unavailable");
           return await handlePluginRoute(selected, userId, body, this.plugins, input, reply);
