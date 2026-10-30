@@ -13,6 +13,7 @@ export interface CreatedTaskCard {
 
 export interface TaskCardUpdate {
   streamId: string;
+  operationId: string;
   content: string;
   full: boolean;
   final: boolean;
@@ -59,7 +60,7 @@ function json(status: number, payload: Record<string, unknown>): Response {
   });
 }
 
-function createTransport(api: TaskCardApi, cards: Map<string, string>, delivered: Set<string>): DingTalkFetch {
+function createTransport(api: TaskCardApi, cards: Map<string, string>, delivered: Set<string>, beforeUpdate?: () => void): DingTalkFetch {
   return async (url, init) => {
     const path = String(url).replace(/^https:\/\/[^/]+/u, "");
     const method = init?.method ?? "GET";
@@ -95,8 +96,10 @@ function createTransport(api: TaskCardApi, cards: Map<string, string>, delivered
       return json(200, { success: true, result: [{ success: true }] });
     }
     if (path === "/v1.0/card/streaming" && method === "PUT") {
+      beforeUpdate?.();
       api.updates.push({
         streamId: String(body.outTrackId ?? ""),
+        operationId: String(body.guid ?? ""),
         content: String(body.content ?? ""),
         full: body.isFull === true,
         final: body.isFinalize === true,
@@ -118,7 +121,7 @@ function createTransport(api: TaskCardApi, cards: Map<string, string>, delivered
   };
 }
 
-export function dingtalkTaskCardAdapter(options: { otoRejected?: boolean; streamDeliveryAllowed?: (id: string) => boolean; taskCardVerdict?: TaskCardVerdict | null; now?: () => number } = {}): {
+export function dingtalkTaskCardAdapter(options: { otoRejected?: boolean; streamDeliveryAllowed?: (id: string) => boolean; taskCardVerdict?: TaskCardVerdict | null; now?: () => number; beforeUpdate?: () => void } = {}): {
   adapter: DingTalkAdapter;
   api: TaskCardApi;
 } {
@@ -155,7 +158,7 @@ export function dingtalkTaskCardAdapter(options: { otoRejected?: boolean; stream
   const adapter = new DingTalkAdapter({
     credentials: { getDingTalkSecret: () => ({ value: "secret", generation: 1 }) },
     acceptInbound: async () => ({ inboxId: "inbox-1", duplicate: false }),
-    openApi: new DingTalkOpenApi(createTransport(api, cards, delivered)),
+    openApi: new DingTalkOpenApi(createTransport(api, cards, delivered, options.beforeUpdate)),
     clientFactory: () => fakeClient() as never,
     accessTokenFetcher: async () => "access-token",
     now: options.now ?? (() => 1_000),
