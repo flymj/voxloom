@@ -456,3 +456,13 @@ test("workbench session and thread expose the Agent working directories in effec
   })).json() as { workspace: Workspace };
   expect(thread.workspace.source).toBe("agent");
 });
+
+test("the workbench page ships the head overflow menu, the rail backdrop and the leading thread toggle", async () => {
+  const { WORKBENCH_HTML } = await import("../src/channels/workbench/assets.ts");
+  expect(WORKBENCH_HTML).toContain('id="head-menu"');
+  expect(WORKBENCH_HTML).toContain('id="rail-backdrop"');
+  const toggle = WORKBENCH_HTML.indexOf('id="toggle-threads"');
+  expect(toggle).toBeGreaterThan(0);
+  expect(toggle).toBeLessThan(WORKBENCH_HTML.indexOf('class="stage-identity"'));
+  expect(WORKBENCH_HTML).toContain('aria-label="会话列表">☰');
+});

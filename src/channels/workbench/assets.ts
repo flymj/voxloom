@@ -71,8 +71,10 @@ export const WORKBENCH_HTML = `<!doctype html>
         </div>
       </div>
     </aside>
+    <div class="rail-backdrop" id="rail-backdrop" hidden></div>
     <main class="stage">
       <header class="stage-head" id="stage-head">
+        <button type="button" class="quiet-btn mobile-threads" id="toggle-threads" aria-expanded="false" aria-controls="thread-list" aria-label="会话列表">☰</button>
         <div class="stage-identity" id="stage-identity">
           <span class="avatar" id="stage-avatar" aria-hidden="true">·</span>
           <div class="stage-copy">
@@ -85,7 +87,7 @@ export const WORKBENCH_HTML = `<!doctype html>
           <button type="button" class="quiet-btn" id="agent-share-toggle" hidden>组内共享</button>
           <button type="button" class="quiet-btn" id="room-members-toggle" hidden>群成员</button>
           <div class="team-chips" id="team-chips"></div>
-          <button type="button" class="quiet-btn mobile-threads" id="toggle-threads" aria-expanded="false" aria-controls="thread-list">会话</button>
+          <details class="head-menu" id="head-menu" hidden><summary aria-label="更多">⋯</summary><div class="head-popover" id="head-popover"></div></details>
         </div>
         <div class="busy-bar" aria-hidden="true"></div>
       </header>
@@ -329,7 +331,23 @@ body { background: var(--bg); color: var(--ink); font-size: var(--fs-base); line
 .stage-copy { display: grid; min-width: 0; }
 .stage-copy strong { font-size: 14px; line-height: 1.3; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .stage-copy small { color: var(--muted); font-size: 12px; line-height: 1.3; min-height: 1em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.stage-actions { display: flex; align-items: center; flex-wrap: wrap; justify-content: flex-end; gap: 8px; min-width: 0; }
+.stage-actions { display: flex; align-items: center; flex-wrap: nowrap; justify-content: flex-end; gap: 8px; min-width: 0; flex: 1 1 auto; }
+.stage-actions > * { flex: none; }
+.head-menu { position: relative; }
+.head-menu[hidden] { display: none; }
+.head-menu > summary {
+  list-style: none; cursor: pointer; width: 28px; height: 28px; display: grid; place-items: center;
+  border-radius: var(--r-1); color: var(--muted);
+}
+.head-menu > summary::-webkit-details-marker { display: none; }
+.head-menu > summary:hover, .head-menu[open] > summary { background: var(--panel-2); color: var(--ink); }
+.head-popover {
+  position: absolute; right: 0; top: calc(100% + 6px); z-index: 3; min-width: 148px; display: grid; gap: 2px; padding: 4px;
+  background: var(--panel); border: 1px solid var(--line-2); border-radius: var(--r-2); box-shadow: var(--shadow-pop);
+}
+.head-popover > button { display: block; width: 100%; text-align: left; border: 0; background: transparent; }
+.head-popover > button:hover { background: var(--panel-2); }
+.rail-backdrop { display: none; }
 .busy-bar {
   position: absolute; left: 0; right: 0; bottom: 0; height: 2px;
   overflow: hidden; opacity: 0; pointer-events: none;
@@ -471,7 +489,7 @@ body { background: var(--bg); color: var(--ink); font-size: var(--fs-base); line
 }
 .approval-card h4 { margin: 0; font-size: 14px; }
 .approval-card dl { margin: 0; display: grid; gap: 8px; }
-.approval-card dt { font-weight: 600; font-size: 13px; }
+.approval-card dt { font-weight: 600; font-size: 14px; }
 .approval-card dd { margin: 0; color: var(--muted); font-size: 12px; overflow-wrap: anywhere; white-space: pre-wrap; }
 .approval-card .tier { color: var(--accent); font-size: 12px; margin-left: 6px; }
 .approval-card .tier.is-direct { color: var(--muted); }
@@ -524,10 +542,10 @@ button:disabled { opacity: .45; cursor: not-allowed; }
 
 /* dialogs */
 .workbench-dialog { width: min(480px, calc(100vw - 32px)); max-height: 85vh; overflow: auto; border: 1px solid var(--line); border-radius: var(--r-3); padding: 24px; color: var(--ink); background: var(--panel); }
-.workbench-dialog::backdrop { background: rgb(25 30 25 / 25%); }
-.workbench-dialog p { font-size: 13px; line-height: 1.7; color: var(--muted); }
+.workbench-dialog::backdrop { background: rgba(0, 0, 0, .5); }
+.workbench-dialog p { font-size: 14px; line-height: 1.7; color: var(--muted); }
 .workbench-dialog fieldset { margin: 16px 0; padding: 12px; border: 1px solid var(--line); border-radius: var(--r-1); }
-.workbench-dialog legend { font-size: 13px; }
+.workbench-dialog legend { font-size: 14px; }
 .workbench-dialog label { display: flex; align-items: center; gap: 8px; padding: 6px 0; font-size: 14px; }
 .workbench-dialog .actions { display: flex; justify-content: flex-end; gap: 8px; }
 #agent-share-error { color: var(--bad) !important; }
@@ -542,11 +560,18 @@ button:disabled { opacity: .45; cursor: not-allowed; }
   border: 1px solid var(--accent); border-radius: var(--r-2); box-shadow: var(--shadow-pop);
 }
 
+@media (max-width: 1023px) { :root { --rail-w: 240px; } }
 @media (max-width: 720px) {
   .shell { grid-template-columns: minmax(0, 1fr); }
   .rail { display: none; }
-  .shell.threads-open .rail { display: grid; position: fixed; inset: 56px 0 0; z-index: var(--z-rail-drawer); }
-  .mobile-threads { display: block; }
+  .shell.threads-open .rail {
+    display: grid; position: fixed; inset: 0 auto 0 0; width: min(85vw, 320px); z-index: var(--z-rail-drawer); box-shadow: var(--shadow-pop);
+  }
+  .rail-backdrop:not([hidden]) {
+    display: block; position: fixed; inset: 0; background: rgba(0, 0, 0, .5); z-index: calc(var(--z-rail-drawer) - 1);
+  }
+  .mobile-threads { display: block; flex: none; }
+  .stage-identity { flex: 1 1 0; }
   .stage-head { padding: 8px 12px; }
   .stage-actions { justify-content: flex-end; gap: 6px; }
   .transcript { padding: 16px 12px; }
@@ -599,6 +624,10 @@ const loopStrip = document.querySelector("#loop-strip");
 const loopCount = document.querySelector("#loop-count");
 const whoMenu = document.querySelector("#who-menu");
 const jumpNew = document.querySelector("#jump-new");
+const railBackdrop = document.querySelector("#rail-backdrop");
+const stageActions = document.querySelector(".stage-actions");
+const headMenu = document.querySelector("#head-menu");
+const headPopover = document.querySelector("#head-popover");
 
 const state = {
   token: "",
@@ -720,8 +749,7 @@ function clearSession() {
   document.querySelector("#feedback").textContent = "";
   whoMenu.open = false;
   loginForm.reset(); document.querySelector("#login-password").value = ""; loginInput.value = ""; authBusy(false);
-  shell.classList.remove("threads-open");
-  document.querySelector("#toggle-threads").setAttribute("aria-expanded", "false");
+  setDrawer(false);
   renderIdentity(); renderThreads(); renderTranscript();
 }
 function guard(generation) {
@@ -833,13 +861,53 @@ function thinkingMarkup(name, label, task) {
     '</div><div class="task-state"><div class="thinking" aria-label="' + esc(label) +
     '"><i></i><i></i><i></i></div><div class="task-label" id="task-label">' + esc(label) + '</div>' + step + '</div>';
 }
+function setDrawer(open) {
+  shell.classList.toggle("threads-open", open);
+  document.querySelector("#toggle-threads").setAttribute("aria-expanded", String(open));
+  railBackdrop.hidden = !open;
+}
+// Actions that may move into the overflow menu, in original order. Chips and the thread toggle never move.
+function layoutStageActions() {
+  if (!stageActions || !headMenu || !headPopover) return;
+  const movable = ["task-mode-toggle", "agent-share-toggle", "room-members-toggle"].map(function(id) { return document.querySelector("#" + id); });
+  const restore = function() {
+    movable.forEach(function(button) { if (button && button.parentNode === headPopover) stageActions.insertBefore(button, teamChips || headMenu); });
+  };
+  const fits = function() { return stageActions.scrollWidth <= stageActions.clientWidth; };
+  if (!stageActions.scrollWidth && !stageActions.clientWidth) return;
+  restore();
+  headMenu.hidden = true;
+  if (fits()) return;
+  headMenu.hidden = false;
+  for (let index = movable.length - 1; index >= 0 && !fits(); index -= 1) {
+    const button = movable[index];
+    if (button && !button.hidden) headPopover.insertBefore(button, headPopover.firstChild);
+  }
+  if (!headPopover.firstChild) { headMenu.hidden = true; headMenu.open = false; }
+}
+function idleSubtitle(agent) {
+  const team = selectedTeam();
+  if (team) {
+    const coordinator = (state.agents || []).find(function(item) { return item.agentId === team.coordinatorAgentId; });
+    return "团队 · 协调人 " + ((coordinator && coordinator.displayName) || team.name);
+  }
+  if (agent.isRoom) return (agent.members || []).length + " 位成员 · " + (agent.ownerDisplayName || "");
+  return "";
+}
+function lastTimeText(agent) {
+  const last = agent.lastMessage;
+  return last && typeof last.occurredAt === "number" ? "最近 " + formatRailTime(last.occurredAt, Date.now()) : "";
+}
 function setBusyChrome(agent, busy, label) {
   if (stageHead) stageHead.classList.toggle("is-busy", Boolean(busy));
   if (stageAvatar) {
     if (busy) stageAvatar.classList.add("is-busy");
     else stageAvatar.classList.remove("is-busy");
   }
-  if (stageStatus) stageStatus.textContent = busy ? (label || "正在思考") : "";
+  if (!stageStatus) return;
+  if (!agent) { stageStatus.textContent = ""; return; }
+  const fixed = idleSubtitle(agent);
+  stageStatus.textContent = fixed || (busy ? (label || "正在思考") : lastTimeText(agent));
 }
 // Approval cards: every string is host data from the card and goes through esc(); buttons exist only for a pending card.
 const APPROVAL_OUTCOME = { approved: "已批准", rejected: "已拒绝", expired: "已过期或已变化" };
@@ -1173,7 +1241,7 @@ function drawTranscript(expanding) {
   }
   scheduleClock();
 }
-function renderTranscript() { drawTranscript(false); }
+function renderTranscript() { drawTranscript(false); layoutStageActions(); }
 function scheduleTranscriptRender() {
   if (typeof requestAnimationFrame !== "function") { renderTranscript(); return; }
   if (renderQueued) return;
@@ -1195,7 +1263,6 @@ function showEmpty(html) {
   if (rowMode !== "empty" || emptyHtml !== html) { transcriptBody.innerHTML = html; emptyHtml = html; }
   rowMode = "empty"; rowMap.clear(); jumpNew.hidden = true; atBottom = true;
 }
-function pad2(value) { return value < 10 ? "0" + value : String(value); }
 function clockText(ts, seconds) {
   const date = new Date(ts);
   return pad2(date.getHours()) + ":" + pad2(date.getMinutes()) + (seconds ? ":" + pad2(date.getSeconds()) : "");
@@ -1570,8 +1637,7 @@ async function openAgent(agentId, teamId) {
     if (opened.agentRefs) agent.agentRefs = opened.agentRefs;
     if (typeof opened.canManage === "boolean") agent.canManage = opened.canManage;
   }
-  shell.classList.remove("threads-open");
-  document.querySelector("#toggle-threads").setAttribute("aria-expanded", "false");
+  setDrawer(false);
   renderThreads();
   renderTranscript();
   draft.focus();
@@ -1782,7 +1848,22 @@ document.querySelector("#agent-share-form").addEventListener("submit", async fun
 document.querySelector("#logout").addEventListener("click", function() { whoMenu.open = false; logout(); });
 document.addEventListener("click", function(event) { if (whoMenu.open && !whoMenu.contains(event.target)) whoMenu.open = false; });
 document.addEventListener("keydown", function(event) { if (event.key === "Escape" && whoMenu.open) { whoMenu.open = false; whoMenu.querySelector("summary").focus(); } });
-document.querySelector("#toggle-threads").addEventListener("click", function(event) { const open = shell.classList.toggle("threads-open"); event.currentTarget.setAttribute("aria-expanded", String(open)); });
+document.querySelector("#toggle-threads").addEventListener("click", function() { setDrawer(!shell.classList.contains("threads-open")); });
+railBackdrop.addEventListener("click", function() { setDrawer(false); });
+document.addEventListener("click", function(event) { if (headMenu.open && !headMenu.contains(event.target)) headMenu.open = false; });
+document.addEventListener("keydown", function(event) {
+  if (event.key !== "Escape") return;
+  if (shell.classList.contains("threads-open")) setDrawer(false);
+  if (headMenu.open) { headMenu.open = false; headMenu.querySelector("summary").focus(); }
+});
+window.addEventListener("resize", layoutStageActions);
+if (window.visualViewport && typeof window.matchMedia === "function") {
+  const narrow = window.matchMedia("(max-width: 720px)");
+  window.visualViewport.addEventListener("resize", function() {
+    if (narrow.matches) shell.style.height = window.visualViewport.height + "px"; else shell.style.height = "";
+    if (atBottom) transcript.scrollTop = transcript.scrollHeight;
+  });
+}
 teamChips?.addEventListener("click", function(event) {
   const button = event.target.closest("button[data-mention]");
   if (!button) return;
