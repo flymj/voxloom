@@ -46,6 +46,7 @@ const FAILURES = {
   UNAVAILABLE: [503, "Personal control operation unavailable."],
   team_selection_required: [409, "该 Agent 协调多个团队，请选择一个团队运行。"],
   team_unavailable: [409, "所选团队当前不可用，请刷新后重试。"],
+  twin_group_limit: [409, "当前身份的数字分身群数量已达上限。"],
 } as const;
 type FailureCode = keyof typeof FAILURES;
 const httpFailureCodes = new WeakMap<object, FailureCode>();
@@ -94,6 +95,7 @@ function failure(error: unknown): Response {
         case "UNAVAILABLE": code = "UNAVAILABLE"; break;
         case "team_selection_required": code = "team_selection_required"; break;
         case "team_unavailable": code = "team_unavailable"; break;
+        case "twin_group_limit": code = "twin_group_limit"; break;
       }
     }
   } catch { code = "unavailable"; }

@@ -1,6 +1,7 @@
 import type { FeatureContext, FeaturePage } from "../types.ts";
 import { button, check, el, field, input, note, select, status } from "../../ui/dom.ts";
 import { boolean, integer, oneOf, record, scrub, text, uuid } from "./metadata.ts";
+import { ApiError } from "../../core/errors.ts";
 
 const base = "/api/auth/v1/personal-digital-twin";
 type Config = { agentId: string; enabled: boolean; revision: number };
@@ -25,7 +26,7 @@ export function createDigitalTwin(ctx: FeatureContext): FeaturePage {
   const chosen = new Set<string>();
   function dispose() { if (disposed) return; disposed = true; epoch++; chosen.clear(); candidates = []; agents = []; drafts = []; editor = null; scrub(node); }
   function current() { if (disposed) return false; if (!ctx.isCurrent() || !owner || ctx.session.operator || ctx.session.user?.userId !== owner) { dispose(); return false; } return true; }
-  async function action(fn: () => Promise<void>) { if (!current() || busy) return; busy = true; const ticket = ++epoch; try { await fn(); if (!current() || ticket !== epoch) return; message.textContent = ""; } catch { if (current() && ticket === epoch) message.textContent = "操作未确认，请重新读取并检查账号授权后再试。"; } finally { if (current() && ticket === epoch) { busy = false; render(); } } }
+  async function action(fn: () => Promise<void>) { if (!current() || busy) return; busy = true; const ticket = ++epoch; try { await fn(); if (!current() || ticket !== epoch) return; message.textContent = ""; } catch (error) { if (current() && ticket === epoch) message.textContent = error instanceof ApiError && error.code === "twin_group_limit" ? "当前身份最多选择 500 个群；请联系管理员检查群配置。" : "操作未确认，请重新读取并检查账号授权后再试。"; } finally { if (current() && ticket === epoch) { busy = false; render(); } } }
   async function read() {
     if (!current()) return;
     const [rawAgents, rawConfig, rawGroups, rawDrafts, rawStatus] = await Promise.all([ctx.request("/api/auth/v1/agents"), ctx.request(base + "/config"), ctx.request(base + "/groups"), ctx.request(base + "/drafts"), ctx.request(base + "/status")]);
@@ -79,7 +80,7 @@ export function createDigitalTwin(ctx: FeatureContext): FeaturePage {
       })));
       if (editor?.groupId === group.id) {
         const edit = editor, selection = edit.selection;
-        row.append(note("共享后群成员可使用所选能力；写工具仍需独立审批。"));
+        row.append(note("共享后群成员可使用所选能力；MCP 写工具仍需独立审批。"));
         for (const skill of edit.catalog.skills) row.append(check("twin-share-skill-" + skill.name, "技能 " + skill.name + " · " + skill.level, selection.skills.includes(skill.name), yes => { selection.skills = selection.skills.filter(name => name !== skill.name); if (yes) selection.skills.push(skill.name); edit.plan = null; render(); }));
         for (const plugin of edit.catalog.plugins) {
           const levels = select("twin-share-plugin-" + plugin.id, [["", "不共享"], ["read", "读"], ["write", "写"], ["high", "高风险"]], selection.plugins.find(item => item.id === plugin.id)?.level ?? "");

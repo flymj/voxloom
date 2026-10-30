@@ -112,6 +112,17 @@ test('account lifecycle holds a twin fence through authorization cancellation an
         expect(events).toContain('begin:revoke'); expect(events).toContain('end:revoke');
     } finally { await f.host.drain(); }
 });
+test('concurrent authorization after a delayed twin fence reuses one live session and releases both fences', async () => {
+    const gate=Promise.withResolvers<void>(); let begun=0, released=0;
+    const f=await hosted(undefined,undefined,undefined,undefined,undefined,undefined,async()=>{begun++;await gate.promise;return()=>{released++;};});
+    try {
+        const first=f.host.authorize(f.user,'fourth'),second=f.host.authorize(f.user,'fourth');
+        expect(begun).toBe(2);gate.resolve();
+        const [a,b]=await Promise.all([first,second]);expect(a.sessionId).toBe(b.sessionId);
+        expect(released).toBe(1);await prompt(f,a.sessionId);
+        await f.host.cancel(f.user,a.sessionId);expect(released).toBe(2);
+    } finally {gate.resolve();await f.host.drain();}
+});
 async function prompt(f: Awaited<ReturnType<typeof hosted>>, id: string) { for (let i = 0; i < 200; i++) {
     const view = f.host.session(f.user, id);
     if (view.status === 'awaiting_user')

@@ -257,10 +257,17 @@ export class TwinStore {
         const row = this.db.query<GroupRow, [string, string, string, number, string]>("SELECT * FROM twin_groups WHERE owner=? AND organization_id=? AND subject_id=? AND generation=? AND conversation_id=?").get(i.ownerAccountId, i.organizationId, i.subjectId, i.generation, c.conversation_id)!;
         result.push(groupView(row));
       }
+      const count=this.db.query<{count:number},[string,string]>("SELECT count(*) AS count FROM twin_groups WHERE owner=? AND identity_json=?").get(i.ownerAccountId,ident)!.count;
+      if(count>500) fail("twin_group_limit");
       return result;
     }).immediate();
   }
   listGroups(owner: string): TwinGroup[] { this.owner(owner); return this.db.query<GroupRow, [string]>("SELECT * FROM twin_groups WHERE owner=? ORDER BY id").all(owner).map(groupView); }
+  listCurrentGroups(owner:string):TwinGroup[] {
+    const config=this.getConfig(owner);if(!config)return [];
+    const rows=this.db.query<GroupRow,[string,string]>("SELECT * FROM twin_groups WHERE owner=? AND identity_json=? ORDER BY id LIMIT 501").all(owner,identity(config.identity));
+    if(rows.length>500) fail("twin_group_limit");return rows.map(groupView);
+  }
   context(i: TwinIdentity, conversationId: string): Array<Extract<TwinTransportRecord, {type: "message" | "mention"}>> {
     const ident = this.current(i); text(conversationId);
     if (!this.db.query("SELECT id FROM twin_groups WHERE owner=? AND identity_json=? AND conversation_id=? AND enabled=1").get(i.ownerAccountId,ident,conversationId)) return [];
