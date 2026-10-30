@@ -16,6 +16,23 @@ function fixture(mode:"approval"|"automatic"="approval") {
   return {path,control,store,identity,group,snapshot,close:()=>{control.close();rmSync(path,{recursive:true,force:true});}};
 }
 
+test("a proven unstarted busy attempt clears its permit and cannot outlive revoked authority", async () => {
+  const f=fixture(); let current=true;
+  const consumer={recoverActive:()=>[{identity:f.identity,conversationId:"room",messageId:"question",senderId:"sender",taskId:"task"}],result:async()=>({status:"completed",text:"answer"}),complete:async()=>{}};
+  const delivery=new TwinDelivery(f.store,consumer,{snapshot:()=>f.snapshot,isCurrent:()=>current,isResultCurrent:()=>true},permits=>({send:async(identity,input)=>{
+    expect(permits.acquire({identity,input})?.isCurrent()).toBe(true);
+    const active=f.store.deliveryDraft(input.idempotencyKey)!;
+    expect(f.store.releaseUnstartedDelivery(active.id,active.revision,"wrong-token","pending",Date.now())).toBeNull();
+    expect(f.store.deliveryDraft(active.id)?.status).toBe("sending"); current=false; return {status:"not_started_busy"};
+  }}));
+  try {
+    const draft=await delivery.onTaskResult("task",{status:"completed",text:"answer"});
+    const result=await delivery.decide("owner",draft.id,{revision:draft.revision,digest:draft.digest,decision:"approve"});
+    expect(result.status).toBe("cancelled"); expect(f.store.deliveryAttempt(draft.id)).toBeNull();
+    await delivery.drain();
+  } finally {f.close();}
+});
+
 test("a retention sweep expires an unanswered draft at 24 hours", async () => {
   const f=fixture();let now=1_000;
   const consumer={recoverActive:()=>[{identity:f.identity,conversationId:"room",messageId:"question",senderId:"sender",taskId:"task"}],result:async()=>({status:"completed",text:"answer"}),complete:async()=>{}};

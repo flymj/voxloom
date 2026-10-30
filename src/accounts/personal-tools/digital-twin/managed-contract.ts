@@ -1,7 +1,7 @@
 import { PluginCommandHost, type PluginCommandRequest } from "../../../plugins/command-host.ts";
 import type { PluginResourceSelection } from "../../../plugins/model.ts";
 import { PluginRegistry } from "../../../plugins/registry.ts";
-import type { PersonalControlStore } from "../control-store.ts";
+import { TwinSendBusyError, type PersonalControlStore } from "../control-store.ts";
 import type { TwinIdentity } from "./model.ts";
 import { DWS_CONTRACT_PROBES } from "./contract-probes.ts";
 
@@ -53,9 +53,10 @@ export function createManagedDwsContractHost(store: PersonalControlStore) {
   const verified=new Set<string>();
   const selfCache=new Map<string,string>();
   const host=new PluginCommandHost(store,{verifyTwinContract:(selection,request:PluginCommandRequest)=>verified.has(cacheKey(selection,request.userId,request.generation,request.identity?.organizationId,request.identity?.subjectId))});
-  async function probe(identity:TwinIdentity, signal:AbortSignal):Promise<boolean> {
+  async function probe(identity:TwinIdentity, signal:AbortSignal, options:{reportBusy?:boolean}={}):Promise<boolean> {
     if(signal.aborted) return false;
     let claim: ReturnType<PersonalControlStore["claimProvider"]> | undefined;
+    let claimBusy:TwinSendBusyError|undefined;
     try {
       const account=store.currentBinding(identity.ownerAccountId,"dws",identity.generation);
       if(!account.identity || account.identity.organizationId!==identity.organizationId || account.identity.subjectId!==identity.subjectId) return false;
@@ -64,7 +65,8 @@ export function createManagedDwsContractHost(store: PersonalControlStore) {
       registry.resolveDependencies(current.selection);
       const currentKey=cacheKey(current.selection,identity.ownerAccountId,identity.generation,identity.organizationId,identity.subjectId);
       if(verified.has(currentKey)) return true;
-      claim=store.claimProvider(identity.ownerAccountId,"dws","health");
+      try {claim=options.reportBusy ? store.claimTwinSendProbe(identity.ownerAccountId,identity.generation) : store.claimProvider(identity.ownerAccountId,"dws","health");}
+      catch(error) {if(options.reportBusy && error instanceof TwinSendBusyError) claimBusy=error;throw error;}
       const capture=store.claimPluginResources(claim); if(!capture?.commandsReady) return false;
       new PluginRegistry(store.plugins()).resolveDependencies(capture.selection);
       const key=cacheKey(capture.selection,identity.ownerAccountId,identity.generation,identity.organizationId,identity.subjectId);
@@ -79,7 +81,7 @@ export function createManagedDwsContractHost(store: PersonalControlStore) {
       }
       if(!accepts(outputs)) return false;
       verified.add(key); return true;
-    } catch { return false; }
+    } catch (error) { if(error===claimBusy && claimBusy) throw claimBusy; return false; }
     finally {if(claim) try {store.releaseClaim(claim);} catch {throw Error("cleanup_pending");}}
   }
   async function resolveSelf(identity:TwinIdentity,signal:AbortSignal):Promise<string|null> {

@@ -37,6 +37,11 @@ import { PersonalControlError, catalogAction, fail, fields, guarded, integer, ne
   validateOperation, validateRuntime, type FrozenAction } from "./control-validation.ts";
 export { PersonalControlError } from "./control-validation.ts";
 
+/** Host-only proof that a twin send did not claim, arm or launch a process. */
+export class TwinSendBusyError extends PersonalControlError {
+  constructor() { super("CONFLICT"); this.name = "TwinSendBusyError"; }
+}
+
 /** Fixed refusal reasons of the operator recovery path; never carries identifiers or paths. */
 export type PersonalRecoveryReason = "NOTHING_TO_RECOVER" | "EVIDENCE_MISMATCH" | "PROCESS_NOT_VERIFIED_GONE" | "UNSUPPORTED_CLAIM"
   | "STORE_NEEDS_MIGRATION" | "STORE_BUSY";
@@ -1345,6 +1350,14 @@ export class PersonalControlStore {
       return claim;
     });
   }
+  /** Report only a locally observed ordinary-claim conflict before the probe is armed. */
+  claimTwinSendProbe(userId:string,generation:number):PersonalProviderClaim {
+    return this.#decision(userId,undefined,()=>{
+      this.#binding(userId,"dws",generation);
+      if (this.#db.query("SELECT 1 FROM personal_provider_claims WHERE user_id=? AND provider='dws' AND released_at IS NULL AND claim_kind='ordinary'").get(userId)) throw new TwinSendBusyError();
+      return this.claimProvider(userId,"dws","health");
+    });
+  }
   /** Exact current-principal lookup only; this is an operation claim, not health authority. */
   claimTwinSelf(userId:string,generation:number):PersonalProviderClaim {
     return this.#decision(userId,undefined,()=>{
@@ -1372,6 +1385,7 @@ export class PersonalControlStore {
     return this.#decision(userId,undefined,()=>{
       this.#binding(userId,"dws",generation);const config=this.#twinSendConfiguration(userId,generation,input.conversationId);
       if(authorize()!==true) fail("CONFLICT");
+      if (this.#db.query("SELECT 1 FROM personal_provider_claims WHERE user_id=? AND provider='dws' AND released_at IS NULL AND claim_kind='ordinary'").get(userId)) throw new TwinSendBusyError();
       const claim=this.claimProvider(userId,"dws","operation");
       const argv=["chat","+messages-reply","--conversation-id",input.conversationId,"--message-id",input.replyToMessageId,"--text",input.text,"--idempotency-key",input.idempotencyKey];
       this.#claimOwner(claim).twinSend={generation,...config,conversationId:input.conversationId,senderHash:snapshotHash(input.expectedSenderId),argv,authorize};

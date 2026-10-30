@@ -111,6 +111,17 @@ export class TwinStore {
       return changed === 1 ? next : null;
     }).immediate();
   }
+  /** Only a host-proven unstarted attempt may release its token for a retry or cancellation. */
+  releaseUnstartedDelivery(id:string,revision:number,token:string,status:"pending"|"cancelled"|"expired",now:number):TwinDraft|null {
+    return this.db.transaction(() => {
+      const current=this.deliveryDraft(id);
+      if(!current || current.revision!==revision || current.status!=="sending" || this.deliveryAttempt(id)?.token!==token) return null;
+      const next:TwinDraft={...current,status,revision:current.revision+1,updatedAt:now};
+      const changed=this.db.query("UPDATE twin_drafts SET status=?,revision=?,draft_json=?,attempt_token=NULL,attempt_owner_pid=NULL,attempt_owner_fingerprint=NULL,attempt_boot_id=NULL,attempt_boot_time=NULL WHERE id=? AND revision=? AND status='sending' AND attempt_token=?")
+        .run(status,next.revision,JSON.stringify(next),id,revision,token).changes;
+      return changed===1?next:null;
+    }).immediate();
+  }
   deliveryAttempt(id:string): {token:string; pid:number; fingerprint:string; bootId:string|null; bootTime:number} | null {
     const row = this.db.query<{attempt_token:string|null;attempt_owner_pid:number|null;attempt_owner_fingerprint:string|null;attempt_boot_id:string|null;attempt_boot_time:number|null}, [string]>("SELECT attempt_token,attempt_owner_pid,attempt_owner_fingerprint,attempt_boot_id,attempt_boot_time FROM twin_drafts WHERE id=?").get(id);
     return row?.attempt_token && row.attempt_owner_pid && row.attempt_owner_fingerprint && row.attempt_boot_time !== null ? { token:row.attempt_token,pid:row.attempt_owner_pid,fingerprint:row.attempt_owner_fingerprint,bootId:row.attempt_boot_id,bootTime:row.attempt_boot_time } : null;

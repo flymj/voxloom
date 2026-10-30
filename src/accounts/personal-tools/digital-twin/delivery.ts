@@ -34,6 +34,19 @@ const DAY = 86_400_000;
 const hash = (value:string) => createHash("sha256").update(value,"utf8").digest("hex");
 const same = (a:unknown,b:unknown) => JSON.stringify(a) === JSON.stringify(b);
 
+/** Metadata-only recovery; this neither owns a listener nor starts a send. */
+export function recoverInterruptedDeliveries(store:TwinStore,owner:string,now:()=>number=Date.now):void {
+  for(const draft of store.deliverySending(owner)) {
+    const attempt=store.deliveryAttempt(draft.id); if(!attempt) continue;
+    try {
+      const boot=readBootIdentity(), current=readProcessIdentity(attempt.pid);
+      // Wall-clock boot-time estimates can move; only stable boot IDs prove a reboot.
+      const differentBoot=attempt.bootId!==null && boot.bootId!==null && attempt.bootId!==boot.bootId;
+      if(differentBoot || current===null || current.fingerprint!==attempt.fingerprint) store.transitionDelivery(draft.id,draft.revision,"sending","unknown",now(),{status:"unknown",reason:"delivery_unconfirmed"});
+    } catch { /* Cannot prove owner closure. */ }
+  }
+}
+
 /** Host-owned final-result delivery; neither the authority nor the permit source is a client API. */
 export class TwinDelivery {
   private readonly sender:Sender;
@@ -163,6 +176,10 @@ export class TwinDelivery {
       return current;
     }
     if(this.store.deliveryAttempt(draft.id)?.token!==invocation.token) return current;
+    if(receipt.status==="not_started_busy") {
+      if(current.status==="sending") return this.store.releaseUnstartedDelivery(current.id,current.revision,invocation.token,this.valid(current)?"pending":current.expiresAt<=this.now()?"expired":"cancelled",this.now()) ?? this.store.deliveryDraft(current.id)!;
+      return current;
+    }
     if(current.status==="sending") return this.store.transitionDelivery(current.id,current.revision,"sending",receipt.status,this.now(),receipt) ?? this.store.deliveryDraft(current.id)!;
     // A proven receipt from the original attempt can refine a crash-recovery unknown.
     if(current.status==="unknown" && (receipt.status==="accepted" || receipt.status==="sent")) current=this.store.transitionDelivery(current.id,current.revision,"unknown",receipt.status,this.now(),receipt) ?? current;
@@ -176,15 +193,7 @@ export class TwinDelivery {
   /** A standby never fences a live owner; ambiguous OS evidence stays sending. */
   recoverInterrupted(owner:string):void {
     if(this.stopped) throw Error("twin_delivery_stopped");
-    for(const draft of this.store.deliverySending(owner)) {
-      const attempt=this.store.deliveryAttempt(draft.id); if(!attempt) continue;
-      try {
-        const boot=readBootIdentity(), current=readProcessIdentity(attempt.pid);
-        // Wall-clock boot-time estimates can move; only stable boot IDs prove a reboot.
-        const differentBoot=attempt.bootId!==null && boot.bootId!==null && attempt.bootId!==boot.bootId;
-        if(differentBoot || current===null || current.fingerprint!==attempt.fingerprint) this.store.transitionDelivery(draft.id,draft.revision,"sending","unknown",this.now(),{status:"unknown",reason:"delivery_unconfirmed"});
-      } catch { /* Cannot prove owner closure. */ }
-    }
+    recoverInterruptedDeliveries(this.store,owner,this.now);
   }
   async drain():Promise<void> {this.stopped=true;await Promise.allSettled([...this.work]);}
 }
