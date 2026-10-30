@@ -60,7 +60,7 @@ describe("schema v9", () => {
     const root = tmp(); open(root).accounts(A);
     const db = new Database(dbFile(root));
     try {
-      expect(db.query("PRAGMA user_version").get()).toEqual({ user_version: 32 });
+      expect(db.query("PRAGMA user_version").get()).toEqual({ user_version: 33 });
       const columns = (db.query("PRAGMA table_info(personal_process_intents)").all() as Array<{ name: string; notnull: number }>);
       for (const name of ["os_pgid", "os_start_fingerprint", "os_boot_id", "os_boot_time_ms"]) expect(columns.find((c) => c.name === name)?.notnull).toBe(0);
     } finally { db.close(); }
@@ -73,7 +73,7 @@ describe("schema v9", () => {
       + "ALTER TABLE personal_process_intents DROP COLUMN os_boot_id; ALTER TABLE personal_process_intents DROP COLUMN os_boot_time_ms; ALTER TABLE personal_requests DROP COLUMN team_context_json; DROP TABLE twin_resource_notices; DROP TABLE twin_drafts; DROP TABLE twin_owner_replies; DROP TABLE twin_result_facts; DROP TABLE twin_trigger_history; DROP TABLE twin_active_tasks; DROP TABLE twin_mcp_audit; DROP TABLE twin_triggers; DROP TABLE twin_context; DROP TABLE twin_events; DROP TABLE twin_candidates; DROP TABLE twin_groups; DROP TABLE twin_configs; DROP TABLE personal_twin_stream_subscriptions; DROP TABLE personal_twin_stream_owners; DROP TABLE personal_twin_stream_fences; DROP INDEX personal_twin_stream_occupation; DROP TRIGGER personal_claim_kind_immutable; DROP INDEX personal_provider_occupation; ALTER TABLE personal_provider_claims DROP COLUMN stream_slot; ALTER TABLE personal_provider_claims DROP COLUMN claim_kind; CREATE UNIQUE INDEX personal_provider_occupation ON personal_provider_claims(user_id,provider) WHERE released_at IS NULL; PRAGMA user_version=6;");
     db.close();
     const migrated = open(root);
-    expect(rows<{ user_version: number }>(root, "PRAGMA user_version")).toEqual([{ user_version: 32 }]);
+    expect(rows<{ user_version: number }>(root, "PRAGMA user_version")).toEqual([{ user_version: 33 }]);
     expect(evidenceRow(root)).toMatchObject({ phase: "spawned", supervisor_handle: "supervisor-handle-0001", os_pgid: null, os_start_fingerprint: null, os_boot_id: null, os_boot_time_ms: null });
     expect(rows(root, "PRAGMA foreign_key_check")).toEqual([]);
     migrated.close(); stores.pop();
@@ -83,7 +83,7 @@ describe("schema v9", () => {
     expect(recover(root, deps({ bootTimeMs: () => LATER_BOOT })).code).toBe("recovered");
   });
 
-  test.each([33, 34, 99])("refuses schema version %s without clobbering the database", async (version) => {
+  test.each([34, 35, 99])("refuses schema version %s without clobbering the database", async (version) => {
     const { root } = crashed(null);
     const db = new Database(dbFile(root)); db.exec(`PRAGMA user_version=${version}`); db.close();
     const before = await Bun.file(dbFile(root)).bytes();

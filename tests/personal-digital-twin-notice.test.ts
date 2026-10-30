@@ -94,7 +94,7 @@ test("resource refusal records a unique approval notice and sends only to its or
 test("real service rejects unsafe host targets before model dispatch, including an ENV-only owner pin", async () => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "twin-service-gate-")));
   const previous = process.env.VOXLOOM_NATIVE_CLI_USER_ID;
-  const originalGetuid = process.getuid!;
+  const originalGetuid = process.getuid!, originalGeteuid = process.geteuid!;
   const group = { identity: { ownerAccountId: owner }, hostExecutionAuthorized: true } as never;
   const trigger = { type: "message", conversationId: "room", messageId: "m", senderId: "member", text: "do work" } as never;
   let calls = 0;
@@ -109,6 +109,9 @@ test("real service rejects unsafe host targets before model dispatch, including 
   try {
     process.env.VOXLOOM_NATIVE_CLI_USER_ID = owner;
     await reject(make());
+    process.env.VOXLOOM_NATIVE_CLI_USER_ID = "22222222-2222-4222-8222-222222222222";
+    await reject(make({ nativeCliOwner: () => owner }));
+    process.env.VOXLOOM_NATIVE_CLI_USER_ID = owner;
     await reject(make({ nativeCliOwner: () => owner }), { identity: { ownerAccountId: owner }, hostExecutionAuthorized: false } as never);
     await reject(make({ nativeCliOwner: () => owner, rehearsal: true }));
     await reject(make({ nativeCliOwner: () => owner, execution: { paths: resolvePaths(root), executor: { mode: "isolated", link: () => link } } }));
@@ -118,9 +121,13 @@ test("real service rejects unsafe host targets before model dispatch, including 
     process.getuid = () => 0;
     await reject(rootService);
     process.getuid = originalGetuid;
+    const effectiveRootService = make({ nativeCliOwner: () => owner });
+    process.geteuid = () => 0;
+    await reject(effectiveRootService);
+    process.geteuid = originalGeteuid;
     expect(calls).toBe(0);
   } finally {
-    process.getuid = originalGetuid;
+    process.getuid = originalGetuid; process.geteuid = originalGeteuid;
     if (previous === undefined) delete process.env.VOXLOOM_NATIVE_CLI_USER_ID; else process.env.VOXLOOM_NATIVE_CLI_USER_ID = previous;
     removeBuiltinFixture(root); rmSync(root, { recursive: true, force: true });
   }
