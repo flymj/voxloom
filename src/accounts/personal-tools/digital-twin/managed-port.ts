@@ -116,7 +116,7 @@ export class ManagedTwinDwsPort implements TwinDwsPort {
       try {claim=this.store.claimTwinSend(frozen.identity.ownerAccountId,frozen.identity.generation,frozen.input,authorized);}
       catch(error) {if(error instanceof TwinSendBusyError) return {status:"not_started_busy"};throw error;}
       const capture=this.store.claimPluginResources(claim); if(!capture?.commandsReady) return {status:"failed",reason:"twin_contract_unavailable"};
-      const argv=["chat","+messages-reply","--group",frozen.input.conversationId,"--message-id",frozen.input.replyToMessageId,"--content",frozen.input.text,"--idempotency-key",frozen.input.idempotencyKey];
+      const argv=["chat","+messages-reply","--conversation-id",frozen.input.conversationId,"--message-id",frozen.input.replyToMessageId,"--text",frozen.input.text,"--idempotency-key",frozen.input.idempotencyKey];
       const launch=await this.managed.host.prepare({userId:frozen.identity.ownerAccountId,pluginId:"dws",generation:frozen.identity.generation,claim,selection:capture.selection,config:{...capture.config},identity:account.identity,purpose:"twin_send",signal,deadline:Date.now()+30_000,argv});
       const result=await this.managed.host.runPrepared(launch,()=>{const intent=this.store.armTwinSend(claim!,frozen.identity.generation);armed=true;return intent;},undefined,1_048_576);
       if(result.cleanup!=="confirmed" || result.authority!=="valid" || result.truncated || result.processStatus!=="completed" || result.returncode!==0) return {status:"unknown",reason:"delivery_unconfirmed"};

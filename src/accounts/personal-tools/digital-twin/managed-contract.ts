@@ -25,9 +25,9 @@ function accepts(outputs: string[]): boolean {
     if(search?.cli_path!=="chat +chat-search" || search?.availability!=="available" || search?.effect!=="read"
       || search?.parameters?.query?.type!=="string" || search?.parameters?.["page-all"]?.type!=="boolean" || search?.parameters?.["page-limit"]?.type!=="integer") return false;
     if(reply?.cli_path!=="chat +messages-reply" || reply?.availability!=="available" || reply?.effect!=="write" || reply?.confirmation!=="user_required") return false;
-    if(!["group","message-id","content","idempotency-key"].every(p=>reply?.parameters?.[p]?.type==="string")) return false;
+    if(!["conversation-id","message-id","text","idempotency-key"].every(p=>reply?.parameters?.[p]?.type==="string")) return false;
     const contact=JSON.parse(outputs[7]!);
-    return contact?.cli_path==="contact user search" && contact?.canonical_path==="contact.search_contact_by_key_word" && contact?.availability==="available" && contact?.effect==="read" && contact?.parameters?.query?.type==="string";
+    return contact?.cli_path==="contact user search" && contact?.canonical_path==="contact.search_contact_by_key_word" && contact?.availability==="available" && contact?.effect==="read" && contact?.parameters?.query?.type==="string" && contact?.parameters?.query?.property==="keyword";
   } catch { return false; }
 }
 

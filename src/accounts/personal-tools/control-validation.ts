@@ -11,6 +11,8 @@ const ERRORS = {
   NOT_FOUND: { status: 404, message: "Personal control resource not found." },
   CONFLICT: { status: 409, message: "Personal control operation conflicts with current state." },
   UNAVAILABLE: { status: 503, message: "Personal control operation unavailable." },
+  twin_group_limit: { status: 409, message: "Personal digital twin group limit reached." },
+  twin_contract_unavailable: { status: 503, message: "Personal digital twin DWS contract is unavailable." },
   /** The Agent coordinates several enabled teams and the request named none (design 2026-10-10 §4.1). */
   team_selection_required: { status: 409, message: "The Agent coordinates several teams; choose one." },
   /** The named team (or the team lookup itself) cannot be used now; never downgraded to an ordinary task. */
@@ -130,7 +132,7 @@ export function validateAdmission(value: unknown, options: { allowEmptyPolicy?: 
   const hasTeam = value !== null && typeof value === "object" && Object.hasOwn(value, "team");
   const obj = fields(value, hasTeam ? ["source", "agent", "input", "policy", "idempotencyKey", "team"] : ["source", "agent", "input", "policy", "idempotencyKey"]);
   const src = fields(obj.source, ["provider", "connectionScope", "conversationId", "messageId"]);
-  if (src.provider !== "web" && src.provider !== "dingtalk" && src.provider !== "workbench" && src.provider !== "routine" && src.provider !== "agent" && src.provider !== "a2a") fail("INVALID_INPUT");
+  if (src.provider !== "web" && src.provider !== "dingtalk" && src.provider !== "workbench" && src.provider !== "routine" && src.provider !== "agent" && src.provider !== "a2a" && src.provider !== "digital_twin") fail("INVALID_INPUT");
   const source: PersonalRequestSource = { provider: src.provider, connectionScope: text(src.connectionScope, 512),
     conversationId: text(src.conversationId), messageId: text(src.messageId) };
   const ag = fields(obj.agent, ["ownerAccountId", "agentId", "revision"]);
