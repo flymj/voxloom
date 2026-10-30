@@ -1,6 +1,6 @@
 import { workbenchLoopBrowserSource } from "./loop-client.ts";
-import { workbenchMarkdownBrowserSource } from "./markdown.ts";
 export { WORKBENCH_IME_JS } from "./ime/generated.ts";
+export { WORKBENCH_MARKDOWN_JS } from "./markdown/generated.ts";
 
 import type { FontName } from "./fonts.ts";
 
@@ -103,6 +103,7 @@ export const WORKBENCH_HTML = `<!doctype html>
   </div>
   <div id="feedback" class="feedback" role="status" hidden></div>
   <script defer src="/assets/workbench-ime.js"></script>
+  <script defer src="/assets/workbench-markdown.js"></script>
   <script type="module" src="/assets/workbench.js"></script>
 <dialog id="agent-share-dialog" class="workbench-dialog" aria-labelledby="agent-share-title">
   <form id="agent-share-form">
@@ -170,7 +171,7 @@ export const WORKBENCH_CSS = `
 html, body { margin: 0; height: 100%; overflow: hidden; }
 body { background: var(--bg); color: var(--ink); font-size: var(--fs-base); line-height: var(--lh-base); }
 .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0,0,0,0); }
-.thread-list, .transcript, .loop-panel, .msg .md pre, .msg .md table, .wb-ime-panel, .workbench-dialog, .login-card, .login-veil {
+.thread-list, .transcript, .loop-panel, .msg .md pre, .msg .md .table-wrap, .wb-ime-panel, .workbench-dialog, .login-card, .login-veil {
   scrollbar-width: thin; scrollbar-color: var(--line-2) transparent;
 }
 
@@ -362,7 +363,7 @@ body { background: var(--bg); color: var(--ink); font-size: var(--fs-base); line
 .transcript-inner { max-width: var(--content-w); width: 100%; margin: 0 auto; display: grid; align-content: start; gap: 18px; min-width: 0; }
 .msg, .md { min-width: 0; overflow-wrap: anywhere; }
 .msg { max-width: min(46rem, 100%); }
-.msg.is-user { justify-self: end; background: var(--bubble); border-radius: var(--r-3); padding: 10px 14px; white-space: pre-wrap; }
+.msg.is-user { justify-self: end; background: var(--bubble); border-radius: var(--r-3); padding: 10px 14px; }
 .msg.is-bot, .msg.is-peer { justify-self: start; }
 .msg.is-peer { background: var(--peer); border-radius: var(--r-3); padding: 10px 14px; }
 .msg a { color: var(--link); }
@@ -388,16 +389,38 @@ body { background: var(--bg); color: var(--ink); font-size: var(--fs-base); line
   font-family: var(--mono); font-size: 13px; line-height: 1.55; font-variant-ligatures: none;
 }
 .msg .md pre code { background: none; padding: 0; font-size: inherit; }
+.msg .md figure.code { margin: .65em 0; border: 1px solid var(--line); border-radius: var(--r-2); overflow: hidden; max-width: 100%; }
+.msg .md figure.code figcaption {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  height: 28px; padding: 0 10px; background: var(--panel); color: var(--muted); font-size: 12px;
+}
+.msg .md figure.code .lang { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.msg .md figure.code pre { margin: 0; border: 0; border-radius: 0; background: var(--panel-2); }
+.msg .md figure.code .copy { flex: none; background: none; border: 0; padding: 0 2px; color: var(--muted); font: inherit; font-size: 12px; cursor: pointer; }
+.msg .md figure.code .copy:hover { color: var(--ink); }
+.hljs-keyword, .hljs-built_in { color: var(--link); }
+.hljs-string, .hljs-attr { color: var(--good); }
+.hljs-number, .hljs-literal { color: var(--warn); }
+.hljs-comment { color: var(--muted); font-style: italic; }
+.hljs-title, .hljs-function { color: var(--ink); }
+.hljs-type, .hljs-class { color: var(--warn); }
 .msg .md img { max-width: 100%; height: auto; max-height: 60vh; display: block; border-radius: var(--r-2); }
+.msg .md img:not([src]) { min-height: 2em; background: var(--panel-2); }
 .msg .md blockquote {
   margin: .6em 0; padding: 2px 0 2px 14px;
   border-left: 3px solid var(--accent); color: var(--muted);
 }
 .msg .md hr { border: 0; border-top: 1px solid var(--line); margin: .9em 0; }
-.msg .md table { border-collapse: collapse; margin: .6em 0; width: max-content; max-width: 100%; display: block; overflow-x: auto; font-variant-numeric: tabular-nums; }
+.msg .md .table-wrap { overflow-x: auto; max-width: 100%; margin: .6em 0; scrollbar-width: thin; scrollbar-color: var(--line-2) transparent; }
+.msg .md table { border-collapse: collapse; width: max-content; max-width: 100%; font-variant-numeric: tabular-nums; }
+.msg .md th.align-right, .msg .md td.align-right { text-align: right; }
+.msg .md th.align-center, .msg .md td.align-center { text-align: center; }
 .msg .md th, .msg .md td { border: 1px solid var(--line); padding: 5px 10px; }
 .msg .md th { background: var(--panel); font-weight: 650; }
 .msg .md del { color: var(--muted); }
+.msg.is-user .md h1, .msg.is-user .md h2, .msg.is-user .md h3, .msg.is-user .md h4, .msg.is-user .md h5, .msg.is-user .md h6 { font-size: 1em; font-weight: 650; }
+.msg.is-user .md ul, .msg.is-user .md ol { padding-left: 1.1em; }
+.msg.is-user .md figure.code figcaption { display: none; }
 .msg.is-pending { color: var(--muted); }
 .thinking { display: flex; gap: 4px; align-items: center; height: 22px; }
 .thinking i {
@@ -575,7 +598,11 @@ function hue(id) {
 }
 function avatarClass(id) { return "tone-" + (hue(id) % 6); }
 function mark(name) { return esc(String(name || "·").slice(0, 1)); }
-/*WORKBENCH_MARKDOWN*/
+function renderMarkdown(text, final) {
+  const renderer = globalThis.voxloomWorkbenchMarkdown;
+  if (renderer && typeof renderer.render === "function") return renderer.render(String(text == null ? "" : text), { final: final !== false });
+  return "<p>" + esc(text) + "</p>";
+}
 function storeToken(value) {
   try {
     if (value && state.operator) window.localStorage.setItem(TOKEN_KEY, value);
@@ -1076,12 +1103,11 @@ function renderTranscript() {
         : esc(message.actorDisplayName || agent.displayName));
     return '<article class="msg ' + klass + '">' +
       (meta ? '<div class="meta">' + meta + '</div>' : "") +
-      '<div' + (mine ? "" : ' class="md"') + '>' +
-      (mine ? esc(message.text) : renderMarkdown(message.text)) + '</div></article>';
+      '<div class="md">' + renderMarkdown(message.text, true) + '</div></article>';
   });
   if (state.stream && hasVisibleAnswer(state.stream.content)) {
     rows.push('<article class="msg is-bot"><div class="meta">' +
-      esc(agent.displayName) + '</div><div class="md">' + renderMarkdown(state.stream.content) + '</div></article>');
+      esc(agent.displayName) + '</div><div class="md">' + renderMarkdown(state.stream.content, false) + '</div></article>');
   } else if (busy) {
     rows.push(thinkingMarkup(agent.displayName, label, state.task));
   }
@@ -1376,9 +1402,38 @@ threadList.addEventListener("click", function(event) {
   const button = event.target.closest("button[data-agent]");
   if (button) openAgent(button.dataset.agent, button.dataset.team || "").catch(reportError);
 });
+function copyViaTextarea(text) {
+  const area = document.createElement("textarea");
+  area.value = text;
+  area.setAttribute("readonly", "");
+  area.className = "sr";
+  document.body.appendChild(area);
+  area.select();
+  let ok = false;
+  try { ok = document.execCommand("copy"); } catch (error) { ok = false; }
+  area.remove();
+  return ok;
+}
 transcript.addEventListener("click", function(event) {
-  const button = event.target.closest("button[data-approval-act]");
-  if (button) decideApproval(button.dataset.approvalId, button.dataset.approvalAct).catch(reportError);
+  const approval = event.target.closest("button[data-approval-act]");
+  if (approval) { decideApproval(approval.dataset.approvalId, approval.dataset.approvalAct).catch(reportError); return; }
+  const button = event.target.closest("button.copy[data-copy]");
+  if (!button) return;
+  const figure = button.closest("figure");
+  const code = figure ? figure.querySelector("pre > code") : null;
+  if (!code) return;
+  const text = code.textContent || "";
+  const done = function() {
+    button.textContent = "已复制";
+    if (button.copyTimer) clearTimeout(button.copyTimer);
+    button.copyTimer = setTimeout(function() { button.textContent = "复制"; }, 1500);
+  };
+  const fallback = function() { if (copyViaTextarea(text)) done(); };
+  if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+    navigator.clipboard.writeText(text).then(done, fallback);
+  } else {
+    fallback();
+  }
 });
 document.querySelector("#task-mode-toggle").addEventListener("click", function() { toggleTaskMode().catch(reportError); });
 let roomEditor = null;
@@ -1584,10 +1639,7 @@ loginForm.addEventListener("submit", async function(event) {
 restoreSession();
 `;
 
-export const WORKBENCH_JS = WORKBENCH_JS_TEMPLATE.replace(
-  "/*WORKBENCH_MARKDOWN*/",
-  workbenchMarkdownBrowserSource(),
-);
+export const WORKBENCH_JS = WORKBENCH_JS_TEMPLATE;
 
 export const WORKBENCH_ICON_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="VoxLoom">
   <rect width="64" height="64" rx="14" fill="#141414"/>
