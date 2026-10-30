@@ -12,7 +12,8 @@ process.on("exit", () => removeBuiltinFixture(root));
 const sourceFreeCwd = join(root, "empty");
 mkdirSync(sourceFreeCwd);
 const binary = join(import.meta.dir, "..", "dist", "voxloom");
-const environment = { PATH: process.env.PATH ?? "" };
+// Smoke fixtures must not load the operator's personal compatibility hooks.
+const environment = { PATH: process.env.PATH ?? "", FLYCLAW_HOOKS_COMPAT: "none" };
 
 function gitValue(cwd: string, args: string[]): string {
   const result = Bun.spawnSync(["git", "-C", cwd, ...args]);
