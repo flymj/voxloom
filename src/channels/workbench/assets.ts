@@ -99,6 +99,7 @@ export const WORKBENCH_HTML = `<!doctype html>
         <section class="transcript" id="transcript" aria-live="polite"><div class="transcript-inner" id="transcript-inner"></div></section>
         <button type="button" class="jump-new" id="jump-new" hidden>新消息 ↓</button>
       </div>
+      <div class="composer-area">
       <form class="composer" id="composer" data-web-ime-anchor>
         <div class="composer-box">
           <textarea id="draft" rows="1" placeholder="先选择一个 Agent" disabled></textarea>
@@ -109,8 +110,9 @@ export const WORKBENCH_HTML = `<!doctype html>
             <button type="submit" class="icon-btn send" id="send" disabled aria-label="发送">↑</button>
           </div>
         </div>
-        <div class="composer-foot" aria-hidden="true"></div>
       </form>
+        <div class="composer-foot" aria-hidden="true"></div>
+      </div>
     </main>
   </div>
   <div id="feedback" class="feedback" role="status" hidden></div>
@@ -327,11 +329,11 @@ body { background: var(--bg); color: var(--ink); font-size: var(--fs-base); line
   grid-area: head; position: relative; display: flex; align-items: center; justify-content: space-between;
   gap: 12px; padding: 10px 16px; min-height: var(--head-h); border-bottom: 1px solid var(--line);
 }
-.stage-identity { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.stage-identity { display: flex; align-items: center; gap: 10px; flex: 1 1 auto; min-width: min(160px, 45%); }
 .stage-copy { display: grid; min-width: 0; }
 .stage-copy strong { font-size: 14px; line-height: 1.3; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .stage-copy small { color: var(--muted); font-size: 12px; line-height: 1.3; min-height: 1em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.stage-actions { display: flex; align-items: center; flex-wrap: nowrap; justify-content: flex-end; gap: 8px; min-width: 0; flex: 1 1 auto; }
+.stage-actions { display: flex; align-items: center; flex-wrap: nowrap; justify-content: flex-end; gap: 8px; min-width: 0; flex: 0 1 auto; }
 .stage-actions > * { flex: none; }
 .head-menu { position: relative; }
 .head-menu[hidden] { display: none; }
@@ -497,8 +499,9 @@ body { background: var(--bg); color: var(--ink); font-size: var(--fs-base); line
 .approval-card .actions { display: flex; gap: 8px; }
 
 /* composer: an ordinary grid row (never fixed or sticky), centred on the same column as the transcript */
+/* The IME anchor is the form itself; the foot below it (outside the anchor) reserves the line where the fixed IME hint lands. */
+.composer-area { grid-area: composer; justify-self: center; width: min(var(--content-w), calc(100% - 48px)); margin: 0 auto; min-width: 0; }
 .composer {
-  grid-area: composer; justify-self: center; width: min(var(--content-w), calc(100% - 48px)); margin: 0 auto 0;
   display: grid; gap: 0;
 }
 .composer-box { border: 1px solid var(--line); background: var(--panel); border-radius: var(--r-3); display: grid; }
@@ -510,7 +513,7 @@ body { background: var(--bg); color: var(--ink); font-size: var(--fs-base); line
 .composer-bar { display: flex; align-items: center; gap: 8px; padding: 2px 6px 6px 6px; }
 .composer-hint { margin-left: auto; color: var(--muted-2); font-size: 12px; }
 .composer-ime { color: var(--muted-2); font-size: 12px; }
-.composer-foot { height: 20px; }
+.composer-foot { height: 24px; }
 .icon-btn {
   position: relative; width: 32px; height: 32px; border-radius: var(--r-pill); border: 0; background: transparent;
   color: var(--ink); font: inherit; cursor: pointer; padding: 0; display: grid; place-items: center; flex: none;
@@ -575,7 +578,7 @@ button:disabled { opacity: .45; cursor: not-allowed; }
   .stage-head { padding: 8px 12px; }
   .stage-actions { justify-content: flex-end; gap: 6px; }
   .transcript { padding: 16px 12px; }
-  .composer { width: calc(100% - 24px); }
+  .composer-area { width: calc(100% - 24px); }
   .composer textarea { padding: 8px 12px 4px; }
 }
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; scroll-behavior: auto !important; } }
@@ -592,6 +595,7 @@ button:disabled { opacity: .45; cursor: not-allowed; }
 .wb-ime-panel .wb-ime-pages { font-size: 12px; color: var(--muted-2); }
 .wb-ime-list { display: flex; gap: 12px; margin: 0; padding: 0; list-style: none; }
 .wb-ime-list .is-active { font-weight: 600; color: var(--accent); }
+.shell.threads-open ~ .wb-ime-hint { display: none; }
 .wb-ime-hint {
   position: fixed; z-index: var(--z-ime-hint); pointer-events: none; white-space: nowrap;
   font-size: 12px; color: var(--muted-2);
@@ -873,8 +877,16 @@ function layoutStageActions() {
   const restore = function() {
     movable.forEach(function(button) { if (button && button.parentNode === headPopover) stageActions.insertBefore(button, teamChips || headMenu); });
   };
-  const fits = function() { return stageActions.scrollWidth <= stageActions.clientWidth; };
-  if (!stageActions.scrollWidth && !stageActions.clientWidth) return;
+  // Items overflow on the start side (justify-content: flex-end), which scrollWidth ignores: sum the item widths instead.
+  const fits = function() {
+    let total = 0, count = 0;
+    Array.prototype.forEach.call(stageActions.children, function(el) {
+      if (el.hidden) return;
+      total += el.getBoundingClientRect().width; count += 1;
+    });
+    return total + Math.max(0, count - 1) * 8 <= stageActions.clientWidth + 0.5;
+  };
+  if (!stageActions.clientWidth || typeof stageActions.getBoundingClientRect !== "function") return;
   restore();
   headMenu.hidden = true;
   if (fits()) return;

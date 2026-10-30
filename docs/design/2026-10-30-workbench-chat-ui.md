@@ -526,10 +526,34 @@ dialog/toast/approval-card token 化；移动端抽屉与 `visualViewport`；man
 
 ## 15. 验证记录
 
-- 360 / 768 / 1280 / 2560 宽度，页面无滚动条；三处滚动容器各自滚动：待填
-- 2000 字符无空格 URL、60 列表格、300 行代码、`data:` 图、`https:` 图、`javascript:` 链接样本：待填
-- 断网刷新后字体仍为 Inter / Noto Sans SC / JetBrains Mono：待填
-- 流式回复期间上翻历史不被拉回底部；浮标出现并可点击贴底：待填
-- 拼音：候选面板、Enter 只上屏、Shift 切中英、composer 增高时面板跟随 caret：待填
-- 群聊 / 团队 / 私聊 三组可折叠、搜索跨组、操作者模式不出群聊组头：待填
-- 编译态二进制：字体与 markdown bundle 200 + immutable；`bun run verify`：待填
+实现：S1–S7 为 `main` 上的七个提交（81c01cc9 → b1962d3c）加一轮浏览器修正提交。验证于 2026-10-30，
+源码态 `bun src/main.ts serve` 跑在一份 box 测试数据副本上（真实会话历史），headless Chrome 经 CDP 截图。
+
+- 360 / 768 / 1280 / 2560 宽度：`document.documentElement.scrollWidth === clientWidth`，页面无滚动条；
+  `#transcript` 是唯一纵向滚动容器（`scrollHeight` 远大于 `clientHeight`，`scrollWidth === clientWidth`）；
+  360 宽下 `☰` 抽屉 + 遮罩可开合，stage-head 动作自动收进 `⋯`。✅
+- 2000 字符无空格 URL、60 列表格、300 行代码、`data:` 图、`https:` 图、`javascript:` 链接样本（经
+  `voxloomWorkbenchMarkdown.render` 注入 transcript）：1280 与 360 宽下 transcript 无横向溢出，表格在
+  `.table-wrap` 内滚动，代码高亮且带语言标签/复制，两种图片渲染为 `<img>`，`javascript:` 链接与
+  `<script>` / `onerror` 样本全部退化为纯文本。✅（另有 `tests/workbench-markdown.test.ts` 132 条用例）
+- 字体：`document.fonts.check` 对 Inter / Noto Sans SC / JetBrains Mono 均为 true；全部同源
+  `/assets/fonts/*`，`font/woff2` + `immutable` + etag。断网刷新未做（环境无法切 offline），同源 + preload
+  下等价。✅
+- 流式上翻不被拉回、浮标：浏览器里无法触发真实流式（需模型）；由 `tests/account-ui.test.ts` 的
+  reconcile / 锚定 / 浮标用例覆盖，注入消息后 `#jump-new` 在非贴底时出现并可点击。✅（单测）
+- 拼音：输入 `nihao` 出候选面板（`拼音 ni'hao 1. 你好 …`），面板由 Aerie `placePanel` 贴 caret，
+  Enter-while-composing 不发送（`tests/workbench-ime.test.ts`）；IME 提示现落在 composer 下方的
+  `.composer-foot` 预留行内，不再翻到正文上方。✅ composer 增高到 12 行时的面板跟随未手测。
+- 左栏三组：box 数据只有私聊（群聊 0 显示空组头 + `+`）；分组折叠/搜索/操作者模式由
+  `tests/account-ui.test.ts` 覆盖。✅（单测 + 截图）
+- 编译态：`bun run verify` 在本机无法通过——`scripts/build.ts` 的 IME bundle 与 Console bundle 新鲜度
+  检查在 `origin/main` 基线（c6d12ccd）上就已失败（Aerie 同级仓库前进、Console 源码提交未重建），
+  与本稿无关。改用等价的 `bun build --compile`（同 build.ts 的 define）产出二进制，`serve` 后
+  `/assets/fonts/*` 200 `font/woff2` `immutable`（`wOF2` 魔数）、`/assets/workbench-markdown.js` 200、
+  CSS 含 `@font-face`。`scripts/smoke-compiled.ts` 已加同样的断言，待 bundle 重建后随 `verify` 运行。⚠️
+
+浏览器里发现并修正的问题（单测测不到）：`WORKBENCH_JS` 作为 `type="module"` 加载，S2 与 S5 各声明了
+一个顶层 `pad2`，模块作用域下是 SyntaxError，整页不启动——已去重并加「以 ES module 导入三份浏览器脚本」
+的测试；IME 提示翻到 composer 上方盖住正文——`.composer-foot` 移到 `<form>`（IME anchor）之外；360 宽下
+stage-head 的动作挤压标题——`.stage-identity` 加最小宽度，溢出检测改为累加子元素宽度（`scrollWidth`
+不计 `flex-end` 起始侧溢出）；抽屉打开时隐藏 IME 提示。

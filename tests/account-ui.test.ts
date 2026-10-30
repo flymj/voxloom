@@ -954,7 +954,10 @@ test("composer markup keeps the IME anchor around the draft and adds the box, ba
   const form = html.slice(html.indexOf('<form class="composer"'), html.indexOf("</form>", html.indexOf('<form class="composer"')));
   expect(form).toContain('id="composer" data-web-ime-anchor');
   expect(form.indexOf('id="draft"')).toBeGreaterThan(-1);
-  for (const cls of ["composer-box", "composer-bar", "composer-foot", "composer-ime"]) expect(form).toContain(cls);
+  for (const cls of ["composer-box", "composer-bar", "composer-ime"]) expect(form).toContain(cls);
+  // The foot sits outside the IME anchor (below the form) so the fixed hint has room beneath the anchor.
+  const area = html.slice(html.indexOf('<div class="composer-area">'), html.indexOf("</main>"));
+  expect(area.indexOf("composer-foot")).toBeGreaterThan(area.indexOf("</form>"));
   expect(form).toMatch(/id="attach"[^>]*aria-disabled="true"/);
   expect(form).not.toMatch(/id="attach"[^>]*\sdisabled/);
   expect(form).not.toContain("附件稍后支持");
