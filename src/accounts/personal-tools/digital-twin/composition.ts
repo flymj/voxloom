@@ -1,7 +1,7 @@
 import type { PersonalControlStore } from "../control-store.ts";
 import { fail } from "../control-validation.ts";
 import { TwinAdmissionInvalidError, TwinTriggerConsumer, type TwinAdmissionPort } from "./admission.ts";
-import { TwinDelivery, deliveryAuthorityFromAdmission } from "./delivery.ts";
+import { TwinDelivery, deliveryAuthorityFromAdmission, recoverInterruptedDeliveries } from "./delivery.ts";
 import { createManagedDwsContractHost } from "./managed-contract.ts";
 import { createManagedTwinListener, ManagedTwinDwsPort } from "./managed-port.ts";
 import { TwinService } from "./service.ts";
@@ -246,6 +246,7 @@ export class TwinHost implements TwinHttpPort {
     if (this.started || this.stopping) return;
     this.started = true;
     for (const owner of this.control.twinRecoveryOwners()) {
+      recoverInterruptedDeliveries(this.control.digitalTwins(),owner);
       if (this.control.hasTwinStreamOwner(owner)) {
         const result = await this.managed.recoverOwner(owner, new AbortController().signal);
         if (result.state !== "recovered") { this.held.add(owner); continue; }

@@ -2,7 +2,7 @@ import { removeAccountTestRoot } from "./helpers/plugin-account.ts";
 import { afterEach, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { createHash, randomUUID } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { startAdminConsole } from "../src/admin/console-server.ts";
@@ -53,7 +53,7 @@ async function fixture(prepare: (args: { root: string; owner: string; owner2: st
 
 test.each([
   ["approval", "none"], ["automatic", "none"],
-  ["approval", "before"], ["automatic", "before"], ["approval", "after"], ["automatic", "during"], ["approval", "disable"], ["automatic", "disable_during"], ["approval", "accepted"], ["approval", "crossowner"], ["approval", "rotation"],
+  ["approval", "before"], ["automatic", "before"], ["approval", "after"], ["automatic", "during"], ["approval", "disable"], ["automatic", "disable_during"], ["approval", "accepted"], ["approval", "crossowner"], ["approval", "rotation"], ["approval", "busy"], ["approval", "busy_before"],
   ...(process.env.VOXLOOM_TASK6_CRASH_ROOT ? [["automatic", "crash"] as const] : []),
 ] as const)("root handles %s delivery with %s resource change", async (mode, change) => {
   const priorBinary = process.env.VOXLOOM_DWS_BINARY, priorHash = process.env.VOXLOOM_DWS_SHA256, priorSandbox = process.env.VOXLOOM_PERSONAL_PROVIDER_SANDBOX;
@@ -78,6 +78,7 @@ test.each([
       const script = `#!/bin/sh\ncase "$*" in\n*' version') printf 'Version: v1.0.62\\nCommit: 70323e1\\n' ;;\n*' event schema user_im_message_receive_group --flatten') echo '${event("user_im_message_receive_group", "group", ["group"])}' ;;\n*' event schema user_im_message_receive_at --flatten') echo '${event("user_im_message_receive_at", "at", [])}' ;;\n*' schema --cli-path chat +chat-search --compact') echo '${search}' ;;\n*' schema --cli-path chat +messages-reply --compact') echo '${reply}' ;;\n*' schema --cli-path contact user search --compact') echo '{"cli_path":"contact user search","canonical_path":"contact.search_contact_by_key_word","availability":"available","effect":"read","parameters":{"query":{"type":"string","property":"keyword"}}}' ;;\n*' contact user search --query person --format json') echo '{"result":[{"userId":"person","openDingTalkId":"self"}]}' ;;\n*' event consume --help') echo 'Usage: dws event consume --flatten --group' ;;\n*' event stop --help') echo 'Usage: dws event stop [subscribe_id] --yes' ;;\n*' chat +chat-search --query test --page-all --page-limit 10 -f json') echo '{"chats":[{"openConversationId":"room","name":"Room"}],"count":1,"complete":true,"hasMore":false,"partial":false,"failedCount":0,"failures":[]}' ;;\n*' event consume user_im_message_receive_group --group room --flatten') echo '[event] ready event_key=user_im_message_receive_group bus_pid=1 subscribe_id=group' >&2; echo '${line("user_im_message_receive_group", "context")}'; echo '${line("user_im_message_receive_group", "trigger")}'; echo '${line("user_im_message_receive_group", "trigger")}'; trap 'exit 0' TERM; while :; do sleep 1; done ;;\n*' event consume user_im_message_receive_at --flatten') echo '[event] ready event_key=user_im_message_receive_at bus_pid=1 subscribe_id=mention' >&2; echo '${line("user_im_message_receive_at", "trigger")}'; echo '${line("user_im_message_receive_at", "trigger")}'; trap 'exit 0' TERM; while :; do sleep 1; done ;;\n*' chat +messages-reply '*) echo "$*" >> '${root}/sends'; while [ "$#" -gt 0 ]; do case "$1" in --idempotency-key) key="$2"; shift ;; esac; shift; done; echo "{\\"contractVersion\\":\\"im.message-reply.v1\\",\\"conversationId\\":\\"room\\",\\"referencedMessage\\":{\\"messageId\\":\\"trigger\\",\\"senderOpenDingTalkId\\":\\"member\\"},\\"idempotencyKey\\":\\"$key\\",\\"deliveryStatusKnown\\":true,\\"deliveryStatus\\":\\"accepted\\"}" ;;\n*' event stop group --yes') echo 'cancelled personal subscription group; personal bus still running' ;;\n*' event stop mention --yes') echo 'cancelled personal subscription mention; personal bus still running' ;;\n*) exit 8 ;; esac\n`;
       const otherGroup = JSON.stringify({ type: "user_im_message_receive_at", conversation_id: "other-room", message_id: "other", sender_open_dingtalk_id: "member", content: "private other group" });
       let controlledScript = script.replace(`echo '${line("user_im_message_receive_at", "trigger")}'`, `echo '${otherGroup}'; echo '${line("user_im_message_receive_at", "trigger")}'`);
+      if (change === "busy" || change === "busy_before") controlledScript = controlledScript.replace("echo '{\"chats\":[", `if [ -f '${root}/hold-search' ]; then touch '${root}/search-started'; while [ -f '${root}/hold-search' ]; do sleep 0.1; done; fi; echo '{"chats":[`);
       if (change === "crash") {
         controlledScript = controlledScript.replaceAll("trap 'exit 0' TERM", `echo $$ >> '${root}/stream-pids'; trap 'exit 0' TERM`);
         controlledScript = controlledScript.replace(`echo "$*" >> '${root}/sends';`, `echo "$*" >> '${root}/sends'; if [ ! -f '${root}/crashed' ]; then touch '${root}/crashed'; kill -9 "$PPID"; exit 0; fi;`);
@@ -94,7 +95,7 @@ test.each([
           createPersonalCredentialDirs(root).ensureGenerationDir(account, "dws", candidate.generation);
         }
       } finally { store.close(); }
-      if (!["none", "crossowner", "rotation", "disable_during", "crash"].includes(change)) {
+      if (!["none", "crossowner", "rotation", "disable_during", "crash", "busy"].includes(change)) {
         const skill = join(root, "shared-reader"); mkdirSync(skill);
         writeFileSync(join(skill, "SKILL.md"), "---\nname: shared-reader\ndescription: shared reader\nvoxloom-access: read\n---\nRead shared information.\n");
         SkillLibrary.open(prepareAccountTenant(resolvePaths(root, {}), owner).root).install({ kind: "path", path: skill }, { actor: owner });
@@ -107,7 +108,7 @@ test.each([
     const candidates = await search.json() as { candidates: Array<{ id: string }> };
     const selected = await f.call(f.a, base + "/groups", "POST", { candidateIds: [candidates.candidates[0]!.id] }); expect(selected.status).toBe(200);
     const groups = await selected.json() as Array<{ id: string; revision: number }>;
-    if (!["none", "crossowner", "rotation", "disable_during", "crash"].includes(change)) {
+    if (!["none", "crossowner", "rotation", "disable_during", "crash", "busy"].includes(change)) {
       const planned = await f.call(f.a, base + `/groups/${groups[0]!.id}/share-plan`, "POST", { expectedRevision: groups[0]!.revision, skills: ["shared-reader"], plugins: [], mcp: [] });
       expect(planned.status).toBe(200);
       const plan = await planned.json() as { token: string };
@@ -116,7 +117,7 @@ test.each([
       groups[0] = await confirmed.json() as typeof groups[number];
     }
     const installedSkill = join(f.root, "users", f.a.user.userId, "skill-library", "skills", "shared-reader", "SKILL.md");
-    if (change === "before") writeFileSync(installedSkill, "private altered content");
+    if (change === "before" || change === "busy_before") writeFileSync(installedSkill, "private altered content");
     const enabledResponse = await f.call(f.a, base + "/groups/" + groups[0]!.id, "PATCH", { expectedRevision: groups[0]!.revision, enabled: true, replyMode: mode });
     expect(enabledResponse.status).toBe(200);
     const enabledGroup = await enabledResponse.json() as typeof groups[number];
@@ -129,13 +130,14 @@ test.each([
     }
     expect((await f.call(f.a, base + "/config", "PATCH", { agentId: f.agent.agentId, enabled: true, expectedRevision: 1 })).status).toBe(200);
     let ready = false, tasks: unknown[] = [];
-    for (let n = 0; n < 200 && (!ready || (change !== "before" && !tasks.length)); n++) {
+    const preAdmission = change === "before" || change === "busy_before";
+    for (let n = 0; n < 200 && (!ready || (!preAdmission && !tasks.length)); n++) {
       const status = await (await f.call(f.a, base + "/status")).json() as { state: string }; ready ||= status.state === "ready";
       tasks = await (await f.call(f.a, "personal-tasks")).json() as unknown[];
-      if (!ready || (change !== "before" && !tasks.length)) await Bun.sleep(50);
+      if (!ready || (!preAdmission && !tasks.length)) await Bun.sleep(50);
     }
     expect(ready).toBe(true);
-    if (change !== "before") { expect(tasks).toHaveLength(1); expect(tasks[0]).toMatchObject({ request: { source: { provider: "digital_twin", conversationId: "room", messageId: "trigger" } } }); }
+    if (!preAdmission) { expect(tasks).toHaveLength(1); expect(tasks[0]).toMatchObject({ request: { source: { provider: "digital_twin", conversationId: "room", messageId: "trigger" } } }); }
     if (change === "during") { await entered.promise; writeFileSync(installedSkill, "private altered content"); release.resolve(); }
     if (change === "disable_during") {
       await entered.promise;
@@ -171,17 +173,38 @@ test.each([
         await Bun.sleep(50);
       }
     }
-    if (change === "before" || change === "after" || change === "during") {
+    if (preAdmission || change === "after" || change === "during") {
       expect(draft).toMatchObject({ kind: "resource_notice", taskId: null });
-      expect(draft.text).toBe(change === "before" ? "本次请求未执行：本群共享授权已发生变化，请共享所有者重新确认授权后重新 @。" : "本次结果未发送：本群共享授权已发生变化，请共享所有者重新确认授权。");
+      expect(draft.text).toBe(preAdmission ? "本次请求未执行：本群共享授权已发生变化，请共享所有者重新确认授权后重新 @。" : "本次结果未发送：本群共享授权已发生变化，请共享所有者重新确认授权。");
       expect(draft.text).not.toContain("private altered content"); expect(draft.text).not.toContain("Controlled answer");
-      if (change === "before") expect(await (await f.call(f.a, "personal-tasks")).json()).toEqual([]);
+      if (preAdmission) expect(await (await f.call(f.a, "personal-tasks")).json()).toEqual([]);
     } else expect(draft.text).toBe("Controlled answer");
     if (change === "disable") {
       expect((await f.call(f.a, base + `/groups/${enabledGroup.id}`, "PATCH", { expectedRevision: enabledGroup.revision, enabled: false })).status).toBe(200);
       const refusal = await f.call(f.a, base + `/drafts/${draft.id}/decision`, "POST", { revision: draft.revision, digest: draft.digest, decision: "approve" });
       expect(refusal.status).toBe(200); expect(await refusal.json()).toMatchObject({ status: "cancelled" });
       expect(existsSync(join(f.root, "sends"))).toBe(false);
+      return;
+    }
+    if (change === "busy" || change === "busy_before") {
+      writeFileSync(join(f.root, "hold-search"), "hold");
+      const searchInFlight = f.call(f.a, base + "/group-search", "POST", { query: "test" });
+      try {
+        for (let n = 0; n < 200 && !existsSync(join(f.root, "search-started")); n++) await Bun.sleep(25);
+        expect(existsSync(join(f.root, "search-started"))).toBe(true);
+        const decision = await f.call(f.a, base + `/drafts/${draft.id}/decision`, "POST", { revision: draft.revision, digest: draft.digest, decision: "approve" });
+        expect(decision.status).toBe(200);
+        expect(await decision.json()).toMatchObject({ id: draft.id, status: "pending" });
+        expect(existsSync(join(f.root, "sends"))).toBe(false);
+      } finally { unlinkSync(join(f.root, "hold-search")); await searchInFlight; }
+      for (let n = 0; n < 200; n++) {
+        const current = await (await f.call(f.a, base + "/drafts")).json() as typeof drafts;
+        if (current[0]?.status === "accepted") { expect(current[0]!.id).toBe(draft.id); break; }
+        if (n === 199) throw Error("busy draft was not retried");
+        await Bun.sleep(50);
+      }
+      expect(readFileSync(join(f.root, "sends"), "utf8").trim().split("\n")).toHaveLength(1);
+      expect(readFileSync(join(f.root, "sends"), "utf8")).toContain(`--idempotency-key ${draft.id}`);
       return;
     }
     if (change === "rotation") {
@@ -253,7 +276,7 @@ test.each([
   }
 }, 30_000);
 
-test.skipIf(Boolean(process.env.VOXLOOM_TASK6_CRASH_ROOT))("provider acceptance before root crash is held and not resent when cleanup is unproven", async () => {
+test.skipIf(Boolean(process.env.VOXLOOM_TASK6_CRASH_ROOT))("provider acceptance before root crash becomes unknown while listener cleanup remains held", async () => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "twin-crash-")));
   const priorBinary = process.env.VOXLOOM_DWS_BINARY, priorHash = process.env.VOXLOOM_DWS_SHA256;
   const child = Bun.spawn([process.execPath, "test", "tests/personal-digital-twin-e2e.test.ts", "-t", "automatic delivery with crash"], {
@@ -281,7 +304,7 @@ test.skipIf(Boolean(process.env.VOXLOOM_TASK6_CRASH_ROOT))("provider acceptance 
     const host = await startAdminConsole({ paths: resolvePaths(root, {}), port: 0, token: "parent-operator-token", accountWorkers: { ensure: async () => { throw Error("unexpected worker"); }, reconcile: async () => {}, close: async () => {} } });
     try {
       const response = await fetch(host.origin + "/api/auth/v1/personal-digital-twin/drafts", { headers: { cookie: `voxloom_session=${session.session}`, "x-voxloom-account-id": session.owner, origin: host.origin } });
-      expect(await response.json()).toMatchObject([{ status: "sending" }]);
+      expect(await response.json()).toMatchObject([{ status: "unknown" }]);
       const status = await fetch(host.origin + "/api/auth/v1/personal-digital-twin/status", { headers: { cookie: `voxloom_session=${session.session}`, "x-voxloom-account-id": session.owner, origin: host.origin } });
       expect(await status.json()).toMatchObject({ state: "degraded", reason: "cleanup_pending" });
       await Bun.sleep(1500);

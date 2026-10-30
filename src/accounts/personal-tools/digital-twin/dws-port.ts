@@ -5,7 +5,7 @@ export type TwinTransportRecord = { type: "ready"; eventKey?: string; subscripti
   type: "message" | "mention"; conversationId: string; messageId: string; senderId: string; text: string;
   senderName?: string; replyToMessageId?: string;
 };
-export type TwinSendReceipt = { status: "sent"; messageId?: string } | { status: "accepted"; messageId?: string } | { status: "failed" | "unknown"; reason: string };
+export type TwinSendReceipt = { status: "sent"; messageId?: string } | { status: "accepted"; messageId?: string } | { status: "failed" | "unknown"; reason: string } | { status: "not_started_busy" };
 /** expectedSenderId comes from the verified triggering message, never from a client-supplied alias. */
 export interface TwinSendInput { conversationId:string; replyToMessageId:string; expectedSenderId:string; text:string; idempotencyKey:string }
 export interface TwinDwsPort {

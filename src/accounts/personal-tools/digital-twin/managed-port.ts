@@ -1,4 +1,4 @@
-import type { PersonalControlStore } from "../control-store.ts";
+import { TwinSendBusyError, type PersonalControlStore } from "../control-store.ts";
 import { DwsEventDecoder, matchesDwsEventSlot, parseDwsGroupSearch, parseDwsSubscriptionError, type TwinDwsPort, type TwinTransportRecord, type TwinSendReceipt, type TwinSendInput } from "./dws-port.ts";
 import type { TwinIdentity } from "./model.ts";
 import type { createManagedDwsContractHost } from "./managed-contract.ts";
@@ -100,15 +100,17 @@ export class ManagedTwinDwsPort implements TwinDwsPort {
     const authorized=()=>{try{return permit?.isCurrent()===true;}catch{return false;}};
     if(!authorized()) return {status:"failed",reason:"twin_send_not_authorized"};
     try {
-      if(!await this.managed.probe(frozen.identity,signal)) return {status:"failed",reason:"twin_contract_unavailable"};
+      if(!await this.managed.probe(frozen.identity,signal,{reportBusy:true})) return {status:"failed",reason:"twin_contract_unavailable"};
     } catch(error) {
+      if(error instanceof TwinSendBusyError) return {status:"not_started_busy"};
       return {status:"failed",reason:error instanceof Error && error.message==="cleanup_pending" ? "cleanup_pending" : "twin_contract_unavailable"};
     }
     let claim:ReturnType<PersonalControlStore["claimProvider"]>|undefined, armed=false;
     try {
       const account=this.store.currentBinding(frozen.identity.ownerAccountId,"dws",frozen.identity.generation);
       if(!account.identity || account.identity.organizationId!==frozen.identity.organizationId || account.identity.subjectId!==frozen.identity.subjectId) return {status:"failed",reason:"twin_identity_invalid"};
-      claim=this.store.claimTwinSend(frozen.identity.ownerAccountId,frozen.identity.generation,frozen.input,authorized);
+      try {claim=this.store.claimTwinSend(frozen.identity.ownerAccountId,frozen.identity.generation,frozen.input,authorized);}
+      catch(error) {if(error instanceof TwinSendBusyError) return {status:"not_started_busy"};throw error;}
       const capture=this.store.claimPluginResources(claim); if(!capture?.commandsReady) return {status:"failed",reason:"twin_contract_unavailable"};
       const argv=["chat","+messages-reply","--conversation-id",frozen.input.conversationId,"--message-id",frozen.input.replyToMessageId,"--text",frozen.input.text,"--idempotency-key",frozen.input.idempotencyKey];
       const launch=await this.managed.host.prepare({userId:frozen.identity.ownerAccountId,pluginId:"dws",generation:frozen.identity.generation,claim,selection:capture.selection,config:{...capture.config},identity:account.identity,purpose:"twin_send",signal,deadline:Date.now()+30_000,argv});

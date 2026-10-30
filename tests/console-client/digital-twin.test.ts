@@ -2,6 +2,20 @@ import { expect, test } from "bun:test";
 import { featureHarness, flush } from "./support/feature-harness.ts";
 
 const base = "/api/auth/v1/personal-digital-twin";
+test("pending delivery explains that a busy account will resume automatically", async () => {
+  const id = "aaaaaaaa-1111-4111-8111-111111111111";
+  const h = await featureHarness("./features/personal-account/digital-twin.ts", "createDigitalTwin", async path => {
+    if (path === "/api/auth/v1/agents" || path === base + "/groups") return [];
+    if (path === base + "/config") return null;
+    if (path === base + "/status") return { state: "stopped", reason: null, coverage: null, history: [], resourceIssues: [] };
+    if (path === base + "/drafts") return [{ id, kind: "task", taskId: id, groupName: "团队", text: "答复", digest: "a".repeat(64), revision: 1, status: "pending", createdAt: 1, updatedAt: 1, expiresAt: 2 }, { id: "bbbbbbbb-1111-4111-8111-111111111111", kind: "task", taskId: id, groupName: "团队", text: "答复", digest: "a".repeat(64), revision: 1, status: "sending", createdAt: 1, updatedAt: 1, expiresAt: 2 }];
+    throw Error("unexpected request");
+  });
+  await h.page.refresh(); await flush();
+  expect(h.page.node.textContent).toContain("等待发送；帐号忙时将在空闲后自动继续");
+  expect(h.page.node.textContent).toContain("发送中或状态待确认");
+  h.dispose();
+});
 test("search displays a single candidate without selecting it and reports accepted receipt accurately", async () => {
   const id = "aaaaaaaa-1111-4111-8111-111111111111", digest = "a".repeat(64);
   const h = await featureHarness("./features/personal-account/digital-twin.ts", "createDigitalTwin", async (path, options) => {

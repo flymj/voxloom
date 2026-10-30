@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { DwsEventDecoder, parseDwsGroupSearch, parseDwsSubscriptionError, matchesDwsEventSlot } from "../src/accounts/personal-tools/digital-twin/dws-port.ts";
-import { PersonalControlStore } from "../src/accounts/personal-tools/control-store.ts";
+import { PersonalControlStore, TwinSendBusyError } from "../src/accounts/personal-tools/control-store.ts";
+import { ManagedTwinDwsPort } from "../src/accounts/personal-tools/digital-twin/managed-port.ts";
 import { installAccountTestPlugin, removeAccountTestRoot } from "./helpers/plugin-account.ts";
 import { chmodSync, existsSync, mkdtempSync, readFileSync, realpathSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -16,6 +17,15 @@ import { PluginAccountHost } from "../src/plugins/account-host.ts";
 import { PersonalProcessHost } from "../src/accounts/personal-tools/process-host.ts";
 import { agentRun } from "@aerie/agent-core";
 import { createManagedDwsContractHost } from "../src/accounts/personal-tools/digital-twin/managed-contract.ts";
+
+test("a busy-shaped error after arm is unknown and never classified as unstarted", async () => {
+  const identity={ownerAccountId:"owner",organizationId:"org",subjectId:"person",generation:1};
+  const input={conversationId:"room",replyToMessageId:"message",expectedSenderId:"sender",text:"answer",idempotencyKey:"key"};
+  const control={currentBinding:()=>({identity:{organizationId:"org",subjectId:"person"}}),claimTwinSend:()=>({}),claimPluginResources:()=>({commandsReady:true,selection:{},config:{}}),armTwinSend:()=>({}),releaseClaim:()=>{}} as unknown as PersonalControlStore;
+  const managed={probe:async()=>true,host:{prepare:async()=>({}),runPrepared:async(_launch:unknown,arm:()=>unknown)=>{arm();throw new TwinSendBusyError();}}} as unknown as ReturnType<typeof createManagedDwsContractHost>;
+  const port=new ManagedTwinDwsPort(control,managed,{acquire:()=>({isCurrent:()=>true})});
+  expect(await port.send(identity,input,new AbortController().signal)).toEqual({status:"unknown",reason:"delivery_unconfirmed"});
+});
 
 test("fragmented event lines recover after malformed input and ready is distinct from subscription", () => {
   const decoder = new DwsEventDecoder();
@@ -63,6 +73,10 @@ test("the captured executable runs in a private profile and SIGTERM closes its s
       expect(generic.status).toBe("completed"); expect(generic.stdout).toContain('"success":true');
     } finally { await runtime.shutdown(); }
     const search=store.claimTwinSearch(user,generation,"project"); const searchCapture=store.claimPluginResources(search)!;
+    const uncached=createManagedDwsContractHost(store);
+    await expect(uncached.probe(identity,new AbortController().signal,{reportBusy:true})).rejects.toHaveProperty("name","TwinSendBusyError");
+    expect(await uncached.probe(identity,new AbortController().signal)).toBe(false);
+    await uncached.host.shutdown();
     const searchLaunch=await host.prepare({userId:user,pluginId:"dws",generation,claim:search,selection:searchCapture.selection,config:{...searchCapture.config},identity:principal,purpose:"twin_search",signal:new AbortController().signal,deadline:Date.now()+5000,argv:["chat","+chat-search","--query","project","--page-all","--page-limit","10","-f","json"]});
     const searchResult=await host.runPrepared(searchLaunch,()=>store.armTwinSearch(search,generation));
     expect(searchResult.cleanup).toBe("confirmed"); expect(searchResult.stdout).toContain('"success":true');
