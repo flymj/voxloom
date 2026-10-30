@@ -1357,6 +1357,8 @@ export class PersonalControlStore {
     return this.#decision(owner.userId, undefined, (time) => {
       const claim=this.#grantClaim(owner,"health"); this.#capturedAuthority(owner); this.#binding(owner.userId,"dws",generation);
       if(claim.generation!==generation) fail("CONFLICT");
+      // Subscription proof belongs to this single consume intent, never to a later child on the same ticket.
+      if(this.#db.query("SELECT 1 FROM personal_process_intents WHERE ticket=? AND json_extract(snapshot_json,'$.kind')='twin_stream'").get(owner.ticket)) fail("CONFLICT");
       const identityJson=this.#account(owner.userId,"dws")!.identity_json!;
       const authority=this.#db.query<{owner_nonce:string;config_hash:string},[string]>("SELECT owner_nonce,config_hash FROM personal_twin_stream_owners WHERE user_id=? AND provider='dws'").get(owner.userId);
       if(!authority || authority.owner_nonce!==this.#ownerNonce || authority.config_hash!==this.#twinStreamConfiguration(owner.userId,generation).hash || !owner.streamSlot) fail("CONFLICT");
