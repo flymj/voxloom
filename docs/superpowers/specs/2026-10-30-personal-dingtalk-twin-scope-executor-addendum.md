@@ -1,0 +1,39 @@
+# Personal DingTalk twin: execution scope boundary addendum
+
+Status: authorized implementation ruling, 2026-10-30. This narrows the original digital-twin execution path; existing personal and robot paths keep their current contracts.
+
+The final independent review found that hashed workspace directories only partition routing. Runtime's ordinary Bash executes without an OS sandbox under the executor UID, so a group request could read another group's workspace or the owner's Runtime history. Neither `hostProcessPath` nor the credential-worker sandbox is a general execution boundary. No accepted ruling grants that access.
+
+## Required trust domain
+
+A digital-twin run requires an explicit executor for this exact immutable authority scope: owner account, organization, DWS subject, credential generation, stable group ID, shared-scope fingerprint, and selected Agent owner/ID/revision. A canonical digest identifies the scope; display names and caller-supplied scope IDs never grant authority. The scope has its own OS UID, canonical private root, Runtime data, link directory/group, and registration secret. It never uses the owner's ordinary/shared executor. Revoking a scope, changing the Agent, rotating identity, or narrowing sharing cannot reuse its UID/root for a new scope while old data remains accessible.
+
+Each scope executor retains ordinary Bash, local files, builds and tests inside its own domain, together with the existing group-shared plugin/MCP/skill ceilings. Existing personal and robot execution requirements are unchanged. The root/admin service owns routing, credentials and scope inventory; group-controlled processes cannot edit those authorities.
+
+## Operator configuration and attestation
+
+Extend the existing executor pool/supervision structures narrowly or add a companion scope pool if that avoids changing old schemas. The operator must configure the exact scope, actual expected OS UID, root, link and secret identities, immutable executable, and root-owned installed unit/plist. Configuration and reports live in private admin-owned storage and reject unsafe paths/modes, ambiguous ownership and duplicate domains. A missing, invalid or incomplete scope entry is unavailable; it never falls back.
+
+Use an admin-owned, mode-safe qualification report, accurately described as an attestation rather than a signed remote proof. Existing per-user reports are insufficient: their dedicated path skips unit/expected-UID checks and does not bind a group scope/root/link. The new report binds the exact scope and configuration incarnation, actual startup UID, canonical root, link/secret identity, executable digest, unit/plist digest, and complete protected-domain inventory digest. Check freshness and live configuration again when using it. A callback that simply says `true` is not production qualification.
+
+Qualification must positively exercise own-root file/exec and its own link, and require kernel denial for owner/admin/shared/other and retained retired scope roots, Runtime session/config files, foreign link/secret access, and process signal/debug access where supported. Missing inventory, ENOENT, an absent tool, timeout or an unrecognized platform is not a successful negative proof. Adding/changing a protected domain invalidates prior inventory-bound attestations. Scope UIDs must differ from admin/shared/owner executors and all retained active/retired scope domains. Retain retired inventory until an explicit operator decommission/cleanup workflow can establish that reuse is safe; do not silently erase it on configuration removal.
+
+A retired domain may be positively inactive rather than supplying a live PID for process-denial probes. Prove the trusted unit cannot restart from current configuration, MainPID is zero, its cgroup is empty and the UID has no residual processes; a missing old PID or failed query is insufficient. Keep persistent protected root/config/secret/link-directory evidence and include the structured inactive state in the inventory digest. Unknown closure remains cleanup pending. Never start a retired executor merely to produce a negative process probe.
+
+The operator may install or qualify scope executors using provided CLI/deployment instructions. This task does not create real OS accounts, elevate privileges, modify system services, or perform a real deployment automatically.
+
+For the supported Linux deployment, a kernel access-domain proof may authenticate the entire scope UID instead of a particular Unix peer PID. Require an immutable dedicated socket access boundary: trusted admin/root own every replaceable ancestor and socket, the scope cannot change their modes/ACLs or replace them, and only trusted admin/root plus that exact scope UID can cross the exclusive link group. Check primary and supplementary group membership, full path ownership/modes, symlinks and ACLs; unknown NSS membership or ACL access is unavailable. Bind both private secret copies, and reject reused link GIDs or secret values across domains. Recheck on reconnect and authority use. Root-owned installed service and actual UID/GID/code/arguments/root still need verification. The scope account cannot also run owner/private/other-scope workloads or a general login. The admin control UID cannot simultaneously host untrusted Agent shells; qualification refuses a local/shared deployment with that topology. Existing old paths continue to work under their existing contracts, but do not qualify this feature. macOS remains unsupported until an equivalent strict proof exists.
+
+## Lifetime and product behavior
+
+Admission computes scope from trusted stored configuration and captures the selected entry and incarnation. Initial dispatch, resume, tool authority, result publication, cancellation, awaiting and release remain bound to that same captured domain. Removing or rebinding the entry, changing UID/root/link/report/inventory or revoking the authority invalidates old execution; it cannot select a new executor to continue. Stop old execution and join the existing closure/finalization paths. Do not introduce a test/local/rehearsal escape into production.
+
+Each connection retains its own actual-dispatch run set and opaque run-reference mapping, bound to the captured scope/incarnation/channel. Sharing an owner never permits a scope link to invoke parent RPC for another scope or a private task, even when its task/request ID is known. Do not route scope RPC through ordinary owner-only client caches or reuse another connection's run map.
+
+If the required domain or evidence is unavailable, start no model execution and use the existing fixed, non-private original-group refusal notice under that group's approval/automatic rule. Console explains the missing execution qualification. Transport failure remains visible as unable to deliver. Never reinterpret a failed boundary as an empty shared scope, use private delivery, or switch to the owner's executor.
+
+## Acceptance evidence and limits
+
+Cover deterministic scope separation, routing, immutable capture, lifecycle revocation, report/config/inventory binding and retired UID reuse refusal. Exercise real executor-to-Runtime-to-Bash own-group positive behavior and absolute/`../` foreign workspace/Runtime denial when a qualified OS fixture is available; no mock verifier may be presented as kernel evidence. Missing proof must fail closed before a model call. Preserve current group tool and original-group delivery tests.
+
+This development environment has not qualified a real multi-UID deployment. Unit, protocol and controlled child-process tests do not certify real OS installation or a DingTalk tenant. Final handoff must state the supported deployment conditions and unverified real OS/tenant acceptance explicitly; a default unavailable gate alone is not evidence of a useful positive deployment path.
