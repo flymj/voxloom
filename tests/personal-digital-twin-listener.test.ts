@@ -90,6 +90,9 @@ test("listener degrades before opening a stream when self exclusion is not prove
     expect(listener.status()).toMatchObject({state:"degraded",reason:"self_identity_unverified"});
     expect(opens).toBe(0); expect(store.context(identity,"room")).toEqual([]);
     await listener.stop();
+    const pending=new TwinListener(store,port,identity.ownerAccountId,{verifiedSelf:async()=>{throw Error("cleanup_pending");},isKnownSent:async()=>false});
+    await pending.reconcile();expect(pending.status()).toMatchObject({state:"degraded",reason:"cleanup_pending"});
+    await expect(pending.drain(identity.ownerAccountId,"dws")).rejects.toThrow("cleanup_pending");expect(opens).toBe(0);
   } finally {control.close();rmSync(path,{recursive:true,force:true});}
 });
 

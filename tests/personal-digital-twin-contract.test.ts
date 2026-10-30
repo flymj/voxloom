@@ -90,6 +90,11 @@ test.each(["normal", "revoked", "live-revoke", "startup-drain", "unsupported"] a
       expect(store.digitalTwins().context(identity,"room").map(event=>event.messageId)).toEqual(["go"]);
       const input={conversationId:"room",replyToMessageId:"go",expectedSenderId:"other",text:"hello",idempotencyKey:"key"};
       expect(await new ManagedTwinDwsPort(store,managed).send(identity,input,new AbortController().signal)).toEqual({status:"failed",reason:"twin_send_not_authorized"});
+      let acquired=false;writeFileSync(join(dirs.home,"slowreply"),"1");
+      const unavailable={...managed,probe:async()=>{throw Error("cleanup_pending");}};
+      const unavailableSend=new ManagedTwinDwsPort(store,unavailable,{acquire:()=>{acquired=true;return {isCurrent:()=>true};}});
+      expect(await unavailableSend.send(identity,input,new AbortController().signal)).toEqual({status:"failed",reason:"cleanup_pending"});
+      expect(acquired).toBe(true);expect(existsSync(join(dirs.home,"replystarted"))).toBe(false);unlinkSync(join(dirs.home,"slowreply"));
       const failedPermit=new ManagedTwinDwsPort(store,managed,{acquire:()=>({isCurrent:()=>{throw Error("unavailable");}})});
       expect(await failedPermit.send(identity,input,new AbortController().signal)).toEqual({status:"failed",reason:"twin_send_not_authorized"});
       const sending=new ManagedTwinDwsPort(store,managed,{acquire:request=>JSON.stringify(request)===JSON.stringify({identity,input})?{isCurrent:()=>true}:null});
