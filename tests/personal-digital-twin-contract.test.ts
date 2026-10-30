@@ -81,7 +81,7 @@ test.each(["normal", "revoked", "live-revoke", "startup-drain", "unsupported"] a
       expect(records).toContainEqual({type:"error",reason:"coverage_uncertain_stream_closed"});
       // Immediate child exit cannot lose the ready ID and strand an otherwise clean owner.
       const next=store.claimTwinStream(user,generation); store.releaseTwinStream(next);
-      const listener=createManagedTwinListener(store,managed,user,async (_identity,_conversation,message)=>message==="known");
+      const listener=createManagedTwinListener(store,managed,user,async (_identity,_conversation,message)=>message==="known",{agents:{list:()=>[{ownerAccountId:user,agentId:"agent",revision:1}]}});
       await listener.reconcile();
       const until=Date.now()+3000;
       while(store.digitalTwins().pendingTriggers(identity).length===0 && Date.now()<until) await Bun.sleep(10);

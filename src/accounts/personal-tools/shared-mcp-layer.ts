@@ -36,6 +36,32 @@ export interface PersonalSharedMcpPort {
   forRun(input: { installation: { installationId: string; hostAccountId: string }; senderAccountId: string; senderSubjectId: string }): PersonalSharedMcpLayer | null;
 }
 
+/** Host-owned twin scope, projected without a conversation installation or owner-server fallback. */
+export function createTwinSharedMcpLayer(input: {
+  group: Pick<import("./digital-twin/model.ts").TwinGroup, "id" | "shareScope">;
+  ownerAccountId: string;
+  isLive: () => boolean;
+  serverValid: (serverId: string, fingerprint: string) => boolean;
+  hourlyLimitReached: (level: "write" | "high") => boolean;
+  audit: (detail: SharedMcpConfirmationAudit) => void;
+}): PersonalSharedMcpLayer {
+  const entries = input.group.shareScope.mcp.filter(entry => input.serverValid(entry.serverId, entry.fingerprint));
+  const tools = new Map(entries.map(entry => [entry.serverId, new Map(entry.tools.map(tool => [tool.name, tool.confirmedLevel] as const))] as const));
+  return {
+    installationId: input.group.id, ownerAccountId: input.ownerAccountId, principalAccountId: input.ownerAccountId,
+    serverIds: entries.map(entry => entry.serverId), ownServerIds: [], sourceLabel: "数字分身所有者",
+    restrict: { tools, maxWriteCalls: 4, maxHighCalls: 2, maxCalls: 16, maxResultChars: 32768,
+      guard(serverId, tool) {
+        try {
+          const entry = entries.find(item => item.serverId === serverId);
+          return input.isLive() && entry !== undefined && input.serverValid(entry.serverId, entry.fingerprint) && (tool === null || tools.get(serverId)?.has(tool) === true);
+        } catch { return false; }
+      } },
+    hourlyLimitReached: input.hourlyLimitReached,
+    audit: input.audit,
+  };
+}
+
 export interface InstallationLookup {
   /** Reads the installation of a platform or account-worker registry; null when unknown. */
   (hostAccountId: string, installationId: string): ConversationInstallation | null;

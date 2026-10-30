@@ -88,7 +88,7 @@ export class DwsEventDecoder {
         const value = JSON.parse(line);
         const kind = value?.type === "user_im_message_receive_group" ? "message" : value?.type === "user_im_message_receive_at" ? "mention" : null;
         if (!kind || ![value.conversation_id, value.message_id, value.sender_open_dingtalk_id].every(v => typeof v === "string" && v.length > 0 && v.length <= 4096)) continue;
-        const record: TwinTransportRecord = { type: kind, conversationId: value.conversation_id, messageId: value.message_id, senderId: value.sender_open_dingtalk_id, text: typeof value.content === "string" ? value.content : "" };
+        const record: TwinTransportRecord = { type: kind, conversationId: value.conversation_id, messageId: value.message_id, senderId: value.sender_open_dingtalk_id, text: typeof value.content === "string" ? value.content : "[无法读取的附件或不支持的消息内容]" };
         if (typeof value.sender === "string") record.senderName = value.sender;
         if (typeof value.quoted_message?.message_id === "string" && value.quoted_message.message_id && value.quoted_message.conversation_id === value.conversation_id) record.replyToMessageId = value.quoted_message.message_id;
         result.push(record);

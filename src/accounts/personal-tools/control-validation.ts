@@ -130,7 +130,7 @@ export function validateAdmission(value: unknown, options: { allowEmptyPolicy?: 
   const hasTeam = value !== null && typeof value === "object" && Object.hasOwn(value, "team");
   const obj = fields(value, hasTeam ? ["source", "agent", "input", "policy", "idempotencyKey", "team"] : ["source", "agent", "input", "policy", "idempotencyKey"]);
   const src = fields(obj.source, ["provider", "connectionScope", "conversationId", "messageId"]);
-  if (src.provider !== "web" && src.provider !== "dingtalk" && src.provider !== "workbench" && src.provider !== "routine" && src.provider !== "agent" && src.provider !== "a2a") fail("INVALID_INPUT");
+  if (src.provider !== "web" && src.provider !== "dingtalk" && src.provider !== "workbench" && src.provider !== "routine" && src.provider !== "agent" && src.provider !== "a2a" && src.provider !== "digital_twin") fail("INVALID_INPUT");
   const source: PersonalRequestSource = { provider: src.provider, connectionScope: text(src.connectionScope, 512),
     conversationId: text(src.conversationId), messageId: text(src.messageId) };
   const ag = fields(obj.agent, ["ownerAccountId", "agentId", "revision"]);

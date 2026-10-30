@@ -19,16 +19,16 @@ test("joins group and at-me events in either order exactly once, excluding other
     const event = { conversationId: "room", messageId: "1", senderId: "other", text: "hello" };
     expect(store.ingest(identity, { type: "mention", ...event }, "self")).toBeNull();
     expect(store.ingest(identity, { type: "mention", ...event }, "self")).toBeNull();
-    expect(store.ingest(identity, { type: "message", ...event }, "self")).toMatchObject(event);
+    expect(store.ingest(identity, { type: "message", ...event }, "self", Date.now(), 1)).toMatchObject(event);
     expect(store.ingest(identity, { type: "mention", ...event }, "self")).toBeNull();
     const second = { ...event, messageId: "2" };
     expect(store.ingest(identity, { type: "message", ...second }, "self")).toBeNull();
-    expect(store.ingest(identity, { type: "mention", ...second }, "self")).toMatchObject(second);
+    expect(store.ingest(identity, { type: "mention", ...second }, "self", Date.now(), 1)).toMatchObject(second);
     expect(store.pendingTriggers(identity).map(value => value.messageId)).toEqual(["1", "2"]);
     const first = store.claimTrigger(identity, 100, 1000)!;
     expect(first.record.messageId).toBe("1");
     const otherControl = PersonalControlStore.open(path, { isUserEnabled: () => true });
-    try { expect(otherControl.digitalTwins().claimTrigger(identity, 100, 1000)!.record.messageId).toBe("2"); }
+    try { expect(otherControl.digitalTwins().claimTrigger(identity, 100, 1000)).toBeNull(); }
     finally { otherControl.close(); }
     expect(store.claimTrigger(identity, 101, 1000)).toBeNull();
     const reclaimed = store.claimTrigger(identity, 1100, 1000)!;
@@ -64,7 +64,7 @@ test("late mention joins evicted ordinary evidence and survives reopen without d
     for (let n = 0; n < 500; n++) store.ingest(identity, { type: "message", ...event, messageId: `new-${n}` }, "self");
     expect(store.context(identity, "room").some(item => item.messageId === "early")).toBe(false);
     expect(store.ingest(identity, { type: "mention", ...event, senderId: "impostor" }, "self")).toBeNull();
-    expect(store.ingest(identity, { type: "mention", ...event }, "self")).toMatchObject(event);
+    expect(store.ingest(identity, { type: "mention", ...event }, "self", Date.now(), 1)).toMatchObject(event);
     control.close();
     control = PersonalControlStore.open(path, { isUserEnabled: () => true });
     store = control.digitalTwins();

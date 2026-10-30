@@ -7,7 +7,7 @@ import type { SelfDescribeResult, SelfErrorCode } from "./self-protocol.ts";
 import type { ConnectedAccountAwareness } from "./account-awareness.ts";
 import { DINGTALK_MESSAGE_OPERATIONS } from './dingtalk-message-protocol.ts';
 
-export type SelfSourceProvider = "web" | "dingtalk" | "workbench" | "routine" | "agent" | "a2a";
+export type SelfSourceProvider = "web" | "dingtalk" | "workbench" | "routine" | "agent" | "a2a" | "digital_twin";
 export interface SelfOperationStatus { op: string; available: boolean; code: SelfErrorCode | null }
 
 /** Every operation the model may be told about; later slices implement them and add to IMPLEMENTED_SELF_OPERATIONS. */
@@ -28,6 +28,7 @@ export function selfOperationStatuses(input: {
   const implemented = input.implemented ?? IMPLEMENTED_SELF_OPERATIONS;
   return ALL_SELF_OPERATIONS.map((op): SelfOperationStatus => {
     if (op === "describe") return { op, available: true, code: null };
+    if (input.sourceProvider === "digital_twin") return { op, available: false, code: "self_delegated_run" };
     if (input.sourceProvider === "routine") return { op, available: false, code: "self_scheduled_run" };
     if ((DINGTALK_MESSAGE_OPERATIONS as readonly string[]).includes(op) && input.sourceProvider !== 'dingtalk') return { op, available: false, code: 'self_channel_unavailable' };
     if (CONFIG_WRITES.has(op) && (input.sourceProvider === "agent" || input.sourceProvider === "a2a")) return { op, available: false, code: "self_delegated_run" };
@@ -80,7 +81,7 @@ const REASONS: Partial<Record<SelfErrorCode, string>> = {
   self_schedule_forbidden: "只有本群当前共享身份的所有者才能管理群投递计划",
   self_schedule_not_found: "未找到你的定时任务，可能已删除",
 };
-const SOURCE_LABEL: Record<SelfSourceProvider, string> = { web: "web 任务页", dingtalk: "钉钉会话", workbench: "工作台会话", routine: "定时任务", agent: "另一个 Agent 的调用", a2a: "外部 A2A 调用方" };
+const SOURCE_LABEL: Record<SelfSourceProvider, string> = { web: "web 任务页", dingtalk: "钉钉会话", workbench: "工作台会话", routine: "定时任务", agent: "另一个 Agent 的调用", a2a: "外部 A2A 调用方", digital_twin: "个人数字分身群会话" };
 const SOURCE_RETURN: Record<SelfSourceProvider, string> = {
   web: "过程与最终结果由系统自动回到该任务页。",
   dingtalk: "过程与最终结果由系统自动回到发起任务的钉钉会话。",
@@ -88,6 +89,7 @@ const SOURCE_RETURN: Record<SelfSourceProvider, string> = {
   routine: "过程与最终结果由系统自动回到该定时任务的任务页或配置的目的地。",
   agent: "结果由系统自动回到调用方 Agent。",
   a2a: "结果经 A2A 返回给外部调用方。",
+  digital_twin: "最终结果由帐号所有者控制是否发送到原群。",
 };
 
 export function describeSelf(input: SelfContextInput): SelfDescribeResult {

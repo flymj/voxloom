@@ -7,6 +7,8 @@ export type TwinListenerStatus = {state:"stopped"|"connecting"|"ready"|"degraded
 export interface TwinSelfEvidence {
   verifiedSelf(identity:TwinIdentity,signal:AbortSignal):Promise<string|null>;
   isKnownSent(identity:TwinIdentity,conversationId:string,messageId:string):Promise<boolean>;
+  /** Resolve the current enabled, owner-owned Agent at the moment the event becomes a trigger. */
+  agentRevision?(owner: string, agentId: string): number | null;
 }
 
 /** Owns one bounded transport window at a time and drains it before reconfiguration. */
@@ -56,7 +58,10 @@ export class TwinListener {
           if(record.type==="ready") {this.state={state:"ready",coverage:"uncertain"};continue;}
           if(record.type==="error") {failure=record;this.state={state:"degraded",reason:record.reason,coverage:"uncertain"};continue;}
           if(!groups.includes(record.conversationId) || record.senderId===self || await this.evidence!.isKnownSent(identity,record.conversationId,record.messageId) || signal.aborted) continue;
-          this.store.ingest(identity,record,self);
+          const config = this.store.getConfig(identity.ownerAccountId);
+          let revision: number | null = null;
+          try { revision = config ? this.evidence!.agentRevision?.(identity.ownerAccountId, config.agentId) ?? null : null; } catch { /* no proof: ingestion records a refused trigger */ }
+          this.store.ingest(identity,record,self,Date.now(),revision);
         }
       } catch (error) {if(error instanceof Error && error.message==="cleanup_pending") throw error;failure={type:"error",reason:"listener_error"};}
       if(signal.aborted) break;

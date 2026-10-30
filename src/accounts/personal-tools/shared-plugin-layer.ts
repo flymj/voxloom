@@ -36,6 +36,30 @@ export interface PersonalSharedPluginPort {
   forRun(input: { installation: { installationId: string; hostAccountId: string }; senderAccountId: string }): PersonalSharedPluginLayer | null;
 }
 
+/** A twin group is a real host-owned scope, not a synthetic bot installation. */
+export function createTwinSharedPluginLayer(input: {
+  group: Pick<import("./digital-twin/model.ts").TwinGroup, "id" | "shareScope">;
+  ownerAccountId: string;
+  isLive: () => boolean;
+  audit?: (row: PluginAuditInput) => void;
+}): PersonalSharedPluginLayer {
+  const plugins = new Map(input.group.shareScope.plugins.map(item => [item.pluginId, item.confirmedLevel] as const));
+  return {
+    installationId: input.group.id, hostAccountId: input.ownerAccountId, sourceAccountId: input.ownerAccountId,
+    sourceLabel: "数字分身所有者", fingerprint: input.group.shareScope.fingerprint, plugins,
+    check(pluginId, level) {
+      try {
+        if (!input.isLive()) return { ok: false, reason: "share_withdrawn" };
+        const ceiling = plugins.get(pluginId);
+        if (ceiling === undefined) return { ok: false, reason: "plugin_not_shared" };
+        if (shareLevelRank(level) > shareLevelRank(ceiling)) return { ok: false, reason: "level_above_confirmed" };
+        return { ok: true };
+      } catch { return { ok: false, reason: "share_withdrawn" }; }
+    },
+    audit(row) { try { input.audit?.(row); } catch { /* audit failure does not authorize a call */ } },
+  };
+}
+
 /** Hash of what a delegated call relies on; a different value than at preparation refuses the call. */
 export function sharedPluginFingerprint(installation: Pick<ConversationInstallation, "shareSource" | "bindingEpoch">): string {
   const source = installation.shareSource;

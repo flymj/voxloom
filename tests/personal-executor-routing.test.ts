@@ -613,6 +613,27 @@ describe("personal tasks over the executor link (real executor child)", () => {
   const BASH = (command: string) => named(/^bash$/, { command, purpose: "check workspace" });
   const READ = (path: string) => named(/^read_file$/, { path });
 
+  test("digital twin group runs Bash in its isolated workspace without a shared provider", async () => {
+    const f = await fixture({ scripts: { "TWIN-BASH": [BASH("printf twin-bash-ok")] } });
+    const account = f.side.accounts(f.userId).find(item => item.provider === "dws")!;
+    const identity = { ownerAccountId: f.userId, organizationId: account.identity!.organizationId!, subjectId: account.identity!.subjectId, generation: account.generation };
+    const store = f.side.digitalTwins();
+    store.saveConfig(f.userId, { agentId: f.input("x").agent.agentId, identity }, 0);
+    store.saveConfig(f.userId, { agentId: f.input("x").agent.agentId, identity, enabled: true }, 1);
+    const [candidate] = store.saveCandidates(identity, [{ conversationId: "group", name: "Group" }], Date.now());
+    const [selected] = store.selectGroups(identity, [candidate!.id], Date.now());
+    const group = store.updateGroup(f.userId, selected!.id, { enabled: true }, 1);
+    const event = { conversationId: "group", messageId: "m1", senderId: "member", text: "TWIN-BASH" };
+    store.ingest(identity, { type: "message", ...event }, "self", Date.now(), f.input("x").agent.revision);
+    store.ingest(identity, { type: "mention", ...event }, "self", Date.now(), f.input("x").agent.revision);
+    const created = await f.service.admitDigitalTwinTask({ group, trigger: store.pendingTriggers(identity)[0]!, agent: f.input("x").agent });
+    const done = await f.until(created.request.requestId, v => ["completed", "failed", "cancelled"].includes(v.status));
+    expect(done.status).toBe("completed");
+    expect(f.upstream.log.toolResults.join(" ")).toContain("twin-bash-ok");
+    expect(f.driverCalls).toEqual([]);
+    expect(f.calls.dispatch[0]!.requestedCapabilities).toEqual(["read", "write"]);
+  }, 180_000);
+
   test("E7: ordinary write + command around a personal read in one run; one personal execute; the file lives under the executor root", async () => {
     const f = await fixture({ scripts: { "MARK-7": [WRITE("notes.txt", "hello-e7\n"), BASH("cat notes.txt && pwd"), SEARCH, READ("notes.txt")] } });
     const created = await f.service.createTask(A, f.input("MARK-7"));

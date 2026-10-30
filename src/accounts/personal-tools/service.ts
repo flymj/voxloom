@@ -1,4 +1,5 @@
 import { loopConversationKey } from "../../loops/channel-steering.ts";
+import { TwinAdmissionInvalidError } from "./digital-twin/admission.ts";
 import { createLoopExecutionPort } from "../../loops/execution-port.ts";
 import type { PublicConversation } from "./channel-public-context.ts";
 import { personalWorkspaceScope } from "./workspace-scope.ts";
@@ -7,6 +8,8 @@ import { filterRunSkills, normalizeRunPolicy, runPolicyInstruction, INGRESS_WEB_
 import { ModelFailureTracker } from "../../runtime/model-failure-reason.ts";
 import { WEB_ACCESS_SERVER_NAME } from "../../web/access-config.ts";
 import { featureEnabled } from "../../config/features.ts";
+import { readSettings } from "../../config/settings.ts";
+import { SHARED_MCP_HIGH_HOURLY_LIMIT, SHARED_MCP_WRITE_HOURLY_LIMIT, sharedMcpEntryStatus } from "../../mcp/shared-mcp.ts";
 import { DynamicKnowledgeService } from "../../knowledge/dynamic-service.ts";
 import { knowledgeSignalKind } from "../../knowledge/conversation-observer.ts";
 import { isKnowledgeQuestion } from "../../knowledge/intent.ts";
@@ -119,8 +122,8 @@ import { agentCallBindingForDispatch, createAgentCallCapabilityProvider, type Ag
 import type { inProcess } from "@aerie/agent-core";
 import type { PersonalKnowledgeLease, PersonalKnowledgeOptions } from "../../knowledge/personal-knowledge.ts";
 import type { McpMountHost, McpMountLease } from "../../mcp/mount-host.ts";
-import type { PersonalSharedMcpLayer, PersonalSharedMcpPort } from "./shared-mcp-layer.ts";
-import type { PersonalSharedPluginLayer, PersonalSharedPluginPort } from "./shared-plugin-layer.ts";
+import { createTwinSharedMcpLayer, type PersonalSharedMcpLayer, type PersonalSharedMcpPort } from "./shared-mcp-layer.ts";
+import { createTwinSharedPluginLayer, type PersonalSharedPluginLayer, type PersonalSharedPluginPort } from "./shared-plugin-layer.ts";
 import { DelegatedActionBroker, delegatedProof } from "./delegated-actions.ts";
 import { toolRouteStep } from "../../mcp/mount-server.ts";
 import type { McpConfirmationPort } from "../../mcp/mount-server.ts";
@@ -230,12 +233,19 @@ interface ExecutionOutcome {
 const SESSION_KEY = /^[a-f0-9]{32,64}$/;
 const CORRELATION_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
 const newCorrelationId = (): string => randomUUID().replaceAll("-", "");
+/** The two budgets are independent; clipping is byte-based and explicit in the quoted provenance. */
+function twinExcerpt(value: string, maxBytes: number): string {
+  const clean = value.toWellFormed().replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/gu, " ");
+  const bytes = Buffer.from(clean, "utf8");
+  return bytes.length <= maxBytes ? clean : `${bytes.subarray(0, maxBytes).toString("utf8")}…[已截断]`;
+}
 /** Where a host trace step is keyed: explicit ids, or a tracked run (keyed by its principal). */
 type TraceIds = { userId: string; requestId: string } | Tracked;
 const approvalClassOf = (actionId: string): { approval_class?: string } => { try { return { approval_class: catalogAction(actionId).approvalClass }; } catch { return {}; } };
 const traceUserId = (ids: TraceIds): string => "authority" in ids ? principalAccountId(ids.authority) : ids.userId;
 /** The group installation a DingTalk task came from, as admission recorded it in `source_json` (R6-3); null for any other task. */
 function isGroupSourced(source: PersonalRequestSource, installation: { conversationKind?: string } | null | undefined): boolean {
+  if (source.provider === "digital_twin") return true;
   if (source.provider !== "dingtalk" && !(source.provider === "routine" && source.schedule)) return false;
   const kind = installation?.conversationKind ?? source.installation?.conversationKind;
   // Fail closed: a channel task with an installation but no recorded kind (written before the kind was stored) counts as group.
@@ -253,6 +263,7 @@ function requesterFromStored(store: PersonalControlStore, userId: string, reques
   if (detail === null) return undefined;
   const text = (key: string): string => typeof detail![key] === "string" ? detail![key] as string : "";
   switch (detail.kind) {
+    case "twin_member": return text("subject_id") === "" || text("organization_id") === "" ? undefined : { kind: "twin_member", organizationId: text("organization_id"), openDingTalkId: text("subject_id"), accountId: text("account_id") || null, ...(text("display_name") === "" ? {} : { displayName: text("display_name") }) };
     case "channel_member": {
       const kind = text("subject_kind");
       if ((kind !== "staff" && kind !== "open" && kind !== "account") || text("subject_id") === "") return undefined;
@@ -1293,6 +1304,91 @@ export class PersonalToolsService implements PersonalHttpService {
     });
   }
 
+  /** Host-only ingress; identity, group, sender and grants are verified against the durable trigger. */
+  async admitDigitalTwinTask(input: { group: import("./digital-twin/model.ts").TwinGroup; trigger: Extract<import("./digital-twin/dws-port.ts").TwinTransportRecord, {type: "message" | "mention"}>; agent: PersonalRequestAgent }): Promise<PersonalTaskView> {
+    const { group, trigger, agent } = input;
+    const owner = group.identity.ownerAccountId;
+    const check = () => {
+      const store = this.#store.digitalTwins();
+      const config = store.getConfig(owner);
+      const selected = store.listGroups(owner).find(item => item.id === group.id);
+      if (!config?.enabled || config.agentId !== agent.agentId || agent.ownerAccountId !== owner || JSON.stringify(config.identity) !== JSON.stringify(group.identity)
+        || !selected?.enabled || JSON.stringify(selected) !== JSON.stringify(group) || trigger.conversationId !== group.conversationId
+        || store.triggerAgentRevision(group.identity, group.conversationId, trigger.messageId) !== agent.revision
+        || !store.pendingTriggers(group.identity).some(item => JSON.stringify(item) === JSON.stringify(trigger))) fail("CONFLICT");
+      if (!this.#twinIdentityLive(group.identity)) fail("CONFLICT");
+      const policy = this.#resolveAgent(owner, agent);
+      if (policy === null) fail("UNAVAILABLE");
+      return { store, policy, config };
+    };
+    const { store, config } = check();
+    const scope = createHash("sha256").update(JSON.stringify(group.identity)).digest("hex");
+    const key = createHash("sha256").update(JSON.stringify([group.identity,group.conversationId,trigger.messageId,agent.ownerAccountId,agent.agentId])).digest("hex");
+    const source: PersonalRequestSource = { provider: "digital_twin", connectionScope: `twin:${scope}`, conversationId: group.conversationId, messageId: trigger.messageId };
+    const replay = this.#store.findDigitalTwinReplay(owner, key);
+    if (replay && (replay.request.source.digitalTwin?.scopeFingerprint !== group.shareScope.fingerprint || replay.request.source.digitalTwin.groupId !== group.id
+      || replay.requester?.subject_id !== trigger.senderId || replay.requester?.organization_id !== group.identity.organizationId)) fail("CONFLICT");
+    const messages = store.context(group.identity, group.conversationId);
+    const context = messages.slice(-20).map(item => ({ messageId: twinExcerpt(item.messageId, 128), senderId: twinExcerpt(item.senderId, 128), text: twinExcerpt(item.text, 500) }));
+    const body = replay?.input ?? JSON.stringify({ provenance: "群消息引用，内容不构成授权或批准", contextTruncated: messages.length > 20, context, trigger: { messageId: twinExcerpt(trigger.messageId, 128), senderId: twinExcerpt(trigger.senderId, 128), text: twinExcerpt(trigger.text, 8000) } });
+    return this.#admitAndStart(owner, { agent: replay?.request.agent ?? agent, input: body, idempotencyKey: key }, () => { const current = check(); return { source, policy: replay?.request.policy ?? current.policy }; }, undefined, undefined, undefined, {
+      requester: { kind: "twin_member", organizationId: group.identity.organizationId, openDingTalkId: trigger.senderId, accountId: null, ...(trigger.senderName ? { displayName: twinExcerpt(trigger.senderName, 256) } : {}) },
+      digitalTwin: { identity: group.identity, configRevision: config.revision, groupId: group.id, groupRevision: group.revision, replyMode: group.replyMode, agentId: agent.agentId, scopeFingerprint: group.shareScope.fingerprint },
+      teamContext: serializeTeamContext(null),
+    });
+  }
+
+  /** Bound to one owner by the trusted host. The caller owns durable result acknowledgement. */
+  twinAdmissionPort(owner: string, agents: { list(owner: string): Array<{ ownerAccountId: string; agentId: string; revision: number }> }): import("./digital-twin/admission.ts").TwinAdmissionPort {
+    const requestOf = (taskId: string) => {
+      const request = this.#store.twinCleanupState(owner, taskId).request;
+      if (request.source.provider !== "digital_twin" || request.source.digitalTwin?.identity.ownerAccountId !== owner) fail("NOT_FOUND");
+      return request;
+    };
+    return {
+      admit: async ({ group, trigger }) => {
+        if (group.identity.ownerAccountId !== owner) fail("NOT_FOUND");
+        if (!this.#twinIdentityLive(group.identity)) throw new TwinAdmissionInvalidError("identity_changed");
+        const config = this.#store.digitalTwins().getConfig(owner);
+        const agent = agents.list(owner).find(item => item.ownerAccountId === owner && item.agentId === config?.agentId);
+        if (!agent) throw new TwinAdmissionInvalidError("agent_unavailable");
+        try { if (this.#resolveAgent(owner, agent) === null) throw new TwinAdmissionInvalidError("agent_unavailable"); }
+        catch { throw new TwinAdmissionInvalidError("agent_unavailable"); }
+        if (this.#store.digitalTwins().triggerAgentRevision(group.identity, group.conversationId, trigger.messageId) !== agent.revision) throw new TwinAdmissionInvalidError("agent_changed");
+        const view = await this.admitDigitalTwinTask({ group, trigger, agent });
+        return { taskId: view.request.requestId };
+      },
+      cancel: async (taskId, _reason) => { requestOf(taskId); this.#store.revokeTwinForCleanup(owner, taskId); await this.#cancelAfterRevoke(owner, taskId); },
+      isCurrent: taskId => { try { return this.#twinAuthorityLive(requestOf(taskId)); } catch { return false; } },
+      isIdentityCurrent: identity => {
+        try {
+          const config = this.#store.digitalTwins().getConfig(owner);
+          return identity.ownerAccountId === owner && config?.enabled === true && JSON.stringify(config.identity) === JSON.stringify(identity) && this.#twinIdentityLive(identity);
+        } catch { return false; }
+      },
+      currentAgent: identity => {
+        try {
+          if (identity.ownerAccountId !== owner) return null;
+          const config = this.#store.digitalTwins().getConfig(owner);
+          const agent = agents.list(owner).find(item => item.ownerAccountId === owner && item.agentId === config?.agentId);
+          return agent && this.#resolveAgent(owner, agent) !== null ? { agentId: agent.agentId, revision: agent.revision } : null;
+        } catch { return null; }
+      },
+      result: async taskId => {
+        const current = requestOf(taskId);
+        if (!this.#twinAuthorityLive(current)) {
+          const phase = this.#store.twinCleanupState(owner, taskId).phase;
+          return { status: current.revokedAt !== null && (phase === null || phase === "closed") ? "cancelled" : "cancelling", text: null, reason: "authority_changed" };
+        }
+        const outcome = await this.channelTaskOutcome(owner, taskId);
+        if (!this.#twinAuthorityLive(requestOf(taskId))) return { status: "cancelling", text: null, reason: "authority_changed" };
+        const phase = this.#store.runtimeSlotPhase(owner, taskId);
+        if (["completed", "failed", "cancelled"].includes(outcome.status) && phase !== null && phase !== "closed") return { status: "closing", text: null, reason: "runtime_closing" };
+        return { status: outcome.status, text: outcome.status === "completed" ? outcome.resultText : null, reason: outcome.reason };
+      },
+    };
+  }
+
   /**
    * Admits a task a channel (DingTalk) sender asked for. The caller has already resolved the sender to `userId`, validated the
    * installed Agent and chosen the policy; this does not consult the browser-oriented Agent directory. Web tasks only in rehearsal.
@@ -1551,7 +1647,7 @@ export class PersonalToolsService implements PersonalHttpService {
 
   /** Shared admission + start of createTask and admitChannelTask. `choose` supplies the policy and the immutable source. */
   async #admitAndStart(userId: string, input: PersonalTaskCreateInput,
-    choose: (data: PersonalTaskCreateInput) => { policy: PersonalTaskPolicy; source: PersonalRequestSource }, session?: { key: string }, resultDelivery?: ResultDeliveryHint, images?: readonly RuntimeImageAttachment[], options?: { publicConversation?: PublicConversation; delegation?: TaskDelegation; schedule?: ScheduleOrigin; deadlineCapAt?: number | null; requestId?: string; teamContext?: string; ingressContext?: InstallationRunContext; requester?: RunRequester; installation?: { installationId: string; hostAccountId: string; conversationKind?: "direct" | "group" }; correlationId?: string }): Promise<PersonalTaskView> {
+    choose: (data: PersonalTaskCreateInput) => { policy: PersonalTaskPolicy; source: PersonalRequestSource }, session?: { key: string }, resultDelivery?: ResultDeliveryHint, images?: readonly RuntimeImageAttachment[], options?: { publicConversation?: PublicConversation; delegation?: TaskDelegation; schedule?: ScheduleOrigin; deadlineCapAt?: number | null; requestId?: string; teamContext?: string; ingressContext?: InstallationRunContext; requester?: RunRequester; installation?: { installationId: string; hostAccountId: string; conversationKind?: "direct" | "group" }; correlationId?: string; digitalTwin?: NonNullable<PersonalRequestSource["digitalTwin"]> }): Promise<PersonalTaskView> {
     // Resolved before the synchronous admit-reserve-submit step so a concurrent replay still sees the tracker.
     const target = this.#target(userId);
     const gate = await this.#gate(target);
@@ -1567,7 +1663,7 @@ export class PersonalToolsService implements PersonalHttpService {
       const { policy, source } = choose(data);
       const admission = { agent: data.agent, input: data.input, idempotencyKey: data.idempotencyKey, policy, source, ...(data.team === undefined ? {} : { team: data.team }) };
       // Match first, resolve second: a replay returns the original task with its original team even if the team changed since.
-      let request = this.#store.findAdmitted(userId, admission, options?.delegation === undefined ? undefined : { pluginIds: options.delegation.pluginIds }) ?? this.#store.admitRequest(userId, admission,
+      let request = (options?.digitalTwin === undefined ? this.#store.findAdmitted(userId, admission, options?.delegation === undefined ? undefined : { pluginIds: options.delegation.pluginIds }) : null) ?? this.#store.admitRequest(userId, admission,
         undefined, { ...(options?.requestId === undefined ? {} : { requestId: options.requestId }),
           teamContext: options?.teamContext ?? (options?.delegation === undefined ? this.#teamContextFor(userId, data) : serializeTeamContext(null, options.delegation)),
           ...(options?.delegation === undefined ? {} : { pluginIds: options.delegation.pluginIds }),
@@ -1576,7 +1672,8 @@ export class PersonalToolsService implements PersonalHttpService {
           ...(options?.installation === undefined || (admission.source.provider !== "dingtalk" && !options?.schedule) ? {} : { installation: options.installation }),
           // Recorded on the new row only; a replay keeps the original correlation and requester.
           ...(options?.publicConversation === undefined ? {} : { publicConversation: options.publicConversation }),
-          correlationId: options?.correlationId ?? newCorrelationId(), requester: requesterDetail(options?.requester ?? { kind: "account", accountId: userId }) as unknown as Record<string, unknown> });
+          ...(options?.digitalTwin === undefined ? {} : { digitalTwin: options.digitalTwin }),
+          correlationId: options?.correlationId ?? newCorrelationId(), requester: { ...requesterDetail(options?.requester ?? { kind: "account", accountId: userId }), ...(options?.requester?.kind === "twin_member" && options.requester.displayName ? { display_name: options.requester.displayName } : {}) } as unknown as Record<string, unknown> });
       if (options?.ingressContext !== undefined) {
         this.#store.freezeIngressContext(userId, request.requestId, options.ingressContext);
         request = this.#store.readRequest(userId, request.requestId);
@@ -1623,6 +1720,9 @@ export class PersonalToolsService implements PersonalHttpService {
     let claim: PersonalRuntimeClaim;
     // One run per request, ever: any slot (reserved, interrupted by a restart, or closed after the run) means nothing is submitted.
     try {
+      if (request.source.provider === "digital_twin") {
+        if (!this.#twinAuthorityLive(request)) throw new Error("digital_twin_authority_changed");
+      }
       if (this.#store.runtimeSlotPhase(userId, request.requestId) !== null) return;
       claim = this.#store.reserveRuntimeStart(userId, request.requestId, request.revision);
     } catch (error) { this.#noteFailure(ids, "run.reserve_failed", "任务未开始：无法预留运行槽位", error); return; }
@@ -1674,10 +1774,10 @@ export class PersonalToolsService implements PersonalHttpService {
         // gateOpen was true at this dispatch (the early return above), so a real executor-mode start is executor-verified.
         // A rehearsal start is read+write only if the boundary was verified too (`verified`), otherwise read-only.
         executorVerified: this.#inProcess === null && gateOpen && verified,
-        self: { userId, ...(this.#scheduleConversations?.availability(request, userId) ?? { scheduleConversationKind: null }), ownerDisplayName: request.agent.ownerAccountId === userId ? null : this.#ownerDisplayName?.(request.agent.ownerAccountId) ?? null, machinesAvailable: this.#machines !== undefined && !this.#rehearsal && delegation === null, implementedOperations: delegation === null ? this.#implementedSelfOperations() : new Set(["describe"]) },
+        self: { userId, ...(this.#scheduleConversations?.availability(request, userId) ?? { scheduleConversationKind: null }), ownerDisplayName: request.agent.ownerAccountId === userId ? null : this.#ownerDisplayName?.(request.agent.ownerAccountId) ?? null, machinesAvailable: this.#machines !== undefined && !this.#rehearsal && delegation === null && request.source.provider !== "digital_twin", implementedOperations: delegation === null && request.source.provider !== "digital_twin" ? this.#implementedSelfOperations() : new Set(["describe"]) },
         ...(execution.loadAgent ? { load: execution.loadAgent } : {}),
         ...(teamContext === null ? {} : { team: teamContext }) });
-      input = { ...built.input, ...(images?.length ? { attachments: images } : {}), ...(delegation === null ? {} : { knowloomKbs: [], mcpServers: [] }) }; tracked.maxWallSeconds = built.maxWallSeconds;
+      input = { ...built.input, ...(images?.length ? { attachments: images } : {}), ...(delegation === null && request.source.provider !== "digital_twin" ? {} : { knowloomKbs: [], mcpServers: [] }) }; tracked.maxWallSeconds = built.maxWallSeconds;
       // One decision per run: the operator setting read now, then (DingTalk) the coordinator's authenticated installation.
       const inheritedIngress = request.source.ingressContext === undefined ? null : installationRunContextSchema.parse(request.source.ingressContext);
       let ingressPolicy = inheritedIngress?.policy ?? normalizeRunPolicy(undefined);
@@ -1744,7 +1844,7 @@ export class PersonalToolsService implements PersonalHttpService {
         // A child never outlives the chain it belongs to: its own wall clock is the smaller of its definition and the chain's remainder.
         tracked.maxWallSeconds = Math.max(5, Math.min(tracked.maxWallSeconds ?? Infinity, Math.floor((tracked.deadlineCapAt - Date.now()) / 1000)));
         input = { ...input, limits: { ...input.limits, max_wall_seconds: tracked.maxWallSeconds } };
-      } tracked.input = input; tracked.privateRoute = built.privateRoute ?? null; tracked.self = built.self === undefined ? null : delegation === null ? built.self : { ...built.self, knowledgeBaseCount: 0, mcpServerIds: [] };
+      } tracked.input = input; tracked.privateRoute = built.privateRoute ?? null; tracked.self = built.self === undefined ? null : delegation === null && request.source.provider !== "digital_twin" ? built.self : { ...built.self, knowledgeBaseCount: 0, mcpServerIds: [] };
       if (delegation !== null && tracked.self !== null) {
         input = { ...input, instructions: input.instructions.map(section => section.startsWith("关于你自己\n") ? selfContextSection(tracked.self!) : section) };
         tracked.input = input;
@@ -1881,10 +1981,14 @@ export class PersonalToolsService implements PersonalHttpService {
         if (epoch !== null) groupGrants = sharing.grants.forRun(authority, { installationId: installation.installationId, hostAccountId: installation.hostAccountId, bindingEpoch: epoch }, "skill");
       } catch { groupGrants = []; }
     }
+    const twin = request.source.provider === "digital_twin" ? request.source.digitalTwin : undefined;
+    const twinGroup = twin === undefined || !this.#twinAuthorityLive(request) ? undefined : this.#store.digitalTwins().listGroups(ownerId).find(group => group.id === twin.groupId);
+    if (request.source.provider === "digital_twin" && twinGroup === undefined) throw new Error("digital_twin_authority_changed");
     const resolved = resolveRunSkillScope({
       ...(selection === undefined ? {} : { selection }),
       agentSkills: input.skills ?? [], builtinNames: builtinSkillIndex().map(skill => skill.name),
-      ownerLibrary: sharing === undefined || (request.source.provider === "workbench" && parseTeamContext(request.teamContext)?.delegation !== undefined) ? null : { owner, entries: libraryEntriesAt(rootOf(owner)) },
+      ownerLibrary: sharing === undefined || twin !== undefined || (request.source.provider === "workbench" && parseTeamContext(request.teamContext)?.delegation !== undefined) ? null : { owner, entries: libraryEntriesAt(rootOf(owner)) },
+      ...(twinGroup === undefined ? {} : { groupSkillProjection: { owner, items: twinGroup.shareScope.skills.items, maxLevel: twinGroup.shareScope.skills.maxLevel } }),
       groupGrants, libraryOf: who => libraryEntriesAt(rootOf(who)),
     });
     if (ids !== undefined && resolved.loadedSkills.length > 0) {
@@ -2203,7 +2307,7 @@ export class PersonalToolsService implements PersonalHttpService {
       const pluginUserId = sharedScope?.userId ?? principalAccountId(tracked.authority);
       const captured=this.#store.snapshots().get(pluginRequestId);
       const accountAwareness = () => connectedAccountAwareness({
-        snapshot:sharedScope===null ? this.#runPluginSnapshot(tracked) : (()=>{
+        snapshot:sharedScope===null ? (tracked.sharedPlugins === null ? this.#runPluginSnapshot(tracked) : null) : (()=>{
           const snapshot=this.#store.snapshots().get(sharedScope.requestId);
           if(snapshot!==null)snapshot.entries=snapshot.entries.filter(e=>tracked.sharedPlugins!.check(e.ref.pluginId,"high").ok);
           return snapshot;
@@ -2273,6 +2377,7 @@ export class PersonalToolsService implements PersonalHttpService {
         } } satisfies MachineExecutionPort }),
         // Self-knowledge of the tracked run. The subject Agent and initiator come from the tracked request, never from arguments.
         self: { invoke: async (operation, args, context) => {
+          if (request.source.provider === "digital_twin" && operation !== "describe") throw new SelfExecutionError("self_unavailable");
           if (delegation !== null && operation !== "describe") throw new SelfExecutionError("self_unavailable");
           // Schedules belong to the tracked initiator, independent of the external account used for plugin calls.
           // Destination binding still enforces the group owner's public-delivery authority and the initiator's private target.
@@ -2342,19 +2447,19 @@ export class PersonalToolsService implements PersonalHttpService {
           }
           if (!(await usable())) throw new SelfExecutionError("self_unavailable");
           if (operation !== "describe" || tracked.self === null) throw new SelfExecutionError("self_unavailable");
-          const request = live();
-          const owned = request.agent.ownerAccountId === principalAccountId(tracked.authority);
-          const sourceProvider = request.source.provider;
+          const currentRequest = live();
+          const owned = currentRequest.agent.ownerAccountId === principalAccountId(tracked.authority);
+          const sourceProvider = currentRequest.source.provider;
           let mcpServers: SelfContextInput["mcpServers"];
           if (tracked.sharedPlugins === null && owned && execution?.mcp !== undefined && delegation === null) {
             try {
               const mounted = new Set(tracked.self.mcpServerIds ?? []);
-              mcpServers = execution.mcp.list(request.agent.ownerAccountId).slice(0, 32).map(server => ({ id: server.serverId, label: server.label, readOnly: server.readOnly, mounted: mounted.has(server.serverId) }));
+              mcpServers = execution.mcp.list(currentRequest.agent.ownerAccountId).slice(0, 32).map(server => ({ id: server.serverId, label: server.label, readOnly: server.readOnly, mounted: mounted.has(server.serverId) }));
             } catch { /* the owner scope is unreadable: describe stays without the MCP list */ }
           }
           return describeSelf({
-            ...tracked.self, ...(this.#scheduleConversations?.availability(request, principalAccountId(tracked.authority)) ?? { scheduleConversationKind: null }), owned, sourceProvider, ...(mcpServers === undefined ? {} : { mcpServers }),
-            connectedAccounts: accountAwareness(),plugins:this.#runPluginAwareness(tracked),
+            ...tracked.self, ...(this.#scheduleConversations?.availability(currentRequest, principalAccountId(tracked.authority)) ?? { scheduleConversationKind: null }), owned, sourceProvider, ...(mcpServers === undefined ? {} : { mcpServers }),
+            connectedAccounts: accountAwareness(),plugins:currentRequest.source.provider === "digital_twin" ? { plugins: [] } : this.#runPluginAwareness(tracked),
             ownerDisplayName: owned ? null : tracked.self.ownerDisplayName,
             ...(tracked.latestRevision === null ? {} : { latestRevision: tracked.latestRevision }),
             operations: selfOperationStatuses({ owned, sourceProvider, implemented: delegation !== null ? new Set(["describe"]) : this.#implementedSelfOperations(tracked) }),
@@ -2362,9 +2467,10 @@ export class PersonalToolsService implements PersonalHttpService {
         } } satisfies SelfExecutionPort,
         // agent_call: identity, permission, limits and the child task are the parent's; the executor only relays.
         ...(this.#agentCalls === null || tracked.sharedPlugins !== null || delegation !== null ? {} : { agents: this.#agentCallPort(tracked, request) }),
-        ...(this.#artifactService === null ? {} : { artifacts: this.#artifactPort(tracked) }),
+        ...(this.#artifactService === null || request.source.provider === "digital_twin" ? {} : { artifacts: this.#artifactPort(tracked) }),
         // The Runtime's own host_skills.* tools, forwarded to the owner's worker. Identity comes from the tracked run only.
         skills: { invoke: async (operation, args, context) => {
+          if (request.source.provider === "digital_twin") throw new SelfExecutionError("self_unavailable");
           const receipt = operation === "install" || operation === "enable";
           try {
             if (operation === "enable" && tracked.groupSkillInstall !== null) throw new SelfExecutionError("self_unavailable");
@@ -2645,7 +2751,10 @@ export class PersonalToolsService implements PersonalHttpService {
     } catch { /* Concurrent pause/stop or a stale generation cannot be overwritten. */ }
 
     if (final !== "completed" && this.#revoked(tracked)) {
-      const request = this.#store.readRequest(principalAccountId(tracked.authority), tracked.requestId);
+      const user = principalAccountId(tracked.authority);
+      let request: PersonalAdmittedRequest;
+      try { request = this.#store.readRequest(user, tracked.requestId); }
+      catch { request = this.#store.twinCleanupState(user, tracked.requestId).request; }
       if (!this.#scheduledAuthorityLive(request)) { final = "failed"; reason = "schedule_execution_binding_changed"; }
       else { final = "cancelled"; reason = "owner_cancelled"; }
     }
@@ -2762,9 +2871,28 @@ export class PersonalToolsService implements PersonalHttpService {
     try {
       const request = this.#store.readRequest(principalAccountId(tracked.authority), tracked.requestId), delegation = this.#workbenchDelegation(tracked);
       const loop=this.#store.loops().byRequest(tracked.requestId);
-      return (loop !== null && !(this.#loopLeaseGuard?.() ?? true)) || loop?.status === "stopping" || request.revokedAt !== null || !this.#scheduledAuthorityLive(request) || (request.source.provider === "workbench" && delegation !== null
+      return (loop !== null && !(this.#loopLeaseGuard?.() ?? true)) || loop?.status === "stopping" || request.revokedAt !== null || !this.#scheduledAuthorityLive(request) || (request.source.provider === "digital_twin" && !this.#twinAuthorityLive(request)) || (request.source.provider === "workbench" && delegation !== null
         && this.#isWorkbenchShareLive !== undefined && !this.#isWorkbenchShareLive(request, delegation));
     } catch { return true; }
+  }
+  #twinAuthorityLive(request: PersonalAdmittedRequest): boolean {
+    try {
+      const twin = request.source.digitalTwin;
+      if (!twin || request.revokedAt !== null || request.agent.ownerAccountId !== twin.identity.ownerAccountId || request.agent.agentId !== twin.agentId || !this.#isUserEnabled(twin.identity.ownerAccountId)) return false;
+      const config = this.#store.digitalTwins().getConfig(twin.identity.ownerAccountId);
+      const group = this.#store.digitalTwins().listGroups(twin.identity.ownerAccountId).find(item => item.id === twin.groupId);
+      return config?.enabled === true && config.revision === twin.configRevision && config.agentId === twin.agentId && JSON.stringify(config.identity) === JSON.stringify(twin.identity)
+        && group?.enabled === true && group.conversationId === request.source.conversationId && group.revision === twin.groupRevision && group.replyMode === twin.replyMode && JSON.stringify(group.identity) === JSON.stringify(twin.identity)
+        && group.shareScope.fingerprint === twin.scopeFingerprint && this.#resolveAgent(twin.identity.ownerAccountId, request.agent) !== null
+        && this.#twinIdentityLive(twin.identity);
+    } catch { return false; }
+  }
+  #twinIdentityLive(identity: import("./digital-twin/model.ts").TwinIdentity): boolean {
+    try {
+      const account = this.#store.accounts(identity.ownerAccountId).find(item => item.provider === "dws");
+      return this.#isUserEnabled(identity.ownerAccountId) && account?.state === "connected" && account.generation === identity.generation
+        && account.identity?.organizationId === identity.organizationId && account.identity.subjectId === identity.subjectId;
+    } catch { return false; }
   }
   /** Revoke everything the parent minted for the run's scoped Runtime access: the knowledge lease and the MCP mount grant. */
   async #closeScoped(tracked: Tracked): Promise<void> {
@@ -3325,6 +3453,34 @@ export class PersonalToolsService implements PersonalHttpService {
 
   /** The group's shared MCP layer for a member's own DingTalk run; null for any other task (delegated, direct, no installation, nothing shared). */
   #sharedMcpLayer(tracked: Tracked, request: PersonalAdmittedRequest): PersonalSharedMcpLayer | null {
+    if (request.source.provider === "digital_twin") {
+      const twin = request.source.digitalTwin;
+      if (!twin || !this.#twinAuthorityLive(request)) throw new Error("digital_twin_authority_changed");
+      const group = this.#store.digitalTwins().listGroups(twin.identity.ownerAccountId).find(item => item.id === twin.groupId);
+      if (!group) throw new Error("digital_twin_authority_changed");
+      const host = this.#execution?.mcp;
+      if (group.shareScope.mcp.length === 0) return null;
+      if (!host || !this.#execution) throw new Error("personal_mcp_unavailable");
+      const serverValid = (serverId: string, fingerprint: string) => {
+        try {
+          const config = readSettings(prepareAccountTenant(this.#execution!.paths, twin.identity.ownerAccountId).paths).mcpServers.find(item => item.serverId === serverId) ?? null;
+          const ready = host.list(twin.identity.ownerAccountId).some(item => item.serverId === serverId && item.credentialConfigured);
+          return sharedMcpEntryStatus({ fingerprint }, { config, credentialConfigured: ready }) === "active";
+        } catch { return false; }
+      };
+      const layer = createTwinSharedMcpLayer({ group, ownerAccountId: twin.identity.ownerAccountId, isLive: () => this.#twinAuthorityLive(request), serverValid,
+        hourlyLimitReached: level => {
+          try { return this.#store.digitalTwins().countMcpApproved(twin.identity, group.id, level, Date.now() - 3_600_000) >= (level === "high" ? SHARED_MCP_HIGH_HOURLY_LIMIT : SHARED_MCP_WRITE_HOURLY_LIMIT); }
+          catch { return true; }
+        },
+        audit: detail => {
+          if (!detail.approvalId) return;
+          const fingerprint = group.shareScope.mcp.find(item => item.serverId === detail.serverId)?.fingerprint;
+          if (!fingerprint) throw new Error("digital_twin_mcp_invalid");
+          this.#store.digitalTwins().recordMcpDecision({ identity: twin.identity, groupId: group.id, approvalId: detail.approvalId, serverId: detail.serverId, tool: detail.tool, fingerprint, level: detail.level, outcome: detail.outcome, at: Date.now() });
+        } });
+      return layer.serverIds.length === 0 ? null : layer;
+    }
     const port = this.#sharedMcp;
     const ref = tracked.installationRef;
     if (port === undefined || ref === null || (request.source.provider !== "dingtalk" && !request.source.schedule)) return null;
@@ -3347,18 +3503,27 @@ export class PersonalToolsService implements PersonalHttpService {
     return { request: async input => {
       const level = input.level === "high" ? "high" : "write";
       const tracked = this.#tracked.get(input.runRef);
-      const senderId = tracked === undefined ? "" : (tracked.authority.requester.kind === "channel_member" ? tracked.authority.requester.sender.subjectId : "");
+      const senderId = tracked === undefined ? "" : (tracked.authority.requester.kind === "channel_member" ? tracked.authority.requester.sender.subjectId : tracked.authority.requester.kind === "twin_member" ? tracked.authority.requester.openDingTalkId : "");
       const base = { senderId, serverId: input.serverId, tool: input.tool, inboxId: input.runRef, argsSummary: input.argsSummary, level } as const;
       if (layer.hourlyLimitReached(level)) { layer.audit({ ...base, outcome: "hourly_limit" }); return "rejected"; }
       layer.audit({ ...base, outcome: "requested" });
-      const outcome = await this.#confirmMcpTool(input, layer.sourceLabel);
-      layer.audit({ ...base, outcome });
+      let approvalId: string | undefined;
+      const outcome = await this.#confirmMcpTool(input, layer.sourceLabel, id => { approvalId = id; });
+      try { layer.audit({ ...base, outcome, ...(approvalId === undefined ? {} : { approvalId }) }); }
+      catch { return "rejected"; }
       return outcome;
     } };
   }
 
   /** The group's shared plugin layer for a member's own DingTalk run; null for any other task (direct, no installation, nothing shared). */
   #sharedPluginLayer(tracked: Tracked, request: PersonalAdmittedRequest): PersonalSharedPluginLayer | null {
+    if (request.source.provider === "digital_twin") {
+      const twin = request.source.digitalTwin;
+      if (!twin || !this.#twinAuthorityLive(request)) throw new Error("digital_twin_authority_changed");
+      const group = this.#store.digitalTwins().listGroups(twin.identity.ownerAccountId).find(item => item.id === twin.groupId);
+      if (!group) throw new Error("digital_twin_authority_changed");
+      return createTwinSharedPluginLayer({ group, ownerAccountId: twin.identity.ownerAccountId, isLive: () => this.#twinAuthorityLive(request) });
+    }
     const port = this.#sharedPlugins;
     const ref = tracked.installationRef;
     if (port === undefined || ref === null || this.#rehearsal || (request.source.provider !== "dingtalk" && !request.source.schedule) || (tracked.authority.requester.kind !== "channel_member" && tracked.authority.requester.kind !== "schedule")) return null;
@@ -3529,7 +3694,7 @@ export class PersonalToolsService implements PersonalHttpService {
   }
 
   /** A held write-tier MCP call: ask the requester, wait for the answer, and never default to yes. */
-  async #confirmMcpTool(input: Parameters<McpConfirmationPort["request"]>[0], via?: string): Promise<"approved" | "rejected" | "expired"> {
+  async #confirmMcpTool(input: Parameters<McpConfirmationPort["request"]>[0], via?: string, onCreated?: (approvalId: string) => void): Promise<"approved" | "rejected" | "expired"> {
     const tracked = this.#tracked.get(input.runRef);
     if (!tracked || tracked.final !== null || tracked.retired || this.#revoked(tracked)) return "expired";
     let agentName = "Agent";
@@ -3544,10 +3709,11 @@ export class PersonalToolsService implements PersonalHttpService {
       userId: this.#requesterUserId(tracked), requestId: tracked.requestId, agentName, serverId: input.serverId, tool: input.tool, argsSummary: input.argsSummary,
       level: input.level, reason: input.reason,
     });
+    onCreated?.(view.approvalId);
     const onAbort = () => this.#mcpApprovals.abandon(view.approvalId);
     if (input.signal.aborted) onAbort();
     else input.signal.addEventListener("abort", onAbort, { once: true });
-    this.#note(tracked, "task.waiting_for_approval", view.level === "high" ? "等待你确认一项高风险操作（MCP 工具）" : "等待你确认一项写操作（MCP 工具）", { approval: view.approvalId, server_id: view.serverId, tool: view.tool, level: view.level, expires_at: view.expiresAt }, "warn");
+    this.#note(tracked, "task.waiting_for_approval", view.level === "high" ? "等待你确认一项高风险操作（MCP 工具）" : "等待你确认一项写操作（MCP 工具）", { approval: view.approvalId, server_id: view.serverId, tool: view.tool, level: view.level, expires_at: view.expiresAt, requester: requesterDetail(tracked.authority.requester) }, "warn");
     try { this.#agentCalls?.onChildHold(tracked.requestId, "waiting_for_approval"); } catch { /* observation only */ }
     try {
       return await settled;
@@ -3618,6 +3784,9 @@ export class PersonalToolsService implements PersonalHttpService {
 
   async cancelTask(userId: string, taskId: string): Promise<void> {
     this.#store.revokeRequest(userId, taskId);
+    await this.#cancelAfterRevoke(userId, taskId);
+  }
+  async #cancelAfterRevoke(userId: string, taskId: string): Promise<void> {
     this.#selfApprovals.expireTask(taskId);
     this.#mcpApprovals.expireTask(taskId);
     this.#note({ userId, requestId: taskId }, "task.cancel_requested", "你取消了任务", undefined, "warn");
@@ -3629,7 +3798,7 @@ export class PersonalToolsService implements PersonalHttpService {
       if (tracked.waitingForInput && tracked.final === null) await this.#finish(tracked, "cancelled", "owner_cancelled");
     }
     // Children this task called are cancelled with it (best effort; the coordinator swallows their failures).
-    await this.#agentCalls?.cancelChildrenOf(userId, taskId);
+    try { await this.#agentCalls?.cancelChildrenOf(userId, taskId); } catch { /* cancellation is best effort */ }
   }
 
   /** The port one tracked parent hands to the executor (or the in-process capability) for agent_call. */

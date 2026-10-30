@@ -147,10 +147,11 @@ export class DelegatedActionBroker {
 
   #create(input: Pick<DelegatedCallInput, "sender" | "layer">): Scope {
     const { sender, layer } = input;
+    if (sender.source.provider === "digital_twin" && sender.source.digitalTwin === undefined) throw new Error("digital_twin_source_invalid");
     const sourceUserId = layer.sourceAccountId;
     const actionIds = listPersonalActions().filter((item) => layer.plugins.has(item.provider)).map((item) => item.actionId);
     const request = this.#store.admitRequest(sourceUserId, {
-      source: { provider: "dingtalk", connectionScope: sender.source.connectionScope, conversationId: sender.source.conversationId, messageId: `delegated:${sender.requestId}` },
+      source: { provider: sender.source.provider === "digital_twin" ? "digital_twin" : "dingtalk", connectionScope: sender.source.connectionScope, conversationId: sender.source.conversationId, messageId: `delegated:${sender.requestId}` },
       agent: sender.agent,
       input: `共享插件调用（群 ${layer.installationId}）`,
       policy: { revision: 1, catalogRevision: PERSONAL_ACTION_CATALOG_REVISION, actionIds },
@@ -158,7 +159,7 @@ export class DelegatedActionBroker {
     } as never, undefined, {
       pluginIds: [...layer.plugins], correlationId: sender.correlationId,
       requester: { ...sender.requester, delegated_for: sender.requestId },
-      installation: { installationId: layer.installationId, hostAccountId: layer.hostAccountId },
+      ...(sender.source.provider === "digital_twin" ? { digitalTwin: sender.source.digitalTwin! } : { installation: { installationId: layer.installationId, hostAccountId: layer.hostAccountId } }),
     });
     const claim = this.#store.reserveRuntimeStart(sourceUserId, request.requestId, request.revision);
     const connection = {};
