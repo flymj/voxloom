@@ -22,6 +22,31 @@ import { SkillLibrary } from "../src/skills/skill-library.ts";
 const cleanups: Array<() => void | Promise<void>> = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
 
+test("reconciliation starts the same persisted twin task once when the executor gate reopens", async () => {
+  const world = await sharedPluginWorld(cleanups);
+  let live = false, dispatches = 0;
+  const link: PersonalExecutorLink = { isLive: () => live, dispatchRun: async () => { dispatches++; return { runRef: "ref", runtimeRunId: "runtime", taskId: "task" }; }, resumeRun: async () => ({ runtimeRunId: "runtime", taskId: "task" }), runStatus: async () => ({ status: "running" }), cancelRun: async () => {}, awaitRun: () => new Promise(() => {}), releaseRun: () => {} };
+  const service = new PersonalToolsService({ platformRoot: world.root, isUserEnabled: id => world.enabled.has(id), resolveAgent: () => ({ revision: 1, catalogRevision: 1, actionIds: ["dws.doc.search"] }), execution: { paths: world.paths, loadAgent: (_paths, ref) => world.registry.getAgent(ref.agentId), executor: { link: () => link, boundaryVerified: () => true } } });
+  cleanups.push(() => service.close()); service.executorCallbacks();
+  const control = PersonalControlStore.open(world.root, { isUserEnabled: () => true }); cleanups.push(() => control.close());
+  const dws = control.accounts(SOURCE).find(item => item.provider === "dws")!;
+  const identity = { ownerAccountId: SOURCE, organizationId: dws.identity!.organizationId!, subjectId: dws.identity!.subjectId, generation: dws.generation };
+  const store = control.digitalTwins(); store.saveConfig(SOURCE, { agentId: world.agent.agentId, identity }, 0); store.saveConfig(SOURCE, { agentId: world.agent.agentId, identity, enabled: true }, 1);
+  const [candidate] = store.saveCandidates(identity, [{ conversationId: "room", name: "Room" }], Date.now());
+  const [selected] = store.selectGroups(identity, [candidate!.id], Date.now()); store.updateGroup(SOURCE, selected!.id, { enabled: true }, 1);
+  const event = { conversationId: "room", messageId: "m1", senderId: "external", text: "question" };
+  store.ingest(identity, { type: "message", ...event }, "self", Date.now(), world.agent.revision); store.ingest(identity, { type: "mention", ...event }, "self", Date.now(), world.agent.revision);
+  const consumer = new TwinTriggerConsumer(store, identity, service.twinAdmissionPort(SOURCE, { list: () => [{ ownerAccountId: SOURCE, agentId: world.agent.agentId, revision: world.agent.revision }] }));
+  const active = await consumer.consumeNext();
+  expect(active).not.toBeNull(); expect(store.pendingTriggers(identity)).toEqual([]); expect(dispatches).toBe(0);
+  live = true;
+  await consumer.reconcileActive(); await world.until(() => dispatches === 1);
+  await consumer.reconcileActive();
+  expect(dispatches).toBe(1); expect(consumer.active()).toMatchObject([{ taskId: active!.taskId }]);
+  expect((await service.tasks(SOURCE, 10)).map(item => item.request.requestId)).toEqual([active!.taskId]);
+  await consumer.drain();
+});
+
 test("trigger admission rejects a DWS generation revoked after intake", async () => {
   const world = await sharedPluginWorld(cleanups);
   const control = PersonalControlStore.open(world.root, { isUserEnabled: () => true }); cleanups.push(() => control.close());

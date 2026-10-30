@@ -1359,6 +1359,20 @@ export class PersonalToolsService implements PersonalHttpService {
         return { taskId: view.request.requestId };
       },
       cancel: async (taskId, _reason) => { requestOf(taskId); this.#store.revokeTwinForCleanup(owner, taskId); await this.#cancelAfterRevoke(owner, taskId); },
+      resume: async taskId => {
+        if (this.#execution === null || this.#tracked.has(taskId)) return;
+        const initial = requestOf(taskId);
+        if (!this.#twinAuthorityLive(initial) || this.#store.runtimeSlotPhase(owner, taskId) !== null) return;
+        const target = this.#target(owner);
+        const gate = await this.#gate(target);
+        if (gate !== "open") return;
+        const verified = !this.#rehearsal || this.#executor === null || await this.#executionTrusted(target);
+        // Authority may have changed while the executor gate was checked.
+        const current = requestOf(taskId);
+        if (!this.#twinAuthorityLive(current) || this.#tracked.has(taskId) || this.#store.runtimeSlotPhase(owner, taskId) !== null) return;
+        const stored = this.#store.authoritativeRequest(owner, taskId);
+        this.#start(owner, current, stored.input, true, verified, gate, undefined, target);
+      },
       isCurrent: taskId => { try { return this.#twinAuthorityLive(requestOf(taskId)); } catch { return false; } },
       isIdentityCurrent: identity => {
         try {

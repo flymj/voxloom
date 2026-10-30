@@ -9,6 +9,8 @@ export interface TwinAdmissionPort {
   admit(input: { group: TwinGroup; trigger: TwinMessage; context: readonly TwinMessage[] }): Promise<{ taskId: string }>;
   cancel(taskId: string, reason: string): Promise<void>;
   result(taskId: string): Promise<TwinTaskResult>;
+  /** Resume only a persisted, current task with no previously reserved runtime slot. */
+  resume?(taskId: string): Promise<void>;
   isCurrent?(taskId: string): boolean;
   isIdentityCurrent?(identity: TwinIdentity): boolean;
   currentAgent?(identity: TwinIdentity): { agentId: string; revision: number } | null;
@@ -21,10 +23,25 @@ export class TwinAdmissionInvalidError extends Error {
 export class TwinTriggerConsumer {
   private retentionStop: (() => void) | null = null;
   private retentionWork: Promise<void> | null = null;
+  private stopping = false;
+  private readonly inFlight = new Set<Promise<unknown>>();
   constructor(private readonly store: TwinStore, private readonly identity: TwinIdentity, private readonly admission: TwinAdmissionPort) {}
+
+  private assertRunning(): void { if (this.stopping) throw new Error("twin_consumer_stopped"); }
+  private run<T>(work: () => Promise<T>): Promise<T> {
+    this.assertRunning();
+    // Register before invoking host callbacks, including callbacks that initiate shutdown.
+    const pending = Promise.resolve().then(work);
+    this.inFlight.add(pending);
+    void pending.then(() => this.inFlight.delete(pending), () => this.inFlight.delete(pending));
+    return pending;
+  }
 
   /** Returns the accepted task identity; active() also restores it after a process restart. */
   async consumeNext(now?: number): Promise<{ conversationId: string; messageId: string; senderId: string; taskId: string } | null> {
+    return this.run(() => this.consumeNextInternal(now));
+  }
+  private async consumeNextInternal(now?: number): Promise<{ conversationId: string; messageId: string; senderId: string; taskId: string } | null> {
     const clock = now === undefined ? Date.now : () => now;
     const claim = this.store.claimTrigger(this.identity, clock(), 300_000);
     if (!claim) return null;
@@ -44,24 +61,30 @@ export class TwinTriggerConsumer {
     }
   }
 
-  active() { return this.store.activeTriggers(this.identity); }
+  active() { this.assertRunning(); return this.store.activeTriggers(this.identity); }
   /** Includes older generations so a replacement supervisor can cancel and acknowledge them. */
-  recoverActive() { return this.store.activeForOwner(this.identity.ownerAccountId); }
+  recoverActive() { this.assertRunning(); return this.store.activeForOwner(this.identity.ownerAccountId); }
   reconcilePending(now = Date.now()): void {
+    this.assertRunning();
     if (this.admission.isIdentityCurrent && !this.admission.isIdentityCurrent(this.identity)) { this.store.invalidatePendingIdentity(this.identity, now); return; }
     if (this.admission.currentAgent) this.store.invalidatePendingAgents(this.identity, this.admission.currentAgent(this.identity), now);
   }
   /** Revocation cancels the original run; the active lock stays until the result owner acknowledges closure. */
   async reconcileActive(allowed: () => boolean = () => true): Promise<void> {
+    return this.run(() => this.reconcileActiveInternal(allowed));
+  }
+  private async reconcileActiveInternal(allowed: () => boolean): Promise<void> {
     if (!this.admission.isCurrent) return;
-    for (const active of this.recoverActive()) {
+    for (const active of this.store.activeForOwner(this.identity.ownerAccountId)) {
       if (!allowed()) return;
       this.store.settleAdmittedTrigger(active.identity, active.conversationId, active.taskId);
       if (!this.admission.isCurrent(active.taskId)) await this.admission.cancel(active.taskId, "authority_changed");
+      else await this.admission.resume?.(active.taskId);
     }
   }
   /** Start an owner-scoped retention supervisor. The disposer clears the timer synchronously. */
   startRetention(): () => void {
+    this.assertRunning();
     if (this.retentionStop !== null) return this.retentionStop;
     let timer: ReturnType<typeof setTimeout> | null = null;
     let stopped = false;
@@ -88,18 +111,28 @@ export class TwinTriggerConsumer {
     tick();
     return stop;
   }
-  /** Lifecycle shutdown: no retention callback can touch the store after this resolves. */
-  async drain(): Promise<void> { this.retentionStop?.(); await this.retentionWork; }
+  /** Fence all entry points, stop the timer and join every previously accepted operation. */
+  async drain(): Promise<void> {
+    this.stopping = true;
+    this.retentionStop?.();
+    await Promise.allSettled([...this.inFlight]);
+  }
   /** Result retrieval can be retried; it never releases the group or sends a message. */
   async result(taskId: string): Promise<TwinTaskResult> {
-    if (!this.recoverActive().some(item => item.taskId === taskId)) throw new Error("twin_task_not_active");
+    return this.run(() => this.resultInternal(taskId));
+  }
+  private async resultInternal(taskId: string): Promise<TwinTaskResult> {
+    if (!this.store.activeForOwner(this.identity.ownerAccountId).some(item => item.taskId === taskId)) throw new Error("twin_task_not_active");
     return this.admission.result(taskId);
   }
   /** Only the trusted result owner calls this after its idempotent durable acknowledgement. */
   async complete(conversationId: string, taskId: string, acknowledgedStatus: "completed" | "failed" | "cancelled"): Promise<void> {
-    const active = this.recoverActive().find(item => item.conversationId === conversationId && item.taskId === taskId);
+    return this.run(() => this.completeInternal(conversationId, taskId, acknowledgedStatus));
+  }
+  private async completeInternal(conversationId: string, taskId: string, acknowledgedStatus: "completed" | "failed" | "cancelled"): Promise<void> {
+    const active = this.store.activeForOwner(this.identity.ownerAccountId).find(item => item.conversationId === conversationId && item.taskId === taskId);
     if (!active) throw new Error("twin_task_not_active");
-    const result = await this.result(taskId);
+    const result = await this.resultInternal(taskId);
     if (!["completed", "failed", "cancelled"].includes(acknowledgedStatus) || result.status !== acknowledgedStatus) throw new Error("twin_result_ack_stale");
     this.store.completeAdmittedTrigger(active.identity, conversationId, taskId);
   }

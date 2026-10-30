@@ -342,6 +342,44 @@ test("consumer persists admission before settlement and restores active work for
   } finally { control.close(); rmSync(path, { recursive: true, force: true }); }
 });
 
+test("drain fences new calls and joins in-flight admission, result acknowledgement and reconciliation", async () => {
+  const { TwinTriggerConsumer } = await import("../src/accounts/personal-tools/digital-twin/admission.ts");
+  for (const phase of ["admit", "result", "complete", "reconcile"] as const) {
+    const path = realpathSync(mkdtempSync(join(tmpdir(), "twin-drain-")));
+    const identity = { ownerAccountId: "11111111-1111-4111-8111-111111111111", organizationId: "org", subjectId: "subject", generation: 1 };
+    const control = PersonalControlStore.open(path, { isUserEnabled: () => true });
+    try {
+      const store = control.digitalTwins(); store.saveConfig(identity.ownerAccountId, { agentId: "agent", identity }, 0); store.saveConfig(identity.ownerAccountId, { agentId: "agent", identity, enabled: true }, 1);
+      const [candidate] = store.saveCandidates(identity, [{ conversationId: "room", name: "Room" }], 1); const [selected] = store.selectGroups(identity, [candidate!.id], 2); store.updateGroup(identity.ownerAccountId, selected!.id, { enabled: true }, 1);
+      const event = { conversationId: "room", messageId: "m1", senderId: "sender", text: "question" };
+      store.ingest(identity, { type: "message", ...event }, "self", 100, 1); store.ingest(identity, { type: "mention", ...event }, "self", 100, 1);
+      let release!: () => void, entered!: () => void;
+      const blocked = new Promise<void>(resolve => { release = resolve; }); const started = new Promise<void>(resolve => { entered = resolve; });
+      const wait = async () => { entered(); await blocked; };
+      const port = { admit: async () => { if (phase === "admit") await wait(); return { taskId: "task-1" }; }, cancel: async () => { if (phase === "reconcile") await wait(); }, result: async () => { if (phase === "result" || phase === "complete") await wait(); return { status: "completed", text: "done" }; }, isCurrent: () => phase !== "reconcile" };
+      const consumer = new TwinTriggerConsumer(store, identity, port);
+      let work: Promise<unknown>;
+      if (phase === "admit") work = consumer.consumeNext(101);
+      else { await consumer.consumeNext(101); work = phase === "result" ? consumer.result("task-1") : phase === "complete" ? consumer.complete("room", "task-1", "completed") : consumer.reconcileActive(); }
+      await started;
+      let drained = false; const draining = consumer.drain().then(() => { drained = true; });
+      await Bun.sleep(0); expect(drained).toBe(false);
+      await expect(consumer.consumeNext(102)).rejects.toThrow("twin_consumer_stopped");
+      await expect(consumer.result("task-1")).rejects.toThrow("twin_consumer_stopped");
+      await expect(consumer.complete("room", "task-1", "completed")).rejects.toThrow("twin_consumer_stopped");
+      await expect(consumer.reconcileActive()).rejects.toThrow("twin_consumer_stopped");
+      expect(() => consumer.reconcilePending()).toThrow("twin_consumer_stopped");
+      expect(() => consumer.active()).toThrow("twin_consumer_stopped");
+      expect(() => consumer.recoverActive()).toThrow("twin_consumer_stopped");
+      expect(() => consumer.startRetention()).toThrow("twin_consumer_stopped");
+      release(); await work; await draining; expect(drained).toBe(true);
+      control.close();
+      await expect(consumer.consumeNext()).rejects.toThrow("twin_consumer_stopped");
+      expect(() => consumer.recoverActive()).toThrow("twin_consumer_stopped");
+    } finally { control.close(); rmSync(path, { recursive: true, force: true }); }
+  }
+});
+
 test("consumer reuses the actual persisted task after a crash between admission and settlement", async () => {
   const path = realpathSync(mkdtempSync(join(tmpdir(), "twin-consumer-replay-")));
   const identity = { ownerAccountId: "11111111-1111-4111-8111-111111111111", organizationId: "org", subjectId: "subject", generation: 1 };
