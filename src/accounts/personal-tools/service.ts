@@ -665,6 +665,12 @@ export class PersonalToolsService implements PersonalHttpService {
   readonly #eventBatch = new Map<string, number>();
   readonly #applyingBatch = new Map<string, number>();
   readonly #drains = new Map<string, Promise<void>>();
+  readonly #executionWork = new Set<Promise<void>>();
+  readonly #finalizers = new Set<Promise<void>>();
+  readonly #terminalFollowups = new Set<Promise<void>>();
+  readonly #callbackWork = new Set<Promise<unknown>>();
+  #shutdownStarted = false;
+  #shutdownPromise: Promise<void> | null = null;
   #pruneTimer: ReturnType<typeof setInterval> | null = null;
   readonly #operations = new OperationRecords();
   readonly #dws: DwsAccountLifecycle | null = null;
@@ -1029,7 +1035,7 @@ export class PersonalToolsService implements PersonalHttpService {
   }
   /** Readiness includes execution support; an account connection alone is insufficient. */
   #readiness(tracked: Tracked | undefined, actionId: string): { state: "unknown" | PersonalAccountView["state"]; capabilityReady: boolean; reason: string | null } {
-    if (!tracked || tracked.final !== null) return { state: "unknown", capabilityReady: false, reason: "personal_request_unknown" };
+    if (this.#shutdownStarted || !tracked || tracked.final !== null) return { state: "unknown", capabilityReady: false, reason: "personal_request_unknown" };
     // Rehearsal: no account is needed, and the model is told so (every tracked task here is a rehearsal task).
     if (this.#rehearsal) { catalogAction(actionId); return { state: "connected", capabilityReady: true, reason: null }; }
     const action = catalogAction(actionId);
@@ -1097,7 +1103,7 @@ export class PersonalToolsService implements PersonalHttpService {
     if (this.#executor === null || this.#parentPort === null) return null;
     return {
       parentPort: this.#parentPort,
-      endRun: (admissionRef) => this.#runs!.end(admissionRef),
+      endRun: (admissionRef) => { if (!this.#shutdownStarted) this.#runs!.end(admissionRef); },
       readiness: async ({ runRef }, actionId) => {
         let tracked = this.#byRunRef.get(runRef);
         // The link can ask before the dispatch call that minted the runRef has returned to this service.
@@ -1108,17 +1114,19 @@ export class PersonalToolsService implements PersonalHttpService {
         return this.#readiness(tracked, actionId);
       },
       onRunDropped: (runRef) => {
+        if (this.#shutdownStarted) return;
         // The session died with the run: nothing will answer it. A run that never finished dispatching is failed by its dispatch call.
         const tracked = this.#byRunRef.get(runRef);
         if (tracked && tracked.final === null) void this.#finish(tracked, "failed", "executor_disconnected");
       },
-      nativeCli: async ({ runRef }, cli, argv, ctx) => {
+      nativeCli: ({ runRef }, cli, argv, ctx) => this.#trackCallback(async () => {
         let tracked = this.#byRunRef.get(runRef);
         if (!tracked) {
           if (this.#releasedRunRefs.has(runRef)) throw new Error("native_cli_run_unknown");
           await Promise.allSettled([...this.#tracked.values()].map((t) => t.dispatching));
           tracked = this.#byRunRef.get(runRef);
         }
+        if (this.#shutdownStarted) throw new Error("personal_tools_unavailable");
         if (!tracked) throw new Error("personal_binding_invalid");
         if (this.#revoked(tracked)) throw new Error("personal_request_revoked");
         // The execution already ended: refuse instead of letting a stale shell child reach the host.
@@ -1139,7 +1147,7 @@ export class PersonalToolsService implements PersonalHttpService {
         if (authorize !== undefined && !authorize()) return this.#workbenchCommandRevoked();
         this.#note(tracked, "native_cli.finished", `${cli} 原生命令${result.status === "completed" ? "完成" : "未完成"}`, { cli, status: result.status, exit_code: result.returncode, reason: result.reason, elapsed_ms: Date.now() - started, stdout_bytes: Buffer.byteLength(result.stdout), stderr_bytes: Buffer.byteLength(result.stderr) }, result.status === "completed" ? "info" : "error");
         return result;
-      },
+      }),
     };
   }
   /** Passed to RuntimeHost.start. Null when personal execution is not configured. */
@@ -1154,6 +1162,21 @@ export class PersonalToolsService implements PersonalHttpService {
   /** Stops every in-flight provider process and waits for positive closure. Call before {@link close}. */
   async drain(): Promise<void> { await Promise.all([this.#dws?.drain(), ...[...this.#nativeAccounts.values()].map(account => account.drain())]);
     await this.#nativeCli?.reconcile();for(const tracked of this.#tracked.values())if(tracked.final!==null)this.#retryCleanup(tracked);
+    await Promise.allSettled([...this.#finalizers]);
+    await Promise.allSettled([...this.#drains.values()]);
+  }
+  /** Fence new executions and join every accepted producer and terminal operation before closing storage. */
+  shutdown(): Promise<void> {
+    if (this.#shutdownPromise) return this.#shutdownPromise;
+    this.#shutdownStarted = true;
+    return this.#shutdownPromise = (async () => {
+      await this.drain().catch(() => {});
+      await Promise.allSettled([...this.#tracked.values()].map(tracked => tracked.finishing ?? this.#finish(tracked, "failed", "service_stopped")));
+      while (this.#executionWork.size || this.#finalizers.size || this.#terminalFollowups.size || this.#callbackWork.size) {
+        await Promise.allSettled([...this.#executionWork, ...this.#finalizers, ...this.#terminalFollowups, ...this.#callbackWork]);
+      }
+      await Promise.allSettled([...this.#drains.values()]);
+    })();
   }
   /** Runs one reconciliation of unsettled remote calls now (the constructor already starts one); tests and operators. */
   async reconcileRemoteCalls(): Promise<{ checked: number; settled: number; resubscribed: number; failed: number }> {
@@ -1384,6 +1407,14 @@ export class PersonalToolsService implements PersonalHttpService {
         const gate = await this.#gate(target);
         if (gate !== "open") return;
         const verified = !this.#rehearsal || this.#executor === null || await this.#executionTrusted(target);
+        const twin = initial.source.digitalTwin;
+        const group = twin && this.#store.digitalTwins().listGroups(owner).find(item => item.id === twin.groupId);
+        const scoped = group && (group.shareScope.plugins.length > 0 || group.shareScope.mcp.length > 0 || group.shareScope.skills.items.length > 0);
+        if (!group || (this.#twinHost ? !await this.#twinHost.prepareForAdmission(owner, group) : scoped)) {
+          this.#store.revokeTwinForCleanup(owner, taskId);
+          await this.#cancelAfterRevoke(owner, taskId);
+          return;
+        }
         // Authority may have changed while the executor gate was checked.
         const current = requestOf(taskId);
         if (!this.#twinAuthorityLive(current) || this.#tracked.has(taskId) || this.#store.runtimeSlotPhase(owner, taskId) !== null) return;
@@ -1765,6 +1796,7 @@ export class PersonalToolsService implements PersonalHttpService {
   }
 
   #start(userId: string, request: PersonalAdmittedRequest, message: string, gateOpen: boolean, verified: boolean, gate: string = gateOpen ? "open" : "closed", session?: { key: string }, target: ExecTarget | "required" | null = null, resultDelivery?: ResultDeliveryHint, images?: readonly RuntimeImageAttachment[], options?: { delegation?: TaskDelegation; schedule?: ScheduleOrigin; deadlineCapAt?: number | null; requester?: RunRequester; installation?: { installationId: string; hostAccountId: string; conversationKind?: "direct" | "group" } }): void {
+    if (this.#shutdownStarted) return;
     const execution = this.#execution!;
     const ids = { userId, requestId: request.requestId };
     // Executor mode without a live session or without a passed boundary verification: the request stays admitted
@@ -1930,7 +1962,20 @@ export class PersonalToolsService implements PersonalHttpService {
       void this.#finish(tracked, "failed", code);
       return;
     }
-    void this.#execute(tracked, input);
+    this.#scheduleExecution(tracked, input);
+  }
+
+  #scheduleExecution(tracked: Tracked, input: GenericRunInput): void {
+    if (this.#shutdownStarted) return;
+    const work = this.#execute(tracked, input);
+    this.#executionWork.add(work);
+    void work.finally(() => this.#executionWork.delete(work)).catch(() => {});
+  }
+  #trackCallback<T>(work: () => Promise<T>): Promise<T> {
+    if (this.#shutdownStarted) return Promise.reject(Error("personal_tools_unavailable"));
+    const pending = Promise.resolve().then(work); this.#callbackWork.add(pending);
+    void pending.finally(() => this.#callbackWork.delete(pending)).catch(() => {});
+    return pending;
   }
 
   /**
@@ -2580,8 +2625,8 @@ export class PersonalToolsService implements PersonalHttpService {
         } } satisfies SkillsExecutionPort,
         ...(loopPort === undefined ? {} : { loop: loopPort }),
         // What the executor reports for this run lands on the task's trace; nothing else reads it.
-        trace: (steps) => this.#noteSteps(tracked, steps),
-        events: (batch) => this.#acceptExecutorEvents(tracked, batch),
+        trace: (steps) => { if (!this.#shutdownStarted) this.#noteSteps(tracked, steps); },
+        events: (batch) => this.#trackCallback(() => this.#acceptExecutorEvents(tracked, batch)),
         input: wire,
         workspace: this.#workspaceForRequest(tracked, request),
         // Only a live bridge earns agent-facing native CLI prose; otherwise the executor advertises nothing.
@@ -2718,7 +2763,7 @@ export class PersonalToolsService implements PersonalHttpService {
    * A round that is not the live round is ignored.
    */
   async #acceptExecutorEvents(tracked: Tracked, batch: { runRound: number; batchSeq: number; events: unknown[] }): Promise<void> {
-    if (tracked.retired || batch.runRound !== tracked.runRound) return;
+    if (this.#shutdownStarted || tracked.retired || batch.runRound !== tracked.runRound) return;
     const id = tracked.requestId;
     const last = this.#eventBatch.get(id) ?? 0;
     if (batch.batchSeq <= last) return;
@@ -2747,6 +2792,7 @@ export class PersonalToolsService implements PersonalHttpService {
    * as the in-process projections). Unknown runs, foreign tasks and foreign rounds are dropped.
    */
   pushRunUserEvents(key: string, envelope: unknown): void {
+    if (this.#shutdownStarted) return;
     const tracked = this.#byRunRef.get(key) ?? this.#tracked.get(key);
     if (tracked === undefined) return;
     this.#pushRunEvents(tracked, envelope);
@@ -2785,6 +2831,8 @@ export class PersonalToolsService implements PersonalHttpService {
   #finish(tracked: Tracked, final: Final, reason: string = final): Promise<void> {
     if (tracked.finishing !== null) return tracked.finishing;
     tracked.finishing = this.#persistAndRetire(tracked, final, reason);
+    this.#finalizers.add(tracked.finishing);
+    void tracked.finishing.finally(() => this.#finalizers.delete(tracked.finishing!)).catch(() => {});
     return tracked.finishing;
   }
 
@@ -2827,7 +2875,8 @@ export class PersonalToolsService implements PersonalHttpService {
     tracked.final = final;
     // Collaboration is best effort here: it must never keep the task from retiring.
     try { this.#agentCalls?.onChildFinal(tracked.requestId, final, tracked.result?.text ?? null, reason); } catch { /* the call stays as recorded */ }
-    void this.#agentCalls?.onParentFinished(principalAccountId(tracked.authority), tracked.requestId).catch(() => undefined);
+    const followup = this.#agentCalls?.onParentFinished(principalAccountId(tracked.authority), tracked.requestId).catch(() => undefined);
+    if (followup) { this.#terminalFollowups.add(followup); void followup.finally(() => this.#terminalFollowups.delete(followup)); }
     this.#note(tracked, "task.finished", final === "completed" ? "本轮运行已结束" : final === "cancelled" ? `任务已取消：${reason}` : `任务失败：${reason}`,
       { final, reason, ...(tracked.runtimeRunId === null ? {} : { run_id: tracked.runtimeRunId }), replies: tracked.replies },
       final === "completed" ? "info" : final === "cancelled" ? "warn" : "error");
@@ -2869,6 +2918,7 @@ export class PersonalToolsService implements PersonalHttpService {
   }
   /** Cleanup-only observation through the original owner. A cached wait/error is never closure. */
   #observeRuntimeClosure(tracked:Tracked):void {
+    if (this.#shutdownStarted) return;
     if(tracked.cleanupObservation)return;
     if (tracked.ownerRuntime) {
       const runtime = tracked.ownerRuntime, execution = tracked.inProcessExecution, runId = tracked.runtimeRunId;
@@ -2876,6 +2926,7 @@ export class PersonalToolsService implements PersonalHttpService {
       tracked.cleanupObservation = (async () => {
         try {
           const status = await runtime.runStatus(runId);
+          if (this.#shutdownStarted) return;
           if (tracked.ownerRuntime === runtime && tracked.inProcessExecution === execution && execution.settledParked
             && tracked.runtimeRunId === runId && tracked.final !== null && (tracked.retired || this.#revoked(tracked))
             && ["completed", "failed", "cancelled", "partial", "timeout"].includes(status)) {
@@ -2892,6 +2943,7 @@ export class PersonalToolsService implements PersonalHttpService {
     tracked.cleanupObservation=(async()=>{
       try{
         const done=await link.awaitRun(runRef);
+        if (this.#shutdownStarted) return;
         if(!done.waitingStatus && ["completed","failed","cancelled","partial","timeout"].includes(done.status)){
           tracked.runtimeClosureProven=true;
           this.#retryCleanup(tracked);
@@ -3436,7 +3488,7 @@ export class PersonalToolsService implements PersonalHttpService {
       tracked.deadlineAt = tracked.maxWallSeconds === null ? null : Date.now() + tracked.maxWallSeconds * 1000;
       if (tracked.deadlineCapAt !== null) tracked.deadlineAt = Math.min(tracked.deadlineAt ?? Infinity, tracked.deadlineCapAt);
       const { attachments: _initialImages, ...base } = tracked.input;
-      void this.#execute(tracked, { ...base, correlationId: `${base.correlationId}:reply:${tracked.replies}`, message: answer, allowQuestionReply: true });
+      this.#scheduleExecution(tracked, { ...base, correlationId: `${base.correlationId}:reply:${tracked.replies}`, message: answer, allowQuestionReply: true });
       return this.#view(userId, taskId);
     });
   }

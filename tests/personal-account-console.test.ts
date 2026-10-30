@@ -1,5 +1,5 @@
 import { removeAccountTestRoot } from "./helpers/plugin-account.ts";
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { createHash, randomUUID } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
@@ -13,6 +13,7 @@ import { PersonalControlStore } from "../src/accounts/personal-tools/control-sto
 import { installBuiltinFixture } from "./helpers/plugin-builtins.ts";
 import { bootstrapBuiltinPlugins } from "../src/plugins/builtin-packages.ts";
 import { createPersonalCredentialDirs } from "../src/accounts/personal-tools/credential-dirs.ts";
+import { PersonalToolsService } from "../src/accounts/personal-tools/service.ts";
 const cleanups: Array<() => void | Promise<void>> = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
 async function fixture(withPolicy = false, prepare?: (args: { root: string; owner: string }) => void) {
@@ -83,6 +84,28 @@ test("root console mounts owner-scoped twin config and rejects forged identity w
     expect(await (await f.call(f.a, base + "/status")).json()).toMatchObject({ state: "stopped" });
     expect(control.digitalTwins().getConfig(f.a.user.userId)?.identity).toMatchObject({ subjectId: "synthetic", organizationId: "test-org", generation: candidate.generation });
   } finally { control.close(); }
+});
+
+test("root stop joins personal shutdown and shares its completion with repeated callers", async () => {
+  const f = await fixture(), gate = Promise.withResolvers<void>(), entered = Promise.withResolvers<void>();
+  const original = PersonalToolsService.prototype.shutdown;
+  const spy = spyOn(PersonalToolsService.prototype, "shutdown").mockImplementation(async function (this: PersonalToolsService) { entered.resolve(); await gate.promise; await original.call(this); });
+  try {
+    const first = f.host.stop(), second = f.host.stop(); expect(first).toBe(second);
+    let done = false; void second.then(() => { done = true; }); await entered.promise; await Bun.sleep(20); expect(done).toBe(false);
+    gate.resolve(); await first; expect(done).toBe(true); expect(spy).toHaveBeenCalledTimes(1);
+  } finally { gate.resolve(); spy.mockRestore(); }
+});
+
+test("root startup failure joins personal shutdown before closing storage", async () => {
+  const gate = Promise.withResolvers<void>(), entered = Promise.withResolvers<void>();
+  const original = PersonalToolsService.prototype.shutdown;
+  const spy = spyOn(PersonalToolsService.prototype, "shutdown").mockImplementation(async function (this: PersonalToolsService) { entered.resolve(); await gate.promise; await original.call(this); });
+  try {
+    const starting = fixture(false, ({ root }) => { const dir = join(root, "control"); mkdirSync(dir, { mode: 0o700 }); writeFileSync(join(dir, "twin-resource-fences.sqlite"), "damaged", { mode: 0o600 }); });
+    let settled = false; void starting.catch(() => { settled = true; }); await entered.promise; await Bun.sleep(20); expect(settled).toBe(false);
+    gate.resolve(); await expect(starting).rejects.toThrow(); expect(settled).toBe(true); expect(spy).toHaveBeenCalledTimes(1);
+  } finally { gate.resolve(); spy.mockRestore(); }
 });
 
 test("root composition consumes controlled managed group and mention events into a durable task", async () => {
