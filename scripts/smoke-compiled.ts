@@ -7,7 +7,7 @@ import { removeBuiltinFixture } from "../tests/helpers/plugin-builtins.ts";
 import { assertCompiledProvenance } from "./compiled-provenance.ts";
 import { Registry, REGISTRY_SCHEMA_VERSION } from "../src/storage/registry.ts";
 
-const root = mkdtempSync(join(tmpdir(), "voxloom-compiled-"));
+const root = realpathSync(mkdtempSync(join(tmpdir(), "voxloom-compiled-")));
 process.on("exit", () => removeBuiltinFixture(root));
 const sourceFreeCwd = join(root, "empty");
 mkdirSync(sourceFreeCwd);
