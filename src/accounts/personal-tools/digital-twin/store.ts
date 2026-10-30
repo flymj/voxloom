@@ -4,6 +4,7 @@ import { z } from "zod";
 import { GrantItemSchema, itemsProblem } from "../../../grants/model.ts";
 import { fail, integer, text } from "../control-validation.ts";
 import type { TwinCandidate, TwinCandidateInput, TwinConfig, TwinConfigInput, TwinGroup, TwinGroupPatch, TwinIdentity, TwinShareScope, TwinShareSelection } from "./model.ts";
+import type { TwinTransportRecord } from "./dws-port.ts";
 
 export const TWIN_SCHEMA = `
 CREATE TABLE twin_configs(owner TEXT PRIMARY KEY, agent_id TEXT NOT NULL, identity_json TEXT NOT NULL, enabled INTEGER NOT NULL CHECK(enabled IN (0,1)), revision INTEGER NOT NULL CHECK(revision BETWEEN 1 AND 9007199254740991));
@@ -12,6 +13,12 @@ CREATE INDEX twin_candidates_owner ON twin_candidates(owner);
 CREATE TABLE twin_groups(id TEXT PRIMARY KEY, owner TEXT NOT NULL, identity_json TEXT NOT NULL, organization_id TEXT NOT NULL, subject_id TEXT NOT NULL, generation INTEGER NOT NULL, conversation_id TEXT NOT NULL, name TEXT NOT NULL, enabled INTEGER NOT NULL CHECK(enabled IN (0,1)), reply_mode TEXT NOT NULL CHECK(reply_mode IN ('approval','automatic')), scope_json TEXT NOT NULL, revision INTEGER NOT NULL CHECK(revision BETWEEN 1 AND 9007199254740991),
   UNIQUE(owner,organization_id,subject_id,generation,conversation_id));
 CREATE INDEX twin_groups_owner ON twin_groups(owner);
+`;
+export const TWIN_TRANSPORT_SCHEMA = `
+CREATE TABLE twin_events (identity_json TEXT NOT NULL, conversation_id TEXT NOT NULL, message_id TEXT NOT NULL, sender_id TEXT NOT NULL, message_json TEXT, mentioned INTEGER NOT NULL DEFAULT 0, triggered INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(identity_json,conversation_id,message_id));
+CREATE TABLE twin_context (id INTEGER PRIMARY KEY AUTOINCREMENT, identity_json TEXT NOT NULL, conversation_id TEXT NOT NULL, message_id TEXT NOT NULL, message_json TEXT NOT NULL, UNIQUE(identity_json,conversation_id,message_id));
+CREATE INDEX twin_context_partition ON twin_context(identity_json,conversation_id,id);
+CREATE TABLE twin_triggers (id INTEGER PRIMARY KEY AUTOINCREMENT, identity_json TEXT NOT NULL, conversation_id TEXT NOT NULL, message_id TEXT NOT NULL, message_json TEXT NOT NULL, claim_token TEXT, claim_until INTEGER, UNIQUE(identity_json,conversation_id,message_id));
 `;
 const level = z.enum(["read", "write", "high"]);
 const scopeSchema = z.object({
@@ -90,6 +97,60 @@ export class TwinStore {
     }).immediate();
   }
   listGroups(owner: string): TwinGroup[] { this.owner(owner); return this.db.query<GroupRow, [string]>("SELECT * FROM twin_groups WHERE owner=? ORDER BY id").all(owner).map(groupView); }
+  context(i: TwinIdentity, conversationId: string): Array<Extract<TwinTransportRecord, {type: "message" | "mention"}>> {
+    const ident = this.current(i); text(conversationId);
+    if (!this.db.query("SELECT id FROM twin_groups WHERE owner=? AND identity_json=? AND conversation_id=? AND enabled=1").get(i.ownerAccountId,ident,conversationId)) return [];
+    return this.db.query<{message_json:string}, [string,string]>("SELECT message_json FROM twin_context WHERE identity_json=? AND conversation_id=? ORDER BY id").all(ident,conversationId).map(row => JSON.parse(row.message_json));
+  }
+  pendingTriggers(i: TwinIdentity): Array<Extract<TwinTransportRecord, {type: "message" | "mention"}>> {
+    const ident = this.current(i);
+    return this.db.query<{message_json:string}, [string]>("SELECT t.message_json FROM twin_triggers t JOIN twin_groups g ON g.identity_json=t.identity_json AND g.conversation_id=t.conversation_id AND g.enabled=1 WHERE t.identity_json=? ORDER BY t.id").all(ident).map(row => JSON.parse(row.message_json));
+  }
+  claimTrigger(i: TwinIdentity, now = Date.now(), leaseMs = 30_000): {token: string; record: Extract<TwinTransportRecord, {type: "message" | "mention"}>} | null {
+    integer(now); integer(leaseMs, 1); if (leaseMs > 300_000) fail("INVALID_INPUT"); integer(now + leaseMs);
+    return this.db.transaction(() => {
+      const ident = this.current(i); if (!this.getConfig(i.ownerAccountId)?.enabled) return null;
+      const row = this.db.query<{id:number;message_json:string}, [string,number]>("SELECT t.id,t.message_json FROM twin_triggers t JOIN twin_groups g ON g.identity_json=t.identity_json AND g.conversation_id=t.conversation_id AND g.enabled=1 WHERE t.identity_json=? AND (t.claim_until IS NULL OR t.claim_until<=?) ORDER BY t.id LIMIT 1").get(ident,now);
+      if (!row) return null;
+      const token = randomUUID(); this.db.query("UPDATE twin_triggers SET claim_token=?,claim_until=? WHERE id=?").run(token,now+leaseMs,row.id);
+      return { token, record: JSON.parse(row.message_json) };
+    }).immediate();
+  }
+  releaseTrigger(i: TwinIdentity, token: string, now = Date.now()): void { this.finishTrigger(i, token, now, false); }
+  /** Settle only after admission is durably persisted with identity+conversation+message as its idempotency key. */
+  settleTrigger(i: TwinIdentity, token: string, now = Date.now()): void { this.finishTrigger(i, token, now, true); }
+  private finishTrigger(i: TwinIdentity, token: string, now: number, settle: boolean): void {
+    text(token); integer(now);
+    this.db.transaction(() => {
+      const ident = this.current(i);
+      const sql = settle ? "DELETE FROM twin_triggers WHERE identity_json=? AND claim_token=? AND claim_until>?" : "UPDATE twin_triggers SET claim_token=NULL,claim_until=NULL WHERE identity_json=? AND claim_token=? AND claim_until>?";
+      if (this.db.query(sql).run(ident,token,now).changes !== 1) fail("CONFLICT");
+    }).immediate();
+  }
+  ingest(i: TwinIdentity, event: Extract<TwinTransportRecord, {type: "message" | "mention"}>, selfOpenDingTalkId: string): typeof event | null {
+    const ident = identity(i); text(selfOpenDingTalkId); text(event.conversationId); text(event.messageId); text(event.senderId);
+    if (event.senderId === selfOpenDingTalkId) return null;
+    return this.db.transaction(() => {
+      const config = this.getConfig(i.ownerAccountId);
+      if (!config?.enabled || identity(config.identity) !== ident) return null;
+      const group = this.db.query("SELECT id FROM twin_groups WHERE owner=? AND identity_json=? AND conversation_id=? AND enabled=1").get(i.ownerAccountId, ident, event.conversationId);
+      if (!group) return null;
+      this.db.query("INSERT OR IGNORE INTO twin_events(identity_json,conversation_id,message_id,sender_id) VALUES(?,?,?,?)").run(ident,event.conversationId,event.messageId,event.senderId);
+      const existing = this.db.query<{sender_id:string; message_json:string|null; mentioned:number; triggered:number}, [string,string,string]>("SELECT * FROM twin_events WHERE identity_json=? AND conversation_id=? AND message_id=?").get(ident,event.conversationId,event.messageId)!;
+      if (existing.sender_id !== event.senderId || existing.triggered) return null;
+      const message = event.type === "message" ? JSON.stringify(event) : existing.message_json;
+      const mentioned = existing.mentioned || event.type === "mention" ? 1 : 0;
+      const trigger = !!message && mentioned === 1;
+      this.db.query("UPDATE twin_events SET message_json=?,mentioned=?,triggered=? WHERE identity_json=? AND conversation_id=? AND message_id=?").run(message,mentioned,Number(trigger),ident,event.conversationId,event.messageId);
+      if (trigger) this.db.query("INSERT INTO twin_triggers(identity_json,conversation_id,message_id,message_json) VALUES(?,?,?,?)").run(ident,event.conversationId,event.messageId,message!);
+      if (event.type === "message" && !existing.message_json) {
+        this.db.query("INSERT OR IGNORE INTO twin_context(identity_json,conversation_id,message_id,message_json) VALUES(?,?,?,?)").run(ident,event.conversationId,event.messageId,message!);
+        this.db.query("DELETE FROM twin_context WHERE identity_json=? AND conversation_id=? AND id NOT IN (SELECT id FROM twin_context WHERE identity_json=? AND conversation_id=? ORDER BY id DESC LIMIT 500)").run(ident,event.conversationId,ident,event.conversationId);
+        this.db.query("UPDATE twin_events SET message_json=NULL WHERE identity_json=? AND conversation_id=? AND message_id NOT IN (SELECT message_id FROM twin_context WHERE identity_json=? AND conversation_id=?)").run(ident,event.conversationId,ident,event.conversationId);
+      }
+      return trigger ? JSON.parse(message!) : null;
+    }).immediate();
+  }
   updateGroup(owner: string, id: string, patch: TwinGroupPatch, expectedRevision: number): TwinGroup {
     this.owner(owner); text(id); integer(expectedRevision, 1); integer(expectedRevision + 1, 1);
     if (!patch || typeof patch !== "object" || Object.keys(patch).some(k => !["enabled", "replyMode", "shareScope"].includes(k)) || (patch.enabled !== undefined && typeof patch.enabled !== "boolean") || (patch.replyMode !== undefined && patch.replyMode !== "approval" && patch.replyMode !== "automatic")) fail("INVALID_INPUT");
