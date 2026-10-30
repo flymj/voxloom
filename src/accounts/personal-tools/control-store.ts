@@ -440,7 +440,16 @@ CREATE UNIQUE INDEX personal_provider_occupation ON personal_provider_claims(use
 CREATE UNIQUE INDEX personal_twin_stream_occupation ON personal_provider_claims(user_id,provider,stream_slot) WHERE released_at IS NULL AND claim_kind='twin_stream';
 CREATE TRIGGER personal_claim_kind_immutable BEFORE UPDATE OF claim_kind,stream_slot ON personal_provider_claims BEGIN SELECT RAISE(ABORT, 'immutable claim kind'); END;
 `;
-const SCHEMA = SCHEMA_V26.replace("PRAGMA user_version=26;", TWIN_SCHEMA + TWIN_TRANSPORT_SCHEMA + TWIN_STREAM_SCHEMA + "PRAGMA user_version=29;");
+const TWIN_QUEUE_SCHEMA = `
+ALTER TABLE twin_triggers ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE twin_triggers ADD COLUMN agent_id TEXT NOT NULL DEFAULT '';
+ALTER TABLE twin_triggers ADD COLUMN scope_fingerprint TEXT NOT NULL DEFAULT '';
+ALTER TABLE twin_triggers ADD COLUMN agent_revision INTEGER NOT NULL DEFAULT 0;
+CREATE TABLE twin_trigger_history(identity_json TEXT NOT NULL, conversation_id TEXT NOT NULL, message_id TEXT NOT NULL, reason TEXT NOT NULL, recorded_at INTEGER NOT NULL, PRIMARY KEY(identity_json,conversation_id,message_id));
+CREATE TABLE twin_active_tasks(identity_json TEXT NOT NULL, conversation_id TEXT NOT NULL, message_id TEXT NOT NULL, sender_id TEXT NOT NULL, task_id TEXT NOT NULL, PRIMARY KEY(identity_json,conversation_id));
+CREATE TABLE twin_mcp_audit(identity_json TEXT NOT NULL, group_id TEXT NOT NULL, approval_id TEXT NOT NULL, server_id TEXT NOT NULL, tool TEXT NOT NULL, fingerprint TEXT NOT NULL, level TEXT NOT NULL, outcome TEXT NOT NULL, recorded_at INTEGER NOT NULL, PRIMARY KEY(identity_json,group_id,approval_id,outcome));
+`;
+const SCHEMA = SCHEMA_V26.replace("PRAGMA user_version=26;", TWIN_SCHEMA + TWIN_TRANSPORT_SCHEMA + TWIN_STREAM_SCHEMA + TWIN_QUEUE_SCHEMA + "PRAGMA user_version=30;");
 
 /** Rebuild the complete FK closure with enforcement continuously enabled. Leaf-first removal,
  * parent-first restore preserves every request/approval/claim/intent column and named object. */
@@ -614,7 +623,7 @@ function openControlDatabase(platformRoot: string, expireAuth: boolean): Databas
     const database = db;
     database.transaction(() => {
       const version = database.query<{ user_version: number }, []>("PRAGMA user_version").get()?.user_version;
-      if (version !== 0 && (version === undefined || version < 4 || version > 29)) fail("UNAVAILABLE");
+      if (version !== 0 && (version === undefined || version < 4 || version > 30)) fail("UNAVAILABLE");
       if (version === 4) database.exec(MIGRATE_V4_TO_V5);
       if (version === 4 || version === 5) database.exec(MIGRATE_V5_TO_V6);
       if (version >= 4 && version <= 6) database.exec(MIGRATE_V6_TO_V7);
@@ -640,6 +649,7 @@ function openControlDatabase(platformRoot: string, expireAuth: boolean): Databas
       if (version >= 4 && version <= 26) database.exec(TWIN_SCHEMA + "PRAGMA user_version=27;");
       if (version >= 4 && version <= 27) database.exec(TWIN_TRANSPORT_SCHEMA + "PRAGMA user_version=28;");
       if (version >= 4 && version <= 28) database.exec(TWIN_STREAM_SCHEMA + "PRAGMA user_version=29;");
+      if (version >= 4 && version <= 29) database.exec(TWIN_QUEUE_SCHEMA + "PRAGMA user_version=30;");
       if (version === 0) {
         if (database.query("SELECT name FROM sqlite_master WHERE name NOT GLOB 'sqlite_*'").get()) fail("UNAVAILABLE");
         database.exec(SCHEMA);
@@ -756,9 +766,9 @@ export class PersonalControlStore {
         let version: number | undefined;
         try { version = db.query<{ user_version: number }, []>("PRAGMA user_version").get()?.user_version; } // takes a SHARED lock
         catch { throw new PersonalRecoveryError("STORE_BUSY"); }
-        if (version !== undefined && version >= 4 && version < 29) throw new PersonalRecoveryError("STORE_NEEDS_MIGRATION");
+        if (version !== undefined && version >= 4 && version < 30) throw new PersonalRecoveryError("STORE_NEEDS_MIGRATION");
         if (version === 0) throw new PersonalRecoveryError("NOTHING_TO_RECOVER"); // empty file: a real open would only create the schema
-        if (version !== 29) fail("UNAVAILABLE");
+        if (version !== 30) fail("UNAVAILABLE");
         return new PersonalControlStore(db, () => true, true);
       } catch (error) {
         try { db?.close(); } catch { /* Keep cleanup details out of errors. */ }
@@ -2036,16 +2046,51 @@ export class PersonalControlStore {
     return this.#decision(userId, undefined, () => this.#matchAdmitted(userId, validateAdmission(input, { allowEmptyPolicy: options?.pluginIds !== undefined })));
   }
 
+  /** Host-only replay: preserve the original bounded context and policy, even if more group messages arrived. */
+  findDigitalTwinReplay(userId: string, key: string): { input: string; request: PersonalAdmittedRequest; requester: Record<string, unknown> | null } | null {
+    return this.#decision(userId, undefined, () => {
+      const row = this.#db.query<RequestRow, [string,string]>("SELECT * FROM personal_requests WHERE user_id=? AND idempotency_key=?").get(userId,key);
+      if (!row) return null;
+      const request = this.#requestView(row);
+      if (request.source.provider !== "digital_twin") fail("CONFLICT");
+      return { input: row.input, request, requester: row.requester_json === null ? null : JSON.parse(row.requester_json) };
+    });
+  }
+
+  /** Inside admission's IMMEDIATE transaction: freeze source facts and the group execution lock together. */
+  #registerTwinAdmission(userId: string, value: ReturnType<typeof validateAdmission>, twin: NonNullable<PersonalRequestSource["digitalTwin"]>, requester: Record<string, unknown> | undefined, taskId: string, now: number): void {
+    if (value.source.provider !== "digital_twin" || value.agent.ownerAccountId !== userId || value.agent.agentId !== twin.agentId || twin.identity.ownerAccountId !== userId
+      || requester?.kind !== "twin_member" || requester.organization_id !== twin.identity.organizationId || typeof requester.subject_id !== "string") fail("CONFLICT");
+    const ident = JSON.stringify({ ownerAccountId: twin.identity.ownerAccountId, organizationId: twin.identity.organizationId, subjectId: twin.identity.subjectId, generation: twin.identity.generation });
+    if (value.source.connectionScope !== `twin:${createHash("sha256").update(ident).digest("hex")}`) fail("CONFLICT");
+    const config = this.#db.query<{agent_id:string;identity_json:string;enabled:number;revision:number}, [string]>("SELECT agent_id,identity_json,enabled,revision FROM twin_configs WHERE owner=?").get(userId);
+    const group = this.#db.query<{identity_json:string;conversation_id:string;enabled:number;scope_json:string;revision:number;reply_mode:string}, [string,string]>("SELECT identity_json,conversation_id,enabled,scope_json,revision,reply_mode FROM twin_groups WHERE owner=? AND id=?").get(userId,twin.groupId);
+    const account = this.#account(userId,"dws");
+    const external = account?.identity_json ? JSON.parse(account.identity_json) as PersonalExternalIdentity : null;
+    if (!config?.enabled || config.revision !== twin.configRevision || config.agent_id !== twin.agentId || config.identity_json !== ident || !group?.enabled || group.identity_json !== ident
+      || group.conversation_id !== value.source.conversationId || group.revision !== twin.groupRevision || group.reply_mode !== twin.replyMode || JSON.parse(group.scope_json).fingerprint !== twin.scopeFingerprint
+      || account?.state !== "connected" || account.generation !== twin.identity.generation || external?.subjectId !== twin.identity.subjectId || external.organizationId !== twin.identity.organizationId) fail("CONFLICT");
+    const queued = this.#db.query<{message_json:string;agent_id:string;agent_revision:number;scope_fingerprint:string;created_at:number}, [string,string,string]>("SELECT message_json,agent_id,agent_revision,scope_fingerprint,created_at FROM twin_triggers WHERE identity_json=? AND conversation_id=? AND message_id=?").get(ident,value.source.conversationId,value.source.messageId);
+    if (!queued || queued.created_at <= now - 86_400_000 || queued.agent_id !== twin.agentId || queued.agent_revision !== value.agent.revision || queued.scope_fingerprint !== twin.scopeFingerprint || JSON.parse(queued.message_json).senderId !== requester.subject_id) fail("CONFLICT");
+    const prior = this.#db.query<{identity_json:string;message_id:string;task_id:string}, [string,string,string]>("SELECT identity_json,message_id,task_id FROM twin_active_tasks WHERE conversation_id=? AND json_extract(identity_json,'$.ownerAccountId')=? AND json_extract(identity_json,'$.organizationId')=?").get(value.source.conversationId,userId,twin.identity.organizationId);
+    if (prior && (prior.identity_json !== ident || prior.message_id !== value.source.messageId || prior.task_id !== taskId)) fail("CONFLICT");
+    if (!prior) this.#db.query("INSERT INTO twin_active_tasks VALUES(?,?,?,?,?)").run(ident,value.source.conversationId,value.source.messageId,requester.subject_id,taskId);
+  }
+
   /**
    * Immutable source+Agent and caller idempotency identity; replay never reauthorizes mutable pins. `teamContext` is the serialized
    * team envelope of a NEW row (a function is evaluated only on insert, never on a replay); a replay keeps the original envelope.
    */
-  admitRequest(userId: string, input: PersonalAdmissionInput, now?: number, options?: { publicConversation?: PublicConversation; schedule?: import("./schedule-conversation.ts").ScheduleOrigin; requestId?: string; teamContext?: string | null | (() => string | null); pluginIds?: readonly string[]; correlationId?: string; requester?: Record<string, unknown>; installation?: { installationId: string; hostAccountId: string } }): PersonalAdmittedRequest {
+  admitRequest(userId: string, input: PersonalAdmissionInput, now?: number, options?: { publicConversation?: PublicConversation; schedule?: import("./schedule-conversation.ts").ScheduleOrigin; requestId?: string; teamContext?: string | null | (() => string | null); pluginIds?: readonly string[]; correlationId?: string; requester?: Record<string, unknown>; installation?: { installationId: string; hostAccountId: string }; digitalTwin?: NonNullable<PersonalRequestSource["digitalTwin"]> }): PersonalAdmittedRequest {
     return this.#decision(userId, now, (time) => {
       // `pluginIds` marks a delegated-call scope (R6-3: the sharer's side of a member's shared-plugin calls): its policy may legitimately be empty and its plugin snapshot is filtered.
       const value = validateAdmission(input, { allowEmptyPolicy: options?.pluginIds !== undefined });
       const existing = this.#matchAdmitted(userId, value);
-      if (existing !== null) return existing;
+      const twin = options?.digitalTwin !== undefined && options.requester?.delegated_for === undefined ? options.digitalTwin : undefined;
+      if (existing !== null) {
+        if (twin !== undefined) this.#registerTwinAdmission(userId, value, twin, options?.requester, existing.requestId, time);
+        return existing;
+      }
       // The source decides the mode, and only a store opened in the same mode may admit it.
       if (isRehearsalSource(value.source) !== this.#rehearsal) fail("INVALID_INPUT");
       const teamContextOption = options?.teamContext;
@@ -2061,8 +2106,9 @@ export class PersonalControlStore {
       if (this.#db.query("SELECT 1 FROM personal_requests WHERE request_id=?").get(requestId) !== null) fail("CONFLICT");
       this.#db.query(`INSERT INTO personal_requests(request_id,user_id,source_key,idempotency_key,admission_json,
         source_json,agent_json,input,input_digest,policy_json,catalog_revision,created_at,team_context_json,plugin_capture_eligible,requester_json) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,1,?)`)
-        .run(requestId, userId, value.sourceKey, value.idempotencyKey, value.admission, JSON.stringify({ ...value.source, ...(options?.publicConversation === undefined ? {} : { publicConversation: publicConversationSchema.parse(options.publicConversation) }), ...(options?.schedule === undefined ? {} : { schedule: options.schedule }), ...(options?.correlationId === undefined ? {} : { correlationId: options.correlationId }), ...(options?.installation === undefined ? {} : { installation: options.installation }) }),
+        .run(requestId, userId, value.sourceKey, value.idempotencyKey, value.admission, JSON.stringify({ ...value.source, ...(options?.digitalTwin === undefined ? {} : { digitalTwin: options.digitalTwin }), ...(options?.publicConversation === undefined ? {} : { publicConversation: publicConversationSchema.parse(options.publicConversation) }), ...(options?.schedule === undefined ? {} : { schedule: options.schedule }), ...(options?.correlationId === undefined ? {} : { correlationId: options.correlationId }), ...(options?.installation === undefined ? {} : { installation: options.installation }) }),
           JSON.stringify(value.agent), value.input, value.digest, JSON.stringify(value.policy), value.policy.catalogRevision, time, teamContext, options?.requester === undefined ? null : JSON.stringify(options.requester));
+      if (twin !== undefined) this.#registerTwinAdmission(userId, value, twin, options?.requester, requestId, time);
       for (const account of accounts) {
         const connected = account.state === "connected" && !this.#rehearsal; // a rehearsal request never pins a real account
         this.#db.query("INSERT INTO personal_request_accounts(request_id,user_id,provider,generation,identity_json) VALUES(?,?,?,?,?)")
@@ -2303,6 +2349,28 @@ export class PersonalControlStore {
       if (runtime && runtime.phase !== "closed") this.#fenceRuntime(row);
       this.#db.query("UPDATE personal_process_intents SET cancel=1 WHERE (request_id=? OR consumer_request_id=?) AND closed_at IS NULL").run(requestId,requestId);
       return this.#requestView(this.#request(userId, requestId));
+    });
+  }
+  /** Cleanup-only twin access: a disabled owner can be fenced, never granted new authority. */
+  twinCleanupState(userId: string, requestId: string): { request: PersonalAdmittedRequest; phase: "reserved" | "starting" | "bound" | "cleanup_pending" | "closed" | null } {
+    return this.#cleanupDecision(userId, undefined, () => {
+      const row = this.#request(userId, requestId);
+      const request = this.#requestView(row);
+      if (request.source.provider !== "digital_twin" || request.source.digitalTwin?.identity.ownerAccountId !== userId) fail("NOT_FOUND");
+      return { request, phase: this.#runtimeSlot(row)?.phase ?? null };
+    });
+  }
+  revokeTwinForCleanup(userId: string, requestId: string): void {
+    this.#cleanupDecision(userId, undefined, time => {
+      const row = this.#request(userId, requestId);
+      const request = this.#requestView(row);
+      if (request.source.provider !== "digital_twin" || request.source.digitalTwin?.identity.ownerAccountId !== userId) fail("NOT_FOUND");
+      if (row.revoked_at !== null) return;
+      this.#changed(this.#db.query("UPDATE personal_requests SET revoked_at=?,revision=? WHERE request_id=? AND revision=?").run(time,next(row.revision),requestId,row.revision).changes);
+      this.#clearApprovals(requestId);
+      const runtime = this.#runtimeSlot(row);
+      if (runtime && runtime.phase !== "closed") this.#fenceRuntime(row);
+      this.#db.query("UPDATE personal_process_intents SET cancel=1 WHERE (request_id=? OR consumer_request_id=?) AND closed_at IS NULL").run(requestId,requestId);
     });
   }
   /** Trusted manager: durable runtime slot phase of a request (null when none was ever reserved). */

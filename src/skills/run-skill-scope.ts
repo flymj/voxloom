@@ -33,6 +33,8 @@ export interface ResolveRunSkillScopeInput {
   ownerLibrary: OwnerLibrary | null;
   /** Active skill-family grants that apply to this run (already filtered by the GrantResolver: audience, epoch, status). */
   groupGrants: readonly CapabilityGrant[];
+  /** Trusted host projection for group sources that have no installation grant rows. */
+  groupSkillProjection?: { owner: SkillOwner; items: readonly import("../grants/model.ts").GrantItem[]; maxLevel: SkillAccessLevel };
   libraryOf(owner: SkillOwner): readonly LibraryEntryInfo[];
 }
 
@@ -99,6 +101,14 @@ export function resolveRunSkillScope(input: ResolveRunSkillScopeInput): Resolved
       if (refs.some((ref) => ref.name === entry.name && ref.digest === entry.digest && sameOwner(ref.owner, grant.principal))) continue;
       add(entry, "group_grant", grant.principal);
     }
+  }
+  if (input.groupSkillProjection !== undefined) {
+    const projection = input.groupSkillProjection;
+    const library = input.libraryOf(projection.owner);
+    const byName = new Map(library.map(entry => [entry.name, entry]));
+    const wanted = projection.items.some(item => item.kind === "skill_library") ? [...library].sort((a, b) => a.name.localeCompare(b.name))
+      : projection.items.flatMap(item => item.kind === "skill" ? [byName.get(item.name)] : []).filter((entry): entry is LibraryEntryInfo => entry !== undefined);
+    for (const entry of wanted) if (skillLevelRank(entry.level ?? "write") <= skillLevelRank(projection.maxLevel)) add(entry, "group_grant", projection.owner);
   }
 
   const description = new Map<string, string>();
