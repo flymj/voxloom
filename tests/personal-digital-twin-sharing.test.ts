@@ -96,9 +96,9 @@ for (const tamper of [false, true]) test(tamper ? "changed shared skill prevents
 
 test("reconciliation starts the same persisted twin task once when the executor gate reopens", async () => {
   const world = await sharedPluginWorld(cleanups);
-  let live = false, dispatches = 0;
+  let live = true, dispatches = 0, pinChecks = 0;
   const link: PersonalExecutorLink = { isLive: () => live, dispatchRun: async () => { dispatches++; return { runRef: "ref", runtimeRunId: "runtime", taskId: "task" }; }, resumeRun: async () => ({ runtimeRunId: "runtime", taskId: "task" }), runStatus: async () => ({ status: "running" }), cancelRun: async () => {}, awaitRun: () => new Promise(() => {}), releaseRun: () => {} };
-  const service = new PersonalToolsService({ platformRoot: world.root, isUserEnabled: id => world.enabled.has(id), nativeCliMultiUser: true, resolveAgent: () => ({ revision: 1, catalogRevision: 1, actionIds: ["dws.doc.search"] }), execution: { paths: world.paths, loadAgent: (_paths, ref) => world.registry.getAgent(ref.agentId), executor: { mode: "local", link: () => link, boundaryVerified: () => true } } });
+  const service = new PersonalToolsService({ platformRoot: world.root, isUserEnabled: id => world.enabled.has(id), nativeCliOwner: () => { if (++pinChecks === 4) { live = false; return null; } return SOURCE; }, resolveAgent: () => ({ revision: 1, catalogRevision: 1, actionIds: ["dws.doc.search"] }), execution: { paths: world.paths, loadAgent: (_paths, ref) => world.registry.getAgent(ref.agentId), executor: { mode: "local", link: () => link, boundaryVerified: () => true } } });
   cleanups.push(() => service.close()); service.executorCallbacks();
   const control = PersonalControlStore.open(world.root, { isUserEnabled: () => true }); cleanups.push(() => control.close());
   const dws = control.accounts(SOURCE).find(item => item.provider === "dws")!;
@@ -127,9 +127,9 @@ for (const changed of [true, false]) test(changed ? "resume refreshes remote MCP
   const config: McpServerConfig = { serverId: "quotes", label: "Quotes", url: mock.url, transport: "streamable-http", auth: { kind: "bearer" }, readOnly: false, timeoutMs: 5000, createdAt: new Date().toISOString() };
   writeSettings(tenant.paths, { mcpServers: [config] }); CredentialStore.open(tenant.paths.credentialsFile).putMcpCredential("quotes", { kind: "bearer", accessToken: mock.accessToken });
   const mount = createMcpMountHost({ paths: world.paths, credentials: CredentialStore.open(world.paths.credentialsFile) }); cleanups.push(() => mount.close());
-  let live = false, dispatches = 0;
+  let live = true, dispatches = 0, pinChecks = 0;
   const link: PersonalExecutorLink = { isLive: () => live, dispatchRun: async () => { dispatches++; return { runRef: "resume-ref", runtimeRunId: "runtime", taskId: "execution" }; }, resumeRun: async () => ({ runtimeRunId: "runtime", taskId: "execution" }), runStatus: async () => ({ status: "running" }), cancelRun: async () => {}, awaitRun: () => new Promise(() => {}), releaseRun: () => {} };
-  const service = new PersonalToolsService({ platformRoot: world.root, isUserEnabled: id => world.enabled.has(id), nativeCliMultiUser: true, resolveAgent: () => ({ revision: 1, catalogRevision: 1, actionIds: ["dws.doc.search"] }), execution: { paths: world.paths, loadAgent: (_paths, ref) => world.registry.getAgent(ref.agentId), executor: { mode: "local", link: () => link, boundaryVerified: () => true }, mcp: mount } }); cleanups.push(() => service.close()); service.executorCallbacks();
+  const service = new PersonalToolsService({ platformRoot: world.root, isUserEnabled: id => world.enabled.has(id), nativeCliOwner: () => { if (++pinChecks === 4) { live = false; return null; } return SOURCE; }, resolveAgent: () => ({ revision: 1, catalogRevision: 1, actionIds: ["dws.doc.search"] }), execution: { paths: world.paths, loadAgent: (_paths, ref) => world.registry.getAgent(ref.agentId), executor: { mode: "local", link: () => link, boundaryVerified: () => true }, mcp: mount } }); cleanups.push(() => service.close()); service.executorCallbacks();
   const control = PersonalControlStore.open(world.root, { isUserEnabled: () => true }); cleanups.push(() => control.close());
   const account = control.accounts(SOURCE).find(item => item.provider === "dws")!, identity = { ownerAccountId: SOURCE, organizationId: account.identity!.organizationId!, subjectId: account.identity!.subjectId, generation: account.generation }, store = control.digitalTwins();
   store.saveConfig(SOURCE, { agentId: world.agent.agentId, identity }, 0); store.saveConfig(SOURCE, { agentId: world.agent.agentId, identity, enabled: true }, 1);
