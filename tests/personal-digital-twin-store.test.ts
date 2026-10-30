@@ -3,12 +3,18 @@ import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Database } from "bun:sqlite";
-import { PersonalControlStore } from "../src/accounts/personal-tools/control-store.ts";
+import { PersonalControlError, PersonalControlStore } from "../src/accounts/personal-tools/control-store.ts";
 import { TwinService } from "../src/accounts/personal-tools/digital-twin/service.ts";
 
 const A = "11111111-1111-4111-8111-111111111111";
 const B = "22222222-2222-4222-8222-222222222222";
 const identity = { ownerAccountId: A, organizationId: "org", subjectId: "subject", generation: 1 };
+function expectConflict(fn: () => unknown) {
+  let error: unknown;
+  try { fn(); } catch (caught) { error = caught; }
+  expect(error).toBeInstanceOf(PersonalControlError);
+  expect(error).toMatchObject({ status: 409, code: "CONFLICT" });
+}
 test("selection is explicit, scoped, expiring and durable with optimistic updates", () => {
   const path = realpathSync(mkdtempSync(join(tmpdir(), "twin-")));
   let control = PersonalControlStore.open(path, { isUserEnabled: () => true });
@@ -19,7 +25,7 @@ test("selection is explicit, scoped, expiring and durable with optimistic update
     expect(() => service.saveConfig(A, { agentId: "disabled", identity }, 0)).toThrow();
     const config = service.saveConfig(A, { agentId: "own", identity }, 0);
     expect(config).toMatchObject({ enabled: false, revision: 1 });
-    expect(() => service.saveConfig(A, { agentId: "own", identity }, 0)).toThrow();
+    expectConflict(() => service.saveConfig(A, { agentId: "own", identity }, 0));
     const [candidate] = store.saveCandidates(identity, [{ conversationId: "room", name: "Team" }], 1000);
     expect(store.listGroups(A)).toEqual([]);
     expect(() => store.selectGroups(identity, ["forged"], 1001)).toThrow();
@@ -34,12 +40,31 @@ test("selection is explicit, scoped, expiring and durable with optimistic update
     expect(() => store.updateGroup(B, group!.id, { enabled: true }, 1)).toThrow();
     const updated = store.updateGroup(A, group!.id, { enabled: true }, 1);
     expect(updated.revision).toBe(2);
-    expect(() => store.updateGroup(A, group!.id, { enabled: false }, 1)).toThrow();
+    expectConflict(() => store.updateGroup(A, group!.id, { enabled: false }, 1));
     control.close();
     control = PersonalControlStore.open(path, { isUserEnabled: () => true });
     store = control.digitalTwins();
     expect(store.getConfig(A)).toEqual(config);
     expect(store.listGroups(A)).toEqual([updated]);
+  } finally { control.close(); rmSync(path, { recursive: true, force: true }); }
+});
+
+test("same-name candidates require an explicit selection and enroll only the chosen group", () => {
+  const path = realpathSync(mkdtempSync(join(tmpdir(), "twin-ambiguous-")));
+  const control = PersonalControlStore.open(path, { isUserEnabled: () => true });
+  try {
+    const store = control.digitalTwins();
+    store.saveConfig(A, { agentId: "own", identity }, 0);
+    const candidates = store.saveCandidates(identity, [
+      { conversationId: "room-1", name: "Team" },
+      { conversationId: "room-2", name: "Team" },
+    ], 1000);
+    expect(candidates).toHaveLength(2);
+    expect(store.listGroups(A)).toEqual([]);
+    const selected = store.selectGroups(identity, [candidates[1]!.id], 1001);
+    expect(selected).toHaveLength(1);
+    expect(selected[0]).toMatchObject({ conversationId: "room-2", name: "Team", enabled: false, replyMode: "approval" });
+    expect(store.listGroups(A)).toEqual(selected);
   } finally { control.close(); rmSync(path, { recursive: true, force: true }); }
 });
 
