@@ -14,7 +14,7 @@ import { TwinResourceFence, type ResourceFenceKey } from "./resource-fence.ts";
 type Agents = { list(owner: string): Array<{ ownerAccountId: string; agentId: string; revision: number; kind?: string }> };
 type Service = { twinAdmissionPort(owner: string, agents: Agents): TwinAdmissionPort };
 type Owner = { consumer: TwinTriggerConsumer; delivery: TwinDelivery; listener: ReturnType<typeof createManagedTwinListener>; identity: TwinIdentity; stopRetention: () => void };
-const groupView = (group: TwinGroup) => ({ id: group.id, name: group.name, enabled: group.enabled, replyMode: group.replyMode, revision: group.revision, share: { skills: group.shareScope.skills.items.flatMap(item => item.kind === "skill" ? [item.name] : []), plugins: group.shareScope.plugins.map(item => ({ id: item.pluginId, level: item.confirmedLevel })), mcp: group.shareScope.mcp.map(server => ({ serverId: server.serverId, tools: server.tools.map(tool => ({ name: tool.name, level: tool.confirmedLevel })) })) } });
+const groupView = (group: TwinGroup) => ({ id: group.id, name: group.name, enabled: group.enabled, replyMode: group.replyMode, hostExecutionAuthorized: group.hostExecutionAuthorized, triggerAliases: group.triggerAliases, revision: group.revision, share: { skills: group.shareScope.skills.items.flatMap(item => item.kind === "skill" ? [item.name] : []), plugins: group.shareScope.plugins.map(item => ({ id: item.pluginId, level: item.confirmedLevel })), mcp: group.shareScope.mcp.map(server => ({ serverId: server.serverId, tools: server.tools.map(tool => ({ name: tool.name, level: tool.confirmedLevel })) })) } });
 export function guardTwinAdmission(base: TwinAdmissionPort, prepare: (group: TwinGroup) => Promise<"changed" | "unavailable" | null>): TwinAdmissionPort {
   return { ...base, admit: async input => { const issue = await prepare(input.group); if (issue) throw new TwinAdmissionInvalidError(issue === "changed" ? "resource_changed" : "resource_unavailable"); return base.admit(input); } };
 }
@@ -154,7 +154,7 @@ export class TwinHost implements TwinHttpPort {
     const resourceIssues = this.control.digitalTwins().listCurrentGroups(owner).flatMap(group => { const reason = this.resourceIssues.get(group.id); return reason ? [{ groupId: group.id, groupName: group.name, reason }] : []; });
     return { state: state.state, reason: state.reason ?? null, coverage: state.coverage ?? null, history, resourceIssues };
   }
-  async updateGroup(owner: string, id: string, input: { expectedRevision: number; enabled?: boolean; replyMode?: "approval" | "automatic" }) {
+  async updateGroup(owner: string, id: string, input: { expectedRevision: number; enabled?: boolean; replyMode?: "approval" | "automatic"; hostExecutionAuthorized?: boolean; triggerAliases?: string[] }) {
     return this.track(() => this.serialize(owner, async () => {
     if (this.stopping || this.accountFences.get(owner)?.count) fail("CONFLICT");
     await this.drainOwner(owner, "dws");
@@ -162,7 +162,7 @@ export class TwinHost implements TwinHttpPort {
     if (this.accountFences.get(owner)?.count) fail("CONFLICT");
     const identity = this.identity(owner), existing = this.control.digitalTwins().listGroups(owner).find(group => group.id === id);
     if (!existing || JSON.stringify(existing.identity) !== JSON.stringify(identity)) fail("NOT_FOUND");
-    const group = this.control.digitalTwins().updateGroup(owner, id, { ...(input.enabled === undefined ? {} : { enabled: input.enabled }), ...(input.replyMode === undefined ? {} : { replyMode: input.replyMode }) }, input.expectedRevision);
+    const group = this.control.digitalTwins().updateGroup(owner, id, { ...(input.enabled === undefined ? {} : { enabled: input.enabled }), ...(input.replyMode === undefined ? {} : { replyMode: input.replyMode }), ...(input.hostExecutionAuthorized === undefined ? {} : { hostExecutionAuthorized: input.hostExecutionAuthorized }), ...(input.triggerAliases === undefined ? {} : { triggerAliases: input.triggerAliases }) }, input.expectedRevision);
     return groupView(group);
     } finally { if (this.started) await this.reconfigure(owner); }
     }));

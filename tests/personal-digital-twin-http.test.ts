@@ -58,7 +58,7 @@ test("draft decisions bind the owner, revision and digest, and reject extra fiel
 });
 test("group updates accept only revisioned mode and explicit enabled state", async () => {
   const id = "aaaaaaaa-1111-4111-8111-111111111111";
-  const group = { id, name: "Team", enabled: true, replyMode: "automatic", revision: 2, share: { skills: [], plugins: [], mcp: [] } };
+  const group = { id, name: "Team", enabled: true, replyMode: "automatic", hostExecutionAuthorized: false, triggerAliases: [], revision: 2, share: { skills: [], plugins: [], mcp: [] } };
   const calls: unknown[] = [];
   const twin = { updateGroup: async (user: string, groupId: string, data: unknown) => { calls.push([user, groupId, data]); return group; } };
   const http = new PersonalHttp({ origin, auth: { user: () => ({ userId: owner } as never) }, service: {} as never, twin } as never);
@@ -66,6 +66,26 @@ test("group updates accept only revisioned mode and explicit enabled state", asy
   expect((await patch({ expectedRevision: 1, enabled: true, replyMode: "automatic", identity: "forged" }))?.status).toBe(400);
   expect((await patch({ expectedRevision: 1, enabled: true, replyMode: "automatic" }))?.status).toBe(200);
   expect(calls).toEqual([[owner, id, { expectedRevision: 1, enabled: true, replyMode: "automatic" }]]);
+});
+
+test("group host-workspace consent is an explicit owner-scoped revisioned change", async () => {
+  const id = "aaaaaaaa-1111-4111-8111-111111111111", calls: unknown[] = [];
+  const group = { id, name: "Team", enabled: true, replyMode: "approval", hostExecutionAuthorized: true, triggerAliases: [], revision: 2, share: { skills: [], plugins: [], mcp: [] } };
+  const twin = { updateGroup: async (user: string, groupId: string, data: unknown) => { calls.push([user, groupId, data]); return group; } };
+  const http = new PersonalHttp({ origin, auth: { user: () => ({ userId: owner } as never) }, service: {} as never, twin } as never);
+  const response = await http.handle(new Request(origin + path + "/groups/" + id, { method: "PATCH", headers: { origin, "x-voxloom-account-id": owner, "content-type": "application/json" }, body: JSON.stringify({ expectedRevision: 1, hostExecutionAuthorized: true }) }));
+  expect(response?.status).toBe(200);
+  expect(calls).toEqual([[owner, id, { expectedRevision: 1, hostExecutionAuthorized: true }]]);
+});
+test("group trigger names are accepted only as bounded names, not regular expressions", async () => {
+  const id = "aaaaaaaa-1111-4111-8111-111111111111", calls: unknown[] = [];
+  const group = { id, name: "Team", enabled: true, replyMode: "approval", hostExecutionAuthorized: false, triggerAliases: ["kafe"], revision: 2, share: { skills: [], plugins: [], mcp: [] } };
+  const twin = { updateGroup: async (_user: string, _groupId: string, data: unknown) => { calls.push(data); return group; } };
+  const http = new PersonalHttp({ origin, auth: { user: () => ({ userId: owner } as never) }, service: {} as never, twin } as never);
+  const patch = (triggerAliases: unknown) => http.handle(new Request(origin + path + "/groups/" + id, { method: "PATCH", headers: { origin, "x-voxloom-account-id": owner, "content-type": "application/json" }, body: JSON.stringify({ expectedRevision: 1, triggerAliases }) }));
+  expect((await patch(["Kafe"]))?.status).toBe(200);
+  expect((await patch([".*"]))?.status).toBe(400);
+  expect(calls).toEqual([{ expectedRevision: 1, triggerAliases: ["kafe"] }]);
 });
 test("listener state and coverage come from the host for the current owner", async () => {
   const twin = { status: async (user: string) => ({ state: "degraded", reason: user === owner ? "cleanup_pending" : "other", coverage: "uncertain", history: [], resourceIssues: [] }) };

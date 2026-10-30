@@ -7,8 +7,29 @@ import { PersonalControlStore } from "../src/accounts/personal-tools/control-sto
 import { TwinDelivery } from "../src/accounts/personal-tools/digital-twin/delivery.ts";
 import { TwinAdmissionInvalidError, TwinTriggerConsumer } from "../src/accounts/personal-tools/digital-twin/admission.ts";
 import { installBuiltinFixture, removeBuiltinFixture } from "./helpers/plugin-builtins.ts";
+import { PersonalToolsService } from "../src/accounts/personal-tools/service.ts";
 
 const owner = "11111111-1111-4111-8111-111111111111";
+test("a group without host-workspace consent is refused before admission with an original-group notice", async () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "twin-consent-refusal-"))), control = PersonalControlStore.open(root, { isUserEnabled: () => true });
+  const service = new PersonalToolsService({ platformRoot: root, isUserEnabled: () => true, nativeCliOwner: () => owner, resolveAgent: () => ({ revision: 1, catalogRevision: 1, actionIds: [] }) });
+  try {
+    installBuiltinFixture(control, owner, "dws"); const claim = control.claimProvider(owner, "dws", "auth"), attempt = randomUUID(), candidate = control.beginCandidate(claim, attempt);
+    control.activateCandidate(claim, attempt, candidate.generation, { subjectId: "subject", organizationId: "org", displayName: "Owner" }, [{ id: "dws", ready: true, reason: null }]); control.releaseClaim(claim);
+    const identity = { ownerAccountId: owner, organizationId: "org", subjectId: "subject", generation: candidate.generation }, store = control.digitalTwins();
+    store.saveConfig(owner, { agentId: "agent", identity }, 0); store.saveConfig(owner, { agentId: "agent", identity, enabled: true }, 1);
+    const [candidateGroup] = store.saveCandidates(identity, [{ conversationId: "room", name: "Team" }], Date.now());
+    const [selected] = store.selectGroups(identity, [candidateGroup!.id], Date.now()); store.updateGroup(owner, selected!.id, { enabled: true }, 1);
+    const event = { conversationId: "room", messageId: "m1", senderId: "sender", text: "request" };
+    store.ingest(identity, { type: "message", ...event }, "self", Date.now(), 1); store.ingest(identity, { type: "mention", ...event }, "self", Date.now(), 1);
+    const port = service.twinAdmissionPort(owner, { list: () => [{ ownerAccountId: owner, agentId: "agent", revision: 1 }] });
+    const consumer = new TwinTriggerConsumer(store, identity, port, { resourceNotices: true });
+    await expect(consumer.consumeNext()).rejects.toMatchObject({ reason: "resource_unavailable" });
+    expect(store.deliveryHistory(owner)[0]).toMatchObject({ kind: "resource_notice", status: "awaiting_approval", authority: { conversationId: "room", senderId: "sender" } });
+    expect(store.activeForOwner(owner)).toEqual([]);
+    await consumer.drain();
+  } finally { await service.drain(); service.close(); removeBuiltinFixture(root); control.close(); rmSync(root, { recursive: true, force: true }); }
+});
 test("resource refusal records a unique approval notice and sends only to its original group", async () => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "twin-notice-"))), control = PersonalControlStore.open(root, { isUserEnabled: () => true });
   try {
@@ -68,4 +89,39 @@ test("resource refusal records a unique approval notice and sends only to its or
     expect(store.noticeForTask("task-5", fifthAuthority, "resource_changed")).toBeNull();
     await delivery.drain(); await consumer.drain();
   } finally { removeBuiltinFixture(root); control.close(); rmSync(root, { recursive: true, force: true }); }
+});
+
+test("real service rejects unsafe host targets before model dispatch, including an ENV-only owner pin", async () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "twin-service-gate-")));
+  const previous = process.env.VOXLOOM_NATIVE_CLI_USER_ID;
+  const originalGetuid = process.getuid!;
+  const group = { identity: { ownerAccountId: owner }, hostExecutionAuthorized: true } as never;
+  const trigger = { type: "message", conversationId: "room", messageId: "m", senderId: "member", text: "do work" } as never;
+  let calls = 0;
+  const link = { isLive: () => true, dispatchRun: async () => { calls++; throw Error("unexpected"); } } as never;
+  const { resolvePaths } = await import("../src/config/paths.ts");
+  const make = (overrides: Record<string, unknown> = {}) => new PersonalToolsService({ platformRoot: root, isUserEnabled: () => true, resolveAgent: () => null, nativeCliOwner: () => null,
+    execution: { paths: resolvePaths(root), executor: { mode: "local", link: () => link, boundaryVerified: () => true } }, ...overrides } as never);
+  const reject = async (service: PersonalToolsService, selected = group) => {
+    try { await expect(service.twinAdmissionPort(owner, { list: () => [] }).admit({ group: selected, trigger, context: [] })).rejects.toMatchObject({ reason: "resource_unavailable" }); }
+    finally { service.close(); }
+  };
+  try {
+    process.env.VOXLOOM_NATIVE_CLI_USER_ID = owner;
+    await reject(make());
+    await reject(make({ nativeCliOwner: () => owner }), { identity: { ownerAccountId: owner }, hostExecutionAuthorized: false } as never);
+    await reject(make({ nativeCliOwner: () => owner, rehearsal: true }));
+    await reject(make({ nativeCliOwner: () => owner, execution: { paths: resolvePaths(root), executor: { mode: "isolated", link: () => link } } }));
+    await reject(make({ nativeCliOwner: () => owner, execution: { paths: resolvePaths(root), executor: { mode: "local", link: () => link, requireDedicated: () => true } } }));
+    await reject(make({ nativeCliOwner: () => owner, execution: { paths: resolvePaths(root), executor: { mode: "local", link: () => ({ isLive: () => false }) } } }));
+    const rootService = make({ nativeCliOwner: () => owner });
+    process.getuid = () => 0;
+    await reject(rootService);
+    process.getuid = originalGetuid;
+    expect(calls).toBe(0);
+  } finally {
+    process.getuid = originalGetuid;
+    if (previous === undefined) delete process.env.VOXLOOM_NATIVE_CLI_USER_ID; else process.env.VOXLOOM_NATIVE_CLI_USER_ID = previous;
+    removeBuiltinFixture(root); rmSync(root, { recursive: true, force: true });
+  }
 });

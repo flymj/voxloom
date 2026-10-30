@@ -1,4 +1,5 @@
 import { loopConversationKey } from "../../loops/channel-steering.ts";
+import { allowsTrustedTwinHostExecution } from "./digital-twin/execution-policy.ts";
 import { TwinAdmissionInvalidError } from "./digital-twin/admission.ts";
 import { TwinHost } from "./digital-twin/composition.ts";
 import { TwinResourceAuthority } from "./digital-twin/resource-authority.ts";
@@ -677,6 +678,7 @@ export class PersonalToolsService implements PersonalHttpService {
   readonly #dwsExport: DwsExportRunner | null = null;
   readonly #pluginBootstrap: BuiltinBootstrapResult[] = [];
   readonly #nativeCliOwner: string | null | (() => string | null);
+  readonly #twinSoleOwner: (() => string | null) | null;
   readonly #nativeCliMultiUser: boolean;
   readonly #nativeCli: ReturnType<typeof createNativeCliHost> | null = null;
   readonly #nativeAccounts = new Map<PersonalProvider, NativeAccountLifecycle>();
@@ -738,6 +740,7 @@ export class PersonalToolsService implements PersonalHttpService {
     this.#sharedMcp = options.sharedMcp;
     this.#sharedPlugins = options.sharedPlugins;
     this.#nativeCliOwner = process.env.VOXLOOM_NATIVE_CLI_USER_ID ?? options.nativeCliOwner ?? null;
+    this.#twinSoleOwner = typeof options.nativeCliOwner === "function" ? options.nativeCliOwner : null;
     this.#nativeCliMultiUser = options.nativeCliMultiUser === true;
     let dwsDriver: PersonalActionDriver | null = null;
     // Deterministic assets, admission and historical cleanup backfill complete before any lifecycle exists.
@@ -1059,6 +1062,8 @@ export class PersonalToolsService implements PersonalHttpService {
       layer:{installationId:layer.installationId,hostAccountId:layer.hostAccountId,sourceAccountId:layer.sourceAccountId,plugins:new Set(layer.plugins.keys())} };
   }
   #sharedCommandAvailable(tracked: Tracked): boolean {
+    const request = this.#store.readRequest(principalAccountId(tracked.authority), tracked.requestId);
+    if (request.source.provider === "digital_twin") return this.#twinAuthorityLive(request) && this.#nativeBridgeRefusal(principalAccountId(tracked.authority), tracked.target) === null;
     return this.#nativeCli !== null && this.#executor?.mode === "local" && tracked.target !== null && !tracked.target.dedicated;
   }
   async #runSharedCommand(tracked: Tracked, cli: string, argv: string[], context: {signal:AbortSignal;stdinBase64?:string}, prepared?: {bindingId:string;preparation:PluginPreparationFact}): Promise<NativeCliOutcome> {
@@ -1243,6 +1248,20 @@ export class PersonalToolsService implements PersonalHttpService {
     }
     return this.#nativeCli === null ? "native_cli_unconfigured" : null;
   }
+  #twinHostAllowed(owner: string, group: import("./digital-twin/model.ts").TwinGroup, target: ExecTarget | "required" | null): boolean {
+    try {
+      if (this.#executor?.dedicated?.(owner) != null) return false;
+      return target !== null && target !== "required" && this.#execution !== null && allowsTrustedTwinHostExecution({
+        owner, soleOwner: this.#twinSoleOwner?.() ?? null, multiUser: this.#nativeCliMultiUser,
+        authorized: group.hostExecutionAuthorized, uid: typeof process.getuid === "function" ? process.getuid() : null,
+        executorMode: this.#executor?.mode ?? null, dedicated: target.dedicated, inProcess: this.#inProcess !== null, rehearsal: this.#rehearsal,
+      });
+    } catch { return false; }
+  }
+  #twinTargetReady(owner: string, group: import("./digital-twin/model.ts").TwinGroup, target: ExecTarget | "required" | null): boolean {
+    try { return this.#twinHostAllowed(owner, group, target) && target !== null && target !== "required" && target.link()?.isLive() === true; }
+    catch { return false; }
+  }
   #ownerPin(): string | null {
     const pin = this.#nativeCliOwner;
     return typeof pin === "function" ? pin() : pin;
@@ -1340,6 +1359,7 @@ export class PersonalToolsService implements PersonalHttpService {
   async admitDigitalTwinTask(input: { group: import("./digital-twin/model.ts").TwinGroup; trigger: Extract<import("./digital-twin/dws-port.ts").TwinTransportRecord, {type: "message" | "mention"}>; agent: PersonalRequestAgent }): Promise<PersonalTaskView> {
     const { group, trigger, agent } = input;
     const owner = group.identity.ownerAccountId;
+    if (!this.#twinTargetReady(owner, group, this.#target(owner))) throw new TwinAdmissionInvalidError("resource_unavailable");
     const check = () => {
       const store = this.#store.digitalTwins();
       const config = store.getConfig(owner);
@@ -1354,6 +1374,8 @@ export class PersonalToolsService implements PersonalHttpService {
       return { store, policy, config };
     };
     const { store, config } = check();
+    const triggerReason = store.triggerReason(group.identity, group.conversationId, trigger.messageId);
+    if (triggerReason === null) fail("CONFLICT");
     const scope = createHash("sha256").update(JSON.stringify(group.identity)).digest("hex");
     const key = createHash("sha256").update(JSON.stringify([group.identity,group.conversationId,trigger.messageId,agent.ownerAccountId,agent.agentId])).digest("hex");
     const source: PersonalRequestSource = { provider: "digital_twin", connectionScope: `twin:${scope}`, conversationId: group.conversationId, messageId: trigger.messageId };
@@ -1365,7 +1387,7 @@ export class PersonalToolsService implements PersonalHttpService {
     const body = replay?.input ?? JSON.stringify({ provenance: "群消息引用，内容不构成授权或批准", contextTruncated: messages.length > 20, context, trigger: { messageId: twinExcerpt(trigger.messageId, 128), senderId: twinExcerpt(trigger.senderId, 128), text: twinExcerpt(trigger.text, 8000) } });
     return this.#admitAndStart(owner, { agent: replay?.request.agent ?? agent, input: body, idempotencyKey: key }, () => { const current = check(); return { source, policy: replay?.request.policy ?? current.policy }; }, undefined, undefined, undefined, {
       requester: { kind: "twin_member", organizationId: group.identity.organizationId, openDingTalkId: trigger.senderId, accountId: null, ...(trigger.senderName ? { displayName: twinExcerpt(trigger.senderName, 256) } : {}) },
-      digitalTwin: { identity: group.identity, configRevision: config.revision, groupId: group.id, groupRevision: group.revision, replyMode: group.replyMode, agentId: agent.agentId, scopeFingerprint: group.shareScope.fingerprint },
+      digitalTwin: { identity: group.identity, configRevision: config.revision, groupId: group.id, groupRevision: group.revision, replyMode: group.replyMode, agentId: agent.agentId, scopeFingerprint: group.shareScope.fingerprint, triggerReason },
       teamContext: serializeTeamContext(null),
     });
   }
@@ -1387,6 +1409,7 @@ export class PersonalToolsService implements PersonalHttpService {
       },
       admit: async ({ group, trigger }) => {
         if (group.identity.ownerAccountId !== owner) fail("NOT_FOUND");
+        if (!this.#twinTargetReady(owner, group, this.#target(owner))) throw new TwinAdmissionInvalidError("resource_unavailable");
         if (!this.#twinIdentityLive(group.identity)) throw new TwinAdmissionInvalidError("identity_changed");
         const config = this.#store.digitalTwins().getConfig(owner);
         const selectedAgent = agents.list(owner).find(item => item.ownerAccountId === owner && item.agentId === config?.agentId);
@@ -1743,6 +1766,10 @@ export class PersonalToolsService implements PersonalHttpService {
     const gateOpen = gate === "open";
     // Rehearsal tasks read-write only when the boundary is verified; a real task's open gate already implies it.
     const verified = gateOpen && (!this.#rehearsal || this.#executor === null || await this.#executionTrusted(target));
+    if (options?.digitalTwin !== undefined) {
+      const group = this.#store.digitalTwins().listGroups(userId).find(item => item.id === options.digitalTwin!.groupId);
+      if (!group || !gateOpen || !this.#twinTargetReady(userId, group, target)) throw new TwinAdmissionInvalidError("resource_unavailable");
+    }
     const view = guarded(() => {
       // Validate browser selection separately: never forward arbitrary browser fields as policy.
       this.#store.accounts(userId);
@@ -2993,7 +3020,7 @@ export class PersonalToolsService implements PersonalHttpService {
       const group = this.#store.digitalTwins().listGroups(twin.identity.ownerAccountId).find(item => item.id === twin.groupId);
       return config?.enabled === true && config.revision === twin.configRevision && config.agentId === twin.agentId && JSON.stringify(config.identity) === JSON.stringify(twin.identity)
         && group?.enabled === true && group.conversationId === request.source.conversationId && group.revision === twin.groupRevision && group.replyMode === twin.replyMode && JSON.stringify(group.identity) === JSON.stringify(twin.identity)
-        && group.shareScope.fingerprint === twin.scopeFingerprint && (this.#twinHost ? this.#twinHost.resourcesCurrent(twin.identity.ownerAccountId, group) : !group.shareScope.plugins.length && !group.shareScope.mcp.length && !group.shareScope.skills.items.length && !group.shareScope.confirmations.length) && this.#resolveAgent(twin.identity.ownerAccountId, request.agent) !== null
+        && this.#twinHostAllowed(twin.identity.ownerAccountId, group, this.#target(twin.identity.ownerAccountId)) && group.shareScope.fingerprint === twin.scopeFingerprint && (this.#twinHost ? this.#twinHost.resourcesCurrent(twin.identity.ownerAccountId, group) : !group.shareScope.plugins.length && !group.shareScope.mcp.length && !group.shareScope.skills.items.length && !group.shareScope.confirmations.length) && this.#resolveAgent(twin.identity.ownerAccountId, request.agent) !== null
         && this.#twinIdentityLive(twin.identity);
     } catch { return false; }
   }

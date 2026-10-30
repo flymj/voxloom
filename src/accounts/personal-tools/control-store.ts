@@ -454,7 +454,8 @@ CREATE TABLE twin_trigger_history(identity_json TEXT NOT NULL, conversation_id T
 CREATE TABLE twin_active_tasks(identity_json TEXT NOT NULL, conversation_id TEXT NOT NULL, message_id TEXT NOT NULL, sender_id TEXT NOT NULL, task_id TEXT NOT NULL, PRIMARY KEY(identity_json,conversation_id));
 CREATE TABLE twin_mcp_audit(identity_json TEXT NOT NULL, group_id TEXT NOT NULL, approval_id TEXT NOT NULL, server_id TEXT NOT NULL, tool TEXT NOT NULL, fingerprint TEXT NOT NULL, level TEXT NOT NULL, outcome TEXT NOT NULL, recorded_at INTEGER NOT NULL, PRIMARY KEY(identity_json,group_id,approval_id,outcome));
 `;
-const SCHEMA = SCHEMA_V26.replace("PRAGMA user_version=26;", TWIN_SCHEMA + TWIN_TRANSPORT_SCHEMA + TWIN_STREAM_SCHEMA + TWIN_QUEUE_SCHEMA + TWIN_DELIVERY_SCHEMA + TWIN_NOTICE_SCHEMA + "PRAGMA user_version=32;");
+const TWIN_HOST_AUTH_SCHEMA = "ALTER TABLE twin_groups ADD COLUMN host_execution_authorized INTEGER NOT NULL DEFAULT 0 CHECK(host_execution_authorized IN (0,1)); ALTER TABLE twin_groups ADD COLUMN trigger_aliases_json TEXT NOT NULL DEFAULT '[]'; ALTER TABLE twin_triggers ADD COLUMN trigger_reason TEXT NOT NULL DEFAULT 'platform_mention' CHECK(trigger_reason IN ('platform_mention','text_alias'));";
+const SCHEMA = SCHEMA_V26.replace("PRAGMA user_version=26;", TWIN_SCHEMA + TWIN_TRANSPORT_SCHEMA + TWIN_STREAM_SCHEMA + TWIN_QUEUE_SCHEMA + TWIN_DELIVERY_SCHEMA + TWIN_NOTICE_SCHEMA + TWIN_HOST_AUTH_SCHEMA + "PRAGMA user_version=33;");
 
 /** Rebuild the complete FK closure with enforcement continuously enabled. Leaf-first removal,
  * parent-first restore preserves every request/approval/claim/intent column and named object. */
@@ -628,7 +629,7 @@ function openControlDatabase(platformRoot: string, expireAuth: boolean): Databas
     const database = db;
     database.transaction(() => {
       const version = database.query<{ user_version: number }, []>("PRAGMA user_version").get()?.user_version;
-      if (version !== 0 && (version === undefined || version < 4 || version > 32)) fail("UNAVAILABLE");
+      if (version !== 0 && (version === undefined || version < 4 || version > 33)) fail("UNAVAILABLE");
       if (version === 4) database.exec(MIGRATE_V4_TO_V5);
       if (version === 4 || version === 5) database.exec(MIGRATE_V5_TO_V6);
       if (version >= 4 && version <= 6) database.exec(MIGRATE_V6_TO_V7);
@@ -657,6 +658,7 @@ function openControlDatabase(platformRoot: string, expireAuth: boolean): Databas
       if (version >= 4 && version <= 29) database.exec(TWIN_QUEUE_SCHEMA + "PRAGMA user_version=30;");
       if (version >= 4 && version <= 30) database.exec(TWIN_DELIVERY_SCHEMA + "PRAGMA user_version=31;");
       if (version >= 4 && version <= 31) database.exec(TWIN_NOTICE_SCHEMA + "PRAGMA user_version=32;");
+      if (version >= 4 && version <= 32) database.exec(TWIN_HOST_AUTH_SCHEMA + "PRAGMA user_version=33;");
       if (version === 0) {
         if (database.query("SELECT name FROM sqlite_master WHERE name NOT GLOB 'sqlite_*'").get()) fail("UNAVAILABLE");
         database.exec(SCHEMA);
@@ -773,7 +775,7 @@ export class PersonalControlStore {
         let version: number | undefined;
         try { version = db.query<{ user_version: number }, []>("PRAGMA user_version").get()?.user_version; } // takes a SHARED lock
         catch { throw new PersonalRecoveryError("STORE_BUSY"); }
-        if (version !== undefined && version >= 4 && version < 32) throw new PersonalRecoveryError("STORE_NEEDS_MIGRATION");
+        if (version !== undefined && version >= 4 && version < 33) throw new PersonalRecoveryError("STORE_NEEDS_MIGRATION");
         if (version === 0) throw new PersonalRecoveryError("NOTHING_TO_RECOVER"); // empty file: a real open would only create the schema
         if (version !== 32) fail("UNAVAILABLE");
         return new PersonalControlStore(db, () => true, true);
@@ -2086,14 +2088,14 @@ export class PersonalControlStore {
     const ident = JSON.stringify({ ownerAccountId: twin.identity.ownerAccountId, organizationId: twin.identity.organizationId, subjectId: twin.identity.subjectId, generation: twin.identity.generation });
     if (value.source.connectionScope !== `twin:${createHash("sha256").update(ident).digest("hex")}`) fail("CONFLICT");
     const config = this.#db.query<{agent_id:string;identity_json:string;enabled:number;revision:number}, [string]>("SELECT agent_id,identity_json,enabled,revision FROM twin_configs WHERE owner=?").get(userId);
-    const group = this.#db.query<{identity_json:string;conversation_id:string;enabled:number;scope_json:string;revision:number;reply_mode:string}, [string,string]>("SELECT identity_json,conversation_id,enabled,scope_json,revision,reply_mode FROM twin_groups WHERE owner=? AND id=?").get(userId,twin.groupId);
+    const group = this.#db.query<{identity_json:string;conversation_id:string;enabled:number;scope_json:string;revision:number;reply_mode:string;host_execution_authorized:number}, [string,string]>("SELECT identity_json,conversation_id,enabled,scope_json,revision,reply_mode,host_execution_authorized FROM twin_groups WHERE owner=? AND id=?").get(userId,twin.groupId);
     const account = this.#account(userId,"dws");
     const external = account?.identity_json ? JSON.parse(account.identity_json) as PersonalExternalIdentity : null;
     if (!config?.enabled || config.revision !== twin.configRevision || config.agent_id !== twin.agentId || config.identity_json !== ident || !group?.enabled || group.identity_json !== ident
-      || group.conversation_id !== value.source.conversationId || group.revision !== twin.groupRevision || group.reply_mode !== twin.replyMode || JSON.parse(group.scope_json).fingerprint !== twin.scopeFingerprint
+      || group.host_execution_authorized !== 1 || group.conversation_id !== value.source.conversationId || group.revision !== twin.groupRevision || group.reply_mode !== twin.replyMode || JSON.parse(group.scope_json).fingerprint !== twin.scopeFingerprint
       || account?.state !== "connected" || account.generation !== twin.identity.generation || external?.subjectId !== twin.identity.subjectId || external.organizationId !== twin.identity.organizationId) fail("CONFLICT");
-    const queued = this.#db.query<{message_json:string;agent_id:string;agent_revision:number;scope_fingerprint:string;created_at:number}, [string,string,string]>("SELECT message_json,agent_id,agent_revision,scope_fingerprint,created_at FROM twin_triggers WHERE identity_json=? AND conversation_id=? AND message_id=?").get(ident,value.source.conversationId,value.source.messageId);
-    if (!queued || queued.created_at <= now - 86_400_000 || queued.agent_id !== twin.agentId || queued.agent_revision !== value.agent.revision || queued.scope_fingerprint !== twin.scopeFingerprint || JSON.parse(queued.message_json).senderId !== requester.subject_id) fail("CONFLICT");
+    const queued = this.#db.query<{message_json:string;agent_id:string;agent_revision:number;scope_fingerprint:string;created_at:number;trigger_reason:string}, [string,string,string]>("SELECT message_json,agent_id,agent_revision,scope_fingerprint,created_at,trigger_reason FROM twin_triggers WHERE identity_json=? AND conversation_id=? AND message_id=?").get(ident,value.source.conversationId,value.source.messageId);
+    if (!queued || twin.triggerReason !== queued.trigger_reason || queued.created_at <= now - 86_400_000 || queued.agent_id !== twin.agentId || queued.agent_revision !== value.agent.revision || queued.scope_fingerprint !== twin.scopeFingerprint || JSON.parse(queued.message_json).senderId !== requester.subject_id) fail("CONFLICT");
     const prior = this.#db.query<{identity_json:string;message_id:string;task_id:string}, [string,string,string]>("SELECT identity_json,message_id,task_id FROM twin_active_tasks WHERE conversation_id=? AND json_extract(identity_json,'$.ownerAccountId')=? AND json_extract(identity_json,'$.organizationId')=?").get(value.source.conversationId,userId,twin.identity.organizationId);
     if (prior && (prior.identity_json !== ident || prior.message_id !== value.source.messageId || prior.task_id !== taskId)) fail("CONFLICT");
     if (!prior) this.#db.query("INSERT INTO twin_active_tasks VALUES(?,?,?,?,?)").run(ident,value.source.conversationId,value.source.messageId,requester.subject_id,taskId);
