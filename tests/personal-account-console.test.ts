@@ -108,7 +108,7 @@ test("root startup failure joins personal shutdown before closing storage", asyn
   } finally { gate.resolve(); spy.mockRestore(); }
 });
 
-test("root composition consumes controlled managed group and mention events into a durable task", async () => {
+test("root composition refuses a controlled group trigger with an original-group notice when the executor is unavailable", async () => {
   const priorBinary = process.env.VOXLOOM_DWS_BINARY, priorHash = process.env.VOXLOOM_DWS_SHA256, priorSandbox = process.env.VOXLOOM_PERSONAL_PROVIDER_SANDBOX;
   let f: Awaited<ReturnType<typeof fixture>> | undefined;
   try {
@@ -135,19 +135,26 @@ test("root composition consumes controlled managed group and mention events into
     const candidates = await search.json() as { candidates: Array<{ id: string }> };
     const selected = await f.call(f.a, base + "/groups", "POST", { candidateIds: [candidates.candidates[0]!.id] }); expect(selected.status).toBe(200);
     const groups = await selected.json() as Array<{ id: string; revision: number }>;
-    expect((await f.call(f.a, base + "/groups/" + groups[0]!.id, "PATCH", { expectedRevision: groups[0]!.revision, enabled: true })).status).toBe(200);
+    expect((await f.call(f.a, base + "/groups/" + groups[0]!.id, "PATCH", { expectedRevision: groups[0]!.revision, enabled: true, hostExecutionAuthorized: true })).status).toBe(200);
     expect((await f.call(f.a, base + "/config", "PATCH", { agentId: f.agent.agentId, enabled: true, expectedRevision: 1 })).status).toBe(200);
-    let ready = false, tasks: unknown[] = [];
-    for (let n = 0; n < 200 && (!ready || !tasks.length); n++) {
+    let ready = false, tasks: unknown[] = [], drafts: Array<{ kind: string; status: string; text: string; groupName: string }> = [];
+    for (let n = 0; n < 200 && (!ready || !drafts.length); n++) {
       const status = await (await f.call(f.a, base + "/status")).json() as { state: string }; ready ||= status.state === "ready";
       tasks = await (await f.call(f.a, "personal-tasks")).json() as unknown[];
-      if (!ready || !tasks.length) await Bun.sleep(50);
+      drafts = await (await f.call(f.a, base + "/drafts")).json() as typeof drafts;
+      if (!ready || !drafts.length) await Bun.sleep(50);
     }
-    expect(ready).toBe(true); expect(tasks).toHaveLength(1);
-    expect(tasks[0]).toMatchObject({ request: { source: { provider: "digital_twin", conversationId: "room", messageId: "trigger" } } });
+    expect(ready).toBe(true); expect(tasks).toHaveLength(0);
+    expect(drafts).toHaveLength(1);
+    expect(drafts[0]).toMatchObject({ kind: "resource_notice", status: "awaiting_approval", groupName: "Room" });
+    expect(drafts[0]!.text).toContain("未执行");
     await f.host.stop();
     const evidence = new Database(join(f.root, "control", "personal-tools.sqlite"), { readonly: true });
-    try { expect(evidence.query("SELECT count(*) AS n FROM personal_twin_stream_owners").get()).toEqual({ n: 0 }); }
+    try {
+      expect(evidence.query("SELECT count(*) AS n FROM personal_twin_stream_owners").get()).toEqual({ n: 0 });
+      expect(evidence.query("SELECT conversation_id,trigger_message_id,sender_id,reason,source FROM twin_resource_notices").all()).toEqual([{ conversation_id: "room", trigger_message_id: "trigger", sender_id: "member", reason: "resource_unavailable", source: "trigger" }]);
+      expect(evidence.query("SELECT count(*) AS n FROM twin_events WHERE conversation_id='room' AND message_id='trigger'").get()).toEqual({ n: 1 });
+    }
     finally { evidence.close(); }
   } finally {
     await f?.host.stop();
