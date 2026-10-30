@@ -1,6 +1,7 @@
 import { LoopStore } from "../../loops/store.ts";
 import { TWIN_SCHEMA, TWIN_TRANSPORT_SCHEMA, TwinStore } from "./digital-twin/store.ts";
 import { DWS_CONTRACT_PROBES } from "./digital-twin/contract-probes.ts";
+import type { TwinSendInput } from "./digital-twin/dws-port.ts";
 import { probeProcessGroup, readBootIdentity, readProcessIdentity } from "./process-evidence.ts";
 import { publicConversationSchema, type PublicConversation } from "./channel-public-context.ts";
 import { installationRunContextSchema, type InstallationRunContext } from "../../conversations/run-policy.ts";
@@ -482,7 +483,7 @@ interface ClaimOwner {
   kind?: "twin_stream"; streamSlot?: string; twinSearchArgvHash?: string;
   cleanupOnly?: boolean;
   recoveredOwnerNonce?:string;
-  twinSend?: {generation:number;identityJson:string;configHash:string;groupHash:string;conversationId:string;argv:string[];authorize:()=>boolean};
+  twinSend?: {generation:number;identityJson:string;configHash:string;groupHash:string;conversationId:string;senderHash:string;argv:string[];authorize:()=>boolean};
 }
 export interface PersonalRunScope { runtimeClaim: PersonalRuntimeClaim; connection: object }
 interface ClaimRow {
@@ -496,7 +497,7 @@ interface ClaimRow {
 type IntentSnapshot = { kind: "auth" | "health"; generation: number; attemptId: string | null; accountHash: string }
   | { kind: "twin_stream"; generation: number; identityJson: string; slot: string; configHash: string }
   | { kind: "twin_search"; generation: number; identityJson: string; configHash: string; argvHash: string }
-  | { kind: "twin_send"; generation: number; identityJson: string; configHash: string; groupHash:string; conversationId:string; argvHash: string }
+  | { kind: "twin_send"; generation: number; identityJson: string; configHash: string; groupHash:string; conversationId:string; senderHash:string; argvHash: string }
   | { kind: "twin_stop"; generation: number; subscriptionId: string }
   | { kind: "twin_cleanup_probe"; generation:number; subscriptionId:string; argvHash:string }
   | { kind: "operation"; generation: number; requestId: string; operationId: string;
@@ -1352,16 +1353,16 @@ export class PersonalControlStore {
     return {configHash:found.hash,groupHash:snapshotHash(group),identityJson:found.identityJson};
   }
   /** Trusted host only: authorize must recheck Task 4's already-consumed durable permit. */
-  claimTwinSend(userId:string,generation:number,input:{conversationId:string;replyToMessageId:string;text:string;idempotencyKey:string},authorize:()=>boolean):PersonalProviderClaim {
+  claimTwinSend(userId:string,generation:number,input:TwinSendInput,authorize:()=>boolean):PersonalProviderClaim {
     if(typeof authorize!=="function" || isAsyncFunction(authorize) || isProxy(authorize)) fail("INVALID_INPUT");
-    for(const value of [input.conversationId,input.replyToMessageId,input.idempotencyKey]) if(typeof value!=="string" || !value || value.length>512 || /[\x00-\x1f\x7f]/.test(value)) fail("INVALID_INPUT");
+    for(const value of [input.conversationId,input.replyToMessageId,input.expectedSenderId,input.idempotencyKey]) if(typeof value!=="string" || !value || value.length>512 || /[\x00-\x1f\x7f]/.test(value)) fail("INVALID_INPUT");
     if(typeof input.text!=="string" || !input.text.trim() || input.text.length>32768 || /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(input.text)) fail("INVALID_INPUT");
     return this.#decision(userId,undefined,()=>{
       this.#binding(userId,"dws",generation);const config=this.#twinSendConfiguration(userId,generation,input.conversationId);
       if(authorize()!==true) fail("CONFLICT");
       const claim=this.claimProvider(userId,"dws","operation");
       const argv=["chat","+messages-reply","--conversation-id",input.conversationId,"--message-id",input.replyToMessageId,"--text",input.text,"--idempotency-key",input.idempotencyKey];
-      this.#claimOwner(claim).twinSend={generation,...config,conversationId:input.conversationId,argv,authorize};
+      this.#claimOwner(claim).twinSend={generation,...config,conversationId:input.conversationId,senderHash:snapshotHash(input.expectedSenderId),argv,authorize};
       return claim;
     });
   }
@@ -1369,7 +1370,7 @@ export class PersonalControlStore {
     const owner=this.#claimOwner(handle),send=owner.twinSend;if(!send || send.generation!==generation) fail("CONFLICT");
     return this.#decision(owner.userId,undefined,time=>{
       this.assertTwinSendLaunch(handle,owner.userId,generation,JSON.parse(send.identityJson),send.argv);
-      return this.#arm(owner,{kind:"twin_send",generation,identityJson:send.identityJson,configHash:send.configHash,groupHash:send.groupHash,conversationId:send.conversationId,argvHash:snapshotHash(send.argv)},time);
+      return this.#arm(owner,{kind:"twin_send",generation,identityJson:send.identityJson,configHash:send.configHash,groupHash:send.groupHash,conversationId:send.conversationId,senderHash:send.senderHash,argvHash:snapshotHash(send.argv)},time);
     });
   }
   armTwinSearch(handle:PersonalProviderClaim,generation:number):PersonalProcessIntent {
@@ -1496,16 +1497,19 @@ export class PersonalControlStore {
       const account=this.#account(userId,"dws");if(!account?.identity_json || !(account.generation===owner.generation || (account.state==="revoking" && account.generation>owner.generation))) fail("CONFLICT");
       const rows=this.#db.query<ClaimRow,[string]>("SELECT * FROM personal_provider_claims WHERE user_id=? AND provider='dws' AND claim_kind='twin_stream' AND released_at IS NULL ORDER BY stream_slot").all(userId);
       if(!rows.length || rows.some(row=>row.owner_nonce!==rows[0]!.owner_nonce || row.generation!==owner.generation || !row.stream_slot)) fail("CONFLICT");
-      const open:IntentRow[]=[];let sawConsumer=false;
+      const open:IntentRow[]=[];let sawConsumer=false, sawIntent=false;
       for(const row of rows) {
         const intents=this.#db.query<IntentRow,[string]>("SELECT * FROM personal_process_intents WHERE ticket=?").all(row.ticket);
         const subscription=this.#db.query<{subscription_id:string;stopped_at:number|null},[string]>("SELECT subscription_id,stopped_at FROM personal_twin_stream_subscriptions WHERE ticket=?").get(row.ticket);
         const consumed=intents.some(i=>JSON.parse(i.snapshot_json).kind==="twin_stream");
-        if(consumed && !subscription) fail("CONFLICT");
+        if((consumed && !subscription) || (!consumed && subscription)) fail("CONFLICT");
         sawConsumer ||= consumed;
+        sawIntent ||= intents.length>0;
         open.push(...intents.filter(i=>i.closed_at===null));
       }
-      if(!sawConsumer) fail("CONFLICT");
+      // With no intents and no subscriptions, the owner never armed a child.
+      // The owner CAS below fences any concurrent attempt to arm it.
+      if(!sawConsumer && sawIntent) fail("CONFLICT");
       if(open.length) {
         const boot=readBootIdentity();
         for(const intent of open) {
@@ -1627,7 +1631,7 @@ export class PersonalControlStore {
     } else if(snapshot.kind==="twin_send") {
       const send=owner.claim.twinSend,account=this.#account(owner.claim.userId,owner.claim.provider);
       const current=this.#twinSendConfiguration(owner.claim.userId,snapshot.generation,snapshot.conversationId);
-      if(!send || owner.claim.kind || !account || account.identity_json!==snapshot.identityJson || snapshotHash(send.argv)!==snapshot.argvHash || current.configHash!==snapshot.configHash || current.groupHash!==snapshot.groupHash || send.authorize()!==true) fail("CONFLICT");
+      if(!send || owner.claim.kind || !account || account.identity_json!==snapshot.identityJson || snapshotHash(send.argv)!==snapshot.argvHash || send.senderHash!==snapshot.senderHash || current.configHash!==snapshot.configHash || current.groupHash!==snapshot.groupHash || send.authorize()!==true) fail("CONFLICT");
       this.#binding(owner.claim.userId,owner.claim.provider,snapshot.generation);
     } else if(snapshot.kind==="twin_stream") {
       const account=this.#account(owner.claim.userId,owner.claim.provider);

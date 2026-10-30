@@ -18,7 +18,7 @@ import { createDwsProviderRuntime } from "../src/accounts/personal-tools/provide
 import { createNativeCliHost } from "../src/accounts/personal-tools/native-cli-host.ts";
 import { pluginRunScope } from "./helpers/plugin-run.ts";
 
-test.each(["normal", "revoked", "live-revoke", "unsupported"] as const)("managed verifier and recovery: %s", async mode => {
+test.each(["normal", "revoked", "live-revoke", "startup-drain", "unsupported"] as const)("managed verifier and recovery: %s", async mode => {
   const supported=mode!=="unsupported";
   const root=realpathSync(mkdtempSync(join(tmpdir(),"twin-contract-"))), binary=join(root,"dws");
   const fields={type:{type:"string"},conversation_id:{type:"string",format:"open_conversation_id"},message_id:{type:"string",format:"open_message_id"},sender_open_dingtalk_id:{type:"string",format:"open_dingtalk_id"},content:{type:"string"}};
@@ -28,7 +28,7 @@ test.each(["normal", "revoked", "live-revoke", "unsupported"] as const)("managed
   const script=`#!/bin/sh\ncase "$*" in\n*' version') printf 'Version: v1.0.62\\nCommit: ${supported ? "70323e1" : "0000000"}\\n' ;;\n*' event schema user_im_message_receive_group --flatten') echo '${event("user_im_message_receive_group","group",["group"])}' ;;\n*' event schema user_im_message_receive_at --flatten') echo '${event("user_im_message_receive_at","at",[])}' ;;\n*' schema --cli-path chat +chat-search --compact') echo '${search}' ;;\n*' schema --cli-path chat +messages-reply --compact') echo '${reply}' ;;\n*' schema --cli-path contact user search --compact') echo '{"cli_path":"contact user search","canonical_path":"contact.search_contact_by_key_word","availability":"available","effect":"read","parameters":{"query":{"type":"string","property":"keyword"}}}' ;;\n*' contact user search --query person --format json') echo '{"result":[{"userId":"person","openDingTalkId":"D-person"}]}' ;;\n*' event consume --help') echo 'Usage: dws event consume --flatten --group' ;;\n*' event stop --help') echo 'Usage: dws event stop [subscribe_id] --yes' ;;\n*' chat +chat-search --query test --page-all --page-limit 10 -f json') echo '{"chats":[{"openConversationId":"room","name":"Room"}],"count":1,"complete":false,"hasMore":true,"partial":true,"failedCount":1,"failures":[{}]}'; exit 1 ;;\n*' event consume user_im_message_receive_group --group room --flatten') sleep 0.2; echo '[event] ready event_key=user_im_message_receive_group bus_pid=1 subscribe_id=group' >&2 ;;\n*' event consume user_im_message_receive_at --flatten') echo '[event] ready event_key=user_im_message_receive_at bus_pid=1 subscribe_id=mention' >&2; trap 'exit 0' TERM; while :; do sleep 1; done ;;\n*' event stop group --yes') echo 'cancelled personal subscription group; personal bus still running' ;;\n*' event stop mention --yes') echo 'cancelled personal subscription mention; personal bus still running' ;;\n*) exit 8 ;; esac\n`;
   const line=(type:string,id:string,sender:string)=>JSON.stringify({type,conversation_id:"room",message_id:id,sender_open_dingtalk_id:sender,content:"hello"});
   const events=`echo '${line("user_im_message_receive_group","self","D-person")}'; echo '${line("user_im_message_receive_group","known","other")}'; echo '${line("user_im_message_receive_group","go","other")}'`;
-  const scriptWithEvents=script.replace("#!/bin/sh\n",`#!/bin/sh\nif [ -f "$HOME/badcontract" ] && [ "$3" = version ]; then printf 'Version: v1.0.62\\nCommit: 0000000\\n'; exit 0; fi\nif [ -f "$HOME/stopfail" ] && [ "$3" = event ] && [ "$4" = stop ]; then exit 7; fi\nif [ -f "$HOME/slowreply" ] && [ "$3" = chat ] && [ "$4" = +messages-reply ]; then echo started > "$HOME/replystarted"; sleep 10; exit 0; fi\nif [ -f "$HOME/wrongreceipt" ] && [ "$3" = chat ] && [ "$4" = +messages-reply ]; then echo '{"contractVersion":"im.message-reply.v1","conversationId":"wrong","referencedMessage":{"messageId":"go"},"idempotencyKey":"key","deliveryStatus":"accepted","deliveryStatusKnown":true}'; exit 0; fi\n`)
+  const scriptWithEvents=script.replace("#!/bin/sh\n",`#!/bin/sh\nif [ -f "$HOME/probehold" ] && [ "$3" = version ]; then trap ':' TERM; echo started > "$HOME/probestarted"; while [ ! -f "$HOME/probeexit" ]; do sleep 0.05; done; echo closed > "$HOME/probeclosed"; exit 0; fi\nif [ -f "$HOME/badcontract" ] && [ "$3" = version ]; then printf 'Version: v1.0.62\\nCommit: 0000000\\n'; exit 0; fi\nif [ -f "$HOME/stopfail" ] && [ "$3" = event ] && [ "$4" = stop ]; then exit 7; fi\nif [ -f "$HOME/slowreply" ] && [ "$3" = chat ] && [ "$4" = +messages-reply ]; then echo started > "$HOME/replystarted"; sleep 10; exit 0; fi\nif [ -f "$HOME/wrongreceipt" ] && [ "$3" = chat ] && [ "$4" = +messages-reply ]; then echo '{"contractVersion":"im.message-reply.v1","conversationId":"wrong","referencedMessage":{"messageId":"go"},"idempotencyKey":"key","deliveryStatus":"accepted","deliveryStatusKnown":true}'; exit 0; fi\nif [ -f "$HOME/wrongsender" ] && [ "$3" = chat ] && [ "$4" = +messages-reply ]; then echo '{"contractVersion":"im.message-reply.v1","conversationId":"room","referencedMessage":{"messageId":"go","senderOpenDingTalkId":"impostor"},"idempotencyKey":"key","deliveryStatus":"accepted","deliveryStatusKnown":true}'; exit 0; fi\n`)
     .replace("subscribe_id=group' >&2",`subscribe_id=group' >&2; echo x >> "$HOME/windows"; ${events}; if [ -f "$HOME/burst" ]; then head -c 600000 /dev/zero; exit 0; fi; if [ -f "$HOME/failure" ]; then printf '{\\n  "error": {"operation":"event.consume.personal.subscribe", "reason":"personal_subscription_terminal_hold", "retryable":true}\\n}\\n' >&2; exit 1; fi; if [ -f "$HOME/hold" ]; then trap 'exit 0' TERM; while :; do sleep 1; done; fi`)
     .replace("subscribe_id=mention' >&2",`subscribe_id=mention' >&2; echo '${line("user_im_message_receive_at","go","other")}'`)
     .replace("echo '[event] ready event_key=user_im_message_receive_group bus_pid=1 subscribe_id=group' >&2",`if [ -f "$HOME/missing" ]; then echo '[event] ready event_count=1 bus_pid=1' >&2; else echo '[event] ready event_key=user_im_message_receive_group bus_pid=1 subscribe_id=group' >&2; fi`)
@@ -44,6 +44,17 @@ test.each(["normal", "revoked", "live-revoke", "unsupported"] as const)("managed
     const dirs=createPersonalCredentialDirs(root).ensureGenerationDir(user,"dws",generation);
     const identity={ownerAccountId:user,organizationId:"org",subjectId:"person",generation};
     store.digitalTwins().saveConfig(user,{agentId:"agent",identity},0);
+    if(mode==="startup-drain") {
+      const twins=store.digitalTwins(),[candidate]=twins.saveCandidates(identity,[{conversationId:"room",name:"Room"}],Date.now());
+      const [group]=twins.selectGroups(identity,[candidate!.id],Date.now());twins.updateGroup(user,group!.id,{enabled:true},group!.revision);twins.saveConfig(user,{agentId:"agent",identity,enabled:true},1);
+      writeFileSync(join(dirs.home,"probehold"),"1");const listener=createManagedTwinListener(store,managed,user,async()=>false),startup=listener.reconcile();
+      const deadline=Date.now()+3000;while(!existsSync(join(dirs.home,"probestarted")) && Date.now()<deadline)await Bun.sleep(10);
+      expect(existsSync(join(dirs.home,"probestarted"))).toBe(true);
+      let returned=false;const stopped=listener.drain(user,"dws").then(()=>{returned=true;});await Bun.sleep(100);const returnedBeforeClose=returned;
+      writeFileSync(join(dirs.home,"probeexit"),"1");await stopped;await startup;
+      expect(returnedBeforeClose).toBe(false);expect(existsSync(join(dirs.home,"probeclosed"))).toBe(true);
+      const claim=store.claimProvider(user,"dws","operation");store.releaseClaim(claim);return;
+    }
     expect(await managed.probe(identity,new AbortController().signal)).toBe(supported);
     const claim=store.claimTwinSearch(user,generation,"test"), capture=store.claimPluginResources(claim)!;
     try {
@@ -77,12 +88,13 @@ test.each(["normal", "revoked", "live-revoke", "unsupported"] as const)("managed
       await listener.stop();
       expect(store.digitalTwins().pendingTriggers(identity).map(event=>event.messageId)).toEqual(["go"]);
       expect(store.digitalTwins().context(identity,"room").map(event=>event.messageId)).toEqual(["go"]);
-      const input={conversationId:"room",replyToMessageId:"go",text:"hello",idempotencyKey:"key"};
+      const input={conversationId:"room",replyToMessageId:"go",expectedSenderId:"other",text:"hello",idempotencyKey:"key"};
       expect(await new ManagedTwinDwsPort(store,managed).send(identity,input,new AbortController().signal)).toEqual({status:"failed",reason:"twin_send_not_authorized"});
       const failedPermit=new ManagedTwinDwsPort(store,managed,{acquire:()=>({isCurrent:()=>{throw Error("unavailable");}})});
       expect(await failedPermit.send(identity,input,new AbortController().signal)).toEqual({status:"failed",reason:"twin_send_not_authorized"});
       const sending=new ManagedTwinDwsPort(store,managed,{acquire:request=>JSON.stringify(request)===JSON.stringify({identity,input})?{isCurrent:()=>true}:null});
       expect(await sending.send(identity,input,new AbortController().signal)).toEqual({status:"accepted"});
+      writeFileSync(join(dirs.home,"wrongsender"),"1");expect(await sending.send(identity,input,new AbortController().signal)).toEqual({status:"unknown",reason:"delivery_unconfirmed"});unlinkSync(join(dirs.home,"wrongsender"));
       expect(await sending.send(identity,{...input,conversationId:"other"},new AbortController().signal)).toEqual({status:"failed",reason:"twin_send_not_authorized"});
       writeFileSync(join(dirs.home,"wrongreceipt"),"1");expect(await sending.send(identity,input,new AbortController().signal)).toEqual({status:"unknown",reason:"delivery_unconfirmed"});unlinkSync(join(dirs.home,"wrongreceipt"));
       writeFileSync(join(dirs.home,"slowreply"),"1");const sendAbort=new AbortController(), uncertain=sending.send(identity,input,sendAbort.signal);

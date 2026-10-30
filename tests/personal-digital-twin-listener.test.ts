@@ -101,10 +101,11 @@ test("stop while self verification is pending cannot start a listener later",asy
     const [candidate]=store.saveCandidates(identity,[{conversationId:"room",name:"Room"}],Date.now());
     const [group]=store.selectGroups(identity,[candidate!.id],Date.now());store.updateGroup(identity.ownerAccountId,group!.id,{enabled:true},group!.revision);
     store.saveConfig(identity.ownerAccountId,{agentId:"agent",identity,enabled:true},1);
-    let release!:(value:string)=>void;const proof=new Promise<string>(resolve=>{release=resolve;});let opens=0;
+    let release!:(value:string)=>void;const proof=new Promise<string>(resolve=>{release=resolve;});let opens=0,entered=false;
     const port={searchGroups:async()=>({candidates:[],complete:true}),async *listen(){opens++;yield {type:"ready" as const};},send:async()=>({status:"failed" as const,reason:"unused"})};
-    const listener=new TwinListener(store,port,identity.ownerAccountId,{verifiedSelf:()=>proof,isKnownSent:async()=>false});
-    const reconcile=listener.reconcile(); await Promise.resolve(); await listener.stop(); release("self"); await reconcile;
+    const listener=new TwinListener(store,port,identity.ownerAccountId,{verifiedSelf:()=>{entered=true;return proof;},isKnownSent:async()=>false});
+    const reconcile=listener.reconcile();while(!entered)await Bun.sleep(5);let stopped=false;const stopping=listener.stop().then(()=>{stopped=true;});await Promise.resolve();
+    expect(stopped).toBe(false);release("self");await stopping;await reconcile;
     expect(opens).toBe(0);expect(listener.status()).toEqual({state:"stopped"});
   } finally {control.close();rmSync(path,{recursive:true,force:true});}
 });

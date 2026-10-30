@@ -1,5 +1,5 @@
 import type { PersonalControlStore } from "../control-store.ts";
-import { DwsEventDecoder, matchesDwsEventSlot, parseDwsGroupSearch, parseDwsSubscriptionError, type TwinDwsPort, type TwinTransportRecord, type TwinSendReceipt } from "./dws-port.ts";
+import { DwsEventDecoder, matchesDwsEventSlot, parseDwsGroupSearch, parseDwsSubscriptionError, type TwinDwsPort, type TwinTransportRecord, type TwinSendReceipt, type TwinSendInput } from "./dws-port.ts";
 import type { TwinIdentity } from "./model.ts";
 import type { createManagedDwsContractHost } from "./managed-contract.ts";
 import { TwinListener } from "./listener.ts";
@@ -7,7 +7,7 @@ import type { PluginResourceSelection } from "../../../plugins/model.ts";
 
 export interface TwinSendPermitSource {
   /** Atomically acquire the one-shot durable Task 4 sending permit for these exact fields. */
-  acquire(request:{identity:TwinIdentity;input:{conversationId:string;replyToMessageId:string;text:string;idempotencyKey:string}}):{isCurrent():boolean}|null;
+  acquire(request:{identity:TwinIdentity;input:TwinSendInput}):{isCurrent():boolean}|null;
 }
 /** Host-private adapter for the captured DWS account. */
 export class ManagedTwinDwsPort implements TwinDwsPort {
@@ -93,7 +93,7 @@ export class ManagedTwinDwsPort implements TwinDwsPort {
       try {this.store.releaseTwinStream(pair);} catch { throw Error("cleanup_pending"); }
     }
   }
-  async send(identity:TwinIdentity,input:{conversationId:string;replyToMessageId:string;text:string;idempotencyKey:string},signal:AbortSignal):Promise<TwinSendReceipt> {
+  async send(identity:TwinIdentity,input:TwinSendInput,signal:AbortSignal):Promise<TwinSendReceipt> {
     const frozen=Object.freeze({identity:Object.freeze({...identity}),input:Object.freeze({...input})});
     let permit:ReturnType<TwinSendPermitSource["acquire"]>;
     try {permit=this.sendPermits?.acquire(frozen)??null;}catch {permit=null;}
@@ -112,7 +112,7 @@ export class ManagedTwinDwsPort implements TwinDwsPort {
       if(result.cleanup!=="confirmed" || result.authority!=="valid" || result.truncated || result.processStatus!=="completed" || result.returncode!==0) return {status:"unknown",reason:"delivery_unconfirmed"};
       try {
         const receipt=JSON.parse(result.stdout);
-        if(receipt?.contractVersion!=="im.message-reply.v1" || receipt?.conversationId!==frozen.input.conversationId || receipt?.referencedMessage?.messageId!==frozen.input.replyToMessageId || typeof receipt?.referencedMessage?.senderOpenDingTalkId!=="string" || !receipt.referencedMessage.senderOpenDingTalkId || receipt?.idempotencyKey!==frozen.input.idempotencyKey || receipt?.dryRun===true) return {status:"unknown",reason:"delivery_unconfirmed"};
+        if(receipt?.contractVersion!=="im.message-reply.v1" || receipt?.conversationId!==frozen.input.conversationId || receipt?.referencedMessage?.messageId!==frozen.input.replyToMessageId || receipt?.referencedMessage?.senderOpenDingTalkId!==frozen.input.expectedSenderId || receipt?.idempotencyKey!==frozen.input.idempotencyKey || receipt?.dryRun===true) return {status:"unknown",reason:"delivery_unconfirmed"};
         if(receipt.deliveryStatusKnown===true && receipt.deliveryStatus==="accepted") {
           if(receipt.messageId===undefined) return {status:"accepted"};
           if(typeof receipt.messageId==="string" && receipt.messageId.length>0 && receipt.messageId.length<=512) return {status:"accepted",messageId:receipt.messageId};
