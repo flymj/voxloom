@@ -53,33 +53,43 @@ export function openTwinDomainRegistry(file: string, options: { initialize?: boo
   if (!directory.isDirectory() || directory.uid !== process.getuid?.() || (directory.mode & 0o077) !== 0) throw new Error("twin_registry_unsafe");
   const marker = `${file}.provisioned`;
   if (options.initialize) {
-    // Written first: an interrupted installation must not make a later run forget historical domains.
-    const markerFd = openSync(marker, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | constants.O_NOFOLLOW, 0o600);
-    try { writeSync(markerFd, "voxloom-twin-registry-v1\n"); fsyncSync(markerFd); } finally { closeSync(markerFd); }
-    const dirFd = openSync(dirname(file), constants.O_RDONLY);
-    try { fsyncSync(dirFd); } finally { closeSync(dirFd); }
+    try { lstatSync(marker); throw new Error("twin_registry_exists"); }
+    catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+    // Exclusive database creation precedes marker creation. Existing data can never be authorized by a failed init.
     const fd = openSync(file, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | constants.O_NOFOLLOW, 0o600);
     closeSync(fd);
   }
-  const markerFd = openSync(marker, constants.O_RDONLY | constants.O_NOFOLLOW);
-  try {
-    const st = fstatSync(markerFd);
-    if (!st.isFile() || st.uid !== process.getuid?.() || (st.mode & 0o077) !== 0 || st.size !== 25 || readFileSync(markerFd, "utf8") !== "voxloom-twin-registry-v1\n") throw new Error("twin_registry_unsafe");
-  } finally { closeSync(markerFd); }
+  if (!options.initialize) {
+    const markerFd = openSync(marker, constants.O_RDONLY | constants.O_NOFOLLOW);
+    try {
+      const st = fstatSync(markerFd);
+      if (!st.isFile() || st.uid !== process.getuid?.() || (st.mode & 0o077) !== 0 || st.size !== 25 || readFileSync(markerFd, "utf8") !== "voxloom-twin-registry-v1\n") throw new Error("twin_registry_unsafe");
+    } finally { closeSync(markerFd); }
+  }
   const stat = lstatSync(file);
   if (!stat.isFile() || stat.uid !== process.getuid?.() || (stat.mode & 0o077) !== 0) throw new Error("twin_registry_unsafe");
   const db = new Database(file, { readwrite: true });
   try {
     if (options.initialize) db.exec("CREATE TABLE domains (incarnation TEXT PRIMARY KEY, data TEXT NOT NULL, retired INTEGER NOT NULL CHECK(retired IN (0,1)))");
     db.query("SELECT incarnation,data,retired FROM domains LIMIT 1").all();
+    if (options.initialize) {
+      const markerFd = openSync(marker, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | constants.O_NOFOLLOW, 0o600);
+      try { writeSync(markerFd, "voxloom-twin-registry-v1\n"); fsyncSync(markerFd); } finally { closeSync(markerFd); }
+      const dirFd = openSync(dirname(file), constants.O_RDONLY);
+      try { fsyncSync(dirFd); } finally { closeSync(dirFd); }
+    }
   } catch (error) { db.close(); throw error; }
   const rows = () => db.query<DomainRow, []>("SELECT incarnation,data,retired FROM domains ORDER BY incarnation").all();
-  const domains = () => rows().map(row => ({ ...twinDomainSchema.parse(JSON.parse(row.data)), retired: row.retired === 1 }));
+  const domains = () => rows().map(row => {
+    const entry = twinScopeEntrySchema.parse(JSON.parse(row.data));
+    if (entry.incarnation !== row.incarnation || entry.configDigest !== twinEntryDigest(entry) || (row.retired !== 0 && row.retired !== 1)) throw new Error("twin_registry_invalid");
+    return { ...entry, retired: row.retired === 1 };
+  });
   return {
     domains,
-    reconcile(input: readonly TwinDomain[]) {
+    reconcile(input: readonly TwinScopeEntry[]) {
       // A malformed candidate must not retire anything.
-      const candidates = z.array(twinDomainSchema).max(256).parse(input);
+      const candidates = parseTwinScopeConfig({ version: 1, executors: input }).executors;
       db.exec("BEGIN IMMEDIATE");
       try {
         const previous = domains();
