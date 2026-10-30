@@ -13,11 +13,14 @@
     "console:check": "bun scripts/build-console.ts --check",
     "workbench-ime:build": "bun scripts/build-workbench-ime.ts --write",
     "workbench-ime:check": "bun scripts/build-workbench-ime.ts --check",
+    "workbench-markdown:build": "bun scripts/build-workbench-markdown.ts --write",
+    "workbench-markdown:check": "bun scripts/build-workbench-markdown.ts --check",
     "console:preview": "bun scripts/preview-console.ts",
     "typecheck:server": "tsc --noEmit",
     "typecheck:console": "tsc --noEmit -p tsconfig.console.json",
     "typecheck:workbench-ime": "tsc --noEmit -p tsconfig.workbench-ime.json",
-    "typecheck": "bun run typecheck:server && bun run typecheck:console && bun run typecheck:workbench-ime",
+    "typecheck:workbench-markdown": "tsc --noEmit -p tsconfig.workbench-markdown.json",
+    "typecheck": "bun run typecheck:server && bun run typecheck:console && bun run typecheck:workbench-ime && bun run typecheck:workbench-markdown",
     "build": "bun scripts/build.ts",
     "compile": "bun scripts/build.ts",
     "compile:all": "VOXLOOM_FEATURES=all bun scripts/build.ts",
@@ -41,6 +44,9 @@
   },
   "devDependencies": {
     "@types/bun": "1.3.14",
+    "@types/markdown-it": "14.2.0",
+    "highlight.js": "11.12.0",
+    "markdown-it": "15.0.3",
     "typescript": "5.8.3"
   }
 }

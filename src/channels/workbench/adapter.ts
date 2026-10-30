@@ -47,6 +47,7 @@ import {
   renderWorkbenchHtml,
   WORKBENCH_ICON_SVG,
   WORKBENCH_IME_JS,
+  WORKBENCH_MARKDOWN_JS,
   WORKBENCH_JS,
   WORKBENCH_MANIFEST,
 } from "./assets.ts";
@@ -90,7 +91,7 @@ const LOOPBACK_HOSTS = new Set(["127.0.0.1", "::1", "localhost"]);
 const SECURITY_HEADERS = {
   "cache-control": "no-store",
   "content-security-policy":
-    "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; font-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
+    "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: https: http:; connect-src 'self'; font-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
   "cross-origin-opener-policy": "same-origin",
   "cross-origin-resource-policy": "same-origin",
   "referrer-policy": "no-referrer",
@@ -772,6 +773,9 @@ export class WorkbenchAdapter implements ChannelAdapter, WorkbenchCollaboration 
     }
     if (request.method === "GET" && url.pathname === "/assets/workbench.js") {
       return textResponse(WORKBENCH_JS, "text/javascript; charset=utf-8");
+    }
+    if (request.method === "GET" && url.pathname === "/assets/workbench-markdown.js") {
+      return textResponse(WORKBENCH_MARKDOWN_JS, "text/javascript; charset=utf-8");
     }
     if (request.method === "GET" && url.pathname === "/assets/workbench-ime.js") {
       return textResponse(WORKBENCH_IME_JS, "text/javascript; charset=utf-8");

@@ -1,6 +1,5 @@
 import { expect, test } from "bun:test";
-import { WORKBENCH_HTML, WORKBENCH_JS, WORKBENCH_CSS } from "../src/channels/workbench/assets.ts";
-import { workbenchMarkdownBrowserSource } from "../src/channels/workbench/markdown.ts";
+import { WORKBENCH_HTML, WORKBENCH_JS, WORKBENCH_CSS, WORKBENCH_MARKDOWN_JS } from "../src/channels/workbench/assets.ts";
 
 // The `console` halves of this suite were ported to direct controller/app tests
 // before being deleted here, per delivery plan A6 ("remove old raw-function
@@ -46,7 +45,7 @@ function harness(fetcher: FetchStub = async path => Response.json(baseResponse(p
       listeners: new Map(),
       addEventListener(name: string, callback: Function) { this.listeners.set(name, callback); },
       focus() {}, select() {}, setAttribute(name: string, value: string) { this[name] = value; }, removeAttribute() {},
-      querySelector: node, querySelectorAll: () => [], append() {}, remove() {}, replaceChildren() { this.innerHTML = ""; },
+      querySelector: node, querySelectorAll: () => [], append() {}, appendChild() {}, remove() {}, replaceChildren() { this.innerHTML = ""; },
       reportValidity: () => true,
       reset() {}, close() { this.open = false; this.listeners.get("close")?.({ target: this }); }, showModal() { this.open = true; },
     });
@@ -60,22 +59,25 @@ function harness(fetcher: FetchStub = async path => Response.json(baseResponse(p
   }, confirm: () => true, scrollTo() {} };
   document = { querySelector: node, querySelectorAll: () => [], createElement: (tag: string) => node(`created:${tag}:${++created}`), body: null as any, listeners: new Map(), addEventListener(name: string, callback: Function) { this.listeners.set(name, callback); } };
   document.body = node("body");
+  const navigatorStub: any = {};
   const testGlobal = Object.assign(Object.create(globalThis), { setTimeout: () => 0, clearTimeout: () => {} });
+  // The page loads the bundle before workbench.js; do the same so the real renderer runs.
+  new Function("globalThis", WORKBENCH_MARKDOWN_JS)(testGlobal);
   const source = WORKBENCH_JS.replace(/(?:restoreSession|boot)\(\);\s*$/, "");
-  const ui = new Function("document", "window", "location", "fetch", "history", "FormData", "setTimeout", "globalThis", source + `
+  const ui = new Function("document", "window", "location", "fetch", "history", "FormData", "setTimeout", "globalThis", "navigator", source + `
     return { state, api, boot, openAgent, renderTranscript, renderThreads, applyWorkbenchEvent, formatRailTime,
       restoreSession: typeof restoreSession === "function" ? restoreSession : null,
       logout: typeof logout === "function" ? logout : null,
       setAuthMode: typeof setAuthMode === "function" ? setAuthMode : null,
       clearSession: typeof clearSession === "function" ? clearSession : null,
       authenticationBody: typeof authenticationBody === "function" ? authenticationBody : null };
-  `)(document, window, window.location, fetcher, { replaceState() {} }, function(form: { values: FormData }) { return form.values; }, () => 0, testGlobal);
+  `)(document, window, window.location, fetcher, { replaceState() {} }, function(form: { values: FormData }) { return form.values; }, () => 0, testGlobal, navigatorStub);
   function form(kind: string, values: Record<string, string> = {}) {
     const result = node("form:" + kind); result.dataset = { kind, generation: String(ui.state.generation) }; result.values = new FormData();
     for (const [key, value] of Object.entries(values)) result.values.set(key, value);
     return result;
   }
-  return { ui, node, stored, window, document, form };
+  return { ui, node, stored, window, document, form, navigatorStub };
 }
 
 test("chat entry keeps labelled local CSP-safe forms", () => {
@@ -91,7 +93,7 @@ test("chat entry keeps labelled local CSP-safe forms", () => {
   expect(html).not.toMatch(/\son\w+=|\sstyle=|<style[\s>]|<script(?![^>]*\bsrc=)/i);
   expect(html).not.toMatch(/(?:src|href)="https?:\/\//i);
   expect(WORKBENCH_CSS).toContain(":focus-visible");
-  expect(WORKBENCH_JS.replace(workbenchMarkdownBrowserSource(), "")).not.toContain('style="');
+  expect(WORKBENCH_JS).not.toContain('style="');
   expect(WORKBENCH_HTML).toContain("管理控制台");
   expect(WORKBENCH_HTML).not.toContain("我的 Agents");
   expect(WORKBENCH_HTML).not.toContain("personal-dialog");
@@ -223,6 +225,52 @@ test("workbench console link derives same host/protocol and carries no bearer", 
   expect(node("#console-link").href).not.toContain("token");
   const alternate = harness(async () => Response.json({ user, operator: false, agents: [], consoleOrigin: "https://console.example/" }));
   await alternate.ui.boot(); expect(alternate.node("#console-link").href).toBe("https://console.example/");
+});
+
+test("user messages render Markdown inside .msg.is-user .md", () => {
+  const { ui, node } = harness();
+  Object.assign(ui.state, { user, agents: [{ agentId: "a", displayName: "A" }], selectedAgentId: "a", messages: [{ messageId: "one", direction: "inbound", actorId: "local-operator", text: "**bold** <b>x</b>" }] });
+  ui.renderTranscript();
+  const html = node("#transcript-inner").innerHTML as string;
+  expect(html).toMatch(/<article class="msg is-user"><div class="md"><p><strong>bold<\/strong> &lt;b&gt;x&lt;\/b&gt;<\/p>/);
+});
+
+test("transcript renders streaming rows without highlighting open fences", () => {
+  const { ui, node } = harness();
+  Object.assign(ui.state, { user, agents: [{ agentId: "a", displayName: "A" }], selectedAgentId: "a", messages: [], stream: { content: "```ts\nconst a = 1;" } });
+  ui.renderTranscript();
+  const html = node("#transcript-inner").innerHTML as string;
+  expect(html).toContain('<figure class="code">');
+  expect(html).not.toContain("hljs-keyword");
+});
+
+test("copy button delegation uses the clipboard API and falls back to execCommand", async () => {
+  const { node, navigatorStub, document } = harness();
+  const code = { textContent: "const a = 1;\n" };
+  const button: any = { textContent: "复制", closest: (sel: string) => sel === "figure" ? { querySelector: () => code } : sel.startsWith("button.copy") ? button : null };
+  const handler = node("#transcript").listeners.get("click") as (event: unknown) => void;
+  const written: string[] = [];
+  navigatorStub.clipboard = { writeText: (text: string) => { written.push(text); return Promise.resolve(); } };
+  handler({ target: button });
+  await Promise.resolve(); await Promise.resolve();
+  expect(written).toEqual(["const a = 1;\n"]);
+  expect(button.textContent).toBe("已复制");
+
+  // Clipboard rejects: temporary textarea + execCommand.
+  button.textContent = "复制";
+  navigatorStub.clipboard = { writeText: () => Promise.reject(new Error("denied")) };
+  let executed = "";
+  (document as any).execCommand = (name: string) => { executed = name; return true; };
+  handler({ target: button });
+  await Promise.resolve(); await Promise.resolve(); await Promise.resolve();
+  expect(executed).toBe("copy");
+  expect(button.textContent).toBe("已复制");
+
+  // No clipboard API at all.
+  button.textContent = "复制"; executed = ""; delete navigatorStub.clipboard;
+  handler({ target: button });
+  expect(executed).toBe("copy");
+  expect(button.textContent).toBe("已复制");
 });
 
 test("chat own messages use isolated local-operator while peer/team behavior remains", () => {
