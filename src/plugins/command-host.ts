@@ -14,7 +14,7 @@ import { joinedArgvBytes, nativeCliArgTooLong, NATIVE_CLI_MAX_ARGV_COUNT, NATIVE
 import type { ResolvedPluginDependency } from './dependencies.ts';
 import type { PluginResourceSelection } from './model.ts';
 import { PluginRegistry } from './registry.ts';
-export type PluginLaunchPurpose = 'auth' | 'health' | 'disconnect' | 'command' | 'twin_stream' | 'twin_search' | 'twin_stop';
+export type PluginLaunchPurpose = 'auth' | 'health' | 'disconnect' | 'command' | 'twin_stream' | 'twin_search' | 'twin_self' | 'twin_send' | 'twin_stop' | 'twin_cleanup_probe';
 export type PluginIsolationPolicy = 'unsandboxed' | 'seatbelt';
 export interface PluginLaunchScope {
     readonly purpose: PluginLaunchPurpose;
@@ -116,13 +116,13 @@ export class PluginCommandHost {
         processHost?: PersonalProcessHost;
         processHosts?: Partial<Record<PluginIsolationPolicy, PersonalProcessHost>>;
         /** Trusted composition root only: true requires proof for this exact captured dependency selection. */
-        verifyTwinContract?: (selection: PluginResourceSelection) => boolean;
+        verifyTwinContract?: (selection: PluginResourceSelection, request: PluginCommandRequest) => boolean;
     } = {}) {
         this.dirs = options.dirs ?? createPersonalCredentialDirs(store.plugins().platformRoot);
         this.#registry = new PluginRegistry(store.plugins());
     }
     #assert(request: PluginCommandRequest) { if (request.signal.aborted || Date.now() >= request.deadline)
-        throw Error('plugin_launch_cancelled'); if(request.purpose==='twin_stream' || request.purpose==='twin_search' || request.purpose==='twin_stop') { if(request.pluginId!=='dws') throw Error('plugin_launch_refused'); if(this.options.verifyTwinContract?.(request.selection)!==true) throw Error('twin_contract_unavailable'); if(request.purpose==='twin_stream') this.store.assertTwinStreamLaunch(request.claim,request.userId,request.generation,request.identity,request.argv); else if(request.purpose==='twin_search') this.store.assertTwinSearchLaunch(request.claim,request.userId,request.generation,request.identity,request.argv); else this.store.assertTwinStopLaunch(request.claim,request.userId,request.generation,request.identity,request.argv); } else this.store.assertPluginLaunch(request.claim, request.userId, request.pluginId, request.generation, request.purpose); const capture = this.store.claimPluginResources(request.claim); if (!capture?.commandsReady || JSON.stringify(capture.selection) !== JSON.stringify(request.selection))
+        throw Error('plugin_launch_cancelled'); if(request.purpose==='twin_stream' || request.purpose==='twin_search' || request.purpose==='twin_self' || request.purpose==='twin_send' || request.purpose==='twin_stop' || request.purpose==='twin_cleanup_probe') { if(request.pluginId!=='dws') throw Error('plugin_launch_refused'); if(request.purpose!=='twin_cleanup_probe' && this.options.verifyTwinContract?.(request.selection,request)!==true) throw Error('twin_contract_unavailable'); if(request.purpose==='twin_stream') this.store.assertTwinStreamLaunch(request.claim,request.userId,request.generation,request.identity,request.argv); else if(request.purpose==='twin_search' || request.purpose==='twin_self') this.store.assertTwinSearchLaunch(request.claim,request.userId,request.generation,request.identity,request.argv); else if(request.purpose==='twin_send') this.store.assertTwinSendLaunch(request.claim,request.userId,request.generation,request.identity,request.argv); else if(request.purpose==='twin_cleanup_probe') this.store.assertTwinCleanupProbeLaunch(request.claim,request.userId,request.generation,request.identity,request.argv); else this.store.assertTwinStopLaunch(request.claim,request.userId,request.generation,request.identity,request.argv); } else this.store.assertPluginLaunch(request.claim, request.userId, request.pluginId, request.generation, request.purpose); const capture = this.store.claimPluginResources(request.claim); if (!capture?.commandsReady || JSON.stringify(capture.selection) !== JSON.stringify(request.selection))
         throw Error('plugin_launch_refused'); }
     #host(policy: PluginIsolationPolicy) {
         const override = this.options.processHosts?.[policy] ?? this.options.processHost;
@@ -167,7 +167,7 @@ export class PluginCommandHost {
             serialized: string;
         }>();
         let open = true;
-        const scope: PluginLaunchScope = Object.freeze({ purpose: request.purpose === 'twin_stream' || request.purpose === 'twin_search' || request.purpose === 'twin_stop' ? 'health' : request.purpose, isolation: policy, credentialRoot, temporaryRoot, prepare: (input: Parameters<PluginLaunchScope['prepare']>[0]) => {
+        const scope: PluginLaunchScope = Object.freeze({ purpose: request.purpose === 'twin_self' || request.purpose === 'twin_send' ? 'command' : request.purpose === 'twin_stream' || request.purpose === 'twin_search' || request.purpose === 'twin_stop' || request.purpose === 'twin_cleanup_probe' ? 'health' : request.purpose, isolation: policy, credentialRoot, temporaryRoot, prepare: (input: Parameters<PluginLaunchScope['prepare']>[0]) => {
                 if (!open)
                     throw Error('plugin_scope_closed');
                 this.#assert(request);
@@ -218,7 +218,7 @@ export class PluginCommandHost {
             if (!plan || JSON.stringify(launch.prepared) !== plan.serialized)
                 throw Error('plugin_launch_plan_invalid');
             // Only the host-owned stop for the recorded subscription may pass the CLI confirmation gate.
-            if (request.purpose === 'twin_stop') plan.snapshot.command.push('--yes');
+            if (request.purpose === 'twin_stop' || request.purpose === 'twin_send') plan.snapshot.command.push('--yes');
             if (!Number.isFinite(launch.deadlineAt) || launch.deadlineAt > request.deadline || launch.deadlineAt <= Date.now() || typeof launch.cleanup !== 'function' || !Array.isArray(launch.credentialMasks) || launch.credentialMasks.some(s => typeof s !== 'string'))
                 throw Error('plugin_launch_invalid');
             // The host owns both the file and this fixed exec-only wrapper. Body bytes never

@@ -1,15 +1,50 @@
 import type { TwinCandidateInput, TwinIdentity } from "./model.ts";
 
 export type TwinGroupCandidate = TwinCandidateInput;
-export type TwinTransportRecord = { type: "ready" } | { type: "error"; reason: string; retryable?: boolean; retryAfterMs?: number } | {
+export type TwinTransportRecord = { type: "ready"; eventKey?: string; subscriptionId?: string } | { type: "error"; reason: string; retryable?: boolean; retryAfterMs?: number } | {
   type: "message" | "mention"; conversationId: string; messageId: string; senderId: string; text: string;
   senderName?: string; replyToMessageId?: string;
 };
-export type TwinSendReceipt = { status: "sent"; messageId?: string } | { status: "failed" | "unknown"; reason: string };
+export type TwinSendReceipt = { status: "sent"; messageId?: string } | { status: "accepted"; messageId?: string } | { status: "failed" | "unknown"; reason: string };
 export interface TwinDwsPort {
   searchGroups(identity: TwinIdentity, query: string, signal: AbortSignal): Promise<{ candidates: TwinGroupCandidate[]; complete: boolean }>;
   listen(identity: TwinIdentity, groupIds: string[], signal: AbortSignal): AsyncIterable<TwinTransportRecord>;
   send(identity: TwinIdentity, input: { conversationId: string; replyToMessageId: string; text: string; idempotencyKey: string }, signal: AbortSignal): Promise<TwinSendReceipt>;
+}
+/** Each child may deliver only its own group or the selected groups' at-me records. */
+export function matchesDwsEventSlot(record:Extract<TwinTransportRecord,{type:"message"|"mention"}>,group:string|null,selected:readonly string[]):boolean {
+  return group===null ? record.type==="mention" && selected.includes(record.conversationId) : record.type==="message" && record.conversationId===group && selected.includes(group);
+}
+
+/** Fixed-source PrintJSON output can follow status lines and span multiple lines. */
+export function parseDwsSubscriptionError(stderr:string,now:number):Extract<TwinTransportRecord,{type:"error"}>|null {
+  if(typeof stderr!=="string" || Buffer.byteLength(stderr)>1_048_576 || !Number.isFinite(now)) return null;
+  const objects:unknown[]=[];let start=-1,depth=0,quoted=false,escaped=false;
+  for(let i=0;i<stderr.length;i++) {
+    const char=stderr[i]!;
+    if(start<0) {if(char==="{"){start=i;depth=1;quoted=false;escaped=false;}continue;}
+    if(quoted){if(escaped)escaped=false;else if(char==="\\")escaped=true;else if(char==='"')quoted=false;continue;}
+    if(char==='"'){quoted=true;continue;}if(char==="{")depth++;else if(char==="}" && --depth===0) {
+      try {objects.push(JSON.parse(stderr.slice(start,i+1)));} catch {return null;}start=-1;
+    }
+  }
+  if(start>=0) return null;
+  const errors=objects.map(value=>(value as {error?:unknown})?.error).filter(value=>value && typeof value==="object" && !Array.isArray(value)) as Array<Record<string,unknown>>;
+  if(errors.length!==1 || errors[0]!.operation!=="event.consume.personal.subscribe") return null;
+  const value=errors[0]!,reason=typeof value.reason==="string" && /^personal_subscription_[a-z_]{1,80}$/.test(value.reason)?value.reason:"subscription_error";
+  let delay:number|undefined;
+  if(value.retry_after_seconds!==undefined) {
+    if(typeof value.retry_after_seconds!=="number" || !Number.isSafeInteger(value.retry_after_seconds) || value.retry_after_seconds<0 || value.retry_after_seconds>2_147_483_647) return null;
+    delay=value.retry_after_seconds*1000;
+  }
+  if(value.next_retry_at!==undefined) {
+    if(typeof value.next_retry_at!=="string" || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/.test(value.next_retry_at)) return null;
+    const timestamp=Date.parse(value.next_retry_at);if(!Number.isFinite(timestamp)) return null;
+    delay=Math.max(delay??0,timestamp-now,0);
+  }
+  if(value.retryable!==undefined && typeof value.retryable!=="boolean")return null;
+  const hold=reason==="personal_subscription_in_flight" || reason==="personal_subscription_terminal_hold" || (reason==="personal_subscription_cooldown" && delay===undefined);
+  return {type:"error",reason,...(hold?{retryable:false}:typeof value.retryable==="boolean"?{retryable:value.retryable}:{}),...(delay===undefined?{}:{retryAfterMs:delay})};
 }
 
 /** Fixed 70323e1 public shortcut projection; callers must first verify the managed contract. */
@@ -63,6 +98,9 @@ export class DwsEventDecoder {
     this.err += chunk;
     if (this.err.length > DwsEventDecoder.limit) this.err = this.err.slice(-DwsEventDecoder.limit);
     const lines = this.err.split("\n"); this.err = lines.pop()!;
-    return lines.filter(line => /^\[event\] ready (?:event_key=\S+ bus_pid=\d+ subscribe_id=\S+|event_count=\d+ bus_pid=\d+)(?:\s|$)/.test(line)).map(() => ({ type: "ready" as const }));
+    return lines.flatMap(line => {
+      const match = /^\[event\] ready event_key=([A-Za-z0-9_]+) bus_pid=\d+ subscribe_id=([A-Za-z0-9_-]{1,256})(?:\s|$)/.exec(line);
+      return match ? [{ type: "ready" as const, eventKey: match[1]!, subscriptionId: match[2]! }] : [];
+    });
   }
 }

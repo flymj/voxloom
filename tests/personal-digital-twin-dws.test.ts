@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { DwsEventDecoder, parseDwsGroupSearch } from "../src/accounts/personal-tools/digital-twin/dws-port.ts";
+import { DwsEventDecoder, parseDwsGroupSearch, parseDwsSubscriptionError, matchesDwsEventSlot } from "../src/accounts/personal-tools/digital-twin/dws-port.ts";
 import { PersonalControlStore } from "../src/accounts/personal-tools/control-store.ts";
 import { installAccountTestPlugin, removeAccountTestRoot } from "./helpers/plugin-account.ts";
 import { chmodSync, existsSync, mkdtempSync, readFileSync, realpathSync, unlinkSync, writeFileSync } from "node:fs";
@@ -20,7 +20,9 @@ test("fragmented event lines recover after malformed input and ready is distinct
   const decoder = new DwsEventDecoder();
   expect(decoder.stderr("[event] subscribed event_key=x\n")).toEqual([]);
   expect(decoder.stderr("[event] rea")).toEqual([]);
-  expect(decoder.stderr("dy event_key=x bus_pid=1 subscribe_id=s\n")).toEqual([{ type: "ready" }]);
+  expect(decoder.stderr("dy event_key=x bus_pid=1 subscribe_id=s\n")).toEqual([{ type: "ready", eventKey: "x", subscriptionId: "s" }]);
+  // A summary line has no owned subscription ID and must not certify readiness.
+  expect(decoder.stderr("[event] ready event_count=1 bus_pid=1\n")).toEqual([]);
   expect(decoder.stdout("{bad}\n{\"type\":\"user_im_message_receive_group\",\"conversation_id\":\"room\",\"message_id\":\"m\",\"sender_open_dingtalk_id\":\"u\",\"content\":\"he")).toEqual([]);
   expect(decoder.stdout("llo\"}\n")).toEqual([{ type: "message", conversationId: "room", messageId: "m", senderId: "u", text: "hello" }]);
 });
@@ -96,6 +98,23 @@ test("at-me uses the provider event type and stable identifiers, not text", () =
   const decoder = new DwsEventDecoder();
   expect(decoder.stdout(JSON.stringify({ type: "user_im_message_receive_at", conversation_id: "room", message_id: "m", sender_open_dingtalk_id: "u", content: "hello" }) + "\n"))
     .toEqual([{ type: "mention", conversationId: "room", messageId: "m", senderId: "u", text: "hello" }]);
+});
+
+test("a group consumer cannot contribute events for another selected group or at-me slot",()=>{
+  const record={type:"message" as const,conversationId:"room-b",messageId:"m",senderId:"u",text:"x"};
+  expect(matchesDwsEventSlot(record,"room-a",["room-a","room-b"])).toBe(false);
+  expect(matchesDwsEventSlot(record,"room-b",["room-a","room-b"])).toBe(true);
+  expect(matchesDwsEventSlot({...record,type:"mention"},"room-b",["room-a","room-b"])).toBe(false);
+  expect(matchesDwsEventSlot({...record,type:"mention"},null,["room-a","room-b"])).toBe(true);
+  expect(matchesDwsEventSlot(record,null,["room-a","room-b"])).toBe(false);
+});
+
+test("multiline subscription errors preserve retry and hold guidance without parsing messages",()=>{
+  const stderr='[event] subscribed event_key=x\n{\n  "error": {"code": 4, "message":"untrusted {text}", "operation":"event.consume.personal.subscribe", "reason":"personal_subscription_cooldown", "retryable":true, "retry_after_seconds":10, "next_retry_at":"2026-10-30T00:00:20Z"}\n}\n';
+  expect(parseDwsSubscriptionError(stderr,Date.parse("2026-10-30T00:00:00Z"))).toEqual({type:"error",reason:"personal_subscription_cooldown",retryable:true,retryAfterMs:20000});
+  expect(parseDwsSubscriptionError('{"error":{"operation":"event.consume.personal.subscribe","reason":"personal_subscription_in_flight","retryable":true}}',0)).toEqual({type:"error",reason:"personal_subscription_in_flight",retryable:false});
+  expect(parseDwsSubscriptionError('{"error":{"operation":"other","retryable":true}}',0)).toBeNull();
+  expect(parseDwsSubscriptionError('{broken',0)).toBeNull();
 });
 
 test("search preserves source-documented partial candidates on a pagination failure", () => {
