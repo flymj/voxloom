@@ -135,10 +135,13 @@ export class TwinStore {
       if (!config?.enabled || identity(config.identity) !== ident) return null;
       const group = this.db.query("SELECT id FROM twin_groups WHERE owner=? AND identity_json=? AND conversation_id=? AND enabled=1").get(i.ownerAccountId, ident, event.conversationId);
       if (!group) return null;
-      this.db.query("INSERT OR IGNORE INTO twin_events(identity_json,conversation_id,message_id,sender_id) VALUES(?,?,?,?)").run(ident,event.conversationId,event.messageId,event.senderId);
+      const inserted = this.db.query("INSERT OR IGNORE INTO twin_events(identity_json,conversation_id,message_id,sender_id) VALUES(?,?,?,?)").run(ident,event.conversationId,event.messageId,event.senderId).changes === 1;
       const existing = this.db.query<{sender_id:string; message_json:string|null; mentioned:number; triggered:number}, [string,string,string]>("SELECT * FROM twin_events WHERE identity_json=? AND conversation_id=? AND message_id=?").get(ident,event.conversationId,event.messageId)!;
       if (existing.sender_id !== event.senderId || existing.triggered) return null;
-      const message = event.type === "message" ? JSON.stringify(event) : existing.message_json;
+      // A pre-existing unmentioned row with no payload is an ordinary message whose
+      // context body was evicted. The at-me event supplies its own authoritative body.
+      const evictedOrdinary = !inserted && existing.message_json === null && !existing.mentioned;
+      const message = event.type === "message" ? JSON.stringify(event) : existing.message_json ?? (evictedOrdinary ? JSON.stringify({ ...event, type: "message" }) : null);
       const mentioned = existing.mentioned || event.type === "mention" ? 1 : 0;
       const trigger = !!message && mentioned === 1;
       this.db.query("UPDATE twin_events SET message_json=?,mentioned=?,triggered=? WHERE identity_json=? AND conversation_id=? AND message_id=?").run(message,mentioned,Number(trigger),ident,event.conversationId,event.messageId);

@@ -106,3 +106,29 @@ test("v26 migration adds twin tables while retaining existing data", () => {
     check.close();
   } finally { control.close(); rmSync(path, { recursive: true, force: true }); }
 });
+
+test("v27 migration preserves configuration and rolls back all transport tables on failure", () => {
+  const path = realpathSync(mkdtempSync(join(tmpdir(), "twin-v27-")));
+  let control = PersonalControlStore.open(path, { isUserEnabled: () => true });
+  try {
+    const config = control.digitalTwins().saveConfig(A, { agentId: "own", identity }, 0);
+    const [candidate] = control.digitalTwins().saveCandidates(identity, [{ conversationId: "room", name: "Team" }], 1);
+    const [group] = control.digitalTwins().selectGroups(identity, [candidate!.id], 2);
+    control.close();
+    const db = new Database(join(path, "control/personal-tools.sqlite"));
+    db.exec("DROP TABLE twin_triggers; DROP TABLE twin_context; DROP TABLE twin_events; CREATE TABLE twin_context(sentinel TEXT); INSERT INTO twin_context VALUES('kept'); PRAGMA user_version=27;");
+    db.close();
+    expect(() => PersonalControlStore.open(path, { isUserEnabled: () => true })).toThrow();
+    const failed = new Database(join(path, "control/personal-tools.sqlite"));
+    expect(failed.query("PRAGMA user_version").get()).toEqual({ user_version: 27 });
+    expect(failed.query("SELECT sentinel FROM twin_context").get()).toEqual({ sentinel: "kept" });
+    expect(failed.query("SELECT name FROM sqlite_master WHERE name IN ('twin_events','twin_triggers')").all()).toEqual([]);
+    failed.exec("DROP TABLE twin_context;"); failed.close();
+    control = PersonalControlStore.open(path, { isUserEnabled: () => true });
+    expect(control.digitalTwins().getConfig(A)).toEqual(config);
+    expect(control.digitalTwins().listGroups(A)).toEqual([group]);
+    const migrated = new Database(join(path, "control/personal-tools.sqlite"));
+    expect(migrated.query("PRAGMA user_version").get()).toEqual({ user_version: 28 });
+    migrated.close();
+  } finally { control.close(); rmSync(path, { recursive: true, force: true }); }
+});
