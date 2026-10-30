@@ -288,6 +288,24 @@ describe("native CLI host: personal environment", () => {
     expect(f.argvLog()).toEqual([]);
   });
 
+  test("8192-byte report arguments survive host launch while oversized arguments explain the limit without spawning", async () => {
+    const f = fixture();
+    const body = '报'.repeat(2729) + '🙂x';
+    const sent = await f.run(USER_A, ["doc", "search", "--content", body]);
+    expect(sent).toMatchObject({ status: "completed", returncode: 0, reason: null });
+    expect(f.argvLog().join('\n')).toContain(body);
+    const before = f.argvLog();
+    const refused = await f.run(USER_A, ["doc", "search", "--content", body + 'x']);
+    expect(refused).toMatchObject({ status: "failed", returncode: null, reason: "native_cli_arg_too_large" });
+    expect(refused.stderr).toContain('8193');
+    expect(refused.stderr).toContain('8192');
+    expect(refused.stderr).toContain('UTF-8');
+    expect(refused.stderr).toContain('not executed');
+    expect(refused.stderr).not.toContain('报');
+    expect(f.argvLog()).toEqual(before);
+    expect(f.open()).toEqual({ intents: 0, claims: 0 });
+  });
+
   test("cancellation terminates the child process group", async () => {
     const f = fixture();
     f.mode("slow");

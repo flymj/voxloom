@@ -116,7 +116,7 @@ test("strict support, preparation and command contracts reject authority and bou
   expect(pluginPrepareParamsSchema.safeParse({preparationId:"p",packages:[],root:"/host"}).success).toBe(false);
   const command={runRef:"run",bindingId:"binding",argv:["status"]};
   expect(pluginCommandRequestSchema.safeParse(command).success).toBe(true);
-  for(const extra of [{pluginId:"github"},{userId:"u"},{path:"/bin"},{argv:["x".repeat(4097)]},{argv:Array(257).fill("x")}]) expect(pluginCommandRequestSchema.safeParse({...command,...extra}).success).toBe(false);
+  for(const extra of [{pluginId:"github"},{userId:"u"},{path:"/bin"},{argv:["x".repeat(8193)]},{argv:Array(257).fill("x")}]) expect(pluginCommandRequestSchema.safeParse({...command,...extra}).success).toBe(false);
 });
 
 test("empty preparation and command-only packages produce a reusable empty discovery root", async () => {

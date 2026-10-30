@@ -8,7 +8,7 @@ import {
   NATIVE_CLI_FORWARDER_WATCHDOG_MS,
   NATIVE_CLI_MAX_RESPONSE_LINE_CHARS,
   NATIVE_CLI_RUN_REF_FROM_CWD, NATIVE_CLI_STATUSES, NATIVE_CLI_TRUNCATED_MARKER, isNativeCliDeploymentGapReason,
-  isNativeCliFallthroughEnvDenied, isNativeCliName, type NativeCliWireResult,
+  isNativeCliFallthroughEnvDenied, isNativeCliName, nativeCliArgSizeRefusal, type NativeCliWireResult,
 } from "./native-cli-contract.ts";
 import { pumpDrain, pumpWrite, type NativeCliPumpState } from "./native-cli-pump.ts";
 
@@ -70,6 +70,8 @@ const pluginMode=pluginRunRef!==null || bindingId!==null;
 if ((!pluginMode && !isNativeCliName(cli)) || (pluginMode && (cli===null || !/^[a-z][a-z0-9-]{0,63}$/.test(cli))) || socket === null) fail("native_cli_forwarder_args_invalid",64);
 const match = RUN_REF_FROM_CWD.exec(process.cwd());
 if (!pluginMode && match === null) fail("native_cli_run_unknown",4);
+const sizeRefusal = nativeCliArgSizeRefusal(rest);
+if (sizeRefusal !== null) fail(`${sizeRefusal.reason}: ${sizeRefusal.message}`, 5);
 // A terminal remains interactive on PATH replay; pipes/files are captured before dispatch.
 // Do not launch a command with a partial body when input is oversized or never reaches EOF.
 async function captureStdin(): Promise<Buffer | undefined> {
