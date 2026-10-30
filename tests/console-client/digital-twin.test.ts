@@ -81,3 +81,18 @@ test("group resource expansion shows a server plan and requires a separate confi
   h.button("确认共享").click(); await flush(); expect(calls).toEqual(["plan", "confirm"]);
   h.dispose();
 });
+test("a search contract failure is shown beside the search box and keeps the typed group name", async () => {
+  const h = await featureHarness("./features/personal-account/digital-twin.ts", "createDigitalTwin", async path => {
+    if (path === "/api/auth/v1/agents" || path === base + "/groups" || path === base + "/drafts") return [];
+    if (path === base + "/config") return { agentId: "own", enabled: false, revision: 1 };
+    if (path === base + "/status") return { state: "stopped", reason: null, coverage: null, history: [], resourceIssues: [] };
+    if (path === base + "/group-search") throw new h.window.testApiError(503, "twin_contract_unavailable", "钉钉 DWS 版本不匹配：缺少数字分身所需的命令，请更新或重连 DWS。");
+    throw Error("unexpected request");
+  });
+  await h.page.refresh(); await flush();
+  h.input("twin-search", "团队"); h.button("搜索群").click(); await flush();
+  expect(h.byId("twin-search-message").textContent).toContain("版本不匹配");
+  expect(h.byId("twin-search").value).toBe("团队");
+  expect(h.page.node.textContent).not.toContain("操作未确认，请重新读取并检查账号授权后再试");
+  h.dispose();
+});

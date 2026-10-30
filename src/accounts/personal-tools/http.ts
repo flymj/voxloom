@@ -47,6 +47,12 @@ const FAILURES = {
   team_selection_required: [409, "该 Agent 协调多个团队，请选择一个团队运行。"],
   team_unavailable: [409, "所选团队当前不可用，请刷新后重试。"],
   twin_group_limit: [409, "当前身份的数字分身群数量已达上限。"],
+  twin_contract_unavailable: [503, "钉钉 DWS 版本不匹配：缺少数字分身所需的命令，请更新或重连 DWS 后重试。"],
+  twin_dws_not_connected: [409, "钉钉 DWS 未连接或身份已变化，请重新连接 DWS 后重试。"],
+  twin_dws_not_ready: [503, "钉钉 DWS 命令尚未就绪，请稍后重试。"],
+  twin_dws_busy: [409, "钉钉 DWS 正在处理其他操作，请稍后重试。"],
+  twin_dws_authority_invalid: [503, "钉钉 DWS 授权已失效，请重新连接 DWS 后重试。"],
+  twin_dws_command_failed: [503, "钉钉 DWS 探测命令执行失败，请检查连接与权限后重试。"],
 } as const;
 type FailureCode = keyof typeof FAILURES;
 const httpFailureCodes = new WeakMap<object, FailureCode>();
@@ -96,6 +102,12 @@ function failure(error: unknown): Response {
         case "team_selection_required": code = "team_selection_required"; break;
         case "team_unavailable": code = "team_unavailable"; break;
         case "twin_group_limit": code = "twin_group_limit"; break;
+        case "twin_contract_unavailable": code = "twin_contract_unavailable"; break;
+        case "twin_dws_not_connected": code = "twin_dws_not_connected"; break;
+        case "twin_dws_not_ready": code = "twin_dws_not_ready"; break;
+        case "twin_dws_busy": code = "twin_dws_busy"; break;
+        case "twin_dws_authority_invalid": code = "twin_dws_authority_invalid"; break;
+        case "twin_dws_command_failed": code = "twin_dws_command_failed"; break;
       }
     }
   } catch { code = "unavailable"; }

@@ -1,13 +1,25 @@
 import { TwinSendBusyError, type PersonalControlStore } from "../control-store.ts";
 import { DwsEventDecoder, matchesDwsEventSlot, parseDwsGroupSearch, parseDwsSubscriptionError, type TwinDwsPort, type TwinTransportRecord, type TwinSendReceipt, type TwinSendInput } from "./dws-port.ts";
 import type { TwinIdentity } from "./model.ts";
-import type { createManagedDwsContractHost } from "./managed-contract.ts";
+import type { createManagedDwsContractHost, TwinProbeFailure } from "./managed-contract.ts";
 import { TwinListener } from "./listener.ts";
 import type { PluginResourceSelection } from "../../../plugins/model.ts";
 
 export interface TwinSendPermitSource {
   /** Atomically acquire the one-shot durable Task 4 sending permit for these exact fields. */
   acquire(request:{identity:TwinIdentity;input:TwinSendInput}):{isCurrent():boolean}|null;
+}
+/** The pin probe or the claimed command set failed; callers translate this into a distinct HTTP code. */
+export class TwinContractFailure extends Error {
+  constructor(readonly failure: TwinProbeFailure) { super("twin_contract_unavailable"); this.name = "TwinContractFailure"; }
+}
+/** The exact probe cause, when the failure came from the managed contract probe. */
+export function twinContractFailure(error:unknown):TwinProbeFailure|null {
+  return error instanceof TwinContractFailure ? error.failure : null;
+}
+export function isTwinContractUnavailable(error:unknown):boolean {
+  if (error instanceof TwinContractFailure) return true;
+  return typeof error === "object" && error !== null && Object.getPrototypeOf(error) === Error.prototype && (error as Error).message === "twin_contract_unavailable";
 }
 /** Host-private adapter for the captured DWS account. */
 export class ManagedTwinDwsPort implements TwinDwsPort {
@@ -17,7 +29,8 @@ export class ManagedTwinDwsPort implements TwinDwsPort {
     if(options.windowMs!==undefined && (!Number.isSafeInteger(options.windowMs) || options.windowMs<250 || options.windowMs>15*60_000)) throw Error("twin_window_invalid");
   }
   async searchGroups(identity:TwinIdentity,query:string,signal:AbortSignal) {
-    if(!await this.managed.probe(identity,signal)) throw Error("twin_contract_unavailable");
+    const outcome=await this.managed.probeDetailed(identity,signal);
+    if(!outcome.ok) throw new TwinContractFailure(outcome.failure);
     const account=this.store.currentBinding(identity.ownerAccountId,"dws",identity.generation);
     if(!account.identity || account.identity.organizationId!==identity.organizationId || account.identity.subjectId!==identity.subjectId) throw Error("twin_identity_invalid");
     const claim=this.store.claimTwinSearch(identity.ownerAccountId,identity.generation,query);
@@ -112,7 +125,7 @@ export class ManagedTwinDwsPort implements TwinDwsPort {
       try {claim=this.store.claimTwinSend(frozen.identity.ownerAccountId,frozen.identity.generation,frozen.input,authorized);}
       catch(error) {if(error instanceof TwinSendBusyError) return {status:"not_started_busy"};throw error;}
       const capture=this.store.claimPluginResources(claim); if(!capture?.commandsReady) return {status:"failed",reason:"twin_contract_unavailable"};
-      const argv=["chat","+messages-reply","--conversation-id",frozen.input.conversationId,"--message-id",frozen.input.replyToMessageId,"--text",frozen.input.text,"--idempotency-key",frozen.input.idempotencyKey];
+      const argv=["chat","+messages-reply","--group",frozen.input.conversationId,"--message-id",frozen.input.replyToMessageId,"--content",frozen.input.text,"--idempotency-key",frozen.input.idempotencyKey];
       const launch=await this.managed.host.prepare({userId:frozen.identity.ownerAccountId,pluginId:"dws",generation:frozen.identity.generation,claim,selection:capture.selection,config:{...capture.config},identity:account.identity,purpose:"twin_send",signal,deadline:Date.now()+30_000,argv});
       const result=await this.managed.host.runPrepared(launch,()=>{const intent=this.store.armTwinSend(claim!,frozen.identity.generation);armed=true;return intent;},undefined,1_048_576);
       if(result.cleanup!=="confirmed" || result.authority!=="valid" || result.truncated || result.processStatus!=="completed" || result.returncode!==0) return {status:"unknown",reason:"delivery_unconfirmed"};
