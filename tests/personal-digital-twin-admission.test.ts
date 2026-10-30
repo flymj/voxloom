@@ -51,7 +51,7 @@ test("trusted twin admission retains the real sender and reuses the task after a
   const path = realpathSync(mkdtempSync(join(tmpdir(), "twin-admit-")));
   const identity = { ownerAccountId: "11111111-1111-4111-8111-111111111111", organizationId: "org", subjectId: "owner-subject", generation: 1 };
   const control = PersonalControlStore.open(path, { isUserEnabled: () => true });
-  const service = new PersonalToolsService({ platformRoot: path, isUserEnabled: () => true, resolveAgent: () => ({ revision: 1, catalogRevision: 1, actionIds: ["dws.doc.search"] }) });
+  const service = new PersonalToolsService({ platformRoot: path, isUserEnabled: () => true, nativeCliOwner: () => identity.ownerAccountId, resolveAgent: () => ({ revision: 1, catalogRevision: 1, actionIds: ["dws.doc.search"] }), execution: { paths: resolvePaths(path), executor: { mode: "local", link: () => ({ isLive: () => true } as never), boundaryVerified: () => true } } });
   try {
     connectTwin(control, identity);
     const store = control.digitalTwins();
@@ -59,7 +59,7 @@ test("trusted twin admission retains the real sender and reuses the task after a
     store.saveConfig(identity.ownerAccountId, { agentId: "agent", identity, enabled: true }, 1);
     const [candidate] = store.saveCandidates(identity, [{ conversationId: "room", name: "Room" }], 1000);
     const [selected] = store.selectGroups(identity, [candidate!.id], 1001);
-    const group = store.updateGroup(identity.ownerAccountId, selected!.id, { enabled: true }, 1);
+    const group = store.updateGroup(identity.ownerAccountId, selected!.id, { enabled: true, hostExecutionAuthorized: true }, 1);
     const message = { conversationId: "room", messageId: "m1", senderId: "external-open-id", senderName: "Alice", text: "help" };
     const now = Date.now();
     store.ingest(identity, { type: "message", ...message }, "self", now, 1);
@@ -85,7 +85,7 @@ test("trusted twin admission retains the real sender and reuses the task after a
     const taskId=first.request.requestId,digest=createHash("sha256").update("answer").digest("hex"),source={taskId,runRound:0,sourceSeq:0};
     expect(port.isResultCurrent(taskId,digest)).toBe(false);
     service.runEventLog.appendBatch(taskId,identity.ownerAccountId,true,[{source,event:{kind:"body.commit",outputId:"result",text:"  answer\u0001  "}},{source,event:{kind:"terminal",code:"completed",resultOutputId:"result"}}],"completed");
-    const restarted=new PersonalToolsService({platformRoot:path,isUserEnabled:()=>true,resolveAgent:()=>({revision:1,catalogRevision:1,actionIds:["dws.doc.search"]}),execution:{paths:resolvePaths(path),executor:{link:()=>null,boundaryVerified:()=>true}}});
+    const restarted=new PersonalToolsService({platformRoot:path,isUserEnabled:()=>true,nativeCliOwner:()=>identity.ownerAccountId,resolveAgent:()=>({revision:1,catalogRevision:1,actionIds:["dws.doc.search"]}),execution:{paths:resolvePaths(path),executor:{mode:"local",link:()=>null,boundaryVerified:()=>true}}});
     try {
       const resultPort=restarted.twinAdmissionPort(identity.ownerAccountId,{list:()=>[{ownerAccountId:identity.ownerAccountId,agentId:"agent",revision:1}]});
       expect(await restarted.channelTaskOutcome(identity.ownerAccountId,taskId)).toMatchObject({status:"completed",resultText:"answer"});
@@ -99,7 +99,7 @@ test("trusted twin admission retains the real sender and reuses the task after a
       const draft=await firstDelivery.onTaskResult(taskId,{status:"completed",text:"answer"});
       expect(draft.status).toBe("awaiting_approval");await firstDelivery.drain();await consumer.drain();
       restarted.close();
-      const reopened=new PersonalToolsService({platformRoot:path,isUserEnabled:()=>true,resolveAgent:()=>({revision:1,catalogRevision:1,actionIds:["dws.doc.search"]}),execution:{paths:resolvePaths(path),executor:{link:()=>null,boundaryVerified:()=>true}}});
+      const reopened=new PersonalToolsService({platformRoot:path,isUserEnabled:()=>true,nativeCliOwner:()=>identity.ownerAccountId,resolveAgent:()=>({revision:1,catalogRevision:1,actionIds:["dws.doc.search"]}),execution:{paths:resolvePaths(path),executor:{mode:"local",link:()=>null,boundaryVerified:()=>true}}});
       try {
         const reopenedPort=reopened.twinAdmissionPort(identity.ownerAccountId,{list:()=>[{ownerAccountId:identity.ownerAccountId,agentId:"agent",revision:1}]});
         const reopenedConsumer=new TwinTriggerConsumer(store,identity,reopenedPort);let sends=0;
@@ -125,14 +125,14 @@ test("group context and trigger input are independently bounded with truncation 
   const path = realpathSync(mkdtempSync(join(tmpdir(), "twin-budget-")));
   const identity = { ownerAccountId: "11111111-1111-4111-8111-111111111111", organizationId: "org", subjectId: "subject", generation: 1 };
   const control = PersonalControlStore.open(path, { isUserEnabled: () => true });
-  const service = new PersonalToolsService({ platformRoot: path, isUserEnabled: () => true, resolveAgent: () => ({ revision: 1, catalogRevision: 1, actionIds: ["dws.doc.search"] }) });
+  const service = new PersonalToolsService({ platformRoot: path, isUserEnabled: () => true, nativeCliOwner: () => identity.ownerAccountId, resolveAgent: () => ({ revision: 1, catalogRevision: 1, actionIds: ["dws.doc.search"] }), execution: { paths: resolvePaths(path), executor: { mode: "local", link: () => ({ isLive: () => true } as never), boundaryVerified: () => true } } });
   try {
     connectTwin(control, identity);
     const store = control.digitalTwins(); store.saveConfig(identity.ownerAccountId, { agentId: "agent", identity }, 0);
     store.saveConfig(identity.ownerAccountId, { agentId: "agent", identity, enabled: true }, 1);
     const [candidate] = store.saveCandidates(identity, [{ conversationId: "room", name: "Room" }], 1);
     const [selected] = store.selectGroups(identity, [candidate!.id], 2);
-    const group = store.updateGroup(identity.ownerAccountId, selected!.id, { enabled: true }, 1);
+    const group = store.updateGroup(identity.ownerAccountId, selected!.id, { enabled: true, hostExecutionAuthorized: true }, 1);
     for (let n = 0; n < 30; n++) store.ingest(identity, { type: "message", conversationId: "room", messageId: `m${n}`, senderId: "sender", text: "你".repeat(5000) }, "self", 100);
     const trigger = { type: "message" as const, conversationId: "room", messageId: "trigger", senderId: "sender", text: "问".repeat(10000) };
     store.ingest(identity, trigger, "self", Date.now(), 1); store.ingest(identity, { ...trigger, type: "mention" }, "self", Date.now(), 1);
@@ -158,7 +158,7 @@ test("queued trigger payloads expire after a day and remain deduplicated with a 
     store.saveConfig(identity.ownerAccountId, { agentId: "agent", identity, enabled: true }, 1);
     const [candidate] = store.saveCandidates(identity, [{ conversationId: "room", name: "Room" }], 1000);
     const [group] = store.selectGroups(identity, [candidate!.id], 1001);
-    store.updateGroup(identity.ownerAccountId, group!.id, { enabled: true }, 1);
+    store.updateGroup(identity.ownerAccountId, group!.id, { enabled: true, hostExecutionAuthorized: true }, 1);
     const message = { conversationId: "room", messageId: "m1", senderId: "sender", text: "private payload" };
     store.ingest(identity, { type: "message", ...message }, "self", 2000, 1);
     store.ingest(identity, { type: "mention", ...message }, "self", 2000, 1);
@@ -183,7 +183,7 @@ test("an idle consumer expires pending payloads without another event or claim",
     store.saveConfig(identity.ownerAccountId, { agentId: "agent", identity, enabled: true }, 1);
     const [candidate] = store.saveCandidates(identity, [{ conversationId: "room", name: "Room" }], 1);
     const [selected] = store.selectGroups(identity, [candidate!.id], 2);
-    store.updateGroup(identity.ownerAccountId, selected!.id, { enabled: true }, 1);
+    store.updateGroup(identity.ownerAccountId, selected!.id, { enabled: true, hostExecutionAuthorized: true }, 1);
     const event = { conversationId: "room", messageId: "m1", senderId: "sender", text: "payload" };
     const queuedAt = Date.now() - 86_400_000 + 100;
     store.ingest(identity, { type: "message", ...event }, "self", queuedAt, 1); store.ingest(identity, { type: "mention", ...event }, "self", queuedAt, 1);
@@ -209,7 +209,7 @@ test("settling a trigger erases its queue payload but retains the bounded group 
     store.saveConfig(identity.ownerAccountId, { agentId: "agent", identity, enabled: true }, 1);
     const [candidate] = store.saveCandidates(identity, [{ conversationId: "room", name: "Room" }], 1);
     const [group] = store.selectGroups(identity, [candidate!.id], 2);
-    store.updateGroup(identity.ownerAccountId, group!.id, { enabled: true }, 1);
+    store.updateGroup(identity.ownerAccountId, group!.id, { enabled: true, hostExecutionAuthorized: true }, 1);
     const event = { conversationId: "room", messageId: "m1", senderId: "sender", text: "visible group message" };
     store.ingest(identity, { type: "message", ...event }, "self", 100, 1);
     store.ingest(identity, { type: "mention", ...event }, "self", 100, 1);
@@ -230,7 +230,7 @@ test("a claimed trigger blocks another claim in its group until the first finish
     store.saveConfig(identity.ownerAccountId, { agentId: "agent", identity, enabled: true }, 1);
     const [candidate] = store.saveCandidates(identity, [{ conversationId: "room", name: "Room" }], 1);
     const [group] = store.selectGroups(identity, [candidate!.id], 2);
-    store.updateGroup(identity.ownerAccountId, group!.id, { enabled: true }, 1);
+    store.updateGroup(identity.ownerAccountId, group!.id, { enabled: true, hostExecutionAuthorized: true }, 1);
     for (const id of ["m1", "m2"]) {
       const event = { conversationId: "room", messageId: id, senderId: "sender", text: id };
       store.ingest(identity, { type: "message", ...event }, "self", 100, 1);
@@ -261,7 +261,7 @@ test("a pending run in one group does not block a different selected group", () 
     store.saveConfig(identity.ownerAccountId, { agentId: "agent", identity, enabled: true }, 1);
     const candidates = store.saveCandidates(identity, [{ conversationId: "a", name: "A" }, { conversationId: "b", name: "B" }], 1);
     const groups = store.selectGroups(identity, candidates.map(item => item.id), 2);
-    for (const group of groups) store.updateGroup(identity.ownerAccountId, group.id, { enabled: true }, 1);
+    for (const group of groups) store.updateGroup(identity.ownerAccountId, group.id, { enabled: true, hostExecutionAuthorized: true }, 1);
     for (const conversationId of ["a", "b"]) {
       const event = { conversationId, messageId: "m1", senderId: "sender", text: "question" };
       store.ingest(identity, { type: "message", ...event }, "self", 100, 1);
@@ -282,7 +282,7 @@ test("a reauthorized identity waits for the old task in the same organization an
     store.saveConfig(identity.ownerAccountId, { agentId: "agent", identity, enabled: true }, 1);
     const [candidate] = store.saveCandidates(identity, [{ conversationId: "room", name: "Room" }], 1);
     const [group] = store.selectGroups(identity, [candidate!.id], 2);
-    store.updateGroup(identity.ownerAccountId, group!.id, { enabled: true }, 1);
+    store.updateGroup(identity.ownerAccountId, group!.id, { enabled: true, hostExecutionAuthorized: true }, 1);
     const event = { conversationId: "room", messageId: "m1", senderId: "sender", text: "question" };
     store.ingest(identity, { type: "message", ...event }, "self", 100, 1); store.ingest(identity, { type: "mention", ...event }, "self", 100, 1);
     const claim = store.claimTrigger(identity, 101, 1000)!;
@@ -293,7 +293,7 @@ test("a reauthorized identity waits for the old task in the same organization an
     expect((store as any).activeForOwner(identity.ownerAccountId)).toMatchObject([{ identity, taskId: "task-1", conversationId: "room" }]);
     const [candidate2] = store.saveCandidates(rebound, [{ conversationId: "room", name: "Room" }], 200);
     const [group2] = store.selectGroups(rebound, [candidate2!.id], 201);
-    store.updateGroup(identity.ownerAccountId, group2!.id, { enabled: true }, 1);
+    store.updateGroup(identity.ownerAccountId, group2!.id, { enabled: true, hostExecutionAuthorized: true }, 1);
     store.saveConfig(identity.ownerAccountId, { agentId: "agent", identity: rebound, enabled: true }, 3);
     store.ingest(rebound, { type: "message", ...event, messageId: "m2" }, "self", 202, 1);
     store.ingest(rebound, { type: "mention", ...event, messageId: "m2" }, "self", 202, 1);
@@ -311,7 +311,7 @@ test("the same conversation string in another organization is not blocked by an 
     const store = control.digitalTwins(); store.saveConfig(identity.ownerAccountId, { agentId: "agent", identity }, 0);
     store.saveConfig(identity.ownerAccountId, { agentId: "agent", identity, enabled: true }, 1);
     const [candidate] = store.saveCandidates(identity, [{ conversationId: "room", name: "Room" }], 1);
-    const [group] = store.selectGroups(identity, [candidate!.id], 2); store.updateGroup(identity.ownerAccountId, group!.id, { enabled: true }, 1);
+    const [group] = store.selectGroups(identity, [candidate!.id], 2); store.updateGroup(identity.ownerAccountId, group!.id, { enabled: true, hostExecutionAuthorized: true }, 1);
     const event = { conversationId: "room", messageId: "m1", senderId: "sender", text: "question" };
     store.ingest(identity, { type: "message", ...event }, "self", 100, 1); store.ingest(identity, { type: "mention", ...event }, "self", 100, 1);
     const claim = store.claimTrigger(identity, 101, 1000)!;
@@ -319,7 +319,7 @@ test("the same conversation string in another organization is not blocked by an 
     const other = { ...identity, organizationId: "org-b", generation: 2 };
     store.saveConfig(identity.ownerAccountId, { agentId: "agent", identity: other }, 2);
     const [candidate2] = store.saveCandidates(other, [{ conversationId: "room", name: "Room" }], 200);
-    const [group2] = store.selectGroups(other, [candidate2!.id], 201); store.updateGroup(identity.ownerAccountId, group2!.id, { enabled: true }, 1);
+    const [group2] = store.selectGroups(other, [candidate2!.id], 201); store.updateGroup(identity.ownerAccountId, group2!.id, { enabled: true, hostExecutionAuthorized: true }, 1);
     store.saveConfig(identity.ownerAccountId, { agentId: "agent", identity: other, enabled: true }, 3);
     store.ingest(other, { type: "message", ...event, messageId: "m2" }, "self", 202, 1); store.ingest(other, { type: "mention", ...event, messageId: "m2" }, "self", 202, 1);
     expect(store.claimTrigger(other, 203, 1000)?.record.messageId).toBe("m2");
@@ -334,7 +334,7 @@ test("recent context never crosses selected groups or accepts an unselected priv
     const store = control.digitalTwins(); store.saveConfig(identity.ownerAccountId, { agentId: "agent", identity }, 0);
     store.saveConfig(identity.ownerAccountId, { agentId: "agent", identity, enabled: true }, 1);
     const candidates = store.saveCandidates(identity, [{ conversationId: "a", name: "A" }, { conversationId: "b", name: "B" }], 1);
-    for (const group of store.selectGroups(identity, candidates.map(item => item.id), 2)) store.updateGroup(identity.ownerAccountId, group.id, { enabled: true }, 1);
+    for (const group of store.selectGroups(identity, candidates.map(item => item.id), 2)) store.updateGroup(identity.ownerAccountId, group.id, { enabled: true, hostExecutionAuthorized: true }, 1);
     for (const [conversationId, text] of [["a", "A-only"], ["b", "B-only"], ["private", "DM-secret"]]) {
       store.ingest(identity, { type: "message", conversationId: conversationId!, messageId: "m1", senderId: "sender", text: text! }, "self", 100, 1);
     }
@@ -354,7 +354,7 @@ test("consumer persists admission before settlement and restores active work for
     store.saveConfig(identity.ownerAccountId, { agentId: "agent", identity, enabled: true }, 1);
     const [candidate] = store.saveCandidates(identity, [{ conversationId: "room", name: "Room" }], 1);
     const [selected] = store.selectGroups(identity, [candidate!.id], 2);
-    store.updateGroup(identity.ownerAccountId, selected!.id, { enabled: true }, 1);
+    store.updateGroup(identity.ownerAccountId, selected!.id, { enabled: true, hostExecutionAuthorized: true }, 1);
     const event = { conversationId: "room", messageId: "m1", senderId: "sender", text: "question" };
     store.ingest(identity, { type: "message", ...event }, "self", 100, 1);
     store.ingest(identity, { type: "mention", ...event }, "self", 100, 1);
@@ -387,7 +387,7 @@ test("drain fences new calls and joins in-flight admission, result acknowledgeme
     const control = PersonalControlStore.open(path, { isUserEnabled: () => true });
     try {
       const store = control.digitalTwins(); store.saveConfig(identity.ownerAccountId, { agentId: "agent", identity }, 0); store.saveConfig(identity.ownerAccountId, { agentId: "agent", identity, enabled: true }, 1);
-      const [candidate] = store.saveCandidates(identity, [{ conversationId: "room", name: "Room" }], 1); const [selected] = store.selectGroups(identity, [candidate!.id], 2); store.updateGroup(identity.ownerAccountId, selected!.id, { enabled: true }, 1);
+      const [candidate] = store.saveCandidates(identity, [{ conversationId: "room", name: "Room" }], 1); const [selected] = store.selectGroups(identity, [candidate!.id], 2); store.updateGroup(identity.ownerAccountId, selected!.id, { enabled: true, hostExecutionAuthorized: true }, 1);
       const event = { conversationId: "room", messageId: "m1", senderId: "sender", text: "question" };
       store.ingest(identity, { type: "message", ...event }, "self", 100, 1); store.ingest(identity, { type: "mention", ...event }, "self", 100, 1);
       let release!: () => void, entered!: () => void;
@@ -421,7 +421,7 @@ test("consumer reuses the actual persisted task after a crash between admission 
   const path = realpathSync(mkdtempSync(join(tmpdir(), "twin-consumer-replay-")));
   const identity = { ownerAccountId: "11111111-1111-4111-8111-111111111111", organizationId: "org", subjectId: "subject", generation: 1 };
   const control = PersonalControlStore.open(path, { isUserEnabled: () => true });
-  const service = new PersonalToolsService({ platformRoot: path, isUserEnabled: () => true, resolveAgent: () => ({ revision: 1, catalogRevision: 1, actionIds: ["dws.doc.search"] }) });
+  const service = new PersonalToolsService({ platformRoot: path, isUserEnabled: () => true, nativeCliOwner: () => identity.ownerAccountId, resolveAgent: () => ({ revision: 1, catalogRevision: 1, actionIds: ["dws.doc.search"] }), execution: { paths: resolvePaths(path), executor: { mode: "local", link: () => ({ isLive: () => true } as never), boundaryVerified: () => true } } });
   try {
     connectTwin(control, identity);
     const store = control.digitalTwins();
@@ -429,7 +429,7 @@ test("consumer reuses the actual persisted task after a crash between admission 
     store.saveConfig(identity.ownerAccountId, { agentId: "agent", identity, enabled: true }, 1);
     const [candidate] = store.saveCandidates(identity, [{ conversationId: "room", name: "Room" }], 1);
     const [selected] = store.selectGroups(identity, [candidate!.id], 2);
-    const group = store.updateGroup(identity.ownerAccountId, selected!.id, { enabled: true }, 1);
+    const group = store.updateGroup(identity.ownerAccountId, selected!.id, { enabled: true, hostExecutionAuthorized: true }, 1);
     const event = { conversationId: "room", messageId: "m1", senderId: "sender", text: "question" };
     const now = Date.now();
     store.ingest(identity, { type: "message", ...event }, "self", now, 1);
@@ -456,18 +456,19 @@ test("configuration changed by the final resolver callback rolls back admission 
   const identity = { ownerAccountId: "11111111-1111-4111-8111-111111111111", organizationId: "org", subjectId: "subject", generation: 1 };
   const control = PersonalControlStore.open(path, { isUserEnabled: () => true });
   let calls = 0, invalidate = () => {};
-  const service = new PersonalToolsService({ platformRoot: path, isUserEnabled: () => true, resolveAgent: () => { if (++calls === 2) invalidate(); return { revision: 1, catalogRevision: 1, actionIds: ["dws.doc.search"] }; } });
+  const service = new PersonalToolsService({ platformRoot: path, isUserEnabled: () => true, nativeCliOwner: () => identity.ownerAccountId, resolveAgent: () => { if (++calls === 2) invalidate(); return { revision: 1, catalogRevision: 1, actionIds: ["dws.doc.search"] }; }, execution: { paths: resolvePaths(path), executor: { mode: "local", link: () => ({ isLive: () => true } as never), boundaryVerified: () => true } } });
   try {
     connectTwin(control, identity);
     const store = control.digitalTwins(); store.saveConfig(identity.ownerAccountId, { agentId: "agent", identity }, 0);
     store.saveConfig(identity.ownerAccountId, { agentId: "agent", identity, enabled: true }, 1);
     const [candidate] = store.saveCandidates(identity, [{ conversationId: "room", name: "Room" }], 1);
     const [selected] = store.selectGroups(identity, [candidate!.id], 2);
-    const group = store.updateGroup(identity.ownerAccountId, selected!.id, { enabled: true }, 1);
+    const group = store.updateGroup(identity.ownerAccountId, selected!.id, { enabled: true, hostExecutionAuthorized: true }, 1);
     const event = { conversationId: "room", messageId: "m1", senderId: "sender", text: "question" };
     const now = Date.now(); store.ingest(identity, { type: "message", ...event }, "self", now, 1); store.ingest(identity, { type: "mention", ...event }, "self", now, 1);
     invalidate = () => { store.updateGroup(identity.ownerAccountId, group.id, { enabled: false }, group.revision); };
     await expect(service.admitDigitalTwinTask({ group, trigger: store.pendingTriggers(identity)[0]!, agent: { ownerAccountId: identity.ownerAccountId, agentId: "agent", revision: 1 } })).rejects.toThrow();
+    expect(calls).toBeGreaterThanOrEqual(2);
     expect(await service.tasks(identity.ownerAccountId, 20)).toEqual([]);
     expect(store.activeForOwner(identity.ownerAccountId)).toEqual([]);
   } finally { service.close(); control.close(); removeBuiltinFixture(path); }
@@ -477,14 +478,14 @@ test("revoked unstarted task produces only a cancellation acknowledgement and th
   const path = realpathSync(mkdtempSync(join(tmpdir(), "twin-cancel-ack-")));
   const identity = { ownerAccountId: "11111111-1111-4111-8111-111111111111", organizationId: "org", subjectId: "subject", generation: 1 };
   const control = PersonalControlStore.open(path, { isUserEnabled: () => true });
-  const service = new PersonalToolsService({ platformRoot: path, isUserEnabled: () => true, resolveAgent: () => ({ revision: 1, catalogRevision: 1, actionIds: ["dws.doc.search"] }) });
+  const service = new PersonalToolsService({ platformRoot: path, isUserEnabled: () => true, nativeCliOwner: () => identity.ownerAccountId, resolveAgent: () => ({ revision: 1, catalogRevision: 1, actionIds: ["dws.doc.search"] }), execution: { paths: resolvePaths(path), executor: { mode: "local", link: () => ({ isLive: () => true } as never), boundaryVerified: () => true } } });
   try {
     connectTwin(control, identity);
     const store = control.digitalTwins(); store.saveConfig(identity.ownerAccountId, { agentId: "agent", identity }, 0);
     store.saveConfig(identity.ownerAccountId, { agentId: "agent", identity, enabled: true }, 1);
     const [candidate] = store.saveCandidates(identity, [{ conversationId: "room", name: "Room" }], 1);
     const [selected] = store.selectGroups(identity, [candidate!.id], 2);
-    const group = store.updateGroup(identity.ownerAccountId, selected!.id, { enabled: true }, 1);
+    const group = store.updateGroup(identity.ownerAccountId, selected!.id, { enabled: true, hostExecutionAuthorized: true }, 1);
     const event = { conversationId: "room", messageId: "m1", senderId: "sender", text: "question" };
     const now = Date.now();
     store.ingest(identity, { type: "message", ...event }, "self", now, 1); store.ingest(identity, { type: "mention", ...event }, "self", now, 1);
@@ -503,14 +504,14 @@ test("trigger admission refuses a changed Agent revision and missing captured re
   const path = realpathSync(mkdtempSync(join(tmpdir(), "twin-agent-revision-")));
   const identity = { ownerAccountId: "11111111-1111-4111-8111-111111111111", organizationId: "org", subjectId: "subject", generation: 1 };
   const control = PersonalControlStore.open(path, { isUserEnabled: () => true });
-  const service = new PersonalToolsService({ platformRoot: path, isUserEnabled: () => true, resolveAgent: () => ({ revision: 1, catalogRevision: 1, actionIds: ["dws.doc.search"] }) });
+  const service = new PersonalToolsService({ platformRoot: path, isUserEnabled: () => true, nativeCliOwner: () => identity.ownerAccountId, resolveAgent: () => ({ revision: 1, catalogRevision: 1, actionIds: ["dws.doc.search"] }), execution: { paths: resolvePaths(path), executor: { mode: "local", link: () => ({ isLive: () => true } as never), boundaryVerified: () => true } } });
   try {
     connectTwin(control, identity);
     const store = control.digitalTwins(); store.saveConfig(identity.ownerAccountId, { agentId: "agent", identity }, 0);
     store.saveConfig(identity.ownerAccountId, { agentId: "agent", identity, enabled: true }, 1);
     const [candidate] = store.saveCandidates(identity, [{ conversationId: "room", name: "Room" }], 1);
     const [selected] = store.selectGroups(identity, [candidate!.id], 2);
-    const group = store.updateGroup(identity.ownerAccountId, selected!.id, { enabled: true }, 1);
+    const group = store.updateGroup(identity.ownerAccountId, selected!.id, { enabled: true, hostExecutionAuthorized: true }, 1);
     const event = { conversationId: "room", messageId: "m1", senderId: "sender", text: "question" };
     const now = Date.now();
     store.ingest(identity, { type: "message", ...event }, "self", now, 1);
@@ -537,13 +538,13 @@ test("a configured identity without a connected matching DWS generation cannot a
   const path = realpathSync(mkdtempSync(join(tmpdir(), "twin-identity-missing-")));
   const identity = { ownerAccountId: "11111111-1111-4111-8111-111111111111", organizationId: "org", subjectId: "subject", generation: 1 };
   const control = PersonalControlStore.open(path, { isUserEnabled: () => true });
-  const service = new PersonalToolsService({ platformRoot: path, isUserEnabled: () => true, resolveAgent: () => ({ revision: 1, catalogRevision: 1, actionIds: ["dws.doc.search"] }) });
+  const service = new PersonalToolsService({ platformRoot: path, isUserEnabled: () => true, nativeCliOwner: () => identity.ownerAccountId, resolveAgent: () => ({ revision: 1, catalogRevision: 1, actionIds: ["dws.doc.search"] }), execution: { paths: resolvePaths(path), executor: { mode: "local", link: () => ({ isLive: () => true } as never), boundaryVerified: () => true } } });
   try {
     const store = control.digitalTwins(); store.saveConfig(identity.ownerAccountId, { agentId: "agent", identity }, 0);
     store.saveConfig(identity.ownerAccountId, { agentId: "agent", identity, enabled: true }, 1);
     const [candidate] = store.saveCandidates(identity, [{ conversationId: "room", name: "Room" }], 1);
     const [selected] = store.selectGroups(identity, [candidate!.id], 2);
-    const group = store.updateGroup(identity.ownerAccountId, selected!.id, { enabled: true }, 1);
+    const group = store.updateGroup(identity.ownerAccountId, selected!.id, { enabled: true, hostExecutionAuthorized: true }, 1);
     const event = { conversationId: "room", messageId: "m1", senderId: "sender", text: "question" };
     store.ingest(identity, { type: "message", ...event }, "self", 100, 1); store.ingest(identity, { type: "mention", ...event }, "self", 100, 1);
     await expect(service.admitDigitalTwinTask({ group, trigger: store.pendingTriggers(identity)[0]!, agent: { ownerAccountId: identity.ownerAccountId, agentId: "agent", revision: 1 } })).rejects.toThrow();
@@ -587,7 +588,7 @@ test("overflow and group disable erase pending payloads and retain reasons acros
     store.saveConfig(identity.ownerAccountId, { agentId: "agent", identity, enabled: true }, 1);
     const [candidate] = store.saveCandidates(identity, [{ conversationId: "room", name: "Room" }], 1000);
     const [group] = store.selectGroups(identity, [candidate!.id], 1001);
-    store.updateGroup(identity.ownerAccountId, group!.id, { enabled: true }, 1);
+    store.updateGroup(identity.ownerAccountId, group!.id, { enabled: true, hostExecutionAuthorized: true }, 1);
     for (let n = 0; n < 501; n++) {
       const record = { conversationId: "room", messageId: `m${n}`, senderId: "sender", text: "body" };
       store.ingest(identity, { type: "message", ...record }, "self", 2000, 1);
@@ -611,7 +612,7 @@ test("changing group reply mode cancels pending work instead of silently changin
     store.saveConfig(identity.ownerAccountId, { agentId: "agent", identity, enabled: true }, 1);
     const [candidate] = store.saveCandidates(identity, [{ conversationId: "room", name: "Room" }], 1);
     const [selected] = store.selectGroups(identity, [candidate!.id], 2);
-    const group = store.updateGroup(identity.ownerAccountId, selected!.id, { enabled: true }, 1);
+    const group = store.updateGroup(identity.ownerAccountId, selected!.id, { enabled: true, hostExecutionAuthorized: true }, 1);
     const event = { conversationId: "room", messageId: "m1", senderId: "sender", text: "question" };
     store.ingest(identity, { type: "message", ...event }, "self", 100, 1); store.ingest(identity, { type: "mention", ...event }, "self", 100, 1);
     store.updateGroup(identity.ownerAccountId, group.id, { replyMode: "automatic" }, group.revision);
