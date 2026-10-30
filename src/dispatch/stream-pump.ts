@@ -147,6 +147,7 @@ export function buildCardPayload(input: {
 interface InflightSend {
   version: number;
   startedAt: number;
+  timeoutMs: number;
   terminal: boolean;
 }
 
@@ -268,7 +269,7 @@ export class StreamDeliveryPump {
         this.#inflight.delete(streamId);
         this.#created.add(streamId);
         this.#retries.delete(streamId);
-      } else if (now - inflight.startedAt > this.#updateTimeoutMs) {
+      } else if (now - inflight.startedAt > inflight.timeoutMs) {
         void this.#staleTimeout(streamId, inflight, record);
       }
       return;
@@ -301,7 +302,7 @@ export class StreamDeliveryPump {
     const gen = (this.#generation.get(streamId) ?? 0) + 1;
     this.#generation.set(streamId, gen);
     this.#lastAttempt.set(streamId, now);
-    this.#inflight.set(streamId, { version: claim.version, startedAt: now, terminal: claim.terminal });
+    this.#inflight.set(streamId, { version: claim.version, startedAt: now, timeoutMs: this.#updateTimeoutMs, terminal: claim.terminal });
     if (!preview && record.conversationKind === "direct" && record.targetKind !== "robot" && this.#send.streamingMaxChars !== undefined) {
       void this.#send.streamingMaxChars(streamId, record.connectionId).then(maxChars => {
         if (this.#generation.get(streamId) !== gen || !this.#inflight.has(streamId)) return;
@@ -320,6 +321,12 @@ export class StreamDeliveryPump {
     const streamId = record.streamId;
     const card = content === null ? this.#cardContent(record, claim, facts, blocked, maxChars) : null;
     const text = content ?? card!.text;
+    const inflight = this.#inflight.get(streamId);
+    if (inflight && !preview && maxChars !== undefined && Number.isSafeInteger(maxChars) && maxChars > 1 && text.length > maxChars) {
+      // A long snapshot uses serial bounded requests. Allow each chunk the
+      // ordinary send budget, including a UTF-16 boundary losing one code unit.
+      inflight.timeoutMs = this.#updateTimeoutMs * Math.ceil(text.length / (maxChars - 1));
+    }
     const hasReply = card?.hasReply ?? false;
     if (preview) { this.#lastPreview.set(streamId, text); this.#lastUpdateAt.set(streamId, now); }
     if (!created) {

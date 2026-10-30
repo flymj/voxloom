@@ -5,6 +5,7 @@ import { accountFailure, accountJson, readAccountJson } from "./http.ts";
 import type { AgentCatalog, CatalogRow } from "./agent-catalog.ts";
 import type { AccountWorkerPool } from "./worker-manager.ts";
 import { readThroughWorker, platformReadTarget } from "./platform-reads.ts";
+import { readPlatformTaskTrace } from "./platform-task-trace.ts";
 import { GROUP_AGENT_LIMIT, type AccountGroup, type AgentGrantRef } from "./store.ts";
 
 const groupCreateSchema = z.object({
@@ -31,6 +32,8 @@ export async function handleAccountAdminRequest(
   try {
     const accounts = registry.accounts();
     const catalog = options.catalog;
+    const taskTrace = path.match(/^\/api\/admin\/v1\/platform\/tasks\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\/trace$/u);
+    if (taskTrace) return readPlatformTaskTrace(request, options.paths?.root, taskTrace[1]!);
     /** Grants resolved through the catalog; an Agent that no longer exists stays visible as `missing` so the operator can drop it. */
     const grantRows = (refs: AgentGrantRef[]): Array<CatalogRow | (AgentGrantRef & { missing: true })> =>
       refs.map((ref) => catalog?.get(ref) ?? { ...ref, missing: true as const });

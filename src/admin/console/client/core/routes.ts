@@ -138,6 +138,8 @@ const sameWorkspaceView = (hash: string, root: "tasks", views: Record<string, Op
 };
 /** Operator audience: new roots, plus the deterministic mapping of every old operator spelling (spec §4.6). */
 function parseOperatorRoute(hash: string): Route {
+  const task = /^#tasks\/([^/?#]+)(\/collab)?$/.exec(hash);
+  if (task && privateTaskId.test(task[1]!)) return { page: "task", id: task[1]!, ...(task[2] ? { tab: "collab" as const } : {}) };
   if (hash === "#agents" || hash === "#access/agents") return { page: "list", selected: null };
   if (hash === "" || hash === "#") return operatorTarget("health", "exceptions");
   // 协作团队 keeps `#teams[/id]` as its canonical spelling: the page navigates by it.

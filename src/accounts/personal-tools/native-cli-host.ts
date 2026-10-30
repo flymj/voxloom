@@ -5,7 +5,7 @@ import type { PersonalProviderClaim } from './model.ts';
 import type { DwsInflightRegistry } from './dws-inflight.ts';
 import type { DwsProviderRuntime } from './provider-runtime.ts';
 import type { NativeAccountRuntime } from './native-account-runtime.ts';
-import { isNativeCliDeploymentGapReason, NATIVE_CLI_FORBIDDEN_ARG, NATIVE_CLI_MAX_ARGV_COUNT, NATIVE_CLI_MAX_JOINED_ARGV_BYTES, NATIVE_CLI_MAX_OUTPUT_BYTES, joinedArgvBytes, nativeCliArgTooLong, type NativeCliName, type NativeCliStatus, type NativeCliWireResult } from '../../executor/native-cli-contract.ts';
+import { isNativeCliDeploymentGapReason, NATIVE_CLI_FORBIDDEN_ARG, NATIVE_CLI_MAX_ARGV_COUNT, NATIVE_CLI_MAX_JOINED_ARGV_BYTES, NATIVE_CLI_MAX_OUTPUT_BYTES, joinedArgvBytes, nativeCliArgTooLong, nativeCliArgSizeRefusal, type NativeCliName, type NativeCliStatus, type NativeCliWireResult } from '../../executor/native-cli-contract.ts';
 export type { NativeCliName, NativeCliStatus };
 /** The wire contract's result shape is the host outcome: one definition, four consumers. */
 export type NativeCliOutcome = NativeCliWireResult;
@@ -73,6 +73,8 @@ export function createNativeCliHost(options: NativeCliHostOptions): {
             const authorized = () => { try { return input.authorize?.() !== false; } catch { return false; } };
             if (!authorized()) return refused("personal_shared_scope_required");
             if (input.stdinBase64!==undefined && !validNativeCliStdin(input.stdinBase64)) return refused("native_cli_stdin_invalid");
+            const sizeRefusal = Array.isArray(input.argv) ? nativeCliArgSizeRefusal(input.argv) : null;
+            if (sizeRefusal !== null) return { ...refused(sizeRefusal.reason), stderr: sizeRefusal.message };
             if (!validArgv(input.argv) && !(input.bindingId!==undefined && input.argv.length===0))
                 return refused('native_cli_arg_forbidden');
             if (input.signal.aborted)

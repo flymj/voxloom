@@ -15,6 +15,25 @@ async function operator(hash: string, extra?: (path: string, init: any) => Promi
 }
 
 describe("operator shell", () => {
+  test("a group task deep link restores the operator's read-only trace without entering personal APIs", async () => {
+    const taskId = "8cf9ccdc-2024-4b96-a681-e79d7bfbb7f8", hash = "#tasks/" + taskId;
+    const h = await harness({ hash, stored: { "voxloom.console.token": "fixture-operator", "voxloom.console.auth-mode": "operator" }, transport: path => Promise.resolve(
+      path.endsWith("/session") ? Response.json({ operator: true, user: null })
+      : path.includes("/platform/tasks/" + taskId + "/trace") ? Response.json({ taskId, steps: [{ seq: 1, at: 1, origin: "host", kind: "task.finished", level: "info", title: "流水线诊断已完成", detail: { text: "共享 A1 调用成功" } }], nextAfter: 1, hasMore: false, total: 1 })
+      : emptyRead(path)) });
+    await tick(); await tick(); await tick();
+    expect(h.location.hash).toBe(hash);
+    expect(h.root.textContent).toContain("任务执行过程");
+    expect(h.root.textContent).toContain("流水线诊断已完成");
+    expect(h.root.textContent).toContain("平台操作者只读");
+    expect(h.root.textContent).not.toContain("仅本人可见");
+    expect(primary(h).querySelectorAll("button").find((b: any) => b.className.includes("active"))?.textContent).toContain("运行与健康");
+    expect(h.calls.some(c => c.path.includes("/platform/tasks/" + taskId + "/trace"))).toBe(true);
+    expect(h.calls.some(c => c.path.includes("/personal/"))).toBe(false);
+    expect(h.calls.filter(c => c.init.method && c.init.method !== "GET")).toEqual([]);
+    h.button("返回运行与健康").click(); await tick(); await tick();
+    expect(h.location.hash).toBe("#health");
+  });
   test.each(["#rooms", "#rooms/inbox", "#health", "#health/runs", "#access/agents"])("restoring an operator session preserves the direct link %s", async hash => {
     const h = await harness({ hash, stored: { "voxloom.console.token": "fixture-operator", "voxloom.console.auth-mode": "operator" }, transport: path => path.endsWith("/session") ? Promise.resolve(Response.json({ operator: true, user: null })) : Promise.resolve(emptyRead(path)) });
     await tick(); await tick();

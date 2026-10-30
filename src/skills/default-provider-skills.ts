@@ -1,5 +1,6 @@
 import { lstatSync } from "node:fs";
 import { join } from "node:path";
+import { NATIVE_CLI_MAX_ARG_BYTES } from "../executor/native-cli-contract.ts";
 
 export const DWS_SKILL_VERSION = "v1.0.58";
 export const A1_SKILL_VERSION = "0.64.0";
@@ -38,6 +39,8 @@ export const NATIVE_CLI_EXECUTOR_GUIDANCE =
   "For original builtin compatibility, a1/acode use a1, DWS uses dws, and GitHub uses gh; availability still depends on the captured installation, account and host route. " +
   "Do not invoke auth login/logout or request tokens inside a task. Report command refusals accurately; never bypass them through ambient PATH, another account or legacy business wrappers. " +
   "Confirmation and identity overrides (--yes/-y/--profile/--config) are refused; retry without them. " +
+  `Each command argument is limited to ${NATIVE_CLI_MAX_ARG_BYTES} UTF-8 bytes, not characters. native_cli_arg_too_large means no command was executed: shorten the content or use a documented stdin/file input; never retry the same oversized argument. ` +
+  "Do not infer missing authorization or confirmation from a generic plugin_command_refused. A successful or pending send must not be repeated: check its delivery receipt; an unknown delivery state is not proof of failure. " +
   "Documentation alone grants no account or execution authority.";
 
 function isDir(path: string): boolean {

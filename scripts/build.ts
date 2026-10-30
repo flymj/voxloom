@@ -12,6 +12,7 @@ import { createHash } from "node:crypto";
 import { ALL, parseFeatures } from "../src/config/features.ts";
 import { checkConsoleBundle } from "./build-console.ts";
 import { checkWorkbenchImeBundle } from "./build-workbench-ime.ts";
+import { checkWorkbenchMarkdownBundle } from "./build-workbench-markdown.ts";
 
 import {
   embeddedBinaryPaths,
@@ -21,6 +22,7 @@ import {
 
 await checkConsoleBundle(resolve(import.meta.dir, ".."));
 await checkWorkbenchImeBundle(resolve(import.meta.dir, ".."));
+await checkWorkbenchMarkdownBundle(resolve(import.meta.dir, ".."));
 
 const bunBuildArtifact = /^\..+\.bun-build$/;
 const artifactsBeforeBuild = new Set(

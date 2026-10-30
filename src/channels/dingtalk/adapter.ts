@@ -498,12 +498,33 @@ function rememberTaskStreamValue<T>(cache: Map<string, T>, key: string, value: T
   while (cache.size > 128) cache.delete(cache.keys().next().value!);
 }
 
-function mergeTaskContent(previous: string | null, input: StreamUpdate, maxChars: number): string {
-  const merged = previous === null || input.full ? input.content : previous + input.content;
-  if (merged.length > maxChars) {
-    throw new ChannelSendError("permanent", "DingTalk task card content exceeds the verified streaming limit", "robot_content_rejected");
+function mergeTaskContent(previous: string | null, input: StreamUpdate): string {
+  return previous === null || input.full ? input.content : previous + input.content;
+}
+
+/** The verified limit bounds each streaming request, not the accumulated answer. */
+function taskContentChunks(content: string, maxChars?: number): string[] {
+  if (maxChars === undefined) return [content];
+  if (!Number.isSafeInteger(maxChars) || maxChars <= 0) {
+    throw new ChannelSendError("permanent", "DingTalk task card streaming limit is invalid", "robot_content_rejected");
   }
-  return merged;
+  const chunks: string[] = [];
+  for (let offset = 0; offset < content.length;) {
+    let end = Math.min(offset + maxChars, content.length);
+    // Do not split a surrogate pair between JSON requests.
+    if (end < content.length && /[\uD800-\uDBFF]/u.test(content[end - 1]!) && /[\uDC00-\uDFFF]/u.test(content[end]!)) end -= 1;
+    if (end === offset) throw new ChannelSendError("permanent", "DingTalk task card streaming limit cannot fit a character", "robot_content_rejected");
+    chunks.push(content.slice(offset, end));
+    offset = end;
+  }
+  return chunks.length === 0 ? [""] : chunks;
+}
+
+function taskChunkOperationId(operationId: string, full: boolean, chunks: readonly string[], index: number): string {
+  // A lost append base retries as a full snapshot. Its wire payload must not
+  // reuse an ID that the provider already acknowledged for an earlier delta.
+  const hex = createHash("sha256").update(JSON.stringify([operationId, full, chunks, index])).digest("hex");
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-4${hex.slice(13, 16)}-8${hex.slice(17, 20)}-${hex.slice(20, 32)}`;
 }
 
 export class DingTalkAdapter implements ChannelAdapter {
@@ -536,7 +557,7 @@ export class DingTalkAdapter implements ChannelAdapter {
   // Only acknowledged provider snapshots are a safe base for incremental updates.
   readonly #taskContent = new Map<string, string>();
   readonly #taskProgress = new Map<string, string>();
-  readonly #taskAttempt = new Map<string, { operationId: string; snapshot: string; content: string; full: boolean }>();
+  readonly #taskAttempt = new Map<string, { operationId: string; snapshot: string; chunks: string[]; full: boolean; nextChunk: number }>();
   readonly #taskCardVerdict: TaskCardVerdict | null;
   readonly #streams: TaskStreamReceiptStore | null;
 
@@ -1095,7 +1116,7 @@ export class DingTalkAdapter implements ChannelAdapter {
     ) {
       this.#taskPending.set(streamKey, {
         ...input,
-        content: mergeTaskContent(previous, input, policy.maxUpdateChars),
+        content: mergeTaskContent(previous, input),
       });
       return;
     }
@@ -1103,7 +1124,7 @@ export class DingTalkAdapter implements ChannelAdapter {
     this.#taskPending.delete(streamKey);
     const content = policy === null
       ? input.content
-      : mergeTaskContent(previous, input, policy.maxUpdateChars);
+      : mergeTaskContent(previous, input);
     const accessToken = await this.#accessToken(input.connectionId, state);
     await this.#withStreamLock(streamKey, async () => {
       this.#assertSameConnection(input.connectionId, state);
@@ -1128,23 +1149,31 @@ export class DingTalkAdapter implements ChannelAdapter {
       const previousAttempt = this.#taskAttempt.get(streamKey);
       const attempt = input.full && previousAttempt?.operationId === input.operationId && previousAttempt.snapshot === content
         ? previousAttempt
-        : { operationId: input.operationId, snapshot: content, content: append ? content.slice(acknowledged.length) : content, full: append ? false : input.full };
+        : { operationId: input.operationId, snapshot: content, chunks: taskContentChunks(append ? content.slice(acknowledged.length) : content, policy?.maxUpdateChars), full: append ? false : input.full, nextChunk: 0 };
       // Keep the exact request across partial success (stream accepted, metadata failed).
       // The provider's operation ID must never be retried with a different delta.
       if (input.full) rememberTaskStreamValue(this.#taskAttempt, streamKey, attempt);
       else this.#taskAttempt.delete(streamKey);
       this.#taskContent.delete(streamKey);
       try {
-        this.#assertStreamDelivery(input.streamId);
-        await this.#openApi.updateStream({
-          accessToken,
-          ...input,
-          content: attempt.content,
-          full: attempt.full,
-          refreshQuestionState,
-          ...(input.full && (input.final || refreshQuestionState) ? { settledContent: content } : {}),
-          attachments: input.attachments ?? [],
-        });
+        for (; attempt.nextChunk < attempt.chunks.length; attempt.nextChunk += 1) {
+          this.#assertSameConnection(input.connectionId, state);
+          this.#assertStreamDelivery(input.streamId);
+          const index = attempt.nextChunk;
+          const last = index === attempt.chunks.length - 1;
+          await this.#openApi.updateStream({
+            accessToken,
+            ...input,
+            operationId: taskChunkOperationId(input.operationId, attempt.full, attempt.chunks, index),
+            content: attempt.chunks[index]!,
+            full: index === 0 && attempt.full,
+            final: last && input.final,
+            error: last && input.error,
+            refreshQuestionState: last && refreshQuestionState,
+            ...(last && input.full && (input.final || refreshQuestionState) ? { settledContent: content } : {}),
+            attachments: last ? input.attachments ?? [] : [],
+          });
+        }
         rememberTaskStreamValue(this.#questionMetadata, streamKey, questionMetadata);
         if (input.full && !input.final) rememberTaskStreamValue(this.#taskContent, streamKey, content);
       } catch (error) {

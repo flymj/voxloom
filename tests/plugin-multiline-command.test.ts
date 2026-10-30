@@ -37,6 +37,46 @@ test('plugin transport still rejects non-text control characters', () => {
   }
 });
 
+test('plugin forwarder carries an 8192-byte Chinese report intact and explains 8193-byte refusals before dispatch', async () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'plugin-long-body-')));
+  const socketPath = join(root, 'cli.sock');
+  // 8187 bytes of Chinese, four bytes of emoji, one newline: exactly 8192.
+  const content = '报'.repeat(2729) + '🙂\n';
+  const seen: string[][] = [];
+  const server = startNativeCliSocketServer({ socketPath, hasRun: () => true,
+    route: async () => { throw Error('unexpected legacy route'); },
+    pluginRoute: async request => {
+      seen.push(request.argv);
+      return { status: 'completed', stdout: request.argv[4]!, stderr: '', returncode: 0, truncated: false, reason: null };
+    },
+  });
+  try {
+    const bin = materializePluginCliBin({ executorRoot: root, socketPath, bun: process.execPath, runRef: 'run-long-body', bindings: [{ id: 'binding-1', alias: 'dws' }] });
+    for (const [body, allowed] of [[content, true], [content + 'x', false]] as const) {
+      const argv = ['chat', 'message', 'send', '--content', body];
+      expect(pluginCommandRequestSchema.safeParse({ runRef: 'run-long-body', bindingId: 'binding-1', argv }).success).toBe(allowed);
+      expect(linkSchemas.nativeCliParams.safeParse({ runRef: 'run-long-body', cli: 'dws', argv }).success).toBe(allowed);
+      expect(parseNativeCliRouteRequest(JSON.stringify({ runRef: 'run-long-body', cli: 'dws', argv })) !== null).toBe(allowed);
+      const child = Bun.spawn([join(bin.prependPath[0], 'dws'), ...argv], { stdin: 'ignore', stdout: 'pipe', stderr: 'pipe' });
+      const [stdout, stderr, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
+      if (allowed) {
+        expect({ code, stderr, stdout }).toEqual({ code: 0, stderr: '', stdout: content });
+      } else {
+        expect(code).toBe(5);
+        expect(stdout).toBe('');
+        expect(stderr).toContain('native_cli_arg_too_large');
+        expect(stderr).toContain('8193');
+        expect(stderr).toContain('8192');
+        expect(stderr).toContain('UTF-8');
+        expect(stderr).toContain('not executed');
+        expect(stderr).not.toContain('plugin_command_refused');
+        expect(stderr).not.toContain('报');
+      }
+    }
+    expect(seen).toEqual([['chat', 'message', 'send', '--content', content]]);
+  } finally { await server.close(); removeBuiltinFixture(root); }
+});
+
 
 test('plugin forwarder transfers piped binary stdin intact instead of creating an empty document', async () => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'plugin-stdin-')));

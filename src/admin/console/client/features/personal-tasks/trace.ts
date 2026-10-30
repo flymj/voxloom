@@ -86,7 +86,7 @@ function stage(step: TraceStepView): string {
 }
 export interface TracePanel { node: HTMLElement; /** Loads the trace once; later calls are no-ops. */ start(): void }
 /** Task telemetry: bounded event table, owner-only details, and the complete recorded trace. */
-export function tracePanel(load: TraceLoader, options: { live: boolean; alive(): boolean; followMs?: number; taskId?: string }): TracePanel {
+export function tracePanel(load: TraceLoader, options: { live: boolean; alive(): boolean; followMs?: number; taskId?: string; audience?: "operator" }): TracePanel {
   const node = el("section", "process-section trace-panel"), bar = el("div", "trace-bar"), status = el("span", "trace-status", "尚未读取");
   const scroll = el("div", "telemetry-scroll"), table = el("table", "telemetry-table"), head = el("thead"), header = el("tr"), list = el("tbody");
   for (const label of ["序号", "时间", "阶段", "事件", "摘要", "状态"]) { const cell = el("th", "", label); cell.setAttribute("scope", "col"); header.append(cell); }
@@ -145,8 +145,9 @@ export function tracePanel(load: TraceLoader, options: { live: boolean; alive():
     content.append(note("已记录的全部 " + steps.length + " 个事件，不受表格筛选影响。"), el("pre", "telemetry-raw", steps.map(step => JSON.stringify(step)).join("\n")));
     modal("完整 trace", content, complete);
   }, "text-btn");
-  bar.append(status, button("刷新轨迹", () => { void refresh(); }, "text-btn"), filter, complete);
-  node.append(el("h3", "", "任务 Telemetry"), note(options.taskId ? "任务 " + options.taskId + " · 仅本人可见" : "仅本人可见"), note("一行一个事件，点击查看详情。运行中的任务自动刷新。"), bar, scroll);
+  bar.append(status, button("刷新轨迹", () => { if (!busy) { follow = options.live; void refresh(); } }, "text-btn"), filter, complete);
+  const visibility = options.audience === "operator" ? "平台操作者只读" : "仅本人可见";
+  node.append(el("h3", "", "任务 Telemetry"), note((options.taskId ? "任务 " + options.taskId + " · " : "") + visibility), note("一行一个事件，点击查看详情。运行中的任务自动刷新。"), bar, scroll);
   return { node, start() { if (started) return; started = true; status.textContent = "正在读取轨迹…"; void refresh(); } };
 }
 

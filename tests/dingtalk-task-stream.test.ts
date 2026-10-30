@@ -45,12 +45,66 @@ test("a shared group task delivers and finalizes the original card in IM_GROUP, 
 });
 
 
-test("verified task-card limit rejects oversize text instead of silently sending its tail", async () => {
+test("verified task-card limit splits a long answer on the original group card without losing text", async () => {
   const { adapter, api } = dingtalkTaskCardAdapter({ taskCardVerdict: verdict });
   try {
     await adapter.startStream({ target: { connectionId: "c", conversationId: "cv", inboundTransportEventId: "l", conversationKind: "group", senderId: "u1", replyToMessageId: null }, streamId: "long", templateId: "tpl", contentKey: "content", content: "执行中", title: "T", feedbackEnabled: false });
-    await expect(adapter.updateStream({ connectionId: "c", streamId: "long", operationId: "final", contentKey: "content", content: "BEGIN-完整正文不能截尾-END", full: true, final: true, error: false })).rejects.toMatchObject({ diagnosticCode: "robot_content_rejected" });
-    expect(api.updates).toHaveLength(0);
+    const answer = "BEGIN-完整正文🙂不能截尾-END";
+    await adapter.updateStream({ connectionId: "c", streamId: "long", operationId: "final", contentKey: "content", content: answer, full: true, final: true, error: false });
+    expect(api.createdCards).toHaveLength(1);
+    expect(api.updates.map(update => update.content).join("")).toBe(answer);
+    expect(api.updates.every(update => update.streamId === "long" && update.content.length <= 12 && update.content.isWellFormed())).toBe(true);
+    expect(api.updates.map(({ full, final }) => ({ full, final }))).toEqual([{ full: true, final: false }, { full: false, final: true }]);
+  } finally { await adapter.disconnect("c"); }
+});
+
+test("a growing group answer crosses the verified limit with append updates and retries only its last chunk", async () => {
+  let now = 1000;
+  const { adapter, api } = dingtalkTaskCardAdapter({ now: () => now, taskCardVerdict: verdict });
+  const update = (content: string, operationId: string, final = false) => adapter.updateStream({ connectionId: "c", streamId: "growing", operationId, contentKey: "content", content, full: true, final, error: false });
+  try {
+    await adapter.startStream({ target: { connectionId: "c", conversationId: "cv", inboundTransportEventId: "l", conversationKind: "group", senderId: "u1", replyToMessageId: null }, streamId: "growing", templateId: "tpl", contentKey: "content", content: "", title: "思考中", feedbackEnabled: false });
+    await update("abcdefghij", "first");
+    now += 1000;
+    await update("abcdefghijklmnopqrst", "second");
+    api.failNextFinalizePatch = true;
+    const answer = "abcdefghijklmnopqrstuvwxyz0123456789";
+    await expect(update(answer, "final", true)).rejects.toThrow("terminal metadata failed");
+    await update(answer, "final", true);
+    expect(api.createdCards).toHaveLength(1);
+    expect(api.updates.map(({ content, full, final }) => ({ content, full, final }))).toEqual([
+      { content: "abcdefghij", full: false, final: false },
+      { content: "klmnopqrst", full: false, final: false },
+      { content: "uvwxyz012345", full: false, final: false },
+      { content: "6789", full: false, final: true },
+      { content: "6789", full: false, final: true },
+    ]);
+    expect(api.updates[2]!.operationId).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-8[0-9a-f]{3}-[0-9a-f]{12}$/u);
+    expect(api.updates[2]!.operationId).not.toBe(api.updates[3]!.operationId);
+    expect(api.updates[3]!.operationId).toBe(api.updates[4]!.operationId);
+  } finally { await adapter.disconnect("c"); }
+});
+
+test("a restored long snapshot never reuses an earlier append chunk operation ID", async () => {
+  const { adapter, api } = dingtalkTaskCardAdapter({ taskCardVerdict: verdict });
+  const target = { connectionId: "c", conversationId: "cv", inboundTransportEventId: "l", conversationKind: "group" as const, senderId: "u1", replyToMessageId: null };
+  const update = { connectionId: "c", streamId: "evicted-long", operationId: "final", contentKey: "content", content: "abcdefghijklmnopqrstuvwxyz0123456789", full: true, final: true, error: false };
+  try {
+    await adapter.startStream({ target, streamId: "evicted-long", templateId: "tpl", contentKey: "content", content: "abcdefghij", title: "思考中", feedbackEnabled: false });
+    api.failNextFinalizePatch = true;
+    await expect(adapter.updateStream(update)).rejects.toThrow();
+    const prior = new Map(api.updates.map(item => [item.operationId, item]));
+    for (let i = 0; i < 129; i++) {
+      const streamId = `evict-${i}`;
+      await adapter.startStream({ target, streamId, templateId: "tpl", contentKey: "content", content: "", title: "思考中", feedbackEnabled: false });
+      await adapter.updateStream({ ...update, streamId, operationId: `other-${i}`, content: "done" });
+    }
+    const before = api.updates.length;
+    await adapter.updateStream(update);
+    const retry = api.updates.slice(before);
+    expect(retry[0]?.full).toBe(true);
+    expect(retry.map(item => item.content).join("")).toBe(update.content);
+    expect(retry.every(item => !prior.has(item.operationId) || JSON.stringify(prior.get(item.operationId)) === JSON.stringify(item))).toBe(true);
   } finally { await adapter.disconnect("c"); }
 });
 

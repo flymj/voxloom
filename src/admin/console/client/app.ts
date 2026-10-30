@@ -28,6 +28,7 @@ import { createHealthPage } from "./features/health/index.ts";
 import { createRoomsPage } from "./features/rooms/index.ts";
 import { createHomePage } from "./features/home/index.ts";
 import { createPersonalTasksPage } from "./features/personal-tasks/index.ts";
+import { createPlatformTaskTracePage } from "./features/platform-task-trace.ts";
 import { createSkillsPage } from "./features/skills/index.ts";
 import { createCapabilitySharesPage } from "./features/capability-shares/index.ts";
 import { createPersonalResourcesPage } from "./features/personal-account/resources.ts";
@@ -737,7 +738,8 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
     contextualEditor = overlay;
     let candidate: unknown, installed = false;
     try {
-      candidate = value.key === "workAccounts" ? createPersonalResourcesPage(context, {view: "pluginView" in value ? value.pluginView : "installed", ...("pluginId" in value && value.pluginId ? {pluginId: value.pluginId} : {})}) : value.key === "agentAssistant" ? createAgentAssistantPage(context, value.id) : value.key === "personalTasks" ? createPersonalTasksPage(context, taskId, taskTab) : value.key === "teams" ? createTeamsPage(context, "id" in value ? value.id : undefined) : features[value.key].create(context);
+      candidate = value.key === "personalTasks" && audience === "operator" && taskId !== undefined ? createPlatformTaskTracePage(context, taskId)
+        : value.key === "workAccounts" ? createPersonalResourcesPage(context, {view: "pluginView" in value ? value.pluginView : "installed", ...("pluginId" in value && value.pluginId ? {pluginId: value.pluginId} : {})}) : value.key === "agentAssistant" ? createAgentAssistantPage(context, value.id) : value.key === "personalTasks" ? createPersonalTasksPage(context, taskId, taskTab) : value.key === "teams" ? createTeamsPage(context, "id" in value ? value.id : undefined) : features[value.key].create(context);
       guard();
       if (!isFeaturePage(candidate)) throw new Error("Invalid feature page");
       const page = candidate;
@@ -751,7 +753,7 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
           : value.root === "personal" ? createWorkspaceNavigation(value.root, view ?? null, hash => { if (live()) void navigate(hash); }) : null;
       } else {
         // 协作团队 keeps its own root (it navigates by `#teams/<id>`) but shows the 用户与授权 tab row.
-        const subnav = value.root === "account" || value.root === "home" || value.root === "agents" || (operatorRoot && operatorRoutes[value.root as keyof typeof operatorRoutes].views.length < 2);
+        const subnav = taskId !== undefined || value.root === "account" || value.root === "home" || value.root === "agents" || (operatorRoot && operatorRoutes[value.root as keyof typeof operatorRoutes].views.length < 2);
         workspaceNavigation = value.root === "teams" ? createWorkspaceNavigation("access", "teams", hash => { if (live()) void navigate(hash); })
           : subnav ? null : createWorkspaceNavigation(value.root as never, view as string, hash => { if (live()) void navigate(hash); });
       }
@@ -786,7 +788,7 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
     notice("");
     const value = route(currentHash), epoch = generation, participant = audience === "participant";
     const selectedKey = participant ? participantNavKey(value)
-      : value.page === "feature" ? (value.root === "teams" ? "access" : value.root) : value.page === "task" ? "tasks" : value.page === "not-found" ? null : value.page === "home" ? null : audience === "operator" ? "access" : "agents";
+      : value.page === "feature" ? (value.root === "teams" ? "access" : value.root) : value.page === "task" ? "health" : value.page === "not-found" ? null : value.page === "home" ? null : audience === "operator" ? "access" : "agents";
     for (const [key, control] of navigationButtons) {
       const active = key === selectedKey;
       control.className = ((control.dataset.base ?? "") + (active ? " active" : "")).trim();
@@ -799,7 +801,7 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
       if (breadcrumbRoot) breadcrumbRoot.textContent = "平台管理";
       if (breadcrumbPage) breadcrumbPage.textContent = value.page === "feature"
         ? group && group.views.length > 1 ? group.label + " / " + (group.views.find(child => child.key === value.key)?.label ?? "") : group?.label ?? (value.key === "agentAssistant" ? "Agents" : features[value.key].label)
-        : value.page === "not-found" ? "未找到页面" : "平台管理";
+        : value.page === "task" ? "运行与健康 / 任务执行过程" : value.page === "not-found" ? "未找到页面" : "平台管理";
     }
     // Home and My tasks both read the summary themselves (Home for the rehearsal banner), and that read feeds the badge.
     if (!tasksPageActive() && value.page !== "home") void refreshAttention();

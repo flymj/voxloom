@@ -41,11 +41,13 @@ import type { CredentialStore } from "../../secrets/credential-store.ts";
 import { RevisionConflictError, type Registry } from "../../storage/registry.ts";
 import type { WorkspaceManager } from "../../workspaces/workspace-manager.ts";
 import { canFrontConversation } from "../../qca/remote-agent.ts";
+import { isWorkbenchFontName, loadWorkbenchFontInfo, WORKBENCH_FONT_FILES, workbenchFontFaceCss, workbenchFontVersions } from "./fonts.ts";
 import {
   WORKBENCH_CSS,
-  WORKBENCH_HTML,
+  renderWorkbenchHtml,
   WORKBENCH_ICON_SVG,
   WORKBENCH_IME_JS,
+  WORKBENCH_MARKDOWN_JS,
   WORKBENCH_JS,
   WORKBENCH_MANIFEST,
 } from "./assets.ts";
@@ -89,7 +91,7 @@ const LOOPBACK_HOSTS = new Set(["127.0.0.1", "::1", "localhost"]);
 const SECURITY_HEADERS = {
   "cache-control": "no-store",
   "content-security-policy":
-    "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; font-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
+    "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: https: http:; connect-src 'self'; font-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
   "cross-origin-opener-policy": "same-origin",
   "cross-origin-resource-policy": "same-origin",
   "referrer-policy": "no-referrer",
@@ -256,6 +258,8 @@ export interface WorkbenchSessionTeam {
 }
 
 export class WorkbenchAdapter implements ChannelAdapter, WorkbenchCollaboration {
+  #pageCss: Promise<string> | undefined;
+  #pageHtml: Promise<string> | undefined;
   #groupSharing: WorkbenchGroupSharing | null = null;
   #rooms: WorkbenchRooms | null = null;
   readonly #credentials: Pick<CredentialStore, "getDingTalkSecret">;
@@ -747,7 +751,8 @@ export class WorkbenchAdapter implements ChannelAdapter, WorkbenchCollaboration 
   ): Promise<Response> {
     const url = new URL(request.url);
     if (request.method === "GET" && url.pathname === "/") {
-      return textResponse(WORKBENCH_HTML, "text/html; charset=utf-8");
+      this.#pageHtml ??= workbenchFontVersions().then(renderWorkbenchHtml);
+      return textResponse(await this.#pageHtml, "text/html; charset=utf-8");
     }
     if (request.method === "GET" && url.pathname === "/manifest.webmanifest") {
       return textResponse(WORKBENCH_MANIFEST, "application/manifest+json; charset=utf-8");
@@ -756,10 +761,21 @@ export class WorkbenchAdapter implements ChannelAdapter, WorkbenchCollaboration 
       return textResponse(WORKBENCH_ICON_SVG, "image/svg+xml; charset=utf-8");
     }
     if (request.method === "GET" && url.pathname === "/assets/workbench.css") {
-      return textResponse(WORKBENCH_CSS, "text/css; charset=utf-8");
+      this.#pageCss ??= workbenchFontFaceCss().then((faces) => faces + WORKBENCH_CSS);
+      return textResponse(await this.#pageCss, "text/css; charset=utf-8");
+    }
+    if (url.pathname.startsWith("/assets/fonts/")) {
+      if (request.method !== "GET" && request.method !== "HEAD") return imeMethodNotAllowed();
+      const name = url.pathname.slice("/assets/fonts/".length);
+      // Exact whitelist on the raw (undecoded) name: no separators, dots-only segments or escapes can match.
+      if (!isWorkbenchFontName(name)) return new Response("not found", { status: 404, headers: { ...SECURITY_HEADERS, "content-type": "text/plain; charset=utf-8" } });
+      return await this.#staticBinary(request, await loadWorkbenchFontInfo(name), WORKBENCH_FONT_FILES[name], "font/woff2");
     }
     if (request.method === "GET" && url.pathname === "/assets/workbench.js") {
       return textResponse(WORKBENCH_JS, "text/javascript; charset=utf-8");
+    }
+    if (request.method === "GET" && url.pathname === "/assets/workbench-markdown.js") {
+      return textResponse(WORKBENCH_MARKDOWN_JS, "text/javascript; charset=utf-8");
     }
     if (request.method === "GET" && url.pathname === "/assets/workbench-ime.js") {
       return textResponse(WORKBENCH_IME_JS, "text/javascript; charset=utf-8");
@@ -904,19 +920,30 @@ export class WorkbenchAdapter implements ChannelAdapter, WorkbenchCollaboration 
   }
 
   async #imeBinary(request: Request, info: { sha256: string; bytes: number }, path: string): Promise<Response> {
+    return await this.#staticBinary(request, info, path, "application/octet-stream", { "x-voxloom-ime-sha256": info.sha256 });
+  }
+
+  /** Immutable, digest-addressed binary body with etag/304 handling (IME data and fonts). */
+  async #staticBinary(
+    request: Request,
+    info: { sha256: string; bytes: number },
+    path: string,
+    contentType: string,
+    extra: Record<string, string> = {},
+  ): Promise<Response> {
     const { sha256, bytes } = info;
     const headers = {
       ...SECURITY_HEADERS,
-      // The URL carries the digest (?sha256=...), so a cached copy is exact.
+      // The URL carries the digest (?sha256=... / ?v=...), so a cached copy is exact.
       "cache-control": "private, max-age=31536000, immutable",
       etag: `"${sha256}"`,
-      "x-voxloom-ime-sha256": sha256,
+      ...extra,
     };
     const supplied = request.headers.get("if-none-match");
     if (supplied !== null && supplied.split(",").some((tag) => tag.trim().replace(/^W\//u, "") === `"${sha256}"`)) {
       return new Response(null, { status: 304, headers });
     }
-    const full = { ...headers, "content-type": "application/octet-stream", "content-length": String(bytes) };
+    const full = { ...headers, "content-type": contentType, "content-length": String(bytes) };
     return new Response(request.method === "HEAD" ? null : Bun.file(path), { status: 200, headers: full });
   }
 

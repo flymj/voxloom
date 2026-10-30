@@ -37,7 +37,7 @@ export interface NativeCliRouteRequest {
 export const NATIVE_CLI_FORWARDER_FLAG = "--personal-native-cli-forwarder";
 
 export const NATIVE_CLI_MAX_ARGV_COUNT = 256;
-export const NATIVE_CLI_MAX_ARG_BYTES = 4096;
+export const NATIVE_CLI_MAX_ARG_BYTES = 8192;
 /** Matches the isolation ceiling for one joined argv; every endpoint enforces the same triple. */
 export const NATIVE_CLI_MAX_JOINED_ARGV_BYTES = 65_536;
 /** Strictly above the worst-case JSON framing (\uXXXX escaping) of a legal request line. */
@@ -102,6 +102,19 @@ export const NATIVE_CLI_CLEANUP_PENDING_MARKER = "native_cli_cleanup_pending";
 /** One argv element ceiling in UTF-8 bytes (not code units): every endpoint enforces the same measure. */
 export function nativeCliArgTooLong(arg: string): boolean {
   return Buffer.byteLength(arg, "utf8") > NATIVE_CLI_MAX_ARG_BYTES;
+}
+
+/** Safe diagnostic: describe the byte boundary without echoing potentially private argument text. */
+export function nativeCliArgSizeRefusal(argv: readonly string[]): { reason: string; message: string } | null {
+  for (const [index, arg] of argv.entries()) {
+    if (typeof arg !== "string") continue;
+    const bytes = Buffer.byteLength(arg, "utf8");
+    if (bytes > NATIVE_CLI_MAX_ARG_BYTES) return {
+      reason: "native_cli_arg_too_large",
+      message: `Argument ${index + 1} is ${bytes} UTF-8 bytes; the per-argument limit is ${NATIVE_CLI_MAX_ARG_BYTES} bytes. The command was not executed. Shorten the argument or use stdin/a file if the command supports it. Do not retry unchanged; this is not an authorization or confirmation failure.`,
+    };
+  }
+  return null;
 }
 
 export function isNativeCliName(value: unknown): value is NativeCliName {
