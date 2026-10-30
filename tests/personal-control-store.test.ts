@@ -171,7 +171,7 @@ describe("private SQLite control store", () => {
     const db = new Database(dbPath);
     // Rebuild the approvals table exactly as v4 shipped it, then stamp user_version=4.
     db.exec(`PRAGMA foreign_keys=OFF; BEGIN;
-      DROP TABLE twin_candidates; DROP TABLE twin_groups; DROP TABLE twin_configs;
+      DROP TABLE twin_triggers; DROP TABLE twin_context; DROP TABLE twin_events; DROP TABLE twin_candidates; DROP TABLE twin_groups; DROP TABLE twin_configs;
       CREATE TABLE old_approvals AS SELECT * FROM personal_approvals; DROP TABLE personal_approvals;
       CREATE TABLE personal_approvals (
         approval_id TEXT PRIMARY KEY NOT NULL, request_id TEXT NOT NULL, operation_id TEXT NOT NULL UNIQUE,
@@ -196,7 +196,7 @@ describe("private SQLite control store", () => {
     const reopened = PersonalControlStore.open(path, { isUserEnabled: () => true }); stores.push(reopened);
     const check = new Database(dbPath);
     try {
-      expect(check.query("PRAGMA user_version").get()).toEqual({ user_version: 27 });
+      expect(check.query("PRAGMA user_version").get()).toEqual({ user_version: 28 });
       expect(check.query("SELECT approval_id,state,revision FROM personal_approvals").all()).toEqual([{ approval_id: approval.approvalId, state: "pending", revision: 1 }]);
       expect(check.query("SELECT name FROM sqlite_master WHERE name='personal_approvals_request'").all().length).toBe(1);
       expect(check.query("PRAGMA foreign_key_list(personal_approvals)").all()).toContainEqual(expect.objectContaining({ table: "personal_operations" }));
@@ -230,7 +230,7 @@ describe("private SQLite control store", () => {
     store.close(); stores.pop();
     const after = new Database(dbPath);
     try {
-      expect(after.query("PRAGMA user_version").get()).toEqual({ user_version: 27 });
+      expect(after.query("PRAGMA user_version").get()).toEqual({ user_version: 28 });
       expect(after.query("SELECT request_id,team_context_json FROM personal_requests ORDER BY request_id").all())
         .toEqual([{ request_id: fresh.requestId, team_context_json: '{"schemaVersion":1,"team":null}' }, { request_id: oldId, team_context_json: null }].sort((a, b) => a.request_id.localeCompare(b.request_id)));
     } finally { after.close(); }
@@ -283,7 +283,7 @@ describe("private SQLite control store", () => {
     store.admitRequest(A, input(), NOW);
     const db = new Database(join(path, "control/personal-tools.sqlite"));
     try {
-      expect(db.query("PRAGMA user_version").get()).toEqual({ user_version: 27 });
+      expect(db.query("PRAGMA user_version").get()).toEqual({ user_version: 28 });
       expect(db.query("PRAGMA journal_mode").get()).toEqual({ journal_mode: "delete" });
       expect(db.query("PRAGMA synchronous").get()).toEqual({ synchronous: 2 });
       for (const [table, parent] of [["personal_request_accounts", "personal_accounts"], ["personal_request_accounts", "personal_requests"], ["personal_operations", "personal_request_accounts"], ["personal_operations", "personal_request_actions"], ["personal_approvals", "personal_operations"]]) {

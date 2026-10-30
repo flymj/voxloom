@@ -1,5 +1,5 @@
 import { LoopStore } from "../../loops/store.ts";
-import { TWIN_SCHEMA, TwinStore } from "./digital-twin/store.ts";
+import { TWIN_SCHEMA, TWIN_TRANSPORT_SCHEMA, TwinStore } from "./digital-twin/store.ts";
 import { publicConversationSchema, type PublicConversation } from "./channel-public-context.ts";
 import { installationRunContextSchema, type InstallationRunContext } from "../../conversations/run-policy.ts";
 import { PLUGIN_PREPARATIONS_SCHEMA, PLUGIN_SNAPSHOTS_SCHEMA, PluginSnapshotStore } from "./plugin-snapshots.ts";
@@ -426,7 +426,7 @@ function migrateScheduleSources(db: Database): void {
   db.exec("PRAGMA user_version=26;");
 }
 export const SCHEMA_V26 = SCHEMA_V25.replace("PRAGMA user_version=25;", SCHEDULE_EXECUTION_SOURCE_SCHEMA + "PRAGMA user_version=26;");
-const SCHEMA = SCHEMA_V26.replace("PRAGMA user_version=26;", TWIN_SCHEMA + "PRAGMA user_version=27;");
+const SCHEMA = SCHEMA_V26.replace("PRAGMA user_version=26;", TWIN_SCHEMA + TWIN_TRANSPORT_SCHEMA + "PRAGMA user_version=28;");
 
 /** Rebuild the complete FK closure with enforcement continuously enabled. Leaf-first removal,
  * parent-first restore preserves every request/approval/claim/intent column and named object. */
@@ -590,7 +590,7 @@ function openControlDatabase(platformRoot: string, expireAuth: boolean): Databas
     const database = db;
     database.transaction(() => {
       const version = database.query<{ user_version: number }, []>("PRAGMA user_version").get()?.user_version;
-      if (version !== 0 && (version === undefined || version < 4 || version > 27)) fail("UNAVAILABLE");
+      if (version !== 0 && (version === undefined || version < 4 || version > 28)) fail("UNAVAILABLE");
       if (version === 4) database.exec(MIGRATE_V4_TO_V5);
       if (version === 4 || version === 5) database.exec(MIGRATE_V5_TO_V6);
       if (version >= 4 && version <= 6) database.exec(MIGRATE_V6_TO_V7);
@@ -614,6 +614,7 @@ function openControlDatabase(platformRoot: string, expireAuth: boolean): Databas
       if (version >= 4 && version <= 24) migrateScheduleDelivery(database);
       if (version >= 4 && version <= 25) migrateScheduleSources(database);
       if (version >= 4 && version <= 26) database.exec(TWIN_SCHEMA + "PRAGMA user_version=27;");
+      if (version >= 4 && version <= 27) database.exec(TWIN_TRANSPORT_SCHEMA + "PRAGMA user_version=28;");
       if (version === 0) {
         if (database.query("SELECT name FROM sqlite_master WHERE name NOT GLOB 'sqlite_*'").get()) fail("UNAVAILABLE");
         database.exec(SCHEMA);
