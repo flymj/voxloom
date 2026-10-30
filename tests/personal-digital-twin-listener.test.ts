@@ -4,6 +4,25 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PersonalControlStore } from "../src/accounts/personal-tools/control-store.ts";
 import { TwinListener } from "../src/accounts/personal-tools/digital-twin/listener.ts";
+import { DwsEventDecoder } from "../src/accounts/personal-tools/digital-twin/dws-port.ts";
+
+test("only verified self replies with same-group source reach the owner observation hook",async()=>{
+  const path=realpathSync(mkdtempSync(join(tmpdir(),"twin-self-reply-"))),control=PersonalControlStore.open(path,{isUserEnabled:()=>true});
+  const identity={ownerAccountId:"owner",organizationId:"org",subjectId:"user",generation:1};
+  try {
+    const store=control.digitalTwins();store.saveConfig("owner",{agentId:"agent",identity},0);
+    const [candidate]=store.saveCandidates(identity,[{conversationId:"room",name:"Room"}],Date.now());
+    const [group]=store.selectGroups(identity,[candidate!.id],Date.now());store.updateGroup("owner",group!.id,{enabled:true},group!.revision);
+    store.saveConfig("owner",{agentId:"agent",identity,enabled:true},1);
+    const decoder=new DwsEventDecoder(),wire=(id:string,sender:string,quotedConversation:string)=>JSON.stringify({type:"user_im_message_receive_group",conversation_id:"room",message_id:id,sender_open_dingtalk_id:sender,content:"private text",quoted_message:{conversation_id:quotedConversation,message_id:"question"}})+"\n";
+    const records=decoder.stdout(wire("known","self","room")+wire("unassociated","self","other")+wire("human","self","room"));
+    const observations:string[]=[];
+    const port={searchGroups:async()=>({candidates:[],complete:true}),async *listen(){for(const record of records)yield record;yield {type:"error" as const,reason:"done",retryable:false};},send:async()=>({status:"failed" as const,reason:"unused"})};
+    const listener=new TwinListener(store,port,"owner",{verifiedSelf:async()=>"self",isKnownSent:async(_i,_c,id)=>id==="known",observeOwnerReply:(_i,_c,source,id)=>observations.push(`${source}:${id}`)});
+    await listener.reconcile();const deadline=Date.now()+1000;while(!observations.length && Date.now()<deadline)await Bun.sleep(5);await listener.stop();
+    expect(observations).toEqual(["question:human"]);expect(store.context(identity,"room")).toEqual([]);expect(store.pendingTriggers(identity)).toEqual([]);
+  } finally {control.close();rmSync(path,{recursive:true,force:true});}
+});
 
 test("joins group and at-me events in either order exactly once, excluding other groups and self", () => {
   const path = realpathSync(mkdtempSync(join(tmpdir(), "twin-ingest-")));

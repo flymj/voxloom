@@ -7,6 +7,8 @@ export type TwinListenerStatus = {state:"stopped"|"connecting"|"ready"|"degraded
 export interface TwinSelfEvidence {
   verifiedSelf(identity:TwinIdentity,signal:AbortSignal):Promise<string|null>;
   isKnownSent(identity:TwinIdentity,conversationId:string,messageId:string):Promise<boolean>;
+  /** Trusted self message with a decoder-proven same-group reply reference; no body is forwarded. */
+  observeOwnerReply?(identity:TwinIdentity,conversationId:string,triggerMessageId:string,messageId:string):void;
   /** Resolve the current enabled, owner-owned Agent at the moment the event becomes a trigger. */
   agentRevision?(owner: string, agentId: string): number | null;
 }
@@ -57,7 +59,11 @@ export class TwinListener {
           if(signal.aborted) break;
           if(record.type==="ready") {this.state={state:"ready",coverage:"uncertain"};continue;}
           if(record.type==="error") {failure=record;this.state={state:"degraded",reason:record.reason,coverage:"uncertain"};continue;}
-          if(!groups.includes(record.conversationId) || record.senderId===self || await this.evidence!.isKnownSent(identity,record.conversationId,record.messageId) || signal.aborted) continue;
+          if(!groups.includes(record.conversationId) || await this.evidence!.isKnownSent(identity,record.conversationId,record.messageId) || signal.aborted) continue;
+          if(record.senderId===self) {
+            if(record.replyToMessageId) this.evidence!.observeOwnerReply?.(identity,record.conversationId,record.replyToMessageId,record.messageId);
+            continue;
+          }
           const config = this.store.getConfig(identity.ownerAccountId);
           let revision: number | null = null;
           try { revision = config ? this.evidence!.agentRevision?.(identity.ownerAccountId, config.agentId) ?? null : null; } catch { /* no proof: ingestion records a refused trigger */ }

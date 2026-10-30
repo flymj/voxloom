@@ -12,3 +12,16 @@ export interface TwinCandidateInput { conversationId: string; name: string }
 export interface TwinCandidate extends TwinCandidateInput { id: string; expiresAt: number }
 export interface TwinConfigInput { agentId: string; identity: TwinIdentity; enabled?: boolean }
 export interface TwinGroupPatch { enabled?: boolean; replyMode?: "approval" | "automatic"; shareScope?: TwinShareSelection }
+
+/** Captured by the trusted admission service, never supplied by the model or HTTP. */
+export interface TwinDeliveryAuthority {
+  identity: TwinIdentity; conversationId: string; triggerMessageId: string; senderId: string;
+  groupId: string; configRevision: number; groupRevision: number; replyMode: "approval" | "automatic";
+  agentId: string; agentRevision: number; scopeFingerprint: string;
+}
+export type TwinDraftStatus = "pending" | "awaiting_approval" | "sending" | "accepted" | "sent" | "rejected" | "cancelled" | "expired" | "failed" | "unknown";
+export interface TwinDraft {
+  id: string; taskId: string; authority: TwinDeliveryAuthority; text: string; digest: string;
+  revision: number; status: TwinDraftStatus; createdAt: number; updatedAt: number;
+  expiresAt: number; idempotencyKey: string; receipt?: { status: "accepted" | "sent" | "failed" | "unknown"; messageId?: string; reason?: string };
+}

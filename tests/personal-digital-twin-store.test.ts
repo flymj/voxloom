@@ -9,6 +9,19 @@ import { TwinService } from "../src/accounts/personal-tools/digital-twin/service
 const A = "11111111-1111-4111-8111-111111111111";
 const B = "22222222-2222-4222-8222-222222222222";
 const identity = { ownerAccountId: A, organizationId: "org", subjectId: "subject", generation: 1 };
+test("v30 delivery migration retains existing configuration and queue metadata", () => {
+  const path=realpathSync(mkdtempSync(join(tmpdir(),"twin-v30-")));
+  let control=PersonalControlStore.open(path,{isUserEnabled:()=>true});
+  try {
+    const config=control.digitalTwins().saveConfig(A,{agentId:"own",identity},0);control.close();
+    const db=new Database(join(path,"control/personal-tools.sqlite"));
+    db.exec("DROP TABLE twin_drafts; DROP TABLE twin_owner_replies; DROP TABLE twin_result_facts; PRAGMA user_version=30;");db.close();
+    control=PersonalControlStore.open(path,{isUserEnabled:()=>true});expect(control.digitalTwins().getConfig(A)).toEqual(config);
+    const migrated=new Database(join(path,"control/personal-tools.sqlite"));
+    expect(migrated.query("PRAGMA user_version").get()).toEqual({user_version:31});
+    expect(migrated.query("SELECT name FROM sqlite_master WHERE name IN ('twin_drafts','twin_owner_replies','twin_result_facts') ORDER BY name").all()).toEqual([{name:"twin_drafts"},{name:"twin_owner_replies"},{name:"twin_result_facts"}]);migrated.close();
+  } finally {control.close();rmSync(path,{recursive:true,force:true});}
+});
 function expectConflict(fn: () => unknown) {
   let error: unknown;
   try { fn(); } catch (caught) { error = caught; }
@@ -96,14 +109,14 @@ test("v26 migration adds twin tables while retaining existing data", () => {
   try {
     control.close();
     const db = new Database(join(path, "control/personal-tools.sqlite"));
-    db.exec("DROP TABLE twin_trigger_history; DROP TABLE twin_active_tasks; DROP TABLE twin_mcp_audit;");
+    db.exec("DROP TABLE twin_drafts; DROP TABLE twin_owner_replies; DROP TABLE twin_result_facts; DROP TABLE twin_trigger_history; DROP TABLE twin_active_tasks; DROP TABLE twin_mcp_audit;");
     db.exec("DROP TABLE twin_triggers; DROP TABLE twin_context; DROP TABLE twin_events; DROP TABLE twin_candidates; DROP TABLE twin_groups; DROP TABLE twin_configs; CREATE TABLE twin_sentinel(value TEXT); INSERT INTO twin_sentinel VALUES('kept'); DROP TABLE personal_twin_stream_subscriptions; DROP TABLE personal_twin_stream_owners; DROP TABLE personal_twin_stream_fences; DROP INDEX personal_twin_stream_occupation; DROP TRIGGER personal_claim_kind_immutable; DROP INDEX personal_provider_occupation; ALTER TABLE personal_provider_claims DROP COLUMN stream_slot; ALTER TABLE personal_provider_claims DROP COLUMN claim_kind; CREATE UNIQUE INDEX personal_provider_occupation ON personal_provider_claims(user_id,provider) WHERE released_at IS NULL; PRAGMA user_version=26;");
     db.close();
     control = PersonalControlStore.open(path, { isUserEnabled: () => true });
     expect(control.digitalTwins().getConfig(A)).toBeNull();
     const check = new Database(join(path, "control/personal-tools.sqlite"));
     expect(check.query("SELECT value FROM twin_sentinel").get()).toEqual({ value: "kept" });
-    expect(check.query("PRAGMA user_version").get()).toEqual({ user_version: 30 });
+    expect(check.query("PRAGMA user_version").get()).toEqual({ user_version: 31 });
     check.close();
   } finally { control.close(); rmSync(path, { recursive: true, force: true }); }
 });
@@ -118,7 +131,7 @@ test("v27 migration preserves configuration and rolls back all transport tables 
     expect(group).toBeDefined();
     control.close();
     const db = new Database(join(path, "control/personal-tools.sqlite"));
-    db.exec("DROP TABLE twin_trigger_history; DROP TABLE twin_active_tasks; DROP TABLE twin_mcp_audit;");
+    db.exec("DROP TABLE twin_drafts; DROP TABLE twin_owner_replies; DROP TABLE twin_result_facts; DROP TABLE twin_trigger_history; DROP TABLE twin_active_tasks; DROP TABLE twin_mcp_audit;");
     db.exec("DROP TABLE twin_triggers; DROP TABLE twin_context; DROP TABLE twin_events; CREATE TABLE twin_context(sentinel TEXT); INSERT INTO twin_context VALUES('kept'); DROP TABLE personal_twin_stream_subscriptions; DROP TABLE personal_twin_stream_owners; DROP TABLE personal_twin_stream_fences; DROP INDEX personal_twin_stream_occupation; DROP TRIGGER personal_claim_kind_immutable; DROP INDEX personal_provider_occupation; ALTER TABLE personal_provider_claims DROP COLUMN stream_slot; ALTER TABLE personal_provider_claims DROP COLUMN claim_kind; CREATE UNIQUE INDEX personal_provider_occupation ON personal_provider_claims(user_id,provider) WHERE released_at IS NULL; PRAGMA user_version=27;");
     db.close();
     expect(() => PersonalControlStore.open(path, { isUserEnabled: () => true })).toThrow();
@@ -131,7 +144,7 @@ test("v27 migration preserves configuration and rolls back all transport tables 
     expect(control.digitalTwins().getConfig(A)).toEqual(config);
     expect(control.digitalTwins().listGroups(A)).toEqual([group!]);
     const migrated = new Database(join(path, "control/personal-tools.sqlite"));
-    expect(migrated.query("PRAGMA user_version").get()).toEqual({ user_version: 30 });
+    expect(migrated.query("PRAGMA user_version").get()).toEqual({ user_version: 31 });
     migrated.close();
   } finally { control.close(); rmSync(path, { recursive: true, force: true }); }
 });
@@ -146,7 +159,7 @@ test("v28 migration preserves the existing twin configuration and group", () => 
     control.close();
     const db=new Database(join(path,"control/personal-tools.sqlite"));
     db.exec("DROP TABLE twin_trigger_history; DROP TABLE twin_active_tasks; DROP TABLE twin_mcp_audit; ALTER TABLE twin_triggers DROP COLUMN created_at; ALTER TABLE twin_triggers DROP COLUMN agent_id; ALTER TABLE twin_triggers DROP COLUMN scope_fingerprint; ALTER TABLE twin_triggers DROP COLUMN agent_revision;");
-    db.exec("DROP TABLE personal_twin_stream_subscriptions; DROP TABLE personal_twin_stream_owners; DROP TABLE personal_twin_stream_fences; DROP INDEX personal_twin_stream_occupation; DROP TRIGGER personal_claim_kind_immutable; DROP INDEX personal_provider_occupation; ALTER TABLE personal_provider_claims DROP COLUMN stream_slot; ALTER TABLE personal_provider_claims DROP COLUMN claim_kind; CREATE UNIQUE INDEX personal_provider_occupation ON personal_provider_claims(user_id,provider) WHERE released_at IS NULL; PRAGMA user_version=28;"); db.close();
+    db.exec("DROP TABLE twin_drafts; DROP TABLE twin_owner_replies; DROP TABLE twin_result_facts; DROP TABLE personal_twin_stream_subscriptions; DROP TABLE personal_twin_stream_owners; DROP TABLE personal_twin_stream_fences; DROP INDEX personal_twin_stream_occupation; DROP TRIGGER personal_claim_kind_immutable; DROP INDEX personal_provider_occupation; ALTER TABLE personal_provider_claims DROP COLUMN stream_slot; ALTER TABLE personal_provider_claims DROP COLUMN claim_kind; CREATE UNIQUE INDEX personal_provider_occupation ON personal_provider_claims(user_id,provider) WHERE released_at IS NULL; PRAGMA user_version=28;"); db.close();
     control=PersonalControlStore.open(path,{isUserEnabled:()=>true});
     expect(control.digitalTwins().getConfig(A)).toEqual(config);
     expect(group).toBeDefined(); expect(control.digitalTwins().listGroups(A)).toEqual([group!]);
@@ -168,7 +181,7 @@ test("v29 queue migration preserves config, groups, context and pending data and
     store.ingest(identity, { type: "mention", ...event }, "self", 100, 1);
     control.close();
     const db = new Database(join(path, "control/personal-tools.sqlite"));
-    db.exec("DROP TABLE twin_trigger_history; DROP TABLE twin_active_tasks; DROP TABLE twin_mcp_audit; ALTER TABLE twin_triggers DROP COLUMN created_at; ALTER TABLE twin_triggers DROP COLUMN agent_id; ALTER TABLE twin_triggers DROP COLUMN scope_fingerprint; ALTER TABLE twin_triggers DROP COLUMN agent_revision; CREATE TABLE twin_trigger_history(sentinel TEXT); INSERT INTO twin_trigger_history VALUES('kept'); PRAGMA user_version=29;");
+    db.exec("DROP TABLE twin_drafts; DROP TABLE twin_owner_replies; DROP TABLE twin_result_facts; DROP TABLE twin_trigger_history; DROP TABLE twin_active_tasks; DROP TABLE twin_mcp_audit; ALTER TABLE twin_triggers DROP COLUMN created_at; ALTER TABLE twin_triggers DROP COLUMN agent_id; ALTER TABLE twin_triggers DROP COLUMN scope_fingerprint; ALTER TABLE twin_triggers DROP COLUMN agent_revision; CREATE TABLE twin_trigger_history(sentinel TEXT); INSERT INTO twin_trigger_history VALUES('kept'); PRAGMA user_version=29;");
     db.close();
     expect(() => PersonalControlStore.open(path, { isUserEnabled: () => true })).toThrow();
     const failed = new Database(join(path, "control/personal-tools.sqlite"));

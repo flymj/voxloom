@@ -4,7 +4,7 @@ import { z } from "zod";
 import { GrantItemSchema, itemsProblem } from "../../../grants/model.ts";
 import { SHARED_MCP_HIGH_HOURLY_LIMIT, SHARED_MCP_WRITE_HOURLY_LIMIT } from "../../../mcp/shared-mcp.ts";
 import { fail, integer, text } from "../control-validation.ts";
-import type { TwinCandidate, TwinCandidateInput, TwinConfig, TwinConfigInput, TwinGroup, TwinGroupPatch, TwinIdentity, TwinShareScope, TwinShareSelection } from "./model.ts";
+import type { TwinCandidate, TwinCandidateInput, TwinConfig, TwinConfigInput, TwinDraft, TwinDraftStatus, TwinGroup, TwinGroupPatch, TwinIdentity, TwinShareScope, TwinShareSelection } from "./model.ts";
 import type { TwinTransportRecord } from "./dws-port.ts";
 
 export const TWIN_SCHEMA = `
@@ -20,6 +20,12 @@ CREATE TABLE twin_events (identity_json TEXT NOT NULL, conversation_id TEXT NOT 
 CREATE TABLE twin_context (id INTEGER PRIMARY KEY AUTOINCREMENT, identity_json TEXT NOT NULL, conversation_id TEXT NOT NULL, message_id TEXT NOT NULL, message_json TEXT NOT NULL, UNIQUE(identity_json,conversation_id,message_id));
 CREATE INDEX twin_context_partition ON twin_context(identity_json,conversation_id,id);
 CREATE TABLE twin_triggers (id INTEGER PRIMARY KEY AUTOINCREMENT, identity_json TEXT NOT NULL, conversation_id TEXT NOT NULL, message_id TEXT NOT NULL, message_json TEXT NOT NULL, claim_token TEXT, claim_until INTEGER, UNIQUE(identity_json,conversation_id,message_id));
+`;
+export const TWIN_DELIVERY_SCHEMA = `
+CREATE TABLE twin_drafts(id TEXT PRIMARY KEY, task_id TEXT NOT NULL UNIQUE, owner TEXT NOT NULL, identity_json TEXT NOT NULL, conversation_id TEXT NOT NULL, trigger_message_id TEXT NOT NULL, status TEXT NOT NULL, revision INTEGER NOT NULL, draft_json TEXT NOT NULL, attempt_token TEXT, attempt_owner_pid INTEGER, attempt_owner_fingerprint TEXT, attempt_boot_id TEXT, attempt_boot_time INTEGER);
+CREATE INDEX twin_drafts_reply ON twin_drafts(identity_json,conversation_id,trigger_message_id);
+CREATE TABLE twin_owner_replies(identity_json TEXT NOT NULL,conversation_id TEXT NOT NULL,trigger_message_id TEXT NOT NULL,observed_message_id TEXT NOT NULL, observed_at INTEGER NOT NULL, ambiguous INTEGER NOT NULL, PRIMARY KEY(identity_json,conversation_id,trigger_message_id,observed_message_id));
+CREATE TABLE twin_result_facts(task_id TEXT NOT NULL, status TEXT NOT NULL, reason TEXT, recorded_at INTEGER NOT NULL, PRIMARY KEY(task_id,status));
 `;
 const level = z.enum(["read", "write", "high"]);
 const scopeSchema = z.object({
@@ -51,6 +57,74 @@ const groupView = (r: GroupRow): TwinGroup => ({ id: r.id, identity: JSON.parse(
 
 export class TwinStore {
   constructor(private readonly db: Database, private readonly isEnabled: (owner: string) => boolean) {}
+  deliveryDraft(id: string): TwinDraft | null {
+    const row = this.db.query<{draft_json:string}, [string]>("SELECT draft_json FROM twin_drafts WHERE id=?").get(id);
+    return row ? JSON.parse(row.draft_json) as TwinDraft : null;
+  }
+  deliveryForTask(taskId: string): TwinDraft | null {
+    const row = this.db.query<{draft_json:string}, [string]>("SELECT draft_json FROM twin_drafts WHERE task_id=?").get(taskId);
+    return row ? JSON.parse(row.draft_json) as TwinDraft : null;
+  }
+  deliveryCurrent(draft: TwinDraft): boolean {
+    try {
+      const a = draft.authority, config = this.getConfig(a.identity.ownerAccountId);
+      const group = this.listGroups(a.identity.ownerAccountId).find(g => g.id === a.groupId);
+      return !!config?.enabled && config.revision === a.configRevision && config.agentId === a.agentId && identity(config.identity) === identity(a.identity)
+        && !!group?.enabled && group.revision === a.groupRevision && group.replyMode === a.replyMode && group.conversationId === a.conversationId
+        && identity(group.identity) === identity(a.identity) && group.shareScope.fingerprint === a.scopeFingerprint;
+    } catch { return false; }
+  }
+  insertDelivery(draft: TwinDraft): TwinDraft {
+    return this.db.transaction(() => {
+      const prior = this.deliveryForTask(draft.taskId); if (prior) return prior;
+      const a = draft.authority, ident = identity(a.identity);
+      const replied = this.db.query("SELECT 1 FROM twin_owner_replies WHERE identity_json=? AND conversation_id=? AND trigger_message_id=? AND ambiguous=0 LIMIT 1").get(ident,a.conversationId,a.triggerMessageId);
+      const result = replied ? { ...draft, status: "cancelled" as const } : draft;
+      this.db.query("INSERT INTO twin_drafts(id,task_id,owner,identity_json,conversation_id,trigger_message_id,status,revision,draft_json) VALUES(?,?,?,?,?,?,?,?,?)")
+        .run(result.id,result.taskId,a.identity.ownerAccountId,ident,a.conversationId,a.triggerMessageId,result.status,result.revision,JSON.stringify(result));
+      return result;
+    }).immediate();
+  }
+  /** Compare-and-swap keeps decision targets immutable and serializes approval, reply and launch. */
+  transitionDelivery(id: string, revision: number, from: TwinDraftStatus, status: TwinDraftStatus, now: number,
+    receipt?: TwinDraft["receipt"], attempt?: {token:string; pid:number; fingerprint:string; bootId:string|null; bootTime:number}): TwinDraft | null {
+    return this.db.transaction(() => {
+      const current = this.deliveryDraft(id); if (!current || current.revision !== revision || current.status !== from) return null;
+      const next: TwinDraft = { ...current, status, revision: current.revision + 1, updatedAt: now, ...(receipt ? { receipt } : {}) };
+      const changed = this.db.query("UPDATE twin_drafts SET status=?,revision=?,draft_json=?,attempt_token=COALESCE(?,attempt_token),attempt_owner_pid=COALESCE(?,attempt_owner_pid),attempt_owner_fingerprint=COALESCE(?,attempt_owner_fingerprint),attempt_boot_id=COALESCE(?,attempt_boot_id),attempt_boot_time=COALESCE(?,attempt_boot_time) WHERE id=? AND revision=? AND status=?")
+        .run(status,next.revision,JSON.stringify(next),attempt?.token ?? null,attempt?.pid ?? null,attempt?.fingerprint ?? null,attempt?.bootId ?? null,attempt?.bootTime ?? null,id,revision,from).changes;
+      return changed === 1 ? next : null;
+    }).immediate();
+  }
+  deliveryAttempt(id:string): {token:string; pid:number; fingerprint:string; bootId:string|null; bootTime:number} | null {
+    const row = this.db.query<{attempt_token:string|null;attempt_owner_pid:number|null;attempt_owner_fingerprint:string|null;attempt_boot_id:string|null;attempt_boot_time:number|null}, [string]>("SELECT attempt_token,attempt_owner_pid,attempt_owner_fingerprint,attempt_boot_id,attempt_boot_time FROM twin_drafts WHERE id=?").get(id);
+    return row?.attempt_token && row.attempt_owner_pid && row.attempt_owner_fingerprint && row.attempt_boot_time !== null ? { token:row.attempt_token,pid:row.attempt_owner_pid,fingerprint:row.attempt_owner_fingerprint,bootId:row.attempt_boot_id,bootTime:row.attempt_boot_time } : null;
+  }
+  deliverySending(owner:string): TwinDraft[] { return this.db.query<{draft_json:string}, [string]>("SELECT draft_json FROM twin_drafts WHERE owner=? AND status='sending'").all(owner).map(r => JSON.parse(r.draft_json)); }
+  deliveryPending(owner:string): TwinDraft[] { return this.db.query<{draft_json:string}, [string]>("SELECT draft_json FROM twin_drafts WHERE owner=? AND status IN ('pending','awaiting_approval')").all(owner).map(r => JSON.parse(r.draft_json)); }
+  recordTwinResult(taskId:string,status:"completed"|"failed"|"cancelled",reason:string|null,now:number):void {
+    this.db.query("INSERT OR IGNORE INTO twin_result_facts VALUES(?,?,?,?)").run(taskId,status,reason,now);
+  }
+  deliveryResultFacts(taskId:string): Array<{status:"completed"|"failed"|"cancelled";reason:string|null;recordedAt:number}> {
+    return this.db.query<{status:"completed"|"failed"|"cancelled";reason:string|null;recorded_at:number}, [string]>("SELECT status,reason,recorded_at FROM twin_result_facts WHERE task_id=? ORDER BY rowid").all(taskId)
+      .map(row=>({status:row.status,reason:row.reason,recordedAt:row.recorded_at}));
+  }
+  knownTwinSent(i:TwinIdentity,conversationId:string,messageId:string):boolean {
+    return this.db.query("SELECT 1 FROM twin_drafts WHERE identity_json=? AND conversation_id=? AND status IN ('accepted','sent') AND json_extract(draft_json,'$.receipt.messageId')=? LIMIT 1").get(identity(i),conversationId,messageId) !== null;
+  }
+  observeTwinOwnerReply(i:TwinIdentity,conversationId:string,triggerMessageId:string,messageId:string,now:number):void {
+    const ident=identity(i);
+    this.db.transaction(() => {
+      const uncertain=this.db.query("SELECT 1 FROM twin_drafts WHERE identity_json=? AND conversation_id=? AND trigger_message_id=? AND status IN ('sending','accepted','sent','unknown') LIMIT 1").get(ident,conversationId,triggerMessageId) !== null;
+      this.db.query("INSERT OR IGNORE INTO twin_owner_replies VALUES(?,?,?,?,?,?)").run(ident,conversationId,triggerMessageId,messageId,now,Number(uncertain));
+      if (uncertain) return;
+      const rows=this.db.query<{draft_json:string}, [string,string,string]>("SELECT draft_json FROM twin_drafts WHERE identity_json=? AND conversation_id=? AND trigger_message_id=? AND status IN ('pending','awaiting_approval')").all(ident,conversationId,triggerMessageId);
+      for(const row of rows) {
+        const old=JSON.parse(row.draft_json) as TwinDraft, next={...old,status:"cancelled" as const,revision:old.revision+1,updatedAt:now};
+        this.db.query("UPDATE twin_drafts SET status=?,revision=?,draft_json=? WHERE id=? AND revision=? AND status=?").run(next.status,next.revision,JSON.stringify(next),old.id,old.revision,old.status);
+      }
+    }).immediate();
+  }
   private terminate(where: string, values: (string | number)[], reason: string, now: number): void {
     this.db.query(`INSERT OR IGNORE INTO twin_trigger_history(identity_json,conversation_id,message_id,reason,recorded_at) SELECT identity_json,conversation_id,message_id,?,? FROM twin_triggers WHERE ${where}`).run(reason, now, ...values);
     this.db.query(`UPDATE twin_events SET message_json=NULL WHERE (identity_json,conversation_id,message_id) IN (SELECT identity_json,conversation_id,message_id FROM twin_triggers WHERE ${where})`).run(...values);

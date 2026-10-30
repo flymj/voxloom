@@ -1346,6 +1346,13 @@ export class PersonalToolsService implements PersonalHttpService {
       return request;
     };
     return {
+      snapshot: taskId => {
+        const request = requestOf(taskId), twin = request.source.digitalTwin;
+        const requester = this.#store.readRequester(owner, taskId);
+        if (!twin || requester?.kind !== "twin_member" || requester.organization_id !== twin.identity.organizationId || typeof requester.subject_id !== "string" || !requester.subject_id) fail("CONFLICT");
+        return { ...twin, conversationId: request.source.conversationId, triggerMessageId: request.source.messageId,
+          senderId: requester.subject_id, agentRevision: request.agent.revision };
+      },
       admit: async ({ group, trigger }) => {
         if (group.identity.ownerAccountId !== owner) fail("NOT_FOUND");
         if (!this.#twinIdentityLive(group.identity)) throw new TwinAdmissionInvalidError("identity_changed");

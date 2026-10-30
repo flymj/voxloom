@@ -1,5 +1,5 @@
 import { LoopStore } from "../../loops/store.ts";
-import { TWIN_SCHEMA, TWIN_TRANSPORT_SCHEMA, TwinStore } from "./digital-twin/store.ts";
+import { TWIN_SCHEMA, TWIN_TRANSPORT_SCHEMA, TWIN_DELIVERY_SCHEMA, TwinStore } from "./digital-twin/store.ts";
 import { DWS_CONTRACT_PROBES } from "./digital-twin/contract-probes.ts";
 import type { TwinSendInput } from "./digital-twin/dws-port.ts";
 import { probeProcessGroup, readBootIdentity, readProcessIdentity } from "./process-evidence.ts";
@@ -449,7 +449,7 @@ CREATE TABLE twin_trigger_history(identity_json TEXT NOT NULL, conversation_id T
 CREATE TABLE twin_active_tasks(identity_json TEXT NOT NULL, conversation_id TEXT NOT NULL, message_id TEXT NOT NULL, sender_id TEXT NOT NULL, task_id TEXT NOT NULL, PRIMARY KEY(identity_json,conversation_id));
 CREATE TABLE twin_mcp_audit(identity_json TEXT NOT NULL, group_id TEXT NOT NULL, approval_id TEXT NOT NULL, server_id TEXT NOT NULL, tool TEXT NOT NULL, fingerprint TEXT NOT NULL, level TEXT NOT NULL, outcome TEXT NOT NULL, recorded_at INTEGER NOT NULL, PRIMARY KEY(identity_json,group_id,approval_id,outcome));
 `;
-const SCHEMA = SCHEMA_V26.replace("PRAGMA user_version=26;", TWIN_SCHEMA + TWIN_TRANSPORT_SCHEMA + TWIN_STREAM_SCHEMA + TWIN_QUEUE_SCHEMA + "PRAGMA user_version=30;");
+const SCHEMA = SCHEMA_V26.replace("PRAGMA user_version=26;", TWIN_SCHEMA + TWIN_TRANSPORT_SCHEMA + TWIN_STREAM_SCHEMA + TWIN_QUEUE_SCHEMA + TWIN_DELIVERY_SCHEMA + "PRAGMA user_version=31;");
 
 /** Rebuild the complete FK closure with enforcement continuously enabled. Leaf-first removal,
  * parent-first restore preserves every request/approval/claim/intent column and named object. */
@@ -623,7 +623,7 @@ function openControlDatabase(platformRoot: string, expireAuth: boolean): Databas
     const database = db;
     database.transaction(() => {
       const version = database.query<{ user_version: number }, []>("PRAGMA user_version").get()?.user_version;
-      if (version !== 0 && (version === undefined || version < 4 || version > 30)) fail("UNAVAILABLE");
+      if (version !== 0 && (version === undefined || version < 4 || version > 31)) fail("UNAVAILABLE");
       if (version === 4) database.exec(MIGRATE_V4_TO_V5);
       if (version === 4 || version === 5) database.exec(MIGRATE_V5_TO_V6);
       if (version >= 4 && version <= 6) database.exec(MIGRATE_V6_TO_V7);
@@ -650,6 +650,7 @@ function openControlDatabase(platformRoot: string, expireAuth: boolean): Databas
       if (version >= 4 && version <= 27) database.exec(TWIN_TRANSPORT_SCHEMA + "PRAGMA user_version=28;");
       if (version >= 4 && version <= 28) database.exec(TWIN_STREAM_SCHEMA + "PRAGMA user_version=29;");
       if (version >= 4 && version <= 29) database.exec(TWIN_QUEUE_SCHEMA + "PRAGMA user_version=30;");
+      if (version >= 4 && version <= 30) database.exec(TWIN_DELIVERY_SCHEMA + "PRAGMA user_version=31;");
       if (version === 0) {
         if (database.query("SELECT name FROM sqlite_master WHERE name NOT GLOB 'sqlite_*'").get()) fail("UNAVAILABLE");
         database.exec(SCHEMA);
@@ -766,9 +767,9 @@ export class PersonalControlStore {
         let version: number | undefined;
         try { version = db.query<{ user_version: number }, []>("PRAGMA user_version").get()?.user_version; } // takes a SHARED lock
         catch { throw new PersonalRecoveryError("STORE_BUSY"); }
-        if (version !== undefined && version >= 4 && version < 30) throw new PersonalRecoveryError("STORE_NEEDS_MIGRATION");
+        if (version !== undefined && version >= 4 && version < 31) throw new PersonalRecoveryError("STORE_NEEDS_MIGRATION");
         if (version === 0) throw new PersonalRecoveryError("NOTHING_TO_RECOVER"); // empty file: a real open would only create the schema
-        if (version !== 30) fail("UNAVAILABLE");
+        if (version !== 31) fail("UNAVAILABLE");
         return new PersonalControlStore(db, () => true, true);
       } catch (error) {
         try { db?.close(); } catch { /* Keep cleanup details out of errors. */ }
