@@ -8,14 +8,17 @@ export function normalizeTwinAliases(value: unknown): string[] {
 export function matchesTwinAlias(text: string, aliases: readonly string[]): boolean {
   if (!aliases.length || typeof text !== "string") return false;
   const wanted = new Set(aliases);
-  for (const match of text.matchAll(/@[A-Za-z0-9_-]+/gu)) {
-    const start = match.index!, end = start + match[0].length;
-    const segment = text.slice(0, start).split(/\s/u).at(-1) ?? "";
-    if (/(?:[a-z][a-z0-9+.-]*:\/\/|www\.)/iu.test(segment)) continue;
-    const before = start ? text[start - 1]! : "", after = end < text.length ? text[end]! : "";
-    if (before && /[A-Za-z0-9_@./:+%?=&-]/u.test(before)) continue;
-    if (after && (/[A-Za-z0-9_@/+-]/u.test(after) || (after === "." && end + 1 < text.length && /[A-Za-z0-9]/u.test(text[end + 1]!)))) continue;
-    if (wanted.has(match[0].slice(1).toLowerCase())) return true;
+  for (const segmentMatch of text.matchAll(/\S+/gu)) {
+    const segment = segmentMatch[0];
+    if (/(?:^|[^a-z0-9+.-])[a-z][a-z0-9+.-]*:\/\/|www\./iu.test(segment)) continue;
+    const pathLike = segment.includes("/");
+    for (const match of segment.matchAll(/@[A-Za-z0-9_-]+/gu)) {
+      const start = match.index!, end = start + match[0].length;
+      const before = start ? segment[start - 1]! : "", after = end < segment.length ? segment[end]! : "";
+      if ((before === "#" && pathLike) || (before && /[A-Za-z0-9_@./:+%?=&-]/u.test(before))) continue;
+      if (after && (/[A-Za-z0-9_@/+-]/u.test(after) || (after === "." && end + 1 < segment.length && /[A-Za-z0-9]/u.test(segment[end + 1]!)))) continue;
+      if (wanted.has(match[0].slice(1).toLowerCase())) return true;
+    }
   }
   return false;
 }

@@ -1250,10 +1250,12 @@ export class PersonalToolsService implements PersonalHttpService {
   }
   #twinHostAllowed(owner: string, group: import("./digital-twin/model.ts").TwinGroup, target: ExecTarget | "required" | null): boolean {
     try {
-      if (this.#executor?.dedicated?.(owner) != null) return false;
+      const soleOwner = this.#twinSoleOwner?.() ?? null;
+      const bridgeOwner = this.#nativeCliOwner === this.#twinSoleOwner ? soleOwner : this.#ownerPin();
+      if (this.#executor?.dedicated?.(owner) != null || (!this.#nativeCliMultiUser && bridgeOwner !== owner)) return false;
       return target !== null && target !== "required" && this.#execution !== null && allowsTrustedTwinHostExecution({
-        owner, soleOwner: this.#twinSoleOwner?.() ?? null, multiUser: this.#nativeCliMultiUser,
-        authorized: group.hostExecutionAuthorized, uid: typeof process.getuid === "function" ? process.getuid() : null,
+        owner, soleOwner, multiUser: this.#nativeCliMultiUser,
+        authorized: group.hostExecutionAuthorized, uid: typeof process.getuid === "function" ? process.getuid() : null, euid: typeof process.geteuid === "function" ? process.geteuid() : null,
         executorMode: this.#executor?.mode ?? null, dedicated: target.dedicated, inProcess: this.#inProcess !== null, rehearsal: this.#rehearsal,
       });
     } catch { return false; }

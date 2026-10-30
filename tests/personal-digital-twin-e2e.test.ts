@@ -52,11 +52,11 @@ async function fixture(prepare: (args: { root: string; owner: string; owner2: st
 }
 
 test.each([
-  ["approval", "none"], ["automatic", "none"],
+  ["approval", "none"], ["automatic", "none"], ["approval", "alias"],
   ["approval", "before"], ["automatic", "before"], ["approval", "after"], ["automatic", "during"], ["approval", "disable"], ["automatic", "disable_during"], ["approval", "accepted"], ["approval", "crossowner"], ["approval", "rotation"], ["approval", "busy"], ["approval", "busy_before"],
   ...(process.env.VOXLOOM_TASK6_CRASH_ROOT ? [["automatic", "crash"] as const] : []),
 ] as const)("root handles %s delivery with %s resource change", async (mode, change) => {
-  const priorBinary = process.env.VOXLOOM_DWS_BINARY, priorHash = process.env.VOXLOOM_DWS_SHA256, priorSandbox = process.env.VOXLOOM_PERSONAL_PROVIDER_SANDBOX;
+  const priorBinary = process.env.VOXLOOM_DWS_BINARY, priorHash = process.env.VOXLOOM_DWS_SHA256, priorSandbox = process.env.VOXLOOM_PERSONAL_PROVIDER_SANDBOX, priorMulti = process.env.VOXLOOM_NATIVE_CLI_MULTI_USER;
   const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
   const model = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(req) {
     const body = await req.json() as { stream?: boolean; tools?: unknown[] };
@@ -69,15 +69,17 @@ test.each([
   cleanups.push(() => model.stop(true));
   let f: Awaited<ReturnType<typeof fixture>> | undefined;
   try {
+    process.env.VOXLOOM_NATIVE_CLI_MULTI_USER = "1";
     f = await fixture(({ root, owner, owner2 }) => {
       const binary = join(root, "controlled-dws"), fields = { type: { type: "string" }, conversation_id: { type: "string", format: "open_conversation_id" }, message_id: { type: "string", format: "open_message_id" }, sender_open_dingtalk_id: { type: "string", format: "open_dingtalk_id" }, content: { type: "string" } };
       const event = (key: string, rule: string, required: string[]) => JSON.stringify({ event_key: key, rule_type: rule, required_params: required, schema: { type: "object", properties: fields } });
       const search = JSON.stringify({ cli_path: "chat +chat-search", availability: "available", effect: "read", parameters: { query: { type: "string" }, "page-all": { type: "boolean" }, "page-limit": { type: "integer" } } });
       const reply = JSON.stringify({ cli_path: "chat +messages-reply", availability: "available", effect: "write", confirmation: "user_required", parameters: { "conversation-id": { type: "string" }, "message-id": { type: "string" }, text: { type: "string" }, "idempotency-key": { type: "string" } } });
-      const line = (type: string, id: string) => JSON.stringify({ type, conversation_id: "room", message_id: id, sender_open_dingtalk_id: "member", content: "hello" });
+      const line = (type: string, id: string) => JSON.stringify({ type, conversation_id: "room", message_id: id, sender_open_dingtalk_id: "member", content: change === "alias" && type === "user_im_message_receive_group" && id === "trigger" ? "@kafe hello" : "hello" });
       const script = `#!/bin/sh\ncase "$*" in\n*' version') printf 'Version: v1.0.62\\nCommit: 70323e1\\n' ;;\n*' event schema user_im_message_receive_group --flatten') echo '${event("user_im_message_receive_group", "group", ["group"])}' ;;\n*' event schema user_im_message_receive_at --flatten') echo '${event("user_im_message_receive_at", "at", [])}' ;;\n*' schema --cli-path chat +chat-search --compact') echo '${search}' ;;\n*' schema --cli-path chat +messages-reply --compact') echo '${reply}' ;;\n*' schema --cli-path contact user search --compact') echo '{"cli_path":"contact user search","canonical_path":"contact.search_contact_by_key_word","availability":"available","effect":"read","parameters":{"query":{"type":"string","property":"keyword"}}}' ;;\n*' contact user search --query person --format json') echo '{"result":[{"userId":"person","openDingTalkId":"self"}]}' ;;\n*' event consume --help') echo 'Usage: dws event consume --flatten --group' ;;\n*' event stop --help') echo 'Usage: dws event stop [subscribe_id] --yes' ;;\n*' chat +chat-search --query test --page-all --page-limit 10 -f json') echo '{"chats":[{"openConversationId":"room","name":"Room"}],"count":1,"complete":true,"hasMore":false,"partial":false,"failedCount":0,"failures":[]}' ;;\n*' event consume user_im_message_receive_group --group room --flatten') echo '[event] ready event_key=user_im_message_receive_group bus_pid=1 subscribe_id=group' >&2; echo '${line("user_im_message_receive_group", "context")}'; echo '${line("user_im_message_receive_group", "trigger")}'; echo '${line("user_im_message_receive_group", "trigger")}'; trap 'exit 0' TERM; while :; do sleep 1; done ;;\n*' event consume user_im_message_receive_at --flatten') echo '[event] ready event_key=user_im_message_receive_at bus_pid=1 subscribe_id=mention' >&2; echo '${line("user_im_message_receive_at", "trigger")}'; echo '${line("user_im_message_receive_at", "trigger")}'; trap 'exit 0' TERM; while :; do sleep 1; done ;;\n*' chat +messages-reply '*) echo "$*" >> '${root}/sends'; while [ "$#" -gt 0 ]; do case "$1" in --idempotency-key) key="$2"; shift ;; esac; shift; done; echo "{\\"contractVersion\\":\\"im.message-reply.v1\\",\\"conversationId\\":\\"room\\",\\"referencedMessage\\":{\\"messageId\\":\\"trigger\\",\\"senderOpenDingTalkId\\":\\"member\\"},\\"idempotencyKey\\":\\"$key\\",\\"deliveryStatusKnown\\":true,\\"deliveryStatus\\":\\"accepted\\"}" ;;\n*' event stop group --yes') echo 'cancelled personal subscription group; personal bus still running' ;;\n*' event stop mention --yes') echo 'cancelled personal subscription mention; personal bus still running' ;;\n*) exit 8 ;; esac\n`;
       const otherGroup = JSON.stringify({ type: "user_im_message_receive_at", conversation_id: "other-room", message_id: "other", sender_open_dingtalk_id: "member", content: "private other group" });
       let controlledScript = script.replace(`echo '${line("user_im_message_receive_at", "trigger")}'`, `echo '${otherGroup}'; echo '${line("user_im_message_receive_at", "trigger")}'`);
+      if (change === "alias") controlledScript = controlledScript.replaceAll(`echo '${line("user_im_message_receive_at", "trigger")}';`, ":;");
       if (change === "busy" || change === "busy_before") controlledScript = controlledScript.replace("echo '{\"chats\":[", `if [ -f '${root}/hold-search' ]; then touch '${root}/search-started'; while [ -f '${root}/hold-search' ]; do sleep 0.1; done; fi; echo '{"chats":[`);
       if (change === "crash") {
         controlledScript = controlledScript.replaceAll("trap 'exit 0' TERM", `echo $$ >> '${root}/stream-pids'; trap 'exit 0' TERM`);
@@ -95,7 +97,7 @@ test.each([
           createPersonalCredentialDirs(root).ensureGenerationDir(account, "dws", candidate.generation);
         }
       } finally { store.close(); }
-      if (!["none", "crossowner", "rotation", "disable_during", "crash", "busy"].includes(change)) {
+      if (!["none", "alias", "crossowner", "rotation", "disable_during", "crash", "busy"].includes(change)) {
         const skill = join(root, "shared-reader"); mkdirSync(skill);
         writeFileSync(join(skill, "SKILL.md"), "---\nname: shared-reader\ndescription: shared reader\nvoxloom-access: read\n---\nRead shared information.\n");
         SkillLibrary.open(prepareAccountTenant(resolvePaths(root, {}), owner).root).install({ kind: "path", path: skill }, { actor: owner });
@@ -108,7 +110,7 @@ test.each([
     const candidates = await search.json() as { candidates: Array<{ id: string }> };
     const selected = await f.call(f.a, base + "/groups", "POST", { candidateIds: [candidates.candidates[0]!.id] }); expect(selected.status).toBe(200);
     const groups = await selected.json() as Array<{ id: string; revision: number }>;
-    if (!["none", "crossowner", "rotation", "disable_during", "crash", "busy"].includes(change)) {
+    if (!["none", "alias", "crossowner", "rotation", "disable_during", "crash", "busy"].includes(change)) {
       const planned = await f.call(f.a, base + `/groups/${groups[0]!.id}/share-plan`, "POST", { expectedRevision: groups[0]!.revision, skills: ["shared-reader"], plugins: [], mcp: [] });
       expect(planned.status).toBe(200);
       const plan = await planned.json() as { token: string };
@@ -118,14 +120,14 @@ test.each([
     }
     const installedSkill = join(f.root, "users", f.a.user.userId, "skill-library", "skills", "shared-reader", "SKILL.md");
     if (change === "before" || change === "busy_before") writeFileSync(installedSkill, "private altered content");
-    const enabledResponse = await f.call(f.a, base + "/groups/" + groups[0]!.id, "PATCH", { expectedRevision: groups[0]!.revision, enabled: true, replyMode: mode });
+    const enabledResponse = await f.call(f.a, base + "/groups/" + groups[0]!.id, "PATCH", { expectedRevision: groups[0]!.revision, enabled: true, replyMode: mode, hostExecutionAuthorized: true, ...(change === "alias" ? { triggerAliases: ["kafe"] } : {}) });
     expect(enabledResponse.status).toBe(200);
     const enabledGroup = await enabledResponse.json() as typeof groups[number];
     if (change === "crossowner") {
       expect((await f.call(f.b, base + "/config", "PATCH", { agentId: f.agent2.agentId, enabled: false, expectedRevision: 0 })).status).toBe(200);
       const found = await (await f.call(f.b, base + "/group-search", "POST", { query: "test" })).json() as { candidates: Array<{ id: string }> };
       const chosen = await (await f.call(f.b, base + "/groups", "POST", { candidateIds: [found.candidates[0]!.id] })).json() as typeof groups;
-      expect((await f.call(f.b, base + `/groups/${chosen[0]!.id}`, "PATCH", { expectedRevision: chosen[0]!.revision, enabled: true })).status).toBe(200);
+      expect((await f.call(f.b, base + `/groups/${chosen[0]!.id}`, "PATCH", { expectedRevision: chosen[0]!.revision, enabled: true, hostExecutionAuthorized: true })).status).toBe(200);
       expect((await f.call(f.b, base + "/config", "PATCH", { agentId: f.agent2.agentId, enabled: true, expectedRevision: 1 })).status).toBe(200);
     }
     expect((await f.call(f.a, base + "/config", "PATCH", { agentId: f.agent.agentId, enabled: true, expectedRevision: 1 })).status).toBe(200);
@@ -138,6 +140,10 @@ test.each([
     }
     expect(ready).toBe(true);
     if (!preAdmission) { expect(tasks).toHaveLength(1); expect(tasks[0]).toMatchObject({ request: { source: { provider: "digital_twin", conversationId: "room", messageId: "trigger" } } }); }
+    if (change === "alias") {
+      const db = new Database(join(f.root, "control", "personal-tools.sqlite"), { readonly: true });
+      try { expect(db.query<{ reason: string }, []>("SELECT json_extract(source_json, '$.digitalTwin.triggerReason') AS reason FROM personal_requests").get()?.reason).toBe("text_alias"); } finally { db.close(); }
+    }
     if (change === "during") { await entered.promise; writeFileSync(installedSkill, "private altered content"); release.resolve(); }
     if (change === "disable_during") {
       await entered.promise;
@@ -273,6 +279,7 @@ test.each([
     if (priorBinary === undefined) delete process.env.VOXLOOM_DWS_BINARY; else process.env.VOXLOOM_DWS_BINARY = priorBinary;
     if (priorHash === undefined) delete process.env.VOXLOOM_DWS_SHA256; else process.env.VOXLOOM_DWS_SHA256 = priorHash;
     if (priorSandbox === undefined) delete process.env.VOXLOOM_PERSONAL_PROVIDER_SANDBOX; else process.env.VOXLOOM_PERSONAL_PROVIDER_SANDBOX = priorSandbox;
+    if (priorMulti === undefined) delete process.env.VOXLOOM_NATIVE_CLI_MULTI_USER; else process.env.VOXLOOM_NATIVE_CLI_MULTI_USER = priorMulti;
   }
 }, 30_000);
 

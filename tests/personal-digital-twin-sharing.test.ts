@@ -34,6 +34,9 @@ for (const tamper of [false, true]) test(tamper ? "changed shared skill prevents
   let finish!:(value:{status:"completed";resultText:string})=>void;
   const finished=new Promise<{status:"completed";resultText:string}>(resolve=>{finish=resolve;});
   const link:PersonalExecutorLink={isLive:()=>true,dispatchRun:async args=>{dispatches.push(args);return {runRef:"ref",runtimeRunId:"rt",taskId:"execution"};},resumeRun:async()=>({runtimeRunId:"rt",taskId:"execution"}),runStatus:async()=>({status:"completed"}),cancelRun:async()=>{},awaitRun:()=>finished,releaseRun:()=>{}};
+  const previousPin = process.env.VOXLOOM_NATIVE_CLI_USER_ID;
+  process.env.VOXLOOM_NATIVE_CLI_USER_ID = SOURCE;
+  cleanups.push(() => { if (previousPin === undefined) delete process.env.VOXLOOM_NATIVE_CLI_USER_ID; else process.env.VOXLOOM_NATIVE_CLI_USER_ID = previousPin; });
   let soleOwner: string | null = SOURCE;
   const build=()=>new PersonalToolsService({platformRoot:world.root,isUserEnabled:id=>world.enabled.has(id),nativeCliOwner:()=>soleOwner,resolveAgent:()=>({revision:1,catalogRevision:1,actionIds:["dws.doc.search"]}),execution:{paths:world.paths,loadAgent:(_paths,ref)=>world.registry.getAgent(ref.agentId),executor:{mode:"local",link:()=>link,boundaryVerified:()=>true}}});
   const control=PersonalControlStore.open(world.root,{isUserEnabled:()=>true});cleanups.push(()=>control.close());

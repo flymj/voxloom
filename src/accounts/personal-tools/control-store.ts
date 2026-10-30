@@ -777,7 +777,7 @@ export class PersonalControlStore {
         catch { throw new PersonalRecoveryError("STORE_BUSY"); }
         if (version !== undefined && version >= 4 && version < 33) throw new PersonalRecoveryError("STORE_NEEDS_MIGRATION");
         if (version === 0) throw new PersonalRecoveryError("NOTHING_TO_RECOVER"); // empty file: a real open would only create the schema
-        if (version !== 32) fail("UNAVAILABLE");
+        if (version !== 33) fail("UNAVAILABLE");
         return new PersonalControlStore(db, () => true, true);
       } catch (error) {
         try { db?.close(); } catch { /* Keep cleanup details out of errors. */ }
