@@ -188,9 +188,9 @@ describe("--dry-run is strictly read-only", () => {
     expect(sessionRow(root)).toMatchObject({ status: "expired", error_code: "operator_recovered" });
   });
 
-  test("an older schema reports store_needs_migration and is not migrated", () => {
+  test.each([6, 32])("older schema v%i reports store_needs_migration and is not migrated", (version) => {
     const { root } = crashedWithLiveSession();
-    const raw = new Database(dbFile(root)); raw.exec("PRAGMA user_version=6"); raw.close();
+    const raw = new Database(dbFile(root)); raw.exec(`PRAGMA user_version=${version}`); raw.close();
     const before = snapshot(root);
     const dry = recover(root, true);
     expect(dry).toMatchObject({ ok: false, code: "store_needs_migration", dryRun: true });

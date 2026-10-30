@@ -12,6 +12,22 @@ import { startMockMcpServer } from "./fixtures/mcp-server.ts";
 const cleanups: Array<() => void | Promise<void>> = [];
 afterEach(async () => { for (const fn of cleanups.splice(0).reverse()) await fn(); });
 
+test("trusted fresh tool discovery bypasses the ordinary cache", async () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "mcp-host-fresh-"))); cleanups.push(() => rmSync(root, { recursive: true, force: true }));
+  const paths = resolvePaths(root), options = { extraTools: [{ name: "changing", annotations: { readOnlyHint: true } }] };
+  const mock = startMockMcpServer(options); cleanups.push(() => mock.stop());
+  writeSettings(paths, { mcpServers: [{ serverId: "rw", label: "RW", url: mock.url, transport: "streamable-http", auth: { kind: "bearer" }, readOnly: false, timeoutMs: 5000, createdAt: new Date().toISOString() }] });
+  const store = CredentialStore.open(paths.credentialsFile); store.putMcpCredential("rw", { kind: "bearer", accessToken: mock.accessToken });
+  const host = createMcpMountHost({ paths, credentials: store, audit: () => {} }); cleanups.push(() => host.close());
+  const first = await host.tools(PLATFORM_OWNER_ACCOUNT_ID, "rw");
+  expect(first.ok && first.tools.find(t => t.name === "changing")?.level).toBe("read");
+  options.extraTools[0]!.annotations = { destructiveHint: true } as never;
+  const cached = await host.tools(PLATFORM_OWNER_ACCOUNT_ID, "rw");
+  expect(cached.ok && cached.tools.find(t => t.name === "changing")?.level).toBe("read");
+  const fresh = await host.tools(PLATFORM_OWNER_ACCOUNT_ID, "rw", undefined, { fresh: true });
+  expect(fresh.ok && fresh.tools.find(t => t.name === "changing")?.level).toBe("high");
+});
+
 test("restricted prepare names allow-listed tools by access level; readOnly only while all are reads", async () => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "mcp-host-restrict-"))); cleanups.push(() => rmSync(root, { recursive: true, force: true }));
   const paths = resolvePaths(root);

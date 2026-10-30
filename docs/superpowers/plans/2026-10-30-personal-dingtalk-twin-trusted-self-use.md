@@ -1,0 +1,7 @@
+# Personal twin trusted self-use delivery
+
+Implementer Terra; lead Sol; independent reviewer Astra. Current spec: `docs/superpowers/specs/2026-10-30-personal-dingtalk-twin-trusted-self-use-addendum.md`. User authorized immediate implementation; no further design approval wait.
+
+1. Stop strict Linux scope/relay/broker expansion. Preserve committed primitives and safely retain unfinished work without production wiring or readiness claims. Add the per-group consent and text aliases in one v33 migration, HTTP/store/Console contract and explicit owner-facing consent.
+2. Apply one live trusted-use guard at digital-twin admission/resume/dispatch and subsequent authority/tool/result/send boundaries; require real nonroot/local/live, dynamic sole-owner or explicit platform multi-user trust, and current group consent. Cover shared-command shortcut and no-plugin Bash, preserving requester identity and existing sharing/approval semantics. Add host-derived text-alias triggers with first-seen/message-level deduplication and real-mention coexistence.
+3. Run meaningful focused store/HTTP/UI/service/root assembly regressions, typecheck and Console generation checks. Independently review the final delta; fix the confirmed findings. Freeze, run `bun run verify` once, retain exact summary and same-environment baseline attribution, and execute stages stopped by known baseline failures separately. Report actual limits and dual-remote publication status truthfully; no real groups or external sends are enabled.

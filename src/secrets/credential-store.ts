@@ -8,18 +8,21 @@ import {
   unlinkSync,
   writeFileSync,
 } from "node:fs";
-import { createHash } from "node:crypto";
+import { createHash, createHmac, randomBytes, randomUUID } from "node:crypto";
 import { dirname } from "node:path";
 import { sealedSecret } from "../config/shell-secrets.ts";
 
 export interface CredentialValue {
   value: string;
   generation: number;
+  incarnation?: string;
 }
 
 interface CredentialDocument {
   schemaVersion: 1;
   values: Record<string, CredentialValue>;
+  twinProofInitialized?: boolean;
+  twinProofKey?: string;
 }
 
 const LOCK_TIMEOUT_MS = 10_000;
@@ -73,9 +76,11 @@ function parseDocument(text: string): CredentialDocument {
     values[key] = {
       value: (candidate as { value: string }).value,
       generation: (candidate as { generation: number }).generation,
+      ...((candidate as { incarnation?: unknown }).incarnation === undefined ? {} : { incarnation: String((candidate as { incarnation: unknown }).incarnation) }),
     };
   }
-  return { schemaVersion: 1, values };
+  const doc = value as { twinProofInitialized?: unknown; twinProofKey?: unknown };
+  return { schemaVersion: 1, values, ...(doc.twinProofInitialized === undefined ? {} : { twinProofInitialized: doc.twinProofInitialized as boolean }), ...(doc.twinProofKey === undefined ? {} : { twinProofKey: doc.twinProofKey as string }) };
 }
 
 export const KNOWLEDGE_SOURCE_TOKEN_PATTERN = /^[A-Za-z0-9_-]{32,256}$/u;
@@ -394,7 +399,7 @@ export class CredentialStore {
       if (parsed.kind === "headers") updatedAt = Math.max(...Object.values(headerMeta!).map((meta) => meta.updatedAt ?? 0));
       const value = JSON.stringify({ ...parsed, updatedAt, ...(headerMeta === undefined ? {} : { headerMeta }) });
       const generation = (stored?.generation ?? 0) + 1;
-      document.values[ref] = { value, generation };
+      document.values[ref] = { value, generation, incarnation: randomUUID() };
       this.writeDocument(document);
       return generation;
     });
@@ -413,6 +418,25 @@ export class CredentialStore {
     } catch {
       return null;
     }
+  }
+
+  /** Private, stable host evidence. Never return this value to a client or log. */
+  mcpCredentialProof(serverId: string): string | null {
+    const ref = mcpRef(serverId);
+    return withCredentialLock(this.path, () => {
+      const document = this.read(), entry = document.values[ref];
+      if (!entry) return null;
+      parseMcpCredential(JSON.parse(entry.value));
+      let changed = false;
+      if (document.twinProofInitialized === undefined && document.twinProofKey === undefined) {
+        document.twinProofKey = randomBytes(32).toString("hex"); document.twinProofInitialized = true; changed = true;
+      }
+      if (document.twinProofInitialized !== true || typeof document.twinProofKey !== "string" || !/^[a-f0-9]{64}$/.test(document.twinProofKey)) throw Error("mcp_proof_key_unavailable");
+      if (entry.incarnation === undefined) { entry.incarnation = randomUUID(); changed = true; }
+      if (!/^[0-9a-f-]{36}$/.test(entry.incarnation)) throw Error("mcp_proof_record_invalid");
+      if (changed) this.writeDocument(document);
+      return createHmac("sha256", Buffer.from(document.twinProofKey, "hex")).update(JSON.stringify([ref, entry.generation, entry.incarnation, entry.value])).digest("hex");
+    });
   }
 
   /** Also drops a not-yet-moved legacy `knowledge-source:<id>` token of the same id. */

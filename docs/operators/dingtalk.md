@@ -5,6 +5,9 @@ VoxLoom separates a reusable **Agent definition** from a conversation-specific
 different workspace and cannot read another group's knowledge, messages,
 coding tasks, actor attribution, or notification state.
 
+For a personal account's selected-group digital twin, see the separate
+[personal digital twin guide](personal-digital-twin.md).
+
 ## 1. Create Agent definitions
 
 There is one kind of Agent: the general Agent (instructions, model, workspace

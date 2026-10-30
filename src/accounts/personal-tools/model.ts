@@ -105,7 +105,9 @@ export interface PersonalRequestSource {
   schedule?: import("./schedule-conversation.ts").ScheduleOrigin;
   /** Host-only frozen ingress settings; never part of caller task input or public task source. */
   ingressContext?: InstallationRunContext;
-  provider: "web" | "dingtalk" | "workbench" | "routine" | "agent" | "a2a";
+  /** Captured by the host; never accepted as browser or model authority. */
+  digitalTwin?: { identity: import("./digital-twin/model.ts").TwinIdentity; configRevision: number; groupId: string; groupRevision: number; replyMode: "approval" | "automatic"; agentId: string; scopeFingerprint: string; triggerReason?: "platform_mention" | "text_alias" };
+  provider: "web" | "dingtalk" | "workbench" | "routine" | "agent" | "a2a" | "digital_twin";
   /** Configured application/organization namespace from trusted ingress; never a display-name lookup. */
   connectionScope: string;
   conversationId: string;

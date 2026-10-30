@@ -1,0 +1,9 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "lib": ["ES2024", "DOM", "DOM.Iterable"],
+    "types": ["bun"]
+  },
+  "include": ["src/channels/workbench/markdown/client/**/*.ts", "tests/workbench-markdown.test.ts"],
+  "exclude": []
+}

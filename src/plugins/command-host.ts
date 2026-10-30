@@ -14,7 +14,7 @@ import { joinedArgvBytes, nativeCliArgTooLong, NATIVE_CLI_MAX_ARGV_COUNT, NATIVE
 import type { ResolvedPluginDependency } from './dependencies.ts';
 import type { PluginResourceSelection } from './model.ts';
 import { PluginRegistry } from './registry.ts';
-export type PluginLaunchPurpose = 'auth' | 'health' | 'disconnect' | 'command';
+export type PluginLaunchPurpose = 'auth' | 'health' | 'disconnect' | 'command' | 'twin_stream' | 'twin_search' | 'twin_self' | 'twin_send' | 'twin_stop' | 'twin_cleanup_probe';
 export type PluginIsolationPolicy = 'unsandboxed' | 'seatbelt';
 export interface PluginLaunchScope {
     readonly purpose: PluginLaunchPurpose;
@@ -77,6 +77,7 @@ interface PrivateLaunch {
     cleanup(): Promise<void>;
     armed: boolean;
     consumed: boolean;
+    saturated?: boolean;
     intent?: PersonalProcessIntent;
     result?: PersonalProcessOutcome;
 }
@@ -114,12 +115,14 @@ export class PluginCommandHost {
         policy?: (pluginId: string) => PluginIsolationPolicy;
         processHost?: PersonalProcessHost;
         processHosts?: Partial<Record<PluginIsolationPolicy, PersonalProcessHost>>;
+        /** Trusted composition root only: true requires proof for this exact captured dependency selection. */
+        verifyTwinContract?: (selection: PluginResourceSelection, request: PluginCommandRequest) => boolean;
     } = {}) {
         this.dirs = options.dirs ?? createPersonalCredentialDirs(store.plugins().platformRoot);
         this.#registry = new PluginRegistry(store.plugins());
     }
     #assert(request: PluginCommandRequest) { if (request.signal.aborted || Date.now() >= request.deadline)
-        throw Error('plugin_launch_cancelled'); this.store.assertPluginLaunch(request.claim, request.userId, request.pluginId, request.generation, request.purpose); const capture = this.store.claimPluginResources(request.claim); if (!capture?.commandsReady || JSON.stringify(capture.selection) !== JSON.stringify(request.selection))
+        throw Error('plugin_launch_cancelled'); if(request.purpose==='twin_stream' || request.purpose==='twin_search' || request.purpose==='twin_self' || request.purpose==='twin_send' || request.purpose==='twin_stop' || request.purpose==='twin_cleanup_probe') { if(request.pluginId!=='dws') throw Error('plugin_launch_refused'); if(request.purpose!=='twin_cleanup_probe' && this.options.verifyTwinContract?.(request.selection,request)!==true) throw Error('twin_contract_unavailable'); if(request.purpose==='twin_stream') this.store.assertTwinStreamLaunch(request.claim,request.userId,request.generation,request.identity,request.argv); else if(request.purpose==='twin_search' || request.purpose==='twin_self') this.store.assertTwinSearchLaunch(request.claim,request.userId,request.generation,request.identity,request.argv); else if(request.purpose==='twin_send') this.store.assertTwinSendLaunch(request.claim,request.userId,request.generation,request.identity,request.argv); else if(request.purpose==='twin_cleanup_probe') this.store.assertTwinCleanupProbeLaunch(request.claim,request.userId,request.generation,request.identity,request.argv); else this.store.assertTwinStopLaunch(request.claim,request.userId,request.generation,request.identity,request.argv); } else this.store.assertPluginLaunch(request.claim, request.userId, request.pluginId, request.generation, request.purpose); const capture = this.store.claimPluginResources(request.claim); if (!capture?.commandsReady || JSON.stringify(capture.selection) !== JSON.stringify(request.selection))
         throw Error('plugin_launch_refused'); }
     #host(policy: PluginIsolationPolicy) {
         const override = this.options.processHosts?.[policy] ?? this.options.processHost;
@@ -164,7 +167,7 @@ export class PluginCommandHost {
             serialized: string;
         }>();
         let open = true;
-        const scope: PluginLaunchScope = Object.freeze({ purpose: request.purpose, isolation: policy, credentialRoot, temporaryRoot, prepare: (input: Parameters<PluginLaunchScope['prepare']>[0]) => {
+        const scope: PluginLaunchScope = Object.freeze({ purpose: request.purpose === 'twin_self' || request.purpose === 'twin_send' ? 'command' : request.purpose === 'twin_stream' || request.purpose === 'twin_search' || request.purpose === 'twin_stop' || request.purpose === 'twin_cleanup_probe' ? 'health' : request.purpose, isolation: policy, credentialRoot, temporaryRoot, prepare: (input: Parameters<PluginLaunchScope['prepare']>[0]) => {
                 if (!open)
                     throw Error('plugin_scope_closed');
                 this.#assert(request);
@@ -214,6 +217,8 @@ export class PluginCommandHost {
             const plan = plans.get(launch.prepared);
             if (!plan || JSON.stringify(launch.prepared) !== plan.serialized)
                 throw Error('plugin_launch_plan_invalid');
+            // Only the host-owned stop for the recorded subscription may pass the CLI confirmation gate.
+            if (request.purpose === 'twin_stop' || request.purpose === 'twin_send') plan.snapshot.command.push('--yes');
             if (!Number.isFinite(launch.deadlineAt) || launch.deadlineAt > request.deadline || launch.deadlineAt <= Date.now() || typeof launch.cleanup !== 'function' || !Array.isArray(launch.credentialMasks) || launch.credentialMasks.some(s => typeof s !== 'string'))
                 throw Error('plugin_launch_invalid');
             // The host owns both the file and this fixed exec-only wrapper. Body bytes never
@@ -260,16 +265,21 @@ export class PluginCommandHost {
             throw e;
         }
         const host = this.#host(state.policy);
+        const saturation = state.request.purpose === 'twin_stream' ? new AbortController() : undefined;
+        const bytes = { stdout: 0, stderr: 0 };
+        const threshold = Math.max(1, Math.floor((outputLimitBytes ?? 65_536) / 2));
+        const observer = saturation ? (stream: 'stdout' | 'stderr', chunk: string) => {
+            const observed = onOutput?.(stream,chunk);
+            bytes[stream] += Buffer.byteLength(chunk);
+            if (bytes[stream] >= threshold) { state.saturated = true; saturation.abort(); }
+            return observed;
+        } : onOutput;
+        const signal = saturation ? AbortSignal.any([state.request.signal,saturation.signal]) : state.request.signal;
         try {
-            let result = await host.run({ intent, runId: `plugin-${randomUUID()}`, signal: state.request.signal, deadlineAt: state.deadline, prepared: state.prepared, ...(onOutput ? { onOutput } : {}), ...(outputLimitBytes === undefined ? {} : { outputLimitBytes }) });
+            let result = await host.run({ intent, runId: `plugin-${randomUUID()}`, signal, deadlineAt: state.deadline, prepared: state.prepared, ...(observer ? { onOutput: observer } : {}), ...(outputLimitBytes === undefined ? {} : { outputLimitBytes }) });
             if (result.cleanup !== 'confirmed')
                 result = await host.reconcile(intent);
-            if (result.cleanup === 'confirmed') {
-                await state.cleanup();
-                state.armed = false;
-            }
-            state.result = result;
-            return result;
+            return await this.#finalize(state,result);
         }
         catch (e) {
             if (e instanceof PersonalProcessHostError && ['INVALID_INPUT', 'NOT_READY', 'CANCELLED', 'START_DENIED'].includes(e.code)) {
@@ -280,19 +290,33 @@ export class PluginCommandHost {
             throw e;
         }
     }
+    /** Every confirmed closure, including a later reconcile, passes the same receipt gate. */
+    async #finalize(state: PrivateLaunch, outcome: PersonalProcessOutcome): Promise<PersonalProcessOutcome> {
+        let result = outcome;
+        if (state.saturated && result.cleanup === 'confirmed') result = { ...result, truncated: true, publicError: 'STREAM_OUTPUT_SATURATED' };
+        if (result.cleanup === 'confirmed') {
+            await state.cleanup();
+            state.armed = false;
+            if (state.request.purpose === 'twin_stop') {
+                const id = state.request.argv[2]!;
+                const receipt = `cancelled personal subscription ${id}; `;
+                if (result.processStatus === 'completed' && result.returncode === 0 && !result.truncated && result.authority === 'valid'
+                  && ['personal bus still running', 'personal bus stopped', 'personal bus is not running'].some(end => result.stdout.trim() === receipt + end)) {
+                    this.store.acknowledgeTwinStop(state.request.claim,id);
+                } else result = { ...result, cleanup: 'pending', publicError: 'STREAM_CLEANUP_UNVERIFIED' };
+            }
+        }
+        state.result = result;
+        return result;
+    }
     async reconcilePrepared(launch: IssuedLaunch): Promise<PersonalProcessOutcome> {
         const state = this.#issued.get(launch);
         if (!state?.intent)
             throw Error('plugin_launch_invalid');
-        if (!state.armed && state.result?.cleanup === 'confirmed')
+        if (!state.armed && state.result)
             return state.result;
         const result = await this.#host(state.policy).reconcile(state.intent);
-        if (result.cleanup === 'confirmed') {
-            await state.cleanup();
-            state.armed = false;
-        }
-        state.result = result;
-        return result;
+        return await this.#finalize(state,result);
     }
     async shutdown() { await this.#service?.shutdown(); }
 }

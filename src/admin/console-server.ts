@@ -796,6 +796,7 @@ export async function startAdminConsole(options: {
     knownSecrets: () => opsKnownSecretValues(registry, credentials),
   });
   let closed = false;
+  let stopPromise: Promise<void> | null = null;
   let origin = "";
   let reconcileTimer: ReturnType<typeof setInterval> | null = null;
   let pumpTimer: ReturnType<typeof setInterval> | null = null;
@@ -813,6 +814,7 @@ export async function startAdminConsole(options: {
     void knowledgeProvisioner.reconcile();
   };
   let personalService: PersonalToolsService | null = null;
+  let twinHost: import("../accounts/personal-tools/digital-twin/composition.ts").TwinHost | null = null;
   // Root only: the unified capability grant store (never opened in account workers).
   let grantStore: GrantStore | null = null;
   let machineDirectory: AccountMachineDirectory | null = null;
@@ -1106,6 +1108,7 @@ export async function startAdminConsole(options: {
       for (const result of personalService.pluginBootstrapStatus()) {
         if (result.reason !== null) console.warn(`VoxLoom plugin ${result.pluginId}: ${result.reason}`);
       }
+      if (!rehearsal.enabled) twinHost = personalService.createTwinHost(resolver, options.paths, mcpMount);
       bindParentLinkRunEventsSink(personalService);
       accountContext.healthPersonal = { waitingForAccount: () => personalService!.waitingForAccount(), activeAuthProviders: (userId, at) => personalService!.activeAuthProviders(userId, at) };
       if (!rehearsal.enabled) {
@@ -1312,6 +1315,7 @@ export async function startAdminConsole(options: {
         },
         });
       accountContext.personal = new PersonalHttp({ origin, allowOrigin: request => originAllowed(request, origin, loopback), auth: accountContext.auth, service: personalService!, plugins: personalService!.plugins(),
+        ...(twinHost === null ? {} : { twin: twinHost }),
         agents: userId => agentResolver!.list(userId),
         ownedAgentGrants: (userId, agentId) => agentResolver!.grantsOfOwnAgent(userId, agentId),
         agentGrantsFor: (userId, refs) => agentResolver!.grantsFor(userId, refs),
@@ -1343,6 +1347,7 @@ export async function startAdminConsole(options: {
         // Restart: finish or keep following inbound tasks whose terminal was never projected.
         void a2a.resume().catch(() => undefined);
       }
+      await twinHost?.start();
       const reconcile = () => {
         if (closed) return;
         void knowledge?.reconcile();
@@ -1395,9 +1400,10 @@ export async function startAdminConsole(options: {
       origin,
       openUrl: `${origin}/#token=${encodeURIComponent(token)}`,
       token,
-      async stop() {
-        if (closed) return;
+      stop() {
+        if (stopPromise) return stopPromise;
         closed = true;
+        return stopPromise = (async () => {
         if (reconcileTimer !== null) clearInterval(reconcileTimer);
         if (pumpTimer !== null) clearInterval(pumpTimer);
         // Let an in-flight push settle before the registry closes, so a delivery is
@@ -1405,14 +1411,17 @@ export async function startAdminConsole(options: {
         await pumpPending?.catch(() => {});
         const closingKnowledge = knowledge?.close();
         await server.stop(true);
+        let twinStopError: unknown;
+        try { await twinHost?.stop(); } catch (error) { twinStopError = error; }
         // The link goes first: its session end fails the in-flight personal runs through the (still open) service.
         await closeChannelTasks();
         await scheduleHost?.stop();
         executorLink?.stop();
         stopDedicatedLinks();
+        await personalService?.shutdown();
         await mcpMount.close().catch(() => {});
         await accountContext.a2a?.close(); // stop projecting before the service goes away: a failing poll would mark the task failed
-        await personalService?.drain().catch(() => {});
+        twinHost?.close();
         personalService?.close();
         machineDirectory?.close();
         await accountContext.kbCreate?.stop();
@@ -1422,6 +1431,8 @@ export async function startAdminConsole(options: {
         await closeRuntime();
         workspaces.close();
         registry.close();
+        if (twinStopError) throw twinStopError;
+        })();
       },
     };
   } catch (error) {
@@ -1429,13 +1440,15 @@ export async function startAdminConsole(options: {
     if (reconcileTimer !== null) clearInterval(reconcileTimer);
     if (pumpTimer !== null) clearInterval(pumpTimer);
     await stopServer?.();
+    try { await twinHost?.stop(); } catch { /* Preserve the startup error while completing shutdown. */ }
     await closeChannelTasks();
     await scheduleHost?.stop();
     executorLink?.stop();
     stopDedicatedLinks();
+    await personalService?.shutdown();
     await mcpMount.close().catch(() => {});
     await accountContext.a2a?.close();
-    await personalService?.drain().catch(() => {});
+    twinHost?.close();
     personalService?.close();
     machineDirectory?.close();
     await accountContext.kbCreate?.stop();
