@@ -93,7 +93,10 @@ export const WORKBENCH_HTML = `<!doctype html>
         <summary>持续任务 <span id="loop-count"></span></summary>
         <section id="loop-panel" class="loop-panel" aria-label="持续任务" hidden></section>
       </details>
-      <section class="transcript" id="transcript" aria-live="polite"><div class="transcript-inner" id="transcript-inner"></div></section>
+      <div class="transcript-wrap">
+        <section class="transcript" id="transcript" aria-live="polite"><div class="transcript-inner" id="transcript-inner"></div></section>
+        <button type="button" class="jump-new" id="jump-new" hidden>新消息 ↓</button>
+      </div>
       <form class="composer" id="composer" data-web-ime-anchor>
         <button type="button" class="icon-btn" disabled title="附件稍后支持" aria-label="附件">+</button>
         <textarea id="draft" rows="1" placeholder="先选择一个 Agent" disabled></textarea>
@@ -235,7 +238,7 @@ body { background: var(--bg); color: var(--ink); font-size: var(--fs-base); line
 .thread-meta .dot { width: 6px; height: 6px; border-radius: var(--r-pill); background: var(--accent); }
 .thread-meta .dot[hidden] { display: none; }
 .avatar {
-  width: 24px; height: 24px; border-radius: var(--r-pill); display: grid; place-items: center;
+  position: relative; width: 24px; height: 24px; border-radius: var(--r-pill); display: grid; place-items: center;
   font-size: 12px; font-weight: 700; color: var(--bg); background: var(--muted); flex: none;
 }
 .avatar.team-avatar { background: var(--peer); color: var(--link); }
@@ -356,16 +359,36 @@ body { background: var(--bg); color: var(--ink); font-size: var(--fs-base); line
 .loop-create textarea { flex: 1; min-width: 0; resize: vertical; background: var(--panel); color: inherit; border: 1px solid var(--line); border-radius: var(--r-1); padding: 8px; }
 
 /* transcript: the single vertical scroller of the stage, with a centred content column */
+.transcript-wrap { grid-area: log; position: relative; min-height: 0; min-width: 0; display: grid; grid-template-rows: minmax(0, 1fr); grid-template-columns: minmax(0, 1fr); }
 .transcript {
-  grid-area: log; overflow-y: auto; overflow-x: hidden; overscroll-behavior: contain; scrollbar-gutter: stable;
+  overflow-y: auto; overflow-x: hidden; overscroll-behavior: contain; scrollbar-gutter: stable;
   min-height: 0; min-width: 0; padding: 20px 24px;
 }
 .transcript-inner { max-width: var(--content-w); width: 100%; margin: 0 auto; display: grid; align-content: start; gap: 18px; min-width: 0; }
 .msg, .md { min-width: 0; overflow-wrap: anywhere; }
 .msg { max-width: min(46rem, 100%); }
-.msg.is-user { justify-self: end; background: var(--bubble); border-radius: var(--r-3); padding: 10px 14px; }
+.msg.is-user { justify-self: end; max-width: 70%; background: var(--bubble); border-radius: var(--r-3); padding: 10px 14px; }
+.msg.is-user .msg-time { margin-top: 4px; text-align: right; }
 .msg.is-bot, .msg.is-peer { justify-self: start; }
-.msg.is-peer { background: var(--peer); border-radius: var(--r-3); padding: 10px 14px; }
+.msg.is-peer { background: var(--peer); border-left: 3px solid var(--line-2); border-radius: var(--r-2); padding: 10px 14px; }
+.msg-head { display: flex; align-items: center; gap: 8px; margin-bottom: 4px; min-width: 0; font-size: 12px; color: var(--muted); }
+.msg-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; color: var(--ink-2); }
+.msg-time { color: var(--muted-2); font-size: 12px; font-variant-numeric: tabular-nums; flex: none; }
+.msg.is-continued { margin-top: -10px; }
+.date-sep { display: flex; align-items: center; gap: 12px; color: var(--muted-2); font-size: 12px; }
+.date-sep::before, .date-sep::after { content: ""; flex: 1; height: 1px; background: var(--line); }
+.notice { justify-self: center; display: flex; align-items: center; gap: 10px; max-width: 100%; padding-left: 10px; border-left: 2px dashed var(--line-2); color: var(--muted); font-size: 13px; overflow-wrap: anywhere; }
+.notice-text { min-width: 0; white-space: pre-wrap; }
+.avatar .ai { position: absolute; right: -4px; bottom: -4px; padding: 0 2px; border-radius: var(--r-pill); background: var(--panel); color: var(--ink-2); box-shadow: inset 0 0 0 1px var(--line-2); font-size: 6px; font-style: normal; font-weight: 700; line-height: 10px; }
+.empty-copy .avatar { width: 32px; height: 32px; font-size: 14px; margin: 0 auto 12px; }
+.empty-copy p { margin: 0; }
+.jump-new {
+  position: absolute; right: 24px; bottom: 16px; z-index: 2;
+  background: var(--panel); color: var(--ink); border: 1px solid var(--line-2); border-radius: var(--r-pill);
+  padding: 6px 12px; font: inherit; font-size: 12px; cursor: pointer; box-shadow: var(--shadow-pop);
+}
+.jump-new:hover { background: var(--panel-2); }
+.jump-new[hidden] { display: none; }
 .msg a { color: var(--link); }
 .msg code { font-variant-ligatures: none; font-family: var(--mono); background: var(--panel-2); padding: 1px 5px; border-radius: var(--r-1); font-size: 13px; }
 .msg .meta { color: var(--muted); font-size: 12px; margin-bottom: 4px; }
@@ -550,6 +573,7 @@ const loopHost = document.querySelector("#loop-panel");
 const loopStrip = document.querySelector("#loop-strip");
 const loopCount = document.querySelector("#loop-count");
 const whoMenu = document.querySelector("#who-menu");
+const jumpNew = document.querySelector("#jump-new");
 
 const state = {
   token: "",
@@ -574,6 +598,13 @@ const state = {
 };
 let clockTimer = null;
 let feedbackTimer = null;
+// Transcript reconcile state: one element per row key; scroll anchoring flags; the first-paint window of a long conversation.
+const OPEN_WINDOW = 60, MERGE_MS = 300000;
+const rowMap = new Map();
+let rowMode = "", emptyHtml = "";
+let renderedSelection = -1, renderedAgent = "";
+let atBottom = true, forceBottom = false, freshConversation = true;
+let renderLimit = 0, windowToken = 0, renderQueued = false, localSeq = 0;
 const loopPanel = ${workbenchLoopBrowserSource}({ container: loopHost, request: api });
 // The strip follows the panel: hidden together with it, and the summary counts the loop cards.
 function syncLoopStrip() {
@@ -773,9 +804,9 @@ function taskLabel(task) {
 }
 function thinkingMarkup(name, label, task) {
   const step = task && task.state === "running" && task.step ? '<div class="thinking-step">' + esc(task.step) + '</div>' : "";
-  return '<article class="msg is-bot is-pending"><div class="meta">' + esc(name) +
+  return '<div class="meta">' + esc(name) +
     '</div><div class="task-state"><div class="thinking" aria-label="' + esc(label) +
-    '"><i></i><i></i><i></i></div><div class="task-label" id="task-label">' + esc(label) + '</div>' + step + '</div></article>';
+    '"><i></i><i></i><i></i></div><div class="task-label" id="task-label">' + esc(label) + '</div>' + step + '</div>';
 }
 function setBusyChrome(agent, busy, label) {
   if (stageHead) stageHead.classList.toggle("is-busy", Boolean(busy));
@@ -816,8 +847,8 @@ function approvalCardMarkup(message, agent) {
   } else {
     foot = '<div class="outcome">' + esc(APPROVAL_OUTCOME[card.state] || "已过期或已变化") + "</div>";
   }
-  return '<article class="msg is-bot"><div class="meta">' + esc(message.actorDisplayName || agent.displayName) + '</div><section class="approval-card" data-approval="' + esc(id) + '">' +
-    "<h4>需要你确认一项操作</h4>" + body + foot + "</section></article>";
+  return '<div class="meta">' + esc(message.actorDisplayName || agent.displayName) + '</div><section class="approval-card" data-approval="' + esc(id) + '">' +
+    "<h4>需要你确认一项操作</h4>" + body + foot + "</section>";
 }
 // One timer for what changes with the clock: the elapsed time of a running task and the countdown of a pending card.
 function tickClock() {
@@ -1037,7 +1068,7 @@ function workspaceLine(agent) {
   if (ws.source === "agent" && !ws.writeAllowed && ws.reason) line += " · " + ws.reason;
   return line;
 }
-function renderTranscript() {
+function drawTranscript(expanding) {
   const agent = selectedAgent();
   document.querySelector("#agent-share-toggle").hidden = !(agent && !agent.shared && !state.operator && state.sharingAvailable);
   document.querySelector("#room-members-toggle").hidden = !(agent && agent.isRoom);
@@ -1050,7 +1081,7 @@ function renderTranscript() {
     draft.placeholder = "先选择一个 Agent";
     draft.disabled = true;
     send.disabled = true;
-    transcriptBody.innerHTML = '<p class="empty-copy">从左侧选择一个 Agent，开始对话。同事之间可以 @转交。通过管理控制台管理模型、Agents、渠道与知识库。</p>';
+    showEmpty('<div class="empty-copy"><p>从左侧选择一个 Agent，开始对话。同事之间可以 @转交。通过管理控制台管理模型、Agents、渠道与知识库。</p></div>');
     pluginRow.innerHTML = '<span class="plug" aria-hidden="true">⌁</span><span>插件</span>';
     workspaceRow.hidden = true;
     if (teamChips) teamChips.innerHTML = "";
@@ -1082,38 +1113,208 @@ function renderTranscript() {
         esc(item.displayName) + '</button>';
     }).join("");
   }
+  if (renderedSelection !== state.selection || renderedAgent !== state.selectedAgentId) {
+    renderedSelection = state.selection; renderedAgent = state.selectedAgentId;
+    rowMap.clear(); transcriptBody.innerHTML = ""; rowMode = ""; emptyHtml = "";
+    freshConversation = true; forceBottom = true; renderLimit = 0; windowToken += 1;
+  }
   const busy = isBusy();
   const label = state.task ? taskLabel(state.task) : state.activity || "正在思考";
   setBusyChrome(agent, busy, label);
   renderTaskToggle(agent);
   if (!state.messages.length && !state.stream && !state.activity && !state.task) {
-    transcriptBody.innerHTML = agent.isRoom ? '<p class="empty-copy">与群成员一起讨论，@Agent 时由它回复。</p>' : '<p class="empty-copy">给 ' + esc(agent.displayName) +
-      (mates.length ? ' 发消息，或点右上角 @同事 把任务转交。' : ' 发一条消息。') + '</p>';
+    const copy = agent.isRoom ? "与群成员一起讨论，@Agent 时由它回复。" : "给 " + agent.displayName +
+      (mates.length ? " 发消息，或点右上角 @同事 把任务转交。" : " 发一条消息。");
+    showEmpty('<div class="empty-copy"><span class="avatar ' + avatarClass(agent.agentId || "") + '">' + mark(agent.displayName) + '</span><p>' + esc(copy) + '</p></div>');
     return;
   }
-  const rows = state.messages.map(function(message) {
-    if (message.messageType === "approval_card" && message.card) return approvalCardMarkup(message, agent);
+  if (rowMode !== "rows") { transcriptBody.innerHTML = ""; rowMap.clear(); rowMode = "rows"; emptyHtml = ""; }
+  if (freshConversation && state.messages.length) {
+    freshConversation = false;
+    // A long conversation paints its newest rows first; the rest is inserted above on the next frame.
+    if (!expanding && typeof requestAnimationFrame === "function" && state.messages.length > OPEN_WINDOW) {
+      renderLimit = OPEN_WINDOW;
+      const token = ++windowToken;
+      requestAnimationFrame(function() { if (token === windowToken) expandWindow(); });
+    }
+  }
+  const follow = atBottom || forceBottom;
+  const changed = reconcileRows(transcriptRows(agent, busy, label));
+  forceBottom = false;
+  if (!expanding) {
+    if (follow) scrollToBottom();
+    else if (changed) jumpNew.hidden = false;
+  }
+  scheduleClock();
+}
+function renderTranscript() { drawTranscript(false); }
+function scheduleTranscriptRender() {
+  if (typeof requestAnimationFrame !== "function") { renderTranscript(); return; }
+  if (renderQueued) return;
+  renderQueued = true;
+  requestAnimationFrame(function() { renderQueued = false; renderTranscript(); });
+}
+function scrollToBottom() {
+  transcript.scrollTop = transcript.scrollHeight;
+  atBottom = true;
+  jumpNew.hidden = true;
+}
+function expandWindow() {
+  renderLimit = 0;
+  const height = transcript.scrollHeight, top = transcript.scrollTop, wasBottom = atBottom;
+  drawTranscript(true);
+  if (wasBottom) scrollToBottom(); else transcript.scrollTop = top + (transcript.scrollHeight - height);
+}
+function showEmpty(html) {
+  if (rowMode !== "empty" || emptyHtml !== html) { transcriptBody.innerHTML = html; emptyHtml = html; }
+  rowMode = "empty"; rowMap.clear(); jumpNew.hidden = true; atBottom = true;
+}
+function pad2(value) { return value < 10 ? "0" + value : String(value); }
+function clockText(ts, seconds) {
+  const date = new Date(ts);
+  return pad2(date.getHours()) + ":" + pad2(date.getMinutes()) + (seconds ? ":" + pad2(date.getSeconds()) : "");
+}
+function dayText(ts) {
+  const date = new Date(ts);
+  return date.getFullYear() + "-" + pad2(date.getMonth() + 1) + "-" + pad2(date.getDate());
+}
+function validTime(value) { const number = Number(value); return Number.isFinite(number) && number > 0 ? number : 0; }
+// Agents in a room are told apart from people by actor id: "<ownerId>:<agentId>" in messages, kind "agent" in the member list.
+function isAgentActor(agent, actorId) {
+  if (!agent || !agent.isRoom || !actorId) return false;
+  return String(actorId).indexOf(":") >= 0 || (agent.members || []).some(function(member) { return member.kind === "agent" && member.id === actorId; });
+}
+function avatarMarkup(actorId, name, ai) {
+  return '<span class="avatar ' + avatarClass(String(actorId || "")) + '">' + mark(name) + (ai ? '<i class="ai">AI</i>' : "") + "</span>";
+}
+function headMarkup(inner, ts) {
+  return '<div class="msg-head">' + inner + (ts ? '<time class="msg-time">' + clockText(ts) + "</time>" : "") + "</div>";
+}
+// Ordered row descriptors. signature covers everything the markup depends on, so html() (Markdown included) runs only for new or changed rows.
+function transcriptRows(agent, busy, label) {
+  const rows = [], used = new Set();
+  const add = function(row) {
+    let key = row.key, n = 1;
+    while (used.has(key)) { n += 1; key = row.key + "#" + n; }
+    used.add(key); row.key = key; rows.push(row);
+  };
+  const all = state.messages;
+  const first = renderLimit && all.length > renderLimit ? all.length - renderLimit : 0;
+  let prev = null, lastDay = "";
+  for (let i = first; i < all.length; i += 1) {
+    const message = all[i];
+    if (!message.messageId) message.messageId = "local:" + (++localSeq);
+    const ts = validTime(message.occurredAt), day = ts ? dayText(ts) : "";
+    if (day && lastDay && day !== lastDay) add({ key: "date:" + day, tag: "div", className: "date-sep", role: "separator", signature: day, html: function() { return "<span>" + day + "</span>"; } });
+    if (day) lastDay = day;
+    const title = ts ? clockText(ts, true) : "";
+    if (message.messageType === "notice") {
+      add({ key: "notice:" + message.messageId, tag: "div", className: "notice", signature: JSON.stringify(["n", message.text]),
+        html: function() { return '<span class="notice-text">' + esc(message.text) + '</span><button type="button" class="quiet-btn" data-retry="' + esc(message.messageId) + '">重试</button>'; } });
+      prev = null;
+      continue;
+    }
+    if (message.messageType === "approval_card" && message.card) {
+      const card = message.card, id = String(card.approvalId || "");
+      add({ key: "approval:" + id, tag: "article", className: "msg is-bot",
+        signature: JSON.stringify(["a", card.state, card.revision, Boolean(state.submitting[id]), Number(card.expiresAt) > Date.now(), card.expiresAt, message.actorDisplayName]),
+        html: function() { return approvalCardMarkup(message, agent); } });
+      prev = null;
+      continue;
+    }
     const mine = message.direction === "inbound" &&
       (!message.actorId || message.actorId === "local-operator" || state.user && message.actorId === state.user.userId);
     const peer = !agent.isRoom && !mine && message.actorId && message.actorId !== agent.agentId;
-    const klass = mine ? "is-user" : peer ? "is-peer" : "is-bot";
-    const meta = mine
-      ? ""
-      : (peer && message.direction === "inbound" ? esc(message.actorDisplayName || "同事") + " 委派"
-        : esc(message.actorDisplayName || agent.displayName));
-    return '<article class="msg ' + klass + '">' +
-      (meta ? '<div class="meta">' + meta + '</div>' : "") +
-      '<div class="md">' + renderMarkdown(message.text, true) + '</div></article>';
-  });
-  if (state.stream && hasVisibleAnswer(state.stream.content)) {
-    rows.push('<article class="msg is-bot"><div class="meta">' +
-      esc(agent.displayName) + '</div><div class="md">' + renderMarkdown(state.stream.content, false) + '</div></article>');
-  } else if (busy) {
-    rows.push(thinkingMarkup(agent.displayName, label, state.task));
+    const actorId = message.actorId || "";
+    if (mine) {
+      add({ key: message.messageId, tag: "article", className: "msg is-user", title: title, signature: JSON.stringify(["u", message.text, ts]),
+        html: function() { return '<div class="md">' + renderMarkdown(message.text, true) + "</div>" + (ts ? '<div class="msg-time">' + clockText(ts) + "</div>" : ""); } });
+      prev = null;
+      continue;
+    }
+    if (peer) {
+      const name = message.direction === "inbound" ? (message.actorDisplayName || "同事") + " 委派" : (message.actorDisplayName || agent.displayName);
+      add({ key: message.messageId, tag: "article", className: "msg is-peer", title: title, signature: JSON.stringify(["p", message.text, name, ts]),
+        html: function() { return headMarkup('<span class="msg-name">' + esc(name) + "</span>", ts) + '<div class="md">' + renderMarkdown(message.text, true) + "</div>"; } });
+      prev = null;
+      continue;
+    }
+    const continued = Boolean(prev && prev.actorId === actorId && ts && prev.ts && ts >= prev.ts && ts - prev.ts < MERGE_MS && prev.day === day);
+    const className = "msg is-bot" + (continued ? " is-continued" : "");
+    const name = message.actorDisplayName || agent.displayName;
+    const ai = isAgentActor(agent, actorId);
+    add({ key: message.messageId, tag: "article", className: className, title: title, signature: JSON.stringify(["b", className, message.text, name, ai, ts]),
+      html: function() {
+        return (continued ? "" : headMarkup(avatarMarkup(actorId || agent.agentId, name, ai) + '<span class="msg-name">' + esc(name) + "</span>", ts)) +
+          '<div class="md">' + renderMarkdown(message.text, true) + "</div>";
+      } });
+    prev = { actorId: actorId, ts: ts, day: day };
   }
-  transcriptBody.innerHTML = rows.join("");
-  transcript.scrollTop = transcript.scrollHeight;
-  scheduleClock();
+  if (state.stream && hasVisibleAnswer(state.stream.content)) {
+    const now = Date.now();
+    const continued = Boolean(prev && prev.ts && prev.actorId === (agent.agentId || "") && now - prev.ts < MERGE_MS && prev.day === dayText(now));
+    const className = "msg is-bot" + (continued ? " is-continued" : "");
+    const content = state.stream.content;
+    add({ key: "stream:" + (state.stream.streamId || ""), tag: "article", className: className, signature: JSON.stringify(["s", className, agent.displayName]),
+      html: function() { return continued ? "" : headMarkup(avatarMarkup(agent.agentId, agent.displayName, false) + '<span class="msg-name">' + esc(agent.displayName) + "</span>", 0); },
+      stream: { content: content, html: function() { return renderMarkdown(content, false); } } });
+  } else if (busy) {
+    add({ key: "thinking", tag: "article", className: "msg is-bot is-pending", signature: JSON.stringify(["t", agent.displayName, label, state.task && state.task.state === "running" ? state.task.step : ""]),
+      html: function() { return thinkingMarkup(agent.displayName, label, state.task); } });
+  }
+  return rows;
+}
+function paintRow(entry, row) {
+  const el = entry.el;
+  el.className = row.className;
+  if (row.title) el.setAttribute("title", row.title);
+  el.innerHTML = row.html();
+  entry.md = null; entry.mdSource = null;
+  if (row.stream) {
+    const md = document.createElement("div");
+    md.className = "md";
+    md.innerHTML = row.stream.html();
+    el.appendChild(md);
+    entry.md = md; entry.mdSource = row.stream.content;
+  }
+  entry.signature = row.signature;
+}
+// Reuse an element while its key and signature hold; repaint on a changed signature; the stream row only swaps its .md.
+function reconcileRows(rows) {
+  let changed = false;
+  const wanted = new Set(), ordered = [];
+  rows.forEach(function(row) {
+    let entry = rowMap.get(row.key);
+    if (!entry) {
+      const el = document.createElement(row.tag);
+      if (row.role) el.setAttribute("role", row.role);
+      entry = { el: el, signature: "", md: null, mdSource: null };
+      rowMap.set(row.key, entry);
+      paintRow(entry, row);
+      changed = true;
+    } else if (entry.signature !== row.signature) {
+      paintRow(entry, row);
+      changed = true;
+    } else if (row.stream && entry.mdSource !== row.stream.content) {
+      entry.md.innerHTML = row.stream.html();
+      entry.mdSource = row.stream.content;
+      changed = true;
+    }
+    wanted.add(row.key);
+    ordered.push(entry.el);
+  });
+  rowMap.forEach(function(entry, key) {
+    if (wanted.has(key)) return;
+    entry.el.remove();
+    rowMap.delete(key);
+    changed = true;
+  });
+  let cursor = transcriptBody.firstChild;
+  ordered.forEach(function(el) {
+    if (el === cursor) cursor = cursor.nextSibling;
+    else transcriptBody.insertBefore(el, cursor);
+  });
+  return changed;
 }
 // The owner's 私有任务 switch for this conversation. Not shown to the operator token, which has no account to run a task as.
 const TASK_TOGGLE_HINT = "开启后，你在这个会话里发的消息会作为你本人的私有任务执行：Agent 可以使用你自己的工具和已连接的账号，也可以通过对话配置定时任务（定时执行结果在「我的任务」查看）。需要你确认的操作会以卡片出现在对话里；任务运行期间对话会一直显示“执行中”。关闭后恢复为普通对话。";
@@ -1164,6 +1365,11 @@ async function decideApproval(approvalId, decision) {
   }
 }
 
+function pushMessage(message) {
+  if (!message.messageId) message.messageId = "local:" + (++localSeq);
+  if (!validTime(message.occurredAt)) message.occurredAt = Date.now();
+  state.messages.push(message);
+}
 function applyLive(live) {
   state.task = live && live.task ? live.task : null;
   state.activity = live && live.busy ? live.busy.label || "正在思考" : null;
@@ -1181,7 +1387,7 @@ function applySnapshot(messages, live) {
 function upsertApprovalCard(card, agent) {
   const index = state.messages.findIndex(function(item) { return item.card && item.card.approvalId === card.approvalId; });
   if (index >= 0) { state.messages[index] = Object.assign({}, state.messages[index], { card: card }); return; }
-  state.messages.push({ messageId: "private:approval:" + card.approvalId, direction: "assistant", text: "任务需要你确认一项操作，请在下方卡片中处理",
+  pushMessage({ messageId: "private:approval:" + card.approvalId, direction: "assistant", text: "任务需要你确认一项操作，请在下方卡片中处理",
     messageType: "approval_card", card: card, actorId: (agent || {}).agentId || "", actorDisplayName: (agent || {}).displayName || "" });
 }
 function applyWorkbenchEvent(event) {
@@ -1204,7 +1410,7 @@ function applyWorkbenchEvent(event) {
     if (hasVisibleAnswer(event.content)) state.activity = null;
     if (event.final) {
       if (hasVisibleAnswer(event.content)) {
-        state.messages.push({
+        pushMessage({
           direction: "assistant",
           text: event.content || "",
           messageType: "text",
@@ -1221,7 +1427,7 @@ function applyWorkbenchEvent(event) {
     }
   } else if (event.type === "inbound") {
     if (state.messages.some(function(message) { return message.messageId === event.inboxId; })) return;
-    state.messages.push({
+    pushMessage({
       messageId: event.inboxId,
       direction: "inbound",
       text: event.text || "",
@@ -1230,7 +1436,7 @@ function applyWorkbenchEvent(event) {
       actorDisplayName: event.senderDisplayName || "",
     });
   } else if (event.type === "peer") {
-    state.messages.push({
+    pushMessage({
       direction: "assistant",
       text: event.text || "",
       messageType: "text",
@@ -1244,7 +1450,7 @@ function applyWorkbenchEvent(event) {
       ? (event.presentation && (event.presentation.text || event.presentation.body) || "")
       : event.content || "";
     if (text) {
-      state.messages.push({
+      pushMessage({
         direction: "assistant",
         text: text,
         messageType: "text",
@@ -1298,9 +1504,10 @@ async function listen(conversationId) {
         for (const part of parts) {
           const line = part.split("\\n").find(function(item) { return item.startsWith("data: "); });
           if (!line) continue;
-          applyWorkbenchEvent(JSON.parse(line.slice(6)));
+          const parsed = JSON.parse(line.slice(6));
+          applyWorkbenchEvent(parsed);
           renderThreads();
-          renderTranscript();
+          if (parsed.type === "start" || parsed.type === "delta") scheduleTranscriptRender(); else renderTranscript();
         }
       }
     } catch (error) {
@@ -1417,6 +1624,17 @@ function copyViaTextarea(text) {
 transcript.addEventListener("click", function(event) {
   const approval = event.target.closest("button[data-approval-act]");
   if (approval) { decideApproval(approval.dataset.approvalId, approval.dataset.approvalAct).catch(reportError); return; }
+  const retry = event.target.closest("button[data-retry]");
+  if (retry && retry.dataset && retry.dataset.retry !== undefined) {
+    const index = state.messages.findIndex(function(item) { return item.messageType === "notice" && item.messageId === retry.dataset.retry; });
+    if (index >= 0) {
+      draft.value = String(state.messages[index].retryText || "");
+      state.messages.splice(index, 1);
+      renderTranscript();
+      draft.focus();
+    }
+    return;
+  }
   const button = event.target.closest("button.copy[data-copy]");
   if (!button) return;
   const figure = button.closest("figure");
@@ -1435,6 +1653,12 @@ transcript.addEventListener("click", function(event) {
     fallback();
   }
 });
+transcript.addEventListener("scroll", function() {
+  atBottom = transcript.scrollHeight - transcript.scrollTop - transcript.clientHeight < 24;
+  if (atBottom) jumpNew.hidden = true;
+});
+transcript.addEventListener("load", function() { if (atBottom) transcript.scrollTop = transcript.scrollHeight; }, true);
+jumpNew.addEventListener("click", scrollToBottom);
 document.querySelector("#task-mode-toggle").addEventListener("click", function() { toggleTaskMode().catch(reportError); });
 let roomEditor = null;
 function renderRoomChoices() {
@@ -1580,6 +1804,7 @@ composer.addEventListener("submit", async function(event) {
   draft.value = "";
   draft.style.height = "auto";
   state.activity = "正在发送";
+  forceBottom = true;
   renderThreads();
   renderTranscript();
   try {
@@ -1593,19 +1818,22 @@ composer.addEventListener("submit", async function(event) {
       senderId: "local-operator",
       senderDisplayName: "我",
     });
+    forceBottom = true;
     renderThreads();
     renderTranscript();
   } catch (error) {
     if (generation !== state.generation || selection !== state.selection || error.name === "AbortError" || error.status === 401) return;
     if (draft.value === "") draft.value = text;
     state.activity = null;
-    state.messages.push({
+    pushMessage({
       direction: "assistant",
-      text: (error.message || "发送未完成") + "\\n\\n待重试消息：\\n" + text,
-      messageType: "text",
+      text: (error.message || "发送未完成") + " · 消息未送出",
+      retryText: text,
+      messageType: "notice",
       actorId: agent.agentId,
       actorDisplayName: agent.displayName,
     });
+    forceBottom = true;
     renderThreads();
     renderTranscript();
   }

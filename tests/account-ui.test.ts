@@ -38,6 +38,30 @@ function harness(fetcher: FetchStub = async path => Response.json(baseResponse(p
   const nodes = new Map<string, any>();
   let document: any;
   let created = 0;
+  // Tree-aware element for the transcript container and every created row: children, ordering and an innerHTML that serialises them.
+  function treeElement(base: any, tag: string) {
+    let html = "";
+    Object.defineProperties(base, Object.getOwnPropertyDescriptors({
+      tagName: tag, className: "", parentNode: null as any, children: [] as any[], htmlWrites: 0,
+      get innerHTML() {
+        if (this.tagName === "#container" && this.children.length === 0) return html;
+        return html + this.children.map((child: any) => `<${child.tagName} class="${child.className}">${child.innerHTML}</${child.tagName}>`).join("");
+      },
+      set innerHTML(value: string) { html = value; this.htmlWrites += 1; for (const child of this.children) child.parentNode = null; this.children = []; },
+      get firstChild() { return this.children[0] ?? null; },
+      get nextSibling() { const list = this.parentNode?.children ?? []; return list[list.indexOf(this) + 1] ?? null; },
+      appendChild(child: any) { return this.insertBefore(child, null); },
+      insertBefore(child: any, ref: any) {
+        child.remove();
+        child.parentNode = this;
+        const at = ref ? this.children.indexOf(ref) : -1;
+        if (at < 0) this.children.push(child); else this.children.splice(at, 0, child);
+        return child;
+      },
+      remove() { if (this.parentNode) this.parentNode.children.splice(this.parentNode.children.indexOf(this), 1); this.parentNode = null; },
+    }));
+    return base;
+  }
   function node(selector: string): any {
     if (!nodes.has(selector)) nodes.set(selector, {
       value: "", innerHTML: "", textContent: "", hidden: false, disabled: false,
@@ -49,7 +73,12 @@ function harness(fetcher: FetchStub = async path => Response.json(baseResponse(p
       reportValidity: () => true,
       reset() {}, close() { this.open = false; this.listeners.get("close")?.({ target: this }); }, showModal() { this.open = true; },
     });
-    return nodes.get(selector);
+    const created = nodes.get(selector);
+    if (!created.tagName && (selector === "#transcript-inner" || selector.startsWith("created:"))) {
+      const tag = selector === "#transcript-inner" ? "#container" : selector.split(":")[1]!;
+      treeElement(created, tag);
+    }
+    return created;
   }
   const stored = new Map<string, string>();
   const window = { listeners: new Map<string, Function>(), addEventListener(name: string, callback: Function) { this.listeners.set(name, callback); }, location: { hash: "", pathname: "/", search: "", href: "https://vox.example:47823/", protocol: "https:", hostname: "vox.example", port: "47823" }, localStorage: {
@@ -302,7 +331,7 @@ for (const newer of ["", "Second message"]) test(`failed chat send preserves dra
   const pending = node("#composer").listeners.get("submit")({ preventDefault() {} });
   node("#draft").value = newer; finish(Response.json({ message: "Unavailable" }, { status: 400 })); await pending;
   expect(node("#draft").value).toBe(newer || "First message");
-  expect(ui.state.messages.some((message: { text: string }) => message.text.includes("First message"))).toBe(true);
+  expect(ui.state.messages.some((message: { messageType: string; retryText: string }) => message.messageType === "notice" && message.retryText === "First message")).toBe(true);
 });
 
 test("chat 401 clears drafts, message caches and active SSE", async () => {
@@ -768,4 +797,133 @@ test("formatRailTime: today, yesterday, weekday, same year, other year, missing"
   expect(f(new Date(2026, 0, 3, 8).getTime(), NOW)).toBe("01-03");
   expect(f(new Date(2025, 11, 31, 8).getTime(), NOW)).toBe("2025-12-31");
   expect(f(undefined, NOW)).toBe(""); expect(f(null, NOW)).toBe("");
+});
+
+
+// ---- Transcript reconcile, anatomy, scroll anchoring (S5) ----
+const rowsOf = (node: (s: string) => any) => node("#transcript-inner").children as any[];
+const stamp = (day: number, hour: number, minute: number) => new Date(2026, 9, day, hour, minute, 7).getTime();
+function chstamp(messages: any[], extra: Record<string, unknown> = {}) {
+  const h = harness();
+  Object.assign(h.ui.state, { user, agents: [{ agentId: "a", displayName: "A", conversationId: "agent:a" }], selectedAgentId: "a", messages, ...extra });
+  return h;
+}
+
+test("reconcile keeps unchanged rows and repaints only the changed one", () => {
+  const { ui, node } = chstamp([
+    { messageId: "m1", direction: "assistant", actorId: "a", actorDisplayName: "A", text: "one", occurredAt: stamp(29, 10, 0) },
+    { messageId: "m2", direction: "assistant", actorId: "a", actorDisplayName: "A", text: "two", occurredAt: stamp(29, 10, 30) },
+  ]);
+  ui.renderTranscript();
+  const [first, second] = rowsOf(node);
+  const writes = [first.htmlWrites, second.htmlWrites];
+  ui.state.messages[1].text = "two edited";
+  ui.renderTranscript();
+  const after = rowsOf(node);
+  expect(after[0]).toBe(first); expect(after[1]).toBe(second);
+  expect(first.htmlWrites).toBe(writes[0]);
+  expect(second.htmlWrites).toBe(writes[1] + 1);
+  expect(second.innerHTML).toContain("two edited");
+  ui.state.messages.shift();
+  ui.renderTranscript();
+  expect(rowsOf(node)).toHaveLength(1); expect(rowsOf(node)[0]).toBe(second);
+});
+
+test("streaming deltas mutate only the stream row's .md", () => {
+  const { ui, node } = chstamp([{ messageId: "m1", direction: "inbound", actorId: "local-operator", text: "hi", occurredAt: stamp(29, 10, 0) }]);
+  ui.applyWorkbenchEvent({ type: "delta", streamId: "s1", content: "partial" });
+  ui.renderTranscript();
+  const [user_, stream] = rowsOf(node);
+  const userWrites = user_.htmlWrites, streamWrites = stream.htmlWrites, md = stream.children[0];
+  const mdWrites = md.htmlWrites;
+  ui.applyWorkbenchEvent({ type: "delta", streamId: "s1", content: "partial and more" });
+  ui.renderTranscript();
+  expect(rowsOf(node)[1]).toBe(stream);
+  expect(stream.htmlWrites).toBe(streamWrites); expect(user_.htmlWrites).toBe(userWrites);
+  expect(md.htmlWrites).toBe(mdWrites + 1); expect(md.innerHTML).toContain("partial and more");
+});
+
+test("date separators sit only between messages of different local days", () => {
+  const { ui, node } = chstamp([
+    { messageId: "m1", direction: "assistant", actorId: "a", text: "x", occurredAt: stamp(28, 9, 0) },
+    { messageId: "m2", direction: "assistant", actorId: "a", text: "y", occurredAt: stamp(28, 15, 0) },
+    { messageId: "m3", direction: "assistant", actorId: "a", text: "z", occurredAt: stamp(29, 9, 0) },
+  ]);
+  ui.renderTranscript();
+  expect(rowsOf(node).map(row => row.className)).toEqual(["msg is-bot", "msg is-bot", "date-sep", "msg is-bot"]);
+  expect(rowsOf(node)[2].innerHTML).toBe("<span>2026-10-29</span>");
+});
+
+test("same-actor messages within five minutes merge their header", () => {
+  const msg = (id: string, minute: number) => ({ messageId: id, direction: "assistant", actorId: "a", actorDisplayName: "A", text: id, occurredAt: stamp(29, 10, minute) });
+  const near = chstamp([msg("m1", 0), msg("m2", 2)]);
+  near.ui.renderTranscript();
+  expect(rowsOf(near.node)[0].className).toBe("msg is-bot"); expect(rowsOf(near.node)[1].className).toBe("msg is-bot is-continued");
+  expect(rowsOf(near.node)[1].innerHTML).not.toContain("msg-head");
+  expect(rowsOf(near.node)[0].innerHTML).toContain("10:00");
+  const far = chstamp([msg("m1", 0), msg("m2", 10)]);
+  far.ui.renderTranscript();
+  expect(rowsOf(far.node).every(row => !row.className.includes("is-continued") && row.innerHTML.includes("msg-head"))).toBe(true);
+  // A message inserted before the second one changes whether it keeps its header.
+  near.ui.state.messages.splice(1, 0, { ...msg("mx", 1), actorId: "other" });
+  near.ui.renderTranscript();
+  expect(rowsOf(near.node)[2].className).toBe("msg is-bot");
+});
+
+test("a failed send renders a notice whose retry button restores the draft", async () => {
+  const { ui, node } = harness(async () => Response.json({ message: "Unavailable" }, { status: 400 }));
+  Object.assign(ui.state, { user, agents: [{ agentId: "a", conversationId: "agent:a", displayName: "A" }], selectedAgentId: "a" });
+  node("#draft").value = "retry **me**";
+  await node("#composer").listeners.get("submit")({ preventDefault() {} });
+  node("#draft").value = "";
+  const notice = rowsOf(node).find(row => row.className === "notice");
+  expect(notice.innerHTML).toContain("data-retry"); expect(notice.innerHTML).not.toContain("<strong>");
+  const id = ui.state.messages.find((m: any) => m.messageType === "notice").messageId;
+  let focused = false; node("#draft").focus = () => { focused = true; };
+  node("#transcript").listeners.get("click")({ target: { closest: (sel: string) => sel.includes("data-retry") ? { dataset: { retry: id } } : null } });
+  expect(node("#draft").value).toBe("retry **me**"); expect(focused).toBe(true);
+  expect(ui.state.messages.some((m: any) => m.messageType === "notice")).toBe(false);
+  expect(rowsOf(node).some(row => row.className === "notice")).toBe(false);
+});
+
+test("room Agent speakers get an AI badge and people do not", () => {
+  const { ui, node } = harness();
+  Object.assign(ui.state, { user, agents: [{ agentId: "room:r", isRoom: true, displayName: "R", conversationId: "room:r", members: [{ id: "u2", kind: "human" }, { id: "o:bot", kind: "agent" }] }], selectedAgentId: "room:r", messages: [
+    { messageId: "m1", direction: "assistant", actorId: "u2", actorDisplayName: "李雷", text: "hi", occurredAt: stamp(29, 10, 0) },
+    { messageId: "m2", direction: "assistant", actorId: "o:bot", actorDisplayName: "Bot", text: "hello", occurredAt: stamp(29, 10, 20) },
+  ] });
+  ui.renderTranscript();
+  expect(rowsOf(node)[0].innerHTML).not.toContain('class="ai"'); expect(rowsOf(node)[1].innerHTML).toContain('<i class="ai">AI</i>');
+});
+
+test("the new-messages button appears away from the bottom and hides after use", () => {
+  const { ui, node } = chstamp([{ messageId: "m1", direction: "assistant", actorId: "a", text: "x", occurredAt: stamp(29, 10, 0) }]);
+  const scroller = node("#transcript");
+  for (const [name, value] of [["scrollHeight", 1000], ["clientHeight", 400], ["scrollTop", 100]] as const) Object.defineProperty(scroller, name, { value, writable: true, configurable: true });
+  ui.renderTranscript();
+  expect(scroller.scrollTop).toBe(1000); // first frame of a conversation sticks to the bottom
+  scroller.scrollTop = 100; scroller.listeners.get("scroll")();
+  expect(node("#jump-new").hidden).toBe(true);
+  ui.applyWorkbenchEvent({ type: "message", content: "fresh" });
+  ui.renderTranscript();
+  expect(scroller.scrollTop).toBe(100); expect(node("#jump-new").hidden).toBe(false);
+  node("#jump-new").listeners.get("click")();
+  expect(scroller.scrollTop).toBe(1000); expect(node("#jump-new").hidden).toBe(true);
+  // At the bottom again: new content follows.
+  scroller.scrollTop = 600; scroller.listeners.get("scroll")();
+  ui.applyWorkbenchEvent({ type: "message", content: "more" }); ui.renderTranscript();
+  expect(scroller.scrollTop).toBe(1000); expect(node("#jump-new").hidden).toBe(true);
+});
+
+test("switching conversation drops the previous rows", () => {
+  const { ui, node } = chstamp([{ messageId: "m1", direction: "assistant", actorId: "a", text: "old chat", occurredAt: stamp(29, 10, 0) }]);
+  ui.renderTranscript();
+  const old = rowsOf(node)[0];
+  ui.state.agents.push({ agentId: "b", displayName: "B", conversationId: "agent:b" });
+  Object.assign(ui.state, { selectedAgentId: "b", selection: ui.state.selection + 1, messages: [{ messageId: "m1", direction: "assistant", actorId: "b", text: "new chat", occurredAt: stamp(29, 11, 0) }] });
+  ui.renderTranscript();
+  expect(rowsOf(node)).toHaveLength(1); expect(rowsOf(node)[0]).not.toBe(old);
+  expect(node("#transcript-inner").innerHTML).not.toContain("old chat");
+  ui.state.messages = []; ui.state.selection += 1; ui.renderTranscript();
+  expect(node("#transcript-inner").innerHTML).toContain("empty-copy"); expect(rowsOf(node)).toHaveLength(0);
 });
