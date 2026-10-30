@@ -3,6 +3,23 @@ import { featureHarness, flush } from "./support/feature-harness.ts";
 import { responseError } from "../../src/admin/console/client/core/errors.ts";
 
 const base = "/api/auth/v1/personal-digital-twin";
+test("each group clearly requests optional access to the owner's work environment", async () => {
+  const id = "aaaaaaaa-1111-4111-8111-111111111111";
+  const group = { id, name: "团队", enabled: false, replyMode: "approval", hostExecutionAuthorized: false, triggerAliases: [], revision: 1, share: { skills: [], plugins: [], mcp: [] } };
+  const h = await featureHarness("./features/personal-account/digital-twin.ts", "createDigitalTwin", async path => {
+    if (path === "/api/auth/v1/agents" || path === base + "/drafts") return [];
+    if (path === base + "/config") return { agentId: "own", enabled: false, revision: 1 };
+    if (path === base + "/groups") return [group];
+    if (path === base + "/status") return { state: "stopped", reason: null, coverage: null, history: [], resourceIssues: [] };
+    throw Error("unexpected request");
+  });
+  await h.page.refresh(); await flush();
+  expect(h.byId("twin-host-access-" + id).checked).toBe(false);
+  expect(h.page.node.textContent).toContain("本人可访问的工作环境");
+  expect(h.page.node.textContent).toContain("可能访问其中的凭据");
+  expect(h.byId("twin-aliases-" + id).value).toBe("");
+  h.dispose();
+});
 test("the group limit has a specific user-facing error", () => {
   const error=responseError(409,{code:"twin_group_limit"});
   expect(error.code).toBe("twin_group_limit");expect(error.message).toContain("最多选择 500 个群");
@@ -45,7 +62,7 @@ test("search displays a single candidate without selecting it and reports accept
 });
 test("group resource expansion shows a server plan and requires a separate confirmation", async () => {
   const id = "aaaaaaaa-1111-4111-8111-111111111111", calls: string[] = [];
-  const group = { id, name: "团队", enabled: false, replyMode: "approval", revision: 1, share: { skills: [], plugins: [], mcp: [] } };
+  const group = { id, name: "团队", enabled: false, replyMode: "approval", hostExecutionAuthorized: false, triggerAliases: [], revision: 1, share: { skills: [], plugins: [], mcp: [] } };
   const h = await featureHarness("./features/personal-account/digital-twin.ts", "createDigitalTwin", async (path, options) => {
     if (path === "/api/auth/v1/agents") return [{ ownerAccountId: "user_test", agentId: "own", name: "我的 Agent", kind: "local" }];
     if (path === base + "/config") return { agentId: "own", enabled: false, revision: 1 };

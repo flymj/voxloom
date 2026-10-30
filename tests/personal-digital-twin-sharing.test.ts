@@ -34,7 +34,8 @@ for (const tamper of [false, true]) test(tamper ? "changed shared skill prevents
   let finish!:(value:{status:"completed";resultText:string})=>void;
   const finished=new Promise<{status:"completed";resultText:string}>(resolve=>{finish=resolve;});
   const link:PersonalExecutorLink={isLive:()=>true,dispatchRun:async args=>{dispatches.push(args);return {runRef:"ref",runtimeRunId:"rt",taskId:"execution"};},resumeRun:async()=>({runtimeRunId:"rt",taskId:"execution"}),runStatus:async()=>({status:"completed"}),cancelRun:async()=>{},awaitRun:()=>finished,releaseRun:()=>{}};
-  const build=()=>new PersonalToolsService({platformRoot:world.root,isUserEnabled:id=>world.enabled.has(id),resolveAgent:()=>({revision:1,catalogRevision:1,actionIds:["dws.doc.search"]}),execution:{paths:world.paths,loadAgent:(_paths,ref)=>world.registry.getAgent(ref.agentId),executor:{link:()=>link,boundaryVerified:()=>true}}});
+  let soleOwner: string | null = SOURCE;
+  const build=()=>new PersonalToolsService({platformRoot:world.root,isUserEnabled:id=>world.enabled.has(id),nativeCliOwner:()=>soleOwner,resolveAgent:()=>({revision:1,catalogRevision:1,actionIds:["dws.doc.search"]}),execution:{paths:world.paths,loadAgent:(_paths,ref)=>world.registry.getAgent(ref.agentId),executor:{mode:"local",link:()=>link,boundaryVerified:()=>true}}});
   const control=PersonalControlStore.open(world.root,{isUserEnabled:()=>true});cleanups.push(()=>control.close());
   let service=build();cleanups.push(()=>service.close());service.executorCallbacks();
   const dws=control.accounts(SOURCE).find(item=>item.provider==="dws")!,identity={ownerAccountId:SOURCE,organizationId:dws.identity!.organizationId!,subjectId:dws.identity!.subjectId,generation:dws.generation},store=control.digitalTwins();
@@ -44,7 +45,7 @@ for (const tamper of [false, true]) test(tamper ? "changed shared skill prevents
   let twinHost=service.createTwinHost(agents,world.paths,mount);cleanups.push(async()=>{await twinHost.stop();twinHost.close();});
   const plan=await twinHost.sharePlan(SOURCE,selected!.id,{expectedRevision:1,plugins:[],skills:["shared-reader"],mcp:[]});
   await twinHost.confirmShare(SOURCE,selected!.id,{expectedRevision:1,token:plan.token});
-  const group=store.updateGroup(SOURCE,selected!.id,{enabled:true},2);expect(await twinHost.prepareForAdmission(SOURCE,group)).toBe(true);
+  const group=store.updateGroup(SOURCE,selected!.id,{enabled:true,hostExecutionAuthorized:true},2);expect(await twinHost.prepareForAdmission(SOURCE,group)).toBe(true);
   const event={conversationId:"real-room",messageId:"question",senderId:"requester",text:"question"};store.ingest(identity,{type:"message",...event},"self",Date.now(),world.agent.revision);store.ingest(identity,{type:"mention",...event},"self",Date.now(),world.agent.revision);
   let port=service.twinAdmissionPort(SOURCE,agents),consumer=new TwinTriggerConsumer(store,identity,port);
   const active=await consumer.consumeNext();expect(active).not.toBeNull();await world.until(()=>dispatches.length===1);
@@ -54,6 +55,8 @@ for (const tamper of [false, true]) test(tamper ? "changed shared skill prevents
   const digest=createHash("sha256").update("answer").digest("hex");
   for(let i=0;i<400 && (await port.result(active!.taskId)).status!=="completed";i++)await Bun.sleep(10);
   expect(port.isResultCurrent!(active!.taskId,digest)).toBe(true);
+  soleOwner = null; expect(port.isCurrent!(active!.taskId)).toBe(false);
+  soleOwner = SOURCE; expect(port.isCurrent!(active!.taskId)).toBe(true);
   const first=new TwinDelivery(store,consumer,deliveryAuthorityFromAdmission(port),()=>({send:async()=>({status:"failed",reason:"unexpected"})}));
   const draft=await first.onTaskResult(active!.taskId,{status:"completed",text:"answer"});expect(draft.status).toBe("awaiting_approval");
   await first.drain();await consumer.drain();await twinHost.stop();twinHost.close();await service.close();
@@ -71,12 +74,17 @@ for (const tamper of [false, true]) test(tamper ? "changed shared skill prevents
     writeFileSync(installedSkill, originalSkill); expect(await twinHost.prepareForAdmission(SOURCE, group)).toBe(false);
   }
   await reopened.drain();await consumer.drain();
+  if (!tamper) {
+    const revoked = store.updateGroup(SOURCE, group.id, { hostExecutionAuthorized: false }, group.revision);
+    store.updateGroup(SOURCE, group.id, { hostExecutionAuthorized: true }, revoked.revision);
+    expect(port.isCurrent!(active!.taskId)).toBe(false);
+  }
   if (tamper) {
     await twinHost.stop(); twinHost.close(); await service.drain(); service.close();
     service = build(); service.executorCallbacks(); twinHost = service.createTwinHost(agents, world.paths, mount);
     expect(await twinHost.prepareForAdmission(SOURCE, group)).toBe(false);
     const disabled = store.updateGroup(SOURCE, group.id, { enabled: false }, group.revision);
-    const enabled = store.updateGroup(SOURCE, group.id, { enabled: true }, disabled.revision);
+    const enabled = store.updateGroup(SOURCE, group.id, { enabled: true, hostExecutionAuthorized: true }, disabled.revision);
     expect(await twinHost.prepareForAdmission(SOURCE, enabled)).toBe(false);
     const renewed = await twinHost.sharePlan(SOURCE, group.id, { expectedRevision: enabled.revision, skills: ["shared-reader"], plugins: [], mcp: [] });
     await twinHost.confirmShare(SOURCE, group.id, { expectedRevision: enabled.revision, token: renewed.token });
@@ -90,14 +98,14 @@ test("reconciliation starts the same persisted twin task once when the executor 
   const world = await sharedPluginWorld(cleanups);
   let live = false, dispatches = 0;
   const link: PersonalExecutorLink = { isLive: () => live, dispatchRun: async () => { dispatches++; return { runRef: "ref", runtimeRunId: "runtime", taskId: "task" }; }, resumeRun: async () => ({ runtimeRunId: "runtime", taskId: "task" }), runStatus: async () => ({ status: "running" }), cancelRun: async () => {}, awaitRun: () => new Promise(() => {}), releaseRun: () => {} };
-  const service = new PersonalToolsService({ platformRoot: world.root, isUserEnabled: id => world.enabled.has(id), resolveAgent: () => ({ revision: 1, catalogRevision: 1, actionIds: ["dws.doc.search"] }), execution: { paths: world.paths, loadAgent: (_paths, ref) => world.registry.getAgent(ref.agentId), executor: { link: () => link, boundaryVerified: () => true } } });
+  const service = new PersonalToolsService({ platformRoot: world.root, isUserEnabled: id => world.enabled.has(id), nativeCliMultiUser: true, resolveAgent: () => ({ revision: 1, catalogRevision: 1, actionIds: ["dws.doc.search"] }), execution: { paths: world.paths, loadAgent: (_paths, ref) => world.registry.getAgent(ref.agentId), executor: { mode: "local", link: () => link, boundaryVerified: () => true } } });
   cleanups.push(() => service.close()); service.executorCallbacks();
   const control = PersonalControlStore.open(world.root, { isUserEnabled: () => true }); cleanups.push(() => control.close());
   const dws = control.accounts(SOURCE).find(item => item.provider === "dws")!;
   const identity = { ownerAccountId: SOURCE, organizationId: dws.identity!.organizationId!, subjectId: dws.identity!.subjectId, generation: dws.generation };
   const store = control.digitalTwins(); store.saveConfig(SOURCE, { agentId: world.agent.agentId, identity }, 0); store.saveConfig(SOURCE, { agentId: world.agent.agentId, identity, enabled: true }, 1);
   const [candidate] = store.saveCandidates(identity, [{ conversationId: "room", name: "Room" }], Date.now());
-  const [selected] = store.selectGroups(identity, [candidate!.id], Date.now()); store.updateGroup(SOURCE, selected!.id, { enabled: true }, 1);
+  const [selected] = store.selectGroups(identity, [candidate!.id], Date.now()); store.updateGroup(SOURCE, selected!.id, { enabled: true, hostExecutionAuthorized: true }, 1);
   const event = { conversationId: "room", messageId: "m1", senderId: "external", text: "question" };
   store.ingest(identity, { type: "message", ...event }, "self", Date.now(), world.agent.revision); store.ingest(identity, { type: "mention", ...event }, "self", Date.now(), world.agent.revision);
   const consumer = new TwinTriggerConsumer(store, identity, service.twinAdmissionPort(SOURCE, { list: () => [{ ownerAccountId: SOURCE, agentId: world.agent.agentId, revision: world.agent.revision }] }));
@@ -121,14 +129,14 @@ for (const changed of [true, false]) test(changed ? "resume refreshes remote MCP
   const mount = createMcpMountHost({ paths: world.paths, credentials: CredentialStore.open(world.paths.credentialsFile) }); cleanups.push(() => mount.close());
   let live = false, dispatches = 0;
   const link: PersonalExecutorLink = { isLive: () => live, dispatchRun: async () => { dispatches++; return { runRef: "resume-ref", runtimeRunId: "runtime", taskId: "execution" }; }, resumeRun: async () => ({ runtimeRunId: "runtime", taskId: "execution" }), runStatus: async () => ({ status: "running" }), cancelRun: async () => {}, awaitRun: () => new Promise(() => {}), releaseRun: () => {} };
-  const service = new PersonalToolsService({ platformRoot: world.root, isUserEnabled: id => world.enabled.has(id), resolveAgent: () => ({ revision: 1, catalogRevision: 1, actionIds: ["dws.doc.search"] }), execution: { paths: world.paths, loadAgent: (_paths, ref) => world.registry.getAgent(ref.agentId), executor: { link: () => link, boundaryVerified: () => true }, mcp: mount } }); cleanups.push(() => service.close()); service.executorCallbacks();
+  const service = new PersonalToolsService({ platformRoot: world.root, isUserEnabled: id => world.enabled.has(id), nativeCliMultiUser: true, resolveAgent: () => ({ revision: 1, catalogRevision: 1, actionIds: ["dws.doc.search"] }), execution: { paths: world.paths, loadAgent: (_paths, ref) => world.registry.getAgent(ref.agentId), executor: { mode: "local", link: () => link, boundaryVerified: () => true }, mcp: mount } }); cleanups.push(() => service.close()); service.executorCallbacks();
   const control = PersonalControlStore.open(world.root, { isUserEnabled: () => true }); cleanups.push(() => control.close());
   const account = control.accounts(SOURCE).find(item => item.provider === "dws")!, identity = { ownerAccountId: SOURCE, organizationId: account.identity!.organizationId!, subjectId: account.identity!.subjectId, generation: account.generation }, store = control.digitalTwins();
   store.saveConfig(SOURCE, { agentId: world.agent.agentId, identity }, 0); store.saveConfig(SOURCE, { agentId: world.agent.agentId, identity, enabled: true }, 1);
   const [candidate] = store.saveCandidates(identity, [{ conversationId: "room", name: "Room" }], Date.now()); const [selected] = store.selectGroups(identity, [candidate!.id], Date.now());
   const agents = { list: () => [{ ownerAccountId: SOURCE, agentId: world.agent.agentId, revision: world.agent.revision, kind: "local" }] }, host = service.createTwinHost(agents, world.paths, mount); cleanups.push(async () => { await host.stop(); host.close(); });
   const plan = await host.sharePlan(SOURCE, selected!.id, { expectedRevision: 1, skills: [], plugins: [], mcp: [{ serverId: "quotes", tools: [{ name: "get_quote", level: "read" }] }] });
-  await host.confirmShare(SOURCE, selected!.id, { expectedRevision: 1, token: plan.token }); const group = store.updateGroup(SOURCE, selected!.id, { enabled: true }, 2); expect(await host.prepareForAdmission(SOURCE, group)).toBe(true);
+  await host.confirmShare(SOURCE, selected!.id, { expectedRevision: 1, token: plan.token }); const group = store.updateGroup(SOURCE, selected!.id, { enabled: true, hostExecutionAuthorized: true }, 2); expect(await host.prepareForAdmission(SOURCE, group)).toBe(true);
   const event = { conversationId: "room", messageId: "m1", senderId: "member", text: "question" }; store.ingest(identity, { type: "message", ...event }, "self", Date.now(), world.agent.revision); store.ingest(identity, { type: "mention", ...event }, "self", Date.now(), world.agent.revision);
   const port = service.twinAdmissionPort(SOURCE, agents), consumer = new TwinTriggerConsumer(store, identity, port); const active = await consumer.consumeNext();
   expect(active).not.toBeNull(); expect(dispatches).toBe(0); expect(store.activeForOwner(SOURCE)[0]?.taskId).toBe(active!.taskId);
@@ -154,7 +162,7 @@ test("trigger admission rejects a DWS generation revoked after intake", async ()
   store.saveConfig(SOURCE, { agentId: world.agent.agentId, identity, enabled: true }, 1);
   const [candidate] = store.saveCandidates(identity, [{ conversationId: "room", name: "Room" }], Date.now());
   const [selected] = store.selectGroups(identity, [candidate!.id], Date.now());
-  const group = store.updateGroup(SOURCE, selected!.id, { enabled: true }, 1);
+  const group = store.updateGroup(SOURCE, selected!.id, { enabled: true, hostExecutionAuthorized: true }, 1);
   const event = { conversationId: "room", messageId: "m1", senderId: "sender", text: "question" };
   store.ingest(identity, { type: "message", ...event }, "self", Date.now(), world.agent.revision);
   store.ingest(identity, { type: "mention", ...event }, "self", Date.now(), world.agent.revision);
@@ -169,7 +177,7 @@ test("drain joins a dropped run's deferred MCP cleanup and terminal persistence"
   const agent = world.registry.createAgent({ displayName: "MCP agent", modelId: "fixture.model", mcpServers: ["quotes"] });
   const link: PersonalExecutorLink = { isLive: () => true, dispatchRun: async () => ({ runRef: "drop-ref", runtimeRunId: "runtime", taskId: "execution" }), resumeRun: async () => ({ runtimeRunId: "runtime", taskId: "execution" }), runStatus: async () => ({ status: "failed" }), cancelRun: async () => {}, awaitRun: () => runDone.promise, releaseRun: () => {} };
   const mount = { prepare: async () => ({ grant: { url: "http://127.0.0.1:1", token: "fixture", servers: [] }, close: async () => { startedClose.resolve(); await closeGate.promise; } }) };
-  const service = new PersonalToolsService({ platformRoot: world.root, isUserEnabled: () => true, resolveAgent: () => ({ revision: 1, catalogRevision: 1, actionIds: ["dws.doc.search"] }), execution: { paths: world.paths, loadAgent: (_paths, ref) => world.registry.getAgent(ref.agentId), executor: { link: () => link, boundaryVerified: () => true }, mcp: mount as never } });
+  const service = new PersonalToolsService({ platformRoot: world.root, isUserEnabled: () => true, resolveAgent: () => ({ revision: 1, catalogRevision: 1, actionIds: ["dws.doc.search"] }), execution: { paths: world.paths, loadAgent: (_paths, ref) => world.registry.getAgent(ref.agentId), executor: { mode: "local", link: () => link, boundaryVerified: () => true }, mcp: mount as never } });
   const callbacks = service.executorCallbacks()!;
   try {
     const task = await service.createTask(SOURCE, { agent: { ownerAccountId: SOURCE, agentId: agent.agentId, revision: agent.revision }, input: "question", idempotencyKey: "shutdown-test" });
@@ -198,7 +206,7 @@ test("shared MCP reaches the real mount, requires owner approval for writes, and
   cleanups.push(() => host.close());
   const dispatches: Array<Parameters<PersonalExecutorLink["dispatchRun"]>[0]> = [];
   const link: PersonalExecutorLink = { isLive: () => true, dispatchRun: async args => { dispatches.push(args); return { runRef: `twin-mcp-${dispatches.length}`, runtimeRunId: `rt-${dispatches.length}`, taskId: `task-${dispatches.length}` }; }, resumeRun: async () => ({ runtimeRunId: "rt-1", taskId: "task-1" }), runStatus: async () => ({ status: "running" }), cancelRun: async () => {}, awaitRun: () => new Promise(() => {}), releaseRun: () => {} };
-  const service = new PersonalToolsService({ platformRoot: world.root, isUserEnabled: id => world.enabled.has(id), resolveAgent: () => ({ revision: 1, catalogRevision: 1, actionIds: ["dws.doc.search"] }), execution: { paths: world.paths, loadAgent: (_paths, ref) => world.registry.getAgent(ref.agentId), executor: { link: () => link, boundaryVerified: () => true }, mcp: host } });
+  const service = new PersonalToolsService({ platformRoot: world.root, isUserEnabled: id => world.enabled.has(id), nativeCliMultiUser: true, resolveAgent: () => ({ revision: 1, catalogRevision: 1, actionIds: ["dws.doc.search"] }), execution: { paths: world.paths, loadAgent: (_paths, ref) => world.registry.getAgent(ref.agentId), executor: { mode: "local", link: () => link, boundaryVerified: () => true }, mcp: host } });
   cleanups.push(() => service.close()); service.executorCallbacks();
   const control = PersonalControlStore.open(world.root, { isUserEnabled: () => true }); cleanups.push(() => control.close());
   const dws = control.accounts(SOURCE).find(item => item.provider === "dws")!;
@@ -212,7 +220,7 @@ test("shared MCP reaches the real mount, requires owner approval for writes, and
   cleanups.push(async () => { await twinHost.stop(); twinHost.close(); });
   const plan = await twinHost.sharePlan(SOURCE, selected!.id, { expectedRevision: 1, plugins: [], skills: [], mcp: [{ serverId: "quotes", tools: [{ name: "get_quote", level: "read" }, { name: "submit_order", level: "write" }] }] });
   await twinHost.confirmShare(SOURCE, selected!.id, { expectedRevision: 1, token: plan.token });
-  const group = store.updateGroup(SOURCE, selected!.id, { enabled: true, replyMode: "automatic" }, 2);
+  const group = store.updateGroup(SOURCE, selected!.id, { enabled: true, hostExecutionAuthorized: true, replyMode: "automatic" }, 2);
   expect(await twinHost.prepareForAdmission(SOURCE, group)).toBe(true);
   const event = { conversationId: "mcp-room", messageId: "m1", senderId: "external", text: "quote" };
   store.ingest(identity, { type: "message", ...event }, "self", Date.now(), world.agent.revision); store.ingest(identity, { type: "mention", ...event }, "self", Date.now(), world.agent.revision);
@@ -244,13 +252,13 @@ test("shared MCP reaches the real mount, requires owner approval for writes, and
   writeSettings(tenant.paths, { mcpServers: [config] });
   const disabled = store.updateGroup(SOURCE, group.id, { enabled: false }, group.revision);
   expect((await rpc("tools/call", { name: "quotes__get_quote", arguments: { symbol: "AAPL" } })).isError).toBe(true);
-  store.updateGroup(SOURCE, group.id, { enabled: true }, disabled.revision);
+  store.updateGroup(SOURCE, group.id, { enabled: true, hostExecutionAuthorized: true }, disabled.revision);
   expect((await rpc("tools/call", { name: "quotes__get_quote", arguments: { symbol: "AAPL" } })).isError).toBe(true);
   const [candidate2] = store.saveCandidates(identity, [{ conversationId: "mcp-room-2", name: "Room 2" }], Date.now());
   const [selected2] = store.selectGroups(identity, [candidate2!.id], Date.now());
   const plan2 = await twinHost.sharePlan(SOURCE, selected2!.id, { expectedRevision: 1, plugins: [], skills: [], mcp: [{ serverId: "quotes", tools: [{ name: "get_quote", level: "read" }] }] });
   await twinHost.confirmShare(SOURCE, selected2!.id, { expectedRevision: 1, token: plan2.token });
-  const group2 = store.updateGroup(SOURCE, selected2!.id, { enabled: true }, 2);
+  const group2 = store.updateGroup(SOURCE, selected2!.id, { enabled: true, hostExecutionAuthorized: true }, 2);
   expect(await twinHost.prepareForAdmission(SOURCE, group2)).toBe(true);
   const event2 = { ...event, conversationId: "mcp-room-2", messageId: "m2", senderId: "owner-open" };
   store.ingest(identity, { type: "message", ...event2 }, "self", Date.now(), world.agent.revision); store.ingest(identity, { type: "mention", ...event2 }, "self", Date.now(), world.agent.revision);
@@ -284,7 +292,7 @@ test("unregistered group sender reaches the real generic command adapter and los
   const twinHost = world.service.createTwinHost({ list: () => [{ ownerAccountId: SOURCE, agentId: world.agent.agentId, revision: world.agent.revision, kind: "local" }] }, world.paths, mount); cleanups.push(async () => { await twinHost.stop(); twinHost.close(); });
   const plan = await twinHost.sharePlan(SOURCE, selected!.id, { expectedRevision: 1, plugins: [{ id: "a1", level: "high" }], skills: ["shared-reader"], mcp: [] });
   await twinHost.confirmShare(SOURCE, selected!.id, { expectedRevision: 1, token: plan.token });
-  const group = store.updateGroup(SOURCE, selected!.id, { enabled: true }, 2);
+  const group = store.updateGroup(SOURCE, selected!.id, { enabled: true, hostExecutionAuthorized: true }, 2);
   expect(await twinHost.prepareForAdmission(SOURCE, group)).toBe(true);
   const event = { conversationId: "twin-room", messageId: "m1", senderId: "unregistered-open-id", text: "inspect" };
   store.ingest(identity, { type: "message", ...event }, "self", Date.now(), world.agent.revision);

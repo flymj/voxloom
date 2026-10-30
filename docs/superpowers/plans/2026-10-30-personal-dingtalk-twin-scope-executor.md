@@ -1,5 +1,7 @@
 # Personal DingTalk twin execution-boundary fix
 
+Status: strict deployment expansion stopped at the user's request. Current delivery follows `2026-10-30-personal-dingtalk-twin-trusted-self-use.md`. Existing primitives are retained inactive; the remaining steps below are historical planning, not a mandatory gate for explicitly authorized trusted self-use.
+
 Implementer: Terra; lead/reviewer: Sol and independent Astra. Authorized addendum: `docs/superpowers/specs/2026-10-30-personal-dingtalk-twin-scope-executor-addendum.md`. Existing six-task implementation remains; this is the final audit's load-bearing fix, not a general executor rewrite.
 
 1. Inspect existing pool, report, link and personal-service capture seams. Propose the smallest concrete configuration/report/retired-inventory interface that can enforce the addendum without changing sibling Runtime or ordinary personal/robot behavior. Record any needed ruling before implementation. Independent Astra prechecks the addendum and concrete boundary.

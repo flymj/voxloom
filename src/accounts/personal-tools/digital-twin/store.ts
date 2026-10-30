@@ -1,5 +1,6 @@
 import { Database } from "bun:sqlite";
 import { createHash, randomUUID } from "node:crypto";
+import { matchesTwinAlias, normalizeTwinAliases } from "./aliases.ts";
 import { z } from "zod";
 import { GrantItemSchema, itemsProblem } from "../../../grants/model.ts";
 import { SHARED_MCP_HIGH_HOURLY_LIMIT, SHARED_MCP_WRITE_HOURLY_LIMIT } from "../../../mcp/shared-mcp.ts";
@@ -57,9 +58,9 @@ function identity(value: TwinIdentity): string {
   return JSON.stringify({ ownerAccountId: text(value.ownerAccountId), organizationId: text(value.organizationId), subjectId: text(value.subjectId), generation: integer(value.generation, 1) });
 }
 type ConfigRow = { owner: string; agent_id: string; identity_json: string; enabled: number; revision: number };
-type GroupRow = { id: string; identity_json: string; conversation_id: string; name: string; enabled: number; reply_mode: "approval" | "automatic"; scope_json: string; revision: number };
+type GroupRow = { id: string; identity_json: string; conversation_id: string; name: string; enabled: number; reply_mode: "approval" | "automatic"; host_execution_authorized: number; trigger_aliases_json: string; scope_json: string; revision: number };
 const configView = (r: ConfigRow): TwinConfig => ({ ownerAccountId: r.owner, agentId: r.agent_id, identity: JSON.parse(r.identity_json), enabled: !!r.enabled, revision: r.revision });
-const groupView = (r: GroupRow): TwinGroup => ({ id: r.id, identity: JSON.parse(r.identity_json), conversationId: r.conversation_id, name: r.name, enabled: !!r.enabled, replyMode: r.reply_mode, shareScope: JSON.parse(r.scope_json), revision: r.revision });
+const groupView = (r: GroupRow): TwinGroup => ({ id: r.id, identity: JSON.parse(r.identity_json), conversationId: r.conversation_id, name: r.name, enabled: !!r.enabled, replyMode: r.reply_mode, hostExecutionAuthorized: !!r.host_execution_authorized, triggerAliases: normalizeTwinAliases(JSON.parse(r.trigger_aliases_json)), shareScope: JSON.parse(r.scope_json), revision: r.revision });
 
 export class TwinStore {
   constructor(private readonly db: Database, private readonly isEnabled: (owner: string) => boolean) {}
@@ -226,7 +227,7 @@ export class TwinStore {
       }
       if (old && identity(old.identity) !== ident) {
         this.db.query("DELETE FROM twin_candidates WHERE owner=?").run(owner);
-        this.db.query("UPDATE twin_groups SET enabled=0,scope_json=?,revision=revision+1 WHERE owner=?").run(JSON.stringify(emptyScope()), owner);
+        this.db.query("UPDATE twin_groups SET enabled=0,host_execution_authorized=0,scope_json=?,revision=revision+1 WHERE owner=?").run(JSON.stringify(emptyScope()), owner);
       }
       this.db.query(`INSERT INTO twin_configs VALUES(?,?,?,?,?) ON CONFLICT(owner) DO UPDATE SET agent_id=excluded.agent_id,identity_json=excluded.identity_json,enabled=excluded.enabled,revision=excluded.revision`).run(owner, input.agentId, ident, old && identity(old.identity) === ident ? Number(input.enabled ?? old.enabled) : 0, expectedRevision + 1);
       return this.getConfig(owner)!;
@@ -253,7 +254,7 @@ export class TwinStore {
       for (const id of ids) {
         text(id); const c = this.db.query<{ conversation_id: string; name: string }, [string, string, string, number]>("SELECT conversation_id,name FROM twin_candidates WHERE id=? AND owner=? AND identity_json=? AND expires_at>?").get(id, i.ownerAccountId, ident, now);
         if (!c) fail("CONFLICT");
-        this.db.query("INSERT OR IGNORE INTO twin_groups VALUES(?,?,?,?,?,?,?,?,?,?,?,?)").run(randomUUID(), i.ownerAccountId, ident, i.organizationId, i.subjectId, i.generation, c.conversation_id, c.name, 0, "approval", JSON.stringify(emptyScope()), 1);
+        this.db.query("INSERT OR IGNORE INTO twin_groups(id,owner,identity_json,organization_id,subject_id,generation,conversation_id,name,enabled,reply_mode,scope_json,revision) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)").run(randomUUID(), i.ownerAccountId, ident, i.organizationId, i.subjectId, i.generation, c.conversation_id, c.name, 0, "approval", JSON.stringify(emptyScope()), 1);
         const row = this.db.query<GroupRow, [string, string, string, number, string]>("SELECT * FROM twin_groups WHERE owner=? AND organization_id=? AND subject_id=? AND generation=? AND conversation_id=?").get(i.ownerAccountId, i.organizationId, i.subjectId, i.generation, c.conversation_id)!;
         result.push(groupView(row));
       }
@@ -415,7 +416,7 @@ export class TwinStore {
     return this.db.transaction(() => {
       const config = this.getConfig(i.ownerAccountId);
       if (!config?.enabled || identity(config.identity) !== ident) return null;
-      const group = this.db.query<{scope_json:string}, [string,string,string]>("SELECT scope_json FROM twin_groups WHERE owner=? AND identity_json=? AND conversation_id=? AND enabled=1").get(i.ownerAccountId, ident, event.conversationId);
+      const group = this.db.query<{scope_json:string;trigger_aliases_json:string}, [string,string,string]>("SELECT scope_json,trigger_aliases_json FROM twin_groups WHERE owner=? AND identity_json=? AND conversation_id=? AND enabled=1").get(i.ownerAccountId, ident, event.conversationId);
       if (!group) return null;
       const inserted = this.db.query("INSERT OR IGNORE INTO twin_events(identity_json,conversation_id,message_id,sender_id) VALUES(?,?,?,?)").run(ident,event.conversationId,event.messageId,event.senderId).changes === 1;
       const existing = this.db.query<{sender_id:string; message_json:string|null; mentioned:number; triggered:number}, [string,string,string]>("SELECT * FROM twin_events WHERE identity_json=? AND conversation_id=? AND message_id=?").get(ident,event.conversationId,event.messageId)!;
@@ -425,7 +426,8 @@ export class TwinStore {
       const evictedOrdinary = !inserted && existing.message_json === null && !existing.mentioned;
       const message = event.type === "message" ? JSON.stringify(event) : existing.message_json ?? (evictedOrdinary ? JSON.stringify({ ...event, type: "message" }) : null);
       const mentioned = existing.mentioned || event.type === "mention" ? 1 : 0;
-      const trigger = !!message && mentioned === 1;
+      const alias = inserted && event.type === "message" && matchesTwinAlias(event.text, normalizeTwinAliases(JSON.parse(group.trigger_aliases_json)));
+      const trigger = !!message && (mentioned === 1 || alias);
       this.db.query("UPDATE twin_events SET message_json=?,mentioned=?,triggered=? WHERE identity_json=? AND conversation_id=? AND message_id=?").run(message,mentioned,Number(trigger),ident,event.conversationId,event.messageId);
       if (trigger) {
         this.expire(now);
@@ -435,7 +437,7 @@ export class TwinStore {
         } else if (pending >= 500) {
           this.db.query("INSERT OR IGNORE INTO twin_trigger_history VALUES(?,?,?,?,?)").run(ident,event.conversationId,event.messageId,"overflow",now);
         } else {
-          this.db.query("INSERT INTO twin_triggers(identity_json,conversation_id,message_id,message_json,created_at,agent_id,scope_fingerprint,agent_revision) VALUES(?,?,?,?,?,?,?,?)").run(ident,event.conversationId,event.messageId,message!,now,config.agentId,JSON.parse(group.scope_json).fingerprint,agentRevision!);
+          this.db.query("INSERT INTO twin_triggers(identity_json,conversation_id,message_id,message_json,created_at,agent_id,scope_fingerprint,agent_revision,trigger_reason) VALUES(?,?,?,?,?,?,?,?,?)").run(ident,event.conversationId,event.messageId,message!,now,config.agentId,JSON.parse(group.scope_json).fingerprint,agentRevision!,mentioned === 1 ? "platform_mention" : "text_alias");
         }
       }
       if (event.type === "message" && !existing.message_json) {
@@ -449,15 +451,20 @@ export class TwinStore {
       return trigger && this.db.query("SELECT 1 FROM twin_triggers WHERE identity_json=? AND conversation_id=? AND message_id=?").get(ident,event.conversationId,event.messageId) ? JSON.parse(message!) : null;
     }).immediate();
   }
+  triggerReason(i: TwinIdentity, conversationId: string, messageId: string): "platform_mention" | "text_alias" | null {
+    const row = this.db.query<{ trigger_reason: "platform_mention" | "text_alias" }, [string, string, string]>("SELECT trigger_reason FROM twin_triggers WHERE identity_json=? AND conversation_id=? AND message_id=?").get(identity(i), text(conversationId), text(messageId));
+    return row?.trigger_reason ?? null;
+  }
   updateGroup(owner: string, id: string, patch: TwinGroupPatch, expectedRevision: number): TwinGroup {
     this.owner(owner); text(id); integer(expectedRevision, 1); integer(expectedRevision + 1, 1);
-    if (!patch || typeof patch !== "object" || Object.keys(patch).some(k => !["enabled", "replyMode", "shareScope"].includes(k)) || (patch.enabled !== undefined && typeof patch.enabled !== "boolean") || (patch.replyMode !== undefined && patch.replyMode !== "approval" && patch.replyMode !== "automatic")) fail("INVALID_INPUT");
+    if (!patch || typeof patch !== "object" || Object.keys(patch).some(k => !["enabled", "replyMode", "hostExecutionAuthorized", "triggerAliases", "shareScope"].includes(k)) || (patch.enabled !== undefined && typeof patch.enabled !== "boolean") || (patch.hostExecutionAuthorized !== undefined && typeof patch.hostExecutionAuthorized !== "boolean") || (patch.replyMode !== undefined && patch.replyMode !== "approval" && patch.replyMode !== "automatic")) fail("INVALID_INPUT");
+    let aliases: string[] | undefined; try { aliases = patch.triggerAliases === undefined ? undefined : normalizeTwinAliases(patch.triggerAliases); } catch { fail("INVALID_INPUT"); }
     const newScope = patch.shareScope === undefined ? undefined : scope(patch.shareScope);
     return this.db.transaction(() => {
       const row = this.db.query<GroupRow, [string, string]>("SELECT * FROM twin_groups WHERE owner=? AND id=?").get(owner, id); if (!row) fail("NOT_FOUND");
       if (row.revision !== expectedRevision) fail("CONFLICT"); this.current(JSON.parse(row.identity_json));
       this.terminate("identity_json=? AND conversation_id=?", [row.identity_json,row.conversation_id], "group_changed", Date.now());
-      this.db.query("UPDATE twin_groups SET enabled=?,reply_mode=?,scope_json=?,revision=revision+1 WHERE owner=? AND id=?").run(Number(patch.enabled ?? !!row.enabled), patch.replyMode ?? row.reply_mode, newScope ? JSON.stringify(newScope) : row.scope_json, owner, id);
+      this.db.query("UPDATE twin_groups SET enabled=?,reply_mode=?,host_execution_authorized=?,trigger_aliases_json=?,scope_json=?,revision=revision+1 WHERE owner=? AND id=?").run(Number(patch.enabled ?? !!row.enabled), patch.replyMode ?? row.reply_mode, Number(patch.hostExecutionAuthorized ?? !!row.host_execution_authorized), aliases === undefined ? row.trigger_aliases_json : JSON.stringify(aliases), newScope ? JSON.stringify(newScope) : row.scope_json, owner, id);
       return groupView(this.db.query<GroupRow, [string, string]>("SELECT * FROM twin_groups WHERE owner=? AND id=?").get(owner, id)!);
     }).immediate();
   }
