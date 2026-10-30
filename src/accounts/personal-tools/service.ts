@@ -1381,6 +1381,23 @@ export class PersonalToolsService implements PersonalHttpService {
         this.#start(owner, current, stored.input, true, verified, gate, undefined, target);
       },
       isCurrent: taskId => { try { return this.#twinAuthorityLive(requestOf(taskId)); } catch { return false; } },
+      isResultCurrent: (taskId, digest) => {
+        try {
+          const request=requestOf(taskId);
+          if (!this.#twinAuthorityLive(request) || !/^[a-f0-9]{64}$/.test(digest)) return false;
+          const phase=this.#store.runtimeSlotPhase(owner,taskId);
+          if (phase !== null && phase !== "closed") return false;
+          const page=this.#runEventLog.readPage(taskId,0,Number.MAX_SAFE_INTEGER), terminal=page.events.at(-1);
+          if (page.expired || page.next!==null || this.#runEventLog.owner(taskId)!==owner || this.#runEventLog.finalStatus(taskId)!=="completed"
+            || terminal?.source.taskId!==taskId || terminal.event.kind!=="terminal" || terminal.event.code!=="completed" || terminal.event.resultOutputId===undefined) return false;
+          const outputId=terminal.event.resultOutputId;
+          const body=page.events.findLast(item=>item.event.kind==="body.commit" && item.event.outputId===outputId && item.event.purpose!=="progress" && item.event.text.trim()!=="");
+          if (!body || body.source.taskId!==taskId || body.event.kind!=="body.commit") return false;
+          const stored=safeResult(body.event.text);
+          const view=this.#view(owner,taskId,false,false);
+          return stored!==null && view.status==="completed" && view.result?.text===stored && createHash("sha256").update(stored,"utf8").digest("hex")===digest;
+        } catch { return false; }
+      },
       isIdentityCurrent: identity => {
         try {
           const config = this.#store.digitalTwins().getConfig(owner);

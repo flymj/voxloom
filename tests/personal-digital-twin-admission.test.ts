@@ -3,7 +3,7 @@ import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Database } from "bun:sqlite";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { PersonalControlStore } from "../src/accounts/personal-tools/control-store.ts";
 import { DwsEventDecoder } from "../src/accounts/personal-tools/digital-twin/dws-port.ts";
 import { PersonalToolsService } from "../src/accounts/personal-tools/service.ts";
@@ -11,6 +11,9 @@ import { personalWorkspaceScope } from "../src/accounts/personal-tools/workspace
 import { selfOperationStatuses } from "../src/accounts/personal-tools/self-context.ts";
 import { taskDeliveryHint } from "../src/accounts/personal-tools/agent-run.ts";
 import { installBuiltinFixture, removeBuiltinFixture } from "./helpers/plugin-builtins.ts";
+import { resolvePaths } from "../src/config/paths.ts";
+import { TwinDelivery, deliveryAuthorityFromAdmission } from "../src/accounts/personal-tools/digital-twin/delivery.ts";
+import { TwinTriggerConsumer } from "../src/accounts/personal-tools/digital-twin/admission.ts";
 
 function connectTwin(control: PersonalControlStore, identity: { ownerAccountId: string; organizationId: string; subjectId: string; generation: number }) {
   installBuiltinFixture(control, identity.ownerAccountId, "dws");
@@ -79,6 +82,39 @@ test("trusted twin admission retains the real sender and reuses the task after a
     await expect(service.admitDigitalTwinTask({ ...input, group: { ...group, id: "unselected" } })).rejects.toThrow();
     expect(port.isCurrent(first.request.requestId)).toBe(true);
     expect(port.snapshot(first.request.requestId)).toMatchObject({ identity, conversationId: "room", triggerMessageId: "m1", senderId: "external-open-id", configRevision: 2, groupRevision: group.revision, replyMode: "approval", agentId: "agent", agentRevision: 1 });
+    const taskId=first.request.requestId,digest=createHash("sha256").update("answer").digest("hex"),source={taskId,runRound:0,sourceSeq:0};
+    expect(port.isResultCurrent(taskId,digest)).toBe(false);
+    service.runEventLog.appendBatch(taskId,identity.ownerAccountId,true,[{source,event:{kind:"body.commit",outputId:"result",text:"  answer\u0001  "}},{source,event:{kind:"terminal",code:"completed",resultOutputId:"result"}}],"completed");
+    const restarted=new PersonalToolsService({platformRoot:path,isUserEnabled:()=>true,resolveAgent:()=>({revision:1,catalogRevision:1,actionIds:["dws.doc.search"]}),execution:{paths:resolvePaths(path),executor:{link:()=>null,boundaryVerified:()=>true}}});
+    try {
+      const resultPort=restarted.twinAdmissionPort(identity.ownerAccountId,{list:()=>[{ownerAccountId:identity.ownerAccountId,agentId:"agent",revision:1}]});
+      expect(await restarted.channelTaskOutcome(identity.ownerAccountId,taskId)).toMatchObject({status:"completed",resultText:"answer"});
+      expect(resultPort.isResultCurrent!(taskId,digest)).toBe(true);
+      expect(resultPort.isResultCurrent!(taskId,createHash("sha256").update("changed").digest("hex"))).toBe(false);
+      const slot=control.reserveRuntimeStart(identity.ownerAccountId,taskId,control.readRequest(identity.ownerAccountId,taskId).revision);
+      expect(resultPort.isResultCurrent!(taskId,digest)).toBe(false);control.cancelReservedRuntime(slot);
+      expect(resultPort.isResultCurrent!(taskId,digest)).toBe(true);
+      const consumer=new TwinTriggerConsumer(store,identity,resultPort);
+      const firstDelivery=new TwinDelivery(store,consumer,deliveryAuthorityFromAdmission(resultPort),()=>({send:async()=>({status:"failed",reason:"unexpected"})}));
+      const draft=await firstDelivery.onTaskResult(taskId,{status:"completed",text:"answer"});
+      expect(draft.status).toBe("awaiting_approval");await firstDelivery.drain();await consumer.drain();
+      restarted.close();
+      const reopened=new PersonalToolsService({platformRoot:path,isUserEnabled:()=>true,resolveAgent:()=>({revision:1,catalogRevision:1,actionIds:["dws.doc.search"]}),execution:{paths:resolvePaths(path),executor:{link:()=>null,boundaryVerified:()=>true}}});
+      try {
+        const reopenedPort=reopened.twinAdmissionPort(identity.ownerAccountId,{list:()=>[{ownerAccountId:identity.ownerAccountId,agentId:"agent",revision:1}]});
+        const reopenedConsumer=new TwinTriggerConsumer(store,identity,reopenedPort);let sends=0;
+        const delivery=new TwinDelivery(store,reopenedConsumer,deliveryAuthorityFromAdmission(reopenedPort),permits=>({send:async(identity,input)=>{if(!permits.acquire({identity,input})?.isCurrent())throw Error("denied");sends++;return {status:"accepted"};}}));
+        expect((await delivery.decide(identity.ownerAccountId,draft.id,{revision:draft.revision,digest:draft.digest,decision:"approve"})).status).toBe("accepted");
+        expect(sends).toBe(1);await delivery.drain();await reopenedConsumer.drain();
+        reopened.runEventLog.appendBatch(taskId,identity.ownerAccountId,true,[{source,event:{kind:"terminal",code:"failed"}}],"failed");
+        expect(reopenedPort.isCurrent!(taskId)).toBe(true);expect(reopenedPort.isResultCurrent!(taskId,digest)).toBe(false);
+        expect(store.deliveryDraft(draft.id)?.status).toBe("accepted");
+        reopened.runEventLog.appendBatch(taskId,identity.ownerAccountId,true,[{source:{taskId:"other-task",runRound:0,sourceSeq:0},event:{kind:"body.commit",outputId:"foreign",text:"answer"}},{source,event:{kind:"terminal",code:"completed",resultOutputId:"foreign"}}],"completed");
+        expect(reopenedPort.isResultCurrent!(taskId,digest)).toBe(false);
+        reopened.runEventLog.appendBatch(taskId,identity.ownerAccountId,true,[{source,event:{kind:"terminal",code:"completed"}}],"completed");
+        expect(reopenedPort.isResultCurrent!(taskId,digest)).toBe(false);
+      } finally {reopened.close();}
+    } finally {restarted.close();}
     store.saveConfig(identity.ownerAccountId, { agentId: "agent", identity, enabled: false }, 2);
     store.saveConfig(identity.ownerAccountId, { agentId: "agent", identity, enabled: true }, 3);
     expect(port.isCurrent(first.request.requestId)).toBe(false);

@@ -13,6 +13,8 @@ export interface TwinAdmissionPort {
   /** Resume only a persisted, current task with no previously reserved runtime slot. */
   resume?(taskId: string): Promise<void>;
   isCurrent?(taskId: string): boolean;
+  /** Synchronous host proof of the closed completed task and its exact captured final-result digest. */
+  isResultCurrent?(taskId: string, digest: string): boolean;
   isIdentityCurrent?(identity: TwinIdentity): boolean;
   currentAgent?(identity: TwinIdentity): { agentId: string; revision: number } | null;
   /** Original immutable admission, not a reconstruction from current configuration. */
