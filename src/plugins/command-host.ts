@@ -266,13 +266,12 @@ export class PluginCommandHost {
         }
         const host = this.#host(state.policy);
         const saturation = state.request.purpose === 'twin_stream' ? new AbortController() : undefined;
-        let saturated = false;
         const bytes = { stdout: 0, stderr: 0 };
         const threshold = Math.max(1, Math.floor((outputLimitBytes ?? 65_536) / 2));
         const observer = saturation ? (stream: 'stdout' | 'stderr', chunk: string) => {
             const observed = onOutput?.(stream,chunk);
             bytes[stream] += Buffer.byteLength(chunk);
-            if (bytes[stream] >= threshold) { saturated = true; state.saturated = true; saturation.abort(); }
+            if (bytes[stream] >= threshold) { state.saturated = true; saturation.abort(); }
             return observed;
         } : onOutput;
         const signal = saturation ? AbortSignal.any([state.request.signal,saturation.signal]) : state.request.signal;
@@ -280,21 +279,7 @@ export class PluginCommandHost {
             let result = await host.run({ intent, runId: `plugin-${randomUUID()}`, signal, deadlineAt: state.deadline, prepared: state.prepared, ...(observer ? { onOutput: observer } : {}), ...(outputLimitBytes === undefined ? {} : { outputLimitBytes }) });
             if (result.cleanup !== 'confirmed')
                 result = await host.reconcile(intent);
-            if (saturated && result.cleanup === 'confirmed') result = { ...result, truncated: true, publicError: 'STREAM_OUTPUT_SATURATED' };
-            if (result.cleanup === 'confirmed') {
-                await state.cleanup();
-                state.armed = false;
-                if (state.request.purpose === 'twin_stop') {
-                    const id = state.request.argv[2]!;
-                    const receipt = `cancelled personal subscription ${id}; `;
-                    if (result.processStatus === 'completed' && result.returncode === 0 && !result.truncated && result.authority === 'valid'
-                      && ['personal bus still running', 'personal bus stopped', 'personal bus is not running'].some(end => result.stdout.trim() === receipt + end)) {
-                        this.store.acknowledgeTwinStop(state.request.claim,id);
-                    } else result = { ...result, cleanup: 'pending', publicError: 'STREAM_CLEANUP_UNVERIFIED' };
-                }
-            }
-            state.result = result;
-            return result;
+            return await this.#finalize(state,result);
         }
         catch (e) {
             if (e instanceof PersonalProcessHostError && ['INVALID_INPUT', 'NOT_READY', 'CANCELLED', 'START_DENIED'].includes(e.code)) {
@@ -305,20 +290,33 @@ export class PluginCommandHost {
             throw e;
         }
     }
+    /** Every confirmed closure, including a later reconcile, passes the same receipt gate. */
+    async #finalize(state: PrivateLaunch, outcome: PersonalProcessOutcome): Promise<PersonalProcessOutcome> {
+        let result = outcome;
+        if (state.saturated && result.cleanup === 'confirmed') result = { ...result, truncated: true, publicError: 'STREAM_OUTPUT_SATURATED' };
+        if (result.cleanup === 'confirmed') {
+            await state.cleanup();
+            state.armed = false;
+            if (state.request.purpose === 'twin_stop') {
+                const id = state.request.argv[2]!;
+                const receipt = `cancelled personal subscription ${id}; `;
+                if (result.processStatus === 'completed' && result.returncode === 0 && !result.truncated && result.authority === 'valid'
+                  && ['personal bus still running', 'personal bus stopped', 'personal bus is not running'].some(end => result.stdout.trim() === receipt + end)) {
+                    this.store.acknowledgeTwinStop(state.request.claim,id);
+                } else result = { ...result, cleanup: 'pending', publicError: 'STREAM_CLEANUP_UNVERIFIED' };
+            }
+        }
+        state.result = result;
+        return result;
+    }
     async reconcilePrepared(launch: IssuedLaunch): Promise<PersonalProcessOutcome> {
         const state = this.#issued.get(launch);
         if (!state?.intent)
             throw Error('plugin_launch_invalid');
         if (!state.armed && state.result)
             return state.result;
-        let result = await this.#host(state.policy).reconcile(state.intent);
-        if (state.saturated && result.cleanup === 'confirmed') result = { ...result, truncated: true, publicError: 'STREAM_OUTPUT_SATURATED' };
-        if (result.cleanup === 'confirmed') {
-            await state.cleanup();
-            state.armed = false;
-        }
-        state.result = result;
-        return result;
+        const result = await this.#host(state.policy).reconcile(state.intent);
+        return await this.#finalize(state,result);
     }
     async shutdown() { await this.#service?.shutdown(); }
 }

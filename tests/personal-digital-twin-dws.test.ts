@@ -14,6 +14,7 @@ import { createNativeCliHost } from "../src/accounts/personal-tools/native-cli-h
 import { pluginRunScope } from "./helpers/plugin-run.ts";
 import { PluginAccountHost } from "../src/plugins/account-host.ts";
 import { PersonalProcessHost } from "../src/accounts/personal-tools/process-host.ts";
+import { agentRun } from "@aerie/agent-core";
 
 test("fragmented event lines recover after malformed input and ready is distinct from subscription", () => {
   const decoder = new DwsEventDecoder();
@@ -75,6 +76,7 @@ test("the captured executable runs in a private profile and SIGTERM closes its s
         const stop=await host.prepare({userId:user,pluginId:"dws",generation,claim,selection:capture.selection,config:{...capture.config},identity:principal,purpose:"twin_stop",signal:new AbortController().signal,deadline:Date.now()+5000,argv:["event","stop","s"]});
         const stopped=await host.runPrepared(stop,()=>store.armTwinStop(claim,generation));
         expect(stopped.cleanup).toBe("confirmed"); expect(stopped.returncode).toBe(0);
+        expect(()=>store.armTwinStream(claim,generation)).toThrow();
         store.releaseTwinStream(stream);
       }});
     await lifecycle.check(user,"dws");
@@ -101,6 +103,56 @@ test("search preserves source-documented partial candidates on a pagination fail
   expect(parseDwsGroupSearch(JSON.stringify(fixture), 1)).toEqual({candidates:[{conversationId:"room-1",name:"Team"},{conversationId:"room-2",name:"Team"}],complete:false});
   expect(()=>parseDwsGroupSearch(JSON.stringify({...fixture,chats:[{id:"guessed",name:"Team"}]}),1)).toThrow();
   expect(()=>parseDwsGroupSearch(JSON.stringify({...fixture,complete:true}),1)).toThrow();
+});
+
+test.each(["valid", "invalid", "wrong-id", "saturated"] as const)("late closure preserves the %s cleanup result", async (receipt) => {
+  const root=realpathSync(mkdtempSync(join(tmpdir(),"twin-late-stop-")));
+  const binary=join(root,"dws-fixture");
+  const script=`#!/bin/sh\n${receipt === "valid" ? "echo 'cancelled personal subscription s; personal bus still running'" : receipt === "wrong-id" ? "echo 'cancelled personal subscription other; personal bus still running'" : receipt === "saturated" ? "head -c 120000 /dev/zero" : ":"}\n`;
+  writeFileSync(binary,script); chmodSync(binary,0o700);
+  const user="11111111-1111-4111-8111-111111111111";
+  const store=PersonalControlStore.open(root,{isUserEnabled:()=>true});
+  const runtime=new agentRun.ProcessControlService();
+  let waits=0;
+  let closed: ReturnType<typeof runtime.wait> | undefined;
+  const supervisor={
+    start: (options:Parameters<typeof runtime.start>[0])=>runtime.start(options),
+    wait: (id:string,options:Parameters<typeof runtime.wait>[1])=>{
+      closed ??= runtime.wait(id,options);
+      return ++waits <= 2 ? closed.then(()=>{throw Error("synthetic wait unavailable");}) : closed;
+    },
+    terminate: (id:string,runId:string)=>runtime.terminate(id,runId),
+  };
+  const processHost=new PersonalProcessHost({store,assertReady:()=>{},supervisor});
+  const host=new PluginCommandHost(store,{processHost,verifyTwinContract:()=>true});
+  try {
+    bootstrapBuiltinPlugins(store,{VOXLOOM_DWS_BINARY:binary,VOXLOOM_DWS_SHA256:createHash("sha256").update(script).digest("hex")});
+    store.installations().setInstalled(user,"dws",{installed:true,expectedRevision:0,idempotencyKey:randomUUID()});
+    const auth=store.claimProvider(user,"dws","auth"), {generation}=store.beginCandidate(auth,"login");
+    const principal={subjectId:"person",organizationId:"org",displayName:"Alice"};
+    store.activateCandidate(auth,"login",generation,principal,[{id:"dws",ready:true,reason:null}]); store.releaseClaim(auth);
+    createPersonalCredentialDirs(root).ensureGenerationDir(user,"dws",generation);
+    const identity={ownerAccountId:user,organizationId:"org",subjectId:"person",generation}, twins=store.digitalTwins();
+    twins.saveConfig(user,{agentId:"agent",identity},0);
+    const [candidate]=twins.saveCandidates(identity,[{conversationId:"room",name:"Room"}],Date.now());
+    const [group]=twins.selectGroups(identity,[candidate!.id],Date.now()); twins.updateGroup(user,group!.id,{enabled:true},group!.revision);
+    twins.saveConfig(user,{agentId:"agent",identity,enabled:true},1);
+    const stream=store.claimTwinStream(user,generation), claim=stream.groups[0]!.claim, capture=store.claimPluginResources(claim)!;
+    if(receipt !== "saturated") {
+      const consume=store.armTwinStream(claim,generation); store.startClaimedProcess(consume,randomUUID);
+      store.recordTwinSubscription(claim,"s"); store.acknowledgeClaimClosed(consume);
+    }
+    const stop=await host.prepare({userId:user,pluginId:"dws",generation,claim,selection:capture.selection,config:{...capture.config},identity:principal,
+      purpose:receipt === "saturated" ? "twin_stream" : "twin_stop",signal:new AbortController().signal,deadline:Date.now()+5000,
+      argv:receipt === "saturated" ? ["event","consume","user_im_message_receive_group","--group","room","--flatten"] : ["event","stop","s"]});
+    const pending=await host.runPrepared(stop,()=>receipt === "saturated" ? store.armTwinStream(claim,generation) : store.armTwinStop(claim,generation));
+    expect(pending.cleanup).toBe("pending"); expect(()=>store.releaseTwinStream(stream)).toThrow();
+    const resolved=await host.reconcilePrepared(stop);
+    if(receipt === "valid") { expect(resolved.cleanup).toBe("confirmed"); expect(()=>store.releaseTwinStream(stream)).not.toThrow(); }
+    else if(receipt !== "saturated") { expect(resolved).toMatchObject({cleanup:"pending",publicError:"STREAM_CLEANUP_UNVERIFIED"}); expect(()=>store.releaseTwinStream(stream)).toThrow(); }
+    else { expect(resolved).toMatchObject({cleanup:"confirmed",truncated:true,publicError:"STREAM_OUTPUT_SATURATED"}); expect(()=>store.releaseTwinStream(stream)).toThrow(); }
+    expect(await host.reconcilePrepared(stop)).toEqual(resolved);
+  } finally { await runtime.shutdown(); await host.shutdown(); store.close(); removeAccountTestRoot(root); }
 });
 
 test("a stream survives short-operation fences but prevents another stream and lifecycle mutation until positively closed", () => {
