@@ -30,6 +30,8 @@ export interface PluginAccountHostOptions {
     commandHost?: PluginCommandHost;
     lifetimeMs?: number;
     abortOperations?:(userId:string,pluginId:string)=>Promise<void>;
+    /** Trusted listener owner; resolves only after its processes are positively closed. */
+    drainTwinStreams?:(userId:string,pluginId:string)=>Promise<void>;
     prepare?(request: PluginLaunchRequest): {
         command: string[];
         environment: Record<string, string>;
@@ -97,6 +99,8 @@ export class PluginAccountHost {
         const old = this.#runs.get(key);
         if (old)
             return this.session(user, old.sessionId);
+        this.store.accounts(user); // Validate owner before invoking the trusted lifecycle hook.
+        await this.options.drainTwinStreams?.(user,pluginId);
         const previous = this.store.accounts(user).find(a => a.provider === pluginId)?.generation ?? 0;
         const { session, claim } = this.store.reserveAuthSession(user, pluginId, Math.min(900000,this.options.lifetimeMs ?? 900000));
         const capture = this.store.claimPluginResources(claim);
@@ -386,6 +390,8 @@ export class PluginAccountHost {
         }
     }
     async check(user: string, p: PluginId): Promise<PersonalAccountView> {
+        if (this.#account(user,p).state !== 'connected') fail('CONFLICT');
+        await this.options.drainTwinStreams?.(user,p);
         const account = this.#account(user, p);
         if (account.state !== 'connected')
             fail('CONFLICT');
@@ -443,7 +449,7 @@ export class PluginAccountHost {
         const controller = new AbortController();
         const deadline = Date.now() + 60000;
         const job = (async () => {
-            await Promise.all([run?.done, check?.done,this.options.abortOperations?.(user,p)]);
+            await Promise.all([run?.done, check?.done,this.options.abortOperations?.(user,p),this.options.drainTwinStreams?.(user,p)]);
             if (this.store.hasUnreleasedProviderClaim(user, p))
                 fail('CONFLICT');
             this.store.assertPluginRevoke(user, p, fence.generation);

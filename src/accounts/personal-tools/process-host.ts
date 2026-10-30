@@ -40,7 +40,7 @@ export interface PersonalProcessOutcome {
   stderr: string;
   returncode: number | null;
   truncated: boolean;
-  publicError: "START_UNCONFIRMED" | "CLEANUP_PENDING" | null;
+  publicError: "START_UNCONFIRMED" | "CLEANUP_PENDING" | "STREAM_OUTPUT_SATURATED" | "STREAM_CLEANUP_UNVERIFIED" | null;
 }
 export interface PersonalProcessHostOptions {
   store: PersonalControlStore;
