@@ -927,3 +927,89 @@ test("switching conversation drops the previous rows", () => {
   ui.state.messages = []; ui.state.selection += 1; ui.renderTranscript();
   expect(node("#transcript-inner").innerHTML).toContain("empty-copy"); expect(rowsOf(node)).toHaveLength(0);
 });
+
+// S6 composer: structure, send enablement, shortcuts, single autosize bound.
+function composerHarness() {
+  const h = harness();
+  const { ui, node } = h;
+  Object.assign(ui.state, { user, agents: [{ agentId: "a", conversationId: "agent:a", displayName: "A" }], selectedAgentId: "a", messages: [] });
+  const classes = new Set<string>(); const attrs = new Map<string, string>();
+  const send = node("#send");
+  send.classList = { toggle: (name: string, on: boolean) => { if (on) classes.add(name); else classes.delete(name); }, add() {}, remove() {} };
+  send.setAttribute = (name: string, value: string) => attrs.set(name, value);
+  send.removeAttribute = (name: string) => { attrs.delete(name); };
+  let submits = 0;
+  node("#composer").requestSubmit = () => { submits++; };
+  const key = (event: Record<string, unknown>) => {
+    const full = { key: "Enter", shiftKey: false, isComposing: false, keyCode: 13, defaultPrevented: false, target: node("#draft"),
+      preventDefault() { this.defaultPrevented = true; }, ...event };
+    node("#draft").listeners.get("keydown")(full);
+    return full;
+  };
+  return { ...h, send, classes, attrs, key, submits: () => submits };
+}
+
+test("composer markup keeps the IME anchor around the draft and adds the box, bar and foot", () => {
+  const html = WORKBENCH_HTML;
+  const form = html.slice(html.indexOf('<form class="composer"'), html.indexOf("</form>", html.indexOf('<form class="composer"')));
+  expect(form).toContain('id="composer" data-web-ime-anchor');
+  expect(form.indexOf('id="draft"')).toBeGreaterThan(-1);
+  for (const cls of ["composer-box", "composer-bar", "composer-foot", "composer-ime"]) expect(form).toContain(cls);
+  expect(form).toMatch(/id="attach"[^>]*aria-disabled="true"/);
+  expect(form).not.toMatch(/id="attach"[^>]*\sdisabled/);
+  expect(form).not.toContain("附件稍后支持");
+});
+
+test("send button follows agent, draft text and the sending window", async () => {
+  const { ui, node, send, classes, attrs } = composerHarness();
+  ui.renderTranscript();
+  expect(send.disabled).toBe(true);
+  node("#draft").value = "   ";
+  node("#draft").listeners.get("input")();
+  expect(send.disabled).toBe(true);
+  node("#draft").value = "hello";
+  node("#draft").listeners.get("input")();
+  expect(send.disabled).toBe(false);
+  ui.state.activity = "正在发送";
+  ui.renderTranscript();
+  expect(send.disabled).toBe(true);
+  expect(classes.has("is-sending")).toBe(true); expect(attrs.get("aria-busy")).toBe("true");
+  ui.state.activity = "正在思考";
+  ui.renderTranscript();
+  expect(send.disabled).toBe(false);
+  expect(classes.has("is-sending")).toBe(false); expect(attrs.has("aria-busy")).toBe(false);
+});
+
+test("Enter, Ctrl+Enter and Meta+Enter send; Shift+Enter and composing Enter do not", () => {
+  const { key, submits } = composerHarness();
+  expect(key({}).defaultPrevented).toBe(true); expect(submits()).toBe(1);
+  key({ ctrlKey: true }); expect(submits()).toBe(2);
+  key({ metaKey: true }); expect(submits()).toBe(3);
+  expect(key({ shiftKey: true }).defaultPrevented).toBe(false); expect(submits()).toBe(3);
+  key({ isComposing: true, ctrlKey: true }); key({ keyCode: 229, metaKey: true }); key({ isComposing: true });
+  expect(submits()).toBe(3);
+});
+
+test("draft autosize uses only the computed max-height", () => {
+  const { node } = composerHarness();
+  const draft = node("#draft");
+  Object.defineProperty(draft, "scrollHeight", { value: 500, configurable: true });
+  const g = globalThis as any;
+  const previous = g.getComputedStyle;
+  try {
+    g.getComputedStyle = () => ({ maxHeight: "300px" });
+    draft.listeners.get("input")(); expect(draft.style.height).toBe("300px");
+    g.getComputedStyle = () => ({ maxHeight: "none" });
+    draft.listeners.get("input")(); expect(draft.style.height).toBe("500px");
+  } finally { if (previous) g.getComputedStyle = previous; else delete g.getComputedStyle; }
+  expect(WORKBENCH_JS).not.toContain("128");
+});
+
+test("no ancestor of the draft gets transform, filter, contain or will-change", () => {
+  const rules = WORKBENCH_CSS.replace(/\/\*[\s\S]*?\*\//g, "").match(/[^{}]+\{[^}]*\}/g) ?? [];
+  for (const rule of rules) {
+    const selector = rule.slice(0, rule.indexOf("{"));
+    if (!/(^|[\s,])(\.shell|\.rail|\.stage|\.transcript-wrap|\.composer|\.composer-box)\s*(,|$)/.test(selector.trim())) continue;
+    expect(rule).not.toMatch(/transform|filter|contain:|will-change/);
+  }
+});

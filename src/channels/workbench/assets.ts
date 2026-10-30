@@ -98,9 +98,16 @@ export const WORKBENCH_HTML = `<!doctype html>
         <button type="button" class="jump-new" id="jump-new" hidden>新消息 ↓</button>
       </div>
       <form class="composer" id="composer" data-web-ime-anchor>
-        <button type="button" class="icon-btn" disabled title="附件稍后支持" aria-label="附件">+</button>
-        <textarea id="draft" rows="1" placeholder="先选择一个 Agent" disabled></textarea>
-        <button type="submit" class="icon-btn send" id="send" disabled aria-label="发送">↑</button>
+        <div class="composer-box">
+          <textarea id="draft" rows="1" placeholder="先选择一个 Agent" disabled></textarea>
+          <div class="composer-bar">
+            <button type="button" class="icon-btn" id="attach" aria-disabled="true" data-tip="附件即将支持" aria-label="附件">+</button>
+            <span class="composer-ime" id="composer-ime" aria-hidden="true"></span>
+            <span class="composer-hint">Enter 发送 · Shift+Enter 换行</span>
+            <button type="submit" class="icon-btn send" id="send" disabled aria-label="发送">↑</button>
+          </div>
+        </div>
+        <div class="composer-foot" aria-hidden="true"></div>
       </form>
     </main>
   </div>
@@ -190,11 +197,11 @@ body { background: var(--bg); color: var(--ink); font-size: var(--fs-base); line
 .login-card h1 { margin: 0; font-size: 20px; line-height: 1.3; }
 .login-card .hint { line-height: 1.6; }
 .login-card label { display: grid; gap: 6px; font-size: 13px; color: var(--muted); }
-.login-card input, .search input, .composer textarea {
+.login-card input, .search input {
   width: 100%; border: 1px solid var(--line); background: var(--bg); color: var(--ink);
   border-radius: var(--r-2); padding: 10px 12px; font: inherit;
 }
-.login-card button, .icon-btn.send {
+.login-card button {
   border: 0; border-radius: var(--r-2); background: var(--ink); color: var(--bg);
   font: inherit; font-weight: 650; padding: 10px 14px; cursor: pointer;
 }
@@ -473,21 +480,38 @@ body { background: var(--bg); color: var(--ink); font-size: var(--fs-base); line
 
 /* composer: an ordinary grid row (never fixed or sticky), centred on the same column as the transcript */
 .composer {
-  grid-area: composer; justify-self: center; width: min(var(--content-w), calc(100% - 48px)); margin: 0 auto 12px;
-  display: grid; grid-template-columns: auto 1fr auto;
-  gap: 8px; align-items: end; background: var(--panel); border: 1px solid var(--line);
-  border-radius: var(--r-3); padding: 6px 8px 6px 8px;
+  grid-area: composer; justify-self: center; width: min(var(--content-w), calc(100% - 48px)); margin: 0 auto 0;
+  display: grid; gap: 0;
 }
+.composer-box { border: 1px solid var(--line); background: var(--panel); border-radius: var(--r-3); display: grid; }
+.composer-box:focus-within { border-color: var(--accent); box-shadow: 0 0 0 3px var(--ring); }
 .composer textarea {
-  resize: none; min-height: 40px; max-height: min(40vh, calc(12 * 1.6em)); overflow-y: auto; border: 0; background: transparent;
-  padding: 9px 4px; outline: none; line-height: 1.6;
+  width: 100%; resize: none; min-height: 40px; max-height: min(40vh, calc(12 * 1.6em)); overflow-y: auto; border: 0; background: transparent;
+  color: var(--ink); padding: 10px 12px 4px; outline: none; line-height: 1.6; border-radius: var(--r-3);
 }
+.composer-bar { display: flex; align-items: center; gap: 8px; padding: 2px 6px 6px 6px; }
+.composer-hint { margin-left: auto; color: var(--muted-2); font-size: 12px; }
+.composer-ime { color: var(--muted-2); font-size: 12px; }
+.composer-foot { height: 20px; }
 .icon-btn {
-  width: 36px; height: 36px; border-radius: var(--r-pill); border: 0; background: transparent;
-  color: var(--ink); font: inherit; cursor: pointer;
+  position: relative; width: 32px; height: 32px; border-radius: var(--r-pill); border: 0; background: transparent;
+  color: var(--ink); font: inherit; cursor: pointer; padding: 0; display: grid; place-items: center; flex: none;
 }
-.icon-btn:disabled { opacity: .35; cursor: not-allowed; }
-.icon-btn.send { background: var(--ink); color: var(--bg); font-weight: 700; padding: 0; }
+.icon-btn[aria-disabled="true"] { color: var(--muted-2); cursor: default; }
+[data-tip]:hover::after {
+  content: attr(data-tip); position: absolute; left: 0; bottom: calc(100% + 6px); white-space: nowrap; z-index: var(--z-toast);
+  padding: 4px 8px; font-size: 12px; background: var(--panel); color: var(--ink-2); border: 1px solid var(--line-2);
+  border-radius: var(--r-pill); box-shadow: var(--shadow-pop); pointer-events: none;
+}
+.icon-btn.send { background: var(--accent); color: var(--accent-ink); font-weight: 700; }
+.icon-btn.send:disabled { background: var(--panel-2); color: var(--muted-2); opacity: 1; cursor: not-allowed; }
+.icon-btn.send.is-sending { font-size: 0; }
+.icon-btn.send.is-sending::before {
+  content: ""; width: 14px; height: 14px; box-sizing: border-box; border-radius: var(--r-pill);
+  border: 2px solid var(--muted-2); border-top-color: var(--accent); animation: composer-spin .8s linear infinite;
+}
+@keyframes composer-spin { to { transform: rotate(360deg); } }
+@media (max-width: 520px) { .composer-hint { display: none; } }
 
 /* shared controls */
 [hidden] { display: none !important; }
@@ -527,19 +551,20 @@ button:disabled { opacity: .45; cursor: not-allowed; }
   .stage-actions { justify-content: flex-end; gap: 6px; }
   .transcript { padding: 16px 12px; }
   .composer { width: calc(100% - 24px); }
+  .composer textarea { padding: 8px 12px 4px; }
 }
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; scroll-behavior: auto !important; } }
 
 /* IME candidate panel and hint (position: fixed, appended to body by the IME bundle; styles only) */
 .wb-ime-panel {
-  position: fixed; z-index: var(--z-ime-panel); display: flex; align-items: baseline; gap: 12px;
+  position: fixed; z-index: var(--z-ime-panel); display: flex; align-items: center; gap: 12px; min-height: 32px;
   max-width: calc(100vw - 16px); overflow-x: auto; white-space: nowrap;
   border: 1px solid var(--line-2); border-radius: var(--r-1); background: var(--panel);
   color: var(--ink); padding: 4px 8px; font-size: 14px;
   box-shadow: var(--shadow-pop);
 }
 .wb-ime-panel .wb-ime-muted { color: var(--muted); }
-.wb-ime-panel .wb-ime-pages { font-size: 12px; }
+.wb-ime-panel .wb-ime-pages { font-size: 12px; color: var(--muted-2); }
 .wb-ime-list { display: flex; gap: 12px; margin: 0; padding: 0; list-style: none; }
 .wb-ime-list .is-active { font-weight: 600; color: var(--accent); }
 .wb-ime-hint {
@@ -680,7 +705,7 @@ function clearConversation() {
   state.selection += 1;
   if (state.abort) state.abort.abort();
   state.abort = null; state.selectedAgentId = ""; state.selectedTeamId = ""; state.messages = []; state.stream = null; state.activity = null; state.task = null; state.submitting = {};
-  draft.value = ""; draft.style.height = "auto";
+  draft.value = ""; draft.style.height = "auto"; updateSend();
 }
 function clearSession() {
   document.querySelector("#agent-share-dialog").close();
@@ -1080,7 +1105,7 @@ function drawTranscript(expanding) {
     setBusyChrome(null, false);
     draft.placeholder = "先选择一个 Agent";
     draft.disabled = true;
-    send.disabled = true;
+    updateSend();
     showEmpty('<div class="empty-copy"><p>从左侧选择一个 Agent，开始对话。同事之间可以 @转交。通过管理控制台管理模型、Agents、渠道与知识库。</p></div>');
     pluginRow.innerHTML = '<span class="plug" aria-hidden="true">⌁</span><span>插件</span>';
     workspaceRow.hidden = true;
@@ -1102,7 +1127,7 @@ function drawTranscript(expanding) {
     ? "给 " + (team ? "团队 " + team.name : agent.displayName) + " 发消息，或 @同事 转交"
     : "给 " + (team ? "团队 " + team.name : agent.displayName) + " 发消息";
   draft.disabled = false;
-  send.disabled = false;
+  updateSend();
   pluginRow.innerHTML = '<span class="plug" aria-hidden="true">⌁</span><span>' + esc(agent.isRoom ? "讨论群 · " + (agent.members || []).length + " 位成员 · " + agent.ownerDisplayName : agent.shared ? "组内共享 · 使用 " + agent.ownerDisplayName + " 选定的账号" : "插件") + '</span>';
   const wsLine = workspaceLine(agent);
   workspaceRow.innerHTML = esc(wsLine);
@@ -1121,6 +1146,7 @@ function drawTranscript(expanding) {
   const busy = isBusy();
   const label = state.task ? taskLabel(state.task) : state.activity || "正在思考";
   setBusyChrome(agent, busy, label);
+  updateSend();
   renderTaskToggle(agent);
   if (!state.messages.length && !state.stream && !state.activity && !state.task) {
     const copy = agent.isRoom ? "与群成员一起讨论，@Agent 时由它回复。" : "给 " + agent.displayName +
@@ -1770,9 +1796,22 @@ search.addEventListener("input", function() {
   state.filter = search.value;
   renderThreads();
 });
-draft.addEventListener("input", function() {
+// One upper bound for the draft height: the CSS max-height (computed once per call).
+function autosizeDraft() {
+  const max = typeof getComputedStyle === "function" ? parseFloat(getComputedStyle(draft).maxHeight) : NaN;
   draft.style.height = "auto";
-  draft.style.height = Math.min(draft.scrollHeight, 128) + "px";
+  draft.style.height = Math.min(draft.scrollHeight, Number.isFinite(max) ? max : Infinity) + "px";
+}
+// Send is available for a selected Agent with non-blank text, except in the sending window.
+function updateSend() {
+  const sending = state.activity === "正在发送";
+  send.disabled = !(selectedAgent() && draft.value.trim() !== "" && !sending);
+  send.classList.toggle("is-sending", sending);
+  if (sending) send.setAttribute("aria-busy", "true"); else send.removeAttribute("aria-busy");
+}
+draft.addEventListener("input", function() {
+  autosizeDraft();
+  updateSend();
 });
 // Same rule as aerie-web's chat input: while an IME is composing, Enter commits
 // the composition and must not send. WebKit can fire the committing Enter after
@@ -1789,6 +1828,7 @@ document.addEventListener("keydown", function(event) {
 }, true);
 draft.addEventListener("keydown", function(event) {
   if (imeEnterGuard(event, imeComposing)) return;
+  // Enter, Ctrl+Enter and Cmd+Enter send; Shift+Enter keeps the newline.
   if (event.key === "Enter" && !event.shiftKey) {
     event.preventDefault();
     composer.requestSubmit();
@@ -1804,6 +1844,7 @@ composer.addEventListener("submit", async function(event) {
   draft.value = "";
   draft.style.height = "auto";
   state.activity = "正在发送";
+  updateSend();
   forceBottom = true;
   renderThreads();
   renderTranscript();
