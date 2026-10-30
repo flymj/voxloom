@@ -208,6 +208,7 @@ Current verification status, rollout notes, and follow-up work are in the
 [Phase 1 foundation handoff](docs/handoffs/2026-08-24-voxloom-phase-1-foundation-handoff.md).
 
 See [DingTalk operations](docs/operators/dingtalk.md) for exact commands,
+[personal DingTalk digital twin operations](docs/operators/personal-digital-twin.md),
 [Aerie coding operations](docs/operators/aerie-coding-agent.md),
 [streaming-card setup](docs/operators/dingtalk-streaming-card.md),
 [static knowledge operations](docs/operators/static-knowledge.md), and
