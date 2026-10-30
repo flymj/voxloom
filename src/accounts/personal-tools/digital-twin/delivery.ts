@@ -18,6 +18,7 @@ export interface TwinDeliveryAuthorityPort {
   snapshot(taskId:string): TwinDeliveryAuthority;
   isCurrent(taskId:string): boolean;
   isResultCurrent(taskId:string,digest:string): boolean;
+  isNoticeCurrent?(draft:TwinDraft): boolean;
 }
 /** Adapt the real owner-bound admission port; missing trusted methods fail closed. */
 export function deliveryAuthorityFromAdmission(port:TwinAdmissionPort):TwinDeliveryAuthorityPort {
@@ -25,6 +26,7 @@ export function deliveryAuthorityFromAdmission(port:TwinAdmissionPort):TwinDeliv
     snapshot(taskId) { if(!port.snapshot) throw Error("twin_authority_unavailable");return port.snapshot(taskId); },
     isCurrent(taskId) { try { return port.isCurrent?.(taskId) === true; } catch { return false; } },
     isResultCurrent(taskId,digest) { try { return port.isResultCurrent?.(taskId,digest) === true; } catch { return false; } },
+    isNoticeCurrent(draft) { try { return port.isNoticeCurrent?.(draft) === true; } catch { return false; } },
   };
 }
 type Sender = Pick<TwinDwsPort,"send">;
@@ -54,7 +56,7 @@ export class TwinDelivery {
     return draft.expiresAt > this.now() && this.authorized(draft);
   }
   private authorized(draft:TwinDraft):boolean {
-    try { return this.store.deliveryCurrent(draft) && this.authority.isCurrent(draft.taskId) && this.authority.isResultCurrent(draft.taskId,draft.digest); } catch { return false; }
+    try { return draft.kind === "resource_notice" ? this.store.noticeCurrent(draft) && this.authority.isNoticeCurrent?.(draft) === true : this.store.deliveryCurrent(draft) && this.authority.isCurrent(draft.taskId) && this.authority.isResultCurrent(draft.taskId,draft.digest); } catch { return false; }
   }
   private acquire(identity:TwinIdentity,input:TwinSendInput):{isCurrent():boolean}|null {
     const invocation=this.invocation.getStore();

@@ -32,6 +32,7 @@ export interface PluginAccountHostOptions {
     abortOperations?:(userId:string,pluginId:string)=>Promise<void>;
     /** Trusted listener owner; resolves only after its processes are positively closed. */
     drainTwinStreams?:(userId:string,pluginId:string)=>Promise<void>;
+    beginTwinChange?:(userId:string,pluginId:string,mode:'authorize'|'check'|'revoke')=>Promise<()=>void>;
     prepare?(request: PluginLaunchRequest): {
         command: string[];
         environment: Record<string, string>;
@@ -89,6 +90,11 @@ export class PluginAccountHost {
     #abort(run: Work) { run.controller.abort(); if ('slot' in run)
         this.#settle(run as Login); }
     #settle(run: Login) { const slot = run.slot; run.slot = null; run.step = null; slot?.reject(new Error('Authentication stopped')); }
+    async #beginTwinChange(user: string, plugin: string, mode: 'authorize'|'check'|'revoke'): Promise<() => void> {
+        if (this.options.beginTwinChange) return this.options.beginTwinChange(user, plugin, mode);
+        await this.options.drainTwinStreams?.(user, plugin);
+        return () => {};
+    }
     #assert(run: Work) { const slot = ('slot' in run ? (run as Login).slot : null); if (slot?.validating) {
         slot.violated = true;
         fail('CONFLICT');
@@ -100,7 +106,9 @@ export class PluginAccountHost {
         if (old)
             return this.session(user, old.sessionId);
         this.store.accounts(user); // Validate owner before invoking the trusted lifecycle hook.
-        await this.options.drainTwinStreams?.(user,pluginId);
+        const release = await this.#beginTwinChange(user,pluginId,'authorize');
+        let transferred = false;
+        try {
         const previous = this.store.accounts(user).find(a => a.provider === pluginId)?.generation ?? 0;
         const { session, claim } = this.store.reserveAuthSession(user, pluginId, Math.min(900000,this.options.lifetimeMs ?? 900000));
         const capture = this.store.claimPluginResources(claim);
@@ -110,8 +118,9 @@ export class PluginAccountHost {
             arm: () => this.store.armCandidate(claim, session.attemptId, session.generation), done: Promise.resolve(), processes: new Set(), sessionId: session.sessionId, attemptId: session.attemptId,
             previous, phase: 'starting', step: null, revision: 0, slot: null, success: false, allocated: false };
         this.#runs.set(key, run);
-        run.done = this.#login(run);
+        run.done = this.#login(run).finally(release); transferred = true;
         return this.session(user, session.sessionId);
+        } finally { if (!transferred) release(); }
     }
     session(user: string, id: string): PluginAuthSessionView {
         const record = this.store.readAuthSession(user, id);
@@ -391,7 +400,8 @@ export class PluginAccountHost {
     }
     async check(user: string, p: PluginId): Promise<PersonalAccountView> {
         if (this.#account(user,p).state !== 'connected') fail('CONFLICT');
-        await this.options.drainTwinStreams?.(user,p);
+        const release = await this.#beginTwinChange(user,p,'check');
+        try {
         const account = this.#account(user, p);
         if (account.state !== 'connected')
             fail('CONFLICT');
@@ -431,6 +441,7 @@ export class PluginAccountHost {
             this.#checks.delete(this.#key(user, p));
         }
         return this.#account(user, p);
+        } finally { release(); }
     }
     async revoke(user: string, p: PluginId): Promise<PersonalAccountView> {
         const key = this.#key(user, p);
@@ -449,7 +460,9 @@ export class PluginAccountHost {
         const controller = new AbortController();
         const deadline = Date.now() + 60000;
         const job = (async () => {
-            await Promise.all([run?.done, check?.done,this.options.abortOperations?.(user,p),this.options.drainTwinStreams?.(user,p)]);
+            const release = await this.#beginTwinChange(user,p,'revoke');
+            try {
+            await Promise.all([run?.done, check?.done,this.options.abortOperations?.(user,p)]);
             if (this.store.hasUnreleasedProviderClaim(user, p))
                 fail('CONFLICT');
             this.store.assertPluginRevoke(user, p, fence.generation);
@@ -489,6 +502,7 @@ export class PluginAccountHost {
             this.options.dirs.removeProviderDirs(user, p);
             this.store.finishRevoke(user, p, fence.generation);
             return this.#account(user, p);
+            } finally { release(); }
         })();
         this.#revokes.set(key, { controller, done: job });
         try {

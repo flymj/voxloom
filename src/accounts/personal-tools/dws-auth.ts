@@ -13,6 +13,8 @@ export interface DwsAccountLifecycleOptions {
     lifetimeMs?: number;
     inflight?: DwsInflightRegistry;
     commandHost?: PluginCommandHost;
+    drainTwinStreams?: (userId: string, pluginId: string) => Promise<void>;
+    beginTwinChange?: (userId: string, pluginId: string, mode: "authorize" | "check" | "revoke") => Promise<() => void>;
 }
 function legacy(view: PluginAuthSessionView): PersonalAuthSessionView { const step = view.step; return { sessionId: view.sessionId, provider: view.pluginId, status: view.status, errorCode: view.status === 'expired' ? (view.errorCode ?? 'dws_auth_expired') : view.errorCode, expiresAt: step?.expiresAt ?? view.expiresAt, step: step?.kind === 'device_code' ? { kind: 'dws_device', verificationUrl: step.verificationUrl, verificationCompleteUrl: step.verificationUriComplete ?? step.verificationUrl, userCode: step.userCode } : null }; }
 /** Compatibility facade; authentication, protocol and command rules live in the captured package. */
@@ -23,7 +25,7 @@ export class DwsAccountLifecycle {
         const { store, runtime } = options;
         this.commands = options.commandHost ?? new PluginCommandHost(store, { dirs: runtime.dirs, processHost: runtime.capturedHost ?? runtime.host, policy: () => { const mode = runtime.readiness(); if (mode.reason === 'dws_sandbox_unavailable' || mode.reason === 'dws_sandbox_setting_invalid')
                 throw Error(mode.reason); return mode.runMode === 'sandboxed' ? 'seatbelt' : 'unsandboxed'; } });
-        this.host = new PluginAccountHost(store, { dirs: runtime.dirs, processHost: runtime.capturedHost ?? runtime.host, commandHost: this.commands, ...(options.lifetimeMs === undefined ? {} : { lifetimeMs: options.lifetimeMs }), abortOperations: (u, p) => options.inflight?.abortAndWait(u, p) ?? Promise.resolve(), shutdown: () => runtime.shutdown() });
+        this.host = new PluginAccountHost(store, { dirs: runtime.dirs, processHost: runtime.capturedHost ?? runtime.host, commandHost: this.commands, ...(options.lifetimeMs === undefined ? {} : { lifetimeMs: options.lifetimeMs }), ...(options.beginTwinChange ? { beginTwinChange: options.beginTwinChange } : {}), ...(options.drainTwinStreams ? { drainTwinStreams: options.drainTwinStreams } : {}), abortOperations: (u, p) => options.inflight?.abortAndWait(u, p) ?? Promise.resolve(), shutdown: () => runtime.shutdown() });
     }
     runtimeView() {
         const old=this.options.runtime.readiness();

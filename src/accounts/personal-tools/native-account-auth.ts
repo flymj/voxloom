@@ -15,8 +15,8 @@ function legacy(view: PluginAuthSessionView): PersonalAuthSessionView {
 /** Thin legacy HTTP/service facade. Package bootstrap and personal installation are required. */
 export class NativeAccountLifecycle {
     readonly host: PluginAccountHost;
-    constructor(readonly store: PersonalControlStore, readonly runtime: NativeAccountRuntime,inflight?:DwsInflightRegistry) {
-        this.host = new PluginAccountHost(store, { dirs: runtime.dirs, processHost: runtime.host, commandHost: new PluginCommandHost(store,{dirs:runtime.dirs,processHost:runtime.host,policy:()=>runtime.policy()}), abortOperations:(u,p)=>inflight?.abortAndWait(u,p)??Promise.resolve(), shutdown: () => runtime.shutdown() });
+    constructor(readonly store: PersonalControlStore, readonly runtime: NativeAccountRuntime,inflight?:DwsInflightRegistry,beginTwinChange?: (userId: string, pluginId: string, mode: "authorize" | "check" | "revoke") => Promise<() => void>) {
+        this.host = new PluginAccountHost(store, { dirs: runtime.dirs, processHost: runtime.host, commandHost: new PluginCommandHost(store,{dirs:runtime.dirs,processHost:runtime.host,policy:()=>runtime.policy()}), ...(beginTwinChange ? { beginTwinChange } : {}), abortOperations:(u,p)=>inflight?.abortAndWait(u,p)??Promise.resolve(), shutdown: () => runtime.shutdown() });
     }
     get provider() { return this.runtime.provider; }
     runtimeView() { const old=this.runtime.readiness();let capture;try{capture=new PluginRegistry(this.store.plugins()).capture(this.provider);}catch{return {...old,ready:false,reason:"plugin_package_unavailable"};}const blocked=old.reason?.includes('sandbox')||old.reason?.includes('credential_root');return {...old,ready:!blocked&&capture?.commandsReady===true,reason:blocked?old.reason:capture?.commandsReady?null:old.reason??`${this.provider}_not_ready`}; }
