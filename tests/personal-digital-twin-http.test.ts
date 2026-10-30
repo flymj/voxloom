@@ -1,9 +1,18 @@
 import { expect, test } from "bun:test";
 import { PersonalHttp } from "../src/accounts/personal-tools/http.ts";
+import { PersonalControlError } from "../src/accounts/personal-tools/control-validation.ts";
 
 const origin = "https://console.example";
 const owner = "11111111-1111-4111-8111-111111111111";
 const path = "/api/auth/v1/personal-digital-twin";
+
+test("group limit is a clear conflict on the selection and read routes", async () => {
+  const twin={groups:async()=>{throw new PersonalControlError("twin_group_limit");},selectGroups:async()=>{throw new PersonalControlError("twin_group_limit");}};
+  const http=new PersonalHttp({origin,auth:{user:()=>({userId:owner} as never)},service:{} as never,twin} as never);
+  for(const request of [new Request(origin+path+"/groups"),new Request(origin+path+"/groups",{method:"POST",headers:{origin,"x-voxloom-account-id":owner,"content-type":"application/json"},body:JSON.stringify({candidateIds:["aaaaaaaa-1111-4111-8111-111111111111"]})})]) {
+    const response=await http.handle(request);expect(response?.status).toBe(409);expect(await response?.json()).toMatchObject({code:"twin_group_limit"});
+  }
+});
 
 test("twin routes inherit owner session and CSRF protection and reject invented identity", async () => {
   const calls: unknown[] = [];

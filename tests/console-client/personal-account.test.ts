@@ -12,6 +12,9 @@ async function harness(extra?: (path: string, options: any) => unknown, operator
     if (path === tokensPath) return { tokens: [] };
     if (path === root) return { challenge: null, bindings: [] };
     if (path === agentsPath) return [];
+    if (path === "/api/auth/v1/personal-digital-twin/config") return null;
+    if (path === "/api/auth/v1/personal-digital-twin/groups" || path === "/api/auth/v1/personal-digital-twin/drafts") return [];
+    if (path === "/api/auth/v1/personal-digital-twin/status") return { state: "stopped", reason: null, coverage: null, history: [], resourceIssues: [] };
     throw new Error("Unexpected request " + path);
   }, operator);
 }
@@ -30,7 +33,7 @@ describe("我的账号 (V4)", () => {
     expect(line.title).toContain("user_test");
     expect(h.page.node.querySelector("h1").textContent).toBe("我的账号");
     for (const heading of h.page.node.querySelectorAll("h1,h2,h3")) expect(heading.textContent).not.toContain("user_test");
-    expect(h.calls.map(call => call.path).sort()).toEqual([root, tokensPath].sort()); expect(writes(h)).toEqual([]);
+    expect(h.calls.map(call => call.path).sort()).toEqual([root, tokensPath, agentsPath, ...["config", "groups", "drafts", "status"].map(item => "/api/auth/v1/personal-digital-twin/" + item)].sort()); expect(writes(h)).toEqual([]);
     expect(h.page.node.dataset.design).toBe("v2");
     h.dispose();
   });

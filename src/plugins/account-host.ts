@@ -109,6 +109,9 @@ export class PluginAccountHost {
         const release = await this.#beginTwinChange(user,pluginId,'authorize');
         let transferred = false;
         try {
+        // Another caller may have created the shared session while the listener drained.
+        const existing = this.#runs.get(key);
+        if (existing) return this.session(user, existing.sessionId);
         const previous = this.store.accounts(user).find(a => a.provider === pluginId)?.generation ?? 0;
         const { session, claim } = this.store.reserveAuthSession(user, pluginId, Math.min(900000,this.options.lifetimeMs ?? 900000));
         const capture = this.store.claimPluginResources(claim);

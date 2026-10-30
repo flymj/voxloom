@@ -9,6 +9,18 @@ import * as composition from "../src/accounts/personal-tools/digital-twin/compos
 import { installBuiltinFixture, removeBuiltinFixture } from "./helpers/plugin-builtins.ts";
 
 const owner = "11111111-1111-4111-8111-111111111111";
+test("the owner group facade shows only the current identity without deleting history", async () => {
+  const path=realpathSync(mkdtempSync(join(tmpdir(),"twin-host-groups-"))),control=PersonalControlStore.open(path,{isUserEnabled:()=>true}),store=control.digitalTwins();
+  const first={ownerAccountId:owner,organizationId:"org",subjectId:"person",generation:1};
+  const host=new TwinHost(control,{twinAdmissionPort:()=>{throw Error("unused");}},{list:()=>[]});
+  try {
+    store.saveConfig(owner,{agentId:"own",identity:first},0);
+    const [old]=store.saveCandidates(first,[{conversationId:"room",name:"Old"}],1);store.selectGroups(first,[old!.id],2);
+    const current={...first,generation:2};store.saveConfig(owner,{agentId:"own",identity:current},1);
+    const [next]=store.saveCandidates(current,[{conversationId:"room",name:"New"}],3);store.selectGroups(current,[next!.id],4);
+    expect(await host.groups(owner)).toMatchObject([{name:"New"}]);expect(store.listGroups(owner)).toHaveLength(2);
+  } finally {await host.stop();host.close();control.close();rmSync(path,{recursive:true,force:true});}
+});
 test("resource preparation failures become terminal, visible admission refusals", async () => {
   const guard = (composition as any).guardTwinAdmission; expect(typeof guard).toBe("function");
   let calls = 0;

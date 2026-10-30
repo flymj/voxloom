@@ -26,6 +26,7 @@ const messages = Object.freeze({
   operator_required: "此操作仅供平台操作者使用。",
   revision_conflict: "内容已变化，请核对最新版本。",
   conflict: "内容已变化，请核对最新版本。",
+  twin_group_limit: "当前身份最多选择 500 个群；请联系管理员检查群配置。",
   not_found: "请求的资源已不存在。",
   USERNAME_TAKEN: "用户名已被使用，请换一个。",
   INVALID_CREDENTIALS: "用户名或密码不正确，请重新登录。",

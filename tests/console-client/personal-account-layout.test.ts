@@ -10,6 +10,10 @@ async function account(rows: () => unknown[] = () => [row("a1", "not_connected")
     if (path === "/api/auth/v1/tokens") return { tokens: [] };
     if (path === endpoint) return rows();
     if (path === "/api/auth/v1/dingtalk") return { challenge: null, bindings: [] };
+    if (path === "/api/auth/v1/agents") return [];
+    if (path === "/api/auth/v1/personal-digital-twin/config") return null;
+    if (path === "/api/auth/v1/personal-digital-twin/groups" || path === "/api/auth/v1/personal-digital-twin/drafts") return [];
+    if (path === "/api/auth/v1/personal-digital-twin/status") return { state: "stopped", reason: null, coverage: null, history: [], resourceIssues: [] };
     throw new Error("unexpected " + path);
   });
 }
@@ -37,7 +41,7 @@ describe("我的账号 09 layout", () => {
     const h = await account(); await h.page.refresh(); await flush();
     expect(h.page.node.querySelector(".vl-page-head")).not.toBeNull();
     const count = h.calls.length; h.page.node.querySelector(".vl-refresh").click(); await flush();
-    expect(h.calls.slice(count).map(call => call.path).sort()).toEqual(["/api/auth/v1/dingtalk", "/api/auth/v1/tokens"]);
+    expect(h.calls.slice(count).map(call => call.path).sort()).toEqual(["/api/auth/v1/dingtalk", "/api/auth/v1/tokens", "/api/auth/v1/agents", ...["config", "groups", "drafts", "status"].map(item => "/api/auth/v1/personal-digital-twin/" + item)].sort());
     h.button("回到任务").click(); expect(h.navigations).toEqual(["#tasks"]); h.dispose();
   });
 });

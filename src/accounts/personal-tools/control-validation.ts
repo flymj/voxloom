@@ -11,6 +11,7 @@ const ERRORS = {
   NOT_FOUND: { status: 404, message: "Personal control resource not found." },
   CONFLICT: { status: 409, message: "Personal control operation conflicts with current state." },
   UNAVAILABLE: { status: 503, message: "Personal control operation unavailable." },
+  twin_group_limit: { status: 409, message: "Personal digital twin group limit reached." },
   /** The Agent coordinates several enabled teams and the request named none (design 2026-10-10 §4.1). */
   team_selection_required: { status: 409, message: "The Agent coordinates several teams; choose one." },
   /** The named team (or the team lookup itself) cannot be used now; never downgraded to an ordinary task. */

@@ -1,7 +1,12 @@
 import { expect, test } from "bun:test";
 import { featureHarness, flush } from "./support/feature-harness.ts";
+import { responseError } from "../../src/admin/console/client/core/errors.ts";
 
 const base = "/api/auth/v1/personal-digital-twin";
+test("the group limit has a specific user-facing error", () => {
+  const error=responseError(409,{code:"twin_group_limit"});
+  expect(error.code).toBe("twin_group_limit");expect(error.message).toContain("最多选择 500 个群");
+});
 test("pending delivery explains that a busy account will resume automatically", async () => {
   const id = "aaaaaaaa-1111-4111-8111-111111111111";
   const h = await featureHarness("./features/personal-account/digital-twin.ts", "createDigitalTwin", async path => {
@@ -53,6 +58,7 @@ test("group resource expansion shows a server plan and requires a separate confi
     throw Error("unexpected");
   });
   await h.page.refresh(); await flush(); h.button("配置共享资源").click(); await flush();
+  expect(h.page.node.textContent).toContain("MCP 写工具仍需独立审批");
   h.input("twin-share-plugin-dws", "write", "change"); h.button("预览共享").click(); await flush();
   expect(calls).toEqual(["plan"]); expect(h.page.node.textContent).toContain("插件 钉钉 · write");
   h.button("确认共享").click(); await flush(); expect(calls).toEqual(["plan", "confirm"]);

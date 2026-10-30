@@ -145,13 +145,13 @@ export class TwinHost implements TwinHttpPort {
   }
   async groups(owner: string) {
     if (this.stopping) fail("UNAVAILABLE");
-    return this.control.digitalTwins().listGroups(owner).map(groupView);
+    return this.control.digitalTwins().listCurrentGroups(owner).map(groupView);
   }
   async status(owner: string) {
     if (this.stopping) fail("UNAVAILABLE");
     const state = this.held.has(owner) ? { state: "degraded" as const, reason: "cleanup_pending", coverage: "uncertain" as const } : this.owners.get(owner)?.listener.status() ?? { state: "stopped" as const };
     const history = this.control.digitalTwins().triggerHistory(owner).slice(-50).reverse().map(item => ({ reason: item.reason, recordedAt: item.recordedAt }));
-    const resourceIssues = this.control.digitalTwins().listGroups(owner).flatMap(group => { const reason = this.resourceIssues.get(group.id); return reason ? [{ groupId: group.id, groupName: group.name, reason }] : []; });
+    const resourceIssues = this.control.digitalTwins().listCurrentGroups(owner).flatMap(group => { const reason = this.resourceIssues.get(group.id); return reason ? [{ groupId: group.id, groupName: group.name, reason }] : []; });
     return { state: state.state, reason: state.reason ?? null, coverage: state.coverage ?? null, history, resourceIssues };
   }
   async updateGroup(owner: string, id: string, input: { expectedRevision: number; enabled?: boolean; replyMode?: "approval" | "automatic" }) {

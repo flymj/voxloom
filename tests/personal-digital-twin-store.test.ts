@@ -11,6 +11,28 @@ import { RunEventLog } from "../src/accounts/personal-tools/run-events/log-store
 const A = "11111111-1111-4111-8111-111111111111";
 const B = "22222222-2222-4222-8222-222222222222";
 const identity = { ownerAccountId: A, organizationId: "org", subjectId: "subject", generation: 1 };
+test("current generation selection stays bounded atomically while historical groups remain stored", () => {
+  const path=realpathSync(mkdtempSync(join(tmpdir(),"twin-group-limit-"))),control=PersonalControlStore.open(path,{isUserEnabled:()=>true});
+  try {
+    const store=control.digitalTwins();store.saveConfig(A,{agentId:"own",identity},0);
+    const initial=store.saveCandidates(identity,Array.from({length:500},(_,i)=>({conversationId:`room-${i}`,name:`Room ${i}`})),1);
+    expect(store.selectGroups(identity,initial.map(item=>item.id),2)).toHaveLength(500);
+    const next=store.saveCandidates(identity,[{conversationId:"room-0",name:"Existing"},{conversationId:"new-room",name:"New"}],3);
+    expect(store.selectGroups(identity,[next[0]!.id],4)).toHaveLength(1);
+    expect(()=>store.selectGroups(identity,next.map(item=>item.id),4)).toThrow(expect.objectContaining({code:"twin_group_limit"}));
+    expect(store.listGroups(A)).toHaveLength(500);
+    const db=new Database(join(path,"control/personal-tools.sqlite"));
+    try {
+      db.query("INSERT INTO twin_groups SELECT 'legacy-extra',owner,identity_json,organization_id,subject_id,generation,'legacy-extra',name,enabled,reply_mode,scope_json,revision FROM twin_groups WHERE conversation_id='room-0'").run();
+      expect(()=>store.listCurrentGroups(A)).toThrow(expect.objectContaining({code:"twin_group_limit"}));
+      db.query("DELETE FROM twin_groups WHERE id='legacy-extra'").run();
+    } finally {db.close();}
+    const rotated={...identity,generation:2};store.saveConfig(A,{agentId:"own",identity:rotated},1);
+    const [candidate]=store.saveCandidates(rotated,[{conversationId:"new-room",name:"New"}],5);
+    const [selected]=store.selectGroups(rotated,[candidate!.id],6);
+    expect(store.listCurrentGroups(A)).toEqual([selected!]);expect(store.listGroups(A)).toHaveLength(501);
+  } finally {control.close();rmSync(path,{recursive:true,force:true});}
+});
 test("retains only active or unexpired prelaunch and sending result evidence", () => {
   const path = realpathSync(mkdtempSync(join(tmpdir(), "twin-retain-")));
   const control = PersonalControlStore.open(path, { isUserEnabled: () => true });
