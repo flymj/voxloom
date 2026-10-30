@@ -1,6 +1,6 @@
 # VoxLoom Workbench 聊天界面重设计（设计稿）
 
-状态：**设计阶段，未实现**。本稿由 Fable 产出，交 Sonnet 按第 11 节的切片顺序实现。
+状态：**已实现（S1–S7，2026-10-30）**，验证记录见本稿末尾 §15。
 基线：`origin/main` @ `c6d12ccd`（2026-10-30 同步）。
 
 > 为什么放在 `docs/design/` 而不是 `docs/superpowers/specs/`：`specs/` 里是功能/协议设计（持续任务、KB 向导等），
@@ -521,3 +521,15 @@ dialog/toast/approval-card token 化；移动端抽屉与 `visualViewport`；man
 2. CSP `img-src` 放开 `https: http:` 以显示远程图片（默认：放开 + `no-referrer`；备选服务端代理，后续再做）。
 3. 用户气泡渲染 Markdown（默认：渲染，样式收紧）。
 4. space-bar 取消、控制台/退出入口收进左下菜单（默认：执行）。
+
+---
+
+## 15. 验证记录
+
+- 360 / 768 / 1280 / 2560 宽度，页面无滚动条；三处滚动容器各自滚动：待填
+- 2000 字符无空格 URL、60 列表格、300 行代码、`data:` 图、`https:` 图、`javascript:` 链接样本：待填
+- 断网刷新后字体仍为 Inter / Noto Sans SC / JetBrains Mono：待填
+- 流式回复期间上翻历史不被拉回底部；浮标出现并可点击贴底：待填
+- 拼音：候选面板、Enter 只上屏、Shift 切中英、composer 增高时面板跟随 caret：待填
+- 群聊 / 团队 / 私聊 三组可折叠、搜索跨组、操作者模式不出群聊组头：待填
+- 编译态二进制：字体与 markdown bundle 200 + immutable；`bun run verify`：待填

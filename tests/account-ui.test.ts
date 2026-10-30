@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { WORKBENCH_HTML, WORKBENCH_JS, WORKBENCH_CSS, WORKBENCH_MARKDOWN_JS } from "../src/channels/workbench/assets.ts";
+import { WORKBENCH_HTML, WORKBENCH_JS, WORKBENCH_CSS, WORKBENCH_MARKDOWN_JS, WORKBENCH_IME_JS } from "../src/channels/workbench/assets.ts";
 
 // The `console` halves of this suite were ported to direct controller/app tests
 // before being deleted here, per delivery plan A6 ("remove old raw-function
@@ -86,7 +86,7 @@ function harness(fetcher: FetchStub = async path => Response.json(baseResponse(p
     setItem: (key: string, value: string) => stored.set(key, value),
     removeItem: (key: string) => stored.delete(key),
   }, confirm: () => true, scrollTo() {} };
-  document = { querySelector: node, querySelectorAll: () => [], createElement: (tag: string) => node(`created:${tag}:${++created}`), body: null as any, listeners: new Map(), addEventListener(name: string, callback: Function) { this.listeners.set(name, callback); } };
+  document = { querySelector: node, querySelectorAll: () => [], createElement: (tag: string) => node(`created:${tag}:${++created}`), body: null as any, listeners: new Map(), all: [] as Array<[string, Function]>, addEventListener(name: string, callback: Function) { this.listeners.set(name, callback); this.all.push([name, callback]); } };
   document.body = node("body");
   const navigatorStub: any = {};
   const testGlobal = Object.assign(Object.create(globalThis), { setTimeout: () => 0, clearTimeout: () => {} });
@@ -1011,5 +1011,70 @@ test("no ancestor of the draft gets transform, filter, contain or will-change", 
     const selector = rule.slice(0, rule.indexOf("{"));
     if (!/(^|[\s,])(\.shell|\.rail|\.stage|\.transcript-wrap|\.composer|\.composer-box)\s*(,|$)/.test(selector.trim())) continue;
     expect(rule).not.toMatch(/transform|filter|contain:|will-change/);
+  }
+});
+
+// ---- Stage head subtitle, action overflow and mobile drawer (S7) ----
+test("stage subtitle: room and team are fixed text; a direct Agent shows busy, else the last message time", () => {
+  const { ui, node } = harness();
+  Object.assign(ui.state, { user, teams: [teamFixture()], agents: [...teamAgents, railRoom("room:r", "R", null)], selectedAgentId: "room:r", messages: [] });
+  ui.renderTranscript();
+  expect(node("#stage-status").textContent).toBe("2 位成员 · 产研组");
+  Object.assign(ui.state, { selectedAgentId: "lead", selectedTeamId: "t1" });
+  ui.renderTranscript();
+  expect(node("#stage-status").textContent).toBe("团队 · 协调人 幕僚长");
+  ui.state.agents.find((item: any) => item.agentId === "coder").lastMessage = { text: "hi", direction: "assistant", occurredAt: Date.now() };
+  Object.assign(ui.state, { selectedAgentId: "coder", selectedTeamId: "" });
+  ui.renderTranscript();
+  expect(node("#stage-status").textContent).toMatch(/^最近 \d\d:\d\d$/);
+  ui.applyWorkbenchEvent({ type: "status", phase: "thinking", label: "正在思考" });
+  ui.renderTranscript();
+  expect(node("#stage-status").textContent).toBe("正在思考");
+});
+
+test("the overflow menu exists, is hidden by default and layout is a no-op without layout metrics", () => {
+  expect(WORKBENCH_HTML).toMatch(/<details class="head-menu" id="head-menu" hidden>/);
+  const { ui, node } = harness();
+  Object.assign(ui.state, { user, agents: [wbAgent], selectedAgentId: "a" });
+  ui.renderTranscript();
+  expect(node("#head-menu").hidden).toBe(false); // the harness stub never applies the HTML attribute; the page ships it hidden
+  expect(node("#head-popover").innerHTML).toBe("");
+});
+
+test("the mobile drawer toggles, closes on backdrop, Escape and thread selection", async () => {
+  const { ui, node, document } = harness(async path => Response.json(path.includes("/open") ? { conversationId: "agent:a", messages: [] } : baseResponse(path)));
+  const classes = new Set<string>();
+  node("#shell").classList = { toggle: (name: string, force: boolean) => { if (force) classes.add(name); else classes.delete(name); return force; }, contains: (name: string) => classes.has(name), add() {}, remove() {} };
+  node("#rail-backdrop").hidden = true;
+  const toggle = node("#toggle-threads");
+  toggle.listeners.get("click")();
+  expect(classes.has("threads-open")).toBe(true);
+  expect(toggle["aria-expanded"]).toBe("true");
+  expect(node("#rail-backdrop").hidden).toBe(false);
+  node("#rail-backdrop").listeners.get("click")();
+  expect(classes.has("threads-open")).toBe(false);
+  expect(toggle["aria-expanded"]).toBe("false");
+  expect(node("#rail-backdrop").hidden).toBe(true);
+  toggle.listeners.get("click")();
+  for (const [name, callback] of document.all) if (name === "keydown") callback({ key: "Escape" });
+  expect(classes.has("threads-open")).toBe(false);
+  expect(node("#rail-backdrop").hidden).toBe(true);
+  toggle.listeners.get("click")();
+  Object.assign(ui.state, { user, agents: [wbAgent] });
+  await ui.openAgent("a").catch(() => {});
+  expect(classes.has("threads-open")).toBe(false);
+});
+
+test("browser scripts parse as ES modules (no duplicate top-level declarations)", async () => {
+  const { mkdtempSync, writeFileSync } = await import("node:fs");
+  const { pathToFileURL } = await import("node:url");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const dir = mkdtempSync(join(tmpdir(), "voxloom-module-parse-"));
+  const sources: Record<string, string> = { workbench: WORKBENCH_JS, markdown: WORKBENCH_MARKDOWN_JS, ime: WORKBENCH_IME_JS };
+  for (const [name, source] of Object.entries(sources)) {
+    const file = join(dir, `${name}.mjs`);
+    writeFileSync(file, source);
+    try { await import(pathToFileURL(file).href); } catch (error) { expect(error instanceof SyntaxError, `${name}: ${String(error)}`).toBe(false); }
   }
 });
