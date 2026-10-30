@@ -17,6 +17,7 @@ test("joins group and at-me events in either order exactly once, excluding other
     store.updateGroup(identity.ownerAccountId, group!.id, { enabled: true }, 1);
     const event = { conversationId: "room", messageId: "1", senderId: "other", text: "hello" };
     expect(store.ingest(identity, { type: "mention", ...event }, "self")).toBeNull();
+    expect(store.ingest(identity, { type: "mention", ...event }, "self")).toBeNull();
     expect(store.ingest(identity, { type: "message", ...event }, "self")).toMatchObject(event);
     expect(store.ingest(identity, { type: "mention", ...event }, "self")).toBeNull();
     const second = { ...event, messageId: "2" };
@@ -43,5 +44,32 @@ test("joins group and at-me events in either order exactly once, excluding other
     expect(store.context(identity, "room")[0]?.messageId).toBe("retained-1");
     store.saveConfig(identity.ownerAccountId, { agentId: "agent", identity: { ...identity, generation: 2 } }, 2);
     expect(store.ingest(identity, { type: "mention", ...event, messageId: "new" }, "self")).toBeNull();
+  } finally { control.close(); rmSync(path, { recursive: true, force: true }); }
+});
+
+test("late mention joins evicted ordinary evidence and survives reopen without duplicate trigger", () => {
+  const path = realpathSync(mkdtempSync(join(tmpdir(), "twin-late-")));
+  let control = PersonalControlStore.open(path, { isUserEnabled: () => true });
+  const identity = { ownerAccountId: "11111111-1111-4111-8111-111111111111", organizationId: "org", subjectId: "user", generation: 1 };
+  const event = { conversationId: "room", messageId: "early", senderId: "other", text: "original" };
+  try {
+    let store = control.digitalTwins();
+    store.saveConfig(identity.ownerAccountId, { agentId: "agent", identity }, 0);
+    store.saveConfig(identity.ownerAccountId, { agentId: "agent", identity, enabled: true }, 1);
+    const [candidate] = store.saveCandidates(identity, [{ conversationId: "room", name: "Room" }], 1);
+    const [group] = store.selectGroups(identity, [candidate!.id], 2);
+    store.updateGroup(identity.ownerAccountId, group!.id, { enabled: true }, 1);
+    expect(store.ingest(identity, { type: "message", ...event }, "self")).toBeNull();
+    for (let n = 0; n < 500; n++) store.ingest(identity, { type: "message", ...event, messageId: `new-${n}` }, "self");
+    expect(store.context(identity, "room").some(item => item.messageId === "early")).toBe(false);
+    expect(store.ingest(identity, { type: "mention", ...event, senderId: "impostor" }, "self")).toBeNull();
+    expect(store.ingest(identity, { type: "mention", ...event }, "self")).toMatchObject(event);
+    control.close();
+    control = PersonalControlStore.open(path, { isUserEnabled: () => true });
+    store = control.digitalTwins();
+    expect(store.pendingTriggers(identity)).toMatchObject([event]);
+    expect(store.ingest(identity, { type: "mention", ...event }, "self")).toBeNull();
+    expect(store.ingest(identity, { type: "message", ...event }, "self")).toBeNull();
+    expect(store.pendingTriggers(identity)).toHaveLength(1);
   } finally { control.close(); rmSync(path, { recursive: true, force: true }); }
 });
