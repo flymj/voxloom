@@ -63,10 +63,10 @@ describe("participant routes", () => {
 });
 
 describe("participant shell", () => {
-  test("lands on the home placeholder with the six-item nav and 设置 under the avatar menu", async () => {
+  test("lands on the home placeholder with the seven-item nav and 设置 under the avatar menu", async () => {
     const { h } = await signedIn();
     expect(h.location.hash).toBe("#home");
-    expect(primary(h)).toEqual(["首页", "我的任务", "Agents", "个人资源", "会话", "共享给群"]);
+    expect(primary(h)).toEqual(["首页", "我的任务", "Agents", "个人资源", "会话", "数字分身", "共享给群"]);
     expect(h.root.querySelectorAll("*").some(node => node.className === "workspace-label" && node.textContent === "参与者工作台")).toBe(true);
     expect(h.root.querySelectorAll("*").some(node => node.className === "rail-help")).toBe(true);
     const slot = h.root.querySelectorAll("*").find(node => node.getAttribute("data-slot") === "home")!;
@@ -180,7 +180,7 @@ describe("deep links and the secondary area", () => {
     h.button("Agents").click(); await tick();
     expect(h.location.hash).toBe("#agents"); expect(h.root.querySelectorAll("tr").some(row => row.dataset.rowId === "agent_fake_one")).toBe(true);
     expect(h.button("Agents").getAttribute("aria-current")).toBe("page");
-    for (const label of ["首页", "我的任务", "个人资源", "会话", "共享给群"]) expect(h.button(label).getAttribute("aria-current")).toBe("false");
+    for (const label of ["首页", "我的任务", "个人资源", "会话", "数字分身", "共享给群"]) expect(h.button(label).getAttribute("aria-current")).toBe("false");
     // R9: Agents has no 协作团队 tab any more.
     expect(h.root.querySelectorAll("nav").some(node => node.getAttribute("aria-label") === "Agents视图")).toBe(false);
     h.button("个人资源").click(); await tick();

@@ -32,6 +32,7 @@ import { createPlatformTaskTracePage } from "./features/platform-task-trace.ts";
 import { createSkillsPage } from "./features/skills/index.ts";
 import { createCapabilitySharesPage } from "./features/capability-shares/index.ts";
 import { createPersonalResourcesPage } from "./features/personal-account/resources.ts";
+import { createDigitalTwinsPage } from "./features/personal-account/twin-instances.ts";
 import { createPersonalAccountPage } from "./features/personal-account/index.ts";
 import { parseRoute, canonicalHash, agentListHash as listHash, agentEditHash as editHash, sessionsForAgentHash, agentAssistantHash as assistantHash, workspaceRoutes, operatorRoutes, type Audience, type FeatureRoute, type Route } from "./core/routes.ts";
 import { createWorkspaceNavigation } from "./ui/feature-workspace.ts";
@@ -51,6 +52,7 @@ const features = {
   healthBoards: { label: "任务看板", create: createOpsPage, operatorOnly: true },
   targets: { label: "执行机器", create: createExecutionTargetsPage, operatorOnly: true },
   settings: { label: "设置", create: createSettingsPage, operatorOnly: false },
+  digitalTwins: { label: "数字分身", create: createDigitalTwinsPage, operatorOnly: false },
   workAccounts: { label: "工作帐号", create: createPersonalResourcesPage, operatorOnly: false },
   capabilityShares: { label: "共享给群", create: createCapabilitySharesPage, operatorOnly: false },
   teams: { label: "协作团队", create: createTeamsPage, operatorOnly: true },
@@ -550,7 +552,7 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
     let agentsCount: HTMLElement | null = null;
     roomsBadge = null;
     const entries = participant
-      ? [["home", "首页", "agents"], ["tasks", "我的任务", "board"], ["agents", "Agents", "model"], ["personal", "个人资源", "tool"], ["channels", workspaceRoutes.channels.label, "chat"], ["shares", "共享给群", "link"]] as const
+      ? [["home", "首页", "agents"], ["tasks", "我的任务", "board"], ["agents", "Agents", "model"], ["personal", "个人资源", "tool"], ["channels", workspaceRoutes.channels.label, "chat"], ["digital-twins", "数字分身", "model"], ["shares", "共享给群", "link"]] as const
       : [["access", operatorRoutes.access.label, "user"], ["supply", operatorRoutes.supply.label, "library"], ["rooms", operatorRoutes.rooms.label, "board"], ["health", operatorRoutes.health.label, "tool"], ["config", operatorRoutes.config.label, "settings"]] as const;
     for (const [key, label, symbol] of entries) {
       const control = button(label, () => { if (current(epoch)) void navigate("#" + key); });
@@ -675,7 +677,7 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
       default: return "Agents / 助手";
     }
   }
-  function renderFeature(value: FeatureRoute | HomeRoute, taskId?: string, taskTab?: "collab") {
+  function renderFeature(value: FeatureRoute | HomeRoute, taskId?: string, taskTab?: "collab" | "telemetry") {
     if (!pageHost) return;
     const key = value.key;
     if (key !== "agentAssistant" && features[key].operatorOnly && !session.view().operator) {
@@ -715,7 +717,7 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
       navigate: hash => { guard(); void navigate(hash); },
       replaceSubviewHash: hash => {
         guard();
-        const allowed = value.key === "personalTasks" ? /^#tasks\/[a-f0-9-]{36}(\/collab)?$/.test(hash) : value.key === "workAccounts" ? /^#personal\/accounts(?:\/marketplace|\/plugins\/[a-z][a-z0-9-]{0,63})?$/.test(hash) : value.key === "teams" && /^#teams\/[^/?#]+$/.test(hash);
+        const allowed = value.key === "personalTasks" ? /^#tasks\/[a-f0-9-]{36}(\/(?:collab|telemetry))?$/.test(hash) : value.key === "workAccounts" ? /^#personal\/accounts(?:\/marketplace|\/plugins\/[a-z][a-z0-9-]{0,63})?$/.test(hash) : value.key === "teams" && /^#teams\/[^/?#]+$/.test(hash);
         if (!allowed) return;
         currentHash = hash; activeFeatureRoute = hash; replaceHash(hash);
       },
@@ -739,7 +741,7 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
     let candidate: unknown, installed = false;
     try {
       candidate = value.key === "personalTasks" && audience === "operator" && taskId !== undefined ? createPlatformTaskTracePage(context, taskId)
-        : value.key === "workAccounts" ? createPersonalResourcesPage(context, {view: "pluginView" in value ? value.pluginView : "installed", ...("pluginId" in value && value.pluginId ? {pluginId: value.pluginId} : {})}) : value.key === "agentAssistant" ? createAgentAssistantPage(context, value.id) : value.key === "personalTasks" ? createPersonalTasksPage(context, taskId, taskTab) : value.key === "teams" ? createTeamsPage(context, "id" in value ? value.id : undefined) : features[value.key].create(context);
+        : value.key === "digitalTwins" ? createDigitalTwinsPage(context,{...("twinId" in value&&value.twinId?{twinId:value.twinId}:{}),...("legacy" in value&&value.legacy?{legacy:true as const}:{})}) : value.key === "workAccounts" ? createPersonalResourcesPage(context, {view: "pluginView" in value ? value.pluginView : "installed", ...("pluginId" in value && value.pluginId ? {pluginId: value.pluginId} : {})}) : value.key === "agentAssistant" ? createAgentAssistantPage(context, value.id) : value.key === "personalTasks" ? createPersonalTasksPage(context, taskId, taskTab) : value.key === "teams" ? createTeamsPage(context, "id" in value ? value.id : undefined) : features[value.key].create(context);
       guard();
       if (!isFeaturePage(candidate)) throw new Error("Invalid feature page");
       const page = candidate;

@@ -6,6 +6,10 @@ import {installBuiltinFixture,removeBuiltinFixture} from './helpers/plugin-built
 import type { InvokeAgentSkills } from "../src/accounts/personal-tools/self-skills.ts";
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { llmGateway } from "@aerie/agent-core";
+import { z } from 'zod';
+import { LinkChannel, bunLinkSocketHandlers } from '../src/executor/link-channel.ts';
+import { TwinHost } from '../src/accounts/personal-tools/digital-twin/composition.ts';
+import { ManagedTwinDwsPort } from '../src/accounts/personal-tools/digital-twin/managed-port.ts';
 import { Database } from "bun:sqlite";
 import { createHash, randomUUID } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
@@ -1550,6 +1554,9 @@ describe("cancelled executor execution closure",()=>{
     const checking=awaitExecutorExecution(r,async()=>{reads++;return "cancelled";});await Bun.sleep(0);expect(reads).toBe(0);expect(r.final).toBe(false);
     execution.resolve(parked());expect((await checking).closureStatus).toBe("cancelled");
   });
+  test("failed dispatch cannot turn a parked execution into closure from Runtime status",async()=>{
+    const r=record();let reads=0;const result=await awaitExecutorExecution(r,async()=>{reads++;return 'cancelled';},{requireTerminalExecution:true});expect(reads).toBe(0);expect(result.closureStatus).toBeUndefined();expect(result.result.waitingForInput).toBe(true);expect(r.final).toBe(false);
+  });
   test.each(["replacement","resume"])("delayed terminal status cannot close after %s execution race",async(race)=>{
     const r=record(),status=Promise.withResolvers<string>(),started=Promise.withResolvers<void>();
     const checking=awaitExecutorExecution(r,()=>{started.resolve();return status.promise;});await started.promise;
@@ -1681,3 +1688,23 @@ test("service persists real plugin preparation without changing the captured sna
  const captured=f.side.snapshots().get(id)!;expect(captured.entries.every(e=>e.preparation===null)).toBe(true);
  const db=new Database(join(f.root,"control/personal-tools.sqlite"),{readonly:true});try{const rows=db.query<{session_id:string;preparation_id:string},[string]>("SELECT session_id,preparation_id FROM personal_plugin_preparations WHERE request_id=?").all(id);expect(rows).toHaveLength(captured.entries.length);const joined=f.side.snapshots().prepared(id,rows[0]!.session_id,rows[0]!.preparation_id)!;expect(joined.entries.every(e=>e.preparation?.documentsReady)).toBe(true);expect(f.side.snapshots().get(id)).toEqual(captured);}finally{db.close();}
 },180_000);
+test('sent dispatch failure retains slot until original executor proves terminal closure',async()=>{
+ const f=await fixture({spawn:false,mode:'local',boundary:()=>true,connect:[]});const closed=Promise.withResolvers<{status:string}>();let channel!:LinkChannel,cancelCount=0;
+ const handlers=bunLinkSocketHandlers(transport=>{channel=new LinkChannel({side:'client',secret:SECRET,transport});channel.register('run.dispatch',{params:linkSchemas.dispatchParams,codes:['run_failed'],handler:()=>{throw Error('run_failed');}});channel.register('run.cancel',{params:z.object({runRef:z.string()}).strict(),codes:[],handler:()=>{cancelCount++;return {};}});channel.register('run.await',{params:z.object({runRef:z.string()}).strict(),codes:[],handler:()=>closed.promise});return channel;});
+ const socket=await Bun.connect({unix:join(f.linkDir,'executor.sock'),socket:handlers});cleanups.push(()=>{socket.end();});await channel.ready;for(let i=0;i<100&&!f.server.isLive();i++)await Bun.sleep(10);expect(f.server.isLive()).toBe(true);
+ const task=await f.service.createTask(f.userId,f.input('dispatch-failure'));const id=task.request.requestId;await f.until(id,v=>v.status==='failed');for(let i=0;i<100&&!cancelCount;i++)await Bun.sleep(10);expect(cancelCount).toBeGreaterThanOrEqual(1);expect(f.side.runtimeSlotPhase(f.userId,id)).toBe('cleanup_pending');
+ closed.resolve({status:'cancelled'});for(let i=0;i<200&&f.side.runtimeSlotPhase(f.userId,id)!=='closed';i++)await Bun.sleep(10);expect(f.side.runtimeSlotPhase(f.userId,id)).toBe('closed');
+},30_000);
+test('twin active stays until failed dispatch has positive executor closure',async()=>{
+ const f=await fixture({spawn:false,mode:'local',boundary:()=>true,nativeCliOwner:A}),closed=Promise.withResolvers<{status:string}>();let channel!:LinkChannel;
+ const handlers=bunLinkSocketHandlers(transport=>{channel=new LinkChannel({side:'client',secret:SECRET,transport});channel.register('run.dispatch',{params:linkSchemas.dispatchParams,codes:['run_failed'],handler:()=>{throw Error('run_failed');}});channel.register('run.cancel',{params:z.object({runRef:z.string()}).strict(),codes:[],handler:()=>({})});channel.register('run.await',{params:z.object({runRef:z.string()}).strict(),codes:[],handler:()=>closed.promise});return channel;});
+ const socket=await Bun.connect({unix:join(f.linkDir,'executor.sock'),socket:handlers});cleanups.push(()=>{socket.end();});await channel.ready;for(let i=0;i<100&&!f.server.isLive();i++)await Bun.sleep(10);
+ const agent=f.input('twin-failed').agent,account=f.side.accounts(f.userId).find(a=>a.provider==='dws')!,twinIdentity={ownerAccountId:f.userId,organizationId:account.identity!.organizationId!,subjectId:account.identity!.subjectId,generation:account.generation!},instances=f.side.twinInstances(()=>true),instance=instances.create(f.userId,{name:'A',agentId:agent.agentId,identity:twinIdentity,defaultAliases:['a']});const [candidate]=instances.saveCandidates(f.userId,instance.id,[{conversationId:'room',name:'Room'}],Date.now()),[group]=instances.selectGroups(f.userId,instance.id,[candidate!.id],Date.now());instances.updateGroupRouting(f.userId,instance.id,group!.id,1,{enabled:true,hostExecutionAuthorized:true});instances.update(f.userId,instance.id,1,{enabled:true});
+ const host=new TwinHost(f.side,f.service,{list:()=>[{...agent,kind:'local'}]});const original=ManagedTwinDwsPort.prototype.listen;cleanups.push(async()=>{await host.stop();host.close();ManagedTwinDwsPort.prototype.listen=original;});(host as any).managed.resolveSelf=async()=> 'self';ManagedTwinDwsPort.prototype.listen=async function*(_identity,_groups,signal){yield {type:'message',conversationId:'room',messageId:'m',senderId:'member',text:'@a work'};if(!signal.aborted)await new Promise<void>(resolve=>signal.addEventListener('abort',()=>resolve(),{once:true}));};
+ await host.start();const receipts=f.side.twinReceipts(()=>agent.revision);let active=receipts.active(f.userId,instance.id);for(let i=0;i<300&&!active.length;i++){await Bun.sleep(10);active=receipts.active(f.userId,instance.id);}expect(active).toHaveLength(1);const id=active[0]!.taskId;await f.until(id,v=>v.status==='failed');expect(f.side.runtimeSlotPhase(f.userId,id)).toBe('cleanup_pending');expect(receipts.active(f.userId,instance.id)).toHaveLength(1);
+ closed.resolve({status:'cancelled'});for(let i=0;i<400&&receipts.active(f.userId,instance.id).length;i++)await Bun.sleep(10);expect(f.side.runtimeSlotPhase(f.userId,id)).toBe('closed');expect(receipts.active(f.userId,instance.id)).toEqual([]);
+},30_000);
+test('pre-send executor disconnect releases the reserved task slot',async()=>{
+ const f=await fixture({spawn:false,mode:'local',boundary:()=>true,connect:[]});f.server.isLive=()=>true;
+ const task=await f.service.createTask(f.userId,f.input('presend-disconnect')),id=task.request.requestId;await f.until(id,v=>v.status==='failed');for(let i=0;i<100&&f.side.runtimeSlotPhase(f.userId,id)!=='closed';i++)await Bun.sleep(10);expect(f.side.runtimeSlotPhase(f.userId,id)).toBe('closed');
+},30_000);

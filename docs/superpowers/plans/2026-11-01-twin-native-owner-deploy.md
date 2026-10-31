@@ -1,0 +1,37 @@
+# Twin native owner messaging and deployment implementation plan
+
+**Goal:** 提供通用静默和 owner 消息能力，固定三仓版本，完成 Linux 目标机升级。
+**Architecture:** 原生 agent_self 能力由宿主绑定 owner，工具只接受正文及幂等键。静默使用精确的保留最终输出契约，宿主正常结束任务并不创建群草稿。部署保留现有帐号、进程和数据库证据门禁。
+**Spec:** ../specs/2026-11-01-twin-observe-self-summary-design.md
+**Constraints:** 不固定总结行为；不覆盖已有工作区改动；双 remote 提交；Linux schema26→36 显式离线迁移；不启动 KnowLoom。
+**Review focus:** 撤权后的发送、owner 与发起群成员混淆、发送不确定时重复、静默标记泄露、错误重启旧二进制读取新数据库。
+
+### Task 1: Native owner messaging
+- [ ] 测试原生工具参数拒绝指定收件人、owner 绑定、幂等和撤权。
+- [ ] 增加 agent_self.send_owner_message，贯穿 self protocol、executor link 和原生 capability；宿主绑定 owner 的认证身份并发送，保留审计，不开放共享外部帐号。
+- [ ] Agent 自我认知说明可用性；支持个人运行及定时运行使用此能力，不自动创建业务任务。
+- [ ] 运行相关 self / executor / owner 测试。
+
+### Task 2: Silent observation
+- [ ] 测试精确静默结果不生成群草稿、不调用 sender、任务完成释放占用；普通回复及混合正文保持正常。
+- [ ] 在 TwinDelivery 识别精确保留标记，正常落账并返回 null；工具说明/上下文告知 Agent。
+- [ ] 运行 twin delivery / composition 测试。
+
+### Task 3: Linux upgrade and revision pinning
+- [ ] 测试 Linux/systemd 离线证据和三仓漂移检查，确认失败后再实现。
+- [ ] 支持 Linux 真实进程、数据库持有者和服务停止禁用检查；固定 Runtime 和 Aerie 精确 revision。
+- [ ] 部署显式备份 control 数据库，停用三项服务，升级后恢复原服务配置；保留脏源码现场。
+
+### Task 4: Validation and release
+- [ ] 查清已有冷启动探针测试超时，运行 bun test、typecheck、verify。
+- [ ] 检查变更并提交任务相关内容，分别发布两个远端。
+- [ ] 目标机构建固定版本，执行备份升级部署，核验版本、服务、Console 和执行器。
+
+## 执行证据
+
+- Native owner 能力：7 文件 117 项通过；支持真实受管 fake executable 的 owner argv、profile、回执、重试与撤权验证，未发送真实消息。
+- 静默投递与相关 admission/sharing：66 项通过；冷探针夹具修正为实际超过 15 秒宿主预算后，isolated timeout 测试通过。
+- 发布脚本：19 项通过，包括运行中 masked 服务恢复顺序的独立审查修复；Linux gate、migration、quarantine 专项通过。
+- 完整 typecheck 通过；全量测试继续。原工作区编译通过，compiled smoke 因无关脏文件导致 provenance dirty 被正确拒绝，改用干净发布 checkout 验证。
+- 远端固定 Aerie 候选已从独立干净目录构建到 aerie.next，Runtime build id 匹配固定 revision；原服务、数据库和旧二进制尚未切换。
+- 远端只读核验 schema26，29 cleanup_pending 与 1 bound runtime claim 未闭合。现有隔离入口限 schema35/36 的精确 3–4 条选择，不能直接处理这批旧占用；不得删除记录、把 PID 不存在视为闭合证据或绕过升级门禁。发布部署保持待处理，需独立维护方案。

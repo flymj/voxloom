@@ -12,9 +12,36 @@ function fixture(mode:"approval"|"automatic"="approval") {
   store.saveConfig("owner",{agentId:"agent",identity},0);store.saveConfig("owner",{agentId:"agent",identity,enabled:true},1);
   const [candidate]=store.saveCandidates(identity,[{conversationId:"room",name:"Room"}],Date.now());const [selected]=store.selectGroups(identity,[candidate!.id],Date.now());
   const group=store.updateGroup("owner",selected!.id,{enabled:true,replyMode:mode},1);
-  const snapshot={identity,conversationId:"room",triggerMessageId:"question",senderId:"sender",groupId:group.id,groupRevision:group.revision,configRevision:2,replyMode:mode,agentId:"agent",agentRevision:1,scopeFingerprint:group.shareScope.fingerprint};
+  const snapshot={version:2 as const,twinId:store.legacyDefaultId("owner")!,identity,conversationId:"room",triggerMessageId:"question",senderId:"sender",groupId:group.id,groupRevision:group.revision,configRevision:2,replyMode:mode,agentId:"agent",agentRevision:1,scopeFingerprint:group.shareScope.fingerprint};
   return {path,control,store,identity,group,snapshot,close:()=>{control.close();rmSync(path,{recursive:true,force:true});}};
 }
+
+for (const mode of ["approval", "automatic"] as const) test(`silent observation completes without a ${mode} group draft`, async () => {
+  const f=fixture(mode),acks:string[]=[];let sends=0,active=true;
+  const consumer={recoverActive:()=>active?[{identity:f.identity,conversationId:"room",messageId:"question",senderId:"sender",taskId:"task"}]:[],result:async()=>({status:"completed",text:"NO_REPLY"}),complete:async(_c:string,_t:string,status:string)=>{acks.push(status);active=false;}};
+  const delivery=new TwinDelivery(f.store,consumer,{snapshot:()=>f.snapshot,isCurrent:()=>true,isResultCurrent:()=>true},()=>({send:async()=>{sends++;return {status:"accepted"};}}));
+  try {
+    expect(await delivery.reconcileTask("task")).toBeNull();
+    expect(f.store.deliveryForTask("task")).toBeNull();expect(sends).toBe(0);expect(acks).toEqual(["completed"]);
+    expect(f.store.deliveryResultFacts("task").map(x=>({status:x.status,reason:x.reason}))).toEqual([{status:"completed",reason:"observed_without_reply"}]);
+    expect(await delivery.reconcileTask("task")).toBeNull();expect(acks).toEqual(["completed"]);
+    await delivery.drain();
+  } finally {f.close();}
+});
+
+test("a silent acknowledgement can recover after interruption without creating a group draft", async () => {
+  const f=fixture();let attempts=0,sends=0;
+  const consumer={recoverActive:()=>[{identity:f.identity,conversationId:"room",messageId:"question",senderId:"sender",taskId:"task"}],result:async()=>({status:"completed",text:"NO_REPLY"}),complete:async()=>{if(++attempts===1)throw Error("interrupted");}};
+  const delivery=new TwinDelivery(f.store,consumer,{snapshot:()=>f.snapshot,isCurrent:()=>true,isResultCurrent:()=>true},()=>({send:async()=>{sends++;return {status:"accepted"};}}));
+  try {await expect(delivery.reconcileTask("task")).rejects.toThrow("interrupted");expect(await delivery.reconcileTask("task")).toBeNull();expect(f.store.deliveryForTask("task")).toBeNull();expect(sends).toBe(0);expect(f.store.deliveryResultFacts("task")).toHaveLength(1);await delivery.drain();}finally{f.close();}
+});
+
+test("mentioning the silence marker inside a normal answer still produces a reply", async () => {
+  const f=fixture(),text="The control value is NO_REPLY.";
+  const consumer={recoverActive:()=>[{identity:f.identity,conversationId:"room",messageId:"question",senderId:"sender",taskId:"task"}],result:async()=>({status:"completed",text}),complete:async()=>{}};
+  const delivery=new TwinDelivery(f.store,consumer,{snapshot:()=>f.snapshot,isCurrent:()=>true,isResultCurrent:()=>true},()=>({send:async()=>({status:"accepted"})}));
+  try {expect((await delivery.reconcileTask("task"))?.text).toBe(text);await delivery.drain();}finally{f.close();}
+});
 
 test("a proven unstarted busy attempt clears its permit and cannot outlive revoked authority", async () => {
   const f=fixture(); let current=true;
@@ -26,7 +53,7 @@ test("a proven unstarted busy attempt clears its permit and cannot outlive revok
     expect(f.store.deliveryDraft(active.id)?.status).toBe("sending"); current=false; return {status:"not_started_busy"};
   }}));
   try {
-    const draft=await delivery.onTaskResult("task",{status:"completed",text:"answer"});
+    const draft=(await delivery.onTaskResult("task",{status:"completed",text:"answer"}))!;
     const result=await delivery.decide("owner",draft.id,{revision:draft.revision,digest:draft.digest,decision:"approve"});
     expect(result.status).toBe("cancelled"); expect(f.store.deliveryAttempt(draft.id)).toBeNull();
     await delivery.drain();
@@ -38,7 +65,7 @@ test("a retention sweep expires an unanswered draft at 24 hours", async () => {
   const consumer={recoverActive:()=>[{identity:f.identity,conversationId:"room",messageId:"question",senderId:"sender",taskId:"task"}],result:async()=>({status:"completed",text:"answer"}),complete:async()=>{}};
   const delivery=new TwinDelivery(f.store,consumer,{snapshot:()=>f.snapshot,isCurrent:()=>true,isResultCurrent:()=>true},()=>({send:async()=>({status:"failed",reason:"unexpected"})}),()=>now);
   try {
-    const draft=await delivery.onTaskResult("task",{status:"completed",text:"answer"});
+    const draft=(await delivery.onTaskResult("task",{status:"completed",text:"answer"}))!;
     now+=86_400_000;
     await delivery.sweep("owner");
     expect(f.store.deliveryDraft(draft.id)?.status).toBe("expired");
@@ -53,7 +80,7 @@ test("a matching owner reply before result survives restart and prevents a draft
   try {
     const first=create();first.observeOwnerReply(f.identity,"room","unrelated","other-reply");
     first.observeOwnerReply(f.identity,"room","question","owner-reply");await first.drain();
-    const second=create(),draft=await second.onTaskResult("task",{status:"completed",text:"answer"});
+    const second=create(),draft=(await second.onTaskResult("task",{status:"completed",text:"answer"}))!;
     expect(draft.status).toBe("cancelled");expect(sends).toBe(0);await second.drain();
   } finally {f.close();}
 });
@@ -61,7 +88,7 @@ test("a matching owner reply before result survives restart and prevents a draft
 test("an unassociated owner reply leaves another trigger awaiting approval", async () => {
   const f=fixture(),consumer={recoverActive:()=>[{identity:f.identity,conversationId:"room",messageId:"question",senderId:"sender",taskId:"task"}],result:async()=>({status:"completed",text:"answer"}),complete:async()=>{}};
   const delivery=new TwinDelivery(f.store,consumer,{snapshot:()=>f.snapshot,isCurrent:()=>true,isResultCurrent:()=>true},()=>({send:async()=>({status:"failed",reason:"unexpected"})}));
-  try {delivery.observeOwnerReply(f.identity,"room","other-question","reply");expect((await delivery.onTaskResult("task",{status:"completed",text:"answer"})).status).toBe("awaiting_approval");await delivery.drain();} finally {f.close();}
+  try {delivery.observeOwnerReply(f.identity,"room","other-question","reply");expect(((await delivery.onTaskResult("task",{status:"completed",text:"answer"}))!).status).toBe("awaiting_approval");await delivery.drain();} finally {f.close();}
 });
 
 test("automatic mode records an uncertain submission and never retries it", async () => {
@@ -71,7 +98,7 @@ test("automatic mode records an uncertain submission and never retries it", asyn
     expect(permits.acquire({identity,input})?.isCurrent()).toBe(true);sends++;return {status:"unknown",reason:"timeout"};
   }}));
   try {
-    const first=make(),draft=await first.onTaskResult("task",{status:"completed",text:"answer"});
+    const first=make(),draft=(await first.onTaskResult("task",{status:"completed",text:"answer"}))!;
     expect(draft.status).toBe("unknown");await first.drain();
     const second=make();expect((await second.resumePending("owner",draft.id)).status).toBe("unknown");
     expect(sends).toBe(1);await second.drain();
@@ -88,7 +115,7 @@ test("the one-shot permit binds the complete captured identity, trigger, sender,
     const permit=source.acquire({identity,input});expect(permit?.isCurrent()).toBe(true);denials.push(source.acquire({identity,input})===null);
     return {status:"accepted"};
   }}));
-  try {expect((await delivery.onTaskResult("task",{status:"completed",text:"answer"})).status).toBe("accepted");expect(denials).toEqual([true,true,true,true,true,true,true]);await delivery.drain();} finally {f.close();}
+  try {expect(((await delivery.onTaskResult("task",{status:"completed",text:"answer"}))!).status).toBe("accepted");expect(denials).toEqual([true,true,true,true,true,true,true]);await delivery.drain();} finally {f.close();}
 });
 
 test("drain joins accepted delivery work and fences later ledger reads before database access", async () => {
@@ -98,10 +125,17 @@ test("drain joins accepted delivery work and fences later ledger reads before da
   }}));
   try {
     const work=delivery.onTaskResult("task",{status:"completed",text:"answer"}),drained=delivery.drain();
-    expect((await work).status).toBe("accepted");await drained;f.control.close();
+    expect((await work)?.status).toBe("accepted");await drained;f.control.close();
     await expect(delivery.isKnownSent(f.identity,"room","out")).rejects.toThrow("twin_delivery_stopped");
     await expect(delivery.resumePending("owner","missing")).rejects.toThrow("twin_delivery_stopped");
   } finally {f.close();}
+});
+
+test("instance drain waits for its armed send through durable settlement",async()=>{
+ const f=fixture('automatic');let release!:()=>void,started!:()=>void;const ready=new Promise<void>(resolve=>{started=resolve;}),gate=new Promise<void>(resolve=>{release=resolve;});
+ const consumer={recoverActive:()=>[{identity:f.identity,conversationId:'room',messageId:'question',senderId:'sender',taskId:'task'}],result:async()=>({status:'completed',text:'answer'}),complete:async()=>{}};
+ const delivery=new TwinDelivery(f.store,consumer,{snapshot:()=>f.snapshot,isCurrent:()=>true,isResultCurrent:()=>true},permits=>({send:async(identity,input)=>{expect(permits.acquire({identity,input})?.isCurrent()).toBe(true);started();await gate;return {status:'accepted'};}}));
+ try{const work=delivery.onTaskResult('task',{status:'completed',text:'answer'});await ready;let done=false;const draining=delivery.drainInstance(f.snapshot.twinId).then(()=>{done=true;});await Bun.sleep(10);expect(done).toBe(false);await delivery.drainInstance('other');release();await draining;expect(done).toBe(true);expect((await work)?.status).toBe('accepted');await delivery.drain();}finally{release();f.close();}
 });
 
 test("standby recovery and self reply cannot cancel a live submitted attempt", async () => {
@@ -119,7 +153,7 @@ test("standby recovery and self reply cannot cancel a live submitted attempt", a
     expect(f.store.deliveryDraft(draft.id)?.status).toBe("sending");
     second.observeOwnerReply(f.identity,"room","question","possibly-ours");
     expect(f.store.deliveryDraft(draft.id)?.status).toBe("sending");
-    release();expect((await pending).status).toBe("accepted");
+    release();expect((await pending)?.status).toBe("accepted");
     expect(await second.isKnownSent(f.identity,"room","sent")).toBe(true);
     await first.drain();await second.drain();
   } finally {release();f.close();}
@@ -139,7 +173,7 @@ test("a separate standby process preserves a live owner's one-shot permit", asyn
       writeFileSync(process.env.TWIN_TEST_MARKER,String(process.pid));await Bun.sleep(1200);
       writeFileSync(process.env.TWIN_TEST_EVIDENCE,String(permit.isCurrent()));return {status:"accepted",messageId:"out"};
     }}));
-    await delivery.onTaskResult("task",{status:"completed",text:"answer"});await delivery.drain();control.close();`;
+    (await delivery.onTaskResult("task",{status:"completed",text:"answer"}))!;await delivery.drain();control.close();`;
   const child=Bun.spawn([process.execPath,"-e",script],{cwd:process.cwd(),env:{...process.env,TWIN_TEST_PATH:f.path,TWIN_TEST_SNAPSHOT:JSON.stringify(f.snapshot),TWIN_TEST_MARKER:marker,TWIN_TEST_EVIDENCE:evidence},stdout:"ignore",stderr:"pipe"});
   const consumer={recoverActive:()=>[],result:async()=>({status:"failed",text:null}),complete:async()=>{}};
   const standby=new TwinDelivery(f.store,consumer,{snapshot:()=>f.snapshot,isCurrent:()=>true,isResultCurrent:()=>true},()=>({send:async()=>({status:"failed",reason:"unexpected"})}));
@@ -165,7 +199,7 @@ test("a crashed sending owner becomes unknown and is never resent", async () => 
     const consumer={recoverActive:()=>[{identity,conversationId:"room",messageId:"question",senderId:"sender",taskId:"task"}],result:async()=>({status:"completed",text:"answer"}),complete:async()=>{}};
     const delivery=new TwinDelivery(control.digitalTwins(),consumer,{snapshot:()=>snapshot,isCurrent:()=>true,isResultCurrent:()=>true},permits=>({send:async(identity,input)=>{
       if(!permits.acquire({identity,input})?.isCurrent())throw Error("permit absent");writeFileSync(process.env.TWIN_TEST_MARKER,"ready");await Bun.sleep(30000);return {status:"accepted"};
-    }}));await delivery.onTaskResult("task",{status:"completed",text:"answer"});`;
+    }}));(await delivery.onTaskResult("task",{status:"completed",text:"answer"}))!;`;
   const child=Bun.spawn([process.execPath,"-e",script],{cwd:process.cwd(),env:{...process.env,TWIN_TEST_PATH:f.path,TWIN_TEST_SNAPSHOT:JSON.stringify(f.snapshot),TWIN_TEST_MARKER:marker},stdout:"ignore",stderr:"pipe"});
   let sends=0;const standby=new TwinDelivery(f.store,{recoverActive:()=>[],result:async()=>({status:"failed",text:null}),complete:async()=>{}},{snapshot:()=>f.snapshot,isCurrent:()=>true,isResultCurrent:()=>true},()=>({send:async()=>{sends++;return {status:"accepted"};}}));
   try {
@@ -318,7 +352,7 @@ test("group revision changes invalidate approval even after disable and re-enabl
   const consumer={recoverActive:()=>[{identity:f.identity,conversationId:"room",messageId:"question",senderId:"sender",taskId:"task"}],result:async()=>({status:"completed",text:"answer"}),complete:async()=>{}};
   const delivery=new TwinDelivery(f.store,consumer,{snapshot:()=>f.snapshot,isCurrent:()=>true,isResultCurrent:()=>true},()=>({send:async()=>{sends++;return {status:"accepted"};}}));
   try {
-    const draft=await delivery.onTaskResult("task",{status:"completed",text:"answer"});
+    const draft=(await delivery.onTaskResult("task",{status:"completed",text:"answer"}))!;
     const disabled=f.store.updateGroup("owner",f.group.id,{enabled:false},f.group.revision);
     f.store.updateGroup("owner",f.group.id,{enabled:true},disabled.revision);
     expect((await delivery.decide("owner",draft.id,{revision:draft.revision,digest:draft.digest,decision:"approve"})).status).toBe("cancelled");
@@ -340,14 +374,14 @@ test("approval is durable, bound to the captured requester, and sent once", asyn
     const [candidate] = store.saveCandidates(identity, [{ conversationId: "room", name: "Room" }], Date.now());
     const [selected] = store.selectGroups(identity, [candidate!.id], Date.now());
     const group = store.updateGroup("owner", selected!.id, { enabled: true }, 1);
-    const snapshot = { identity, conversationId: "room", triggerMessageId: "question", senderId: "requester", groupId: group.id, groupRevision: group.revision, configRevision: 2, replyMode: "approval" as const, agentId: "agent", agentRevision: 1, scopeFingerprint: group.shareScope.fingerprint };
+    const snapshot = { version:2 as const,twinId:store.legacyDefaultId("owner")!, identity, conversationId: "room", triggerMessageId: "question", senderId: "requester", groupId: group.id, groupRevision: group.revision, configRevision: 2, replyMode: "approval" as const, agentId: "agent", agentRevision: 1, scopeFingerprint: group.shareScope.fingerprint };
     let sends = 0;
     const consumer = { recoverActive: () => [{ ...snapshot, messageId: "question", taskId: "task" }], result: async () => ({ status: "completed", text: "answer" }), complete: async () => {} };
     const authority = { snapshot: () => snapshot, isCurrent: () => true, isResultCurrent: () => true };
     const delivery = new module.TwinDelivery(control.digitalTwins(), consumer, authority, source => ({
       send: async (identity, input) => { const permit = source.acquire({ identity, input }); if (!permit?.isCurrent()) throw Error("denied"); sends++; return { status: "accepted", messageId: "sent-id" }; },
     }));
-    const draft = await delivery.onTaskResult("task", { status: "completed", text: "answer" });
+    const draft = (await delivery.onTaskResult("task", { status: "completed", text: "answer" }))!;
     expect(draft.status).toBe("awaiting_approval");
     expect(sends).toBe(0);
     await expect(delivery.decide("other", draft.id, { revision: draft.revision, digest: draft.digest, decision: "approve" })).rejects.toThrow();
@@ -373,12 +407,12 @@ test("a crash after persisting a draft replays the terminal acknowledgement", as
     const [candidate] = store.saveCandidates(identity, [{conversationId:"room",name:"Room"}], Date.now());
     const [selected] = store.selectGroups(identity, [candidate!.id], Date.now());
     const group = store.updateGroup("owner",selected!.id,{enabled:true},1);
-    const snapshot = {identity,conversationId:"room",triggerMessageId:"question",senderId:"sender",groupId:group.id,groupRevision:group.revision,configRevision:2,replyMode:"approval" as const,agentId:"agent",agentRevision:1,scopeFingerprint:group.shareScope.fingerprint};
+    const snapshot = {version:2 as const,twinId:store.legacyDefaultId("owner")!,identity,conversationId:"room",triggerMessageId:"question",senderId:"sender",groupId:group.id,groupRevision:group.revision,configRevision:2,replyMode:"approval" as const,agentId:"agent",agentRevision:1,scopeFingerprint:group.shareScope.fingerprint};
     let acks=0;
     const consumer = {recoverActive:()=>[{identity,conversationId:"room",messageId:"question",senderId:"sender",taskId:"task"}],result:async()=>({status:"completed",text:"answer"}),complete:async()=>{if(++acks===1)throw Error("crash");}};
     const delivery = new TwinDelivery(store,consumer,{snapshot:()=>snapshot,isCurrent:()=>true,isResultCurrent:()=>true},()=>({send:async()=>({status:"failed",reason:"unexpected"})}));
     await expect(delivery.onTaskResult("task",{status:"completed",text:"answer"})).rejects.toThrow("crash");
-    await delivery.onTaskResult("task",{status:"completed",text:"answer"});
+    (await delivery.onTaskResult("task",{status:"completed",text:"answer"}))!;
     expect(acks).toBe(2);
     await delivery.drain();
   } finally {control.close();rmSync(path,{recursive:true,force:true});}
@@ -390,7 +424,7 @@ test("an expired draft still allows its completed task to be acknowledged after 
   const delivery=new TwinDelivery(f.store,consumer,{snapshot:()=>f.snapshot,isCurrent:()=>true,isResultCurrent:()=>true},()=>({send:async()=>({status:"failed",reason:"unexpected"})}),()=>now);
   try {
     await expect(delivery.onTaskResult("task",{status:"completed",text:"answer"})).rejects.toThrow("crash");now+=86_400_000;
-    expect((await delivery.onTaskResult("task",{status:"completed",text:"answer"})).status).toBe("expired");
+    expect(((await delivery.onTaskResult("task",{status:"completed",text:"answer"}))!).status).toBe("expired");
     expect(acks).toBe(2);await delivery.drain();
   } finally {f.close();}
 });

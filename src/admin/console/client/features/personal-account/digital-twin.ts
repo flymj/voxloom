@@ -1,30 +1,46 @@
 import type { FeatureContext, FeaturePage } from "../types.ts";
 import { button, check, el, field, input, note, select, status } from "../../ui/dom.ts";
 import { boolean, integer, oneOf, record, scrub, text, uuid } from "./metadata.ts";
+import { createContextualEditorHost } from "../../ui/contextual-editor.ts";
+import { createTwinAgentSetup, createTwinDwsSetup } from "./twin-setup.ts";
+import { parsePluginCatalog, pluginStatus } from "./plugin-contract.ts";
+import {instanceView,instanceAliases,twinInstancesBase} from "./twin-instance-contract.ts";
 import { ApiError } from "../../core/errors.ts";
 
-const base = "/api/auth/v1/personal-digital-twin";
-type Config = { agentId: string; enabled: boolean; revision: number };
+const legacyBase = "/api/auth/v1/personal-digital-twin";
+type Config = { agentId: string; enabled: boolean; revision: number; id?:string; name?:string; defaultAliases?:string[]; archivedAt?:number|null };
 type Level = "read" | "write" | "high";
 type Selection = { skills: string[]; plugins: Array<{ id: string; level: Level }>; mcp: Array<{ serverId: string; tools: Array<{ name: string; level: Level }> }> };
-type Group = { id: string; name: string; enabled: boolean; replyMode: "approval" | "automatic"; hostExecutionAuthorized: boolean; triggerAliases: string[]; revision: number; share: Selection };
+type Group = { twinId?:string;aliasOverride?:string[]|null;defaultReceiver?:boolean; id: string; name: string; enabled: boolean; replyMode: "approval" | "automatic"; hostExecutionAuthorized: boolean; selfTriggerEnabled: boolean; triggerAliases: string[]; revision: number; share: Selection };
 type Candidate = { id: string; name: string; hint: string; expiresAt: number };
 type Draft = { id: string; taskId: string | null; kind: "task" | "resource_notice"; groupName: string; text: string; digest: string; revision: number; status: string };
 const statusLabels: Record<string,string> = { pending: "等待发送；帐号忙时将在空闲后自动继续", awaiting_approval: "等待确认", sending: "发送中或状态待确认", accepted: "已提交发送，送达未确认", sent: "已送达", rejected: "已拒绝", cancelled: "已取消", expired: "已过期", failed: "发送失败", unknown: "发送结果未知" };
-function configOf(value: unknown): Config | null { if (value === null) return null; const r = record(value); return { agentId: text(r.agentId, 128), enabled: boolean(r.enabled), revision: integer(r.revision) }; }
-function groupsOf(value: unknown): Group[] { if (!Array.isArray(value) || value.length > 500) throw Error("invalid groups"); return value.map(item => { const r = record(item), share = record(r.share); if (!Array.isArray(share.skills) || !Array.isArray(share.plugins) || !Array.isArray(share.mcp) || !Array.isArray(r.triggerAliases) || r.triggerAliases.length > 8) throw Error("invalid share"); return { id: uuid(r.id), name: text(r.name, 512), enabled: boolean(r.enabled), replyMode: oneOf(r.replyMode, ["approval", "automatic"] as const), hostExecutionAuthorized: boolean(r.hostExecutionAuthorized), triggerAliases: r.triggerAliases.map(item => text(item, 32)), revision: integer(r.revision), share: { skills: share.skills.map(item => text(item, 128)), plugins: share.plugins.map(item => { const p = record(item); return { id: text(p.id, 128), level: oneOf(p.level, ["read", "write", "high"] as const) }; }), mcp: share.mcp.map(item => { const m = record(item); if (!Array.isArray(m.tools)) throw Error("invalid tools"); return { serverId: text(m.serverId, 128), tools: m.tools.map(tool => { const t = record(tool); return { name: text(t.name, 256), level: oneOf(t.level, ["read", "write", "high"] as const) }; }) }; }) } }; }); }
-function draftsOf(value: unknown): Draft[] { if (!Array.isArray(value) || value.length > 200) throw Error("invalid drafts"); return value.map(item => { const r = record(item), digest = text(r.digest, 64), state = text(r.status, 32), kind = oneOf(r.kind, ["task", "resource_notice"] as const), taskId = r.taskId === null ? null : uuid(r.taskId); if (!/^[a-f0-9]{64}$/.test(digest) || !Object.hasOwn(statusLabels, state) || (kind === "resource_notice") !== (taskId === null)) throw Error("invalid draft"); return { id: uuid(r.id), taskId, kind, groupName: text(r.groupName, 512), text: text(r.text, 40000), digest, revision: integer(r.revision), status: state }; }); }
+function configOf(value: unknown,twinId?:string): Config | null { if(twinId)return instanceView(value,twinId); if (value === null) return null; const r = record(value); return { agentId: text(r.agentId, 128), enabled: boolean(r.enabled), revision: integer(r.revision) }; }
+function groupsOf(value: unknown,expectedTwin?:string): Group[] { if (!Array.isArray(value) || value.length > 500) throw Error("invalid groups"); return value.map(item => { const r = record(item), share = record(r.share);if(expectedTwin&&uuid(r.twinId)!==expectedTwin)throw Error("wrong instance group"); if (!Array.isArray(share.skills) || !Array.isArray(share.plugins) || !Array.isArray(share.mcp) || !Array.isArray(r.triggerAliases) || r.triggerAliases.length > 8) throw Error("invalid share"); return { ...(expectedTwin?{twinId:uuid(r.twinId),aliasOverride:r.aliasOverride===null?null:instanceAliases(r.aliasOverride),defaultReceiver:boolean(r.defaultReceiver)}:{}), id: uuid(r.id), name: text(r.name, 512), enabled: boolean(r.enabled), replyMode: oneOf(r.replyMode, ["approval", "automatic"] as const), hostExecutionAuthorized: boolean(r.hostExecutionAuthorized), selfTriggerEnabled: boolean(r.selfTriggerEnabled), triggerAliases: r.triggerAliases.map(item => text(item, 32)), revision: integer(r.revision), share: { skills: share.skills.map(item => text(item, 128)), plugins: share.plugins.map(item => { const p = record(item); return { id: text(p.id, 128), level: oneOf(p.level, ["read", "write", "high"] as const) }; }), mcp: share.mcp.map(item => { const m = record(item); if (!Array.isArray(m.tools)) throw Error("invalid tools"); return { serverId: text(m.serverId, 128), tools: m.tools.map(tool => { const t = record(tool); return { name: text(t.name, 256), level: oneOf(t.level, ["read", "write", "high"] as const) }; }) }; }) } }; }); }
+function draftBody(value:unknown):string {if(typeof value!=="string"||value.length>40000||/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(value))throw Error("invalid draft body");return value;}
+function draftsOf(value: unknown): Draft[] { if (!Array.isArray(value) || value.length > 200) throw Error("invalid drafts"); return value.map(item => { const r = record(item), digest = text(r.digest, 64), state = text(r.status, 32), kind = oneOf(r.kind, ["task", "resource_notice"] as const), taskId = r.taskId === null ? null : uuid(r.taskId); if (!/^[a-f0-9]{64}$/.test(digest) || !Object.hasOwn(statusLabels, state) || (kind === "resource_notice") !== (taskId === null)) throw Error("invalid draft"); return { id: uuid(r.id), taskId, kind, groupName: text(r.groupName, 512), text: draftBody(r.text), digest, revision: integer(r.revision), status: state }; }); }
 
-export function createDigitalTwin(ctx: FeatureContext): FeaturePage {
-  const node = el("section", "acct-section personal-panel"), body = el("div"), message = status();
-  node.id = "personal-digital-twin"; node.append(el("h2", "", "钉钉数字分身"), note("先选择本人启用的 Agent 并保存配置，再搜索群；新配置和新群默认关闭。"), message, body);
+export function createDigitalTwin(ctx: FeatureContext,twinId?:string): FeaturePage {
+  const base=twinId?twinInstancesBase+"/"+uuid(twinId):legacyBase;
+  const node = el("section", "page digital-twin-page"), body = el("div"), message = status();
+  node.id = "personal-digital-twin"; node.append(message, body);
   const owner = ctx.session.user?.userId;
   let disposed = false, busy = false, epoch = 0, config: Config | null = null, groups: Group[] = [], drafts: Draft[] = [], candidates: Candidate[] = [], complete = true, searched = false, queryText = "", searchError = "";
+  let connection="连接状态未读取";
   let agents: Array<{ id: string; name: string }> = [];
-  let editor: { groupId: string; selection: Selection; catalog: { skills: Array<{ name: string; level: Level }>; plugins: Array<{ id: string; name: string }>; mcp: Array<{ id: string; name: string; available: boolean; tools: Array<{ name: string; level: Level; share: "read" | "write"; readOnly: boolean }> }> }; plan: { token: string; preview: string[] } | null } | null = null;
-  let listener: { state: string; reason: string | null; coverage: string | null; history: Array<{ reason: string; recordedAt: number }>; resourceIssues: Array<{ groupName: string; reason: "changed" | "unavailable" }> } | null = null;
+  let editor: { groupId: string; revision:number; selection: Selection; catalog: { skills: Array<{ name: string; level: Level }>; plugins: Array<{ id: string; name: string }>; mcp: Array<{ id: string; name: string; available: boolean; tools: Array<{ name: string; level: Level; share: "read" | "write"; readOnly: boolean }> }> }; plan: { token: string; preview: string[] } | null } | null = null;
+  let listener: { lastEventAt:number|null; catchup:Array<{through:number;groupId:string;state:"initializing"|"active";reason:string|null}>; state: string; reason: string | null; coverage: string | null; history: Array<{ reason: string; recordedAt: number }>; resourceIssues: Array<{ groupName: string; reason: "changed" | "unavailable" }> } | null = null;
   const chosen = new Set<string>();
-  function dispose() { if (disposed) return; disposed = true; epoch++; chosen.clear(); candidates = []; agents = []; drafts = []; editor = null; scrub(node); }
+  const setupHost = el("div"); node.append(setupHost);
+  const setup = createContextualEditorHost({...ctx,isCurrent:current},setupHost);
+  let configDraft: Config | null = null, configDirty=false, expandedGroup:string|null=null, searchOpen=false, groupFilter="", activeTab:"runtime"|"sharing"|"history"="runtime";
+  const groupDrafts=new Map<string,Group & {aliases:string}>();
+  const dirty=()=>configDirty||groupDrafts.size>0||!!editor&&JSON.stringify(editor.selection)!==JSON.stringify(groups.find(g=>g.id===editor!.groupId)?.share)||setup.isDirty();
+  function groupDraft(group:Group){let draft=groupDrafts.get(group.id);if(!draft){draft={...structuredClone(group),aliases:group.triggerAliases.join(", ")};groupDrafts.set(group.id,draft);}return draft;}
+  function help(title:string,copy:string){const details=el("details","twin-help");details.append(el("summary","",title),note(copy));return details;}
+  async function openSetup(kind:"agent"|"dws",id:string|null=null){if(!current()||busy||setup.isOpen())return;const result=await setup.open({purpose:"twin-"+kind,title:kind==="agent"?(id?"配置 Agent":"创建 Agent"):"钉钉连接",create:(context,actions)=>kind==="agent"?createTwinAgentSetup(context,id,actions):createTwinDwsSetup(context,actions)});if(!current())return;await refresh();if(result.status==="saved"&&kind==="agent"&&result.resource.resourceId!==(configDraft?.agentId??config?.agentId)){configDraft={...(configDraft??config??{}),agentId:result.resource.resourceId,enabled:configDraft?.enabled??config?.enabled??false,revision:configDraft?.revision??config?.revision??0};configDirty=true;render();}}
+
+  function dispose() { if (disposed) return; disposed = true; epoch++; setup.dispose(); groupDrafts.clear(); chosen.clear(); candidates = []; agents = []; drafts = []; editor = null; scrub(node); }
   function current() { if (disposed) return false; if (!ctx.isCurrent() || !owner || ctx.session.operator || ctx.session.user?.userId !== owner) { dispose(); return false; } return true; }
   function failureText(error: unknown): string {
     if (error instanceof ApiError) {
@@ -33,94 +49,144 @@ export function createDigitalTwin(ctx: FeatureContext): FeaturePage {
     }
     return "操作未确认，请重新读取并检查账号授权后再试。";
   }
-  async function action(fn: () => Promise<void>, sink: "page" | "search" = "page") { if (!current() || busy) return; busy = true; const ticket = ++epoch; try { await fn(); if (!current() || ticket !== epoch) return; if (sink === "search") searchError = ""; else message.textContent = ""; } catch (error) { if (current() && ticket === epoch) { const text = failureText(error); if (sink === "search") searchError = text; else message.textContent = text; } } finally { if (current() && ticket === epoch) { busy = false; render(); } } }
+  async function action(fn: () => Promise<void>, sink: "page" | "search" = "page") { if (!current() || busy || setup.isOpen()) return; busy = true; for(const control of body.querySelectorAll("button,input,select"))(control as HTMLInputElement).disabled=true; const ticket = ++epoch; try { await fn(); if (!current() || ticket !== epoch) return; if (sink === "search") searchError = ""; else message.textContent = ""; } catch (error) { if (current() && ticket === epoch) { const text = failureText(error); if (sink === "search") searchError = text; else message.textContent = text; } } finally { if (current() && ticket === epoch) { busy = false; render(); } } }
   async function read() {
     if (!current()) return;
     const [rawAgents, rawConfig, rawGroups, rawDrafts, rawStatus] = await Promise.all([ctx.request("/api/auth/v1/agents"), ctx.request(base + "/config"), ctx.request(base + "/groups"), ctx.request(base + "/drafts"), ctx.request(base + "/status")]);
     if (!current()) return;
     if (!Array.isArray(rawAgents) || rawAgents.length > 200) throw Error("invalid agents");
-    agents = rawAgents.flatMap(item => { const r = record(item); return r.ownerAccountId === owner && r.kind === "local" ? [{ id: text(r.agentId, 128), name: text(r.name, 120) }] : []; });
-    config = configOf(rawConfig); groups = groupsOf(rawGroups); drafts = draftsOf(rawDrafts);
-    const s = record(rawStatus); if (!Array.isArray(s.history) || s.history.length > 50 || !Array.isArray(s.resourceIssues) || s.resourceIssues.length > 500) throw Error("invalid status");
-    listener = { state: oneOf(s.state, ["stopped", "connecting", "ready", "degraded", "held"] as const), reason: s.reason === null ? null : text(s.reason, 128), coverage: s.coverage === null ? null : oneOf(s.coverage, ["uncertain"] as const), history: s.history.map(item => { const r = record(item); return { reason: text(r.reason, 128), recordedAt: integer(r.recordedAt) }; }), resourceIssues: s.resourceIssues.map(item => { const r = record(item); uuid(r.groupId); return { groupName: text(r.groupName, 512), reason: oneOf(r.reason, ["changed", "unavailable"] as const) }; }) };
+    const nextAgents = rawAgents.flatMap(item => { const r = record(item); return r.ownerAccountId === owner && r.kind === "local" ? [{ id: text(r.agentId, 128), name: text(r.name, 120) }] : []; });
+    const nextConfig = configOf(rawConfig,twinId), nextGroups = groupsOf(rawGroups,twinId), nextDrafts = draftsOf(rawDrafts);
+    const s = record(rawStatus);if(twinId&&s.transportScope!=="account")throw Error("invalid transport scope"); if (!Array.isArray(s.history) || s.history.length > 50 || !Array.isArray(s.resourceIssues) || s.resourceIssues.length > 500) throw Error("invalid status");
+    const nextListener: NonNullable<typeof listener> = { lastEventAt:s.lastEventAt===undefined||s.lastEventAt===null?null:integer(s.lastEventAt), catchup: Array.isArray(s.catchup)?s.catchup.map(item=>{const r=record(item);return {through:integer(r.through),groupId:uuid(r.groupId),state:oneOf(r.state,["initializing","active"] as const),reason:r.reason===null?null:text(r.reason,128)};}):[], state: oneOf(s.state, ["stopped", "connecting", "ready", "degraded", "held"] as const), reason: s.reason === null ? null : text(s.reason, 128), coverage: s.coverage === null ? null : oneOf(s.coverage, ["uncertain"] as const), history: s.history.map(item => { const r = record(item); return { reason: text(r.reason, 128), recordedAt: integer(r.recordedAt) }; }), resourceIssues: s.resourceIssues.map(item => { const r = record(item); uuid(r.groupId); return { groupName: text(r.groupName, 512), reason: oneOf(r.reason, ["changed", "unavailable"] as const) }; }) };
+    agents=nextAgents;config=nextConfig;groups=nextGroups;drafts=nextDrafts;listener=nextListener;
+    if(!configDirty)configDraft=config?{...config}:null;
+    for(const id of groupDrafts.keys())if(!groups.some(g=>g.id===id))groupDrafts.delete(id);
+    if(!groups.some(g=>g.id===expandedGroup))expandedGroup=groups[0]?.id??null;
   }
-  async function refresh() { await action(read); }
+  async function refresh() { await action(async()=>{await read();try{const catalog=parsePluginCatalog(await ctx.request("/api/auth/v1/plugins"));if(current()){const dws=catalog.find(item=>item.id==="dws");connection=dws?pluginStatus(dws):"未安装";}}catch{if(current())connection="连接状态暂不可用";}}); }
   function render() {
     scrub(body); body.replaceChildren(); if (!current()) return;
+    const overview=el("header","twin-toolbar"),workspace=el("div","twin-workbench"),sidebar=el("aside","twin-sidebar"),groupSection=el("main","twin-editor"),runtime=el("aside","twin-runtime");
+    body.append(overview,workspace);workspace.append(sidebar,groupSection,runtime);overview.append(el("h1","",config?.name??"数字分身"));if(twinId)overview.append(button("分身列表",()=>{if(current()&&!busy)ctx.navigate("#digital-twins");}));
+    const diagnostics=el("details","twin-diagnostics");diagnostics.append(el("summary","","诊断与覆盖范围"));
+    runtime.append(el("h2","","运行状态"));
+    function metric(label:string,value:string){const line=el("div","twin-metric");line.append(el("span","",label),el("strong","",value));runtime.append(line);}
+    metric("钉钉连接",connection);
     if (listener) {
-      const labels: Record<string,string> = { stopped: "已停止", connecting: "正在连接", ready: "监听就绪", degraded: "监听不可用", held: "监听等待恢复" };
+      const labels: Record<string,string> = { stopped: "已停止", connecting: "正在连接", ready: "本地订阅就绪", degraded: "监听不可用", held: "监听等待恢复" };
       const reasons: Record<string,string> = { cleanup_pending: "监听清理未完成，请联系管理员检查后恢复。", self_identity_unverified: "无法确认本人身份，请检查钉钉联系人查询权限。", no_enabled_groups: "请先启用所选群。", listener_error: "监听失败，请检查钉钉授权与群支持情况。" };
-      body.append(note(labels[listener.state] ?? "监听状态不可用"));
-      if (listener.reason) body.append(note(reasons[listener.reason] ?? "监听暂不可用，请检查钉钉授权与群支持情况。"));
-      if (listener.coverage) body.append(note("覆盖范围不确定，断线期间可能遗漏消息。"));
-      for (const item of listener.history) if (item.reason !== "settled") body.append(note(item.reason === "expired" ? "有排队消息已过期。" : item.reason === "resource_unavailable" ? "共享资源暂时无法验证，请恢复连接后在群里重新 @。" : item.reason === "resource_changed" ? "共享资源已变化，请重新确认后在群里重新 @。" : "有排队消息因配置或授权变化而取消。"));
-      for (const item of listener.resourceIssues) body.append(note(item.groupName + (item.reason === "changed" ? "：共享资源已变化，请重新选择并确认。" : "：暂时无法验证共享资源，请检查连接及权限后重试。")));
+      metric(twinId?"帐号监听":"监听状态",labels[listener.state] ?? "监听状态不可用");
+      if(listener.lastEventAt===null)diagnostics.append(note("云端消息投递尚未确认；本地订阅就绪不代表已收到云端消息。"));else diagnostics.append(note("最近收到云端事件："+new Date(listener.lastEventAt).toLocaleString()));
+      if (listener.reason) diagnostics.append(note(reasons[listener.reason] ?? "监听暂不可用，请检查钉钉授权与群支持情况。"));
+      if (listener.coverage) diagnostics.append(note("覆盖范围不确定，断线期间可能遗漏消息。"));
+      for (const item of listener.history) if (item.reason !== "settled") diagnostics.append(note(new Date(item.recordedAt).toLocaleString()+" · "+(item.reason === "expired" ? "有排队消息已过期。" : item.reason === "resource_unavailable" ? "共享资源暂时无法验证，请恢复连接后在群里重新 @。" : item.reason === "resource_changed" ? "共享资源已变化，请重新确认后在群里重新 @。" : "有排队消息因配置或授权变化而取消。")));
+      for (const item of listener.resourceIssues) diagnostics.append(note(item.groupName + (item.reason === "changed" ? "：共享资源已变化，请重新选择并确认。" : "：暂时无法验证共享资源，请检查连接及权限后重试。")));
     }
-    const picker = select("twin-agent", [["", "请选择 Agent"], ...agents.map(agent => [agent.id, agent.name] as const)], config?.agentId ?? "");
-    body.append(field("个人 Agent", picker), button("创建 Agent", () => ctx.navigate("#agents/new")), button("管理所选 Agent", () => { if (picker.value) ctx.navigate("#agents/" + encodeURIComponent(picker.value)); }));
-    const enabled = check("twin-enabled", "启用数字分身", config?.enabled ?? false, () => {}); body.append(enabled);
-    body.append(button("保存分身配置", () => void action(async () => { if (!picker.value) throw Error("missing agent"); const box = enabled.querySelector("input") as HTMLInputElement; await ctx.request(base + "/config", { method: "PATCH", body: { agentId: picker.value, enabled: box.checked, expectedRevision: config?.revision ?? 0 } }); await read(); })));
-    body.append(button("连接钉钉 DWS", () => ctx.navigate("#personal/accounts/plugins/dws")));
+    const currentConfig=configDraft??{agentId:"",enabled:false,revision:0};
+    const picker=select("twin-agent",[["","请选择 Agent"],...agents.map(agent=>[agent.id,agent.name] as const)],currentConfig.agentId);
+    picker.addEventListener("change",()=>{configDraft={...(configDraft??currentConfig),agentId:picker.value};configDirty=true;});
+    const enabled=check("twin-enabled","启用分身",currentConfig.enabled,yes=>{configDraft={...(configDraft??currentConfig),enabled:yes};configDirty=true;});
+    const basic=el("div","twin-basic"),agentActions=el("div","twin-actions");
+    agentActions.append(button("编辑 Agent",()=>{if(picker.value)void openSetup("agent",picker.value);}),button("创建 Agent",()=>void openSetup("agent")),button("钉钉连接",()=>void openSetup("dws")));
+    basic.append(field("默认 Agent",picker),enabled,button("保存分身",()=>void action(async()=>{const draft=configDraft??currentConfig;if(!draft.agentId)throw Error("missing agent");if(twinId){if(config?.archivedAt!=null)throw Error("archived");text(draft.name?.trim(),120);if(!instanceAliases(draft.defaultAliases).length)throw Error("missing aliases");}await ctx.request(base+"/config",{method:"PATCH",body:{agentId:draft.agentId,enabled:draft.enabled,expectedRevision:draft.revision,...(twinId?{name:draft.name?.trim(),defaultAliases:draft.defaultAliases}:{})}});configDirty=false;await read();})));
+    if(twinId){const name=input("twin-instance-name",currentConfig.name??""),aliases=input("twin-instance-aliases",currentConfig.defaultAliases?.join(", ")??"");name.addEventListener("input",()=>{configDraft={...(configDraft??currentConfig),name:name.value};configDirty=true;});aliases.addEventListener("input",()=>{configDraft={...(configDraft??currentConfig),defaultAliases:aliases.value.split(/[,\s]+/u).filter(Boolean)};configDirty=true;});const settings=el("div","twin-instance-settings");settings.append(field("分身名称",name),field("默认触发名",aliases),help("名称与触发名","分身名称可用中文。默认触发名仅英文、数字、下划线或连字符，逗号分隔，最多8个；群可继承或覆盖。"));overview.append(settings);if(config?.archivedAt!=null)overview.append(note("此分身已归档，配置只读。"));}
+    overview.append(basic,agentActions,el("span","twin-connection-status",connection));runtime.append(button("刷新状态",()=>void refresh()));
+    sidebar.append(el("h2","","会话群"));const localFilter=input("twin-group-filter",groupFilter);localFilter.placeholder="筛选已选群";localFilter.setAttribute("aria-label","筛选已选群");localFilter.addEventListener("input",()=>{groupFilter=localFilter.value;for(const item of sidebar.querySelectorAll(".twin-group-choice"))(item as HTMLElement).hidden=!(item.textContent??"").toLocaleLowerCase().includes(groupFilter.toLocaleLowerCase());});sidebar.append(localFilter);
+    const groupList=el("nav","twin-group-list");groupList.setAttribute("aria-label","已选会话群");sidebar.append(groupList);
+    for(const group of groups){const choice=button("",()=>{if(!current()||busy||setup.isOpen())return;expandedGroup=group.id;render();},"twin-group-choice");choice.id="twin-select-"+group.id;choice.setAttribute("aria-pressed",String(expandedGroup===group.id));choice.append(el("strong","",group.name),el("span","",(group.enabled?"已启用":"未启用")+(groupDrafts.has(group.id)?" · 未保存":"")));choice.hidden=!group.name.toLocaleLowerCase().includes(groupFilter.toLocaleLowerCase());groupList.append(choice);}
+    const searchBox=el("details","twin-add-group");searchBox.open=searchOpen;searchBox.addEventListener("toggle",()=>{if(searchBox.isConnected)searchOpen=searchBox.open;});searchBox.append(el("summary","","添加会话群"));sidebar.append(searchBox);
+    const selected=groups.find(g=>g.id===expandedGroup),editorHeading=el("div","twin-editor-heading");editorHeading.append(el("h2","",selected?.name??"会话配置"),el("span","",selected?"配置版本 v"+selected.revision:"请选择或添加会话群"));groupSection.append(editorHeading);
+    const tabs=el("div","twin-tabs");tabs.setAttribute("role","tablist");tabs.setAttribute("aria-label","会话配置");groupSection.append(tabs);
+    for(const [id,label] of [["runtime","运行配置"],["sharing","共享能力"],["history","日志与诊断"]] as const){const tab=button(label,()=>{if(!current()||busy||setup.isOpen())return;activeTab=id;render();},"twin-tab");tab.id="twin-tab-"+id;tab.setAttribute("role","tab");tab.setAttribute("aria-selected",String(activeTab===id));tab.setAttribute("aria-controls","twin-tab-content");tabs.append(tab);}
+    const content=el("section","twin-tab-content");content.id="twin-tab-content";content.setAttribute("role","tabpanel");content.setAttribute("aria-labelledby","twin-tab-"+activeTab);groupSection.append(content);
+    if(selected){metric("回复策略",selected.replyMode==="automatic"?"自动发送":"审批后发送");metric("共享能力",String(selected.share.skills.length+selected.share.plugins.length+selected.share.mcp.length)+" 项");const catchup=listener?.catchup.find(item=>item.groupId===selected.id);if(selected.selfTriggerEnabled){metric("本人消息补收",catchup?.reason?"暂不可用":catchup?.state==="active"?"已生效":catchup?.state==="initializing"?"准备中":"状态未读取");if(catchup?.reason)runtime.append(help("补收恢复说明","本人消息补收暂不可用；消息过密或积压超过30分钟时，请关闭后重新开启以从当前消息开始。"));if(catchup?.state==="active")metric("补收水位",new Date(catchup.through).toLocaleString());}}
+    const pending=drafts.filter(d=>d.status==="awaiting_approval").length;runtime.append(button("待审批回复 · "+pending,()=>{if(!current()||busy)return;activeTab="history";render();}));
+
     if (config) {
-      const query = input("twin-search", queryText); query.addEventListener("input", () => { queryText = query.value; }); body.append(field("群名称", query));
-      body.append(button("搜索群", () => void action(async () => {
+      const query = input("twin-search", queryText); query.addEventListener("input", () => { queryText = query.value; }); searchBox.append(field("群名称", query));
+      searchBox.append(button("搜索群", () => void action(async () => {
         const r = record(await ctx.request(base + "/group-search", { method: "POST", body: { query: query.value } }));
         if (!Array.isArray(r.candidates) || r.candidates.length > 500) throw Error("invalid candidates");
         candidates = r.candidates.map(item => { const c = record(item); return { id: uuid(c.id), name: text(c.name, 512), hint: text(c.hint, 32), expiresAt: integer(c.expiresAt) }; });
         complete = boolean(r.complete); searched = true; chosen.clear(); searchError = "";
       }, "search")));
-      const searchMessage = status(); searchMessage.id = "twin-search-message"; searchMessage.textContent = searchError; body.append(searchMessage);
-      if (searched && !candidates.length) body.append(note("没有找到可选择的群。"));
+      const searchMessage = status(); searchMessage.id = "twin-search-message"; searchMessage.textContent = searchError; searchBox.append(searchMessage);
+      if (searched && !candidates.length) searchBox.append(note("没有找到可选择的群。"));
       if (candidates.length || !complete) {
-        if (!complete) body.append(note("搜索结果可能不完整，请检查钉钉权限或缩小搜索范围。"));
-        for (const candidate of candidates) body.append(check("twin-candidate-" + candidate.id, candidate.name + (candidate.hint && candidates.filter(item => item.name === candidate.name).length > 1 ? " · " + candidate.hint : ""), chosen.has(candidate.id), yes => { if (yes) chosen.add(candidate.id); else chosen.delete(candidate.id); }));
-        body.append(button("添加所选群", () => void action(async () => { if (!chosen.size) throw Error("select groups"); await ctx.request(base + "/groups", { method: "POST", body: { candidateIds: [...chosen] } }); chosen.clear(); candidates = []; complete = true; searched = false; await read(); })));
+        if (!complete) searchBox.append(note("搜索结果可能不完整，请检查钉钉权限或缩小搜索范围。"));
+        for (const candidate of candidates) searchBox.append(check("twin-candidate-" + candidate.id, candidate.name + (candidate.hint && candidates.filter(item => item.name === candidate.name).length > 1 ? " · " + candidate.hint : ""), chosen.has(candidate.id), yes => { if (yes) chosen.add(candidate.id); else chosen.delete(candidate.id); }));
+        searchBox.append(button("添加所选群", () => void action(async () => { if (!chosen.size) throw Error("select groups"); await ctx.request(base + "/groups", { method: "POST", body: { candidateIds: [...chosen] } }); chosen.clear(); candidates = []; complete = true; searched = false; await read(); })));
       }
     }
-    body.append(el("h3", "", "已选择的群"));
-    for (const group of groups) {
-      const row = el("div", "twin-group"), enabledGroup = check("twin-group-" + group.id, group.name + " · 启用", group.enabled, () => {}), mode = select("twin-mode-" + group.id, [["approval", "确认后发送"], ["automatic", "自动发送"]], group.replyMode);
-      const hostAccess = check("twin-host-access-" + group.id, "允许此群以本人可访问的工作环境执行", group.hostExecutionAuthorized, () => {});
-      const aliases = input("twin-aliases-" + group.id, group.triggerAliases.join(", "));
-      row.append(enabledGroup, mode, hostAccess, note("执行时可访问本人能访问的本地文件、工作目录和工具，可能访问其中的凭据。请只为信任的群开启；发回群里的内容仍受共享设置约束。"), field("群触发名（不含 @，用逗号或空格分隔）", aliases), note("最多 8 个，每个 1–32 位，只用英文字母、数字、下划线或连字符；留空时仅本人被真实 @ 触发；本人发出的消息及已知代答仍会忽略。"), button("保存群设置", () => void action(async () => { const box = enabledGroup.querySelector("input") as HTMLInputElement, access = hostAccess.querySelector("input") as HTMLInputElement; await ctx.request(base + "/groups/" + group.id, { method: "PATCH", body: { expectedRevision: group.revision, enabled: box.checked, replyMode: mode.value, hostExecutionAuthorized: access.checked, triggerAliases: aliases.value.split(/[,\s]+/u).filter(Boolean) } }); editor = null; await read(); })));
-      row.append(button("配置共享资源", () => void action(async () => {
+    if(!groups.length&&activeTab!=="history")content.append(note("尚未添加群。保存分身配置后搜索并选择需要启用的群。"));
+    for (const group of groups.filter(g=>g.id===expandedGroup&&activeTab!=="history")) {
+      const draft=groupDrafts.get(group.id)??{...group,aliases:group.triggerAliases.join(", ")};
+      const row = el("div", "twin-config-panel"), enabledGroup = check("twin-group-" + group.id, "启用此群", draft.enabled, yes => {groupDraft(group).enabled=yes;}), mode = select("twin-mode-" + group.id, [["approval", "审批后发送"], ["automatic", "自动发送"]], draft.replyMode);
+      mode.addEventListener("change",()=>{groupDraft(group).replyMode=mode.value as Group["replyMode"];});
+      if(draft.revision!==group.revision)row.append(note("此群配置已更新。你的未保存修改已保留；请放弃草稿后重新编辑，避免覆盖他人的更改。"));
+      const hostAccess = check("twin-host-access-" + group.id, "允许访问本人工作环境", draft.hostExecutionAuthorized, yes=>{groupDraft(group).hostExecutionAuthorized=yes;});
+      const selfTrigger = check("twin-self-trigger-" + group.id, "处理本人消息", draft.selfTriggerEnabled, yes=>{groupDraft(group).selfTriggerEnabled=yes;});
+      const aliases = input("twin-aliases-" + group.id, draft.aliases);
+      aliases.addEventListener("input",()=>{groupDraft(group).aliases=aliases.value;});
+      if(activeTab==="runtime"){
+        const selfField=field("处理本人消息",selfTrigger.querySelector("input") as HTMLInputElement);selfField.classList.add("twin-self-field");selfField.append(el("span","twin-inline-note","每30秒检查；关闭即停止"));
+        const controls=el("div","twin-config-grid");controls.append(field("会话启用",enabledGroup.querySelector("input") as HTMLInputElement),field("回复策略",mode),field("触发关键词",aliases),selfField,field("工作环境访问",hostAccess.querySelector("input") as HTMLInputElement));
+        if(twinId){const inherit=check("twin-alias-inherit-"+group.id,"继承默认触发名",draft.aliasOverride===null,yes=>{const local=groupDraft(group);local.aliasOverride=yes?null:local.aliases.split(/[,\s]+/u).filter(Boolean);render();});aliases.disabled=draft.aliasOverride===null;const receiver=check("twin-default-receiver-"+group.id,"无关键词 @ 默认接收",draft.defaultReceiver??false,yes=>{groupDraft(group).defaultReceiver=yes;});controls.append(field("触发名来源",inherit.querySelector("input") as HTMLInputElement),field("真实 @ 兜底",receiver.querySelector("input") as HTMLInputElement));}
+        row.append(controls);
+        const helpRow=el("div","twin-help-row");helpRow.append(help("触发规则",twinId?"触发名不含 @，用逗号或空格分隔；最多8个，每个1–32位，仅英文、数字、下划线或连字符。覆盖值留空时不匹配关键词；无关键词的真实 @ 只交给本会话的默认接收分身。关键词优先，同条消息命中多个分身时各执行一次；自动回复不会触发分身。":"关键词不含 @，用逗号或空格分隔；最多8个，每个1–32位，仅英文字母、数字、下划线或连字符。留空时仅被真实 @ 触发；自动回复和已知发送不会再次触发。"),help("本人消息说明","开启后每30秒检查本群的本人新消息；关闭即停止。准备完成后本人带触发名的消息也会触发，自动回复不会触发自己。"),help("工作环境权限","执行时可访问本人能访问的本地文件、工作目录和工具，可能访问其中的凭据。请只为信任的群开启；发回群里的内容仍受共享设置约束。"));row.append(helpRow);
+        const footer=el("footer","twin-editor-footer");footer.append(note("运行配置仅作用于当前会话群。"),button("保存群设置",()=>void action(async()=>{const local=groupDrafts.get(group.id)??draft;await ctx.request(base+"/groups/"+group.id,{method:"PATCH",body:{expectedRevision:local.revision,enabled:local.enabled,replyMode:local.replyMode,hostExecutionAuthorized:local.hostExecutionAuthorized,selfTriggerEnabled:local.selfTriggerEnabled,...(twinId?{aliasOverride:local.aliasOverride===null?null:instanceAliases(local.aliases.split(/[,\s]+/u).filter(Boolean)),defaultReceiver:local.defaultReceiver}:{triggerAliases:local.aliases.split(/[,\s]+/u).filter(Boolean)})}});groupDrafts.delete(group.id);await read();})));
+        if(groupDrafts.has(group.id))footer.append(button("放弃群草稿",()=>{void (async()=>{if(!current()||busy)return;const answer=await ctx.dialogs.ask("放弃运行配置修改？","尚未保存的修改将丢失。",[["stay","继续编辑"],["discard","放弃修改"]] as const,"stay");if(current()&&answer==="discard"){groupDrafts.delete(group.id);render();}})();}));row.append(footer);
+      }
+      if(activeTab==="sharing"){
+      row.append(note("已共享 "+group.share.skills.length+" 个技能、"+group.share.plugins.length+" 个插件、"+group.share.mcp.length+" 个 MCP 服务"),button("配置共享资源", () => void action(async () => {
+        if(editor&&JSON.stringify(editor.selection)!==JSON.stringify(groups.find(g=>g.id===editor!.groupId)?.share)){const answer=await ctx.dialogs.ask("重新选择共享资源？","尚未确认的共享选择将丢失。",[["stay","继续编辑"],["discard","放弃选择"]] as const,"stay");if(!current()||answer!=="discard")return;}
         const raw = record(await ctx.request(base + "/resources")); if (!Array.isArray(raw.skills) || !Array.isArray(raw.plugins) || !Array.isArray(raw.mcp)) throw Error("invalid catalog");
         const catalog = { skills: raw.skills.map(item => { const v = record(item); return { name: text(v.name, 128), level: oneOf(v.level, ["read", "write", "high"] as const) }; }), plugins: raw.plugins.map(item => { const v = record(item); return { id: text(v.id, 128), name: text(v.name, 256) }; }), mcp: raw.mcp.map(item => { const v = record(item); if (!Array.isArray(v.tools)) throw Error("invalid tools"); return { id: text(v.id, 128), name: text(v.name, 256), available: boolean(v.available), tools: v.tools.map(item => { const t = record(item); return { name: text(t.name, 256), level: oneOf(t.level, ["read", "write", "high"] as const), share: oneOf(t.share, ["read", "write"] as const), readOnly: boolean(t.readOnly) }; }) }; }) };
-        editor = { groupId: group.id, selection: structuredClone(group.share), catalog, plan: null };
+        editor = { groupId: group.id, revision:group.revision, selection: structuredClone(group.share), catalog, plan: null };
       })));
       if (editor?.groupId === group.id) {
         const edit = editor, selection = edit.selection;
+        if(edit.revision!==group.revision)row.append(note("群配置已变化；请重新打开共享资源并确认最新选择。"));
         row.append(note("共享后群成员可使用所选能力；MCP 写工具仍需独立审批。"));
-        for (const skill of edit.catalog.skills) row.append(check("twin-share-skill-" + skill.name, "技能 " + skill.name + " · " + skill.level, selection.skills.includes(skill.name), yes => { selection.skills = selection.skills.filter(name => name !== skill.name); if (yes) selection.skills.push(skill.name); edit.plan = null; render(); }));
+        const skillsGrid=el("div","twin-share-skills"),pluginsGrid=el("div","twin-share-plugins");row.append(skillsGrid,pluginsGrid);
+        for (const skill of edit.catalog.skills) skillsGrid.append(check("twin-share-skill-" + skill.name, "技能 " + skill.name + " · " + skill.level, selection.skills.includes(skill.name), yes => { selection.skills = selection.skills.filter(name => name !== skill.name); if (yes) selection.skills.push(skill.name); edit.plan = null; render(); }));
         for (const plugin of edit.catalog.plugins) {
           const levels = select("twin-share-plugin-" + plugin.id, [["", "不共享"], ["read", "读"], ["write", "写"], ["high", "高风险"]], selection.plugins.find(item => item.id === plugin.id)?.level ?? "");
           levels.addEventListener("change", () => { selection.plugins = selection.plugins.filter(item => item.id !== plugin.id); if (levels.value) selection.plugins.push({ id: plugin.id, level: levels.value as Level }); edit.plan = null; render(); });
-          row.append(field("插件 " + plugin.name, levels));
+          pluginsGrid.append(field("插件 " + plugin.name, levels));
         }
         edit.catalog.mcp.forEach((server, serverIndex) => {
-          if (!server.available) { row.append(note(server.name + "：无法读取工具，请检查连接与权限。")); return; }
+          const serverBox=el("section","twin-share-server");serverBox.append(el("h4","",server.name));row.append(serverBox);
+          if (!server.available) { serverBox.append(note(server.name + "：无法读取工具，请检查连接与权限。")); return; }
           server.tools.forEach((tool, toolIndex) => {
             const choices: Array<readonly [string,string]> = [["", "不共享"]];
             if (tool.share === "read") choices.push(["read", "读"]);
             if (tool.share === "write" && !tool.readOnly) { if (tool.level !== "high") choices.push(["write", "写"]); choices.push(["high", "高风险"]); }
             const control = select("twin-share-mcp-" + serverIndex + "-" + toolIndex, choices, selection.mcp.find(item => item.serverId === server.id)?.tools.find(item => item.name === tool.name)?.level ?? "");
             control.addEventListener("change", () => { let item = selection.mcp.find(value => value.serverId === server.id); if (!item) { item = { serverId: server.id, tools: [] }; selection.mcp.push(item); } item.tools = item.tools.filter(value => value.name !== tool.name); if (control.value) item.tools.push({ name: tool.name, level: control.value as Level }); selection.mcp = selection.mcp.filter(value => value.tools.length); edit.plan = null; render(); });
-            row.append(field("MCP " + server.name + " / " + tool.name, control));
+            serverBox.append(field(tool.name, control));
           });
         });
-        row.append(button("预览共享", () => void action(async () => { const p = record(await ctx.request(base + "/groups/" + group.id + "/share-plan", { method: "POST", body: { expectedRevision: group.revision, ...selection } })); if (!Array.isArray(p.preview) || p.preview.length > 512) throw Error("invalid preview"); edit.plan = { token: uuid(p.token), preview: p.preview.map(item => text(item, 512)) }; })));
-        if (edit.plan) { row.append(note("确认后以下能力可在本群使用：")); for (const line of edit.plan.preview) row.append(note(line)); row.append(button("确认共享", () => void action(async () => { await ctx.request(base + "/groups/" + group.id + "/share-confirm", { method: "POST", body: { token: edit.plan!.token, expectedRevision: group.revision } }); editor = null; await read(); }))); }
+        row.append(button("预览共享", () => void action(async () => { const p = record(await ctx.request(base + "/groups/" + group.id + "/share-plan", { method: "POST", body: { expectedRevision: edit.revision, ...selection } })); if (!Array.isArray(p.preview) || p.preview.length > 512) throw Error("invalid preview"); edit.plan = { token: uuid(p.token), preview: p.preview.map(item => text(item, 512)) }; })));
+        if (edit.plan) { row.append(note("确认后以下能力可在本群使用：")); for (const line of edit.plan.preview) row.append(note(line)); row.append(button("确认共享", () => void action(async () => { const saved=groupsOf([await ctx.request(base + "/groups/" + group.id + "/share-confirm", { method: "POST", body: { token: edit.plan!.token, expectedRevision: edit.revision } })])[0]!;const local=groupDrafts.get(group.id);if(saved.id!==group.id)throw Error("invalid group");if(local?.revision===edit.revision)local.revision=saved.revision; editor = null; await read(); }))); }
       }
-      body.append(row);
+      }
+      content.append(row);
     }
-    body.append(el("h3", "", "回复草稿"));
+    if(activeTab==="history"){
+    diagnostics.open=true;content.append(el("h3","","当前分身诊断 · 全部绑定群"),note("显示已有采集数据；监听状态属于帐号共享连接，历史事件属于当前分身的全部绑定群，不按当前群筛选。执行事件见任务详情的 Telemetry 页签。"),diagnostics);
+    const draftSection=el("div","twin-drafts");draftSection.append(note("当前分身全部绑定群的回复记录 · "+drafts.length+" 条"));content.append(draftSection);
     for (const draft of drafts) {
-      const row = el("div", "twin-draft"); row.append(el("strong", "", draft.groupName), ...(draft.kind === "resource_notice" ? [note("共享权限提示")] : []), note(statusLabels[draft.status]!), el("p", "", draft.text));
+      const row = el("div", "twin-draft"), summary=el("div","twin-draft-summary"), detail=el("details","twin-draft-detail"); summary.append(el("strong", "", draft.groupName), el("span","",draft.kind === "resource_notice" ? "共享权限提示" : "任务回复"), el("span","",statusLabels[draft.status]!)); detail.append(el("summary","","详情"),el("p","",draft.text));row.append(summary,detail);
+      if(draft.taskId)summary.append(button("查看执行轨迹",()=>{if(current()&&!busy)ctx.navigate("#tasks/"+draft.taskId+"/telemetry");}));
       if (draft.status === "awaiting_approval") for (const [label, decision] of [["批准发送", "approve"], ["拒绝发送", "reject"]] as const) row.append(button(label, () => void action(async () => { await ctx.request(base + "/drafts/" + draft.id + "/decision", { method: "POST", body: { revision: draft.revision, digest: draft.digest, decision } }); await read(); })));
-      body.append(row);
+      draftSection.append(row);
     }
-    for (const control of body.querySelectorAll("button, input, select")) (control as HTMLButtonElement).disabled = busy;
+    }
+    for (const control of body.querySelectorAll("button, input, select")) (control as HTMLButtonElement).disabled = busy || (control as HTMLButtonElement).disabled;
+    if(twinId&&config?.archivedAt!=null){for(const control of body.querySelectorAll("input,select"))(control as HTMLInputElement).disabled=true;for(const control of body.querySelectorAll("button")){const safe=["分身列表","刷新状态","运行配置","共享能力","日志与诊断","查看执行轨迹"].includes(control.textContent??"")||control.classList.contains("twin-group-choice")||(control.textContent??"").startsWith("待审批回复");if(!safe)(control as HTMLButtonElement).disabled=true;}}
   }
   render();
-  return { node, refresh, dispose, isBusy: () => busy, isDirty: () => false, beforeLeave: async () => !current() || !busy };
+  return { node, refresh, dispose, isBusy: () => busy||setup.isBusy(), isDirty: dirty, beforeLeave: async () => {if(!current())return true;if(busy||!await setup.beforeLeave())return false;if(!dirty())return true;return await ctx.dialogs.ask("离开数字分身配置？","尚未保存的群或分身设置将丢失。",[["stay","继续编辑"],["leave","放弃修改"]] as const,"stay")==="leave";} };
 }

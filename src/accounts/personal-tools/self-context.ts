@@ -12,7 +12,7 @@ export interface SelfOperationStatus { op: string; available: boolean; code: Sel
 
 /** Every operation the model may be told about; later slices implement them and add to IMPLEMENTED_SELF_OPERATIONS. */
 export const ALL_SELF_OPERATIONS = [
-  ...DINGTALK_MESSAGE_OPERATIONS,
+  "send_owner_message", ...DINGTALK_MESSAGE_OPERATIONS,
   "describe", "update_config", "host_skills.info", "host_skills.list", "host_skills.install", "host_skills.enable",
   "schedule_create", "schedule_list", "schedule_get", "schedule_update", "schedule_pause", "schedule_resume", "schedule_delete", "schedule_history",
   "mcp_list", "mcp_tools",
@@ -28,6 +28,7 @@ export function selfOperationStatuses(input: {
   const implemented = input.implemented ?? IMPLEMENTED_SELF_OPERATIONS;
   return ALL_SELF_OPERATIONS.map((op): SelfOperationStatus => {
     if (op === "describe") return { op, available: true, code: null };
+    if (op === "send_owner_message") return { op, available: input.owned && !["agent", "a2a"].includes(input.sourceProvider) && implemented.has(op), code: !input.owned ? "self_not_owner" : ["agent", "a2a"].includes(input.sourceProvider) ? "self_delegated_run" : implemented.has(op) ? null : "self_unavailable" };
     if (input.sourceProvider === "digital_twin") return { op, available: false, code: "self_delegated_run" };
     if (input.sourceProvider === "routine") return { op, available: false, code: "self_scheduled_run" };
     if ((DINGTALK_MESSAGE_OPERATIONS as readonly string[]).includes(op) && input.sourceProvider !== 'dingtalk') return { op, available: false, code: 'self_channel_unavailable' };
@@ -89,7 +90,7 @@ const SOURCE_RETURN: Record<SelfSourceProvider, string> = {
   routine: "过程与最终结果由系统自动回到该定时任务的任务页或配置的目的地。",
   agent: "结果由系统自动回到调用方 Agent。",
   a2a: "结果经 A2A 返回给外部调用方。",
-  digital_twin: "最终结果由帐号所有者控制是否发送到原群。",
+  digital_twin: "默认普通结果仍回原群。可按 identity 或 prompt 选择观察而不群发：此时最终输出仅 NO_REPLY，不能附加正文或代码围栏；系统记录完成但不创建群发送草稿。给 owner 私信与是否回复群独立。",
 };
 
 export function describeSelf(input: SelfContextInput): SelfDescribeResult {
@@ -133,7 +134,7 @@ export function selfContextSection(input: SelfContextInput): string {
     ...(input.plugins===undefined?[]:[`- 本轮插件：${JSON.stringify(input.plugins)}。插件资料独立提供，不占 Agent 自选技能。`]),
     `- 资源：绑定知识库 ${input.knowledgeBaseCount} 个（${input.knowledgeAttached ? "已挂载原生 MCP，可直接检索和读取" : "运行时按授权接入"}）；远程机器：${input.machinesAvailable ? "可用" : "不可用"}。`,
     ...(input.mcpServerIds === undefined ? [] : [`- MCP 服务：已挂载 ${input.mcpServerIds.length} 个${available.includes("mcp_list") ? "；agent_self.mcp_list 列出所有者范围内可挂载的服务，mcp_tools 查看某服务工具的分级（只读 / 写操作需确认 / 已禁用）。新增挂载只能通过 update_config 提议并由所有者批准" : ""}。`]),
-    `- 任务来源：${SOURCE_LABEL[input.sourceProvider]}（source=${input.sourceProvider}）。${SOURCE_RETURN[input.sourceProvider]}`,
+    `- 任务来源：${SOURCE_LABEL[input.sourceProvider]}（source=${input.sourceProvider}）。${SOURCE_RETURN[input.sourceProvider] + (input.operations.some(op => op.op === "send_owner_message" && op.available) ? " 可用 agent_self.send_owner_message 给你的 owner 发消息；宿主绑定已认证收件人，只需 text 和固定 idempotency_key，不接受收件人；unknown 不换键重发。何时发送由 identity、prompt 或定时任务决定，不自动创建计划。" : "")}`,
     `- 本次可用的定时任务投递位置：task_page（结果只在 Console 任务页）${input.sourceProvider === "dingtalk" && input.scheduleConversationKind != null
       ? `、conversation（${input.scheduleConversationKind === "direct" ? "当前钉钉私聊" : "本群共享身份所有者"}，每次结果以 AI 卡片发到创建它的钉钉会话）`
       : `；原因：${(input.scheduleConversationReason === undefined ? undefined : DESTINATION_REASONS[input.scheduleConversationReason] ?? input.scheduleConversationReason) ?? (input.sourceProvider === "dingtalk" ? "尚未确认可用于定时任务投递的钉钉会话" : `当前来源是${SOURCE_LABEL[input.sourceProvider]}，未绑定可用于定时任务投递的钉钉会话`)}`}。`,

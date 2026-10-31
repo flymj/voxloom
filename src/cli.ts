@@ -1,3 +1,4 @@
+import {join} from "node:path";
 import {readPlatformModelSyncStatus,syncPlatformModels,readPlatformModelReferences} from "./config/platform-model-sync.ts";
 import { readMaskedSecret } from "./cli/prompt.ts";
 import {
@@ -241,6 +242,10 @@ const HELP = `Usage:
   voxloom my skill-library list|install SOURCE [--force]|remove NAME  # your own skill library; SOURCE is a directory, .zip, .tar.gz/.tgz or SKILL.md (uploaded to the running service)
   voxloom my capability-shares list|withdraw --installation ID  # groups that borrow your capabilities (read-only) and withdraw
   voxloom my task show|collaboration|cancel --task ID|reply --task ID --input TEXT|approve|reject --task ID --approval ID [--expected-revision N]
+  voxloom [--data-dir PATH] personal twin-upgrade  # offline migration; stop all managed services first
+  voxloom [--data-dir PATH] personal twin-quarantine prepare --claims-file FILE --manifest-out FILE [--json]
+  voxloom [--data-dir PATH] personal twin-quarantine apply --manifest FILE --confirm-digest SHA256 [--json]
+  voxloom [--data-dir PATH] personal twin-quarantine resume --nonce UUID [--json]
   voxloom [--data-dir PATH] personal recover --user UUID --provider dws [--dry-run] [--json]  # admin uid only; a real run needs the console stopped, --dry-run does not
   voxloom [--data-dir PATH] personal trace [--task UUID] [--user UUID] [--after N] [--limit N] [--errors] [--json]  # read-only; without --task lists recent trace files, with it prints that task's step trace; --correlation ID prints every trace file of one message (task and installation layouts) and the trace.append_failed counter
   voxloom [--data-dir PATH] channel inspect <message_id|intake_id|correlation_id|delivery_id> [--json]  # read-only; one timeline: inbox, intake, task, trace steps, outbox rows and per-attempt delivery records (HTTP status, DingTalk code)
@@ -3101,6 +3106,36 @@ export async function runCli(
     }
     if (command === "personal") {
       // Before the mkdir below: recover (notably --dry-run) and trace must not create a missing data directory.
+      if (args[0] === "twin-quarantine") {
+        const {executeQuarantineMaintenance,readQuarantineSelection,QuarantinePostFenceFailure} = await import("./accounts/personal-tools/digital-twin/runtime-quarantine-cli.ts");
+        const {withOfflineTwinMaintenance} = await import("./accounts/personal-tools/digital-twin/offline-upgrade-gate.ts");
+        const action=args[1];
+        let maintenanceCommand: import("./accounts/personal-tools/digital-twin/runtime-quarantine-cli.ts").RuntimeQuarantineCommand;
+        if(action==="prepare") {
+          const options=parseOptions(args.slice(2),["--claims-file","--manifest-out"],[]);
+          maintenanceCommand={action,selected:readQuarantineSelection(required(options,"--claims-file")),manifestPath:required(options,"--manifest-out")};
+        } else if(action==="apply") {
+          const options=parseOptions(args.slice(2),["--manifest","--confirm-digest"],[]);
+          maintenanceCommand={action,manifestPath:required(options,"--manifest"),confirmedDigest:required(options,"--confirm-digest")};
+        } else if(action==="resume") {
+          const options=parseOptions(args.slice(2),["--nonce"],[]);
+          maintenanceCommand={action,nonce:required(options,"--nonce")};
+        } else throw Error("twin-quarantine requires prepare, apply or resume");
+        try {
+          const outcome=withOfflineTwinMaintenance(join(invocation.paths.root,"control","personal-tools.sqlite"),session=>executeQuarantineMaintenance(session,maintenanceCommand));
+          return success(outcome,invocation.json);
+        } catch(error) {
+          if(!(error instanceof QuarantinePostFenceFailure))throw error;
+          const report={code:"runtime_quarantine_post_fence_failure",authority:"revoked",physicalCleanup:"unknown",receiptNonce:error.receiptNonce,backup:error.backup};
+          return {code:2,stdout:invocation.json?JSON.stringify(report):"",stderr:`历史请求已永久撤权，物理清理仍未知。请保留隔离凭证 ${error.receiptNonce}，仅从撤权后备份恢复：${error.backup?.path??"备份尚未完成；保持离线，先重试备份。"}`};
+        }
+      }
+      if (args[0] === "twin-upgrade") {
+        parseOptions(args.slice(1), [], []);
+        const { upgradePersonalTwinDatabase } = await import("./accounts/personal-tools/control-store.ts");
+        upgradePersonalTwinDatabase(invocation.paths.root);
+        return success(invocation.json ? { migrated: true } : "Personal digital twin schema upgraded.", invocation.json);
+      }
       if (args[0] === "trace") {
         const options = parseOptions(args.slice(1), ["--task", "--user", "--after", "--limit", "--correlation"], ["--errors"]);
         const { runPersonalTrace, renderPersonalTrace, runPersonalTraceByCorrelation, renderCorrelationTrace } = await import("./trace/trace-cli.ts");

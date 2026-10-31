@@ -1,5 +1,8 @@
+import {historyArgv,parseTwinHistory,acceptsHistorySchema} from './history-parser.ts';
+import type {TwinCatchupWindow} from './catchup-store.ts';
+import { log } from "../../../observability/logger.ts";
 import { TwinSendBusyError, type PersonalControlStore } from "../control-store.ts";
-import { DwsEventDecoder, matchesDwsEventSlot, parseDwsGroupSearch, parseDwsSubscriptionError, type TwinDwsPort, type TwinTransportRecord, type TwinSendReceipt, type TwinSendInput } from "./dws-port.ts";
+import { DwsEventDecoder, matchesDwsEventSlot, parseDwsGroupSearch, classifyDwsStreamFailure, type TwinDwsPort, type TwinTransportRecord, type TwinSendReceipt, type TwinSendInput } from "./dws-port.ts";
 import type { TwinIdentity } from "./model.ts";
 import type { createManagedDwsContractHost, TwinProbeFailure } from "./managed-contract.ts";
 import { TwinListener } from "./listener.ts";
@@ -28,12 +31,59 @@ export class ManagedTwinDwsPort implements TwinDwsPort {
     private readonly options:{windowMs?:number}={}) {
     if(options.windowMs!==undefined && (!Number.isSafeInteger(options.windowMs) || options.windowMs<250 || options.windowMs>15*60_000)) throw Error("twin_window_invalid");
   }
-  async searchGroups(identity:TwinIdentity,query:string,signal:AbortSignal) {
+  private readonly historySchemas=new Set<string>();
+  async history(window:TwinCatchupWindow,signal:AbortSignal,batch?:import('./history-batch.ts').TwinHistoryBatch) {
+    const instanceWindow=batch?window as import('./instance-catchup-store.ts').TwinInstanceCatchupWindow:null;
+    const cursors=instanceWindow?this.store.twinInstanceCatchup():this.store.digitalTwins().selfCatchup(),identity=window.identity;
+    const queryWindow=batch?{...window,from:batch.from,to:batch.to}:window;
+    let stage="authority";
+    try {
+    cursors.assertCurrent(window);stage="probe";
+    const outcome=await this.managed.probeDetailed(identity,signal);if(!outcome.ok)throw new TwinContractFailure(outcome.failure);
+    cursors.assertCurrent(window);if(signal.aborted)throw Error("catchup_cancelled");stage="self";
+    const self=await this.managed.resolveSelf(identity,signal);if(!self)throw Error("self_identity_unverified");
+    cursors.assertCurrent(window);if(signal.aborted)throw Error("catchup_cancelled");
+    const account=this.store.currentBinding(identity.ownerAccountId,"dws",identity.generation);
+    if(!account.identity || account.identity.organizationId!==identity.organizationId || account.identity.subjectId!==identity.subjectId)throw Error("twin_identity_invalid");
+    stage="schema";
+    const schemaClaim=instanceWindow?this.store.claimTwinInstanceHistory(instanceWindow,queryWindow.from,queryWindow.to,'schema'):this.store.claimTwinHistory(window,"schema");
+    try {
+      const capture=this.store.claimPluginResources(schemaClaim);if(!capture?.commandsReady || !this.managed.selfMatchesSelection(identity,capture.selection,self))throw Error("twin_contract_unavailable");
+      const key=JSON.stringify([identity,capture.selection]);
+      if(!this.historySchemas.has(key)){
+       const launch=await this.managed.host.prepare({userId:identity.ownerAccountId,pluginId:"dws",generation:identity.generation,claim:schemaClaim,selection:capture.selection,config:{...capture.config},identity:account.identity,purpose:"twin_history",signal,deadline:Date.now()+5000,argv:["schema","--cli-path","chat +chat-messages","--compact"]});
+       const result=await this.managed.host.runPrepared(launch,()=>this.store.armTwinHistory(schemaClaim,identity.generation),undefined,131072);
+       if(result.cleanup!=="confirmed"||result.authority!=="valid"||result.processStatus!=="completed"||result.returncode!==0||result.truncated||!acceptsHistorySchema(result.stdout))throw Error("twin_contract_unavailable");
+       this.historySchemas.add(key);
+      }
+    }finally{try{this.store.releaseClaim(schemaClaim);}catch{/* Keep uncertain closure occupied. */}}
+    stage="claim";cursors.assertCurrent(window);if(signal.aborted)throw Error("catchup_cancelled");
+    const claim=instanceWindow?this.store.claimTwinInstanceHistory(instanceWindow,queryWindow.from,queryWindow.to):this.store.claimTwinHistory(window);
+    try {
+      const capture=this.store.claimPluginResources(claim);if(!capture?.commandsReady || !this.managed.selfMatchesSelection(identity,capture.selection,self))throw Error("twin_contract_unavailable");
+      stage="process";
+      const launch=await this.managed.host.prepare({userId:identity.ownerAccountId,pluginId:"dws",generation:identity.generation,claim,selection:capture.selection,config:{...capture.config},identity:account.identity,purpose:"twin_history",signal,deadline:Date.now()+30000,argv:historyArgv(queryWindow)});
+      const result=await this.managed.host.runPrepared(launch,()=>this.store.armTwinHistory(claim,identity.generation),undefined,1048576);
+      if(result.cleanup!=="confirmed" || result.authority!=="valid" || result.truncated || result.returncode===null || !["completed","failed"].includes(result.processStatus))throw Error("catchup_unavailable");
+      stage="parser";cursors.assertCurrent(window);return {...parseTwinHistory(result.stdout,result.returncode,queryWindow,self),self};
+    }finally{try{this.store.releaseClaim(claim);}catch{/* Uncertain process closure retains the claim. */}}
+    }catch(error){
+      const reason=error instanceof Error&&["dws_history_incomplete","dws_history_unsupported","self_identity_unverified","twin_contract_unavailable","catchup_cancelled"].includes(error.message)?error.message:"catchup_unavailable";
+      log("warn","digital-twin","catchup_failed",{stage,reason,kind:window.kind});throw error;
+    }
+  }
+  async historyBatch(batch:import('./history-batch.ts').TwinHistoryBatch,signal:AbortSignal) {
+    const anchor=batch.members.find(w=>w.from<=batch.from&&w.to>=batch.to&&this.store.twinInstanceCatchup().current(w));
+    if(!anchor || JSON.stringify(anchor.identity)!==JSON.stringify(batch.identity) || anchor.conversationId!==batch.conversationId)throw Error('catchup_unavailable');
+    // history() returns only after parseTwinHistory has proved complete pagination.
+    return {...await this.history(anchor,signal,batch),complete:true as const};
+  }
+  async searchGroups(identity:TwinIdentity,query:string,signal:AbortSignal,twinId?:string) {
     const outcome=await this.managed.probeDetailed(identity,signal);
     if(!outcome.ok) throw new TwinContractFailure(outcome.failure);
     const account=this.store.currentBinding(identity.ownerAccountId,"dws",identity.generation);
     if(!account.identity || account.identity.organizationId!==identity.organizationId || account.identity.subjectId!==identity.subjectId) throw Error("twin_identity_invalid");
-    const claim=this.store.claimTwinSearch(identity.ownerAccountId,identity.generation,query);
+    const claim=this.store.claimTwinSearch(identity.ownerAccountId,identity.generation,query,twinId);
     try {
       const capture=this.store.claimPluginResources(claim); if(!capture?.commandsReady) throw Error("twin_contract_unavailable");
       const argv=["chat","+chat-search","--query",query,"--page-all","--page-limit","10","-f","json"];
@@ -72,8 +122,12 @@ export class ManagedTwinDwsPort implements TwinDwsPort {
         if(outcome.publicError==="STREAM_OUTPUT_SATURATED") saturated=true;
         if(!combined.aborted && outcome.processStatus==="timeout") windowElapsed=true;
         else if(!combined.aborted && !saturated && (outcome.processStatus!=="completed" || outcome.returncode!==0))
-          failure??=parseDwsSubscriptionError(outcome.stderr,Date.now())??{type:"error",reason:"stream_error_unrecognized",retryable:false};
-      } catch {if(!combined.aborted)failure??={type:"error",reason:"stream_error_unrecognized",retryable:false};}
+          {
+          const error=classifyDwsStreamFailure(outcome);
+          log("warn","digital-twin","stream_exited",{event_key:slot.key,reason:error.reason,process_status:outcome.processStatus,returncode:outcome.returncode,authority:outcome.authority,cleanup:outcome.cleanup,public_error:outcome.publicError,ready:slot.ready});
+          failure??=error;
+        }
+      } catch {if(!combined.aborted){log("warn","digital-twin","stream_launch_failed",{event_key:slot.key,ready:slot.ready});failure??={type:"error",reason:"stream_launch_failed"};}}
       finally {slot.closed=true;completed++;push({done:true});local.abort();notify();}
     });
     try {
@@ -122,26 +176,35 @@ export class ManagedTwinDwsPort implements TwinDwsPort {
     try {
       const account=this.store.currentBinding(frozen.identity.ownerAccountId,"dws",frozen.identity.generation);
       if(!account.identity || account.identity.organizationId!==frozen.identity.organizationId || account.identity.subjectId!==frozen.identity.subjectId) return {status:"failed",reason:"twin_identity_invalid"};
-      try {claim=this.store.claimTwinSend(frozen.identity.ownerAccountId,frozen.identity.generation,frozen.input,authorized);}
+      try {const draft=this.store.digitalTwins().deliveryDraft(frozen.input.idempotencyKey);claim=this.store.claimTwinSend(frozen.identity.ownerAccountId,frozen.identity.generation,frozen.input,authorized,draft?.authority.version===2?draft.authority.twinId:undefined);}
       catch(error) {if(error instanceof TwinSendBusyError) return {status:"not_started_busy"};throw error;}
       const capture=this.store.claimPluginResources(claim); if(!capture?.commandsReady) return {status:"failed",reason:"twin_contract_unavailable"};
       const argv=["chat","+messages-reply","--group",frozen.input.conversationId,"--message-id",frozen.input.replyToMessageId,"--content",frozen.input.text,"--idempotency-key",frozen.input.idempotencyKey];
       const launch=await this.managed.host.prepare({userId:frozen.identity.ownerAccountId,pluginId:"dws",generation:frozen.identity.generation,claim,selection:capture.selection,config:{...capture.config},identity:account.identity,purpose:"twin_send",signal,deadline:Date.now()+30_000,argv});
       const result=await this.managed.host.runPrepared(launch,()=>{const intent=this.store.armTwinSend(claim!,frozen.identity.generation);armed=true;return intent;},undefined,1_048_576);
-      if(result.cleanup!=="confirmed" || result.authority!=="valid" || result.truncated || result.processStatus!=="completed" || result.returncode!==0) return {status:"unknown",reason:"delivery_unconfirmed"};
+      const unconfirmed=(stage:string,details:Record<string,unknown>={})=>{
+        log('warn','digital-twin','send_unconfirmed',{stage,draft_id:frozen.input.idempotencyKey,process_status:result.processStatus,returncode:result.returncode,cleanup:result.cleanup,authority:result.authority,truncated:result.truncated,public_error:result.publicError,stdout_bytes:Buffer.byteLength(result.stdout),stderr_bytes:Buffer.byteLength(result.stderr),confirmation_error:/confirmation|required.*yes/i.test(result.stderr),authentication_error:/unauthorized|authentication|token.*expired/i.test(result.stderr),...details});
+        return {status:'unknown' as const,reason:'delivery_unconfirmed'};
+      };
+      if(result.cleanup!=="confirmed" || result.authority!=="valid" || result.truncated || result.processStatus!=="completed" || result.returncode!==0) return unconfirmed('process');
       try {
         const receipt=JSON.parse(result.stdout);
-        if(receipt?.contractVersion!=="im.message-reply.v1" || receipt?.conversationId!==frozen.input.conversationId || receipt?.referencedMessage?.messageId!==frozen.input.replyToMessageId || receipt?.referencedMessage?.senderOpenDingTalkId!==frozen.input.expectedSenderId || receipt?.idempotencyKey!==frozen.input.idempotencyKey || receipt?.dryRun===true) return {status:"unknown",reason:"delivery_unconfirmed"};
+        const summary={contract_matches:receipt?.contractVersion==='im.message-reply.v1',conversation_matches:receipt?.conversationId===frozen.input.conversationId,message_matches:receipt?.referencedMessage?.messageId===frozen.input.replyToMessageId,sender_matches:receipt?.referencedMessage?.senderOpenDingTalkId===frozen.input.expectedSenderId,key_matches:receipt?.idempotencyKey===frozen.input.idempotencyKey,dry_run:receipt?.dryRun===true,delivery_status_known:receipt?.deliveryStatusKnown===true,delivery_accepted:receipt?.deliveryStatus==='accepted'};
+        if(receipt?.contractVersion!=="im.message-reply.v1" || receipt?.conversationId!==frozen.input.conversationId || receipt?.referencedMessage?.messageId!==frozen.input.replyToMessageId || receipt?.referencedMessage?.senderOpenDingTalkId!==frozen.input.expectedSenderId || receipt?.idempotencyKey!==frozen.input.idempotencyKey || receipt?.dryRun===true) return unconfirmed('receipt',summary);
         if(receipt.deliveryStatusKnown===true && receipt.deliveryStatus==="accepted") {
           if(receipt.messageId===undefined) return {status:"accepted"};
           if(typeof receipt.messageId==="string" && receipt.messageId.length>0 && receipt.messageId.length<=512) return {status:"accepted",messageId:receipt.messageId};
-          return {status:"unknown",reason:"delivery_unconfirmed"};
+          return unconfirmed('message_id',summary);
         }
         // The pinned shortcut projects an unconstrained lower-layer status; it
         // does not define which values prove delivery or rejection.
-      } catch { /* A malformed response does not establish the delivery outcome. */ }
-      return {status:"unknown",reason:"delivery_unconfirmed"};
-    } catch {return armed?{status:"unknown",reason:"delivery_unconfirmed"}:{status:"failed",reason:"twin_send_not_authorized"};}
+        return unconfirmed('delivery_status',summary);
+      } catch { return unconfirmed('json'); }
+    } catch(error) {
+      const known=['CONFLICT','INVALID_INPUT','NOT_READY','CANCELLED','plugin_launch_cancelled','plugin_launch_refused','plugin_launch_invalid','plugin_launch_plan_invalid'];
+      log('warn','digital-twin','send_exception',{draft_id:frozen.input.idempotencyKey,armed,code:error instanceof Error&&known.includes(error.message)?error.message:'unclassified'});
+      return armed?{status:"unknown",reason:"delivery_unconfirmed"}:{status:"failed",reason:"twin_send_not_authorized"};
+    }
     finally {if(claim)try {this.store.releaseClaim(claim);} catch {/* Uncertain closure remains occupied. */}}
   }
 }
@@ -152,6 +215,7 @@ export function createManagedTwinListener(store:PersonalControlStore,managed:Ret
   let self:string|null=null;
   const port=new ManagedTwinDwsPort(store,managed,undefined,(identity,selection)=>self!==null && managed.selfMatchesSelection(identity,selection,self),options);
   return new TwinListener(store.digitalTwins(),port,owner,{verifiedSelf:async(identity,signal)=>(self=await managed.resolveSelf(identity,signal)),isKnownSent,
+    acceptSelfMessage:(identity,conversationId,messageId)=>{const twins=store.digitalTwins(),group=twins.listCurrentGroups(identity.ownerAccountId).find(g=>g.conversationId===conversationId&&JSON.stringify(g.identity)===JSON.stringify(identity));return !!group&&twins.selfCatchup().acceptsSelfMessage(group.id,messageId);},
     agentRevision: (id, agentId) => options.agents?.list(id).find(agent => agent.ownerAccountId === id && agent.agentId === agentId)?.revision ?? null,
     ...(options.observeOwnerReply ? {observeOwnerReply:options.observeOwnerReply} : {}) });
 }

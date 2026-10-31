@@ -1,3 +1,5 @@
+import {TwinStartupTimeout} from "./startup-failure.ts";
+import { log } from "../../../observability/logger.ts";
 import { PluginCommandHost, type PluginCommandRequest } from "../../../plugins/command-host.ts";
 import type { PluginResourceSelection } from "../../../plugins/model.ts";
 import { PluginRegistry } from "../../../plugins/registry.ts";
@@ -6,7 +8,7 @@ import type { TwinIdentity } from "./model.ts";
 import { DWS_CONTRACT_PROBES } from "./contract-probes.ts";
 
 /** Why the fixed public contract could not be established. Coarse causes only; no probe output escapes. */
-export type TwinProbeFailure = "twin_probe_cancelled" | "twin_probe_not_connected" | "twin_probe_commands_not_ready" | "twin_probe_claim_busy" | "twin_probe_claim_failed" | "twin_probe_execution_failed" | "twin_probe_authority_invalid" | "twin_probe_version_mismatch" | "twin_probe_schema_mismatch";
+export type TwinProbeFailure = "twin_probe_cancelled" | "twin_probe_not_connected" | "twin_probe_commands_not_ready" | "twin_probe_claim_busy" | "twin_probe_claim_failed" | "twin_probe_execution_failed" | "twin_probe_timeout" | "twin_probe_authority_invalid" | "twin_probe_version_mismatch" | "twin_probe_schema_mismatch";
 export type TwinProbeOutcome = {ok:true} | {ok:false;failure:TwinProbeFailure};
 
 function cacheKey(selection: PluginResourceSelection, user: string, generation: number | null, organization: string | null | undefined, subject: string | undefined): string {
@@ -61,7 +63,8 @@ export function createManagedDwsContractHost(store: PersonalControlStore) {
   const selfCache=new Map<string,string>();
   const host=new PluginCommandHost(store,{verifyTwinContract:(selection,request:PluginCommandRequest)=>verified.has(cacheKey(selection,request.userId,request.generation,request.identity?.organizationId,request.identity?.subjectId))});
   async function probeDetailed(identity:TwinIdentity, signal:AbortSignal, options:{reportBusy?:boolean}={}):Promise<TwinProbeOutcome> {
-    const failed=(failure:TwinProbeFailure):TwinProbeOutcome=>({ok:false,failure});
+    let probeIndex:number|null=null;
+    const failed=(failure:TwinProbeFailure,diagnostic:Record<string,string|number|boolean|null>={}):TwinProbeOutcome=>{log("warn","digital-twin","contract_probe_failed",{reason:failure,probeIndex,...diagnostic});return {ok:false,failure};};
     if(signal.aborted) return failed("twin_probe_cancelled");
     let claim: ReturnType<PersonalControlStore["claimProvider"]> | undefined;
     let claimBusy:TwinSendBusyError|undefined;
@@ -80,11 +83,15 @@ export function createManagedDwsContractHost(store: PersonalControlStore) {
       const key=cacheKey(capture.selection,identity.ownerAccountId,identity.generation,identity.organizationId,identity.subjectId);
       if(verified.has(key)) return {ok:true};
       const outputs:string[]=[];
-      for(const argv of DWS_CONTRACT_PROBES) {
-        const deadline=Date.now()+5000;
+      for(const [index,argv] of DWS_CONTRACT_PROBES.entries()) {
+        probeIndex=index;
+        // Local CLI startup and credential preparation share this read-only probe budget.
+        const startedAt=Date.now(), deadline=startedAt+15_000;
         const launch=await host.prepare({userId:identity.ownerAccountId,pluginId:"dws",generation:identity.generation,claim,selection:capture.selection,config:{...capture.config},identity:account.identity,purpose:"health",signal,deadline,argv});
+        const preparedAt=Date.now();
         const result=await host.runPrepared(launch,()=>store.armHealth(claim!,identity.generation),undefined,128*1024);
-        if(result.cleanup!=="confirmed" || result.processStatus!=="completed" || result.returncode!==0 || result.truncated) return failed("twin_probe_execution_failed");
+        if(result.cleanup==="confirmed"&&result.authority==="valid"&&result.processStatus==="timeout")return failed("twin_probe_timeout",{cleanup:result.cleanup,processStatus:result.processStatus,returncode:result.returncode,authority:result.authority,prepareMs:preparedAt-startedAt,elapsedMs:Date.now()-startedAt});
+        if(result.cleanup!=="confirmed" || result.processStatus!=="completed" || result.returncode!==0 || result.truncated) return failed("twin_probe_execution_failed",{cleanup:result.cleanup,processStatus:result.processStatus,returncode:result.returncode,truncated:result.truncated,authority:result.authority,prepareMs:preparedAt-startedAt,elapsedMs:Date.now()-startedAt});
         if(result.authority!=="valid") return failed("twin_probe_authority_invalid");
         outputs.push(result.stdout);
       }
@@ -104,7 +111,7 @@ export function createManagedDwsContractHost(store: PersonalControlStore) {
     return (await probeDetailed(identity,signal,options)).ok;
   }
   async function resolveSelf(identity:TwinIdentity,signal:AbortSignal):Promise<string|null> {
-    if(!await probe(identity,signal)) return null;
+    const outcome=await probeDetailed(identity,signal);if(!outcome.ok){if(outcome.failure==="twin_probe_timeout")throw new TwinStartupTimeout();return null;}
     let claim:ReturnType<PersonalControlStore["claimProvider"]>|undefined;
     try {
       const account=store.currentBinding(identity.ownerAccountId,"dws",identity.generation);
@@ -117,11 +124,12 @@ export function createManagedDwsContractHost(store: PersonalControlStore) {
       const argv=["contact","user","search","--query",identity.subjectId,"--format","json"];
       const launch=await host.prepare({userId:identity.ownerAccountId,pluginId:"dws",generation:identity.generation,claim,selection:capture.selection,config:{...capture.config},identity:account.identity,purpose:"twin_self",signal,deadline:Date.now()+10_000,argv});
       const result=await host.runPrepared(launch,()=>store.armTwinSearch(claim!,identity.generation),undefined,1_048_576);
-      if(result.cleanup!=="confirmed" || result.authority!=="valid" || result.truncated || result.processStatus!=="completed" || result.returncode!==0) return null;
+      if(result.cleanup==="confirmed"&&result.authority==="valid"&&result.processStatus==="timeout")throw new TwinStartupTimeout();
+      if(result.cleanup!=="confirmed" || result.authority!=="valid" || result.truncated || result.processStatus!=="completed" || result.returncode!==0){log("warn","digital-twin","self_probe_failed",{cleanup:result.cleanup,authority:result.authority,processStatus:result.processStatus,returncode:result.returncode,truncated:result.truncated});return null;}
       const openId=parseSelfOpenId(result.stdout,identity.subjectId);
       if(openId) selfCache.set(key,openId);
       return openId;
-    } catch {return null;}
+    } catch(error) {if(error instanceof TwinStartupTimeout)throw error;log("warn","digital-twin","self_probe_failed",{reason:"self_claim_or_prepare_unavailable"});return null;}
     finally {if(claim) try {store.releaseClaim(claim);} catch {throw Error("cleanup_pending");}}
   }
   function selfMatchesSelection(identity:TwinIdentity,selection:PluginResourceSelection,openId:string):boolean {

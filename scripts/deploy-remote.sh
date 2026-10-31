@@ -11,6 +11,10 @@ REMOTE_AERIE_BIN="${VOXLOOM_REMOTE_AERIE_BIN:-/home/flymj/bin/aerie}"
 REMOTE_DATA_DIR="${VOXLOOM_REMOTE_DATA_DIR:-/home/flymj/.voxloom/data}"
 REMOTE_TMPDIR="${VOXLOOM_REMOTE_TMPDIR:-/home/flymj/tmp}"
 BUN_VERSION="${VOXLOOM_BUILD_BUN_VERSION:-1.3.14}"
+# Use an independent clean checkout through VOXLOOM_REMOTE_AERIE_DIR when the
+# operator checkout has untracked work. Never clean/reset that checkout.
+PIN_AERIE="${VOXLOOM_DEPLOY_AERIE_REVISION:-f2addee3b288f39742c8dff104e541ed4d1e9413}"
+REQUIRED_RUNTIME="${VOXLOOM_DEPLOY_RUNTIME_REVISION:-210c6e651b5a6304cb2930c5a3cdaeba5cccb958}"
 SSH_OPTS="-o ConnectTimeout=15 -o ControlPath=none -o ServerAliveInterval=10"
 
 info() { printf '\033[1;34m[deploy]\033[0m %s\n' "$*"; }
@@ -41,6 +45,7 @@ if test "${PIN_RUNTIME}" != "${verified_runtime_before}"; then
   echo "Runtime moved during verify (${verified_runtime_before} -> ${PIN_RUNTIME}); re-run the deploy" >&2
   exit 1
 fi
+test "${PIN_RUNTIME}" = "${REQUIRED_RUNTIME}" || { echo "Runtime does not match release pin" >&2; exit 1; }
 info "verified revisions — voxloom ${PIN_VOXLOOM} runtime ${PIN_RUNTIME}"
 
 info "step 2/7 — KnowLoom contract preflight on the target"
@@ -68,18 +73,15 @@ deploy_voxloom="${PIN_VOXLOOM}"
 deploy_runtime="${PIN_RUNTIME}"
 remote_voxloom_head="$(ssh ${SSH_OPTS} "${REMOTE_USER}@${REMOTE_HOST}" "git -C '${REMOTE_DIR}' fetch --quiet origin && git -C '${REMOTE_DIR}' rev-parse '@{upstream}'")"
 remote_runtime_head="$(ssh ${SSH_OPTS} "${REMOTE_USER}@${REMOTE_HOST}" "git -C '${REMOTE_RUNTIME_DIR}' fetch --quiet origin && git -C '${REMOTE_RUNTIME_DIR}' rev-parse '@{upstream}'")"
+remote_aerie_head="$(ssh ${SSH_OPTS} "${REMOTE_USER}@${REMOTE_HOST}" "git -C '${REMOTE_AERIE_DIR}' fetch --quiet origin && git -C '${REMOTE_AERIE_DIR}' rev-parse '@{upstream}'")"
+test "${remote_aerie_head}" = "${PIN_AERIE}" || { echo "Aerie target differs from release pin ${PIN_AERIE}: ${remote_aerie_head}" >&2; exit 1; }
 drift=""
 test "${remote_voxloom_head}" = "${PIN_VOXLOOM}" || drift="${drift}  voxloom: verified ${PIN_VOXLOOM}, target would build ${remote_voxloom_head}\n"
 test "${remote_runtime_head}" = "${PIN_RUNTIME}" || drift="${drift}  runtime: verified ${PIN_RUNTIME}, target would build ${remote_runtime_head}\n"
 if test -n "${drift}"; then
-  if test "${VOXLOOM_DEPLOY_ALLOW_DRIFT:-0}" != 1; then
-    printf 'the target is not at the revisions this run verified:\n%b' "${drift}" >&2
-    echo "re-run the deploy so step 1 covers what the target will build, or set VOXLOOM_DEPLOY_ALLOW_DRIFT=1 to ship it unverified" >&2
-    exit 1
-  fi
-  deploy_voxloom="${remote_voxloom_head}"
-  deploy_runtime="${remote_runtime_head}"
-  printf '[deploy] WARNING: shipping revisions this run never verified\n%b' "${drift}" >&2
+  printf 'the target is not at the revisions this run verified:\n%b' "${drift}" >&2
+  echo "re-run the deploy; revision drift cannot be overridden" >&2
+  exit 1
 fi
 
 info "step 4/7 — build the candidate at voxloom ${deploy_voxloom} / runtime ${deploy_runtime}"
@@ -98,7 +100,7 @@ done
 actual_voxloom="\$(git -C "${REMOTE_DIR}" rev-parse HEAD)"
 actual_runtime="\$(git -C "${REMOTE_RUNTIME_DIR}" rev-parse HEAD)"
 built_aerie="\$(git -C "${REMOTE_AERIE_DIR}" rev-parse HEAD)"
-if test "\$actual_voxloom" != "${deploy_voxloom}" || test "\$actual_runtime" != "${deploy_runtime}"; then
+if test "\$actual_voxloom" != "${deploy_voxloom}" || test "\$actual_runtime" != "${deploy_runtime}" || test "\$built_aerie" != "${PIN_AERIE}"; then
   echo "the target advanced while this deploy was running" >&2
   echo "  intended voxloom ${deploy_voxloom} runtime ${deploy_runtime}" >&2
   echo "  actual   voxloom \$actual_voxloom runtime \$actual_runtime" >&2
@@ -139,14 +141,47 @@ services_stopped=0
 binary_replaced=0
 aerie_replaced=0
 backup_complete=0
+control_upgrade_started=0
+# Capture enablement and activity independently: disabled-but-running is valid.
+units=(voxloom.service voxloom-console.service voxloom-local-executor.service)
+declare -A unit_enabled unit_active
+for unit in "\${units[@]}"; do
+  unit_enabled[\$unit]="\$(systemctl --user show "\$unit" -p UnitFileState --value)"
+  unit_active[\$unit]="\$(systemctl --user is-active "\$unit" || true)"
+  case "\${unit_enabled[\$unit]}" in enabled|enabled-runtime|disabled|masked|masked-runtime) ;; *) echo "unsupported unit enablement: \$unit" >&2; exit 1 ;; esac
+done
+restore_units() {
+  for unit in "\${units[@]}"; do
+    case "\${unit_enabled[\$unit]}" in
+      enabled) systemctl --user enable "\$unit" ;;
+      enabled-runtime) systemctl --user enable --runtime "\$unit" ;;
+      masked)
+        if test "\${unit_active[\$unit]}" = active; then
+          systemctl --user unmask "\$unit"
+          systemctl --user start "\$unit"
+        fi
+        systemctl --user mask "\$unit"; continue ;;
+      masked-runtime)
+        if test "\${unit_active[\$unit]}" = active; then
+          systemctl --user unmask --runtime "\$unit"
+          systemctl --user start "\$unit"
+        fi
+        systemctl --user mask --runtime "\$unit"; continue ;;
+    esac
+    if test "\${unit_active[\$unit]}" = active; then systemctl --user start "\$unit"; fi
+  done
+}
 rollback_on_failure() {
   status="\$?"
   trap - EXIT
   rm -f "${REMOTE_BIN}.next"
   rm -f "${REMOTE_AERIE_BIN}.next"
   if test "\$status" -ne 0; then
+    if test "\$control_upgrade_started" -eq 1; then
+      systemctl --user disable --now "\${units[@]}" || { echo "cannot stop upgraded readers; manual recovery required" >&2; exit "\$status"; }
+    fi
     if test "\$binary_replaced" -eq 1 || test "\$aerie_replaced" -eq 1; then
-      systemctl --user stop voxloom-console.service voxloom.service || true
+      systemctl --user stop voxloom-console.service voxloom.service voxloom-local-executor.service || true
     fi
     if test "\$binary_replaced" -eq 1 && test -e "${REMOTE_BIN}.previous"; then
       cp -a "${REMOTE_BIN}.previous" "${REMOTE_BIN}"
@@ -222,8 +257,12 @@ rollback_on_failure() {
         done < <(find "\$backup_dir/chat-sandboxes/users" -type f -name 'registry.sqlite*' -print0)
       fi
     fi
-    if test "\$services_stopped" -eq 1; then
-      systemctl --user start voxloom.service voxloom-console.service || true
+    if test "\$services_stopped" -eq 1 && test "\$control_upgrade_started" -eq 0; then
+      restore_units || true
+    elif test "\$control_upgrade_started" -eq 1; then
+      # Never automatically undo quarantine revocation. The complete control
+      # snapshot is for reviewed recovery only; old binaries stay stopped.
+      echo "control upgrade attempted; services remain disabled. Review \$backup_dir/control and quarantine receipts before recovery" >&2
     fi
   fi
   exit "\$status"
@@ -240,8 +279,9 @@ for unit in voxloom.service voxloom-console.service; do
 done
 test ! -e "${REMOTE_BIN}" || cp -a "${REMOTE_BIN}" "${REMOTE_BIN}.previous"
 test ! -e "${REMOTE_AERIE_BIN}" || cp -a "${REMOTE_AERIE_BIN}" "${REMOTE_AERIE_BIN}.previous"
-systemctl --user stop voxloom-console.service voxloom.service
 services_stopped=1
+systemctl --user stop voxloom-console.service voxloom.service voxloom-local-executor.service
+systemctl --user disable --now "\${units[@]}"
 test "\$(systemctl --user is-active voxloom.service || true)" != active
 test "\$(systemctl --user is-active voxloom-console.service || true)" != active
 registry_continuity_before="\$(cd "${REMOTE_DIR}" && bunx bun@${BUN_VERSION} scripts/registry-continuity.ts "${REMOTE_DATA_DIR}/registry.sqlite")"
@@ -278,7 +318,14 @@ if test -d "${REMOTE_DATA_DIR}/chat-sandboxes/users"; then
     cp -a "\$sandbox_db" "\$target_dir/"
   done < <(find "${REMOTE_DATA_DIR}/chat-sandboxes/users" -type f -name 'registry.sqlite*' -print0)
 fi
+# personal-tools.sqlite and every sidecar/receipt must survive rollback review.
+if test -d "${REMOTE_DATA_DIR}/control"; then cp -a "${REMOTE_DATA_DIR}/control" "\$backup_dir/control"; fi
 backup_complete=1
+# Later candidate commands may initialize control even on a fresh installation.
+control_upgrade_started=1
+if test -f "${REMOTE_DATA_DIR}/control/personal-tools.sqlite"; then
+  "${REMOTE_BIN}.next" --data-dir "${REMOTE_DATA_DIR}" personal twin-upgrade
+fi
 repair_report="\$(cd "${REMOTE_DIR}" && bunx bun@${BUN_VERSION} scripts/coding-projection-repair.ts --data-dir "${REMOTE_DATA_DIR}" --json)"
 printf '%s' "\$repair_report" | bunx bun@${BUN_VERSION} -e '
   const report = JSON.parse(await Bun.stdin.text());
@@ -324,21 +371,21 @@ mv -f "${REMOTE_BIN}.next" "${REMOTE_BIN}"
 binary_replaced=1
 mv -f "${REMOTE_AERIE_BIN}.next" "${REMOTE_AERIE_BIN}"
 aerie_replaced=1
-systemctl --user start voxloom.service voxloom-console.service
+restore_units
 for attempt in \$(seq 1 30); do
-  service_state="\$(systemctl --user is-active voxloom.service || true)"
-  console_state="\$(systemctl --user is-active voxloom-console.service || true)"
-  if test "\$service_state" = active && test "\$console_state" = active; then
-    break
-  fi
-  if test "\$service_state" = failed || test "\$console_state" = failed; then
-    echo "VoxLoom service startup failed" >&2
-    exit 1
-  fi
+  all_started=1
+  for unit in "\${units[@]}"; do
+    test "\${unit_active[\$unit]}" = active || continue
+    state="\$(systemctl --user is-active "\$unit" || true)"
+    test "\$state" = active || all_started=0
+    if test "\$state" = failed; then echo "VoxLoom service startup failed: \$unit" >&2; exit 1; fi
+  done
+  test "\$all_started" -eq 0 || break
   sleep 1
 done
-systemctl --user is-active --quiet voxloom.service
-systemctl --user is-active --quiet voxloom-console.service
+for unit in "\${units[@]}"; do
+  if test "\${unit_active[\$unit]}" = active; then systemctl --user is-active --quiet "\$unit"; fi
+done
 (cd "${REMOTE_DIR}" && bunx bun@${BUN_VERSION} scripts/registry-continuity.ts "${REMOTE_DATA_DIR}/registry.sqlite" "\$registry_continuity_before")
 services_stopped=0
 trap - EXIT
@@ -388,6 +435,7 @@ printf '%s' "\$report" | EXPECTED_VOXLOOM="\$expected_voxloom" EXPECTED_RUNTIME=
 '
 registry_identity=""
 for unit in voxloom.service voxloom-console.service; do
+  systemctl --user is-active --quiet "\$unit" || continue
   current=""
   for attempt in \$(seq 1 30); do
     pid="\$(systemctl --user show "\$unit" -p MainPID --value)"
@@ -408,12 +456,13 @@ for unit in voxloom.service voxloom-console.service; do
   }
 done
 disk_identity="\$(stat -Lc '%d:%i' "${REMOTE_DATA_DIR}/registry.sqlite")"
-test "\$disk_identity" = "\$registry_identity"
+test -z "\$registry_identity" || test "\$disk_identity" = "\$registry_identity"
 EOF
 
 info "step 7/7 — process health"
 ssh ${SSH_OPTS} "${REMOTE_USER}@${REMOTE_HOST}" "systemctl --user --no-pager --full status voxloom.service voxloom-console.service | sed -n '1,32p'"
 
 deployed_aerie="$(ssh ${SSH_OPTS} "${REMOTE_USER}@${REMOTE_HOST}" "git -C '${REMOTE_AERIE_DIR}' rev-parse HEAD")"
+test "${deployed_aerie}" = "${PIN_AERIE}" || { echo "Aerie changed after build" >&2; exit 1; }
 info "done. console: http://${REMOTE_HOST}:47821/"
 info "deployed — voxloom ${deploy_voxloom} runtime ${deploy_runtime} aerie ${deployed_aerie}"

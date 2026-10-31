@@ -5,7 +5,7 @@ import { responseError } from "../../src/admin/console/client/core/errors.ts";
 const base = "/api/auth/v1/personal-digital-twin";
 test("each group clearly requests optional access to the owner's work environment", async () => {
   const id = "aaaaaaaa-1111-4111-8111-111111111111";
-  const group = { id, name: "团队", enabled: false, replyMode: "approval", hostExecutionAuthorized: false, triggerAliases: [], revision: 1, share: { skills: [], plugins: [], mcp: [] } };
+  const group = { id, name: "团队", enabled: false, replyMode: "approval", hostExecutionAuthorized: false, selfTriggerEnabled: false, triggerAliases: [], revision: 1, share: { skills: [], plugins: [], mcp: [] } };
   const h = await featureHarness("./features/personal-account/digital-twin.ts", "createDigitalTwin", async path => {
     if (path === "/api/auth/v1/agents" || path === base + "/drafts") return [];
     if (path === base + "/config") return { agentId: "own", enabled: false, revision: 1 };
@@ -15,7 +15,7 @@ test("each group clearly requests optional access to the owner's work environmen
   });
   await h.page.refresh(); await flush();
   expect(h.byId("twin-host-access-" + id).checked).toBe(false);
-  expect(h.page.node.textContent).toContain("本人可访问的工作环境");
+  expect(h.page.node.textContent).toContain("工作环境访问");
   expect(h.page.node.textContent).toContain("可能访问其中的凭据");
   expect(h.byId("twin-aliases-" + id).value).toBe("");
   h.dispose();
@@ -34,6 +34,7 @@ test("pending delivery explains that a busy account will resume automatically", 
     throw Error("unexpected request");
   });
   await h.page.refresh(); await flush();
+  h.button("日志与诊断").click();
   expect(h.page.node.textContent).toContain("等待发送；帐号忙时将在空闲后自动继续");
   expect(h.page.node.textContent).toContain("发送中或状态待确认");
   h.dispose();
@@ -50,6 +51,7 @@ test("search displays a single candidate without selecting it and reports accept
     throw Error("unexpected request");
   });
   await h.page.refresh(); await flush();
+  h.button("日志与诊断").click();
   expect(h.page.node.textContent).toContain("已提交发送，送达未确认");
   expect(h.page.node.textContent).toContain("监听清理未完成");
   expect(h.page.node.textContent).toContain("覆盖范围不确定");
@@ -62,7 +64,7 @@ test("search displays a single candidate without selecting it and reports accept
 });
 test("group resource expansion shows a server plan and requires a separate confirmation", async () => {
   const id = "aaaaaaaa-1111-4111-8111-111111111111", calls: string[] = [];
-  const group = { id, name: "团队", enabled: false, replyMode: "approval", hostExecutionAuthorized: false, triggerAliases: [], revision: 1, share: { skills: [], plugins: [], mcp: [] } };
+  const group = { id, name: "团队", enabled: false, replyMode: "approval", hostExecutionAuthorized: false, selfTriggerEnabled: false, triggerAliases: [], revision: 1, share: { skills: [], plugins: [], mcp: [] } };
   const h = await featureHarness("./features/personal-account/digital-twin.ts", "createDigitalTwin", async (path, options) => {
     if (path === "/api/auth/v1/agents") return [{ ownerAccountId: "user_test", agentId: "own", name: "我的 Agent", kind: "local" }];
     if (path === base + "/config") return { agentId: "own", enabled: false, revision: 1 };
@@ -74,7 +76,7 @@ test("group resource expansion shows a server plan and requires a separate confi
     if (path === base + "/groups/" + id + "/share-confirm") { calls.push("confirm"); return group; }
     throw Error("unexpected");
   });
-  await h.page.refresh(); await flush(); h.button("配置共享资源").click(); await flush();
+  await h.page.refresh(); await flush(); h.button("共享能力").click();h.button("配置共享资源").click(); await flush();
   expect(h.page.node.textContent).toContain("MCP 写工具仍需独立审批");
   h.input("twin-share-plugin-dws", "write", "change"); h.button("预览共享").click(); await flush();
   expect(calls).toEqual(["plan"]); expect(h.page.node.textContent).toContain("插件 钉钉 · write");
@@ -95,4 +97,139 @@ test("a search contract failure is shown beside the search box and keeps the typ
   expect(h.byId("twin-search").value).toBe("团队");
   expect(h.page.node.textContent).not.toContain("操作未确认，请重新读取并检查账号授权后再试");
   h.dispose();
+});
+test("group settings expose the owner self-trigger opt-in and send it on save", async () => {
+  const id = "aaaaaaaa-1111-4111-8111-111111111111";
+  const group = { id, name: "团队", enabled: true, replyMode: "approval", hostExecutionAuthorized: false, selfTriggerEnabled: false, triggerAliases: [], revision: 1, share: { skills: [], plugins: [], mcp: [] } };
+  const h = await featureHarness("./features/personal-account/digital-twin.ts", "createDigitalTwin", async (path, options) => {
+    if (path === "/api/auth/v1/agents") return [{ ownerAccountId: "user_test", agentId: "own", name: "我的 Agent", kind: "local" }];
+    if (path === base + "/config") return { agentId: "own", enabled: true, revision: 1 };
+    if (path === base + "/groups" && !options?.method) return [group];
+    if (path === base + "/drafts") return [];
+    if (path === base + "/status") return { state: "stopped", reason: null, coverage: null, history: [], resourceIssues: [] };
+    if (path === base + "/groups/" + id && options?.method === "PATCH") return { ...group, selfTriggerEnabled: true, revision: 2 };
+    throw Error("unexpected request " + path);
+  });
+  await h.page.refresh(); await flush();
+  expect(h.byId("twin-self-trigger-" + id).checked).toBe(false);
+  expect(h.page.node.textContent).toContain("处理本人消息");
+  h.byId("twin-self-trigger-" + id).checked = true;h.byId("twin-self-trigger-" + id).dispatch("change");
+  h.button("保存群设置").click(); await flush();
+  const saved = h.calls.find(call => call.path === base + "/groups/" + id && call.options?.method === "PATCH");
+  expect(saved?.options?.body).toMatchObject({ expectedRevision: 1, selfTriggerEnabled: true });
+  h.dispose();
+});
+test('local subscription readiness does not claim cloud delivery and opted-in groups show catchup progress',async()=>{
+ const id='aaaaaaaa-1111-4111-8111-111111111111';const h=await featureHarness('./features/personal-account/digital-twin.ts','createDigitalTwin',async path=>{
+ if(path==='/api/auth/v1/agents'||path===base+'/drafts')return[];if(path===base+'/config')return{agentId:'own',enabled:true,revision:1};if(path===base+'/groups')return[{id,name:'团队',enabled:true,replyMode:'approval',hostExecutionAuthorized:true,selfTriggerEnabled:true,triggerAliases:[],revision:1,share:{skills:[],plugins:[],mcp:[]}}];if(path===base+'/status')return{state:'ready',reason:null,coverage:'uncertain',history:[],resourceIssues:[],catchup:[{groupId:id,state:'active',reason:null,through:1793420000000}],lastEventAt:null};throw Error('unexpected');});
+ await h.page.refresh();await flush();expect(h.page.node.textContent).toContain('本地订阅就绪');h.button('日志与诊断').click();expect(h.page.node.textContent).toContain('云端消息投递尚未确认');expect(h.page.node.textContent).toContain('补收水位');h.button('运行配置').click();expect(h.page.node.textContent).toContain('开启后每30秒检查本群的本人新消息；关闭即停止');h.dispose();
+});
+test('multiline delivered drafts do not invalidate real catchup status',async()=>{
+ const id='aaaaaaaa-1111-4111-8111-111111111111';const h=await featureHarness('./features/personal-account/digital-twin.ts','createDigitalTwin',async path=>{
+ if(path==='/api/auth/v1/agents'||path===base+'/groups')return[];if(path===base+'/config')return null;if(path===base+'/status')return{state:'ready',reason:null,coverage:'uncertain',history:[],resourceIssues:[],catchup:[]};if(path===base+'/drafts')return[{id,taskId:id,kind:'task',groupName:'团队',text:'第一行\n\n- 第二行\r\n\t缩进',digest:'a'.repeat(64),revision:1,status:'unknown'}];throw Error('unexpected');});await h.page.refresh();await flush();expect(h.page.node.textContent).toContain('本地订阅就绪');h.button('日志与诊断').click();expect(h.page.node.textContent).toContain('第一行');const detail=h.page.node.querySelector('.twin-draft-detail') as any;expect(detail).not.toBeNull();expect(detail.open).toBe(false);expect(detail.querySelector('summary')?.textContent).toBe('详情');expect(detail.textContent).toContain('第一行');expect(h.page.node.textContent).not.toContain('操作未确认');h.dispose();
+});
+
+test("unsaved group fields survive resource edits and refresh without advancing their revision", async()=>{
+ const id="aaaaaaaa-1111-4111-8111-111111111111";let revision=1;
+ const h=await featureHarness("./features/personal-account/digital-twin.ts","createDigitalTwin",async(path,options)=>{
+  if(path==="/api/auth/v1/agents"||path===base+"/drafts")return [];
+  if(path===base+"/config")return {agentId:"own",enabled:false,revision:1};
+  if(path===base+"/status")return {state:"ready",reason:null,coverage:null,history:[],resourceIssues:[]};
+  if(path===base+"/groups")return [{id,name:"团队",enabled:false,replyMode:"approval",hostExecutionAuthorized:false,selfTriggerEnabled:false,triggerAliases:[],revision,share:{skills:[],plugins:[],mcp:[]}}];
+  if(path===base+"/resources")return {skills:[],plugins:[{id:"dws",name:"钉钉"}],mcp:[]};
+  if(path===base+"/groups/"+id&&options?.method==="PATCH")throw Error("conflict");
+  throw Error("unexpected");
+ });
+ await h.page.refresh();h.input("twin-aliases-"+id,"kafe");h.input("twin-mode-"+id,"automatic","change");
+ expect(h.page.isDirty?.()).toBe(true);h.button("共享能力").click();h.button("配置共享资源").click();await flush();
+ h.input("twin-share-plugin-dws","read","change");h.button("运行配置").click();expect(h.byId("twin-aliases-"+id).value).toBe("kafe");expect(h.byId("twin-mode-"+id).value).toBe("automatic");
+ revision=2;await h.page.refresh();expect(h.byId("twin-aliases-"+id).value).toBe("kafe");
+ expect(h.page.node.textContent).toContain("此群配置已更新");h.button("保存群设置").click();await flush();
+ const patch=h.calls.find(c=>c.options?.method==="PATCH");expect(patch?.options?.body).toMatchObject({expectedRevision:1,triggerAliases:["kafe"],replyMode:"automatic"});
+ expect(h.page.isDirty?.()).toBe(true);h.dispose();
+});
+
+test("a rejected draft control character does not partially apply newer server settings",async()=>{
+ let invalid=false;const id="aaaaaaaa-1111-4111-8111-111111111111";
+ const h=await featureHarness("./features/personal-account/digital-twin.ts","createDigitalTwin",async path=>{
+  if(path==="/api/auth/v1/agents"||path===base+"/groups")return [];
+  if(path===base+"/config")return {agentId:"own",enabled:invalid,revision:invalid?2:1};
+  if(path===base+"/status")return {state:"ready",reason:null,coverage:null,history:[],resourceIssues:[]};
+  if(path===base+"/drafts")return invalid?[{id,taskId:id,kind:"task",groupName:"团队",text:"bad\u0000body",digest:"a".repeat(64),revision:1,status:"unknown"}]:[];
+  throw Error("unexpected");
+ });await h.page.refresh();invalid=true;await h.page.refresh();expect(h.byId("twin-enabled").checked).toBe(false);expect(h.page.node.textContent).toContain("操作未确认");h.dispose();
+});
+
+test("DWS setup stays on the twin page and refresh preserves unsubmitted callback input",async()=>{
+ const {plugin,session,sessionId,stepId}=await import('./support/plugin-fixtures.ts');const item=plugin('dws');item.activeAuthSessionId=sessionId;
+ const state=session('dws');state.step={kind:'browser_authorization',id:stepId,revision:1,expiresAt:Date.now()+600000,authorizationUrl:'https://example.com/auth',acceptsCallback:true};
+ const h=await featureHarness("./features/personal-account/digital-twin.ts","createDigitalTwin",async path=>{
+  if(path==='/api/auth/v1/plugins')return [item];if(path.includes('/plugin-auth-sessions/'))return state;
+  if(path==='/api/auth/v1/agents'||path===base+'/groups'||path===base+'/drafts')return [];
+  if(path===base+'/config')return null;if(path===base+'/status')return {state:'stopped',reason:null,coverage:null,history:[],resourceIssues:[]};throw Error(path);
+ });await h.page.refresh();h.button('钉钉连接').click();await flush();
+ const callback='http://127.0.0.1:12345/callback?state=synthetic&code=synthetic';h.input('plugin-auth-input',callback);
+ expect(h.page.isDirty()).toBe(true);h.button('重新读取连接').click();await flush();await h.page.refresh();
+ expect(h.byId('plugin-auth-input').value).toBe(callback);expect(h.navigations).toEqual([]);
+ h.dispose();expect(h.document.body.textContent).not.toContain(callback);
+});
+
+test("Agent setup reuses the complete editor in-page and preserves its draft during parent refresh",async()=>{
+ const {fakeAgent,fakeCatalog}=await import('./support/app-harness.ts');const agent=fakeAgent({ownerAccountId:'user_test',name:'Owner Agent'});
+ const h=await featureHarness("./features/personal-account/digital-twin.ts","createDigitalTwin",async path=>{
+  if(path==='/api/auth/v1/agents')return [{agentId:agent.agentId,ownerAccountId:'user_test',name:'Owner Agent',kind:'local'}];if(path==='/agents')return [agent];if(path==='/models')return fakeCatalog;
+  if(path===base+'/groups'||path===base+'/drafts')return [];
+  if(path===base+'/config')return {agentId:agent.agentId,enabled:true,revision:2};
+  if(path===base+'/status')return {state:'ready',reason:null,coverage:null,history:[],resourceIssues:[]};throw Error(path);
+ });await h.page.refresh();h.button('编辑 Agent').click();await flush();
+ expect(h.button('完成配置').disabled).toBe(false);h.button('完成配置').click();await flush();expect(h.page.isDirty()).toBe(false);h.button('编辑 Agent').click();await flush();h.input('field-displayName','Unsaved Agent');expect(h.page.isDirty()).toBe(true);await h.page.refresh();
+ expect(h.byId('field-displayName').value).toBe('Unsaved Agent');expect(h.navigations).toEqual([]);h.dispose();
+});
+
+test("an in-flight group save disables its existing inputs and preserves the sent revision",async()=>{
+ const {deferred}=await import('./support/feature-harness.ts');const wait=deferred<unknown>();const id="aaaaaaaa-1111-4111-8111-111111111111";
+ const group={id,name:'团队',enabled:false,replyMode:'approval',hostExecutionAuthorized:false,selfTriggerEnabled:false,triggerAliases:[],revision:7,share:{skills:[],plugins:[],mcp:[]}};
+ const h=await featureHarness('./features/personal-account/digital-twin.ts','createDigitalTwin',async(path,options)=>{
+  if(path==='/api/auth/v1/agents'||path===base+'/drafts')return [];if(path===base+'/config')return null;
+  if(path===base+'/status')return {state:'stopped',reason:null,coverage:null,history:[],resourceIssues:[]};if(path===base+'/groups')return [group];
+  if(path===base+'/groups/'+id&&options?.method==='PATCH')return wait.promise;throw Error(path);
+ });await h.page.refresh();h.input('twin-aliases-'+id,'kafe');const input=h.byId('twin-aliases-'+id);h.button('保存群设置').click();await flush();
+ expect(input.disabled).toBe(true);expect(h.byId('twin-self-trigger-'+id).disabled).toBe(true);expect(h.page.isBusy()).toBe(true);
+ wait.resolve(group);await flush();expect(h.page.isBusy()).toBe(false);expect(h.calls.find(c=>c.options?.method==='PATCH')?.options.body.expectedRevision).toBe(7);h.dispose();
+});
+
+test("missing existing Agent on reload keeps its save target and disables input while loading",async()=>{
+ const {fakeAgent,fakeCatalog}=await import('./support/app-harness.ts');const {deferred}=await import('./support/feature-harness.ts');const agent=fakeAgent({ownerAccountId:'user_test',name:'Owner Agent'});let reads=0;const wait=deferred<unknown>();
+ const h=await featureHarness('./features/personal-account/digital-twin.ts','createDigitalTwin',async(path,options)=>{
+  if(path==='/api/auth/v1/agents')return [{agentId:agent.agentId,ownerAccountId:'user_test',name:'Owner Agent',kind:'local'}];if(path==='/agents'&&!options?.method)return ++reads<=1?[agent]:wait.promise;
+  if(path==='/models')return fakeCatalog;if(path===base+'/groups'||path===base+'/drafts')return [];
+  if(path===base+'/config')return {agentId:agent.agentId,enabled:true,revision:2};if(path===base+'/status')return {state:'ready',reason:null,coverage:null,history:[],resourceIssues:[]};throw Error(path);
+ });await h.page.refresh();h.button('编辑 Agent').click();await flush();h.button('重新读取模型目录').click();await flush();
+ expect(h.byId('field-displayName').disabled||h.byId('field-displayName').ancestors().some(n=>n.tagName==='FIELDSET'&&n.disabled)).toBe(true);expect(h.button('完成配置').disabled).toBe(true);
+ wait.resolve([]);await flush();h.input('field-displayName','Rename missing');h.button('保存配置').click();await flush();
+ expect(h.calls.some(c=>c.path==='/agents'&&c.options?.method==='POST')).toBe(false);
+ expect(h.calls.find(c=>c.path==='/agents/'+agent.agentId&&c.options?.method==='PATCH')?.options.body).toMatchObject({expectedRevision:3,displayName:'Rename missing'});h.dispose();
+});
+
+test('workbench selects one group at a time and preserves drafts while switching tabs and groups',async()=>{
+ const first='aaaaaaaa-1111-4111-8111-111111111111',second='bbbbbbbb-1111-4111-8111-111111111111';
+ const h=await featureHarness('./features/personal-account/digital-twin.ts','createDigitalTwin',async path=>{
+  if(path==='/api/auth/v1/agents'||path===base+'/drafts')return [];
+  if(path===base+'/config')return {agentId:'own',enabled:true,revision:1};
+  if(path===base+'/groups')return [first,second].map((id,i)=>({id,name:'团队'+i,enabled:true,replyMode:'approval',hostExecutionAuthorized:false,selfTriggerEnabled:false,triggerAliases:[],revision:3,share:{skills:[],plugins:[],mcp:[]}}));
+  if(path===base+'/status')return {state:'ready',reason:null,coverage:null,history:[],resourceIssues:[]};throw Error(path);
+ });await h.page.refresh();h.input('twin-aliases-'+first,'new_name');
+ expect(h.page.node.querySelector('#twin-aliases-'+second)).toBeNull();h.button('共享能力').click();await flush();
+ expect(h.page.node.querySelector('#twin-aliases-'+first)).toBeNull();h.byId('twin-select-'+second).click();h.button('运行配置').click();
+ expect(h.byId('twin-aliases-'+second).value).toBe('');h.byId('twin-select-'+first).click();expect(h.byId('twin-aliases-'+first).value).toBe('new_name');expect(h.page.isDirty()).toBe(true);h.dispose();
+});
+
+test('diagnostics identify all-group scope and use owner task details for existing telemetry',async()=>{
+ const id='aaaaaaaa-1111-4111-8111-111111111111';
+ const h=await featureHarness('./features/personal-account/digital-twin.ts','createDigitalTwin',async path=>{
+  if(path==='/api/auth/v1/agents'||path===base+'/groups')return [];if(path===base+'/config')return null;
+  if(path===base+'/status')return {state:'ready',reason:null,coverage:'uncertain',lastEventAt:1000,history:[{recordedAt:2000,reason:'expired'}],resourceIssues:[{groupId:id,groupName:'另一群',reason:'changed'}]};
+  if(path===base+'/drafts')return [{id,taskId:id,kind:'task',groupName:'另一群',text:'原群答复',digest:'a'.repeat(64),revision:1,status:'sent'}];throw Error(path);
+ });await h.page.refresh();expect(h.page.node.textContent).not.toContain('原群答复');h.button('日志与诊断').click();
+ expect(h.page.node.textContent).toContain('全部绑定群');expect(h.page.node.textContent).toContain('不按当前群筛选');expect(h.page.node.textContent).toContain('最近收到云端事件');expect(h.page.node.textContent).toContain('另一群');h.button('查看执行轨迹').click();expect(h.navigations).toEqual(['#tasks/'+id+'/telemetry']);expect(h.calls.every(c=>!c.path.includes('/platform/'))).toBe(true);h.dispose();
 });

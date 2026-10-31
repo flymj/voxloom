@@ -16,7 +16,7 @@ const failedSteps = [
   step(5, "task.finished", { origin: "host", level: "error", title: "任务失败：runtime_failed", detail: { final: "failed", reason: "runtime_failed" } }),
 ];
 
-async function open(status: string, pages: (after: number) => unknown, extra: Record<string, unknown> = {}) {
+async function open(status: string, pages: (after: number) => unknown, extra: Record<string, unknown> = {}, initialTab?: "telemetry") {
   const handler = async (path: string, options?: any) => {
     if (options?.method) return undefined;
     if (path === "/api/auth/v1/agents") return [];
@@ -27,7 +27,7 @@ async function open(status: string, pages: (after: number) => unknown, extra: Re
     if (path === "/api/auth/v1/personal-tasks/" + id) return task(status, extra);
     throw new Error("unexpected " + path);
   };
-  const h = await featureHarness("./features/personal-tasks/index.ts", "createPersonalTasksPage", handler, false, [id], owner);
+  const h = await featureHarness("./features/personal-tasks/index.ts", "createPersonalTasksPage", handler, false, [id, initialTab], owner);
   await h.page.refresh(); await flush();
   return h;
 }
@@ -37,6 +37,21 @@ const traceCalls = (h: any) => h.calls.filter((c: any) => c.path.includes("/trac
 const page = (steps: unknown[], hasMore = false) => ({ taskId: id, steps, nextAfter: (steps.at(-1) as any)?.seq ?? 0, hasMore, total: steps.length });
 
 describe("执行轨迹", () => {
+  test("digital twin task DTO opens owner Telemetry without weakening source validation", async () => {
+    const request = { ...task("completed").request, source: { provider: "digital_twin", connectionScope: "private", conversationId: "twin-group", messageId: "message-id" } };
+    const h = await open("completed", () => page(failedSteps), { request, result: { text: "@kafe 补收验证成功", completedAt: Date.now() } }, "telemetry");
+    expect(h.page.node.textContent).not.toContain("个人任务读取失败");
+    await flush();
+    expect(cls(h, "telemetry-row")).toHaveLength(5);
+    expect(traceCalls(h)).toEqual(["?after=0&limit=500"]);
+    expect(h.calls.some(call => call.path.startsWith("/api/admin"))).toBe(false);
+    h.dispose();
+    const invalid = await open("completed", () => page([]), { request: { ...request, source: { ...request.source, provider: "unknown_source" } } });
+    expect(invalid.page.node.textContent).toContain("个人任务读取失败");
+    expect(traceCalls(invalid)).toEqual([]);
+    invalid.dispose();
+  });
+
   test("task telemetry uses one row per event and opens readable details and complete trace", async () => {
     const h = await open("failed", after => page(failedSteps.filter(item => item.seq > after)));
     tab(h, "Telemetry").click(); await flush();

@@ -91,7 +91,7 @@ test("resource refusal records a unique approval notice and sends only to its or
   } finally { removeBuiltinFixture(root); control.close(); rmSync(root, { recursive: true, force: true }); }
 });
 
-test("real service rejects unsafe host targets before model dispatch, including an ENV-only owner pin", async () => {
+test("real service rejects unsafe host targets before model dispatch, including an ENV owner mismatch", async () => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "twin-service-gate-")));
   const previous = process.env.VOXLOOM_NATIVE_CLI_USER_ID;
   const originalGetuid = process.getuid!, originalGeteuid = process.geteuid!;
@@ -107,7 +107,7 @@ test("real service rejects unsafe host targets before model dispatch, including 
     finally { service.close(); }
   };
   try {
-    process.env.VOXLOOM_NATIVE_CLI_USER_ID = owner;
+    delete process.env.VOXLOOM_NATIVE_CLI_USER_ID;
     await reject(make());
     process.env.VOXLOOM_NATIVE_CLI_USER_ID = "22222222-2222-4222-8222-222222222222";
     await reject(make({ nativeCliOwner: () => owner }));

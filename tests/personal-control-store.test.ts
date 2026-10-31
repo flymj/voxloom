@@ -1,3 +1,4 @@
+import {migrateOccupiedControlFixture} from './helpers/offline-control-migration.ts';
 import { installAccountTestPlugin, removeAccountTestRoot } from "./helpers/plugin-account.ts";
 import { afterEach, describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
@@ -5,9 +6,14 @@ import { createHash, randomUUID } from "node:crypto";
 import { chmodSync, linkSync, lstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { PersonalControlError, PersonalControlStore, SCHEMA_V16 } from "../src/accounts/personal-tools/control-store.ts";
+import { PersonalControlError, PersonalControlStore, SCHEMA_V16, migratePersonalControlToCurrent } from "../src/accounts/personal-tools/control-store.ts";
+import {runOfflineGateForTest} from "../src/accounts/personal-tools/digital-twin/offline-upgrade-gate.ts";
 import type { PersonalAdmissionInput, PersonalProvider } from "../src/accounts/personal-tools/model.ts";
 
+function offlineMigrate(path:string):void {
+ const db=new Database(join(path,'control/personal-tools.sqlite'));
+ try{runOfflineGateForTest(db,path,()=>({supported:true,servicesDisabledAndStopped:true,otherDatabaseHolders:[],oldWorkers:[]}),()=>migratePersonalControlToCurrent(db));}finally{db.close();}
+}
 const A = "11111111-1111-4111-8111-111111111111";
 const B = "22222222-2222-4222-8222-222222222222";
 const NOW = 1_700_000_000_000;
@@ -146,7 +152,7 @@ describe("private SQLite control store", () => {
     safeError(() => PersonalControlStore.open(second.path, { isUserEnabled: () => true }), 400);
   });
 
-  test.each([1, 2, 3, 34, 35])("refuses schema version %s without clobbering the database", async (version) => {
+  test.each([1, 2, 3, 37, 38])("refuses schema version %s without clobbering the database", async (version) => {
     const { store, path } = fixture(); store.close();
     const dbPath = join(path, "control/personal-tools.sqlite");
     const db = new Database(dbPath);
@@ -171,7 +177,7 @@ describe("private SQLite control store", () => {
     const db = new Database(dbPath);
     // Rebuild the approvals table exactly as v4 shipped it, then stamp user_version=4.
     db.exec(`PRAGMA foreign_keys=OFF; BEGIN;
-      DROP TABLE twin_resource_notices; DROP TABLE twin_drafts; DROP TABLE twin_owner_replies; DROP TABLE twin_result_facts; DROP TABLE twin_trigger_history; DROP TABLE twin_active_tasks; DROP TABLE twin_mcp_audit; DROP TABLE twin_triggers; DROP TABLE twin_context; DROP TABLE twin_events; DROP TABLE twin_candidates; DROP TABLE twin_groups; DROP TABLE twin_configs;
+      DROP TABLE twin_resource_notices; DROP TABLE twin_drafts; DROP TABLE twin_owner_replies; DROP TABLE twin_result_facts; DROP TABLE twin_trigger_history; DROP TABLE twin_active_tasks; DROP TABLE twin_mcp_audit; DROP TABLE twin_triggers; DROP TABLE twin_context; DROP TABLE twin_events; DROP TABLE twin_candidates; DROP TABLE twin_groups; DROP TABLE IF EXISTS twin_self_catchup; DROP VIEW twin_configs; DROP TABLE twin_instance_catchup; DROP TABLE twin_instance_history_seen; DROP TABLE twin_alias_reservations; DROP TABLE twin_route_receipts; DROP TABLE twin_instance_triggers; DROP TABLE twin_instance_notices; DROP TABLE twin_instance_active; DROP TABLE twin_instance_context; DROP TABLE twin_instance_trigger_history; DROP TABLE twin_legacy_authority_groups; DROP TABLE twin_legacy_task_owners; DROP TABLE twin_legacy_defaults; DROP TABLE twin_instances;
       DROP TABLE personal_twin_stream_subscriptions; DROP INDEX personal_twin_stream_occupation; DROP TRIGGER personal_claim_kind_immutable; DROP TABLE personal_twin_stream_owners; DROP TABLE personal_twin_stream_fences;
       DROP INDEX personal_provider_occupation; ALTER TABLE personal_provider_claims DROP COLUMN stream_slot; ALTER TABLE personal_provider_claims DROP COLUMN claim_kind;
       CREATE UNIQUE INDEX personal_provider_occupation ON personal_provider_claims(user_id,provider) WHERE released_at IS NULL;
@@ -195,11 +201,15 @@ describe("private SQLite control store", () => {
       ALTER TABLE personal_process_intents DROP COLUMN consumer_request_id;
       DROP TABLE personal_plugin_preparations; DROP TABLE personal_plugin_snapshots; DROP TABLE personal_plugin_claim_resources; DROP TABLE personal_plugin_binding_resources; DROP TABLE personal_plugin_commands; DROP TABLE personal_plugin_installations; DROP TABLE plugin_dependency_references; DROP TABLE plugin_dependency_selections; DROP TABLE plugin_dependency_bindings; DROP TABLE plugin_bootstrap; DROP TABLE plugin_lifecycle_history; DROP TABLE plugin_references; DROP TABLE plugin_active; DROP TABLE plugin_versions; DROP TABLE a2a_artifact_links; DROP TABLE a2a_inbound_tasks; DROP TABLE agent_artifact_grants; DROP TABLE agent_artifacts; DROP TABLE agent_waiters; DROP TABLE agent_messages; DROP TABLE agent_calls; DROP TABLE personal_schedule_runs; DROP TABLE personal_schedules; DROP TABLE personal_auth_sessions; ALTER TABLE personal_process_intents DROP COLUMN os_pgid; ALTER TABLE personal_process_intents DROP COLUMN os_start_fingerprint; ALTER TABLE personal_process_intents DROP COLUMN os_boot_id; ALTER TABLE personal_process_intents DROP COLUMN os_boot_time_ms; ALTER TABLE personal_requests DROP COLUMN team_context_json; PRAGMA user_version=4; COMMIT;`);
     expect(() => db.exec("UPDATE personal_approvals SET state='rejected'")).toThrow();
+    const runtimeRows={claims:db.query('SELECT * FROM personal_runtime_claims').all(),slots:db.query('SELECT * FROM personal_runtime_slots').all()};
+    migrateOccupiedControlFixture(db,path);
+    expect(db.query('SELECT * FROM personal_runtime_claims').all()).toEqual(runtimeRows.claims);
+    expect(db.query('SELECT * FROM personal_runtime_slots').all()).toEqual(runtimeRows.slots);
     db.close();
     const reopened = PersonalControlStore.open(path, { isUserEnabled: () => true }); stores.push(reopened);
     const check = new Database(dbPath);
     try {
-      expect(check.query("PRAGMA user_version").get()).toEqual({ user_version: 33 });
+      expect(check.query("PRAGMA user_version").get()).toEqual({ user_version: 36 });
       expect(check.query("SELECT approval_id,state,revision FROM personal_approvals").all()).toEqual([{ approval_id: approval.approvalId, state: "pending", revision: 1 }]);
       expect(check.query("SELECT name FROM sqlite_master WHERE name='personal_approvals_request'").all().length).toBe(1);
       expect(check.query("PRAGMA foreign_key_list(personal_approvals)").all()).toContainEqual(expect.objectContaining({ table: "personal_operations" }));
@@ -226,6 +236,7 @@ describe("private SQLite control store", () => {
     raw.query(`INSERT INTO personal_requests(request_id,user_id,source_key,idempotency_key,admission_json,source_json,agent_json,input,input_digest,policy_json,catalog_revision,created_at)
       VALUES('${oldId}',?,'sk','old-key','{}','{"provider":"web","connectionScope":"s","conversationId":"c","messageId":"m"}','{"ownerAccountId":"${A}","agentId":"assistant","revision":3}','hello','d','{"revision":0,"catalogRevision":1,"actionIds":["a1.workitem.get"]}',1,?)`).run(A, NOW);
     raw.close();
+    offlineMigrate(path);
     const store = PersonalControlStore.open(path, { isUserEnabled: () => true }); stores.push(store);
     expect(store.authoritativeRequest(A, oldId).teamContext).toBeNull();
     const fresh = store.admitRequest(A, input({ idempotencyKey: "new-key" }), NOW);
@@ -233,7 +244,7 @@ describe("private SQLite control store", () => {
     store.close(); stores.pop();
     const after = new Database(dbPath);
     try {
-      expect(after.query("PRAGMA user_version").get()).toEqual({ user_version: 33 });
+      expect(after.query("PRAGMA user_version").get()).toEqual({ user_version: 36 });
       expect(after.query("SELECT request_id,team_context_json FROM personal_requests ORDER BY request_id").all())
         .toEqual([{ request_id: fresh.requestId, team_context_json: '{"schemaVersion":1,"team":null}' }, { request_id: oldId, team_context_json: null }].sort((a, b) => a.request_id.localeCompare(b.request_id)));
     } finally { after.close(); }
@@ -286,7 +297,7 @@ describe("private SQLite control store", () => {
     store.admitRequest(A, input(), NOW);
     const db = new Database(join(path, "control/personal-tools.sqlite"));
     try {
-      expect(db.query("PRAGMA user_version").get()).toEqual({ user_version: 33 });
+      expect(db.query("PRAGMA user_version").get()).toEqual({ user_version: 36 });
       expect(db.query("PRAGMA journal_mode").get()).toEqual({ journal_mode: "delete" });
       expect(db.query("PRAGMA synchronous").get()).toEqual({ synchronous: 2 });
       for (const [table, parent] of [["personal_request_accounts", "personal_accounts"], ["personal_request_accounts", "personal_requests"], ["personal_operations", "personal_request_accounts"], ["personal_operations", "personal_request_actions"], ["personal_approvals", "personal_operations"]]) {
@@ -630,4 +641,16 @@ describe("strict inputs and enabled decisions", () => {
     // The real store treats the rehearsal-source row as inert even though its pins are now non-null.
     safeError(() => real.assertOperationActive(A, request.requestId, operation.operationId, runtime.assignment), 409);
   });
+});
+
+test('owner message claim binds authenticated owner and fences revocation before spawn', () => {
+ const {store}=fixture(); const account=connect(store); const request=store.admitRequest(A,input(),NOW); const running=runtimeFixture(store,A,request.requestId);
+ const scope={runtimeClaim:running.claim,connection:running.connection};
+ const argv=['chat','+messages-send','--user',identity.subjectId,'--text','hello','--idempotency-key','owner-one','--format=json'];
+ const claim=store.claimOwnerMessage(A,account.generation,scope,argv,()=>true);
+ store.assertOwnerMessageLaunch(claim,A,account.generation,identity,argv);
+ expect(()=>store.assertOwnerMessageLaunch(claim,A,account.generation,identity,[...argv,'--user','other'])).toThrow();
+ const intent=store.armOwnerMessage(claim,account.generation);
+ store.beginRevoke(A,'dws');
+ expect(()=>store.startClaimedProcess(intent,()=>{throw Error('must never spawn');})).toThrow();
 });

@@ -1,8 +1,9 @@
+import {TwinStartupTimeout} from "./startup-failure.ts";
 import type { TwinDwsPort, TwinTransportRecord } from "./dws-port.ts";
 import type { TwinIdentity } from "./model.ts";
 import type { TwinStore } from "./store.ts";
 
-export type TwinListenerStatus = {state:"stopped"|"connecting"|"ready"|"degraded"|"held";reason?:string;coverage?:"uncertain"};
+export type TwinListenerStatus = {state:"stopped"|"connecting"|"ready"|"degraded"|"held";reason?:string;lastEventAt?:number;coverage?:"uncertain"};
 /** These callbacks are supplied only by trusted host composition, never request or model input. */
 export interface TwinSelfEvidence {
   verifiedSelf(identity:TwinIdentity,signal:AbortSignal):Promise<string|null>;
@@ -10,6 +11,7 @@ export interface TwinSelfEvidence {
   /** Trusted self message with a decoder-proven same-group reply reference; no body is forwarded. */
   observeOwnerReply?(identity:TwinIdentity,conversationId:string,triggerMessageId:string,messageId:string):void;
   /** Resolve the current enabled, owner-owned Agent at the moment the event becomes a trigger. */
+  acceptSelfMessage?(identity:TwinIdentity,conversationId:string,messageId:string):boolean;
   agentRevision?(owner: string, agentId: string): number | null;
 }
 
@@ -20,9 +22,10 @@ export class TwinListener {
   private task:Promise<void>|undefined;
   private startup:Promise<string|null|undefined>|undefined;
   private epoch=0;
+  private lastEventAt:number|undefined;
   private cleanupPending=false;
-  constructor(private readonly store:TwinStore,private readonly port:TwinDwsPort,private readonly owner:string,private readonly evidence?:TwinSelfEvidence) {}
-  status():TwinListenerStatus {return {...this.state};}
+  constructor(private readonly store:TwinStore,private readonly port:TwinDwsPort,private readonly owner:string,private readonly evidence?:TwinSelfEvidence,private readonly options:{startupRetryDelaysMs?:readonly number[]}={}) {const delays=options.startupRetryDelaysMs;if(delays&&(delays.length>3||delays.some(ms=>!Number.isSafeInteger(ms)||ms<1||ms>60_000)))throw Error("invalid_startup_retry");}
+  status():TwinListenerStatus {return {...this.state,...(this.lastEventAt===undefined?{}:{lastEventAt:this.lastEventAt})};}
   async reconcile():Promise<void> {
     const epoch=++this.epoch, previous=this.controller, pending=this.task, previousStartup=this.startup;
     previous?.abort();await Promise.allSettled([pending,previousStartup]);
@@ -34,9 +37,19 @@ export class TwinListener {
     const groups=this.store.listGroups(this.owner).filter(g=>g.enabled && JSON.stringify(g.identity)===JSON.stringify(config.identity));
     if(!groups.length) {this.state={state:"degraded",reason:"no_enabled_groups"};return;}
     const controller=new AbortController();this.controller=controller;
-    const startup=Promise.resolve().then(()=>this.evidence?.verifiedSelf(config.identity,controller.signal)).catch(error=>{
-      if(error instanceof Error && error.message==="cleanup_pending")this.cleanupPending=true;
-      return null;
+    const startup=Promise.resolve().then(async()=>{
+      const delays=this.options.startupRetryDelaysMs??[1000,5000,15_000];
+      for(let attempt=0;;attempt++) {
+        if(epoch!==this.epoch||controller.signal.aborted)return undefined;
+        if(JSON.stringify(this.store.getConfig(this.owner))!==JSON.stringify(config)||JSON.stringify(this.store.listGroups(this.owner).filter(g=>g.enabled&&JSON.stringify(g.identity)===JSON.stringify(config.identity)))!==JSON.stringify(groups))return undefined;
+        try{return await this.evidence?.verifiedSelf(config.identity,controller.signal);}
+        catch(error){
+          if(error instanceof Error&&error.message==="cleanup_pending")this.cleanupPending=true;
+          if(!(error instanceof TwinStartupTimeout)||attempt>=delays.length||this.cleanupPending||controller.signal.aborted)return null;
+          this.state={state:"connecting",reason:"self_identity_retry",coverage:"uncertain"};
+          await new Promise<void>(resolve=>{const timer=setTimeout(done,delays[attempt]);function done(){clearTimeout(timer);controller.signal.removeEventListener("abort",done);resolve();}controller.signal.addEventListener("abort",done,{once:true});if(controller.signal.aborted)done();});
+        }
+      }
     });
     this.startup=startup;const self=await startup;
     if(this.startup===startup)this.startup=undefined;
@@ -59,10 +72,12 @@ export class TwinListener {
           if(signal.aborted) break;
           if(record.type==="ready") {this.state={state:"ready",coverage:"uncertain"};continue;}
           if(record.type==="error") {failure=record;this.state={state:"degraded",reason:record.reason,coverage:"uncertain"};continue;}
+          this.lastEventAt=Date.now();
           if(!groups.includes(record.conversationId) || await this.evidence!.isKnownSent(identity,record.conversationId,record.messageId) || signal.aborted) continue;
+          if(this.store.knownTwinReplyEcho(identity,record,self)) continue;
           if(record.senderId===self) {
             if(record.replyToMessageId) this.evidence!.observeOwnerReply?.(identity,record.conversationId,record.replyToMessageId,record.messageId);
-            continue;
+            if(!this.store.selfTriggerEnabled(identity,record.conversationId) || this.evidence!.acceptSelfMessage?.(identity,record.conversationId,record.messageId)===false) continue;
           }
           const config = this.store.getConfig(identity.ownerAccountId);
           let revision: number | null = null;

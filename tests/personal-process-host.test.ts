@@ -1,11 +1,12 @@
 import { installAccountTestPlugin, removeAccountTestRoot } from "./helpers/plugin-account.ts";
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { Database } from "bun:sqlite";
+import { setLogWriterForTest } from "../src/observability/logger.ts";
 import { agentRun } from "@aerie/agent-core";
 import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { PersonalControlStore } from "../src/accounts/personal-tools/control-store.ts";
+import { PersonalControlStore, openScheduleDeliveryStore } from "../src/accounts/personal-tools/control-store.ts";
 import { getPersonalIsolationCapabilities, type PreparedPersonalIsolation } from "../src/accounts/personal-tools/isolation.ts";
 import { PersonalProcessHost, type PersonalProcessRunInput, type PersonalProcessSnapshot, type PersonalProcessSupervisor } from "../src/accounts/personal-tools/process-host.ts";
 
@@ -359,6 +360,7 @@ describe("parent-private personal ProcessHost", () => {
     });
     const running = host.run(input(f, { prepared: prepared(f, `
       import { Database } from "bun:sqlite";
+import { setLogWriterForTest } from "../src/observability/logger.ts";
       import { existsSync, writeFileSync } from "node:fs";
       while (!existsSync(${JSON.stringify(committed)})) await Bun.sleep(10);
       const db = new Database(${JSON.stringify(join(f.root, "control/personal-tools.sqlite"))});
@@ -413,6 +415,67 @@ describe("parent-private personal ProcessHost", () => {
     expect(phase(f)).toMatchObject({ phase: "closed", supervisor_handle: null });
     await expect(host.run(input(f))).rejects.toMatchObject({ code: "CONFLICT" });
     expect(r.starts()).toBe(1);
+  });
+
+  test("repeated existing schedule store opens do not block concurrent authority reads", async () => {
+    const f = fixture();
+    const module = new URL("../src/accounts/personal-tools/control-store.ts", import.meta.url).pathname;
+    const child = Bun.spawn([process.execPath, "-e", `const {openScheduleDeliveryStore}=require(process.argv[1]); console.log("ready"); for(let i=0;i<500;i++){const h=openScheduleDeliveryStore(process.argv[2]);h.close();} console.log("done");`, module, f.root], { stdout: "pipe", stderr: "pipe" });
+    const reader = child.stdout.getReader();
+    try {
+      const first = await reader.read(); expect(new TextDecoder().decode(first.value)).toContain("ready");
+      const db = new Database(join(f.root, "control/personal-tools.sqlite"), { readonly:true }); db.exec("PRAGMA busy_timeout=0");
+      let busy=0, reads=0; const until=Date.now()+1500;
+      while(Date.now()<until) { try { db.query("SELECT count(*) FROM personal_requests").get(); reads++; } catch(e) { if((e as {code?:string}).code==="SQLITE_BUSY") busy++; else throw e; } }
+      db.close(); expect(await child.exited).toBe(0); expect(reads).toBeGreaterThan(0); expect(busy).toBe(0);
+    } finally { child.kill(); await child.exited; }
+  });
+
+  test("slow schedule store open identifies lock wait without private fields", async () => {
+    const f = fixture(); const lines: string[] = []; const restore = setLogWriterForTest(line => lines.push(line));
+    const child = Bun.spawn([process.execPath, "-e", `const { Database } = require("bun:sqlite"); const db = new Database(process.argv[1]); db.exec("BEGIN EXCLUSIVE"); console.log("ready"); Bun.sleepSync(400); db.exec("ROLLBACK"); db.close();`, join(f.root, "control/personal-tools.sqlite")], { stdout: "pipe", stderr: "pipe" });
+    try {
+      const reader = child.stdout.getReader(); const ready = await reader.read(); expect(new TextDecoder().decode(ready.value)).toContain("ready");
+      const handle = openScheduleDeliveryStore(f.root); handle.close();
+      const records = lines.map(line => JSON.parse(line)).filter(record => record.msg === "control_open_slow");
+      expect(records).toHaveLength(1); expect(records[0]).toMatchObject({entry:"schedule",pid:process.pid});
+      expect(records[0].body_ms).toBeGreaterThanOrEqual(100);
+      expect(JSON.stringify(records)).not.toContain(f.root); expect(JSON.stringify(records)).not.toContain(USER);
+    } finally { restore(); child.kill(); await child.exited; }
+  });
+
+  test("slow cleanup decision logs fixed phase timings without private fields", () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "personal-slow-"))); roots.push(root);
+    const lines: string[] = []; const restore = setLogWriterForTest(line => lines.push(line));
+    const store = open(root, () => { Bun.sleepSync(110); return true; });
+    try {
+      store.accounts(USER);
+      const records = lines.map(line => JSON.parse(line)).filter(record => record.msg === "control_transaction_slow");
+      expect(records).toHaveLength(1);
+      expect(records[0]).toMatchObject({ entry: "cleanup_decision", pid: process.pid });
+      expect(records[0].body_ms).toBeGreaterThanOrEqual(100);
+      expect(JSON.stringify(records)).not.toContain(USER);
+      expect(JSON.stringify(records)).not.toContain(root);
+    } finally { restore(); }
+  });
+
+  test("authority termination logs only fixed busy reason after grace", async () => {
+    const f = fixture(); const s = controlledSupervisor(); let now = Date.now(); const start = now;
+    const lines: string[] = []; const restore = setLogWriterForTest(line => lines.push(line));
+    const db = new Database(join(f.root, "control/personal-tools.sqlite"));
+    const host = new PersonalProcessHost({ store: f.store, supervisor: s.port, assertReady: assertSyntheticFixtureReady, clock: () => now });
+    const running = host.run(input(f));
+    try {
+      await Bun.sleep(1); expect(s.poll()).toBe(false);
+      db.exec("BEGIN EXCLUSIVE"); now = start + 249; expect(s.poll()).toBe(false);
+      expect(lines.filter(line => line.includes("authority_unavailable"))).toHaveLength(0);
+      now = start + 250; expect(s.poll()).toBe(true);
+      const records = lines.map(line => JSON.parse(line)).filter(record => record.msg === "authority_unavailable");
+      expect(records).toHaveLength(1);
+      expect(records[0]).toMatchObject({ kind: "auth", reason: "sqlite_busy", elapsed_ms: 250 });
+      expect(JSON.stringify(records)).not.toContain("synthetic-auth-session");
+      db.exec("ROLLBACK"); s.resolve(terminal({ status: "cancelled", returncode: 143 })); await running;
+    } finally { if (db.inTransaction) db.exec("ROLLBACK"); db.close(); restore(); s.resolve(terminal()); await running; }
   });
 
   test.each(["unavailable", "throw", "busy"])("%s authority has a 250ms last-success budget, with transient recovery resetting it", async (kind) => {

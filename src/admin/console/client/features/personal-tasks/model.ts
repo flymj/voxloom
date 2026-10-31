@@ -13,7 +13,7 @@ export const OPERATIONS_MAX = 20;
 const RESULT_JSON_MAX = 70_000;
 export interface TaskView {
   linkedHistory?: boolean;
-  id: string; owner: string; input: string; source: "web" | "dingtalk" | "workbench" | "routine" | "agent" | "a2a";
+  id: string; owner: string; input: string; source: "web" | "dingtalk" | "workbench" | "routine" | "agent" | "a2a" | "digital_twin";
   agent: { ownerAccountId: string; agentId: string; revision: number };
   state: typeof taskStates[number]; createdAt: number; revision: number; revokedAt: number | null;
   pins: { provider: Provider; generation: number | null; identity: Identity | null }[];
@@ -48,7 +48,7 @@ function rehearsalFlag(value: unknown): boolean { if (value === undefined) retur
 export function taskView(value: unknown, owner: string, expectedId?: string): TaskView {
   const dto = record(value), request = record(dto.request), id = uuid(request.requestId), userId = uuid(request.userId);
   if (userId !== owner || (expectedId !== undefined && id !== expectedId)) throw new Error("Task unavailable");
-  const source = record(request.source), sourceProvider = oneOf(source.provider, ["web", "dingtalk", "workbench", "routine", "agent", "a2a"] as const);
+  const source = record(request.source), sourceProvider = oneOf(source.provider, ["web", "dingtalk", "workbench", "routine", "agent", "a2a", "digital_twin"] as const);
   text(source.connectionScope, 512); text(source.conversationId); text(source.messageId);
   const agent = record(request.agent), agentRef = { ownerAccountId: uuid(agent.ownerAccountId), agentId: text(agent.agentId), revision: integer(agent.revision) };
   const policy = record(request.policy); integer(policy.revision); integer(policy.catalogRevision, 1);

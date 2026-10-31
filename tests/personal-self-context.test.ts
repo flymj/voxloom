@@ -65,7 +65,7 @@ test("shared Agent names the owner and states it cannot be changed; operations c
 test("routine-origin runs mark every write unavailable as self_scheduled_run", () => {
   const ops = selfOperationStatuses({ owned: true, sourceProvider: "routine" });
   expect(ops.filter(op => op.available).map(op => op.op)).toEqual(["describe"]);
-  for (const op of ops.filter(row => row.op !== "describe")) expect(op.code).toBe("self_scheduled_run");
+  for (const op of ops.filter(row => row.op !== "describe" && row.op !== "send_owner_message")) expect(op.code).toBe("self_scheduled_run");
 });
 
 test("a routine-origin section names the schedule id that produced the run", () => {

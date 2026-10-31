@@ -1,3 +1,4 @@
+import { log } from "../../observability/logger.ts";
 import { agentRun } from "@aerie/agent-core";
 import { isAbsolute } from "node:path";
 import { types } from "node:util";
@@ -301,12 +302,15 @@ export class PersonalProcessHost {
       if (entry.stop || !pollingEnabled) return entry.stop;
       try {
         const readAt = this.#now();
-        let authority: string;
-        try { authority = this.#store.readClaimAuthority(entry.intent); } catch { authority = "unavailable"; }
+        let authority: string; let readThrew = false;
+        try { authority = this.#store.readClaimAuthority(entry.intent); } catch { authority = "unavailable"; readThrew = true; }
         if (authority === "allowed") entry.lastSuccessfulRead = readAt;
         else if (authority === "cancel") { entry.authority = "revoked"; entry.stop = true; }
         else if (readAt - entry.lastSuccessfulRead >= AUTHORITY_GRACE_MS || readAt < entry.lastSuccessfulRead) {
           entry.authority = "unavailable"; entry.stop = true;
+          let diagnostic = { kind: "unknown", reason: "other" };
+          if (!readThrew) try { diagnostic = this.#store.claimAuthorityDiagnostic(entry.intent); } catch { /* fixed fallback */ }
+          log("warn", "personal-process", "authority_unavailable", { ...diagnostic, elapsed_ms: Math.max(0, readAt - entry.lastSuccessfulRead) });
         }
       } catch { entry.authority = "unavailable"; entry.stop = true; }
       return entry.stop;

@@ -134,6 +134,7 @@ interface Pair {
 function makePair(
   options: {
     chunk?: number;
+    pongDelayMs?: number;
     clientSecret?: string;
     server?: Partial<LinkChannelOptions>;
     client?: Partial<LinkChannelOptions>;
@@ -150,7 +151,8 @@ function makePair(
     const step = options.chunk ?? bytes.length;
     for (let i = 0; i < bytes.length; i += step) {
       const piece = bytes.slice(i, i + step);
-      queueMicrotask(() => holder[target]?.receive(piece));
+      const isPong=target==='server' && options.pongDelayMs!==undefined && (()=>{try{return JSON.parse(Buffer.from(bytes).subarray(4).toString()).type==='pong';}catch{return false;}})();
+      if(isPong)setTimeout(()=>holder[target]?.receive(piece),options.pongDelayMs);else queueMicrotask(() => holder[target]?.receive(piece));
     }
   };
   const transport = (target: "server" | "client"): LinkTransport => ({
@@ -814,6 +816,13 @@ test("heartbeat: a responsive peer keeps the link open", async () => {
   await tick(120);
   expect(pair.server.isClosed).toBe(false);
   stop();
+});
+
+test('heartbeat accepts a valid pong delayed beyond one interval',async()=>{
+ const pair=await pairOf({pongDelayMs:15});pair.server.startHeartbeat(10,3);await tick(120);expect(pair.server.isClosed).toBe(false);
+});
+test('heartbeat ignores unrelated pong nonces',async()=>{
+ const pair=await pairOf();pair.mute();pair.server.startHeartbeat(10,3);const timer=setInterval(()=>pair.server.receive(encodeMessage({type:'pong',n:999})),5);try{await tick(70);expect(pair.server.closeCode).toBe('link_heartbeat_lost');}finally{clearInterval(timer);}
 });
 
 test("heartbeat: missing pongs close the channel with link_heartbeat_lost", async () => {

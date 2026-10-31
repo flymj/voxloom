@@ -6,11 +6,11 @@ import type { Routine } from "../../src/admin/console/client/features/routines/m
 /** [feature key, canonical `root/view`, tab or page label]. Every view of the participant route table. */
 const mappings = [
   ["personalTasks", "tasks/mine", "任务"], ["personalSchedules", "tasks/schedules", "定时任务"],
-  ["workAccounts", "personal/accounts", "工作帐号"], ["personalMcp", "personal/mcp", "MCP"], ["skillLibrary", "personal/skills", "Skill"], ["library", "personal/libraries", "知识库"],
+  ["workAccounts", "personal/accounts", "工作帐号"], ["digitalTwins", "digital-twins/list", "数字分身"], ["personalMcp", "personal/mcp", "MCP"], ["skillLibrary", "personal/skills", "Skill"], ["library", "personal/libraries", "知识库"],
   ["installations", "channels/sessions", "会话"], ["capabilityShares", "shares/groups", "共享给群"], ["settings", "settings/models", "设置"],
 ] as const;
 /** The bare spelling of single-page roots and the short task-list spelling. */
-const bareHash = (target: string) => target.startsWith("shares/") ? "#shares" : target.startsWith("settings/") ? "#settings" : "#" + target;
+const bareHash = (target: string) => target === "digital-twins/list" ? "#digital-twins" : target.startsWith("shares/") ? "#shares" : target.startsWith("settings/") ? "#settings" : "#" + target;
 /** Every pre-U5 participant spelling: [old hash, canonical new hash, feature key, breadcrumb text]. */
 const aliasMatrix = [
   ["#resources/skills", "#personal/skills", "skillLibrary", "个人资源 / Skill"], ["#resources/skill-library", "#personal/skills", "skillLibrary", "个人资源 / Skill"],
@@ -57,7 +57,7 @@ describe("pure route contract", () => {
     for (const group of Object.values(workspaceRoutes)) expect(group.views.filter(child => !("hidden" in child)).length).toBeLessThanOrEqual(6);
     expect(workspaceRoutes.personal.views.map(child => child.label)).toEqual(["工作帐号", "MCP", "Skill", "知识库"]);
     expect(workspaceRoutes.channels.views.map(child => child.label)).toEqual(["会话"]);
-    expect(Object.keys(workspaceRoutes)).toEqual(["tasks", "personal", "channels", "shares", "settings"]);
+    expect(Object.keys(workspaceRoutes)).toEqual(["tasks", "personal", "channels", "digital-twins", "shares", "settings"]);
     expect(workspaceRoutes.tasks.views.map(child => child.label)).toEqual(["任务", "定时任务"]);
     for (const [key, target] of mappings) {
       const [root, view] = target.split("/");
@@ -128,6 +128,22 @@ describe("pure route contract", () => {
     }
     expect(canonicalHash("#access/teams", "operator")).toBe("#teams");
     for (const hash of ["#teams/a/b", "#teams/", "#teams/%", "#teams/%2f", "#teams/..", "#teams/ok?x=1", "#teams/ok\n"]) expect(parseRoute(hash, "operator")).toEqual({ page: "not-found" });
+  });
+  test("digital twins are a top-level owner page with typed instance links and explicit legacy entry", () => {
+    for(const role of ["participant","operator"] as const){
+      expect(parseRoute("#digital-twins",role)).toEqual({page:"feature",root:"digital-twins",view:"list",key:"digitalTwins"});
+      expect(parseRoute("#digital-twins/"+uuid,role)).toEqual({page:"feature",root:"digital-twins",view:"list",key:"digitalTwins",twinId:uuid});
+      expect(canonicalHash("#digital-twins/"+uuid,role)).toBe("#digital-twins/"+uuid);
+      expect(parseRoute("#personal/digital-twin",role)).toEqual({page:"feature",root:"digital-twins",view:"list",key:"digitalTwins",legacy:true});
+      expect(canonicalHash("#personal/digital-twin",role)).toBe("#personal/digital-twin");
+    }
+    expect(parseRoute("#digital-twins/not-a-uuid")).toEqual({page:"not-found"});
+    expect(parseRoute("#digital-twins/"+uuid+"?owner=other")).toEqual({page:"not-found"});
+  });
+  test("task telemetry deep links are typed for participant and operator", () => {
+    for(const role of ["participant","operator"] as const){expect(parseRoute("#tasks/"+uuid+"/telemetry",role)).toEqual({page:"task",id:uuid,tab:"telemetry"});expect(canonicalHash("#tasks/"+uuid+"/telemetry",role)).toBe("#tasks/"+uuid+"/telemetry");}
+    for(const suffix of ["/telemetry/x","/telemetry?owner=other"])expect(parseRoute("#tasks/"+uuid+suffix)).toEqual({page:"not-found"});
+    expect(parseRoute("#tasks/not-a-uuid/telemetry")).toEqual({page:"not-found"});
   });
   test("a task deep link may name the collaboration tab, nothing else", () => {
     expect(parseRoute("#tasks/" + uuid + "/collab")).toEqual({ page: "task", id: uuid, tab: "collab" });
@@ -242,9 +258,9 @@ describe("navigation convergence", () => {
     h.location.hash = "#" + root; await tick(); expect(h.location.hash).toBe("#" + target); expect(mounted(h)).toEqual([feature]);
   });
 
-  test("participant: six main destinations, 设置 in the avatar menu; every resource tab is reachable from its group", async () => {
+  test("participant: seven main destinations, 设置 in the avatar menu; every resource tab is reachable from its group", async () => {
     const h = await harness(); await h.login("home");
-    expect(primary(h).querySelectorAll("button").map(node => node.textContent.replace(/\d+$/, ""))).toEqual(["首页", "我的任务", "Agents", "个人资源", "会话", "共享给群"]);
+    expect(primary(h).querySelectorAll("button").map(node => node.textContent.replace(/\d+$/, ""))).toEqual(["首页", "我的任务", "Agents", "个人资源", "会话", "数字分身", "共享给群"]);
     expect(h.menuButton("我的账号").ancestors().some(node => node.className === "topbar")).toBe(false);
     expect(h.root.querySelectorAll("nav").some(node => node.getAttribute("aria-label") === "平台管理")).toBe(false);
     for (const [group, root] of [["个人资源", "personal"], ["我的任务", "tasks"]] as const) {

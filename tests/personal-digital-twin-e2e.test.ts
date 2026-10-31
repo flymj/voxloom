@@ -110,6 +110,9 @@ test.each([
     const candidates = await search.json() as { candidates: Array<{ id: string }> };
     const selected = await f.call(f.a, base + "/groups", "POST", { candidateIds: [candidates.candidates[0]!.id] }); expect(selected.status).toBe(200);
     const groups = await selected.json() as Array<{ id: string; revision: number }>;
+    const instanceList=await (await f.call(f.a,"personal-digital-twins")).json() as {legacyDefaultId:string};
+    const defaultReceiver=await f.call(f.a,`personal-digital-twins/${instanceList.legacyDefaultId}/groups/${groups[0]!.id}`,"PATCH",{expectedRevision:groups[0]!.revision,defaultReceiver:true});
+    expect(defaultReceiver.status).toBe(200);groups[0]=await defaultReceiver.json() as typeof groups[number];
     if (!["none", "alias", "crossowner", "rotation", "disable_during", "crash", "busy"].includes(change)) {
       const planned = await f.call(f.a, base + `/groups/${groups[0]!.id}/share-plan`, "POST", { expectedRevision: groups[0]!.revision, skills: ["shared-reader"], plugins: [], mcp: [] });
       expect(planned.status).toBe(200);
@@ -127,6 +130,8 @@ test.each([
       expect((await f.call(f.b, base + "/config", "PATCH", { agentId: f.agent2.agentId, enabled: false, expectedRevision: 0 })).status).toBe(200);
       const found = await (await f.call(f.b, base + "/group-search", "POST", { query: "test" })).json() as { candidates: Array<{ id: string }> };
       const chosen = await (await f.call(f.b, base + "/groups", "POST", { candidateIds: [found.candidates[0]!.id] })).json() as typeof groups;
+      const siblingList=await (await f.call(f.b,'personal-digital-twins')).json() as {legacyDefaultId:string};
+      const siblingDefault=await f.call(f.b,`personal-digital-twins/${siblingList.legacyDefaultId}/groups/${chosen[0]!.id}`,'PATCH',{expectedRevision:chosen[0]!.revision,defaultReceiver:true});expect(siblingDefault.status).toBe(200);chosen[0]=await siblingDefault.json() as typeof groups[number];
       expect((await f.call(f.b, base + `/groups/${chosen[0]!.id}`, "PATCH", { expectedRevision: chosen[0]!.revision, enabled: true, hostExecutionAuthorized: true })).status).toBe(200);
       expect((await f.call(f.b, base + "/config", "PATCH", { agentId: f.agent2.agentId, enabled: true, expectedRevision: 1 })).status).toBe(200);
     }
@@ -269,7 +274,7 @@ test.each([
     const evidence = new Database(join(f.root, "control", "personal-tools.sqlite"), { readonly: true });
     try {
       expect(evidence.query("SELECT count(*) AS n FROM personal_twin_stream_owners").get()).toEqual({ n: 0 });
-      expect(evidence.query("SELECT conversation_id, message_id FROM twin_context ORDER BY message_id").all()).toEqual([{ conversation_id: "room", message_id: "context" }, { conversation_id: "room", message_id: "trigger" }]);
+      expect(evidence.query("SELECT c.conversation_id, c.message_id FROM twin_instance_context c JOIN twin_legacy_defaults d ON d.twin_id=c.twin_id WHERE d.owner=? ORDER BY c.message_id").all(f.a.user.userId)).toEqual([{ conversation_id: "room", message_id: "context" }, { conversation_id: "room", message_id: "trigger" }]);
       expect(evidence.query("SELECT count(*) AS n FROM twin_events WHERE conversation_id='other-room'").get()).toEqual({ n: 0 });
     }
     finally { evidence.close(); }

@@ -15,7 +15,11 @@ test("only verified self replies with same-group source reach the owner observat
     const [group]=store.selectGroups(identity,[candidate!.id],Date.now());store.updateGroup("owner",group!.id,{enabled:true},group!.revision);
     store.saveConfig("owner",{agentId:"agent",identity,enabled:true},1);
     const decoder=new DwsEventDecoder(),wire=(id:string,sender:string,quotedConversation:string)=>JSON.stringify({type:"user_im_message_receive_group",conversation_id:"room",message_id:id,sender_open_dingtalk_id:sender,content:"private text",quoted_message:{conversation_id:quotedConversation,message_id:"question"}})+"\n";
-    const records=decoder.stdout(wire("known","self","room")+wire("unassociated","self","other")+wire("human","self","room"));
+    const records=decoder.stdout(wire("known","self","room")+wire("echo","self","room")+wire("unassociated","self","other")+wire("human","self","room"));
+    store.insertDelivery({id:"echo-draft",taskId:"echo-task",authority:{identity,conversationId:"room",triggerMessageId:"question"},status:"sending",revision:1,text:"private text"} as never);
+    // A manual reply must differ from the pending automatic reply.
+    const human=records.find(record=>record.type==="message" && record.messageId==="human");
+    if(human && human.type==="message") human.text="new manual followup";
     const observations:string[]=[];
     const port={searchGroups:async()=>({candidates:[],complete:true}),async *listen(){for(const record of records)yield record;yield {type:"error" as const,reason:"done",retryable:false};},send:async()=>({status:"failed" as const,reason:"unused"})};
     const listener=new TwinListener(store,port,"owner",{verifiedSelf:async()=>"self",isKnownSent:async(_i,_c,id)=>id==="known",observeOwnerReply:(_i,_c,source,id)=>observations.push(`${source}:${id}`)});
@@ -192,4 +196,48 @@ test("stop while sent-ledger lookup is pending does not ingest the late result",
     await listener.reconcile();while(!checking)await Bun.sleep(5);const stopping=listener.stop();release(false);await stopping;
     expect(store.context(identity,"room")).toEqual([]);
   } finally {control.close();rmSync(path,{recursive:true,force:true});}
+});
+test("owner messages ingest only when the group opts into self triggers",async()=>{
+  const path=realpathSync(mkdtempSync(join(tmpdir(),"twin-self-ingest-"))),control=PersonalControlStore.open(path,{isUserEnabled:()=>true});
+  const identity={ownerAccountId:"owner",organizationId:"org",subjectId:"user",generation:1};
+  try {
+    const store=control.digitalTwins();store.saveConfig("owner",{agentId:"agent",identity},0);
+    const [candidate]=store.saveCandidates(identity,[{conversationId:"room",name:"Room"}],Date.now());
+    const [group]=store.selectGroups(identity,[candidate!.id],Date.now());
+    store.updateGroup("owner",group!.id,{enabled:true,triggerAliases:["kafe"]},group!.revision);
+    store.saveConfig("owner",{agentId:"agent",identity,enabled:true},1);
+    const wire=(id:string)=>JSON.stringify({type:"user_im_message_receive_group",conversation_id:"room",message_id:id,sender_open_dingtalk_id:"self",content:"@kafe hello"})+"\n";
+    const records=new DwsEventDecoder().stdout(wire("m1"));
+    const port={searchGroups:async()=>({candidates:[],complete:true}),async *listen(){for(const record of records)yield record;yield {type:"error" as const,reason:"done",retryable:false};},send:async()=>({status:"failed" as const,reason:"unused"})};
+    const listener=new TwinListener(store,port,"owner",{verifiedSelf:async()=>"self",isKnownSent:async()=>false});
+    await listener.reconcile();const deadline=Date.now()+800;while(listener.status().state!=="degraded" && Date.now()<deadline)await Bun.sleep(5);await listener.stop();
+    expect(store.pendingTriggers(identity)).toEqual([]);
+    store.updateGroup("owner",group!.id,{selfTriggerEnabled:true},store.listGroups("owner")[0]!.revision);
+    const again=new DwsEventDecoder().stdout(wire("m2"));
+    const port2={searchGroups:async()=>({candidates:[],complete:true}),async *listen(){for(const record of again)yield record;yield {type:"error" as const,reason:"done",retryable:false};},send:async()=>({status:"failed" as const,reason:"unused"})};
+    const listener2=new TwinListener(store,port2,"owner",{verifiedSelf:async()=>"self",isKnownSent:async()=>false,agentRevision:()=>1});
+    await listener2.reconcile();const until=Date.now()+1000;while(!store.pendingTriggers(identity).length && Date.now()<until)await Bun.sleep(5);await listener2.stop();
+    expect(store.pendingTriggers(identity).map(value=>value.messageId)).toEqual(["m2"]);
+  } finally {control.close();rmSync(path,{recursive:true,force:true});}
+});
+
+test("cold startup retries only a proven transient timeout and reaches ready without external reconcile",async()=>{
+ const {TwinStartupTimeout}=await import('../src/accounts/personal-tools/digital-twin/startup-failure.ts');
+ const path=realpathSync(mkdtempSync(join(tmpdir(),'twin-startup-retry-'))),control=PersonalControlStore.open(path,{isUserEnabled:()=>true});const identity={ownerAccountId:'owner',organizationId:'org',subjectId:'user',generation:1};
+ try{const store=control.digitalTwins();store.saveConfig('owner',{agentId:'agent',identity},0);store.saveConfig('owner',{agentId:'agent',identity,enabled:true},1);const [candidate]=store.saveCandidates(identity,[{conversationId:'room',name:'Room'}],Date.now());const [group]=store.selectGroups(identity,[candidate!.id],Date.now());store.updateGroup('owner',group!.id,{enabled:true},group!.revision);
+ let checks=0,subscriptions=0;const port={searchGroups:async()=>({candidates:[],complete:true}),async *listen(_i:unknown,_g:unknown,signal:AbortSignal){subscriptions++;yield {type:'ready' as const};await new Promise<void>(resolve=>signal.addEventListener('abort',()=>resolve(),{once:true}));},send:async()=>({status:'failed' as const,reason:'unused'})};
+ const listener=new TwinListener(store,port,'owner',{verifiedSelf:async()=>{if(++checks===1)throw new TwinStartupTimeout();return 'self';},isKnownSent:async()=>false},{startupRetryDelaysMs:[1]});
+ await listener.reconcile();await Bun.sleep(5);expect(checks).toBe(2);expect(subscriptions).toBe(1);expect(listener.status().state).toBe('ready');await listener.stop();
+ }finally{control.close();rmSync(path,{recursive:true,force:true});}
+});
+
+for(const mode of ['exhaust','null','error','cleanup','disable','identity-change','group-change','stop-wait','stop-probe'] as const)test('startup retry boundary: '+mode,async()=>{
+ const {TwinStartupTimeout}=await import('../src/accounts/personal-tools/digital-twin/startup-failure.ts');const path=realpathSync(mkdtempSync(join(tmpdir(),'twin-startup-boundary-'))),control=PersonalControlStore.open(path,{isUserEnabled:()=>true});const identity={ownerAccountId:'owner',organizationId:'org',subjectId:'user',generation:1};
+ let listener:TwinListener|undefined;
+ try{const store=control.digitalTwins();store.saveConfig('owner',{agentId:'agent',identity},0);store.saveConfig('owner',{agentId:'agent',identity,enabled:true},1);const [candidate]=store.saveCandidates(identity,[{conversationId:'room',name:'Room'}],Date.now());const [group]=store.selectGroups(identity,[candidate!.id],Date.now());const selected=store.updateGroup('owner',group!.id,{enabled:true},group!.revision);
+ let checks=0,subscriptions=0,aborted=false;const port={searchGroups:async()=>({candidates:[],complete:true}),async *listen(){subscriptions++;yield {type:'error' as const,reason:'personal_subscription_terminal_hold',retryable:false};},send:async()=>({status:'failed' as const,reason:'unused'})};
+ listener=new TwinListener(store,port,'owner',{verifiedSelf:async(_identity,signal)=>{checks++;if(mode==='null')return null;if(mode==='error')throw Error('unknown');if(mode==='cleanup')throw Error('cleanup_pending');if(mode==='stop-probe'){await new Promise<void>(resolve=>signal.addEventListener('abort',()=>{aborted=true;resolve();},{once:true}));throw new TwinStartupTimeout();}if(mode==='disable')store.saveConfig('owner',{agentId:'agent',identity,enabled:false},2);if(mode==='identity-change')store.saveConfig('owner',{agentId:'agent',identity:{...identity,generation:2},enabled:true},2);if(mode==='group-change')store.updateGroup('owner',selected.id,{replyMode:'automatic'},selected.revision);throw new TwinStartupTimeout();},isKnownSent:async()=>false},{startupRetryDelaysMs:mode==='stop-wait'?[1000]:[1,1,1]});
+ const pending=listener.reconcile();if(mode==='stop-wait'||mode==='stop-probe'){await Bun.sleep(3);await listener.stop();}await pending;
+ expect(checks).toBe(mode==='exhaust'?4:1);expect(subscriptions).toBe(0);if(mode==='stop-probe')expect(aborted).toBe(true);if(mode==='cleanup'){expect(listener.status().reason).toBe('cleanup_pending');await expect(listener.reconcile()).rejects.toThrow('cleanup_pending');expect(checks).toBe(1);}else await listener.stop();
+ }finally{try{await listener?.stop();}catch{}control.close();rmSync(path,{recursive:true,force:true});}
 });

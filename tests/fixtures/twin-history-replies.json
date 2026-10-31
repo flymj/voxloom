@@ -1,0 +1,65 @@
+{
+  "complete": true,
+  "contractVersion": "im.message-list.v1",
+  "count": 3,
+  "failedCount": 0,
+  "failures": [],
+  "hasMore": false,
+  "messages": [
+    {
+      "conversationId": "room",
+      "createTime": "2026-10-31 12:44:24",
+      "messageId": "human",
+      "sender": "Person",
+      "senderId": "self",
+      "text": "@kafe test"
+    },
+    {
+      "conversationId": "room",
+      "createTime": "2026-10-31 12:45:42",
+      "messageAiSendFlag": "DWS",
+      "messageId": "reply",
+      "quotedMessage": {
+        "conversationId": "room",
+        "createTime": "2026-10-31 12:44:24",
+        "messageId": "human",
+        "sender": "Person",
+        "text": "@kafe test"
+      },
+      "sender": "Person",
+      "senderId": "self",
+      "text": "@kafe response"
+    },
+    {
+      "conversationId": "room",
+      "createTime": "2026-10-31 12:46:40",
+      "messageAiSendFlag": "DWS",
+      "messageId": "second-reply",
+      "quotedMessage": {
+        "conversationId": "room",
+        "createTime": "2026-10-31 12:45:42",
+        "messageAiSendFlag": "DWS",
+        "messageId": "reply",
+        "sender": "Person",
+        "text": "@kafe response"
+      },
+      "sender": "Person",
+      "senderId": "self",
+      "text": "@kafe response"
+    }
+  ],
+  "nextActions": [],
+  "pagesFetched": 1,
+  "paginationKnown": true,
+  "partial": false,
+  "queryRange": {
+    "endTime": "2026-10-31T12:48:00+08:00",
+    "order": "asc",
+    "semantics": "[start,end)",
+    "startTime": "2026-10-31T12:44:00+08:00"
+  },
+  "stopReason": "range_end",
+  "truncated": false,
+  "truncatedByPageLimit": false,
+  "truncatedByResultLimit": false
+}

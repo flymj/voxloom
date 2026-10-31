@@ -1,3 +1,11 @@
+import { log } from "../../observability/logger.ts";
+import {TwinReceipts} from './digital-twin/receipts.ts';
+import {TwinInstanceCatchupStore} from './digital-twin/instance-catchup-store.ts';
+import {TwinInstances} from './digital-twin/instances.ts';
+import { runOfflineTwinUpgrade } from './digital-twin/offline-upgrade-gate.ts';
+import { migrateTwins35To36 } from './digital-twin/multi-migration.ts';
+import { historyArgv } from './digital-twin/history-parser.ts';
+import {TWIN_CATCHUP_SCHEMA, type TwinCatchupWindow} from "./digital-twin/catchup-store.ts";
 import { LoopStore } from "../../loops/store.ts";
 import { TWIN_SCHEMA, TWIN_TRANSPORT_SCHEMA, TWIN_DELIVERY_SCHEMA, TWIN_NOTICE_SCHEMA, TwinStore } from "./digital-twin/store.ts";
 import { DWS_CONTRACT_PROBES } from "./digital-twin/contract-probes.ts";
@@ -455,7 +463,8 @@ CREATE TABLE twin_active_tasks(identity_json TEXT NOT NULL, conversation_id TEXT
 CREATE TABLE twin_mcp_audit(identity_json TEXT NOT NULL, group_id TEXT NOT NULL, approval_id TEXT NOT NULL, server_id TEXT NOT NULL, tool TEXT NOT NULL, fingerprint TEXT NOT NULL, level TEXT NOT NULL, outcome TEXT NOT NULL, recorded_at INTEGER NOT NULL, PRIMARY KEY(identity_json,group_id,approval_id,outcome));
 `;
 const TWIN_HOST_AUTH_SCHEMA = "ALTER TABLE twin_groups ADD COLUMN host_execution_authorized INTEGER NOT NULL DEFAULT 0 CHECK(host_execution_authorized IN (0,1)); ALTER TABLE twin_groups ADD COLUMN trigger_aliases_json TEXT NOT NULL DEFAULT '[]'; ALTER TABLE twin_triggers ADD COLUMN trigger_reason TEXT NOT NULL DEFAULT 'platform_mention' CHECK(trigger_reason IN ('platform_mention','text_alias'));";
-const SCHEMA = SCHEMA_V26.replace("PRAGMA user_version=26;", TWIN_SCHEMA + TWIN_TRANSPORT_SCHEMA + TWIN_STREAM_SCHEMA + TWIN_QUEUE_SCHEMA + TWIN_DELIVERY_SCHEMA + TWIN_NOTICE_SCHEMA + TWIN_HOST_AUTH_SCHEMA + "PRAGMA user_version=33;");
+const TWIN_SELF_TRIGGER_SCHEMA = "ALTER TABLE twin_groups ADD COLUMN self_trigger_enabled INTEGER NOT NULL DEFAULT 0 CHECK(self_trigger_enabled IN (0,1));";
+export const SCHEMA_V35 = SCHEMA_V26.replace("PRAGMA user_version=26;", TWIN_SCHEMA + TWIN_TRANSPORT_SCHEMA + TWIN_STREAM_SCHEMA + TWIN_QUEUE_SCHEMA + TWIN_DELIVERY_SCHEMA + TWIN_NOTICE_SCHEMA + TWIN_HOST_AUTH_SCHEMA + TWIN_SELF_TRIGGER_SCHEMA + TWIN_CATCHUP_SCHEMA + "PRAGMA user_version=35;");
 
 /** Rebuild the complete FK closure with enforcement continuously enabled. Leaf-first removal,
  * parent-first restore preserves every request/approval/claim/intent column and named object. */
@@ -495,10 +504,11 @@ interface RuntimeOwner {
 const runtimeConnections = new WeakSet<object>();
 interface ClaimOwner {
   ticket: string; userId: string; provider: PersonalProvider; fence: number; purpose: PersonalProviderPurpose;
-  kind?: "twin_stream"; streamSlot?: string; twinSearchArgvHash?: string;
+  kind?: "twin_stream"; streamSlot?: string; twinSearchArgvHash?: string; twinSearchKind?: "search" | "self"; twinSearchTwinId?:string; twinHistory?: { window: TwinCatchupWindow; argv: string[]; identityJson: string; instance?:boolean };
   cleanupOnly?: boolean;
   recoveredOwnerNonce?:string;
-  twinSend?: {generation:number;identityJson:string;configHash:string;groupHash:string;conversationId:string;senderHash:string;argv:string[];authorize:()=>boolean};
+  ownerMessage?: { generation:number; identityJson:string; argv:string[]; scope:PersonalRunScope; requestId:string; authorize:()=>boolean };
+  twinSend?: {generation:number;identityJson:string;configHash:string;groupHash:string;conversationId:string;senderHash:string;argv:string[];authorize:()=>boolean;twinId?:string;groupId?:string};
 }
 export interface PersonalRunScope { runtimeClaim: PersonalRuntimeClaim; connection: object }
 interface ClaimRow {
@@ -511,7 +521,9 @@ interface ClaimRow {
 /** Only hashes/references, never copied arguments, bodies, environment, credentials or results. */
 type IntentSnapshot = { kind: "auth" | "health"; generation: number; attemptId: string | null; accountHash: string }
   | { kind: "twin_stream"; generation: number; identityJson: string; slot: string; configHash: string }
+  | { kind: "twin_history"; generation: number; identityJson: string; window: TwinCatchupWindow; argvHash: string }
   | { kind: "twin_search"; generation: number; identityJson: string; configHash: string; argvHash: string }
+  | { kind: "owner_message"; generation:number; identityJson:string; argvHash:string; requestId:string }
   | { kind: "twin_send"; generation: number; identityJson: string; configHash: string; groupHash:string; conversationId:string; senderHash:string; argvHash: string }
   | { kind: "twin_stop"; generation: number; subscriptionId: string }
   | { kind: "twin_cleanup_probe"; generation:number; subscriptionId:string; argvHash:string }
@@ -520,7 +532,8 @@ type IntentSnapshot = { kind: "auth" | "health"; generation: number; attemptId: 
     approvedHash: string | null; consumedHash: string | null }
   /** Native CLI exec freezes its run consumer, account generation and account hash. */
   | ({ kind: "exec"; requestId: string; runtimeClaimTicket: string; processGeneration: number } & ({ authentication?: "account"; generation: number; accountHash: string } | { authentication: "none"; generation: null; accountHash: null }));
-interface IntentOwner { claim: ClaimOwner; nonce: string; snapshot: string; attempted: boolean; }
+type AuthorityUnavailableReason = "closed" | "spawning" | "in_transaction" | "sqlite_busy" | "sqlite_locked" | "other";
+interface IntentOwner { claim: ClaimOwner; nonce: string; snapshot: string; attempted: boolean; authorityUnavailableReason?: AuthorityUnavailableReason; }
 interface IntentRow {
   nonce: string; ticket: string; request_id: string | null; operation_id: string | null; snapshot_json: string; consumer_request_id:string|null;
   phase: "armed" | "spawned" | "cleanup_pending" | "closed"; cancel: number;
@@ -620,79 +633,118 @@ function samePrincipal(a: string | null, b: string | null): boolean {
 }
 
 /** Shared secure opening/migrations; only service startup fences sessions from a previous parent. */
-function openControlDatabase(platformRoot: string, expireAuth: boolean): Database {
+function openControlDatabase(platformRoot: string, expireAuth: boolean, entry: "personal" | "admin" | "schedule" | "document"): Database {
+  const started = performance.now(); let transactionStart: number | undefined, begin: number | undefined, bodyEnd: number | undefined, transactionEnd: number | undefined, pragmaEnd: number | undefined;
   const path = storagePath(platformRoot);
+  if (statIfPresent(join(platformRoot,"control/twin-offline-upgrade.lease"))) fail("UNAVAILABLE");
+  // Inspect the durable SQLite header before any writable open: old schemas must never
+  // trigger recovery. Current schema can use SQLite's normal busy/recovery protocol.
+  const existing = lstatSync(path).size > 0;
+  if (existing) {
+    const fd=openSync(path,constants.O_RDONLY | constants.O_NOFOLLOW);const header=Buffer.alloc(100);
+    try {
+      if(readSync(fd,header,0,100,0)!==100 || header.subarray(0,16).toString('binary')!=="SQLite format 3\0" || header.readUInt32BE(60)!==36) fail("UNAVAILABLE");
+    } finally {closeSync(fd);}
+  }
   let db: Database | undefined;
   try {
     db = new Database(path, { strict: true });
     db.exec("PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON; PRAGMA secure_delete=ON; PRAGMA trusted_schema=OFF;");
     const database = db;
-    database.transaction(() => {
+    transactionStart = performance.now();
+    try { const validate = database.transaction(() => {
+      begin = performance.now();
+      try {
+      if (statIfPresent(join(platformRoot,"control/twin-offline-upgrade.lease"))) fail("UNAVAILABLE");
       const version = database.query<{ user_version: number }, []>("PRAGMA user_version").get()?.user_version;
-      if (version !== 0 && (version === undefined || version < 4 || version > 33)) fail("UNAVAILABLE");
-      if (version === 4) database.exec(MIGRATE_V4_TO_V5);
-      if (version === 4 || version === 5) database.exec(MIGRATE_V5_TO_V6);
-      if (version >= 4 && version <= 6) database.exec(MIGRATE_V6_TO_V7);
-      if (version >= 4 && version <= 7) database.exec(MIGRATE_V7_TO_V8);
-      if (version >= 4 && version <= 8) database.exec(MIGRATE_V8_TO_V9);
-      if (version >= 4 && version <= 9) database.exec(MIGRATE_V9_TO_V10);
-      if (version >= 4 && version <= 10) database.exec(MIGRATE_V10_TO_V11);
-      if (version >= 4 && version <= 11) database.exec(MIGRATE_V11_TO_V12);
-      if (version >= 4 && version <= 12) database.exec(MIGRATE_V12_TO_V13);
-      if (version >= 4 && version <= 13) database.exec(MIGRATE_V13_TO_V14);
-      if (version >= 4 && version <= 14) database.exec(MIGRATE_V14_TO_V15);
-      if (version >= 4 && version <= 15) database.exec(MIGRATE_V15_TO_V16);
-      if (version >= 4 && version <= 16) database.exec(MIGRATE_V16_TO_V17);
-      if (version >= 4 && version <= 17) database.exec(MIGRATE_V17_TO_V18);
-      if (version >= 4 && version <= 18) migratePluginInstallations(database);
-      if (version >= 4 && version <= 19) database.exec(PLUGIN_DEPENDENCIES_SCHEMA + "PRAGMA user_version=20;");
-      if (version >= 4 && version <= 20) database.exec(PLUGIN_AUTH_SCHEMA + "PRAGMA user_version=21;");
-      if (version >= 4 && version <= 21) database.exec(PLUGIN_SNAPSHOTS_SCHEMA + "PRAGMA user_version=22;");
-      if (version >= 4 && version <= 22) database.exec(PLUGIN_PREPARATIONS_SCHEMA + "PRAGMA user_version=23;");
-      if (version >= 4 && version <= 23) migrateRequesterColumn(database);
-      if (version >= 4 && version <= 24) migrateScheduleDelivery(database);
-      if (version >= 4 && version <= 25) migrateScheduleSources(database);
-      if (version >= 4 && version <= 26) database.exec(TWIN_SCHEMA + "PRAGMA user_version=27;");
-      if (version >= 4 && version <= 27) database.exec(TWIN_TRANSPORT_SCHEMA + "PRAGMA user_version=28;");
-      if (version >= 4 && version <= 28) database.exec(TWIN_STREAM_SCHEMA + "PRAGMA user_version=29;");
-      if (version >= 4 && version <= 29) database.exec(TWIN_QUEUE_SCHEMA + "PRAGMA user_version=30;");
-      if (version >= 4 && version <= 30) database.exec(TWIN_DELIVERY_SCHEMA + "PRAGMA user_version=31;");
-      if (version >= 4 && version <= 31) database.exec(TWIN_NOTICE_SCHEMA + "PRAGMA user_version=32;");
-      if (version >= 4 && version <= 32) database.exec(TWIN_HOST_AUTH_SCHEMA + "PRAGMA user_version=33;");
+      if (version !== 0 && version !== 36) fail("UNAVAILABLE");
       if (version === 0) {
         if (database.query("SELECT name FROM sqlite_master WHERE name NOT GLOB 'sqlite_*'").get()) fail("UNAVAILABLE");
-        database.exec(SCHEMA);
+        database.exec(SCHEMA_V35);
+        migrateTwins35To36(database);
       }
       // No adoption: a session still marked active belongs to a previous parent process. Its claim
       // stays occupied (nothing proves its processes closed); only the presentable state is fenced.
       if (expireAuth) database.exec("UPDATE personal_auth_sessions SET status='expired',revision=revision+1 WHERE status='active'");
-    }).immediate();
+      } finally { bodyEnd = performance.now(); }
+    });
+    if (existing && !expireAuth) validate.deferred(); else validate.immediate();
+    } finally { transactionEnd = performance.now(); }
     // Change journaling only after rejecting unsupported databases without rewriting them.
-    database.exec("PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL;");
+    try { database.exec("PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL;"); } finally { pragmaEnd = performance.now(); }
     for (const suffix of ["", "-wal", "-shm", "-journal"]) privateFile(path + suffix);
     return database;
   } catch (error) {
     try { db?.close(); } catch { /* Keep cleanup details out of errors. */ }
     throw error;
+  } finally {
+    const end = performance.now();
+    if (end - started >= 100) log("warn", "personal-control", "control_open_slow", { entry, pid: process.pid, total_ms: Math.round(end-started), preopen_ms: Math.round(Math.max(0,(transactionStart ?? end)-started)), begin_ms: Math.round(Math.max(0,(begin ?? transactionEnd ?? end)-(transactionStart ?? end))), body_ms: Math.round(Math.max(0,(bodyEnd ?? begin ?? end)-(begin ?? end))), commit_ms: Math.round(Math.max(0,(transactionEnd ?? end)-(bodyEnd ?? transactionEnd ?? end))), pragma_ms: Math.round(Math.max(0,(pragmaEnd ?? transactionEnd ?? end)-(transactionEnd ?? end))) });
   }
+}
+
+/** Existing version chain, only invoked within the offline gate's IMMEDIATE transaction. */
+export function migratePersonalControlToCurrent(database: Database): void {
+  if(!database.inTransaction) fail("UNAVAILABLE");
+  const version=database.query<{user_version:number},[]>("PRAGMA user_version").get()?.user_version;
+  if(version===36)return;
+  if(version===undefined || version<4 || version>35)fail("UNAVAILABLE");
+  if(version===4) database.exec(MIGRATE_V4_TO_V5);
+  if(version===4 || version===5) database.exec(MIGRATE_V5_TO_V6);
+  if(version<=6) database.exec(MIGRATE_V6_TO_V7);
+  if(version<=7) database.exec(MIGRATE_V7_TO_V8);
+  if(version<=8) database.exec(MIGRATE_V8_TO_V9);
+  if(version<=9) database.exec(MIGRATE_V9_TO_V10);
+  if(version<=10) database.exec(MIGRATE_V10_TO_V11);
+  if(version<=11) database.exec(MIGRATE_V11_TO_V12);
+  if(version<=12) database.exec(MIGRATE_V12_TO_V13);
+  if(version<=13) database.exec(MIGRATE_V13_TO_V14);
+  if(version<=14) database.exec(MIGRATE_V14_TO_V15);
+  if(version<=15) database.exec(MIGRATE_V15_TO_V16);
+  if(version<=16) database.exec(MIGRATE_V16_TO_V17);
+  if(version<=17) database.exec(MIGRATE_V17_TO_V18);
+  if(version<=18) migratePluginInstallations(database);
+  if(version<=19) database.exec(PLUGIN_DEPENDENCIES_SCHEMA + "PRAGMA user_version=20;");
+  if(version<=20) database.exec(PLUGIN_AUTH_SCHEMA + "PRAGMA user_version=21;");
+  if(version<=21) database.exec(PLUGIN_SNAPSHOTS_SCHEMA + "PRAGMA user_version=22;");
+  if(version<=22) database.exec(PLUGIN_PREPARATIONS_SCHEMA + "PRAGMA user_version=23;");
+  if(version<=23) migrateRequesterColumn(database);
+  if(version<=24) migrateScheduleDelivery(database);
+  if(version<=25) migrateScheduleSources(database);
+  if(version<=26) database.exec(TWIN_SCHEMA + "PRAGMA user_version=27;");
+  if(version<=27) database.exec(TWIN_TRANSPORT_SCHEMA + "PRAGMA user_version=28;");
+  if(version<=28) database.exec(TWIN_STREAM_SCHEMA + "PRAGMA user_version=29;");
+  if(version<=29) database.exec(TWIN_QUEUE_SCHEMA + "PRAGMA user_version=30;");
+  if(version<=30) database.exec(TWIN_DELIVERY_SCHEMA + "PRAGMA user_version=31;");
+  if(version<=31) database.exec(TWIN_NOTICE_SCHEMA + "PRAGMA user_version=32;");
+  if(version<=32) database.exec(TWIN_HOST_AUTH_SCHEMA + "PRAGMA user_version=33;");
+  if(version<=33) database.exec(TWIN_SELF_TRIGGER_SCHEMA + "PRAGMA user_version=34;");
+  if(version<=34) database.exec(TWIN_CATCHUP_SCHEMA + "PRAGMA user_version=35;");
+  migrateTwins35To36(database);
+}
+
+/** Explicit operator-only offline migration; no HTTP or model-accessible permit exists. */
+export function upgradePersonalTwinDatabase(platformRoot: string): void {
+  const path=storagePath(platformRoot,true);
+  runOfflineTwinUpgrade(path,migratePersonalControlToCurrent);
 }
 
 /** Administrator handle has no personal account or process methods; opening never expires live auth. */
 export function openPluginAdminStore(platformRoot: string): {registry: PluginRegistry; references: PluginReferences; close(): void} {
-  const db=openControlDatabase(platformRoot,false);
+  const db=openControlDatabase(platformRoot,false,"admin");
   const store=new PluginRegistryStore(platformRoot,db);
   return {registry:new PluginRegistry(store),references:new PluginReferences(store),close:()=>db.close()};
 }
 
 /** Serve-side delivery fence only; does not expire auth or adopt runtime claims. */
 export function openScheduleDeliveryStore(platformRoot: string): { store: PersonalScheduleStore; close(): void } {
-  const db = openControlDatabase(platformRoot, false);
+  const db = openControlDatabase(platformRoot, false,"schedule");
   return { store: new PersonalScheduleStore(db), close: () => db.close() };
 }
 
 /** Static Chat document access never starts a second account/process lifecycle. */
 export function openPluginDocumentStore(platformRoot: string, isUserEnabled: (id: string) => boolean) {
-  const db = openControlDatabase(platformRoot, false);
+  const db = openControlDatabase(platformRoot, false,"document");
   const store = new PluginRegistryStore(platformRoot, db);
   const installations = new PluginInstallationStore(db, store, isUserEnabled);
   return {
@@ -718,7 +770,7 @@ export class PersonalControlStore {
   readonly #ownerNonce = randomUUID();
   readonly #claims = new WeakMap<PersonalProviderClaim, ClaimOwner>();
   readonly #twinStreams = new WeakMap<object, readonly PersonalProviderClaim[]>();
-  readonly #twinSearches = new WeakMap<PersonalProviderClaim, {generation:number; argv:string[]; configHash:string; identityJson:string}>();
+  readonly #twinSearches = new WeakMap<PersonalProviderClaim, {generation:number; argv:string[]; configHash:string; identityJson:string;kind:"search"|"self";twinId?:string}>();
   readonly #twinRecoveryOwners = new Set<string>();
   readonly #intents = new WeakMap<PersonalProcessIntent, IntentOwner>();
   readonly #runtimeClaims = new WeakMap<PersonalRuntimeClaim, RuntimeOwner>();
@@ -747,7 +799,7 @@ export class PersonalControlStore {
       const rehearsal = options !== null && typeof options === "object" && Object.hasOwn(options, "rehearsal");
       const opts = fields(options, rehearsal ? ["isUserEnabled", "rehearsal"] : ["isUserEnabled"]);
       if (typeof opts.isUserEnabled !== "function" || (rehearsal && opts.rehearsal !== true)) fail("INVALID_INPUT");
-      return new PersonalControlStore(openControlDatabase(platformRoot,true), opts.isUserEnabled.bind(options) as (userId: string) => boolean, false, rehearsal, platformRoot);
+      return new PersonalControlStore(openControlDatabase(platformRoot,true,"personal"), opts.isUserEnabled.bind(options) as (userId: string) => boolean, false, rehearsal, platformRoot);
     });
   }
   /**
@@ -775,9 +827,9 @@ export class PersonalControlStore {
         let version: number | undefined;
         try { version = db.query<{ user_version: number }, []>("PRAGMA user_version").get()?.user_version; } // takes a SHARED lock
         catch { throw new PersonalRecoveryError("STORE_BUSY"); }
-        if (version !== undefined && version >= 4 && version < 33) throw new PersonalRecoveryError("STORE_NEEDS_MIGRATION");
+        if (version !== undefined && version >= 4 && version < 36) throw new PersonalRecoveryError("STORE_NEEDS_MIGRATION");
         if (version === 0) throw new PersonalRecoveryError("NOTHING_TO_RECOVER"); // empty file: a real open would only create the schema
-        if (version !== 33) fail("UNAVAILABLE");
+        if (version !== 36) fail("UNAVAILABLE");
         return new PersonalControlStore(db, () => true, true);
       } catch (error) {
         try { db?.close(); } catch { /* Keep cleanup details out of errors. */ }
@@ -800,6 +852,17 @@ export class PersonalControlStore {
   digitalTwins(): TwinStore {
     if (this.#closed || this.#readOnly) fail("UNAVAILABLE");
     return new TwinStore(this.#db, this.#isUserEnabled);
+  }
+  twinInstances(authorizeEnable:(instance:import('./digital-twin/instances.ts').TwinInstance)=>boolean=()=>false,authorizeScope:(instance:import('./digital-twin/instances.ts').TwinInstance,group:import('./digital-twin/instances.ts').TwinInstanceGroup,scope:import('./digital-twin/model.ts').TwinShareScope)=>boolean=()=>false):TwinInstances {
+    if(this.#closed || this.#readOnly)fail("UNAVAILABLE");return new TwinInstances(this.#db,this.#isUserEnabled,authorizeEnable,authorizeScope);
+  }
+  twinReceipts(agentRevision:(owner:string,agentId:string)=>number|null):TwinReceipts {
+    if(this.#closed || this.#readOnly)fail("UNAVAILABLE");return new TwinReceipts(this.#db,this.#isUserEnabled,agentRevision);
+  }
+  twinInstanceCatchup(agentRevision:(owner:string,agentId:string)=>number|null=()=>null):TwinInstanceCatchupStore {
+    if(this.#closed || this.#readOnly)fail('UNAVAILABLE');
+    const receipts=this.twinReceipts(agentRevision);
+    return new TwinInstanceCatchupStore(this.#db,this.#isUserEnabled,(window,event,self,now)=>receipts.ingestMember(window,event,self,now));
   }
   /** Recovery repairs reference facts and reports exact missing assets, never runtime ownership. */
   recoverPluginReferences():{missing:PluginResourceSelection[];retained:number} {
@@ -882,12 +945,56 @@ export class PersonalControlStore {
       if(!Array.isArray(argv) || JSON.stringify(argv)!==JSON.stringify(expected)) fail("CONFLICT");
     });
   }
+  assertTwinHistoryLaunch(handle:PersonalProviderClaim,userId:string,generation:number|null,identity:PersonalExternalIdentity|null,argv:readonly string[]):void {
+    const owner=this.#claimOwner(handle),history=owner.twinHistory;
+    this.#decision(userId,undefined,()=>{
+      if(!history || owner.userId!==userId || owner.provider!=="dws" || owner.kind || owner.purpose!=="operation" || generation!==history.window.identity.generation || !identity || JSON.stringify(validateIdentity(identity))!==history.identityJson || JSON.stringify(argv)!==JSON.stringify(history.argv)) fail("CONFLICT");
+      const claim=this.#grantClaim(owner,"operation");this.#capturedAuthority(owner);this.#binding(userId,"dws",generation);
+      if(claim.generation!==generation) fail("CONFLICT");if(history.instance)this.twinInstanceCatchup().assertCurrent(history.window);else this.digitalTwins().selfCatchup().assertCurrent(history.window);
+    });
+  }
   assertTwinSearchLaunch(handle:PersonalProviderClaim,userId:string,generation:number|null,identity:PersonalExternalIdentity|null,argv:readonly string[]):void {
     const owner=this.#claimOwner(handle), search=this.#twinSearches.get(handle);
     this.#decision(userId,undefined,()=>{
       if(!search || owner.userId!==userId || owner.provider!=="dws" || owner.kind || owner.purpose!=="operation" || generation!==search.generation || !identity || JSON.stringify(validateIdentity(identity))!==search.identityJson || JSON.stringify(argv)!==JSON.stringify(search.argv)) fail("CONFLICT");
       const claim=this.#grantClaim(owner,"operation");this.#capturedAuthority(owner);this.#binding(userId,"dws",generation);
-      if(claim.generation!==generation || this.#twinSearchConfiguration(userId,generation).hash!==search.configHash) fail("CONFLICT");
+      if(claim.generation!==generation || (search.kind==="self"?this.#twinSelfConfiguration(userId,generation):this.#twinSearchConfiguration(userId,generation,search.twinId)).hash!==search.configHash) fail("CONFLICT");
+    });
+  }
+  /** Dedicated owner-only capability; deliberately independent of shared plugin snapshots. */
+  claimOwnerMessage(userId:string,generation:number,scope:PersonalRunScope,argv:readonly string[],authorize:()=>boolean):PersonalProviderClaim {
+    return this.#decision(userId,undefined,()=>{
+      const run=this.#scope(scope), request=this.#request(userId,run.requestId);
+      const agent=JSON.parse(request.agent_json), source=JSON.parse(request.source_json);
+      if(run.userId!==userId || agent.ownerAccountId!==userId || ["agent","a2a"].includes(source.provider) || authorize()!==true) fail("CONFLICT");
+      this.#binding(userId,"dws",generation);
+      const identityJson=this.#account(userId,"dws")!.identity_json;
+      if(!identityJson) fail("CONFLICT");
+      const identity=JSON.parse(identityJson);
+      if(argv.length!==9 || argv[0]!=="chat" || argv[1]!=="+messages-send" || argv[2]!=="--user" || argv[3]!==identity.subjectId || argv[4]!=="--text" || typeof argv[5]!=="string" || !argv[5].trim() || argv[6]!=="--idempotency-key" || !argv[7] || argv[8]!=="--format=json")fail("INVALID_INPUT");
+      const claim=this.claimProvider(userId,"dws","operation");
+      const owner=this.#claimOwner(claim);
+      this.#db.query("UPDATE personal_provider_claims SET consumer_request_id=?,consumer_runtime_ticket=? WHERE ticket=?").run(run.requestId,run.ticket,owner.ticket);
+      owner.ownerMessage={generation,identityJson,argv:[...argv],scope,requestId:run.requestId,authorize};
+      return claim;
+    });
+  }
+  assertOwnerMessageLaunch(handle:PersonalProviderClaim,userId:string,generation:number|null,identity:PersonalExternalIdentity|null,argv:readonly string[]):void {
+    const owner=this.#claimOwner(handle),send=owner.ownerMessage;
+    this.#decision(userId,undefined,()=>{
+      if(!send || owner.userId!==userId || owner.provider!=="dws" || send.generation!==generation || !identity || JSON.stringify(validateIdentity(identity))!==send.identityJson || JSON.stringify(argv)!==JSON.stringify(send.argv) || send.authorize()!==true)fail("CONFLICT");
+      const run=this.#scope(send.scope),request=this.#request(userId,send.requestId);
+      this.#boundRuntime(request);
+      if(run.requestId!==send.requestId || JSON.parse(request.agent_json).ownerAccountId!==userId)fail("CONFLICT");
+      this.#grantClaim(owner,"operation");this.#capturedAuthority(owner);this.#binding(userId,"dws",send.generation);
+      if(this.#account(userId,"dws")!.identity_json!==send.identityJson)fail("CONFLICT");
+    });
+  }
+  armOwnerMessage(handle:PersonalProviderClaim,generation:number):PersonalProcessIntent {
+    const owner=this.#claimOwner(handle),send=owner.ownerMessage;if(!send || send.generation!==generation)fail("CONFLICT");
+    return this.#decision(owner.userId,undefined,time=>{
+      this.assertOwnerMessageLaunch(handle,owner.userId,generation,JSON.parse(send.identityJson),send.argv);
+      return this.#arm(owner,{kind:"owner_message",generation,identityJson:send.identityJson,argvHash:snapshotHash(send.argv),requestId:send.requestId},time);
     });
   }
   assertTwinSendLaunch(handle:PersonalProviderClaim,userId:string,generation:number|null,identity:PersonalExternalIdentity|null,argv:readonly string[]):void {
@@ -895,7 +1002,7 @@ export class PersonalControlStore {
     this.#decision(userId,undefined,()=>{
       if(!send || owner.userId!==userId || owner.provider!=="dws" || owner.kind || owner.purpose!=="operation" || generation!==send.generation || !identity || JSON.stringify(validateIdentity(identity))!==send.identityJson || JSON.stringify(argv)!==JSON.stringify(send.argv)) fail("CONFLICT");
       const claim=this.#grantClaim(owner,"operation");this.#capturedAuthority(owner);this.#binding(userId,"dws",generation);
-      const current=this.#twinSendConfiguration(userId,generation,send.conversationId);
+      const current=this.#twinSendConfiguration(userId,generation,send.conversationId,send.twinId,send.groupId);
       if(claim.generation!==generation || current.configHash!==send.configHash || current.groupHash!==send.groupHash || send.authorize()!==true) fail("CONFLICT");
     });
   }
@@ -1009,11 +1116,17 @@ export class PersonalControlStore {
     return guarded(() => {
       uuid(userId);
       if (this.#closed || this.#spawning) fail("UNAVAILABLE");
-      const run = this.#db.transaction(() => fn(integer(now === undefined ? Date.now() : now)));
-      if (!this.#readOnly) return run.immediate();
-      try { return run.deferred(); } catch (error) { // a held write lock shows up as SQLITE_BUSY on the first read
-        if (/BUSY|LOCKED/.test(String((error as { code?: string }).code))) throw new PersonalRecoveryError("STORE_BUSY");
-        throw error;
+      const started = performance.now(); let begin: number | undefined, bodyEnd: number | undefined;
+      const run = this.#db.transaction(() => { begin = performance.now(); try { return fn(integer(now === undefined ? Date.now() : now)); } finally { bodyEnd = performance.now(); } });
+      try {
+        if (!this.#readOnly) return run.immediate();
+        try { return run.deferred(); } catch (error) {
+          if (/BUSY|LOCKED/.test(String((error as { code?: string }).code))) throw new PersonalRecoveryError("STORE_BUSY");
+          throw error;
+        }
+      } finally {
+        const end = performance.now();
+        if (end - started >= 100) log("warn", "personal-control", "control_transaction_slow", { entry: "cleanup_decision", pid: process.pid, total_ms: Math.round(end-started), begin_ms: Math.round(Math.max(0,(begin ?? end)-started)), body_ms: Math.round(Math.max(0,(bodyEnd ?? begin ?? end)-(begin ?? end))), commit_ms: Math.round(Math.max(0,end-(bodyEnd ?? end))) });
       }
     });
   }
@@ -1275,7 +1388,7 @@ export class PersonalControlStore {
     const nonce = randomUUID(); const frozen = JSON.stringify(snapshot);
     this.#changed(this.#db.query(`INSERT INTO personal_process_intents(nonce,ticket,request_id,operation_id,snapshot_json,phase,armed_at,consumer_request_id)
       VALUES(?,?,?,?,?,'armed',?,?)`).run(nonce, owner.ticket, snapshot.kind === "operation" ? snapshot.requestId : null,
-        snapshot.kind === "operation" ? snapshot.operationId : null, frozen, time, snapshot.kind === "exec" || snapshot.kind === "operation" ? snapshot.requestId : null).changes);
+        snapshot.kind === "operation" ? snapshot.operationId : null, frozen, time, snapshot.kind === "exec" || snapshot.kind === "operation" || snapshot.kind === "owner_message" ? snapshot.requestId : null).changes);
     this.#changed(this.#db.query("UPDATE personal_provider_claims SET phase='armed',generation=? WHERE ticket=?")
       .run(snapshot.generation, owner.ticket).changes);
     const handle = Object.freeze({}) as PersonalProcessIntent;
@@ -1334,21 +1447,52 @@ export class PersonalControlStore {
       try{this.snapshots().release(row.request_id);}catch{/* Pending runtime/other consumer retains all run references. */}
     }
   }
-  #twinSearchConfiguration(userId:string,generation:number) {
-    const config=this.digitalTwins().getConfig(userId), account=this.#account(userId,"dws");
-    if(!config || !account?.identity_json) fail("CONFLICT");
+  #twinSearchConfiguration(userId:string,generation:number,twinId?:string) {
+    const config=twinId===undefined?this.digitalTwins().getConfig(userId):new TwinInstances(this.#db,this.#isUserEnabled).get(userId,twinId), account=this.#account(userId,"dws");
+    if(twinId===undefined) {const id=this.digitalTwins().legacyDefaultId(userId);const legacy=id?new TwinInstances(this.#db,this.#isUserEnabled).get(userId,id):null;if(!legacy || legacy.archivedAt!==null)fail("CONFLICT");}
+    if(!config || ("archivedAt" in config && config.archivedAt!==null) || !account?.identity_json) fail("CONFLICT");
     const principal=JSON.parse(account.identity_json) as PersonalExternalIdentity;
     if(config.identity.ownerAccountId!==userId || config.identity.generation!==generation || config.identity.subjectId!==principal.subjectId || config.identity.organizationId!==principal.organizationId) fail("CONFLICT");
     return {hash:snapshotHash(config),identityJson:account.identity_json};
   }
-  claimTwinSearch(userId:string,generation:number,query:string):PersonalProviderClaim {
+  #twinSelfConfiguration(userId:string,generation:number) {
+    const selected=this.#twinStreamConfiguration(userId,generation),account=this.#account(userId,"dws");
+    if(!account?.identity_json)fail("CONFLICT");return {hash:selected.hash,identityJson:account.identity_json};
+  }
+  claimTwinHistory(window:TwinCatchupWindow,mode:"messages"|"schema"="messages"):PersonalProviderClaim {
+    if(mode!=="messages"&&mode!=="schema")fail("INVALID_INPUT");
+    const frozen=JSON.parse(JSON.stringify(window)) as TwinCatchupWindow,userId=frozen.identity.ownerAccountId,generation=frozen.identity.generation;
+    return this.#decision(userId,undefined,()=>{
+      this.#binding(userId,"dws",generation);this.digitalTwins().selfCatchup().assertCurrent(frozen);
+      const config=this.#twinSearchConfiguration(userId,generation),claim=this.claimProvider(userId,"dws","operation");
+      this.#claimOwner(claim).twinHistory={window:frozen,argv:mode==="schema"?["schema","--cli-path","chat +chat-messages","--compact"]:historyArgv(frozen),identityJson:config.identityJson};return claim;
+    });
+  }
+  claimTwinInstanceHistory(window:import('./digital-twin/instance-catchup-store.ts').TwinInstanceCatchupWindow,from:number,to:number,mode:'messages'|'schema'='messages'):PersonalProviderClaim {
+    if(mode!=='messages'&&mode!=='schema')fail('INVALID_INPUT');integer(from);integer(to);
+    const frozen=JSON.parse(JSON.stringify(window)) as import('./digital-twin/instance-catchup-store.ts').TwinInstanceCatchupWindow,userId=frozen.identity.ownerAccountId,generation=frozen.identity.generation;
+    if(from<frozen.from||to>frozen.to||to<=from||to-from>300000)fail('CONFLICT');
+    return this.#decision(userId,undefined,()=>{
+      this.#binding(userId,'dws',generation);this.twinInstanceCatchup().assertCurrent(frozen);
+      const config=this.#twinSearchConfiguration(userId,generation,frozen.twinId),claim=this.claimProvider(userId,'dws','operation');
+      this.#claimOwner(claim).twinHistory={window:frozen,argv:mode==='schema'?['schema','--cli-path','chat +chat-messages','--compact']:historyArgv({...frozen,from,to}),identityJson:config.identityJson,instance:true};return claim;
+    });
+  }
+  armTwinHistory(handle:PersonalProviderClaim,generation:number):PersonalProcessIntent {
+    const owner=this.#claimOwner(handle),history=owner.twinHistory;if(!history || history.window.identity.generation!==generation)fail("CONFLICT");
+    return this.#decision(owner.userId,undefined,time=>{
+      this.assertTwinHistoryLaunch(handle,owner.userId,generation,JSON.parse(history.identityJson),history.argv);
+      return this.#arm(owner,{kind:"twin_history",generation,identityJson:history.identityJson,window:history.window,argvHash:snapshotHash(history.argv)},time);
+    });
+  }
+  claimTwinSearch(userId:string,generation:number,query:string,twinId?:string):PersonalProviderClaim {
     if(typeof query!=="string" || !query.trim() || query.length>512 || /[\x00-\x1f\x7f]/.test(query)) fail("INVALID_INPUT");
     return this.#decision(userId,undefined,()=>{
-      this.#binding(userId,"dws",generation); const config=this.#twinSearchConfiguration(userId,generation);
+      this.#binding(userId,"dws",generation); const config=this.#twinSearchConfiguration(userId,generation,twinId);
       const claim=this.claimProvider(userId,"dws","operation");
       const argv=["chat","+chat-search","--query",query,"--page-all","--page-limit","10","-f","json"];
-      this.#claimOwner(claim).twinSearchArgvHash=snapshotHash(argv);
-      this.#twinSearches.set(claim,{generation,configHash:config.hash,identityJson:config.identityJson,argv});
+      this.#claimOwner(claim).twinSearchArgvHash=snapshotHash(argv);this.#claimOwner(claim).twinSearchKind="search";if(twinId!==undefined)this.#claimOwner(claim).twinSearchTwinId=twinId;
+      this.#twinSearches.set(claim,{generation,configHash:config.hash,identityJson:config.identityJson,argv,kind:"search",...(twinId===undefined?{}:{twinId})});
       return claim;
     });
   }
@@ -1363,34 +1507,39 @@ export class PersonalControlStore {
   /** Exact current-principal lookup only; this is an operation claim, not health authority. */
   claimTwinSelf(userId:string,generation:number):PersonalProviderClaim {
     return this.#decision(userId,undefined,()=>{
-      this.#binding(userId,"dws",generation); const config=this.#twinSearchConfiguration(userId,generation);
+      this.#binding(userId,"dws",generation); const config=this.#twinSelfConfiguration(userId,generation);
       const principal=JSON.parse(config.identityJson) as PersonalExternalIdentity;
       const claim=this.claimProvider(userId,"dws","operation");
       const argv=["contact","user","search","--query",principal.subjectId,"--format","json"];
-      this.#claimOwner(claim).twinSearchArgvHash=snapshotHash(argv);
-      this.#twinSearches.set(claim,{generation,configHash:config.hash,identityJson:config.identityJson,argv});
+      this.#claimOwner(claim).twinSearchArgvHash=snapshotHash(argv);this.#claimOwner(claim).twinSearchKind="self";
+      this.#twinSearches.set(claim,{generation,configHash:config.hash,identityJson:config.identityJson,argv,kind:"self"});
       return claim;
     });
   }
-  #twinSendConfiguration(userId:string,generation:number,conversationId:string) {
-    const found=this.#twinSearchConfiguration(userId,generation), config=this.digitalTwins().getConfig(userId);
-    if(!config?.enabled) fail("CONFLICT");
-    const group=this.digitalTwins().listGroups(userId).find(g=>g.enabled && g.conversationId===conversationId && JSON.stringify(g.identity)===JSON.stringify(config.identity));
-    if(!group) fail("CONFLICT");
+  #twinSendConfiguration(userId:string,generation:number,conversationId:string,twinId?:string,groupId?:string) {
+    const found=this.#twinSearchConfiguration(userId,generation,twinId);
+    const config=twinId===undefined?this.digitalTwins().getConfig(userId):this.twinInstances().get(userId,twinId);
+    if(!config?.enabled || ('archivedAt' in config && config.archivedAt!==null)) fail("CONFLICT");
+    const groups=twinId===undefined?this.digitalTwins().listGroups(userId):this.twinInstances().listGroups(userId,twinId);
+    const group=groups.find(g=>g.enabled && g.conversationId===conversationId && (groupId===undefined||g.id===groupId) && JSON.stringify(g.identity)===JSON.stringify(config.identity));
+    if(!group)fail("CONFLICT");
     return {configHash:found.hash,groupHash:snapshotHash(group),identityJson:found.identityJson};
   }
   /** Trusted host only: authorize must recheck Task 4's already-consumed durable permit. */
-  claimTwinSend(userId:string,generation:number,input:TwinSendInput,authorize:()=>boolean):PersonalProviderClaim {
+  claimTwinSend(userId:string,generation:number,input:TwinSendInput,authorize:()=>boolean,twinId?:string):PersonalProviderClaim {
     if(typeof authorize!=="function" || isAsyncFunction(authorize) || isProxy(authorize)) fail("INVALID_INPUT");
     for(const value of [input.conversationId,input.replyToMessageId,input.expectedSenderId,input.idempotencyKey]) if(typeof value!=="string" || !value || value.length>512 || /[\x00-\x1f\x7f]/.test(value)) fail("INVALID_INPUT");
     if(typeof input.text!=="string" || !input.text.trim() || input.text.length>32768 || /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(input.text)) fail("INVALID_INPUT");
     return this.#decision(userId,undefined,()=>{
-      this.#binding(userId,"dws",generation);const config=this.#twinSendConfiguration(userId,generation,input.conversationId);
+      this.#binding(userId,"dws",generation);
+      const draft=twinId===undefined?null:this.digitalTwins().deliveryDraft(input.idempotencyKey);
+      if(twinId!==undefined && (!draft || draft.authority.version!==2 || draft.authority.twinId!==twinId || draft.authority.identity.ownerAccountId!==userId || draft.authority.conversationId!==input.conversationId || draft.authority.triggerMessageId!==input.replyToMessageId || draft.authority.senderId!==input.expectedSenderId))fail("CONFLICT");
+      const groupId=draft?.authority.groupId;const config=this.#twinSendConfiguration(userId,generation,input.conversationId,twinId,groupId);
       if(authorize()!==true) fail("CONFLICT");
       if (this.#db.query("SELECT 1 FROM personal_provider_claims WHERE user_id=? AND provider='dws' AND released_at IS NULL AND claim_kind='ordinary'").get(userId)) throw new TwinSendBusyError();
       const claim=this.claimProvider(userId,"dws","operation");
       const argv=["chat","+messages-reply","--group",input.conversationId,"--message-id",input.replyToMessageId,"--content",input.text,"--idempotency-key",input.idempotencyKey];
-      this.#claimOwner(claim).twinSend={generation,...config,conversationId:input.conversationId,senderHash:snapshotHash(input.expectedSenderId),argv,authorize};
+      this.#claimOwner(claim).twinSend={generation,...config,conversationId:input.conversationId,senderHash:snapshotHash(input.expectedSenderId),argv,authorize,...(twinId===undefined?{}:{twinId}),...(groupId===undefined?{}:{groupId})};
       return claim;
     });
   }
@@ -1409,14 +1558,12 @@ export class PersonalControlStore {
     });
   }
   #twinStreamConfiguration(userId: string, generation: number) {
-    const config=this.digitalTwins().getConfig(userId), account=this.#account(userId,"dws");
-    if(!config?.enabled || !account?.identity_json) fail("CONFLICT");
+    const account=this.#account(userId,"dws");if(!account?.identity_json || account.generation!==generation || account.state!=="connected")fail("CONFLICT");
     const principal=JSON.parse(account.identity_json) as PersonalExternalIdentity;
-    if(config.identity.ownerAccountId!==userId || config.identity.generation!==generation || config.identity.subjectId!==principal.subjectId || config.identity.organizationId!==principal.organizationId) fail("CONFLICT");
-    const groups=this.digitalTwins().listGroups(userId).filter(g=>g.enabled && JSON.stringify(g.identity)===JSON.stringify(config.identity));
-    if(groups.length<1 || groups.length>500) fail("CONFLICT");
-    groups.sort((a,b)=>a.conversationId.localeCompare(b.conversationId));
-    return {groups,hash:snapshotHash({config,groups})};
+    const ident=JSON.stringify({ownerAccountId:userId,organizationId:principal.organizationId,subjectId:principal.subjectId,generation});
+    const groups=this.#db.query<{conversationId:string},[string,string]>(`SELECT DISTINCT g.conversation_id AS conversationId FROM twin_groups g JOIN twin_instances i ON i.id=g.twin_id WHERE g.owner=? AND i.owner=g.owner AND g.identity_json=? AND g.enabled=1 AND i.enabled=1 AND i.archived_at IS NULL AND i.identity_json=g.identity_json ORDER BY g.conversation_id LIMIT 501`).all(userId,ident);
+    if(groups.length<1 || groups.length>500)fail("CONFLICT");
+    return {groups,hash:snapshotHash({owner:userId,generation,identityJson:account.identity_json})};
   }
   /** One private owner with one child per selected group and one at-me child. */
   claimTwinStream(userId: string, generation: number): { readonly groups: readonly {readonly conversationId:string;readonly claim:PersonalProviderClaim}[]; readonly mention: PersonalProviderClaim } {
@@ -1519,7 +1666,7 @@ export class PersonalControlStore {
   }
   /** Restore only cleanup authority after every prior consumer/helper is independently closed. */
   twinRecoveryOwners(): string[] {
-    return this.#db.query<{owner:string}, []>("SELECT user_id AS owner FROM personal_twin_stream_owners WHERE provider='dws' UNION SELECT owner FROM twin_configs UNION SELECT json_extract(identity_json,'$.ownerAccountId') AS owner FROM twin_active_tasks UNION SELECT owner FROM twin_drafts ORDER BY owner").all().map(row => row.owner).filter(owner => typeof owner === "string" && owner.length > 0);
+    return this.#db.query<{owner:string}, []>("SELECT user_id AS owner FROM personal_twin_stream_owners WHERE provider='dws' UNION SELECT owner FROM twin_instances UNION SELECT json_extract(identity_json,'$.ownerAccountId') AS owner FROM twin_active_tasks UNION SELECT owner FROM twin_drafts ORDER BY owner").all().map(row => row.owner).filter(owner => typeof owner === "string" && owner.length > 0);
   }
   hasTwinStreamOwner(userId: string): boolean {
     return !!this.#db.query("SELECT 1 FROM personal_twin_stream_owners WHERE user_id=? AND provider='dws'").get(userId);
@@ -1637,7 +1784,7 @@ export class PersonalControlStore {
     const claim = this.#grantClaim(owner.claim, owner.claim.purpose); const intent = this.#intent(owner);
     if (intent.cancel || intent.closed_at !== null || (intent.phase !== "armed" && intent.phase !== "spawned")) fail("CONFLICT");
     // Native exec shares the account-hash gate, and also requires the durable run consumer fence.
-    if ((snapshot.kind !== claim.purpose && !(snapshot.kind === "exec" && claim.purpose === "operation") && !(snapshot.kind === "twin_stream" && owner.claim.kind) && !((snapshot.kind === "twin_search" || snapshot.kind === "twin_send") && claim.purpose === "operation"))
+    if ((snapshot.kind !== claim.purpose && !(snapshot.kind === "exec" && claim.purpose === "operation") && !(snapshot.kind === "twin_stream" && owner.claim.kind) && !((snapshot.kind === "owner_message" || snapshot.kind === "twin_search" || snapshot.kind === "twin_send" || snapshot.kind === "twin_history") && claim.purpose === "operation"))
       || snapshot.generation !== claim.generation) fail("CONFLICT");
     if(snapshot.kind==="operation" || snapshot.kind==="exec"){
       if(intent.consumer_request_id!==snapshot.requestId || claim.consumer_request_id!==snapshot.requestId || claim.consumer_runtime_ticket!==snapshot.runtimeClaimTicket)fail("CONFLICT");
@@ -1658,19 +1805,30 @@ export class PersonalControlStore {
         // Final pre-start check only. A consumed approval is not an ongoing process/credential lease.
         if (firstStartTime !== undefined && (firstStartTime < approval.created_at || firstStartTime >= approval.expires_at)) fail("CONFLICT");
       } else if (operation.approval_class !== "admission") fail("CONFLICT");
+    } else if(snapshot.kind==="owner_message") {
+      const send=owner.claim.ownerMessage;
+      if(!send || snapshotHash(send.argv)!==snapshot.argvHash || send.requestId!==snapshot.requestId || send.identityJson!==snapshot.identityJson)fail("CONFLICT");
+      this.#scope(send.scope);this.#boundRuntime(this.#request(owner.claim.userId,send.requestId));
+      this.#binding(owner.claim.userId,"dws",snapshot.generation);
+      if(this.#account(owner.claim.userId,"dws")!.identity_json!==snapshot.identityJson || send.authorize()!==true)fail("CONFLICT");
+    } else if(snapshot.kind==="twin_history") {
+      const history=owner.claim.twinHistory,account=this.#account(owner.claim.userId,owner.claim.provider);
+      if(!history || owner.claim.kind || !account || account.identity_json!==snapshot.identityJson || snapshotHash(history.argv)!==snapshot.argvHash || snapshotHash(history.window)!==snapshotHash(snapshot.window))fail("CONFLICT");
+      this.#binding(owner.claim.userId,owner.claim.provider,snapshot.generation);if(history.instance)this.twinInstanceCatchup().assertCurrent(snapshot.window);else this.digitalTwins().selfCatchup().assertCurrent(snapshot.window);
     } else if(snapshot.kind==="twin_search") {
       const account=this.#account(owner.claim.userId,owner.claim.provider);
-      if(owner.claim.kind || owner.claim.twinSearchArgvHash!==snapshot.argvHash || !account || account.identity_json!==snapshot.identityJson || this.#twinSearchConfiguration(owner.claim.userId,snapshot.generation).hash!==snapshot.configHash) fail("CONFLICT");
+      if(owner.claim.kind || owner.claim.twinSearchArgvHash!==snapshot.argvHash || !account || account.identity_json!==snapshot.identityJson || (owner.claim.twinSearchKind==="self"?this.#twinSelfConfiguration(owner.claim.userId,snapshot.generation):this.#twinSearchConfiguration(owner.claim.userId,snapshot.generation,owner.claim.twinSearchTwinId)).hash!==snapshot.configHash) fail("CONFLICT");
       this.#binding(owner.claim.userId,owner.claim.provider,snapshot.generation);
     } else if(snapshot.kind==="twin_send") {
       const send=owner.claim.twinSend,account=this.#account(owner.claim.userId,owner.claim.provider);
-      const current=this.#twinSendConfiguration(owner.claim.userId,snapshot.generation,snapshot.conversationId);
+      const current=this.#twinSendConfiguration(owner.claim.userId,snapshot.generation,snapshot.conversationId,send?.twinId,send?.groupId);
       if(!send || owner.claim.kind || !account || account.identity_json!==snapshot.identityJson || snapshotHash(send.argv)!==snapshot.argvHash || send.senderHash!==snapshot.senderHash || current.configHash!==snapshot.configHash || current.groupHash!==snapshot.groupHash || send.authorize()!==true) fail("CONFLICT");
       this.#binding(owner.claim.userId,owner.claim.provider,snapshot.generation);
     } else if(snapshot.kind==="twin_stream") {
       const account=this.#account(owner.claim.userId,owner.claim.provider);
       const stream=this.#db.query<{owner_nonce:string;config_hash:string;generation:number},[string]>("SELECT owner_nonce,config_hash,generation FROM personal_twin_stream_owners WHERE user_id=? AND provider='dws'").get(owner.claim.userId);
-      if(!owner.claim.kind || snapshot.slot !== owner.claim.streamSlot || !account || account.identity_json!==snapshot.identityJson || !stream || stream.owner_nonce!==this.#ownerNonce || stream.generation!==snapshot.generation || stream.config_hash!==snapshot.configHash || this.#twinStreamConfiguration(owner.claim.userId,snapshot.generation).hash!==snapshot.configHash) fail("CONFLICT");
+      const selected=this.#twinStreamConfiguration(owner.claim.userId,snapshot.generation);
+      if(!owner.claim.kind || snapshot.slot !== owner.claim.streamSlot || !account || account.identity_json!==snapshot.identityJson || !stream || stream.owner_nonce!==this.#ownerNonce || stream.generation!==snapshot.generation || stream.config_hash!==snapshot.configHash || selected.hash!==snapshot.configHash || (snapshot.slot!=="mention" && !selected.groups.some(g=>`group:${snapshotHash(g.conversationId)}`===snapshot.slot))) fail("CONFLICT");
       this.#binding(owner.claim.userId,owner.claim.provider,snapshot.generation);
     } else if(snapshot.kind==="exec" && snapshot.authentication==="none") {
       if(snapshot.generation!==null||snapshot.accountHash!==null||this.plugins().version(this.#captured(owner.claim)!.selection.ref).pkg.definition.auth!==null)fail("CONFLICT");
@@ -1732,7 +1890,11 @@ export class PersonalControlStore {
    */
   readClaimAuthority(handle: PersonalProcessIntent): PersonalClaimAuthority {
     const owner = this.#intentOwner(handle);
-    if (this.#closed || this.#spawning || this.#db.inTransaction) return "unavailable";
+    if (this.#closed || this.#spawning || this.#db.inTransaction) {
+      owner.authorityUnavailableReason = this.#closed ? "closed" : this.#spawning ? "spawning" : "in_transaction";
+      return "unavailable";
+    }
+    delete owner.authorityUnavailableReason;
     try {
       this.#db.exec("PRAGMA busy_timeout=0");
       return this.#db.transaction((): PersonalClaimAuthority => {
@@ -1741,8 +1903,19 @@ export class PersonalControlStore {
         this.#authority(owner); return "allowed";
       }).deferred();
     } catch (error) {
-      return error instanceof PersonalControlError && (error.code === "CONFLICT" || error.code === "NOT_FOUND") ? "cancel" : "unavailable";
+      if (error instanceof PersonalControlError && (error.code === "CONFLICT" || error.code === "NOT_FOUND")) return "cancel";
+      const code = typeof error === "object" && error !== null && "code" in error ? error.code : undefined;
+      owner.authorityUnavailableReason = typeof code === "string" && (code === "SQLITE_BUSY" || code.startsWith("SQLITE_BUSY_")) ? "sqlite_busy"
+        : typeof code === "string" && (code === "SQLITE_LOCKED" || code.startsWith("SQLITE_LOCKED_")) ? "sqlite_locked" : "other";
+      return "unavailable";
     } finally { this.#db.exec("PRAGMA busy_timeout=5000"); }
+  }
+  /** Fixed, non-sensitive diagnostic for ProcessHost after an unavailable authority read. */
+  claimAuthorityDiagnostic(handle: PersonalProcessIntent): { kind: string; reason: AuthorityUnavailableReason } {
+    const owner = this.#intentOwner(handle);
+    let kind: unknown; try { kind = (JSON.parse(owner.snapshot) as IntentSnapshot).kind; } catch { kind = undefined; }
+    const kinds = ["owner_message", "auth", "health", "twin_stream", "twin_history", "twin_search", "twin_send", "twin_stop", "twin_cleanup_probe", "operation", "exec"];
+    return { kind: typeof kind === "string" && kinds.includes(kind) ? kind : "unknown", reason: owner.authorityUnavailableReason ?? "other" };
   }
   /** Unknown cleanup holds both slot and armed record; cannot be used as release/closed proof. */
   markClaimCleanupPending(handle: PersonalProcessIntent): void {
@@ -2082,10 +2255,18 @@ export class PersonalControlStore {
   }
 
   /** Inside admission's IMMEDIATE transaction: freeze source facts and the group execution lock together. */
-  #registerTwinAdmission(userId: string, value: ReturnType<typeof validateAdmission>, twin: NonNullable<PersonalRequestSource["digitalTwin"]>, requester: Record<string, unknown> | undefined, taskId: string, now: number): void {
+  #registerTwinAdmission(userId: string, value: ReturnType<typeof validateAdmission>, twin: NonNullable<PersonalRequestSource["digitalTwin"]>, requester: Record<string, unknown> | undefined, taskId: string, now: number, instanceClaim?:{token:string;agentRevision:(owner:string,agentId:string)=>number|null}): void {
     if (value.source.provider !== "digital_twin" || value.agent.ownerAccountId !== userId || value.agent.agentId !== twin.agentId || twin.identity.ownerAccountId !== userId
       || requester?.kind !== "twin_member" || requester.organization_id !== twin.identity.organizationId || typeof requester.subject_id !== "string") fail("CONFLICT");
     const ident = JSON.stringify({ ownerAccountId: twin.identity.ownerAccountId, organizationId: twin.identity.organizationId, subjectId: twin.identity.subjectId, generation: twin.identity.generation });
+    if(instanceClaim!==undefined) {
+      if(twin.version!==2 || !twin.twinId || value.source.connectionScope!==`twin:${createHash("sha256").update(JSON.stringify([twin.twinId,twin.identity])).digest("hex")}`)fail("CONFLICT");
+      const active=this.#db.query<{task_id:string},[string,string,string,string]>('SELECT task_id FROM twin_instance_active WHERE twin_id=? AND identity_json=? AND conversation_id=? AND message_id=?').get(twin.twinId,ident,value.source.conversationId,value.source.messageId);
+      if(active){if(active.task_id!==taskId)fail("CONFLICT");return;}
+      this.twinReceipts(instanceClaim.agentRevision).markAdmitted(userId,twin.twinId,instanceClaim.token,taskId,now);return;
+    }
+    if (twin.version===2 && (!twin.twinId || this.digitalTwins().legacyDefaultId(userId)!==twin.twinId)) fail("CONFLICT");
+    if (twin.version===undefined && twin.twinId!==undefined) fail("CONFLICT");
     if (value.source.connectionScope !== `twin:${createHash("sha256").update(ident).digest("hex")}`) fail("CONFLICT");
     const config = this.#db.query<{agent_id:string;identity_json:string;enabled:number;revision:number}, [string]>("SELECT agent_id,identity_json,enabled,revision FROM twin_configs WHERE owner=?").get(userId);
     const group = this.#db.query<{identity_json:string;conversation_id:string;enabled:number;scope_json:string;revision:number;reply_mode:string;host_execution_authorized:number}, [string,string]>("SELECT identity_json,conversation_id,enabled,scope_json,revision,reply_mode,host_execution_authorized FROM twin_groups WHERE owner=? AND id=?").get(userId,twin.groupId);
@@ -2105,14 +2286,14 @@ export class PersonalControlStore {
    * Immutable source+Agent and caller idempotency identity; replay never reauthorizes mutable pins. `teamContext` is the serialized
    * team envelope of a NEW row (a function is evaluated only on insert, never on a replay); a replay keeps the original envelope.
    */
-  admitRequest(userId: string, input: PersonalAdmissionInput, now?: number, options?: { publicConversation?: PublicConversation; schedule?: import("./schedule-conversation.ts").ScheduleOrigin; requestId?: string; teamContext?: string | null | (() => string | null); pluginIds?: readonly string[]; correlationId?: string; requester?: Record<string, unknown>; installation?: { installationId: string; hostAccountId: string }; digitalTwin?: NonNullable<PersonalRequestSource["digitalTwin"]> }): PersonalAdmittedRequest {
+  admitRequest(userId: string, input: PersonalAdmissionInput, now?: number, options?: { publicConversation?: PublicConversation; schedule?: import("./schedule-conversation.ts").ScheduleOrigin; requestId?: string; teamContext?: string | null | (() => string | null); pluginIds?: readonly string[]; correlationId?: string; requester?: Record<string, unknown>; installation?: { installationId: string; hostAccountId: string }; digitalTwin?: NonNullable<PersonalRequestSource["digitalTwin"]>; twinInstanceClaim?:{token:string;agentRevision:(owner:string,agentId:string)=>number|null} }): PersonalAdmittedRequest {
     return this.#decision(userId, now, (time) => {
       // `pluginIds` marks a delegated-call scope (R6-3: the sharer's side of a member's shared-plugin calls): its policy may legitimately be empty and its plugin snapshot is filtered.
       const value = validateAdmission(input, { allowEmptyPolicy: options?.pluginIds !== undefined });
       const existing = this.#matchAdmitted(userId, value);
       const twin = options?.digitalTwin !== undefined && options.requester?.delegated_for === undefined ? options.digitalTwin : undefined;
       if (existing !== null) {
-        if (twin !== undefined) this.#registerTwinAdmission(userId, value, twin, options?.requester, existing.requestId, time);
+        if (twin !== undefined) this.#registerTwinAdmission(userId, value, twin, options?.requester, existing.requestId, time,options?.twinInstanceClaim);
         return existing;
       }
       // The source decides the mode, and only a store opened in the same mode may admit it.
@@ -2132,7 +2313,7 @@ export class PersonalControlStore {
         source_json,agent_json,input,input_digest,policy_json,catalog_revision,created_at,team_context_json,plugin_capture_eligible,requester_json) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,1,?)`)
         .run(requestId, userId, value.sourceKey, value.idempotencyKey, value.admission, JSON.stringify({ ...value.source, ...(options?.digitalTwin === undefined ? {} : { digitalTwin: options.digitalTwin }), ...(options?.publicConversation === undefined ? {} : { publicConversation: publicConversationSchema.parse(options.publicConversation) }), ...(options?.schedule === undefined ? {} : { schedule: options.schedule }), ...(options?.correlationId === undefined ? {} : { correlationId: options.correlationId }), ...(options?.installation === undefined ? {} : { installation: options.installation }) }),
           JSON.stringify(value.agent), value.input, value.digest, JSON.stringify(value.policy), value.policy.catalogRevision, time, teamContext, options?.requester === undefined ? null : JSON.stringify(options.requester));
-      if (twin !== undefined) this.#registerTwinAdmission(userId, value, twin, options?.requester, requestId, time);
+      if (twin !== undefined) this.#registerTwinAdmission(userId, value, twin, options?.requester, requestId, time,options?.twinInstanceClaim);
       for (const account of accounts) {
         const connected = account.state === "connected" && !this.#rehearsal; // a rehearsal request never pins a real account
         this.#db.query("INSERT INTO personal_request_accounts(request_id,user_id,provider,generation,identity_json) VALUES(?,?,?,?,?)")

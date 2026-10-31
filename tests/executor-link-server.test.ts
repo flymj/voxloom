@@ -80,6 +80,7 @@ interface FakeExecutor {
   channel: LinkChannel;
   received: Uint8Array[];
   dispatches: Array<Record<string, unknown>>;
+  cancels:string[];
   mute(): void;
   awaitGate: PromiseWithResolvers<{ status: string; resultText?: string }>;
   close(): void;
@@ -88,6 +89,7 @@ interface FakeExecutorOptions { dispatchParams?: z.ZodTypeAny; dispatchError?: s
 async function connectExecutor(dir: string, secret = SECRET, options: FakeExecutorOptions = {}): Promise<FakeExecutor> {
   const received: Uint8Array[] = [];
   const dispatches: Array<Record<string, unknown>> = [];
+  const cancels:string[]=[];
   const awaitGate = Promise.withResolvers<{ status: string; resultText?: string }>();
   let muted = false;
   let channel!: LinkChannel;
@@ -102,7 +104,7 @@ async function connectExecutor(dir: string, secret = SECRET, options: FakeExecut
     channel.register("run.resume", { params: z.object({ runRef: z.string() }).passthrough(), codes: [],
       handler: () => ({ runtimeRunId: "rt-1", taskId: "task-1" }) });
     channel.register("run.status", { params: z.object({ runRef: z.string() }).strict(), codes: [], handler: () => ({ status: "running" }) });
-    channel.register("run.cancel", { params: z.object({ runRef: z.string() }).strict(), codes: [], handler: () => ({}) });
+    channel.register("run.cancel", { params: z.object({ runRef: z.string() }).strict(), codes: [], handler: p => {cancels.push(p.runRef);return {};} });
     channel.register("run.await", { params: z.object({ runRef: z.string() }).strict(), codes: [], handler: () => awaitGate.promise });
     return channel;
   });
@@ -113,7 +115,7 @@ async function connectExecutor(dir: string, secret = SECRET, options: FakeExecut
       data(s, chunk) { received.push(new Uint8Array(chunk)); if (!muted) handlers.data!(s, chunk); },
     },
   });
-  const executor: FakeExecutor = { channel, received, dispatches, mute: () => { muted = true; }, awaitGate, close: () => socket.end() };
+  const executor: FakeExecutor = { channel, received, dispatches, cancels, mute: () => { muted = true; }, awaitGate, close: () => socket.end() };
   cleanup.push(() => socket.end());
   return executor;
 }
@@ -907,4 +909,20 @@ describe('agent_loop bridge', () => {
     server.releaseRun(runRef); await expect(invoke()).rejects.toThrow('agent_loop_unavailable');
     expect(calls).toEqual([{operation:'start',args:{goal:'follow'},toolCallId:'tc'}]);
   });
+});
+test('a sent dispatch failure retains its exact cleanup handle until terminal acknowledgement',async()=>{
+ const {server,dir}=await startServer();const executor=await connectReady(server,dir,{dispatchParams:linkSchemas.dispatchParams,dispatchError:'run_failed'});
+ let error:unknown;try{await server.dispatchRun(dispatchArgs());}catch(e){error=e;}
+ expect(error).toMatchObject({code:'executor_run_failed'});
+ const module=await import('../src/executor/link-server.ts');const cleanup=(module as any).dispatchCleanupOf?.(error);expect(cleanup).toBeDefined();
+ await until(()=>executor.cancels.length===1);expect(executor.cancels).toEqual([cleanup.runRef]);
+ let settled=false;const wait=server.awaitRun(cleanup.runRef).then(result=>{settled=true;return result;});await tick(10);expect(settled).toBe(false);
+ executor.awaitGate.resolve({status:'cancelled'});expect((await wait).status).toBe('cancelled');server.releaseRun(cleanup.runRef);await expect(server.awaitRun(cleanup.runRef)).rejects.toThrow();
+});
+test('a sent dispatch cleanup cannot prove closure after its original session disconnects',async()=>{
+ const {server,dir}=await startServer();const executor=await connectReady(server,dir,{dispatchParams:linkSchemas.dispatchParams,dispatchError:'run_failed'});
+ let failure:unknown;try{await server.dispatchRun(dispatchArgs());}catch(e){failure=e;}const module=await import('../src/executor/link-server.ts');const cleanup=(module as any).dispatchCleanupOf?.(failure);expect(cleanup).toBeDefined();executor.close();await until(()=>!server.isLive());await expect(server.awaitRun(cleanup.runRef)).rejects.toThrow();
+});
+test('dispatch without live session has explicit not-sent evidence',async()=>{
+ const {server}=await startServer();let failure:unknown;try{await server.dispatchRun(dispatchArgs());}catch(error){failure=error;}expect(failure).toMatchObject({code:'executor_unavailable'});const module=await import('../src/executor/link-server.ts');expect(module.dispatchNeverReachedExecutor(failure)).toBe(true);expect(module.dispatchCleanupOf(failure)).toBeNull();
 });
