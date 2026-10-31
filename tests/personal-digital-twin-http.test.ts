@@ -14,6 +14,17 @@ test("group limit is a clear conflict on the selection and read routes", async (
   }
 });
 
+test("an unsatisfied twin contract is distinguishable from a generic outage and cannot be forged", async () => {
+  const send = async (twin: unknown) => {
+    const http = new PersonalHttp({ origin, auth: { user: () => ({ userId: owner } as never) }, service: {} as never, twin } as never);
+    const response = await http.handle(new Request(origin + path + "/group-search", { method: "POST", headers: { origin, "x-voxloom-account-id": owner, "content-type": "application/json" }, body: JSON.stringify({ query: "Team" }) }));
+    return { status: response?.status, body: await response?.json() } as { status?: number; body?: unknown };
+  };
+  const typed = await send({ search: async () => { throw new PersonalControlError("twin_contract_unavailable"); } });
+  expect(typed.status).toBe(503); expect(typed.body).toMatchObject({ code: "twin_contract_unavailable" });
+  const forged = await send({ search: async () => { throw Error("twin_contract_unavailable"); } });
+  expect(forged.status).toBe(503); expect(forged.body).toMatchObject({ code: "unavailable" });
+});
 test("twin routes inherit owner session and CSRF protection and reject invented identity", async () => {
   const calls: unknown[] = [];
   const twin = {

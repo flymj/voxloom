@@ -207,6 +207,9 @@ test("workbench HTTP opens an agent thread and accepts a message", async () => {
     };
     const home = await fetch(`${origin}/`);
     expect(home.ok).toBe(true);
+    const homeCsp = home.headers.get("content-security-policy");
+    expect(homeCsp).toContain("script-src 'self'");
+    expect(homeCsp).not.toContain("'unsafe-inline'");
     const homeHtml = await home.text();
     expect(homeHtml).toContain("LOCAL APP");
     expect(homeHtml).toContain("team-chips");
@@ -220,6 +223,8 @@ test("workbench HTTP opens an agent thread and accepts a message", async () => {
     expect(await markdownScript.text()).toContain("voxloomWorkbenchMarkdown");
     const script = await fetch(`${origin}/assets/workbench.js`);
     expect(script.ok).toBe(true);
+    expect(script.status).toBe(200);
+    expect(script.headers.get("content-type")).toContain("text/javascript");
     const scriptText = await script.text();
     expect(() => new Function(scriptText)).not.toThrow();
     expect(scriptText).toContain("正在思考");
@@ -232,6 +237,9 @@ test("workbench HTTP opens an agent thread and accepts a message", async () => {
     expect(scriptText).toContain("error.status === 401");
     const manifest = await fetch(`${origin}/manifest.webmanifest`);
     expect(manifest.ok).toBe(true);
+    expect(manifest.status).toBe(200);
+    expect(manifest.headers.get("content-type")).toContain("application/manifest+json");
+    expect(manifest.headers.get("content-security-policy")).toContain("script-src 'self'");
     expect(await manifest.json()).toMatchObject({
       name: "VoxLoom",
       display: "standalone",
@@ -239,9 +247,18 @@ test("workbench HTTP opens an agent thread and accepts a message", async () => {
     });
     const icon = await fetch(`${origin}/assets/app.svg`);
     expect(icon.ok).toBe(true);
+    expect(icon.status).toBe(200);
+    expect(icon.headers.get("content-type")).toContain("image/svg+xml");
     expect(await icon.text()).toContain("svg");
     const css = await fetch(`${origin}/assets/workbench.css`);
+    expect(css.status).toBe(200);
+    expect(css.headers.get("content-type")).toContain("text/css");
     expect((await css.text())).toContain(".msg .md pre");
+    const imeScript = await fetch(`${origin}/assets/workbench-ime.js`);
+    expect(imeScript.status).toBe(200);
+    expect(imeScript.headers.get("content-type")).toContain("text/javascript");
+    const missing = await fetch(`${origin}/assets/not-found.js`);
+    expect(missing.status).toBe(404);
     const session = await fetch(`${origin}/api/workbench/v1/session`, {
       headers: { authorization: headers.authorization },
     });
