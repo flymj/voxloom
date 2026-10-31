@@ -3,13 +3,27 @@ import { fail } from "../control-validation.ts";
 import { TwinAdmissionInvalidError, TwinTriggerConsumer, type TwinAdmissionPort } from "./admission.ts";
 import { TwinDelivery, deliveryAuthorityFromAdmission, recoverInterruptedDeliveries } from "./delivery.ts";
 import { createManagedDwsContractHost } from "./managed-contract.ts";
-import { createManagedTwinListener, isTwinContractUnavailable, ManagedTwinDwsPort } from "./managed-port.ts";
+import { createManagedTwinListener, isTwinContractUnavailable, ManagedTwinDwsPort, twinContractFailure } from "./managed-port.ts";
 import { TwinService } from "./service.ts";
 import type { TwinDraft, TwinGroup, TwinIdentity } from "./model.ts";
 import type { TwinConfigInput, TwinHttpPort } from "./http.ts";
 import { TwinResourceAuthority } from "./resource-authority.ts";
 import { TwinSharePlanner, type ShareRequest } from "./share-plan.ts";
 import { TwinResourceFence, type ResourceFenceKey } from "./resource-fence.ts";
+import type { TwinProbeFailure } from "./managed-contract.ts";
+
+/** Probe causes map to distinct transport codes so the console can point at the real blocker. */
+const PROBE_FAILURES = {
+  twin_probe_cancelled: "UNAVAILABLE",
+  twin_probe_not_connected: "twin_dws_not_connected",
+  twin_probe_commands_not_ready: "twin_dws_not_ready",
+  twin_probe_claim_busy: "twin_dws_busy",
+  twin_probe_claim_failed: "twin_dws_busy",
+  twin_probe_execution_failed: "twin_dws_command_failed",
+  twin_probe_authority_invalid: "twin_dws_authority_invalid",
+  twin_probe_version_mismatch: "twin_contract_unavailable",
+  twin_probe_schema_mismatch: "twin_contract_unavailable",
+} as const satisfies Record<TwinProbeFailure,"UNAVAILABLE"|"twin_dws_not_connected"|"twin_dws_not_ready"|"twin_dws_busy"|"twin_dws_command_failed"|"twin_dws_authority_invalid"|"twin_contract_unavailable">;
 
 type Agents = { list(owner: string): Array<{ ownerAccountId: string; agentId: string; revision: number; kind?: string }> };
 type Service = { twinAdmissionPort(owner: string, agents: Agents): TwinAdmissionPort };
@@ -133,7 +147,12 @@ export class TwinHost implements TwinHttpPort {
     const controller = new AbortController(); this.searches.add(controller);
     let result;
     try { result = await this.twin.searchGroups(new ManagedTwinDwsPort(this.control, this.managed), identity, query, controller.signal); }
-    catch (error) { if (isTwinContractUnavailable(error)) fail("twin_contract_unavailable"); throw error; }
+    catch (error) {
+      const failure = twinContractFailure(error);
+      if (failure) fail(PROBE_FAILURES[failure]);
+      if (isTwinContractUnavailable(error)) fail("twin_contract_unavailable");
+      throw error;
+    }
     finally { this.searches.delete(controller); }
     if (JSON.stringify(this.identity(owner)) !== JSON.stringify(identity)) fail("CONFLICT");
     return { complete: result.complete, candidates: result.candidates.map(candidate => ({ id: candidate.id, name: candidate.name, hint: candidate.conversationId.slice(-8), expiresAt: candidate.expiresAt })) };
