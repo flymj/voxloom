@@ -81,6 +81,10 @@ test("trusted twin admission retains the real sender and reuses the task after a
     await expect(service.admitDigitalTwinTask({ ...input, agent: { ...input.agent, ownerAccountId: "22222222-2222-4222-8222-222222222222" } })).rejects.toThrow();
     await expect(service.admitDigitalTwinTask({ ...input, group: { ...group, id: "unselected" } })).rejects.toThrow();
     expect(port.isCurrent(first.request.requestId)).toBe(true);
+    const savedSource=control.readRequest(identity.ownerAccountId,first.request.requestId).source,rawSource=new Database(join(path,"control/personal-tools.sqlite"));
+    rawSource.query("UPDATE personal_requests SET source_json=? WHERE request_id=?").run(JSON.stringify({...savedSource,digitalTwin:{...savedSource.digitalTwin,version:3}}),first.request.requestId);
+    expect(port.isCurrent(first.request.requestId)).toBe(false);
+    rawSource.query("UPDATE personal_requests SET source_json=? WHERE request_id=?").run(JSON.stringify(savedSource),first.request.requestId);rawSource.close();
     expect(port.snapshot(first.request.requestId)).toMatchObject({ identity, conversationId: "room", triggerMessageId: "m1", senderId: "external-open-id", configRevision: 2, groupRevision: group.revision, replyMode: "approval", agentId: "agent", agentRevision: 1 });
     const taskId=first.request.requestId,digest=createHash("sha256").update("answer").digest("hex"),source={taskId,runRound:0,sourceSeq:0};
     expect(port.isResultCurrent(taskId,digest)).toBe(false);
@@ -96,7 +100,7 @@ test("trusted twin admission retains the real sender and reuses the task after a
       expect(resultPort.isResultCurrent!(taskId,digest)).toBe(true);
       const consumer=new TwinTriggerConsumer(store,identity,resultPort);
       const firstDelivery=new TwinDelivery(store,consumer,deliveryAuthorityFromAdmission(resultPort),()=>({send:async()=>({status:"failed",reason:"unexpected"})}));
-      const draft=await firstDelivery.onTaskResult(taskId,{status:"completed",text:"answer"});
+      const draft=(await firstDelivery.onTaskResult(taskId,{status:"completed",text:"answer"}))!;
       expect(draft.status).toBe("awaiting_approval");await firstDelivery.drain();await consumer.drain();
       restarted.close();
       const reopened=new PersonalToolsService({platformRoot:path,isUserEnabled:()=>true,nativeCliOwner:()=>identity.ownerAccountId,resolveAgent:()=>({revision:1,catalogRevision:1,actionIds:["dws.doc.search"]}),execution:{paths:resolvePaths(path),executor:{mode:"local",link:()=>null,boundaryVerified:()=>true}}});
@@ -146,6 +150,12 @@ test("unreadable attachments carry an explicit marker instead of an empty body",
   const decoder = new DwsEventDecoder();
   const records = decoder.stdout(JSON.stringify({ type: "user_im_message_receive_group", conversation_id: "room", message_id: "m1", sender_open_dingtalk_id: "sender", content: { file: "opaque" } }) + "\n");
   expect(records[0]).toMatchObject({ messageId: "m1", text: "[无法读取的附件或不支持的消息内容]" });
+});
+
+test("a mention projection without content leaves the message body unknown", () => {
+  const decoder = new DwsEventDecoder();
+  const records = decoder.stdout(JSON.stringify({type:"user_im_message_receive_at",conversation_id:"room",message_id:"m",sender_open_dingtalk_id:"person"}) + "\n");
+  expect(records).toMatchObject([{type:"mention",text:""}]);
 });
 
 test("queued trigger payloads expire after a day and remain deduplicated with a visible reason", () => {
@@ -619,4 +629,14 @@ test("changing group reply mode cancels pending work instead of silently changin
     expect(store.pendingTriggers(identity)).toEqual([]);
     expect(store.triggerHistory(identity.ownerAccountId)).toMatchObject([{ messageId: "m1", reason: "group_changed" }]);
   } finally { control.close(); rmSync(path, { recursive: true, force: true }); }
+});
+
+test('same message and reusable Agent admit separate instance tasks with scoped context',async()=>{
+ const path=realpathSync(mkdtempSync(join(tmpdir(),'twin-multi-admit-'))),identity={ownerAccountId:'11111111-1111-4111-8111-111111111111',organizationId:'org',subjectId:'person',generation:1};
+ const control=PersonalControlStore.open(path,{isUserEnabled:()=>true});const service=new PersonalToolsService({platformRoot:path,isUserEnabled:()=>true,nativeCliOwner:()=>identity.ownerAccountId,resolveAgent:()=>({revision:1,catalogRevision:1,actionIds:['dws.doc.search']}),execution:{paths:resolvePaths(path),executor:{mode:'local',link:()=>({isLive:()=>true} as never),boundaryVerified:()=>true}}});
+ try{connectTwin(control,identity);const instances=control.twinInstances(()=>true),a=instances.create(identity.ownerAccountId,{name:'A',agentId:'agent',identity,defaultAliases:['a']}),b=instances.create(identity.ownerAccountId,{name:'B',agentId:'agent',identity,defaultAliases:['b']});
+  for(const twin of [a,b]){const [candidate]=instances.saveCandidates(identity.ownerAccountId,twin.id,[{conversationId:'room',name:'Room'}],1);const [group]=instances.selectGroups(identity.ownerAccountId,twin.id,[candidate!.id],2);instances.updateGroupRouting(identity.ownerAccountId,twin.id,group!.id,1,{enabled:true,hostExecutionAuthorized:true});instances.update(identity.ownerAccountId,twin.id,1,{enabled:true});}
+  const receipts=control.twinReceipts(()=>1),event={type:'message' as const,conversationId:'room',messageId:'m',senderId:'member',text:'@a @b task'};receipts.ingest(identity,event,'self',Date.now());const ca=receipts.claimNext(identity.ownerAccountId,a.id,Date.now())!,cb=receipts.claimNext(identity.ownerAccountId,b.id,Date.now())!;
+  const agent={ownerAccountId:identity.ownerAccountId,agentId:'agent',revision:1};const first=await (service as any).admitDigitalTwinInstanceTask({twinId:a.id,claim:ca,agent});receipts.ingest(identity,{type:'message',conversationId:'room',messageId:'later',senderId:'member',text:'additional context'},'self',Date.now());const replay=await (service as any).admitDigitalTwinInstanceTask({twinId:a.id,claim:ca,agent});expect(replay.request.requestId).toBe(first.request.requestId);const second=await (service as any).admitDigitalTwinInstanceTask({twinId:b.id,claim:cb,agent});expect(first.request.requestId).not.toBe(second.request.requestId);expect(control.readRequest(identity.ownerAccountId,first.request.requestId).source.digitalTwin?.twinId).toBe(a.id);expect(control.readRequest(identity.ownerAccountId,second.request.requestId).source.digitalTwin?.twinId).toBe(b.id);const port=service.twinAdmissionPort(identity.ownerAccountId,{list:()=>[{ownerAccountId:identity.ownerAccountId,agentId:'agent',revision:1}]});expect(port.isCurrent!(first.request.requestId)).toBe(true);expect(port.isCurrent!(second.request.requestId)).toBe(true);const raw=new Database(join(path,'control/personal-tools.sqlite'));const source=control.readRequest(identity.ownerAccountId,second.request.requestId).source;raw.query('UPDATE personal_requests SET source_json=? WHERE request_id=?').run(JSON.stringify({...source,digitalTwin:{...source.digitalTwin,version:3}}),second.request.requestId);expect(port.isCurrent!(second.request.requestId)).toBe(false);raw.close();
+ }finally{service.close();control.close();removeBuiltinFixture(path);}
 });

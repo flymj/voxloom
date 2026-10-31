@@ -26,7 +26,7 @@ const generic = describeError(null).message;
 const failText = (error: unknown, fallback: string) => { const described = describeError(error).message; return described === generic ? fallback : described; };
 
 /** `view` picks the 我的任务 tab: the task table with its detail pane, or the 定时任务 table (the personal-schedules API). */
-export function createPersonalTasksPage(ctx: FeatureContext, taskId?: string, initialTab?: "collab", view: "tasks" | "schedules" = "tasks"): FeaturePage {
+export function createPersonalTasksPage(ctx: FeatureContext, taskId?: string, initialTab?: "collab" | "telemetry", view: "tasks" | "schedules" = "tasks"): FeaturePage {
   const onlySchedules = view === "schedules";
   const node = el("section", "feature-page vl-page personal-tasks-page participant-tasks"), message = status(), mode = el("div", "rehearsal-slot"), errorHost = el("div", "vt-errors");
   node.dataset.feature = onlySchedules ? "personal-schedules" : "personal-tasks";
@@ -412,7 +412,7 @@ export function createPersonalTasksPage(ctx: FeatureContext, taskId?: string, in
       confirm: async (title: string, text: string) => await ctx.dialogs.ask(title, text, [["cancel", "返回"], ["yes", "确认取消"]] as const, "cancel") === "yes",
       onChanged: () => { if (current() && alive()) void refresh("已提交，已刷新。"); },
       attentionSource: task.attentionSource };
-    detailBox.append(...taskDetail(task, { caller: ctx.session.user?.displayName || ctx.session.user?.username || "当前账号", agentName: agentName(task), tab, onTab: next => { tab = next; ctx.replaceSubviewHash?.("#tasks/" + traceId + (next === "collab" ? "/collab" : "")); }, actions, interactive: !selecting, trace, events, publish, collaboration }));
+    detailBox.append(...taskDetail(task, { caller: ctx.session.user?.displayName || ctx.session.user?.username || "当前账号", agentName: agentName(task), tab, onTab: next => { tab = next; ctx.replaceSubviewHash?.("#tasks/" + traceId + (next === "collab" || next === "telemetry" ? "/"+next : "")); }, actions, interactive: !selecting, trace, events, publish, collaboration }));
   }
   function pickStatus(value: TaskStatusFilter) {
     if (!current() || memory.status === value) return;

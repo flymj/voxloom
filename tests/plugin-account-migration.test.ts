@@ -1,9 +1,10 @@
+import {offlineMigrateControlForTest,removeMultiTwinFixtureSchema,migrateOccupiedControlFixture} from './helpers/offline-control-migration.ts';
 import { Database } from 'bun:sqlite';
 import { afterEach, expect, test } from 'bun:test';
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { PersonalControlStore, openPluginAdminStore } from '../src/accounts/personal-tools/control-store.ts';
+import { PersonalControlStore, openPluginAdminStore, migratePersonalControlToCurrent } from '../src/accounts/personal-tools/control-store.ts';
 import { createPersonalCredentialDirs } from '../src/accounts/personal-tools/credential-dirs.ts';
 const A = '11111111-1111-4111-8111-111111111111', B = '22222222-2222-4222-8222-222222222222';
 const roots: string[] = [], handles: Array<{
@@ -32,6 +33,7 @@ test('frozen legacy evidence migrates once, preserves rows and skips zero placeh
     db.query("INSERT INTO personal_accounts(user_id,provider,counter,revision,generation,state,identity_json) VALUES (?,'github',4,8,3,'revoking',?)").run(A, JSON.stringify({ subjectId: 'old', displayName: 'Old', organizationId: null }));
     db.query("INSERT INTO personal_accounts(user_id,provider) VALUES (?,'dws')").run(B);
     const before = db.query('SELECT * FROM personal_accounts ORDER BY user_id,provider').all();
+    offlineMigrateControlForTest(root);
     const store = PersonalControlStore.open(root, { isUserEnabled: () => true });
     handles.push(store);
     expect(store.installations().get(A, 'github')).toMatchObject({ installed: true, grantGeneration: 1, revision: 1 });
@@ -41,17 +43,20 @@ test('frozen legacy evidence migrates once, preserves rows and skips zero placeh
     expect(db.query('PRAGMA foreign_key_check').all()).toEqual([]);
     store.installations().setInstalled(A, 'github', { installed: false, expectedRevision: 1, idempotencyKey: 'remove' });
     for (let n = 0; n < 2; n++) {
-        const reopened = PersonalControlStore.open(root, { isUserEnabled: () => true });
+        offlineMigrateControlForTest(root);
+    const reopened = PersonalControlStore.open(root, { isUserEnabled: () => true });
         handles.push(reopened);
         expect(reopened.installations().get(A, 'github').installed).toBe(false);
     }
-    expect(db.query('PRAGMA user_version').get()).toEqual({ user_version: 33 });
+    expect(db.query('PRAGMA user_version').get()).toEqual({ user_version: 36 });
 });
 test('fourth and removed IDs allow retained storage and safe directory cleanup', () => {
     const { root, db } = fixture();
+    offlineMigrateControlForTest(root);
     const admin = openPluginAdminStore(root);
     handles.push(admin);
     db.query("INSERT INTO personal_accounts(user_id,provider,counter,generation) VALUES (?,'removed-plugin',2,2)").run(A);
+    offlineMigrateControlForTest(root);
     const store = PersonalControlStore.open(root, { isUserEnabled: () => true });
     handles.push(store);
     expect(store.accounts(A).find(a => a.provider === 'removed-plugin')?.generation).toBe(2);
@@ -94,6 +99,7 @@ test('all FK branches, cleanup evidence and pre-expiry backfill survive administ
     const before = snapshots(db);
     const columns = Object.fromEntries(preserved.map(table => [table,
         db.query<{ name: string }, []>(`PRAGMA table_info(${table})`).all().map(column => column.name)]));
+    migrateOccupiedControlFixture(db,root);
     const admin = openPluginAdminStore(root);
     handles.push(admin);
     expect(snapshots(db, columns)).toEqual(before);
@@ -117,25 +123,29 @@ test('interrupted migration rolls back schema, every branch and backfill marker'
     db.exec('CREATE TABLE personal_plugin_installations(sentinel TEXT)');
     const before = snapshots(db);
     const schema = db.query('SELECT * FROM sqlite_master ORDER BY name').all();
-    expect(() => PersonalControlStore.open(root, { isUserEnabled: () => true })).toThrow();
+    expect(() => db.transaction(()=>migratePersonalControlToCurrent(db)).immediate()).toThrow();
     expect(db.query('PRAGMA user_version').get()).toEqual({ user_version: 17 });
     expect(db.query('SELECT * FROM sqlite_master ORDER BY name').all()).toEqual(schema);
     expect(snapshots(db)).toEqual(before);
     expect(db.query('PRAGMA foreign_key_check').all()).toEqual([]);
     db.exec('DROP TABLE personal_plugin_installations');
+    migrateOccupiedControlFixture(db,root);
     const retry = PersonalControlStore.open(root, { isUserEnabled: () => true });
     handles.push(retry);
     expect(retry.installations().get(A, 'dws').installed).toBe(true);
 });
 test('read projections and actual admission-created placeholders never become installs', () => {
     const { root, db } = fixture();
+    offlineMigrateControlForTest(root);
     const store = PersonalControlStore.open(root, { isUserEnabled: () => true });
     handles.push(store);
     expect(store.accounts(A)).toHaveLength(3);
     store.admitRequest(B, { source: { provider: 'web', connectionScope: 'scope', conversationId: 'conversation', messageId: 'message' }, agent: { ownerAccountId: B, agentId: 'agent', revision: 1 }, input: 'read', policy: { revision: 1, catalogRevision: 1, actionIds: ['dws.doc.search'] }, idempotencyKey: 'request' });
     expect(db.query('SELECT counter,generation FROM personal_accounts WHERE user_id=?').get(B)).toEqual({ counter: 0, generation: 0 });
     // Return only additive v18 state to exercise real persisted admission artifacts in migration.
-    db.exec('DROP TRIGGER personal_capture_eligibility_immutable; DROP TRIGGER personal_consumer_claim_insert; DROP TRIGGER personal_consumer_claim_bind; DROP TRIGGER personal_consumer_intent_immutable; DROP TRIGGER personal_consumer_intent_insert; DROP INDEX personal_claim_consumer; DROP INDEX personal_intent_consumer; ALTER TABLE personal_requests DROP COLUMN plugin_capture_eligible; ALTER TABLE personal_provider_claims DROP COLUMN consumer_request_id; ALTER TABLE personal_provider_claims DROP COLUMN consumer_runtime_ticket; ALTER TABLE personal_process_intents DROP COLUMN consumer_request_id; DROP TABLE personal_plugin_preparations; DROP TABLE personal_plugin_snapshots; DROP TABLE plugin_dependency_references; DROP TABLE plugin_dependency_selections; DROP TABLE plugin_dependency_bindings; DROP TABLE plugin_bootstrap; DROP TABLE plugin_lifecycle_history; ALTER TABLE plugin_active DROP COLUMN documents_admitted; DROP TABLE personal_plugin_claim_resources; DROP TABLE personal_plugin_binding_resources; DROP TABLE personal_plugin_commands; DROP TABLE personal_plugin_installations; DROP TABLE twin_resource_notices; DROP TABLE twin_drafts; DROP TABLE twin_owner_replies; DROP TABLE twin_result_facts; DROP TABLE twin_trigger_history; DROP TABLE twin_active_tasks; DROP TABLE twin_mcp_audit; DROP TABLE twin_triggers; DROP TABLE twin_context; DROP TABLE twin_events; DROP TABLE twin_candidates; DROP TABLE twin_groups; DROP TABLE twin_configs; DROP TABLE personal_twin_stream_subscriptions; DROP TABLE personal_twin_stream_owners; DROP TABLE personal_twin_stream_fences; DROP INDEX personal_twin_stream_occupation; DROP TRIGGER personal_claim_kind_immutable; DROP INDEX personal_provider_occupation; ALTER TABLE personal_provider_claims DROP COLUMN stream_slot; ALTER TABLE personal_provider_claims DROP COLUMN claim_kind; CREATE UNIQUE INDEX personal_provider_occupation ON personal_provider_claims(user_id,provider) WHERE released_at IS NULL; PRAGMA user_version=18');
+    removeMultiTwinFixtureSchema(db);
+    db.exec('DROP TRIGGER personal_capture_eligibility_immutable; DROP TRIGGER personal_consumer_claim_insert; DROP TRIGGER personal_consumer_claim_bind; DROP TRIGGER personal_consumer_intent_immutable; DROP TRIGGER personal_consumer_intent_insert; DROP INDEX personal_claim_consumer; DROP INDEX personal_intent_consumer; ALTER TABLE personal_requests DROP COLUMN plugin_capture_eligible; ALTER TABLE personal_provider_claims DROP COLUMN consumer_request_id; ALTER TABLE personal_provider_claims DROP COLUMN consumer_runtime_ticket; ALTER TABLE personal_process_intents DROP COLUMN consumer_request_id; DROP TABLE personal_plugin_preparations; DROP TABLE personal_plugin_snapshots; DROP TABLE plugin_dependency_references; DROP TABLE plugin_dependency_selections; DROP TABLE plugin_dependency_bindings; DROP TABLE plugin_bootstrap; DROP TABLE plugin_lifecycle_history; ALTER TABLE plugin_active DROP COLUMN documents_admitted; DROP TABLE personal_plugin_claim_resources; DROP TABLE personal_plugin_binding_resources; DROP TABLE personal_plugin_commands; DROP TABLE personal_plugin_installations; DROP TABLE twin_resource_notices; DROP TABLE twin_drafts; DROP TABLE twin_owner_replies; DROP TABLE twin_result_facts; DROP TABLE twin_trigger_history; DROP TABLE twin_active_tasks; DROP TABLE twin_mcp_audit; DROP TABLE twin_triggers; DROP TABLE twin_context; DROP TABLE twin_events; DROP TABLE twin_candidates; DROP TABLE twin_groups; DROP TABLE IF EXISTS twin_self_catchup; DROP TABLE twin_configs; DROP TABLE personal_twin_stream_subscriptions; DROP TABLE personal_twin_stream_owners; DROP TABLE personal_twin_stream_fences; DROP INDEX personal_twin_stream_occupation; DROP TRIGGER personal_claim_kind_immutable; DROP INDEX personal_provider_occupation; ALTER TABLE personal_provider_claims DROP COLUMN stream_slot; ALTER TABLE personal_provider_claims DROP COLUMN claim_kind; CREATE UNIQUE INDEX personal_provider_occupation ON personal_provider_claims(user_id,provider) WHERE released_at IS NULL; PRAGMA user_version=18');
+    offlineMigrateControlForTest(root);
     const reopened = PersonalControlStore.open(root, { isUserEnabled: () => true });
     handles.push(reopened);
     expect(reopened.installations().listInstalled(A)).toEqual([]);
@@ -148,6 +158,7 @@ test('active-session evidence is captured before startup expiry even without acc
     db.query("INSERT INTO personal_provider_fences VALUES (?,'github',1)").run(A);
     db.query("INSERT INTO personal_provider_claims(ticket,owner_nonce,user_id,provider,fence,purpose,phase,created_at,released_at) VALUES ('active-only','parent',?,'github',1,'auth','released',10,20)").run(A);
     db.query("INSERT INTO personal_auth_sessions(session_id,user_id,provider,attempt_id,generation,ticket,status,created_at,deadline) VALUES ('session',?,'github','attempt',1,'active-only','active',10,100)").run(A);
+    offlineMigrateControlForTest(root);
     const store = PersonalControlStore.open(root, { isUserEnabled: () => true });
     handles.push(store);
     expect(store.installations().get(A, 'github').installed).toBe(true);

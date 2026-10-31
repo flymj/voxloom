@@ -1315,7 +1315,7 @@ export async function startAdminConsole(options: {
         },
         });
       accountContext.personal = new PersonalHttp({ origin, allowOrigin: request => originAllowed(request, origin, loopback), auth: accountContext.auth, service: personalService!, plugins: personalService!.plugins(),
-        ...(twinHost === null ? {} : { twin: twinHost }),
+        ...(twinHost === null ? {} : { twin: twinHost, twinInstances: twinHost.instanceHttp }),
         agents: userId => agentResolver!.list(userId),
         ownedAgentGrants: (userId, agentId) => agentResolver!.grantsOfOwnAgent(userId, agentId),
         agentGrantsFor: (userId, refs) => agentResolver!.grantsFor(userId, refs),

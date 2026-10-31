@@ -1,3 +1,4 @@
+import { ownerMessageArgsSchema } from "../accounts/personal-tools/self-protocol.ts";
 import { AGENT_LOOP_OPERATIONS, LOOP_ERROR_CODES, LoopExecutionError, loopArgsSchemas, loopResultSchema, type LoopExecutionPort } from "../loops/protocol.ts";
 import { executorWorkspaceScopeSchema, type ExecutorWorkspaceScope } from "./workspace-bindings.ts";
 import { nativeCliStdinSchema } from "./native-cli-stdin.ts";
@@ -87,6 +88,11 @@ export type ExecutorLinkCode =
 /** Message is exactly the fixed code. */
 /** Errors thrown by {@link ExecutorLinkServer.dispatchRun} before `run.dispatch` was sent: the executor never saw the run. */
 const dispatchNotSent = new WeakSet<object>();
+const dispatchCleanup = new WeakMap<object,{runRef:string}>();
+/** Host-only cleanup handle for a sent dispatch that did not return its runRef. */
+export function dispatchCleanupOf(error:unknown):{runRef:string}|null {
+  return typeof error==='object'&&error!==null?dispatchCleanup.get(error)??null:null;
+}
 /**
  * True when a failed `dispatchRun` provably never reached the executor (preparation refused, revoked or the link lost
  * before the dispatch frame), so no executor run exists whose closure could ever be observed.
@@ -165,6 +171,7 @@ export const linkSchemas = {
   ]),
   machineResult: machineResultSchema,
   selfParams: z.discriminatedUnion("operation", [
+    z.object({ runRef, operation: z.literal("send_owner_message"), args: ownerMessageArgsSchema }).strict(),
     z.object({ runRef, operation: z.literal('send_dingtalk_message'), args: dingTalkMessageArgsSchema }).strict(),
     z.object({ runRef, operation: z.literal('dingtalk_message_status'), args: dingTalkMessageStatusArgsSchema }).strict(),
     z.object({ runRef, operation: z.literal("describe"), args: selfDescribeArgsSchema }).strict(),
@@ -1053,7 +1060,10 @@ export async function startExecutorLinkServer(options: ExecutorLinkServerOptions
     eventSupport: () => current !== null && current.live && !current.ended ? current.eventSupport : null,
     pluginSupport:()=>current!==null&&current.live&&!current.ended?current.pluginSupported??null:null,
     probePluginSupport:()=>probePluginSupport(liveSession()),
-    async dispatchRun({ plugins, input, nativeCliGuidance, personal, privateModel, trace, events, machines, self, agents, artifacts, skills, loop, workspace, session: privateSession, knowledge, mcp, skillPackages }) {
+    async dispatchRun(args) {
+      let dispatchSent = false;
+      try {
+      const { plugins, input, nativeCliGuidance, personal, privateModel, trace, events, machines, self, agents, artifacts, skills, loop, workspace, session: privateSession, knowledge, mcp, skillPackages }=args;
       if ((machines !== undefined || self !== undefined || agents !== undefined || artifacts !== undefined || skills !== undefined || loop !== undefined) && personal === null) throw new ExecutorLinkError("executor_call_failed");
       const parsedKnowledge = knowledge == null ? null : personalKnowledgeGrantSchema.safeParse(knowledge);
       if (parsedKnowledge !== null && (personal === null || !parsedKnowledge.success)) throw new ExecutorLinkError("executor_call_failed");
@@ -1079,7 +1089,6 @@ export async function startExecutorLinkServer(options: ExecutorLinkServerOptions
       }
       const entry: RunEntry = { plugins: null, bind: personal?.bind ?? null, binding: null, bound: null, refused: false, deadlineAt: personal?.deadlineAt ?? null, grantId, trace: trace ?? null, events: events ?? null, machines: machines ?? null, self: self ?? null, agents: agents ?? null, artifacts: artifacts ?? null, skills: skills ?? null, loop: loop ?? null, skillSources, machineAbort: new AbortController() };
       session.runs.set(ref, entry);
-      let dispatchSent = false;
       try {
         let pluginFields: {pluginPreparationId:string;pluginSnapshot:PluginRunSnapshot} | undefined;
         if (plugins !== undefined) {
@@ -1140,12 +1149,17 @@ export async function startExecutorLinkServer(options: ExecutorLinkServerOptions
           entry.grantId = null;
         }
         if (!session.ended) {
-          session.runs.delete(ref);
+          if(dispatchSent && personal!==null && typeof error==='object' && error!==null)dispatchCleanup.set(error,{runRef:ref});
+          else session.runs.delete(ref);
           entry.refused = true;
           // The caller owns what its `bind` created; end a ref that already bound so it cannot linger.
           if (entry.bound !== null) { try { options.endRun(entry.bound.admissionRef); } catch { /* best effort */ } }
           session.channel!.call("run.cancel", { runRef: ref }).catch(() => {});
         }
+        throw error;
+      }
+      } catch(error) {
+        if(!dispatchSent && typeof error==='object' && error!==null)dispatchNotSent.add(error);
         throw error;
       }
     },

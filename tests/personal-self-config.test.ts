@@ -116,7 +116,7 @@ function fixture(options: { updateAgent?: SelfUpdateAgent; owner?: string } = {}
     await until(() => s.state.self !== null);
     return { id, port: s.state.self! };
   };
-  return { service, agent, s, start, notes };
+  return { root, service, agent, s, start, notes };
 }
 
 describe("update_config through the service port", () => {
@@ -205,4 +205,21 @@ test("resolveDispatchModel is the single model resolution: shared catalog hit pa
   const paths = resolvePaths(root);
   expect(resolveDispatchModel(paths, A, "fixture.model")).toEqual({ modelId: "fixture.model", privateRoute: null });
   expect(() => resolveDispatchModel(paths, A, "nope.model")).toThrow("personal_model_unavailable");
+});
+
+
+test("owner messaging is discoverable in initial executor instructions independently of shared plugins", async () => {
+  const { PersonalControlStore } = await import("../src/accounts/personal-tools/control-store.ts");
+  const { installAccountTestPlugin } = await import("./helpers/plugin-account.ts");
+  const f=fixture();
+  const store=PersonalControlStore.open(f.root,{isUserEnabled:()=>true});
+  try {
+    installAccountTestPlugin(store,A,"dws");
+    const claim=store.claimProvider(A,"dws","auth"), candidate=store.beginCandidate(claim,"owner-login");
+    store.activateCandidate(claim,"owner-login",candidate.generation,{subjectId:"owner",organizationId:"org",displayName:"Owner"},[{id:"dws",ready:true,reason:null}]);store.releaseClaim(claim);
+    const {port}=await f.start();
+    const instructions=JSON.stringify(f.s.state.dispatched[0]?.instructions);
+    expect(instructions).toContain("agent_self.send_owner_message");
+    expect((await port.invoke("describe",{},ctx())).available_operations).toContain("send_owner_message");
+  }finally{store.close();}
 });

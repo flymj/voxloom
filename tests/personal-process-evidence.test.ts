@@ -1,3 +1,5 @@
+import {removeMultiTwinFixtureSchema} from './helpers/offline-control-migration.ts';
+import {runOfflineGateForTest} from '../src/accounts/personal-tools/digital-twin/offline-upgrade-gate.ts';
 import { installAccountTestPlugin, removeAccountTestRoot } from "./helpers/plugin-account.ts";
 import { afterEach, describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
@@ -6,7 +8,7 @@ import { chmodSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "nod
 import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { PersonalControlStore, PersonalRecoveryError, type PersonalProcessEvidence } from "../src/accounts/personal-tools/control-store.ts";
+import { PersonalControlStore, PersonalRecoveryError, migratePersonalControlToCurrent, type PersonalProcessEvidence } from "../src/accounts/personal-tools/control-store.ts";
 import { PersonalProcessHost } from "../src/accounts/personal-tools/process-host.ts";
 import { probeProcessGroup, readBootId, readProcessIdentity, runtimeProcessGroupId } from "../src/accounts/personal-tools/process-evidence.ts";
 import { buildDwsLaunch } from "../src/accounts/personal-tools/provider-runner.ts";
@@ -56,11 +58,11 @@ const recover = (root: string, d = deps(), dryRun = false) => runPersonalRecover
 const busy = (root: string) => { const s = open(root); try { s.claimProvider(A, "dws", "auth", NOW + 10); return false; } catch { return true; } finally { s.close(); stores.pop(); } };
 
 describe("schema v9", () => {
-  test("fresh database is v23 with nullable evidence columns", () => {
+  test("fresh database is v36 with nullable evidence columns", () => {
     const root = tmp(); open(root).accounts(A);
     const db = new Database(dbFile(root));
     try {
-      expect(db.query("PRAGMA user_version").get()).toEqual({ user_version: 33 });
+      expect(db.query("PRAGMA user_version").get()).toEqual({ user_version: 36 });
       const columns = (db.query("PRAGMA table_info(personal_process_intents)").all() as Array<{ name: string; notnull: number }>);
       for (const name of ["os_pgid", "os_start_fingerprint", "os_boot_id", "os_boot_time_ms"]) expect(columns.find((c) => c.name === name)?.notnull).toBe(0);
     } finally { db.close(); }
@@ -69,11 +71,17 @@ describe("schema v9", () => {
   test("migrates an actual v6 database keeping rows, evidence NULL for old intents", () => {
     const { root } = crashed(synthetic());
     const db = new Database(dbFile(root));
+    removeMultiTwinFixtureSchema(db);
     db.exec("DROP TRIGGER personal_capture_eligibility_immutable; DROP TRIGGER personal_consumer_claim_insert; DROP TRIGGER personal_consumer_claim_bind; DROP TRIGGER personal_consumer_intent_immutable; DROP TRIGGER personal_consumer_intent_insert; DROP INDEX personal_claim_consumer; DROP INDEX personal_intent_consumer; ALTER TABLE personal_requests DROP COLUMN plugin_capture_eligible; ALTER TABLE personal_provider_claims DROP COLUMN consumer_request_id; ALTER TABLE personal_provider_claims DROP COLUMN consumer_runtime_ticket; ALTER TABLE personal_process_intents DROP COLUMN consumer_request_id; DROP TABLE personal_plugin_preparations; DROP TABLE personal_plugin_snapshots; DROP TABLE personal_plugin_claim_resources; DROP TABLE personal_plugin_binding_resources; DROP TABLE personal_plugin_commands; DROP TABLE personal_plugin_installations; DROP TABLE plugin_dependency_references; DROP TABLE plugin_dependency_selections; DROP TABLE plugin_dependency_bindings; DROP TABLE plugin_bootstrap; DROP TABLE plugin_lifecycle_history; DROP TABLE plugin_references; DROP TABLE plugin_active; DROP TABLE plugin_versions; DROP TABLE a2a_artifact_links; DROP TABLE a2a_inbound_tasks; DROP TABLE agent_artifact_grants; DROP TABLE agent_artifacts; DROP TABLE agent_waiters; DROP TABLE agent_messages; DROP TABLE agent_calls; DROP TABLE personal_schedule_runs; DROP TABLE personal_schedules; ALTER TABLE personal_process_intents DROP COLUMN os_pgid; ALTER TABLE personal_process_intents DROP COLUMN os_start_fingerprint;"
-      + "ALTER TABLE personal_process_intents DROP COLUMN os_boot_id; ALTER TABLE personal_process_intents DROP COLUMN os_boot_time_ms; ALTER TABLE personal_requests DROP COLUMN team_context_json; DROP TABLE twin_resource_notices; DROP TABLE twin_drafts; DROP TABLE twin_owner_replies; DROP TABLE twin_result_facts; DROP TABLE twin_trigger_history; DROP TABLE twin_active_tasks; DROP TABLE twin_mcp_audit; DROP TABLE twin_triggers; DROP TABLE twin_context; DROP TABLE twin_events; DROP TABLE twin_candidates; DROP TABLE twin_groups; DROP TABLE twin_configs; DROP TABLE personal_twin_stream_subscriptions; DROP TABLE personal_twin_stream_owners; DROP TABLE personal_twin_stream_fences; DROP INDEX personal_twin_stream_occupation; DROP TRIGGER personal_claim_kind_immutable; DROP INDEX personal_provider_occupation; ALTER TABLE personal_provider_claims DROP COLUMN stream_slot; ALTER TABLE personal_provider_claims DROP COLUMN claim_kind; CREATE UNIQUE INDEX personal_provider_occupation ON personal_provider_claims(user_id,provider) WHERE released_at IS NULL; PRAGMA user_version=6;");
+      + "ALTER TABLE personal_process_intents DROP COLUMN os_boot_id; ALTER TABLE personal_process_intents DROP COLUMN os_boot_time_ms; ALTER TABLE personal_requests DROP COLUMN team_context_json; DROP TABLE twin_resource_notices; DROP TABLE twin_drafts; DROP TABLE twin_owner_replies; DROP TABLE twin_result_facts; DROP TABLE twin_trigger_history; DROP TABLE twin_active_tasks; DROP TABLE twin_mcp_audit; DROP TABLE twin_triggers; DROP TABLE twin_context; DROP TABLE twin_events; DROP TABLE twin_candidates; DROP TABLE twin_groups; DROP TABLE IF EXISTS twin_self_catchup; DROP TABLE twin_configs; DROP TABLE personal_twin_stream_subscriptions; DROP TABLE personal_twin_stream_owners; DROP TABLE personal_twin_stream_fences; DROP INDEX personal_twin_stream_occupation; DROP TRIGGER personal_claim_kind_immutable; DROP INDEX personal_provider_occupation; ALTER TABLE personal_provider_claims DROP COLUMN stream_slot; ALTER TABLE personal_provider_claims DROP COLUMN claim_kind; CREATE UNIQUE INDEX personal_provider_occupation ON personal_provider_claims(user_id,provider) WHERE released_at IS NULL; PRAGMA user_version=6;");
+    const before=db.serialize();
+    expect(()=>runOfflineGateForTest(db,root,()=>({supported:true,servicesDisabledAndStopped:true,otherDatabaseHolders:[],oldWorkers:[]}),()=>migratePersonalControlToCurrent(db))).toThrow('twin_upgrade_durable_work_outstanding');
+    expect(db.serialize()).toEqual(before);
+    // Exercise SQL row preservation independently; the production gate must refuse this occupied fixture.
+    db.transaction(()=>migratePersonalControlToCurrent(db)).immediate();
     db.close();
     const migrated = open(root);
-    expect(rows<{ user_version: number }>(root, "PRAGMA user_version")).toEqual([{ user_version: 33 }]);
+    expect(rows<{ user_version: number }>(root, "PRAGMA user_version")).toEqual([{ user_version: 36 }]);
     expect(evidenceRow(root)).toMatchObject({ phase: "spawned", supervisor_handle: "supervisor-handle-0001", os_pgid: null, os_start_fingerprint: null, os_boot_id: null, os_boot_time_ms: null });
     expect(rows(root, "PRAGMA foreign_key_check")).toEqual([]);
     migrated.close(); stores.pop();
@@ -83,7 +91,7 @@ describe("schema v9", () => {
     expect(recover(root, deps({ bootTimeMs: () => LATER_BOOT })).code).toBe("recovered");
   });
 
-  test.each([34, 35, 99])("refuses schema version %s without clobbering the database", async (version) => {
+  test.each([37, 38, 99])("refuses schema version %s without clobbering the database", async (version) => {
     const { root } = crashed(null);
     const db = new Database(dbFile(root)); db.exec(`PRAGMA user_version=${version}`); db.close();
     const before = await Bun.file(dbFile(root)).bytes();

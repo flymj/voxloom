@@ -442,7 +442,7 @@ export class LinkChannel {
     let missed = 0;
     let n = 0;
     this.onPong = (got) => {
-      if (got === n) {
+      if (awaiting && got === n) {
         awaiting = false;
         missed = 0;
       }
@@ -454,6 +454,7 @@ export class LinkChannel {
           this.shutdown("link_heartbeat_lost", true);
           return;
         }
+        return;
       }
       n += 1;
       if (this.trySend({ type: "ping", n })) awaiting = true;

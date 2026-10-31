@@ -8,7 +8,7 @@ import { createSelfCapabilityProvider, selfBindingForDispatch, SELF_PROVIDER_ID,
 const clientId = "voxloom:self-request";
 const binding: inProcess.HostCapabilityBinding = {
   schema_version: "flyclaw.runtime.host-capability-binding.v1", subject_id: `voxloom.personal:${clientId}`, subject_revision: 3,
-  grants: [{ provider_id: SELF_PROVIDER_ID, operations: ["describe", "update_config", ...SCHEDULE_OPERATIONS, ...MCP_OPERATIONS, ...DINGTALK_MESSAGE_OPERATIONS] }],
+  grants: [{ provider_id: SELF_PROVIDER_ID, operations: ["send_owner_message", "describe", "update_config", ...SCHEDULE_OPERATIONS, ...MCP_OPERATIONS, ...DINGTALK_MESSAGE_OPERATIONS] }],
 };
 const context = (extra: Partial<inProcess.HostCapabilityInvocationContext> = {}): inProcess.HostCapabilityInvocationContext => ({
   provider_id: SELF_PROVIDER_ID, subject_id: binding.subject_id, subject_revision: 3,
@@ -34,7 +34,7 @@ test("describe round-trips through the admitted run and a Runtime continuation",
     async invoke(runRef, operation, args) { calls.push({ runRef, operation, args }); return described; },
   });
   expect(provider.namespace).toBe("agent_self");
-  expect(Object.keys(provider.operations)).toEqual([...DINGTALK_MESSAGE_OPERATIONS, "describe", "update_config", ...SCHEDULE_OPERATIONS, ...MCP_OPERATIONS]);
+  expect(Object.keys(provider.operations)).toEqual(["send_owner_message", ...DINGTALK_MESSAGE_OPERATIONS, "describe", "update_config", ...SCHEDULE_OPERATIONS, ...MCP_OPERATIONS]);
   expect(await provider.invoke(context({ client_request_id: "runtime-successor" }), "describe", {})).toEqual(described);
   expect(calls).toEqual([{ runRef: "opaque-run-ref", operation: "describe", args: {} }]);
 });
@@ -199,4 +199,14 @@ test("schedule_get exposes complete requirements through the admitted capability
   expect(provider.operations.schedule_get!.description).toContain("完整原文");
   await expect(provider.invoke(context(), "schedule_get", { schedule_id: result.schedule_id, userId: "forged" })).rejects.toMatchObject({ code: "self_invalid_input" });
   expect(calls).toHaveLength(1);
+});
+
+test('native owner message validates recipient-free arguments and bounded receipt', async()=>{
+ const calls:unknown[]=[];
+ const record=run();
+ const provider=createSelfCapabilityProvider({runForClientRequestId:()=>record,async invoke(_ref,operation,args){calls.push({operation,args});return {status:'unknown',reason:'delivery_unconfirmed'};}});
+ const args={text:'Hello owner',idempotency_key:'stable'};
+ expect(await provider.invoke(context(),'send_owner_message',args)).toEqual({status:'unknown',reason:'delivery_unconfirmed'});
+ await expect(provider.invoke(context(),'send_owner_message',{...args,user_id:'other'})).rejects.toMatchObject({code:'self_invalid_input'});
+ expect(calls).toEqual([{operation:'send_owner_message',args}]);
 });

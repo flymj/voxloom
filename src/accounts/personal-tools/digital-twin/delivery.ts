@@ -6,6 +6,7 @@ import type { TwinDwsPort, TwinSendInput, TwinSendReceipt } from "./dws-port.ts"
 import type { TwinSendPermitSource } from "./managed-port.ts";
 import type { TwinDeliveryAuthority, TwinDraft, TwinIdentity } from "./model.ts";
 import type { TwinStore } from "./store.ts";
+import { isTwinSilentResult } from "./response-policy.ts";
 
 type Terminal = "completed" | "failed" | "cancelled";
 type Active = { identity:TwinIdentity; conversationId:string; messageId:string; senderId:string; taskId:string };
@@ -52,6 +53,7 @@ export class TwinDelivery {
   private readonly sender:Sender;
   private stopped = false;
   private readonly work = new Set<Promise<unknown>>();
+  private readonly instanceSends = new Map<string,Set<Promise<unknown>>>();
   private readonly invocation = new AsyncLocalStorage<{token?:string}>();
   readonly permits:TwinSendPermitSource;
   constructor(private readonly store:TwinStore,private readonly consumer:TwinDeliveryConsumer,
@@ -92,10 +94,10 @@ export class TwinDelivery {
     }});
   }
   /** Record terminal task fact before releasing the group's admission lock. */
-  onTaskResult(taskId:string,result:TwinTaskResult):Promise<TwinDraft> {
+  onTaskResult(taskId:string,result:TwinTaskResult):Promise<TwinDraft|null> {
     return this.track(()=>this.processResult(taskId,result));
   }
-  private async processResult(taskId:string,result:TwinTaskResult):Promise<TwinDraft> {
+  private async processResult(taskId:string,result:TwinTaskResult):Promise<TwinDraft|null> {
       const prior=this.store.deliveryForTask(taskId);
       const active=this.consumer.recoverActive().find(item=>item.taskId===taskId);
       if(!active) {if(prior) return prior;throw Error("twin_task_not_active");}
@@ -103,6 +105,13 @@ export class TwinDelivery {
       if(actual.status!=="completed" || result.status!=="completed" || actual.text===null || actual.text!==result.text) throw Error("twin_result_not_completed");
       const capture=this.authority.snapshot(taskId);
       if(!same(active.identity,capture.identity) || active.conversationId!==capture.conversationId || active.messageId!==capture.triggerMessageId || active.senderId!==capture.senderId) throw Error("twin_result_authority_mismatch");
+      if(isTwinSilentResult(actual.text)) {
+        if(prior) throw Error("twin_result_authority_mismatch");
+        if(!this.authority.isCurrent(taskId) || !this.authority.isResultCurrent(taskId,hash(actual.text))) throw Error("twin_authority_changed");
+        this.store.recordTwinResult(taskId,"completed","observed_without_reply",this.now());
+        await this.consumer.complete(active.conversationId,taskId,"completed");
+        return null;
+      }
       const at=this.now(), id=randomUUID();
       let draft:TwinDraft=prior ?? {id,taskId,authority:capture,text:actual.text,digest:hash(actual.text),revision:1,status:capture.replyMode==="approval"?"awaiting_approval":"pending",createdAt:at,updatedAt:at,expiresAt:at+DAY,idempotencyKey:id};
       if(prior && (!same(prior.authority,capture) || prior.text!==actual.text)) throw Error("twin_result_authority_mismatch");
@@ -164,10 +173,18 @@ export class TwinDelivery {
       }
     });
   }
-  private async send(draft:TwinDraft):Promise<TwinDraft> {
+  private send(draft:TwinDraft):Promise<TwinDraft> {
+    const pending=this.sendInternal(draft),authority=draft.authority,twinId=authority.version===2?authority.twinId:authority.version===undefined&&authority.twinId===undefined&&this.store.legacyAuthorityOwned(authority.identity.ownerAccountId,draft.taskId,authority.groupId)?this.store.legacyDefaultId(authority.identity.ownerAccountId)??undefined:undefined;
+    if(twinId){const sends=this.instanceSends.get(twinId)??new Set<Promise<unknown>>();sends.add(pending);this.instanceSends.set(twinId,sends);void pending.then(()=>{sends.delete(pending);if(!sends.size)this.instanceSends.delete(twinId);},()=>{sends.delete(pending);if(!sends.size)this.instanceSends.delete(twinId);});}
+    return pending;
+  }
+  private async sendInternal(draft:TwinDraft):Promise<TwinDraft> {
     if(!this.valid(draft)) return this.store.transitionDelivery(draft.id,draft.revision,"pending",draft.expiresAt<=this.now()?"expired":"cancelled",this.now()) ?? this.store.deliveryDraft(draft.id)!;
     let receipt:TwinSendReceipt;const invocation:{token?:string}={};
-    try {receipt=await this.invocation.run(invocation,()=>this.sender.send(draft.authority.identity,{conversationId:draft.authority.conversationId,replyToMessageId:draft.authority.triggerMessageId,expectedSenderId:draft.authority.senderId,text:draft.text,idempotencyKey:draft.id},new AbortController().signal));}
+    try {
+      const pending=this.invocation.run(invocation,()=>this.sender.send(draft.authority.identity,{conversationId:draft.authority.conversationId,replyToMessageId:draft.authority.triggerMessageId,expectedSenderId:draft.authority.senderId,text:draft.text,idempotencyKey:draft.id},new AbortController().signal));
+      receipt=await pending;
+    }
     catch {receipt={status:"unknown",reason:"delivery_unconfirmed"};}
     let current=this.store.deliveryDraft(draft.id)!;
     if(!invocation.token) {
@@ -196,4 +213,5 @@ export class TwinDelivery {
     recoverInterruptedDeliveries(this.store,owner,this.now);
   }
   async drain():Promise<void> {this.stopped=true;await Promise.allSettled([...this.work]);}
+  async drainInstance(twinId:string):Promise<void> {await Promise.allSettled([...(this.instanceSends.get(twinId)??[])]);}
 }

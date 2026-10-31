@@ -19,11 +19,12 @@ export const workspaceRoutes = {
   },
   // R9: the participant's 会话 is one read-only page (which Agent is bound, what is shared); connections and robots are operator pages.
   channels: { label: "会话", defaultView: "sessions", views: [{ view: "sessions", key: "installations", label: "会话" }] },
+  "digital-twins": {label:"数字分身",defaultView:"list",views:[{view:"list",key:"digitalTwins",label:"数字分身"}]},
   shares: { label: "共享给群", defaultView: "groups", views: [{ view: "groups", key: "capabilityShares", label: "共享给群" }] },
   settings: { label: "设置", defaultView: "models", views: [{ view: "models", key: "settings", label: "设置" }] },
 } as const;
 /** Roots with one page: their canonical hash is `#root`, with no view segment. */
-const bareRoots: ReadonlySet<string> = new Set(["shares", "settings"]);
+const bareRoots: ReadonlySet<string> = new Set(["shares", "settings", "digital-twins"]);
 /**
  * Every pre-U5 participant spelling and where it lands now. Applied before the table lookup, so each old hash keeps
  * working and canonicalises to its new home.
@@ -102,10 +103,10 @@ export type WorkspaceRoot = keyof typeof workspaceRoutes;
 export type WorkspaceRoute = {
   [Root in WorkspaceRoot]: { page: "feature"; root: Root } & Pick<(typeof workspaceRoutes)[Root]["views"][number], "view" | "key">;
 }[WorkspaceRoot] & { agent?: string };
-export type FeatureRoute = { page: "feature"; root: "personal"; view: "accounts"; key: "workAccounts"; pluginView: "marketplace" | "manage"; pluginId?: string } | WorkspaceRoute | OperatorRoute | { page: "feature"; root: "account"; key: "account" } | { page: "feature"; root: "teams"; key: "teams"; id?: string }
+export type FeatureRoute = {page:"feature";root:"digital-twins";view:"list";key:"digitalTwins";twinId?:string;legacy?:true} | { page: "feature"; root: "personal"; view: "accounts"; key: "workAccounts"; pluginView: "marketplace" | "manage"; pluginId?: string } | WorkspaceRoute | OperatorRoute | { page: "feature"; root: "account"; key: "account" } | { page: "feature"; root: "teams"; key: "teams"; id?: string }
   | { page: "feature"; root: "agents"; key: "agentAssistant"; id: string };
 export type Route = { page: "list"; selected: string | null } | { page: "new" } | { page: "edit"; id: string }
-  | FeatureRoute | { page: "task"; id: string; tab?: "collab" } | { page: "home" } | { page: "not-found" };
+  | FeatureRoute | { page: "task"; id: string; tab?: "collab" | "telemetry" } | { page: "home" } | { page: "not-found" };
 /**
  * Who is reading the hash. `operator` keeps the original table. `participant`
  * adds the home landing and the short `#tasks` form for personal tasks.
@@ -138,8 +139,8 @@ const sameWorkspaceView = (hash: string, root: "tasks", views: Record<string, Op
 };
 /** Operator audience: new roots, plus the deterministic mapping of every old operator spelling (spec §4.6). */
 function parseOperatorRoute(hash: string): Route {
-  const task = /^#tasks\/([^/?#]+)(\/collab)?$/.exec(hash);
-  if (task && privateTaskId.test(task[1]!)) return { page: "task", id: task[1]!, ...(task[2] ? { tab: "collab" as const } : {}) };
+  const task = /^#tasks\/([^/?#]+)(\/(?:collab|telemetry))?$/.exec(hash);
+  if (task && privateTaskId.test(task[1]!)) return { page: "task", id: task[1]!, ...(task[2] ? { tab: task[2] === "/telemetry" ? "telemetry" as const : "collab" as const } : {}) };
   if (hash === "#agents" || hash === "#access/agents") return { page: "list", selected: null };
   if (hash === "" || hash === "#") return operatorTarget("health", "exceptions");
   // 协作团队 keeps `#teams[/id]` as its canonical spelling: the page navigates by it.
@@ -194,6 +195,9 @@ function parseOperatorRoute(hash: string): Route {
   return target ? operatorTarget(target[0], target[1]) : notFound();
 }
 export function parseRoute(hash: string, audience: Audience | "legacy" = "legacy"): Route {
+  if(hash==="#personal/digital-twin"||hash==="#digital-twin")return{page:"feature",root:"digital-twins",view:"list",key:"digitalTwins",legacy:true};
+  if(hash==="#digital-twins"||hash==="#digital-twins/list")return{page:"feature",root:"digital-twins",view:"list",key:"digitalTwins"};
+  if(hash.startsWith("#digital-twins/")){const id=hash.slice("#digital-twins/".length);return privateTaskId.test(id)?{page:"feature",root:"digital-twins",view:"list",key:"digitalTwins",twinId:id}:notFound();}
   if (audience === "operator") return parseOperatorRoute(hash);
   if (audience !== "legacy" && hash === "#home") return { page: "home" };
   if (audience === "participant") {
@@ -248,8 +252,8 @@ export function parseRoute(hash: string, audience: Audience | "legacy" = "legacy
   }
   const task = /^#tasks\/([^/?#]+)$/.exec(hash);
   if (task && privateTaskId.test(task[1]!)) return { page: "task", id: task[1]! };
-  const collab = /^#tasks\/([^/?#]+)\/collab$/.exec(hash);
-  if (collab && privateTaskId.test(collab[1]!)) return { page: "task", id: collab[1]!, tab: "collab" };
+  const collab = /^#tasks\/([^/?#]+)\/(collab|telemetry)$/.exec(hash);
+  if (collab && privateTaskId.test(collab[1]!)) return { page: "task", id: collab[1]!, tab: collab[2] as "collab" | "telemetry" };
   return notFound();
 }
 export const agentListHash = (id: string | null): string => "#agents" + (id ? "?selected=" + encodeURIComponent(id) : "");
@@ -266,11 +270,12 @@ export function routeHash(route: Route, audience: Audience | "legacy" = "legacy"
     case "list": return audience === "operator" ? "#access/agents" + (route.selected ? "?selected=" + encodeURIComponent(route.selected) : "") : agentListHash(route.selected);
     case "new": return "#agents/new";
     case "edit": return agentEditHash(route.id);
-    case "feature": if ("pluginView" in route) return route.pluginView === "marketplace" ? "#personal/accounts/marketplace" : route.pluginId && /^[a-z][a-z0-9-]{0,63}$/.test(route.pluginId) ? "#personal/accounts/plugins/" + route.pluginId : "#not-found";
+    case "feature": if(route.root==="digital-twins")return "legacy" in route&&route.legacy?"#personal/digital-twin":"#digital-twins"+("twinId" in route&&route.twinId?"/"+route.twinId:"");
+      if ("pluginView" in route) return route.pluginView === "marketplace" ? "#personal/accounts/marketplace" : route.pluginId && /^[a-z][a-z0-9-]{0,63}$/.test(route.pluginId) ? "#personal/accounts/plugins/" + route.pluginId : "#not-found";
       if (route.root in operatorRoutes && "view" in route) { const root = route.root as OperatorRoot; return root === "health" && route.view === "exceptions" ? "#health" : (root === "supply" && route.view === "offer") || (root === "rooms" && route.view === "manage") || root === "config" ? "#" + root : root === "access" && route.view === "teams" ? "#teams" : `#${root}/${route.view}`; }
       if (route.root === "channels" && "view" in route && route.view === "sessions" && "agent" in route && route.agent) return "#channels/sessions?agent=" + encodeURIComponent(route.agent);
       return audience === "participant" && route.key === "personalTasks" ? "#tasks" : route.root === "account" ? "#account" : route.root === "teams" ? (route.id ? "#teams/" + encodeURIComponent(route.id) : "#teams") : route.root === "agents" ? agentAssistantHash(route.id) : bareRoots.has(route.root) ? "#" + route.root : `#${route.root}/${"view" in route ? route.view : ""}`;
-    case "task": return "#tasks/" + route.id + (route.tab === "collab" ? "/collab" : "");
+    case "task": return "#tasks/" + route.id + (route.tab ? "/"+route.tab : "");
     case "not-found": return "#not-found";
   }
 }

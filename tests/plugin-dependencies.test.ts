@@ -1,3 +1,4 @@
+import {offlineMigrateControlForTest} from './helpers/offline-control-migration.ts';
 import { Database } from "bun:sqlite";
 import { afterEach, expect, test } from "bun:test";
 import { chmodSync, existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
@@ -113,18 +114,18 @@ test("v19 migration preserves explicit selection and tombstones and suppresses b
   const pkg=await stagePluginPackage(writePluginPackage(root,{id:"legacy"}),join(root,"plugins/packages"));
   db.query("INSERT INTO plugin_versions VALUES (?,?,?,?,1,1)").run(pkg.ref.pluginId,pkg.ref.version,pkg.ref.digest,JSON.stringify(pkg.definition));
   db.query("INSERT INTO plugin_active VALUES (?,?,?,1,7)").run(pkg.ref.pluginId,pkg.ref.version,pkg.ref.digest);
-  const admin=openPluginAdminStore(root);handles.push(admin);
+  offlineMigrateControlForTest(root);const admin=openPluginAdminStore(root);handles.push(admin);
   expect(admin.registry.list()[0]).toMatchObject({enabled:true,documentsAdmitted:true,revision:7});
   expect(admin.registry.bootstrap(pkg)).toBe("suppressed");
-  expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);expect(db.query("PRAGMA user_version").get()).toEqual({user_version:33});
+  expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);expect(db.query("PRAGMA user_version").get()).toEqual({user_version:36});
 });
 test("v19 dependency migration failure rolls back columns, history and version before retry",()=>{
   const root=realpathSync(mkdtempSync(join(tmpdir(),"plugin-v19-fail-")));roots.push(root);
   mkdirSync(join(root,"control"),{mode:0o700});const path=join(root,"control/personal-tools.sqlite");const db=new Database(path);handles.push(db);db.exec(SCHEMA_V19);chmodSync(path,0o600);
   db.exec("CREATE TABLE plugin_bootstrap(sentinel TEXT)");const before=db.query("SELECT * FROM sqlite_master ORDER BY name").all();
-  expect(()=>openPluginAdminStore(root)).toThrow();expect(db.query("SELECT * FROM sqlite_master ORDER BY name").all()).toEqual(before);
+  expect(()=>offlineMigrateControlForTest(root)).toThrow();expect(db.query("SELECT * FROM sqlite_master ORDER BY name").all()).toEqual(before);
   expect(db.query("PRAGMA user_version").get()).toEqual({user_version:19});db.exec("DROP TABLE plugin_bootstrap");
-  const admin=openPluginAdminStore(root);handles.push(admin);expect(db.query("PRAGMA user_version").get()).toEqual({user_version:33});
+  offlineMigrateControlForTest(root);const admin=openPluginAdminStore(root);handles.push(admin);expect(db.query("PRAGMA user_version").get()).toEqual({user_version:36});
 });
 test("binding identity ignores key order and rejects a valid foreign target at selection",async()=>{
   const {root,registry}=fixture();const pkg=await registry.installDirectory(source(root));const input=bindings(root);

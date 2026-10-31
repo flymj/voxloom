@@ -1,3 +1,4 @@
+import { ownerMessageResultSchema } from "../accounts/personal-tools/self-protocol.ts";
 import { inProcess } from "@aerie/agent-core";
 import { DINGTALK_MESSAGE_OPERATIONS, dingTalkMessageResultSchema } from '../accounts/personal-tools/dingtalk-message-protocol.ts';
 import {
@@ -67,7 +68,7 @@ export function selfBindingForDispatch(input: {
   return {
     schema_version: "flyclaw.runtime.host-capability-binding.v1",
     subject_id: `voxloom.personal:${input.clientRequestId}`, subject_revision: input.instructionRevision,
-    grants: [{ provider_id: SELF_PROVIDER_ID, operations: ["describe", "update_config", ...SCHEDULE_OPERATIONS, ...MCP_OPERATIONS, ...DINGTALK_MESSAGE_OPERATIONS] }],
+    grants: [{ provider_id: SELF_PROVIDER_ID, operations: ["send_owner_message", "describe", "update_config", ...SCHEDULE_OPERATIONS, ...MCP_OPERATIONS, ...DINGTALK_MESSAGE_OPERATIONS] }],
   };
 }
 
@@ -75,6 +76,10 @@ export function createSelfCapabilityProvider(options: SelfCapabilityOptions): in
   return {
     provider_id: SELF_PROVIDER_ID, revision: "1", namespace: "agent_self",
     operations: {
+      send_owner_message: {
+        description: "给当前个人 Agent 的 owner 发钉钉消息，宿主绑定 owner 已认证帐号，不接受任何收件人或 profile。仅传 text 与固定 idempotency_key；同一消息重试保持同一键，unknown 表示发送未知，不得换键重发。何时发送由当前 identity、prompt 或任务决定；不会创建计划，不改变默认回原群行为。accepted 只证明服务接受，不代表已读。",
+        parameters: { type: "object", additionalProperties: false, required: ["text", "idempotency_key"], properties: { text: { type: "string", minLength: 1, maxLength: 16000 }, idempotency_key: { type: "string", pattern: "^[A-Za-z0-9_-]{1,64}$" } } },
+      },
       send_dingtalk_message: {
         description: '用户要求用钉钉通道机器人给指定 userId 主动发单聊消息时使用。使用本次钉钉任务所属通道的机器人身份，绝不使用发起人的 DWS 个人账号；收件人无需先建立会话。user_id 必须是该组织内已核实的员工 userId，不能使用 openDingTalkId 或猜测姓名。text 为要发的正文，支持多行；只发送用户明确要求的内容。同一消息固定使用一个 idempotency_key，重试不得换键。queued/sending 仅表示投递中，必须用 dingtalk_message_status 查询到 sent 才能说已发送；failed 时如实报告，未知状态不要换键重发。',
         parameters: { type: 'object', additionalProperties: false, required: ['user_id', 'text', 'idempotency_key'], properties: {
@@ -155,7 +160,8 @@ export function createSelfCapabilityProvider(options: SelfCapabilityOptions): in
       try {
         const result = await options.invoke(record.runRef, invocation.data.operation, invocation.data.args, { signal: context.signal, deadlineAt: record.deadlineAt });
         if (context.signal.aborted || record.cancelled) throw refusal("self_cancelled");
-        const resultSchema = invocation.data.operation === "describe" ? selfDescribeResultSchema
+        const resultSchema = invocation.data.operation === "send_owner_message" ? ownerMessageResultSchema
+          : invocation.data.operation === "describe" ? selfDescribeResultSchema
           : invocation.data.operation === "update_config" ? selfUpdateConfigResultSchema
           : invocation.data.operation === "mcp_list" ? mcpListResultSchema
           : invocation.data.operation === "mcp_tools" ? mcpToolsResultSchema

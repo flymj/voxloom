@@ -58,10 +58,11 @@ for (const tamper of [false, true]) test(tamper ? "changed shared skill prevents
   const digest=createHash("sha256").update("answer").digest("hex");
   for(let i=0;i<400 && (await port.result(active!.taskId)).status!=="completed";i++)await Bun.sleep(10);
   expect(port.isResultCurrent!(active!.taskId,digest)).toBe(true);
-  soleOwner = null; expect(port.isCurrent!(active!.taskId)).toBe(false);
+  // An explicit native owner remains authorized when other local accounts exist.
+  soleOwner = null; expect(port.isCurrent!(active!.taskId)).toBe(true);
   soleOwner = SOURCE; expect(port.isCurrent!(active!.taskId)).toBe(true);
   const first=new TwinDelivery(store,consumer,deliveryAuthorityFromAdmission(port),()=>({send:async()=>({status:"failed",reason:"unexpected"})}));
-  const draft=await first.onTaskResult(active!.taskId,{status:"completed",text:"answer"});expect(draft.status).toBe("awaiting_approval");
+  const draft=(await first.onTaskResult(active!.taskId,{status:"completed",text:"answer"}))!;expect(draft.status).toBe("awaiting_approval");
   await first.drain();await consumer.drain();await twinHost.stop();twinHost.close();await service.close();
   service=build();service.executorCallbacks();twinHost=service.createTwinHost(agents,world.paths,mount);expect(await twinHost.prepareForAdmission(SOURCE,group)).toBe(true);port=service.twinAdmissionPort(SOURCE,agents);consumer=new TwinTriggerConsumer(store,identity,port);let sends=0;
   const reopened=new TwinDelivery(store,consumer,deliveryAuthorityFromAdmission(port),permits=>({send:async(identity,input)=>{if(!permits.acquire({identity,input})?.isCurrent())throw Error("denied");sends++;return {status:"accepted"};}}));

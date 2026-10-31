@@ -1,3 +1,4 @@
+import {offlineMigrateControlForTest} from './helpers/offline-control-migration.ts';
 import { afterEach, describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
@@ -27,6 +28,7 @@ test("v25 migration preserves delivery and history without guessing an execution
   old.query("INSERT INTO personal_schedule_runs(schedule_id,scheduled_for,outcome,created_at,delivery_outcome) VALUES(?,?,'skipped',?,'delivered')").run(created.scheduleId, NOW, NOW);
   const before = old.query("SELECT * FROM personal_schedules").all(), runs = old.query("SELECT * FROM personal_schedule_runs").all();
   old.close();
+  offlineMigrateControlForTest(path);
   const migrated = control(path), check = raw(file); handles.push(check);
   expect(check.query("SELECT * FROM personal_schedules").all()).toEqual(before.map(row => ({ ...row as object, execution_source_json: null })));
   expect(check.query("SELECT * FROM personal_schedule_runs").all()).toEqual(runs.map(row => ({ ...row as object, execution_source_json: null })));
@@ -93,9 +95,10 @@ describe("scheduled conversation delivery migrations", () => {
     const runsBefore = old.query("SELECT * FROM personal_schedule_runs ORDER BY scheduled_for").all();
     old.close();
 
+    offlineMigrateControlForTest(path);
     const migrated = control(path);
     const check = raw(file);
-    expect(check.query("PRAGMA user_version").get()).toEqual({ user_version: 33 });
+    expect(check.query("PRAGMA user_version").get()).toEqual({ user_version: 36 });
     expect(check.query("PRAGMA foreign_key_check").all()).toEqual([]);
     expect(check.query("SELECT * FROM personal_accounts").all()).toEqual(accountBefore);
     expect(migrated.schedules().get(USER, created.scheduleId)).toEqual(scheduleBefore);

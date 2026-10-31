@@ -4,7 +4,7 @@ import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { PersonalExecutionPort } from "@aerie/agent-core/general-personal-tools";
-import { startExecutorLinkServer, type ExecutorLinkServer } from "../src/executor/link-server.ts";
+import { startExecutorLinkServer, dispatchCleanupOf, type ExecutorLinkServer } from "../src/executor/link-server.ts";
 import { writeProvisionsStateRoot, writeSharedProvisionsRoot } from "../src/config/provisions.ts";
 import { defaultPersonalTaskPolicy, generalPolicyInput } from "../src/accounts/personal-tools/runtime-catalog.ts";
 import type { TraceWireStep } from "../src/trace/run-trace.ts";
@@ -344,6 +344,7 @@ describe("agent-executor process", () => {
     // No exit: the executor stays up and says so once.
     expect(await exited(f.proc!, 3_000)).toBeNull();
     expect(f.stderr.text).toContain("executor_link_lost; reconnecting");
+    expect(f.stderr.text).toMatch(/agent-executor: link_closed at=\d{4}-\d\d-\d\dT[^ ]+ code=link_[a-z_]+/);
     expect(f.stderr.text.split("executor_link_lost; reconnecting").length - 1).toBe(1);
     await until(() => f.fp.state.aborted >= 1, 10_000);
     f.fp.state.hold = false;
@@ -689,9 +690,9 @@ test("a delayed Runtime start retains its workspace lease after dispatch timeout
   const privateModels = () => Object.keys(JSON.parse(readFileSync(join(f.root, "runtime/runtime-models.json"), "utf8")).catalog).filter(key => key.startsWith("private:"));
   const first = dispatch("DELAY-STARTED");
   // Attach rejection handling immediately: this intentionally exercises the production 30-second timeout.
-  const refused = expect(first).rejects.toThrow("executor_run_failed");
+  const refused = first.then(()=>null,error=>error);
   await until(() => existsSync(f.reachedStarted));
-  await refused;
+  const failure=await refused;expect(failure).toMatchObject({code:'executor_run_failed'});const cleanupHandle=dispatchCleanupOf(failure);expect(cleanupHandle).not.toBeNull();
   expect(existsSync(f.runtimeSettled)).toBe(false);
   expect(privateModels()).toHaveLength(1);
   const steps: TraceWireStep[] = [];
@@ -700,7 +701,8 @@ test("a delayed Runtime start retains its workspace lease after dispatch timeout
   slow.hold = false;
   writeFileSync(f.releaseStarted, "release");
   await until(() => existsSync(f.runtimeSettled));
-  // A timed-out caller cannot run await/release; eventual retirement must happen autonomously.
+  const closed=await f.server.awaitRun(cleanupHandle!.runRef);expect(['completed','failed','cancelled','partial','timeout']).toContain(closed.status);f.server.releaseRun(cleanupHandle!.runRef);
+  // Scoped runtime and private model resources are released after confirmed settlement.
   await until(() => privateModels().length === 0);
   const next = await dispatch("AFTER-SETTLEMENT");
   expect((await finalOf(f, next.runRef)).status).toBe("completed");

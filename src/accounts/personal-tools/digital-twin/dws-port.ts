@@ -9,7 +9,7 @@ export type TwinSendReceipt = { status: "sent"; messageId?: string } | { status:
 /** expectedSenderId comes from the verified triggering message, never from a client-supplied alias. */
 export interface TwinSendInput { conversationId:string; replyToMessageId:string; expectedSenderId:string; text:string; idempotencyKey:string }
 export interface TwinDwsPort {
-  searchGroups(identity: TwinIdentity, query: string, signal: AbortSignal): Promise<{ candidates: TwinGroupCandidate[]; complete: boolean }>;
+  searchGroups(identity: TwinIdentity, query: string, signal: AbortSignal, twinId?:string): Promise<{ candidates: TwinGroupCandidate[]; complete: boolean }>;
   listen(identity: TwinIdentity, groupIds: string[], signal: AbortSignal): AsyncIterable<TwinTransportRecord>;
   send(identity: TwinIdentity, input: TwinSendInput, signal: AbortSignal): Promise<TwinSendReceipt>;
 }
@@ -88,7 +88,7 @@ export class DwsEventDecoder {
         const value = JSON.parse(line);
         const kind = value?.type === "user_im_message_receive_group" ? "message" : value?.type === "user_im_message_receive_at" ? "mention" : null;
         if (!kind || ![value.conversation_id, value.message_id, value.sender_open_dingtalk_id].every(v => typeof v === "string" && v.length > 0 && v.length <= 4096)) continue;
-        const record: TwinTransportRecord = { type: kind, conversationId: value.conversation_id, messageId: value.message_id, senderId: value.sender_open_dingtalk_id, text: typeof value.content === "string" ? value.content : "[无法读取的附件或不支持的消息内容]" };
+        const record: TwinTransportRecord = { type: kind, conversationId: value.conversation_id, messageId: value.message_id, senderId: value.sender_open_dingtalk_id, text: typeof value.content === "string" ? value.content : kind === "mention" ? "" : "[无法读取的附件或不支持的消息内容]" };
         if (typeof value.sender === "string") record.senderName = value.sender;
         if (typeof value.quoted_message?.message_id === "string" && value.quoted_message.message_id && value.quoted_message.conversation_id === value.conversation_id) record.replyToMessageId = value.quoted_message.message_id;
         result.push(record);
@@ -105,4 +105,14 @@ export class DwsEventDecoder {
       return match ? [{ type: "ready" as const, eventKey: match[1]!, subscriptionId: match[2]! }] : [];
     });
   }
+}
+
+/** Preserve provider retry guidance; an unclassified transport failure is unknown, not a terminal refusal. */
+export function classifyDwsStreamFailure(outcome: {stderr: string; authority: string; processStatus: string; returncode: number | null}): Extract<TwinTransportRecord,{type:'error'}> {
+  const subscription = parseDwsSubscriptionError(outcome.stderr, Date.now());
+  if (subscription) return subscription;
+  if (outcome.authority === 'revoked') return {type:'error',reason:'stream_authority_revoked',retryable:false};
+  if (outcome.authority !== 'valid') return {type:'error',reason:'stream_authority_unavailable'};
+  if (outcome.stderr.includes('consume: discover bus:')) return {type:'error',reason:'stream_bus_unavailable'};
+  return {type:'error',reason:'stream_error_unrecognized'};
 }

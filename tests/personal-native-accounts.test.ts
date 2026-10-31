@@ -1,3 +1,4 @@
+import {runOfflineGateForTest} from '../src/accounts/personal-tools/digital-twin/offline-upgrade-gate.ts';
 import { pluginRunScope } from "./helpers/plugin-run.ts";
 import {bootstrapBuiltinPlugins} from '../src/plugins/builtin-packages.ts';
 import { afterEach, expect, test } from "bun:test";
@@ -5,7 +6,7 @@ import { mkdtempSync, realpathSync, readdirSync, rmSync, statSync } from "node:f
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
-import { PersonalControlError, PersonalControlStore } from "../src/accounts/personal-tools/control-store.ts";
+import { PersonalControlError, PersonalControlStore, migratePersonalControlToCurrent } from "../src/accounts/personal-tools/control-store.ts";
 import { PluginRegistry } from "../src/plugins/registry.ts";
 import { createPersonalCredentialDirs } from "../src/accounts/personal-tools/credential-dirs.ts";
 
@@ -108,6 +109,11 @@ test("v7 migration retains active generations and foreign-key references", () =>
   db.query("INSERT INTO personal_accounts(user_id,provider,counter,generation,state,identity_json,capabilities_json) VALUES(?,'a1',1,1,'connected',?,?)").run(user, identity, JSON.stringify([{ id: "a1", ready: true, reason: null }, { id: "acode", ready: true, reason: null }]));
   db.query("INSERT INTO personal_provider_fences(user_id,provider,counter) VALUES(?,'a1',1)").run(user);
   db.query("INSERT INTO personal_provider_claims(ticket,owner_nonce,user_id,provider,fence,purpose,phase,created_at) VALUES('old-ticket','old-owner',?,'a1',1,'health','reserved',1)").run(user);
+  const before=db.serialize();
+  expect(()=>runOfflineGateForTest(db,root,()=>({supported:true,servicesDisabledAndStopped:true,otherDatabaseHolders:[],oldWorkers:[]}),()=>migratePersonalControlToCurrent(db))).toThrow('twin_upgrade_durable_work_outstanding');
+  expect(db.serialize()).toEqual(before);
+  // Pure SQL preservation test only; an occupied production database remains ineligible for upgrade.
+  db.transaction(()=>migratePersonalControlToCurrent(db)).immediate();
   db.close(); chmodSync(actual, 0o600);
   const store = PersonalControlStore.open(root, { isUserEnabled: () => true });
   try {

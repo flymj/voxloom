@@ -5,7 +5,6 @@ import { createAccessKeys } from "./access-keys.ts";
 import { scrub } from "./metadata.ts";
 import { createDingtalkIdentities, type AccountInfo } from "./dingtalk-identities.ts";
 import { createAccountOrigin } from "./account-origin.ts";
-import { createDigitalTwin } from "./digital-twin.ts";
 
 /** 我的账号 (spec §6.6): identity line, 访问 Key and one 钉钉身份 row. Personal integrations (QCA / Exa / Brave) live in 设置. */
 export function createPersonalAccountPage(ctx: FeatureContext): FeaturePage {
@@ -27,7 +26,7 @@ export function createPersonalAccountPage(ctx: FeatureContext): FeaturePage {
   const origin = createAccountOrigin({ ...ctx, isCurrent: current });
   const panelAvailable = () => current() && !refreshing && !dingtalk?.isBusy();
   const keys = createAccessKeys({ ...ctx, isCurrent: current }, panelAvailable);
-  const twin = operator ? undefined : createDigitalTwin({ ...ctx, isCurrent: current });
+  const twinEntry=el("section","acct-section");twinEntry.append(el("h2","","数字分身"),note("在同一页管理 Agent、钉钉连接、群触发与共享能力。"),button("配置数字分身",()=>{if(current())ctx.navigate("#personal/digital-twin");}));
   const bindingBox = el("section", "account-dingtalk acct-section");
   /** The identities section is rebuilt after a leave so an old control can never come back. */
   function mountBinding() {
@@ -37,12 +36,12 @@ export function createPersonalAccountPage(ctx: FeatureContext): FeaturePage {
   }
   mountBinding();
   node.append(shell.el, message, identityPanel);
-  if (!operator) node.append(origin.node, keys.node, bindingBox, twin!.node);
+  if (!operator) node.append(origin.node, keys.node, bindingBox, twinEntry);
 
   function dispose() {
     if (disposed) return;
     disposed = true; refreshing = false;
-    dingtalk?.dispose(); dingtalk = undefined; origin.dispose(); keys.dispose(); twin?.dispose(); shell.dispose(); scrub(node);
+    dingtalk?.dispose(); dingtalk = undefined; origin.dispose(); keys.dispose(); shell.dispose(); scrub(node);
   }
   function renderIdentity() {
     const user = ctx.session.user, name = operator ? "平台操作者" : user?.displayName || user?.username || "当前账号";
@@ -61,18 +60,18 @@ export function createPersonalAccountPage(ctx: FeatureContext): FeaturePage {
     scrub(identityPanel); identityPanel.replaceChildren(avatar, copy);
   }
   async function refresh() {
-    if (!current() || operator || refreshing || keys.isBusy() || dingtalk?.isBusy() || twin?.isBusy()) return;
+    if (!current() || operator || refreshing || keys.isBusy() || dingtalk?.isBusy()) return;
     refreshing = true;
     mountBinding(); renderIdentity();
-    try { await Promise.allSettled([keys.refresh(), dingtalk?.refresh(), twin?.refresh()]); if (current()) { updatedAt = Date.now(); shell.tick(); } }
+    try { await Promise.allSettled([keys.refresh(), dingtalk?.refresh()]); if (current()) { updatedAt = Date.now(); shell.tick(); } }
     finally { refreshing = false; }
   }
   renderIdentity();
   return {
-    node, refresh, dispose, isBusy: () => current() && (refreshing || keys.isBusy() || !!dingtalk?.isBusy() || !!twin?.isBusy()), isDirty: () => false,
+    node, refresh, dispose, isBusy: () => current() && (refreshing || keys.isBusy() || !!dingtalk?.isBusy()), isDirty: () => false,
     async beforeLeave() {
       if (!current()) return true;
-      if (refreshing || keys.isBusy() || dingtalk?.isBusy() || twin?.isBusy()) return false;
+      if (refreshing || keys.isBusy() || dingtalk?.isBusy()) return false;
       await keys.beforeLeave(); dingtalk?.dispose(); dingtalk = undefined; bindingBox.replaceChildren(); return true;
     },
   };

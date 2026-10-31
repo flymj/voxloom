@@ -1,0 +1,250 @@
+import { Database } from 'bun:sqlite';
+import { mkdirSync, rmdirSync, realpathSync, existsSync, openSync, readSync, closeSync, constants, lstatSync, fstatSync, writeFileSync, fsyncSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { spawnSync } from 'node:child_process';
+import {createHash,randomUUID} from 'node:crypto';
+import {readBootIdentity,type BootIdentity} from '../process-evidence.ts';
+import {QUARANTINE_DDL as QUARANTINE_METADATA_SCHEMA,readQuarantineSchema,type TrustedReadContext} from './runtime-quarantine-producer.ts';
+import {quarantineDigest} from './runtime-quarantine-validation.ts';
+import {readStoredQuarantineReceipt,type OfflineQuarantineMaintenance} from './runtime-quarantine-cli.ts';
+import {migrateTwins35To36} from './multi-migration.ts';
+
+/** Evidence is sampled both before and after the SQLite write lock is acquired. */
+export interface OfflineEvidence {
+  supported: boolean;
+  servicesDisabledAndStopped: boolean;
+  otherDatabaseHolders: number[];
+  oldWorkers: number[];
+}
+type EvidenceReader = () => OfflineEvidence;
+
+function assertEvidence(evidence: OfflineEvidence): void {
+  if (!evidence.supported || !evidence.servicesDisabledAndStopped || evidence.otherDatabaseHolders.length || evidence.oldWorkers.length) {
+    throw new Error('twin_upgrade_not_quiescent');
+  }
+}
+
+function assertDurableQuiescence(db: Database,allowedRuntimeTickets:readonly string[]=[],allowedActive:readonly {taskId:string;rowHash:string}[]=[]): void {
+  const version=db.query<{user_version:number},[]>('PRAGMA user_version').get()!.user_version;
+  if(version!==0 && (version<4 || version>36)) throw new Error('twin_upgrade_invalid_schema');
+  const all = version===0;
+  const checks = [
+    'SELECT 1 FROM personal_provider_claims WHERE released_at IS NULL LIMIT 1',
+    'SELECT 1 FROM personal_process_intents WHERE closed_at IS NULL LIMIT 1',
+  ];
+  if(all || version>=29) checks.push('SELECT 1 FROM personal_twin_stream_owners LIMIT 1','SELECT 1 FROM personal_twin_stream_subscriptions WHERE stopped_at IS NULL LIMIT 1');
+  if(all || version>=30) {
+    const active=db.query<Record<string,unknown>,[]>('SELECT * FROM twin_active_tasks').all();
+    const allowed=new Map(allowedActive.map(row=>[row.taskId,row.rowHash]));
+    if(allowed.size!==allowedActive.length || active.length!==allowed.size || active.some(row=>{
+      const taskId=String(row.task_id),expected=allowed.get(taskId);
+      if(!expected || quarantineDigest({kind:'twin_active',row})!==expected)return true;
+      return !db.query('SELECT 1 FROM personal_requests WHERE request_id=? AND revoked_at IS NOT NULL').get(taskId);
+    }))throw Error('twin_upgrade_durable_work_outstanding');
+  }
+  if(all || version>=31) checks.push("SELECT 1 FROM twin_drafts WHERE status='sending' LIMIT 1");
+  if(version>=36) checks.push('SELECT 1 FROM twin_instance_active LIMIT 1');
+  const allowed=new Set(allowedRuntimeTickets);
+  if(allowed.size?db.query<{ticket:string},[]>('SELECT ticket FROM personal_runtime_claims WHERE closed_at IS NULL').all().some(row=>!allowed.has(row.ticket)):!!db.query('SELECT 1 FROM personal_runtime_claims WHERE closed_at IS NULL LIMIT 1').get())throw Error('twin_upgrade_durable_work_outstanding');
+  // Query failures are deliberate: a table required by this schema version must exist.
+  for (const sql of checks) if (db.query(sql).get()) throw new Error('twin_upgrade_durable_work_outstanding');
+}
+
+function withLease<T>(leaseDirectory: string, run: () => T): T {
+  const lease = join(leaseDirectory, 'twin-offline-upgrade.lease');
+  mkdirSync(lease, { mode: 0o700 });
+  try { return run(); } finally { rmdirSync(lease); }
+}
+function runTransaction(db: Database, readEvidence: EvidenceReader, migrate: () => void): void {
+  if (db.inTransaction || migrate.constructor.name === 'AsyncFunction') throw new Error('twin_upgrade_invalid_transaction');
+  db.transaction(() => {
+    assertEvidence(readEvidence());
+    assertDurableQuiescence(db);
+    const result: unknown = migrate();
+    if (result && typeof (result as {then?:unknown}).then === 'function') throw new Error('twin_upgrade_async_callback');
+  }).immediate();
+}
+function runGate(db: Database, leaseDirectory: string, readEvidence: EvidenceReader, migrate: () => void): void {
+  withLease(leaseDirectory, () => {
+    assertEvidence(readEvidence());
+    runTransaction(db, readEvidence, migrate);
+  });
+}
+
+/** Test seam; the production entrypoint below always uses the real OS reader. */
+export function runOfflineGateForTest(db: Database, leaseDirectory: string, readEvidence: EvidenceReader, migrate: () => void): void {
+  runGate(db, leaseDirectory, readEvidence, migrate);
+}
+
+function command(program: string, args: string[], allowed: number[] = [0]): string {
+  const result = spawnSync(program, args, { encoding: 'utf8', timeout: 10_000 });
+  if (result.error || result.status === null || !allowed.includes(result.status)) throw new Error('twin_upgrade_evidence_unavailable');
+  return result.stdout;
+}
+
+const LABELS = ['com.voxloom.serve', 'com.voxloom.console', 'com.voxloom.local-executor'];
+interface DarwinEvidenceOutput {
+  disabled: string; serviceResults: Array<{status:number; stderr:string}>; systemExecutor: {status:number; stderr:string};
+  holders: string; processes: string; ownPid: number;
+}
+/** Parse captured command output separately so ambiguous errors can be tested without launchd. */
+export function parseDarwinEvidenceForTest(input: DarwinEvidenceOutput): OfflineEvidence {
+  const servicesDisabledAndStopped = input.serviceResults.length === LABELS.length && LABELS.every((label, index) => {
+    const escaped = label.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const disabled = new RegExp(`"${escaped}"\\s*=>\\s*(?:true|1|disabled)(?=\\s|$)`).test(input.disabled);
+    const result = input.serviceResults[index]!;
+    return disabled && result.status !== 0 && /could not find service/i.test(result.stderr);
+  });
+  const holders = input.holders.trim();
+  const otherDatabaseHolders = holders ? holders.split(/\s+/).map(Number).filter(pid => pid !== input.ownPid) : [];
+  if (otherDatabaseHolders.some(pid => !Number.isSafeInteger(pid) || pid <= 0)) throw new Error('twin_upgrade_evidence_unavailable');
+  const oldWorkers: number[] = [];
+  for (const line of input.processes.split('\n')) {
+    const match = /^\s*(\d+)\s+(.+)$/.exec(line);
+    if (!line.trim()) continue;
+    if (!match) throw new Error('twin_upgrade_evidence_unavailable');
+    if (Number(match[1]) === input.ownPid) continue;
+    if (/--runtime-process-[a-z0-9-]+/i.test(match[2]!) || /\bvoxloom\b.*\b(?:serve|console|agent-executor|local-executor)\b/i.test(match[2]!)) oldWorkers.push(Number(match[1]));
+  }
+  if (!input.processes.trim()) throw new Error('twin_upgrade_evidence_unavailable');
+  return {supported:input.systemExecutor.status !== 0 && /could not find service/i.test(input.systemExecutor.stderr), servicesDisabledAndStopped, otherDatabaseHolders, oldWorkers};
+}
+
+export function parseLsofForTest(result: {status:number; stdout:string; stderr:string}): string {
+  if (result.stderr || (result.status !== 0 && !(result.status === 1 && !result.stdout))) throw new Error('twin_upgrade_evidence_unavailable');
+  return result.stdout;
+}
+function readHolders(databasePath: string): string {
+  const result = spawnSync('/usr/sbin/lsof', ['-t', '--', databasePath], {encoding:'utf8', timeout:10_000, maxBuffer:4 * 1024 * 1024});
+  if (result.error || result.status === null) throw new Error('twin_upgrade_evidence_unavailable');
+  return parseLsofForTest({status:result.status, stdout:result.stdout, stderr:result.stderr});
+}
+
+/** Only managed launchd entrypoints are covered; operators must exclude unmanaged launchers. */
+function readDarwinEvidence(databasePath: string): OfflineEvidence {
+  if (process.platform !== 'darwin' || !process.getuid) throw new Error('twin_upgrade_platform_unsupported');
+  const domain = `gui/${process.getuid()}`;
+  const disabled = command('/bin/launchctl', ['print-disabled', domain]);
+  const serviceResults = LABELS.map(label => {
+    const result = spawnSync('/bin/launchctl', ['print', `${domain}/${label}`], {encoding:'utf8', timeout:10_000});
+    if (result.error || result.status === null) throw new Error('twin_upgrade_evidence_unavailable');
+    return {status:result.status, stderr:result.stderr};
+  });
+  const system = spawnSync('/bin/launchctl', ['print', 'system/com.voxloom.agent-executor'], {encoding:'utf8',timeout:10_000});
+  if (system.error || system.status === null) throw new Error('twin_upgrade_evidence_unavailable');
+  return parseDarwinEvidenceForTest({disabled, serviceResults, systemExecutor:{status:system.status,stderr:system.stderr},
+    holders:['','-wal','-shm','-journal'].filter(suffix=>existsSync(databasePath+suffix)).map(suffix=>readHolders(databasePath+suffix)).join('\n'),
+    processes:command('/bin/ps', ['-ww', '-axo', 'pid=,command=']), ownPid:process.pid});
+}
+
+const LINUX_UNITS = ['voxloom.service', 'voxloom-console.service', 'voxloom-local-executor.service', 'voxloom-agent-executor.service'];
+interface LinuxEvidenceOutput { units: string[]; holders: string; processes: string; ownPid: number }
+/** systemctl show is machine-readable; missing or ambiguous fields fail closed. */
+export function parseLinuxEvidenceForTest(input: LinuxEvidenceOutput): OfflineEvidence {
+  const servicesDisabledAndStopped = input.units.length === LINUX_UNITS.length * 2 && input.units.every(output => {
+    const fields = new Map(output.trim().split('\n').map(line => line.split('=') as [string, string]));
+    return fields.get('ActiveState') === 'inactive' && fields.get('SubState') === 'dead' &&
+      ((fields.get('LoadState') === 'not-found' && fields.get('UnitFileState') === '') ||
+       (['loaded', 'masked'].includes(fields.get('LoadState') ?? '') && ['disabled', 'masked', 'masked-runtime'].includes(fields.get('UnitFileState') ?? '')));
+  });
+  // Reuse the strict PID/worker parser, independently of launchd service facts.
+  const parsed = parseDarwinEvidenceForTest({disabled:'',serviceResults:[],systemExecutor:{status:1,stderr:'Could not find service'},holders:input.holders,processes:input.processes,ownPid:input.ownPid});
+  return {...parsed, supported:true, servicesDisabledAndStopped};
+}
+
+// Like the Darwin user lsof check, inspect this UID only. System executors
+// are separately fenced by systemd and the global process list; arbitrary root
+// processes remain outside this managed-entrypoint evidence boundary.
+const PROC_HOLDERS = `import os,sys,json
+paths=[sys.argv[1]+s for s in ('','-wal','-shm','-journal')]
+identities={ (os.stat(p).st_dev,os.stat(p).st_ino) for p in paths if os.path.exists(p) }
+holders=set()
+for name in os.listdir('/proc'):
+ if not name.isdigit(): continue
+ try:
+  if os.stat('/proc/'+name).st_uid != os.getuid(): continue
+  descriptors=os.listdir('/proc/'+name+'/fd')
+ except FileNotFoundError: continue
+ for fd in descriptors:
+  try: st=os.stat('/proc/'+name+'/fd/'+fd)
+  except FileNotFoundError: continue
+  if (st.st_dev,st.st_ino) in identities: holders.add(int(name))
+print('\\n'.join(str(pid) for pid in sorted(holders)))`;
+function readLinuxEvidence(databasePath: string): OfflineEvidence {
+  const units = [true,false].flatMap(user => LINUX_UNITS.map(unit => command('/usr/bin/systemctl', [...(user ? ['--user'] : []), 'show', unit, '--property=LoadState,ActiveState,SubState,UnitFileState'], [0,1,4])));
+  const holders = command('/usr/bin/python3', ['-c', PROC_HOLDERS, databasePath]);
+  return parseLinuxEvidenceForTest({units,holders,processes:command('/bin/ps',['-ww','-axo','pid=,command=']),ownPid:process.pid});
+}
+function readOfflineEvidence(databasePath: string): OfflineEvidence {
+  if (process.platform === 'linux') return readLinuxEvidence(databasePath);
+  return readDarwinEvidence(databasePath);
+}
+
+export function assertRollbackHeaderForTest(header: Uint8Array): void {
+  if (header.length < 100 || header[18] !== 1 || header[19] !== 1) throw new Error('twin_upgrade_database_needs_recovery');
+}
+function assertRollbackHeader(path: string): void {
+  const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+  try {
+    const header = Buffer.alloc(100);
+    if (readSync(fd, header, 0, 100, 0) !== 100) throw new Error('twin_upgrade_database_needs_recovery');
+    assertRollbackHeaderForTest(header);
+  } finally { closeSync(fd); }
+}
+
+/** Host-only offline entrypoint. It supplies its own evidence; callers cannot mint a permit. */
+export function runOfflineTwinUpgrade(databasePath: string, migrate: (db: Database) => void): void {
+  if (migrate.constructor.name === 'AsyncFunction') throw new Error('twin_upgrade_async_callback');
+  const canonicalPath = realpathSync(databasePath);
+  withLease(dirname(canonicalPath), () => {
+    assertEvidence(readOfflineEvidence(canonicalPath));
+    // SQLite must not recover a hot journal or WAL as an effect of a refused gate.
+    if (['-wal', '-shm', '-journal'].some(suffix => existsSync(canonicalPath + suffix))) throw new Error('twin_upgrade_database_needs_recovery');
+    assertRollbackHeader(canonicalPath);
+    const db = new Database(canonicalPath, { create: false, strict: true });
+    try {
+      db.exec('PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON; PRAGMA trusted_schema=OFF');
+      runTransaction(db, () => readOfflineEvidence(canonicalPath), () => migrate(db));
+    } finally { db.close(); }
+  });
+}
+
+
+function syncResult<T>(value:T):T {if(value&&typeof(value as {then?:unknown}).then==='function')throw Error('twin_upgrade_async_callback');return value;}
+function maintenance<T>(databasePath:string,readEvidence:(path:string)=>OfflineEvidence,boot:()=>BootIdentity,handler:(session:OfflineQuarantineMaintenance)=>T):T {
+ const canonical=realpathSync(databasePath);
+ return withLease(dirname(canonical),()=>{
+  assertEvidence(readEvidence(canonical));
+  if(['-wal','-shm','-journal'].some(s=>existsSync(canonical+s)))throw Error('twin_upgrade_database_needs_recovery');
+  assertRollbackHeader(canonical);
+  const original=lstatSync(canonical,{bigint:true});if(!original.isFile()||!process.getuid||original.uid!==BigInt(process.getuid()))throw Error('twin_upgrade_file_identity_invalid');
+  const unchanged=()=>{const current=lstatSync(canonical,{bigint:true});if(!current.isFile()||current.dev!==original.dev||current.ino!==original.ino||current.uid!==original.uid)throw Error('twin_upgrade_file_identity_changed');};
+  const boundary=()=>{unchanged();assertEvidence(readEvidence(canonical));};
+  const db=new Database(canonical,{create:false,strict:true});
+  try{
+   unchanged();db.exec('PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON; PRAGMA trusted_schema=OFF');
+   const clone=Database.deserialize(db.serialize());let targetSchema:TrustedReadContext['session']['targetSchema'];
+   try{const v=readQuarantineSchema(clone).version;if(v===35)clone.transaction(()=>{if(!clone.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='personal_runtime_quarantine_metadata'").get())clone.exec(QUARANTINE_METADATA_SCHEMA);migrateTwins35To36(clone);}).immediate();else if(v!==36)throw Error('runtime_quarantine_unsupported_schema');targetSchema=readQuarantineSchema(clone);}finally{clone.close();}
+   const migrationDigest=quarantineDigest({policy:'voxloom-exact-runtime-quarantine-v2',migration:migrateTwins35To36.toString(),metadata:QUARANTINE_METADATA_SCHEMA,targetSchema});
+   const context=():TrustedReadContext=>{unchanged();const identity=boot(),now=Date.now();if(!Number.isSafeInteger(identity.bootTimeMs)||identity.bootTimeMs<=0)throw Error('twin_upgrade_boot_unavailable');return{file:{canonicalPath:canonical,device:String(original.dev),inode:String(original.ino),ownerUid:Number(original.uid)},session:{bootId:identity.bootId??`darwin-boot:${identity.bootTimeMs}`,observedAt:now,operatorUid:process.getuid!(),migrationDigest,targetSchema},now};};
+   const immediate=<R>(fn:(db:Database)=>R):R=>{boundary();if(db.inTransaction)throw Error('twin_upgrade_invalid_transaction');return db.transaction(()=>{boundary();const value=syncResult(fn(db));boundary();return value;}).immediate();};
+   const session:OfflineQuarantineMaintenance={context,
+    read:<R>(fn:(db:Database)=>R):R=>{boundary();if(db.inTransaction)throw Error('twin_upgrade_invalid_transaction');return db.transaction(()=>{boundary();return syncResult(fn(db));}).deferred();},immediate,
+    backupAfterFence:()=>{
+     boundary();if(db.inTransaction)throw Error('runtime_quarantine_backup_transaction');
+     const nonces=db.query<{nonce:string},[]>('SELECT nonce FROM personal_runtime_quarantine_ledger').all();if(nonces.length!==1)throw Error('runtime_quarantine_receipt_ambiguous');
+     readStoredQuarantineReceipt(db,context(),nonces[0]!.nonce);
+     const directory=join(dirname(canonical),'twin-upgrade-backups');if(!existsSync(directory))mkdirSync(directory,{mode:0o700});const info=lstatSync(directory);if(!info.isDirectory()||info.isSymbolicLink()||info.uid!==process.getuid!()||(info.mode&0o077)!==0)throw Error('runtime_quarantine_backup_directory');
+     const path=join(directory,`post-revocation-${nonces[0]!.nonce}-${randomUUID()}.sqlite`),bytes=db.serialize();const fd=openSync(path,constants.O_WRONLY|constants.O_CREAT|constants.O_EXCL|constants.O_NOFOLLOW,0o600);try{writeFileSync(fd,bytes);fsyncSync(fd);}finally{closeSync(fd);}
+     const sha256=createHash('sha256').update(bytes).digest('hex'),check=openSync(path,constants.O_RDONLY|constants.O_NOFOLLOW);try{if(fstatSync(check).size!==bytes.length)throw Error('runtime_quarantine_backup_invalid');const actual=createHash('sha256'),part=Buffer.alloc(1024*1024);for(;;){const n=readSync(check,part,0,part.length,null);if(!n)break;actual.update(part.subarray(0,n));}if(actual.digest('hex')!==sha256)throw Error('runtime_quarantine_backup_invalid');}finally{closeSync(check);}boundary();return{path,sha256};
+    },
+    migrateVerified:nonce=>immediate(database=>{const current=context(),receipt=readStoredQuarantineReceipt(database,current,nonce);if(receipt.plan.migrationDigest!==current.session.migrationDigest||receipt.plan.targetSchema.version!==current.session.targetSchema.version||receipt.plan.targetSchema.digest!==current.session.targetSchema.digest)throw Error('runtime_quarantine_migration_policy_changed');assertDurableQuiescence(database,receipt.plan.entries.map(e=>e.claim.ticket),receipt.plan.effects.quarantinedActive??[]);const before=readQuarantineSchema(database);if(before.version===35)migrateTwins35To36(database);const after=readQuarantineSchema(database);if(after.version!==receipt.plan.targetSchema.version||after.digest!==receipt.plan.targetSchema.digest)throw Error('runtime_quarantine_migration_target_changed');return{schemaVersion:after.version};}),
+   };
+   return syncResult(handler(session));
+  }finally{db.close();}
+ });
+}
+/** Production maintenance always owns the real lease, OS evidence and file facts. */
+export function withOfflineTwinMaintenance<T>(databasePath:string,handler:(session:OfflineQuarantineMaintenance)=>T):T {return maintenance(databasePath,readOfflineEvidence,readBootIdentity,handler);}
+/** Controlled fixtures only; no production CLI path accepts these readers. */
+export function withOfflineTwinMaintenanceForTest<T>(databasePath:string,evidence:()=>OfflineEvidence,boot:()=>BootIdentity,handler:(session:OfflineQuarantineMaintenance)=>T):T {return maintenance(databasePath,()=>evidence(),boot,handler);}

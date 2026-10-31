@@ -1,3 +1,4 @@
+import {offlineMigrateControlForTest} from './helpers/offline-control-migration.ts';
 import { afterEach, describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
@@ -40,11 +41,11 @@ describe("agent collaboration store", () => {
     expect(reopened.collaboration().get(A, record.callId)!.deadlineAt).toBeNull();
   });
 
-  test("fresh database is v16", () => {
+  test("fresh database is v36", () => {
     const { control, path } = fixture();
     control.close();
     const raw = new Database(join(path, "control", "personal-tools.sqlite"));
-    expect(raw.query("PRAGMA user_version").get()).toEqual({ user_version: 33 });
+    expect(raw.query("PRAGMA user_version").get()).toEqual({ user_version: 36 });
     raw.close();
   });
 
@@ -158,11 +159,12 @@ describe("agent collaboration store", () => {
       VALUES('req-old',?,'sk','ik','{}','{}','{}','hello','d','{}',1,?)`).run(A, NOW);
     expect(raw.query("PRAGMA user_version").get()).toEqual({ user_version: 9 });
     raw.close();
+    offlineMigrateControlForTest(path);
     const control = PersonalControlStore.open(path, { isUserEnabled: () => true });
     stores.push(control);
     control.close();
     const after = new Database(join(path, "control", "personal-tools.sqlite"));
-    expect(after.query("PRAGMA user_version").get()).toEqual({ user_version: 33 });
+    expect(after.query("PRAGMA user_version").get()).toEqual({ user_version: 36 });
     expect(after.query("SELECT name FROM sqlite_master WHERE name='a2a_inbound_tasks'").get()).toEqual({ name: "a2a_inbound_tasks" });
     const tables = after.query<{ name: string }, []>("SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'agent_%' ORDER BY name").all().map(r => r.name);
     expect(tables).toEqual(["agent_artifact_grants", "agent_artifacts", "agent_calls", "agent_messages", "agent_waiters"]);
@@ -177,12 +179,13 @@ describe("agent collaboration store", () => {
     raw.exec(SCHEMA_V10); chmodSync(join(path, "control", "personal-tools.sqlite"), 0o600);
     expect(raw.query("PRAGMA user_version").get()).toEqual({ user_version: 10 });
     raw.close();
+    offlineMigrateControlForTest(path);
     const control = PersonalControlStore.open(path, { isUserEnabled: () => true });
     stores.push(control);
     expect(control.a2aInbound().get("none")).toBeNull();
     control.close();
     const after = new Database(join(path, "control", "personal-tools.sqlite"));
-    expect(after.query("PRAGMA user_version").get()).toEqual({ user_version: 33 });
+    expect(after.query("PRAGMA user_version").get()).toEqual({ user_version: 36 });
     after.close();
   });
 
@@ -193,11 +196,12 @@ describe("agent collaboration store", () => {
     raw.exec(SCHEMA_V12); chmodSync(join(path, "control", "personal-tools.sqlite"), 0o600);
     expect(raw.query("PRAGMA user_version").get()).toEqual({ user_version: 12 });
     raw.close();
+    offlineMigrateControlForTest(path);
     const control = PersonalControlStore.open(path, { isUserEnabled: () => true });
     stores.push(control);
     control.close();
     const after = new Database(join(path, "control", "personal-tools.sqlite"));
-    expect(after.query("PRAGMA user_version").get()).toEqual({ user_version: 33 });
+    expect(after.query("PRAGMA user_version").get()).toEqual({ user_version: 36 });
     expect(after.query("SELECT name FROM sqlite_master WHERE name='a2a_artifact_links'").get()).toEqual({ name: "a2a_artifact_links" });
     expect(after.query("SELECT name FROM pragma_table_info('a2a_inbound_tasks') WHERE name='projected_revisions_json'").get()).toEqual({ name: "projected_revisions_json" });
     expect(after.query("SELECT name FROM pragma_table_info('agent_calls') WHERE name='external_refs_json'").get()).toEqual({ name: "external_refs_json" });
@@ -213,13 +217,14 @@ describe("agent collaboration store", () => {
       target_owner_account_id,target_agent_id,depth,path_json,state,deadline_at,created_at,updated_at) VALUES('c1','ch',?,'req','tc','a2a','task','ctx',?,'x',?,'y',1,'[]','running',?,?,?)`).run(A, A, A, NOW + 1, NOW, NOW);
     expect(raw.query("PRAGMA user_version").get()).toEqual({ user_version: 13 });
     raw.close();
+    offlineMigrateControlForTest(path);
     const control = PersonalControlStore.open(path, { isUserEnabled: () => true });
     stores.push(control);
     expect(control.collaboration().get(A, "c1")).toMatchObject({ remoteTaskId: "task", remoteCardUrl: null, remoteAuth: null, remoteReconciledAt: null, remoteReconcileReason: null });
     expect(control.collaboration().listOpenRemote().map(r => r.callId)).toEqual(["c1"]);
     control.close();
     const after = new Database(join(path, "control", "personal-tools.sqlite"));
-    expect(after.query("PRAGMA user_version").get()).toEqual({ user_version: 33 });
+    expect(after.query("PRAGMA user_version").get()).toEqual({ user_version: 36 });
     expect(after.query("SELECT name FROM pragma_table_info('agent_calls') WHERE name IN ('remote_card_url','remote_auth','remote_reconciled_at','remote_reconcile_reason') ORDER BY name").all().length).toBe(4);
     after.close();
   });
@@ -234,12 +239,13 @@ describe("agent collaboration store", () => {
     raw.query(`INSERT INTO agent_messages(message_id,call_id,user_id,direction,purpose,text,seq,created_at) VALUES('m1','c1',?,'to_child','request','legacy text',1,?)`).run(A, NOW);
     expect(raw.query("PRAGMA user_version").get()).toEqual({ user_version: 14 });
     raw.close();
+    offlineMigrateControlForTest(path);
     const control = PersonalControlStore.open(path, { isUserEnabled: () => true });
     stores.push(control);
     expect(control.collaboration().listMessages(A, "c1", 10)).toMatchObject([{ text: "legacy text", parts: [{ kind: "text", text: "legacy text" }] }]);
     control.close();
     const after = new Database(join(path, "control", "personal-tools.sqlite"));
-    expect(after.query("PRAGMA user_version").get()).toEqual({ user_version: 33 });
+    expect(after.query("PRAGMA user_version").get()).toEqual({ user_version: 36 });
     expect(after.query("SELECT parts_json FROM agent_messages").get()).toEqual({ parts_json: "[]" });
     expect(() => after.query("UPDATE agent_messages SET parts_json='{'").run()).toThrow();
     after.close();
@@ -292,11 +298,12 @@ describe("agent collaboration store", () => {
       VALUES('a','r',?,'req','text','n','text/plain',1,'h','r','available',?)`).run(A, NOW);
     expect(raw.query("PRAGMA user_version").get()).toEqual({ user_version: 11 });
     raw.close();
+    offlineMigrateControlForTest(path);
     const control = PersonalControlStore.open(path, { isUserEnabled: () => true });
     stores.push(control);
     control.close();
     const after = new Database(join(path, "control", "personal-tools.sqlite"));
-    expect(after.query("PRAGMA user_version").get()).toEqual({ user_version: 33 });
+    expect(after.query("PRAGMA user_version").get()).toEqual({ user_version: 36 });
     expect(after.query("SELECT description FROM agent_artifacts").get()).toEqual({ description: "" });
     expect(after.query("SELECT name FROM sqlite_master WHERE name='agent_artifact_grants'").get()).toEqual({ name: "agent_artifact_grants" });
     after.close();
@@ -312,11 +319,12 @@ describe("agent collaboration store", () => {
     expect(() => raw.query("INSERT INTO agent_artifact_grants(revision_id,grantee_request_id,permission,source,granted_at) VALUES('r1','p2','read','handoff',?)").run(NOW)).toThrow();
     expect(raw.query("PRAGMA user_version").get()).toEqual({ user_version: 15 });
     raw.close();
+    offlineMigrateControlForTest(path);
     const control = PersonalControlStore.open(path, { isUserEnabled: () => true });
     stores.push(control);
     control.close();
     const after = new Database(join(path, "control", "personal-tools.sqlite"));
-    expect(after.query("PRAGMA user_version").get()).toEqual({ user_version: 33 });
+    expect(after.query("PRAGMA user_version").get()).toEqual({ user_version: 36 });
     expect(after.query("SELECT revision_id,grantee_request_id,source FROM agent_artifact_grants").all()).toEqual([{ revision_id: "r1", grantee_request_id: "p1", source: "producer" }]);
     after.query("INSERT INTO agent_artifact_grants(revision_id,grantee_request_id,permission,source,call_id,granted_at) VALUES('r1','p2','read','handoff','c',?)").run(NOW);
     expect(() => after.query("INSERT INTO agent_artifact_grants(revision_id,grantee_request_id,permission,source,granted_at) VALUES('r1','p3','read','bogus',?)").run(NOW)).toThrow();

@@ -1,14 +1,42 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, test, setDefaultTimeout } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { chmod, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
+
+setDefaultTimeout(60_000);
 
 const projectRoot = resolve(import.meta.dir, "..");
 const script = readFileSync(
   join(import.meta.dir, "..", "scripts", "deploy-remote.sh"),
   "utf8",
 );
+
+test("deployment restores a running masked service before remasking it", () => {
+  const restore = script.slice(script.indexOf("restore_units()"), script.indexOf("rollback_on_failure()")).replaceAll('\\$', '$');
+  for (const state of ["masked", "masked-runtime"]) {
+    const result=spawnSync("bash",["-c",`set -eu
+units=(0)
+unit_enabled=(${state})
+unit_active=(active)
+current_mask=1
+systemctl() {
+ printf '%s\\n' "$*"
+ case "$*" in
+  *" unmask "*) current_mask=0 ;;
+  *" mask "*) current_mask=1 ;;
+  *" start "*) test "$current_mask" = 0 ;;
+ esac
+}
+${restore}
+restore_units
+test "$current_mask" = 1
+`],{encoding:"utf8"});
+    expect(result.status).toBe(0);
+    expect(result.stdout.indexOf("unmask")).toBeLessThan(result.stdout.indexOf("start"));
+    expect(result.stdout.lastIndexOf(" mask ")).toBeGreaterThan(result.stdout.indexOf("start"));
+  }
+});
 
 test("deployment pins the build runtime and stages both unified binaries", () => {
   expect(script).toContain("BUN_VERSION=\"${VOXLOOM_BUILD_BUN_VERSION:-1.3.14}\"");
@@ -97,7 +125,7 @@ test("deployment rejects effective registry configuration drift across restart",
     capture,
   );
   const restart = script.indexOf(
-    "systemctl --user start voxloom.service voxloom-console.service",
+    "restore_units\nfor attempt",
     capture,
   );
   const verify = script.indexOf(
@@ -157,7 +185,7 @@ const sshStub = [
   'printf \'ssh %s\\n\' "$*" >> "$CALLS"',
   'case "$*" in',
   '  *"@{upstream}"*)',
-  '    if [[ "$*" == *flyclaw-runtime* ]]; then printf \'%s\\n\' "$REMOTE_RUNTIME"; else printf \'%s\\n\' "$REMOTE_VOXLOOM"; fi',
+  '    if [[ "$*" == *flyclaw-runtime* ]]; then printf \'%s\\n\' "$REMOTE_RUNTIME"; elif [[ "$*" == *aerie* ]]; then printf \'%s\\n\' "$REMOTE_AERIE"; else printf \'%s\\n\' "$REMOTE_VOXLOOM"; fi',
   "    exit 0 ;;",
   '  *"rev-parse HEAD"*) printf \'%s\\n\' "$REMOTE_AERIE"; exit 0 ;;',
   "esac",
@@ -178,6 +206,7 @@ const scpStub = ["#!/usr/bin/env bash", 'printf \'scp %s\\n\' "$*" >> "$CALLS"',
 async function deployGate(options: {
   remoteVoxloom?: string;
   remoteRuntime?: string;
+  remoteAerie?: string;
   movedVoxloom?: string;
   movedRuntime?: string;
   allowDrift?: boolean;
@@ -205,11 +234,13 @@ async function deployGate(options: {
       PATH: `${bin}:${process.env.PATH}`,
       CALLS: calls, STATE: state,
       RUNTIME_DIR: join(root, "runtime"),
-      LOCAL_VOXLOOM, LOCAL_RUNTIME, REMOTE_AERIE,
+      LOCAL_VOXLOOM, LOCAL_RUNTIME, REMOTE_AERIE: options.remoteAerie ?? REMOTE_AERIE,
       REMOTE_VOXLOOM: options.remoteVoxloom ?? LOCAL_VOXLOOM,
       REMOTE_RUNTIME: options.remoteRuntime ?? LOCAL_RUNTIME,
       MOVED_VOXLOOM: options.movedVoxloom ?? "",
       MOVED_RUNTIME: options.movedRuntime ?? "",
+      VOXLOOM_DEPLOY_RUNTIME_REVISION: LOCAL_RUNTIME,
+      VOXLOOM_DEPLOY_AERIE_REVISION: REMOTE_AERIE,
       VOXLOOM_DEPLOY_ALLOW_DRIFT: options.allowDrift ? "1" : "0",
       VOXLOOM_RUNTIME_SOURCE_ROOT: "",
     },
@@ -233,7 +264,7 @@ test("a target ahead of the verified revisions stops the deploy before any build
   expect(run.status).not.toBe(0);
   expect(run.output).toContain("the target is not at the revisions this run verified");
   expect(run.output).toContain(`runtime: verified ${LOCAL_RUNTIME}, target would build ${drifted}`);
-  expect(run.output).toContain("VOXLOOM_DEPLOY_ALLOW_DRIFT=1");
+  expect(run.output).toContain("revision drift cannot be overridden");
   // step 2 probed the target, but the candidate build never started.
   expect(run.remoteBuilds).toBe(1);
 });
@@ -248,12 +279,11 @@ test("a matching target builds and reports the exact triple it deployed", async 
   expect(run.remoteBuilds).toBe(4);
 });
 
-test("an explicit drift override ships the target revisions with a loud warning", async () => {
+test("an explicit drift override cannot bypass pinned revisions", async () => {
   const drifted = sha("e5");
   const run = await deployGate({ remoteVoxloom: drifted, allowDrift: true });
-  expect(run.status).toBe(0);
-  expect(run.output).toContain("shipping revisions this run never verified");
-  expect(run.output).toContain(`step 4/7 — build the candidate at voxloom ${drifted} / runtime ${LOCAL_RUNTIME}`);
+  expect(run.status).not.toBe(0);
+  expect(run.output).toContain("revision drift cannot be overridden");
 });
 
 test("a checkout that moves during verify aborts before publishing anything", async () => {
@@ -303,7 +333,7 @@ test("the remote Aerie build runs on the Bun version Aerie declares, not VoxLoom
 test("the remote side rebuilds nothing but the pinned revisions and the gates compare against them", () => {
   // The stubbed target cannot execute the remote scripts, so the post-pull
   // fence and the pinned expectations are asserted structurally.
-  expect(script).toContain('if test "\\$actual_voxloom" != "${deploy_voxloom}" || test "\\$actual_runtime" != "${deploy_runtime}"; then');
+  expect(script).toContain('test "\\$built_aerie" != "${PIN_AERIE}"; then');
   expect(script).toContain("the target advanced while this deploy was running");
   const pull = script.indexOf('git -C "\\$source_dir" pull --ff-only');
   const fence = script.indexOf("the target advanced while this deploy was running");
@@ -317,3 +347,23 @@ test("the remote side rebuilds nothing but the pinned revisions and the gates co
   expect(script.match(/^expected_voxloom="\$\{deploy_voxloom\}"$/gmu)).toHaveLength(1);
   expect(script).not.toContain('expected_runtime="\\$(git -C "${REMOTE_RUNTIME_DIR}" rev-parse HEAD)"');
 });
+
+test('deployment pins Aerie, preserves source dirt and explicitly upgrades backed-up control state',()=>{
+ expect(script).toContain('PIN_AERIE=');
+ expect(script).toContain('remote_aerie_head=');
+ expect(script).toContain('VOXLOOM_REMOTE_AERIE_DIR');
+ expect(script).toContain('personal twin-upgrade');
+ expect(script).toContain('personal-tools.sqlite');
+ expect(script).toContain('systemctl --user disable --now');
+ expect(script).toContain('voxloom-local-executor.service');
+ expect(script).toContain('control_upgrade_started=1');
+ expect(script).toContain('quarantine');
+});
+
+
+test('Aerie revision drift stops before building even with a drift override',async()=>{
+ const run=await deployGate({remoteAerie:sha('dd'),allowDrift:true});
+ expect(run.status).not.toBe(0);
+ expect(run.output).toContain('Aerie target differs from release pin');
+ expect(run.remoteBuilds).toBe(1);
+},60000);

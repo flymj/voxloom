@@ -243,6 +243,8 @@ interface RunRecord extends MachineCapabilityRun, Omit<AgentLoopCapabilityRun, "
   nativeCliGuidance: string | null;
   /** True once the current execution ended in a non-waiting state (or died): the session key is free again. */
   final: boolean;
+  /** Dispatch failed before the parent obtained the handle; cleanup needs the original execution's terminal result. */
+  dispatchFailed?: boolean;
   /** Step trace pushed to the parent for the owner's debugging view; observation only. */
   tracer: RunTracer;
 }
@@ -252,6 +254,7 @@ interface RunRecord extends MachineCapabilityRun, Omit<AgentLoopCapabilityRun, "
 export async function awaitExecutorExecution(
   record:Pick<RunRecord,"current"|"executionVersion"|"currentVersion"|"cancelled"|"runtimeRunId"|"final">,
   runStatus:(runtimeRunId:string)=>Promise<string>,
+  options:{requireTerminalExecution?:boolean}={},
 ):Promise<Extract<Settled,{ok:true}>&{closureStatus?:string}> {
   const current=record.current,version=record.executionVersion,runId=record.runtimeRunId;
   const sameExecution=()=>record.current===current && record.executionVersion===version && record.currentVersion===version && record.runtimeRunId===runId;
@@ -259,7 +262,7 @@ export async function awaitExecutorExecution(
   const settled=await current;
   if(!sameExecution() || !settled.ok)throw new Error("run_failed");
   const result=settled.result;
-  if(record.cancelled && runId!==null && (result.waitingForInput===true || result.waitingStatus || result.status.startsWith("waiting_"))){
+  if(!options.requireTerminalExecution && record.cancelled && runId!==null && (result.waitingForInput===true || result.waitingStatus || result.status.startsWith("waiting_"))){
     let status:string|undefined;
     try{status=await runStatus(runId);}catch{/* Missing/failed status is ambiguous, never proof. */}
     if(!sameExecution() || !record.cancelled)throw new Error("run_failed");
@@ -785,7 +788,7 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
     // Built once per connection attempt: `onClose` is that connection's own one-shot "lost" signal and `adopt` receives
     // the new channel (the first connection adopts it into `channel` at once; a reconnect adopts it only after `ready`).
     const makeHandlers = (onClose: () => void, adopt: (created: LinkChannel) => void) => bunLinkSocketHandlers((transport) => {
-      const created = new LinkChannel({ side: "client", secret, transport, maxQueuedWriteBytes:MAX_FRAME_BYTES+4, onClose });
+      const created = new LinkChannel({ side: "client", secret, transport, maxQueuedWriteBytes:MAX_FRAME_BYTES+4, onClose:code=>{process.stderr.write(`agent-executor: link_closed at=${new Date().toISOString()} code=${code}\n`);onClose();} });
       const codes = [...EXECUTOR_HANDLER_CODES];
       created.register(EXECUTOR_METHODS.eventSupport, {
         params: linkSchemas.empty, result: linkSchemas.eventSupport, codes: [], handler: () => ({ supported: true as const }),
@@ -858,9 +861,9 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
             return await execute(record, p.input);
           }
           catch (error) {
+            record.dispatchFailed=true;
             if (record.current === null) prune(record);
             else {
-              // The caller never received a runRef, so no later run.await will clean it up.
               // A start timeout is not execution closure: retain all local resources and
               // the workspace fence until the original promise has actually settled.
               record.cancelled = true;
@@ -869,18 +872,12 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
                 const waiting = settled?.ok === true && (settled.result.waitingForInput === true ||
                   settled.result.waitingStatus || settled.result.status.startsWith("waiting_"));
                 if (waiting) {
-                  // Cancellation can race the initial waiting snapshot. Only a terminal
-                  // status of this settled execution proves that its parked run is closed.
-                  for (;;) {
-                    try {
-                      const closed = await awaitExecutorExecution(record, async id => (await runtimeFor()).runStatus(id));
-                      if (closed.closureStatus !== undefined) break;
-                    } catch { /* An unavailable status is not positive closure. */ }
-                    await sleep(200);
-                  }
+                  // A parked execution plus a later status lookup is not proof that
+                  // this failed dispatch's original execution physically closed.
+                  return;
                 }
                 try { if (host !== null) await releaseScoped(host, record); }
-                finally { prune(record); }
+                finally { if(record.privateModel!==null)unregisterPrivateModel(paths,record.runRef);pruneSoon(record); }
               })().catch(() => {});
             }
             throw error;
@@ -923,7 +920,7 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
         params: linkSchemas.runRefParams, result: linkSchemas.final, codes,
         async handler(p) {
           const record = find(p.runRef);
-          const settled = await awaitExecutorExecution(record,async id=>(await runtimeFor()).runStatus(id));
+          const settled = await awaitExecutorExecution(record,async id=>(await runtimeFor()).runStatus(id),{requireTerminalExecution:record.dispatchFailed===true});
           const { result,closureStatus } = settled;
           const resultText = closureStatus!==undefined ? undefined : settled.legacyParent ? legacyResultText(result.resultText)
             : (result.resultText?.length ?? 0) <= MAX_RESULT_TEXT ? result.resultText : undefined;

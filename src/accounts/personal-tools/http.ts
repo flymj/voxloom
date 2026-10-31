@@ -1,3 +1,4 @@
+import {TWIN_INSTANCES_PREFIX,twinInstancesRoute,handleTwinInstanceRoute,type TwinInstancesRoute,type TwinInstancesHttpPort} from './digital-twin/instance-http.ts';
 import { SelfExecutionError } from "./self-protocol.ts";
 import { PLUGIN_HTTP_PREFIXES, pluginRoute, pluginBodyMaximum, handlePluginRoute, type PluginRoute } from "./plugin-http.ts";
 import { featureEnabled } from "../../config/features.ts";
@@ -128,6 +129,7 @@ export interface PersonalRunEventsPort {
 
 type Route =
   | PluginRoute
+  | TwinInstancesRoute
   | { kind: "twinConfig" | "twinSaveConfig" | "twinSearch" | "twinSelectGroups" | "twinGroups" | "twinDrafts" | "twinStatus" | "twinCatalog" }
   | { kind: "twinDecide" | "twinUpdateGroup" | "twinSharePlan" | "twinShareConfirm"; id: string }
   | { kind: "accounts" | "tasks" | "createTask" | "taskSummary" | "agents" | "schedules" | "scheduleCreate" }
@@ -144,6 +146,7 @@ type Route =
 
 /** Unknown routes/methods are 404; supported routes with noncanonical UUIDs are generic 400. */
 function route(path: string, method: string): Route {
+  const instances=twinInstancesRoute(path,method,input);if(instances)return instances;
   const plugin = pluginRoute(path, method, input);
   if (plugin) return plugin;
   if (path === TWIN + "/config" && method === "GET") return { kind: "twinConfig" };
@@ -352,13 +355,14 @@ export class PersonalHttp {
   private readonly agentGrantsFor: ((userId: string, refs: Array<{ ownerAccountId: string; agentId: string }>) => PersonalAgentGrants) | null;
   private readonly ownedAgentGrants: ((userId: string, agentId: string) => Array<{ groupId: string; name: string }> | null) | null;
   private readonly twin: TwinHttpPort | null;
+  private readonly twinInstances: TwinInstancesHttpPort | null;
 
   /**
    * `agents` lists the Agents the caller may use (the chat directory projection). The route lives here, not in a separate
    * handler, because it shares this controller's cookie-only auth, account-marker checks, no-store headers and strict
    * output parsing. Without it the route answers 503.
    */
-  constructor(options: { origin: string; allowOrigin?: (request: Request) => boolean; auth: PersonalHttpAuth; service: PersonalHttpService; plugins?: PersonalPluginHttpService; agents?: (userId: string) => PersonalAgentView[]; runEvents?: PersonalRunEventsPort; schedules?: PersonalSchedulesPort; twin?: TwinHttpPort; ownedAgentGrants?: (userId: string, agentId: string) => Array<{ groupId: string; name: string }> | null; agentGrantsFor?: (userId: string, refs: Array<{ ownerAccountId: string; agentId: string }>) => PersonalAgentGrants }) {
+  constructor(options: { origin: string; allowOrigin?: (request: Request) => boolean; auth: PersonalHttpAuth; service: PersonalHttpService; plugins?: PersonalPluginHttpService; agents?: (userId: string) => PersonalAgentView[]; runEvents?: PersonalRunEventsPort; schedules?: PersonalSchedulesPort; twin?: TwinHttpPort; twinInstances?: TwinInstancesHttpPort; ownedAgentGrants?: (userId: string, agentId: string) => Array<{ groupId: string; name: string }> | null; agentGrantsFor?: (userId: string, refs: Array<{ ownerAccountId: string; agentId: string }>) => PersonalAgentGrants }) {
     let canonical = false;
     try {
       const url = new URL(options.origin);
@@ -372,6 +376,7 @@ export class PersonalHttp {
     this.plugins = options.plugins ?? null;
     this.agents = options.agents ?? null;
     this.twin = options.twin ?? null;
+    this.twinInstances=options.twinInstances??null;
     this.runEvents = options.runEvents ?? null;
     this.schedules = options.schedules ?? null;
     this.ownedAgentGrants = options.ownedAgentGrants ?? null;
@@ -498,7 +503,7 @@ export class PersonalHttp {
 
   async handle(request: Request): Promise<Response | null> {
     const url = new URL(request.url);
-    if (![...PLUGIN_HTTP_PREFIXES, ACCOUNTS, SESSIONS, TASKS, AGENTS, AGENT_GRANTS, SCHEDULES, TEAMS, TWIN].some(prefix => url.pathname === prefix || url.pathname.startsWith(prefix + "/"))) return null;
+    if (![...PLUGIN_HTTP_PREFIXES, ACCOUNTS, SESSIONS, TASKS, AGENTS, AGENT_GRANTS, SCHEDULES, TEAMS, TWIN, TWIN_INSTANCES_PREFIX].some(prefix => url.pathname === prefix || url.pathname.startsWith(prefix + "/"))) return null;
     try {
       const selected = route(url.pathname, request.method);
       const userId = this.#user(request); // Authenticate before acquiring/reading any body stream.
@@ -509,6 +514,7 @@ export class PersonalHttp {
       const sessionSchema = personalAuthSessionSchema.refine(value => !("id" in selected) || value.sessionId === selected.id);
       const reply = <T>(effect: () => Promise<T>, schema: z.ZodType<T>, status = 200) => this.#reply(request, userId, effect, schema, status);
       switch (selected.kind) {
+        case "twinInstances": if(!this.twinInstances)return fail("unavailable");return await handleTwinInstanceRoute(selected,userId,body,this.twinInstances,input,reply);
         case "twinConfig": if (!this.twin) return fail("unavailable"); return await reply(() => this.twin!.config(userId), twinConfigView.nullable());
         case "twinStatus": if (!this.twin) return fail("unavailable"); return await reply(() => this.twin!.status(userId), twinStatusView);
         case "twinCatalog": if (!this.twin) return fail("unavailable"); return await reply(() => this.twin!.catalog(userId), twinCatalogView);

@@ -41,8 +41,8 @@ describe("我的账号 09 layout", () => {
     const h = await account(); await h.page.refresh(); await flush();
     expect(h.page.node.querySelector(".vl-page-head")).not.toBeNull();
     const count = h.calls.length; h.page.node.querySelector(".vl-refresh").click(); await flush();
-    expect(h.calls.slice(count).map(call => call.path).sort()).toEqual(["/api/auth/v1/dingtalk", "/api/auth/v1/tokens", "/api/auth/v1/agents", ...["config", "groups", "drafts", "status"].map(item => "/api/auth/v1/personal-digital-twin/" + item)].sort());
-    h.button("回到任务").click(); expect(h.navigations).toEqual(["#tasks"]); h.dispose();
+    expect(h.calls.slice(count).map(call => call.path).sort()).toEqual(["/api/auth/v1/dingtalk", "/api/auth/v1/tokens"].sort());
+    h.button("配置数字分身").click(); h.button("回到任务").click(); expect(h.navigations).toEqual(["#personal/digital-twin", "#tasks"]); h.dispose();
   });
 });
 

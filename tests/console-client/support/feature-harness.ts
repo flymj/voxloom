@@ -30,6 +30,7 @@ export class TestNode {
   remove() { if (this.parentNode) { this.parentNode.children = this.parentNode.children.filter(child => child !== this); this.parentNode = null; } }
   setAttribute(key: string, value: string) { this.attributes.set(key, String(value)); if (["id", "name", "type", "class"].includes(key)) (this as any)[key === "class" ? "className" : key] = value; }
   getAttribute(key: string) { return this.attributes.get(key) ?? (["id", "name", "type", "class"].includes(key) ? String((this as any)[key === "class" ? "className" : key]) : null); }
+  getAttributeNames() { return [...new Set([...this.attributes.keys(), ...(["id", "class", "type", "name"].filter(key => !!this.getAttribute(key)))])]; }
   hasAttribute(key: string) { return this.attributes.has(key); }
   removeAttribute(key: string) { this.attributes.delete(key); }
   addEventListener(type: string, callback: (event: any) => void) { const callbacks = this.listeners.get(type) ?? []; callbacks.push(callback); this.listeners.set(type, callbacks); }

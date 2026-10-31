@@ -19,7 +19,7 @@ describe("real Console app bundle", () => {
     expect(h.location.hash).toBe(operator ? "#health" : "#home");
     const nav = h.root.querySelectorAll("nav").find(node => node.getAttribute("aria-label") === "主要导航")!;
     const labels = nav.querySelectorAll("button").map(node => node.textContent.replace(/\d+$/, ""));
-    expect(labels).toEqual(operator ? ["用户与授权", "供给", "群接入", "运行与健康", "平台设置"] : ["首页", "我的任务", "Agents", "个人资源", "会话", "共享给群"]);
+    expect(labels).toEqual(operator ? ["用户与授权", "供给", "群接入", "运行与健康", "平台设置"] : ["首页", "我的任务", "Agents", "个人资源", "会话", "数字分身", "共享给群"]);
     expect(h.root.querySelectorAll("nav").some(node => node.getAttribute("aria-label") === "平台管理")).toBe(false);
     expect(new Set(labels).size).toBe(labels.length);
     if (operator) {
