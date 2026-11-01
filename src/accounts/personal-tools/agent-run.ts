@@ -5,7 +5,7 @@ import { publicConversationInstruction } from "./channel-public-context.ts";
  * Personal tools and saved machine connections get their authority from the parent, never from this input.
  */
 import { mkdirSync, readFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { tenantRegistryFile } from "../../chat/directory.ts";
 import type { VoxLoomPaths } from "../../config/paths.ts";
 import { PLATFORM_DEFAULT_MODEL_ID } from "../../config/managed-model-selection.ts";
@@ -141,8 +141,11 @@ export interface PersonalAgentRun {
  * with the fixed `personal_model_unavailable`. Throws the fixed `personal_model_unavailable`.
  */
 export function resolveDispatchModel(paths: VoxLoomPaths, ownerAccountId: string, configuredModelId: string): { modelId: string; privateRoute: PrivateModelRoute | null } {
-  const file = tenantRegistryFile(paths, ownerAccountId);
+  // Account workers already hold a tenant root; the platform lookup only applies at the root host.
+  const file = tenantRegistryFile(paths, ownerAccountId)
+    ?? (paths.root.endsWith(join("users", ownerAccountId)) ? paths.registryDb : null);
   const tenantRoot = file === null ? null : dirname(file);
+  const platformRoot = tenantRoot !== null && basename(dirname(tenantRoot)) === "users" ? dirname(dirname(tenantRoot)) : paths.root;
   if (configuredModelId === PLATFORM_DEFAULT_MODEL_ID) {
     // Follow the platform default at dispatch time; never hand the sentinel to the Runtime. Only the strict managed
     // mapping of the owner tenant's current default is accepted, so every failure is the fixed unavailable code.
@@ -159,7 +162,7 @@ export function resolveDispatchModel(paths: VoxLoomPaths, ownerAccountId: string
       }
     } catch { /* no usable tenant snapshot: fall back to the platform projection */ }
     try {
-      catalog = tenantCatalog ?? buildExecutorModelConfig(paths.root).runtimeModels.catalog;
+      catalog = tenantCatalog ?? buildExecutorModelConfig(platformRoot).runtimeModels.catalog;
     } catch {
       throw new Error("personal_model_unavailable");
     }
@@ -169,7 +172,7 @@ export function resolveDispatchModel(paths: VoxLoomPaths, ownerAccountId: string
   }
   let modelId = configuredModelId;
   let foundShared = false;
-  const catalog = buildExecutorModelConfig(paths.root).runtimeModels.catalog;
+  const catalog = buildExecutorModelConfig(platformRoot).runtimeModels.catalog;
   if (Object.hasOwn(catalog, modelId)) {
     foundShared = true;
   } else {

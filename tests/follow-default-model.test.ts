@@ -190,4 +190,7 @@ test("managed selection admits the local sentinel while explicit models are stil
     .toThrow("platform_model_unavailable");
   // The A2A sentinel rule is untouched: kind a2a never validates its fixed model id here.
   expect(() => assertManagedModelSelection(f.tenantRoot, { kind: "a2a", modelId: "a2a:remote" })).not.toThrow();
+  // Account-worker consumers hold a tenant root, not the platform root; sentinel resolution must still find it.
+  const tenantPaths = resolvePaths(f.tenantRoot);
+  expect(resolveAgentRuntimeModel(tenantPaths, { ownerAccountId: OWNER, agentId: created.agentId }, PLATFORM_DEFAULT_MODEL_ID)).toBe(MODEL_A);
 });
