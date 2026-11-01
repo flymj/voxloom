@@ -20,6 +20,8 @@ export interface InboundToolContext {
   service: PersonalToolsService;
   /** The principal's own settings (tenant scope), used for read-only knowledge/MCP listings. Absent for anonymous discovery. */
   settingsPaths?: VoxLoomPaths;
+  /** Sanitized model catalog of the principal's tenant. */
+  models?: () => Array<Record<string, unknown>>;
 }
 
 /** Maps service control errors to the stable codes the MCP contract promises. */
@@ -157,6 +159,10 @@ export async function executeInboundTool(name: string, args: Record<string, unkn
         const decision = requireString(args.decision, "decision", 1, 16);
         if (decision !== "approve" && decision !== "reject") throw new McpToolError("invalid_arguments", "decision must be approve or reject.");
         return ok(taskPayload(await service.decideApproval(principal.userId, taskId, approvalId, expectedRevision, decision)));
+      }
+      case "list_models": {
+        if (context.models === undefined) return toolError("unavailable", "The model catalog is unavailable.");
+        return ok({ models: context.models() });
       }
       case "list_knowledge_bases": {
         if (context.settingsPaths === undefined) return toolError("auth_required", "Knowledge bases require a personal mcp-scoped token.");

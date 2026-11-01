@@ -72,6 +72,7 @@ export const MCP_TOOLS: McpToolSpec[] = [
     taskId: taskIdProperty, expectedRevision: { type: "integer", minimum: 1 }, approvalId: { type: "string", minLength: 1, maxLength: 200 },
     decision: { type: "string", enum: ["approve", "reject"] },
   }, required: ["taskId", "expectedRevision", "approvalId", "decision"], additionalProperties: false } },
+  { name: "list_models", description: "Read-only model catalog available to the principal (ids, labels, capabilities, shared marker; never endpoints or keys).", inputSchema: { type: "object", properties: {}, additionalProperties: false } },
   { name: "list_knowledge_bases", description: "Read-only knowledge sources visible to the principal.", inputSchema: { type: "object", properties: {}, additionalProperties: false } },
   { name: "list_mcp_servers", description: "Read-only MCP servers configured by the principal.", inputSchema: { type: "object", properties: {}, additionalProperties: false } },
 ];

@@ -158,6 +158,7 @@ import { applyAgentModelDefault } from "./agent-model-defaults.ts";
 import { McpInboundHttp, type McpAuthResult } from "../mcp/inbound/http.ts";
 import { executeInboundTool } from "../mcp/inbound/execute.ts";
 import { executeTenantAgentTool } from "../mcp/inbound/agent-writes.ts";
+import { listTenantModels } from "../mcp/inbound/models.ts";
 import { parseAgentRef, toolError, type McpPrincipal, type ToolOutcome } from "../mcp/inbound/tools.ts";
 import { TENANT_AGENT_TOOLS } from "../mcp/inbound/tools.ts";
 import type { SelfUpdateAgent } from "../accounts/personal-tools/self-config.ts";
@@ -1465,6 +1466,7 @@ export async function startAdminConsole(options: {
           return await executeInboundTool(name, args, {
             principal, service,
             ...(principal.anonymous === true ? {} : { settingsPaths: prepareAccountTenant(options.paths, principal.userId).paths }),
+            ...(principal.anonymous === true ? {} : { models: () => listTenantModels(options.paths, principal.userId) }),
             agents: { list: id => resolver.list(id), get: (id, ref) => resolver.get(id, ref),
               publicList: id => resolver.publicList(id), getPublic: ref => resolver.getPublic(ref),
               discoverPublic: () => resolver.discoverPublic() },

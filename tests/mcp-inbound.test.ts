@@ -58,6 +58,11 @@ async function fixture() {
       schemaVersion: 1, revision: 2, channels: [], knowledge: [], defaultModel: { providerId: "shared", model: "gpt-x" },
       providers: [{ providerId: "shared", label: "Shared", apiFormat: "openai", models: ["gpt-x"] }],
     });
+    mkdirSync(join(leafPaths.root, "runtime"), { recursive: true });
+    writeFileSync(join(leafPaths.root, "runtime", "runtime-models.json"), JSON.stringify({
+      providers: { shared: { base_url: "http://127.0.0.1:9/p/shared", api_key: "secret-key" } },
+      catalog: { "shared:gpt-x": { provider: "shared", model: "gpt-x", label: "GPT X", capabilities: ["text_generation"] } },
+    }));
     leaves.set(session.user.userId, { origin: leaf.origin, token: leaf.token, root: leafPaths.root, models });
   }
   const pool = { ensure: async (id: string) => leaves.get(id)!, reconcile: async () => {}, close: async () => {} };
@@ -412,6 +417,19 @@ test("a published Agent is discoverable by another account but stays non-callabl
   const denied = await f.call(bobToken, "submit_task", { agent: created.payload.ref, input: "review", idempotencyKey: randomUUID() });
   expect(denied.isError).toBe(true);
   expect(denied.payload.code).toBe("not_granted");
+});
+
+test("list_models exposes a sanitized catalog and marks shared providers", async () => {
+  const f = await fixture();
+  const token = await f.mcpToken(f.alice);
+  const listed = await f.call(token, "list_models", {});
+  expect(listed.isError).toBe(false);
+  expect(listed.payload.models).toContainEqual(expect.objectContaining({
+    modelId: "shared:gpt-x", providerId: "shared", label: "GPT X", shared: true,
+  }));
+  const raw = JSON.stringify(listed.payload);
+  expect(raw).not.toContain("secret-key");
+  expect(raw).not.toContain("127.0.0.1");
 });
 
 test("deleting a group-granted Agent reports the reference instead of removing it", async () => {
