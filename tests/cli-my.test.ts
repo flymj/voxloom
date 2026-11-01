@@ -804,6 +804,46 @@ test("agent update publishes, disables and deletes only after disabling", async 
   expect((await my(["agent", "list", "--json"])).stdout).not.toContain(created.agentId);
 });
 
+test("agent inspect and configure bind existing MCP/continuous resources through the MCP contract", async () => {
+  const { f, my, login, agent } = await cli();
+  await login();
+  const created = await agent("配置助手");
+  expect((await my(["mcp", "add", "--id", "docs", "--label", "Docs", "--url", "https://example.com/mcp"])).code).toBe(0);
+  const skillRoot = mkdtempSync(join(realpathSync(tmpdir()), "voxloom-agent-skill-"));
+  cleanups.push(() => rmSync(skillRoot, { recursive: true, force: true }));
+  writeFileSync(join(skillRoot, "SKILL.md"), "---\nname: config-helper\ndescription: Test helper\n---\nUse the test helper.\n");
+  const installed = await f.call(f.alice, `/agents/${created.agentId}/skills`, "POST", { source: skillRoot });
+  expect(installed.status).toBe(201);
+  const skillList = await my(["agent", "skills", "--agent", created.agentId, "--json"], { json: true });
+  expect(JSON.parse(skillList.stdout)).toMatchObject({ installed: [{ name: "config-helper" }], selected: [] });
+  const emptyKnowledge = await my(["knowledge", "list", "--json"], { json: true });
+  expect(emptyKnowledge.code).toBe(0);
+  expect(JSON.parse(emptyKnowledge.stdout)).toMatchObject({ sources: expect.any(Array), kbs: expect.any(Array) });
+  const inspected = await my(["agent", "inspect", "--agent", created.agentId, "--json"], { json: true });
+  expect(inspected.code).toBe(0);
+  expect(JSON.parse(inspected.stdout)).toMatchObject({ agentId: created.agentId, definition: { mcpServers: [], continuousTask: { enabled: false } } });
+  const first = await my(["agent", "configure", "--agent", created.agentId, "--mcp-server", "docs", "--continuous-task", "true", "--json"], { json: true });
+  expect(first.code).toBe(3);
+  const pending = JSON.parse(first.stdout) as { code: string; items: Array<{ key: string; tier: string }> };
+  expect(pending.code).toBe("confirmation_required");
+  const keys = pending.items.filter(item => item.tier === "confirm").map(item => item.key);
+  expect(keys.length).toBeGreaterThan(0);
+  const applied = await my(["agent", "configure", "--agent", created.agentId, "--mcp-server", "docs", "--continuous-task", "true", ...keys.flatMap(key => ["--ack", key]), "--json"], { json: true });
+  expect(applied.code, applied.stderr).toBe(0);
+  expect(JSON.parse(applied.stdout)).toMatchObject({ mcpServers: ["docs"], continuousTask: { enabled: true } });
+  const skillFirst = await my(["agent", "configure", "--agent", created.agentId, "--skill", "config-helper", "--json"], { json: true });
+  expect(skillFirst.code).toBe(3);
+  const skillPending = JSON.parse(skillFirst.stdout) as { code: string; items: Array<{ key: string; tier: string }> };
+  const skillKeys = skillPending.items.filter(item => item.tier === "confirm").map(item => item.key);
+  const skillApplied = await my(["agent", "configure", "--agent", created.agentId, "--skill", "config-helper", ...skillKeys.flatMap(key => ["--ack", key]), "--json"], { json: true });
+  expect(skillApplied.code, skillApplied.stderr).toBe(0);
+  const after = JSON.parse((await my(["agent", "inspect", "--agent", created.agentId, "--json"], { json: true })).stdout);
+  expect(after).toMatchObject({ definition: { mcpServers: ["docs"], continuousTask: { enabled: true }, skills: [{ name: "config-helper" }] } });
+  const cleared = await my(["agent", "configure", "--agent", created.agentId, "--mcp-server", "none", "--ack", "mcpServers~:docs", "--json"], { json: true });
+  expect(cleared.code).toBe(0);
+  expect(JSON.parse(cleared.stdout).mcpServers).toEqual([]);
+});
+
 test("task create/list use the personal task routes and surface the generated idempotency key", async () => {
   const { f, my, login, agent } = await cli();
   await login();

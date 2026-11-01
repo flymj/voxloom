@@ -59,7 +59,27 @@ voxloom my agent create --name reviewer \
   --instructions "Review code changes and report actionable risks." --json
 voxloom my agent show --agent AGENT_ID --json
 voxloom my agent update --agent AGENT_ID --ability "Reviews changes" --json
+voxloom my agent inspect --agent AGENT_ID --json
+voxloom my agent skills --agent AGENT_ID --json
+voxloom my knowledge list --json
+voxloom my mcp list --json
+voxloom my skill-library list --json
+voxloom my agent configure --agent AGENT_ID \
+  --knowledge KB_REF[,KB_REF...] \
+  --mcp-server SERVER_ID[,SERVER_ID...] \
+  --skill SKILL_NAME[,SKILL_NAME...] \
+  --continuous-task true|false [--dry-run] [--ack KEY] --json
 ```
+
+`agent inspect` is owner-only and returns the actual definition (model source,
+KB/MCP/skills, continuous task, limits and published entry). `agent skills`
+returns the Agent's installed skill packages and selected names; it is not the
+account skill library, so a library entry must be installed onto the Agent before
+`--skill NAME` can select it. `agent configure` uses the same MCP `update_agent`
+revision and acknowledgement rules: a widening change returns exit 3 with
+`--ack KEY` items and writes nothing until each key is confirmed. Use `none` to
+clear a list. Existing KB refs only; this does not create or index a knowledge
+base. `--continuous-task` only changes the Agent capability, not a running task.
 
 Omit `--model` to follow the platform's shared default model. Do not invent a
 model id or retry a changed default. The CLI creation path reports the effective

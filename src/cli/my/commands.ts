@@ -13,7 +13,7 @@ import { readMaskedSecret } from "../prompt.ts";
 import { MyClient, MyError, toMyError, type FetchLike } from "./client.ts";
 import { establishMcpSession } from "../mcp-bridge/login.ts";
 import { encodeMcpSession, parseMcpSession, parseProfileCookie, readMcpSession, validatePersonalProfile } from "../mcp-bridge/session.ts";
-import { McpClient } from "../../mcp/client.ts";
+import { McpClient, McpError } from "../../mcp/client.ts";
 import {
   canonicalOrigin, listSessions, loadSession, NO_SESSION_HINT, readLastOrigin,
   resolveSession, savePersonalSession, sessionSecrets, type CliSession,
@@ -90,6 +90,7 @@ async function dispatch(args: readonly string[], context: MyContext): Promise<Cl
   }
   if (group === "agent") return agent(action, rest, context);
   if (group === "discover") return discover(action === undefined ? [] : [action, ...rest], context);
+  if (group === "knowledge") return knowledge(action === undefined ? [] : [action, ...rest], context);
   if (group === "models" || group === "model") return models(action, rest, context);
   if (group === "task") return task(action, rest, context);
   if (group === "loop") return loops(action, rest, context);
@@ -97,7 +98,7 @@ async function dispatch(args: readonly string[], context: MyContext): Promise<Cl
   if (group === "capability-shares") return capabilityShares(action, rest, context);
   if (group === "grants") return grants(action, rest, context);
   if (group === "skill-library") return skillLibrary(action, rest, context);
-  throw new Error("用法：voxloom my login|register|status|logout|team|agent|discover|task|loop|mcp|capability-shares|grants|skill-library ...");
+  throw new Error("用法：voxloom my login|register|status|logout|team|agent|discover|knowledge|task|loop|mcp|capability-shares|grants|skill-library ...");
 }
 
 function rejectPassword(args: readonly string[]): void {
@@ -583,6 +584,9 @@ function modelLabel(row: any): string {
 
 async function agent(action: string | undefined, rest: readonly string[], context: MyContext): Promise<CliResult> {
   const json = context.json;
+  if (action === "inspect") return agentInspect(rest, context);
+  if (action === "skills") return agentSkills(rest, context);
+  if (action === "configure") return agentConfigure(rest, context);
   if (action === "list") {
     const options = parseOptions(rest, ["--server"]);
     const client = clientFor(context, options);
@@ -742,7 +746,133 @@ async function agent(action: string | undefined, rest: readonly string[], contex
     });
     return success(json ? updated : `已更新 Agent ${agentId}，版本 ${updated.revision}，模型 ${modelLabel({ ...updated, modelId: model ?? current.modelId })}`, json);
   }
-  throw new Error("用法：voxloom my agent list|create --name NAME [--model MODEL] [--instructions TEXT|--instructions-file FILE] [--access off|registered|public] [--a2a-published|--no-a2a-published]|show --agent ID|update --agent ID [--name NAME] [--model MODEL] [--instructions TEXT|--instructions-file FILE] [--access off|registered|public] [--a2a-published|--no-a2a-published] [--enable|--disable] [--expected-revision N]|delete --agent ID [--expected-revision N]");
+  throw new Error("用法：voxloom my agent list|create|inspect --agent ID|skills --agent ID|configure --agent ID [--knowledge KB[,KB...]|none] [--mcp-server ID[,ID...]|none] [--skill NAME[,NAME...]|none] [--continuous-task true|false] [--dry-run] [--ack KEY] [--expected-revision N]|show --agent ID|update --agent ID ...|delete --agent ID [--expected-revision N]");
+}
+
+/** Installed Agent skills, not the account skill library; only installed names can be selected. */
+async function agentSkills(rest: readonly string[], context: MyContext): Promise<CliResult> {
+  const options = parseOptions(rest, ["--server", "--agent"]);
+  const session = resolveSession(context.paths, options.values.get("--server"));
+  const ref = parseRef(required(options, "--agent"), session.accountId);
+  const value = await clientFor(context, options).request<any>("GET", `/api/admin/v1/agents/${encodeURIComponent(ref.agentId)}/skills`);
+  const installed: any[] = Array.isArray(value?.skills) ? value.skills : [];
+  const selected: any[] = Array.isArray(value?.selected) ? value.selected : [];
+  if (context.json) return success({ installed, selected }, true);
+  return success([
+    `已安装技能：${installed.length === 0 ? "无" : ""}`,
+    ...installed.map(skill => `  ${skill.name}  ${String(skill.digest).slice(0, 12)}  ${skill.description ?? ""}`),
+    `当前选中：${selected.length === 0 ? "无" : selected.map(skill => skill.name).join(", ")}`,
+  ].join("\n"), false);
+}
+
+/** Owner-facing resources come from the MCP get_agent contract, not the administrator list. */
+async function agentInspect(rest: readonly string[], context: MyContext): Promise<CliResult> {
+  const options = parseOptions(rest, ["--server", "--agent"]);
+  const session = resolveSession(context.paths, options.values.get("--server"));
+  const ref = parseRef(required(options, "--agent"), session.accountId);
+  const mcp = await openPersonalMcp(session.origin, context);
+  try {
+    const value = toolJson(await mcp.callTool("get_agent", { ref: `${ref.ownerAccountId}/${ref.agentId}` })) as Record<string, any>;
+    if (context.json) return success(value, true);
+    const definition = value.definition !== null && typeof value.definition === "object" ? value.definition : null;
+    if (definition === null) throw new Error("只能检查自己拥有的 Agent 的完整资源");
+    const resources = definition as Record<string, any>;
+    const skills: any[] = Array.isArray(resources.skills) ? resources.skills : [];
+    return success([
+      `${value.agentId ?? ref.agentId}  ${value.name ?? ""}  版本 ${value.revision ?? "?"}  ${value.enabled === false ? "已停用" : "启用"}`,
+      `模型：${value.modelSource === "platform_default" || resources.modelId === "platform:default" ? "跟随平台默认" : resources.modelId ?? "未知"}`,
+      `知识库：${Array.isArray(resources.knowloomKbs) && resources.knowloomKbs.length > 0 ? resources.knowloomKbs.join(", ") : "未绑定"}`,
+      `MCP：${Array.isArray(resources.mcpServers) && resources.mcpServers.length > 0 ? resources.mcpServers.join(", ") : "未绑定"}`,
+      `Skills：${skills.length > 0 ? skills.map(skill => skill.name ?? skill.digest?.slice(0, 12)).join(", ") : "未绑定"}`,
+      `持续任务：${resources.continuousTask?.enabled === true ? "开启" : "关闭"}`,
+      ...(value.entry === undefined ? [] : [`发布入口：${value.entry.entryId}  ${value.entry.audience}  版本 ${value.entry.revision}`]),
+    ].join("\n"), false);
+  } finally { await mcp.close().catch(() => undefined); }
+}
+
+function listFlag(value: string | undefined): string[] | undefined {
+  if (value === undefined) return undefined;
+  const trimmed = value.trim();
+  if (trimmed === "none") return [];
+  const items = trimmed.split(",").map(item => item.trim()).filter(Boolean);
+  if (items.length === 0) throw new Error("列表不能为空；清空请填写 none");
+  if (new Set(items).size !== items.length) throw new Error("列表中有重复项");
+  return items;
+}
+
+/** Parse a tool_error payload without exposing anything beyond the stable code/message/items. */
+function toolErrorPayload(error: unknown): { code?: string; message?: string; items?: ChangeItem[] } | null {
+  if (!(error instanceof McpError) || error.code !== "tool_error") return null;
+  try {
+    const parsed = JSON.parse(error.message) as Record<string, any>;
+    return {
+      ...(typeof parsed.code === "string" ? { code: parsed.code } : {}),
+      ...(typeof parsed.message === "string" ? { message: parsed.message } : {}),
+      ...(Array.isArray(parsed.details?.items) ? { items: parsed.details.items as ChangeItem[] } : {}),
+    };
+  } catch { return null; }
+}
+
+async function agentConfigure(rest: readonly string[], context: MyContext): Promise<CliResult> {
+  const { rest: withoutAcks, acks } = extractAcks(rest);
+  const options = parseOptions(withoutAcks, [
+    "--server", "--agent", "--expected-revision", "--knowledge", "--mcp-server", "--skill", "--continuous-task",
+  ], ["--dry-run"]);
+  const session = resolveSession(context.paths, options.values.get("--server"));
+  const ref = parseRef(required(options, "--agent"), session.accountId);
+  const mcp = await openPersonalMcp(session.origin, context);
+  try {
+    const current = toolJson(await mcp.callTool("get_agent", { ref: `${ref.ownerAccountId}/${ref.agentId}` })) as Record<string, any>;
+    if (current.definition === undefined || current.definition === null) throw new Error("只能配置自己拥有的 Agent");
+    const expectedRevision = optionalRevision(options) ?? Number(current.revision);
+    if (!Number.isSafeInteger(expectedRevision) || expectedRevision < 1) throw new Error("无法确认 Agent 版本；请用 --expected-revision 指定");
+    const patch: Record<string, unknown> = {};
+    const knowledge = listFlag(options.values.get("--knowledge"));
+    if (knowledge !== undefined) patch.knowloomKbs = knowledge;
+    const servers = listFlag(options.values.get("--mcp-server"));
+    if (servers !== undefined) patch.mcpServers = servers;
+    const skillNames = listFlag(options.values.get("--skill"));
+    if (skillNames !== undefined) {
+      if (skillNames.length === 0) patch.skills = [];
+      else {
+        // update_agent accepts only skills already installed on this Agent. The account library is not the same store.
+        const installed = await clientFor(context, options).request<any>("GET", `/api/admin/v1/agents/${encodeURIComponent(ref.agentId)}/skills`);
+        const entries: any[] = Array.isArray(installed?.skills) ? installed.skills : [];
+        const byName = new Map(entries.map(entry => [entry.name, entry]));
+        patch.skills = skillNames.map(name => {
+          const entry = byName.get(name);
+          if (entry === undefined) throw new Error(`${name} 尚未安装到该 Agent；先运行 voxloom my agent skills --agent ${ref.agentId} 查看，再从 Agent 技能源安装`);
+          return { name, digest: entry.digest };
+        });
+      }
+    }
+    const continuous = options.values.get("--continuous-task");
+    if (continuous !== undefined) {
+      if (continuous !== "true" && continuous !== "false") throw new Error("--continuous-task 必须是 true 或 false");
+      patch.continuousTask = { enabled: continuous === "true" };
+    }
+    if (Object.keys(patch).length === 0) throw new Error("至少给出 --knowledge、--mcp-server、--skill 或 --continuous-task 之一");
+    let value: Record<string, any>;
+    try {
+      value = toolJson(await mcp.callTool("update_agent", {
+        ref: `${ref.ownerAccountId}/${ref.agentId}`, expectedRevision, ...patch,
+        ...(options.flags.has("--dry-run") ? { dryRun: true } : {}),
+        ...(acks.length === 0 ? {} : { acknowledged: acks }),
+      })) as Record<string, any>;
+    } catch (error) {
+      const failed = toolErrorPayload(error);
+      if (failed?.code === "confirmation_required") {
+        const items = failed.items ?? [];
+        const lines = ["此变更需要确认，未写入。逐项确认后重试：",
+          ...items.filter(item => item.tier === "confirm").map(item => `  --ack ${item.key}   # ${item.field}: ${brief(item.before)} → ${brief(item.after)}`)];
+        return { code: CONFIRMATION_REQUIRED_EXIT_CODE, stdout: context.json ? JSON.stringify({ code: failed.code, items }) : "", stderr: context.json ? "" : lines.join("\n") };
+      }
+      throw error;
+    }
+    if (context.json) return success(value, true);
+    if (options.flags.has("--dry-run")) return success(`变更预览（未写入）：\n${JSON.stringify(value, null, 2)}`, false);
+    return success(`已配置 ${ref.agentId}，版本 ${value.revision ?? "?"}；知识库 ${value.knowloomKbs?.join(", ") || "无"}，MCP ${value.mcpServers?.join(", ") || "无"}，Skills ${value.skills?.map((skill: any) => skill.name).join(", ") || "无"}，持续任务 ${value.continuousTask?.enabled === true ? "开启" : "关闭"}`, false);
+  } finally { await mcp.close().catch(() => undefined); }
 }
 
 // ---------- capability shares ----------
@@ -990,7 +1120,27 @@ async function openPersonalMcp(origin: string, context: MyContext): Promise<McpC
     tokenProvider: { header: async () => `Bearer ${session.token}` },
     clientInfo: { name: "voxloom-cli", version: "1" },
     networkDetail: true,
+    verbatimToolErrors: true,
   });
+}
+
+async function knowledge(args: readonly string[], context: MyContext): Promise<CliResult> {
+  const [action] = args;
+  if (action !== "list") throw new Error("用法：voxloom my knowledge list [--server URL] [--json]");
+  const options = parseOptions(args.slice(1), ["--server"]);
+  const origin = resolveSession(context.paths, options.values.get("--server")).origin;
+  const mcp = await openPersonalMcp(origin, context);
+  try {
+    const value = toolJson(await mcp.callTool("list_knowledge_bases")) as Record<string, any>;
+    if (context.json) return success(value, true);
+    const sources: any[] = Array.isArray(value.sources) ? value.sources : [];
+    const kbs: any[] = Array.isArray(value.kbs) ? value.kbs : [];
+    if (sources.length === 0 && kbs.length === 0) return success("没有可见的知识库", false);
+    return success([
+      ...sources.map(source => `来源  ${source.sourceId ?? ""}  ${source.label ?? ""}${source.available === false ? "  不可用" : ""}`),
+      ...kbs.map(kb => `知识库  ${kb.ref ?? kb.kbId ?? kb.id ?? ""}  ${kb.name ?? kb.title ?? ""}`),
+    ].join("\n"), false);
+  } finally { await mcp.close().catch(() => undefined); }
 }
 
 /** Accept the stable `<owner>/<agent>` ref or the readable `@username:Agent` handle; ambiguity is refused. */
