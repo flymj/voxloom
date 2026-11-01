@@ -153,18 +153,8 @@ export async function executeInboundTool(name: string, args: Record<string, unkn
           || knowledge.some(item => typeof item !== "string" || item.trim() === "" || item.length > 512)) {
           throw new McpToolError("invalid_arguments", "knowledge must be an array of KB refs.");
         }
-        const rawBudget = args.anonymousBudget;
-        let anonymousBudget: { perHour?: number; perDay?: number } | undefined;
-        if (rawBudget !== undefined) {
-          if (rawBudget === null || typeof rawBudget !== "object" || Array.isArray(rawBudget)) throw new McpToolError("invalid_arguments", "anonymousBudget must be an object.");
-          const record = rawBudget as Record<string, unknown>;
-          const perHour = record.perHour === undefined ? undefined : optionalInteger(record.perHour, "anonymousBudget.perHour", 1, 1000);
-          const perDay = record.perDay === undefined ? undefined : optionalInteger(record.perDay, "anonymousBudget.perDay", 1, 10_000);
-          if (perHour === undefined && perDay === undefined) throw new McpToolError("invalid_arguments", "anonymousBudget needs perHour or perDay.");
-          anonymousBudget = { ...(perHour === undefined ? {} : { perHour }), ...(perDay === undefined ? {} : { perDay }) };
-        }
         const input = { agentId: ref.agentId, agentRevision: expectedRevision, audience, anonymousExecution,
-          capabilities: { plugins, mcp }, knowledge, ...(anonymousBudget === undefined ? {} : { anonymousBudget }) } as McpEntryInput;
+          capabilities: { plugins, mcp }, knowledge } as McpEntryInput;
         return ok(entryPayload(await context.service.publishMcpEntry(principal.userId, input)));
       }
       case "unpublish_agent": {

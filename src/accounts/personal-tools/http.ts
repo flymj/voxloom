@@ -630,7 +630,6 @@ export class PersonalHttp {
               expectedRevision: z.number().int().positive(),
               audience: z.enum(["granted", "registered", "public"]),
               anonymousExecution: z.boolean().optional(),
-              anonymousBudget: z.object({ perHour: z.number().int().min(1).max(1000).optional(), perDay: z.number().int().min(1).max(10_000).optional() }).strict().optional(),
               knowledge: z.array(z.string().trim().min(1).max(512)).max(64).optional(),
               capabilities: z.object({
                 plugins: z.array(z.object({ pluginId: z.string().min(1).max(128), level: z.enum(["read", "write", "high"]) }).strict()).max(64).default([]),
@@ -644,7 +643,6 @@ export class PersonalHttp {
               agentId: selected.agentId, agentRevision: entryBody.expectedRevision, audience: entryBody.audience,
               anonymousExecution: entryBody.anonymousExecution ?? false, capabilities: entryBody.capabilities,
               knowledge: entryBody.knowledge ?? [],
-              ...(entryBody.anonymousBudget === undefined ? {} : { anonymousBudget: entryBody.anonymousBudget }),
             }), mcpEntryViewSchema);
           }
           const unpublish = this.service.unpublishMcpEntry?.bind(this.service);

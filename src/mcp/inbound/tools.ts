@@ -98,10 +98,6 @@ export const MCP_TOOLS: McpToolSpec[] = [
     ref: refProperty, expectedRevision: { type: "integer", minimum: 1 },
     audience: { type: "string", enum: ["granted", "registered", "public"] },
     anonymousExecution: { type: "boolean", description: "Allow real tasks without a personal token; default false." },
-    anonymousBudget: { type: "object", properties: {
-      perHour: { type: "integer", minimum: 1, maximum: 1000 },
-      perDay: { type: "integer", minimum: 1, maximum: 10000 },
-    }, additionalProperties: false, description: "Aggregate guest task budget per entry; defaults 20/hour and 200/day." },
     knowledge: { type: "array", maxItems: 64, items: { type: "string", minLength: 1, maxLength: 512 },
       description: "Owner-authorized KB refs to share; must exactly match the Agent's knowledge references." },
     plugins: { type: "array", maxItems: 64, items: { type: "object", properties: {
