@@ -264,6 +264,10 @@ test("submit_task runs on the scripted Runtime, get/list/events expose the owner
   expect(events.isError).toBe(false);
   expect(events.payload.events.length).toBeGreaterThan(0);
   expect(events.payload).toHaveProperty("next");
+  const done = await f.call(aliceToken, "list_tasks", { limit: 20, filter: "done" });
+  expect(done.payload.tasks.map((task: { taskId: string }) => task.taskId)).toContain(submitted.payload.taskId);
+  const running = await f.call(aliceToken, "list_tasks", { limit: 20, filter: "running" });
+  expect(running.payload.tasks.map((task: { taskId: string }) => task.taskId)).not.toContain(submitted.payload.taskId);
 
   const foreign = await f.call(bobToken, "get_task", { taskId: submitted.payload.taskId });
   expect(foreign.isError).toBe(true);
@@ -408,6 +412,21 @@ test("a published Agent is discoverable by another account but stays non-callabl
   const denied = await f.call(bobToken, "submit_task", { agent: created.payload.ref, input: "review", idempotencyKey: randomUUID() });
   expect(denied.isError).toBe(true);
   expect(denied.payload.code).toBe("not_granted");
+});
+
+test("deleting a group-granted Agent reports the reference instead of removing it", async () => {
+  const f = await fixture();
+  const token = await f.mcpToken(f.alice);
+  const created = await f.call(token, "create_agent", { name: "被授权助手" });
+  const group = f.accounts.createGroup({ name: "Team" });
+  f.accounts.setGroupAgents(group.groupId, [{ ownerAccountId: f.alice.user.userId, agentId: created.payload.agentId }]);
+  await f.call(token, "update_agent", { ref: created.payload.ref, expectedRevision: 1, enabled: false });
+  const denied = await f.call(token, "delete_agent", { ref: created.payload.ref, expectedRevision: 2 });
+  expect(denied.isError).toBe(true);
+  expect(denied.payload.code).toBe("agent_referenced");
+  // Only the platform-side grant blocked it: removing that grant lets the tenant delete proceed.
+  f.accounts.setGroupAgents(group.groupId, []);
+  expect((await f.call(token, "delete_agent", { ref: created.payload.ref, expectedRevision: 2 })).payload.deleted).toBe(true);
 });
 
 test("a hollow idempotency claim is reclaimed after five minutes while a completed one is kept", async () => {

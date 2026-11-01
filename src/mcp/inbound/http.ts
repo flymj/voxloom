@@ -20,6 +20,10 @@ export interface McpInboundOptions {
    * worker token and send `x-voxloom-mcp-principal`; returning null falls back to local execution.
    */
   forwardTenantTool?(input: { request: Request; text: string; principal: McpPrincipal }): Promise<Response | null>;
+  /**
+   * Parent only: a platform-level refusal checked before forwarding (for example a group grant the tenant cannot see).
+   */
+  beforeTenantTool?(name: string, args: Record<string, unknown>, principal: McpPrincipal): { isError: boolean; payload: unknown } | null;
 }
 
 const json = (body: unknown, status = 200): Response => Response.json(body, {
@@ -118,9 +122,15 @@ export class McpInboundHttp {
           isError: true,
         });
       }
-      if (TENANT_AGENT_TOOLS.has(name) && this.options.forwardTenantTool !== undefined) {
-        const forwarded = await this.options.forwardTenantTool({ request, text, principal: auth.principal });
-        if (forwarded !== null) return forwarded;
+      if (TENANT_AGENT_TOOLS.has(name)) {
+        const refused = this.options.beforeTenantTool?.(name, args, auth.principal) ?? null;
+        if (refused !== null) {
+          return rpcResult(id, { content: [{ type: "text", text: JSON.stringify(refused.payload) }], isError: true });
+        }
+        if (this.options.forwardTenantTool !== undefined) {
+          const forwarded = await this.options.forwardTenantTool({ request, text, principal: auth.principal });
+          if (forwarded !== null) return forwarded;
+        }
       }
       const outcome = await this.options.execute(auth.principal, name, args);
       const result: { content: Array<{ type: "text"; text: string }>; isError?: true } = {

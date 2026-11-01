@@ -158,7 +158,7 @@ import { applyAgentModelDefault } from "./agent-model-defaults.ts";
 import { McpInboundHttp, type McpAuthResult } from "../mcp/inbound/http.ts";
 import { executeInboundTool } from "../mcp/inbound/execute.ts";
 import { executeTenantAgentTool } from "../mcp/inbound/agent-writes.ts";
-import type { McpPrincipal } from "../mcp/inbound/tools.ts";
+import { parseAgentRef, toolError, type McpPrincipal, type ToolOutcome } from "../mcp/inbound/tools.ts";
 import { TENANT_AGENT_TOOLS } from "../mcp/inbound/tools.ts";
 import type { SelfUpdateAgent } from "../accounts/personal-tools/self-config.ts";
 import { SELF_CONFIG_KEYS } from "../accounts/personal-tools/self-protocol.ts";
@@ -1411,6 +1411,21 @@ export async function startAdminConsole(options: {
     if (!accountContext.worker && personalService !== null && agentResolver !== null) {
       const service = personalService;
       const resolver = agentResolver;
+      /**
+       * Group grants live in the platform accounts DB; a tenant worker cannot see them, so delete must be
+       * refused here before it is forwarded. Other references (installations, teams, schedules) stay in the tenant.
+       */
+      const platformDeleteRefusal = (name: string, args: Record<string, unknown>): ToolOutcome | null => {
+        if (name !== "delete_agent") return null;
+        const ref = parseAgentRef(args.ref);
+        if (ref === null) return null;
+        try {
+          if (registry.accounts().groupsGrantedAgent(ref).length > 0) {
+            return toolError("agent_referenced", "The Agent is still granted to a group; remove that grant before deleting it.");
+          }
+        } catch { /* an unreadable accounts DB is not proof of no reference */ }
+        return null;
+      };
       /** Single-process fallback: the account's own Registry through a tenant AdminService, no HTTP hop. */
       const directTenantWrite = async (principal: McpPrincipal, name: string, args: Record<string, unknown>) => {
         const tenant = prepareAccountTenant(options.paths, principal.userId);
@@ -1442,7 +1457,10 @@ export async function startAdminConsole(options: {
             ? { ok: false, status: 401, code: "unauthorized", message: "A personal mcp-scoped access token is required." }
             : { ok: true, principal: { userId: user.userId, displayName: user.displayName } };
         },
+        beforeTenantTool: (name, args) => platformDeleteRefusal(name, args),
         execute: async (principal, name, args) => {
+          const refused = platformDeleteRefusal(name, args);
+          if (refused !== null) return refused;
           if (TENANT_AGENT_TOOLS.has(name)) return await directTenantWrite(principal, name, args);
           return await executeInboundTool(name, args, {
             principal, service,
