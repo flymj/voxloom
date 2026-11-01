@@ -61,6 +61,10 @@ async function executeTenantAgentToolInner(name: string, args: Record<string, un
       configuration: agentConfiguration(args, false),
     })).digest("hex");
     const reconciliation = () => toolError("idempotency_reconciliation_required", "The prior outcome or request is unknown; reconcile this key before creating another Agent.");
+    // Skills cannot be set at creation at all, so the same key must not replay an older success for a skills-bearing request.
+    if (Array.isArray(args.skills) && args.skills.length > 0) {
+      return toolError("invalid_arguments", "Install the Agent first, then select skills with update_agent.");
+    }
     const replay = (): ToolOutcome | null => {
       const prior = deps.accounts.mcpIdempotencyRecord(principal.userId, name, idempotencyKey);
       if (prior === null) return null;
@@ -74,9 +78,6 @@ async function executeTenantAgentToolInner(name: string, args: Record<string, un
     // A durable replay must work even if the default model has changed or the catalog is now unavailable.
     const prior = replay();
     if (prior !== null) return prior;
-    if (Array.isArray(args.skills) && args.skills.length > 0) {
-      return toolError("invalid_arguments", "Install the Agent first, then select skills with update_agent.");
-    }
     const fields: Record<string, unknown> = {
       displayName,
       ...(model === undefined ? {} : { modelId: model }),

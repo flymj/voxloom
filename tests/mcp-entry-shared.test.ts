@@ -44,11 +44,12 @@ async function fixture() {
   };
   const calls: Array<{ userId: string; actionId: string }> = [];
   const knowledgeCalls: Array<{ userId: string; requestedKbIds: string[] }> = [];
+  const agentLoads: Array<{ ownerAccountId: string; agentId: string }> = [];
   const driver: PersonalActionDriver = { async *execute(input) { calls.push({ userId: input.userId, actionId: input.action.actionId }); yield { kind: "completed", payload: { result: { servedFor: input.userId } } } as PersonalExecutionEvent; } };
   const service = new PersonalToolsService({
     platformRoot: root, isUserEnabled: () => true,
     resolveAgent: (userId) => userId === PLATFORM_OWNER_ACCOUNT_ID ? { revision: 1, catalogRevision: 1, actionIds: ["dws.doc.search"] } : null,
-    execution: { paths, loadAgent: (_paths, ref) => registry.getAgent(ref.agentId), executor: { link: () => link, boundaryVerified: () => true }, driver,
+    execution: { paths, loadAgent: (_paths, ref) => { agentLoads.push({ ownerAccountId: ref.ownerAccountId, agentId: ref.agentId }); return registry.getAgent(ref.agentId); }, executor: { link: () => link, boundaryVerified: () => true }, driver,
       mcp: {
         list: () => [],
         tools: async (_userId: string, serverId: string) => serverId === "gitlab"
@@ -62,7 +63,7 @@ async function fixture() {
         return { grant: { serverId: "fixture-knowledge", url: "http://127.0.0.1:1", token: "grant", kbIds: [...input.requestedKbIds] }, close: async () => {} };
       } },
   }); cleanups.push(() => service.close());
-  return { root, paths, registry, agent, service, dispatches, calls, knowledgeCalls, callbacks: service.executorCallbacks()! };
+  return { root, paths, registry, agent, service, dispatches, calls, knowledgeCalls, agentLoads, callbacks: service.executorCallbacks()! };
 }
 
 function toolRunner(callbacks: NonNullable<ReturnType<PersonalToolsService["executorCallbacks"]>>, dispatch: Parameters<PersonalExecutorLink["dispatchRun"]>[0]) {
@@ -190,6 +191,7 @@ test("continuous tasks are listed and controlled only through their own source p
   await expect(f.service.controlLoop(caller, loop.loopId, 1, "resume")).rejects.toMatchObject({ code: "CONFLICT" });
   const resumed = await f.service.controlLoop(caller, loop.loopId, 2, "resume");
   expect(resumed).toMatchObject({ status: "waiting", revision: 3 });
+  expect(f.agentLoads.at(-1)).toEqual({ ownerAccountId: PLATFORM_OWNER_ACCOUNT_ID, agentId: coordinator.agentId });
   // A resume after the Agent's continuous capability is withdrawn is refused.
   f.registry.updateAgent(coordinator.agentId, coordinator.revision, { continuousTask: { enabled: false } });
   await f.service.controlLoop(caller, loop.loopId, 3, "pause");

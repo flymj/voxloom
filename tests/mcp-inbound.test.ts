@@ -213,6 +213,9 @@ test("create_agent defaults the platform model, is idempotent, updates with expe
   const mismatched = await f.call(token, "create_agent", { name: "MCP 助手", idempotencyKey: key, continuousTask: { enabled: true } });
   expect(mismatched.isError).toBe(true);
   expect(mismatched.payload.code).toBe("idempotency_conflict");
+  const withSkills = await f.call(token, "create_agent", { name: "MCP 助手", idempotencyKey: key, skills: [{ name: "review" }] });
+  expect(withSkills.isError).toBe(true);
+  expect(withSkills.payload.code).toBe("invalid_arguments");
 
   const agents = await f.call(token, "list_agents", {});
   expect(agents.isError).toBe(false);
