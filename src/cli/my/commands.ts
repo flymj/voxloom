@@ -1,7 +1,7 @@
 // `voxloom my ...`: signed-in personal commands against a running service. Teams, agents and tasks are dispatched
 // through TEAM_ACTIONS / TASK_ACTIONS below.
 import { FEATURE_DISABLED_MESSAGE, featureEnabled } from "../../config/features.ts";
-import { existsSync, lstatSync, readdirSync, readFileSync } from "node:fs";
+import { existsSync, lstatSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
 import { skillArchiveKind } from "../../skills/skill-archive.ts";
 import { autoRoleName, CAPABILITY_MISSING_TEXT, publicCapabilitySummary } from "../../accounts/agent-capability.ts";
@@ -739,7 +739,7 @@ async function skillLibrary(action: string | undefined, rest: readonly string[],
 
 // ---------- tasks ----------
 
-const TASK_ACTIONS = ["create", "list", "show", "events", "watch", "collaboration", "cancel", "reply", "approve", "reject"] as const;
+const TASK_ACTIONS = ["create", "list", "show", "events", "watch", "collaboration", "artifact", "cancel", "reply", "approve", "reject"] as const;
 const TERMINAL_STATES = new Set(["completed", "failed", "cancelled"]);
 const TASK_FILTERS = ["all", "attention", "running", "done"] as const;
 
@@ -949,7 +949,7 @@ async function task(action: string | undefined, rest: readonly string[], context
   if (action === "events") return taskEvents(rest, context);
   if (action === "watch") return taskWatch(rest, context);
   const json = context.json;
-  const options = parseOptions(rest, ["--server", "--task", "--input", "--approval", "--expected-revision"]);
+  const options = parseOptions(rest, ["--server", "--task", "--input", "--approval", "--expected-revision", "--revision", "--out"], ["--force"]);
   const client = clientFor(context, options);
   const taskId = required(options, "--task");
   const base = `/api/auth/v1/personal-tasks/${encodeURIComponent(taskId)}`;
@@ -966,6 +966,15 @@ async function task(action: string | undefined, rest: readonly string[], context
   if (action === "collaboration") {
     const value = await client.request<any>("GET", `${base}/collaboration`);
     return success(json ? value : renderCollaboration(value), json);
+  }
+  if (action === "artifact") {
+    const revisionId = required(options, "--revision");
+    const out = required(options, "--out");
+    if (existsSync(out) && !options.flags.has("--force")) throw new Error(`文件已存在：${out}。确认覆盖请加 --force`);
+    const file = await client.download(`${base}/artifacts/${encodeURIComponent(revisionId)}`);
+    writeFileSync(out, file.bytes, { mode: 0o600 });
+    const summary = { taskId, revisionId, out, sizeBytes: file.bytes.byteLength, mediaType: file.headers.get("content-type") };
+    return success(json ? summary : `已下载产物到 ${out}（${file.bytes.byteLength} 字节，${file.headers.get("content-type") ?? "application/octet-stream"}）`, json);
   }
   if (action === "cancel") {
     await client.request("POST", `${base}/cancel`, { body: {} });
@@ -1016,12 +1025,20 @@ const CALL_STATE_TEXT: Record<string, string> = {
 
 function renderCollaboration(detail: any): string {
   const calls: any[] = detail.calls ?? [];
+  const artifacts: any[] = detail.artifacts ?? [];
   const children = calls.filter((call) => call.direction === "child");
-  if (children.length === 0) return "没有子任务";
-  // Depth is relative to the calling task, so indentation follows it.
-  const base = Math.min(...children.map((call) => call.depth));
-  return children.map((call) => {
-    const pending = PENDING_TEXT[call.state];
-    return `${"  ".repeat(Math.max(0, call.depth - base))}- ${call.targetAgentId}  ${CALL_STATE_TEXT[call.state] ?? call.state}${pending === undefined ? "" : `（${pending}）`}  任务 ${call.counterpartRequestId ?? "（尚未创建）"}`;
-  }).join("\n");
+  const lines: string[] = [];
+  if (children.length > 0) {
+    // Depth is relative to the calling task, so indentation follows it.
+    const base = Math.min(...children.map((call) => call.depth));
+    lines.push(...children.map((call) => {
+      const pending = PENDING_TEXT[call.state];
+      return `${"  ".repeat(Math.max(0, call.depth - base))}- ${call.targetAgentId}  ${CALL_STATE_TEXT[call.state] ?? call.state}${pending === undefined ? "" : `（${pending}）`}  任务 ${call.counterpartRequestId ?? "（尚未创建）"}`;
+    }));
+  }
+  if (artifacts.length > 0) {
+    if (lines.length > 0) lines.push("产物：");
+    lines.push(...artifacts.map((item) => `  ${item.name}  ${item.mediaType}  ${item.sizeBytes} 字节  版本 ${item.revisionId}  ${item.state === "available" ? "可用" : "已过期"}`));
+  }
+  return lines.length === 0 ? "没有子任务或产物" : lines.join("\n");
 }

@@ -253,7 +253,7 @@ const HELP = `Usage:
   voxloom my task create --agent ID --input TEXT|--input-file FILE [--team ID --team-revision N] [--idempotency-key KEY]  # the server resolves the Agent revision; a generated idempotency key is printed
   voxloom my task list [--limit N] [--team ID] [--filter all|attention|running|done]
   voxloom my task events --task ID [--after N] [--limit N]|watch --task ID [--interval-ms N] [--max-seconds N]  # watch polls until a terminal state or timeout (default 60s, 0 = no limit); it never cancels the task
-  voxloom my task show|collaboration|cancel --task ID|reply --task ID --input TEXT|approve|reject --task ID --approval ID [--expected-revision N]
+  voxloom my task show|collaboration|cancel --task ID|artifact --task ID --revision ID --out FILE [--force]|reply --task ID --input TEXT|approve|reject --task ID --approval ID [--expected-revision N]
   voxloom operator login --server URL --token-stdin  # platform operator commands against a running service; the Bearer token is stored separately from "my" sessions
   voxloom operator status|logout [--server URL] [--json]
   voxloom operator provisions list|models list|users list|agents list|health [--server URL] [--json]

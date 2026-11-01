@@ -403,11 +403,33 @@ test("team run, runs, check exit codes and task renderings with a fake service",
     { callId: "c1", direction: "child", counterpartRequestId: childId, targetAgentId: "writer", state: "input_required", depth: 1 },
     { callId: "c2", direction: "child", counterpartRequestId: null, targetAgentId: "deep", state: "auth_required", depth: 2 },
     { callId: "c3", direction: "parent", counterpartRequestId: null, targetAgentId: "up", state: "running", depth: 1 },
-  ], messages: [], artifacts: [], evidence: [] }));
+  ], messages: [], artifacts: [{ name: "报告.md", mediaType: "text/markdown", sizeBytes: 12, revisionId: "r1", state: "available" }], evidence: [] }));
   expect(collab.stdout).toContain(`writer  等待补充信息（等待补充信息）  任务 ${childId}`);
   expect(collab.stdout).toContain("  - deep");
   expect(collab.stdout).toContain("等待授权");
   expect(collab.stdout).not.toContain("up");
+  expect(collab.stdout).toContain("产物：");
+  expect(collab.stdout).toContain("报告.md  text/markdown  12 字节  版本 r1  可用");
+});
+
+test("task artifact downloads raw bytes to a private file and refuses to overwrite without --force", async () => {
+  const { paths, login } = await cli();
+  await login();
+  const dir = mkdtempSync(join(realpathSync(tmpdir()), "voxloom-artifact-"));
+  cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+  const out = join(dir, "review.pdf");
+  const bytes = new Uint8Array([1, 2, 3]);
+  const run = (args: string[]) => runMy(args, { paths, json: false, fetch: (async () => new Response(bytes, { status: 200, headers: { "content-type": "application/pdf" } })) as unknown as typeof fetch });
+  const first = await run(["task", "artifact", "--task", "task-1", "--revision", "rev-1", "--out", out]);
+  expect(first.code).toBe(0);
+  expect([...readFileSync(out)]).toEqual([1, 2, 3]);
+  expect(statSync(out).mode & 0o777).toBe(0o600);
+  const again = await run(["task", "artifact", "--task", "task-1", "--revision", "rev-1", "--out", out]);
+  expect(again.code).toBe(2);
+  expect(again.stderr).toContain("文件已存在");
+  const forced = await run(["task", "artifact", "--task", "task-1", "--revision", "rev-2", "--out", out, "--force"]);
+  expect(forced.code).toBe(0);
+  expect(forced.stdout).toContain("3 字节");
 });
 
 test("CLI and Console hit the same server CAS: a Console save makes the CLI's stale apply/delete conflict, and vice versa", async () => {
