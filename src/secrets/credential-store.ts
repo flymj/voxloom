@@ -239,6 +239,7 @@ const OPERATOR_SESSION_PREFIX = "operator-session:";
 const MCP_SESSION_PREFIX = "mcp-session:";
 const MCP_GUEST_PREFIX = "mcp-guest:";
 const MCP_GUEST_RECOVERY_PREFIX = "mcp-guest-recovery:";
+const MCP_GUEST_RECEIPT_PREFIX = "mcp-guest-receipt:";
 
 /** Key family for `voxloom my` sessions: one entry per canonical service origin. */
 function cliSessionRef(origin: string): string {
@@ -268,6 +269,12 @@ function mcpGuestRef(origin: string): string {
 function mcpGuestRecoveryRef(origin: string): string {
   if (origin.trim() === "" || origin.length > 512) throw new Error("mcp guest recovery origin is invalid");
   return `${MCP_GUEST_RECOVERY_PREFIX}${origin}`;
+}
+
+/** One task-scoped receipt per origin/task; the task id already comes from the server, never from a URL. */
+function mcpGuestReceiptRef(origin: string, taskId: string): string {
+  if (origin.trim() === "" || origin.length > 512 || !/^[A-Za-z0-9._-]{1,128}$/u.test(taskId)) throw new Error("mcp guest receipt reference is invalid");
+  return `${MCP_GUEST_RECEIPT_PREFIX}${origin}:${taskId}`;
 }
 
 export class CredentialStore {
@@ -689,6 +696,23 @@ export class CredentialStore {
       delete document.values[key];
       this.writeDocument(document);
     });
+  }
+
+  putMcpGuestReceipt(origin: string, taskId: string, value: string): number {
+    const key = mcpGuestReceiptRef(origin, taskId);
+    if (!/^vtr_[0-9a-f]{64}$/u.test(value)) throw new Error("mcp guest receipt is invalid");
+    return withCredentialLock(this.path, () => {
+      const document = this.read();
+      const generation = (document.values[key]?.generation ?? 0) + 1;
+      document.values[key] = { value, generation };
+      this.writeDocument(document);
+      return generation;
+    });
+  }
+
+  getMcpGuestReceipt(origin: string, taskId: string): string | null {
+    try { return this.read().values[mcpGuestReceiptRef(origin, taskId)]?.value ?? null; }
+    catch { return null; }
   }
 
   /** Raw JSON values of every stored MCP session (callers parse and validate). */

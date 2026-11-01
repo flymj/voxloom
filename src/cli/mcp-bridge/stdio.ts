@@ -17,7 +17,7 @@ export interface StdioBridgeOptions {
   maxResponseBytes?: number;
   maxFrameBytes?: number;
   /** Optional protected persistence for the opaque anonymous session capability and its portable recovery code. */
-  session?: { read(): string | null; write(sessionId: string): void; readRecovery?(): string | null; writeRecovery?(recoveryCode: string): void; clear?(): void };
+  session?: { read(): string | null; write(sessionId: string): void; readRecovery?(): string | null; writeRecovery?(recoveryCode: string): void; readReceipt?(taskId: string): string | null; writeReceipt?(taskId: string, receipt: string): void; clear?(): void };
 }
 
 export function canonicalBridgeServer(raw: string): string {
@@ -72,6 +72,8 @@ export async function runStdioBridge(options: StdioBridgeOptions): Promise<void>
       emit(rpcError(null, -32600, "invalid_request")); return;
     }
     const notification = id === undefined;
+    const callName = message.method === "tools/call" ? object(message.params)?.name : undefined;
+    const callArgs = object(object(message.params)?.arguments);
     // A stored recovery code rides only on initialize. A valid session header wins; an expired one falls back to this code.
     let outbound = raw, injectedRecovery = false;
     if (options.anonymous && message.method === "initialize" && !recoveryRetried && options.session?.readRecovery !== undefined) {
@@ -82,6 +84,16 @@ export async function runStdioBridge(options: StdioBridgeOptions): Promise<void>
           outbound = JSON.stringify({ ...message, params: { ...params, recoveryCode: recovery } });
           injectedRecovery = true;
         }
+      }
+    }
+    // The bridge retains task receipts so a later process can still read the task after losing the transport session.
+    if (options.anonymous && typeof callName === "string" && callArgs !== null && typeof callArgs.taskId === "string"
+      && callArgs.receipt === undefined && options.session?.readReceipt !== undefined
+      && ["get_task", "task_events", "list_task_artifacts", "get_task_artifact", "reply_task", "cancel_task"].includes(callName)) {
+      const receipt = options.session.readReceipt(callArgs.taskId);
+      if (receipt !== null && /^vtr_[0-9a-f]{64}$/u.test(receipt)) {
+        const params = object(message.params) ?? {};
+        outbound = JSON.stringify({ ...message, params: { ...params, arguments: { ...callArgs, receipt } } });
       }
     }
     let token: string | null;
@@ -184,6 +196,17 @@ export async function runStdioBridge(options: StdioBridgeOptions): Promise<void>
           delete envelope.recoveryCode;
           if (Object.keys(envelope).length === 0) delete result.voxloom;
         }
+      }
+    } else if (options.anonymous && callName === "submit_task" && options.session?.writeReceipt !== undefined) {
+      const content = object(body.result)?.content;
+      const text = Array.isArray(content) && content.length > 0 ? object(content[0])?.text : undefined;
+      if (typeof text === "string") {
+        try {
+          const payload = object(JSON.parse(text));
+          if (typeof payload?.taskId === "string" && typeof payload.receipt === "string" && /^vtr_[0-9a-f]{64}$/u.test(payload.receipt)) {
+            options.session.writeReceipt(payload.taskId, payload.receipt);
+          }
+        } catch { /* a malformed result is still returned to the client */ }
       }
     }
     emit(body);

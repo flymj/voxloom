@@ -164,6 +164,30 @@ test("a rejected recovery code is cleared and initialize retries without it", as
   expect(JSON.parse(output[0]!).result).toEqual({ ok: true });
 });
 
+test("the bridge retains a submit_task receipt and injects it into later task reads", async () => {
+  const receipt = `vtr_${"1".repeat(64)}`;
+  const receipts = new Map<string, string>();
+  const bodies: Array<Record<string, any>> = [];
+  const output: string[] = [];
+  await runStdioBridge({ server: "https://vox.example.com", anonymous: true,
+    input: inputOf([
+      JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "submit_task", arguments: { agent: "o/a", input: "x", idempotencyKey: "k" } } }) + "\n",
+      JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "get_task", arguments: { taskId: "task-1" } } }) + "\n",
+    ]),
+    output: line => output.push(line),
+    session: { read: () => null, write: () => {}, readReceipt: taskId => receipts.get(taskId) ?? null, writeReceipt: (taskId, value) => receipts.set(taskId, value) },
+    fetchImpl: (async (_url: unknown, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body)) as Record<string, any>;
+      bodies.push(body);
+      const text = body.params?.name === "submit_task" ? JSON.stringify({ taskId: "task-1", receipt }) : JSON.stringify({ taskId: "task-1", status: "completed" });
+      return Response.json({ jsonrpc: "2.0", id: body.id, result: { content: [{ type: "text", text }] } });
+    }) as unknown as typeof fetch,
+  });
+  expect(receipts.get("task-1")).toBe(receipt);
+  expect(bodies[1]?.params?.arguments).toMatchObject({ taskId: "task-1", receipt });
+  expect(JSON.parse(output[1]!).result.content[0].text).toContain("completed");
+});
+
 test("anonymous tools/call never reaches the upstream", async () => {
   let calls = 0;
   const output: string[] = [];
