@@ -112,7 +112,6 @@ async function fixture(options: { script: Step[]; modelTokens?: string[]; deadUr
     readiness: () => ({ state: "connected", capabilityReady: true, reason: null }),
     // The proxy's current origin travels with the token; `deadUrlFirst` simulates a proxy that moved.
     modelToken: () => { const n = tokenCalls++; return { token: tokens[Math.min(n, tokens.length - 1)]!, url: options.deadUrlFirst && n === 0 ? "http://127.0.0.1:1" : llm.url }; },
-    heartbeat: { intervalMs: 200, missLimit: 3 },
     grantPrivateModel: () => "fixture-private",
     revokePrivateModel: () => {},
   });
@@ -197,6 +196,19 @@ async function exited(proc: ReturnType<typeof Bun.spawn>, ms: number): Promise<n
 }
 
 describe("agent-executor process", () => {
+  test("an ordinary scheduling pause does not disconnect a healthy executor", async () => {
+    const f = await fixture({ script: [] });
+    process.kill(f.proc!.pid, "SIGSTOP");
+    const pending = f.server.dispatchRun({ input: f.input(), personal: null }).then(
+      (started) => ({ started }),
+      (error: unknown) => ({ error }),
+    );
+    try { await tick(900); } finally { process.kill(f.proc!.pid, "SIGCONT"); }
+    const result = await pending;
+    if ("error" in result) throw result.error;
+    expect((await finalOf(f, result.started.runRef)).status).toBe("completed");
+  }, 120_000);
+
   test("step trace: the executor reports its own and the Runtime's steps for the run, all before the result, with no root path or token", async () => {
     const f = await fixture({ script: [{ tool: "personal", args: READ }] });
     const steps: TraceWireStep[] = [];
@@ -387,7 +399,9 @@ describe("agent-executor private sessions", () => {
   const READFILE = (path: string) => named("read_file", { path });
   const writeCaps = { requestedCapabilities: ["read", "write"] };
   const run = async (f: Awaited<ReturnType<typeof fixture>>, message: string, key: string | null, extra: Record<string, unknown> = {}) => {
-    const started = await f.server.dispatchRun({ input: f.input({ message, ...writeCaps, ...extra }), personal: f.personal(), ...(key === null ? {} : { session: { key } }) });
+    const started = await f.server.dispatchRun({ input: f.input({ message, ...writeCaps, ...extra }), personal: f.personal(), ...(key === null ? {} : { session: { key } }) }).catch((cause: unknown) => {
+      throw new Error(`private session dispatch failed exit=${f.proc?.exitCode ?? "running"} stderr=${f.stderr.text.slice(-1600)}`, { cause });
+    });
     return { started, final: await finalOf(f, started.runRef) };
   };
   const lastRequestText = (f: Awaited<ReturnType<typeof fixture>>) => JSON.stringify(f.llm.log.bodies[f.llm.log.bodies.length - 1]);
