@@ -1469,8 +1469,12 @@ export class PersonalToolsService implements PersonalHttpService {
     try { url = new URL(input.url); } catch { throw new PersonalControlError("INVALID_INPUT", "MCP server URL is invalid."); }
     const host = url.hostname.toLowerCase();
     const loopback = host === "localhost" || host.endsWith(".localhost") || host === "0.0.0.0" || host === "[::1]" || host === "::1" || /^127\./u.test(host);
-    const privateHost = loopback || /^10\./u.test(host) || /^192\.168\./u.test(host) || /^169\.254\./u.test(host)
-      || /^172\.(?:1[6-9]|2\d|3[01])\./u.test(host) || /^(?:fc|fd|fe80)[0-9a-f:]*$/u.test(host);
+    // Link-local/metadata endpoints are never a legitimate MCP server and are a classic SSRF target.
+    if (/^169\.254\./u.test(host) || /^fe80/u.test(host)) {
+      throw new PersonalControlError("INVALID_INPUT", "Link-local and metadata MCP hosts are not allowed.");
+    }
+    const privateHost = loopback || /^10\./u.test(host) || /^192\.168\./u.test(host)
+      || /^172\.(?:1[6-9]|2\d|3[01])\./u.test(host) || /^(?:fc|fd)[0-9a-f:]*$/u.test(host);
     if (url.username !== "" || url.password !== "" || url.hash !== "") {
       throw new PersonalControlError("INVALID_INPUT", "MCP server URL must not contain credentials or a fragment.");
     }

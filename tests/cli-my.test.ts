@@ -527,6 +527,9 @@ test("private, bearer and write MCP setup requires explicit acknowledgements and
   const denied = await my(["mcp", "add", "--id", "intranet", "--label", "Intranet", "--url", "http://10.0.0.8/mcp", "--json"], { json: true });
   expect(denied.code).toBe(2);
   expect(denied.stderr).toContain("INVALID_INPUT");
+  const metadata = await my(["mcp", "add", "--id", "metadata", "--label", "Metadata", "--url", "http://169.254.169.254/latest/meta-data", "--allow-private", "--ack", "private", "--json"], { json: true });
+  expect(metadata.code).toBe(2);
+  expect(metadata.stderr).toContain("INVALID_INPUT");
 });
 
 test("CLI and Console hit the same server CAS: a Console save makes the CLI's stale apply/delete conflict, and vice versa", async () => {

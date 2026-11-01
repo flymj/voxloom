@@ -23,7 +23,7 @@ export interface OperatorContext {
 const USAGE = [
   "用法：voxloom operator login --server URL --token-stdin|status|logout",
   "  provisions list|add-provider|share|set-default-model|clear-default-model|remove-provider",
-  "  models list|users list|enable|disable|reset-password|agents list|show|update|delete|enable|disable|health",
+  "  models list|users list|enable|disable|reset-password|agents list|show|create|update|delete|enable|disable|health",
   "  groups list|show --group ID|create --name NAME [--description TEXT]|update --group ID [--name NAME] [--description TEXT]|delete --group ID|members --group ID --users ID,ID|agents --group ID --agents OWNER/AGENT,OWNER/AGENT",
   "[--server URL] [--json]",
 ].join(" ");
@@ -337,6 +337,20 @@ async function agents(action: string | undefined, tail: readonly string[], serve
     const value = (Array.isArray(rows) ? rows : []).find(row => row.agentId === agentId);
     if (value === undefined) throw new Error(`找不到 Agent ${agentId}`);
     return success(context.json ? value : `${value.agentId}  ${value.displayName ?? value.name ?? ""}  版本 ${value.revision ?? "?"}  ${value.enabled === false ? "停用" : "启用"}`, context.json);
+  }
+  if (action === "create") {
+    const options = parseOptions(tail, ["--name", "--model", "--instructions", "--instructions-file", "--access"]);
+    const instructionsFile = options.values.get("--instructions-file");
+    if (options.values.get("--instructions") !== undefined && instructionsFile !== undefined) throw new Error("--instructions 与 --instructions-file 只能给一个");
+    const body = {
+      displayName: required(options, "--name"),
+      ...(options.values.get("--model") === undefined ? {} : { modelId: options.values.get("--model")! }),
+      ...(options.values.get("--access") === undefined ? {} : { pzoneAccess: options.values.get("--access")! }),
+      ...(instructionsFile !== undefined ? { instructions: readFileSync(instructionsFile, "utf8") }
+        : options.values.get("--instructions") === undefined ? {} : { instructions: options.values.get("--instructions")! }),
+    };
+    const value = await clientFor(context, server).request<any>("POST", "/api/admin/v1/agents", { body });
+    return success(context.json ? value : `已创建 Agent ${value.agentId}：${value.displayName ?? body.displayName}`, context.json);
   }
   const options = parseOptions(tail, ["--agent", "--expected-revision", "--name", "--model", "--instructions", "--instructions-file", "--access"]);
   const agentId = required(options, "--agent");
