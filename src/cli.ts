@@ -244,7 +244,7 @@ const HELP = `Usage:
   voxloom my discover [--server URL] [--query TEXT] [--json]  # one callable directory from the MCP bridge: @username:Agent handle, stable ref, service origin, entry audience and callable facts
   voxloom my knowledge list [--server URL] [--json]  # knowledge sources and queryable KB refs visible to the signed-in account
   voxloom my accounts list|authorize --provider a1|dws|github|check --provider ...|revoke --provider ... [--server URL] [--json]  # personal work-account connections for this signed-in identity
-  voxloom my receipt forget --task ID [--server URL] [--json]  # forget one local anonymous task receipt; the server-side guest capability remains until expiry/clear
+  voxloom my receipt revoke|forget --task ID [--server URL] [--json]  # revoke uses the local anonymous receipt to revoke that task server-side; forget only removes the local copy
   voxloom my agent inspect --agent ID [--json]  # owner-only definition: model source, KB/MCP/skills, continuousTask and published entry
   voxloom my agent skills --agent ID [--json]  # installed skills and the current selection for this Agent (the account skill library is separate)
   voxloom my agent skill install --agent ID --name NAME [--force] [--json]  # copy one account-library skill onto this Agent; select it with my agent configure --skill

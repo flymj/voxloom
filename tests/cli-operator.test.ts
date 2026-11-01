@@ -261,4 +261,17 @@ test("operator groups create a group, set members and grant an Agent", async () 
   expect(empty.memberIds).toEqual([]);
   expect((await op(["groups", "agents", "--group", created.groupId])).code).not.toBe(0);
   expect((await op(["groups", "members", "--group", created.groupId])).code).not.toBe(0);
+  const renamed = JSON.parse((await op(["groups", "update", "--group", created.groupId, "--name", "Reviewers 2", "--json"])).stdout);
+  expect(renamed.name).toBe("Reviewers 2");
+  const deleted = await op(["groups", "delete", "--group", created.groupId, "--json"]);
+  expect(deleted.code, deleted.stderr).toBe(0);
+  expect((JSON.parse((await op(["groups", "list", "--json"])).stdout) as Array<{ groupId: string }>).some(group => group.groupId === created.groupId)).toBe(false);
+
+  const shownAgent = JSON.parse((await op(["agents", "show", "--agent", agent.agentId, "--json"])).stdout) as { revision: number };
+  const updatedAgent = JSON.parse((await op(["agents", "update", "--agent", agent.agentId, "--expected-revision", String(shownAgent.revision), "--name", "Reviewer 2", "--json"])).stdout) as { revision: number };
+  expect(updatedAgent.revision).toBeGreaterThan(shownAgent.revision);
+  expect((await op(["agents", "disable", "--agent", agent.agentId, "--expected-revision", String(updatedAgent.revision), "--json"])).code).toBe(0);
+  const disabled = JSON.parse((await op(["agents", "show", "--agent", agent.agentId, "--json"])).stdout) as { revision: number; enabled: boolean };
+  expect(disabled.enabled).toBe(false);
+  expect((await op(["agents", "delete", "--agent", agent.agentId, "--expected-revision", String(disabled.revision), "--json"])).code).toBe(0);
 });

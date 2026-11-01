@@ -66,6 +66,7 @@ voxloom my knowledge list --json
 voxloom my mcp list --json
 voxloom my skill-library list --json
 voxloom my accounts list|authorize --provider a1|dws|github|check --provider ...|revoke --provider ... --json
+voxloom my receipt revoke --task TASK_ID --json
 voxloom my receipt forget --task TASK_ID --json
 voxloom my agent configure --agent AGENT_ID \
   --knowledge KB_REF[,KB_REF...] \
@@ -118,8 +119,10 @@ origin remains the profile limit.
 
 `accounts` manages the signed-in person's a1/DWS/GitHub work-account links;
 `authorize` prints the official URL/device code, and `check` confirms completion.
-`receipt forget` removes only the local anonymous task receipt; the server-side
-guest capability remains until its session expires or is cleared.
+`receipt revoke` uses the locally held anonymous receipt to revoke that one task
+server-side, then removes the local copy; other tasks in the same guest session
+remain valid. `receipt forget` removes only the local copy and is not a
+server-side revocation.
 
 Publishing is optional and is an explicit sharing decision:
 

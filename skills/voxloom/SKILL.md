@@ -60,6 +60,10 @@ explicitly in scope.
 - For read-only repository questions on a coding-capable Agent with an enabled
   bound workspace, collect workspace evidence concurrently with knowledge and
   synthesize one foreground answer. Keep writes on the durable coding-task path.
+- `voxloom operator` may administer platform groups (including update/delete)
+  and Agents (show/update/delete/enable/disable); every mutation carries its
+  expected revision where the server requires one. It uses the operator Bearer
+  token, never a personal cookie.
 - The coding execution mode is a coding-pipeline setting (feature `coding-pipeline`), not an Agent property, and applies to write-required coding
   tasks only. `background` acknowledges intent and steps, releases the
   conversation, and reports completion proactively. `foreground` waits and

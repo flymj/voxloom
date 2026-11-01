@@ -1560,6 +1560,7 @@ export class PersonalToolsService implements PersonalHttpService {
   }
   resolveGuestSession(sessionId: string): string | null { return this.#mcpEntries.resolveGuest(sessionId); }
   resolveGuestReceipt(receipt: string): { guestId: string; taskId: string; entryId: string } | null { return this.#mcpEntries.resolveGuestReceipt(receipt); }
+  revokeGuestReceipt(receipt: string): { taskId: string } | null { return this.#mcpEntries.revokeGuestReceipt(receipt); }
   revokeGuestSession(sessionId: string): void { this.#mcpEntries.revokeGuest(sessionId); }
 
   /** The published Agent definition at the entry's bound revision; never instructions to callers. */

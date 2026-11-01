@@ -144,6 +144,7 @@ export const MCP_TOOLS: McpToolSpec[] = [
     taskId: taskIdProperty, receipt: receiptProperty, expectedRevision: { type: "integer", minimum: 1 }, message: { type: "string", minLength: 1, maxLength: 4000 },
   }, required: ["taskId", "expectedRevision", "message"], additionalProperties: false } },
   { name: "cancel_task", description: "Cancel a task owned by the principal.", inputSchema: { type: "object", properties: { taskId: taskIdProperty, receipt: receiptProperty }, required: ["taskId"], additionalProperties: false } },
+  { name: "revoke_task_receipt", description: "Revoke one anonymous task receipt. The guest session and other task receipts stay valid. Use the receipt itself as authorization.", inputSchema: { type: "object", properties: { receipt: receiptProperty }, required: ["receipt"], additionalProperties: false } },
   { name: "approve_task", description: "Approve or reject a pending approval. expectedRevision is required.", inputSchema: { type: "object", properties: {
     taskId: taskIdProperty, expectedRevision: { type: "integer", minimum: 1 }, approvalId: { type: "string", minLength: 1, maxLength: 200 },
     decision: { type: "string", enum: ["approve", "reject"] },

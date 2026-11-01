@@ -1,5 +1,6 @@
 // `voxloom operator ...`: platform-operator commands against a running service, authenticated with a Bearer token
 // (never the `voxloom my` cookie) and gated by an exact Origin.
+import { readFileSync } from "node:fs";
 import { parseOptions, required, success, type CliResult } from "../../cli-support.ts";
 import type { VoxLoomPaths } from "../../config/paths.ts";
 import { redact } from "../../secrets/credential-store.ts";
@@ -22,8 +23,8 @@ export interface OperatorContext {
 const USAGE = [
   "用法：voxloom operator login --server URL --token-stdin|status|logout",
   "  provisions list|add-provider|share|set-default-model|clear-default-model|remove-provider",
-  "  models list|users list|enable|disable|reset-password|agents list|health",
-  "  groups list|show --group ID|create --name NAME [--description TEXT]|members --group ID --users ID,ID|agents --group ID --agents OWNER/AGENT,OWNER/AGENT",
+  "  models list|users list|enable|disable|reset-password|agents list|show|update|delete|enable|disable|health",
+  "  groups list|show --group ID|create --name NAME [--description TEXT]|update --group ID [--name NAME] [--description TEXT]|delete --group ID|members --group ID --users ID,ID|agents --group ID --agents OWNER/AGENT,OWNER/AGENT",
   "[--server URL] [--json]",
 ].join(" ");
 
@@ -109,10 +110,11 @@ async function dispatch(args: readonly string[], context: OperatorContext): Prom
   if (group === "provisions") return provisions(action === undefined ? tail : [action, ...tail], server, context);
   if (group === "users") return users(action === undefined ? tail : [action, ...tail], server, context);
   if (group === "groups") return groups(action === undefined ? tail : [action, ...tail], server, context);
-  if (group === "models" || group === "agents") {
+  if (group === "models") {
     if (action !== "list" || tail.length > 0) throw new Error(USAGE);
     return read(group, server, context);
   }
+  if (group === "agents") return agents(action, tail, server, context);
   throw new Error(USAGE);
 }
 
@@ -323,11 +325,70 @@ async function users(args: readonly string[], server: string | undefined, contex
   throw new Error(USAGE);
 }
 
+async function agents(action: string | undefined, tail: readonly string[], server: string | undefined, context: OperatorContext): Promise<CliResult> {
+  if (action === "list") {
+    parseOptions(tail, []);
+    return read("agents", server, context);
+  }
+  if (action === "show") {
+    const options = parseOptions(tail, ["--agent"]);
+    const agentId = required(options, "--agent");
+    const rows = await clientFor(context, server).request<any[]>("GET", "/api/admin/v1/agents");
+    const value = (Array.isArray(rows) ? rows : []).find(row => row.agentId === agentId);
+    if (value === undefined) throw new Error(`找不到 Agent ${agentId}`);
+    return success(context.json ? value : `${value.agentId}  ${value.displayName ?? value.name ?? ""}  版本 ${value.revision ?? "?"}  ${value.enabled === false ? "停用" : "启用"}`, context.json);
+  }
+  const options = parseOptions(tail, ["--agent", "--expected-revision", "--name", "--model", "--instructions", "--instructions-file", "--access"]);
+  const agentId = required(options, "--agent");
+  const expectedRevision = Number(required(options, "--expected-revision"));
+  if (!Number.isSafeInteger(expectedRevision) || expectedRevision < 1) throw new Error("--expected-revision 必须是正整数");
+  const path = `/api/admin/v1/agents/${encodeURIComponent(agentId)}`;
+  if (action === "enable" || action === "disable") {
+    const value = await clientFor(context, server).request<any>("POST", `${path}/${action}`, { body: { expectedRevision } });
+    return success(context.json ? value : `已${action === "enable" ? "启用" : "停用"} Agent ${agentId}`, context.json);
+  }
+  if (action === "delete") {
+    await clientFor(context, server).request("DELETE", path, { body: { expectedRevision } });
+    return success(context.json ? { deleted: true, agentId } : `已删除 Agent ${agentId}`, context.json);
+  }
+  if (action === "update") {
+    const body: Record<string, unknown> = { expectedRevision };
+    if (options.values.get("--name") !== undefined) body.displayName = options.values.get("--name");
+    if (options.values.get("--model") !== undefined) body.modelId = options.values.get("--model");
+    const instructionsFile = options.values.get("--instructions-file");
+    if (options.values.get("--instructions") !== undefined && instructionsFile !== undefined) throw new Error("--instructions 与 --instructions-file 只能给一个");
+    if (instructionsFile !== undefined) body.instructions = readFileSync(instructionsFile, "utf8");
+    else if (options.values.get("--instructions") !== undefined) body.instructions = options.values.get("--instructions");
+    if (options.values.get("--access") !== undefined) body.pzoneAccess = options.values.get("--access");
+    if (Object.keys(body).length === 1) throw new Error("update 至少需要 --name、--model、--instructions/--instructions-file 或 --access");
+    const value = await clientFor(context, server).request<any>("PATCH", path, { body });
+    return success(context.json ? value : `已更新 Agent ${agentId}，版本 ${value.revision ?? "?"}`, context.json);
+  }
+  throw new Error(USAGE);
+}
+
 async function groups(args: readonly string[], server: string | undefined, context: OperatorContext): Promise<CliResult> {
   const [action, ...tail] = args;
   if (action === "list") {
     parseOptions(tail, []);
     return read("groups", server, context);
+  }
+  if (action === "update") {
+    const options = parseOptions(tail, ["--group", "--name", "--description"]);
+    const groupId = required(options, "--group");
+    const body = {
+      ...(options.values.get("--name") === undefined ? {} : { name: options.values.get("--name")! }),
+      ...(options.values.get("--description") === undefined ? {} : { description: options.values.get("--description")! }),
+    };
+    if (Object.keys(body).length === 0) throw new Error("update 至少需要 --name 或 --description");
+    const value = await clientFor(context, server).request<Record<string, unknown>>("PATCH", `/api/admin/v1/groups/${encodeURIComponent(groupId)}`, { body });
+    return success(context.json ? value : `已更新群组 ${groupId}`, context.json);
+  }
+  if (action === "delete") {
+    const options = parseOptions(tail, ["--group"]);
+    const groupId = required(options, "--group");
+    await clientFor(context, server).request("DELETE", `/api/admin/v1/groups/${encodeURIComponent(groupId)}`, { body: {} });
+    return success(context.json ? { deleted: true, groupId } : `已删除群组 ${groupId}`, context.json);
   }
   if (action === "show") {
     const options = parseOptions(tail, ["--group"]);

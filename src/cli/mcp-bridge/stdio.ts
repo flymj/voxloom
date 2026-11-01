@@ -104,7 +104,7 @@ export async function runStdioBridge(options: StdioBridgeOptions): Promise<void>
       if (token) used.add(token);
     } catch { if (!notification) emit(rpcError(id, -32000, "relogin_required")); return; }
     // Public Agent discovery uses tools/call too. Only these read-only calls are allowed without a principal.
-    const anonymousTool = message.method === "tools/call" && ["server_info", "list_agents", "get_agent", "list_agent_entries", "submit_task", "get_task", "list_tasks", "task_events", "list_task_artifacts", "get_task_artifact", "reply_task", "cancel_task", "approve_task"].includes(object(message.params)?.name);
+    const anonymousTool = message.method === "tools/call" && ["server_info", "list_agents", "get_agent", "list_agent_entries", "submit_task", "get_task", "list_tasks", "task_events", "list_task_artifacts", "get_task_artifact", "reply_task", "cancel_task", "approve_task", "revoke_task_receipt"].includes(object(message.params)?.name);
     if (options.anonymous && !anonymousTool && !["initialize", "ping", "tools/list", "resources/list", "resources/templates/list", "prompts/list", "notifications/initialized"].includes(message.method)) {
       if (!notification) emit(rpcError(id, -32000, "relogin_required")); return;
     }

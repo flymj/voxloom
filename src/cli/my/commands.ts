@@ -605,12 +605,22 @@ async function accounts(action: string | undefined, rest: readonly string[], con
 // ---------- anonymous receipts ----------
 
 async function receipt(action: string | undefined, rest: readonly string[], context: MyContext): Promise<CliResult> {
-  if (action !== "forget") throw new Error("用法：voxloom my receipt forget --task ID [--server URL] [--json]");
+  if (action !== "forget" && action !== "revoke") throw new Error("用法：voxloom my receipt revoke|forget --task ID [--server URL] [--json]");
   const options = parseOptions(rest, ["--server", "--task"]);
   const taskId = required(options, "--task");
   const origin = canonicalOrigin(options.values.get("--server") ?? readLastOrigin(context.paths) ?? "");
   if (origin === null) throw new Error(NO_SESSION_HINT);
-  CredentialStore.open(context.paths.credentialsFile).deleteMcpGuestReceipt(origin, taskId);
+  const store = CredentialStore.open(context.paths.credentialsFile);
+  if (action === "revoke") {
+    const local = store.getMcpGuestReceipt(origin, taskId);
+    if (local === null) throw new Error(`本地没有 ${taskId} 的匿名回执；只能撤回本机持有的回执`);
+    const mcp = new McpClient({ url: `${origin}/api/mcp/v1`, clientInfo: { name: "voxloom-cli-receipt", version: "1" }, networkDetail: true });
+    try { await mcp.callTool("revoke_task_receipt", { receipt: local }); }
+    finally { await mcp.close().catch(() => undefined); }
+    store.deleteMcpGuestReceipt(origin, taskId);
+    return success(context.json ? { origin, taskId, revoked: true } : `已撤销任务回执 ${taskId}`, context.json);
+  }
+  store.deleteMcpGuestReceipt(origin, taskId);
   return success(context.json ? { origin, taskId, localReceiptForgotten: true } : `已遗忘本地任务回执 ${taskId}；服务端匿名凭据仍受会话有效期约束`, context.json);
 }
 

@@ -133,7 +133,7 @@ export class McpInboundHttp {
       if (!isRecord(args)) return rpcError(id, -32602, "Invalid parameters");
       // Anonymous callers may only discover published Agents, unless a task-scoped receipt authorizes that one task.
       const receiptAuthorized = typeof args.receipt === "string"
-        && ["get_task", "task_events", "list_task_artifacts", "get_task_artifact", "reply_task", "cancel_task"].includes(name);
+        && ["get_task", "task_events", "list_task_artifacts", "get_task_artifact", "reply_task", "cancel_task", "revoke_task_receipt"].includes(name);
       if (auth.principal.anonymous === true && !receiptAuthorized && !["server_info", "list_agents", "get_agent", "list_agent_entries"].includes(name)) {
         return rpcResult(id, {
           content: [{ type: "text", text: JSON.stringify({ code: "auth_required", message: "This operation needs a personal mcp-scoped token." }) }],

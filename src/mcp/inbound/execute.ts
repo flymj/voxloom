@@ -99,7 +99,7 @@ export async function executeInboundTool(name: string, args: Record<string, unkn
       return toolError("scope_required", "This operation requires a management-preset credential.");
     }
     const receiptCall = typeof args.receipt === "string"
-      && ["get_task", "task_events", "list_task_artifacts", "get_task_artifact", "reply_task", "cancel_task"].includes(name);
+      && ["get_task", "task_events", "list_task_artifacts", "get_task_artifact", "reply_task", "cancel_task", "revoke_task_receipt"].includes(name);
     if (principal.anonymous === true && !receiptCall && !["server_info", "list_agents", "get_agent", "list_agent_entries"].includes(name)) {
       return toolError("auth_required", "This operation needs a personal mcp-scoped token. Run `voxloom login` and connect with that profile.");
     }
@@ -296,6 +296,12 @@ export async function executeInboundTool(name: string, args: Record<string, unkn
         const expectedRevision = requireRevision(args.expectedRevision, "expectedRevision");
         const message = requireString(args.message, "message", 1, 4_000);
         return ok(taskPayload(await service.replyTask(guestTaskActor(principal, args, taskId, service), taskId, expectedRevision, message)));
+      }
+      case "revoke_task_receipt": {
+        const receipt = requireString(args.receipt, "receipt", 1, 128);
+        const revoked = service.revokeGuestReceipt(receipt);
+        if (revoked === null) return toolError("not_found", "Receipt not found or already revoked.");
+        return ok({ revoked: true, taskId: revoked.taskId });
       }
       case "cancel_task": {
         const taskId = requireString(args.taskId, "taskId", 1, 128);
