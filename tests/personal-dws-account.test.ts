@@ -82,9 +82,23 @@ function setup(options: { configured?: boolean; lifetimeMs?: number; mutate?: (s
   const binary = join(fake, "dws"); writeFileSync(binary, body); chmodSync(binary, 0o755);
   const sha = createHash("sha256").update(fakeScript(fake)).digest("hex");
   const env: Record<string, string> = options.configured === false ? {} : { VOXLOOM_DWS_BINARY: binary, VOXLOOM_DWS_SHA256: sha };
+  const outcomes: Array<Record<string, unknown>> = [];
   const service = new PersonalToolsService({
     platformRoot: root, isUserEnabled: () => true, resolveAgent: () => null,
-    dws: { create: (store) => createDwsProviderRuntime({ platformRoot: root, store, env }), ...(options.lifetimeMs ? { lifetimeMs: options.lifetimeMs } : {}) },
+    dws: { create: (store) => {
+      const runtime = createDwsProviderRuntime({ platformRoot: root, store, env });
+      for (const host of new Set([runtime.host, runtime.capturedHost].filter((host) => host !== undefined))) {
+        const run = host.run.bind(host);
+        host.run = async (input) => {
+          try {
+            const outcome = await run(input);
+            outcomes.push({ ...outcome, stdout: outcome.stdout.slice(-1600), stderr: outcome.stderr.slice(-1600) });
+            return outcome;
+          } catch (error) { outcomes.push({ error: String(error) }); throw error; }
+        };
+      }
+      return runtime;
+    }, ...(options.lifetimeMs ? { lifetimeMs: options.lifetimeMs } : {}) },
   });
   const grants=PersonalControlStore.open(root,{isUserEnabled:()=>true});
   for(const user of [USER,OTHER])for(const plugin of ['a1','github','dws'])grants.installations().setInstalled(user,plugin,{installed:true,expectedRevision:0,idempotencyKey:'fixture-install'});grants.close();
@@ -92,7 +106,7 @@ function setup(options: { configured?: boolean; lifetimeMs?: number; mutate?: (s
   const mode = (name: string, value: string) => writeFileSync(join(fake, name), value);
   const calls = () => (existsSync(join(fake, "calls.log")) ? readFileSync(join(fake, "calls.log"), "utf8").split("\n").filter(Boolean) : []);
   const genDir = (user: string, n: number) => join(root, "personal-auth", user, "dws", `generation-${n}`);
-  return { root, service, mode, calls, genDir, fake };
+  return { root, service, mode, calls, genDir, fake, diagnostics: () => JSON.stringify({ calls: calls(), outcomes: outcomes.slice(-3) }) };
 }
 async function until<T>(read: () => Promise<T> | T, done: (value: T) => boolean, label: string, timeout = 8000): Promise<T> {
   const end = Date.now() + timeout; let value = await read();
@@ -192,7 +206,8 @@ describe("DWS connect", () => {
     ["get-self failure", { self: "fail" }, "dws_identity_failed"],
   ] as const)("%s fails the session, removes the new directory and leaves the prior binding", async (_name, modes, code) => {
     const t = setup();
-    expect((await connect(t)).status).toBe("connected");
+    const initial = await connect(t);
+    expect(initial.status, JSON.stringify(initial) + " " + t.diagnostics()).toBe("connected");
     for (const [name, value] of Object.entries(modes)) t.mode(name, value);
     const second = await t.service.authorize(USER, "dws");
     const failed = await settle(t.service, USER, second.sessionId);

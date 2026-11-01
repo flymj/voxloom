@@ -118,7 +118,10 @@ test("error contract: invalid_request, limit_exceeded, unsupported_type with det
   expect((await f.call(f.alice, `${PREFIX}/${first.jobId}/start`, "POST", {})).status).toBe(200);
   const second = await post(createBody());
   expect(second).toEqual([409, { code: "job_active" }]);
-});
+  // Console/account setup plus seventeen sequential HTTP requests (including
+  // oversized bodies) need an integration runner budget under suite CPU load;
+  // the default 5s can stop the server midway through the error-contract checks.
+}, 30_000);
 
 test("end to end over HTTP: chunked upload, start, poll, bindings, list", async () => {
   const f = await setup();
