@@ -166,7 +166,7 @@ test("the Runtime MCP client discovers and calls scoped knowledge with its negot
   expect(discovery.tools.some(tool => tool.name === "query")).toBe(true);
   expect(await mcpCallTool(config, "query", { kb: "kb_a", question: "needle" }, {
     protocol_version: discovery.protocol_version,
-  })).toEqual({ ok: true, text: "ok:query" });
+  })).toEqual({ ok: true, text: "ok:query", content: [{ type: "text", text: "ok:query" }] });
   expect(f.calls.findLast(call => call.params.name === "query")?.params).toEqual({
     name: "query", arguments: { kb: "kb_a", question: "needle" },
   });
@@ -211,7 +211,7 @@ test("75-second deep answers survive the bridge, scope proxy, and Runtime KnowLo
       generic.callTool("query", args),
     ]);
     expect(bridgeAnswer).toEqual({ status: "fulfilled", value: "Complete deep answer with evidence" });
-    expect(runtimeAnswer).toEqual({ status: "fulfilled", value: { ok: true, text: "Complete deep answer with evidence" } });
+    expect(runtimeAnswer).toEqual({ status: "fulfilled", value: { ok: true, text: "Complete deep answer with evidence", content: [{ type: "text", text: "Complete deep answer with evidence" }] } });
     // Ordinary MCP servers retain their shorter default instead of inheriting
     // the KnowLoom deep-query budget.
     expect(genericAnswer.status).toBe("rejected");

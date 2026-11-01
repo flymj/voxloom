@@ -129,13 +129,16 @@ test("grants are isolated: wrong token 401, foreign server refused, revoked gran
 
 test("revoking a grant aborts a held confirmation as expired", async () => {
   let release!: () => void;
-  const { grant, rpc, mount } = await setup({ readOnly: false }, () => new Promise((resolve) => { release = () => resolve("approved"); }));
-  const pending = rpc(grant.token, "tools/call", { name: "quotes__submit_order", arguments: {} });
-  await Bun.sleep(100);
+  let entered!: () => void;
+  const confirmationEntered = new Promise<void>((resolve) => { entered = resolve; });
+  const { grant, rpc, mount, upstream } = await setup({ readOnly: false }, () => new Promise((resolve) => { release = () => resolve("approved"); entered(); }));
+  const pending = rpc(grant.token, "tools/call", { name: "quotes__submit_order", arguments: {} }).catch(() => null);
+  await confirmationEntered;
   await mount.revokeGrant(grant.grantId);
   release();
-  const settled = await pending.catch(() => null);
+  const settled = await pending;
   if (settled !== null) expect(settled.body.result?.isError ?? true).toBe(true);
+  expect(upstream.calls.some((call) => call.tool === "submit_order")).toBe(false);
 });
 
 test("the upstream token never appears in responses or logs", async () => {
