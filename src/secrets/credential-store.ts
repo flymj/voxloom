@@ -18,6 +18,12 @@ export interface CredentialValue {
   incarnation?: string;
 }
 
+/** One active personal identity per origin; cookie and MCP are replaced together. */
+export interface PersonalProfile {
+  cookie: string | null;
+  mcp: string | null;
+}
+
 interface CredentialDocument {
   schemaVersion: 1;
   values: Record<string, CredentialValue>;
@@ -623,6 +629,39 @@ export class CredentialStore {
     return Object.entries(this.read().values)
       .filter(([key]) => key.startsWith(MCP_SESSION_PREFIX))
       .map(([, item]) => item.value);
+  }
+
+  /** Reads do not mkdir, chmod, acquire a writer lock or initialize business stores. */
+  static readPersonalProfile(path: string, origin: string): PersonalProfile {
+    const values = new CredentialStore(path).read().values;
+    return { cookie: values[cliSessionRef(origin)]?.value ?? null, mcp: values[mcpSessionRef(origin)]?.value ?? null };
+  }
+
+  static listPersonalProfiles(path: string): Array<PersonalProfile & { origin: string }> {
+    const values = new CredentialStore(path).read().values;
+    return Object.entries(values).filter(([key]) => key.startsWith(MCP_SESSION_PREFIX)).map(([key, entry]) => {
+      const origin = key.slice(MCP_SESSION_PREFIX.length);
+      return { origin, mcp: entry.value, cookie: values[cliSessionRef(origin)]?.value ?? null };
+    });
+  }
+
+  /** Compare-and-swap the complete profile under the existing cross-process credential mutex. */
+  replacePersonalProfile(origin: string, expected: PersonalProfile, next: PersonalProfile): boolean {
+    const keys = { cookie: cliSessionRef(origin), mcp: mcpSessionRef(origin) };
+    for (const value of [next.cookie, next.mcp]) {
+      if (value !== null && (value.trim() === "" || value.length > 16_384)) throw new Error("personal profile is invalid");
+    }
+    return withCredentialLock(this.path, () => {
+      const document = this.read();
+      if ((document.values[keys.cookie]?.value ?? null) !== expected.cookie || (document.values[keys.mcp]?.value ?? null) !== expected.mcp) return false;
+      for (const kind of ["cookie", "mcp"] as const) {
+        const key = keys[kind], value = next[kind];
+        if (value === null) delete document.values[key];
+        else document.values[key] = { value, generation: (document.values[key]?.generation ?? 0) + 1 };
+      }
+      this.writeDocument(document);
+      return true;
+    });
   }
 
   private writeDocument(document: CredentialDocument): void {

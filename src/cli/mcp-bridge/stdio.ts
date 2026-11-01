@@ -1,20 +1,23 @@
-// Newline-delimited JSON-RPC over stdio, forwarded to a remote VoxLoom inbound MCP endpoint.
-// This is a transport adapter only: the remote service still authorizes every operation, and the
-// personal credential never appears in output, errors, or arguments.
-
-const MAX_FRAME_BYTES = 8 * 1024 * 1024;
+// Bounded newline JSON-RPC transport. No retries: a lost tools/call response can mean an unknown outcome.
+const DEFAULT_BYTES = 8 * 1024 * 1024;
 const LOOPBACK = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
-const SAFE_CODE = /^[A-Za-z0-9_.:-]{1,120}$/u;
+const SAFE_CODES = new Set(["invalid_request", "not_found", "forbidden", "feature_disabled", "rate_limited", "revision_conflict", "confirmation_required", "scope_required", "unauthorized", "token_expired", "token_revoked"]);
+const RELOGIN_CODES = new Set(["unauthorized", "token_expired", "token_revoked", "invalid_token", "expired_token"]);
 
 export interface StdioBridgeOptions {
   server: string;
-  token: string;
+  /** Fixed credentials are only for low-level adapters/tests. Commands must supply resolveToken. */
+  token?: string;
+  resolveToken?: () => string | null | Promise<string | null>;
+  anonymous?: boolean;
   input: AsyncIterable<Uint8Array>;
   output: (line: string) => void;
   fetchImpl?: typeof fetch;
+  timeoutMs?: number;
+  maxResponseBytes?: number;
+  maxFrameBytes?: number;
 }
 
-/** Canonical origin of a remote VoxLoom service; a path is rejected rather than silently dropped. */
 export function canonicalBridgeServer(raw: string): string {
   let url: URL;
   try { url = new URL(raw.trim()); } catch { throw new Error("--server is not a valid address"); }
@@ -26,85 +29,144 @@ export function canonicalBridgeServer(raw: string): string {
   return url.origin;
 }
 
-const errorLine = (id: unknown, code: number, message: string): string =>
-  JSON.stringify({ jsonrpc: "2.0", id: id ?? null, error: { code, message } });
+const rpcError = (id: unknown, code: number, message: string, data?: unknown) =>
+  ({ jsonrpc: "2.0", id: id ?? null, error: { code, message, ...(data === undefined ? {} : { data }) } });
+const object = (value: unknown): Record<string, any> | null => typeof value === "object" && value !== null && !Array.isArray(value) ? value as Record<string, any> : null;
+const positive = (value: number | undefined, fallback: number): number => {
+  if (value === undefined) return fallback;
+  if (!Number.isSafeInteger(value) || value <= 0) throw new Error("bridge limits must be positive finite integers");
+  return value;
+};
 
 export async function runStdioBridge(options: StdioBridgeOptions): Promise<void> {
-  const server = canonicalBridgeServer(options.server);
-  const endpoint = `${server}/api/mcp/v1`;
-  const token = options.token.trim();
-  if (token === "") throw new Error("an MCP credential is required");
-  if (/[\r\n\0]/u.test(token)) throw new Error("the MCP credential is invalid");
-  const fetcher = options.fetchImpl ?? ((input, init) => fetch(input, init));
-  const emit = (line: string) => options.output(`${line}\n`);
-  const decoder = new TextDecoder();
-  let buffer = "";
+  const endpoint = `${canonicalBridgeServer(options.server)}/api/mcp/v1`;
+  const timeoutMs = positive(options.timeoutMs, 30_000);
+  const maxResponse = positive(options.maxResponseBytes, DEFAULT_BYTES), maxFrame = positive(options.maxFrameBytes, DEFAULT_BYTES);
+  if (options.anonymous && options.token !== undefined) throw new Error("anonymous bridge cannot use a token");
+  if (!options.anonymous && options.resolveToken === undefined && !options.token?.trim()) throw new Error("an MCP credential is required");
+  const used = new Set<string>();
+  if (options.token) used.add(options.token.trim());
+  const redact = (value: unknown): unknown => {
+    if (typeof value === "string") {
+      for (const secret of [...used].sort((a, b) => b.length - a.length)) value = (value as string).split(secret).join("[REDACTED]");
+      return value;
+    }
+    if (Array.isArray(value)) return value.map(redact);
+    const record = object(value);
+    return record === null ? value : Object.fromEntries(Object.entries(record).map(([key, item]) => [String(redact(key)), redact(item)]));
+  };
+  const emit = (value: unknown) => options.output(`${JSON.stringify(redact(value))}\n`);
+  const fetcher = options.fetchImpl ?? fetch;
 
   const send = async (raw: string): Promise<void> => {
-    let message: unknown;
-    try { message = JSON.parse(raw); } catch { emit(errorLine(null, -32700, "parse_error")); return; }
-    if (typeof message !== "object" || message === null || Array.isArray(message)
-      || (message as { jsonrpc?: unknown }).jsonrpc !== "2.0"
-      || typeof (message as { method?: unknown }).method !== "string") {
-      const id = typeof message === "object" && message !== null && !Array.isArray(message)
-        ? (message as { id?: unknown }).id : null;
-      emit(errorLine(id, -32600, "invalid_request"));
-      return;
-    }
-    const id = (message as { id?: unknown }).id;
-    const notification = id === undefined;
-    let response: Response;
-    try {
-      response = await fetcher(endpoint, {
-        method: "POST",
-        redirect: "error",
-        headers: { "content-type": "application/json", accept: "application/json", authorization: `Bearer ${token}` },
-        body: raw,
-      });
-    } catch {
-      // Transport detail may contain the endpoint or a credential-bearing URL; never pass it through.
-      if (!notification) emit(errorLine(id, -32000, "bridge_transport_error"));
-      return;
-    }
-    let text = "";
-    try { text = await response.text(); } catch { text = ""; }
-    if (notification) return;
-    if (!response.ok) {
-      let code = "bridge_upstream_error";
-      try {
-        const body = JSON.parse(text) as { code?: unknown; error?: { code?: unknown } };
-        const candidate = typeof body.code === "string" ? body.code : typeof body.error?.code === "string" ? body.error.code : null;
-        if (candidate !== null && SAFE_CODE.test(candidate)) code = candidate;
-      } catch { /* non-JSON upstream error */ }
-      emit(JSON.stringify({ jsonrpc: "2.0", id, error: { code: -32000, message: code, data: { http_status: response.status } } }));
-      return;
-    }
     let parsed: unknown;
-    try { parsed = JSON.parse(text); } catch { emit(errorLine(id, -32001, "invalid_upstream_response")); return; }
-    // Pass through only well-formed JSON-RPC responses; the upstream id must match this request.
-    const record = typeof parsed === "object" && parsed !== null && !Array.isArray(parsed) ? parsed as Record<string, unknown> : null;
-    if (record === null || record.jsonrpc !== "2.0" || record.id !== id || (!("result" in record) && !("error" in record))) {
-      emit(errorLine(id, -32001, "invalid_upstream_response"));
-      return;
+    try { parsed = JSON.parse(raw); } catch { emit(rpcError(null, -32700, "parse_error")); return; }
+    const message = object(parsed), id = message?.id;
+    if (message === null || message.jsonrpc !== "2.0" || typeof message.method !== "string"
+      || (id !== undefined && id !== null && typeof id !== "string" && typeof id !== "number")) {
+      emit(rpcError(null, -32600, "invalid_request")); return;
     }
-    emit(JSON.stringify(record));
+    const notification = id === undefined;
+    let token: string | null;
+    try {
+      token = options.anonymous ? null : (options.resolveToken === undefined ? options.token!.trim() : await options.resolveToken());
+      if (!options.anonymous && (!token || /[\r\n\0]/u.test(token))) throw new Error("invalid credential");
+      if (token) used.add(token);
+    } catch { if (!notification) emit(rpcError(id, -32000, "relogin_required")); return; }
+    // Public Agent discovery uses tools/call too. Only these read-only calls are allowed without a principal.
+    const discoveryCall = message.method === "tools/call" && ["server_info", "list_agents", "get_agent"].includes(object(message.params)?.name);
+    if (options.anonymous && !discoveryCall && !["initialize", "ping", "tools/list", "resources/list", "resources/templates/list", "prompts/list", "notifications/initialized"].includes(message.method)) {
+      if (!notification) emit(rpcError(id, -32000, "relogin_required")); return;
+    }
+    const controller = new AbortController();
+    let reader: Pick<ReadableStreamDefaultReader<Uint8Array>, "read" | "cancel" | "releaseLock"> | undefined;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let sent = false;
+    const transportFailure = (reason: string, code = -32000): void => {
+      if (notification) return;
+      const unknown = sent && message.method === "tools/call";
+      const key = object(object(message.params)?.arguments)?.idempotencyKey;
+      emit(rpcError(id, unknown ? -32000 : code, unknown ? "outcome_unknown" : reason, unknown
+        ? { reason, ...(typeof key === "string" ? { idempotencyKey: key } : {}), retry: "Do not automatically resubmit; inspect the outcome and retain the original idempotencyKey." } : undefined));
+    };
+    const deadline = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        reject(new Error("bridge_timeout")); controller.abort();
+        void reader?.cancel().catch(() => {});
+      }, timeoutMs);
+    });
+    let response: Response, text: string;
+    try {
+      [response, text] = await Promise.race([deadline, (async (): Promise<[Response, string]> => {
+        sent = true;
+        const response = await fetcher(endpoint, {
+          method: "POST", redirect: "error", signal: controller.signal,
+          headers: { "content-type": "application/json", accept: "application/json", ...(token ? { authorization: `Bearer ${token}` } : {}) }, body: raw,
+        });
+        // A test/custom fetch may ignore AbortSignal and resolve after the deadline.
+        if (controller.signal.aborted) { void response.body?.cancel().catch(() => {}); throw new Error("bridge_timeout"); }
+        if (response.body === null) return [response, ""];
+        const bodyReader = response.body.getReader();
+        reader = bodyReader;
+        const chunks: Uint8Array[] = []; let bytes = 0;
+        for (;;) {
+          const part = await bodyReader.read();
+          if (part.done) break;
+          bytes += part.value.byteLength;
+          if (bytes > maxResponse) throw new Error("response_too_large");
+          chunks.push(part.value);
+        }
+        bodyReader.releaseLock(); reader = undefined;
+        return [response, Buffer.concat(chunks, bytes).toString("utf8")];
+      })()]);
+    } catch (error) {
+      controller.abort(); void reader?.cancel().catch(() => {});
+      const reason = error instanceof Error && ["bridge_timeout", "response_too_large"].includes(error.message) ? error.message : "bridge_transport_error";
+      transportFailure(reason);
+      return;
+    } finally { clearTimeout(timer); }
+    if (notification) return;
+    let body: Record<string, any> | null = null;
+    try { body = object(JSON.parse(text)); } catch { /* handled below */ }
+    const candidate = typeof body?.code === "string" ? body.code : typeof body?.error?.code === "string" ? body.error.code : "";
+    if (!response.ok) {
+      const code = response.status === 401 || RELOGIN_CODES.has(candidate) ? "relogin_required" : SAFE_CODES.has(candidate) ? candidate : "bridge_upstream_error";
+      emit(rpcError(id, -32000, code, { http_status: response.status })); return;
+    }
+    if (body === null || body.jsonrpc !== "2.0" || body.id !== id || (!("result" in body) && !("error" in body))) {
+      transportFailure("invalid_upstream_response", -32001); return;
+    }
+    if ("error" in body) {
+      const error = object(body.error);
+      if (error === null) { transportFailure("invalid_upstream_response", -32001); return; }
+      const code = error.code;
+      error.code = Number.isInteger(code) && ([-32700, -32600, -32601, -32602, -32603].includes(code) || (code >= -32099 && code <= -32000)) ? code : -32000;
+      if (RELOGIN_CODES.has(candidate)) error.message = "relogin_required";
+    }
+    emit(body);
   };
 
-  for await (const chunk of options.input) {
-    buffer += decoder.decode(chunk, { stream: true });
-    if (buffer.length > MAX_FRAME_BYTES) {
-      emit(errorLine(null, -32002, "frame_too_large"));
-      buffer = "";
-      continue;
-    }
-    for (;;) {
-      const newline = buffer.indexOf("\n");
-      if (newline === -1) break;
-      const line = buffer.slice(0, newline).replace(/\r$/u, "");
-      buffer = buffer.slice(newline + 1);
+  let chunks: Uint8Array[] = [], bytes = 0, dropping = false;
+  const finish = async () => {
+    if (!dropping && bytes > 0) {
+      const line = Buffer.concat(chunks, bytes).toString("utf8").replace(/\r$/u, "");
       if (line.trim() !== "") await send(line);
     }
+    chunks = []; bytes = 0; dropping = false;
+  };
+  for await (const chunk of options.input) {
+    let offset = 0;
+    while (offset < chunk.byteLength) {
+      const newline = chunk.indexOf(10, offset), end = newline < 0 ? chunk.byteLength : newline;
+      if (!dropping) {
+        const length = end - offset;
+        if (bytes + length > maxFrame) {
+          chunks = []; bytes = 0; dropping = true; emit(rpcError(null, -32002, "frame_too_large"));
+        } else if (length > 0) { chunks.push(chunk.slice(offset, end)); bytes += length; }
+      }
+      if (newline < 0) break;
+      await finish(); offset = newline + 1;
+    }
   }
-  buffer += decoder.decode();
-  if (buffer.trim() !== "") await send(buffer.replace(/\r$/u, ""));
+  await finish();
 }

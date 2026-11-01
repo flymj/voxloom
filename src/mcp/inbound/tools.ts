@@ -1,4 +1,5 @@
 import type { PersonalAgentView, PersonalTaskView } from "../../accounts/personal-tools/http-contract.ts";
+import type { AgentDefinition } from "../../domain.ts";
 
 export const MCP_INBOUND_PROTOCOL_VERSION = "2024-11-05";
 export const MCP_INBOUND_SERVER_NAME = "voxloom-inbound-mcp";
@@ -40,16 +41,18 @@ export const MCP_TOOLS: McpToolSpec[] = [
   { name: "server_info", description: "VoxLoom capabilities, protocol version and the authenticated principal.", inputSchema: { type: "object", properties: {}, additionalProperties: false } },
   { name: "list_agents", description: "Agents the principal may use (own and group-granted), with callable facts.", inputSchema: { type: "object", properties: {}, additionalProperties: false } },
   { name: "get_agent", description: "One Agent by its stable reference.", inputSchema: { type: "object", properties: { ref: refProperty }, required: ["ref"], additionalProperties: false } },
-  { name: "create_agent", description: "Create an Agent. Omitted model uses the platform default shared model. idempotencyKey makes retries safe.", inputSchema: { type: "object", properties: {
+  { name: "create_agent", description: "Create an Agent. Omitted model uses the platform default shared model. idempotencyKey is required; reuse it only with the same configuration.", inputSchema: { type: "object", properties: {
     name: { type: "string", minLength: 1, maxLength: 120 }, model: { type: "string", minLength: 1, maxLength: 200 },
     instructions: { type: "string", minLength: 1, maxLength: 64000 }, idempotencyKey: { type: "string", minLength: 1, maxLength: 200 },
     access: { type: "string", enum: ["off", "registered", "public"] }, a2aPublished: { type: "boolean" },
-  }, required: ["name"], additionalProperties: false } },
+  }, required: ["name", "idempotencyKey"], additionalProperties: false } },
   { name: "update_agent", description: "Update name/model/instructions/access/publication with an expected revision. Never retries a conflict.", inputSchema: { type: "object", properties: {
     ref: refProperty, expectedRevision: { type: "integer", minimum: 1 }, name: { type: "string", minLength: 1, maxLength: 120 },
     model: { type: "string", minLength: 1, maxLength: 200 }, instructions: { type: "string", minLength: 1, maxLength: 64000 },
     access: { type: "string", enum: ["off", "registered", "public"] }, a2aPublished: { type: "boolean" },
     enabled: { type: "boolean", description: "Enable or disable the Agent; send alone, not with other changes." },
+    dryRun: { type: "boolean", description: "Preview configuration changes without applying them; not applicable to enabled." },
+    acknowledged: { type: "array", maxItems: 100, items: { type: "string", minLength: 1, maxLength: 200 }, description: "Change keys explicitly confirmed by the owner, never inferred by the executing Agent." },
   }, required: ["ref", "expectedRevision"], additionalProperties: false } },
   { name: "delete_agent", description: "Delete an Agent owned by the principal. expectedRevision is required.", inputSchema: { type: "object", properties: {
     ref: refProperty, expectedRevision: { type: "integer", minimum: 1 },
@@ -121,6 +124,23 @@ export function agentPayload(
   };
 }
 
+/** Management facts are returned only to the authenticated definition owner, including disabled Agents. */
+export function ownedAgentPayload(ownerAccountId: string, agent: AgentDefinition, detail = true): Record<string, unknown> {
+  return {
+    ref: agentRef({ ownerAccountId, agentId: agent.agentId }), ownerAccountId, agentId: agent.agentId,
+    revision: agent.revision, name: agent.displayName, access: agent.pzoneAccess, serviceProfile: agent.serviceProfile,
+    kind: agent.kind, enabled: agent.enabled,
+    callable: { submitTask: agent.enabled && agent.kind === "local", getTask: true, update: true,
+      ...(!agent.enabled ? { reason: "agent_disabled" } : {}) },
+    ...(detail ? { definition: {
+      instructions: agent.instructions, modelId: agent.modelId, serviceProfile: agent.serviceProfile,
+      skills: agent.skills, knowloomKbs: agent.knowloomKbs, mcpServers: agent.mcpServers,
+      workspaceDirectories: agent.workspaceDirectories, limits: agent.limits, continuousTask: agent.continuousTask,
+      a2aPublished: agent.a2aPublished,
+    } } : {}),
+  };
+}
+
 /** Owner-facing task summary: durable request facts and the visible result, never policy or internal digests. */
 export function taskPayload(view: PersonalTaskView): Record<string, unknown> {
   return {
@@ -128,6 +148,9 @@ export function taskPayload(view: PersonalTaskView): Record<string, unknown> {
     agent: { ref: agentRef(view.request.agent), ownerAccountId: view.request.agent.ownerAccountId, agentId: view.request.agent.agentId, revision: view.request.agent.revision },
     createdAt: view.request.createdAt, revokedAt: view.request.revokedAt, question: view.question, result: view.result, attention: view.attention,
     team: view.request.team ?? null,
+    approvals: view.approvals, selfApprovals: view.selfApprovals ?? [], mcpApprovals: view.mcpApprovals ?? [],
+    attentionSource: view.attentionSource ?? null, collaboration: view.collaboration ?? null,
+    cancellationRequested: view.request.revokedAt !== null && !["completed", "failed", "cancelled"].includes(view.status),
   };
 }
 

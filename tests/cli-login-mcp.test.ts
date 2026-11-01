@@ -60,7 +60,7 @@ test("voxloom login stores the session and the MCP credential in one profile", a
   expect(order).toEqual(["DELETE /api/auth/v1/tokens/t1", "POST /api/auth/v1/logout"]);
   expect(readMcpSession(p, ORIGIN)).toBeNull();
 
-  // A failed revocation keeps both local credentials instead of claiming success.
+  // A failed revocation clears local credentials and reports the remote uncertainty.
   await runLogin(["--server", ORIGIN, "--username", "alice", "--password-stdin"], {
     paths: p, json: true, stdin: async () => "Account-password-123\n", fetch: fetchImpl as never,
   });
@@ -70,8 +70,9 @@ test("voxloom login stores the session and the MCP credential in one profile", a
   };
   const failed = await runMy(["logout", "--server", ORIGIN], { paths: p, json: true, fetch: failingFetch as never });
   expect(failed.code).toBe(1);
-  expect(failed.stderr).toContain("MCP 凭据吊销失败");
-  expect(readMcpSession(p, ORIGIN)).not.toBeNull();
+  expect(failed.stderr).toContain("吊销未确认");
+  expect(JSON.parse(failed.stdout)).toMatchObject({ loggedOut: true, revoked: false, remoteConfirmed: false });
+  expect(readMcpSession(p, ORIGIN)).toBeNull();
 });
 
 test("voxloom mcp serve forwards with the saved profile and never prints it", async () => {
@@ -87,7 +88,7 @@ test("voxloom mcp serve forwards with the saved profile and never prints it", as
     stdin: inputOf(['{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}']),
     stdout: line => output.push(line),
     fetchImpl: fetchImpl as never,
-    environment: { VOXLOOM_MCP_TOKEN: MCP_TOKEN },
+    environment: { VOXLOOM_MCP_TOKEN: MCP_TOKEN, VOXLOOM_MCP_ORIGIN: ORIGIN },
   });
   expect(JSON.parse(output.join(""))).toMatchObject({ id: 1, result: { tools: [{ name: "list_agents" }] } });
   expect(output.join("")).not.toContain(MCP_TOKEN);

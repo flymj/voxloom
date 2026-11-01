@@ -1104,6 +1104,47 @@ test("default model resolution uses only the configured shared default and skips
   expect(resolveDefaultModel(platform.root, catalog)).toBeNull();
 });
 
+test("default resolution obeys the managed provider and model mapping instead of colliding private entries", () => {
+  const platform = fixture();
+  writeProvisionsRoot(platform.root, withDefaultModel(withProviderProvision(readProvisionsRoot(platform.root), provider), {
+    providerId: provider.providerId, model: "gpt-4o",
+  }));
+  writeProvisionsStateRoot(platform.root, {
+    digest: "fixture", appliedAt: "fixture", errors: [], channels: {},
+    providers: { [provider.providerId]: {
+      digest: "fixture", models: ["gpt-4o"], runtimeProviderId: "voxloom-shared-alias", modelIds: { "gpt-4o": "managed-model" },
+    } },
+  });
+  const catalog = {
+    "private-model": { provider: provider.providerId, upstream_model: "gpt-4o" },
+    "unmanaged-duplicate": { provider: "voxloom-shared-alias", upstream_model: "gpt-4o" },
+    "managed-model": { provider: "voxloom-shared-alias", upstream_model: "gpt-4o" },
+  };
+  expect(resolveDefaultModel(platform.root, catalog)?.modelId).toBe("managed-model");
+  const { "managed-model": _removed, ...withoutManaged } = catalog;
+  expect(resolveDefaultModel(platform.root, withoutManaged)).toBeNull();
+  expect(resolveDefaultModel(platform.root, { ...catalog, "managed-model": { provider: "private", upstream_model: "gpt-4o" } })).toBeNull();
+});
+
+test("a distributed default without applied state never selects a colliding private model", () => {
+  const platform = fixture(), tenant = fixture();
+  writeProvisionsRoot(platform.root, withDefaultModel(withProviderProvision(readProvisionsRoot(platform.root), provider), {
+    providerId: provider.providerId, model: "gpt-4o",
+  }));
+  distributeProvisions(platform.root, tenant.root);
+  expect(resolveDefaultModel(tenant.root, { private: { provider: provider.providerId, model: "gpt-4o" } })).toBeNull();
+});
+
+test("default resolution refuses unreadable managed state instead of falling back to a private provider", () => {
+  const platform = fixture();
+  writeProvisionsRoot(platform.root, withDefaultModel(withProviderProvision(readProvisionsRoot(platform.root), provider), {
+    providerId: provider.providerId, model: "gpt-4o",
+  }));
+  writeProvisionsStateRoot(platform.root, { digest: "fixture", appliedAt: "fixture", errors: [], channels: {}, providers: {} });
+  writeFileSync(join(platform.root, "provisions-state.json"), "broken");
+  expect(resolveDefaultModel(platform.root, { "private-model": { provider: provider.providerId, model: "gpt-4o" } })).toBeNull();
+});
+
 test("provisions CLI sets and clears the default shared model", async () => {
   const platform = fixture();
   const added = await runCli([

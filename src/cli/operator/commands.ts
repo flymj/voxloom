@@ -345,22 +345,24 @@ async function groups(args: readonly string[], server: string | undefined, conte
     return success(context.json ? value : `已创建群组 ${String(value.id ?? "")}：${String(value.name ?? body.name)}`, context.json);
   }
   if (action === "members") {
-    const options = parseOptions(tail, ["--group", "--users"]);
+    const options = parseOptions(tail, ["--group", "--users"], [], ["--users"]);
     const groupId = required(options, "--group");
-    const userIds = parseList(required(options, "--users"));
-    if (userIds.length === 0) throw new Error("--users 至少包含一个账号 ID");
+    const users = options.values.get("--users");
+    if (users === undefined) throw new Error('需要 --users；传空字符串 "" 可清空全部成员');
+    const userIds = parseList(users);
     const value = await clientFor(context, server).request<Record<string, unknown>>("PUT", `/api/admin/v1/groups/${encodeURIComponent(groupId)}/members`, { body: { userIds } });
     return success(context.json ? value : `群组 ${groupId} 现有 ${userIds.length} 名成员`, context.json);
   }
   if (action === "agents") {
-    const options = parseOptions(tail, ["--group", "--agents"]);
+    const options = parseOptions(tail, ["--group", "--agents"], [], ["--agents"]);
     const groupId = required(options, "--group");
-    const agents = parseList(required(options, "--agents")).map((ref) => {
+    const refs = options.values.get("--agents");
+    if (refs === undefined) throw new Error('需要 --agents；传空字符串 "" 可清空全部 Agent 授权');
+    const agents = parseList(refs).map((ref) => {
       const slash = ref.indexOf("/");
       if (slash <= 0 || slash === ref.length - 1) throw new Error(`Agent 引用必须是 ownerAccountId/agentId：${ref}`);
       return { ownerAccountId: ref.slice(0, slash), agentId: ref.slice(slash + 1) };
     });
-    if (agents.length === 0) throw new Error("--agents 至少包含一个 Agent 引用");
     const value = await clientFor(context, server).request<Record<string, unknown>>("PUT", `/api/admin/v1/groups/${encodeURIComponent(groupId)}/agents`, { body: { agents } });
     return success(context.json ? value : `群组 ${groupId} 现可使用 ${agents.length} 个 Agent`, context.json);
   }

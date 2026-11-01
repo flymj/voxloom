@@ -1,7 +1,7 @@
 // The host (Aerie TUI) spawns this exact command. This test runs the shipped entry point as a child process,
 // with a saved login profile and a real HTTP peer, so argument parsing and stdio framing are covered too.
 import { afterEach, expect, test } from "bun:test";
-import { mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { resolvePaths } from "../src/config/paths.ts";
@@ -31,6 +31,7 @@ test("voxloom mcp serve runs from the shipped entry point and speaks newline-del
   const paths = resolvePaths(root);
   const origin = `http://127.0.0.1:${upstream.port}`;
   writeMcpSession(paths, origin, { token: TOKEN, accountId: "user-1" });
+  const before = readdirSync(paths.root).sort();
 
   const child = Bun.spawn([process.execPath, "src/main.ts", "--data-dir", paths.root, "mcp", "serve", "--server", origin], {
     cwd: join(import.meta.dir, ".."),
@@ -56,4 +57,6 @@ test("voxloom mcp serve runs from the shipped entry point and speaks newline-del
   expect(response).toMatchObject({ jsonrpc: "2.0", id: 1, result: { tools: [{ name: "list_agents" }] } });
   expect(seen).toEqual([{ authorization: `Bearer ${TOKEN}`, body: { jsonrpc: "2.0", id: 1, method: "tools/list", params: {} } }]);
   expect(buffer).not.toContain(TOKEN);
+  expect(existsSync(paths.registryDb)).toBe(false);
+  expect(readdirSync(paths.root).sort()).toEqual(before);
 }, 20_000);

@@ -48,6 +48,7 @@ export class MyClient {
   ) {}
 
   get origin(): string { return this.session.origin; }
+  get accountId(): string { return this.session.accountId; }
 
   async request<T = unknown>(method: string, path: string, options: MyRequestOptions = {}): Promise<T> {
     const query = options.query === undefined ? "" : `?${new URLSearchParams(options.query).toString()}`;

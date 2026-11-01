@@ -9,7 +9,7 @@ import { runMy } from "../src/cli/my/commands.ts";
 import { canonicalOrigin } from "../src/cli/my/session.ts";
 import { CredentialStore } from "../src/secrets/credential-store.ts";
 import { resolvePaths } from "../src/config/paths.ts";
-import { writeSharedProvisionsRoot } from "../src/config/provisions.ts";
+import { writeProvisionsStateRoot, writeSharedProvisionsRoot } from "../src/config/provisions.ts";
 import { Registry } from "../src/storage/registry.ts";
 import { GRANT_PLATFORM_HOST_ID } from "../src/grants/model.ts";
 import { GrantStore } from "../src/grants/store.ts";
@@ -126,7 +126,7 @@ test("login with --password-stdin stores a 0600 session without leaking the cook
   expect(revoked.status).toBe(401);
 });
 
-test("status reports an expired session and keeps the credential; logout with an unreachable server keeps it", async () => {
+test("status reports an expired session; unreachable logout clears locally without claiming remote revocation", async () => {
   const { f, paths, my, login } = await cli();
   await login();
   const sessionsBefore = readFileSync(paths.credentialsFile, "utf8");
@@ -136,13 +136,12 @@ test("status reports an expired session and keeps the credential; logout with an
   const status = await my(["status"]);
   expect(status.stdout).toContain("已过期或失效");
   expect(readFileSync(paths.credentialsFile, "utf8")).toBe(sessionsBefore);
-  const unreachable = await runMy(["logout"], { paths, json: false, fetch: async () => { throw new Error("connection refused"); } });
+  const unreachable = await runMy(["logout"], { paths, json: true, fetch: async () => { throw new Error("connection refused"); } });
   expect(unreachable.code).toBe(1);
-  expect(unreachable.stderr).toContain("注销未完成，凭据已保留");
-  expect(readFileSync(paths.credentialsFile, "utf8")).toBe(sessionsBefore);
-  // A 401 on logout means the server already dropped the session: the credential is deleted.
-  expect((await my(["logout"])).code).toBe(0);
+  expect(unreachable.stderr).toContain("本地已退出");
+  expect(JSON.parse(unreachable.stdout)).toMatchObject({ loggedOut: true, revoked: false, remoteConfirmed: false });
   expect(readFileSync(paths.credentialsFile, "utf8")).not.toContain(stored.secret);
+  expect((await my(["logout"])).stderr).toContain("尚未登录");
 });
 
 test("team add, list, export, apply round-trip, dry-run, enable/disable and stale delete", async () => {
@@ -241,10 +240,10 @@ test("confirmation_required exits 3 with --ack keys; redirects are refused; task
   const rejectedOrigin = await runMy(["team", "list"], { paths, json: false, fetch: fake(() => respond(403, { code: "origin_rejected", message: "x" })) });
   expect(rejectedOrigin.stderr).toContain("canonical origin");
 
-  // Tasks: the revision is read once from GET :id when not given; the decision/reply bodies match the personal routes.
+  // Task and approval revisions are independently read from GET :id when not supplied.
   calls.length = 0;
   const task = crypto.randomUUID(), approval = crypto.randomUUID();
-  const taskFetch = fake((method) => method === "GET" ? respond(200, { taskId: task, state: "running", request: { revision: 7 } }) : method === "POST" && calls.at(-1)!.url.endsWith("/cancel") ? respond(204) : respond(200, { taskId: task, state: "running", request: { revision: 8 } }));
+  const taskFetch = fake((method) => method === "GET" ? respond(200, { taskId: task, state: "running", request: { revision: 7 }, approvals: [{ approvalId: approval, revision: 3, state: "pending" }] }) : method === "POST" && calls.at(-1)!.url.endsWith("/cancel") ? respond(204) : respond(200, { taskId: task, state: "running", request: { revision: 8 } }));
   const base = `/api/auth/v1/personal-tasks/${task}`;
   expect((await runMy(["task", "show", "--task", task], { paths, json: false, fetch: taskFetch })).stdout).toContain("running");
   await runMy(["task", "reply", "--task", task, "--input", "继续"], { paths, json: false, fetch: taskFetch });
@@ -252,7 +251,7 @@ test("confirmation_required exits 3 with --ack keys; redirects are refused; task
   await runMy(["task", "approve", "--task", task, "--approval", approval, "--expected-revision", "9"], { paths, json: false, fetch: taskFetch });
   expect(calls.at(-1)).toMatchObject({ method: "POST", url: `${base}/approvals/${approval}`, body: { expectedRevision: 9, decision: "approve" } });
   await runMy(["task", "reject", "--task", task, "--approval", approval], { paths, json: false, fetch: taskFetch });
-  expect(calls.at(-1)!.body).toMatchObject({ expectedRevision: 7, decision: "reject" });
+  expect(calls.at(-1)!.body).toMatchObject({ expectedRevision: 3, decision: "reject" });
   expect((await runMy(["task", "cancel", "--task", task], { paths, json: false, fetch: taskFetch })).code).toBe(0);
   expect(calls.at(-1)).toMatchObject({ method: "POST", url: `${base}/cancel`, body: {} });
   // A real service answers an unknown task with a clean error.
@@ -564,6 +563,13 @@ test("agent create resolves the platform default shared model, and an unavailabl
     writeSharedProvisionsRoot(leaf.root, {
       schemaVersion: 1, revision: 2, providers, channels: [], knowledge: [], defaultModel,
     });
+    writeProvisionsStateRoot(leaf.root, {
+      digest: "fixture", appliedAt: "fixture", errors: [], channels: {},
+      providers: Object.fromEntries(providers.map(provider => [provider.providerId, {
+        digest: "fixture", models: provider.models, runtimeProviderId: provider.providerId,
+        modelIds: Object.fromEntries(provider.models.map(model => [model, `${provider.providerId}:${model}`])),
+      }])),
+    });
   };
   leaf.models.catalog["shared:gpt-x"] = { provider: "shared", model: "gpt-x" };
   leaf.models.catalog["newest:new-model"] = { provider: "newest", model: "new-model" };
@@ -765,6 +771,40 @@ test("task events and watch page the event log, stop on terminal state and expla
   expect(timedOut.stdout).toContain("--max-seconds 0");
   // Watching never cancels: no request outside GET may be made.
   expect(calls.every((call) => !call.url.endsWith("/cancel"))).toBe(true);
+});
+
+test("plain task show renders the result, question, approval identity and cancellation progress", async () => {
+  const { paths, login } = await cli();
+  await login();
+  const taskId = crypto.randomUUID(), approvalId = crypto.randomUUID();
+  const show = (value: unknown) => runMy(["task", "show", "--task", taskId], { paths, json: false, fetch: async () => Response.json(value) });
+  const done = await show({ request: { requestId: taskId, revision: 2, revokedAt: null }, status: "completed", result: { text: "Review result" } });
+  expect(done.stdout).toContain(taskId);
+  expect(done.stdout).toContain("Review result");
+  const waiting = await show({ request: { requestId: taskId, revision: 3, revokedAt: null }, status: "waiting_for_input", question: "Which project?" });
+  expect(waiting.stdout).toContain("Which project?");
+  const confirm = await show({ request: { requestId: taskId, revision: 9, revokedAt: null }, status: "waiting_for_approval", mcpApprovals: [{ approvalId, revision: 3, state: "pending", serverId: "docs", tool: "publish" }] });
+  expect(confirm.stdout).toContain(approvalId);
+  expect(confirm.stdout).toContain("revision 3");
+  const cancelling = await show({ request: { requestId: taskId, revision: 10, revokedAt: 100 }, status: "running" });
+  expect(cancelling.stdout).toContain("取消处理中");
+});
+
+for (const collection of ["approvals", "selfApprovals", "mcpApprovals"]) test(`task approval uses the selected ${collection} revision, never the task revision`, async () => {
+  const { paths, login } = await cli();
+  await login();
+  const taskId = crypto.randomUUID(), approvalId = crypto.randomUUID();
+  const sent: unknown[] = [];
+  const result = await runMy(["task", "approve", "--task", taskId, "--approval", approvalId], {
+    paths, json: true,
+    fetch: async (_url, init) => {
+      if (init.method === "GET") return Response.json({ request: { requestId: taskId, revision: 20 }, [collection]: [{ approvalId, revision: 3, state: "pending" }] });
+      sent.push(JSON.parse(String(init.body)));
+      return Response.json({ request: { requestId: taskId, revision: 21 } });
+    },
+  });
+  expect(result.code).toBe(0);
+  expect(sent).toEqual([{ expectedRevision: 3, decision: "approve" }]);
 });
 
 test("my task commands fail cleanly on stderr and print only JSON on stdout in JSON mode", async () => {

@@ -19,7 +19,7 @@ export interface McpInboundOptions {
    * Parent only: hand a tenant-Agent write to the account's worker. The callback must replace the user's bearer with the
    * worker token and send `x-voxloom-mcp-principal`; returning null falls back to local execution.
    */
-  forwardTenantTool?(input: { request: Request; text: string; principal: McpPrincipal }): Promise<Response | null>;
+  forwardTenantTool?(input: { request: Request; text: string; principal: McpPrincipal; name: string; args: Record<string, unknown> }): Promise<Response | ToolOutcome | null>;
   /**
    * Parent only: a platform-level refusal checked before forwarding (for example a group grant the tenant cannot see).
    */
@@ -128,8 +128,9 @@ export class McpInboundHttp {
           return rpcResult(id, { content: [{ type: "text", text: JSON.stringify(refused.payload) }], isError: true });
         }
         if (this.options.forwardTenantTool !== undefined) {
-          const forwarded = await this.options.forwardTenantTool({ request, text, principal: auth.principal });
-          if (forwarded !== null) return forwarded;
+          const forwarded = await this.options.forwardTenantTool({ request, text, principal: auth.principal, name, args });
+          if (forwarded instanceof Response) return forwarded;
+          if (forwarded !== null) return rpcResult(id, { content: [{ type: "text", text: JSON.stringify(forwarded.payload) }], isError: forwarded.isError });
         }
       }
       const outcome = await this.options.execute(auth.principal, name, args);

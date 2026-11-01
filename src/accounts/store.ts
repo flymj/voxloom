@@ -141,6 +141,7 @@ CREATE TABLE IF NOT EXISTS mcp_tool_idempotency (
   tool TEXT NOT NULL CHECK (length(tool) BETWEEN 1 AND 80),
   idem_key TEXT NOT NULL CHECK (length(idem_key) BETWEEN 1 AND 200),
   response_json TEXT NOT NULL DEFAULT '{}' CHECK (json_valid(response_json)),
+  request_digest TEXT,
   created_at INTEGER NOT NULL CHECK (typeof(created_at) = 'integer' AND created_at BETWEEN 0 AND 9007199254740991),
   PRIMARY KEY (principal, tool, idem_key)
 );
@@ -879,7 +880,33 @@ export class AccountStore {
     });
   }
 
-  /** Idempotency record of one MCP tool call; null when the key was never used. */
+  /**
+   * Compose a synchronous tenant Registry write and its MCP receipt on this SAME Database connection.
+   * Nested Registry transactions use savepoints; any failure must escape this callback to roll everything back.
+   * No await or external asynchronous side effects are allowed in the callback.
+   */
+  mcpIdempotencyTransaction<T>(operation: () => T & (T extends PromiseLike<unknown> ? never : unknown)): T {
+    return this.db.transaction(() => {
+      // Additive, lazy migration: old receipts retain NULL (unknown request), never a guessed digest.
+      // Do not migrate in the constructor: read-only cross-tenant AccountStores must remain read-only.
+      const columns = this.db.query("PRAGMA table_info(mcp_tool_idempotency)").all() as Array<{ name: string }>;
+      if (!columns.some(column => column.name === "request_digest")) {
+        this.db.exec("ALTER TABLE mcp_tool_idempotency ADD COLUMN request_digest TEXT");
+      }
+      return operation();
+    }).immediate();
+  }
+
+  /** Request identity and receipt; NULL digest means historical contents cannot be verified. */
+  mcpIdempotencyRecord(principal: string, tool: string, key: string): { requestDigest: string | null; response: unknown } | null {
+    return this.mcpIdempotencyTransaction(() => guarded(() => {
+      const row = this.db.query("SELECT request_digest,response_json FROM mcp_tool_idempotency WHERE principal=? AND tool=? AND idem_key=?")
+        .get(identifier(principal), idempotencyTool(tool), idempotencyKey(key)) as { request_digest: string | null; response_json: string } | null;
+      return row === null ? null : { requestDigest: row.request_digest, response: JSON.parse(row.response_json) as unknown };
+    }));
+  }
+
+  /** Raw receipt for legacy callers; not proof that a request matches (use mcpIdempotencyRecord). */
   mcpIdempotency(principal: string, tool: string, key: string): unknown | null {
     return guarded(() => {
       const row = this.db.query("SELECT response_json FROM mcp_tool_idempotency WHERE principal=? AND tool=? AND idem_key=?")
@@ -888,23 +915,16 @@ export class AccountStore {
     });
   }
 
-  /**
-   * Claims a key before the side effect. False means another live attempt owns it. A hollow claim whose process
-   * died before completing or releasing is reclaimed after five minutes so a lost response never blocks retries.
-   */
-  claimMcpIdempotency(principal: string, tool: string, key: string, now = Date.now()): boolean {
+  /** Claims a never-used key. Age is never evidence that a prior attempt had no side effect. */
+  claimMcpIdempotency(principal: string, tool: string, key: string, now = Date.now(), requestDigest: string | null = null): boolean {
     return guarded(() => {
       const owner = identifier(principal), name = idempotencyTool(tool), idem = idempotencyKey(key), at = timestamp(now);
-      return this.db.transaction(() => {
-        // Completed results are only needed for retry windows; hollow claims older than five minutes are abandoned.
-        this.db.query("DELETE FROM mcp_tool_idempotency WHERE created_at<?").run(Math.max(0, at - 30 * 86_400_000));
-        this.db.query(`DELETE FROM mcp_tool_idempotency
-          WHERE principal=? AND tool=? AND idem_key=? AND response_json='{}' AND created_at<?`)
-          .run(owner, name, idem, Math.max(0, at - 5 * 60_000));
-        const result = this.db.query(`INSERT OR IGNORE INTO mcp_tool_idempotency(principal,tool,idem_key,response_json,created_at)
-          VALUES(?,?,?,'{}',?)`).run(owner, name, idem, at);
+      if (requestDigest !== null && !/^[a-f0-9]{64}$/u.test(requestDigest)) throw new AccountError("INVALID_INPUT");
+      return this.mcpIdempotencyTransaction(() => {
+        const result = this.db.query(`INSERT INTO mcp_tool_idempotency(principal,tool,idem_key,response_json,created_at,request_digest)
+          VALUES(?,?,?,'{}',?,?) ON CONFLICT(principal,tool,idem_key) DO NOTHING`).run(owner, name, idem, at, requestDigest);
         return result.changes === 1;
-      }).immediate();
+      });
     });
   }
 
@@ -914,14 +934,6 @@ export class AccountStore {
       const result = this.db.query("UPDATE mcp_tool_idempotency SET response_json=? WHERE principal=? AND tool=? AND idem_key=?")
         .run(JSON.stringify(response), identifier(principal), idempotencyTool(tool), idempotencyKey(key));
       if (result.changes !== 1) throw new AccountError("INVALID_INPUT");
-    });
-  }
-
-  /** Releases a claim after the side effect failed; a retry may then create instead of seeing a hollow response. */
-  releaseMcpIdempotency(principal: string, tool: string, key: string): void {
-    guarded(() => {
-      this.db.query("DELETE FROM mcp_tool_idempotency WHERE principal=? AND tool=? AND idem_key=?")
-        .run(identifier(principal), idempotencyTool(tool), idempotencyKey(key));
     });
   }
 

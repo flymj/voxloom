@@ -236,10 +236,12 @@ const HELP = `Usage:
   voxloom [--data-dir PATH] serve [--workbench-port N] [--workbench-host ADDR] [--public-origin ORIGIN]
   voxloom [--data-dir PATH] tick [--until-idle] [--max-jobs N] [--json]
   voxloom [--data-dir PATH] trial check [--shell-env] [--json]  # read-only single-user trial preflight (uses the Console's own config; --shell-env forces the shell env); exit 0 only when ready
-  voxloom login --server URL --username USER [--password-stdin]  # one personal profile for the CLI and MCP hosts: session + MCP credential; "voxloom my login" remains an alias
-  voxloom my login --server URL --username USER [--password-stdin]  # "my" = signed-in personal commands against a running service (separate from the local --data-dir admin commands); the session cookie is stored under the data dir
-  voxloom mcp serve [--server URL]  # stdio MCP bridge (JSON-RPC over stdin/stdout) that authenticates with the saved "voxloom login" profile; never starts a local VoxLoom
-  voxloom my status|logout [--server URL] [--json]
+  voxloom login --server URL --username USER [--password-stdin]  # same complete flow as "my login": one active personal identity/origin, cookie + MCP; failure exits nonzero
+  voxloom my login --server URL --username USER [--password-stdin]  # signed-in personal commands against a running service; same profile as top-level login
+  voxloom mcp serve [--server URL] [--account ID]  # stdio bridge; rechecks the bound profile on every request, never starts local VoxLoom; explicit VOXLOOM_MCP_TOKEN requires matching VOXLOOM_MCP_ORIGIN and cannot combine with --account
+  voxloom mcp serve --server URL --anonymous  # discovery only, no profile/env identity fallback; conflicts with --account or an explicit token
+  voxloom [--data-dir PATH] mcp profiles [--json]  # read-only local discovery: {profiles:[{origin,accountId,username?}]}; no tokens, registry or business-directory creation
+  voxloom my status|logout [--server URL] [--json]  # logout clears locally even offline; warns/nonzero if remote revocation is unconfirmed
   voxloom my team list|show --team ID|add --coordinator ID --member ID [--member ID ...] [--name NAME]|export --team ID|apply --file team.json [--team ID] [--expected-revision N] [--dry-run] [--ack KEY]|enable|disable|delete --team ID [--expected-revision N]
   voxloom my team check --team ID|preview --team ID [--revision N]|run --team ID --input TEXT [--expected-revision N] [--idempotency-key KEY]|runs --team ID [--limit N]|limits  # check exits 1 unless the team is ready
   voxloom my models list [--json]  # sanitized model catalog for this account (same data as the MCP list_models tool)
@@ -3196,6 +3198,13 @@ export async function runCli(
       const { pluginCommand } = await import("./plugins/cli.ts");
       return await pluginCommand(invocation.paths, args, invocation.json);
     }
+    if (command === "mcp" && (args[0] === "serve" || args[0] === "profiles")) {
+      // Credential-only host entry points must precede Registry and business-directory creation.
+      const { runMcpServe, runMcpProfiles } = await import("./cli/mcp-bridge/command.ts");
+      return args[0] === "serve"
+        ? await runMcpServe(args.slice(1), { paths: invocation.paths })
+        : runMcpProfiles(args.slice(1), { paths: invocation.paths, json: invocation.json });
+    }
     if (command === "my") {
       // Signed-in personal commands: talk to a running service, keep the session under the data dir. Creates the root itself (0700).
       const { runMy } = await import("./cli/my/commands.ts");
@@ -3443,11 +3452,6 @@ export async function runCli(
         try { return await grantCommand(new GrantAdminService(grants, registry, skillGrantLevelsAt(invocation.paths.root)), args, invocation.json); } finally { grants.close(); }
       }
       if (command === "mcp") {
-        if (args[0] === "serve") {
-          // Stdio bridge for hosts that should reuse `voxloom login` instead of storing another token.
-          const { runMcpServe } = await import("./cli/mcp-bridge/command.ts");
-          return await runMcpServe(args.slice(1), { paths: invocation.paths });
-        }
         return await (await import("./mcp/cli.ts")).mcpCommand(invocation.paths, credentials, args, invocation.json);
       }
       if (command === "knowledge" && args[0] === "source") {

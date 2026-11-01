@@ -152,20 +152,12 @@ test("operator provisions writes: add-provider, share, default-model gap and rem
   expect(JSON.parse(sharedOne.stdout).revision).toBe(first.revision + 2);
   expect(JSON.parse(sharedOne.stdout).providers[0].sharedModels).toEqual(["gpt-a"]);
 
-  // The service has no default-model route yet: report the gap instead of faking success.
   const preset = await op(["provisions", "set-default-model", "--provider", "team-openai", "--model", "gpt-a"], { json: true });
-  if (preset.code === 0) {
-    expect(JSON.parse(preset.stdout).defaultModel).toEqual({ providerId: "team-openai", model: "gpt-a" });
-  } else {
-    expect(JSON.parse(preset.stderr)).toMatchObject({ code: "server_gap" });
-    expect(preset.stderr).toContain("default-model");
-  }
+  expect(preset.code).toBe(0);
+  expect(JSON.parse(preset.stdout).defaultModel).toEqual({ providerId: "team-openai", model: "gpt-a" });
   const cleared = await op(["provisions", "clear-default-model"], { json: true });
-  if (cleared.code === 0) {
-    expect(JSON.parse(cleared.stdout).defaultModel).toBeNull();
-  } else {
-    expect(JSON.parse(cleared.stderr)).toMatchObject({ code: "server_gap" });
-  }
+  expect(cleared.code).toBe(0);
+  expect(JSON.parse(cleared.stdout).defaultModel).toBeNull();
 
   const removed = await op(["provisions", "remove-provider", "--provider", "team-openai"], { json: true });
   expect(removed.code).toBe(0);
@@ -260,4 +252,13 @@ test("operator groups create a group, set members and grant an Agent", async () 
   expect(show.agents[0]).toMatchObject({ ownerAccountId: PLATFORM_CHAT_OWNER_ID, agentId: agent.agentId });
   const listed = await op(["groups", "list"]);
   expect(listed.stdout).toContain("Reviewers");
+  const clearAgents = await op(["groups", "agents", "--group", created.groupId, "--agents", "", "--json"]);
+  expect(clearAgents.code).toBe(0);
+  const clearMembers = await op(["groups", "members", "--group", created.groupId, "--users", "", "--json"]);
+  expect(clearMembers.code).toBe(0);
+  const empty = JSON.parse((await op(["groups", "show", "--group", created.groupId, "--json"])).stdout);
+  expect(empty.agents).toEqual([]);
+  expect(empty.memberIds).toEqual([]);
+  expect((await op(["groups", "agents", "--group", created.groupId])).code).not.toBe(0);
+  expect((await op(["groups", "members", "--group", created.groupId])).code).not.toBe(0);
 });

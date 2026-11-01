@@ -498,6 +498,27 @@ function readProvisionView(root: string): VoxLoomProvisions | SharedVoxLoomProvi
   }
 }
 
+/** Resolve only the managed mapping; a same-named private provider or model is never a fallback. */
+export function resolveProvisionedModelId(
+  choice: DefaultModelProvision,
+  catalog: Readonly<Record<string, unknown>>,
+  managed?: ProvisionsState["providers"][string],
+): string | null {
+  if (managed !== undefined && !managed.models.includes(choice.model)) return null;
+  const providerId = managed?.runtimeProviderId ?? choice.providerId;
+  const pinned = managed?.modelIds?.[choice.model];
+  if (managed?.modelIds !== undefined && pinned === undefined) return null;
+  const candidates = Object.entries(catalog).filter(([id, raw]) => {
+    if (pinned !== undefined && id !== pinned) return false;
+    if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return false;
+    const entry = raw as Record<string, unknown>;
+    const provider = typeof entry.provider === "string" ? entry.provider : entry.provider_id;
+    const upstream = typeof entry.model === "string" ? entry.model : entry.upstream_model;
+    return provider === providerId && upstream === choice.model;
+  });
+  return candidates.length === 1 ? candidates[0]![0] : null;
+}
+
 /**
  * Resolves the effective default model to the Runtime catalog ID an Agent's
  * `modelId` must carry. Returns null instead of guessing when the shared
@@ -509,28 +530,23 @@ export function resolveDefaultModel(
   catalog: Readonly<Record<string, unknown>>,
 ): (DefaultModelProvision & { modelId: string }) | null {
   let choice: DefaultModelProvision | null;
+  let requiresManaged = false;
   try {
-    choice = effectiveDefaultModel(readProvisionView(root));
+    const view = readProvisionView(root);
+    choice = effectiveDefaultModel(view);
+    requiresManaged = view.providers.some(provider => provider.providerId === choice?.providerId && !("baseUrl" in provider));
   } catch {
     return null;
   }
   if (choice === null) return null;
-  let runtimeProviderId = choice.providerId;
   try {
     const state = readProvisionsStateRoot(root);
-    runtimeProviderId = state?.providers[choice.providerId]?.runtimeProviderId ?? choice.providerId;
-  } catch { /* unreadable state: try the provision provider ID */ }
-  for (const [modelId, raw] of Object.entries(catalog)) {
-    if (typeof raw !== "object" || raw === null || Array.isArray(raw)) continue;
-    const entry = raw as Record<string, unknown>;
-    const provider = typeof entry.provider === "string" ? entry.provider : entry.provider_id;
-    const upstream = typeof entry.model === "string" ? entry.model : entry.upstream_model;
-    if (typeof provider !== "string" || upstream !== choice.model) continue;
-    if (provider === runtimeProviderId || provider === choice.providerId) {
-      return { ...choice, modelId };
-    }
-  }
-  return null;
+    if (state === null && (requiresManaged || existsSync(join(root, PROVISIONS_STATE_FILE)))) return null;
+    const managed = state?.providers[choice.providerId];
+    if (state !== null && managed === undefined) return null;
+    const modelId = resolveProvisionedModelId(choice, catalog, managed);
+    return modelId === null ? null : { ...choice, modelId };
+  } catch { return null; }
 }
 
 export function entryDigest(value: unknown): string {

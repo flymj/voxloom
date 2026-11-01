@@ -2,7 +2,7 @@
 // RuntimeHost. Only the model is scripted. The endpoint authenticates personal `mcp`-scoped access tokens,
 // never cookies, and forwards tenant-owned Agent writes to the account worker.
 import { removeAccountTestRoot } from "./helpers/plugin-account.ts";
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
 import { mkdirSync, mkdtempSync, realpathSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -10,10 +10,11 @@ import { randomUUID } from "node:crypto";
 import type { llmGateway } from "@aerie/agent-core";
 import { startAdminConsole } from "../src/admin/console-server.ts";
 import type { PersonalHostOptions, PersonalRuntimePort } from "../src/accounts/personal-tools/service.ts";
-import { writeSharedProvisionsRoot } from "../src/config/provisions.ts";
+import { writeProvisionsStateRoot, writeSharedProvisionsRoot } from "../src/config/provisions.ts";
 import { resolvePaths } from "../src/config/paths.ts";
 import { RuntimeHost } from "../src/runtime/runtime-host.ts";
 import { Registry } from "../src/storage/registry.ts";
+import { AccountStore } from "../src/accounts/store.ts";
 import { runMcpServe } from "../src/cli/mcp-bridge/command.ts";
 import { writeMcpSession } from "../src/cli/mcp-bridge/session.ts";
 import { runLogin } from "../src/cli/login.ts";
@@ -58,6 +59,11 @@ async function fixture() {
     writeSharedProvisionsRoot(leafPaths.root, {
       schemaVersion: 1, revision: 2, channels: [], knowledge: [], defaultModel: { providerId: "shared", model: "gpt-x" },
       providers: [{ providerId: "shared", label: "Shared", apiFormat: "openai", models: ["gpt-x"] }],
+    });
+    // Match a provisioned tenant: the catalog alone does not prove this is a managed shared model.
+    writeProvisionsStateRoot(leafPaths.root, {
+      digest: "fixture", appliedAt: "fixture", errors: [], channels: {},
+      providers: { shared: { digest: "fixture", models: ["gpt-x"], runtimeProviderId: "shared", modelIds: { "gpt-x": "shared:gpt-x" } } },
     });
     mkdirSync(join(leafPaths.root, "runtime"), { recursive: true });
     writeFileSync(join(leafPaths.root, "runtime", "runtime-models.json"), JSON.stringify({
@@ -110,7 +116,7 @@ async function fixture() {
   cleanups.push(() => parent.stop());
   const [alice, bob] = sessions;
   const cookieCall = (session: NonNullable<typeof alice>, path: string, method = "GET", body?: unknown) => fetch(parent.origin + path, {
-    method, headers: { cookie: `voxloom_session=${session.sessionToken}`, origin: parent.origin, "content-type": "application/json" },
+    method, headers: { cookie: `voxloom_session=${session.sessionToken}`, "x-voxloom-account-id": session.user.userId, origin: parent.origin, "content-type": "application/json" },
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
   });
   const rpc = async (token: string | null, method: string, params: unknown, id: string | number | null = 1): Promise<McpReply> => {
@@ -135,7 +141,7 @@ async function fixture() {
     expect(body.scope).toBe("mcp");
     return body.token;
   };
-  return { root, paths, registry, accounts, leaves, parent, alice: alice!, bob: bob!, cookieCall, rpc, call, mcpToken };
+  return { root, paths, registry, accounts, leaves, pool, parent, alice: alice!, bob: bob!, cookieCall, rpc, call, mcpToken };
 }
 
 test("MCP endpoint rejects missing/chat tokens and serves initialize, notifications and tools/list without internal paths", async () => {
@@ -188,6 +194,9 @@ test("create_agent defaults the platform model, is idempotent, updates with expe
   const f = await fixture();
   const token = await f.mcpToken(f.alice);
   const key = randomUUID();
+  const missingKey = await f.call(token, "create_agent", { name: "没有幂等键" });
+  expect(missingKey.isError).toBe(true);
+  expect(missingKey.payload.code).toBe("invalid_arguments");
   const first = await f.call(token, "create_agent", { name: "MCP 助手", idempotencyKey: key });
   expect(first.isError).toBe(false);
   expect(first.payload).toMatchObject({ modelId: "shared:gpt-x", modelSource: "platform_default" });
@@ -223,21 +232,35 @@ test("create_agent defaults the platform model, is idempotent, updates with expe
   const leaf = f.leaves.get(f.alice.user.userId)!;
   const noHeader = await fetch(`${leaf.origin}/api/mcp/v1`, {
     method: "POST", headers: { authorization: `Bearer ${leaf.token}`, "content-type": "application/json" },
-    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "create_agent", arguments: { name: "Worker 助手" } } }),
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "create_agent", arguments: { name: "Worker 助手", idempotencyKey: randomUUID() } } }),
   });
   expect(noHeader.status).toBe(401);
   const wrongPrincipal = await fetch(`${leaf.origin}/api/mcp/v1`, {
     method: "POST", headers: { authorization: `Bearer ${leaf.token}`, "x-voxloom-mcp-principal": f.bob.user.userId, "content-type": "application/json" },
-    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "create_agent", arguments: { name: "Worker 助手" } } }),
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "create_agent", arguments: { name: "Worker 助手", idempotencyKey: randomUUID() } } }),
   });
   expect(wrongPrincipal.status).toBe(403);
+});
+
+test("revoking the MCP credential during worker startup prevents the pending write", async () => {
+  const f = await fixture();
+  const token = await f.mcpToken(f.alice);
+  const id = f.accounts.listAccessTokens(f.alice.user.userId).find(row => row.scope === "mcp")!.tokenId;
+  f.pool.ensure = async accountId => {
+    f.accounts.revokeAccessToken(f.alice.user.userId, id);
+    return f.leaves.get(accountId)!;
+  };
+  const response = await f.rpc(token, "tools/call", { name: "create_agent", arguments: { name: "Must not exist", idempotencyKey: randomUUID() } });
+  expect(response.status).toBe(401);
+  const renewed = await f.mcpToken(f.alice);
+  expect((await f.call(renewed, "list_agents", {})).payload.agents).toEqual([]);
 });
 
 test("submit_task runs on the scripted Runtime, get/list/events expose the owner's task and other accounts cannot read it", async () => {
   const f = await fixture();
   const aliceToken = await f.mcpToken(f.alice);
   const bobToken = await f.mcpToken(f.bob);
-  const created = await f.call(aliceToken, "create_agent", { name: "任务助手" });
+  const created = await f.call(aliceToken, "create_agent", { idempotencyKey: randomUUID(), name: "任务助手" });
   expect(created.isError).toBe(false);
 
   const missingKey = await f.call(aliceToken, "submit_task", { agent: created.payload.ref, input: "MARK-OK" });
@@ -285,7 +308,7 @@ test("submit_task runs on the scripted Runtime, get/list/events expose the owner
 test("cancel_task stops a real running task and approve/reply validate expectedRevision", async () => {
   const f = await fixture();
   const token = await f.mcpToken(f.alice);
-  const created = await f.call(token, "create_agent", { name: "取消助手" });
+  const created = await f.call(token, "create_agent", { idempotencyKey: randomUUID(), name: "取消助手" });
 
   const submitted = await f.call(token, "submit_task", { agent: created.payload.ref, input: "HOLD please", idempotencyKey: randomUUID() });
   expect(submitted.isError).toBe(false);
@@ -338,10 +361,15 @@ test("read-only knowledge base and MCP server listings are available without cre
 test("update_agent publishes the Agent and delete_agent removes it with a revision", async () => {
   const f = await fixture();
   const token = await f.mcpToken(f.alice);
-  const created = await f.call(token, "create_agent", { name: "发布助手" });
-  const updated = await f.call(token, "update_agent", {
-    ref: created.payload.ref, expectedRevision: created.payload.revision, access: "public", a2aPublished: true,
-  });
+  const created = await f.call(token, "create_agent", { idempotencyKey: randomUUID(), name: "发布助手" });
+  const widening = { ref: created.payload.ref, expectedRevision: created.payload.revision, access: "public", a2aPublished: true };
+  const refused = await f.call(token, "update_agent", widening);
+  expect(refused).toMatchObject({ isError: true, payload: { code: "confirmation_required" } });
+  expect((await f.call(token, "get_agent", { ref: created.payload.ref })).payload.revision).toBe(1);
+  const preview = await f.call(token, "update_agent", { ...widening, dryRun: true });
+  expect(preview.isError).toBe(false);
+  expect(preview.payload.items).toContainEqual(expect.objectContaining({ key: "pzoneAccess", tier: "confirm" }));
+  const updated = await f.call(token, "update_agent", { ...widening, acknowledged: ["pzoneAccess", "a2aPublished"] });
   expect(updated.isError).toBe(false);
   expect(updated.payload).toMatchObject({ access: "public", a2aPublished: true, revision: 2 });
   const denied = await f.call(token, "delete_agent", { ref: created.payload.ref, expectedRevision: 2 });
@@ -354,11 +382,30 @@ test("update_agent publishes the Agent and delete_agent removes it with a revisi
   expect((await f.call(token, "get_agent", { ref: created.payload.ref })).payload.code).toBe("not_found");
 });
 
+test("owned Agent inspection retains configuration and disabled revisions without disclosing them to public callers", async () => {
+  const f = await fixture();
+  const token = await f.mcpToken(f.alice), other = await f.mcpToken(f.bob);
+  const created = await f.call(token, "create_agent", { name: "管理助手", instructions: "Private owner instructions", access: "public", idempotencyKey: randomUUID() });
+  expect(created.isError).toBe(false);
+  const own = await f.call(token, "get_agent", { ref: created.payload.ref });
+  expect(own.payload.definition).toMatchObject({ instructions: "Private owner instructions", modelId: "shared:gpt-x" });
+  const publicView = await f.call(other, "get_agent", { ref: created.payload.ref });
+  expect(publicView.payload.definition).toBeUndefined();
+  expect(JSON.stringify(publicView.payload)).not.toContain("Private owner instructions");
+  const disabled = await f.call(token, "update_agent", { ref: created.payload.ref, expectedRevision: 1, enabled: false });
+  expect(disabled.isError).toBe(false);
+  const reread = await f.call(token, "get_agent", { ref: created.payload.ref });
+  expect(reread.payload).toMatchObject({ enabled: false, revision: 2, callable: { submitTask: false, update: true } });
+  expect((await f.call(token, "list_agents", {})).payload.agents).toContainEqual(expect.objectContaining({ ref: created.payload.ref, enabled: false }));
+  expect((await f.call(other, "get_agent", { ref: created.payload.ref })).payload.code).toBe("not_found");
+  expect((await f.call(token, "update_agent", { ref: created.payload.ref, expectedRevision: reread.payload.revision, enabled: true })).isError).toBe(false);
+});
+
 test("a group grant lets another account run the owner's Agent as its own task", async () => {
   const f = await fixture();
   const aliceToken = await f.mcpToken(f.alice);
   const bobToken = await f.mcpToken(f.bob);
-  const created = await f.call(aliceToken, "create_agent", { name: "共享审查员" });
+  const created = await f.call(aliceToken, "create_agent", { idempotencyKey: randomUUID(), name: "共享审查员" });
   const group = f.accounts.createGroup({ name: "Reviewers" });
   f.accounts.setGroupMembers(group.groupId, [f.bob.user.userId]);
   f.accounts.setGroupAgents(group.groupId, [{ ownerAccountId: f.alice.user.userId, agentId: created.payload.agentId }]);
@@ -371,15 +418,20 @@ test("a group grant lets another account run the owner's Agent as its own task",
     agent: created.payload.ref, input: "MARK-OK", idempotencyKey: randomUUID(),
   });
   expect(submitted.isError).toBe(false);
+  let settled: Record<string, any> | undefined;
   for (let i = 0; i < 400; i += 1) {
     const view = await f.call(bobToken, "get_task", { taskId: submitted.payload.taskId });
     expect(view.isError).toBe(false);
     if (["completed", "failed", "cancelled"].includes(view.payload.status)) {
-      expect(view.payload.agent).toMatchObject({ ownerAccountId: f.alice.user.userId, agentId: created.payload.agentId });
+      settled = view.payload;
       break;
     }
     await Bun.sleep(25);
   }
+  expect(settled).toBeDefined();
+  expect(settled!.status).toBe("completed");
+  expect(settled!.result.text).toContain("Done.");
+  expect(settled!.agent).toMatchObject({ ownerAccountId: f.alice.user.userId, agentId: created.payload.agentId });
   // The task belongs to the caller: the publisher cannot read it through MCP.
   const foreign = await f.call(aliceToken, "get_task", { taskId: submitted.payload.taskId });
   expect(foreign.isError).toBe(true);
@@ -389,8 +441,8 @@ test("a group grant lets another account run the owner's Agent as its own task",
 test("no token discovers published Agents but cannot submit work", async () => {
   const f = await fixture();
   const aliceToken = await f.mcpToken(f.alice);
-  const created = await f.call(aliceToken, "create_agent", { name: "匿名可见" });
-  await f.call(aliceToken, "update_agent", { ref: created.payload.ref, expectedRevision: 1, access: "public" });
+  const created = await f.call(aliceToken, "create_agent", { idempotencyKey: randomUUID(), name: "匿名可见" });
+  await f.call(aliceToken, "update_agent", { ref: created.payload.ref, expectedRevision: 1, access: "public", acknowledged: ["pzoneAccess"] });
   const listed = await f.rpc(null, "tools/call", { name: "list_agents", arguments: {} });
   expect(listed.status).toBe(200);
   const payload = JSON.parse(listed.body.result.content[0].text);
@@ -400,7 +452,7 @@ test("no token discovers published Agents but cannot submit work", async () => {
   const denied = await f.rpc(null, "tools/call", { name: "submit_task", arguments: { agent: created.payload.ref, input: "x", idempotencyKey: randomUUID() } });
   const errorPayload = JSON.parse(denied.body.result.content[0].text);
   expect(errorPayload.code).toBe("auth_required");
-  const createDenied = await f.rpc(null, "tools/call", { name: "create_agent", arguments: { name: "匿名创建" } });
+  const createDenied = await f.rpc(null, "tools/call", { name: "create_agent", arguments: { name: "匿名创建", idempotencyKey: randomUUID() } });
   expect(JSON.parse(createDenied.body.result.content[0].text).code).toBe("auth_required");
 });
 
@@ -408,7 +460,7 @@ test("a published Agent is discoverable by another account but stays non-callabl
   const f = await fixture();
   const aliceToken = await f.mcpToken(f.alice);
   const bobToken = await f.mcpToken(f.bob);
-  const created = await f.call(aliceToken, "create_agent", { name: "公开审查员", access: "public" });
+  const created = await f.call(aliceToken, "create_agent", { idempotencyKey: randomUUID(), name: "公开审查员", access: "public" });
   expect(created.payload).toMatchObject({ access: "public", revision: 1 });
   const listed = await f.call(bobToken, "list_agents", {});
   const discovered = listed.payload.agents.find((agent: { agentId: string }) => agent.agentId === created.payload.agentId);
@@ -436,25 +488,65 @@ test("list_models exposes a sanitized catalog and marks shared providers", async
 test("deleting a group-granted Agent reports the reference instead of removing it", async () => {
   const f = await fixture();
   const token = await f.mcpToken(f.alice);
-  const created = await f.call(token, "create_agent", { name: "被授权助手" });
+  const created = await f.call(token, "create_agent", { idempotencyKey: randomUUID(), name: "被授权助手" });
   const group = f.accounts.createGroup({ name: "Team" });
   f.accounts.setGroupAgents(group.groupId, [{ ownerAccountId: f.alice.user.userId, agentId: created.payload.agentId }]);
   await f.call(token, "update_agent", { ref: created.payload.ref, expectedRevision: 1, enabled: false });
   const denied = await f.call(token, "delete_agent", { ref: created.payload.ref, expectedRevision: 2 });
   expect(denied.isError).toBe(true);
   expect(denied.payload.code).toBe("agent_referenced");
+  const httpDelete = await f.cookieCall(f.alice, `/api/admin/v1/agents/${created.payload.agentId}`, "DELETE", { expectedRevision: 2 });
+  expect(httpDelete.status).toBe(409);
+  expect(await httpDelete.json()).toMatchObject({ code: "agent_referenced" });
+  const other = await f.mcpToken(f.bob);
+  expect((await f.call(other, "delete_agent", { ref: created.payload.ref, expectedRevision: 2 })).payload.code).toBe("not_found");
   // Only the platform-side grant blocked it: removing that grant lets the tenant delete proceed.
   f.accounts.setGroupAgents(group.groupId, []);
   expect((await f.call(token, "delete_agent", { ref: created.payload.ref, expectedRevision: 2 })).payload.deleted).toBe(true);
 });
 
-test("a hollow idempotency claim is reclaimed after five minutes while a completed one is kept", async () => {
+test("a platform grant added during worker startup prevents the pending MCP deletion", async () => {
+  const f = await fixture();
+  const token = await f.mcpToken(f.alice);
+  const created = await f.call(token, "create_agent", { name: "Keep me", idempotencyKey: randomUUID() });
+  await f.call(token, "update_agent", { ref: created.payload.ref, expectedRevision: 1, enabled: false });
+  const group = f.accounts.createGroup({ name: "New grant" });
+  f.pool.ensure = async accountId => {
+    f.accounts.setGroupAgents(group.groupId, [{ ownerAccountId: f.alice.user.userId, agentId: created.payload.agentId }]);
+    return f.leaves.get(accountId)!;
+  };
+  expect((await f.call(token, "delete_agent", { ref: created.payload.ref, expectedRevision: 2 })).payload.code).toBe("agent_referenced");
+  expect((await f.call(token, "get_agent", { ref: created.payload.ref })).payload.agentId).toBe(created.payload.agentId);
+});
+
+test("failed platform reference checks deny HTTP and MCP deletion without leaking group facts to another account", async () => {
+  const f = await fixture();
+  const token = await f.mcpToken(f.alice), other = await f.mcpToken(f.bob);
+  const created = await f.call(token, "create_agent", { name: "Keep me", idempotencyKey: randomUUID() });
+  await f.call(token, "update_agent", { ref: created.payload.ref, expectedRevision: 1, enabled: false });
+  const read = spyOn(AccountStore.prototype, "groupsGrantedAgent").mockImplementation(() => { throw new Error("PRIVATE_DB_FAILURE"); });
+  cleanups.push(() => read.mockRestore());
+  const foreign = await f.call(other, "delete_agent", { ref: created.payload.ref, expectedRevision: 2 });
+  expect(foreign.payload.code).toBe("not_found");
+  expect(read).not.toHaveBeenCalled();
+  const denied = await f.call(token, "delete_agent", { ref: created.payload.ref, expectedRevision: 2 });
+  expect(denied.payload.code).toBe("unavailable");
+  expect(JSON.stringify(denied)).not.toContain("PRIVATE_DB_FAILURE");
+  const http = await f.cookieCall(f.alice, `/api/admin/v1/agents/${created.payload.agentId}`, "DELETE", { expectedRevision: 2 });
+  expect(http.status).toBe(503);
+  expect(await http.text()).not.toContain("PRIVATE_DB_FAILURE");
+  expect((await f.call(token, "get_agent", { ref: created.payload.ref })).payload.agentId).toBe(created.payload.agentId);
+});
+
+test("neither a hollow idempotency claim nor a completed receipt is reclaimed by age", async () => {
   const f = await fixture();
   const uid = f.alice.user.userId;
-  expect(f.accounts.claimMcpIdempotency(uid, "create_agent", "stale", Date.now() - 6 * 60_000)).toBe(true);
+  const old = Date.now() - 31 * 86_400_000;
+  expect(f.accounts.claimMcpIdempotency(uid, "create_agent", "stale", old)).toBe(true);
   expect(f.accounts.mcpIdempotency(uid, "create_agent", "stale")).toEqual({});
-  expect(f.accounts.claimMcpIdempotency(uid, "create_agent", "stale")).toBe(true);
+  expect(f.accounts.claimMcpIdempotency(uid, "create_agent", "stale")).toBe(false);
   f.accounts.completeMcpIdempotency(uid, "create_agent", "stale", { agentId: "x" });
+  expect(f.accounts.claimMcpIdempotency(uid, "create_agent", "another")).toBe(true);
   expect(f.accounts.claimMcpIdempotency(uid, "create_agent", "stale")).toBe(false);
   expect(f.accounts.mcpIdempotency(uid, "create_agent", "stale")).toEqual({ agentId: "x" });
 });
@@ -486,7 +578,7 @@ test("the stdio bridge reaches the real endpoint with the saved login profile", 
   writeMcpSession(cliPaths, f.parent.origin, { token, accountId: f.alice.user.userId });
   const input = (async function* () {
     yield new TextEncoder().encode(`${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2024-11-05" } })}\n`);
-    yield new TextEncoder().encode(`${JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "create_agent", arguments: { name: "经桥创建" } } })}\n`);
+    yield new TextEncoder().encode(`${JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "create_agent", arguments: { name: "经桥创建", idempotencyKey: randomUUID() } } })}\n`);
   })();
   const output: string[] = [];
   await runMcpServe(["--server", f.parent.origin], { paths: cliPaths, stdin: input, stdout: line => output.push(line) });

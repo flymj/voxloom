@@ -7,6 +7,8 @@ interface ProxyOptions {
   auth: AccountHttp;
   workers: AccountWorkerPool;
   kind: "console" | "serve";
+  /** The platform DB owns group grants; a tenant cannot prove their absence. */
+  agentHasGroupGrant?: ((ownerAccountId: string, agentId: string) => boolean) | undefined;
 }
 
 async function boundedResponseBody(response: Response): Promise<Uint8Array> {
@@ -142,6 +144,13 @@ export async function proxyAccountRequest(request: Request, options: ProxyOption
     }
     const worker = await options.workers.ensure(user.userId);
     requireUser();
+    const deletedAgent = options.kind === "console" && request.method === "DELETE" ? /^\/api\/admin\/v1\/agents\/([^/]+)$/u.exec(url.pathname) : null;
+    if (deletedAgent !== null && options.agentHasGroupGrant !== undefined) {
+      let referenced: boolean;
+      try { referenced = options.agentHasGroupGrant(user.userId, decodeURIComponent(deletedAgent[1]!)); }
+      catch { throw new AccountHttpError(503, "unavailable", "Agent references could not be checked; deletion was not performed."); }
+      if (referenced) throw new AccountHttpError(409, "agent_referenced", "The Agent is still granted to a group; remove that grant before deleting it.");
+    }
     const target = new URL(worker.origin);
     if (target.protocol !== "http:" || target.hostname !== "127.0.0.1" || target.port === "" ||
         target.username !== "" || target.password !== "" || target.pathname !== "/" || target.search !== "" || target.hash !== "") {

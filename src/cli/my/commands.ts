@@ -8,12 +8,14 @@ import { autoRoleName, CAPABILITY_MISSING_TEXT, publicCapabilitySummary } from "
 import { extractAcks, CONFIRMATION_REQUIRED_EXIT_CODE } from "../../agent-config-cli.ts";
 import { parseOptions, required, success, type CliResult, type ParsedOptions } from "../../cli-support.ts";
 import type { VoxLoomPaths } from "../../config/paths.ts";
-import { redact } from "../../secrets/credential-store.ts";
+import { CredentialStore, redact } from "../../secrets/credential-store.ts";
 import { readMaskedSecret } from "../prompt.ts";
 import { MyClient, MyError, toMyError, type FetchLike } from "./client.ts";
+import { establishMcpSession } from "../mcp-bridge/login.ts";
+import { encodeMcpSession, parseMcpSession, parseProfileCookie, validatePersonalProfile } from "../mcp-bridge/session.ts";
 import {
-  canonicalOrigin, deleteSession, listSessions, loadSession, NO_SESSION_HINT, readLastOrigin,
-  resolveSession, saveSession, sessionSecrets, type CliSession,
+  canonicalOrigin, listSessions, loadSession, NO_SESSION_HINT, readLastOrigin,
+  resolveSession, savePersonalSession, sessionSecrets, type CliSession,
 } from "./session.ts";
 
 export interface MyContext {
@@ -108,6 +110,7 @@ async function login(args: string[], context: MyContext): Promise<CliResult> {
   const options = parseOptions(args, ["--server", "--username"], ["--password-stdin"]);
   const origin = canonicalOrigin(required(options, "--server"));
   const username = required(options, "--username");
+  const before = CredentialStore.readPersonalProfile(context.paths.credentialsFile, origin);
   let password: string | null;
   if (options.flags.has("--password-stdin")) {
     const text = await (context.stdin ?? (() => Bun.stdin.text()))();
@@ -134,25 +137,34 @@ async function login(args: string[], context: MyContext): Promise<CliResult> {
     if (failed.code === "rate_limited") throw new MyError("rate_limited", "尝试次数过多，请稍后再试", 429);
     throw failed;
   }
-  const cookie = /(?:^|[,;\s])voxloom_session=([^;,\s]+)/u.exec(response.headers.get("set-cookie") ?? "");
-  const maxAge = /Max-Age=(\d+)/iu.exec(response.headers.get("set-cookie") ?? "");
-  const body = await response.json() as { user?: { userId?: string; username?: string } };
-  if (cookie === null || body.user?.userId === undefined) throw new Error("服务没有返回会话，登录失败");
-  const session: CliSession = {
-    schemaVersion: 1, origin, accountId: body.user.userId, username: body.user.username ?? username,
-    expiresAt: Date.now() + Number(maxAge?.[1] ?? 0) * 1000, secret: cookie[1]!,
-  };
+  let session: CliSession;
+  let warning: string | undefined;
   try {
-    await new MyClient(session, context.fetch).request("GET", "/api/auth/v1/me");
-  } catch (error) {
-    // Never keep a session the server does not accept.
-    if (error instanceof MyError && error.code === "unauthorized") throw new Error("登录后会话验证失败，凭据未保存");
-    throw error;
+    const cookie = /(?:^|[,;\s])voxloom_session=([^;,\s]+)/u.exec(response.headers.get("set-cookie") ?? "");
+    const maxAge = /Max-Age=(\d+)/iu.exec(response.headers.get("set-cookie") ?? "");
+    const body = await response.json() as { user?: { userId?: string; username?: string } };
+    if (cookie === null || body.user?.userId === undefined) throw new Error("服务没有返回会话，登录失败");
+    session = {
+      schemaVersion: 1, origin, accountId: body.user.userId, username: body.user.username ?? username,
+      expiresAt: Date.now() + Number(maxAge?.[1] ?? 0) * 1000, secret: cookie[1]!,
+    };
+    if (parseProfileCookie(JSON.stringify(session), origin) === null || session.expiresAt <= Date.now()) throw new Error("服务返回的会话无效");
+    const client = new MyClient(session, context.fetch);
+    const verified = await client.request<{ user?: { userId?: string } }>("GET", "/api/auth/v1/me");
+    if (verified?.user?.userId !== session.accountId) throw new Error("登录后会话身份验证失败");
+    const mcp = await establishMcpSession(client, context.paths, origin, value => {
+      savePersonalSession(context.paths, session, encodeMcpSession(origin, value), before);
+    });
+    warning = mcp.warning;
+  } catch {
+    // Authentication succeeded, but a complete new profile could not be installed. Never fall back
+    // to the previous person. CAS preserves any newer concurrent login, even during remote failure.
+    const cleared = CredentialStore.open(context.paths.credentialsFile).replacePersonalProfile(origin, before, { cookie: null, mcp: null });
+    throw new Error(`登录未完成：会话验证或 MCP 凭据签发/保存失败，${cleared ? "旧本地身份已禁用" : "本地身份已由另一登录更换，未删除"}；请重新 voxloom login。`);
   }
-  const { schemaVersion: _version, ...stored } = session;
-  saveSession(context.paths, stored);
   const until = new Date(session.expiresAt).toLocaleString("zh-CN", { hour12: false });
-  return success(context.json ? { origin, accountId: session.accountId, username: session.username, expiresAt: session.expiresAt } : `已登录 ${session.username} @ ${origin}，有效期至 ${until}`, context.json);
+  const result = success(context.json ? { origin, accountId: session.accountId, username: session.username, expiresAt: session.expiresAt } : `已登录 ${session.username} @ ${origin}，有效期至 ${until}`, context.json);
+  return warning === undefined ? result : { ...result, stderr: warning };
 }
 
 async function status(args: string[], context: MyContext): Promise<CliResult> {
@@ -163,6 +175,7 @@ async function status(args: string[], context: MyContext): Promise<CliResult> {
   const last = readLastOrigin(context.paths);
   const rows = [];
   for (const session of sessions) {
+    validatePersonalProfile(session.origin, CredentialStore.readPersonalProfile(context.paths.credentialsFile, session.origin));
     let state: "valid" | "expired" | "unreachable" = "valid";
     try { await new MyClient(session, context.fetch).request("GET", "/api/auth/v1/me"); }
     catch (error) { state = error instanceof MyError && error.code === "unauthorized" ? "expired" : "unreachable"; }
@@ -178,35 +191,29 @@ function existsCredentials(context: MyContext): boolean {
 
 async function logout(args: string[], context: MyContext): Promise<CliResult> {
   const options = parseOptions(args, ["--server"]);
-  const session = resolveSession(context.paths, options.values.get("--server"));
-  const { readMcpSession, deleteMcpSession } = await import("../mcp-bridge/session.ts");
-  const mcp = readMcpSession(context.paths, session.origin);
-  // The MCP credential must be revoked while the cookie can still authenticate; logout destroys the session.
-  if (mcp?.tokenId !== undefined) {
-    try {
-      await new MyClient(session, context.fetch).request("DELETE", `/api/auth/v1/tokens/${encodeURIComponent(mcp.tokenId)}`);
-    } catch (error) {
-      // An expired session cannot revoke anything; the local profile is still removed. Any other failure keeps it.
-      // 401 = the session is gone; 404 = the token was already revoked elsewhere. Both mean nothing left to revoke.
-      const alreadyGone = error instanceof MyError && (error.code === "unauthorized" || error.status === 404 || error.code === "not_found");
-      if (!alreadyGone) {
-        const reason = error instanceof Error ? error.message : String(error);
-        return { code: 1, stdout: "", stderr: `注销未完成：MCP 凭据吊销失败，凭据已保留（${reason}）` };
-      }
-    }
+  const requested = options.values.get("--server") ?? readLastOrigin(context.paths);
+  if (!requested) throw new Error(NO_SESSION_HINT);
+  const origin = canonicalOrigin(requested);
+  const before = CredentialStore.readPersonalProfile(context.paths.credentialsFile, origin);
+  if (before.cookie === null && before.mcp === null) throw new Error(NO_SESSION_HINT);
+  const session = parseProfileCookie(before.cookie, origin), mcp = parseMcpSession(before.mcp, origin);
+  // Remove locally BEFORE any network await. A later relogin must never be removed by this logout.
+  if (!CredentialStore.open(context.paths.credentialsFile).replacePersonalProfile(origin, before, { cookie: null, mcp: null })) {
+    return { code: 1, stdout: "", stderr: "本地 profile 已更换，未清除新的登录，请重试注销。" };
   }
-  try {
-    await new MyClient(session, context.fetch).request("POST", "/api/auth/v1/logout", { body: {} });
-  } catch (error) {
-    // A 401 means the server already considers the session gone; anything else keeps the credential.
-    if (!(error instanceof MyError && error.code === "unauthorized")) {
-      const reason = error instanceof Error ? error.message : String(error);
-      return { code: 1, stdout: "", stderr: `注销未完成，凭据已保留：${reason}` };
+  let revoked = false, cookieRevoked = before.cookie === null;
+  if (session !== null) {
+    const client = new MyClient(session, context.fetch);
+    if (mcp?.tokenId !== undefined && mcp.accountId === session.accountId) {
+      try { await client.request("DELETE", `/api/auth/v1/tokens/${encodeURIComponent(mcp.tokenId)}`); revoked = true; }
+      catch { /* Offline, 401 and 404 do not prove remote revocation. */ }
     }
+    try { await client.request("POST", "/api/auth/v1/logout", { body: {} }); cookieRevoked = true; }
+    catch { /* Local logout is complete regardless of remote availability. */ }
   }
-  deleteMcpSession(context.paths, session.origin);
-  deleteSession(context.paths, session.origin);
-  return success(context.json ? { loggedOut: true, origin: session.origin } : `已注销 ${session.username} @ ${session.origin}`, context.json);
+  const remoteConfirmed = cookieRevoked && (before.mcp === null || revoked);
+  const result = success(context.json ? { loggedOut: true, origin, revoked, remoteConfirmed } : `已注销本地登录 @ ${origin}`, context.json);
+  return remoteConfirmed ? result : { ...result, code: 1, stderr: "本地已退出；远端会话/MCP 凭据吊销未确认，远端凭据可能仍有效。" };
 }
 
 // ---------- teams ----------
@@ -873,15 +880,34 @@ async function task(action: string | undefined, rest: readonly string[], context
     return success(json ? value : renderTask(value), json);
   }
   const approvalId = required(options, "--approval");
-  const value = await client.request<any>("POST", `${base}/approvals/${encodeURIComponent(approvalId)}`, { body: { expectedRevision: await revision(), decision: action } });
+  let expectedRevision = optionalRevision(options);
+  if (expectedRevision === undefined) {
+    const current = await client.request<any>("GET", base);
+    const approvals = ["approvals", "selfApprovals", "mcpApprovals"].flatMap(key => Array.isArray(current[key]) ? current[key] : []);
+    const selected = approvals.find(row => row?.approvalId === approvalId && row.state === "pending");
+    if (!selected || !Number.isSafeInteger(selected.revision) || selected.revision < 1) {
+      throw new MyError("approval_unavailable", "该审批不存在或已不再等待确认，请重新读取任务。", 409);
+    }
+    expectedRevision = selected.revision;
+  }
+  const value = await client.request<any>("POST", `${base}/approvals/${encodeURIComponent(approvalId)}`, { body: { expectedRevision, decision: action } });
   return success(json ? value : renderTask(value), json);
 }
 
 function renderTask(value: any): string {
   const request = value.request ?? value;
-  const lines = [`${value.taskId ?? request.taskId ?? ""}  ${value.title ?? request.title ?? ""}`.trim(), `状态：${value.state ?? request.state ?? value.status ?? "未知"}  版本 ${request.revision ?? ""}`];
+  const state = value.state ?? request.state ?? value.status ?? "未知";
+  const lines = [`${value.taskId ?? request.requestId ?? request.taskId ?? ""}  ${value.title ?? request.title ?? ""}`.trim(), `状态：${state}  版本 ${request.revision ?? ""}`];
+  if (request.revokedAt != null && !["completed", "failed", "cancelled"].includes(state)) lines.push("取消处理中：已撤销执行授权，正在等待执行结束确认。");
   if (request.team) lines.push(`团队：${request.team.name}（${request.team.teamId}，版本 ${request.team.revision}）`);
   if (value.attentionSource) lines.push(`需要处理的子任务：${value.attentionSource.agentName}（任务 ${value.attentionSource.taskId}，深度 ${value.attentionSource.depth}）`);
+  if (typeof value.question === "string") lines.push(`待回复：${value.question}`);
+  for (const key of ["approvals", "selfApprovals", "mcpApprovals"]) {
+    for (const approval of Array.isArray(value[key]) ? value[key] : []) {
+      if (approval?.state === "pending") lines.push(`待确认：${approval.approvalId} · revision ${approval.revision} · ${approval.targetSummary ?? approval.tool ?? approval.kind ?? "操作"}`);
+    }
+  }
+  if (typeof value.result?.text === "string") lines.push("结果：", value.result.text);
   return lines.join("\n");
 }
 

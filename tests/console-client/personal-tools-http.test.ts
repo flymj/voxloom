@@ -46,6 +46,27 @@ test("bundled Key buttons issue/read/verify/revoke through real parent HTTP and 
   h.button("吊销").click(); await until(() => !h.page.isBusy()); expect(f.accounts.getAccessToken(key, f.host.origin)).toBeNull(); expect(h.page.node.textContent).toContain("已吊销");
   expect(h.calls.filter(c => c.options?.method === "POST")).toEqual([{ path: "/api/auth/v1/tokens", options: { method: "POST", body: {} } }]); expect(h.calls.filter(c => c.options?.method === "DELETE")).toEqual([{ path: "/api/auth/v1/tokens/" + metadata[0]!.tokenId, options: { method: "DELETE" } }]); h.dispose();
 });
+test("a login-issued MCP Key stays readable and revocable in the web Key page, including after revocation", async () => {
+  const f = await fixture();
+  const issued = await f.call(f.alice, "/api/auth/v1/tokens", { method: "POST", body: { scope: "mcp" } });
+  expect(issued.status).toBe(201);
+  const metadata = await issued.json() as { token: string; tokenId: string };
+  const h = await featureHarness("./features/personal-account/access-keys.ts", "createAccessKeys", f.request(f.alice), false, [], f.alice.user.userId);
+  try {
+    await h.page.refresh();
+    expect(h.page.node.textContent).not.toContain("Key 读取失败");
+    expect(h.page.node.textContent).toContain("MCP");
+    expect(h.page.node.textContent).not.toContain(metadata.token);
+    expect(h.button("＋ 创建 Key").disabled).toBe(false);
+    h.button("吊销").click();
+    await until(() => !h.page.isBusy());
+    expect(f.accounts.getMcpAccessToken(metadata.token, f.host.origin)).toBeNull();
+    await h.page.refresh();
+    expect(h.page.node.textContent).toContain("已吊销");
+    expect(h.page.node.textContent).not.toContain("Key 读取失败");
+  } finally { h.dispose(); }
+});
+
 test("bundled private list/detail reload real persisted owner request while foreign and missing HTTP are identical", async () => {
   const f = await fixture(), path = "/api/auth/v1/personal-tasks";
   const reply = await f.call(f.alice, path, { method: "POST", body: { agent: { ownerAccountId: f.alice.user.userId, agentId: f.agent.agentId, revision: f.agent.revision }, input: "Private original request", idempotencyKey: randomUUID() } }); expect(reply.status).toBe(201);

@@ -159,7 +159,7 @@ import { McpInboundHttp, type McpAuthResult } from "../mcp/inbound/http.ts";
 import { executeInboundTool } from "../mcp/inbound/execute.ts";
 import { executeTenantAgentTool } from "../mcp/inbound/agent-writes.ts";
 import { listTenantModels } from "../mcp/inbound/models.ts";
-import { parseAgentRef, toolError, type McpPrincipal, type ToolOutcome } from "../mcp/inbound/tools.ts";
+import { McpToolError, parseAgentRef, toolError, type McpPrincipal, type ToolOutcome } from "../mcp/inbound/tools.ts";
 import { TENANT_AGENT_TOOLS } from "../mcp/inbound/tools.ts";
 import type { SelfUpdateAgent } from "../accounts/personal-tools/self-config.ts";
 import { SELF_CONFIG_KEYS } from "../accounts/personal-tools/self-protocol.ts";
@@ -878,6 +878,7 @@ export async function startAdminConsole(options: {
   const platformToolLevelOf = mcpRefLevelIn(options.paths);
   const accountContext: ConsoleAccountContext = {
     auth: null, personal: null, a2a: null, workers: null, worker: options.accountWorker === true,
+    ...(options.accountWorker === true ? {} : { agentHasGroupGrant: (ownerAccountId: string, agentId: string) => registry.accounts().groupsGrantedAgent({ ownerAccountId, agentId }).length > 0 }),
     sources: { paths: options.paths, credentials },
     skillLibrary: createSkillLibraryHandler({
       ...(options.accountWorker === true
@@ -1417,15 +1418,16 @@ export async function startAdminConsole(options: {
        * Group grants live in the platform accounts DB; a tenant worker cannot see them, so delete must be
        * refused here before it is forwarded. Other references (installations, teams, schedules) stay in the tenant.
        */
-      const platformDeleteRefusal = (name: string, args: Record<string, unknown>): ToolOutcome | null => {
+      const platformDeleteRefusal = (name: string, args: Record<string, unknown>, principal: McpPrincipal): ToolOutcome | null => {
         if (name !== "delete_agent") return null;
         const ref = parseAgentRef(args.ref);
         if (ref === null) return null;
+        if (ref.ownerAccountId !== principal.userId) return toolError("not_found", "Agent not found or not owned by this principal.");
         try {
-          if (registry.accounts().groupsGrantedAgent(ref).length > 0) {
+          if (accountContext.agentHasGroupGrant!(ref.ownerAccountId, ref.agentId)) {
             return toolError("agent_referenced", "The Agent is still granted to a group; remove that grant before deleting it.");
           }
-        } catch { /* an unreadable accounts DB is not proof of no reference */ }
+        } catch { return toolError("unavailable", "Agent references could not be checked; deletion was not performed."); }
         return null;
       };
       /** Single-process fallback: the account's own Registry through a tenant AdminService, no HTTP hop. */
@@ -1459,24 +1461,37 @@ export async function startAdminConsole(options: {
             ? { ok: false, status: 401, code: "unauthorized", message: "A personal mcp-scoped access token is required." }
             : { ok: true, principal: { userId: user.userId, displayName: user.displayName } };
         },
-        beforeTenantTool: (name, args) => platformDeleteRefusal(name, args),
+        beforeTenantTool: (name, args, principal) => platformDeleteRefusal(name, args, principal),
         execute: async (principal, name, args) => {
-          const refused = platformDeleteRefusal(name, args);
+          const refused = platformDeleteRefusal(name, args, principal);
           if (refused !== null) return refused;
           if (TENANT_AGENT_TOOLS.has(name)) return await directTenantWrite(principal, name, args);
           return await executeInboundTool(name, args, {
             principal, service,
             ...(principal.anonymous === true ? {} : { settingsPaths: prepareAccountTenant(options.paths, principal.userId).paths }),
-            ...(principal.anonymous === true ? {} : { models: () => listTenantModels(options.paths, principal.userId) }),
+            ...(principal.anonymous === true ? {} : { models: () => listTenantModels(options.paths, principal.userId), ownedAgents: () => {
+              const file = tenantRegistryFile(options.paths, principal.userId);
+              if (file === null) return [];
+              const owned = Registry.openReadOnly(file);
+              if (owned === null) throw new McpToolError("unavailable", "The account Agent registry is unavailable.");
+              try { return owned.listAgents(); } finally { owned.close(); }
+            } }),
             agents: { list: id => resolver.list(id), get: (id, ref) => resolver.get(id, ref),
               publicList: id => resolver.publicList(id), getPublic: ref => resolver.getPublic(ref),
               discoverPublic: () => resolver.discoverPublic() },
           });
         },
         ...(accountContext.workers === null ? {} : {
-          forwardTenantTool: async ({ request, text, principal }) => {
+          forwardTenantTool: async ({ request, text, principal, name, args }) => {
             try {
               const worker = await accountContext.workers!.ensure(principal.userId);
+              // Worker startup can await for a long time. Recheck the original credential before any write leaves the parent.
+              const bearer = /^Bearer (vlu_[A-Za-z0-9_-]{43})$/u.exec(request.headers.get("authorization") ?? "")?.[1];
+              if (bearer === undefined || registry.accounts().getMcpAccessToken(bearer, origin)?.userId !== principal.userId) {
+                return jsonResponse(401, { code: "unauthorized", message: "The personal MCP credential is no longer valid; sign in again." });
+              }
+              const refused = platformDeleteRefusal(name, args, principal);
+              if (refused !== null) return refused;
               const target = new URL(worker.origin);
               if (target.protocol !== "http:" || target.hostname !== "127.0.0.1" || target.port === "") {
                 return jsonResponse(503, { code: "account_service_unavailable", message: "Account service is unavailable." });
@@ -1734,6 +1749,8 @@ interface ConsoleAccountContext {
   a2a: A2aInboundServer | null;
   /** Inbound MCP endpoint (`/api/mcp/v1`, personal `mcp`-scoped bearer only). Parent and account workers each mount one. */
   mcpInbound?: McpInboundHttp | null;
+  /** Root-only reference check shared by personal HTTP/CLI and MCP deletion. */
+  agentHasGroupGrant?: ((ownerAccountId: string, agentId: string) => boolean) | undefined;
   workers: AccountWorkerPool | null;
   worker: boolean;
   /** Parent only: read-only catalog of every enabled account's Agents (operator grants). */
@@ -1832,7 +1849,7 @@ async function handleRequest(
           accounts.auth.user(request) !== null && !originAllowed(request, origin, loopback)) {
         return jsonResponse(403, { code: "origin_rejected", message: "Request origin was rejected." });
       }
-      return await proxyAccountRequest(request, { auth: accounts.auth, workers: accounts.workers, kind: "console" });
+      return await proxyAccountRequest(request, { auth: accounts.auth, workers: accounts.workers, kind: "console", agentHasGroupGrant: accounts.agentHasGroupGrant });
     }
     return jsonResponse(401, {
       code: "unauthorized",

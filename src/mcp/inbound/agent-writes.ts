@@ -1,5 +1,6 @@
+import { createHash } from "node:crypto";
 import type { AdminService } from "../../admin/admin-service.ts";
-import { AdminAgentDeleteError, AdminRevisionConflictError } from "../../admin/admin-service.ts";
+import { AdminAgentDeleteError, AdminConfirmationRequiredError, AdminRevisionConflictError } from "../../admin/admin-service.ts";
 import { applyAgentModelDefault } from "../../admin/agent-model-defaults.ts";
 import type { AccountStore } from "../../accounts/store.ts";
 import type { AgentCreateInput } from "../../domain.ts";
@@ -29,6 +30,8 @@ export async function executeTenantAgentTool(name: string, args: Record<string, 
 }
 
 async function executeTenantAgentToolInner(name: string, args: Record<string, unknown>, principal: McpPrincipal, deps: TenantAgentWriteDeps): Promise<ToolOutcome> {
+  if (principal.anonymous === true || principal.userId === "") return toolError("auth_required", "An authenticated principal is required.");
+  if (principal.userId !== deps.ownerAccountId) return toolError("forbidden", "The principal does not match this account.");
   if (name === "create_agent") {
     const displayName = requireString(args.name, "name", 1, 120);
     const model = optionalString(args.model, "model", 1, 200);
@@ -38,26 +41,41 @@ async function executeTenantAgentToolInner(name: string, args: Record<string, un
       throw new McpToolError("invalid_arguments", "access must be off, registered or public.");
     }
     const a2aPublished = optionalBoolean(args.a2aPublished, "a2aPublished");
-    const idempotencyKey = optionalString(args.idempotencyKey, "idempotencyKey", 1, 200);
-    if (idempotencyKey !== undefined) {
-      const prior = deps.accounts.mcpIdempotency(principal.userId, name, idempotencyKey);
-      if (prior !== null && typeof prior === "object" && Object.keys(prior as object).length > 0) return ok(prior);
-      if (!deps.accounts.claimMcpIdempotency(principal.userId, name, idempotencyKey)) {
-        return toolError("idempotency_in_progress", "The same idempotencyKey is still being processed.");
+    const idempotencyKey = requireString(args.idempotencyKey, "idempotencyKey", 1, 200);
+    // Canonical v1 uses a fixed field order and preserves omitted configuration choices, NOT today's resolved defaults.
+    const requestDigest = createHash("sha256").update(JSON.stringify({
+      version: 1, name: displayName, model: model ?? null, instructions: instructions ?? null,
+      access: access ?? null, a2aPublished: a2aPublished ?? null,
+    })).digest("hex");
+    const reconciliation = () => toolError("idempotency_reconciliation_required", "The prior outcome or request is unknown; reconcile this key before creating another Agent.");
+    const replay = (): ToolOutcome | null => {
+      const prior = deps.accounts.mcpIdempotencyRecord(principal.userId, name, idempotencyKey);
+      if (prior === null) return null;
+      if (prior.requestDigest === null) return reconciliation();
+      if (prior.requestDigest !== requestDigest) return toolError("idempotency_conflict", "The idempotencyKey was used with different Agent configuration.");
+      if (prior.response === null || typeof prior.response !== "object" || Array.isArray(prior.response) || Object.keys(prior.response).length === 0) {
+        return reconciliation();
       }
-    }
-    try {
-      const fields: Record<string, unknown> = {
-        displayName,
-        ...(model === undefined ? {} : { modelId: model }),
-        ...(instructions === undefined ? {} : { instructions }),
-        ...(access === undefined ? {} : { pzoneAccess: access }),
-        ...(a2aPublished === undefined ? {} : { a2aPublished }),
-      };
-      const resolved = await applyAgentModelDefault(fields, { provisionsRoot: deps.provisionsRoot, loadCatalog: async () => await deps.admin.modelConfig() });
-      if (!resolved.ok) {
-        if (idempotencyKey !== undefined) deps.accounts.releaseMcpIdempotency(principal.userId, name, idempotencyKey);
-        return toolError("default_model_unavailable", "No shared default model is available; pass an explicit model.");
+      return ok(prior.response);
+    };
+    // A durable replay must work even if the default model has changed or the catalog is now unavailable.
+    const prior = replay();
+    if (prior !== null) return prior;
+    const fields: Record<string, unknown> = {
+      displayName,
+      ...(model === undefined ? {} : { modelId: model }),
+      ...(instructions === undefined ? {} : { instructions }),
+      ...(access === undefined ? {} : { pzoneAccess: access }),
+      ...(a2aPublished === undefined ? {} : { a2aPublished }),
+    };
+    const resolved = await applyAgentModelDefault(fields, { provisionsRoot: deps.provisionsRoot, loadCatalog: async () => await deps.admin.modelConfig() });
+    return deps.accounts.mcpIdempotencyTransaction(() => {
+      // Another caller may have committed while model resolution was awaiting. Check even on resolution failure.
+      const current = replay();
+      if (current !== null) return current;
+      if (!resolved.ok) return toolError("default_model_unavailable", "No shared default model is available; pass an explicit model.");
+      if (!deps.accounts.claimMcpIdempotency(principal.userId, name, idempotencyKey, Date.now(), requestDigest)) {
+        throw new Error("MCP idempotency claim was not persisted");
       }
       const created = deps.admin.createAgent(fields as AgentCreateInput);
       const payload = {
@@ -65,15 +83,10 @@ async function executeTenantAgentToolInner(name: string, args: Record<string, un
         name: created.displayName, modelId: created.modelId, modelSource: resolved.modelSource,
         access: created.pzoneAccess, a2aPublished: created.a2aPublished,
       };
-      // The Agent exists even if recording the retry result fails: never release the claim (that would duplicate it).
-      if (idempotencyKey !== undefined) {
-        try { deps.accounts.completeMcpIdempotency(principal.userId, name, idempotencyKey, payload); } catch { /* retry reports in-progress; the Agent is not duplicated */ }
-      }
+      // Let failures escape: the claim, Agent (including revisions), and receipt commit or roll back together.
+      deps.accounts.completeMcpIdempotency(principal.userId, name, idempotencyKey, payload);
       return ok(payload);
-    } catch (error) {
-      if (idempotencyKey !== undefined) deps.accounts.releaseMcpIdempotency(principal.userId, name, idempotencyKey);
-      return tenantError(error);
-    }
+    });
   }
   if (name === "update_agent") {
     const ref = parseAgentRef(args.ref);
@@ -89,6 +102,11 @@ async function executeTenantAgentToolInner(name: string, args: Record<string, un
     }
     const a2aPublished = optionalBoolean(args.a2aPublished, "a2aPublished");
     const enabled = optionalBoolean(args.enabled, "enabled");
+    const dryRun = optionalBoolean(args.dryRun, "dryRun") ?? false;
+    if (args.acknowledged !== undefined && (!Array.isArray(args.acknowledged) || args.acknowledged.length > 100)) {
+      throw new McpToolError("invalid_arguments", "acknowledged must be a bounded array of change keys.");
+    }
+    const acknowledged = ((args.acknowledged ?? []) as unknown[]).map(key => requireString(key, "acknowledged key", 1, 200));
     if (displayName === undefined && model === undefined && instructions === undefined && access === undefined && a2aPublished === undefined && enabled === undefined) {
       throw new McpToolError("invalid_arguments", "At least one of name, model, instructions, access, a2aPublished or enabled is required.");
     }
@@ -97,17 +115,22 @@ async function executeTenantAgentToolInner(name: string, args: Record<string, un
     }
     try {
       if (enabled !== undefined) {
+        if (dryRun) return toolError("invalid_arguments", "dryRun applies to configuration patches, not enabled state changes.");
         const toggled = deps.admin.setAgentEnabled(ref.agentId, enabled, expectedRevision);
         return ok({
           agentId: toggled.agentId, revision: toggled.revision, ref: agentRef({ ownerAccountId: deps.ownerAccountId, agentId: toggled.agentId }),
           name: toggled.displayName, enabled: toggled.enabled,
         });
       }
-      const updated = deps.admin.updateAgent(ref.agentId, expectedRevision, {
+      const patch = {
         ...(displayName === undefined ? {} : { displayName }), ...(model === undefined ? {} : { modelId: model }),
         ...(instructions === undefined ? {} : { instructions }),
         ...(access === undefined ? {} : { pzoneAccess: access as "off" | "registered" | "public" }),
         ...(a2aPublished === undefined ? {} : { a2aPublished }),
+      };
+      if (dryRun) return ok({ ...deps.admin.previewAgentPatch(ref.agentId, expectedRevision, patch), dryRun: true });
+      const { agent: updated } = deps.admin.applyAgentAssistantPatch({
+        agentId: ref.agentId, expectedRevision, patch, acknowledged, source: "assistant", actor: principal.userId,
       });
       return ok({
         agentId: updated.agentId, revision: updated.revision, ref: agentRef({ ownerAccountId: deps.ownerAccountId, agentId: updated.agentId }),
@@ -135,6 +158,7 @@ async function executeTenantAgentToolInner(name: string, args: Record<string, un
 function tenantError(error: unknown): ToolOutcome {
   if (error instanceof McpToolError) return toolError(error.code, error.message);
   if (error instanceof AdminRevisionConflictError) return toolError("revision_conflict", "The Agent changed since expectedRevision.");
+  if (error instanceof AdminConfirmationRequiredError) return toolError("confirmation_required", "Review the configuration changes and obtain the owner's confirmation before acknowledging their keys.", { items: error.items });
   if (error instanceof AdminAgentDeleteError) {
     return error.code === "agent_delete_enabled"
       ? toolError("agent_enabled", "Disable the Agent (update_agent with enabled=false) before deleting it.")

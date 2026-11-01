@@ -3,8 +3,9 @@ import type { PersonalAgentView, PersonalTaskFilter } from "../../accounts/perso
 import { PersonalControlError } from "../../accounts/personal-tools/control-validation.ts";
 import { readSettings } from "../../config/settings.ts";
 import type { VoxLoomPaths } from "../../config/paths.ts";
+import type { AgentDefinition } from "../../domain.ts";
 import {
-  agentPayload, McpToolError, ok, optionalInteger, optionalString, parseAgentRef, requireRevision, requireString,
+  agentPayload, ownedAgentPayload, McpToolError, ok, optionalInteger, optionalString, parseAgentRef, requireRevision, requireString,
   taskPayload, toolError, type McpPrincipal, type ToolOutcome,
 } from "./tools.ts";
 
@@ -22,6 +23,8 @@ export interface InboundToolContext {
   settingsPaths?: VoxLoomPaths;
   /** Sanitized model catalog of the principal's tenant. */
   models?: () => Array<Record<string, unknown>>;
+  /** Trusted, owner-bound read port. Never wired for anonymous principals. */
+  ownedAgents?: () => AgentDefinition[];
 }
 
 /** Maps service control errors to the stable codes the MCP contract promises. */
@@ -74,10 +77,12 @@ export async function executeInboundTool(name: string, args: Record<string, unkn
           const published = context.agents.discoverPublic?.() ?? [];
           return ok({ agents: published.map(view => agentPayload(view, "", { submitTask: false, reason: "anonymous_execution_required" })) });
         }
+        const owned = context.ownedAgents?.();
         const usable = context.agents.list(principal.userId);
         const publicOnly = context.agents.publicList?.(principal.userId) ?? [];
         return ok({ agents: [
-          ...usable.map(view => agentPayload(view, principal.userId)),
+          ...(owned?.map(agent => ownedAgentPayload(principal.userId, agent, false)) ?? []),
+          ...usable.filter(view => owned === undefined || view.ownerAccountId !== principal.userId).map(view => agentPayload(view, principal.userId)),
           // Discovery of a public Agent is not an invocation grant; say why it cannot be called yet.
           ...publicOnly.map(view => agentPayload(view, principal.userId, { submitTask: false, reason: "not_granted" })),
         ] });
@@ -89,6 +94,10 @@ export async function executeInboundTool(name: string, args: Record<string, unkn
           const published = context.agents.getPublic?.(ref) ?? null;
           if (published !== null) return ok(agentPayload(published, "", { submitTask: false, reason: "anonymous_execution_required" }));
           return toolError("not_found", "Agent not found or not published.");
+        }
+        if (ref.ownerAccountId === principal.userId && context.ownedAgents !== undefined) {
+          const owned = context.ownedAgents().find(agent => agent.agentId === ref.agentId);
+          return owned === undefined ? toolError("not_found", "Agent not found.") : ok(ownedAgentPayload(principal.userId, owned));
         }
         const view = context.agents.get(principal.userId, ref);
         if (view !== null) return ok(agentPayload(view, principal.userId));

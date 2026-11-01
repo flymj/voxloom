@@ -3146,6 +3146,13 @@ export class PersonalToolsService implements PersonalHttpService {
     if (this.#execution === null) return "unavailable";
     const tracked = this.#tracked.get(request.requestId);
     const revoked = request.revokedAt !== null;
+    if (revoked) {
+      // Revocation denies further authority immediately; it does not prove the executor stopped.
+      // In particular, a parked run may have a logical final while its original owner still owes cleanup.
+      const phase = this.#store.runtimeSlotPhase(userId, request.requestId);
+      if (phase !== null && phase !== "closed") return tracked === undefined ? "unknown" : "running";
+      if (tracked !== undefined && tracked.final === null && phase !== "closed") return "running";
+    }
     if (!tracked) {
       const ended = this.#finals.get(request.requestId)?.final;
       if (ended !== undefined) return revoked && ended !== "completed" ? "cancelled" : ended;
