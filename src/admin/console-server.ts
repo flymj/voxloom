@@ -1442,7 +1442,8 @@ export async function startAdminConsole(options: {
           if (TENANT_AGENT_TOOLS.has(name)) return await directTenantWrite(principal, name, args);
           return await executeInboundTool(name, args, {
             principal, service, settingsPaths: prepareAccountTenant(options.paths, principal.userId).paths,
-            agents: { list: id => resolver.list(id), get: (id, ref) => resolver.get(id, ref) },
+            agents: { list: id => resolver.list(id), get: (id, ref) => resolver.get(id, ref),
+              publicList: id => resolver.publicList(id), getPublic: ref => resolver.getPublic(ref) },
           });
         },
         ...(accountContext.workers === null ? {} : {

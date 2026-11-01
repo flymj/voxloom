@@ -10,7 +10,12 @@ import {
 
 export interface InboundToolContext {
   principal: McpPrincipal;
-  agents: { list(userId: string): PersonalAgentView[]; get(userId: string, ref: { ownerAccountId: string; agentId: string }): PersonalAgentView | null };
+  agents: {
+    list(userId: string): PersonalAgentView[];
+    get(userId: string, ref: { ownerAccountId: string; agentId: string }): PersonalAgentView | null;
+    publicList?(userId: string): PersonalAgentView[];
+    getPublic?(ref: { ownerAccountId: string; agentId: string }): PersonalAgentView | null;
+  };
   service: PersonalToolsService;
   /** The principal's own settings (tenant scope), used for read-only knowledge/MCP listings. */
   settingsPaths: VoxLoomPaths;
@@ -52,14 +57,23 @@ export async function executeInboundTool(name: string, args: Record<string, unkn
   try {
     switch (name) {
       case "server_info": return ok(serverInfo(context));
-      case "list_agents":
-        return ok({ agents: context.agents.list(principal.userId).map(view => agentPayload(view, principal.userId)) });
+      case "list_agents": {
+        const usable = context.agents.list(principal.userId);
+        const publicOnly = context.agents.publicList?.(principal.userId) ?? [];
+        return ok({ agents: [
+          ...usable.map(view => agentPayload(view, principal.userId)),
+          // Discovery of a public Agent is not an invocation grant; say why it cannot be called yet.
+          ...publicOnly.map(view => agentPayload(view, principal.userId, { submitTask: false, reason: "not_granted" })),
+        ] });
+      }
       case "get_agent": {
         const ref = parseAgentRef(args.ref);
         if (ref === null) throw new McpToolError("invalid_arguments", "ref must be `<ownerAccountId>/<agentId>`.");
         const view = context.agents.get(principal.userId, ref);
-        if (view === null) return toolError("not_found", "Agent not found or not available to this principal.");
-        return ok(agentPayload(view, principal.userId));
+        if (view !== null) return ok(agentPayload(view, principal.userId));
+        const published = context.agents.getPublic?.(ref) ?? null;
+        if (published !== null) return ok(agentPayload(published, principal.userId, { submitTask: false, reason: "not_granted" }));
+        return toolError("not_found", "Agent not found or not available to this principal.");
       }
       case "submit_task": {
         const ref = parseAgentRef(args.agent);
@@ -67,7 +81,13 @@ export async function executeInboundTool(name: string, args: Record<string, unkn
         const input = requireString(args.input, "input", 1, 64_000);
         const idempotencyKey = requireString(args.idempotencyKey, "idempotencyKey", 1, 200);
         const view = context.agents.get(principal.userId, ref);
-        if (view === null || view.kind !== "local") return toolError("not_found", "Agent not found or not callable by this principal.");
+        if (view === null || view.kind !== "local") {
+          const published = context.agents.getPublic?.(ref) ?? null;
+          if (published !== null) {
+            return toolError("not_granted", "This public Agent is discoverable but not granted to you. Ask its owner to grant it to your account or group.");
+          }
+          return toolError("not_found", "Agent not found or not callable by this principal.");
+        }
         const task = await service.createTask(principal.userId, { agent: { ...ref, revision: view.revision }, input, idempotencyKey });
         return ok(taskPayload(task));
       }

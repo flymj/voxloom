@@ -343,6 +343,24 @@ test("update_agent publishes the Agent and delete_agent removes it with a revisi
   expect((await f.call(token, "get_agent", { ref: created.payload.ref })).payload.code).toBe("not_found");
 });
 
+test("a published Agent is discoverable by another account but stays non-callable without a grant", async () => {
+  const f = await fixture();
+  const aliceToken = await f.mcpToken(f.alice);
+  const bobToken = await f.mcpToken(f.bob);
+  const created = await f.call(aliceToken, "create_agent", { name: "公开审查员" });
+  await f.call(aliceToken, "update_agent", {
+    ref: created.payload.ref, expectedRevision: created.payload.revision, access: "public",
+  });
+  const listed = await f.call(bobToken, "list_agents", {});
+  const discovered = listed.payload.agents.find((agent: { agentId: string }) => agent.agentId === created.payload.agentId);
+  expect(discovered).toMatchObject({ ownerAccountId: f.alice.user.userId, access: "public", callable: { submitTask: false, reason: "not_granted" } });
+  const got = await f.call(bobToken, "get_agent", { ref: created.payload.ref });
+  expect(got.payload).toMatchObject({ ref: created.payload.ref, callable: { submitTask: false } });
+  const denied = await f.call(bobToken, "submit_task", { agent: created.payload.ref, input: "review", idempotencyKey: randomUUID() });
+  expect(denied.isError).toBe(true);
+  expect(denied.payload.code).toBe("not_granted");
+});
+
 test("a hollow idempotency claim is reclaimed after five minutes while a completed one is kept", async () => {
   const f = await fixture();
   const uid = f.alice.user.userId;

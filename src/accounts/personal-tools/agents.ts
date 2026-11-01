@@ -16,7 +16,7 @@ const view = (row: CatalogRow): PersonalAgentView => ({
  */
 export class PersonalAgentResolver {
   constructor(
-    private readonly catalog: Pick<AgentCatalog, "rowsOf">,
+    private readonly catalog: Pick<AgentCatalog, "rowsOf" | "rows" | "get">,
     private readonly accounts: Pick<AccountStore, "getUser" | "agentsGrantedTo" | "groupsGrantedAgent" | "groupsOf">,
   ) {}
 
@@ -38,6 +38,25 @@ export class PersonalAgentResolver {
 
   get(userId: string, ref: AgentGrantRef): PersonalAgentView | null {
     return this.list(userId).find(item => item.ownerAccountId === ref.ownerAccountId && item.agentId === ref.agentId) ?? null;
+  }
+
+  /**
+   * Discovery-only public Agents: sanitized summaries of other accounts' enabled public Agents that the caller does not
+   * already own or hold a grant for. This never turns publication into an invocation grant; callers still need `get`.
+   */
+  publicList(userId: string): PersonalAgentView[] {
+    if (this.accounts.getUser(userId)?.enabled !== true) return [];
+    const known = new Set(this.list(userId).map(item => `${item.ownerAccountId}\u0000${item.agentId}`));
+    return this.catalog.rows()
+      .filter(row => row.enabled && row.kind === "local" && row.pzoneAccess === "public"
+        && !known.has(`${row.ownerAccountId}\u0000${row.agentId}`))
+      .map(view);
+  }
+
+  /** A public Agent summary by stable ref, discoverable without a grant but not thereby callable. */
+  getPublic(ref: AgentGrantRef): PersonalAgentView | null {
+    const row = this.catalog.get(ref);
+    return row !== null && row.enabled && row.kind === "local" && row.pzoneAccess === "public" ? view(row) : null;
   }
 
   /** Groups an Agent the caller owns is granted to (read-only for the owner); null when the caller does not own it. */

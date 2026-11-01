@@ -97,14 +97,19 @@ export function parseAgentRef(value: unknown): { ownerAccountId: string; agentId
 export const agentRef = (view: Pick<PersonalAgentView, "ownerAccountId" | "agentId">): string => `${view.ownerAccountId}/${view.agentId}`;
 
 /** Public Agent view plus what this principal may do with it. Never instructions, model, skills or paths. */
-export function agentPayload(view: PersonalAgentView, principalId: string): Record<string, unknown> {
+export function agentPayload(
+  view: PersonalAgentView,
+  principalId: string,
+  callable: { submitTask: boolean; reason?: string } = { submitTask: view.kind === "local" },
+): Record<string, unknown> {
   return {
     ref: agentRef(view), ownerAccountId: view.ownerAccountId, agentId: view.agentId, revision: view.revision, name: view.name,
     access: view.access, serviceProfile: view.serviceProfile, kind: view.kind, enabled: true,
     callable: {
-      submitTask: view.kind === "local",
+      submitTask: callable.submitTask,
       getTask: true,
       update: view.ownerAccountId === principalId,
+      ...(callable.reason === undefined ? {} : { reason: callable.reason }),
     },
   };
 }
