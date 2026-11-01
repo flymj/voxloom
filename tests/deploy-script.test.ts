@@ -203,6 +203,27 @@ const bunStub = [
 
 const scpStub = ["#!/usr/bin/env bash", 'printf \'scp %s\\n\' "$*" >> "$CALLS"', "exit 0", ""].join("\n");
 
+test("an already current control schema never re-enters the legacy upgrade gate", async () => {
+  const start=script.indexOf('if test -f "${REMOTE_DATA_DIR}/control/personal-tools.sqlite"');
+  const block=script.slice(start,script.indexOf('repair_report=',start)).replaceAll('\\$','$');
+  await mkdir(join(projectRoot,'.qoder'),{recursive:true});
+  const root=await realpath(await mkdtemp(join(projectRoot,'.qoder','deploy-schema-')));gateRoots.push(root);
+  await mkdir(join(root,'control'));
+  const database=join(root,'control','personal-tools.sqlite'),binary=join(root,'candidate'),marker=join(root,'upgraded');
+  await writeFile(binary+'.next','#!/bin/sh\nprintf called > "$MARKER"\n');await chmod(binary+'.next',0o700);
+  for(const version of [36,26]){
+    const header=Buffer.alloc(100);header.write('SQLite format 3\0');header.writeUInt32BE(version,60);await writeFile(database,header);
+    await rm(marker,{force:true});
+    const result=spawnSync('bash',['-c','set -eu\n'+block],{encoding:'utf8',env:{...process.env,REMOTE_DATA_DIR:root,REMOTE_BIN:binary,MARKER:marker}});
+    expect(result.status).toBe(0);
+    expect(await readFile(marker,'utf8').catch(()=>null)).toBe(version===36?null:'called');
+    expect(await readFile(database)).toEqual(header);
+  }
+  await rm(marker,{force:true});await writeFile(database,Buffer.alloc(100));
+  const invalid=spawnSync('bash',['-c','set -eu\n'+block],{encoding:'utf8',env:{...process.env,REMOTE_DATA_DIR:root,REMOTE_BIN:binary,MARKER:marker}});
+  expect(invalid.status).not.toBe(0);expect(await readFile(marker,'utf8').catch(()=>null)).toBeNull();
+});
+
 async function deployGate(options: {
   remoteVoxloom?: string;
   remoteRuntime?: string;

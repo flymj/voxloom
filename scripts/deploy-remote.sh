@@ -9,6 +9,7 @@ REMOTE_AERIE_DIR="${VOXLOOM_REMOTE_AERIE_DIR:-/home/flymj/workspace/fly-family/a
 REMOTE_BIN="${VOXLOOM_REMOTE_BIN:-/home/flymj/bin/voxloom}"
 REMOTE_AERIE_BIN="${VOXLOOM_REMOTE_AERIE_BIN:-/home/flymj/bin/aerie}"
 REMOTE_DATA_DIR="${VOXLOOM_REMOTE_DATA_DIR:-/home/flymj/.voxloom/data}"
+REMOTE_BACKUP_ROOT="${VOXLOOM_REMOTE_BACKUP_ROOT:-${REMOTE_DATA_DIR}/backups}"
 REMOTE_TMPDIR="${VOXLOOM_REMOTE_TMPDIR:-/home/flymj/tmp}"
 BUN_VERSION="${VOXLOOM_BUILD_BUN_VERSION:-1.3.14}"
 # Use an independent clean checkout through VOXLOOM_REMOTE_AERIE_DIR when the
@@ -285,8 +286,9 @@ systemctl --user disable --now "\${units[@]}"
 test "\$(systemctl --user is-active voxloom.service || true)" != active
 test "\$(systemctl --user is-active voxloom-console.service || true)" != active
 registry_continuity_before="\$(cd "${REMOTE_DIR}" && bunx bun@${BUN_VERSION} scripts/registry-continuity.ts "${REMOTE_DATA_DIR}/registry.sqlite")"
-backup_dir="${REMOTE_DATA_DIR}/backups/deploy-\$(date +%Y%m%d-%H%M%S)"
+backup_dir="${REMOTE_BACKUP_ROOT}/deploy-\$(date +%Y%m%d-%H%M%S)"
 mkdir -p "\$backup_dir"
+chmod 0700 "\$backup_dir"
 for path in "${REMOTE_DATA_DIR}"/registry.sqlite*; do
   test -e "\$path" || continue
   cp -a "\$path" "\$backup_dir/"
@@ -324,7 +326,12 @@ backup_complete=1
 # Later candidate commands may initialize control even on a fresh installation.
 control_upgrade_started=1
 if test -f "${REMOTE_DATA_DIR}/control/personal-tools.sqlite"; then
-  "${REMOTE_BIN}.next" --data-dir "${REMOTE_DATA_DIR}" personal twin-upgrade
+  # Current quarantined data intentionally retains occupied claims. Inspect its
+  # header without opening SQLite; there is no legacy migration to repeat.
+  control_schema="\$(python3 -c 'import sys; h=open(sys.argv[1],"rb").read(100); assert len(h)==100 and h[:15]==b"SQLite format 3" and h[15]==0, "invalid control header"; print(int.from_bytes(h[60:64],"big"))' "${REMOTE_DATA_DIR}/control/personal-tools.sqlite")"
+  if test "\$control_schema" != 36; then
+    "${REMOTE_BIN}.next" --data-dir "${REMOTE_DATA_DIR}" personal twin-upgrade
+  fi
 fi
 repair_report="\$(cd "${REMOTE_DIR}" && bunx bun@${BUN_VERSION} scripts/coding-projection-repair.ts --data-dir "${REMOTE_DATA_DIR}" --json)"
 printf '%s' "\$repair_report" | bunx bun@${BUN_VERSION} -e '
