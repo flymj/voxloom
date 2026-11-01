@@ -42,6 +42,7 @@ export interface McpToolSpec {
 
 const refProperty = { type: "string", description: "Stable Agent reference `<ownerAccountId>/<agentId>`." };
 const taskIdProperty = { type: "string", minLength: 1, maxLength: 128 };
+const receiptProperty = { type: "string", minLength: 1, maxLength: 128, description: "Task-scoped receipt from an anonymous submit_task response; authorizes only that task." };
 /** Configuration fields shared by create/update; validation and confirmation stay in AdminService. */
 const agentConfigurationProperties = {
   serviceProfile: { type: "object", properties: {
@@ -125,24 +126,24 @@ export const MCP_TOOLS: McpToolSpec[] = [
     expectedRevision: { type: "integer", minimum: 1 },
     action: { type: "string", enum: ["pause", "resume", "stop"] },
   }, required: ["loopId", "expectedRevision", "action"], additionalProperties: false } },
-  { name: "get_task", description: "One task owned by the principal.", inputSchema: { type: "object", properties: { taskId: taskIdProperty }, required: ["taskId"], additionalProperties: false } },
+  { name: "get_task", description: "One task owned by the principal.", inputSchema: { type: "object", properties: { taskId: taskIdProperty, receipt: receiptProperty }, required: ["taskId"], additionalProperties: false } },
   { name: "list_tasks", description: "The principal's tasks, newest first.", inputSchema: { type: "object", properties: {
     limit: { type: "integer", minimum: 1, maximum: 100 }, filter: { type: "string", enum: ["all", "attention", "running", "done"] }, teamId: { type: "string", minLength: 1, maxLength: 128 },
   }, additionalProperties: false } },
   { name: "task_events", description: "Read a task's run events after a cursor.", inputSchema: { type: "object", properties: {
-    taskId: taskIdProperty, after: { type: "integer", minimum: 0 }, limit: { type: "integer", minimum: 1, maximum: 500 },
+    taskId: taskIdProperty, receipt: receiptProperty, after: { type: "integer", minimum: 0 }, limit: { type: "integer", minimum: 1, maximum: 500 },
   }, required: ["taskId"], additionalProperties: false } },
   { name: "list_task_artifacts", description: "Read-only artifact metadata for one task the principal owns or is assigned; no bytes are returned.", inputSchema: { type: "object", properties: {
-    taskId: taskIdProperty,
+    taskId: taskIdProperty, receipt: receiptProperty,
   }, required: ["taskId"], additionalProperties: false } },
   { name: "get_task_artifact", description: "Download one task artifact revision up to 1 MiB. Text and JSON are returned as utf8, other media types as base64.", inputSchema: { type: "object", properties: {
-    taskId: taskIdProperty,
+    taskId: taskIdProperty, receipt: receiptProperty,
     revisionId: { type: "string", minLength: 1, maxLength: 128 },
   }, required: ["taskId", "revisionId"], additionalProperties: false } },
   { name: "reply_task", description: "Answer a task parked on a question. expectedRevision is required.", inputSchema: { type: "object", properties: {
-    taskId: taskIdProperty, expectedRevision: { type: "integer", minimum: 1 }, message: { type: "string", minLength: 1, maxLength: 4000 },
+    taskId: taskIdProperty, receipt: receiptProperty, expectedRevision: { type: "integer", minimum: 1 }, message: { type: "string", minLength: 1, maxLength: 4000 },
   }, required: ["taskId", "expectedRevision", "message"], additionalProperties: false } },
-  { name: "cancel_task", description: "Cancel a task owned by the principal.", inputSchema: { type: "object", properties: { taskId: taskIdProperty }, required: ["taskId"], additionalProperties: false } },
+  { name: "cancel_task", description: "Cancel a task owned by the principal.", inputSchema: { type: "object", properties: { taskId: taskIdProperty, receipt: receiptProperty }, required: ["taskId"], additionalProperties: false } },
   { name: "approve_task", description: "Approve or reject a pending approval. expectedRevision is required.", inputSchema: { type: "object", properties: {
     taskId: taskIdProperty, expectedRevision: { type: "integer", minimum: 1 }, approvalId: { type: "string", minLength: 1, maxLength: 200 },
     decision: { type: "string", enum: ["approve", "reject"] },
@@ -282,6 +283,8 @@ export function taskPayload(view: PersonalTaskView): Record<string, unknown> {
     approvals: view.approvals, selfApprovals: view.selfApprovals ?? [], mcpApprovals: view.mcpApprovals ?? [],
     attentionSource: view.attentionSource ?? null, collaboration: view.collaboration ?? null,
     cancellationRequested: view.request.revokedAt !== null && !["completed", "failed", "cancelled"].includes(view.status),
+    ...(typeof (view as unknown as { guestReceipt?: unknown }).guestReceipt === "string"
+      ? { receipt: (view as unknown as { guestReceipt: string }).guestReceipt } : {}),
   };
 }
 

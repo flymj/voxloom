@@ -112,7 +112,7 @@ export class McpInboundHttp {
             ? requested : MCP_INBOUND_PROTOCOL_VERSION,
           capabilities: { tools: { listChanged: false } },
           serverInfo: { name: MCP_INBOUND_SERVER_NAME, version: MCP_INBOUND_SERVER_VERSION },
-          instructions: "VoxLoom Agents and isolated task runs. Use list_agents or list_agent_entries to choose a published or granted Agent; an entry's ownerLabel is the publisher name shown by @publisher/agent, while ref remains the stable authority. Submit asynchronous work with submit_task and a stable idempotencyKey, immediately retain the returned service/taskId, and follow it with get_task/list_tasks/task_events. A lost transport response is outcome_unknown, not permission to submit a new key. Reconnecting does not cancel a task. Read the current approval revision before reply/approve and the Agent/entry revision before update/publish. An anonymous client receives voxloom.recoveryCode once; pass it back on a later initialize to reattach the same guest tasks after losing the session capability. Every failure names a stable code.",
+          instructions: "VoxLoom Agents and isolated task runs. Use list_agents or list_agent_entries to choose a published or granted Agent; an entry's ownerLabel is the publisher name shown by @publisher/agent, while ref remains the stable authority. Submit asynchronous work with submit_task and a stable idempotencyKey, immediately retain the returned service/taskId, and follow it with get_task/list_tasks/task_events. A lost transport response is outcome_unknown, not permission to submit a new key. Reconnecting does not cancel a task. Read the current approval revision before reply/approve and the Agent/entry revision before update/publish. An anonymous client receives voxloom.recoveryCode once; pass it back on a later initialize to reattach the same guest tasks after losing the session capability. An anonymous submit_task also returns a task-scoped receipt; retain it and pass receipt (never a URL) to get_task/task_events/artifacts if that session is lost. Every failure names a stable code.",
         };
         // An anonymous initialize creates a bounded, recoverable task capability. It is never a task id or a cookie.
         if (auth.principal.anonymous === true && this.options.createAnonymousSession !== undefined) {
@@ -131,8 +131,10 @@ export class McpInboundHttp {
       if (typeof name !== "string" || name.length === 0 || name.length > 80) return rpcError(id, -32602, "Invalid parameters");
       const args = params.arguments === undefined ? {} : params.arguments;
       if (!isRecord(args)) return rpcError(id, -32602, "Invalid parameters");
-      // Anonymous callers may only discover published Agents; refuse stateful tools before any forwarding.
-      if (auth.principal.anonymous === true && !["server_info", "list_agents", "get_agent", "list_agent_entries"].includes(name)) {
+      // Anonymous callers may only discover published Agents, unless a task-scoped receipt authorizes that one task.
+      const receiptAuthorized = typeof args.receipt === "string"
+        && ["get_task", "task_events", "list_task_artifacts", "get_task_artifact", "reply_task", "cancel_task"].includes(name);
+      if (auth.principal.anonymous === true && !receiptAuthorized && !["server_info", "list_agents", "get_agent", "list_agent_entries"].includes(name)) {
         return rpcResult(id, {
           content: [{ type: "text", text: JSON.stringify({ code: "auth_required", message: "This operation needs a personal mcp-scoped token." }) }],
           isError: true,

@@ -79,6 +79,16 @@ function serverInfo(context: InboundToolContext): unknown {
 }
 
 /** Executes the tools that this process owns directly (Agents listing and all task operations). */
+/** A task-scoped receipt is a bearer for exactly one guest task and nothing else. */
+function guestTaskActor(principal: McpPrincipal, args: Record<string, unknown>, taskId: string, service: PersonalToolsService): string {
+  if (principal.anonymous !== true) return principal.userId;
+  const receipt = optionalString(args.receipt, "receipt", 1, 128);
+  if (receipt === undefined) throw new McpToolError("auth_required", "This task needs its receipt or a personal mcp-scoped token.");
+  const resolved = service.resolveGuestReceipt(receipt);
+  if (resolved === null || resolved.taskId !== taskId) throw new McpToolError("not_found", "Task not found.");
+  return resolved.guestId;
+}
+
 export async function executeInboundTool(name: string, args: Record<string, unknown>, context: InboundToolContext): Promise<ToolOutcome> {
   const { principal, service } = context;
   try {
@@ -86,7 +96,9 @@ export async function executeInboundTool(name: string, args: Record<string, unkn
     if (principal.preset === "usage" && MANAGEMENT_MCP_TOOLS.has(name)) {
       return toolError("scope_required", "This operation requires a management-preset credential.");
     }
-    if (principal.anonymous === true && !["server_info", "list_agents", "get_agent", "list_agent_entries"].includes(name)) {
+    const receiptCall = typeof args.receipt === "string"
+      && ["get_task", "task_events", "list_task_artifacts", "get_task_artifact", "reply_task", "cancel_task"].includes(name);
+    if (principal.anonymous === true && !receiptCall && !["server_info", "list_agents", "get_agent", "list_agent_entries"].includes(name)) {
       return toolError("auth_required", "This operation needs a personal mcp-scoped token. Run `voxloom login` and connect with that profile.");
     }
     switch (name) {
@@ -232,7 +244,7 @@ export async function executeInboundTool(name: string, args: Record<string, unkn
       }
       case "get_task": {
         const taskId = requireString(args.taskId, "taskId", 1, 128);
-        return ok(taskPayload(await service.task(principal.userId, taskId)));
+        return ok(taskPayload(await service.task(guestTaskActor(principal, args, taskId, service), taskId)));
       }
       case "list_tasks": {
         const limit = optionalInteger(args.limit, "limit", 1, 100) ?? 20;
@@ -246,13 +258,14 @@ export async function executeInboundTool(name: string, args: Record<string, unkn
         const taskId = requireString(args.taskId, "taskId", 1, 128);
         const after = optionalInteger(args.after, "after", 0, Number.MAX_SAFE_INTEGER) ?? 0;
         const limit = optionalInteger(args.limit, "limit", 1, 500) ?? 100;
-        await service.task(principal.userId, taskId); // ownership, mapped to not_found
-        const page = service.taskEventsPage(principal.userId, taskId, after, limit);
+        const actor = guestTaskActor(principal, args, taskId, service);
+        await service.task(actor, taskId); // ownership, mapped to not_found
+        const page = service.taskEventsPage(actor, taskId, after, limit);
         return ok({ events: page.events, next: page.next, expired: page.expired });
       }
       case "list_task_artifacts": {
         const taskId = requireString(args.taskId, "taskId", 1, 128);
-        const detail = await service.collaboration(principal.userId, taskId);
+        const detail = await service.collaboration(guestTaskActor(principal, args, taskId, service), taskId);
         return ok({ taskId, artifacts: detail.artifacts.map(artifact => ({
           artifactId: artifact.artifactId, revisionId: artifact.revisionId, kind: artifact.kind, name: artifact.name,
           description: artifact.description, mediaType: artifact.mediaType, sizeBytes: artifact.sizeBytes, state: artifact.state,
@@ -262,7 +275,7 @@ export async function executeInboundTool(name: string, args: Record<string, unkn
       case "get_task_artifact": {
         const taskId = requireString(args.taskId, "taskId", 1, 128);
         const revisionId = requireString(args.revisionId, "revisionId", 1, 128);
-        const file = await service.artifactDownload(principal.userId, taskId, revisionId);
+        const file = await service.artifactDownload(guestTaskActor(principal, args, taskId, service), taskId, revisionId);
         if (file.bytes.byteLength > 1_048_576) return toolError("payload_too_large", "The artifact is larger than the 1 MiB MCP transfer limit.");
         const mediaType = file.mediaType.toLowerCase();
         const textLike = mediaType.startsWith("text/") || mediaType.includes("+json") || mediaType.includes("+xml")
@@ -282,12 +295,13 @@ export async function executeInboundTool(name: string, args: Record<string, unkn
         const taskId = requireString(args.taskId, "taskId", 1, 128);
         const expectedRevision = requireRevision(args.expectedRevision, "expectedRevision");
         const message = requireString(args.message, "message", 1, 4_000);
-        return ok(taskPayload(await service.replyTask(principal.userId, taskId, expectedRevision, message)));
+        return ok(taskPayload(await service.replyTask(guestTaskActor(principal, args, taskId, service), taskId, expectedRevision, message)));
       }
       case "cancel_task": {
         const taskId = requireString(args.taskId, "taskId", 1, 128);
-        await service.cancelTask(principal.userId, taskId);
-        return ok(taskPayload(await service.task(principal.userId, taskId)));
+        const actor = guestTaskActor(principal, args, taskId, service);
+        await service.cancelTask(actor, taskId);
+        return ok(taskPayload(await service.task(actor, taskId)));
       }
       case "approve_task": {
         const taskId = requireString(args.taskId, "taskId", 1, 128);

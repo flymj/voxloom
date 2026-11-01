@@ -96,6 +96,15 @@ CREATE TABLE IF NOT EXISTS personal_mcp_guest_tasks (
   created_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS personal_mcp_guest_tasks_entry ON personal_mcp_guest_tasks(entry_id, created_at);
+CREATE TABLE IF NOT EXISTS personal_mcp_guest_receipts (
+  receipt_digest TEXT PRIMARY KEY NOT NULL CHECK (length(receipt_digest) = 64),
+  task_id TEXT NOT NULL UNIQUE,
+  guest_id TEXT NOT NULL,
+  entry_id TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  revoked INTEGER NOT NULL DEFAULT 0 CHECK(revoked IN (0,1))
+);
+CREATE INDEX IF NOT EXISTS personal_mcp_guest_receipts_guest ON personal_mcp_guest_receipts(guest_id);
 PRAGMA user_version = 1;
 `;
 
@@ -104,6 +113,7 @@ function randomToken(prefix: string): string {
 }
 const guestSessionId = (): string => randomToken("vgs");
 const guestRecoveryCode = (): string => randomToken("vgr");
+const guestTaskReceipt = (): string => randomToken("vtr");
 
 function canonical(value: unknown): string {
   if (Array.isArray(value)) return `[${value.map(canonical).join(",")}]`;
@@ -225,6 +235,26 @@ export class McpEntryStore {
   recordGuestTask(entryId: string, guestId: string, taskId: string, now = Date.now()): void {
     this.db.query("INSERT OR IGNORE INTO personal_mcp_guest_tasks(task_id,entry_id,guest_id,created_at) VALUES(?,?,?,?)")
       .run(taskId, entryId, guestId, now);
+  }
+
+  /** A task-scoped bearer receipt; the raw value is returned once and only its digest is stored. */
+  issueGuestReceipt(guestId: string, entryId: string, taskId: string, now = Date.now()): string | null {
+    const receipt = guestTaskReceipt();
+    try {
+      this.db.query("INSERT INTO personal_mcp_guest_receipts(receipt_digest,task_id,guest_id,entry_id,created_at,revoked) VALUES(?,?,?,?,?,0)")
+        .run(createHash("sha256").update(receipt).digest("hex"), taskId, guestId, entryId, now);
+      return receipt;
+    } catch { return null; }
+  }
+
+  /** Resolves a task receipt while its guest session is still live; never crosses to another task or guest. */
+  resolveGuestReceipt(receipt: string, now = Date.now()): { guestId: string; taskId: string; entryId: string } | null {
+    if (!/^vtr_[0-9a-f]{64}$/u.test(receipt)) return null;
+    const row = this.db.query(`SELECT r.task_id,r.guest_id,r.entry_id FROM personal_mcp_guest_receipts r
+      JOIN personal_mcp_guest_sessions s ON s.guest_id=r.guest_id
+      WHERE r.receipt_digest=? AND r.revoked=0 AND s.revoked=0 AND s.expires_at>?`)
+      .get(createHash("sha256").update(receipt).digest("hex"), now) as { task_id: string; guest_id: string; entry_id: string } | null;
+    return row === null ? null : { guestId: row.guest_id, taskId: row.task_id, entryId: row.entry_id };
   }
 
   get(ownerAccountId: string, agentId: string): McpEntryView | null {

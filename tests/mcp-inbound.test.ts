@@ -643,6 +643,13 @@ test("an explicitly enabled public entry admits a bounded anonymous task through
   expect(submitted.status).toBe(200);
   const task = JSON.parse(submitted.body.result.content[0].text);
   expect(task.status).not.toBe("failed");
+  expect(task.receipt).toMatch(/^vtr_[0-9a-f]{64}$/u);
+  // The task-scoped receipt alone reads that task; it cannot read a different one or list tasks.
+  const receiptRead = await f.rpc(null, "tools/call", { name: "get_task", arguments: { taskId: task.taskId, receipt: task.receipt } });
+  expect(JSON.parse(receiptRead.body.result.content[0].text).taskId).toBe(task.taskId);
+  const wrongReceipt = await f.rpc(null, "tools/call", { name: "get_task", arguments: { taskId: "other-task", receipt: task.receipt } });
+  expect(JSON.parse(wrongReceipt.body.result.content[0].text).code).toBe("not_found");
+  expect(JSON.parse((await f.rpc(null, "tools/call", { name: "list_tasks", arguments: {} })).body.result.content[0].text).code).toBe("auth_required");
   for (let i = 0; i < 400; i += 1) {
     const view = await f.rpc(null, "tools/call", { name: "get_task", arguments: { taskId: task.taskId } }, 3, session);
     const payload = JSON.parse(view.body.result.content[0].text);
@@ -671,6 +678,9 @@ test("an explicitly enabled public entry admits a bounded anonymous task through
   expect(rotated).not.toBe(recoveryCode);
   const recoveredView = await f.rpc(null, "tools/call", { name: "get_task", arguments: { taskId: task.taskId } }, 7, recovered.sessionId!);
   expect(JSON.parse(recoveredView.body.result.content[0].text).taskId).toBe(task.taskId);
+  // The task receipt is independent of the transport session and survives recovery.
+  const receiptView = await f.rpc(null, "tools/call", { name: "get_task", arguments: { taskId: task.taskId, receipt: task.receipt } }, 70);
+  expect(JSON.parse(receiptView.body.result.content[0].text).taskId).toBe(task.taskId);
   // The replaced session no longer identifies the guest, and the old recovery code cannot be replayed.
   expect(JSON.parse((await f.rpc(null, "tools/call", { name: "get_task", arguments: { taskId: task.taskId } }, 8, session)).body.result.content[0].text).code).toBe("auth_required");
   const replay = await f.rpc(null, "initialize", { protocolVersion: "2024-11-05", recoveryCode });

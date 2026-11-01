@@ -74,6 +74,18 @@ test("guest recovery replaces the session, rotates the code and never revives a 
   expect(store.recoverGuest(expired.recoveryCode, now + 11)).toBeNull();
 });
 
+test("task receipts resolve only their own guest task while the guest is live", () => {
+  const { store } = fixture();
+  const guest = store.createGuest(1_000, 10_000);
+  const receipt = store.issueGuestReceipt(guest.guestId, "entry-1", "task-1", 1_000)!;
+  expect(receipt).toMatch(/^vtr_[0-9a-f]{64}$/u);
+  expect(store.resolveGuestReceipt(receipt, 1_001)).toEqual({ guestId: guest.guestId, taskId: "task-1", entryId: "entry-1" });
+  expect(store.issueGuestReceipt(guest.guestId, "entry-1", "task-1", 1_001)).toBeNull();
+  expect(store.resolveGuestReceipt("vtr_" + "0".repeat(64), 1_001)).toBeNull();
+  store.revokeGuest(guest.sessionId);
+  expect(store.resolveGuestReceipt(receipt, 1_001)).toBeNull();
+});
+
 test("an old guest table without recovery_digest opens and gains the column", () => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "voxloom-mcp-entries-old-")));
   cleanups.push(() => rmSync(root, { recursive: true, force: true }));

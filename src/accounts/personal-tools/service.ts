@@ -1513,6 +1513,7 @@ export class PersonalToolsService implements PersonalHttpService {
     return this.#mcpEntries.recoverGuest(recoveryCode);
   }
   resolveGuestSession(sessionId: string): string | null { return this.#mcpEntries.resolveGuest(sessionId); }
+  resolveGuestReceipt(receipt: string): { guestId: string; taskId: string; entryId: string } | null { return this.#mcpEntries.resolveGuestReceipt(receipt); }
   revokeGuestSession(sessionId: string): void { this.#mcpEntries.revokeGuest(sessionId); }
 
   /** The published Agent definition at the entry's bound revision; never instructions to callers. */
@@ -1544,7 +1545,7 @@ export class PersonalToolsService implements PersonalHttpService {
   }
 
   /** Submit to a published entry: the caller owns the task, the publisher's declared capabilities serve it. */
-  async createMcpEntryTask(userId: string, entry: McpEntryView, input: { agent: PersonalRequestAgent; input: string; idempotencyKey: string }): Promise<PersonalTaskView> {
+  async createMcpEntryTask(userId: string, entry: McpEntryView, input: { agent: PersonalRequestAgent; input: string; idempotencyKey: string }): Promise<PersonalTaskView & { guestReceipt?: string }> {
     if (entry.ownerAccountId !== input.agent.ownerAccountId || entry.agentId !== input.agent.agentId) fail("NOT_FOUND");
     const guest = this.#mcpEntries.isGuest(userId);
     // Anonymous real work is admitted only when the entry deliberately enabled it for a public audience.
@@ -1573,6 +1574,8 @@ export class PersonalToolsService implements PersonalHttpService {
       { requester: { kind: "account", accountId: userId }, allowEmptyPolicy: actionIds.length === 0 });
     if (guest) {
       try { this.#mcpEntries.recordGuestTask(entry.entryId, userId, view.request.requestId); } catch { /* the task remains owned by the guest session */ }
+      const receipt = this.#mcpEntries.issueGuestReceipt(userId, entry.entryId, view.request.requestId);
+      return receipt === null ? view : { ...view, guestReceipt: receipt };
     }
     return view;
   }
