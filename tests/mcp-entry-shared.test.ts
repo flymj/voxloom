@@ -170,6 +170,33 @@ test("testMcpServer reports configured tool levels without exposing the endpoint
   await expect(f.service.testMcpServer(PLATFORM_OWNER_ACCOUNT_ID, "missing")).rejects.toMatchObject({ code: "NOT_FOUND" });
 });
 
+test("continuous tasks are listed and controlled only through their own source principal", async () => {
+  const f = await fixture();
+  const other = "55555555-5555-4555-8555-555555555555";
+  const coordinator = f.registry.createAgent({ displayName: "Watcher", modelId: "fixture.model", instructions: "Watch.", continuousTask: { enabled: true } });
+  const now = Date.now();
+  const loop = f.service.loops().createQueued({
+    conversationKey: JSON.stringify([caller, "web", `web:${caller}`, caller, PLATFORM_OWNER_ACCOUNT_ID, coordinator.agentId]),
+    agentId: coordinator.agentId, goal: "Watch the release", now, sessionKey: "s",
+    source: { provider: "web", connectionScope: `web:${caller}`, conversationId: caller, messageId: "m0" },
+  });
+  expect(f.service.listLoops(caller)).toEqual([expect.objectContaining({ loopId: loop.loopId, status: "waiting", revision: 1 })]);
+  expect(f.service.listLoops(other)).toEqual([]);
+  await expect(f.service.controlLoop(other, loop.loopId, 1, "pause")).rejects.toMatchObject({ code: "NOT_FOUND" });
+
+  const paused = await f.service.controlLoop(caller, loop.loopId, 1, "pause");
+  expect(paused).toMatchObject({ loopId: loop.loopId, status: "paused", revision: 2 });
+  await expect(f.service.controlLoop(caller, loop.loopId, 1, "resume")).rejects.toMatchObject({ code: "CONFLICT" });
+  const resumed = await f.service.controlLoop(caller, loop.loopId, 2, "resume");
+  expect(resumed).toMatchObject({ status: "waiting", revision: 3 });
+  // A resume after the Agent's continuous capability is withdrawn is refused.
+  f.registry.updateAgent(coordinator.agentId, coordinator.revision, { continuousTask: { enabled: false } });
+  await f.service.controlLoop(caller, loop.loopId, 3, "pause");
+  await expect(f.service.controlLoop(caller, loop.loopId, 4, "resume")).rejects.toMatchObject({ code: "INVALID_INPUT" });
+  const stopped = await f.service.controlLoop(caller, loop.loopId, 4, "stop");
+  expect(stopped).toMatchObject({ status: "stopped" });
+});
+
 test("an entry with audience granted still requires an existing Agent grant", async () => {
   const f = await fixture();
   const entry = await f.service.publishMcpEntry(PLATFORM_OWNER_ACCOUNT_ID, {

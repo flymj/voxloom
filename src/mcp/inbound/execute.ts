@@ -268,6 +268,18 @@ export async function executeInboundTool(name: string, args: Record<string, unkn
         if (decision !== "approve" && decision !== "reject") throw new McpToolError("invalid_arguments", "decision must be approve or reject.");
         return ok(taskPayload(await service.decideApproval(principal.userId, taskId, approvalId, expectedRevision, decision)));
       }
+      case "control_loop": {
+        if (principal.anonymous === true || principal.guest === true) return toolError("auth_required", "Continuous tasks require a personal mcp-scoped token.");
+        const loopId = requireString(args.loopId, "loopId", 1, 128);
+        const expectedRevision = requireRevision(args.expectedRevision, "expectedRevision");
+        const action = requireString(args.action, "action", 1, 16);
+        if (!["pause", "resume", "stop"].includes(action)) throw new McpToolError("invalid_arguments", "action must be pause, resume or stop.");
+        return ok(await service.controlLoop(principal.userId, loopId, expectedRevision, action as "pause" | "resume" | "stop"));
+      }
+      case "list_loops": {
+        if (principal.anonymous === true || principal.guest === true) return toolError("auth_required", "Continuous tasks require a personal mcp-scoped token.");
+        return ok({ loops: service.listLoops(principal.userId) });
+      }
       case "list_teams": {
         if (principal.anonymous === true || principal.guest === true) return toolError("auth_required", "Teams require a personal mcp-scoped token.");
         if (context.teams === undefined) return toolError("unavailable", "Team listing is unavailable in this deployment.");

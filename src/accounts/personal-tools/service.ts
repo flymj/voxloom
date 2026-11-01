@@ -4,7 +4,7 @@ import { allowsTrustedTwinHostExecution } from "./digital-twin/execution-policy.
 import { TwinAdmissionInvalidError } from "./digital-twin/admission.ts";
 import { TwinHost } from "./digital-twin/composition.ts";
 import { TwinResourceAuthority } from "./digital-twin/resource-authority.ts";
-import { createLoopExecutionPort } from "../../loops/execution-port.ts";
+import { createLoopExecutionPort, loopView } from "../../loops/execution-port.ts";
 import type { PublicConversation } from "./channel-public-context.ts";
 import { personalWorkspaceScope } from "./workspace-scope.ts";
 import type { ScheduleConversationDelivery, ScheduleOrigin } from "./schedule-conversation.ts";
@@ -1804,6 +1804,48 @@ export class PersonalToolsService implements PersonalHttpService {
   setLoopLeaseGuard(guard: (() => boolean) | null): void { this.#loopLeaseGuard=guard; }
   /** Parent-only loop storage; callers must independently authorize the conversation. */
   loops(): import("../../loops/store.ts").LoopStore { return this.#store.loops(); }
+
+  /** The personal identity a loop's source is bound to; null means this surface cannot attribute it. */
+  #loopPrincipal(loop: import("../../loops/store.ts").LoopRecord): string | null {
+    const source = loop.source as { provider?: unknown; conversationId?: unknown } | null;
+    if (source === null || typeof source !== "object" || typeof source.conversationId !== "string") return null;
+    if (source.provider === "web") return source.conversationId;
+    if (source.provider === "mcp" && source.conversationId.startsWith("mcp:")) return source.conversationId.slice(4);
+    return null;
+  }
+
+  /** Continuous tasks whose own source belongs to this principal; other conversation kinds stay behind their own gates. */
+  listLoops(userId: string): Array<Record<string, unknown>> {
+    guarded(() => this.#store.accounts(userId));
+    return this.#store.loops().all().filter(loop => this.#loopPrincipal(loop) === userId).slice(0, 50).map(loopView);
+  }
+
+  /** Pause/resume/stop one attributed loop. The revision is mandatory; a stale one never guesses intent. */
+  async controlLoop(userId: string, loopId: string, expectedRevision: number, action: "pause" | "resume" | "stop"): Promise<Record<string, unknown>> {
+    guarded(() => this.#store.accounts(userId));
+    const loop = this.#store.loops().get(loopId);
+    if (loop === null || this.#loopPrincipal(loop) !== userId) throw new PersonalControlError("NOT_FOUND", "Continuous task not found.");
+    if (action === "resume") {
+      const source = loop.source as { provider?: string; mcpEntry?: { ownerAccountId?: string } } | null;
+      const owner = source?.mcpEntry?.ownerAccountId ?? (source?.provider === "web" ? userId : null);
+      const agent = owner === null || this.#execution === null ? null
+        : (this.#execution.loadAgent ?? loadTenantAgentDefinition)(this.#execution.paths, { ownerAccountId: owner, agentId: loop.agentId, revision: 0 });
+      if (agent === null || !agent.enabled || agent.kind !== "local" || !agent.continuousTask.enabled) {
+        throw new PersonalControlError("INVALID_INPUT", "Continuous tasks are disabled for this Agent.");
+      }
+    }
+    let updated: import("../../loops/store.ts").LoopRecord;
+    try { updated = this.#store.loops().control(loopId, expectedRevision, action, Date.now()); }
+    catch (error) {
+      const code = error instanceof Error ? error.message : "";
+      if (code === "not_found") throw new PersonalControlError("NOT_FOUND", "Continuous task not found.");
+      throw new PersonalControlError("CONFLICT", "The continuous task changed or does not allow that transition.");
+    }
+    if (action === "stop" && updated.status === "stopping" && updated.requestId !== null) {
+      try { await this.cancelTask(userId, updated.requestId); } catch { /* the stop remains requested */ }
+    }
+    return loopView(updated);
+  }
   verifyLoopCycle(origin: {loopId:string;generation:number;requestId:string}): boolean {
     const row=this.#store.loops().get(origin.loopId);
     return row?.status === "running" && row.generation === origin.generation && row.requestId === origin.requestId;

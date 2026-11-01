@@ -119,6 +119,12 @@ export const MCP_TOOLS: McpToolSpec[] = [
     teamRevision: { type: "integer", minimum: 1, description: "The exact team revision to run under; requires teamId." },
   }, required: ["agent", "input", "idempotencyKey"], additionalProperties: false } },
   { name: "list_teams", description: "Teams coordinated by the principal, with the exact revision submit_task requires. Empty when the principal coordinates none.", inputSchema: { type: "object", properties: {}, additionalProperties: false } },
+  { name: "list_loops", description: "Continuous tasks whose source belongs to the principal, newest first.", inputSchema: { type: "object", properties: {}, additionalProperties: false } },
+  { name: "control_loop", description: "Pause, resume or stop one continuous task. expectedRevision comes from list_loops; a stale revision is refused.", inputSchema: { type: "object", properties: {
+    loopId: { type: "string", minLength: 1, maxLength: 128 },
+    expectedRevision: { type: "integer", minimum: 1 },
+    action: { type: "string", enum: ["pause", "resume", "stop"] },
+  }, required: ["loopId", "expectedRevision", "action"], additionalProperties: false } },
   { name: "get_task", description: "One task owned by the principal.", inputSchema: { type: "object", properties: { taskId: taskIdProperty }, required: ["taskId"], additionalProperties: false } },
   { name: "list_tasks", description: "The principal's tasks, newest first.", inputSchema: { type: "object", properties: {
     limit: { type: "integer", minimum: 1, maximum: 100 }, filter: { type: "string", enum: ["all", "attention", "running", "done"] }, teamId: { type: "string", minLength: 1, maxLength: 128 },
