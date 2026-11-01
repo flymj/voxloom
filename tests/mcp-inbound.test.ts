@@ -398,10 +398,8 @@ test("a published Agent is discoverable by another account but stays non-callabl
   const f = await fixture();
   const aliceToken = await f.mcpToken(f.alice);
   const bobToken = await f.mcpToken(f.bob);
-  const created = await f.call(aliceToken, "create_agent", { name: "公开审查员" });
-  await f.call(aliceToken, "update_agent", {
-    ref: created.payload.ref, expectedRevision: created.payload.revision, access: "public",
-  });
+  const created = await f.call(aliceToken, "create_agent", { name: "公开审查员", access: "public" });
+  expect(created.payload).toMatchObject({ access: "public", revision: 1 });
   const listed = await f.call(bobToken, "list_agents", {});
   const discovered = listed.payload.agents.find((agent: { agentId: string }) => agent.agentId === created.payload.agentId);
   expect(discovered).toMatchObject({ ownerAccountId: f.alice.user.userId, access: "public", callable: { submitTask: false, reason: "not_granted" } });

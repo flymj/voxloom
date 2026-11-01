@@ -102,7 +102,7 @@ export class McpInboundHttp {
             ? requested : MCP_INBOUND_PROTOCOL_VERSION,
           capabilities: { tools: { listChanged: false } },
           serverInfo: { name: MCP_INBOUND_SERVER_NAME, version: MCP_INBOUND_SERVER_VERSION },
-          instructions: "VoxLoom Agents and isolated task runs. Every failure names a stable code; read the current revision before reply/update/approve.",
+          instructions: "VoxLoom Agents and isolated task runs. Use list_agents to choose a published or granted Agent; submit_task for asynchronous work (always with an idempotencyKey and keep the returned taskId); get_task/list_tasks/task_events to follow it. Reconnecting does not cancel a task. Read the current revision before reply/update/approve. Every failure names a stable code.",
         });
       }
       if (method === "ping") return rpcResult(id, {});

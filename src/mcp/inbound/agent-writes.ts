@@ -33,6 +33,11 @@ async function executeTenantAgentToolInner(name: string, args: Record<string, un
     const displayName = requireString(args.name, "name", 1, 120);
     const model = optionalString(args.model, "model", 1, 200);
     const instructions = optionalString(args.instructions, "instructions", 1, 64_000);
+    const access = optionalString(args.access, "access", 1, 16);
+    if (access !== undefined && !["off", "registered", "public"].includes(access)) {
+      throw new McpToolError("invalid_arguments", "access must be off, registered or public.");
+    }
+    const a2aPublished = optionalBoolean(args.a2aPublished, "a2aPublished");
     const idempotencyKey = optionalString(args.idempotencyKey, "idempotencyKey", 1, 200);
     if (idempotencyKey !== undefined) {
       const prior = deps.accounts.mcpIdempotency(principal.userId, name, idempotencyKey);
@@ -42,7 +47,13 @@ async function executeTenantAgentToolInner(name: string, args: Record<string, un
       }
     }
     try {
-      const fields: Record<string, unknown> = { displayName, ...(model === undefined ? {} : { modelId: model }), ...(instructions === undefined ? {} : { instructions }) };
+      const fields: Record<string, unknown> = {
+        displayName,
+        ...(model === undefined ? {} : { modelId: model }),
+        ...(instructions === undefined ? {} : { instructions }),
+        ...(access === undefined ? {} : { pzoneAccess: access }),
+        ...(a2aPublished === undefined ? {} : { a2aPublished }),
+      };
       const resolved = await applyAgentModelDefault(fields, { provisionsRoot: deps.provisionsRoot, loadCatalog: async () => await deps.admin.modelConfig() });
       if (!resolved.ok) {
         if (idempotencyKey !== undefined) deps.accounts.releaseMcpIdempotency(principal.userId, name, idempotencyKey);
@@ -52,6 +63,7 @@ async function executeTenantAgentToolInner(name: string, args: Record<string, un
       const payload = {
         agentId: created.agentId, revision: created.revision, ref: agentRef({ ownerAccountId: deps.ownerAccountId, agentId: created.agentId }),
         name: created.displayName, modelId: created.modelId, modelSource: resolved.modelSource,
+        access: created.pzoneAccess, a2aPublished: created.a2aPublished,
       };
       // The Agent exists even if recording the retry result fails: never release the claim (that would duplicate it).
       if (idempotencyKey !== undefined) {

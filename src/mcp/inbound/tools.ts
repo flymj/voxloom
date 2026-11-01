@@ -43,6 +43,7 @@ export const MCP_TOOLS: McpToolSpec[] = [
   { name: "create_agent", description: "Create an Agent. Omitted model uses the platform default shared model. idempotencyKey makes retries safe.", inputSchema: { type: "object", properties: {
     name: { type: "string", minLength: 1, maxLength: 120 }, model: { type: "string", minLength: 1, maxLength: 200 },
     instructions: { type: "string", minLength: 1, maxLength: 64000 }, idempotencyKey: { type: "string", minLength: 1, maxLength: 200 },
+    access: { type: "string", enum: ["off", "registered", "public"] }, a2aPublished: { type: "boolean" },
   }, required: ["name"], additionalProperties: false } },
   { name: "update_agent", description: "Update name/model/instructions/access/publication with an expected revision. Never retries a conflict.", inputSchema: { type: "object", properties: {
     ref: refProperty, expectedRevision: { type: "integer", minimum: 1 }, name: { type: "string", minLength: 1, maxLength: 120 },
