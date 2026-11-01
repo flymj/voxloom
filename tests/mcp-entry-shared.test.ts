@@ -214,6 +214,31 @@ test("read-only MCP servers can be added and removed in the caller's own scope",
   expect(codeOf(() => f.service.removeMcpServer(PLATFORM_OWNER_ACCOUNT_ID, "gitlab"))).toBe("NOT_FOUND");
 });
 
+test("a personal MCP loop admits its next cycle under a stable request id", async () => {
+  const f = await fixture();
+  const agent = f.registry.createAgent({ displayName: "Loop worker", modelId: "fixture.model", instructions: "Loop.", continuousTask: { enabled: true } });
+  const now = Date.now();
+  const request = {
+    requestId: "initial-request", userId: PLATFORM_OWNER_ACCOUNT_ID,
+    source: { provider: "mcp" as const, connectionScope: "mcp:entryless", conversationId: `mcp:${PLATFORM_OWNER_ACCOUNT_ID}`, messageId: "m0" },
+    agent: { ownerAccountId: PLATFORM_OWNER_ACCOUNT_ID, agentId: agent.agentId, revision: agent.revision },
+    policy: { revision: 1, catalogRevision: 1, actionIds: [] }, inputDigest: "a".repeat(64), accountPins: [],
+    audience: "private" as const, createdAt: now, revision: 1, revokedAt: null, teamContext: null,
+  };
+  const loop = f.service.loops().createQueued({
+    conversationKey: JSON.stringify([PLATFORM_OWNER_ACCOUNT_ID, "mcp", "mcp:entryless", "conversation", PLATFORM_OWNER_ACCOUNT_ID, agent.agentId]),
+    agentId: agent.agentId, goal: "Keep watching", now, sessionKey: "loop-session",
+    source: { request, authority: { kind: "account", accountId: PLATFORM_OWNER_ACCOUNT_ID }, delegation: null },
+  });
+  expect(f.service.personalLoopAuthorized(loop)).toBe(true);
+  const due = f.service.loops().claimDue(now + 1)!;
+  expect(due.requestId).not.toBeNull();
+  await f.service.admitPersonalLoopCycle(due);
+  const admitted = f.service.loops().byRequest(due.requestId!);
+  expect(admitted?.loopId).toBe(loop.loopId);
+  expect((await f.service.task(PLATFORM_OWNER_ACCOUNT_ID, due.requestId!)).request.requestId).toBe(due.requestId!);
+});
+
 test("an entry with audience granted still requires an existing Agent grant", async () => {
   const f = await fixture();
   const entry = await f.service.publishMcpEntry(PLATFORM_OWNER_ACCOUNT_ID, {

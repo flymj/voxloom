@@ -1243,7 +1243,12 @@ export async function startAdminConsole(options: {
         const loopSharing = new WorkbenchGroupSharing({registry, catalog:agentCatalog, ledger:()=>channelLedger, accountChoices:()=>[]});
         workbenchLoopTransport = new WorkbenchLoopTransport(personalRoot);
         workbenchLoopConsumer = startWorkbenchLoopConsumer({transport:workbenchLoopTransport,ledger,coordinator,service:personalService,rooms:workbenchRooms,sharing:loopSharing,registry,paths:options.paths});
-        loopScheduler = new LoopScheduler(personalService.loops(), {authorize: loop => coordinator.validateLoopSource(loop), admit: loop => coordinator.admitLoopCycle(loop)});
+        loopScheduler = new LoopScheduler(personalService.loops(), {
+          authorize: async loop => (loop.source as { request?: { source?: { provider?: string } } }).request?.source?.provider === "mcp"
+            ? personalService!.personalLoopAuthorized(loop) : coordinator.validateLoopSource(loop),
+          admit: loop => (loop.source as { request?: { source?: { provider?: string } } }).request?.source?.provider === "mcp"
+            ? personalService!.admitPersonalLoopCycle(loop) : coordinator.admitLoopCycle(loop),
+        });
         loopScheduler.recover();
         const activeLoopScheduler = loopScheduler;
         personalService.setLoopLeaseGuard(() => activeLoopScheduler.ownsLease());

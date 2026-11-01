@@ -1863,6 +1863,46 @@ export class PersonalToolsService implements PersonalHttpService {
   /** Parent-only loop storage; callers must independently authorize the conversation. */
   loops(): import("../../loops/store.ts").LoopStore { return this.#store.loops(); }
 
+  /** A personal MCP loop is owner-bound, team-free, and has no shared-entry delegation. */
+  #personalLoopRequest(loop: import("../../loops/store.ts").LoopRecord): import("./model.ts").PersonalAdmittedRequest | null {
+    const frozen = loop.source as { request?: import("./model.ts").PersonalAdmittedRequest } | null;
+    const request = frozen?.request;
+    if (request === undefined || request.source.provider !== "mcp" || request.source.mcpEntry !== undefined
+      || request.agent.ownerAccountId !== request.userId || request.team !== undefined) return null;
+    return request;
+  }
+
+  /** Scheduler authorization for a personal MCP loop; fails closed on a disabled user/Agent or withdrawn continuous task. */
+  personalLoopAuthorized(loop: import("../../loops/store.ts").LoopRecord): boolean {
+    const request = this.#personalLoopRequest(loop);
+    if (request === null || this.#execution === null) return false;
+    try {
+      if (!this.#isUserEnabled(request.userId)) return false;
+      const agent = (this.#execution.loadAgent ?? loadTenantAgentDefinition)(this.#execution.paths, request.agent);
+      return agent?.enabled === true && agent.kind === "local" && agent.continuousTask.enabled === true
+        && (this.#loopLeaseGuard?.() ?? true);
+    } catch { return false; }
+  }
+
+  /** Starts one cycle of a personal MCP loop as a task with the generation's request id. */
+  async admitPersonalLoopCycle(loop: import("../../loops/store.ts").LoopRecord): Promise<void> {
+    const request = this.#personalLoopRequest(loop);
+    if (request === null || loop.requestId === null || this.#execution === null) throw new Error("loop_source_changed");
+    if (!this.personalLoopAuthorized(loop)) throw new Error("loop_source_changed");
+    const agent = (this.#execution.loadAgent ?? loadTenantAgentDefinition)(this.#execution.paths, request.agent);
+    if (agent === null || !agent.enabled || agent.kind !== "local" || !agent.continuousTask.enabled) throw new Error("loop_source_changed");
+    const policy = this.#resolveAgent(request.userId, request.agent);
+    if (policy === null) throw new Error("loop_source_changed");
+    const steering = this.#store.loops().takeSteering(loop.loopId, loop.generation);
+    const text = `继续执行持续任务。目标：${loop.goal}\n资源：${JSON.stringify(loop.resources)}\n上次检查点：${loop.checkpoint ?? ""}\n上次摘要：${loop.summary}\n人的补充说明：${JSON.stringify(steering.map(item => item.text))}\n请自主检查并使用 agent_loop.wait 或 agent_loop.complete 结束本轮。`;
+    const idempotencyKey = `loop:${loop.loopId}:${loop.generation}`;
+    const source: PersonalRequestSource = { ...request.source, messageId: createHash("sha256").update(idempotencyKey).digest("hex") };
+    await this.#admitAndStart(request.userId, { agent: { ...request.agent, revision: agent.revision }, input: text, idempotencyKey },
+      () => ({ policy, source }), { key: loop.sessionKey }, undefined, undefined,
+      { requestId: loop.requestId, requester: { kind: "account", accountId: request.userId }, allowEmptyPolicy: policy.actionIds.length === 0,
+        ...(request.teamContext === null ? {} : { teamContext: request.teamContext }) });
+  }
+
   /** The personal identity a loop's source is bound to; null means this surface cannot attribute it. */
   #loopPrincipal(loop: import("../../loops/store.ts").LoopRecord): string | null {
     const frozen = loop.source as {
@@ -2621,7 +2661,10 @@ export class PersonalToolsService implements PersonalHttpService {
 
   /** The loop is bound solely from the trusted, already-admitted channel run. */
   #loopPort(tracked: Tracked, request: PersonalAdmittedRequest) {
-    if (this.#execution === null || tracked.sessionKey === null || !["dingtalk", "workbench"].includes(request.source.provider) || this.#rehearsal) return undefined;
+    const principal = principalAccountId(tracked.authority);
+    const personal = request.source.provider === "mcp" && request.source.mcpEntry === undefined
+      && request.agent.ownerAccountId === principal && request.team === undefined;
+    if (this.#execution === null || this.#rehearsal || (!["dingtalk", "workbench"].includes(request.source.provider) && !personal)) return undefined;
     const enabled = () => {
       try {
         const current = (this.#execution!.loadAgent ?? loadTenantAgentDefinition)(this.#execution!.paths, request.agent);
@@ -2634,10 +2677,12 @@ export class PersonalToolsService implements PersonalHttpService {
       } catch { return false; }
     };
     if (!enabled()) return undefined;
-    const conversationKey = loopConversationKey({principal:principalAccountId(tracked.authority),provider:request.source.provider,connectionScope:request.source.connectionScope,conversationId:request.source.conversationId,ownerAccountId:request.agent.ownerAccountId,agentId:request.agent.agentId});
-    return createLoopExecutionPort({store:this.#store.loops(),conversationKey,agentId:request.agent.agentId,sessionKey:tracked.sessionKey,requestId:tracked.requestId,
+    const conversationKey = loopConversationKey({principal,provider:request.source.provider,connectionScope:request.source.connectionScope,conversationId:request.source.conversationId,ownerAccountId:request.agent.ownerAccountId,agentId:request.agent.agentId});
+    const sessionKey = tracked.sessionKey ?? (personal ? createHash("sha256").update(conversationKey).digest("hex") : null);
+    if (sessionKey === null) return undefined;
+    return createLoopExecutionPort({store:this.#store.loops(),conversationKey,agentId:request.agent.agentId,sessionKey,requestId:tracked.requestId,
       source:{request,authority:tracked.authority,delegation:this.#workbenchDelegation(tracked)},authorize:enabled,now:Date.now,
-      onStop: loop => { if (loop.requestId) void this.cancelTask(principalAccountId(tracked.authority),loop.requestId).catch(() => undefined); }});
+      onStop: loop => { if (loop.requestId) void this.cancelTask(principal,loop.requestId).catch(() => undefined); }});
   }
 
   async #runViaExecutor(tracked: Tracked, input: GenericRunInput): Promise<ExecutionOutcome | null> {
