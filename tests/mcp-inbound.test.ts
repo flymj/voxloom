@@ -16,6 +16,7 @@ import { RuntimeHost } from "../src/runtime/runtime-host.ts";
 import { Registry } from "../src/storage/registry.ts";
 import { runMcpServe } from "../src/cli/mcp-bridge/command.ts";
 import { writeMcpSession } from "../src/cli/mcp-bridge/session.ts";
+import { runLogin } from "../src/cli/login.ts";
 
 const cleanups: Array<() => void | Promise<void>> = [];
 afterEach(async () => { for (const stop of cleanups.splice(0).reverse()) await stop(); });
@@ -456,6 +457,26 @@ test("a hollow idempotency claim is reclaimed after five minutes while a complet
   f.accounts.completeMcpIdempotency(uid, "create_agent", "stale", { agentId: "x" });
   expect(f.accounts.claimMcpIdempotency(uid, "create_agent", "stale")).toBe(false);
   expect(f.accounts.mcpIdempotency(uid, "create_agent", "stale")).toEqual({ agentId: "x" });
+});
+
+test("voxloom login then voxloom mcp serve works end to end without a manual profile", async () => {
+  const f = await fixture();
+  const cliPaths = resolvePaths(join(f.root, "cli-login-e2e"));
+  const login = await runLogin(
+    ["--server", f.parent.origin, "--username", "alice", "--password-stdin"],
+    { paths: cliPaths, json: true, stdin: async () => "Account-password-123\n" },
+  );
+  expect(login.code).toBe(0);
+  expect(login.stderr).toBe("");
+  const input = (async function* () {
+    yield new TextEncoder().encode(`${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "server_info", arguments: {} } })}\n`);
+  })();
+  const output: string[] = [];
+  await runMcpServe(["--server", f.parent.origin], { paths: cliPaths, stdin: input, stdout: line => output.push(line) });
+  const reply = JSON.parse(output.join("").trim());
+  const info = JSON.parse(reply.result.content[0].text);
+  expect(info.principal).toMatchObject({ userId: f.alice.user.userId, displayName: "alice" });
+  expect(reply.result.isError).not.toBe(true);
 });
 
 test("the stdio bridge reaches the real endpoint with the saved login profile", async () => {
