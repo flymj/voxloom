@@ -59,12 +59,12 @@ function serverInfo(context: InboundToolContext): unknown {
       ? {
         agents: { list: true, get: true, create: false, update: false, delete: false, publish: false },
         tasks: { submit: false, get: false, list: false, events: false, reply: false, cancel: false, approve: false },
-        knowledgeBases: { list: false }, mcpServers: { list: false }, entries: { list: true },
+        knowledgeBases: { list: false, query: false }, mcpServers: { list: false }, entries: { list: true },
       }
       : {
         agents: { list: true, get: true, create: true, update: true, delete: true, publish: true },
         tasks: { submit: true, get: true, list: true, events: true, reply: true, cancel: true, approve: true },
-        knowledgeBases: { list: true }, mcpServers: { list: true }, entries: { list: true },
+        knowledgeBases: { list: true, query: true }, mcpServers: { list: true }, entries: { list: true },
       },
     instructions: "VoxLoom manages reusable Agents and their isolated task runs. Tool failures carry a stable `code`; revisions must be read before reply/update/approve and are never retried for you.",
   };
