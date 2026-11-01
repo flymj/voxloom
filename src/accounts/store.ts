@@ -53,6 +53,7 @@ function accessTokensDdl(name: string): string {
   token_digest TEXT NOT NULL UNIQUE CHECK (length(token_digest) = 64 AND token_digest NOT GLOB '*[^0-9a-f]*'),
   audience TEXT NOT NULL,
   scope TEXT NOT NULL CHECK (scope IN ('chat','a2a','mcp')),
+  preset TEXT NOT NULL DEFAULT 'management' CHECK (preset IN ('usage','management')),
   agents_json TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(agents_json)),
   created_at INTEGER NOT NULL CHECK (typeof(created_at) = 'integer' AND created_at BETWEEN 0 AND 9007199254740991),
   expires_at INTEGER NOT NULL CHECK (typeof(expires_at) = 'integer' AND expires_at BETWEEN 0 AND 9007199254740991 AND expires_at > created_at),
@@ -70,14 +71,20 @@ export function upgradeAccountAccessTokensTable(db: Database): boolean {
   if (columns.length === 0 || columns.some(column => column.name === "agents_json") === false) return false;
   const ddl = db.query("SELECT sql FROM sqlite_master WHERE type='table' AND name='account_access_tokens'")
     .get() as { sql: string } | null;
-  if (ddl === null || ddl.sql.includes("'mcp'")) return false;
+  if (ddl === null) return false;
+  let changed = false;
+  if (!columns.some(column => column.name === "preset")) {
+    db.transaction(() => db.exec("ALTER TABLE account_access_tokens ADD COLUMN preset TEXT NOT NULL DEFAULT 'management' CHECK (preset IN ('usage','management'))")).immediate();
+    changed = true;
+  }
+  if (ddl.sql.includes("'mcp'")) return changed;
   const foreignKeys = (db.query("PRAGMA foreign_keys").get() as { foreign_keys: number }).foreign_keys;
   db.exec("PRAGMA foreign_keys=OFF");
   try {
     db.transaction(() => {
       db.exec(accessTokensDdl("account_access_tokens_mcp"));
-      db.exec(`INSERT INTO account_access_tokens_mcp(token_id,user_id,token_digest,audience,scope,agents_json,created_at,expires_at,revoked)
-        SELECT token_id,user_id,token_digest,audience,scope,agents_json,created_at,expires_at,revoked FROM account_access_tokens`);
+      db.exec(`INSERT INTO account_access_tokens_mcp(token_id,user_id,token_digest,audience,scope,preset,agents_json,created_at,expires_at,revoked)
+        SELECT token_id,user_id,token_digest,audience,scope,COALESCE(preset,'management'),agents_json,created_at,expires_at,revoked FROM account_access_tokens`);
       db.exec("DROP TABLE account_access_tokens");
       db.exec("ALTER TABLE account_access_tokens_mcp RENAME TO account_access_tokens");
       db.exec("CREATE INDEX IF NOT EXISTS account_access_tokens_user ON account_access_tokens(user_id)");
@@ -246,11 +253,13 @@ export interface AccountSession {
   expiresAt: number;
 }
 
+export type AccessTokenPreset = "usage" | "management";
 export interface AccountAccessTokenMetadata {
   tokenId: string;
   accountId: string;
   audience: string;
   scope: "chat" | "a2a" | "mcp";
+  preset: AccessTokenPreset;
   /** Agents an a2a key may call; always empty for chat keys. */
   agents: AgentGrantRef[];
   createdAt: number;
@@ -337,6 +346,7 @@ interface AccessTokenRow {
   user_id: string;
   audience: string;
   scope: "chat" | "a2a" | "mcp";
+  preset: AccessTokenPreset;
   agents_json: string;
   created_at: number;
   expires_at: number;
@@ -808,13 +818,15 @@ export class AccountStore {
     userId: string,
     audience: string,
     now = Date.now(),
-    options: { scope?: "chat" | "a2a" | "mcp"; agents?: AgentGrantRef[] } = {},
+    options: { scope?: "chat" | "a2a" | "mcp"; preset?: AccessTokenPreset; agents?: AgentGrantRef[] } = {},
   ): AccountAccessTokenMetadata & { token: string } {
     return guarded(() => {
       identifier(userId);
       tokenAudience(audience);
       timestamp(now);
       const scope = options.scope ?? "chat";
+      const preset = options.preset ?? "management";
+      if (scope !== "mcp" && options.preset !== undefined) throw new AccountError("INVALID_INPUT");
       const agents = scope === "a2a" ? a2aAgentRefs(options.agents) : [];
       if (scope !== "a2a" && options.agents !== undefined && options.agents.length > 0) throw new AccountError("INVALID_INPUT");
       const expiresAt = timestamp(now + SESSION_LIFETIME);
@@ -825,11 +837,11 @@ export class AccountStore {
         const token = `vlu_${randomBytes(32).toString("base64url")}`;
         const tokenId = randomUUID();
         this.db.query(`INSERT INTO account_access_tokens
-          (token_id,user_id,token_digest,audience,scope,agents_json,created_at,expires_at,revoked)
-          VALUES(?,?,?,?,?,?,?,?,0)`)
-          .run(tokenId, userId, digest(token), audience, scope, JSON.stringify(agents), now, expiresAt);
+          (token_id,user_id,token_digest,audience,scope,preset,agents_json,created_at,expires_at,revoked)
+          VALUES(?,?,?,?,?,?,?,?,?,0)`)
+          .run(tokenId, userId, digest(token), audience, scope, preset, JSON.stringify(agents), now, expiresAt);
         return {
-          token, tokenId, accountId: userId, audience, scope, agents,
+          token, tokenId, accountId: userId, audience, scope, preset, agents,
           createdAt: now, expiresAt, revoked: false,
         };
       }).immediate();
@@ -867,16 +879,21 @@ export class AccountStore {
 
   /** Resolves an `mcp`-scoped key; chat and a2a keys are refused. Never returns the key. */
   getMcpAccessToken(rawToken: string, audience: string, now = Date.now()): AccountUser | null {
+    return this.getMcpAccessPrincipal(rawToken, audience, now)?.user ?? null;
+  }
+
+  /** Authenticated principal plus its explicitly issued authority preset; legacy rows read as management. */
+  getMcpAccessPrincipal(rawToken: string, audience: string, now = Date.now()): { tokenId: string; user: AccountUser; preset: AccessTokenPreset } | null {
     return guarded(() => {
       timestamp(now);
       tokenAudience(audience);
       if (!validAccessToken(rawToken)) return null;
-      const row = this.db.query(`SELECT u.user_id,u.username,u.display_name,u.enabled
+      const row = this.db.query(`SELECT t.token_id,t.preset,u.user_id,u.username,u.display_name,u.enabled
         FROM account_access_tokens t JOIN app_users u ON u.user_id=t.user_id
         WHERE t.token_digest=? AND t.audience=? AND t.scope='mcp'
           AND t.expires_at>? AND t.revoked=0 AND u.enabled=1`)
-        .get(digest(rawToken), audience, now) as UserRow | null;
-      return row === null ? null : userFromRow(row);
+        .get(digest(rawToken), audience, now) as (UserRow & { token_id: string; preset: string }) | null;
+      return row === null ? null : { tokenId: row.token_id, user: userFromRow(row), preset: row.preset === "usage" ? "usage" : "management" };
     });
   }
 
@@ -938,10 +955,11 @@ export class AccountStore {
   }
 
   listAccessTokens(userId: string): AccountAccessTokenMetadata[] {
-    return guarded(() => (this.db.query(`SELECT token_id,user_id,audience,scope,agents_json,created_at,expires_at,revoked
+    return guarded(() => (this.db.query(`SELECT token_id,user_id,audience,scope,preset,agents_json,created_at,expires_at,revoked
       FROM account_access_tokens WHERE user_id=? ORDER BY created_at,token_id`)
       .all(identifier(userId)) as AccessTokenRow[]).map((row) => ({
-      tokenId: row.token_id, accountId: row.user_id, audience: row.audience, scope: row.scope, agents: parseAgentRefs(row.agents_json),
+      tokenId: row.token_id, accountId: row.user_id, audience: row.audience, scope: row.scope,
+      preset: row.preset === "usage" ? "usage" : "management", agents: parseAgentRefs(row.agents_json),
       createdAt: row.created_at, expiresAt: row.expires_at, revoked: row.revoked === 1,
     })));
   }

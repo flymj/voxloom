@@ -131,7 +131,7 @@ import { createSkillLibraryHandler, isSkillLibraryPath, isSkillLibraryUploadRequ
 import { SharedMcpError } from "../mcp/shared-mcp.ts";
 import { createMcpMountHost, type McpMountHost, type McpScopeToolsResult } from "../mcp/mount-host.ts";
 import { handleKnowledgeSourcesRequest } from "../knowledge/knowledge-sources.ts";
-import { handleKnowledgeVisibleRequest, listVisibleKnowledge } from "../knowledge/knowledge-visible-api.ts";
+import { handleKnowledgeVisibleRequest, listVisibleKnowledge, queryVisibleKnowledge } from "../knowledge/knowledge-visible-api.ts";
 import { issueKnowLoomTenantToken, revokeKnowLoomTenantToken } from "../knowledge/supervise-client.ts";
 import { KnowLoomTenantReconciler } from "../knowledge/tenant-reconciler.ts";
 import { proxyAccountRequest } from "../accounts/gateway.ts";
@@ -995,6 +995,8 @@ export async function startAdminConsole(options: {
         admissionFacts: userId => ({ isolationMode: readSettings(options.paths).isolation.mode, taskPermission: taskPermissionSource(registry.accounts().channelTaskPermission(userId)) }),
         // Resolve only the trusted root already opened by this host; private service/store inputs stay strict.
         platformRoot: personalRoot,
+        // Published-entry plugin calls retain the same durable audit shape as shared-plugin calls.
+        mcpEntryAudit: row => { try { registry.recordPluginAudit(row); } catch { /* auditing never blocks a call */ } },
         // The grant store opens later in this function (root only); until then, and in account workers, no grants apply.
         // Private tasks started from a group use that group's text-guard opt-ins (trusted installation record).
         // One manager per host process; absent when the feature is off, so private tasks neither learn nor inject.
@@ -1456,10 +1458,10 @@ export async function startAdminConsole(options: {
           }
           const bearer = /^Bearer (vlu_[A-Za-z0-9_-]{43})$/u.exec(authorization)?.[1];
           // Only the bearer is a credential: a cookie session, even a valid one, never authenticates MCP.
-          const user = bearer === undefined ? null : registry.accounts().getMcpAccessToken(bearer, origin);
-          return user === null
+          const access = bearer === undefined ? null : registry.accounts().getMcpAccessPrincipal(bearer, origin);
+          return access === null
             ? { ok: false, status: 401, code: "unauthorized", message: "A personal mcp-scoped access token is required." }
-            : { ok: true, principal: { userId: user.userId, displayName: user.displayName } };
+            : { ok: true, principal: { userId: access.user.userId, displayName: access.user.displayName, preset: access.preset } };
         },
         beforeTenantTool: (name, args, principal) => platformDeleteRefusal(name, args, principal),
         execute: async (principal, name, args) => {
@@ -1469,7 +1471,16 @@ export async function startAdminConsole(options: {
           return await executeInboundTool(name, args, {
             principal, service,
             ...(principal.anonymous === true ? {} : { settingsPaths: prepareAccountTenant(options.paths, principal.userId).paths }),
-            ...(principal.anonymous === true ? {} : { models: () => listTenantModels(options.paths, principal.userId), ownedAgents: () => {
+            ...(principal.anonymous === true ? {} : { ownerLabel: (id: string) => registry.accounts().getUser(id)?.username ?? null, models: () => listTenantModels(options.paths, principal.userId), knowledge: {
+              list: async (userId: string) => {
+                const tenant = prepareAccountTenant(options.paths, userId).paths;
+                return await listVisibleKnowledge({ paths: tenant, credentials: CredentialStore.open(tenant.credentialsFile) });
+              },
+              query: async (userId: string, ref: string, question: string) => {
+                const tenant = prepareAccountTenant(options.paths, userId).paths;
+                return await queryVisibleKnowledge({ paths: tenant, credentials: CredentialStore.open(tenant.credentialsFile) }, ref, question);
+              },
+            }, ownedAgents: () => {
               const file = tenantRegistryFile(options.paths, principal.userId);
               if (file === null) return [];
               const owned = Registry.openReadOnly(file);
@@ -2173,7 +2184,8 @@ async function routeRequest(
     const created = agentCreateSchema.parse(fields) as AgentCreateInput;
     const ack = mcpAckRequired([], created.mcpServers, z.array(z.string().max(500)).max(200).optional().parse(acknowledged));
     if (ack !== null) return ack;
-    return jsonResponse(201, admin.agentView(admin.createAgent(created)));
+    return jsonResponse(201, { ...admin.agentView(admin.createAgent(created)), modelSource: model.modelSource,
+      ...(model.modelSource === "platform_default" ? { effectiveModelId: model.effectiveModelId } : {}) });
   }
   const agentWorkspaceStatusMatch = path.match(/^\/api\/admin\/v1\/agents\/([^/]+)\/workspace-status$/u);
   if (agentWorkspaceStatusMatch !== null && request.method === "GET") {

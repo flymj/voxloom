@@ -107,7 +107,7 @@ export interface PersonalRequestSource {
   ingressContext?: InstallationRunContext;
   /** Captured by the host; never accepted as browser or model authority. */
   digitalTwin?: { version?: 2; twinId?: string; identity: import("./digital-twin/model.ts").TwinIdentity; configRevision: number; groupId: string; groupRevision: number; replyMode: "approval" | "automatic"; agentId: string; scopeFingerprint: string; triggerReason?: "platform_mention" | "text_alias" };
-  provider: "web" | "dingtalk" | "workbench" | "routine" | "agent" | "a2a" | "digital_twin";
+  provider: "web" | "dingtalk" | "workbench" | "routine" | "agent" | "a2a" | "digital_twin" | "mcp";
   /** Configured application/organization namespace from trusted ingress; never a display-name lookup. */
   connectionScope: string;
   conversationId: string;
@@ -116,6 +116,8 @@ export interface PersonalRequestSource {
   correlationId?: string | undefined;
   /** R6-3: the group installation a DingTalk task came from (set at first admission, not part of the dedupe identity); absent on older rows. */
   installation?: { installationId: string; hostAccountId: string; /** Recorded by the channel at admission; "group" tasks never receive the member's personal memory. */ conversationKind?: "direct" | "group" } | undefined;
+  /** Trusted host-frozen published entry; identifies the publisher's capability binding, never a fabricated group. */
+  mcpEntry?: { entryId: string; ownerAccountId: string; agentId: string; revision: number; fingerprint: string } | undefined;
 }
 /**
  * Rehearsal marker. A rehearsal task is admitted with this `connectionScope` prefix and the `web` provider. The source

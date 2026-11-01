@@ -471,6 +471,48 @@ async function agent(action: string | undefined, rest: readonly string[], contex
     }));
     return success(json ? rows : rows.length === 0 ? "没有可用的 Agent" : rows.map((row) => `${row.ownerAccountId}/${row.agentId}  ${row.name}  — ${row.publicCapabilitySummary || CAPABILITY_MISSING_TEXT}`).join("\n"), json);
   }
+  if (action === "entries") {
+    const options = parseOptions(rest, ["--server"]);
+    const value = await clientFor(context, options).request<any>("GET", "/api/auth/v1/agent-entries");
+    const rows: any[] = Array.isArray(value) ? value : value.entries ?? [];
+    return success(json ? rows : rows.length === 0 ? "没有已发布入口" : rows.map(row =>
+      `${row.ownerAccountId}/${row.agentId}  入口 ${row.entryId}  版本 ${row.revision}  ${row.audience}${row.anonymousExecution ? "（匿名执行）" : ""}  插件 ${row.capabilities?.plugins?.map((item: any) => `${item.pluginId}:${item.level}`).join(",") || "无"}  MCP ${row.capabilities?.mcp?.map((item: any) => item.serverId).join(",") || "无"}`
+    ).join("\n"), json);
+  }
+  if (action === "publish" || action === "unpublish") {
+    const options = parseOptions(rest, ["--server", "--agent", "--expected-revision", "--audience", "--plugins", "--mcp"], ["--anonymous-execution"]);
+    const client = clientFor(context, options);
+    const agentId = required(options, "--agent");
+    const path = `/api/auth/v1/agent-entries/${encodeURIComponent(agentId)}`;
+    if (action === "unpublish") {
+      const expectedRevision = Number(required(options, "--expected-revision"));
+      if (!Number.isSafeInteger(expectedRevision) || expectedRevision < 1) throw new Error("--expected-revision 必须是正整数");
+      const value = await client.request<any>("DELETE", path, { body: { expectedRevision } });
+      return success(json ? value : `已撤销入口 ${value.entryId}，版本 ${value.revision}`, json);
+    }
+    const expectedRevision = Number(required(options, "--expected-revision"));
+    if (!Number.isSafeInteger(expectedRevision) || expectedRevision < 1) throw new Error("--expected-revision 必须是正整数");
+    const audience = required(options, "--audience");
+    if (!["granted", "registered", "public"].includes(audience)) throw new Error("--audience 必须是 granted|registered|public");
+    const plugins = (options.values.get("--plugins") ?? "").split(",").filter(Boolean).map((item) => {
+      const [pluginId, level] = item.split(":");
+      if (!pluginId || !["read", "write", "high"].includes(level ?? "")) throw new Error(`--plugins 项必须是 pluginId:read|write|high：${item}`);
+      return { pluginId, level: level as "read" | "write" | "high" };
+    });
+    const mcp = new Map<string, Array<{ name: string; level: "read" | "write" | "high" }>>();
+    for (const item of (options.values.get("--mcp") ?? "").split(",").filter(Boolean)) {
+      const [serverId, name, level] = item.split(":");
+      if (!serverId || !name || !["read", "write", "high"].includes(level ?? "")) throw new Error(`--mcp 项必须是 serverId:tool:read|write|high：${item}`);
+      const tools = mcp.get(serverId) ?? [];
+      tools.push({ name, level: level as "read" | "write" | "high" });
+      mcp.set(serverId, tools);
+    }
+    const value = await client.request<any>("PUT", path, { body: {
+      expectedRevision, audience, anonymousExecution: options.flags.has("--anonymous-execution"),
+      capabilities: { plugins, mcp: [...mcp].map(([serverId, tools]) => ({ serverId, tools })) },
+    } });
+    return success(json ? value : `已发布入口 ${value.entryId}，版本 ${value.revision}，受众 ${value.audience}`, json);
+  }
   if (action === "create") {
     const options = parseOptions(
       rest,
@@ -495,7 +537,7 @@ async function agent(action: string | undefined, rest: readonly string[], contex
       },
     });
     const row = { ...created, name: created.displayName ?? created.name, defaultModel: model === undefined };
-    return success(json ? row : `已创建 Agent ${row.agentId}：${row.name}，模型 ${row.modelId}${row.defaultModel ? "（默认）" : ""}`, json);
+    return success(json ? row : `已创建 Agent ${row.agentId}：${row.name}，模型 ${row.effectiveModelId ?? row.modelId}${row.defaultModel ? "（跟随平台默认）" : ""}`, json);
   }
   if (action === "delete") {
     const options = parseOptions(rest, ["--server", "--agent", "--expected-revision"]);

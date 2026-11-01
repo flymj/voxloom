@@ -2252,8 +2252,8 @@ export class PersonalControlStore {
     return this.#requestView(row);
   }
   /** Idempotent lookup without insert: lets the service match first and resolve a new request's team second. */
-  findAdmitted(userId: string, input: PersonalAdmissionInput, options?: { pluginIds?: readonly string[] }): PersonalAdmittedRequest | null {
-    return this.#decision(userId, undefined, () => this.#matchAdmitted(userId, validateAdmission(input, { allowEmptyPolicy: options?.pluginIds !== undefined })));
+  findAdmitted(userId: string, input: PersonalAdmissionInput, options?: { pluginIds?: readonly string[]; allowEmptyPolicy?: boolean }): PersonalAdmittedRequest | null {
+    return this.#decision(userId, undefined, () => this.#matchAdmitted(userId, validateAdmission(input, { allowEmptyPolicy: options?.pluginIds !== undefined || options?.allowEmptyPolicy === true })));
   }
 
   /** Host-only replay: preserve the original bounded context and policy, even if more group messages arrived. */
@@ -2299,10 +2299,10 @@ export class PersonalControlStore {
    * Immutable source+Agent and caller idempotency identity; replay never reauthorizes mutable pins. `teamContext` is the serialized
    * team envelope of a NEW row (a function is evaluated only on insert, never on a replay); a replay keeps the original envelope.
    */
-  admitRequest(userId: string, input: PersonalAdmissionInput, now?: number, options?: { publicConversation?: PublicConversation; schedule?: import("./schedule-conversation.ts").ScheduleOrigin; requestId?: string; teamContext?: string | null | (() => string | null); pluginIds?: readonly string[]; correlationId?: string; requester?: Record<string, unknown>; installation?: { installationId: string; hostAccountId: string }; digitalTwin?: NonNullable<PersonalRequestSource["digitalTwin"]>; twinInstanceClaim?:{token:string;agentRevision:(owner:string,agentId:string)=>number|null} }): PersonalAdmittedRequest {
+  admitRequest(userId: string, input: PersonalAdmissionInput, now?: number, options?: { publicConversation?: PublicConversation; schedule?: import("./schedule-conversation.ts").ScheduleOrigin; requestId?: string; teamContext?: string | null | (() => string | null); pluginIds?: readonly string[]; allowEmptyPolicy?: boolean; correlationId?: string; requester?: Record<string, unknown>; installation?: { installationId: string; hostAccountId: string }; digitalTwin?: NonNullable<PersonalRequestSource["digitalTwin"]>; twinInstanceClaim?:{token:string;agentRevision:(owner:string,agentId:string)=>number|null} }): PersonalAdmittedRequest {
     return this.#decision(userId, now, (time) => {
       // `pluginIds` marks a delegated-call scope (R6-3: the sharer's side of a member's shared-plugin calls): its policy may legitimately be empty and its plugin snapshot is filtered.
-      const value = validateAdmission(input, { allowEmptyPolicy: options?.pluginIds !== undefined });
+      const value = validateAdmission(input, { allowEmptyPolicy: options?.pluginIds !== undefined || options?.allowEmptyPolicy === true });
       const existing = this.#matchAdmitted(userId, value);
       const twin = options?.digitalTwin !== undefined && options.requester?.delegated_for === undefined ? options.digitalTwin : undefined;
       if (existing !== null) {

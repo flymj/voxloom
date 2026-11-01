@@ -1,14 +1,19 @@
+import { PLATFORM_DEFAULT_MODEL_ID } from "../config/managed-model-selection.ts";
 import { resolveDefaultModel } from "../config/provisions.ts";
 
 export type AgentModelSource = "explicit" | "platform_default";
 
 export type AgentModelDefaultResult =
-  | { ok: true; modelSource: AgentModelSource }
+  | { ok: true; modelSource: "explicit" }
+  | { ok: true; modelSource: "platform_default"; effectiveModelId: string }
   | { ok: false; reason: "catalog_unavailable" | "default_model_unavailable" };
 
 /**
- * Fills an omitted/blank `modelId` on an Agent create request from the platform's shared default model. The Console
- * route and the inbound MCP `create_agent` tool share this one resolution so the two surfaces can never disagree.
+ * Resolves an omitted/blank `modelId` on an Agent create request to "follow the platform's shared default model".
+ * The Console route and the inbound MCP `create_agent` tool share this one resolution so the two surfaces can never
+ * disagree. The stored value is the stable sentinel, never today's resolved id: the effective model is resolved again
+ * on every dispatch, so a later default change applies to new tasks of this Agent. The current resolution is validated
+ * first (a deployment without a usable default still fails creation) and returned as `effectiveModelId` for display.
  * An explicit model is kept as-is, including the fixed `a2a:remote` sentinel.
  */
 export async function applyAgentModelDefault(
@@ -31,6 +36,6 @@ export async function applyAgentModelDefault(
     : modelConfig;
   const resolved = resolveDefaultModel(options.provisionsRoot, catalog);
   if (resolved === null) return { ok: false, reason: "default_model_unavailable" };
-  fields.modelId = resolved.modelId;
-  return { ok: true, modelSource: "platform_default" };
+  fields.modelId = PLATFORM_DEFAULT_MODEL_ID;
+  return { ok: true, modelSource: "platform_default", effectiveModelId: resolved.modelId };
 }

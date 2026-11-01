@@ -4,10 +4,12 @@ import { publicConversationInstruction } from "./channel-public-context.ts";
  * Read-only capabilities (read+write only for an executor-verified dispatch), no host grant and no knowledge installation.
  * Personal tools and saved machine connections get their authority from the parent, never from this input.
  */
-import { mkdirSync } from "node:fs";
+import { mkdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { tenantRegistryFile } from "../../chat/directory.ts";
 import type { VoxLoomPaths } from "../../config/paths.ts";
+import { PLATFORM_DEFAULT_MODEL_ID } from "../../config/managed-model-selection.ts";
+import { resolveDefaultModel } from "../../config/provisions.ts";
 import type { AgentDefinition } from "../../domain.ts";
 import { CAPABILITY_MISSING_TEXT } from "../agent-capability.ts";
 import type { TeamRole, TeamSnapshot, TeamSnapshotMember } from "./team-snapshot.ts";
@@ -134,11 +136,37 @@ export interface PersonalAgentRun {
 
 /**
  * Resolves an Agent's configured model to what the executor is dispatched with: shared catalog, then the owner's managed
- * provisions (translated alias), then the owner's private route. Throws the fixed `personal_model_unavailable`.
+ * provisions (translated alias), then the owner's private route. The platform-default sentinel deliberately skips the
+ * private fallback: it resolves the owner tenant's current shared default through the strict managed mapping, or fails
+ * with the fixed `personal_model_unavailable`. Throws the fixed `personal_model_unavailable`.
  */
 export function resolveDispatchModel(paths: VoxLoomPaths, ownerAccountId: string, configuredModelId: string): { modelId: string; privateRoute: PrivateModelRoute | null } {
   const file = tenantRegistryFile(paths, ownerAccountId);
   const tenantRoot = file === null ? null : dirname(file);
+  if (configuredModelId === PLATFORM_DEFAULT_MODEL_ID) {
+    // Follow the platform default at dispatch time; never hand the sentinel to the Runtime. Only the strict managed
+    // mapping of the owner tenant's current default is accepted, so every failure is the fixed unavailable code.
+    let catalog: ReturnType<typeof buildExecutorModelConfig>["runtimeModels"]["catalog"];
+    let tenantCatalog: ReturnType<typeof buildExecutorModelConfig>["runtimeModels"]["catalog"] | null = null;
+    try {
+      // The tenant's applied catalog is authoritative for its own mapped ids; the platform snapshot is only a fallback.
+      const raw = tenantRoot === null ? null : readFileSync(join(tenantRoot, "runtime", "runtime-models.json"), "utf8");
+      if (raw !== null) {
+        const parsed = JSON.parse(raw) as { catalog?: unknown };
+        if (typeof parsed.catalog === "object" && parsed.catalog !== null && !Array.isArray(parsed.catalog)) {
+          tenantCatalog = parsed.catalog as ReturnType<typeof buildExecutorModelConfig>["runtimeModels"]["catalog"];
+        }
+      }
+    } catch { /* no usable tenant snapshot: fall back to the platform projection */ }
+    try {
+      catalog = tenantCatalog ?? buildExecutorModelConfig(paths.root).runtimeModels.catalog;
+    } catch {
+      throw new Error("personal_model_unavailable");
+    }
+    const resolved = tenantRoot === null ? null : resolveDefaultModel(tenantRoot, catalog);
+    if (resolved === null) throw new Error("personal_model_unavailable");
+    return { modelId: resolved.modelId, privateRoute: null };
+  }
   let modelId = configuredModelId;
   let foundShared = false;
   const catalog = buildExecutorModelConfig(paths.root).runtimeModels.catalog;
@@ -198,7 +226,11 @@ export function buildPersonalAgentRun(options: {
   const maxWallSeconds = definition.limits.maxTaskRuntimeSeconds;
   let modelId = definition.modelId;
   let privateRoute: PrivateModelRoute | null = null;
-  if (options.adminWorkspace === false) ({ modelId, privateRoute } = resolveDispatchModel(options.paths, options.agent.ownerAccountId, definition.modelId));
+  // Both dispatch paths must hand the Runtime a real catalog id. A configured sentinel is resolved for the owner's
+  // tenant in-process too; an explicit model keeps the in-process behaviour of using the definition value verbatim.
+  if (options.adminWorkspace === false || definition.modelId === PLATFORM_DEFAULT_MODEL_ID) {
+    ({ modelId, privateRoute } = resolveDispatchModel(options.paths, options.agent.ownerAccountId, definition.modelId));
+  }
   let self: SelfContextInput | undefined;
   if (options.self !== undefined) {
     const sourceProvider = options.source?.provider ?? "web";

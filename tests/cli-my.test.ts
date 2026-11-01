@@ -582,7 +582,7 @@ test("agent create resolves the platform default shared model, and an unavailabl
   expect(created.stderr).toBe("");
   expect(created.code).toBe(0);
   const agent = JSON.parse(created.stdout);
-  expect(agent).toMatchObject({ name: "默认模型助手", modelId: "shared:gpt-x", defaultModel: true });
+  expect(agent).toMatchObject({ name: "默认模型助手", modelId: "platform:default", effectiveModelId: "shared:gpt-x", defaultModel: true });
   expect(typeof agent.agentId).toBe("string");
   const text = await my(["agent", "create", "--name", "默认模型助手2"]);
   expect(text.code).toBe(0);
@@ -665,6 +665,31 @@ test("agent create can publish in one step, matching the MCP tool", async () => 
   ])).stdout);
   expect(created).toMatchObject({ name: "一步发布", pzoneAccess: "public", a2aPublished: true });
   expect(typeof created.agentId).toBe("string");
+});
+
+test("my agent publish, entries and unpublish use the same entry contract as MCP", async () => {
+  const { paths, login } = await cli();
+  await login();
+  const agentId = crypto.randomUUID(), entryId = crypto.randomUUID();
+  const calls: Array<{ method: string; path: string; body: any }> = [];
+  const response = (body: unknown) => Response.json(body);
+  const fetchImpl = async (url: string, init: RequestInit) => {
+    calls.push({ method: String(init.method), path: new URL(url).pathname, body: init.body === undefined ? undefined : JSON.parse(String(init.body)) });
+    if (String(init.method) === "PUT") return response({ entryId, ownerAccountId: "alice", agentId, agentRevision: 3, audience: "registered", anonymousExecution: false, capabilities: { plugins: [{ pluginId: "gerrit", level: "read" }], mcp: [{ serverId: "docs", tools: [{ name: "read", level: "read" }] }] }, fingerprint: "a".repeat(64), revision: 1, enabled: true, createdAt: 1, updatedAt: 1 });
+    if (String(init.method) === "DELETE") return response({ entryId, ownerAccountId: "alice", agentId, agentRevision: 3, audience: "registered", anonymousExecution: false, capabilities: { plugins: [], mcp: [] }, fingerprint: "a".repeat(64), revision: 2, enabled: false, createdAt: 1, updatedAt: 2 });
+    return response([{ entryId, ownerAccountId: "alice", agentId, revision: 1, audience: "registered", anonymousExecution: false, capabilities: { plugins: [], mcp: [] } }]);
+  };
+  const published = await runMy(["agent", "publish", "--agent", agentId, "--expected-revision", "3", "--audience", "registered", "--plugins", "gerrit:read", "--mcp", "docs:read:read"], { paths, json: true, fetch: fetchImpl as unknown as typeof fetch });
+  expect(published.code).toBe(0);
+  expect(calls[0]).toMatchObject({ method: "PUT", path: `/api/auth/v1/agent-entries/${agentId}`, body: { expectedRevision: 3, audience: "registered", capabilities: {
+    plugins: [{ pluginId: "gerrit", level: "read" }], mcp: [{ serverId: "docs", tools: [{ name: "read", level: "read" }] }],
+  } } });
+  const entries = await runMy(["agent", "entries"], { paths, json: false, fetch: fetchImpl as unknown as typeof fetch });
+  expect(entries.code).toBe(0);
+  expect(entries.stdout).toContain(agentId);
+  const withdrawn = await runMy(["agent", "unpublish", "--agent", agentId, "--expected-revision", "1"], { paths, json: true, fetch: fetchImpl as unknown as typeof fetch });
+  expect(withdrawn.code).toBe(0);
+  expect(calls.at(-1)).toMatchObject({ method: "DELETE", path: `/api/auth/v1/agent-entries/${agentId}`, body: { expectedRevision: 1 } });
 });
 
 test("agent update publishes, disables and deletes only after disabling", async () => {

@@ -232,6 +232,12 @@ export interface PersonalHttpService {
   artifactDownload?(userId: string, taskId: string, revisionId: string): Promise<PersonalArtifactDownload>;
   /** Owner-only: publishes the server-held result text when `digest` matches it. The browser never sends the text. */
   publishChannelResult(userId: string, taskId: string, input: { target: "conversation" | "robot"; digest: string }): Promise<PersonalPublishStateView>;
+  /** Published MCP entry visible to this caller; absent in fakes. */
+  mcpEntriesVisibleTo?(userId: string): Array<import("./mcp-entry-store.ts").McpEntryView>;
+  /** Publish or revise one owned Agent's MCP entry; absent in fakes. */
+  publishMcpEntry?(userId: string, input: import("./mcp-entry-store.ts").McpEntryInput): Promise<import("./mcp-entry-store.ts").McpEntryView>;
+  /** Withdraw one owned Agent's MCP entry; absent in fakes. */
+  unpublishMcpEntry?(userId: string, agentId: string, expectedRevision: number): import("./mcp-entry-store.ts").McpEntryView;
 }
 
 export interface PersonalTeamLimits {

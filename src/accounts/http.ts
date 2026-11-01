@@ -75,6 +75,7 @@ export async function readAccountJson(request: Request, maximum = 128 * 1024): P
 
 const tokenIssueBody = z.object({
   scope: z.enum(["chat", "a2a", "mcp"]).optional(),
+  preset: z.enum(["usage", "management"]).optional(),
   agents: z.array(z.object({ ownerAccountId: z.string().min(1).max(128), agentId: z.string().min(1).max(128) }).strict()).max(32).optional(),
 }).strict();
 
@@ -184,9 +185,10 @@ export class AccountHttp {
         }
         if (body!.scope === "mcp") {
           if (body!.agents !== undefined && body!.agents.length > 0) throw new AccountHttpError(400, "invalid_agents", "Only an A2A key carries Agents.");
-          const issued = this.store.issueAccessToken(user.userId, this.origin, Date.now(), { scope: "mcp" });
-          return accountJson(201, { token: issued.token, tokenId: issued.tokenId, expiresAt: issued.expiresAt, scope: issued.scope, agents: issued.agents });
+          const issued = this.store.issueAccessToken(user.userId, this.origin, Date.now(), { scope: "mcp", preset: body!.preset ?? "management" });
+          return accountJson(201, { token: issued.token, tokenId: issued.tokenId, expiresAt: issued.expiresAt, scope: issued.scope, preset: issued.preset, agents: issued.agents });
         }
+        if (body!.preset !== undefined) throw new AccountHttpError(400, "invalid_preset", "A preset applies only to an mcp key.");
         if (body!.agents !== undefined && body!.agents.length > 0) throw new AccountHttpError(400, "invalid_agents", "Only an A2A key carries Agents.");
         const { token, tokenId, expiresAt } = this.store.issueAccessToken(user.userId, this.origin, Date.now());
         return accountJson(201, { token, tokenId, expiresAt });

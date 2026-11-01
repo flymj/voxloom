@@ -201,7 +201,7 @@ test("replay freezes the originally selected default even when defaults change o
   f.setDefault("first");
   const args = { name: request.name, idempotencyKey: request.idempotencyKey };
   const first = await f.call(args);
-  expect(payload(first)).toMatchObject({ modelId: "shared:first", modelSource: "platform_default" });
+  expect(payload(first)).toMatchObject({ modelId: "platform:default", effectiveModelId: "shared:first", modelSource: "platform_default" });
   f.setDefault("second");
   expect(await f.call(args)).toEqual(first);
   expect(errorCode(await f.call({ ...args, model: "shared:first" }))).toBe("idempotency_conflict");
@@ -225,7 +225,7 @@ test("idempotency is rechecked after async default resolution, even if that reso
   f.setCatalog(async () => ({ catalog: { "shared:first": { provider: "shared", model: "first" } } }));
   const winner = await f.open().call(args);
   release();
-  expect(payload(winner)).toMatchObject({ modelId: "shared:first" });
+  expect(payload(winner)).toMatchObject({ modelId: "platform:default", effectiveModelId: "shared:first" });
   expect(await pending).toEqual(winner);
   expectOneAgent(f, winner);
 });

@@ -1,6 +1,6 @@
 import {
   MCP_INBOUND_PATH, MCP_INBOUND_PROTOCOL_VERSION, MCP_INBOUND_SERVER_NAME, MCP_INBOUND_SERVER_VERSION,
-  MCP_MAX_REQUEST_BYTES, MCP_TOOLS, TENANT_AGENT_TOOLS, toolError, type McpPrincipal, type ToolOutcome,
+  MCP_MAX_REQUEST_BYTES, MCP_TOOLS, MANAGEMENT_MCP_TOOLS, TENANT_AGENT_TOOLS, toolError, type McpPrincipal, type ToolOutcome,
 } from "./tools.ts";
 
 export type McpAuthResult =
@@ -106,7 +106,7 @@ export class McpInboundHttp {
             ? requested : MCP_INBOUND_PROTOCOL_VERSION,
           capabilities: { tools: { listChanged: false } },
           serverInfo: { name: MCP_INBOUND_SERVER_NAME, version: MCP_INBOUND_SERVER_VERSION },
-          instructions: "VoxLoom Agents and isolated task runs. Use list_agents to choose a published or granted Agent; submit_task for asynchronous work (always with an idempotencyKey and keep the returned taskId); get_task/list_tasks/task_events to follow it. Reconnecting does not cancel a task. Read the current revision before reply/update/approve. Every failure names a stable code.",
+          instructions: "VoxLoom Agents and isolated task runs. Use list_agents or list_agent_entries to choose a published or granted Agent; an entry's ownerLabel is the publisher name shown by @publisher/agent, while ref remains the stable authority. Submit asynchronous work with submit_task and a stable idempotencyKey, immediately retain the returned service/taskId, and follow it with get_task/list_tasks/task_events. A lost transport response is outcome_unknown, not permission to submit a new key. Reconnecting does not cancel a task. Read the current approval revision before reply/approve and the Agent/entry revision before update/publish. Every failure names a stable code.",
         });
       }
       if (method === "ping") return rpcResult(id, {});
@@ -119,6 +119,12 @@ export class McpInboundHttp {
       if (auth.principal.anonymous === true && !["server_info", "list_agents", "get_agent"].includes(name)) {
         return rpcResult(id, {
           content: [{ type: "text", text: JSON.stringify({ code: "auth_required", message: "This operation needs a personal mcp-scoped token." }) }],
+          isError: true,
+        });
+      }
+      if (auth.principal.preset === "usage" && MANAGEMENT_MCP_TOOLS.has(name)) {
+        return rpcResult(id, {
+          content: [{ type: "text", text: JSON.stringify({ code: "scope_required", message: "This operation requires a management-preset credential." }) }],
           isError: true,
         });
       }

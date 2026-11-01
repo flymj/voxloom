@@ -5,9 +5,10 @@ import { readSettings } from "../../config/settings.ts";
 import type { VoxLoomPaths } from "../../config/paths.ts";
 import type { AgentDefinition } from "../../domain.ts";
 import {
-  agentPayload, ownedAgentPayload, McpToolError, ok, optionalInteger, optionalString, parseAgentRef, requireRevision, requireString,
+  agentPayload, entryPayload, MANAGEMENT_MCP_TOOLS, ownedAgentPayload, publishedAgentPayload, McpToolError, ok, optionalBoolean, optionalInteger, optionalString, parseAgentRef, requireRevision, requireString,
   taskPayload, toolError, type McpPrincipal, type ToolOutcome,
 } from "./tools.ts";
+import type { McpEntryInput } from "../../accounts/personal-tools/mcp-entry-store.ts";
 
 export interface InboundToolContext {
   principal: McpPrincipal;
@@ -25,6 +26,13 @@ export interface InboundToolContext {
   models?: () => Array<Record<string, unknown>>;
   /** Trusted, owner-bound read port. Never wired for anonymous principals. */
   ownedAgents?: () => AgentDefinition[];
+  /** Human label of a publisher account, for display-name resolution; never authority. */
+  ownerLabel?: (ownerAccountId: string) => string | null;
+  /** Authorized existing-KB catalog and query for the signed-in principal. */
+  knowledge?: {
+    list(userId: string): Promise<{ sources: unknown[]; kbs: unknown[] }>;
+    query(userId: string, ref: string, question: string): Promise<{ ref: string; kbId: string; text: string }>;
+  };
 }
 
 /** Maps service control errors to the stable codes the MCP contract promises. */
@@ -46,17 +54,17 @@ function serverInfo(context: InboundToolContext): unknown {
   return {
     server: { name: "voxloom-inbound-mcp", version: "1.0.0" },
     protocolVersion: "2024-11-05",
-    principal: { userId: context.principal.userId, displayName: context.principal.displayName },
+    principal: { userId: context.principal.userId, displayName: context.principal.displayName, preset: context.principal.preset ?? "management" },
     capabilities: context.principal.anonymous === true
       ? {
-        agents: { list: true, get: true, create: false, update: false, delete: false },
+        agents: { list: true, get: true, create: false, update: false, delete: false, publish: false },
         tasks: { submit: false, get: false, list: false, events: false, reply: false, cancel: false, approve: false },
-        knowledgeBases: { list: false }, mcpServers: { list: false },
+        knowledgeBases: { list: false }, mcpServers: { list: false }, entries: { list: true },
       }
       : {
-        agents: { list: true, get: true, create: true, update: true, delete: true },
+        agents: { list: true, get: true, create: true, update: true, delete: true, publish: true },
         tasks: { submit: true, get: true, list: true, events: true, reply: true, cancel: true, approve: true },
-        knowledgeBases: { list: true }, mcpServers: { list: true },
+        knowledgeBases: { list: true }, mcpServers: { list: true }, entries: { list: true },
       },
     instructions: "VoxLoom manages reusable Agents and their isolated task runs. Tool failures carry a stable `code`; revisions must be read before reply/update/approve and are never retried for you.",
   };
@@ -67,29 +75,78 @@ export async function executeInboundTool(name: string, args: Record<string, unkn
   const { principal, service } = context;
   try {
     // An unauthenticated caller may discover published Agents; every other operation needs a personal token.
-    if (principal.anonymous === true && !["server_info", "list_agents", "get_agent"].includes(name)) {
+    if (principal.preset === "usage" && MANAGEMENT_MCP_TOOLS.has(name)) {
+      return toolError("scope_required", "This operation requires a management-preset credential.");
+    }
+    if (principal.anonymous === true && !["server_info", "list_agents", "get_agent", "list_agent_entries"].includes(name)) {
       return toolError("auth_required", "This operation needs a personal mcp-scoped token. Run `voxloom login` and connect with that profile.");
     }
     switch (name) {
       case "server_info": return ok(serverInfo(context));
       case "list_agents": {
+        const entries = context.service.mcpEntriesVisibleTo(principal.userId, principal.anonymous === true)
+          .flatMap(entry => { const agent = context.service.mcpEntryAgent(entry); return agent === null ? [] : [{ entry, agent }]; });
         if (principal.anonymous === true) {
           const published = context.agents.discoverPublic?.() ?? [];
-          return ok({ agents: published.map(view => agentPayload(view, "", { submitTask: false, reason: "anonymous_execution_required" })) });
+          const entryRefs = new Set(entries.map(item => `${item.entry.ownerAccountId}\u0000${item.entry.agentId}`));
+          return ok({ agents: [
+            ...entries.map(item => publishedAgentPayload(item.entry, item.agent, "", context.ownerLabel?.(item.entry.ownerAccountId))),
+            ...published.filter(view => !entryRefs.has(`${view.ownerAccountId}\u0000${view.agentId}`))
+              .map(view => agentPayload(view, "", { submitTask: false, reason: "anonymous_execution_required" })),
+          ] });
         }
         const owned = context.ownedAgents?.();
         const usable = context.agents.list(principal.userId);
         const publicOnly = context.agents.publicList?.(principal.userId) ?? [];
+        const entryRefs = new Set(entries.map(item => `${item.entry.ownerAccountId}\u0000${item.entry.agentId}`));
         return ok({ agents: [
-          ...(owned?.map(agent => ownedAgentPayload(principal.userId, agent, false)) ?? []),
-          ...usable.filter(view => owned === undefined || view.ownerAccountId !== principal.userId).map(view => agentPayload(view, principal.userId)),
+          ...(owned?.filter(agent => !entryRefs.has(`${principal.userId}\u0000${agent.agentId}`))
+            .map(agent => ownedAgentPayload(principal.userId, agent, false)) ?? []),
+          ...usable.filter(view => !entryRefs.has(`${view.ownerAccountId}\u0000${view.agentId}`))
+            .filter(view => owned === undefined || view.ownerAccountId !== principal.userId)
+            .map(view => agentPayload(view, principal.userId)),
+          ...entries.map(item => publishedAgentPayload(item.entry, item.agent, principal.userId, context.ownerLabel?.(item.entry.ownerAccountId))),
           // Discovery of a public Agent is not an invocation grant; say why it cannot be called yet.
-          ...publicOnly.map(view => agentPayload(view, principal.userId, { submitTask: false, reason: "not_granted" })),
+          ...publicOnly.filter(view => !entryRefs.has(`${view.ownerAccountId}\u0000${view.agentId}`))
+            .map(view => agentPayload(view, principal.userId, { submitTask: false, reason: "not_granted" })),
         ] });
+      }
+      case "list_agent_entries": {
+        return ok({ entries: context.service.mcpEntriesVisibleTo(principal.userId, principal.anonymous === true)
+          .map(entry => entryPayload(entry, context.ownerLabel?.(entry.ownerAccountId))) });
+      }
+      case "publish_agent": {
+        const ref = parseAgentRef(args.ref);
+        if (ref === null) throw new McpToolError("invalid_arguments", "ref must be `<ownerAccountId>/<agentId>`.");
+        if (ref.ownerAccountId !== principal.userId) throw new McpToolError("forbidden", "Only the Agent owner may publish it.");
+        const expectedRevision = requireRevision(args.expectedRevision, "expectedRevision");
+        const audience = requireString(args.audience, "audience", 1, 16);
+        if (!["granted", "registered", "public"].includes(audience)) throw new McpToolError("invalid_arguments", "audience must be granted, registered or public.");
+        const anonymousExecution = optionalBoolean(args.anonymousExecution, "anonymousExecution") ?? false;
+        const plugins = args.plugins === undefined ? [] : args.plugins;
+        const mcp = args.mcp === undefined ? [] : args.mcp;
+        if (!Array.isArray(plugins) || plugins.length > 64 || !Array.isArray(mcp) || mcp.length > 32) throw new McpToolError("invalid_arguments", "plugins or mcp exceed their bounds.");
+        const input = { agentId: ref.agentId, agentRevision: expectedRevision, audience, anonymousExecution,
+          capabilities: { plugins, mcp } } as McpEntryInput;
+        return ok(entryPayload(await context.service.publishMcpEntry(principal.userId, input)));
+      }
+      case "unpublish_agent": {
+        const ref = parseAgentRef(args.ref);
+        if (ref === null) throw new McpToolError("invalid_arguments", "ref must be `<ownerAccountId>/<agentId>`.");
+        if (ref.ownerAccountId !== principal.userId) throw new McpToolError("forbidden", "Only the Agent owner may withdraw it.");
+        return ok(entryPayload(context.service.unpublishMcpEntry(principal.userId, ref.agentId, requireRevision(args.expectedRevision, "expectedRevision"))));
       }
       case "get_agent": {
         const ref = parseAgentRef(args.ref);
         if (ref === null) throw new McpToolError("invalid_arguments", "ref must be `<ownerAccountId>/<agentId>`.");
+        const entry = context.service.mcpEntry(ref.ownerAccountId, ref.agentId);
+        if (entry !== null && entry.enabled && context.service.mcpEntryUsable(entry, principal.userId, principal.anonymous === true).ok) {
+          const agent = context.service.mcpEntryAgent(entry);
+          if (agent !== null) {
+            if (principal.userId === entry.ownerAccountId) return ok({ ...ownedAgentPayload(principal.userId, agent), entry: entryPayload(entry) });
+            return ok(publishedAgentPayload(entry, agent, principal.userId));
+          }
+        }
         if (principal.anonymous === true) {
           const published = context.agents.getPublic?.(ref) ?? null;
           if (published !== null) return ok(agentPayload(published, "", { submitTask: false, reason: "anonymous_execution_required" }));
@@ -110,6 +167,24 @@ export async function executeInboundTool(name: string, args: Record<string, unkn
         if (ref === null) throw new McpToolError("invalid_arguments", "agent must be a stable Agent reference.");
         const input = requireString(args.input, "input", 1, 64_000);
         const idempotencyKey = requireString(args.idempotencyKey, "idempotencyKey", 1, 200);
+        const entry = context.service.mcpEntry(ref.ownerAccountId, ref.agentId);
+        if (entry !== null) {
+          const usable = context.service.mcpEntryUsable(entry, principal.userId, principal.anonymous === true);
+          if (!usable.ok) {
+            return toolError(usable.reason === "not_granted" ? "not_granted" : usable.reason === "anonymous_execution_required" ? "auth_required" : "not_found",
+              usable.reason === "not_granted" ? "This entry is not open to your account. Ask the publisher for a grant."
+                : usable.reason === "anonymous_execution_required" ? "This entry requires a personal token or does not enable anonymous execution."
+                : "Published entry not found.");
+          }
+          try {
+            return ok(taskPayload(await context.service.createMcpEntryTask(principal.userId, entry, {
+              agent: { ownerAccountId: ref.ownerAccountId, agentId: ref.agentId, revision: entry.agentRevision }, input, idempotencyKey,
+            })));
+          } catch (error) {
+            if (error instanceof PersonalControlError && error.code === "CONFLICT") return toolError("revision_conflict", "The published entry or Agent changed; reload before submitting.");
+            throw error;
+          }
+        }
         const view = context.agents.get(principal.userId, ref);
         if (view === null || view.kind !== "local") {
           const published = context.agents.getPublic?.(ref) ?? null;
@@ -175,10 +250,18 @@ export async function executeInboundTool(name: string, args: Record<string, unkn
       }
       case "list_knowledge_bases": {
         if (context.settingsPaths === undefined) return toolError("auth_required", "Knowledge bases require a personal mcp-scoped token.");
+        if (context.knowledge !== undefined) return ok(await context.knowledge.list(principal.userId));
         const sources = readSettings(context.settingsPaths).mcpServers
           .filter(server => server.profile === "knowloom")
-          .map(server => ({ sourceId: server.serverId, label: server.label }));
-        return ok({ sources });
+          .map(server => ({ sourceId: server.serverId, label: server.label, available: true }));
+        return ok({ sources, kbs: [] });
+      }
+      case "query_knowledge": {
+        if (context.knowledge === undefined) return toolError("unavailable", "Authorized knowledge query is unavailable in this deployment.");
+        const ref = requireString(args.ref, "ref", 1, 512);
+        const question = requireString(args.question, "question", 1, 8_000);
+        try { return ok(await context.knowledge.query(principal.userId, ref, question)); }
+        catch { return toolError("not_found", "Knowledge base not found, not visible, or unavailable."); }
       }
       case "list_mcp_servers": {
         if (context.settingsPaths === undefined) return toolError("auth_required", "MCP servers require a personal mcp-scoped token.");

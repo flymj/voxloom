@@ -81,6 +81,7 @@ async function executeTenantAgentToolInner(name: string, args: Record<string, un
       const payload = {
         agentId: created.agentId, revision: created.revision, ref: agentRef({ ownerAccountId: deps.ownerAccountId, agentId: created.agentId }),
         name: created.displayName, modelId: created.modelId, modelSource: resolved.modelSource,
+        ...(resolved.modelSource === "platform_default" ? { effectiveModelId: resolved.effectiveModelId } : {}),
         access: created.pzoneAccess, a2aPublished: created.a2aPublished,
       };
       // Let failures escape: the claim, Agent (including revisions), and receipt commit or roll back together.

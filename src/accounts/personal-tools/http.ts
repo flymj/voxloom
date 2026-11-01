@@ -16,6 +16,7 @@ import {
   type PersonalAgentView, type PersonalArtifactDownload, type PersonalHttpAuth, type PersonalHttpService, type PersonalTaskFilter, type PersonalTaskView, TeamRevisionConflict,
 } from "./http-contract.ts";
 import type { PersonalProvider } from "./model.ts";
+import { mcpEntryInputSchema, mcpEntryViewSchema } from "./mcp-entry-store.ts";
 import type { RunEventLog } from "./run-events/log-store.ts";
 import { TERMINAL_CODES } from "./run-events/model.ts";
 
@@ -24,6 +25,7 @@ const TWIN = "/api/auth/v1/personal-digital-twin";
 const SESSIONS = "/api/auth/v1/personal-auth-sessions";
 const TASKS = "/api/auth/v1/personal-tasks";
 const AGENTS = "/api/auth/v1/agents";
+const AGENT_ENTRIES = "/api/auth/v1/agent-entries";
 const MODELS = "/api/auth/v1/models";
 const AGENT_GRANTS = "/api/auth/v1/agent-grants";
 const SCHEDULES = "/api/auth/v1/personal-schedules";
@@ -137,6 +139,8 @@ type Route =
   | { kind: "scheduleRuns" | "scheduleDetail" | "scheduleUpdate"; id: string }
   | { kind: "agentGrants"; agentId: string }
   | { kind: "agentGrantsQuery" }
+  | { kind: "agentEntries" }
+  | { kind: "agentEntry"; agentId: string }
   | { kind: "teamLimits" }
   | { kind: "teamCheck" | "teamPreview"; id: string }
   | { kind: "scheduleAction"; id: string; action: "pause" | "resume" | "delete" }
@@ -171,6 +175,9 @@ function route(path: string, method: string): Route {
   if (path === TASKS && method === "POST") return { kind: "createTask" };
   if (path === TASKS + "/summary" && method === "GET") return { kind: "taskSummary" };
   if (path === AGENTS && method === "GET") return { kind: "agents" };
+  if (path === AGENT_ENTRIES && method === "GET") return { kind: "agentEntries" };
+  const agentEntry = /^\/api\/auth\/v1\/agent-entries\/([^/]+)$/.exec(path);
+  if (agentEntry && (method === "PUT" || method === "DELETE")) return { kind: "agentEntry", agentId: input(personalUuidSchema, agentEntry[1]) };
   if (path === MODELS && method === "GET") return { kind: "models" };
   if (path === SCHEDULES && method === "POST") return { kind: "scheduleCreate" };
   if (path === SCHEDULES && method === "GET") return { kind: "schedules" };
@@ -427,7 +434,7 @@ export class PersonalHttp {
 
   async #body(request: Request, selected: Route, userId: string): Promise<unknown> {
     try {
-      if (request.method === "DELETE") return await emptyBody(request);
+      if (request.method === "DELETE" && selected.kind !== "agentEntry") return await emptyBody(request);
       // JSON escaping may expand a valid 64 KiB input (or 8192-unit callback/prompt) sixfold.
       const maximum = selected.kind === "plugins" ? pluginBodyMaximum(selected) : selected.kind === "createTask" || selected.kind === "replyTask" ? 6 * 65_536 + 8192
         : selected.kind === "callback" || selected.kind === "scheduleUpdate" || selected.kind === "scheduleCreate" ? 6 * 8192 + 1024 : 8192;
@@ -507,7 +514,7 @@ export class PersonalHttp {
 
   async handle(request: Request): Promise<Response | null> {
     const url = new URL(request.url);
-    if (![...PLUGIN_HTTP_PREFIXES, ACCOUNTS, SESSIONS, TASKS, AGENTS, MODELS, AGENT_GRANTS, SCHEDULES, TEAMS, TWIN, TWIN_INSTANCES_PREFIX].some(prefix => url.pathname === prefix || url.pathname.startsWith(prefix + "/"))) return null;
+    if (![...PLUGIN_HTTP_PREFIXES, ACCOUNTS, SESSIONS, TASKS, AGENTS, AGENT_ENTRIES, MODELS, AGENT_GRANTS, SCHEDULES, TEAMS, TWIN, TWIN_INSTANCES_PREFIX].some(prefix => url.pathname === prefix || url.pathname.startsWith(prefix + "/"))) return null;
     try {
       const selected = route(url.pathname, request.method);
       const userId = this.#user(request); // Authenticate before acquiring/reading any body stream.
@@ -573,6 +580,37 @@ export class PersonalHttp {
             if (this.agentGrantsFor === null) throw new Error("grants unavailable");
             return this.agentGrantsFor(userId, refs);
           }, personalAgentGrantsQuerySchema);
+        }
+        case "agentEntries": {
+          const list = this.service.mcpEntriesVisibleTo?.bind(this.service);
+          if (list === undefined) return fail("unavailable");
+          return await reply(async () => list(userId), z.array(mcpEntryViewSchema).max(1000));
+        }
+        case "agentEntry": {
+          if (request.method === "PUT") {
+            const publish = this.service.publishMcpEntry?.bind(this.service);
+            if (publish === undefined) return fail("unavailable");
+            const entryBody = input(z.object({
+              expectedRevision: z.number().int().positive(),
+              audience: z.enum(["granted", "registered", "public"]),
+              anonymousExecution: z.boolean().optional(),
+              capabilities: z.object({
+                plugins: z.array(z.object({ pluginId: z.string().min(1).max(128), level: z.enum(["read", "write", "high"]) }).strict()).max(64).default([]),
+                mcp: z.array(z.object({
+                  serverId: z.string().min(1).max(128),
+                  tools: z.array(z.object({ name: z.string().min(1).max(200), level: z.enum(["read", "write", "high"]) }).strict()).min(1).max(200),
+                }).strict()).max(32).default([]),
+              }).strict(),
+            }).strict(), body);
+            return await reply(() => publish(userId, {
+              agentId: selected.agentId, agentRevision: entryBody.expectedRevision, audience: entryBody.audience,
+              anonymousExecution: entryBody.anonymousExecution ?? false, capabilities: entryBody.capabilities,
+            }), mcpEntryViewSchema);
+          }
+          const unpublish = this.service.unpublishMcpEntry?.bind(this.service);
+          if (unpublish === undefined) return fail("unavailable");
+          const deleteBody = input(z.object({ expectedRevision: z.number().int().positive() }).strict(), body);
+          return await reply(async () => unpublish(userId, selected.agentId, deleteBody.expectedRevision), mcpEntryViewSchema);
         }
         case "teamLimits": {
           const read = this.service.teamLimits?.bind(this.service);

@@ -1,0 +1,181 @@
+import { Database } from "bun:sqlite";
+import { createHash, randomUUID } from "node:crypto";
+import { chmodSync, mkdirSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { z } from "zod";
+import type { ShareLevel } from "../../domain.ts";
+
+const level = z.enum(["read", "write", "high"]);
+const identifier = z.string().trim().min(1).max(128);
+const capability = z.object({
+  plugins: z.array(z.object({ pluginId: identifier, level }).strict()).max(64).default([]),
+  mcp: z.array(z.object({
+    serverId: identifier,
+    tools: z.array(z.object({ name: z.string().trim().min(1).max(200), level }).strict()).min(1).max(200),
+  }).strict()).max(32).default([]),
+}).strict();
+
+export const mcpEntryInputSchema = z.object({
+  agentId: z.string().uuid(),
+  agentRevision: z.number().int().positive(),
+  audience: z.enum(["granted", "registered", "public"]),
+  anonymousExecution: z.boolean().default(false),
+  capabilities: capability,
+}).strict();
+export type McpEntryInput = z.input<typeof mcpEntryInputSchema>;
+export type McpEntryDeclaration = z.output<typeof mcpEntryInputSchema>;
+export const mcpEntryViewSchema = z.object({
+  entryId: z.string().uuid(), ownerAccountId: z.string().uuid(), agentId: z.string().uuid(),
+  agentRevision: z.number().int().positive(), audience: z.enum(["granted", "registered", "public"]),
+  anonymousExecution: z.boolean(), capabilities: capability, fingerprint: z.string().regex(/^[a-f0-9]{64}$/u),
+  revision: z.number().int().positive(), enabled: z.boolean(), createdAt: z.number().int(), updatedAt: z.number().int(),
+}).strict();
+
+export interface McpEntryPlugin { pluginId: string; level: ShareLevel }
+export interface McpEntryServer { serverId: string; tools: Array<{ name: string; level: ShareLevel }> }
+export interface McpEntryCapabilities { plugins: McpEntryPlugin[]; mcp: McpEntryServer[] }
+export interface McpEntryView {
+  entryId: string;
+  ownerAccountId: string;
+  agentId: string;
+  agentRevision: number;
+  audience: "granted" | "registered" | "public";
+  anonymousExecution: boolean;
+  capabilities: McpEntryCapabilities;
+  fingerprint: string;
+  revision: number;
+  enabled: boolean;
+  createdAt: number;
+  updatedAt: number;
+}
+
+interface Row {
+  entry_id: string; owner_account_id: string; agent_id: string; agent_revision: number;
+  audience: "granted" | "registered" | "public"; anonymous_execution: number;
+  capabilities_json: string; fingerprint: string; revision: number; enabled: number;
+  created_at: number; updated_at: number;
+}
+
+export const MCP_ENTRY_SCHEMA = `
+CREATE TABLE IF NOT EXISTS personal_mcp_entries (
+  entry_id TEXT PRIMARY KEY NOT NULL,
+  owner_account_id TEXT NOT NULL,
+  agent_id TEXT NOT NULL,
+  agent_revision INTEGER NOT NULL CHECK(agent_revision BETWEEN 1 AND 9007199254740991),
+  audience TEXT NOT NULL CHECK(audience IN ('granted','registered','public')),
+  anonymous_execution INTEGER NOT NULL DEFAULT 0 CHECK(anonymous_execution IN (0,1)),
+  capabilities_json TEXT NOT NULL CHECK(json_valid(capabilities_json)),
+  fingerprint TEXT NOT NULL,
+  revision INTEGER NOT NULL DEFAULT 1 CHECK(revision BETWEEN 1 AND 9007199254740991),
+  enabled INTEGER NOT NULL DEFAULT 1 CHECK(enabled IN (0,1)),
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  UNIQUE(owner_account_id, agent_id)
+);
+CREATE INDEX IF NOT EXISTS personal_mcp_entries_owner ON personal_mcp_entries(owner_account_id, agent_id);
+CREATE INDEX IF NOT EXISTS personal_mcp_entries_audience ON personal_mcp_entries(audience, enabled);
+PRAGMA user_version = 1;
+`;
+
+function canonical(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(canonical).join(",")}]`;
+  if (value !== null && typeof value === "object") {
+    const record = value as Record<string, unknown>;
+    return `{${Object.keys(record).sort().map(key => `${JSON.stringify(key)}:${canonical(record[key])}`).join(",")}}`;
+  }
+  return JSON.stringify(value);
+}
+
+export function mcpEntryFingerprint(value: Omit<McpEntryView, "fingerprint" | "entryId" | "revision" | "createdAt" | "updatedAt">): string {
+  return createHash("sha256").update(canonical({
+    ownerAccountId: value.ownerAccountId, agentId: value.agentId, agentRevision: value.agentRevision,
+    audience: value.audience, anonymousExecution: value.anonymousExecution,
+    capabilities: {
+      plugins: [...value.capabilities.plugins].sort((a, b) => a.pluginId.localeCompare(b.pluginId)),
+      mcp: [...value.capabilities.mcp].sort((a, b) => a.serverId.localeCompare(b.serverId))
+        .map(server => ({ serverId: server.serverId, tools: [...server.tools].sort((a, b) => a.name.localeCompare(b.name)) })),
+    },
+  })).digest("hex");
+}
+
+function view(row: Row): McpEntryView {
+  const parsed = capability.parse(JSON.parse(row.capabilities_json));
+  return {
+    entryId: row.entry_id, ownerAccountId: row.owner_account_id, agentId: row.agent_id, agentRevision: row.agent_revision,
+    audience: row.audience, anonymousExecution: row.anonymous_execution === 1, capabilities: parsed,
+    fingerprint: row.fingerprint, revision: row.revision, enabled: row.enabled === 1,
+    createdAt: row.created_at, updatedAt: row.updated_at,
+  };
+}
+
+/** Per-deployment entry bindings; no credentials, task data or agent instructions are stored here. */
+export class McpEntryStore {
+  static open(platformRoot: string): McpEntryStore {
+    const file = join(platformRoot, "control", "mcp-entries.sqlite");
+    mkdirSync(dirname(file), { recursive: true, mode: 0o700, });
+    const db = new Database(file, { strict: true, create: true });
+    try {
+      db.exec("PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON; PRAGMA trusted_schema=OFF;");
+      db.exec(MCP_ENTRY_SCHEMA);
+      chmodSync(file, 0o600);
+    } catch (error) { db.close(); throw error; }
+    return new McpEntryStore(db);
+  }
+
+  private constructor(private readonly db: Database) {}
+
+  close(): void { this.db.close(); }
+
+  get(ownerAccountId: string, agentId: string): McpEntryView | null {
+    const row = this.db.query<Row, [string, string]>("SELECT * FROM personal_mcp_entries WHERE owner_account_id=? AND agent_id=?")
+      .get(ownerAccountId, agentId);
+    return row === null ? null : view(row);
+  }
+
+  getById(entryId: string): McpEntryView | null {
+    const row = this.db.query<Row, [string]>("SELECT * FROM personal_mcp_entries WHERE entry_id=?").get(entryId);
+    return row === null ? null : view(row);
+  }
+
+  list(): McpEntryView[] {
+    return this.db.query<Row, []>("SELECT * FROM personal_mcp_entries ORDER BY created_at, entry_id").all().map(view);
+  }
+
+  publish(ownerAccountId: string, input: McpEntryInput, now = Date.now()): McpEntryView {
+    const value = mcpEntryInputSchema.parse(input);
+    const capabilities = capability.parse(value.capabilities);
+    if (new Set(capabilities.plugins.map(item => item.pluginId)).size !== capabilities.plugins.length) throw new Error("duplicate plugin capability");
+    if (new Set(capabilities.mcp.map(item => item.serverId)).size !== capabilities.mcp.length) throw new Error("duplicate MCP capability");
+    for (const server of capabilities.mcp) {
+      if (new Set(server.tools.map(item => item.name)).size !== server.tools.length) throw new Error("duplicate MCP tool");
+    }
+    return this.db.transaction(() => {
+      const current = this.get(ownerAccountId, value.agentId);
+      const fingerprint = mcpEntryFingerprint({
+        ownerAccountId, agentId: value.agentId, agentRevision: value.agentRevision,
+        audience: value.audience, anonymousExecution: value.anonymousExecution, capabilities, enabled: true,
+      });
+      if (current !== null) {
+        const revision = current.revision + 1;
+        this.db.query(`UPDATE personal_mcp_entries SET agent_revision=?,audience=?,anonymous_execution=?,capabilities_json=?,fingerprint=?,revision=?,enabled=1,updated_at=? WHERE entry_id=?`)
+          .run(value.agentRevision, value.audience, value.anonymousExecution ? 1 : 0, JSON.stringify(capabilities), fingerprint, revision, now, current.entryId);
+        return this.getById(current.entryId)!;
+      }
+      const entryId = randomUUID();
+      this.db.query(`INSERT INTO personal_mcp_entries(entry_id,owner_account_id,agent_id,agent_revision,audience,anonymous_execution,capabilities_json,fingerprint,revision,enabled,created_at,updated_at)
+        VALUES(?,?,?,?,?,?,?,?,1,1,?,?)`)
+        .run(entryId, ownerAccountId, value.agentId, value.agentRevision, value.audience, value.anonymousExecution ? 1 : 0,
+          JSON.stringify(capabilities), fingerprint, now, now);
+      return this.getById(entryId)!;
+    }).immediate();
+  }
+
+  disable(ownerAccountId: string, agentId: string, expectedRevision: number, now = Date.now()): McpEntryView {
+    return this.db.transaction(() => {
+      const current = this.get(ownerAccountId, agentId);
+      if (current === null || current.revision !== expectedRevision) throw new Error("revision_conflict");
+      this.db.query("UPDATE personal_mcp_entries SET enabled=0,revision=revision+1,updated_at=? WHERE entry_id=?").run(now, current.entryId);
+      return this.getById(current.entryId)!;
+    }).immediate();
+  }
+}

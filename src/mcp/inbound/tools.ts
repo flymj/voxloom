@@ -1,5 +1,6 @@
 import type { PersonalAgentView, PersonalTaskView } from "../../accounts/personal-tools/http-contract.ts";
 import type { AgentDefinition } from "../../domain.ts";
+import type { McpEntryView } from "../../accounts/personal-tools/mcp-entry-store.ts";
 
 export const MCP_INBOUND_PROTOCOL_VERSION = "2024-11-05";
 export const MCP_INBOUND_SERVER_NAME = "voxloom-inbound-mcp";
@@ -10,6 +11,8 @@ export const MCP_MAX_REQUEST_BYTES = 1024 * 1024;
 export interface McpPrincipal {
   userId: string;
   displayName: string;
+  /** Explicit credential authority; legacy/missing rows are management. */
+  preset?: "usage" | "management";
   /** No personal token: read-only discovery of published Agents; every stateful operation requires authentication. */
   anonymous?: true;
 }
@@ -57,6 +60,24 @@ export const MCP_TOOLS: McpToolSpec[] = [
   { name: "delete_agent", description: "Delete an Agent owned by the principal. expectedRevision is required.", inputSchema: { type: "object", properties: {
     ref: refProperty, expectedRevision: { type: "integer", minimum: 1 },
   }, required: ["ref", "expectedRevision"], additionalProperties: false } },
+  { name: "publish_agent", description: "Publish an owned Agent and the capabilities its owner explicitly shares with callers. expectedRevision is the Agent revision.", inputSchema: { type: "object", properties: {
+    ref: refProperty, expectedRevision: { type: "integer", minimum: 1 },
+    audience: { type: "string", enum: ["granted", "registered", "public"] },
+    anonymousExecution: { type: "boolean", description: "Allow real tasks without a personal token; default false." },
+    plugins: { type: "array", maxItems: 64, items: { type: "object", properties: {
+      pluginId: { type: "string", minLength: 1, maxLength: 128 }, level: { type: "string", enum: ["read", "write", "high"] },
+    }, required: ["pluginId", "level"], additionalProperties: false } },
+    mcp: { type: "array", maxItems: 32, items: { type: "object", properties: {
+      serverId: { type: "string", minLength: 1, maxLength: 128 },
+      tools: { type: "array", minItems: 1, maxItems: 200, items: { type: "object", properties: {
+        name: { type: "string", minLength: 1, maxLength: 200 }, level: { type: "string", enum: ["read", "write", "high"] },
+      }, required: ["name", "level"], additionalProperties: false } },
+    }, required: ["serverId", "tools"], additionalProperties: false } },
+  }, required: ["ref", "expectedRevision", "audience"], additionalProperties: false } },
+  { name: "unpublish_agent", description: "Withdraw an owned Agent's published entry. expectedRevision is the entry revision.", inputSchema: { type: "object", properties: {
+    ref: refProperty, expectedRevision: { type: "integer", minimum: 1 },
+  }, required: ["ref", "expectedRevision"], additionalProperties: false } },
+  { name: "list_agent_entries", description: "Published Agent entries visible to this principal, with their audience and declared capabilities.", inputSchema: { type: "object", properties: {}, additionalProperties: false } },
   { name: "submit_task", description: "Submit a task to an Agent. idempotencyKey is required.", inputSchema: { type: "object", properties: {
     agent: refProperty, input: { type: "string", minLength: 1, maxLength: 64000 }, idempotencyKey: { type: "string", minLength: 1, maxLength: 200 },
   }, required: ["agent", "input", "idempotencyKey"], additionalProperties: false } },
@@ -76,12 +97,20 @@ export const MCP_TOOLS: McpToolSpec[] = [
     decision: { type: "string", enum: ["approve", "reject"] },
   }, required: ["taskId", "expectedRevision", "approvalId", "decision"], additionalProperties: false } },
   { name: "list_models", description: "Read-only model catalog available to the principal (ids, labels, capabilities, shared marker; never endpoints or keys).", inputSchema: { type: "object", properties: {}, additionalProperties: false } },
-  { name: "list_knowledge_bases", description: "Read-only knowledge sources visible to the principal.", inputSchema: { type: "object", properties: {}, additionalProperties: false } },
+  { name: "list_knowledge_bases", description: "Knowledge sources and bases currently visible to the principal, with their queryable refs.", inputSchema: { type: "object", properties: {}, additionalProperties: false } },
+  { name: "query_knowledge", description: "Query one already-visible knowledge base with the principal's authorized source.", inputSchema: { type: "object", properties: {
+    ref: { type: "string", minLength: 1, maxLength: 512 }, question: { type: "string", minLength: 1, maxLength: 8000 },
+  }, required: ["ref", "question"], additionalProperties: false } },
   { name: "list_mcp_servers", description: "Read-only MCP servers configured by the principal.", inputSchema: { type: "object", properties: {}, additionalProperties: false } },
 ];
 
 /** The tools whose state lives in an account's own Registry and therefore run in that account's worker. */
 export const TENANT_AGENT_TOOLS: ReadonlySet<string> = new Set(["create_agent", "update_agent", "delete_agent"]);
+
+/** A usage preset may execute and manage its own tasks, but never alter persistent definitions or publications. */
+export const MANAGEMENT_MCP_TOOLS: ReadonlySet<string> = new Set([
+  "create_agent", "update_agent", "delete_agent", "publish_agent", "unpublish_agent",
+]);
 
 /** Parses `<owner>/<agent>` (the stable ref) or an explicit `{ownerAccountId, agentId}` selection. */
 export function parseAgentRef(value: unknown): { ownerAccountId: string; agentId: string } | null {
@@ -122,6 +151,29 @@ export function agentPayload(
       ...(callable.reason === undefined ? {} : { reason: callable.reason }),
     },
   };
+}
+
+/** Public/publisher view of an entry: capabilities are declarations, never credentials or task data. */
+export function entryPayload(entry: McpEntryView, ownerLabel?: string | null): Record<string, unknown> {
+  return {
+    entryId: entry.entryId, ref: agentRef(entry), ownerAccountId: entry.ownerAccountId, agentId: entry.agentId,
+    ...(ownerLabel === undefined || ownerLabel === null ? {} : { ownerLabel }),
+    agentRevision: entry.agentRevision, audience: entry.audience, anonymousExecution: entry.anonymousExecution,
+    capabilities: entry.capabilities, revision: entry.revision, enabled: entry.enabled,
+  };
+}
+
+/** A published Agent summary for callers who do not hold a personal grant; never instructions or resources. */
+export function publishedAgentPayload(entry: McpEntryView, agent: AgentDefinition, principalId: string, ownerLabel?: string | null): Record<string, unknown> {
+  const view: PersonalAgentView = {
+    ownerAccountId: entry.ownerAccountId, agentId: entry.agentId, revision: entry.agentRevision, name: agent.displayName,
+    access: agent.pzoneAccess, serviceProfile: agent.serviceProfile, kind: "local", a2aCardUrl: null, a2aAuth: "none",
+    a2aPublished: agent.a2aPublished, readOnly: agent.readOnly, maxTaskRuntimeSeconds: agent.limits.maxTaskRuntimeSeconds,
+  };
+  return { ...agentPayload(view, principalId, {
+    submitTask: entry.enabled && agent.enabled && principalId !== "",
+    ...(principalId === "" && entry.anonymousExecution ? { reason: "anonymous_execution_pending" } : {}),
+  }), entry: entryPayload(entry, ownerLabel) };
 }
 
 /** Management facts are returned only to the authenticated definition owner, including disabled Agents. */

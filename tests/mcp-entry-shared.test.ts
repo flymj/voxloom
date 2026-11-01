@@ -1,0 +1,123 @@
+import { afterEach, expect, test } from "bun:test";
+import { randomUUID } from "node:crypto";
+import { mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { PersonalControlStore } from "../src/accounts/personal-tools/control-store.ts";
+import { PersonalToolsService, type PersonalExecutorLink } from "../src/accounts/personal-tools/service.ts";
+import type { PersonalActionDriver, PersonalExecutionEvent } from "../src/accounts/personal-tools/action-driver.ts";
+import { PLATFORM_OWNER_ACCOUNT_ID } from "../src/accounts/personal-tools/channel-ledger.ts";
+import { resolvePaths } from "../src/config/paths.ts";
+import { writeProvisionsRoot } from "../src/config/provisions.ts";
+import { Registry } from "../src/storage/registry.ts";
+import { installBuiltinFixture, removeBuiltinFixture } from "./helpers/plugin-builtins.ts";
+
+const cleanups: Array<() => void> = [];
+afterEach(() => { for (const cleanup of cleanups.splice(0).reverse()) cleanup(); });
+const caller = "44444444-4444-4444-8444-444444444444";
+
+async function fixture() {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "voxloom-mcp-entry-")));
+  cleanups.push(() => { removeBuiltinFixture(root); rmSync(root, { recursive: true, force: true }); });
+  const paths = resolvePaths(root);
+  writeProvisionsRoot(root, { schemaVersion: 1, revision: 1, channels: [], providers: [
+    { providerId: "fixture", label: "Fixture", baseUrl: "http://127.0.0.1:1", apiKey: "key", apiFormat: "openai", models: ["model"], sharedModels: ["model"] },
+  ] });
+  const registry = Registry.open(paths.registryDb); cleanups.push(() => registry.close());
+  const created = registry.createAgent({ displayName: "Reviewer", modelId: "fixture.model", instructions: "Review.", pzoneAccess: "off" });
+  const agent = registry.getAgent(created.agentId)!;
+  const store = PersonalControlStore.open(root, { isUserEnabled: () => true }); cleanups.push(() => store.close());
+  installBuiltinFixture(store, PLATFORM_OWNER_ACCOUNT_ID, "dws");
+  const claim = store.claimProvider(PLATFORM_OWNER_ACCOUNT_ID, "dws", "auth");
+  const attempt = randomUUID();
+  const candidate = store.beginCandidate(claim, attempt);
+  store.activateCandidate(claim, attempt, candidate.generation, { subjectId: "publisher", organizationId: "org", displayName: "Publisher" }, [{ id: "dws", ready: true, reason: null }]);
+  store.releaseClaim(claim);
+  const dispatches: Array<Parameters<PersonalExecutorLink["dispatchRun"]>[0]> = [];
+  const link: PersonalExecutorLink = {
+    isLive: () => true,
+    dispatchRun: async args => { dispatches.push(args); return { runRef: `ref-${dispatches.length}`, runtimeRunId: `rt-${dispatches.length}`, taskId: `task-${dispatches.length}` }; },
+    resumeRun: async () => ({ runtimeRunId: "rt-1", taskId: "task-1" }), runStatus: async () => ({ status: "completed" }),
+    cancelRun: async () => {}, awaitRun: () => new Promise(() => {}), releaseRun: () => {},
+  };
+  const calls: Array<{ userId: string; actionId: string }> = [];
+  const driver: PersonalActionDriver = { async *execute(input) { calls.push({ userId: input.userId, actionId: input.action.actionId }); yield { kind: "completed", payload: { result: { servedFor: input.userId } } } as PersonalExecutionEvent; } };
+  const service = new PersonalToolsService({
+    platformRoot: root, isUserEnabled: () => true,
+    resolveAgent: (userId) => userId === PLATFORM_OWNER_ACCOUNT_ID ? { revision: 1, catalogRevision: 1, actionIds: ["dws.doc.search"] } : null,
+    execution: { paths, loadAgent: (_paths, ref) => registry.getAgent(ref.agentId), executor: { link: () => link, boundaryVerified: () => true }, driver },
+  }); cleanups.push(() => service.close());
+  return { root, paths, registry, agent, service, dispatches, calls, callbacks: service.executorCallbacks()! };
+}
+
+function toolRunner(callbacks: NonNullable<ReturnType<PersonalToolsService["executorCallbacks"]>>, dispatch: Parameters<PersonalExecutorLink["dispatchRun"]>[0]) {
+  return async (callId: string, actionId: string) => {
+    const admissionRef = await dispatch.personal!.bind({ runtimeRunId: "rt-1", executionRunId: "task-1" });
+    const binding = { admissionRef } as never;
+    const ctx = { runtimeRunId: "rt-1", executionRunId: "task-1", callId, deadlineAt: null, signal: new AbortController().signal };
+    const action = { actionId, arguments: { query: "release notes" } } as never;
+    const pre = await callbacks.parentPort.authorize(binding, ctx, action, "pre");
+    if (pre.status !== "allow") return { pre, events: [] as PersonalExecutionEvent[] };
+    await callbacks.parentPort.authorize(binding, ctx, action, "post");
+    const events: PersonalExecutionEvent[] = [];
+    for await (const event of callbacks.parentPort.execute(binding, { ...ctx, attemptId: "a", leaseGeneration: 1, cancellationRevision: 0 } as never, action)) events.push(event);
+    return { pre, events };
+  };
+}
+
+test("a published entry executes a caller-owned task through the publisher's shared plugin", async () => {
+  const f = await fixture();
+  const entry = await f.service.publishMcpEntry(PLATFORM_OWNER_ACCOUNT_ID, {
+    agentId: f.agent.agentId, agentRevision: f.agent.revision, audience: "registered", anonymousExecution: false,
+    capabilities: { plugins: [{ pluginId: "dws", level: "read" }], mcp: [] },
+  });
+  const task = await f.service.createMcpEntryTask(caller, entry, {
+    agent: { ownerAccountId: PLATFORM_OWNER_ACCOUNT_ID, agentId: f.agent.agentId, revision: f.agent.revision },
+    input: "Review this Gerrit change", idempotencyKey: randomUUID(),
+  });
+  expect(task.request).toMatchObject({ userId: caller, source: { provider: "mcp" }, agent: { ownerAccountId: PLATFORM_OWNER_ACCOUNT_ID } });
+  expect(task.request.source.mcpEntry).toMatchObject({ entryId: entry.entryId, revision: entry.revision });
+  expect(await f.service.tasks(PLATFORM_OWNER_ACCOUNT_ID, 20)).toEqual([]);
+  for (let i = 0; i < 100 && f.dispatches.length === 0; i += 1) await Bun.sleep(10);
+  expect(f.dispatches).toHaveLength(1);
+  const run = toolRunner(f.callbacks, f.dispatches[0]!);
+  const read = await run("c1", "dws.doc.search");
+  expect(read.pre.status).toBe("allow");
+  expect(read.events.at(-1)).toMatchObject({ kind: "completed", payload: { result: { servedFor: PLATFORM_OWNER_ACCOUNT_ID } } });
+  expect(f.calls).toEqual([{ userId: PLATFORM_OWNER_ACCOUNT_ID, actionId: "dws.doc.search" }]);
+});
+
+test("the entry's declared level refuses a write and withdrawal stops the next call", async () => {
+  const f = await fixture();
+  const entry = await f.service.publishMcpEntry(PLATFORM_OWNER_ACCOUNT_ID, {
+    agentId: f.agent.agentId, agentRevision: f.agent.revision, audience: "registered", anonymousExecution: false,
+    capabilities: { plugins: [{ pluginId: "dws", level: "read" }], mcp: [] },
+  });
+  const task = await f.service.createMcpEntryTask(caller, entry, {
+    agent: { ownerAccountId: PLATFORM_OWNER_ACCOUNT_ID, agentId: f.agent.agentId, revision: f.agent.revision },
+    input: "Review", idempotencyKey: randomUUID(),
+  });
+  expect(task.status).not.toBe("failed");
+  for (let i = 0; i < 100 && f.dispatches.length === 0; i += 1) await Bun.sleep(10);
+  expect(f.dispatches).toHaveLength(1);
+  const run = toolRunner(f.callbacks, f.dispatches[0]!);
+  const write = await run("c1", "dws.todo.self.create");
+  expect(write.pre).toMatchObject({ status: "deny", code: "personal_shared_scope_required" });
+  expect(f.calls).toEqual([]);
+  const withdrawn = f.service.unpublishMcpEntry(PLATFORM_OWNER_ACCOUNT_ID, f.agent.agentId, entry.revision);
+  expect(withdrawn.enabled).toBe(false);
+  await expect(f.service.createMcpEntryTask(caller, withdrawn, {
+    agent: { ownerAccountId: PLATFORM_OWNER_ACCOUNT_ID, agentId: f.agent.agentId, revision: f.agent.revision },
+    input: "Again", idempotencyKey: randomUUID(),
+  })).rejects.toMatchObject({ code: "UNAVAILABLE" });
+});
+
+test("an entry with audience granted still requires an existing Agent grant", async () => {
+  const f = await fixture();
+  const entry = await f.service.publishMcpEntry(PLATFORM_OWNER_ACCOUNT_ID, {
+    agentId: f.agent.agentId, agentRevision: f.agent.revision, audience: "granted", anonymousExecution: false,
+    capabilities: { plugins: [], mcp: [] },
+  });
+  expect(f.service.mcpEntryUsable(entry, caller)).toEqual({ ok: false, reason: "not_granted" });
+  expect(f.service.mcpEntryUsable(entry, PLATFORM_OWNER_ACCOUNT_ID)).toEqual({ ok: true });
+});

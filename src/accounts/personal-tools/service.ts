@@ -35,6 +35,8 @@ import type { RuntimeImageAttachment } from "../../intake/intake-model.ts";
 import { createNativeAccountRuntime } from "./native-account-runtime.ts";
 import { NativeAccountLifecycle } from "./native-account-auth.ts";
 import { PersonalPluginService } from "./plugin-service.ts";
+import { McpEntryStore, mcpEntryInputSchema, type McpEntryDeclaration, type McpEntryInput, type McpEntryView } from "./mcp-entry-store.ts";
+import { isShareLevel, shareLevelRank } from "../../share-source.ts";
 import type { PersonalPluginHttpService } from "./plugin-http-contract.ts";
 import { createHash, randomUUID } from "node:crypto";
 import { homedir } from "node:os";
@@ -433,6 +435,8 @@ export interface PersonalToolsServiceOptions {
    * own connections.
    */
   sharedPlugins?: PersonalSharedPluginPort;
+  /** Host-only persistence for a published entry's delegated plugin calls; absent: no durable audit row. */
+  mcpEntryAudit?: ((row: import("../../storage/registry.ts").PluginAuditInput) => void) | undefined;
   /**
    * Trusted, host-only: the originating group installation's text-wording guard config (null = none/unknown).
    * Called with the installation recorded at admission; never derived from model input or message text.
@@ -626,6 +630,8 @@ export interface ChannelChildAttention { taskId: string; agentName: string; dept
 
 export class PersonalToolsService implements PersonalHttpService {
   readonly #store: PersonalControlStore;
+  readonly #mcpEntries: McpEntryStore;
+  readonly #mcpEntryAudit: PersonalToolsServiceOptions["mcpEntryAudit"];
   readonly #plugins: PersonalPluginService;
   readonly #resolveAgent: PersonalToolsServiceOptions["resolveAgent"];
   readonly #execution: PersonalExecutionWiring | null;
@@ -727,6 +733,8 @@ export class PersonalToolsService implements PersonalHttpService {
     this.#updateAgent = options.updateAgent;
     this.#invokeAgentSkills = options.invokeAgentSkills;
     this.#store = PersonalControlStore.open(options.platformRoot, { isUserEnabled: options.isUserEnabled, ...(this.#rehearsal ? { rehearsal: true as const } : {}) });
+    this.#mcpEntries = McpEntryStore.open(options.platformRoot);
+    this.#mcpEntryAudit = options.mcpEntryAudit;
     this.#runEventLog = new RunEventLog(options.platformRoot, { retain: taskId => this.#store.digitalTwins().retainsRun(taskId) || options.retainRunEvents?.(taskId) === true });
     try { this.#runEventLog.prune(Date.now()); } catch { /* retention is best effort */ }
     this.#pruneTimer = setInterval(() => {
@@ -1197,6 +1205,7 @@ export class PersonalToolsService implements PersonalHttpService {
     this.#a2a?.close();
     if (this.#pruneTimer !== null) { clearInterval(this.#pruneTimer); this.#pruneTimer = null; }
     this.#ownerMessages?.close();
+    this.#mcpEntries.close();
     this.#store.close();
   }
   /**
@@ -1351,6 +1360,123 @@ export class PersonalToolsService implements PersonalHttpService {
   async cancelAuth(userId: string, sessionId: string): Promise<void> {
     guarded(() => this.#lifecycle(userId, this.#store.readAuthSession(userId, sessionId).provider));
     await this.#plugins.cancelAuth(userId, sessionId).catch(wrapUnexpected);
+  }
+
+  /** Publish (or revise) one Agent's MCP entry. The owner must hold every declared plugin/MCP capability now. */
+  async publishMcpEntry(userId: string, input: McpEntryInput): Promise<McpEntryView> {
+    guarded(() => this.#store.accounts(userId));
+    let parsed: McpEntryDeclaration;
+    try { parsed = mcpEntryInputSchema.parse(input); }
+    catch { throw new PersonalControlError("INVALID_INPUT", "The MCP entry declaration is invalid."); }
+    if (parsed.anonymousExecution && parsed.audience !== "public") {
+      throw new PersonalControlError("INVALID_INPUT", "Anonymous execution requires a public audience.");
+    }
+    const agent = this.#execution === null ? null : (this.#execution.loadAgent ?? loadTenantAgentDefinition)(this.#execution.paths, { ownerAccountId: userId, agentId: parsed.agentId, revision: 0 });
+    if (agent === null || !agent.enabled || agent.kind !== "local" || agent.revision !== parsed.agentRevision) {
+      throw new PersonalControlError("CONFLICT", "The Agent is not owned, enabled or at the expected revision.");
+    }
+    for (const item of parsed.capabilities.plugins) {
+      let installed = false;
+      try { installed = this.#store.installations().get(userId, item.pluginId).installed; } catch { installed = false; }
+      const active = this.#store.plugins().active(item.pluginId);
+      if (!installed || !active?.enabled) throw new PersonalControlError("INVALID_INPUT", `Plugin ${item.pluginId} is not installed and active.`);
+      // An authenticated plugin must have a connected account now; publication is not a promise about a future login.
+      try {
+        const definition = active.version !== null && active.digest !== null
+          ? this.#store.plugins().version({ pluginId: item.pluginId, version: active.version, digest: active.digest }).pkg.definition
+          : null;
+        if (definition?.auth) {
+          const account = this.#store.accounts(userId).find(row => row.provider === item.pluginId);
+          if (account?.state !== "connected") throw new PersonalControlError("INVALID_INPUT", `Plugin ${item.pluginId} has no connected account.`);
+        }
+      } catch (error) {
+        if (error instanceof PersonalControlError) throw error;
+        throw new PersonalControlError("INVALID_INPUT", `Plugin ${item.pluginId} readiness could not be verified.`);
+      }
+    }
+    const paths = this.#execution?.paths ?? null;
+    const host = this.#execution?.mcp ?? null;
+    for (const server of parsed.capabilities.mcp) {
+      if (paths === null || host === null) throw new PersonalControlError("UNAVAILABLE", "MCP capabilities are unavailable.");
+      const config = readSettings(prepareAccountTenant(paths, userId).paths).mcpServers.find(item => item.serverId === server.serverId && item.profile !== "knowloom");
+      if (config === undefined) throw new PersonalControlError("INVALID_INPUT", `MCP server ${server.serverId} is not configured.`);
+      const listed = await host.tools(userId, server.serverId);
+      if (!listed.ok) throw new PersonalControlError("INVALID_INPUT", `MCP server ${server.serverId} is unavailable.`);
+      const actual = new Map(listed.tools.map(tool => [tool.name, tool.level] as const));
+      for (const tool of server.tools) {
+        const level = actual.get(tool.name);
+        if (level === undefined || !isShareLevel(level) || shareLevelRank(tool.level) > shareLevelRank(level)) {
+          throw new PersonalControlError("INVALID_INPUT", `MCP tool ${server.serverId}/${tool.name} is not available at the requested level.`);
+        }
+      }
+    }
+    try { return this.#mcpEntries.publish(userId, parsed); }
+    catch (error) {
+      if (error instanceof PersonalControlError) throw error;
+      throw new PersonalControlError("INVALID_INPUT", "The MCP entry could not be published.");
+    }
+  }
+
+  unpublishMcpEntry(userId: string, agentId: string, expectedRevision: number): McpEntryView {
+    guarded(() => this.#store.accounts(userId));
+    try { return this.#mcpEntries.disable(userId, agentId, expectedRevision); }
+    catch (error) {
+      if (error instanceof Error && error.message === "revision_conflict") throw new PersonalControlError("CONFLICT", "The entry changed.");
+      throw new PersonalControlError("NOT_FOUND", "MCP entry not found.");
+    }
+  }
+
+  mcpEntry(ownerAccountId: string, agentId: string): McpEntryView | null { return this.#mcpEntries.get(ownerAccountId, agentId); }
+
+  /** The published Agent definition at the entry's bound revision; never instructions to callers. */
+  mcpEntryAgent(entry: McpEntryView): import("../../domain.ts").AgentDefinition | null {
+    try {
+      const agent = this.#execution === null ? null : (this.#execution.loadAgent ?? loadTenantAgentDefinition)(this.#execution.paths, { ownerAccountId: entry.ownerAccountId, agentId: entry.agentId, revision: 0 });
+      return agent !== null && agent.enabled && agent.revision === entry.agentRevision ? agent : null;
+    } catch { return null; }
+  }
+
+  /** Entries a caller may see. Anonymous callers see only explicitly public entries. */
+  mcpEntriesVisibleTo(userId: string, anonymous = false): McpEntryView[] {
+    return this.#mcpEntries.list().filter(entry => {
+      if (!entry.enabled || !this.#isUserEnabled(entry.ownerAccountId)) return false;
+      if (anonymous) return entry.audience === "public";
+      return entry.ownerAccountId === userId || entry.audience === "registered" || entry.audience === "public";
+    });
+  }
+
+  /** The entry's audience check; invocation still re-reads the definition and live capabilities at run time. */
+  mcpEntryUsable(entry: McpEntryView, userId: string, anonymous = false): { ok: true } | { ok: false; reason: "not_found" | "not_granted" | "anonymous_execution_required" } {
+    if (!entry.enabled || !this.#isUserEnabled(entry.ownerAccountId)) return { ok: false, reason: "not_found" };
+    if (anonymous) return entry.audience === "public" && entry.anonymousExecution ? { ok: true } : { ok: false, reason: "anonymous_execution_required" };
+    if (entry.ownerAccountId === userId || entry.audience === "registered" || entry.audience === "public") return { ok: true };
+    try {
+      const granted = this.#resolveAgent(userId, { ownerAccountId: entry.ownerAccountId, agentId: entry.agentId, revision: entry.agentRevision }) !== null;
+      return granted ? { ok: true } : { ok: false, reason: "not_granted" };
+    } catch { return { ok: false, reason: "not_granted" }; }
+  }
+
+  /** Submit to a published entry: the caller owns the task, the publisher's declared capabilities serve it. */
+  async createMcpEntryTask(userId: string, entry: McpEntryView, input: { agent: PersonalRequestAgent; input: string; idempotencyKey: string }): Promise<PersonalTaskView> {
+    if (entry.ownerAccountId !== input.agent.ownerAccountId || entry.agentId !== input.agent.agentId) fail("NOT_FOUND");
+    const usable = this.mcpEntryUsable(entry, userId);
+    if (!usable.ok) fail(usable.reason === "not_granted" ? "NOT_FOUND" : "UNAVAILABLE");
+    const current = this.#execution === null ? null : (this.#execution.loadAgent ?? loadTenantAgentDefinition)(this.#execution.paths, { ownerAccountId: entry.ownerAccountId, agentId: entry.agentId, revision: 0 });
+    if (current === null || !current.enabled || current.kind !== "local" || current.revision !== entry.agentRevision) fail("CONFLICT");
+    const ownerPolicy = this.#resolveAgent(entry.ownerAccountId, { ownerAccountId: entry.ownerAccountId, agentId: entry.agentId, revision: entry.agentRevision });
+    if (ownerPolicy === null) fail("UNAVAILABLE");
+    const actionIds = ownerPolicy.actionIds.filter(id => {
+      const provider = catalogAction(id).provider;
+      const capability = entry.capabilities.plugins.find(item => item.pluginId === provider);
+      return capability !== undefined && shareLevelRank(shareLevelOfAction(id)) <= shareLevelRank(capability.level);
+    });
+    const policy = { ...ownerPolicy, actionIds };
+    const source: PersonalRequestSource = { provider: "mcp", connectionScope: `mcp:${entry.entryId}`, conversationId: `mcp:${userId}`,
+      messageId: createHash("sha256").update(input.idempotencyKey).digest("hex"),
+      mcpEntry: { entryId: entry.entryId, ownerAccountId: entry.ownerAccountId, agentId: entry.agentId, revision: entry.revision, fingerprint: entry.fingerprint } };
+    return this.#admitAndStart(userId, { agent: { ...input.agent, revision: entry.agentRevision }, input: input.input, idempotencyKey: input.idempotencyKey },
+      () => ({ policy, source }), undefined, undefined, undefined,
+      { requester: { kind: "account", accountId: userId }, allowEmptyPolicy: actionIds.length === 0 });
   }
 
   async createTask(userId: string, input: PersonalTaskCreateInput): Promise<PersonalTaskView> {
@@ -1793,7 +1919,7 @@ export class PersonalToolsService implements PersonalHttpService {
 
   /** Shared admission + start of createTask and admitChannelTask. `choose` supplies the policy and the immutable source. */
   async #admitAndStart(userId: string, input: PersonalTaskCreateInput,
-    choose: (data: PersonalTaskCreateInput) => { policy: PersonalTaskPolicy; source: PersonalRequestSource }, session?: { key: string }, resultDelivery?: ResultDeliveryHint, images?: readonly RuntimeImageAttachment[], options?: { publicConversation?: PublicConversation; delegation?: TaskDelegation; schedule?: ScheduleOrigin; deadlineCapAt?: number | null; requestId?: string; teamContext?: string; ingressContext?: InstallationRunContext; requester?: RunRequester; installation?: { installationId: string; hostAccountId: string; conversationKind?: "direct" | "group" }; correlationId?: string; digitalTwin?: NonNullable<PersonalRequestSource["digitalTwin"]>; twinInstanceClaim?:{token:string;agentRevision:(owner:string,agentId:string)=>number|null} }): Promise<PersonalTaskView> {
+    choose: (data: PersonalTaskCreateInput) => { policy: PersonalTaskPolicy; source: PersonalRequestSource }, session?: { key: string }, resultDelivery?: ResultDeliveryHint, images?: readonly RuntimeImageAttachment[], options?: { publicConversation?: PublicConversation; delegation?: TaskDelegation; schedule?: ScheduleOrigin; deadlineCapAt?: number | null; requestId?: string; teamContext?: string; ingressContext?: InstallationRunContext; requester?: RunRequester; installation?: { installationId: string; hostAccountId: string; conversationKind?: "direct" | "group" }; correlationId?: string; digitalTwin?: NonNullable<PersonalRequestSource["digitalTwin"]>; twinInstanceClaim?:{token:string;agentRevision:(owner:string,agentId:string)=>number|null}; allowEmptyPolicy?: boolean }): Promise<PersonalTaskView> {
     // Resolved before the synchronous admit-reserve-submit step so a concurrent replay still sees the tracker.
     const target = this.#target(userId);
     const gate = await this.#gate(target);
@@ -1813,8 +1939,8 @@ export class PersonalToolsService implements PersonalHttpService {
       const { policy, source } = choose(data);
       const admission = { agent: data.agent, input: data.input, idempotencyKey: data.idempotencyKey, policy, source, ...(data.team === undefined ? {} : { team: data.team }) };
       // Match first, resolve second: a replay returns the original task with its original team even if the team changed since.
-      let request = (options?.digitalTwin === undefined ? this.#store.findAdmitted(userId, admission, options?.delegation === undefined ? undefined : { pluginIds: options.delegation.pluginIds }) : null) ?? this.#store.admitRequest(userId, admission,
-        undefined, { ...(options?.requestId === undefined ? {} : { requestId: options.requestId }),
+      let request = (options?.digitalTwin === undefined ? this.#store.findAdmitted(userId, admission, { ...(options?.delegation === undefined ? {} : { pluginIds: options.delegation.pluginIds }), ...(options?.allowEmptyPolicy === true ? { allowEmptyPolicy: true } : {}) }) : null) ?? this.#store.admitRequest(userId, admission,
+        undefined, { ...(options?.requestId === undefined ? {} : { requestId: options.requestId }), ...(options?.allowEmptyPolicy === true ? { allowEmptyPolicy: true } : {}),
           teamContext: options?.teamContext ?? (options?.delegation === undefined ? this.#teamContextFor(userId, data) : serializeTeamContext(null, options.delegation)),
           ...(options?.delegation === undefined ? {} : { pluginIds: options.delegation.pluginIds }),
           ...(options?.schedule === undefined ? {} : { schedule: options.schedule }),
@@ -3203,6 +3329,7 @@ export class PersonalToolsService implements PersonalHttpService {
       provider: stored.source.provider, connectionScope: stored.source.connectionScope,
       conversationId: stored.source.conversationId, messageId: stored.source.messageId,
       ...(stored.source.correlationId === undefined ? {} : { correlationId: stored.source.correlationId }),
+      ...(stored.source.mcpEntry === undefined ? {} : { mcpEntry: stored.source.mcpEntry }),
     };
     const request: PersonalTaskRequest = { ...stored, source: publicSource, ...(team === undefined ? {} : { team }) };
     // Status first: it may retire an interrupted run and drop its open approvals.
@@ -3647,8 +3774,66 @@ export class PersonalToolsService implements PersonalHttpService {
     return guarded(() => this.#view(userId, taskId));
   }
 
+  /** The owner's declared MCP servers for one published entry; never a fabricated group or installation. */
+  #mcpEntryMcpLayer(request: PersonalAdmittedRequest): PersonalSharedMcpLayer | null {
+    const ref = request.source.mcpEntry;
+    if (ref === undefined) return null;
+    const entry = this.#mcpEntries.get(ref.ownerAccountId, ref.agentId);
+    if (entry === null || entry.entryId !== ref.entryId || entry.revision !== ref.revision || entry.fingerprint !== ref.fingerprint
+      || !entry.enabled || entry.capabilities.mcp.length === 0 || !this.#isUserEnabled(entry.ownerAccountId)) return null;
+    const tools = new Map(entry.capabilities.mcp.map(server => [server.serverId, new Map(server.tools.map(tool => [tool.name, tool.level] as const))] as const));
+    const live = () => {
+      try {
+        const current = this.#mcpEntries.get(ref.ownerAccountId, ref.agentId);
+        return current !== null && current.entryId === ref.entryId && current.revision === ref.revision
+          && current.fingerprint === ref.fingerprint && current.enabled && this.#isUserEnabled(ref.ownerAccountId);
+      } catch { return false; }
+    };
+    return {
+      installationId: `mcp-entry:${entry.entryId}`, ownerAccountId: entry.ownerAccountId, principalAccountId: entry.ownerAccountId,
+      serverIds: [...tools.keys()], sourceLabel: this.#ownerDisplayName?.(entry.ownerAccountId) ?? "发布者",
+      ownServerIds: [], restrict: { tools, maxWriteCalls: 4, maxHighCalls: 2, maxCalls: 16, maxResultChars: 32_768,
+        guard(serverId, tool) {
+          if (!live()) return false;
+          const access = tools.get(serverId);
+          return access !== undefined && (tool === null || access.has(tool));
+        } },
+      hourlyLimitReached: () => false,
+      audit: () => { /* MCP calls are audited by the mount host; entry lifecycle is revisioned in its own store. */ },
+    };
+  }
+
+  /** The publish entry's plugin capabilities, served by the owner's connections through the existing broker. */
+  #mcpEntryPluginLayer(request: PersonalAdmittedRequest): PersonalSharedPluginLayer | null {
+    const ref = request.source.mcpEntry;
+    if (ref === undefined) return null;
+    const entry = this.#mcpEntries.get(ref.ownerAccountId, ref.agentId);
+    if (entry === null || entry.entryId !== ref.entryId || entry.revision !== ref.revision || entry.fingerprint !== ref.fingerprint
+      || !entry.enabled || entry.capabilities.plugins.length === 0 || !this.#isUserEnabled(entry.ownerAccountId)) return null;
+    const plugins = new Map(entry.capabilities.plugins.map(item => [item.pluginId, item.level] as const));
+    const live = () => {
+      try {
+        const current = this.#mcpEntries.get(ref.ownerAccountId, ref.agentId);
+        return current !== null && current.entryId === ref.entryId && current.revision === ref.revision
+          && current.fingerprint === ref.fingerprint && current.enabled && this.#isUserEnabled(ref.ownerAccountId);
+      } catch { return false; }
+    };
+    return {
+      installationId: `mcp-entry:${entry.entryId}`, hostAccountId: entry.ownerAccountId, sourceAccountId: entry.ownerAccountId,
+      sourceLabel: this.#ownerDisplayName?.(entry.ownerAccountId) ?? "发布者", plugins, fingerprint: entry.fingerprint,
+      check(pluginId, level) {
+        if (!live()) return { ok: false, reason: "share_withdrawn" };
+        const ceiling = plugins.get(pluginId);
+        if (ceiling === undefined) return { ok: false, reason: "plugin_not_shared" };
+        return shareLevelRank(level) > shareLevelRank(ceiling) ? { ok: false, reason: "level_above_confirmed" } : { ok: true };
+      },
+      audit: row => { try { this.#mcpEntryAudit?.(row); } catch { /* audit never authorizes or blocks a call */ } },
+    };
+  }
+
   /** The group's shared MCP layer for a member's own DingTalk run; null for any other task (delegated, direct, no installation, nothing shared). */
   #sharedMcpLayer(tracked: Tracked, request: PersonalAdmittedRequest): PersonalSharedMcpLayer | null {
+    if (request.source.provider === "mcp") return this.#mcpEntryMcpLayer(request);
     if (request.source.provider === "digital_twin") {
       const twin = request.source.digitalTwin;
       if (!twin || !this.#twinAuthorityLive(request)) throw new Error("digital_twin_authority_changed");
@@ -3713,6 +3898,7 @@ export class PersonalToolsService implements PersonalHttpService {
 
   /** The group's shared plugin layer for a member's own DingTalk run; null for any other task (direct, no installation, nothing shared). */
   #sharedPluginLayer(tracked: Tracked, request: PersonalAdmittedRequest): PersonalSharedPluginLayer | null {
+    if (request.source.provider === "mcp") return this.#mcpEntryPluginLayer(request);
     if (request.source.provider === "digital_twin") {
       const twin = request.source.digitalTwin;
       if (!twin || !this.#twinAuthorityLive(request)) throw new Error("digital_twin_authority_changed");
@@ -3731,7 +3917,10 @@ export class PersonalToolsService implements PersonalHttpService {
     const layer = tracked.sharedPlugins;
     if (layer === null) return undefined;
     const plugins = [...layer.plugins].map(([id, level]) => `${id}（${level === "read" ? "只读" : level === "write" ? "含写，共享人已确认" : "含高危写，共享人已确认"}）`).join("、");
-    return `本群配置了共享身份「${layer.sourceLabel}」，已授权插件：${plugins || "无"}。本轮仅按群共享权限执行，包括共享人本人发起的任务，结果默认公开在本群。不使用发起人的个人连接、个人 MCP 或个人知识库。超出共享级别、未共享、授权变更或共享帐号不可用时，明确说明原因并请共享人调整群共享配置，禁止偷偷切换个人帐号。完整身份授权（high）的插件通过通用命令执行，不按旧版动作清单逐条开放；可自行使用帮助选择所需功能。只读或未确认的既有共享不自动扩大。不要建议成员登录个人帐号绕过身份边界。业务结果默认回原群；只有用户明确要求定时私发给自己时，才使用宿主绑定本次发起人的 initiator 投递位置，仍由当前通道机器人发送，不切换个人账号。`;
+    if (layer.installationId.startsWith("mcp-entry:")) {
+      return `本发布入口配置了共享身份「${layer.sourceLabel}」，已授权插件：${plugins || "无"}。结果只返回当前调用者的任务，不进入发布者的历史。只按入口声明的级别执行；超出级别、未共享、入口撤销或发布者账号不可用时明确说明，禁止改用调用者个人账号或编造授权。`;
+    }
+    return `本群配置了共享身份「${layer.sourceLabel}」，已授权插件：${plugins || "无"}。本轮仅按群共享权限执行，包括共享人本人发起的任务，结果默认公开在本群。不使用发起人的个人连接、个人 MCP 或个人知识库。超出共享级别、未共享、授权变更或共享帐号不可用时，明确说明原因并请共享人调整群共享配置，禁止偷偷切换个人帐号。完整身份授权（high）的插件通过通用命令执行，不按旧版动作清单逐条开放；可自行使用帮助选择所需功能。只读或未确认的既有共享不自动扩大。不要建议成员登录个人账号绕过身份边界。业务结果默认回原群；只有用户明确要求定时私发给自己时，才使用宿主绑定本次发起人的 initiator 投递位置，仍由当前通道机器人发送，不切换个人账号。`;
   }
 
   /** Whether the group's share currently lets the member's run use `actionId` through the sharer (read model for inspection; caps not counted). */
