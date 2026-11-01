@@ -292,6 +292,11 @@ export async function executeInboundTool(name: string, args: Record<string, unkn
         try { return ok(await context.knowledge.query(principal.userId, ref, question)); }
         catch { return toolError("not_found", "Knowledge base not found, not visible, or unavailable."); }
       }
+      case "test_mcp_server": {
+        if (context.settingsPaths === undefined) return toolError("auth_required", "MCP servers require a personal mcp-scoped token.");
+        const serverId = requireString(args.serverId, "serverId", 1, 128);
+        return ok(await service.testMcpServer(principal.userId, serverId));
+      }
       case "list_mcp_servers": {
         if (context.settingsPaths === undefined) return toolError("auth_required", "MCP servers require a personal mcp-scoped token.");
         const servers = readSettings(context.settingsPaths).mcpServers

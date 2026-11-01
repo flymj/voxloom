@@ -135,6 +135,9 @@ export const MCP_TOOLS: McpToolSpec[] = [
     decision: { type: "string", enum: ["approve", "reject"] },
   }, required: ["taskId", "expectedRevision", "approvalId", "decision"], additionalProperties: false } },
   { name: "list_models", description: "Read-only model catalog available to the principal (ids, labels, capabilities, shared marker; never endpoints or keys).", inputSchema: { type: "object", properties: {}, additionalProperties: false } },
+  { name: "test_mcp_server", description: "Read-only readiness check for one configured MCP server: reachability and the tool levels publish_agent can declare. Never returns URLs or credentials.", inputSchema: { type: "object", properties: {
+    serverId: { type: "string", minLength: 1, maxLength: 128 },
+  }, required: ["serverId"], additionalProperties: false } },
   { name: "list_knowledge_bases", description: "Knowledge sources and bases currently visible to the principal, with their queryable refs.", inputSchema: { type: "object", properties: {}, additionalProperties: false } },
   { name: "query_knowledge", description: "Query one already-visible knowledge base with the principal's authorized source.", inputSchema: { type: "object", properties: {
     ref: { type: "string", minLength: 1, maxLength: 512 }, question: { type: "string", minLength: 1, maxLength: 8000 },

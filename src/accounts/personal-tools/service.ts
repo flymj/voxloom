@@ -1435,6 +1435,30 @@ export class PersonalToolsService implements PersonalHttpService {
     }
   }
 
+  /**
+   * Read-only readiness check for one MCP server in the caller's own scope: configured now, reachable now, and the
+   * tool levels a publication could declare. Never returns URLs, headers or credentials.
+   */
+  async testMcpServer(userId: string, serverId: string): Promise<{
+    serverId: string; label: string; readOnly: boolean;
+    tools: Array<{ name: string; level: string; levelSource: string; description: string }>;
+  }> {
+    guarded(() => this.#store.accounts(userId));
+    const paths = this.#execution?.paths ?? null;
+    const host = this.#execution?.mcp ?? null;
+    if (paths === null || host === null) throw new PersonalControlError("UNAVAILABLE", "MCP capabilities are unavailable.");
+    const config = readSettings(prepareAccountTenant(paths, userId).paths).mcpServers.find(item => item.serverId === serverId && item.profile !== "knowloom");
+    if (config === undefined) throw new PersonalControlError("NOT_FOUND", "MCP server is not configured.");
+    let listed: Awaited<ReturnType<NonNullable<PersonalExecutionWiring["mcp"]>["tools"]>>;
+    try { listed = await host.tools(userId, serverId, undefined, { fresh: true }); }
+    catch { throw new PersonalControlError("UNAVAILABLE", "MCP server readiness could not be verified."); }
+    if (!listed.ok) throw new PersonalControlError("UNAVAILABLE", `MCP server is unavailable (${listed.reason}).`);
+    return {
+      serverId, label: listed.server.label, readOnly: listed.server.readOnly,
+      tools: listed.tools.map(tool => ({ name: tool.name, level: tool.level, levelSource: tool.levelSource, description: tool.description })),
+    };
+  }
+
   mcpEntry(ownerAccountId: string, agentId: string): McpEntryView | null { return this.#mcpEntries.get(ownerAccountId, agentId); }
 
   /** MCP initialize for an unauthenticated client; the returned session id is the only task capability. */

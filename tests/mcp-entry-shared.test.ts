@@ -10,6 +10,8 @@ import { PLATFORM_OWNER_ACCOUNT_ID } from "../src/accounts/personal-tools/channe
 import { resolvePaths } from "../src/config/paths.ts";
 import { writeProvisionsRoot } from "../src/config/provisions.ts";
 import { Registry } from "../src/storage/registry.ts";
+import { writeSettings } from "../src/config/settings.ts";
+import { prepareAccountTenant } from "../src/accounts/tenant-layout.ts";
 import { installBuiltinFixture, removeBuiltinFixture } from "./helpers/plugin-builtins.ts";
 
 const cleanups: Array<() => void> = [];
@@ -47,6 +49,14 @@ async function fixture() {
     platformRoot: root, isUserEnabled: () => true,
     resolveAgent: (userId) => userId === PLATFORM_OWNER_ACCOUNT_ID ? { revision: 1, catalogRevision: 1, actionIds: ["dws.doc.search"] } : null,
     execution: { paths, loadAgent: (_paths, ref) => registry.getAgent(ref.agentId), executor: { link: () => link, boundaryVerified: () => true }, driver,
+      mcp: {
+        list: () => [],
+        tools: async (_userId: string, serverId: string) => serverId === "gitlab"
+          ? { ok: true as const, server: { serverId, label: "GitLab", readOnly: true },
+            tools: [{ name: "read_file", tier: "read" as const, share: "read" as const, description: "Read a file", level: "read" as const, levelSource: "annotation" as const }] }
+          : { ok: false as const, reason: "unknown_server" as const },
+        prepare: async () => null,
+      } as never,
       knowledge: async (input) => {
         knowledgeCalls.push({ userId: input.userId, requestedKbIds: [...input.requestedKbIds] });
         return { grant: { serverId: "fixture-knowledge", url: "http://127.0.0.1:1", token: "grant", kbIds: [...input.requestedKbIds] }, close: async () => {} };
@@ -147,6 +157,17 @@ test("an entry declares the Agent's KB references and leases them under the publ
   for (let i = 0; i < 100 && f.knowledgeCalls.length === 0; i += 1) await Bun.sleep(10);
   expect(f.knowledgeCalls).toEqual([{ userId: PLATFORM_OWNER_ACCOUNT_ID, requestedKbIds: ["self:kb"] }]);
   expect(f.dispatches[0]?.knowledge).toMatchObject({ kbIds: ["self:kb"] });
+});
+
+test("testMcpServer reports configured tool levels without exposing the endpoint", async () => {
+  const f = await fixture();
+  writeSettings(prepareAccountTenant(f.paths, PLATFORM_OWNER_ACCOUNT_ID).paths, { mcpServers: [{ serverId: "gitlab", label: "GitLab", url: "https://mcp.example.test/mcp",
+    transport: "streamable-http", auth: { kind: "none" }, readOnly: true, createdAt: new Date().toISOString() }] });
+  const tested = await f.service.testMcpServer(PLATFORM_OWNER_ACCOUNT_ID, "gitlab");
+  expect(tested).toEqual({ serverId: "gitlab", label: "GitLab", readOnly: true,
+    tools: [{ name: "read_file", level: "read", levelSource: "annotation", description: "Read a file" }] });
+  expect(JSON.stringify(tested)).not.toContain("mcp.example.test");
+  await expect(f.service.testMcpServer(PLATFORM_OWNER_ACCOUNT_ID, "missing")).rejects.toMatchObject({ code: "NOT_FOUND" });
 });
 
 test("an entry with audience granted still requires an existing Agent grant", async () => {
