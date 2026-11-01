@@ -361,7 +361,10 @@ printf '%s' "\$candidate_report" | EXPECTED_RUNTIME="\$expected_runtime" EFFECTI
   const report = JSON.parse(await Bun.stdin.text());
   const coding = report.codingExecutor;
   const expected = process.env.EFFECTIVE_EXECUTOR;
-  if (coding?.kind !== expected || coding?.status !== "ready") throw new Error("staged coding executor is not ready for " + expected);
+  // Runtime with no configured coding Agents is legitimately unused, provided
+  // no resumable coding task depends on an executor being ready.
+  const unusedRuntime = coding?.kind === "runtime" && coding?.status === "unused" && coding?.resumableTaskCount === 0;
+  if (coding?.kind !== expected || (coding.kind !== "runtime" && coding.kind !== "aerie") || (coding.status !== "ready" && !unusedRuntime)) throw new Error("staged coding executor is not ready for " + expected);
   if (expected === "aerie" && !String(coding.runtimeBuildId || "").startsWith("git:" + process.env.EXPECTED_RUNTIME + ":")) throw new Error("staged Aerie Runtime revision mismatch");
   if (coding.pathFirewall !== "passed" || (coding.issues?.length ?? 0) !== 0) throw new Error("staged coding executor readiness gate failed");
   const release = report.codingProtocolRelease;
@@ -426,7 +429,8 @@ printf '%s' "\$report" | EXPECTED_VOXLOOM="\$expected_voxloom" EXPECTED_RUNTIME=
   if (report.runtimeSourceRevision !== process.env.EXPECTED_RUNTIME) throw new Error("Runtime build revision mismatch: deployed " + report.runtimeSourceRevision + ", verified " + process.env.EXPECTED_RUNTIME);
   if (report.voxloomSourceDirty || report.runtimeSourceDirty) throw new Error("deployed binary has dirty source provenance");
   const coding = report.codingExecutor;
-  if (coding?.status !== "ready" || (coding.kind !== "runtime" && coding.kind !== "aerie")) throw new Error("coding executor is not ready");
+  const unusedRuntime = coding?.kind === "runtime" && coding?.status === "unused" && coding?.resumableTaskCount === 0;
+  if ((coding?.status !== "ready" && !unusedRuntime) || (coding.kind !== "runtime" && coding.kind !== "aerie")) throw new Error("coding executor is not ready");
   if (coding.kind === "aerie" &&
       !String(coding.runtimeBuildId || "").startsWith("git:" + process.env.EXPECTED_RUNTIME + ":")) throw new Error("Aerie Runtime revision mismatch");
   if (coding.pathFirewall !== "passed" || (coding.issues?.length ?? 0) !== 0) throw new Error("coding executor readiness gate failed");
