@@ -54,7 +54,7 @@ test("account configured roots are shared by its Agents and cannot read platform
     expect(roots.some(root => root.id === "cfg-platform" || root.id === "home")).toBe(false);
     expect(JSON.stringify(roots)).not.toContain(f.shared);
     const scan = await f.service.scan(agent.agentId, "cfg-team", "");
-    expect(scan.entries).toContainEqual(expect.objectContaining({ status: "valid", name: "shared-research", digest }));
+    expect(scan.entries, JSON.stringify(scan)).toContainEqual(expect.objectContaining({ status: "valid", name: "shared-research", digest }));
     const result = await f.service.apply(agent.agentId, { expectedRevision: agent.revision, retained: [], sources: [{ rootId: "cfg-team", relativePath: "shared-research", digest }] });
     expect(result.skills).toEqual([{ name: "shared-research", digest }]);
   }
