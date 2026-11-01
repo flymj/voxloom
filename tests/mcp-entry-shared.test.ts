@@ -230,6 +230,17 @@ test("a personal MCP loop admits its next cycle under a stable request id", asyn
     agentId: agent.agentId, goal: "Keep watching", now, sessionKey: "loop-session",
     source: { request, authority: { kind: "account", accountId: PLATFORM_OWNER_ACCOUNT_ID }, delegation: null },
   });
+  const created = await f.service.createTask(PLATFORM_OWNER_ACCOUNT_ID, {
+    agent: { ownerAccountId: PLATFORM_OWNER_ACCOUNT_ID, agentId: agent.agentId, revision: agent.revision }, input: "mcp task", idempotencyKey: randomUUID(),
+  }, "mcp");
+  expect(created.request.source).toMatchObject({ provider: "mcp", conversationId: `mcp:${PLATFORM_OWNER_ACCOUNT_ID}` });
+  const denied = (patch: Record<string, unknown>) => f.service.personalLoopAuthorized(f.service.loops().createQueued({
+    conversationKey: `denied-${randomUUID()}`, agentId: agent.agentId, goal: "denied", now, sessionKey: "loop-session",
+    source: { request: { ...request, ...patch } },
+  }));
+  expect(denied({ source: { ...request.source, mcpEntry: { entryId: randomUUID() } } })).toBe(false);
+  expect(denied({ team: { ownerAccountId: PLATFORM_OWNER_ACCOUNT_ID, teamId: randomUUID(), revision: 1, name: "Team" } })).toBe(false);
+  expect(denied({ userId: "someone-else" })).toBe(false);
   expect(f.service.personalLoopAuthorized(loop)).toBe(true);
   const due = f.service.loops().claimDue(now + 1)!;
   expect(due.requestId).not.toBeNull();

@@ -1586,12 +1586,12 @@ export class PersonalToolsService implements PersonalHttpService {
     return view;
   }
 
-  async createTask(userId: string, input: PersonalTaskCreateInput): Promise<PersonalTaskView> {
+  async createTask(userId: string, input: PersonalTaskCreateInput, provider: "web" | "mcp" = "web"): Promise<PersonalTaskView> {
     return this.#admitAndStart(userId, input, (data) => {
       const policy = this.#resolveAgent(userId, data.agent);
       if (policy === null) fail("UNAVAILABLE");
       // The rehearsal prefix is part of the immutable admission: the durable mark of a rehearsal task.
-      return { policy, source: { provider: "web", connectionScope: (this.#rehearsal ? REHEARSAL_SCOPE_PREFIX : "") + "web:" + userId, conversationId: userId,
+      return { policy, source: { provider, connectionScope: (this.#rehearsal ? REHEARSAL_SCOPE_PREFIX : "") + (provider === "mcp" ? `mcp:${userId}` : `web:${userId}`), conversationId: provider === "mcp" ? `mcp:${userId}` : userId,
         messageId: createHash("sha256").update(data.idempotencyKey).digest("hex") } };
     });
   }
@@ -1891,16 +1891,18 @@ export class PersonalToolsService implements PersonalHttpService {
     if (!this.personalLoopAuthorized(loop)) throw new Error("loop_source_changed");
     const agent = (this.#execution.loadAgent ?? loadTenantAgentDefinition)(this.#execution.paths, request.agent);
     if (agent === null || !agent.enabled || agent.kind !== "local" || !agent.continuousTask.enabled) throw new Error("loop_source_changed");
-    const policy = this.#resolveAgent(request.userId, request.agent);
+    const policy = this.#resolveAgent(request.userId, { ...request.agent, revision: agent.revision });
     if (policy === null) throw new Error("loop_source_changed");
-    const steering = this.#store.loops().takeSteering(loop.loopId, loop.generation);
+    const steering = this.#store.loops().pendingSteering(loop.loopId);
     const text = `继续执行持续任务。目标：${loop.goal}\n资源：${JSON.stringify(loop.resources)}\n上次检查点：${loop.checkpoint ?? ""}\n上次摘要：${loop.summary}\n人的补充说明：${JSON.stringify(steering.map(item => item.text))}\n请自主检查并使用 agent_loop.wait 或 agent_loop.complete 结束本轮。`;
     const idempotencyKey = `loop:${loop.loopId}:${loop.generation}`;
     const source: PersonalRequestSource = { ...request.source, messageId: createHash("sha256").update(idempotencyKey).digest("hex") };
-    await this.#admitAndStart(request.userId, { agent: { ...request.agent, revision: agent.revision }, input: text, idempotencyKey },
+    const view = await this.#admitAndStart(request.userId, { agent: { ...request.agent, revision: agent.revision }, input: text, idempotencyKey },
       () => ({ policy, source }), { key: loop.sessionKey }, undefined, undefined,
       { requestId: loop.requestId, requester: { kind: "account", accountId: request.userId }, allowEmptyPolicy: policy.actionIds.length === 0,
-        ...(request.teamContext === null ? {} : { teamContext: request.teamContext }) });
+        teamContext: request.teamContext ?? serializeTeamContext(null) });
+    if (view.status === "unavailable" || view.status === "failed" || view.status === "cancelled") throw new Error("loop_admission_not_started");
+    this.#store.loops().takeSteering(loop.loopId, loop.generation);
   }
 
   /** The personal identity a loop's source is bound to; null means this surface cannot attribute it. */

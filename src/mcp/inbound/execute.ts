@@ -235,7 +235,7 @@ export async function executeInboundTool(name: string, args: Record<string, unkn
         }
         let task;
         try {
-          task = await service.createTask(principal.userId, { agent: { ...ref, revision: view.revision }, input, idempotencyKey, ...(team === undefined ? {} : { team }) });
+          task = await service.createTask(principal.userId, { agent: { ...ref, revision: view.revision }, input, idempotencyKey, ...(team === undefined ? {} : { team }) }, "mcp");
         } catch (error) {
           if (error instanceof PersonalControlError && error.code === "CONFLICT") {
             return toolError("idempotency_conflict", "This idempotencyKey was already used for a different request.");
