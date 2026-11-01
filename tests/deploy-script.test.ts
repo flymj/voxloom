@@ -12,6 +12,28 @@ const script = readFileSync(
   "utf8",
 );
 
+test("both executable doctor gates accept only idle unused Runtime while preserving release checks", () => {
+  // Execute the actual embedded gate bodies, rather than duplicating their
+  // readiness predicate in the test or requiring a deployment/remote service.
+  const first = script.indexOf("  const coding = report.codingExecutor;");
+  const second = script.indexOf("  const coding = report.codingExecutor;", first + 1);
+  const gates = [first, second].map(start => new Function("report", "process", script.slice(start, script.indexOf("\n'", start))));
+  const release = { eventSchemaSupport: "ready", projection: { lag: 0, divergenceCount: 0 }, legacySenderState: "disabled_for_protocol_v3", providerPresentationCapability: "verified", aerieContractCompatible: true };
+  const execute = (gate: Function, coding: Record<string, unknown>, expected = "runtime", patch: Record<string, unknown> = {}) => gate({ codingExecutor: { pathFirewall: "passed", issues: [], ...coding }, codingProtocolRelease: release, intakeRouting: { eventSchemaSupport: "ready", projection: { lag: 0, divergenceCount: 0 } }, ...patch }, { env: { EFFECTIVE_EXECUTOR: expected, EXPECTED_RUNTIME: "fixed" } });
+  for (const gate of gates) {
+    expect(() => execute(gate, { kind: "runtime", status: "unused", resumableTaskCount: 0 })).not.toThrow();
+    expect(() => execute(gate, { kind: "runtime", status: "ready", resumableTaskCount: 3 })).not.toThrow();
+    expect(() => execute(gate, { kind: "aerie", status: "ready", runtimeBuildId: "git:fixed:fixture" }, "aerie")).not.toThrow();
+    for (const count of [1, -1, "0", null, undefined]) expect(() => execute(gate, { kind: "runtime", status: "unused", resumableTaskCount: count })).toThrow();
+    for (const coding of [{ kind: "aerie", status: "unused", resumableTaskCount: 0 }, { kind: "unknown", status: "unused", resumableTaskCount: 0 }, { kind: "unknown", status: "ready" }, { kind: "runtime", status: "failed", resumableTaskCount: 0 }]) expect(() => execute(gate, coding, String(coding.kind))).toThrow();
+    expect(() => execute(gate, { kind: "runtime", status: "unused", resumableTaskCount: 0, pathFirewall: "failed" })).toThrow();
+    expect(() => execute(gate, { kind: "runtime", status: "unused", resumableTaskCount: 0, issues: ["unresolved"] })).toThrow();
+    expect(() => execute(gate, { kind: "runtime", status: "unused", resumableTaskCount: 0 }, "runtime", { codingProtocolRelease: { ...release, projection: { lag: 1, divergenceCount: 0 } } })).toThrow();
+    expect(() => execute(gate, { kind: "aerie", status: "ready", runtimeBuildId: "git:wrong:fixture" }, "aerie")).toThrow();
+  }
+  expect(() => execute(gates[0]!, { kind: "runtime", status: "unused", resumableTaskCount: 0 }, "aerie")).toThrow();
+});
+
 test("deployment restores a running masked service before remasking it", () => {
   const restore = script.slice(script.indexOf("restore_units()"), script.indexOf("rollback_on_failure()")).replaceAll('\\$', '$');
   for (const state of ["masked", "masked-runtime"]) {
@@ -60,7 +82,7 @@ test("candidate doctor gates the service's effective coding executor", () => {
   expect(script).toContain("EFFECTIVE_EXECUTOR=");
   expect(script).toContain("const expected = process.env.EFFECTIVE_EXECUTOR;");
   expect(script).toContain(
-    'coding?.kind !== expected || coding?.status !== "ready"',
+    'coding?.kind !== expected ||',
   );
   expect(script).toContain('expected === "aerie" &&');
   expect(script).toContain("Aerie Runtime revision mismatch");
