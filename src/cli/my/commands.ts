@@ -795,7 +795,7 @@ async function mcpServers(action: string | undefined, rest: readonly string[], c
   if (action === "test") {
     const options = parseOptions(rest, ["--server", "--id"]);
     const serverId = required(options, "--id");
-    const value = await clientFor(context, options).request<any>("POST", `/api/auth/v1/mcp-servers/${encodeURIComponent(serverId)}/test`);
+    const value = await clientFor(context, options).request<any>("POST", `/api/auth/v1/mcp-servers/${encodeURIComponent(serverId)}/test`, { body: {} });
     if (json) return success(value, true);
     const tools: any[] = Array.isArray(value?.tools) ? value.tools : [];
     return success([`${value.serverId}  ${value.label}  可用${value.readOnly ? "（只读）" : ""}`,
