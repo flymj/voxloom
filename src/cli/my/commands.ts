@@ -85,6 +85,7 @@ async function dispatch(args: readonly string[], context: MyContext): Promise<Cl
     return team(action, rest, context);
   }
   if (group === "agent") return agent(action, rest, context);
+  if (group === "models" || group === "model") return models(action, rest, context);
   if (group === "task") return task(action, rest, context);
   if (group === "capability-shares") return capabilityShares(action, rest, context);
   if (group === "grants") return grants(action, rest, context);
@@ -416,6 +417,22 @@ async function teamPersonal(action: string, options: ParsedOptions, client: MyCl
   return success(json ? { ...created, consoleUrl: link } : [`已提交运行 ${requestId}`, `团队版本：${created.request.team?.revision ?? teamRevision}`, `控制台：${link}`].join("\n"), json);
 }
 
+// ---------- models ----------
+
+/**
+ * The same sanitized catalog the MCP `list_models` tool returns: model id, label, provider,
+ * capabilities and a shared marker. Endpoints and credentials never cross this boundary.
+ */
+async function models(action: string | undefined, rest: readonly string[], context: MyContext): Promise<CliResult> {
+  if (action !== "list") throw new Error("用法：voxloom my models list [--server URL] [--json]");
+  const options = parseOptions(rest, ["--server"]);
+  const result = await clientFor(context, options).request<any>("GET", "/api/auth/v1/models");
+  const rows: any[] = Array.isArray(result?.models) ? result.models : [];
+  if (context.json) return success(rows, true);
+  if (rows.length === 0) return success("没有可用模型", false);
+  return success(rows.map((row) => `${row.modelId}  ${row.label ?? ""}  ${row.providerId ?? ""}${row.shared === true ? "（共享）" : ""}`).join("\n"), false);
+}
+
 // ---------- agents ----------
 
 /** `--instructions` or `--instructions-file`: at most one, and the file's contents are read once. */
@@ -448,16 +465,26 @@ async function agent(action: string | undefined, rest: readonly string[], contex
     return success(json ? rows : rows.length === 0 ? "没有可用的 Agent" : rows.map((row) => `${row.ownerAccountId}/${row.agentId}  ${row.name}  — ${row.publicCapabilitySummary || CAPABILITY_MISSING_TEXT}`).join("\n"), json);
   }
   if (action === "create") {
-    const options = parseOptions(rest, ["--server", "--name", "--model", "--instructions", "--instructions-file"]);
+    const options = parseOptions(
+      rest,
+      ["--server", "--name", "--model", "--instructions", "--instructions-file", "--access"],
+      ["--a2a-published", "--no-a2a-published"],
+    );
     const name = required(options, "--name");
     const instructions = instructionText(options);
     const model = options.values.get("--model");
+    const access = options.values.get("--access");
+    if (access !== undefined && !["off", "registered", "public"].includes(access)) throw new Error("--access 必须是 off|registered|public");
+    const published = options.flags.has("--a2a-published") ? true : options.flags.has("--no-a2a-published") ? false : undefined;
+    if (options.flags.has("--a2a-published") && options.flags.has("--no-a2a-published")) throw new Error("--a2a-published 与 --no-a2a-published 只能给一个");
     // No model guessed here: the server resolves the platform default shared model and reports the actual one.
     const created = await clientFor(context, options).request<any>("POST", "/api/admin/v1/agents", {
       body: {
         displayName: name,
         ...(model === undefined ? {} : { modelId: model }),
         ...(instructions === undefined ? {} : { instructions }),
+        ...(access === undefined ? {} : { pzoneAccess: access }),
+        ...(published === undefined ? {} : { a2aPublished: published }),
       },
     });
     const row = { ...created, name: created.displayName ?? created.name, defaultModel: model === undefined };
@@ -535,7 +562,7 @@ async function agent(action: string | undefined, rest: readonly string[], contex
     });
     return success(json ? updated : `已更新 Agent ${agentId}，版本 ${updated.revision}`, json);
   }
-  throw new Error("用法：voxloom my agent list|create --name NAME [--model MODEL] [--instructions TEXT|--instructions-file FILE]|show --agent ID|update --agent ID [--name NAME] [--model MODEL] [--instructions TEXT|--instructions-file FILE] [--access off|registered|public] [--a2a-published|--no-a2a-published] [--enable|--disable] [--expected-revision N]|delete --agent ID [--expected-revision N]");
+  throw new Error("用法：voxloom my agent list|create --name NAME [--model MODEL] [--instructions TEXT|--instructions-file FILE] [--access off|registered|public] [--a2a-published|--no-a2a-published]|show --agent ID|update --agent ID [--name NAME] [--model MODEL] [--instructions TEXT|--instructions-file FILE] [--access off|registered|public] [--a2a-published|--no-a2a-published] [--enable|--disable] [--expected-revision N]|delete --agent ID [--expected-revision N]");
 }
 
 // ---------- capability shares ----------

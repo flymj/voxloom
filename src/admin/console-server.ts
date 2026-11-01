@@ -1338,6 +1338,7 @@ export async function startAdminConsole(options: {
       accountContext.personal = new PersonalHttp({ origin, allowOrigin: request => originAllowed(request, origin, loopback), auth: accountContext.auth, service: personalService!, plugins: personalService!.plugins(),
         ...(twinHost === null ? {} : { twin: twinHost, twinInstances: twinHost.instanceHttp }),
         agents: userId => agentResolver!.list(userId),
+        models: userId => listTenantModels(options.paths, userId),
         ownedAgentGrants: (userId, agentId) => agentResolver!.grantsOfOwnAgent(userId, agentId),
         agentGrantsFor: (userId, refs) => agentResolver!.grantsFor(userId, refs),
         schedules: createSchedulesPort(personalService!.schedules(), Date.now, (record, userId) => personalService!.assertScheduleGroupOwner(record, userId), (userId, agent) => personalService!.assertScheduleCreate(userId, agent)),

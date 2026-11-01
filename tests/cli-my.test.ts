@@ -41,6 +41,11 @@ async function fixture() {
       providers: { self: { label: username } } as Record<string, unknown>,
       catalog: { "self:model": { provider: "self" } } as Record<string, unknown>,
     };
+    mkdirSync(join(leafPaths.root, "runtime"), { recursive: true });
+    writeFileSync(join(leafPaths.root, "runtime", "runtime-models.json"), JSON.stringify({
+      providers: { self: { label: username } },
+      catalog: { "self:model": { provider: "self", label: "Self", capabilities: ["text_generation"] } },
+    }));
     // The account worker reads its tenant owner id from the environment at start.
     const previousAccount = process.env.VOXLOOM_ACCOUNT_ID;
     process.env.VOXLOOM_ACCOUNT_ID = session.user.userId;
@@ -636,6 +641,24 @@ test("agent update changes name, model and instructions, honours expectedRevisio
     "agent", "update", "--agent", current.agentId, "--instructions", "x", "--instructions-file", instructionFile,
   ]);
   expect(bothInstructions.code).toBe(2);
+});
+
+test("my models lists the same sanitized catalog the MCP tool exposes", async () => {
+  const { my, login } = await cli();
+  await login();
+  const rows = JSON.parse((await my(["models", "list", "--json"])).stdout);
+  expect(rows).toContainEqual(expect.objectContaining({ modelId: "self:model", providerId: "self", shared: false }));
+  expect(JSON.stringify(rows)).not.toContain("https://");
+});
+
+test("agent create can publish in one step, matching the MCP tool", async () => {
+  const { my, login } = await cli();
+  await login();
+  const created = JSON.parse((await my([
+    "agent", "create", "--name", "一步发布", "--model", "self:model", "--access", "public", "--a2a-published", "--json",
+  ])).stdout);
+  expect(created).toMatchObject({ name: "一步发布", pzoneAccess: "public", a2aPublished: true });
+  expect(typeof created.agentId).toBe("string");
 });
 
 test("agent update publishes, disables and deletes only after disabling", async () => {

@@ -6,7 +6,7 @@ import type { PersonalPluginHttpService } from "./plugin-http-contract.ts";
 import { isProxy } from "node:util/types";
 import { z } from "zod";
 import { twinConfigInput, twinConfigView, twinSearchInput, twinCandidates, twinSelectionInput, twinGroupView, twinGroupPatch, twinDecisionInput, twinDraftView, twinStatusView, twinShareRequest, twinSharePlanView, twinShareConfirm, twinCatalogView, type TwinHttpPort } from "./digital-twin/http.ts";
-import { AccountHttpError, readAccountJson } from "../http.ts";
+import { AccountHttpError, accountJson, readAccountJson } from "../http.ts";
 import { PersonalControlError } from "./control-validation.ts";
 import { PersonalScheduleError } from "./schedule-store.ts";
 import {
@@ -24,6 +24,7 @@ const TWIN = "/api/auth/v1/personal-digital-twin";
 const SESSIONS = "/api/auth/v1/personal-auth-sessions";
 const TASKS = "/api/auth/v1/personal-tasks";
 const AGENTS = "/api/auth/v1/agents";
+const MODELS = "/api/auth/v1/models";
 const AGENT_GRANTS = "/api/auth/v1/agent-grants";
 const SCHEDULES = "/api/auth/v1/personal-schedules";
 const TEAMS = "/api/auth/v1/teams";
@@ -132,7 +133,7 @@ type Route =
   | TwinInstancesRoute
   | { kind: "twinConfig" | "twinSaveConfig" | "twinSearch" | "twinSelectGroups" | "twinGroups" | "twinDrafts" | "twinStatus" | "twinCatalog" }
   | { kind: "twinDecide" | "twinUpdateGroup" | "twinSharePlan" | "twinShareConfirm"; id: string }
-  | { kind: "accounts" | "tasks" | "createTask" | "taskSummary" | "agents" | "schedules" | "scheduleCreate" }
+  | { kind: "accounts" | "tasks" | "createTask" | "taskSummary" | "agents" | "models" | "schedules" | "scheduleCreate" }
   | { kind: "scheduleRuns" | "scheduleDetail" | "scheduleUpdate"; id: string }
   | { kind: "agentGrants"; agentId: string }
   | { kind: "agentGrantsQuery" }
@@ -170,6 +171,7 @@ function route(path: string, method: string): Route {
   if (path === TASKS && method === "POST") return { kind: "createTask" };
   if (path === TASKS + "/summary" && method === "GET") return { kind: "taskSummary" };
   if (path === AGENTS && method === "GET") return { kind: "agents" };
+  if (path === MODELS && method === "GET") return { kind: "models" };
   if (path === SCHEDULES && method === "POST") return { kind: "scheduleCreate" };
   if (path === SCHEDULES && method === "GET") return { kind: "schedules" };
   if (path === AGENT_GRANTS && method === "GET") return { kind: "agentGrantsQuery" };
@@ -350,6 +352,7 @@ export class PersonalHttp {
   private readonly service: PersonalHttpService;
   private readonly plugins: PersonalPluginHttpService | null;
   private readonly agents: ((userId: string) => PersonalAgentView[]) | null;
+  private readonly models: ((userId: string) => Array<Record<string, unknown>>) | null;
   private readonly runEvents: PersonalRunEventsPort | null;
   private readonly schedules: PersonalSchedulesPort | null;
   private readonly agentGrantsFor: ((userId: string, refs: Array<{ ownerAccountId: string; agentId: string }>) => PersonalAgentGrants) | null;
@@ -362,7 +365,7 @@ export class PersonalHttp {
    * handler, because it shares this controller's cookie-only auth, account-marker checks, no-store headers and strict
    * output parsing. Without it the route answers 503.
    */
-  constructor(options: { origin: string; allowOrigin?: (request: Request) => boolean; auth: PersonalHttpAuth; service: PersonalHttpService; plugins?: PersonalPluginHttpService; agents?: (userId: string) => PersonalAgentView[]; runEvents?: PersonalRunEventsPort; schedules?: PersonalSchedulesPort; twin?: TwinHttpPort; twinInstances?: TwinInstancesHttpPort; ownedAgentGrants?: (userId: string, agentId: string) => Array<{ groupId: string; name: string }> | null; agentGrantsFor?: (userId: string, refs: Array<{ ownerAccountId: string; agentId: string }>) => PersonalAgentGrants }) {
+  constructor(options: { origin: string; allowOrigin?: (request: Request) => boolean; auth: PersonalHttpAuth; service: PersonalHttpService; plugins?: PersonalPluginHttpService; agents?: (userId: string) => PersonalAgentView[]; models?: (userId: string) => Array<Record<string, unknown>>; runEvents?: PersonalRunEventsPort; schedules?: PersonalSchedulesPort; twin?: TwinHttpPort; twinInstances?: TwinInstancesHttpPort; ownedAgentGrants?: (userId: string, agentId: string) => Array<{ groupId: string; name: string }> | null; agentGrantsFor?: (userId: string, refs: Array<{ ownerAccountId: string; agentId: string }>) => PersonalAgentGrants }) {
     let canonical = false;
     try {
       const url = new URL(options.origin);
@@ -375,6 +378,7 @@ export class PersonalHttp {
     this.service = options.service;
     this.plugins = options.plugins ?? null;
     this.agents = options.agents ?? null;
+    this.models = options.models ?? null;
     this.twin = options.twin ?? null;
     this.twinInstances=options.twinInstances??null;
     this.runEvents = options.runEvents ?? null;
@@ -503,7 +507,7 @@ export class PersonalHttp {
 
   async handle(request: Request): Promise<Response | null> {
     const url = new URL(request.url);
-    if (![...PLUGIN_HTTP_PREFIXES, ACCOUNTS, SESSIONS, TASKS, AGENTS, AGENT_GRANTS, SCHEDULES, TEAMS, TWIN, TWIN_INSTANCES_PREFIX].some(prefix => url.pathname === prefix || url.pathname.startsWith(prefix + "/"))) return null;
+    if (![...PLUGIN_HTTP_PREFIXES, ACCOUNTS, SESSIONS, TASKS, AGENTS, MODELS, AGENT_GRANTS, SCHEDULES, TEAMS, TWIN, TWIN_INSTANCES_PREFIX].some(prefix => url.pathname === prefix || url.pathname.startsWith(prefix + "/"))) return null;
     try {
       const selected = route(url.pathname, request.method);
       const userId = this.#user(request); // Authenticate before acquiring/reading any body stream.
@@ -552,6 +556,10 @@ export class PersonalHttp {
         case "tasks": return await reply(() => teamId !== undefined ? this.service.tasks(userId, limit, filter, teamId) : filter === undefined ? this.service.tasks(userId, limit) : this.service.tasks(userId, limit, filter), z.array(taskSchema).max(limit));
         case "taskSummary": return await reply(() => this.service.taskSummary(userId), personalTaskSummarySchema);
         case "agents": return await reply(async () => { if (this.agents === null) throw new Error("agents unavailable"); return cappedAgents(this.agents(userId), userId); }, personalAgentsSchema);
+        case "models": {
+          if (this.models === null) return fail("unavailable");
+          return accountJson(200, { models: this.models(userId) });
+        }
         case "agentGrants": return await reply(async () => {
           if (this.ownedAgentGrants === null) throw new Error("grants unavailable");
           // An Agent the caller does not own looks exactly like a missing one.
