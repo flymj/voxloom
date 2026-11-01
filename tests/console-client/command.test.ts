@@ -243,6 +243,7 @@ console.log(JSON.stringify([typeof api.checkConsoleBundle, typeof api.writeConso
     await copyCommand(root);
     await copyScript(root, "build.ts");
     await copyScript(root, "build-workbench-ime.ts");
+    await copyScript(root, "build-workbench-markdown.ts");
     await copyScript(root, "binary-paths.ts");
     await writeFile(join(root, "package.json"), JSON.stringify({ version: "0.0.0", type: "module" }));
     await writeFile(generated, "stale artifact");
