@@ -47,6 +47,8 @@ export async function runMcpServe(args: readonly string[], context: McpServeCont
     session: {
       read: () => guestStore.getMcpGuestSession(server),
       write: sessionId => { try { guestStore.putMcpGuestSession(server, sessionId); } catch { /* a failed receipt write must not print the capability */ } },
+      readRecovery: () => guestStore.getMcpGuestRecovery(server),
+      writeRecovery: recoveryCode => { try { guestStore.putMcpGuestRecovery(server, recoveryCode); } catch { /* a failed receipt write must not print the capability */ } },
     },
     input: context.stdin ?? process.stdin,
     output: context.stdout ?? (line => { process.stdout.write(line); }),

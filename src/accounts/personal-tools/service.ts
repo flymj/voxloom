@@ -1472,7 +1472,11 @@ export class PersonalToolsService implements PersonalHttpService {
   mcpEntry(ownerAccountId: string, agentId: string): McpEntryView | null { return this.#mcpEntries.get(ownerAccountId, agentId); }
 
   /** MCP initialize for an unauthenticated client; the returned session id is the only task capability. */
-  createGuestSession(): { sessionId: string; guestId: string; expiresAt: number } { return this.#mcpEntries.createGuest(); }
+  createGuestSession(): { sessionId: string; recoveryCode: string; guestId: string; expiresAt: number } { return this.#mcpEntries.createGuest(); }
+  /** Reattach a fresh session to a guest using its portable recovery code; null for invalid, revoked or expired codes. */
+  recoverGuestSession(recoveryCode: string): { sessionId: string; recoveryCode: string; guestId: string; expiresAt: number } | null {
+    return this.#mcpEntries.recoverGuest(recoveryCode);
+  }
   resolveGuestSession(sessionId: string): string | null { return this.#mcpEntries.resolveGuest(sessionId); }
   revokeGuestSession(sessionId: string): void { this.#mcpEntries.revokeGuest(sessionId); }
 

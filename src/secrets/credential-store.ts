@@ -238,6 +238,7 @@ const CLI_SESSION_PREFIX = "cli-session:";
 const OPERATOR_SESSION_PREFIX = "operator-session:";
 const MCP_SESSION_PREFIX = "mcp-session:";
 const MCP_GUEST_PREFIX = "mcp-guest:";
+const MCP_GUEST_RECOVERY_PREFIX = "mcp-guest-recovery:";
 
 /** Key family for `voxloom my` sessions: one entry per canonical service origin. */
 function cliSessionRef(origin: string): string {
@@ -261,6 +262,12 @@ function mcpSessionRef(origin: string): string {
 function mcpGuestRef(origin: string): string {
   if (origin.trim() === "" || origin.length > 512) throw new Error("mcp guest origin is invalid");
   return `${MCP_GUEST_PREFIX}${origin}`;
+}
+
+/** Portable guest recovery code, separate from the session capability so a replaced session does not lose it. */
+function mcpGuestRecoveryRef(origin: string): string {
+  if (origin.trim() === "" || origin.length > 512) throw new Error("mcp guest recovery origin is invalid");
+  return `${MCP_GUEST_RECOVERY_PREFIX}${origin}`;
 }
 
 export class CredentialStore {
@@ -650,6 +657,32 @@ export class CredentialStore {
 
   deleteMcpGuestSession(origin: string): void {
     const key = mcpGuestRef(origin);
+    withCredentialLock(this.path, () => {
+      const document = this.read();
+      if (!(key in document.values)) return;
+      delete document.values[key];
+      this.writeDocument(document);
+    });
+  }
+
+  putMcpGuestRecovery(origin: string, value: string): number {
+    const key = mcpGuestRecoveryRef(origin);
+    if (!/^vgr_[0-9a-f]{64}$/u.test(value)) throw new Error("mcp guest recovery code is invalid");
+    return withCredentialLock(this.path, () => {
+      const document = this.read();
+      const generation = (document.values[key]?.generation ?? 0) + 1;
+      document.values[key] = { value, generation };
+      this.writeDocument(document);
+      return generation;
+    });
+  }
+
+  getMcpGuestRecovery(origin: string): string | null {
+    return this.read().values[mcpGuestRecoveryRef(origin)]?.value ?? null;
+  }
+
+  deleteMcpGuestRecovery(origin: string): void {
+    const key = mcpGuestRecoveryRef(origin);
     withCredentialLock(this.path, () => {
       const document = this.read();
       if (!(key in document.values)) return;

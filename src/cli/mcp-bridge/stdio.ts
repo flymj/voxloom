@@ -16,8 +16,8 @@ export interface StdioBridgeOptions {
   timeoutMs?: number;
   maxResponseBytes?: number;
   maxFrameBytes?: number;
-  /** Optional protected persistence for the opaque anonymous session capability. */
-  session?: { read(): string | null; write(sessionId: string): void };
+  /** Optional protected persistence for the opaque anonymous session capability and its portable recovery code. */
+  session?: { read(): string | null; write(sessionId: string): void; readRecovery?(): string | null; writeRecovery?(recoveryCode: string): void };
 }
 
 export function canonicalBridgeServer(raw: string): string {
@@ -71,6 +71,15 @@ export async function runStdioBridge(options: StdioBridgeOptions): Promise<void>
       emit(rpcError(null, -32600, "invalid_request")); return;
     }
     const notification = id === undefined;
+    // A stored recovery code rides only on initialize. A valid session header wins; an expired one falls back to this code.
+    let outbound = raw;
+    if (options.anonymous && message.method === "initialize" && options.session?.readRecovery !== undefined) {
+      const recovery = options.session.readRecovery();
+      if (recovery !== null && /^vgr_[0-9a-f]{64}$/u.test(recovery)) {
+        const params = object(message.params) ?? {};
+        if (params.recoveryCode === undefined) outbound = JSON.stringify({ ...message, params: { ...params, recoveryCode: recovery } });
+      }
+    }
     let token: string | null;
     try {
       token = options.anonymous ? null : (options.resolveToken === undefined ? options.token!.trim() : await options.resolveToken());
@@ -105,7 +114,7 @@ export async function runStdioBridge(options: StdioBridgeOptions): Promise<void>
         sent = true;
         const response = await fetcher(endpoint, {
           method: "POST", redirect: "error", signal: controller.signal,
-          headers: { "content-type": "application/json", accept: "application/json", ...(token ? { authorization: `Bearer ${token}` } : {}), ...(sessionId === null ? {} : { "mcp-session-id": sessionId }) }, body: raw,
+          headers: { "content-type": "application/json", accept: "application/json", ...(token ? { authorization: `Bearer ${token}` } : {}), ...(sessionId === null ? {} : { "mcp-session-id": sessionId }) }, body: outbound,
         });
         const issued = response.headers.get("mcp-session-id");
         if (issued !== null && issued !== sessionId) {
@@ -152,6 +161,11 @@ export async function runStdioBridge(options: StdioBridgeOptions): Promise<void>
       const code = error.code;
       error.code = Number.isInteger(code) && ([-32700, -32600, -32601, -32602, -32603].includes(code) || (code >= -32099 && code <= -32000)) ? code : -32000;
       if (RELOGIN_CODES.has(candidate)) error.message = "relogin_required";
+    } else if (options.anonymous && message.method === "initialize" && options.session?.writeRecovery !== undefined) {
+      const issued = object(object(body.result)?.voxloom)?.recoveryCode;
+      if (typeof issued === "string" && /^vgr_[0-9a-f]{64}$/u.test(issued)) {
+        try { options.session.writeRecovery(issued); } catch { /* a failed recovery write must not break initialize */ }
+      }
     }
     emit(body);
   };

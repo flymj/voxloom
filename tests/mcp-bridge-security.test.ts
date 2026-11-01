@@ -122,6 +122,23 @@ test("anonymous initialize captures the server session and forwards it without e
   expect(output.join("")).not.toContain(sessionId);
 });
 
+test("anonymous initialize injects a stored recovery code and persists the rotated one", async () => {
+  const recovery = `vgr_${"b".repeat(64)}`, next = `vgr_${"c".repeat(64)}`, sessionId = `vgs_${"d".repeat(64)}`;
+  const bodies: Array<Record<string, any>> = [], written: string[] = [], output: string[] = [];
+  await runStdioBridge({ server: "https://vox.example.com", anonymous: true,
+    input: inputOf([JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2024-11-05" } }) + "\n"]),
+    output: line => output.push(line),
+    session: { read: () => null, write: () => {}, readRecovery: () => recovery, writeRecovery: value => written.push(value) },
+    fetchImpl: (async (_url: unknown, init?: RequestInit) => {
+      bodies.push(JSON.parse(String(init?.body)) as Record<string, any>);
+      return Response.json({ jsonrpc: "2.0", id: 1, result: { voxloom: { recoveryCode: next } } }, { headers: { "mcp-session-id": sessionId } });
+    }) as unknown as typeof fetch,
+  });
+  expect(bodies[0]?.params).toMatchObject({ recoveryCode: recovery, protocolVersion: "2024-11-05" });
+  expect(written).toEqual([next]);
+  expect(output.join("")).toContain(next);
+});
+
 test("anonymous tools/call never reaches the upstream", async () => {
   let calls = 0;
   const output: string[] = [];

@@ -638,6 +638,25 @@ test("an explicitly enabled public entry admits a bounded anonymous task through
   expect(JSON.parse(foreign.body.result.content[0].text).code).toBe("not_found");
   // The same guest session can cancel/query only its own work, never publish or create an Agent.
   expect(JSON.parse((await f.rpc(null, "tools/call", { name: "create_agent", arguments: { name: "no" } }, 6, session)).body.result.content[0].text).code).toBe("scope_required");
+
+  // A portable recovery code reattaches the same guest after the session capability is lost; it rotates on use.
+  const recoveryCode = initialized.body.result.voxloom.recoveryCode as string;
+  expect(recoveryCode).toMatch(/^vgr_[0-9a-f]{64}$/u);
+  const recovered = await f.rpc(null, "initialize", { protocolVersion: "2024-11-05", recoveryCode });
+  expect(recovered.status).toBe(200);
+  expect(recovered.sessionId).toMatch(/^vgs_[0-9a-f]{64}$/u);
+  expect(recovered.sessionId).not.toBe(session);
+  const rotated = recovered.body.result.voxloom.recoveryCode as string;
+  expect(rotated).toMatch(/^vgr_[0-9a-f]{64}$/u);
+  expect(rotated).not.toBe(recoveryCode);
+  const recoveredView = await f.rpc(null, "tools/call", { name: "get_task", arguments: { taskId: task.taskId } }, 7, recovered.sessionId!);
+  expect(JSON.parse(recoveredView.body.result.content[0].text).taskId).toBe(task.taskId);
+  // The replaced session no longer identifies the guest, and the old recovery code cannot be replayed.
+  expect(JSON.parse((await f.rpc(null, "tools/call", { name: "get_task", arguments: { taskId: task.taskId } }, 8, session)).body.result.content[0].text).code).toBe("auth_required");
+  const replay = await f.rpc(null, "initialize", { protocolVersion: "2024-11-05", recoveryCode });
+  expect(replay.body.error.code).toBe(-32001);
+  const malformed = await f.rpc(null, "initialize", { protocolVersion: "2024-11-05", recoveryCode: "not-a-code" });
+  expect(malformed.body.error.code).toBe(-32602);
 });
 
 test("anonymous execution stays off by default even for a public entry", async () => {

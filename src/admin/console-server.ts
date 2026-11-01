@@ -1468,9 +1468,10 @@ export async function startAdminConsole(options: {
             ? { ok: false, status: 401, code: "unauthorized", message: "A personal mcp-scoped access token is required." }
             : { ok: true, principal: { userId: access.user.userId, displayName: access.user.displayName, preset: access.preset } };
         },
-        createAnonymousSession: () => {
-          const session = service.createGuestSession();
-          return { sessionId: session.sessionId, principal: { userId: session.guestId, displayName: "anonymous", guest: true, preset: "usage" } };
+        createAnonymousSession: (recoveryCode?: string) => {
+          const session = recoveryCode === undefined ? service.createGuestSession() : service.recoverGuestSession(recoveryCode);
+          if (session === null) return null;
+          return { sessionId: session.sessionId, principal: { userId: session.guestId, displayName: "anonymous", guest: true, preset: "usage" }, recoveryCode: session.recoveryCode };
         },
         beforeTenantTool: (name, args, principal) => platformDeleteRefusal(name, args, principal),
         execute: async (principal, name, args) => {

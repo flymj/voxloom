@@ -45,6 +45,34 @@ test("knowledge declarations are canonical, persisted and bound into the fingerp
   expect(store.get(owner, agentId)).toEqual(narrowed);
 });
 
+test("guest recovery replaces the session, rotates the code and never revives a revoked guest", () => {
+  const { store } = fixture();
+  const now = 1_000;
+  const guest = store.createGuest(now, 1_000);
+  expect(guest.sessionId).toMatch(/^vgs_[0-9a-f]{64}$/u);
+  expect(guest.recoveryCode).toMatch(/^vgr_[0-9a-f]{64}$/u);
+  expect(store.resolveGuest(guest.sessionId, now)).toBe(guest.guestId);
+
+  const recovered = store.recoverGuest(guest.recoveryCode, now + 10, 5_000)!;
+  expect(recovered.guestId).toBe(guest.guestId);
+  expect(recovered.sessionId).not.toBe(guest.sessionId);
+  expect(recovered.recoveryCode).not.toBe(guest.recoveryCode);
+  expect(store.resolveGuest(guest.sessionId, now + 10)).toBeNull();
+  expect(store.resolveGuest(recovered.sessionId, now + 10)).toBe(recovered.guestId);
+  expect(store.recoverGuest(guest.recoveryCode, now + 10)).toBeNull();
+  const second = store.recoverGuest(recovered.recoveryCode, now + 10, 5_000)!;
+  expect(second.guestId).toBe(guest.guestId);
+
+  store.revokeGuest(second.sessionId);
+  expect(store.resolveGuest(second.sessionId, now + 20)).toBeNull();
+  expect(store.recoverGuest(second.recoveryCode, now + 20)).toBeNull();
+  expect(store.recoverGuest(recovered.recoveryCode, now + 20)).toBeNull();
+  expect(store.recoverGuest(guest.recoveryCode, now + 20)).toBeNull();
+  expect(store.recoverGuest(`vgr_${"0".repeat(64)}`, now)).toBeNull();
+  const expired = store.createGuest(now, 10);
+  expect(store.recoverGuest(expired.recoveryCode, now + 11)).toBeNull();
+});
+
 test("one entry per owner Agent, disable is CAS and other owners cannot read it", () => {
   const { store } = fixture();
   const entry = store.publish(owner, input);

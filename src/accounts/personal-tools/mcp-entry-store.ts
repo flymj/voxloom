@@ -84,10 +84,12 @@ CREATE INDEX IF NOT EXISTS personal_mcp_entries_audience ON personal_mcp_entries
 CREATE TABLE IF NOT EXISTS personal_mcp_guest_sessions (
   session_digest TEXT PRIMARY KEY NOT NULL CHECK (length(session_digest) = 64),
   guest_id TEXT NOT NULL UNIQUE,
+  recovery_digest TEXT CHECK(recovery_digest IS NULL OR length(recovery_digest) = 64),
   created_at INTEGER NOT NULL,
   expires_at INTEGER NOT NULL CHECK (expires_at > created_at),
-  revoked INTEGER NOT NULL DEFAULT 0 CHECK (revoked IN (0,1))
+  revoked INTEGER NOT NULL DEFAULT 0 CHECK(revoked IN (0,1))
 );
+CREATE UNIQUE INDEX IF NOT EXISTS personal_mcp_guest_recovery ON personal_mcp_guest_sessions(recovery_digest) WHERE recovery_digest IS NOT NULL;
 CREATE TABLE IF NOT EXISTS personal_mcp_guest_tasks (
   task_id TEXT PRIMARY KEY NOT NULL,
   entry_id TEXT NOT NULL,
@@ -97,6 +99,12 @@ CREATE TABLE IF NOT EXISTS personal_mcp_guest_tasks (
 CREATE INDEX IF NOT EXISTS personal_mcp_guest_tasks_entry ON personal_mcp_guest_tasks(entry_id, created_at);
 PRAGMA user_version = 1;
 `;
+
+function randomToken(prefix: string): string {
+  return `${prefix}_${randomUUID().replaceAll("-", "")}${randomUUID().replaceAll("-", "")}`;
+}
+const guestSessionId = (): string => randomToken("vgs");
+const guestRecoveryCode = (): string => randomToken("vgr");
 
 function canonical(value: unknown): string {
   if (Array.isArray(value)) return `[${value.map(canonical).join(",")}]`;
@@ -145,6 +153,11 @@ export class McpEntryStore {
       if (!columns.some(column => column.name === "knowledge_json")) {
         db.exec("ALTER TABLE personal_mcp_entries ADD COLUMN knowledge_json TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(knowledge_json))");
       }
+      const guestColumns = db.query("PRAGMA table_info(personal_mcp_guest_sessions)").all() as Array<{ name: string }>;
+      if (!guestColumns.some(column => column.name === "recovery_digest")) {
+        db.exec("ALTER TABLE personal_mcp_guest_sessions ADD COLUMN recovery_digest TEXT CHECK(recovery_digest IS NULL OR length(recovery_digest) = 64)");
+        db.exec("CREATE UNIQUE INDEX IF NOT EXISTS personal_mcp_guest_recovery ON personal_mcp_guest_sessions(recovery_digest) WHERE recovery_digest IS NOT NULL");
+      }
       chmodSync(file, 0o600);
     } catch (error) { db.close(); throw error; }
     return new McpEntryStore(db);
@@ -154,14 +167,30 @@ export class McpEntryStore {
 
   close(): void { this.db.close(); }
 
-  /** A recoverable anonymous session/task capability. The raw session id is returned once and never persisted. */
-  createGuest(now = Date.now(), lifetimeMs = 7 * 24 * 60 * 60_000): { sessionId: string; guestId: string; expiresAt: number } {
-    const sessionId = `vgs_${randomUUID().replaceAll("-", "")}${randomUUID().replaceAll("-", "")}`;
-    const guestId = randomUUID();
+  /** A recoverable anonymous session/task capability. Raw secrets are returned once and never persisted. */
+  createGuest(now = Date.now(), lifetimeMs = 7 * 24 * 60 * 60_000): { sessionId: string; recoveryCode: string; guestId: string; expiresAt: number } {
+    const sessionId = guestSessionId(), recoveryCode = guestRecoveryCode(), guestId = randomUUID();
     const expiresAt = now + lifetimeMs;
-    this.db.query("INSERT INTO personal_mcp_guest_sessions(session_digest,guest_id,created_at,expires_at,revoked) VALUES(?,?,?,?,0)")
-      .run(createHash("sha256").update(sessionId).digest("hex"), guestId, now, expiresAt);
-    return { sessionId, guestId, expiresAt };
+    this.db.query("INSERT INTO personal_mcp_guest_sessions(session_digest,guest_id,recovery_digest,created_at,expires_at,revoked) VALUES(?,?,?,?,?,0)")
+      .run(createHash("sha256").update(sessionId).digest("hex"), guestId, createHash("sha256").update(recoveryCode).digest("hex"), now, expiresAt);
+    return { sessionId, recoveryCode, guestId, expiresAt };
+  }
+
+  /**
+   * Reattach a new session to the same guest using the portable recovery code. The code rotates on every successful
+   * recovery and never restores a revoked or expired guest. The old session digest is replaced, so it stops working.
+   */
+  recoverGuest(recoveryCode: string, now = Date.now(), lifetimeMs = 7 * 24 * 60 * 60_000): { sessionId: string; recoveryCode: string; guestId: string; expiresAt: number } | null {
+    if (!/^vgr_[0-9a-f]{64}$/u.test(recoveryCode)) return null;
+    const digest = createHash("sha256").update(recoveryCode).digest("hex");
+    const row = this.db.query("SELECT guest_id,expires_at,revoked FROM personal_mcp_guest_sessions WHERE recovery_digest=?")
+      .get(digest) as { guest_id: string; expires_at: number; revoked: number } | null;
+    if (row === null || row.revoked === 1 || row.expires_at <= now) return null;
+    const sessionId = guestSessionId(), nextRecovery = guestRecoveryCode(), expiresAt = now + lifetimeMs;
+    const changed = this.db.query(`UPDATE personal_mcp_guest_sessions SET session_digest=?,recovery_digest=?,expires_at=?
+      WHERE recovery_digest=? AND revoked=0 AND expires_at>?`)
+      .run(createHash("sha256").update(sessionId).digest("hex"), createHash("sha256").update(nextRecovery).digest("hex"), expiresAt, digest, now).changes;
+    return changed === 1 ? { sessionId, recoveryCode: nextRecovery, guestId: row.guest_id, expiresAt } : null;
   }
 
   /** Resolves a session capability; expired or revoked sessions and their tasks are no longer usable. */

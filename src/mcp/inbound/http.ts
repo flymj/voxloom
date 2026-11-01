@@ -25,7 +25,7 @@ export interface McpInboundOptions {
    */
   beforeTenantTool?(name: string, args: Record<string, unknown>, principal: McpPrincipal): { isError: boolean; payload: unknown } | null;
   /** Issues a recoverable anonymous session for an unauthenticated initialize. */
-  createAnonymousSession?(): { sessionId: string; principal: McpPrincipal } | null;
+  createAnonymousSession?(recoveryCode?: string): { sessionId: string; principal: McpPrincipal; recoveryCode?: string } | null;
 }
 
 const json = (body: unknown, status = 200): Response => Response.json(body, {
@@ -103,22 +103,27 @@ export class McpInboundHttp {
     try {
       if (method === "initialize") {
         const requested = params.protocolVersion;
-        const response = json({
-          jsonrpc: "2.0", id,
-          result: {
-            protocolVersion: ["2024-11-05", "2025-03-26", "2025-06-18"].includes(String(requested))
-              ? requested : MCP_INBOUND_PROTOCOL_VERSION,
-            capabilities: { tools: { listChanged: false } },
-            serverInfo: { name: MCP_INBOUND_SERVER_NAME, version: MCP_INBOUND_SERVER_VERSION },
-            instructions: "VoxLoom Agents and isolated task runs. Use list_agents or list_agent_entries to choose a published or granted Agent; an entry's ownerLabel is the publisher name shown by @publisher/agent, while ref remains the stable authority. Submit asynchronous work with submit_task and a stable idempotencyKey, immediately retain the returned service/taskId, and follow it with get_task/list_tasks/task_events. A lost transport response is outcome_unknown, not permission to submit a new key. Reconnecting does not cancel a task. Read the current approval revision before reply/approve and the Agent/entry revision before update/publish. Every failure names a stable code.",
-          },
-        });
+        const recoveryCode = params.recoveryCode === undefined ? undefined : params.recoveryCode;
+        if (recoveryCode !== undefined && (typeof recoveryCode !== "string" || !/^vgr_[0-9a-f]{64}$/u.test(recoveryCode))) {
+          return rpcError(id, -32602, "Invalid recovery code.");
+        }
+        const result: Record<string, unknown> = {
+          protocolVersion: ["2024-11-05", "2025-03-26", "2025-06-18"].includes(String(requested))
+            ? requested : MCP_INBOUND_PROTOCOL_VERSION,
+          capabilities: { tools: { listChanged: false } },
+          serverInfo: { name: MCP_INBOUND_SERVER_NAME, version: MCP_INBOUND_SERVER_VERSION },
+          instructions: "VoxLoom Agents and isolated task runs. Use list_agents or list_agent_entries to choose a published or granted Agent; an entry's ownerLabel is the publisher name shown by @publisher/agent, while ref remains the stable authority. Submit asynchronous work with submit_task and a stable idempotencyKey, immediately retain the returned service/taskId, and follow it with get_task/list_tasks/task_events. A lost transport response is outcome_unknown, not permission to submit a new key. Reconnecting does not cancel a task. Read the current approval revision before reply/approve and the Agent/entry revision before update/publish. An anonymous client receives voxloom.recoveryCode once; pass it back on a later initialize to reattach the same guest tasks after losing the session capability. Every failure names a stable code.",
+        };
         // An anonymous initialize creates a bounded, recoverable task capability. It is never a task id or a cookie.
         if (auth.principal.anonymous === true && this.options.createAnonymousSession !== undefined) {
-          const session = this.options.createAnonymousSession();
-          if (session !== null) response.headers.set("mcp-session-id", session.sessionId);
+          const session = recoveryCode === undefined ? this.options.createAnonymousSession() : this.options.createAnonymousSession(recoveryCode);
+          if (session === null) return rpcError(id, -32001, "Invalid or expired recovery code.");
+          result.voxloom = { recoveryCode: session.recoveryCode ?? null };
+          const response = json({ jsonrpc: "2.0", id, result });
+          response.headers.set("mcp-session-id", session.sessionId);
+          return response;
         }
-        return response;
+        return json({ jsonrpc: "2.0", id, result });
       }
       if (method === "ping") return rpcResult(id, {});
       if (method === "tools/list") return rpcResult(id, { tools: MCP_TOOLS });
