@@ -1496,7 +1496,7 @@ export async function startAdminConsole(options: {
               const owned = Registry.openReadOnly(file);
               if (owned === null) throw new McpToolError("unavailable", "The account Agent registry is unavailable.");
               try { return owned.listAgents(); } finally { owned.close(); }
-            } }),
+            }, teams: (userId: string) => new TeamResolver(options.paths, registry.accounts()).teamsOfFresh(userId) }),
             agents: { list: id => resolver.list(id), get: (id, ref) => resolver.get(id, ref),
               publicList: id => resolver.publicList(id), getPublic: ref => resolver.getPublic(ref),
               discoverPublic: () => resolver.discoverPublic() },

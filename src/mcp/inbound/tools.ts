@@ -1,5 +1,5 @@
 import type { PersonalAgentView, PersonalTaskView } from "../../accounts/personal-tools/http-contract.ts";
-import type { AgentDefinition } from "../../domain.ts";
+import type { AgentDefinition, AgentTeam } from "../../domain.ts";
 import type { McpEntryView } from "../../accounts/personal-tools/mcp-entry-store.ts";
 import { PLATFORM_DEFAULT_MODEL_ID } from "../../config/managed-model-selection.ts";
 
@@ -113,9 +113,12 @@ export const MCP_TOOLS: McpToolSpec[] = [
     ref: refProperty, expectedRevision: { type: "integer", minimum: 1 },
   }, required: ["ref", "expectedRevision"], additionalProperties: false } },
   { name: "list_agent_entries", description: "Published Agent entries visible to this principal, with their audience and declared capabilities.", inputSchema: { type: "object", properties: {}, additionalProperties: false } },
-  { name: "submit_task", description: "Submit a task to an Agent. idempotencyKey is required.", inputSchema: { type: "object", properties: {
+  { name: "submit_task", description: "Submit a task to an Agent. idempotencyKey is required. Pass teamId and teamRevision together only when the Agent coordinates several teams.", inputSchema: { type: "object", properties: {
     agent: refProperty, input: { type: "string", minLength: 1, maxLength: 64000 }, idempotencyKey: { type: "string", minLength: 1, maxLength: 200 },
+    teamId: { type: "string", minLength: 1, maxLength: 128, description: "Team selection from list_teams; requires teamRevision." },
+    teamRevision: { type: "integer", minimum: 1, description: "The exact team revision to run under; requires teamId." },
   }, required: ["agent", "input", "idempotencyKey"], additionalProperties: false } },
+  { name: "list_teams", description: "Teams coordinated by the principal, with the exact revision submit_task requires. Empty when the principal coordinates none.", inputSchema: { type: "object", properties: {}, additionalProperties: false } },
   { name: "get_task", description: "One task owned by the principal.", inputSchema: { type: "object", properties: { taskId: taskIdProperty }, required: ["taskId"], additionalProperties: false } },
   { name: "list_tasks", description: "The principal's tasks, newest first.", inputSchema: { type: "object", properties: {
     limit: { type: "integer", minimum: 1, maximum: 100 }, filter: { type: "string", enum: ["all", "attention", "running", "done"] }, teamId: { type: "string", minLength: 1, maxLength: 128 },
@@ -231,6 +234,16 @@ export function ownedAgentPayload(ownerAccountId: string, agent: AgentDefinition
       thinkingEffort: agent.thinkingEffort, memoryModelId: agent.memoryModelId,
       a2aPublished: agent.a2aPublished,
     } } : {}),
+  };
+}
+
+/** Owner-facing team summary: the exact revision plus member refs/roles, never policy internals or credentials. */
+export function teamPayload(team: AgentTeam): Record<string, unknown> {
+  return {
+    teamId: team.teamId, revision: team.revision, name: team.name, description: team.description,
+    enabled: team.enabled,
+    coordinator: { ownerAccountId: team.coordinator.ownerAccountId, agentId: team.coordinator.agentId },
+    members: team.members.map(member => ({ ownerAccountId: member.ref.ownerAccountId, agentId: member.ref.agentId, role: member.role })),
   };
 }
 

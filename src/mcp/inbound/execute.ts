@@ -6,9 +6,10 @@ import type { VoxLoomPaths } from "../../config/paths.ts";
 import type { AgentDefinition } from "../../domain.ts";
 import {
   agentPayload, entryPayload, MANAGEMENT_MCP_TOOLS, ownedAgentPayload, publishedAgentPayload, McpToolError, ok, optionalBoolean, optionalInteger, optionalString, parseAgentRef, requireRevision, requireString,
-  taskPayload, toolError, type McpPrincipal, type ToolOutcome,
+  taskPayload, teamPayload, toolError, type McpPrincipal, type ToolOutcome,
 } from "./tools.ts";
 import type { McpEntryInput } from "../../accounts/personal-tools/mcp-entry-store.ts";
+import type { AgentTeam } from "../../domain.ts";
 
 export interface InboundToolContext {
   principal: McpPrincipal;
@@ -26,6 +27,8 @@ export interface InboundToolContext {
   models?: () => Array<Record<string, unknown>>;
   /** Trusted, owner-bound read port. Never wired for anonymous principals. */
   ownedAgents?: () => AgentDefinition[];
+  /** The principal's coordinated teams, fresh, for explicit team selection. Absent means the deployment has no team port. */
+  teams?: (userId: string) => AgentTeam[];
   /** Human label of a publisher account, for display-name resolution; never authority. */
   ownerLabel?: (ownerAccountId: string) => string | null;
   /** Authorized existing-KB catalog and query for the signed-in principal. */
@@ -44,6 +47,8 @@ export function mapControlError(error: unknown): ToolOutcome {
       case "CONFLICT": return toolError("revision_conflict", "The object changed since the expected revision.");
       case "INVALID_INPUT": return toolError("invalid_arguments", error.message);
       case "UNAVAILABLE": return toolError("unavailable", "The service is unavailable right now.");
+      case "team_unavailable": return toolError("team_unavailable", `The requested team cannot run this task: ${error.message}.`);
+      case "team_selection_required": return toolError("team_selection_required", "This Agent coordinates several teams; pass teamId and teamRevision from list_teams.");
       default: return toolError("internal_error", "The operation could not be completed.");
     }
   }
@@ -174,8 +179,17 @@ export async function executeInboundTool(name: string, args: Record<string, unkn
         if (ref === null) throw new McpToolError("invalid_arguments", "agent must be a stable Agent reference.");
         const input = requireString(args.input, "input", 1, 64_000);
         const idempotencyKey = requireString(args.idempotencyKey, "idempotencyKey", 1, 200);
+        const teamId = optionalString(args.teamId, "teamId", 1, 128);
+        const teamRevision = args.teamRevision === undefined ? undefined : requireRevision(args.teamRevision, "teamRevision");
+        if ((teamId === undefined) !== (teamRevision === undefined)) {
+          throw new McpToolError("invalid_arguments", "teamId and teamRevision must be given together.");
+        }
+        const team = teamId === undefined ? undefined : { teamId, revision: teamRevision! };
         const entry = context.service.mcpEntry(ref.ownerAccountId, ref.agentId);
         if (entry !== null) {
+          if (team !== undefined) {
+            return toolError("invalid_arguments", "A published Agent entry runs under its publisher's entry, not one of your teams.");
+          }
           if (principal.guest === true && (entry.audience !== "public" || !entry.anonymousExecution)) {
             return toolError("anonymous_execution_required", "This entry does not enable anonymous execution. Sign in with a personal mcp-scoped token.");
           }
@@ -205,7 +219,7 @@ export async function executeInboundTool(name: string, args: Record<string, unkn
         }
         let task;
         try {
-          task = await service.createTask(principal.userId, { agent: { ...ref, revision: view.revision }, input, idempotencyKey });
+          task = await service.createTask(principal.userId, { agent: { ...ref, revision: view.revision }, input, idempotencyKey, ...(team === undefined ? {} : { team }) });
         } catch (error) {
           if (error instanceof PersonalControlError && error.code === "CONFLICT") {
             return toolError("idempotency_conflict", "This idempotencyKey was already used for a different request.");
@@ -253,6 +267,11 @@ export async function executeInboundTool(name: string, args: Record<string, unkn
         const decision = requireString(args.decision, "decision", 1, 16);
         if (decision !== "approve" && decision !== "reject") throw new McpToolError("invalid_arguments", "decision must be approve or reject.");
         return ok(taskPayload(await service.decideApproval(principal.userId, taskId, approvalId, expectedRevision, decision)));
+      }
+      case "list_teams": {
+        if (principal.anonymous === true || principal.guest === true) return toolError("auth_required", "Teams require a personal mcp-scoped token.");
+        if (context.teams === undefined) return toolError("unavailable", "Team listing is unavailable in this deployment.");
+        return ok({ teams: context.teams(principal.userId).map(teamPayload) });
       }
       case "list_models": {
         if (context.models === undefined) return toolError("unavailable", "The model catalog is unavailable.");

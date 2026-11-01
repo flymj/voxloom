@@ -175,7 +175,7 @@ test("MCP endpoint rejects missing/chat tokens and serves initialize, notificati
   expect(names).toEqual(expect.arrayContaining([
     "server_info", "list_agents", "get_agent", "create_agent", "update_agent",
     "submit_task", "get_task", "list_tasks", "task_events", "reply_task", "cancel_task", "approve_task",
-    "list_knowledge_bases", "list_mcp_servers",
+    "list_teams", "list_knowledge_bases", "list_mcp_servers",
   ]));
   const raw = JSON.stringify(listed.body);
   for (const secret of [f.paths.root, f.root, aliceToken, "vlu_"]) expect(raw).not.toContain(secret);
@@ -274,6 +274,50 @@ test("a usage-preset credential can execute and read tasks but cannot alter Agen
   expect((await f.call(body.token, "publish_agent", { ref: agent.payload.ref, expectedRevision: 1, audience: "registered" })).payload.code).toBe("scope_required");
   const invalid = await f.cookieCall(f.alice, "/api/auth/v1/tokens", "POST", { scope: "chat", preset: "usage" });
   expect(invalid.status).toBe(400);
+});
+
+test("list_teams exposes coordinated teams and submit_task requires an exact team selection", async () => {
+  const f = await fixture();
+  const aliceToken = await f.mcpToken(f.alice);
+  const created = await f.call(aliceToken, "create_agent", { idempotencyKey: randomUUID(), name: "协调者" });
+  expect(created.isError).toBe(false);
+  const leaf = f.leaves.get(f.alice.user.userId)!;
+  const tenant = Registry.open(resolvePaths(leaf.root).registryDb);
+  const team = (() => {
+    try {
+      return tenant.createTeam({ name: "Review team", coordinator: { ownerAccountId: f.alice.user.userId, agentId: created.payload.agentId }, members: [] });
+    } finally { tenant.close(); }
+  })();
+
+  const listed = await f.call(aliceToken, "list_teams", {});
+  expect(listed.isError).toBe(false);
+  expect(listed.payload.teams).toEqual([expect.objectContaining({ teamId: team.teamId, revision: 1, name: "Review team", enabled: true })]);
+
+  const partial = await f.call(aliceToken, "submit_task", {
+    agent: created.payload.ref, input: "x", idempotencyKey: randomUUID(), teamId: team.teamId,
+  });
+  expect(partial.isError).toBe(true);
+  expect(partial.payload.code).toBe("invalid_arguments");
+  const stale = await f.call(aliceToken, "submit_task", {
+    agent: created.payload.ref, input: "x", idempotencyKey: randomUUID(), teamId: team.teamId, teamRevision: 2,
+  });
+  expect(stale.isError).toBe(true);
+  expect(stale.payload.code).toBe("team_unavailable");
+
+  const submitted = await f.call(aliceToken, "submit_task", {
+    agent: created.payload.ref, input: "MARK-OK", idempotencyKey: randomUUID(), teamId: team.teamId, teamRevision: 1,
+  });
+  expect(submitted.isError).toBe(false);
+  expect(submitted.payload.team).toMatchObject({ teamId: team.teamId, revision: 1, name: "Review team" });
+
+  // A published entry runs under the publisher's binding; the caller's team cannot be overlaid on it.
+  const published = await f.call(aliceToken, "publish_agent", { ref: created.payload.ref, expectedRevision: 1, audience: "registered" });
+  expect(published.isError).toBe(false);
+  const entryTeam = await f.call(aliceToken, "submit_task", {
+    agent: created.payload.ref, input: "x", idempotencyKey: randomUUID(), teamId: team.teamId, teamRevision: 1,
+  });
+  expect(entryTeam.isError).toBe(true);
+  expect(entryTeam.payload.code).toBe("invalid_arguments");
 });
 
 test("submit_task runs on the scripted Runtime, get/list/events expose the owner's task and other accounts cannot read it", async () => {
