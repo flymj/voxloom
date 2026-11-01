@@ -156,6 +156,10 @@ export class McpEntryStore {
         audience: value.audience, anonymousExecution: value.anonymousExecution, capabilities, enabled: true,
       });
       if (current !== null) {
+        if (current.enabled && current.agentRevision === value.agentRevision && current.audience === value.audience
+          && current.anonymousExecution === value.anonymousExecution && canonical(current.capabilities) === canonical(capabilities)) {
+          return current;
+        }
         const revision = current.revision + 1;
         this.db.query(`UPDATE personal_mcp_entries SET agent_revision=?,audience=?,anonymous_execution=?,capabilities_json=?,fingerprint=?,revision=?,enabled=1,updated_at=? WHERE entry_id=?`)
           .run(value.agentRevision, value.audience, value.anonymousExecution ? 1 : 0, JSON.stringify(capabilities), fingerprint, revision, now, current.entryId);

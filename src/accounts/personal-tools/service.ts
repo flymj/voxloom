@@ -1375,6 +1375,11 @@ export class PersonalToolsService implements PersonalHttpService {
     if (agent === null || !agent.enabled || agent.kind !== "local" || agent.revision !== parsed.agentRevision) {
       throw new PersonalControlError("CONFLICT", "The Agent is not owned, enabled or at the expected revision.");
     }
+    // A KB reference is not an entitlement. Until an entry can carry the publisher's KB grants and task-scoped
+    // leases, publishing such an Agent would silently ask for the caller's knowledge and fail after admission.
+    if (agent.knowloomKbs.length > 0) {
+      throw new PersonalControlError("INVALID_INPUT", "Knowledge-base Agents cannot be published until KB sharing is declared by the entry.");
+    }
     for (const item of parsed.capabilities.plugins) {
       let installed = false;
       try { installed = this.#store.installations().get(userId, item.pluginId).installed; } catch { installed = false; }
@@ -1436,12 +1441,12 @@ export class PersonalToolsService implements PersonalHttpService {
     } catch { return null; }
   }
 
-  /** Entries a caller may see. Anonymous callers see only explicitly public entries. */
+  /** Entries a caller may see through the same policy that admits them; anonymous callers see only public entries. */
   mcpEntriesVisibleTo(userId: string, anonymous = false): McpEntryView[] {
     return this.#mcpEntries.list().filter(entry => {
       if (!entry.enabled || !this.#isUserEnabled(entry.ownerAccountId)) return false;
       if (anonymous) return entry.audience === "public";
-      return entry.ownerAccountId === userId || entry.audience === "registered" || entry.audience === "public";
+      return this.mcpEntryUsable(entry, userId).ok;
     });
   }
 
@@ -1463,6 +1468,7 @@ export class PersonalToolsService implements PersonalHttpService {
     if (!usable.ok) fail(usable.reason === "not_granted" ? "NOT_FOUND" : "UNAVAILABLE");
     const current = this.#execution === null ? null : (this.#execution.loadAgent ?? loadTenantAgentDefinition)(this.#execution.paths, { ownerAccountId: entry.ownerAccountId, agentId: entry.agentId, revision: 0 });
     if (current === null || !current.enabled || current.kind !== "local" || current.revision !== entry.agentRevision) fail("CONFLICT");
+    if (current.knowloomKbs.length > 0) fail("UNAVAILABLE");
     const ownerPolicy = this.#resolveAgent(entry.ownerAccountId, { ownerAccountId: entry.ownerAccountId, agentId: entry.agentId, revision: entry.agentRevision });
     if (ownerPolicy === null) fail("UNAVAILABLE");
     const actionIds = ownerPolicy.actionIds.filter(id => {
@@ -3779,8 +3785,11 @@ export class PersonalToolsService implements PersonalHttpService {
     const ref = request.source.mcpEntry;
     if (ref === undefined) return null;
     const entry = this.#mcpEntries.get(ref.ownerAccountId, ref.agentId);
+    // A stale or withdrawn binding must fail closed: falling through to the caller's own MCP scope would impersonate
+    // the caller's personal account for a task that was admitted under the publisher's grant.
     if (entry === null || entry.entryId !== ref.entryId || entry.revision !== ref.revision || entry.fingerprint !== ref.fingerprint
-      || !entry.enabled || entry.capabilities.mcp.length === 0 || !this.#isUserEnabled(entry.ownerAccountId)) return null;
+      || !entry.enabled || !this.#isUserEnabled(entry.ownerAccountId)) throw new Error("personal_shared_scope_required");
+    if (entry.capabilities.mcp.length === 0) return null;
     const tools = new Map(entry.capabilities.mcp.map(server => [server.serverId, new Map(server.tools.map(tool => [tool.name, tool.level] as const))] as const));
     const live = () => {
       try {
@@ -3809,7 +3818,8 @@ export class PersonalToolsService implements PersonalHttpService {
     if (ref === undefined) return null;
     const entry = this.#mcpEntries.get(ref.ownerAccountId, ref.agentId);
     if (entry === null || entry.entryId !== ref.entryId || entry.revision !== ref.revision || entry.fingerprint !== ref.fingerprint
-      || !entry.enabled || entry.capabilities.plugins.length === 0 || !this.#isUserEnabled(entry.ownerAccountId)) return null;
+      || !entry.enabled || !this.#isUserEnabled(entry.ownerAccountId)) throw new Error("personal_shared_scope_required");
+    if (entry.capabilities.plugins.length === 0) return null;
     const plugins = new Map(entry.capabilities.plugins.map(item => [item.pluginId, item.level] as const));
     const live = () => {
       try {

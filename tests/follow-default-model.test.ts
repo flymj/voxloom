@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { applyAgentModelDefault } from "../src/admin/agent-model-defaults.ts";
-import { buildPersonalAgentRun, resolveDispatchModel } from "../src/accounts/personal-tools/agent-run.ts";
+import { buildPersonalAgentRun, resolveAgentRuntimeModel, resolveDispatchModel } from "../src/accounts/personal-tools/agent-run.ts";
 import { PLATFORM_DEFAULT_MODEL_ID, assertManagedModelSelection } from "../src/config/managed-model-selection.ts";
 import { resolvePaths } from "../src/config/paths.ts";
 import {
@@ -115,6 +115,8 @@ test("a sentinel Agent resolves the current default on every dispatch while an e
     });
 
   expect(resolveDispatchModel(f.paths, OWNER, PLATFORM_DEFAULT_MODEL_ID).modelId).toBe(MODEL_A);
+  expect(resolveAgentRuntimeModel(f.paths, { ownerAccountId: OWNER, agentId: following.agentId }, PLATFORM_DEFAULT_MODEL_ID)).toBe(MODEL_A);
+  expect(resolveAgentRuntimeModel(f.paths, { ownerAccountId: OWNER, agentId: explicit.agentId }, MODEL_A)).toBe(MODEL_A);
   expect(run(following, "before-in-process").input.modelId).toBe(MODEL_A);
   expect(run(following, "before-executor", false).input.modelId).toBe(MODEL_A);
   expect(run(explicit, "before-explicit").input.modelId).toBe(MODEL_A);

@@ -116,7 +116,7 @@ export class McpInboundHttp {
       const args = params.arguments === undefined ? {} : params.arguments;
       if (!isRecord(args)) return rpcError(id, -32602, "Invalid parameters");
       // Anonymous callers may only discover published Agents; refuse stateful tools before any forwarding.
-      if (auth.principal.anonymous === true && !["server_info", "list_agents", "get_agent"].includes(name)) {
+      if (auth.principal.anonymous === true && !["server_info", "list_agents", "get_agent", "list_agent_entries"].includes(name)) {
         return rpcResult(id, {
           content: [{ type: "text", text: JSON.stringify({ code: "auth_required", message: "This operation needs a personal mcp-scoped token." }) }],
           isError: true,

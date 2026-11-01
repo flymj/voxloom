@@ -1,5 +1,6 @@
 import { filterRunSkills, normalizeRunPolicy, runPolicyInstruction, INGRESS_WEB_OFF_INSTRUCTION } from "../conversations/run-policy.ts";
 import { ModelFailureTracker } from "../runtime/model-failure-reason.ts";
+import { resolveAgentRuntimeModel } from "../accounts/personal-tools/agent-run.ts";
 import { resolveWebAccess, type WebAccessResolution } from "../web/resolve-web-access.ts";
 import { GroupRunTrace, type GroupTraceSink } from "./group-run-trace.ts";
 import { authorityDetail } from "../accounts/run-authority.ts";
@@ -461,6 +462,10 @@ export class Dispatcher {
   readonly #personalMemory: DispatcherDependencies["personalMemory"];
   readonly #localExecutionDisabled: boolean;
   readonly #paths: VoxLoomPaths | undefined;
+  /** Resolves the platform-default sentinel at the point a channel run actually dispatches. */
+  #agentModelId(agent: Pick<AgentDefinition, "agentId" | "modelId"> & { ownerAccountId?: string }): string {
+    return this.#paths === undefined ? agent.modelId : resolveAgentRuntimeModel(this.#paths, agent, agent.modelId);
+  }
   readonly #webAccessDefault: (() => boolean) | undefined;
   readonly #traceSink: GroupTraceSink | undefined;
   readonly #sharedMcp: SharedMcpDependency | undefined;
@@ -537,6 +542,7 @@ export class Dispatcher {
             { workerId: dependencies.workerId, leaseMs: dependencies.leaseMs },
             {
               maxInboxAttempts: dependencies.maxAttempts,
+              ...(dependencies.paths === undefined ? {} : { paths: dependencies.paths }),
               ...(dependencies.codingBriefTimeoutMs === undefined
                 ? {}
                 : { timeoutMs: dependencies.codingBriefTimeoutMs }),
@@ -1169,7 +1175,7 @@ export class Dispatcher {
         return;
       }
 
-      const imageInputSupported = await this.#runtime.supportsImageInput?.(agent.modelId) ?? true;
+      const imageInputSupported = await this.#runtime.supportsImageInput?.(this.#agentModelId(agent)) ?? true;
       if (!imageInputSupported && (event.attachments ?? []).some(attachment => attachment.kind === "image")) {
         this.#enqueuePlain(inbox, IMAGE_INPUT_UNSUPPORTED_HINT, now);
         workspace?.markInboundMessageReplied(inbox.inboxId);
@@ -1431,7 +1437,7 @@ export class Dispatcher {
               inbox,
               templateId: directStreamingTemplateId,
               contentKey: connection.streamingCardContentKey,
-              modelId: agent.modelId,
+              modelId: this.#agentModelId(agent),
               reactionEnabled: capabilities.reaction,
               pathPolicy: this.#pathPolicy(installation),
             });
@@ -1532,7 +1538,7 @@ export class Dispatcher {
         inbox,
         templateId: streamingTemplateId,
         contentKey: connection.streamingCardContentKey,
-        modelId: agent.modelId,
+        modelId: this.#agentModelId(agent),
         reactionEnabled: capabilities.reaction,
         pathPolicy: answerPolicy,
         titlePathPolicy: this.#pathPolicy(installation),
@@ -1675,7 +1681,7 @@ export class Dispatcher {
         });
         runTrace.step("authority.resolved", "运行身份已确定", authorityDetail(this.#runAuthority(installation, event)) as unknown as Record<string, unknown>);
         runTrace.step("run.prepared", "运行已准备", {
-          model: agent.modelId,
+          model: this.#agentModelId(agent),
           requestedMode: "general",
           accessMode: runCapabilities.includes("write") ? "controlled_write" : "read_only",
           web_access: { effective: webAccess.effective, source: webAccess.source },
@@ -1786,7 +1792,7 @@ export class Dispatcher {
                   sessionWindow: foreground.recentWindow.messages,
                   askerSubjectId: event.senderId,
                   recentConversation: { blockName: "recent_conversation", full: recentConversationInstruction, deduped: foreground.recentDeduped },
-                  modelId: agent.modelId,
+                  modelId: this.#agentModelId(agent),
                   thinkingEffort: agent.thinkingEffort,
                   message: roomPrompt?.message ?? event.text,
                   allowQuestionReply: true,
@@ -2362,7 +2368,7 @@ export class Dispatcher {
         instructions: [
           workbenchTeamRouteInstruction(input.agent, teammates),
         ],
-        modelId: input.agent.modelId,
+        modelId: this.#agentModelId(input.agent),
         message: input.event.text,
         intentMode: "fast",
       });
@@ -2647,7 +2653,7 @@ export class Dispatcher {
         workspaceId: installation.workspaceId,
         instructionRevision: agent.revision,
         // M5 cost control: the memory model when configured.
-        modelId: agent.memoryModelId ?? agent.modelId,
+        modelId: agent.memoryModelId ?? this.#agentModelId(agent),
         messages: messages.map((message) => ({
           messageId: message.messageId,
           direction: message.direction,

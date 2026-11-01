@@ -172,7 +172,7 @@ export function publishedAgentPayload(entry: McpEntryView, agent: AgentDefinitio
   };
   return { ...agentPayload(view, principalId, {
     submitTask: entry.enabled && agent.enabled && principalId !== "",
-    ...(principalId === "" && entry.anonymousExecution ? { reason: "anonymous_execution_pending" } : {}),
+    ...(principalId === "" ? { reason: entry.anonymousExecution ? "anonymous_execution_pending" : "anonymous_execution_required" } : {}),
   }), entry: entryPayload(entry, ownerLabel) };
 }
 

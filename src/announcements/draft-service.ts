@@ -29,7 +29,10 @@ export interface AnnouncementDraftPort {
 }
 
 export class RuntimeAnnouncementDraftPort implements AnnouncementDraftPort {
-  constructor(private readonly runtime: Pick<RuntimeHost, "run">) {}
+  constructor(
+    private readonly runtime: Pick<RuntimeHost, "run">,
+    private readonly resolveModel: (agent: AnnouncementDraftInput["agent"]) => string = agent => agent.modelId,
+  ) {}
 
   async generate(input: AnnouncementDraftInput): Promise<string> {
     const result = await this.runtime.run({
@@ -42,7 +45,7 @@ export class RuntimeAnnouncementDraftPort implements AnnouncementDraftPort {
       skills: input.agent.skills ?? [],
       requestedCapabilities: ["read"],
       instructions: [ANNOUNCEMENT_DRAFT_INSTRUCTIONS, input.agent.instructions],
-      modelId: input.agent.modelId,
+      modelId: this.resolveModel(input.agent),
       thinkingEffort: input.agent.thinkingEffort,
       message: JSON.stringify({
         publishing_intent: input.prompt,

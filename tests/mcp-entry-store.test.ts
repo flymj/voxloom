@@ -23,10 +23,10 @@ test("publish is revisioned, canonical and persists only the declared capabiliti
   expect(first.fingerprint).toMatch(/^[a-f0-9]{64}$/u);
   const replay = store.publish(owner, input);
   expect(replay.entryId).toBe(first.entryId);
-  expect(replay.revision).toBe(2);
+  expect(replay.revision).toBe(1);
   expect(replay.fingerprint).toBe(first.fingerprint);
   const widened = store.publish(owner, { ...input, capabilities: { ...input.capabilities, plugins: [{ pluginId: "gerrit", level: "write" }] } });
-  expect(widened.revision).toBe(3);
+  expect(widened.revision).toBe(2);
   expect(widened.fingerprint).not.toBe(first.fingerprint);
   expect(store.get(owner, agentId)).toEqual(widened);
 });

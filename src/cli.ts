@@ -98,6 +98,7 @@ import {
   RuntimeAnnouncementDraftPort,
   type AnnouncementDraftPort,
 } from "./announcements/draft-service.ts";
+import { resolveAgentRuntimeModel } from "./accounts/personal-tools/agent-run.ts";
 import { BUILD_INFO } from "./build-info.ts";
 import {
   downloadArtifact,
@@ -3431,7 +3432,7 @@ export async function runCli(
             workspaces,
             credentials,
             paths: invocation.paths,
-            announcementDraft: new RuntimeAnnouncementDraftPort(runtime),
+            announcementDraft: new RuntimeAnnouncementDraftPort(runtime, agent => resolveAgentRuntimeModel(invocation.paths, agent, agent.modelId)),
           }), args, invocation.json);
         } finally {
           await runtime.close();

@@ -4,6 +4,8 @@ import type {
   ConversationInstallation,
 } from "../domain.ts";
 import { featureEnabled } from "../config/features.ts";
+import type { VoxLoomPaths } from "../config/paths.ts";
+import { resolveAgentRuntimeModel } from "../accounts/personal-tools/agent-run.ts";
 import { LOCAL_EXECUTION_DISABLED_NOTICE } from "../config/local-execution.ts";
 import { RuntimeHostError } from "../runtime/runtime-host.ts";
 import type {
@@ -201,6 +203,7 @@ export class IntakeRouter {
        * so a repository task cannot be admitted from intake and the conversation run is the path.
        */
       repositories?: CodingRepositorySource;
+      paths?: VoxLoomPaths;
     } = {},
   ) {
     this.delegateProbe = delegateProbe;
@@ -324,7 +327,7 @@ export class IntakeRouter {
       sessionScopeId: `intake:${inbox.inboxId}:fe${inputEpoch ?? "unknown"}`,
       workspaceId: installation.workspaceId,
       instructionRevision: agent.revision,
-      modelId: agent.modelId,
+      modelId: this.options.paths === undefined ? agent.modelId : resolveAgentRuntimeModel(this.options.paths, agent, agent.modelId),
       message: inbox.event.text,
       currentTime: now,
       codingWorkspace: agentWorkspaceAvailable

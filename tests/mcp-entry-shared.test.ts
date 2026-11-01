@@ -112,6 +112,15 @@ test("the entry's declared level refuses a write and withdrawal stops the next c
   })).rejects.toMatchObject({ code: "UNAVAILABLE" });
 });
 
+test("an Agent with knowledge references is refused until the entry can declare KB sharing", async () => {
+  const f = await fixture();
+  const withKb = f.registry.createAgent({ displayName: "KB reviewer", modelId: "fixture.model", instructions: "Review.", knowloomKbs: ["self:kb"] });
+  await expect(f.service.publishMcpEntry(PLATFORM_OWNER_ACCOUNT_ID, {
+    agentId: withKb.agentId, agentRevision: withKb.revision, audience: "registered", anonymousExecution: false,
+    capabilities: { plugins: [], mcp: [] },
+  })).rejects.toMatchObject({ code: "INVALID_INPUT" });
+});
+
 test("an entry with audience granted still requires an existing Agent grant", async () => {
   const f = await fixture();
   const entry = await f.service.publishMcpEntry(PLATFORM_OWNER_ACCOUNT_ID, {

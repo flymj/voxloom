@@ -92,7 +92,7 @@ import { collectPlatformHealth, type PersonalHealthPort } from "./platform-healt
 import { logDroppedRepositoryBindings } from "./repository-bindings-notice.ts";
 import { createSchedulesPort } from "../accounts/personal-tools/schedule-views.ts";
 import { PersonalScheduleHost } from "../accounts/personal-tools/schedule-host.ts";
-import { loadTenantAgentDefinition, resolveDispatchModel } from "../accounts/personal-tools/agent-run.ts";
+import { loadTenantAgentDefinition, resolveAgentRuntimeModel, resolveDispatchModel } from "../accounts/personal-tools/agent-run.ts";
 import { resolveAdmissionTeam, type TeamAdmissionDeps } from "../accounts/personal-tools/team-admission.ts";
 import { migrateLegacyChannelTaskUsers, readSettings } from "../config/settings.ts";
 import { mcpToolRefLevel } from "../mcp/servers.ts";
@@ -784,7 +784,7 @@ export async function startAdminConsole(options: {
       new RuntimeAnnouncementDraftPort({
         run: async (input, runOptions) =>
           await (await ensureRuntime()).run(input, runOptions),
-      }),
+      }, agent => resolveAgentRuntimeModel(options.paths, agent, agent.modelId)),
     ...(options.agentAssistant === null ? {} : {
       agentAssistant: options.agentAssistant ?? new RuntimeAgentAssistantPort({
         completePrompt: async (input) => await (await ensureRuntime()).completePrompt(input),
@@ -1470,8 +1470,9 @@ export async function startAdminConsole(options: {
           if (TENANT_AGENT_TOOLS.has(name)) return await directTenantWrite(principal, name, args);
           return await executeInboundTool(name, args, {
             principal, service,
+            ownerLabel: (id: string) => registry.accounts().getUser(id)?.username ?? null,
             ...(principal.anonymous === true ? {} : { settingsPaths: prepareAccountTenant(options.paths, principal.userId).paths }),
-            ...(principal.anonymous === true ? {} : { ownerLabel: (id: string) => registry.accounts().getUser(id)?.username ?? null, models: () => listTenantModels(options.paths, principal.userId), knowledge: {
+            ...(principal.anonymous === true ? {} : { models: () => listTenantModels(options.paths, principal.userId), knowledge: {
               list: async (userId: string) => {
                 const tenant = prepareAccountTenant(options.paths, userId).paths;
                 return await listVisibleKnowledge({ paths: tenant, credentials: CredentialStore.open(tenant.credentialsFile) });

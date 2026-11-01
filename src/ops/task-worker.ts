@@ -3,6 +3,7 @@ import { sessionManager } from "@aerie/agent-core";
 import type { inProcess } from "@aerie/agent-core";
 import { BoardChannelService } from "../channels/board/adapter.ts";
 import type { VoxLoomPaths } from "../config/paths.ts";
+import { resolveAgentRuntimeModel } from "../accounts/personal-tools/agent-run.ts";
 import type { CredentialStore } from "../secrets/credential-store.ts";
 import type { Registry } from "../storage/registry.ts";
 import type { RunLogStore } from "../runtime/run-log-store.ts";
@@ -393,7 +394,7 @@ export class OpsTaskWorker {
           // The ops task model owns human checkpoints; Runtime's approval mode
           // has no coordinator here, so the grant ceiling is the real boundary.
           approval_mode: "full_access",
-          default_model_id: agent.modelId,
+          default_model_id: resolveAgentRuntimeModel(this.#paths, agent, agent.modelId),
           requested_capabilities: mutating ? ["read", "write"] : ["read"],
           host_features: {},
         }));
@@ -408,7 +409,7 @@ export class OpsTaskWorker {
       session_id: sessionId,
       contract_version: sessionManager.AGENT_RUN_CODING_CONTRACT_VERSION,
       message: reserved.prompt,
-      model_id: agent.modelId,
+      model_id: resolveAgentRuntimeModel(this.#paths, agent, agent.modelId),
       client_request_id: submissionId,
       host_id: "voxloom",
       requested_mode: mutating ? "build" : "plan",

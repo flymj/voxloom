@@ -190,6 +190,17 @@ export function resolveDispatchModel(paths: VoxLoomPaths, ownerAccountId: string
   return { modelId, privateRoute };
 }
 
+/** Any runtime consumer must translate the configured sentinel before handing a model id to the Runtime. */
+export function resolveAgentRuntimeModel(
+  paths: VoxLoomPaths,
+  agent: { ownerAccountId?: string; agentId: string },
+  configuredModelId: string,
+): string {
+  if (configuredModelId !== PLATFORM_DEFAULT_MODEL_ID) return configuredModelId;
+  const owner = agent.ownerAccountId ?? /[/\\]users[/\\]([0-9a-f-]{36})$/iu.exec(paths.root)?.[1] ?? "00000000-0000-4000-8000-000000000000";
+  return resolveDispatchModel(paths, owner, configuredModelId).modelId;
+}
+
 /** Throws a fixed-code Error (never a path or definition text) when the admitted revision is not runnable. */
 export function buildPersonalAgentRun(options: {
   paths: VoxLoomPaths;

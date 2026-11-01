@@ -471,9 +471,13 @@ test("a group grant lets another account run the owner's Agent as its own task",
   f.accounts.setGroupMembers(group.groupId, [f.bob.user.userId]);
   f.accounts.setGroupAgents(group.groupId, [{ ownerAccountId: f.alice.user.userId, agentId: created.payload.agentId }]);
 
+  const published = await f.call(aliceToken, "publish_agent", { ref: created.payload.ref, expectedRevision: 1, audience: "granted" });
+  expect(published.isError).toBe(false);
+  const entries = await f.call(bobToken, "list_agent_entries", {});
+  expect(entries.payload.entries).toContainEqual(expect.objectContaining({ ref: created.payload.ref, ownerLabel: "alice" }));
   const listed = await f.call(bobToken, "list_agents", {});
   expect(listed.payload.agents).toContainEqual(expect.objectContaining({
-    ref: created.payload.ref, callable: expect.objectContaining({ submitTask: true }),
+    ref: created.payload.ref, callable: expect.objectContaining({ submitTask: true }), entry: expect.objectContaining({ audience: "granted" }),
   }));
   const submitted = await f.call(bobToken, "submit_task", {
     agent: created.payload.ref, input: "MARK-OK", idempotencyKey: randomUUID(),
@@ -504,12 +508,17 @@ test("no token discovers published Agents but cannot submit work", async () => {
   const aliceToken = await f.mcpToken(f.alice);
   const created = await f.call(aliceToken, "create_agent", { idempotencyKey: randomUUID(), name: "匿名可见" });
   await f.call(aliceToken, "update_agent", { ref: created.payload.ref, expectedRevision: 1, access: "public", acknowledged: ["pzoneAccess"] });
+  const published = await f.call(aliceToken, "publish_agent", { ref: created.payload.ref, expectedRevision: 2, audience: "public" });
+  expect(published.isError).toBe(false);
   const listed = await f.rpc(null, "tools/call", { name: "list_agents", arguments: {} });
   expect(listed.status).toBe(200);
   const payload = JSON.parse(listed.body.result.content[0].text);
   expect(payload.agents).toContainEqual(expect.objectContaining({
     ref: created.payload.ref, callable: expect.objectContaining({ submitTask: false, reason: "anonymous_execution_required" }),
   }));
+  const entries = await f.rpc(null, "tools/call", { name: "list_agent_entries", arguments: {} });
+  expect(entries.status).toBe(200);
+  expect(JSON.parse(entries.body.result.content[0].text).entries).toContainEqual(expect.objectContaining({ ref: created.payload.ref, ownerLabel: "alice" }));
   const denied = await f.rpc(null, "tools/call", { name: "submit_task", arguments: { agent: created.payload.ref, input: "x", idempotencyKey: randomUUID() } });
   const errorPayload = JSON.parse(denied.body.result.content[0].text);
   expect(errorPayload.code).toBe("auth_required");

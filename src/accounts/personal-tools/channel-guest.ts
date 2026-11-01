@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { tenantRegistryFile } from "../../chat/directory.ts";
 import { resolvePaths, type VoxLoomPaths } from "../../config/paths.ts";
+import { resolveAgentRuntimeModel } from "./agent-run.ts";
 import type { AgentDefinition } from "../../domain.ts";
 import type { RuntimeImageAttachment } from "../../intake/intake-model.ts";
 import { WorkspaceKnowledgeContext, type KnowloomSearcher } from "../../knowledge/context.ts";
@@ -161,7 +162,7 @@ export function createChannelGuestAnswer(options: ChannelGuestOptions): (input: 
       phase = "completion_unavailable";
       const completion = await options.complete(intake.agentOwnerId, {
         requestId: `voxloom:channel-guest:${intake.intakeId}:${randomUUID()}`,
-        modelId: captured.agent.modelId,
+        modelId: resolveAgentRuntimeModel(options.paths, { ownerAccountId: intake.agentOwnerId, agentId: intake.agentId }, captured.agent.modelId),
         thinkingEffort: captured.agent.thinkingEffort,
         telemetry: { source: "conversation", agentId: intake.agentId, agentRevision: intake.agentRevision, installationId: intake.installationId, correlationId: intake.intakeId },
         systemPrompt: [captured.agent.instructions, GUEST_INSTRUCTIONS,

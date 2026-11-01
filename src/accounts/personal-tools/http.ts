@@ -436,7 +436,7 @@ export class PersonalHttp {
     try {
       if (request.method === "DELETE" && selected.kind !== "agentEntry") return await emptyBody(request);
       // JSON escaping may expand a valid 64 KiB input (or 8192-unit callback/prompt) sixfold.
-      const maximum = selected.kind === "plugins" ? pluginBodyMaximum(selected) : selected.kind === "createTask" || selected.kind === "replyTask" ? 6 * 65_536 + 8192
+      const maximum = selected.kind === "agentEntry" ? 1_048_576 : selected.kind === "plugins" ? pluginBodyMaximum(selected) : selected.kind === "createTask" || selected.kind === "replyTask" ? 6 * 65_536 + 8192
         : selected.kind === "callback" || selected.kind === "scheduleUpdate" || selected.kind === "scheduleCreate" ? 6 * 8192 + 1024 : 8192;
       return await readAccountJson(request, maximum);
     } catch (error) {
