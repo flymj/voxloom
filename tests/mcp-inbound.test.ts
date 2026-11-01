@@ -14,6 +14,8 @@ import { writeSharedProvisionsRoot } from "../src/config/provisions.ts";
 import { resolvePaths } from "../src/config/paths.ts";
 import { RuntimeHost } from "../src/runtime/runtime-host.ts";
 import { Registry } from "../src/storage/registry.ts";
+import { runMcpServe } from "../src/cli/mcp-bridge/command.ts";
+import { writeMcpSession } from "../src/cli/mcp-bridge/session.ts";
 
 const cleanups: Array<() => void | Promise<void>> = [];
 afterEach(async () => { for (const stop of cleanups.splice(0).reverse()) await stop(); });
@@ -320,4 +322,41 @@ test("read-only knowledge base and MCP server listings are available without cre
   const raw = JSON.stringify([kbs.payload, servers.payload]);
   expect(raw).not.toContain("https://");
   expect(raw).not.toContain("token");
+});
+
+test("update_agent publishes the Agent and delete_agent removes it with a revision", async () => {
+  const f = await fixture();
+  const token = await f.mcpToken(f.alice);
+  const created = await f.call(token, "create_agent", { name: "发布助手" });
+  const updated = await f.call(token, "update_agent", {
+    ref: created.payload.ref, expectedRevision: created.payload.revision, access: "public", a2aPublished: true,
+  });
+  expect(updated.isError).toBe(false);
+  expect(updated.payload).toMatchObject({ access: "public", a2aPublished: true, revision: 2 });
+  const denied = await f.call(token, "delete_agent", { ref: created.payload.ref, expectedRevision: 2 });
+  expect(denied.isError).toBe(true);
+  expect(denied.payload.code).toBe("agent_enabled");
+  const disabled = await f.call(token, "update_agent", { ref: created.payload.ref, expectedRevision: 2, enabled: false });
+  expect(disabled.payload).toMatchObject({ enabled: false, revision: 3 });
+  const deleted = await f.call(token, "delete_agent", { ref: created.payload.ref, expectedRevision: 3 });
+  expect(deleted.payload).toEqual({ deleted: true, agentId: created.payload.agentId, ref: created.payload.ref });
+  expect((await f.call(token, "get_agent", { ref: created.payload.ref })).payload.code).toBe("not_found");
+});
+
+test("the stdio bridge reaches the real endpoint with the saved login profile", async () => {
+  const f = await fixture();
+  const token = await f.mcpToken(f.alice);
+  const cliPaths = resolvePaths(join(f.root, "cli-profile"));
+  writeMcpSession(cliPaths, f.parent.origin, { token, accountId: f.alice.user.userId });
+  const input = (async function* () {
+    yield new TextEncoder().encode(`${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2024-11-05" } })}\n`);
+    yield new TextEncoder().encode(`${JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "create_agent", arguments: { name: "经桥创建" } } })}\n`);
+  })();
+  const output: string[] = [];
+  await runMcpServe(["--server", f.parent.origin], { paths: cliPaths, stdin: input, stdout: line => output.push(line) });
+  const messages = output.join("").trim().split("\n").map(line => JSON.parse(line));
+  expect(messages[0].result.serverInfo.name).toBe("voxloom-inbound-mcp");
+  const created = JSON.parse(messages[1].result.content[0].text);
+  expect(created.ref).toBe(`${f.alice.user.userId}/${created.agentId}`);
+  expect(output.join("")).not.toContain(token);
 });

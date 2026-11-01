@@ -1,6 +1,6 @@
 // `voxloom operator ...`: platform-operator commands against a running service, authenticated with a Bearer token
 // (never the `voxloom my` cookie) and gated by an exact Origin.
-import { parseOptions, success, type CliResult } from "../../cli-support.ts";
+import { parseOptions, required, success, type CliResult } from "../../cli-support.ts";
 import type { VoxLoomPaths } from "../../config/paths.ts";
 import { redact } from "../../secrets/credential-store.ts";
 import { OperatorClient, OperatorError, type FetchLike } from "./client.ts";
@@ -12,12 +12,19 @@ import {
 export interface OperatorContext {
   paths: VoxLoomPaths;
   json: boolean;
-  /** Reads all of stdin (for --token-stdin). */
+  /** Reads all of stdin (for --token-stdin / --api-key-stdin / --password-stdin). */
   stdin?: () => Promise<string>;
   fetch?: FetchLike;
+  /** Mutable per-invocation redaction list: secrets read from stdin are appended so no output can echo them. */
+  secrets?: string[];
 }
 
-const USAGE = "用法：voxloom operator login --server URL --token-stdin|status|logout|provisions list|models list|users list|agents list|health";
+const USAGE = [
+  "用法：voxloom operator login --server URL --token-stdin|status|logout",
+  "  provisions list|add-provider|share|set-default-model|clear-default-model|remove-provider",
+  "  models list|users list|enable|disable|reset-password|agents list|health",
+  "[--server URL] [--json]",
+].join(" ");
 
 const READ_PATHS: Record<string, string> = {
   provisions: "/api/admin/v1/provisions",
@@ -29,17 +36,25 @@ const READ_PATHS: Record<string, string> = {
 
 export async function runOperator(args: readonly string[], context: OperatorContext): Promise<CliResult> {
   let secrets: string[] = [];
+  const collected = context.secrets === undefined ? [] : [...context.secrets];
   // `--json` is normally consumed by runCli; direct callers may still pass it through, so honour it here too.
-  const effective = { ...context, json: context.json || args.includes("--json") };
+  const effective = { ...context, json: context.json || args.includes("--json"), secrets: collected };
   try {
     secrets = operatorSessionSecrets(context.paths);
-    return await dispatch(args.filter((token) => token !== "--json"), effective);
+    const result = await dispatch(args.filter((token) => token !== "--json"), effective);
+    return redactResult(result, [...secrets, ...collected]);
   } catch (error) {
-    const redactions = [...secrets, ...operatorSecretsSafe(context.paths)];
+    const redactions = [...secrets, ...collected, ...operatorSecretsSafe(context.paths)];
     if (error instanceof OperatorError) return failure(error, effective.json, redactions);
     const text = String(redact(error instanceof Error ? error.message : String(error), redactions));
     return { code: 2, stdout: "", stderr: effective.json ? JSON.stringify({ code: "invalid_request", message: text }) : text };
   }
+}
+
+function redactResult(result: CliResult, secrets: string[]): CliResult {
+  const known = secrets.filter((secret) => secret !== "");
+  if (known.length === 0) return result;
+  return { ...result, stdout: String(redact(result.stdout, known)), stderr: String(redact(result.stderr, known)) };
 }
 
 function operatorSecretsSafe(paths: VoxLoomPaths): string[] {
@@ -89,7 +104,9 @@ async function dispatch(args: readonly string[], context: OperatorContext): Prom
     if (action !== undefined) throw new Error(USAGE);
     return read("health", server, context);
   }
-  if (group !== undefined && Object.hasOwn(READ_PATHS, group)) {
+  if (group === "provisions") return provisions(action === undefined ? tail : [action, ...tail], server, context);
+  if (group === "users") return users(action === undefined ? tail : [action, ...tail], server, context);
+  if (group === "models" || group === "agents") {
     if (action !== "list" || tail.length > 0) throw new Error(USAGE);
     return read(group, server, context);
   }
@@ -139,6 +156,168 @@ async function logout(args: readonly string[], server: string | undefined, conte
   const session = resolveOperatorSession(context.paths, server);
   deleteOperatorSession(context.paths, session.origin);
   return success(context.json ? { loggedOut: true, origin: session.origin } : `已注销 operator @ ${session.origin}`, context.json);
+}
+
+const DEFAULT_MODEL_PATH = "/api/admin/v1/provisions/default-model";
+
+function optionPresent(args: readonly string[], name: string): boolean {
+  return args.some((token) => token === name || token.startsWith(`${name}=`));
+}
+
+/** Reads a stdin secret and drops only the trailing line break(s), never interior characters. */
+async function readStdinSecret(context: OperatorContext): Promise<string> {
+  const text = await (context.stdin ?? (() => Bun.stdin.text()))();
+  return text.replace(/(?:\r\n|\n|\r)+$/u, "");
+}
+
+function parseList(value: string | undefined): string[] {
+  if (value === undefined) return [];
+  return [...new Set(value.split(",").map((item) => item.trim()).filter((item) => item !== ""))];
+}
+
+function provisionSuccess(verb: string, payload: any, context: OperatorContext): CliResult {
+  const revision = typeof payload?.revision === "number" ? payload.revision : "?";
+  return success(context.json ? payload : `${verb}，revision ${revision}`, context.json);
+}
+
+async function provisions(args: readonly string[], server: string | undefined, context: OperatorContext): Promise<CliResult> {
+  const [action, ...tail] = args;
+  if (action === "list") {
+    if (tail.length > 0) throw new Error(USAGE);
+    return read("provisions", server, context);
+  }
+  if (action === "add-provider") return addProvider(tail, server, context);
+  if (action === "share") return shareProvider(tail, server, context);
+  if (action === "set-default-model") return setDefaultModel(tail, server, context, false);
+  if (action === "clear-default-model") return setDefaultModel(tail, server, context, true);
+  if (action === "remove-provider") return removeProvider(tail, server, context);
+  throw new Error(USAGE);
+}
+
+async function addProvider(args: readonly string[], server: string | undefined, context: OperatorContext): Promise<CliResult> {
+  if (optionPresent(args, "--api-key")) {
+    throw new Error("不接受 --api-key（会泄露到进程列表）；请通过 --api-key-stdin 从标准输入读取");
+  }
+  const options = parseOptions(
+    args,
+    ["--provider", "--label", "--base-url", "--format", "--models", "--shared-models"],
+    ["--api-key-stdin", "--no-share"],
+  );
+  const providerId = required(options, "--provider");
+  const label = required(options, "--label");
+  const baseUrl = required(options, "--base-url");
+  const apiFormat = options.values.get("--format") ?? "openai";
+  if (!["openai", "openai-responses", "anthropic"].includes(apiFormat)) {
+    throw new Error("--format 必须是 openai、openai-responses 或 anthropic");
+  }
+  const models = parseList(options.values.get("--models"));
+  const sharedOption = options.values.get("--shared-models");
+  if (options.flags.has("--no-share") && sharedOption !== undefined) {
+    throw new Error("--no-share 与 --shared-models 不能同时使用");
+  }
+  const sharedModels = options.flags.has("--no-share") ? [] : sharedOption === undefined ? undefined : parseList(sharedOption);
+  let apiKey: string | undefined;
+  if (options.flags.has("--api-key-stdin")) {
+    apiKey = await readStdinSecret(context);
+    if (apiKey === "") throw new Error("API key 不能为空");
+    context.secrets?.push(apiKey);
+  }
+  const payload = await clientFor(context, server).request<any>("POST", "/api/admin/v1/provisions/providers", {
+    body: {
+      providerId, label, baseUrl, apiFormat, models,
+      ...(sharedModels === undefined ? {} : { sharedModels }),
+      ...(apiKey === undefined ? {} : { apiKey }),
+    },
+  });
+  return provisionSuccess(`已添加 provider ${providerId}`, payload, context);
+}
+
+async function shareProvider(args: readonly string[], server: string | undefined, context: OperatorContext): Promise<CliResult> {
+  const options = parseOptions(args, ["--provider", "--models"]);
+  const providerId = required(options, "--provider");
+  const client = clientFor(context, server);
+  const explicit = options.values.get("--models");
+  let models: string[];
+  if (explicit === undefined) {
+    // Omitting --models means sharing every model currently registered on the provider.
+    const current = await client.request<any>("GET", "/api/admin/v1/provisions");
+    const provider = (Array.isArray(current?.providers) ? current.providers : []).find((item: any) => item?.providerId === providerId);
+    if (provider === undefined) throw new Error(`未找到 provider ${providerId}`);
+    models = Array.isArray(provider.models) ? [...provider.models] : [];
+  } else {
+    models = parseList(explicit);
+  }
+  const payload = await client.request<any>("POST",
+    `/api/admin/v1/provisions/providers/${encodeURIComponent(providerId)}/share`, { body: { models } });
+  return provisionSuccess(`已共享 provider ${providerId} 的 ${models.length} 个模型`, payload, context);
+}
+
+async function setDefaultModel(
+  args: readonly string[],
+  server: string | undefined,
+  context: OperatorContext,
+  clear: boolean,
+): Promise<CliResult> {
+  const options = parseOptions(args, clear ? [] : ["--provider", "--model"]);
+  const selection = clear ? null : { providerId: required(options, "--provider"), model: required(options, "--model") };
+  let payload: any;
+  try {
+    payload = await clientFor(context, server).request<any>("POST", DEFAULT_MODEL_PATH, {
+      // Both fields omitted clears the default; the server rejects a half-specified selection.
+      body: selection ?? {},
+    });
+  } catch (error) {
+    // The service has no default-model route yet (its fallback is a plain 404 not_found).
+    // Report that gap explicitly instead of pretending the change landed or writing around the API.
+    if (error instanceof OperatorError && error.status === 404 && error.code === "not_found") {
+      throw new OperatorError(
+        "server_gap",
+        `服务端缺少 default-model 路由（POST ${DEFAULT_MODEL_PATH}），无法${clear ? "清除" : "设置"}平台默认模型；CLI 未伪造成功，请先补齐服务端路由`,
+        404,
+      );
+    }
+    throw error;
+  }
+  return provisionSuccess(clear ? "已清除平台默认模型" : `已设置平台默认模型 ${selection!.providerId}/${selection!.model}`, payload, context);
+}
+
+async function removeProvider(args: readonly string[], server: string | undefined, context: OperatorContext): Promise<CliResult> {
+  const options = parseOptions(args, ["--provider"]);
+  const providerId = required(options, "--provider");
+  const payload = await clientFor(context, server).request<any>("POST",
+    `/api/admin/v1/provisions/providers/${encodeURIComponent(providerId)}/delete`, { body: {} });
+  return provisionSuccess(`已移除 provider ${providerId}`, payload, context);
+}
+
+async function users(args: readonly string[], server: string | undefined, context: OperatorContext): Promise<CliResult> {
+  const [action, ...tail] = args;
+  if (action === "list") {
+    if (tail.length > 0) throw new Error(USAGE);
+    return read("users", server, context);
+  }
+  if (action === "enable" || action === "disable") {
+    const options = parseOptions(tail, ["--user"]);
+    const userId = required(options, "--user");
+    const value = await clientFor(context, server).request<any>("POST",
+      `/api/admin/v1/users/${encodeURIComponent(userId)}/${action}`, { body: {} });
+    if (context.json) return success({ ...(value ?? {}), userId }, true);
+    return success(`已${action === "enable" ? "启用" : "停用"}用户 ${userId}`, false);
+  }
+  if (action === "reset-password") {
+    if (optionPresent(tail, "--password")) {
+      throw new Error("不接受 --password（会泄露到进程列表）；请通过 --password-stdin 从标准输入读取");
+    }
+    const options = parseOptions(tail, ["--user"], ["--password-stdin"]);
+    const userId = required(options, "--user");
+    if (!options.flags.has("--password-stdin")) throw new Error("需要 --password-stdin（从标准输入读取新密码）");
+    const password = await readStdinSecret(context);
+    if (password === "") throw new Error("密码不能为空");
+    if (password.length < 10) throw new Error("密码至少 10 个字符");
+    context.secrets?.push(password);
+    await clientFor(context, server).request("POST", `/api/admin/v1/users/${encodeURIComponent(userId)}/reset-password`, { body: { password } });
+    return success(context.json ? { userId, reset: true } : `已重置用户 ${userId} 的密码`, context.json);
+  }
+  throw new Error(USAGE);
 }
 
 async function read(group: string, server: string | undefined, context: OperatorContext): Promise<CliResult> {

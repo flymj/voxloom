@@ -21,6 +21,7 @@ export type FetchLike = (input: string, init: RequestInit) => Promise<Response>;
 
 export const OPERATOR_TOKEN_INVALID_TEXT = "operator token 已失效或无效，请重新 voxloom operator login";
 export const OPERATOR_FORBIDDEN_TEXT = "权限不足：该操作需要 platform operator 权限";
+export const OPERATOR_CONFLICT_TEXT = "操作冲突：服务端状态已改变，请刷新后重试";
 
 /** Turns a non-2xx response into an OperatorError with the Chinese mapping for the common cases. */
 export async function toOperatorError(response: Response, origin: string): Promise<OperatorError> {
@@ -36,6 +37,9 @@ export async function toOperatorError(response: Response, origin: string): Promi
     return new OperatorError("operator_forbidden", code === "origin_rejected"
       ? `服务拒绝了请求来源：--server 必须与服务的 canonical origin 完全一致（当前使用 ${origin}）`
       : `${OPERATOR_FORBIDDEN_TEXT}（${serverMessage}）`, 403, body);
+  }
+  if (response.status === 409) {
+    return new OperatorError(code === "http_409" ? "operator_conflict" : code, `${OPERATOR_CONFLICT_TEXT}（${serverMessage}）`, 409, body);
   }
   if (code === "origin_rejected") {
     return new OperatorError(code, `服务拒绝了请求来源：--server 必须与服务的 canonical origin 完全一致（当前使用 ${origin}）`, response.status, body);

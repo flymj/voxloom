@@ -638,6 +638,24 @@ test("agent update changes name, model and instructions, honours expectedRevisio
   expect(bothInstructions.code).toBe(2);
 });
 
+test("agent update publishes, disables and deletes only after disabling", async () => {
+  const { my, login, agent } = await cli();
+  await login();
+  const created = await agent("发布助手");
+  const published = JSON.parse((await my([
+    "agent", "update", "--agent", created.agentId, "--access", "public", "--a2a-published", "--json",
+  ])).stdout);
+  expect(published).toMatchObject({ pzoneAccess: "public", a2aPublished: true });
+  const enabledDelete = await my(["agent", "delete", "--agent", created.agentId]);
+  expect(enabledDelete.code).toBe(2);
+  const disabled = JSON.parse((await my(["agent", "update", "--agent", created.agentId, "--disable", "--json"])).stdout);
+  expect(disabled.enabled).toBe(false);
+  const removed = await my(["agent", "delete", "--agent", created.agentId, "--json"]);
+  expect(removed.code).toBe(0);
+  expect(JSON.parse(removed.stdout)).toMatchObject({ deleted: true, agentId: created.agentId });
+  expect((await my(["agent", "list", "--json"])).stdout).not.toContain(created.agentId);
+});
+
 test("task create/list use the personal task routes and surface the generated idempotency key", async () => {
   const { f, my, login, agent } = await cli();
   await login();

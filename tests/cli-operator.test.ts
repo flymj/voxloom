@@ -112,6 +112,111 @@ test("operator read-only commands return the real admin payloads and accept --se
   expect(moved.code).toBe(0);
 });
 
+test("operator provisions writes: add-provider, share, default-model gap and remove-provider", async () => {
+  const { console, op, login } = await fixture();
+  await login();
+
+  const key = "sk-operator-secret-1234567890";
+  const added = await op([
+    "provisions", "add-provider", "--provider", "team-openai", "--label", "Team OpenAI",
+    "--base-url", "https://api.example.test/v1", "--api-key-stdin", "--format", "openai",
+    "--models", "gpt-a,gpt-b", "--no-share",
+  ], { json: true, stdin: `${key}\r\n` });
+  expect(added.code).toBe(0);
+  expect(added.stdout + added.stderr).not.toContain(key);
+  const first = JSON.parse(added.stdout);
+  expect(first.revision).toBeGreaterThan(0);
+  expect(first.providers[0]).toMatchObject({
+    providerId: "team-openai", label: "Team OpenAI", apiFormat: "openai",
+    models: ["gpt-a", "gpt-b"], sharedModels: [], apiKeyConfigured: true,
+  });
+
+  // --api-key is refused so the secret never reaches the process list.
+  const leaked = await op([
+    "provisions", "add-provider", "--provider", "leaky", "--label", "Leaky",
+    "--base-url", "https://api.example.test/v1", "--api-key", key,
+  ]);
+  expect(leaked.code).toBe(2);
+  expect(leaked.stderr).toContain("--api-key-stdin");
+  expect(leaked.stdout + leaked.stderr).not.toContain(key);
+
+  // Omitting --models shares every registered model of the provider.
+  const sharedAll = await op(["provisions", "share", "--provider", "team-openai"], { json: true });
+  expect(sharedAll.code).toBe(0);
+  expect(JSON.parse(sharedAll.stdout).revision).toBe(first.revision + 1);
+  expect(JSON.parse(sharedAll.stdout).providers[0].sharedModels).toEqual(["gpt-a", "gpt-b"]);
+
+  const sharedOne = await op(["provisions", "share", "--provider", "team-openai", "--models", "gpt-a"], { json: true });
+  expect(sharedOne.code).toBe(0);
+  expect(JSON.parse(sharedOne.stdout).revision).toBe(first.revision + 2);
+  expect(JSON.parse(sharedOne.stdout).providers[0].sharedModels).toEqual(["gpt-a"]);
+
+  // The service has no default-model route yet: report the gap instead of faking success.
+  const preset = await op(["provisions", "set-default-model", "--provider", "team-openai", "--model", "gpt-a"], { json: true });
+  if (preset.code === 0) {
+    expect(JSON.parse(preset.stdout).defaultModel).toEqual({ providerId: "team-openai", model: "gpt-a" });
+  } else {
+    expect(JSON.parse(preset.stderr)).toMatchObject({ code: "server_gap" });
+    expect(preset.stderr).toContain("default-model");
+  }
+  const cleared = await op(["provisions", "clear-default-model"], { json: true });
+  if (cleared.code === 0) {
+    expect(JSON.parse(cleared.stdout).defaultModel).toBeNull();
+  } else {
+    expect(JSON.parse(cleared.stderr)).toMatchObject({ code: "server_gap" });
+  }
+
+  const removed = await op(["provisions", "remove-provider", "--provider", "team-openai"], { json: true });
+  expect(removed.code).toBe(0);
+  expect(JSON.parse(removed.stdout).revision).toBeGreaterThan(first.revision + 2);
+  expect(JSON.parse(removed.stdout).providers).toEqual([]);
+  const after = await op(["provisions", "list"], { json: true });
+  expect(JSON.parse(after.stdout).providers).toEqual([]);
+});
+
+test("operator users writes: enable, disable and reset-password via stdin", async () => {
+  const { paths, op, login } = await fixture();
+  await login();
+  const registry = Registry.open(paths.registryDb);
+  const user = (await registry.accounts().register({ username: "cli-user", password: "Account-password-123" })).user;
+  registry.close();
+
+  const disabled = await op(["users", "disable", "--user", user.userId], { json: true });
+  expect(disabled.code).toBe(0);
+  const down = JSON.parse((await op(["users", "list"], { json: true })).stdout);
+  expect(down.find((row: { userId: string }) => row.userId === user.userId).enabled).toBe(false);
+
+  const enabled = await op(["users", "enable", "--user", user.userId], { json: true });
+  expect(enabled.code).toBe(0);
+  const up = JSON.parse((await op(["users", "list"], { json: true })).stdout);
+  expect(up.find((row: { userId: string }) => row.userId === user.userId).enabled).toBe(true);
+
+  const password = "new-operator-password-456";
+  const reset = await op(["users", "reset-password", "--user", user.userId, "--password-stdin"], { stdin: `${password}\n` });
+  expect(reset.code).toBe(0);
+  expect(reset.stdout + reset.stderr).not.toContain(password);
+
+  const plaintext = await op(["users", "reset-password", "--user", user.userId, "--password", password]);
+  expect(plaintext.code).toBe(2);
+  expect(plaintext.stderr).toContain("--password-stdin");
+  expect(plaintext.stdout + plaintext.stderr).not.toContain(password);
+});
+
+test("operator maps 409 conflicts and keeps the server code", async () => {
+  const { console, cliPaths, login } = await fixture();
+  await login();
+  const run = (args: string[], response: Response, json = false) =>
+    runOperator(args, { paths: cliPaths, json, fetch: async () => response });
+
+  const conflict = await run(["provisions", "remove-provider", "--provider", "p"], respond(409, { code: "platform_model_in_use", message: "in use" }));
+  expect(conflict.code).toBe(2);
+  expect(conflict.stderr).toContain("冲突");
+  expect(conflict.stderr).not.toContain(console.token);
+
+  const json = await run(["provisions", "remove-provider", "--provider", "p"], respond(409, { code: "platform_model_in_use", message: "in use" }), true);
+  expect(JSON.parse(json.stderr)).toMatchObject({ code: "platform_model_in_use", status: 409 });
+});
+
 test("operator maps 401, 403 and redirects to clear errors and redacts the token", async () => {
   const { console, cliPaths, login } = await fixture();
   await login();

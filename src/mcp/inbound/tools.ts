@@ -39,9 +39,14 @@ export const MCP_TOOLS: McpToolSpec[] = [
     name: { type: "string", minLength: 1, maxLength: 120 }, model: { type: "string", minLength: 1, maxLength: 200 },
     instructions: { type: "string", minLength: 1, maxLength: 64000 }, idempotencyKey: { type: "string", minLength: 1, maxLength: 200 },
   }, required: ["name"], additionalProperties: false } },
-  { name: "update_agent", description: "Update name/model/instructions with an expected revision. Never retries a conflict.", inputSchema: { type: "object", properties: {
+  { name: "update_agent", description: "Update name/model/instructions/access/publication with an expected revision. Never retries a conflict.", inputSchema: { type: "object", properties: {
     ref: refProperty, expectedRevision: { type: "integer", minimum: 1 }, name: { type: "string", minLength: 1, maxLength: 120 },
     model: { type: "string", minLength: 1, maxLength: 200 }, instructions: { type: "string", minLength: 1, maxLength: 64000 },
+    access: { type: "string", enum: ["off", "registered", "public"] }, a2aPublished: { type: "boolean" },
+    enabled: { type: "boolean", description: "Enable or disable the Agent; send alone, not with other changes." },
+  }, required: ["ref", "expectedRevision"], additionalProperties: false } },
+  { name: "delete_agent", description: "Delete an Agent owned by the principal. expectedRevision is required.", inputSchema: { type: "object", properties: {
+    ref: refProperty, expectedRevision: { type: "integer", minimum: 1 },
   }, required: ["ref", "expectedRevision"], additionalProperties: false } },
   { name: "submit_task", description: "Submit a task to an Agent. idempotencyKey is required.", inputSchema: { type: "object", properties: {
     agent: refProperty, input: { type: "string", minLength: 1, maxLength: 64000 }, idempotencyKey: { type: "string", minLength: 1, maxLength: 200 },
@@ -66,7 +71,7 @@ export const MCP_TOOLS: McpToolSpec[] = [
 ];
 
 /** The tools whose state lives in an account's own Registry and therefore run in that account's worker. */
-export const TENANT_AGENT_TOOLS: ReadonlySet<string> = new Set(["create_agent", "update_agent"]);
+export const TENANT_AGENT_TOOLS: ReadonlySet<string> = new Set(["create_agent", "update_agent", "delete_agent"]);
 
 /** Parses `<owner>/<agent>` (the stable ref) or an explicit `{ownerAccountId, agentId}` selection. */
 export function parseAgentRef(value: unknown): { ownerAccountId: string; agentId: string } | null {
@@ -126,6 +131,12 @@ export function optionalString(value: unknown, name: string, min: number, max: n
 export function requireRevision(value: unknown, name: string): number {
   if (!Number.isSafeInteger(value) || (value as number) < 1) throw new McpToolError("invalid_arguments", `${name} must be a positive integer.`);
   return value as number;
+}
+
+export function optionalBoolean(value: unknown, name: string): boolean | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== "boolean") throw new McpToolError("invalid_arguments", `${name} must be a boolean.`);
+  return value;
 }
 
 export function optionalInteger(value: unknown, name: string, min: number, max: number): number | undefined {

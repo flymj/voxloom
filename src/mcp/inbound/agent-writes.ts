@@ -1,10 +1,10 @@
 import type { AdminService } from "../../admin/admin-service.ts";
-import { AdminRevisionConflictError } from "../../admin/admin-service.ts";
+import { AdminAgentDeleteError, AdminRevisionConflictError } from "../../admin/admin-service.ts";
 import { applyAgentModelDefault } from "../../admin/agent-model-defaults.ts";
 import type { AccountStore } from "../../accounts/store.ts";
 import type { AgentCreateInput } from "../../domain.ts";
 import {
-  agentRef, McpToolError, ok, optionalString, parseAgentRef, requireRevision, requireString, toolError, type McpPrincipal, type ToolOutcome,
+  agentRef, McpToolError, ok, optionalBoolean, optionalString, parseAgentRef, requireRevision, requireString, toolError, type McpPrincipal, type ToolOutcome,
 } from "./tools.ts";
 
 export interface TenantAgentWriteDeps {
@@ -68,17 +68,48 @@ async function executeTenantAgentToolInner(name: string, args: Record<string, un
     const displayName = optionalString(args.name, "name", 1, 120);
     const model = optionalString(args.model, "model", 1, 200);
     const instructions = optionalString(args.instructions, "instructions", 1, 64_000);
-    if (displayName === undefined && model === undefined && instructions === undefined) {
-      throw new McpToolError("invalid_arguments", "At least one of name, model or instructions is required.");
+    const access = optionalString(args.access, "access", 1, 16);
+    if (access !== undefined && !["off", "registered", "public"].includes(access)) {
+      throw new McpToolError("invalid_arguments", "access must be off, registered or public.");
+    }
+    const a2aPublished = optionalBoolean(args.a2aPublished, "a2aPublished");
+    const enabled = optionalBoolean(args.enabled, "enabled");
+    if (displayName === undefined && model === undefined && instructions === undefined && access === undefined && a2aPublished === undefined && enabled === undefined) {
+      throw new McpToolError("invalid_arguments", "At least one of name, model, instructions, access, a2aPublished or enabled is required.");
+    }
+    if (enabled !== undefined && (displayName !== undefined || model !== undefined || instructions !== undefined || access !== undefined || a2aPublished !== undefined)) {
+      throw new McpToolError("invalid_arguments", "enabled is a separate state change; send it alone.");
     }
     try {
+      if (enabled !== undefined) {
+        const toggled = deps.admin.setAgentEnabled(ref.agentId, enabled, expectedRevision);
+        return ok({
+          agentId: toggled.agentId, revision: toggled.revision, ref: agentRef({ ownerAccountId: deps.ownerAccountId, agentId: toggled.agentId }),
+          name: toggled.displayName, enabled: toggled.enabled,
+        });
+      }
       const updated = deps.admin.updateAgent(ref.agentId, expectedRevision, {
-        ...(displayName === undefined ? {} : { displayName }), ...(model === undefined ? {} : { modelId: model }), ...(instructions === undefined ? {} : { instructions }),
+        ...(displayName === undefined ? {} : { displayName }), ...(model === undefined ? {} : { modelId: model }),
+        ...(instructions === undefined ? {} : { instructions }),
+        ...(access === undefined ? {} : { pzoneAccess: access as "off" | "registered" | "public" }),
+        ...(a2aPublished === undefined ? {} : { a2aPublished }),
       });
       return ok({
         agentId: updated.agentId, revision: updated.revision, ref: agentRef({ ownerAccountId: deps.ownerAccountId, agentId: updated.agentId }),
-        name: updated.displayName, modelId: updated.modelId,
+        name: updated.displayName, modelId: updated.modelId, access: updated.pzoneAccess, a2aPublished: updated.a2aPublished,
       });
+    } catch (error) {
+      return tenantError(error);
+    }
+  }
+  if (name === "delete_agent") {
+    const ref = parseAgentRef(args.ref);
+    if (ref === null) throw new McpToolError("invalid_arguments", "ref must be `<ownerAccountId>/<agentId>`.");
+    if (ref.ownerAccountId !== deps.ownerAccountId) return toolError("not_found", "Agent not found or not owned by this principal.");
+    const expectedRevision = requireRevision(args.expectedRevision, "expectedRevision");
+    try {
+      deps.admin.deleteAgent(ref.agentId, expectedRevision);
+      return ok({ deleted: true, agentId: ref.agentId, ref: agentRef(ref) });
     } catch (error) {
       return tenantError(error);
     }
@@ -89,6 +120,11 @@ async function executeTenantAgentToolInner(name: string, args: Record<string, un
 function tenantError(error: unknown): ToolOutcome {
   if (error instanceof McpToolError) return toolError(error.code, error.message);
   if (error instanceof AdminRevisionConflictError) return toolError("revision_conflict", "The Agent changed since expectedRevision.");
+  if (error instanceof AdminAgentDeleteError) {
+    return error.code === "agent_delete_enabled"
+      ? toolError("agent_enabled", "Disable the Agent (update_agent with enabled=false) before deleting it.")
+      : toolError("agent_referenced", "The Agent is still referenced by an installation, team, group grant or schedule.");
+  }
   if (error instanceof Error && /not found/iu.test(error.message)) return toolError("not_found", "Agent not found.");
   return toolError("internal_error", "The Agent operation could not be completed.");
 }

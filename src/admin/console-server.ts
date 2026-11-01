@@ -148,6 +148,7 @@ import {
   readProvisionsStateRoot,
   readSharedProvisionsRoot,
   withChannelProvision,
+  withDefaultModel,
   withProviderProvision,
   withoutChannelProvision,
   withoutProviderProvision,
@@ -2487,6 +2488,30 @@ async function routeRequest(
             code: "invalid_provider",
             message: error instanceof Error ? error.message : String(error),
           },
+        };
+      }
+    });
+    if (!("payload" in result)) return jsonResponse(result.status, result.failure);
+    return jsonResponse(200, { ...presentProvisions(result.payload), modelSync: readPlatformModelSyncStatus(provisionsRoot) });
+  }
+  if (request.method === "POST" && path === "/api/admin/v1/provisions/default-model") {
+    const body = z.object({
+      providerId: z.string().trim().min(1).max(128).optional(),
+      model: z.string().trim().min(1).max(200).optional(),
+    }).strict().parse(await requestBody(request));
+    if ((body.providerId === undefined) !== (body.model === undefined)) {
+      return jsonResponse(400, { code: "invalid_request", message: "providerId and model must be given together, or both omitted to clear." });
+    }
+    const result = await mutateProvisionsRoot(provisionsRoot, (current) => {
+      try {
+        return {
+          status: 200 as const,
+          payload: withDefaultModel(current, body.providerId === undefined ? null : { providerId: body.providerId, model: body.model! }),
+        };
+      } catch (error) {
+        return {
+          status: 400 as const,
+          failure: { code: "invalid_default_model", message: error instanceof Error ? error.message : "The default model is invalid." },
         };
       }
     });

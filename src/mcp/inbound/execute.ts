@@ -37,7 +37,7 @@ function serverInfo(context: InboundToolContext): unknown {
     protocolVersion: "2024-11-05",
     principal: { userId: context.principal.userId, displayName: context.principal.displayName },
     capabilities: {
-      agents: { list: true, get: true, create: true, update: true },
+      agents: { list: true, get: true, create: true, update: true, delete: true },
       tasks: { submit: true, get: true, list: true, events: true, reply: true, cancel: true, approve: true },
       knowledgeBases: { list: true },
       mcpServers: { list: true },

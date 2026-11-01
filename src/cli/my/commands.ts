@@ -446,10 +446,21 @@ async function agent(action: string | undefined, rest: readonly string[], contex
     const row = { ...created, name: created.displayName ?? created.name, defaultModel: model === undefined };
     return success(json ? row : `已创建 Agent ${row.agentId}：${row.name}，模型 ${row.modelId}${row.defaultModel ? "（默认）" : ""}`, json);
   }
+  if (action === "delete") {
+    const options = parseOptions(rest, ["--server", "--agent", "--expected-revision"]);
+    const client = clientFor(context, options);
+    const agentId = required(options, "--agent");
+    const own = await client.request<any[]>("GET", "/api/admin/v1/agents");
+    const current = own.find((item) => item.agentId === agentId);
+    if (current === undefined) throw new Error(`找不到你拥有的 Agent ${agentId}`);
+    const expectedRevision = optionalRevision(options) ?? current.revision;
+    await client.request("DELETE", `/api/admin/v1/agents/${encodeURIComponent(agentId)}`, { body: { expectedRevision } });
+    return success(json ? { deleted: true, agentId } : `已删除 Agent ${agentId}`, json);
+  }
   if (action === "show" || action === "update") {
     const options = action === "show"
       ? parseOptions(rest, ["--server", "--agent"])
-      : parseOptions(rest, ["--server", "--agent", "--ability", "--profile-file", "--expected-revision", "--name", "--model", "--instructions", "--instructions-file"]);
+      : parseOptions(rest, ["--server", "--agent", "--ability", "--profile-file", "--expected-revision", "--name", "--model", "--instructions", "--instructions-file", "--access"], ["--a2a-published", "--no-a2a-published", "--enable", "--disable"]);
     const client = clientFor(context, options);
     const agentId = required(options, "--agent");
     const path = `/api/admin/v1/agents/${encodeURIComponent(agentId)}`;
@@ -466,12 +477,26 @@ async function agent(action: string | undefined, rest: readonly string[], contex
     const name = options.values.get("--name");
     const model = options.values.get("--model");
     const instructions = instructionText(options);
-    if (ability === undefined && profileFile === undefined && name === undefined && model === undefined && instructions === undefined) {
-      throw new Error("至少给出 --name、--model、--instructions、--instructions-file、--ability 或 --profile-file 之一");
+    const access = options.values.get("--access");
+    if (access !== undefined && !["off", "registered", "public"].includes(access)) throw new Error("--access 必须是 off|registered|public");
+    const published = options.flags.has("--a2a-published") ? true : options.flags.has("--no-a2a-published") ? false : undefined;
+    if (published !== undefined && options.flags.has("--a2a-published") && options.flags.has("--no-a2a-published")) throw new Error("--a2a-published 与 --no-a2a-published 只能给一个");
+    const toggle = options.flags.has("--enable") ? "enable" : options.flags.has("--disable") ? "disable" : undefined;
+    if (options.flags.has("--enable") && options.flags.has("--disable")) throw new Error("--enable 与 --disable 只能给一个");
+    if (toggle !== undefined) {
+      if (name !== undefined || model !== undefined || instructions !== undefined || access !== undefined || published !== undefined || ability !== undefined || profileFile !== undefined) {
+        throw new Error("--enable/--disable 必须单独使用");
+      }
+      const expectedRevision = optionalRevision(options) ?? current.revision;
+      const toggled = await client.request<any>("POST", `${path}/${toggle}`, { body: { expectedRevision } });
+      return success(json ? toggled : `已${toggle === "enable" ? "启用" : "停用"} Agent ${agentId}，版本 ${toggled.revision}`, json);
+    }
+    if (ability === undefined && profileFile === undefined && name === undefined && model === undefined && instructions === undefined && access === undefined && published === undefined) {
+      throw new Error("至少给出 --name、--model、--instructions、--instructions-file、--access、--a2a-published/--no-a2a-published、--ability 或 --profile-file 之一");
     }
     if (ability !== undefined || profileFile !== undefined) {
       if ((ability === undefined) === (profileFile === undefined)) throw new Error("需要且只能给出 --ability 或 --profile-file 之一");
-      if (name !== undefined || model !== undefined || instructions !== undefined) throw new Error("--ability/--profile-file 不能与 --name/--model/--instructions 同时使用");
+      if (name !== undefined || model !== undefined || instructions !== undefined || access !== undefined || published !== undefined) throw new Error("--ability/--profile-file 不能与其他配置选项同时使用");
       const overlay = ability !== undefined ? { intro: ability } : JSON.parse(readFileSync(profileFile!, "utf8")) as Record<string, unknown>;
       // serviceProfile is strict with all five fields, so merge over the current one.
       const serviceProfile = { ...(current.serviceProfile ?? { portrait: "robot", specialty: "", tagline: "", intro: "", example: "" }), ...overlay };
@@ -487,11 +512,13 @@ async function agent(action: string | undefined, rest: readonly string[], contex
         ...(name === undefined ? {} : { displayName: name }),
         ...(model === undefined ? {} : { modelId: model }),
         ...(instructions === undefined ? {} : { instructions }),
+        ...(access === undefined ? {} : { pzoneAccess: access }),
+        ...(published === undefined ? {} : { a2aPublished: published }),
       },
     });
     return success(json ? updated : `已更新 Agent ${agentId}，版本 ${updated.revision}`, json);
   }
-  throw new Error("用法：voxloom my agent list|create --name NAME [--model MODEL] [--instructions TEXT|--instructions-file FILE]|show --agent ID|update --agent ID [--name NAME] [--model MODEL] [--instructions TEXT|--instructions-file FILE] [--expected-revision N]");
+  throw new Error("用法：voxloom my agent list|create --name NAME [--model MODEL] [--instructions TEXT|--instructions-file FILE]|show --agent ID|update --agent ID [--name NAME] [--model MODEL] [--instructions TEXT|--instructions-file FILE] [--access off|registered|public] [--a2a-published|--no-a2a-published] [--enable|--disable] [--expected-revision N]|delete --agent ID [--expected-revision N]");
 }
 
 // ---------- capability shares ----------
