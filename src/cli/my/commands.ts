@@ -89,10 +89,11 @@ async function dispatch(args: readonly string[], context: MyContext): Promise<Cl
   if (group === "agent") return agent(action, rest, context);
   if (group === "models" || group === "model") return models(action, rest, context);
   if (group === "task") return task(action, rest, context);
+  if (group === "loop") return loops(action, rest, context);
   if (group === "capability-shares") return capabilityShares(action, rest, context);
   if (group === "grants") return grants(action, rest, context);
   if (group === "skill-library") return skillLibrary(action, rest, context);
-  throw new Error("用法：voxloom my login|status|logout|team|agent|task|capability-shares|grants|skill-library ...");
+  throw new Error("用法：voxloom my login|status|logout|team|agent|task|loop|capability-shares|grants|skill-library ...");
 }
 
 function rejectPassword(args: readonly string[]): void {
@@ -756,6 +757,28 @@ function taskInput(options: ParsedOptions): string {
   if (file !== undefined) return readFileSync(file, "utf8");
   if (inline !== undefined) return inline;
   throw new Error("需要 --input 或 --input-file");
+}
+
+async function loops(action: string | undefined, rest: readonly string[], context: MyContext): Promise<CliResult> {
+  const json = context.json;
+  if (action === "list") {
+    const options = parseOptions(rest, ["--server"]);
+    const value = await clientFor(context, options).request<any>("GET", "/api/auth/v1/personal-loops");
+    const rows: any[] = Array.isArray(value?.loops) ? value.loops : [];
+    if (json) return success(value, true);
+    if (rows.length === 0) return success("没有连续任务", false);
+    return success(rows.map((row) => `${row.loopId}  ${row.status}  版本 ${row.revision}  ${row.goal}`).join("\n"), false);
+  }
+  if (action === "pause" || action === "resume" || action === "stop") {
+    const options = parseOptions(rest, ["--server", "--loop", "--expected-revision"]);
+    const loopId = required(options, "--loop");
+    const expectedRevision = positiveInt(options, "--expected-revision");
+    if (expectedRevision === undefined) throw new Error("--expected-revision 必须是正整数");
+    const value = await clientFor(context, options).request<any>("POST", `/api/auth/v1/personal-loops/${encodeURIComponent(loopId)}/${action}`, { body: { expectedRevision } });
+    const text = action === "pause" ? "已请求暂停" : action === "resume" ? "已恢复" : "已停止";
+    return success(json ? value : `${text}连续任务 ${value.loopId}，状态 ${value.status}，版本 ${value.revision}`, json);
+  }
+  throw new Error("用法：voxloom my loop list|pause|resume|stop --loop ID --expected-revision N");
 }
 
 async function taskCreate(rest: readonly string[], context: MyContext): Promise<CliResult> {

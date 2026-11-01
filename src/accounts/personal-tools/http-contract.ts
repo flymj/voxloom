@@ -221,6 +221,10 @@ export interface PersonalHttpService {
   /** Owner-only: what of a private channel task's result may still be published, and the digest of the exact text the server holds. */
   channelPublishState(userId: string, taskId: string): Promise<PersonalPublishStateView>;
   /** Global agent_call limits, the hard ceilings and the member cap, for the team editor. Absent in fakes; the route then answers 503. */
+  /** Continuous tasks attributed to the caller's own source; absent in fakes, the route then answers 503. */
+  listLoops?(userId: string): Array<Record<string, unknown>>;
+  /** Pause/resume/stop one attributed continuous task. Absent in fakes: 503. */
+  controlLoop?(userId: string, loopId: string, expectedRevision: number, action: "pause" | "resume" | "stop"): Promise<Record<string, unknown>>;
   teamLimits?(): PersonalTeamLimits;
   /** Pre-flight check of one of the caller's teams (fresh read). NOT_FOUND for a team the caller does not own. Absent in fakes: 503. */
   checkTeam?(userId: string, teamId: string): Promise<TeamCheckResult>;

@@ -83,6 +83,12 @@ async function fixture() {
     collaboration: async (...args) => record("collaboration" as keyof PersonalHttpService, args, { calls: [], messages: [], artifacts: [], evidence: [] }),
     artifactDownload: async (...args) => record("artifactDownload" as keyof PersonalHttpService, args, { name: "报告 v1.md", mediaType: "text/markdown", bytes: new TextEncoder().encode("# body") }),
     teamLimits: () => { calls.push({ method: "teamLimits", args: [] }); return { maxChildrenPerTask: 6, maxDepth: 2, maxMembers: 12, ceilings: { maxChildrenPerTask: 12, maxDepth: 4 } }; },
+    listLoops: (userId) => { calls.push({ method: "listLoops" as keyof PersonalHttpService, args: [userId] });
+      return [{ loopId: otherId, goal: "Watch", status: "waiting", revision: 1, nextWakeAt: null, summary: "", updatedAt: 100, resources: [] }]; },
+    controlLoop: async (...args) => record("controlLoop" as keyof PersonalHttpService, args, {
+      loopId: otherId, goal: "Watch", status: args[3] === "pause" ? "paused" : args[3] === "resume" ? "waiting" : "stopped",
+      revision: Number(args[2]) + 1, nextWakeAt: null, summary: "", updatedAt: 200, resources: [],
+    }),
     checkTeam: async (...args) => {
       if (args[1] === otherId) throw new PersonalControlError("NOT_FOUND", "SECRET-DETAIL");
       return record("checkTeam", args, { revision: 2, status: "ready" as const, blocking: [],
@@ -966,6 +972,22 @@ async function scheduleFixture(authorizeAction?: Parameters<typeof createSchedul
   const close = () => { control.close(); scheduleRm(dir, { recursive: true, force: true }); };
   return { ...f, http, store, created, close, ownerAccountId };
 }
+test("loops: list and actions are authenticated, UUID-checked and revision-bound", async () => {
+  const f = await fixture();
+  const loops = root + "personal-loops";
+  expect((await response(f.http, request(null, loops))).status).toBe(401);
+  const listed = await response(f.http, request(f.alice, loops));
+  expect(listed.status).toBe(200);
+  expect(await listed.json()).toMatchObject({ loops: [{ loopId: otherId, status: "waiting", revision: 1 }] });
+  expect((await response(f.http, request(f.alice, `${loops}/not-a-uuid/pause`, "POST", { expectedRevision: 1 }))).status).toBe(400);
+  expect((await response(f.http, request(f.alice, `${loops}/${otherId}/pause`, "POST", { expectedRevision: 0 }))).status).toBe(400);
+  expect((await response(f.http, request(f.alice, `${loops}/${otherId}/pause`, "POST", { expectedRevision: 1, action: "resume" }))).status).toBe(400);
+  const paused = await response(f.http, request(f.alice, `${loops}/${otherId}/pause`, "POST", { expectedRevision: 1 }));
+  expect(paused.status).toBe(200);
+  expect(await paused.json()).toMatchObject({ loopId: otherId, status: "paused", revision: 2 });
+  expect(f.calls.at(-1)).toEqual({ method: "controlLoop", args: [f.alice.user.userId, otherId, 1, "pause"] });
+});
+
 test("schedules: list returns the caller's schedules with the Agent name resolved through the directory; foreign users see none", async () => {
   const f = await scheduleFixture();
   try {

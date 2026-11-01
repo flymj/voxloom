@@ -30,6 +30,7 @@ const MODELS = "/api/auth/v1/models";
 const AGENT_GRANTS = "/api/auth/v1/agent-grants";
 const SCHEDULES = "/api/auth/v1/personal-schedules";
 const TEAMS = "/api/auth/v1/teams";
+const LOOPS = "/api/auth/v1/personal-loops";
 const EVENTS_MAX_LIMIT = 200;
 const EVENTS_DEFAULT_LIMIT = 50;
 const HEADERS = { "cache-control": "no-store", "x-content-type-options": "nosniff", "referrer-policy": "no-referrer" };
@@ -130,6 +131,14 @@ export interface PersonalRunEventsPort {
   approvalActive(taskId: string): boolean;
 }
 
+const personalLoopViewSchema = z.object({
+  loopId: z.string().min(1), goal: z.string(), status: z.string(), revision: z.number().int().positive(),
+  nextWakeAt: z.number().int().nullable(), summary: z.string(), updatedAt: z.number().int(),
+  checkpoint: z.string().optional(), lastError: z.string().optional(), resources: z.array(z.string()),
+}).strict();
+const personalLoopsSchema = z.object({ loops: z.array(personalLoopViewSchema).max(50) }).strict();
+const loopActionBodySchema = z.object({ expectedRevision: z.number().int().positive() }).strict();
+
 type Route =
   | PluginRoute
   | TwinInstancesRoute
@@ -142,6 +151,8 @@ type Route =
   | { kind: "agentEntries" }
   | { kind: "agentEntry"; agentId: string }
   | { kind: "teamLimits" }
+  | { kind: "loops" }
+  | { kind: "loopAction"; id: string; action: "pause" | "resume" | "stop" }
   | { kind: "teamCheck" | "teamPreview"; id: string }
   | { kind: "scheduleAction"; id: string; action: "pause" | "resume" | "delete" }
   | { kind: "authorize" | "check" | "revoke"; provider: PersonalProvider }
@@ -179,6 +190,9 @@ function route(path: string, method: string): Route {
   const agentEntry = /^\/api\/auth\/v1\/agent-entries\/([^/]+)$/.exec(path);
   if (agentEntry && (method === "PUT" || method === "DELETE")) return { kind: "agentEntry", agentId: input(personalUuidSchema, agentEntry[1]) };
   if (path === MODELS && method === "GET") return { kind: "models" };
+  if (path === LOOPS && method === "GET") return { kind: "loops" };
+  const loopAction = /^\/api\/auth\/v1\/personal-loops\/([^/]+)\/(pause|resume|stop)$/.exec(path);
+  if (loopAction && method === "POST") return { kind: "loopAction", id: input(personalUuidSchema, loopAction[1]), action: loopAction[2] as "pause" | "resume" | "stop" };
   if (path === SCHEDULES && method === "POST") return { kind: "scheduleCreate" };
   if (path === SCHEDULES && method === "GET") return { kind: "schedules" };
   if (path === AGENT_GRANTS && method === "GET") return { kind: "agentGrantsQuery" };
@@ -514,7 +528,7 @@ export class PersonalHttp {
 
   async handle(request: Request): Promise<Response | null> {
     const url = new URL(request.url);
-    if (![...PLUGIN_HTTP_PREFIXES, ACCOUNTS, SESSIONS, TASKS, AGENTS, AGENT_ENTRIES, MODELS, AGENT_GRANTS, SCHEDULES, TEAMS, TWIN, TWIN_INSTANCES_PREFIX].some(prefix => url.pathname === prefix || url.pathname.startsWith(prefix + "/"))) return null;
+    if (![...PLUGIN_HTTP_PREFIXES, ACCOUNTS, SESSIONS, TASKS, AGENTS, AGENT_ENTRIES, MODELS, AGENT_GRANTS, SCHEDULES, TEAMS, LOOPS, TWIN, TWIN_INSTANCES_PREFIX].some(prefix => url.pathname === prefix || url.pathname.startsWith(prefix + "/"))) return null;
     try {
       const selected = route(url.pathname, request.method);
       const userId = this.#user(request); // Authenticate before acquiring/reading any body stream.
@@ -613,6 +627,17 @@ export class PersonalHttp {
           if (unpublish === undefined) return fail("unavailable");
           const deleteBody = input(z.object({ expectedRevision: z.number().int().positive() }).strict(), body);
           return await reply(async () => unpublish(userId, selected.agentId, deleteBody.expectedRevision), mcpEntryViewSchema);
+        }
+        case "loops": {
+          const list = this.service.listLoops?.bind(this.service);
+          if (list === undefined) return fail("unavailable");
+          return await reply(async () => ({ loops: list(userId) }), personalLoopsSchema);
+        }
+        case "loopAction": {
+          const control = this.service.controlLoop?.bind(this.service);
+          if (control === undefined) return fail("unavailable");
+          const data = input(loopActionBodySchema, body);
+          return await reply(() => control(userId, selected.id, data.expectedRevision, selected.action), personalLoopViewSchema);
         }
         case "teamLimits": {
           const read = this.service.teamLimits?.bind(this.service);
