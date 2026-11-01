@@ -132,6 +132,13 @@ export const MCP_TOOLS: McpToolSpec[] = [
   { name: "task_events", description: "Read a task's run events after a cursor.", inputSchema: { type: "object", properties: {
     taskId: taskIdProperty, after: { type: "integer", minimum: 0 }, limit: { type: "integer", minimum: 1, maximum: 500 },
   }, required: ["taskId"], additionalProperties: false } },
+  { name: "list_task_artifacts", description: "Read-only artifact metadata for one task the principal owns or is assigned; no bytes are returned.", inputSchema: { type: "object", properties: {
+    taskId: taskIdProperty,
+  }, required: ["taskId"], additionalProperties: false } },
+  { name: "get_task_artifact", description: "Download one task artifact revision up to 1 MiB. Text and JSON are returned as utf8, other media types as base64.", inputSchema: { type: "object", properties: {
+    taskId: taskIdProperty,
+    revisionId: { type: "string", minLength: 1, maxLength: 128 },
+  }, required: ["taskId", "revisionId"], additionalProperties: false } },
   { name: "reply_task", description: "Answer a task parked on a question. expectedRevision is required.", inputSchema: { type: "object", properties: {
     taskId: taskIdProperty, expectedRevision: { type: "integer", minimum: 1 }, message: { type: "string", minLength: 1, maxLength: 4000 },
   }, required: ["taskId", "expectedRevision", "message"], additionalProperties: false } },

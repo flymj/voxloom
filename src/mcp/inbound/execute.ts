@@ -250,6 +250,32 @@ export async function executeInboundTool(name: string, args: Record<string, unkn
         const page = service.taskEventsPage(principal.userId, taskId, after, limit);
         return ok({ events: page.events, next: page.next, expired: page.expired });
       }
+      case "list_task_artifacts": {
+        const taskId = requireString(args.taskId, "taskId", 1, 128);
+        const detail = await service.collaboration(principal.userId, taskId);
+        return ok({ taskId, artifacts: detail.artifacts.map(artifact => ({
+          artifactId: artifact.artifactId, revisionId: artifact.revisionId, kind: artifact.kind, name: artifact.name,
+          description: artifact.description, mediaType: artifact.mediaType, sizeBytes: artifact.sizeBytes, state: artifact.state,
+          origin: artifact.origin, createdAt: artifact.createdAt,
+        })) });
+      }
+      case "get_task_artifact": {
+        const taskId = requireString(args.taskId, "taskId", 1, 128);
+        const revisionId = requireString(args.revisionId, "revisionId", 1, 128);
+        const file = await service.artifactDownload(principal.userId, taskId, revisionId);
+        if (file.bytes.byteLength > 1_048_576) return toolError("payload_too_large", "The artifact is larger than the 1 MiB MCP transfer limit.");
+        const textLike = /^(?:text\/|application\/(?:json|xml))/u.test(file.mediaType);
+        let encoding: "utf8" | "base64" = "base64";
+        let content: string;
+        try {
+          content = textLike ? new TextDecoder("utf-8", { fatal: true }).decode(file.bytes) : Buffer.from(file.bytes).toString("base64");
+          if (textLike) encoding = "utf8";
+        } catch {
+          content = Buffer.from(file.bytes).toString("base64");
+          encoding = "base64";
+        }
+        return ok({ taskId, revisionId, name: file.name, mediaType: file.mediaType, sizeBytes: file.bytes.byteLength, encoding, content });
+      }
       case "reply_task": {
         const taskId = requireString(args.taskId, "taskId", 1, 128);
         const expectedRevision = requireRevision(args.expectedRevision, "expectedRevision");

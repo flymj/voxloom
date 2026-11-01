@@ -174,7 +174,7 @@ test("MCP endpoint rejects missing/chat tokens and serves initialize, notificati
   const names = listed.body.result.tools.map((tool: { name: string }) => tool.name);
   expect(names).toEqual(expect.arrayContaining([
     "server_info", "list_agents", "get_agent", "create_agent", "update_agent",
-    "submit_task", "get_task", "list_tasks", "task_events", "reply_task", "cancel_task", "approve_task",
+    "submit_task", "get_task", "list_tasks", "task_events", "list_task_artifacts", "get_task_artifact", "reply_task", "cancel_task", "approve_task",
     "list_teams", "list_loops", "control_loop", "list_knowledge_bases", "list_mcp_servers", "test_mcp_server",
   ]));
   const raw = JSON.stringify(listed.body);
