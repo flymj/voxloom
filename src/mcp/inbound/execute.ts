@@ -340,6 +340,20 @@ export async function executeInboundTool(name: string, args: Record<string, unkn
         const serverId = requireString(args.serverId, "serverId", 1, 128);
         return ok(await service.testMcpServer(principal.userId, serverId));
       }
+      case "add_mcp_server": {
+        if (principal.guest === true) return toolError("scope_required", "Adding an MCP server requires a management-preset credential.");
+        const serverId = requireString(args.serverId, "serverId", 1, 128);
+        const label = requireString(args.label, "label", 1, 200);
+        const url = requireString(args.url, "url", 1, 2048);
+        service.addMcpServer(principal.userId, { serverId, label, url });
+        return ok({ serverId, label, readOnly: true });
+      }
+      case "remove_mcp_server": {
+        if (principal.guest === true) return toolError("scope_required", "Removing an MCP server requires a management-preset credential.");
+        const serverId = requireString(args.serverId, "serverId", 1, 128);
+        service.removeMcpServer(principal.userId, serverId);
+        return ok({ serverId, removed: true });
+      }
       case "list_mcp_servers": {
         if (context.settingsPaths === undefined) return toolError("auth_required", "MCP servers require a personal mcp-scoped token.");
         const servers = readSettings(context.settingsPaths).mcpServers

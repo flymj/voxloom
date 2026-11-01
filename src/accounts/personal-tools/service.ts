@@ -1,10 +1,12 @@
 import { OwnerMessageHost } from "./owner-message.ts";
 import { loopConversationKey } from "../../loops/channel-steering.ts";
+import { createLoopExecutionPort, loopView } from "../../loops/execution-port.ts";
 import { allowsTrustedTwinHostExecution } from "./digital-twin/execution-policy.ts";
 import { TwinAdmissionInvalidError } from "./digital-twin/admission.ts";
 import { TwinHost } from "./digital-twin/composition.ts";
 import { TwinResourceAuthority } from "./digital-twin/resource-authority.ts";
-import { createLoopExecutionPort, loopView } from "../../loops/execution-port.ts";
+import { addMcpServer as addScopedMcpServer, removeMcpServer as removeScopedMcpServer } from "../../mcp/servers.ts";
+import { CredentialStore } from "../../secrets/credential-store.ts";
 import type { PublicConversation } from "./channel-public-context.ts";
 import { personalWorkspaceScope } from "./workspace-scope.ts";
 import type { ScheduleConversationDelivery, ScheduleOrigin } from "./schedule-conversation.ts";
@@ -1433,6 +1435,39 @@ export class PersonalToolsService implements PersonalHttpService {
       if (error instanceof Error && error.message === "revision_conflict") throw new PersonalControlError("CONFLICT", "The entry changed.");
       throw new PersonalControlError("NOT_FOUND", "MCP entry not found.");
     }
+  }
+
+  /** Add one unauthenticated, read-only streamable-HTTP MCP server in the caller's own scope. */
+  addMcpServer(userId: string, input: { serverId: string; label: string; url: string }): void {
+    guarded(() => this.#store.accounts(userId));
+    const paths = this.#execution?.paths ?? null;
+    if (paths === null) throw new PersonalControlError("UNAVAILABLE", "MCP configuration is unavailable.");
+    let url: URL;
+    try { url = new URL(input.url); } catch { throw new PersonalControlError("INVALID_INPUT", "MCP server URL is invalid."); }
+    const loopback = new Set(["127.0.0.1", "localhost", "[::1]", "::1"]);
+    if ((url.protocol !== "https:" && !(url.protocol === "http:" && loopback.has(url.hostname.toLowerCase())))
+      || url.username !== "" || url.password !== "" || url.hash !== "") {
+      throw new PersonalControlError("INVALID_INPUT", "Remote MCP servers require https; http is allowed only on loopback.");
+    }
+    const tenant = prepareAccountTenant(paths, userId).paths;
+    try {
+      addScopedMcpServer(tenant, CredentialStore.open(tenant.credentialsFile), {
+        serverId: input.serverId, label: input.label, url: input.url, auth: { kind: "none" }, readOnly: true,
+      });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "MCP server could not be added.";
+      throw new PersonalControlError(/already exists/iu.test(message) ? "CONFLICT" : "INVALID_INPUT", message);
+    }
+  }
+
+  /** Remove one MCP server from the caller's own scope; narrowing never needs a second confirmation. */
+  removeMcpServer(userId: string, serverId: string): void {
+    guarded(() => this.#store.accounts(userId));
+    const paths = this.#execution?.paths ?? null;
+    if (paths === null) throw new PersonalControlError("UNAVAILABLE", "MCP configuration is unavailable.");
+    const tenant = prepareAccountTenant(paths, userId).paths;
+    try { removeScopedMcpServer(tenant, CredentialStore.open(tenant.credentialsFile), serverId); }
+    catch { throw new PersonalControlError("NOT_FOUND", "MCP server is not configured."); }
   }
 
   /** The caller's configured non-KnowLoom MCP servers (ids and labels only, never endpoints or credentials). */

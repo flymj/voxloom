@@ -200,6 +200,18 @@ test("continuous tasks are listed and controlled only through their own source p
   expect(stopped).toMatchObject({ status: "stopped" });
 });
 
+test("read-only MCP servers can be added and removed in the caller's own scope", async () => {
+  const f = await fixture();
+  const codeOf = (fn: () => void): unknown => { try { fn(); return null; } catch (error) { return (error as { code?: unknown }).code; } };
+  f.service.addMcpServer(PLATFORM_OWNER_ACCOUNT_ID, { serverId: "gitlab", label: "GitLab", url: "https://mcp.example.test/mcp" });
+  expect(f.service.listMcpServers(PLATFORM_OWNER_ACCOUNT_ID)).toContainEqual({ serverId: "gitlab", label: "GitLab", readOnly: true });
+  expect(codeOf(() => f.service.addMcpServer(PLATFORM_OWNER_ACCOUNT_ID, { serverId: "gitlab", label: "Again", url: "https://mcp.example.test/mcp" }))).toBe("CONFLICT");
+  expect(codeOf(() => f.service.addMcpServer(PLATFORM_OWNER_ACCOUNT_ID, { serverId: "plain", label: "Plain", url: "http://example.test/mcp" }))).toBe("INVALID_INPUT");
+  f.service.removeMcpServer(PLATFORM_OWNER_ACCOUNT_ID, "gitlab");
+  expect(f.service.listMcpServers(PLATFORM_OWNER_ACCOUNT_ID)).toEqual([]);
+  expect(codeOf(() => f.service.removeMcpServer(PLATFORM_OWNER_ACCOUNT_ID, "gitlab"))).toBe("NOT_FOUND");
+});
+
 test("an entry with audience granted still requires an existing Agent grant", async () => {
   const f = await fixture();
   const entry = await f.service.publishMcpEntry(PLATFORM_OWNER_ACCOUNT_ID, {

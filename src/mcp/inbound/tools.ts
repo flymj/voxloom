@@ -151,6 +151,14 @@ export const MCP_TOOLS: McpToolSpec[] = [
   { name: "test_mcp_server", description: "Read-only readiness check for one configured MCP server: reachability and the tool levels publish_agent can declare. Never returns URLs or credentials.", inputSchema: { type: "object", properties: {
     serverId: { type: "string", minLength: 1, maxLength: 128 },
   }, required: ["serverId"], additionalProperties: false } },
+  { name: "add_mcp_server", description: "Add one unauthenticated, read-only streamable-HTTP MCP server to the principal's scope. Use the CLI for bearer/OAuth or write access. Management preset only.", inputSchema: { type: "object", properties: {
+    serverId: { type: "string", minLength: 1, maxLength: 128 },
+    label: { type: "string", minLength: 1, maxLength: 200 },
+    url: { type: "string", minLength: 1, maxLength: 2048 },
+  }, required: ["serverId", "label", "url"], additionalProperties: false } },
+  { name: "remove_mcp_server", description: "Remove one MCP server from the principal's scope. Narrowing is direct; management preset only.", inputSchema: { type: "object", properties: {
+    serverId: { type: "string", minLength: 1, maxLength: 128 },
+  }, required: ["serverId"], additionalProperties: false } },
   { name: "list_knowledge_bases", description: "Knowledge sources and bases currently visible to the principal, with their queryable refs.", inputSchema: { type: "object", properties: {}, additionalProperties: false } },
   { name: "query_knowledge", description: "Query one already-visible knowledge base with the principal's authorized source.", inputSchema: { type: "object", properties: {
     ref: { type: "string", minLength: 1, maxLength: 512 }, question: { type: "string", minLength: 1, maxLength: 8000 },
@@ -164,6 +172,7 @@ export const TENANT_AGENT_TOOLS: ReadonlySet<string> = new Set(["create_agent", 
 /** A usage preset may execute and manage its own tasks, but never alter persistent definitions or publications. */
 export const MANAGEMENT_MCP_TOOLS: ReadonlySet<string> = new Set([
   "create_agent", "update_agent", "delete_agent", "publish_agent", "unpublish_agent",
+  "add_mcp_server", "remove_mcp_server",
 ]);
 
 /** Parses `<owner>/<agent>` (the stable ref) or an explicit `{ownerAccountId, agentId}` selection. */

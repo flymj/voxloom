@@ -175,7 +175,7 @@ test("MCP endpoint rejects missing/chat tokens and serves initialize, notificati
   expect(names).toEqual(expect.arrayContaining([
     "server_info", "list_agents", "get_agent", "create_agent", "update_agent",
     "submit_task", "get_task", "list_tasks", "task_events", "list_task_artifacts", "get_task_artifact", "reply_task", "cancel_task", "approve_task",
-    "list_teams", "list_loops", "control_loop", "list_knowledge_bases", "list_mcp_servers", "test_mcp_server",
+    "list_teams", "list_loops", "control_loop", "list_knowledge_bases", "list_mcp_servers", "test_mcp_server", "add_mcp_server", "remove_mcp_server",
   ]));
   const raw = JSON.stringify(listed.body);
   for (const secret of [f.paths.root, f.root, aliceToken, "vlu_"]) expect(raw).not.toContain(secret);
@@ -583,6 +583,26 @@ test("a group grant lets another account run the owner's Agent as its own task",
   const foreign = await f.call(aliceToken, "get_task", { taskId: submitted.payload.taskId });
   expect(foreign.isError).toBe(true);
   expect(foreign.payload.code).toBe("not_found");
+});
+
+test("management MCP tokens add and remove a read-only server while the usage preset is refused", async () => {
+  const f = await fixture();
+  const management = await f.mcpToken(f.alice);
+  const added = await f.call(management, "add_mcp_server", { serverId: "gitlab", label: "GitLab", url: "https://mcp.example.test/mcp" });
+  expect(added.isError).toBe(false);
+  expect(added.payload).toMatchObject({ serverId: "gitlab", label: "GitLab", readOnly: true });
+  const listed = await f.call(management, "list_mcp_servers", {});
+  expect(listed.payload.servers).toContainEqual({ serverId: "gitlab", label: "GitLab", readOnly: true });
+  const removed = await f.call(management, "remove_mcp_server", { serverId: "gitlab" });
+  expect(removed.isError).toBe(false);
+  expect((await f.call(management, "list_mcp_servers", {})).payload.servers).toEqual([]);
+
+  const issued = await f.cookieCall(f.alice, "/api/auth/v1/tokens", "POST", { scope: "mcp", preset: "usage" });
+  expect(issued.status).toBe(201);
+  const usage = (await issued.json() as { token: string }).token;
+  const refused = await f.call(usage, "add_mcp_server", { serverId: "other", label: "Other", url: "https://mcp.example.test/mcp" });
+  expect(refused.isError).toBe(true);
+  expect(refused.payload.code).toBe("scope_required");
 });
 
 test("no token discovers published Agents but cannot submit work", async () => {
