@@ -45,19 +45,33 @@ test("voxloom login stores the session and the MCP credential in one profile", a
   expect(readMcpSession(p, ORIGIN)).toMatchObject({ token: MCP_TOKEN, tokenId: "t1", accountId: "user-1" });
   expect(result.stdout + result.stderr).not.toContain(MCP_TOKEN);
 
-  // Logout revokes the server-side MCP token by id and removes the shared profile.
-  const revoked: string[] = [];
+  // Logout revokes the server-side MCP token by id BEFORE destroying the cookie session.
+  const order: string[] = [];
   const logoutFetch = async (input: string, init: RequestInit) => {
     const path = new URL(input).pathname;
+    order.push(`${String(init.method)} ${path}`);
     if (path === "/api/auth/v1/logout") return new Response(null, { status: 204 });
-    if (path.startsWith("/api/auth/v1/tokens/")) { revoked.push(path); return new Response(null, { status: 204 }); }
+    if (path.startsWith("/api/auth/v1/tokens/")) return new Response(null, { status: 204 });
     return Response.json({ code: "not_found" }, { status: 404 });
   };
   const { runMy } = await import("../src/cli/my/commands.ts");
   const loggedOut = await runMy(["logout", "--server", ORIGIN], { paths: p, json: true, fetch: logoutFetch as never });
   expect(loggedOut.code).toBe(0);
-  expect(revoked).toEqual(["/api/auth/v1/tokens/t1"]);
+  expect(order).toEqual(["DELETE /api/auth/v1/tokens/t1", "POST /api/auth/v1/logout"]);
   expect(readMcpSession(p, ORIGIN)).toBeNull();
+
+  // A failed revocation keeps both local credentials instead of claiming success.
+  await runLogin(["--server", ORIGIN, "--username", "alice", "--password-stdin"], {
+    paths: p, json: true, stdin: async () => "Account-password-123\n", fetch: fetchImpl as never,
+  });
+  const failingFetch = async (input: string, init: RequestInit) => {
+    if (new URL(input).pathname.startsWith("/api/auth/v1/tokens/")) return Response.json({ code: "unavailable" }, { status: 503 });
+    return new Response(null, { status: 204 });
+  };
+  const failed = await runMy(["logout", "--server", ORIGIN], { paths: p, json: true, fetch: failingFetch as never });
+  expect(failed.code).toBe(1);
+  expect(failed.stderr).toContain("MCP 凭据吊销失败");
+  expect(readMcpSession(p, ORIGIN)).not.toBeNull();
 });
 
 test("voxloom mcp serve forwards with the saved profile and never prints it", async () => {

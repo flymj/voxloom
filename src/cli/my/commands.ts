@@ -178,6 +178,21 @@ function existsCredentials(context: MyContext): boolean {
 async function logout(args: string[], context: MyContext): Promise<CliResult> {
   const options = parseOptions(args, ["--server"]);
   const session = resolveSession(context.paths, options.values.get("--server"));
+  const { readMcpSession, deleteMcpSession } = await import("../mcp-bridge/session.ts");
+  const mcp = readMcpSession(context.paths, session.origin);
+  // The MCP credential must be revoked while the cookie can still authenticate; logout destroys the session.
+  if (mcp?.tokenId !== undefined) {
+    try {
+      await new MyClient(session, context.fetch).request("DELETE", `/api/auth/v1/tokens/${encodeURIComponent(mcp.tokenId)}`);
+    } catch (error) {
+      // An expired session cannot revoke anything; the local profile is still removed. Any other failure keeps it.
+      const alreadyGone = error instanceof MyError && error.code === "unauthorized";
+      if (!alreadyGone) {
+        const reason = error instanceof Error ? error.message : String(error);
+        return { code: 1, stdout: "", stderr: `注销未完成：MCP 凭据吊销失败，凭据已保留（${reason}）` };
+      }
+    }
+  }
   try {
     await new MyClient(session, context.fetch).request("POST", "/api/auth/v1/logout", { body: {} });
   } catch (error) {
@@ -187,15 +202,7 @@ async function logout(args: string[], context: MyContext): Promise<CliResult> {
       return { code: 1, stdout: "", stderr: `注销未完成，凭据已保留：${reason}` };
     }
   }
-  // Logout also retires the shared MCP credential: revoke it server-side when its id is known, then remove it locally.
-  try {
-    const { readMcpSession, deleteMcpSession } = await import("../mcp-bridge/session.ts");
-    const mcp = readMcpSession(context.paths, session.origin);
-    if (mcp?.tokenId !== undefined) {
-      await new MyClient(session, context.fetch).request("DELETE", `/api/auth/v1/tokens/${encodeURIComponent(mcp.tokenId)}`).catch(() => undefined);
-    }
-    deleteMcpSession(context.paths, session.origin);
-  } catch { /* local session deletion below still logs the person out */ }
+  deleteMcpSession(context.paths, session.origin);
   deleteSession(context.paths, session.origin);
   return success(context.json ? { loggedOut: true, origin: session.origin } : `已注销 ${session.username} @ ${session.origin}`, context.json);
 }
