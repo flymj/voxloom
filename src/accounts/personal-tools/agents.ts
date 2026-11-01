@@ -15,9 +15,11 @@ const view = (row: CatalogRow): PersonalAgentView => ({
  * Only public summaries leave: no instructions, model, skills, resources or paths.
  */
 export class PersonalAgentResolver {
+  #publicCache: { at: number; rows: PersonalAgentView[] } | null = null;
   constructor(
     private readonly catalog: Pick<AgentCatalog, "rowsOf" | "rows" | "get">,
     private readonly accounts: Pick<AccountStore, "getUser" | "agentsGrantedTo" | "groupsGrantedAgent" | "groupsOf">,
+    private readonly now: () => number = Date.now,
   ) {}
 
   list(userId: string): PersonalAgentView[] {
@@ -47,17 +49,21 @@ export class PersonalAgentResolver {
   publicList(userId: string): PersonalAgentView[] {
     if (this.accounts.getUser(userId)?.enabled !== true) return [];
     const known = new Set(this.list(userId).map(item => `${item.ownerAccountId}\u0000${item.agentId}`));
-    return this.catalog.rows()
-      .filter(row => row.enabled && row.kind === "local" && row.pzoneAccess === "public"
-        && !known.has(`${row.ownerAccountId}\u0000${row.agentId}`))
-      .map(view);
+    return this.discoverPublic().filter(row => !known.has(`${row.ownerAccountId}\u0000${row.agentId}`));
   }
 
-  /** Every enabled account's published Agent, for unauthenticated discovery; never an invocation grant. */
+  /**
+   * Every enabled account's published Agent, for unauthenticated discovery; never an invocation grant.
+   * A short TTL bounds the tenant scans an anonymous caller can trigger; publish/withdraw is visible within it.
+   */
   discoverPublic(): PersonalAgentView[] {
-    return this.catalog.rows()
+    const at = this.now();
+    if (this.#publicCache !== null && at - this.#publicCache.at < 5_000) return this.#publicCache.rows.slice();
+    const rows = this.catalog.rows()
       .filter(row => row.enabled && row.kind === "local" && row.pzoneAccess === "public")
       .map(view);
+    this.#publicCache = { at, rows };
+    return rows.slice();
   }
 
   /** A public Agent summary by stable ref, discoverable without a grant but not thereby callable. */

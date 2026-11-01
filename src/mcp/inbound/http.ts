@@ -54,11 +54,24 @@ export class McpInboundHttp {
     }
     let text: string;
     try {
-      text = await request.text();
+      // Bound the bytes actually read: chunked requests have no usable content-length and must not be buffered unbounded.
+      const reader = request.body?.getReader();
+      const chunks: Uint8Array[] = [];
+      let size = 0;
+      while (reader !== undefined) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        size += value.byteLength;
+        if (size > MCP_MAX_REQUEST_BYTES) {
+          await reader.cancel();
+          return json({ code: "payload_too_large", message: "Request body is too large." }, 413);
+        }
+        chunks.push(value);
+      }
+      text = new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks));
     } catch {
       return rpcError(null, -32700, "Invalid JSON");
     }
-    if (text.length > MCP_MAX_REQUEST_BYTES) return json({ code: "payload_too_large", message: "Request body is too large." }, 413);
     let parsed: unknown;
     try {
       parsed = JSON.parse(text);
