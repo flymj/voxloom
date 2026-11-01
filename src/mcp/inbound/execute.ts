@@ -123,14 +123,14 @@ export async function executeInboundTool(name: string, args: Record<string, unkn
         const entryRefs = new Set(entries.map(item => `${item.entry.ownerAccountId}\u0000${item.entry.agentId}`));
         return ok({ agents: [
           ...(owned?.filter(agent => !entryRefs.has(`${principal.userId}\u0000${agent.agentId}`))
-            .map(agent => ownedAgentPayload(principal.userId, agent, false)) ?? []),
+            .map(agent => ownedAgentPayload(principal.userId, agent, false, context.ownerLabel?.(principal.userId))) ?? []),
           ...usable.filter(view => !entryRefs.has(`${view.ownerAccountId}\u0000${view.agentId}`))
             .filter(view => owned === undefined || view.ownerAccountId !== principal.userId)
-            .map(view => agentPayload(view, principal.userId)),
+            .map(view => agentPayload(view, principal.userId, undefined, context.ownerLabel?.(view.ownerAccountId))),
           ...entries.map(item => publishedAgentPayload(item.entry, item.agent, principal.userId, context.ownerLabel?.(item.entry.ownerAccountId), principal.guest === true)),
           // Discovery of a public Agent is not an invocation grant; say why it cannot be called yet.
           ...publicOnly.filter(view => !entryRefs.has(`${view.ownerAccountId}\u0000${view.agentId}`))
-            .map(view => agentPayload(view, principal.userId, { submitTask: false, reason: "not_granted" })),
+            .map(view => agentPayload(view, principal.userId, { submitTask: false, reason: "not_granted" }, context.ownerLabel?.(view.ownerAccountId))),
         ] });
       }
       case "list_agent_entries": {

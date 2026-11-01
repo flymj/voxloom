@@ -126,6 +126,62 @@ test("login with --password-stdin stores a 0600 session without leaking the cook
   expect(revoked.status).toBe(401);
 });
 
+test("register creates a normal account and installs the same shared profile as login", async () => {
+  const { f, paths, my } = await cli();
+  const tooShort = await my(["register", "--server", f.parent.origin, "--username", "newuser", "--password-stdin"], { stdin: "short\n" });
+  expect(tooShort.code).toBe(2);
+  expect(tooShort.stderr).toContain("密码至少 10 个字符");
+  const created = await my(["register", "--server", f.parent.origin, "--username", "newuser", "--display-name", "New User", "--password-stdin"], { stdin: PASSWORD + "\n" });
+  expect(created.code).toBe(0);
+  expect(created.stdout).toContain("已注册并登录 newuser");
+  expect((await f.accounts.login({ username: "newuser", password: PASSWORD })).user).toMatchObject({ username: "newuser" });
+  expect(statSync(paths.credentialsFile).mode & 0o777).toBe(0o600);
+  expect((await my(["status"])).stdout).toContain("newuser");
+  const duplicate = await my(["register", "--server", f.parent.origin, "--username", "newuser", "--password-stdin"], { stdin: PASSWORD + "\n" });
+  expect(duplicate.code).toBe(2);
+  expect(duplicate.stderr).toContain("用户名已被使用");
+});
+
+test("interactive registration confirms the password without echoing it", async () => {
+  const f = await fixture();
+  const cliRoot = mkdtempSync(join(realpathSync(tmpdir()), "voxloom-cli-register-"));
+  cleanups.push(() => removeAccountTestRoot(cliRoot));
+  const paths = resolvePaths(join(cliRoot, "data"));
+  const prompts: string[] = [];
+  const answers = [PASSWORD, PASSWORD];
+  const result = await runMy(["register", "--server", f.parent.origin, "--username", "guided"], {
+    paths, json: false, prompt: async label => { prompts.push(label); return answers.shift() ?? null; },
+  });
+  expect(result.code).toBe(0);
+  expect(result.stdout).toContain("已注册并登录 guided");
+  expect(prompts).toEqual(["设置密码: ", "确认密码: "]);
+  const different = ["different-password-1", "different-password-2"];
+  const mismatch = await runMy(["register", "--server", f.parent.origin, "--username", "mismatch"], {
+    paths: resolvePaths(join(cliRoot, "other")), json: false, prompt: async () => different.shift() ?? null,
+  });
+  expect(mismatch.code).toBe(2);
+  expect(mismatch.stderr).toContain("两次输入的密码不一致");
+});
+
+test("discover returns one callable directory with @username:Agent handles and stable refs", async () => {
+  const { f, my, login, agent } = await cli();
+  await login();
+  const reviewer = await agent("reviewer");
+  const chinese = await agent("Cuda话事人");
+  const result = await my(["discover", "--json"], { json: true });
+  expect(result.code).toBe(0);
+  const body = JSON.parse(result.stdout) as { origin: string; agents: Array<Record<string, any>> };
+  expect(body.origin).toBe(f.parent.origin);
+  expect(body.agents).toContainEqual(expect.objectContaining({
+    handle: "@alice:reviewer", ref: `${f.alice.user.userId}/${reviewer.agentId}`, ownerLabel: "alice", name: "reviewer", entry: null,
+  }));
+  expect(body.agents).toContainEqual(expect.objectContaining({
+    handle: "@alice:Cuda话事人", ref: `${f.alice.user.userId}/${chinese.agentId}`, ownerLabel: "alice",
+  }));
+  const filtered = await my(["discover", "--query", "cuda", "--json"], { json: true });
+  expect((JSON.parse(filtered.stdout) as { agents: unknown[] }).agents).toHaveLength(1);
+});
+
 test("status reports an expired session; unreachable logout clears locally without claiming remote revocation", async () => {
   const { f, paths, my, login } = await cli();
   await login();
@@ -760,9 +816,9 @@ test("task create/list use the personal task routes and surface the generated id
   expect(created.stderr).toBe("");
   expect(created.code).toBe(0);
   const task = JSON.parse(created.stdout);
-  expect(task.request.requestId).toMatch(/^[0-9a-f-]{36}$/);
+  expect(task.taskId).toMatch(/^[0-9a-f-]{36}$/);
   expect(task.idempotencyKey).toMatch(/^[0-9a-f-]{36}$/);
-  expect(task.consoleUrl).toBe(`${f.parent.origin}/#tasks/${task.request.requestId}`);
+  expect(task.consoleUrl).toBe(`${f.parent.origin}/#tasks/${task.taskId}`);
 
   const again = await my([
     "task", "create", "--agent", current.agentId, "--input", "你好", "--idempotency-key", "retry-key-1",
@@ -774,8 +830,8 @@ test("task create/list use the personal task routes and surface the generated id
   const listed = await my(["task", "list", "--json"]);
   expect(listed.code).toBe(0);
   const rows = JSON.parse(listed.stdout) as Array<Record<string, any>>;
-  expect(rows.some((row) => row.request.requestId === task.request.requestId)).toBe(true);
-  expect(rows.some((row) => row.request.requestId === JSON.parse(JSON.stringify(task)).request.requestId)).toBe(true);
+  expect(rows.some((row) => row.request.requestId === task.taskId)).toBe(true);
+  expect(rows.some((row) => row.request.requestId === JSON.parse(JSON.stringify(task)).taskId)).toBe(true);
 
   const both = await my(["task", "create", "--agent", current.agentId, "--input", "x", "--input-file", inputFile]);
   expect(both.code).toBe(2);

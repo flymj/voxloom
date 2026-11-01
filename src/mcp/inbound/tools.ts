@@ -204,9 +204,11 @@ export function agentPayload(
   view: PersonalAgentView,
   principalId: string,
   callable: { submitTask: boolean; reason?: string } = { submitTask: view.kind === "local" },
+  ownerLabel?: string | null,
 ): Record<string, unknown> {
   return {
     ref: agentRef(view), ownerAccountId: view.ownerAccountId, agentId: view.agentId, revision: view.revision, name: view.name,
+    ...(ownerLabel === undefined || ownerLabel === null ? {} : { ownerLabel }),
     access: view.access, serviceProfile: view.serviceProfile, kind: view.kind, enabled: true,
     callable: {
       submitTask: callable.submitTask,
@@ -240,13 +242,14 @@ export function publishedAgentPayload(entry: McpEntryView, agent: AgentDefinitio
     ...(callable ? {} : { reason: entry.anonymousExecution
       ? principalId === "" ? "anonymous_execution_pending" : "anonymous_session_required"
       : "anonymous_execution_required" }),
-  }), entry: entryPayload(entry, ownerLabel) };
+  }, ownerLabel), entry: entryPayload(entry, ownerLabel) };
 }
 
 /** Management facts are returned only to the authenticated definition owner, including disabled Agents. */
-export function ownedAgentPayload(ownerAccountId: string, agent: AgentDefinition, detail = true): Record<string, unknown> {
+export function ownedAgentPayload(ownerAccountId: string, agent: AgentDefinition, detail = true, ownerLabel?: string | null): Record<string, unknown> {
   return {
     ref: agentRef({ ownerAccountId, agentId: agent.agentId }), ownerAccountId, agentId: agent.agentId,
+    ...(ownerLabel === undefined || ownerLabel === null ? {} : { ownerLabel }),
     revision: agent.revision, name: agent.displayName, access: agent.pzoneAccess, serviceProfile: agent.serviceProfile,
     kind: agent.kind, enabled: agent.enabled,
     modelSource: agent.modelId === PLATFORM_DEFAULT_MODEL_ID ? "platform_default" : "explicit",

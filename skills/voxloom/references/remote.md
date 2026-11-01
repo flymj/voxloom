@@ -1,0 +1,107 @@
+# Remote VoxLoom from Aerie and the CLI
+
+This is the default path for a person using an already running VoxLoom
+service. It does not initialize, start, or administer a local instance.
+
+## Connect once
+
+```bash
+voxloom register --server http://HOST:PORT --username NAME
+voxloom login --server http://HOST:PORT --username NAME
+voxloom my status --json
+voxloom mcp profiles --json
+```
+
+`register` and `login` prompt for the password in the terminal. Never put a
+password in `--password`, argv, an environment variable, a file, or chat.
+`--password-stdin` exists for controlled automation only. Registration and
+login both install the same cookie + MCP profile used by the Aerie bridge; do
+not copy the token into Aerie.
+
+In Aerie, `/voxloom` offers login, registration, discovery, creation and task
+commands. Registration opens a local terminal for the password step, then the
+same profile is used by `@` references and the Runtime MCP bridge.
+
+## Find and use an Agent
+
+```bash
+voxloom my discover --json
+voxloom my discover --query reviewer --json
+voxloom my task create --agent @flymj:reviewer --input "Review this change" --json
+voxloom my task show --task TASK_ID --json
+voxloom my task watch --task TASK_ID --max-seconds 60 --json
+voxloom my task reply --task TASK_ID --input "Also check tests" --json
+voxloom my task cancel --task TASK_ID --json
+```
+
+The readable handle is `@<owner username>:<Agent name>`. It is display text,
+not authority. `my discover` also returns the stable `ref`, service origin,
+published-entry audience, and whether the Agent is callable. Use the stable
+`ref` when names are duplicated or contain characters not allowed in a handle.
+An ambiguous handle must be rejected, never resolved by guessing.
+
+In Aerie, type `@owner:Agent` and select from completion. Multiple `@` mentions
+are allowed; each carries its own service and stable ref. A mention is an
+explicit request to use that Agent, not a general shortcut for an unrelated
+Agent. Follow-up work in the same conversation continues the same task when a
+task already exists; create a new task when the person asks for new work.
+
+## Create and configure your own Agent
+
+```bash
+voxloom my agent create --name reviewer \
+  --instructions "Review code changes and report actionable risks." --json
+voxloom my agent show --agent AGENT_ID --json
+voxloom my agent update --agent AGENT_ID --ability "Reviews changes" --json
+```
+
+Omit `--model` to follow the platform's shared default model. Do not invent a
+model id or retry a changed default. The CLI creation path reports the effective
+model.
+
+For resource changes, use the same MCP management tools the Runtime exposes
+(`update_agent`, `publish_agent`, `list_knowledge_bases`, `query_knowledge`,
+`list_mcp_servers`, `test_mcp_server`, `add_mcp_server`, `remove_mcp_server`).
+Resource changes are revisioned; read first, preview/ack when the tool asks,
+and never acknowledge a widening change on the person's behalf. This release
+attaches **existing** knowledge bases only; it does not create, import, or index
+a knowledge base.
+
+Publishing is optional and is an explicit sharing decision:
+
+- `granted` / `registered` / `public` controls who may call;
+- `anonymousExecution` is a separate opt-in;
+- shared plugins, MCP tools and KB refs must be declared explicitly;
+- the entry fingerprint and revision are rechecked at task admission;
+- withdrawal fails closed; do not silently fall back to the caller's own scope.
+
+## Aerie `/voxloom` commands
+
+```text
+/voxloom                 guided menu
+/voxloom register        register a normal account (password in terminal)
+/voxloom login           log in an existing account
+/voxloom status          show saved service/identity state
+/voxloom agents [query]  discover callable Agents and copy a handle
+/voxloom create          create an Agent with the shared default model
+/voxloom tasks           list and inspect your tasks
+/voxloom task ID         inspect one task
+/voxloom watch ID        follow a task for up to 30 seconds
+/voxloom cancel ID       cancel after explicit confirmation
+/voxloom refresh         refresh login and Agent directory
+```
+
+Aerie's MCP tools remain authoritative for execution; `/voxloom` is a thin
+host adapter over the same CLI and task directory.
+
+## Platform services versus local administration
+
+`voxloom --data-dir ... agent ...`, `provisions`, `serve`, `tick`, channel and
+group-robot commands are **local operator** operations. They are not remote
+personal commands. `voxloom my ...` talks to a running service as the signed-in
+person and never starts a local service.
+
+Web search/fetch is a platform capability (`voxloom --data-dir ... config set
+--web-access true|false`), not an Agent field and not a published-entry switch.
+Conversation installations may override it. Do not treat `pzoneAccess`, MCP
+server registration, or the presence of this skill as web-access authority.

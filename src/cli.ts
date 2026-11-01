@@ -238,7 +238,10 @@ const HELP = `Usage:
   voxloom [--data-dir PATH] tick [--until-idle] [--max-jobs N] [--json]
   voxloom [--data-dir PATH] trial check [--shell-env] [--json]  # read-only single-user trial preflight (uses the Console's own config; --shell-env forces the shell env); exit 0 only when ready
   voxloom login --server URL --username USER [--password-stdin]  # same complete flow as "my login": one active personal identity/origin, cookie + MCP; failure exits nonzero
+  voxloom register --server URL --username USER [--display-name NAME] [--password-stdin]  # create a normal personal account and install the same cookie + MCP profile; omit --password-stdin for a masked terminal prompt
   voxloom my login --server URL --username USER [--password-stdin]  # signed-in personal commands against a running service; same profile as top-level login
+  voxloom my register --server URL --username USER [--display-name NAME] [--password-stdin]  # same registration flow under "my"
+  voxloom my discover [--server URL] [--query TEXT] [--json]  # one callable directory from the MCP bridge: @username:Agent handle, stable ref, service origin, entry audience and callable facts
   voxloom mcp serve [--server URL] [--account ID]  # stdio bridge; rechecks the bound profile on every request, never starts local VoxLoom; explicit VOXLOOM_MCP_TOKEN requires matching VOXLOOM_MCP_ORIGIN and cannot combine with --account
   voxloom mcp serve --server URL --anonymous  # discovery only, no profile/env identity fallback; conflicts with --account or an explicit token
   voxloom [--data-dir PATH] mcp profiles [--json]  # read-only local discovery: {profiles:[{origin,accountId,username?}]}; no tokens, registry or business-directory creation
@@ -250,7 +253,7 @@ const HELP = `Usage:
   voxloom my grants list|withdraw --id ID  # grants where you are the source (read-only list) and withdraw
   voxloom my skill-library list|install SOURCE [--force]|remove NAME  # your own skill library; SOURCE is a directory, .zip, .tar.gz/.tgz or SKILL.md (uploaded to the running service)
   voxloom my capability-shares list|withdraw --installation ID  # groups that borrow your capabilities (read-only) and withdraw
-  voxloom my task create --agent ID --input TEXT|--input-file FILE [--team ID --team-revision N] [--idempotency-key KEY]  # the server resolves the Agent revision; a generated idempotency key is printed
+  voxloom my task create --agent REF|@USERNAME:AGENT --input TEXT|--input-file FILE [--team ID --team-revision N] [--idempotency-key KEY]  # submitted through the same MCP tool as Aerie: published entries win, the Agent revision is resolved server-side, and a generated idempotency key is printed
   voxloom my task list [--limit N] [--team ID] [--filter all|attention|running|done]
   voxloom my task events --task ID [--after N] [--limit N]|watch --task ID [--interval-ms N] [--max-seconds N]  # watch polls until a terminal state or timeout (default 60s, 0 = no limit); it never cancels the task
   voxloom my task show|collaboration|cancel --task ID|artifact --task ID --revision ID --out FILE [--force]|reply --task ID --input TEXT|approve|reject --task ID --approval ID [--expected-revision N]
@@ -3211,10 +3214,12 @@ export async function runCli(
       const { runMy } = await import("./cli/my/commands.ts");
       return runMy(args, { paths: invocation.paths, json: invocation.json });
     }
-    if (command === "login") {
-      // One personal login for the CLI and the stdio MCP bridge; keeps the existing `my login` compatibility.
+    if (command === "login" || command === "register") {
+      // One personal login/register for the CLI and the stdio MCP bridge; keeps the existing `my login` compatibility.
       const { runLogin } = await import("./cli/login.ts");
-      return runLogin(args, { paths: invocation.paths, json: invocation.json });
+      return command === "login"
+        ? runLogin(args, { paths: invocation.paths, json: invocation.json })
+        : (await import("./cli/my/commands.ts")).runMy(["register", ...args], { paths: invocation.paths, json: invocation.json });
     }
     if (command === "operator") {
       // Platform operator commands: Bearer token + exact Origin, stored apart from the `my` cookie sessions.

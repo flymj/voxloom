@@ -1,18 +1,51 @@
 ---
 name: voxloom
-description: Configure and operate a VoxLoom Agent host through its CLI, including models, Agents, DingTalk channels and group robots, workspace resources, scheduled routines, jobs, knowledge, and recovery; also the robot_push contract (list/send, confirmation, refusal codes) for Agents and hosts such as Aerie that push to DingTalk groups through VoxLoom. Use for VoxLoom setup, administration, health checks, background-work operations, or group robot pushes, and remote MCP server setup (`voxloom mcp`); not for changing VoxLoom source code.
+description: Use a running VoxLoom service from an Agent host such as Aerie: register or log in, discover and use Agents by @username:Agent, create and configure your own Agent, follow tasks, and share or revoke capabilities; also configure and operate a local VoxLoom host (models, DingTalk channels, group robots, workspaces, routines, knowledge and recovery) and use the robot_push contract. Use for remote Agent use, VoxLoom setup or administration, and group robot pushes. Not for changing VoxLoom source code.
 ---
 
-# VoxLoom operations
+# VoxLoom
 
-Use the VoxLoom CLI as the authoritative control surface. Prefer `--json` for
-reads and mutations so identifiers, revisions, health, and failure states stay
-machine-readable. Pass the intended `--data-dir` on every command unless the
-default `~/.voxloom` instance is explicitly in scope.
+Default to the **remote person workflow** when the user is already talking to a
+running service (including Aerie). Use the local `--data-dir` administration
+commands only when the task is explicitly about this machine's VoxLoom
+installation.
 
-Run `voxloom help` when command availability is uncertain. Read
-[references/cli.md](references/cli.md) for resource setup, scheduled work,
-DingTalk recovery, and the current command groups.
+Read [references/remote.md](references/remote.md) for login/registration,
+`@username:Agent` discovery, task follow-up, Agent creation and resource
+configuration, and the `/voxloom` commands. Read
+[references/cli.md](references/cli.md) for local resource setup, scheduled
+work, DingTalk recovery and the full command groups.
+
+## Remote person workflow
+
+1. Connect once with `voxloom register` or `voxloom login`; verify with
+   `voxloom my status --json` and `voxloom mcp profiles --json`. Never handle,
+   print, or copy passwords or tokens.
+2. Discover callable Agents with `voxloom my discover --json`. Treat the
+   readable `@owner:Agent` handle as display text and the returned `ref` +
+   service origin as authority. Reject ambiguous or unresolved references.
+3. In Aerie, `@owner:Agent` (for example `@flymj:reviewer`) selects that
+   Agent's published or granted task entry. The mention is an explicit request
+   for that Agent; do not substitute a name-similar one. Follow up on the same
+   task in the same conversation unless the user asks for new work.
+4. Create your own Agent with `voxloom my agent create …`; omit the model to
+   follow the platform shared default. Configure only resources the person
+   actually authorized, with revision checks and explicit acknowledgement.
+5. Use the task tools (`submit_task`, `get_task`, `task_events`, `reply_task`,
+   `cancel_task`, artifacts, loop controls) for durable work. A lost transport
+   response is an unknown outcome: inspect the same task; never resubmit a new
+   idempotency key.
+6. `/voxloom` in Aerie is a guided adapter over the same CLI: login/register,
+   discover, create, tasks, watch and cancel. The Runtime MCP tools remain the
+   execution authority.
+
+## Local administration
+
+Use the VoxLoom CLI as the authoritative control surface for a local
+installation. Prefer `--json` for reads and mutations so identifiers, revisions,
+health, and failure states stay machine-readable. Pass the intended
+`--data-dir` on every command unless the default `~/.voxloom` instance is
+explicitly in scope.
 
 ## Operating contract
 

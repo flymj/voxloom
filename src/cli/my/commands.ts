@@ -12,7 +12,8 @@ import { CredentialStore, redact } from "../../secrets/credential-store.ts";
 import { readMaskedSecret } from "../prompt.ts";
 import { MyClient, MyError, toMyError, type FetchLike } from "./client.ts";
 import { establishMcpSession } from "../mcp-bridge/login.ts";
-import { encodeMcpSession, parseMcpSession, parseProfileCookie, validatePersonalProfile } from "../mcp-bridge/session.ts";
+import { encodeMcpSession, parseMcpSession, parseProfileCookie, readMcpSession, validatePersonalProfile } from "../mcp-bridge/session.ts";
+import { McpClient } from "../../mcp/client.ts";
 import {
   canonicalOrigin, listSessions, loadSession, NO_SESSION_HINT, readLastOrigin,
   resolveSession, savePersonalSession, sessionSecrets, type CliSession,
@@ -80,6 +81,7 @@ function brief(value: unknown): string {
 async function dispatch(args: readonly string[], context: MyContext): Promise<CliResult> {
   const [group, action, ...rest] = args;
   if (group === "login") return login(action === undefined ? [] : [action, ...rest], context);
+  if (group === "register") return register(action === undefined ? [] : [action, ...rest], context);
   if (group === "status") return status(action === undefined ? [] : [action, ...rest], context);
   if (group === "logout") return logout(action === undefined ? [] : [action, ...rest], context);
   if (group === "team") {
@@ -87,6 +89,7 @@ async function dispatch(args: readonly string[], context: MyContext): Promise<Cl
     return team(action, rest, context);
   }
   if (group === "agent") return agent(action, rest, context);
+  if (group === "discover") return discover(action === undefined ? [] : [action, ...rest], context);
   if (group === "models" || group === "model") return models(action, rest, context);
   if (group === "task") return task(action, rest, context);
   if (group === "loop") return loops(action, rest, context);
@@ -94,7 +97,7 @@ async function dispatch(args: readonly string[], context: MyContext): Promise<Cl
   if (group === "capability-shares") return capabilityShares(action, rest, context);
   if (group === "grants") return grants(action, rest, context);
   if (group === "skill-library") return skillLibrary(action, rest, context);
-  throw new Error("用法：voxloom my login|status|logout|team|agent|task|loop|mcp|capability-shares|grants|skill-library ...");
+  throw new Error("用法：voxloom my login|register|status|logout|team|agent|discover|task|loop|mcp|capability-shares|grants|skill-library ...");
 }
 
 function rejectPassword(args: readonly string[]): void {
@@ -139,13 +142,71 @@ async function login(args: string[], context: MyContext): Promise<CliResult> {
     if (failed.code === "rate_limited") throw new MyError("rate_limited", "尝试次数过多，请稍后再试", 429);
     throw failed;
   }
+  return installPersonalSession(response, origin, username, context, before, "登录");
+}
+
+async function register(args: string[], context: MyContext): Promise<CliResult> {
+  rejectPassword(args);
+  const options = parseOptions(args, ["--server", "--username", "--display-name"], ["--password-stdin"]);
+  const origin = canonicalOrigin(required(options, "--server"));
+  const username = required(options, "--username").trim();
+  if (!/^[A-Za-z0-9][A-Za-z0-9_.-]{2,63}$/u.test(username)) {
+    throw new Error("用户名需为 3-64 个字符，以字母或数字开头，可包含字母、数字、下划线、点和短横线");
+  }
+  const displayName = options.values.get("--display-name")?.trim();
+  if (displayName !== undefined && (displayName === "" || displayName.length > 120)) throw new Error("显示名称需为 1-120 个字符");
+  let password: string | null;
+  if (options.flags.has("--password-stdin")) {
+    const text = await (context.stdin ?? (() => Bun.stdin.text()))();
+    password = text.replace(/\r?\n$/u, "");
+  } else {
+    password = await (context.prompt ?? readMaskedSecret)("设置密码: ");
+    if (password !== null && password !== "") {
+      const confirmation = await (context.prompt ?? readMaskedSecret)("确认密码: ");
+      if (confirmation === null) throw new Error("需要 --password-stdin 或交互终端");
+      if (confirmation !== password) throw new Error("两次输入的密码不一致");
+    }
+  }
+  if (password === null) throw new Error("需要 --password-stdin 或交互终端");
+  if (password.length < 10) throw new Error("密码至少 10 个字符");
+  if (password.length > 256) throw new Error("密码不能超过 256 个字符");
+  const before = CredentialStore.readPersonalProfile(context.paths.credentialsFile, origin);
+  const fetcher = context.fetch ?? ((input, init) => fetch(input, init));
+  let response: Response;
+  try {
+    response = await fetcher(`${origin}/api/auth/v1/register`, {
+      method: "POST", redirect: "error", cache: "no-store",
+      headers: { origin, "content-type": "application/json" },
+      body: JSON.stringify({ username, password, ...(displayName === undefined ? {} : { displayName }) }),
+    } as RequestInit);
+  } catch (error) {
+    throw new Error(`无法连接 ${origin}：${error instanceof Error ? error.message : String(error)}`);
+  }
+  if (!response.ok) {
+    const failed = await toMyError(response, origin);
+    if (response.status === 409) throw new MyError("username_taken", "用户名已被使用，请换一个用户名或直接登录", 409);
+    if (failed.code === "rate_limited") throw new MyError("rate_limited", "尝试次数过多，请稍后再试", 429);
+    throw failed;
+  }
+  return installPersonalSession(response, origin, username, context, before, "注册");
+}
+
+/** Install one authenticated response as the active local profile; the cookie and MCP token stay one identity. */
+async function installPersonalSession(
+  response: Response,
+  origin: string,
+  username: string,
+  context: MyContext,
+  before: ReturnType<typeof CredentialStore.readPersonalProfile>,
+  action: "登录" | "注册",
+): Promise<CliResult> {
   let session: CliSession;
   let warning: string | undefined;
   try {
     const cookie = /(?:^|[,;\s])voxloom_session=([^;,\s]+)/u.exec(response.headers.get("set-cookie") ?? "");
     const maxAge = /Max-Age=(\d+)/iu.exec(response.headers.get("set-cookie") ?? "");
     const body = await response.json() as { user?: { userId?: string; username?: string } };
-    if (cookie === null || body.user?.userId === undefined) throw new Error("服务没有返回会话，登录失败");
+    if (cookie === null || body.user?.userId === undefined) throw new Error(`服务没有返回会话，${action}失败`);
     session = {
       schemaVersion: 1, origin, accountId: body.user.userId, username: body.user.username ?? username,
       expiresAt: Date.now() + Number(maxAge?.[1] ?? 0) * 1000, secret: cookie[1]!,
@@ -153,7 +214,7 @@ async function login(args: string[], context: MyContext): Promise<CliResult> {
     if (parseProfileCookie(JSON.stringify(session), origin) === null || session.expiresAt <= Date.now()) throw new Error("服务返回的会话无效");
     const client = new MyClient(session, context.fetch);
     const verified = await client.request<{ user?: { userId?: string } }>("GET", "/api/auth/v1/me");
-    if (verified?.user?.userId !== session.accountId) throw new Error("登录后会话身份验证失败");
+    if (verified?.user?.userId !== session.accountId) throw new Error(`${action}后会话身份验证失败`);
     const mcp = await establishMcpSession(client, context.paths, origin, value => {
       savePersonalSession(context.paths, session, encodeMcpSession(origin, value), before);
     });
@@ -162,10 +223,11 @@ async function login(args: string[], context: MyContext): Promise<CliResult> {
     // Authentication succeeded, but a complete new profile could not be installed. Never fall back
     // to the previous person. CAS preserves any newer concurrent login, even during remote failure.
     const cleared = CredentialStore.open(context.paths.credentialsFile).replacePersonalProfile(origin, before, { cookie: null, mcp: null });
-    throw new Error(`登录未完成：会话验证或 MCP 凭据签发/保存失败，${cleared ? "旧本地身份已禁用" : "本地身份已由另一登录更换，未删除"}；请重新 voxloom login。`);
+    throw new Error(`${action}未完成：会话验证或 MCP 凭据签发/保存失败，${cleared ? "旧本地身份已禁用" : "本地身份已由另一登录更换，未删除"}；请重新 voxloom ${action === "注册" ? "register" : "login"}。`);
   }
   const until = new Date(session.expiresAt).toLocaleString("zh-CN", { hour12: false });
-  const result = success(context.json ? { origin, accountId: session.accountId, username: session.username, expiresAt: session.expiresAt } : `已登录 ${session.username} @ ${origin}，有效期至 ${until}`, context.json);
+  const what = action === "注册" ? "已注册并登录" : "已登录";
+  const result = success(context.json ? { origin, accountId: session.accountId, username: session.username, expiresAt: session.expiresAt } : `${what} ${session.username} @ ${origin}，有效期至 ${until}`, context.json);
   return warning === undefined ? result : { ...result, stderr: warning };
 }
 
@@ -440,6 +502,64 @@ async function models(action: string | undefined, rest: readonly string[], conte
   if (context.json) return success(rows, true);
   if (rows.length === 0) return success("没有可用模型", false);
   return success(rows.map((row) => `${row.modelId}  ${row.label ?? ""}  ${row.providerId ?? ""}${row.shared === true ? "（共享）" : ""}`).join("\n"), false);
+}
+
+// ---------- discovery ----------
+
+/**
+ * One read-only, machine-readable directory for hosts such as Aerie. It uses the same MCP directory and
+ * published-entry rules as an Agent call, instead of merging the administrator projection or the old advisor.
+ */
+async function discover(args: readonly string[], context: MyContext): Promise<CliResult> {
+  const options = parseOptions(args, ["--server", "--query"]);
+  const requested = options.values.get("--server") ?? readLastOrigin(context.paths);
+  if (requested === undefined || requested === null) throw new Error(NO_SESSION_HINT);
+  const origin = canonicalOrigin(requested);
+  if (origin === null) throw new Error("--server 必须是规范的服务地址");
+  const session = readMcpSession(context.paths, origin);
+  if (session === null) throw new Error(`尚未登录或 MCP 凭据不可用，请运行 voxloom login --server ${origin}`);
+  const client = new McpClient({
+    url: `${origin}/api/mcp/v1`,
+    tokenProvider: { header: async () => `Bearer ${session.token}` },
+    clientInfo: { name: "voxloom-cli-discover", version: "1" },
+    networkDetail: true,
+  });
+  try {
+    const [agentsResult, entriesResult] = await Promise.all([
+      client.callTool("list_agents"), client.callTool("list_agent_entries"),
+    ]);
+    const agents = toolJson(agentsResult) as { agents?: unknown };
+    const entries = toolJson(entriesResult) as { entries?: unknown };
+    if (!Array.isArray(agents.agents) || !Array.isArray(entries.entries)) throw new Error("服务返回的 Agent 目录格式无效");
+    const query = options.values.get("--query")?.trim().toLowerCase();
+    const rows = agents.agents.flatMap(item => {
+      if (item === null || typeof item !== "object") return [];
+      const row = item as Record<string, any>;
+      const ownerLabel = typeof row.ownerLabel === "string" && row.ownerLabel !== "" ? row.ownerLabel : null;
+      const name = typeof row.name === "string" ? row.name : "";
+      const handle = ownerLabel !== null && /^[A-Za-z0-9][A-Za-z0-9_.-]{2,63}$/u.test(ownerLabel)
+        && name !== "" && !/[\s:@/]/u.test(name) ? `@${ownerLabel}:${name}` : null;
+      const serviceProfile = row.serviceProfile !== null && typeof row.serviceProfile === "object" ? row.serviceProfile : null;
+      const summary = serviceProfile !== null && typeof serviceProfile.tagline === "string" && serviceProfile.tagline !== ""
+        ? serviceProfile.tagline : serviceProfile !== null && typeof serviceProfile.intro === "string" ? serviceProfile.intro : "";
+      const entry = row.entry !== null && typeof row.entry === "object" ? {
+        entryId: row.entry.entryId, audience: row.entry.audience, anonymousExecution: row.entry.anonymousExecution === true,
+        revision: row.entry.revision, capabilities: row.entry.capabilities, knowledge: row.entry.knowledge,
+      } : null;
+      const ref = typeof row.ref === "string" ? row.ref : null;
+      return [{ handle, ref, ownerAccountId: row.ownerAccountId, ownerLabel, agentId: row.agentId, name, summary,
+        enabled: row.enabled === true, access: row.access, kind: row.kind,
+        callable: row.callable !== null && typeof row.callable === "object" ? row.callable : null, entry }];
+    }).filter(row => row.ref !== null)
+      .filter(row => query === undefined || [row.handle ?? "", row.name, row.ownerLabel ?? "", row.summary].some(value => value.toLowerCase().includes(query)));
+    return success(context.json ? { origin, agents: rows, entries: entries.entries } : rows.length === 0 ? "没有可见的 Agent" : rows.map(row => `${row.handle ?? `${row.ownerLabel ?? "?"}:${row.name}`}  ${row.ref}  ${row.entry === null ? "本人/授权" : `${row.entry.audience}${row.entry.anonymousExecution ? "·匿名" : ""}`}  ${row.summary}`).join("\n"), context.json);
+  } finally {
+    await client.close().catch(() => undefined);
+  }
+}
+
+function toolJson(result: { text: string }): unknown {
+  try { return JSON.parse(result.text); } catch { throw new Error("服务返回的不是有效 JSON"); }
 }
 
 // ---------- agents ----------
@@ -821,11 +941,7 @@ async function taskCreate(rest: readonly string[], context: MyContext): Promise<
   const json = context.json;
   const session = resolveSession(context.paths, options.values.get("--server"));
   const client = new MyClient(session, context.fetch);
-  const ref = parseRef(required(options, "--agent"), session.accountId);
-  const agents = await client.request<any>("GET", "/api/auth/v1/agents");
-  const list: any[] = Array.isArray(agents) ? agents : agents.agents ?? [];
-  const target = list.find((item) => item.ownerAccountId === ref.ownerAccountId && item.agentId === ref.agentId);
-  if (target === undefined) throw new Error(`找不到 Agent ${ref.ownerAccountId}/${ref.agentId}（只能使用你拥有或被授权的 Agent）`);
+  const requested = required(options, "--agent");
   let team: { teamId: string; revision: number } | undefined;
   const teamId = options.values.get("--team");
   if (teamId !== undefined) {
@@ -836,16 +952,26 @@ async function taskCreate(rest: readonly string[], context: MyContext): Promise<
     throw new Error("--team-revision 只能与 --team 一起使用");
   }
   const idempotencyKey = options.values.get("--idempotency-key") ?? crypto.randomUUID();
-  const created = await client.request<any>("POST", "/api/auth/v1/personal-tasks", {
-    body: {
-      agent: { ownerAccountId: ref.ownerAccountId, agentId: ref.agentId, revision: target.revision },
-      input: taskInput(options),
-      idempotencyKey,
-      ...(team === undefined ? {} : { team }),
-    },
-  });
-  const requestId = created?.request?.requestId as string | undefined;
-  const consoleUrl = `${client.origin}/#tasks/${requestId}`;
+  // Submit through the same MCP tool as an Agent host: published entries win over an ordinary Agent at the same ref,
+  // and CLI callers use exactly the authorization the entry declares.
+  const mcp = await openPersonalMcp(session.origin, context);
+  let created: Record<string, any>;
+  try {
+    const directory = toolJson(await mcp.callTool("list_agents")) as { agents?: unknown };
+    if (!Array.isArray(directory.agents)) throw new Error("服务返回的 Agent 目录格式无效");
+    const rows = directory.agents.filter((item): item is Record<string, any> => item !== null && typeof item === "object");
+    const target = resolveTaskTarget(requested, rows, session.accountId);
+    // The MCP tool owns callability: an entry may be disabled without appearing as a row in list_agents.
+    // A CLI-side precheck here would claim a target is callable when submit_task still fails closed.
+    created = toolJson(await mcp.callTool("submit_task", {
+      agent: target.ref, input: taskInput(options), idempotencyKey,
+      ...(team === undefined ? {} : { teamId: team.teamId, teamRevision: team.revision }),
+    })) as Record<string, any>;
+  } finally {
+    await mcp.close().catch(() => undefined);
+  }
+  const requestId = created?.taskId as string | undefined;
+  const consoleUrl = `${session.origin}/#tasks/${requestId}`;
   const row = { ...created, idempotencyKey, consoleUrl };
   if (json) return success(row, true);
   return success([
@@ -854,6 +980,28 @@ async function taskCreate(rest: readonly string[], context: MyContext): Promise<
     `幂等键：${idempotencyKey}（重试使用 --idempotency-key ${idempotencyKey}）`,
     `控制台：${consoleUrl}`,
   ].join("\n"), false);
+}
+
+async function openPersonalMcp(origin: string, context: MyContext): Promise<McpClient> {
+  const session = readMcpSession(context.paths, origin);
+  if (session === null) throw new Error(`尚未登录或 MCP 凭据不可用，请运行 voxloom login --server ${origin}`);
+  return new McpClient({
+    url: `${origin}/api/mcp/v1`,
+    tokenProvider: { header: async () => `Bearer ${session.token}` },
+    clientInfo: { name: "voxloom-cli", version: "1" },
+    networkDetail: true,
+  });
+}
+
+/** Accept the stable `<owner>/<agent>` ref or the readable `@username:Agent` handle; ambiguity is refused. */
+function resolveTaskTarget(requested: string, rows: Array<Record<string, any>>, selfAccountId: string): Record<string, any> {
+  const handle = /^@([^:]+):(.+)$/u.exec(requested);
+  const matches = handle === null
+    ? rows.filter(row => row.ref === requested || (requested.includes("/") === false && row.agentId === requested && row.ownerAccountId === selfAccountId))
+    : rows.filter(row => row.ownerLabel === handle[1] && row.name === handle[2]);
+  if (matches.length === 0) throw new Error(`找不到 Agent ${requested}（只能使用你可见且可调用的 Agent；运行 voxloom my discover 查看）`);
+  if (matches.length > 1) throw new Error(`引用 ${requested} 匹配多个 Agent，请改用稳定引用：${matches.map(row => row.ref).join(", ")}`);
+  return matches[0]!;
 }
 
 async function taskList(rest: readonly string[], context: MyContext): Promise<CliResult> {
