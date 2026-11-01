@@ -1377,10 +1377,12 @@ export class PersonalToolsService implements PersonalHttpService {
     if (agent === null || !agent.enabled || agent.kind !== "local" || agent.revision !== parsed.agentRevision) {
       throw new PersonalControlError("CONFLICT", "The Agent is not owned, enabled or at the expected revision.");
     }
-    // A KB reference is not an entitlement. Until an entry can carry the publisher's KB grants and task-scoped
-    // leases, publishing such an Agent would silently ask for the caller's knowledge and fail after admission.
-    if (agent.knowloomKbs.length > 0) {
-      throw new PersonalControlError("INVALID_INPUT", "Knowledge-base Agents cannot be published until KB sharing is declared by the entry.");
+    // A KB reference is not an entitlement. The entry must declare exactly the Agent's KB references so a caller
+    // never receives an unreviewed KB, and the task lease is issued under the publisher rather than the caller.
+    const declaredKnowledge = [...new Set(parsed.knowledge)].sort();
+    const agentKnowledge = [...new Set(agent.knowloomKbs)].sort();
+    if (declaredKnowledge.length !== agentKnowledge.length || declaredKnowledge.some((ref, index) => ref !== agentKnowledge[index])) {
+      throw new PersonalControlError("INVALID_INPUT", "The entry's knowledge references must match the Agent's knowledge bases.");
     }
     for (const item of parsed.capabilities.plugins) {
       let installed = false;
@@ -1479,7 +1481,9 @@ export class PersonalToolsService implements PersonalHttpService {
     if (!usable.ok) fail(usable.reason === "not_granted" ? "NOT_FOUND" : "UNAVAILABLE");
     const current = this.#execution === null ? null : (this.#execution.loadAgent ?? loadTenantAgentDefinition)(this.#execution.paths, { ownerAccountId: entry.ownerAccountId, agentId: entry.agentId, revision: 0 });
     if (current === null || !current.enabled || current.kind !== "local" || current.revision !== entry.agentRevision) fail("CONFLICT");
-    if (current.knowloomKbs.length > 0) fail("UNAVAILABLE");
+    // The entry revision pins both the Agent definition and the exact KB capability declaration.
+    const declaredKnowledge = [...new Set(entry.knowledge)].sort(), agentKnowledge = [...new Set(current.knowloomKbs)].sort();
+    if (declaredKnowledge.length !== agentKnowledge.length || declaredKnowledge.some((kb, index) => kb !== agentKnowledge[index])) fail("CONFLICT");
     const ownerPolicy = this.#resolveAgent(entry.ownerAccountId, { ownerAccountId: entry.ownerAccountId, agentId: entry.agentId, revision: entry.agentRevision });
     if (ownerPolicy === null) fail("UNAVAILABLE");
     const actionIds = ownerPolicy.actionIds.filter(id => {
@@ -2532,18 +2536,23 @@ export class PersonalToolsService implements PersonalHttpService {
     const request = this.#store.readRequest(principalAccountId(tracked.authority), tracked.requestId);
     // A platform Agent's channel-bound KBs are group resources, not the sharer's private knowledge.
     // The knowledge preparer still verifies the admitted channel, live binding and each requested KB.
-    const allowBoundKnowledge = tracked.sharedPlugins === null
+    const entryKnowledge = this.#entryKnowledge(request);
+    const allowBoundKnowledge = tracked.sharedPlugins === null || entryKnowledge !== null
       || request.agent.ownerAccountId === PLATFORM_OWNER_ACCOUNT_ID && tracked.sharedPlugins.hostAccountId === PLATFORM_OWNER_ACCOUNT_ID;
     if (!allowBoundKnowledge) wire.knowloomKbs = [];
+    // The entry's declaration is the ceiling: a task may never broaden it to another publisher KB.
+    const requestedKbIds: readonly string[] = entryKnowledge === null ? (input.knowloomKbs ?? [])
+      : (input.knowloomKbs ?? []).filter(id => entryKnowledge.kbIds.includes(id));
+    if (entryKnowledge !== null && requestedKbIds.length !== (input.knowloomKbs?.length ?? 0)) throw new Error("personal_knowledge_scope_mismatch");
     if (tracked.runRef === null) {
       const delegation = this.#workbenchDelegation(tracked);
       const loopPort = this.#loopPort(tracked, request);
       tracked.deadlineAt = tracked.maxWallSeconds === null ? null : Date.now() + tracked.maxWallSeconds * 1000;
-      if (allowBoundKnowledge && (input.knowloomKbs?.length ?? 0) > 0) {
+      if (allowBoundKnowledge && requestedKbIds.length > 0) {
         const prepare = this.#execution?.knowledge;
         if (!prepare || this.#rehearsal) throw new Error("personal_knowledge_unavailable");
         tracked.knowledge = await prepare({
-          userId: principalAccountId(tracked.authority), agent: request.agent, source: request.source, requestedKbIds: input.knowloomKbs!,
+          userId: entryKnowledge?.ownerAccountId ?? principalAccountId(tracked.authority), agent: request.agent, source: request.source, requestedKbIds,
           isLive: () => !tracked.retired && tracked.final === null && !this.#revoked(tracked)
             && this.#isUserEnabled(principalAccountId(tracked.authority)) && link.isLive(),
           beforeAccess: async access => {
@@ -3230,6 +3239,23 @@ export class PersonalToolsService implements PersonalHttpService {
         && account.identity?.organizationId === identity.organizationId && account.identity.subjectId === identity.subjectId;
     } catch { return false; }
   }
+  /**
+   * The publisher's KB grant an admitted entry task may use. Only the exact entry binding that submitted the task
+   * is accepted; any withdrawal, revision or fingerprint drift fails the dispatch instead of falling back to the caller.
+   */
+  #entryKnowledge(request: PersonalAdmittedRequest): { ownerAccountId: string; kbIds: readonly string[] } | null {
+    const declared = request.source.mcpEntry;
+    if (declared === undefined) return null;
+    const entry = this.#mcpEntries.getById(declared.entryId);
+    if (entry === null || !entry.enabled || entry.ownerAccountId !== declared.ownerAccountId
+      || entry.ownerAccountId !== request.agent.ownerAccountId || entry.agentId !== request.agent.agentId
+      || entry.agentRevision !== request.agent.revision || entry.revision !== declared.revision
+      || entry.fingerprint !== declared.fingerprint) {
+      throw new Error("personal_shared_scope_required");
+    }
+    return { ownerAccountId: entry.ownerAccountId, kbIds: entry.knowledge };
+  }
+
   /** Revoke everything the parent minted for the run's scoped Runtime access: the knowledge lease and the MCP mount grant. */
   async #closeScoped(tracked: Tracked): Promise<void> {
     await Promise.all([this.#closeKnowledge(tracked), this.#closeMcp(tracked)]);

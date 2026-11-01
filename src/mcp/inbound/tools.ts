@@ -96,6 +96,8 @@ export const MCP_TOOLS: McpToolSpec[] = [
     ref: refProperty, expectedRevision: { type: "integer", minimum: 1 },
     audience: { type: "string", enum: ["granted", "registered", "public"] },
     anonymousExecution: { type: "boolean", description: "Allow real tasks without a personal token; default false." },
+    knowledge: { type: "array", maxItems: 64, items: { type: "string", minLength: 1, maxLength: 512 },
+      description: "Owner-authorized KB refs to share; must exactly match the Agent's knowledge references." },
     plugins: { type: "array", maxItems: 64, items: { type: "object", properties: {
       pluginId: { type: "string", minLength: 1, maxLength: 128 }, level: { type: "string", enum: ["read", "write", "high"] },
     }, required: ["pluginId", "level"], additionalProperties: false } },
@@ -191,7 +193,7 @@ export function entryPayload(entry: McpEntryView, ownerLabel?: string | null): R
     entryId: entry.entryId, ref: agentRef(entry), ownerAccountId: entry.ownerAccountId, agentId: entry.agentId,
     ...(ownerLabel === undefined || ownerLabel === null ? {} : { ownerLabel }),
     agentRevision: entry.agentRevision, audience: entry.audience, anonymousExecution: entry.anonymousExecution,
-    capabilities: entry.capabilities, revision: entry.revision, enabled: entry.enabled,
+    capabilities: entry.capabilities, knowledge: entry.knowledge, revision: entry.revision, enabled: entry.enabled,
   };
 }
 

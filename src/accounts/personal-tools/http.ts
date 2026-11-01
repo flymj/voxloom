@@ -594,6 +594,7 @@ export class PersonalHttp {
               expectedRevision: z.number().int().positive(),
               audience: z.enum(["granted", "registered", "public"]),
               anonymousExecution: z.boolean().optional(),
+              knowledge: z.array(z.string().trim().min(1).max(512)).max(64).optional(),
               capabilities: z.object({
                 plugins: z.array(z.object({ pluginId: z.string().min(1).max(128), level: z.enum(["read", "write", "high"]) }).strict()).max(64).default([]),
                 mcp: z.array(z.object({
@@ -605,6 +606,7 @@ export class PersonalHttp {
             return await reply(() => publish(userId, {
               agentId: selected.agentId, agentRevision: entryBody.expectedRevision, audience: entryBody.audience,
               anonymousExecution: entryBody.anonymousExecution ?? false, capabilities: entryBody.capabilities,
+              knowledge: entryBody.knowledge ?? [],
             }), mcpEntryViewSchema);
           }
           const unpublish = this.service.unpublishMcpEntry?.bind(this.service);

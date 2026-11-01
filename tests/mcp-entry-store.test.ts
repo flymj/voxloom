@@ -31,6 +31,20 @@ test("publish is revisioned, canonical and persists only the declared capabiliti
   expect(store.get(owner, agentId)).toEqual(widened);
 });
 
+test("knowledge declarations are canonical, persisted and bound into the fingerprint", () => {
+  const { store } = fixture();
+  const first = store.publish(owner, { ...input, knowledge: ["self:zeta", "self:alpha"] });
+  expect(first.knowledge).toEqual(["self:alpha", "self:zeta"]);
+  // Declaration order is not a change; the same set keeps the revision and entry.
+  const replay = store.publish(owner, { ...input, knowledge: ["self:alpha", "self:zeta"] });
+  expect(replay).toMatchObject({ entryId: first.entryId, revision: 1, fingerprint: first.fingerprint });
+  const narrowed = store.publish(owner, { ...input, knowledge: ["self:alpha"] });
+  expect(narrowed).toMatchObject({ entryId: first.entryId, revision: 2, knowledge: ["self:alpha"] });
+  expect(narrowed.fingerprint).not.toBe(first.fingerprint);
+  expect(() => store.publish(owner, { ...input, knowledge: ["self:alpha", "self:alpha"] })).toThrow("duplicate knowledge reference");
+  expect(store.get(owner, agentId)).toEqual(narrowed);
+});
+
 test("one entry per owner Agent, disable is CAS and other owners cannot read it", () => {
   const { store } = fixture();
   const entry = store.publish(owner, input);

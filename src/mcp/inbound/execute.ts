@@ -128,8 +128,13 @@ export async function executeInboundTool(name: string, args: Record<string, unkn
         const plugins = args.plugins === undefined ? [] : args.plugins;
         const mcp = args.mcp === undefined ? [] : args.mcp;
         if (!Array.isArray(plugins) || plugins.length > 64 || !Array.isArray(mcp) || mcp.length > 32) throw new McpToolError("invalid_arguments", "plugins or mcp exceed their bounds.");
+        const knowledge = args.knowledge === undefined ? [] : args.knowledge;
+        if (!Array.isArray(knowledge) || knowledge.length > 64
+          || knowledge.some(item => typeof item !== "string" || item.trim() === "" || item.length > 512)) {
+          throw new McpToolError("invalid_arguments", "knowledge must be an array of KB refs.");
+        }
         const input = { agentId: ref.agentId, agentRevision: expectedRevision, audience, anonymousExecution,
-          capabilities: { plugins, mcp } } as McpEntryInput;
+          capabilities: { plugins, mcp }, knowledge } as McpEntryInput;
         return ok(entryPayload(await context.service.publishMcpEntry(principal.userId, input)));
       }
       case "unpublish_agent": {

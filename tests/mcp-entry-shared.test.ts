@@ -41,13 +41,18 @@ async function fixture() {
     cancelRun: async () => {}, awaitRun: () => new Promise(() => {}), releaseRun: () => {},
   };
   const calls: Array<{ userId: string; actionId: string }> = [];
+  const knowledgeCalls: Array<{ userId: string; requestedKbIds: string[] }> = [];
   const driver: PersonalActionDriver = { async *execute(input) { calls.push({ userId: input.userId, actionId: input.action.actionId }); yield { kind: "completed", payload: { result: { servedFor: input.userId } } } as PersonalExecutionEvent; } };
   const service = new PersonalToolsService({
     platformRoot: root, isUserEnabled: () => true,
     resolveAgent: (userId) => userId === PLATFORM_OWNER_ACCOUNT_ID ? { revision: 1, catalogRevision: 1, actionIds: ["dws.doc.search"] } : null,
-    execution: { paths, loadAgent: (_paths, ref) => registry.getAgent(ref.agentId), executor: { link: () => link, boundaryVerified: () => true }, driver },
+    execution: { paths, loadAgent: (_paths, ref) => registry.getAgent(ref.agentId), executor: { link: () => link, boundaryVerified: () => true }, driver,
+      knowledge: async (input) => {
+        knowledgeCalls.push({ userId: input.userId, requestedKbIds: [...input.requestedKbIds] });
+        return { grant: { serverId: "fixture-knowledge", url: "http://127.0.0.1:1", token: "grant", kbIds: [...input.requestedKbIds] }, close: async () => {} };
+      } },
   }); cleanups.push(() => service.close());
-  return { root, paths, registry, agent, service, dispatches, calls, callbacks: service.executorCallbacks()! };
+  return { root, paths, registry, agent, service, dispatches, calls, knowledgeCalls, callbacks: service.executorCallbacks()! };
 }
 
 function toolRunner(callbacks: NonNullable<ReturnType<PersonalToolsService["executorCallbacks"]>>, dispatch: Parameters<PersonalExecutorLink["dispatchRun"]>[0]) {
@@ -112,13 +117,36 @@ test("the entry's declared level refuses a write and withdrawal stops the next c
   })).rejects.toMatchObject({ code: "UNAVAILABLE" });
 });
 
-test("an Agent with knowledge references is refused until the entry can declare KB sharing", async () => {
+test("an entry declares the Agent's KB references and leases them under the publisher", async () => {
   const f = await fixture();
   const withKb = f.registry.createAgent({ displayName: "KB reviewer", modelId: "fixture.model", instructions: "Review.", knowloomKbs: ["self:kb"] });
+  // A KB Agent cannot be published with an empty or different declaration.
   await expect(f.service.publishMcpEntry(PLATFORM_OWNER_ACCOUNT_ID, {
     agentId: withKb.agentId, agentRevision: withKb.revision, audience: "registered", anonymousExecution: false,
     capabilities: { plugins: [], mcp: [] },
   })).rejects.toMatchObject({ code: "INVALID_INPUT" });
+  await expect(f.service.publishMcpEntry(PLATFORM_OWNER_ACCOUNT_ID, {
+    agentId: withKb.agentId, agentRevision: withKb.revision, audience: "registered", anonymousExecution: false,
+    capabilities: { plugins: [], mcp: [] }, knowledge: ["self:other"],
+  })).rejects.toMatchObject({ code: "INVALID_INPUT" });
+  // A non-KB Agent cannot smuggle an undeclared sharing grant into its entry.
+  await expect(f.service.publishMcpEntry(PLATFORM_OWNER_ACCOUNT_ID, {
+    agentId: f.agent.agentId, agentRevision: f.agent.revision, audience: "registered", anonymousExecution: false,
+    capabilities: { plugins: [], mcp: [] }, knowledge: ["self:kb"],
+  })).rejects.toMatchObject({ code: "INVALID_INPUT" });
+  const entry = await f.service.publishMcpEntry(PLATFORM_OWNER_ACCOUNT_ID, {
+    agentId: withKb.agentId, agentRevision: withKb.revision, audience: "registered", anonymousExecution: false,
+    capabilities: { plugins: [], mcp: [] }, knowledge: ["self:kb"],
+  });
+  expect(entry.knowledge).toEqual(["self:kb"]);
+  const task = await f.service.createMcpEntryTask(caller, entry, {
+    agent: { ownerAccountId: PLATFORM_OWNER_ACCOUNT_ID, agentId: withKb.agentId, revision: withKb.revision },
+    input: "Answer from the shared knowledge base", idempotencyKey: randomUUID(),
+  });
+  expect(task.status).not.toBe("failed");
+  for (let i = 0; i < 100 && f.knowledgeCalls.length === 0; i += 1) await Bun.sleep(10);
+  expect(f.knowledgeCalls).toEqual([{ userId: PLATFORM_OWNER_ACCOUNT_ID, requestedKbIds: ["self:kb"] }]);
+  expect(f.dispatches[0]?.knowledge).toMatchObject({ kbIds: ["self:kb"] });
 });
 
 test("an entry with audience granted still requires an existing Agent grant", async () => {
