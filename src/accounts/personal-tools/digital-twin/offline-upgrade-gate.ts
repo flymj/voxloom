@@ -5,9 +5,12 @@ import { spawnSync } from 'node:child_process';
 import {createHash,randomUUID} from 'node:crypto';
 import {readBootIdentity,type BootIdentity} from '../process-evidence.ts';
 import {QUARANTINE_DDL as QUARANTINE_METADATA_SCHEMA,readQuarantineSchema,type TrustedReadContext} from './runtime-quarantine-producer.ts';
+import {scheduleQuarantinePolicy} from './runtime-quarantine-schedules.ts';
+import {canonicalQuarantineSql} from './runtime-quarantine-sql.ts';
+import {SCHEMA26_OBJECTS,SCHEMA26_COLUMNS,SCHEMA26_NON_TABLE_SQL} from './runtime-quarantine-schema26.ts';
 import {quarantineDigest} from './runtime-quarantine-validation.ts';
 import {readStoredQuarantineReceipt,type OfflineQuarantineMaintenance} from './runtime-quarantine-cli.ts';
-import {migrateTwins35To36} from './multi-migration.ts';
+import {migrateTwins35To36,twin35MigrationPolicy} from './multi-migration.ts';
 
 /** Evidence is sampled both before and after the SQLite write lock is acquired. */
 export interface OfflineEvidence {
@@ -211,7 +214,9 @@ export function runOfflineTwinUpgrade(databasePath: string, migrate: (db: Databa
 
 
 function syncResult<T>(value:T):T {if(value&&typeof(value as {then?:unknown}).then==='function')throw Error('twin_upgrade_async_callback');return value;}
-function maintenance<T>(databasePath:string,readEvidence:(path:string)=>OfflineEvidence,boot:()=>BootIdentity,handler:(session:OfflineQuarantineMaintenance)=>T):T {
+export interface TrustedTwinMigration {migrate:(db:Database)=>void;policy:unknown}
+const defaultTwinMigration:TrustedTwinMigration={migrate:migrateTwins35To36,policy:{sourceVersions:[35,36],targetVersion:36,versionMatrix:[[35,36,twin35MigrationPolicy()]]}};
+function maintenance<T>(databasePath:string,readEvidence:(path:string)=>OfflineEvidence,boot:()=>BootIdentity,handler:(session:OfflineQuarantineMaintenance)=>T,migration:TrustedTwinMigration):T {
  const canonical=realpathSync(databasePath);
  return withLease(dirname(canonical),()=>{
   assertEvidence(readEvidence(canonical));
@@ -224,8 +229,8 @@ function maintenance<T>(databasePath:string,readEvidence:(path:string)=>OfflineE
   try{
    unchanged();db.exec('PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON; PRAGMA trusted_schema=OFF');
    const clone=Database.deserialize(db.serialize());let targetSchema:TrustedReadContext['session']['targetSchema'];
-   try{const v=readQuarantineSchema(clone).version;if(v===35)clone.transaction(()=>{if(!clone.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='personal_runtime_quarantine_metadata'").get())clone.exec(QUARANTINE_METADATA_SCHEMA);migrateTwins35To36(clone);}).immediate();else if(v!==36)throw Error('runtime_quarantine_unsupported_schema');targetSchema=readQuarantineSchema(clone);}finally{clone.close();}
-   const migrationDigest=quarantineDigest({policy:'voxloom-exact-runtime-quarantine-v2',migration:migrateTwins35To36.toString(),metadata:QUARANTINE_METADATA_SCHEMA,targetSchema});
+   try{const v=readQuarantineSchema(clone).version;if(v===26||v===35)clone.transaction(()=>{if(!clone.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='personal_runtime_quarantine_metadata'").get())clone.exec(QUARANTINE_METADATA_SCHEMA);syncResult(migration.migrate(clone));}).immediate();else if(v!==36)throw Error('runtime_quarantine_unsupported_schema');targetSchema=readQuarantineSchema(clone);if(targetSchema.version!==36)throw Error('runtime_quarantine_migration_target_changed');}finally{clone.close();}
+   const migrationDigest=quarantineDigest({policy:'voxloom-exact-runtime-quarantine-v4',migration:migration.migrate.toString(),versionMatrix:migration.policy,sourceProjection:{objects:SCHEMA26_OBJECTS,columns:SCHEMA26_COLUMNS,nonTableSql:SCHEMA26_NON_TABLE_SQL,sqlPolicy:canonicalQuarantineSql.toString()},scheduleQuarantine:scheduleQuarantinePolicy(),metadata:QUARANTINE_METADATA_SCHEMA,targetSchema});
    const context=():TrustedReadContext=>{unchanged();const identity=boot(),now=Date.now();if(!Number.isSafeInteger(identity.bootTimeMs)||identity.bootTimeMs<=0)throw Error('twin_upgrade_boot_unavailable');return{file:{canonicalPath:canonical,device:String(original.dev),inode:String(original.ino),ownerUid:Number(original.uid)},session:{bootId:identity.bootId??`darwin-boot:${identity.bootTimeMs}`,observedAt:now,operatorUid:process.getuid!(),migrationDigest,targetSchema},now};};
    const immediate=<R>(fn:(db:Database)=>R):R=>{boundary();if(db.inTransaction)throw Error('twin_upgrade_invalid_transaction');return db.transaction(()=>{boundary();const value=syncResult(fn(db));boundary();return value;}).immediate();};
    const session:OfflineQuarantineMaintenance={context,
@@ -238,13 +243,13 @@ function maintenance<T>(databasePath:string,readEvidence:(path:string)=>OfflineE
      const path=join(directory,`post-revocation-${nonces[0]!.nonce}-${randomUUID()}.sqlite`),bytes=db.serialize();const fd=openSync(path,constants.O_WRONLY|constants.O_CREAT|constants.O_EXCL|constants.O_NOFOLLOW,0o600);try{writeFileSync(fd,bytes);fsyncSync(fd);}finally{closeSync(fd);}
      const sha256=createHash('sha256').update(bytes).digest('hex'),check=openSync(path,constants.O_RDONLY|constants.O_NOFOLLOW);try{if(fstatSync(check).size!==bytes.length)throw Error('runtime_quarantine_backup_invalid');const actual=createHash('sha256'),part=Buffer.alloc(1024*1024);for(;;){const n=readSync(check,part,0,part.length,null);if(!n)break;actual.update(part.subarray(0,n));}if(actual.digest('hex')!==sha256)throw Error('runtime_quarantine_backup_invalid');}finally{closeSync(check);}boundary();return{path,sha256};
     },
-    migrateVerified:nonce=>immediate(database=>{const current=context(),receipt=readStoredQuarantineReceipt(database,current,nonce);if(receipt.plan.migrationDigest!==current.session.migrationDigest||receipt.plan.targetSchema.version!==current.session.targetSchema.version||receipt.plan.targetSchema.digest!==current.session.targetSchema.digest)throw Error('runtime_quarantine_migration_policy_changed');assertDurableQuiescence(database,receipt.plan.entries.map(e=>e.claim.ticket),receipt.plan.effects.quarantinedActive??[]);const before=readQuarantineSchema(database);if(before.version===35)migrateTwins35To36(database);const after=readQuarantineSchema(database);if(after.version!==receipt.plan.targetSchema.version||after.digest!==receipt.plan.targetSchema.digest)throw Error('runtime_quarantine_migration_target_changed');return{schemaVersion:after.version};}),
+    migrateVerified:nonce=>immediate(database=>{const current=context(),receipt=readStoredQuarantineReceipt(database,current,nonce);if(receipt.plan.migrationDigest!==current.session.migrationDigest||receipt.plan.targetSchema.version!==current.session.targetSchema.version||receipt.plan.targetSchema.digest!==current.session.targetSchema.digest)throw Error('runtime_quarantine_migration_policy_changed');assertDurableQuiescence(database,receipt.plan.entries.map(e=>e.claim.ticket),receipt.plan.effects.quarantinedActive??[]);const before=readQuarantineSchema(database);if(before.version===26||before.version===35)syncResult(migration.migrate(database));const after=readQuarantineSchema(database);if(after.version!==receipt.plan.targetSchema.version||after.digest!==receipt.plan.targetSchema.digest)throw Error('runtime_quarantine_migration_target_changed');return{schemaVersion:after.version};}),
    };
    return syncResult(handler(session));
   }finally{db.close();}
  });
 }
 /** Production maintenance always owns the real lease, OS evidence and file facts. */
-export function withOfflineTwinMaintenance<T>(databasePath:string,handler:(session:OfflineQuarantineMaintenance)=>T):T {return maintenance(databasePath,readOfflineEvidence,readBootIdentity,handler);}
+export function withOfflineTwinMaintenance<T>(databasePath:string,handler:(session:OfflineQuarantineMaintenance)=>T,migration:TrustedTwinMigration=defaultTwinMigration):T {return maintenance(databasePath,readOfflineEvidence,readBootIdentity,handler,migration);}
 /** Controlled fixtures only; no production CLI path accepts these readers. */
-export function withOfflineTwinMaintenanceForTest<T>(databasePath:string,evidence:()=>OfflineEvidence,boot:()=>BootIdentity,handler:(session:OfflineQuarantineMaintenance)=>T):T {return maintenance(databasePath,()=>evidence(),boot,handler);}
+export function withOfflineTwinMaintenanceForTest<T>(databasePath:string,evidence:()=>OfflineEvidence,boot:()=>BootIdentity,handler:(session:OfflineQuarantineMaintenance)=>T,migration:TrustedTwinMigration=defaultTwinMigration):T {return maintenance(databasePath,()=>evidence(),boot,handler,migration);}

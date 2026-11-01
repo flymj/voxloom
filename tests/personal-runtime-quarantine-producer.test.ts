@@ -76,13 +76,12 @@ test('pending approvals and released operations retain exact bytes; changed hist
  const r=f.apply(p);expect(f.db.query('SELECT * FROM personal_approvals').all()).toEqual(before);expect(validateReceipt(r,f.facts()).ok).toBe(true);
  f.db.query("UPDATE personal_operations SET arguments_json='changed'").run();expect(validateReceipt(r,f.facts()).ok).toBe(false);
  }finally{f.db.close();}});
-test('ledger insertion failure rolls back all request updates with an existing UUID',()=>{const f=fixture();try{
+test('untrusted ledger DDL and insertion trigger are rejected before any request update',()=>{const f=fixture();try{
  f.db.exec(`CREATE TABLE personal_runtime_quarantine_metadata(singleton INTEGER PRIMARY KEY,db_uuid TEXT NOT NULL);
  CREATE TABLE personal_runtime_quarantine_ledger(nonce TEXT PRIMARY KEY,manifest_digest TEXT,receipt_json TEXT);
  CREATE TRIGGER injected_ledger BEFORE INSERT ON personal_runtime_quarantine_ledger BEGIN SELECT RAISE(ABORT,'ledger_failure'); END;`);
  f.db.query('INSERT INTO personal_runtime_quarantine_metadata VALUES(1,?)').run(randomUUID());
- const p=prepareQuarantine(f.db,f.context,f.selected);expect(p.proposedUuid).toBeNull();
- f.db.transaction(()=>{expect(()=>applyQuarantineInTransaction(f.db,p,f.facts(),quarantineDigest(p),now)).toThrow('ledger_failure');}).immediate();
+ const before=f.db.serialize();expect(()=>prepareQuarantine(f.db,f.context,f.selected)).toThrow('runtime_quarantine_untrusted_audit_schema');expect(f.db.serialize()).toEqual(before);
  expect(f.db.query('SELECT COUNT(*) n FROM personal_requests WHERE revoked_at IS NOT NULL').get()).toEqual({n:0});
  expect(f.db.query('SELECT * FROM personal_runtime_quarantine_ledger').all()).toEqual([]);
  }finally{f.db.close();}});

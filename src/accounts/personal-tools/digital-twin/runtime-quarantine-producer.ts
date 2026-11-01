@@ -3,6 +3,9 @@
  * No HTTP or runtime-model entry point may expose these functions.
  */
 import {Database} from 'bun:sqlite';
+import {readScheduleQuarantine,retireScheduleDeliveries} from './runtime-quarantine-schedules.ts';
+import {canonicalQuarantineSql} from './runtime-quarantine-sql.ts';
+import {SCHEMA26_OBJECTS,SCHEMA26_COLUMNS,SCHEMA26_NON_TABLE_SQL} from './runtime-quarantine-schema26.ts';
 import {randomUUID,createHash} from 'node:crypto';
 import {quarantineDigest,quarantineRowHash,validatePlan,validateReceipt,type RuntimeQuarantinePlan,type RuntimeQuarantineFacts,type RuntimeQuarantineReceipt,type RuntimeQuarantineEntry} from './runtime-quarantine-validation.ts';
 export type QuarantineManifest=RuntimeQuarantinePlan;
@@ -33,10 +36,37 @@ function has(db:Database,name:string):boolean{return db.query("SELECT 1 FROM sql
 function digestRows(value:Row[]):string{return quarantineDigest(value.map(row=>quarantineDigest(row)).sort());}
 function schema(db:Database):RuntimeQuarantineFacts['database']['schema']{
  const version=(db.query('PRAGMA user_version').get() as {user_version:number}).user_version;
- if(version!==35&&version!==36)fail('unsupported_schema');
+ if(![26,35,36].includes(version))fail('unsupported_schema');
+ assertOverlaySchema(db);
+ if(version===26){
+  // schema26 predates every Twin table. Only this explicitly known projection
+  // may interpret their absence as empty; arbitrary tables/columns never do.
+  const quarantineNames=new Set([META,LEDGER,'runtime_quarantine_metadata_no_update','runtime_quarantine_metadata_no_delete','runtime_quarantine_ledger_no_update','runtime_quarantine_ledger_no_delete']);
+  const objects=rows(db,"SELECT type,name,tbl_name FROM sqlite_master WHERE sql IS NOT NULL ORDER BY type,name");
+  const overlay=objects.filter(row=>quarantineNames.has(String(row.name)));
+  const expectedOverlay=[{type:'table',name:META,tbl_name:META},{type:'table',name:LEDGER,tbl_name:LEDGER},
+   ...(['metadata','ledger'] as const).flatMap(kind=>['update','delete'].map(action=>({type:'trigger',name:`runtime_quarantine_${kind}_no_${action}`,tbl_name:kind==='metadata'?META:LEDGER})))].sort((a,b)=>`${a.type}:${a.name}`.localeCompare(`${b.type}:${b.name}`));
+  if(overlay.length&&quarantineDigest(overlay)!==quarantineDigest(expectedOverlay))fail('unknown_schema26_overlay');
+  const actual=objects.filter(row=>!quarantineNames.has(String(row.name)));
+  if(quarantineDigest(actual)!==quarantineDigest(SCHEMA26_OBJECTS))fail('unknown_schema26_projection');
+  for(const row of rows(db,"SELECT name,sql FROM sqlite_master WHERE sql IS NOT NULL AND type<>'table' ORDER BY name")){if(quarantineNames.has(String(row.name)))continue;const expected=SCHEMA26_NON_TABLE_SQL[String(row.name)];if(!expected||canonicalQuarantineSql(String(row.sql))!==canonicalQuarantineSql(expected))fail('unknown_schema26_executable_sql');}
+  const columns={...SCHEMA26_COLUMNS,...(overlay.length?{[META]:['db_uuid','singleton'],[LEDGER]:['manifest_digest','nonce','receipt_json']}:{})};
+  for(const [table,expected] of Object.entries(columns))if(rows(db,`PRAGMA table_info(${table})`).map(r=>String(r.name)).sort().join()!==expected.join())fail('unknown_schema26_columns');
+ }
  return {version,digest:quarantineDigest(rows(db,"SELECT type,name,tbl_name,sql FROM sqlite_master WHERE sql IS NOT NULL ORDER BY type,name"))};
 }
+let expectedOverlaySql:Row[]|undefined;
+/** Existing audit objects are executable SQL, not merely names and columns. */
+function assertOverlaySchema(db:Database):void {
+ if(!expectedOverlaySql){const trusted=new Database(':memory:');try{trusted.exec(QUARANTINE_DDL);expectedOverlaySql=rows(trusted,"SELECT type,name,tbl_name,sql FROM sqlite_master WHERE sql IS NOT NULL ORDER BY type,name");}finally{trusted.close();}}
+ const names=new Set(expectedOverlaySql.map(row=>String(row.name)));
+ const actual=rows(db,"SELECT type,name,tbl_name,sql FROM sqlite_master WHERE sql IS NOT NULL ORDER BY type,name").filter(row=>names.has(String(row.name))||row.tbl_name===META||row.tbl_name===LEDGER);
+ if(!actual.length)return;
+ const normalized=(objects:Row[])=>objects.map(row=>({...row,sql:canonicalQuarantineSql(String(row.sql))}));
+ if(quarantineDigest(normalized(actual))!==quarantineDigest(normalized(expectedOverlaySql)))fail('untrusted_audit_schema');
+}
 function metadata(db:Database):{uuid:string|null;nonces:string[]}{
+ assertOverlaySchema(db);
  if(!has(db,META)&&!has(db,LEDGER))return {uuid:null,nonces:[]};
  if(!has(db,META)||!has(db,LEDGER))fail('metadata_incomplete');
  const m=rows(db,`SELECT singleton,db_uuid FROM ${META}`);if(m.length!==1||m[0]!.singleton!==1||typeof m[0]!.db_uuid!=='string')fail('metadata_invalid');
@@ -48,7 +78,9 @@ function entries(db:Database):RuntimeQuarantineEntry[]{
  const s=db.query('SELECT * FROM personal_runtime_slots WHERE request_id=?').get(c.request_id!) as Row|null;
  const r=db.query('SELECT * FROM personal_requests WHERE request_id=?').get(c.request_id!) as Row|null;
  if(!s||!r)fail('missing_relation');
- if(c.phase!=='cleanup_pending'||c.closed_at!==null||s.phase!=='cleanup_pending'||[c.process_ref,c.connection_ref,r.runtime_json,r.runtime_run_id].some(v=>v!==null&&(typeof v!=='string'||!v.length)))fail('unsupported_occupation');
+ if(!['cleanup_pending','bound'].includes(String(c.phase))||c.closed_at!==null||s.phase!==c.phase||[c.process_ref,c.connection_ref,r.runtime_json,r.runtime_run_id].some(v=>v!==null&&(typeof v!=='string'||!v.length)))fail('unsupported_occupation');
+ if(c.phase==='bound'&&[c.process_ref,c.connection_ref,r.runtime_json,r.runtime_run_id].some(v=>typeof v!=='string'||!v.length))fail('bound_refs_required');
+ if(c.phase==='bound'&&![26,36].includes((db.query('PRAGMA user_version').get() as {user_version:number}).user_version))fail('unsupported_occupation');
  if(Object.keys(c).sort().join()!==['ticket','owner_nonce','request_id','user_id','generation','phase','process_ref','connection_ref','created_at','closed_at'].sort().join()||Object.keys(s).sort().join()!==['request_id','user_id','generation','revision','phase'].sort().join())fail('unknown_projection');
  if(Object.keys(r).sort().join()!==[...REQUEST_COLUMNS].sort().join())fail('unknown_request_projection');
  const immutable=Object.fromEntries(REQUEST_COLUMNS.filter(k=>k!=='revision'&&k!=='revoked_at').map(k=>[k,r[k]]));
@@ -95,11 +127,13 @@ function cohortDigest(db:Database,collection:Record<string,Row[]>,open:RuntimeQu
  return {digest:quarantineDigest({effects:result,descendantRequests:digestRows(requests.filter(r=>tokens.has(String(r.request_id))&&!roots.has(String(r.request_id))))}),pendingOperations:(selected.get('personal_operations')??[]).filter(r=>r.released_at===null).length};
 }
 function checkedEffectRows(db:Database,table:string,version:number):Row[]{
- const expected=EFFECT_COLUMNS[table];if(!expected)fail('unsupported_effect_table');
+ const expected=version===26?SCHEMA26_COLUMNS[table]:EFFECT_COLUMNS[table];if(!expected)fail('unsupported_effect_table');
  const actual=rows(db,`PRAGMA table_info(${table})`).map(r=>String(r.name)).sort();
  const allowed=version===36&&['twin_drafts','twin_resource_notices'].includes(table)&&actual.includes('twin_id')?[...expected,'twin_id'].sort():expected;
  if(actual.join()!==allowed.join())fail('effect_columns');
- const rs=rows(db,`SELECT * FROM ${table} LIMIT 100001`);
+ // The known v28→29 migration adds these exact defaults. Normalize only
+ // this audited projection so a permanent receipt survives that migration.
+ const rs=rows(db,`SELECT * FROM ${table} LIMIT 100001`).map(row=>version===26&&table==='personal_provider_claims'?{...row,claim_kind:'ordinary',stream_slot:null}:row);
  const time=(r:Row,k:string)=>{if(r[k]!==null&&(typeof r[k]!=='number'||!Number.isSafeInteger(r[k])||(r[k] as number)<0))fail('effect_timestamp');};
  const state=(r:Row,k:string,values:readonly string[])=>{if(typeof r[k]!=='string'||!values.includes(r[k] as string))fail('effect_state');};
  for(const r of rs){
@@ -119,11 +153,13 @@ function checkedEffectRows(db:Database,table:string,version:number):Row[]{
 function effects(db:Database,open:RuntimeQuarantineEntry[]):RuntimeQuarantineFacts['effects']{
  const version=(db.query('PRAGMA user_version').get() as {user_version:number}).user_version;
  const instanceCollection=Object.fromEntries(INSTANCE_EFFECT_TABLES.map(table=>{
-  if(version===35){if(has(db,table))fail('unexpected_instance_table');return [table,[]];}
+  if(version===26||version===35){if(has(db,table))fail('unexpected_instance_table');return [table,[]];}
   return [table,checkedEffectRows(db,table,version)];
  })) as Record<typeof INSTANCE_EFFECT_TABLES[number],Row[]>;
- const collection=Object.fromEntries(EFFECT_TABLES.map(table=>[table,checkedEffectRows(db,table,version)])) as Record<typeof EFFECT_TABLES[number],Row[]>;
- const cohort=cohortDigest(db,{...collection,...instanceCollection},open);
+ const collection=Object.fromEntries(EFFECT_TABLES.map(table=>[table,version===26&&!(table in SCHEMA26_COLUMNS)?[]:checkedEffectRows(db,table,version)])) as Record<typeof EFFECT_TABLES[number],Row[]>;
+ const schedules=readScheduleQuarantine(db,collection.personal_schedule_runs,open);
+ const immutableCollection={...collection,personal_schedule_runs:schedules.normalizedRows};
+ const cohort=cohortDigest(db,{...immutableCollection,...instanceCollection},open);
  const count=(table:typeof EFFECT_TABLES[number],fn:(row:Row)=>boolean)=>collection[table].filter(fn).length;
  // Unknown states are not interpreted as terminal; closure cannot be inferred.
  const terminalDrafts=new Set(['accepted','sent','unknown','rejected','expired','failed','cancelled']);
@@ -133,7 +169,7 @@ function effects(db:Database,open:RuntimeQuarantineEntry[]):RuntimeQuarantineFac
   +count('agent_calls',r=>!['completed','failed','cancelled'].includes(String(r.state)))
   +count('agent_waiters',r=>r.state==='pending')
   +count('a2a_inbound_tasks',r=>!['completed','failed','canceled','rejected'].includes(String(r.state)))
-  +count('personal_schedule_runs',r=>r.outcome==='pending'||r.delivery_outcome==='pending');
+  +count('personal_schedule_runs',r=>r.outcome==='pending'||r.delivery_outcome==='pending'&&!schedules.noAdmissions.some(item=>item.run.schedule_id===r.schedule_id&&item.run.scheduled_for===r.scheduled_for));
  // Every notice must have an actual outbox row. A dangling notice is not closed.
  const draftIds=new Set(collection.twin_drafts.map(r=>r.id));
  if([...collection.twin_resource_notices,...instanceCollection.twin_instance_notices].some(r=>!draftIds.has(r.draft_id)))fail('notice_closure_incomplete');
@@ -146,9 +182,9 @@ function effects(db:Database,open:RuntimeQuarantineEntry[]):RuntimeQuarantineFac
   const projected={identity_json:row.identity_json,conversation_id:row.conversation_id,message_id:row.message_id,sender_id:row.sender_id,task_id:row.task_id};
   return [{identityJson:String(row.identity_json),conversationId:String(row.conversation_id),messageId:String(row.message_id),senderId:String(row.sender_id),taskId:String(row.task_id),rowHash:quarantineDigest({kind:'twin_active',row:projected})}];
  }).sort((a,b)=>a.taskId.localeCompare(b.taskId));
- return {complete:true,digest:cohort.digest,snapshotDigest:quarantineDigest({legacy:Object.fromEntries(EFFECT_TABLES.map(t=>[t,digestRows(collection[t])])),instances:Object.fromEntries(INSTANCE_EFFECT_TABLES.map(t=>[t,digestRows(instanceCollection[t])]))}),
+ return {complete:true,digest:cohort.digest,snapshotDigest:quarantineDigest({legacy:Object.fromEntries(EFFECT_TABLES.map(t=>[t,digestRows(immutableCollection[t])])),instances:Object.fromEntries(INSTANCE_EFFECT_TABLES.map(t=>[t,digestRows(instanceCollection[t])]))}),
  unreleasedProviderClaims:count('personal_provider_claims',r=>r.released_at===null),unclosedIntents:count('personal_process_intents',r=>r.closed_at===null),activeTasks:collection.twin_active_tasks.length+instanceCollection.twin_instance_active.length,...(quarantinedActive.length?{quarantinedActive}:{}),
- sendingDrafts:count('twin_drafts',r=>r.status==='sending'),pendingEffects,streamOwners:collection.personal_twin_stream_owners.length,liveSubscriptions:count('personal_twin_stream_subscriptions',r=>r.stopped_at===null)};
+ sendingDrafts:count('twin_drafts',r=>r.status==='sending'),pendingEffects,...(schedules.deliveries.length?{scheduleDeliveries:schedules.deliveries}:{}),...(schedules.noAdmissions.length?{scheduleNoAdmissions:schedules.noAdmissions}:{}),streamOwners:collection.personal_twin_stream_owners.length,liveSubscriptions:count('personal_twin_stream_subscriptions',r=>r.stopped_at===null)};
 }
 /** Reads SQL facts only; file/session evidence must come from the real offline gate. */
 export function readQuarantineFacts(db:Database,context:TrustedReadContext):RuntimeQuarantineFacts{
@@ -158,10 +194,11 @@ export function readQuarantineFacts(db:Database,context:TrustedReadContext):Runt
 function exactKey(e:RuntimeQuarantineEntry):ExactClaimKey {const {ticket,ownerNonce,requestId,userId,generation}=e.claim;return {ticket,ownerNonce,requestId,userId,generation};}
 export function prepareQuarantine(db:Database,context:TrustedReadContext,selected:readonly ExactClaimKey[]):QuarantineManifest{
  const f=readQuarantineFacts(db,context);
- if(f.database.schema.version!==35)fail('prepare_requires_schema35');
- if(![3,4].includes(selected.length)||new Set(selected.map(k=>k.ticket)).size!==selected.length||f.openClaims.length!==selected.length||quarantineDigest(selected.map(k=>quarantineDigest(k)).sort())!==quarantineDigest(f.openClaims.map(e=>quarantineDigest(exactKey(e))).sort()))fail('exact_cohort_required');
+ if(![26,35].includes(f.database.schema.version))fail('prepare_requires_known_source_schema');
+ if(selected.length<1||selected.length>500||new Set(selected.map(k=>k.ticket)).size!==selected.length||f.openClaims.length!==selected.length||quarantineDigest(selected.map(k=>quarantineDigest(k)).sort())!==quarantineDigest(f.openClaims.map(e=>quarantineDigest(exactKey(e))).sort()))fail('exact_cohort_required');
  const p:QuarantineManifest={version:1,operation:'quarantine_runtime_authority',database:f.database,proposedUuid:f.database.uuid===null?randomUUID():null,entries:f.openClaims,effects:f.effects,bootId:f.session.bootId,operatorUid:f.session.operatorUid,migrationDigest:f.session.migrationDigest,targetSchema:f.session.targetSchema,nonce:randomUUID(),createdAt:context.now,expiresAt:context.now+300_000};
- for(const key of ['unreleasedProviderClaims','unclosedIntents','sendingDrafts','pendingEffects','streamOwners','liveSubscriptions'] as const)if(f.effects[key]!==0)fail('blocked_'+key);
+ for(const key of ['unreleasedProviderClaims','unclosedIntents','sendingDrafts','streamOwners','liveSubscriptions'] as const)if(f.effects[key]!==0)fail('blocked_'+key);
+ if(f.effects.pendingEffects!==(f.effects.scheduleDeliveries??[]).filter(item=>item.run.delivery_outcome==='pending').length)fail('blocked_pendingEffects');
  if(f.effects.activeTasks!==(f.effects.quarantinedActive?.length??0))fail('blocked_activeTasks');
  const result=validatePlan(p,f,context.now);if(!result.ok)fail(result.reason);return p;
 }
@@ -172,7 +209,7 @@ export function prepareQuarantine(db:Database,context:TrustedReadContext,selecte
 export function applyQuarantineInTransaction(db:Database,manifest:QuarantineManifest,facts:RuntimeQuarantineFacts,confirmedDigest:string,now:number):QuarantineReceipt{
  if(!db.inTransaction)fail('transaction_required');
  if(confirmedDigest!==quarantineDigest(manifest))fail('digest_mismatch');
- if(![3,4].includes(manifest.entries.length)||manifest.database.schema.version!==35)fail('exact_cohort_schema35_required');
+ if(manifest.entries.length<1||manifest.entries.length>500||![26,35].includes(manifest.database.schema.version))fail('exact_cohort_known_source_required');
  const context:TrustedReadContext={file:{canonicalPath:facts.database.canonicalPath,device:facts.database.device,inode:facts.database.inode,ownerUid:facts.database.ownerUid},session:facts.session,now};
  const actual=readQuarantineFacts(db,context);
  if(quarantineDigest(actual)!==quarantineDigest(facts))fail('stale_facts');
@@ -180,6 +217,7 @@ export function applyQuarantineInTransaction(db:Database,manifest:QuarantineMani
  return db.transaction(()=>{
   if(manifest.database.uuid===null){db.exec(QUARANTINE_DDL);db.query(`INSERT INTO ${META}(singleton,db_uuid) VALUES(1,?)`).run(manifest.proposedUuid);}
   for(const e of manifest.entries){if(e.request.revokedAt!==null)continue;const changed=db.query('UPDATE personal_requests SET revoked_at=?,revision=revision+1 WHERE request_id=? AND user_id=? AND revision=? AND revoked_at IS NULL').run(now,e.request.requestId,e.request.userId,e.request.revision);if(changed.changes!==1)fail('request_cas');}
+  retireScheduleDeliveries(db,manifest.effects.scheduleDeliveries??[]);
   const after=readQuarantineFacts(db,context);
   const receipt:QuarantineReceipt={version:1,plan:manifest,confirmedDigest,confirmedAt:now,appliedAt:now,physicalCleanup:'unknown',authority:'revoked',postDatabase:after.database,postEntries:after.openClaims,effects:after.effects};
   db.query(`INSERT INTO ${LEDGER}(nonce,manifest_digest,receipt_json) VALUES(?,?,?)`).run(manifest.nonce,confirmedDigest,JSON.stringify(receipt));

@@ -302,7 +302,9 @@ test("offline bundled personal-KB workflow crosses real root account gateway, de
       await h.page.refresh(); await b.settle();
       expect(b.observations.find(o => o.path === P + "/capabilities")?.status).toBe(200);
       expect(b.observations.find(o => o.path === P + "/kbs")?.status).toBe(200);
-      await b.click("新建知识库");
+      // The primary action now opens the guided source wizard; this E2E
+      // exercises the shipped manual upload/build controls through their public entry.
+      await b.click("高级：手动新建");
       h.input("managed-create-name", name); await b.click("创建知识库");
       const created = b.observations.find(o => o.path === P + "/kbs" && o.method === "POST")!;
       expect(created.status).toBe(200);

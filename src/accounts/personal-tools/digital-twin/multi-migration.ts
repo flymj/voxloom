@@ -55,3 +55,8 @@ export function migrateTwins35To36(db: Database): void {
     CREATE VIEW twin_configs AS SELECT i.owner,i.agent_id,i.identity_json,i.enabled,i.revision FROM twin_instances i JOIN twin_legacy_defaults d ON d.twin_id=i.id AND d.owner=i.owner;
     PRAGMA user_version=36;`);
 }
+
+/** Every code dependency of the trusted 35→36 migration, for offline policy pinning. */
+export function twin35MigrationPolicy(): {migration:string;normalizeAliases:string} {
+  return {migration:migrateTwins35To36.toString(),normalizeAliases:normalizeTwinAliases.toString()};
+}
