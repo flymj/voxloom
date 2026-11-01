@@ -432,6 +432,22 @@ test("task artifact downloads raw bytes to a private file and refuses to overwri
   expect(forced.stdout).toContain("3 字节");
 });
 
+test("my mcp add/remove hit the personal routes with exact bodies", async () => {
+  const { paths, login } = await cli();
+  await login();
+  const calls: Array<{ method: string | undefined; path: string; body?: unknown }> = [];
+  const run = (args: string[]) => runMy(args, { paths, json: false, fetch: (async (url: string, init?: RequestInit) => {
+    calls.push({ method: init?.method, path: new URL(url).pathname, ...(init?.body === undefined ? {} : { body: JSON.parse(String(init.body)) }) });
+    return new Response(JSON.stringify(init?.method === "DELETE" ? { serverId: "gitlab", removed: true } : { serverId: "gitlab", label: "GitLab", readOnly: true }), { status: 200 });
+  }) as unknown as typeof fetch });
+  const added = await run(["mcp", "add", "--id", "gitlab", "--label", "GitLab", "--url", "https://mcp.example.test/mcp"]);
+  expect(added.code).toBe(0);
+  expect(calls.at(-1)).toEqual({ method: "POST", path: "/api/auth/v1/mcp-servers", body: { serverId: "gitlab", label: "GitLab", url: "https://mcp.example.test/mcp" } });
+  const removed = await run(["mcp", "remove", "--id", "gitlab"]);
+  expect(removed.code).toBe(0);
+  expect(calls.at(-1)).toEqual({ method: "DELETE", path: "/api/auth/v1/mcp-servers/gitlab" });
+});
+
 test("CLI and Console hit the same server CAS: a Console save makes the CLI's stale apply/delete conflict, and vice versa", async () => {
   const { f, my, login, agent } = await cli();
   await login();

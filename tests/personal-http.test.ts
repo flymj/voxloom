@@ -89,6 +89,8 @@ async function fixture() {
       serverId: "gitlab", label: "GitLab", readOnly: true,
       tools: [{ name: "read_file", level: "read", levelSource: "annotation", description: "Read a file" }],
     }),
+    addMcpServer: (userId, input) => { calls.push({ method: "addMcpServer" as keyof PersonalHttpService, args: [userId, input] }); },
+    removeMcpServer: (userId, serverId) => { calls.push({ method: "removeMcpServer" as keyof PersonalHttpService, args: [userId, serverId] }); },
     listLoops: (userId) => { calls.push({ method: "listLoops" as keyof PersonalHttpService, args: [userId] });
       return [{ loopId: otherId, goal: "Watch", status: "waiting", revision: 1, nextWakeAt: null, summary: "", updatedAt: 100, resources: [] }]; },
     controlLoop: async (...args) => record("controlLoop" as keyof PersonalHttpService, args, {
@@ -991,6 +993,21 @@ test("mcp servers: list and readiness are authenticated and never expose the end
     tools: [{ name: "read_file", level: "read", levelSource: "annotation", description: "Read a file" }] });
   expect(JSON.stringify(tested)).not.toContain("mcp.example.test");
   expect(f.calls.at(-1)).toEqual({ method: "testMcpServer", args: [f.alice.user.userId, "gitlab"] });
+});
+
+test("mcp servers: add and remove are authenticated, strict and scoped to the caller", async () => {
+  const f = await fixture();
+  const servers = root + "mcp-servers";
+  expect((await response(f.http, request(null, servers, "POST", { serverId: "gitlab", label: "GitLab", url: "https://mcp.example.test/mcp" }))).status).toBe(401);
+  expect((await response(f.http, request(f.alice, servers, "POST", { serverId: "gitlab", label: "GitLab" }))).status).toBe(400);
+  const added = await response(f.http, request(f.alice, servers, "POST", { serverId: "gitlab", label: "GitLab", url: "https://mcp.example.test/mcp" }));
+  expect(added.status).toBe(200);
+  expect(await added.json()).toEqual({ serverId: "gitlab", label: "GitLab", readOnly: true });
+  expect(f.calls.at(-1)).toEqual({ method: "addMcpServer", args: [f.alice.user.userId, { serverId: "gitlab", label: "GitLab", url: "https://mcp.example.test/mcp" }] });
+  const removed = await response(f.http, request(f.alice, `${servers}/gitlab`, "DELETE"));
+  expect(removed.status).toBe(200);
+  expect(await removed.json()).toEqual({ serverId: "gitlab", removed: true });
+  expect(f.calls.at(-1)).toEqual({ method: "removeMcpServer", args: [f.alice.user.userId, "gitlab"] });
 });
 
 test("loops: list and actions are authenticated, UUID-checked and revision-bound", async () => {

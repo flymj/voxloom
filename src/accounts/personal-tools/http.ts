@@ -146,6 +146,10 @@ const mcpServerTestSchema = z.object({
   serverId: z.string().min(1), label: z.string(), readOnly: z.boolean(),
   tools: z.array(z.object({ name: z.string(), level: z.string(), levelSource: z.string(), description: z.string() }).strict()).max(10_000),
 }).strict();
+const mcpServerAddSchema = z.object({
+  serverId: z.string().trim().min(1).max(128), label: z.string().trim().min(1).max(200), url: z.string().trim().min(1).max(2048),
+}).strict();
+const mcpServerRemovedSchema = z.object({ serverId: z.string().min(1), removed: z.boolean() }).strict();
 
 type Route =
   | PluginRoute
@@ -162,6 +166,8 @@ type Route =
   | { kind: "loops" }
   | { kind: "loopAction"; id: string; action: "pause" | "resume" | "stop" }
   | { kind: "mcpServers" }
+  | { kind: "mcpServerAdd" }
+  | { kind: "mcpServerRemove"; id: string }
   | { kind: "mcpServerTest"; id: string }
   | { kind: "teamCheck" | "teamPreview"; id: string }
   | { kind: "scheduleAction"; id: string; action: "pause" | "resume" | "delete" }
@@ -201,6 +207,9 @@ function route(path: string, method: string): Route {
   if (agentEntry && (method === "PUT" || method === "DELETE")) return { kind: "agentEntry", agentId: input(personalUuidSchema, agentEntry[1]) };
   if (path === MODELS && method === "GET") return { kind: "models" };
   if (path === MCP_SERVERS && method === "GET") return { kind: "mcpServers" };
+  if (path === MCP_SERVERS && method === "POST") return { kind: "mcpServerAdd" };
+  const mcpServerRemove = /^\/api\/auth\/v1\/mcp-servers\/([^/]+)$/.exec(path);
+  if (mcpServerRemove && method === "DELETE") return { kind: "mcpServerRemove", id: mcpServerRemove[1]! };
   const mcpServerTest = /^\/api\/auth\/v1\/mcp-servers\/([^/]+)\/test$/.exec(path);
   if (mcpServerTest && method === "POST") return { kind: "mcpServerTest", id: mcpServerTest[1]! };
   if (path === LOOPS && method === "GET") return { kind: "loops" };
@@ -645,6 +654,20 @@ export class PersonalHttp {
           const list = this.service.listMcpServers?.bind(this.service);
           if (list === undefined) return fail("unavailable");
           return await reply(async () => ({ servers: list(userId) }), mcpServersSchema);
+        }
+        case "mcpServerAdd": {
+          const add = this.service.addMcpServer?.bind(this.service);
+          if (add === undefined) return fail("unavailable");
+          const data = input(mcpServerAddSchema, body);
+          return await reply(async () => {
+            add(userId, data);
+            return { serverId: data.serverId, label: data.label, readOnly: true };
+          }, z.object({ serverId: z.string(), label: z.string(), readOnly: z.literal(true) }).strict());
+        }
+        case "mcpServerRemove": {
+          const remove = this.service.removeMcpServer?.bind(this.service);
+          if (remove === undefined) return fail("unavailable");
+          return await reply(async () => { remove(userId, selected.id); return { serverId: selected.id, removed: true }; }, mcpServerRemovedSchema);
         }
         case "mcpServerTest": {
           const test = this.service.testMcpServer?.bind(this.service);
