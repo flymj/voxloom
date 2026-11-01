@@ -152,7 +152,7 @@ export const MCP_TOOLS: McpToolSpec[] = [
   { name: "test_mcp_server", description: "Read-only readiness check for one configured MCP server: reachability and the tool levels publish_agent can declare. Never returns URLs or credentials.", inputSchema: { type: "object", properties: {
     serverId: { type: "string", minLength: 1, maxLength: 128 },
   }, required: ["serverId"], additionalProperties: false } },
-  { name: "add_mcp_server", description: "Add one unauthenticated, read-only streamable-HTTP MCP server to the principal's scope. Use the CLI for bearer/OAuth or write access. Management preset only.", inputSchema: { type: "object", properties: {
+  { name: "add_mcp_server", description: "Add one unauthenticated, read-only streamable-HTTP MCP server with a public HTTPS URL (no loopback/private hosts) to the principal's scope. Use the CLI for bearer/OAuth, write access or local servers. Management preset only.", inputSchema: { type: "object", properties: {
     serverId: { type: "string", minLength: 1, maxLength: 128 },
     label: { type: "string", minLength: 1, maxLength: 200 },
     url: { type: "string", minLength: 1, maxLength: 2048 },

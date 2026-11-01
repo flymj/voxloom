@@ -715,6 +715,18 @@ export class CredentialStore {
     catch { return null; }
   }
 
+  /** Forget every task receipt for one origin after its guest capability is cleared. */
+  deleteMcpGuestReceipts(origin: string): void {
+    if (origin.trim() === "" || origin.length > 512) throw new Error("mcp guest receipt origin is invalid");
+    const prefix = `${MCP_GUEST_RECEIPT_PREFIX}${origin}:`;
+    withCredentialLock(this.path, () => {
+      const document = this.read();
+      let changed = false;
+      for (const key of Object.keys(document.values)) if (key.startsWith(prefix)) { delete document.values[key]; changed = true; }
+      if (changed) this.writeDocument(document);
+    });
+  }
+
   /** Raw JSON values of every stored MCP session (callers parse and validate). */
   listMcpSessions(): string[] {
     return Object.entries(this.read().values)

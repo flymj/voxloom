@@ -80,10 +80,14 @@ test("task receipts resolve only their own guest task while the guest is live", 
   const receipt = store.issueGuestReceipt(guest.guestId, "entry-1", "task-1", 1_000)!;
   expect(receipt).toMatch(/^vtr_[0-9a-f]{64}$/u);
   expect(store.resolveGuestReceipt(receipt, 1_001)).toEqual({ guestId: guest.guestId, taskId: "task-1", entryId: "entry-1" });
-  expect(store.issueGuestReceipt(guest.guestId, "entry-1", "task-1", 1_001)).toBeNull();
+  const rotated = store.issueGuestReceipt(guest.guestId, "entry-1", "task-1", 1_001)!;
+  expect(rotated).toMatch(/^vtr_[0-9a-f]{64}$/u);
+  expect(rotated).not.toBe(receipt);
+  expect(store.resolveGuestReceipt(receipt, 1_002)).toBeNull();
+  expect(store.resolveGuestReceipt(rotated, 1_002)?.taskId).toBe("task-1");
   expect(store.resolveGuestReceipt("vtr_" + "0".repeat(64), 1_001)).toBeNull();
   store.revokeGuest(guest.sessionId);
-  expect(store.resolveGuestReceipt(receipt, 1_001)).toBeNull();
+  expect(store.resolveGuestReceipt(rotated, 1_002)).toBeNull();
 });
 
 test("an old guest table without recovery_digest opens and gains the column", () => {

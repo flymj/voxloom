@@ -81,12 +81,14 @@ function serverInfo(context: InboundToolContext): unknown {
 /** Executes the tools that this process owns directly (Agents listing and all task operations). */
 /** A task-scoped receipt is a bearer for exactly one guest task and nothing else. */
 function guestTaskActor(principal: McpPrincipal, args: Record<string, unknown>, taskId: string, service: PersonalToolsService): string {
-  if (principal.anonymous !== true) return principal.userId;
   const receipt = optionalString(args.receipt, "receipt", 1, 128);
-  if (receipt === undefined) throw new McpToolError("auth_required", "This task needs its receipt or a personal mcp-scoped token.");
-  const resolved = service.resolveGuestReceipt(receipt);
-  if (resolved === null || resolved.taskId !== taskId) throw new McpToolError("not_found", "Task not found.");
-  return resolved.guestId;
+  if (receipt !== undefined) {
+    const resolved = service.resolveGuestReceipt(receipt);
+    if (resolved === null || resolved.taskId !== taskId) throw new McpToolError("not_found", "Task not found.");
+    return resolved.guestId;
+  }
+  if (principal.anonymous === true) throw new McpToolError("auth_required", "This task needs its receipt or a personal mcp-scoped token.");
+  return principal.userId;
 }
 
 export async function executeInboundTool(name: string, args: Record<string, unknown>, context: InboundToolContext): Promise<ToolOutcome> {

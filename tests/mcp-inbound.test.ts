@@ -649,6 +649,11 @@ test("an explicitly enabled public entry admits a bounded anonymous task through
   expect(JSON.parse(receiptRead.body.result.content[0].text).taskId).toBe(task.taskId);
   const wrongReceipt = await f.rpc(null, "tools/call", { name: "get_task", arguments: { taskId: "other-task", receipt: task.receipt } });
   expect(JSON.parse(wrongReceipt.body.result.content[0].text).code).toBe("not_found");
+  // A second real task of the same guest still cannot be read with the first task's receipt (or vice versa).
+  const secondSubmit = await f.rpc(null, "tools/call", { name: "submit_task", arguments: { agent: created.payload.ref, input: "MARK-OK", idempotencyKey: randomUUID() } }, 20, session);
+  const second = JSON.parse(secondSubmit.body.result.content[0].text);
+  expect((await f.rpc(null, "tools/call", { name: "get_task", arguments: { taskId: second.taskId, receipt: task.receipt } })).body.result.content[0].text).toContain("not_found");
+  expect((await f.rpc(null, "tools/call", { name: "get_task", arguments: { taskId: task.taskId, receipt: second.receipt } })).body.result.content[0].text).toContain("not_found");
   expect(JSON.parse((await f.rpc(null, "tools/call", { name: "list_tasks", arguments: {} })).body.result.content[0].text).code).toBe("auth_required");
   for (let i = 0; i < 400; i += 1) {
     const view = await f.rpc(null, "tools/call", { name: "get_task", arguments: { taskId: task.taskId } }, 3, session);

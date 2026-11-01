@@ -51,7 +51,7 @@ export async function runMcpServe(args: readonly string[], context: McpServeCont
       writeRecovery: recoveryCode => { try { guestStore.putMcpGuestRecovery(server, recoveryCode); } catch { /* a failed receipt write must not print the capability */ } },
       readReceipt: taskId => guestStore.getMcpGuestReceipt(server, taskId),
       writeReceipt: (taskId, receipt) => { try { guestStore.putMcpGuestReceipt(server, taskId, receipt); } catch { /* a failed receipt write must not print the capability */ } },
-      clear: () => { try { guestStore.deleteMcpGuestSession(server); guestStore.deleteMcpGuestRecovery(server); } catch { /* the retry still proceeds without a stored capability */ } },
+      clear: () => { try { guestStore.deleteMcpGuestSession(server); guestStore.deleteMcpGuestRecovery(server); guestStore.deleteMcpGuestReceipts(server); } catch { /* the retry still proceeds without a stored capability */ } },
     },
     input: context.stdin ?? process.stdin,
     output: context.stdout ?? (line => { process.stdout.write(line); }),

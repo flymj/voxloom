@@ -1444,10 +1444,12 @@ export class PersonalToolsService implements PersonalHttpService {
     if (paths === null) throw new PersonalControlError("UNAVAILABLE", "MCP configuration is unavailable.");
     let url: URL;
     try { url = new URL(input.url); } catch { throw new PersonalControlError("INVALID_INPUT", "MCP server URL is invalid."); }
-    const loopback = new Set(["127.0.0.1", "localhost", "[::1]", "::1"]);
-    if ((url.protocol !== "https:" && !(url.protocol === "http:" && loopback.has(url.hostname.toLowerCase())))
-      || url.username !== "" || url.password !== "" || url.hash !== "") {
-      throw new PersonalControlError("INVALID_INPUT", "Remote MCP servers require https; http is allowed only on loopback.");
+    const host = url.hostname.toLowerCase();
+    const privateHost = host === "localhost" || host.endsWith(".localhost") || host === "0.0.0.0" || host === "[::1]" || host === "::1"
+      || /^127\./u.test(host) || /^10\./u.test(host) || /^192\.168\./u.test(host) || /^169\.254\./u.test(host)
+      || /^172\.(?:1[6-9]|2\d|3[01])\./u.test(host) || /^(?:fc|fd|fe80)[0-9a-f:]*$/u.test(host);
+    if (url.protocol !== "https:" || privateHost || url.username !== "" || url.password !== "" || url.hash !== "") {
+      throw new PersonalControlError("INVALID_INPUT", "Remote MCP servers require a public https URL without credentials or a fragment.");
     }
     const tenant = prepareAccountTenant(paths, userId).paths;
     try {
@@ -1466,6 +1468,10 @@ export class PersonalToolsService implements PersonalHttpService {
     const paths = this.#execution?.paths ?? null;
     if (paths === null) throw new PersonalControlError("UNAVAILABLE", "MCP configuration is unavailable.");
     const tenant = prepareAccountTenant(paths, userId).paths;
+    const configured = readSettings(tenant).mcpServers.find(server => server.serverId === serverId);
+    if (configured === undefined || configured.profile === "knowloom" || serverId === WEB_ACCESS_SERVER_NAME) {
+      throw new PersonalControlError("NOT_FOUND", "MCP server is not configured for removal here.");
+    }
     try { removeScopedMcpServer(tenant, CredentialStore.open(tenant.credentialsFile), serverId); }
     catch { throw new PersonalControlError("NOT_FOUND", "MCP server is not configured."); }
   }

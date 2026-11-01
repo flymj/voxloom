@@ -207,6 +207,8 @@ test("read-only MCP servers can be added and removed in the caller's own scope",
   expect(f.service.listMcpServers(PLATFORM_OWNER_ACCOUNT_ID)).toContainEqual({ serverId: "gitlab", label: "GitLab", readOnly: true });
   expect(codeOf(() => f.service.addMcpServer(PLATFORM_OWNER_ACCOUNT_ID, { serverId: "gitlab", label: "Again", url: "https://mcp.example.test/mcp" }))).toBe("CONFLICT");
   expect(codeOf(() => f.service.addMcpServer(PLATFORM_OWNER_ACCOUNT_ID, { serverId: "plain", label: "Plain", url: "http://example.test/mcp" }))).toBe("INVALID_INPUT");
+  expect(codeOf(() => f.service.addMcpServer(PLATFORM_OWNER_ACCOUNT_ID, { serverId: "local", label: "Local", url: "https://127.0.0.1/mcp" }))).toBe("INVALID_INPUT");
+  expect(codeOf(() => f.service.addMcpServer(PLATFORM_OWNER_ACCOUNT_ID, { serverId: "creds", label: "Creds", url: "https://user:secret@example.test/mcp" }))).toBe("INVALID_INPUT");
   f.service.removeMcpServer(PLATFORM_OWNER_ACCOUNT_ID, "gitlab");
   expect(f.service.listMcpServers(PLATFORM_OWNER_ACCOUNT_ID)).toEqual([]);
   expect(codeOf(() => f.service.removeMcpServer(PLATFORM_OWNER_ACCOUNT_ID, "gitlab"))).toBe("NOT_FOUND");

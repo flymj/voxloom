@@ -244,7 +244,13 @@ export class McpEntryStore {
       this.db.query("INSERT INTO personal_mcp_guest_receipts(receipt_digest,task_id,guest_id,entry_id,created_at,revoked) VALUES(?,?,?,?,?,0)")
         .run(createHash("sha256").update(receipt).digest("hex"), taskId, guestId, entryId, now);
       return receipt;
-    } catch { return null; }
+    } catch {
+      // Idempotent replay: rotate the task's receipt instead of returning a task without one.
+      const rotated = guestTaskReceipt();
+      const changed = this.db.query("UPDATE personal_mcp_guest_receipts SET receipt_digest=?,revoked=0 WHERE task_id=? AND guest_id=? AND entry_id=?")
+        .run(createHash("sha256").update(rotated).digest("hex"), taskId, guestId, entryId).changes;
+      return changed === 1 ? rotated : null;
+    }
   }
 
   /** Resolves a task receipt while its guest session is still live; never crosses to another task or guest. */

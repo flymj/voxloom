@@ -185,6 +185,7 @@ test("the bridge retains a submit_task receipt and injects it into later task re
   });
   expect(receipts.get("task-1")).toBe(receipt);
   expect(bodies[1]?.params?.arguments).toMatchObject({ taskId: "task-1", receipt });
+  expect(JSON.parse(output[0]!).result.content[0].text).not.toContain(receipt);
   expect(JSON.parse(output[1]!).result.content[0].text).toContain("completed");
 });
 

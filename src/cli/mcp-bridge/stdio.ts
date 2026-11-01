@@ -92,6 +92,7 @@ export async function runStdioBridge(options: StdioBridgeOptions): Promise<void>
       && ["get_task", "task_events", "list_task_artifacts", "get_task_artifact", "reply_task", "cancel_task"].includes(callName)) {
       const receipt = options.session.readReceipt(callArgs.taskId);
       if (receipt !== null && /^vtr_[0-9a-f]{64}$/u.test(receipt)) {
+        used.add(receipt);
         const params = object(message.params) ?? {};
         outbound = JSON.stringify({ ...message, params: { ...params, arguments: { ...callArgs, receipt } } });
       }
@@ -205,6 +206,11 @@ export async function runStdioBridge(options: StdioBridgeOptions): Promise<void>
           const payload = object(JSON.parse(text));
           if (typeof payload?.taskId === "string" && typeof payload.receipt === "string" && /^vtr_[0-9a-f]{64}$/u.test(payload.receipt)) {
             options.session.writeReceipt(payload.taskId, payload.receipt);
+            used.add(payload.receipt);
+            // The bridge persists and injects it; do not copy the bearer into the model transcript.
+            const { receipt: _receipt, ...safe } = payload;
+            const content = object(body.result)?.content;
+            if (Array.isArray(content) && content.length > 0 && object(content[0]) !== null) object(content[0])!.text = JSON.stringify(safe);
           }
         } catch { /* a malformed result is still returned to the client */ }
       }
