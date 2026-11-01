@@ -45,3 +45,6 @@
 - 关联隔离与原 schedule 联合验证：168 pass、0 fail、781 assertions；server typecheck 通过。独立审查确认唯一批准的投递状态 delta、CAS/savepoint、备份和永久 receipt 校验。
 - 审查发现的可执行审计 DDL 变体问题已经回归测试并修复：固定词法语义白名单用于审计对象，schema26 非 table 对象也完整核验；远端实际 schema 对象、列和规范化 SQL 均匹配支持矩阵。
 - 默认本机 Bun 1.4.2 与发布包生成版本不同；发布验证固定 Bun 1.3.14，并刷新三份浏览器生成资源。干净 checkout 的 Python 默认为3.14，离线知识库测试使用已验证的 py312；E2E 手工工作流入口改用现有「高级：手动新建」，原断言保留。
+- 完整 verify 的全量测试实际为 11782 pass、26 skip、5 todo、5 fail；未将其报告为全绿。修正普通进程夹具的过短 heartbeat 和两个复合测试的执行预算，并为另两项未复现失败保留诊断；最终相同五文件默认 runner 179 pass、0 fail，随后完整 typecheck、compile、compiled smoke、compile:all 通过。
+- 2026-11-01 10:19 的只读维护准备因全局 worker 检查拒绝，未撤权、未迁移，三项主服务已恢复。最新完整占用为 33 条（32 cleanup_pending、1 bound），正式清单必须重新生成，不能沿用原先 30 条选择。
+- 同一 flymj 帐号还运行独立的 pzone 部署：canonical 数据根与二进制 inode 均不同。主部署的 68 个 account worker 均属于主服务和主数据根。修正 Linux 检查的部署归属边界，未知归属仍拒绝；不停止 pzone，也不要求改用 root 启动执行进程。
