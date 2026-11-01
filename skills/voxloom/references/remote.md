@@ -46,6 +46,12 @@ explicit request to use that Agent, not a general shortcut for an unrelated
 Agent. Follow-up work in the same conversation continues the same task when a
 task already exists; create a new task when the person asks for new work.
 
+`submit_task` is asynchronous. After it returns, report the task id and **end
+the turn**. Do not spin on `get_task`/`task_events`; the task continues without
+the MCP connection. Aerie's host watches the task in the background and injects
+a completion notice; otherwise query once when the person asks. Reconnecting
+later with the same profile and task id is supported.
+
 ## Create and configure your own Agent
 
 ```bash

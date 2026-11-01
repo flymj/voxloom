@@ -114,7 +114,7 @@ export const MCP_TOOLS: McpToolSpec[] = [
     ref: refProperty, expectedRevision: { type: "integer", minimum: 1 },
   }, required: ["ref", "expectedRevision"], additionalProperties: false } },
   { name: "list_agent_entries", description: "Published Agent entries visible to this principal, with their audience and declared capabilities.", inputSchema: { type: "object", properties: {}, additionalProperties: false } },
-  { name: "submit_task", description: "Submit a task to an Agent. idempotencyKey is required. Pass teamId and teamRevision together only when the Agent coordinates several teams.", inputSchema: { type: "object", properties: {
+  { name: "submit_task", description: "Submit durable asynchronous work to an Agent. Returns immediately with a taskId; end the turn after reporting it and do not poll. idempotencyKey is required. Pass teamId and teamRevision together only when the Agent coordinates several teams.", inputSchema: { type: "object", properties: {
     agent: refProperty, input: { type: "string", minLength: 1, maxLength: 64000 }, idempotencyKey: { type: "string", minLength: 1, maxLength: 200 },
     teamId: { type: "string", minLength: 1, maxLength: 128, description: "Team selection from list_teams; requires teamRevision." },
     teamRevision: { type: "integer", minimum: 1, description: "The exact team revision to run under; requires teamId." },
@@ -130,7 +130,7 @@ export const MCP_TOOLS: McpToolSpec[] = [
   { name: "list_tasks", description: "The principal's tasks, newest first.", inputSchema: { type: "object", properties: {
     limit: { type: "integer", minimum: 1, maximum: 100 }, filter: { type: "string", enum: ["all", "attention", "running", "done"] }, teamId: { type: "string", minLength: 1, maxLength: 128 },
   }, additionalProperties: false } },
-  { name: "task_events", description: "Read a task's run events after a cursor.", inputSchema: { type: "object", properties: {
+  { name: "task_events", description: "Read a task's run events after a cursor. Use once on request or after a host notice; do not poll in a loop.", inputSchema: { type: "object", properties: {
     taskId: taskIdProperty, receipt: receiptProperty, after: { type: "integer", minimum: 0 }, limit: { type: "integer", minimum: 1, maximum: 500 },
   }, required: ["taskId"], additionalProperties: false } },
   { name: "list_task_artifacts", description: "Read-only artifact metadata for one task the principal owns or is assigned; no bytes are returned.", inputSchema: { type: "object", properties: {
