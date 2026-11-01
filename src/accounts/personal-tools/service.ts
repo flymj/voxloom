@@ -2544,6 +2544,8 @@ export class PersonalToolsService implements PersonalHttpService {
     const requestedKbIds: readonly string[] = entryKnowledge === null ? (input.knowloomKbs ?? [])
       : (input.knowloomKbs ?? []).filter(id => entryKnowledge.kbIds.includes(id));
     if (entryKnowledge !== null && requestedKbIds.length !== (input.knowloomKbs?.length ?? 0)) throw new Error("personal_knowledge_scope_mismatch");
+    // A declared entry lease must actually be requested; otherwise the Agent would silently run without the shared KB.
+    if (entryKnowledge !== null && entryKnowledge.kbIds.length > 0 && requestedKbIds.length === 0) throw new Error("personal_knowledge_scope_mismatch");
     if (tracked.runRef === null) {
       const delegation = this.#workbenchDelegation(tracked);
       const loopPort = this.#loopPort(tracked, request);
@@ -2554,7 +2556,8 @@ export class PersonalToolsService implements PersonalHttpService {
         tracked.knowledge = await prepare({
           userId: entryKnowledge?.ownerAccountId ?? principalAccountId(tracked.authority), agent: request.agent, source: request.source, requestedKbIds,
           isLive: () => !tracked.retired && tracked.final === null && !this.#revoked(tracked)
-            && this.#isUserEnabled(principalAccountId(tracked.authority)) && link.isLive(),
+            && this.#isUserEnabled(principalAccountId(tracked.authority))
+            && (entryKnowledge === null || this.#isUserEnabled(entryKnowledge.ownerAccountId)) && link.isLive(),
           beforeAccess: async access => {
             if (!(await this.#executionTrusted(tracked.target))) throw new Error("personal_knowledge_execution_untrusted");
             if (request.source.provider === "dingtalk" || request.source.schedule !== undefined || request.source.provider === "workbench") {
