@@ -888,12 +888,21 @@ export class AccountStore {
     });
   }
 
-  /** Claims a key before the side effect. False means another attempt already owns it. */
+  /**
+   * Claims a key before the side effect. False means another live attempt owns it. A hollow claim whose process
+   * died before completing or releasing is reclaimed after five minutes so a lost response never blocks retries.
+   */
   claimMcpIdempotency(principal: string, tool: string, key: string, now = Date.now()): boolean {
     return guarded(() => {
-      const result = this.db.query(`INSERT OR IGNORE INTO mcp_tool_idempotency(principal,tool,idem_key,response_json,created_at)
-        VALUES(?,?,?,'{}',?)`).run(identifier(principal), idempotencyTool(tool), idempotencyKey(key), timestamp(now));
-      return result.changes === 1;
+      const owner = identifier(principal), name = idempotencyTool(tool), idem = idempotencyKey(key), at = timestamp(now);
+      return this.db.transaction(() => {
+        this.db.query(`DELETE FROM mcp_tool_idempotency
+          WHERE principal=? AND tool=? AND idem_key=? AND response_json='{}' AND created_at<?`)
+          .run(owner, name, idem, Math.max(0, at - 5 * 60_000));
+        const result = this.db.query(`INSERT OR IGNORE INTO mcp_tool_idempotency(principal,tool,idem_key,response_json,created_at)
+          VALUES(?,?,?,'{}',?)`).run(owner, name, idem, at);
+        return result.changes === 1;
+      }).immediate();
     });
   }
 

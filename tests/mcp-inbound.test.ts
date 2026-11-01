@@ -343,6 +343,17 @@ test("update_agent publishes the Agent and delete_agent removes it with a revisi
   expect((await f.call(token, "get_agent", { ref: created.payload.ref })).payload.code).toBe("not_found");
 });
 
+test("a hollow idempotency claim is reclaimed after five minutes while a completed one is kept", async () => {
+  const f = await fixture();
+  const uid = f.alice.user.userId;
+  expect(f.accounts.claimMcpIdempotency(uid, "create_agent", "stale", Date.now() - 6 * 60_000)).toBe(true);
+  expect(f.accounts.mcpIdempotency(uid, "create_agent", "stale")).toEqual({});
+  expect(f.accounts.claimMcpIdempotency(uid, "create_agent", "stale")).toBe(true);
+  f.accounts.completeMcpIdempotency(uid, "create_agent", "stale", { agentId: "x" });
+  expect(f.accounts.claimMcpIdempotency(uid, "create_agent", "stale")).toBe(false);
+  expect(f.accounts.mcpIdempotency(uid, "create_agent", "stale")).toEqual({ agentId: "x" });
+});
+
 test("the stdio bridge reaches the real endpoint with the saved login profile", async () => {
   const f = await fixture();
   const token = await f.mcpToken(f.alice);
