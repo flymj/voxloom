@@ -27,3 +27,11 @@
 截至 2026-11-01 从 GitLab fetch 核验，flyclaw-runtime 最新 master 为 210c6e651b5a6304cb2930c5a3cdaeba5cccb958，Aerie 为 f2addee3b288f39742c8dff104e541ed4d1e9413。部署应固定并核验三仓 revision；现有工作区数字分身多实例改动需完成验证及离线升级检查后再上线 30.21.200.104。发布的提交需分别提交到 GitLab 和 Origin 两条历史。
 
 远端只读预检确认：personal control schema 为 26，目标版本为 36；serve、console、local-executor 三个用户服务均在运行。当前升级入口只采集 Darwin/launchd 证据，因此需补齐 Linux/systemd 的同等离线证据检查，并在部署中停止、禁用和恢复三项服务、备份个人 control 数据库，再执行显式升级。不得绕过持久化占用或不确定发送检查。远端 Aerie 有未跟踪文件，构建使用独立干净源码，保留现场。
+
+## 经用户确认追加的历史占用维护准备
+
+2026-11-01 只读核验发现 schema26 中 30 条未闭合运行记录，29 条 cleanup_pending、1 条 bound，全部创建于 2026-10-30 或更早；未释放 provider claim 与未关闭 process intent 均为 0。用户明确选择「继续准备隔离迁移，再部署」，正式永久撤权前仍须提供完整 manifest 并取得确认。
+
+为已知 schema26 增加严格的源模式投影检查及完整 26→36 迁移指纹；允许 1–500 条精确 tuple 的完整 cohort，拒绝漏选、额外选择、未知表/字段和不支持的关联状态。bound 只在 claim、slot 和运行引用全部一致时支持，并原样保留该状态。隔离只更新请求的永久撤权事实及审计凭证，不把占用改成 closed，不重跑、不补发，不声称已物理清理。提交撤权后先备份，再在独立事务中复核及迁移；失败与恢复不得使用撤权前快照恢复执行权。
+
+进一步只读核验发现 6 条旧定时记录：3 条 `skipped/agent_unavailable` 没有 request、send key 或执行来源；3 条 `created/pending` 关联这 30 条运行，均是已有本人私聊目的地的 channel scheduled occurrence。正式 manifest 需明确绑定全部关联的原始行、哈希及来源。前 3 条仅在已证明未接纳任务的严格条件下作为不产生投递的旧记录保留；后 3 条只将投递状态改为 `fallback:quarantine_delivery_unconfirmed`，阻止旧队列补发，保留其他列及原始审计，不声称送达或已物理清理。与 manifest 不符的其他待处理效果仍阻止维护。

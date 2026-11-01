@@ -3,7 +3,7 @@ import {TwinReceipts} from './digital-twin/receipts.ts';
 import {TwinInstanceCatchupStore} from './digital-twin/instance-catchup-store.ts';
 import {TwinInstances} from './digital-twin/instances.ts';
 import { runOfflineTwinUpgrade } from './digital-twin/offline-upgrade-gate.ts';
-import { migrateTwins35To36 } from './digital-twin/multi-migration.ts';
+import { migrateTwins35To36, twin35MigrationPolicy } from './digital-twin/multi-migration.ts';
 import { historyArgv } from './digital-twin/history-parser.ts';
 import {TWIN_CATCHUP_SCHEMA, type TwinCatchupWindow} from "./digital-twin/catchup-store.ts";
 import { LoopStore } from "../../loops/store.ts";
@@ -722,6 +722,19 @@ export function migratePersonalControlToCurrent(database: Database): void {
   if(version<=34) database.exec(TWIN_CATCHUP_SCHEMA + "PRAGMA user_version=35;");
   migrateTwins35To36(database);
 }
+
+/** Trusted host descriptor; no CLI/user input can substitute migration code.
+ * Only the complete, explicit 26→36 and 35→36 chains are quarantinable. */
+export const personalTwinQuarantineMigration = {
+  migrate:migratePersonalControlToCurrent,
+  policy:{
+    sourceVersions:[26,35,36],targetVersion:36,
+    versionMatrix:[[26,27,TWIN_SCHEMA],[27,28,TWIN_TRANSPORT_SCHEMA],[28,29,TWIN_STREAM_SCHEMA],
+      [29,30,TWIN_QUEUE_SCHEMA],[30,31,TWIN_DELIVERY_SCHEMA],[31,32,TWIN_NOTICE_SCHEMA],
+      [32,33,TWIN_HOST_AUTH_SCHEMA],[33,34,TWIN_SELF_TRIGGER_SCHEMA],[34,35,TWIN_CATCHUP_SCHEMA],[35,36,twin35MigrationPolicy()]],
+    dispatcher:migratePersonalControlToCurrent.toString(),multi:twin35MigrationPolicy(),
+  },
+};
 
 /** Explicit operator-only offline migration; no HTTP or model-accessible permit exists. */
 export function upgradePersonalTwinDatabase(platformRoot: string): void {

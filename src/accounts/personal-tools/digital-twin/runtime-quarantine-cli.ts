@@ -26,7 +26,7 @@ const digest=z.string().regex(/^[a-f0-9]{64}$/);
 const path=z.string().min(1).max(4096).refine(value=>!value.includes('\0'));
 const exactKey=z.object({ticket:uuid,ownerNonce:uuid,requestId:uuid,userId:uuid,generation:z.number().int().positive().safe()}).strict();
 const command=z.discriminatedUnion('action',[
- z.object({action:z.literal('prepare'),selected:z.array(exactKey).min(3).max(4),manifestPath:path}).strict(),
+ z.object({action:z.literal('prepare'),selected:z.array(exactKey).min(1).max(500),manifestPath:path}).strict(),
  z.object({action:z.literal('apply'),manifestPath:path,confirmedDigest:digest}).strict(),
  z.object({action:z.literal('resume'),nonce:uuid}).strict(),
 ]);
@@ -37,10 +37,10 @@ export type RuntimeQuarantineOutcome=
 function fail(reason:string):never{throw Error('runtime_quarantine_'+reason);}
 function jsonFile(file:string):unknown {
  const fd=openSync(file,constants.O_RDONLY|constants.O_NOFOLLOW|constants.O_NONBLOCK);
- try{const maximum=1024*1024,info=fstatSync(fd);if(!info.isFile()||info.size<1||info.size>maximum)fail('manifest_file_invalid');const bytes=Buffer.alloc(maximum+1);let length=0;while(length<bytes.length){const size=readSync(fd,bytes,length,bytes.length-length,null);if(size===0)break;length+=size;}if(length>maximum)fail('manifest_file_invalid');return JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(bytes.subarray(0,length)));}finally{closeSync(fd);}
+ try{const maximum=16*1024*1024,info=fstatSync(fd);if(!info.isFile()||info.size<1||info.size>maximum)fail('manifest_file_invalid');const bytes=Buffer.alloc(maximum+1);let length=0;while(length<bytes.length){const size=readSync(fd,bytes,length,bytes.length-length,null);if(size===0)break;length+=size;}if(length>maximum)fail('manifest_file_invalid');return JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(bytes.subarray(0,length)));}finally{closeSync(fd);}
 }
 /** Claims are an explicit tuple list, never an owner/phase wildcard. */
-export function readQuarantineSelection(file:string):z.infer<typeof exactKey>[] {return z.array(exactKey).min(3).max(4).parse(jsonFile(file));}
+export function readQuarantineSelection(file:string):z.infer<typeof exactKey>[] {return z.array(exactKey).min(1).max(500).parse(jsonFile(file));}
 function writeManifest(file:string,manifest:RuntimeQuarantinePlan):string {
  const target=join(realpathSync(dirname(file)),basename(file));
  const fd=openSync(target,constants.O_WRONLY|constants.O_CREAT|constants.O_EXCL|constants.O_NOFOLLOW,0o600);
@@ -53,7 +53,7 @@ export function readStoredQuarantineReceipt(db:Database,context:TrustedReadConte
  uuid.parse(nonce);
  let row:{nonce:string;manifest_digest:string;receipt_json:string}|null;
  try{row=db.query<{nonce:string;manifest_digest:string;receipt_json:string},[string]>('SELECT nonce,manifest_digest,receipt_json FROM personal_runtime_quarantine_ledger WHERE nonce=?').get(nonce);}catch{fail('receipt_missing');}
- if(!row||row.nonce!==nonce||!digest.safeParse(row.manifest_digest).success||typeof row.receipt_json!=='string'||row.receipt_json.length>1024*1024)fail('receipt_missing');
+ if(!row||row.nonce!==nonce||!digest.safeParse(row.manifest_digest).success||typeof row.receipt_json!=='string'||row.receipt_json.length>16*1024*1024)fail('receipt_missing');
  let value:unknown;try{value=JSON.parse(row.receipt_json);}catch{fail('receipt_invalid');}
  const verified=validateReceipt(value,readQuarantineFacts(db,context));if(!verified.ok)fail('receipt_'+verified.reason);
  const receipt=value as QuarantineReceipt;

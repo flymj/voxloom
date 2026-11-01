@@ -3109,6 +3109,7 @@ export async function runCli(
       if (args[0] === "twin-quarantine") {
         const {executeQuarantineMaintenance,readQuarantineSelection,QuarantinePostFenceFailure} = await import("./accounts/personal-tools/digital-twin/runtime-quarantine-cli.ts");
         const {withOfflineTwinMaintenance} = await import("./accounts/personal-tools/digital-twin/offline-upgrade-gate.ts");
+        const {personalTwinQuarantineMigration} = await import("./accounts/personal-tools/control-store.ts");
         const action=args[1];
         let maintenanceCommand: import("./accounts/personal-tools/digital-twin/runtime-quarantine-cli.ts").RuntimeQuarantineCommand;
         if(action==="prepare") {
@@ -3122,7 +3123,7 @@ export async function runCli(
           maintenanceCommand={action,nonce:required(options,"--nonce")};
         } else throw Error("twin-quarantine requires prepare, apply or resume");
         try {
-          const outcome=withOfflineTwinMaintenance(join(invocation.paths.root,"control","personal-tools.sqlite"),session=>executeQuarantineMaintenance(session,maintenanceCommand));
+          const outcome=withOfflineTwinMaintenance(join(invocation.paths.root,"control","personal-tools.sqlite"),session=>executeQuarantineMaintenance(session,maintenanceCommand),personalTwinQuarantineMigration);
           return success(outcome,invocation.json);
         } catch(error) {
           if(!(error instanceof QuarantinePostFenceFailure))throw error;

@@ -35,3 +35,11 @@
 - 完整 typecheck 通过；全量测试继续。原工作区编译通过，compiled smoke 因无关脏文件导致 provenance dirty 被正确拒绝，改用干净发布 checkout 验证。
 - 远端固定 Aerie 候选已从独立干净目录构建到 aerie.next，Runtime build id 匹配固定 revision；原服务、数据库和旧二进制尚未切换。
 - 远端只读核验 schema26，29 cleanup_pending 与 1 bound runtime claim 未闭合。现有隔离入口限 schema35/36 的精确 3–4 条选择，不能直接处理这批旧占用；不得删除记录、把 PID 不存在视为闭合证据或绕过升级门禁。发布部署保持待处理，需独立维护方案。
+
+## 用户确认后追加的维护准备
+
+- 用户选择继续准备隔离迁移，再部署；真实 apply 仍待完整 manifest 的单独确认。
+- 已支持精确 schema26 的30条混合占用，以及3条明确来源的未知定时投递退役、3条没有任何 admission 的原样跳过记录。原 claim/slot 不变；不重跑、不补发、不认定送达。
+- 关联隔离与原 schedule 联合验证：168 pass、0 fail、781 assertions；server typecheck 通过。独立审查确认唯一批准的投递状态 delta、CAS/savepoint、备份和永久 receipt 校验。
+- 审查发现的可执行审计 DDL 变体问题已经回归测试并修复：固定词法语义白名单用于审计对象，schema26 非 table 对象也完整核验；远端实际 schema 对象、列和规范化 SQL 均匹配支持矩阵。
+- 默认本机 Bun 1.4.2 与发布包生成版本不同；发布验证固定 Bun 1.3.14，并刷新三份浏览器生成资源。干净 checkout 的 Python 默认为3.14，离线知识库测试使用已验证的 py312；E2E 手工工作流入口改用现有「高级：手动新建」，原断言保留。
