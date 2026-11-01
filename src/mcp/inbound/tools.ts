@@ -1,0 +1,137 @@
+import type { PersonalAgentView, PersonalTaskView } from "../../accounts/personal-tools/http-contract.ts";
+
+export const MCP_INBOUND_PROTOCOL_VERSION = "2024-11-05";
+export const MCP_INBOUND_SERVER_NAME = "voxloom-inbound-mcp";
+export const MCP_INBOUND_SERVER_VERSION = "1.0.0";
+export const MCP_INBOUND_PATH = "/api/mcp/v1";
+export const MCP_MAX_REQUEST_BYTES = 1024 * 1024;
+
+export interface McpPrincipal { userId: string; displayName: string }
+
+/** A tool call's business outcome. `isError` maps to MCP `isError`; credentials and paths never enter a payload. */
+export interface ToolOutcome { isError: boolean; payload: unknown }
+
+export const ok = (payload: unknown): ToolOutcome => ({ isError: false, payload });
+export const toolError = (code: string, message: string, details?: Record<string, unknown>): ToolOutcome =>
+  ({ isError: true, payload: { code, message, ...(details === undefined ? {} : { details }) } });
+
+export class McpToolError extends Error {
+  constructor(readonly code: string, message: string) {
+    super(message);
+    this.name = "McpToolError";
+  }
+}
+
+export interface McpToolSpec {
+  name: string;
+  description: string;
+  inputSchema: { type: "object"; properties: Record<string, unknown>; required?: string[]; additionalProperties: false };
+}
+
+const refProperty = { type: "string", description: "Stable Agent reference `<ownerAccountId>/<agentId>`." };
+const taskIdProperty = { type: "string", minLength: 1, maxLength: 128 };
+
+export const MCP_TOOLS: McpToolSpec[] = [
+  { name: "server_info", description: "VoxLoom capabilities, protocol version and the authenticated principal.", inputSchema: { type: "object", properties: {}, additionalProperties: false } },
+  { name: "list_agents", description: "Agents the principal may use (own and group-granted), with callable facts.", inputSchema: { type: "object", properties: {}, additionalProperties: false } },
+  { name: "get_agent", description: "One Agent by its stable reference.", inputSchema: { type: "object", properties: { ref: refProperty }, required: ["ref"], additionalProperties: false } },
+  { name: "create_agent", description: "Create an Agent. Omitted model uses the platform default shared model. idempotencyKey makes retries safe.", inputSchema: { type: "object", properties: {
+    name: { type: "string", minLength: 1, maxLength: 120 }, model: { type: "string", minLength: 1, maxLength: 200 },
+    instructions: { type: "string", minLength: 1, maxLength: 64000 }, idempotencyKey: { type: "string", minLength: 1, maxLength: 200 },
+  }, required: ["name"], additionalProperties: false } },
+  { name: "update_agent", description: "Update name/model/instructions with an expected revision. Never retries a conflict.", inputSchema: { type: "object", properties: {
+    ref: refProperty, expectedRevision: { type: "integer", minimum: 1 }, name: { type: "string", minLength: 1, maxLength: 120 },
+    model: { type: "string", minLength: 1, maxLength: 200 }, instructions: { type: "string", minLength: 1, maxLength: 64000 },
+  }, required: ["ref", "expectedRevision"], additionalProperties: false } },
+  { name: "submit_task", description: "Submit a task to an Agent. idempotencyKey is required.", inputSchema: { type: "object", properties: {
+    agent: refProperty, input: { type: "string", minLength: 1, maxLength: 64000 }, idempotencyKey: { type: "string", minLength: 1, maxLength: 200 },
+  }, required: ["agent", "input", "idempotencyKey"], additionalProperties: false } },
+  { name: "get_task", description: "One task owned by the principal.", inputSchema: { type: "object", properties: { taskId: taskIdProperty }, required: ["taskId"], additionalProperties: false } },
+  { name: "list_tasks", description: "The principal's tasks, newest first.", inputSchema: { type: "object", properties: {
+    limit: { type: "integer", minimum: 1, maximum: 100 }, filter: { type: "string", enum: ["all", "attention", "running", "done"] }, teamId: { type: "string", minLength: 1, maxLength: 128 },
+  }, additionalProperties: false } },
+  { name: "task_events", description: "Read a task's run events after a cursor.", inputSchema: { type: "object", properties: {
+    taskId: taskIdProperty, after: { type: "integer", minimum: 0 }, limit: { type: "integer", minimum: 1, maximum: 500 },
+  }, required: ["taskId"], additionalProperties: false } },
+  { name: "reply_task", description: "Answer a task parked on a question. expectedRevision is required.", inputSchema: { type: "object", properties: {
+    taskId: taskIdProperty, expectedRevision: { type: "integer", minimum: 1 }, message: { type: "string", minLength: 1, maxLength: 4000 },
+  }, required: ["taskId", "expectedRevision", "message"], additionalProperties: false } },
+  { name: "cancel_task", description: "Cancel a task owned by the principal.", inputSchema: { type: "object", properties: { taskId: taskIdProperty }, required: ["taskId"], additionalProperties: false } },
+  { name: "approve_task", description: "Approve or reject a pending approval. expectedRevision is required.", inputSchema: { type: "object", properties: {
+    taskId: taskIdProperty, expectedRevision: { type: "integer", minimum: 1 }, approvalId: { type: "string", minLength: 1, maxLength: 200 },
+    decision: { type: "string", enum: ["approve", "reject"] },
+  }, required: ["taskId", "expectedRevision", "approvalId", "decision"], additionalProperties: false } },
+  { name: "list_knowledge_bases", description: "Read-only knowledge sources visible to the principal.", inputSchema: { type: "object", properties: {}, additionalProperties: false } },
+  { name: "list_mcp_servers", description: "Read-only MCP servers configured by the principal.", inputSchema: { type: "object", properties: {}, additionalProperties: false } },
+];
+
+/** The tools whose state lives in an account's own Registry and therefore run in that account's worker. */
+export const TENANT_AGENT_TOOLS: ReadonlySet<string> = new Set(["create_agent", "update_agent"]);
+
+/** Parses `<owner>/<agent>` (the stable ref) or an explicit `{ownerAccountId, agentId}` selection. */
+export function parseAgentRef(value: unknown): { ownerAccountId: string; agentId: string } | null {
+  if (typeof value === "string") {
+    const slash = value.indexOf("/");
+    if (slash <= 0 || slash === value.length - 1) return null;
+    const ownerAccountId = value.slice(0, slash);
+    const agentId = value.slice(slash + 1);
+    return ownerAccountId.length > 128 || agentId.length > 128 ? null : { ownerAccountId, agentId };
+  }
+  if (typeof value === "object" && value !== null && !Array.isArray(value)) {
+    const record = value as Record<string, unknown>;
+    const ownerAccountId = record.ownerAccountId;
+    const agentId = record.agentId;
+    if (typeof ownerAccountId === "string" && typeof agentId === "string"
+      && ownerAccountId.length > 0 && agentId.length > 0 && ownerAccountId.length <= 128 && agentId.length <= 128) {
+      return { ownerAccountId, agentId };
+    }
+  }
+  return null;
+}
+
+export const agentRef = (view: Pick<PersonalAgentView, "ownerAccountId" | "agentId">): string => `${view.ownerAccountId}/${view.agentId}`;
+
+/** Public Agent view plus what this principal may do with it. Never instructions, model, skills or paths. */
+export function agentPayload(view: PersonalAgentView, principalId: string): Record<string, unknown> {
+  return {
+    ref: agentRef(view), ownerAccountId: view.ownerAccountId, agentId: view.agentId, revision: view.revision, name: view.name,
+    access: view.access, serviceProfile: view.serviceProfile, kind: view.kind, enabled: true,
+    callable: {
+      submitTask: view.kind === "local",
+      getTask: true,
+      update: view.ownerAccountId === principalId,
+    },
+  };
+}
+
+/** Owner-facing task summary: durable request facts and the visible result, never policy or internal digests. */
+export function taskPayload(view: PersonalTaskView): Record<string, unknown> {
+  return {
+    taskId: view.request.requestId, status: view.status, revision: view.request.revision, title: view.title, input: view.input,
+    agent: { ref: agentRef(view.request.agent), ownerAccountId: view.request.agent.ownerAccountId, agentId: view.request.agent.agentId, revision: view.request.agent.revision },
+    createdAt: view.request.createdAt, revokedAt: view.request.revokedAt, question: view.question, result: view.result, attention: view.attention,
+    team: view.request.team ?? null,
+  };
+}
+
+export function requireString(value: unknown, name: string, min: number, max: number): string {
+  if (typeof value !== "string" || value.length < min || value.length > max) throw new McpToolError("invalid_arguments", `${name} must be a string of ${min}-${max} characters.`);
+  return value;
+}
+
+export function optionalString(value: unknown, name: string, min: number, max: number): string | undefined {
+  return value === undefined ? undefined : requireString(value, name, min, max);
+}
+
+export function requireRevision(value: unknown, name: string): number {
+  if (!Number.isSafeInteger(value) || (value as number) < 1) throw new McpToolError("invalid_arguments", `${name} must be a positive integer.`);
+  return value as number;
+}
+
+export function optionalInteger(value: unknown, name: string, min: number, max: number): number | undefined {
+  if (value === undefined) return undefined;
+  if (!Number.isSafeInteger(value) || (value as number) < min || (value as number) > max) {
+    throw new McpToolError("invalid_arguments", `${name} must be an integer between ${min} and ${max}.`);
+  }
+  return value as number;
+}

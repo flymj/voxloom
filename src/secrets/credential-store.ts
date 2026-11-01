@@ -229,11 +229,25 @@ function a2aRef(ref: string): string {
 }
 
 const CLI_SESSION_PREFIX = "cli-session:";
+const OPERATOR_SESSION_PREFIX = "operator-session:";
+const MCP_SESSION_PREFIX = "mcp-session:";
 
 /** Key family for `voxloom my` sessions: one entry per canonical service origin. */
 function cliSessionRef(origin: string): string {
   if (origin.trim() === "" || origin.length > 512) throw new Error("cli session origin is invalid");
   return `${CLI_SESSION_PREFIX}${createHash("sha256").update(origin).digest("hex")}`;
+}
+
+/** Key family for `voxloom operator` sessions: separate from the cookie sessions, one entry per canonical origin. */
+function operatorSessionRef(origin: string): string {
+  if (origin.trim() === "" || origin.length > 512) throw new Error("operator session origin is invalid");
+  return `${OPERATOR_SESSION_PREFIX}${origin}`;
+}
+
+/** Key family for the personal MCP credential shared by the CLI and the local stdio bridge. */
+function mcpSessionRef(origin: string): string {
+  if (origin.trim() === "" || origin.length > 512) throw new Error("mcp session origin is invalid");
+  return `${MCP_SESSION_PREFIX}${origin}`;
 }
 
 export class CredentialStore {
@@ -537,6 +551,77 @@ export class CredentialStore {
   listCliSessions(): string[] {
     return Object.entries(this.read().values)
       .filter(([key]) => key.startsWith(CLI_SESSION_PREFIX))
+      .map(([, item]) => item.value);
+  }
+
+  /** `voxloom operator` session JSON (Bearer token) under `operator-session:<origin>`; returns the generation. */
+  putOperatorSession(origin: string, value: string): number {
+    const key = operatorSessionRef(origin);
+    if (value.trim() === "" || value.length > 16_384) throw new Error("operator session is invalid");
+    return withCredentialLock(this.path, () => {
+      const document = this.read();
+      const generation = (document.values[key]?.generation ?? 0) + 1;
+      document.values[key] = { value, generation };
+      this.writeDocument(document);
+      return generation;
+    });
+  }
+
+  getOperatorSession(origin: string): string | null {
+    return this.read().values[operatorSessionRef(origin)]?.value ?? null;
+  }
+
+  deleteOperatorSession(origin: string): void {
+    const key = operatorSessionRef(origin);
+    withCredentialLock(this.path, () => {
+      const document = this.read();
+      if (!(key in document.values)) return;
+      delete document.values[key];
+      this.writeDocument(document);
+    });
+  }
+
+  /** Raw JSON values of every stored operator session (callers parse and validate). */
+  listOperatorSessions(): string[] {
+    return Object.entries(this.read().values)
+      .filter(([key]) => key.startsWith(OPERATOR_SESSION_PREFIX))
+      .map(([, item]) => item.value);
+  }
+
+  /**
+   * Personal MCP credential JSON (token, optional account and expiry) under `mcp-session:<origin>`.
+   * Separate from chat and operator sessions so no face can consume another's credential.
+   */
+  putMcpSession(origin: string, value: string): number {
+    const key = mcpSessionRef(origin);
+    if (value.trim() === "" || value.length > 16_384) throw new Error("mcp session is invalid");
+    return withCredentialLock(this.path, () => {
+      const document = this.read();
+      const generation = (document.values[key]?.generation ?? 0) + 1;
+      document.values[key] = { value, generation };
+      this.writeDocument(document);
+      return generation;
+    });
+  }
+
+  getMcpSession(origin: string): string | null {
+    return this.read().values[mcpSessionRef(origin)]?.value ?? null;
+  }
+
+  deleteMcpSession(origin: string): void {
+    const key = mcpSessionRef(origin);
+    withCredentialLock(this.path, () => {
+      const document = this.read();
+      if (!(key in document.values)) return;
+      delete document.values[key];
+      this.writeDocument(document);
+    });
+  }
+
+  /** Raw JSON values of every stored MCP session (callers parse and validate). */
+  listMcpSessions(): string[] {
+    return Object.entries(this.read().values)
+      .filter(([key]) => key.startsWith(MCP_SESSION_PREFIX))
       .map(([, item]) => item.value);
   }
 

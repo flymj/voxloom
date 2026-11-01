@@ -323,7 +323,7 @@ function sharedModelId(runtimeProviderId: string, modelId: string): string {
 export function buildExecutorModelConfig(platformRoot: string): ExecutorModelConfig {
   const source = readProvisionsRoot(platformRoot);
   const providers = source.providers.filter(isSharedProvider).map(sharedProviderView).filter((provider) => provider.models.length > 0);
-  const shared: SharedVoxLoomProvisions = { schemaVersion: 1, revision: source.revision, providers, channels: [], knowledge: [] };
+  const shared: SharedVoxLoomProvisions = { schemaVersion: 1, revision: source.revision, providers, channels: [], knowledge: [], defaultModel: null };
   // Read only declared capabilities; credentials and route fields never enter the wire snapshot.
   let modelCatalog: Record<string, unknown> = {};
   try {

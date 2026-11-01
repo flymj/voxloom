@@ -1,0 +1,132 @@
+import type { PersonalToolsService } from "../../accounts/personal-tools/service.ts";
+import type { PersonalAgentView, PersonalTaskFilter } from "../../accounts/personal-tools/http-contract.ts";
+import { PersonalControlError } from "../../accounts/personal-tools/control-validation.ts";
+import { readSettings } from "../../config/settings.ts";
+import type { VoxLoomPaths } from "../../config/paths.ts";
+import {
+  agentPayload, McpToolError, ok, optionalInteger, optionalString, parseAgentRef, requireRevision, requireString,
+  taskPayload, toolError, type McpPrincipal, type ToolOutcome,
+} from "./tools.ts";
+
+export interface InboundToolContext {
+  principal: McpPrincipal;
+  agents: { list(userId: string): PersonalAgentView[]; get(userId: string, ref: { ownerAccountId: string; agentId: string }): PersonalAgentView | null };
+  service: PersonalToolsService;
+  /** The principal's own settings (tenant scope), used for read-only knowledge/MCP listings. */
+  settingsPaths: VoxLoomPaths;
+}
+
+/** Maps service control errors to the stable codes the MCP contract promises. */
+export function mapControlError(error: unknown): ToolOutcome {
+  if (error instanceof McpToolError) return toolError(error.code, error.message);
+  if (error instanceof PersonalControlError) {
+    switch (error.code) {
+      case "NOT_FOUND": return toolError("not_found", "The requested object does not exist for this principal.");
+      case "CONFLICT": return toolError("revision_conflict", "The object changed since the expected revision.");
+      case "INVALID_INPUT": return toolError("invalid_arguments", error.message);
+      case "UNAVAILABLE": return toolError("unavailable", "The service is unavailable right now.");
+      default: return toolError("internal_error", "The operation could not be completed.");
+    }
+  }
+  return toolError("internal_error", "The operation could not be completed.");
+}
+
+function serverInfo(context: InboundToolContext): unknown {
+  return {
+    server: { name: "voxloom-inbound-mcp", version: "1.0.0" },
+    protocolVersion: "2024-11-05",
+    principal: { userId: context.principal.userId, displayName: context.principal.displayName },
+    capabilities: {
+      agents: { list: true, get: true, create: true, update: true },
+      tasks: { submit: true, get: true, list: true, events: true, reply: true, cancel: true, approve: true },
+      knowledgeBases: { list: true },
+      mcpServers: { list: true },
+    },
+    instructions: "VoxLoom manages reusable Agents and their isolated task runs. Tool failures carry a stable `code`; revisions must be read before reply/update/approve and are never retried for you.",
+  };
+}
+
+/** Executes the tools that this process owns directly (Agents listing and all task operations). */
+export async function executeInboundTool(name: string, args: Record<string, unknown>, context: InboundToolContext): Promise<ToolOutcome> {
+  const { principal, service } = context;
+  try {
+    switch (name) {
+      case "server_info": return ok(serverInfo(context));
+      case "list_agents":
+        return ok({ agents: context.agents.list(principal.userId).map(view => agentPayload(view, principal.userId)) });
+      case "get_agent": {
+        const ref = parseAgentRef(args.ref);
+        if (ref === null) throw new McpToolError("invalid_arguments", "ref must be `<ownerAccountId>/<agentId>`.");
+        const view = context.agents.get(principal.userId, ref);
+        if (view === null) return toolError("not_found", "Agent not found or not available to this principal.");
+        return ok(agentPayload(view, principal.userId));
+      }
+      case "submit_task": {
+        const ref = parseAgentRef(args.agent);
+        if (ref === null) throw new McpToolError("invalid_arguments", "agent must be a stable Agent reference.");
+        const input = requireString(args.input, "input", 1, 64_000);
+        const idempotencyKey = requireString(args.idempotencyKey, "idempotencyKey", 1, 200);
+        const view = context.agents.get(principal.userId, ref);
+        if (view === null || view.kind !== "local") return toolError("not_found", "Agent not found or not callable by this principal.");
+        const task = await service.createTask(principal.userId, { agent: { ...ref, revision: view.revision }, input, idempotencyKey });
+        return ok(taskPayload(task));
+      }
+      case "get_task": {
+        const taskId = requireString(args.taskId, "taskId", 1, 128);
+        return ok(taskPayload(await service.task(principal.userId, taskId)));
+      }
+      case "list_tasks": {
+        const limit = optionalInteger(args.limit, "limit", 1, 100) ?? 20;
+        const filter = args.filter === undefined ? "all" : requireString(args.filter, "filter", 1, 16);
+        if (!["all", "attention", "running", "done"].includes(filter)) throw new McpToolError("invalid_arguments", "filter must be all, attention, running or done.");
+        const teamId = optionalString(args.teamId, "teamId", 1, 128);
+        const tasks = await service.tasks(principal.userId, limit, filter as PersonalTaskFilter, teamId);
+        return ok({ tasks: tasks.map(taskPayload) });
+      }
+      case "task_events": {
+        const taskId = requireString(args.taskId, "taskId", 1, 128);
+        const after = optionalInteger(args.after, "after", 0, Number.MAX_SAFE_INTEGER) ?? 0;
+        const limit = optionalInteger(args.limit, "limit", 1, 500) ?? 100;
+        await service.task(principal.userId, taskId); // ownership, mapped to not_found
+        const page = service.taskEventsPage(principal.userId, taskId, after, limit);
+        return ok({ events: page.events, next: page.next, expired: page.expired });
+      }
+      case "reply_task": {
+        const taskId = requireString(args.taskId, "taskId", 1, 128);
+        const expectedRevision = requireRevision(args.expectedRevision, "expectedRevision");
+        const message = requireString(args.message, "message", 1, 4_000);
+        return ok(taskPayload(await service.replyTask(principal.userId, taskId, expectedRevision, message)));
+      }
+      case "cancel_task": {
+        const taskId = requireString(args.taskId, "taskId", 1, 128);
+        await service.cancelTask(principal.userId, taskId);
+        return ok(taskPayload(await service.task(principal.userId, taskId)));
+      }
+      case "approve_task": {
+        const taskId = requireString(args.taskId, "taskId", 1, 128);
+        const expectedRevision = requireRevision(args.expectedRevision, "expectedRevision");
+        const approvalId = requireString(args.approvalId, "approvalId", 1, 200);
+        // Never default an approval: an omitted decision is not consent.
+        const decision = requireString(args.decision, "decision", 1, 16);
+        if (decision !== "approve" && decision !== "reject") throw new McpToolError("invalid_arguments", "decision must be approve or reject.");
+        return ok(taskPayload(await service.decideApproval(principal.userId, taskId, approvalId, expectedRevision, decision)));
+      }
+      case "list_knowledge_bases": {
+        const sources = readSettings(context.settingsPaths).mcpServers
+          .filter(server => server.profile === "knowloom")
+          .map(server => ({ sourceId: server.serverId, label: server.label }));
+        return ok({ sources });
+      }
+      case "list_mcp_servers": {
+        const servers = readSettings(context.settingsPaths).mcpServers
+          .filter(server => server.profile !== "knowloom")
+          .map(server => ({ serverId: server.serverId, label: server.label, readOnly: server.readOnly }));
+        return ok({ servers });
+      }
+      default:
+        return toolError("unknown_tool", `Unknown tool: ${name}`);
+    }
+  } catch (error) {
+    return mapControlError(error);
+  }
+}

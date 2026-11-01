@@ -38,12 +38,14 @@ const PORTABLE_MEMBER_FIELDS = ["role", "brief", "whenToCall", "expectedOutputs"
 
 export async function runMy(args: readonly string[], context: MyContext): Promise<CliResult> {
   let secrets: string[] = [];
+  // `--json` is normally consumed by runCli; direct callers may still pass it through, so honour it here too.
+  const effective = { ...context, json: context.json || args.includes("--json") };
   try {
     secrets = sessionSecrets(context.paths);
-    return await dispatch(args, context);
+    return await dispatch(args.filter((token) => token !== "--json"), effective);
   } catch (error) {
     const redactions = [...secrets, ...sessionSecretsSafe(context.paths)];
-    if (error instanceof MyError) return failure(error, context.json, redactions);
+    if (error instanceof MyError) return failure(error, effective.json, redactions);
     return { code: 2, stdout: "", stderr: String(redact(error instanceof Error ? error.message : String(error), redactions)) };
   }
 }
@@ -399,17 +401,55 @@ async function teamPersonal(action: string, options: ParsedOptions, client: MyCl
 
 // ---------- agents ----------
 
+/** `--instructions` or `--instructions-file`: at most one, and the file's contents are read once. */
+function instructionText(options: ParsedOptions): string | undefined {
+  const inline = options.values.get("--instructions");
+  const file = options.values.get("--instructions-file");
+  if (inline !== undefined && file !== undefined) throw new Error("需要且只能给出 --instructions 或 --instructions-file 之一");
+  if (file !== undefined) return readFileSync(file, "utf8");
+  return inline;
+}
+
 async function agent(action: string | undefined, rest: readonly string[], context: MyContext): Promise<CliResult> {
   const json = context.json;
   if (action === "list") {
     const options = parseOptions(rest, ["--server"]);
-    const result = await clientFor(context, options).request<any>("GET", "/api/auth/v1/agents");
+    const client = clientFor(context, options);
+    // The personal projection carries access and capability text; the admin list carries the definition
+    // (displayName, modelId, instructions), so merge it in by Agent id when it is available.
+    const [result, definitions] = await Promise.all([
+      client.request<any>("GET", "/api/auth/v1/agents"),
+      client.request<any[]>("GET", "/api/admin/v1/agents").catch(() => [] as any[]),
+    ]);
     const list: any[] = Array.isArray(result) ? result : result.agents ?? [];
-    const rows = list.map((item) => ({ ...item, publicCapabilitySummary: publicCapabilitySummary(item.serviceProfile) }));
+    const detail = new Map<string, any>();
+    for (const item of Array.isArray(definitions) ? definitions : []) detail.set(item.agentId, item);
+    const rows = list.map((item) => ({
+      ...(detail.get(item.agentId) ?? {}), ...item,
+      publicCapabilitySummary: publicCapabilitySummary(item.serviceProfile),
+    }));
     return success(json ? rows : rows.length === 0 ? "没有可用的 Agent" : rows.map((row) => `${row.ownerAccountId}/${row.agentId}  ${row.name}  — ${row.publicCapabilitySummary || CAPABILITY_MISSING_TEXT}`).join("\n"), json);
   }
+  if (action === "create") {
+    const options = parseOptions(rest, ["--server", "--name", "--model", "--instructions", "--instructions-file"]);
+    const name = required(options, "--name");
+    const instructions = instructionText(options);
+    const model = options.values.get("--model");
+    // No model guessed here: the server resolves the platform default shared model and reports the actual one.
+    const created = await clientFor(context, options).request<any>("POST", "/api/admin/v1/agents", {
+      body: {
+        displayName: name,
+        ...(model === undefined ? {} : { modelId: model }),
+        ...(instructions === undefined ? {} : { instructions }),
+      },
+    });
+    const row = { ...created, name: created.displayName ?? created.name, defaultModel: model === undefined };
+    return success(json ? row : `已创建 Agent ${row.agentId}：${row.name}，模型 ${row.modelId}${row.defaultModel ? "（默认）" : ""}`, json);
+  }
   if (action === "show" || action === "update") {
-    const options = parseOptions(rest, ["--server", "--agent", "--ability", "--profile-file", "--expected-revision"]);
+    const options = action === "show"
+      ? parseOptions(rest, ["--server", "--agent"])
+      : parseOptions(rest, ["--server", "--agent", "--ability", "--profile-file", "--expected-revision", "--name", "--model", "--instructions", "--instructions-file"]);
     const client = clientFor(context, options);
     const agentId = required(options, "--agent");
     const path = `/api/admin/v1/agents/${encodeURIComponent(agentId)}`;
@@ -423,15 +463,35 @@ async function agent(action: string | undefined, rest: readonly string[], contex
     }
     const ability = options.values.get("--ability");
     const profileFile = options.values.get("--profile-file");
-    if ((ability === undefined) === (profileFile === undefined)) throw new Error("需要且只能给出 --ability 或 --profile-file 之一");
-    const overlay = ability !== undefined ? { intro: ability } : JSON.parse(readFileSync(profileFile!, "utf8")) as Record<string, unknown>;
-    // serviceProfile is strict with all five fields, so merge over the current one.
-    const serviceProfile = { ...(current.serviceProfile ?? { portrait: "robot", specialty: "", tagline: "", intro: "", example: "" }), ...overlay };
+    const name = options.values.get("--name");
+    const model = options.values.get("--model");
+    const instructions = instructionText(options);
+    if (ability === undefined && profileFile === undefined && name === undefined && model === undefined && instructions === undefined) {
+      throw new Error("至少给出 --name、--model、--instructions、--instructions-file、--ability 或 --profile-file 之一");
+    }
+    if (ability !== undefined || profileFile !== undefined) {
+      if ((ability === undefined) === (profileFile === undefined)) throw new Error("需要且只能给出 --ability 或 --profile-file 之一");
+      if (name !== undefined || model !== undefined || instructions !== undefined) throw new Error("--ability/--profile-file 不能与 --name/--model/--instructions 同时使用");
+      const overlay = ability !== undefined ? { intro: ability } : JSON.parse(readFileSync(profileFile!, "utf8")) as Record<string, unknown>;
+      // serviceProfile is strict with all five fields, so merge over the current one.
+      const serviceProfile = { ...(current.serviceProfile ?? { portrait: "robot", specialty: "", tagline: "", intro: "", example: "" }), ...overlay };
+      const expectedRevision = optionalRevision(options) ?? current.revision;
+      const updated = await client.request<any>("PATCH", path, { body: { expectedRevision, serviceProfile } });
+      return success(json ? updated : `已更新 ${agentId} 的能力说明，版本 ${updated.revision}`, json);
+    }
+    // Read the current revision once, then PATCH; a conflict is reported, never retried.
     const expectedRevision = optionalRevision(options) ?? current.revision;
-    const updated = await client.request<any>("PATCH", path, { body: { expectedRevision, serviceProfile } });
-    return success(json ? updated : `已更新 ${agentId} 的能力说明，版本 ${updated.revision}`, json);
+    const updated = await client.request<any>("PATCH", path, {
+      body: {
+        expectedRevision,
+        ...(name === undefined ? {} : { displayName: name }),
+        ...(model === undefined ? {} : { modelId: model }),
+        ...(instructions === undefined ? {} : { instructions }),
+      },
+    });
+    return success(json ? updated : `已更新 Agent ${agentId}，版本 ${updated.revision}`, json);
   }
-  throw new Error("用法：voxloom my agent list|show|update ...");
+  throw new Error("用法：voxloom my agent list|create --name NAME [--model MODEL] [--instructions TEXT|--instructions-file FILE]|show --agent ID|update --agent ID [--name NAME] [--model MODEL] [--instructions TEXT|--instructions-file FILE] [--expected-revision N]");
 }
 
 // ---------- capability shares ----------
@@ -548,10 +608,171 @@ async function skillLibrary(action: string | undefined, rest: readonly string[],
 
 // ---------- tasks ----------
 
-const TASK_ACTIONS = ["show", "collaboration", "cancel", "reply", "approve", "reject"] as const;
+const TASK_ACTIONS = ["create", "list", "show", "events", "watch", "collaboration", "cancel", "reply", "approve", "reject"] as const;
+const TERMINAL_STATES = new Set(["completed", "failed", "cancelled"]);
+const TASK_FILTERS = ["all", "attention", "running", "done"] as const;
+
+function nonNegativeInt(options: ParsedOptions, flag: string): number | undefined {
+  const raw = options.values.get(flag);
+  if (raw === undefined) return undefined;
+  if (!/^\d+$/u.test(raw)) throw new Error(`${flag} 必须是非负整数`);
+  return Number(raw);
+}
+
+/** `--input` or `--input-file`: exactly one. */
+function taskInput(options: ParsedOptions): string {
+  const inline = options.values.get("--input");
+  const file = options.values.get("--input-file");
+  if (inline !== undefined && file !== undefined) throw new Error("需要且只能给出 --input 或 --input-file 之一");
+  if (file !== undefined) return readFileSync(file, "utf8");
+  if (inline !== undefined) return inline;
+  throw new Error("需要 --input 或 --input-file");
+}
+
+async function taskCreate(rest: readonly string[], context: MyContext): Promise<CliResult> {
+  const options = parseOptions(rest, ["--server", "--agent", "--input", "--input-file", "--team", "--team-revision", "--idempotency-key"]);
+  const json = context.json;
+  const session = resolveSession(context.paths, options.values.get("--server"));
+  const client = new MyClient(session, context.fetch);
+  const ref = parseRef(required(options, "--agent"), session.accountId);
+  const agents = await client.request<any>("GET", "/api/auth/v1/agents");
+  const list: any[] = Array.isArray(agents) ? agents : agents.agents ?? [];
+  const target = list.find((item) => item.ownerAccountId === ref.ownerAccountId && item.agentId === ref.agentId);
+  if (target === undefined) throw new Error(`找不到 Agent ${ref.ownerAccountId}/${ref.agentId}（只能使用你拥有或被授权的 Agent）`);
+  let team: { teamId: string; revision: number } | undefined;
+  const teamId = options.values.get("--team");
+  if (teamId !== undefined) {
+    const revision = positiveInt(options, "--team-revision")
+      ?? (await client.request<any>("GET", `/api/admin/v1/teams/${encodeURIComponent(teamId)}`)).revision;
+    team = { teamId, revision };
+  } else if (options.values.get("--team-revision") !== undefined) {
+    throw new Error("--team-revision 只能与 --team 一起使用");
+  }
+  const idempotencyKey = options.values.get("--idempotency-key") ?? crypto.randomUUID();
+  const created = await client.request<any>("POST", "/api/auth/v1/personal-tasks", {
+    body: {
+      agent: { ownerAccountId: ref.ownerAccountId, agentId: ref.agentId, revision: target.revision },
+      input: taskInput(options),
+      idempotencyKey,
+      ...(team === undefined ? {} : { team }),
+    },
+  });
+  const requestId = created?.request?.requestId as string | undefined;
+  const consoleUrl = `${client.origin}/#tasks/${requestId}`;
+  const row = { ...created, idempotencyKey, consoleUrl };
+  if (json) return success(row, true);
+  return success([
+    `已提交任务 ${requestId ?? ""}`,
+    `状态：${STATUS_TEXT[created?.status ?? ""] ?? created?.status ?? "未知"}`,
+    `幂等键：${idempotencyKey}（重试使用 --idempotency-key ${idempotencyKey}）`,
+    `控制台：${consoleUrl}`,
+  ].join("\n"), false);
+}
+
+async function taskList(rest: readonly string[], context: MyContext): Promise<CliResult> {
+  const options = parseOptions(rest, ["--server", "--limit", "--team", "--filter"]);
+  const json = context.json;
+  const filter = options.values.get("--filter") ?? "all";
+  if (!(TASK_FILTERS as readonly string[]).includes(filter)) throw new Error(`--filter 必须是 ${TASK_FILTERS.join("|")}`);
+  const limit = positiveInt(options, "--limit") ?? 20;
+  const teamId = options.values.get("--team");
+  const rows = await clientFor(context, options).request<any[]>("GET", "/api/auth/v1/personal-tasks", {
+    query: { limit: String(limit), filter, ...(teamId === undefined ? {} : { teamId }) },
+  });
+  if (json) return success(rows, true);
+  if (rows.length === 0) return success("还没有任务", false);
+  return success(rows.map((row) => taskLine(row)).join("\n"), false);
+}
+
+function taskLine(row: any): string {
+  const request = row.request ?? row;
+  const id = request.requestId ?? row.taskId ?? "";
+  const status = row.status ?? row.state ?? "unknown";
+  const created = typeof request.createdAt === "number" ? `${new Date(request.createdAt).toLocaleString("zh-CN", { hour12: false })}  ` : "";
+  const input = typeof row.input === "string" ? `  ${row.input.slice(0, 60)}` : "";
+  return `${id}  ${STATUS_TEXT[status] ?? status}  ${created}版本 ${request.revision ?? "-"}${input}`;
+}
+
+function eventLine(item: any): string {
+  const event = item?.event ?? {};
+  const detail = event.code ?? event.status ?? event.state ?? event.kind ?? "";
+  const at = typeof item?.at === "number" ? new Date(item.at).toLocaleString("zh-CN", { hour12: false }) : "";
+  return `#${item?.readSeq ?? "?"}  ${at}  ${event.kind ?? ""}${detail === "" ? "" : `/${detail}`}`;
+}
+
+async function taskEvents(rest: readonly string[], context: MyContext): Promise<CliResult> {
+  const options = parseOptions(rest, ["--server", "--task", "--after", "--limit"]);
+  const json = context.json;
+  const taskId = required(options, "--task");
+  const after = nonNegativeInt(options, "--after");
+  const limit = positiveInt(options, "--limit");
+  const query: Record<string, string> = {};
+  if (after !== undefined) query.after = String(after);
+  if (limit !== undefined) query.limit = String(limit);
+  const page = await clientFor(context, options).request<any>("GET", `/api/auth/v1/personal-tasks/${encodeURIComponent(taskId)}/events`, {
+    ...(Object.keys(query).length === 0 ? {} : { query }),
+  });
+  if (json) return success(page, true);
+  const events: any[] = page?.events ?? [];
+  return success(events.length === 0 ? "没有事件" : events.map(eventLine).join("\n"), false);
+}
+
+async function taskWatch(rest: readonly string[], context: MyContext): Promise<CliResult> {
+  const options = parseOptions(rest, ["--server", "--task", "--interval-ms", "--max-seconds"]);
+  const json = context.json;
+  const taskId = required(options, "--task");
+  const intervalMs = positiveInt(options, "--interval-ms") ?? 1000;
+  const maxSeconds = nonNegativeInt(options, "--max-seconds") ?? 60;
+  const client = clientFor(context, options);
+  const base = `/api/auth/v1/personal-tasks/${encodeURIComponent(taskId)}`;
+  const deadline = maxSeconds === 0 ? Infinity : Date.now() + maxSeconds * 1000;
+  let status = "unknown";
+  let lastReadSeq = 0;
+  const lines: string[] = [];
+  for (;;) {
+    // Watching is read-only: status plus the event log, never cancel.
+    const view = await client.request<any>("GET", base);
+    status = view?.status ?? view?.state ?? (view?.request?.status as string | undefined) ?? "unknown";
+    const page = await client.request<any>("GET", `${base}/events`, lastReadSeq === 0 ? {} : { query: { after: String(lastReadSeq) } });
+    for (const item of page?.events ?? []) {
+      const readSeq = typeof item?.readSeq === "number" ? item.readSeq : lastReadSeq;
+      if (readSeq <= lastReadSeq) continue;
+      lastReadSeq = readSeq;
+      lines.push(eventLine(item));
+      if (lines.length > 50) lines.shift();
+    }
+    const label = STATUS_TEXT[status] ?? status;
+    if (TERMINAL_STATES.has(status)) {
+      if (json) return success({ taskId, status, timedOut: false, events: lines }, true);
+      return success([
+        `任务 ${taskId}：${label}`,
+        ...(lines.length === 0 ? [] : ["最近事件：", ...lines.map((line) => `  ${line}`)]),
+        `查看详情：voxloom my task show --task ${taskId}`,
+        "继续等待可加 --max-seconds 0（不限时，轮询直到终态）",
+      ].join("\n"), false);
+    }
+    if (Date.now() >= deadline) {
+      if (json) return { code: 1, stdout: JSON.stringify({ taskId, status, timedOut: true, events: lines }), stderr: "" };
+      return {
+        code: 1, stderr: "",
+        stdout: [
+          `等待超时（--max-seconds ${maxSeconds}）：任务仍在 ${label}；已停止轮询，任务未取消。`,
+          ...(lines.length === 0 ? [] : ["最近事件：", ...lines.map((line) => `  ${line}`)]),
+          `继续等待：voxloom my task watch --task ${taskId} --max-seconds 0`,
+          `查看详情：voxloom my task show --task ${taskId}`,
+        ].join("\n"),
+      };
+    }
+    await Bun.sleep(intervalMs);
+  }
+}
 
 async function task(action: string | undefined, rest: readonly string[], context: MyContext): Promise<CliResult> {
   if (action === undefined || !(TASK_ACTIONS as readonly string[]).includes(action)) throw new Error(`用法：voxloom my task ${TASK_ACTIONS.join("|")} ...`);
+  if (action === "create") return taskCreate(rest, context);
+  if (action === "list") return taskList(rest, context);
+  if (action === "events") return taskEvents(rest, context);
+  if (action === "watch") return taskWatch(rest, context);
   const json = context.json;
   const options = parseOptions(rest, ["--server", "--task", "--input", "--approval", "--expected-revision"]);
   const client = clientFor(context, options);

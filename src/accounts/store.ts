@@ -45,6 +45,51 @@ export function upgradeAppUsersTable(db: Database): boolean {
   return true;
 }
 
+/** `account_access_tokens` since the inbound MCP work: the scope is `chat`, `a2a` or `mcp`. */
+function accessTokensDdl(name: string): string {
+  return `CREATE TABLE IF NOT EXISTS ${name} (
+  token_id TEXT PRIMARY KEY NOT NULL,
+  user_id TEXT NOT NULL REFERENCES app_users(user_id) ON DELETE CASCADE,
+  token_digest TEXT NOT NULL UNIQUE CHECK (length(token_digest) = 64 AND token_digest NOT GLOB '*[^0-9a-f]*'),
+  audience TEXT NOT NULL,
+  scope TEXT NOT NULL CHECK (scope IN ('chat','a2a','mcp')),
+  agents_json TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(agents_json)),
+  created_at INTEGER NOT NULL CHECK (typeof(created_at) = 'integer' AND created_at BETWEEN 0 AND 9007199254740991),
+  expires_at INTEGER NOT NULL CHECK (typeof(expires_at) = 'integer' AND expires_at BETWEEN 0 AND 9007199254740991 AND expires_at > created_at),
+  revoked INTEGER NOT NULL DEFAULT 0 CHECK (revoked IN (0,1))
+);`;
+}
+
+/**
+ * Widens `account_access_tokens.scope` to include `mcp`. SQLite cannot edit a CHECK in place, so the table is rebuilt
+ * (create new, copy, drop, rename) with foreign keys OFF before the registry migration transaction. Idempotent: a table
+ * that already admits `mcp` (or does not exist yet) is left alone.
+ */
+export function upgradeAccountAccessTokensTable(db: Database): boolean {
+  const columns = db.query("PRAGMA table_info(account_access_tokens)").all() as Array<{ name: string }>;
+  if (columns.length === 0 || columns.some(column => column.name === "agents_json") === false) return false;
+  const ddl = db.query("SELECT sql FROM sqlite_master WHERE type='table' AND name='account_access_tokens'")
+    .get() as { sql: string } | null;
+  if (ddl === null || ddl.sql.includes("'mcp'")) return false;
+  const foreignKeys = (db.query("PRAGMA foreign_keys").get() as { foreign_keys: number }).foreign_keys;
+  db.exec("PRAGMA foreign_keys=OFF");
+  try {
+    db.transaction(() => {
+      db.exec(accessTokensDdl("account_access_tokens_mcp"));
+      db.exec(`INSERT INTO account_access_tokens_mcp(token_id,user_id,token_digest,audience,scope,agents_json,created_at,expires_at,revoked)
+        SELECT token_id,user_id,token_digest,audience,scope,agents_json,created_at,expires_at,revoked FROM account_access_tokens`);
+      db.exec("DROP TABLE account_access_tokens");
+      db.exec("ALTER TABLE account_access_tokens_mcp RENAME TO account_access_tokens");
+      db.exec("CREATE INDEX IF NOT EXISTS account_access_tokens_user ON account_access_tokens(user_id)");
+      const broken = db.query("PRAGMA foreign_key_check").all();
+      if (broken.length > 0) throw new Error("account_access_tokens upgrade left dangling references");
+    }).immediate();
+  } finally {
+    db.exec(`PRAGMA foreign_keys=${foreignKeys === 1 ? "ON" : "OFF"}`);
+  }
+  return true;
+}
+
 /**
  * R4 one-time login links ("magic links", spec 5.5): only the digest of the 32-byte token is stored. A link is bound to the
  * account and to the DingTalk staff identity that asked for it, lives 10 minutes and works once.
@@ -89,18 +134,16 @@ CREATE TABLE IF NOT EXISTS account_sessions (
 );
 CREATE INDEX IF NOT EXISTS account_sessions_user ON account_sessions(user_id);
 CREATE INDEX IF NOT EXISTS account_sessions_expiry ON account_sessions(expires_at);
-CREATE TABLE IF NOT EXISTS account_access_tokens (
-  token_id TEXT PRIMARY KEY NOT NULL,
-  user_id TEXT NOT NULL REFERENCES app_users(user_id) ON DELETE CASCADE,
-  token_digest TEXT NOT NULL UNIQUE CHECK (length(token_digest) = 64 AND token_digest NOT GLOB '*[^0-9a-f]*'),
-  audience TEXT NOT NULL,
-  scope TEXT NOT NULL CHECK (scope IN ('chat','a2a')),
-  agents_json TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(agents_json)),
-  created_at INTEGER NOT NULL CHECK (typeof(created_at) = 'integer' AND created_at BETWEEN 0 AND 9007199254740991),
-  expires_at INTEGER NOT NULL CHECK (typeof(expires_at) = 'integer' AND expires_at BETWEEN 0 AND 9007199254740991 AND expires_at > created_at),
-  revoked INTEGER NOT NULL DEFAULT 0 CHECK (revoked IN (0,1))
-);
+${accessTokensDdl("account_access_tokens")}
 CREATE INDEX IF NOT EXISTS account_access_tokens_user ON account_access_tokens(user_id);
+CREATE TABLE IF NOT EXISTS mcp_tool_idempotency (
+  principal TEXT NOT NULL CHECK (length(principal) BETWEEN 1 AND 128),
+  tool TEXT NOT NULL CHECK (length(tool) BETWEEN 1 AND 80),
+  idem_key TEXT NOT NULL CHECK (length(idem_key) BETWEEN 1 AND 200),
+  response_json TEXT NOT NULL DEFAULT '{}' CHECK (json_valid(response_json)),
+  created_at INTEGER NOT NULL CHECK (typeof(created_at) = 'integer' AND created_at BETWEEN 0 AND 9007199254740991),
+  PRIMARY KEY (principal, tool, idem_key)
+);
 CREATE TABLE IF NOT EXISTS account_groups (
   group_id TEXT PRIMARY KEY NOT NULL,
   name TEXT NOT NULL UNIQUE COLLATE NOCASE CHECK (length(name) BETWEEN 1 AND 80),
@@ -206,7 +249,7 @@ export interface AccountAccessTokenMetadata {
   tokenId: string;
   accountId: string;
   audience: string;
-  scope: "chat" | "a2a";
+  scope: "chat" | "a2a" | "mcp";
   /** Agents an a2a key may call; always empty for chat keys. */
   agents: AgentGrantRef[];
   createdAt: number;
@@ -292,7 +335,7 @@ interface AccessTokenRow {
   token_id: string;
   user_id: string;
   audience: string;
-  scope: "chat" | "a2a";
+  scope: "chat" | "a2a" | "mcp";
   agents_json: string;
   created_at: number;
   expires_at: number;
@@ -379,6 +422,16 @@ function identifier(value: string): string {
   if (typeof value !== "string" || value.length === 0 || value.length > 128) {
     throw new AccountError("INVALID_INPUT");
   }
+  return value;
+}
+
+function idempotencyTool(value: string): string {
+  if (typeof value !== "string" || value.length === 0 || value.length > 80) throw new AccountError("INVALID_INPUT");
+  return value;
+}
+
+function idempotencyKey(value: string): string {
+  if (typeof value !== "string" || value.length === 0 || value.length > 200) throw new AccountError("INVALID_INPUT");
   return value;
 }
 
@@ -754,7 +807,7 @@ export class AccountStore {
     userId: string,
     audience: string,
     now = Date.now(),
-    options: { scope?: "chat" | "a2a"; agents?: AgentGrantRef[] } = {},
+    options: { scope?: "chat" | "a2a" | "mcp"; agents?: AgentGrantRef[] } = {},
   ): AccountAccessTokenMetadata & { token: string } {
     return guarded(() => {
       identifier(userId);
@@ -762,7 +815,7 @@ export class AccountStore {
       timestamp(now);
       const scope = options.scope ?? "chat";
       const agents = scope === "a2a" ? a2aAgentRefs(options.agents) : [];
-      if (scope === "chat" && options.agents !== undefined && options.agents.length > 0) throw new AccountError("INVALID_INPUT");
+      if (scope !== "a2a" && options.agents !== undefined && options.agents.length > 0) throw new AccountError("INVALID_INPUT");
       const expiresAt = timestamp(now + SESSION_LIFETIME);
       return this.db.transaction(() => {
         const user = this.getUser(userId);
@@ -808,6 +861,56 @@ export class AccountStore {
           AND t.expires_at>? AND t.revoked=0 AND u.enabled=1`)
         .get(digest(rawToken), audience, now) as { token_id: string; user_id: string; agents_json: string } | null;
       return row === null ? null : { tokenId: row.token_id, userId: row.user_id, agents: parseAgentRefs(row.agents_json) };
+    });
+  }
+
+  /** Resolves an `mcp`-scoped key; chat and a2a keys are refused. Never returns the key. */
+  getMcpAccessToken(rawToken: string, audience: string, now = Date.now()): AccountUser | null {
+    return guarded(() => {
+      timestamp(now);
+      tokenAudience(audience);
+      if (!validAccessToken(rawToken)) return null;
+      const row = this.db.query(`SELECT u.user_id,u.username,u.display_name,u.enabled
+        FROM account_access_tokens t JOIN app_users u ON u.user_id=t.user_id
+        WHERE t.token_digest=? AND t.audience=? AND t.scope='mcp'
+          AND t.expires_at>? AND t.revoked=0 AND u.enabled=1`)
+        .get(digest(rawToken), audience, now) as UserRow | null;
+      return row === null ? null : userFromRow(row);
+    });
+  }
+
+  /** Idempotency record of one MCP tool call; null when the key was never used. */
+  mcpIdempotency(principal: string, tool: string, key: string): unknown | null {
+    return guarded(() => {
+      const row = this.db.query("SELECT response_json FROM mcp_tool_idempotency WHERE principal=? AND tool=? AND idem_key=?")
+        .get(identifier(principal), idempotencyTool(tool), idempotencyKey(key)) as { response_json: string } | null;
+      return row === null ? null : JSON.parse(row.response_json) as unknown;
+    });
+  }
+
+  /** Claims a key before the side effect. False means another attempt already owns it. */
+  claimMcpIdempotency(principal: string, tool: string, key: string, now = Date.now()): boolean {
+    return guarded(() => {
+      const result = this.db.query(`INSERT OR IGNORE INTO mcp_tool_idempotency(principal,tool,idem_key,response_json,created_at)
+        VALUES(?,?,?,'{}',?)`).run(identifier(principal), idempotencyTool(tool), idempotencyKey(key), timestamp(now));
+      return result.changes === 1;
+    });
+  }
+
+  /** Stores the tool response for later retries; the claim row must exist. */
+  completeMcpIdempotency(principal: string, tool: string, key: string, response: unknown): void {
+    guarded(() => {
+      const result = this.db.query("UPDATE mcp_tool_idempotency SET response_json=? WHERE principal=? AND tool=? AND idem_key=?")
+        .run(JSON.stringify(response), identifier(principal), idempotencyTool(tool), idempotencyKey(key));
+      if (result.changes !== 1) throw new AccountError("INVALID_INPUT");
+    });
+  }
+
+  /** Releases a claim after the side effect failed; a retry may then create instead of seeing a hollow response. */
+  releaseMcpIdempotency(principal: string, tool: string, key: string): void {
+    guarded(() => {
+      this.db.query("DELETE FROM mcp_tool_idempotency WHERE principal=? AND tool=? AND idem_key=?")
+        .run(identifier(principal), idempotencyTool(tool), idempotencyKey(key));
     });
   }
 

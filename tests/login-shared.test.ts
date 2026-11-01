@@ -1,0 +1,49 @@
+// `voxloom login` must leave the person with one complete local profile: the browser-style session for
+// existing CLI commands and the personal MCP credential used by `voxloom mcp serve` (and therefore Aerie).
+import { afterEach, expect, test } from "bun:test";
+import { mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { resolvePaths } from "../src/config/paths.ts";
+import { MyClient } from "../src/cli/my/client.ts";
+import { establishMcpSession } from "../src/cli/mcp-bridge/login.ts";
+import { readMcpSession } from "../src/cli/mcp-bridge/session.ts";
+
+const cleanups: Array<() => void> = [];
+afterEach(() => { for (const cleanup of cleanups.splice(0).reverse()) cleanup(); });
+
+const ORIGIN = "https://vox.example.com";
+const TOKEN = `vlu_${"b".repeat(43)}`;
+
+function paths() {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "voxloom-login-")));
+  cleanups.push(() => rmSync(root, { recursive: true, force: true }));
+  return resolvePaths(root);
+}
+
+function client(fetchImpl: (input: string, init: RequestInit) => Promise<Response>, secret = "c".repeat(43)) {
+  return new MyClient({ schemaVersion: 1, origin: ORIGIN, accountId: "user-1", username: "alice", expiresAt: Date.now() + 60_000, secret }, fetchImpl);
+}
+
+test("login issues the personal MCP credential with the existing cookie and stores it in the shared profile", async () => {
+  const p = paths();
+  const calls: Array<{ method: string; url: string; body: unknown; cookie: string | null; origin: string | null }> = [];
+  const fetchImpl = async (input: string, init: RequestInit) => {
+    const headers = new Headers(init.headers);
+    calls.push({ method: String(init.method), url: new URL(input).pathname, body: JSON.parse(String(init.body)), cookie: headers.get("cookie"), origin: headers.get("origin") });
+    return Response.json({ token: TOKEN, tokenId: "t1", accountId: "user-1", scope: "mcp", expiresAt: 9_999_999_999_999 }, { status: 201 });
+  };
+  const session = await establishMcpSession(client(fetchImpl), p, ORIGIN);
+  expect(session).toMatchObject({ token: TOKEN, accountId: "user-1", expiresAt: 9_999_999_999_999 });
+  expect(calls).toEqual([{ method: "POST", url: "/api/auth/v1/tokens", body: { scope: "mcp" }, cookie: `voxloom_session=${"c".repeat(43)}`, origin: ORIGIN }]);
+  expect(readMcpSession(p, ORIGIN)).toMatchObject({ token: TOKEN, accountId: "user-1" });
+});
+
+test("login reports an actionable failure without storing a partial credential", async () => {
+  const p = paths();
+  const fetchImpl = async () => Response.json({ code: "feature_disabled", message: "mcp unavailable" }, { status: 403 });
+  const failure = await establishMcpSession(client(fetchImpl), p, ORIGIN).then(() => null, error => error as Error);
+  expect(failure?.message).toContain("MCP");
+  expect(failure?.message).not.toContain(TOKEN);
+  expect(readMcpSession(p, ORIGIN)).toBeNull();
+});

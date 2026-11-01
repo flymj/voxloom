@@ -1,0 +1,116 @@
+import {
+  MCP_INBOUND_PATH, MCP_INBOUND_PROTOCOL_VERSION, MCP_INBOUND_SERVER_NAME, MCP_INBOUND_SERVER_VERSION,
+  MCP_MAX_REQUEST_BYTES, MCP_TOOLS, TENANT_AGENT_TOOLS, toolError, type McpPrincipal, type ToolOutcome,
+} from "./tools.ts";
+
+export type McpAuthResult =
+  | { ok: true; principal: McpPrincipal }
+  | { ok: false; status: number; code: string; message: string };
+
+export interface McpInboundOptions {
+  /**
+   * Authenticates a request. Implementations must read only the Authorization bearer: a cookie, even a valid session,
+   * is never an MCP credential. A worker additionally verifies the trusted principal header against its own account.
+   */
+  authenticate(request: Request): McpAuthResult | Promise<McpAuthResult>;
+  /** Tools executed in this process (server info, Agent reads, tasks, read-only listings). */
+  execute(principal: McpPrincipal, name: string, args: Record<string, unknown>): Promise<ToolOutcome>;
+  /**
+   * Parent only: hand a tenant-Agent write to the account's worker. The callback must replace the user's bearer with the
+   * worker token and send `x-voxloom-mcp-principal`; returning null falls back to local execution.
+   */
+  forwardTenantTool?(input: { request: Request; text: string; principal: McpPrincipal }): Promise<Response | null>;
+}
+
+const json = (body: unknown, status = 200): Response => Response.json(body, {
+  status, headers: { "cache-control": "no-store", "x-content-type-options": "nosniff", "referrer-policy": "no-referrer" },
+});
+const rpcResult = (id: string | number | null, result: unknown): Response => json({ jsonrpc: "2.0", id, result });
+const rpcError = (id: string | number | null, code: number, message: string): Response =>
+  json({ jsonrpc: "2.0", id, error: { code, message } });
+
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
+
+/**
+ * Inbound MCP (JSON-RPC 2.0 over Streamable HTTP, POST only). Mounted on the console's public `/api/mcp/v1`, separate
+ * from the loopback `/mcp` mount proxy; no session id and no SSE are needed for the stateless tools offered here.
+ */
+export class McpInboundHttp {
+  constructor(private readonly options: McpInboundOptions) {}
+
+  async handle(request: Request): Promise<Response | null> {
+    const url = new URL(request.url);
+    if (url.pathname !== MCP_INBOUND_PATH) return null;
+    const auth = await this.options.authenticate(request);
+    if (!auth.ok) return json({ code: auth.code, message: auth.message }, auth.status);
+    if (request.method !== "POST") return json({ code: "method_not_allowed", message: "POST is required." }, 405);
+    if (request.headers.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase() !== "application/json") {
+      return json({ code: "unsupported_media_type", message: "application/json is required." }, 415);
+    }
+    const declared = Number(request.headers.get("content-length") ?? "0");
+    if (Number.isFinite(declared) && declared > MCP_MAX_REQUEST_BYTES) {
+      return json({ code: "payload_too_large", message: "Request body is too large." }, 413);
+    }
+    let text: string;
+    try {
+      text = await request.text();
+    } catch {
+      return rpcError(null, -32700, "Invalid JSON");
+    }
+    if (text.length > MCP_MAX_REQUEST_BYTES) return json({ code: "payload_too_large", message: "Request body is too large." }, 413);
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      return rpcError(null, -32700, "Invalid JSON");
+    }
+    if (!isRecord(parsed) || parsed.jsonrpc !== "2.0" || typeof parsed.method !== "string"
+      || ("id" in parsed && typeof parsed.id !== "string" && !(typeof parsed.id === "number" && Number.isSafeInteger(parsed.id)))) {
+      return rpcError(null, -32600, "Invalid request");
+    }
+    const notification = !("id" in parsed);
+    const id = typeof parsed.id === "string" || typeof parsed.id === "number" ? parsed.id : null;
+    const method = parsed.method;
+    if (!["initialize", "ping", "notifications/initialized", "tools/list", "tools/call"].includes(method)) {
+      return notification ? new Response(null, { status: 202 }) : rpcError(id, -32601, "Method not supported");
+    }
+    if (method === "notifications/initialized") {
+      return notification ? new Response(null, { status: 202 }) : rpcError(id, -32600, "Invalid request");
+    }
+    if (notification) return new Response(null, { status: 202 });
+    const params = parsed.params === undefined ? {} : parsed.params;
+    if (!isRecord(params)) return rpcError(id, -32602, "Invalid parameters");
+    try {
+      if (method === "initialize") {
+        const requested = params.protocolVersion;
+        return rpcResult(id, {
+          protocolVersion: ["2024-11-05", "2025-03-26", "2025-06-18"].includes(String(requested))
+            ? requested : MCP_INBOUND_PROTOCOL_VERSION,
+          capabilities: { tools: { listChanged: false } },
+          serverInfo: { name: MCP_INBOUND_SERVER_NAME, version: MCP_INBOUND_SERVER_VERSION },
+          instructions: "VoxLoom Agents and isolated task runs. Every failure names a stable code; read the current revision before reply/update/approve.",
+        });
+      }
+      if (method === "ping") return rpcResult(id, {});
+      if (method === "tools/list") return rpcResult(id, { tools: MCP_TOOLS });
+      const name = params.name;
+      if (typeof name !== "string" || name.length === 0 || name.length > 80) return rpcError(id, -32602, "Invalid parameters");
+      const args = params.arguments === undefined ? {} : params.arguments;
+      if (!isRecord(args)) return rpcError(id, -32602, "Invalid parameters");
+      if (TENANT_AGENT_TOOLS.has(name) && this.options.forwardTenantTool !== undefined) {
+        const forwarded = await this.options.forwardTenantTool({ request, text, principal: auth.principal });
+        if (forwarded !== null) return forwarded;
+      }
+      const outcome = await this.options.execute(auth.principal, name, args);
+      const result: { content: Array<{ type: "text"; text: string }>; isError?: true } = {
+        content: [{ type: "text", text: JSON.stringify(outcome.payload) }],
+      };
+      if (outcome.isError) result.isError = true;
+      return rpcResult(id, result);
+    } catch {
+      const failure = toolError("internal_error", "The operation could not be completed.");
+      return rpcResult(id, { content: [{ type: "text", text: JSON.stringify(failure.payload) }], isError: true });
+    }
+  }
+}

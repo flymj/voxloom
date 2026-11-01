@@ -1,0 +1,323 @@
+// Inbound MCP endpoint end to end: real parent console + real account workers, real PersonalToolsService and
+// RuntimeHost. Only the model is scripted. The endpoint authenticates personal `mcp`-scoped access tokens,
+// never cookies, and forwards tenant-owned Agent writes to the account worker.
+import { removeAccountTestRoot } from "./helpers/plugin-account.ts";
+import { afterEach, expect, test } from "bun:test";
+import { mkdirSync, mkdtempSync, realpathSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { randomUUID } from "node:crypto";
+import type { llmGateway } from "@aerie/agent-core";
+import { startAdminConsole } from "../src/admin/console-server.ts";
+import type { PersonalHostOptions, PersonalRuntimePort } from "../src/accounts/personal-tools/service.ts";
+import { writeSharedProvisionsRoot } from "../src/config/provisions.ts";
+import { resolvePaths } from "../src/config/paths.ts";
+import { RuntimeHost } from "../src/runtime/runtime-host.ts";
+import { Registry } from "../src/storage/registry.ts";
+
+const cleanups: Array<() => void | Promise<void>> = [];
+afterEach(async () => { for (const stop of cleanups.splice(0).reverse()) await stop(); });
+
+interface McpReply { status: number; body: any }
+interface ToolReply { isError: boolean; payload: any }
+
+async function fixture() {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "voxloom-mcp-inbound-")));
+  cleanups.push(() => removeAccountTestRoot(root));
+  const paths = resolvePaths(join(root, "platform"));
+  const registry = Registry.open(paths.registryDb); cleanups.push(() => registry.close());
+  const accounts = registry.accounts();
+  const leaves = new Map<string, { origin: string; token: string; root: string; models: { providers: Record<string, unknown>; catalog: Record<string, unknown> } }>();
+  const leafRegistries = new Map<string, Registry>();
+  const sessions = [];
+  for (const username of ["alice", "bobby"]) {
+    const session = await accounts.register({ username, password: "Account-password-123" });
+    sessions.push(session);
+    const leafPaths = resolvePaths(join(paths.root, "users", session.user.userId));
+    mkdirSync(leafPaths.root, { recursive: true });
+    writeFileSync(join(leafPaths.root, "settings.json"), JSON.stringify({ schemaVersion: 1, knowloomMcpUrl: "" }));
+    const leafRegistry = Registry.open(leafPaths.registryDb);
+    cleanups.push(() => leafRegistry.close());
+    leafRegistries.set(session.user.userId, leafRegistry);
+    const models = {
+      providers: { shared: { label: "Shared" } } as Record<string, unknown>,
+      catalog: { "shared:gpt-x": { provider: "shared", model: "gpt-x" } } as Record<string, unknown>,
+    };
+    const previousAccount = process.env.VOXLOOM_ACCOUNT_ID;
+    process.env.VOXLOOM_ACCOUNT_ID = session.user.userId;
+    const leaf = await startAdminConsole({
+      paths: leafPaths, port: 0, accountWorker: true, token: `private-${username}-console-token`,
+      qcaReadiness: async () => ({ kind: "qca", status: "unused", endpointConfigured: false, tokenConfigured: false, agents: [], environments: [], issues: [] }),
+      runtimeConfig: async (method) => method === "runtime.config.get" ? { config: models } : { ok: true },
+    });
+    if (previousAccount === undefined) delete process.env.VOXLOOM_ACCOUNT_ID; else process.env.VOXLOOM_ACCOUNT_ID = previousAccount;
+    cleanups.push(() => leaf.stop());
+    writeSharedProvisionsRoot(leafPaths.root, {
+      schemaVersion: 1, revision: 2, channels: [], knowledge: [], defaultModel: { providerId: "shared", model: "gpt-x" },
+      providers: [{ providerId: "shared", label: "Shared", apiFormat: "openai", models: ["gpt-x"] }],
+    });
+    leaves.set(session.user.userId, { origin: leaf.origin, token: leaf.token, root: leafPaths.root, models });
+  }
+  const pool = { ensure: async (id: string) => leaves.get(id)!, reconcile: async () => {}, close: async () => {} };
+  const aliceId = sessions[0]!.user.userId;
+  mkdirSync(paths.runtimeDataDir, { recursive: true });
+  writeFileSync(join(paths.runtimeDataDir, "runtime-models.json"), JSON.stringify({
+    schema_version: "flyclaw.runtime.models.v1", providers: { shared: { label: "Shared" } },
+    catalog: { "shared:gpt-x": { id: "shared:gpt-x", provider: "shared", label: "Shared", capabilities: ["text_generation"] } },
+  }));
+  const gateway: llmGateway.ModelGateway = {
+    async *astream(request) {
+      if (request.purpose === "completion_confirmation") {
+        yield { kind: "model.content.delta", payload: { delta: '{"aligned":true,"gaps":[]}' } };
+        yield { kind: "model.stop", payload: { reason: "stop" } };
+        return;
+      }
+      const text = JSON.stringify(request.messages);
+      if (text.includes("HOLD")) {
+        const signal = (request as { signal?: AbortSignal }).signal;
+        while (signal?.aborted !== true) await Bun.sleep(20);
+        return;
+      }
+      yield { kind: "model.content.delta", payload: { delta: "Done." } };
+      yield { kind: "model.stop", payload: { reason: "stop" } };
+    },
+  };
+  let runtime: RuntimeHost | null = null;
+  const parent = await startAdminConsole({
+    paths, port: 0, accountWorkers: pool, token: "platform-console-token",
+    personalInProcessFactory: async (host: PersonalHostOptions): Promise<PersonalRuntimePort> => {
+      runtime = await RuntimeHost.start({
+        paths, sessionStore: leafRegistries.get(aliceId)!, modelGateway: gateway,
+        personalExecution: host.personalExecution, generalPersonalTools: host.generalPersonalTools,
+        hostCapabilities: host.hostCapabilities ?? [],
+      });
+      cleanups.push(() => runtime!.close());
+      return {
+        run: (...args) => runtime!.run(...args),
+        runStatus: (id) => runtime!.runStatus(id),
+        cancelCodingTask: (input) => runtime!.cancelCodingTask(input),
+      };
+    },
+  });
+  cleanups.push(() => parent.stop());
+  const [alice, bob] = sessions;
+  const cookieCall = (session: NonNullable<typeof alice>, path: string, method = "GET", body?: unknown) => fetch(parent.origin + path, {
+    method, headers: { cookie: `voxloom_session=${session.sessionToken}`, origin: parent.origin, "content-type": "application/json" },
+    ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+  });
+  const rpc = async (token: string | null, method: string, params: unknown, id: string | number | null = 1): Promise<McpReply> => {
+    const headers: Record<string, string> = { "content-type": "application/json" };
+    if (token !== null) headers.authorization = `Bearer ${token}`;
+    const response = await fetch(`${parent.origin}/api/mcp/v1`, {
+      method: "POST", headers, body: JSON.stringify({ jsonrpc: "2.0", ...(id === null ? {} : { id }), method, params }),
+    });
+    const text = await response.text();
+    return { status: response.status, body: text === "" ? null : JSON.parse(text) };
+  };
+  const call = async (token: string, name: string, args: Record<string, unknown>): Promise<ToolReply> => {
+    const reply = await rpc(token, "tools/call", { name, arguments: args });
+    const result = reply.body?.result;
+    if (result === undefined) throw new Error(`no tools/call result: ${JSON.stringify(reply)}`);
+    return { isError: result.isError === true, payload: JSON.parse(result.content[0].text) };
+  };
+  const mcpToken = async (session: NonNullable<typeof alice>) => {
+    const issued = await cookieCall(session, "/api/auth/v1/tokens", "POST", { scope: "mcp" });
+    expect(issued.status).toBe(201);
+    const body = await issued.json() as { token: string; scope: string };
+    expect(body.scope).toBe("mcp");
+    return body.token;
+  };
+  return { root, paths, registry, accounts, leaves, parent, alice: alice!, bob: bob!, cookieCall, rpc, call, mcpToken };
+}
+
+test("MCP endpoint rejects missing/chat tokens and serves initialize, notifications and tools/list without internal paths", async () => {
+  const f = await fixture();
+  const aliceToken = await f.mcpToken(f.alice);
+  const chat = await f.cookieCall(f.alice, "/api/auth/v1/tokens", "POST", {});
+  expect(chat.status).toBe(201);
+  const chatToken = (await chat.json() as { token: string }).token;
+
+  const anonymous = await f.rpc(null, "tools/list", {});
+  expect(anonymous.status).toBe(401);
+  const wrongScope = await f.rpc(chatToken, "tools/list", {});
+  expect(wrongScope.status).toBe(401);
+
+  const initialized = await f.rpc(aliceToken, "initialize", { protocolVersion: "2024-11-05", clientInfo: { name: "test", version: "1" } });
+  expect(initialized.status).toBe(200);
+  expect(initialized.body.result).toMatchObject({
+    protocolVersion: "2024-11-05",
+    serverInfo: { name: "voxloom-inbound-mcp" },
+    capabilities: { tools: {} },
+  });
+  expect(typeof initialized.body.result.instructions).toBe("string");
+  expect((await f.rpc(aliceToken, "notifications/initialized", {}, null)).status).toBe(202);
+  expect((await f.rpc(aliceToken, "ping", {})).body.result).toEqual({});
+
+  const listed = await f.rpc(aliceToken, "tools/list", {});
+  expect(listed.status).toBe(200);
+  const names = listed.body.result.tools.map((tool: { name: string }) => tool.name);
+  expect(names).toEqual(expect.arrayContaining([
+    "server_info", "list_agents", "get_agent", "create_agent", "update_agent",
+    "submit_task", "get_task", "list_tasks", "task_events", "reply_task", "cancel_task", "approve_task",
+    "list_knowledge_bases", "list_mcp_servers",
+  ]));
+  const raw = JSON.stringify(listed.body);
+  for (const secret of [f.paths.root, f.root, aliceToken, "vlu_"]) expect(raw).not.toContain(secret);
+
+  const invalid = await fetch(`${f.parent.origin}/api/mcp/v1`, { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${aliceToken}` }, body: "{" });
+  expect((await invalid.json() as { error: { code: number } }).error.code).toBe(-32700);
+  const unknown = await f.rpc(aliceToken, "resources/list", {});
+  expect(unknown.body.error.code).toBe(-32601);
+
+  const info = await f.call(aliceToken, "server_info", {});
+  expect(info.isError).toBe(false);
+  expect(info.payload.principal).toMatchObject({ userId: f.alice.user.userId, displayName: "alice" });
+  expect(JSON.stringify(info.payload)).not.toContain(f.paths.root);
+});
+
+test("create_agent defaults the platform model, is idempotent, updates with expectedRevision and refuses worker impersonation", async () => {
+  const f = await fixture();
+  const token = await f.mcpToken(f.alice);
+  const key = randomUUID();
+  const first = await f.call(token, "create_agent", { name: "MCP 助手", idempotencyKey: key });
+  expect(first.isError).toBe(false);
+  expect(first.payload).toMatchObject({ modelId: "shared:gpt-x", modelSource: "platform_default" });
+  expect(typeof first.payload.agentId).toBe("string");
+  expect(first.payload.revision).toBe(1);
+  expect(first.payload.ref).toBe(`${f.alice.user.userId}/${first.payload.agentId}`);
+
+  const again = await f.call(token, "create_agent", { name: "MCP 助手", idempotencyKey: key });
+  expect(again.isError).toBe(false);
+  expect(again.payload.agentId).toBe(first.payload.agentId);
+
+  const agents = await f.call(token, "list_agents", {});
+  expect(agents.isError).toBe(false);
+  const found = agents.payload.agents.filter((agent: { agentId: string }) => agent.agentId === first.payload.agentId);
+  expect(found).toHaveLength(1);
+  expect(found[0]).toMatchObject({ ownerAccountId: f.alice.user.userId, revision: 1, name: "MCP 助手", kind: "local", enabled: true });
+  expect(found[0].serviceProfile).toBeDefined();
+  expect(found[0].callable).toMatchObject({ submitTask: true });
+
+  const got = await f.call(token, "get_agent", { ref: first.payload.ref });
+  expect(got.payload).toMatchObject({ agentId: first.payload.agentId, revision: 1 });
+
+  const conflict = await f.call(token, "update_agent", { ref: first.payload.ref, expectedRevision: 99, name: "改名" });
+  expect(conflict.isError).toBe(true);
+  expect(conflict.payload.code).toBe("revision_conflict");
+  expect((await f.call(token, "get_agent", { ref: first.payload.ref })).payload.name).toBe("MCP 助手");
+
+  const updated = await f.call(token, "update_agent", { ref: first.payload.ref, expectedRevision: 1, name: "改名", instructions: "Be precise." });
+  expect(updated.isError).toBe(false);
+  expect(updated.payload).toMatchObject({ agentId: first.payload.agentId, revision: 2, name: "改名" });
+  expect((await f.call(token, "get_agent", { ref: first.payload.ref })).payload.name).toBe("改名");
+
+  const leaf = f.leaves.get(f.alice.user.userId)!;
+  const noHeader = await fetch(`${leaf.origin}/api/mcp/v1`, {
+    method: "POST", headers: { authorization: `Bearer ${leaf.token}`, "content-type": "application/json" },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "create_agent", arguments: { name: "Worker 助手" } } }),
+  });
+  expect(noHeader.status).toBe(401);
+  const wrongPrincipal = await fetch(`${leaf.origin}/api/mcp/v1`, {
+    method: "POST", headers: { authorization: `Bearer ${leaf.token}`, "x-voxloom-mcp-principal": f.bob.user.userId, "content-type": "application/json" },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "create_agent", arguments: { name: "Worker 助手" } } }),
+  });
+  expect(wrongPrincipal.status).toBe(403);
+});
+
+test("submit_task runs on the scripted Runtime, get/list/events expose the owner's task and other accounts cannot read it", async () => {
+  const f = await fixture();
+  const aliceToken = await f.mcpToken(f.alice);
+  const bobToken = await f.mcpToken(f.bob);
+  const created = await f.call(aliceToken, "create_agent", { name: "任务助手" });
+  expect(created.isError).toBe(false);
+
+  const missingKey = await f.call(aliceToken, "submit_task", { agent: created.payload.ref, input: "MARK-OK" });
+  expect(missingKey.isError).toBe(true);
+  expect(missingKey.payload.code).toBe("invalid_arguments");
+
+  const submitted = await f.call(aliceToken, "submit_task", { agent: created.payload.ref, input: "MARK-OK", idempotencyKey: randomUUID() });
+  expect(submitted.isError).toBe(false);
+  expect(typeof submitted.payload.taskId).toBe("string");
+  expect(["queued", "running", "completed"]).toContain(submitted.payload.status);
+
+  const view = async () => {
+    for (let i = 0; i < 600; i += 1) {
+      const reply = await f.call(aliceToken, "get_task", { taskId: submitted.payload.taskId });
+      expect(reply.isError).toBe(false);
+      if (["completed", "failed", "cancelled"].includes(reply.payload.status)) return reply.payload;
+      await Bun.sleep(25);
+    }
+    throw new Error("task did not settle");
+  };
+  const settled = await view();
+  expect(settled.status).toBe("completed");
+  expect(settled.result?.text).toContain("Done.");
+
+  const list = await f.call(aliceToken, "list_tasks", { limit: 20, filter: "all" });
+  expect(list.isError).toBe(false);
+  expect(list.payload.tasks.map((task: { taskId: string }) => task.taskId)).toContain(submitted.payload.taskId);
+
+  const events = await f.call(aliceToken, "task_events", { taskId: submitted.payload.taskId, after: 0, limit: 100 });
+  expect(events.isError).toBe(false);
+  expect(events.payload.events.length).toBeGreaterThan(0);
+  expect(events.payload).toHaveProperty("next");
+
+  const foreign = await f.call(bobToken, "get_task", { taskId: submitted.payload.taskId });
+  expect(foreign.isError).toBe(true);
+  expect(foreign.payload.code).toBe("not_found");
+  const foreignList = await f.call(bobToken, "list_tasks", { limit: 20 });
+  expect(foreignList.payload.tasks.map((task: { taskId: string }) => task.taskId)).not.toContain(submitted.payload.taskId);
+});
+
+test("cancel_task stops a real running task and approve/reply validate expectedRevision", async () => {
+  const f = await fixture();
+  const token = await f.mcpToken(f.alice);
+  const created = await f.call(token, "create_agent", { name: "取消助手" });
+
+  const submitted = await f.call(token, "submit_task", { agent: created.payload.ref, input: "HOLD please", idempotencyKey: randomUUID() });
+  expect(submitted.isError).toBe(false);
+  let status = submitted.payload.status as string;
+  for (let i = 0; i < 400 && !["running", "waiting_for_input", "waiting_for_approval"].includes(status); i += 1) {
+    await Bun.sleep(25);
+    status = (await f.call(token, "get_task", { taskId: submitted.payload.taskId })).payload.status;
+  }
+  expect(["running", "waiting_for_input", "waiting_for_approval"]).toContain(status);
+
+  const cancelled = await f.call(token, "cancel_task", { taskId: submitted.payload.taskId });
+  expect(cancelled.isError).toBe(false);
+  let final = cancelled.payload.status as string;
+  for (let i = 0; i < 400 && final !== "cancelled"; i += 1) {
+    await Bun.sleep(25);
+    final = (await f.call(token, "get_task", { taskId: submitted.payload.taskId })).payload.status;
+  }
+  expect(final).toBe("cancelled");
+
+  const reply = await f.call(token, "reply_task", { taskId: submitted.payload.taskId, message: "too late" });
+  expect(reply.isError).toBe(true);
+  expect(reply.payload.code).toBe("invalid_arguments");
+  const approve = await f.call(token, "approve_task", { taskId: submitted.payload.taskId, approvalId: "a", decision: "approve" });
+  expect(approve.isError).toBe(true);
+  expect(approve.payload.code).toBe("invalid_arguments");
+});
+
+test("read-only knowledge base and MCP server listings are available without credentials", async () => {
+  const f = await fixture();
+  const token = await f.mcpToken(f.alice);
+  const leaf = f.leaves.get(f.alice.user.userId)!;
+  writeFileSync(join(leaf.root, "settings.json"), JSON.stringify({
+    schemaVersion: 1,
+    mcpServers: [
+      { serverId: "kb", label: "Knowledge", url: "https://kb.example/mcp/", profile: "knowloom", auth: { kind: "bearer" }, readOnly: true, createdAt: new Date().toISOString() },
+      { serverId: "docs", label: "Docs", url: "https://docs.example/mcp", createdAt: new Date().toISOString() },
+    ],
+  }));
+  const kbs = await f.call(token, "list_knowledge_bases", {});
+  expect(kbs.isError).toBe(false);
+  expect(kbs.payload.sources).toEqual([{ sourceId: "kb", label: "Knowledge" }]);
+  const servers = await f.call(token, "list_mcp_servers", {});
+  expect(servers.isError).toBe(false);
+  expect(servers.payload.servers).toEqual([{ serverId: "docs", label: "Docs", readOnly: true }]);
+  const raw = JSON.stringify([kbs.payload, servers.payload]);
+  expect(raw).not.toContain("https://");
+  expect(raw).not.toContain("token");
+});

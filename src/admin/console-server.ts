@@ -153,6 +153,12 @@ import {
   withoutProviderProvision,
 } from "../config/provisions.ts";
 import type { AccountWorkerPool } from "../accounts/worker-manager.ts";
+import { applyAgentModelDefault } from "./agent-model-defaults.ts";
+import { McpInboundHttp, type McpAuthResult } from "../mcp/inbound/http.ts";
+import { executeInboundTool } from "../mcp/inbound/execute.ts";
+import { executeTenantAgentTool } from "../mcp/inbound/agent-writes.ts";
+import type { McpPrincipal } from "../mcp/inbound/tools.ts";
+import { TENANT_AGENT_TOOLS } from "../mcp/inbound/tools.ts";
 import type { SelfUpdateAgent } from "../accounts/personal-tools/self-config.ts";
 import { SELF_CONFIG_KEYS } from "../accounts/personal-tools/self-protocol.ts";
 import type { InvokeAgentSkills } from "../accounts/personal-tools/self-skills.ts";
@@ -602,6 +608,12 @@ export async function startAdminConsole(options: {
    * configuration, or no live executor, makes personal tasks `unavailable`; they never run in this process.
    */
   executor?: ExecutorConsoleOptions;
+  /**
+   * TEST ONLY. Runs personal tasks in an in-process RuntimeHost started by the caller (the production path is the
+   * executor link above). The callback receives the service's host ports so the caller can start the Runtime; the
+   * console never passes this option.
+   */
+  personalInProcessFactory?: (host: import("../accounts/personal-tools/service.ts").PersonalHostOptions) => Promise<import("../accounts/personal-tools/service.ts").PersonalRuntimePort>;
 }): Promise<AdminConsoleHost> {
   const hostname = options.hostname ?? "127.0.0.1";
   const loopback = LOOPBACK_HOSTS.has(hostname);
@@ -1038,7 +1050,9 @@ export async function startAdminConsole(options: {
         ...(accountContext.workers === null ? {} : { updateAgent: workerAgentUpdater(accountContext.workers), invokeAgentSkills: workerAgentSkills(accountContext.workers) }),
         // DWS accounts: the runtime shares the service's own store. An unconfigured/mismatched binary only shows as "not ready".
         dws: { create: (store) => createDwsProviderRuntime({ platformRoot: personalRoot, store }) },
-        execution: { paths: options.paths, mcp: mcpMount,
+        execution: { paths: options.paths,
+          ...(options.personalInProcessFactory === undefined ? {
+          mcp: mcpMount,
           knowledge: input => preparePersonalKnowledge({ ...input, platformPaths: options.paths,
             platformChannel: () => {
               if (input.source.provider !== "dingtalk" && !input.source.schedule) return null;
@@ -1051,7 +1065,8 @@ export async function startAdminConsole(options: {
               return bound?.userId === input.userId ? intake : null;
             },
             entitlements: userId => knowledgeProvisioner?.entitlements(userId) ?? [],
-          }), executor: {
+          }),
+          executor: {
           mode: options.executor?.mode ?? (process.env.VOXLOOM_EXECUTOR_MODE === "local" ? "local" : "isolated"),
           link: () => personalDispatchLink(executorLink),
           boundaryVerified: options.executor?.boundaryVerified ?? createReportBoundaryVerifier({ adminRoot: options.paths.root }),
@@ -1060,7 +1075,11 @@ export async function startAdminConsole(options: {
             return verifier === undefined ? null : { link: () => personalDispatchLink(dedicatedLinks.get(userId) ?? null), boundaryVerified: verifier };
           },
           requireDedicated: () => computeRequireDedicated({ isolationMode: readSettings(options.paths).isolation.mode, poolReason: executorPool.reason }),
-        } },
+        } } : {
+          // TEST ONLY: the caller's in-process RuntimeHost, once the service exists to supply its host ports. Knowledge
+          // and MCP mounting are production concerns of the executor path and stay off for this seam.
+          inProcessForTests: { runtime: async () => options.personalInProcessFactory!(personalService!.hostOptions()!) },
+        }) },
         isUserEnabled: userId => registry.accounts().getUser(userId)?.enabled === true,
         linkedHistoryOwners: userId => registry.accounts().linkedHistoryOwners(userId),
         // agent_call may only reach the Agents the initiator can already use.
@@ -1365,6 +1384,88 @@ export async function startAdminConsole(options: {
       reconcileTimer = setInterval(reconcile, 5000);
       reconcileTimer.unref?.();
     }
+    if (accountContext.worker) {
+      // A worker accepts the trusted principal header only with its own private console token, and only for the account
+      // this process owns. A vlu_ bearer (direct call, never the parent's forward) must also resolve to that account.
+      const ownAccountId = process.env.VOXLOOM_ACCOUNT_ID ?? null;
+      accountContext.mcpInbound = new McpInboundHttp({
+        authenticate: (request): McpAuthResult => {
+          const bearer = /^Bearer ([^\s]+)$/u.exec(request.headers.get("authorization") ?? "")?.[1];
+          const header = request.headers.get("x-voxloom-mcp-principal");
+          if (header !== null) {
+            if (ownAccountId === null || header !== ownAccountId) return { ok: false, status: 403, code: "forbidden", message: "The trusted principal does not match this account." };
+            if (bearer !== token) return { ok: false, status: 401, code: "unauthorized", message: "Worker authorization is required." };
+            const user = registry.accounts().getUser(ownAccountId);
+            return { ok: true, principal: { userId: ownAccountId, displayName: user?.displayName ?? ownAccountId } };
+          }
+          const user = bearer === undefined ? null : registry.accounts().getMcpAccessToken(bearer, origin);
+          if (user === null) return { ok: false, status: 401, code: "unauthorized", message: "A personal mcp-scoped access token is required." };
+          if (ownAccountId === null || user.userId !== ownAccountId) return { ok: false, status: 403, code: "forbidden", message: "This token belongs to another account." };
+          return { ok: true, principal: { userId: user.userId, displayName: user.displayName } };
+        },
+        execute: (principal, name, args) => executeTenantAgentTool(name, args, principal, {
+          admin, accounts: registry.accounts(), ownerAccountId: ownAccountId ?? principal.userId, provisionsRoot: options.paths.root,
+        }),
+      });
+    }
+    if (!accountContext.worker && personalService !== null && agentResolver !== null) {
+      const service = personalService;
+      const resolver = agentResolver;
+      /** Single-process fallback: the account's own Registry through a tenant AdminService, no HTTP hop. */
+      const directTenantWrite = async (principal: McpPrincipal, name: string, args: Record<string, unknown>) => {
+        const tenant = prepareAccountTenant(options.paths, principal.userId);
+        const tenantRegistry = Registry.open(tenant.paths.registryDb);
+        try {
+          const tenantAdmin = new AdminService({
+            registry: tenantRegistry, workspaces: new WorkspaceManager(tenant.paths.workspacesDir),
+            credentials: CredentialStore.open(tenant.paths.credentialsFile), paths: tenant.paths,
+            ownerAccountId: principal.userId, runtimeConfig,
+          });
+          return await executeTenantAgentTool(name, args, principal, {
+            admin: tenantAdmin, accounts: tenantRegistry.accounts(), ownerAccountId: principal.userId, provisionsRoot: tenant.paths.root,
+          });
+        } finally {
+          tenantRegistry.close();
+        }
+      };
+      accountContext.mcpInbound = new McpInboundHttp({
+        authenticate: (request): McpAuthResult => {
+          const bearer = /^Bearer (vlu_[A-Za-z0-9_-]{43})$/u.exec(request.headers.get("authorization") ?? "")?.[1];
+          // Only the bearer is a credential: a cookie session, even a valid one, never authenticates MCP.
+          const user = bearer === undefined ? null : registry.accounts().getMcpAccessToken(bearer, origin);
+          return user === null
+            ? { ok: false, status: 401, code: "unauthorized", message: "A personal mcp-scoped access token is required." }
+            : { ok: true, principal: { userId: user.userId, displayName: user.displayName } };
+        },
+        execute: async (principal, name, args) => {
+          if (TENANT_AGENT_TOOLS.has(name)) return await directTenantWrite(principal, name, args);
+          return await executeInboundTool(name, args, {
+            principal, service, settingsPaths: prepareAccountTenant(options.paths, principal.userId).paths,
+            agents: { list: id => resolver.list(id), get: (id, ref) => resolver.get(id, ref) },
+          });
+        },
+        ...(accountContext.workers === null ? {} : {
+          forwardTenantTool: async ({ request, text, principal }) => {
+            try {
+              const worker = await accountContext.workers!.ensure(principal.userId);
+              const target = new URL(worker.origin);
+              if (target.protocol !== "http:" || target.hostname !== "127.0.0.1" || target.port === "") {
+                return jsonResponse(503, { code: "account_service_unavailable", message: "Account service is unavailable." });
+              }
+              // The user's token never leaves the parent: the worker sees its own private token plus the trusted principal.
+              const response = await fetch(new URL("/api/mcp/v1", worker.origin), {
+                method: "POST",
+                headers: { authorization: `Bearer ${worker.token}`, "x-voxloom-mcp-principal": principal.userId, "content-type": "application/json", accept: "application/json" },
+                body: text, signal: request.signal, redirect: "manual",
+              });
+              return response;
+            } catch {
+              return jsonResponse(503, { code: "account_service_unavailable", message: "Account service is unavailable." });
+            }
+          },
+        }),
+      });
+    }
     // Progress publication runs on its own timer for every account mode. A tick
     // never overlaps the previous one, fans out to at most four subscriptions at
     // a time, and isolates each failure so one bad robot cannot stall the rest.
@@ -1602,6 +1703,8 @@ interface ConsoleAccountContext {
   personal: PersonalHttp | null;
   /** Inbound A2A endpoint (`/a2a/...`, API-key auth); null in an account worker or without a personal service. */
   a2a: A2aInboundServer | null;
+  /** Inbound MCP endpoint (`/api/mcp/v1`, personal `mcp`-scoped bearer only). Parent and account workers each mount one. */
+  mcpInbound?: McpInboundHttp | null;
   workers: AccountWorkerPool | null;
   worker: boolean;
   /** Parent only: read-only catalog of every enabled account's Agents (operator grants). */
@@ -1659,6 +1762,8 @@ async function handleRequest(
   if (request.method === "GET" && url.pathname === "/assets/console.js") {
     return textResponse(CONSOLE_JS, "text/javascript; charset=utf-8");
   }
+  const mcpInbound = await accounts.mcpInbound?.handle(request);
+  if (mcpInbound != null) return mcpInbound;
   const loginLink = await accounts.loginLinks?.handle(request);
   if (loginLink != null) return loginLink;
   const a2a = await accounts.a2a?.handle(request);
@@ -2003,6 +2108,21 @@ async function routeRequest(
     const removedKeys = LEGACY_AGENT_KEYS.filter(key => Object.hasOwn(fields, key));
     if (removedKeys.length > 0) {
       throw new z.ZodError(removedKeys.map(key => ({ code: "unrecognized_keys" as const, keys: [key], path: [], message: "该字段已移除：Agent 不再区分能力包" })));
+    }
+    // Omitted/empty modelId falls back to the platform default shared model.
+    // An A2A Agent keeps its fixed `a2a:remote` sentinel and is never defaulted.
+    // The inbound MCP `create_agent` tool calls the same helper.
+    const model = await applyAgentModelDefault(fields, {
+      provisionsRoot,
+      loadCatalog: async () => await admin.modelConfig(),
+    });
+    if (!model.ok) {
+      return jsonResponse(400, {
+        code: "default_model_unavailable",
+        message: model.reason === "default_model_unavailable"
+          ? "没有可用的默认共享模型（default_model_unavailable）。请显式给出 modelId，或让 operator 设置共享的默认模型。"
+          : "没有可用的默认共享模型（default_model_unavailable）。",
+      });
     }
     const created = agentCreateSchema.parse(fields) as AgentCreateInput;
     const ack = mcpAckRequired([], created.mcpServers, z.array(z.string().max(500)).max(200).optional().parse(acknowledged));
