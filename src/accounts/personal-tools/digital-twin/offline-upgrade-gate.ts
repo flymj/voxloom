@@ -9,8 +9,10 @@ import {scheduleQuarantinePolicy} from './runtime-quarantine-schedules.ts';
 import {canonicalQuarantineSql} from './runtime-quarantine-sql.ts';
 import {SCHEMA26_OBJECTS,SCHEMA26_COLUMNS,SCHEMA26_NON_TABLE_SQL} from './runtime-quarantine-schema26.ts';
 import {quarantineDigest} from './runtime-quarantine-validation.ts';
-import {readStoredQuarantineReceipt,type OfflineQuarantineMaintenance} from './runtime-quarantine-cli.ts';
+import {readStoredQuarantineReceipt,QuarantinePostFenceFailure,type QuarantineBackup,type OfflineQuarantineMaintenance} from './runtime-quarantine-cli.ts';
 import {migrateTwins35To36,twin35MigrationPolicy} from './multi-migration.ts';
+import {acquireLinuxSqliteLease,assertLinuxSqliteLeaseRuntime} from './linux-sqlite-lease.ts';
+type KernelLease=ReturnType<typeof acquireLinuxSqliteLease>;
 
 /** Evidence is sampled both before and after the SQLite write lock is acquired. */
 export interface OfflineEvidence {
@@ -58,13 +60,14 @@ function withLease<T>(leaseDirectory: string, run: () => T): T {
   mkdirSync(lease, { mode: 0o700 });
   try { return run(); } finally { rmdirSync(lease); }
 }
-function runTransaction(db: Database, readEvidence: EvidenceReader, migrate: () => void): void {
+function runTransaction(db: Database, readEvidence: EvidenceReader, migrate: () => void,checkAfterWrite=false): void {
   if (db.inTransaction || migrate.constructor.name === 'AsyncFunction') throw new Error('twin_upgrade_invalid_transaction');
   db.transaction(() => {
     assertEvidence(readEvidence());
     assertDurableQuiescence(db);
     const result: unknown = migrate();
     if (result && typeof (result as {then?:unknown}).then === 'function') throw new Error('twin_upgrade_async_callback');
+    if(checkAfterWrite)assertEvidence(readEvidence());
   }).immediate();
 }
 function runGate(db: Database, leaseDirectory: string, readEvidence: EvidenceReader, migrate: () => void): void {
@@ -155,31 +158,20 @@ export function parseLinuxEvidenceForTest(input: LinuxEvidenceOutput): OfflineEv
   return {...parsed, supported:true, servicesDisabledAndStopped};
 }
 
-// Like the Darwin user lsof check, inspect this UID only. System executors
-// are separately fenced by systemd and the global process list; arbitrary root
-// processes remain outside this managed-entrypoint evidence boundary.
-const PROC_HOLDERS = `import os,sys,json
-paths=[sys.argv[1]+s for s in ('','-wal','-shm','-journal')]
-identities={ (os.stat(p).st_dev,os.stat(p).st_ino) for p in paths if os.path.exists(p) }
-holders=set()
-for name in os.listdir('/proc'):
- if not name.isdigit(): continue
- try:
-  if os.stat('/proc/'+name).st_uid != os.getuid(): continue
-  descriptors=os.listdir('/proc/'+name+'/fd')
- except FileNotFoundError: continue
- for fd in descriptors:
-  try: st=os.stat('/proc/'+name+'/fd/'+fd)
-  except FileNotFoundError: continue
-  if (st.st_dev,st.st_ino) in identities: holders.add(int(name))
-print('\\n'.join(str(pid) for pid in sorted(holders)))`;
-function readLinuxEvidence(databasePath: string): OfflineEvidence {
+// Service/process facts are preliminary. Only an acquired kernel lease on the
+// SQLite FD can complete Linux evidence; no unreadable process is ignored.
+function readLinuxManagedEvidence(): OfflineEvidence {
   const units = [true,false].flatMap(user => LINUX_UNITS.map(unit => command('/usr/bin/systemctl', [...(user ? ['--user'] : []), 'show', unit, '--property=LoadState,ActiveState,SubState,UnitFileState'], [0,1,4])));
-  const holders = command('/usr/bin/python3', ['-c', PROC_HOLDERS, databasePath]);
-  return parseLinuxEvidenceForTest({units,holders,processes:command('/bin/ps',['-ww','-axo','pid=,command=']),ownPid:process.pid});
+  return parseLinuxEvidenceForTest({units,holders:'',processes:command('/bin/ps',['-ww','-axo','pid=,command=']),ownPid:process.pid});
 }
-function readOfflineEvidence(databasePath: string): OfflineEvidence {
-  if (process.platform === 'linux') return readLinuxEvidence(databasePath);
+function readOfflineEvidence(databasePath: string,lease?:KernelLease,inTransaction=false): OfflineEvidence {
+  if (process.platform === 'linux') {
+    if(!lease)throw Error('twin_upgrade_kernel_lease_required');
+    lease.assert(inTransaction);
+    const evidence=readLinuxManagedEvidence();
+    lease.assert(inTransaction);
+    return evidence;
+  }
   return readDarwinEvidence(databasePath);
 }
 
@@ -195,20 +187,44 @@ function assertRollbackHeader(path: string): void {
   } finally { closeSync(fd); }
 }
 
+/** Bun 1.3.14 caches only 20 query statements. Overflow statements otherwise
+ * await GC, and close_v2 may retain a zombie connection and its leased FD.
+ * Every statement in this host-owned session therefore has explicit ownership. */
+function ownStatements(db:Database):()=>void {
+  const statements=new Set<{finalize():void}>(),prepare=db.prepare.bind(db);
+  db.prepare=((...args:Parameters<Database['prepare']>)=>{
+    const statement=prepare(...args);statements.add(statement);return statement;
+  }) as Database['prepare'];
+  return()=>{
+    let failure:unknown;
+    for(const statement of statements)try{statement.finalize();}catch(error){failure??=error;}
+    statements.clear();
+    try{db.close(true);}catch(error){failure??=error;}
+    if(failure)throw failure;
+  };
+}
+
 /** Host-only offline entrypoint. It supplies its own evidence; callers cannot mint a permit. */
 export function runOfflineTwinUpgrade(databasePath: string, migrate: (db: Database) => void): void {
   if (migrate.constructor.name === 'AsyncFunction') throw new Error('twin_upgrade_async_callback');
   const canonicalPath = realpathSync(databasePath);
   withLease(dirname(canonicalPath), () => {
-    assertEvidence(readOfflineEvidence(canonicalPath));
+    assertEvidence(process.platform==='linux'?readLinuxManagedEvidence():readOfflineEvidence(canonicalPath));
     // SQLite must not recover a hot journal or WAL as an effect of a refused gate.
     if (['-wal', '-shm', '-journal'].some(suffix => existsSync(canonicalPath + suffix))) throw new Error('twin_upgrade_database_needs_recovery');
     assertRollbackHeader(canonicalPath);
-    const db = new Database(canonicalPath, { create: false, strict: true });
+    if(process.platform==='linux')assertLinuxSqliteLeaseRuntime();
+    const db = new Database(canonicalPath, { create: false, readwrite:true, strict: true });
+    const closeDatabase=ownStatements(db);
+    let kernel:KernelLease|undefined;
     try {
+      if(process.platform==='linux')kernel=acquireLinuxSqliteLease(canonicalPath);
+      const evidence=()=>readOfflineEvidence(canonicalPath,kernel,db.inTransaction);
+      assertEvidence(evidence());
       db.exec('PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON; PRAGMA trusted_schema=OFF');
-      runTransaction(db, () => readOfflineEvidence(canonicalPath), () => migrate(db));
-    } finally { db.close(); }
+      runTransaction(db, evidence, () => migrate(db),true);
+      try{assertEvidence(evidence());}catch(cause){throw Error('twin_upgrade_commit_evidence_lost',{cause});}
+    } finally { try{closeDatabase();}finally{kernel?.afterDatabaseClose();} }
   });
 }
 
@@ -216,40 +232,76 @@ export function runOfflineTwinUpgrade(databasePath: string, migrate: (db: Databa
 function syncResult<T>(value:T):T {if(value&&typeof(value as {then?:unknown}).then==='function')throw Error('twin_upgrade_async_callback');return value;}
 export interface TrustedTwinMigration {migrate:(db:Database)=>void;policy:unknown}
 const defaultTwinMigration:TrustedTwinMigration={migrate:migrateTwins35To36,policy:{sourceVersions:[35,36],targetVersion:36,versionMatrix:[[35,36,twin35MigrationPolicy()]]}};
-function maintenance<T>(databasePath:string,readEvidence:(path:string)=>OfflineEvidence,boot:()=>BootIdentity,handler:(session:OfflineQuarantineMaintenance)=>T,migration:TrustedTwinMigration):T {
+function maintenance<T>(databasePath:string,readEvidence:(path:string)=>OfflineEvidence,boot:()=>BootIdentity,handler:(session:OfflineQuarantineMaintenance)=>T,migration:TrustedTwinMigration,kernelForTest=false):T {
  const canonical=realpathSync(databasePath);
  return withLease(dirname(canonical),()=>{
-  assertEvidence(readEvidence(canonical));
+  const productionReader=readEvidence===readOfflineEvidence;
+  const nativeLinux=process.platform==='linux'&&(productionReader||kernelForTest);
+  assertEvidence(nativeLinux&&productionReader?readLinuxManagedEvidence():readEvidence(canonical));
   if(['-wal','-shm','-journal'].some(s=>existsSync(canonical+s)))throw Error('twin_upgrade_database_needs_recovery');
   assertRollbackHeader(canonical);
   const original=lstatSync(canonical,{bigint:true});if(!original.isFile()||!process.getuid||original.uid!==BigInt(process.getuid()))throw Error('twin_upgrade_file_identity_invalid');
   const unchanged=()=>{const current=lstatSync(canonical,{bigint:true});if(!current.isFile()||current.dev!==original.dev||current.ino!==original.ino||current.uid!==original.uid)throw Error('twin_upgrade_file_identity_changed');};
-  const boundary=()=>{unchanged();assertEvidence(readEvidence(canonical));};
-  const db=new Database(canonical,{create:false,strict:true});
+  let kernel:KernelLease|undefined,committedNonce:string|null=null,postFenceBackup:QuarantineBackup|null=null;
+  if(nativeLinux)assertLinuxSqliteLeaseRuntime();
+  const db=new Database(canonical,{create:false,readwrite:true,strict:true});
+  const closeDatabase=ownStatements(db);
+  const boundary=()=>{unchanged();kernel?.assert(db.inTransaction);assertEvidence(nativeLinux&&productionReader?readOfflineEvidence(canonical,kernel,db.inTransaction):readEvidence(canonical));kernel?.assert(db.inTransaction);};
   try{
+   if(nativeLinux)kernel=acquireLinuxSqliteLease(canonical);
+   boundary();
    unchanged();db.exec('PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON; PRAGMA trusted_schema=OFF');
-   const clone=Database.deserialize(db.serialize());let targetSchema:TrustedReadContext['session']['targetSchema'];
-   try{const v=readQuarantineSchema(clone).version;if(v===26||v===35)clone.transaction(()=>{if(!clone.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='personal_runtime_quarantine_metadata'").get())clone.exec(QUARANTINE_METADATA_SCHEMA);syncResult(migration.migrate(clone));}).immediate();else if(v!==36)throw Error('runtime_quarantine_unsupported_schema');targetSchema=readQuarantineSchema(clone);if(targetSchema.version!==36)throw Error('runtime_quarantine_migration_target_changed');}finally{clone.close();}
-   const migrationDigest=quarantineDigest({policy:'voxloom-exact-runtime-quarantine-v4',migration:migration.migrate.toString(),versionMatrix:migration.policy,sourceProjection:{objects:SCHEMA26_OBJECTS,columns:SCHEMA26_COLUMNS,nonTableSql:SCHEMA26_NON_TABLE_SQL,sqlPolicy:canonicalQuarantineSql.toString()},scheduleQuarantine:scheduleQuarantinePolicy(),metadata:QUARANTINE_METADATA_SCHEMA,targetSchema});
+   const clone=Database.deserialize(db.serialize()),closeClone=ownStatements(clone);let targetSchema:TrustedReadContext['session']['targetSchema'];
+   try{const v=readQuarantineSchema(clone).version;if(v===26||v===35)clone.transaction(()=>{if(!clone.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='personal_runtime_quarantine_metadata'").get())clone.exec(QUARANTINE_METADATA_SCHEMA);syncResult(migration.migrate(clone));}).immediate();else if(v!==36)throw Error('runtime_quarantine_unsupported_schema');targetSchema=readQuarantineSchema(clone);if(targetSchema.version!==36)throw Error('runtime_quarantine_migration_target_changed');}finally{closeClone();}
+   const migrationDigest=quarantineDigest({policy:'voxloom-exact-runtime-quarantine-v4',osEvidence:nativeLinux?'linux-existing-sqlite-fd-write-lease-v1':'process-evidence-v1',migration:migration.migrate.toString(),versionMatrix:migration.policy,sourceProjection:{objects:SCHEMA26_OBJECTS,columns:SCHEMA26_COLUMNS,nonTableSql:SCHEMA26_NON_TABLE_SQL,sqlPolicy:canonicalQuarantineSql.toString()},scheduleQuarantine:scheduleQuarantinePolicy(),metadata:QUARANTINE_METADATA_SCHEMA,targetSchema});
    const context=():TrustedReadContext=>{unchanged();const identity=boot(),now=Date.now();if(!Number.isSafeInteger(identity.bootTimeMs)||identity.bootTimeMs<=0)throw Error('twin_upgrade_boot_unavailable');return{file:{canonicalPath:canonical,device:String(original.dev),inode:String(original.ino),ownerUid:Number(original.uid)},session:{bootId:identity.bootId??`darwin-boot:${identity.bootTimeMs}`,observedAt:now,operatorUid:process.getuid!(),migrationDigest,targetSchema},now};};
-   const immediate=<R>(fn:(db:Database)=>R):R=>{boundary();if(db.inTransaction)throw Error('twin_upgrade_invalid_transaction');return db.transaction(()=>{boundary();const value=syncResult(fn(db));boundary();return value;}).immediate();};
+   const immediate=<R>(fn:(db:Database)=>R):R=>{
+    boundary();if(db.inTransaction)throw Error('twin_upgrade_invalid_transaction');
+    let pendingNonce:string|null=null;
+    const value=db.transaction(()=>{
+     boundary();const result=syncResult(fn(db));boundary();
+     if(db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='personal_runtime_quarantine_ledger'").get()){
+      const rows=db.query<{nonce:string},[]>('SELECT nonce FROM personal_runtime_quarantine_ledger').all();
+      if(rows.length>1)throw Error('runtime_quarantine_receipt_ambiguous');
+      if(rows[0])pendingNonce=readStoredQuarantineReceipt(db,context(),rows[0].nonce).plan.nonce;
+     }
+     kernel?.assert(true);return result;
+    }).immediate();
+    if(pendingNonce)committedNonce=pendingNonce;
+    // A successful COMMIT cannot be rolled back by a subsequent evidence
+    // failure. Retain its validated receipt and require offline recovery.
+    try{boundary();}catch(cause){if(committedNonce)throw new QuarantinePostFenceFailure(committedNonce,postFenceBackup,cause);throw Error('twin_upgrade_commit_evidence_lost',{cause});}
+    return value;
+   };
    const session:OfflineQuarantineMaintenance={context,
-    read:<R>(fn:(db:Database)=>R):R=>{boundary();if(db.inTransaction)throw Error('twin_upgrade_invalid_transaction');return db.transaction(()=>{boundary();return syncResult(fn(db));}).deferred();},immediate,
+    read:<R>(fn:(db:Database)=>R):R=>{boundary();if(db.inTransaction)throw Error('twin_upgrade_invalid_transaction');const value=db.transaction(()=>{boundary();const result=syncResult(fn(db));boundary();return result;}).deferred();boundary();return value;},immediate,
     backupAfterFence:()=>{
      boundary();if(db.inTransaction)throw Error('runtime_quarantine_backup_transaction');
      const nonces=db.query<{nonce:string},[]>('SELECT nonce FROM personal_runtime_quarantine_ledger').all();if(nonces.length!==1)throw Error('runtime_quarantine_receipt_ambiguous');
      readStoredQuarantineReceipt(db,context(),nonces[0]!.nonce);
      const directory=join(dirname(canonical),'twin-upgrade-backups');if(!existsSync(directory))mkdirSync(directory,{mode:0o700});const info=lstatSync(directory);if(!info.isDirectory()||info.isSymbolicLink()||info.uid!==process.getuid!()||(info.mode&0o077)!==0)throw Error('runtime_quarantine_backup_directory');
      const path=join(directory,`post-revocation-${nonces[0]!.nonce}-${randomUUID()}.sqlite`),bytes=db.serialize();const fd=openSync(path,constants.O_WRONLY|constants.O_CREAT|constants.O_EXCL|constants.O_NOFOLLOW,0o600);try{writeFileSync(fd,bytes);fsyncSync(fd);}finally{closeSync(fd);}
-     const sha256=createHash('sha256').update(bytes).digest('hex'),check=openSync(path,constants.O_RDONLY|constants.O_NOFOLLOW);try{if(fstatSync(check).size!==bytes.length)throw Error('runtime_quarantine_backup_invalid');const actual=createHash('sha256'),part=Buffer.alloc(1024*1024);for(;;){const n=readSync(check,part,0,part.length,null);if(!n)break;actual.update(part.subarray(0,n));}if(actual.digest('hex')!==sha256)throw Error('runtime_quarantine_backup_invalid');}finally{closeSync(check);}boundary();return{path,sha256};
+     const sha256=createHash('sha256').update(bytes).digest('hex'),check=openSync(path,constants.O_RDONLY|constants.O_NOFOLLOW);try{if(fstatSync(check).size!==bytes.length)throw Error('runtime_quarantine_backup_invalid');const actual=createHash('sha256'),part=Buffer.alloc(1024*1024);for(;;){const n=readSync(check,part,0,part.length,null);if(!n)break;actual.update(part.subarray(0,n));}if(actual.digest('hex')!==sha256)throw Error('runtime_quarantine_backup_invalid');}finally{closeSync(check);}boundary();postFenceBackup={path,sha256};return postFenceBackup;
     },
     migrateVerified:nonce=>immediate(database=>{const current=context(),receipt=readStoredQuarantineReceipt(database,current,nonce);if(receipt.plan.migrationDigest!==current.session.migrationDigest||receipt.plan.targetSchema.version!==current.session.targetSchema.version||receipt.plan.targetSchema.digest!==current.session.targetSchema.digest)throw Error('runtime_quarantine_migration_policy_changed');assertDurableQuiescence(database,receipt.plan.entries.map(e=>e.claim.ticket),receipt.plan.effects.quarantinedActive??[]);const before=readQuarantineSchema(database);if(before.version===26||before.version===35)syncResult(migration.migrate(database));const after=readQuarantineSchema(database);if(after.version!==receipt.plan.targetSchema.version||after.digest!==receipt.plan.targetSchema.digest)throw Error('runtime_quarantine_migration_target_changed');return{schemaVersion:after.version};}),
    };
    return syncResult(handler(session));
-  }finally{db.close();}
+  }finally{
+   let cleanupFailure:unknown;
+   try{kernel?.assert(db.inTransaction);}catch(error){cleanupFailure=error;}
+   try{closeDatabase();}catch(error){cleanupFailure??=error;}
+   try{kernel?.afterDatabaseClose();}catch(error){cleanupFailure??=error;}
+   if(cleanupFailure){if(committedNonce)throw new QuarantinePostFenceFailure(committedNonce,postFenceBackup,cleanupFailure);throw cleanupFailure;}
+  }
  });
 }
 /** Production maintenance always owns the real lease, OS evidence and file facts. */
 export function withOfflineTwinMaintenance<T>(databasePath:string,handler:(session:OfflineQuarantineMaintenance)=>T,migration:TrustedTwinMigration=defaultTwinMigration):T {return maintenance(databasePath,readOfflineEvidence,readBootIdentity,handler,migration);}
 /** Controlled fixtures only; no production CLI path accepts these readers. */
 export function withOfflineTwinMaintenanceForTest<T>(databasePath:string,evidence:()=>OfflineEvidence,boot:()=>BootIdentity,handler:(session:OfflineQuarantineMaintenance)=>T,migration:TrustedTwinMigration=defaultTwinMigration):T {return maintenance(databasePath,()=>evidence(),boot,handler,migration);}
+/** Controlled Linux integration fixtures replace service facts, never the real
+ * kernel FD lease. This entry is not selectable from any production CLI. */
+export function withOfflineTwinKernelMaintenanceForTest<T>(databasePath:string,evidence:()=>OfflineEvidence,boot:()=>BootIdentity,handler:(session:OfflineQuarantineMaintenance)=>T,migration:TrustedTwinMigration=defaultTwinMigration):T {
+ if(process.platform!=='linux')throw Error('linux_sqlite_lease_unsupported');
+ return maintenance(databasePath,()=>evidence(),boot,handler,migration,true);
+}
