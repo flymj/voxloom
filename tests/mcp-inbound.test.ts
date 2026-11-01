@@ -344,6 +344,38 @@ test("update_agent publishes the Agent and delete_agent removes it with a revisi
   expect((await f.call(token, "get_agent", { ref: created.payload.ref })).payload.code).toBe("not_found");
 });
 
+test("a group grant lets another account run the owner's Agent as its own task", async () => {
+  const f = await fixture();
+  const aliceToken = await f.mcpToken(f.alice);
+  const bobToken = await f.mcpToken(f.bob);
+  const created = await f.call(aliceToken, "create_agent", { name: "共享审查员" });
+  const group = f.accounts.createGroup({ name: "Reviewers" });
+  f.accounts.setGroupMembers(group.groupId, [f.bob.user.userId]);
+  f.accounts.setGroupAgents(group.groupId, [{ ownerAccountId: f.alice.user.userId, agentId: created.payload.agentId }]);
+
+  const listed = await f.call(bobToken, "list_agents", {});
+  expect(listed.payload.agents).toContainEqual(expect.objectContaining({
+    ref: created.payload.ref, callable: expect.objectContaining({ submitTask: true }),
+  }));
+  const submitted = await f.call(bobToken, "submit_task", {
+    agent: created.payload.ref, input: "MARK-OK", idempotencyKey: randomUUID(),
+  });
+  expect(submitted.isError).toBe(false);
+  for (let i = 0; i < 400; i += 1) {
+    const view = await f.call(bobToken, "get_task", { taskId: submitted.payload.taskId });
+    expect(view.isError).toBe(false);
+    if (["completed", "failed", "cancelled"].includes(view.payload.status)) {
+      expect(view.payload.agent).toMatchObject({ ownerAccountId: f.alice.user.userId, agentId: created.payload.agentId });
+      break;
+    }
+    await Bun.sleep(25);
+  }
+  // The task belongs to the caller: the publisher cannot read it through MCP.
+  const foreign = await f.call(aliceToken, "get_task", { taskId: submitted.payload.taskId });
+  expect(foreign.isError).toBe(true);
+  expect(foreign.payload.code).toBe("not_found");
+});
+
 test("no token discovers published Agents but cannot submit work", async () => {
   const f = await fixture();
   const aliceToken = await f.mcpToken(f.alice);
