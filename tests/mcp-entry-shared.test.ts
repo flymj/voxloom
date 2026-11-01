@@ -28,7 +28,9 @@ async function fixture() {
   const registry = Registry.open(paths.registryDb); cleanups.push(() => registry.close());
   const created = registry.createAgent({ displayName: "Reviewer", modelId: "fixture.model", instructions: "Review.", pzoneAccess: "off" });
   const agent = registry.getAgent(created.agentId)!;
-  const store = PersonalControlStore.open(root, { isUserEnabled: () => true }); cleanups.push(() => store.close());
+  const disabledUsers = new Set<string>();
+  const isUserEnabled = (userId: string) => !disabledUsers.has(userId);
+  const store = PersonalControlStore.open(root, { isUserEnabled }); cleanups.push(() => store.close());
   installBuiltinFixture(store, PLATFORM_OWNER_ACCOUNT_ID, "dws");
   const claim = store.claimProvider(PLATFORM_OWNER_ACCOUNT_ID, "dws", "auth");
   const attempt = randomUUID();
@@ -36,20 +38,34 @@ async function fixture() {
   store.activateCandidate(claim, attempt, candidate.generation, { subjectId: "publisher", organizationId: "org", displayName: "Publisher" }, [{ id: "dws", ready: true, reason: null }]);
   store.releaseClaim(claim);
   const dispatches: Array<Parameters<PersonalExecutorLink["dispatchRun"]>[0]> = [];
+  const cancelledRuns: string[] = [];
+  const completions = new Map<string, ReturnType<typeof Promise.withResolvers<Awaited<ReturnType<PersonalExecutorLink["awaitRun"]>>>>>();
   const link: PersonalExecutorLink = {
     isLive: () => true,
-    dispatchRun: async args => { dispatches.push(args); return { runRef: `ref-${dispatches.length}`, runtimeRunId: `rt-${dispatches.length}`, taskId: `task-${dispatches.length}` }; },
+    dispatchRun: async args => {
+      dispatches.push(args);
+      completions.set(`ref-${dispatches.length}`, Promise.withResolvers());
+      return { runRef: `ref-${dispatches.length}`, runtimeRunId: `rt-${dispatches.length}`, taskId: `task-${dispatches.length}` };
+    },
     resumeRun: async () => ({ runtimeRunId: "rt-1", taskId: "task-1" }), runStatus: async () => ({ status: "completed" }),
-    cancelRun: async () => {}, awaitRun: () => new Promise(() => {}), releaseRun: () => {},
+    cancelRun: async runRef => { cancelledRuns.push(runRef); }, awaitRun: runRef => completions.get(runRef)!.promise, releaseRun: () => {},
   };
   const calls: Array<{ userId: string; actionId: string }> = [];
   const knowledgeCalls: Array<{ userId: string; requestedKbIds: string[] }> = [];
   const agentLoads: Array<{ ownerAccountId: string; agentId: string }> = [];
   const driver: PersonalActionDriver = { async *execute(input) { calls.push({ userId: input.userId, actionId: input.action.actionId }); yield { kind: "completed", payload: { result: { servedFor: input.userId } } } as PersonalExecutionEvent; } };
   const service = new PersonalToolsService({
-    platformRoot: root, isUserEnabled: () => true,
-    resolveAgent: (userId) => userId === PLATFORM_OWNER_ACCOUNT_ID ? { revision: 1, catalogRevision: 1, actionIds: ["dws.doc.search"] } : null,
-    execution: { paths, loadAgent: (_paths, ref) => { agentLoads.push({ ownerAccountId: ref.ownerAccountId, agentId: ref.agentId }); return registry.getAgent(ref.agentId); }, executor: { link: () => link, boundaryVerified: () => true }, driver,
+    platformRoot: root, isUserEnabled,
+    resolveAgent: (userId, { ownerAccountId, agentId, revision: expectedRevision }) => {
+      if (userId !== PLATFORM_OWNER_ACCOUNT_ID || ownerAccountId !== PLATFORM_OWNER_ACCOUNT_ID || !isUserEnabled(userId)) return null;
+      const definition = registry.getAgent(agentId);
+      return definition?.enabled && definition.revision === expectedRevision
+        ? { revision: definition.revision, catalogRevision: 1, actionIds: ["dws.doc.search"] } : null;
+    },
+    execution: { paths, loadAgent: (_paths, ref) => {
+      agentLoads.push({ ownerAccountId: ref.ownerAccountId, agentId: ref.agentId });
+      return ref.ownerAccountId === PLATFORM_OWNER_ACCOUNT_ID ? registry.getAgent(ref.agentId) : null;
+    }, executor: { link: () => link, boundaryVerified: () => true }, driver,
       mcp: {
         list: () => [],
         tools: async (_userId: string, serverId: string) => serverId === "gitlab"
@@ -63,7 +79,13 @@ async function fixture() {
         return { grant: { serverId: "fixture-knowledge", url: "http://127.0.0.1:1", token: "grant", kbIds: [...input.requestedKbIds] }, close: async () => {} };
       } },
   }); cleanups.push(() => service.close());
-  return { root, paths, registry, agent, service, dispatches, calls, knowledgeCalls, agentLoads, callbacks: service.executorCallbacks()! };
+  return { root, paths, registry, store, agent, service, dispatches, cancelledRuns, completions, calls, knowledgeCalls, agentLoads, disabledUsers, callbacks: service.executorCallbacks()! };
+}
+
+async function dispatchedLoop(f: Awaited<ReturnType<typeof fixture>>, index = 0) {
+  for (let i = 0; i < 100 && !f.dispatches[index]?.loop; i += 1) await Bun.sleep(10);
+  expect(f.dispatches[index]?.loop).toBeDefined();
+  return f.dispatches[index]!.loop!;
 }
 
 function toolRunner(callbacks: NonNullable<ReturnType<PersonalToolsService["executorCallbacks"]>>, dispatch: Parameters<PersonalExecutorLink["dispatchRun"]>[0]) {
@@ -214,40 +236,194 @@ test("read-only MCP servers can be added and removed in the caller's own scope",
   expect(codeOf(() => f.service.removeMcpServer(PLATFORM_OWNER_ACCOUNT_ID, "gitlab"))).toBe("NOT_FOUND");
 });
 
-test("a personal MCP loop admits its next cycle under a stable request id", async () => {
+test("port-level: a personal MCP loop admits its next cycle under a stable request id", async () => {
   const f = await fixture();
-  const agent = f.registry.createAgent({ displayName: "Loop worker", modelId: "fixture.model", instructions: "Loop.", continuousTask: { enabled: true } });
-  const now = Date.now();
-  const request = {
-    requestId: "initial-request", userId: PLATFORM_OWNER_ACCOUNT_ID,
-    source: { provider: "mcp" as const, connectionScope: "mcp:entryless", conversationId: `mcp:${PLATFORM_OWNER_ACCOUNT_ID}`, messageId: "m0" },
-    agent: { ownerAccountId: PLATFORM_OWNER_ACCOUNT_ID, agentId: agent.agentId, revision: agent.revision },
-    policy: { revision: 1, catalogRevision: 1, actionIds: [] }, inputDigest: "a".repeat(64), accountPins: [],
-    audience: "private" as const, createdAt: now, revision: 1, revokedAt: null, teamContext: null,
-  };
-  const loop = f.service.loops().createQueued({
-    conversationKey: JSON.stringify([PLATFORM_OWNER_ACCOUNT_ID, "mcp", "mcp:entryless", "conversation", PLATFORM_OWNER_ACCOUNT_ID, agent.agentId]),
-    agentId: agent.agentId, goal: "Keep watching", now, sessionKey: "loop-session",
-    source: { request, authority: { kind: "account", accountId: PLATFORM_OWNER_ACCOUNT_ID }, delegation: null },
-  });
+  const original = f.registry.createAgent({ displayName: "Loop worker", modelId: "fixture.model", instructions: "Loop.", continuousTask: { enabled: true } });
+  const agent = f.registry.updateAgent(original.agentId, original.revision, { instructions: "Watch release updates." });
+  await expect(f.service.createTask(PLATFORM_OWNER_ACCOUNT_ID, {
+    agent: { ownerAccountId: PLATFORM_OWNER_ACCOUNT_ID, agentId: agent.agentId, revision: original.revision }, input: "stale task", idempotencyKey: randomUUID(),
+  }, "mcp")).rejects.toMatchObject({ code: "UNAVAILABLE" });
+  expect(f.dispatches).toHaveLength(0);
   const created = await f.service.createTask(PLATFORM_OWNER_ACCOUNT_ID, {
     agent: { ownerAccountId: PLATFORM_OWNER_ACCOUNT_ID, agentId: agent.agentId, revision: agent.revision }, input: "mcp task", idempotencyKey: randomUUID(),
   }, "mcp");
   expect(created.request.source).toMatchObject({ provider: "mcp", conversationId: `mcp:${PLATFORM_OWNER_ACCOUNT_ID}` });
-  const denied = (patch: Record<string, unknown>) => f.service.personalLoopAuthorized(f.service.loops().createQueued({
-    conversationKey: `denied-${randomUUID()}`, agentId: agent.agentId, goal: "denied", now, sessionKey: "loop-session",
-    source: { request: { ...request, ...patch } },
-  }));
-  expect(denied({ source: { ...request.source, mcpEntry: { entryId: randomUUID() } } })).toBe(false);
-  expect(denied({ team: { ownerAccountId: PLATFORM_OWNER_ACCOUNT_ID, teamId: randomUUID(), revision: 1, name: "Team" } })).toBe(false);
-  expect(denied({ userId: "someone-else" })).toBe(false);
+  const port = await dispatchedLoop(f);
+  const ctx = { toolCallId: randomUUID(), signal: new AbortController().signal, deadlineAt: null };
+  const started = await port.invoke("start", { goal: "Keep watching" }, ctx);
+  const loop = f.service.loops().byRequest(created.request.requestId)!;
+  expect(loop).toMatchObject({ loopId: started.loopId, status: "running", generation: 1,
+    source: { request: { requestId: created.request.requestId, userId: PLATFORM_OWNER_ACCOUNT_ID, agent: created.request.agent } } });
   expect(f.service.personalLoopAuthorized(loop)).toBe(true);
-  const due = f.service.loops().claimDue(now + 1)!;
+
+  // Port-level only: the fake executor never ends; explicitly settle its real wait intent before claiming.
+  const waited = await port.invoke("wait", { delay_seconds: 15, checkpoint: "release-1", summary: "No update yet" }, ctx);
+  const settled = f.service.loops().settle(loop.loopId, loop.generation, created.request.requestId, Date.now());
+  expect(settled).toMatchObject({ status: "waiting", nextWakeAt: waited.wake_at });
+  const due = f.service.loops().claimDue(waited.wake_at as number)!;
+  expect(due).toMatchObject({ loopId: loop.loopId, generation: 2 });
   expect(due.requestId).not.toBeNull();
+  expect(due.requestId).not.toBe(created.request.requestId);
+  expect(f.service.personalLoopAuthorized(due)).toBe(true);
   await f.service.admitPersonalLoopCycle(due);
   const admitted = f.service.loops().byRequest(due.requestId!);
-  expect(admitted?.loopId).toBe(loop.loopId);
+  expect(admitted).toMatchObject({ loopId: loop.loopId, conversationKey: loop.conversationKey, sessionKey: loop.sessionKey });
   expect((await f.service.task(PLATFORM_OWNER_ACCOUNT_ID, due.requestId!)).request.requestId).toBe(due.requestId!);
+  const nextPort = await dispatchedLoop(f, 1);
+  expect(await nextPort.invoke("state", {}, ctx)).toMatchObject({ loop: { loopId: loop.loopId, status: "running" } });
+});
+
+test("port-level: a shared continuous Agent exposes a loop to its caller and withdrawal revokes it", async () => {
+  const f = await fixture();
+  const agent = f.registry.createAgent({ displayName: "Shared watcher", modelId: "fixture.model", instructions: "Watch.", continuousTask: { enabled: true } });
+  const entry = await f.service.publishMcpEntry(PLATFORM_OWNER_ACCOUNT_ID, {
+    agentId: agent.agentId, agentRevision: agent.revision, audience: "registered", anonymousExecution: false,
+    capabilities: { plugins: [], mcp: [] },
+  });
+  const task = await f.service.createMcpEntryTask(caller, entry, {
+    agent: { ownerAccountId: PLATFORM_OWNER_ACCOUNT_ID, agentId: agent.agentId, revision: agent.revision },
+    input: "Keep watching", idempotencyKey: randomUUID(),
+  });
+  const port = await dispatchedLoop(f);
+  const ctx = { toolCallId: randomUUID(), signal: new AbortController().signal, deadlineAt: null };
+  const started = await port.invoke("start", { goal: "Watch the shared release" }, ctx);
+  const loop = f.service.loops().byRequest(task.request.requestId)!;
+  expect(loop).toMatchObject({ loopId: started.loopId, status: "running",
+    source: { request: { requestId: task.request.requestId, userId: caller,
+      agent: { ownerAccountId: PLATFORM_OWNER_ACCOUNT_ID }, source: { provider: "mcp", mcpEntry: { entryId: entry.entryId, revision: entry.revision, fingerprint: entry.fingerprint } } } } });
+  expect(f.service.personalLoopAuthorized(loop)).toBe(true);
+  expect(f.service.listLoops(caller)).toContainEqual(expect.objectContaining({ loopId: loop.loopId }));
+  expect(f.service.listLoops(PLATFORM_OWNER_ACCOUNT_ID)).toEqual([]);
+
+  expect(f.service.unpublishMcpEntry(PLATFORM_OWNER_ACCOUNT_ID, agent.agentId, entry.revision).enabled).toBe(false);
+  expect(f.service.personalLoopAuthorized(loop)).toBe(false);
+  await expect(port.invoke("start", { goal: "Keep watching after withdrawal" }, ctx)).rejects.toThrow("loop_unavailable");
+  await expect(port.invoke("wait", { delay_seconds: 15, checkpoint: "withdrawn", summary: "Must not schedule" }, ctx)).rejects.toThrow("loop_unavailable");
+  expect(f.service.loops().get(loop.loopId)).toEqual(loop);
+  expect(f.dispatches).toHaveLength(1);
+});
+
+test("port-level: disabled caller or publisher and unrelated task IDs cannot gain loop authority", async () => {
+  const f = await fixture();
+  const agent = f.registry.createAgent({ displayName: "Isolated watcher", modelId: "fixture.model", instructions: "Watch.", continuousTask: { enabled: true } });
+  const entry = await f.service.publishMcpEntry(PLATFORM_OWNER_ACCOUNT_ID, {
+    agentId: agent.agentId, agentRevision: agent.revision, audience: "registered", anonymousExecution: false,
+    capabilities: { plugins: [], mcp: [] },
+  });
+  const create = () => f.service.createMcpEntryTask(caller, entry, {
+    agent: { ownerAccountId: PLATFORM_OWNER_ACCOUNT_ID, agentId: agent.agentId, revision: agent.revision },
+    input: "Watch independently", idempotencyKey: randomUUID(),
+  });
+  const first = await create();
+  const port = await dispatchedLoop(f);
+  const ctx = { toolCallId: randomUUID(), signal: new AbortController().signal, deadlineAt: null };
+  await port.invoke("start", { goal: "First task's loop" }, ctx);
+  const loop = f.service.loops().byRequest(first.request.requestId)!;
+  expect(f.service.personalLoopAuthorized(loop)).toBe(true);
+
+  const second = await create();
+  expect(second.request.requestId).not.toBe(first.request.requestId);
+  expect(second.request.source.conversationId).toBe(first.request.source.conversationId);
+  expect(second.request.source.connectionScope).toBe(first.request.source.connectionScope);
+  const otherPort = await dispatchedLoop(f, 1);
+  expect(await otherPort.invoke("list", {}, ctx)).toEqual({ loops: [] });
+  await expect(otherPort.invoke("state", {}, ctx)).rejects.toThrow("loop_not_found");
+  // Valid control arguments must not reach the first task, even for the same caller and Agent.
+  for (const operation of ["pause", "resume", "stop"] as const) {
+    await expect(otherPort.invoke(operation, { expected_revision: loop.revision }, ctx)).rejects.toThrow("loop_not_found");
+  }
+  await expect(otherPort.invoke("wait", { delay_seconds: 15, checkpoint: "other", summary: "Must not settle another task" }, ctx)).rejects.toThrow("loop_not_found");
+  await expect(otherPort.invoke("complete", { summary: "Must not complete another task" }, ctx)).rejects.toThrow("loop_not_found");
+  await expect(f.service.controlLoop(PLATFORM_OWNER_ACCOUNT_ID, loop.loopId, loop.revision, "pause")).rejects.toMatchObject({ code: "NOT_FOUND" });
+  expect(f.service.loops().get(loop.loopId)).toEqual(loop);
+
+  const secondStarted = await otherPort.invoke("start", { goal: "Second task's loop" }, ctx);
+  const secondLoop = f.service.loops().byRequest(second.request.requestId)!;
+  expect(secondStarted.loopId).toBe(secondLoop.loopId);
+  expect(secondLoop.loopId).not.toBe(loop.loopId);
+  expect(secondLoop.conversationKey).not.toBe(loop.conversationKey);
+  expect(secondLoop.sessionKey).not.toBe(loop.sessionKey);
+  expect(await otherPort.invoke("pause", { expected_revision: secondLoop.revision }, ctx)).toMatchObject({ loop: { loopId: secondLoop.loopId, status: "pausing" } });
+  expect(f.service.loops().get(loop.loopId)).toEqual(loop);
+
+  for (const disabled of [caller, PLATFORM_OWNER_ACCOUNT_ID]) {
+    f.disabledUsers.add(disabled);
+    try {
+      expect(f.service.personalLoopAuthorized(loop)).toBe(false);
+      await expect(port.invoke("start", { goal: "Must not restart while disabled" }, ctx)).rejects.toThrow("loop_unavailable");
+      await expect(port.invoke("wait", { delay_seconds: 15, checkpoint: "disabled", summary: "Must not schedule" }, ctx)).rejects.toThrow("loop_unavailable");
+      expect(f.service.loops().get(loop.loopId)).toEqual(loop);
+    } finally {
+      f.disabledUsers.delete(disabled);
+    }
+    expect(f.service.personalLoopAuthorized(loop)).toBe(true);
+  }
+});
+
+test("port-level: a published child loop keeps the originating installation scope on its next cycle", async () => {
+  const f = await fixture();
+  const agent = f.registry.createAgent({ displayName: "Scoped watcher", modelId: "fixture.model", instructions: "Watch.", continuousTask: { enabled: true } });
+  f.registry.createConnection({ connectionId: "loop-channel", displayName: "Channel", clientId: "app", robotCode: "robot", secretRef: "unused", secretGeneration: 1 });
+  f.registry.discover({ provider: "dingtalk", connectionId: "loop-channel", conversationId: "group", conversationKind: "group", displayName: "Group", seenAt: 1 });
+  const binding = f.registry.bindGroup("loop-channel", "group", agent.agentId, null);
+  const ingressContext = {
+    policy: { extraPrompt: "Original scope", skillMode: "none" as const, skills: [] }, webAccessEnabled: false, restricted: true,
+    bindingEpoch: binding.bindingEpoch, installation: { hostAccountId: PLATFORM_OWNER_ACCOUNT_ID, installationId: binding.installationId },
+  };
+  const entry = await f.service.publishMcpEntry(PLATFORM_OWNER_ACCOUNT_ID, {
+    agentId: agent.agentId, agentRevision: agent.revision, audience: "registered", capabilities: { plugins: [], mcp: [] },
+  });
+  const task = await f.service.createMcpEntryTask(caller, entry, {
+    agent: { ownerAccountId: PLATFORM_OWNER_ACCOUNT_ID, agentId: agent.agentId, revision: agent.revision }, input: "Watch", idempotencyKey: randomUUID(),
+  }, { requestId: randomUUID(), requester: { kind: "account", accountId: caller }, teamContext: '{"schemaVersion":1,"team":null}', deadlineCapAt: null, ingressContext });
+  const port = await dispatchedLoop(f);
+  const ctx = { toolCallId: randomUUID(), signal: new AbortController().signal, deadlineAt: null };
+  await port.invoke("start", { goal: "Keep scope" }, ctx);
+  const loop = f.service.loops().byRequest(task.request.requestId)!;
+  const waited = await port.invoke("wait", { delay_seconds: 15, checkpoint: "scoped", summary: "waiting" }, ctx);
+  f.service.loops().settle(loop.loopId, loop.generation, task.request.requestId, Date.now());
+  const due = f.service.loops().claimDue(Number(waited.wake_at))!;
+  await f.service.admitPersonalLoopCycle(due);
+  await dispatchedLoop(f, 1);
+  expect(f.store.readRequest(caller, due.requestId!).source.ingressContext).toEqual(ingressContext);
+  expect(f.dispatches[1]!.input.webAccessEnabled).toBe(false);
+  expect(f.dispatches[1]!.input.skills).toEqual([]);
+});
+
+for (const completion of [false, true]) for (const nextCycle of [false, true]) test(`port-level: parent ending revokes its child's loop (completion=${completion}, nextCycle=${nextCycle})`, async () => {
+  const f = await fixture();
+  const childAgent = f.registry.createAgent({ displayName: "Child watcher", modelId: "fixture.model", instructions: "Watch.", continuousTask: { enabled: true } });
+  const publish = (agentId: string) => f.service.publishMcpEntry(PLATFORM_OWNER_ACCOUNT_ID, {
+    agentId, agentRevision: 1, audience: "registered", capabilities: { plugins: [], mcp: [] },
+  });
+  const parentEntry = await publish(f.agent.agentId), childEntry = await publish(childAgent.agentId);
+  const create = (entry: typeof parentEntry) => ({ agent: { ownerAccountId: PLATFORM_OWNER_ACCOUNT_ID, agentId: entry.agentId, revision: 1 }, input: "Watch", idempotencyKey: randomUUID() });
+  const parent = await f.service.createMcpEntryTask(caller, parentEntry, create(parentEntry));
+  const child = await f.service.createMcpEntryTask(caller, childEntry, create(childEntry), {
+    requestId: randomUUID(), requester: { kind: "parent_task", requestId: parent.request.requestId },
+    teamContext: '{"schemaVersion":1,"team":null}', deadlineCapAt: Date.now() + 60_000,
+  });
+  const port = await dispatchedLoop(f, 1);
+  const ctx = { toolCallId: randomUUID(), signal: new AbortController().signal, deadlineAt: null };
+  await port.invoke("start", { goal: "Child work" }, ctx);
+  const loop = f.service.loops().byRequest(child.request.requestId)!;
+  const wait = await port.invoke("wait", { delay_seconds: 15, checkpoint: "waiting", summary: "waiting" }, ctx);
+  f.service.loops().settle(loop.loopId, 1, child.request.requestId, Date.now());
+  expect(f.service.personalLoopAuthorized(loop)).toBe(true);
+  if (nextCycle) {
+    const due = f.service.loops().claimDue(Number(wait.wake_at))!;
+    await f.service.admitPersonalLoopCycle(due);
+    await dispatchedLoop(f, 2);
+    expect(Number((f.dispatches[2]!.input.limits as { max_wall_seconds: number }).max_wall_seconds)).toBeLessThanOrEqual(60);
+    expect(f.store.readRequest(caller, due.requestId!).source.provider).toBe("agent");
+  }
+  if (completion) {
+    f.completions.get("ref-1")!.resolve({ status: "completed", resultText: "Done" });
+    for (let i = 0; i < 100 && (await f.service.task(caller, parent.request.requestId)).status !== "completed"; i++) await Bun.sleep(10);
+    expect((await f.service.task(caller, parent.request.requestId)).status).toBe("completed");
+  } else await f.service.cancelTask(caller, parent.request.requestId);
+  expect(f.service.personalLoopAuthorized(loop)).toBe(false);
+  if (nextCycle) expect(f.cancelledRuns).toContain("ref-3");
 });
 
 test("an entry with audience granted still requires an existing Agent grant", async () => {

@@ -155,5 +155,13 @@ export class LoopStore {
       return this.db.query<{message_id:string;text:string},[string,number]>("SELECT message_id,text FROM agent_loop_steering WHERE loop_id=? AND consumed_generation=? ORDER BY created_at,rowid").all(id,generation).map(r=>({messageId:r.message_id,text:r.text}));
     }).immediate();
   }
+  /** Admission may await a worker; acknowledge only its captured messages, including a fast cycle that already settled. */
+  acknowledgeSteering(id: string, generation: number, messageIds: readonly string[]): void {
+    this.db.transaction(() => {
+      if (!this.db.query("SELECT 1 FROM agent_loop_cycles WHERE loop_id=? AND generation=?").get(id, generation)) throw new Error("stale_cycle");
+      for (const messageId of messageIds) this.db.query("UPDATE agent_loop_steering SET consumed_generation=? WHERE loop_id=? AND message_id=? AND consumed_generation IS NULL")
+        .run(generation, id, messageId);
+    }).immediate();
+  }
   pendingSteering(id: string): {messageId:string; text:string}[] { return this.db.query<{message_id:string; text:string},[string]>("SELECT message_id,text FROM agent_loop_steering WHERE loop_id=? AND consumed_generation IS NULL ORDER BY created_at,rowid").all(id).map(r=>({messageId:r.message_id,text:r.text})); }
 }

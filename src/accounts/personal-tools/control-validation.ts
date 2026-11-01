@@ -142,7 +142,7 @@ export function validateAdmission(value: unknown, options: { allowEmptyPolicy?: 
   let mcpEntry: PersonalRequestSource["mcpEntry"];
   if (hasEntry) {
     const entry = fields(src.mcpEntry, ["entryId", "ownerAccountId", "agentId", "revision", "fingerprint"]);
-    if (src.provider !== "mcp") fail("INVALID_INPUT");
+    if (src.provider !== "mcp" && src.provider !== "agent") fail("INVALID_INPUT");
     mcpEntry = { entryId: uuid(entry.entryId), ownerAccountId: uuid(entry.ownerAccountId), agentId: text(entry.agentId),
       revision: integer(entry.revision, 1), fingerprint: /^[a-f0-9]{64}$/u.test(String(entry.fingerprint)) ? String(entry.fingerprint) : fail("INVALID_INPUT") };
   }

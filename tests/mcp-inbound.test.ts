@@ -318,14 +318,20 @@ test("list_teams exposes coordinated teams and submit_task requires an exact tea
   expect(submitted.isError).toBe(false);
   expect(submitted.payload.team).toMatchObject({ teamId: team.teamId, revision: 1, name: "Review team" });
 
-  // A published entry runs under the publisher's binding; the caller's team cannot be overlaid on it.
+  // Publication does not remove the caller's authorized team context.
   const published = await f.call(aliceToken, "publish_agent", { ref: created.payload.ref, expectedRevision: 1, audience: "registered" });
   expect(published.isError).toBe(false);
   const entryTeam = await f.call(aliceToken, "submit_task", {
     agent: created.payload.ref, input: "x", idempotencyKey: randomUUID(), teamId: team.teamId, teamRevision: 1,
   });
-  expect(entryTeam.isError).toBe(true);
-  expect(entryTeam.payload.code).toBe("invalid_arguments");
+  expect(entryTeam.isError).toBe(false);
+  expect(entryTeam.payload.team).toMatchObject({ teamId: team.teamId, revision: 1 });
+  const bobToken = await f.mcpToken(f.bob);
+  const foreignTeam = await f.call(bobToken, "submit_task", {
+    agent: created.payload.ref, input: "x", idempotencyKey: randomUUID(), teamId: team.teamId, teamRevision: 1,
+  });
+  expect(foreignTeam.isError).toBe(true);
+  expect(foreignTeam.payload.code).toBe("team_unavailable");
 });
 
 test("submit_task runs on the scripted Runtime, get/list/events expose the owner's task and other accounts cannot read it", async () => {

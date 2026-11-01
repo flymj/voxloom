@@ -1243,11 +1243,14 @@ export async function startAdminConsole(options: {
         const loopSharing = new WorkbenchGroupSharing({registry, catalog:agentCatalog, ledger:()=>channelLedger, accountChoices:()=>[]});
         workbenchLoopTransport = new WorkbenchLoopTransport(personalRoot);
         workbenchLoopConsumer = startWorkbenchLoopConsumer({transport:workbenchLoopTransport,ledger,coordinator,service:personalService,rooms:workbenchRooms,sharing:loopSharing,registry,paths:options.paths});
-        loopScheduler = new LoopScheduler(personalService.loops(), {
-          authorize: async loop => (loop.source as { request?: { source?: { provider?: string } } }).request?.source?.provider === "mcp"
-            ? personalService!.personalLoopAuthorized(loop) : coordinator.validateLoopSource(loop),
-          admit: loop => (loop.source as { request?: { source?: { provider?: string } } }).request?.source?.provider === "mcp"
-            ? personalService!.admitPersonalLoopCycle(loop) : coordinator.admitLoopCycle(loop),
+        const loopService = personalService;
+        const directLoop = (loop: import("../loops/store.ts").LoopRecord) => {
+          const provider = (loop.source as { request?: { source?: { provider?: string } } } | null)?.request?.source?.provider;
+          return provider === "web" || provider === "mcp" || provider === "agent";
+        };
+        loopScheduler = new LoopScheduler(loopService.loops(), {
+          authorize: async loop => directLoop(loop) ? loopService.personalLoopAuthorized(loop) : coordinator.validateLoopSource(loop),
+          admit: loop => directLoop(loop) ? loopService.admitPersonalLoopCycle(loop) : coordinator.admitLoopCycle(loop),
         });
         loopScheduler.recover();
         const activeLoopScheduler = loopScheduler;

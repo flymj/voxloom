@@ -203,9 +203,6 @@ export async function executeInboundTool(name: string, args: Record<string, unkn
         if (team !== undefined && !featureEnabled("teams")) return toolError("team_unavailable", "Teams are not enabled in this build.");
         const entry = context.service.mcpEntry(ref.ownerAccountId, ref.agentId);
         if (entry !== null) {
-          if (team !== undefined) {
-            return toolError("invalid_arguments", "A published Agent entry runs under its publisher's entry, not one of your teams.");
-          }
           if (principal.guest === true && (entry.audience !== "public" || !entry.anonymousExecution)) {
             return toolError("anonymous_execution_required", "This entry does not enable anonymous execution. Sign in with a personal mcp-scoped token.");
           }
@@ -219,6 +216,7 @@ export async function executeInboundTool(name: string, args: Record<string, unkn
           try {
             return ok(taskPayload(await context.service.createMcpEntryTask(principal.userId, entry, {
               agent: { ownerAccountId: ref.ownerAccountId, agentId: ref.agentId, revision: entry.agentRevision }, input, idempotencyKey,
+              ...(team === undefined ? {} : { team }),
             })));
           } catch (error) {
             if (error instanceof PersonalControlError && error.code === "CONFLICT") return toolError("revision_conflict", "The published entry or Agent changed; reload before submitting.");
