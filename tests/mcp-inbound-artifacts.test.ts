@@ -17,6 +17,7 @@ function context(): InboundToolContext {
       if (revision === "missing") throw new PersonalControlError("NOT_FOUND", "artifact missing");
       if (revision === "big") return { name: "big.bin", mediaType: "application/octet-stream", bytes: new Uint8Array(1_048_577) };
       if (revision === "pdf") return { name: "review.pdf", mediaType: "application/pdf", bytes: new Uint8Array([0, 255, 16]) };
+      if (revision === "jsonld") return { name: "review.jsonld", mediaType: "application/ld+json", bytes: new TextEncoder().encode('{"ok":true}') };
       return { name: "报告.md", mediaType: "text/markdown", bytes: new TextEncoder().encode("# 报告") };
     },
   } as unknown as PersonalToolsService;
@@ -41,6 +42,8 @@ test("artifact download returns utf8 for text and base64 for binary, with a hard
 
   const binary = await executeInboundTool("get_task_artifact", { taskId, revisionId: "pdf" }, context());
   expect(binary.payload).toMatchObject({ name: "review.pdf", mediaType: "application/pdf", encoding: "base64", content: "AP8Q" });
+  const jsonld = await executeInboundTool("get_task_artifact", { taskId, revisionId: "jsonld" }, context());
+  expect(jsonld.payload).toMatchObject({ mediaType: "application/ld+json", encoding: "utf8", content: '{"ok":true}' });
 
   const big = await executeInboundTool("get_task_artifact", { taskId, revisionId: "big" }, context());
   expect(big.isError).toBe(true);

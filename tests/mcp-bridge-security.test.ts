@@ -136,7 +136,32 @@ test("anonymous initialize injects a stored recovery code and persists the rotat
   });
   expect(bodies[0]?.params).toMatchObject({ recoveryCode: recovery, protocolVersion: "2024-11-05" });
   expect(written).toEqual([next]);
-  expect(output.join("")).toContain(next);
+  expect(output.join("")).not.toContain(next);
+});
+
+test("a rejected recovery code is cleared and initialize retries without it", async () => {
+  const recovery = `vgr_${"e".repeat(64)}`, sessionId = `vgs_${"f".repeat(64)}`;
+  let stored: string | null = recovery;
+  const bodies: Array<Record<string, any>> = [], cleared: boolean[] = [], output: string[] = [];
+  await runStdioBridge({ server: "https://vox.example.com", anonymous: true,
+    input: inputOf([JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2024-11-05" } }) + "\n"]),
+    output: line => output.push(line),
+    session: { read: () => null, write: () => {}, readRecovery: () => stored, writeRecovery: () => {}, clear: () => { cleared.push(true); stored = null; } },
+    fetchImpl: (async (_url: unknown, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body)) as Record<string, any>;
+      bodies.push(body);
+      if (objectOf(body.params)?.recoveryCode !== undefined) {
+        return Response.json({ jsonrpc: "2.0", id: body.id, error: { code: -32001, message: "Invalid or expired recovery code." } });
+      }
+      return Response.json({ jsonrpc: "2.0", id: body.id, result: { ok: true } }, { headers: { "mcp-session-id": sessionId } });
+    }) as unknown as typeof fetch,
+  });
+  function objectOf(value: unknown): Record<string, any> | null { return typeof value === "object" && value !== null && !Array.isArray(value) ? value as Record<string, any> : null; }
+  expect(bodies).toHaveLength(2);
+  expect(objectOf(bodies[0]?.params)?.recoveryCode).toBe(recovery);
+  expect(objectOf(bodies[1]?.params)?.recoveryCode).toBeUndefined();
+  expect(cleared).toEqual([true]);
+  expect(JSON.parse(output[0]!).result).toEqual({ ok: true });
 });
 
 test("anonymous tools/call never reaches the upstream", async () => {

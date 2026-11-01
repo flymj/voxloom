@@ -264,7 +264,9 @@ export async function executeInboundTool(name: string, args: Record<string, unkn
         const revisionId = requireString(args.revisionId, "revisionId", 1, 128);
         const file = await service.artifactDownload(principal.userId, taskId, revisionId);
         if (file.bytes.byteLength > 1_048_576) return toolError("payload_too_large", "The artifact is larger than the 1 MiB MCP transfer limit.");
-        const textLike = /^(?:text\/|application\/(?:json|xml))/u.test(file.mediaType);
+        const mediaType = file.mediaType.toLowerCase();
+        const textLike = mediaType.startsWith("text/") || mediaType.includes("+json") || mediaType.includes("+xml")
+          || /^application\/(?:json|xml)(?:[;]|$)/u.test(mediaType);
         let encoding: "utf8" | "base64" = "base64";
         let content: string;
         try {

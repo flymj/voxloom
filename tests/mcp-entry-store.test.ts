@@ -1,7 +1,8 @@
 import { afterEach, expect, test } from "bun:test";
-import { mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { Database } from "bun:sqlite";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { McpEntryStore } from "../src/accounts/personal-tools/mcp-entry-store.ts";
 
 const cleanups: Array<() => void> = [];
@@ -71,6 +72,26 @@ test("guest recovery replaces the session, rotates the code and never revives a 
   expect(store.recoverGuest(`vgr_${"0".repeat(64)}`, now)).toBeNull();
   const expired = store.createGuest(now, 10);
   expect(store.recoverGuest(expired.recoveryCode, now + 11)).toBeNull();
+});
+
+test("an old guest table without recovery_digest opens and gains the column", () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "voxloom-mcp-entries-old-")));
+  cleanups.push(() => rmSync(root, { recursive: true, force: true }));
+  const file = join(root, "control", "mcp-entries.sqlite");
+  mkdirSync(dirname(file), { recursive: true });
+  const old = new Database(file, { create: true });
+  old.exec(`CREATE TABLE personal_mcp_guest_sessions (
+    session_digest TEXT PRIMARY KEY NOT NULL CHECK (length(session_digest) = 64),
+    guest_id TEXT NOT NULL UNIQUE,
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL CHECK (expires_at > created_at),
+    revoked INTEGER NOT NULL DEFAULT 0 CHECK(revoked IN (0,1))
+  )`);
+  old.close();
+  const store = McpEntryStore.open(root);
+  cleanups.push(() => store.close());
+  const guest = store.createGuest(1_000, 10_000);
+  expect(store.recoverGuest(guest.recoveryCode, 2_000)?.guestId).toBe(guest.guestId);
 });
 
 test("one entry per owner Agent, disable is CAS and other owners cannot read it", () => {

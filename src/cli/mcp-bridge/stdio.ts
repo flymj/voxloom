@@ -17,7 +17,7 @@ export interface StdioBridgeOptions {
   maxResponseBytes?: number;
   maxFrameBytes?: number;
   /** Optional protected persistence for the opaque anonymous session capability and its portable recovery code. */
-  session?: { read(): string | null; write(sessionId: string): void; readRecovery?(): string | null; writeRecovery?(recoveryCode: string): void };
+  session?: { read(): string | null; write(sessionId: string): void; readRecovery?(): string | null; writeRecovery?(recoveryCode: string): void; clear?(): void };
 }
 
 export function canonicalBridgeServer(raw: string): string {
@@ -50,6 +50,7 @@ export async function runStdioBridge(options: StdioBridgeOptions): Promise<void>
   if (options.token) used.add(options.token.trim());
   let sessionId = options.session?.read() ?? null;
   if (sessionId !== null && !/^vgs_[0-9a-f]{64}$/u.test(sessionId)) sessionId = null;
+  let recoveryRetried = false;
   const redact = (value: unknown): unknown => {
     if (typeof value === "string") {
       for (const secret of [...used].sort((a, b) => b.length - a.length)) value = (value as string).split(secret).join("[REDACTED]");
@@ -72,12 +73,15 @@ export async function runStdioBridge(options: StdioBridgeOptions): Promise<void>
     }
     const notification = id === undefined;
     // A stored recovery code rides only on initialize. A valid session header wins; an expired one falls back to this code.
-    let outbound = raw;
-    if (options.anonymous && message.method === "initialize" && options.session?.readRecovery !== undefined) {
+    let outbound = raw, injectedRecovery = false;
+    if (options.anonymous && message.method === "initialize" && !recoveryRetried && options.session?.readRecovery !== undefined) {
       const recovery = options.session.readRecovery();
       if (recovery !== null && /^vgr_[0-9a-f]{64}$/u.test(recovery)) {
         const params = object(message.params) ?? {};
-        if (params.recoveryCode === undefined) outbound = JSON.stringify({ ...message, params: { ...params, recoveryCode: recovery } });
+        if (params.recoveryCode === undefined) {
+          outbound = JSON.stringify({ ...message, params: { ...params, recoveryCode: recovery } });
+          injectedRecovery = true;
+        }
       }
     }
     let token: string | null;
@@ -87,7 +91,7 @@ export async function runStdioBridge(options: StdioBridgeOptions): Promise<void>
       if (token) used.add(token);
     } catch { if (!notification) emit(rpcError(id, -32000, "relogin_required")); return; }
     // Public Agent discovery uses tools/call too. Only these read-only calls are allowed without a principal.
-    const anonymousTool = message.method === "tools/call" && ["server_info", "list_agents", "get_agent", "list_agent_entries", "submit_task", "get_task", "list_tasks", "task_events", "reply_task", "cancel_task", "approve_task"].includes(object(message.params)?.name);
+    const anonymousTool = message.method === "tools/call" && ["server_info", "list_agents", "get_agent", "list_agent_entries", "submit_task", "get_task", "list_tasks", "task_events", "list_task_artifacts", "get_task_artifact", "reply_task", "cancel_task", "approve_task"].includes(object(message.params)?.name);
     if (options.anonymous && !anonymousTool && !["initialize", "ping", "tools/list", "resources/list", "resources/templates/list", "prompts/list", "notifications/initialized"].includes(message.method)) {
       if (!notification) emit(rpcError(id, -32000, "relogin_required")); return;
     }
@@ -161,10 +165,25 @@ export async function runStdioBridge(options: StdioBridgeOptions): Promise<void>
       const code = error.code;
       error.code = Number.isInteger(code) && ([-32700, -32600, -32601, -32602, -32603].includes(code) || (code >= -32099 && code <= -32000)) ? code : -32000;
       if (RELOGIN_CODES.has(candidate)) error.message = "relogin_required";
+      // A stale/expired recovery code must not brick anonymous mode: drop both stored capabilities and initialize fresh.
+      if (injectedRecovery && message.method === "initialize" && error.code === -32001) {
+        recoveryRetried = true;
+        sessionId = null;
+        try { options.session?.clear?.(); } catch { /* the retry still proceeds without a stored capability */ }
+        const params = { ...(object(message.params) ?? {}) };
+        delete params.recoveryCode;
+        return send(JSON.stringify({ ...message, params }));
+      }
     } else if (options.anonymous && message.method === "initialize" && options.session?.writeRecovery !== undefined) {
       const issued = object(object(body.result)?.voxloom)?.recoveryCode;
       if (typeof issued === "string" && /^vgr_[0-9a-f]{64}$/u.test(issued)) {
         try { options.session.writeRecovery(issued); } catch { /* a failed recovery write must not break initialize */ }
+        // The bridge owns the stored capability; the model/transcript must not retain another copy.
+        const result = object(body.result), envelope = object(result?.voxloom);
+        if (result !== undefined && result !== null && envelope !== null) {
+          delete envelope.recoveryCode;
+          if (Object.keys(envelope).length === 0) delete result.voxloom;
+        }
       }
     }
     emit(body);

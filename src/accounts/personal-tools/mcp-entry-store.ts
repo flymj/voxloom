@@ -89,7 +89,6 @@ CREATE TABLE IF NOT EXISTS personal_mcp_guest_sessions (
   expires_at INTEGER NOT NULL CHECK (expires_at > created_at),
   revoked INTEGER NOT NULL DEFAULT 0 CHECK(revoked IN (0,1))
 );
-CREATE UNIQUE INDEX IF NOT EXISTS personal_mcp_guest_recovery ON personal_mcp_guest_sessions(recovery_digest) WHERE recovery_digest IS NOT NULL;
 CREATE TABLE IF NOT EXISTS personal_mcp_guest_tasks (
   task_id TEXT PRIMARY KEY NOT NULL,
   entry_id TEXT NOT NULL,
@@ -156,8 +155,9 @@ export class McpEntryStore {
       const guestColumns = db.query("PRAGMA table_info(personal_mcp_guest_sessions)").all() as Array<{ name: string }>;
       if (!guestColumns.some(column => column.name === "recovery_digest")) {
         db.exec("ALTER TABLE personal_mcp_guest_sessions ADD COLUMN recovery_digest TEXT CHECK(recovery_digest IS NULL OR length(recovery_digest) = 64)");
-        db.exec("CREATE UNIQUE INDEX IF NOT EXISTS personal_mcp_guest_recovery ON personal_mcp_guest_sessions(recovery_digest) WHERE recovery_digest IS NOT NULL");
       }
+      // Created only after the column is guaranteed to exist; an old guest table must open before it gains one.
+      db.exec("CREATE UNIQUE INDEX IF NOT EXISTS personal_mcp_guest_recovery ON personal_mcp_guest_sessions(recovery_digest) WHERE recovery_digest IS NOT NULL");
       chmodSync(file, 0o600);
     } catch (error) { db.close(); throw error; }
     return new McpEntryStore(db);
