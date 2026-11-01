@@ -1854,7 +1854,10 @@ for (const sameWording of [false, true]) {
     await fresh(ports).tick();
     expect(privateQuestions()).toHaveLength(2);
     expect(f.ledger.listStreamRecords(id)).toHaveLength(1);
-  });
+    // Runtime startup, two question rounds and coordinator restarts include two
+    // condition pumps (each permits 7.5s); the default 5s runner budget can close
+    // the stores while a valid resumed round is still being observed.
+  }, 30_000);
 }
 
 test("group private question identity reads beyond the bounded progress prefix", async () => {
