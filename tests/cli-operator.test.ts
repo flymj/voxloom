@@ -7,6 +7,7 @@ import { startAdminConsole } from "../src/admin/console-server.ts";
 import { runOperator } from "../src/cli/operator/commands.ts";
 import { resolvePaths } from "../src/config/paths.ts";
 import { Registry } from "../src/storage/registry.ts";
+import { PLATFORM_CHAT_OWNER_ID } from "../src/chat/model.ts";
 
 const cleanups: Array<() => void | Promise<void>> = [];
 afterEach(async () => { for (const stop of cleanups.splice(0).reverse()) await stop(); });
@@ -239,4 +240,24 @@ test("operator maps 401, 403 and redirects to clear errors and redacts the token
 
   const invalidJson = await run(["health"], respond(401, { code: "unauthorized" }), true);
   expect(JSON.parse(invalidJson.stderr)).toMatchObject({ code: "operator_token_invalid" });
+});
+
+test("operator groups create a group, set members and grant an Agent", async () => {
+  const { paths, op, login } = await fixture();
+  await login();
+  const registry = Registry.open(paths.registryDb);
+  const user = await registry.accounts().register({ username: "carol", password: "long-carol-password" });
+  const agent = registry.createAgent({ displayName: "Reviewer", instructions: "Review.", modelId: "fixture:model" });
+  registry.close();
+
+  const created = JSON.parse((await op(["groups", "create", "--name", "Reviewers", "--json"])).stdout) as { groupId: string; name: string };
+  expect(created.name).toBe("Reviewers");
+  const members = JSON.parse((await op(["groups", "members", "--group", created.groupId, "--users", user.user.userId, "--json"])).stdout);
+  expect(members.memberIds).toContain(user.user.userId);
+  const granted = await op(["groups", "agents", "--group", created.groupId, "--agents", `${PLATFORM_CHAT_OWNER_ID}/${agent.agentId}`, "--json"]);
+  expect(granted.code).toBe(0);
+  const show = JSON.parse((await op(["groups", "show", "--group", created.groupId, "--json"])).stdout);
+  expect(show.agents[0]).toMatchObject({ ownerAccountId: PLATFORM_CHAT_OWNER_ID, agentId: agent.agentId });
+  const listed = await op(["groups", "list"]);
+  expect(listed.stdout).toContain("Reviewers");
 });

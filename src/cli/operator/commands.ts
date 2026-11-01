@@ -23,6 +23,7 @@ const USAGE = [
   "用法：voxloom operator login --server URL --token-stdin|status|logout",
   "  provisions list|add-provider|share|set-default-model|clear-default-model|remove-provider",
   "  models list|users list|enable|disable|reset-password|agents list|health",
+  "  groups list|show --group ID|create --name NAME [--description TEXT]|members --group ID --users ID,ID|agents --group ID --agents OWNER/AGENT,OWNER/AGENT",
   "[--server URL] [--json]",
 ].join(" ");
 
@@ -31,6 +32,7 @@ const READ_PATHS: Record<string, string> = {
   models: "/api/admin/v1/models",
   users: "/api/admin/v1/users",
   agents: "/api/admin/v1/agents",
+  groups: "/api/admin/v1/groups",
   health: "/api/admin/v1/platform/health",
 };
 
@@ -106,6 +108,7 @@ async function dispatch(args: readonly string[], context: OperatorContext): Prom
   }
   if (group === "provisions") return provisions(action === undefined ? tail : [action, ...tail], server, context);
   if (group === "users") return users(action === undefined ? tail : [action, ...tail], server, context);
+  if (group === "groups") return groups(action === undefined ? tail : [action, ...tail], server, context);
   if (group === "models" || group === "agents") {
     if (action !== "list" || tail.length > 0) throw new Error(USAGE);
     return read(group, server, context);
@@ -320,6 +323,61 @@ async function users(args: readonly string[], server: string | undefined, contex
   throw new Error(USAGE);
 }
 
+async function groups(args: readonly string[], server: string | undefined, context: OperatorContext): Promise<CliResult> {
+  const [action, ...tail] = args;
+  if (action === "list") {
+    parseOptions(tail, []);
+    return read("groups", server, context);
+  }
+  if (action === "show") {
+    const options = parseOptions(tail, ["--group"]);
+    const groupId = required(options, "--group");
+    const value = await clientFor(context, server).request<Record<string, unknown>>("GET", `/api/admin/v1/groups/${encodeURIComponent(groupId)}`);
+    return success(context.json ? value : renderGroup(value), context.json);
+  }
+  if (action === "create") {
+    const options = parseOptions(tail, ["--name", "--description"]);
+    const body = {
+      name: required(options, "--name"),
+      ...(options.values.get("--description") === undefined ? {} : { description: options.values.get("--description")! }),
+    };
+    const value = await clientFor(context, server).request<Record<string, unknown>>("POST", "/api/admin/v1/groups", { body });
+    return success(context.json ? value : `已创建群组 ${String(value.id ?? "")}：${String(value.name ?? body.name)}`, context.json);
+  }
+  if (action === "members") {
+    const options = parseOptions(tail, ["--group", "--users"]);
+    const groupId = required(options, "--group");
+    const userIds = parseList(required(options, "--users"));
+    if (userIds.length === 0) throw new Error("--users 至少包含一个账号 ID");
+    const value = await clientFor(context, server).request<Record<string, unknown>>("PUT", `/api/admin/v1/groups/${encodeURIComponent(groupId)}/members`, { body: { userIds } });
+    return success(context.json ? value : `群组 ${groupId} 现有 ${userIds.length} 名成员`, context.json);
+  }
+  if (action === "agents") {
+    const options = parseOptions(tail, ["--group", "--agents"]);
+    const groupId = required(options, "--group");
+    const agents = parseList(required(options, "--agents")).map((ref) => {
+      const slash = ref.indexOf("/");
+      if (slash <= 0 || slash === ref.length - 1) throw new Error(`Agent 引用必须是 ownerAccountId/agentId：${ref}`);
+      return { ownerAccountId: ref.slice(0, slash), agentId: ref.slice(slash + 1) };
+    });
+    if (agents.length === 0) throw new Error("--agents 至少包含一个 Agent 引用");
+    const value = await clientFor(context, server).request<Record<string, unknown>>("PUT", `/api/admin/v1/groups/${encodeURIComponent(groupId)}/agents`, { body: { agents } });
+    return success(context.json ? value : `群组 ${groupId} 现可使用 ${agents.length} 个 Agent`, context.json);
+  }
+  throw new Error(USAGE);
+}
+
+function renderGroup(value: Record<string, unknown>): string {
+  const agents: any[] = Array.isArray(value.agents) ? value.agents : [];
+  const members: string[] = Array.isArray(value.memberIds) ? value.memberIds as string[]
+    : Array.isArray(value.userIds) ? value.userIds as string[] : [];
+  return [
+    `群组 ${String(value.groupId ?? value.id ?? "")}  ${String(value.name ?? "")}`,
+    `成员 ${members.length}：${members.join("、") || "无"}`,
+    `Agent ${agents.length}：${agents.map((agent: any) => `${agent.ownerAccountId}/${agent.agentId}${agent.missing ? "（已失效）" : ""}`).join("、") || "无"}`,
+  ].join("\n");
+}
+
 async function read(group: string, server: string | undefined, context: OperatorContext): Promise<CliResult> {
   const value = await clientFor(context, server).request<unknown>("GET", READ_PATHS[group]!);
   if (context.json) return success(value, true);
@@ -345,6 +403,11 @@ function render(group: string, value: any): string {
     const agents: any[] = Array.isArray(value) ? value : [];
     if (agents.length === 0) return "还没有 Agent";
     return agents.map((agent) => `${agent.agentId}  ${agent.displayName ?? agent.name ?? ""}  版本 ${agent.revision}`).join("\n");
+  }
+  if (group === "groups") {
+    const rows: any[] = Array.isArray(value) ? value : [];
+    if (rows.length === 0) return "还没有用户组";
+    return rows.map((row) => `${row.groupId}  ${row.name}  ${typeof row.memberCount === "number" ? `${row.memberCount} 名成员` : ""}`).join("\n");
   }
   const health = value ?? {};
   const exceptions: any[] = Array.isArray(health.exceptions) ? health.exceptions : [];
