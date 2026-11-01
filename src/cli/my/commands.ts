@@ -451,6 +451,14 @@ function instructionText(options: ParsedOptions): string | undefined {
   return inline;
 }
 
+/** Human wording for the persisted selection; the sentinel is not an executor model id. */
+function modelLabel(row: any): string {
+  const modelId = row?.modelId ?? row?.effectiveModelId;
+  if (modelId !== "platform:default") return String(modelId ?? "未设置");
+  return row?.effectiveModelId && row.effectiveModelId !== "platform:default"
+    ? `跟随平台默认（当前 ${row.effectiveModelId}）` : "跟随平台默认";
+}
+
 async function agent(action: string | undefined, rest: readonly string[], context: MyContext): Promise<CliResult> {
   const json = context.json;
   if (action === "list") {
@@ -469,7 +477,7 @@ async function agent(action: string | undefined, rest: readonly string[], contex
       ...(detail.get(item.agentId) ?? {}), ...item,
       publicCapabilitySummary: publicCapabilitySummary(item.serviceProfile),
     }));
-    return success(json ? rows : rows.length === 0 ? "没有可用的 Agent" : rows.map((row) => `${row.ownerAccountId}/${row.agentId}  ${row.name}  — ${row.publicCapabilitySummary || CAPABILITY_MISSING_TEXT}`).join("\n"), json);
+    return success(json ? rows : rows.length === 0 ? "没有可用的 Agent" : rows.map((row) => `${row.ownerAccountId}/${row.agentId}  ${row.name}  — ${row.publicCapabilitySummary || CAPABILITY_MISSING_TEXT}  模型 ${modelLabel(row)}`).join("\n"), json);
   }
   if (action === "entries") {
     const options = parseOptions(rest, ["--server"]);
@@ -538,7 +546,7 @@ async function agent(action: string | undefined, rest: readonly string[], contex
       },
     });
     const row = { ...created, name: created.displayName ?? created.name, defaultModel: model === undefined };
-    return success(json ? row : `已创建 Agent ${row.agentId}：${row.name}，模型 ${row.effectiveModelId ?? row.modelId}${row.defaultModel ? "（跟随平台默认）" : ""}`, json);
+    return success(json ? row : `已创建 Agent ${row.agentId}：${row.name}，模型 ${modelLabel(row)}`, json);
   }
   if (action === "delete") {
     const options = parseOptions(rest, ["--server", "--agent", "--expected-revision"]);
@@ -564,7 +572,7 @@ async function agent(action: string | undefined, rest: readonly string[], contex
     if (current === undefined) throw new Error(`找不到你拥有的 Agent ${agentId}`);
     if (action === "show") {
       const summary = publicCapabilitySummary(current.serviceProfile);
-      return success(json ? { ...current, publicCapabilitySummary: summary } : `${current.agentId}  ${current.displayName ?? current.name}  版本 ${current.revision}\n能力说明：${summary || CAPABILITY_MISSING_TEXT}`, json);
+      return success(json ? { ...current, publicCapabilitySummary: summary } : `${current.agentId}  ${current.displayName ?? current.name}  版本 ${current.revision}  模型 ${modelLabel(current)}\n能力说明：${summary || CAPABILITY_MISSING_TEXT}`, json);
     }
     const ability = options.values.get("--ability");
     const profileFile = options.values.get("--profile-file");
@@ -610,7 +618,7 @@ async function agent(action: string | undefined, rest: readonly string[], contex
         ...(published === undefined ? {} : { a2aPublished: published }),
       },
     });
-    return success(json ? updated : `已更新 Agent ${agentId}，版本 ${updated.revision}`, json);
+    return success(json ? updated : `已更新 Agent ${agentId}，版本 ${updated.revision}，模型 ${modelLabel({ ...updated, modelId: model ?? current.modelId })}`, json);
   }
   throw new Error("用法：voxloom my agent list|create --name NAME [--model MODEL] [--instructions TEXT|--instructions-file FILE] [--access off|registered|public] [--a2a-published|--no-a2a-published]|show --agent ID|update --agent ID [--name NAME] [--model MODEL] [--instructions TEXT|--instructions-file FILE] [--access off|registered|public] [--a2a-published|--no-a2a-published] [--enable|--disable] [--expected-revision N]|delete --agent ID [--expected-revision N]");
 }

@@ -1,6 +1,7 @@
 import type { PersonalAgentView, PersonalTaskView } from "../../accounts/personal-tools/http-contract.ts";
 import type { AgentDefinition } from "../../domain.ts";
 import type { McpEntryView } from "../../accounts/personal-tools/mcp-entry-store.ts";
+import { PLATFORM_DEFAULT_MODEL_ID } from "../../config/managed-model-selection.ts";
 
 export const MCP_INBOUND_PROTOCOL_VERSION = "2024-11-05";
 export const MCP_INBOUND_SERVER_NAME = "voxloom-inbound-mcp";
@@ -219,6 +220,7 @@ export function ownedAgentPayload(ownerAccountId: string, agent: AgentDefinition
     ref: agentRef({ ownerAccountId, agentId: agent.agentId }), ownerAccountId, agentId: agent.agentId,
     revision: agent.revision, name: agent.displayName, access: agent.pzoneAccess, serviceProfile: agent.serviceProfile,
     kind: agent.kind, enabled: agent.enabled,
+    modelSource: agent.modelId === PLATFORM_DEFAULT_MODEL_ID ? "platform_default" : "explicit",
     callable: { submitTask: agent.enabled && agent.kind === "local", getTask: true, update: true,
       ...(!agent.enabled ? { reason: "agent_disabled" } : {}) },
     ...(detail ? { definition: {
