@@ -148,7 +148,14 @@ const mcpServerTestSchema = z.object({
 }).strict();
 const mcpServerAddSchema = z.object({
   serverId: z.string().trim().min(1).max(128), label: z.string().trim().min(1).max(200), url: z.string().trim().min(1).max(2048),
-}).strict();
+  auth: z.enum(["none", "bearer"]).default("none"),
+  bearerToken: z.string().min(1).max(8192).optional(),
+  readOnly: z.boolean().default(true),
+  allowPrivate: z.boolean().default(false),
+  ack: z.array(z.string().min(1).max(64)).max(8).default([]),
+}).strict().refine(value => value.auth === "bearer" ? value.bearerToken !== undefined : value.bearerToken === undefined, {
+  message: "bearerToken is required only for bearer auth",
+});
 const mcpServerRemovedSchema = z.object({ serverId: z.string().min(1), removed: z.boolean() }).strict();
 
 type Route =
@@ -661,8 +668,8 @@ export class PersonalHttp {
           const data = input(mcpServerAddSchema, body);
           return await reply(async () => {
             add(userId, data);
-            return { serverId: data.serverId, label: data.label, readOnly: true };
-          }, z.object({ serverId: z.string(), label: z.string(), readOnly: z.literal(true) }).strict());
+            return { serverId: data.serverId, label: data.label, readOnly: data.readOnly };
+          }, z.object({ serverId: z.string(), label: z.string(), readOnly: z.boolean() }).strict());
         }
         case "mcpServerRemove": {
           const remove = this.service.removeMcpServer?.bind(this.service);

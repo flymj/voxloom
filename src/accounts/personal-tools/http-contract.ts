@@ -229,7 +229,11 @@ export interface PersonalHttpService {
     tools: Array<{ name: string; level: string; levelSource: string; description: string }>;
   }>;
   /** Add/remove a read-only unauthenticated MCP server in the caller's scope. Absent in fakes: 503. */
-  addMcpServer?(userId: string, input: { serverId: string; label: string; url: string }): void;
+  addMcpServer?(userId: string, input: {
+    serverId: string; label: string; url: string;
+    auth?: "none" | "bearer" | undefined; bearerToken?: string | undefined; readOnly?: boolean | undefined;
+    allowPrivate?: boolean | undefined; ack?: string[] | undefined;
+  }): void;
   removeMcpServer?(userId: string, serverId: string): void;
   /** Continuous tasks attributed to the caller's own source; absent in fakes, the route then answers 503. */
   listLoops?(userId: string): Array<Record<string, unknown>>;

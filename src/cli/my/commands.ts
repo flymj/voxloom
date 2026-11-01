@@ -91,6 +91,8 @@ async function dispatch(args: readonly string[], context: MyContext): Promise<Cl
   if (group === "agent") return agent(action, rest, context);
   if (group === "discover") return discover(action === undefined ? [] : [action, ...rest], context);
   if (group === "knowledge") return knowledge(action === undefined ? [] : [action, ...rest], context);
+  if (group === "accounts" || group === "account") return accounts(action, rest, context);
+  if (group === "receipt") return receipt(action, rest, context);
   if (group === "models" || group === "model") return models(action, rest, context);
   if (group === "task") return task(action, rest, context);
   if (group === "loop") return loops(action, rest, context);
@@ -98,7 +100,7 @@ async function dispatch(args: readonly string[], context: MyContext): Promise<Cl
   if (group === "capability-shares") return capabilityShares(action, rest, context);
   if (group === "grants") return grants(action, rest, context);
   if (group === "skill-library") return skillLibrary(action, rest, context);
-  throw new Error("用法：voxloom my login|register|status|logout|team|agent|discover|knowledge|task|loop|mcp|capability-shares|grants|skill-library ...");
+  throw new Error("用法：voxloom my login|register|status|logout|team|agent|discover|knowledge|accounts|receipt|task|loop|mcp|capability-shares|grants|skill-library ...");
 }
 
 function rejectPassword(args: readonly string[]): void {
@@ -563,6 +565,55 @@ function toolJson(result: { text: string }): unknown {
   try { return JSON.parse(result.text); } catch { throw new Error("服务返回的不是有效 JSON"); }
 }
 
+// ---------- personal accounts ----------
+
+const ACCOUNT_PROVIDERS = ["a1", "dws", "github"] as const;
+
+async function accounts(action: string | undefined, rest: readonly string[], context: MyContext): Promise<CliResult> {
+  const json = context.json;
+  const usage = "用法：voxloom my accounts list|authorize --provider a1|dws|github|check --provider ...|revoke --provider ...";
+  if (action === "list") {
+    const options = parseOptions(rest, ["--server"]);
+    const rows = await clientFor(context, options).request<any[]>("GET", "/api/auth/v1/personal-accounts");
+    if (json) return success(rows, true);
+    return success(rows.length === 0 ? "没有个人账号" : rows.map(row =>
+      `${row.provider}  ${row.state}  ${row.identity?.displayName ?? ""}${row.identity?.organizationId ? ` @ ${row.identity.organizationId}` : ""}  ${row.capabilities?.map((cap: any) => `${cap.id}:${cap.ready ? "ready" : cap.reason ?? "not_ready"}`).join(",") ?? ""}`
+    ).join("\n"), false);
+  }
+  if (action !== "authorize" && action !== "check" && action !== "revoke") throw new Error(usage);
+  const options = parseOptions(rest, ["--server", "--provider"]);
+  const provider = required(options, "--provider");
+  if (!(ACCOUNT_PROVIDERS as readonly string[]).includes(provider)) throw new Error("--provider 必须是 a1、dws 或 github");
+  const client = clientFor(context, options);
+  const path = `/api/auth/v1/personal-accounts/${provider}`;
+  let value: any;
+  if (action === "authorize") value = await client.request<any>("POST", `${path}/authorize`, { body: {} });
+  else if (action === "check") value = await client.request<any>("POST", `${path}/check`, { body: {} });
+  else { await client.request("DELETE", path); value = { provider, revoked: true }; }
+  if (json) return success(value, true);
+  if (action === "revoke") return success(`已撤销 ${provider}`, false);
+  const step = value?.step ?? null;
+  return success([
+    `${provider}  ${value?.status ?? "unknown"}`,
+    ...(step?.authorizationUrl ? [`打开：${step.authorizationUrl}`] : []),
+    ...(step?.verificationUrl ? [`打开：${step.verificationUrl}`] : []),
+    ...(step?.userCode ? [`验证码：${step.userCode}`] : []),
+    "完成后运行：voxloom my accounts check --provider " + provider,
+  ].join("\n"), false);
+}
+
+// ---------- anonymous receipts ----------
+
+async function receipt(action: string | undefined, rest: readonly string[], context: MyContext): Promise<CliResult> {
+  if (action !== "forget") throw new Error("用法：voxloom my receipt forget --task ID [--server URL] [--json]");
+  const options = parseOptions(rest, ["--server", "--task"]);
+  const taskId = required(options, "--task");
+  const origin = canonicalOrigin(options.values.get("--server") ?? readLastOrigin(context.paths) ?? "");
+  if (origin === null) throw new Error(NO_SESSION_HINT);
+  CredentialStore.open(context.paths.credentialsFile).deleteMcpGuestReceipt(origin, taskId);
+  return success(context.json ? { origin, taskId, localReceiptForgotten: true } : `已遗忘本地任务回执 ${taskId}；服务端匿名凭据仍受会话有效期约束`, context.json);
+}
+
 // ---------- agents ----------
 
 /** `--instructions` or `--instructions-file`: at most one, and the file's contents are read once. */
@@ -586,6 +637,7 @@ async function agent(action: string | undefined, rest: readonly string[], contex
   const json = context.json;
   if (action === "inspect") return agentInspect(rest, context);
   if (action === "skills") return agentSkills(rest, context);
+  if (action === "skill") return agentSkill(rest, context);
   if (action === "configure") return agentConfigure(rest, context);
   if (action === "list") {
     const options = parseOptions(rest, ["--server"]);
@@ -746,7 +798,22 @@ async function agent(action: string | undefined, rest: readonly string[], contex
     });
     return success(json ? updated : `已更新 Agent ${agentId}，版本 ${updated.revision}，模型 ${modelLabel({ ...updated, modelId: model ?? current.modelId })}`, json);
   }
-  throw new Error("用法：voxloom my agent list|create|inspect --agent ID|skills --agent ID|configure --agent ID [--knowledge KB[,KB...]|none] [--mcp-server ID[,ID...]|none] [--skill NAME[,NAME...]|none] [--continuous-task true|false] [--dry-run] [--ack KEY] [--expected-revision N]|show --agent ID|update --agent ID ...|delete --agent ID [--expected-revision N]");
+  throw new Error("用法：voxloom my agent list|create|inspect --agent ID|skills --agent ID|skill install --agent ID --name NAME|configure --agent ID [--knowledge KB[,KB...]|none] [--mcp-server ID[,ID...]|none] [--skill NAME[,NAME...]|none] [--continuous-task true|false] [--dry-run] [--ack KEY] [--expected-revision N]|show --agent ID|update --agent ID ...|delete --agent ID [--expected-revision N]");
+}
+
+/** Install one account-library skill onto an Agent, then select it through configure. */
+async function agentSkill(rest: readonly string[], context: MyContext): Promise<CliResult> {
+  const [action, ...tail] = rest;
+  if (action !== "install") throw new Error("用法：voxloom my agent skill install --agent ID --name NAME [--force] [--json]");
+  const options = parseOptions(tail, ["--server", "--agent", "--name"], ["--force"]);
+  const session = resolveSession(context.paths, options.values.get("--server"));
+  const ref = parseRef(required(options, "--agent"), session.accountId);
+  const name = required(options, "--name");
+  const value = await clientFor(context, options).request<any>("POST", `/api/admin/v1/agents/${encodeURIComponent(ref.agentId)}/skills/from-library`, {
+    body: { name, force: options.flags.has("--force") },
+  });
+  if (context.json) return success(value, true);
+  return success(`已从技能库安装 ${value?.installed?.name ?? name} 到 ${ref.agentId}；用 my agent configure --skill ${value?.installed?.name ?? name} 选择它`, false);
 }
 
 /** Installed Agent skills, not the account skill library; only installed names can be selected. */
@@ -1043,10 +1110,41 @@ async function mcpServers(action: string | undefined, rest: readonly string[], c
     return success(rows.map((row) => `${row.serverId}  ${row.label}${row.readOnly ? "  只读" : ""}`).join("\n"), false);
   }
   if (action === "add") {
-    const options = parseOptions(rest, ["--server", "--id", "--label", "--url"]);
+    const { rest: withoutAcks, acks } = extractAcks(rest);
+    const options = parseOptions(withoutAcks, ["--server", "--id", "--label", "--url", "--auth", "--bearer-file"], ["--allow-write", "--allow-private", "--bearer-stdin"]);
     const serverId = required(options, "--id"), label = required(options, "--label"), url = required(options, "--url");
-    const value = await clientFor(context, options).request<any>("POST", "/api/auth/v1/mcp-servers", { body: { serverId, label, url } });
-    return success(json ? value : `已添加只读 MCP 服务 ${value.serverId}（${value.label}）`, json);
+    const auth = options.values.get("--auth") ?? "none";
+    if (auth !== "none" && auth !== "bearer") throw new Error("--auth 必须是 none 或 bearer");
+    const bearerFile = options.values.get("--bearer-file");
+    const bearerStdin = options.flags.has("--bearer-stdin");
+    if (auth !== "bearer" && (bearerFile !== undefined || bearerStdin)) throw new Error("--bearer-file/--bearer-stdin 只用于 --auth bearer");
+    if (bearerFile !== undefined && bearerStdin) throw new Error("--bearer-file 与 --bearer-stdin 只能给一个");
+    const allowWrite = options.flags.has("--allow-write");
+    const allowPrivate = options.flags.has("--allow-private");
+    const missing = [...(!allowWrite ? [] : acks.includes("write") ? [] : ["write"]), ...(!allowPrivate ? [] : acks.includes("private") ? [] : ["private"])];
+    if (missing.length > 0) {
+      const items = missing.map(key => ({ key, field: key === "write" ? "readOnly" : "allowPrivate", tier: "confirm" }));
+      return { code: CONFIRMATION_REQUIRED_EXIT_CODE,
+        stdout: json ? JSON.stringify({ code: "confirmation_required", items }) : "",
+        stderr: json ? "" : `此 MCP 配置需要确认，未写入。重试并添加：${missing.map(key => `--ack ${key}`).join(" ")}` };
+    }
+    let bearerToken: string | undefined;
+    if (auth === "bearer") {
+      if (bearerFile !== undefined) {
+        try { bearerToken = readFileSync(resolve(bearerFile), "utf8").replace(/\r?\n$/u, ""); }
+        catch { throw new Error(`无法读取 bearer 文件：${bearerFile}`); }
+      } else if (bearerStdin) {
+        bearerToken = (await (context.stdin ?? (() => Bun.stdin.text()))()).replace(/\r?\n$/u, "");
+      } else {
+        throw new Error("bearer 认证需要 --bearer-stdin 或 --bearer-file（不接受命令参数中的 token）");
+      }
+      if (bearerToken === "") throw new Error("bearer token 不能为空");
+    }
+    const value = await clientFor(context, options).request<any>("POST", "/api/auth/v1/mcp-servers", { body: {
+      serverId, label, url, auth, readOnly: !allowWrite, allowPrivate, ack: acks,
+      ...(bearerToken === undefined ? {} : { bearerToken }),
+    } });
+    return success(json ? value : `已添加 MCP 服务 ${value.serverId}（${value.label}，${value.readOnly ? "只读" : "可写"}${auth === "bearer" ? "，bearer" : ""}${allowPrivate ? "，私有端点" : ""}）`, json);
   }
   if (action === "remove") {
     const options = parseOptions(rest, ["--server", "--id"]);
@@ -1063,7 +1161,7 @@ async function mcpServers(action: string | undefined, rest: readonly string[], c
     return success([`${value.serverId}  ${value.label}  可用${value.readOnly ? "（只读）" : ""}`,
       ...tools.map((tool) => `  ${tool.name}  ${tool.level}  ${tool.description ?? ""}`)].join("\n"), false);
   }
-  throw new Error("用法：voxloom my mcp list|add --id ID --label TEXT --url URL|remove --id ID|test --id ID");
+  throw new Error("用法：voxloom my mcp list|add --id ID --label TEXT --url URL [--auth none|bearer] [--bearer-stdin|--bearer-file FILE] [--allow-write --ack write] [--allow-private --ack private]|remove --id ID|test --id ID");
 }
 
 async function taskCreate(rest: readonly string[], context: MyContext): Promise<CliResult> {

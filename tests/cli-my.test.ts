@@ -498,10 +498,35 @@ test("my mcp add/remove hit the personal routes with exact bodies", async () => 
   }) as unknown as typeof fetch });
   const added = await run(["mcp", "add", "--id", "gitlab", "--label", "GitLab", "--url", "https://mcp.example.test/mcp"]);
   expect(added.code).toBe(0);
-  expect(calls.at(-1)).toEqual({ method: "POST", path: "/api/auth/v1/mcp-servers", body: { serverId: "gitlab", label: "GitLab", url: "https://mcp.example.test/mcp" } });
+  expect(calls.at(-1)).toEqual({ method: "POST", path: "/api/auth/v1/mcp-servers", body: {
+    serverId: "gitlab", label: "GitLab", url: "https://mcp.example.test/mcp",
+    auth: "none", readOnly: true, allowPrivate: false, ack: [],
+  } });
   const removed = await run(["mcp", "remove", "--id", "gitlab"]);
   expect(removed.code).toBe(0);
   expect(calls.at(-1)).toEqual({ method: "DELETE", path: "/api/auth/v1/mcp-servers/gitlab" });
+});
+
+test("private, bearer and write MCP setup requires explicit acknowledgements and keeps the token off output", async () => {
+  const { my, login } = await cli();
+  await login();
+  const preview = await my(["mcp", "add", "--id", "private", "--label", "Private", "--url", "http://127.0.0.1:9/mcp", "--allow-private", "--allow-write", "--auth", "bearer", "--bearer-stdin", "--json"],
+    { json: true, stdin: "secret-token\n" });
+  expect(preview.code).toBe(3);
+  const items = JSON.parse(preview.stdout) as { items: Array<{ key: string }> };
+  expect(items.items.map(item => item.key).sort()).toEqual(["private", "write"]);
+  const added = await my(["mcp", "add", "--id", "private", "--label", "Private", "--url", "http://127.0.0.1:9/mcp",
+    "--allow-private", "--ack", "private", "--allow-write", "--ack", "write", "--auth", "bearer", "--bearer-stdin", "--json"],
+    { json: true, stdin: "secret-token\n" });
+  expect(added.code, added.stderr).toBe(0);
+  expect(JSON.parse(added.stdout)).toMatchObject({ serverId: "private", readOnly: false });
+  expect(added.stdout).not.toContain("secret-token");
+  const list = await my(["mcp", "list", "--json"], { json: true });
+  expect(list.stdout).not.toContain("secret-token");
+  expect(JSON.parse(list.stdout).servers).toContainEqual(expect.objectContaining({ serverId: "private", readOnly: false }));
+  const denied = await my(["mcp", "add", "--id", "intranet", "--label", "Intranet", "--url", "http://10.0.0.8/mcp", "--json"], { json: true });
+  expect(denied.code).toBe(2);
+  expect(denied.stderr).toContain("INVALID_INPUT");
 });
 
 test("CLI and Console hit the same server CAS: a Console save makes the CLI's stale apply/delete conflict, and vice versa", async () => {
@@ -804,6 +829,27 @@ test("agent update publishes, disables and deletes only after disabling", async 
   expect((await my(["agent", "list", "--json"])).stdout).not.toContain(created.agentId);
 });
 
+test("anonymous task receipt can be forgotten locally without claiming server revocation", async () => {
+  const { f, paths, my, login } = await cli();
+  await login();
+  const receipt = "vtr_" + "a".repeat(64);
+  CredentialStore.open(paths.credentialsFile).putMcpGuestReceipt(f.parent.origin, "task-1", receipt);
+  const result = await my(["receipt", "forget", "--task", "task-1", "--json"], { json: true });
+  expect(result.code).toBe(0);
+  expect(JSON.parse(result.stdout)).toEqual({ origin: f.parent.origin, taskId: "task-1", localReceiptForgotten: true });
+  expect(CredentialStore.open(paths.credentialsFile).getMcpGuestReceipt(f.parent.origin, "task-1")).toBeNull();
+});
+
+test("personal account listing works for the signed-in identity", async () => {
+  const { my, login } = await cli();
+  await login();
+  const result = await my(["accounts", "list", "--json"], { json: true });
+  expect(result.code).toBe(0);
+  const rows = JSON.parse(result.stdout) as Array<{ provider: string; state: string }>;
+  expect(rows.map(row => row.provider).sort()).toEqual(["a1", "dws", "github"]);
+  expect(rows.every(row => row.state === "not_connected")).toBe(true);
+});
+
 test("agent inspect and configure bind existing MCP/continuous resources through the MCP contract", async () => {
   const { f, my, login, agent } = await cli();
   await login();
@@ -812,8 +858,9 @@ test("agent inspect and configure bind existing MCP/continuous resources through
   const skillRoot = mkdtempSync(join(realpathSync(tmpdir()), "voxloom-agent-skill-"));
   cleanups.push(() => rmSync(skillRoot, { recursive: true, force: true }));
   writeFileSync(join(skillRoot, "SKILL.md"), "---\nname: config-helper\ndescription: Test helper\n---\nUse the test helper.\n");
-  const installed = await f.call(f.alice, `/agents/${created.agentId}/skills`, "POST", { source: skillRoot });
-  expect(installed.status).toBe(201);
+  expect((await my(["skill-library", "install", skillRoot, "--json"], { json: true })).code).toBe(0);
+  const installed = await my(["agent", "skill", "install", "--agent", created.agentId, "--name", "config-helper", "--json"], { json: true });
+  expect(installed.code, installed.stderr).toBe(0);
   const skillList = await my(["agent", "skills", "--agent", created.agentId, "--json"], { json: true });
   expect(JSON.parse(skillList.stdout)).toMatchObject({ installed: [{ name: "config-helper" }], selected: [] });
   const emptyKnowledge = await my(["knowledge", "list", "--json"], { json: true });

@@ -61,9 +61,12 @@ voxloom my agent show --agent AGENT_ID --json
 voxloom my agent update --agent AGENT_ID --ability "Reviews changes" --json
 voxloom my agent inspect --agent AGENT_ID --json
 voxloom my agent skills --agent AGENT_ID --json
+voxloom my agent skill install --agent AGENT_ID --name SKILL_NAME [--force] --json
 voxloom my knowledge list --json
 voxloom my mcp list --json
 voxloom my skill-library list --json
+voxloom my accounts list|authorize --provider a1|dws|github|check --provider ...|revoke --provider ... --json
+voxloom my receipt forget --task TASK_ID --json
 voxloom my agent configure --agent AGENT_ID \
   --knowledge KB_REF[,KB_REF...] \
   --mcp-server SERVER_ID[,SERVER_ID...] \
@@ -92,6 +95,31 @@ Resource changes are revisioned; read first, preview/ack when the tool asks,
 and never acknowledge a widening change on the person's behalf. This release
 attaches **existing** knowledge bases only; it does not create, import, or index
 a knowledge base.
+
+MCP servers can be added remotely with bearer authentication, write capability,
+or an explicitly trusted intranet endpoint:
+
+```bash
+voxloom my mcp add --id private --label Private --url https://mcp.internal.example/mcp \
+  --auth bearer --bearer-stdin
+voxloom my mcp add --id local --label Local --url http://10.0.0.8/mcp \
+  --allow-private --ack private
+voxloom my mcp add --id writable --label Writable --url https://mcp.example/mcp \
+  --allow-write --ack write
+```
+
+Secrets come only from stdin or a file (`--bearer-stdin` / `--bearer-file`),
+never argv or output. Read-only is the default; write capability needs
+`--ack write`; private/loopback endpoints need `--allow-private --ack private`.
+Bearer tokens are refused over plaintext non-loopback HTTP. OAuth server-side
+setup is not yet exposed through this remote command; use the local host
+Console/CLI for an OAuth-only server. One active personal identity per service
+origin remains the profile limit.
+
+`accounts` manages the signed-in person's a1/DWS/GitHub work-account links;
+`authorize` prints the official URL/device code, and `check` confirms completion.
+`receipt forget` removes only the local anonymous task receipt; the server-side
+guest capability remains until its session expires or is cleared.
 
 Publishing is optional and is an explicit sharing decision:
 

@@ -2231,6 +2231,14 @@ async function routeRequest(
     // Raw definition on purpose: the Console editor reads workspaceStatus from the list record.
     return jsonResponse(200, await admin.applyAgentSkills(decodeURIComponent(agentSkillApply[1]!), body as AgentSkillApplyInput, request.signal));
   }
+  const agentSkillFromLibrary = path.match(/^\/api\/admin\/v1\/agents\/([^/]+)\/skills\/from-library$/u);
+  if (agentSkillFromLibrary !== null && request.method === "POST") {
+    const body = z.object({
+      name: z.string().min(1).max(128),
+      force: z.boolean().default(false),
+    }).strict().parse(await requestBody(request));
+    return jsonResponse(201, { installed: publicAgentSkill(admin.installAgentSkillFromLibrary(decodeURIComponent(agentSkillFromLibrary[1]!), body.name, { force: body.force })) });
+  }
   const agentSkills = path.match(/^\/api\/admin\/v1\/agents\/([^/]+)\/skills$/u);
   if (agentSkills !== null) {
     const agentId = decodeURIComponent(agentSkills[1]!);

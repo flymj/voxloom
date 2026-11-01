@@ -1457,23 +1457,44 @@ export class PersonalToolsService implements PersonalHttpService {
   }
 
   /** Add one unauthenticated, read-only streamable-HTTP MCP server in the caller's own scope. */
-  addMcpServer(userId: string, input: { serverId: string; label: string; url: string }): void {
+  addMcpServer(userId: string, input: {
+    serverId: string; label: string; url: string;
+    auth?: "none" | "bearer" | undefined; bearerToken?: string | undefined; readOnly?: boolean | undefined;
+    allowPrivate?: boolean | undefined; ack?: string[] | undefined;
+  }): void {
     guarded(() => this.#store.accounts(userId));
     const paths = this.#execution?.paths ?? null;
     if (paths === null) throw new PersonalControlError("UNAVAILABLE", "MCP configuration is unavailable.");
     let url: URL;
     try { url = new URL(input.url); } catch { throw new PersonalControlError("INVALID_INPUT", "MCP server URL is invalid."); }
     const host = url.hostname.toLowerCase();
-    const privateHost = host === "localhost" || host.endsWith(".localhost") || host === "0.0.0.0" || host === "[::1]" || host === "::1"
-      || /^127\./u.test(host) || /^10\./u.test(host) || /^192\.168\./u.test(host) || /^169\.254\./u.test(host)
+    const loopback = host === "localhost" || host.endsWith(".localhost") || host === "0.0.0.0" || host === "[::1]" || host === "::1" || /^127\./u.test(host);
+    const privateHost = loopback || /^10\./u.test(host) || /^192\.168\./u.test(host) || /^169\.254\./u.test(host)
       || /^172\.(?:1[6-9]|2\d|3[01])\./u.test(host) || /^(?:fc|fd|fe80)[0-9a-f:]*$/u.test(host);
-    if (url.protocol !== "https:" || privateHost || url.username !== "" || url.password !== "" || url.hash !== "") {
-      throw new PersonalControlError("INVALID_INPUT", "Remote MCP servers require a public https URL without credentials or a fragment.");
+    if (url.username !== "" || url.password !== "" || url.hash !== "") {
+      throw new PersonalControlError("INVALID_INPUT", "MCP server URL must not contain credentials or a fragment.");
+    }
+    const acks = input.ack ?? [];
+    const allowPrivate = input.allowPrivate === true;
+    if (privateHost && !allowPrivate) throw new PersonalControlError("INVALID_INPUT", "Private or loopback MCP hosts need --allow-private and an explicit private acknowledgement.");
+    if (allowPrivate && !acks.includes("private")) throw new PersonalControlError("INVALID_INPUT", "Adding a private MCP host requires --ack private.");
+    if (url.protocol !== "https:" && !(url.protocol === "http:" && privateHost && allowPrivate)) {
+      throw new PersonalControlError("INVALID_INPUT", "Remote MCP servers require public https, or an explicitly allowed private endpoint.");
+    }
+    const readOnly = input.readOnly !== false;
+    if (!readOnly && !acks.includes("write")) throw new PersonalControlError("INVALID_INPUT", "Write-capable MCP servers require --ack write.");
+    const auth = input.auth ?? "none";
+    if (auth === "bearer" && (input.bearerToken === undefined || input.bearerToken.trim() === "")) {
+      throw new PersonalControlError("INVALID_INPUT", "Bearer authentication requires a token.");
+    }
+    if (auth === "bearer" && url.protocol !== "https:" && !loopback) {
+      throw new PersonalControlError("INVALID_INPUT", "Bearer tokens may only be sent to https endpoints (or a loopback endpoint).");
     }
     const tenant = prepareAccountTenant(paths, userId).paths;
     try {
       addScopedMcpServer(tenant, CredentialStore.open(tenant.credentialsFile), {
-        serverId: input.serverId, label: input.label, url: input.url, auth: { kind: "none" }, readOnly: true,
+        serverId: input.serverId, label: input.label, url: input.url, auth: { kind: auth }, readOnly,
+        ...(input.bearerToken === undefined ? {} : { bearerToken: input.bearerToken }),
       });
     } catch (error) {
       const message = error instanceof Error ? error.message : "MCP server could not be added.";

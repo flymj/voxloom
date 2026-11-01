@@ -243,8 +243,11 @@ const HELP = `Usage:
   voxloom my register --server URL --username USER [--display-name NAME] [--password-stdin]  # same registration flow under "my"
   voxloom my discover [--server URL] [--query TEXT] [--json]  # one callable directory from the MCP bridge: @username:Agent handle, stable ref, service origin, entry audience and callable facts
   voxloom my knowledge list [--server URL] [--json]  # knowledge sources and queryable KB refs visible to the signed-in account
+  voxloom my accounts list|authorize --provider a1|dws|github|check --provider ...|revoke --provider ... [--server URL] [--json]  # personal work-account connections for this signed-in identity
+  voxloom my receipt forget --task ID [--server URL] [--json]  # forget one local anonymous task receipt; the server-side guest capability remains until expiry/clear
   voxloom my agent inspect --agent ID [--json]  # owner-only definition: model source, KB/MCP/skills, continuousTask and published entry
   voxloom my agent skills --agent ID [--json]  # installed skills and the current selection for this Agent (the account skill library is separate)
+  voxloom my agent skill install --agent ID --name NAME [--force] [--json]  # copy one account-library skill onto this Agent; select it with my agent configure --skill
   voxloom my agent configure --agent ID [--knowledge KB[,KB...]|none] [--mcp-server ID[,ID...]|none] [--skill NAME[,NAME...]|none] [--continuous-task true|false] [--dry-run] [--ack KEY ...] [--expected-revision N] [--json]  # same MCP update_agent rules: preview or exit 3 until the owner acknowledges widening keys
   voxloom mcp serve [--server URL] [--account ID]  # stdio bridge; rechecks the bound profile on every request, never starts local VoxLoom; explicit VOXLOOM_MCP_TOKEN requires matching VOXLOOM_MCP_ORIGIN and cannot combine with --account
   voxloom mcp serve --server URL --anonymous  # discovery only, no profile/env identity fallback; conflicts with --account or an explicit token

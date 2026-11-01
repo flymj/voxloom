@@ -715,6 +715,17 @@ export class CredentialStore {
     catch { return null; }
   }
 
+  /** Forget one local task receipt. The server-side guest capability is unaffected. */
+  deleteMcpGuestReceipt(origin: string, taskId: string): void {
+    const key = mcpGuestReceiptRef(origin, taskId);
+    withCredentialLock(this.path, () => {
+      const document = this.read();
+      if (!(key in document.values)) return;
+      delete document.values[key];
+      this.writeDocument(document);
+    });
+  }
+
   /** Forget every task receipt for one origin after its guest capability is cleared. */
   deleteMcpGuestReceipts(origin: string): void {
     if (origin.trim() === "" || origin.length > 512) throw new Error("mcp guest receipt origin is invalid");

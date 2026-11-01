@@ -310,6 +310,13 @@ export async function executeInboundTool(name: string, args: Record<string, unkn
         // Never default an approval: an omitted decision is not consent.
         const decision = requireString(args.decision, "decision", 1, 16);
         if (decision !== "approve" && decision !== "reject") throw new McpToolError("invalid_arguments", "decision must be approve or reject.");
+        // An MCP host may decide a task's operation approval, but never the Agent's own configuration proposal or a
+        // write-tier MCP confirmation: those require the person's own host/Console decision.
+        const task = await service.task(principal.userId, taskId);
+        const hostOnly = [...(task.selfApprovals ?? []), ...(task.mcpApprovals ?? [])].some(item => item.approvalId === approvalId);
+        if (hostOnly) {
+          return toolError("confirmation_required", "This approval must be decided by the person in the host; an Agent cannot approve its own configuration or a write-tier MCP call.");
+        }
         return ok(taskPayload(await service.decideApproval(principal.userId, taskId, approvalId, expectedRevision, decision)));
       }
       case "control_loop": {
