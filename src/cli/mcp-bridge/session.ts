@@ -8,6 +8,8 @@ import { canonicalBridgeServer } from "./stdio.ts";
 export interface McpSession {
   /** Personal access token with the `mcp` scope. Never printed. */
   token: string;
+  /** Server-side token id, so logout can revoke it instead of waiting for expiry. */
+  tokenId?: string;
   accountId?: string;
   expiresAt?: number;
 }
@@ -17,12 +19,14 @@ const TOKEN = /^vlu_[A-Za-z0-9_-]{43}$/u;
 function parse(value: string | null): McpSession | null {
   if (value === null) return null;
   try {
-    const parsed = JSON.parse(value) as { token?: unknown; accountId?: unknown; expiresAt?: unknown };
+    const parsed = JSON.parse(value) as { token?: unknown; tokenId?: unknown; accountId?: unknown; expiresAt?: unknown };
     if (typeof parsed.token !== "string" || !TOKEN.test(parsed.token)) return null;
+    if (parsed.tokenId !== undefined && (typeof parsed.tokenId !== "string" || parsed.tokenId === "" || parsed.tokenId.length > 128)) return null;
     if (parsed.accountId !== undefined && (typeof parsed.accountId !== "string" || parsed.accountId === "" || parsed.accountId.length > 128)) return null;
     if (parsed.expiresAt !== undefined && (typeof parsed.expiresAt !== "number" || !Number.isFinite(parsed.expiresAt) || parsed.expiresAt <= 0)) return null;
     return {
       token: parsed.token,
+      ...(parsed.tokenId === undefined ? {} : { tokenId: parsed.tokenId }),
       ...(parsed.accountId === undefined ? {} : { accountId: parsed.accountId }),
       ...(parsed.expiresAt === undefined ? {} : { expiresAt: parsed.expiresAt }),
     };
@@ -39,7 +43,12 @@ export function writeMcpSession(paths: VoxLoomPaths, server: string, session: Mc
   if (!TOKEN.test(session.token)) throw new Error("the MCP credential is invalid");
   if (session.accountId !== undefined && (session.accountId === "" || session.accountId.length > 128)) throw new Error("the MCP account is invalid");
   if (session.expiresAt !== undefined && (!Number.isFinite(session.expiresAt) || session.expiresAt <= 0)) throw new Error("the MCP expiry is invalid");
-  store(paths).putMcpSession(origin, JSON.stringify({ token: session.token, ...(session.accountId === undefined ? {} : { accountId: session.accountId }), ...(session.expiresAt === undefined ? {} : { expiresAt: session.expiresAt }) }));
+  store(paths).putMcpSession(origin, JSON.stringify({
+    token: session.token,
+    ...(session.tokenId === undefined ? {} : { tokenId: session.tokenId }),
+    ...(session.accountId === undefined ? {} : { accountId: session.accountId }),
+    ...(session.expiresAt === undefined ? {} : { expiresAt: session.expiresAt }),
+  }));
 }
 
 export function readMcpSession(paths: VoxLoomPaths, server: string): McpSession | null {

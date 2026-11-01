@@ -187,6 +187,15 @@ async function logout(args: string[], context: MyContext): Promise<CliResult> {
       return { code: 1, stdout: "", stderr: `注销未完成，凭据已保留：${reason}` };
     }
   }
+  // Logout also retires the shared MCP credential: revoke it server-side when its id is known, then remove it locally.
+  try {
+    const { readMcpSession, deleteMcpSession } = await import("../mcp-bridge/session.ts");
+    const mcp = readMcpSession(context.paths, session.origin);
+    if (mcp?.tokenId !== undefined) {
+      await new MyClient(session, context.fetch).request("DELETE", `/api/auth/v1/tokens/${encodeURIComponent(mcp.tokenId)}`).catch(() => undefined);
+    }
+    deleteMcpSession(context.paths, session.origin);
+  } catch { /* local session deletion below still logs the person out */ }
   deleteSession(context.paths, session.origin);
   return success(context.json ? { loggedOut: true, origin: session.origin } : `已注销 ${session.username} @ ${session.origin}`, context.json);
 }

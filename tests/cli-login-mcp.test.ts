@@ -42,8 +42,22 @@ test("voxloom login stores the session and the MCP credential in one profile", a
   });
   expect(result.code).toBe(0);
   expect(seen).toEqual(["/api/auth/v1/login", "/api/auth/v1/me", "/api/auth/v1/tokens"]);
-  expect(readMcpSession(p, ORIGIN)).toMatchObject({ token: MCP_TOKEN, accountId: "user-1" });
+  expect(readMcpSession(p, ORIGIN)).toMatchObject({ token: MCP_TOKEN, tokenId: "t1", accountId: "user-1" });
   expect(result.stdout + result.stderr).not.toContain(MCP_TOKEN);
+
+  // Logout revokes the server-side MCP token by id and removes the shared profile.
+  const revoked: string[] = [];
+  const logoutFetch = async (input: string, init: RequestInit) => {
+    const path = new URL(input).pathname;
+    if (path === "/api/auth/v1/logout") return new Response(null, { status: 204 });
+    if (path.startsWith("/api/auth/v1/tokens/")) { revoked.push(path); return new Response(null, { status: 204 }); }
+    return Response.json({ code: "not_found" }, { status: 404 });
+  };
+  const { runMy } = await import("../src/cli/my/commands.ts");
+  const loggedOut = await runMy(["logout", "--server", ORIGIN], { paths: p, json: true, fetch: logoutFetch as never });
+  expect(loggedOut.code).toBe(0);
+  expect(revoked).toEqual(["/api/auth/v1/tokens/t1"]);
+  expect(readMcpSession(p, ORIGIN)).toBeNull();
 });
 
 test("voxloom mcp serve forwards with the saved profile and never prints it", async () => {

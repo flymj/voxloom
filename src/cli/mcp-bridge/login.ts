@@ -8,6 +8,7 @@ const TOKEN = /^vlu_[A-Za-z0-9_-]{43}$/u;
 
 interface Issued {
   token?: unknown;
+  tokenId?: unknown;
   accountId?: unknown;
   expiresAt?: unknown;
 }
@@ -32,7 +33,14 @@ export async function establishMcpSession(client: MyClient, paths: VoxLoomPaths,
     ? issued.expiresAt : undefined;
   const accountId = typeof issued.accountId === "string" && issued.accountId !== "" && issued.accountId.length <= 128
     ? issued.accountId : undefined;
-  const session: McpSession = { token: issued.token, ...(accountId === undefined ? {} : { accountId }), ...(expiresAt === undefined ? {} : { expiresAt }) };
+  const tokenId = typeof issued.tokenId === "string" && issued.tokenId !== "" && issued.tokenId.length <= 128
+    ? issued.tokenId : undefined;
+  const session: McpSession = {
+    token: issued.token,
+    ...(tokenId === undefined ? {} : { tokenId }),
+    ...(accountId === undefined ? {} : { accountId }),
+    ...(expiresAt === undefined ? {} : { expiresAt }),
+  };
   writeMcpSession(paths, origin, session);
   return session;
 }

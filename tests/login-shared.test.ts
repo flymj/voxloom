@@ -34,7 +34,7 @@ test("login issues the personal MCP credential with the existing cookie and stor
     return Response.json({ token: TOKEN, tokenId: "t1", accountId: "user-1", scope: "mcp", expiresAt: 9_999_999_999_999 }, { status: 201 });
   };
   const session = await establishMcpSession(client(fetchImpl), p, ORIGIN);
-  expect(session).toMatchObject({ token: TOKEN, accountId: "user-1", expiresAt: 9_999_999_999_999 });
+  expect(session).toMatchObject({ token: TOKEN, tokenId: "t1", accountId: "user-1", expiresAt: 9_999_999_999_999 });
   expect(calls).toEqual([{ method: "POST", url: "/api/auth/v1/tokens", body: { scope: "mcp" }, cookie: `voxloom_session=${"c".repeat(43)}`, origin: ORIGIN }]);
   expect(readMcpSession(p, ORIGIN)).toMatchObject({ token: TOKEN, accountId: "user-1" });
 });
