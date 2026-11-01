@@ -1,5 +1,6 @@
 import { removeAccountTestRoot } from "./helpers/plugin-account.ts";
 import { afterEach, expect, spyOn, test } from "bun:test";
+import { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
@@ -82,7 +83,14 @@ function tree(path: string): string {
   const walk = (directory: string) => {
     for (const entry of readdirSync(directory, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
       hash.update(entry.name);
-      if (entry.isDirectory()) walk(join(directory, entry.name)); else hash.update(readFileSync(join(directory, entry.name)));
+      if (entry.isDirectory()) walk(join(directory, entry.name));
+      else if (entry.name.endsWith(".sqlite-shm")) {
+        // SQLite reader marks/locks change during reads and background Console
+        // polling. Preserve the file-set assertion and compare the complete
+        // corresponding database image instead of volatile coordination bytes.
+        const database = new Database(join(directory, entry.name.slice(0, -4)), { readonly: true, create: false });
+        try { hash.update(database.serialize()); } finally { database.close(); }
+      } else hash.update(readFileSync(join(directory, entry.name)));
     }
   };
   walk(path);

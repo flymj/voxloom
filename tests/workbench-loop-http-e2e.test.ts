@@ -1,4 +1,4 @@
-import { expect, test } from 'bun:test';
+import { expect, spyOn, test } from 'bun:test';
 import { mkdtempSync, realpathSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -11,9 +11,13 @@ import { workbenchConversationId } from '../src/channels/workbench/model.ts';
 import { AppHost } from '../src/app.ts';
 import { startAdminConsole } from '../src/admin/console-server.ts';
 import { removeBuiltinFixture } from './helpers/plugin-builtins.ts';
+import { LoopScheduler } from '../src/loops/scheduler.ts';
 
 test('real Workbench HTTP and Console coordinate loop lifecycle and recheck shared membership', async () => {
   const root=realpathSync(mkdtempSync(join(tmpdir(),'workbench-loop-http-'))),paths=resolvePaths(root),registry=Registry.open(paths.registryDb),accounts=registry.accounts();
+  // This exercises HTTP controls and their exact CAS revisions, not cycle
+  // execution. A background tick may legitimately revise a waiting loop.
+  const schedulerStart=spyOn(LoopScheduler.prototype,'start').mockImplementation(()=>{});
   let app:AppHost|null=null,consoleHost:Awaited<ReturnType<typeof startAdminConsole>>|null=null;
   try {
     const owner=await accounts.register({username:'owner',password:'Password-123456'}),member=await accounts.register({username:'member',password:'Password-123456'}),other=await accounts.register({username:'other',password:'Password-123456'});
@@ -45,5 +49,5 @@ test('real Workbench HTTP and Console coordinate loop lifecycle and recheck shar
     expect((await call(member,sharedPath)).status).toBe(404);
     expect((await call(member,`${sharedPath}/${sharedCreated.body.loop.loopId}/stop`,'POST',{expectedRevision:sharedCreated.body.loop.revision})).status).toBe(404);
     accounts.logout(owner.sessionToken);expect((await call(owner,path)).status).toBe(401);
-  } finally {await app?.close();await consoleHost?.stop();registry.close();removeBuiltinFixture(root);}
+  } finally {try {await app?.close();await consoleHost?.stop();registry.close();removeBuiltinFixture(root);} finally {schedulerStart.mockRestore();}}
 }, 30000);

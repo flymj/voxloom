@@ -267,10 +267,14 @@ test("the initiator's confirmation is handled while the run is still blocked on 
 test("a cancel fails the held call", async () => {
   const h = setup();
   h.f.registry.acceptEvent(h.event("msg-1", "提交订单"));
-  const first = h.dispatcher.tick(later());
+  // Both fixture events have receivedAt=1. Hold the logical dispatcher clock
+  // while waiting for approval; wall-clock CPU contention must not expire the
+  // fixture's 100ms inbox lease and dispatch the held request a second time.
+  const now = later();
+  const first = h.dispatcher.tick(now);
   await until(() => h.prompts.length === 1);
   h.f.registry.acceptEvent(h.event("msg-2", `@机器人 取消 ${codeOf(h.prompts[0]!)}`));
-  await h.dispatcher.tick(later());
+  await h.dispatcher.tick(now);
   await first;
   expect(h.outcomes).toEqual(["rejected"]);
   expect(sentTexts(h)).toContain("已取消该写操作。");
