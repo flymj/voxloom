@@ -6,7 +6,12 @@ export const MCP_INBOUND_SERVER_VERSION = "1.0.0";
 export const MCP_INBOUND_PATH = "/api/mcp/v1";
 export const MCP_MAX_REQUEST_BYTES = 1024 * 1024;
 
-export interface McpPrincipal { userId: string; displayName: string }
+export interface McpPrincipal {
+  userId: string;
+  displayName: string;
+  /** No personal token: read-only discovery of published Agents; every stateful operation requires authentication. */
+  anonymous?: true;
+}
 
 /** A tool call's business outcome. `isError` maps to MCP `isError`; credentials and paths never enter a payload. */
 export interface ToolOutcome { isError: boolean; payload: unknown }

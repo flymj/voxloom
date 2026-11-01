@@ -15,10 +15,11 @@ export interface InboundToolContext {
     get(userId: string, ref: { ownerAccountId: string; agentId: string }): PersonalAgentView | null;
     publicList?(userId: string): PersonalAgentView[];
     getPublic?(ref: { ownerAccountId: string; agentId: string }): PersonalAgentView | null;
+    discoverPublic?(): PersonalAgentView[];
   };
   service: PersonalToolsService;
-  /** The principal's own settings (tenant scope), used for read-only knowledge/MCP listings. */
-  settingsPaths: VoxLoomPaths;
+  /** The principal's own settings (tenant scope), used for read-only knowledge/MCP listings. Absent for anonymous discovery. */
+  settingsPaths?: VoxLoomPaths;
 }
 
 /** Maps service control errors to the stable codes the MCP contract promises. */
@@ -41,12 +42,17 @@ function serverInfo(context: InboundToolContext): unknown {
     server: { name: "voxloom-inbound-mcp", version: "1.0.0" },
     protocolVersion: "2024-11-05",
     principal: { userId: context.principal.userId, displayName: context.principal.displayName },
-    capabilities: {
-      agents: { list: true, get: true, create: true, update: true, delete: true },
-      tasks: { submit: true, get: true, list: true, events: true, reply: true, cancel: true, approve: true },
-      knowledgeBases: { list: true },
-      mcpServers: { list: true },
-    },
+    capabilities: context.principal.anonymous === true
+      ? {
+        agents: { list: true, get: true, create: false, update: false, delete: false },
+        tasks: { submit: false, get: false, list: false, events: false, reply: false, cancel: false, approve: false },
+        knowledgeBases: { list: false }, mcpServers: { list: false },
+      }
+      : {
+        agents: { list: true, get: true, create: true, update: true, delete: true },
+        tasks: { submit: true, get: true, list: true, events: true, reply: true, cancel: true, approve: true },
+        knowledgeBases: { list: true }, mcpServers: { list: true },
+      },
     instructions: "VoxLoom manages reusable Agents and their isolated task runs. Tool failures carry a stable `code`; revisions must be read before reply/update/approve and are never retried for you.",
   };
 }
@@ -55,9 +61,17 @@ function serverInfo(context: InboundToolContext): unknown {
 export async function executeInboundTool(name: string, args: Record<string, unknown>, context: InboundToolContext): Promise<ToolOutcome> {
   const { principal, service } = context;
   try {
+    // An unauthenticated caller may discover published Agents; every other operation needs a personal token.
+    if (principal.anonymous === true && !["server_info", "list_agents", "get_agent"].includes(name)) {
+      return toolError("auth_required", "This operation needs a personal mcp-scoped token. Run `voxloom login` and connect with that profile.");
+    }
     switch (name) {
       case "server_info": return ok(serverInfo(context));
       case "list_agents": {
+        if (principal.anonymous === true) {
+          const published = context.agents.discoverPublic?.() ?? [];
+          return ok({ agents: published.map(view => agentPayload(view, "", { submitTask: false, reason: "anonymous_execution_required" })) });
+        }
         const usable = context.agents.list(principal.userId);
         const publicOnly = context.agents.publicList?.(principal.userId) ?? [];
         return ok({ agents: [
@@ -69,6 +83,11 @@ export async function executeInboundTool(name: string, args: Record<string, unkn
       case "get_agent": {
         const ref = parseAgentRef(args.ref);
         if (ref === null) throw new McpToolError("invalid_arguments", "ref must be `<ownerAccountId>/<agentId>`.");
+        if (principal.anonymous === true) {
+          const published = context.agents.getPublic?.(ref) ?? null;
+          if (published !== null) return ok(agentPayload(published, "", { submitTask: false, reason: "anonymous_execution_required" }));
+          return toolError("not_found", "Agent not found or not published.");
+        }
         const view = context.agents.get(principal.userId, ref);
         if (view !== null) return ok(agentPayload(view, principal.userId));
         const published = context.agents.getPublic?.(ref) ?? null;
@@ -132,12 +151,14 @@ export async function executeInboundTool(name: string, args: Record<string, unkn
         return ok(taskPayload(await service.decideApproval(principal.userId, taskId, approvalId, expectedRevision, decision)));
       }
       case "list_knowledge_bases": {
+        if (context.settingsPaths === undefined) return toolError("auth_required", "Knowledge bases require a personal mcp-scoped token.");
         const sources = readSettings(context.settingsPaths).mcpServers
           .filter(server => server.profile === "knowloom")
           .map(server => ({ sourceId: server.serverId, label: server.label }));
         return ok({ sources });
       }
       case "list_mcp_servers": {
+        if (context.settingsPaths === undefined) return toolError("auth_required", "MCP servers require a personal mcp-scoped token.");
         const servers = readSettings(context.settingsPaths).mcpServers
           .filter(server => server.profile !== "knowloom")
           .map(server => ({ serverId: server.serverId, label: server.label, readOnly: server.readOnly }));

@@ -1431,7 +1431,12 @@ export async function startAdminConsole(options: {
       };
       accountContext.mcpInbound = new McpInboundHttp({
         authenticate: (request): McpAuthResult => {
-          const bearer = /^Bearer (vlu_[A-Za-z0-9_-]{43})$/u.exec(request.headers.get("authorization") ?? "")?.[1];
+          const authorization = request.headers.get("authorization");
+          // No credential means anonymous discovery only. An explicitly supplied invalid bearer is an error, not a fallback.
+          if (authorization === null) {
+            return { ok: true, principal: { userId: "", displayName: "anonymous", anonymous: true } };
+          }
+          const bearer = /^Bearer (vlu_[A-Za-z0-9_-]{43})$/u.exec(authorization)?.[1];
           // Only the bearer is a credential: a cookie session, even a valid one, never authenticates MCP.
           const user = bearer === undefined ? null : registry.accounts().getMcpAccessToken(bearer, origin);
           return user === null
@@ -1441,9 +1446,11 @@ export async function startAdminConsole(options: {
         execute: async (principal, name, args) => {
           if (TENANT_AGENT_TOOLS.has(name)) return await directTenantWrite(principal, name, args);
           return await executeInboundTool(name, args, {
-            principal, service, settingsPaths: prepareAccountTenant(options.paths, principal.userId).paths,
+            principal, service,
+            ...(principal.anonymous === true ? {} : { settingsPaths: prepareAccountTenant(options.paths, principal.userId).paths }),
             agents: { list: id => resolver.list(id), get: (id, ref) => resolver.get(id, ref),
-              publicList: id => resolver.publicList(id), getPublic: ref => resolver.getPublic(ref) },
+              publicList: id => resolver.publicList(id), getPublic: ref => resolver.getPublic(ref),
+              discoverPublic: () => resolver.discoverPublic() },
           });
         },
         ...(accountContext.workers === null ? {} : {

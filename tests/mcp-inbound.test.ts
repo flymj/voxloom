@@ -140,7 +140,8 @@ test("MCP endpoint rejects missing/chat tokens and serves initialize, notificati
   const chatToken = (await chat.json() as { token: string }).token;
 
   const anonymous = await f.rpc(null, "tools/list", {});
-  expect(anonymous.status).toBe(401);
+  expect(anonymous.status).toBe(200);
+  expect(anonymous.body.result.tools.map((tool: { name: string }) => tool.name)).toContain("list_agents");
   const wrongScope = await f.rpc(chatToken, "tools/list", {});
   expect(wrongScope.status).toBe(401);
 
@@ -341,6 +342,22 @@ test("update_agent publishes the Agent and delete_agent removes it with a revisi
   const deleted = await f.call(token, "delete_agent", { ref: created.payload.ref, expectedRevision: 3 });
   expect(deleted.payload).toEqual({ deleted: true, agentId: created.payload.agentId, ref: created.payload.ref });
   expect((await f.call(token, "get_agent", { ref: created.payload.ref })).payload.code).toBe("not_found");
+});
+
+test("no token discovers published Agents but cannot submit work", async () => {
+  const f = await fixture();
+  const aliceToken = await f.mcpToken(f.alice);
+  const created = await f.call(aliceToken, "create_agent", { name: "匿名可见" });
+  await f.call(aliceToken, "update_agent", { ref: created.payload.ref, expectedRevision: 1, access: "public" });
+  const listed = await f.rpc(null, "tools/call", { name: "list_agents", arguments: {} });
+  expect(listed.status).toBe(200);
+  const payload = JSON.parse(listed.body.result.content[0].text);
+  expect(payload.agents).toContainEqual(expect.objectContaining({
+    ref: created.payload.ref, callable: expect.objectContaining({ submitTask: false, reason: "anonymous_execution_required" }),
+  }));
+  const denied = await f.rpc(null, "tools/call", { name: "submit_task", arguments: { agent: created.payload.ref, input: "x", idempotencyKey: randomUUID() } });
+  const errorPayload = JSON.parse(denied.body.result.content[0].text);
+  expect(errorPayload.code).toBe("auth_required");
 });
 
 test("a published Agent is discoverable by another account but stays non-callable without a grant", async () => {

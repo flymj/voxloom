@@ -53,6 +53,13 @@ export class PersonalAgentResolver {
       .map(view);
   }
 
+  /** Every enabled account's published Agent, for unauthenticated discovery; never an invocation grant. */
+  discoverPublic(): PersonalAgentView[] {
+    return this.catalog.rows()
+      .filter(row => row.enabled && row.kind === "local" && row.pzoneAccess === "public")
+      .map(view);
+  }
+
   /** A public Agent summary by stable ref, discoverable without a grant but not thereby callable. */
   getPublic(ref: AgentGrantRef): PersonalAgentView | null {
     const row = this.catalog.get(ref);
