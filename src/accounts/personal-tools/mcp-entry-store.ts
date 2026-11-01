@@ -16,11 +16,16 @@ const capability = z.object({
 }).strict();
 
 const knowledgeRef = z.string().trim().min(1).max(512);
+const anonymousBudget = z.object({
+  perHour: z.number().int().min(1).max(1000).default(20),
+  perDay: z.number().int().min(1).max(10_000).default(200),
+}).strict().default({ perHour: 20, perDay: 200 });
 export const mcpEntryInputSchema = z.object({
   agentId: z.string().uuid(),
   agentRevision: z.number().int().positive(),
   audience: z.enum(["granted", "registered", "public"]),
   anonymousExecution: z.boolean().default(false),
+  anonymousBudget,
   capabilities: capability,
   /** KB refs the publisher explicitly shares with the Agent's entry; must match the Agent's own KB references. */
   knowledge: z.array(knowledgeRef).max(64).default([]),
@@ -30,7 +35,7 @@ export type McpEntryDeclaration = z.output<typeof mcpEntryInputSchema>;
 export const mcpEntryViewSchema = z.object({
   entryId: z.string().uuid(), ownerAccountId: z.string().uuid(), agentId: z.string().uuid(),
   agentRevision: z.number().int().positive(), audience: z.enum(["granted", "registered", "public"]),
-  anonymousExecution: z.boolean(), capabilities: capability, knowledge: z.array(knowledgeRef).max(64),
+  anonymousExecution: z.boolean(), anonymousBudget, capabilities: capability, knowledge: z.array(knowledgeRef).max(64),
   fingerprint: z.string().regex(/^[a-f0-9]{64}$/u),
   revision: z.number().int().positive(), enabled: z.boolean(), createdAt: z.number().int(), updatedAt: z.number().int(),
 }).strict();
@@ -45,6 +50,8 @@ export interface McpEntryView {
   agentRevision: number;
   audience: "granted" | "registered" | "public";
   anonymousExecution: boolean;
+  /** Publisher-declared guest budget; task counts are aggregate per entry, not per IP or guest handle. */
+  anonymousBudget: { perHour: number; perDay: number };
   capabilities: McpEntryCapabilities;
   /** KB refs shared with this entry, in publication order. */
   knowledge: string[];
@@ -57,7 +64,7 @@ export interface McpEntryView {
 
 interface Row {
   entry_id: string; owner_account_id: string; agent_id: string; agent_revision: number;
-  audience: "granted" | "registered" | "public"; anonymous_execution: number;
+  audience: "granted" | "registered" | "public"; anonymous_execution: number; budget_json: string;
   capabilities_json: string; knowledge_json: string; fingerprint: string; revision: number; enabled: number;
   created_at: number; updated_at: number;
 }
@@ -70,6 +77,7 @@ CREATE TABLE IF NOT EXISTS personal_mcp_entries (
   agent_revision INTEGER NOT NULL CHECK(agent_revision BETWEEN 1 AND 9007199254740991),
   audience TEXT NOT NULL CHECK(audience IN ('granted','registered','public')),
   anonymous_execution INTEGER NOT NULL DEFAULT 0 CHECK(anonymous_execution IN (0,1)),
+  budget_json TEXT NOT NULL DEFAULT '{"perHour":20,"perDay":200}' CHECK(json_valid(budget_json)),
   capabilities_json TEXT NOT NULL CHECK(json_valid(capabilities_json)),
   knowledge_json TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(knowledge_json)),
   fingerprint TEXT NOT NULL,
@@ -128,6 +136,7 @@ export function mcpEntryFingerprint(value: Omit<McpEntryView, "fingerprint" | "e
   return createHash("sha256").update(canonical({
     ownerAccountId: value.ownerAccountId, agentId: value.agentId, agentRevision: value.agentRevision,
     audience: value.audience, anonymousExecution: value.anonymousExecution,
+    anonymousBudget: value.anonymousBudget,
     knowledge: [...value.knowledge].sort(),
     capabilities: {
       plugins: [...value.capabilities.plugins].sort((a, b) => a.pluginId.localeCompare(b.pluginId)),
@@ -141,7 +150,9 @@ function view(row: Row): McpEntryView {
   const parsed = capability.parse(JSON.parse(row.capabilities_json));
   return {
     entryId: row.entry_id, ownerAccountId: row.owner_account_id, agentId: row.agent_id, agentRevision: row.agent_revision,
-    audience: row.audience, anonymousExecution: row.anonymous_execution === 1, capabilities: parsed,
+    audience: row.audience, anonymousExecution: row.anonymous_execution === 1,
+    anonymousBudget: anonymousBudget.parse(JSON.parse(row.budget_json)),
+    capabilities: parsed,
     knowledge: z.array(knowledgeRef).parse(JSON.parse(row.knowledge_json)),
     fingerprint: row.fingerprint, revision: row.revision, enabled: row.enabled === 1,
     createdAt: row.created_at, updatedAt: row.updated_at,
@@ -161,6 +172,9 @@ export class McpEntryStore {
       const columns = db.query("PRAGMA table_info(personal_mcp_entries)").all() as Array<{ name: string }>;
       if (!columns.some(column => column.name === "knowledge_json")) {
         db.exec("ALTER TABLE personal_mcp_entries ADD COLUMN knowledge_json TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(knowledge_json))");
+      }
+      if (!columns.some(column => column.name === "budget_json")) {
+        db.exec(`ALTER TABLE personal_mcp_entries ADD COLUMN budget_json TEXT NOT NULL DEFAULT '{"perHour":20,"perDay":200}' CHECK(json_valid(budget_json))`);
       }
       const guestColumns = db.query("PRAGMA table_info(personal_mcp_guest_sessions)").all() as Array<{ name: string }>;
       if (!guestColumns.some(column => column.name === "recovery_digest")) {
@@ -292,24 +306,24 @@ export class McpEntryStore {
       const current = this.get(ownerAccountId, value.agentId);
       const fingerprint = mcpEntryFingerprint({
         ownerAccountId, agentId: value.agentId, agentRevision: value.agentRevision,
-        audience: value.audience, anonymousExecution: value.anonymousExecution, capabilities, knowledge, enabled: true,
+        audience: value.audience, anonymousExecution: value.anonymousExecution, anonymousBudget: value.anonymousBudget, capabilities, knowledge, enabled: true,
       });
       if (current !== null) {
         if (current.enabled && current.agentRevision === value.agentRevision && current.audience === value.audience
           && current.anonymousExecution === value.anonymousExecution && canonical(current.capabilities) === canonical(capabilities)
-          && canonical(current.knowledge) === canonical(knowledge)) {
+          && canonical(current.knowledge) === canonical(knowledge) && canonical(current.anonymousBudget) === canonical(value.anonymousBudget)) {
           return current;
         }
         const revision = current.revision + 1;
-        this.db.query(`UPDATE personal_mcp_entries SET agent_revision=?,audience=?,anonymous_execution=?,capabilities_json=?,knowledge_json=?,fingerprint=?,revision=?,enabled=1,updated_at=? WHERE entry_id=?`)
-          .run(value.agentRevision, value.audience, value.anonymousExecution ? 1 : 0, JSON.stringify(capabilities), JSON.stringify(knowledge), fingerprint, revision, now, current.entryId);
+        this.db.query(`UPDATE personal_mcp_entries SET agent_revision=?,audience=?,anonymous_execution=?,budget_json=?,capabilities_json=?,knowledge_json=?,fingerprint=?,revision=?,enabled=1,updated_at=? WHERE entry_id=?`)
+          .run(value.agentRevision, value.audience, value.anonymousExecution ? 1 : 0, JSON.stringify(value.anonymousBudget), JSON.stringify(capabilities), JSON.stringify(knowledge), fingerprint, revision, now, current.entryId);
         return this.getById(current.entryId)!;
       }
       const entryId = randomUUID();
-      this.db.query(`INSERT INTO personal_mcp_entries(entry_id,owner_account_id,agent_id,agent_revision,audience,anonymous_execution,capabilities_json,knowledge_json,fingerprint,revision,enabled,created_at,updated_at)
-        VALUES(?,?,?,?,?,?,?,?,?,1,1,?,?)`)
+      this.db.query(`INSERT INTO personal_mcp_entries(entry_id,owner_account_id,agent_id,agent_revision,audience,anonymous_execution,budget_json,capabilities_json,knowledge_json,fingerprint,revision,enabled,created_at,updated_at)
+        VALUES(?,?,?,?,?,?,?,?,?,?,1,1,?,?)`)
         .run(entryId, ownerAccountId, value.agentId, value.agentRevision, value.audience, value.anonymousExecution ? 1 : 0,
-          JSON.stringify(capabilities), JSON.stringify(knowledge), fingerprint, now, now);
+          JSON.stringify(value.anonymousBudget), JSON.stringify(capabilities), JSON.stringify(knowledge), fingerprint, now, now);
       return this.getById(entryId)!;
     }).immediate();
   }

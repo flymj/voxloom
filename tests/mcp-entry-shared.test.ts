@@ -214,6 +214,24 @@ test("read-only MCP servers can be added and removed in the caller's own scope",
   expect(codeOf(() => f.service.removeMcpServer(PLATFORM_OWNER_ACCOUNT_ID, "gitlab"))).toBe("NOT_FOUND");
 });
 
+test("a published anonymous budget refuses work above its hourly or daily task count", async () => {
+  const f = await fixture();
+  const guest = f.service.createGuestSession();
+  const entry = await f.service.publishMcpEntry(PLATFORM_OWNER_ACCOUNT_ID, {
+    agentId: f.agent.agentId, agentRevision: f.agent.revision, audience: "public", anonymousExecution: true,
+    anonymousBudget: { perHour: 1, perDay: 1 }, capabilities: { plugins: [], mcp: [] },
+  });
+  expect(entry.anonymousBudget).toEqual({ perHour: 1, perDay: 1 });
+  await f.service.createMcpEntryTask(guest.guestId, entry, {
+    agent: { ownerAccountId: PLATFORM_OWNER_ACCOUNT_ID, agentId: f.agent.agentId, revision: f.agent.revision },
+    input: "first", idempotencyKey: randomUUID(),
+  });
+  await expect(f.service.createMcpEntryTask(guest.guestId, entry, {
+    agent: { ownerAccountId: PLATFORM_OWNER_ACCOUNT_ID, agentId: f.agent.agentId, revision: f.agent.revision },
+    input: "second", idempotencyKey: randomUUID(),
+  })).rejects.toMatchObject({ code: "UNAVAILABLE" });
+});
+
 test("an entry with audience granted still requires an existing Agent grant", async () => {
   const f = await fixture();
   const entry = await f.service.publishMcpEntry(PLATFORM_OWNER_ACCOUNT_ID, {

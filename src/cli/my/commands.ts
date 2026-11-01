@@ -486,11 +486,11 @@ async function agent(action: string | undefined, rest: readonly string[], contex
     const value = await clientFor(context, options).request<any>("GET", "/api/auth/v1/agent-entries");
     const rows: any[] = Array.isArray(value) ? value : value.entries ?? [];
     return success(json ? rows : rows.length === 0 ? "没有已发布入口" : rows.map(row =>
-      `${row.ownerAccountId}/${row.agentId}  入口 ${row.entryId}  版本 ${row.revision}  ${row.audience}${row.anonymousExecution ? "（匿名执行）" : ""}  插件 ${row.capabilities?.plugins?.map((item: any) => `${item.pluginId}:${item.level}`).join(",") || "无"}  MCP ${row.capabilities?.mcp?.map((item: any) => item.serverId).join(",") || "无"}  知识库 ${row.knowledge?.join(",") || "无"}`
+      `${row.ownerAccountId}/${row.agentId}  入口 ${row.entryId}  版本 ${row.revision}  ${row.audience}${row.anonymousExecution ? `（匿名执行，${row.anonymousBudget?.perHour ?? 20}/小时，${row.anonymousBudget?.perDay ?? 200}/日）` : ""}  插件 ${row.capabilities?.plugins?.map((item: any) => `${item.pluginId}:${item.level}`).join(",") || "无"}  MCP ${row.capabilities?.mcp?.map((item: any) => item.serverId).join(",") || "无"}  知识库 ${row.knowledge?.join(",") || "无"}`
     ).join("\n"), json);
   }
   if (action === "publish" || action === "unpublish") {
-    const options = parseOptions(rest, ["--server", "--agent", "--expected-revision", "--audience", "--plugins", "--mcp", "--knowledge"], ["--anonymous-execution"]);
+    const options = parseOptions(rest, ["--server", "--agent", "--expected-revision", "--audience", "--plugins", "--mcp", "--knowledge", "--anonymous-per-hour", "--anonymous-per-day"], ["--anonymous-execution"]);
     const client = clientFor(context, options);
     const agentId = required(options, "--agent");
     const path = `/api/auth/v1/agent-entries/${encodeURIComponent(agentId)}`;
@@ -517,10 +517,19 @@ async function agent(action: string | undefined, rest: readonly string[], contex
       tools.push({ name, level: level as "read" | "write" | "high" });
       mcp.set(serverId, tools);
     }
+    const perHour = positiveInt(options, "--anonymous-per-hour");
+    const perDay = positiveInt(options, "--anonymous-per-day");
+    if ((perHour !== undefined || perDay !== undefined) && !options.flags.has("--anonymous-execution")) {
+      throw new Error("--anonymous-per-hour/--anonymous-per-day 只在 --anonymous-execution 时有效");
+    }
+    const budget = perHour === undefined && perDay === undefined ? undefined : {
+      ...(perHour === undefined ? {} : { perHour }), ...(perDay === undefined ? {} : { perDay }),
+    };
     const value = await client.request<any>("PUT", path, { body: {
       expectedRevision, audience, anonymousExecution: options.flags.has("--anonymous-execution"),
       capabilities: { plugins, mcp: [...mcp].map(([serverId, tools]) => ({ serverId, tools })) },
       knowledge: (options.values.get("--knowledge") ?? "").split(",").map(item => item.trim()).filter(Boolean),
+      ...(budget === undefined ? {} : { anonymousBudget: budget }),
     } });
     return success(json ? value : `已发布入口 ${value.entryId}，版本 ${value.revision}，受众 ${value.audience}`, json);
   }

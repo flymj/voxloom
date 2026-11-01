@@ -1556,7 +1556,8 @@ export class PersonalToolsService implements PersonalHttpService {
     const guest = this.#mcpEntries.isGuest(userId);
     // Anonymous real work is admitted only when the entry deliberately enabled it for a public audience.
     if (guest && (entry.audience !== "public" || !entry.anonymousExecution)) fail("UNAVAILABLE");
-    if (guest && this.#mcpEntries.countGuestTasks(entry.entryId, Date.now() - 3_600_000) >= 20) fail("UNAVAILABLE");
+    if (guest && this.#mcpEntries.countGuestTasks(entry.entryId, Date.now() - 3_600_000) >= entry.anonymousBudget.perHour) fail("UNAVAILABLE");
+    if (guest && this.#mcpEntries.countGuestTasks(entry.entryId, Date.now() - 86_400_000) >= entry.anonymousBudget.perDay) fail("UNAVAILABLE");
     const usable = this.mcpEntryUsable(entry, userId);
     if (!usable.ok) fail(usable.reason === "not_granted" ? "NOT_FOUND" : "UNAVAILABLE");
     const current = this.#execution === null ? null : (this.#execution.loadAgent ?? loadTenantAgentDefinition)(this.#execution.paths, { ownerAccountId: entry.ownerAccountId, agentId: entry.agentId, revision: 0 });

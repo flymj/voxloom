@@ -110,6 +110,17 @@ test("an old guest table without recovery_digest opens and gains the column", ()
   expect(store.recoverGuest(guest.recoveryCode, 2_000)?.guestId).toBe(guest.guestId);
 });
 
+test("anonymous budgets are persisted and bound into the fingerprint", () => {
+  const { store } = fixture();
+  const first = store.publish(owner, { ...input, audience: "public", anonymousExecution: true, anonymousBudget: { perHour: 2, perDay: 10 } });
+  expect(first.anonymousBudget).toEqual({ perHour: 2, perDay: 10 });
+  const same = store.publish(owner, { ...input, audience: "public", anonymousExecution: true, anonymousBudget: { perHour: 2, perDay: 10 } });
+  expect(same).toMatchObject({ entryId: first.entryId, revision: 1, fingerprint: first.fingerprint });
+  const tightened = store.publish(owner, { ...input, audience: "public", anonymousExecution: true, anonymousBudget: { perHour: 1, perDay: 5 } });
+  expect(tightened).toMatchObject({ entryId: first.entryId, revision: 2, anonymousBudget: { perHour: 1, perDay: 5 } });
+  expect(tightened.fingerprint).not.toBe(first.fingerprint);
+});
+
 test("one entry per owner Agent, disable is CAS and other owners cannot read it", () => {
   const { store } = fixture();
   const entry = store.publish(owner, input);
