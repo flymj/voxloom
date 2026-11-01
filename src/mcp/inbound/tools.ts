@@ -41,6 +41,34 @@ export interface McpToolSpec {
 
 const refProperty = { type: "string", description: "Stable Agent reference `<ownerAccountId>/<agentId>`." };
 const taskIdProperty = { type: "string", minLength: 1, maxLength: 128 };
+/** Configuration fields shared by create/update; validation and confirmation stay in AdminService. */
+const agentConfigurationProperties = {
+  serviceProfile: { type: "object", properties: {
+    portrait: { type: "string", enum: ["engineering", "project", "research", "panda", "fox", "cat", "robot"] },
+    specialty: { type: "string", maxLength: 60 }, tagline: { type: "string", maxLength: 100 },
+    intro: { type: "string", maxLength: 600 }, example: { type: "string", maxLength: 250 },
+  }, required: ["portrait", "specialty", "tagline", "intro", "example"], additionalProperties: false },
+  knowloomKbs: { type: "array", maxItems: 16, items: { type: "string", minLength: 1, maxLength: 256 } },
+  mcpServers: { type: "array", maxItems: 16, items: { type: "string", minLength: 1, maxLength: 128 } },
+  workspaceDirectories: { type: "array", maxItems: 16, items: { type: "object", properties: {
+    kind: { type: "string", enum: ["home", "path"] }, path: { type: "string", maxLength: 1024 },
+    access: { type: "string", enum: ["read_only", "read_write"] }, isDefault: { type: "boolean" },
+  }, additionalProperties: false } },
+  limits: { type: "object", properties: {
+    maxConcurrentTasks: { type: ["integer", "null"], minimum: 1 },
+    maxChildAgentsPerTask: { type: ["integer", "null"], minimum: 1 },
+    maxTaskRuntimeSeconds: { type: ["integer", "null"], minimum: 1 },
+    maxChildRuntimeSeconds: { type: ["integer", "null"], minimum: 1 },
+    maxToolCallsPerTask: { type: ["integer", "null"], minimum: 1 },
+  }, additionalProperties: false },
+  continuousTask: { type: "object", properties: { enabled: { type: "boolean" } }, required: ["enabled"], additionalProperties: false },
+  discloseKnowledgeSources: { type: "boolean" }, discloseCodePaths: { type: "boolean" },
+  thinkingEffort: { type: ["string", "null"], enum: ["auto", "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", null] },
+  memoryModelId: { type: ["string", "null"], maxLength: 200 },
+};
+const skillsProperty = { type: "array", maxItems: 64, items: { type: "object", properties: {
+  name: { type: "string", minLength: 1, maxLength: 128 }, digest: { type: "string", pattern: "^[0-9a-f]{64}$" },
+}, required: ["name", "digest"], additionalProperties: false } };
 
 export const MCP_TOOLS: McpToolSpec[] = [
   { name: "server_info", description: "VoxLoom capabilities, protocol version and the authenticated principal.", inputSchema: { type: "object", properties: {}, additionalProperties: false } },
@@ -50,12 +78,14 @@ export const MCP_TOOLS: McpToolSpec[] = [
     name: { type: "string", minLength: 1, maxLength: 120 }, model: { type: "string", minLength: 1, maxLength: 200 },
     instructions: { type: "string", minLength: 1, maxLength: 64000 }, idempotencyKey: { type: "string", minLength: 1, maxLength: 200 },
     access: { type: "string", enum: ["off", "registered", "public"] }, a2aPublished: { type: "boolean" },
+    ...agentConfigurationProperties,
   }, required: ["name", "idempotencyKey"], additionalProperties: false } },
-  { name: "update_agent", description: "Update name/model/instructions/access/publication with an expected revision. Never retries a conflict.", inputSchema: { type: "object", properties: {
+  { name: "update_agent", description: "Update an owned Agent's name/model/instructions/resources with an expected revision. Preview with dryRun and acknowledge only owner-confirmed keys. Never retries a conflict.", inputSchema: { type: "object", properties: {
     ref: refProperty, expectedRevision: { type: "integer", minimum: 1 }, name: { type: "string", minLength: 1, maxLength: 120 },
     model: { type: "string", minLength: 1, maxLength: 200 }, instructions: { type: "string", minLength: 1, maxLength: 64000 },
     access: { type: "string", enum: ["off", "registered", "public"] }, a2aPublished: { type: "boolean" },
     enabled: { type: "boolean", description: "Enable or disable the Agent; send alone, not with other changes." },
+    skills: skillsProperty, ...agentConfigurationProperties,
     dryRun: { type: "boolean", description: "Preview configuration changes without applying them; not applicable to enabled." },
     acknowledged: { type: "array", maxItems: 100, items: { type: "string", minLength: 1, maxLength: 200 }, description: "Change keys explicitly confirmed by the owner, never inferred by the executing Agent." },
   }, required: ["ref", "expectedRevision"], additionalProperties: false } },
@@ -193,6 +223,8 @@ export function ownedAgentPayload(ownerAccountId: string, agent: AgentDefinition
       instructions: agent.instructions, modelId: agent.modelId, serviceProfile: agent.serviceProfile,
       skills: agent.skills, knowloomKbs: agent.knowloomKbs, mcpServers: agent.mcpServers,
       workspaceDirectories: agent.workspaceDirectories, limits: agent.limits, continuousTask: agent.continuousTask,
+      discloseKnowledgeSources: agent.discloseKnowledgeSources, discloseCodePaths: agent.discloseCodePaths,
+      thinkingEffort: agent.thinkingEffort, memoryModelId: agent.memoryModelId,
       a2aPublished: agent.a2aPublished,
     } } : {}),
   };

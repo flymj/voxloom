@@ -403,6 +403,35 @@ test("update_agent publishes the Agent and delete_agent removes it with a revisi
   expect((await f.call(token, "get_agent", { ref: created.payload.ref })).payload.code).toBe("not_found");
 });
 
+test("Agent create and update configure owned resources through the same preview and acknowledgement rules", async () => {
+  const f = await fixture();
+  const token = await f.mcpToken(f.alice);
+  const profile = { portrait: "engineering", specialty: "Review", tagline: "Reviews code", intro: "Reads changes.", example: "Review this" };
+  const created = await f.call(token, "create_agent", {
+    name: "Configured helper", idempotencyKey: randomUUID(), serviceProfile: profile,
+    limits: { maxConcurrentTasks: 2, maxChildAgentsPerTask: null, maxTaskRuntimeSeconds: 120, maxChildRuntimeSeconds: null, maxToolCallsPerTask: 12 },
+    continuousTask: { enabled: false }, discloseCodePaths: true, thinkingEffort: "low",
+  });
+  expect(created.isError).toBe(false);
+  expect(created.payload).toMatchObject({ serviceProfile: profile, limits: { maxConcurrentTasks: 2, maxTaskRuntimeSeconds: 120 }, continuousTask: { enabled: false } });
+  const refusedSkills = await f.call(token, "create_agent", { name: "Skill first", idempotencyKey: randomUUID(), skills: [{ name: "review-helper", digest: "a".repeat(64) }] });
+  expect(refusedSkills.payload.code).toBe("invalid_arguments");
+  const preview = await f.call(token, "update_agent", {
+    ref: created.payload.ref, expectedRevision: 1, dryRun: true,
+    workspaceDirectories: [{ kind: "home", path: "", access: "read_write", isDefault: true }, { kind: "path", path: join(f.root, "reviews"), access: "read_only", isDefault: false }],
+  });
+  expect(preview.isError).toBe(false);
+  expect(preview.payload.items).toContainEqual(expect.objectContaining({ field: "workspaceDirectories", tier: "confirm" }));
+  const applied = await f.call(token, "update_agent", {
+    ref: created.payload.ref, expectedRevision: 1,
+    workspaceDirectories: [{ kind: "home", path: "", access: "read_write", isDefault: true }, { kind: "path", path: join(f.root, "reviews"), access: "read_only", isDefault: false }],
+    acknowledged: preview.payload.items.filter((item: any) => item.tier === "confirm").map((item: any) => item.key),
+  });
+  expect(applied.isError).toBe(false);
+  const inspected = await f.call(token, "get_agent", { ref: created.payload.ref });
+  expect(inspected.payload.definition).toMatchObject({ workspaceDirectories: [{ kind: "home" }, { kind: "path", path: join(f.root, "reviews"), access: "read_only" }], limits: { maxConcurrentTasks: 2 }, discloseCodePaths: true });
+});
+
 test("owned Agent inspection retains configuration and disabled revisions without disclosing them to public callers", async () => {
   const f = await fixture();
   const token = await f.mcpToken(f.alice), other = await f.mcpToken(f.bob);

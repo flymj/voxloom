@@ -29,6 +29,17 @@ export async function executeTenantAgentTool(name: string, args: Record<string, 
   }
 }
 
+const AGENT_CONFIGURATION_KEYS = [
+  "serviceProfile", "knowloomKbs", "mcpServers", "workspaceDirectories", "limits", "continuousTask",
+  "discloseKnowledgeSources", "discloseCodePaths", "thinkingEffort", "memoryModelId",
+] as const;
+function agentConfiguration(args: Record<string, unknown>, includeSkills: boolean): Record<string, unknown> {
+  const patch: Record<string, unknown> = {};
+  for (const key of AGENT_CONFIGURATION_KEYS) if (args[key] !== undefined) patch[key] = args[key];
+  if (includeSkills && args.skills !== undefined) patch.skills = args.skills;
+  return patch;
+}
+
 async function executeTenantAgentToolInner(name: string, args: Record<string, unknown>, principal: McpPrincipal, deps: TenantAgentWriteDeps): Promise<ToolOutcome> {
   if (principal.anonymous === true || principal.userId === "") return toolError("auth_required", "An authenticated principal is required.");
   if (principal.userId !== deps.ownerAccountId) return toolError("forbidden", "The principal does not match this account.");
@@ -61,12 +72,16 @@ async function executeTenantAgentToolInner(name: string, args: Record<string, un
     // A durable replay must work even if the default model has changed or the catalog is now unavailable.
     const prior = replay();
     if (prior !== null) return prior;
+    if (Array.isArray(args.skills) && args.skills.length > 0) {
+      return toolError("invalid_arguments", "Install the Agent first, then select skills with update_agent.");
+    }
     const fields: Record<string, unknown> = {
       displayName,
       ...(model === undefined ? {} : { modelId: model }),
       ...(instructions === undefined ? {} : { instructions }),
       ...(access === undefined ? {} : { pzoneAccess: access }),
       ...(a2aPublished === undefined ? {} : { a2aPublished }),
+      ...agentConfiguration(args, false),
     };
     const resolved = await applyAgentModelDefault(fields, { provisionsRoot: deps.provisionsRoot, loadCatalog: async () => await deps.admin.modelConfig() });
     return deps.accounts.mcpIdempotencyTransaction(() => {
@@ -82,7 +97,11 @@ async function executeTenantAgentToolInner(name: string, args: Record<string, un
         agentId: created.agentId, revision: created.revision, ref: agentRef({ ownerAccountId: deps.ownerAccountId, agentId: created.agentId }),
         name: created.displayName, modelId: created.modelId, modelSource: resolved.modelSource,
         ...(resolved.modelSource === "platform_default" ? { effectiveModelId: resolved.effectiveModelId } : {}),
-        access: created.pzoneAccess, a2aPublished: created.a2aPublished,
+        access: created.pzoneAccess, a2aPublished: created.a2aPublished, serviceProfile: created.serviceProfile,
+        discloseKnowledgeSources: created.discloseKnowledgeSources, discloseCodePaths: created.discloseCodePaths,
+        thinkingEffort: created.thinkingEffort,
+        knowloomKbs: created.knowloomKbs, mcpServers: created.mcpServers,
+        workspaceDirectories: created.workspaceDirectories, limits: created.limits, continuousTask: created.continuousTask,
       };
       // Let failures escape: the claim, Agent (including revisions), and receipt commit or roll back together.
       deps.accounts.completeMcpIdempotency(principal.userId, name, idempotencyKey, payload);
@@ -103,15 +122,17 @@ async function executeTenantAgentToolInner(name: string, args: Record<string, un
     }
     const a2aPublished = optionalBoolean(args.a2aPublished, "a2aPublished");
     const enabled = optionalBoolean(args.enabled, "enabled");
+    const configuration = agentConfiguration(args, true);
+    const hasConfiguration = Object.keys(configuration).length > 0;
     const dryRun = optionalBoolean(args.dryRun, "dryRun") ?? false;
     if (args.acknowledged !== undefined && (!Array.isArray(args.acknowledged) || args.acknowledged.length > 100)) {
       throw new McpToolError("invalid_arguments", "acknowledged must be a bounded array of change keys.");
     }
     const acknowledged = ((args.acknowledged ?? []) as unknown[]).map(key => requireString(key, "acknowledged key", 1, 200));
-    if (displayName === undefined && model === undefined && instructions === undefined && access === undefined && a2aPublished === undefined && enabled === undefined) {
-      throw new McpToolError("invalid_arguments", "At least one of name, model, instructions, access, a2aPublished or enabled is required.");
+    if (displayName === undefined && model === undefined && instructions === undefined && access === undefined && a2aPublished === undefined && !hasConfiguration && enabled === undefined) {
+      throw new McpToolError("invalid_arguments", "At least one Agent field or enabled is required.");
     }
-    if (enabled !== undefined && (displayName !== undefined || model !== undefined || instructions !== undefined || access !== undefined || a2aPublished !== undefined)) {
+    if (enabled !== undefined && (displayName !== undefined || model !== undefined || instructions !== undefined || access !== undefined || a2aPublished !== undefined || hasConfiguration)) {
       throw new McpToolError("invalid_arguments", "enabled is a separate state change; send it alone.");
     }
     try {
@@ -128,6 +149,7 @@ async function executeTenantAgentToolInner(name: string, args: Record<string, un
         ...(instructions === undefined ? {} : { instructions }),
         ...(access === undefined ? {} : { pzoneAccess: access as "off" | "registered" | "public" }),
         ...(a2aPublished === undefined ? {} : { a2aPublished }),
+        ...configuration,
       };
       if (dryRun) return ok({ ...deps.admin.previewAgentPatch(ref.agentId, expectedRevision, patch), dryRun: true });
       const { agent: updated } = deps.admin.applyAgentAssistantPatch({
@@ -136,6 +158,10 @@ async function executeTenantAgentToolInner(name: string, args: Record<string, un
       return ok({
         agentId: updated.agentId, revision: updated.revision, ref: agentRef({ ownerAccountId: deps.ownerAccountId, agentId: updated.agentId }),
         name: updated.displayName, modelId: updated.modelId, access: updated.pzoneAccess, a2aPublished: updated.a2aPublished,
+        serviceProfile: updated.serviceProfile, discloseKnowledgeSources: updated.discloseKnowledgeSources,
+        discloseCodePaths: updated.discloseCodePaths, thinkingEffort: updated.thinkingEffort,
+        skills: updated.skills, knowloomKbs: updated.knowloomKbs, mcpServers: updated.mcpServers,
+        workspaceDirectories: updated.workspaceDirectories, limits: updated.limits, continuousTask: updated.continuousTask,
       });
     } catch (error) {
       return tenantError(error);
