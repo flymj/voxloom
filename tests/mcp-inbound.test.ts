@@ -390,6 +390,8 @@ test("no token discovers published Agents but cannot submit work", async () => {
   const denied = await f.rpc(null, "tools/call", { name: "submit_task", arguments: { agent: created.payload.ref, input: "x", idempotencyKey: randomUUID() } });
   const errorPayload = JSON.parse(denied.body.result.content[0].text);
   expect(errorPayload.code).toBe("auth_required");
+  const createDenied = await f.rpc(null, "tools/call", { name: "create_agent", arguments: { name: "匿名创建" } });
+  expect(JSON.parse(createDenied.body.result.content[0].text).code).toBe("auth_required");
 });
 
 test("a published Agent is discoverable by another account but stays non-callable without a grant", async () => {
