@@ -95,6 +95,33 @@ test("anonymous discovery tool calls reach the upstream without using credential
   expect(output.every(line => JSON.parse(line).result !== undefined)).toBe(true);
 });
 
+test("anonymous initialize captures the server session and forwards it without exposing credentials", async () => {
+  const seen: Array<{ method: string; session: string | null; auth: string | null }> = [];
+  const stored: Array<string> = [];
+  const output: string[] = [];
+  const sessionId = `vgs_${"a".repeat(64)}`;
+  await runStdioBridge({ server: "https://vox.example.com", anonymous: true,
+    input: inputOf([
+      JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2024-11-05" } }) + "\n",
+      JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "submit_task", arguments: { agent: "o/a", input: "x", idempotencyKey: "k" } } }) + "\n",
+    ]),
+    output: line => output.push(line),
+    session: { read: () => null, write: value => stored.push(value) },
+    fetchImpl: (async (_url: unknown, init?: RequestInit) => {
+      const headers = new Headers(init?.headers);
+      const body = JSON.parse(String(init?.body)) as { id: number; method: string };
+      seen.push({ method: body.method, session: headers.get("mcp-session-id"), auth: headers.get("authorization") });
+      return Response.json({ jsonrpc: "2.0", id: body.id, result: { ok: true } }, { headers: body.method === "initialize" ? { "mcp-session-id": sessionId } : {} });
+    }) as unknown as typeof fetch,
+  });
+  expect(seen).toEqual([
+    { method: "initialize", session: null, auth: null },
+    { method: "tools/call", session: sessionId, auth: null },
+  ]);
+  expect(stored).toEqual([sessionId]);
+  expect(output.join("")).not.toContain(sessionId);
+});
+
 test("anonymous tools/call never reaches the upstream", async () => {
   let calls = 0;
   const output: string[] = [];

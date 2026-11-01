@@ -237,6 +237,7 @@ function a2aRef(ref: string): string {
 const CLI_SESSION_PREFIX = "cli-session:";
 const OPERATOR_SESSION_PREFIX = "operator-session:";
 const MCP_SESSION_PREFIX = "mcp-session:";
+const MCP_GUEST_PREFIX = "mcp-guest:";
 
 /** Key family for `voxloom my` sessions: one entry per canonical service origin. */
 function cliSessionRef(origin: string): string {
@@ -254,6 +255,12 @@ function operatorSessionRef(origin: string): string {
 function mcpSessionRef(origin: string): string {
   if (origin.trim() === "" || origin.length > 512) throw new Error("mcp session origin is invalid");
   return `${MCP_SESSION_PREFIX}${origin}`;
+}
+
+/** Anonymous MCP task-session capability, separate from the personal credential family. */
+function mcpGuestRef(origin: string): string {
+  if (origin.trim() === "" || origin.length > 512) throw new Error("mcp guest origin is invalid");
+  return `${MCP_GUEST_PREFIX}${origin}`;
 }
 
 export class CredentialStore {
@@ -616,6 +623,33 @@ export class CredentialStore {
 
   deleteMcpSession(origin: string): void {
     const key = mcpSessionRef(origin);
+    withCredentialLock(this.path, () => {
+      const document = this.read();
+      if (!(key in document.values)) return;
+      delete document.values[key];
+      this.writeDocument(document);
+    });
+  }
+
+  /** An anonymous MCP session capability is scoped to the service origin and is never a personal credential. */
+  putMcpGuestSession(origin: string, value: string): number {
+    const key = mcpGuestRef(origin);
+    if (!/^vgs_[0-9a-f]{64}$/u.test(value)) throw new Error("mcp guest session is invalid");
+    return withCredentialLock(this.path, () => {
+      const document = this.read();
+      const generation = (document.values[key]?.generation ?? 0) + 1;
+      document.values[key] = { value, generation };
+      this.writeDocument(document);
+      return generation;
+    });
+  }
+
+  getMcpGuestSession(origin: string): string | null {
+    return this.read().values[mcpGuestRef(origin)]?.value ?? null;
+  }
+
+  deleteMcpGuestSession(origin: string): void {
+    const key = mcpGuestRef(origin);
     withCredentialLock(this.path, () => {
       const document = this.read();
       if (!(key in document.values)) return;

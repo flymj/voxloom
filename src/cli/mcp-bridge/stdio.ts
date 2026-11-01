@@ -16,6 +16,8 @@ export interface StdioBridgeOptions {
   timeoutMs?: number;
   maxResponseBytes?: number;
   maxFrameBytes?: number;
+  /** Optional protected persistence for the opaque anonymous session capability. */
+  session?: { read(): string | null; write(sessionId: string): void };
 }
 
 export function canonicalBridgeServer(raw: string): string {
@@ -46,6 +48,8 @@ export async function runStdioBridge(options: StdioBridgeOptions): Promise<void>
   if (!options.anonymous && options.resolveToken === undefined && !options.token?.trim()) throw new Error("an MCP credential is required");
   const used = new Set<string>();
   if (options.token) used.add(options.token.trim());
+  let sessionId = options.session?.read() ?? null;
+  if (sessionId !== null && !/^vgs_[0-9a-f]{64}$/u.test(sessionId)) sessionId = null;
   const redact = (value: unknown): unknown => {
     if (typeof value === "string") {
       for (const secret of [...used].sort((a, b) => b.length - a.length)) value = (value as string).split(secret).join("[REDACTED]");
@@ -74,8 +78,8 @@ export async function runStdioBridge(options: StdioBridgeOptions): Promise<void>
       if (token) used.add(token);
     } catch { if (!notification) emit(rpcError(id, -32000, "relogin_required")); return; }
     // Public Agent discovery uses tools/call too. Only these read-only calls are allowed without a principal.
-    const discoveryCall = message.method === "tools/call" && ["server_info", "list_agents", "get_agent"].includes(object(message.params)?.name);
-    if (options.anonymous && !discoveryCall && !["initialize", "ping", "tools/list", "resources/list", "resources/templates/list", "prompts/list", "notifications/initialized"].includes(message.method)) {
+    const anonymousTool = message.method === "tools/call" && ["server_info", "list_agents", "get_agent", "list_agent_entries", "submit_task", "get_task", "list_tasks", "task_events", "reply_task", "cancel_task", "approve_task"].includes(object(message.params)?.name);
+    if (options.anonymous && !anonymousTool && !["initialize", "ping", "tools/list", "resources/list", "resources/templates/list", "prompts/list", "notifications/initialized"].includes(message.method)) {
       if (!notification) emit(rpcError(id, -32000, "relogin_required")); return;
     }
     const controller = new AbortController();
@@ -101,8 +105,14 @@ export async function runStdioBridge(options: StdioBridgeOptions): Promise<void>
         sent = true;
         const response = await fetcher(endpoint, {
           method: "POST", redirect: "error", signal: controller.signal,
-          headers: { "content-type": "application/json", accept: "application/json", ...(token ? { authorization: `Bearer ${token}` } : {}) }, body: raw,
+          headers: { "content-type": "application/json", accept: "application/json", ...(token ? { authorization: `Bearer ${token}` } : {}), ...(sessionId === null ? {} : { "mcp-session-id": sessionId }) }, body: raw,
         });
+        const issued = response.headers.get("mcp-session-id");
+        if (issued !== null && issued !== sessionId) {
+          if (!/^vgs_[0-9a-f]{64}$/u.test(issued)) throw new Error("invalid anonymous session");
+          sessionId = issued;
+          options.session?.write(issued);
+        }
         // A test/custom fetch may ignore AbortSignal and resolve after the deadline.
         if (controller.signal.aborted) { void response.body?.cancel().catch(() => {}); throw new Error("bridge_timeout"); }
         if (response.body === null) return [response, ""];

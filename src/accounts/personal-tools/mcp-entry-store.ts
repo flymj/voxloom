@@ -74,6 +74,20 @@ CREATE TABLE IF NOT EXISTS personal_mcp_entries (
 );
 CREATE INDEX IF NOT EXISTS personal_mcp_entries_owner ON personal_mcp_entries(owner_account_id, agent_id);
 CREATE INDEX IF NOT EXISTS personal_mcp_entries_audience ON personal_mcp_entries(audience, enabled);
+CREATE TABLE IF NOT EXISTS personal_mcp_guest_sessions (
+  session_digest TEXT PRIMARY KEY NOT NULL CHECK (length(session_digest) = 64),
+  guest_id TEXT NOT NULL UNIQUE,
+  created_at INTEGER NOT NULL,
+  expires_at INTEGER NOT NULL CHECK (expires_at > created_at),
+  revoked INTEGER NOT NULL DEFAULT 0 CHECK (revoked IN (0,1))
+);
+CREATE TABLE IF NOT EXISTS personal_mcp_guest_tasks (
+  task_id TEXT PRIMARY KEY NOT NULL,
+  entry_id TEXT NOT NULL,
+  guest_id TEXT NOT NULL,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS personal_mcp_guest_tasks_entry ON personal_mcp_guest_tasks(entry_id, created_at);
 PRAGMA user_version = 1;
 `;
 
@@ -125,6 +139,50 @@ export class McpEntryStore {
   private constructor(private readonly db: Database) {}
 
   close(): void { this.db.close(); }
+
+  /** A recoverable anonymous session/task capability. The raw session id is returned once and never persisted. */
+  createGuest(now = Date.now(), lifetimeMs = 7 * 24 * 60 * 60_000): { sessionId: string; guestId: string; expiresAt: number } {
+    const sessionId = `vgs_${randomUUID().replaceAll("-", "")}${randomUUID().replaceAll("-", "")}`;
+    const guestId = randomUUID();
+    const expiresAt = now + lifetimeMs;
+    this.db.query("INSERT INTO personal_mcp_guest_sessions(session_digest,guest_id,created_at,expires_at,revoked) VALUES(?,?,?,?,0)")
+      .run(createHash("sha256").update(sessionId).digest("hex"), guestId, now, expiresAt);
+    return { sessionId, guestId, expiresAt };
+  }
+
+  /** Resolves a session capability; expired or revoked sessions and their tasks are no longer usable. */
+  resolveGuest(sessionId: string, now = Date.now()): string | null {
+    if (!/^vgs_[0-9a-f]{64}$/u.test(sessionId)) return null;
+    const digest = createHash("sha256").update(sessionId).digest("hex");
+    const row = this.db.query("SELECT guest_id,expires_at,revoked FROM personal_mcp_guest_sessions WHERE session_digest=?")
+      .get(digest) as { guest_id: string; expires_at: number; revoked: number } | null;
+    if (row === null || row.revoked === 1 || row.expires_at <= now) return null;
+    // A live client keeps its task capability current; an abandoned session still expires under deployment policy.
+    this.db.query("UPDATE personal_mcp_guest_sessions SET expires_at=? WHERE session_digest=?")
+      .run(Math.max(row.expires_at, now + 7 * 24 * 60 * 60_000), digest);
+    return row.guest_id;
+  }
+
+  isGuest(guestId: string, now = Date.now()): boolean {
+    const row = this.db.query("SELECT expires_at,revoked FROM personal_mcp_guest_sessions WHERE guest_id=?")
+      .get(guestId) as { expires_at: number; revoked: number } | null;
+    return row !== null && row.revoked === 0 && row.expires_at > now;
+  }
+
+  revokeGuest(sessionId: string): void {
+    this.db.query("UPDATE personal_mcp_guest_sessions SET revoked=1 WHERE session_digest=?")
+      .run(createHash("sha256").update(sessionId).digest("hex"));
+  }
+
+  countGuestTasks(entryId: string, since: number): number {
+    return (this.db.query("SELECT COUNT(*) AS count FROM personal_mcp_guest_tasks WHERE entry_id=? AND created_at>=?")
+      .get(entryId, since) as { count: number }).count;
+  }
+
+  recordGuestTask(entryId: string, guestId: string, taskId: string, now = Date.now()): void {
+    this.db.query("INSERT OR IGNORE INTO personal_mcp_guest_tasks(task_id,entry_id,guest_id,created_at) VALUES(?,?,?,?)")
+      .run(taskId, entryId, guestId, now);
+  }
 
   get(ownerAccountId: string, agentId: string): McpEntryView | null {
     const row = this.db.query<Row, [string, string]>("SELECT * FROM personal_mcp_entries WHERE owner_account_id=? AND agent_id=?")

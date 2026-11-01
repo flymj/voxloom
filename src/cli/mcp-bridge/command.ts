@@ -4,6 +4,7 @@ import { readLastOrigin } from "../my/session.ts";
 import { parseOptions, success, type CliResult } from "../../cli-support.ts";
 import { canonicalBridgeServer, runStdioBridge } from "./stdio.ts";
 import { listMcpProfiles, resolveMcpSession } from "./session.ts";
+import { CredentialStore } from "../../secrets/credential-store.ts";
 
 export interface McpServeContext {
   paths: VoxLoomPaths;
@@ -40,8 +41,13 @@ export async function runMcpServe(args: readonly string[], context: McpServeCont
     return session.token;
   };
   resolveToken(); // Reject bad binding/flags before reading stdin or performing any fetch.
+  const guestStore = CredentialStore.open(context.paths.credentialsFile);
   await runStdioBridge({
     server, anonymous, resolveToken,
+    session: {
+      read: () => guestStore.getMcpGuestSession(server),
+      write: sessionId => { try { guestStore.putMcpGuestSession(server, sessionId); } catch { /* a failed receipt write must not print the capability */ } },
+    },
     input: context.stdin ?? process.stdin,
     output: context.stdout ?? (line => { process.stdout.write(line); }),
     ...(context.fetchImpl === undefined ? {} : { fetchImpl: context.fetchImpl }),

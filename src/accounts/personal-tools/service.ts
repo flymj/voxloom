@@ -720,7 +720,6 @@ export class PersonalToolsService implements PersonalHttpService {
     let traces: PersonalTraceStore | null = null;
     if (options.trace !== false) { try { traces = new PersonalTraceStore(options.platformRoot, { masks: this.#traceMasks }); } catch { /* tasks run untraced */ } }
     this.#traces = traces;
-    this.#isUserEnabled = options.isUserEnabled;
     this.#linkedHistoryOwners = options.linkedHistoryOwners ?? (() => []);
     this.#isWorkbenchShareLive = options.isWorkbenchShareLive;
     this.#resolveTeam = options.resolveTeam ?? null;
@@ -732,8 +731,11 @@ export class PersonalToolsService implements PersonalHttpService {
     this.#ownerDisplayName = options.ownerDisplayName;
     this.#updateAgent = options.updateAgent;
     this.#invokeAgentSkills = options.invokeAgentSkills;
-    this.#store = PersonalControlStore.open(options.platformRoot, { isUserEnabled: options.isUserEnabled, ...(this.#rehearsal ? { rehearsal: true as const } : {}) });
     this.#mcpEntries = McpEntryStore.open(options.platformRoot);
+    // Anonymous guests are bounded by the entry session table, not registered accounts.
+    const accountEnabled = (id: string) => options.isUserEnabled(id) || this.#mcpEntries.isGuest(id);
+    this.#isUserEnabled = accountEnabled;
+    this.#store = PersonalControlStore.open(options.platformRoot, { isUserEnabled: accountEnabled, ...(this.#rehearsal ? { rehearsal: true as const } : {}) });
     this.#mcpEntryAudit = options.mcpEntryAudit;
     this.#runEventLog = new RunEventLog(options.platformRoot, { retain: taskId => this.#store.digitalTwins().retainsRun(taskId) || options.retainRunEvents?.(taskId) === true });
     try { this.#runEventLog.prune(Date.now()); } catch { /* retention is best effort */ }
@@ -1433,6 +1435,11 @@ export class PersonalToolsService implements PersonalHttpService {
 
   mcpEntry(ownerAccountId: string, agentId: string): McpEntryView | null { return this.#mcpEntries.get(ownerAccountId, agentId); }
 
+  /** MCP initialize for an unauthenticated client; the returned session id is the only task capability. */
+  createGuestSession(): { sessionId: string; guestId: string; expiresAt: number } { return this.#mcpEntries.createGuest(); }
+  resolveGuestSession(sessionId: string): string | null { return this.#mcpEntries.resolveGuest(sessionId); }
+  revokeGuestSession(sessionId: string): void { this.#mcpEntries.revokeGuest(sessionId); }
+
   /** The published Agent definition at the entry's bound revision; never instructions to callers. */
   mcpEntryAgent(entry: McpEntryView): import("../../domain.ts").AgentDefinition | null {
     try {
@@ -1464,6 +1471,10 @@ export class PersonalToolsService implements PersonalHttpService {
   /** Submit to a published entry: the caller owns the task, the publisher's declared capabilities serve it. */
   async createMcpEntryTask(userId: string, entry: McpEntryView, input: { agent: PersonalRequestAgent; input: string; idempotencyKey: string }): Promise<PersonalTaskView> {
     if (entry.ownerAccountId !== input.agent.ownerAccountId || entry.agentId !== input.agent.agentId) fail("NOT_FOUND");
+    const guest = this.#mcpEntries.isGuest(userId);
+    // Anonymous real work is admitted only when the entry deliberately enabled it for a public audience.
+    if (guest && (entry.audience !== "public" || !entry.anonymousExecution)) fail("UNAVAILABLE");
+    if (guest && this.#mcpEntries.countGuestTasks(entry.entryId, Date.now() - 3_600_000) >= 20) fail("UNAVAILABLE");
     const usable = this.mcpEntryUsable(entry, userId);
     if (!usable.ok) fail(usable.reason === "not_granted" ? "NOT_FOUND" : "UNAVAILABLE");
     const current = this.#execution === null ? null : (this.#execution.loadAgent ?? loadTenantAgentDefinition)(this.#execution.paths, { ownerAccountId: entry.ownerAccountId, agentId: entry.agentId, revision: 0 });
@@ -1480,9 +1491,13 @@ export class PersonalToolsService implements PersonalHttpService {
     const source: PersonalRequestSource = { provider: "mcp", connectionScope: `mcp:${entry.entryId}`, conversationId: `mcp:${userId}`,
       messageId: createHash("sha256").update(input.idempotencyKey).digest("hex"),
       mcpEntry: { entryId: entry.entryId, ownerAccountId: entry.ownerAccountId, agentId: entry.agentId, revision: entry.revision, fingerprint: entry.fingerprint } };
-    return this.#admitAndStart(userId, { agent: { ...input.agent, revision: entry.agentRevision }, input: input.input, idempotencyKey: input.idempotencyKey },
+    const view = await this.#admitAndStart(userId, { agent: { ...input.agent, revision: entry.agentRevision }, input: input.input, idempotencyKey: input.idempotencyKey },
       () => ({ policy, source }), undefined, undefined, undefined,
       { requester: { kind: "account", accountId: userId }, allowEmptyPolicy: actionIds.length === 0 });
+    if (guest) {
+      try { this.#mcpEntries.recordGuestTask(entry.entryId, userId, view.request.requestId); } catch { /* the task remains owned by the guest session */ }
+    }
+    return view;
   }
 
   async createTask(userId: string, input: PersonalTaskCreateInput): Promise<PersonalTaskView> {

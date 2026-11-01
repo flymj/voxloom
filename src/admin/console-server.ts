@@ -1452,8 +1452,13 @@ export async function startAdminConsole(options: {
       accountContext.mcpInbound = new McpInboundHttp({
         authenticate: (request): McpAuthResult => {
           const authorization = request.headers.get("authorization");
-          // No credential means anonymous discovery only. An explicitly supplied invalid bearer is an error, not a fallback.
+          // No credential means anonymous discovery only, unless it carries a previously issued task session.
           if (authorization === null) {
+            const sessionId = request.headers.get("mcp-session-id");
+            if (sessionId !== null) {
+              const guestId = service.resolveGuestSession(sessionId);
+              if (guestId !== null) return { ok: true, principal: { userId: guestId, displayName: "anonymous", guest: true, preset: "usage" } };
+            }
             return { ok: true, principal: { userId: "", displayName: "anonymous", anonymous: true } };
           }
           const bearer = /^Bearer (vlu_[A-Za-z0-9_-]{43})$/u.exec(authorization)?.[1];
@@ -1463,6 +1468,10 @@ export async function startAdminConsole(options: {
             ? { ok: false, status: 401, code: "unauthorized", message: "A personal mcp-scoped access token is required." }
             : { ok: true, principal: { userId: access.user.userId, displayName: access.user.displayName, preset: access.preset } };
         },
+        createAnonymousSession: () => {
+          const session = service.createGuestSession();
+          return { sessionId: session.sessionId, principal: { userId: session.guestId, displayName: "anonymous", guest: true, preset: "usage" } };
+        },
         beforeTenantTool: (name, args, principal) => platformDeleteRefusal(name, args, principal),
         execute: async (principal, name, args) => {
           const refused = platformDeleteRefusal(name, args, principal);
@@ -1471,8 +1480,8 @@ export async function startAdminConsole(options: {
           return await executeInboundTool(name, args, {
             principal, service,
             ownerLabel: (id: string) => registry.accounts().getUser(id)?.username ?? null,
-            ...(principal.anonymous === true ? {} : { settingsPaths: prepareAccountTenant(options.paths, principal.userId).paths }),
-            ...(principal.anonymous === true ? {} : { models: () => listTenantModels(options.paths, principal.userId), knowledge: {
+            ...(principal.anonymous === true || principal.guest === true ? {} : { settingsPaths: prepareAccountTenant(options.paths, principal.userId).paths }),
+            ...(principal.anonymous === true || principal.guest === true ? {} : { models: () => listTenantModels(options.paths, principal.userId), knowledge: {
               list: async (userId: string) => {
                 const tenant = prepareAccountTenant(options.paths, userId).paths;
                 return await listVisibleKnowledge({ paths: tenant, credentials: CredentialStore.open(tenant.credentialsFile) });

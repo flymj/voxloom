@@ -15,6 +15,8 @@ export interface McpPrincipal {
   preset?: "usage" | "management";
   /** No personal token: read-only discovery of published Agents; every stateful operation requires authentication. */
   anonymous?: true;
+  /** A recoverable anonymous task session, admitted only through an entry's explicit anonymous execution grant. */
+  guest?: true;
 }
 
 /** A tool call's business outcome. `isError` maps to MCP `isError`; credentials and paths never enter a payload. */

@@ -22,7 +22,7 @@ import { runLogin } from "../src/cli/login.ts";
 const cleanups: Array<() => void | Promise<void>> = [];
 afterEach(async () => { for (const stop of cleanups.splice(0).reverse()) await stop(); });
 
-interface McpReply { status: number; body: any }
+interface McpReply { status: number; body: any; sessionId?: string }
 interface ToolReply { isError: boolean; payload: any }
 
 async function fixture() {
@@ -119,14 +119,15 @@ async function fixture() {
     method, headers: { cookie: `voxloom_session=${session.sessionToken}`, "x-voxloom-account-id": session.user.userId, origin: parent.origin, "content-type": "application/json" },
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
   });
-  const rpc = async (token: string | null, method: string, params: unknown, id: string | number | null = 1): Promise<McpReply> => {
+  const rpc = async (token: string | null, method: string, params: unknown, id: string | number | null = 1, sessionId?: string): Promise<McpReply> => {
     const headers: Record<string, string> = { "content-type": "application/json" };
     if (token !== null) headers.authorization = `Bearer ${token}`;
+    if (sessionId !== undefined) headers["mcp-session-id"] = sessionId;
     const response = await fetch(`${parent.origin}/api/mcp/v1`, {
       method: "POST", headers, body: JSON.stringify({ jsonrpc: "2.0", ...(id === null ? {} : { id }), method, params }),
     });
     const text = await response.text();
-    return { status: response.status, body: text === "" ? null : JSON.parse(text) };
+    return { status: response.status, body: text === "" ? null : JSON.parse(text), ...(response.headers.get("mcp-session-id") === null ? {} : { sessionId: response.headers.get("mcp-session-id")! }) };
   };
   const call = async (token: string, name: string, args: Record<string, unknown>): Promise<ToolReply> => {
     const reply = await rpc(token, "tools/call", { name, arguments: args });
@@ -524,6 +525,48 @@ test("no token discovers published Agents but cannot submit work", async () => {
   expect(errorPayload.code).toBe("auth_required");
   const createDenied = await f.rpc(null, "tools/call", { name: "create_agent", arguments: { name: "匿名创建", idempotencyKey: randomUUID() } });
   expect(JSON.parse(createDenied.body.result.content[0].text).code).toBe("auth_required");
+});
+
+test("an explicitly enabled public entry admits a bounded anonymous task through an MCP session capability", async () => {
+  const f = await fixture();
+  const owner = await f.mcpToken(f.alice);
+  const created = await f.call(owner, "create_agent", { name: "Anonymous reviewer", idempotencyKey: randomUUID() });
+  const published = await f.call(owner, "publish_agent", {
+    ref: created.payload.ref, expectedRevision: 1, audience: "public", anonymousExecution: true,
+  });
+  expect(published.isError).toBe(false);
+  const initialized = await f.rpc(null, "initialize", { protocolVersion: "2024-11-05", clientInfo: { name: "anonymous-test", version: "1" } });
+  expect(initialized.sessionId).toMatch(/^vgs_[0-9a-f]{64}$/u);
+  const session = initialized.sessionId!;
+  const submitted = await f.rpc(null, "tools/call", { name: "submit_task", arguments: { agent: created.payload.ref, input: "MARK-OK", idempotencyKey: randomUUID() } }, 2, session);
+  expect(submitted.status).toBe(200);
+  const task = JSON.parse(submitted.body.result.content[0].text);
+  expect(task.status).not.toBe("failed");
+  for (let i = 0; i < 400; i += 1) {
+    const view = await f.rpc(null, "tools/call", { name: "get_task", arguments: { taskId: task.taskId } }, 3, session);
+    const payload = JSON.parse(view.body.result.content[0].text);
+    if (["completed", "failed", "cancelled"].includes(payload.status)) { expect(payload.status).toBe("completed"); break; }
+    await Bun.sleep(25);
+  }
+  const listed = await f.rpc(null, "tools/call", { name: "list_tasks", arguments: {} }, 4, session);
+  expect(JSON.parse(listed.body.result.content[0].text).tasks.map((row: any) => row.taskId)).toContain(task.taskId);
+  // No session capability or a different one cannot read the guest task.
+  expect(JSON.parse((await f.rpc(null, "tools/call", { name: "get_task", arguments: { taskId: task.taskId } })).body.result.content[0].text).code).toBe("auth_required");
+  const other = await f.rpc(null, "initialize", { protocolVersion: "2024-11-05" });
+  const foreign = await f.rpc(null, "tools/call", { name: "get_task", arguments: { taskId: task.taskId } }, 5, other.sessionId!);
+  expect(JSON.parse(foreign.body.result.content[0].text).code).toBe("not_found");
+  // The same guest session can cancel/query only its own work, never publish or create an Agent.
+  expect(JSON.parse((await f.rpc(null, "tools/call", { name: "create_agent", arguments: { name: "no" } }, 6, session)).body.result.content[0].text).code).toBe("scope_required");
+});
+
+test("anonymous execution stays off by default even for a public entry", async () => {
+  const f = await fixture();
+  const owner = await f.mcpToken(f.alice);
+  const created = await f.call(owner, "create_agent", { name: "No anon", idempotencyKey: randomUUID() });
+  await f.call(owner, "publish_agent", { ref: created.payload.ref, expectedRevision: 1, audience: "public", anonymousExecution: false });
+  const initialized = await f.rpc(null, "initialize", { protocolVersion: "2024-11-05" });
+  const denied = await f.rpc(null, "tools/call", { name: "submit_task", arguments: { agent: created.payload.ref, input: "x", idempotencyKey: randomUUID() } }, 2, initialized.sessionId);
+  expect(JSON.parse(denied.body.result.content[0].text).code).toBe("anonymous_execution_required");
 });
 
 test("a published Agent is discoverable by another account but stays non-callable without a grant", async () => {

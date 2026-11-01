@@ -171,6 +171,9 @@ export async function executeInboundTool(name: string, args: Record<string, unkn
         const idempotencyKey = requireString(args.idempotencyKey, "idempotencyKey", 1, 200);
         const entry = context.service.mcpEntry(ref.ownerAccountId, ref.agentId);
         if (entry !== null) {
+          if (principal.guest === true && (entry.audience !== "public" || !entry.anonymousExecution)) {
+            return toolError("anonymous_execution_required", "This entry does not enable anonymous execution. Sign in with a personal mcp-scoped token.");
+          }
           const usable = context.service.mcpEntryUsable(entry, principal.userId, principal.anonymous === true);
           if (!usable.ok) {
             return toolError(usable.reason === "not_granted" ? "not_granted" : usable.reason === "anonymous_execution_required" ? "auth_required" : "not_found",
