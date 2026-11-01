@@ -13,7 +13,7 @@ export const OPERATIONS_MAX = 20;
 const RESULT_JSON_MAX = 70_000;
 export interface TaskView {
   linkedHistory?: boolean;
-  id: string; owner: string; input: string; source: "web" | "dingtalk" | "workbench" | "routine" | "agent" | "a2a" | "digital_twin";
+  id: string; owner: string; input: string; source: "web" | "dingtalk" | "workbench" | "routine" | "agent" | "a2a" | "digital_twin" | "mcp";
   agent: { ownerAccountId: string; agentId: string; revision: number };
   state: typeof taskStates[number]; createdAt: number; revision: number; revokedAt: number | null;
   pins: { provider: Provider; generation: number | null; identity: Identity | null }[];
@@ -48,11 +48,11 @@ function rehearsalFlag(value: unknown): boolean { if (value === undefined) retur
 export function taskView(value: unknown, owner: string, expectedId?: string): TaskView {
   const dto = record(value), request = record(dto.request), id = uuid(request.requestId), userId = uuid(request.userId);
   if (userId !== owner || (expectedId !== undefined && id !== expectedId)) throw new Error("Task unavailable");
-  const source = record(request.source), sourceProvider = oneOf(source.provider, ["web", "dingtalk", "workbench", "routine", "agent", "a2a", "digital_twin"] as const);
+  const source = record(request.source), sourceProvider = oneOf(source.provider, ["web", "dingtalk", "workbench", "routine", "agent", "a2a", "digital_twin", "mcp"] as const);
   text(source.connectionScope, 512); text(source.conversationId); text(source.messageId);
   const agent = record(request.agent), agentRef = { ownerAccountId: uuid(agent.ownerAccountId), agentId: text(agent.agentId), revision: integer(agent.revision) };
   const policy = record(request.policy); integer(policy.revision); integer(policy.catalogRevision, 1);
-  const actions = list(policy.actionIds, 6).map(item => oneOf(item, actionIds)); if (!actions.length) throw new Error("Invalid task"); unique(actions);
+  const actions = list(policy.actionIds, 6).map(item => oneOf(item, actionIds)); unique(actions);
   digest(request.inputDigest); oneOf(request.audience, ["private"]);
   const pins = list(request.accountPins, 2).map(item => { const pin = record(item); return { provider: oneOf(pin.provider, providers), generation: nullableInteger(pin.generation, 1), identity: identity(pin.identity) }; }); unique(pins.map(pin => pin.provider));
   const approvals = list(dto.approvals, 100).map(item => {

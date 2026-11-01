@@ -347,7 +347,11 @@ const actionId = z.enum(["a1.workitem.get", "a1.ci.run.get", "acode.project.get"
 const pin = z.object({ provider, generation: positive.nullable(), identity: identity.nullable() }).strict();
 const taskRequest = z.object({
   requestId: personalUuidSchema, userId: personalUuidSchema,
-  source: z.object({ provider: z.enum(["web", "dingtalk", "workbench", "routine", "agent", "a2a", "digital_twin"]), connectionScope: text(512), conversationId: text(), messageId: text(), correlationId: text(128).optional() }).strict(),
+  source: z.object({
+    provider: z.enum(["web", "dingtalk", "workbench", "routine", "agent", "a2a", "digital_twin", "mcp"]),
+    connectionScope: text(512), conversationId: text(), messageId: text(), correlationId: text(128).optional(),
+    mcpEntry: z.object({ entryId: personalUuidSchema, ownerAccountId: personalUuidSchema, agentId: text(), revision: positive, fingerprint: digest }).strict().optional(),
+  }).strict().refine(source => source.mcpEntry === undefined || source.provider === "mcp" || source.provider === "agent"),
   agent,
   policy: z.object({ revision: integer, catalogRevision: positive,
     actionIds: z.array(actionId).max(6).refine(value => new Set(value).size === value.length) }).strict(),
