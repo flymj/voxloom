@@ -166,15 +166,18 @@ export function entryPayload(entry: McpEntryView, ownerLabel?: string | null): R
 }
 
 /** A published Agent summary for callers who do not hold a personal grant; never instructions or resources. */
-export function publishedAgentPayload(entry: McpEntryView, agent: AgentDefinition, principalId: string, ownerLabel?: string | null): Record<string, unknown> {
+export function publishedAgentPayload(entry: McpEntryView, agent: AgentDefinition, principalId: string, ownerLabel?: string | null, anonymous = false): Record<string, unknown> {
   const view: PersonalAgentView = {
     ownerAccountId: entry.ownerAccountId, agentId: entry.agentId, revision: entry.agentRevision, name: agent.displayName,
     access: agent.pzoneAccess, serviceProfile: agent.serviceProfile, kind: "local", a2aCardUrl: null, a2aAuth: "none",
     a2aPublished: agent.a2aPublished, readOnly: agent.readOnly, maxTaskRuntimeSeconds: agent.limits.maxTaskRuntimeSeconds,
   };
+  const callable = entry.enabled && agent.enabled && principalId !== "" && (!anonymous || entry.anonymousExecution);
   return { ...agentPayload(view, principalId, {
-    submitTask: entry.enabled && agent.enabled && principalId !== "",
-    ...(principalId === "" ? { reason: entry.anonymousExecution ? "anonymous_execution_pending" : "anonymous_execution_required" } : {}),
+    submitTask: callable,
+    ...(callable ? {} : { reason: entry.anonymousExecution
+      ? principalId === "" ? "anonymous_execution_pending" : "anonymous_session_required"
+      : "anonymous_execution_required" }),
   }), entry: entryPayload(entry, ownerLabel) };
 }
 

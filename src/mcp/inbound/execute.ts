@@ -92,7 +92,7 @@ export async function executeInboundTool(name: string, args: Record<string, unkn
           const published = context.agents.discoverPublic?.() ?? [];
           const entryRefs = new Set(entries.map(item => `${item.entry.ownerAccountId}\u0000${item.entry.agentId}`));
           return ok({ agents: [
-            ...entries.map(item => publishedAgentPayload(item.entry, item.agent, "", context.ownerLabel?.(item.entry.ownerAccountId))),
+            ...entries.map(item => publishedAgentPayload(item.entry, item.agent, "", context.ownerLabel?.(item.entry.ownerAccountId), true)),
             ...published.filter(view => !entryRefs.has(`${view.ownerAccountId}\u0000${view.agentId}`))
               .map(view => agentPayload(view, "", { submitTask: false, reason: "anonymous_execution_required" })),
           ] });
@@ -107,7 +107,7 @@ export async function executeInboundTool(name: string, args: Record<string, unkn
           ...usable.filter(view => !entryRefs.has(`${view.ownerAccountId}\u0000${view.agentId}`))
             .filter(view => owned === undefined || view.ownerAccountId !== principal.userId)
             .map(view => agentPayload(view, principal.userId)),
-          ...entries.map(item => publishedAgentPayload(item.entry, item.agent, principal.userId, context.ownerLabel?.(item.entry.ownerAccountId))),
+          ...entries.map(item => publishedAgentPayload(item.entry, item.agent, principal.userId, context.ownerLabel?.(item.entry.ownerAccountId), principal.guest === true)),
           // Discovery of a public Agent is not an invocation grant; say why it cannot be called yet.
           ...publicOnly.filter(view => !entryRefs.has(`${view.ownerAccountId}\u0000${view.agentId}`))
             .map(view => agentPayload(view, principal.userId, { submitTask: false, reason: "not_granted" })),
@@ -146,7 +146,7 @@ export async function executeInboundTool(name: string, args: Record<string, unkn
           const agent = context.service.mcpEntryAgent(entry);
           if (agent !== null) {
             if (principal.userId === entry.ownerAccountId) return ok({ ...ownedAgentPayload(principal.userId, agent), entry: entryPayload(entry) });
-            return ok(publishedAgentPayload(entry, agent, principal.userId));
+            return ok(publishedAgentPayload(entry, agent, principal.userId, context.ownerLabel?.(entry.ownerAccountId), principal.guest === true));
           }
         }
         if (principal.anonymous === true) {
