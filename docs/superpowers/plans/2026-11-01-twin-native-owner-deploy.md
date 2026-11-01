@@ -38,6 +38,8 @@
 
 ## 用户确认后追加的维护准备
 
+- 用户明确只有 flymj 普通用户权限，执行进程继续使用该帐号。实际 Linux `/proc` 扫描被受保护的同 UID PAM／SSH 进程拒绝；未跳过未知进程，也未修改线上数据库，三个旧服务已恢复。
+- 改用 Linux 内核写租约证据：固定 Bun 1.3.14，在任何 SQL 前取得 SQLite 现有 FD 租约，保留服务／worker 门禁与文件身份；提交后失效保留实际已提交撤权和审计，不宣称回滚。临时库在服务器 `/home`、`/tmp` 均验证事务、备份、冲突打开立即失效和 hot journal 构造不恢复；集成及新候选验证后再准备正式清单。
 - 用户选择继续准备隔离迁移，再部署；真实 apply 仍待完整 manifest 的单独确认。
 - 已支持精确 schema26 的30条混合占用，以及3条明确来源的未知定时投递退役、3条没有任何 admission 的原样跳过记录。原 claim/slot 不变；不重跑、不补发、不认定送达。
 - 关联隔离与原 schedule 联合验证：168 pass、0 fail、781 assertions；server typecheck 通过。独立审查确认唯一批准的投递状态 delta、CAS/savepoint、备份和永久 receipt 校验。
