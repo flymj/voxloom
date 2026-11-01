@@ -209,6 +209,11 @@ test("create_agent defaults the platform model, is idempotent, updates with expe
   expect(again.isError).toBe(false);
   expect(again.payload.agentId).toBe(first.payload.agentId);
 
+  // Configuration is part of the request: the same key cannot silently create a differently configured Agent.
+  const mismatched = await f.call(token, "create_agent", { name: "MCP 助手", idempotencyKey: key, continuousTask: { enabled: true } });
+  expect(mismatched.isError).toBe(true);
+  expect(mismatched.payload.code).toBe("idempotency_conflict");
+
   const agents = await f.call(token, "list_agents", {});
   expect(agents.isError).toBe(false);
   const found = agents.payload.agents.filter((agent: { agentId: string }) => agent.agentId === first.payload.agentId);

@@ -10,6 +10,7 @@ import {
 } from "./tools.ts";
 import type { McpEntryInput } from "../../accounts/personal-tools/mcp-entry-store.ts";
 import type { AgentTeam } from "../../domain.ts";
+import { featureEnabled } from "../../config/features.ts";
 
 export interface InboundToolContext {
   principal: McpPrincipal;
@@ -185,6 +186,7 @@ export async function executeInboundTool(name: string, args: Record<string, unkn
           throw new McpToolError("invalid_arguments", "teamId and teamRevision must be given together.");
         }
         const team = teamId === undefined ? undefined : { teamId, revision: teamRevision! };
+        if (team !== undefined && !featureEnabled("teams")) return toolError("team_unavailable", "Teams are not enabled in this build.");
         const entry = context.service.mcpEntry(ref.ownerAccountId, ref.agentId);
         if (entry !== null) {
           if (team !== undefined) {
@@ -282,6 +284,7 @@ export async function executeInboundTool(name: string, args: Record<string, unkn
       }
       case "list_teams": {
         if (principal.anonymous === true || principal.guest === true) return toolError("auth_required", "Teams require a personal mcp-scoped token.");
+        if (!featureEnabled("teams")) return toolError("unavailable", "Teams are not enabled in this build.");
         if (context.teams === undefined) return toolError("unavailable", "Team listing is unavailable in this deployment.");
         return ok({ teams: context.teams(principal.userId).map(teamPayload) });
       }

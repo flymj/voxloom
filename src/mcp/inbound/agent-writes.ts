@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import type { AdminService } from "../../admin/admin-service.ts";
-import { AdminAgentDeleteError, AdminConfirmationRequiredError, AdminRevisionConflictError } from "../../admin/admin-service.ts";
+import { AdminAgentDeleteError, AdminConfirmationRequiredError, AdminKnowledgeSourceError, AdminMcpServerError, AdminRevisionConflictError } from "../../admin/admin-service.ts";
 import { applyAgentModelDefault } from "../../admin/agent-model-defaults.ts";
 import type { AccountStore } from "../../accounts/store.ts";
 import type { AgentCreateInput } from "../../domain.ts";
@@ -57,6 +57,8 @@ async function executeTenantAgentToolInner(name: string, args: Record<string, un
     const requestDigest = createHash("sha256").update(JSON.stringify({
       version: 1, name: displayName, model: model ?? null, instructions: instructions ?? null,
       access: access ?? null, a2aPublished: a2aPublished ?? null,
+      // Configuration is part of the request: reusing a key with different settings is a conflict, never a silent replay.
+      configuration: agentConfiguration(args, false),
     })).digest("hex");
     const reconciliation = () => toolError("idempotency_reconciliation_required", "The prior outcome or request is unknown; reconcile this key before creating another Agent.");
     const replay = (): ToolOutcome | null => {
@@ -190,6 +192,9 @@ function tenantError(error: unknown): ToolOutcome {
     return error.code === "agent_delete_enabled"
       ? toolError("agent_enabled", "Disable the Agent (update_agent with enabled=false) before deleting it.")
       : toolError("agent_referenced", "The Agent is still referenced by an installation, team, group grant or schedule.");
+  }
+  if (error instanceof AdminKnowledgeSourceError || error instanceof AdminMcpServerError) {
+    return toolError("invalid_arguments", error.message);
   }
   if (error instanceof Error && /not found/iu.test(error.message)) return toolError("not_found", "Agent not found.");
   return toolError("internal_error", "The Agent operation could not be completed.");

@@ -176,9 +176,10 @@ test("continuous tasks are listed and controlled only through their own source p
   const coordinator = f.registry.createAgent({ displayName: "Watcher", modelId: "fixture.model", instructions: "Watch.", continuousTask: { enabled: true } });
   const now = Date.now();
   const loop = f.service.loops().createQueued({
-    conversationKey: JSON.stringify([caller, "web", `web:${caller}`, caller, PLATFORM_OWNER_ACCOUNT_ID, coordinator.agentId]),
+    conversationKey: JSON.stringify([caller, "dingtalk", "group:g1", "cid", PLATFORM_OWNER_ACCOUNT_ID, coordinator.agentId]),
     agentId: coordinator.agentId, goal: "Watch the release", now, sessionKey: "s",
-    source: { provider: "web", connectionScope: `web:${caller}`, conversationId: caller, messageId: "m0" },
+    source: { request: { userId: caller, agent: { ownerAccountId: PLATFORM_OWNER_ACCOUNT_ID, agentId: coordinator.agentId },
+      source: { provider: "dingtalk", connectionScope: "group:g1", conversationId: "cid" } }, delegation: null },
   });
   expect(f.service.listLoops(caller)).toEqual([expect.objectContaining({ loopId: loop.loopId, status: "waiting", revision: 1 })]);
   expect(f.service.listLoops(other)).toEqual([]);

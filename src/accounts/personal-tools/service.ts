@@ -1807,11 +1807,12 @@ export class PersonalToolsService implements PersonalHttpService {
 
   /** The personal identity a loop's source is bound to; null means this surface cannot attribute it. */
   #loopPrincipal(loop: import("../../loops/store.ts").LoopRecord): string | null {
-    const source = loop.source as { provider?: unknown; conversationId?: unknown } | null;
-    if (source === null || typeof source !== "object" || typeof source.conversationId !== "string") return null;
-    if (source.provider === "web") return source.conversationId;
-    if (source.provider === "mcp" && source.conversationId.startsWith("mcp:")) return source.conversationId.slice(4);
-    return null;
+    const frozen = loop.source as {
+      request?: { userId?: unknown; agent?: { ownerAccountId?: unknown } };
+      intake?: { userId?: unknown };
+    } | null;
+    const userId = frozen?.request?.userId ?? frozen?.intake?.userId;
+    return typeof userId === "string" && userId !== "" ? userId : null;
   }
 
   /** Continuous tasks whose own source belongs to this principal; other conversation kinds stay behind their own gates. */
@@ -1826,8 +1827,8 @@ export class PersonalToolsService implements PersonalHttpService {
     const loop = this.#store.loops().get(loopId);
     if (loop === null || this.#loopPrincipal(loop) !== userId) throw new PersonalControlError("NOT_FOUND", "Continuous task not found.");
     if (action === "resume") {
-      const source = loop.source as { provider?: string; mcpEntry?: { ownerAccountId?: string } } | null;
-      const owner = source?.mcpEntry?.ownerAccountId ?? (source?.provider === "web" ? userId : null);
+      const frozen = loop.source as { request?: { agent?: { ownerAccountId?: unknown } } } | null;
+      const owner = typeof frozen?.request?.agent?.ownerAccountId === "string" ? frozen.request.agent.ownerAccountId : null;
       const agent = owner === null || this.#execution === null ? null
         : (this.#execution.loadAgent ?? loadTenantAgentDefinition)(this.#execution.paths, { ownerAccountId: owner, agentId: loop.agentId, revision: 0 });
       if (agent === null || !agent.enabled || agent.kind !== "local" || !agent.continuousTask.enabled) {
