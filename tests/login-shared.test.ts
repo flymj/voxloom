@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { resolvePaths } from "../src/config/paths.ts";
 import { MyClient } from "../src/cli/my/client.ts";
 import { establishMcpSession } from "../src/cli/mcp-bridge/login.ts";
-import { readMcpSession } from "../src/cli/mcp-bridge/session.ts";
+import { readMcpSession, writeMcpSession } from "../src/cli/mcp-bridge/session.ts";
 
 const cleanups: Array<() => void> = [];
 afterEach(() => { for (const cleanup of cleanups.splice(0).reverse()) cleanup(); });
@@ -37,6 +37,21 @@ test("login issues the personal MCP credential with the existing cookie and stor
   expect(session).toMatchObject({ token: TOKEN, tokenId: "t1", accountId: "user-1", expiresAt: 9_999_999_999_999 });
   expect(calls).toEqual([{ method: "POST", url: "/api/auth/v1/tokens", body: { scope: "mcp" }, cookie: `voxloom_session=${"c".repeat(43)}`, origin: ORIGIN }]);
   expect(readMcpSession(p, ORIGIN)).toMatchObject({ token: TOKEN, accountId: "user-1" });
+});
+
+test("logging in again revokes the previous MCP credential before issuing a new one", async () => {
+  const p = paths();
+  writeMcpSession(p, ORIGIN, { token: TOKEN, tokenId: "old-token", accountId: "user-1" });
+  const calls: string[] = [];
+  const next = `vlu_${"c".repeat(43)}`;
+  const fetchImpl = async (input: string, init: RequestInit) => {
+    calls.push(`${String(init.method)} ${new URL(input).pathname}`);
+    return Response.json({ token: next, tokenId: "new-token", accountId: "user-1", scope: "mcp", expiresAt: 9_999_999_999_999 }, { status: 201 });
+  };
+  const session = await establishMcpSession(client(fetchImpl), p, ORIGIN);
+  expect(calls).toEqual(["DELETE /api/auth/v1/tokens/old-token", "POST /api/auth/v1/tokens"]);
+  expect(session).toMatchObject({ token: next, tokenId: "new-token" });
+  expect(readMcpSession(p, ORIGIN)?.tokenId).toBe("new-token");
 });
 
 test("login reports an actionable failure without storing a partial credential", async () => {

@@ -482,12 +482,7 @@ export function effectiveDefaultModel(
 function configuredDefaultModel(
   payload: VoxLoomProvisions | SharedVoxLoomProvisions,
 ): DefaultModelProvision | null {
-  const configured = payload.defaultModel;
-  if (configured === null) return null;
-  return sharedProviderEntries(payload).some((provider) =>
-    provider.providerId === configured.providerId && provider.models.includes(configured.model))
-    ? { ...configured }
-    : null;
+  return effectiveDefaultModel(payload);
 }
 
 /** Root provisions on the platform; a tenant sees the distributed shared view. */

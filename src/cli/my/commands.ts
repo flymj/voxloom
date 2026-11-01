@@ -186,7 +186,8 @@ async function logout(args: string[], context: MyContext): Promise<CliResult> {
       await new MyClient(session, context.fetch).request("DELETE", `/api/auth/v1/tokens/${encodeURIComponent(mcp.tokenId)}`);
     } catch (error) {
       // An expired session cannot revoke anything; the local profile is still removed. Any other failure keeps it.
-      const alreadyGone = error instanceof MyError && error.code === "unauthorized";
+      // 401 = the session is gone; 404 = the token was already revoked elsewhere. Both mean nothing left to revoke.
+      const alreadyGone = error instanceof MyError && (error.code === "unauthorized" || error.status === 404 || error.code === "not_found");
       if (!alreadyGone) {
         const reason = error instanceof Error ? error.message : String(error);
         return { code: 1, stdout: "", stderr: `注销未完成：MCP 凭据吊销失败，凭据已保留（${reason}）` };

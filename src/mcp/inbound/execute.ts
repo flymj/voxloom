@@ -107,7 +107,15 @@ export async function executeInboundTool(name: string, args: Record<string, unkn
           }
           return toolError("not_found", "Agent not found or not callable by this principal.");
         }
-        const task = await service.createTask(principal.userId, { agent: { ...ref, revision: view.revision }, input, idempotencyKey });
+        let task;
+        try {
+          task = await service.createTask(principal.userId, { agent: { ...ref, revision: view.revision }, input, idempotencyKey });
+        } catch (error) {
+          if (error instanceof PersonalControlError && error.code === "CONFLICT") {
+            return toolError("idempotency_conflict", "This idempotencyKey was already used for a different request.");
+          }
+          throw error;
+        }
         return ok(taskPayload(task));
       }
       case "get_task": {

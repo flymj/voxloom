@@ -53,7 +53,10 @@ async function executeTenantAgentToolInner(name: string, args: Record<string, un
         agentId: created.agentId, revision: created.revision, ref: agentRef({ ownerAccountId: deps.ownerAccountId, agentId: created.agentId }),
         name: created.displayName, modelId: created.modelId, modelSource: resolved.modelSource,
       };
-      if (idempotencyKey !== undefined) deps.accounts.completeMcpIdempotency(principal.userId, name, idempotencyKey, payload);
+      // The Agent exists even if recording the retry result fails: never release the claim (that would duplicate it).
+      if (idempotencyKey !== undefined) {
+        try { deps.accounts.completeMcpIdempotency(principal.userId, name, idempotencyKey, payload); } catch { /* retry reports in-progress; the Agent is not duplicated */ }
+      }
       return ok(payload);
     } catch (error) {
       if (idempotencyKey !== undefined) deps.accounts.releaseMcpIdempotency(principal.userId, name, idempotencyKey);

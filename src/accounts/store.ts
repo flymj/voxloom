@@ -896,6 +896,8 @@ export class AccountStore {
     return guarded(() => {
       const owner = identifier(principal), name = idempotencyTool(tool), idem = idempotencyKey(key), at = timestamp(now);
       return this.db.transaction(() => {
+        // Completed results are only needed for retry windows; hollow claims older than five minutes are abandoned.
+        this.db.query("DELETE FROM mcp_tool_idempotency WHERE created_at<?").run(Math.max(0, at - 30 * 86_400_000));
         this.db.query(`DELETE FROM mcp_tool_idempotency
           WHERE principal=? AND tool=? AND idem_key=? AND response_json='{}' AND created_at<?`)
           .run(owner, name, idem, Math.max(0, at - 5 * 60_000));

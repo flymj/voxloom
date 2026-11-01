@@ -1399,10 +1399,9 @@ export async function startAdminConsole(options: {
             const user = registry.accounts().getUser(ownAccountId);
             return { ok: true, principal: { userId: ownAccountId, displayName: user?.displayName ?? ownAccountId } };
           }
-          const user = bearer === undefined ? null : registry.accounts().getMcpAccessToken(bearer, origin);
-          if (user === null) return { ok: false, status: 401, code: "unauthorized", message: "A personal mcp-scoped access token is required." };
-          if (ownAccountId === null || user.userId !== ownAccountId) return { ok: false, status: 403, code: "forbidden", message: "This token belongs to another account." };
-          return { ok: true, principal: { userId: user.userId, displayName: user.displayName } };
+          // Workers are internal: only the parent's worker token plus its trusted principal header are accepted.
+          // A personal vlu_ token is validated by the parent (platform audience), never here.
+          return { ok: false, status: 401, code: "unauthorized", message: "Worker authorization is required." };
         },
         execute: (principal, name, args) => executeTenantAgentTool(name, args, principal, {
           admin, accounts: registry.accounts(), ownerAccountId: ownAccountId ?? principal.userId, provisionsRoot: options.paths.root,

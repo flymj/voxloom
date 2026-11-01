@@ -18,6 +18,14 @@ interface Issued {
  * stable, actionable message (never the credential or a response body) and leaves no partial profile.
  */
 export async function establishMcpSession(client: MyClient, paths: VoxLoomPaths, origin: string): Promise<McpSession> {
+  // Re-login rotates the credential: retire the previous one while the session is still valid.
+  try {
+    const { readMcpSession } = await import("./session.ts");
+    const previous = readMcpSession(paths, origin);
+    if (previous?.tokenId !== undefined) {
+      await client.request("DELETE", `/api/auth/v1/tokens/${encodeURIComponent(previous.tokenId)}`).catch(() => undefined);
+    }
+  } catch { /* a missing or unreadable profile is replaced below */ }
   let issued: Issued;
   try {
     issued = await client.request<Issued>("POST", "/api/auth/v1/tokens", { body: { scope: "mcp" } });
