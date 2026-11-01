@@ -21,7 +21,7 @@ async function fixture() {
   expect(await Bun.file(join(projectRoot, "tsconfig.console.json")).exists()).toBe(true);
   const root = await realpath(await mkdtemp(join(tmpdir(), "voxloom-console-types-")));
   temporaryRoots.push(root);
-  for (const file of ["tsconfig.json", "tsconfig.console.json", "tsconfig.workbench-ime.json", "package.json"]) {
+  for (const file of ["tsconfig.json", "tsconfig.console.json", "tsconfig.workbench-ime.json", "tsconfig.workbench-markdown.json", "package.json"]) {
     await cp(join(projectRoot, file), join(root, file));
   }
   await symlink(join(projectRoot, "node_modules"), join(root, "node_modules"));
@@ -29,6 +29,7 @@ async function fixture() {
   await put(root, "src/server.ts", serverSource);
   // The Workbench IME client is the third (browser) type domain.
   await put(root, "src/channels/workbench/ime/client/entry.ts", browserSource);
+  await put(root, "src/channels/workbench/markdown/client/entry.ts", browserSource);
   // Build tests live in the Bun/server domain; never import browser TS into them.
   await put(root, "tests/console-client/spine.test.ts", 'import { expect, test } from "bun:test";\ntest("Bun environment", () => expect(Bun.version).toBeString());\n');
   return root;
@@ -52,14 +53,15 @@ afterEach(async () => {
 });
 
 describe("Console and server type boundaries", () => {
-  test("package scripts expose explicit generation, both type domains and the unchanged verify order", async () => {
+  test("package scripts expose explicit generation, all four type domains and the unchanged verify order", async () => {
     const { scripts } = JSON.parse(await readFile(join(projectRoot, "package.json"), "utf8"));
     expect(scripts["console:build"]).toBe("bun scripts/build-console.ts --write");
     expect(scripts["console:check"]).toBe("bun scripts/build-console.ts --check");
     expect(scripts["typecheck:server"]).toBe("tsc --noEmit");
     expect(scripts["typecheck:console"]).toBe("tsc --noEmit -p tsconfig.console.json");
     expect(scripts["typecheck:workbench-ime"]).toBe("tsc --noEmit -p tsconfig.workbench-ime.json");
-    expect(scripts.typecheck).toBe("bun run typecheck:server && bun run typecheck:console && bun run typecheck:workbench-ime");
+    expect(scripts["typecheck:workbench-markdown"]).toBe("tsc --noEmit -p tsconfig.workbench-markdown.json");
+    expect(scripts.typecheck).toBe("bun run typecheck:server && bun run typecheck:console && bun run typecheck:workbench-ime && bun run typecheck:workbench-markdown");
     expect(scripts.verify).toBe("bun test && bun run typecheck && bun run compile && bun run smoke:compiled && bun run compile:all");
     expect(scripts["compile:all"]).toBe("VOXLOOM_FEATURES=all bun scripts/build.ts");
   });
@@ -98,13 +100,14 @@ describe("Console and server type boundaries", () => {
     expect(result.output).toContain("Cannot find name 'document'");
   }, 30_000);
 
-  test("default typecheck really executes both domains and stops on a server failure", async () => {
+  test("default typecheck really executes all four domains and stops on a server failure", async () => {
     const root = await fixture();
     const valid = run(root, ["run", "typecheck"]);
     expect(valid.status).toBe(0);
     expect(valid.output).toContain("$ tsc --noEmit");
     expect(valid.output).toContain("$ tsc --noEmit -p tsconfig.console.json");
     expect(valid.output).toContain("$ tsc --noEmit -p tsconfig.workbench-ime.json");
+    expect(valid.output).toContain("$ tsc --noEmit -p tsconfig.workbench-markdown.json");
     await put(root, "src/admin/console/client/entry.ts", `${browserSource}\nexport const forbidden = process.argv;\n`);
     const invalidClient = run(root, ["run", "typecheck"]);
     expect(invalidClient.status).not.toBe(0);

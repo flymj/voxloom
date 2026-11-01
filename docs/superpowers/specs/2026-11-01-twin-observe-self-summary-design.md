@@ -24,7 +24,7 @@
 
 ## 版本与部署
 
-截至 2026-11-01 从 GitLab fetch 核验，flyclaw-runtime 最新 master 为 210c6e651b5a6304cb2930c5a3cdaeba5cccb958，Aerie 为 f2addee3b288f39742c8dff104e541ed4d1e9413。部署应固定并核验三仓 revision；现有工作区数字分身多实例改动需完成验证及离线升级检查后再上线 30.21.200.104。发布的提交需分别提交到 GitLab 和 Origin 两条历史。
+截至 2026-11-01 再次从 GitLab fetch 核验，flyclaw-runtime 最新 master 为 fcc43e92e325819138a22c5354b1f038dcab8bb7，Aerie 为 5d1e6a9137bb156b5109c2cce855fb5255f4672a。部署应固定并核验三仓 revision；现有工作区数字分身多实例改动需完成验证及离线升级检查后再上线 30.21.200.104。发布的提交需分别提交到 GitLab 和 Origin 两条历史。
 
 远端只读预检确认：personal control schema 为 26，目标版本为 36；serve、console、local-executor 三个用户服务均在运行。当前升级入口只采集 Darwin/launchd 证据，因此需补齐 Linux/systemd 的同等离线证据检查，并在部署中停止、禁用和恢复三项服务、备份个人 control 数据库，再执行显式升级。不得绕过持久化占用或不确定发送检查。远端 Aerie 有未跟踪文件，构建使用独立干净源码，保留现场。
 
