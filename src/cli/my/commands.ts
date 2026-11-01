@@ -90,10 +90,11 @@ async function dispatch(args: readonly string[], context: MyContext): Promise<Cl
   if (group === "models" || group === "model") return models(action, rest, context);
   if (group === "task") return task(action, rest, context);
   if (group === "loop") return loops(action, rest, context);
+  if (group === "mcp") return mcpServers(action, rest, context);
   if (group === "capability-shares") return capabilityShares(action, rest, context);
   if (group === "grants") return grants(action, rest, context);
   if (group === "skill-library") return skillLibrary(action, rest, context);
-  throw new Error("用法：voxloom my login|status|logout|team|agent|task|loop|capability-shares|grants|skill-library ...");
+  throw new Error("用法：voxloom my login|status|logout|team|agent|task|loop|mcp|capability-shares|grants|skill-library ...");
 }
 
 function rejectPassword(args: readonly string[]): void {
@@ -779,6 +780,28 @@ async function loops(action: string | undefined, rest: readonly string[], contex
     return success(json ? value : `${text}连续任务 ${value.loopId}，状态 ${value.status}，版本 ${value.revision}`, json);
   }
   throw new Error("用法：voxloom my loop list|pause|resume|stop --loop ID --expected-revision N");
+}
+
+async function mcpServers(action: string | undefined, rest: readonly string[], context: MyContext): Promise<CliResult> {
+  const json = context.json;
+  if (action === "list") {
+    const options = parseOptions(rest, ["--server"]);
+    const value = await clientFor(context, options).request<any>("GET", "/api/auth/v1/mcp-servers");
+    const rows: any[] = Array.isArray(value?.servers) ? value.servers : [];
+    if (json) return success(value, true);
+    if (rows.length === 0) return success("没有已配置的 MCP 服务", false);
+    return success(rows.map((row) => `${row.serverId}  ${row.label}${row.readOnly ? "  只读" : ""}`).join("\n"), false);
+  }
+  if (action === "test") {
+    const options = parseOptions(rest, ["--server", "--id"]);
+    const serverId = required(options, "--id");
+    const value = await clientFor(context, options).request<any>("POST", `/api/auth/v1/mcp-servers/${encodeURIComponent(serverId)}/test`);
+    if (json) return success(value, true);
+    const tools: any[] = Array.isArray(value?.tools) ? value.tools : [];
+    return success([`${value.serverId}  ${value.label}  可用${value.readOnly ? "（只读）" : ""}`,
+      ...tools.map((tool) => `  ${tool.name}  ${tool.level}  ${tool.description ?? ""}`)].join("\n"), false);
+  }
+  throw new Error("用法：voxloom my mcp list|test --id ID");
 }
 
 async function taskCreate(rest: readonly string[], context: MyContext): Promise<CliResult> {

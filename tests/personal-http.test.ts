@@ -83,6 +83,12 @@ async function fixture() {
     collaboration: async (...args) => record("collaboration" as keyof PersonalHttpService, args, { calls: [], messages: [], artifacts: [], evidence: [] }),
     artifactDownload: async (...args) => record("artifactDownload" as keyof PersonalHttpService, args, { name: "报告 v1.md", mediaType: "text/markdown", bytes: new TextEncoder().encode("# body") }),
     teamLimits: () => { calls.push({ method: "teamLimits", args: [] }); return { maxChildrenPerTask: 6, maxDepth: 2, maxMembers: 12, ceilings: { maxChildrenPerTask: 12, maxDepth: 4 } }; },
+    listMcpServers: (userId) => { calls.push({ method: "listMcpServers" as keyof PersonalHttpService, args: [userId] });
+      return [{ serverId: "gitlab", label: "GitLab", readOnly: true }]; },
+    testMcpServer: async (...args) => record("testMcpServer" as keyof PersonalHttpService, args, {
+      serverId: "gitlab", label: "GitLab", readOnly: true,
+      tools: [{ name: "read_file", level: "read", levelSource: "annotation", description: "Read a file" }],
+    }),
     listLoops: (userId) => { calls.push({ method: "listLoops" as keyof PersonalHttpService, args: [userId] });
       return [{ loopId: otherId, goal: "Watch", status: "waiting", revision: 1, nextWakeAt: null, summary: "", updatedAt: 100, resources: [] }]; },
     controlLoop: async (...args) => record("controlLoop" as keyof PersonalHttpService, args, {
@@ -972,6 +978,21 @@ async function scheduleFixture(authorizeAction?: Parameters<typeof createSchedul
   const close = () => { control.close(); scheduleRm(dir, { recursive: true, force: true }); };
   return { ...f, http, store, created, close, ownerAccountId };
 }
+test("mcp servers: list and readiness are authenticated and never expose the endpoint", async () => {
+  const f = await fixture();
+  const servers = root + "mcp-servers";
+  expect((await response(f.http, request(null, servers))).status).toBe(401);
+  const listed = await response(f.http, request(f.alice, servers));
+  expect(listed.status).toBe(200);
+  expect(await listed.json()).toEqual({ servers: [{ serverId: "gitlab", label: "GitLab", readOnly: true }] });
+  expect((await response(f.http, request(f.alice, `${servers}/gitlab/test`, "POST", {}))).status).toBe(200);
+  const tested = await (await response(f.http, request(f.alice, `${servers}/gitlab/test`, "POST", {}))).json();
+  expect(tested).toMatchObject({ serverId: "gitlab", label: "GitLab", readOnly: true,
+    tools: [{ name: "read_file", level: "read", levelSource: "annotation", description: "Read a file" }] });
+  expect(JSON.stringify(tested)).not.toContain("mcp.example.test");
+  expect(f.calls.at(-1)).toEqual({ method: "testMcpServer", args: [f.alice.user.userId, "gitlab"] });
+});
+
 test("loops: list and actions are authenticated, UUID-checked and revision-bound", async () => {
   const f = await fixture();
   const loops = root + "personal-loops";

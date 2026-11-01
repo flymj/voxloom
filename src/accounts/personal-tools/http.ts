@@ -31,6 +31,7 @@ const AGENT_GRANTS = "/api/auth/v1/agent-grants";
 const SCHEDULES = "/api/auth/v1/personal-schedules";
 const TEAMS = "/api/auth/v1/teams";
 const LOOPS = "/api/auth/v1/personal-loops";
+const MCP_SERVERS = "/api/auth/v1/mcp-servers";
 const EVENTS_MAX_LIMIT = 200;
 const EVENTS_DEFAULT_LIMIT = 50;
 const HEADERS = { "cache-control": "no-store", "x-content-type-options": "nosniff", "referrer-policy": "no-referrer" };
@@ -138,6 +139,13 @@ const personalLoopViewSchema = z.object({
 }).strict();
 const personalLoopsSchema = z.object({ loops: z.array(personalLoopViewSchema).max(50) }).strict();
 const loopActionBodySchema = z.object({ expectedRevision: z.number().int().positive() }).strict();
+const mcpServersSchema = z.object({ servers: z.array(z.object({
+  serverId: z.string().min(1), label: z.string(), readOnly: z.boolean(),
+}).strict()).max(1000) }).strict();
+const mcpServerTestSchema = z.object({
+  serverId: z.string().min(1), label: z.string(), readOnly: z.boolean(),
+  tools: z.array(z.object({ name: z.string(), level: z.string(), levelSource: z.string(), description: z.string() }).strict()).max(10_000),
+}).strict();
 
 type Route =
   | PluginRoute
@@ -153,6 +161,8 @@ type Route =
   | { kind: "teamLimits" }
   | { kind: "loops" }
   | { kind: "loopAction"; id: string; action: "pause" | "resume" | "stop" }
+  | { kind: "mcpServers" }
+  | { kind: "mcpServerTest"; id: string }
   | { kind: "teamCheck" | "teamPreview"; id: string }
   | { kind: "scheduleAction"; id: string; action: "pause" | "resume" | "delete" }
   | { kind: "authorize" | "check" | "revoke"; provider: PersonalProvider }
@@ -190,6 +200,9 @@ function route(path: string, method: string): Route {
   const agentEntry = /^\/api\/auth\/v1\/agent-entries\/([^/]+)$/.exec(path);
   if (agentEntry && (method === "PUT" || method === "DELETE")) return { kind: "agentEntry", agentId: input(personalUuidSchema, agentEntry[1]) };
   if (path === MODELS && method === "GET") return { kind: "models" };
+  if (path === MCP_SERVERS && method === "GET") return { kind: "mcpServers" };
+  const mcpServerTest = /^\/api\/auth\/v1\/mcp-servers\/([^/]+)\/test$/.exec(path);
+  if (mcpServerTest && method === "POST") return { kind: "mcpServerTest", id: mcpServerTest[1]! };
   if (path === LOOPS && method === "GET") return { kind: "loops" };
   const loopAction = /^\/api\/auth\/v1\/personal-loops\/([^/]+)\/(pause|resume|stop)$/.exec(path);
   if (loopAction && method === "POST") return { kind: "loopAction", id: input(personalUuidSchema, loopAction[1]), action: loopAction[2] as "pause" | "resume" | "stop" };
@@ -528,7 +541,7 @@ export class PersonalHttp {
 
   async handle(request: Request): Promise<Response | null> {
     const url = new URL(request.url);
-    if (![...PLUGIN_HTTP_PREFIXES, ACCOUNTS, SESSIONS, TASKS, AGENTS, AGENT_ENTRIES, MODELS, AGENT_GRANTS, SCHEDULES, TEAMS, LOOPS, TWIN, TWIN_INSTANCES_PREFIX].some(prefix => url.pathname === prefix || url.pathname.startsWith(prefix + "/"))) return null;
+    if (![...PLUGIN_HTTP_PREFIXES, ACCOUNTS, SESSIONS, TASKS, AGENTS, AGENT_ENTRIES, MODELS, AGENT_GRANTS, SCHEDULES, TEAMS, LOOPS, MCP_SERVERS, TWIN, TWIN_INSTANCES_PREFIX].some(prefix => url.pathname === prefix || url.pathname.startsWith(prefix + "/"))) return null;
     try {
       const selected = route(url.pathname, request.method);
       const userId = this.#user(request); // Authenticate before acquiring/reading any body stream.
@@ -627,6 +640,16 @@ export class PersonalHttp {
           if (unpublish === undefined) return fail("unavailable");
           const deleteBody = input(z.object({ expectedRevision: z.number().int().positive() }).strict(), body);
           return await reply(async () => unpublish(userId, selected.agentId, deleteBody.expectedRevision), mcpEntryViewSchema);
+        }
+        case "mcpServers": {
+          const list = this.service.listMcpServers?.bind(this.service);
+          if (list === undefined) return fail("unavailable");
+          return await reply(async () => ({ servers: list(userId) }), mcpServersSchema);
+        }
+        case "mcpServerTest": {
+          const test = this.service.testMcpServer?.bind(this.service);
+          if (test === undefined) return fail("unavailable");
+          return await reply(() => test(userId, selected.id), mcpServerTestSchema);
         }
         case "loops": {
           const list = this.service.listLoops?.bind(this.service);

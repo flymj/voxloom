@@ -1435,6 +1435,16 @@ export class PersonalToolsService implements PersonalHttpService {
     }
   }
 
+  /** The caller's configured non-KnowLoom MCP servers (ids and labels only, never endpoints or credentials). */
+  listMcpServers(userId: string): Array<{ serverId: string; label: string; readOnly: boolean }> {
+    guarded(() => this.#store.accounts(userId));
+    const paths = this.#execution?.paths ?? null;
+    if (paths === null) return [];
+    return readSettings(prepareAccountTenant(paths, userId).paths).mcpServers
+      .filter(server => server.profile !== "knowloom")
+      .map(server => ({ serverId: server.serverId, label: server.label, readOnly: server.readOnly }));
+  }
+
   /**
    * Read-only readiness check for one MCP server in the caller's own scope: configured now, reachable now, and the
    * tool levels a publication could declare. Never returns URLs, headers or credentials.

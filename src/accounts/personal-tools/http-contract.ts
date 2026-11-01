@@ -221,6 +221,13 @@ export interface PersonalHttpService {
   /** Owner-only: what of a private channel task's result may still be published, and the digest of the exact text the server holds. */
   channelPublishState(userId: string, taskId: string): Promise<PersonalPublishStateView>;
   /** Global agent_call limits, the hard ceilings and the member cap, for the team editor. Absent in fakes; the route then answers 503. */
+  /** Configured non-KnowLoom MCP servers (ids/labels only). Absent in fakes: 503. */
+  listMcpServers?(userId: string): Array<{ serverId: string; label: string; readOnly: boolean }>;
+  /** Read-only readiness of one configured MCP server. Absent in fakes: 503. */
+  testMcpServer?(userId: string, serverId: string): Promise<{
+    serverId: string; label: string; readOnly: boolean;
+    tools: Array<{ name: string; level: string; levelSource: string; description: string }>;
+  }>;
   /** Continuous tasks attributed to the caller's own source; absent in fakes, the route then answers 503. */
   listLoops?(userId: string): Array<Record<string, unknown>>;
   /** Pause/resume/stop one attributed continuous task. Absent in fakes: 503. */
