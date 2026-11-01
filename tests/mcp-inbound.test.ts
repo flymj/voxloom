@@ -603,6 +603,14 @@ test("management MCP tokens add and remove a read-only server while the usage pr
   const refused = await f.call(usage, "add_mcp_server", { serverId: "other", label: "Other", url: "https://mcp.example.test/mcp" });
   expect(refused.isError).toBe(true);
   expect(refused.payload.code).toBe("scope_required");
+  const refusedRemove = await f.call(usage, "remove_mcp_server", { serverId: "gitlab" });
+  expect(refusedRemove.isError).toBe(true);
+  expect(refusedRemove.payload.code).toBe("scope_required");
+  // Another account's tenant has no such server; removal never crosses accounts.
+  const bobManagement = await f.mcpToken(f.bob);
+  const foreignRemove = await f.call(bobManagement, "remove_mcp_server", { serverId: "gitlab" });
+  expect(foreignRemove.isError).toBe(true);
+  expect(foreignRemove.payload.code).toBe("not_found");
 });
 
 test("no token discovers published Agents but cannot submit work", async () => {
