@@ -113,6 +113,31 @@ test("operator read-only commands return the real admin payloads and accept --se
   expect(moved.code).toBe(0);
 });
 
+test("operator agents create, show, update, enable/disable and delete with revisions", async () => {
+  const { op, login } = await fixture();
+  await login();
+  const createdResult = await op(["agents", "create", "--name", "Operator Agent", "--model", "shared-openai:gpt-4o", "--instructions", "Review changes.", "--json"], { json: true });
+  expect(createdResult.code, createdResult.stderr).toBe(0);
+  const created = JSON.parse(createdResult.stdout) as { agentId: string; displayName: string; revision: number };
+  expect(created).toMatchObject({ displayName: "Operator Agent", revision: 1 });
+  const shown = JSON.parse((await op(["agents", "show", "--agent", created.agentId, "--json"], { json: true })).stdout);
+  expect(shown).toMatchObject({ agentId: created.agentId, displayName: "Operator Agent", enabled: true });
+  const updated = JSON.parse((await op(["agents", "update", "--agent", created.agentId, "--expected-revision", "1", "--name", "Operator Agent 2", "--json"], { json: true })).stdout);
+  expect(updated).toMatchObject({ displayName: "Operator Agent 2", revision: 2 });
+  const disabled = JSON.parse((await op(["agents", "disable", "--agent", created.agentId, "--expected-revision", "2", "--json"], { json: true })).stdout);
+  expect(disabled).toMatchObject({ enabled: false, revision: 3 });
+  const enabled = JSON.parse((await op(["agents", "enable", "--agent", created.agentId, "--expected-revision", "3", "--json"], { json: true })).stdout);
+  expect(enabled).toMatchObject({ enabled: true, revision: 4 });
+  const disabledAgain = JSON.parse((await op(["agents", "disable", "--agent", created.agentId, "--expected-revision", "4", "--json"], { json: true })).stdout);
+  expect(disabledAgain).toMatchObject({ enabled: false, revision: 5 });
+  const stale = await op(["agents", "delete", "--agent", created.agentId, "--expected-revision", "1", "--json"], { json: true });
+  expect(stale.code).toBe(2);
+  const deleted = await op(["agents", "delete", "--agent", created.agentId, "--expected-revision", "5", "--json"], { json: true });
+  expect(deleted.code, deleted.stderr).toBe(0);
+  expect(JSON.parse(deleted.stdout)).toEqual({ deleted: true, agentId: created.agentId });
+  expect((await op(["agents", "list", "--json"], { json: true })).stdout).not.toContain(created.agentId);
+});
+
 test("operator provisions writes: add-provider, share, default-model gap and remove-provider", async () => {
   const { console, op, login } = await fixture();
   await login();

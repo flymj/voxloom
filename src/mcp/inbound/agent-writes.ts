@@ -128,10 +128,11 @@ async function executeTenantAgentToolInner(name: string, args: Record<string, un
     const configuration = agentConfiguration(args, true);
     const hasConfiguration = Object.keys(configuration).length > 0;
     const dryRun = optionalBoolean(args.dryRun, "dryRun") ?? false;
-    if (args.acknowledged !== undefined && (!Array.isArray(args.acknowledged) || args.acknowledged.length > 100)) {
-      throw new McpToolError("invalid_arguments", "acknowledged must be a bounded array of change keys.");
+    // A model may propose a widening change but never confirm it on the owner's behalf: there is no caller-supplied
+    // acknowledgement on this channel. The owner confirms in an interactive CLI/Console session.
+    if (args.acknowledged !== undefined) {
+      throw new McpToolError("confirmation_required", "Capability-widening changes cannot be acknowledged over MCP. Ask the owner to confirm in an interactive terminal or the Console.");
     }
-    const acknowledged = ((args.acknowledged ?? []) as unknown[]).map(key => requireString(key, "acknowledged key", 1, 200));
     if (displayName === undefined && model === undefined && instructions === undefined && access === undefined && a2aPublished === undefined && !hasConfiguration && enabled === undefined) {
       throw new McpToolError("invalid_arguments", "At least one Agent field or enabled is required.");
     }
@@ -156,7 +157,7 @@ async function executeTenantAgentToolInner(name: string, args: Record<string, un
       };
       if (dryRun) return ok({ ...deps.admin.previewAgentPatch(ref.agentId, expectedRevision, patch), dryRun: true });
       const { agent: updated } = deps.admin.applyAgentAssistantPatch({
-        agentId: ref.agentId, expectedRevision, patch, acknowledged, source: "assistant", actor: principal.userId,
+        agentId: ref.agentId, expectedRevision, patch, acknowledged: [], source: "assistant", actor: principal.userId,
       });
       return ok({
         agentId: updated.agentId, revision: updated.revision, ref: agentRef({ ownerAccountId: deps.ownerAccountId, agentId: updated.agentId }),
@@ -188,7 +189,8 @@ async function executeTenantAgentToolInner(name: string, args: Record<string, un
 function tenantError(error: unknown): ToolOutcome {
   if (error instanceof McpToolError) return toolError(error.code, error.message);
   if (error instanceof AdminRevisionConflictError) return toolError("revision_conflict", "The Agent changed since expectedRevision.");
-  if (error instanceof AdminConfirmationRequiredError) return toolError("confirmation_required", "Review the configuration changes and obtain the owner's confirmation before acknowledging their keys.", { items: error.items });
+  if (error instanceof AdminConfirmationRequiredError) return toolError("confirmation_required",
+    "These capability-widening changes need the owner's confirmation. Ask the owner to run `voxloom my agent configure ...` in an interactive terminal (or use the Console) with the listed keys.", { items: error.items });
   if (error instanceof AdminAgentDeleteError) {
     return error.code === "agent_delete_enabled"
       ? toolError("agent_enabled", "Disable the Agent (update_agent with enabled=false) before deleting it.")

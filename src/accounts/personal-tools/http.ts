@@ -19,6 +19,7 @@ import type { PersonalProvider } from "./model.ts";
 import { mcpEntryInputSchema, mcpEntryViewSchema } from "./mcp-entry-store.ts";
 import type { RunEventLog } from "./run-events/log-store.ts";
 import { TERMINAL_CODES } from "./run-events/model.ts";
+import { checkMcpEndpoint } from "../../mcp/endpoint-policy.ts";
 
 const ACCOUNTS = "/api/auth/v1/personal-accounts";
 const TWIN = "/api/auth/v1/personal-digital-twin";
@@ -157,6 +158,19 @@ const mcpServerAddSchema = z.object({
   message: "bearerToken is required only for bearer auth",
 });
 const mcpServerRemovedSchema = z.object({ serverId: z.string().min(1), removed: z.boolean() }).strict();
+
+/** The same outbound policy as every other MCP write, including a public name that resolves inward. */
+async function assertMcpEndpoint(urlText: string, allowPrivate: boolean): Promise<void> {
+  let url: URL;
+  try { url = new URL(urlText); } catch { throw new PersonalControlError("INVALID_INPUT", "MCP server URL is invalid."); }
+  const decision = await checkMcpEndpoint(url, { allowPrivate });
+  if (decision === "ok") return;
+  throw new PersonalControlError("INVALID_INPUT", decision === "link_local"
+    ? "Link-local and metadata MCP hosts are not allowed."
+    : decision === "private" ? "Private or loopback MCP hosts need --allow-private and --ack private."
+      : decision === "resolve" ? "The MCP server host could not be resolved."
+        : "The MCP server endpoint is not allowed.");
+}
 
 type Route =
   | PluginRoute
@@ -667,6 +681,7 @@ export class PersonalHttp {
           if (add === undefined) return fail("unavailable");
           const data = input(mcpServerAddSchema, body);
           return await reply(async () => {
+            await assertMcpEndpoint(data.url, data.allowPrivate === true);
             add(userId, data);
             return { serverId: data.serverId, label: data.label, readOnly: data.readOnly };
           }, z.object({ serverId: z.string(), label: z.string(), readOnly: z.boolean() }).strict());

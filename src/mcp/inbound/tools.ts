@@ -82,19 +82,18 @@ export const MCP_TOOLS: McpToolSpec[] = [
     access: { type: "string", enum: ["off", "registered", "public"] }, a2aPublished: { type: "boolean" },
     ...agentConfigurationProperties,
   }, required: ["name", "idempotencyKey"], additionalProperties: false } },
-  { name: "update_agent", description: "Update an owned Agent's name/model/instructions/resources with an expected revision. Preview with dryRun and acknowledge only owner-confirmed keys. Never retries a conflict.", inputSchema: { type: "object", properties: {
+  { name: "update_agent", description: "Update an owned Agent's name/model/instructions/resources with an expected revision. Preview with dryRun. Capability-widening keys are proposed only: they need the owner's confirmation in an interactive `voxloom my agent configure` session or the Console. Never retries a conflict.", inputSchema: { type: "object", properties: {
     ref: refProperty, expectedRevision: { type: "integer", minimum: 1 }, name: { type: "string", minLength: 1, maxLength: 120 },
     model: { type: "string", minLength: 1, maxLength: 200 }, instructions: { type: "string", minLength: 1, maxLength: 64000 },
     access: { type: "string", enum: ["off", "registered", "public"] }, a2aPublished: { type: "boolean" },
     enabled: { type: "boolean", description: "Enable or disable the Agent; send alone, not with other changes." },
     skills: skillsProperty, ...agentConfigurationProperties,
     dryRun: { type: "boolean", description: "Preview configuration changes without applying them; not applicable to enabled." },
-    acknowledged: { type: "array", maxItems: 100, items: { type: "string", minLength: 1, maxLength: 200 }, description: "Change keys explicitly confirmed by the owner, never inferred by the executing Agent." },
   }, required: ["ref", "expectedRevision"], additionalProperties: false } },
   { name: "delete_agent", description: "Delete an Agent owned by the principal. expectedRevision is required.", inputSchema: { type: "object", properties: {
     ref: refProperty, expectedRevision: { type: "integer", minimum: 1 },
   }, required: ["ref", "expectedRevision"], additionalProperties: false } },
-  { name: "publish_agent", description: "Publish an owned Agent and the capabilities its owner explicitly shares with callers. expectedRevision is the Agent revision.", inputSchema: { type: "object", properties: {
+  { name: "publish_agent", description: "Publish an owned Agent and the capabilities its owner explicitly shares with callers. expectedRevision is the Agent revision. Narrowing or keeping the existing audience is allowed; public or anonymous execution needs the owner's interactive confirmation.", inputSchema: { type: "object", properties: {
     ref: refProperty, expectedRevision: { type: "integer", minimum: 1 },
     audience: { type: "string", enum: ["granted", "registered", "public"] },
     anonymousExecution: { type: "boolean", description: "Allow real tasks without a personal token; default false." },

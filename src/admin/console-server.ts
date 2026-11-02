@@ -2326,6 +2326,25 @@ async function routeRequest(
     });
     return jsonResponse(200, { agent: admin.agentView(result.agent), items: result.items });
   }
+  // Owner-only path for capability-widening edits: the authenticated Console/CLI session supplies the
+  // acknowledgement keys, unlike the model-facing MCP tool which may only propose them.
+  const agentOwnerApply = path.match(/^\/api\/admin\/v1\/agents\/([^/]+)\/owner-apply$/u);
+  if (agentOwnerApply !== null && request.method === "POST") {
+    const body = z.object({
+      expectedRevision: z.number().int().positive(),
+      patch: z.record(z.string(), z.unknown()).refine(value => Object.keys(value).length > 0, "patch must not be empty"),
+      acknowledged: z.array(z.string().min(1).max(200)).max(200).default([]),
+      dryRun: z.boolean().default(false),
+    }).strict().parse(await requestBody(request));
+    const patch = Object.fromEntries(Object.entries(agentCreateObjectSchema.partial().strict().parse(body.patch))
+      .filter(([, value]) => value !== undefined)) as Partial<AgentCreateInput>;
+    const agentId = decodeURIComponent(agentOwnerApply[1]!);
+    if (body.dryRun) return jsonResponse(200, { ...admin.previewAgentPatch(agentId, body.expectedRevision, patch), dryRun: true });
+    const result = admin.updateAgentConfirmed({
+      agentId, expectedRevision: body.expectedRevision, patch, acknowledged: body.acknowledged,
+    });
+    return jsonResponse(200, { agent: admin.agentView(result.agent), items: result.items });
+  }
   const agentSelfApply = path.match(/^\/api\/admin\/v1\/agents\/([^/]+)\/self-apply$/u);
   if (agentSelfApply !== null && request.method === "POST") {
     const body = selfApplySchema.parse(await requestBody(request));

@@ -145,6 +145,15 @@ export async function executeInboundTool(name: string, args: Record<string, unkn
         const audience = requireString(args.audience, "audience", 1, 16);
         if (!["granted", "registered", "public"].includes(audience)) throw new McpToolError("invalid_arguments", "audience must be granted, registered or public.");
         const anonymousExecution = optionalBoolean(args.anonymousExecution, "anonymousExecution") ?? false;
+        // A model-mediated call may narrow or keep the owner's exposure, but opening an entry to everyone or to
+        // anonymous execution is an owner decision made in the CLI/Console, not something an Agent can self-grant.
+        const existing = context.service.mcpEntry(ref.ownerAccountId, ref.agentId);
+        const widensToPublic = audience === "public" && existing?.audience !== "public";
+        const widensToAnonymous = anonymousExecution && !(existing?.audience === "public" && existing.anonymousExecution);
+        if (widensToPublic || widensToAnonymous) {
+          return toolError("confirmation_required",
+            "Publishing to everyone or enabling anonymous execution needs the owner's confirmation. Ask the owner to run `voxloom my publish ...` in an interactive terminal or use the Console.");
+        }
         const plugins = args.plugins === undefined ? [] : args.plugins;
         const mcp = args.mcp === undefined ? [] : args.mcp;
         if (!Array.isArray(plugins) || plugins.length > 64 || !Array.isArray(mcp) || mcp.length > 32) throw new McpToolError("invalid_arguments", "plugins or mcp exceed their bounds.");

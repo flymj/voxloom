@@ -448,9 +448,15 @@ test("update_agent publishes the Agent and delete_agent removes it with a revisi
   const preview = await f.call(token, "update_agent", { ...widening, dryRun: true });
   expect(preview.isError).toBe(false);
   expect(preview.payload.items).toContainEqual(expect.objectContaining({ key: "pzoneAccess", tier: "confirm" }));
-  const updated = await f.call(token, "update_agent", { ...widening, acknowledged: ["pzoneAccess", "a2aPublished"] });
-  expect(updated.isError).toBe(false);
-  expect(updated.payload).toMatchObject({ access: "public", a2aPublished: true, revision: 2 });
+  // A caller-supplied acknowledgement is not consent: the model-facing channel refuses it.
+  const selfAck = await f.call(token, "update_agent", { ...widening, acknowledged: ["pzoneAccess", "a2aPublished"] });
+  expect(selfAck).toMatchObject({ isError: true, payload: { code: "confirmation_required" } });
+  const ownerApplied = await f.cookieCall(f.alice, `/api/admin/v1/agents/${created.payload.agentId}/owner-apply`, "POST", {
+    expectedRevision: 1, patch: { pzoneAccess: "public", a2aPublished: true }, acknowledged: ["pzoneAccess", "a2aPublished"],
+  });
+  expect(ownerApplied.status).toBe(200);
+  const updated = await f.call(token, "get_agent", { ref: created.payload.ref });
+  expect(updated.payload).toMatchObject({ access: "public", revision: 2, definition: { a2aPublished: true } });
   const denied = await f.call(token, "delete_agent", { ref: created.payload.ref, expectedRevision: 2 });
   expect(denied.isError).toBe(true);
   expect(denied.payload.code).toBe("agent_enabled");
@@ -480,12 +486,18 @@ test("Agent create and update configure owned resources through the same preview
   });
   expect(preview.isError).toBe(false);
   expect(preview.payload.items).toContainEqual(expect.objectContaining({ field: "workspaceDirectories", tier: "confirm" }));
-  const applied = await f.call(token, "update_agent", {
+  const selfAck = await f.call(token, "update_agent", {
     ref: created.payload.ref, expectedRevision: 1,
     workspaceDirectories: [{ kind: "home", path: "", access: "read_write", isDefault: true }, { kind: "path", path: join(f.root, "reviews"), access: "read_only", isDefault: false }],
     acknowledged: preview.payload.items.filter((item: any) => item.tier === "confirm").map((item: any) => item.key),
   });
-  expect(applied.isError).toBe(false);
+  expect(selfAck).toMatchObject({ isError: true, payload: { code: "confirmation_required" } });
+  const applied = await f.cookieCall(f.alice, `/api/admin/v1/agents/${created.payload.agentId}/owner-apply`, "POST", {
+    expectedRevision: 1,
+    patch: { workspaceDirectories: [{ kind: "home", path: "", access: "read_write", isDefault: true }, { kind: "path", path: join(f.root, "reviews"), access: "read_only", isDefault: false }] },
+    acknowledged: preview.payload.items.filter((item: any) => item.tier === "confirm").map((item: any) => item.key),
+  });
+  expect(applied.status).toBe(200);
   const inspected = await f.call(token, "get_agent", { ref: created.payload.ref });
   expect(inspected.payload.definition).toMatchObject({ workspaceDirectories: [{ kind: "home" }, { kind: "path", path: join(f.root, "reviews"), access: "read_only" }], limits: { maxConcurrentTasks: 2 }, discloseCodePaths: true });
 });
@@ -623,9 +635,17 @@ test("no token discovers published Agents but cannot submit work", async () => {
   const f = await fixture();
   const aliceToken = await f.mcpToken(f.alice);
   const created = await f.call(aliceToken, "create_agent", { idempotencyKey: randomUUID(), name: "匿名可见" });
-  await f.call(aliceToken, "update_agent", { ref: created.payload.ref, expectedRevision: 1, access: "public", acknowledged: ["pzoneAccess"] });
-  const published = await f.call(aliceToken, "publish_agent", { ref: created.payload.ref, expectedRevision: 2, audience: "public" });
-  expect(published.isError).toBe(false);
+  const ownerAccess = await f.cookieCall(f.alice, `/api/admin/v1/agents/${created.payload.agentId}/owner-apply`, "POST", {
+    expectedRevision: 1, patch: { pzoneAccess: "public" }, acknowledged: ["pzoneAccess"],
+  });
+  expect(ownerAccess.status).toBe(200);
+  // The model-facing publish tool may not open an Agent to everyone; the owner publishes in the Console/CLI.
+  const selfPublish = await f.call(aliceToken, "publish_agent", { ref: created.payload.ref, expectedRevision: 2, audience: "public" });
+  expect(selfPublish).toMatchObject({ isError: true, payload: { code: "confirmation_required" } });
+  const published = await f.cookieCall(f.alice, `/api/auth/v1/agent-entries/${created.payload.agentId}`, "PUT", {
+    expectedRevision: 2, audience: "public", anonymousExecution: false, capabilities: { plugins: [], mcp: [] }, knowledge: [],
+  });
+  expect(published.status).toBe(200);
   const listed = await f.rpc(null, "tools/call", { name: "list_agents", arguments: {} });
   expect(listed.status).toBe(200);
   const payload = JSON.parse(listed.body.result.content[0].text);
@@ -646,10 +666,14 @@ test("an explicitly enabled public entry admits a bounded anonymous task through
   const f = await fixture();
   const owner = await f.mcpToken(f.alice);
   const created = await f.call(owner, "create_agent", { name: "Anonymous reviewer", idempotencyKey: randomUUID() });
-  const published = await f.call(owner, "publish_agent", {
+  const selfPublish = await f.call(owner, "publish_agent", {
     ref: created.payload.ref, expectedRevision: 1, audience: "public", anonymousExecution: true,
   });
-  expect(published.isError).toBe(false);
+  expect(selfPublish).toMatchObject({ isError: true, payload: { code: "confirmation_required" } });
+  const published = await f.cookieCall(f.alice, `/api/auth/v1/agent-entries/${created.payload.agentId}`, "PUT", {
+    expectedRevision: 1, audience: "public", anonymousExecution: true, capabilities: { plugins: [], mcp: [] }, knowledge: [],
+  });
+  expect(published.status).toBe(200);
   const initialized = await f.rpc(null, "initialize", { protocolVersion: "2024-11-05", clientInfo: { name: "anonymous-test", version: "1" } });
   expect(initialized.sessionId).toMatch(/^vgs_[0-9a-f]{64}$/u);
   const session = initialized.sessionId!;
@@ -712,7 +736,10 @@ test("anonymous execution stays off by default even for a public entry", async (
   const f = await fixture();
   const owner = await f.mcpToken(f.alice);
   const created = await f.call(owner, "create_agent", { name: "No anon", idempotencyKey: randomUUID() });
-  await f.call(owner, "publish_agent", { ref: created.payload.ref, expectedRevision: 1, audience: "public", anonymousExecution: false });
+  const published = await f.cookieCall(f.alice, `/api/auth/v1/agent-entries/${created.payload.agentId}`, "PUT", {
+    expectedRevision: 1, audience: "public", anonymousExecution: false, capabilities: { plugins: [], mcp: [] }, knowledge: [],
+  });
+  expect(published.status).toBe(200);
   const initialized = await f.rpc(null, "initialize", { protocolVersion: "2024-11-05" });
   const denied = await f.rpc(null, "tools/call", { name: "submit_task", arguments: { agent: created.payload.ref, input: "x", idempotencyKey: randomUUID() } }, 2, initialized.sessionId);
   expect(JSON.parse(denied.body.result.content[0].text).code).toBe("anonymous_execution_required");

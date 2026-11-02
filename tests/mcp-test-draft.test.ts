@@ -19,10 +19,18 @@ function setup(extraTools: Array<{ name: string; annotations?: Record<string, un
   const credentials = CredentialStore.open(paths.credentialsFile);
   const upstream = startMockMcpServer(extraTools.length === 0 ? {} : { extraTools });
   cleanups.push(() => upstream.stop());
-  const handler = createMcpHttpHandler({ paths, credentials, principal: "operator", agentsUsing: () => [] });
+  const handler = createMcpHttpHandler({
+    paths, credentials, principal: "operator", agentsUsing: () => [],
+    // Deterministic public answer for documentation example hosts; literal loopback stays literal.
+    resolveHost: async () => ["93.184.216.34"],
+  });
   const draft = async (payload: unknown) => {
+    // The mock upstream is loopback; every draft explicitly acknowledges a private endpoint.
+    const body = payload !== null && typeof payload === "object"
+      ? { acknowledged: ["private"], ...(payload as Record<string, unknown>) }
+      : payload;
     const response = await handler(new Request("http://console.test/api/admin/v1/mcp/test-draft", {
-      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(payload),
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
     }));
     return { status: response!.status, body: await response!.json() as any };
   };
@@ -59,9 +67,12 @@ test("oauth drafts are refused with 422 and invalid bodies with 400", async () =
   const oauth = await f.draft({ label: "X", url: f.upstream.url, auth: { kind: "oauth" } });
   expect(oauth.status).toBe(422);
   expect(oauth.body.code).toBe("draft_oauth_unsupported");
-  const bad = await f.draft({ label: "X", url: f.upstream.url, auth: { kind: "none" }, acknowledged: [] });
+  const bad = await f.draft({ label: "X", url: f.upstream.url, auth: { kind: "none" }, extra: 1 });
   expect(bad.status).toBe(400);
   expect(bad.body.code).toBe("invalid_request");
+  const noAck = await f.draft({ label: "X", url: f.upstream.url, auth: { kind: "none" }, acknowledged: [] });
+  expect(noAck.status).toBe(409);
+  expect(noAck.body.code).toBe("private_endpoint_required");
 });
 
 test("suggestedId is kebab-cased from the label or host and deduplicated against existing ids", async () => {

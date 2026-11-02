@@ -81,8 +81,12 @@ async function cli() {
   const cliRoot = mkdtempSync(join(realpathSync(tmpdir()), "voxloom-cli-my-"));
   cleanups.push(() => removeAccountTestRoot(cliRoot));
   const paths = resolvePaths(join(cliRoot, "data"));
-  const my = (args: string[], extra: { json?: boolean; stdin?: string } = {}) =>
-    runMy(args, { paths, json: extra.json ?? false, stdin: async () => extra.stdin ?? "" });
+  const my = (args: string[], extra: { json?: boolean; stdin?: string; prompt?: (label: string) => Promise<string | null>; fetch?: typeof fetch } = {}) =>
+    runMy(args, {
+      paths, json: extra.json ?? false, stdin: async () => extra.stdin ?? "",
+      ...(extra.prompt === undefined ? {} : { prompt: extra.prompt }),
+      ...(extra.fetch === undefined ? {} : { fetch: extra.fetch }),
+    });
   const login = (user = "alice") => my(["login", "--server", f.parent.origin, "--username", user, "--password-stdin"], { stdin: PASSWORD + "\n" });
   const agent = async (name: string) => (await (await f.call(f.alice, "/agents", "POST", { displayName: name, modelId: "self:model" })).json()) as { agentId: string };
   return { f, paths, my, login, agent, leaves: f.leaves };
@@ -865,6 +869,69 @@ test("personal account listing works for the signed-in identity", async () => {
   expect(rows.every(row => row.state === "not_connected")).toBe(true);
 });
 
+test("account authorize, check and revoke use the provider routes and keep secrets out of output", async () => {
+  const { my, login } = await cli();
+  await login();
+  const calls: Array<{ method: string; path: string }> = [];
+  const fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = new URL(String(input));
+    calls.push({ method: init?.method ?? "GET", path: url.pathname });
+    if ((init?.method ?? "GET") === "DELETE") return new Response(null, { status: 204 });
+    return new Response(JSON.stringify({
+      provider: "a1", status: "pending",
+      step: { authorizationUrl: "https://a1.example/authorize", verificationUrl: "https://a1.example/device", userCode: "ABCD-1234" },
+    }), { status: 200, headers: { "content-type": "application/json" } });
+  }) as typeof globalThis.fetch;
+  const authorize = await my(["accounts", "authorize", "--provider", "a1", "--json"], { json: true, fetch });
+  expect(authorize.code, authorize.stderr).toBe(0);
+  expect(JSON.parse(authorize.stdout)).toMatchObject({ provider: "a1", status: "pending", step: { userCode: "ABCD-1234" } });
+  const check = await my(["accounts", "check", "--provider", "a1"], { fetch });
+  expect(check.code, check.stderr).toBe(0);
+  expect(check.stdout).toContain("完成后运行");
+  const revoke = await my(["accounts", "revoke", "--provider", "a1", "--json"], { json: true, fetch });
+  expect(revoke.code, revoke.stderr).toBe(0);
+  expect(JSON.parse(revoke.stdout)).toEqual({ provider: "a1", revoked: true });
+  expect(calls).toEqual([
+    { method: "POST", path: "/api/auth/v1/personal-accounts/a1/authorize" },
+    { method: "POST", path: "/api/auth/v1/personal-accounts/a1/check" },
+    { method: "DELETE", path: "/api/auth/v1/personal-accounts/a1" },
+  ]);
+});
+
+test("receipt revoke calls the anonymous MCP tool and removes only the local receipt", async () => {
+  const cliRoot = mkdtempSync(join(realpathSync(tmpdir()), "voxloom-cli-receipt-"));
+  cleanups.push(() => removeAccountTestRoot(cliRoot));
+  const paths = resolvePaths(join(cliRoot, "data"));
+  const receipt = `vtr_${"a".repeat(64)}`;
+  const calls: Array<Record<string, any>> = [];
+  const server = Bun.serve({
+    port: 0, hostname: "127.0.0.1",
+    async fetch(request) {
+      const url = new URL(request.url);
+      if (url.pathname !== "/api/mcp/v1") return new Response(null, { status: 404 });
+      const body = await request.json() as Record<string, any>;
+      const reply = (value: unknown) => Response.json({ jsonrpc: "2.0", id: body.id, result: value });
+      if (body.method === "initialize") {
+        return reply({ protocolVersion: "2025-03-26", capabilities: { tools: {} }, serverInfo: { name: "receipt-test", version: "1" } });
+      }
+      if (body.method === "notifications/initialized") return new Response(null, { status: 202 });
+      if (body.method === "tools/call") {
+        calls.push(body.params);
+        return reply({ content: [{ type: "text", text: JSON.stringify({ revoked: true, taskId: "task-x", alreadyRevoked: false }) }] });
+      }
+      return reply({ tools: [] });
+    },
+  });
+  cleanups.push(() => server.stop());
+  const origin = `http://127.0.0.1:${server.port}`;
+  CredentialStore.open(paths.credentialsFile).putMcpGuestReceipt(origin, "task-x", receipt);
+  const revoked = await runMy(["receipt", "revoke", "--server", origin, "--task", "task-x", "--json"], { paths, json: true });
+  expect(revoked.code, revoked.stderr).toBe(0);
+  expect(JSON.parse(revoked.stdout)).toMatchObject({ origin, taskId: "task-x", revoked: true });
+  expect(calls).toEqual([expect.objectContaining({ name: "revoke_task_receipt", arguments: { receipt } })]);
+  expect(CredentialStore.open(paths.credentialsFile).getMcpGuestReceipt(origin, "task-x")).toBeNull();
+});
+
 test("agent inspect and configure bind existing MCP/continuous resources through the MCP contract", async () => {
   const { f, my, login, agent } = await cli();
   await login();
@@ -884,26 +951,56 @@ test("agent inspect and configure bind existing MCP/continuous resources through
   const inspected = await my(["agent", "inspect", "--agent", created.agentId, "--json"], { json: true });
   expect(inspected.code).toBe(0);
   expect(JSON.parse(inspected.stdout)).toMatchObject({ agentId: created.agentId, definition: { mcpServers: [], continuousTask: { enabled: false } } });
+  const dry = await my(["agent", "configure", "--agent", created.agentId, "--mcp-server", "docs", "--dry-run", "--json"], { json: true });
+  expect(dry.code, dry.stderr).toBe(0);
+  expect(JSON.parse(dry.stdout)).toMatchObject({ dryRun: true, revision: expect.any(Number), items: expect.any(Array) });
+  // Clearing the knowledge list is a direct edit and proves the flag reaches the owner-apply patch.
+  const knowledge = await my(["agent", "configure", "--agent", created.agentId, "--knowledge", "none", "--json"], { json: true });
+  expect(knowledge.code, knowledge.stderr).toBe(0);
+  expect(JSON.parse(knowledge.stdout).agent.knowloomKbs).toEqual([]);
   const first = await my(["agent", "configure", "--agent", created.agentId, "--mcp-server", "docs", "--continuous-task", "true", "--json"], { json: true });
   expect(first.code).toBe(3);
   const pending = JSON.parse(first.stdout) as { code: string; items: Array<{ key: string; tier: string }> };
   expect(pending.code).toBe("confirmation_required");
   const keys = pending.items.filter(item => item.tier === "confirm").map(item => item.key);
   expect(keys.length).toBeGreaterThan(0);
-  const applied = await my(["agent", "configure", "--agent", created.agentId, "--mcp-server", "docs", "--continuous-task", "true", ...keys.flatMap(key => ["--ack", key]), "--json"], { json: true });
+  // Acknowledgements are an owner decision made in an interactive terminal, never from a non-TTY process.
+  const nonTty = await my(["agent", "configure", "--agent", created.agentId, "--mcp-server", "docs", "--continuous-task", "true", ...keys.flatMap(key => ["--ack", key]), "--json"], { json: true });
+  expect(nonTty.code).toBe(2);
+  expect(nonTty.stderr).toContain("交互终端");
+  const applied = await my(["agent", "configure", "--agent", created.agentId, "--mcp-server", "docs", "--continuous-task", "true", ...keys.flatMap(key => ["--ack", key]), "--json"], { json: true, prompt: async () => "yes" });
   expect(applied.code, applied.stderr).toBe(0);
-  expect(JSON.parse(applied.stdout)).toMatchObject({ mcpServers: ["docs"], continuousTask: { enabled: true } });
+  expect(JSON.parse(applied.stdout)).toMatchObject({ agent: { mcpServers: ["docs"], continuousTask: { enabled: true } } });
   const skillFirst = await my(["agent", "configure", "--agent", created.agentId, "--skill", "config-helper", "--json"], { json: true });
   expect(skillFirst.code).toBe(3);
   const skillPending = JSON.parse(skillFirst.stdout) as { code: string; items: Array<{ key: string; tier: string }> };
   const skillKeys = skillPending.items.filter(item => item.tier === "confirm").map(item => item.key);
-  const skillApplied = await my(["agent", "configure", "--agent", created.agentId, "--skill", "config-helper", ...skillKeys.flatMap(key => ["--ack", key]), "--json"], { json: true });
+  const skillApplied = await my(["agent", "configure", "--agent", created.agentId, "--skill", "config-helper", ...skillKeys.flatMap(key => ["--ack", key]), "--json"], { json: true, prompt: async () => "yes" });
   expect(skillApplied.code, skillApplied.stderr).toBe(0);
   const after = JSON.parse((await my(["agent", "inspect", "--agent", created.agentId, "--json"], { json: true })).stdout);
   expect(after).toMatchObject({ definition: { mcpServers: ["docs"], continuousTask: { enabled: true }, skills: [{ name: "config-helper" }] } });
-  const cleared = await my(["agent", "configure", "--agent", created.agentId, "--mcp-server", "none", "--ack", "mcpServers~:docs", "--json"], { json: true });
+  const cleared = await my(["agent", "configure", "--agent", created.agentId, "--mcp-server", "none", "--ack", "mcpServers~:docs", "--json"], { json: true, prompt: async () => "yes" });
   expect(cleared.code).toBe(0);
-  expect(JSON.parse(cleared.stdout).mcpServers).toEqual([]);
+  expect(JSON.parse(cleared.stdout).agent.mcpServers).toEqual([]);
+});
+
+test("publishing to everyone or anonymously needs an interactive owner confirmation", async () => {
+  const { my, login, agent } = await cli();
+  await login();
+  const created = await agent("公开发布助手");
+  const revision = JSON.parse((await my(["agent", "inspect", "--agent", created.agentId, "--json"], { json: true })).stdout).revision as number;
+  const nonTty = await my(["agent", "publish", "--agent", created.agentId, "--expected-revision", String(revision),
+    "--audience", "public", "--json"], { json: true });
+  expect(nonTty.code).toBe(2);
+  expect(nonTty.stderr).toContain("交互终端");
+  const declined = await my(["agent", "publish", "--agent", created.agentId, "--expected-revision", String(revision),
+    "--audience", "public", "--json"], { json: true, prompt: async () => "no" });
+  expect(declined.code).toBe(2);
+  expect(declined.stderr).toContain("已取消发布");
+  const published = await my(["agent", "publish", "--agent", created.agentId, "--expected-revision", String(revision),
+    "--audience", "public", "--anonymous-execution", "--json"], { json: true, prompt: async () => "yes" });
+  expect(published.code, published.stderr).toBe(0);
+  expect(JSON.parse(published.stdout)).toMatchObject({ audience: "public", anonymousExecution: true });
 });
 
 test("an owner can task their own published Agent before and after entry withdrawal", async () => {

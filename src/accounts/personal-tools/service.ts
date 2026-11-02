@@ -6,6 +6,7 @@ import { TwinAdmissionInvalidError } from "./digital-twin/admission.ts";
 import { TwinHost } from "./digital-twin/composition.ts";
 import { TwinResourceAuthority } from "./digital-twin/resource-authority.ts";
 import { addMcpServer as addScopedMcpServer, removeMcpServer as removeScopedMcpServer } from "../../mcp/servers.ts";
+import { mcpHostClass } from "../../mcp/endpoint-policy.ts";
 import { CredentialStore } from "../../secrets/credential-store.ts";
 import type { PublicConversation } from "./channel-public-context.ts";
 import { personalWorkspaceScope } from "./workspace-scope.ts";
@@ -40,7 +41,6 @@ import { PersonalPluginService } from "./plugin-service.ts";
 import { McpEntryStore, mcpEntryInputSchema, type McpEntryDeclaration, type McpEntryInput, type McpEntryView } from "./mcp-entry-store.ts";
 import { isShareLevel, shareLevelRank } from "../../share-source.ts";
 import type { PersonalPluginHttpService } from "./plugin-http-contract.ts";
-import { BlockList, isIP } from "node:net";
 import { createHash, randomUUID } from "node:crypto";
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
@@ -299,38 +299,6 @@ type ActionRoute = { route: "shared"; actionDigest: string; provider: string; le
 /** Caps of delegated plugin calls per run, the same shape as the shared MCP layer (calls / writes / high). */
 const DELEGATED_CALL_LIMIT = 16;
 const DELEGATED_WRITE_LIMIT = 4;
-const LOOPBACK_IPS = new BlockList();
-LOOPBACK_IPS.addSubnet("127.0.0.0", 8, "ipv4");
-LOOPBACK_IPS.addAddress("::1", "ipv6");
-const PRIVATE_IPS = new BlockList();
-PRIVATE_IPS.addSubnet("10.0.0.0", 8, "ipv4");
-PRIVATE_IPS.addSubnet("172.16.0.0", 12, "ipv4");
-PRIVATE_IPS.addSubnet("192.168.0.0", 16, "ipv4");
-PRIVATE_IPS.addSubnet("fc00::", 7, "ipv6");
-const LINK_LOCAL_IPS = new BlockList();
-LINK_LOCAL_IPS.addSubnet("169.254.0.0", 16, "ipv4");
-LINK_LOCAL_IPS.addSubnet("0.0.0.0", 8, "ipv4");
-LINK_LOCAL_IPS.addSubnet("fe80::", 10, "ipv6");
-LINK_LOCAL_IPS.addSubnet("::ffff:0:0", 96, "ipv6");
-/** Classify a host without letting brackets, mapped IPv6 or trailing dots bypass the private-endpoint gate. */
-function mcpHostClass(raw: string): "loopback" | "private" | "link_local" | "public" {
-  const host = raw.toLowerCase().replace(/^\[|\]$/gu, "").replace(/\.$/u, "");
-  if (host === "localhost" || host.endsWith(".localhost")) return "loopback";
-  const family = isIP(host);
-  if (family === 4) {
-    if (LOOPBACK_IPS.check(host, "ipv4")) return "loopback";
-    if (LINK_LOCAL_IPS.check(host, "ipv4")) return "link_local";
-    if (PRIVATE_IPS.check(host, "ipv4")) return "private";
-    return "public";
-  }
-  if (family === 6) {
-    if (LOOPBACK_IPS.check(host, "ipv6")) return "loopback";
-    if (LINK_LOCAL_IPS.check(host, "ipv6")) return "link_local";
-    if (PRIVATE_IPS.check(host, "ipv6")) return "private";
-    return "public";
-  }
-  return "public";
-}
 const DELEGATED_HIGH_LIMIT = 2;
 interface Tracked {
   ingressContext: InstallationRunContext | null;

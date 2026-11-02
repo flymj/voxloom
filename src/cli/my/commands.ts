@@ -13,7 +13,7 @@ import { readMaskedSecret } from "../prompt.ts";
 import { MyClient, MyError, toMyError, type FetchLike } from "./client.ts";
 import { establishMcpSession } from "../mcp-bridge/login.ts";
 import { encodeMcpSession, parseMcpSession, parseProfileCookie, readMcpSession, validatePersonalProfile } from "../mcp-bridge/session.ts";
-import { McpClient, McpError } from "../../mcp/client.ts";
+import { McpClient } from "../../mcp/client.ts";
 import {
   canonicalOrigin, listSessions, loadSession, NO_SESSION_HINT, readLastOrigin,
   resolveSession, savePersonalSession, sessionSecrets, type CliSession,
@@ -690,6 +690,14 @@ async function agent(action: string | undefined, rest: readonly string[], contex
     if (!Number.isSafeInteger(expectedRevision) || expectedRevision < 1) throw new Error("--expected-revision 必须是正整数");
     const audience = required(options, "--audience");
     if (!["granted", "registered", "public"].includes(audience)) throw new Error("--audience 必须是 granted|registered|public");
+    const anonymous = options.flags.has("--anonymous-execution");
+    // Opening an Agent to everyone (or to anonymous execution) is an owner decision, never something a
+    // non-interactive shell can pass on the owner's behalf.
+    if (audience === "public" || anonymous) {
+      if (context.prompt === undefined) throw new Error("发布为 public 或允许匿名执行需要交互终端确认；请在终端中运行，或在控制台完成");
+      const answer = await context.prompt(`将 ${agentId} 发布为 ${audience}${anonymous ? " 并允许匿名执行" : ""}。输入 yes 继续: `);
+      if (answer !== "yes") throw new Error("已取消发布");
+    }
     const plugins = (options.values.get("--plugins") ?? "").split(",").filter(Boolean).map((item) => {
       const [pluginId, level] = item.split(":");
       if (!pluginId || !["read", "write", "high"].includes(level ?? "")) throw new Error(`--plugins 项必须是 pluginId:read|write|high：${item}`);
@@ -704,7 +712,7 @@ async function agent(action: string | undefined, rest: readonly string[], contex
       mcp.set(serverId, tools);
     }
     const value = await client.request<any>("PUT", path, { body: {
-      expectedRevision, audience, anonymousExecution: options.flags.has("--anonymous-execution"),
+      expectedRevision, audience, anonymousExecution: anonymous,
       capabilities: { plugins, mcp: [...mcp].map(([serverId, tools]) => ({ serverId, tools })) },
       knowledge: (options.values.get("--knowledge") ?? "").split(",").map(item => item.trim()).filter(Boolean),
     } });
@@ -877,19 +885,6 @@ function listFlag(value: string | undefined): string[] | undefined {
   return items;
 }
 
-/** Parse a tool_error payload without exposing anything beyond the stable code/message/items. */
-function toolErrorPayload(error: unknown): { code?: string; message?: string; items?: ChangeItem[] } | null {
-  if (!(error instanceof McpError) || error.code !== "tool_error") return null;
-  try {
-    const parsed = JSON.parse(error.message) as Record<string, any>;
-    return {
-      ...(typeof parsed.code === "string" ? { code: parsed.code } : {}),
-      ...(typeof parsed.message === "string" ? { message: parsed.message } : {}),
-      ...(Array.isArray(parsed.details?.items) ? { items: parsed.details.items as ChangeItem[] } : {}),
-    };
-  } catch { return null; }
-}
-
 async function agentConfigure(rest: readonly string[], context: MyContext): Promise<CliResult> {
   const { rest: withoutAcks, acks } = extractAcks(rest);
   const options = parseOptions(withoutAcks, [
@@ -929,30 +924,34 @@ async function agentConfigure(rest: readonly string[], context: MyContext): Prom
       patch.continuousTask = { enabled: continuous === "true" };
     }
     if (Object.keys(patch).length === 0) throw new Error("至少给出 --knowledge、--mcp-server、--skill 或 --continuous-task 之一");
-    let value: Record<string, any>;
+    // Capability-widening edits are an owner decision. A non-interactive shell (including an Agent-run command)
+    // may preview them but never acknowledge them on the owner's behalf.
+    if (!options.flags.has("--dry-run") && acks.length > 0 && context.prompt === undefined) {
+      throw new Error("确认配置变更需要交互终端；请在终端中运行，或在控制台完成");
+    }
+    let response: Record<string, any>;
     try {
-      value = toolJson(await mcp.callTool("update_agent", {
-        ref: `${ref.ownerAccountId}/${ref.agentId}`, expectedRevision, ...patch,
-        ...(options.flags.has("--dry-run") ? { dryRun: true } : {}),
-        ...(acks.length === 0 ? {} : { acknowledged: acks }),
-      })) as Record<string, any>;
+      response = await clientFor(context, options).request<Record<string, any>>(
+        "POST", `/api/admin/v1/agents/${encodeURIComponent(ref.agentId)}/owner-apply`,
+        { body: { expectedRevision, patch, acknowledged: acks, ...(options.flags.has("--dry-run") ? { dryRun: true } : {}) } },
+      );
     } catch (error) {
-      const failed = toolErrorPayload(error);
-      if (failed?.code === "confirmation_required") {
-        const items = failed.items ?? [];
+      if (error instanceof MyError && error.code === "confirmation_required") {
+        const items = (Array.isArray(error.body.items) ? error.body.items : []) as ChangeItem[];
+        const requiredAcks = items.filter(item => item.tier === "confirm").map(item => item.key);
         const lines = ["此变更需要确认，未写入。逐项确认后重试：",
           ...items.filter(item => item.tier === "confirm").map(item => `  --ack ${item.key}   # ${item.field}: ${brief(item.before)} → ${brief(item.after)}`)];
-        const requiredAcks = items.filter(item => item.tier === "confirm").map(item => item.key);
         return { code: CONFIRMATION_REQUIRED_EXIT_CODE, stdout: context.json ? JSON.stringify({
-          code: failed.code, written: false, confirmationRequired: true, items, requiredAcks,
+          code: error.code, written: false, confirmationRequired: true, items, requiredAcks,
           rerunWith: requiredAcks.map(key => `--ack ${key}`),
         }) : "", stderr: context.json ? "" : lines.join("\n") };
       }
       throw error;
     }
-    if (context.json) return success(value, true);
-    if (options.flags.has("--dry-run")) return success(`变更预览（未写入）：\n${JSON.stringify(value, null, 2)}`, false);
-    return success(`已配置 ${ref.agentId}，版本 ${value.revision ?? "?"}；知识库 ${value.knowloomKbs?.join(", ") || "无"}，MCP ${value.mcpServers?.join(", ") || "无"}，Skills ${value.skills?.map((skill: any) => skill.name).join(", ") || "无"}，持续任务 ${value.continuousTask?.enabled === true ? "开启" : "关闭"}`, false);
+    if (context.json) return success(response, true);
+    if (options.flags.has("--dry-run")) return success(`变更预览（未写入）：\n${JSON.stringify(response, null, 2)}`, false);
+    const updated = (response.agent ?? response) as Record<string, any>;
+    return success(`已配置 ${ref.agentId}，版本 ${updated.revision ?? "?"}；知识库 ${updated.knowloomKbs?.join(", ") || "无"}，MCP ${updated.mcpServers?.join(", ") || "无"}，Skills ${updated.skills?.map((skill: any) => skill.name).join(", ") || "无"}，持续任务 ${updated.continuousTask?.enabled === true ? "开启" : "关闭"}`, false);
   } finally { await mcp.close().catch(() => undefined); }
 }
 

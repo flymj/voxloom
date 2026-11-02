@@ -6,8 +6,12 @@ service. It does not initialize, start, or administer a local instance.
 ## Connect once
 
 ```bash
-voxloom register --server http://HOST:PORT --username NAME
-voxloom login --server http://HOST:PORT --username NAME
+# Local service: plain http is allowed only for loopback.
+voxloom register --server http://127.0.0.1:47821 --username NAME
+voxloom login --server http://127.0.0.1:47821 --username NAME
+
+# Remote service: use https. Plain http to a non-loopback host is refused.
+voxloom login --server https://voxloom.example.com --username NAME
 voxloom my status --json
 voxloom mcp profiles --json
 ```
@@ -79,11 +83,14 @@ voxloom my agent configure --agent AGENT_ID \
 KB/MCP/skills, continuous task, limits and published entry). `agent skills`
 returns the Agent's installed skill packages and selected names; it is not the
 account skill library, so a library entry must be installed onto the Agent before
-`--skill NAME` can select it. `agent configure` uses the same MCP `update_agent`
-revision and acknowledgement rules: a widening change returns exit 3 with
-`--ack KEY` items and writes nothing until each key is confirmed. Use `none` to
-clear a list. Existing KB refs only; this does not create or index a knowledge
-base. `--continuous-task` only changes the Agent capability, not a running task.
+`--skill NAME` can select it. `agent configure` previews the owner-apply change:
+a widening change returns exit 3 with `--ack KEY` items and writes nothing until
+each key is confirmed. Acknowledgements require an interactive terminal; a
+non-TTY Agent shell may propose but must hand the confirmation back to the
+person. The MCP `update_agent` tool accepts no acknowledgement at all, so a
+model cannot widen its own Agent. Use `none` to clear a list. Existing KB refs
+only; this does not create or index a knowledge base. `--continuous-task` only
+changes the Agent capability, not a running task.
 
 Omit `--model` to follow the platform's shared default model. Do not invent a
 model id or retry a changed default. The CLI creation path reports the effective
@@ -93,7 +100,10 @@ For resource changes, use the same MCP management tools the Runtime exposes
 (`update_agent`, `publish_agent`, `list_knowledge_bases`, `query_knowledge`,
 `list_mcp_servers`, `test_mcp_server`, `add_mcp_server`, `remove_mcp_server`).
 Resource changes are revisioned; read first, preview/ack when the tool asks,
-and never acknowledge a widening change on the person's behalf. This release
+and never acknowledge a widening change on the person's behalf. MCP
+`publish_agent` may narrow or keep the existing audience, but opening an entry
+to `public` or enabling anonymous execution needs the owner's interactive
+confirmation (`voxloom my publish ...` or the Console). This release
 attaches **existing** knowledge bases only; it does not create, import, or index
 a knowledge base.
 
