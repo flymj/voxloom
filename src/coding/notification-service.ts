@@ -37,7 +37,7 @@ import type {
 } from "./task-attempt-model.ts";
 import { sha256Text } from "./canonical-digest.ts";
 import {
-  DEFAULT_PUBLIC_PATH_POLICY,
+  replyPathPolicy,
   PublicPathPolicy,
 } from "../presentation/public-path-policy.ts";
 import { machinePathRoots, type MachineRootSource } from "../config/paths.ts";
@@ -61,7 +61,7 @@ export function buildCodingAttemptCompletionDeliveries(input: {
   pathPolicy?: PublicPathPolicy;
   delegate: CodingTaskDelegate | null;
 }): CodingTaskDelivery[] {
-  const policy = input.pathPolicy ?? DEFAULT_PUBLIC_PATH_POLICY;
+  const policy = input.pathPolicy ?? replyPathPolicy();
   const kinds = input.task.conversationKind === "group"
     ? (["completion_group", "completion_direct"] as const)
     : (["completion_direct"] as const);

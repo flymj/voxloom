@@ -670,24 +670,51 @@ const VOXLOOM_TOKEN_PATTERN = /\bvl[a-z]_[A-Za-z0-9_-]{16,}/gu;
 /** R4 one-time login link: the token is the last segment of `/login/link/<token>` (a full URL or a bare path); nothing after the prefix survives. */
 const LOGIN_LINK_PATH_PATTERN = /(\/login\/link\/)[A-Za-z0-9_-]{8,}/gu;
 
+/** A value that only a credential could look like: long, unbroken, ASCII-ish. */
+const SECRET_SHAPED_VALUE = /^[A-Za-z0-9_\-.\/+=]{12,}$/u;
+const QUOTED_VALUE_ONLY = /^["'][\s\S]*["']$/u;
+
+export interface SensitiveTextOptions {
+  /**
+   * `all` (default) redacts whatever word follows a sensitive label, which also
+   * mangles ordinary prose such as `access token 过期`. `secret-shaped` keeps
+   * that prose readable and only redacts values shaped like a credential, which
+   * is what chat replies need. Everything outside the label rules is identical.
+   */
+  labelValues?: "all" | "secret-shaped";
+}
+
 export function redactSensitiveText(
   value: unknown,
   knownSecrets: readonly string[],
+  options: SensitiveTextOptions = {},
 ): string {
   const labels = SENSITIVE_TEXT_LABELS.map(escapeRegExp).join("|");
-  return String(redact(String(value), knownSecrets))
+  const base = String(redact(String(value), knownSecrets))
     .replace(/\bwss?:\/\/[^\s"'<>]+/giu, "[REDACTED]")
     .replace(/\bBearer\s+[^\s,;"']+/giu, "Bearer [REDACTED]")
     .replace(VOXLOOM_TOKEN_PATTERN, "[REDACTED]")
-    .replace(LOGIN_LINK_PATH_PATTERN, "$1[REDACTED]")
-    .replace(
-      new RegExp(`((?:${labels})["']?\\s*[:=]\\s*)(?:"[^"]*"|'[^']*'|[^\\s,;]+)`, "giu"),
-      "$1[REDACTED]",
-    )
-    .replace(
-      new RegExp(`\\b(${labels})\\b(?:\\s+(?:is|was))?\\s+[^\\s,;"']+`, "giu"),
-      "$1 [REDACTED]",
-    );
+    .replace(LOGIN_LINK_PATH_PATTERN, "$1[REDACTED]");
+  const assignment = new RegExp(
+    `((?:${labels})["']?\\s*[:=]\\s*)("[^"]*"|'[^']*'|[^\\s,;]+)`,
+    "giu",
+  );
+  const prose = new RegExp(
+    `\\b(${labels})\\b((?:\\s+(?:is|was))?\\s+)([^\\s,;"']+)`,
+    "giu",
+  );
+  if ((options.labelValues ?? "all") === "all") {
+    return base
+      .replace(assignment, "$1[REDACTED]")
+      .replace(prose, (_match, label: string) => `${label} [REDACTED]`);
+  }
+  const credentialLike = (candidate: string) =>
+    QUOTED_VALUE_ONLY.test(candidate) || SECRET_SHAPED_VALUE.test(candidate);
+  return base
+    .replace(assignment, (match, prefix: string, candidate: string) =>
+      credentialLike(candidate) ? `${prefix}[REDACTED]` : match)
+    .replace(prose, (match, label: string, gap: string, candidate: string) =>
+      credentialLike(candidate) ? `${label}${gap}[REDACTED]` : match);
 }
 
 export const SENSITIVE_TEXT_LABELS = [

@@ -1,4 +1,4 @@
-import { DEFAULT_PUBLIC_PATH_POLICY } from "../../presentation/public-path-policy.ts";
+import { replyPathPolicy } from "../../presentation/public-path-policy.ts";
 import type { ScheduleOrigin } from "./schedule-conversation.ts";
 import { taskImages } from "./task-images.ts";
 import type { RuntimeImageAttachment } from "../../intake/intake-model.ts";
@@ -281,7 +281,7 @@ function cardText(value: unknown): string {
   return value;
 }
 function publicReplyPrefix(value: string): string {
-  const clean = DEFAULT_PUBLIC_PATH_POLICY.sanitize(value);
+  const clean = replyPathPolicy().sanitize(value);
   return clean.length <= 4000 ? clean : clean.slice(0, 3998).replace(/[\uD800-\uDBFF]$/u, "") + "…";
 }
 const digest = (value: string): string => createHash("sha256").update(value, "utf8").digest("hex");
