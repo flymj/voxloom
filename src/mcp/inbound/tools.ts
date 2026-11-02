@@ -93,7 +93,7 @@ export const MCP_TOOLS: McpToolSpec[] = [
   { name: "delete_agent", description: "Delete an Agent owned by the principal. expectedRevision is required.", inputSchema: { type: "object", properties: {
     ref: refProperty, expectedRevision: { type: "integer", minimum: 1 },
   }, required: ["ref", "expectedRevision"], additionalProperties: false } },
-  { name: "publish_agent", description: "Publish an owned Agent and the capabilities its owner explicitly shares with callers. expectedRevision is the Agent revision. Narrowing or keeping the existing audience is allowed; public or anonymous execution needs the owner's interactive confirmation.", inputSchema: { type: "object", properties: {
+  { name: "publish_agent", description: "Publish an owned Agent and the capabilities its owner explicitly shares with callers. expectedRevision is the Agent revision. A first entry may be granted, and narrowing or keeping the existing audience is allowed; widening to registered/public or enabling anonymous execution needs the owner's interactive confirmation.", inputSchema: { type: "object", properties: {
     ref: refProperty, expectedRevision: { type: "integer", minimum: 1 },
     audience: { type: "string", enum: ["granted", "registered", "public"] },
     anonymousExecution: { type: "boolean", description: "Allow real tasks without a personal token; default false." },

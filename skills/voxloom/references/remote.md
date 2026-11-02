@@ -101,9 +101,10 @@ For resource changes, use the same MCP management tools the Runtime exposes
 `list_mcp_servers`, `test_mcp_server`, `add_mcp_server`, `remove_mcp_server`).
 Resource changes are revisioned; read first, preview/ack when the tool asks,
 and never acknowledge a widening change on the person's behalf. MCP
-`publish_agent` may narrow or keep the existing audience, but opening an entry
-to `public` or enabling anonymous execution needs the owner's interactive
-confirmation (`voxloom my publish ...` or the Console). This release
+`publish_agent` may create a `granted` entry, narrow it, or keep the existing
+audience, but widening to `registered`/`public` or enabling anonymous execution
+needs the owner's interactive confirmation (`voxloom my publish ...` or the
+Console). This release
 attaches **existing** knowledge bases only; it does not create, import, or index
 a knowledge base.
 

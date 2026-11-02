@@ -145,14 +145,17 @@ export async function executeInboundTool(name: string, args: Record<string, unkn
         const audience = requireString(args.audience, "audience", 1, 16);
         if (!["granted", "registered", "public"].includes(audience)) throw new McpToolError("invalid_arguments", "audience must be granted, registered or public.");
         const anonymousExecution = optionalBoolean(args.anonymousExecution, "anonymousExecution") ?? false;
-        // A model-mediated call may narrow or keep the owner's exposure, but opening an entry to everyone or to
-        // anonymous execution is an owner decision made in the CLI/Console, not something an Agent can self-grant.
+        // A model-mediated call may create a `granted` entry, narrow it, or keep the owner's exposure. Widening
+        // beyond that (registered/public or anonymous execution) is an owner decision made in the CLI/Console.
         const existing = context.service.mcpEntry(ref.ownerAccountId, ref.agentId);
-        const widensToPublic = audience === "public" && existing?.audience !== "public";
+        const audienceRank = { granted: 0, registered: 1, public: 2 } as const;
+        // A first entry may be `granted`; without an entry, a wider audience is still undefined exposure.
+        const previousRank = existing === null ? audienceRank.granted : audienceRank[existing.audience];
+        const widensAudience = audienceRank[audience as keyof typeof audienceRank] > previousRank;
         const widensToAnonymous = anonymousExecution && !(existing?.audience === "public" && existing.anonymousExecution);
-        if (widensToPublic || widensToAnonymous) {
+        if (widensAudience || widensToAnonymous) {
           return toolError("confirmation_required",
-            "Publishing to everyone or enabling anonymous execution needs the owner's confirmation. Ask the owner to run `voxloom my publish ...` in an interactive terminal or use the Console.");
+            "Widening an entry beyond granted or enabling anonymous execution needs the owner's confirmation. Ask the owner to run `voxloom my publish ...` in an interactive terminal or use the Console.");
         }
         const plugins = args.plugins === undefined ? [] : args.plugins;
         const mcp = args.mcp === undefined ? [] : args.mcp;

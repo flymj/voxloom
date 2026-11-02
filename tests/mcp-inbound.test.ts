@@ -318,9 +318,11 @@ test("list_teams exposes coordinated teams and submit_task requires an exact tea
   expect(submitted.isError).toBe(false);
   expect(submitted.payload.team).toMatchObject({ teamId: team.teamId, revision: 1, name: "Review team" });
 
-  // Publication does not remove the caller's authorized team context.
-  const published = await f.call(aliceToken, "publish_agent", { ref: created.payload.ref, expectedRevision: 1, audience: "registered" });
-  expect(published.isError).toBe(false);
+  // Publication does not remove the caller's authorized team context. Opening to registered users is owner-confirmed.
+  const published = await f.cookieCall(f.alice, `/api/auth/v1/agent-entries/${created.payload.agentId}`, "PUT", {
+    expectedRevision: 1, audience: "registered", anonymousExecution: false, capabilities: { plugins: [], mcp: [] }, knowledge: [],
+  });
+  expect(published.status).toBe(200);
   const entryTeam = await f.call(aliceToken, "submit_task", {
     agent: created.payload.ref, input: "x", idempotencyKey: randomUUID(), teamId: team.teamId, teamRevision: 1,
   });
@@ -525,23 +527,28 @@ test("a published registered entry lets another account submit while the publish
   const f = await fixture();
   const alice = await f.mcpToken(f.alice), bob = await f.mcpToken(f.bob);
   const created = await f.call(alice, "create_agent", { name: "Published reviewer", idempotencyKey: randomUUID() });
-  const published = await f.call(alice, "publish_agent", {
+  // The model-facing publish may not widen to registered users; the owner does that in the Console/CLI.
+  const selfPublish = await f.call(alice, "publish_agent", {
     ref: created.payload.ref, expectedRevision: 1, audience: "registered",
     plugins: [], mcp: [],
   });
-  if (published.isError) console.log("publish error", published.payload);
-  expect(published.isError).toBe(false);
-  expect(published.payload).toMatchObject({ audience: "registered", agentRevision: 1, revision: 1, enabled: true });
+  expect(selfPublish).toMatchObject({ isError: true, payload: { code: "confirmation_required" } });
+  const response = await f.cookieCall(f.alice, `/api/auth/v1/agent-entries/${created.payload.agentId}`, "PUT", {
+    expectedRevision: 1, audience: "registered", anonymousExecution: false, capabilities: { plugins: [], mcp: [] }, knowledge: [],
+  });
+  expect(response.status).toBe(200);
+  const published = await response.json() as Record<string, any>;
+  expect(published).toMatchObject({ audience: "registered", agentRevision: 1, revision: 1, enabled: true });
   const listed = await f.call(bob, "list_agent_entries", {});
   expect(listed.payload.entries).toContainEqual(expect.objectContaining({ ref: created.payload.ref, audience: "registered", ownerLabel: "alice" }));
   const got = await f.call(bob, "get_agent", { ref: created.payload.ref });
-  expect(got.payload).toMatchObject({ ref: created.payload.ref, entry: { entryId: published.payload.entryId }, callable: { submitTask: true } });
+  expect(got.payload).toMatchObject({ ref: created.payload.ref, entry: { entryId: published.entryId }, callable: { submitTask: true } });
   const submitted = await f.call(bob, "submit_task", { agent: created.payload.ref, input: "Review this change", idempotencyKey: randomUUID() });
   expect(submitted.isError).toBe(false);
   expect((await f.call(bob, "get_task", { taskId: submitted.payload.taskId })).payload).toMatchObject({ taskId: submitted.payload.taskId });
   expect((await f.call(alice, "get_task", { taskId: submitted.payload.taskId })).payload.code).toBe("not_found");
   expect((await f.call(alice, "list_tasks", {})).payload.tasks).not.toContainEqual(expect.objectContaining({ taskId: submitted.payload.taskId }));
-  const withdrawn = await f.call(alice, "unpublish_agent", { ref: created.payload.ref, expectedRevision: published.payload.revision });
+  const withdrawn = await f.call(alice, "unpublish_agent", { ref: created.payload.ref, expectedRevision: published.revision });
   expect(withdrawn.payload).toMatchObject({ enabled: false, revision: 2 });
   expect((await f.call(bob, "list_agent_entries", {})).payload.entries).not.toContainEqual(expect.objectContaining({ ref: created.payload.ref }));
   expect((await f.call(bob, "submit_task", { agent: created.payload.ref, input: "Again", idempotencyKey: randomUUID() })).payload.code).toBe("not_found");
