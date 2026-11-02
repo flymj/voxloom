@@ -694,9 +694,7 @@ async function agent(action: string | undefined, rest: readonly string[], contex
     // Opening an Agent to everyone (or to anonymous execution) is an owner decision, never something a
     // non-interactive shell can pass on the owner's behalf.
     if (audience === "public" || anonymous) {
-      if (context.prompt === undefined) throw new Error("发布为 public 或允许匿名执行需要交互终端确认；请在终端中运行，或在控制台完成");
-      const answer = await context.prompt(`将 ${agentId} 发布为 ${audience}${anonymous ? " 并允许匿名执行" : ""}。输入 yes 继续: `);
-      if (answer !== "yes") throw new Error("已取消发布");
+      await confirmInTerminal(context, `将 ${agentId} 发布为 ${audience}${anonymous ? " 并允许匿名执行" : ""}。输入 yes 继续: `, "已取消发布");
     }
     const plugins = (options.values.get("--plugins") ?? "").split(",").filter(Boolean).map((item) => {
       const [pluginId, level] = item.split(":");
@@ -875,6 +873,13 @@ async function agentInspect(rest: readonly string[], context: MyContext): Promis
   } finally { await mcp.close().catch(() => undefined); }
 }
 
+/** Confirm in the person's terminal. `readMaskedSecret` returns null without a TTY, so this also gates non-interactive shells. */
+async function confirmInTerminal(context: MyContext, label: string, cancelled = "已取消"): Promise<void> {
+  const answer = await (context.prompt ?? readMaskedSecret)(label);
+  if (answer === null) throw new Error("确认变更需要交互终端；请在终端中运行，或在控制台完成");
+  if (answer.trim().toLowerCase() !== "yes") throw new Error(cancelled);
+}
+
 function listFlag(value: string | undefined): string[] | undefined {
   if (value === undefined) return undefined;
   const trimmed = value.trim();
@@ -926,8 +931,8 @@ async function agentConfigure(rest: readonly string[], context: MyContext): Prom
     if (Object.keys(patch).length === 0) throw new Error("至少给出 --knowledge、--mcp-server、--skill 或 --continuous-task 之一");
     // Capability-widening edits are an owner decision. A non-interactive shell (including an Agent-run command)
     // may preview them but never acknowledge them on the owner's behalf.
-    if (!options.flags.has("--dry-run") && acks.length > 0 && context.prompt === undefined) {
-      throw new Error("确认配置变更需要交互终端；请在终端中运行，或在控制台完成");
+    if (!options.flags.has("--dry-run") && acks.length > 0) {
+      await confirmInTerminal(context, "确认写入这些 Agent 配置变更？输入 yes: ");
     }
     let response: Record<string, any>;
     try {
