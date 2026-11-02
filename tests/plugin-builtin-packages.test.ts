@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PersonalControlStore } from '../src/accounts/personal-tools/control-store.ts';
 import * as builtins from '../src/plugins/builtin-packages.ts';
+import { buildPluginResourceTransfers } from '../src/executor/plugin-resources.ts';
 import { PluginRegistry } from '../src/plugins/registry.ts';
 test('a1 and github work without dws configuration and builtin bootstrap preserves admin removal', async () => {
     const root = realpathSync(mkdtempSync(join(tmpdir(), 'plugin-builtins-')));
@@ -13,7 +14,7 @@ test('a1 and github work without dws configuration and builtin bootstrap preserv
         const registry = new PluginRegistry(store.plugins());
         for (const id of ['a1', 'github', 'dws', 'gerrit', 'gitlab']) {
             const captured = registry.capture(id);
-            expect(captured?.selection.ref.version).toBe('0.1.0');
+            expect(captured?.selection.ref.version).toBe(id === 'gerrit' ? '0.1.1' : '0.1.0');
             expect(captured?.commandsReady).toBe(false);
             const pkg = await registry.resolve(captured!.selection.ref);
             expect(pkg.definition.skills.map(s => s.name)).toContain('usage');
@@ -113,4 +114,10 @@ test('bootstrap preserves a different administrator version when builtin version
         store.close();
         removeBuiltinFixture(root);
     }
+});
+test('every builtin package yields a transferable plugin resource set', async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), 'plugin-builtin-transfers-'))), packages = builtins.stageBuiltinPlugins(root);
+    expect(packages.map(pkg => pkg.ref.pluginId).sort()).toEqual(['a1', 'dws', 'gerrit', 'github', 'gitlab']);
+    for (const pkg of packages) expect((await buildPluginResourceTransfers([pkg])).map(transfer => transfer.ref.pluginId)).toEqual([pkg.ref.pluginId]);
+    expect((await buildPluginResourceTransfers(packages)).map(transfer => transfer.ref.pluginId)).toEqual(packages.map(pkg => pkg.ref.pluginId));
 });
