@@ -8,7 +8,7 @@ import {instanceView,instanceAliases,twinInstancesBase} from "./twin-instance-co
 import { ApiError } from "../../core/errors.ts";
 
 const legacyBase = "/api/auth/v1/personal-digital-twin";
-type Config = { agentId: string; enabled: boolean; revision: number; id?:string; name?:string; defaultAliases?:string[]; archivedAt?:number|null };
+type Config = { agentId: string; enabled: boolean; revision: number; id?:string; name?:string; defaultAliases?:string[]; archivedAt?:number|null; observer?:{organizationId:string;subjectId:string;generation:number} };
 type Level = "read" | "write" | "high";
 type Selection = { skills: string[]; plugins: Array<{ id: string; level: Level }>; mcp: Array<{ serverId: string; tools: Array<{ name: string; level: Level }> }> };
 type Group = { twinId?:string;aliasOverride?:string[]|null;defaultReceiver?:boolean; id: string; name: string; enabled: boolean; replyMode: "approval" | "automatic"; hostExecutionAuthorized: boolean; selfTriggerEnabled: boolean; triggerAliases: string[]; revision: number; share: Selection };
@@ -73,10 +73,11 @@ export function createDigitalTwin(ctx: FeatureContext,twinId?:string): FeaturePa
     runtime.append(el("h2","","运行状态"));
     function metric(label:string,value:string){const line=el("div","twin-metric");line.append(el("span","",label),el("strong","",value));runtime.append(line);}
     metric("钉钉连接",connection);
+    if(twinId&&config?.observer)metric("观察身份",config.observer.organizationId+" / "+config.observer.subjectId);
     if (listener) {
       const labels: Record<string,string> = { stopped: "已停止", connecting: "正在连接", ready: "本地订阅就绪", degraded: "监听不可用", held: "监听等待恢复" };
       const reasons: Record<string,string> = { cleanup_pending: "监听清理未完成，请联系管理员检查后恢复。", self_identity_unverified: "无法确认本人身份，请检查钉钉联系人查询权限。", no_enabled_groups: "请先启用所选群。", listener_error: "监听失败，请检查钉钉授权与群支持情况。" };
-      metric(twinId?"帐号监听":"监听状态",labels[listener.state] ?? "监听状态不可用");
+      metric(twinId?"共享监听":"监听状态",labels[listener.state] ?? "监听状态不可用");
       if(listener.lastEventAt===null)diagnostics.append(note("云端消息投递尚未确认；本地订阅就绪不代表已收到云端消息。"));else diagnostics.append(note("最近收到云端事件："+new Date(listener.lastEventAt).toLocaleString()));
       if (listener.reason) diagnostics.append(note(reasons[listener.reason] ?? "监听暂不可用，请检查钉钉授权与群支持情况。"));
       if (listener.coverage) diagnostics.append(note("覆盖范围不确定，断线期间可能遗漏消息。"));
@@ -89,8 +90,8 @@ export function createDigitalTwin(ctx: FeatureContext,twinId?:string): FeaturePa
     const enabled=check("twin-enabled","启用分身",currentConfig.enabled,yes=>{configDraft={...(configDraft??currentConfig),enabled:yes};configDirty=true;});
     const basic=el("div","twin-basic"),agentActions=el("div","twin-actions");
     agentActions.append(button("编辑 Agent",()=>{if(picker.value)void openSetup("agent",picker.value);}),button("创建 Agent",()=>void openSetup("agent")),button("钉钉连接",()=>void openSetup("dws")));
-    basic.append(field("默认 Agent",picker),enabled,button("保存分身",()=>void action(async()=>{const draft=configDraft??currentConfig;if(!draft.agentId)throw Error("missing agent");if(twinId){if(config?.archivedAt!=null)throw Error("archived");text(draft.name?.trim(),120);if(!instanceAliases(draft.defaultAliases).length)throw Error("missing aliases");}await ctx.request(base+"/config",{method:"PATCH",body:{agentId:draft.agentId,enabled:draft.enabled,expectedRevision:draft.revision,...(twinId?{name:draft.name?.trim(),defaultAliases:draft.defaultAliases}:{})}});configDirty=false;await read();})));
-    if(twinId){const name=input("twin-instance-name",currentConfig.name??""),aliases=input("twin-instance-aliases",currentConfig.defaultAliases?.join(", ")??"");name.addEventListener("input",()=>{configDraft={...(configDraft??currentConfig),name:name.value};configDirty=true;});aliases.addEventListener("input",()=>{configDraft={...(configDraft??currentConfig),defaultAliases:aliases.value.split(/[,\s]+/u).filter(Boolean)};configDirty=true;});const settings=el("div","twin-instance-settings");settings.append(field("分身名称",name),field("默认触发名",aliases),help("名称与触发名","分身名称可用中文。默认触发名仅英文、数字、下划线或连字符，逗号分隔，最多8个；群可继承或覆盖。"));overview.append(settings);if(config?.archivedAt!=null)overview.append(note("此分身已归档，配置只读。"));}
+    basic.append(field("默认 Agent",picker),enabled,button("保存分身",()=>void action(async()=>{const draft=configDraft??currentConfig;if(!draft.agentId)throw Error("missing agent");if(twinId){if(config?.archivedAt!=null)throw Error("archived");text(draft.name?.trim(),120);instanceAliases(draft.defaultAliases??[]);}await ctx.request(base+"/config",{method:"PATCH",body:{agentId:draft.agentId,enabled:draft.enabled,expectedRevision:draft.revision,...(twinId?{name:draft.name?.trim(),defaultAliases:draft.defaultAliases??[]}:{})}});configDirty=false;await read();})));
+    if(twinId){const name=input("twin-instance-name",currentConfig.name??""),aliases=input("twin-instance-aliases",currentConfig.defaultAliases?.join(", ")??"");name.addEventListener("input",()=>{configDraft={...(configDraft??currentConfig),name:name.value};configDirty=true;});aliases.addEventListener("input",()=>{configDraft={...(configDraft??currentConfig),defaultAliases:aliases.value.split(/[,\s]+/u).filter(Boolean)};configDirty=true;});const settings=el("div","twin-instance-settings");settings.append(field("分身名称",name),field("默认触发名（可选）",aliases),help("名称与触发名","分身名称可用中文。默认触发名可留空，留空时只响应真实 @；填写时仅英文、数字、下划线或连字符，逗号分隔，最多8个。群可继承或覆盖。"));overview.append(settings);if(config?.archivedAt!=null)overview.append(note("此分身已归档，配置只读。"));}
     overview.append(basic,agentActions,el("span","twin-connection-status",connection));runtime.append(button("刷新状态",()=>void refresh()));
     sidebar.append(el("h2","","会话群"));const localFilter=input("twin-group-filter",groupFilter);localFilter.placeholder="筛选已选群";localFilter.setAttribute("aria-label","筛选已选群");localFilter.addEventListener("input",()=>{groupFilter=localFilter.value;for(const item of sidebar.querySelectorAll(".twin-group-choice"))(item as HTMLElement).hidden=!(item.textContent??"").toLocaleLowerCase().includes(groupFilter.toLocaleLowerCase());});sidebar.append(localFilter);
     const groupList=el("nav","twin-group-list");groupList.setAttribute("aria-label","已选会话群");sidebar.append(groupList);
