@@ -6,7 +6,7 @@ import type { PersonalPluginHttpService } from "./plugin-http-contract.ts";
 import { isProxy } from "node:util/types";
 import { z } from "zod";
 import { twinConfigInput, twinConfigView, twinSearchInput, twinCandidates, twinSelectionInput, twinGroupView, twinGroupPatch, twinDecisionInput, twinDraftView, twinStatusView, twinShareRequest, twinSharePlanView, twinShareConfirm, twinCatalogView, type TwinHttpPort } from "./digital-twin/http.ts";
-import { AccountHttpError, readAccountJson } from "../http.ts";
+import { AccountHttpError, accountJson, readAccountJson } from "../http.ts";
 import { PersonalControlError } from "./control-validation.ts";
 import { PersonalScheduleError } from "./schedule-store.ts";
 import {
@@ -16,17 +16,23 @@ import {
   type PersonalAgentView, type PersonalArtifactDownload, type PersonalHttpAuth, type PersonalHttpService, type PersonalTaskFilter, type PersonalTaskView, TeamRevisionConflict,
 } from "./http-contract.ts";
 import type { PersonalProvider } from "./model.ts";
+import { mcpEntryInputSchema, mcpEntryViewSchema } from "./mcp-entry-store.ts";
 import type { RunEventLog } from "./run-events/log-store.ts";
 import { TERMINAL_CODES } from "./run-events/model.ts";
+import { checkMcpEndpoint } from "../../mcp/endpoint-policy.ts";
 
 const ACCOUNTS = "/api/auth/v1/personal-accounts";
 const TWIN = "/api/auth/v1/personal-digital-twin";
 const SESSIONS = "/api/auth/v1/personal-auth-sessions";
 const TASKS = "/api/auth/v1/personal-tasks";
 const AGENTS = "/api/auth/v1/agents";
+const AGENT_ENTRIES = "/api/auth/v1/agent-entries";
+const MODELS = "/api/auth/v1/models";
 const AGENT_GRANTS = "/api/auth/v1/agent-grants";
 const SCHEDULES = "/api/auth/v1/personal-schedules";
 const TEAMS = "/api/auth/v1/teams";
+const LOOPS = "/api/auth/v1/personal-loops";
+const MCP_SERVERS = "/api/auth/v1/mcp-servers";
 const EVENTS_MAX_LIMIT = 200;
 const EVENTS_DEFAULT_LIMIT = 50;
 const HEADERS = { "cache-control": "no-store", "x-content-type-options": "nosniff", "referrer-policy": "no-referrer" };
@@ -127,16 +133,63 @@ export interface PersonalRunEventsPort {
   approvalActive(taskId: string): boolean;
 }
 
+const personalLoopViewSchema = z.object({
+  loopId: z.string().min(1), goal: z.string(), status: z.string(), revision: z.number().int().positive(),
+  nextWakeAt: z.number().int().nullable(), summary: z.string(), updatedAt: z.number().int(),
+  checkpoint: z.string().optional(), lastError: z.string().optional(), resources: z.array(z.string()),
+}).strict();
+const personalLoopsSchema = z.object({ loops: z.array(personalLoopViewSchema).max(50) }).strict();
+const loopActionBodySchema = z.object({ expectedRevision: z.number().int().positive() }).strict();
+const mcpServersSchema = z.object({ servers: z.array(z.object({
+  serverId: z.string().min(1), label: z.string(), readOnly: z.boolean(),
+}).strict()).max(1000) }).strict();
+const mcpServerTestSchema = z.object({
+  serverId: z.string().min(1), label: z.string(), readOnly: z.boolean(),
+  tools: z.array(z.object({ name: z.string(), level: z.string(), levelSource: z.string(), description: z.string() }).strict()).max(10_000),
+}).strict();
+const mcpServerAddSchema = z.object({
+  serverId: z.string().trim().min(1).max(128), label: z.string().trim().min(1).max(200), url: z.string().trim().min(1).max(2048),
+  auth: z.enum(["none", "bearer"]).default("none"),
+  bearerToken: z.string().min(1).max(8192).optional(),
+  readOnly: z.boolean().default(true),
+  allowPrivate: z.boolean().default(false),
+  ack: z.array(z.string().min(1).max(64)).max(8).default([]),
+}).strict().refine(value => value.auth === "bearer" ? value.bearerToken !== undefined : value.bearerToken === undefined, {
+  message: "bearerToken is required only for bearer auth",
+});
+const mcpServerRemovedSchema = z.object({ serverId: z.string().min(1), removed: z.boolean() }).strict();
+
+/** The same outbound policy as every other MCP write, including a public name that resolves inward. */
+async function assertMcpEndpoint(urlText: string, allowPrivate: boolean): Promise<void> {
+  let url: URL;
+  try { url = new URL(urlText); } catch { throw new PersonalControlError("INVALID_INPUT", "MCP server URL is invalid."); }
+  const decision = await checkMcpEndpoint(url, { allowPrivate });
+  if (decision === "ok") return;
+  throw new PersonalControlError("INVALID_INPUT", decision === "link_local"
+    ? "Link-local and metadata MCP hosts are not allowed."
+    : decision === "private" ? "Private or loopback MCP hosts need --allow-private and --ack private."
+      : decision === "resolve" ? "The MCP server host could not be resolved."
+        : "The MCP server endpoint is not allowed.");
+}
+
 type Route =
   | PluginRoute
   | TwinInstancesRoute
   | { kind: "twinConfig" | "twinSaveConfig" | "twinSearch" | "twinSelectGroups" | "twinGroups" | "twinDrafts" | "twinStatus" | "twinCatalog" }
   | { kind: "twinDecide" | "twinUpdateGroup" | "twinSharePlan" | "twinShareConfirm"; id: string }
-  | { kind: "accounts" | "tasks" | "createTask" | "taskSummary" | "agents" | "schedules" | "scheduleCreate" }
+  | { kind: "accounts" | "tasks" | "createTask" | "taskSummary" | "agents" | "models" | "schedules" | "scheduleCreate" }
   | { kind: "scheduleRuns" | "scheduleDetail" | "scheduleUpdate"; id: string }
   | { kind: "agentGrants"; agentId: string }
   | { kind: "agentGrantsQuery" }
+  | { kind: "agentEntries" }
+  | { kind: "agentEntry"; agentId: string }
   | { kind: "teamLimits" }
+  | { kind: "loops" }
+  | { kind: "loopAction"; id: string; action: "pause" | "resume" | "stop" }
+  | { kind: "mcpServers" }
+  | { kind: "mcpServerAdd" }
+  | { kind: "mcpServerRemove"; id: string }
+  | { kind: "mcpServerTest"; id: string }
   | { kind: "teamCheck" | "teamPreview"; id: string }
   | { kind: "scheduleAction"; id: string; action: "pause" | "resume" | "delete" }
   | { kind: "authorize" | "check" | "revoke"; provider: PersonalProvider }
@@ -170,6 +223,19 @@ function route(path: string, method: string): Route {
   if (path === TASKS && method === "POST") return { kind: "createTask" };
   if (path === TASKS + "/summary" && method === "GET") return { kind: "taskSummary" };
   if (path === AGENTS && method === "GET") return { kind: "agents" };
+  if (path === AGENT_ENTRIES && method === "GET") return { kind: "agentEntries" };
+  const agentEntry = /^\/api\/auth\/v1\/agent-entries\/([^/]+)$/.exec(path);
+  if (agentEntry && (method === "PUT" || method === "DELETE")) return { kind: "agentEntry", agentId: input(personalUuidSchema, agentEntry[1]) };
+  if (path === MODELS && method === "GET") return { kind: "models" };
+  if (path === MCP_SERVERS && method === "GET") return { kind: "mcpServers" };
+  if (path === MCP_SERVERS && method === "POST") return { kind: "mcpServerAdd" };
+  const mcpServerRemove = /^\/api\/auth\/v1\/mcp-servers\/([^/]+)$/.exec(path);
+  if (mcpServerRemove && method === "DELETE") return { kind: "mcpServerRemove", id: mcpServerRemove[1]! };
+  const mcpServerTest = /^\/api\/auth\/v1\/mcp-servers\/([^/]+)\/test$/.exec(path);
+  if (mcpServerTest && method === "POST") return { kind: "mcpServerTest", id: mcpServerTest[1]! };
+  if (path === LOOPS && method === "GET") return { kind: "loops" };
+  const loopAction = /^\/api\/auth\/v1\/personal-loops\/([^/]+)\/(pause|resume|stop)$/.exec(path);
+  if (loopAction && method === "POST") return { kind: "loopAction", id: input(personalUuidSchema, loopAction[1]), action: loopAction[2] as "pause" | "resume" | "stop" };
   if (path === SCHEDULES && method === "POST") return { kind: "scheduleCreate" };
   if (path === SCHEDULES && method === "GET") return { kind: "schedules" };
   if (path === AGENT_GRANTS && method === "GET") return { kind: "agentGrantsQuery" };
@@ -350,6 +416,7 @@ export class PersonalHttp {
   private readonly service: PersonalHttpService;
   private readonly plugins: PersonalPluginHttpService | null;
   private readonly agents: ((userId: string) => PersonalAgentView[]) | null;
+  private readonly models: ((userId: string) => Array<Record<string, unknown>>) | null;
   private readonly runEvents: PersonalRunEventsPort | null;
   private readonly schedules: PersonalSchedulesPort | null;
   private readonly agentGrantsFor: ((userId: string, refs: Array<{ ownerAccountId: string; agentId: string }>) => PersonalAgentGrants) | null;
@@ -362,7 +429,7 @@ export class PersonalHttp {
    * handler, because it shares this controller's cookie-only auth, account-marker checks, no-store headers and strict
    * output parsing. Without it the route answers 503.
    */
-  constructor(options: { origin: string; allowOrigin?: (request: Request) => boolean; auth: PersonalHttpAuth; service: PersonalHttpService; plugins?: PersonalPluginHttpService; agents?: (userId: string) => PersonalAgentView[]; runEvents?: PersonalRunEventsPort; schedules?: PersonalSchedulesPort; twin?: TwinHttpPort; twinInstances?: TwinInstancesHttpPort; ownedAgentGrants?: (userId: string, agentId: string) => Array<{ groupId: string; name: string }> | null; agentGrantsFor?: (userId: string, refs: Array<{ ownerAccountId: string; agentId: string }>) => PersonalAgentGrants }) {
+  constructor(options: { origin: string; allowOrigin?: (request: Request) => boolean; auth: PersonalHttpAuth; service: PersonalHttpService; plugins?: PersonalPluginHttpService; agents?: (userId: string) => PersonalAgentView[]; models?: (userId: string) => Array<Record<string, unknown>>; runEvents?: PersonalRunEventsPort; schedules?: PersonalSchedulesPort; twin?: TwinHttpPort; twinInstances?: TwinInstancesHttpPort; ownedAgentGrants?: (userId: string, agentId: string) => Array<{ groupId: string; name: string }> | null; agentGrantsFor?: (userId: string, refs: Array<{ ownerAccountId: string; agentId: string }>) => PersonalAgentGrants }) {
     let canonical = false;
     try {
       const url = new URL(options.origin);
@@ -375,6 +442,7 @@ export class PersonalHttp {
     this.service = options.service;
     this.plugins = options.plugins ?? null;
     this.agents = options.agents ?? null;
+    this.models = options.models ?? null;
     this.twin = options.twin ?? null;
     this.twinInstances=options.twinInstances??null;
     this.runEvents = options.runEvents ?? null;
@@ -423,9 +491,9 @@ export class PersonalHttp {
 
   async #body(request: Request, selected: Route, userId: string): Promise<unknown> {
     try {
-      if (request.method === "DELETE") return await emptyBody(request);
+      if (request.method === "DELETE" && selected.kind !== "agentEntry") return await emptyBody(request);
       // JSON escaping may expand a valid 64 KiB input (or 8192-unit callback/prompt) sixfold.
-      const maximum = selected.kind === "plugins" ? pluginBodyMaximum(selected) : selected.kind === "createTask" || selected.kind === "replyTask" ? 6 * 65_536 + 8192
+      const maximum = selected.kind === "agentEntry" ? 1_048_576 : selected.kind === "plugins" ? pluginBodyMaximum(selected) : selected.kind === "createTask" || selected.kind === "replyTask" ? 6 * 65_536 + 8192
         : selected.kind === "callback" || selected.kind === "scheduleUpdate" || selected.kind === "scheduleCreate" ? 6 * 8192 + 1024 : 8192;
       return await readAccountJson(request, maximum);
     } catch (error) {
@@ -503,7 +571,7 @@ export class PersonalHttp {
 
   async handle(request: Request): Promise<Response | null> {
     const url = new URL(request.url);
-    if (![...PLUGIN_HTTP_PREFIXES, ACCOUNTS, SESSIONS, TASKS, AGENTS, AGENT_GRANTS, SCHEDULES, TEAMS, TWIN, TWIN_INSTANCES_PREFIX].some(prefix => url.pathname === prefix || url.pathname.startsWith(prefix + "/"))) return null;
+    if (![...PLUGIN_HTTP_PREFIXES, ACCOUNTS, SESSIONS, TASKS, AGENTS, AGENT_ENTRIES, MODELS, AGENT_GRANTS, SCHEDULES, TEAMS, LOOPS, MCP_SERVERS, TWIN, TWIN_INSTANCES_PREFIX].some(prefix => url.pathname === prefix || url.pathname.startsWith(prefix + "/"))) return null;
     try {
       const selected = route(url.pathname, request.method);
       const userId = this.#user(request); // Authenticate before acquiring/reading any body stream.
@@ -552,6 +620,10 @@ export class PersonalHttp {
         case "tasks": return await reply(() => teamId !== undefined ? this.service.tasks(userId, limit, filter, teamId) : filter === undefined ? this.service.tasks(userId, limit) : this.service.tasks(userId, limit, filter), z.array(taskSchema).max(limit));
         case "taskSummary": return await reply(() => this.service.taskSummary(userId), personalTaskSummarySchema);
         case "agents": return await reply(async () => { if (this.agents === null) throw new Error("agents unavailable"); return cappedAgents(this.agents(userId), userId); }, personalAgentsSchema);
+        case "models": {
+          if (this.models === null) return fail("unavailable");
+          return accountJson(200, { models: this.models(userId) });
+        }
         case "agentGrants": return await reply(async () => {
           if (this.ownedAgentGrants === null) throw new Error("grants unavailable");
           // An Agent the caller does not own looks exactly like a missing one.
@@ -565,6 +637,75 @@ export class PersonalHttp {
             if (this.agentGrantsFor === null) throw new Error("grants unavailable");
             return this.agentGrantsFor(userId, refs);
           }, personalAgentGrantsQuerySchema);
+        }
+        case "agentEntries": {
+          const list = this.service.mcpEntriesVisibleTo?.bind(this.service);
+          if (list === undefined) return fail("unavailable");
+          return await reply(async () => list(userId), z.array(mcpEntryViewSchema).max(1000));
+        }
+        case "agentEntry": {
+          if (request.method === "PUT") {
+            const publish = this.service.publishMcpEntry?.bind(this.service);
+            if (publish === undefined) return fail("unavailable");
+            const entryBody = input(z.object({
+              expectedRevision: z.number().int().positive(),
+              audience: z.enum(["granted", "registered", "public"]),
+              anonymousExecution: z.boolean().optional(),
+              knowledge: z.array(z.string().trim().min(1).max(512)).max(64).optional(),
+              capabilities: z.object({
+                plugins: z.array(z.object({ pluginId: z.string().min(1).max(128), level: z.enum(["read", "write", "high"]) }).strict()).max(64).default([]),
+                mcp: z.array(z.object({
+                  serverId: z.string().min(1).max(128),
+                  tools: z.array(z.object({ name: z.string().min(1).max(200), level: z.enum(["read", "write", "high"]) }).strict()).min(1).max(200),
+                }).strict()).max(32).default([]),
+              }).strict(),
+            }).strict(), body);
+            return await reply(() => publish(userId, {
+              agentId: selected.agentId, agentRevision: entryBody.expectedRevision, audience: entryBody.audience,
+              anonymousExecution: entryBody.anonymousExecution ?? false, capabilities: entryBody.capabilities,
+              knowledge: entryBody.knowledge ?? [],
+            }), mcpEntryViewSchema);
+          }
+          const unpublish = this.service.unpublishMcpEntry?.bind(this.service);
+          if (unpublish === undefined) return fail("unavailable");
+          const deleteBody = input(z.object({ expectedRevision: z.number().int().positive() }).strict(), body);
+          return await reply(async () => unpublish(userId, selected.agentId, deleteBody.expectedRevision), mcpEntryViewSchema);
+        }
+        case "mcpServers": {
+          const list = this.service.listMcpServers?.bind(this.service);
+          if (list === undefined) return fail("unavailable");
+          return await reply(async () => ({ servers: list(userId) }), mcpServersSchema);
+        }
+        case "mcpServerAdd": {
+          const add = this.service.addMcpServer?.bind(this.service);
+          if (add === undefined) return fail("unavailable");
+          const data = input(mcpServerAddSchema, body);
+          return await reply(async () => {
+            await assertMcpEndpoint(data.url, data.allowPrivate === true);
+            add(userId, data);
+            return { serverId: data.serverId, label: data.label, readOnly: data.readOnly };
+          }, z.object({ serverId: z.string(), label: z.string(), readOnly: z.boolean() }).strict());
+        }
+        case "mcpServerRemove": {
+          const remove = this.service.removeMcpServer?.bind(this.service);
+          if (remove === undefined) return fail("unavailable");
+          return await reply(async () => { remove(userId, selected.id); return { serverId: selected.id, removed: true }; }, mcpServerRemovedSchema);
+        }
+        case "mcpServerTest": {
+          const test = this.service.testMcpServer?.bind(this.service);
+          if (test === undefined) return fail("unavailable");
+          return await reply(() => test(userId, selected.id), mcpServerTestSchema);
+        }
+        case "loops": {
+          const list = this.service.listLoops?.bind(this.service);
+          if (list === undefined) return fail("unavailable");
+          return await reply(async () => ({ loops: list(userId) }), personalLoopsSchema);
+        }
+        case "loopAction": {
+          const control = this.service.controlLoop?.bind(this.service);
+          if (control === undefined) return fail("unavailable");
+          const data = input(loopActionBodySchema, body);
+          return await reply(() => control(userId, selected.id, data.expectedRevision, selected.action), personalLoopViewSchema);
         }
         case "teamLimits": {
           const read = this.service.teamLimits?.bind(this.service);

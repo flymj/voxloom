@@ -1,0 +1,55 @@
+// Read-only model catalog for one signed-in principal. Only public catalog fields leave; endpoints,
+// credentials and file paths never do. Shared providers come from the tenant's distributed provisions.
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import { prepareAccountTenant } from "../../accounts/tenant-layout.ts";
+import type { VoxLoomPaths } from "../../config/paths.ts";
+import { PROVISIONS_STATE_FILE, readProvisionsStateRoot, readSharedProvisionsRoot, resolveProvisionedModelId } from "../../config/provisions.ts";
+import { McpToolError } from "./tools.ts";
+
+const MAX_MODELS = 128;
+
+export function listTenantModels(platformPaths: VoxLoomPaths, userId: string): Array<Record<string, unknown>> {
+  try {
+    const tenant = prepareAccountTenant(platformPaths, userId).paths;
+    const config = JSON.parse(readFileSync(join(tenant.root, "runtime", "runtime-models.json"), "utf8")) as { catalog?: unknown };
+    if (typeof config.catalog !== "object" || config.catalog === null || Array.isArray(config.catalog)) throw new Error("Invalid model catalog");
+    const catalog = config.catalog as Record<string, unknown>;
+    for (const value of Object.values(catalog)) {
+      if (typeof value !== "object" || value === null || Array.isArray(value)) throw new Error("Invalid model entry");
+      const row = value as Record<string, unknown>;
+      const provider = typeof row.provider === "string" ? row.provider : row.provider_id;
+      if (typeof provider !== "string" || provider === "") throw new Error("Invalid model provider");
+    }
+    const provisions = readSharedProvisionsRoot(tenant.root);
+    const state = readProvisionsStateRoot(tenant.root);
+    if (state === null && existsSync(join(tenant.root, PROVISIONS_STATE_FILE))) throw new Error("Invalid provision state");
+    const shared = new Set<string>();
+    for (const provider of provisions.providers) {
+      const managed = state?.providers[provider.providerId];
+      // A provider name alone is not evidence of ownership. Only applied, still-shared models qualify.
+      if (managed === undefined) continue;
+      for (const model of provider.models) {
+        const id = resolveProvisionedModelId({ providerId: provider.providerId, model }, catalog, managed);
+        if (id !== null) shared.add(id);
+      }
+    }
+    return Object.entries(catalog).slice(0, MAX_MODELS).flatMap(([modelId, value]) => {
+      if (typeof value !== "object" || value === null || Array.isArray(value)) return [];
+      const row = value as Record<string, unknown>;
+      const providerId = typeof row.provider === "string" ? row.provider
+        : typeof row.provider_id === "string" ? row.provider_id : "";
+      if (providerId === "") return [];
+      return [{
+        modelId,
+        label: typeof row.label === "string" && row.label !== "" ? row.label : modelId,
+        providerId,
+        upstreamModel: typeof row.model === "string" ? row.model
+          : typeof row.upstream_model === "string" ? row.upstream_model : null,
+        capabilities: Array.isArray(row.capabilities)
+          ? row.capabilities.filter((item): item is string => typeof item === "string").slice(0, 32) : [],
+        shared: shared.has(modelId),
+      }];
+    });
+  } catch { throw new McpToolError("unavailable", "The model catalog is unavailable; retry after the account model configuration is ready."); }
+}

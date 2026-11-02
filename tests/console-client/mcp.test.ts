@@ -151,6 +151,27 @@ test("add drawer: lowered draft levels need the checkbox; write switch needs its
   expect(puts(h)[0]!.options.body).toMatchObject({ readOnly: false, tools: { levels: { wipe: "write" } }, acknowledged: ["write", "tool_level:wipe"] });
   h.dispose();
 });
+test("add drawer: a private endpoint asks once and resends draft and save with acknowledged private", async () => {
+  const h = await setup((path, options) => {
+    if (path === "/mcp/test-draft") {
+      if (!options.body.acknowledged?.includes("private")) throw reject(409, { code: "confirmation_required", changes: ["private"] });
+      return { ok: true, suggestedId: "local", serverInfo: null, tools: [] };
+    }
+    if (options?.method === "PUT" && !options.body.acknowledged?.includes("private")) throw reject(409, { code: "confirmation_required", changes: ["private"] });
+    return undefined;
+  });
+  h.button("添加 MCP 服务").click(); h.input("mcp-url", "http://127.0.0.1:9/mcp");
+  h.button("连接并读取工具").click(); await flush();
+  expect(text(h)).toContain("可能访问内网服务");
+  dialogButton(h, "确认并保存").click(); await flush();
+  expect(h.calls.filter(c => c.path === "/mcp/test-draft").at(-1)!.options.body.acknowledged).toEqual(["private"]);
+  h.button("下一步").click(); await flush(); h.button("保存").click(); await flush();
+  expect(text(h)).toContain("可能访问内网服务");
+  dialogButton(h, "确认并保存").click(); await flush();
+  expect(puts(h).at(-1)!.options.body.acknowledged).toEqual(["private"]);
+  h.dispose();
+});
+
 test("add drawer: unauthorized, unreachable and empty tools get Chinese messages", async () => {
   let reason = "unauthorized";
   const h = await setup(path => path === "/mcp/test-draft" ? (reason === "empty" ? { ok: true, suggestedId: "ex", serverInfo: null, tools: [] } : { ok: false, suggestedId: "ex", serverInfo: null, tools: [], reason }) : undefined);

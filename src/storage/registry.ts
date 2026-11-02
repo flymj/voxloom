@@ -54,7 +54,7 @@ import { TaskGrantStore, type TaskGrantAuthority } from "../ops/task-grant.ts";
 import { TASK_GRANT_TABLES_DDL } from "../ops/task-grant-schema.ts";
 import { RobotSubscriptionStore, ROBOT_SUBSCRIPTION_TABLES_DDL } from "../ops/robot-subscription.ts";
 import { RobotOutboxStore, ROBOT_OUTBOX_TABLES_DDL } from "../ops/robot-outbox.ts";
-import { ACCOUNT_SCHEMA, AccountStore, upgradeAppUsersTable } from "../accounts/store.ts";
+import { ACCOUNT_SCHEMA, AccountStore, upgradeAccountAccessTokensTable, upgradeAppUsersTable } from "../accounts/store.ts";
 import { parseSharedMcp, parseStringList, legacyViewOf, mcpShareItem, minShareLevel, parseShareSource, pendingShareItems, pluginShareItem, shareLevelRank, shareSourceFromLegacy, type PendingShareItem } from "../share-source.ts";
 import { assertConversationFacadeAgent, canFrontConversation } from "../qca/remote-agent.ts";
 import {
@@ -2142,6 +2142,8 @@ export class Registry {
     db.exec("PRAGMA secure_delete=ON");
     // v69 -> v70 rebuilds app_users (nullable password_hash, origin); it needs foreign keys OFF, so it runs before the migration transaction.
     upgradeAppUsersTable(db);
+    // The inbound MCP scope widens account_access_tokens.scope; same foreign-keys-OFF rebuild, before SCHEMA.
+    upgradeAccountAccessTokensTable(db);
     db.transaction(() => {
       db.exec(SCHEMA);
       const version = db
@@ -3228,7 +3230,7 @@ export class Registry {
                 user_id TEXT NOT NULL REFERENCES app_users(user_id) ON DELETE CASCADE,
                 token_digest TEXT NOT NULL UNIQUE CHECK (length(token_digest) = 64 AND token_digest NOT GLOB '*[^0-9a-f]*'),
                 audience TEXT NOT NULL,
-                scope TEXT NOT NULL CHECK (scope IN ('chat','a2a')),
+                scope TEXT NOT NULL CHECK (scope IN ('chat','a2a','mcp')),
                 agents_json TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(agents_json)),
                 created_at INTEGER NOT NULL CHECK (typeof(created_at) = 'integer' AND created_at BETWEEN 0 AND 9007199254740991),
                 expires_at INTEGER NOT NULL CHECK (typeof(expires_at) = 'integer' AND expires_at BETWEEN 0 AND 9007199254740991 AND expires_at > created_at),

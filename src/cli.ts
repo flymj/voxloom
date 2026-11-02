@@ -18,6 +18,7 @@ import {
   presentProvisions,
   readProvisionsRoot,
   withChannelProvision,
+  withDefaultModel,
   withProviderProvision,
   withoutChannelProvision,
   withoutProviderProvision,
@@ -97,6 +98,7 @@ import {
   RuntimeAnnouncementDraftPort,
   type AnnouncementDraftPort,
 } from "./announcements/draft-service.ts";
+import { resolveAgentRuntimeModel } from "./accounts/personal-tools/agent-run.ts";
 import { BUILD_INFO } from "./build-info.ts";
 import {
   downloadArtifact,
@@ -162,6 +164,8 @@ const HELP = `Usage:
   voxloom [--data-dir PATH] provisions list [--json]
   voxloom [--data-dir PATH] provisions add-provider --provider ID --label TEXT --base-url URL [--api-key KEY] [--format openai|openai-responses|anthropic] [--models ID,ID] [--no-share] [--json]
   voxloom [--data-dir PATH] provisions share --provider ID [--models ID,ID] [--json]
+  voxloom [--data-dir PATH] provisions set-default-model --provider ID --model MODEL [--json]  # default model for Agent creation when the request omits modelId; must be a currently shared model
+  voxloom [--data-dir PATH] provisions clear-default-model [--json]
   voxloom [--data-dir PATH] provisions remove-provider --provider ID [--json]
   voxloom [--data-dir PATH] provisions add-channel --key KEY --name NAME --client-id ID --robot-code CODE [--json]
   voxloom [--data-dir PATH] provisions remove-channel --key KEY [--json]
@@ -233,15 +237,36 @@ const HELP = `Usage:
   voxloom [--data-dir PATH] serve [--workbench-port N] [--workbench-host ADDR] [--public-origin ORIGIN]
   voxloom [--data-dir PATH] tick [--until-idle] [--max-jobs N] [--json]
   voxloom [--data-dir PATH] trial check [--shell-env] [--json]  # read-only single-user trial preflight (uses the Console's own config; --shell-env forces the shell env); exit 0 only when ready
-  voxloom my login --server URL --username USER [--password-stdin]  # "my" = signed-in personal commands against a running service (separate from the local --data-dir admin commands); the session cookie is stored under the data dir
-  voxloom my status|logout [--server URL] [--json]
+  voxloom login --server URL --username USER [--password-stdin]  # same complete flow as "my login": one active personal identity/origin, cookie + MCP; failure exits nonzero
+  voxloom register --server URL --username USER [--display-name NAME] [--password-stdin]  # create a normal personal account and install the same cookie + MCP profile; omit --password-stdin for a masked terminal prompt
+  voxloom my login --server URL --username USER [--password-stdin]  # signed-in personal commands against a running service; same profile as top-level login
+  voxloom my register --server URL --username USER [--display-name NAME] [--password-stdin]  # same registration flow under "my"
+  voxloom my discover [--server URL] [--query TEXT] [--json]  # one callable directory from the MCP bridge: @username:Agent handle, stable ref, service origin, entry audience and callable facts
+  voxloom my knowledge list [--server URL] [--json]  # knowledge sources and queryable KB refs visible to the signed-in account
+  voxloom my accounts list|authorize --provider a1|dws|github|check --provider ...|revoke --provider ... [--server URL] [--json]  # personal work-account connections for this signed-in identity
+  voxloom my receipt revoke|forget --task ID [--server URL] [--json]  # revoke uses the local anonymous receipt to revoke that task server-side; forget only removes the local copy
+  voxloom my agent inspect --agent ID [--json]  # owner-only definition: model source, KB/MCP/skills, continuousTask and published entry
+  voxloom my agent skills --agent ID [--json]  # installed skills and the current selection for this Agent (the account skill library is separate)
+  voxloom my agent skill install --agent ID --name NAME [--force] [--json]  # copy one account-library skill onto this Agent; select it with my agent configure --skill
+  voxloom my agent configure --agent ID [--knowledge KB[,KB...]|none] [--mcp-server ID[,ID...]|none] [--skill NAME[,NAME...]|none] [--continuous-task true|false] [--dry-run] [--ack KEY ...] [--expected-revision N] [--json]  # same MCP update_agent rules: preview or exit 3 until the owner acknowledges widening keys
+  voxloom mcp serve [--server URL] [--account ID]  # stdio bridge; rechecks the bound profile on every request, never starts local VoxLoom; explicit VOXLOOM_MCP_TOKEN requires matching VOXLOOM_MCP_ORIGIN and cannot combine with --account
+  voxloom mcp serve --server URL --anonymous  # discovery only, no profile/env identity fallback; conflicts with --account or an explicit token
+  voxloom [--data-dir PATH] mcp profiles [--json]  # read-only local discovery: {profiles:[{origin,accountId,username?}]}; no tokens, registry or business-directory creation
+  voxloom my status|logout [--server URL] [--json]  # logout clears locally even offline; warns/nonzero if remote revocation is unconfirmed
   voxloom my team list|show --team ID|add --coordinator ID --member ID [--member ID ...] [--name NAME]|export --team ID|apply --file team.json [--team ID] [--expected-revision N] [--dry-run] [--ack KEY]|enable|disable|delete --team ID [--expected-revision N]
   voxloom my team check --team ID|preview --team ID [--revision N]|run --team ID --input TEXT [--expected-revision N] [--idempotency-key KEY]|runs --team ID [--limit N]|limits  # check exits 1 unless the team is ready
-  voxloom my agent list|show --agent ID|update --agent ID (--ability TEXT | --profile-file FILE) [--expected-revision N]
+  voxloom my models list [--json]  # sanitized model catalog for this account (same data as the MCP list_models tool)
+  voxloom my agent list|create --name NAME [--model MODEL] [--instructions TEXT|--instructions-file FILE]|show --agent ID|update --agent ID [--name NAME] [--model MODEL] [--instructions TEXT|--instructions-file FILE]|--ability TEXT|--profile-file FILE [--expected-revision N]|entries|publish --agent ID --expected-revision N --audience granted|registered|public [--anonymous-execution] [--plugins ID:LEVEL,...] [--mcp SERVER:TOOL:LEVEL,...] [--knowledge KB_REF,...]|unpublish --agent ID --expected-revision N|loop list|loop pause|resume|stop --loop ID --expected-revision N|mcp list|mcp add --id ID --label TEXT --url HTTPS_URL|mcp remove --id ID|mcp test --id ID
   voxloom my grants list|withdraw --id ID  # grants where you are the source (read-only list) and withdraw
   voxloom my skill-library list|install SOURCE [--force]|remove NAME  # your own skill library; SOURCE is a directory, .zip, .tar.gz/.tgz or SKILL.md (uploaded to the running service)
   voxloom my capability-shares list|withdraw --installation ID  # groups that borrow your capabilities (read-only) and withdraw
-  voxloom my task show|collaboration|cancel --task ID|reply --task ID --input TEXT|approve|reject --task ID --approval ID [--expected-revision N]
+  voxloom my task create --agent REF|@USERNAME:AGENT --input TEXT|--input-file FILE [--team ID --team-revision N] [--idempotency-key KEY]  # submitted through the same MCP tool as Aerie: published entries win, the Agent revision is resolved server-side, and a generated idempotency key is printed
+  voxloom my task list [--limit N] [--team ID] [--filter all|attention|running|done]
+  voxloom my task events --task ID [--after N] [--limit N]|watch --task ID [--interval-ms N] [--max-seconds N]  # watch polls until a terminal state or timeout (default 60s, 0 = no limit); it never cancels the task
+  voxloom my task show|collaboration|cancel --task ID|artifact --task ID --revision ID --out FILE [--force]|reply --task ID --input TEXT|approve|reject --task ID --approval ID [--expected-revision N]
+  voxloom operator login --server URL --token-stdin  # platform operator commands against a running service; the Bearer token is stored separately from "my" sessions
+  voxloom operator status|logout [--server URL] [--json]
+  voxloom operator provisions list|models list|users list|agents list|health [--server URL] [--json]
   voxloom [--data-dir PATH] personal twin-upgrade  # offline migration; stop all managed services first
   voxloom [--data-dir PATH] personal twin-quarantine prepare --claims-file FILE --manifest-out FILE [--json]
   voxloom [--data-dir PATH] personal twin-quarantine apply --manifest FILE --confirm-digest SHA256 [--json]
@@ -1882,6 +1907,18 @@ async function provisionsCommand(
         : `note: share withdrawn for provider ${providerId}; account tenants lose its models on their next sync\n`;
     return {...provisionResult(paths,payload,json),stderr:note};
   }
+  if (action === "set-default-model") {
+    const options = parseOptions(args.slice(1), ["--provider", "--model"]);
+    const providerId = required(options, "--provider");
+    const model = required(options, "--model");
+    const payload = await mutateProvisions(paths, (current) => withDefaultModel(current, { providerId, model }));
+    return provisionResult(paths,payload,json);
+  }
+  if (action === "clear-default-model") {
+    parseOptions(args.slice(1), []);
+    const payload = await mutateProvisions(paths, (current) => withDefaultModel(current, null));
+    return provisionResult(paths,payload,json);
+  }
   if (action === "add-channel") {
     const options = parseOptions(args.slice(1), [
       "--key",
@@ -3172,10 +3209,29 @@ export async function runCli(
       const { pluginCommand } = await import("./plugins/cli.ts");
       return await pluginCommand(invocation.paths, args, invocation.json);
     }
+    if (command === "mcp" && (args[0] === "serve" || args[0] === "profiles")) {
+      // Credential-only host entry points must precede Registry and business-directory creation.
+      const { runMcpServe, runMcpProfiles } = await import("./cli/mcp-bridge/command.ts");
+      return args[0] === "serve"
+        ? await runMcpServe(args.slice(1), { paths: invocation.paths })
+        : runMcpProfiles(args.slice(1), { paths: invocation.paths, json: invocation.json });
+    }
     if (command === "my") {
       // Signed-in personal commands: talk to a running service, keep the session under the data dir. Creates the root itself (0700).
       const { runMy } = await import("./cli/my/commands.ts");
       return runMy(args, { paths: invocation.paths, json: invocation.json });
+    }
+    if (command === "login" || command === "register") {
+      // One personal login/register for the CLI and the stdio MCP bridge; keeps the existing `my login` compatibility.
+      const { runLogin } = await import("./cli/login.ts");
+      return command === "login"
+        ? runLogin(args, { paths: invocation.paths, json: invocation.json })
+        : (await import("./cli/my/commands.ts")).runMy(["register", ...args], { paths: invocation.paths, json: invocation.json });
+    }
+    if (command === "operator") {
+      // Platform operator commands: Bearer token + exact Origin, stored apart from the `my` cookie sessions.
+      const { runOperator } = await import("./cli/operator/commands.ts");
+      return runOperator(args, { paths: invocation.paths, json: invocation.json });
     }
     mkdirSync(invocation.paths.root, { recursive: true });
     if (command === "serve" || command === "app") {
@@ -3388,7 +3444,7 @@ export async function runCli(
             workspaces,
             credentials,
             paths: invocation.paths,
-            announcementDraft: new RuntimeAnnouncementDraftPort(runtime),
+            announcementDraft: new RuntimeAnnouncementDraftPort(runtime, agent => resolveAgentRuntimeModel(invocation.paths, agent, agent.modelId)),
           }), args, invocation.json);
         } finally {
           await runtime.close();
@@ -3408,7 +3464,9 @@ export async function runCli(
         const grants = GrantStore.open(invocation.paths.root);
         try { return await grantCommand(new GrantAdminService(grants, registry, skillGrantLevelsAt(invocation.paths.root)), args, invocation.json); } finally { grants.close(); }
       }
-      if (command === "mcp") return await (await import("./mcp/cli.ts")).mcpCommand(invocation.paths, credentials, args, invocation.json);
+      if (command === "mcp") {
+        return await (await import("./mcp/cli.ts")).mcpCommand(invocation.paths, credentials, args, invocation.json);
+      }
       if (command === "knowledge" && args[0] === "source") {
         return await knowledgeSourceCommand(invocation.paths, credentials, args.slice(1), invocation.json);
       }

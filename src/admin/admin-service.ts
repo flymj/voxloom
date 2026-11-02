@@ -79,7 +79,7 @@ import {
 } from "../storage/registry.ts";
 import type { WorkspaceManager } from "../workspaces/workspace-manager.ts";
 import { AgentSkillStore } from "../skills/agent-skill-store.ts";
-import { SkillLibraryError } from "../skills/skill-library.ts";
+import { SkillLibrary, SkillLibraryError } from "../skills/skill-library.ts";
 import { AgentSkillManagerService } from "../skills/agent-skill-manager.ts";
 import { effectiveSkillSourceHosts } from "../config/skill-source-hosts.ts";
 import { createAgentSkillSourceResolver } from "../skills/agent-skill-source.ts";
@@ -1099,6 +1099,17 @@ export class AdminService {
     try { authorizedSource = assertAccountResourcePath(paths, source); }
     catch { throw new SkillLibraryError("skill_source_denied", "该路径不存在，或不在本账号可用的目录内；请选择工作目录下的技能目录，或改用链接 / 上传导入。"); }
     return new AgentSkillStore(paths.root).install(agentId, authorizedSource, options);
+  }
+
+  /** Install a skill already held in this account's library onto one owned Agent. */
+  installAgentSkillFromLibrary(agentId: string, name: string, options: { force?: boolean | undefined } = {}) {
+    const agent = this.agent(agentId);
+    if (agent.kind !== "local") throw new Error("Remote Agents do not support local skill installation");
+    const paths = this.#requirePaths();
+    const library = SkillLibrary.open(paths.root);
+    const entry = library.list().find(item => item.name === name);
+    if (entry === undefined) throw new SkillLibraryError("skill_not_found", "该技能不在当前账号的技能库中。");
+    return new AgentSkillStore(paths.root).install(agentId, join(library.root, "skills", entry.name), { force: options.force === true });
   }
 
   removeAgentSkill(agentId: string, name: string): void {

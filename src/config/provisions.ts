@@ -21,6 +21,9 @@ export const PROVISIONS_STATE_FILE = "provisions-state.json";
 
 const modelIdSchema = z.string().trim().min(1).max(200);
 
+// Platform-wide fallback for Agent creation: a shared model tenants may use
+// when the request does not name one. It carries no endpoint or key.
+
 // Provider IDs become proxy route segments and runtime provider IDs, so the
 // charset stays inside what both surfaces accept without escaping.
 const providerIdSchema = z
@@ -29,6 +32,13 @@ const providerIdSchema = z
   .min(1)
   .max(128)
   .regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/u);
+
+const defaultModelSchema = z
+  .object({
+    providerId: providerIdSchema,
+    model: modelIdSchema,
+  })
+  .strict();
 
 const runtimeProviderSettingsSchema=z.object({
  chat_endpoint:z.string().min(1).optional(),responses_endpoint:z.string().min(1).optional(),messages_endpoint:z.string().min(1).optional(),
@@ -105,6 +115,7 @@ const provisionsSchema = z
     providers: z.array(providerProvisionSchema).max(64).default([]),
     channels: z.array(channelProvisionSchema).max(64).default([]),
     knowledge: z.array(knowledgeProvisionSchema).max(64).default([]),
+    defaultModel: defaultModelSchema.nullable().default(null),
   })
   .strict();
 
@@ -115,11 +126,13 @@ const sharedProvisionsSchema = z
     providers: z.array(sharedProviderProvisionSchema).max(64).default([]),
     channels: z.array(channelProvisionSchema).max(64).default([]),
     knowledge: z.array(sharedKnowledgeProvisionSchema).max(64).default([]),
+    defaultModel: defaultModelSchema.nullable().default(null),
   })
   .strict();
 
 export type ProviderProvision = z.output<typeof providerProvisionSchema>;
 export type SharedProviderProvision = z.output<typeof sharedProviderProvisionSchema>;
+export type DefaultModelProvision = z.output<typeof defaultModelSchema>;
 
 export interface ProviderProvisionInput {
   providerId: string;
@@ -188,6 +201,7 @@ export interface ProvisionsDTO {
   providers: ProviderProvisionDTO[];
   channels: ChannelProvisionDTO[];
   knowledge: KnowledgeProvisionDTO[];
+  defaultModel: DefaultModelProvision | null;
 }
 
 const stateSchema = z
@@ -251,7 +265,15 @@ export function readSharedProvisionsRoot(root: string): SharedVoxLoomProvisions 
   return parsed.data;
 }
 
-export function writeProvisionsRoot(root: string, payload: WithOptionalKnowledge<VoxLoomProvisions>): VoxLoomProvisions {
+/** Write input keeps the new field optional so existing callers and stored fixtures stay valid. */
+export type ProvisionsWriteInput = Omit<WithOptionalKnowledge<VoxLoomProvisions>, "defaultModel"> & {
+  defaultModel?: DefaultModelProvision | null;
+};
+export type SharedProvisionsWriteInput = Omit<WithOptionalKnowledge<SharedVoxLoomProvisions>, "defaultModel"> & {
+  defaultModel?: DefaultModelProvision | null;
+};
+
+export function writeProvisionsRoot(root: string, payload: ProvisionsWriteInput): VoxLoomProvisions {
   const validated = provisionsSchema.parse(payload);
   const path = join(root, PROVISIONS_FILE);
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
@@ -267,7 +289,7 @@ export function writeProvisionsRoot(root: string, payload: WithOptionalKnowledge
 
 export function writeSharedProvisionsRoot(
   root: string,
-  payload: WithOptionalKnowledge<SharedVoxLoomProvisions>,
+  payload: SharedProvisionsWriteInput,
 ): SharedVoxLoomProvisions {
   const validated = sharedProvisionsSchema.parse(payload);
   const path = join(root, PROVISIONS_FILE);
@@ -428,6 +450,7 @@ export function distributeProvisions(
     providers: sharedProviderEntries(source),
     channels: source.channels.map((channel) => ({ ...channel })),
     knowledge,
+    defaultModel: configuredDefaultModel(source),
   });
 }
 
@@ -439,6 +462,93 @@ function sharedProviderEntries(
     .map((provider) => sharedProviderView(provider));
 }
 
+/**
+ * The default model an Agent creation may use right now: only the platform's explicitly
+ * configured default, and only while its provider still shares that model. Provider
+ * insertion order is never a selection algorithm, and a revoked share never resolves.
+ */
+export function effectiveDefaultModel(
+  payload: VoxLoomProvisions | SharedVoxLoomProvisions,
+): DefaultModelProvision | null {
+  const configured = payload.defaultModel;
+  if (configured === null) return null;
+  return sharedProviderEntries(payload).some((provider) =>
+    provider.providerId === configured.providerId && provider.models.includes(configured.model))
+    ? { ...configured }
+    : null;
+}
+
+/** The configured default only; an implicit newest-provider fallback is not persisted. */
+function configuredDefaultModel(
+  payload: VoxLoomProvisions | SharedVoxLoomProvisions,
+): DefaultModelProvision | null {
+  return effectiveDefaultModel(payload);
+}
+
+/** Root provisions on the platform; a tenant sees the distributed shared view. */
+function readProvisionView(root: string): VoxLoomProvisions | SharedVoxLoomProvisions {
+  try {
+    return readProvisionsRoot(root);
+  } catch (error) {
+    try {
+      return readSharedProvisionsRoot(root);
+    } catch {
+      throw error;
+    }
+  }
+}
+
+/** Resolve only the managed mapping; a same-named private provider or model is never a fallback. */
+export function resolveProvisionedModelId(
+  choice: DefaultModelProvision,
+  catalog: Readonly<Record<string, unknown>>,
+  managed?: ProvisionsState["providers"][string],
+): string | null {
+  if (managed !== undefined && !managed.models.includes(choice.model)) return null;
+  const providerId = managed?.runtimeProviderId ?? choice.providerId;
+  const pinned = managed?.modelIds?.[choice.model];
+  if (managed?.modelIds !== undefined && pinned === undefined) return null;
+  const candidates = Object.entries(catalog).filter(([id, raw]) => {
+    if (pinned !== undefined && id !== pinned) return false;
+    if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return false;
+    const entry = raw as Record<string, unknown>;
+    const provider = typeof entry.provider === "string" ? entry.provider : entry.provider_id;
+    const upstream = typeof entry.model === "string" ? entry.model : entry.upstream_model;
+    return provider === providerId && upstream === choice.model;
+  });
+  return candidates.length === 1 ? candidates[0]![0] : null;
+}
+
+/**
+ * Resolves the effective default model to the Runtime catalog ID an Agent's
+ * `modelId` must carry. Returns null instead of guessing when the shared
+ * model is absent from the catalog (for example after a share was revoked and
+ * the tenant has not re-synced).
+ */
+export function resolveDefaultModel(
+  root: string,
+  catalog: Readonly<Record<string, unknown>>,
+): (DefaultModelProvision & { modelId: string }) | null {
+  let choice: DefaultModelProvision | null;
+  let requiresManaged = false;
+  try {
+    const view = readProvisionView(root);
+    choice = effectiveDefaultModel(view);
+    requiresManaged = view.providers.some(provider => provider.providerId === choice?.providerId && !("baseUrl" in provider));
+  } catch {
+    return null;
+  }
+  if (choice === null) return null;
+  try {
+    const state = readProvisionsStateRoot(root);
+    if (state === null && (requiresManaged || existsSync(join(root, PROVISIONS_STATE_FILE)))) return null;
+    const managed = state?.providers[choice.providerId];
+    if (state !== null && managed === undefined) return null;
+    const modelId = resolveProvisionedModelId(choice, catalog, managed);
+    return modelId === null ? null : { ...choice, modelId };
+  } catch { return null; }
+}
+
 export function entryDigest(value: unknown): string {
   return createHash("sha256").update(JSON.stringify(value)).digest("hex");
 }
@@ -448,6 +558,7 @@ export function provisionsDigest(payload: VoxLoomProvisions | SharedVoxLoomProvi
     providers: [...sharedProviderEntries(payload)]
       .sort((left, right) => left.providerId.localeCompare(right.providerId)),
     channels: [...payload.channels].sort((left, right) => left.key.localeCompare(right.key)),
+    defaultModel: configuredDefaultModel(payload),
   };
   return createHash("sha256").update(JSON.stringify(canonical)).digest("hex");
 }
@@ -527,6 +638,7 @@ export function presentProvisions(
       groupIds: [...entry.groupIds],
       distributedAccounts: distributedAccounts(entry.knowledgeId),
     })),
+    defaultModel: payload.defaultModel === null ? null : { ...payload.defaultModel },
   };
 }
 
@@ -554,10 +666,34 @@ export function withProviderProvision(
     sharedModels,
   });
   const providers = payload.providers.filter((item) => item.providerId !== validated.providerId);
+  const defaultModel = payload.defaultModel !== null && payload.defaultModel.providerId === validated.providerId
+    && !validated.sharedModels.includes(payload.defaultModel.model)
+    ? null
+    : payload.defaultModel;
   return provisionsSchema.parse({
     ...payload,
     revision: bumped(payload),
     providers: [...providers, validated],
+    defaultModel,
+  });
+}
+
+/** Sets or clears the platform default model; the provider must currently share that model. */
+export function withDefaultModel(
+  payload: VoxLoomProvisions,
+  selection: DefaultModelProvision | null,
+): VoxLoomProvisions {
+  if (selection !== null) {
+    const provider = payload.providers.find((item) => item.providerId === selection.providerId);
+    if (provider === undefined) throw new Error(`Provider provision ${selection.providerId} not found`);
+    if (!provider.sharedModels.includes(selection.model)) {
+      throw new Error(`Model ${selection.model} is not shared by provider ${selection.providerId}`);
+    }
+  }
+  return provisionsSchema.parse({
+    ...payload,
+    revision: bumped(payload),
+    defaultModel: selection === null ? null : { ...selection },
   });
 }
 
@@ -573,6 +709,7 @@ export function withoutProviderProvision(
     ...payload,
     revision: bumped(payload),
     providers: payload.providers.filter((item) => item.providerId !== id),
+    defaultModel: payload.defaultModel?.providerId === id ? null : payload.defaultModel,
   });
 }
 

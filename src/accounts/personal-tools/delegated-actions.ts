@@ -150,16 +150,20 @@ export class DelegatedActionBroker {
     if (sender.source.provider === "digital_twin" && sender.source.digitalTwin === undefined) throw new Error("digital_twin_source_invalid");
     const sourceUserId = layer.sourceAccountId;
     const actionIds = listPersonalActions().filter((item) => layer.plugins.has(item.provider)).map((item) => item.actionId);
+    // An MCP entry is a publisher-owned scope, not a synthetic DingTalk installation. The delegated request carries no
+    // mcpEntry: it runs as the owner's own plugin context, with the original caller retained only as the requester.
+    const mcpEntry = sender.source.provider === "mcp";
     const request = this.#store.admitRequest(sourceUserId, {
-      source: { provider: sender.source.provider === "digital_twin" ? "digital_twin" : "dingtalk", connectionScope: sender.source.connectionScope, conversationId: sender.source.conversationId, messageId: `delegated:${sender.requestId}` },
+      source: { provider: mcpEntry ? "mcp" : sender.source.provider === "digital_twin" ? "digital_twin" : "dingtalk",
+        connectionScope: sender.source.connectionScope, conversationId: sender.source.conversationId, messageId: `delegated:${sender.requestId}` },
       agent: sender.agent,
-      input: `共享插件调用（群 ${layer.installationId}）`,
+      input: mcpEntry ? "共享入口插件调用" : `共享插件调用（群 ${layer.installationId}）`,
       policy: { revision: 1, catalogRevision: PERSONAL_ACTION_CATALOG_REVISION, actionIds },
       idempotencyKey: `delegated:${sender.requestId}:${randomUUID()}`,
     } as never, undefined, {
       pluginIds: [...layer.plugins], correlationId: sender.correlationId,
       requester: { ...sender.requester, delegated_for: sender.requestId },
-      ...(sender.source.provider === "digital_twin" ? { digitalTwin: sender.source.digitalTwin! } : { installation: { installationId: layer.installationId, hostAccountId: layer.hostAccountId } }),
+      ...(sender.source.provider === "digital_twin" ? { digitalTwin: sender.source.digitalTwin! } : mcpEntry ? {} : { installation: { installationId: layer.installationId, hostAccountId: layer.hostAccountId } }),
     });
     const claim = this.#store.reserveRuntimeStart(sourceUserId, request.requestId, request.revision);
     const connection = {};

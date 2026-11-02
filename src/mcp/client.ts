@@ -60,6 +60,8 @@ export interface McpClientOptions {
   /** `lazy` (default): `initialize` runs once before the first call. `none`: stateless server, never initialize. */
   handshake?: "lazy" | "none" | undefined;
   fetchImpl?: McpFetch | undefined;
+  /** Runs before every request with the exact URL; a thrown error aborts before any credential is attached. */
+  beforeRequest?: ((url: string) => Promise<void>) | undefined;
   clientInfo?: { name: string; version: string } | undefined;
   maxResponseBytes?: number | undefined;
   /** `fetch` redirect policy for requests. Default `error` (a redirect never carries a credential elsewhere). */
@@ -269,7 +271,12 @@ export class McpClient {
     this.#secretHeaders = options.secretHeaders;
     this.#timeoutMs = options.timeoutMs ?? MCP_DEFAULT_TIMEOUT_MS;
     this.#handshake = options.handshake ?? "lazy";
-    this.#fetch = options.fetchImpl ?? defaultFetch;
+    const baseFetch = options.fetchImpl ?? defaultFetch;
+    const before = options.beforeRequest;
+    this.#fetch = before === undefined ? baseFetch : async (url, init) => {
+      await before(url);
+      return baseFetch(url, init);
+    };
     this.#clientInfo = options.clientInfo ?? { name: "voxloom", version: "0.1" };
     this.#maxBytes = options.maxResponseBytes ?? MCP_MAX_RESPONSE_BYTES;
     this.#redirect = options.redirect ?? "error";

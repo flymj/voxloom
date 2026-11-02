@@ -13,7 +13,7 @@ function publishedAgents(value: unknown): PublishedAgent[] {
   return value.filter(item => { const row = record(item); return row.kind === "local" && row.a2aPublished === true; })
     .map(item => { const row = record(item); return { ownerAccountId: uuid(row.ownerAccountId), agentId: text(row.agentId, 256), name: text(row.name, 120) }; });
 }
-interface Metadata { tokenId: string; accountId: string; audience: string; scope: "chat" | "a2a"; agents: AgentRef[]; createdAt: number; expiresAt: number; revoked: boolean }
+interface Metadata { tokenId: string; accountId: string; audience: string; scope: "chat" | "a2a" | "mcp"; agents: AgentRef[]; createdAt: number; expiresAt: number; revoked: boolean }
 function tokens(value: unknown, owner: string): Metadata[] {
   const rows = record(value).tokens;
   if (!Array.isArray(rows) || rows.length > 1000) throw new Error("Invalid keys");
@@ -25,9 +25,9 @@ function tokens(value: unknown, owner: string): Metadata[] {
     if (!["http:", "https:"].includes(url.protocol) || url.origin !== audience) throw new Error("Invalid keys");
     const createdAt = integer(row.createdAt), expiresAt = integer(row.expiresAt);
     if (expiresAt - createdAt !== 14 * 86400000) throw new Error("Invalid keys");
-    const scope = oneOf(row.scope, ["chat", "a2a"] as const);
-    const agents = row.agents === undefined && scope === "chat" ? [] : Array.isArray(row.agents) && row.agents.length <= 32 ? row.agents.map(entry => { const ref = record(entry); return { ownerAccountId: text(ref.ownerAccountId, 128), agentId: text(ref.agentId, 256) }; }) : null;
-    if (agents === null || (scope === "chat" && agents.length > 0)) throw new Error("Invalid keys");
+    const scope = oneOf(row.scope, ["chat", "a2a", "mcp"] as const);
+    const agents = row.agents === undefined && scope !== "a2a" ? [] : Array.isArray(row.agents) && row.agents.length <= 32 ? row.agents.map(entry => { const ref = record(entry); return { ownerAccountId: text(ref.ownerAccountId, 128), agentId: text(ref.agentId, 256) }; }) : null;
+    if (agents === null || (scope !== "a2a" && agents.length > 0)) throw new Error("Invalid keys");
     return { tokenId, accountId, audience, scope, agents, createdAt, expiresAt, revoked: boolean(row.revoked) };
   });
 }
@@ -92,7 +92,7 @@ export function createAccessKeys(ctx: FeatureContext, available = () => true): F
       name.append(idText, ...(item.scope === "a2a" ? [note("可调用：" + (item.agents.map(ref => names.get(refKey(ref)) ?? ref.agentId).join("、") || "无"))] : []));
       expiry.append(el("span", "", dateText(item.expiresAt)), " ", item.revoked ? statusBadge("neutral", "已吊销") : item.expiresAt <= Date.now() ? statusBadge("warn", "已过期") : statusBadge("ok", "有效"));
       const revoke = button("吊销", () => { if (current() && ticket === renderEpoch && available()) void revokeKey(item.tokenId); }); revoke.dataset.revoked = String(dead); revoke.disabled = dead; act.append(revoke);
-      tr.append(el("td", "", item.scope === "a2a" ? "A2A" : "聊天"), name, expiry, act); if (dead) tr.className = "acct-revoked"; tbody.append(tr);
+      tr.append(el("td", "", item.scope === "a2a" ? "A2A" : item.scope === "mcp" ? "MCP" : "聊天"), name, expiry, act); if (dead) tr.className = "acct-revoked"; tbody.append(tr);
     }
     table.append(thead, tbody); wrap.append(table); content.append(wrap); controls();
   }

@@ -24,9 +24,14 @@ const mock = (options: Parameters<typeof startMockMcpServer>[0] = {}): MockMcpSe
   cleanups.push(() => server.stop());
   return server;
 };
-const body = (upstream: MockMcpServer, extra: Record<string, unknown> = {}) => ({
-  label: "Quotes", url: upstream.url, auth: { kind: "bearer" }, readOnly: true, ...extra,
-});
+const body = (upstream: MockMcpServer, extra: Record<string, unknown> = {}) => {
+  const { acknowledged = [], ...rest } = extra;
+  return {
+    label: "Quotes", url: upstream.url, auth: { kind: "bearer" }, readOnly: true, ...rest,
+    // The mock upstream is loopback, so every save explicitly acknowledges a private endpoint.
+    acknowledged: ["private", ...(acknowledged as string[])],
+  };
+};
 
 async function operator() {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "voxloom-mcp-http-")));
@@ -34,11 +39,19 @@ async function operator() {
   const paths = resolvePaths(join(root, "platform"));
   const host = await startAdminConsole({ paths, port: 0, token: "platform-console-token", qcaReadiness: noQca });
   cleanups.push(() => host.stop());
-  const call = (path: string, method = "GET", payload?: unknown) => fetch(host.origin + "/api/admin/v1" + path, {
+  const callRaw = (path: string, method = "GET", payload?: unknown) => fetch(host.origin + "/api/admin/v1" + path, {
     method, headers: { authorization: "Bearer platform-console-token", origin: host.origin, "content-type": "application/json" },
     ...(payload === undefined ? {} : { body: JSON.stringify(payload) }),
   });
-  return { root, paths, host, call, store: () => CredentialStore.open(paths.credentialsFile) };
+  // The mock upstream is loopback; a save or draft without an explicit private ack would (correctly) be refused.
+  const call = (path: string, method = "GET", payload?: unknown) => {
+    const write = (method === "PUT" && /^\/mcp\/servers\/[^/]+$/u.test(path)) || (method === "POST" && path === "/mcp/test-draft");
+    const withAck = write && payload !== null && typeof payload === "object" && !Array.isArray(payload) && !("acknowledged" in payload)
+      ? { acknowledged: ["private"], ...(payload as Record<string, unknown>) }
+      : payload;
+    return callRaw(path, method, withAck);
+  };
+  return { root, paths, host, call, callRaw, store: () => CredentialStore.open(paths.credentialsFile) };
 }
 
 test("operator: create, ack for write, update in place, list, delete; bearer is never returned", async () => {
@@ -69,10 +82,16 @@ test("operator: create, ack for write, update in place, list, delete; bearer is 
   expect(f.store().getMcpCredential("quotes")).toMatchObject({ accessToken: TOKEN });
   // flipping back to read-only needs no acknowledgement
   expect((await f.call("/mcp/servers/quotes", "PUT", body(up, { readOnly: true }))).status).toBe(200);
-  const remoteHttp = await f.call("/mcp/servers/remote-http", "PUT", body(up, { url: "http://example.com/mcp", bearer: TOKEN }));
+  // Plain http is allowed only for an explicitly acknowledged private endpoint.
+  const remoteHttp = await f.call("/mcp/servers/remote-http", "PUT", body(up, { url: "http://10.1.2.3/mcp", bearer: TOKEN }));
   expect(remoteHttp.status).toBe(201);
-  expect(readSettings(f.paths).mcpServers.find(item => item.serverId === "remote-http")?.url).toBe("http://example.com/mcp");
+  expect(readSettings(f.paths).mcpServers.find(item => item.serverId === "remote-http")?.url).toBe("http://10.1.2.3/mcp");
   expect((await f.call("/mcp/servers/remote-http", "DELETE", {})).status).toBe(204);
+  expect((await f.call("/mcp/servers/public-http", "PUT", body(up, { url: "http://example.com/mcp" }))).status).toBe(400);
+  // A private endpoint is refused until the owner explicitly acknowledges it.
+  const noAck = await f.callRaw("/mcp/servers/no-ack", "PUT", { label: "No ack", url: up.url, auth: { kind: "none" }, readOnly: true });
+  expect(noAck.status).toBe(409);
+  expect(await noAck.json()).toMatchObject({ code: "confirmation_required", changes: ["private"] });
   // validation errors
   const bad = await f.call("/mcp/servers/bad", "PUT", body(up, { url: "ftp://example.com/mcp" }));
   expect(bad.status).toBe(400);

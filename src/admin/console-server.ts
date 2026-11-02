@@ -92,7 +92,7 @@ import { collectPlatformHealth, type PersonalHealthPort } from "./platform-healt
 import { logDroppedRepositoryBindings } from "./repository-bindings-notice.ts";
 import { createSchedulesPort } from "../accounts/personal-tools/schedule-views.ts";
 import { PersonalScheduleHost } from "../accounts/personal-tools/schedule-host.ts";
-import { loadTenantAgentDefinition, resolveDispatchModel } from "../accounts/personal-tools/agent-run.ts";
+import { loadTenantAgentDefinition, resolveAgentRuntimeModel, resolveDispatchModel } from "../accounts/personal-tools/agent-run.ts";
 import { resolveAdmissionTeam, type TeamAdmissionDeps } from "../accounts/personal-tools/team-admission.ts";
 import { migrateLegacyChannelTaskUsers, readSettings } from "../config/settings.ts";
 import { mcpToolRefLevel } from "../mcp/servers.ts";
@@ -131,7 +131,7 @@ import { createSkillLibraryHandler, isSkillLibraryPath, isSkillLibraryUploadRequ
 import { SharedMcpError } from "../mcp/shared-mcp.ts";
 import { createMcpMountHost, type McpMountHost, type McpScopeToolsResult } from "../mcp/mount-host.ts";
 import { handleKnowledgeSourcesRequest } from "../knowledge/knowledge-sources.ts";
-import { handleKnowledgeVisibleRequest, listVisibleKnowledge } from "../knowledge/knowledge-visible-api.ts";
+import { handleKnowledgeVisibleRequest, listVisibleKnowledge, queryVisibleKnowledge } from "../knowledge/knowledge-visible-api.ts";
 import { issueKnowLoomTenantToken, revokeKnowLoomTenantToken } from "../knowledge/supervise-client.ts";
 import { KnowLoomTenantReconciler } from "../knowledge/tenant-reconciler.ts";
 import { proxyAccountRequest } from "../accounts/gateway.ts";
@@ -148,11 +148,19 @@ import {
   readProvisionsStateRoot,
   readSharedProvisionsRoot,
   withChannelProvision,
+  withDefaultModel,
   withProviderProvision,
   withoutChannelProvision,
   withoutProviderProvision,
 } from "../config/provisions.ts";
 import type { AccountWorkerPool } from "../accounts/worker-manager.ts";
+import { applyAgentModelDefault } from "./agent-model-defaults.ts";
+import { McpInboundHttp, type McpAuthResult } from "../mcp/inbound/http.ts";
+import { executeInboundTool } from "../mcp/inbound/execute.ts";
+import { executeTenantAgentTool } from "../mcp/inbound/agent-writes.ts";
+import { listTenantModels } from "../mcp/inbound/models.ts";
+import { McpToolError, parseAgentRef, toolError, type McpPrincipal, type ToolOutcome } from "../mcp/inbound/tools.ts";
+import { TENANT_AGENT_TOOLS } from "../mcp/inbound/tools.ts";
 import type { SelfUpdateAgent } from "../accounts/personal-tools/self-config.ts";
 import { SELF_CONFIG_KEYS } from "../accounts/personal-tools/self-protocol.ts";
 import type { InvokeAgentSkills } from "../accounts/personal-tools/self-skills.ts";
@@ -602,6 +610,12 @@ export async function startAdminConsole(options: {
    * configuration, or no live executor, makes personal tasks `unavailable`; they never run in this process.
    */
   executor?: ExecutorConsoleOptions;
+  /**
+   * TEST ONLY. Runs personal tasks in an in-process RuntimeHost started by the caller (the production path is the
+   * executor link above). The callback receives the service's host ports so the caller can start the Runtime; the
+   * console never passes this option.
+   */
+  personalInProcessFactory?: (host: import("../accounts/personal-tools/service.ts").PersonalHostOptions) => Promise<import("../accounts/personal-tools/service.ts").PersonalRuntimePort>;
 }): Promise<AdminConsoleHost> {
   const hostname = options.hostname ?? "127.0.0.1";
   const loopback = LOOPBACK_HOSTS.has(hostname);
@@ -770,7 +784,7 @@ export async function startAdminConsole(options: {
       new RuntimeAnnouncementDraftPort({
         run: async (input, runOptions) =>
           await (await ensureRuntime()).run(input, runOptions),
-      }),
+      }, agent => resolveAgentRuntimeModel(options.paths, agent, agent.modelId)),
     ...(options.agentAssistant === null ? {} : {
       agentAssistant: options.agentAssistant ?? new RuntimeAgentAssistantPort({
         completePrompt: async (input) => await (await ensureRuntime()).completePrompt(input),
@@ -864,6 +878,7 @@ export async function startAdminConsole(options: {
   const platformToolLevelOf = mcpRefLevelIn(options.paths);
   const accountContext: ConsoleAccountContext = {
     auth: null, personal: null, a2a: null, workers: null, worker: options.accountWorker === true,
+    ...(options.accountWorker === true ? {} : { agentHasGroupGrant: (ownerAccountId: string, agentId: string) => registry.accounts().groupsGrantedAgent({ ownerAccountId, agentId }).length > 0 }),
     sources: { paths: options.paths, credentials },
     skillLibrary: createSkillLibraryHandler({
       ...(options.accountWorker === true
@@ -980,6 +995,8 @@ export async function startAdminConsole(options: {
         admissionFacts: userId => ({ isolationMode: readSettings(options.paths).isolation.mode, taskPermission: taskPermissionSource(registry.accounts().channelTaskPermission(userId)) }),
         // Resolve only the trusted root already opened by this host; private service/store inputs stay strict.
         platformRoot: personalRoot,
+        // Published-entry plugin calls retain the same durable audit shape as shared-plugin calls.
+        mcpEntryAudit: row => { try { registry.recordPluginAudit(row); } catch { /* auditing never blocks a call */ } },
         // The grant store opens later in this function (root only); until then, and in account workers, no grants apply.
         // Private tasks started from a group use that group's text-guard opt-ins (trusted installation record).
         // One manager per host process; absent when the feature is off, so private tasks neither learn nor inject.
@@ -1038,7 +1055,9 @@ export async function startAdminConsole(options: {
         ...(accountContext.workers === null ? {} : { updateAgent: workerAgentUpdater(accountContext.workers), invokeAgentSkills: workerAgentSkills(accountContext.workers) }),
         // DWS accounts: the runtime shares the service's own store. An unconfigured/mismatched binary only shows as "not ready".
         dws: { create: (store) => createDwsProviderRuntime({ platformRoot: personalRoot, store }) },
-        execution: { paths: options.paths, mcp: mcpMount,
+        execution: { paths: options.paths,
+          ...(options.personalInProcessFactory === undefined ? {
+          mcp: mcpMount,
           knowledge: input => preparePersonalKnowledge({ ...input, platformPaths: options.paths,
             platformChannel: () => {
               if (input.source.provider !== "dingtalk" && !input.source.schedule) return null;
@@ -1051,7 +1070,8 @@ export async function startAdminConsole(options: {
               return bound?.userId === input.userId ? intake : null;
             },
             entitlements: userId => knowledgeProvisioner?.entitlements(userId) ?? [],
-          }), executor: {
+          }),
+          executor: {
           mode: options.executor?.mode ?? (process.env.VOXLOOM_EXECUTOR_MODE === "local" ? "local" : "isolated"),
           link: () => personalDispatchLink(executorLink),
           boundaryVerified: options.executor?.boundaryVerified ?? createReportBoundaryVerifier({ adminRoot: options.paths.root }),
@@ -1060,7 +1080,11 @@ export async function startAdminConsole(options: {
             return verifier === undefined ? null : { link: () => personalDispatchLink(dedicatedLinks.get(userId) ?? null), boundaryVerified: verifier };
           },
           requireDedicated: () => computeRequireDedicated({ isolationMode: readSettings(options.paths).isolation.mode, poolReason: executorPool.reason }),
-        } },
+        } } : {
+          // TEST ONLY: the caller's in-process RuntimeHost, once the service exists to supply its host ports. Knowledge
+          // and MCP mounting are production concerns of the executor path and stay off for this seam.
+          inProcessForTests: { runtime: async () => options.personalInProcessFactory!(personalService!.hostOptions()!) },
+        }) },
         isUserEnabled: userId => registry.accounts().getUser(userId)?.enabled === true,
         linkedHistoryOwners: userId => registry.accounts().linkedHistoryOwners(userId),
         // agent_call may only reach the Agents the initiator can already use.
@@ -1219,7 +1243,15 @@ export async function startAdminConsole(options: {
         const loopSharing = new WorkbenchGroupSharing({registry, catalog:agentCatalog, ledger:()=>channelLedger, accountChoices:()=>[]});
         workbenchLoopTransport = new WorkbenchLoopTransport(personalRoot);
         workbenchLoopConsumer = startWorkbenchLoopConsumer({transport:workbenchLoopTransport,ledger,coordinator,service:personalService,rooms:workbenchRooms,sharing:loopSharing,registry,paths:options.paths});
-        loopScheduler = new LoopScheduler(personalService.loops(), {authorize: loop => coordinator.validateLoopSource(loop), admit: loop => coordinator.admitLoopCycle(loop)});
+        const loopService = personalService;
+        const directLoop = (loop: import("../loops/store.ts").LoopRecord) => {
+          const provider = (loop.source as { request?: { source?: { provider?: string } } } | null)?.request?.source?.provider;
+          return provider === "web" || provider === "mcp" || provider === "agent";
+        };
+        loopScheduler = new LoopScheduler(loopService.loops(), {
+          authorize: async loop => directLoop(loop) ? loopService.personalLoopAuthorized(loop) : coordinator.validateLoopSource(loop),
+          admit: loop => directLoop(loop) ? loopService.admitPersonalLoopCycle(loop) : coordinator.admitLoopCycle(loop),
+        });
         loopScheduler.recover();
         const activeLoopScheduler = loopScheduler;
         personalService.setLoopLeaseGuard(() => activeLoopScheduler.ownsLease());
@@ -1317,6 +1349,7 @@ export async function startAdminConsole(options: {
       accountContext.personal = new PersonalHttp({ origin, allowOrigin: request => originAllowed(request, origin, loopback), auth: accountContext.auth, service: personalService!, plugins: personalService!.plugins(),
         ...(twinHost === null ? {} : { twin: twinHost, twinInstances: twinHost.instanceHttp }),
         agents: userId => agentResolver!.list(userId),
+        models: userId => listTenantModels(options.paths, userId),
         ownedAgentGrants: (userId, agentId) => agentResolver!.grantsOfOwnAgent(userId, agentId),
         agentGrantsFor: (userId, refs) => agentResolver!.grantsFor(userId, refs),
         schedules: createSchedulesPort(personalService!.schedules(), Date.now, (record, userId) => personalService!.assertScheduleGroupOwner(record, userId), (userId, agent) => personalService!.assertScheduleCreate(userId, agent)),
@@ -1364,6 +1397,148 @@ export async function startAdminConsole(options: {
       reconcile();
       reconcileTimer = setInterval(reconcile, 5000);
       reconcileTimer.unref?.();
+    }
+    if (accountContext.worker) {
+      // A worker accepts the trusted principal header only with its own private console token, and only for the account
+      // this process owns. A vlu_ bearer (direct call, never the parent's forward) must also resolve to that account.
+      const ownAccountId = process.env.VOXLOOM_ACCOUNT_ID ?? null;
+      accountContext.mcpInbound = new McpInboundHttp({
+        authenticate: (request): McpAuthResult => {
+          const bearer = /^Bearer ([^\s]+)$/u.exec(request.headers.get("authorization") ?? "")?.[1];
+          const header = request.headers.get("x-voxloom-mcp-principal");
+          if (header !== null) {
+            if (ownAccountId === null || header !== ownAccountId) return { ok: false, status: 403, code: "forbidden", message: "The trusted principal does not match this account." };
+            if (bearer !== token) return { ok: false, status: 401, code: "unauthorized", message: "Worker authorization is required." };
+            const user = registry.accounts().getUser(ownAccountId);
+            return { ok: true, principal: { userId: ownAccountId, displayName: user?.displayName ?? ownAccountId } };
+          }
+          // Workers are internal: only the parent's worker token plus its trusted principal header are accepted.
+          // A personal vlu_ token is validated by the parent (platform audience), never here.
+          return { ok: false, status: 401, code: "unauthorized", message: "Worker authorization is required." };
+        },
+        execute: (principal, name, args) => executeTenantAgentTool(name, args, principal, {
+          admin, accounts: registry.accounts(), ownerAccountId: ownAccountId ?? principal.userId, provisionsRoot: options.paths.root,
+        }),
+      });
+    }
+    if (!accountContext.worker && personalService !== null && agentResolver !== null) {
+      const service = personalService;
+      const resolver = agentResolver;
+      /**
+       * Group grants live in the platform accounts DB; a tenant worker cannot see them, so delete must be
+       * refused here before it is forwarded. Other references (installations, teams, schedules) stay in the tenant.
+       */
+      const platformDeleteRefusal = (name: string, args: Record<string, unknown>, principal: McpPrincipal): ToolOutcome | null => {
+        if (name !== "delete_agent") return null;
+        const ref = parseAgentRef(args.ref);
+        if (ref === null) return null;
+        if (ref.ownerAccountId !== principal.userId) return toolError("not_found", "Agent not found or not owned by this principal.");
+        try {
+          if (accountContext.agentHasGroupGrant!(ref.ownerAccountId, ref.agentId)) {
+            return toolError("agent_referenced", "The Agent is still granted to a group; remove that grant before deleting it.");
+          }
+        } catch { return toolError("unavailable", "Agent references could not be checked; deletion was not performed."); }
+        return null;
+      };
+      /** Single-process fallback: the account's own Registry through a tenant AdminService, no HTTP hop. */
+      const directTenantWrite = async (principal: McpPrincipal, name: string, args: Record<string, unknown>) => {
+        const tenant = prepareAccountTenant(options.paths, principal.userId);
+        const tenantRegistry = Registry.open(tenant.paths.registryDb);
+        try {
+          const tenantAdmin = new AdminService({
+            registry: tenantRegistry, workspaces: new WorkspaceManager(tenant.paths.workspacesDir),
+            credentials: CredentialStore.open(tenant.paths.credentialsFile), paths: tenant.paths,
+            ownerAccountId: principal.userId, runtimeConfig,
+          });
+          return await executeTenantAgentTool(name, args, principal, {
+            admin: tenantAdmin, accounts: tenantRegistry.accounts(), ownerAccountId: principal.userId, provisionsRoot: tenant.paths.root,
+          });
+        } finally {
+          tenantRegistry.close();
+        }
+      };
+      accountContext.mcpInbound = new McpInboundHttp({
+        authenticate: (request): McpAuthResult => {
+          const authorization = request.headers.get("authorization");
+          // No credential means anonymous discovery only, unless it carries a previously issued task session.
+          if (authorization === null) {
+            const sessionId = request.headers.get("mcp-session-id");
+            if (sessionId !== null) {
+              const guestId = service.resolveGuestSession(sessionId);
+              if (guestId !== null) return { ok: true, principal: { userId: guestId, displayName: "anonymous", guest: true, preset: "usage" } };
+            }
+            return { ok: true, principal: { userId: "", displayName: "anonymous", anonymous: true } };
+          }
+          const bearer = /^Bearer (vlu_[A-Za-z0-9_-]{43})$/u.exec(authorization)?.[1];
+          // Only the bearer is a credential: a cookie session, even a valid one, never authenticates MCP.
+          const access = bearer === undefined ? null : registry.accounts().getMcpAccessPrincipal(bearer, origin);
+          return access === null
+            ? { ok: false, status: 401, code: "unauthorized", message: "A personal mcp-scoped access token is required." }
+            : { ok: true, principal: { userId: access.user.userId, displayName: access.user.displayName, preset: access.preset } };
+        },
+        createAnonymousSession: (recoveryCode?: string) => {
+          const session = recoveryCode === undefined ? service.createGuestSession() : service.recoverGuestSession(recoveryCode);
+          if (session === null) return null;
+          return { sessionId: session.sessionId, principal: { userId: session.guestId, displayName: "anonymous", guest: true, preset: "usage" }, recoveryCode: session.recoveryCode };
+        },
+        beforeTenantTool: (name, args, principal) => platformDeleteRefusal(name, args, principal),
+        execute: async (principal, name, args) => {
+          const refused = platformDeleteRefusal(name, args, principal);
+          if (refused !== null) return refused;
+          if (TENANT_AGENT_TOOLS.has(name)) return await directTenantWrite(principal, name, args);
+          return await executeInboundTool(name, args, {
+            principal, service,
+            ownerLabel: (id: string) => registry.accounts().getUser(id)?.username ?? null,
+            ...(principal.anonymous === true || principal.guest === true ? {} : { settingsPaths: prepareAccountTenant(options.paths, principal.userId).paths }),
+            ...(principal.anonymous === true || principal.guest === true ? {} : { models: () => listTenantModels(options.paths, principal.userId), knowledge: {
+              list: async (userId: string) => {
+                const tenant = prepareAccountTenant(options.paths, userId).paths;
+                return await listVisibleKnowledge({ paths: tenant, credentials: CredentialStore.open(tenant.credentialsFile) });
+              },
+              query: async (userId: string, ref: string, question: string) => {
+                const tenant = prepareAccountTenant(options.paths, userId).paths;
+                return await queryVisibleKnowledge({ paths: tenant, credentials: CredentialStore.open(tenant.credentialsFile) }, ref, question);
+              },
+            }, ownedAgents: () => {
+              const file = tenantRegistryFile(options.paths, principal.userId);
+              if (file === null) return [];
+              const owned = Registry.openReadOnly(file);
+              if (owned === null) throw new McpToolError("unavailable", "The account Agent registry is unavailable.");
+              try { return owned.listAgents(); } finally { owned.close(); }
+            }, teams: (userId: string) => new TeamResolver(options.paths, registry.accounts()).teamsOfFresh(userId) }),
+            agents: { list: id => resolver.list(id), get: (id, ref) => resolver.get(id, ref),
+              publicList: id => resolver.publicList(id), getPublic: ref => resolver.getPublic(ref),
+              discoverPublic: () => resolver.discoverPublic() },
+          });
+        },
+        ...(accountContext.workers === null ? {} : {
+          forwardTenantTool: async ({ request, text, principal, name, args }) => {
+            try {
+              const worker = await accountContext.workers!.ensure(principal.userId);
+              // Worker startup can await for a long time. Recheck the original credential before any write leaves the parent.
+              const bearer = /^Bearer (vlu_[A-Za-z0-9_-]{43})$/u.exec(request.headers.get("authorization") ?? "")?.[1];
+              if (bearer === undefined || registry.accounts().getMcpAccessToken(bearer, origin)?.userId !== principal.userId) {
+                return jsonResponse(401, { code: "unauthorized", message: "The personal MCP credential is no longer valid; sign in again." });
+              }
+              const refused = platformDeleteRefusal(name, args, principal);
+              if (refused !== null) return refused;
+              const target = new URL(worker.origin);
+              if (target.protocol !== "http:" || target.hostname !== "127.0.0.1" || target.port === "") {
+                return jsonResponse(503, { code: "account_service_unavailable", message: "Account service is unavailable." });
+              }
+              // The user's token never leaves the parent: the worker sees its own private token plus the trusted principal.
+              const response = await fetch(new URL("/api/mcp/v1", worker.origin), {
+                method: "POST",
+                headers: { authorization: `Bearer ${worker.token}`, "x-voxloom-mcp-principal": principal.userId, "content-type": "application/json", accept: "application/json" },
+                body: text, signal: request.signal, redirect: "manual",
+              });
+              return response;
+            } catch {
+              return jsonResponse(503, { code: "account_service_unavailable", message: "Account service is unavailable." });
+            }
+          },
+        }),
+      });
     }
     // Progress publication runs on its own timer for every account mode. A tick
     // never overlaps the previous one, fans out to at most four subscriptions at
@@ -1602,6 +1777,10 @@ interface ConsoleAccountContext {
   personal: PersonalHttp | null;
   /** Inbound A2A endpoint (`/a2a/...`, API-key auth); null in an account worker or without a personal service. */
   a2a: A2aInboundServer | null;
+  /** Inbound MCP endpoint (`/api/mcp/v1`, personal `mcp`-scoped bearer only). Parent and account workers each mount one. */
+  mcpInbound?: McpInboundHttp | null;
+  /** Root-only reference check shared by personal HTTP/CLI and MCP deletion. */
+  agentHasGroupGrant?: ((ownerAccountId: string, agentId: string) => boolean) | undefined;
   workers: AccountWorkerPool | null;
   worker: boolean;
   /** Parent only: read-only catalog of every enabled account's Agents (operator grants). */
@@ -1659,6 +1838,8 @@ async function handleRequest(
   if (request.method === "GET" && url.pathname === "/assets/console.js") {
     return textResponse(CONSOLE_JS, "text/javascript; charset=utf-8");
   }
+  const mcpInbound = await accounts.mcpInbound?.handle(request);
+  if (mcpInbound != null) return mcpInbound;
   const loginLink = await accounts.loginLinks?.handle(request);
   if (loginLink != null) return loginLink;
   const a2a = await accounts.a2a?.handle(request);
@@ -1698,7 +1879,7 @@ async function handleRequest(
           accounts.auth.user(request) !== null && !originAllowed(request, origin, loopback)) {
         return jsonResponse(403, { code: "origin_rejected", message: "Request origin was rejected." });
       }
-      return await proxyAccountRequest(request, { auth: accounts.auth, workers: accounts.workers, kind: "console" });
+      return await proxyAccountRequest(request, { auth: accounts.auth, workers: accounts.workers, kind: "console", agentHasGroupGrant: accounts.agentHasGroupGrant });
     }
     return jsonResponse(401, {
       code: "unauthorized",
@@ -2004,10 +2185,26 @@ async function routeRequest(
     if (removedKeys.length > 0) {
       throw new z.ZodError(removedKeys.map(key => ({ code: "unrecognized_keys" as const, keys: [key], path: [], message: "该字段已移除：Agent 不再区分能力包" })));
     }
+    // Omitted/empty modelId falls back to the platform default shared model.
+    // An A2A Agent keeps its fixed `a2a:remote` sentinel and is never defaulted.
+    // The inbound MCP `create_agent` tool calls the same helper.
+    const model = await applyAgentModelDefault(fields, {
+      provisionsRoot,
+      loadCatalog: async () => await admin.modelConfig(),
+    });
+    if (!model.ok) {
+      return jsonResponse(400, {
+        code: "default_model_unavailable",
+        message: model.reason === "default_model_unavailable"
+          ? "没有可用的默认共享模型（default_model_unavailable）。请显式给出 modelId，或让 operator 设置共享的默认模型。"
+          : "没有可用的默认共享模型（default_model_unavailable）。",
+      });
+    }
     const created = agentCreateSchema.parse(fields) as AgentCreateInput;
     const ack = mcpAckRequired([], created.mcpServers, z.array(z.string().max(500)).max(200).optional().parse(acknowledged));
     if (ack !== null) return ack;
-    return jsonResponse(201, admin.agentView(admin.createAgent(created)));
+    return jsonResponse(201, { ...admin.agentView(admin.createAgent(created)), modelSource: model.modelSource,
+      ...(model.modelSource === "platform_default" ? { effectiveModelId: model.effectiveModelId } : {}) });
   }
   const agentWorkspaceStatusMatch = path.match(/^\/api\/admin\/v1\/agents\/([^/]+)\/workspace-status$/u);
   if (agentWorkspaceStatusMatch !== null && request.method === "GET") {
@@ -2033,6 +2230,14 @@ async function routeRequest(
     catch { throw new AgentSkillCatalogAdminError("invalid_request"); }
     // Raw definition on purpose: the Console editor reads workspaceStatus from the list record.
     return jsonResponse(200, await admin.applyAgentSkills(decodeURIComponent(agentSkillApply[1]!), body as AgentSkillApplyInput, request.signal));
+  }
+  const agentSkillFromLibrary = path.match(/^\/api\/admin\/v1\/agents\/([^/]+)\/skills\/from-library$/u);
+  if (agentSkillFromLibrary !== null && request.method === "POST") {
+    const body = z.object({
+      name: z.string().min(1).max(128),
+      force: z.boolean().default(false),
+    }).strict().parse(await requestBody(request));
+    return jsonResponse(201, { installed: publicAgentSkill(admin.installAgentSkillFromLibrary(decodeURIComponent(agentSkillFromLibrary[1]!), body.name, { force: body.force })) });
   }
   const agentSkills = path.match(/^\/api\/admin\/v1\/agents\/([^/]+)\/skills$/u);
   if (agentSkills !== null) {
@@ -2118,6 +2323,25 @@ async function routeRequest(
       acknowledged: body.acknowledged,
       source: body.source,
       ...(body.restoredFrom === undefined ? {} : { restoredFrom: body.restoredFrom }),
+    });
+    return jsonResponse(200, { agent: admin.agentView(result.agent), items: result.items });
+  }
+  // Owner-only path for capability-widening edits: the authenticated Console/CLI session supplies the
+  // acknowledgement keys, unlike the model-facing MCP tool which may only propose them.
+  const agentOwnerApply = path.match(/^\/api\/admin\/v1\/agents\/([^/]+)\/owner-apply$/u);
+  if (agentOwnerApply !== null && request.method === "POST") {
+    const body = z.object({
+      expectedRevision: z.number().int().positive(),
+      patch: z.record(z.string(), z.unknown()).refine(value => Object.keys(value).length > 0, "patch must not be empty"),
+      acknowledged: z.array(z.string().min(1).max(200)).max(200).default([]),
+      dryRun: z.boolean().default(false),
+    }).strict().parse(await requestBody(request));
+    const patch = Object.fromEntries(Object.entries(agentCreateObjectSchema.partial().strict().parse(body.patch))
+      .filter(([, value]) => value !== undefined)) as Partial<AgentCreateInput>;
+    const agentId = decodeURIComponent(agentOwnerApply[1]!);
+    if (body.dryRun) return jsonResponse(200, { ...admin.previewAgentPatch(agentId, body.expectedRevision, patch), dryRun: true });
+    const result = admin.updateAgentConfirmed({
+      agentId, expectedRevision: body.expectedRevision, patch, acknowledged: body.acknowledged,
     });
     return jsonResponse(200, { agent: admin.agentView(result.agent), items: result.items });
   }
@@ -2367,6 +2591,30 @@ async function routeRequest(
             code: "invalid_provider",
             message: error instanceof Error ? error.message : String(error),
           },
+        };
+      }
+    });
+    if (!("payload" in result)) return jsonResponse(result.status, result.failure);
+    return jsonResponse(200, { ...presentProvisions(result.payload), modelSync: readPlatformModelSyncStatus(provisionsRoot) });
+  }
+  if (request.method === "POST" && path === "/api/admin/v1/provisions/default-model") {
+    const body = z.object({
+      providerId: z.string().trim().min(1).max(128).optional(),
+      model: z.string().trim().min(1).max(200).optional(),
+    }).strict().parse(await requestBody(request));
+    if ((body.providerId === undefined) !== (body.model === undefined)) {
+      return jsonResponse(400, { code: "invalid_request", message: "providerId and model must be given together, or both omitted to clear." });
+    }
+    const result = await mutateProvisionsRoot(provisionsRoot, (current) => {
+      try {
+        return {
+          status: 200 as const,
+          payload: withDefaultModel(current, body.providerId === undefined ? null : { providerId: body.providerId, model: body.model! }),
+        };
+      } catch (error) {
+        return {
+          status: 400 as const,
+          failure: { code: "invalid_default_model", message: error instanceof Error ? error.message : "The default model is invalid." },
         };
       }
     });

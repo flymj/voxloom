@@ -1,19 +1,22 @@
 // `voxloom my ...`: signed-in personal commands against a running service. Teams, agents and tasks are dispatched
 // through TEAM_ACTIONS / TASK_ACTIONS below.
 import { FEATURE_DISABLED_MESSAGE, featureEnabled } from "../../config/features.ts";
-import { existsSync, lstatSync, readdirSync, readFileSync } from "node:fs";
+import { existsSync, lstatSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
 import { skillArchiveKind } from "../../skills/skill-archive.ts";
 import { autoRoleName, CAPABILITY_MISSING_TEXT, publicCapabilitySummary } from "../../accounts/agent-capability.ts";
 import { extractAcks, CONFIRMATION_REQUIRED_EXIT_CODE } from "../../agent-config-cli.ts";
 import { parseOptions, required, success, type CliResult, type ParsedOptions } from "../../cli-support.ts";
 import type { VoxLoomPaths } from "../../config/paths.ts";
-import { redact } from "../../secrets/credential-store.ts";
+import { CredentialStore, redact } from "../../secrets/credential-store.ts";
 import { readMaskedSecret } from "../prompt.ts";
 import { MyClient, MyError, toMyError, type FetchLike } from "./client.ts";
+import { establishMcpSession } from "../mcp-bridge/login.ts";
+import { encodeMcpSession, parseMcpSession, parseProfileCookie, readMcpSession, validatePersonalProfile } from "../mcp-bridge/session.ts";
+import { McpClient } from "../../mcp/client.ts";
 import {
-  canonicalOrigin, deleteSession, listSessions, loadSession, NO_SESSION_HINT, readLastOrigin,
-  resolveSession, saveSession, sessionSecrets, type CliSession,
+  canonicalOrigin, listSessions, loadSession, NO_SESSION_HINT, readLastOrigin,
+  resolveSession, savePersonalSession, sessionSecrets, type CliSession,
 } from "./session.ts";
 
 export interface MyContext {
@@ -38,12 +41,14 @@ const PORTABLE_MEMBER_FIELDS = ["role", "brief", "whenToCall", "expectedOutputs"
 
 export async function runMy(args: readonly string[], context: MyContext): Promise<CliResult> {
   let secrets: string[] = [];
+  // `--json` is normally consumed by runCli; direct callers may still pass it through, so honour it here too.
+  const effective = { ...context, json: context.json || args.includes("--json") };
   try {
     secrets = sessionSecrets(context.paths);
-    return await dispatch(args, context);
+    return await dispatch(args.filter((token) => token !== "--json"), effective);
   } catch (error) {
     const redactions = [...secrets, ...sessionSecretsSafe(context.paths)];
-    if (error instanceof MyError) return failure(error, context.json, redactions);
+    if (error instanceof MyError) return failure(error, effective.json, redactions);
     return { code: 2, stdout: "", stderr: String(redact(error instanceof Error ? error.message : String(error), redactions)) };
   }
 }
@@ -76,6 +81,7 @@ function brief(value: unknown): string {
 async function dispatch(args: readonly string[], context: MyContext): Promise<CliResult> {
   const [group, action, ...rest] = args;
   if (group === "login") return login(action === undefined ? [] : [action, ...rest], context);
+  if (group === "register") return register(action === undefined ? [] : [action, ...rest], context);
   if (group === "status") return status(action === undefined ? [] : [action, ...rest], context);
   if (group === "logout") return logout(action === undefined ? [] : [action, ...rest], context);
   if (group === "team") {
@@ -83,11 +89,18 @@ async function dispatch(args: readonly string[], context: MyContext): Promise<Cl
     return team(action, rest, context);
   }
   if (group === "agent") return agent(action, rest, context);
+  if (group === "discover") return discover(action === undefined ? [] : [action, ...rest], context);
+  if (group === "knowledge") return knowledge(action === undefined ? [] : [action, ...rest], context);
+  if (group === "accounts" || group === "account") return accounts(action, rest, context);
+  if (group === "receipt") return receipt(action, rest, context);
+  if (group === "models" || group === "model") return models(action, rest, context);
   if (group === "task") return task(action, rest, context);
+  if (group === "loop") return loops(action, rest, context);
+  if (group === "mcp") return mcpServers(action, rest, context);
   if (group === "capability-shares") return capabilityShares(action, rest, context);
   if (group === "grants") return grants(action, rest, context);
   if (group === "skill-library") return skillLibrary(action, rest, context);
-  throw new Error("用法：voxloom my login|status|logout|team|agent|task|capability-shares|grants|skill-library ...");
+  throw new Error("用法：voxloom my login|register|status|logout|team|agent|discover|knowledge|accounts|receipt|task|loop|mcp|capability-shares|grants|skill-library ...");
 }
 
 function rejectPassword(args: readonly string[]): void {
@@ -105,6 +118,7 @@ async function login(args: string[], context: MyContext): Promise<CliResult> {
   const options = parseOptions(args, ["--server", "--username"], ["--password-stdin"]);
   const origin = canonicalOrigin(required(options, "--server"));
   const username = required(options, "--username");
+  const before = CredentialStore.readPersonalProfile(context.paths.credentialsFile, origin);
   let password: string | null;
   if (options.flags.has("--password-stdin")) {
     const text = await (context.stdin ?? (() => Bun.stdin.text()))();
@@ -131,25 +145,93 @@ async function login(args: string[], context: MyContext): Promise<CliResult> {
     if (failed.code === "rate_limited") throw new MyError("rate_limited", "尝试次数过多，请稍后再试", 429);
     throw failed;
   }
-  const cookie = /(?:^|[,;\s])voxloom_session=([^;,\s]+)/u.exec(response.headers.get("set-cookie") ?? "");
-  const maxAge = /Max-Age=(\d+)/iu.exec(response.headers.get("set-cookie") ?? "");
-  const body = await response.json() as { user?: { userId?: string; username?: string } };
-  if (cookie === null || body.user?.userId === undefined) throw new Error("服务没有返回会话，登录失败");
-  const session: CliSession = {
-    schemaVersion: 1, origin, accountId: body.user.userId, username: body.user.username ?? username,
-    expiresAt: Date.now() + Number(maxAge?.[1] ?? 0) * 1000, secret: cookie[1]!,
-  };
-  try {
-    await new MyClient(session, context.fetch).request("GET", "/api/auth/v1/me");
-  } catch (error) {
-    // Never keep a session the server does not accept.
-    if (error instanceof MyError && error.code === "unauthorized") throw new Error("登录后会话验证失败，凭据未保存");
-    throw error;
+  return installPersonalSession(response, origin, username, context, before, "登录");
+}
+
+async function register(args: string[], context: MyContext): Promise<CliResult> {
+  rejectPassword(args);
+  const options = parseOptions(args, ["--server", "--username", "--display-name"], ["--password-stdin"]);
+  const origin = canonicalOrigin(required(options, "--server"));
+  const username = required(options, "--username").trim();
+  if (!/^[A-Za-z0-9][A-Za-z0-9_.-]{2,63}$/u.test(username)) {
+    throw new Error("用户名需为 3-64 个字符，以字母或数字开头，可包含字母、数字、下划线、点和短横线");
   }
-  const { schemaVersion: _version, ...stored } = session;
-  saveSession(context.paths, stored);
+  const displayName = options.values.get("--display-name")?.trim();
+  if (displayName !== undefined && (displayName === "" || displayName.length > 120)) throw new Error("显示名称需为 1-120 个字符");
+  let password: string | null;
+  if (options.flags.has("--password-stdin")) {
+    const text = await (context.stdin ?? (() => Bun.stdin.text()))();
+    password = text.replace(/\r?\n$/u, "");
+  } else {
+    password = await (context.prompt ?? readMaskedSecret)("设置密码: ");
+    if (password !== null && password !== "") {
+      const confirmation = await (context.prompt ?? readMaskedSecret)("确认密码: ");
+      if (confirmation === null) throw new Error("需要 --password-stdin 或交互终端");
+      if (confirmation !== password) throw new Error("两次输入的密码不一致");
+    }
+  }
+  if (password === null) throw new Error("需要 --password-stdin 或交互终端");
+  if (password.length < 10) throw new Error("密码至少 10 个字符");
+  if (password.length > 256) throw new Error("密码不能超过 256 个字符");
+  const before = CredentialStore.readPersonalProfile(context.paths.credentialsFile, origin);
+  const fetcher = context.fetch ?? ((input, init) => fetch(input, init));
+  let response: Response;
+  try {
+    response = await fetcher(`${origin}/api/auth/v1/register`, {
+      method: "POST", redirect: "error", cache: "no-store",
+      headers: { origin, "content-type": "application/json" },
+      body: JSON.stringify({ username, password, ...(displayName === undefined ? {} : { displayName }) }),
+    } as RequestInit);
+  } catch (error) {
+    throw new Error(`无法连接 ${origin}：${error instanceof Error ? error.message : String(error)}`);
+  }
+  if (!response.ok) {
+    const failed = await toMyError(response, origin);
+    if (response.status === 409) throw new MyError("username_taken", "用户名已被使用，请换一个用户名或直接登录", 409);
+    if (failed.code === "rate_limited") throw new MyError("rate_limited", "尝试次数过多，请稍后再试", 429);
+    throw failed;
+  }
+  return installPersonalSession(response, origin, username, context, before, "注册");
+}
+
+/** Install one authenticated response as the active local profile; the cookie and MCP token stay one identity. */
+async function installPersonalSession(
+  response: Response,
+  origin: string,
+  username: string,
+  context: MyContext,
+  before: ReturnType<typeof CredentialStore.readPersonalProfile>,
+  action: "登录" | "注册",
+): Promise<CliResult> {
+  let session: CliSession;
+  let warning: string | undefined;
+  try {
+    const cookie = /(?:^|[,;\s])voxloom_session=([^;,\s]+)/u.exec(response.headers.get("set-cookie") ?? "");
+    const maxAge = /Max-Age=(\d+)/iu.exec(response.headers.get("set-cookie") ?? "");
+    const body = await response.json() as { user?: { userId?: string; username?: string } };
+    if (cookie === null || body.user?.userId === undefined) throw new Error(`服务没有返回会话，${action}失败`);
+    session = {
+      schemaVersion: 1, origin, accountId: body.user.userId, username: body.user.username ?? username,
+      expiresAt: Date.now() + Number(maxAge?.[1] ?? 0) * 1000, secret: cookie[1]!,
+    };
+    if (parseProfileCookie(JSON.stringify(session), origin) === null || session.expiresAt <= Date.now()) throw new Error("服务返回的会话无效");
+    const client = new MyClient(session, context.fetch);
+    const verified = await client.request<{ user?: { userId?: string } }>("GET", "/api/auth/v1/me");
+    if (verified?.user?.userId !== session.accountId) throw new Error(`${action}后会话身份验证失败`);
+    const mcp = await establishMcpSession(client, context.paths, origin, value => {
+      savePersonalSession(context.paths, session, encodeMcpSession(origin, value), before);
+    });
+    warning = mcp.warning;
+  } catch {
+    // Authentication succeeded, but a complete new profile could not be installed. Never fall back
+    // to the previous person. CAS preserves any newer concurrent login, even during remote failure.
+    const cleared = CredentialStore.open(context.paths.credentialsFile).replacePersonalProfile(origin, before, { cookie: null, mcp: null });
+    throw new Error(`${action}未完成：会话验证或 MCP 凭据签发/保存失败，${cleared ? "旧本地身份已禁用" : "本地身份已由另一登录更换，未删除"}；请重新 voxloom ${action === "注册" ? "register" : "login"}。`);
+  }
   const until = new Date(session.expiresAt).toLocaleString("zh-CN", { hour12: false });
-  return success(context.json ? { origin, accountId: session.accountId, username: session.username, expiresAt: session.expiresAt } : `已登录 ${session.username} @ ${origin}，有效期至 ${until}`, context.json);
+  const what = action === "注册" ? "已注册并登录" : "已登录";
+  const result = success(context.json ? { origin, accountId: session.accountId, username: session.username, expiresAt: session.expiresAt } : `${what} ${session.username} @ ${origin}，有效期至 ${until}`, context.json);
+  return warning === undefined ? result : { ...result, stderr: warning };
 }
 
 async function status(args: string[], context: MyContext): Promise<CliResult> {
@@ -160,6 +242,7 @@ async function status(args: string[], context: MyContext): Promise<CliResult> {
   const last = readLastOrigin(context.paths);
   const rows = [];
   for (const session of sessions) {
+    validatePersonalProfile(session.origin, CredentialStore.readPersonalProfile(context.paths.credentialsFile, session.origin));
     let state: "valid" | "expired" | "unreachable" = "valid";
     try { await new MyClient(session, context.fetch).request("GET", "/api/auth/v1/me"); }
     catch (error) { state = error instanceof MyError && error.code === "unauthorized" ? "expired" : "unreachable"; }
@@ -175,18 +258,29 @@ function existsCredentials(context: MyContext): boolean {
 
 async function logout(args: string[], context: MyContext): Promise<CliResult> {
   const options = parseOptions(args, ["--server"]);
-  const session = resolveSession(context.paths, options.values.get("--server"));
-  try {
-    await new MyClient(session, context.fetch).request("POST", "/api/auth/v1/logout", { body: {} });
-  } catch (error) {
-    // A 401 means the server already considers the session gone; anything else keeps the credential.
-    if (!(error instanceof MyError && error.code === "unauthorized")) {
-      const reason = error instanceof Error ? error.message : String(error);
-      return { code: 1, stdout: "", stderr: `注销未完成，凭据已保留：${reason}` };
-    }
+  const requested = options.values.get("--server") ?? readLastOrigin(context.paths);
+  if (!requested) throw new Error(NO_SESSION_HINT);
+  const origin = canonicalOrigin(requested);
+  const before = CredentialStore.readPersonalProfile(context.paths.credentialsFile, origin);
+  if (before.cookie === null && before.mcp === null) throw new Error(NO_SESSION_HINT);
+  const session = parseProfileCookie(before.cookie, origin), mcp = parseMcpSession(before.mcp, origin);
+  // Remove locally BEFORE any network await. A later relogin must never be removed by this logout.
+  if (!CredentialStore.open(context.paths.credentialsFile).replacePersonalProfile(origin, before, { cookie: null, mcp: null })) {
+    return { code: 1, stdout: "", stderr: "本地 profile 已更换，未清除新的登录，请重试注销。" };
   }
-  deleteSession(context.paths, session.origin);
-  return success(context.json ? { loggedOut: true, origin: session.origin } : `已注销 ${session.username} @ ${session.origin}`, context.json);
+  let revoked = false, cookieRevoked = before.cookie === null;
+  if (session !== null) {
+    const client = new MyClient(session, context.fetch);
+    if (mcp?.tokenId !== undefined && mcp.accountId === session.accountId) {
+      try { await client.request("DELETE", `/api/auth/v1/tokens/${encodeURIComponent(mcp.tokenId)}`); revoked = true; }
+      catch { /* Offline, 401 and 404 do not prove remote revocation. */ }
+    }
+    try { await client.request("POST", "/api/auth/v1/logout", { body: {} }); cookieRevoked = true; }
+    catch { /* Local logout is complete regardless of remote availability. */ }
+  }
+  const remoteConfirmed = cookieRevoked && (before.mcp === null || revoked);
+  const result = success(context.json ? { loggedOut: true, origin, revoked, remoteConfirmed } : `已注销本地登录 @ ${origin}`, context.json);
+  return remoteConfirmed ? result : { ...result, code: 1, stderr: "本地已退出；远端会话/MCP 凭据吊销未确认，远端凭据可能仍有效。" };
 }
 
 // ---------- teams ----------
@@ -397,19 +491,272 @@ async function teamPersonal(action: string, options: ParsedOptions, client: MyCl
   return success(json ? { ...created, consoleUrl: link } : [`已提交运行 ${requestId}`, `团队版本：${created.request.team?.revision ?? teamRevision}`, `控制台：${link}`].join("\n"), json);
 }
 
+// ---------- models ----------
+
+/**
+ * The same sanitized catalog the MCP `list_models` tool returns: model id, label, provider,
+ * capabilities and a shared marker. Endpoints and credentials never cross this boundary.
+ */
+async function models(action: string | undefined, rest: readonly string[], context: MyContext): Promise<CliResult> {
+  if (action !== "list") throw new Error("用法：voxloom my models list [--server URL] [--json]");
+  const options = parseOptions(rest, ["--server"]);
+  const result = await clientFor(context, options).request<any>("GET", "/api/auth/v1/models");
+  const rows: any[] = Array.isArray(result?.models) ? result.models : [];
+  if (context.json) return success(rows, true);
+  if (rows.length === 0) return success("没有可用模型", false);
+  return success(rows.map((row) => `${row.modelId}  ${row.label ?? ""}  ${row.providerId ?? ""}${row.shared === true ? "（共享）" : ""}`).join("\n"), false);
+}
+
+// ---------- discovery ----------
+
+/**
+ * One read-only, machine-readable directory for hosts such as Aerie. It uses the same MCP directory and
+ * published-entry rules as an Agent call, instead of merging the administrator projection or the old advisor.
+ */
+async function discover(args: readonly string[], context: MyContext): Promise<CliResult> {
+  const options = parseOptions(args, ["--server", "--query"]);
+  const requested = options.values.get("--server") ?? readLastOrigin(context.paths);
+  if (requested === undefined || requested === null) throw new Error(NO_SESSION_HINT);
+  const origin = canonicalOrigin(requested);
+  if (origin === null) throw new Error("--server 必须是规范的服务地址");
+  const session = readMcpSession(context.paths, origin);
+  if (session === null) throw new Error(`尚未登录或 MCP 凭据不可用，请运行 voxloom login --server ${origin}`);
+  const client = new McpClient({
+    url: `${origin}/api/mcp/v1`,
+    tokenProvider: { header: async () => `Bearer ${session.token}` },
+    clientInfo: { name: "voxloom-cli-discover", version: "1" },
+    networkDetail: true,
+  });
+  try {
+    const [agentsResult, entriesResult] = await Promise.all([
+      client.callTool("list_agents"), client.callTool("list_agent_entries"),
+    ]);
+    const agents = toolJson(agentsResult) as { agents?: unknown };
+    const entries = toolJson(entriesResult) as { entries?: unknown };
+    if (!Array.isArray(agents.agents) || !Array.isArray(entries.entries)) throw new Error("服务返回的 Agent 目录格式无效");
+    const query = options.values.get("--query")?.trim().toLowerCase();
+    const rows = agents.agents.flatMap(item => {
+      if (item === null || typeof item !== "object") return [];
+      const row = item as Record<string, any>;
+      const ownerLabel = typeof row.ownerLabel === "string" && row.ownerLabel !== "" ? row.ownerLabel : null;
+      const name = typeof row.name === "string" ? row.name : "";
+      const handle = ownerLabel !== null && /^[A-Za-z0-9][A-Za-z0-9_.-]{2,63}$/u.test(ownerLabel)
+        && name !== "" && !/[\s:@/]/u.test(name) ? `@${ownerLabel}:${name}` : null;
+      const serviceProfile = row.serviceProfile !== null && typeof row.serviceProfile === "object" ? row.serviceProfile : null;
+      const summary = serviceProfile !== null && typeof serviceProfile.tagline === "string" && serviceProfile.tagline !== ""
+        ? serviceProfile.tagline : serviceProfile !== null && typeof serviceProfile.intro === "string" ? serviceProfile.intro : "";
+      const entry = row.entry !== null && typeof row.entry === "object" ? {
+        entryId: row.entry.entryId, audience: row.entry.audience, anonymousExecution: row.entry.anonymousExecution === true,
+        revision: row.entry.revision, capabilities: row.entry.capabilities, knowledge: row.entry.knowledge,
+      } : null;
+      const ref = typeof row.ref === "string" ? row.ref : null;
+      return [{ handle, ref, ownerAccountId: row.ownerAccountId, ownerLabel, agentId: row.agentId, name, summary,
+        enabled: row.enabled === true, access: row.access, kind: row.kind,
+        callable: row.callable !== null && typeof row.callable === "object" ? row.callable : null, entry }];
+    }).filter(row => row.ref !== null)
+      .filter(row => query === undefined || [row.handle ?? "", row.name, row.ownerLabel ?? "", row.summary].some(value => value.toLowerCase().includes(query)));
+    return success(context.json ? { origin, agents: rows, entries: entries.entries } : rows.length === 0 ? "没有可见的 Agent" : rows.map(row => `${row.handle ?? `${row.ownerLabel ?? "?"}:${row.name}`}  ${row.ref}  ${row.entry === null ? "本人/授权" : `${row.entry.audience}${row.entry.anonymousExecution ? "·匿名" : ""}`}  ${row.summary}`).join("\n"), context.json);
+  } finally {
+    await client.close().catch(() => undefined);
+  }
+}
+
+function toolJson(result: { text: string }): unknown {
+  try { return JSON.parse(result.text); } catch { throw new Error("服务返回的不是有效 JSON"); }
+}
+
+// ---------- personal accounts ----------
+
+const ACCOUNT_PROVIDERS = ["a1", "dws", "github"] as const;
+
+async function accounts(action: string | undefined, rest: readonly string[], context: MyContext): Promise<CliResult> {
+  const json = context.json;
+  const usage = "用法：voxloom my accounts list|authorize --provider a1|dws|github|check --provider ...|revoke --provider ...";
+  if (action === "list") {
+    const options = parseOptions(rest, ["--server"]);
+    const rows = await clientFor(context, options).request<any[]>("GET", "/api/auth/v1/personal-accounts");
+    if (json) return success(rows, true);
+    return success(rows.length === 0 ? "没有个人账号" : rows.map(row =>
+      `${row.provider}  ${row.state}  ${row.identity?.displayName ?? ""}${row.identity?.organizationId ? ` @ ${row.identity.organizationId}` : ""}  ${row.capabilities?.map((cap: any) => `${cap.id}:${cap.ready ? "ready" : cap.reason ?? "not_ready"}`).join(",") ?? ""}`
+    ).join("\n"), false);
+  }
+  if (action !== "authorize" && action !== "check" && action !== "revoke") throw new Error(usage);
+  const options = parseOptions(rest, ["--server", "--provider"]);
+  const provider = required(options, "--provider");
+  if (!(ACCOUNT_PROVIDERS as readonly string[]).includes(provider)) throw new Error("--provider 必须是 a1、dws 或 github");
+  const client = clientFor(context, options);
+  const path = `/api/auth/v1/personal-accounts/${provider}`;
+  let value: any;
+  if (action === "authorize") value = await client.request<any>("POST", `${path}/authorize`, { body: {} });
+  else if (action === "check") value = await client.request<any>("POST", `${path}/check`, { body: {} });
+  else { await client.request("DELETE", path); value = { provider, revoked: true }; }
+  if (json) return success(value, true);
+  if (action === "revoke") return success(`已撤销 ${provider}`, false);
+  const step = value?.step ?? null;
+  return success([
+    `${provider}  ${value?.status ?? "unknown"}`,
+    ...(step?.authorizationUrl ? [`打开：${step.authorizationUrl}`] : []),
+    ...(step?.verificationUrl ? [`打开：${step.verificationUrl}`] : []),
+    ...(step?.userCode ? [`验证码：${step.userCode}`] : []),
+    "完成后运行：voxloom my accounts check --provider " + provider,
+  ].join("\n"), false);
+}
+
+// ---------- anonymous receipts ----------
+
+async function receipt(action: string | undefined, rest: readonly string[], context: MyContext): Promise<CliResult> {
+  if (action !== "forget" && action !== "revoke") throw new Error("用法：voxloom my receipt revoke|forget --task ID [--server URL] [--json]");
+  const options = parseOptions(rest, ["--server", "--task"]);
+  const taskId = required(options, "--task");
+  const origin = canonicalOrigin(options.values.get("--server") ?? readLastOrigin(context.paths) ?? "");
+  if (origin === null) throw new Error(NO_SESSION_HINT);
+  const store = CredentialStore.open(context.paths.credentialsFile);
+  if (action === "revoke") {
+    const local = store.getMcpGuestReceipt(origin, taskId);
+    if (local === null) throw new Error(`本地没有 ${taskId} 的匿名回执；只能撤回本机持有的回执`);
+    const mcp = new McpClient({ url: `${origin}/api/mcp/v1`, clientInfo: { name: "voxloom-cli-receipt", version: "1" }, networkDetail: true });
+    try { await mcp.callTool("revoke_task_receipt", { receipt: local }); }
+    finally { await mcp.close().catch(() => undefined); }
+    store.deleteMcpGuestReceipt(origin, taskId);
+    return success(context.json ? { origin, taskId, revoked: true } : `已撤销任务回执 ${taskId}`, context.json);
+  }
+  store.deleteMcpGuestReceipt(origin, taskId);
+  return success(context.json ? { origin, taskId, localReceiptForgotten: true } : `已遗忘本地任务回执 ${taskId}；服务端匿名凭据仍受会话有效期约束`, context.json);
+}
+
 // ---------- agents ----------
+
+/** `--instructions` or `--instructions-file`: at most one, and the file's contents are read once. */
+function instructionText(options: ParsedOptions): string | undefined {
+  const inline = options.values.get("--instructions");
+  const file = options.values.get("--instructions-file");
+  if (inline !== undefined && file !== undefined) throw new Error("需要且只能给出 --instructions 或 --instructions-file 之一");
+  if (file !== undefined) return readFileSync(file, "utf8");
+  return inline;
+}
+
+/** Human wording for the persisted selection; the sentinel is not an executor model id. */
+function modelLabel(row: any): string {
+  const modelId = row?.modelId ?? row?.effectiveModelId;
+  if (modelId !== "platform:default") return String(modelId ?? "未设置");
+  return row?.effectiveModelId && row.effectiveModelId !== "platform:default"
+    ? `跟随平台默认（当前 ${row.effectiveModelId}）` : "跟随平台默认";
+}
 
 async function agent(action: string | undefined, rest: readonly string[], context: MyContext): Promise<CliResult> {
   const json = context.json;
+  if (action === "inspect") return agentInspect(rest, context);
+  if (action === "skills") return agentSkills(rest, context);
+  if (action === "skill") return agentSkill(rest, context);
+  if (action === "configure") return agentConfigure(rest, context);
   if (action === "list") {
     const options = parseOptions(rest, ["--server"]);
-    const result = await clientFor(context, options).request<any>("GET", "/api/auth/v1/agents");
+    const client = clientFor(context, options);
+    // The personal projection carries access and capability text; the admin list carries the definition
+    // (displayName, modelId, instructions), so merge it in by Agent id when it is available.
+    const [result, definitions] = await Promise.all([
+      client.request<any>("GET", "/api/auth/v1/agents"),
+      client.request<any[]>("GET", "/api/admin/v1/agents").catch(() => [] as any[]),
+    ]);
     const list: any[] = Array.isArray(result) ? result : result.agents ?? [];
-    const rows = list.map((item) => ({ ...item, publicCapabilitySummary: publicCapabilitySummary(item.serviceProfile) }));
-    return success(json ? rows : rows.length === 0 ? "没有可用的 Agent" : rows.map((row) => `${row.ownerAccountId}/${row.agentId}  ${row.name}  — ${row.publicCapabilitySummary || CAPABILITY_MISSING_TEXT}`).join("\n"), json);
+    const detail = new Map<string, any>();
+    for (const item of Array.isArray(definitions) ? definitions : []) detail.set(item.agentId, item);
+    const rows = list.map((item) => ({
+      ...(detail.get(item.agentId) ?? {}), ...item,
+      publicCapabilitySummary: publicCapabilitySummary(item.serviceProfile),
+    }));
+    return success(json ? rows : rows.length === 0 ? "没有可用的 Agent" : rows.map((row) => `${row.ownerAccountId}/${row.agentId}  ${row.name}  — ${row.publicCapabilitySummary || CAPABILITY_MISSING_TEXT}  模型 ${modelLabel(row)}`).join("\n"), json);
+  }
+  if (action === "entries") {
+    const options = parseOptions(rest, ["--server"]);
+    const value = await clientFor(context, options).request<any>("GET", "/api/auth/v1/agent-entries");
+    const rows: any[] = Array.isArray(value) ? value : value.entries ?? [];
+    return success(json ? rows : rows.length === 0 ? "没有已发布入口" : rows.map(row =>
+      `${row.ownerAccountId}/${row.agentId}  入口 ${row.entryId}  版本 ${row.revision}  ${row.audience}${row.anonymousExecution ? "（匿名执行）" : ""}  插件 ${row.capabilities?.plugins?.map((item: any) => `${item.pluginId}:${item.level}`).join(",") || "无"}  MCP ${row.capabilities?.mcp?.map((item: any) => item.serverId).join(",") || "无"}  知识库 ${row.knowledge?.join(",") || "无"}`
+    ).join("\n"), json);
+  }
+  if (action === "publish" || action === "unpublish") {
+    const options = parseOptions(rest, ["--server", "--agent", "--expected-revision", "--audience", "--plugins", "--mcp", "--knowledge"], ["--anonymous-execution"]);
+    const client = clientFor(context, options);
+    const agentId = required(options, "--agent");
+    const path = `/api/auth/v1/agent-entries/${encodeURIComponent(agentId)}`;
+    if (action === "unpublish") {
+      const expectedRevision = Number(required(options, "--expected-revision"));
+      if (!Number.isSafeInteger(expectedRevision) || expectedRevision < 1) throw new Error("--expected-revision 必须是正整数");
+      const value = await client.request<any>("DELETE", path, { body: { expectedRevision } });
+      return success(json ? value : `已撤销入口 ${value.entryId}，版本 ${value.revision}`, json);
+    }
+    const expectedRevision = Number(required(options, "--expected-revision"));
+    if (!Number.isSafeInteger(expectedRevision) || expectedRevision < 1) throw new Error("--expected-revision 必须是正整数");
+    const audience = required(options, "--audience");
+    if (!["granted", "registered", "public"].includes(audience)) throw new Error("--audience 必须是 granted|registered|public");
+    const anonymous = options.flags.has("--anonymous-execution");
+    // Opening an Agent to everyone (or to anonymous execution) is an owner decision, never something a
+    // non-interactive shell can pass on the owner's behalf.
+    if (audience === "public" || anonymous) {
+      await confirmInTerminal(context, `将 ${agentId} 发布为 ${audience}${anonymous ? " 并允许匿名执行" : ""}。输入 yes 继续: `, "已取消发布");
+    }
+    const plugins = (options.values.get("--plugins") ?? "").split(",").filter(Boolean).map((item) => {
+      const [pluginId, level] = item.split(":");
+      if (!pluginId || !["read", "write", "high"].includes(level ?? "")) throw new Error(`--plugins 项必须是 pluginId:read|write|high：${item}`);
+      return { pluginId, level: level as "read" | "write" | "high" };
+    });
+    const mcp = new Map<string, Array<{ name: string; level: "read" | "write" | "high" }>>();
+    for (const item of (options.values.get("--mcp") ?? "").split(",").filter(Boolean)) {
+      const [serverId, name, level] = item.split(":");
+      if (!serverId || !name || !["read", "write", "high"].includes(level ?? "")) throw new Error(`--mcp 项必须是 serverId:tool:read|write|high：${item}`);
+      const tools = mcp.get(serverId) ?? [];
+      tools.push({ name, level: level as "read" | "write" | "high" });
+      mcp.set(serverId, tools);
+    }
+    const value = await client.request<any>("PUT", path, { body: {
+      expectedRevision, audience, anonymousExecution: anonymous,
+      capabilities: { plugins, mcp: [...mcp].map(([serverId, tools]) => ({ serverId, tools })) },
+      knowledge: (options.values.get("--knowledge") ?? "").split(",").map(item => item.trim()).filter(Boolean),
+    } });
+    return success(json ? value : `已发布入口 ${value.entryId}，版本 ${value.revision}，受众 ${value.audience}`, json);
+  }
+  if (action === "create") {
+    const options = parseOptions(
+      rest,
+      ["--server", "--name", "--model", "--instructions", "--instructions-file", "--access"],
+      ["--a2a-published", "--no-a2a-published"],
+    );
+    const name = required(options, "--name");
+    const instructions = instructionText(options);
+    const model = options.values.get("--model");
+    const access = options.values.get("--access");
+    if (access !== undefined && !["off", "registered", "public"].includes(access)) throw new Error("--access 必须是 off|registered|public");
+    const published = options.flags.has("--a2a-published") ? true : options.flags.has("--no-a2a-published") ? false : undefined;
+    if (options.flags.has("--a2a-published") && options.flags.has("--no-a2a-published")) throw new Error("--a2a-published 与 --no-a2a-published 只能给一个");
+    // No model guessed here: the server resolves the platform default shared model and reports the actual one.
+    const created = await clientFor(context, options).request<any>("POST", "/api/admin/v1/agents", {
+      body: {
+        displayName: name,
+        ...(model === undefined ? {} : { modelId: model }),
+        ...(instructions === undefined ? {} : { instructions }),
+        ...(access === undefined ? {} : { pzoneAccess: access }),
+        ...(published === undefined ? {} : { a2aPublished: published }),
+      },
+    });
+    const row = { ...created, name: created.displayName ?? created.name, defaultModel: model === undefined };
+    return success(json ? row : `已创建 Agent ${row.agentId}：${row.name}，模型 ${modelLabel(row)}`, json);
+  }
+  if (action === "delete") {
+    const options = parseOptions(rest, ["--server", "--agent", "--expected-revision"]);
+    const client = clientFor(context, options);
+    const agentId = required(options, "--agent");
+    const own = await client.request<any[]>("GET", "/api/admin/v1/agents");
+    const current = own.find((item) => item.agentId === agentId);
+    if (current === undefined) throw new Error(`找不到你拥有的 Agent ${agentId}`);
+    const expectedRevision = optionalRevision(options) ?? current.revision;
+    await client.request("DELETE", `/api/admin/v1/agents/${encodeURIComponent(agentId)}`, { body: { expectedRevision } });
+    return success(json ? { deleted: true, agentId } : `已删除 Agent ${agentId}`, json);
   }
   if (action === "show" || action === "update") {
-    const options = parseOptions(rest, ["--server", "--agent", "--ability", "--profile-file", "--expected-revision"]);
+    const options = action === "show"
+      ? parseOptions(rest, ["--server", "--agent"])
+      : parseOptions(rest, ["--server", "--agent", "--ability", "--profile-file", "--expected-revision", "--name", "--model", "--instructions", "--instructions-file", "--access"], ["--a2a-published", "--no-a2a-published", "--enable", "--disable"]);
     const client = clientFor(context, options);
     const agentId = required(options, "--agent");
     const path = `/api/admin/v1/agents/${encodeURIComponent(agentId)}`;
@@ -419,19 +766,198 @@ async function agent(action: string | undefined, rest: readonly string[], contex
     if (current === undefined) throw new Error(`找不到你拥有的 Agent ${agentId}`);
     if (action === "show") {
       const summary = publicCapabilitySummary(current.serviceProfile);
-      return success(json ? { ...current, publicCapabilitySummary: summary } : `${current.agentId}  ${current.displayName ?? current.name}  版本 ${current.revision}\n能力说明：${summary || CAPABILITY_MISSING_TEXT}`, json);
+      return success(json ? { ...current, publicCapabilitySummary: summary } : `${current.agentId}  ${current.displayName ?? current.name}  版本 ${current.revision}  模型 ${modelLabel(current)}\n能力说明：${summary || CAPABILITY_MISSING_TEXT}`, json);
     }
     const ability = options.values.get("--ability");
     const profileFile = options.values.get("--profile-file");
-    if ((ability === undefined) === (profileFile === undefined)) throw new Error("需要且只能给出 --ability 或 --profile-file 之一");
-    const overlay = ability !== undefined ? { intro: ability } : JSON.parse(readFileSync(profileFile!, "utf8")) as Record<string, unknown>;
-    // serviceProfile is strict with all five fields, so merge over the current one.
-    const serviceProfile = { ...(current.serviceProfile ?? { portrait: "robot", specialty: "", tagline: "", intro: "", example: "" }), ...overlay };
+    const name = options.values.get("--name");
+    const model = options.values.get("--model");
+    const instructions = instructionText(options);
+    const access = options.values.get("--access");
+    if (access !== undefined && !["off", "registered", "public"].includes(access)) throw new Error("--access 必须是 off|registered|public");
+    const published = options.flags.has("--a2a-published") ? true : options.flags.has("--no-a2a-published") ? false : undefined;
+    if (published !== undefined && options.flags.has("--a2a-published") && options.flags.has("--no-a2a-published")) throw new Error("--a2a-published 与 --no-a2a-published 只能给一个");
+    const toggle = options.flags.has("--enable") ? "enable" : options.flags.has("--disable") ? "disable" : undefined;
+    if (options.flags.has("--enable") && options.flags.has("--disable")) throw new Error("--enable 与 --disable 只能给一个");
+    if (toggle !== undefined) {
+      if (name !== undefined || model !== undefined || instructions !== undefined || access !== undefined || published !== undefined || ability !== undefined || profileFile !== undefined) {
+        throw new Error("--enable/--disable 必须单独使用");
+      }
+      const expectedRevision = optionalRevision(options) ?? current.revision;
+      const toggled = await client.request<any>("POST", `${path}/${toggle}`, { body: { expectedRevision } });
+      return success(json ? toggled : `已${toggle === "enable" ? "启用" : "停用"} Agent ${agentId}，版本 ${toggled.revision}`, json);
+    }
+    if (ability === undefined && profileFile === undefined && name === undefined && model === undefined && instructions === undefined && access === undefined && published === undefined) {
+      throw new Error("至少给出 --name、--model、--instructions、--instructions-file、--access、--a2a-published/--no-a2a-published、--ability 或 --profile-file 之一");
+    }
+    if (ability !== undefined || profileFile !== undefined) {
+      if ((ability === undefined) === (profileFile === undefined)) throw new Error("需要且只能给出 --ability 或 --profile-file 之一");
+      if (name !== undefined || model !== undefined || instructions !== undefined || access !== undefined || published !== undefined) throw new Error("--ability/--profile-file 不能与其他配置选项同时使用");
+      const overlay = ability !== undefined ? { intro: ability } : JSON.parse(readFileSync(profileFile!, "utf8")) as Record<string, unknown>;
+      // serviceProfile is strict with all five fields, so merge over the current one.
+      const serviceProfile = { ...(current.serviceProfile ?? { portrait: "robot", specialty: "", tagline: "", intro: "", example: "" }), ...overlay };
+      const expectedRevision = optionalRevision(options) ?? current.revision;
+      const updated = await client.request<any>("PATCH", path, { body: { expectedRevision, serviceProfile } });
+      return success(json ? updated : `已更新 ${agentId} 的能力说明，版本 ${updated.revision}`, json);
+    }
+    // Read the current revision once, then PATCH; a conflict is reported, never retried.
     const expectedRevision = optionalRevision(options) ?? current.revision;
-    const updated = await client.request<any>("PATCH", path, { body: { expectedRevision, serviceProfile } });
-    return success(json ? updated : `已更新 ${agentId} 的能力说明，版本 ${updated.revision}`, json);
+    const updated = await client.request<any>("PATCH", path, {
+      body: {
+        expectedRevision,
+        ...(name === undefined ? {} : { displayName: name }),
+        ...(model === undefined ? {} : { modelId: model }),
+        ...(instructions === undefined ? {} : { instructions }),
+        ...(access === undefined ? {} : { pzoneAccess: access }),
+        ...(published === undefined ? {} : { a2aPublished: published }),
+      },
+    });
+    return success(json ? updated : `已更新 Agent ${agentId}，版本 ${updated.revision}，模型 ${modelLabel({ ...updated, modelId: model ?? current.modelId })}`, json);
   }
-  throw new Error("用法：voxloom my agent list|show|update ...");
+  throw new Error("用法：voxloom my agent list|create|inspect --agent ID|skills --agent ID|skill install --agent ID --name NAME|configure --agent ID [--knowledge KB[,KB...]|none] [--mcp-server ID[,ID...]|none] [--skill NAME[,NAME...]|none] [--continuous-task true|false] [--dry-run] [--ack KEY] [--expected-revision N]|show --agent ID|update --agent ID ...|delete --agent ID [--expected-revision N]");
+}
+
+/** Install one account-library skill onto an Agent, then select it through configure. */
+async function agentSkill(rest: readonly string[], context: MyContext): Promise<CliResult> {
+  const [action, ...tail] = rest;
+  if (action !== "install") throw new Error("用法：voxloom my agent skill install --agent ID --name NAME [--force] [--json]");
+  const options = parseOptions(tail, ["--server", "--agent", "--name"], ["--force"]);
+  const session = resolveSession(context.paths, options.values.get("--server"));
+  const ref = parseRef(required(options, "--agent"), session.accountId);
+  const name = required(options, "--name");
+  const value = await clientFor(context, options).request<any>("POST", `/api/admin/v1/agents/${encodeURIComponent(ref.agentId)}/skills/from-library`, {
+    body: { name, force: options.flags.has("--force") },
+  });
+  if (context.json) return success(value, true);
+  return success(`已从技能库安装 ${value?.installed?.name ?? name} 到 ${ref.agentId}；用 my agent configure --skill ${value?.installed?.name ?? name} 选择它`, false);
+}
+
+/** Installed Agent skills, not the account skill library; only installed names can be selected. */
+async function agentSkills(rest: readonly string[], context: MyContext): Promise<CliResult> {
+  const options = parseOptions(rest, ["--server", "--agent"]);
+  const session = resolveSession(context.paths, options.values.get("--server"));
+  const ref = parseRef(required(options, "--agent"), session.accountId);
+  const value = await clientFor(context, options).request<any>("GET", `/api/admin/v1/agents/${encodeURIComponent(ref.agentId)}/skills`);
+  const installed: any[] = Array.isArray(value?.skills) ? value.skills : [];
+  const selected: any[] = Array.isArray(value?.selected) ? value.selected : [];
+  if (context.json) return success({ installed, selected }, true);
+  return success([
+    `已安装技能：${installed.length === 0 ? "无" : ""}`,
+    ...installed.map(skill => `  ${skill.name}  ${String(skill.digest).slice(0, 12)}  ${skill.description ?? ""}`),
+    `当前选中：${selected.length === 0 ? "无" : selected.map(skill => skill.name).join(", ")}`,
+  ].join("\n"), false);
+}
+
+/** Owner-facing resources come from the MCP get_agent contract, not the administrator list. */
+async function agentInspect(rest: readonly string[], context: MyContext): Promise<CliResult> {
+  const options = parseOptions(rest, ["--server", "--agent"]);
+  const session = resolveSession(context.paths, options.values.get("--server"));
+  const ref = parseRef(required(options, "--agent"), session.accountId);
+  const mcp = await openPersonalMcp(session.origin, context);
+  try {
+    const value = toolJson(await mcp.callTool("get_agent", { ref: `${ref.ownerAccountId}/${ref.agentId}` })) as Record<string, any>;
+    if (context.json) return success(value, true);
+    const definition = value.definition !== null && typeof value.definition === "object" ? value.definition : null;
+    if (definition === null) throw new Error("只能检查自己拥有的 Agent 的完整资源");
+    const resources = definition as Record<string, any>;
+    const skills: any[] = Array.isArray(resources.skills) ? resources.skills : [];
+    return success([
+      `${value.agentId ?? ref.agentId}  ${value.name ?? ""}  版本 ${value.revision ?? "?"}  ${value.enabled === false ? "已停用" : "启用"}`,
+      `模型：${value.modelSource === "platform_default" || resources.modelId === "platform:default" ? "跟随平台默认" : resources.modelId ?? "未知"}`,
+      `知识库：${Array.isArray(resources.knowloomKbs) && resources.knowloomKbs.length > 0 ? resources.knowloomKbs.join(", ") : "未绑定"}`,
+      `MCP：${Array.isArray(resources.mcpServers) && resources.mcpServers.length > 0 ? resources.mcpServers.join(", ") : "未绑定"}`,
+      `Skills：${skills.length > 0 ? skills.map(skill => skill.name ?? skill.digest?.slice(0, 12)).join(", ") : "未绑定"}`,
+      `持续任务：${resources.continuousTask?.enabled === true ? "开启" : "关闭"}`,
+      ...(value.entry === undefined ? [] : [`发布入口：${value.entry.entryId}  ${value.entry.audience}  版本 ${value.entry.revision}`]),
+    ].join("\n"), false);
+  } finally { await mcp.close().catch(() => undefined); }
+}
+
+/** Confirm in the person's terminal. `readMaskedSecret` returns null without a TTY, so this also gates non-interactive shells. */
+async function confirmInTerminal(context: MyContext, label: string, cancelled = "已取消"): Promise<void> {
+  const answer = await (context.prompt ?? readMaskedSecret)(label);
+  if (answer === null) throw new Error("确认变更需要交互终端；请在终端中运行，或在控制台完成");
+  if (answer.trim().toLowerCase() !== "yes") throw new Error(cancelled);
+}
+
+function listFlag(value: string | undefined): string[] | undefined {
+  if (value === undefined) return undefined;
+  const trimmed = value.trim();
+  if (trimmed === "none") return [];
+  const items = trimmed.split(",").map(item => item.trim()).filter(Boolean);
+  if (items.length === 0) throw new Error("列表不能为空；清空请填写 none");
+  if (new Set(items).size !== items.length) throw new Error("列表中有重复项");
+  return items;
+}
+
+async function agentConfigure(rest: readonly string[], context: MyContext): Promise<CliResult> {
+  const { rest: withoutAcks, acks } = extractAcks(rest);
+  const options = parseOptions(withoutAcks, [
+    "--server", "--agent", "--expected-revision", "--knowledge", "--mcp-server", "--skill", "--continuous-task",
+  ], ["--dry-run"]);
+  const session = resolveSession(context.paths, options.values.get("--server"));
+  const ref = parseRef(required(options, "--agent"), session.accountId);
+  const mcp = await openPersonalMcp(session.origin, context);
+  try {
+    const current = toolJson(await mcp.callTool("get_agent", { ref: `${ref.ownerAccountId}/${ref.agentId}` })) as Record<string, any>;
+    if (current.definition === undefined || current.definition === null) throw new Error("只能配置自己拥有的 Agent");
+    const expectedRevision = optionalRevision(options) ?? Number(current.revision);
+    if (!Number.isSafeInteger(expectedRevision) || expectedRevision < 1) throw new Error("无法确认 Agent 版本；请用 --expected-revision 指定");
+    const patch: Record<string, unknown> = {};
+    const knowledge = listFlag(options.values.get("--knowledge"));
+    if (knowledge !== undefined) patch.knowloomKbs = knowledge;
+    const servers = listFlag(options.values.get("--mcp-server"));
+    if (servers !== undefined) patch.mcpServers = servers;
+    const skillNames = listFlag(options.values.get("--skill"));
+    if (skillNames !== undefined) {
+      if (skillNames.length === 0) patch.skills = [];
+      else {
+        // update_agent accepts only skills already installed on this Agent. The account library is not the same store.
+        const installed = await clientFor(context, options).request<any>("GET", `/api/admin/v1/agents/${encodeURIComponent(ref.agentId)}/skills`);
+        const entries: any[] = Array.isArray(installed?.skills) ? installed.skills : [];
+        const byName = new Map(entries.map(entry => [entry.name, entry]));
+        patch.skills = skillNames.map(name => {
+          const entry = byName.get(name);
+          if (entry === undefined) throw new Error(`${name} 尚未安装到该 Agent；先运行 voxloom my agent skills --agent ${ref.agentId} 查看，再从 Agent 技能源安装`);
+          return { name, digest: entry.digest };
+        });
+      }
+    }
+    const continuous = options.values.get("--continuous-task");
+    if (continuous !== undefined) {
+      if (continuous !== "true" && continuous !== "false") throw new Error("--continuous-task 必须是 true 或 false");
+      patch.continuousTask = { enabled: continuous === "true" };
+    }
+    if (Object.keys(patch).length === 0) throw new Error("至少给出 --knowledge、--mcp-server、--skill 或 --continuous-task 之一");
+    // Capability-widening edits are an owner decision. A non-interactive shell (including an Agent-run command)
+    // may preview them but never acknowledge them on the owner's behalf.
+    if (!options.flags.has("--dry-run") && acks.length > 0) {
+      await confirmInTerminal(context, "确认写入这些 Agent 配置变更？输入 yes: ");
+    }
+    let response: Record<string, any>;
+    try {
+      response = await clientFor(context, options).request<Record<string, any>>(
+        "POST", `/api/admin/v1/agents/${encodeURIComponent(ref.agentId)}/owner-apply`,
+        { body: { expectedRevision, patch, acknowledged: acks, ...(options.flags.has("--dry-run") ? { dryRun: true } : {}) } },
+      );
+    } catch (error) {
+      if (error instanceof MyError && error.code === "confirmation_required") {
+        const items = (Array.isArray(error.body.items) ? error.body.items : []) as ChangeItem[];
+        const requiredAcks = items.filter(item => item.tier === "confirm").map(item => item.key);
+        const lines = ["此变更需要确认，未写入。逐项确认后重试：",
+          ...items.filter(item => item.tier === "confirm").map(item => `  --ack ${item.key}   # ${item.field}: ${brief(item.before)} → ${brief(item.after)}`)];
+        return { code: CONFIRMATION_REQUIRED_EXIT_CODE, stdout: context.json ? JSON.stringify({
+          code: error.code, written: false, confirmationRequired: true, items, requiredAcks,
+          rerunWith: requiredAcks.map(key => `--ack ${key}`),
+        }) : "", stderr: context.json ? "" : lines.join("\n") };
+      }
+      throw error;
+    }
+    if (context.json) return success(response, true);
+    if (options.flags.has("--dry-run")) return success(`变更预览（未写入）：\n${JSON.stringify(response, null, 2)}`, false);
+    const updated = (response.agent ?? response) as Record<string, any>;
+    return success(`已配置 ${ref.agentId}，版本 ${updated.revision ?? "?"}；知识库 ${updated.knowloomKbs?.join(", ") || "无"}，MCP ${updated.mcpServers?.join(", ") || "无"}，Skills ${updated.skills?.map((skill: any) => skill.name).join(", ") || "无"}，持续任务 ${updated.continuousTask?.enabled === true ? "开启" : "关闭"}`, false);
+  } finally { await mcp.close().catch(() => undefined); }
 }
 
 // ---------- capability shares ----------
@@ -548,12 +1074,308 @@ async function skillLibrary(action: string | undefined, rest: readonly string[],
 
 // ---------- tasks ----------
 
-const TASK_ACTIONS = ["show", "collaboration", "cancel", "reply", "approve", "reject"] as const;
+const TASK_ACTIONS = ["create", "list", "show", "events", "watch", "collaboration", "artifact", "cancel", "reply", "approve", "reject"] as const;
+const TERMINAL_STATES = new Set(["completed", "failed", "cancelled"]);
+const TASK_FILTERS = ["all", "attention", "running", "done"] as const;
+
+function nonNegativeInt(options: ParsedOptions, flag: string): number | undefined {
+  const raw = options.values.get(flag);
+  if (raw === undefined) return undefined;
+  if (!/^\d+$/u.test(raw)) throw new Error(`${flag} 必须是非负整数`);
+  return Number(raw);
+}
+
+/** `--input` or `--input-file`: exactly one. */
+function taskInput(options: ParsedOptions): string {
+  const inline = options.values.get("--input");
+  const file = options.values.get("--input-file");
+  if (inline !== undefined && file !== undefined) throw new Error("需要且只能给出 --input 或 --input-file 之一");
+  if (file !== undefined) return readFileSync(file, "utf8");
+  if (inline !== undefined) return inline;
+  throw new Error("需要 --input 或 --input-file");
+}
+
+async function loops(action: string | undefined, rest: readonly string[], context: MyContext): Promise<CliResult> {
+  const json = context.json;
+  if (action === "list") {
+    const options = parseOptions(rest, ["--server"]);
+    const value = await clientFor(context, options).request<any>("GET", "/api/auth/v1/personal-loops");
+    const rows: any[] = Array.isArray(value?.loops) ? value.loops : [];
+    if (json) return success(value, true);
+    if (rows.length === 0) return success("没有连续任务", false);
+    return success(rows.map((row) => `${row.loopId}  ${row.status}  版本 ${row.revision}  ${row.goal}`).join("\n"), false);
+  }
+  if (action === "pause" || action === "resume" || action === "stop") {
+    const options = parseOptions(rest, ["--server", "--loop", "--expected-revision"]);
+    const loopId = required(options, "--loop");
+    const expectedRevision = positiveInt(options, "--expected-revision");
+    if (expectedRevision === undefined) throw new Error("--expected-revision 必须是正整数");
+    const value = await clientFor(context, options).request<any>("POST", `/api/auth/v1/personal-loops/${encodeURIComponent(loopId)}/${action}`, { body: { expectedRevision } });
+    const text = action === "pause" ? "已请求暂停" : action === "resume" ? "已恢复" : "已停止";
+    return success(json ? value : `${text}连续任务 ${value.loopId}，状态 ${value.status}，版本 ${value.revision}`, json);
+  }
+  throw new Error("用法：voxloom my loop list|pause|resume|stop --loop ID --expected-revision N");
+}
+
+async function mcpServers(action: string | undefined, rest: readonly string[], context: MyContext): Promise<CliResult> {
+  const json = context.json;
+  if (action === "list") {
+    const options = parseOptions(rest, ["--server"]);
+    const value = await clientFor(context, options).request<any>("GET", "/api/auth/v1/mcp-servers");
+    const rows: any[] = Array.isArray(value?.servers) ? value.servers : [];
+    if (json) return success(value, true);
+    if (rows.length === 0) return success("没有已配置的 MCP 服务", false);
+    return success(rows.map((row) => `${row.serverId}  ${row.label}${row.readOnly ? "  只读" : ""}`).join("\n"), false);
+  }
+  if (action === "add") {
+    const { rest: withoutAcks, acks } = extractAcks(rest);
+    const options = parseOptions(withoutAcks, ["--server", "--id", "--label", "--url", "--auth", "--bearer-file"], ["--allow-write", "--allow-private", "--bearer-stdin"]);
+    const serverId = required(options, "--id"), label = required(options, "--label"), url = required(options, "--url");
+    const auth = options.values.get("--auth") ?? "none";
+    if (auth !== "none" && auth !== "bearer") throw new Error("--auth 必须是 none 或 bearer");
+    const bearerFile = options.values.get("--bearer-file");
+    const bearerStdin = options.flags.has("--bearer-stdin");
+    if (auth !== "bearer" && (bearerFile !== undefined || bearerStdin)) throw new Error("--bearer-file/--bearer-stdin 只用于 --auth bearer");
+    if (bearerFile !== undefined && bearerStdin) throw new Error("--bearer-file 与 --bearer-stdin 只能给一个");
+    const allowWrite = options.flags.has("--allow-write");
+    const allowPrivate = options.flags.has("--allow-private");
+    const missing = [...(!allowWrite ? [] : acks.includes("write") ? [] : ["write"]), ...(!allowPrivate ? [] : acks.includes("private") ? [] : ["private"])];
+    if (missing.length > 0) {
+      const items = missing.map(key => ({ key, field: key === "write" ? "readOnly" : "allowPrivate", tier: "confirm" }));
+      return { code: CONFIRMATION_REQUIRED_EXIT_CODE,
+        stdout: json ? JSON.stringify({ code: "confirmation_required", items }) : "",
+        stderr: json ? "" : `此 MCP 配置需要确认，未写入。重试并添加：${missing.map(key => `--ack ${key}`).join(" ")}` };
+    }
+    let bearerToken: string | undefined;
+    if (auth === "bearer") {
+      if (bearerFile !== undefined) {
+        try { bearerToken = readFileSync(resolve(bearerFile), "utf8").replace(/\r?\n$/u, ""); }
+        catch { throw new Error(`无法读取 bearer 文件：${bearerFile}`); }
+      } else if (bearerStdin) {
+        bearerToken = (await (context.stdin ?? (() => Bun.stdin.text()))()).replace(/\r?\n$/u, "");
+      } else {
+        throw new Error("bearer 认证需要 --bearer-stdin 或 --bearer-file（不接受命令参数中的 token）");
+      }
+      if (bearerToken === "") throw new Error("bearer token 不能为空");
+    }
+    const value = await clientFor(context, options).request<any>("POST", "/api/auth/v1/mcp-servers", { body: {
+      serverId, label, url, auth, readOnly: !allowWrite, allowPrivate, ack: acks,
+      ...(bearerToken === undefined ? {} : { bearerToken }),
+    } });
+    return success(json ? value : `已添加 MCP 服务 ${value.serverId}（${value.label}，${value.readOnly ? "只读" : "可写"}${auth === "bearer" ? "，bearer" : ""}${allowPrivate ? "，私有端点" : ""}）`, json);
+  }
+  if (action === "remove") {
+    const options = parseOptions(rest, ["--server", "--id"]);
+    const serverId = required(options, "--id");
+    const value = await clientFor(context, options).request<any>("DELETE", `/api/auth/v1/mcp-servers/${encodeURIComponent(serverId)}`);
+    return success(json ? value : `已移除 MCP 服务 ${value.serverId}`, json);
+  }
+  if (action === "test") {
+    const options = parseOptions(rest, ["--server", "--id"]);
+    const serverId = required(options, "--id");
+    const value = await clientFor(context, options).request<any>("POST", `/api/auth/v1/mcp-servers/${encodeURIComponent(serverId)}/test`, { body: {} });
+    if (json) return success(value, true);
+    const tools: any[] = Array.isArray(value?.tools) ? value.tools : [];
+    return success([`${value.serverId}  ${value.label}  可用${value.readOnly ? "（只读）" : ""}`,
+      ...tools.map((tool) => `  ${tool.name}  ${tool.level}  ${tool.description ?? ""}`)].join("\n"), false);
+  }
+  throw new Error("用法：voxloom my mcp list|add --id ID --label TEXT --url URL [--auth none|bearer] [--bearer-stdin|--bearer-file FILE] [--allow-write --ack write] [--allow-private --ack private]|remove --id ID|test --id ID");
+}
+
+async function taskCreate(rest: readonly string[], context: MyContext): Promise<CliResult> {
+  const options = parseOptions(rest, ["--server", "--agent", "--input", "--input-file", "--team", "--team-revision", "--idempotency-key"]);
+  const json = context.json;
+  const session = resolveSession(context.paths, options.values.get("--server"));
+  const client = new MyClient(session, context.fetch);
+  const requested = required(options, "--agent");
+  let team: { teamId: string; revision: number } | undefined;
+  const teamId = options.values.get("--team");
+  if (teamId !== undefined) {
+    const revision = positiveInt(options, "--team-revision")
+      ?? (await client.request<any>("GET", `/api/admin/v1/teams/${encodeURIComponent(teamId)}`)).revision;
+    team = { teamId, revision };
+  } else if (options.values.get("--team-revision") !== undefined) {
+    throw new Error("--team-revision 只能与 --team 一起使用");
+  }
+  const idempotencyKey = options.values.get("--idempotency-key") ?? crypto.randomUUID();
+  // Submit through the same MCP tool as an Agent host: published entries win over an ordinary Agent at the same ref,
+  // and CLI callers use exactly the authorization the entry declares.
+  const mcp = await openPersonalMcp(session.origin, context);
+  let created: Record<string, any>;
+  try {
+    const directory = toolJson(await mcp.callTool("list_agents")) as { agents?: unknown };
+    if (!Array.isArray(directory.agents)) throw new Error("服务返回的 Agent 目录格式无效");
+    const rows = directory.agents.filter((item): item is Record<string, any> => item !== null && typeof item === "object");
+    const target = resolveTaskTarget(requested, rows, session.accountId);
+    // The MCP tool owns callability: an entry may be disabled without appearing as a row in list_agents.
+    // A CLI-side precheck here would claim a target is callable when submit_task still fails closed.
+    created = toolJson(await mcp.callTool("submit_task", {
+      agent: target.ref, input: taskInput(options), idempotencyKey,
+      ...(team === undefined ? {} : { teamId: team.teamId, teamRevision: team.revision }),
+    })) as Record<string, any>;
+  } finally {
+    await mcp.close().catch(() => undefined);
+  }
+  const requestId = created?.taskId as string | undefined;
+  const consoleUrl = `${session.origin}/#tasks/${requestId}`;
+  const row = { ...created, idempotencyKey, consoleUrl };
+  if (json) return success(row, true);
+  return success([
+    `已提交任务 ${requestId ?? ""}`,
+    `状态：${STATUS_TEXT[created?.status ?? ""] ?? created?.status ?? "未知"}`,
+    `幂等键：${idempotencyKey}（重试使用 --idempotency-key ${idempotencyKey}）`,
+    `控制台：${consoleUrl}`,
+  ].join("\n"), false);
+}
+
+async function openPersonalMcp(origin: string, context: MyContext): Promise<McpClient> {
+  const session = readMcpSession(context.paths, origin);
+  if (session === null) throw new Error(`尚未登录或 MCP 凭据不可用，请运行 voxloom login --server ${origin}`);
+  return new McpClient({
+    url: `${origin}/api/mcp/v1`,
+    tokenProvider: { header: async () => `Bearer ${session.token}` },
+    clientInfo: { name: "voxloom-cli", version: "1" },
+    networkDetail: true,
+    verbatimToolErrors: true,
+  });
+}
+
+async function knowledge(args: readonly string[], context: MyContext): Promise<CliResult> {
+  const [action] = args;
+  if (action !== "list") throw new Error("用法：voxloom my knowledge list [--server URL] [--json]");
+  const options = parseOptions(args.slice(1), ["--server"]);
+  const origin = resolveSession(context.paths, options.values.get("--server")).origin;
+  const mcp = await openPersonalMcp(origin, context);
+  try {
+    const value = toolJson(await mcp.callTool("list_knowledge_bases")) as Record<string, any>;
+    if (context.json) return success(value, true);
+    const sources: any[] = Array.isArray(value.sources) ? value.sources : [];
+    const kbs: any[] = Array.isArray(value.kbs) ? value.kbs : [];
+    if (sources.length === 0 && kbs.length === 0) return success("没有可见的知识库", false);
+    return success([
+      ...sources.map(source => `来源  ${source.sourceId ?? ""}  ${source.label ?? ""}${source.available === false ? "  不可用" : ""}`),
+      ...kbs.map(kb => `知识库  ${kb.ref ?? kb.kbId ?? kb.id ?? ""}  ${kb.name ?? kb.title ?? ""}`),
+    ].join("\n"), false);
+  } finally { await mcp.close().catch(() => undefined); }
+}
+
+/** Accept the stable `<owner>/<agent>` ref or the readable `@username:Agent` handle; ambiguity is refused. */
+function resolveTaskTarget(requested: string, rows: Array<Record<string, any>>, selfAccountId: string): Record<string, any> {
+  const handle = /^@([^:]+):(.+)$/u.exec(requested);
+  const matches = handle === null
+    ? rows.filter(row => row.ref === requested || (requested.includes("/") === false && row.agentId === requested && row.ownerAccountId === selfAccountId))
+    : rows.filter(row => row.ownerLabel === handle[1] && row.name === handle[2]);
+  if (matches.length === 0) throw new Error(`找不到 Agent ${requested}（只能使用你可见且可调用的 Agent；运行 voxloom my discover 查看）`);
+  if (matches.length > 1) throw new Error(`引用 ${requested} 匹配多个 Agent，请改用稳定引用：${matches.map(row => row.ref).join(", ")}`);
+  return matches[0]!;
+}
+
+async function taskList(rest: readonly string[], context: MyContext): Promise<CliResult> {
+  const options = parseOptions(rest, ["--server", "--limit", "--team", "--filter"]);
+  const json = context.json;
+  const filter = options.values.get("--filter") ?? "all";
+  if (!(TASK_FILTERS as readonly string[]).includes(filter)) throw new Error(`--filter 必须是 ${TASK_FILTERS.join("|")}`);
+  const limit = positiveInt(options, "--limit") ?? 20;
+  const teamId = options.values.get("--team");
+  const rows = await clientFor(context, options).request<any[]>("GET", "/api/auth/v1/personal-tasks", {
+    query: { limit: String(limit), filter, ...(teamId === undefined ? {} : { teamId }) },
+  });
+  if (json) return success(rows, true);
+  if (rows.length === 0) return success("还没有任务", false);
+  return success(rows.map((row) => taskLine(row)).join("\n"), false);
+}
+
+function taskLine(row: any): string {
+  const request = row.request ?? row;
+  const id = request.requestId ?? row.taskId ?? "";
+  const status = row.status ?? row.state ?? "unknown";
+  const created = typeof request.createdAt === "number" ? `${new Date(request.createdAt).toLocaleString("zh-CN", { hour12: false })}  ` : "";
+  const input = typeof row.input === "string" ? `  ${row.input.slice(0, 60)}` : "";
+  return `${id}  ${STATUS_TEXT[status] ?? status}  ${created}版本 ${request.revision ?? "-"}${input}`;
+}
+
+function eventLine(item: any): string {
+  const event = item?.event ?? {};
+  const detail = event.code ?? event.status ?? event.state ?? event.kind ?? "";
+  const at = typeof item?.at === "number" ? new Date(item.at).toLocaleString("zh-CN", { hour12: false }) : "";
+  return `#${item?.readSeq ?? "?"}  ${at}  ${event.kind ?? ""}${detail === "" ? "" : `/${detail}`}`;
+}
+
+async function taskEvents(rest: readonly string[], context: MyContext): Promise<CliResult> {
+  const options = parseOptions(rest, ["--server", "--task", "--after", "--limit"]);
+  const json = context.json;
+  const taskId = required(options, "--task");
+  const after = nonNegativeInt(options, "--after");
+  const limit = positiveInt(options, "--limit");
+  const query: Record<string, string> = {};
+  if (after !== undefined) query.after = String(after);
+  if (limit !== undefined) query.limit = String(limit);
+  const page = await clientFor(context, options).request<any>("GET", `/api/auth/v1/personal-tasks/${encodeURIComponent(taskId)}/events`, {
+    ...(Object.keys(query).length === 0 ? {} : { query }),
+  });
+  if (json) return success(page, true);
+  const events: any[] = page?.events ?? [];
+  return success(events.length === 0 ? "没有事件" : events.map(eventLine).join("\n"), false);
+}
+
+async function taskWatch(rest: readonly string[], context: MyContext): Promise<CliResult> {
+  const options = parseOptions(rest, ["--server", "--task", "--interval-ms", "--max-seconds"]);
+  const json = context.json;
+  const taskId = required(options, "--task");
+  const intervalMs = positiveInt(options, "--interval-ms") ?? 1000;
+  const maxSeconds = nonNegativeInt(options, "--max-seconds") ?? 60;
+  const client = clientFor(context, options);
+  const base = `/api/auth/v1/personal-tasks/${encodeURIComponent(taskId)}`;
+  const deadline = maxSeconds === 0 ? Infinity : Date.now() + maxSeconds * 1000;
+  let status = "unknown";
+  let lastReadSeq = 0;
+  const lines: string[] = [];
+  for (;;) {
+    // Watching is read-only: status plus the event log, never cancel.
+    const view = await client.request<any>("GET", base);
+    status = view?.status ?? view?.state ?? (view?.request?.status as string | undefined) ?? "unknown";
+    const page = await client.request<any>("GET", `${base}/events`, lastReadSeq === 0 ? {} : { query: { after: String(lastReadSeq) } });
+    for (const item of page?.events ?? []) {
+      const readSeq = typeof item?.readSeq === "number" ? item.readSeq : lastReadSeq;
+      if (readSeq <= lastReadSeq) continue;
+      lastReadSeq = readSeq;
+      lines.push(eventLine(item));
+      if (lines.length > 50) lines.shift();
+    }
+    const label = STATUS_TEXT[status] ?? status;
+    if (TERMINAL_STATES.has(status)) {
+      if (json) return success({ taskId, status, timedOut: false, events: lines }, true);
+      return success([
+        `任务 ${taskId}：${label}`,
+        ...(lines.length === 0 ? [] : ["最近事件：", ...lines.map((line) => `  ${line}`)]),
+        `查看详情：voxloom my task show --task ${taskId}`,
+        "继续等待可加 --max-seconds 0（不限时，轮询直到终态）",
+      ].join("\n"), false);
+    }
+    if (Date.now() >= deadline) {
+      if (json) return { code: 1, stdout: JSON.stringify({ taskId, status, timedOut: true, events: lines }), stderr: "" };
+      return {
+        code: 1, stderr: "",
+        stdout: [
+          `等待超时（--max-seconds ${maxSeconds}）：任务仍在 ${label}；已停止轮询，任务未取消。`,
+          ...(lines.length === 0 ? [] : ["最近事件：", ...lines.map((line) => `  ${line}`)]),
+          `继续等待：voxloom my task watch --task ${taskId} --max-seconds 0`,
+          `查看详情：voxloom my task show --task ${taskId}`,
+        ].join("\n"),
+      };
+    }
+    await Bun.sleep(intervalMs);
+  }
+}
 
 async function task(action: string | undefined, rest: readonly string[], context: MyContext): Promise<CliResult> {
   if (action === undefined || !(TASK_ACTIONS as readonly string[]).includes(action)) throw new Error(`用法：voxloom my task ${TASK_ACTIONS.join("|")} ...`);
+  if (action === "create") return taskCreate(rest, context);
+  if (action === "list") return taskList(rest, context);
+  if (action === "events") return taskEvents(rest, context);
+  if (action === "watch") return taskWatch(rest, context);
   const json = context.json;
-  const options = parseOptions(rest, ["--server", "--task", "--input", "--approval", "--expected-revision"]);
+  const options = parseOptions(rest, ["--server", "--task", "--input", "--approval", "--expected-revision", "--revision", "--out"], ["--force"]);
   const client = clientFor(context, options);
   const taskId = required(options, "--task");
   const base = `/api/auth/v1/personal-tasks/${encodeURIComponent(taskId)}`;
@@ -571,6 +1393,15 @@ async function task(action: string | undefined, rest: readonly string[], context
     const value = await client.request<any>("GET", `${base}/collaboration`);
     return success(json ? value : renderCollaboration(value), json);
   }
+  if (action === "artifact") {
+    const revisionId = required(options, "--revision");
+    const out = required(options, "--out");
+    if (existsSync(out) && !options.flags.has("--force")) throw new Error(`文件已存在：${out}。确认覆盖请加 --force`);
+    const file = await client.download(`${base}/artifacts/${encodeURIComponent(revisionId)}`);
+    writeFileSync(out, file.bytes, { mode: 0o600 });
+    const summary = { taskId, revisionId, out, sizeBytes: file.bytes.byteLength, mediaType: file.headers.get("content-type") };
+    return success(json ? summary : `已下载产物到 ${out}（${file.bytes.byteLength} 字节，${file.headers.get("content-type") ?? "application/octet-stream"}）`, json);
+  }
   if (action === "cancel") {
     await client.request("POST", `${base}/cancel`, { body: {} });
     return success(json ? { cancelled: true, taskId } : `已请求取消任务 ${taskId}`, json);
@@ -581,15 +1412,34 @@ async function task(action: string | undefined, rest: readonly string[], context
     return success(json ? value : renderTask(value), json);
   }
   const approvalId = required(options, "--approval");
-  const value = await client.request<any>("POST", `${base}/approvals/${encodeURIComponent(approvalId)}`, { body: { expectedRevision: await revision(), decision: action } });
+  let expectedRevision = optionalRevision(options);
+  if (expectedRevision === undefined) {
+    const current = await client.request<any>("GET", base);
+    const approvals = ["approvals", "selfApprovals", "mcpApprovals"].flatMap(key => Array.isArray(current[key]) ? current[key] : []);
+    const selected = approvals.find(row => row?.approvalId === approvalId && row.state === "pending");
+    if (!selected || !Number.isSafeInteger(selected.revision) || selected.revision < 1) {
+      throw new MyError("approval_unavailable", "该审批不存在或已不再等待确认，请重新读取任务。", 409);
+    }
+    expectedRevision = selected.revision;
+  }
+  const value = await client.request<any>("POST", `${base}/approvals/${encodeURIComponent(approvalId)}`, { body: { expectedRevision, decision: action } });
   return success(json ? value : renderTask(value), json);
 }
 
 function renderTask(value: any): string {
   const request = value.request ?? value;
-  const lines = [`${value.taskId ?? request.taskId ?? ""}  ${value.title ?? request.title ?? ""}`.trim(), `状态：${value.state ?? request.state ?? value.status ?? "未知"}  版本 ${request.revision ?? ""}`];
+  const state = value.state ?? request.state ?? value.status ?? "未知";
+  const lines = [`${value.taskId ?? request.requestId ?? request.taskId ?? ""}  ${value.title ?? request.title ?? ""}`.trim(), `状态：${state}  版本 ${request.revision ?? ""}`];
+  if (request.revokedAt != null && !["completed", "failed", "cancelled"].includes(state)) lines.push("取消处理中：已撤销执行授权，正在等待执行结束确认。");
   if (request.team) lines.push(`团队：${request.team.name}（${request.team.teamId}，版本 ${request.team.revision}）`);
   if (value.attentionSource) lines.push(`需要处理的子任务：${value.attentionSource.agentName}（任务 ${value.attentionSource.taskId}，深度 ${value.attentionSource.depth}）`);
+  if (typeof value.question === "string") lines.push(`待回复：${value.question}`);
+  for (const key of ["approvals", "selfApprovals", "mcpApprovals"]) {
+    for (const approval of Array.isArray(value[key]) ? value[key] : []) {
+      if (approval?.state === "pending") lines.push(`待确认：${approval.approvalId} · revision ${approval.revision} · ${approval.targetSummary ?? approval.tool ?? approval.kind ?? "操作"}`);
+    }
+  }
+  if (typeof value.result?.text === "string") lines.push("结果：", value.result.text);
   return lines.join("\n");
 }
 
@@ -601,12 +1451,20 @@ const CALL_STATE_TEXT: Record<string, string> = {
 
 function renderCollaboration(detail: any): string {
   const calls: any[] = detail.calls ?? [];
+  const artifacts: any[] = detail.artifacts ?? [];
   const children = calls.filter((call) => call.direction === "child");
-  if (children.length === 0) return "没有子任务";
-  // Depth is relative to the calling task, so indentation follows it.
-  const base = Math.min(...children.map((call) => call.depth));
-  return children.map((call) => {
-    const pending = PENDING_TEXT[call.state];
-    return `${"  ".repeat(Math.max(0, call.depth - base))}- ${call.targetAgentId}  ${CALL_STATE_TEXT[call.state] ?? call.state}${pending === undefined ? "" : `（${pending}）`}  任务 ${call.counterpartRequestId ?? "（尚未创建）"}`;
-  }).join("\n");
+  const lines: string[] = [];
+  if (children.length > 0) {
+    // Depth is relative to the calling task, so indentation follows it.
+    const base = Math.min(...children.map((call) => call.depth));
+    lines.push(...children.map((call) => {
+      const pending = PENDING_TEXT[call.state];
+      return `${"  ".repeat(Math.max(0, call.depth - base))}- ${call.targetAgentId}  ${CALL_STATE_TEXT[call.state] ?? call.state}${pending === undefined ? "" : `（${pending}）`}  任务 ${call.counterpartRequestId ?? "（尚未创建）"}`;
+    }));
+  }
+  if (artifacts.length > 0) {
+    if (lines.length > 0) lines.push("产物：");
+    lines.push(...artifacts.map((item) => `  ${item.name}  ${item.mediaType}  ${item.sizeBytes} 字节  版本 ${item.revisionId}  ${item.state === "available" ? "可用" : "已过期"}`));
+  }
+  return lines.length === 0 ? "没有子任务或产物" : lines.join("\n");
 }

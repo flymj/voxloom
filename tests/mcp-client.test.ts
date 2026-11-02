@@ -1,11 +1,13 @@
 import { afterEach, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 
 import { resolvePaths } from "../src/config/paths.ts";
 import { McpClient, McpError, parseResourceMetadataUrl, type TokenProvider } from "../src/mcp/client.ts";
+import { createMcpClient } from "../src/mcp/servers.ts";
+import { parseMcpServerConfig } from "../src/config/settings.ts";
 import { credentialTokenProvider } from "../src/mcp/oauth.ts";
 import { CredentialStore } from "../src/secrets/credential-store.ts";
 import { startMockMcpServer, type MockMcpServer } from "./fixtures/mcp-server.ts";
@@ -34,6 +36,26 @@ async function failureOf(promise: Promise<unknown>): Promise<McpError> {
   }
   throw new Error("expected a failure");
 }
+
+test("every MCP request re-checks the endpoint, so a save-time public answer cannot become private later", async () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "voxloom-mcp-guard-")));
+  cleanup.push(() => rmSync(root, { recursive: true, force: true }));
+  const paths = resolvePaths(root);
+  const store = CredentialStore.open(paths.credentialsFile);
+  const config = parseMcpServerConfig({
+    serverId: "local", label: "Local", url: "http://localhost:9/mcp", transport: "streamable-http",
+    auth: { kind: "none" }, readOnly: true, allowPrivate: false, createdAt: new Date().toISOString(),
+  });
+  let fetched = false;
+  const fetchImpl = async () => { fetched = true; return Response.json({ jsonrpc: "2.0", id: 1, result: {} }); };
+  const refused = createMcpClient(store, config, { handshake: "none", fetchImpl });
+  const error = await failureOf(refused.request("ping"));
+  expect(error.code).toBe("unreachable");
+  expect(fetched).toBe(false);
+  const allowed = createMcpClient(store, { ...config, allowPrivate: true }, { handshake: "none", fetchImpl });
+  await allowed.request("ping");
+  expect(fetched).toBe(true);
+});
 
 test("lazy handshake runs once and echoes the session id", async () => {
   const server = mock();

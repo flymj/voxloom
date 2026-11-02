@@ -221,6 +221,24 @@ export interface PersonalHttpService {
   /** Owner-only: what of a private channel task's result may still be published, and the digest of the exact text the server holds. */
   channelPublishState(userId: string, taskId: string): Promise<PersonalPublishStateView>;
   /** Global agent_call limits, the hard ceilings and the member cap, for the team editor. Absent in fakes; the route then answers 503. */
+  /** Configured non-KnowLoom MCP servers (ids/labels only). Absent in fakes: 503. */
+  listMcpServers?(userId: string): Array<{ serverId: string; label: string; readOnly: boolean }>;
+  /** Read-only readiness of one configured MCP server. Absent in fakes: 503. */
+  testMcpServer?(userId: string, serverId: string): Promise<{
+    serverId: string; label: string; readOnly: boolean;
+    tools: Array<{ name: string; level: string; levelSource: string; description: string }>;
+  }>;
+  /** Add/remove a read-only unauthenticated MCP server in the caller's scope. Absent in fakes: 503. */
+  addMcpServer?(userId: string, input: {
+    serverId: string; label: string; url: string;
+    auth?: "none" | "bearer" | undefined; bearerToken?: string | undefined; readOnly?: boolean | undefined;
+    allowPrivate?: boolean | undefined; ack?: string[] | undefined;
+  }): void;
+  removeMcpServer?(userId: string, serverId: string): void;
+  /** Continuous tasks attributed to the caller's own source; absent in fakes, the route then answers 503. */
+  listLoops?(userId: string): Array<Record<string, unknown>>;
+  /** Pause/resume/stop one attributed continuous task. Absent in fakes: 503. */
+  controlLoop?(userId: string, loopId: string, expectedRevision: number, action: "pause" | "resume" | "stop"): Promise<Record<string, unknown>>;
   teamLimits?(): PersonalTeamLimits;
   /** Pre-flight check of one of the caller's teams (fresh read). NOT_FOUND for a team the caller does not own. Absent in fakes: 503. */
   checkTeam?(userId: string, teamId: string): Promise<TeamCheckResult>;
@@ -232,6 +250,12 @@ export interface PersonalHttpService {
   artifactDownload?(userId: string, taskId: string, revisionId: string): Promise<PersonalArtifactDownload>;
   /** Owner-only: publishes the server-held result text when `digest` matches it. The browser never sends the text. */
   publishChannelResult(userId: string, taskId: string, input: { target: "conversation" | "robot"; digest: string }): Promise<PersonalPublishStateView>;
+  /** Published MCP entry visible to this caller; absent in fakes. */
+  mcpEntriesVisibleTo?(userId: string): Array<import("./mcp-entry-store.ts").McpEntryView>;
+  /** Publish or revise one owned Agent's MCP entry; absent in fakes. */
+  publishMcpEntry?(userId: string, input: import("./mcp-entry-store.ts").McpEntryInput): Promise<import("./mcp-entry-store.ts").McpEntryView>;
+  /** Withdraw one owned Agent's MCP entry; absent in fakes. */
+  unpublishMcpEntry?(userId: string, agentId: string, expectedRevision: number): import("./mcp-entry-store.ts").McpEntryView;
 }
 
 export interface PersonalTeamLimits {
@@ -327,7 +351,11 @@ const actionId = z.enum(["a1.workitem.get", "a1.ci.run.get", "acode.project.get"
 const pin = z.object({ provider, generation: positive.nullable(), identity: identity.nullable() }).strict();
 const taskRequest = z.object({
   requestId: personalUuidSchema, userId: personalUuidSchema,
-  source: z.object({ provider: z.enum(["web", "dingtalk", "workbench", "routine", "agent", "a2a", "digital_twin"]), connectionScope: text(512), conversationId: text(), messageId: text(), correlationId: text(128).optional() }).strict(),
+  source: z.object({
+    provider: z.enum(["web", "dingtalk", "workbench", "routine", "agent", "a2a", "digital_twin", "mcp"]),
+    connectionScope: text(512), conversationId: text(), messageId: text(), correlationId: text(128).optional(),
+    mcpEntry: z.object({ entryId: personalUuidSchema, ownerAccountId: personalUuidSchema, agentId: text(), revision: positive, fingerprint: digest }).strict().optional(),
+  }).strict().refine(source => source.mcpEntry === undefined || source.provider === "mcp" || source.provider === "agent"),
   agent,
   policy: z.object({ revision: integer, catalogRevision: positive,
     actionIds: z.array(actionId).max(6).refine(value => new Set(value).size === value.length) }).strict(),

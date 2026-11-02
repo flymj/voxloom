@@ -48,8 +48,22 @@ export class MyClient {
   ) {}
 
   get origin(): string { return this.session.origin; }
+  get accountId(): string { return this.session.accountId; }
 
   async request<T = unknown>(method: string, path: string, options: MyRequestOptions = {}): Promise<T> {
+    const response = await this.#send(method, path, options);
+    if (response.status === 204) return undefined as T;
+    const text = await response.text();
+    return (text === "" ? undefined : JSON.parse(text)) as T;
+  }
+
+  /** Raw artifact download; same auth/origin/redirect rules as {@link request}, but bytes never pass through JSON. */
+  async download(path: string): Promise<{ bytes: Uint8Array; headers: Headers }> {
+    const response = await this.#send("GET", path);
+    return { bytes: new Uint8Array(await response.arrayBuffer()), headers: response.headers };
+  }
+
+  async #send(method: string, path: string, options: MyRequestOptions = {}): Promise<Response> {
     const query = options.query === undefined ? "" : `?${new URLSearchParams(options.query).toString()}`;
     const headers: Record<string, string> = {
       cookie: `voxloom_session=${this.session.secret}`,
@@ -69,8 +83,6 @@ export class MyClient {
     }
     if (response.status >= 300 && response.status < 400) throw new MyError("redirect_refused", "服务返回了重定向，已拒绝", response.status);
     if (!response.ok) throw await toMyError(response, this.session.origin);
-    if (response.status === 204) return undefined as T;
-    const text = await response.text();
-    return (text === "" ? undefined : JSON.parse(text)) as T;
+    return response;
   }
 }

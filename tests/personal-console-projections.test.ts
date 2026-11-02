@@ -10,6 +10,8 @@ import { PersonalControlStore } from "../src/accounts/personal-tools/control-sto
 import { PersonalToolsService } from "../src/accounts/personal-tools/service.ts";
 import { PersonalHttp } from "../src/accounts/personal-tools/http.ts";
 import { createSchedulesPort } from "../src/accounts/personal-tools/schedule-views.ts";
+import type { PersonalRequestSource } from "../src/accounts/personal-tools/model.ts";
+import { featureHarness, flush } from "./console-client/support/feature-harness.ts";
 import { installBuiltinFixture, removeBuiltinFixture } from "./helpers/plugin-builtins.ts";
 
 const owner = "11111111-1111-4111-8111-111111111111";
@@ -18,20 +20,23 @@ const origin = "http://console.test";
 const cleanups: Array<() => void> = [];
 afterEach(() => { for (const close of cleanups.splice(0).reverse()) close(); });
 
-function fixture() {
+type SourceSelection = Pick<PersonalRequestSource, "provider" | "mcpEntry">;
+function fixture(extraSources: SourceSelection[] = []) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "console-projections-")));
   cleanups.push(() => removeBuiltinFixture(root));
   const store = PersonalControlStore.open(root, { isUserEnabled: () => true });
   installBuiltinFixture(store, owner, "dws");
   const ids: string[] = [];
   const scheduleId = randomUUID();
-  for (const provider of ["dingtalk", "routine"] as const) {
+  const sources: SourceSelection[] = [{ provider: "dingtalk" }, { provider: "routine" }, ...extraSources];
+  for (const source of sources) {
     const request = store.admitRequest(owner, {
-      source: { provider, connectionScope: "scope", conversationId: "conversation", messageId: randomUUID() },
+      source: { ...source, connectionScope: "scope", conversationId: "conversation", messageId: randomUUID() },
       agent: { ownerAccountId: owner, agentId: "assistant", revision: 1 }, input: "查看完整任务要求。\n保留原文。",
-      policy: { revision: 1, catalogRevision: 1, actionIds: ["dws.doc.search"] }, idempotencyKey: randomUUID(),
+      policy: { revision: 1, catalogRevision: 1, actionIds: source.mcpEntry === undefined ? ["dws.doc.search"] : [] }, idempotencyKey: randomUUID(),
     }, Date.now(), { correlationId: "public-correlation", installation: { installationId: "private-installation", hostAccountId: owner },
-      ...(provider === "routine" ? { schedule: { scheduleId, scheduledFor: Date.now(), userId: owner } } : {}) });
+      allowEmptyPolicy: source.mcpEntry !== undefined,
+      ...(source.provider === "routine" ? { schedule: { scheduleId, scheduledFor: Date.now(), userId: owner } } : {}) });
     ids.push(request.requestId);
   }
   const message = "采集要求：\n\t逐个核对仓库。\r\n" + "😀".repeat(100) + "\n交付完整报告。";
@@ -65,6 +70,68 @@ test("real Console task list/detail/summary accept channel and scheduled sources
   expect((await f.get("/api/auth/v1/personal-tasks/summary"))!.status).toBe(200);
   expect(await (await f.get("/api/auth/v1/personal-tasks", other))!.json()).toEqual([]);
   expect((await f.get("/api/auth/v1/personal-tasks/" + f.ids[0], other))!.status).toBe(404);
+});
+
+const mcpEntry = { entryId: randomUUID(), ownerAccountId: owner, agentId: "assistant", revision: 1, fingerprint: "b".repeat(64) };
+const mcpSources: Array<[string, SourceSelection]> = [
+  ["plain MCP", { provider: "mcp" }],
+  ["published MCP", { provider: "mcp", mcpEntry }],
+  ["published Agent child", { provider: "agent", mcpEntry }],
+];
+
+test.each(mcpSources)("real Console list/detail keep %s tasks readable and owner-private", async (_label, source) => {
+  const f = fixture([source]);
+  expect((await f.get("/api/auth/v1/personal-tasks/summary"))!.status).toBe(200);
+  const response = (await f.get("/api/auth/v1/personal-tasks?limit=20"))!;
+  expect(response.status).toBe(200);
+  const rows = z.array(personalTaskSchema).parse(await response.json());
+  expect(rows).toHaveLength(3);
+  const id = f.ids[2]!;
+  const row = rows.find(item => item.request.requestId === id)!;
+  expect(row.request.policy.actionIds).toEqual(source.mcpEntry === undefined ? ["dws.doc.search"] : []);
+  expect(row.request.source).toEqual({ ...source, connectionScope: "scope", conversationId: "conversation", messageId: expect.any(String), correlationId: "public-correlation" });
+  expect(JSON.stringify(rows)).not.toMatch(/private-installation|private-future-value|private-ingress|scheduledFor|hostAccountId/);
+  const detail = (await f.get("/api/auth/v1/personal-tasks/" + id))!;
+  expect(detail.status).toBe(200);
+  expect(personalTaskSchema.parse(await detail.json()).request.source).toEqual(row.request.source);
+  expect(await (await f.get("/api/auth/v1/personal-tasks", other))!.json()).toEqual([]);
+  expect((await f.get("/api/auth/v1/personal-tasks/" + id, other))!.status).toBe(404);
+});
+
+test.each(mcpSources)("Console client recognizes real %s task projections and labels their source", async (_label, source) => {
+  const f = fixture([source]);
+  const label = source.provider === "mcp" ? "Aerie / MCP" : "Agent 调用";
+  const h = await featureHarness("./features/personal-tasks/index.ts", "createPersonalTasksPage", async path => {
+    if (path.includes("/events?")) return { events: [], next: null };
+    const response = await f.get(path);
+    if (!response?.ok) throw new Error("Task HTTP read failed");
+    return response.json();
+  }, false, [], owner);
+  try {
+    await h.page.refresh(); await flush();
+    expect(h.page.node.querySelectorAll(".vl-row")).toHaveLength(3);
+    const filter = h.page.node.querySelector("select[data-filter=source]");
+    expect(filter.options.map((option: any) => option.textContent)).toContain(label);
+    filter.value = source.provider; filter.dispatch("change"); await flush();
+    const rows = h.page.node.querySelectorAll(".vl-row");
+    expect(rows).toHaveLength(1);
+    expect(rows[0].textContent).toContain(label);
+  } finally { h.dispose(); }
+});
+
+test("MCP task response validation remains strict for entry metadata", async () => {
+  const f = fixture([{ provider: "mcp", mcpEntry }]);
+  const row = await f.service.task(owner, f.ids[2]!);
+  for (const entry of [
+    { ...mcpEntry, revision: 0 },
+    { ...mcpEntry, fingerprint: "invalid" },
+    { ...mcpEntry, entryId: "invalid" },
+    { ...mcpEntry, ownerAccountId: "invalid" },
+    { ...mcpEntry, privateField: "must-not-be-exposed" },
+  ]) {
+    expect(personalTaskSchema.safeParse({ ...row, request: { ...row.request, source: { ...row.request.source, mcpEntry: entry } } }).success).toBe(false);
+  }
+  expect(personalTaskSchema.safeParse({ ...row, request: { ...row.request, source: { ...row.request.source, provider: "unknown" } } }).success).toBe(false);
 });
 
 test("real Console schedules flatten multiline previews within the UTF-16 contract and preserve original instructions", async () => {

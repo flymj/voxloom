@@ -1,5 +1,13 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+
+/**
+ * Stored in an Agent's `modelId` when the creator did not name a model: the Agent follows
+ * the platform's shared default and resolves it afresh at dispatch time. It is never a
+ * Runtime catalog id, so a default change takes effect on the next run.
+ */
+export const PLATFORM_DEFAULT_MODEL_ID = "platform:default";
+
 /** Called inside the same SQLite write transaction fenced by root removal. */
 export function assertManagedModelSelection(
   root: string,
@@ -20,7 +28,10 @@ export function assertManagedModelSelection(
       readFileSync(join(root, "provisions.json"), "utf8"),
     );
     for (const id of [
-      !selection.kind || selection.kind === "local" ? selection.modelId : null,
+      // A local Agent that follows the platform default stores a sentinel, not a catalog id.
+      !selection.kind || selection.kind === "local"
+        ? selection.modelId === PLATFORM_DEFAULT_MODEL_ID ? null : selection.modelId
+        : null,
       selection.memoryModelId,
     ]) {
       if (!id) continue;

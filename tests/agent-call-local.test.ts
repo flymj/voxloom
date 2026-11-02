@@ -3,7 +3,7 @@ import { writeSettings } from "../src/config/settings.ts";
 import { SkillLibrary } from "../src/skills/skill-library.ts";
 import { PluginRegistry } from "../src/plugins/registry.ts";
 import { writePluginPackage } from "./helpers/plugin-package.ts";
-import { removeBuiltinFixture } from "./helpers/plugin-builtins.ts";
+import { installBuiltinFixture, removeBuiltinFixture } from "./helpers/plugin-builtins.ts";
 // S1-C: agent_call end to end. Real in-process RuntimeHost + PersonalToolsService + real control store; only the model is scripted.
 // The fake model picks the agent_call.* tool from request.tool_schemas, one scripted step per tool result seen so far.
 import { afterEach, expect, test } from "bun:test";
@@ -16,6 +16,7 @@ import { PersonalControlError } from "../src/accounts/personal-tools/control-sto
 import { buildTeamSnapshot } from "../src/accounts/personal-tools/team-snapshot.ts";
 import type { AgentTeam } from "../src/domain.ts";
 import { AgentCallCoordinator } from "../src/accounts/personal-tools/agent-calls.ts";
+import { updateAgentConfig } from "../src/accounts/personal-tools/self-config.ts";
 import { PersonalControlStore } from "../src/accounts/personal-tools/control-store.ts";
 import { personalTaskSchema, type PersonalTaskView } from "../src/accounts/personal-tools/http-contract.ts";
 import { PersonalToolsService } from "../src/accounts/personal-tools/service.ts";
@@ -74,7 +75,8 @@ async function fixture() {
   const hold: Partial<Record<Name, number | "block">> = {};
   const released = new Set<Name>();
   const requests = new Map<Name, llmGateway.ModelRequest[]>();
-  const callable = { excluded: new Set<Name>() };
+  const callable = { excluded: new Set<Name>(), entryOnly: new Set<Name>() };
+  const owners = Object.fromEntries(NAMES.map(name => [name, USER])) as Record<Name, string>;
   const gateway: llmGateway.ModelGateway = {
     async *astream(request) {
       const text = JSON.stringify(request.messages);
@@ -113,7 +115,11 @@ async function fixture() {
   const prepared: Array<any> = [];
   const service = new PersonalToolsService({
     platformRoot: root, isUserEnabled: () => true, callLimits: () => callLimits,
-    resolveAgent: () => ({ revision: 1, catalogRevision: 1, actionIds: ["dws.doc.search"] }),
+    resolveAgent: (userId, ref) => {
+      const name = NAMES.find(name => agents[name].agentId === ref.agentId && owners[name] === ref.ownerAccountId);
+      if (!name || (userId !== owners[name] && callable.entryOnly.has(name))) return null;
+      return { revision: 1, catalogRevision: 1, actionIds: ["dws.doc.search"] };
+    },
     resolveTeam: (_userId, agent, ref) => {
       if (ref !== undefined) {
         const team = registry.getTeam(ref.teamId);
@@ -126,7 +132,7 @@ async function fixture() {
     },
     collaborationLink: id => `https://vox.example/#tasks/${id}/collab`,
     agentCalls: { callableAgents: (_userId, parent) => narrowCallables(NAMES.filter(n => !callable.excluded.has(n)).map(n => ({
-      ownerAccountId: USER, agentId: agents[n].agentId, revision: agents[n].revision, name: n, summary: `${n} agent`, maxTaskRuntimeSeconds: 300 })),
+      ownerAccountId: owners[n], agentId: agents[n].agentId, revision: agents[n].revision, name: n, summary: `${n} agent`, maxTaskRuntimeSeconds: 300 })),
       { ref: parent.agent, team: parent.team, role: parent.role }) },
     execution: {
       paths,
@@ -166,7 +172,7 @@ async function fixture() {
   const makeTeam = (coordinator: Name, members: Name[], policy: Record<string, unknown> = {}, extra: Record<string, unknown> = {}) => registry.createTeam({
     name: "PM 团队", coordinator: { ownerAccountId: USER, agentId: agents[coordinator].agentId }, policy,
     members: members.map(n => ({ ref: { ownerAccountId: USER, agentId: agents[n].agentId }, role: `角色${n}`, brief: `职责${n}`, whenToCall: `何时${n}`, expectedOutputs: `产出${n}` })), ...extra } as never);
-  return { root, registry, paths, prepared, service, side, agents, callLimits, makeTeam, scripts, finals, hold, released, callable, requests, start, until, untilCall, results, calls };
+  return { root, registry, paths, prepared, service, side, agents, owners, callLimits, makeTeam, scripts, finals, hold, released, callable, requests, start, until, untilCall, results, calls };
 }
 
 const target = (f: Awaited<ReturnType<typeof fixture>>, name: Name) => ({ agent_id: f.agents[name].agentId, owner_account_id: USER });
@@ -197,6 +203,46 @@ test("1+10 A calls B: A continues with B-RESULT, call completed, B is an agent-s
   expect(aDetail.collaboration?.children[0]).toMatchObject({ childRequestId: bId, state: "completed", targetAgentId: f.agents.BETA.agentId, depth: 1 });
   expect(b.collaboration?.parent).toMatchObject({ parentRequestId: aId, callId: call!.callId, callerAgentId: f.agents.ALPHA.agentId });
   expect(b.collaboration?.children).toEqual([]);
+}, 60_000);
+
+for (const publisherB of [USER, "33333333-3333-4333-8333-333333333333"]) test(`a shared published Agent calls an independently authorized entry (owned=${publisherB === USER})`, async () => {
+  const f = await fixture();
+  f.owners.ALPHA = PLATFORM_OWNER_ACCOUNT_ID; f.owners.BETA = publisherB;
+  f.callable.entryOnly.add("BETA");
+  installBuiltinFixture(f.side, PLATFORM_OWNER_ACCOUNT_ID, "dws");
+  const claim = f.side.claimProvider(PLATFORM_OWNER_ACCOUNT_ID, "dws", "auth");
+  const attempt = randomUUID(), candidate = f.side.beginCandidate(claim, attempt);
+  f.side.activateCandidate(claim, attempt, candidate.generation, { subjectId: "publisher", organizationId: "org", displayName: "Publisher" }, [{ id: "dws", ready: true, reason: null }]);
+  f.side.releaseClaim(claim);
+  const aEntry = await f.service.publishMcpEntry(PLATFORM_OWNER_ACCOUNT_ID, {
+    agentId: f.agents.ALPHA.agentId, agentRevision: 1, audience: "registered", capabilities: { plugins: [{ pluginId: "dws", level: "read" }], mcp: [] },
+  });
+  const bEntry = await f.service.publishMcpEntry(publisherB, {
+    agentId: f.agents.BETA.agentId, agentRevision: 1, audience: "registered", capabilities: { plugins: [], mcp: [] },
+  });
+  f.scripts.ALPHA = [{ tool: "call", args: { target: { owner_account_id: publisherB, agent_id: f.agents.BETA.agentId }, message: REQ } }];
+  f.finals.BETA = "B-SHARED-RESULT";
+  const parent = await f.service.createMcpEntryTask(USER, aEntry, {
+    agent: { ownerAccountId: PLATFORM_OWNER_ACCOUNT_ID, agentId: f.agents.ALPHA.agentId, revision: 1 }, input: "Delegate this review", idempotencyKey: randomUUID(),
+  });
+  const done = await f.until(parent.request.requestId, view => ["completed", "failed"].includes(view.status));
+  expect(done.status).toBe("completed");
+  expect(f.results("ALPHA").join("\n")).toContain("B-SHARED-RESULT");
+  const child = f.calls(parent.request.requestId)[0]!;
+  expect(child.state).toBe("completed");
+  const childView = await f.service.task(USER, child.childRequestId!);
+  expect(childView.request.userId).toBe(USER);
+  expect(childView.request.agent.ownerAccountId).toBe(publisherB);
+  expect(childView.request.source.provider).toBe("agent");
+  expect(childView.request.source.mcpEntry?.entryId).toBe(bEntry.entryId);
+  expect(childView.request.policy.actionIds).toEqual([]);
+  await expect(f.service.task(PLATFORM_OWNER_ACCOUNT_ID, child.childRequestId!)).rejects.toMatchObject({ code: "NOT_FOUND" });
+  if (publisherB !== USER) await expect(f.service.task(publisherB, child.childRequestId!)).rejects.toMatchObject({ code: "NOT_FOUND" });
+  let writes = 0;
+  await expect(updateAgentConfig({ request: childView.request, userId: USER, args: { expected_revision: 1, patch: { instructions: "Changed" } },
+    resolveModel: () => {}, updateAgent: async () => { writes++; return { status: 200, body: { revision: 2 } }; },
+  })).rejects.toMatchObject({ code: "self_delegated_run" });
+  expect(writes).toBe(0);
 }, 60_000);
 
 test("2 replaying the same tool call id starts one child; a different id with the same text starts a second", async () => {

@@ -6,19 +6,23 @@ import { join } from "node:path";
 import { applyTenantProvisions, type ProvisionRuntimeConfig } from "../src/accounts/provision-applier.ts";
 import {
   distributeProvisions,
+  effectiveDefaultModel,
   mutateProvisionsRoot,
   presentProvisions,
   provisionsDigest,
   readProvisionsRoot,
   readProvisionsStateRoot,
   readSharedProvisionsRoot,
+  resolveDefaultModel,
   sharedProviderView,
   withChannelProvision,
+  withDefaultModel,
   withProviderProvision,
   withoutChannelProvision,
   withoutProviderProvision,
   writeProvisionsRoot,
   writeProvisionsStateRoot,
+  type ProviderProvisionInput,
   type VoxLoomProvisions,
 } from "../src/config/provisions.ts";
 import { resolvePaths } from "../src/config/paths.ts";
@@ -79,6 +83,18 @@ const provider = {
   sharedModels: ["gpt-4o"],
 };
 const proxy = { url: "http://127.0.0.1:9", token: "proxy-token" };
+
+function sharedProvider(providerId: string, models: string[], sharedModels = models): ProviderProvisionInput {
+  return {
+    providerId,
+    label: providerId,
+    baseUrl: "https://api.example/v1",
+    apiKey: "sk-shared",
+    apiFormat: "openai",
+    models,
+    sharedModels,
+  };
+}
 const channel = {
   key: "shared-bot",
   displayName: "共享机器人",
@@ -1011,4 +1027,148 @@ test("mutateProvisionsRoot takes over a stale lock left by a crashed writer", as
   expect(result.status).toBe(200);
   expect(readProvisionsRoot(platform.root).revision).toBe(2);
   expect(existsSync(lockPath)).toBe(false);
+});
+
+test("default model provisions round-trip, validate shared membership and bump the revision", () => {
+  const platform = fixture();
+  let payload = withProviderProvision(readProvisionsRoot(platform.root), provider);
+  payload = withDefaultModel(payload, { providerId: "shared-openai", model: "gpt-4o" });
+  expect(payload.revision).toBe(3);
+  expect(payload.defaultModel).toEqual({ providerId: "shared-openai", model: "gpt-4o" });
+  expect(presentProvisions(payload).defaultModel).toEqual({ providerId: "shared-openai", model: "gpt-4o" });
+  writeProvisionsRoot(platform.root, payload);
+  expect(readProvisionsRoot(platform.root).defaultModel).toEqual({ providerId: "shared-openai", model: "gpt-4o" });
+
+  const cleared = withDefaultModel(payload, null);
+  expect(cleared.revision).toBe(4);
+  expect(cleared.defaultModel).toBeNull();
+  expect(() => withDefaultModel(payload, { providerId: "shared-openai", model: "ghost" })).toThrow("not shared");
+  expect(() => withDefaultModel(payload, { providerId: "ghost", model: "gpt-4o" })).toThrow("not found");
+
+  // Revoking the share also clears a default that pointed at the revoked model.
+  const revoked = withProviderProvision(payload, { ...provider, sharedModels: [] });
+  expect(revoked.defaultModel).toBeNull();
+  expect(effectiveDefaultModel(revoked)).toBeNull();
+});
+
+test("distribute carries only a still-shared default model", () => {
+  const platform = fixture();
+  const tenant = fixture();
+  let payload = withProviderProvision(readProvisionsRoot(platform.root), provider);
+  payload = withDefaultModel(payload, { providerId: "shared-openai", model: "gpt-4o" });
+  writeProvisionsRoot(platform.root, payload);
+  expect(distributeProvisions(platform.root, tenant.root).defaultModel).toEqual({
+    providerId: "shared-openai",
+    model: "gpt-4o",
+  });
+  expect(readSharedProvisionsRoot(tenant.root).defaultModel).toEqual({
+    providerId: "shared-openai",
+    model: "gpt-4o",
+  });
+
+  // Narrowing the share drops the configured default from the tenant view.
+  writeProvisionsRoot(platform.root, withProviderProvision(readProvisionsRoot(platform.root), {
+    ...provider, models: ["gpt-4o", "gpt-4o-mini"], sharedModels: ["gpt-4o-mini"],
+  }));
+  expect(distributeProvisions(platform.root, tenant.root).defaultModel).toBeNull();
+});
+
+test("default model resolution uses only the configured shared default and skips revoked shares", () => {
+  const platform = fixture();
+  let payload = withProviderProvision(readProvisionsRoot(platform.root), sharedProvider("first", ["a"]));
+  payload = withProviderProvision(payload, sharedProvider("second", ["b", "c"]));
+  payload = withDefaultModel(payload, { providerId: "first", model: "a" });
+  writeProvisionsRoot(platform.root, payload);
+  const catalog = {
+    "first:a": { provider: "first", model: "a" },
+    "second:b": { provider: "second", model: "b" },
+    "second:c": { provider: "second", model: "c" },
+  };
+  expect(resolveDefaultModel(platform.root, catalog)).toMatchObject({ modelId: "first:a", providerId: "first", model: "a" });
+
+  // A revoked share is never replaced by another provider: insertion order is not a selection algorithm.
+  const revokedFirst = withProviderProvision(payload, sharedProvider("first", ["a"], []));
+  writeProvisionsRoot(platform.root, { ...revokedFirst, defaultModel: { providerId: "first", model: "a" } });
+  expect(effectiveDefaultModel(revokedFirst)).toBeNull();
+  expect(resolveDefaultModel(platform.root, catalog)).toBeNull();
+
+  // Shared providers without a configured default do not create one implicitly.
+  const unconfigured = withProviderProvision(readProvisionsRoot(platform.root), sharedProvider("second", ["b", "c"]));
+  writeProvisionsRoot(platform.root, unconfigured);
+  expect(effectiveDefaultModel(unconfigured)).toBeNull();
+  expect(resolveDefaultModel(platform.root, catalog)).toBeNull();
+
+  // A shared model that the runtime catalog does not carry is unavailable, not guessed.
+  const missing = withProviderProvision(readProvisionsRoot(platform.root), sharedProvider("only", ["missing"]));
+  writeProvisionsRoot(platform.root, withDefaultModel(missing, { providerId: "only", model: "missing" }));
+  expect(resolveDefaultModel(platform.root, catalog)).toBeNull();
+});
+
+test("default resolution obeys the managed provider and model mapping instead of colliding private entries", () => {
+  const platform = fixture();
+  writeProvisionsRoot(platform.root, withDefaultModel(withProviderProvision(readProvisionsRoot(platform.root), provider), {
+    providerId: provider.providerId, model: "gpt-4o",
+  }));
+  writeProvisionsStateRoot(platform.root, {
+    digest: "fixture", appliedAt: "fixture", errors: [], channels: {},
+    providers: { [provider.providerId]: {
+      digest: "fixture", models: ["gpt-4o"], runtimeProviderId: "voxloom-shared-alias", modelIds: { "gpt-4o": "managed-model" },
+    } },
+  });
+  const catalog = {
+    "private-model": { provider: provider.providerId, upstream_model: "gpt-4o" },
+    "unmanaged-duplicate": { provider: "voxloom-shared-alias", upstream_model: "gpt-4o" },
+    "managed-model": { provider: "voxloom-shared-alias", upstream_model: "gpt-4o" },
+  };
+  expect(resolveDefaultModel(platform.root, catalog)?.modelId).toBe("managed-model");
+  const { "managed-model": _removed, ...withoutManaged } = catalog;
+  expect(resolveDefaultModel(platform.root, withoutManaged)).toBeNull();
+  expect(resolveDefaultModel(platform.root, { ...catalog, "managed-model": { provider: "private", upstream_model: "gpt-4o" } })).toBeNull();
+});
+
+test("a distributed default without applied state never selects a colliding private model", () => {
+  const platform = fixture(), tenant = fixture();
+  writeProvisionsRoot(platform.root, withDefaultModel(withProviderProvision(readProvisionsRoot(platform.root), provider), {
+    providerId: provider.providerId, model: "gpt-4o",
+  }));
+  distributeProvisions(platform.root, tenant.root);
+  expect(resolveDefaultModel(tenant.root, { private: { provider: provider.providerId, model: "gpt-4o" } })).toBeNull();
+});
+
+test("default resolution refuses unreadable managed state instead of falling back to a private provider", () => {
+  const platform = fixture();
+  writeProvisionsRoot(platform.root, withDefaultModel(withProviderProvision(readProvisionsRoot(platform.root), provider), {
+    providerId: provider.providerId, model: "gpt-4o",
+  }));
+  writeProvisionsStateRoot(platform.root, { digest: "fixture", appliedAt: "fixture", errors: [], channels: {}, providers: {} });
+  writeFileSync(join(platform.root, "provisions-state.json"), "broken");
+  expect(resolveDefaultModel(platform.root, { "private-model": { provider: provider.providerId, model: "gpt-4o" } })).toBeNull();
+});
+
+test("provisions CLI sets and clears the default shared model", async () => {
+  const platform = fixture();
+  const added = await runCli([
+    "--data-dir", platform.root, "provisions", "add-provider",
+    "--provider", "shared-openai", "--label", "Shared OpenAI",
+    "--base-url", "https://api.example/v1", "--api-key", "sk-shared",
+    "--models", "gpt-4o,gpt-4o-mini", "--json",
+  ]);
+  expect(added.code).toBe(0);
+  const set = await runCli([
+    "--data-dir", platform.root, "provisions", "set-default-model",
+    "--provider", "shared-openai", "--model", "gpt-4o", "--json",
+  ]);
+  expect(set.code).toBe(0);
+  expect(JSON.parse(set.stdout)).toMatchObject({ defaultModel: { providerId: "shared-openai", model: "gpt-4o" } });
+  const invalid = await runCli([
+    "--data-dir", platform.root, "provisions", "set-default-model",
+    "--provider", "shared-openai", "--model", "ghost",
+  ]);
+  expect(invalid.code).toBe(2);
+  expect(invalid.stderr).toContain("not shared");
+  const cleared = await runCli([
+    "--data-dir", platform.root, "provisions", "clear-default-model", "--json",
+  ]);
+  expect(cleared.code).toBe(0);
+  expect(JSON.parse(cleared.stdout).defaultModel).toBeNull();
 });

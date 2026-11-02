@@ -196,6 +196,8 @@ const mcpServerSchema = z
     secretHeaderNames: mcpSecretHeaderNamesSchema.optional(),
     timeoutMs: z.number().int().min(1_000).max(300_000).default(DEFAULT_MCP_TIMEOUT_MS),
     readOnly: z.boolean().default(true),
+    /** The owner explicitly allowed a private/loopback endpoint; every request still refuses link-local answers. */
+    allowPrivate: z.boolean().optional(),
     tools: z
       .object({
         allow: mcpToolPatternsSchema.optional(),

@@ -705,8 +705,10 @@ test("shared group identity never mounts the sharer's personal knowledge, MCP or
   expect(run.plugins).toBeUndefined();
   expect(run.nativeCliGuidance).toBeUndefined();
   expect(run.input.knowloomKbs).toEqual([]);
-  expect(run.agents).toBeUndefined();
+  expect(run.agents).toBeDefined();
   const context = { signal: new AbortController().signal, deadlineAt: null };
+  // Shared plugin credentials do not grant another Agent, but they no longer remove the delegation tool itself.
+  expect(await run.agents!.invoke("list", {}, { ...context, toolCallId: randomUUID() })).toMatchObject({ targets: [] });
   const created = await run.self!.invoke("schedule_create", { message: "shared-scope reminder", schedule: { kind: "daily", time: "15:00", timezone: "Asia/Shanghai" } }, context);
   expect(w.service.schedules().get(X, String(created.schedule_id))).toMatchObject({ userId: X, ownerAccountId: X, agentId: w.agent.agentId });
   expect(await run.self!.invoke("schedule_list", {}, context)).toMatchObject({ schedules: [{ schedule_id: created.schedule_id }] });

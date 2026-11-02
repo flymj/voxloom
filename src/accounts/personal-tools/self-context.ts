@@ -7,7 +7,7 @@ import type { SelfDescribeResult, SelfErrorCode } from "./self-protocol.ts";
 import type { ConnectedAccountAwareness } from "./account-awareness.ts";
 import { DINGTALK_MESSAGE_OPERATIONS } from './dingtalk-message-protocol.ts';
 
-export type SelfSourceProvider = "web" | "dingtalk" | "workbench" | "routine" | "agent" | "a2a" | "digital_twin";
+export type SelfSourceProvider = "web" | "dingtalk" | "workbench" | "routine" | "agent" | "a2a" | "digital_twin" | "mcp";
 export interface SelfOperationStatus { op: string; available: boolean; code: SelfErrorCode | null }
 
 /** Every operation the model may be told about; later slices implement them and add to IMPLEMENTED_SELF_OPERATIONS. */
@@ -82,7 +82,7 @@ const REASONS: Partial<Record<SelfErrorCode, string>> = {
   self_schedule_forbidden: "只有本群当前共享身份的所有者才能管理群投递计划",
   self_schedule_not_found: "未找到你的定时任务，可能已删除",
 };
-const SOURCE_LABEL: Record<SelfSourceProvider, string> = { web: "web 任务页", dingtalk: "钉钉会话", workbench: "工作台会话", routine: "定时任务", agent: "另一个 Agent 的调用", a2a: "外部 A2A 调用方", digital_twin: "个人数字分身群会话" };
+const SOURCE_LABEL: Record<SelfSourceProvider, string> = { web: "web 任务页", dingtalk: "钉钉会话", workbench: "工作台会话", routine: "定时任务", agent: "另一个 Agent 的调用", a2a: "外部 A2A 调用方", digital_twin: "个人数字分身群会话", mcp: "远程 MCP 发布入口" };
 const SOURCE_RETURN: Record<SelfSourceProvider, string> = {
   web: "过程与最终结果由系统自动回到该任务页。",
   dingtalk: "过程与最终结果由系统自动回到发起任务的钉钉会话。",
@@ -91,6 +91,7 @@ const SOURCE_RETURN: Record<SelfSourceProvider, string> = {
   agent: "结果由系统自动回到调用方 Agent。",
   a2a: "结果经 A2A 返回给外部调用方。",
   digital_twin: "默认普通结果仍回原群。可按 identity 或 prompt 选择观察而不群发：此时最终输出仅 NO_REPLY，不能附加正文或代码围栏；系统记录完成但不创建群发送草稿。给 owner 私信与是否回复群独立。",
+  mcp: "结果只返回当前调用者的任务，不进入发布者历史。",
 };
 
 export function describeSelf(input: SelfContextInput): SelfDescribeResult {

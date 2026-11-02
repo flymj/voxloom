@@ -38,6 +38,8 @@ import { WORKBENCH_SENDER_ID } from "../src/channels/workbench/model.ts";
 import type { ChannelEvent } from "../src/domain.ts";
 import type { ExecutorLinkServer } from "../src/executor/link-server.ts";
 import { makeDispatchFixture } from "./helpers/dispatch-fixture.ts";
+import { McpInboundHttp } from "../src/mcp/inbound/http.ts";
+import { executeInboundTool } from "../src/mcp/inbound/execute.ts";
 
 const U1 = "11111111-1111-4111-8111-111111111111", U2 = "22222222-2222-4222-8222-222222222222", U3 = "33333333-3333-4333-8333-333333333333";
 const SECRET = "channel-e2e-secret-0123456789abcdef";
@@ -698,6 +700,66 @@ describe("streamed answers in the workbench conversation (real executor child, r
   }, 240_000);
 });
 
+
+test("published MCP Agent autonomously starts, waits and completes across real executor cycles", async () => {
+  let reads = 0, writes = 0, checks = 0;
+  const external = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(request) {
+    const path = new URL(request.url).pathname;
+    if (path === "/issue") { reads++; return Response.json({ iid: 7, text: "unchanged issue" }); }
+    if (request.method === "POST" && path === "/comment") { writes++; return Response.json({ id: 42 }); }
+    if (path === "/comment/42") { checks++; return Response.json({ id: 42, body: "processed" }); }
+    return new Response("missing", { status: 404 });
+  } });
+  cleanups.push(() => external.stop(true));
+  const h = await harness({}, { loop: { url: `http://127.0.0.1:${external.port}` } });
+  const entry = await h.service.publishMcpEntry(U1, {
+    agentId: h.agent.agentId, agentRevision: h.agent.revision, audience: "registered", capabilities: { plugins: [], mcp: [] },
+  });
+  const http = new McpInboundHttp({
+    authenticate: () => ({ ok: true, principal: { userId: U2, displayName: "caller", preset: "usage" } }),
+    execute: (principal, name, args) => executeInboundTool(name, args, {
+      principal, service: h.service, agents: { list: () => [], get: () => null },
+    }),
+  });
+  const response = await http.handle(new Request("http://127.0.0.1/api/mcp/v1", {
+    method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "submit_task", arguments: {
+      agent: `${U1}/${h.agent.agentId}`, input: "持续跟进 LOOP-REAL issue", idempotencyKey: randomUUID(),
+    } } }),
+  }));
+  const rpc = await response!.json() as { result: { isError?: boolean; content: Array<{ text: string }> } };
+  expect(rpc.result.isError).not.toBe(true);
+  const submitted = JSON.parse(rpc.result.content[0]!.text) as { taskId: string };
+  await h.settle(() => {
+    if (h.upstream.log.loopErrors.length) throw new Error(h.upstream.log.loopErrors.join("\n"));
+    return h.service.loops().byCycleRequest(submitted.taskId)?.status === "waiting";
+  }, 60_000);
+  const waiting = h.service.loops().byCycleRequest(submitted.taskId)!;
+  expect(reads).toBe(1); expect(writes).toBe(0);
+  expect(waiting.checkpoint).toContain("read before writing");
+  expect((await h.service.task(U2, submitted.taskId)).request.source.mcpEntry?.entryId).toBe(entry.entryId);
+  await expect(h.service.task(U1, submitted.taskId)).rejects.toMatchObject({ code: "NOT_FOUND" });
+  const scheduler = new LoopScheduler(h.service.loops(), {
+    authorize: async loop => h.service.personalLoopAuthorized(loop), admit: loop => h.service.admitPersonalLoopCycle(loop),
+  });
+  expect(await scheduler.tick(waiting.nextWakeAt!)).toBe(true);
+  await h.settle(() => {
+    if (h.upstream.log.loopErrors.length) throw new Error(h.upstream.log.loopErrors.join("\n"));
+    const state = h.service.loops().get(waiting.loopId);
+    if (state?.status === "blocked" || state?.status === "paused") throw new Error(`loop ${state.status}: ${state.lastError}`);
+    return state?.status === "completed";
+  }, 60_000).catch(async error => {
+    const tasks = await h.service.tasks(U2, 20);
+    const traces = await Promise.all(tasks.map(task => h.service.trace(U2, task.request.requestId, { after: 0, limit: 100 })));
+    throw new Error(`${String(error)}; traces=${JSON.stringify(traces)}`);
+  });
+  expect(reads).toBe(2); expect(writes).toBe(1); expect(checks).toBe(1);
+  expect(h.service.loops().get(waiting.loopId)?.summary).toContain("已读取两轮");
+  const tasks = await h.service.tasks(U2, 20);
+  expect(tasks).toHaveLength(2);
+  expect(tasks.every(task => task.request.agent.ownerAccountId === U1 && task.request.source.mcpEntry?.entryId === entry.entryId)).toBe(true);
+  expect(h.upstream.log.requests.some(text => text.includes("read before writing"))).toBe(true);
+}, 150_000);
 
 test("continuous Agent uses the production executor to read, wait, read unchanged state, write and complete", async () => {
   let reads = 0, writes = 0, checks = 0;

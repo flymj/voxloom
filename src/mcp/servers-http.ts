@@ -6,6 +6,7 @@ import { accountJson, AccountHttpError, readAccountJson } from "../accounts/http
 import type { VoxLoomPaths } from "../config/paths.ts";
 import { parseMcpServerConfig, readSettings } from "../config/settings.ts";
 import { mcpLevelRank, type McpToolLevel } from "./servers.ts";
+import { checkMcpEndpoint, type McpEndpointDecision } from "./endpoint-policy.ts";
 import type { CredentialStore } from "../secrets/credential-store.ts";
 import { McpError } from "./client.ts";
 import {
@@ -54,6 +55,8 @@ export interface McpHttpContext {
   principal: string;
   service?: McpServiceOptions | undefined;
   now?: (() => number) | undefined;
+  /** Test seam for the endpoint policy; defaults to the system resolver. */
+  resolveHost?: ((hostname: string) => Promise<string[]>) | undefined;
 }
 
 const authSchema = z.discriminatedUnion("kind", [
@@ -104,6 +107,8 @@ const draftBodySchema = z.object({
   tools: putBodySchema.shape.tools,
   bearer: z.string().max(8_192).optional(),
   secretHeaders: secretHeadersSchema.optional(),
+  /** `private` acknowledges a private/loopback endpoint, exactly like the CLI `--ack private`. */
+  acknowledged: z.array(z.string().max(500)).max(200).default([]),
 }).strict();
 const credentialBodySchema = z.union([
   z.object({ bearer: z.string().max(8_192) }).strict(),
@@ -215,6 +220,23 @@ export function createMcpHttpHandler(ctx: McpHttpContext): (request: Request) =>
     for (let n = 2; ; n += 1) if (!taken.has(`${base}-${n}`)) return `${base}-${n}`;
   }
 
+  /** Refuse an endpoint before any credential is attached or a probe is made. Shared by draft and save. */
+  async function endpointRefusal(urlText: string, acknowledged: readonly string[]): Promise<Response | null> {
+    let url: URL;
+    try { url = new URL(urlText); } catch { return fail(400, "invalid_request", "MCP server URL is invalid."); }
+    const decision: McpEndpointDecision = await checkMcpEndpoint(url, {
+      allowPrivate: acknowledged.includes("private"),
+      ...(ctx.resolveHost === undefined ? {} : { resolve: ctx.resolveHost }),
+    });
+    if (decision === "ok") return null;
+    if (decision === "link_local") return fail(400, "link_local_endpoint", "Link-local and metadata MCP hosts are not allowed.");
+    if (decision === "private") return fail(409, "confirmation_required", "Private or loopback MCP hosts need explicit confirmation.", { changes: ["private"] });
+    if (decision === "resolve") return fail(400, "invalid_request", "The MCP server host could not be resolved.");
+    if (decision === "credentials") return fail(400, "invalid_request", "The MCP server URL must not contain credentials.");
+    if (decision === "scheme") return fail(400, "invalid_request", "MCP servers require https, or http only for an acknowledged private/loopback endpoint.");
+    return fail(400, "invalid_request", "The MCP server host is invalid.");
+  }
+
   async function testDraft(request: Request): Promise<Response> {
     const raw = await readAccountJson(request);
     if (typeof raw === "object" && raw !== null && (raw as { auth?: { kind?: unknown } }).auth?.kind === "oauth") {
@@ -222,6 +244,8 @@ export function createMcpHttpHandler(ctx: McpHttpContext): (request: Request) =>
     }
     const body = draftBodySchema.parse(raw);
     if (body.bearer !== undefined && body.auth.kind !== "bearer") throw new McpServerError("invalid_request", "A bearer token only applies to bearer authentication.");
+    const refused = await endpointRefusal(body.url, body.acknowledged);
+    if (refused !== null) return refused;
     const draftSecretNames = Object.keys(body.secretHeaders ?? {});
     const suggestedId = suggestId(body);
     const config = parseMcpServerConfig({
@@ -230,6 +254,7 @@ export function createMcpHttpHandler(ctx: McpHttpContext): (request: Request) =>
       ...(draftSecretNames.length === 0 ? {} : { secretHeaderNames: draftSecretNames }),
       ...(body.timeoutMs === undefined ? {} : { timeoutMs: body.timeoutMs }),
       readOnly: body.readOnly, ...(body.tools === undefined ? {} : { tools: body.tools }),
+      ...(body.acknowledged.includes("private") ? { allowPrivate: true } : {}),
       createdAt: new Date(now()).toISOString(),
     });
     const probed = await probeMcpDraft(config, body.bearer, ctx.service ?? {}, body.secretHeaders);
@@ -280,6 +305,8 @@ export function createMcpHttpHandler(ctx: McpHttpContext): (request: Request) =>
 
   async function put(request: Request, serverId: string): Promise<Response> {
     const body = putBodySchema.parse(await readAccountJson(request));
+    const refused = await endpointRefusal(body.url, body.acknowledged);
+    if (refused !== null) return refused;
     const all = readSettings(ctx.paths).mcpServers;
     const stored = all.find((item) => item.serverId === serverId);
     if (stored?.profile === "knowloom") return fail(409, "already_exists", "This id is used by a knowledge source.");
@@ -312,6 +339,8 @@ export function createMcpHttpHandler(ctx: McpHttpContext): (request: Request) =>
       bearerToken: body.bearer,
       secretHeaders: body.secretHeaders,
       secretHeaderNames: body.secretHeaderNames,
+      // The human acknowledgement is what authorizes an ongoing private endpoint; keep it on later edits.
+      ...(body.acknowledged.includes("private") || stored?.allowPrivate === true ? { allowPrivate: true } : {}),
     };
     if (stored === undefined) {
       const created = addMcpServer(ctx.paths, ctx.credentials, { ...common, headers: body.headers });

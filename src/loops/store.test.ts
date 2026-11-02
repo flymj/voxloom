@@ -60,6 +60,20 @@ test("wake while running is coalesced and the next cycle gets each human follow-
   expect(store.takeSteering(loop.loopId,cycle.generation)).toEqual([{messageId:"m",text:"Investigate CI"}]);
 });
 
+test("acknowledging a cycle only consumes the steering it actually received", () => {
+  const db = new Database(":memory:");
+  const store = new LoopStore(db);
+  const loop = store.start({ conversationKey: "c", agentId: "a", goal: "g", source: {}, sessionKey: "s", requestId: "r", now: 0 });
+  store.steer(loop.loopId, "first", "Read CI", 1);
+  const delivered = store.pendingSteering(loop.loopId);
+  store.steer(loop.loopId, "later", "Also read tests", 2);
+  store.complete(loop.loopId, 1, "done", 3);
+  store.settle(loop.loopId, 1, "r", 4);
+  store.acknowledgeSteering(loop.loopId, 1, delivered.map(item => item.messageId));
+  expect(store.pendingSteering(loop.loopId)).toEqual([{ messageId: "later", text: "Also read tests" }]);
+  db.close();
+});
+
 test("explicit human creation reserves a queued loop and its first cycle exactly once",()=>{
   const store=new LoopStore(new Database(":memory:"));
   const loop=store.createQueued({conversationKey:"c",agentId:"a",goal:"watch",source:{intakeId:"human"},sessionKey:"s",now:0});

@@ -9,7 +9,7 @@ export const statusOptions: ReadonlyArray<{ value: TaskStatusFilter; label: stri
 ];
 /** The server filter that fetches a status: failed tasks come out of the unfiltered window. */
 export const serverFilter = (status: TaskStatusFilter): "all" | "attention" | "running" | "done" => status === "failed" ? "all" : status;
-export const sources = { web: "网页", dingtalk: "钉钉", workbench: "工作台", routine: "定时任务", agent: "Agent 调用", a2a: "A2A 调用", digital_twin: "数字分身" } as const;
+export const sources = { web: "网页", mcp: "Aerie / MCP", dingtalk: "钉钉", workbench: "工作台", routine: "定时任务", agent: "Agent 调用", a2a: "A2A 调用", digital_twin: "数字分身" } as const;
 
 /** Client-side search over the loaded list: title and request text. */
 export function matchesQuery(task: TaskView, query: string): boolean {

@@ -136,10 +136,18 @@ export function unavailableCapabilities(expected: readonly string[], reason: str
 export function validateAdmission(value: unknown, options: { allowEmptyPolicy?: boolean } = {}) {
   const hasTeam = value !== null && typeof value === "object" && Object.hasOwn(value, "team");
   const obj = fields(value, hasTeam ? ["source", "agent", "input", "policy", "idempotencyKey", "team"] : ["source", "agent", "input", "policy", "idempotencyKey"]);
-  const src = fields(obj.source, ["provider", "connectionScope", "conversationId", "messageId"]);
-  if (src.provider !== "web" && src.provider !== "dingtalk" && src.provider !== "workbench" && src.provider !== "routine" && src.provider !== "agent" && src.provider !== "a2a" && src.provider !== "digital_twin") fail("INVALID_INPUT");
+  const hasEntry = obj.source !== null && typeof obj.source === "object" && Object.hasOwn(obj.source, "mcpEntry");
+  const src = fields(obj.source, hasEntry ? ["provider", "connectionScope", "conversationId", "messageId", "mcpEntry"] : ["provider", "connectionScope", "conversationId", "messageId"]);
+  if (src.provider !== "web" && src.provider !== "dingtalk" && src.provider !== "workbench" && src.provider !== "routine" && src.provider !== "agent" && src.provider !== "a2a" && src.provider !== "digital_twin" && src.provider !== "mcp") fail("INVALID_INPUT");
+  let mcpEntry: PersonalRequestSource["mcpEntry"];
+  if (hasEntry) {
+    const entry = fields(src.mcpEntry, ["entryId", "ownerAccountId", "agentId", "revision", "fingerprint"]);
+    if (src.provider !== "mcp" && src.provider !== "agent") fail("INVALID_INPUT");
+    mcpEntry = { entryId: uuid(entry.entryId), ownerAccountId: uuid(entry.ownerAccountId), agentId: text(entry.agentId),
+      revision: integer(entry.revision, 1), fingerprint: /^[a-f0-9]{64}$/u.test(String(entry.fingerprint)) ? String(entry.fingerprint) : fail("INVALID_INPUT") };
+  }
   const source: PersonalRequestSource = { provider: src.provider, connectionScope: text(src.connectionScope, 512),
-    conversationId: text(src.conversationId), messageId: text(src.messageId) };
+    conversationId: text(src.conversationId), messageId: text(src.messageId), ...(mcpEntry === undefined ? {} : { mcpEntry }) };
   const ag = fields(obj.agent, ["ownerAccountId", "agentId", "revision"]);
   const agent: PersonalRequestAgent = { ownerAccountId: uuid(ag.ownerAccountId), agentId: text(ag.agentId), revision: integer(ag.revision) };
   const policyObj = fields(obj.policy, ["revision", "catalogRevision", "actionIds"]);

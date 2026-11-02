@@ -18,6 +18,12 @@ export interface CredentialValue {
   incarnation?: string;
 }
 
+/** One active personal identity per origin; cookie and MCP are replaced together. */
+export interface PersonalProfile {
+  cookie: string | null;
+  mcp: string | null;
+}
+
 interface CredentialDocument {
   schemaVersion: 1;
   values: Record<string, CredentialValue>;
@@ -229,11 +235,46 @@ function a2aRef(ref: string): string {
 }
 
 const CLI_SESSION_PREFIX = "cli-session:";
+const OPERATOR_SESSION_PREFIX = "operator-session:";
+const MCP_SESSION_PREFIX = "mcp-session:";
+const MCP_GUEST_PREFIX = "mcp-guest:";
+const MCP_GUEST_RECOVERY_PREFIX = "mcp-guest-recovery:";
+const MCP_GUEST_RECEIPT_PREFIX = "mcp-guest-receipt:";
 
 /** Key family for `voxloom my` sessions: one entry per canonical service origin. */
 function cliSessionRef(origin: string): string {
   if (origin.trim() === "" || origin.length > 512) throw new Error("cli session origin is invalid");
   return `${CLI_SESSION_PREFIX}${createHash("sha256").update(origin).digest("hex")}`;
+}
+
+/** Key family for `voxloom operator` sessions: separate from the cookie sessions, one entry per canonical origin. */
+function operatorSessionRef(origin: string): string {
+  if (origin.trim() === "" || origin.length > 512) throw new Error("operator session origin is invalid");
+  return `${OPERATOR_SESSION_PREFIX}${origin}`;
+}
+
+/** Key family for the personal MCP credential shared by the CLI and the local stdio bridge. */
+function mcpSessionRef(origin: string): string {
+  if (origin.trim() === "" || origin.length > 512) throw new Error("mcp session origin is invalid");
+  return `${MCP_SESSION_PREFIX}${origin}`;
+}
+
+/** Anonymous MCP task-session capability, separate from the personal credential family. */
+function mcpGuestRef(origin: string): string {
+  if (origin.trim() === "" || origin.length > 512) throw new Error("mcp guest origin is invalid");
+  return `${MCP_GUEST_PREFIX}${origin}`;
+}
+
+/** Portable guest recovery code, separate from the session capability so a replaced session does not lose it. */
+function mcpGuestRecoveryRef(origin: string): string {
+  if (origin.trim() === "" || origin.length > 512) throw new Error("mcp guest recovery origin is invalid");
+  return `${MCP_GUEST_RECOVERY_PREFIX}${origin}`;
+}
+
+/** One task-scoped receipt per origin/task; the task id already comes from the server, never from a URL. */
+function mcpGuestReceiptRef(origin: string, taskId: string): string {
+  if (origin.trim() === "" || origin.length > 512 || !/^[A-Za-z0-9._-]{1,128}$/u.test(taskId)) throw new Error("mcp guest receipt reference is invalid");
+  return `${MCP_GUEST_RECEIPT_PREFIX}${origin}:${taskId}`;
 }
 
 export class CredentialStore {
@@ -538,6 +579,203 @@ export class CredentialStore {
     return Object.entries(this.read().values)
       .filter(([key]) => key.startsWith(CLI_SESSION_PREFIX))
       .map(([, item]) => item.value);
+  }
+
+  /** `voxloom operator` session JSON (Bearer token) under `operator-session:<origin>`; returns the generation. */
+  putOperatorSession(origin: string, value: string): number {
+    const key = operatorSessionRef(origin);
+    if (value.trim() === "" || value.length > 16_384) throw new Error("operator session is invalid");
+    return withCredentialLock(this.path, () => {
+      const document = this.read();
+      const generation = (document.values[key]?.generation ?? 0) + 1;
+      document.values[key] = { value, generation };
+      this.writeDocument(document);
+      return generation;
+    });
+  }
+
+  getOperatorSession(origin: string): string | null {
+    return this.read().values[operatorSessionRef(origin)]?.value ?? null;
+  }
+
+  deleteOperatorSession(origin: string): void {
+    const key = operatorSessionRef(origin);
+    withCredentialLock(this.path, () => {
+      const document = this.read();
+      if (!(key in document.values)) return;
+      delete document.values[key];
+      this.writeDocument(document);
+    });
+  }
+
+  /** Raw JSON values of every stored operator session (callers parse and validate). */
+  listOperatorSessions(): string[] {
+    return Object.entries(this.read().values)
+      .filter(([key]) => key.startsWith(OPERATOR_SESSION_PREFIX))
+      .map(([, item]) => item.value);
+  }
+
+  /**
+   * Personal MCP credential JSON (token, optional account and expiry) under `mcp-session:<origin>`.
+   * Separate from chat and operator sessions so no face can consume another's credential.
+   */
+  putMcpSession(origin: string, value: string): number {
+    const key = mcpSessionRef(origin);
+    if (value.trim() === "" || value.length > 16_384) throw new Error("mcp session is invalid");
+    return withCredentialLock(this.path, () => {
+      const document = this.read();
+      const generation = (document.values[key]?.generation ?? 0) + 1;
+      document.values[key] = { value, generation };
+      this.writeDocument(document);
+      return generation;
+    });
+  }
+
+  getMcpSession(origin: string): string | null {
+    return this.read().values[mcpSessionRef(origin)]?.value ?? null;
+  }
+
+  deleteMcpSession(origin: string): void {
+    const key = mcpSessionRef(origin);
+    withCredentialLock(this.path, () => {
+      const document = this.read();
+      if (!(key in document.values)) return;
+      delete document.values[key];
+      this.writeDocument(document);
+    });
+  }
+
+  /** An anonymous MCP session capability is scoped to the service origin and is never a personal credential. */
+  putMcpGuestSession(origin: string, value: string): number {
+    const key = mcpGuestRef(origin);
+    if (!/^vgs_[0-9a-f]{64}$/u.test(value)) throw new Error("mcp guest session is invalid");
+    return withCredentialLock(this.path, () => {
+      const document = this.read();
+      const generation = (document.values[key]?.generation ?? 0) + 1;
+      document.values[key] = { value, generation };
+      this.writeDocument(document);
+      return generation;
+    });
+  }
+
+  getMcpGuestSession(origin: string): string | null {
+    return this.read().values[mcpGuestRef(origin)]?.value ?? null;
+  }
+
+  deleteMcpGuestSession(origin: string): void {
+    const key = mcpGuestRef(origin);
+    withCredentialLock(this.path, () => {
+      const document = this.read();
+      if (!(key in document.values)) return;
+      delete document.values[key];
+      this.writeDocument(document);
+    });
+  }
+
+  putMcpGuestRecovery(origin: string, value: string): number {
+    const key = mcpGuestRecoveryRef(origin);
+    if (!/^vgr_[0-9a-f]{64}$/u.test(value)) throw new Error("mcp guest recovery code is invalid");
+    return withCredentialLock(this.path, () => {
+      const document = this.read();
+      const generation = (document.values[key]?.generation ?? 0) + 1;
+      document.values[key] = { value, generation };
+      this.writeDocument(document);
+      return generation;
+    });
+  }
+
+  getMcpGuestRecovery(origin: string): string | null {
+    return this.read().values[mcpGuestRecoveryRef(origin)]?.value ?? null;
+  }
+
+  deleteMcpGuestRecovery(origin: string): void {
+    const key = mcpGuestRecoveryRef(origin);
+    withCredentialLock(this.path, () => {
+      const document = this.read();
+      if (!(key in document.values)) return;
+      delete document.values[key];
+      this.writeDocument(document);
+    });
+  }
+
+  putMcpGuestReceipt(origin: string, taskId: string, value: string): number {
+    const key = mcpGuestReceiptRef(origin, taskId);
+    if (!/^vtr_[0-9a-f]{64}$/u.test(value)) throw new Error("mcp guest receipt is invalid");
+    return withCredentialLock(this.path, () => {
+      const document = this.read();
+      const generation = (document.values[key]?.generation ?? 0) + 1;
+      document.values[key] = { value, generation };
+      this.writeDocument(document);
+      return generation;
+    });
+  }
+
+  getMcpGuestReceipt(origin: string, taskId: string): string | null {
+    try { return this.read().values[mcpGuestReceiptRef(origin, taskId)]?.value ?? null; }
+    catch { return null; }
+  }
+
+  /** Forget one local task receipt. The server-side guest capability is unaffected. */
+  deleteMcpGuestReceipt(origin: string, taskId: string): void {
+    const key = mcpGuestReceiptRef(origin, taskId);
+    withCredentialLock(this.path, () => {
+      const document = this.read();
+      if (!(key in document.values)) return;
+      delete document.values[key];
+      this.writeDocument(document);
+    });
+  }
+
+  /** Forget every task receipt for one origin after its guest capability is cleared. */
+  deleteMcpGuestReceipts(origin: string): void {
+    if (origin.trim() === "" || origin.length > 512) throw new Error("mcp guest receipt origin is invalid");
+    const prefix = `${MCP_GUEST_RECEIPT_PREFIX}${origin}:`;
+    withCredentialLock(this.path, () => {
+      const document = this.read();
+      let changed = false;
+      for (const key of Object.keys(document.values)) if (key.startsWith(prefix)) { delete document.values[key]; changed = true; }
+      if (changed) this.writeDocument(document);
+    });
+  }
+
+  /** Raw JSON values of every stored MCP session (callers parse and validate). */
+  listMcpSessions(): string[] {
+    return Object.entries(this.read().values)
+      .filter(([key]) => key.startsWith(MCP_SESSION_PREFIX))
+      .map(([, item]) => item.value);
+  }
+
+  /** Reads do not mkdir, chmod, acquire a writer lock or initialize business stores. */
+  static readPersonalProfile(path: string, origin: string): PersonalProfile {
+    const values = new CredentialStore(path).read().values;
+    return { cookie: values[cliSessionRef(origin)]?.value ?? null, mcp: values[mcpSessionRef(origin)]?.value ?? null };
+  }
+
+  static listPersonalProfiles(path: string): Array<PersonalProfile & { origin: string }> {
+    const values = new CredentialStore(path).read().values;
+    return Object.entries(values).filter(([key]) => key.startsWith(MCP_SESSION_PREFIX)).map(([key, entry]) => {
+      const origin = key.slice(MCP_SESSION_PREFIX.length);
+      return { origin, mcp: entry.value, cookie: values[cliSessionRef(origin)]?.value ?? null };
+    });
+  }
+
+  /** Compare-and-swap the complete profile under the existing cross-process credential mutex. */
+  replacePersonalProfile(origin: string, expected: PersonalProfile, next: PersonalProfile): boolean {
+    const keys = { cookie: cliSessionRef(origin), mcp: mcpSessionRef(origin) };
+    for (const value of [next.cookie, next.mcp]) {
+      if (value !== null && (value.trim() === "" || value.length > 16_384)) throw new Error("personal profile is invalid");
+    }
+    return withCredentialLock(this.path, () => {
+      const document = this.read();
+      if ((document.values[keys.cookie]?.value ?? null) !== expected.cookie || (document.values[keys.mcp]?.value ?? null) !== expected.mcp) return false;
+      for (const kind of ["cookie", "mcp"] as const) {
+        const key = keys[kind], value = next[kind];
+        if (value === null) delete document.values[key];
+        else document.values[key] = { value, generation: (document.values[key]?.generation ?? 0) + 1 };
+      }
+      this.writeDocument(document);
+      return true;
+    });
   }
 
   private writeDocument(document: CredentialDocument): void {

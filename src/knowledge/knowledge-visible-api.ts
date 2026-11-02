@@ -3,7 +3,7 @@ import type { VoxLoomPaths } from "../config/paths.ts";
 import type { CredentialStore } from "../secrets/credential-store.ts";
 import { resolveKnowLoomScopeSources } from "./endpoint.ts";
 import { probeKnowledgeSource } from "./knowledge-sources.ts";
-import type { FetchLike } from "./knowloom-bridge.ts";
+import { KnowLoomBridge, type FetchLike } from "./knowloom-bridge.ts";
 
 const ROUTE = "/api/admin/v1/knowledge/visible";
 
@@ -78,6 +78,33 @@ export async function listVisibleKnowledge(
     }
   });
   return { kbs, sources };
+}
+
+/** Query one already-visible KB with this account's own scope source. No URL/token/ref enumeration crosses the boundary. */
+export async function queryVisibleKnowledge(
+  ctx: KnowledgeVisibleContext,
+  ref: string,
+  question: string,
+): Promise<{ ref: string; kbId: string; text: string }> {
+  if (typeof ref !== "string" || ref.length === 0 || ref.length > 512 || typeof question !== "string" || question.trim() === "" || question.length > 8_000) {
+    throw new Error("knowledge query is invalid");
+  }
+  const resolved = resolveKnowLoomScopeSources(ctx.paths, ctx.credentials);
+  const slash = ref.indexOf("/");
+  const sourceId = slash === -1 ? "self" : ref.slice(0, slash), kbId = slash === -1 ? ref : ref.slice(slash + 1);
+  const source = sourceId === "self" ? resolved.self : resolved.sources.get(sourceId) ?? null;
+  if (source === null || kbId === "") throw new Error("knowledge base is not visible");
+  const granted = sourceId === "self" ? null : (source as { kbIds?: readonly string[] | null }).kbIds ?? null;
+  if (granted !== null && !granted.includes(kbId)) throw new Error("knowledge base is not visible");
+  const bridge = new KnowLoomBridge({
+    endpoint: source.url,
+    ...(source.token === null ? {} : { authorization: source.token }),
+    ...(ctx.fetchImpl === undefined ? {} : { fetchFn: ctx.fetchImpl }),
+    timeoutMs: 20_000,
+  });
+  const text = (await bridge.search({ kb: kbId, question: question.trim(), topK: 6 })).trim();
+  if (text === "") throw new Error("knowledge base returned no result");
+  return { ref, kbId, text };
 }
 
 export async function handleKnowledgeVisibleRequest(

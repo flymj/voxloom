@@ -99,7 +99,7 @@ export const selfDescribeResultSchema = z.object({
     /** MCP servers in the owner's scope (knowledge-profile servers excluded); `mounted` = mounted on this Agent. Owner runs only. */
     mcp_servers: z.array(z.object({ id: short, label: short, read_only: z.boolean(), mounted: z.boolean() }).strict()).max(32).optional(),
   }).strict(),
-  source: z.object({ provider: z.enum(["web", "dingtalk", "workbench", "routine", "agent", "a2a", "digital_twin"]), schedule_destinations: z.array(z.enum(["task_page", "conversation", "initiator"])).max(3).optional() }).strict(),
+  source: z.object({ provider: z.enum(["web", "dingtalk", "workbench", "routine", "agent", "a2a", "digital_twin", "mcp"]), schedule_destinations: z.array(z.enum(["task_page", "conversation", "initiator"])).max(3).optional() }).strict(),
   available_operations: z.array(short).max(64),
   unavailable: z.array(z.object({ op: short, code: z.enum(SELF_ERROR_CODES) }).strict()).max(64),
 }).strict().refine(value => Buffer.byteLength(JSON.stringify(value), "utf8") <= SELF_RESULT_MAX_BYTES, "self_result_too_large");

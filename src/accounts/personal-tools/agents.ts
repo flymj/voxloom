@@ -15,9 +15,11 @@ const view = (row: CatalogRow): PersonalAgentView => ({
  * Only public summaries leave: no instructions, model, skills, resources or paths.
  */
 export class PersonalAgentResolver {
+  #publicCache: { at: number; rows: PersonalAgentView[] } | null = null;
   constructor(
-    private readonly catalog: Pick<AgentCatalog, "rowsOf">,
+    private readonly catalog: Pick<AgentCatalog, "rowsOf" | "rows" | "get">,
     private readonly accounts: Pick<AccountStore, "getUser" | "agentsGrantedTo" | "groupsGrantedAgent" | "groupsOf">,
+    private readonly now: () => number = Date.now,
   ) {}
 
   list(userId: string): PersonalAgentView[] {
@@ -38,6 +40,36 @@ export class PersonalAgentResolver {
 
   get(userId: string, ref: AgentGrantRef): PersonalAgentView | null {
     return this.list(userId).find(item => item.ownerAccountId === ref.ownerAccountId && item.agentId === ref.agentId) ?? null;
+  }
+
+  /**
+   * Discovery-only public Agents: sanitized summaries of other accounts' enabled public Agents that the caller does not
+   * already own or hold a grant for. This never turns publication into an invocation grant; callers still need `get`.
+   */
+  publicList(userId: string): PersonalAgentView[] {
+    if (this.accounts.getUser(userId)?.enabled !== true) return [];
+    const known = new Set(this.list(userId).map(item => `${item.ownerAccountId}\u0000${item.agentId}`));
+    return this.discoverPublic().filter(row => !known.has(`${row.ownerAccountId}\u0000${row.agentId}`));
+  }
+
+  /**
+   * Every enabled account's published Agent, for unauthenticated discovery; never an invocation grant.
+   * A short TTL bounds the tenant scans an anonymous caller can trigger; publish/withdraw is visible within it.
+   */
+  discoverPublic(): PersonalAgentView[] {
+    const at = this.now();
+    if (this.#publicCache !== null && at - this.#publicCache.at < 5_000) return this.#publicCache.rows.slice();
+    const rows = this.catalog.rows()
+      .filter(row => row.enabled && row.kind === "local" && row.pzoneAccess === "public")
+      .map(view);
+    this.#publicCache = { at, rows };
+    return rows.slice();
+  }
+
+  /** A public Agent summary by stable ref, discoverable without a grant but not thereby callable. */
+  getPublic(ref: AgentGrantRef): PersonalAgentView | null {
+    const row = this.catalog.get(ref);
+    return row !== null && row.enabled && row.kind === "local" && row.pzoneAccess === "public" ? view(row) : null;
   }
 
   /** Groups an Agent the caller owns is granted to (read-only for the owner); null when the caller does not own it. */

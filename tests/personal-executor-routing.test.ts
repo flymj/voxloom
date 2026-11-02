@@ -6,6 +6,7 @@ import {installBuiltinFixture,removeBuiltinFixture} from './helpers/plugin-built
 import type { InvokeAgentSkills } from "../src/accounts/personal-tools/self-skills.ts";
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { llmGateway } from "@aerie/agent-core";
+import { executeInboundTool } from "../src/mcp/inbound/execute.ts";
 import { z } from 'zod';
 import { LinkChannel, bunLinkSocketHandlers } from '../src/executor/link-channel.ts';
 import { TwinHost } from '../src/accounts/personal-tools/digital-twin/composition.ts';
@@ -1434,10 +1435,15 @@ describe("bind lifecycle (stub link)", () => {
     expect(replacements).toBe(0);
     expect(f.state.cancelled).toBeGreaterThanOrEqual(1);expect(f.state.released).toBe(0);
     expect(f.side.runtimeSlotPhase(A,id)).toBe("cleanup_pending");expect(f.side.snapshots().get(id)).not.toBeNull();
+    const context = { principal: { userId: A, displayName: "Owner" }, service: f.service, agents: { list: () => [], get: () => null } };
+    const pending = await executeInboundTool("get_task", { taskId: id }, context);
+    expect(pending.payload).toMatchObject({ status: "running", cancellationRequested: true });
+    expect((await f.service.tasks(A, 100, "done")).some(task => task.request.requestId === id)).toBe(false);
     expect(await f.callbacks.readiness({runRef:"run-ref-1"},"dws.doc.search")).toMatchObject({state:"unknown",capabilityReady:false});
     await expect(f.callbacks.nativeCli!({runRef:"run-ref-1"},"a1",[],{signal:new AbortController().signal})).rejects.toThrow();
     f.state.await.resolve({status:"cancelled"});await f.service.drain();
     await until(()=>f.side.runtimeSlotPhase(A,id)==="closed");expect(f.side.snapshots().get(id)).toBeNull();expect(f.state.released).toBe(1);expect(replacements).toBe(0);
+    expect((await executeInboundTool("get_task", { taskId: id }, context)).payload).toMatchObject({ status: "cancelled", cancellationRequested: false });
     await expect(f.callbacks.nativeCli!({runRef:"run-ref-1"},"a1",[],{signal:new AbortController().signal})).rejects.toThrow();
   });
 
@@ -1627,14 +1633,20 @@ describe("cancelled executor execution closure",()=>{
       host.bind(f.paths);
       const task = await f.service.createTask(A, f.input("MARK-MCP-W"));
       const id = task.request.requestId;
-      const waiting = await f.until(id, v => v.status === "waiting_for_approval" && (v.mcpApprovals?.length ?? 0) === 1);
-      const approval = waiting.mcpApprovals![0]!;
+      await f.until(id, v => v.status === "waiting_for_approval" && (v.mcpApprovals?.length ?? 0) === 1);
+      const context = { principal: { userId: A, displayName: "Owner" }, service: f.service, agents: { list: () => [], get: () => null } };
+      const inspected = await executeInboundTool("get_task", { taskId: id }, context);
+      expect(inspected.isError).toBe(false);
+      const waiting = inspected.payload as { mcpApprovals: NonNullable<PersonalTaskView["mcpApprovals"]> };
+      expect(waiting.mcpApprovals).toHaveLength(1);
+      const approval = waiting.mcpApprovals[0]!;
       expect(approval).toMatchObject({ kind: "mcp_tool", serverId: "quotes", tool: "submit_order", state: "pending" });
       expect(approval.code).toMatch(/^[A-Z0-9]{6}$/u);
       await Bun.sleep(300);
       expect(m.mock.calls.some(call => call.tool === "submit_order")).toBe(false);
-      const decided = await f.service.decideApproval(A, id, approval.approvalId, approval.revision, "approve");
-      expect(decided.mcpApprovals![0]!.state).toBe("approved");
+      const decided = await executeInboundTool("approve_task", { taskId: id, approvalId: approval.approvalId, expectedRevision: approval.revision, decision: "approve" }, context);
+      expect(decided.isError).toBe(false);
+      expect((decided.payload as { mcpApprovals: NonNullable<PersonalTaskView["mcpApprovals"]> }).mcpApprovals[0]!.state).toBe("approved");
       expect(f.upstream.log.lastMessages).toContain("写操作（需钉钉确认）：quotes__submit_order");
       const done = await f.until(id, v => ["completed", "failed"].includes(v.status));
       expect(done.status).toBe("completed");
