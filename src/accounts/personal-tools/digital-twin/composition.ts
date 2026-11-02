@@ -130,10 +130,23 @@ export class TwinHost implements TwinHttpPort {
       if(!state || !state.shared) {await this.reconfigure(owner);return;}
       await state.delivery.drainInstance(twinId);
       const instances=this.control.twinInstances().list(owner);
+      const live=new Set(instances.filter(instance=>JSON.stringify(instance.identity)===JSON.stringify(state.identity)).map(instance=>instance.id));
+      for(const id of [...state.instances.keys()]) if(!live.has(id)) state.instances.delete(id);
       for(const instance of instances) if(JSON.stringify(instance.identity)===JSON.stringify(state.identity)) {
         if(!state.instances.has(instance.id))state.instances.set(instance.id,this.instanceConsumer(owner,instance));
         for(const group of this.control.twinInstances().listGroups(owner,instance.id))if(instance.enabled&&group.enabled)await this.prepareGroup(owner,group);
       }
+      try {await state.shared.reconcile();} catch(error) {this.held.add(owner);throw error;}
+      state.catchup.start();
+    }));
+  }
+  async instanceDeleted(owner:string,twinId:string):Promise<void> {
+    return this.track(()=>this.serialize(owner,async()=>{
+      if(!this.started)return;
+      const state=this.owners.get(owner);
+      state?.instances.delete(twinId);
+      if(!state || !state.shared) {await this.reconfigure(owner);return;}
+      try {await state.delivery.drainInstance(twinId);} catch {}
       try {await state.shared.reconcile();} catch(error) {this.held.add(owner);throw error;}
       state.catchup.start();
     }));
