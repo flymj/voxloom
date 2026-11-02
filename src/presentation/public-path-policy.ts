@@ -2,6 +2,7 @@ import {
   redactSensitiveText,
   sensitiveStreamCandidateStart,
 } from "../secrets/credential-store.ts";
+import { systemPathRoots } from "../config/paths.ts";
 
 const HIDDEN_PATH = "本地文件";
 const MAX_PUBLIC_TEXT_BYTES = 512 * 1024;
@@ -38,6 +39,20 @@ export interface PublicPathPolicyOptions {
   knownSecrets?: readonly string[];
   discloseCodePaths?: boolean;
   allowedPathLiterals?: readonly string[];
+  /**
+   * `all` (default) keeps the historical behaviour of redacting whatever word
+   * follows a sensitive label. `secret-shaped` keeps ordinary prose readable
+   * and only redacts values that look like a credential.
+   */
+  secretLabelValues?: "all" | "secret-shaped";
+  /**
+   * `true` (default) hides every absolute POSIX path, which is what makes a
+   * stream split right before a slash fail closed. `false` hides only the
+   * machine-local roots (home, data directory, executable, UNC, drive paths)
+   * and keeps other absolute paths readable, so API routes such as
+   * `/v1.0/card/streaming` survive in an answer.
+   */
+  hideUnknownAbsolutePaths?: boolean;
 }
 
 interface NormalizedRoot {
@@ -205,12 +220,16 @@ function truncateUtf8(value: string, maximumBytes: number): string {
   return result;
 }
 
-function redactSecrets(value: string, knownSecrets: readonly string[]): string {
-  return redactSensitiveText(value, knownSecrets)
-    .replace(
+function redactSecrets(value: string, knownSecrets: readonly string[], labelValues: "all" | "secret-shaped" = "all"): string {
+  const clean = redactSensitiveText(value, knownSecrets, { labelValues });
+  // The strict path keeps its historical extra pass; the reply path already got
+  // the same labels from credential-store with a credential-shaped test.
+  return labelValues === "all"
+    ? clean.replace(
       /\b(token|secret|api[_ -]?key|password)(\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;]+)/giu,
       "$1$2[REDACTED]",
-    );
+    )
+    : clean;
 }
 
 function trailingBackticks(value: string): string {
@@ -257,6 +276,8 @@ export class PublicPathPolicy {
   readonly #discloseCodePaths: boolean;
   readonly #allowedPathLiterals: ReadonlySet<string> | null;
   readonly #placeholderPrefix: string;
+  readonly #secretLabelValues: "all" | "secret-shaped";
+  readonly #hideUnknownAbsolutePaths: boolean;
 
   constructor(options: PublicPathPolicyOptions = {}) {
     const systemRoots = options.systemRoots ?? [];
@@ -277,6 +298,8 @@ export class PublicPathPolicy {
       right.path.length - left.path.length ||
       Number(right.alwaysHidden) - Number(left.alwaysHidden));
     this.#knownSecrets = options.knownSecrets ?? [];
+    this.#secretLabelValues = options.secretLabelValues ?? "all";
+    this.#hideUnknownAbsolutePaths = options.hideUnknownAbsolutePaths ?? true;
     this.#discloseCodePaths = options.discloseCodePaths ?? false;
     this.#allowedPathLiterals = options.allowedPathLiterals === undefined
       ? null
@@ -293,7 +316,7 @@ export class PublicPathPolicy {
       (text, path, index) => text.replaceAll(`${this.#placeholderPrefix}${index}X`, path),
       projected,
     );
-    return truncateUtf8(redactSecrets(restored, this.#knownSecrets), MAX_PUBLIC_TEXT_BYTES);
+    return truncateUtf8(redactSecrets(restored, this.#knownSecrets, this.#secretLabelValues), MAX_PUBLIC_TEXT_BYTES);
   }
 
   sanitizeValue<T>(value: T): T {
@@ -375,6 +398,11 @@ export class PublicPathPolicy {
 
   #projectPaths(value: string, context: { insideCodeBlock?: boolean }): string {
     if (this.#allowedPathLiterals !== null) return this.#hideAllPaths(value);
+    if (!this.#hideUnknownAbsolutePaths) {
+      return context.insideCodeBlock === false || !this.#discloseCodePaths
+        ? this.#hideKnownPaths(value)
+        : this.#softenPaths(value);
+    }
     if (!this.#discloseCodePaths || context.insideCodeBlock === false) {
       return this.#hidePaths(value);
     }
@@ -409,6 +437,18 @@ export class PublicPathPolicy {
       .replace(WINDOWS_DRIVE_PATH, hiddenPath)
       .replace(POSIX_PATH, (_match, prefix: string, path: string) =>
         `${prefix}${hiddenPath(path)}`);
+  }
+
+  /**
+   * Reply mode: machine-local roots, UNC shares and drive paths are hidden, but
+   * an unknown absolute path stays readable. A stream split right before a
+   * slash cannot turn `notes/todo.md` into a fake root hit because only real
+   * machine roots match.
+   */
+  #hideKnownPaths(value: string): string {
+    return this.#rewriteKnownRoots(this.#prepare(value), true)
+      .replace(UNC_PATH, hiddenPath)
+      .replace(WINDOWS_DRIVE_PATH, hiddenPath);
   }
 
   #softenPaths(value: string): string {
@@ -465,3 +505,18 @@ export class PublicPathPolicy {
 export const DEFAULT_PUBLIC_PATH_POLICY = new PublicPathPolicy({
   allowedPathLiterals: [],
 });
+
+/**
+ * Chat replies: repo-relative code paths and API routes stay readable, while
+ * machine-local roots, UNC shares and real credential values stay hidden.
+ * Direct and group cards share it because their audience already reads the
+ * answer itself. Constructed per call because the machine roots follow the data
+ * directory the process was launched with.
+ */
+export function replyPathPolicy(): PublicPathPolicy {
+  return new PublicPathPolicy({
+    systemRoots: systemPathRoots(),
+    secretLabelValues: "secret-shaped",
+    hideUnknownAbsolutePaths: false,
+  });
+}

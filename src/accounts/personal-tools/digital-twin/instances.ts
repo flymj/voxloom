@@ -8,7 +8,7 @@ import {fail, integer, text} from '../control-validation.ts';
 export interface TwinInstance {id:string;ownerAccountId:string;name:string;agentId:string;identity:TwinIdentity;enabled:boolean;revision:number;defaultAliases:string[];archivedAt:number|null}
 type Row={id:string;owner:string;name:string;agent_id:string;identity_json:string;enabled:number;revision:number;default_aliases_json:string;archived_at:number|null};
 const view=(r:Row):TwinInstance=>({id:r.id,ownerAccountId:r.owner,name:r.name,agentId:r.agent_id,identity:JSON.parse(r.identity_json),enabled:!!r.enabled,revision:r.revision,defaultAliases:JSON.parse(r.default_aliases_json),archivedAt:r.archived_at});
-function aliases(value:unknown):string[] {const a=normalizeTwinAliases(value);if(!a.length) fail('INVALID_INPUT');return a;}
+function aliases(value:unknown):string[] {return normalizeTwinAliases(value);}
 export type TwinInstanceGroup = TwinGroup & {twinId:string;aliasOverride:string[]|null;defaultReceiver:boolean};
 type BindingRow={id:string;twin_id:string;identity_json:string;conversation_id:string;name:string;enabled:number;reply_mode:'approval'|'automatic';host_execution_authorized:number;self_trigger_enabled:number;trigger_aliases_json:string;alias_override_json:string|null;default_receiver:number;scope_json:string;revision:number};
 const emptyScope=()=>normalizeTwinShareScope({plugins:[],mcp:[],confirmations:[],skills:{items:[],maxLevel:'read'}});
@@ -122,5 +122,30 @@ export class TwinInstances {
  archive(owner:string,id:string,expectedRevision:number,now=Date.now()):TwinInstance {
   this.owner(owner);integer(expectedRevision,1);integer(now);
   return this.db.transaction(()=>{const old=this.get(owner,id);if(!old||old.revision!==expectedRevision||old.archivedAt!==null)fail('CONFLICT');this.db.query('UPDATE twin_instances SET enabled=0,archived_at=?,revision=revision+1 WHERE owner=? AND id=?').run(now,owner,id);this.rebuildReservations(owner);return this.get(owner,id)!;}).immediate();
+ }
+ /** Hard delete of an instance and its routing state. Sent-message and task
+  * history stay with the owner; only unsent drafts are withdrawn. */
+ delete(owner:string,id:string,expectedRevision:number):void {
+  this.owner(owner);integer(expectedRevision,1);
+  this.db.transaction(()=>{
+   const old=this.get(owner,id);if(!old||old.revision!==expectedRevision)fail('CONFLICT');
+   this.db.query('DELETE FROM twin_instance_catchup WHERE twin_id=?').run(id);
+   this.db.query('DELETE FROM twin_instance_triggers WHERE twin_id=?').run(id);
+   this.db.query('DELETE FROM twin_instance_notices WHERE twin_id=?').run(id);
+   this.db.query('DELETE FROM twin_instance_active WHERE twin_id=?').run(id);
+   this.db.query('DELETE FROM twin_instance_context WHERE twin_id=?').run(id);
+   this.db.query('DELETE FROM twin_instance_trigger_history WHERE twin_id=?').run(id);
+   this.db.query('DELETE FROM twin_instance_history_seen WHERE twin_id=?').run(id);
+   this.db.query("DELETE FROM twin_drafts WHERE json_extract(draft_json,'$.authority.twinId')=? AND status IN ('pending','awaiting_approval')").run(id);
+   this.db.query("DELETE FROM twin_resource_notices WHERE json_extract(authority_json,'$.twinId')=?").run(id);
+   this.db.query('DELETE FROM twin_groups WHERE twin_id=?').run(id);
+   this.db.query('DELETE FROM twin_candidates WHERE twin_id=?').run(id);
+   this.db.query('DELETE FROM twin_legacy_defaults WHERE twin_id=?').run(id);
+   this.db.query('DELETE FROM twin_legacy_task_owners WHERE twin_id=?').run(id);
+   this.db.query('DELETE FROM twin_legacy_authority_groups WHERE twin_id=?').run(id);
+   this.db.query('DELETE FROM twin_alias_reservations WHERE twin_id=?').run(id);
+   this.db.query('DELETE FROM twin_instances WHERE owner=? AND id=?').run(owner,id);
+   this.rebuildReservations(owner);
+  }).immediate();
  }
 }

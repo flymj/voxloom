@@ -3,9 +3,9 @@ import {z} from 'zod';
 import {twinInstancesRoute,handleTwinInstanceRoute,type TwinInstancesHttpPort} from '../src/accounts/personal-tools/digital-twin/instance-http.ts';
 const base='/api/auth/v1/personal-digital-twins',owner='11111111-1111-4111-8111-111111111111',a='aaaaaaaa-1111-4111-8111-111111111111',b='bbbbbbbb-1111-4111-8111-111111111111',groupId='cccccccc-1111-4111-8111-111111111111';
 const parse=<T>(schema:z.ZodType<T>,value:unknown):T=>schema.parse(value);
-const instance={id:a,name:'研究助理',agentId:'agent',enabled:false,revision:1,defaultAliases:['alpha'],archivedAt:null,bindingCount:0,state:null};
+const instance={id:a,name:'研究助理',agentId:'agent',enabled:false,revision:1,defaultAliases:['alpha'],archivedAt:null,bindingCount:0,state:null,observer:{organizationId:'org',subjectId:'self',generation:1}};
 const group={id:groupId,name:'群',enabled:false,replyMode:'approval' as const,hostExecutionAuthorized:false,selfTriggerEnabled:false,triggerAliases:['alpha'],revision:1,share:{skills:[],plugins:[],mcp:[]},twinId:a,aliasOverride:null,defaultReceiver:false};
-const response=async<T>(effect:()=>Promise<T>,schema:z.ZodType<T>,status=200)=>Response.json(schema.parse(await effect()),{status});
+const response=async<T>(effect:()=>Promise<T>,schema:z.ZodType<T>,status=200)=>{const value=schema.parse(await effect());return status===204?new Response(null,{status}):Response.json(value,{status});};
 async function dispatch(suffix:string,method:string,body:unknown,port:Partial<TwinInstancesHttpPort>){const route=twinInstancesRoute(base+suffix,method,parse);expect(route).not.toBeNull();return handleTwinInstanceRoute(route!,owner,body,port as TwinInstancesHttpPort,parse,response);}
 test('plural routes distinguish the exact collection, supported methods and canonical instance IDs',()=>{
  expect(twinInstancesRoute(base,'GET',parse)).toEqual({kind:'twinInstances',action:'list'});
@@ -32,7 +32,7 @@ test('config updates carry instance and CAS while output cannot silently switch 
  const seen:unknown[]=[];const port={saveConfig:async(user:string,id:string,input:unknown)=>{seen.push([user,id,input]);return {...instance,revision:2};}};
  await dispatch('/'+a+'/config','PATCH',{expectedRevision:1,name:'新名字'},port);
  expect(seen).toEqual([[owner,a,{expectedRevision:1,name:'新名字'}]]);
- for(const body of [{expectedRevision:0,name:'x'},{expectedRevision:1},{expectedRevision:1,enabled:1},{expectedRevision:1,defaultAliases:[]},{expectedRevision:1,defaultAliases:['.*']},{expectedRevision:1,twinId:b}])await expect(dispatch('/'+a+'/config','PATCH',body,port)).rejects.toThrow();
+ for(const body of [{expectedRevision:0,name:'x'},{expectedRevision:1},{expectedRevision:1,enabled:1},{expectedRevision:1,defaultAliases:['.*']},{expectedRevision:1,twinId:b}])await expect(dispatch('/'+a+'/config','PATCH',body,port)).rejects.toThrow();
  await expect(dispatch('/'+a+'/config','GET',undefined,{config:async()=>({...instance,id:b})})).rejects.toThrow();
  expect(seen).toHaveLength(1);
 });
@@ -53,14 +53,23 @@ test('archive, decision and share confirmation carry all instance resource and r
  await dispatch('/'+a+'/drafts/'+groupId+'/decision','POST',{revision:1,digest:draft.digest,decision:'approve'},{decide:async(user,id,did,input)=>{seen.push([user,id,did,input]);return draft;}});
  expect(seen.at(-1)).toEqual([owner,a,groupId,{revision:1,digest:draft.digest,decision:'approve'}]);
 });
+test('delete accepts any instance state with the expected revision and returns no body',async()=>{
+ const seen:unknown[]=[];const port={delete:async(user:string,id:string,input:unknown)=>{seen.push([user,id,input]);}};
+ expect(twinInstancesRoute(base+'/'+a+'/delete','GET',parse)).toBeNull();
+ expect(twinInstancesRoute(base+'/'+a+'/delete','POST',parse)).toEqual({kind:'twinInstances',action:'delete',twinId:a});
+ const res=await dispatch('/'+a+'/delete','POST',{expectedRevision:3},port);
+ expect(res.status).toBe(204);expect(res.body).toBeNull();
+ expect(seen).toEqual([[owner,a,{expectedRevision:3}]]);
+ await expect(dispatch('/'+a+'/delete','POST',{expectedRevision:0},port)).rejects.toThrow();
+});
 test('status reports shared account transport and scoped groups do not disclose a sibling',async()=>{
  const status={state:'ready' as const,reason:null,coverage:'uncertain' as const,history:[],resourceIssues:[],lastEventAt:null,catchup:[],transportScope:'account' as const};
  expect(await (await dispatch('/'+a+'/status','GET',undefined,{status:async()=>status})).json()).toMatchObject({transportScope:'account'});
  await expect(dispatch('/'+a+'/groups/'+groupId,'PATCH',{expectedRevision:1,enabled:true},{updateGroup:async()=>({...group,id:b})})).rejects.toThrow();
 });
-test('every instance view requires default aliases while group overrides may remain empty',async()=>{
+test('instance views allow empty default aliases while group overrides may remain empty',async()=>{
  const empty={...instance,defaultAliases:[]};
- await expect(dispatch('','POST',{name:instance.name,agentId:instance.agentId,defaultAliases:['alpha']},{create:async()=>empty})).rejects.toThrow();
- await expect(dispatch('','GET',undefined,{list:async()=>({instances:[empty],legacyDefaultId:a})})).rejects.toThrow();
- await expect(dispatch('/'+a+'/config','GET',undefined,{config:async()=>empty})).rejects.toThrow();
+ expect(await (await dispatch('','POST',{name:instance.name,agentId:instance.agentId,defaultAliases:[]},{create:async()=>empty})).json()).toMatchObject({defaultAliases:[]});
+ expect(await (await dispatch('','GET',undefined,{list:async()=>({instances:[empty],legacyDefaultId:a})})).json()).toMatchObject({instances:[{defaultAliases:[]}]});
+ expect(await (await dispatch('/'+a+'/config','GET',undefined,{config:async()=>empty})).json()).toMatchObject({defaultAliases:[]});
 });

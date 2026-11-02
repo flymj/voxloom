@@ -11,6 +11,8 @@ Subtraction program (analysis: `docs/superpowers/specs/2026-10-17-voxloom-subtra
 
 ### Added
 
+- Digital twins can be deleted: `POST /api/auth/v1/personal-digital-twins/:id/delete` takes `expectedRevision` and works in any enabled or archived state, clearing bound groups, queued triggers, dedupe rows and unsent replies in one transaction while keeping sent messages and task history; Console adds a confirmed 删除 action and the host drops the removed instance's listener.
+- Digital-twin views carry the observing DingTalk identity (`observer {organizationId, subjectId, generation}`) and the real shared-listener `state`, so the list no longer reports 「状态未读取」.
 - QA-lane S5: the QA lane carries MEMORY_PROFILE / MEMORY_RETRIEVAL like a Runtime run (frozen before the completion, rechecked, bound to the `qa-run`, dropped when the turn escalates), and its KnowLoom retrieval question carries the last two conversation turns so a follow-up (「那他的备岗是谁」) resolves its references.
 - QA-lane S4: `runPolicy.qaLane` (`auto` default, `never`) turns the QA lane off for one conversation (Console 会话 run policy 问答通道; `lane.decided` reason `lane_disabled`).
 - QA-lane S3: a knowledge question to an Agent with bound knowledge bases is answered on the QA lane. The host asks every bound base in KnowLoom answer mode through its own source (`self`, `p:`, `u:`), injects the synthesised facts under the knowledge guard together with the KB briefs, and runs one completion with the Agent, ingress and conversation blocks only: no tools, no Runtime session, no completion examiner. The model may escalate with `{"voxloom_escalate": "<reason>"}`; nothing is emitted and the same message takes the general run in the same turn. Traces `lane.decided` (lane and reason) and `lane.escalated`. Product turns, pending Runtime questions, file attachments, Chat rooms and Agents without knowledge bases stay on the general run.
@@ -29,6 +31,8 @@ Subtraction program (analysis: `docs/superpowers/specs/2026-10-17-voxloom-subtra
 - R10: one feature registry (`VOXLOOM_FEATURES`, build-time define); `bun run compile:all` builds `dist/voxloom-all`; `version` and `doctor` list enabled features.
 
 ### Changed
+
+- Console 数字分身列表与详情把实例 `state` 标注为「共享监听」（它是账号级共享监听状态，不是分身独立进程），删除成功后提示改为「已提交删除，请刷新确认」，避免响应失败时被读成未删除。
 
 - QA-lane S4: `AgentDefinition.readOnly` is deprecated. 「仅问答」 is the conversation's task mode, so the flag is accepted by the API and `voxloom agent add|update --read-only|--no-read-only` for one release but ignored (the CLI prints a deprecation hint; registry v83 clears stored values, v82 already migrated the installations). The Console no longer shows the 只读 switch or badge; the 「知识库问答」 preset binds knowledge bases and applies the instruction template only.
 - QA-lane S1: a Runtime run no longer carries the host's account-wide KnowLoom pre-search beside the run-scoped KnowLoom tools (the two contradicted each other whenever the pre-search failed or met a provisioned/user-source ref); Runtime runs get the tools and the KB briefs, the tool-free Chat completion keeps the host search. The builtin product skills and the VoxLoom capability essay are injected only on product turns (questions about VoxLoom, schedules, skills, accounts, plugins); bound knowledge bases are introduced by title and KnowLoom summary.
@@ -53,6 +57,9 @@ Subtraction program (analysis: `docs/superpowers/specs/2026-10-17-voxloom-subtra
 
 ### Fixed
 
+- The digital-twin 默认触发名 is optional: leaving it empty triggers only on a real @ in the create and edit forms, and group-level overrides may stay empty too.
+- DingTalk card bodies use the measured 32768-character ceiling instead of 3000, and `scripts/e0-dingtalk-task-card-gate.ts` bisects the real streaming endpoint so the number can be re-verified without losing the template's structured-progress decision.
+- Delivered replies keep relative code paths and API routes readable in direct and group cards; credential-shaped label values are still redacted, while ordinary prose such as `access token 过期` is no longer rewritten.
 - Bound investigations that keep changing commands without adding evidence. Runtime closes tool use for final synthesis after repeated observations or its unbounded-run safety budget; the budget survives compaction and recovery. Completion checks remain authoritative, and incomplete conclusions retain their failed task status and public/private delivery policy.
 - DingTalk group tasks use one verified live card for acceptance, safe progress and public final text; private results go only to the initiator. Connections without verified streaming retain throttled notices. Normal tool turns retain their own status instead of appearing as provider errors.
 - The group sharing source selector keeps its displayed account aligned with the saved scope, including when the only candidate is 本人. Selecting that account reveals its plugin choices without automatically granting or saving any share.
