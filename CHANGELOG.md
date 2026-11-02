@@ -5,7 +5,7 @@ Family-channel notes for the `voxloom` executable. The shipped version is
 `bun run install:local` copies the latest section into `manifest.json`
 when `--notes` is omitted.
 
-## Unreleased
+## 0.1.5 - 2026-11-02
 
 ### Personal memory tools and page (memory M4)
 
