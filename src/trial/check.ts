@@ -16,10 +16,10 @@
  */
 import { runIsolation } from "../accounts/personal-tools/isolation-cli.ts";
 import { createHash } from "node:crypto";
-import { accessSync, constants, lstatSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { accessSync, closeSync, constants, fstatSync, lstatSync, openSync, readSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { connect as netConnect } from "node:net";
-import { isAbsolute, join } from "node:path";
+import { basename, isAbsolute, join } from "node:path";
 import { PersonalControlError } from "../accounts/personal-tools/control-validation.ts";
 import { PersonalControlStore, PersonalRecoveryError } from "../accounts/personal-tools/control-store.ts";
 import { createPersonalCredentialDirs } from "../accounts/personal-tools/credential-dirs.ts";
@@ -225,7 +225,7 @@ export const CONSOLE_CONFIG_KEYS = [
 ] as const;
 const KNOWN_KEYS: ReadonlySet<string> = new Set(CONSOLE_CONFIG_KEYS);
 
-interface ConsoleConfig { kind: "found"; description: string; values: Record<string, string>; notes: string[] }
+interface ConsoleConfig { kind: "found"; description: string; values: Record<string, string>; notes: string[]; confirmed?: boolean; environmentFiles?: boolean }
 type ConsoleConfigResult = ConsoleConfig | { kind: "none"; looked: string[] } | { kind: "unreadable"; path: string };
 
 /** Splits a systemd `Environment=` value into `KEY=VALUE` assignments. Tolerant: quotes, backslash escapes, anything odd is skipped. */
@@ -256,8 +256,41 @@ export function parseSystemdEnvironment(value: string): Array<[string, string]> 
   return out;
 }
 
-function readTextIfPresent(path: string): string | null {
-  try { return readFileSync(path, "utf8"); } catch { return null; }
+const MAX_CONFIG_BYTES = 256 * 1024;
+function readBoundedConfig(path: string): string {
+  const fd = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
+  try {
+    if (!fstatSync(fd).isFile()) throw new Error("config_not_regular");
+    const bytes = Buffer.alloc(MAX_CONFIG_BYTES + 1);
+    let length = 0, read = 0;
+    do { read = readSync(fd, bytes, length, bytes.length - length, null); length += read; } while (read && length < bytes.length);
+    if (length > MAX_CONFIG_BYTES) throw new Error("config_too_large");
+    return new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(0,length));
+  } finally { closeSync(fd); }
+}
+
+/** A deliberately bounded EnvironmentFile subset: literal single-line values,
+ * unquoted or wholly single/double quoted. No expansion or shell evaluation.
+ * Unsupported continuation/escaping is unconfirmed, including on unrelated keys
+ * whose multiline value could otherwise consume a later whitelisted assignment. */
+function environmentFileValues(text: string): Record<string,string> | null {
+  const values: Record<string,string> = {};
+  if (text.includes("\0")) return null;
+  for (const raw of text.split(/\r?\n/u)) {
+    const line = raw.trim();
+    if (!line || /^[#;]/u.test(line)) continue;
+    if (line.includes("\\")) return null;
+    const assignment = /^([A-Za-z_][A-Za-z0-9_]*)\s*=(.*)$/u.exec(line);
+    if (!assignment) continue; // systemd ignores non-assignments
+    let value = assignment[2]!.trim();
+    if (value.startsWith('"') || value.startsWith("'")) {
+      const quote = value[0]!;
+      if (value.length < 2 || !value.endsWith(quote) || value.slice(1,-1).includes(quote)) return null;
+      value = value.slice(1,-1);
+    } else if (/["']/u.test(value)) return null;
+    if (KNOWN_KEYS.has(assignment[1]!)) values[assignment[1]!] = value;
+  }
+  return values;
 }
 
 function linuxConsoleConfig(home: string): ConsoleConfigResult {
@@ -265,23 +298,64 @@ function linuxConsoleConfig(home: string): ConsoleConfigResult {
   const unit = join(base, "voxloom-console.service");
   const dropDir = join(base, "voxloom-console.service.d");
   let dropIns: string[] = [];
-  try { dropIns = readdirSync(dropDir).filter((name) => name.endsWith(".conf")).sort().map((name) => join(dropDir, name)); } catch { /* no drop-in directory */ }
-  const files = [unit, ...dropIns].map((path) => ({ path, text: readTextIfPresent(path) })).filter((file): file is { path: string; text: string } => file.text !== null);
-  if (files.length === 0) return { kind: "none", looked: [unit, join(dropDir, "*.conf")] };
-  const values: Record<string, string> = {};
-  const notes: string[] = [];
+  try { dropIns = readdirSync(dropDir).filter(name => name.endsWith(".conf")).sort().map(name => join(dropDir,name)); }
+  catch (error) { if (errno(error) !== "ENOENT") return { kind:"unreadable", path:dropDir }; }
+  const files: Array<{path:string; text:string}> = [];
+  for (const path of [unit,...dropIns]) {
+    try { files.push({path,text:readBoundedConfig(path)}); }
+    catch (error) { if (errno(error) !== "ENOENT") return {kind:"unreadable",path}; }
+  }
+  if (!files.length) return {kind:"none",looked:[unit,join(dropDir,"*.conf")]};
+  const values: Record<string,string> = {};
+  let environmentFiles: string[] = [], unset: string[] = [];
+  let unitConfirmed = true;
   for (const file of files) {
+    let section = "";
     for (const raw of file.text.split(/\r?\n/u)) {
-      const line = raw.trim();
-      if (/^EnvironmentFile\s*=/u.test(line)) { notes.push("存在 EnvironmentFile=，其内容未被解析"); continue; }
-      const match = /^Environment\s*=(.*)$/u.exec(line);
+      const heading = /^\s*\[([^\]]+)\]\s*$/u.exec(raw);
+      if (heading) { section = heading[1]!; continue; }
+      if (section !== "Service" || /^\s*[#;]/u.test(raw)) continue;
+      if (raw.endsWith("\\")) unitConfirmed = false;
+      const match = /^\s*(EnvironmentFile|Environment|UnsetEnvironment)\s*=(.*)$/u.exec(raw);
       if (!match) continue;
-      const assignments = parseSystemdEnvironment(match[1]!);
-      if (match[1]!.trim() === "") { for (const key of Object.keys(values)) delete values[key]; continue; } // an empty assignment resets the list
-      for (const [key, value] of assignments) if (KNOWN_KEYS.has(key)) values[key] = value;
+      const value=match[2]!.trim();
+      if (match[1] !== "EnvironmentFile") {
+        // Unit escapes/specifiers and unbalanced quoting require systemd's full
+        // grammar; do not infer local trust from a partial interpretation.
+        let quote: string | null = null;
+        for (const ch of value) { if (quote === ch) quote = null; else if (!quote && (ch === '"' || ch === "'")) quote = ch; }
+        if (quote || /[\\%]/u.test(value)) unitConfirmed = false;
+      }
+      if (match[1] === "EnvironmentFile") { if (!value) environmentFiles=[]; else environmentFiles.push(value); }
+      else if (match[1] === "UnsetEnvironment") { if (!value) unset=[]; else unset.push(...splitSystemdWords(value)); }
+      else {
+        if (!value) { for (const key of Object.keys(values)) delete values[key]; }
+        else for (const [key,entry] of parseSystemdEnvironment(value)) if (KNOWN_KEYS.has(key)) values[key]=entry;
+      }
     }
   }
-  return { kind: "found", description: files.map((file) => file.path).join("、"), values, notes: [...new Set(notes)] };
+  let confirmed = unitConfirmed && environmentFiles.length <= 32;
+  // EnvironmentFile values override every Environment= assignment, regardless
+  // of where the directives appear. Later files win; an empty directive resets
+  // the file list independently of the inline Environment= list.
+  for (let spec of environmentFiles.slice(0,32)) {
+    if (/^["']/u.test(spec) && spec.endsWith(spec[0]!)) spec=spec.slice(1,-1);
+    const optional=spec.startsWith("-"); if (optional) spec=spec.slice(1);
+    if (!isAbsolute(spec) || /[\\%*?\[\]"']/u.test(spec)) { confirmed=false; continue; }
+    try {
+      const entries=environmentFileValues(readBoundedConfig(spec));
+      if (entries===null) confirmed=false;
+      else Object.assign(values,entries);
+    } catch(error) { if (!(optional && errno(error)==="ENOENT")) confirmed=false; }
+  }
+  // UnsetEnvironment is applied last, after both inline and file assignments.
+  for (const entry of unset) {
+    const eq=entry.indexOf("=");
+    if(eq<0) delete values[entry];
+    else if(values[entry.slice(0,eq)]===entry.slice(eq+1)) delete values[entry.slice(0,eq)];
+  }
+  return {kind:"found",description:files.map(file=>file.path).join("、"),values,confirmed,environmentFiles:environmentFiles.length>0,
+    notes:confirmed ? [] : ["Environment/EnvironmentFile 配置无法完整只读解析，执行模式未确认（文件不可读、超出限制或使用不支持的语法）"]};
 }
 
 async function darwinConsoleConfig(home: string, deps: TrialDeps): Promise<ConsoleConfigResult> {
@@ -306,7 +380,7 @@ function readConsoleConfig(deps: TrialDeps): Promise<ConsoleConfigResult> | Cons
  * Evaluates against the Console's own environment when its config file exists (it wins over the shell), and says so.
  * Returns the environment to check, the extra items (source + one warning per differing key) and an optional data dir hint.
  */
-async function resolveConfigSource(deps: TrialDeps, options: TrialOptions): Promise<{ env: TrialDeps["env"]; items: TrialItem[]; dataDirHint: string | null }> {
+async function resolveConfigSource(deps: TrialDeps, options: TrialOptions): Promise<{ env: TrialDeps["env"]; items: TrialItem[]; dataDirHint: string | null; modeConfirmed?: boolean }> {
   const title = "配置来源";
   if (options.shellEnv === true) {
     return { env: deps.env, dataDirHint: null,
@@ -320,7 +394,7 @@ async function resolveConfigSource(deps: TrialDeps, options: TrialOptions): Prom
         "先安装并启动 Console，再运行本检查；或确认你的 shell 环境与 Console 一致。")] };
   }
   if (config.kind === "unreadable") {
-    return { env: deps.env, dataDirHint: null,
+    return { env: deps.env, dataDirHint: null, modeConfirmed: false,
       items: [item("config_source", title, "warn", `无法读取 ${where}：${config.path}，退回使用当前 shell 的环境。`, "检查该文件是否有效（plutil -lint），或用 --shell-env 明确使用 shell 环境。")] };
   }
   const env: Record<string, string | undefined> = { ...deps.env };
@@ -331,15 +405,15 @@ async function resolveConfigSource(deps: TrialDeps, options: TrialOptions): Prom
     const console = config.values[key];
     if (shell !== undefined && shell !== "" && shell !== console) {
       diffs.push(item(`config_diff_${key}`, `配置差异 ${key}`, "warn",
-        `你的 shell 里是 ${shell}，Console 配置里${console === undefined ? "没有设置" : `是 ${console}`}；本检查按 Console 配置为准。`,
+        config.environmentFiles ? "shell 与 Console 的已解析配置不同；本检查按 Console 配置为准，不显示 EnvironmentFile 的值。" : `你的 shell 里是 ${shell}，Console 配置里${console === undefined ? "没有设置" : `是 ${console}`}；本检查按 Console 配置为准。`,
         "要改变 Console 的行为，请修改 Console 配置并重启 Console；shell 里的值对 Console 无效。"));
     }
     if (console === undefined) delete env[key]; else env[key] = console;
   }
   const notes = config.notes.length > 0 ? `（${config.notes.join("；")}）` : "";
-  const source = item("config_source", title, "ok",
+  const source = item("config_source", title, config.confirmed === false ? "fail" : "ok",
     `按 ${where} 的配置检查：${config.description}${notes}${diffs.length > 0 ? `；${diffs.length} 项与你的 shell 不同（见下）` : ""}。`);
-  return { env, items: [source, ...diffs], dataDirHint: config.values.VOXLOOM_DATA_DIR ?? null };
+  return { env, items: [source, ...diffs], modeConfirmed: config.confirmed !== false, dataDirHint: config.confirmed === false ? null : config.values.VOXLOOM_DATA_DIR ?? null };
 }
 
 // ------------------------------------------------------------------ helpers
@@ -416,8 +490,8 @@ async function checkLocalInstallation(deps: TrialDeps): Promise<TrialItem[]> {
   }
   const unit = item("executor_unit", title, "ok", `${path} 存在，使用当前用户服务。`);
   const executable = args[0];
-  if (!executable || !isAbsolute(executable) || !args.includes("agent-executor")) {
-    return [item("executor_code", "本机执行服务程序", "fail", "无法从用户服务配置确认绝对路径的 VoxLoom agent-executor 命令。", fix), unit];
+  if (!executable || !isAbsolute(executable) || basename(executable) !== "voxloom" || args[1] !== "agent-executor") {
+    return [item("executor_code", "本机执行服务程序", "fail", "无法确认执行程序：只支持直接运行绝对路径的 voxloom agent-executor；解释器、包装脚本或其他命令形状未被验证。", fix), unit];
   }
   try {
     const st = statSync(executable);
@@ -822,19 +896,27 @@ export async function runTrialCheck(root: string, overrides: Partial<TrialDeps> 
   if (options.dataDirExplicit !== true && source.dataDirHint !== null) {
     try { root = resolvePaths(source.dataDirHint, {}).root; } catch { /* a bad hint is ignored */ }
   }
-  let config: ResolvedExecutorConfig | null = null;
-  try { config = resolveExecutorConfig(undefined, deps.env); } catch { config = null; }
   const items: TrialItem[] = [...source.items];
-  const local = isLocalExecutor(deps);
-  if (local) items.push(...await checkLocalInstallation(deps));
-  else { items.push(checkCode(deps.env)); items.push(checkUnit(deps.platform, deps.env)); }
-  items.push(config === null
-    ? item("executor_console_config", "Console 执行服务配置", "fail", "Console 的执行服务配置没有解析出来：链接目录、链接组或密钥文件有缺失（或链接组名查不到）。", local ? LOCAL_CONFIG_FIX : CONFIG_FIX)
-    : item("executor_console_config", "Console 执行服务配置", "ok", `链接目录 ${config.linkDir}，链接组 gid ${config.linkGroupGid}，密钥文件 ${config.secretFile}。`));
-  items.push(checkLinkDir(config, deps.uid, local));
-  items.push(checkSecret(config, deps.uid, local));
-  items.push(await checkSession(config, deps));
-  items.push(local ? item("boundary_report", "隔离边界报告", "skip", "Console 已明确配置 local 模式：执行服务使用同一系统帐号及该帐号的权限，不声称跨帐号隔离，无需隔离边界报告。") : checkBoundary(root, deps));
+  if (source.modeConfirmed === false) {
+    const detail = "Console 的有效执行模式未确认；不会猜测 local 或 isolated，也不会据此放宽检查。";
+    const fix = "请确认 Console 的用户服务配置及 EnvironmentFile 可读、使用受支持的单行配置，然后重新检查。";
+    for (const [id,title] of [["executor_code","执行服务程序"],["executor_unit","执行服务配置"],["executor_console_config","Console 执行服务配置"],["executor_link_dir","执行服务链接目录"],["executor_secret","链接密钥文件"],["executor_session","执行服务会话在线"],["boundary_report","隔离边界报告"]]) {
+      items.push(item(id!,title!,id === "executor_console_config" ? "fail" : "skip",detail,fix));
+    }
+  } else {
+    let config: ResolvedExecutorConfig | null = null;
+    try { config = resolveExecutorConfig(undefined, deps.env); } catch { config = null; }
+    const local = isLocalExecutor(deps);
+    if (local) items.push(...await checkLocalInstallation(deps));
+    else { items.push(checkCode(deps.env)); items.push(checkUnit(deps.platform, deps.env)); }
+    items.push(config === null
+      ? item("executor_console_config", "Console 执行服务配置", "fail", "Console 的执行服务配置没有解析出来：链接目录、链接组或密钥文件有缺失（或链接组名查不到）。", local ? LOCAL_CONFIG_FIX : CONFIG_FIX)
+      : item("executor_console_config", "Console 执行服务配置", "ok", `链接目录 ${config.linkDir}，链接组 gid ${config.linkGroupGid}，密钥文件 ${config.secretFile}。`));
+    items.push(checkLinkDir(config, deps.uid, local));
+    items.push(checkSecret(config, deps.uid, local));
+    items.push(await checkSession(config, deps));
+    items.push(local ? item("boundary_report", "隔离边界报告", "skip", "Console 已明确配置 local 模式：执行服务使用同一系统帐号及该帐号的权限，不声称跨帐号隔离，无需隔离边界报告。") : checkBoundary(root, deps));
+  }
   const binary = checkDwsBinary(deps.env);
   items.push(binary.item);
   items.push(await checkDwsVersion(binary.path, deps));
