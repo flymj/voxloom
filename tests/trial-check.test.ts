@@ -2,7 +2,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
-import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ChannelTaskLedger, PLATFORM_OWNER_ACCOUNT_ID } from "../src/accounts/personal-tools/channel-ledger.ts";
@@ -862,6 +862,57 @@ describe("explicit local executor preflight", () => {
     } };
     return { ...r, executable, localUnit: unit, home };
   }
+  function addEnvironmentFile(r: ReturnType<typeof localRig>, contents: string | null, optional = false) {
+    const path = join(r.home,"console.env");
+    if (contents !== null) writeFileSync(path,contents,{mode:0o600});
+    appendFileSync(join(r.home,".config/systemd/user/voxloom-console.service"),`\nEnvironmentFile=${optional ? "-" : ""}${path}\n`);
+    return path;
+  }
+  test("EnvironmentFile overrides inline local mode even when Environment is written later", async () => {
+    const r = localRig("linux");
+    addEnvironmentFile(r,"VOXLOOM_EXECUTOR_MODE=isolated\n");
+    appendFileSync(join(r.home,".config/systemd/user/voxloom-console.service"),"Environment=VOXLOOM_EXECUTOR_MODE=local\n");
+    const report = await runTrialCheck(r.root,r.deps);
+    expect(item(report,"boundary_report").status).toBe("fail");
+    expect(report.ready).toBe(false);
+    expect(r.calls.find(c => c.command === "systemctl")!.args).toEqual(["is-active","voxloom-agent-executor"]);
+  });
+  test("EnvironmentFile order and reset preserve a later local value and ignore unrelated secrets literally", async () => {
+    const r = localRig("linux"), first = addEnvironmentFile(r,"VOXLOOM_EXECUTOR_MODE=isolated\n");
+    const second = join(r.home,"later.env"); writeFileSync(second,`# comment\nVOXLOOM_EXECUTOR_MODE='local'\nAPI_TOKEN='${SECRET} $(touch ${join(r.home,'never-execute')})'\n`);
+    const consolePath=join(r.home,".config/systemd/user/voxloom-console.service");
+    appendFileSync(consolePath,`EnvironmentFile=${second}\n`);
+    const before = treeHash(r.home);
+    let report = await runTrialCheck(r.root,r.deps);
+    expect(report.ready).toBe(true); expect(item(report,"boundary_report").status).toBe("skip");
+    expect(treeHash(r.home)).toBe(before);
+    expect(JSON.stringify(report)).not.toContain(SECRET);
+    appendFileSync(consolePath,`EnvironmentFile=\nEnvironmentFile=-${first}.missing\n`);
+    report = await runTrialCheck(r.root,r.deps);
+    expect(report.ready).toBe(true);
+    appendFileSync(consolePath,"UnsetEnvironment=VOXLOOM_EXECUTOR_MODE\n");
+    expect(item(await runTrialCheck(r.root,r.deps),"boundary_report").status).toBe("fail");
+    appendFileSync(consolePath,"UnsetEnvironment=\n");
+    expect((await runTrialCheck(r.root,r.deps)).ready).toBe(true);
+  });
+  test.each([null, 'VOXLOOM_EXECUTOR_MODE="local\n'])("an unreadable or unsupported EnvironmentFile leaves executor mode unconfirmed", async contents => {
+    const r=localRig("linux"); addEnvironmentFile(r,contents);
+    const report=await runTrialCheck(r.root,r.deps);
+    expect(item(report,"config_source").status).toBe("fail");
+    expect(item(report,"executor_console_config").status).toBe("fail");
+    expect(report.ready).toBe(false);
+    expect(JSON.stringify(report)).not.toContain("sudo");
+    expect(JSON.stringify(report)).not.toContain("deploy/agent-executor/");
+    expect(r.calls.some(c=>c.command==="systemctl")).toBe(false);
+  });
+  test("an interpreter argv is not proof that a configured VoxLoom executable exists", async () => {
+    const r=localRig("linux");
+    writeFileSync(r.localUnit,"[Service]\nExecStart=/bin/sh /definitely/missing/voxloom.sh agent-executor\n");
+    const report=await runTrialCheck(r.root,r.deps);
+    expect(item(report,"executor_code").status).toBe("fail");
+    expect(report.ready).toBe(false);
+    expect(r.calls.some(c=>c.command==="/bin/sh")).toBe(false);
+  });
   test.each(["linux", "darwin"] as const)("%s uses Console local mode and the user's executable/service without an isolation report", async platform => {
     const r = localRig(platform), before = [treeHash(r.root),treeHash(r.home)];
     const report = await runTrialCheck(r.root,r.deps);
