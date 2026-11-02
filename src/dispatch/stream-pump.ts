@@ -22,7 +22,7 @@ import type {
   StreamStart,
   StreamUpdate,
 } from "../channels/contracts.ts";
-import { DEFAULT_PUBLIC_PATH_POLICY } from "../presentation/public-path-policy.ts";
+import { replyPathPolicy } from "../presentation/public-path-policy.ts";
 import { channelDeliveryCode } from "./private-task-delivery.ts";
 import { CHANNEL_OUTBOX_BODY_MAX_CHARS } from "../accounts/personal-tools/channel-ledger.ts";
 
@@ -520,7 +520,7 @@ export class StreamDeliveryPump {
     }
     const finalBody = this.#cardFinalBody(record);
     const body = [bodyAllowed ? finalBody : record.conversationKind === "group" && finalBody?.trim() ? "结果仅向发起人提供，请查看私聊或控制台。" : null, questionAllowed && question?.kind === "question" ? question.text : null].filter(Boolean).join("\n");
-    const clean = DEFAULT_PUBLIC_PATH_POLICY.sanitize(`${this.#terminalText(record)}\n${body === null || body.trim() === "" ? record.conversationKind === "group" && record.terminalVersion !== null ? "请在 Console 查看执行轨迹。" : PROGRESS_UNAVAILABLE_TEXT : body}`) + (record.conversationKind === "group" && record.terminalVersion !== null ? this.#historyLink(record) : "");
+    const clean = replyPathPolicy().sanitize(`${this.#terminalText(record)}\n${body === null || body.trim() === "" ? record.conversationKind === "group" && record.terminalVersion !== null ? "请在 Console 查看执行轨迹。" : PROGRESS_UNAVAILABLE_TEXT : body}`) + (record.conversationKind === "group" && record.terminalVersion !== null ? this.#historyLink(record) : "");
     const text = clean;
     try {
       const receipt = await this.#send.sendFinalized({
@@ -664,7 +664,7 @@ export class StreamDeliveryPump {
       const wake = loop.status === "waiting" && wakeDate !== null && Number.isFinite(wakeDate.getTime()) ? `\n下次检查：${wakeDate.toISOString()}` : "";
       const allowed = !blocked && eventAudience({kind:"body.delta",outputId:"loop",delta:""},facts) !== null;
       const summary = allowed && loop.summary.trim() ? `\n${loop.summary}` : "";
-      return {text:DEFAULT_PUBLIC_PATH_POLICY.sanitize(`${labels[loop.status]}${wake}${summary}`) + (claim.terminal && record.conversationKind === "group" ? this.#historyLink(record) : ""),hasReply:true,waitingForInput:false,...(record.conversationKind === "group" && this.#send.capabilities(record.connectionId).structuredProgress === true ? {progress:[]} : {})};
+      return {text:replyPathPolicy().sanitize(`${labels[loop.status]}${wake}${summary}`) + (claim.terminal && record.conversationKind === "group" ? this.#historyLink(record) : ""),hasReply:true,waitingForInput:false,...(record.conversationKind === "group" && this.#send.capabilities(record.connectionId).structuredProgress === true ? {progress:[]} : {})};
     }
     const page = this.#cardPage(record);
     const logMissing = page.expired || page.events.length === 0;
@@ -718,7 +718,7 @@ export class StreamDeliveryPump {
     const answerVisible = (allowsCommitted && committed.some(text => text.trim() !== "")) || (allowsCandidate && candidate !== null && candidate.trim() !== "");
     const groupReply = record.conversationKind === "group" && answerVisible;
     const structuredProgress = record.conversationKind === "group" && this.#send.capabilities(record.connectionId).structuredProgress === true;
-    const progress = structuredProgress ? (!claim.terminal && !allowsQuestion && allowsCommitted && !degraded ? groupProgressLines([...progressById.values()].map(text => DEFAULT_PUBLIC_PATH_POLICY.sanitize(text))) : []) : undefined;
+    const progress = structuredProgress ? (!claim.terminal && !allowsQuestion && allowsCommitted && !degraded ? groupProgressLines([...progressById.values()].map(text => replyPathPolicy().sanitize(text))) : []) : undefined;
     const progressText = !structuredProgress && !claim.terminal && allowsCommitted && !answerVisible ? formatGroupProgress([...progressById.values()]) : "";
     const payload = buildCardPayload({
       separateParagraphs: record.conversationKind === "group",
@@ -730,7 +730,7 @@ export class StreamDeliveryPump {
       question: allowsQuestion ? question : null,
     });
     const history = record.conversationKind === "group" && claim.terminal ? this.#historyLink(record) : "";
-    let clean = DEFAULT_PUBLIC_PATH_POLICY.sanitize(payload) + history;
+    let clean = replyPathPolicy().sanitize(payload) + history;
     // Private task pages enforce the owner's access. Keep the full durable answer there,
     // and update this same card with its entry point instead of exceeding a verified limit.
     // Group answers retain their existing audience/delivery behavior.

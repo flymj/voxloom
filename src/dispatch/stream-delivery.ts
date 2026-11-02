@@ -12,7 +12,7 @@ import type {
 } from "../domain.ts";
 import type { InboxRecord, Registry } from "../storage/registry.ts";
 import {
-  DEFAULT_PUBLIC_PATH_POLICY,
+  replyPathPolicy,
   type PublicPathPolicy,
 } from "../presentation/public-path-policy.ts";
 import { PublicStreamProjector } from "../presentation/public-stream-projector.ts";
@@ -168,7 +168,7 @@ export class StreamDelivery {
     this.#flushCharacters =
       options.flushCharacters ?? DEFAULT_FLUSH_CHARACTERS;
     this.#reactionEnabled = options.reactionEnabled ?? true;
-    this.#pathPolicy = options.pathPolicy ?? DEFAULT_PUBLIC_PATH_POLICY;
+    this.#pathPolicy = options.pathPolicy ?? replyPathPolicy();
     this.#titlePathPolicy = options.titlePathPolicy ?? this.#pathPolicy;
     this.#projector = new PublicStreamProjector(this.#pathPolicy);
     if (!Number.isSafeInteger(this.#flushMs) || this.#flushMs < 1) {

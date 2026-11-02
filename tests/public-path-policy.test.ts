@@ -9,8 +9,10 @@ import {
   systemPathRoots,
 } from "../src/config/paths.ts";
 import {
+  DEFAULT_PUBLIC_PATH_POLICY,
   extractFilePathLiterals,
   PublicPathPolicy,
+  replyPathPolicy,
 } from "../src/presentation/public-path-policy.ts";
 import { PublicStreamProjector } from "../src/presentation/public-stream-projector.ts";
 
@@ -561,5 +563,40 @@ describe("system path roots", () => {
       expect(policy.sanitize("```\nrun /opt/voxloom/bin/node\n```"))
         .toContain("/opt/voxloom/bin/node");
     });
+  });
+});
+
+describe("reply path policy", () => {
+  test("keeps repo-relative code paths readable", () => {
+    expect(replyPathPolicy().sanitize("失败点在 src/channels/dingtalk/adapter.ts:501 的 mergeTaskContent"))
+      .toContain("src/channels/dingtalk/adapter.ts:501");
+    expect(replyPathPolicy().sanitize("本地读取 packages/core/src/index.ts 后确认"))
+      .toContain("packages/core/src/index.ts");
+  });
+
+  test("still hides machine-local absolute paths", () => {
+    const output = replyPathPolicy().sanitize("调用链见 /home/flymj/work/src/a.ts");
+    expect(output).toContain("本地文件");
+    expect(output).not.toContain("/home/flymj");
+  });
+
+  test("keeps prose after a sensitive label but redacts credential-shaped values", () => {
+    expect(replyPathPolicy().sanitize("token 刷新失败：access token 过期，ticket 为空"))
+      .toBe("token 刷新失败：access token 过期，ticket 为空");
+    expect(replyPathPolicy().sanitize("token=AbCdEf1234567890Xyz 已写入"))
+      .toBe("token=[REDACTED] 已写入");
+    expect(replyPathPolicy().sanitize("Authorization: Bearer abcdefghijklmnop"))
+      .not.toContain("abcdefghijklmnop");
+    expect(DEFAULT_PUBLIC_PATH_POLICY.sanitize("access token 过期")).not.toBe("access token 过期");
+  });
+
+  test("the stream projector agrees with whole-text sanitize at every split", () => {
+    const text = "见 src/dispatch/stream-pump.ts:716，绝对路径 /home/flymj/work/a.ts 已隐藏，token=AbCdEf1234567890Xyz";
+    const expected = replyPathPolicy().sanitize(text);
+    for (let size = 1; size < text.length; size += 1) {
+      const projector = new PublicStreamProjector(replyPathPolicy());
+      expect(projector.push(text.slice(0, size)) + projector.push(text.slice(size)) + projector.finish())
+        .toBe(expected);
+    }
   });
 });

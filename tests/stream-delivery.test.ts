@@ -485,9 +485,10 @@ test("multiple progress rounds keep every settled turn complete before the final
   const settledRounds = [
     { outputId: "turn-1", prose: "I will inspect README.md" },
     { outputId: "turn-2", prose: "Next: config.yaml" },
-    // A slashed path candidate is sanitized as a whole once released; the
-    // buffered tail must still survive the settle instead of being dropped.
-    { outputId: "turn-3", prose: "Also checking notes/todo.md", persisted: "Also checking 本地文件" },
+    // A slashed path candidate is held back until it is released; the buffered
+    // tail must still survive the settle instead of being dropped. Reply text
+    // keeps repo-relative paths, so the whole line survives verbatim.
+    { outputId: "turn-3", prose: "Also checking notes/todo.md" },
   ];
   let sequence = 0;
   for (const round of settledRounds) {
@@ -507,9 +508,9 @@ test("multiple progress rounds keep every settled turn complete before the final
     // and fully rendered on the card before the next turn reopens a stream.
     expect(fixture.registry.getMessageEffect(fixture.inboxId)).toMatchObject({
       outputDisposition: "progressed",
-      content: round.persisted ?? round.prose,
+      content: round.prose,
     });
-    expect(fixture.channel.updates.at(-1)?.content).toBe(round.persisted ?? round.prose);
+    expect(fixture.channel.updates.at(-1)?.content).toBe(round.prose);
   }
   sequence += 1;
   await delivery.onOutput({ sequence, outputId: "answer", occurredAt: sequence, kind: "started" });
