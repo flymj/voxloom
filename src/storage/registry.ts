@@ -3231,6 +3231,7 @@ export class Registry {
                 token_digest TEXT NOT NULL UNIQUE CHECK (length(token_digest) = 64 AND token_digest NOT GLOB '*[^0-9a-f]*'),
                 audience TEXT NOT NULL,
                 scope TEXT NOT NULL CHECK (scope IN ('chat','a2a','mcp')),
+                preset TEXT NOT NULL DEFAULT 'management' CHECK (preset IN ('usage','management')),
                 agents_json TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(agents_json)),
                 created_at INTEGER NOT NULL CHECK (typeof(created_at) = 'integer' AND created_at BETWEEN 0 AND 9007199254740991),
                 expires_at INTEGER NOT NULL CHECK (typeof(expires_at) = 'integer' AND expires_at BETWEEN 0 AND 9007199254740991 AND expires_at > created_at),
