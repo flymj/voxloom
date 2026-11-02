@@ -78,6 +78,15 @@ test("refresh grant is form-encoded, rotates tokens and keeps the old refresh to
   expect(error?.message).not.toContain("stale-refresh-token");
 });
 
+test("OAuth discovery honors beforeRequest before any metadata or token request", async () => {
+  let fetched = false;
+  await expect(discoverOAuthEndpoints("https://public.example/mcp", { authorizationServer: "http://169.254.169.254" }, {
+    fetchImpl: async () => { fetched = true; return Response.json({}); },
+    beforeRequest: async url => { if (url.includes("169.254.169.254")) throw new McpError("unreachable", "blocked"); },
+  })).rejects.toBeInstanceOf(McpError);
+  expect(fetched).toBe(false);
+});
+
 test("authorization URL uses PKCE S256 and the code exchange sends the verifier", async () => {
   const server = mock();
   const request = buildAuthorizationUrl({

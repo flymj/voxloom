@@ -530,7 +530,7 @@ function tokenEndpointResolver(config: McpServerConfig, options: McpServiceOptio
       : discoverOAuthEndpoints(config.url, {
         resource: config.auth.resource,
         authorizationServer: config.auth.authorizationServer,
-      }, options).then((found) => found.tokenEndpoint);
+      }, { ...options, beforeRequest: endpointGuard(config, "OAuth") }).then((found) => found.tokenEndpoint);
     return cached;
   };
 }
@@ -543,6 +543,7 @@ export function mcpTokenProvider(
   if (config.auth.kind === "none" || config.auth.kind === "headers") return undefined;
   return credentialTokenProvider(store, config.serverId, {
     ...options,
+    ...(config.auth.kind === "oauth" ? { beforeRequest: endpointGuard(config, "OAuth") } : {}),
     ...(config.auth.kind === "oauth"
       ? { tokenEndpoint: tokenEndpointResolver(config, options), clientId: config.auth.clientId, resource: config.auth.resource }
       : {}),
@@ -550,6 +551,18 @@ export function mcpTokenProvider(
 }
 
 /** A client for a configured server (the run-mounting step builds on this). */
+/** One outbound guard for the MCP endpoint and every OAuth metadata/token exchange it advertises. */
+function endpointGuard(config: McpServerConfig, kind: "MCP" | "OAuth"): (url: string) => Promise<void> {
+  return async url => {
+    let parsed: URL;
+    try { parsed = new URL(url); } catch { throw new McpError("unreachable", `The ${kind} endpoint URL is invalid.`); }
+    const hostClass = mcpHostClass(parsed.hostname);
+    const legacyPrivate = config.allowPrivate === undefined && (hostClass === "loopback" || hostClass === "private");
+    const decision = await checkMcpEndpoint(parsed, { allowPrivate: config.allowPrivate === true || legacyPrivate });
+    if (decision !== "ok") throw new McpError("unreachable", `The ${kind} endpoint is not allowed by the outbound policy.`);
+  };
+}
+
 export function createMcpClient(
   store: CredentialStore,
   config: McpServerConfig,
@@ -568,14 +581,7 @@ export function createMcpClient(
     fetchImpl: options.fetchImpl as McpFetch | undefined,
     // Re-check immediately before every request: a public name that later resolves inward cannot keep a cached
     // save-time decision. Legacy private literals stay usable; link-local/metadata answers are always refused.
-    beforeRequest: async url => {
-      let parsed: URL;
-      try { parsed = new URL(url); } catch { throw new McpError("unreachable", "The MCP endpoint URL is invalid."); }
-      const legacyPrivate = config.allowPrivate === undefined
-        && (mcpHostClass(parsed.hostname) === "loopback" || mcpHostClass(parsed.hostname) === "private");
-      const decision = await checkMcpEndpoint(parsed, { allowPrivate: config.allowPrivate === true || legacyPrivate });
-      if (decision !== "ok") throw new McpError("unreachable", "The MCP endpoint is not allowed by the outbound policy.");
-    },
+    beforeRequest: endpointGuard(config, "MCP"),
   });
 }
 
@@ -712,7 +718,7 @@ export async function authenticateMcpHeadless(
     code,
     headers: config.headers,
     timeoutMs: config.timeoutMs,
-  }, options);
+  }, { ...options, beforeRequest: endpointGuard(config, "OAuth") });
   store.putMcpCredential(serverId, credential);
   return describe(config, store);
 }
@@ -728,6 +734,7 @@ export async function refreshMcpCredential(
   if (config.auth.kind !== "oauth") throw new McpServerError("unsupported", "Only OAuth servers have refresh tokens.");
   const rotated = await refreshStoredCredential(store, serverId, {
     ...options,
+    beforeRequest: endpointGuard(config, "OAuth"),
     tokenEndpoint: tokenEndpointResolver(config, options),
     clientId: config.auth.clientId,
     resource: config.auth.resource,
@@ -752,7 +759,7 @@ export async function beginMcpBrowserAuth(
   const endpoints = await discoverOAuthEndpoints(config.url, {
     resource: config.auth.resource,
     authorizationServer: config.auth.authorizationServer,
-  }, options);
+  }, { ...options, beforeRequest: endpointGuard(config, "OAuth") });
   if (endpoints.authorizationEndpoint === undefined) {
     throw new McpServerError("unsupported", "The authorization server publishes no authorization endpoint.");
   }
@@ -773,7 +780,7 @@ export async function beginMcpBrowserAuth(
         code,
         codeVerifier: request.codeVerifier,
         resource: endpoints.resource,
-      }, options);
+      }, { ...options, beforeRequest: endpointGuard(config, "OAuth") });
       store.putMcpCredential(serverId, credential);
       return describe(config, store);
     },

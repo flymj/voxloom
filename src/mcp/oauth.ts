@@ -14,6 +14,8 @@ export interface OAuthHttpOptions {
   timeoutMs?: number | undefined;
   /** Clock seam (epoch ms). */
   now?: (() => number) | undefined;
+  /** Runs before every OAuth HTTP request; a thrown error aborts before any token is sent. */
+  beforeRequest?: ((url: string) => Promise<void>) | undefined;
 }
 
 function defaultFetch(url: string, init: RequestInit): Promise<Response> {
@@ -38,6 +40,7 @@ async function oauthJson(
     controller.abort();
   }, options.timeoutMs ?? DEFAULT_OAUTH_TIMEOUT_MS);
   try {
+    await options.beforeRequest?.(url);
     let response: Response;
     try {
       response = await fetchImpl(url, {
