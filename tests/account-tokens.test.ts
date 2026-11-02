@@ -60,6 +60,7 @@ test("cookie issuance creates a 14-day chat token and only persists its digest a
     token_digest: createHash("sha256").update(issued.token).digest("hex"),
     audience: ORIGIN,
     scope: "chat",
+    preset: "management",
     agents_json: "[]",
     created_at: issued.expiresAt - 14 * 86_400_000,
     expires_at: issued.expiresAt,
@@ -96,7 +97,7 @@ test("token listing reveals only the current owner's metadata and never usable c
   expect(response.status).toBe(200);
   const body = await response.json() as { tokens: Array<Record<string, unknown>> };
   expect(body.tokens).toEqual([{
-    tokenId: issued.tokenId, accountId: alice.user.userId, audience: ORIGIN, scope: "chat", agents: [],
+    tokenId: issued.tokenId, accountId: alice.user.userId, audience: ORIGIN, scope: "chat", preset: "management", agents: [],
     createdAt: issued.expiresAt - 14 * 86_400_000, expiresAt: issued.expiresAt, revoked: false,
   }]);
   expect(JSON.stringify(body)).not.toContain(issued.token);
