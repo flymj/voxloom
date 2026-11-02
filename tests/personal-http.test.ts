@@ -1000,10 +1000,10 @@ test("mcp servers: add and remove are authenticated, strict and scoped to the ca
   const servers = root + "mcp-servers";
   expect((await response(f.http, request(null, servers, "POST", { serverId: "gitlab", label: "GitLab", url: "https://mcp.example.test/mcp" }))).status).toBe(401);
   expect((await response(f.http, request(f.alice, servers, "POST", { serverId: "gitlab", label: "GitLab" }))).status).toBe(400);
-  const added = await response(f.http, request(f.alice, servers, "POST", { serverId: "gitlab", label: "GitLab", url: "https://mcp.example.test/mcp" }));
+  const added = await response(f.http, request(f.alice, servers, "POST", { serverId: "gitlab", label: "GitLab", url: "https://203.0.113.10/mcp" }));
   expect(added.status).toBe(200);
   expect(await added.json()).toEqual({ serverId: "gitlab", label: "GitLab", readOnly: true });
-  expect(f.calls.at(-1)).toEqual({ method: "addMcpServer", args: [f.alice.user.userId, { serverId: "gitlab", label: "GitLab", url: "https://mcp.example.test/mcp" }] });
+  expect(f.calls.at(-1)).toEqual({ method: "addMcpServer", args: [f.alice.user.userId, { serverId: "gitlab", label: "GitLab", url: "https://203.0.113.10/mcp", auth: "none", readOnly: true, allowPrivate: false, ack: [] }] });
   const removed = await response(f.http, request(f.alice, `${servers}/gitlab`, "DELETE"));
   expect(removed.status).toBe(200);
   expect(await removed.json()).toEqual({ serverId: "gitlab", removed: true });
