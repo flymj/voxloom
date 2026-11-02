@@ -575,9 +575,9 @@ describe("reply path policy", () => {
   });
 
   test("still hides machine-local absolute paths", () => {
-    const output = replyPathPolicy().sanitize("调用链见 /home/flymj/work/src/a.ts");
+    const output = replyPathPolicy().sanitize(`调用链见 ${homedir()}/work/src/a.ts`);
     expect(output).toContain("本地文件");
-    expect(output).not.toContain("/home/flymj");
+    expect(output).not.toContain(homedir());
   });
 
   test("keeps prose after a sensitive label but redacts credential-shaped values", () => {
@@ -591,7 +591,7 @@ describe("reply path policy", () => {
   });
 
   test("the stream projector agrees with whole-text sanitize at every split", () => {
-    const text = "见 src/dispatch/stream-pump.ts:716，绝对路径 /home/flymj/work/a.ts 已隐藏，token=AbCdEf1234567890Xyz";
+    const text = `见 src/dispatch/stream-pump.ts:716，绝对路径 ${homedir()}/work/a.ts 已隐藏，token=AbCdEf1234567890Xyz`;
     const expected = replyPathPolicy().sanitize(text);
     for (let size = 1; size < text.length; size += 1) {
       const projector = new PublicStreamProjector(replyPathPolicy());

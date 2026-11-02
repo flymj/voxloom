@@ -1,7 +1,7 @@
 import { afterEach, expect, spyOn, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { mkdtempSync, realpathSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { CHANNEL_LEDGER_SCHEMA_VERSION, ChannelTaskLedger, PLATFORM_OWNER_ACCOUNT_ID } from "../src/accounts/personal-tools/channel-ledger.ts";
@@ -396,8 +396,8 @@ test("native progress rows remain visible across unclassified streamed tool-turn
 
 test("native progress sanitizes local paths before clipping", async () => {
  const f=fixture("group",true);
- f.log.appendBatch(f.id,f.user,false,[{source:{taskId:f.id,runRound:1,sourceSeq:1},event:{kind:"body.commit",purpose:"progress",outputId:"p",text:"已读取 /home/flymj/.voxloom/data/private.json"}}]);
+ f.log.appendBatch(f.id,f.user,false,[{source:{taskId:f.id,runRound:1,sourceSeq:1},event:{kind:"body.commit",purpose:"progress",outputId:"p",text:`已读取 ${homedir()}/.voxloom/data/private.json`}}]);
  f.ledger.publishStreamVersion(f.id,1,"sanitized");f.pump("group",true);await f.tick();
  expect(f.calls.at(-1)!.progress).toHaveLength(1);
- expect(JSON.stringify(f.calls)).not.toContain("/home/flymj");
+ expect(JSON.stringify(f.calls)).not.toContain(homedir());
 });
