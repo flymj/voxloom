@@ -4,7 +4,7 @@
  *
  * Read-only means: no writable store open, no migration, no session expiry, no file or directory created, no handshake
  * with the executor link. The only processes it may spawn are `<dws> version` (replaced minimal env), the OS service-state
- * query (`systemctl is-active` / `launchctl print`), and the `id -u` the production boundary gate itself runs.
+ * query (`systemctl is-active` / `launchctl print`), read-only plist extraction (`plutil`), and the `id -u` the production boundary gate itself runs.
  *
  * Output never contains secrets: file contents are never read into a message (the secret file is only stat'ed), and
  * details carry paths, counts, codes and versions only.
@@ -16,10 +16,10 @@
  */
 import { runIsolation } from "../accounts/personal-tools/isolation-cli.ts";
 import { createHash } from "node:crypto";
-import { lstatSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { accessSync, constants, lstatSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { connect as netConnect } from "node:net";
-import { join } from "node:path";
+import { isAbsolute, join } from "node:path";
 import { PersonalControlError } from "../accounts/personal-tools/control-validation.ts";
 import { PersonalControlStore, PersonalRecoveryError } from "../accounts/personal-tools/control-store.ts";
 import { createPersonalCredentialDirs } from "../accounts/personal-tools/credential-dirs.ts";
@@ -219,7 +219,7 @@ function systemDeps(): TrialDeps {
 
 /** The keys a Console process reads that this preflight evaluates. VOXLOOM_DATA_DIR is only a hint (see runTrialCheck). */
 export const CONSOLE_CONFIG_KEYS = [
-  "VOXLOOM_EXECUTOR_LINK_DIR", "VOXLOOM_EXECUTOR_LINK_GROUP", "VOXLOOM_EXECUTOR_LINK_GROUP_GID", "VOXLOOM_EXECUTOR_SECRET_FILE",
+  "VOXLOOM_EXECUTOR_MODE", "VOXLOOM_EXECUTOR_LINK_DIR", "VOXLOOM_EXECUTOR_LINK_GROUP", "VOXLOOM_EXECUTOR_LINK_GROUP_GID", "VOXLOOM_EXECUTOR_SECRET_FILE",
   "VOXLOOM_EXECUTOR_CODE_DIR", "VOXLOOM_DWS_BINARY", "VOXLOOM_DWS_SHA256", "VOXLOOM_PERSONAL_PROVIDER_SANDBOX", "VOXLOOM_PERSONAL_REHEARSAL",
   "VOXLOOM_DATA_DIR",
 ] as const;
@@ -229,7 +229,7 @@ interface ConsoleConfig { kind: "found"; description: string; values: Record<str
 type ConsoleConfigResult = ConsoleConfig | { kind: "none"; looked: string[] } | { kind: "unreadable"; path: string };
 
 /** Splits a systemd `Environment=` value into `KEY=VALUE` assignments. Tolerant: quotes, backslash escapes, anything odd is skipped. */
-export function parseSystemdEnvironment(value: string): Array<[string, string]> {
+function splitSystemdWords(value: string): string[] {
   const tokens: string[] = [];
   let current = ""; let quote: string | null = null; let started = false;
   for (let i = 0; i < value.length; i += 1) {
@@ -244,8 +244,12 @@ export function parseSystemdEnvironment(value: string): Array<[string, string]> 
     else { current += ch; started = true; }
   }
   if (started || current !== "") tokens.push(current);
+  return tokens;
+}
+
+export function parseSystemdEnvironment(value: string): Array<[string, string]> {
   const out: Array<[string, string]> = [];
-  for (const token of tokens) {
+  for (const token of splitSystemdWords(value)) {
     const eq = token.indexOf("=");
     if (eq > 0 && /^[A-Za-z_][A-Za-z0-9_]*$/u.test(token.slice(0, eq))) out.push([token.slice(0, eq), token.slice(eq + 1)]);
   }
@@ -366,6 +370,65 @@ export function parseDwsVersion(text: string): { version: string; commit: string
 
 // ------------------------------------------------------------------ executor installation
 
+const isLocalExecutor = (deps: TrialDeps) => deps.env.VOXLOOM_EXECUTOR_MODE === "local";
+const consoleHome = (deps: TrialDeps) => deps.home ?? deps.env.HOME ?? homedir();
+const LOCAL_SERVICE = "voxloom-local-executor.service";
+const LOCAL_LABEL = "com.voxloom.local-executor";
+const LOCAL_CONFIG_FIX = "在当前用户的 Console 服务配置中设置 VOXLOOM_EXECUTOR_MODE=local、VOXLOOM_EXECUTOR_LINK_DIR、VOXLOOM_EXECUTOR_LINK_GROUP_GID 和 VOXLOOM_EXECUTOR_SECRET_FILE，然后重启该用户的 Console 服务。";
+function localUnitPath(deps: TrialDeps): string {
+  return deps.platform === "darwin" ? join(consoleHome(deps), "Library/LaunchAgents", `${LOCAL_LABEL}.plist`)
+    : join(consoleHome(deps), ".config/systemd/user", LOCAL_SERVICE);
+}
+function localServiceFix(deps: TrialDeps): string {
+  return deps.platform === "darwin"
+    ? `检查 ${localUnitPath(deps)}，然后用 launchctl kickstart -k gui/${deps.uid}/${LOCAL_LABEL} 启动当前用户的执行服务。`
+    : `检查 ${localUnitPath(deps)}，然后用 systemctl --user start ${LOCAL_SERVICE} 启动当前用户的执行服务；用 systemctl --user status ${LOCAL_SERVICE} 查看原因。`;
+}
+
+/** Inspect the user service's configured executable, never execute it or infer an authenticated session. */
+async function checkLocalInstallation(deps: TrialDeps): Promise<TrialItem[]> {
+  const path = localUnitPath(deps), fix = localServiceFix(deps);
+  const title = "当前用户执行服务配置";
+  let args: string[] = [];
+  try {
+    const st = lstatSync(path);
+    if (!st.isFile() || (st.uid !== deps.uid && st.uid !== 0) || (st.mode & 0o022)) throw new Error("unsafe_unit");
+  } catch {
+    return [item("executor_code", "本机执行服务程序", "skip", "先修复当前用户的执行服务配置。"),
+      item("executor_unit", title, "fail", `用户服务配置缺失或不安全：${path}（需为当前用户或 root 拥有、其他用户不可写的普通文件）。`, fix)];
+  }
+  if (deps.platform === "darwin") {
+    const result = await deps.run("plutil", ["-extract", "ProgramArguments", "json", "-o", "-", path], { env: minimalEnv(), timeoutMs: CHILD_TIMEOUT_MS });
+    try { const parsed: unknown = JSON.parse(result.stdout); if (result.status === 0 && Array.isArray(parsed) && parsed.every(value => typeof value === "string")) args = parsed; } catch { /* invalid config */ }
+  } else {
+    let drops: string[] = [];
+    try { drops = readdirSync(`${path}.d`).filter(name => name.endsWith(".conf")).sort().map(name => join(`${path}.d`, name)); } catch { /* no drop-ins */ }
+    for (const file of [path, ...drops]) {
+      try {
+        const st = lstatSync(file);
+        if (!st.isFile() || (st.uid !== deps.uid && st.uid !== 0) || (st.mode & 0o022)) throw new Error("unsafe_unit");
+        for (const line of readFileSync(file, "utf8").split(/\r?\n/u)) {
+          const match = /^\s*ExecStart\s*=(.*)$/u.exec(line);
+          if (match) args = splitSystemdWords(match[1]!);
+        }
+      } catch { args = []; break; }
+    }
+  }
+  const unit = item("executor_unit", title, "ok", `${path} 存在，使用当前用户服务。`);
+  const executable = args[0];
+  if (!executable || !isAbsolute(executable) || !args.includes("agent-executor")) {
+    return [item("executor_code", "本机执行服务程序", "fail", "无法从用户服务配置确认绝对路径的 VoxLoom agent-executor 命令。", fix), unit];
+  }
+  try {
+    const st = statSync(executable);
+    accessSync(executable, constants.X_OK);
+    if (!st.isFile() || !(st.mode & 0o111) || (st.mode & 0o022) || (st.uid !== deps.uid && st.uid !== 0)) throw new Error("unsafe_executable");
+    return [item("executor_code", "本机执行服务程序", "ok", `${executable} 存在、可执行且其他用户不可写；local 模式使用 Console 同一系统帐号，无需隔离代码副本。`), unit];
+  } catch {
+    return [item("executor_code", "本机执行服务程序", "fail", `用户服务配置的程序缺失、不可执行或权限不安全：${executable}。`, `更新当前用户安装的 VoxLoom，并检查用户服务的程序路径及文件权限。${fix}`), unit];
+  }
+}
+
 function checkCode(env: TrialDeps["env"]): TrialItem {
   const title = "执行服务代码副本";
   const codeDir = env.VOXLOOM_EXECUTOR_CODE_DIR ?? DEFAULT_EXECUTOR_CODE_DIR;
@@ -398,10 +461,10 @@ function checkUnit(platform: string, env: TrialDeps["env"]): TrialItem {
 const CONFIG_FIX = "在 Console 的运行环境中设置 VOXLOOM_EXECUTOR_LINK_DIR、VOXLOOM_EXECUTOR_LINK_GROUP（或 VOXLOOM_EXECUTOR_LINK_GROUP_GID）、"
   + "VOXLOOM_EXECUTOR_SECRET_FILE 三项，然后重启 Console；macOS 可用执行服务安装脚本的 --wire-console 自动写入管理员的 console LaunchAgent，或在 deploy/launchd/install.sh 运行时带上这些变量；安装脚本结尾会打印具体取值（见 deploy/agent-executor/README.md「Console configuration」）。";
 
-function checkLinkDir(config: ResolvedExecutorConfig | null, uid: number): TrialItem {
+function checkLinkDir(config: ResolvedExecutorConfig | null, uid: number, local = false): TrialItem {
   const title = "执行服务链接目录";
   if (config === null) return item("executor_link_dir", title, "skip", "依赖 Console 执行服务配置，配置解析后再检查。");
-  const fix = `让该目录属主为运行 Console 的用户、属组为链接组、权限为 0750：sudo chown <管理员>:<链接组> '${config.linkDir}' && sudo chmod 0750 '${config.linkDir}'；`
+  const fix = local ? `链接目录应归运行 Console 的当前用户、属组 gid ${config.linkGroupGid}，权限为 0750。当前用户可用 chmod 0750 修复目录权限；检查本机执行服务与 Console 的链接目录配置。` : `让该目录属主为运行 Console 的用户、属组为链接组、权限为 0750：sudo chown <管理员>:<链接组> '${config.linkDir}' && sudo chmod 0750 '${config.linkDir}'；`
     + "若目录不存在，重新运行执行服务安装脚本。";
   let st;
   try { st = lstatSync(config.linkDir); }
@@ -415,10 +478,10 @@ function checkLinkDir(config: ResolvedExecutorConfig | null, uid: number): Trial
   return item("executor_link_dir", title, "ok", `${config.linkDir} 属主、属组与权限 0750 均正确。`);
 }
 
-function checkSecret(config: ResolvedExecutorConfig | null, uid: number): TrialItem {
-  const title = "管理员侧链接密钥文件";
+function checkSecret(config: ResolvedExecutorConfig | null, uid: number, local = false): TrialItem {
+  const title = local ? "Console 侧链接密钥文件" : "管理员侧链接密钥文件";
   if (config === null) return item("executor_secret", title, "skip", "依赖 Console 执行服务配置，配置解析后再检查。");
-  const fix = `密钥文件应由运行 Console 的用户拥有且权限不超过 0600：chmod 600 '${config.secretFile}'；文件不存在时重新运行执行服务安装脚本（不会改动现有密钥以外的内容）。`;
+  const fix = local ? `当前用户的 Console 与本机执行服务应配置同一密钥文件；文件须归当前用户、非空且权限不超过 0600，可用 chmod 600 修复权限。请检查 ${config.secretFile}。` : `密钥文件应由运行 Console 的用户拥有且权限不超过 0600：chmod 600 '${config.secretFile}'；文件不存在时重新运行执行服务安装脚本（不会改动现有密钥以外的内容）。`;
   let st;
   try { st = lstatSync(config.secretFile); }
   catch { return item("executor_secret", title, "fail", `密钥文件不存在：${config.secretFile}`, fix); }
@@ -436,9 +499,18 @@ function checkSecret(config: ResolvedExecutorConfig | null, uid: number): TrialI
 type ServiceState = "active" | "inactive" | "unknown";
 
 async function serviceState(deps: TrialDeps): Promise<ServiceState> {
-  const darwin = deps.platform === "darwin";
+  const darwin = deps.platform === "darwin", local = isLocalExecutor(deps);
+  const env = minimalEnv();
+  if (local) {
+    env.HOME = consoleHome(deps);
+    if (!darwin) {
+      env.XDG_RUNTIME_DIR = deps.env.XDG_RUNTIME_DIR || `/run/user/${deps.uid}`;
+      env.DBUS_SESSION_BUS_ADDRESS = deps.env.DBUS_SESSION_BUS_ADDRESS || `unix:path=${env.XDG_RUNTIME_DIR}/bus`;
+    }
+  }
   const result = await deps.run(darwin ? "launchctl" : "systemctl",
-    darwin ? ["print", `system/${LAUNCHD_LABEL}`] : ["is-active", SERVICE_NAME], { env: minimalEnv(), timeoutMs: CHILD_TIMEOUT_MS });
+    darwin ? ["print", local ? `gui/${deps.uid}/${LOCAL_LABEL}` : `system/${LAUNCHD_LABEL}`]
+      : local ? ["--user", "is-active", LOCAL_SERVICE] : ["is-active", SERVICE_NAME], { env, timeoutMs: CHILD_TIMEOUT_MS });
   if (result.missing || result.timedOut) return "unknown";
   if (darwin) {
     if (result.status === 0) return /\bstate = running\b/u.test(result.stdout) ? "active" : "inactive";
@@ -454,6 +526,7 @@ async function checkSession(config: ResolvedExecutorConfig | null, deps: TrialDe
   if (config === null) return item("executor_session", title, "skip", "依赖 Console 执行服务配置，配置解析后再检查。");
   const darwin = deps.platform === "darwin";
   const state = await serviceState(deps);
+  if (state === "inactive" && isLocalExecutor(deps)) return item("executor_session", title, "fail", `当前用户执行服务（${darwin ? LOCAL_LABEL : LOCAL_SERVICE}）没有在运行，Console 收不到会话。`, localServiceFix(deps));
   if (state === "inactive") {
     return item("executor_session", title, "fail", `执行服务（${darwin ? LAUNCHD_LABEL : SERVICE_NAME}）没有在运行，Console 收不到会话。`,
       darwin ? `sudo launchctl kickstart -k system/${LAUNCHD_LABEL}；若提示找不到服务，重新运行 ${installer("darwin")}。`
@@ -467,7 +540,7 @@ async function checkSession(config: ResolvedExecutorConfig | null, deps: TrialDe
   }
   if (probe === "denied") {
     return item("executor_session", title, "fail", `没有权限连接 ${socketPath}。`,
-      "当前用户需在链接组（默认 voxloom-link）中；加入后重新登录（组成员关系只在登录时读取），再重启 Console。");
+      isLocalExecutor(deps) ? "确认 Console 与本机执行服务使用同一系统帐号，链接目录归该帐号且权限为 0750，socket 的属组与 Console 配置一致、权限为 0660。" : "当前用户需在链接组（默认 voxloom-link）中；加入后重新登录（组成员关系只在登录时读取），再重启 Console。");
   }
   if (probe === "refused" || probe === "timeout") {
     return item("executor_session", title, "fail", `${socketPath} 存在但没有进程在监听（${probe === "timeout" ? "连接超时" : "连接被拒绝"}）。`,
@@ -476,7 +549,7 @@ async function checkSession(config: ResolvedExecutorConfig | null, deps: TrialDe
   const service = state === "active" ? "服务状态：运行中" : "服务状态：无法查询";
   return item("executor_session", title, "warn",
     `无法从命令行确认会话在线（为避免被误当作执行服务，不做带密钥证明的握手）。已做的只读探测：${service}；链接 socket 可连接（只连接，不发送数据）。`,
-    "在 Console 打开「我的账号」，DWS 一行显示“dws：可用”即表示会话已在线；显示“dws：不可用（执行服务未在线）”时，重启执行服务后再看；显示“（隔离边界未验证）”时，重新运行边界验证。");
+    isLocalExecutor(deps) ? `请在 Console 确认执行服务会话状态；socket 可连接不能证明已认证。${localServiceFix(deps)}` : "在 Console 打开「我的账号」，DWS 一行显示“dws：可用”即表示会话已在线；显示“dws：不可用（执行服务未在线）”时，重启执行服务后再看；显示“（隔离边界未验证）”时，重新运行边界验证。");
 }
 
 // ------------------------------------------------------------------ boundary report
@@ -752,15 +825,16 @@ export async function runTrialCheck(root: string, overrides: Partial<TrialDeps> 
   let config: ResolvedExecutorConfig | null = null;
   try { config = resolveExecutorConfig(undefined, deps.env); } catch { config = null; }
   const items: TrialItem[] = [...source.items];
-  items.push(checkCode(deps.env));
-  items.push(checkUnit(deps.platform, deps.env));
+  const local = isLocalExecutor(deps);
+  if (local) items.push(...await checkLocalInstallation(deps));
+  else { items.push(checkCode(deps.env)); items.push(checkUnit(deps.platform, deps.env)); }
   items.push(config === null
-    ? item("executor_console_config", "Console 执行服务配置", "fail", "Console 的执行服务配置没有解析出来：链接目录、链接组或密钥文件有缺失（或链接组名查不到）。", CONFIG_FIX)
+    ? item("executor_console_config", "Console 执行服务配置", "fail", "Console 的执行服务配置没有解析出来：链接目录、链接组或密钥文件有缺失（或链接组名查不到）。", local ? LOCAL_CONFIG_FIX : CONFIG_FIX)
     : item("executor_console_config", "Console 执行服务配置", "ok", `链接目录 ${config.linkDir}，链接组 gid ${config.linkGroupGid}，密钥文件 ${config.secretFile}。`));
-  items.push(checkLinkDir(config, deps.uid));
-  items.push(checkSecret(config, deps.uid));
+  items.push(checkLinkDir(config, deps.uid, local));
+  items.push(checkSecret(config, deps.uid, local));
   items.push(await checkSession(config, deps));
-  items.push(checkBoundary(root, deps));
+  items.push(local ? item("boundary_report", "隔离边界报告", "skip", "Console 已明确配置 local 模式：执行服务使用同一系统帐号及该帐号的权限，不声称跨帐号隔离，无需隔离边界报告。") : checkBoundary(root, deps));
   const binary = checkDwsBinary(deps.env);
   items.push(binary.item);
   items.push(await checkDwsVersion(binary.path, deps));
