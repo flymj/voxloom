@@ -201,7 +201,12 @@ async function harness(scripts: Record<string, Step[]>) {
       await service.drain();
     } finally { db.close(); }
   });
-  return { dispatch, registry, service, ledger, coordinator, upstream, bind, say, sends, settle, quiet, tick, intakes, taskIds, trace, user, connectFor, permissions, dispatcher, provision };
+  const runtimePhase = (requestId: string) => {
+    const db = new Database(join(root, "control/personal-tools.sqlite"), { readonly: true });
+    try { return db.query<{ phase: string }, [string]>("SELECT phase FROM personal_runtime_slots WHERE request_id=?").get(requestId)?.phase; }
+    finally { db.close(); }
+  };
+  return { dispatch, registry, service, ledger, coordinator, upstream, bind, say, sends, settle, quiet, tick, intakes, taskIds, trace, user, connectFor, permissions, dispatcher, provision, runtimePhase };
 }
 
 const textsTo = (h: Awaited<ReturnType<typeof harness>>, needle: string) => h.sends().filter((s) => s.target.includes(needle)).map((s) => s.text);
@@ -220,6 +225,11 @@ test('robot message crosses the real executor and is sent by the source channel 
   expect(h.coordinator.dingTalkMessageStatus(U1, intake!.requestId!, delivery.deliveryId)).toMatchObject({ status: 'sent', sender: 'channel_robot' });
   await h.settle(() => h.upstream.log.requests.some(text => text.includes('channel_robot')));
   expect(h.upstream.log.requests.some(text => text.includes('channel_robot'))).toBe(true);
+  // Receipt consumption starts another model turn; it does not prove that
+  // turn or its Runtime owner closed. Finish the scenario before teardown.
+  await h.settle(() => h.sends().some(row => row.text === 'Done M-ROBOT') && h.runtimePhase(intake!.requestId!) === 'closed', 5000);
+  expect((await h.service.task(U1, intake!.requestId!)).status).toBe('completed');
+  expect(h.runtimePhase(intake!.requestId!)).toBe('closed');
 }, 90000);
 
 describe("DingTalk private tasks end to end (real executor child)", () => {
