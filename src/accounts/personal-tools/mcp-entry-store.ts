@@ -254,14 +254,15 @@ export class McpEntryStore {
   }
 
   /** Revoke one task-scoped receipt. The guest session itself stays live; other tasks are unaffected. */
-  revokeGuestReceipt(receipt: string): { taskId: string } | null {
+  revokeGuestReceipt(receipt: string): { taskId: string; alreadyRevoked: boolean } | null {
     if (!/^vtr_[0-9a-f]{64}$/u.test(receipt)) return null;
     const digest = createHash("sha256").update(receipt).digest("hex");
     return this.db.transaction(() => {
-      const row = this.db.query("SELECT task_id FROM personal_mcp_guest_receipts WHERE receipt_digest=? AND revoked=0").get(digest) as { task_id: string } | null;
+      const row = this.db.query("SELECT task_id,revoked FROM personal_mcp_guest_receipts WHERE receipt_digest=?").get(digest) as { task_id: string; revoked: number } | null;
       if (row === null) return null;
+      if (row.revoked === 1) return { taskId: row.task_id, alreadyRevoked: true };
       this.db.query("UPDATE personal_mcp_guest_receipts SET revoked=1 WHERE receipt_digest=?").run(digest);
-      return { taskId: row.task_id };
+      return { taskId: row.task_id, alreadyRevoked: false };
     })();
   }
 

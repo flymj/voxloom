@@ -202,7 +202,9 @@ export async function executeInboundTool(name: string, args: Record<string, unkn
         const team = teamId === undefined ? undefined : { teamId, revision: teamRevision! };
         if (team !== undefined && !featureEnabled("teams")) return toolError("team_unavailable", "Teams are not enabled in this build.");
         const entry = context.service.mcpEntry(ref.ownerAccountId, ref.agentId);
-        if (entry !== null) {
+        // An owner calling their own Agent uses the current owned definition, not a possibly stale published entry.
+        const ownerCall = principal.userId === ref.ownerAccountId && principal.anonymous !== true && principal.guest !== true;
+        if (entry !== null && !ownerCall) {
           if (principal.guest === true && (entry.audience !== "public" || !entry.anonymousExecution)) {
             return toolError("anonymous_execution_required", "This entry does not enable anonymous execution. Sign in with a personal mcp-scoped token.");
           }
@@ -301,7 +303,7 @@ export async function executeInboundTool(name: string, args: Record<string, unkn
         const receipt = requireString(args.receipt, "receipt", 1, 128);
         const revoked = service.revokeGuestReceipt(receipt);
         if (revoked === null) return toolError("not_found", "Receipt not found or already revoked.");
-        return ok({ revoked: true, taskId: revoked.taskId });
+        return ok({ revoked: true, taskId: revoked.taskId, alreadyRevoked: revoked.alreadyRevoked });
       }
       case "cancel_task": {
         const taskId = requireString(args.taskId, "taskId", 1, 128);

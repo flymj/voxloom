@@ -942,7 +942,11 @@ async function agentConfigure(rest: readonly string[], context: MyContext): Prom
         const items = failed.items ?? [];
         const lines = ["此变更需要确认，未写入。逐项确认后重试：",
           ...items.filter(item => item.tier === "confirm").map(item => `  --ack ${item.key}   # ${item.field}: ${brief(item.before)} → ${brief(item.after)}`)];
-        return { code: CONFIRMATION_REQUIRED_EXIT_CODE, stdout: context.json ? JSON.stringify({ code: failed.code, items }) : "", stderr: context.json ? "" : lines.join("\n") };
+        const requiredAcks = items.filter(item => item.tier === "confirm").map(item => item.key);
+        return { code: CONFIRMATION_REQUIRED_EXIT_CODE, stdout: context.json ? JSON.stringify({
+          code: failed.code, written: false, confirmationRequired: true, items, requiredAcks,
+          rerunWith: requiredAcks.map(key => `--ack ${key}`),
+        }) : "", stderr: context.json ? "" : lines.join("\n") };
       }
       throw error;
     }

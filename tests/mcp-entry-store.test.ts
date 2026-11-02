@@ -87,10 +87,10 @@ test("task receipts resolve only their own guest task while the guest is live", 
   expect(store.resolveGuestReceipt(rotated, 1_002)?.taskId).toBe("task-1");
   expect(store.resolveGuestReceipt("vtr_" + "0".repeat(64), 1_001)).toBeNull();
   const second = store.issueGuestReceipt(guest.guestId, "entry-1", "task-2", 1_002)!;
-  expect(store.revokeGuestReceipt(rotated)).toEqual({ taskId: "task-1" });
+  expect(store.revokeGuestReceipt(rotated)).toEqual({ taskId: "task-1", alreadyRevoked: false });
   expect(store.resolveGuestReceipt(rotated, 1_003)).toBeNull();
   expect(store.resolveGuestReceipt(second, 1_003)?.taskId).toBe("task-2");
-  expect(store.revokeGuestReceipt(rotated)).toBeNull();
+  expect(store.revokeGuestReceipt(rotated)).toEqual({ taskId: "task-1", alreadyRevoked: true });
   store.revokeGuest(guest.sessionId);
   expect(store.resolveGuestReceipt(second, 1_004)).toBeNull();
 });

@@ -530,6 +530,18 @@ test("private, bearer and write MCP setup requires explicit acknowledgements and
   const metadata = await my(["mcp", "add", "--id", "metadata", "--label", "Metadata", "--url", "http://169.254.169.254/latest/meta-data", "--allow-private", "--ack", "private", "--json"], { json: true });
   expect(metadata.code).toBe(2);
   expect(metadata.stderr).toContain("INVALID_INPUT");
+  const ipv6Cases: Array<{ url: string; private: boolean }> = [
+    { url: "https://[fd00::1]/mcp", private: false },
+    { url: "https://[fe80::1]/mcp", private: true },
+    { url: "https://[::ffff:169.254.169.254]/mcp", private: true },
+    { url: "https://[::ffff:127.0.0.1]/mcp", private: false },
+  ];
+  for (const [index, item] of ipv6Cases.entries()) {
+    const ipv6 = await my(["mcp", "add", "--id", `ipv6-${index}`, "--label", "IPv6", "--url", item.url,
+      ...(item.private ? ["--allow-private", "--ack", "private"] : []), "--json"], { json: true });
+    expect(ipv6.code, item.url).toBe(2);
+    expect(ipv6.stderr).toContain("INVALID_INPUT");
+  }
 });
 
 test("CLI and Console hit the same server CAS: a Console save makes the CLI's stale apply/delete conflict, and vice versa", async () => {
@@ -892,6 +904,22 @@ test("agent inspect and configure bind existing MCP/continuous resources through
   const cleared = await my(["agent", "configure", "--agent", created.agentId, "--mcp-server", "none", "--ack", "mcpServers~:docs", "--json"], { json: true });
   expect(cleared.code).toBe(0);
   expect(JSON.parse(cleared.stdout).mcpServers).toEqual([]);
+});
+
+test("an owner can task their own published Agent before and after entry withdrawal", async () => {
+  const { my, login, agent } = await cli();
+  await login();
+  const created = await agent("自用发布助手");
+  const revision = JSON.parse((await my(["agent", "inspect", "--agent", created.agentId, "--json"], { json: true })).stdout).revision as number;
+  const published = JSON.parse((await my(["agent", "publish", "--agent", created.agentId, "--expected-revision", String(revision),
+    "--audience", "registered", "--json"], { json: true })).stdout) as { revision: number };
+  expect((await my(["agent", "update", "--agent", created.agentId, "--name", "自用发布助手 2", "--json"], { json: true })).code).toBe(0);
+  const first = await my(["task", "create", "--agent", created.agentId, "--input", "owner after update", "--json"], { json: true });
+  expect(first.code, first.stderr).toBe(0);
+  const withdrawn = await my(["agent", "unpublish", "--agent", created.agentId, "--expected-revision", String(published.revision), "--json"], { json: true });
+  expect(withdrawn.code, withdrawn.stderr).toBe(0);
+  const second = await my(["task", "create", "--agent", created.agentId, "--input", "owner after unpublish", "--json"], { json: true });
+  expect(second.code, second.stderr).toBe(0);
 });
 
 test("task create/list use the personal task routes and surface the generated idempotency key", async () => {
