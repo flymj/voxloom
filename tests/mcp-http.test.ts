@@ -91,7 +91,7 @@ test("operator: create, ack for write, update in place, list, delete; bearer is 
   // A private endpoint is refused until the owner explicitly acknowledges it.
   const noAck = await f.callRaw("/mcp/servers/no-ack", "PUT", { label: "No ack", url: up.url, auth: { kind: "none" }, readOnly: true });
   expect(noAck.status).toBe(409);
-  expect(await noAck.json()).toMatchObject({ code: "private_endpoint_required" });
+  expect(await noAck.json()).toMatchObject({ code: "confirmation_required", changes: ["private"] });
   // validation errors
   const bad = await f.call("/mcp/servers/bad", "PUT", body(up, { url: "ftp://example.com/mcp" }));
   expect(bad.status).toBe(400);

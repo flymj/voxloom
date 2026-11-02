@@ -72,7 +72,7 @@ test("oauth drafts are refused with 422 and invalid bodies with 400", async () =
   expect(bad.body.code).toBe("invalid_request");
   const noAck = await f.draft({ label: "X", url: f.upstream.url, auth: { kind: "none" }, acknowledged: [] });
   expect(noAck.status).toBe(409);
-  expect(noAck.body.code).toBe("private_endpoint_required");
+  expect(noAck.body).toMatchObject({ code: "confirmation_required", changes: ["private"] });
 });
 
 test("suggestedId is kebab-cased from the label or host and deduplicated against existing ids", async () => {

@@ -1,7 +1,7 @@
 import type { FeatureContext } from "../types.ts";
 import { button, check, el, field, input, note, select } from "../../ui/dom.ts";
 import { confirmCheckbox, drawer, errorBar, fieldError, foldSection, levelBadge, stepper, toast } from "../../ui/index.ts";
-import { putServer, isCancelled } from "./actions.ts";
+import { draftServer, putServer, isCancelled } from "./actions.ts";
 import { credentialLines, type CredentialPartRef } from "./credential-lines.ts";
 import { EMPTY_TOOLS_TEXT, ID_TAKEN_TEXT, LOWER_CONFIRM_TEXT, OAUTH_DRAFT_TEXT, REASON_TEXT, SOURCE_TEXT, WRITE_EXPLAIN_TEXT, describeMcpError } from "./messages.ts";
 import { LEVELS, SERVER_ID, authBody, hostLabel, levelRank, lines, parseDraft, parseHeaders, suggestId, toolsBody, urlError, validHeaderName, type AuthKind, type Level, type McpAuth, type McpServer, type McpTool } from "./model.ts";
@@ -166,7 +166,7 @@ export function openServerDrawer(o: ServerDrawerOptions): void {
     loading.replaceChildren(note("正在连接并读取工具…"));
     panel.setBusy(true);
     try {
-      const res = parseDraft(await ctx.request("/mcp/test-draft", { method: "POST", body: compact({ label: c.label, url: url.value.trim(), auth: c.auth, headers: c.headers, timeoutMs: c.timeoutMs, bearer: c.bearer, secretHeaders: c.secretHeaders }) }));
+      const res = parseDraft(await draftServer(ctx, compact({ label: c.label, url: url.value.trim(), auth: c.auth, headers: c.headers, timeoutMs: c.timeoutMs, bearer: c.bearer, secretHeaders: c.secretHeaders })));
       if (!o.alive()) return;
       panel.setBusy(false);
       if (!res.ok) { show(0); errorHost.replaceChildren(errorBar({ code: res.reason, message: REASON_TEXT[res.reason] ?? REASON_TEXT["invalid_response"]! })); return; }

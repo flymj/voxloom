@@ -1499,6 +1499,7 @@ export class PersonalToolsService implements PersonalHttpService {
       addScopedMcpServer(tenant, CredentialStore.open(tenant.credentialsFile), {
         serverId: input.serverId, label: input.label, url: input.url, auth: { kind: auth }, readOnly,
         ...(input.bearerToken === undefined ? {} : { bearerToken: input.bearerToken }),
+        ...(input.allowPrivate === true ? { allowPrivate: true } : {}),
       });
     } catch (error) {
       const message = error instanceof Error ? error.message : "MCP server could not be added.";

@@ -12,6 +12,7 @@ import {
 import type { CredentialStore, McpCredential, McpCredentialInput } from "../secrets/credential-store.ts";
 import { mcpCredentialComplete, mcpCredentialView, mcpSecretHeadersOf, type McpCredentialView } from "./credential-view.ts";
 import { McpClient, McpError, type McpFetch, type McpTool, type TokenProvider } from "./client.ts";
+import { checkMcpEndpoint, mcpHostClass } from "./endpoint-policy.ts";
 import {
   buildAuthorizationUrl,
   credentialTokenProvider,
@@ -144,6 +145,8 @@ export interface AddMcpServerInput {
   timeoutMs?: number | undefined;
   readOnly?: boolean | undefined;
   tools?: McpServerInput["tools"] | undefined;
+  /** The owner explicitly allowed a private/loopback endpoint; link-local is still refused. */
+  allowPrivate?: boolean | undefined;
   /** `knowloom` registers a KnowLoom knowledge source: bearer auth, read-only, URL ending in /mcp. */
   profile?: "knowloom" | undefined;
   /** Bearer token to store with the server (kind `bearer` only). */
@@ -201,6 +204,7 @@ export function addMcpServer(paths: VoxLoomPaths, store: CredentialStore, input:
     ...(input.timeoutMs === undefined ? {} : { timeoutMs: input.timeoutMs }),
     ...(input.readOnly === undefined ? {} : { readOnly: input.readOnly }),
     ...(input.tools === undefined ? {} : { tools: input.tools }),
+    ...(input.allowPrivate === true ? { allowPrivate: true } : {}),
     ...(input.profile === undefined ? {} : { profile: input.profile }),
     createdAt: new Date().toISOString(),
   };
@@ -264,6 +268,7 @@ export function updateMcpServer(paths: VoxLoomPaths, store: CredentialStore, inp
     timeoutMs: input.timeoutMs ?? (input.keepTimeout === true ? existing.timeoutMs : undefined),
     ...(input.readOnly === undefined ? {} : { readOnly: input.readOnly }),
     ...(input.tools === undefined ? {} : { tools: input.tools }),
+    ...((input.allowPrivate ?? existing.allowPrivate) === true ? { allowPrivate: true } : {}),
     ...(existing.migratedFrom === undefined ? {} : { migratedFrom: existing.migratedFrom }),
     createdAt: existing.createdAt,
   } as McpServerInput;
@@ -561,6 +566,16 @@ export function createMcpClient(
     timeoutMs: config.timeoutMs,
     handshake: options.handshake ?? "lazy",
     fetchImpl: options.fetchImpl as McpFetch | undefined,
+    // Re-check immediately before every request: a public name that later resolves inward cannot keep a cached
+    // save-time decision. Legacy private literals stay usable; link-local/metadata answers are always refused.
+    beforeRequest: async url => {
+      let parsed: URL;
+      try { parsed = new URL(url); } catch { throw new McpError("unreachable", "The MCP endpoint URL is invalid."); }
+      const legacyPrivate = config.allowPrivate === undefined
+        && (mcpHostClass(parsed.hostname) === "loopback" || mcpHostClass(parsed.hostname) === "private");
+      const decision = await checkMcpEndpoint(parsed, { allowPrivate: config.allowPrivate === true || legacyPrivate });
+      if (decision !== "ok") throw new McpError("unreachable", "The MCP endpoint is not allowed by the outbound policy.");
+    },
   });
 }
 

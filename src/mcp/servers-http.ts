@@ -230,7 +230,7 @@ export function createMcpHttpHandler(ctx: McpHttpContext): (request: Request) =>
     });
     if (decision === "ok") return null;
     if (decision === "link_local") return fail(400, "link_local_endpoint", "Link-local and metadata MCP hosts are not allowed.");
-    if (decision === "private") return fail(409, "private_endpoint_required", "Private or loopback MCP hosts need acknowledged: [\"private\"].");
+    if (decision === "private") return fail(409, "confirmation_required", "Private or loopback MCP hosts need explicit confirmation.", { changes: ["private"] });
     if (decision === "resolve") return fail(400, "invalid_request", "The MCP server host could not be resolved.");
     if (decision === "credentials") return fail(400, "invalid_request", "The MCP server URL must not contain credentials.");
     if (decision === "scheme") return fail(400, "invalid_request", "MCP servers require https, or http only for an acknowledged private/loopback endpoint.");
@@ -254,6 +254,7 @@ export function createMcpHttpHandler(ctx: McpHttpContext): (request: Request) =>
       ...(draftSecretNames.length === 0 ? {} : { secretHeaderNames: draftSecretNames }),
       ...(body.timeoutMs === undefined ? {} : { timeoutMs: body.timeoutMs }),
       readOnly: body.readOnly, ...(body.tools === undefined ? {} : { tools: body.tools }),
+      ...(body.acknowledged.includes("private") ? { allowPrivate: true } : {}),
       createdAt: new Date(now()).toISOString(),
     });
     const probed = await probeMcpDraft(config, body.bearer, ctx.service ?? {}, body.secretHeaders);
@@ -338,6 +339,8 @@ export function createMcpHttpHandler(ctx: McpHttpContext): (request: Request) =>
       bearerToken: body.bearer,
       secretHeaders: body.secretHeaders,
       secretHeaderNames: body.secretHeaderNames,
+      // The human acknowledgement is what authorizes an ongoing private endpoint; keep it on later edits.
+      ...(body.acknowledged.includes("private") || stored?.allowPrivate === true ? { allowPrivate: true } : {}),
     };
     if (stored === undefined) {
       const created = addMcpServer(ctx.paths, ctx.credentials, { ...common, headers: body.headers });
