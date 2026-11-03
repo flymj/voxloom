@@ -1472,6 +1472,8 @@ export async function startAdminConsole(options: {
           return await executeControlTool(name, args, {
             principal, service,
             ownerLabel: (id: string) => registry.accounts().getUser(id)?.username ?? null,
+            // Read at call time: the KbCreateService is created after this closure. Receipts live in the platform account store beside the root-level job store.
+            ...(principal.anonymous === true || principal.guest === true ? {} : { knowledgeJobs: { port: accountContext.kbCreate ?? null, accounts: registry.accounts() } }),
             ...(principal.anonymous === true || principal.guest === true ? {} : { settingsPaths: prepareAccountTenant(options.paths, principal.userId).paths }),
             ...(principal.anonymous === true || principal.guest === true ? {} : { models: () => listTenantModels(options.paths, principal.userId), knowledge: {
               list: async (userId: string) => {

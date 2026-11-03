@@ -25,7 +25,7 @@ afterEach(async () => { for (const stop of cleanups.splice(0).reverse()) await s
 interface McpReply { status: number; body: any; sessionId?: string }
 interface ToolReply { isError: boolean; payload: any }
 
-async function fixture() {
+async function fixture(options: { kbCreate?: NonNullable<Parameters<typeof startAdminConsole>[0]["kbCreate"]> } = {}) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "voxloom-mcp-inbound-")));
   cleanups.push(() => removeAccountTestRoot(root));
   const paths = resolvePaths(join(root, "platform"));
@@ -99,6 +99,7 @@ async function fixture() {
   let runtime: RuntimeHost | null = null;
   const parent = await startAdminConsole({
     paths, port: 0, accountWorkers: pool, token: "platform-console-token",
+    ...(options.kbCreate === undefined ? {} : { kbCreate: options.kbCreate }),
     personalInProcessFactory: async (host: PersonalHostOptions): Promise<PersonalRuntimePort> => {
       runtime = await RuntimeHost.start({
         paths, sessionStore: leafRegistries.get(aliceId)!, modelGateway: gateway,
@@ -883,4 +884,30 @@ test("the stdio bridge reaches the real endpoint with the saved login profile", 
   const created = JSON.parse(messages[1].result.content[0].text);
   expect(created.ref).toBe(`${f.alice.user.userId}/${created.agentId}`);
   expect(output.join("")).not.toContain(token);
+});
+
+test("knowledge job tools are listed and create_knowledge_base reaches the root KbCreateService once per idempotencyKey", async () => {
+  // The collector parks until the job is aborted; the client is never needed before then.
+  const collector = {
+    async collect(_job: unknown, _dir: string, _progress: unknown, signal: AbortSignal) { await new Promise(resolve => signal.addEventListener("abort", resolve, { once: true })); throw new Error("aborted"); },
+    async preview() { return { roots: [], totals: { docs: 0, skipped: 0 } }; },
+  };
+  const f = await fixture({ kbCreate: { collector: collector as any, client: (() => ({})) as any, pollMs: 5, tickMs: 20, freeBytes: () => 2 ** 40 } });
+  const token = await f.mcpToken(f.alice);
+  const names = (await f.rpc(token, "tools/list", {})).body.result.tools.map((tool: { name: string }) => tool.name);
+  expect(names).toEqual(expect.arrayContaining(["preview_dingtalk_knowledge", "create_knowledge_base", "get_knowledge_job", "list_knowledge_jobs", "cancel_knowledge_job", "retry_knowledge_job"]));
+  const args = { name: "钉钉库", source: { kind: "dingtalk", links: ["https://alidocs.dingtalk.com/i/nodes/a"] }, idempotencyKey: randomUUID() };
+  const created = await f.call(token, "create_knowledge_base", args);
+  expect(created.isError).toBe(false);
+  expect(created.payload).toMatchObject({ name: "钉钉库", sourceKind: "dingtalk", agentIds: [] });
+  expect(created.payload.files).toBeUndefined();
+  const again = await f.call(token, "create_knowledge_base", args);
+  expect(again.payload).toEqual(created.payload);
+  const listed = await f.call(token, "list_knowledge_jobs", {});
+  expect(listed.payload.jobs.map((job: { jobId: string }) => job.jobId)).toEqual([created.payload.jobId]);
+  expect((await f.call(token, "get_knowledge_job", { jobId: created.payload.jobId })).payload.jobId).toBe(created.payload.jobId);
+  expect((await f.call(token, "create_knowledge_base", { ...args, name: "其他" })).payload.code).toBe("idempotency_conflict");
+  // Another account never sees it.
+  const bobToken = await f.mcpToken(f.bob);
+  expect((await f.call(bobToken, "get_knowledge_job", { jobId: created.payload.jobId })).payload.code).toBe("not_found");
 });

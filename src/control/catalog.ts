@@ -64,6 +64,9 @@ const skillsProperty = { type: "array", maxItems: 64, items: { type: "object", p
   name: { type: "string", minLength: 1, maxLength: 128 }, digest: { type: "string", pattern: "^[0-9a-f]{64}$" },
 }, required: ["name", "digest"], additionalProperties: false } };
 
+const dingtalkLinks = { type: "array", minItems: 1, maxItems: 50, items: { type: "string", minLength: 1, maxLength: 2048 } };
+const jobIdProperty = { type: "string", pattern: "^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$" };
+
 const TOOL_SPECS: McpToolSpec[] = [
   { name: "server_info", description: "VoxLoom capabilities, protocol version and the authenticated principal.", inputSchema: { type: "object", properties: {}, additionalProperties: false } },
   { name: "list_agents", description: "Agents the principal may use (own and group-granted), with callable facts.", inputSchema: { type: "object", properties: {}, additionalProperties: false } },
@@ -157,6 +160,22 @@ const TOOL_SPECS: McpToolSpec[] = [
     ref: { type: "string", minLength: 1, maxLength: 512 }, question: { type: "string", minLength: 1, maxLength: 8000 },
   }, required: ["ref", "question"], additionalProperties: false } },
   { name: "list_mcp_servers", description: "Read-only MCP servers configured by the principal.", inputSchema: { type: "object", properties: {}, additionalProperties: false } },
+  { name: "preview_dingtalk_knowledge", description: "Read-only preview of DingTalk document links before creating a knowledge base: per root link, its title, type and counts of includable and skipped documents. Needs the account's DingTalk login.", inputSchema: { type: "object", properties: {
+    links: dingtalkLinks,
+  }, required: ["links"], additionalProperties: false } },
+  { name: "create_knowledge_base", description: "Start a background job that builds a knowledge base from DingTalk documents. Returns a job snapshot immediately (a replay of the same idempotencyKey returns that stored snapshot; use get_knowledge_job for progress, do not poll in a loop). One active job per account. idempotencyKey is required; reuse it only with the same request.", inputSchema: { type: "object", properties: {
+    name: { type: "string", minLength: 1, maxLength: 100 },
+    source: { type: "object", properties: {
+      kind: { type: "string", enum: ["dingtalk"] }, links: dingtalkLinks,
+      excludeNodeIds: { type: "array", maxItems: 5000, items: { type: "string", minLength: 1, maxLength: 256 } },
+    }, required: ["kind", "links"], additionalProperties: false },
+    agentIds: { type: "array", maxItems: 50, items: { type: "string", minLength: 1, maxLength: 128 } },
+    idempotencyKey: { type: "string", minLength: 1, maxLength: 200 },
+  }, required: ["name", "source", "idempotencyKey"], additionalProperties: false } },
+  { name: "get_knowledge_job", description: "Current state, percent and phases of one knowledge job of the principal. Use once on request, not in a loop.", inputSchema: { type: "object", properties: { jobId: jobIdProperty }, required: ["jobId"], additionalProperties: false } },
+  { name: "list_knowledge_jobs", description: "The principal's recent knowledge jobs, newest first.", inputSchema: { type: "object", properties: {}, additionalProperties: false } },
+  { name: "cancel_knowledge_job", description: "Cancel a running knowledge job.", inputSchema: { type: "object", properties: { jobId: jobIdProperty }, required: ["jobId"], additionalProperties: false } },
+  { name: "retry_knowledge_job", description: "Retry a failed knowledge job from where it stopped.", inputSchema: { type: "object", properties: { jobId: jobIdProperty }, required: ["jobId"], additionalProperties: false } },
 ];
 
 export type ControlSurface = "mcp" | "chat";
@@ -183,6 +202,8 @@ const ANNOTATIONS: Record<string, Pick<ControlToolSpec, "scope" | "effect" | "su
   list_tasks: annotation("read", MCP_ONLY), task_events: annotation("read", MCP_ONLY), list_task_artifacts: annotation("read", MCP_ONLY),
   get_task_artifact: annotation("read", MCP_ONLY), reply_task: annotation("write", MCP_ONLY), cancel_task: annotation("write", MCP_ONLY),
   approve_task: annotation("write", MCP_ONLY), revoke_task_receipt: annotation("write", MCP_ONLY),
+  preview_dingtalk_knowledge: annotation("read", BOTH), create_knowledge_base: annotation("write", BOTH), get_knowledge_job: annotation("read", BOTH),
+  list_knowledge_jobs: annotation("read", BOTH), cancel_knowledge_job: annotation("write", BOTH), retry_knowledge_job: annotation("write", BOTH),
 };
 
 /** The full control-plane catalog. A tool without an annotation is a load-time error, never a silently exposed surface. */
@@ -205,7 +226,7 @@ export const TENANT_AGENT_TOOLS: ReadonlySet<string> = new Set(["create_agent", 
 /** A usage preset may execute and manage its own tasks, but never alter persistent definitions or publications. */
 export const MANAGEMENT_MCP_TOOLS: ReadonlySet<string> = new Set([
   "create_agent", "update_agent", "delete_agent", "publish_agent", "unpublish_agent",
-  "add_mcp_server", "remove_mcp_server",
+  "add_mcp_server", "remove_mcp_server", "create_knowledge_base", "cancel_knowledge_job", "retry_knowledge_job",
 ]);
 
 /** Parses `<owner>/<agent>` (the stable ref) or an explicit `{ownerAccountId, agentId}` selection. */

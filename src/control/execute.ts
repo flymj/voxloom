@@ -11,6 +11,7 @@ import {
 import type { McpEntryInput } from "../accounts/personal-tools/mcp-entry-store.ts";
 import type { AgentTeam } from "../domain.ts";
 import { featureEnabled } from "../config/features.ts";
+import { executeKnowledgeJobTool, KNOWLEDGE_JOB_TOOLS, type KnowledgeJobDeps } from "./knowledge-jobs.ts";
 
 export interface ControlContext {
   principal: McpPrincipal;
@@ -32,6 +33,8 @@ export interface ControlContext {
   teams?: (userId: string) => AgentTeam[];
   /** Human label of a publisher account, for display-name resolution; never authority. */
   ownerLabel?: (ownerAccountId: string) => string | null;
+  /** Knowledge-creation jobs (root-level store). Absent for anonymous principals. */
+  knowledgeJobs?: Pick<KnowledgeJobDeps, "port" | "accounts" | "signal">;
   /** Authorized existing-KB catalog and query for the signed-in principal. */
   knowledge?: {
     list(userId: string): Promise<{ sources: unknown[]; kbs: unknown[] }>;
@@ -403,6 +406,11 @@ export async function executeControlTool(name: string, args: Record<string, unkn
         return ok({ servers });
       }
       default:
+        if (KNOWLEDGE_JOB_TOOLS.has(name)) {
+          if (principal.guest === true) return toolError("auth_required", "Knowledge jobs require a personal mcp-scoped token.");
+          if (context.knowledgeJobs === undefined) return toolError("unavailable", "Knowledge base creation is unavailable in this deployment.");
+          return await executeKnowledgeJobTool(name, args, principal, context.knowledgeJobs);
+        }
         return toolError("unknown_tool", `Unknown tool: ${name}`);
     }
   } catch (error) {
