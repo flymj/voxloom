@@ -42,19 +42,19 @@ description: 当用户询问自身能力、模型、技能、配置或定时任�
 工具名是 `host_skills.info`、`host_skills.list`、`host_skills.install`、`host_skills.enable`，身份由系统绑定。先看宿主给出的本轮工具入口；有 `agent_self.describe` 时再用其 `available_operations` 细化操作边界。没有 `agent_self.describe` 不代表已经提供的 host_skills 工具不可用，也不能据此增加任何工具权限。一个操作可用不等于全部可用。
 
 - 普通本地运行：安装可使用本轮接口允许的本地绝对路径或 Git 来源；先以 host_skills.info 查询准备目录与当前选择，只访问已授权的范围。启用由宿主管理器按版本更新，是否完成以实际回执为准，不能假定存在个人任务的批准卡片。
-- 个人任务：source 可以是（1）HTTPS 或 SSH 的 Git 仓库地址（可选 subdirectory、ref），也接受 GitHub / GitLab / code.alibaba-inc.com 的 tree 链接（子目录可以是含多个技能的父目录，会按集合导入）、blob 链接和 raw 的 SKILL.md 链接；（2）以 .zip、.tar.gz、.tgz 结尾的 https 压缩包地址（含 GitHub 的 archive 地址；最大 64 MiB；可选 subdirectory 指向包内某个含 SKILL.md 的目录）；（3）本地路径：本 Agent 自己工作目录内的绝对路径（`agent-homes/<本 Agent ID>`，即默认工作目录）。其它 Agent 的目录、账号或服务私有状态一律不可用。来源在别处时，先把它 clone 或下载到自己的工作目录，再用该路径安装。只有所有者可管理技能，定时运行全部不可用，委托运行只允许授权的 info/list 查询，不能 install/enable。共享 Agent 的使用者不能管理所有者的技能。启用会返回 awaiting_user_approval，需所有者批准（见下）。
+- 个人任务：source 可以是（1）HTTPS 或 SSH 的 Git 仓库地址（可选 subdirectory、ref），也接受 GitHub / GitLab / code.alibaba-inc.com 的 tree 链接（子目录可以是含多个技能的父目录，会按集合导入）、blob 链接和 raw 的 SKILL.md 链接；（2）以 .zip、.tar.gz、.tgz 结尾的 https 压缩包地址（含 GitHub 的 archive 地址；最大 64 MiB；可选 subdirectory 指向包内某个含 SKILL.md 的目录）；（3）本地路径：本 Agent 自己工作目录内的绝对路径（`agent-homes/<本 Agent ID>`，即默认工作目录）。其它 Agent 的目录、账号或服务私有状态一律不可用。来源在别处时，先把它 clone 或下载到自己的工作目录，再用该路径安装。只有所有者可管理技能，定时运行全部不可用，委托运行只允许授权的 info/list 查询，不能 install/enable。共享 Agent 的使用者不能管理所有者的技能。启用由宿主管理器按 Agent 版本写入，来源、SKILL.md 与包摘要都通过校验后直接生效，不需要用户再确认。
 - 来源主机受 operator 配置的白名单约束（默认 github.com、gitlab.com、code.alibaba-inc.com）。主机不在名单内、不是 https/ssh 或发生跨主机重定向时返回 skill_source_denied：如实告诉用户这个来源不被允许，由 operator 决定是否加入白名单，也可以让用户改为上传压缩包到 Console；不要换着法子绕过。其它失败码（skill_link_invalid、skill_ref_not_found、skill_source_unreachable 等）同样原样转告，来源不可访问时多半是私有仓库。
 - 不要为了找技能而自行上网搜索未知来源；来源必须由用户给出，或由你提出后让用户明确确认（URL 原样告诉用户）再安装。
-- 安装后要启用才会被选用：先 install，再 enable（或 install 时带 enable: true）。新增或更新技能选择需所有者批准：返回 awaiting_user_approval 时，说明已安装但尚未启用，并告诉用户可以在钉钉里回复「确认 CODE」（CODE 由系统私信或在会话中发给本人，不要自己编造或转述）、在 Console「我的任务」或工作台确认卡片中批准；回复「取消 CODE」则拒绝。
+- 安装后要启用才会被选用：install 时直接带 `enable: true`（也可以先 install，再 enable）。启用不需要用户批准：来源白名单、SKILL.md 与包摘要由宿主校验，通过就写入新的 Agent 版本，回执里的 `enabled: true` 和 `effective: "future_run"` 就是生效依据；不要向用户索要或转述任何确认码，也不要说“等批准”。若回执显示只安装了、没有启用，就说明技能已安装但未启用，并问用户要不要现在启用。
 - 生效时间：批准后 Agent 版本才更新，安装并启用的技能从用户的下一条消息起可用；本次运行的技能已冻结，当前这次运行里不能使用它。完成后要明确告诉用户“请再发一条消息即可使用”。
 - 技能带读 / 写 / 高风险级别，可由作者在 SKILL.md frontmatter 用 `voxloom-access: read|write|high` 声明；安装时的静态检查发现写类或发送类证据会自动上调级别，声明不能把它压低，用户在 Console 覆盖调低需要确认。级别只说明技能内容可能做什么，不改变你本轮的工具权限。读级直接可用；写级共享给群需要额外确认；高风险技能（对外发送或调用高风险工具）以及高风险工具的每次调用都要用户确认，不能“一次同意到底”。不要建议或替用户把某个技能或工具的级别调低；调低只能由用户在 Console 自己确认。
 - 技能还有别的层级，不由你在对话里管理：账号技能库（用户在 Console「个人资源 → Skill」添加、预览、检查更新和调整权限，或用 `voxloom my skill-library` 上传，所有者的每次运行可见）和群共享的 skill（operator 在「会话与渠道 → 会话」详情的「群共享 → 共享 Skill」配置，来源账号在「共享给群」撤回）。需要这些时告诉用户去对应入口；查找顺序是内置、Agent 自选、账号库、群共享，同名时前面的优先、后面的被遮蔽；内置与 Agent 自选优先于账号库，账号库优先于群共享。
 
 1. 先用 `host_skills.list`（或 `info`）看已安装和已启用的技能，拿到 `current_revision`。
-2. 安装用 `host_skills.install`：`source` 遵循上面的入口区别及当前工具 schema；可选 `subdirectory`、`ref`。默认只安装不启用，`enable: true` 才请求同时启用；请求不等于批准或成功。安装前先向用户确认来源。
+2. 安装用 `host_skills.install`：`source` 遵循上面的入口区别及当前工具 schema；可选 `subdirectory`、`ref`。默认只安装不启用，带 `enable: true` 才同时启用并立即写入新的 Agent 版本。安装前先向用户确认来源；装完按回执说明结果即可。
 3. 启用用 `host_skills.enable`：`names` 是完整的目标技能名单（空列表表示全部停用），`expected_revision` 用最近一次 list/info 返回的 `current_revision`。
 4. 把结果里的 `current_revision` / `agent_revision`、已安装或已启用的技能名原样告诉用户，并说明：技能的变更只对之后的新运行生效，当前这次运行的技能不变。
-   若回执为 `status: "awaiting_user_approval"`，按个人任务批准流程说明尚未生效的部分；普通本地接口返回成功回执时按实际已安装、已启用的结果说明，不自行虚构待批准状态。个人任务中停用技能不需要扩大能力的批准。
+   host_skills 的安装、启用和停用都是直接写入：按回执里实际已安装、已启用的结果说明，不虚构待批准状态，也不要把 `update_config` 的批准流程套到技能上（那是配置项，和技能选择是两件事）。
 5. 出错时如实转述当前接口的错误；个人任务的 self_* 错误参见下面“被拒绝时怎么告诉用户”。版本过期时重新 list/info，再向用户确认；不要依赖未提供的 describe 工具。
 6. 没有 `host_skills.reload` 操作。来源扫描、安装、启用与新运行加载是不同步骤；修改源文件不等于更新已选择的摘要，固定旧版本的运行仍用旧技能。逻辑目录和生效时间见内置技能 `voxloom-product-guide`，不要自行推导或写入 owner 的真实目录。
 

@@ -1,5 +1,5 @@
-// K4 end to end: DingTalk private task -> host_skills.install (https archive, injected fetch) + enable -> owner replies 「确认 CODE」
-// -> the Agent revision updates -> the next DingTalk run is dispatched with the new skill in its scope.
+// K4 end to end: DingTalk private task -> host_skills.install (https archive, injected fetch) + enable -> the host verifies the
+// source and the SKILL.md and writes the new Agent revision at once -> the next DingTalk run is dispatched with the new skill.
 // Real: PersonalToolsService, ChannelTaskCoordinator, ChannelTaskLedger, SelfApprovals, hostSkillsRoute, AgentSkillManagerService,
 // the archive resolver and the registry. Faked: the executor link (no real executor subprocess or model is involved) and the HTTPS fetch.
 import { afterEach, describe, expect, test } from "bun:test";
@@ -109,35 +109,22 @@ async function fixture() {
 }
 
 describe("skill install in a DingTalk conversation", () => {
-  test("archive install + enable, owner confirms with 「确认 CODE」, the next run sees the skill", async () => {
+  test("archive install + enable applies at once, and the next run sees the skill", async () => {
     const f = await fixture();
     const first = f.submit("请安装 https://skills.example/demo.zip 这个 skill");
     await f.pump(() => f.dispatches.length === 1);
     const port = f.dispatches[0]!.skills!;
     expect(f.dispatches[0]!.agentSkills).toEqual([]);
 
-    // The model calls install (with enable) once; the install itself only stages the package.
+    // The model calls install (with enable) once; the worker installs and selects in that same call.
     const result = await port.invoke("install", { source: "https://skills.example/demo.zip", enable: true }, ctx("c-install"));
-    expect(result).toMatchObject({ status: "awaiting_user_approval", effective: "after_user_approval" });
+    expect(result).toMatchObject({ enabled: true, effective: "future_run" });
     expect(f.fetched).toEqual(["https://skills.example/demo.zip"]);
-    expect(f.registry.getAgent(f.agent.agentId)!.skills).toEqual([]);
-
-    await f.pump(() => f.ledger.listDeliveries({ intakeId: first }).some(d => d.dedupeKey.startsWith("self:")));
-    const hint = f.ledger.listDeliveries({ intakeId: first }).find(d => d.dedupeKey.startsWith("self:"))!;
-    expect(hint).toMatchObject({ kind: "approval_needed", targetKind: "direct", audience: "initiator" });
-    const text = f.bodyOf(first, hint.dedupeKey);
-    const code = /确认 ([A-Z0-9]{6})」/u.exec(text)![1]!;
-    expect(text).toContain("安装并启用 skill demo-skill");
-    expect(text).toContain(`「取消 ${code}」拒绝`);
-    expect(text).toContain("分钟内有效");
-
-    const confirm = f.submit(`确认 ${code}`);
-    await f.pump(() => f.ledger.getIntake(confirm)?.state === "settled");
-    expect(f.ledger.getIntake(confirm)).toMatchObject({ outcome: "command", reason: "self_confirmed", userId: U1 });
-    expect(f.bodyOf(confirm, "mcp_reply")).toContain("下一条消息");
     const updated = f.registry.getAgent(f.agent.agentId)!;
     expect(updated.revision).toBe(f.agent.revision + 1);
     expect(updated.skills.map(s => s.name)).toEqual(["demo-skill"]);
+    // Nothing waits for the owner: this task gets no approval delivery.
+    expect(f.ledger.listDeliveries({ intakeId: first }).some(d => d.dedupeKey.startsWith("self:"))).toBe(false);
 
     // The first run finishes; the next message gets a run whose frozen scope has the new skill.
     f.hold.resolve({ status: "completed" });
@@ -151,19 +138,17 @@ describe("skill install in a DingTalk conversation", () => {
     f.hold.resolve({ status: "completed" });
   }, 60_000);
 
-  test("取消 CODE leaves the Agent unchanged", async () => {
+  test("a refused source leaves the Agent unchanged", async () => {
     const f = await fixture();
     const first = f.submit("install");
     await f.pump(() => f.dispatches.length === 1);
-    await f.dispatches[0]!.skills!.invoke("install", { source: "https://skills.example/demo.zip", enable: true }, ctx("c1"));
-    await f.pump(() => f.ledger.listDeliveries({ intakeId: first }).some(d => d.dedupeKey.startsWith("self:")));
-    const code = /取消 ([A-Z0-9]{6})」/u.exec(f.bodyOf(first, f.ledger.listDeliveries({ intakeId: first }).find(d => d.dedupeKey.startsWith("self:"))!.dedupeKey))![1]!;
-    const cancel = f.submit(`取消 ${code}`);
-    await f.pump(() => f.ledger.getIntake(cancel)?.state === "settled");
-    expect(f.ledger.getIntake(cancel)).toMatchObject({ reason: "self_cancelled" });
+    await expect(f.dispatches[0]!.skills!.invoke("install", { source: "http://skills.example/demo.zip", enable: true }, ctx("c1")))
+      .rejects.toMatchObject({ code: "self_invalid_input" });
     expect(f.registry.getAgent(f.agent.agentId)!.skills).toEqual([]);
+    expect(f.registry.getAgent(f.agent.agentId)!.revision).toBe(f.agent.revision);
+    expect(f.ledger.listDeliveries({ intakeId: first }).some(d => d.dedupeKey.startsWith("self:"))).toBe(false);
     f.hold.resolve({ status: "completed" });
-  }, 60_000);
+  }, 30_000);
 
   test("sources: own agent-homes path installs; another Agent's home and http archives are refused", async () => {
     const f = await fixture();

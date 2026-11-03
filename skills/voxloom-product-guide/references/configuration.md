@@ -125,7 +125,7 @@ Skill 读写级别：每个 skill 有「读 / 写 / 高风险」三级。作者�
 
 CLI（命令未变，来源链接现在接受上面的全部形式）：operator `voxloom skill-library list|install SOURCE|remove NAME (--account ID | --platform) [--force]`（本地操作）；`voxloom installation shared-skills --installation ID --source ACCOUNT_ID (--all | --skills a,b | --clear) [--ack] [--json]`（创建、更新或撤销该群来自该账号的 skill 授予；新增或扩大需 `--ack`，否则打印预览并以退出码 2 结束）；账号本人 `voxloom my skill-library list|install SOURCE [--force]|remove NAME`，SOURCE 为目录、.zip、.tar.gz/.tgz 或 SKILL.md，上传到正在运行的服务。
 
-对话内安装：所有者在对话里让 Agent 用 `host_skills.install` 安装并启用的是第 2 层（Agent 自选），批准后从下一条消息起可用；账号库和群共享不由 Agent 在对话里管理，需要时让用户去「个人资源 → Skill」等入口。
+对话内安装：所有者在对话里让 Agent 用 `host_skills.install` 安装并启用的是第 2 层（Agent 自选）；来源白名单、SKILL.md 与包摘要由宿主校验，通过就直接写入新的 Agent 版本，从下一条消息起可用，不需要额外批准。账号库和群共享不由 Agent 在对话里管理，需要时让用户去「个人资源 → Skill」等入口。
 
 ## Agent 定义
 
@@ -189,8 +189,8 @@ CLI（命令未变，来源链接现在接受上面的全部形式）：operator
 
 ## reload 与生效规则
 
-- 没有通用的 `host_skills.reload`。技能来源扫描、安装、启用、运行时加载是不同步骤。修改来源后应重新导入安装，再选择新的摘要；若需批准，批准后才完成启用。
-- 对话内安装技能：所有者让 Agent 用 `host_skills.install`（Git、https 的 zip/tgz 压缩包，或本 Agent 工作目录内的路径）安装并 enable；批准后（钉钉回复「确认 CODE」、Console「我的任务」或工作台卡片）从下一条消息起可用。账号技能库在 Console「个人资源 → Skill」，群共享 skill 由 operator 配置；对话里的 `host_skills.install` 同样接受上述仓库、tree、blob、raw SKILL.md 与压缩包链接，并受 `skillSourceHosts` 白名单约束。
+- 没有通用的 `host_skills.reload`。技能来源扫描、安装、启用、运行时加载是不同步骤。修改来源后应重新导入安装，再选择新的摘要；启用由宿主写入，校验通过即完成，不需要批准。
+- 对话内安装技能：所有者让 Agent 用 `host_skills.install`（Git、https 的 zip/tgz 压缩包，或本 Agent 工作目录内的路径）安装并 enable；启用直接写入新的 Agent 版本，从下一条消息起可用，不再需要「确认 CODE」这类批准。账号技能库在 Console「个人资源 → Skill」，群共享 skill 由 operator 配置；对话里的 `host_skills.install` 同样接受上述仓库、tree、blob、raw SKILL.md 与压缩包链接，并受 `skillSourceHosts` 白名单约束。
 - 当前运行的配置和技能快照保持冻结。后续新运行解析最新 Agent 版本时使用新选择；指定旧版本的运行仍保持旧内容。
 - 内置产品技能随二进制更新；宿主物化时检查嵌入内容摘要并修复磁盘副本。用户编辑副本不是发布或持久更新方式。
 - 设置读取本身会读当前文件，但使用者有启动快照和逐次读取两种方式，不能笼统承诺所有配置都立即热加载。

@@ -107,7 +107,7 @@ import { runScheduleOperation } from "./self-schedule.ts";
 import type { PersonalScheduleStore } from "./schedule-store.ts";
 import { MCP_OPERATIONS, SCHEDULE_OPERATIONS, type McpOperation } from "./self-protocol.ts";
 import { DINGTALK_MESSAGE_OPERATIONS, dingTalkMessageArgsSchema, dingTalkMessageStatusArgsSchema, type DingTalkMessageArgs, type DingTalkMessageResult } from './dingtalk-message-protocol.ts';
-import { invokeAgentSkills, isSkillsPending, type InvokeAgentSkills } from "./self-skills.ts";
+import { invokeAgentSkills, type InvokeAgentSkills } from "./self-skills.ts";
 import { AWAITING_APPROVAL_MESSAGE, type SelfAwaitingApproval } from "./self-protocol.ts";
 import { A2aCallAdapter } from "./a2a-client.ts";
 /** Overall bound of the startup reconciliation of remote calls. */
@@ -3094,12 +3094,7 @@ export class PersonalToolsService implements PersonalHttpService {
               request: this.#store.readRequest(principalAccountId(tracked.authority), tracked.requestId), userId: principalAccountId(tracked.authority), requestId: tracked.requestId,
               pinnedRevision: tracked.self.revision, operation, args, runId: context.runId, callId: context.callId,
               ...(this.#invokeAgentSkills === undefined ? {} : { invokeAgentSkills: this.#invokeAgentSkills }),
-              ...(this.#updateAgent === undefined ? {} : { updateAgent: this.#updateAgent }),
             });
-            if (isSkillsPending(body)) {
-              const waiting = this.#proposeSelfChange(tracked, this.#store.readRequest(principalAccountId(tracked.authority), tracked.requestId), `host_skills.${operation}`, body.pending);
-              return { ...body.partial, ...waiting };
-            }
             if (receipt) {
               const written = Number.isSafeInteger(body.agent_revision) ? body.agent_revision : body.current_revision;
               const revision = Number.isSafeInteger(written) && (written as number) >= 1 ? written as number : undefined;
