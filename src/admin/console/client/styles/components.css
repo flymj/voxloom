@@ -62,6 +62,7 @@ label.check-cell, .check-cell label.check-name { cursor: pointer; }
 .table-toolbar .field:first-child { flex: 1; }
 .table-toolbar .field-label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
 .table-toolbar .field input, .table-toolbar .field select { padding: 5px 7px; font-size: 11px; min-height: 0; }
+.tab-row { flex-wrap: wrap; }
 .search { display: flex; align-items: center; flex: 1; gap: 7px; min-width: 100px; }
 .search svg { width: 14px; height: 14px; color: var(--muted); }
 .search input { width: 100%; min-width: 0; padding: 5px 0; border: 0; background: none; font-size: 11px; }
