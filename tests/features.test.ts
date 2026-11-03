@@ -22,12 +22,12 @@ afterEach(() => {
 });
 
 describe("feature registry", () => {
-  test("lists the fourteen non-main-line features and an empty main line", () => {
+  test("lists the fourteen optional features and the personal-memory main line", () => {
     expect(FEATURES).toHaveLength(14);
     expect(FEATURES).toContain("coding-pipeline");
     expect(FEATURES).toContain("group-memory");
     expect(FEATURES).toContain("personal-memory");
-    expect(MAIN_LINE).toEqual([]);
+    expect(MAIN_LINE).toEqual(["personal-memory"]);
     expect([...ALL].sort()).toEqual([...FEATURES].sort());
   });
 
@@ -46,12 +46,13 @@ describe("feature registry", () => {
     expect(describeFeatures()).toContain("test-default");
   });
 
-  test("outside a test run the default is the main line", () => {
+  test("outside a test run the default is the main line, personal memory included", () => {
     delete process.env["VOXLOOM_FEATURES"];
     process.env["NODE_ENV"] = "production";
-    expect(enabledFeatures()).toEqual([]);
+    expect(enabledFeatures()).toEqual(["personal-memory"]);
+    expect(featureEnabled("personal-memory")).toBe(true);
     expect(featureEnabled("a2a")).toBe(false);
-    expect(describeFeatures()).toContain("main line");
+    expect(describeFeatures()).toBe("personal-memory (source: default)");
   });
 
   test("the environment overrides the default, and an empty value means none", () => {

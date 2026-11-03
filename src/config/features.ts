@@ -22,7 +22,9 @@ export const FEATURES = [
 
 export type Feature = (typeof FEATURES)[number];
 
-export const MAIN_LINE: readonly Feature[] = [];
+// DingTalk and Workbench are always on. The personal memory stores ship with
+// them, so `personal-memory` is part of the main line rather than an opt-in.
+export const MAIN_LINE: readonly Feature[] = ["personal-memory"];
 export const ALL: readonly Feature[] = FEATURES;
 
 export const FEATURE_DISABLED_MESSAGE = "该功能未在本构建中启用（VOXLOOM_FEATURES）";
