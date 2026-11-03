@@ -60,8 +60,8 @@ export class TwinHost implements TwinHttpPort {
   private stopping = false;
   private stopPromise: Promise<void> | null = null;
   constructor(private readonly control: PersonalControlStore, private readonly service: Service, private readonly agents: Agents, private readonly resources?: TwinResourceAuthority) {
-    this.instanceHttp=createTwinInstanceHttpHost(control,agents,this,resources);
     this.managed = createManagedDwsContractHost(control);
+    this.instanceHttp=createTwinInstanceHttpHost(control,agents,this,this.managed,resources);
     this.twin = new TwinService(control.digitalTwins(), agents);
     this.resourceFence = new TwinResourceFence(control.plugins().platformRoot);
     const snapshot = (owner: string, id: string) => {
