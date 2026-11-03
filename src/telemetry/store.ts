@@ -215,7 +215,16 @@ export class TelemetryStore {
         installation_id=COALESCE(telemetry_runs.installation_id,excluded.installation_id), task_id=COALESCE(telemetry_runs.task_id,excluded.task_id),
         attempt_id=COALESCE(telemetry_runs.attempt_id,excluded.attempt_id), correlation_id=COALESCE(telemetry_runs.correlation_id,excluded.correlation_id),
         model_id=COALESCE(telemetry_runs.model_id,excluded.model_id), source=CASE WHEN telemetry_runs.source='unknown' THEN excluded.source ELSE telemetry_runs.source END,
-        started_at=MIN(telemetry_runs.started_at,excluded.started_at), updated_at=excluded.updated_at`).run(
+        started_at=MIN(telemetry_runs.started_at,excluded.started_at), updated_at=excluded.updated_at
+        WHERE (telemetry_runs.agent_id IS NULL AND excluded.agent_id IS NOT NULL)
+          OR (telemetry_runs.agent_revision IS NULL AND excluded.agent_revision IS NOT NULL)
+          OR (telemetry_runs.installation_id IS NULL AND excluded.installation_id IS NOT NULL)
+          OR (telemetry_runs.task_id IS NULL AND excluded.task_id IS NOT NULL)
+          OR (telemetry_runs.attempt_id IS NULL AND excluded.attempt_id IS NOT NULL)
+          OR (telemetry_runs.correlation_id IS NULL AND excluded.correlation_id IS NOT NULL)
+          OR (telemetry_runs.model_id IS NULL AND excluded.model_id IS NOT NULL)
+          OR (telemetry_runs.source='unknown' AND excluded.source<>'unknown')
+          OR excluded.started_at < telemetry_runs.started_at`).run(
           traceId, runtimeIdentity, publicRunId, agentId, revision, installationId, optionalId(input.taskId), optionalId(input.attemptId), optionalId(input.correlationId), optionalId(input.modelId), input.source, startedAt, now,
         );
     }).immediate();
@@ -270,8 +279,11 @@ export class TelemetryStore {
         FROM telemetry_events e WHERE EXISTS (SELECT 1 FROM telemetry_stream_links l WHERE l.trace_id=? AND l.runtime_identity=e.runtime_identity AND l.raw_run_id=e.raw_run_id)`).get(traceId) as { count: number; unsupported: number | null };
       const coverage = gap || facts.unsupported ? (facts.count ? "partial" : "unavailable") : facts.count ? "retained" : terminal.has(page.status) ? "unavailable" : "pending";
       const status = next < run.sequence || (next === run.sequence && terminal.has(run.status) && !terminal.has(page.status)) ? run.status : page.status;
+      const latestSequence = Math.max(run.latestSequence, latest);
+      if (events.length === 0 && committedSequence === run.sequence && latestSequence === run.latestSequence &&
+        status === run.status && coverage === run.coverage && gap === run.gap) return;
       this.db.query("UPDATE telemetry_runs SET sequence=?,latest_sequence=?,status=?,coverage=?,gap=?,updated_at=? WHERE trace_id=?")
-        .run(committedSequence, Math.max(run.latestSequence, latest), status, coverage, gap, Date.now(), traceId);
+        .run(committedSequence, latestSequence, status, coverage, gap, Date.now(), traceId);
     }).immediate();
   }
   events(traceId: string): TelemetryEvent[] {

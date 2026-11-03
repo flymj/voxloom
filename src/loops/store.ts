@@ -21,9 +21,17 @@ export class LoopStore {
   }
   private row(id: string): Row | null { return this.db.query<Row, [string]>("SELECT * FROM agent_loops WHERE loop_id=?").get(id); }
   get(id: string): LoopRecord | null { const row = this.row(id); return row ? record(row) : null; }
+  private schedulerLease(): {owner:string;expires_at:number} | null {
+    return this.db.query<{owner:string;expires_at:number},[]>("SELECT owner,expires_at FROM agent_loop_scheduler_lease WHERE singleton=1").get();
+  }
   acquireScheduler(owner:string,now:number,ttl:number): {acquired:boolean; takeover:boolean} {
+    const current = this.schedulerLease();
+    if (current && current.expires_at > now) {
+      if (current.owner !== owner) return {acquired:false,takeover:false};
+      if (current.expires_at - now > ttl * 2 / 3) return {acquired:true,takeover:false};
+    }
     return this.db.transaction(() => {
-      const old=this.db.query<{owner:string;expires_at:number},[]>("SELECT owner,expires_at FROM agent_loop_scheduler_lease WHERE singleton=1").get();
+      const old=this.schedulerLease();
       if (old && old.owner !== owner && old.expires_at > now) return {acquired:false,takeover:false};
       const takeover=old === null || old.owner !== owner || old.expires_at <= now;
       this.db.query("INSERT INTO agent_loop_scheduler_lease(singleton,owner,expires_at,generation) VALUES(1,?,?,1) ON CONFLICT(singleton) DO UPDATE SET owner=excluded.owner,expires_at=excluded.expires_at,generation=agent_loop_scheduler_lease.generation + CASE WHEN agent_loop_scheduler_lease.owner=excluded.owner AND agent_loop_scheduler_lease.expires_at>? THEN 0 ELSE 1 END").run(owner,now+ttl,now);
@@ -31,10 +39,14 @@ export class LoopStore {
     }).immediate();
   }
   renewScheduler(owner:string,now:number,ttl:number):boolean {
-    return this.db.query("UPDATE agent_loop_scheduler_lease SET expires_at=? WHERE singleton=1 AND owner=? AND expires_at>?").run(now+ttl,owner,now).changes === 1;
+    const current = this.schedulerLease();
+    if (!current || current.owner !== owner || current.expires_at <= now) return false;
+    if (current.expires_at - now > ttl * 2 / 3) return true;
+    return this.db.query("UPDATE agent_loop_scheduler_lease SET expires_at=? WHERE singleton=1 AND owner=? AND expires_at=? AND expires_at>?")
+      .run(now+ttl,owner,current.expires_at,now).changes === 1;
   }
   ownsScheduler(owner:string,now:number):boolean {
-    const lease=this.db.query<{owner:string;expires_at:number},[]>("SELECT owner,expires_at FROM agent_loop_scheduler_lease WHERE singleton=1").get();
+    const lease=this.schedulerLease();
     return !!lease && lease.owner===owner && lease.expires_at>now;
   }
   /** Parent-only enumeration; callers must authorize each source before exposing it. */

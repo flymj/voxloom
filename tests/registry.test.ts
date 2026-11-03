@@ -1752,6 +1752,7 @@ describe("registry", () => {
     );
     registry.retryOutbound(outbound.outboundId, "timeout", 20);
     expect(registry.claimOutbound("sender-b", 19, 100)).toBeNull();
+    expect(registry.claimOutbound("sender-b", 20, 100, ["c1"])).toBeNull();
     expect(registry.claimOutbound("sender-b", 20, 100)?.body.text).toBe("answer");
     registry.completeOutbound(outbound.outboundId, "provider-1");
     expect(registry.getInbox(accepted.inboxId)?.status).toBe("completed");

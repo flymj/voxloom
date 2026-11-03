@@ -3,6 +3,25 @@ import { Database } from "bun:sqlite";
 import { LoopStore } from "./store.ts";
 import { LoopScheduler } from "./scheduler.ts";
 
+test("idle ticks and busy heartbeats write only when the lease needs refreshing", async () => {
+  const db = new Database(":memory:");
+  try {
+    const store = new LoopStore(db);
+    const scheduler = new LoopScheduler(store, { authorize: async () => true, admit: async () => {} });
+    scheduler.recover(0);
+    const changes = () => db.query("SELECT total_changes() AS count").get();
+    const before = changes();
+    await scheduler.tick(1_000);
+    expect(changes()).toEqual(before);
+    expect(store.renewScheduler("other", 2_000, 30_000)).toBe(false);
+    await scheduler.tick(10_000);
+    expect(changes()).not.toEqual(before);
+    const refreshed = changes();
+    await scheduler.tick(11_000);
+    expect(changes()).toEqual(refreshed);
+  } finally { db.close(); }
+});
+
 test("scheduler admits one real run and leaves settlement to its terminal boundary", async () => {
   const store = new LoopStore(new Database(":memory:"));
   const loop=store.start({conversationKey:"c",agentId:"a",goal:"g",source:{},sessionKey:"s",requestId:"r",now:0});

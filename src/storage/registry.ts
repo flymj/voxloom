@@ -8610,16 +8610,17 @@ export class Registry {
       : "pending";
   }
 
-  claimOutbound(owner: string, now: number, leaseMs: number): OutboundRecord | null {
+  claimOutbound(owner: string, now: number, leaseMs: number, unavailableConnections: readonly string[] = []): OutboundRecord | null {
     return this.db.transaction(() => {
       const row = this.db
         .query(
           `SELECT outbound_id FROM outbound
            WHERE ((status IN ('pending','retry') AND available_at<=? AND lease_until IS NULL)
               OR (status='processing' AND lease_until<?))
+             AND connection_id NOT IN (SELECT value FROM json_each(?))
            ORDER BY created_at,outbound_id LIMIT 1`,
         )
-        .get(now, now) as { outbound_id: string } | null;
+        .get(now, now, JSON.stringify(unavailableConnections)) as { outbound_id: string } | null;
       if (row === null) return null;
       this.db
         .query(
