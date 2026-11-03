@@ -709,7 +709,9 @@ export class StreamDeliveryPump {
       }
     }
     const allowsCommitted = this.#committedAllowed(record, facts, blocked, claim.terminal);
-    const allowsCandidate = record.conversationKind === "group" ? allowsCommitted : !blocked && eventAudience({ kind: "body.delta", outputId: "o", delta: "" }, facts) !== null;
+    // A model turn can stream a full draft before the completion gate rejects it.
+    // Group cards show progress until the runtime commits an answer.
+    const allowsCandidate = record.conversationKind !== "group" && !blocked && eventAudience({ kind: "body.delta", outputId: "o", delta: "" }, facts) !== null;
     const allowsQuestion = !blocked && question !== null && eventAudience({ kind: "question", text: question }, facts) !== null;
     const degraded = claim.degraded || (logMissing && !claim.terminal);
     const hasReply = claim.terminal || allowsQuestion || (!degraded && (
