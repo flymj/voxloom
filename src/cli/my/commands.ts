@@ -218,15 +218,26 @@ async function installPersonalSession(
     const client = new MyClient(session, context.fetch);
     const verified = await client.request<{ user?: { userId?: string } }>("GET", "/api/auth/v1/me");
     if (verified?.user?.userId !== session.accountId) throw new Error(`${action}后会话身份验证失败`);
-    const mcp = await establishMcpSession(client, context.paths, origin, value => {
-      savePersonalSession(context.paths, session, encodeMcpSession(origin, value), before);
-    });
-    warning = mcp.warning;
+    try {
+      const mcp = await establishMcpSession(client, context.paths, origin, value => {
+        savePersonalSession(context.paths, session, encodeMcpSession(origin, value), before);
+      });
+      warning = mcp.warning;
+    } catch {
+      // Inbound MCP is optional: keep the verified cookie session instead of failing the whole login.
+      const previous = parseMcpSession(before.mcp, origin);
+      const reusable = previous !== null && previous.accountId === session.accountId
+        && (previous.expiresAt === undefined || previous.expiresAt > Date.now());
+      savePersonalSession(context.paths, session, reusable ? before.mcp : null, before);
+      warning = reusable
+        ? "新 MCP 凭据签发失败，已沿用原有 MCP 凭据；若 MCP 功能异常请重新 voxloom login。"
+        : "MCP 凭据未签发（服务可能未启用入站 MCP），MCP 相关功能暂不可用；需要时请重新 voxloom login。";
+    }
   } catch {
     // Authentication succeeded, but a complete new profile could not be installed. Never fall back
     // to the previous person. CAS preserves any newer concurrent login, even during remote failure.
     const cleared = CredentialStore.open(context.paths.credentialsFile).replacePersonalProfile(origin, before, { cookie: null, mcp: null });
-    throw new Error(`${action}未完成：会话验证或 MCP 凭据签发/保存失败，${cleared ? "旧本地身份已禁用" : "本地身份已由另一登录更换，未删除"}；请重新 voxloom ${action === "注册" ? "register" : "login"}。`);
+    throw new Error(`${action}未完成：会话验证或本地凭据保存失败，${cleared ? "旧本地身份已禁用" : "本地身份已由另一登录更换，未删除"}；请重新 voxloom ${action === "注册" ? "register" : "login"}。`);
   }
   const until = new Date(session.expiresAt).toLocaleString("zh-CN", { hour12: false });
   const what = action === "注册" ? "已注册并登录" : "已登录";
