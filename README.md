@@ -74,9 +74,10 @@ bun run smoke:compiled
 
 ## Optional features (build-time switches)
 
-The default binary is the two main lines only: DingTalk and Workbench. These
-subsystems keep their code but are switched off unless the build (or, when
-running from source, the environment) enables them:
+The default binary is the two main lines (DingTalk and Workbench) plus personal
+memory (`personal-memory`). The subsystems below keep their code but are
+switched off unless the build (or, when running from source, the environment)
+enables them:
 
 | feature | what it turns on |
 |---|---|
@@ -90,6 +91,10 @@ running from source, the environment) enables them:
 | `coding-pipeline` | the coding task pipeline: coding task service / scheduler / runner / execution coordinator and notifications, the Aerie coding runtime, the QCA task executor, and the node / workspace-pool / job / lease groups (`/api/admin/v1/{coding,nodes,workspace-pools,jobs,leases}`, `coding`, `node`, `workspace-pool`, `job`, `lease`); without it every request is a general Agent run and write ability comes from the Agent's workspace directories |
 | `group-memory` | group knowledge and Dream: the conversation observer, memory lifecycle (candidates, expiry, tombstones, outbox), digests, the `group_memory` tool and Dream scheduler, the Console 群知识 / 自省日志 folds, `knowledge candidate\|forget\|forget-report\|digest\|action\|member-setting` and `conversation memory-steward\|memory-prompts` (admin routes under `/api/admin/v1/installations/:id/{knowledge/candidates,dream-journal}`); `dreamTime`, `dreamTimeOverride` and `memoryModelId` stay in the schema but are ignored. KnowLoom retrieval (`knowloomKbs`, personal knowledge) is not part of it |
 
+`personal-memory` is not in this list because it is part of the default build:
+the personal DM/workbench memory stores, their migration and the personal Dream
+scheduler run unless `VOXLOOM_FEATURES` leaves the feature out.
+
 The account worker's internal chat transport is not a feature and stays on. The Console ships the enabled list to the client in the `features`
 field of `GET /api/admin/v1/session`; `voxloom version` and `voxloom doctor`
 print it, and the operator 需要处理 page shows a one-line notice when storage
@@ -100,17 +105,17 @@ Enable features when you compile (the list is then fixed in the binary):
 ```bash
 VOXLOOM_FEATURES=routines,qca bun run compile   # dist/voxloom-qca+routines
 bun run compile:all                              # every feature -> dist/voxloom-all
-bun run compile                                  # main line only -> dist/voxloom
+bun run compile                                  # default build -> dist/voxloom
 ```
 
 A non-default selection is written beside `dist/voxloom`, never over it. From
 source (`bun src/main.ts`) set `VOXLOOM_FEATURES` in the environment instead:
-`all`, a comma-separated list, or empty for none. Under `bun test` the default
-is `all`, so the suites keep covering every subsystem. A gated CLI command
-prints `该功能未在本构建中启用（VOXLOOM_FEATURES）` and exits 2; a gated API
-route answers 404 `feature_disabled`; creating or newly enabling a gated Agent
-field answers 400 `feature_disabled`. `bun run verify` compiles and smokes the
-default binary and also compiles the `all` variant.
+`all`, a comma-separated list, empty for none, or unset for the default. Under
+`bun test` the default is `all`, so the suites keep covering every subsystem. A
+gated CLI command prints `该功能未在本构建中启用（VOXLOOM_FEATURES）` and exits
+2; a gated API route answers 404 `feature_disabled`; creating or newly enabling
+a gated Agent field answers 400 `feature_disabled`. `bun run verify` compiles
+and smokes the default binary and also compiles the `all` variant.
 
 ## Local administration console
 

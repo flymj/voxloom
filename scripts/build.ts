@@ -9,7 +9,7 @@ import {
 } from "node:fs";
 import { join, relative, resolve } from "node:path";
 import { createHash } from "node:crypto";
-import { ALL, parseFeatures } from "../src/config/features.ts";
+import { ALL, MAIN_LINE, parseFeatures } from "../src/config/features.ts";
 import { checkConsoleBundle } from "./build-console.ts";
 import { checkWorkbenchImeBundle } from "./build-workbench-ime.ts";
 import { checkWorkbenchMarkdownBundle } from "./build-workbench-markdown.ts";
@@ -161,12 +161,14 @@ mkdirSync("dist", { recursive: true });
 // Cross-compilation: VOXLOOM_BUILD_TARGET=bun-linux-x64 (or bun-linux-arm64)
 // produces a Linux binary from any host; default builds for the host.
 const target = process.env["VOXLOOM_BUILD_TARGET"];
-// VOXLOOM_FEATURES selects the optional subsystems compiled in ("" = main line, "all", or a comma list).
+// VOXLOOM_FEATURES selects the optional subsystems compiled in (unset = the main line, "" = none, "all", or a comma list).
 // A non-default selection is written beside the default binary, never over it.
-const features = parseFeatures(process.env["VOXLOOM_FEATURES"] ?? "");
+const requestedFeatures = process.env["VOXLOOM_FEATURES"];
+const features = requestedFeatures === undefined ? [...MAIN_LINE] : parseFeatures(requestedFeatures);
 const featuresDefine = [...features].sort().join(",");
-const featuresSuffix = features.length === 0 ? ""
-  : `-${featuresDefine === [...ALL].sort().join(",") ? "all" : featuresDefine.replace(/[^a-z0-9,]+/gu, "-").replace(/,/gu, "+")}`;
+const mainLineDefine = [...MAIN_LINE].sort().join(",");
+const featuresSuffix = featuresDefine === mainLineDefine ? ""
+  : `-${featuresDefine === [...ALL].sort().join(",") ? "all" : featuresDefine === "" ? "none" : featuresDefine.replace(/[^a-z0-9,]+/gu, "-").replace(/,/gu, "+")}`;
 const outfile = (target === undefined ? "dist/voxloom" : `dist/voxloom-${target.replace(/^bun-/u, "")}`) + featuresSuffix;
 const build = Bun.spawnSync([
   "bun",
