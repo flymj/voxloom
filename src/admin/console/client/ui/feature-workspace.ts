@@ -4,9 +4,8 @@ import { pageEnabled } from "../core/features.ts";
 
 /** One tab row (spec §2: at most 6 tabs). Presentation only: the shell owns navigation and the child's leave guard. */
 export function createTabRow(label: string, tabs: ReadonlyArray<{ hash: string; label: string; selected: boolean }>, navigate: (hash: string) => void): HTMLElement {
-  const nav = el("nav", "table-toolbar");
+  const nav = el("nav", "table-toolbar tab-row");
   nav.setAttribute("aria-label", label);
-  nav.setAttribute("style", "flex-wrap: wrap");
   for (const tab of tabs) {
     const control = button(tab.label, () => navigate(tab.hash), tab.selected ? "button primary" : "button");
     control.setAttribute("aria-current", tab.selected ? "page" : "false");
