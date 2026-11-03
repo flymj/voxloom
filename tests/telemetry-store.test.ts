@@ -15,6 +15,35 @@ const binding = (publicRunId = "public-run", runtimeIdentity = "runtime-a") => (
 const event = (sequence: number, data: unknown = { status: "observed", input_tokens: 10, output_tokens: 2, cache_status: "unavailable", cache_semantics: "subset_of_input" }) => ({ run_id: "raw-run", sequence, cursor: sequence + 10, projection_position: sequence + 20, contract_version: 2, type: "model.usage", data, occurred_at: (1000 + sequence) / 1000 });
 const page = (events: unknown[], afterSequence = 0, nextSequence = events.length, latestSequence = nextSequence) => ({ events, afterSequence, nextSequence, latestSequence, status: "completed" });
 
+test("registering unchanged attribution does not rewrite a retained run", async () => {
+  const f = await fixture();
+  const store = new f.TelemetryStore(f.path);
+  try {
+    const input = { ...binding(), agentId: null, source: "unknown" as const };
+    const trace = store.registerRun(input);
+    const before = store.db.query("SELECT total_changes() AS count").get();
+    expect(store.registerRun(input)).toBe(trace);
+    expect(store.db.query("SELECT total_changes() AS count").get()).toEqual(before);
+    store.registerRun(binding());
+    expect(store.run(trace)?.agentId).toBe("agent-a");
+  } finally { store.close(); }
+});
+
+test("polling an unchanged telemetry page does not rewrite the run", async () => {
+  const f = await fixture();
+  const store = new f.TelemetryStore(f.path);
+  try {
+    const trace = store.registerRun(binding());
+    const idle = { ...page([]), status: "running" };
+    store.ingestPage(trace, idle);
+    const before = store.db.query("SELECT total_changes() AS count").get();
+    store.ingestPage(trace, idle);
+    expect(store.db.query("SELECT total_changes() AS count").get()).toEqual(before);
+    store.ingestPage(trace, page([]));
+    expect(store.run(trace)?.status).toBe("completed");
+  } finally { store.close(); }
+});
+
 test("stored event timestamps use milliseconds without rescaling host run attribution", async () => {
   const f = await fixture(); let store = new f.TelemetryStore(f.path);
   const startedAt = Date.now(), occurredAt = startedAt + 123;
