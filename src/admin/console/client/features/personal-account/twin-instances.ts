@@ -6,8 +6,8 @@ import {createContextualEditorHost} from '../../ui/contextual-editor.ts';
 import {createTwinAgentSetup,createTwinDwsSetup} from './twin-setup.ts';
 import {createDigitalTwin} from './digital-twin.ts';
 import {instanceAliases,instanceList,instanceView,twinInstancesBase as base,twinStateLabels,type TwinInstanceView} from './twin-instance-contract.ts';
-export function createDigitalTwinsPage(ctx:FeatureContext,options:{twinId?:string;legacy?:true}={}):FeaturePage{
- if(options.twinId)return createDigitalTwin(ctx,options.twinId);
+export function createDigitalTwinsPage(ctx:FeatureContext,options:{twinId?:string;tab?:"runtime"|"telemetry"|"sharing"|"history";legacy?:true}={}):FeaturePage{
+ if(options.twinId)return createDigitalTwin(ctx,options.twinId,options.tab);
  const node=el('section','page twin-instance-page'),message=status(),body=el('div');node.append(message,body);
  let disposed=false,busy=false,rows:TwinInstanceView[]=[],agents:Array<{id:string;name:string}>=[],draft:{name:string;agentId:string;aliases:string}|null=null;
  const current=()=>!disposed&&ctx.isCurrent();const setupNode=el('div');node.append(setupNode);const setup=createContextualEditorHost({...ctx,isCurrent:current},setupNode);const dirty=()=>!!draft&&(!!draft.name||!!draft.agentId||!!draft.aliases)||setup.isDirty();
@@ -18,9 +18,37 @@ export function createDigitalTwinsPage(ctx:FeatureContext,options:{twinId?:strin
  async function archive(item:TwinInstanceView){if(!current()||busy||setup.isOpen()||draft)return;const answer=await ctx.dialogs.ask('归档“'+item.name+'”？','停止接收新任务并保留任务、回复和授权记录；不会删除已发送消息。',[['stay','取消'],['archive','确认归档']] as const,'stay');if(!current()||busy||answer!=='archive')return;busy=true;render();try{const saved=instanceView(await ctx.request(base+'/'+item.id+'/archive',{method:'POST',body:{expectedRevision:item.revision}}),item.id);if(!current())return;rows=rows.map(row=>row.id===saved.id?saved:row);message.textContent='已归档分身。';}catch(error){if(current())message.textContent=failure(error);}finally{busy=false;if(current())render();}}
  async function remove(item:TwinInstanceView){if(!current()||busy||setup.isOpen()||draft)return;const answer=await ctx.dialogs.ask('删除“'+item.name+'”？','删除分身配置、绑定群和未发送的回复；已发送消息与任务记录保留。此操作不可撤销。',[['stay','取消'],['remove','确认删除']] as const,'stay');if(!current()||busy||answer!=='remove')return;busy=true;render();try{await ctx.request(base+'/'+item.id+'/delete',{method:'POST',body:{expectedRevision:item.revision}});if(!current())return;rows=rows.filter(row=>row.id!==item.id);message.textContent='已提交删除，请刷新确认。';}catch(error){if(current())message.textContent=failure(error);}finally{busy=false;if(current())render();}}
  async function discard(){if(!current()||busy)return;if(dirty()&&await ctx.dialogs.ask('放弃新分身？','尚未保存的内容将丢失。',[['stay','继续填写'],['discard','放弃']] as const,'stay')!=='discard')return;if(current()){draft=null;render();}}
- function render(){body.replaceChildren();const toolbar=el('header','twin-list-toolbar');toolbar.append(el('h1','','数字分身'),button('新建分身',()=>{if(current()&&!busy&&!draft){draft={name:'',agentId:'',aliases:''};render();}}),button('刷新',()=>void refresh()),button('创建 Agent',()=>void openSetup('agent')),button('钉钉连接',()=>void openSetup('dws')));body.append(toolbar,note('按触发名分流；每个分身独立配置 Agent、会话和授权。同一 Agent 的配置与工作目录仍由所有引用者共享。'));
-  if(draft){const form=el('section','twin-create-form');const name=input('twin-create-name',draft.name),agent=select('twin-create-agent',[['','请选择本人 Agent'],...agents.map(a=>[a.id,a.name] as const)],draft.agentId),aliases=input('twin-create-aliases',draft.aliases);name.addEventListener('input',()=>{if(draft&&!busy)draft.name=name.value;});agent.addEventListener('change',()=>{if(draft&&!busy)draft.agentId=agent.value;});aliases.addEventListener('input',()=>{if(draft&&!busy)draft.aliases=aliases.value;});form.append(field('分身名称',name),field('默认 Agent',agent),field('默认触发名（可选）',aliases),note('触发名留空时只响应真实 @；创建后默认关闭，没有绑定群或共享权限。'),button('创建分身',()=>void create()),button('取消创建',()=>void discard()));body.append(form);}
-  if(!rows.length)body.append(note('尚无数字分身。'));for(const item of rows){const row=el('div','twin-instance-row');row.append(el('strong','',item.name),note('Agent · '+(agents.find(a=>a.id===item.agentId)?.name??item.agentId)),note('观察身份 · '+item.observer.organizationId+' / '+item.observer.subjectId),note('绑定会话 · '+(item.bindingCount??'未读取')),note(item.archivedAt!==null?'已归档':item.enabled?'已启用':'未启用'),note('共享监听 · '+(item.state===null?'未读取':twinStateLabels[item.state])));const open=button('打开配置',()=>{if(current()&&!busy)ctx.navigate('#digital-twins/'+item.id);});open.id='twin-open-'+item.id;row.append(open,button('编辑 Agent',()=>void openSetup('agent',item.agentId)));if(item.archivedAt===null){const control=button('归档',()=>void archive(item));control.disabled=!!draft;row.append(control);}const removeControl=button('删除',()=>void remove(item));removeControl.disabled=!!draft;row.append(removeControl);body.append(row);}if(busy)for(const control of body.querySelectorAll('button,input,select'))(control as HTMLInputElement).disabled=true;
+ function render(){
+  body.replaceChildren();
+  const header=el('header','twin-list-header'),heading=el('div','twin-list-heading'),actions=el('div','twin-list-actions');
+  heading.append(el('h1','','数字分身'),note('每个分身绑定一个 Agent 和若干会话群：观察者只收不回，仅 @ 只响应真实提及，关键词或 @ 兼顾两者。同一 Agent 的配置与工作目录仍由所有引用者共享。','twin-list-subtitle'));
+  const createButton=button('新建分身',()=>{if(current()&&!busy&&!draft){draft={name:'',agentId:'',aliases:''};render();}},'button primary');
+  actions.append(createButton,button('刷新',()=>void refresh()),button('创建 Agent',()=>void openSetup('agent')),button('钉钉连接',()=>void openSetup('dws')));
+  header.append(heading,actions);body.append(header);
+  if(rows.length){const live=rows.filter(row=>row.archivedAt===null),enabled=live.filter(row=>row.enabled).length,bindings=live.reduce((sum,row)=>sum+(row.bindingCount??0),0);const summary=el('div','twin-list-summary');summary.append(el('span','twin-chip','共 '+rows.length+' 个分身'),el('span','twin-chip is-on',enabled+' 个已启用'),el('span','twin-chip',bindings+' 个群绑定'));body.append(summary);}
+  if(draft){const form=el('section','twin-create-form');const name=input('twin-create-name',draft.name),agent=select('twin-create-agent',[['','请选择本人 Agent'],...agents.map(a=>[a.id,a.name] as const)],draft.agentId),aliases=input('twin-create-aliases',draft.aliases);name.addEventListener('input',()=>{if(draft&&!busy)draft.name=name.value;});agent.addEventListener('change',()=>{if(draft&&!busy)draft.agentId=agent.value;});aliases.addEventListener('input',()=>{if(draft&&!busy)draft.aliases=aliases.value;});const formActions=el('div','twin-form-actions');formActions.append(button('创建分身',()=>void create(),'button primary'),button('取消创建',()=>void discard()));form.append(el('h2','','新建分身'),field('分身名称',name),field('默认 Agent',agent),field('默认触发名（可选）',aliases),note('创建后默认关闭且没有绑定群。触发名留空时，后续可把每个群设为观察者或仅真实 @。'),formActions);body.append(form);}
+  if(!rows.length){const empty=el('section','twin-empty');empty.append(el('h2','','还没有数字分身'),note('创建分身并完成钉钉连接后，即可选择会话群、设置群角色并查看遥测。'),button('创建第一个分身',()=>{if(current()&&!busy&&!draft){draft={name:'',agentId:'',aliases:''};render();}},'button primary'));body.append(empty);}
+  else {const grid=el('div','twin-card-grid');for(const item of rows){
+    const card=el('article','twin-card'+(item.archivedAt!==null?' is-archived':'')),head=el('header','twin-card-head'),title=el('div','twin-card-title'),badges=el('div','twin-card-badges');
+    title.append(el('h2','',item.name),note('Agent · '+(agents.find(a=>a.id===item.agentId)?.name??item.agentId)));
+    badges.append(el('span','twin-chip '+(item.archivedAt!==null?'is-muted':item.enabled?'is-on':'is-off'),item.archivedAt!==null?'已归档':item.enabled?'已启用':'未启用'));
+    badges.append(el('span','twin-chip '+(item.state==='ready'?'is-on':item.state===null?'is-muted':item.state==='degraded'||item.state==='held'?'is-warn':''),'共享监听 · '+(item.state===null?'未读取':twinStateLabels[item.state])));
+    head.append(title,badges);card.append(head);
+    const facts=el('dl','twin-card-facts'),fact=(label:string,value:string)=>{const row=el('div','twin-card-fact');row.append(el('dt','',label),el('dd','',value));facts.append(row);};
+    fact('观察身份',item.observer.organizationId+' / '+item.observer.subjectId);
+    fact('绑定会话',item.bindingCount===null?'未读取':String(item.bindingCount));
+    fact('分身版本','v'+item.revision);
+    card.append(facts);
+    const footer=el('footer','twin-card-actions'),open=button('打开配置',()=>{if(current()&&!busy)ctx.navigate('#digital-twins/'+item.id);},'button primary');
+    open.id='twin-open-'+item.id;
+    const telemetry=button('遥测',()=>{if(current()&&!busy)ctx.navigate('#digital-twins/'+item.id+'/telemetry');},'button');
+    const edit=button('编辑 Agent',()=>void openSetup('agent',item.agentId),'button');
+    footer.append(open,telemetry,edit);
+    if(item.archivedAt===null){const control=button('归档',()=>void archive(item),'button');control.disabled=!!draft;footer.append(control);}
+    const removeControl=button('删除',()=>void remove(item),'button danger');removeControl.disabled=!!draft;footer.append(removeControl);
+    card.append(footer);grid.append(card);
+  }body.append(grid);}
+  if(busy)for(const control of body.querySelectorAll('button,input,select'))(control as HTMLInputElement).disabled=true;
  }
  render();return{node,refresh,isBusy:()=>busy||setup.isBusy(),isDirty:dirty,beforeLeave:async()=>{if(!current())return true;if(busy||!await setup.beforeLeave())return false;if(!dirty())return true;return await ctx.dialogs.ask('离开数字分身列表？','尚未创建的分身内容将丢失。',[['stay','继续填写'],['leave','放弃修改']] as const,'stay')==='leave';},dispose(){disposed=true;setup.dispose();scrub(node);}};
 }

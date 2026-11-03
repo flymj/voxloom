@@ -102,6 +102,70 @@
 
 .twin-draft{padding:10px 0;border-bottom:1px solid var(--border);display:flex;flex-wrap:wrap;align-items:start;gap:8px 12px}.twin-draft-summary{display:grid;grid-template-columns:minmax(120px,1fr) 100px 100px auto;align-items:center;gap:10px;flex:1;min-width:0}.twin-draft-summary strong{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.twin-draft-summary>span{font-size:12px;color:var(--muted)}.twin-draft-detail{flex-basis:100%;font-size:12px}.twin-draft-detail summary{cursor:pointer;width:fit-content}.twin-draft-detail p{white-space:pre-wrap;margin:8px 0;max-height:280px;overflow:auto}.twin-draft-summary button{padding:4px 8px;font-size:12px}@media(max-width:720px){.twin-draft-summary{grid-template-columns:minmax(80px,1fr) auto}.twin-draft-summary>span{font-size:11px}}
 
-/* Independent instances, retaining the compact detail workbench. */
-.twin-instance-page{max-width:1440px;margin:0 auto;padding:20px}.twin-list-toolbar{display:flex;align-items:center;gap:8px}.twin-list-toolbar h1{margin-right:auto}.twin-instance-row{display:grid;grid-template-columns:minmax(140px,1.2fr) minmax(140px,1.2fr) minmax(90px,.7fr) 70px minmax(100px,.8fr) auto auto auto;gap:12px;align-items:center;padding:14px 10px;border-bottom:1px solid var(--border)}.twin-instance-row strong{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.twin-instance-row p{margin:0;font-size:12px}.twin-instance-row button{padding:5px 9px;white-space:nowrap}.twin-create-form{display:grid;grid-template-columns:1fr 1fr 1fr auto auto;gap:12px;align-items:end;padding:16px;background:var(--surface);border:1px solid var(--border);border-radius:8px;margin:12px 0}.twin-create-form>p{grid-column:1/-1;margin:0}.twin-instance-settings{display:flex;gap:12px;align-items:center}.twin-instance-settings .field{display:flex;align-items:center;gap:6px;margin:0}.twin-instance-settings input{width:150px;min-width:0}.twin-instance-settings label{white-space:nowrap;font-size:12px}.twin-toolbar>h1{max-width:180px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-@media(max-width:1100px){.twin-instance-row{grid-template-columns:minmax(130px,1fr) minmax(120px,1fr) 100px 80px}.twin-create-form{grid-template-columns:1fr 1fr}.twin-instance-settings{flex-wrap:wrap}}@media(max-width:720px){.twin-list-toolbar{flex-wrap:wrap}.twin-instance-row{grid-template-columns:1fr 1fr}.twin-create-form{grid-template-columns:1fr}.twin-instance-settings{width:100%;display:grid;grid-template-columns:1fr}.twin-instance-settings input{width:100%}}
+/* Independent instances: summary, status cards and grouped actions. */
+.twin-instance-page{max-width:1440px;margin:0 auto;padding:20px}
+.twin-instance-page>.message:empty{display:none}
+.twin-list-header{display:flex;align-items:flex-start;gap:16px;flex-wrap:wrap;margin-bottom:14px}
+.twin-list-heading{display:grid;gap:4px;min-width:0;flex:1 1 360px}
+.twin-list-heading h1{margin:0;font-size:20px}
+.twin-list-subtitle{margin:0;font-size:12px;line-height:1.7;color:var(--muted);max-width:760px}
+.twin-list-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.twin-list-actions .button{padding:6px 11px;font-size:12px}
+.twin-list-summary{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:14px}
+.twin-chip{display:inline-flex;align-items:center;gap:4px;padding:2px 8px;border:1px solid var(--border);border-radius:999px;font-size:11px;color:var(--muted);white-space:nowrap}
+.twin-chip.is-on{border-color:#bfe3d4;background:#f1fbf6;color:#1d7a55}
+.twin-chip.is-off{border-color:var(--border);background:var(--canvas);color:var(--muted)}
+.twin-chip.is-warn{border-color:#ecd8b4;background:#fdf8ee;color:#8a6417}
+.twin-chip.is-muted{border-color:var(--border);background:transparent;color:var(--muted)}
+.twin-chip-accent{border-color:#c9dcd8;background:var(--tint);color:var(--accent)}
+.twin-card-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(360px,1fr));gap:14px}
+.twin-card{display:flex;flex-direction:column;gap:14px;padding:16px;border:1px solid var(--border);border-radius:10px;background:var(--surface);min-width:0}
+.twin-card.is-archived{opacity:.72;background:var(--canvas)}
+.twin-card-head{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;flex-wrap:wrap}
+.twin-card-title{display:grid;gap:4px;min-width:0}
+.twin-card-title h2{margin:0;font-size:16px;overflow-wrap:anywhere}
+.twin-card-title .hint{margin:0;font-size:11px}
+.twin-card-badges{display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end}
+.twin-card-facts{display:grid;grid-template-columns:repeat(auto-fit,minmax(120px,1fr));gap:10px 16px;margin:0;padding:12px 0;border-top:1px solid var(--border);border-bottom:1px solid var(--border)}
+.twin-card-fact{display:grid;gap:3px;min-width:0}
+.twin-card-fact dt{font-size:10px;color:var(--muted)}
+.twin-card-fact dd{margin:0;font-size:12px;overflow-wrap:anywhere}
+.twin-card-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:auto}
+.twin-card-actions .button{padding:5px 10px;font-size:12px}
+.twin-card-actions .button.danger{margin-left:auto}
+.twin-empty{display:grid;gap:10px;justify-items:start;padding:36px 28px;border:1px dashed var(--border);border-radius:10px;background:var(--surface)}
+.twin-empty h2{margin:0;font-size:16px}
+.twin-empty .hint{margin:0;font-size:12px}
+.twin-create-form{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px 16px;align-items:end;padding:16px;background:var(--surface);border:1px solid var(--border);border-radius:10px;margin:12px 0}
+.twin-create-form h2{grid-column:1/-1;margin:0;font-size:14px}
+.twin-create-form>.hint{grid-column:1/-1;margin:0}
+.twin-form-actions{grid-column:1/-1;display:flex;gap:8px}
+.twin-instance-settings{display:flex;gap:12px;align-items:center}
+.twin-instance-settings .field{display:flex;align-items:center;gap:6px;margin:0}
+.twin-instance-settings input{width:150px;min-width:0}
+.twin-instance-settings label{white-space:nowrap;font-size:12px}
+.twin-toolbar>h1{max-width:180px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+@media(max-width:1100px){.twin-card-grid{grid-template-columns:repeat(auto-fill,minmax(320px,1fr))}.twin-create-form{grid-template-columns:repeat(2,minmax(0,1fr))}.twin-instance-settings{flex-wrap:wrap}}
+@media(max-width:720px){.twin-card-grid{grid-template-columns:minmax(0,1fr)}.twin-create-form{grid-template-columns:minmax(0,1fr)}.twin-instance-settings{width:100%;display:grid;grid-template-columns:1fr}.twin-instance-settings input{width:100%}.twin-card-actions .button.danger{margin-left:0}}
+
+/* Twin telemetry tab: overview, per-group totals and the retained message stream. */
+.digital-twin-page .twin-telemetry{display:flex;flex-direction:column;gap:14px}
+.digital-twin-page .twin-telemetry-head{display:flex;align-items:flex-start;gap:12px;flex-wrap:wrap}
+.digital-twin-page .twin-telemetry-head p{margin:0;flex:1 1 320px;font-size:11px;line-height:1.7;color:var(--muted)}
+.digital-twin-page .twin-telemetry-cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(120px,1fr));gap:10px}
+.digital-twin-page .twin-telemetry-card{display:grid;gap:4px;padding:12px;border:1px solid var(--line);border-radius:8px;background:var(--canvas)}
+.digital-twin-page .twin-telemetry-card span{font-size:10px;color:var(--muted)}
+.digital-twin-page .twin-telemetry-card strong{font-size:18px;font-weight:600}
+.digital-twin-page .twin-telemetry-card .hint{font-size:10px;margin:0}
+.digital-twin-page .twin-telemetry-table{width:100%;border-collapse:collapse;font-size:11px}
+.digital-twin-page .twin-telemetry-table th,.digital-twin-page .twin-telemetry-table td{padding:7px 8px;border-bottom:1px solid var(--line);text-align:left;white-space:nowrap}
+.digital-twin-page .twin-telemetry-table th{color:var(--muted);font-weight:600;background:var(--canvas)}
+.digital-twin-page .twin-telemetry-table td:first-child{white-space:normal;overflow-wrap:anywhere}
+.digital-twin-page .twin-message-stream{display:flex;flex-direction:column;gap:8px;max-height:420px;overflow:auto}
+.digital-twin-page .twin-message{display:flex;flex-direction:column;gap:4px;padding:10px 12px;border:1px solid var(--line);border-radius:8px;background:var(--surface)}
+.digital-twin-page .twin-message-meta{display:flex;gap:8px;flex-wrap:wrap;align-items:baseline}
+.digital-twin-page .twin-message-meta strong{font-size:11px}
+.digital-twin-page .twin-message-meta span{font-size:10px;color:var(--muted)}
+.digital-twin-page .twin-message p{margin:0;font-size:12px;line-height:1.6;white-space:pre-wrap;overflow-wrap:anywhere}
+.digital-twin-page .twin-message .twin-chip{align-self:flex-start}
+@media(max-width:720px){.digital-twin-page .twin-message-stream{max-height:none}}

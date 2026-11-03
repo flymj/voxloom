@@ -19,7 +19,13 @@ export const twinInstanceDelete=z.object({expectedRevision:positive}).strict();
 export const twinInstanceGroupView=twinGroupView.extend({twinId:uuid,aliasOverride:aliases.nullable(),defaultReceiver:z.boolean()}).strict();
 export const twinInstanceGroupPatch=z.object({expectedRevision:positive,enabled:z.boolean().optional(),replyMode:z.enum(['approval','automatic']).optional(),hostExecutionAuthorized:z.boolean().optional(),selfTriggerEnabled:z.boolean().optional(),aliasOverride:aliases.nullable().optional(),defaultReceiver:z.boolean().optional()}).strict().refine(value=>Object.keys(value).some(key=>key!=='expectedRevision'));
 export const twinInstanceStatusView=twinStatusView.extend({transportScope:z.literal('account')}).strict();
+const telemetryMessage=z.object({id:z.string().min(1).max(128),groupId:uuid,groupName:z.string().max(512),senderId:z.string().max(128),senderName:z.string().max(128).nullable(),text:z.string().max(512),at:natural.nullable(),triggered:z.boolean()}).strict();
+const telemetryGroup=z.object({id:uuid,name:z.string().max(512),enabled:z.boolean(),messages:natural,senders:natural,messages24h:natural,triggers:natural,pending:natural,lastMessageAt:natural.nullable()}).strict();
+/** Read-only observation surface: durable per-group totals plus the retained
+ * window. It never exposes authority, drafts or outbound text. */
+export const twinInstanceTelemetryView=z.object({generatedAt:natural,retention:z.object({perGroup:positive,recent:positive}).strict(),totals:z.object({messages:natural,senders:natural,messages24h:natural,triggers:natural,pending:natural,active:natural,lastMessageAt:natural.nullable()}).strict(),groups:z.array(telemetryGroup).max(500),messages:z.array(telemetryMessage).max(50)}).strict();
 export type TwinInstanceView=z.infer<typeof twinInstanceView>;
+export type TwinInstanceTelemetryView=z.infer<typeof twinInstanceTelemetryView>;
 export type TwinInstanceCreate=z.infer<typeof twinInstanceCreate>;
 export type TwinInstancePatch=z.infer<typeof twinInstancePatch>;
 export type TwinInstanceGroupPatch=z.infer<typeof twinInstanceGroupPatch>;
@@ -37,13 +43,14 @@ export interface TwinInstancesHttpPort {
  catalog(owner:string,twinId:string):Promise<z.infer<typeof twinCatalogView>>;
  status(owner:string,twinId:string):Promise<z.infer<typeof twinInstanceStatusView>>;
  drafts(owner:string,twinId:string):Promise<Array<z.infer<typeof twinDraftView>>>;
+ telemetry(owner:string,twinId:string):Promise<TwinInstanceTelemetryView>;
  decide(owner:string,twinId:string,id:string,input:z.infer<typeof twinDecisionInput>):Promise<z.infer<typeof twinDraftView>>;
  sharePlan(owner:string,twinId:string,id:string,input:z.infer<typeof twinShareRequest>):Promise<z.infer<typeof twinSharePlanView>>;
  confirmShare(owner:string,twinId:string,id:string,input:z.infer<typeof twinShareConfirm>):Promise<z.infer<typeof twinInstanceGroupView>>;
 }
 export type TwinInstancesRoute=
  |{kind:'twinInstances';action:'list'|'create'}
- |{kind:'twinInstances';action:'config'|'saveConfig'|'archive'|'delete'|'search'|'selectGroups'|'groups'|'catalog'|'status'|'drafts';twinId:string}
+ |{kind:'twinInstances';action:'config'|'saveConfig'|'archive'|'delete'|'search'|'selectGroups'|'groups'|'catalog'|'status'|'drafts'|'telemetry';twinId:string}
  |{kind:'twinInstances';action:'updateGroup'|'sharePlan'|'confirmShare'|'decide';twinId:string;id:string};
 type Input=<T>(schema:z.ZodType<T>,value:unknown)=>T;
 type Reply=<T>(effect:()=>Promise<T>,schema:z.ZodType<T>,status?:number)=>Promise<Response>;
@@ -52,8 +59,8 @@ type Reply=<T>(effect:()=>Promise<T>,schema:z.ZodType<T>,status?:number)=>Promis
 export function twinInstancesRoute(path:string,method:string,input:Input):TwinInstancesRoute|null {
  if(path===TWIN_INSTANCES_PREFIX){if(method==='GET')return {kind:'twinInstances',action:'list'};if(method==='POST')return {kind:'twinInstances',action:'create'};return null;}
  if(!path.startsWith(TWIN_INSTANCES_PREFIX+'/'))return null;
- const detail=/^([^/]+)\/(config|archive|delete|group-search|groups|resources|status|drafts)$/.exec(path.slice(TWIN_INSTANCES_PREFIX.length+1));
- if(detail){const suffix=detail[2],action=suffix==='config'?(method==='GET'?'config':method==='PATCH'?'saveConfig':null):suffix==='archive'&&method==='POST'?'archive':suffix==='delete'&&method==='POST'?'delete':suffix==='group-search'&&method==='POST'?'search':suffix==='groups'?(method==='GET'?'groups':method==='POST'?'selectGroups':null):method==='GET'?(suffix==='resources'?'catalog':suffix==='status'?'status':suffix==='drafts'?'drafts':null):null;
+ const detail=/^([^/]+)\/(config|archive|delete|group-search|groups|resources|status|drafts|telemetry)$/.exec(path.slice(TWIN_INSTANCES_PREFIX.length+1));
+ if(detail){const suffix=detail[2],action=suffix==='config'?(method==='GET'?'config':method==='PATCH'?'saveConfig':null):suffix==='archive'&&method==='POST'?'archive':suffix==='delete'&&method==='POST'?'delete':suffix==='group-search'&&method==='POST'?'search':suffix==='groups'?(method==='GET'?'groups':method==='POST'?'selectGroups':null):method==='GET'?(suffix==='resources'?'catalog':suffix==='status'?'status':suffix==='drafts'?'drafts':suffix==='telemetry'?'telemetry':null):null;
   if(action)return {kind:'twinInstances',action,twinId:input(uuid,detail[1])};return null;}
  const resource=/^([^/]+)\/(groups|drafts)\/([^/]+)(?:\/(share-plan|share-confirm|decision))?$/.exec(path.slice(TWIN_INSTANCES_PREFIX.length+1));
  if(resource){const action=resource[2]==='groups'?(resource[4]===undefined&&method==='PATCH'?'updateGroup':method==='POST'?(resource[4]==='share-plan'?'sharePlan':resource[4]==='share-confirm'?'confirmShare':null):null):resource[4]==='decision'&&method==='POST'?'decide':null;
@@ -77,6 +84,7 @@ export async function handleTwinInstanceRoute(route:TwinInstancesRoute,owner:str
   case 'catalog':return reply(()=>port.catalog(owner,route.twinId),twinCatalogView);
   case 'status':return reply(()=>port.status(owner,route.twinId),twinInstanceStatusView);
   case 'drafts':return reply(()=>port.drafts(owner,route.twinId),z.array(twinDraftView).max(200));
+  case 'telemetry':return reply(()=>port.telemetry(owner,route.twinId),twinInstanceTelemetryView);
   case 'decide':{const data=input(twinDecisionInput,body);return reply(()=>port.decide(owner,route.twinId,route.id,data),twinDraftView.refine(value=>value.id===route.id));}
   case 'sharePlan':{const data=input(twinShareRequest,body);return reply(()=>port.sharePlan(owner,route.twinId,route.id,data),twinSharePlanView);}
   case 'confirmShare':{const data=input(twinShareConfirm,body);return reply(()=>port.confirmShare(owner,route.twinId,route.id,data),groupFor(route.twinId,route.id));}

@@ -73,3 +73,13 @@ test('instance views allow empty default aliases while group overrides may remai
  expect(await (await dispatch('','GET',undefined,{list:async()=>({instances:[empty],legacyDefaultId:a})})).json()).toMatchObject({instances:[{defaultAliases:[]}]});
  expect(await (await dispatch('/'+a+'/config','GET',undefined,{config:async()=>empty})).json()).toMatchObject({defaultAliases:[]});
 });
+test('telemetry is a read-only scoped route with strict view validation',async()=>{
+ expect(twinInstancesRoute(base+'/'+a+'/telemetry','GET',parse)).toEqual({kind:'twinInstances',action:'telemetry',twinId:a});
+ expect(twinInstancesRoute(base+'/'+a+'/telemetry','POST',parse)).toBeNull();
+ const view={generatedAt:1,retention:{perGroup:500,recent:50},totals:{messages:1,senders:1,messages24h:1,triggers:0,pending:0,active:0,lastMessageAt:1},groups:[{id:groupId,name:'群',enabled:true,messages:1,senders:1,messages24h:1,triggers:0,pending:0,lastMessageAt:1}],messages:[{id:'m1',groupId,groupName:'群',senderId:'u',senderName:null,text:'hi',at:1,triggered:false}]};
+ const seen:unknown[]=[];
+ expect(await (await dispatch('/'+a+'/telemetry','GET',undefined,{telemetry:async(...args)=>{seen.push(args);return view;}})).json()).toMatchObject({totals:{messages:1}});
+ expect(seen).toEqual([[owner,a]]);
+ await expect(dispatch('/'+a+'/telemetry','GET',undefined,{telemetry:async()=>({...view,totals:{...view.totals,messages:-1}})})).rejects.toThrow();
+ await expect(dispatch('/'+a+'/telemetry','GET',undefined,{telemetry:async()=>({...view,extra:true})})).rejects.toThrow();
+});

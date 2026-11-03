@@ -160,6 +160,9 @@ export class TwinHost implements TwinHttpPort {
     const legacy=this.control.twinInstances().legacyDefaultId(owner)===twinId ? store.triggerHistory(owner).map(item=>({reason:item.reason,recordedAt:item.recordedAt})) : [];
     return [...receipts.history(owner,twinId),...legacy].sort((a,b)=>b.recordedAt-a.recordedAt).slice(0,50);
   }
+  async instanceTelemetry(owner:string,twinId:string) {
+    return this.control.twinReceipts(()=>null).telemetry(owner,twinId,Date.now());
+  }
   instanceResourceIssues(owner:string,twinId:string) {
     return this.control.twinInstances().listGroups(owner,twinId).flatMap(group=>{const reason=this.resourceIssues.get(group.id);return reason?[{groupId:group.id,groupName:group.name,reason}]:[];});
   }

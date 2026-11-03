@@ -103,7 +103,7 @@ export type WorkspaceRoot = keyof typeof workspaceRoutes;
 export type WorkspaceRoute = {
   [Root in WorkspaceRoot]: { page: "feature"; root: Root } & Pick<(typeof workspaceRoutes)[Root]["views"][number], "view" | "key">;
 }[WorkspaceRoot] & { agent?: string };
-export type FeatureRoute = {page:"feature";root:"digital-twins";view:"list";key:"digitalTwins";twinId?:string;legacy?:true} | { page: "feature"; root: "personal"; view: "accounts"; key: "workAccounts"; pluginView: "marketplace" | "manage"; pluginId?: string } | WorkspaceRoute | OperatorRoute | { page: "feature"; root: "account"; key: "account" } | { page: "feature"; root: "teams"; key: "teams"; id?: string }
+export type FeatureRoute = {page:"feature";root:"digital-twins";view:"list";key:"digitalTwins";twinId?:string;tab?:"runtime"|"telemetry"|"sharing"|"history";legacy?:true} | { page: "feature"; root: "personal"; view: "accounts"; key: "workAccounts"; pluginView: "marketplace" | "manage"; pluginId?: string } | WorkspaceRoute | OperatorRoute | { page: "feature"; root: "account"; key: "account" } | { page: "feature"; root: "teams"; key: "teams"; id?: string }
   | { page: "feature"; root: "agents"; key: "agentAssistant"; id: string };
 export type Route = { page: "list"; selected: string | null } | { page: "new" } | { page: "edit"; id: string }
   | FeatureRoute | { page: "task"; id: string; tab?: "collab" | "telemetry" } | { page: "home" } | { page: "not-found" };
@@ -197,7 +197,7 @@ function parseOperatorRoute(hash: string): Route {
 export function parseRoute(hash: string, audience: Audience | "legacy" = "legacy"): Route {
   if(hash==="#personal/digital-twin"||hash==="#digital-twin")return{page:"feature",root:"digital-twins",view:"list",key:"digitalTwins",legacy:true};
   if(hash==="#digital-twins"||hash==="#digital-twins/list")return{page:"feature",root:"digital-twins",view:"list",key:"digitalTwins"};
-  if(hash.startsWith("#digital-twins/")){const id=hash.slice("#digital-twins/".length);return privateTaskId.test(id)?{page:"feature",root:"digital-twins",view:"list",key:"digitalTwins",twinId:id}:notFound();}
+  if(hash.startsWith("#digital-twins/")){const [id,tab,...rest]=hash.slice("#digital-twins/".length).split("/");if(rest.length||(tab!==undefined&&!["runtime","telemetry","sharing","history"].includes(tab)))return notFound();return id&&privateTaskId.test(id)?{page:"feature",root:"digital-twins",view:"list",key:"digitalTwins",twinId:id,...(tab&&tab!=="runtime"?{tab:tab as "telemetry"|"sharing"|"history"}:{})}:notFound();}
   if (audience === "operator") return parseOperatorRoute(hash);
   if (audience !== "legacy" && hash === "#home") return { page: "home" };
   if (audience === "participant") {
@@ -270,7 +270,7 @@ export function routeHash(route: Route, audience: Audience | "legacy" = "legacy"
     case "list": return audience === "operator" ? "#access/agents" + (route.selected ? "?selected=" + encodeURIComponent(route.selected) : "") : agentListHash(route.selected);
     case "new": return "#agents/new";
     case "edit": return agentEditHash(route.id);
-    case "feature": if(route.root==="digital-twins")return "legacy" in route&&route.legacy?"#personal/digital-twin":"#digital-twins"+("twinId" in route&&route.twinId?"/"+route.twinId:"");
+    case "feature": if(route.root==="digital-twins")return "legacy" in route&&route.legacy?"#personal/digital-twin":"#digital-twins"+("twinId" in route&&route.twinId?"/"+route.twinId:"")+("tab" in route&&route.tab&&route.twinId?"/"+route.tab:"");
       if ("pluginView" in route) return route.pluginView === "marketplace" ? "#personal/accounts/marketplace" : route.pluginId && /^[a-z][a-z0-9-]{0,63}$/.test(route.pluginId) ? "#personal/accounts/plugins/" + route.pluginId : "#not-found";
       if (route.root in operatorRoutes && "view" in route) { const root = route.root as OperatorRoot; return root === "health" && route.view === "exceptions" ? "#health" : (root === "supply" && route.view === "offer") || (root === "rooms" && route.view === "manage") || root === "config" ? "#" + root : root === "access" && route.view === "teams" ? "#teams" : `#${root}/${route.view}`; }
       if (route.root === "channels" && "view" in route && route.view === "sessions" && "agent" in route && route.agent) return "#channels/sessions?agent=" + encodeURIComponent(route.agent);
