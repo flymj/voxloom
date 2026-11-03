@@ -248,9 +248,14 @@ test("group progress is a five-entry window, final streaming replaces it, and hi
  expect(card.split("\n").filter(line=>line.startsWith("- "))).toHaveLength(5);
  append({kind:"body.start",outputId:"final"});append({kind:"body.delta",outputId:"final",delta:"最终结论正在输出"});
  f.ledger.publishStreamVersion(f.id,3,"answer");await f.tick();
- card=f.calls.at(-1)!.content;expect(card).toContain("最终结论正在输出");expect(card).not.toContain("进展12：");
- append({kind:"body.commit",outputId:"final",text:"完整最终结论"});append({kind:"terminal",code:"completed",resultOutputId:"final"});
- f.ledger.publishStreamVersion(f.id,4,"done");f.ledger.markStreamTerminal(f.id,4);await f.tick();
+ card=f.calls.at(-1)!.content;expect(card).not.toContain("最终结论正在输出");expect(card).toContain("进展12：");
+ append({kind:"body.reset",outputId:"final",reasonCode:"termination_gate"});
+ append({kind:"body.start",outputId:"accepted"});
+ append({kind:"body.delta",outputId:"accepted",delta:"完整最终结论"});
+ f.ledger.publishStreamVersion(f.id,4,"replacement");await f.tick();
+ expect(f.calls.some(call=>call.content.includes("完整最终结论"))).toBe(false);
+ append({kind:"body.commit",outputId:"accepted",text:"完整最终结论"});append({kind:"terminal",code:"completed",resultOutputId:"accepted"});
+ f.ledger.publishStreamVersion(f.id,5,"done");f.ledger.markStreamTerminal(f.id,5);await f.tick();
  card=f.calls.at(-1)!.content;expect(card).toContain("完整最终结论");expect(card).not.toContain("进展12：");expect(card).toContain("查看完整执行过程");
  expect(f.log.readPage(f.id,0,100).events.filter(x=>x.event.kind==="body.commit")).toHaveLength(14);
  expect(f.calls.filter(x=>x.op==="start")).toHaveLength(1);
@@ -314,7 +319,7 @@ test.each(["direct", "group"] as const)("%s restored progress shows direction wh
   append({ kind: "body.delta", outputId: "answer", delta: "应选择第二种方式" });
   append({ kind: "body.commit", purpose: "progress", outputId: "host-progress:late", text: "当前步骤已完成。" });
   f.ledger.publishStreamVersion(f.id, 2, "answer"); await f.tick();
-  expect(f.calls.at(-1)?.content).toContain("应选择第二种方式");
+  expect(f.calls.at(-1)?.content.includes("应选择第二种方式")).toBe(kind === "direct");
   expect(f.calls.at(-1)?.content).not.toContain("当前步骤已完成");
 });
 
@@ -328,7 +333,7 @@ test.each(["direct", "group"] as const)("%s card preserves the entire long strea
     { source: { taskId: f.id, runRound: 1, sourceSeq: 3 }, event: { kind: "body.delta", outputId: "answer", delta: answer } },
   ]);
   f.ledger.publishStreamVersion(f.id, 2, "long-answer"); await f.tick();
-  expect(f.calls.at(-1)?.content).toContain(answer);
+  expect(f.calls.some(call => call.content.includes(answer))).toBe(kind === "direct");
   f.log.appendBatch(f.id, f.user, true, [
     { source: { taskId: f.id, runRound: 1, sourceSeq: 4 }, event: { kind: "body.commit", outputId: "answer", text: answer } },
     { source: { taskId: f.id, runRound: 1, sourceSeq: 5 }, event: { kind: "terminal", code: "completed", resultOutputId: "answer" } },
@@ -382,7 +387,7 @@ test("native progress rows remain visible across unclassified streamed tool-turn
   expect(f.calls.at(-1)?.content).not.toContain("已确认事实");
   append({kind:"body.start",outputId:"next"}); append({kind:"body.delta",outputId:"next",delta:"接下来核对剩余边界。"}); await flush();
   expect(f.calls.at(-1)?.progress).toEqual([1,2,3,4,5].map(i=>`已确认事实${i}`));
-  expect(f.calls.at(-1)?.content).toContain("接下来核对剩余边界。");
+  expect(f.calls.at(-1)?.content).not.toContain("接下来核对剩余边界。");
   append({kind:"body.commit",purpose:"progress",outputId:"next",text:"接下来核对剩余边界。"}); await flush();
   expect(f.calls.at(-1)?.progress).toEqual(["已确认事实2","已确认事实3","已确认事实4","已确认事实5","接下来核对剩余边界。"]);
   append({kind:"body.start",outputId:"answer"}); append({kind:"body.delta",outputId:"answer",delta:"最终答复"}); await flush();
