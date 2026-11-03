@@ -14,29 +14,45 @@ type Selection = { skills: string[]; plugins: Array<{ id: string; level: Level }
 type Group = { twinId?:string;aliasOverride?:string[]|null;defaultReceiver?:boolean; id: string; name: string; enabled: boolean; replyMode: "approval" | "automatic"; hostExecutionAuthorized: boolean; selfTriggerEnabled: boolean; triggerAliases: string[]; revision: number; share: Selection };
 type Candidate = { id: string; name: string; hint: string; expiresAt: number };
 type Draft = { id: string; taskId: string | null; kind: "task" | "resource_notice"; groupName: string; text: string; digest: string; revision: number; status: string };
+/** 观察者只收集不回复；仅 @ 响应真实提及；关键词同时响应关键词和 @。 */
+type Role = "observe" | "mention" | "keyword";
+type GroupDraft = Group & { aliases: string; role: Role };
+type Telemetry = { generatedAt: number; retention: { perGroup: number; recent: number }; totals: { messages: number; senders: number; messages24h: number; triggers: number; pending: number; active: number; lastMessageAt: number | null }; groups: Array<{ id: string; name: string; enabled: boolean; messages: number; senders: number; messages24h: number; triggers: number; pending: number; lastMessageAt: number | null }>; messages: Array<{ id: string; groupId: string; groupName: string; senderId: string; senderName: string | null; text: string; at: number | null; triggered: boolean }> };
 const statusLabels: Record<string,string> = { pending: "等待发送；帐号忙时将在空闲后自动继续", awaiting_approval: "等待确认", sending: "发送中或状态待确认", accepted: "已提交发送，送达未确认", sent: "已送达", rejected: "已拒绝", cancelled: "已取消", expired: "已过期", failed: "发送失败", unknown: "发送结果未知" };
 function configOf(value: unknown,twinId?:string): Config | null { if(twinId)return instanceView(value,twinId); if (value === null) return null; const r = record(value); return { agentId: text(r.agentId, 128), enabled: boolean(r.enabled), revision: integer(r.revision) }; }
 function groupsOf(value: unknown,expectedTwin?:string): Group[] { if (!Array.isArray(value) || value.length > 500) throw Error("invalid groups"); return value.map(item => { const r = record(item), share = record(r.share);if(expectedTwin&&uuid(r.twinId)!==expectedTwin)throw Error("wrong instance group"); if (!Array.isArray(share.skills) || !Array.isArray(share.plugins) || !Array.isArray(share.mcp) || !Array.isArray(r.triggerAliases) || r.triggerAliases.length > 8) throw Error("invalid share"); return { ...(expectedTwin?{twinId:uuid(r.twinId),aliasOverride:r.aliasOverride===null?null:instanceAliases(r.aliasOverride),defaultReceiver:boolean(r.defaultReceiver)}:{}), id: uuid(r.id), name: text(r.name, 512), enabled: boolean(r.enabled), replyMode: oneOf(r.replyMode, ["approval", "automatic"] as const), hostExecutionAuthorized: boolean(r.hostExecutionAuthorized), selfTriggerEnabled: boolean(r.selfTriggerEnabled), triggerAliases: r.triggerAliases.map(item => text(item, 32)), revision: integer(r.revision), share: { skills: share.skills.map(item => text(item, 128)), plugins: share.plugins.map(item => { const p = record(item); return { id: text(p.id, 128), level: oneOf(p.level, ["read", "write", "high"] as const) }; }), mcp: share.mcp.map(item => { const m = record(item); if (!Array.isArray(m.tools)) throw Error("invalid tools"); return { serverId: text(m.serverId, 128), tools: m.tools.map(tool => { const t = record(tool); return { name: text(t.name, 256), level: oneOf(t.level, ["read", "write", "high"] as const) }; }) }; }) } }; }); }
 function draftBody(value:unknown):string {if(typeof value!=="string"||value.length>40000||/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(value))throw Error("invalid draft body");return value;}
 function draftsOf(value: unknown): Draft[] { if (!Array.isArray(value) || value.length > 200) throw Error("invalid drafts"); return value.map(item => { const r = record(item), digest = text(r.digest, 64), state = text(r.status, 32), kind = oneOf(r.kind, ["task", "resource_notice"] as const), taskId = r.taskId === null ? null : uuid(r.taskId); if (!/^[a-f0-9]{64}$/.test(digest) || !Object.hasOwn(statusLabels, state) || (kind === "resource_notice") !== (taskId === null)) throw Error("invalid draft"); return { id: uuid(r.id), taskId, kind, groupName: text(r.groupName, 512), text: draftBody(r.text), digest, revision: integer(r.revision), status: state }; }); }
+function telemetryOf(value: unknown): Telemetry {
+  const r = record(value), retention = record(r.retention), totals = record(r.totals);
+  if (!Array.isArray(r.groups) || r.groups.length > 500 || !Array.isArray(r.messages) || r.messages.length > 50) throw Error("invalid telemetry");
+  const at = (v: unknown) => v === null || v === undefined ? null : integer(v);
+  return { generatedAt: integer(r.generatedAt), retention: { perGroup: integer(retention.perGroup), recent: integer(retention.recent) },
+    totals: { messages: integer(totals.messages), senders: integer(totals.senders), messages24h: integer(totals.messages24h), triggers: integer(totals.triggers), pending: integer(totals.pending), active: integer(totals.active), lastMessageAt: at(totals.lastMessageAt) },
+    groups: r.groups.map(item => { const g = record(item); return { id: uuid(g.id), name: text(g.name, 512), enabled: boolean(g.enabled), messages: integer(g.messages), senders: integer(g.senders), messages24h: integer(g.messages24h), triggers: integer(g.triggers), pending: integer(g.pending), lastMessageAt: at(g.lastMessageAt) }; }),
+    messages: r.messages.map(item => { const m = record(item); return { id: text(m.id, 128), groupId: uuid(m.groupId), groupName: text(m.groupName, 512), senderId: text(m.senderId, 128), senderName: m.senderName === null ? null : text(m.senderName, 128), text: text(m.text, 512), at: at(m.at), triggered: boolean(m.triggered) }; }) };
+}
 
-export function createDigitalTwin(ctx: FeatureContext,twinId?:string): FeaturePage {
+export function createDigitalTwin(ctx: FeatureContext,twinId?:string,initialTab?:string): FeaturePage {
   const base=twinId?twinInstancesBase+"/"+uuid(twinId):legacyBase;
   const node = el("section", "page digital-twin-page"), body = el("div"), message = status();
   node.id = "personal-digital-twin"; node.append(message, body);
   const owner = ctx.session.user?.userId;
   let disposed = false, busy = false, epoch = 0, config: Config | null = null, groups: Group[] = [], drafts: Draft[] = [], candidates: Candidate[] = [], complete = true, searched = false, queryText = "", searchError = "";
   let connection="连接状态未读取";
+  let telemetry: Telemetry | null = null;
   let agents: Array<{ id: string; name: string }> = [];
   let editor: { groupId: string; revision:number; selection: Selection; catalog: { skills: Array<{ name: string; level: Level }>; plugins: Array<{ id: string; name: string }>; mcp: Array<{ id: string; name: string; available: boolean; tools: Array<{ name: string; level: Level; share: "read" | "write"; readOnly: boolean }> }> }; plan: { token: string; preview: string[] } | null } | null = null;
   let listener: { lastEventAt:number|null; catchup:Array<{through:number;groupId:string;state:"initializing"|"active";reason:string|null}>; state: string; reason: string | null; coverage: string | null; history: Array<{ reason: string; recordedAt: number }>; resourceIssues: Array<{ groupName: string; reason: "changed" | "unavailable" }> } | null = null;
   const chosen = new Set<string>();
   const setupHost = el("div"); node.append(setupHost);
   const setup = createContextualEditorHost({...ctx,isCurrent:current},setupHost);
-  let configDraft: Config | null = null, configDirty=false, expandedGroup:string|null=null, searchOpen=false, groupFilter="", activeTab:"runtime"|"sharing"|"history"="runtime";
-  const groupDrafts=new Map<string,Group & {aliases:string}>();
+  const requestedTab = twinId && (initialTab === "telemetry" || initialTab === "sharing" || initialTab === "history") ? initialTab : "runtime";
+  let configDraft: Config | null = null, configDirty=false, expandedGroup:string|null=null, searchOpen=false, groupFilter="", activeTab:"runtime"|"telemetry"|"sharing"|"history"=requestedTab;
+  const groupDrafts=new Map<string,GroupDraft>();
   const dirty=()=>configDirty||groupDrafts.size>0||!!editor&&JSON.stringify(editor.selection)!==JSON.stringify(groups.find(g=>g.id===editor!.groupId)?.share)||setup.isDirty();
-  function groupDraft(group:Group){let draft=groupDrafts.get(group.id);if(!draft){draft={...structuredClone(group),aliases:group.triggerAliases.join(", ")};groupDrafts.set(group.id,draft);}return draft;}
+  function groupRole(group:Group):Role { if(group.triggerAliases.length)return "keyword"; if(!twinId)return "mention"; return group.defaultReceiver===false ? "observe" : "mention"; }
+  function groupDraft(group:Group):GroupDraft {let draft=groupDrafts.get(group.id);if(!draft){draft={...structuredClone(group),aliases:group.triggerAliases.join(", "),role:groupRole(group)};groupDrafts.set(group.id,draft);}return draft;}
   function help(title:string,copy:string){const details=el("details","twin-help");details.append(el("summary","",title),note(copy));return details;}
   async function openSetup(kind:"agent"|"dws",id:string|null=null){if(!current()||busy||setup.isOpen())return;const result=await setup.open({purpose:"twin-"+kind,title:kind==="agent"?(id?"配置 Agent":"创建 Agent"):"钉钉连接",create:(context,actions)=>kind==="agent"?createTwinAgentSetup(context,id,actions):createTwinDwsSetup(context,actions)});if(!current())return;await refresh();if(result.status==="saved"&&kind==="agent"&&result.resource.resourceId!==(configDraft?.agentId??config?.agentId)){configDraft={...(configDraft??config??{}),agentId:result.resource.resourceId,enabled:configDraft?.enabled??config?.enabled??false,revision:configDraft?.revision??config?.revision??0};configDirty=true;render();}}
 
@@ -64,7 +80,8 @@ export function createDigitalTwin(ctx: FeatureContext,twinId?:string): FeaturePa
     for(const id of groupDrafts.keys())if(!groups.some(g=>g.id===id))groupDrafts.delete(id);
     if(!groups.some(g=>g.id===expandedGroup))expandedGroup=groups[0]?.id??null;
   }
-  async function refresh() { await action(async()=>{await read();try{const catalog=parsePluginCatalog(await ctx.request("/api/auth/v1/plugins"));if(current()){const dws=catalog.find(item=>item.id==="dws");connection=dws?pluginStatus(dws):"未安装";}}catch{if(current())connection="连接状态暂不可用";}}); }
+  async function refresh() { await action(async()=>{await read();try{const catalog=parsePluginCatalog(await ctx.request("/api/auth/v1/plugins"));if(current()){const dws=catalog.find(item=>item.id==="dws");connection=dws?pluginStatus(dws):"未安装";}}catch{if(current())connection="连接状态暂不可用";}if(twinId&&activeTab==="telemetry")telemetry=telemetryOf(await ctx.request(base+"/telemetry"));}); }
+  async function loadTelemetry() { if(!twinId)return; await action(async()=>{telemetry=telemetryOf(await ctx.request(base+"/telemetry"));}); }
   function render() {
     scrub(body); body.replaceChildren(); if (!current()) return;
     const overview=el("header","twin-toolbar"),workspace=el("div","twin-workbench"),sidebar=el("aside","twin-sidebar"),groupSection=el("main","twin-editor"),runtime=el("aside","twin-runtime");
@@ -99,7 +116,9 @@ export function createDigitalTwin(ctx: FeatureContext,twinId?:string): FeaturePa
     const searchBox=el("details","twin-add-group");searchBox.open=searchOpen;searchBox.addEventListener("toggle",()=>{if(searchBox.isConnected)searchOpen=searchBox.open;});searchBox.append(el("summary","","添加会话群"));sidebar.append(searchBox);
     const selected=groups.find(g=>g.id===expandedGroup),editorHeading=el("div","twin-editor-heading");editorHeading.append(el("h2","",selected?.name??"会话配置"),el("span","",selected?"配置版本 v"+selected.revision:"请选择或添加会话群"));groupSection.append(editorHeading);
     const tabs=el("div","twin-tabs");tabs.setAttribute("role","tablist");tabs.setAttribute("aria-label","会话配置");groupSection.append(tabs);
-    for(const [id,label] of [["runtime","运行配置"],["sharing","共享能力"],["history","日志与诊断"]] as const){const tab=button(label,()=>{if(!current()||busy||setup.isOpen())return;activeTab=id;render();},"twin-tab");tab.id="twin-tab-"+id;tab.setAttribute("role","tab");tab.setAttribute("aria-selected",String(activeTab===id));tab.setAttribute("aria-controls","twin-tab-content");tabs.append(tab);}
+    const tabDefs: ReadonlyArray<readonly ["runtime"|"telemetry"|"sharing"|"history",string]> = twinId ? [["runtime","运行配置"],["telemetry","遥测"],["sharing","共享能力"],["history","日志与诊断"]] : [["runtime","运行配置"],["sharing","共享能力"],["history","日志与诊断"]];
+    if(!twinId&&activeTab==="telemetry")activeTab="runtime";
+    for(const [id,label] of tabDefs){const tab=button(label,()=>{if(!current()||busy||setup.isOpen())return;activeTab=id;if(id==="telemetry")void loadTelemetry();else render();},"twin-tab");tab.id="twin-tab-"+id;tab.setAttribute("role","tab");tab.setAttribute("aria-selected",String(activeTab===id));tab.setAttribute("aria-controls","twin-tab-content");tabs.append(tab);}
     const content=el("section","twin-tab-content");content.id="twin-tab-content";content.setAttribute("role","tabpanel");content.setAttribute("aria-labelledby","twin-tab-"+activeTab);groupSection.append(content);
     if(selected){metric("回复策略",selected.replyMode==="automatic"?"自动发送":"审批后发送");metric("共享能力",String(selected.share.skills.length+selected.share.plugins.length+selected.share.mcp.length)+" 项");const catchup=listener?.catchup.find(item=>item.groupId===selected.id);if(selected.selfTriggerEnabled){metric("本人消息补收",catchup?.reason?"暂不可用":catchup?.state==="active"?"已生效":catchup?.state==="initializing"?"准备中":"状态未读取");if(catchup?.reason)runtime.append(help("补收恢复说明","本人消息补收暂不可用；消息过密或积压超过30分钟时，请关闭后重新开启以从当前消息开始。"));if(catchup?.state==="active")metric("补收水位",new Date(catchup.through).toLocaleString());}}
     const pending=drafts.filter(d=>d.status==="awaiting_approval").length;runtime.append(button("待审批回复 · "+pending,()=>{if(!current()||busy)return;activeTab="history";render();}));
@@ -120,9 +139,37 @@ export function createDigitalTwin(ctx: FeatureContext,twinId?:string): FeaturePa
         searchBox.append(button("添加所选群", () => void action(async () => { if (!chosen.size) throw Error("select groups"); await ctx.request(base + "/groups", { method: "POST", body: { candidateIds: [...chosen] } }); chosen.clear(); candidates = []; complete = true; searched = false; await read(); })));
       }
     }
-    if(!groups.length&&activeTab!=="history")content.append(note("尚未添加群。保存分身配置后搜索并选择需要启用的群。"));
-    for (const group of groups.filter(g=>g.id===expandedGroup&&activeTab!=="history")) {
-      const draft=groupDrafts.get(group.id)??{...group,aliases:group.triggerAliases.join(", ")};
+    if(!groups.length&&activeTab!=="history"&&activeTab!=="telemetry")content.append(note("尚未添加群。保存分身配置后搜索并选择需要启用的群。"));
+    if(activeTab==="telemetry"){
+      const section=el("section","twin-telemetry"),head=el("div","twin-telemetry-head");
+      head.append(el("p","","统计来自持久化回执；消息流只显示每个群保留窗口内的最近消息。"),button(telemetry?"刷新遥测":"读取遥测",()=>void loadTelemetry()));
+      section.append(head);
+      if(!telemetry)section.append(note("尚未读取遥测。"));
+      else {
+        const cards=el("div","twin-telemetry-cards");
+        const card=(label:string,value:string,hint?:string)=>{const item=el("div","twin-telemetry-card");item.append(el("span","",label),el("strong","",value));if(hint)item.append(note(hint));cards.append(item);};
+        card("保留消息",String(telemetry.totals.messages),"每群最多 "+telemetry.retention.perGroup+" 条");
+        card("24 小时消息",String(telemetry.totals.messages24h));
+        card("发送者",String(telemetry.totals.senders));
+        card("触发次数",String(telemetry.totals.triggers));
+        card("待处理触发",String(telemetry.totals.pending));
+        card("执行中",String(telemetry.totals.active));
+        section.append(cards,note("最近收到消息："+(telemetry.totals.lastMessageAt===null?"尚未收到":new Date(telemetry.totals.lastMessageAt).toLocaleString())+" · 统计更新于 "+new Date(telemetry.generatedAt).toLocaleString()));
+        if(telemetry.groups.length){
+          const table=el("table","twin-telemetry-table"),headRow=el("tr");
+          for(const label of ["群","状态","保留消息","24 小时","发送者","触发","待处理","最近消息"])headRow.append(el("th","",label));
+          table.append(headRow);
+          for(const item of telemetry.groups){const line=el("tr");line.append(el("td","",item.name),el("td","",item.enabled?"已启用":"未启用"),el("td","",String(item.messages)),el("td","",String(item.messages24h)),el("td","",String(item.senders)),el("td","",String(item.triggers)),el("td","",String(item.pending)),el("td","",item.lastMessageAt===null?"—":new Date(item.lastMessageAt).toLocaleString()));table.append(line);}
+          section.append(table);
+        } else section.append(note("尚未添加会话群。"));
+        section.append(el("h3","","最近消息"),note("仅显示最近 "+telemetry.retention.recent+" 条；超出保留窗口的消息不会出现在这里，但触发统计仍按持久化回执累计。"));
+        if(!telemetry.messages.length)section.append(note("尚未收到群消息。观察者同样会在这里显示消息，但不会回复。"));
+        else {const stream=el("div","twin-message-stream");for(const item of telemetry.messages){const row=el("article","twin-message"),meta=el("div","twin-message-meta");meta.append(el("strong","",item.groupName),el("span","",(item.senderName??(item.senderId||"未知发送者"))+" · "+(item.at===null?"时间未记录":new Date(item.at).toLocaleString())));row.append(meta,el("p","",item.text));if(item.triggered)row.append(el("span","twin-chip twin-chip-accent","已触发"));stream.append(row);}section.append(stream);}
+      }
+      content.append(section);
+    }
+    for (const group of groups.filter(g=>g.id===expandedGroup&&(activeTab==="runtime"||activeTab==="sharing"))) {
+      const draft=groupDraft(group);
       const row = el("div", "twin-config-panel"), enabledGroup = check("twin-group-" + group.id, "启用此群", draft.enabled, yes => {groupDraft(group).enabled=yes;}), mode = select("twin-mode-" + group.id, [["approval", "审批后发送"], ["automatic", "自动发送"]], draft.replyMode);
       mode.addEventListener("change",()=>{groupDraft(group).replyMode=mode.value as Group["replyMode"];});
       if(draft.revision!==group.revision)row.append(note("此群配置已更新。你的未保存修改已保留；请放弃草稿后重新编辑，避免覆盖他人的更改。"));
@@ -131,12 +178,21 @@ export function createDigitalTwin(ctx: FeatureContext,twinId?:string): FeaturePa
       const aliases = input("twin-aliases-" + group.id, draft.aliases);
       aliases.addEventListener("input",()=>{groupDraft(group).aliases=aliases.value;});
       if(activeTab==="runtime"){
+        const role = select("twin-role-"+group.id, twinId?[["observe","观察者（只收不回）"],["mention","仅真实 @ 回复"],["keyword","关键词或 @ 回复"]] as const:[["mention","仅真实 @ 回复"],["keyword","关键词或 @ 回复"]] as const, draft.role);
+        role.addEventListener("change",()=>{const local=groupDraft(group);local.role=role.value as Role;if(local.role!=="keyword")local.aliases="";render();});
         const selfField=field("处理本人消息",selfTrigger.querySelector("input") as HTMLInputElement);selfField.classList.add("twin-self-field");selfField.append(el("span","twin-inline-note","每30秒检查；关闭即停止"));
-        const controls=el("div","twin-config-grid");controls.append(field("会话启用",enabledGroup.querySelector("input") as HTMLInputElement),field("回复策略",mode),field("触发关键词",aliases),selfField,field("工作环境访问",hostAccess.querySelector("input") as HTMLInputElement));
-        if(twinId){const inherit=check("twin-alias-inherit-"+group.id,"继承默认触发名",draft.aliasOverride===null,yes=>{const local=groupDraft(group);local.aliasOverride=yes?null:local.aliases.split(/[,\s]+/u).filter(Boolean);render();});aliases.disabled=draft.aliasOverride===null;const receiver=check("twin-default-receiver-"+group.id,"无关键词 @ 默认接收",draft.defaultReceiver??false,yes=>{groupDraft(group).defaultReceiver=yes;});controls.append(field("触发名来源",inherit.querySelector("input") as HTMLInputElement),field("真实 @ 兜底",receiver.querySelector("input") as HTMLInputElement));}
+        const controls=el("div","twin-config-grid");controls.append(field("会话启用",enabledGroup.querySelector("input") as HTMLInputElement),field("群角色",role),field("回复策略",mode));
+        if(draft.role==="keyword"){
+          controls.append(field("触发关键词",aliases));
+          if(twinId){const inherit=check("twin-alias-inherit-"+group.id,"继承默认触发名",draft.aliasOverride===null,yes=>{const local=groupDraft(group);local.aliasOverride=yes?null:local.aliases.split(/[,\s]+/u).filter(Boolean);render();});aliases.disabled=draft.aliasOverride===null;controls.append(field("触发名来源",inherit.querySelector("input") as HTMLInputElement));}
+        }
+        controls.append(selfField,field("工作环境访问",hostAccess.querySelector("input") as HTMLInputElement));
         row.append(controls);
-        const helpRow=el("div","twin-help-row");helpRow.append(help("触发规则",twinId?"触发名不含 @，用逗号或空格分隔；最多8个，每个1–32位，仅英文、数字、下划线或连字符。覆盖值留空时不匹配关键词；无关键词的真实 @ 只交给本会话的默认接收分身。关键词优先，同条消息命中多个分身时各执行一次；自动回复不会触发分身。":"关键词不含 @，用逗号或空格分隔；最多8个，每个1–32位，仅英文字母、数字、下划线或连字符。留空时仅被真实 @ 触发；自动回复和已知发送不会再次触发。"),help("本人消息说明","开启后每30秒检查本群的本人新消息；关闭即停止。准备完成后本人带触发名的消息也会触发，自动回复不会触发自己。"),help("工作环境权限","执行时可访问本人能访问的本地文件、工作目录和工具，可能访问其中的凭据。请只为信任的群开启；发回群里的内容仍受共享设置约束。"));row.append(helpRow);
-        const footer=el("footer","twin-editor-footer");footer.append(note("运行配置仅作用于当前会话群。"),button("保存群设置",()=>void action(async()=>{const local=groupDrafts.get(group.id)??draft;await ctx.request(base+"/groups/"+group.id,{method:"PATCH",body:{expectedRevision:local.revision,enabled:local.enabled,replyMode:local.replyMode,hostExecutionAuthorized:local.hostExecutionAuthorized,selfTriggerEnabled:local.selfTriggerEnabled,...(twinId?{aliasOverride:local.aliasOverride===null?null:instanceAliases(local.aliases.split(/[,\s]+/u).filter(Boolean)),defaultReceiver:local.defaultReceiver}:{triggerAliases:local.aliases.split(/[,\s]+/u).filter(Boolean)})}});groupDrafts.delete(group.id);await read();})));
+        if(draft.role==="observe")row.append(note(draft.enabled?"观察者模式：持续接收并保留本群全部消息用于上下文，不回复（包括真实 @）。":"观察者需要启用此群才会接收消息。"));
+        else if(draft.role==="mention")row.append(note("仅真实 @ 时回复；关键词不会触发。"));
+        else if(draft.role==="keyword"){if(!draft.aliases.trim())row.append(note("关键词模式需要至少一个触发关键词，否则只能改用「仅真实 @ 回复」。"));else if(twinId&&group.defaultReceiver===false)row.append(note("此群过去只响应关键词；保存后会同时响应真实 @。"));}
+        const helpRow=el("div","twin-help-row");helpRow.append(help("群角色说明",twinId?"观察者只收不回；仅真实 @ 会在被 @ 时回复；关键词或 @ 会在命中关键词或被 @ 时回复。观察者仍会收到本群全部消息并保留最近500条用于上下文。":"关键词不含 @，用逗号或空格分隔；最多8个，每个1–32位，仅英文字母、数字、下划线或连字符。留空时仅被真实 @ 触发；自动回复和已知发送不会再次触发。"),help("触发规则",twinId?"触发名不含 @，用逗号或空格分隔；最多8个，每个1–32位，仅英文、数字、下划线或连字符。覆盖值留空时不匹配关键词；无关键词的真实 @ 只交给本会话的默认接收分身。关键词优先，同条消息命中多个分身时各执行一次；自动回复不会触发分身。":"关键词不含 @，用逗号或空格分隔；最多8个，每个1–32位，仅英文字母、数字、下划线或连字符。留空时仅被真实 @ 触发；自动回复和已知发送不会再次触发。"),help("本人消息说明","开启后每30秒检查本群的本人新消息；关闭即停止。准备完成后本人带触发名的消息也会触发，自动回复不会触发自己。"),help("工作环境权限","执行时可访问本人能访问的本地文件、工作目录和工具，可能访问其中的凭据。请只为信任的群开启；发回群里的内容仍受共享设置约束。"));row.append(helpRow);
+        const footer=el("footer","twin-editor-footer");footer.append(note("运行配置仅作用于当前会话群。"),button("保存群设置",()=>{const local=groupDraft(group),aliasValues=instanceAliases(local.aliases.split(/[,\s]+/u).filter(Boolean));if(local.role==="keyword"&&!aliasValues.length){message.textContent="请填写至少一个触发关键词，或改用「仅真实 @ 回复」。";return;}void action(async()=>{await ctx.request(base+"/groups/"+group.id,{method:"PATCH",body:{expectedRevision:local.revision,enabled:local.enabled,replyMode:local.replyMode,hostExecutionAuthorized:local.hostExecutionAuthorized,selfTriggerEnabled:local.selfTriggerEnabled,...(twinId?{aliasOverride:local.role==="keyword"?(local.aliasOverride===null?null:aliasValues):[],defaultReceiver:local.role!=="observe"}:{triggerAliases:local.role==="keyword"?aliasValues:[]})}});groupDrafts.delete(group.id);await read();});}));
         if(groupDrafts.has(group.id))footer.append(button("放弃群草稿",()=>{void (async()=>{if(!current()||busy)return;const answer=await ctx.dialogs.ask("放弃运行配置修改？","尚未保存的修改将丢失。",[["stay","继续编辑"],["discard","放弃修改"]] as const,"stay");if(current()&&answer==="discard"){groupDrafts.delete(group.id);render();}})();}));row.append(footer);
       }
       if(activeTab==="sharing"){
@@ -186,7 +242,7 @@ export function createDigitalTwin(ctx: FeatureContext,twinId?:string): FeaturePa
     }
     }
     for (const control of body.querySelectorAll("button, input, select")) (control as HTMLButtonElement).disabled = busy || (control as HTMLButtonElement).disabled;
-    if(twinId&&config?.archivedAt!=null){for(const control of body.querySelectorAll("input,select"))(control as HTMLInputElement).disabled=true;for(const control of body.querySelectorAll("button")){const safe=["分身列表","刷新状态","运行配置","共享能力","日志与诊断","查看执行轨迹"].includes(control.textContent??"")||control.classList.contains("twin-group-choice")||(control.textContent??"").startsWith("待审批回复");if(!safe)(control as HTMLButtonElement).disabled=true;}}
+    if(twinId&&config?.archivedAt!=null){for(const control of body.querySelectorAll("input,select"))(control as HTMLInputElement).disabled=true;for(const control of body.querySelectorAll("button")){const safe=["分身列表","刷新状态","运行配置","遥测","共享能力","日志与诊断","查看执行轨迹","刷新遥测","读取遥测"].includes(control.textContent??"")||control.classList.contains("twin-group-choice")||(control.textContent??"").startsWith("待审批回复");if(!safe)(control as HTMLButtonElement).disabled=true;}}
   }
   render();
   return { node, refresh, dispose, isBusy: () => busy||setup.isBusy(), isDirty: dirty, beforeLeave: async () => {if(!current())return true;if(busy||!await setup.beforeLeave())return false;if(!dirty())return true;return await ctx.dialogs.ask("离开数字分身配置？","尚未保存的群或分身设置将丢失。",[["stay","继续编辑"],["leave","放弃修改"]] as const,"stay")==="leave";} };

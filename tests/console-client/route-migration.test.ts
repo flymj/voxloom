@@ -134,10 +134,15 @@ describe("pure route contract", () => {
       expect(parseRoute("#digital-twins",role)).toEqual({page:"feature",root:"digital-twins",view:"list",key:"digitalTwins"});
       expect(parseRoute("#digital-twins/"+uuid,role)).toEqual({page:"feature",root:"digital-twins",view:"list",key:"digitalTwins",twinId:uuid});
       expect(canonicalHash("#digital-twins/"+uuid,role)).toBe("#digital-twins/"+uuid);
+      expect(parseRoute("#digital-twins/"+uuid+"/telemetry",role)).toEqual({page:"feature",root:"digital-twins",view:"list",key:"digitalTwins",twinId:uuid,tab:"telemetry"});
+      expect(canonicalHash("#digital-twins/"+uuid+"/sharing",role)).toBe("#digital-twins/"+uuid+"/sharing");
       expect(parseRoute("#personal/digital-twin",role)).toEqual({page:"feature",root:"digital-twins",view:"list",key:"digitalTwins",legacy:true});
       expect(canonicalHash("#personal/digital-twin",role)).toBe("#personal/digital-twin");
     }
     expect(parseRoute("#digital-twins/not-a-uuid")).toEqual({page:"not-found"});
+    expect(parseRoute("#digital-twins/"+uuid+"/unknown")).toEqual({page:"not-found"});
+    expect(parseRoute("#digital-twins/"+uuid+"/telemetry/more")).toEqual({page:"not-found"});
+    expect(canonicalHash("#digital-twins/"+uuid+"/runtime")).toBe("#digital-twins/"+uuid);
     expect(parseRoute("#digital-twins/"+uuid+"?owner=other")).toEqual({page:"not-found"});
   });
   test("task telemetry deep links are typed for participant and operator", () => {

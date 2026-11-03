@@ -17,7 +17,7 @@ test("each group clearly requests optional access to the owner's work environmen
   expect(h.byId("twin-host-access-" + id).checked).toBe(false);
   expect(h.page.node.textContent).toContain("工作环境访问");
   expect(h.page.node.textContent).toContain("可能访问其中的凭据");
-  expect(h.byId("twin-aliases-" + id).value).toBe("");
+  expect(h.byId("twin-role-" + id).value).toBe("mention");
   h.dispose();
 });
 test("the group limit has a specific user-facing error", () => {
@@ -140,7 +140,7 @@ test("unsaved group fields survive resource edits and refresh without advancing 
   if(path===base+"/groups/"+id&&options?.method==="PATCH")throw Error("conflict");
   throw Error("unexpected");
  });
- await h.page.refresh();h.input("twin-aliases-"+id,"kafe");h.input("twin-mode-"+id,"automatic","change");
+ await h.page.refresh();h.input("twin-role-"+id,"keyword","change");h.input("twin-aliases-"+id,"kafe");h.input("twin-mode-"+id,"automatic","change");
  expect(h.page.isDirty?.()).toBe(true);h.button("共享能力").click();h.button("配置共享资源").click();await flush();
  h.input("twin-share-plugin-dws","read","change");h.button("运行配置").click();expect(h.byId("twin-aliases-"+id).value).toBe("kafe");expect(h.byId("twin-mode-"+id).value).toBe("automatic");
  revision=2;await h.page.refresh();expect(h.byId("twin-aliases-"+id).value).toBe("kafe");
@@ -193,7 +193,7 @@ test("an in-flight group save disables its existing inputs and preserves the sen
   if(path==='/api/auth/v1/agents'||path===base+'/drafts')return [];if(path===base+'/config')return null;
   if(path===base+'/status')return {state:'stopped',reason:null,coverage:null,history:[],resourceIssues:[]};if(path===base+'/groups')return [group];
   if(path===base+'/groups/'+id&&options?.method==='PATCH')return wait.promise;throw Error(path);
- });await h.page.refresh();h.input('twin-aliases-'+id,'kafe');const input=h.byId('twin-aliases-'+id);h.button('保存群设置').click();await flush();
+ });await h.page.refresh();h.input('twin-role-'+id,'keyword','change');h.input('twin-aliases-'+id,'kafe');const input=h.byId('twin-aliases-'+id);h.button('保存群设置').click();await flush();
  expect(input.disabled).toBe(true);expect(h.byId('twin-self-trigger-'+id).disabled).toBe(true);expect(h.page.isBusy()).toBe(true);
  wait.resolve(group);await flush();expect(h.page.isBusy()).toBe(false);expect(h.calls.find(c=>c.options?.method==='PATCH')?.options.body.expectedRevision).toBe(7);h.dispose();
 });
@@ -218,9 +218,9 @@ test('workbench selects one group at a time and preserves drafts while switching
   if(path===base+'/config')return {agentId:'own',enabled:true,revision:1};
   if(path===base+'/groups')return [first,second].map((id,i)=>({id,name:'团队'+i,enabled:true,replyMode:'approval',hostExecutionAuthorized:false,selfTriggerEnabled:false,triggerAliases:[],revision:3,share:{skills:[],plugins:[],mcp:[]}}));
   if(path===base+'/status')return {state:'ready',reason:null,coverage:null,history:[],resourceIssues:[]};throw Error(path);
- });await h.page.refresh();h.input('twin-aliases-'+first,'new_name');
+ });await h.page.refresh();h.input('twin-role-'+first,'keyword','change');h.input('twin-aliases-'+first,'new_name');
  expect(h.page.node.querySelector('#twin-aliases-'+second)).toBeNull();h.button('共享能力').click();await flush();
- expect(h.page.node.querySelector('#twin-aliases-'+first)).toBeNull();h.byId('twin-select-'+second).click();h.button('运行配置').click();
+ expect(h.page.node.querySelector('#twin-aliases-'+first)).toBeNull();h.byId('twin-select-'+second).click();h.button('运行配置').click();h.input('twin-role-'+second,'keyword','change');
  expect(h.byId('twin-aliases-'+second).value).toBe('');h.byId('twin-select-'+first).click();expect(h.byId('twin-aliases-'+first).value).toBe('new_name');expect(h.page.isDirty()).toBe(true);h.dispose();
 });
 
