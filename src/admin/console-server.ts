@@ -156,11 +156,12 @@ import {
 import type { AccountWorkerPool } from "../accounts/worker-manager.ts";
 import { applyAgentModelDefault } from "./agent-model-defaults.ts";
 import { McpInboundHttp, type McpAuthResult } from "../mcp/inbound/http.ts";
-import { executeInboundTool } from "../mcp/inbound/execute.ts";
-import { executeTenantAgentTool } from "../mcp/inbound/agent-writes.ts";
+import { executeControlTool } from "../control/execute.ts";
+import { executeTenantAgentTool } from "../control/agent-writes.ts";
+import { createTenantToolClient } from "../control/tenant-client.ts";
 import { listTenantModels } from "../mcp/inbound/models.ts";
-import { McpToolError, parseAgentRef, toolError, type McpPrincipal, type ToolOutcome } from "../mcp/inbound/tools.ts";
-import { TENANT_AGENT_TOOLS } from "../mcp/inbound/tools.ts";
+import { McpToolError, parseAgentRef, toolError, type McpPrincipal, type ToolOutcome } from "../control/catalog.ts";
+import { TENANT_AGENT_TOOLS } from "../control/catalog.ts";
 import type { SelfUpdateAgent } from "../accounts/personal-tools/self-config.ts";
 import { SELF_CONFIG_KEYS } from "../accounts/personal-tools/self-protocol.ts";
 import type { InvokeAgentSkills } from "../accounts/personal-tools/self-skills.ts";
@@ -1440,23 +1441,7 @@ export async function startAdminConsole(options: {
         } catch { return toolError("unavailable", "Agent references could not be checked; deletion was not performed."); }
         return null;
       };
-      /** Single-process fallback: the account's own Registry through a tenant AdminService, no HTTP hop. */
-      const directTenantWrite = async (principal: McpPrincipal, name: string, args: Record<string, unknown>) => {
-        const tenant = prepareAccountTenant(options.paths, principal.userId);
-        const tenantRegistry = Registry.open(tenant.paths.registryDb);
-        try {
-          const tenantAdmin = new AdminService({
-            registry: tenantRegistry, workspaces: new WorkspaceManager(tenant.paths.workspacesDir),
-            credentials: CredentialStore.open(tenant.paths.credentialsFile), paths: tenant.paths,
-            ownerAccountId: principal.userId, runtimeConfig,
-          });
-          return await executeTenantAgentTool(name, args, principal, {
-            admin: tenantAdmin, accounts: tenantRegistry.accounts(), ownerAccountId: principal.userId, provisionsRoot: tenant.paths.root,
-          });
-        } finally {
-          tenantRegistry.close();
-        }
-      };
+      const tenantClient = createTenantToolClient({ workers: accountContext.workers, paths: options.paths, runtimeConfig, platformRefusal: platformDeleteRefusal });
       accountContext.mcpInbound = new McpInboundHttp({
         authenticate: (request): McpAuthResult => {
           const authorization = request.headers.get("authorization");
@@ -1483,10 +1468,8 @@ export async function startAdminConsole(options: {
         },
         beforeTenantTool: (name, args, principal) => platformDeleteRefusal(name, args, principal),
         execute: async (principal, name, args) => {
-          const refused = platformDeleteRefusal(name, args, principal);
-          if (refused !== null) return refused;
-          if (TENANT_AGENT_TOOLS.has(name)) return await directTenantWrite(principal, name, args);
-          return await executeInboundTool(name, args, {
+          if (TENANT_AGENT_TOOLS.has(name)) return await tenantClient.invoke(principal, name, args);
+          return await executeControlTool(name, args, {
             principal, service,
             ownerLabel: (id: string) => registry.accounts().getUser(id)?.username ?? null,
             ...(principal.anonymous === true || principal.guest === true ? {} : { settingsPaths: prepareAccountTenant(options.paths, principal.userId).paths }),
@@ -1512,27 +1495,15 @@ export async function startAdminConsole(options: {
           });
         },
         ...(accountContext.workers === null ? {} : {
-          forwardTenantTool: async ({ request, text, principal, name, args }) => {
+          forwardTenantTool: async ({ request, principal, name, args }) => {
             try {
-              const worker = await accountContext.workers!.ensure(principal.userId);
               // Worker startup can await for a long time. Recheck the original credential before any write leaves the parent.
+              await accountContext.workers!.ensure(principal.userId);
               const bearer = /^Bearer (vlu_[A-Za-z0-9_-]{43})$/u.exec(request.headers.get("authorization") ?? "")?.[1];
               if (bearer === undefined || registry.accounts().getMcpAccessToken(bearer, origin)?.userId !== principal.userId) {
                 return jsonResponse(401, { code: "unauthorized", message: "The personal MCP credential is no longer valid; sign in again." });
               }
-              const refused = platformDeleteRefusal(name, args, principal);
-              if (refused !== null) return refused;
-              const target = new URL(worker.origin);
-              if (target.protocol !== "http:" || target.hostname !== "127.0.0.1" || target.port === "") {
-                return jsonResponse(503, { code: "account_service_unavailable", message: "Account service is unavailable." });
-              }
-              // The user's token never leaves the parent: the worker sees its own private token plus the trusted principal.
-              const response = await fetch(new URL("/api/mcp/v1", worker.origin), {
-                method: "POST",
-                headers: { authorization: `Bearer ${worker.token}`, "x-voxloom-mcp-principal": principal.userId, "content-type": "application/json", accept: "application/json" },
-                body: text, signal: request.signal, redirect: "manual",
-              });
-              return response;
+              return await tenantClient.invoke(principal, name, args);
             } catch {
               return jsonResponse(503, { code: "account_service_unavailable", message: "Account service is unavailable." });
             }
