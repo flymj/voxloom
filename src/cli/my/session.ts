@@ -49,8 +49,8 @@ export function saveSession(paths: VoxLoomPaths, session: Omit<CliSession, "sche
   writeLastOrigin(paths, session.origin);
 }
 
-/** Full login publishes the cookie and MCP identity in a single atomic replacement. */
-export function savePersonalSession(paths: VoxLoomPaths, session: CliSession, mcp: string, expected: PersonalProfile): void {
+/** Full login publishes the cookie and MCP identity in a single atomic replacement; `mcp` is null when the service has no inbound MCP. */
+export function savePersonalSession(paths: VoxLoomPaths, session: CliSession, mcp: string | null, expected: PersonalProfile): void {
   const store = openSessionStore(paths);
   const next = { cookie: JSON.stringify({ ...session, role: "personal" }), mcp };
   validatePersonalProfile(session.origin, next);
