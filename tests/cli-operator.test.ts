@@ -45,9 +45,9 @@ test("operator login stores a separate 0600 token, status verifies the session a
   const { console, cliPaths, op, login } = await fixture();
   expect((await op(["status"])).stderr).toContain("尚未登录");
 
-  const insecure = await op(["login", "--server", "http://example.com", "--token-stdin"], { stdin: "token-12345678\n" });
-  expect(insecure.code).toBe(2);
-  expect(insecure.stderr).toContain("非 loopback 地址只允许 https");
+  const wrongScheme = await op(["login", "--server", "ftp://example.com", "--token-stdin"], { stdin: "token-12345678\n" });
+  expect(wrongScheme.code).toBe(2);
+  expect(wrongScheme.stderr).toContain("--server 只支持 http 或 https 地址");
   const plaintext = await op(["login", "--server", console.origin, "--token", "secret-value"]);
   expect(plaintext.code).toBe(2);
   expect(plaintext.stderr).toContain("--token-stdin");

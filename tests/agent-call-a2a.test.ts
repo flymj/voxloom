@@ -190,7 +190,7 @@ async function fixture(options: { remotes: CallableAgent[]; token?: () => string
     resolveAgent: () => ({ revision: 1, catalogRevision: 1, actionIds: ["dws.doc.search"] }),
     agentCalls: {
       callableAgents: () => [{ ownerAccountId: USER, agentId: created.agentId, revision: created.revision, name: "Alpha", summary: "alpha", maxTaskRuntimeSeconds: 300 }, ...options.remotes],
-      a2a: { token: options.token ?? (() => "secret-token"), allowInsecureLoopback: true, ...(options.pollMs === undefined ? {} : { pollMs: options.pollMs }),
+      a2a: { token: options.token ?? (() => "secret-token"), ...(options.pollMs === undefined ? {} : { pollMs: options.pollMs }),
         ...(options.publicOrigin === undefined ? {} : { publicOrigin: options.publicOrigin }), ...(options.netResolve === undefined ? {} : { netResolve: options.netResolve }) },
     },
     execution: {
@@ -325,8 +325,8 @@ test("6 unreachable card URL: failed remote_unreachable, nothing retried", async
   expect(calls[0]).toMatchObject({ state: "failed", reason: "remote_unreachable", remoteTaskId: null });
 }, 60_000);
 
-test("7 http to a non-loopback host is refused as remote_card_invalid even with allowInsecureLoopback", async () => {
-  const f = await fixture({ remotes: [remoteAgent("remote-echo", "http://example.com/.well-known/agent-card.json")] });
+test("7 a card on a private host is refused as remote_card_invalid before any request", async () => {
+  const f = await fixture({ remotes: [remoteAgent("remote-echo", "http://10.0.0.5/.well-known/agent-card.json")] });
   const { calls } = await f.run([{ tool: "call", args: { target: to("remote-echo"), message: MSG } }]);
   expect(calls[0]).toMatchObject({ state: "failed", reason: "remote_card_invalid" });
 }, 60_000);
@@ -349,17 +349,18 @@ test("8b polling gives up after consecutive GetTask failures: failed remote_unre
 }, 60_000);
 
 test("9 validateCardUrl policy", () => {
-  const adapter = (allow: boolean) => new A2aCallAdapter({ store: null as never, token: () => null, allowInsecureLoopback: allow });
-  expect(adapter(false).validateCardUrl("https://agents.example.com/.well-known/agent-card.json")).toBe(true);
-  expect(adapter(false).validateCardUrl("http://127.0.0.1:1/card")).toBe(false);
-  expect(adapter(true).validateCardUrl("http://127.0.0.1:1/card")).toBe(true);
-  expect(adapter(true).validateCardUrl("http://localhost:1/card")).toBe(true);
-  expect(adapter(true).validateCardUrl("http://example.com/card")).toBe(false);
-  expect(adapter(true).validateCardUrl("https://user:pw@example.com/card")).toBe(false);
-  expect(adapter(true).validateCardUrl("ftp://example.com/card")).toBe(false);
-  expect(adapter(true).validateCardUrl("not a url")).toBe(false);
-  expect(adapter(true).validateCardUrl(`https://example.com/${"a".repeat(2100)}`)).toBe(false);
-  expect(validateCardUrl("https://example.com/c", false)?.hostname).toBe("example.com");
+  const adapter = new A2aCallAdapter({ store: null as never, token: () => null });
+  expect(adapter.validateCardUrl("https://agents.example.com/.well-known/agent-card.json")).toBe(true);
+  expect(adapter.validateCardUrl("http://agents.example.com/.well-known/agent-card.json")).toBe(true);
+  expect(adapter.validateCardUrl("http://127.0.0.1:1/card")).toBe(true);
+  expect(adapter.validateCardUrl("http://localhost:1/card")).toBe(true);
+  expect(adapter.validateCardUrl("http://10.0.0.5/card")).toBe(false);
+  expect(adapter.validateCardUrl("https://user:pw@example.com/card")).toBe(false);
+  expect(adapter.validateCardUrl("ftp://example.com/card")).toBe(false);
+  expect(adapter.validateCardUrl("not a url")).toBe(false);
+  expect(adapter.validateCardUrl(`https://example.com/${"a".repeat(2100)}`)).toBe(false);
+  expect(validateCardUrl("https://example.com/c")?.hostname).toBe("example.com");
+  expect(validateCardUrl("http://example.com/c")?.hostname).toBe("example.com");
 });
 
 // ---------------------------------------------------------------- S4-B artifact exchange
@@ -586,7 +587,7 @@ async function restartRig() {
   const woken: string[] = [];
   const adapters: A2aCallAdapter[] = [];
   const adapter = (over: Partial<ConstructorParameters<typeof A2aCallAdapter>[0]> = {}) => {
-    const created = new A2aCallAdapter({ store, token: () => "secret-token", allowInsecureLoopback: true, pollMs: 30, onChange: id => woken.push(id), ...over });
+    const created = new A2aCallAdapter({ store, token: () => "secret-token", pollMs: 30, onChange: id => woken.push(id), ...over });
     adapters.push(created); cleanups.push(() => created.close());
     return created;
   };

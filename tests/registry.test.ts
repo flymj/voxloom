@@ -128,7 +128,7 @@ describe("registry", () => {
     const updated = first.updateAgent(created.agentId, 1, { a2aCardUrl: "http://127.0.0.1:9000/card.json", a2aAuth: "none", a2aSkills: [] });
     expect(updated).toMatchObject({ revision: 2, a2aCardUrl: "http://127.0.0.1:9000/card.json", a2aAuth: "none", a2aSkills: [] });
     expect(first.getAgentRevision(created.agentId, 1)).toMatchObject({ a2aAuth: "bearer", a2aSkills: ["summarize"] });
-    expect(() => first.createAgent({ displayName: "Bad", modelId: "a2a:remote", kind: "a2a", a2aCardUrl: "http://example.com/card" })).toThrow();
+    expect(() => first.createAgent({ displayName: "Bad", modelId: "a2a:remote", kind: "a2a", a2aCardUrl: "ftp://example.com/card" })).toThrow();
     expect(() => first.createAgent({ displayName: "Bad", modelId: "a2a:remote", kind: "a2a" })).toThrow();
     expect(() => first.createAgent({ displayName: "Bad", modelId: "fixture:model", a2aCardUrl: "https://agent.example.com/c" })).toThrow();
     expect(() => first.updateAgent(local.agentId, 1, { kind: "a2a", modelId: "a2a:remote", a2aCardUrl: "https://agent.example.com/c" })).not.toThrow();

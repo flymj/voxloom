@@ -2,6 +2,7 @@
  * One endpoint policy for every path that can make the host talk to an MCP server. A literal internal host is an
  * explicit owner choice and needs the `private` acknowledgement. A public name that resolves to an internal address
  * is never accepted by accident: DNS is resolved first, and a single link-local/metadata answer refuses the endpoint.
+ * The scheme is not restricted: plain http is accepted wherever https is.
  */
 import { lookup } from "node:dns/promises";
 import { BlockList, isIP } from "node:net";
@@ -57,21 +58,20 @@ async function defaultResolve(hostname: string): Promise<string[]> {
   return records.map(record => record.address);
 }
 
-/** https everywhere, or http only for an acknowledged private/loopback endpoint. A public name resolving inward fails. */
+/** http and https alike. A public name resolving inward still fails until the owner acknowledges the private endpoint. */
 export async function checkMcpEndpoint(url: URL, options: McpEndpointOptions): Promise<McpEndpointDecision> {
   if (url.username !== "" || url.password !== "") return "credentials";
   const host = url.hostname.toLowerCase().replace(/^\[|\]$/gu, "").replace(/\.$/u, "");
   if (host === "") return "host";
+  if (url.protocol !== "https:" && url.protocol !== "http:") return "scheme";
   const literal = isIP(host) !== 0;
   const hostClass = mcpHostClass(host);
   const privateLike = hostClass === "loopback" || hostClass === "private";
   if (hostClass === "link_local") return "link_local";
   if (literal) {
     if (privateLike && !options.allowPrivate) return "private";
-    return url.protocol === "https:" || (url.protocol === "http:" && privateLike) ? "ok" : "scheme";
+    return "ok";
   }
-  if (url.protocol === "http:" && !options.allowPrivate) return "scheme";
-  if (url.protocol !== "https:" && url.protocol !== "http:") return "scheme";
   let addresses: string[];
   try { addresses = await (options.resolve ?? defaultResolve)(host); } catch { return "resolve"; }
   if (addresses.length === 0) return "resolve";
@@ -82,6 +82,5 @@ export async function checkMcpEndpoint(url: URL, options: McpEndpointOptions): P
     if (answerClass !== "public") privateAnswer = true;
   }
   if (privateAnswer && !options.allowPrivate) return "private";
-  if (url.protocol === "http:" && !privateAnswer) return "scheme";
   return "ok";
 }

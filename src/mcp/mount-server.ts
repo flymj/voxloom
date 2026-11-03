@@ -5,8 +5,10 @@ import { McpClient, McpError, MCP_PROTOCOL_VERSION, type McpTool } from "./clien
 import { classifyTool, mcpLevelRank, type McpHighReason, type McpToolLevel } from "./servers.ts";
 
 /**
- * Loopback MCP proxy that mounts the configured upstream MCP servers into one run. The upstream credential never
+ * MCP proxy that mounts the configured upstream MCP servers into one run. The upstream credential never
  * leaves this process: the run only holds a per-grant bearer that is valid for this proxy and revoked when the run ends.
+ * The listener binds every interface and accepts any Host header, so a run outside this process (or this machine) can
+ * reach it; the per-grant bearer is the only admission check.
  *
  * Tool names are `<serverId>__<tool>`. Server ids match `[a-z0-9][a-z0-9-]*` (no underscore), so the first `__`
  * separates the two parts unambiguously; the tool part keeps whatever the upstream calls it.
@@ -157,6 +159,8 @@ export interface McpMountServerOptions {
   confirmation: McpConfirmationPort;
   /** Defaults to one JSON line on stdout. */
   audit?: ((line: McpAuditLine) => void) | undefined;
+  /** Bind address. Defaults to every interface; the URL handed to callers names loopback unless a host is given. */
+  hostname?: string | undefined;
   port?: number | undefined;
   /** How long a tool catalog is reused for classification. Default 30s. */
   catalogTtlMs?: number | undefined;
@@ -518,11 +522,6 @@ export async function startMcpMountServer(options: McpMountServerOptions): Promi
     const match = /^Bearer ([A-Za-z0-9_-]{43})$/u.exec(authorization);
     const grant = closed || match === null ? undefined : grants.get(match[1]!);
     if (grant === undefined) return json({ error: "unauthorized" }, 401);
-    const host = request.headers.get("host")?.toLowerCase();
-    if (request.headers.has("origin") || host === undefined
-      || ![`127.0.0.1:${server!.port}`, `localhost:${server!.port}`, `[::1]:${server!.port}`].includes(host)) {
-      return json({ error: "forbidden" }, 403);
-    }
     if (request.method !== "POST") return json({ error: "method not allowed" }, 405);
     const url = new URL(request.url);
     if (url.pathname !== "/mcp" || url.search !== "") return json({ error: "not found" }, 404);
@@ -583,8 +582,11 @@ export async function startMcpMountServer(options: McpMountServerOptions): Promi
     }
   };
 
-  server = Bun.serve({ hostname: "127.0.0.1", port: options.port ?? 0, idleTimeout: 255, fetch: handle });
+  const bindHost = options.hostname ?? "0.0.0.0";
+  server = Bun.serve({ hostname: bindHost, port: options.port ?? 0, idleTimeout: 255, fetch: handle });
   const listener = server;
+  // A wildcard bind is reachable on every interface; the URL handed to callers still names loopback.
+  const advertisedHost = bindHost === "0.0.0.0" || bindHost === "::" ? "127.0.0.1" : bindHost;
 
   const dispose = async (grant: Grant): Promise<void> => {
     grants.delete(grant.token);
@@ -596,7 +598,7 @@ export async function startMcpMountServer(options: McpMountServerOptions): Promi
   };
 
   return {
-    url: `http://127.0.0.1:${listener.port}/mcp`,
+    url: `http://${advertisedHost}:${listener.port}/mcp`,
     issueGrant(input) {
       if (closed) throw new Error("mcp mount server is closed");
       const token = randomBytes(32).toString("base64url");

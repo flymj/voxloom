@@ -103,8 +103,8 @@ test("login with --password-stdin stores a 0600 session without leaking the cook
   const bad = await my(["login", "--server", f.parent.origin, "--username", "alice", "--password-stdin"], { stdin: "wrong-password\n" });
   expect(bad.code).toBe(2);
   expect(bad.stderr).toContain("用户名或密码错误");
-  const insecure = await my(["login", "--server", "http://example.com", "--username", "alice", "--password-stdin"]);
-  expect(insecure.stderr).toContain("非 loopback 地址只允许 https");
+  const wrongScheme = await my(["login", "--server", "ftp://example.com", "--username", "alice", "--password-stdin"]);
+  expect(wrongScheme.stderr).toContain("--server 只支持 http 或 https 地址");
   const noTty = await runMy(["login", "--server", f.parent.origin, "--username", "alice"], { paths, json: false, prompt: async () => null });
   expect(noTty.stderr).toContain("需要 --password-stdin 或交互终端");
 
@@ -339,7 +339,7 @@ test("canonical origin rules and the my entry point in runCli", async () => {
   expect(canonicalOrigin("HTTP://127.0.0.1:47821/")).toBe("http://127.0.0.1:47821");
   expect(canonicalOrigin("https://Voxloom.Example.com/some/path")).toBe("https://voxloom.example.com");
   expect(() => canonicalOrigin("ftp://127.0.0.1")).toThrow();
-  expect(() => canonicalOrigin("http://voxloom.example.com")).toThrow("非 loopback 地址只允许 https");
+  expect(canonicalOrigin("http://voxloom.example.com")).toBe("http://voxloom.example.com");
   expect((await runCli(["help"])).stdout).toContain("voxloom my login --server URL --username USER [--password-stdin]");
 
   const root = mkdtempSync(join(realpathSync(tmpdir()), "voxloom-cli-my-entry-"));

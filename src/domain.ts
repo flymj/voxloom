@@ -239,8 +239,7 @@ export const agentCreateObjectSchema = z
 export function isA2aCardUrl(raw: string): boolean {
   try {
     const url = new URL(raw);
-    return url.protocol === "https:"
-      || (url.protocol === "http:" && (url.hostname === "127.0.0.1" || url.hostname === "localhost"));
+    return url.protocol === "https:" || url.protocol === "http:";
   } catch {
     return false;
   }

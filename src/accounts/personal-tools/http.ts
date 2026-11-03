@@ -167,7 +167,7 @@ async function assertMcpEndpoint(urlText: string, allowPrivate: boolean): Promis
   if (decision === "ok") return;
   throw new PersonalControlError("INVALID_INPUT", decision === "link_local"
     ? "Link-local and metadata MCP hosts are not allowed."
-    : decision === "private" ? "Private or loopback MCP hosts need --allow-private and --ack private."
+    : decision === "private" ? "Private MCP hosts need --allow-private and --ack private."
       : decision === "resolve" ? "The MCP server host could not be resolved."
         : "The MCP server endpoint is not allowed.");
 }

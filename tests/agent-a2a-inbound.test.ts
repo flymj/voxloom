@@ -67,7 +67,6 @@ async function fixture() {
   const hold = new Set<string>();
   /** What the scripted model saw: the latest request text and tool results per marker, and the bytes of every materialized file. */
   const seen = { input: {} as Record<string, string>, results: [] as string[], files: [] as string[], count: {} as Record<string, number> };
-  const flags = { loopback: false };
   const gateway: llmGateway.ModelGateway = {
     async *astream(request) {
       if (request.purpose === "completion_confirmation") {
@@ -146,7 +145,6 @@ async function fixture() {
   let server: A2aInboundServer | null = null;
   const makeServer = (base: string) => new A2aInboundServer({
     origin: base, service, store: service.a2aInbound(), publishedTtlMs: 0, pollMs: 40, watchMs: 100,
-    get allowInsecureLoopback() { return flags.loopback; },
     authenticate: request => tokens[/^Bearer (\S+)$/u.exec(request.headers.get("authorization") ?? "")?.[1] ?? ""] ?? null,
     resolveAgent: () => view(),
     publishedAgent: id => id === agent.agentId && published.value ? { ownerAccountId: USER, view: view() } : null,
@@ -185,7 +183,7 @@ async function fixture() {
     throw new Error("timeout: " + (await service.task(USER, id)).status);
   };
   const inbound = service.a2aInbound();
-  return { service, side, agent, scripts, hold, seen, flags, driverCalls, published, base, rpcUrl, clientFor, message, request, until, inbound, server: server!, tokens, restart };
+  return { service, side, agent, scripts, hold, seen, driverCalls, published, base, rpcUrl, clientFor, message, request, until, inbound, server: server!, tokens, restart };
 }
 
 const kindOf = (ev: StreamResponse): string => {
@@ -593,11 +591,10 @@ test("18 a raw file part is imported: the Agent lists and reads it; the revision
   expect((task.artifacts ?? []).map(a => a.name)).toEqual(["result"]);
 }, 60_000);
 
-test("19 a url file part under the loopback opt-in is fetched without credentials; without it the part is an external reference and the task still runs", async () => {
+test("19 a loopback url file part is fetched without credentials; a private host stays an external reference and the task still runs", async () => {
   const f = await fixture();
   const files = fileServer();
   const client = await f.clientFor("vlu_token-a");
-  f.flags.loopback = true;
   const ok = await client.sendMessage(f.request(withParts(f, "MARK-20 use the url", filePart({ $case: "url", value: `${files.base}/ok.csv?sig=SECRET` }, "", ""))));
   expect(TaskState[(ok as Task).status!.state]).toBe("TASK_STATE_COMPLETED");
   const [rev] = revisionsOf(f, f.inbound.get((ok as Task).id)!.requestId!);
@@ -606,9 +603,8 @@ test("19 a url file part under the loopback opt-in is fetched without credential
   expect(seenAuth.every(value => value === null)).toBe(true);
   expect(JSON.stringify(rev!.source)).not.toContain("SECRET"); // the query string is never kept
 
-  f.flags.loopback = false;
   const before = seenAuth.length;
-  const refused = await client.sendMessage(f.request(withParts(f, "MARK-22 same url", filePart({ $case: "url", value: `${files.base}/ok.csv` }, "x.csv", "text/csv"))));
+  const refused = await client.sendMessage(f.request(withParts(f, "MARK-22 private host", filePart({ $case: "url", value: "http://10.0.0.5/ok.csv" }, "x.csv", "text/csv"))));
   expect(TaskState[(refused as Task).status!.state]).toBe("TASK_STATE_COMPLETED");
   expect(seenAuth.length).toBe(before); // not even requested
   expect(revisionsOf(f, f.inbound.get((refused as Task).id)!.requestId!)).toEqual([]);
@@ -618,7 +614,6 @@ test("19 a url file part under the loopback opt-in is fetched without credential
 test("20 a redirecting url is not followed", async () => {
   const f = await fixture();
   const files = fileServer();
-  f.flags.loopback = true;
   const client = await f.clientFor("vlu_token-a");
   const task = await client.sendMessage(f.request(withParts(f, "MARK-22 redirect", filePart({ $case: "url", value: `${files.base}/redirect` }, "r.csv", "text/csv")))) as Task;
   expect(TaskState[task.status!.state]).toBe("TASK_STATE_COMPLETED");

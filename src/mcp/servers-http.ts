@@ -230,10 +230,10 @@ export function createMcpHttpHandler(ctx: McpHttpContext): (request: Request) =>
     });
     if (decision === "ok") return null;
     if (decision === "link_local") return fail(400, "link_local_endpoint", "Link-local and metadata MCP hosts are not allowed.");
-    if (decision === "private") return fail(409, "confirmation_required", "Private or loopback MCP hosts need explicit confirmation.", { changes: ["private"] });
+    if (decision === "private") return fail(409, "confirmation_required", "Private MCP hosts need explicit confirmation.", { changes: ["private"] });
     if (decision === "resolve") return fail(400, "invalid_request", "The MCP server host could not be resolved.");
     if (decision === "credentials") return fail(400, "invalid_request", "The MCP server URL must not contain credentials.");
-    if (decision === "scheme") return fail(400, "invalid_request", "MCP servers require https, or http only for an acknowledged private/loopback endpoint.");
+    if (decision === "scheme") return fail(400, "invalid_request", "MCP server URLs must use http or https.");
     return fail(400, "invalid_request", "The MCP server host is invalid.");
   }
 

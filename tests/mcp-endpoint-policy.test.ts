@@ -27,11 +27,12 @@ test("a public name resolving to a private or metadata address is refused before
   expect(await checkMcpEndpoint(privateAnswer, { allowPrivate: false, resolve: resolveTo("93.184.216.34") })).toBe("ok");
 });
 
-test("http needs an acknowledged private/loopback endpoint; https needs no acknowledgement", async () => {
+test("http and https are accepted alike; only the private host needs an acknowledgement", async () => {
   expect(await checkMcpEndpoint(new URL("http://10.0.0.5/mcp"), { allowPrivate: false })).toBe("private");
   expect(await checkMcpEndpoint(new URL("http://10.0.0.5/mcp"), { allowPrivate: true })).toBe("ok");
   expect(await checkMcpEndpoint(new URL("http://127.0.0.1:9/mcp"), { allowPrivate: true })).toBe("ok");
-  expect(await checkMcpEndpoint(new URL("http://example.com/mcp"), { allowPrivate: true, resolve: resolveTo("93.184.216.34") })).toBe("scheme");
+  expect(await checkMcpEndpoint(new URL("http://example.com/mcp"), { allowPrivate: false, resolve: resolveTo("93.184.216.34") })).toBe("ok");
+  expect(await checkMcpEndpoint(new URL("http://example.com/mcp"), { allowPrivate: false, resolve: resolveTo("10.0.0.7") })).toBe("private");
   expect(await checkMcpEndpoint(new URL("https://example.com/mcp"), { allowPrivate: false, resolve: resolveTo("93.184.216.34") })).toBe("ok");
   expect(await checkMcpEndpoint(new URL("https://user:pass@example.com/mcp"), { allowPrivate: false })).toBe("credentials");
   expect(await checkMcpEndpoint(new URL("ftp://example.com/mcp"), { allowPrivate: false })).toBe("scheme");

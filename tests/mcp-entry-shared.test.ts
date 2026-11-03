@@ -228,10 +228,17 @@ test("read-only MCP servers can be added and removed in the caller's own scope",
   f.service.addMcpServer(PLATFORM_OWNER_ACCOUNT_ID, { serverId: "gitlab", label: "GitLab", url: "https://mcp.example.test/mcp" });
   expect(f.service.listMcpServers(PLATFORM_OWNER_ACCOUNT_ID)).toContainEqual({ serverId: "gitlab", label: "GitLab", readOnly: true });
   expect(codeOf(() => f.service.addMcpServer(PLATFORM_OWNER_ACCOUNT_ID, { serverId: "gitlab", label: "Again", url: "https://mcp.example.test/mcp" }))).toBe("CONFLICT");
-  expect(codeOf(() => f.service.addMcpServer(PLATFORM_OWNER_ACCOUNT_ID, { serverId: "plain", label: "Plain", url: "http://example.test/mcp" }))).toBe("INVALID_INPUT");
-  expect(codeOf(() => f.service.addMcpServer(PLATFORM_OWNER_ACCOUNT_ID, { serverId: "local", label: "Local", url: "https://127.0.0.1/mcp" }))).toBe("INVALID_INPUT");
+  // Plain http to a remote host is accepted, and a loopback endpoint needs no extra acknowledgement.
+  f.service.addMcpServer(PLATFORM_OWNER_ACCOUNT_ID, { serverId: "plain", label: "Plain", url: "http://example.test/mcp" });
+  f.service.addMcpServer(PLATFORM_OWNER_ACCOUNT_ID, { serverId: "local", label: "Local", url: "https://127.0.0.1/mcp" });
+  expect(f.service.listMcpServers(PLATFORM_OWNER_ACCOUNT_ID).map(item => item.serverId).sort()).toEqual(["gitlab", "local", "plain"]);
+  // Still refused: a scheme other than http/https, credentials in the URL, and a private host without the acknowledgement.
+  expect(codeOf(() => f.service.addMcpServer(PLATFORM_OWNER_ACCOUNT_ID, { serverId: "ftp", label: "FTP", url: "ftp://example.test/mcp" }))).toBe("INVALID_INPUT");
   expect(codeOf(() => f.service.addMcpServer(PLATFORM_OWNER_ACCOUNT_ID, { serverId: "creds", label: "Creds", url: "https://user:secret@example.test/mcp" }))).toBe("INVALID_INPUT");
+  expect(codeOf(() => f.service.addMcpServer(PLATFORM_OWNER_ACCOUNT_ID, { serverId: "lan", label: "LAN", url: "http://10.0.0.5/mcp" }))).toBe("INVALID_INPUT");
   f.service.removeMcpServer(PLATFORM_OWNER_ACCOUNT_ID, "gitlab");
+  f.service.removeMcpServer(PLATFORM_OWNER_ACCOUNT_ID, "plain");
+  f.service.removeMcpServer(PLATFORM_OWNER_ACCOUNT_ID, "local");
   expect(f.service.listMcpServers(PLATFORM_OWNER_ACCOUNT_ID)).toEqual([]);
   expect(codeOf(() => f.service.removeMcpServer(PLATFORM_OWNER_ACCOUNT_ID, "gitlab"))).toBe("NOT_FOUND");
 });
