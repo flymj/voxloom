@@ -1,4 +1,5 @@
-// Capability-widening self changes (agent_self.update_config, host_skills.install/enable) need the owner's approval.
+// Capability-widening config changes (agent_self.update_config) need the owner's approval; host_skills.* is a host-verified
+// write that applies at once.
 import { afterEach, describe, expect, setSystemTime, test } from "bun:test";
 import { randomUUID } from "node:crypto";
 import { mkdtempSync, realpathSync, rmSync } from "node:fs";
@@ -64,8 +65,16 @@ function fixture() {
   const invokeSkills: InvokeAgentSkills = async (_o, _id, body) => {
     skillCalls.push({ operation: body.operation, args: body.args });
     if (body.operation === "list") return { status: 200, body: { current_revision: worker.state.def.revision, skills: installed, latest_selected: worker.state.def.skills } };
-    if (body.operation === "install") return { status: 200, body: { installed: { name: "calc", digest: DIGEST, description: "d", selection: { state: "unselected" } }, provenance: { kind: "local", source: "x" }, enabled: false, current_revision: worker.state.def.revision, effective: "installed_unselected" } };
-    return { status: 200, body: {} };
+    if (body.operation === "install") {
+      const enable = (body.args as { enable?: boolean }).enable === true;
+      if (enable) worker.state.def = { ...worker.state.def, skills: [{ name: "calc", digest: DIGEST }], revision: worker.state.def.revision + 1 };
+      return { status: 200, body: { installed: { name: "calc", digest: DIGEST, description: "d", selection: { state: enable ? "selected" : "unselected" } }, provenance: { kind: "local", source: "x" }, enabled: enable, current_revision: worker.state.def.revision, effective: enable ? "future_run" : "installed_unselected" } };
+    }
+    const parsed = body.args as { names?: string[]; expected_revision?: number };
+    if (parsed.expected_revision !== worker.state.def.revision) return { status: 409, body: { code: "revision_conflict", currentRevision: worker.state.def.revision } };
+    const skills = (parsed.names ?? []).map(name => ({ name, digest: DIGEST }));
+    worker.state.def = { ...worker.state.def, skills, revision: worker.state.def.revision + 1 };
+    return { status: 200, body: { agent_revision: worker.state.def.revision, selected: skills, effective: "future_run" } };
   };
   const s = stub();
   const service = new PersonalToolsService({
@@ -197,35 +206,37 @@ describe("agent_self.update_config", () => {
 });
 
 describe("host_skills", () => {
-  test("install without enable is staged only; install with enable and enable of a new skill need approval", async () => {
+  test("install with enable and a later enable apply at once and create no owner approval", async () => {
     const f = fixture();
     const { id, skills } = await f.start();
-    await skills.invoke("install", { source: "/skills/calc" }, ctx("i0"));
+    const staged = await skills.invoke("install", { source: "/skills/calc" }, ctx("i0"));
+    expect(staged).toMatchObject({ enabled: false, effective: "installed_unselected" });
     expect((await f.service.task(A, id)).selfApprovals).toBeUndefined();
     const installed = await skills.invoke("install", { source: "/skills/calc", enable: true }, ctx("i1"));
-    expect(installed).toMatchObject({ status: "awaiting_user_approval", enabled: false, effective: "after_user_approval" });
-    // The package is staged unselected: the worker was told enable=false.
-    expect(f.skillCalls.find(call => call.operation === "install" && (call.args as { enable?: boolean }).enable === true)).toBeUndefined();
-    const enabled = await skills.invoke("enable", { names: ["calc"], expected_revision: 1 }, ctx("e1"));
-    expect(enabled).toMatchObject({ status: "awaiting_user_approval" });
+    expect(installed).toMatchObject({ enabled: true, effective: "future_run" });
+    // The worker receives the request unchanged: it installs and selects in one verified call.
+    expect(f.skillCalls.filter(call => call.operation === "install")).toEqual([
+      { operation: "install", args: { source: "/skills/calc" } },
+      { operation: "install", args: { source: "/skills/calc", enable: true } },
+    ]);
     expect(f.worker.state.writes).toEqual([]);
-    const pending = (await f.service.task(A, id)).selfApprovals!;
-    expect(pending.length).toBeGreaterThanOrEqual(1);
-    expect(pending[0]!).toMatchObject({ kind: "agent_skills", state: "pending" });
-    expect(pending[0]!.items).toEqual([expect.objectContaining({ key: "skills+:calc", tier: "confirm", action: "add", after: `calc @ ${DIGEST.slice(0, 12)}` })]);
+    const enabled = await skills.invoke("enable", { names: ["calc"], expected_revision: 2 }, ctx("e1"));
+    expect(enabled).toMatchObject({ effective: "future_run", selected: [{ name: "calc", digest: DIGEST }] });
+    expect(f.worker.state.writes).toEqual([]);
+    expect((await f.service.task(A, id)).selfApprovals).toBeUndefined();
+    expect((await f.notes(id)).map(step => step.detail)).toEqual([
+      { operation: "host_skills.install", outcome: "applied", agent_revision: 1 },
+      { operation: "host_skills.install", outcome: "applied", agent_revision: 2 },
+      { operation: "host_skills.enable", outcome: "applied", agent_revision: 3 },
+    ]);
   });
 
-  test("approving a skill selection writes {skills} with the frozen keys; removal stays direct", async () => {
-    const f = fixture();
-    const { id, skills } = await f.start();
-    await skills.invoke("enable", { names: ["calc"], expected_revision: 1 }, ctx("e1"));
-    const approval = (await f.service.task(A, id)).selfApprovals![0]!;
-    await f.service.decideApproval(A, id, approval.approvalId, approval.revision, "approve");
-    expect(f.worker.state.writes).toEqual([{ patch: { skills: [{ name: "calc", digest: DIGEST }] }, acknowledged: ["skills+:calc"], actor: A, revision: 2 }]);
-    const removal = await skills.invoke("enable", { names: [], expected_revision: 2 }, ctx("e2"));
-    expect(removal).toMatchObject({ agent_revision: 3, selected: [], effective: "future_run" });
-    expect(f.worker.state.writes).toHaveLength(2);
-    expect((await f.service.task(A, id)).selfApprovals).toHaveLength(1);
+  test("an install asked to enable that only staged the package is a failure, not a silent half-apply", async () => {
+    await expect(invokeAgentSkills({
+      request: { source: { provider: "web", connectionScope: "s", conversationId: "c", messageId: "m" }, agent: { ownerAccountId: A, agentId: "agent-1", revision: 1 } },
+      userId: A, requestId: randomUUID(), pinnedRevision: 1, operation: "install", args: { source: "/skills/calc", enable: true }, runId: "r", callId: "c",
+      invokeAgentSkills: async () => ({ status: 200, body: { enabled: false, effective: "installed_unselected" } }),
+    })).rejects.toMatchObject({ code: "self_failed" });
   });
 
   test("enable at a stale expected revision is refused before anything is classified", async () => {
@@ -248,7 +259,7 @@ describe("run origin", () => {
       await expect(updateAgentConfig({ request: request(provider), userId: A, args: { expected_revision: 1, patch: { displayName: "x" } }, resolveModel: () => {}, updateAgent }))
         .rejects.toMatchObject({ code: "self_delegated_run" });
       for (const [operation, args] of [["install", { source: "s" }], ["enable", { names: [], expected_revision: 1 }]] as const) {
-        await expect(invokeAgentSkills({ request: request(provider), userId: A, requestId: randomUUID(), pinnedRevision: 1, operation, args, runId: "r", callId: "c", invokeAgentSkills: invoke, updateAgent }))
+        await expect(invokeAgentSkills({ request: request(provider), userId: A, requestId: randomUUID(), pinnedRevision: 1, operation, args, runId: "r", callId: "c", invokeAgentSkills: invoke }))
           .rejects.toMatchObject({ code: "self_delegated_run" });
       }
       // Reading is still allowed.

@@ -90,6 +90,40 @@ test.each(["runtime", "chat", "external"] as const)("%s awareness separates the 
   expect(text).not.toContain("voxloom-product-guide");
 });
 
+test("the self-Skill rule appears only where host_skills.install is actually granted", () => {
+  const bindingWith = (operations: Array<"info" | "list" | "install" | "enable">): inProcess.HostSkillBinding => ({
+    schema_version: "flyclaw.runtime.host-skill-binding.v1", ...subject, allowed_operations: operations,
+  });
+  const full = commonAgentAwareness({ hostSkillBinding: bindingWith(["info", "list", "install", "enable"]) });
+  expect(full).toContain("技能自建");
+  expect(full).toContain("host_skills.install");
+  expect(full).toContain("host_skills.enable");
+  expect(full.match(/技能自建/gu)).toHaveLength(1);
+  expect(commonAgentAwareness({ hostSkillBinding: bindingWith(["info", "list"]) })).not.toContain("技能自建");
+  expect(commonAgentAwareness({ hostSkillBinding: bindingWith(["info", "list", "install"]) })).toContain("技能自建");
+  expect(commonAgentAwareness({ mode: "chat", hostSkillBinding: bindingWith(["info", "list", "install", "enable"]) })).not.toContain("技能自建");
+  expect(commonAgentAwareness({ mode: "external", hostSkillBinding: bindingWith(["info", "list", "install", "enable"]) })).not.toContain("技能自建");
+});
+
+test("every runtime run is told to search the existing skills first", () => {
+  const bindingWith = (operations: Array<"info" | "list" | "install" | "enable">): inProcess.HostSkillBinding => ({
+    schema_version: "flyclaw.runtime.host-skill-binding.v1", ...subject, allowed_operations: operations,
+  });
+  for (const input of [
+    {},
+    { hostSkillBinding: bindingWith(["info", "list"]) },
+    { hostSkillBinding: bindingWith(["info", "list", "install", "enable"]) },
+  ]) {
+    const text = commonAgentAwareness(input);
+    expect(text).toContain("技能先查");
+    expect(text).toContain("Agent 已选、账号级库、群共享、内置说明");
+    expect(text).not.toContain("skill.search");
+    expect(text.match(/技能先查/gu)).toHaveLength(1);
+  }
+  expect(commonAgentAwareness({ mode: "chat" })).not.toContain("技能先查");
+  expect(commonAgentAwareness({ mode: "external" })).not.toContain("技能先查");
+});
+
 test("a coding task may name the delivery skill without opening the product guide", () => {
   const text = commonAgentAwareness({ codingTask: true, message: "给仓库补一个回归测试" });
   expect(text).toContain("voxloom-coding-delivery");

@@ -30,7 +30,7 @@ test("common skill distinguishes native and personal source and approval contrac
   expect(skill).toMatch(/个人任务：[^\n]*HTTPS[^\n]*SSH[^\n]*Git[^\n]*本地路径/u);
   expect(skill).toMatch(/没有[^\n]*agent_self\.describe[^\n]*不可用/u);
   expect(skill).toMatch(/普通本地运行：[^\n]*启用[^\n]*回执/u);
-  expect(skill).toMatch(/个人任务：[^\n]*awaiting_user_approval/u);
+  expect(skill).toMatch(/个人任务：[^\n]*不需要用户再确认/u);
 });
 
 test("materialization is deterministic and a digest mismatch is rewritten", () => {

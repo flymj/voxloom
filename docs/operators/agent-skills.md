@@ -148,7 +148,13 @@ The operator CLI above remains a local-directory installer; Git resolution is
 provided by the Agent tool.
 
 Installing updates the private installed catalog. Enabling creates a new Agent
-revision and leaves this Run's frozen Skill scope unchanged. Follow-latest
+revision and leaves this Run's frozen Skill scope unchanged. Selecting is a
+host-verified write rather than an owner approval: the account worker resolves
+the source allowlist, the package's `SKILL.md` and the installed digest itself,
+so `install` with `enable: true` (or a later `enable`) applies at once and the
+`host_skills.*` tools never answer with `awaiting_user_approval`. Only
+`agent_self.update_config` can still ask the owner to confirm a widening change.
+Follow-latest
 conversations pick up the newly enabled selection on their next Run;
 pinned conversations retain their selected revision. Concurrent revision changes
 cause a visible conflict. If a package was installed but enablement conflicts,
