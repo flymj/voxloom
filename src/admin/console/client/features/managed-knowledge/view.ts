@@ -18,7 +18,7 @@ import { PREFIX as P, UUID, activeJob, canActivate, commandId, errorStatus, inva
 export type ManagedKnowledgeContext = FeatureContext;
 type QueueItem = { command: string; name: string; size: number; file?: UploadFile; offset: number; state: "selected" | "uploading" | "paused" | "inspected" | "done"; resume?: VerifiedUploadView | null };
 type Pin = { revision: number; command: string; stale: boolean; submitted: boolean };
-type Pending = { label: string; path: string; method: "POST" | "PATCH"; body: Readonly<Record<string, unknown>>; guard: () => void; accept: (raw: unknown) => void; after?: (() => Promise<void> | void) | undefined; conflict?: (() => void) | undefined };
+type Pending = { label: string; path: string; method: "POST" | "PATCH" | "DELETE"; body: Readonly<Record<string, unknown>>; guard: () => void; accept: (raw: unknown) => void; after?: (() => Promise<void> | void) | undefined; conflict?: (() => void) | undefined };
 
 export interface ManagedKnowledgeOptions { /** Job poll interval of the create wizard's progress view (default 1000 ms); tests shorten it. */ pollMs?: number }
 export function createManagedKnowledgePage(ctx: ManagedKnowledgeContext, options: ManagedKnowledgeOptions = {}): FeaturePage {
@@ -28,14 +28,14 @@ export function createManagedKnowledgePage(ctx: ManagedKnowledgeContext, options
   const kbHost = el("section", "panel config-section"), uploadHost = el("section", "panel config-section"), stageListHost = el("div"), stageHost = el("div"), docsHost = el("section", "panel config-section"), historyHost = el("div"), jobsHost = el("section", "panel config-section"), jobHost = el("div"), reviewHost = el("section", "panel config-section"), bindHost = el("section", "panel config-section");
   // --- 知识库 page (spec §6.9): pageShell + list/detail; the managed build flow is a stepper inside the detail pane. ---
   const emptyBox = el("div"), placeholder = el("div", "vk-placeholder"), managedPane = el("div", "vk-pane"), otherPane = el("div", "vk-pane"), headHost = el("div"), stepsBody = el("div", "vk-steps-body");
-  placeholder.append(note("选择左侧的知识库查看详情。"));
-  const manualCreate = () => button("高级：手动新建", () => { void openCreate(); }, "button small");
-  const advancedBar = el("div", "vk-advanced-bar"), advancedToggle = button("高级", () => { advanced = !advanced; paintAdvanced(); }, "button small");
+  const manualCreate = button("手动新建空知识库", () => { void openCreate(); }, "button small");
+  manualCreate.hidden = true;
+  const advancedBar = el("div", "vk-advanced-bar"), advancedToggle = button("高级选项", () => { advanced = !advanced; paintAdvanced(); }, "button small");
   advancedToggle.setAttribute("aria-expanded", "false");
-  advancedBar.append(advancedToggle, manualCreate());
+  advancedBar.append(advancedToggle, manualCreate);
   let advanced = false;
-  function paintAdvanced() { managedPane.className = "vk-pane" + (advanced ? "" : " vk-simple"); advancedToggle.setAttribute("aria-expanded", String(advanced)); }
-  placeholder.append(manualCreate());
+  function paintAdvanced() { managedPane.className = "vk-pane" + (advanced ? "" : " vk-simple"); manualCreate.hidden = !advanced; advancedToggle.setAttribute("aria-expanded", String(advanced)); }
+  placeholder.append(note("选择左侧的知识库查看详情。"), note("要从钉钉文档开始，请新建知识库并在第一步粘贴钉钉文档、文件夹或知识库链接。"), button("从钉钉文档新建知识库", () => { void openWizard(); }, "button primary"), button("手动新建空知识库（高级）", () => { void openCreate(); }, "button small"));
   const steps = stepper([...STEPS]);
   steps.el.className += " vk-stepper"; steps.el.setAttribute("aria-label", "构建流程");
   Array.from(steps.el.children).forEach((item, index) => { (item as HTMLElement).addEventListener("click", () => { if (current()) { viewStep = index; syncSteps(); } }); });
@@ -47,7 +47,7 @@ export function createManagedKnowledgePage(ctx: ManagedKnowledgeContext, options
   const shell = pageShell({
     title: "知识库", subtitle: "",
     primary: { label: "新建知识库", onClick: () => { openWizard(); } },
-    secondary: { label: "添加来源", onClick: () => { void sources.openAdd(); } },
+    secondary: { label: "接入 KnowLoom 来源", onClick: () => { void sources.openAdd(); } },
     refresh: { onClick: () => { void refresh(); }, updatedAt: () => updatedAt },
   });
   const table = dataTable<LibraryRow>({
@@ -128,7 +128,7 @@ export function createManagedKnowledgePage(ctx: ManagedKnowledgeContext, options
     if (success && current()) { try { await owner.after?.(); } catch { if (current()) message.textContent = "操作已完成，但重新读取失败；当前视图可能过期。"; } }
     return success;
   }
-  async function mutate(label: string, path: string, body: Record<string, unknown>, accept: Pending["accept"], options: { confirm?: boolean; description?: string; method?: "POST" | "PATCH"; after?: Pending["after"]; conflict?: Pending["conflict"]; test?: () => boolean } = {}): Promise<boolean> {
+  async function mutate(label: string, path: string, body: Record<string, unknown>, accept: Pending["accept"], options: { confirm?: boolean; description?: string; method?: "POST" | "PATCH" | "DELETE"; after?: Pending["after"]; conflict?: Pending["conflict"]; test?: () => boolean } = {}): Promise<boolean> {
     if (!current() || locked()) return false;
     const check = guard(options.test), frozen = Object.freeze(structuredClone(body));
     if (options.confirm !== false) {
@@ -183,6 +183,7 @@ export function createManagedKnowledgePage(ctx: ManagedKnowledgeContext, options
     try { kb = parseKB(await request(kbPath(), check), selected); check(); renderKB(); }
     catch { try { check(); kb = null; clear(kbHost); kbHost.append(note("知识库读取失败，状态未知；禁止写入。")); } catch {} return; }
     await Promise.all([loadDocuments(), loadJobs(), loadCandidates(), loadPublication(), loadStages()]);
+    if (current() && selected) paintPane();
   }
   function renderKB() { syncSteps();
     clear(kbHost); if (!kb) return;
@@ -535,7 +536,7 @@ export function createManagedKnowledgePage(ctx: ManagedKnowledgeContext, options
     const loaded = kbs !== null || sources.loaded() || managedDown;
     if (managedDown || sources.failed()) emptyBox.append(emptyState({ message: "未能读取知识库，请先按上方提示重试。" }));
     else if (!loaded) emptyBox.append(emptyState({ message: "正在读取知识库…" }));
-    else emptyBox.append(emptyState({ message: "还没有知识库。添加你自己的 KnowLoom 来源，或新建一个个人知识库。", action: { label: "添加来源", onClick: () => { void sources.openAdd(); } } }));
+    else emptyBox.append(emptyState({ message: "还没有知识库。可以直接从钉钉文档链接开始，或上传文件创建。", action: { label: "从钉钉文档新建知识库", onClick: () => { void openWizard(); } } }));
   }
   function paintError() {
     errorHost.replaceChildren();
@@ -586,6 +587,39 @@ export function createManagedKnowledgePage(ctx: ManagedKnowledgeContext, options
     box.append(el("h2", "", row.name), meta);
     return box;
   }
+  function dingtalkEntry(): HTMLElement {
+    const box = el("section", "vk-entry");
+    box.append(el("h3", "", "从钉钉文档开始"), note("在「新建知识库」向导第一步粘贴钉钉文档、文件夹或知识库链接，可一次填多行。已有知识库暂不支持直接追加钉钉文档。"), button("从钉钉文档新建知识库", () => { if (current() && !locked()) openWizard(); }, "button primary"));
+    return box;
+  }
+  function canDeleteEmpty(): boolean {
+    return !!kb && kb.revision === 0 && docs?.length === 0 && jobs?.length === 0 && candidates?.length === 0 && publication?.candidate_id === null && !stage;
+  }
+  function deleteSection(row: LibraryRow): HTMLElement {
+    const box = el("section", "vk-danger"), ready = canDeleteEmpty();
+    box.append(el("h3", "", "删除知识库"), note(ready ? "仅空知识库可删除；删除后无法恢复。" : "当前知识库已有文档、暂存、构建或发布记录，暂不支持删除。"));
+    if (!has("kb.delete")) box.append(note("当前服务端版本尚未提供删除能力，请先升级服务。"));
+    box.append(action("删除知识库", () => { void removeKb(row); }, locked() || !ready, "kb.delete"));
+    return box;
+  }
+  async function removeKb(row: LibraryRow): Promise<void> {
+    const id = row.kbId;
+    if (!id || id !== selected || !kb || locked() || !canDeleteEmpty()) return;
+    const name = row.name;
+    await mutate("删除知识库", P + "/kbs/" + encodeURIComponent(id), { command_id: commandId() }, raw => {
+      const r = raw as { kb_id?: unknown } | null;
+      if (!r || r.kb_id !== id) throw invalid();
+    }, {
+      method: "DELETE",
+      description: "空知识库「" + name + "」将被永久删除，无法恢复；引用它的 Agent 会失去该知识库",
+      after: async () => {
+        kbs = (kbs ?? []).filter(item => item.kb_id !== id);
+        rowId = null; selected = ""; kb = null; resetScope(); clear(stepsBody);
+        paintRows(); paintPane(); message.textContent = "已删除知识库「" + name + "」。";
+        await refresh();
+      },
+    });
+  }
   function renderOther(row: LibraryRow) {
     otherPane.replaceChildren(head(row));
     if (row.kind === "shared") {
@@ -611,7 +645,7 @@ export function createManagedKnowledgePage(ctx: ManagedKnowledgeContext, options
     const row = rowList.find(r => r.id === rowId) ?? null;
     placeholder.hidden = row !== null; managedPane.hidden = row?.kind !== "kb"; otherPane.hidden = row === null || row.kind === "kb";
     if (!row) return;
-    if (row.kind === "kb") headHost.replaceChildren(head(row), usedSection(row)); else renderOther(row);
+    if (row.kind === "kb") headHost.replaceChildren(head(row), dingtalkEntry(), usedSection(row), deleteSection(row)); else renderOther(row);
   }
   /** The step the data says we are at; clicking a step only changes what is shown, never the progress. */
   function autoStep(): number {

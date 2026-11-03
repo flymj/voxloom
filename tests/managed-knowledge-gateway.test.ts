@@ -153,7 +153,7 @@ test("exact K source-management allowlist forwards actual create, begin and chun
   const operations: Array<[string, string, string?]> = [
     ["GET", "/health"], ["GET", "/capabilities"], ["GET", "/kbs"],
     ["POST", "/kbs", JSON.stringify({ command_id: UUID, name: "Same KB name" })],
-    ["GET", `/kbs/${KB}`], ["GET", `/kbs/${KB}/documents`], ["GET", `/kbs/${KB}/documents/${UUID}`],
+    ["GET", `/kbs/${KB}`], ["DELETE", `/kbs/${KB}`, JSON.stringify({ command_id: UUID })], ["GET", `/kbs/${KB}/documents`], ["GET", `/kbs/${KB}/documents/${UUID}`],
     ["GET", `/kbs/${KB}/documents/${UUID}/history`], ["GET", `/kbs/${KB}/documents/${UUID}/originals/${UUID}`],
     ["POST", "/uploads", JSON.stringify({ kb_id: KB, command_id: UUID })], ["GET", `/uploads/${UUID}`],
     ["POST", `/uploads/${UUID}/begin`, JSON.stringify({ command_id: UUID, filename: "note.md", size_bytes: 3, sha256: "a".repeat(64) })],
@@ -171,7 +171,7 @@ test("invalid routes, methods, queries and encoded path injection never obtain a
   const f = await fixture();
   for (const [method, suffix] of [
     ["POST", "/builds"], ["POST", `/kbs/${KB}/activate/`], ["GET", "/kbs?owner_id=foreign"], ["GET", "/kbs?"],
-    ["GET", "/kbs/"], ["GET", "/kbs//"], ["DELETE", `/kbs/${KB}`], ["HEAD", "/health"], ["OPTIONS", "/kbs"],
+    ["GET", "/kbs/"], ["GET", "/kbs//"], ["POST", `/kbs/${KB}`], ["HEAD", "/health"], ["OPTIONS", "/kbs"],
     ["POST", `/uploads/${UUID}/inspect`], ["POST", `/uploads/${UUID}/chunks/${UUID}`],
     ["GET", "/https://external.invalid/kbs"], ["GET", "/kbs/kb_%2fetc"], ["GET", "/kbs/%252e%252e"],
   ]) {

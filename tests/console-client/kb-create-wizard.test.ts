@@ -137,27 +137,28 @@ describe("request core", () => {
 });
 
 describe("wizard", () => {
-  test("the header makes 新建知识库 primary and 添加来源 secondary, the old create stays under 高级", async () => {
+  test("the header makes 新建知识库 primary and the KnowLoom source secondary, the old create stays under 高级选项", async () => {
     const { h } = await setup();
     const actions = h.page.node.querySelector(".vl-page-actions");
     expect(actions.querySelector(".primary").textContent).toBe("新建知识库");
-    expect(actions.querySelectorAll("button").find((b: any) => b.textContent === "添加来源").className).not.toContain("primary");
+    expect(actions.querySelectorAll("button").find((b: any) => b.textContent === "接入 KnowLoom 来源").className).not.toContain("primary");
     h.button("新建知识库").click(); await flush();
     expect(body(h).querySelector(".vl-drawer")).not.toBeNull();
     expect(h.button("下一步").disabled).toBe(true);
     h.dispose();
     const second = await setup();
-    second.h.button("高级：手动新建").click(); await flush();
+    expect(second.h.page.node.querySelector("#managed-create-name")).toBeNull();
+    second.h.button("手动新建空知识库（高级）").click(); await flush();
     expect(second.h.byId("managed-create-name")).toBeTruthy();
     second.h.dispose();
   });
 
-  test("the advanced build flow is collapsed behind 高级 on a KB detail", async () => {
+  test("the advanced build flow is collapsed behind 高级选项 on a KB detail", async () => {
     const { h } = await setup();
     h.page.node.querySelectorAll("tr").find((r: any) => r.dataset.rowId === "kb:" + kbId).click(); await flush();
     const pane = h.page.node.querySelector(".vk-pane");
     expect(pane.className).toContain("vk-simple");
-    h.button("高级").click();
+    h.button("高级选项").click();
     expect(pane.className).not.toContain("vk-simple");
     h.dispose();
   });
