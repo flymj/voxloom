@@ -65,9 +65,9 @@ function build(control:PersonalControlStore,agents:Agents,host:Host,resources:Re
   stop:()=>{if(stopPromise)return stopPromise;stopping=true;service.stop();planners.clear();return stopPromise=Promise.allSettled([...jobs]).then(()=>{});},
  };
 }
-/** Production uses the managed DWS path with exact instance search authority. */
-export function createTwinInstanceHttpHost(control:PersonalControlStore,agents:Agents,host:Host,resources?:ResourceAuthority):TwinInstanceHttpHost {
- const port=new ManagedTwinDwsPort(control,createManagedDwsContractHost(control));return build(control,agents,host,resources,port.searchGroups.bind(port));
+/** Production uses the managed DWS path with exact instance search authority, reusing the composition's contract host so a running listener's verification counts. */
+export function createTwinInstanceHttpHost(control:PersonalControlStore,agents:Agents,host:Host,managed:ReturnType<typeof createManagedDwsContractHost>,resources?:ResourceAuthority):TwinInstanceHttpHost {
+ const port=new ManagedTwinDwsPort(control,managed);return build(control,agents,host,resources,port.searchGroups.bind(port));
 }
 /** Fixture-only controlled search; never selected by production CLI or HTTP. */
 export function createTwinInstanceHttpHostForTest(control:PersonalControlStore,agents:Agents,host:Host,options:{searchGroups:Search;resources?:ResourceAuthority}):TwinInstanceHttpHost {return build(control,agents,host,options.resources,options.searchGroups);}
