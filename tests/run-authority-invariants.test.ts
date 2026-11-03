@@ -78,7 +78,7 @@ async function world(options: { agentOwner?: string } = {}) {
 
   const enabled = new Set([X, U1, Y]);
   const dispatches: Dispatch[] = [];
-  const state = { await: Promise.withResolvers<{ status: string; waitingStatus?: string; resultText?: string }>(), cancelled: 0 };
+  const state = { await: Promise.withResolvers<{ status: string; waitingStatus?: string; resultText?: string }>(), cancelled: 0, status: "running", released: 0 };
   const link: PersonalExecutorLink = {
     isLive: () => true,
     dispatchRun: async (args) => {
@@ -87,10 +87,10 @@ async function world(options: { agentOwner?: string } = {}) {
       return { runRef: `ref-${dispatches.length}`, runtimeRunId: `rt-${dispatches.length}`, taskId: `task-${dispatches.length}` };
     },
     resumeRun: async () => ({ runtimeRunId: "rt-1", taskId: "task-1" }),
-    runStatus: async () => ({ status: "completed" }),
+    runStatus: async () => ({ status: state.status }),
     cancelRun: async () => { state.cancelled += 1; },
     awaitRun: () => state.await.promise,
-    releaseRun: () => {},
+    releaseRun: () => { state.released += 1; },
   };
   const calls = { knowledge: 0, mcp: 0, machines: 0 };
   const callable = { list: [{ ownerAccountId: X, agentId: agentB.agentId, revision: agentB.revision, name: "Helper", summary: "helps", maxTaskRuntimeSeconds: 300 }] as Array<never> };
@@ -111,7 +111,7 @@ async function world(options: { agentOwner?: string } = {}) {
   cleanups.push(() => service.close());
   service.executorCallbacks();
   service.setChannelPublisher({ protectKnowledge: () => {} } as never);
-  const finishAll = (status = "completed", resultText = "RESULT") => { state.await.resolve({ status, resultText }); state.await = Promise.withResolvers(); };
+  const finishAll = (status = "completed", resultText = "RESULT") => { state.status = status; state.await.resolve({ status, resultText }); state.await = Promise.withResolvers(); };
   return { root, registry, agent, agentB, owner, service, link, dispatches, state, calls, enabled, callable, finishAll };
 }
 type World = Awaited<ReturnType<typeof world>>;
@@ -217,7 +217,14 @@ describe("row 1 Console private task (createTask)", () => {
     const view = await create(w);
     await waitDispatch(w, 1);
     await w.service.cancelTask(X, view.request.requestId);
+    await until(() => w.state.cancelled === 1);
+    // Cancellation is a request, not a terminal execution/closure receipt.
+    expect((await w.service.task(X, view.request.requestId)).status).toBe("running");
+    expect(w.state.released).toBe(0);
+    w.finishAll("cancelled");
+    await until(async () => (await w.service.task(X, view.request.requestId)).status === "cancelled");
     expect((await w.service.task(X, view.request.requestId)).status).toBe("cancelled");
+    await until(() => w.state.released === 1);
   });
 
   test("the same idempotency key from another user is a separate task for that user (no cross-account replay)", async () => {

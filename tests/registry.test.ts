@@ -178,9 +178,40 @@ describe("registry", () => {
     expect(upgraded.schemaVersion()).toBe(REGISTRY_SCHEMA_VERSION);
     expect(upgraded.getAgent(created.agentId)?.a2aPublished).toBe(false);
     expect(upgraded.getAgentRevision(created.agentId, 1)?.a2aPublished).toBe(false);
+    const migrated = new Database(path, { strict: true });
+    try {
+      expect(migrated.query("SELECT * FROM account_access_tokens").all()).toEqual([{
+        token_id: "t1", user_id: "u1", token_digest: "a".repeat(64), audience: "https://o.test",
+        scope: "chat", preset: "management", agents_json: "[]", created_at: 1, expires_at: 2, revoked: 0,
+      }]);
+      expect(migrated.query("PRAGMA foreign_key_check").all()).toEqual([]);
+      expect(() => migrated.exec("UPDATE account_access_tokens SET preset='invalid' WHERE token_id='t1'")).toThrow();
+      migrated.exec("PRAGMA foreign_keys=ON");
+      expect(() => migrated.exec("UPDATE account_access_tokens SET user_id='missing' WHERE token_id='t1'")).toThrow();
+    } finally { migrated.close(); }
     const keys = upgraded.accounts().listAccessTokens("u1");
-    expect(keys).toMatchObject([{ tokenId: "t1", scope: "chat", agents: [] }]);
-    expect(upgraded.accounts().issueAccessToken("u1", "https://o.test", Date.now(), { scope: "a2a", agents: [{ ownerAccountId: "u1", agentId: "x" }] }).scope).toBe("a2a");
+    expect(keys).toEqual([{
+      tokenId: "t1", accountId: "u1", audience: "https://o.test", scope: "chat", preset: "management",
+      agents: [], createdAt: 1, expiresAt: 2, revoked: false,
+    }]);
+    const a2a = upgraded.accounts().issueAccessToken("u1", "https://o.test", Date.now(), { scope: "a2a", agents: [{ ownerAccountId: "u1", agentId: "x" }] });
+    expect(a2a).toMatchObject({ scope: "a2a", preset: "management" });
+    const mcp = upgraded.accounts().issueAccessToken("u1", "https://o.test", Date.now(), { scope: "mcp", preset: "usage" });
+    expect(upgraded.accounts().getMcpAccessPrincipal(mcp.token, "https://o.test"))
+      .toMatchObject({ tokenId: mcp.tokenId, user: { userId: "u1" }, preset: "usage" });
+    expect(upgraded.accounts().getMcpAccessPrincipal(a2a.token, "https://o.test")).toBeNull();
+    expect(upgraded.accounts().getA2aAccessToken(mcp.token, "https://o.test")).toBeNull();
+    const beforeReopen = upgraded.accounts().listAccessTokens("u1");
+    upgraded.close();
+    registries.splice(registries.indexOf(upgraded), 1);
+    const reopened = Registry.open(path);
+    registries.push(reopened);
+    expect(reopened.schemaVersion()).toBe(REGISTRY_SCHEMA_VERSION);
+    expect(reopened.accounts().listAccessTokens("u1")).toEqual(beforeReopen);
+    expect(reopened.accounts().getA2aAccessToken(a2a.token, "https://o.test"))
+      .toEqual({ tokenId: a2a.tokenId, userId: "u1", agents: [{ ownerAccountId: "u1", agentId: "x" }] });
+    expect(reopened.accounts().getMcpAccessPrincipal(mcp.token, "https://o.test"))
+      .toMatchObject({ tokenId: mcp.tokenId, preset: "usage" });
   });
 
   test("round-trips workspace directories and routine workspaceWrite, and migrates v62 rows", () => {
@@ -1721,6 +1752,7 @@ describe("registry", () => {
     );
     registry.retryOutbound(outbound.outboundId, "timeout", 20);
     expect(registry.claimOutbound("sender-b", 19, 100)).toBeNull();
+    expect(registry.claimOutbound("sender-b", 20, 100, ["c1"])).toBeNull();
     expect(registry.claimOutbound("sender-b", 20, 100)?.body.text).toBe("answer");
     registry.completeOutbound(outbound.outboundId, "provider-1");
     expect(registry.getInbox(accepted.inboxId)?.status).toBe("completed");

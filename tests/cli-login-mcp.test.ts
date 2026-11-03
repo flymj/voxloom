@@ -93,3 +93,25 @@ test("voxloom mcp serve forwards with the saved profile and never prints it", as
   expect(JSON.parse(output.join(""))).toMatchObject({ id: 1, result: { tools: [{ name: "list_agents" }] } });
   expect(output.join("")).not.toContain(MCP_TOKEN);
 });
+
+test("voxloom login still succeeds with a warning when the service has no inbound MCP", async () => {
+  const p = paths();
+  const fetchImpl = async (input: string, _init: RequestInit) => {
+    const path = new URL(input).pathname;
+    if (path === "/api/auth/v1/login") return new Response(JSON.stringify({ user: { userId: "user-1", username: "alice" } }), {
+      status: 200, headers: { "set-cookie": `voxloom_session=${"e".repeat(43)}; Path=/; Max-Age=3600; HttpOnly` },
+    });
+    if (path === "/api/auth/v1/me") return Response.json({ user: { userId: "user-1", username: "alice" } });
+    if (path === "/api/auth/v1/tokens") return Response.json({ code: "feature_disabled", message: "mcp unavailable" }, { status: 403 });
+    return Response.json({ code: "not_found" }, { status: 404 });
+  };
+  const result = await runLogin(["--server", ORIGIN, "--username", "alice", "--password-stdin"], {
+    paths: p, json: true, stdin: async () => "Account-password-123\n", fetch: fetchImpl as never,
+  });
+  expect(result.code).toBe(0);
+  expect(result.stderr).toContain("MCP");
+  expect(result.stdout + result.stderr).not.toContain("Account-password-123");
+  expect(readMcpSession(p, ORIGIN)).toBeNull();
+  const { loadSession } = await import("../src/cli/my/session.ts");
+  expect(loadSession(p, ORIGIN)).toMatchObject({ accountId: "user-1", username: "alice" });
+});

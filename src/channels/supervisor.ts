@@ -20,7 +20,11 @@ export interface SupervisedChannels {
 interface LiveConnection {
   revision: number;
   secretGeneration: number;
+  persistedHealth?: { state: ChannelHealth["state"]; detail: string; at: number };
 }
+
+// Keep persisted heartbeats inside the Console's 15-second stale window.
+const HEALTH_HEARTBEAT_MS = 10_000;
 
 /**
  * Keeps the live channel connections in step with the registry. The console
@@ -108,11 +112,16 @@ export class ChannelSupervisor {
   }
 
   sampleHealth(): void {
-    for (const connectionId of this.liveConnectionIds()) {
+    for (const [connectionId, live] of this.#live) {
       const health = this.#channels.health(connectionId);
       this.#readiness[connectionId] = health;
+      const now = this.#now();
+      const previous = live.persistedHealth;
+      if (previous?.state === health.state && previous.detail === health.detail &&
+        now >= previous.at && now - previous.at < HEALTH_HEARTBEAT_MS) continue;
       try {
         this.#registry.updateConnectionHealth(connectionId, health.state, health.detail);
+        live.persistedHealth = { state: health.state, detail: health.detail, at: now };
       } catch {
         // A later storage health check reports registry failures. The monitor
         // must not crash an otherwise reconnecting SDK client.

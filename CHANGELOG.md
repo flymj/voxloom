@@ -5,7 +5,12 @@ Family-channel notes for the `voxloom` executable. The shipped version is
 `bun run install:local` copies the latest section into `manifest.json`
 when `--notes` is omitted.
 
-## Unreleased
+## 0.1.6 - 2026-11-02
+
+Rebuild release: no functional changes since 0.1.5. Republished through the
+full verify + publish:family pipeline.
+
+## 0.1.5 - 2026-11-02
 
 Subtraction program (analysis: `docs/superpowers/specs/2026-10-17-voxloom-subtraction-analysis.md`, status in its section 12) and the general-Agent-only program (`docs/superpowers/specs/2026-10-18-general-agent-only.md`, status in its section 6).
 

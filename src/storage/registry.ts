@@ -3231,6 +3231,7 @@ export class Registry {
                 token_digest TEXT NOT NULL UNIQUE CHECK (length(token_digest) = 64 AND token_digest NOT GLOB '*[^0-9a-f]*'),
                 audience TEXT NOT NULL,
                 scope TEXT NOT NULL CHECK (scope IN ('chat','a2a','mcp')),
+                preset TEXT NOT NULL DEFAULT 'management' CHECK (preset IN ('usage','management')),
                 agents_json TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(agents_json)),
                 created_at INTEGER NOT NULL CHECK (typeof(created_at) = 'integer' AND created_at BETWEEN 0 AND 9007199254740991),
                 expires_at INTEGER NOT NULL CHECK (typeof(expires_at) = 'integer' AND expires_at BETWEEN 0 AND 9007199254740991 AND expires_at > created_at),
@@ -8609,16 +8610,17 @@ export class Registry {
       : "pending";
   }
 
-  claimOutbound(owner: string, now: number, leaseMs: number): OutboundRecord | null {
+  claimOutbound(owner: string, now: number, leaseMs: number, unavailableConnections: readonly string[] = []): OutboundRecord | null {
     return this.db.transaction(() => {
       const row = this.db
         .query(
           `SELECT outbound_id FROM outbound
            WHERE ((status IN ('pending','retry') AND available_at<=? AND lease_until IS NULL)
               OR (status='processing' AND lease_until<?))
+             AND connection_id NOT IN (SELECT value FROM json_each(?))
            ORDER BY created_at,outbound_id LIMIT 1`,
         )
-        .get(now, now) as { outbound_id: string } | null;
+        .get(now, now, JSON.stringify(unavailableConnections)) as { outbound_id: string } | null;
       if (row === null) return null;
       this.db
         .query(

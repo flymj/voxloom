@@ -128,10 +128,11 @@ test("self trigger opt-in travels through the group patch and view contracts", a
 
 test('plural routes use the same authenticated CSRF and session checks',async()=>{
  const calls:string[]=[],id='aaaaaaaa-1111-4111-8111-111111111111';let live=true;
- const instances={list:async(user:string)=>{calls.push(user);return {instances:[],legacyDefaultId:null}},create:async(user:string,data:any)=>{calls.push(user);return {id,name:data.name,agentId:data.agentId,enabled:false,revision:1,defaultAliases:data.defaultAliases,archivedAt:null,bindingCount:0,state:null}}};
+ const observer={organizationId:'fixture-org',subjectId:'fixture-subject',generation:0};
+ const instances={list:async(user:string)=>{calls.push(user);return {instances:[],legacyDefaultId:null}},create:async(user:string,data:any)=>{calls.push(user);return {id,name:data.name,agentId:data.agentId,enabled:false,revision:1,defaultAliases:data.defaultAliases,archivedAt:null,bindingCount:0,state:null,observer}}};
  const http=new PersonalHttp({origin,auth:{user:(request:Request)=>request.headers.has('cookie')&&live?{userId:owner} as never:null},service:{} as never,twinInstances:instances} as never);
  expect((await http.handle(new Request(origin+'/api/auth/v1/personal-digital-twins')))?.status).toBe(401);
  const make=(requestOrigin:string)=>new Request(origin+'/api/auth/v1/personal-digital-twins',{method:'POST',headers:{cookie:'s=1',origin:requestOrigin,'x-voxloom-account-id':owner,'content-type':'application/json'},body:JSON.stringify({name:'助手',agentId:'a',defaultAliases:['A']})});
- expect((await http.handle(make('https://evil.example')))?.status).toBe(403);expect((await http.handle(make(origin)))?.status).toBe(201);expect(calls).toEqual([owner]);
+ expect((await http.handle(make('https://evil.example')))?.status).toBe(403);const created=await http.handle(make(origin));expect(created?.status).toBe(201);expect(await created?.json()).toMatchObject({id,observer});expect(calls).toEqual([owner]);
 });
 test('plural reads recheck session before returning instance data',async()=>{let live=true;const twinInstances={list:async()=>{live=false;return {instances:[],legacyDefaultId:null}}};const http=new PersonalHttp({origin,auth:{user:()=>live?{userId:owner} as never:null},service:{} as never,twinInstances} as never);const response=await http.handle(new Request(origin+'/api/auth/v1/personal-digital-twins'));expect(response?.status).toBe(401);});

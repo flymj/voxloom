@@ -2,7 +2,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
-import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ChannelTaskLedger, PLATFORM_OWNER_ACCOUNT_ID } from "../src/accounts/personal-tools/channel-ledger.ts";
@@ -836,5 +836,130 @@ describe("multi-user gates in the DingTalk private tasks section", () => {
     const overall = await run({ ...base, multiUser: { ...good, pool: { reason: null, entries: [{ report: "ok" }], isolation: "uid_duplicate" } } });
     expect(overall.gates[1]!.detail).toContain("uid_duplicate");
     expect([local, pool, overall].every((x) => x.report.ready === false)).toBe(true);
+  });
+});
+
+describe("explicit local executor preflight", () => {
+  function localRig(platform: "linux" | "darwin") {
+    const r = rig(), home = r.deps.home!;
+    const executable = join(home, "bin", "voxloom"); mkdirSync(join(home, "bin"));
+    writeFileSync(executable, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+    const unit = platform === "darwin" ? join(home, "Library/LaunchAgents/com.voxloom.local-executor.plist") : join(home, ".config/systemd/user/voxloom-local-executor.service");
+    mkdirSync(join(unit, ".."), { recursive: true });
+    writeFileSync(unit, platform === "darwin" ? "<plist/>" : `[Service]\nExecStart="${executable}" agent-executor --data-dir /example\nEnvironment=VOXLOOM_EXECUTOR_MODE=local\n`);
+    const consolePath = platform === "darwin" ? join(home, "Library/LaunchAgents/com.voxloom.console.plist") : join(home, ".config/systemd/user/voxloom-console.service");
+    const consoleEnv = { ...r.env, VOXLOOM_EXECUTOR_MODE: "local" };
+    writeFileSync(consolePath, platform === "darwin" ? "<plist/>" : "[Service]\n" + Object.entries(consoleEnv).map(([key,value]) => `Environment="${key}=${value}"`).join("\n"));
+    rmSync(join(r.root, "control/executor-boundary-report.json"));
+    rmSync(r.codeDir, { recursive: true }); rmSync(r.unit);
+    const originalRun = r.deps.run!;
+    r.deps = { ...r.deps, platform, env: { ...r.env, VOXLOOM_EXECUTOR_MODE: "isolated", XDG_RUNTIME_DIR: `/run/user/${UID}` }, run: async (command,args,options) => {
+      if (command === "plutil") {
+        r.calls.push({ command,args,env:options.env });
+        return { status:0, stdout:JSON.stringify(args[1] === "EnvironmentVariables" ? consoleEnv : [executable,"agent-executor","--data-dir","/example"]), timedOut:false };
+      }
+      return originalRun(command,args,options);
+    } };
+    return { ...r, executable, localUnit: unit, home };
+  }
+  function addEnvironmentFile(r: ReturnType<typeof localRig>, contents: string | null, optional = false) {
+    const path = join(r.home,"console.env");
+    if (contents !== null) writeFileSync(path,contents,{mode:0o600});
+    appendFileSync(join(r.home,".config/systemd/user/voxloom-console.service"),`\nEnvironmentFile=${optional ? "-" : ""}${path}\n`);
+    return path;
+  }
+  test("EnvironmentFile overrides inline local mode even when Environment is written later", async () => {
+    const r = localRig("linux");
+    addEnvironmentFile(r,"VOXLOOM_EXECUTOR_MODE=isolated\n");
+    appendFileSync(join(r.home,".config/systemd/user/voxloom-console.service"),"Environment=VOXLOOM_EXECUTOR_MODE=local\n");
+    const report = await runTrialCheck(r.root,r.deps);
+    expect(item(report,"boundary_report").status).toBe("fail");
+    expect(report.ready).toBe(false);
+    expect(r.calls.find(c => c.command === "systemctl")!.args).toEqual(["is-active","voxloom-agent-executor"]);
+  });
+  test("EnvironmentFile order and reset preserve a later local value and ignore unrelated secrets literally", async () => {
+    const r = localRig("linux"), first = addEnvironmentFile(r,"VOXLOOM_EXECUTOR_MODE=isolated\n");
+    const second = join(r.home,"later.env"); writeFileSync(second,`# comment\nVOXLOOM_EXECUTOR_MODE='local'\nAPI_TOKEN='${SECRET} $(touch ${join(r.home,'never-execute')})'\n`);
+    const consolePath=join(r.home,".config/systemd/user/voxloom-console.service");
+    appendFileSync(consolePath,`EnvironmentFile=${second}\n`);
+    const before = treeHash(r.home);
+    let report = await runTrialCheck(r.root,r.deps);
+    expect(report.ready).toBe(true); expect(item(report,"boundary_report").status).toBe("skip");
+    expect(treeHash(r.home)).toBe(before);
+    expect(JSON.stringify(report)).not.toContain(SECRET);
+    appendFileSync(consolePath,`EnvironmentFile=\nEnvironmentFile=-${first}.missing\n`);
+    report = await runTrialCheck(r.root,r.deps);
+    expect(report.ready).toBe(true);
+    appendFileSync(consolePath,"UnsetEnvironment=VOXLOOM_EXECUTOR_MODE\n");
+    expect(item(await runTrialCheck(r.root,r.deps),"boundary_report").status).toBe("fail");
+    appendFileSync(consolePath,"UnsetEnvironment=\n");
+    expect((await runTrialCheck(r.root,r.deps)).ready).toBe(true);
+  });
+  test.each([null, 'VOXLOOM_EXECUTOR_MODE="local\n'])("an unreadable or unsupported EnvironmentFile leaves executor mode unconfirmed", async contents => {
+    const r=localRig("linux"); addEnvironmentFile(r,contents);
+    const report=await runTrialCheck(r.root,r.deps);
+    expect(item(report,"config_source").status).toBe("fail");
+    expect(item(report,"executor_console_config").status).toBe("fail");
+    expect(report.ready).toBe(false);
+    expect(JSON.stringify(report)).not.toContain("sudo");
+    expect(JSON.stringify(report)).not.toContain("deploy/agent-executor/");
+    expect(r.calls.some(c=>c.command==="systemctl")).toBe(false);
+  });
+  test("an interpreter argv is not proof that a configured VoxLoom executable exists", async () => {
+    const r=localRig("linux");
+    writeFileSync(r.localUnit,"[Service]\nExecStart=/bin/sh /definitely/missing/voxloom.sh agent-executor\n");
+    const report=await runTrialCheck(r.root,r.deps);
+    expect(item(report,"executor_code").status).toBe("fail");
+    expect(report.ready).toBe(false);
+    expect(r.calls.some(c=>c.command==="/bin/sh")).toBe(false);
+  });
+  test.each(["linux", "darwin"] as const)("%s uses Console local mode and the user's executable/service without an isolation report", async platform => {
+    const r = localRig(platform), before = [treeHash(r.root),treeHash(r.home)];
+    const report = await runTrialCheck(r.root,r.deps);
+    expect(item(report,"executor_code").status).toBe("ok");
+    expect(item(report,"executor_code").detail).toContain(r.executable);
+    expect(item(report,"executor_unit").detail).toContain(r.localUnit);
+    expect(item(report,"boundary_report").status).toBe("skip");
+    expect(item(report,"executor_session").status).toBe("warn");
+    expect(item(report,"executor_session").detail).toContain("不发送数据");
+    expect(report.ready).toBe(true);
+    expect(JSON.stringify(report)).not.toContain("sudo");
+    expect(JSON.stringify(report)).not.toContain("deploy/agent-executor/");
+    expect(JSON.stringify(report)).not.toContain(SECRET);
+    const service = r.calls.find(c => c.command === (platform === "linux" ? "systemctl" : "launchctl"))!;
+    expect(service.args).toEqual(platform === "linux" ? ["--user","is-active","voxloom-local-executor.service"] : ["print",`gui/${UID}/com.voxloom.local-executor`]);
+    if (platform === "linux") { expect(service.env.XDG_RUNTIME_DIR).toBe(`/run/user/${UID}`); expect(service.env.HOME).toBe(r.home); }
+    expect([treeHash(r.root),treeHash(r.home)]).toEqual(before);
+  });
+  test.each([undefined, "typo"])("Console mode %s never borrows shell local trust or relaxes isolated gates", async mode => {
+    const r = localRig("linux");
+    r.deps.env = { ...r.deps.env, VOXLOOM_EXECUTOR_MODE: "local" };
+    writeFileSync(join(r.home,".config/systemd/user/voxloom-console.service"), "[Service]\n" + Object.entries({ ...r.env, VOXLOOM_EXECUTOR_MODE: mode }).filter(([,value]) => value !== undefined).map(([key,value]) => `Environment="${key}=${value}"`).join("\n"));
+    const report = await runTrialCheck(r.root,r.deps);
+    expect(item(report,"boundary_report").status).toBe("fail");
+    expect(item(report,"executor_code").status).toBe("fail");
+    expect(report.ready).toBe(false);
+    expect(r.calls.find(c => c.command === "systemctl")!.args).toEqual(["is-active","voxloom-agent-executor"]);
+  });
+  test("local secret and socket permission failures give same-user guidance", async () => {
+    const r = localRig("linux"); rmSync(r.secretFile);
+    const report = await runTrialCheck(r.root,{ ...r.deps, probeSocket: async () => "denied" });
+    expect(item(report,"executor_secret").status).toBe("fail");
+    expect(item(report,"executor_session").status).toBe("fail");
+    expect(item(report,"executor_secret").fix).toContain("当前用户");
+    expect(item(report,"executor_session").fix).toContain("同一系统帐号");
+    expect(JSON.stringify(report)).not.toContain("sudo");
+    expect(JSON.stringify(report)).not.toContain("voxloom-link");
+  });
+  test("inactive local service, missing executable and unsafe link remain failures with user-service guidance", async () => {
+    const r = localRig("linux"), original = r.deps.run!;
+    r.deps.run = (command,args,options) => command === "systemctl" ? Promise.resolve({status:3,stdout:"inactive",timedOut:false}) : original(command,args,options);
+    rmSync(r.executable); chmodSync(r.linkDir,0o777);
+    const report = await runTrialCheck(r.root,r.deps);
+    for (const id of ["executor_code","executor_session","executor_link_dir"]) expect(item(report,id).status).toBe("fail");
+    expect(item(report,"executor_session").fix).toContain("systemctl --user");
+    expect(JSON.stringify(report)).not.toContain("sudo");
+    expect(JSON.stringify(report)).not.toContain("deploy/agent-executor/");
+    expect(report.ready).toBe(false);
   });
 });

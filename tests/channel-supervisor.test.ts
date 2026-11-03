@@ -48,13 +48,13 @@ class RecordingAdapter {
   }
 }
 
-function fixture() {
+function fixture(now = Date.now) {
   const root = mkdtempSync(join(tmpdir(), "voxloom-channel-supervisor-"));
   roots.push(root);
   const registry = Registry.open(resolvePaths(root).registryDb);
   const channels = new RecordingAdapter();
   const readiness: Record<string, ChannelHealth> = {};
-  const supervisor = new ChannelSupervisor({ registry, channels, readiness });
+  const supervisor = new ChannelSupervisor({ registry, channels, readiness, now });
   return { registry, channels, readiness, supervisor };
 }
 
@@ -195,6 +195,29 @@ describe("channel supervisor", () => {
     expect(readiness.watched).toMatchObject({ state: "ready" });
     expect(registry.getConnection("watched")?.healthState).toBe("ready");
     expect(readiness.unreachable).toMatchObject({ detail: "stale" });
+  });
+
+  test("persists health changes immediately and throttles unchanged heartbeats", async () => {
+    let now = 1_000;
+    const { registry, channels, supervisor } = fixture(() => now);
+    const writes: string[] = [];
+    const persist = registry.updateConnectionHealth.bind(registry);
+    registry.updateConnectionHealth = (id, state, detail) => {
+      writes.push(detail);
+      persist(id, state, detail);
+    };
+    addPzone(registry, "watched");
+    await supervisor.reconcile();
+    supervisor.sampleHealth();
+    now += 1_000;
+    supervisor.sampleHealth();
+    expect(writes).toEqual([""]);
+    channels.health = () => ({ state: "degraded", detail: "reconnecting", updatedAt: now });
+    supervisor.sampleHealth();
+    expect(writes).toEqual(["", "reconnecting"]);
+    now += 10_000;
+    supervisor.sampleHealth();
+    expect(writes).toEqual(["", "reconnecting", "reconnecting"]);
   });
 
   test("stopping disconnects everything it brought up", async () => {

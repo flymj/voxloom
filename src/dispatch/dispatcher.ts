@@ -712,11 +712,16 @@ export class Dispatcher {
 
   async #drainOutbound(now: number): Promise<void> {
     const work = this.#outboundQueue.then(async () => {
+      // Leave queued rows untouched while their channel is unavailable.
+      const unavailableConnections = this.#registry.listConnections()
+        .filter(connection => this.#channels.health(connection.connectionId).state !== "ready")
+        .map(connection => connection.connectionId);
       for (;;) {
         const outbound = this.#registry.claimOutbound(
           this.#workerId,
           now,
           this.#leaseMs,
+          unavailableConnections,
         );
         if (outbound === null) return;
         await this.#deliverClaimedOutbound(outbound, now);

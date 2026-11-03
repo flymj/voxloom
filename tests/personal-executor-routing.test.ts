@@ -1644,9 +1644,13 @@ describe("cancelled executor execution closure",()=>{
       expect(approval.code).toMatch(/^[A-Z0-9]{6}$/u);
       await Bun.sleep(300);
       expect(m.mock.calls.some(call => call.tool === "submit_order")).toBe(false);
-      const decided = await executeInboundTool("approve_task", { taskId: id, approvalId: approval.approvalId, expectedRevision: approval.revision, decision: "approve" }, context);
-      expect(decided.isError).toBe(false);
-      expect((decided.payload as { mcpApprovals: NonNullable<PersonalTaskView["mcpApprovals"]> }).mcpApprovals[0]!.state).toBe("approved");
+      const denied = await executeInboundTool("approve_task", { taskId: id, approvalId: approval.approvalId, expectedRevision: approval.revision, decision: "approve" }, context);
+      expect(denied.isError).toBe(true);
+      expect(denied.payload).toMatchObject({ code: "confirmation_required" });
+      expect(m.mock.calls.filter(call => call.tool === "submit_order")).toHaveLength(0);
+      expect((await f.service.task(A, id)).mcpApprovals![0]!.state).toBe("pending");
+      const decided = await f.service.decideApproval(A, id, approval.approvalId, approval.revision, "approve");
+      expect(decided.mcpApprovals![0]!.state).toBe("approved");
       expect(f.upstream.log.lastMessages).toContain("写操作（需钉钉确认）：quotes__submit_order");
       const done = await f.until(id, v => ["completed", "failed"].includes(v.status));
       expect(done.status).toBe("completed");
