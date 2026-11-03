@@ -6,6 +6,11 @@
 .vk-head h2 { margin: 0 0 4px; overflow-wrap: anywhere; }
 .vk-meta { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 11px; }
 .vk-used, .vk-connection, .vk-kbs { margin-top: 14px; padding-top: 10px; border-top: 1px solid var(--line); }
+.vk-entry, .vk-danger { margin-top: 14px; padding-top: 10px; border-top: 1px solid var(--line); }
+.vk-entry h3, .vk-danger h3 { margin: 0 0 6px; font-size: 12px; }
+.vk-entry .button, .vk-danger .button { margin-top: 8px; }
+.vk-danger h3 { color: var(--danger); }
+.vk-danger .button { color: var(--danger); }
 .vk-used h3, .vk-connection h3, .vk-kbs h3 { margin: 0 0 6px; font-size: 12px; }
 .vk-used-row, .vk-line { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 3px 0; font-size: 11px; }
 .vk-kb-row { margin: 2px 0; font-size: 11px; }

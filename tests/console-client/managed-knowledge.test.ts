@@ -13,16 +13,17 @@ const document = { document_id: docId, version, source_ids: [sourceId], eligible
 const candidate = { schema_version: 1, owner_id: uuid(9), kb_id: kbId, candidate_id: candidateId, command_id: uuid(8), input_revision: 1, eligibility_generation: 0, input_manifest_hash: digest, build_id: "build-fixture", release_manifest_checksum: digest, status: "ready", document_ids: [docId], omissions: [], omissions_digest: null };
 const job = { job_id: jobId, kb_id: kbId, kind: "buildup", state: "queued", request: { kind: "buildup", recipe: "minimal_fts", sources: [], force: false, replace_existing: false, managedBuild: { schema_version: "knowloom.managed-build.v1", command_id: uuid(8), input_revision: 1, eligibility_generation: 0 } }, stage: "queued", progress_current: 0, progress_total: 1, created_at: time, updated_at: time, started_at: null, finished_at: null, retry_of: null, result_build_id: null, cancel_requested: false, error_code: null, error_message: null };
 const agent = { agentId: "agent-local", displayName: "Reader", revision: 7, kind: "local", enabled: true, knowloomKbs: ["prior-kb"] };
-const features = ["kb.create", "kb.list", "kb.get", "documents.list", "documents.get", "documents.history", "originals.download", "uploads.create", "uploads.begin", "uploads.chunk", "uploads.seal", "uploads.inspect", "uploads.import", "uploads.abort", "builds.submit", "jobs.list", "jobs.get", "jobs.events", "jobs.cancel", "jobs.retry", "candidates.list", "candidates.get", "publication.get", "publication.activate", "sources.disable", "documents.revoke"];
+const features = ["kb.create", "kb.list", "kb.get", "kb.delete", "documents.list", "documents.get", "documents.history", "originals.download", "uploads.create", "uploads.begin", "uploads.chunk", "uploads.seal", "uploads.inspect", "uploads.import", "uploads.abort", "builds.submit", "jobs.list", "jobs.get", "jobs.events", "jobs.cancel", "jobs.retry", "candidates.list", "candidates.get", "publication.get", "publication.activate", "sources.disable", "documents.revoke"];
 function fixture() {
-  let revision = 0, state = "open", active = false, revoked = false;
+  let revision = 0, state = "open", active = false, revoked = false, deleted = false;
   let currentJob: any = null, uploaded: any[] = [], entries: any[] = [], importRecovery: any = null, importReceipt: any = null;
   const stage = () => ({ stage_id: stageId, kb_id: kbId, state, uploads: uploaded, entries, omissions_digest: entries.some(e => e.outcome === "unsupported") ? digest : null, import_recovery: importRecovery, import_receipt: importReceipt });
   const publication = () => ({ kb_id: kbId, publication_revision: active ? 1 : 0, candidate_id: active ? candidateId : null, build_id: active ? candidate.build_id : null, activated_candidate_ids: active ? [candidateId] : [] });
   const handler = async (path: string, options?: any): Promise<any> => {
     const body = options?.body;
     if (path === P + "/capabilities") return { schema_version: "knowloom.managed-capabilities.v1", features };
-    if (path === P + "/kbs") return options?.method === "POST" ? kb : { kbs: [kb, { ...kb, kb_id: otherId, name: "Other" }] };
+    if (path === P + "/kbs") return options?.method === "POST" ? kb : { kbs: deleted ? [] : [kb, { ...kb, kb_id: otherId, name: "Other" }] };
+    if (path === P + "/kbs/" + kbId && options?.method === "DELETE") { deleted = true; return { kb_id: kbId, deleted: true }; }
     if (path === P + "/kbs/" + kbId) return { ...kb, revision };
     if (path === P + "/kbs/" + otherId) return { ...kb, kb_id: otherId, name: "Other" };
     if (path === P + "/uploads") return stage();
@@ -73,7 +74,10 @@ async function setup(handler = fixture().handler, operator = false) {
   };
   const input = h.input;
   h.input = (id: string, value: string, event?: string) => {
-    if (id === "managed-create-name" && !h.document.getElementById(id)) base("高级：手动新建").click();
+    if (id === "managed-create-name" && !h.document.getElementById(id)) {
+      try { base("手动新建空知识库（高级）").click(); }
+      catch { base("高级选项").click(); base("手动新建空知识库").click(); }
+    }
     return input(id, value, event);
   };
   return h;
@@ -349,7 +353,7 @@ test("missing capabilities and an unavailable refresh block subsequent stale mut
 
 test("capability omission never authorizes hidden reads or writes and unavailable refresh locks stale actions", async () => {
   const f = fixture(); let down = false;
-  const h = await setup(async (path, options) => { if (down) throw { status: 503 }; if (path === P + "/capabilities") return { schema_version: "knowloom.managed-capabilities.v1", features: ["kb.list", "kb.get"] }; return f.handler(path, options); }); await h.page.refresh(); await choose(h); const agentReads = h.calls.filter(c => c.path === "/agents").length; h.button("读取可关联 Agent").click(); await flush(); expect(h.calls.filter(c => c.path === "/agents").length).toBe(agentReads); down = true; await h.page.refresh(); h.button("高级：手动新建").click(); await flush(); expect(h.document.body.querySelector(".vl-drawer")).toBeNull(); expect(h.page.node.textContent).toContain("不可用"); h.dispose();
+  const h = await setup(async (path, options) => { if (down) throw { status: 503 }; if (path === P + "/capabilities") return { schema_version: "knowloom.managed-capabilities.v1", features: ["kb.list", "kb.get"] }; return f.handler(path, options); }); await h.page.refresh(); await choose(h); const agentReads = h.calls.filter(c => c.path === "/agents").length; h.button("读取可关联 Agent").click(); await flush(); expect(h.calls.filter(c => c.path === "/agents").length).toBe(agentReads); down = true; await h.page.refresh(); h.button("高级选项").click(); h.button("手动新建空知识库").click(); await flush(); expect(h.document.body.querySelector(".vl-drawer")).toBeNull(); expect(h.page.node.textContent).toContain("不可用"); h.dispose();
 });
 
 test("operator library page names the concrete path to personal knowledge", async () => {
@@ -428,17 +432,32 @@ test("an unavailable knowledge service shows exactly one Chinese error bar with 
   const healthy = await sourcesSetup(); expect(bars(healthy)).toHaveLength(0); healthy.dispose();
 });
 
-test("an empty library is one sentence and 添加来源", async () => {
+test("an empty library offers the DingTalk wizard", async () => {
   const h = await sourcesSetup({ sources: [], kbs: [] });
   const empty = h.page.node.querySelector(".vl-empty"); expect(empty).toBeTruthy(); expect(empty.querySelectorAll("p")).toHaveLength(1);
-  expect(empty.textContent).toContain("还没有知识库"); expect(empty.querySelectorAll("button").map((b: any) => b.textContent)).toEqual(["添加来源"]);
+  expect(empty.textContent).toContain("还没有知识库"); expect(empty.querySelectorAll("button").map((b: any) => b.textContent)).toEqual(["从钉钉文档新建知识库"]);
   expect(h.page.node.textContent).toContain("本人 0 · 平台共享 2");
   empty.querySelector("button").click(); await flush(); expect(h.document.body.querySelector(".vl-drawer")).toBeTruthy(); h.dispose();
 });
 
+test("an empty knowledge base can be deleted only after explicit confirmation", async () => {
+  const h = await setup(); await h.page.refresh(); await choose(h);
+  const text = pane(h).textContent;
+  expect(text).toContain("从钉钉文档新建知识库"); expect(text).toContain("仅空知识库可删除");
+  h.button("删除知识库").click(); await flush();
+  expect(writes(h).filter(c => c.options?.method === "DELETE")).toHaveLength(0);
+  h.button("确认操作").click(); await flush();
+  const call = writes(h).find(c => c.options?.method === "DELETE");
+  expect(call?.path).toBe(P + "/kbs/" + kbId);
+  expect(call?.options.body.command_id).toMatch(/^[0-9a-f-]{36}$/);
+  expect(rowOf(h, "kb:" + kbId)).toBeFalsy();
+  expect(pane(h).querySelector(".vk-pane")?.hidden).toBe(true);
+  h.dispose();
+});
+
 test("add drawer: address and write-only token, tested before it closes; the token is never rendered", async () => {
   const h = await sourcesSetup();
-  h.button("添加来源").click(); await flush();
+  h.button("接入 KnowLoom 来源").click(); await flush();
   expect(h.byId("kb-source-token").type).toBe("password"); expect(drawerText(h)).toContain("KnowLoom MCP 地址"); expect(drawerText(h)).toContain("填写"); expect(drawerText(h)).toContain("测试连接");
   h.input("kb-source-url", "https://two.example.org/mcp"); expect(h.byId("kb-source-label").value).toBe("two.example.org"); expect(h.byId("kb-source-id").value).toBe("two-example-org");
   h.input("kb-source-token", SECRET);
@@ -452,7 +471,7 @@ test("add drawer: address and write-only token, tested before it closes; the tok
 
 test("add drawer validates locally and maps a failed connection beside the field in Chinese", async () => {
   const h = await sourcesSetup({ test: { ok: false, reason: "unauthorized" } });
-  h.button("添加来源").click(); await flush();
+  h.button("接入 KnowLoom 来源").click(); await flush();
   h.input("kb-source-url", "http://example.org/mcp"); h.input("kb-source-token", "x"); h.button("保存并测试连接").click(); await flush();
   expect(writes(h)).toHaveLength(0); expect(drawerText(h)).toContain("地址须为 https");
   h.input("kb-source-url", "https://x.example.org/mcp"); h.input("kb-source-token", ""); h.button("保存并测试连接").click(); await flush();
@@ -468,7 +487,7 @@ test("add drawer validates locally and maps a failed connection beside the field
 });
 
 test("an open source draft makes the page dirty and asks before it is dropped", async () => {
-  const h = await sourcesSetup(); h.button("添加来源").click(); await flush(); expect(h.page.isDirty()).toBe(false);
+  const h = await sourcesSetup(); h.button("接入 KnowLoom 来源").click(); await flush(); expect(h.page.isDirty()).toBe(false);
   h.input("kb-source-label", "typed"); expect(h.page.isDirty()).toBe(true);
   const leaving = h.page.beforeLeave(); await flush(); expect(h.document.body.textContent).toContain("放弃未保存的输入"); h.button("继续编辑").click(); expect(await leaving).toBe(false);
   const again = h.page.beforeLeave(); await flush(); h.button("放弃输入").click(); expect(await again).toBe(true); h.dispose();

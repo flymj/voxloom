@@ -30,6 +30,7 @@ const ROUTES: ReadonlyArray<readonly [string, RegExp]> = [
   ["POST", new RegExp(`^/kbs/${KB}/(?:builds|activate)$`, "u")],
   ["GET", new RegExp(`^/kbs/${KB}/(?:jobs|publication|candidates(?:/${UUID})?)$`, "u")],
   ["POST", new RegExp(`^/kbs/${KB}/(?:sources/${UUID}/disable|documents/${UUID}/revoke)$`, "u")],
+  ["DELETE", new RegExp(`^/kbs/${KB}$`, "u")],
   ["GET", new RegExp(`^/jobs/${JOB}(?:/events)?$`, "u")],
   ["POST", new RegExp(`^/jobs/${JOB}/(?:cancel|retry)$`, "u")],
   ["GET", UPLOAD_LIST],
