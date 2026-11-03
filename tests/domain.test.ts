@@ -24,7 +24,7 @@ describe("a2a agent kind", () => {
     expect(ok({ a2aCardUrl: "https://a.example.com/card.json" })).toBe(true);
     expect(ok({ a2aCardUrl: "http://localhost:8080/card.json" })).toBe(true);
     expect(ok({ a2aCardUrl: "http://127.0.0.1/card.json" })).toBe(true);
-    expect(ok({ a2aCardUrl: "http://a.example.com/card.json" })).toBe(false);
+    expect(ok({ a2aCardUrl: "http://a.example.com/card.json" })).toBe(true);
     expect(ok({ a2aCardUrl: "ftp://a.example.com/x" })).toBe(false);
     expect(ok({})).toBe(false);
     expect(ok({ a2aCardUrl: "https://a.example.com/c", qcaAgentId: "agent_x" })).toBe(false);

@@ -1,6 +1,5 @@
 // Bounded newline JSON-RPC transport. No retries: a lost tools/call response can mean an unknown outcome.
 const DEFAULT_BYTES = 8 * 1024 * 1024;
-const LOOPBACK = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
 const SAFE_CODES = new Set(["invalid_request", "not_found", "forbidden", "feature_disabled", "rate_limited", "revision_conflict", "confirmation_required", "scope_required", "unauthorized", "token_expired", "token_revoked"]);
 const RELOGIN_CODES = new Set(["unauthorized", "token_expired", "token_revoked", "invalid_token", "expired_token"]);
 
@@ -24,7 +23,6 @@ export function canonicalBridgeServer(raw: string): string {
   let url: URL;
   try { url = new URL(raw.trim()); } catch { throw new Error("--server is not a valid address"); }
   if (url.protocol !== "http:" && url.protocol !== "https:") throw new Error("--server must be http or https");
-  if (url.protocol === "http:" && !LOOPBACK.has(url.hostname.toLowerCase())) throw new Error("non-loopback addresses require https");
   if (url.username !== "" || url.password !== "" || url.search !== "" || url.hash !== "" || url.pathname !== "/") {
     throw new Error("--server must be a canonical origin without a path, credentials, query, or fragment");
   }

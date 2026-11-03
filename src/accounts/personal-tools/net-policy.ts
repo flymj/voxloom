@@ -1,17 +1,16 @@
 /**
  * Outbound address policy for everything VoxLoom fetches on behalf of an A2A exchange: Agent Cards, JSON-RPC
- * endpoints and artifact URLs, in both directions. The rule is the same everywhere: https only (plain http solely for
- * loopback when the deployment opted in), no credentials in the URL, and the host must resolve to public addresses.
- * Private, link-local, loopback, unspecified and multicast ranges are refused after DNS resolution, so a public name
- * pointing at an internal address is refused too. Decisions are fixed codes; the URL itself is never echoed.
+ * endpoints and artifact URLs, in both directions. The rule is the same everywhere: http and https alike, no credentials
+ * in the URL, and a host that stays off the internal network. The address itself is not an obstacle: loopback peers are
+ * ordinary peers, so a deployment may reach one over plain http. Private (non-loopback), link-local, unspecified and
+ * multicast ranges are still refused after DNS resolution, so a public name pointing at an internal address is refused
+ * too. Decisions are fixed codes; the URL itself is never echoed.
  */
 import { lookup } from "node:dns/promises";
 import { isIP } from "node:net";
 
 export type NetPolicyDecision = "ok" | "scheme" | "credentials" | "host" | "resolve" | "private";
 export interface NetPolicyOptions {
-  /** `VOXLOOM_A2A_ALLOW_INSECURE_LOOPBACK=1`: plain http to loopback is allowed and loopback addresses are not "private". */
-  allowInsecureLoopback: boolean;
   /** Test seam; defaults to the system resolver (all addresses). */
   resolve?: (hostname: string) => Promise<string[]>;
 }
@@ -70,22 +69,19 @@ async function defaultResolve(hostname: string): Promise<string[]> {
 }
 
 /**
- * Checks scheme, credentials and the resolved addresses of `url`. Loopback is accepted only under the opt-in (and only
- * when the URL names loopback explicitly: a public name resolving to 127.0.0.1 is still refused).
+ * Checks scheme, credentials and the resolved addresses of `url`. Loopback is accepted like any other reachable host
+ * (only when the URL names loopback explicitly: a public name resolving to 127.0.0.1 is still refused).
  */
-export async function checkOutboundUrl(url: URL, options: NetPolicyOptions): Promise<NetPolicyDecision> {
+export async function checkOutboundUrl(url: URL, options: NetPolicyOptions = {}): Promise<NetPolicyDecision> {
   if (url.username !== "" || url.password !== "") return "credentials";
+  if (url.protocol !== "https:" && url.protocol !== "http:") return "scheme";
   const host = url.hostname.toLowerCase();
-  const loopbackName = LOOPBACK_NAMES.has(host);
-  if (url.protocol === "http:") {
-    if (!(options.allowInsecureLoopback && loopbackName)) return "scheme";
-  } else if (url.protocol !== "https:") return "scheme";
   if (host === "") return "host";
-  if (loopbackName) return options.allowInsecureLoopback ? "ok" : "private";
+  if (LOOPBACK_NAMES.has(host)) return "ok";
   const literal = host.replace(/^\[|\]$/g, "");
-  if (isIP(literal) !== 0) return isPrivateAddress(literal) ? "private" : "ok";
+  if (isIP(literal) !== 0) return isPrivateAddress(literal) && !isLoopback(literal) ? "private" : "ok";
   let addresses: string[];
   try { addresses = await (options.resolve ?? defaultResolve)(host); } catch { return "resolve"; }
   if (addresses.length === 0) return "resolve";
-  return addresses.some(address => isPrivateAddress(address)) ? "private" : "ok";
+  return addresses.some(address => isPrivateAddress(address) && !isLoopback(address)) ? "private" : "ok";
 }

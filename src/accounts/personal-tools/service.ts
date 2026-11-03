@@ -478,7 +478,7 @@ export interface PersonalToolsServiceOptions {
   /** Enables agent_call: the Agents the initiating user may call (the resolver's list, with the current revision). Absent: no agent_call. */
   agentCalls?: { callableAgents: (userId: string, parent: AgentCallParentIdentity) => Array<CallableAgent>;
     /** Enables calling remote A2A Agents; absent: A2A targets are unavailable. */
-    a2a?: { token: (ownerAccountId: string, agentId: string) => string | null; allowInsecureLoopback?: boolean; /** Polling cadence override (tests). */ pollMs?: number;
+    a2a?: { token: (ownerAccountId: string, agentId: string) => string | null; /** Polling cadence override (tests). */ pollMs?: number;
       /** Explicitly configured public origin of this deployment; files for remote Agents go out as download links on it, else inline (<= 8 MiB). */
       publicOrigin?: string | null; /** DNS lookup override for the address policy (tests). */ netResolve?: (hostname: string) => Promise<string[]> } };
   /** Collaboration artifacts (agent_artifacts). On by default whenever agentCalls is on; bytes live under `<platformRoot>/artifacts`. */
@@ -827,7 +827,7 @@ export class PersonalToolsService implements PersonalHttpService {
         this.#artifactService = new AgentArtifactService({ store: this.#artifacts });
       }
       const adapter = a2a === undefined ? undefined : new A2aCallAdapter({ store: this.#store.collaboration(), token: a2a.token, artifacts: this.#artifacts,
-        ...(a2a.allowInsecureLoopback === undefined ? {} : { allowInsecureLoopback: a2a.allowInsecureLoopback }), ...(a2a.pollMs === undefined ? {} : { pollMs: a2a.pollMs }), ...(a2a.netResolve === undefined ? {} : { netResolve: a2a.netResolve }), onChange: callId => this.#agentCalls?.wake(callId) });
+        ...(a2a.pollMs === undefined ? {} : { pollMs: a2a.pollMs }), ...(a2a.netResolve === undefined ? {} : { netResolve: a2a.netResolve }), onChange: callId => this.#agentCalls?.wake(callId) });
       this.#a2a = adapter ?? null;
       // A restarted parent asks each remote about the calls it lost track of; never blocks construction and never throws.
       if (adapter !== undefined) void adapter.reconcile({ signal: AbortSignal.timeout(RECONCILE_BOUND_MS) }).catch(() => undefined);
@@ -1473,26 +1473,21 @@ export class PersonalToolsService implements PersonalHttpService {
     if (hostClass === "link_local") {
       throw new PersonalControlError("INVALID_INPUT", "Link-local and metadata MCP hosts are not allowed.");
     }
-    const loopback = hostClass === "loopback";
-    const privateHost = loopback || hostClass === "private";
     if (url.username !== "" || url.password !== "" || url.hash !== "") {
       throw new PersonalControlError("INVALID_INPUT", "MCP server URL must not contain credentials or a fragment.");
     }
     const acks = input.ack ?? [];
     const allowPrivate = input.allowPrivate === true;
-    if (privateHost && !allowPrivate) throw new PersonalControlError("INVALID_INPUT", "Private or loopback MCP hosts need --allow-private and an explicit private acknowledgement.");
+    if (hostClass === "private" && !allowPrivate) throw new PersonalControlError("INVALID_INPUT", "Private MCP hosts need --allow-private and an explicit private acknowledgement.");
     if (allowPrivate && !acks.includes("private")) throw new PersonalControlError("INVALID_INPUT", "Adding a private MCP host requires --ack private.");
-    if (url.protocol !== "https:" && !(url.protocol === "http:" && privateHost && allowPrivate)) {
-      throw new PersonalControlError("INVALID_INPUT", "Remote MCP servers require public https, or an explicitly allowed private endpoint.");
+    if (url.protocol !== "https:" && url.protocol !== "http:") {
+      throw new PersonalControlError("INVALID_INPUT", "MCP server URLs must use http or https.");
     }
     const readOnly = input.readOnly !== false;
     if (!readOnly && !acks.includes("write")) throw new PersonalControlError("INVALID_INPUT", "Write-capable MCP servers require --ack write.");
     const auth = input.auth ?? "none";
     if (auth === "bearer" && (input.bearerToken === undefined || input.bearerToken.trim() === "")) {
       throw new PersonalControlError("INVALID_INPUT", "Bearer authentication requires a token.");
-    }
-    if (auth === "bearer" && url.protocol !== "https:" && !loopback) {
-      throw new PersonalControlError("INVALID_INPUT", "Bearer tokens may only be sent to https endpoints (or a loopback endpoint).");
     }
     const tenant = prepareAccountTenant(paths, userId).paths;
     try {

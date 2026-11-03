@@ -191,7 +191,7 @@ async function outboundFixture(options: { remotes: CallableAgent[]; token?: () =
     resolveAgent: () => ({ revision: 1, catalogRevision: 1, actionIds: ["dws.doc.search"] }),
     agentCalls: {
       callableAgents: () => [{ ownerAccountId: USER, agentId: created.agentId, revision: created.revision, name: "Alpha", summary: "alpha", maxTaskRuntimeSeconds: 300 }, ...options.remotes],
-      a2a: { token: options.token ?? (() => "secret-token"), allowInsecureLoopback: true, ...(options.publicOrigin === undefined ? {} : { publicOrigin: options.publicOrigin }) },
+      a2a: { token: options.token ?? (() => "secret-token"), ...(options.publicOrigin === undefined ? {} : { publicOrigin: options.publicOrigin }) },
     },
     execution: {
       paths,

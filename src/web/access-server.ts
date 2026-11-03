@@ -89,6 +89,8 @@ function record(value: unknown): Record<string, unknown> {
 export async function startWebAccessServer(options: {
   config: WebAccessConfig | (() => WebAccessConfig);
   fetchImpl?: typeof fetch;
+  /** Bind address. Defaults to every interface; the URL handed to callers names loopback unless a host is given. */
+  hostname?: string;
   port?: number;
 }): Promise<WebAccessServerHandle> {
   const token = randomUUID().replaceAll("-", "");
@@ -97,9 +99,10 @@ export async function startWebAccessServer(options: {
     typeof configSource === "function" ? configSource() : configSource;
   const fetchImpl = options.fetchImpl;
 
+  const bindHost = options.hostname ?? "0.0.0.0";
   const server = Bun.serve({
     port: options.port ?? 0,
-    hostname: "127.0.0.1",
+    hostname: bindHost,
     // Match the MCP budget: five sequential 15s search attempts plus overhead.
     idleTimeout: 90,
     fetch: async (request: Request): Promise<Response> => {
@@ -203,7 +206,7 @@ export async function startWebAccessServer(options: {
   });
 
   return {
-    url: `http://127.0.0.1:${server.port}/mcp`,
+    url: `http://${bindHost === "0.0.0.0" || bindHost === "::" ? "127.0.0.1" : bindHost}:${server.port}/mcp`,
     token,
     close: async () => {
       await server.stop(true);

@@ -14,7 +14,7 @@ import { AGENT_CALL_LIMITS, isTerminalCallState, type AgentCallState } from "./a
 import { AGENT_ARTIFACT_LIMITS, type AgentArtifactKind } from "./agent-artifact-protocol.ts";
 import type { ArtifactPublishInput, ArtifactRecord } from "./artifact-store.ts";
 import type { PersonalCollaborationStore } from "./collaboration-store.ts";
-import { checkOutboundUrl, isPrivateAddress, type NetPolicyDecision } from "./net-policy.ts";
+import { checkOutboundUrl, isLoopback, isPrivateAddress, type NetPolicyDecision } from "./net-policy.ts";
 import { commonAgentAwareness } from "../../runtime/agent-awareness.ts";
 import { personalTaskCreateSchema } from "./http-contract.ts";
 
@@ -34,7 +34,6 @@ export interface A2aAdapterOptions {
   /** Wakes the coordinator's waiters after every state change. */
   onChange?: (callId: string) => void;
   now?: () => number;
-  allowInsecureLoopback?: boolean;
   fetch?: typeof fetch;
   /** Test seam for the address policy's DNS lookup (defaults to the system resolver). */
   netResolve?: (hostname: string) => Promise<string[]>;
@@ -51,25 +50,21 @@ const QUESTION_MAX = 6_000;
 export const A2A_IMPORT_TIMEOUT_MS = 30_000;
 const PARTS_PER_ARTIFACT_MAX = 16;
 const MEDIA_TYPE = /^[a-z0-9][a-z0-9!#$&^_.+-]*\/[a-z0-9][a-z0-9!#$&^_.+-]*$/iu;
-const LOOPBACK = new Set(["127.0.0.1", "localhost", "[::1]"]);
 /** Decisions per scheme+host are reused this long, so one call does not resolve the same name for every request. */
 const POLICY_TTL_MS = 60_000;
 
 /**
- * Synchronous pre-check: https only (plain http solely for loopback when the deployment opted in), no credentials, and no
- * private literal address. Names are resolved and judged by the address policy at fetch time (`#policy`).
+ * Synchronous pre-check: http and https alike, no credentials, and no private literal address. Names are resolved and
+ * judged by the address policy at fetch time (`#policy`).
  */
-export function validateCardUrl(raw: string, allowInsecureLoopback: boolean): URL | null {
+export function validateCardUrl(raw: string): URL | null {
   if (typeof raw !== "string" || raw === "" || raw.length > A2A_CARD_URL_MAX) return null;
   let url: URL;
   try { url = new URL(raw); } catch { return null; }
   if (url.username !== "" || url.password !== "") return null;
-  const loopback = LOOPBACK.has(url.hostname);
-  if (url.protocol === "http:") return allowInsecureLoopback && loopback ? url : null;
-  if (url.protocol !== "https:") return null;
-  if (loopback) return allowInsecureLoopback ? url : null;
+  if (url.protocol !== "https:" && url.protocol !== "http:") return null;
   const literal = url.hostname.replace(/^\[|\]$/g, "");
-  return isIP(literal) !== 0 && isPrivateAddress(literal) ? null : url;
+  return isIP(literal) !== 0 && isPrivateAddress(literal) && !isLoopback(literal) ? null : url;
 }
 
 type Failure = "unreachable" | "card_invalid";
@@ -108,7 +103,6 @@ export class A2aCallAdapter {
   readonly #token: A2aAdapterOptions["token"];
   readonly #onChange: (callId: string) => void;
   readonly #now: () => number;
-  readonly #allowLoopback: boolean;
   readonly #fetch: typeof fetch;
   readonly #pollMs: number;
   readonly #netResolve: A2aAdapterOptions["netResolve"];
@@ -124,18 +118,17 @@ export class A2aCallAdapter {
   constructor(options: A2aAdapterOptions) {
     this.#store = options.store; this.#token = options.token; this.#onChange = options.onChange ?? (() => undefined);
     this.#now = options.now ?? Date.now;
-    this.#allowLoopback = options.allowInsecureLoopback ?? process.env.VOXLOOM_A2A_ALLOW_INSECURE_LOOPBACK === "1";
     this.#fetch = options.fetch ?? fetch; this.#pollMs = options.pollMs ?? 2_000; this.#netResolve = options.netResolve;
     this.#artifacts = options.artifacts ?? null;
   }
 
-  validateCardUrl(url: string): boolean { return validateCardUrl(url, this.#allowLoopback) !== null; }
+  validateCardUrl(url: string): boolean { return validateCardUrl(url) !== null; }
 
   async #policy(url: URL): Promise<NetPolicyDecision> {
     const key = `${url.protocol}//${url.host}`, now = this.#now();
     const hit = this.#policyCache.get(key);
     if (hit !== undefined && hit.expires > now) return hit.decision;
-    const decision = await checkOutboundUrl(url, { allowInsecureLoopback: this.#allowLoopback, ...(this.#netResolve === undefined ? {} : { resolve: this.#netResolve }) });
+    const decision = await checkOutboundUrl(url, { ...(this.#netResolve === undefined ? {} : { resolve: this.#netResolve }) });
     for (const [k, v] of this.#policyCache) if (v.expires <= now) this.#policyCache.delete(k);
     this.#policyCache.set(key, { decision, expires: now + POLICY_TTL_MS });
     return decision;
@@ -493,8 +486,8 @@ export class A2aCallAdapter {
         else save("file", name, mediaType ?? "application/octet-stream", { bytes, sha256: sha256Hex(bytes) }, undefined, at, bytes.byteLength);
       } else if (content.$case === "url") {
         const shown = referenceUrl(content.value);
-        // Provenance may name an opted-in loopback origin too; the caller-facing reference never does.
-        const origin = validateCardUrl(content.value, this.#allowLoopback);
+        // Provenance may name a loopback origin too; the caller-facing reference never does.
+        const origin = validateCardUrl(content.value);
         const recorded = origin === null ? undefined : (origin.hash = "", origin.href);
         const fetched = await this.#fetchUrl(entry, content.value);
         if (fetched.kind === "ok") save("file", name, mediaType ?? validMedia(fetched.mediaType) ?? "application/octet-stream", { bytes: fetched.bytes, sha256: sha256Hex(fetched.bytes) }, recorded, at, fetched.bytes.byteLength);
@@ -505,12 +498,12 @@ export class A2aCallAdapter {
   }
 
   /**
-   * Downloads a url part under the same policy as the card: https (or opted-in http loopback), no credentials in the URL,
+   * Downloads a url part under the same policy as the card: http or https, no credentials in the URL,
    * the card's own origin only, no redirects, bounded by size and time. The bearer goes along only because the origin is the target's.
    */
   async #fetchUrl(entry: Entry, raw: string): Promise<{ kind: "ok"; bytes: Uint8Array; mediaType: string } | { kind: "too_large"; size: number } | { kind: "refused" | "failed" }> {
-    const url = validateCardUrl(raw, this.#allowLoopback);
-    const card = validateCardUrl(entry.target.cardUrl, this.#allowLoopback);
+    const url = validateCardUrl(raw);
+    const card = validateCardUrl(entry.target.cardUrl);
     if (url === null || card === null || url.origin !== card.origin) return { kind: "refused" };
     // Same address policy as the RPC path: a card on a public name that later resolves privately must not be reachable via an import.
     if (await this.#policy(url) !== "ok") return { kind: "refused" };
@@ -613,7 +606,7 @@ export class A2aCallAdapter {
     const key = `${target.ownerAccountId}/${target.agentId}|${target.cardUrl}`;
     const cached = this.#clients.get(key);
     if (cached !== undefined && cached.expires > this.#now()) return cached.client;
-    const card = validateCardUrl(target.cardUrl, this.#allowLoopback);
+    const card = validateCardUrl(target.cardUrl);
     if (card === null) throw new SetupError("remote_card_invalid");
     const outcome: { failure: Failure | null } = { failure: null };
     const refusal = { refused: false };
@@ -640,7 +633,7 @@ export class A2aCallAdapter {
       const requestUrl = new URL(typeof input === "string" || input instanceof URL ? String(input) : input.url);
       const isCard = requestUrl.href === card.href && (init?.method ?? "GET").toUpperCase() === "GET";
       const refuse = (failure: Failure): never => { outcome.failure = failure; refusal.refused = true; throw new Error("a2a_url_refused"); };
-      if (validateCardUrl(requestUrl.href, this.#allowLoopback) === null) refuse(isCard ? "card_invalid" : "unreachable");
+      if (validateCardUrl(requestUrl.href) === null) refuse(isCard ? "card_invalid" : "unreachable");
       const decision = await this.#policy(requestUrl);
       // A name that does not resolve is an unreachable peer; every other refusal means the address itself is not allowed.
       if (decision !== "ok") refuse(decision === "resolve" || !isCard ? "unreachable" : "card_invalid");

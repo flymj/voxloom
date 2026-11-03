@@ -45,8 +45,6 @@ export interface A2aInboundServerOptions {
   pollMs?: number;
   /** How often parked (INPUT_REQUIRED) tasks are checked for an answer or cancel made outside A2A (the Console). Default 2000 ms. */
   watchMs?: number;
-  /** Plain http to loopback for url file parts (tests, local peers). Default: VOXLOOM_A2A_ALLOW_INSECURE_LOOPBACK=1. */
-  allowInsecureLoopback?: boolean;
   /** Test seam for the url-part DNS check. */
   resolve?: (hostname: string) => Promise<string[]>;
 }
@@ -127,10 +125,10 @@ const refLabel = (raw: string): string => {
 interface FilePlan { name: string; ref: string; file: { mediaType: string; bytes: Uint8Array } | null }
 
 /** Downloads a url part under the outbound policy; null on any refusal or failure (callers show a fixed "not imported"). */
-async function fetchLimited(raw: string, partType: string, server: { allowInsecureLoopback: boolean; resolve?: (hostname: string) => Promise<string[]> }): Promise<{ bytes: Uint8Array; mediaType: string } | null> {
+async function fetchLimited(raw: string, partType: string, server: { resolve?: (hostname: string) => Promise<string[]> }): Promise<{ bytes: Uint8Array; mediaType: string } | null> {
   let url: URL;
   try { url = new URL(raw); } catch { return null; }
-  if (await checkOutboundUrl(url, { allowInsecureLoopback: server.allowInsecureLoopback, ...(server.resolve === undefined ? {} : { resolve: server.resolve }) }) !== "ok") return null;
+  if (await checkOutboundUrl(url, { ...(server.resolve === undefined ? {} : { resolve: server.resolve }) }) !== "ok") return null;
   try {
     // No Authorization or cookies, and no redirects: a 3xx would move the request past the address check above.
     const response = await fetch(url, { redirect: "manual", signal: AbortSignal.timeout(FETCH_TIMEOUT_MS), headers: { Accept: "*/*" } });
@@ -293,9 +291,9 @@ export class A2aInboundServer {
   }
 
   get closed(): boolean { return this.#closed; }
-  get fileFetch(): { allowInsecureLoopback: boolean; resolve?: (hostname: string) => Promise<string[]> } {
-    const { allowInsecureLoopback, resolve } = this.#options;
-    return { allowInsecureLoopback: allowInsecureLoopback ?? process.env.VOXLOOM_A2A_ALLOW_INSECURE_LOOPBACK === "1", ...(resolve === undefined ? {} : { resolve }) };
+  get fileFetch(): { resolve?: (hostname: string) => Promise<string[]> } {
+    const { resolve } = this.#options;
+    return { ...(resolve === undefined ? {} : { resolve }) };
   }
 
   /** Stops every follow loop (rows keep their watermark, so a later instance resumes them). */

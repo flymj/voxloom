@@ -82,12 +82,15 @@ test("operator: create, ack for write, update in place, list, delete; bearer is 
   expect(f.store().getMcpCredential("quotes")).toMatchObject({ accessToken: TOKEN });
   // flipping back to read-only needs no acknowledgement
   expect((await f.call("/mcp/servers/quotes", "PUT", body(up, { readOnly: true }))).status).toBe(200);
-  // Plain http is allowed only for an explicitly acknowledged private endpoint.
+  // Plain http is allowed for any host, private or public.
   const remoteHttp = await f.call("/mcp/servers/remote-http", "PUT", body(up, { url: "http://10.1.2.3/mcp", bearer: TOKEN }));
   expect(remoteHttp.status).toBe(201);
   expect(readSettings(f.paths).mcpServers.find(item => item.serverId === "remote-http")?.url).toBe("http://10.1.2.3/mcp");
   expect((await f.call("/mcp/servers/remote-http", "DELETE", {})).status).toBe(204);
-  expect((await f.call("/mcp/servers/public-http", "PUT", body(up, { url: "http://example.com/mcp" }))).status).toBe(400);
+  const publicHttp = await f.call("/mcp/servers/public-http", "PUT", body(up, { url: "http://example.com/mcp" }));
+  expect(publicHttp.status).toBe(201);
+  expect(readSettings(f.paths).mcpServers.find(item => item.serverId === "public-http")?.url).toBe("http://example.com/mcp");
+  expect((await f.call("/mcp/servers/public-http", "DELETE", {})).status).toBe(204);
   // A private endpoint is refused until the owner explicitly acknowledges it.
   const noAck = await f.callRaw("/mcp/servers/no-ack", "PUT", { label: "No ack", url: up.url, auth: { kind: "none" }, readOnly: true });
   expect(noAck.status).toBe(409);

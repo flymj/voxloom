@@ -91,14 +91,14 @@ test("the stdio bridge reports transport failure as a JSON-RPC error without lea
   expect(lines[1]).toMatchObject({ jsonrpc: "2.0", id: null, error: { code: -32700 } });
 });
 
-test("the bridge refuses a non-canonical or insecure remote address", async () => {
+test("the bridge refuses a non-canonical or non-http remote address", async () => {
   await expect(runStdioBridge({
     server: "http://example.com/voxloom", token: "vlu_mcp_secret",
     input: inputOf([]), output: () => undefined,
     fetchImpl: (async () => Response.json({})) as unknown as typeof fetch,
   })).rejects.toThrow();
   await expect(runStdioBridge({
-    server: "http://example.com", token: "vlu_mcp_secret",
+    server: "ftp://example.com", token: "vlu_mcp_secret",
     input: inputOf([]), output: () => undefined,
     fetchImpl: (async () => Response.json({})) as unknown as typeof fetch,
   })).rejects.toThrow();

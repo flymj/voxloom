@@ -16,14 +16,11 @@ export interface CliSession {
   secret: string;
 }
 
-const LOOPBACK = new Set(["127.0.0.1", "[::1]", "::1", "localhost"]);
-
 /** Origin form used as the credential key and as the Origin header: scheme + lowercase host + explicit port, no path. */
 export function canonicalOrigin(raw: string): string {
   let url: URL;
   try { url = new URL(raw.trim()); } catch { throw new Error(`--server 不是有效的地址：${raw}`); }
   if (url.protocol !== "http:" && url.protocol !== "https:") throw new Error("--server 只支持 http 或 https 地址");
-  if (url.protocol === "http:" && !LOOPBACK.has(url.hostname.toLowerCase())) throw new Error("非 loopback 地址只允许 https");
   return url.origin;
 }
 
