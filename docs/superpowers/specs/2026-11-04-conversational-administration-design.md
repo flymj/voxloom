@@ -82,7 +82,7 @@ job 视图：`jobId、name、state、percent、phases[]{key,label,state,done,tot
 
 ### 3.3 对话内入口 `voxloom_admin.*`
 
-- **执行器侧** `src/executor/admin-capability.ts`：provider `voxloom.admin`，namespace `voxloom_admin`，operations **由目录生成**（`surfaces` 含 `chat` 且 `scope === "account"` 的工具：name → description + inputSchema 原样）。结果是任意 JSON（≤ 64 KiB）；错误用控制面的稳定 `code` 透传为 `HostCapabilityError(code, message)`。绑定：`adminBindingForDispatch`，与 self / machines 等合并进同一个 `hostCapabilityBinding`。说明文本 `ADMIN_INSTRUCTION`（中文一句话：这些工具以你的使用者本人账号执行，先读「关于你自己」）。
+- **执行器侧** `src/executor/admin-capability.ts`：每个对话命名空间一个 provider（`voxloom.admin` / `voxloom_admin` 与 `voxloom.knowledge` / `voxloom_knowledge`，由目录的 `CHAT_NAMESPACES` 与工具 `domain` 划分），operations **由目录生成**（`surfaces` 含 `chat` 且 `scope === "account"` 的工具：name → description + inputSchema 原样）。结果是任意 JSON（≤ 64 KiB）；错误用控制面的稳定 `code` 透传为 `HostCapabilityError(code, message)`。绑定：`adminBindingForDispatch`，与 self / machines 等合并进同一个 `hostCapabilityBinding`。对话面按目录定义的命名空间拆分，因为 Runtime 限制单个 provider 最多 16 个 operation、单个 binding 最多 8 个 grant；两者在目录加载时（超限即抛错）和 `tests/personal-admin-runtime-registration.test.ts` 中都被强制检查。说明文本 `ADMIN_INSTRUCTION`（中文一句话：这些工具以你的使用者本人账号执行，先读「关于你自己」）。
 - **链路** `link-server.ts`：新方法 `admin.invoke`，params `{ runRef, name, args }`（args 为 JSON 对象，≤ 256 KiB），result `{ ok: true, payload } | { ok: false, code, message, details? }`，codes 固定为控制面错误码集合 + `admin_unavailable`、`admin_cancelled`、`admin_timed_out`。
 - **父进程端口** `src/accounts/personal-tools/admin-port.ts`：`createAdminPort({ tracked, request, ports })` 返回 `AdminExecutionPort.invoke(name, args, ctx)`：
   1. 资格（§3.5）不满足 → `admin_unavailable`（带固定 reason）。

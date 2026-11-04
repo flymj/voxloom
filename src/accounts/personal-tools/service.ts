@@ -101,7 +101,7 @@ import { createRehearsalActionDriver } from "./rehearsal-driver.ts";
 import { boundTraceDetail, RunTraceProjector, traceFailure, type TraceLevel, type TraceMasks, type TraceStepInput } from "../../trace/run-trace.ts";
 import { PersonalTraceStore, type TracePage } from "../../trace/trace-store.ts";
 import { MachineExecutionError, type MachineExecutionPort } from "../machine-protocol.ts";
-import { describeSelf, selfContextSection, selfOperationStatuses, type SelfContextInput } from "./self-context.ts";
+import { chatOperationName, describeSelf, selfContextSection, selfOperationStatuses, type SelfContextInput } from "./self-context.ts";
 import { adminRefusal, type AdminRefusal } from "./admin-protocol.ts";
 import { createAdminPort } from "./admin-port.ts";
 import { chatControlTools, type ControlPrincipal } from "../../control/catalog.ts";
@@ -981,7 +981,7 @@ export class PersonalToolsService implements PersonalHttpService {
     if (this.#updateAgent !== undefined) ops.add("update_config");
     if (this.#execution?.mcp !== undefined) for (const op of MCP_OPERATIONS) ops.add(op);
     if (this.#invokeAgentSkills !== undefined) for (const op of ["info", "list", "install", "enable"]) ops.add(`host_skills.${op}`);
-    if (this.#admin !== null) for (const tool of chatControlTools()) ops.add(`voxloom_admin.${tool.name}`);
+    if (this.#admin !== null) for (const tool of chatControlTools()) ops.add(chatOperationName(tool.name));
     if (tracked?.sharedPlugins != null) {
       ops.delete("update_config");
       for (const op of MCP_OPERATIONS) ops.delete(op);
@@ -3172,7 +3172,7 @@ export class PersonalToolsService implements PersonalHttpService {
             usable: () => this.#selfUsable(tracked),
             confirm: (agentId, change) => this.#proposeSelfChange(tracked, live(), "voxloom_admin.update_agent", change, agentId, accountId),
             receipt: facts => this.#note(tracked, "task.self_management", facts.outcome === "applied" ? "账号管理操作已执行" : facts.outcome === "refused" ? `账号管理操作未执行：${facts.code ?? "refused"}` : "账号管理变更等待你确认",
-              { operation: `voxloom_admin.${facts.tool}`, outcome: facts.outcome, ...(facts.code === undefined ? {} : { code: facts.code }), ...(facts.agentId === undefined ? {} : { agent_id: facts.agentId }), ...(facts.jobId === undefined ? {} : { job_id: facts.jobId }) },
+              { operation: chatOperationName(facts.tool), outcome: facts.outcome, ...(facts.code === undefined ? {} : { code: facts.code }), ...(facts.agentId === undefined ? {} : { agent_id: facts.agentId }), ...(facts.jobId === undefined ? {} : { job_id: facts.jobId }) },
               facts.outcome === "applied" ? "info" : "warn"),
           }) };
         })(),

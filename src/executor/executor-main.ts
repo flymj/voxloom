@@ -82,7 +82,7 @@ import { agentCallBindingForDispatch, createAgentCallCapabilityProvider, type Ag
 import { AGENT_CALL_INSTRUCTION } from "../accounts/personal-tools/agent-call-protocol.ts";
 import { createSelfCapabilityProvider, selfBindingForDispatch, SELF_INSTRUCTION, type SelfCapabilityRun } from "./self-capability.ts";
 import { invokeSelfThroughLink } from "./self-forward.ts";
-import { createAdminCapabilityProvider, adminBindingForDispatch, ADMIN_INSTRUCTION, type AdminCapabilityRun } from "./admin-capability.ts";
+import { createAdminCapabilityProviders, adminBindingForDispatch, ADMIN_INSTRUCTION, type AdminCapabilityRun } from "./admin-capability.ts";
 import { invokeAdminThroughLink } from "./admin-forward.ts";
 import { createMachineCapabilityProvider, machineBindingForDispatch, MACHINE_INSTRUCTION, type MachineCapabilityRun } from "./machine-capability.ts";
 import { setupExecutorNativeCli, type NativeCliRouteRequest } from "./native-cli-process.ts";
@@ -399,7 +399,7 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
       },
     });
 
-    const adminProvider = createAdminCapabilityProvider({
+    const adminProviders = createAdminCapabilityProviders({
       runForClientRequestId: id => byClient.get(id),
       invoke: async (runRef, name, args, context) => {
         if (channel === null || channel.isClosed) throw new LinkError("link_closed");
@@ -975,7 +975,7 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
       host = await bindRuntimeProxyEnvironment(relay, () => RuntimeHost.start({
         gitCredentialPolicy: true,
         paths, sessionStore, personalExecution: portProxy, generalPersonalTools: hook,
-        hostCapabilities: [machineProvider, selfProvider, adminProvider, agentCallProvider, agentArtifactProvider, loopProvider], hostRunControl: {control: loopRunControl, terminalTools: ["agent_loop.wait", "agent_loop.complete"]}, hostSkillManagement: skillsPort, hostProcessPath,
+        hostCapabilities: [machineProvider, selfProvider, ...adminProviders, agentCallProvider, agentArtifactProvider, loopProvider], hostRunControl: {control: loopRunControl, terminalTools: ["agent_loop.wait", "agent_loop.complete"]}, hostSkillManagement: skillsPort, hostProcessPath,
       }));
     } catch (error) { hostReady.reject(error); throw error; }
     hostReady.resolve(host);

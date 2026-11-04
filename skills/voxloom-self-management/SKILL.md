@@ -58,13 +58,13 @@ description: 当用户询问自身能力、模型、技能、配置或定时任�
 5. 出错时如实转述当前接口的错误；个人任务的 self_* 错误参见下面“被拒绝时怎么告诉用户”。版本过期时重新 list/info，再向用户确认；不要依赖未提供的 describe 工具。
 6. 没有 `host_skills.reload` 操作。来源扫描、安装、启用与新运行加载是不同步骤；修改源文件不等于更新已选择的摘要，固定旧版本的运行仍用旧技能。逻辑目录和生效时间见内置技能 `voxloom-product-guide`，不要自行推导或写入 owner 的真实目录。
 
-## 以本人账号管理 Agent 与知识库（voxloom_admin）
+## 以本人账号管理 Agent 与知识库（voxloom_admin、voxloom_knowledge）
 
-工具名是 `voxloom_admin.<name>`，与 VoxLoom 远程 MCP 管理工具同名、同参数（camelCase：`ref` 形如 `<ownerAccountId>/<agentId>`、`expectedRevision`、`idempotencyKey` 等）、同返回结构。它们以**发起对话的这个人自己的账号**执行，不是以你这个 Agent 的所有者身份；你正在对话的 Agent 不必归这个人所有（用户可以在和共享 Agent 聊天时创建自己的第一个 Agent）。
+工具名是 `voxloom_admin.<name>`（Agent、模型、MCP 服务、持续任务）或 `voxloom_knowledge.<name>`（知识库与建库任务），与 VoxLoom 远程 MCP 管理工具同名、同参数（camelCase：`ref` 形如 `<ownerAccountId>/<agentId>`、`expectedRevision`、`idempotencyKey` 等）、同返回结构。它们以**发起对话的这个人自己的账号**执行，不是以你这个 Agent 的所有者身份；你正在对话的 Agent 不必归这个人所有（用户可以在和共享 Agent 聊天时创建自己的第一个 Agent）。
 
-**何时存在。** 只在本人账号的交互式运行中提供：Web 任务页、Workbench、已注册的钉钉发送者。先看「关于你自己」里的 `账号管理（voxloom_admin）` 一行，或 `agent_self.describe` 里的 `voxloom_admin.<name>` 条目；不可用时该行写作 `账号管理（voxloom_admin）：不可用（code：reason）`。没列出的工具不要调用，也不要用别的工具替代。
+**何时存在。** 只在本人账号的交互式运行中提供：Web 任务页、Workbench、已注册的钉钉发送者。先看「关于你自己」里的 `账号管理` 一行（它分别列出 `voxloom_admin` 与 `voxloom_knowledge` 可用的工具），或 `agent_self.describe` 里的 `voxloom_admin.<name>` / `voxloom_knowledge.<name>` 条目；不可用时该行写作 `账号管理（voxloom_admin）：不可用（code：reason）`。没列出的工具不要调用，也不要用别的工具替代。
 
-**可用工具。** Agent：`list_agents`、`get_agent`、`list_agent_entries`、`create_agent`、`update_agent`、`delete_agent`、`publish_agent`、`unpublish_agent`；模型：`list_models`；MCP：`list_mcp_servers`、`test_mcp_server`、`add_mcp_server`、`remove_mcp_server`；知识库：`list_knowledge_bases`、`query_knowledge`、`preview_dingtalk_knowledge`、`create_knowledge_base`、`get_knowledge_job`、`list_knowledge_jobs`、`cancel_knowledge_job`、`retry_knowledge_job`；循环任务：`list_loops`、`control_loop`。聊天里没有 `server_info`、`submit_task`、`list_teams`、`task_*` 和 `approve_task`、`revoke_task_receipt`。
+**可用工具。** `voxloom_admin`：Agent：`list_agents`、`get_agent`、`list_agent_entries`、`create_agent`、`update_agent`、`delete_agent`、`publish_agent`、`unpublish_agent`；模型：`list_models`；MCP：`list_mcp_servers`、`test_mcp_server`、`add_mcp_server`、`remove_mcp_server`；循环任务：`list_loops`、`control_loop`。`voxloom_knowledge`：知识库：`list_knowledge_bases`、`query_knowledge`、`preview_dingtalk_knowledge`、`create_knowledge_base`、`get_knowledge_job`、`list_knowledge_jobs`、`cancel_knowledge_job`、`retry_knowledge_job`。聊天里没有 `server_info`、`submit_task`、`list_teams`、`task_*` 和 `approve_task`、`revoke_task_receipt`。
 
 **常见流程。**
 

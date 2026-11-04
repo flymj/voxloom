@@ -5,6 +5,7 @@ import type { PluginAwareness } from "../../skills/plugin-skills.ts";
  */
 import type { SelfDescribeResult, SelfErrorCode } from "./self-protocol.ts";
 import type { ConnectedAccountAwareness } from "./account-awareness.ts";
+import { CHAT_NAMESPACES, chatNamespaceOf } from "../../control/catalog.ts";
 import { adminRefusalCode, type AdminRefusal } from "./admin-protocol.ts";
 import { DINGTALK_MESSAGE_OPERATIONS } from './dingtalk-message-protocol.ts';
 
@@ -23,7 +24,9 @@ export const IMPLEMENTED_SELF_OPERATIONS: ReadonlySet<string> = new Set(["descri
 const CONFIG_WRITES = new Set(["update_config", "host_skills.install", "host_skills.enable"]);
 const OWNER_ONLY = new Set(["update_config", "mcp_list", "mcp_tools", "host_skills.info", "host_skills.list", "host_skills.install", "host_skills.enable"]);
 
-export const ADMIN_PREFIX = "voxloom_admin.";
+/** Chat control operations are `<namespace>.<tool>`; the namespaces come from the control catalog. */
+export const chatOperationName = (tool: string): string => `${chatNamespaceOf(tool) ?? CHAT_NAMESPACES[0].namespace}.${tool}`;
+export const isChatAdminOperation = (op: string): boolean => CHAT_NAMESPACES.some(group => op.startsWith(`${group.namespace}.`));
 
 export function selfOperationStatuses(input: {
   owned: boolean; sourceProvider: SelfSourceProvider; implemented?: ReadonlySet<string>;
@@ -32,7 +35,7 @@ export function selfOperationStatuses(input: {
 }): SelfOperationStatus[] {
   const implemented = input.implemented ?? IMPLEMENTED_SELF_OPERATIONS;
   const admin = input.admin === undefined ? [] : input.admin.tools.map((tool): SelfOperationStatus => {
-    const op = `${ADMIN_PREFIX}${tool}`;
+    const op = chatOperationName(tool);
     const refusal = input.admin!.refusal;
     return refusal !== null ? { op, available: false, code: adminRefusalCode(refusal) }
       : implemented.has(op) ? { op, available: true, code: null } : { op, available: false, code: "admin_unavailable" };
@@ -141,8 +144,8 @@ export function selfContextSection(input: SelfContextInput): string {
     ? "由你的使用者拥有"
     : `共享 Agent（所有者：${input.ownerDisplayName ?? "未知"}），你不能修改它的配置`;
   const skills = [...input.skillNames];
-  const generic = input.operations.filter(row => !row.op.startsWith(ADMIN_PREFIX));
-  const adminRows = input.operations.filter(row => row.op.startsWith(ADMIN_PREFIX));
+  const generic = input.operations.filter(row => !isChatAdminOperation(row.op));
+  const adminRows = input.operations.filter(row => isChatAdminOperation(row.op));
   const adminUnavailable = adminRows.find(row => !row.available);
   const available = generic.filter(row => row.available).map(row => row.op);
   const unavailable = generic.filter(row => !row.available)
@@ -162,7 +165,7 @@ export function selfContextSection(input: SelfContextInput): string {
     ...(input.sourceProvider === "dingtalk" && input.scheduleInitiatorAvailable === true ? ["- initiator（当前消息发起人的钉钉私聊）：仅在用户明确要求私发时选择 destination=initiator；宿主已核实收件人，无需询问或填写 userId。结果只由当前通道机器人私发，不回群、不切换个人帐号；默认仍是原会话。"] : []),
     `- 可用的自我管理操作：${available.join("、") || "无"}。不可用：${unavailable.join("；") || "无"}。`,
     ...(adminRows.length === 0 ? [] : [adminUnavailable === undefined
-      ? `- 账号管理（voxloom_admin，以你的使用者本人账号执行）：可用 ${adminRows.map(row => row.op.slice(ADMIN_PREFIX.length)).join("、")}。用于列出、创建、修改、启停、删除本人账号的 Agent，用钉钉文档链接创建知识库并查看进度，管理 MCP 服务和持续任务；新增知识库、挂载 MCP、换模型等扩大能力的修改会返回 awaiting_user_approval，由本人确认后生效。`
+      ? `- 账号管理（以你的使用者本人账号执行）：${CHAT_NAMESPACES.map(group => ({ group, names: adminRows.filter(row => row.op.startsWith(`${group.namespace}.`)).map(row => row.op.slice(group.namespace.length + 1)) })).filter(entry => entry.names.length > 0).map(entry => `${entry.group.namespace} 可用 ${entry.names.join("、")}`).join("；")}。用于列出、创建、修改、启停、删除本人账号的 Agent，用钉钉文档链接创建知识库并查看进度，管理 MCP 服务和持续任务；新增知识库、挂载 MCP、换模型等扩大能力的修改会返回 awaiting_user_approval，由本人确认后生效。`
       : `- 账号管理（voxloom_admin）：不可用（${adminUnavailable.code ?? "admin_unavailable"}：${REASONS[adminUnavailable.code ?? "admin_unavailable"] ?? "不可用"}）。`]),
     ...(input.sourceProvider === "routine" && input.scheduleId !== undefined ? [`- 本次运行由定时任务 ${input.scheduleId} 触发；定时触发的运行不能修改自己或管理定时任务。`] : []),
     ...(input.sourceProvider === "a2a" ? ["- 本次运行由外部 A2A 调用方发起；结果经 A2A 返回给外部调用方。"] : []),
