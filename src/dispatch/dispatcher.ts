@@ -1491,10 +1491,12 @@ export class Dispatcher {
       // M4: group-memory retrieval is searched on its own and frozen per
       // submission (MEMORY_RETRIEVAL); the knowledge section is static only.
       let memoryRetrievalIds: string[] = [];
-      if (memoryStore !== undefined && roomPrompt === null && (personalStore !== undefined || featureEnabled("group-memory")) && isKnowledgeQuestion(event.text)) {
+      // P1-3: the owner's personal store retrieves every turn (small budget unless the message is a knowledge question); group stays question-gated.
+      const retrievalMode = personalStore !== undefined && !isKnowledgeQuestion(event.text) ? "small" as const : "large" as const;
+      if (memoryStore !== undefined && roomPrompt === null && (personalStore !== undefined || featureEnabled("group-memory")) && (personalStore !== undefined || isKnowledgeQuestion(event.text))) {
         try {
           memoryRetrievalIds = new KnowledgeRetriever(memoryStore, { sources: "dynamic" })
-            .search(event.text, { inboxId: inbox.inboxId, trace: false }).hits.map((hit) => hit.segmentId);
+            .search(event.text, { inboxId: inbox.inboxId, trace: false, mode: retrievalMode }).hits.map((hit) => hit.segmentId);
         } catch {
           memoryRetrievalIds = [];
         }
@@ -1633,6 +1635,7 @@ export class Dispatcher {
                 now,
                 // Direct chat with the owner's personal store: the only dispatcher path that may inject sensitive entries.
                 allowSensitive: personalStore !== undefined,
+                retrievalMode,
               }))
               : null,
           };

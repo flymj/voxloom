@@ -5,7 +5,7 @@ import type {
   WorkspaceStore,
 } from "../workspaces/workspace-store.ts";
 import { featureEnabled } from "../config/features.ts";
-import { tokenize } from "./tokenizer.ts";
+import { queryTerms } from "./tokenizer.ts";
 
 export interface KnowledgeRetrieverOptions {
   maxResults?: number;
@@ -22,6 +22,24 @@ export interface KnowledgeRetrieverOptions {
    * (default off).
    */
   unconfirmed?: "exclude" | "include";
+}
+
+/** P1-3: every-turn retrieval budget. */
+export type RetrievalMode = "small" | "large";
+export const SMALL_RETRIEVAL_MAX_ENTRIES = 3;
+/** Rendered budget 1200 characters; each rendered line adds a two-character "- " prefix. */
+export const SMALL_RETRIEVAL_CHAR_BUDGET = 1_200 - 2 * SMALL_RETRIEVAL_MAX_ENTRIES;
+const RECENCY_HALF_SCALE_MS = 90 * 24 * 60 * 60 * 1_000;
+
+/** Personal-store recency / use / confidence terms added to the IDF sum (design 2026-11-04 §4). */
+export function personalRankBonus(row: {
+  createdAt?: number | null; activatedAt?: number | null; lastUsedAt?: number | null; useCount?: number; confidence?: number | null;
+}, now: number): number {
+  const reference = row.lastUsedAt ?? row.activatedAt ?? row.createdAt ?? now;
+  const ageMs = Math.max(0, now - reference);
+  return 0.5 * Math.exp(-ageMs / RECENCY_HALF_SCALE_MS)
+    + 0.3 * Math.log(1 + Math.max(0, row.useCount ?? 0))
+    + 0.3 * (row.confidence ?? 0.5);
 }
 
 /** Plan "注入契约": observation and legacy_auto entries rank below confirmed ones. */
@@ -86,12 +104,16 @@ export class KnowledgeRetriever {
    * `trace: false` skips the knowledge_queries row: the group-memory search
    * of a foreground run is recorded precisely by memory_injections instead.
    */
-  search(query: string, context: { inboxId?: string; trace?: boolean } = {}): KnowledgeSearchResult {
+  search(query: string, context: { inboxId?: string; trace?: boolean; mode?: RetrievalMode } = {}): KnowledgeSearchResult {
+    const small = context.mode === "small";
+    const maxResults = small ? Math.min(this.#maxResults, SMALL_RETRIEVAL_MAX_ENTRIES) : this.#maxResults;
+    const evidenceCharacters = small ? Math.min(this.#evidenceCharacters, SMALL_RETRIEVAL_CHAR_BUDGET) : this.#evidenceCharacters;
+    const personal = this.#store.memoryScopeKind() === "personal";
     const normalized = query.normalize("NFKC").trim();
     if (normalized === "" || normalized.length > 64_000) {
       throw new Error("knowledge query is invalid");
     }
-    const terms = tokenize(normalized);
+    const terms = queryTerms(normalized);
     const now = this.#now();
     if (!Number.isSafeInteger(now) || now < 0) throw new Error("knowledge clock is invalid");
     // Expired or non-active memory entries are filtered at read time (G1 (a)).
@@ -104,11 +126,20 @@ export class KnowledgeRetriever {
       if ((this.#sources === "static" && dynamic) || (this.#sources === "dynamic" && !dynamic)) continue;
       const unconfirmed = dynamic && (row.memoryTier === "observation" || row.memoryTier === "legacy_auto");
       if (unconfirmed && !includeUnconfirmed) continue;
+      // Episodes (what happened in one run) are too noisy for the small every-turn budget.
+      if (small && dynamic && row.factType === "episode") continue;
       const key = `${row.bundleId}\0${row.segmentId}`;
       const current = grouped.get(key) ?? { candidate: row, score: 0 };
       const weight = unconfirmed ? UNCONFIRMED_MEMORY_WEIGHT : 1;
       current.score += (Math.log((documentCount + 1) / (row.documentFrequency + 1)) + 1) * weight;
       grouped.set(key, current);
+    }
+    // TODO(vector): KnowLoom vector recall as a second retrieval path (not wired, design §4)
+    // Merge point: a vector path would add its scored candidates to `grouped` here, before ranking.
+    if (personal) {
+      for (const item of grouped.values()) {
+        if (item.candidate.segmentSet === "dynamic") item.score += personalRankBonus(item.candidate, now);
+      }
     }
     const ranked = [...grouped.values()].sort(
       (left, right) =>
@@ -118,10 +149,10 @@ export class KnowledgeRetriever {
         left.candidate.bundleId.localeCompare(right.candidate.bundleId),
     );
     const perDocument = new Map<string, number>();
-    let remaining = this.#evidenceCharacters;
+    let remaining = evidenceCharacters;
     const hits: KnowledgeHit[] = [];
     for (const item of ranked) {
-      if (hits.length >= this.#maxResults || remaining < 1) break;
+      if (hits.length >= maxResults || remaining < 1) break;
       const documentKey = `${item.candidate.bundleId}\0${item.candidate.docId}`;
       const used = perDocument.get(documentKey) ?? 0;
       if (used >= this.#maxPerDocument) continue;

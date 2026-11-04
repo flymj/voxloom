@@ -1,3 +1,9 @@
+import { HAN_STOP_TOKENS, SEARCH_STOP_WORDS, inflectionStem, lexicalIndexTokens, lexicalQueryTokens } from "../../node_modules/@aerie/agent-core/src/lexical-search.ts";
+import { ZH_LEXICON, ZH_LEXICON_MAX_LENGTH } from "./zh-lexicon.ts";
+
+/** Marker of the dynamic_terms shape; bump when indexTerms/queryTerms change so stores rebuild lazily. */
+export const TERMS_VERSION = "lex2";
+
 const CJK = /^\p{Script=Han}+$/u;
 const TOKEN = /\p{Script=Han}+|[\p{L}\p{N}_]+/gu;
 const CAMEL_PART = /[A-Z]+(?=[A-Z][a-z]|\d|$)|[A-Z]?[a-z]+|\d+/g;
@@ -30,4 +36,58 @@ export function tokenize(input: string): string[] {
     }
   }
   return [...terms].filter((term) => term !== "").sort();
+}
+
+const HAN_RUN = /\p{Script=Han}+/gu;
+
+/** Whole-word hits of the zh lexicon inside every Han run (longest word 6 characters). */
+function lexiconTerms(input: string): string[] {
+  const hits: string[] = [];
+  for (const run of input.match(HAN_RUN) ?? []) {
+    const characters = [...run];
+    for (let start = 0; start < characters.length; start += 1) {
+      for (let length = 2; length <= ZH_LEXICON_MAX_LENGTH && start + length <= characters.length; length += 1) {
+        const word = characters.slice(start, start + length).join("");
+        if (ZH_LEXICON.has(word)) hits.push(word);
+      }
+    }
+  }
+  return hits;
+}
+
+function latinTerms(input: string): string[] {
+  return tokenize(input).filter((term) => !CJK.test(term));
+}
+
+/**
+ * Terms stored for a memory entry: identifier/Latin terms and their inflection stems, Runtime Han bigrams
+ * (stop bigrams included, the stop list belongs to the query side) and zh lexicon words. No single Han characters.
+ */
+export function indexTerms(input: string): string[] {
+  const normalized = input.normalize("NFKC");
+  const terms = new Set<string>();
+  for (const term of latinTerms(normalized)) {
+    terms.add(term);
+    terms.add(inflectionStem(term));
+  }
+  for (const term of lexicalIndexTokens(normalized)) terms.add(term);
+  for (const term of lexiconTerms(normalized.toLowerCase())) terms.add(term);
+  return [...terms].filter((term) => [...term].length >= 2).sort();
+}
+
+/**
+ * Terms searched for a query: identifier/Latin terms without stop words (raw and stemmed), Runtime query tokens
+ * (Han bigrams without stop bigrams) and zh lexicon words. Single characters of any script are dropped.
+ */
+export function queryTerms(input: string): string[] {
+  const normalized = input.normalize("NFKC");
+  const terms = new Set<string>();
+  for (const term of latinTerms(normalized)) {
+    if (term.length < 2 || SEARCH_STOP_WORDS.has(term) || SEARCH_STOP_WORDS.has(inflectionStem(term))) continue;
+    terms.add(term);
+    terms.add(inflectionStem(term));
+  }
+  for (const term of lexicalQueryTokens(normalized)) terms.add(term);
+  for (const term of lexiconTerms(normalized.toLowerCase())) if (!HAN_STOP_TOKENS.has(term)) terms.add(term);
+  return [...terms].filter((term) => term.length >= 2).sort();
 }

@@ -32,7 +32,11 @@ const stepSchema = z.discriminatedUnion("op", [
   z.object({ op: z.literal("advance"), hours: z.number().positive() }),
   z.object({ op: z.literal("plan"), query: z.string(), present: z.array(z.string()).default([]), absent: z.array(z.string()).default([]),
     /** Planner channels expected to be non-empty / empty, e.g. {"outcome": true}. */
-    channels: z.record(z.string(), z.boolean()).default({}) }),
+    channels: z.record(z.string(), z.boolean()).default({}),
+    /** Needles that must appear in this order in the injected text (ranking assertion). */
+    order: z.array(z.string()).default([]),
+    /** P1-5: sensitive entries are injected only in the owner's own private run (default true); false models any other channel. */
+    ownDm: z.boolean().default(true) }),
   /** A group-governed workspace plans with its own rows only: nothing of the personal store can appear. */
   z.object({ op: z.literal("group_plan"), query: z.string(), absent: z.array(z.string()) }),
   z.object({ op: z.literal("recall_absent"), query: z.string(), text: z.string() }),
@@ -75,15 +79,14 @@ export function replayPersonal(fixture: PersonalFixture): PersonalReplay {
     };
     let runs = 0;
     const injectedTexts: string[] = [];
-    const plan = (target: WorkspaceStore, query: string, accountId: string): string => {
+    const plan = (target: WorkspaceStore, query: string, accountId: string, ownDm: boolean): string => {
       const memory = target.memory();
-      let retrieval: MemoryEntry[] = [];
-      if (isKnowledgeQuestion(query)) {
-        retrieval = new KnowledgeRetriever(target, { sources: "dynamic", now: () => clock }).search(query, { trace: false }).hits
-          .map(hit => memory.get(hit.docId)).filter((item): item is MemoryEntry => item !== null);
-      }
+      // P1-3: a personal run retrieves every turn; a knowledge question widens the small budget.
+      const retrievalMode = isKnowledgeQuestion(query) ? "large" : "small";
+      const retrieval = new KnowledgeRetriever(target, { sources: "dynamic", now: () => clock }).search(query, { trace: false, mode: retrievalMode }).hits
+        .map(hit => memory.get(hit.docId)).filter((item): item is MemoryEntry => item !== null);
       const outcomes = new OutcomeMemory(target).activeFailures(clock);
-      const planned = planForegroundMemory({ entries: memory.listVisible(clock, ["active"]), retrieval, outcomes, senderId: accountId, now: clock });
+      const planned = planForegroundMemory({ entries: memory.listVisible(clock, ["active"]), retrieval, outcomes, senderId: accountId, now: clock, allowSensitive: ownDm, retrievalMode });
       const port = new ForegroundMemoryInjection(target.memoryInjections(), planned);
       runs += 1;
       const inbox = `eval-${fixture.id}-${runs}`;
@@ -139,17 +142,23 @@ export function replayPersonal(fixture: PersonalFixture): PersonalReplay {
         }
         case "advance": clock += step.hours * 3_600_000; break;
         case "plan": {
-          const text = plan(store, step.query, ACCOUNT);
+          const text = plan(store, step.query, ACCOUNT, step.ownDm);
           injectedTexts.push(text);
           for (const needle of step.present) if (!text.includes(needle)) throw new Error(`${fixture.id}: planned memory lacks "${needle}"\n${text}`);
           for (const needle of step.absent) if (text.includes(needle)) throw new Error(`${fixture.id}: planned memory unexpectedly has "${needle}"`);
+          let from = 0;
+          for (const needle of step.order) {
+            const at = text.indexOf(needle, from);
+            if (at < 0) throw new Error(`${fixture.id}: "${needle}" is missing or out of order\n${text}`);
+            from = at + needle.length;
+          }
           for (const [channel, expected] of Object.entries(step.channels)) {
             if (lastChannels.has(channel) !== expected) throw new Error(`${fixture.id}: channel ${channel} expected ${expected}`);
           }
           break;
         }
         case "group_plan": {
-          const text = plan(group, step.query, ACCOUNT);
+          const text = plan(group, step.query, ACCOUNT, false);
           for (const needle of step.absent) if (text.includes(needle)) throw new Error(`${fixture.id}: group plan leaked "${needle}"`);
           break;
         }

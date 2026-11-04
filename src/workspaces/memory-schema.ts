@@ -1,6 +1,7 @@
 import type { Database } from "bun:sqlite";
 
 import { memoryDigest, termsSignature } from "../knowledge/memory-tombstones.ts";
+import { TERMS_VERSION, indexTerms } from "../knowledge/tokenizer.ts";
 
 /**
  * Group memory M2 (plan 2.10.2, M2-a) workspace schema. Idempotent: every
@@ -507,10 +508,32 @@ export function ensureMemorySchema(db: Database, now: number): void {
   if (tableExists(db, "dynamic_candidates")) {
     db.exec("CREATE INDEX IF NOT EXISTS idx_dynamic_candidate_statement ON dynamic_candidates(statement_digest) WHERE status<>'forgotten' AND statement_digest IS NOT NULL");
   }
+  rebuildDynamicTermsIfStale(db);
 }
 
 export function readMigrationAudit(db: Database): MemoryMigrationAudit | null {
   const row = db.query(`SELECT detail_json FROM memory_audit_events WHERE action='migration.workspace_v21'
     ORDER BY sequence DESC LIMIT 1`).get() as { detail_json: string } | null;
   return row === null ? null : JSON.parse(row.detail_json) as MemoryMigrationAudit;
+}
+
+/**
+ * P1-3: dynamic_terms follow the tokenizer. A marker in memory_meta records the shape that was indexed; when it differs from
+ * TERMS_VERSION the terms of every active row are rebuilt once (the caller's transaction makes it atomic). Other statuses get
+ * their terms when they are activated.
+ */
+function rebuildDynamicTermsIfStale(db: Database): void {
+  if (!tableExists(db, "dynamic_candidates") || !tableExists(db, "dynamic_terms")) return;
+  db.exec("CREATE TABLE IF NOT EXISTS memory_meta(key TEXT PRIMARY KEY, value TEXT NOT NULL)");
+  const current = db.query("SELECT value FROM memory_meta WHERE key='terms_version'").get() as { value: string } | null;
+  if (current?.value === TERMS_VERSION) return;
+  const rows = db.query("SELECT candidate_id,title,content FROM dynamic_candidates WHERE status='active'")
+    .all() as Array<{ candidate_id: string; title: string; content: string }>;
+  const remove = db.query("DELETE FROM dynamic_terms WHERE candidate_id=?");
+  const insert = db.query("INSERT OR IGNORE INTO dynamic_terms(candidate_id,term) VALUES(?,?)");
+  for (const row of rows) {
+    remove.run(row.candidate_id);
+    for (const term of indexTerms(`${row.title}\n${row.content}`)) insert.run(row.candidate_id, term);
+  }
+  db.query("INSERT INTO memory_meta(key,value) VALUES('terms_version',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(TERMS_VERSION);
 }

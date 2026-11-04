@@ -1,0 +1,7 @@
+{ "id": "PMEM-14", "title": "同等相关时较新的事实排在前面", "line": "personal", "pending": [],
+  "steps": [
+    { "op": "observe", "text": "部署脚本旧版本由小组使用 oldrunner 发布到测试环境，周四冻结。" },
+    { "op": "advance", "hours": 1440 },
+    { "op": "observe", "text": "最近上线流程调整：晚间自动灰度，部署脚本换成 newrunner，目标测试环境。" },
+    { "op": "plan", "query": "把部署脚本再跑一遍", "order": ["newrunner", "oldrunner"] }
+  ] }
