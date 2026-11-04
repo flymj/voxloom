@@ -60,7 +60,9 @@ test('the instance page can still search and add a group while the listener hold
       const added=await host.instanceHttp.selectGroups(owner,twin.id,[(await host.instanceHttp.search(owner,twin.id,'Other')).candidates[0]!.id]);
       expect(added.map(group=>group.name)).toEqual(['Other']);
       const separate=createManagedDwsContractHost(control);
-      try {expect(await separate.probe(identity,new AbortController().signal)).toBe(false);}
+      // A one-shot health probe still shares DWS with the resident stream; only a second stream
+      // or an operation claim stays exclusive.
+      try {expect(await separate.probe(identity,new AbortController().signal)).toBe(true);}
       finally {await separate.host.shutdown();}
     } finally {control.releaseTwinStream(slots);}
   } finally {await host.stop();host.close();control.close();removeAccountTestRoot(root);}

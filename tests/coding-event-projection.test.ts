@@ -17,7 +17,7 @@ import {
   type LogicalCodingTask,
 } from "../src/coding/task-attempt-model.ts";
 import { canonicalDigest, sha256Text } from "../src/coding/canonical-digest.ts";
-import { WorkspaceStore } from "../src/workspaces/workspace-store.ts";
+import { WORKSPACE_SCHEMA_VERSION, WorkspaceStore } from "../src/workspaces/workspace-store.ts";
 import { IntakeDecisionCommandService } from "../src/intake/intake-events.ts";
 import { repairProjectionOnlyCodingContinuations } from "../src/coding/coding-event-repair.ts";
 import { CodingCommandService } from "../src/coding/coding-command-service.ts";
@@ -219,7 +219,7 @@ describe("coding event projection", () => {
   test("rebuilds a completed task and preserves delivered acknowledgement state", async () => {
     const { codingEventProjector, verifyCodingProjection } = await loadProjection();
     const store = openStore();
-    expect(store.identity().schemaVersion).toBe(27); // current workspace version (Codex fix D1)
+    expect(store.identity().schemaVersion).toBe(WORKSPACE_SCHEMA_VERSION);
     const value = fixture(store.identity().installationId);
     const events = store.domainEvents();
     const acceptance = {
