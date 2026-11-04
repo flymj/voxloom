@@ -296,6 +296,18 @@ describe("SelfApprovals", () => {
     expect(store.list(A, "r")[0]).toMatchObject({ state: "expired" });
     expect(store.hasPending("r")).toBe(false);
   });
+  test("ownerOf names the account whose Agent the approval writes, for the decider's own task only", () => {
+    const store = new SelfApprovals();
+    // voxloom_admin: the chat principal A manages its own Agent while talking to B's shared Agent.
+    const view = store.create({ userId: A, requestId: "r", ownerAccountId: A, agentId: "mine", change });
+    expect(store.ownerOf(A, "r", view.approvalId)).toBe(A);
+    expect(store.ownerOf(B, "r", view.approvalId)).toBeNull();
+    expect(store.ownerOf(A, "other", view.approvalId)).toBeNull();
+    expect(store.ownerOf(A, "r", "missing")).toBeNull();
+    // agent_self on a shared Agent: the record carries the Agent's owner, so a non-owner decider is refused upstream.
+    const shared = store.create({ userId: A, requestId: "r2", ownerAccountId: B, agentId: "theirs", change });
+    expect(store.ownerOf(A, "r2", shared.approvalId)).toBe(B);
+  });
   test("rendering is bounded and strips control characters", () => {
     const [item] = renderChangeItems([{ key: "instructions", field: "instructions", tier: "direct", before: "x\u0007y", after: "z".repeat(5_000) }]);
     expect(item!.before).toBe("x y");

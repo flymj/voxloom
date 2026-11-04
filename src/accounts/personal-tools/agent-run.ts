@@ -1,3 +1,4 @@
+import type { AdminRefusal } from "./admin-protocol.ts";
 import { publicConversationInstruction } from "./channel-public-context.ts";
 /**
  * Builds the single general Runtime run of a personal task from the owner's pinned Agent definition.
@@ -122,6 +123,9 @@ export interface PersonalSelfOptions {
   scheduleInitiatorAvailable?: boolean;
   /** Operations this deployment can perform; defaults to everything the code implements. */
   implementedOperations?: ReadonlySet<string>;
+  /** voxloom_admin: the chat control tools and why this run may not use them (null: it may). Absent: no admin rows. */
+  adminRefusal?: AdminRefusal | null;
+  adminTools?: readonly string[];
 }
 
 export interface PersonalAgentRun {
@@ -260,7 +264,8 @@ export function buildPersonalAgentRun(options: {
       ...(options.self.scheduleConversationKind === undefined ? {} : { scheduleConversationKind: options.self.scheduleConversationKind }),
       ...(options.self.scheduleInitiatorAvailable === undefined ? {} : { scheduleInitiatorAvailable: options.self.scheduleInitiatorAvailable }),
       ...(options.self.scheduleConversationReason === undefined ? {} : { scheduleConversationReason: options.self.scheduleConversationReason }),
-      operations: selfOperationStatuses({ owned, sourceProvider, ...(options.self.implementedOperations === undefined ? {} : { implemented: options.self.implementedOperations }) }),
+      operations: selfOperationStatuses({ owned, sourceProvider, ...(options.self.implementedOperations === undefined ? {} : { implemented: options.self.implementedOperations }),
+        ...(options.self.adminTools === undefined ? {} : { admin: { refusal: options.self.adminRefusal ?? null, tools: options.self.adminTools } }) }),
     };
   }
   // R11: the Runtime capability comes from the workspace alone: write needs a read_write directory (and a verified executor).

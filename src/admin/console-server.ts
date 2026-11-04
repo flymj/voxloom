@@ -156,7 +156,7 @@ import {
 import type { AccountWorkerPool } from "../accounts/worker-manager.ts";
 import { applyAgentModelDefault } from "./agent-model-defaults.ts";
 import { McpInboundHttp, type McpAuthResult } from "../mcp/inbound/http.ts";
-import { executeControlTool } from "../control/execute.ts";
+import { executeControlTool, type ControlContext } from "../control/execute.ts";
 import { executeTenantAgentTool } from "../control/agent-writes.ts";
 import { createTenantToolClient } from "../control/tenant-client.ts";
 import { listTenantModels } from "../mcp/inbound/models.ts";
@@ -1442,6 +1442,34 @@ export async function startAdminConsole(options: {
         return null;
       };
       const tenantClient = createTenantToolClient({ workers: accountContext.workers, paths: options.paths, runtimeConfig, platformRefusal: platformDeleteRefusal });
+      /** One ControlContext per call, shared by the MCP surface and the in-conversation voxloom_admin entry. */
+      const controlContextFor = (principal: McpPrincipal): ControlContext => ({
+            principal, service,
+            ownerLabel: (id: string) => registry.accounts().getUser(id)?.username ?? null,
+            // Read at call time: the KbCreateService is created after this closure. Receipts live in the platform account store beside the root-level job store.
+            ...(principal.anonymous === true || principal.guest === true ? {} : { knowledgeJobs: { port: accountContext.kbCreate ?? null, accounts: registry.accounts() } }),
+            ...(principal.anonymous === true || principal.guest === true ? {} : { settingsPaths: prepareAccountTenant(options.paths, principal.userId).paths }),
+            ...(principal.anonymous === true || principal.guest === true ? {} : { models: () => listTenantModels(options.paths, principal.userId), knowledge: {
+              list: async (userId: string) => {
+                const tenant = prepareAccountTenant(options.paths, userId).paths;
+                return await listVisibleKnowledge({ paths: tenant, credentials: CredentialStore.open(tenant.credentialsFile) });
+              },
+              query: async (userId: string, ref: string, question: string) => {
+                const tenant = prepareAccountTenant(options.paths, userId).paths;
+                return await queryVisibleKnowledge({ paths: tenant, credentials: CredentialStore.open(tenant.credentialsFile) }, ref, question);
+              },
+            }, ownedAgents: () => {
+              const file = tenantRegistryFile(options.paths, principal.userId);
+              if (file === null) return [];
+              const owned = Registry.openReadOnly(file);
+              if (owned === null) throw new McpToolError("unavailable", "The account Agent registry is unavailable.");
+              try { return owned.listAgents(); } finally { owned.close(); }
+            }, teams: (userId: string) => new TeamResolver(options.paths, registry.accounts()).teamsOfFresh(userId) }),
+            agents: { list: id => resolver.list(id), get: (id, ref) => resolver.get(id, ref),
+              publicList: id => resolver.publicList(id), getPublic: ref => resolver.getPublic(ref),
+              discoverPublic: () => resolver.discoverPublic() },
+      });
+      service.setAdmin({ context: principal => controlContextFor(principal), tenant: tenantClient });
       accountContext.mcpInbound = new McpInboundHttp({
         authenticate: (request): McpAuthResult => {
           const authorization = request.headers.get("authorization");
@@ -1469,32 +1497,7 @@ export async function startAdminConsole(options: {
         beforeTenantTool: (name, args, principal) => platformDeleteRefusal(name, args, principal),
         execute: async (principal, name, args) => {
           if (TENANT_AGENT_TOOLS.has(name)) return await tenantClient.invoke(principal, name, args);
-          return await executeControlTool(name, args, {
-            principal, service,
-            ownerLabel: (id: string) => registry.accounts().getUser(id)?.username ?? null,
-            // Read at call time: the KbCreateService is created after this closure. Receipts live in the platform account store beside the root-level job store.
-            ...(principal.anonymous === true || principal.guest === true ? {} : { knowledgeJobs: { port: accountContext.kbCreate ?? null, accounts: registry.accounts() } }),
-            ...(principal.anonymous === true || principal.guest === true ? {} : { settingsPaths: prepareAccountTenant(options.paths, principal.userId).paths }),
-            ...(principal.anonymous === true || principal.guest === true ? {} : { models: () => listTenantModels(options.paths, principal.userId), knowledge: {
-              list: async (userId: string) => {
-                const tenant = prepareAccountTenant(options.paths, userId).paths;
-                return await listVisibleKnowledge({ paths: tenant, credentials: CredentialStore.open(tenant.credentialsFile) });
-              },
-              query: async (userId: string, ref: string, question: string) => {
-                const tenant = prepareAccountTenant(options.paths, userId).paths;
-                return await queryVisibleKnowledge({ paths: tenant, credentials: CredentialStore.open(tenant.credentialsFile) }, ref, question);
-              },
-            }, ownedAgents: () => {
-              const file = tenantRegistryFile(options.paths, principal.userId);
-              if (file === null) return [];
-              const owned = Registry.openReadOnly(file);
-              if (owned === null) throw new McpToolError("unavailable", "The account Agent registry is unavailable.");
-              try { return owned.listAgents(); } finally { owned.close(); }
-            }, teams: (userId: string) => new TeamResolver(options.paths, registry.accounts()).teamsOfFresh(userId) }),
-            agents: { list: id => resolver.list(id), get: (id, ref) => resolver.get(id, ref),
-              publicList: id => resolver.publicList(id), getPublic: ref => resolver.getPublic(ref),
-              discoverPublic: () => resolver.discoverPublic() },
-          });
+          return await executeControlTool(name, args, controlContextFor(principal));
         },
         ...(accountContext.workers === null ? {} : {
           forwardTenantTool: async ({ request, principal, name, args }) => {

@@ -1,4 +1,5 @@
 import { ownerMessageArgsSchema } from "../accounts/personal-tools/self-protocol.ts";
+import { ADMIN_LINK_CODES, ADMIN_RESULT_MAX_BYTES, adminOutcomeSchema, type AdminExecutionPort } from "../accounts/personal-tools/admin-protocol.ts";
 import { AGENT_LOOP_OPERATIONS, LOOP_ERROR_CODES, LoopExecutionError, loopArgsSchemas, loopResultSchema, type LoopExecutionPort } from "../loops/protocol.ts";
 import { executorWorkspaceScopeSchema, type ExecutorWorkspaceScope } from "./workspace-bindings.ts";
 import { nativeCliStdinSchema } from "./native-cli-stdin.ts";
@@ -72,6 +73,7 @@ export const PARENT_METHODS = Object.freeze({
   machineInvoke: "machines.invoke",
   selfInvoke: "self.invoke",
   selfDescribeContext: "self.describe_context",
+  adminInvoke: "admin.invoke",
   agentsInvoke: "agents.invoke",
   artifactsInvoke: "artifacts.invoke",
   loopsInvoke: "loops.invoke",
@@ -136,6 +138,8 @@ export const linkSchemas = {
     machines: z.boolean().optional(),
     /** Presence grants agent_self; the parent retains the actual port. */
     self: z.boolean().optional(),
+    /** Presence grants voxloom_admin; the parent retains the actual port. */
+    admin: z.boolean().optional(),
     /** Presence grants agent_call; the parent retains the actual port. */
     agents: z.boolean().optional(),
     /** Presence grants agent_artifacts; the parent retains the actual port. */
@@ -188,6 +192,8 @@ export const linkSchemas = {
     z.object({ runRef, operation: z.literal("mcp_tools"), args: mcpToolsArgsSchema }).strict(),
   ]),
   selfResult: selfResultSchema,
+  adminParams: z.object({ runRef, name: z.string().min(1).max(128), args: jsonObject }).strict(),
+  adminResult: adminOutcomeSchema,
   agentsParams: z.object({ runRef, toolCallId: callId, operation: z.enum(AGENT_CALL_OPERATIONS), args: jsonObject }).strict(),
   agentsResult: agentCallResultSchema,
   // Publish args are re-validated with agentArtifactLinkPublishSchema in the handler, before the port sees them.
@@ -454,6 +460,8 @@ export interface ExecutorLinkServer {
     machines?: MachineExecutionPort;
     /** Host-only agent_self port bound to the tracked task. Never serialized to the executor. */
     self?: SelfExecutionPort;
+    /** Host-only voxloom_admin port bound to the tracked task. Never serialized to the executor. */
+    admin?: AdminExecutionPort;
     /** Host-only agent_call port bound to the tracked task. Never serialized to the executor. */
     agents?: AgentCallExecutionPort;
     /** Host-only agent_artifacts port bound to the tracked task. Never serialized to the executor. */
@@ -514,6 +522,7 @@ interface RunEntry {
   events: ((batch: { runRound: number; batchSeq: number; events: unknown[] }) => Promise<void> | void) | null;
   machines: MachineExecutionPort | null;
   self: SelfExecutionPort | null;
+  admin: AdminExecutionPort | null;
   agents: AgentCallExecutionPort | null;
   artifacts: AgentArtifactExecutionPort | null;
   skills: SkillsExecutionPort | null;
@@ -687,6 +696,30 @@ export async function startExecutorLinkServer(options: ExecutorLinkServerOptions
     channel.register(PARENT_METHODS.selfInvoke, {
       params: linkSchemas.selfParams, result: linkSchemas.selfResult, codes: [...SELF_ERROR_CODES, ...SELF_DESTINATION_LINK_CODES],
       handler: (p, ctx) => invokeSelf(p, ctx, false),
+    });
+    channel.register(PARENT_METHODS.adminInvoke, {
+      params: linkSchemas.adminParams, result: linkSchemas.adminResult, codes: [...ADMIN_LINK_CODES],
+      handler: async (p, ctx) => {
+        const entry = lookup(session, p.runRef);
+        if (!entry || entry.refused || entry.bound === null || entry.admin === null || entry.machineAbort.signal.aborted) throw new Error("admin_unavailable");
+        if (entry.deadlineAt !== null && entry.deadlineAt <= Date.now()) throw new Error("admin_timed_out");
+        const expiry = new AbortController();
+        const timer = entry.deadlineAt === null ? null : setTimeout(() => expiry.abort(), Math.min(entry.deadlineAt - Date.now(), 2_147_483_647));
+        timer?.unref?.();
+        const signal = AbortSignal.any([ctx.signal, entry.machineAbort.signal, expiry.signal]);
+        try {
+          const result = await entry.admin.invoke(p.name, p.args, { signal, deadlineAt: entry.deadlineAt });
+          if (lookup(session, p.runRef) !== entry || entry.machineAbort.signal.aborted || ctx.signal.aborted) throw new Error("admin_cancelled");
+          if (expiry.signal.aborted || (entry.deadlineAt !== null && entry.deadlineAt <= Date.now())) throw new Error("admin_timed_out");
+          if (result.ok && Buffer.byteLength(JSON.stringify(result.payload), "utf8") > ADMIN_RESULT_MAX_BYTES) {
+            return { ok: false as const, code: "result_too_large", message: "结果过大，请缩小范围后重试。" };
+          }
+          return linkSchemas.adminResult.parse(result);
+        } catch (error) {
+          if (error instanceof Error && (ADMIN_LINK_CODES as readonly string[]).includes(error.message)) throw error;
+          throw new Error("admin_unavailable");
+        } finally { if (timer !== null) clearTimeout(timer); }
+      },
     });
     channel.register(PARENT_METHODS.selfDescribeContext, {
       params: linkSchemas.runRefParams, result: selfDescribeResultSchema, codes: [...SELF_ERROR_CODES],
@@ -1063,8 +1096,8 @@ export async function startExecutorLinkServer(options: ExecutorLinkServerOptions
     async dispatchRun(args) {
       let dispatchSent = false;
       try {
-      const { plugins, input, nativeCliGuidance, personal, privateModel, trace, events, machines, self, agents, artifacts, skills, loop, workspace, session: privateSession, knowledge, mcp, skillPackages }=args;
-      if ((machines !== undefined || self !== undefined || agents !== undefined || artifacts !== undefined || skills !== undefined || loop !== undefined) && personal === null) throw new ExecutorLinkError("executor_call_failed");
+      const { plugins, input, nativeCliGuidance, personal, privateModel, trace, events, machines, self, admin, agents, artifacts, skills, loop, workspace, session: privateSession, knowledge, mcp, skillPackages }=args;
+      if ((machines !== undefined || self !== undefined || admin !== undefined || agents !== undefined || artifacts !== undefined || skills !== undefined || loop !== undefined) && personal === null) throw new ExecutorLinkError("executor_call_failed");
       const parsedKnowledge = knowledge == null ? null : personalKnowledgeGrantSchema.safeParse(knowledge);
       if (parsedKnowledge !== null && (personal === null || !parsedKnowledge.success)) throw new ExecutorLinkError("executor_call_failed");
       const parsedMcp = mcp == null ? null : mcpRunGrantSchema.safeParse(mcp);
@@ -1087,7 +1120,7 @@ export async function startExecutorLinkServer(options: ExecutorLinkServerOptions
         if (!options.grantPrivateModel) throw new Error("private_model_unavailable");
         grantId = options.grantPrivateModel({ principal: "agent-executor", route: privateModel.route });
       }
-      const entry: RunEntry = { plugins: null, bind: personal?.bind ?? null, binding: null, bound: null, refused: false, deadlineAt: personal?.deadlineAt ?? null, grantId, trace: trace ?? null, events: events ?? null, machines: machines ?? null, self: self ?? null, agents: agents ?? null, artifacts: artifacts ?? null, skills: skills ?? null, loop: loop ?? null, skillSources, machineAbort: new AbortController() };
+      const entry: RunEntry = { plugins: null, bind: personal?.bind ?? null, binding: null, bound: null, refused: false, deadlineAt: personal?.deadlineAt ?? null, grantId, trace: trace ?? null, events: events ?? null, machines: machines ?? null, self: self ?? null, admin: admin ?? null, agents: agents ?? null, artifacts: artifacts ?? null, skills: skills ?? null, loop: loop ?? null, skillSources, machineAbort: new AbortController() };
       session.runs.set(ref, entry);
       try {
         let pluginFields: {pluginPreparationId:string;pluginSnapshot:PluginRunSnapshot} | undefined;
@@ -1113,6 +1146,7 @@ export async function startExecutorLinkServer(options: ExecutorLinkServerOptions
           ...(nativeCliGuidance === undefined || nativeCliGuidance === null ? {} : { nativeCliGuidance }),
           ...(machines === undefined ? {} : { machines: true }),
           ...(self === undefined ? {} : { self: true }),
+          ...(admin === undefined ? {} : { admin: true }),
           ...(agents === undefined ? {} : { agents: true }),
           ...(artifacts === undefined ? {} : { artifacts: true }),
           ...(skills === undefined ? {} : { skills: true }),

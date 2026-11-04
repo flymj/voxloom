@@ -99,6 +99,11 @@ import { boundTraceDetail, RunTraceProjector, traceFailure, type TraceLevel, typ
 import { PersonalTraceStore, type TracePage } from "../../trace/trace-store.ts";
 import { MachineExecutionError, type MachineExecutionPort } from "../machine-protocol.ts";
 import { describeSelf, selfContextSection, selfOperationStatuses, type SelfContextInput } from "./self-context.ts";
+import { adminRefusal, type AdminRefusal } from "./admin-protocol.ts";
+import { createAdminPort } from "./admin-port.ts";
+import { chatControlTools, type ControlPrincipal } from "../../control/catalog.ts";
+import type { ControlContext } from "../../control/execute.ts";
+import type { TenantToolClient } from "../../control/tenant-client.ts";
 import { SelfExecutionError, type SelfExecutionPort, type SkillsExecutionPort } from "./self-protocol.ts";
 import { updateAgentConfig, type SelfUpdateAgent } from "./self-config.ts";
 import { annotateMcpApprovalItems, runMcpOperation } from "./self-mcp.ts";
@@ -399,7 +404,15 @@ export interface ChannelPublisherPort {
   publish(userId: string, requestId: string, input: { target: "conversation" | "robot"; text: string }): unknown;
 }
 
+/** The control plane as seen from a chat: built by the console after this service exists (see {@link PersonalToolsService.setAdmin}). */
+export interface AdminWiring {
+  context: (principal: ControlPrincipal) => ControlContext | null;
+  tenant: TenantToolClient | null;
+}
+
 export interface PersonalToolsServiceOptions {
+  /** voxloom_admin wiring; usually supplied late through {@link PersonalToolsService.setAdmin}. */
+  admin?: AdminWiring;
   /** R7: the operator isolation mode and where the user's task permission came from; recorded on `task.admitted`. Default shared_host / default. */
   admissionFacts?: (userId: string) => { isolationMode: "shared_host" | "dedicated_executors"; taskPermission: "row" | "default" };
   /** Confirmation window of a held write-tier MCP call; default {@link MCP_CONFIRMATION_TTL_MS}. Tests shorten it. */
@@ -703,6 +716,7 @@ export class PersonalToolsService implements PersonalHttpService {
   #scheduleConversations: ScheduleConversationDelivery | undefined;
   #admitScheduleConversation: ((userId: string, input: { scheduleId: string; scheduledFor: number; agent: PersonalRequestAgent; input: string }) => Promise<string | null>) | undefined;
   #channelPublisher: ChannelPublisherPort | null = null;
+  #admin: AdminWiring | null = null;
   readonly #agentCalls: AgentCallCoordinator | null = null;
   readonly #callLimits: () => { maxChildrenPerTask: number; maxDepth: number };
   readonly #hostCapabilityExtensions: NonNullable<PersonalToolsServiceOptions["hostCapabilityExtensions"]>;
@@ -717,6 +731,7 @@ export class PersonalToolsService implements PersonalHttpService {
   constructor(options: PersonalToolsServiceOptions) {
     this.#mcpApprovals = new McpApprovals(options.mcpConfirmationTtlMs === undefined ? {} : { ttlMs: options.mcpConfirmationTtlMs });
     this.#channelPublisher = options.channelPublisher ?? null;
+    this.#admin = options.admin ?? null;
     if (typeof options.resolveAgent !== "function") fail("INVALID_INPUT");
     this.#resolveAgent = options.resolveAgent;
     this.#rehearsal = options.rehearsal === true;
@@ -936,6 +951,7 @@ export class PersonalToolsService implements PersonalHttpService {
     if (this.#updateAgent !== undefined) ops.add("update_config");
     if (this.#execution?.mcp !== undefined) for (const op of MCP_OPERATIONS) ops.add(op);
     if (this.#invokeAgentSkills !== undefined) for (const op of ["info", "list", "install", "enable"]) ops.add(`host_skills.${op}`);
+    if (this.#admin !== null) for (const tool of chatControlTools()) ops.add(`voxloom_admin.${tool.name}`);
     if (tracked?.sharedPlugins != null) {
       ops.delete("update_config");
       for (const op of MCP_OPERATIONS) ops.delete(op);
@@ -2101,6 +2117,16 @@ export class PersonalToolsService implements PersonalHttpService {
   }
 
   setChannelPublisher(publisher: ChannelPublisherPort | null): void { this.#channelPublisher = publisher; }
+  /** The console builds the tenant client after this service; until it is set, voxloom_admin reports `unavailable`. */
+  setAdmin(wiring: AdminWiring): void { this.#admin = wiring; }
+
+  /** voxloom_admin eligibility of a run, shared by the dispatch port and the self-knowledge rows so both always agree. */
+  #adminRefusal(tracked: Tracked, provider: PersonalRequestSource["provider"], delegated: boolean): AdminRefusal | null {
+    return adminRefusal({ provider, authority: tracked.authority, delegated, sharedPlugins: tracked.sharedPlugins !== null, rehearsal: this.#rehearsal, wired: this.#admin !== null });
+  }
+  #adminStatusInput(tracked: Tracked, provider: PersonalRequestSource["provider"], delegated: boolean): { refusal: AdminRefusal | null; tools: readonly string[] } {
+    return { refusal: this.#adminRefusal(tracked, provider, delegated), tools: chatControlTools().map(tool => tool.name) };
+  }
 
   /** The text is held only while this process holds the task's result; after a restart nothing can be published. */
   #publishableText(userId: string, taskId: string): string | null {
@@ -2333,7 +2359,8 @@ export class PersonalToolsService implements PersonalHttpService {
         // gateOpen was true at this dispatch (the early return above), so a real executor-mode start is executor-verified.
         // A rehearsal start is read+write only if the boundary was verified too (`verified`), otherwise read-only.
         executorVerified: this.#inProcess === null && gateOpen && verified,
-        self: { userId, ...(this.#scheduleConversations?.availability(request, userId) ?? { scheduleConversationKind: null }), ownerDisplayName: request.agent.ownerAccountId === userId ? null : this.#ownerDisplayName?.(request.agent.ownerAccountId) ?? null, machinesAvailable: this.#machines !== undefined && !this.#rehearsal && delegation === null && request.source.provider !== "digital_twin", implementedOperations: delegation === null ? this.#implementedSelfOperations(undefined, userId) : new Set(["describe"]) },
+        self: { userId, ...(this.#scheduleConversations?.availability(request, userId) ?? { scheduleConversationKind: null }), ownerDisplayName: request.agent.ownerAccountId === userId ? null : this.#ownerDisplayName?.(request.agent.ownerAccountId) ?? null, machinesAvailable: this.#machines !== undefined && !this.#rehearsal && delegation === null && request.source.provider !== "digital_twin", implementedOperations: delegation === null ? this.#implementedSelfOperations(undefined, userId) : new Set(["describe"]),
+          adminTools: chatControlTools().map(tool => tool.name), adminRefusal: this.#adminRefusal(tracked, request.source.provider, delegation !== null) },
         ...(execution.loadAgent ? { load: execution.loadAgent } : {}),
         ...(teamContext === null ? {} : { team: teamContext }) });
       input = { ...built.input, ...(images?.length ? { attachments: images } : {}), ...(delegation === null && request.source.provider !== "digital_twin" ? {} : { knowloomKbs: [], mcpServers: [] }) }; tracked.maxWallSeconds = built.maxWallSeconds;
@@ -2414,7 +2441,7 @@ export class PersonalToolsService implements PersonalHttpService {
       tracked.sharedPlugins = this.#sharedPluginLayer(tracked, request);
       if (tracked.sharedPlugins !== null) {
         if (tracked.self !== null) {
-          tracked.self.operations = selfOperationStatuses({ owned: tracked.self.owned, sourceProvider: tracked.self.sourceProvider, implemented: this.#implementedSelfOperations(tracked) });
+          tracked.self.operations = selfOperationStatuses({ owned: tracked.self.owned, sourceProvider: tracked.self.sourceProvider, implemented: this.#implementedSelfOperations(tracked), admin: this.#adminStatusInput(tracked, request.source.provider, this.#workbenchDelegation(tracked) !== null) });
           input = { ...input, instructions: input.instructions.map(section => section.startsWith("关于你自己\n") ? selfContextSection(tracked.self!) : section) };
           tracked.input = input;
         }
@@ -3055,9 +3082,25 @@ export class PersonalToolsService implements PersonalHttpService {
             connectedAccounts: accountAwareness(),plugins:currentRequest.source.provider === "digital_twin" ? { plugins: [] } : this.#runPluginAwareness(tracked),
             ownerDisplayName: owned ? null : tracked.self.ownerDisplayName,
             ...(tracked.latestRevision === null ? {} : { latestRevision: tracked.latestRevision }),
-            operations: selfOperationStatuses({ owned, sourceProvider, implemented: delegation !== null ? new Set(["describe"]) : this.#implementedSelfOperations(tracked) }),
+            operations: selfOperationStatuses({ owned, sourceProvider, implemented: delegation !== null ? new Set(["describe"]) : this.#implementedSelfOperations(tracked), admin: this.#adminStatusInput(tracked, sourceProvider, delegation !== null) }),
           });
         } } satisfies SelfExecutionPort,
+        // voxloom_admin: the control plane as the run's own account. Present only when the run is eligible; the port re-checks liveness per call.
+        ...(() => {
+          if (this.#adminRefusal(tracked, request.source.provider, delegation !== null) !== null || this.#admin === null) return {};
+          const wiring = this.#admin;
+          const accountId = principalAccountId(tracked.authority);
+          const principal: ControlPrincipal = { userId: accountId, displayName: this.#ownerDisplayName?.(accountId) ?? accountId, preset: "management", channel: "chat" };
+          const live = () => this.#store.readRequest(accountId, tracked.requestId);
+          return { admin: createAdminPort({
+            principal, context: () => wiring.context(principal), tenant: wiring.tenant, currentAgent: { ownerAccountId: request.agent.ownerAccountId, agentId: request.agent.agentId },
+            usable: () => this.#selfUsable(tracked),
+            confirm: (agentId, change) => this.#proposeSelfChange(tracked, live(), "voxloom_admin.update_agent", change, agentId, accountId),
+            receipt: facts => this.#note(tracked, "task.self_management", facts.outcome === "applied" ? "账号管理操作已执行" : facts.outcome === "refused" ? `账号管理操作未执行：${facts.code ?? "refused"}` : "账号管理变更等待你确认",
+              { operation: `voxloom_admin.${facts.tool}`, outcome: facts.outcome, ...(facts.code === undefined ? {} : { code: facts.code }), ...(facts.agentId === undefined ? {} : { agent_id: facts.agentId }), ...(facts.jobId === undefined ? {} : { job_id: facts.jobId }) },
+              facts.outcome === "applied" ? "info" : "warn"),
+          }) };
+        })(),
         // agent_call: identity, permission, limits and the child task are the parent's; the executor only relays.
         ...(this.#agentCalls === null || delegation !== null ? {} : { agents: this.#agentCallPort(tracked, request) }),
         ...(this.#artifactService === null || request.source.provider === "digital_twin" ? {} : { artifacts: this.#artifactPort(tracked) }),
@@ -4050,12 +4093,12 @@ export class PersonalToolsService implements PersonalHttpService {
    * A self change the worker refused to write without the owner's acknowledgement becomes an approval of this task. The result
    * the model gets is fixed host text: no approval id, no token, and no path from the model to approve.
    */
-  #proposeSelfChange(tracked: Tracked, request: PersonalTaskRequest, operation: string, change: FrozenSelfChange): SelfAwaitingApproval {
+  #proposeSelfChange(tracked: Tracked, request: PersonalTaskRequest, operation: string, change: FrozenSelfChange, agentId: string = request.agent.agentId, ownerAccountId: string = request.agent.ownerAccountId): SelfAwaitingApproval {
     let labels = new Map<string, string>();
     if (change.items.some(item => item.field === "mcpServers")) {
       try { labels = new Map(this.#execution?.mcp?.list(request.agent.ownerAccountId).map(server => [server.serverId, server.label]) ?? []); } catch { /* ids are shown as is */ }
     }
-    const approval = this.#selfApprovals.create({ userId: this.#requesterUserId(tracked), requestId: tracked.requestId, ownerAccountId: request.agent.ownerAccountId, agentId: request.agent.agentId,
+    const approval = this.#selfApprovals.create({ userId: this.#requesterUserId(tracked), requestId: tracked.requestId, ownerAccountId, agentId,
       change: { ...change, items: annotateMcpApprovalItems(change.items, id => labels.get(id)) } });
     const fields = [...new Set(change.items.filter(item => item.tier === "confirm").map(item => item.field))].slice(0, 16);
     this.#note(tracked, "task.self_approval", "Agent 提议的变更会扩大它的能力，等待你在任务页确认", { operation, outcome: "awaiting_approval", approval: approval.approvalId, fields, expires_at: approval.expiresAt }, "warn");
@@ -4066,7 +4109,12 @@ export class PersonalToolsService implements PersonalHttpService {
   async #decideSelfApproval(userId: string, taskId: string, approvalId: string, expectedRevision: number, decision: "approve" | "reject"): Promise<PersonalTaskView> {
     const request = guarded(() => this.#store.readRequest(userId, taskId));
     guarded(() => this.#sameMode(request));
-    if (this.#execution === null || request.revokedAt !== null || !this.#isUserEnabled(userId) || request.agent.ownerAccountId !== userId) fail("CONFLICT");
+    if (this.#execution === null || request.revokedAt !== null || !this.#isUserEnabled(userId)) fail("CONFLICT");
+    // The decider must own the Agent the approval writes: the run's Agent for agent_self, the chat principal's own Agent for
+    // voxloom_admin (a person managing their account while talking to someone else's shared Agent).
+    const owner = this.#selfApprovals.ownerOf(userId, taskId, approvalId);
+    if (owner === null) fail("NOT_FOUND");
+    if (owner !== userId) fail("CONFLICT");
     let apply;
     try { apply = this.#selfApprovals.decide(userId, taskId, approvalId, expectedRevision, decision); } catch (error) {
       if (error instanceof SelfApprovalError) fail(error.code === "not_found" ? "NOT_FOUND" : "CONFLICT");

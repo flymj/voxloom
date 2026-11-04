@@ -1,0 +1,78 @@
+import { inProcess } from "@aerie/agent-core";
+import { chatControlTools } from "../control/catalog.ts";
+import { ADMIN_LINK_CODES, adminOutcomeSchema, type AdminOutcome } from "../accounts/personal-tools/admin-protocol.ts";
+
+export const ADMIN_PROVIDER_ID = "voxloom.admin";
+export const ADMIN_INSTRUCTION = "voxloom_admin.* 以你的使用者本人账号执行，工具名与参数同 VoxLoom MCP；先读「关于你自己」里的账号管理一行确认可用范围。写操作前先向用户确认意图。需要本人确认的变更（awaiting_user_approval 或 confirmation_required）不要声称已生效，也不要重复提交。";
+
+export interface AdminCapabilityRun {
+  runRef: string;
+  personal: unknown | null;
+  adminEnabled: boolean;
+  deadlineAt: number | null;
+  final: boolean;
+  cancelled: boolean;
+  adminBinding: inProcess.HostCapabilityBinding | null;
+}
+export interface AdminCapabilityOptions {
+  runForClientRequestId(id: string): AdminCapabilityRun | undefined;
+  invoke(runRef: string, name: string, args: Record<string, unknown>, context: { signal: AbortSignal; deadlineAt: number | null }): Promise<AdminOutcome>;
+}
+
+const messages: Record<(typeof ADMIN_LINK_CODES)[number], string> = {
+  admin_unavailable: "账号管理在本次运行中不可用。",
+  admin_cancelled: "账号管理操作已取消。",
+  admin_timed_out: "账号管理操作超时。",
+};
+const refusal = (code: keyof typeof messages) => new inProcess.HostCapabilityError(code, messages[code]);
+
+export function adminBindingForDispatch(input: {
+  enabled: boolean; personal: unknown | null; clientRequestId: string; instructionRevision: number;
+}): inProcess.HostCapabilityBinding | null {
+  if (!input.enabled || input.personal === null || !Number.isSafeInteger(input.instructionRevision) || input.instructionRevision < 1) return null;
+  return {
+    schema_version: "flyclaw.runtime.host-capability-binding.v1",
+    subject_id: `voxloom.personal:${input.clientRequestId}`, subject_revision: input.instructionRevision,
+    grants: [{ provider_id: ADMIN_PROVIDER_ID, operations: chatControlTools().map(tool => tool.name) }],
+  };
+}
+
+export function createAdminCapabilityProvider(options: AdminCapabilityOptions): inProcess.HostCapabilityProvider {
+  return {
+    provider_id: ADMIN_PROVIDER_ID, revision: "1", namespace: "voxloom_admin",
+    operations: Object.fromEntries(chatControlTools().map(spec => [spec.name, { description: spec.description, parameters: spec.inputSchema }])),
+    async invoke(context, operation, args) {
+      if (context.signal.aborted) throw refusal("admin_cancelled");
+      const current = options.runForClientRequestId(context.client_request_id);
+      const originId = context.origin_client_request_id || context.client_request_id;
+      const origin = options.runForClientRequestId(originId);
+      const record = origin ?? current;
+      if (!record || !origin || (current !== undefined && current !== origin) || context.provider_id !== ADMIN_PROVIDER_ID ||
+        record.personal === null || !record.adminEnabled || record.final || record.adminBinding === null ||
+        record.adminBinding.subject_id !== context.subject_id || record.adminBinding.subject_revision !== context.subject_revision) {
+        throw refusal("admin_unavailable");
+      }
+      if (record.cancelled) throw refusal("admin_cancelled");
+      if (record.deadlineAt !== null && record.deadlineAt <= Date.now()) throw refusal("admin_timed_out");
+      if (!record.adminBinding.grants.some(grant => grant.provider_id === ADMIN_PROVIDER_ID && grant.operations.includes(operation))) throw refusal("admin_unavailable");
+      if (typeof args !== "object" || args === null || Array.isArray(args)) throw new inProcess.HostCapabilityError("invalid_arguments", "参数必须是对象。");
+      try {
+        const result = await options.invoke(record.runRef, operation, args as Record<string, unknown>, { signal: context.signal, deadlineAt: record.deadlineAt });
+        if (context.signal.aborted || record.cancelled) throw refusal("admin_cancelled");
+        const safe = adminOutcomeSchema.safeParse(result);
+        if (!safe.success) throw refusal("admin_unavailable");
+        if (safe.data.ok) return safe.data.payload;
+        const details = safe.data.details === undefined ? "" : ` ${JSON.stringify(safe.data.details).slice(0, 400)}`;
+        throw new inProcess.HostCapabilityError(safe.data.code, `${safe.data.message}${details}`);
+      } catch (error) {
+        if (error instanceof inProcess.HostCapabilityError) throw error;
+        if (context.signal.aborted || record.cancelled) throw refusal("admin_cancelled");
+        const code = typeof error === "object" && error !== null && "code" in error ? error.code : undefined;
+        if (typeof code === "string" && (ADMIN_LINK_CODES as readonly string[]).includes(code)) throw refusal(code as keyof typeof messages);
+        if (code === "link_aborted") throw refusal("admin_cancelled");
+        if (code === "link_deadline_exceeded") throw refusal("admin_timed_out");
+        throw refusal("admin_unavailable");
+      }
+    },
+  };
+}
