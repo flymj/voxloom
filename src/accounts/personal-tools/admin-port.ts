@@ -11,6 +11,7 @@ import type { TenantToolClient } from "../../control/tenant-client.ts";
 import {
   ADMIN_RESULT_MAX_BYTES, CHAT_UPDATE_AGENT_KEYS, CHAT_UPDATE_AGENT_REFUSAL, CHAT_UPDATE_TO_AGENT_FIELD, type AdminExecutionPort, type AdminOutcome,
 } from "./admin-protocol.ts";
+import type { RuntimeFileAttachment } from "../../intake/intake-model.ts";
 import { classifiedItems } from "./self-config.ts";
 import type { FrozenSelfChange } from "./self-approvals.ts";
 import { AWAITING_APPROVAL_MESSAGE } from "./self-protocol.ts";
@@ -23,6 +24,8 @@ export interface AdminPortDeps {
   currentAgent: { ownerAccountId: string; agentId: string };
   /** The run's own installation when it belongs to the principal's account; null otherwise (Workbench threads are not addressed this way). */
   currentInstallation?: { installationId: string } | null;
+  /** The files the person attached to the message that started this run (host snapshots); empty when none. */
+  currentFiles?: () => readonly RuntimeFileAttachment[];
   usable: () => Promise<boolean>;
   /** Records an owner approval for `agentId` and returns the fixed host text the model may see. */
   confirm: (agentId: string, change: FrozenSelfChange) => Record<string, unknown>;
@@ -58,6 +61,24 @@ export function createAdminPort(deps: AdminPortDeps): AdminExecutionPort {
     if ((name === "set_conversation_state" || name === "set_conversation_mode") && rawArgs.installationId === undefined && deps.currentInstallation != null) {
       args = { ...rawArgs, installationId: deps.currentInstallation.installationId };
     }
+    if (name === "create_knowledge_base" && isRecord(args.source)) {
+      // `upload_from_host` is host-only: the model can never name a path. Only `attachments` is rewritten, from the run's own files.
+      if (args.source.kind === "upload_from_host") return fail("invalid_arguments", "source.kind 必须是 dingtalk 或 attachments。");
+      if (args.source.kind === "attachments") {
+        const files = deps.currentFiles?.() ?? [];
+        if (files.length === 0) return fail("invalid_arguments", "no attachments in this message：这条钉钉消息没有附带文件。请让用户把文件和需求放在同一条钉钉消息里发送（工作台暂不支持上传文件）。");
+        const taken = new Set<string>();
+        const unique = (filename: string): string => {
+          const dot = filename.lastIndexOf(".");
+          const [stem, ext] = dot > 0 ? [filename.slice(0, dot), filename.slice(dot)] : [filename, ""];
+          let candidate = filename;
+          for (let n = 2; taken.has(candidate.toLowerCase()); n += 1) candidate = `${stem} (${n})${ext}`;
+          taken.add(candidate.toLowerCase());
+          return candidate;
+        };
+        args = { ...args, source: { kind: "upload_from_host", files: files.map(file => ({ relPath: unique(file.filename), size: file.sizeBytes, sha256: file.sha256, path: file.path })) } };
+      }
+    }
     if (name === "update_agent") {
       if (Object.keys(args).some(key => !CHAT_UPDATE_AGENT_KEYS.has(key))) return fail("invalid_arguments", CHAT_UPDATE_AGENT_REFUSAL);
     }
@@ -74,7 +95,7 @@ export function createAdminPort(deps: AdminPortDeps): AdminExecutionPort {
     } else {
       const base = deps.context();
       if (base === null) return fail("admin_unavailable", "账号管理在本次运行中不可用。");
-      const context: ControlContext = base.knowledgeJobs === undefined ? base : { ...base, knowledgeJobs: { ...base.knowledgeJobs, signal } };
+      const context: ControlContext = base.knowledgeJobs === undefined ? base : { ...base, knowledgeJobs: { ...base.knowledgeJobs, signal, hostFiles: true } };
       outcome = await executeControlTool(name, args, context);
     }
     const payload = outcome.payload;

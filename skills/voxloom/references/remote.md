@@ -128,7 +128,11 @@ Console).
 
 1. `preview_dingtalk_knowledge` with the DingTalk links: shows what would be
    imported. Nothing is created.
-2. `create_knowledge_base` with a required `idempotencyKey`. One job may be
+2. `create_knowledge_base` with a required `idempotencyKey`. `source.kind` is
+   `dingtalk` (with `links`) over MCP. `attachments` (the files on the current
+   DingTalk message) exists only in a DingTalk chat run and is refused over MCP;
+   Workbench has no file upload yet. The host-internal upload source is never
+   exposed. One job may be
    active per account (`knowledge_job_active`); it returns a job snapshot.
 3. `get_knowledge_job` once when the person asks; do not poll in a loop.
    `list_knowledge_jobs`, `cancel_knowledge_job` and `retry_knowledge_job`

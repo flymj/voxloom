@@ -8,6 +8,11 @@ when `--notes` is omitted.
 
 ## Unreleased
 
+### Knowledge base from message attachments (conversational administration phase 2, C4)
+
+- DingTalk private-task messages may now carry files (previously refused as text-only): files are fetched and stored under `<data root>/personal-inbound-files/<account>/<inbox>/` (0700, same limits as conversation files, pruned after 7 days by the hourly maintenance), carried through the intake ledger (`files_json`, schema 20) and onto the run input. The executor receives metadata only (`path` empty): the `inbound_files` block then says the host holds them. Workbench stays text-only.
+- `create_knowledge_base` accepts `source: { kind: "attachments" }` in chat: the chat port turns the message's files into a host-only upload source, streams them into the job spool in 1 MiB chunks and starts the job. MCP callers cannot use it or name host paths; unsupported types and messages without files return `invalid_arguments`.
+
 ### Operator scope (conversational administration phase 2, C3)
 
 - New platform setting `operatorAccounts` (account ids; Console token only, refused in account workers; read fresh on every call). An account listed there gets the `voxloom_operator.*` namespace in its own interactive chat runs and over MCP with a management-preset token: `list_users`, `set_user_enabled`, `set_channel_task_permission`, `list_groups`, `create_group`, `update_group`, `delete_group`, `list_channels`, `set_channel_enabled`, `set_channel_default_agent`, `list_installations`, `bind_installation`, `set_installation_state`, `set_installation_mode`, `get_platform_settings`, `set_default_model`, `set_operator_accounts`. Everyone else gets `operator_required` (MCP) or `admin_not_operator` in 「关于你自己」 and no grant. The root process executes them with the same side effects as the Console (disabling an account revokes its model proxy token and reconciles knowledge; group member changes reconcile knowledge). Disabling an account, deleting a group, binding/rebinding/unbinding a conversation, changing the default model and changing the operator list (never removing yourself) return a host-built proposal that becomes an in-channel approval. An operator run now carries 8 executor grants (7 otherwise); `describe` allows up to 128 operations.

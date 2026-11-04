@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -202,7 +202,9 @@ test("refusals reply, never take and never run", async () => {
   expect(f.claim()).toHaveLength(0);
   expect(f.fixture.runtime.calls).toHaveLength(0);
   expect(f.texts().sort()).toEqual([
-    PRIVATE_TASK_IDENTITY_UNAVAILABLE_TEXT, PRIVATE_TASK_IDENTITY_UNAVAILABLE_TEXT, PRIVATE_TASK_TEXT_ONLY_TEXT,
+    PRIVATE_TASK_IDENTITY_UNAVAILABLE_TEXT, PRIVATE_TASK_IDENTITY_UNAVAILABLE_TEXT,
+    // A file now needs a host snapshot root; this deployment fixture has none, so it is answered as an unavailable file.
+    "文件暂时无法读取：当前会话无法保存接收到的文件，请检查通道与编码工作区配置，或补充文字描述。",
   ].sort());
   expect(f.retained()).toBe(0);
 });
@@ -419,4 +421,32 @@ test.each([["none" as const], ["mcp" as const], ["account" as const]])("sharing 
   await new Dispatcher(f.f.dependencies(open)).tick();
   expect(f.f.claim()).toHaveLength(0);
   expect(f.f.fixture.runtime.calls).toHaveLength(1);
+});
+
+test("a DingTalk private-task message with a file is stored under personal-inbound-files and the intake carries it", async () => {
+  const f = taskFixture();
+  f.accept("file-input", { text: "做成知识库", attachments: [{ kind: "file", downloadCode: "file-code", filename: "guide.md" }] });
+  const dataRoot = mkdtempSync(join(tmpdir(), "voxloom-personal-files-"));
+  dirs.push(dataRoot);
+  const dependencies = f.dependencies();
+  (dependencies as { privateTaskIntake: unknown }).privateTaskIntake = { ...dependencies.privateTaskIntake!, dataRoot };
+  dependencies.channels.fetchInboundMedia = async () => ({ mime: "text/markdown", bytes: new TextEncoder().encode("# guide") });
+  await new Dispatcher(dependencies).tick();
+  const rows = f.claim();
+  expect(rows).toHaveLength(1);
+  expect(rows[0]).toMatchObject({ text: "做成知识库", files: [{ filename: "guide.md", mime: "text/markdown", sizeBytes: 7 }] });
+  const stored = rows[0]!.files![0]!;
+  expect(stored.path.startsWith(join(dataRoot, "personal-inbound-files"))).toBe(true);
+  expect(readFileSync(stored.path, "utf8")).toBe("# guide");
+  expect(statSync(join(dataRoot, "personal-inbound-files")).mode & 0o777).toBe(0o700);
+  expect(f.fixture.runtime.calls).toHaveLength(0);
+});
+
+test("a private-task file message without a data root is answered with the media failure, not submitted", async () => {
+  const f = taskFixture();
+  f.accept("file-input2", { text: "x", attachments: [{ kind: "file", downloadCode: "file-code", filename: "guide.md" }] });
+  const dependencies = f.dependencies();
+  dependencies.channels.fetchInboundMedia = async () => ({ mime: "text/markdown", bytes: new Uint8Array([1]) });
+  await new Dispatcher(dependencies).tick();
+  expect(f.claim()).toHaveLength(0);
 });

@@ -37,7 +37,8 @@ import type { PluginDispatch } from "../../executor/link-server.ts";
 import { bootstrapBuiltinPlugins, type BuiltinBootstrapResult } from '../../plugins/builtin-packages.ts';
 import { createDwsProviderRuntime } from './provider-runtime.ts';
 import { taskImages } from "./task-images.ts";
-import type { RuntimeImageAttachment } from "../../intake/intake-model.ts";
+import { taskFiles } from "./task-files.ts";
+import type { RuntimeFileAttachment, RuntimeImageAttachment } from "../../intake/intake-model.ts";
 import { createNativeAccountRuntime } from "./native-account-runtime.ts";
 import { NativeAccountLifecycle } from "./native-account-auth.ts";
 import { PersonalPluginService } from "./plugin-service.ts";
@@ -1874,7 +1875,7 @@ export class PersonalToolsService implements PersonalHttpService {
    * Admits a task a channel (DingTalk) sender asked for. The caller has already resolved the sender to `userId`, validated the
    * installed Agent and chosen the policy; this does not consult the browser-oriented Agent directory. Web tasks only in rehearsal.
    */
-  async admitChannelTask(userId: string, input: { publicConversation?: PublicConversation; source: PersonalRequestSource; agent: PersonalRequestAgent; input: string; policy: PersonalTaskPolicy; idempotencyKey: string; images?: readonly RuntimeImageAttachment[]; resultDelivery?: ResultDeliveryHint; session?: { key: string };
+  async admitChannelTask(userId: string, input: { publicConversation?: PublicConversation; source: PersonalRequestSource; agent: PersonalRequestAgent; input: string; policy: PersonalTaskPolicy; idempotencyKey: string; images?: readonly RuntimeImageAttachment[]; files?: readonly RuntimeFileAttachment[]; resultDelivery?: ResultDeliveryHint; session?: { key: string };
     /** Workbench-only owner execution, restricted to explicitly shared plugins. */
     delegation?: TaskDelegation;
     /** Who asked (the group member behind the run); omitted means the account itself. */
@@ -1901,6 +1902,7 @@ export class PersonalToolsService implements PersonalHttpService {
     }
     return this.#admitAndStart(userId, { agent: input.agent, input: input.input, idempotencyKey: input.idempotencyKey }, () => ({ policy: delegation === undefined ? input.policy : { ...input.policy, actionIds: input.policy.actionIds.filter(id => delegation!.pluginIds.includes(catalogAction(id).provider) && catalogAction(id).approvalClass !== "caller_exact") }, source: input.source }), session, input.resultDelivery, taskImages(input.images ?? []),
       {
+        ...(input.files?.length ? { files: taskFiles(input.files) } : {}),
         ...(delegation === undefined ? {} : { delegation, requester: { kind: "account" as const, accountId: delegation.requester.subjectId } }),
         ...(input.scheduleOrigin === undefined ? {} : { schedule: input.scheduleOrigin }),
         ...(input.publicConversation === undefined ? {} : { publicConversation: input.publicConversation }),
@@ -2274,7 +2276,7 @@ export class PersonalToolsService implements PersonalHttpService {
 
   /** Shared admission + start of createTask and admitChannelTask. `choose` supplies the policy and the immutable source. */
   async #admitAndStart(userId: string, input: PersonalTaskCreateInput,
-    choose: (data: PersonalTaskCreateInput) => { policy: PersonalTaskPolicy; source: PersonalRequestSource }, session?: { key: string }, resultDelivery?: ResultDeliveryHint, images?: readonly RuntimeImageAttachment[], options?: { publicConversation?: PublicConversation; delegation?: TaskDelegation; schedule?: ScheduleOrigin; deadlineCapAt?: number | null; requestId?: string; teamContext?: string; ingressContext?: InstallationRunContext; requester?: RunRequester; installation?: { installationId: string; hostAccountId: string; conversationKind?: "direct" | "group" }; correlationId?: string; digitalTwin?: NonNullable<PersonalRequestSource["digitalTwin"]>; twinInstanceClaim?:{token:string;agentRevision:(owner:string,agentId:string)=>number|null}; allowEmptyPolicy?: boolean }): Promise<PersonalTaskView> {
+    choose: (data: PersonalTaskCreateInput) => { policy: PersonalTaskPolicy; source: PersonalRequestSource }, session?: { key: string }, resultDelivery?: ResultDeliveryHint, images?: readonly RuntimeImageAttachment[], options?: { files?: readonly RuntimeFileAttachment[]; publicConversation?: PublicConversation; delegation?: TaskDelegation; schedule?: ScheduleOrigin; deadlineCapAt?: number | null; requestId?: string; teamContext?: string; ingressContext?: InstallationRunContext; requester?: RunRequester; installation?: { installationId: string; hostAccountId: string; conversationKind?: "direct" | "group" }; correlationId?: string; digitalTwin?: NonNullable<PersonalRequestSource["digitalTwin"]>; twinInstanceClaim?:{token:string;agentRevision:(owner:string,agentId:string)=>number|null}; allowEmptyPolicy?: boolean }): Promise<PersonalTaskView> {
     // Resolved before the synchronous admit-reserve-submit step so a concurrent replay still sees the tracker.
     const target = this.#target(userId);
     const gate = await this.#gate(target);
@@ -2338,7 +2340,7 @@ export class PersonalToolsService implements PersonalHttpService {
     try { return serializeTeamContext(team); } catch { throw new PersonalControlError("team_unavailable", "the team snapshot is invalid"); }
   }
 
-  #start(userId: string, request: PersonalAdmittedRequest, message: string, gateOpen: boolean, verified: boolean, gate: string = gateOpen ? "open" : "closed", session?: { key: string }, target: ExecTarget | "required" | null = null, resultDelivery?: ResultDeliveryHint, images?: readonly RuntimeImageAttachment[], options?: { delegation?: TaskDelegation; schedule?: ScheduleOrigin; deadlineCapAt?: number | null; requester?: RunRequester; installation?: { installationId: string; hostAccountId: string; conversationKind?: "direct" | "group" } }): void {
+  #start(userId: string, request: PersonalAdmittedRequest, message: string, gateOpen: boolean, verified: boolean, gate: string = gateOpen ? "open" : "closed", session?: { key: string }, target: ExecTarget | "required" | null = null, resultDelivery?: ResultDeliveryHint, images?: readonly RuntimeImageAttachment[], options?: { files?: readonly RuntimeFileAttachment[]; delegation?: TaskDelegation; schedule?: ScheduleOrigin; deadlineCapAt?: number | null; requester?: RunRequester; installation?: { installationId: string; hostAccountId: string; conversationKind?: "direct" | "group" } }): void {
     if (this.#shutdownStarted) return;
     const execution = this.#execution!;
     const ids = { userId, requestId: request.requestId };
@@ -2412,7 +2414,7 @@ export class PersonalToolsService implements PersonalHttpService {
           adminOperatorTools: chatOperatorTools().map(tool => tool.name), adminOperator: this.#isOperatorAccount(userId) },
         ...(execution.loadAgent ? { load: execution.loadAgent } : {}),
         ...(teamContext === null ? {} : { team: teamContext }) });
-      input = { ...built.input, ...(images?.length ? { attachments: images } : {}), ...(delegation === null && request.source.provider !== "digital_twin" ? {} : { knowloomKbs: [], mcpServers: [] }) }; tracked.maxWallSeconds = built.maxWallSeconds;
+      input = { ...built.input, ...(images?.length ? { attachments: images } : {}), ...(options?.files?.length ? { files: options.files } : {}), ...(delegation === null && request.source.provider !== "digital_twin" ? {} : { knowloomKbs: [], mcpServers: [] }) }; tracked.maxWallSeconds = built.maxWallSeconds;
       // One decision per run: the operator setting read now, then (DingTalk) the coordinator's authenticated installation.
       const inheritedIngress = request.source.ingressContext === undefined ? null : installationRunContextSchema.parse(request.source.ingressContext);
       let ingressPolicy = inheritedIngress?.policy ?? normalizeRunPolicy(undefined);
@@ -2902,7 +2904,8 @@ export class PersonalToolsService implements PersonalHttpService {
     // The executor owns the workspace: no admin-side workspace identity or path is sent.
     // extraSkillScope carries parent-side snapshot paths: the executor gets refs through the trusted dispatch record instead.
     const { workspaceRoot: _root, workspaceId: _id, mcpServers: _mcpServers, extraSkillScope: _extraSkills, ...rest } = input;
-    const wire = { ...rest, runRound: tracked.runRound };
+    // The executor never reads host paths: inbound files cross as metadata only and the host keeps the snapshots.
+    const wire = { ...rest, ...(rest.files?.length ? { files: rest.files.map(file => ({ ...file, path: "" })) } : {}), runRound: tracked.runRound };
     const request = this.#store.readRequest(principalAccountId(tracked.authority), tracked.requestId);
     // A platform Agent's channel-bound KBs are group resources, not the sharer's private knowledge.
     // The knowledge preparer still verifies the admitted channel, live binding and each requested KB.
@@ -3180,6 +3183,7 @@ export class PersonalToolsService implements PersonalHttpService {
             principal, context: () => wiring.context(principal), tenant: wiring.tenant, currentAgent: { ownerAccountId: request.agent.ownerAccountId, agentId: request.agent.agentId },
             // The run's own installation, only when it lives in this account's tenant; otherwise the tool asks for installationId.
             currentInstallation: tracked.installationRef !== null && tracked.installationRef.hostAccountId === accountId ? { installationId: tracked.installationRef.installationId } : null,
+            currentFiles: () => tracked.input?.files ?? [],
             usable: () => this.#selfUsable(tracked),
             confirm: (agentId, change) => this.#proposeSelfChange(tracked, live(), "voxloom_admin.update_agent", change, agentId, accountId),
             proposeControl: (proposal, expectedRevision) => this.#proposeSelfChange(tracked, live(), chatOperationName(proposal.tool),
@@ -4153,7 +4157,7 @@ export class PersonalToolsService implements PersonalHttpService {
       tracked.waitingForInput = false; tracked.question = null; tracked.questionInteraction = null; // Synchronously: a second reply sees a running task and conflicts.
       tracked.deadlineAt = tracked.maxWallSeconds === null ? null : Date.now() + tracked.maxWallSeconds * 1000;
       if (tracked.deadlineCapAt !== null) tracked.deadlineAt = Math.min(tracked.deadlineAt ?? Infinity, tracked.deadlineCapAt);
-      const { attachments: _initialImages, ...base } = tracked.input;
+      const { attachments: _initialImages, files: _initialFiles, ...base } = tracked.input;
       this.#scheduleExecution(tracked, { ...base, correlationId: `${base.correlationId}:reply:${tracked.replies}`, message: answer, allowQuestionReply: true });
       return this.#view(userId, taskId);
     });

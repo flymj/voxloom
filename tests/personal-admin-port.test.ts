@@ -1,4 +1,8 @@
 import { expect, test } from "bun:test";
+import { createHash } from "node:crypto";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { adminRefusal, ADMIN_REFUSAL_REASONS, type AdminRefusal } from "../src/accounts/personal-tools/admin-protocol.ts";
 import { createAdminPort, type AdminReceiptFacts } from "../src/accounts/personal-tools/admin-port.ts";
 import { authorityForAccount, type RunAuthority } from "../src/accounts/run-authority.ts";
@@ -233,4 +237,39 @@ test("an operator tool call without a platform port is refused by the executor a
   });
   expect(await port.invoke("delete_group", { groupId: "g1" }, signal())).toMatchObject({ ok: false, code: "operator_required" });
   expect(proposals).toEqual([]);
+});
+
+test("create_knowledge_base from attachments is rewritten from the run's own files; the model cannot name host paths", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "admin-port-kb-"));
+  try {
+    const made = (filename: string, text: string) => {
+      const bytes = new TextEncoder().encode(text); const path = join(dir, `${Math.random()}`); writeFileSync(path, bytes);
+      return { filename, mime: "text/markdown", sizeBytes: bytes.length, sha256: createHash("sha256").update(bytes).digest("hex"), path };
+    };
+    let files = [made("a.md", "one"), made("A.md", "two"), made("b.pdf", "three")];
+    const creates: unknown[] = [];
+    const accounts = { mcpIdempotencyRecord: () => null, claimMcpIdempotency: () => true, completeMcpIdempotency: () => {}, mcpIdempotencyTransaction: (fn: () => unknown) => fn() };
+    const job = { jobId: "11111111-2222-3333-4444-555555555555", name: "库", sourceKind: "upload", state: "awaiting_upload", percent: 0, phases: [], kbRef: null, error: null, report: null, agentIds: [], boundAgentIds: [], createdAt: 1, updatedAt: 2 };
+    const kbPort = {
+      hasCollector: () => true, get: () => job, list: () => ({ jobs: [] }), cancel: async () => job, retry: () => job, preview: async () => ({}),
+      create: (_a: string, body: { source: { files: Array<{ relPath: string }> } }) => { creates.push(body); return { ...job, files: body.source.files.map((f, i) => ({ fileId: `f${i}`, relPath: f.relPath, size: 1, received: 0 })) }; },
+      uploadChunk: (_a: string, _j: string, fileId: string, offset: number, bytes: Uint8Array) => ({ fileId, received: offset + bytes.length }),
+      startJob: () => ({ ...job, state: "queued" }),
+    };
+    const mk = () => createAdminPort({
+      principal, tenant: null, currentAgent: { ownerAccountId: "alice", agentId: "current" }, usable: async () => true,
+      currentFiles: () => files,
+      context: () => ({ principal, knowledgeJobs: { port: kbPort, accounts } } as unknown as ControlContext),
+      confirm: () => ({}), receipt: () => {},
+    });
+    const call = (source: unknown) => mk().invoke("create_knowledge_base", { name: "库", source, idempotencyKey: "k" }, signal());
+    expect(await call({ kind: "attachments" })).toMatchObject({ ok: true, payload: { jobId: job.jobId, state: "queued" } });
+    // Names are deduplicated case-insensitively before the service sees them.
+    expect(creates[0]).toMatchObject({ source: { kind: "upload", files: [{ relPath: "a.md" }, { relPath: "A (2).md" }, { relPath: "b.pdf" }] } });
+    files = [];
+    expect(await call({ kind: "attachments" })).toMatchObject({ ok: false, code: "invalid_arguments", message: expect.stringContaining("no attachments in this message") });
+    files = [made("a.md", "one")];
+    expect(await call({ kind: "upload_from_host", files: [{ relPath: "x.md", size: 1, sha256: "0".repeat(64), path: "/etc/passwd" }] })).toMatchObject({ ok: false, code: "invalid_arguments" });
+    expect(creates).toHaveLength(1);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });
