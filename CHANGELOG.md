@@ -5,12 +5,8 @@ Family-channel notes for the `voxloom` executable. The shipped version is
 `bun run install:local` copies the latest section into `manifest.json`
 when `--notes` is omitted.
 
-## 0.1.6 - 2026-11-02
 
-Rebuild release: no functional changes since 0.1.5. Republished through the
-full verify + publish:family pipeline.
-
-## 0.1.5 - 2026-11-02
+## Unreleased
 
 ### Personal memory tools and page (memory M4)
 
@@ -30,6 +26,15 @@ Spec: `docs/superpowers/specs/2026-11-04-conversational-administration-design.md
 - Knowledge-base creation on MCP: `preview_dingtalk_knowledge`, `create_knowledge_base`, `get_knowledge_job`, `list_knowledge_jobs`, `cancel_knowledge_job` and `retry_knowledge_job` (one active job per account, idempotent create, stable errors such as `knowledge_job_active` and `dingtalk_login_required`).
 - Conversational administration: interactive own-account runs (Workbench, web task page, registered DingTalk sender) get the `voxloom_admin.*` (Agents, models, MCP servers, loops) and `voxloom_knowledge.*` (knowledge bases and knowledge jobs) tools with the same names and results as MCP. They are unavailable in scheduled, delegated, shared-group and rehearsal runs, with the reason shown in 「关于你自己」. Widening `update_agent` changes return `awaiting_user_approval` and are approved in DingTalk (「确认 码」), the Workbench card or the Console task page.
 - The `voxloom` and `voxloom-self-management` skills document the new tools, flows and refusal codes.
+
+## 0.1.6 - 2026-11-02
+
+Rebuild release: no functional changes since 0.1.5. Republished through the
+full verify + publish:family pipeline.
+
+
+## 0.1.5 - 2026-11-02
+
 
 Subtraction program (analysis: `docs/superpowers/specs/2026-10-17-voxloom-subtraction-analysis.md`, status in its section 12) and the general-Agent-only program (`docs/superpowers/specs/2026-10-18-general-agent-only.md`, status in its section 6).
 
