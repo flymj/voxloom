@@ -30,10 +30,10 @@ test("one provider per chat namespace; operations, grants and binding derive fro
     expect(Object.keys(p.operations)).toEqual(groups[i]!.tools.map(t => t.name));
     for (const tool of groups[i]!.tools) expect(p.operations[tool.name]).toEqual({ description: tool.description, parameters: tool.inputSchema });
   });
-  expect(Object.keys(all[0]!.operations)).toHaveLength(20);
-  expect(Object.keys(all[1]!.operations)).toHaveLength(15);
+  // Sizes follow the catalog; the Runtime cap (32 per provider) is what must hold.
+  for (const provider of all) expect(Object.keys(provider.operations).length).toBeLessThanOrEqual(32);
   expect(Object.keys(all[1]!.operations)).toContain("create_knowledge_base");
-  expect(Object.keys(all[2]!.operations)).toHaveLength(17);
+  expect(Object.keys(all[1]!.operations)).toContain("remember");
   // Without the operator flag the platform namespace is not granted at all; with it, it is a third grant.
   expect(binding.grants).toEqual(groups.slice(0, 2).map(g => ({ provider_id: g.providerId, operations: g.tools.map(t => t.name) })));
   expect(binding.grants).toHaveLength(2);
