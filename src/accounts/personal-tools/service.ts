@@ -130,6 +130,7 @@ import type { GrantResolver } from "../../grants/resolver.ts";
 import { builtinSkillIndex } from "../../skills/host-skills.ts";
 import { libraryEntriesAt, materializeExtraSkillScope, resolveRunSkillScope, type SkillOwner } from "../../skills/run-skill-scope.ts";
 import { prepareAccountTenant } from "../tenant-layout.ts";
+import { SkillLibrary } from "../../skills/skill-library.ts";
 import { authorityDetail, authorityForAccount, describeAuthority, principalAccountId, requesterAccountId, requesterDetail, type RunAuthority, type RunRequester } from "../run-authority.ts";
 import { memberOf, parseTeamContext, roleOf, serializeTeamContext, teamSummary, taskDelegationSchema, type TaskDelegation, type TeamContextEnvelope, type TeamRole, type TeamSnapshot } from "./team-snapshot.ts";
 import { AgentArtifactService } from "./agent-artifacts.ts";
@@ -2052,7 +2053,10 @@ export class PersonalToolsService implements PersonalHttpService {
   /** The one personal-memory service of this host, built over the same manager that injects and learns; null when the feature is off. */
   personalMemoryService(): PersonalMemoryService | null {
     if (this.#personalMemory === undefined || !featureEnabled("personal-memory")) return null;
-    this.#memoryService ??= createPersonalMemoryService({ manager: this.#personalMemory });
+    this.#memoryService ??= createPersonalMemoryService({
+      manager: this.#personalMemory,
+      skillLibrary: accountId => this.#execution === null ? null : SkillLibrary.open(prepareAccountTenant(this.#execution.paths, accountId).root),
+    });
     return this.#memoryService;
   }
 

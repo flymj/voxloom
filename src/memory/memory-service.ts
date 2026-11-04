@@ -9,6 +9,10 @@ import { OutcomeMemory } from "../knowledge/outcome-memory.ts";
 import { KnowledgeRetriever } from "../knowledge/retriever.ts";
 import type { WorkspaceStore } from "../workspaces/workspace-store.ts";
 import { classifyPersonText } from "./person-admission.ts";
+import { skillMarkdown, skillTextHasSecret } from "./skill-candidates.ts";
+import { SkillLibrary, SkillLibraryError } from "../skills/skill-library.ts";
+import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 
 /**
  * P2-1 one memory service over three scopes (design 2026-11-04 section 7):
@@ -78,6 +82,16 @@ export interface MemoryServiceOptions {
   now?: () => number;
   /** Surface recorded as the confirming channel; defaults to the Console. */
   via?: Exclude<MemoryVia, "group" | "host" | "cli">;
+  /** P2-4: the account's skill library, where an adopted skill candidate is installed. Absent: adopting is `unavailable`. */
+  skillLibrary?: (accountId: string) => SkillLibrary | null;
+}
+
+/** A Dream-made SKILL.md draft of one (account, Agent) store, as the owner sees it. */
+export interface SkillCandidateView {
+  candidateId: string; name: string; description: string; body: string;
+  /** Short codes of the memory entries it was built from (entries that no longer exist are omitted). */
+  sources: string[];
+  state: "pending" | "promoted" | "dismissed"; createdAt: number; promotedAt: number | null;
 }
 
 export const MEMORY_EXCERPT_CHARS = 200;
@@ -143,8 +157,10 @@ export class MemoryService {
   readonly #manager: MemoryStores;
   readonly #now: () => number;
   readonly #via: Exclude<MemoryVia, "group" | "host" | "cli">;
+  readonly #skillLibrary: ((accountId: string) => SkillLibrary | null) | undefined;
 
   constructor(options: MemoryServiceOptions) {
+    this.#skillLibrary = options.skillLibrary;
     this.#manager = options.manager;
     this.#now = options.now ?? Date.now;
     this.#via = options.via ?? "console";
@@ -281,6 +297,14 @@ export class MemoryService {
     return this.#guard(() => computeMemoryMetrics(store, this.#now()));
   }
 
+  /** The raw entry of exactly this scope's store (no layer fallback, never creates the person store); null when absent. For read-only adapters. */
+  peek(scope: MemoryScope, candidateId: string): MemoryEntry | null {
+    if (typeof candidateId !== "string" || candidateId === "" || candidateId.length > 128) return null;
+    if (this.#personAbsent(scope)) return null;
+    const entry = this.open(scope).memory().get(candidateId);
+    return entry === null || entry.status === "forgotten" ? null : entry;
+  }
+
   get(scope: MemoryScope, candidateId: string): PersonalMemoryDetail {
     const resolved = this.locate(scope, candidateId);
     if (this.#personAbsent(resolved)) throw new PersonalMemoryError("not_found", "没有找到这条记忆。");
@@ -406,9 +430,75 @@ export class MemoryService {
       const entry = this.#fetch(store, candidateId);
       this.#checkRevision(entry, expectedRevision);
       const result = store.memory().forget(candidateId, this.#actor(accountId), { rebuildJournal: () => store.rebuildDreamJournal() });
+      // P2-4: a pending skill draft quotes its source facts; erasing a fact erases the drafts built from it.
+      store.memory().dropSkillCandidatesFrom([candidateId, ...result.forgotten]);
       if (resolved.kind === "person") this.#rotateAgentEpochs(accountId);
       return { candidateId, forgetEpoch: result.forgetEpoch, forgotten: result.forgotten.length };
     });
+  }
+
+  /** P2-4: pending and adopted skill drafts of one personal (account, Agent) store, newest first. */
+  skillCandidates(scope: { accountId: string; agentId: string }): { candidates: SkillCandidateView[] } {
+    const store = this.open({ kind: "personal", ...scope });
+    return this.#guard(() => {
+      const memory = store.memory();
+      const candidates = memory.skillCandidates().filter(c => c.state !== "dismissed").sort((a, b) => b.createdAt - a.createdAt)
+        .map((c): SkillCandidateView => ({
+          candidateId: c.candidateId, name: c.name, description: c.description, body: c.body,
+          sources: c.sourceIds.map(id => memory.get(id)).filter((e): e is MemoryEntry => e !== null && e.status !== "forgotten").map(e => e.shortCode),
+          state: c.state, createdAt: c.createdAt, promotedAt: c.promotedAt,
+        }));
+      return { candidates };
+    });
+  }
+
+  /**
+   * Installs a pending draft into the account's skill library as an uploaded package. It is NOT enabled on any Agent. The text is
+   * secret-scanned again here (a draft is plain data in the store). A name that already exists in the library is `invalid_state`.
+   */
+  promoteSkillCandidate(scope: { accountId: string; agentId: string }, candidateId: string): { name: string; digest: string; level: string } {
+    const store = this.open({ kind: "personal", ...scope });
+    const library = this.#skillLibrary?.(scope.accountId) ?? null;
+    if (library === null) throw new PersonalMemoryError("unavailable", "技能库暂时不可用。");
+    return this.#guard(() => {
+      const memory = store.memory();
+      const draft = this.#pendingDraft(store, candidateId);
+      const markdown = skillMarkdown(draft);
+      if (skillTextHasSecret(markdown)) throw new PersonalMemoryError("secret_detected", "内容像是密钥或令牌，未保存。");
+      const staging = join(library.root, ".staging", `memory-skill-${crypto.randomUUID()}`);
+      let entry;
+      try {
+        mkdirSync(staging, { recursive: true, mode: 0o700 });
+        const file = join(staging, "SKILL.md");
+        writeFileSync(file, markdown, { mode: 0o600 });
+        entry = library.install({ kind: "skill_md", file }, { actor: scope.accountId, origin: "upload:memory-skill-candidate" });
+      } catch (error) {
+        if (error instanceof SkillLibraryError) {
+          throw new PersonalMemoryError(error.code === "skill_exists" ? "invalid_state" : "invalid_arguments",
+            error.code === "skill_exists" ? "技能库里已经有同名技能。" : "这份技能草稿不能作为技能安装。");
+        }
+        throw error;
+      } finally { rmSync(staging, { recursive: true, force: true }); }
+      memory.setSkillCandidateState(candidateId, "promoted", this.#now());
+      return { name: entry.name, digest: entry.digest, level: entry.level };
+    });
+  }
+
+  dismissSkillCandidate(scope: { accountId: string; agentId: string }, candidateId: string): { candidateId: string; state: "dismissed" } {
+    const store = this.open({ kind: "personal", ...scope });
+    return this.#guard(() => {
+      this.#pendingDraft(store, candidateId);
+      store.memory().setSkillCandidateState(candidateId, "dismissed", this.#now());
+      return { candidateId, state: "dismissed" as const };
+    });
+  }
+
+  #pendingDraft(store: WorkspaceStore, candidateId: string): { name: string; description: string; body: string } {
+    if (typeof candidateId !== "string" || candidateId === "" || candidateId.length > 128) throw new PersonalMemoryError("invalid_arguments", "candidateId is invalid.");
+    const draft = store.memory().skillCandidate(candidateId);
+    if (draft === null) throw new PersonalMemoryError("not_found", "没有找到这份技能候选。");
+    if (draft.state !== "pending") throw new PersonalMemoryError("invalid_state", "这份技能候选已经处理过。");
+    return draft;
   }
 
   #rotateAgentEpochs(accountId: string): void {

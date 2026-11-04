@@ -443,11 +443,30 @@ function rebuildWithWiderCheck(db: Database, table: string, widen: (ddl: string)
   }
 }
 
+/**
+ * Workspace 30 (P2-4 procedure -> skill): Dream's SKILL.md drafts for the owner to adopt or dismiss. Personal stores only fill it;
+ * nothing here installs anything. `source_ids_json` are the procedure facts the draft was built from.
+ */
+const MEMORY_SKILL_CANDIDATES_TABLE = `
+  CREATE TABLE IF NOT EXISTS memory_skill_candidates(
+    candidate_id TEXT PRIMARY KEY,
+    created_at INTEGER NOT NULL,
+    name TEXT NOT NULL,
+    description TEXT NOT NULL,
+    body TEXT NOT NULL,
+    source_ids_json TEXT NOT NULL DEFAULT '[]',
+    state TEXT NOT NULL DEFAULT 'pending' CHECK(state IN ('pending','promoted','dismissed')),
+    promoted_at INTEGER
+  );
+  CREATE INDEX IF NOT EXISTS idx_memory_skill_candidates_state ON memory_skill_candidates(state, created_at);
+`;
+
 export function ensureMemorySchema(db: Database, now: number): void {
   db.exec(MEMORY_TABLES);
   db.exec(MEMORY_INJECTION_TABLES);
   db.exec(MEMORY_M5_TABLES);
   db.exec(MEMORY_OUTCOME_INDEX_TABLE);
+  db.exec(MEMORY_SKILL_CANDIDATES_TABLE);
   // M4: diagnostics only (plan "knowledge_queries 增加 inbox_id").
   if (tableExists(db, "knowledge_queries")) addColumn(db, "knowledge_queries", "inbox_id", "TEXT");
   if (!tableExists(db, "dynamic_candidates")) db.exec(DYNAMIC_CANDIDATES_V21);

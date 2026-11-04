@@ -7,6 +7,7 @@ import { CHAT_NAMESPACE_MAX_OPERATIONS, CONTROL_TOOLS, MANAGEMENT_MCP_TOOLS, MCP
 import { executeControlTool, type ControlContext } from "../src/control/execute.ts";
 import { MEMORY_TOOLS } from "../src/control/memory-tools.ts";
 import { PersonalMemoryManager } from "../src/knowledge/personal-memory.ts";
+import { SkillLibrary } from "../src/skills/skill-library.ts";
 import { createPersonalMemoryService } from "../src/knowledge/personal-memory-service.ts";
 
 const dirs: string[] = [];
@@ -26,9 +27,9 @@ function context(over: Partial<ControlContext> & { principal?: ControlContext["p
 }
 const run = (name: string, args: Record<string, unknown>, ctx: ControlContext) => executeControlTool(name, args, ctx);
 
-test("the eight memory tools live in voxloom_knowledge: 16 operations, still one namespace per domain", () => {
+test("the ten memory tools live in voxloom_knowledge: 18 operations, still one namespace per domain", () => {
   const knowledge = chatControlNamespaces().find(group => group.namespace === "voxloom_knowledge")!;
-  expect(knowledge.tools.length).toBe(16);
+  expect(knowledge.tools.length).toBe(18);
   expect(knowledge.tools.length).toBeLessThanOrEqual(CHAT_NAMESPACE_MAX_OPERATIONS);
   expect(chatControlNamespaces()).toHaveLength(3);
   for (const name of MEMORY_TOOLS) {
@@ -41,10 +42,10 @@ test("the eight memory tools live in voxloom_knowledge: 16 operations, still one
     expect(spec.inputSchema.required ?? []).not.toContain("agentId");
   }
   expect(CONTROL_TOOLS.filter(t => MEMORY_TOOLS.has(t.name)).map(t => [t.name, t.effect]).sort()).toEqual([
-    ["forget_memory", "write"], ["get_memory", "read"], ["list_memories", "read"], ["memory_metrics", "read"], ["recall_memory", "read"], ["remember", "write"], ["restore_memory", "write"], ["retire_memory", "write"],
+    ["forget_memory", "write"], ["get_memory", "read"], ["list_memories", "read"], ["list_skill_candidates", "read"], ["memory_metrics", "read"], ["promote_skill_candidate", "write"], ["recall_memory", "read"], ["remember", "write"], ["restore_memory", "write"], ["retire_memory", "write"],
   ]);
   expect(CONTROL_TOOLS.find(t => t.name === "forget_memory")!.description).toMatch(/IRREVERSIBLE/);
-  for (const name of ["remember", "retire_memory", "restore_memory", "forget_memory"]) expect(MANAGEMENT_MCP_TOOLS.has(name)).toBe(true);
+  for (const name of ["remember", "retire_memory", "restore_memory", "forget_memory", "promote_skill_candidate"]) expect(MANAGEMENT_MCP_TOOLS.has(name)).toBe(true);
   // The Runtime caps a binding at 8 grants: two namespaces, so the memory tools add none.
   expect(chatControlNamespaces().length).toBeLessThanOrEqual(8);
 });
@@ -123,5 +124,24 @@ test("scope person addresses the cross-Agent layer without an agentId; a secret 
   const stranger: ControlContext = { ...ctx, principal: { userId: "bob", displayName: "Bob", preset: "management" } };
   expect(((await run("list_memories", { scope: "person" }, stranger)).payload as { entries: unknown[] }).entries).toEqual([]);
   expect((await run("forget_memory", { scope: "person", candidateId: id, expectedRevision: 1 }, ctx)).payload).toMatchObject({ forgotten: 1 });
-  for (const name of MEMORY_TOOLS) expect(CONTROL_TOOLS.find(t => t.name === name)!.inputSchema.properties).toHaveProperty("scope");
+  for (const name of [...MEMORY_TOOLS].filter(n => !n.endsWith("_skill_candidate") && !n.endsWith("_skill_candidates"))) expect(CONTROL_TOOLS.find(t => t.name === name)!.inputSchema.properties).toHaveProperty("scope");
+});
+
+test("list_skill_candidates / promote_skill_candidate: read lists the drafts, promote installs into the library and needs a visible Agent", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "cmt-skill-")); dirs.push(dir);
+  const manager = new PersonalMemoryManager(dir); managers.push(manager);
+  const library = SkillLibrary.open(mkdtempSync(join(tmpdir(), "cmt-lib-")));
+  const personalMemory = createPersonalMemoryService({ manager, skillLibrary: () => library });
+  const ctx = context({ personalMemory });
+  const made = manager.open({ accountId: "alice", agentId: "helper" }).memory()
+    .addSkillCandidate({ name: "memory-smoke", description: "d", body: "# t\n\n## 步骤\n\n1. run smoke\n", sourceIds: ["x"], createdAt: 1 })!;
+  const listed = await run("list_skill_candidates", { agentId: "helper" }, ctx);
+  expect((listed.payload as { candidates: Array<{ name: string }> }).candidates.map(c => c.name)).toEqual(["memory-smoke"]);
+  expect(await run("promote_skill_candidate", { agentId: "ghost", candidateId: made.candidateId }, ctx)).toMatchObject({ isError: true, payload: { code: "not_found" } });
+  expect(await run("promote_skill_candidate", { agentId: "helper" }, ctx)).toMatchObject({ isError: true });
+  expect(library.list()).toHaveLength(0);
+  const promoted = await run("promote_skill_candidate", { agentId: "helper", candidateId: made.candidateId }, ctx);
+  expect(promoted.payload).toMatchObject({ name: "memory-smoke", level: "read" });
+  expect(library.list().map(item => item.name)).toEqual(["memory-smoke"]);
+  expect(await run("promote_skill_candidate", { agentId: "helper", candidateId: made.candidateId }, ctx)).toMatchObject({ isError: true, payload: { code: "invalid_state" } });
 });

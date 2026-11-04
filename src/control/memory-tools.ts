@@ -5,6 +5,7 @@ import type { ControlContext } from "./execute.ts";
 /** Personal memory tools (domain `knowledge`): thin argument parsing over the shared {@link PersonalMemoryService}. */
 export const MEMORY_TOOLS: ReadonlySet<string> = new Set([
   "list_memories", "get_memory", "remember", "recall_memory", "retire_memory", "restore_memory", "forget_memory", "memory_metrics",
+  "list_skill_candidates", "promote_skill_candidate",
 ]);
 
 /** The person layer ignores the Agent; the scope type still carries one. */
@@ -61,6 +62,8 @@ export function executeMemoryTool(name: string, args: Record<string, unknown>, c
       case "retire_memory": { const id = candidateId(); const rev = requireRevision(args.expectedRevision, "expectedRevision"); run = (service, scope) => service.retire(scope, id, rev); break; }
       case "restore_memory": { const id = candidateId(); run = (service, scope) => service.restore(scope, id); break; }
       case "forget_memory": { const id = candidateId(); const rev = requireRevision(args.expectedRevision, "expectedRevision"); run = (service, scope) => service.forget(scope, id, rev); break; }
+      case "list_skill_candidates": run = (service, scope) => service.skillCandidates(scope); break;
+      case "promote_skill_candidate": { const id = candidateId(); run = (service, scope) => service.promoteSkillCandidate(scope, id); break; }
       default: throw new McpToolError("unknown_tool", `Unknown tool: ${name}`);
     }
     const service = context.personalMemory;

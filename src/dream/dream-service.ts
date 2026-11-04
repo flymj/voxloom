@@ -4,6 +4,7 @@ import { z } from "zod";
 import { PLATFORM_DEFAULT_MODEL_ID } from "../config/managed-model-selection.ts";
 import type { AgentDefinition, ConversationInstallation } from "../domain.ts";
 import { consolidationMessages, parseConsolidationAnswer } from "../../node_modules/@aerie/agent-core/src/rpc-server/memory-consolidate.ts";
+import { buildSkillDraft, parsePolishedSteps, planSkillClusters, polishMessages, skillTextHasSecret, SKILL_CANDIDATES_PENDING_MAX, SKILL_CANDIDATES_PER_DAY } from "../memory/skill-candidates.ts";
 import { applyConsolidation, CONSOLIDATION_CLUSTERS_PER_DAY, CONSOLIDATION_FACT_TYPES, planPersonalConsolidation } from "../knowledge/memory-consolidation.ts";
 import { DynamicKnowledgeService } from "../knowledge/dynamic-service.ts";
 import { personalMemoryIdentity, personalMemoryMarker, personMemoryIdentity } from "../knowledge/personal-memory.ts";
@@ -154,6 +155,12 @@ const eligible = (message: ConversationMessageRecord) =>
 /** Pre-M3 selection: chunks planned before the upgrade keep the count they were planned with. */
 const eligibleBeforeM3 = (message: ConversationMessageRecord) =>
   (message.messageType === "text" || message.messageType === "rich_text") && message.text.trim() !== "";
+
+/** Model calls already spent on `day` by the personal memory phases (consolidation clusters + skill-draft polish). */
+function dailyModelCalls(memory: { audits(): Array<{ action: string; detail: Record<string, unknown> }> }, day: string): number {
+  return memory.audits().filter(a => (a.action === "dream.consolidated" || a.action === "dream.skill_candidates") && a.detail.day === day)
+    .reduce((n, a) => n + Number(a.detail.clusters ?? 0), 0);
+}
 
 export interface DreamRuntimePort {
   run(input: GenericRunInput): Promise<RuntimeRunResult>;
@@ -320,6 +327,8 @@ export class DreamService {
     }
     // P1-2: personal stores only; a failure here never fails the Dream day.
     if (personalIdentity !== null) {
+      // P2-4 first: a recurring procedure becomes a skill draft before consolidation could merge its facts away.
+      try { await this.#skillCandidates(memory, agent, scopeInstallationId, personalIdentity, day); } catch { /* next day retries */ }
       try { await this.#consolidate(memory, agent, scopeInstallationId, personalIdentity, day); } catch { /* counted nowhere: next day retries */ }
     }
     ledger.rebuild(day,this.#now());
@@ -340,14 +349,56 @@ export class DreamService {
     finally { memory.recordAudit("dream.person_day", { day }); }
   }
 
+  /**
+   * P2-4: >= 3 near-duplicate procedure facts become a pending skill draft (host template; never installed here). At most
+   * SKILL_CANDIDATES_PER_DAY new drafts per store and day. The model only rewords the steps, one call per draft, and those calls
+   * share the day's CONSOLIDATION_CLUSTERS_PER_DAY budget; without budget (or when the model fails) the template steps stand.
+   */
+  async #skillCandidates(
+    memory: WorkspaceStore["memory"] extends () => infer M ? M : never, agent: AgentDefinition, scopeInstallationId: string,
+    identity: { workspaceId: string; installationId: string }, day: string,
+  ): Promise<void> {
+    const pending = memory.skillCandidates("pending").length;
+    const made = memory.audits().filter(a => a.action === "dream.skill_candidates" && a.detail.day === day).reduce((n, a) => n + Number(a.detail.created ?? 0), 0);
+    let room = Math.min(SKILL_CANDIDATES_PER_DAY - made, SKILL_CANDIDATES_PENDING_MAX - pending);
+    if (room <= 0) return;
+    const epoch = memory.forgetEpoch();
+    let created = 0, asked = 0;
+    for (const cluster of planSkillClusters(memory.list({ status: "active" }), this.#now())) {
+      if (room <= 0 || memory.forgetEpoch() !== epoch) break;
+      let steps: string[] | undefined;
+      if (CONSOLIDATION_CLUSTERS_PER_DAY - dailyModelCalls(memory, day) - asked > 0) {
+        asked += 1;
+        try {
+          const { system, user } = polishMessages(cluster);
+          const result = await this.#runtime.run({
+            correlationId: `dream-skill:${scopeInstallationId}:${day}:${cluster[0]!.candidateId}`,
+            sessionScopeId: `${scopeInstallationId}:dream-skill:${day}:fe${epoch}`,
+            workspaceId: identity.workspaceId, instructionRevision: agent.revision, agentId: agent.agentId, skills: agent.skills,
+            requestedCapabilities: ["read"], telemetry: { source: "analysis", installationId: identity.installationId },
+            instructions: [agent.instructions, system], modelId: this.#resolveModelId(agent, agent.memoryModelId ?? agent.modelId),
+            thinkingEffort: agent.thinkingEffort, message: user,
+          });
+          if (result.status === "completed" && memory.forgetEpoch() === epoch) steps = parsePolishedSteps(result.resultText) ?? undefined;
+        } catch { /* template steps stand */ }
+        if (memory.forgetEpoch() !== epoch) break;
+      }
+      const draft = buildSkillDraft(cluster, steps);
+      if (skillTextHasSecret(`${draft.description}\n${draft.body}`)) continue;
+      if (memory.addSkillCandidate({ name: draft.name, description: draft.description, body: draft.body, sourceIds: draft.sourceIds, createdAt: this.#now() }) !== null) {
+        created += 1;
+        room -= 1;
+      }
+    }
+    if (asked > 0 || created > 0) memory.recordAudit("dream.skill_candidates", { day, created, clusters: asked });
+  }
+
   /** At most CONSOLIDATION_CLUSTERS_PER_DAY model calls per store per day (audited), none after a forget lands mid-phase. */
   async #consolidate(
     memory: WorkspaceStore["memory"] extends () => infer M ? M : never, agent: AgentDefinition, scopeInstallationId: string,
     identity: { workspaceId: string; installationId: string }, day: string,
   ): Promise<void> {
-    const spent = memory.audits().filter(a => a.action === "dream.consolidated" && a.detail.day === day)
-      .reduce((n, a) => n + Number(a.detail.clusters ?? 0), 0);
-    const budget = CONSOLIDATION_CLUSTERS_PER_DAY - spent;
+    const budget = CONSOLIDATION_CLUSTERS_PER_DAY - dailyModelCalls(memory, day);
     if (budget <= 0) return;
     const epoch = memory.forgetEpoch();
     const clusters = planPersonalConsolidation(memory.list({ status: "active" }), budget, this.#now());

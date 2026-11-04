@@ -9,6 +9,7 @@ import { ACCOUNT_SCHEMA, AccountStore, type AccountSession } from "../src/accoun
 import { PersonalHttp } from "../src/accounts/personal-tools/http.ts";
 import type { PersonalHttpService } from "../src/accounts/personal-tools/http-contract.ts";
 import { PersonalMemoryManager } from "../src/knowledge/personal-memory.ts";
+import { SkillLibrary } from "../src/skills/skill-library.ts";
 import { createPersonalMemoryService } from "../src/knowledge/personal-memory-service.ts";
 
 const origin = "https://console.example";
@@ -30,11 +31,12 @@ async function fixture(options: { memory?: boolean } = {}) {
   const bob = await store.register({ username: "bobby", password: "Bobby-password-123" });
   const dir = mkdtempSync(join(tmpdir(), "pmh-")); dirs.push(dir);
   const manager = new PersonalMemoryManager(dir); managers.push(manager);
-  const memory = createPersonalMemoryService({ manager });
+  const library = SkillLibrary.open(mkdtempSync(join(tmpdir(), "pmh-lib-")));
+  const memory = createPersonalMemoryService({ manager, skillLibrary: () => library });
   const service = { personalMemoryService: () => (options.memory === false ? null : memory) } as unknown as PersonalHttpService;
   const agents = (userId: string) => (userId === alice.user.userId ? [{ ownerAccountId: userId, agentId: "helper", name: "Helper" }] : []) as never;
   const http = new PersonalHttp({ origin, auth: new AccountHttp(store, origin), service, agents });
-  return { alice, bob, http, memory, manager };
+  return { alice, bob, http, memory, manager, library };
 }
 function request(session: AccountSession | null, path: string, method = "GET", body?: unknown, originHeader = origin): Request {
   return new Request(origin + path, {
@@ -139,4 +141,23 @@ test("the _person pseudo Agent addresses the cross-Agent layer; scope person rem
   expect((await call(f, f.bob, `${base}/_person/${id}`)).status).toBe(404);
   expect((await call(f, f.alice, `${base}/_person/${id}/retire`, "POST", { expectedRevision: 1 })).json).toMatchObject({ status: "retired" });
   expect((await call(f, f.alice, `${base}/_person/${id}/forget`, "POST", { expectedRevision: 2 })).json).toMatchObject({ forgotten: 1 });
+});
+
+test("P2-4 skill candidates: list, promote into the library, dismiss; another account and the person pseudo Agent are refused", async () => {
+  const f = await fixture();
+  const memory = f.manager.open({ accountId: f.alice.user.userId, agentId: "helper" }).memory();
+  const a = memory.addSkillCandidate({ name: "memory-a", description: "d", body: "# a\n\n1. x\n", sourceIds: ["s1"], createdAt: 1 })!;
+  const b = memory.addSkillCandidate({ name: "memory-b", description: "d", body: "# b\n\n1. y\n", sourceIds: ["s2"], createdAt: 2 })!;
+  const listed = await call(f, f.alice, `${base}/helper/skill-candidates`);
+  expect(listed.status).toBe(200);
+  expect(listed.json.candidates.map((c: any) => c.name).sort()).toEqual(["memory-a", "memory-b"]);
+  expect((await call(f, f.bob, `${base}/helper/skill-candidates`)).status).toBe(404);
+  expect((await call(f, f.alice, `${base}/_person/skill-candidates`)).status).toBe(404);
+  const promoted = await call(f, f.alice, `${base}/helper/skill-candidates/${a.candidateId}/promote`, "POST", {});
+  expect(promoted.json).toMatchObject({ name: "memory-a", level: "read" });
+  expect(f.library.list().map(item => item.name)).toEqual(["memory-a"]);
+  expect((await call(f, f.alice, `${base}/helper/skill-candidates/${a.candidateId}/promote`, "POST", {})).status).toBe(409);
+  expect((await call(f, f.alice, `${base}/helper/skill-candidates/${b.candidateId}/dismiss`, "POST", {})).json).toMatchObject({ state: "dismissed" });
+  expect((await call(f, f.alice, `${base}/helper/skill-candidates`)).json.candidates).toMatchObject([{ name: "memory-a", state: "promoted" }]);
+  expect(f.library.list()).toHaveLength(1);
 });

@@ -73,3 +73,24 @@ export function parseMetrics(value: unknown): MemoryMetrics | null {
 
 export const metricsLine = (m: MemoryMetrics): string =>
   `档案 ${m.profile} · 观察 ${m.observation} · 待确认 ${m.pending} · 结果 ${m.outcome} · 近 7 天注入 ${m.injections7d} 次`;
+
+/** P2-4: a Dream-made SKILL.md draft of one Agent's recurring procedure memories. */
+export interface SkillCandidate {
+  candidateId: string; name: string; description: string; body: string; sources: string[]; state: "pending" | "promoted"; createdAt: number;
+}
+export const skillsPath = (agentId: string): string => `${base}/${encodeURIComponent(agentId)}/skill-candidates`;
+export const skillActionPath = (agentId: string, candidateId: string, action: "promote" | "dismiss"): string =>
+  `${skillsPath(agentId)}/${encodeURIComponent(candidateId)}/${action}`;
+
+export function parseSkillCandidates(value: unknown): SkillCandidate[] {
+  const list = rec(value).candidates;
+  if (!Array.isArray(list)) return [];
+  return list.flatMap((raw): SkillCandidate[] => {
+    const item = rec(raw);
+    if (typeof item.candidateId !== "string" || (item.state !== "pending" && item.state !== "promoted")) return [];
+    return [{
+      candidateId: item.candidateId, name: String(item.name ?? ""), description: String(item.description ?? ""), body: String(item.body ?? ""),
+      sources: Array.isArray(item.sources) ? item.sources.map(String) : [], state: item.state, createdAt: Number(item.createdAt ?? 0),
+    }];
+  });
+}

@@ -453,6 +453,20 @@ function confirmedByPrivileged(row: { confirmed_via: MemoryVia | null; confirmed
   return row.confirmed_via === "group" && row.confirmed_role !== "member";
 }
 
+export type SkillCandidateState = "pending" | "promoted" | "dismissed";
+export interface SkillCandidate {
+  candidateId: string; createdAt: number; name: string; description: string; body: string;
+  sourceIds: string[]; state: SkillCandidateState; promotedAt: number | null;
+}
+interface SkillCandidateRow {
+  candidate_id: string; created_at: number; name: string; description: string; body: string;
+  source_ids_json: string; state: SkillCandidateState; promoted_at: number | null;
+}
+function skillCandidateFromRow(row: SkillCandidateRow): SkillCandidate {
+  return { candidateId: row.candidate_id, createdAt: row.created_at, name: row.name, description: row.description, body: row.body,
+    sourceIds: JSON.parse(row.source_ids_json) as string[], state: row.state, promotedAt: row.promoted_at };
+}
+
 export class MemoryLifecycleService {
   readonly #db: Database;
   readonly #installationId: string;
@@ -627,6 +641,53 @@ export class MemoryLifecycleService {
       VALUES(?,?,?,?,?,?,?,?,?)`).run(action, outcome, input.reason ?? "", input.candidateId ?? null,
       input.actor?.actorId ?? null, input.actor?.role ?? null, input.actor?.via ?? null,
       JSON.stringify(input.detail ?? {}), this.#now());
+  }
+
+  // ---- P2-4 skill candidates (personal stores; table `memory_skill_candidates`) -------------------------------------------------
+
+  skillCandidates(state?: SkillCandidateState): SkillCandidate[] {
+    const rows = this.#db.query("SELECT * FROM memory_skill_candidates WHERE (?1 IS NULL OR state=?1) ORDER BY created_at,candidate_id").all(state ?? null) as SkillCandidateRow[];
+    return rows.map(skillCandidateFromRow);
+  }
+
+  skillCandidate(candidateId: string): SkillCandidate | null {
+    const row = this.#db.query("SELECT * FROM memory_skill_candidates WHERE candidate_id=?").get(candidateId) as SkillCandidateRow | null;
+    return row === null ? null : skillCandidateFromRow(row);
+  }
+
+  /** Inserts a pending draft; a draft whose source set (or name) already exists in any state is not made again. Returns null then. */
+  addSkillCandidate(input: { name: string; description: string; body: string; sourceIds: readonly string[]; createdAt: number }): SkillCandidate | null {
+    const key = JSON.stringify([...input.sourceIds].sort());
+    const clash = (this.#db.query("SELECT candidate_id,source_ids_json,name FROM memory_skill_candidates").all() as Array<{ candidate_id: string; source_ids_json: string; name: string }>)
+      .some(row => row.name === input.name || JSON.stringify((JSON.parse(row.source_ids_json) as string[]).slice().sort()) === key);
+    if (clash) return null;
+    const candidateId = crypto.randomUUID();
+    this.#db.query("INSERT INTO memory_skill_candidates(candidate_id,created_at,name,description,body,source_ids_json,state) VALUES(?,?,?,?,?,?,'pending')")
+      .run(candidateId, input.createdAt, input.name, input.description, input.body, JSON.stringify([...input.sourceIds]));
+    this.#audit("skill_candidate.created", "applied", { detail: { name: input.name, sources: input.sourceIds.length } });
+    return this.skillCandidate(candidateId);
+  }
+
+  setSkillCandidateState(candidateId: string, state: "promoted" | "dismissed", now: number): SkillCandidate {
+    const found = this.skillCandidate(candidateId);
+    if (found === null) throw new MemoryLifecycleError("not_found", "skill candidate not found");
+    if (found.state !== "pending") throw new MemoryLifecycleError("invalid_state", `skill candidate is ${found.state}`);
+    this.#db.query("UPDATE memory_skill_candidates SET state=?,promoted_at=? WHERE candidate_id=?").run(state, state === "promoted" ? now : null, candidateId);
+    this.#audit(`skill_candidate.${state}`, "applied", { detail: { name: found.name } });
+    return this.skillCandidate(candidateId)!;
+  }
+
+  /** A forget of a source fact erases the drafts built from it (their body quotes the fact). */
+  dropSkillCandidatesFrom(candidateIds: readonly string[]): number {
+    const gone = new Set(candidateIds);
+    let dropped = 0;
+    for (const row of this.#db.query("SELECT candidate_id,source_ids_json FROM memory_skill_candidates WHERE state='pending'").all() as Array<{ candidate_id: string; source_ids_json: string }>) {
+      if ((JSON.parse(row.source_ids_json) as string[]).some(id => gone.has(id))) {
+        this.#db.query("DELETE FROM memory_skill_candidates WHERE candidate_id=?").run(row.candidate_id);
+        dropped += 1;
+      }
+    }
+    return dropped;
   }
 
   /** Personal-memory migration (design 15.2): a generic audit row; it never carries entry text. */
