@@ -2376,7 +2376,8 @@ export class WorkspaceStore {
   memoryInjections(): MemoryInjectionStore {
     this.#assertOpen();
     const memory = this.memory();
-    return new MemoryInjectionStore(this.#database, this.#now, (id) => memory.get(id), (actorId) => memory.memberSettings(actorId), this.memoryScopeKind());
+    return new MemoryInjectionStore(this.#database, this.#now, (id) => memory.get(id), (actorId) => memory.memberSettings(actorId), this.memoryScopeKind(),
+      (ids, now) => { memory.renewObservations(ids, now); });
   }
 
   /** Outcome memory: per-target failure counters (workspace 28). */
@@ -2397,6 +2398,7 @@ export class WorkspaceStore {
       this.#identity.installationId,
       this.#now,
       (database) => allocateCandidateShortCode(database, this.#generateCandidateShortCode),
+      () => this.memoryScopeKind() === "personal",
     );
   }
 

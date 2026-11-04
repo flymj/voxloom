@@ -10,6 +10,9 @@ import { createAccountStreamSendPort } from "./dispatch/account-stream-routing.t
 import { ChatAdapter, ensureChatConnection } from "./channels/chat/adapter.ts";
 import { resolveLocalExecution } from "./config/local-execution.ts";
 import { drainMemoryOutbox } from "./knowledge/memory-outbox.ts";
+import { loadTenantAgentDefinition, resolveAgentRuntimeModel } from "./accounts/personal-tools/agent-run.ts";
+import { OutcomeMemory } from "./knowledge/outcome-memory.ts";
+import { PERSONAL_MAX_ACTIVE } from "./knowledge/memory-lifecycle.ts";
 import { handleNegativeFeedback } from "./knowledge/memory-feedback.ts";
 import type { AcceptFeedback, ChannelHealth } from "./channels/contracts.ts";
 import { accessSync, constants, mkdirSync, realpathSync } from "node:fs";
@@ -299,6 +302,7 @@ export function maintainWorkspaces(
   registry: Registry,
   workspaces: WorkspaceManager,
   now: number,
+  personalMemory?: Pick<PersonalMemoryManager, "stores" | "open"> | null,
 ): void {
   for (const installation of registry.listInstallations()) {
     try {
@@ -314,10 +318,36 @@ export function maintainWorkspaces(
       // workspace commands surface the affected installation.
     }
   }
+  if (personalMemory !== null && personalMemory !== undefined && featureEnabled("personal-memory")) maintainPersonalStores(registry, personalMemory, now);
   try {
     registry.purgeRunLineage(now);
   } catch {
     // Retried by the next hourly pass.
+  }
+}
+
+/**
+ * M3 (P0-4): hygiene of every personal store, by store (not by DM installation): expired messages, expired unconfirmed entries,
+ * the outcome index bound, the 2,000-active cap and the memory outbox. Failures stay isolated per store.
+ */
+export function maintainPersonalStores(
+  registry: Registry,
+  personalMemory: Pick<PersonalMemoryManager, "stores" | "open">,
+  now: number,
+): void {
+  let stores: ReturnType<PersonalMemoryManager["stores"]> = [];
+  try { stores = personalMemory.stores(); } catch { return; }
+  for (const entry of stores) {
+    try {
+      const store = personalMemory.open(entry);
+      store.purgeExpiredMessages(now);
+      store.memory().expireUnconfirmed(now);
+      new OutcomeMemory(store).sweep(now);
+      store.memory().enforceCaps({ maxActive: PERSONAL_MAX_ACTIVE }, now);
+      drainMemoryOutbox(store, registry, now);
+    } catch {
+      // One damaged store never blocks the others; retried by the next hourly pass.
+    }
   }
 }
 
@@ -1264,9 +1294,15 @@ export class AppHost {
         dreamScheduler = new DreamScheduler({
           registry,
           workspaces,
-          service: new DreamService({ registry, workspaces, runtime }),
+          service: new DreamService({ registry, workspaces, runtime, resolveModelId: (agent, modelId) => resolveAgentRuntimeModel(paths, agent, modelId) }),
           ...(personalMemory === null ? {} : {
             personalMemory,
+            // M3: Workbench-only stores (no DM installation) dream under the live owner check of the account's own Agent.
+            resolveOwnerAgent: key => {
+              if (registry.accounts().getUser(key.accountId)?.enabled !== true) return null;
+              const agent = loadTenantAgentDefinition(paths, { ownerAccountId: key.accountId, agentId: key.agentId, revision: 0 });
+              return agent !== null && agent.enabled && agent.kind === "local" && agent.agentId === key.agentId ? { ...agent, ownerAccountId: key.accountId } : null;
+            },
             // M5: a personal Dream runs only while its DM installation still belongs to the store's account.
             resolveInstallationOwner: createInstallationOwnerResolver({
               registry, hostAccountId: PLATFORM_OWNER_ACCOUNT_ID,
@@ -1285,10 +1321,10 @@ export class AppHost {
         providerEnabled: (provider) => providerRegistered(provider),
       });
       channelSupervisor = supervisor;
-      maintainWorkspaces(registry, workspaces, Date.now());
+      maintainWorkspaces(registry, workspaces, Date.now(), personalMemory);
       maintainRepoCache(paths, Date.now());
       maintenanceTimer = setInterval(() => {
-        maintainWorkspaces(registry, workspaces, Date.now());
+        maintainWorkspaces(registry, workspaces, Date.now(), personalMemory);
         maintainRepoCache(paths, Date.now());
       }, WORKSPACE_MAINTENANCE_MS);
       maintenanceTimer.unref?.();

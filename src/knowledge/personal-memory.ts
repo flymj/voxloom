@@ -114,6 +114,14 @@ export class PersonalMemoryManager {
    * The Dream scheduler uses it to give each such store one Dream. Malformed or foreign entries are skipped.
    */
   directStores(): Array<PersonalMemoryKey & { installationIds: string[] }> {
+    return this.stores().filter(item => item.installationIds.length > 0);
+  }
+
+  /**
+   * Every personal store under the root (marker present and matching its path), whether or not a DM installation was ever migrated
+   * into it: Workbench-only stores have empty `installationIds`. Scheduling and hygiene go by store, not by installation.
+   */
+  stores(): Array<PersonalMemoryKey & { installationIds: string[] }> {
     const found: Array<PersonalMemoryKey & { installationIds: string[] }> = [];
     if (!existsSync(this.#root)) return found;
     for (const account of readdirSync(this.#root)) {
@@ -123,8 +131,8 @@ export class PersonalMemoryManager {
       for (const agent of agents) {
         try {
           const marker = readPersonalMarker(join(accountDir, agent, personalMemoryIdentity(account, agent).workspaceId));
-          if (marker !== null && marker.accountId === account && marker.agentId === agent && (marker.migratedFrom ?? []).length > 0) {
-            found.push({ accountId: account, agentId: agent, installationIds: [...marker.migratedFrom!] });
+          if (marker !== null && marker.accountId === account && marker.agentId === agent) {
+            found.push({ accountId: account, agentId: agent, installationIds: [...(marker.migratedFrom ?? [])] });
           }
         } catch { /* not a personal store of this layout */ }
       }

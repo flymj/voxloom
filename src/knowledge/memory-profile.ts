@@ -263,13 +263,17 @@ export class MemoryInjectionStore {
   readonly #settings: (actorId: string) => Record<string, string>;
 
   readonly #scope: MemoryRenderScope;
+  /** P0-7: a bound injection or a tool read renews a personal observation's expiry (no-op for group stores). */
+  readonly #renew: (candidateIds: readonly string[], now: number) => void;
 
-  constructor(db: Database, now: () => number, entry: (candidateId: string) => MemoryEntry | null, settings: (actorId: string) => Record<string, string>, scope: MemoryRenderScope = "group") {
+  constructor(db: Database, now: () => number, entry: (candidateId: string) => MemoryEntry | null, settings: (actorId: string) => Record<string, string>, scope: MemoryRenderScope = "group",
+    renew: (candidateIds: readonly string[], now: number) => void = () => {}) {
     this.#scope = scope;
     this.#db = db;
     this.#now = now;
     this.#entry = entry;
     this.#settings = settings;
+    this.#renew = renew;
   }
 
   /**
@@ -373,6 +377,7 @@ export class MemoryInjectionStore {
         WHERE inbox_id=? AND admission_seq=? AND candidate_id=? AND state='frozen'`);
       let bound = 0;
       for (const id of new Set(candidateIds)) bound += Number(update.run(runtimeRunId, now, inboxId, admissionSeq, id).changes);
+      if (bound > 0) { try { this.#renew(candidateIds, now); } catch { /* renewal is best effort */ } }
       return bound;
     }).immediate();
   }
@@ -405,6 +410,7 @@ export class MemoryInjectionStore {
       for (const entry of input.entries) {
         insert.run(input.clientRequestId, input.toolCallId, input.runtimeSessionId, entry.candidateId, entry.revision, entry.contentDigest, now);
       }
+      try { this.#renew(input.entries.map(entry => entry.candidateId), now); } catch { /* renewal is best effort */ }
     }).immediate();
   }
 
