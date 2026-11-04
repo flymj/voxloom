@@ -100,7 +100,12 @@ For resource changes, use the same MCP management tools the Runtime exposes
 (`update_agent`, `publish_agent`, `list_knowledge_bases`, `query_knowledge`,
 `list_mcp_servers`, `test_mcp_server`, `add_mcp_server`, `remove_mcp_server`,
 `preview_dingtalk_knowledge`, `create_knowledge_base`, `get_knowledge_job`,
-`list_knowledge_jobs`, `cancel_knowledge_job`, `retry_knowledge_job`).
+`list_knowledge_jobs`, `cancel_knowledge_job`, `retry_knowledge_job`,
+`list_memories`, `get_memory`, `remember`, `recall_memory`, `retire_memory`,
+`restore_memory`, `forget_memory`). The memory tools act on the principal's own
+personal memory for one Agent (`agentId` is required over MCP); `remember`
+needs an `idempotencyKey`, and `forget_memory` is irreversible and needs the
+person's explicit confirmation first.
 Resource changes are revisioned; read first, preview/ack when the tool asks,
 and never acknowledge a widening change on the person's behalf. MCP
 `publish_agent` may create a `granted` entry, narrow it, or keep the existing

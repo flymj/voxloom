@@ -10,3 +10,15 @@
 .vs-use { display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; }
 .vs-high { background: var(--vl-error-bg); border-radius: 4px; }
 .vc-item.vs-high { padding-left: 6px; padding-right: 6px; }
+/* 记忆 page: grouped entry list over the shared tokens. */
+.personal-memory-page .pm-toolbar { display: flex; gap: var(--space-2, 8px); margin: var(--space-3, 12px) 0; }
+.personal-memory-page .pm-toolbar select { min-width: 220px; max-width: 100%; }
+.personal-memory-page .pm-remember { display: flex; gap: var(--space-2, 8px); margin-bottom: var(--space-4, 16px); }
+.personal-memory-page .pm-remember input { flex: 1; min-width: 0; }
+.personal-memory-page .pm-group { margin-bottom: var(--space-4, 16px); }
+.personal-memory-page .pm-group h2 { font-size: 14px; font-weight: 600; margin: 0 0 var(--space-2, 8px); }
+.personal-memory-page .pm-entry { padding: var(--space-3, 12px) 0; border-top: 1px solid var(--border, #e5e7eb); }
+.personal-memory-page .pm-entry-head { display: flex; gap: var(--space-2, 8px); align-items: baseline; flex-wrap: wrap; }
+.personal-memory-page .pm-excerpt { margin: 4px 0; overflow-wrap: anywhere; }
+.personal-memory-page .pm-entry-actions { display: flex; gap: var(--space-2, 8px); align-items: center; flex-wrap: wrap; margin-top: 6px; }
+.personal-memory-page .pm-warn { color: var(--danger, #b42318); font-size: 12px; }

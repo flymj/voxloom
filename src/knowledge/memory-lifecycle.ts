@@ -128,6 +128,8 @@ export interface AuthorizationTarget {
   confirmedBySteward?: boolean;
   /** Needed by the host actor, which may only touch origin host_outcome rows. */
   origin?: string;
+  /** The store is a person x agent store (owner governance); absent = group/installation store. */
+  personal?: boolean;
 }
 
 /**
@@ -153,9 +155,10 @@ export function authorizeLifecycle(
       : { allowed: false, reason: "member_scope" };
   }
   if (action === "forget") {
-    return actor.role === "operator"
-      ? { allowed: true, reason: "operator" }
-      : { allowed: false, reason: "forget_requires_operator" };
+    // A personal store belongs to one person: its steward (the owner) may forget their own entries (design 15.3, P0-2).
+    if (actor.role === "operator") return { allowed: true, reason: "operator" };
+    if (actor.role === "steward" && target.personal === true) return { allowed: true, reason: "personal_owner" };
+    return { allowed: false, reason: "forget_requires_operator" };
   }
   if (actor.role === "operator" || actor.role === "steward") return { allowed: true, reason: actor.role };
   if (action === "edit") return { allowed: false, reason: "edit_requires_steward" };
@@ -1045,7 +1048,7 @@ export class MemoryLifecycleService {
     const decision = authorizeLifecycle(action, {
       scope: row.scope, use: row.use, tier: row.tier, confirmedVia: row.confirmed_via,
       proposerActorId: row.proposer_actor_id, confirmedByActorId: row.confirmed_by_actor_id,
-      confirmedBySteward: confirmedByPrivileged(row), origin: row.origin,
+      confirmedBySteward: confirmedByPrivileged(row), origin: row.origin, personal: this.#personal(),
     }, actor);
     if (!decision.allowed) {
       throw new MemoryLifecycleError("forbidden", decision.reason, { action, candidateId: row.candidate_id, actor });

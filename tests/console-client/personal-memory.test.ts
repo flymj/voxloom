@@ -1,0 +1,94 @@
+import { expect, test } from "bun:test";
+import { featureHarness, flush } from "./support/feature-harness.ts";
+
+const owner = "c59e39d3-9e1a-4fd4-9fb3-23c9d2399cdd";
+const base = "/api/auth/v1/personal-memory";
+const entry = (over: Record<string, unknown>): any => ({
+  candidateId: "id-1", shortCode: "ABC234", title: "用 pnpm", excerpt: "我们用 pnpm 而不是 npm", kind: "convention", tier: "confirmed", use: "profile",
+  status: "active", origin: "explicit_remember", createdAt: Date.now() - 3_600_000, expiresAt: null, revision: 1, ...over,
+});
+const rows = [
+  entry({}),
+  entry({ candidateId: "id-2", shortCode: "DEF567", title: "常在周一提交", tier: "observation", use: "retrieval", origin: "dream" }),
+  entry({ candidateId: "id-3", shortCode: "GHJ789", title: "待定的事", tier: null, status: "pending" }),
+  entry({ candidateId: "id-4", shortCode: "KMN234", title: "部署结果", kind: "outcome", tier: "observation", use: "retrieval", origin: "host_outcome" }),
+  entry({ candidateId: "id-5", shortCode: "PQR345", title: "旧约定", status: "retired", revision: 4 }),
+];
+function server(state: { entries?: any[] | Error; agents?: any[]; post?: (path: string, body: any) => unknown } = {}) {
+  const agents = state.agents ?? [{ ownerAccountId: owner, agentId: "helper", name: "Helper" }, { ownerAccountId: "someone", agentId: "foreign", name: "Foreign" }];
+  return async (path: string, options?: any): Promise<unknown> => {
+    if (path === "/api/auth/v1/agents") return agents;
+    if (options?.method === "POST") { const reply = state.post?.(path, options.body); if (reply instanceof Error) throw reply; return reply ?? {}; }
+    if (path.startsWith(base)) { if (state.entries instanceof Error) throw state.entries; return { entries: state.entries ?? rows, forgetEpoch: 0 }; }
+    throw new Error("unexpected " + path);
+  };
+}
+async function open(state: Parameters<typeof server>[0] = {}) {
+  const h = await featureHarness("./features/personal-memory/index.ts", "createPersonalMemoryPage", server(state), false, [], owner);
+  await h.page.refresh(); await flush(); return h;
+}
+const posts = (h: any) => h.calls.filter((c: any) => c.options?.method === "POST");
+const sectionOf = (h: any, key: string) => h.page.node.querySelectorAll("section").find((s: any) => s.dataset.group === key);
+
+test("lists the person's own Agents only and groups entries as 档案 / 观察 / 待确认 / 结果 / 已撤销", async () => {
+  const h = await open();
+  const select = h.byId("pm-agent");
+  expect(select.options.map((o: any) => o.textContent)).toEqual(["Helper"]);
+  expect(h.calls.find((c: any) => c.path.startsWith(base))!.path).toBe(`${base}?agentId=helper&status=all`);
+  for (const [key, title] of [["profile", "用 pnpm"], ["observation", "常在周一提交"], ["pending", "待定的事"], ["outcome", "部署结果"], ["retired", "旧约定"]] as const) {
+    expect(sectionOf(h, key).textContent).toContain(title);
+  }
+  expect(sectionOf(h, "profile").textContent).toContain("ABC234");
+  expect(sectionOf(h, "profile").textContent).toContain("我们用 pnpm 而不是 npm");
+  h.dispose();
+});
+
+test("撤销 and 确认 and 恢复 post the entry's revision, then reload", async () => {
+  const h = await open();
+  const row = (id: string) => h.page.node.querySelectorAll("article").find((a: any) => a.dataset.candidate === id);
+  row("id-1").querySelectorAll("button").find((b: any) => b.textContent === "撤销").click(); await flush();
+  expect(posts(h).at(-1)).toMatchObject({ path: `${base}/helper/id-1/retire`, options: { body: { expectedRevision: 1 } } });
+  row("id-3").querySelectorAll("button").find((b: any) => b.textContent === "确认").click(); await flush();
+  expect(posts(h).at(-1)).toMatchObject({ path: `${base}/helper/id-3/confirm`, options: { body: { expectedRevision: 1 } } });
+  row("id-5").querySelectorAll("button").find((b: any) => b.textContent === "恢复").click(); await flush();
+  expect(posts(h).at(-1)).toMatchObject({ path: `${base}/helper/id-5/restore`, options: { body: {} } });
+  expect(h.calls.filter((c: any) => c.path.startsWith(base) && !c.options?.method).length).toBeGreaterThanOrEqual(4);
+  h.dispose();
+});
+
+test("忘记 needs a second, explicit click and says it is irreversible", async () => {
+  const h = await open();
+  const row = () => h.page.node.querySelectorAll("article").find((a: any) => a.dataset.candidate === "id-1");
+  row().querySelectorAll("button").find((b: any) => b.textContent === "忘记").click(); await flush();
+  expect(posts(h)).toHaveLength(0);
+  expect(row().textContent).toContain("不能恢复");
+  row().querySelectorAll("button").find((b: any) => b.textContent === "取消").click(); await flush();
+  expect(row().textContent).not.toContain("不能恢复");
+  row().querySelectorAll("button").find((b: any) => b.textContent === "忘记").click(); await flush();
+  row().querySelectorAll("button").find((b: any) => b.textContent === "确认忘记").click(); await flush();
+  expect(posts(h)).toHaveLength(1);
+  expect(posts(h)[0]).toMatchObject({ path: `${base}/helper/id-1/forget`, options: { body: { expectedRevision: 1 } } });
+  h.dispose();
+});
+
+test("「记住」 posts the text with an idempotency key and clears the box", async () => {
+  const h = await open({ post: () => ({ kind: "entry", shortCode: "ZZZ234" }) });
+  const box = h.byId("pm-text"); box.value = "周报用中文写";
+  h.button("记住").click(); await flush();
+  expect(posts(h)[0]).toMatchObject({ path: `${base}/helper/remember`, options: { body: { text: "周报用中文写" } } });
+  expect(typeof posts(h)[0].options.body.idempotencyKey).toBe("string");
+  expect(box.value).toBe("");
+  expect(h.page.node.textContent).toContain("ZZZ234");
+  h.dispose();
+});
+
+test("a refused action shows the server's wording and keeps the list; an empty account says so", async () => {
+  const { ApiError } = await import("../../src/admin/console/client/core/errors.ts");
+  const h = await open({ post: () => new ApiError(409, "memory_conflict", "这条记忆已经变化，请刷新后重试。") });
+  h.page.node.querySelectorAll("button").find((b: any) => b.textContent === "撤销").click(); await flush();
+  expect(h.page.node.textContent).toContain("这条记忆已经变化");
+  h.dispose();
+  const none = await open({ agents: [{ ownerAccountId: "someone", agentId: "foreign", name: "Foreign" }] });
+  expect(none.page.node.textContent).toContain("还没有自己的 Agent");
+  none.dispose();
+});

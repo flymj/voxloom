@@ -22,6 +22,7 @@ export function onFeaturesChanged(listener: () => void): () => void { listeners.
 /** The feature each operator feature-page key depends on; keys not listed are main-line pages. */
 const PAGE_FEATURE: Readonly<Record<string, ClientFeature>> = {
   teams: "teams", targets: "ops", healthBoards: "ops", healthSchedules: "routines", healthAnnouncements: "announcements",
+  personalMemory: "personal-memory",
 };
 export function pageEnabled(key: string): boolean {
   const feature = PAGE_FEATURE[key];

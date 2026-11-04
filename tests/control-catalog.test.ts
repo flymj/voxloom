@@ -51,6 +51,7 @@ test("voxloom_admin carries Agents, models, MCP servers and loops; voxloom_knowl
   expect(admin!.tools.map(tool => tool.name).sort()).toEqual(["add_mcp_server", "control_loop", "create_agent", "delete_agent", "get_agent",
     "list_agent_entries", "list_agents", "list_loops", "list_mcp_servers", "list_models", "publish_agent", "remove_mcp_server",
     "test_mcp_server", "unpublish_agent", "update_agent"]);
-  expect(knowledge!.tools.map(tool => tool.name).sort()).toEqual(["cancel_knowledge_job", "create_knowledge_base", "get_knowledge_job",
-    "list_knowledge_bases", "list_knowledge_jobs", "preview_dingtalk_knowledge", "query_knowledge", "retry_knowledge_job"]);
+  expect(knowledge!.tools.map(tool => tool.name).sort()).toEqual(["cancel_knowledge_job", "create_knowledge_base", "forget_memory", "get_knowledge_job",
+    "get_memory", "list_knowledge_bases", "list_knowledge_jobs", "list_memories", "preview_dingtalk_knowledge", "query_knowledge",
+    "recall_memory", "remember", "restore_memory", "retire_memory", "retry_knowledge_job"]);
 });

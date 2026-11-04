@@ -6,7 +6,7 @@ import type { Routine } from "../../src/admin/console/client/features/routines/m
 /** [feature key, canonical `root/view`, tab or page label]. Every view of the participant route table. */
 const mappings = [
   ["personalTasks", "tasks/mine", "任务"], ["personalSchedules", "tasks/schedules", "定时任务"],
-  ["workAccounts", "personal/accounts", "工作帐号"], ["digitalTwins", "digital-twins/list", "数字分身"], ["personalMcp", "personal/mcp", "MCP"], ["skillLibrary", "personal/skills", "Skill"], ["library", "personal/libraries", "知识库"],
+  ["workAccounts", "personal/accounts", "工作帐号"], ["digitalTwins", "digital-twins/list", "数字分身"], ["personalMcp", "personal/mcp", "MCP"], ["skillLibrary", "personal/skills", "Skill"], ["library", "personal/libraries", "知识库"], ["personalMemory", "personal/memory", "记忆"],
   ["installations", "channels/sessions", "会话"], ["capabilityShares", "shares/groups", "共享给群"], ["settings", "settings/models", "设置"],
 ] as const;
 /** The bare spelling of single-page roots and the short task-list spelling. */
@@ -55,7 +55,7 @@ describe("pure route contract", () => {
     expect(Object.values(workspaceRoutes).flatMap(group => group.views.map(child => child.key)).sort()).toEqual(mappings.map(([key]) => key).sort());
     // At most six tabs per row, exact labels for the visible ones.
     for (const group of Object.values(workspaceRoutes)) expect(group.views.filter(child => !("hidden" in child)).length).toBeLessThanOrEqual(6);
-    expect(workspaceRoutes.personal.views.map(child => child.label)).toEqual(["工作帐号", "MCP", "Skill", "知识库"]);
+    expect(workspaceRoutes.personal.views.map(child => child.label)).toEqual(["工作帐号", "MCP", "Skill", "知识库", "记忆"]);
     expect(workspaceRoutes.channels.views.map(child => child.label)).toEqual(["会话"]);
     expect(Object.keys(workspaceRoutes)).toEqual(["tasks", "personal", "channels", "digital-twins", "shares", "settings"]);
     expect(workspaceRoutes.tasks.views.map(child => child.label)).toEqual(["任务", "定时任务"]);

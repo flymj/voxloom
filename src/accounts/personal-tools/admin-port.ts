@@ -6,6 +6,7 @@
  */
 import { chatControlTools, parseAgentRef, TENANT_AGENT_TOOLS, type ControlPrincipal, type ToolOutcome } from "../../control/catalog.ts";
 import { executeControlTool, type ControlContext } from "../../control/execute.ts";
+import { MEMORY_TOOLS } from "../../control/memory-tools.ts";
 import type { TenantToolClient } from "../../control/tenant-client.ts";
 import {
   ADMIN_RESULT_MAX_BYTES, CHAT_UPDATE_AGENT_KEYS, CHAT_UPDATE_AGENT_REFUSAL, CHAT_UPDATE_TO_AGENT_FIELD, type AdminExecutionPort, type AdminOutcome,
@@ -32,9 +33,11 @@ const isRecord = (value: unknown): value is Record<string, unknown> => typeof va
 export function createAdminPort(deps: AdminPortDeps): AdminExecutionPort {
   const specs = new Map(chatControlTools().map(spec => [spec.name, spec] as const));
 
-  const run = async (name: string, args: Record<string, unknown>, signal: AbortSignal): Promise<AdminOutcome> => {
+  const run = async (name: string, rawArgs: Record<string, unknown>, signal: AbortSignal): Promise<AdminOutcome> => {
     const spec = specs.get(name);
     if (spec === undefined) return fail("unknown_tool", "未知的账号管理工具。");
+    // Personal memory addresses the Agent that is answering unless the model names another one of the account's Agents.
+    const args = MEMORY_TOOLS.has(name) && rawArgs.agentId === undefined ? { ...rawArgs, agentId: deps.currentAgent.agentId } : rawArgs;
     if (name === "update_agent") {
       if (Object.keys(args).some(key => !CHAT_UPDATE_AGENT_KEYS.has(key))) return fail("invalid_arguments", CHAT_UPDATE_AGENT_REFUSAL);
     }
@@ -59,7 +62,7 @@ export function createAdminPort(deps: AdminPortDeps): AdminExecutionPort {
     const write = spec.effect !== "read";
     const idFacts = (): Pick<AdminReceiptFacts, "agentId" | "jobId"> => {
       const ref = parseAgentRef(args.ref);
-      const agentId = ref?.agentId ?? (!outcome.isError && isRecord(payload) && typeof payload.agentId === "string" ? payload.agentId
+      const agentId = ref?.agentId ?? (MEMORY_TOOLS.has(name) && typeof args.agentId === "string" ? args.agentId : undefined) ?? (!outcome.isError && isRecord(payload) && typeof payload.agentId === "string" ? payload.agentId
         : !outcome.isError && isRecord(payload) && isRecord(payload.agent) && typeof payload.agent.agentId === "string" ? payload.agent.agentId : undefined);
       const jobId = typeof args.jobId === "string" ? args.jobId : !outcome.isError && isRecord(payload) && typeof payload.jobId === "string" ? payload.jobId : undefined;
       return { ...(agentId === undefined ? {} : { agentId }), ...(jobId === undefined ? {} : { jobId }) };

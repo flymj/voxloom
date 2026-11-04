@@ -30,7 +30,7 @@ test("one provider per chat namespace; operations, grants and binding derive fro
     for (const tool of groups[i]!.tools) expect(p.operations[tool.name]).toEqual({ description: tool.description, parameters: tool.inputSchema });
   });
   expect(Object.keys(all[0]!.operations)).toHaveLength(15);
-  expect(Object.keys(all[1]!.operations)).toHaveLength(8);
+  expect(Object.keys(all[1]!.operations)).toHaveLength(15);
   expect(Object.keys(all[1]!.operations)).toContain("create_knowledge_base");
   expect(binding.grants).toEqual(groups.map(g => ({ provider_id: g.providerId, operations: g.tools.map(t => t.name) })));
   expect(binding.grants).toHaveLength(2);

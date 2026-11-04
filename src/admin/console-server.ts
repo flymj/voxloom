@@ -1445,6 +1445,7 @@ export async function startAdminConsole(options: {
       /** One ControlContext per call, shared by the MCP surface and the in-conversation voxloom_admin entry. */
       const controlContextFor = (principal: McpPrincipal): ControlContext => ({
             principal, service,
+            ...(principal.anonymous === true || principal.guest === true ? {} : (m => m === null ? {} : { personalMemory: m })(service.personalMemoryService())),
             ownerLabel: (id: string) => registry.accounts().getUser(id)?.username ?? null,
             // Read at call time: the KbCreateService is created after this closure. Receipts live in the platform account store beside the root-level job store.
             ...(principal.anonymous === true || principal.guest === true ? {} : { knowledgeJobs: { port: accountContext.kbCreate ?? null, accounts: registry.accounts() } }),

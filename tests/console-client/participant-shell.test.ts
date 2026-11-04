@@ -205,7 +205,7 @@ describe("deep links and the secondary area", () => {
     const { h } = await signedIn();
     const expected: Array<[string, string, string[]]> = [
       ["我的任务", "我的任务视图", ["任务", "定时任务"]],
-      ["个人资源", "个人资源视图", ["工作帐号", "MCP", "Skill", "知识库"]],
+      ["个人资源", "个人资源视图", ["工作帐号", "MCP", "Skill", "知识库", "记忆"]],
     ];
     for (const [entry, label, tabs] of expected) {
       h.button(entry).click(); await tick();

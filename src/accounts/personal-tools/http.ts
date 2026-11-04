@@ -6,6 +6,7 @@ import type { PersonalPluginHttpService } from "./plugin-http-contract.ts";
 import { isProxy } from "node:util/types";
 import { z } from "zod";
 import { twinConfigInput, twinConfigView, twinSearchInput, twinCandidates, twinSelectionInput, twinGroupView, twinGroupPatch, twinDecisionInput, twinDraftView, twinStatusView, twinShareRequest, twinSharePlanView, twinShareConfirm, twinCatalogView, type TwinHttpPort } from "./digital-twin/http.ts";
+import { PersonalMemoryError } from "../../knowledge/personal-memory-service.ts";
 import { AccountHttpError, accountJson, readAccountJson } from "../http.ts";
 import { PersonalControlError } from "./control-validation.ts";
 import { PersonalScheduleError } from "./schedule-store.ts";
@@ -33,6 +34,7 @@ const SCHEDULES = "/api/auth/v1/personal-schedules";
 const TEAMS = "/api/auth/v1/teams";
 const LOOPS = "/api/auth/v1/personal-loops";
 const MCP_SERVERS = "/api/auth/v1/mcp-servers";
+const MEMORY = "/api/auth/v1/personal-memory";
 const EVENTS_MAX_LIMIT = 200;
 const EVENTS_DEFAULT_LIMIT = 50;
 const HEADERS = { "cache-control": "no-store", "x-content-type-options": "nosniff", "referrer-policy": "no-referrer" };
@@ -47,6 +49,11 @@ const FAILURES = {
   body_too_large: [413, "Request body is too large."],
   self_schedule_forbidden: [403, "只有本群当前共享身份的所有者才能修改或删除向本群投递的定时任务。"],
   unavailable: [503, "Personal control operation unavailable."],
+  memory_conflict: [409, "这条记忆已经变化，请刷新后重试。"],
+  memory_forbidden: [403, "这条记忆不能由你执行这个操作。"],
+  memory_tombstoned: [409, "这段内容之前被撤下或拒绝过；需要时请先恢复那条记忆。"],
+  memory_invalid_state: [409, "这条记忆当前的状态不能执行这个操作。"],
+  permission_statement: [422, "授权、权限或凭证类的内容不会被记住，授权需要在当下明确给出。"],
   INVALID_INPUT: [400, "Invalid personal control input."],
   NOT_FOUND: [404, "Personal control resource not found."],
   CONFLICT: [409, "Personal control operation conflicts with current state."],
@@ -172,8 +179,49 @@ async function assertMcpEndpoint(urlText: string, allowPrivate: boolean): Promis
         : "The MCP server endpoint is not allowed.");
 }
 
+const memoryEntrySchema = z.object({
+  candidateId: z.string(), shortCode: z.string(), title: z.string(), excerpt: z.string().max(200), kind: z.string(), tier: z.string().nullable(),
+  use: z.enum(["profile", "retrieval"]), status: z.string(), origin: z.string(), createdAt: z.number(), expiresAt: z.number().nullable(), revision: z.number().int(),
+});
+const memoryListSchema = z.object({ entries: z.array(memoryEntrySchema).max(500), forgetEpoch: z.number().int() });
+const memoryDetailSchema = memoryEntrySchema.extend({ content: z.string().max(64_000) });
+const memoryReceiptSchema = z.object({
+  candidateId: z.string(), shortCode: z.string(), revision: z.number().int(), status: z.string(), use: z.enum(["profile", "retrieval"]), forgetEpoch: z.number().int(),
+});
+const memoryRememberedSchema = z.union([
+  memoryReceiptSchema.extend({ kind: z.literal("entry"), title: z.string() }),
+  z.object({ kind: z.literal("setting"), key: z.literal("reply_language"), value: z.enum(["zh", "en"]) }),
+]);
+const memoryForgetSchema = z.object({ candidateId: z.string(), forgetEpoch: z.number().int(), forgotten: z.number().int() });
+const memoryRememberBodySchema = z.object({ text: z.string().min(1).max(4000), idempotencyKey: z.string().min(1).max(200).optional() }).strict();
+const memoryActionBodySchema = z.object({
+  expectedRevision: z.number().int().positive().optional(), use: z.enum(["profile", "retrieval"]).optional(),
+}).strict();
+
+/** The list read takes `agentId` (required) and `status` (active | pending | all), each at most once. */
+function memoryQuery(url: URL): { agentId: string; status: "active" | "pending" | "all" } {
+  if (url.hash) fail("invalid_request");
+  const seen = new Set<string>();
+  const result: { agentId?: string; status: "active" | "pending" | "all" } = { status: "active" };
+  if (!url.href.includes("?")) fail("invalid_request");
+  for (const part of url.search.slice(1).split("&")) {
+    const match = /^(agentId|status)=([A-Za-z0-9._-]{1,128})$/.exec(part);
+    if (!match || seen.has(match[1]!)) fail("invalid_request");
+    seen.add(match[1]!);
+    if (match[1] === "agentId") result.agentId = match[2]!;
+    else if (match[2] === "active" || match[2] === "pending" || match[2] === "all") result.status = match[2];
+    else fail("invalid_request");
+  }
+  if (result.agentId === undefined) fail("invalid_request");
+  return { agentId: result.agentId, status: result.status };
+}
+
 type Route =
   | PluginRoute
+  | { kind: "memoryList" }
+  | { kind: "memoryGet"; agentId: string; candidateId: string }
+  | { kind: "memoryRemember"; agentId: string }
+  | { kind: "memoryAction"; agentId: string; candidateId: string; action: "retire" | "restore" | "confirm" | "forget" }
   | TwinInstancesRoute
   | { kind: "twinConfig" | "twinSaveConfig" | "twinSearch" | "twinSelectGroups" | "twinGroups" | "twinDrafts" | "twinStatus" | "twinCatalog" }
   | { kind: "twinDecide" | "twinUpdateGroup" | "twinSharePlan" | "twinShareConfirm"; id: string }
@@ -234,6 +282,13 @@ function route(path: string, method: string): Route {
   const mcpServerTest = /^\/api\/auth\/v1\/mcp-servers\/([^/]+)\/test$/.exec(path);
   if (mcpServerTest && method === "POST") return { kind: "mcpServerTest", id: mcpServerTest[1]! };
   if (path === LOOPS && method === "GET") return { kind: "loops" };
+  if (path === MEMORY && method === "GET") return { kind: "memoryList" };
+  const memoryRemember = /^\/api\/auth\/v1\/personal-memory\/([A-Za-z0-9._-]{1,128})\/remember$/.exec(path);
+  if (memoryRemember && method === "POST") return { kind: "memoryRemember", agentId: memoryRemember[1]! };
+  const memoryAction = /^\/api\/auth\/v1\/personal-memory\/([A-Za-z0-9._-]{1,128})\/([A-Za-z0-9-]{1,128})\/(retire|restore|confirm|forget)$/.exec(path);
+  if (memoryAction && method === "POST") return { kind: "memoryAction", agentId: memoryAction[1]!, candidateId: memoryAction[2]!, action: memoryAction[3] as "retire" | "restore" | "confirm" | "forget" };
+  const memoryGet = /^\/api\/auth\/v1\/personal-memory\/([A-Za-z0-9._-]{1,128})\/([A-Za-z0-9-]{1,128})$/.exec(path);
+  if (memoryGet && method === "GET") return { kind: "memoryGet", agentId: memoryGet[1]!, candidateId: memoryGet[2]! };
   const loopAction = /^\/api\/auth\/v1\/personal-loops\/([^/]+)\/(pause|resume|stop)$/.exec(path);
   if (loopAction && method === "POST") return { kind: "loopAction", id: input(personalUuidSchema, loopAction[1]), action: loopAction[2] as "pause" | "resume" | "stop" };
   if (path === SCHEDULES && method === "POST") return { kind: "scheduleCreate" };
@@ -349,6 +404,8 @@ function grantsRefs(url: URL): Array<{ ownerAccountId: string; agentId: string }
 function listQuery(url: URL, selected: Route): { limit: number; filter?: PersonalTaskFilter; teamId?: string } {
   if (url.hash) fail("invalid_request");
   // The trace read validates its own query (traceQuery).
+  if (selected.kind === "memoryList") return { limit: 20 }; // memoryQuery validates its own query.
+  if (selected.kind === "memoryGet") { if (url.href.includes("?")) fail("invalid_request"); return { limit: 20 }; }
   if (selected.kind === "taskCollaboration" || selected.kind === "taskArtifact") { if (url.href.includes("?")) fail("invalid_request"); return { limit: 20 }; }
   if (selected.kind === "agentGrantsQuery" || selected.kind === "teamPreview") return { limit: 20 }; // grantsRefs / previewRevision validate their own query.
   if (selected.kind === "teamLimits" || selected.kind === "teamCheck") { if (url.href.includes("?")) fail("invalid_request"); return { limit: 20 }; }
@@ -466,6 +523,23 @@ export class PersonalHttp {
     return user.userId;
   }
 
+  /** Maps the memory service's stable codes onto the personal HTTP failures. */
+  #memoryCall<T>(fn: () => T): T {
+    try { return fn(); } catch (error) {
+      if (!(error instanceof PersonalMemoryError)) throw error;
+      switch (error.code) {
+        case "not_found": return fail("not_found");
+        case "invalid_arguments": return fail("invalid_request");
+        case "revision_conflict": return fail("memory_conflict");
+        case "forbidden": return fail("memory_forbidden");
+        case "tombstoned": return fail("memory_tombstoned");
+        case "permission_statement": return fail("permission_statement");
+        case "invalid_state": return fail("memory_invalid_state");
+        default: return fail("unavailable");
+      }
+    }
+  }
+
   #schedules(): PersonalSchedulesPort {
     if (this.schedules === null) fail("unavailable");
     return this.schedules;
@@ -494,7 +568,8 @@ export class PersonalHttp {
       if (request.method === "DELETE" && selected.kind !== "agentEntry") return await emptyBody(request);
       // JSON escaping may expand a valid 64 KiB input (or 8192-unit callback/prompt) sixfold.
       const maximum = selected.kind === "agentEntry" ? 1_048_576 : selected.kind === "plugins" ? pluginBodyMaximum(selected) : selected.kind === "createTask" || selected.kind === "replyTask" ? 6 * 65_536 + 8192
-        : selected.kind === "callback" || selected.kind === "scheduleUpdate" || selected.kind === "scheduleCreate" ? 6 * 8192 + 1024 : 8192;
+        : selected.kind === "callback" || selected.kind === "scheduleUpdate" || selected.kind === "scheduleCreate" ? 6 * 8192 + 1024
+        : selected.kind === "memoryRemember" ? 6 * 4000 + 1024 : 8192;
       return await readAccountJson(request, maximum);
     } catch (error) {
       switch (ownErrorCode(error, AccountHttpError.prototype)) {
@@ -571,7 +646,7 @@ export class PersonalHttp {
 
   async handle(request: Request): Promise<Response | null> {
     const url = new URL(request.url);
-    if (![...PLUGIN_HTTP_PREFIXES, ACCOUNTS, SESSIONS, TASKS, AGENTS, AGENT_ENTRIES, MODELS, AGENT_GRANTS, SCHEDULES, TEAMS, LOOPS, MCP_SERVERS, TWIN, TWIN_INSTANCES_PREFIX].some(prefix => url.pathname === prefix || url.pathname.startsWith(prefix + "/"))) return null;
+    if (![...PLUGIN_HTTP_PREFIXES, ACCOUNTS, SESSIONS, TASKS, AGENTS, AGENT_ENTRIES, MODELS, AGENT_GRANTS, SCHEDULES, TEAMS, LOOPS, MCP_SERVERS, MEMORY, TWIN, TWIN_INSTANCES_PREFIX].some(prefix => url.pathname === prefix || url.pathname.startsWith(prefix + "/"))) return null;
     try {
       const selected = route(url.pathname, request.method);
       const userId = this.#user(request); // Authenticate before acquiring/reading any body stream.
@@ -706,6 +781,34 @@ export class PersonalHttp {
           if (control === undefined) return fail("unavailable");
           const data = input(loopActionBodySchema, body);
           return await reply(() => control(userId, selected.id, data.expectedRevision, selected.action), personalLoopViewSchema);
+        }
+        case "memoryList": case "memoryGet": case "memoryRemember": case "memoryAction": {
+          const memory = this.service.personalMemoryService?.() ?? null;
+          if (memory === null) return fail("unavailable");
+          const scope = { accountId: userId, agentId: selected.kind === "memoryList" ? memoryQuery(url).agentId : selected.agentId };
+          // Memory is keyed by a name the caller chose: only an Agent the caller can use may open (and so create) a store.
+          if (this.agents === null || !this.agents(userId).some(agent => agent.agentId === scope.agentId)) return fail("not_found");
+          switch (selected.kind) {
+            case "memoryList": { const query = memoryQuery(url); return await reply(async () => this.#memoryCall(() => memory.list(scope, { status: query.status })), memoryListSchema); }
+            case "memoryGet": return await reply(async () => this.#memoryCall(() => memory.get(scope, selected.candidateId)), memoryDetailSchema);
+            case "memoryRemember": {
+              const data = input(memoryRememberBodySchema, body);
+              return await reply(async () => this.#memoryCall(() => memory.remember(scope, data)), memoryRememberedSchema, 201);
+            }
+            case "memoryAction": {
+              const data = input(memoryActionBodySchema, body);
+              const id = selected.candidateId;
+              if ((selected.action === "retire" || selected.action === "forget") && data.expectedRevision === undefined) return fail("invalid_request");
+              switch (selected.action) {
+                case "retire": return await reply(async () => this.#memoryCall(() => memory.retire(scope, id, data.expectedRevision)), memoryReceiptSchema);
+                case "restore": return await reply(async () => this.#memoryCall(() => memory.restore(scope, id)), memoryReceiptSchema);
+                case "confirm": return await reply(async () => this.#memoryCall(() => memory.confirm(scope, id, {
+                  ...(data.use === undefined ? {} : { use: data.use }), ...(data.expectedRevision === undefined ? {} : { expectedRevision: data.expectedRevision }),
+                })), memoryReceiptSchema);
+                case "forget": return await reply(async () => this.#memoryCall(() => memory.forget(scope, id, data.expectedRevision)), memoryForgetSchema);
+              }
+            }
+          }
         }
         case "teamLimits": {
           const read = this.service.teamLimits?.bind(this.service);
