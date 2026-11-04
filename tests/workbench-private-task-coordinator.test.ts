@@ -317,6 +317,21 @@ describe("the owner's decision", () => {
     expect((await f.service.trace(A, requestId, { after: 0, limit: 200 })).steps.map(s => s.kind)).toContain("channel.approval_decision");
   });
 
+  test("the task completes while the approval is still pending: nothing settles it, and a later decision still applies", async () => {
+    const { f, c, intakeId, requestId, approval, decide } = await setup();
+    f.held.resolve({ status: "completed" });
+    await until(async () => { await f.tick(c); return f.ledger.listDeliveries({ intakeId }).some(d => d.dedupeKey === "result"); });
+    // the result is out, the approval is not touched: no outcome notice, no write, no decision row
+    expect(f.drain().some(d => d.dedupeKey.startsWith("decision:"))).toBe(false);
+    expect(f.writes).toEqual([]);
+    expect((await f.service.task(A, requestId)).selfApprovals![0]).toMatchObject({ approvalId: approval.approvalId, state: "pending" });
+    // the owner decides after the result (the Workbench route -> ledger decision): it applies as usual
+    const { decisionId } = decide();
+    await f.tick(c, 2);
+    expect(f.writes).toEqual([{ patch: { modelId: "fixture.other", displayName: "Renamed" }, actor: A }]);
+    expect(f.ledger.listDecisions({ requestId })).toMatchObject([{ decisionId, state: "settled", outcome: "approved" }]);
+  });
+
   test("reject writes nothing", async () => {
     const { f, c, requestId, approval, decide } = await setup();
     decide({ decision: "reject" });

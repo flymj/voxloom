@@ -160,7 +160,7 @@ describe("running state", () => {
 });
 
 describe("approval cards", () => {
-  test("a card is persisted pending, restored after reload, updated by the outcome notice, and expired when the task ends", async () => {
+  test("a card is persisted pending, restored after reload, updated by the outcome notice, and only an overdue card expires when the task ends", async () => {
     const f = await fixture();
     f.deliver({ kind: "approval_needed", dedupeKey: "approval:ap1", text: "任务需要你确认一项操作，请在下方卡片中处理", cardJson: f.approvalCard("ap1") });
     f.deliver({ kind: "approval_needed", dedupeKey: "approval:ap2", text: "fallback", cardJson: f.approvalCard("ap2", { approvalKind: "dws", items: undefined, summary: { target: "T", effect: "E" } }) });
@@ -171,7 +171,7 @@ describe("approval cards", () => {
     expect(cards[0]).toMatchObject({ text: "任务需要你确认一项操作，请在下方卡片中处理", card: { state: "pending", approvalKind: "agent_config", revision: 1 } });
     expect(cards[1]!.card).toMatchObject({ approvalKind: "dws", summary: { target: "T", effect: "E" } });
     // an unexpected field in a card is dropped, never forwarded
-    f.deliver({ kind: "approval_needed", dedupeKey: "approval:ap3", text: "f", cardJson: f.approvalCard("ap3", { evil: "<img src=x onerror=alert(1)>", actions: [{ label: "x" }] }) });
+    f.deliver({ kind: "approval_needed", dedupeKey: "approval:ap3", text: "f", cardJson: f.approvalCard("ap3", { expiresAt: Date.now() - 1, evil: "<img src=x onerror=alert(1)>", actions: [{ label: "x" }] }) });
     expect(JSON.stringify((await f.messages()).messages.find(m => m.card?.approvalId === "ap3")!.card)).not.toContain("evil");
     // the outcome settles one card; a redelivered "needed" card does not reopen it
     f.deliver({ kind: "notice", dedupeKey: "decision:ap1", text: "已批准", cardJson: JSON.stringify({ kind: "approval_outcome", requestId: REQUEST, approvalId: "ap1", outcome: "approved" }) });
@@ -179,11 +179,15 @@ describe("approval cards", () => {
     const after = (await f.messages()).messages.filter(m => m.messageType === "approval_card");
     expect(after.find(m => m.card.approvalId === "ap1")!.card.state).toBe("approved");
     expect(after.find(m => m.card.approvalId === "ap2")!.card.state).toBe("pending");
-    // the result ends the task: what is still waiting can no longer be decided
+    // the result ends the task, not its approvals: a card stays decidable until its own expiry, only one past it expires
     f.events.length = 0;
     f.deliver({ kind: "result", text: "finished" });
-    expect((await f.messages()).messages.filter(m => m.messageType === "approval_card").map(m => m.card.state)).toEqual(["approved", "expired", "expired"]);
-    expect(f.events.filter(e => e.type === "approval")).toHaveLength(2);
+    expect((await f.messages()).messages.filter(m => m.messageType === "approval_card").map(m => m.card.state)).toEqual(["approved", "pending", "expired"]);
+    expect(f.events.filter(e => e.type === "approval")).toHaveLength(1);
+    // the still-pending card is decided through the route after the result was delivered; the expired one is refused
+    const decide = (id: string) => f.post(`/conversations/${encodeURIComponent(f.conversationId)}/private-tasks/${REQUEST}/approvals/${id}`, { decision: "approve", expectedRevision: 1 });
+    expect((await decide("ap2")).status).toBe(202);
+    expect((await decide("ap3")).status).toBe(409);
     // card text is delivered as data; nothing in it is a button definition
     expect(JSON.stringify(after[0])).not.toContain("onclick");
   });
