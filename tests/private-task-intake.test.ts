@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import { mkdtempSync, readFileSync, realpathSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -426,7 +426,9 @@ test.each([["none" as const], ["mcp" as const], ["account" as const]])("sharing 
 test("a DingTalk private-task message with a file is stored under personal-inbound-files and the intake carries it", async () => {
   const f = taskFixture();
   f.accept("file-input", { text: "做成知识库", attachments: [{ kind: "file", downloadCode: "file-code", filename: "guide.md" }] });
-  const dataRoot = mkdtempSync(join(tmpdir(), "voxloom-personal-files-"));
+  // The inbound store resolves its root, so compare against the resolved path
+  // (on macOS tmpdir() sits under the /var -> /private/var symlink).
+  const dataRoot = realpathSync(mkdtempSync(join(tmpdir(), "voxloom-personal-files-")));
   dirs.push(dataRoot);
   const dependencies = f.dependencies();
   (dependencies as { privateTaskIntake: unknown }).privateTaskIntake = { ...dependencies.privateTaskIntake!, dataRoot };

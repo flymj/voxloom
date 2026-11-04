@@ -51,10 +51,12 @@ for (const alias of [false, true]) {
     const p = paths(); seed(p);
     const context = { paths: p, json: true, stdin: async () => "pw", fetch: loginFetch("bob", true) };
     const result = alias ? await runMy(["login", ...args("bob")], context) : await runLogin(args("bob"), context);
-    expect(result.code).not.toBe(0);
+    // The verified cookie session is kept with a warning when the service cannot issue an MCP
+    // credential, and Bob's login must never leave Alice active or reuse her MCP token.
+    expect(result.code).toBe(0);
     expect(result.stderr).toContain("MCP");
     expect(result.stderr).not.toContain(token("x"));
-    expect(loadSession(p, ORIGIN)).toBeNull();
+    expect(loadSession(p, ORIGIN)?.accountId).toBe("bob");
     expect(resolveMcpSession(p, ORIGIN, {})).toBeNull();
   });
 }
@@ -62,8 +64,11 @@ for (const alias of [false, true]) {
 test("token response account mismatch fails closed", async () => {
   const p = paths(); seed(p);
   const result = await runLogin(args("bob"), { paths: p, json: true, stdin: async () => "pw", fetch: loginFetch("bob", false, "alice") });
-  expect(result.code).not.toBe(0);
-  expect(loadSession(p, ORIGIN)).toBeNull();
+  // A mismatched MCP identity is refused: Bob keeps his verified cookie session, no MCP credential
+  // is stored, and Alice's previous token is not reused.
+  expect(result.code).toBe(0);
+  expect(result.stderr).toContain("MCP");
+  expect(loadSession(p, ORIGIN)?.accountId).toBe("bob");
   expect(readMcpSession(p, ORIGIN)).toBeNull();
 });
 
@@ -170,8 +175,15 @@ for (const invalid of ["missing-cookie", "invalid-json", "wrong-scope"]) {
       if (url.endsWith("/tokens") && invalid === "wrong-scope") return Response.json({ token: token("b"), scope: "chat" });
       return fetcher(url, init);
     } });
-    expect(result.code).not.toBe(0);
-    expect(loadSession(p, ORIGIN)).toBeNull();
+    if (invalid === "wrong-scope") {
+      // Bob's cookie session is verified, so it is kept with a warning; only the rejected MCP token is dropped.
+      expect(result.code).toBe(0);
+      expect(result.stderr).toContain("MCP");
+      expect(loadSession(p, ORIGIN)?.accountId).toBe("bob");
+    } else {
+      expect(result.code).not.toBe(0);
+      expect(loadSession(p, ORIGIN)).toBeNull();
+    }
     expect(resolveMcpSession(p, ORIGIN, {})).toBeNull();
   });
 }
