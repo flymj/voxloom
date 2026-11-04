@@ -104,8 +104,8 @@ import { MachineExecutionError, type MachineExecutionPort } from "../machine-pro
 import { chatOperationName, describeSelf, selfContextSection, selfOperationStatuses, type SelfContextInput } from "./self-context.ts";
 import { adminRefusal, type AdminRefusal } from "./admin-protocol.ts";
 import { createAdminPort } from "./admin-port.ts";
-import { chatControlTools, type ControlPrincipal } from "../../control/catalog.ts";
-import type { ControlContext } from "../../control/execute.ts";
+import { chatControlTools, TENANT_AGENT_TOOLS, type ControlPrincipal } from "../../control/catalog.ts";
+import { executeControlTool, type ControlContext } from "../../control/execute.ts";
 import type { TenantToolClient } from "../../control/tenant-client.ts";
 import { SelfExecutionError, type SelfExecutionPort, type SkillsExecutionPort } from "./self-protocol.ts";
 import { updateAgentConfig, type SelfUpdateAgent } from "./self-config.ts";
@@ -647,7 +647,7 @@ function publicSource(source: Record<string, unknown> | null): Record<string, un
 /** The pending write-tier MCP confirmation a channel must put in front of the requester (owner-private; includes the reply code). */
 export interface ChannelMcpConfirmation { approvalId: string; agentName: string; serverId: string; tool: string; argsSummary: string; code: string; minutes: number; level?: "write" | "high"; reason?: "destructive" | "external_send" }
 /** The pending self-change approval (Agent config / skills) a channel puts in front of the owner; owner-private, includes the reply code. */
-export interface ChannelSelfConfirmation { approvalId: string; kind: "agent_config" | "agent_skills"; summary: string; code: string; expiresAt: number; minutes: number }
+export interface ChannelSelfConfirmation { approvalId: string; kind: "agent_config" | "agent_skills" | "control_tool"; summary: string; code: string; expiresAt: number; minutes: number }
 export interface ChannelChildAttention { taskId: string; agentName: string; depth: number; attention: NonNullable<PersonalTaskView["attention"]>; question: string | null }
 
 /** `MEMORY_PROFILE ...` -> `memory_profile`; an unrecognised header falls back to `memory_section`. */
@@ -3171,6 +3171,8 @@ export class PersonalToolsService implements PersonalHttpService {
             principal, context: () => wiring.context(principal), tenant: wiring.tenant, currentAgent: { ownerAccountId: request.agent.ownerAccountId, agentId: request.agent.agentId },
             usable: () => this.#selfUsable(tracked),
             confirm: (agentId, change) => this.#proposeSelfChange(tracked, live(), "voxloom_admin.update_agent", change, agentId, accountId),
+            proposeControl: (proposal, expectedRevision) => this.#proposeSelfChange(tracked, live(), `voxloom_admin.${proposal.tool}`,
+              { kind: "control_tool", control: proposal, expectedRevision, patch: {}, items: [] }, proposal.agentId ?? request.agent.agentId, accountId),
             receipt: facts => this.#note(tracked, "task.self_management", facts.outcome === "applied" ? "账号管理操作已执行" : facts.outcome === "refused" ? `账号管理操作未执行：${facts.code ?? "refused"}` : "账号管理变更等待你确认",
               { operation: chatOperationName(facts.tool), outcome: facts.outcome, ...(facts.code === undefined ? {} : { code: facts.code }), ...(facts.agentId === undefined ? {} : { agent_id: facts.agentId }), ...(facts.jobId === undefined ? {} : { job_id: facts.jobId }) },
               facts.outcome === "applied" ? "info" : "warn"),
@@ -4203,6 +4205,23 @@ export class PersonalToolsService implements PersonalHttpService {
     }
     let outcome: "applied" | "stale" | "failed" = "failed";
     let revision: number | undefined;
+    if (apply.control !== undefined) {
+      // Re-run the frozen call as the owner with the host-only confirmation flag. Only root tools are confirmable today
+      // (publish_agent, add_mcp_server); tenant-executed tools have no confirmable path, so they fail closed.
+      try {
+        const wiring = this.#admin;
+        const principal: ControlPrincipal = { userId, displayName: this.#ownerDisplayName?.(userId) ?? userId, preset: "management", channel: "chat" };
+        const base = wiring?.context(principal) ?? null;
+        if (base === null || TENANT_AGENT_TOOLS.has(apply.control.tool)) throw new Error("admin_unavailable");
+        const result = await executeControlTool(apply.control.tool, apply.control.args, { ...base, ownerConfirmed: true });
+        const code = result.isError && typeof result.payload === "object" && result.payload !== null ? (result.payload as { code?: unknown }).code : undefined;
+        outcome = !result.isError ? "applied" : code === "revision_conflict" ? "stale" : "failed";
+      } catch { outcome = "failed"; }
+      this.#selfApprovals.finish(apply.approvalId, outcome);
+      this.#note(ids, "task.self_management", outcome === "applied" ? "你批准了 Agent 提议的操作，已执行" : `Agent 提议的操作未执行：${outcome}`,
+        { operation: "approval", tool: apply.control.tool, outcome }, outcome === "applied" ? "info" : "warn");
+      return guarded(() => this.#view(userId, taskId));
+    }
     try {
       if (this.#updateAgent === undefined) throw new Error("self_unavailable");
       const response = await this.#updateAgent(apply.ownerAccountId, apply.agentId,

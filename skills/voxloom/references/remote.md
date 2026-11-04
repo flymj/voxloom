@@ -106,6 +106,12 @@ For resource changes, use the same MCP management tools the Runtime exposes
 personal memory for one Agent (`agentId` is required over MCP); `remember`
 needs an `idempotencyKey`, and `forget_memory` is irreversible and needs the
 person's explicit confirmation first.
+
+`add_mcp_server` defaults to read-only public hosts. `readOnly:false` or
+`allowPrivate:true` need the owner's confirmation (an in-chat approval when the
+call comes from a chat, or the CLI `--ack write` / `--ack private`); over MCP
+the call returns `confirmation_required` and writes nothing. Bearer and OAuth
+credentials are never passed through the tool.
 Resource changes are revisioned; read first, preview/ack when the tool asks,
 and never acknowledge a widening change on the person's behalf. MCP
 `publish_agent` may create a `granted` entry, narrow it, or keep the existing

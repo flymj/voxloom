@@ -5,7 +5,7 @@
  * capability-widening update into an owner approval. It never throws.
  */
 import { chatControlTools, parseAgentRef, TENANT_AGENT_TOOLS, type ControlPrincipal, type ToolOutcome } from "../../control/catalog.ts";
-import { executeControlTool, type ControlContext } from "../../control/execute.ts";
+import { executeControlTool, type ControlContext, type ControlProposal } from "../../control/execute.ts";
 import { MEMORY_TOOLS } from "../../control/memory-tools.ts";
 import type { TenantToolClient } from "../../control/tenant-client.ts";
 import {
@@ -24,11 +24,24 @@ export interface AdminPortDeps {
   usable: () => Promise<boolean>;
   /** Records an owner approval for `agentId` and returns the fixed host text the model may see. */
   confirm: (agentId: string, change: FrozenSelfChange) => Record<string, unknown>;
+  /** Records an owner approval for a refused control-plane call; same host-text result as {@link confirm}. */
+  proposeControl?: (proposal: ControlProposal, expectedRevision: number) => Record<string, unknown>;
   receipt: (facts: AdminReceiptFacts) => void;
 }
 
 const fail = (code: string, message: string, details?: Record<string, unknown>): AdminOutcome => ({ ok: false, code, message, ...(details === undefined ? {} : { details }) });
 const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
+
+/** Re-validates a proposal the executor returned (it is host-built, but the port is the boundary the approval trusts). */
+function proposalOf(value: unknown, tool: string): ControlProposal | null {
+  if (!isRecord(value) || value.tool !== tool || !isRecord(value.args) || typeof value.summary !== "string" || !Array.isArray(value.items) || value.items.length === 0) return null;
+  const items: ControlProposal["items"] = [];
+  for (const item of value.items) {
+    if (!isRecord(item) || typeof item.key !== "string" || typeof item.label !== "string" || typeof item.before !== "string" || typeof item.after !== "string") return null;
+    items.push({ key: item.key, label: item.label, before: item.before, after: item.after });
+  }
+  return { tool, args: value.args, summary: value.summary, items, ...(typeof value.agentId === "string" ? { agentId: value.agentId } : {}) };
+}
 
 export function createAdminPort(deps: AdminPortDeps): AdminExecutionPort {
   const specs = new Map(chatControlTools().map(spec => [spec.name, spec] as const));
@@ -81,10 +94,18 @@ export function createAdminPort(deps: AdminPortDeps): AdminExecutionPort {
         return { ok: true, payload: { status: "awaiting_user_approval", effective: "after_user_approval", message: AWAITING_APPROVAL_MESSAGE, needsApproval } };
       }
     }
+    // Any tool may answer with a structured proposal; the host turns it into an approval that re-runs the call once the owner agrees.
+    if (code === "confirmation_required" && isRecord(payload) && deps.proposeControl !== undefined) {
+      const proposal = proposalOf(isRecord(payload.details) ? payload.details.proposal : undefined, name);
+      if (proposal !== null) {
+        deps.proposeControl(proposal, Number.isSafeInteger(args.expectedRevision) ? args.expectedRevision as number : 0);
+        deps.receipt({ tool: name, outcome: "awaiting_approval", ...(proposal.agentId === undefined ? {} : { agentId: proposal.agentId }) });
+        return { ok: true, payload: { status: "awaiting_user_approval", effective: "after_user_approval", message: AWAITING_APPROVAL_MESSAGE, needsApproval: proposal.items.map(item => item.label).slice(0, 16) } };
+      }
+    }
     if (outcome.isError) {
       const known = isRecord(payload) && code !== undefined;
-      let message = known && typeof payload.message === "string" ? payload.message : "操作未能完成。";
-      if (code === "confirmation_required" && name === "publish_agent") message = "扩大发布范围或开启匿名执行需要你本人在控制台或 CLI 确认。";
+      const message = known && typeof payload.message === "string" ? payload.message : "操作未能完成。";
       const details = known && isRecord(payload.details) ? payload.details : undefined;
       if (write) deps.receipt({ tool: name, outcome: "refused", code: code ?? "internal_error", ...idFacts() });
       return fail(code ?? "internal_error", message, details);

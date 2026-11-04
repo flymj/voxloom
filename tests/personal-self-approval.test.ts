@@ -10,6 +10,7 @@ import { SELF_APPROVAL_TTL_MS, SelfApprovals, renderChangeItems } from "../src/a
 import { updateAgentConfig, type SelfUpdateAgent } from "../src/accounts/personal-tools/self-config.ts";
 import { selfOperationStatuses } from "../src/accounts/personal-tools/self-context.ts";
 import { invokeAgentSkills, type InvokeAgentSkills } from "../src/accounts/personal-tools/self-skills.ts";
+import type { AdminExecutionPort } from "../src/accounts/personal-tools/admin-protocol.ts";
 import type { SelfExecutionPort, SkillsExecutionPort } from "../src/accounts/personal-tools/self-protocol.ts";
 import { PersonalToolsService, type PersonalExecutorLink } from "../src/accounts/personal-tools/service.ts";
 import { personalTaskSchema } from "../src/accounts/personal-tools/http-contract.ts";
@@ -41,10 +42,10 @@ function fakeWorker(initial: Parameters<typeof classifyAgentChange>[0] & { revis
 }
 
 function stub() {
-  const state = { self: null as SelfExecutionPort | null, skills: null as SkillsExecutionPort | null, await: Promise.withResolvers<{ status: string }>() };
+  const state = { self: null as SelfExecutionPort | null, skills: null as SkillsExecutionPort | null, admin: null as AdminExecutionPort | null, await: Promise.withResolvers<{ status: string }>() };
   const link: PersonalExecutorLink = {
     isLive: () => true,
-    dispatchRun: async (a) => { state.self = a.self ?? null; state.skills = a.skills ?? null; return { runRef: "ref-1", runtimeRunId: "rt-1", taskId: "task-1" }; },
+    dispatchRun: async (a) => { state.self = a.self ?? null; state.skills = a.skills ?? null; state.admin = a.admin ?? null; return { runRef: "ref-1", runtimeRunId: "rt-1", taskId: "task-1" }; },
     resumeRun: async () => ({ runtimeRunId: "rt-1", taskId: "task-1" }),
     runStatus: async () => ({ status: "completed" }), cancelRun: async () => {}, awaitRun: () => state.await.promise, releaseRun: () => {},
   };
@@ -90,7 +91,7 @@ function fixture() {
     return { id, self: s.state.self!, skills: s.state.skills! };
   };
   const notes = async (id: string) => (await service.trace(A, id, { after: 0, limit: 200 })).steps.filter(step => step.kind.startsWith("task.self_"));
-  return { service, worker, agent, start, notes, skillCalls };
+  return { service, worker, agent, start, notes, skillCalls, stubState: s.state };
 }
 
 describe("agent_self.update_config", () => {
@@ -277,6 +278,33 @@ describe("run origin", () => {
   });
 });
 
+describe("SelfApprovals control_tool", () => {
+  const control = { tool: "publish_agent", args: { ref: "u/a", audience: "public" }, summary: "将 Agent X 的发布范围从 granted 扩大到 public",
+    items: [{ key: "audience", label: "受众", before: "granted", after: "public" }] };
+  const change = { kind: "control_tool" as const, control, expectedRevision: 0, patch: {}, items: [] };
+  test("creates without classifier items, renders control items, summarizes, and hands control to the apply step", () => {
+    const store = new SelfApprovals();
+    const view = store.create({ userId: A, requestId: "r", ownerAccountId: A, agentId: "g", change });
+    expect(view).toMatchObject({ kind: "control_tool", state: "pending", items: [{ label: "受众", tier: "confirm", before: "granted", after: "public" }] });
+    expect(store.firstPending(A, "r")).toMatchObject({ kind: "control_tool", summary: control.summary });
+    const apply = store.decide(A, "r", view.approvalId, 1, "approve");
+    expect(apply?.control).toEqual(control);
+    store.finish(view.approvalId, "applied");
+    expect(store.list(A, "r")[0]!.outcome).toContain("已执行");
+  });
+  test("a control change without a call, or a call on another kind, is refused", () => {
+    const store = new SelfApprovals();
+    expect(() => store.create({ userId: A, requestId: "r", ownerAccountId: A, agentId: "g", change: { kind: "control_tool", expectedRevision: 0, patch: {}, items: [] } })).toThrow();
+    expect(() => store.create({ userId: A, requestId: "r", ownerAccountId: A, agentId: "g", change: { ...change, kind: "agent_config" } })).toThrow();
+    expect(() => store.create({ userId: A, requestId: "r", ownerAccountId: A, agentId: "g", change: { ...change, control: { ...control, items: [] } } })).toThrow();
+  });
+  test("agent_config approvals carry no control", () => {
+    const store = new SelfApprovals();
+    const view = store.create({ userId: A, requestId: "r", ownerAccountId: A, agentId: "g", change: { kind: "agent_config", expectedRevision: 3, patch: { modelId: "m2" }, items: [{ key: "modelId", field: "modelId", tier: "confirm", before: "m1", after: "m2" }] } });
+    expect(store.decide(A, "r", view.approvalId, 1, "approve")?.control).toBeUndefined();
+  });
+});
+
 describe("SelfApprovals", () => {
   const change = { kind: "agent_config" as const, expectedRevision: 3, patch: { modelId: "m2" }, items: [
     { key: "displayName", field: "displayName", tier: "direct" as const, before: "a", after: "b" },
@@ -312,5 +340,46 @@ describe("SelfApprovals", () => {
     const [item] = renderChangeItems([{ key: "instructions", field: "instructions", tier: "direct", before: "x\u0007y", after: "z".repeat(5_000) }]);
     expect(item!.before).toBe("x y");
     expect(Array.from(item!.after).length).toBeLessThanOrEqual(301);
+  });
+});
+
+describe("control_tool approvals through the service", () => {
+  const entry = { entryId: "e", ownerAccountId: A, agentId: "a1", audience: "public", enabled: true, revision: 1, anonymousExecution: false, capabilities: { plugins: [], mcp: [] }, knowledge: [], agentRevision: 3, fingerprint: "f" };
+  function wire(f: ReturnType<typeof fixture>, publish: () => Promise<unknown>) {
+    const seen: Array<{ confirmed: unknown }> = [];
+    f.service.setAdmin({ tenant: null, context: principal => ({ principal, ownedAgents: () => [], service: { mcpEntry: () => null, publishMcpEntry: async () => { seen.push({ confirmed: true }); return await publish(); } } }) as never });
+    return seen;
+  }
+  const publishArgs = { ref: A + "/a1", expectedRevision: 3, audience: "public" };
+
+  test("a widening publish waits for the owner, then re-runs with ownerConfirmed and ends applied", async () => {
+    const f = fixture();
+    const published: unknown[] = [];
+    wire(f, async () => { published.push(1); return entry; });
+    const { id } = await f.start();
+    const admin = f.stubState.admin;
+    expect(admin).not.toBeNull();
+    const out = await admin!.invoke("publish_agent", publishArgs, ctx());
+    expect(out).toMatchObject({ ok: true, payload: { status: "awaiting_user_approval", needsApproval: ["受众"] } });
+    expect(published).toEqual([]);
+    const approval = (await f.service.task(A, id)).selfApprovals![0]!;
+    expect(approval).toMatchObject({ kind: "control_tool", state: "pending" });
+    await f.service.decideApproval(A, id, approval.approvalId, approval.revision, "approve");
+    expect(published).toEqual([1]);
+    expect((await f.service.task(A, id)).selfApprovals![0]).toMatchObject({ state: "applied" });
+  });
+
+  test("a rejected control approval never runs the tool", async () => {
+    const f = fixture();
+    const published: unknown[] = [];
+    wire(f, async () => { published.push(1); return entry; });
+    const { id } = await f.start();
+    const admin = f.stubState.admin;
+    expect(admin).not.toBeNull();
+    await admin!.invoke("publish_agent", publishArgs, ctx());
+    const approval = (await f.service.task(A, id)).selfApprovals![0]!;
+    await f.service.decideApproval(A, id, approval.approvalId, approval.revision, "reject");
+    expect(published).toEqual([]);
+    expect((await f.service.task(A, id)).selfApprovals![0]).toMatchObject({ state: "rejected" });
   });
 });

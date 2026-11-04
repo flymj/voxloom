@@ -154,6 +154,7 @@ const TOOL_SPECS: McpToolSpec[] = [
     serverId: { type: "string", minLength: 1, maxLength: 128 },
     label: { type: "string", minLength: 1, maxLength: 200 },
     url: { type: "string", minLength: 1, maxLength: 2048 },
+    readOnly: { type: "boolean" }, allowPrivate: { type: "boolean" },
   }, required: ["serverId", "label", "url"], additionalProperties: false } },
   { name: "remove_mcp_server", description: "Remove one MCP server from the principal's scope. Narrowing is direct; management preset only.", inputSchema: { type: "object", properties: {
     serverId: { type: "string", minLength: 1, maxLength: 128 },
