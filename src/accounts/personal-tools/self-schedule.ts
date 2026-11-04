@@ -6,7 +6,7 @@ import type { ScheduleConversationDelivery } from "./schedule-conversation.ts";
 import type { PersonalTaskRequest } from "./model.ts";
 import { describeSchedule, isoWithZone, scheduleDestinationView, PersonalScheduleError, type PersonalScheduleStore, type ScheduleDestination, type ScheduleRecord } from "./schedule-store.ts";
 import {
-  SelfExecutionError, scheduleGetArgsSchema, scheduleCreateArgsSchema, scheduleHistoryArgsSchema, scheduleRevisionArgsSchema, scheduleUpdateArgsSchema,
+  SelfExecutionError, scheduleGetArgsSchema, scheduleCreateArgsSchema, scheduleHistoryArgsSchema, scheduleRevisionArgsSchema, runInBackgroundArgsSchema, scheduleUpdateArgsSchema,
   type ScheduleOperation,
 } from "./self-protocol.ts";
 
@@ -71,6 +71,28 @@ export async function runScheduleOperation(input: {
         const created = store.create({ userId, ownerAccountId: request.agent.ownerAccountId, agentId: request.agent.agentId, message: args.message,
           schedule: args.schedule, destination, executionSource, createdFromRequestId: input.requestId, now });
         return { schedule_id: created.scheduleId, next_run_at: when(created), summary: describeSchedule(created), destination: scheduleDestinationView(created.destination), revision: created.revision };
+      }
+      case "run_in_background": {
+        const args = parse(runInBackgroundArgsSchema, input.args);
+        const at = new Date(now + 1000).toISOString();
+        let destination: ScheduleDestination;
+        if (args.report_to !== undefined) destination = destinationOf(args.report_to);
+        else {
+          try { destination = destinationOf("conversation"); }
+          catch (error) {
+            if (!(error instanceof SelfExecutionError)) throw error;
+            try { destination = destinationOf("initiator"); }
+            catch (inner) { if (!(inner instanceof SelfExecutionError)) throw inner; destination = { kind: "task_page" }; }
+          }
+        }
+        const executionSource = input.conversations?.capture(request, userId)
+          ?? (request.source.provider === "dingtalk" ? null : { kind: "personal" as const });
+        if (destination.kind === "conversation" && executionSource?.kind !== "conversation") throw new SelfExecutionError("self_destination_unsupported", { reason: "no_conversation_source", supported: ["task_page"] });
+        const created = store.create({ userId, ownerAccountId: request.agent.ownerAccountId, agentId: request.agent.agentId, message: args.mission,
+          schedule: { kind: "once", at, timezone: "Asia/Shanghai" }, destination, executionSource, createdFromRequestId: input.requestId, now });
+        const where = destination.kind === "task_page" ? "Console 任务页" : destination.kind === "conversation" ? (destination.deliveryTarget === "initiator" ? "发起人的钉钉私聊" : "当前钉钉会话") : "目的地";
+        return { schedule_id: created.scheduleId, starts_at: isoWithZone(created.nextRunAt!, created.timezone), report_to: scheduleDestinationView(created.destination),
+          note: `后台任务已登记，约 1 秒后开始；完成后结果以 AI 卡片发到${where}。现在请用一句话告知用户并结束本轮，不要等待或轮询。` };
       }
       case "schedule_get": {
         const args = parse(scheduleGetArgsSchema, input.args);

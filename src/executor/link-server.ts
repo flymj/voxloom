@@ -53,7 +53,7 @@ import { mcpRunGrantSchema, type McpRunGrant } from "./mcp-mount.ts";
 import { questionChoiceLabelsSchema, questionEventInteractionSchema, STAGE_CODES, STATUS_CODES, TERMINAL_CODES } from "../accounts/personal-tools/run-events/model.ts";
 import { RUN_EVENT_BODY_MAX_CHARS } from "../admin/console/client/shared/run-event-body-bounds.ts";
 import { TRACE_LIMITS, traceWireStepSchema, type TraceWireStep } from "../trace/run-trace.ts";
-import { SELF_ERROR_CODES, SELF_DESTINATION_LINK_CODES, SelfExecutionError, mcpToolsArgsSchema, selfDescribeArgsSchema, selfDescribeResultSchema, selfResultSchema, selfUpdateConfigArgsSchema, scheduleGetArgsSchema, scheduleCreateArgsSchema, scheduleHistoryArgsSchema, scheduleRevisionArgsSchema, scheduleUpdateArgsSchema, skillsResultSchema, SKILLS_OPERATIONS, type SelfExecutionPort, type SkillsExecutionPort } from "../accounts/personal-tools/self-protocol.ts";
+import { twinContextArgsSchema, SELF_ERROR_CODES, SELF_DESTINATION_LINK_CODES, SelfExecutionError, mcpToolsArgsSchema, selfDescribeArgsSchema, selfDescribeResultSchema, selfResultSchema, selfUpdateConfigArgsSchema, scheduleGetArgsSchema, scheduleCreateArgsSchema, scheduleHistoryArgsSchema, scheduleRevisionArgsSchema, scheduleUpdateArgsSchema, runInBackgroundArgsSchema, skillsResultSchema, SKILLS_OPERATIONS, type SelfExecutionPort, type SkillsExecutionPort } from "../accounts/personal-tools/self-protocol.ts";
 import { dingTalkMessageArgsSchema, dingTalkMessageStatusArgsSchema } from '../accounts/personal-tools/dingtalk-message-protocol.ts';
 import { AGENT_CALL_ERROR_CODES, AgentCallError, AGENT_CALL_OPERATIONS, agentCallResultSchema, type AgentCallExecutionPort } from "../accounts/personal-tools/agent-call-protocol.ts";
 import { AGENT_ARTIFACT_ERROR_CODES, AGENT_ARTIFACT_OPERATIONS, AgentArtifactError, agentArtifactLinkPublishSchema, agentArtifactLinkReadResultSchema, agentArtifactHandoffResultSchema, agentArtifactListResultSchema, agentArtifactPublishResultSchema, type AgentArtifactExecutionPort } from "../accounts/personal-tools/agent-artifact-protocol.ts";
@@ -178,6 +178,7 @@ export const linkSchemas = {
   machineResult: machineResultSchema,
   selfParams: z.discriminatedUnion("operation", [
     z.object({ runRef, operation: z.literal("send_owner_message"), args: ownerMessageArgsSchema }).strict(),
+    z.object({ runRef, operation: z.literal("twin_context"), args: twinContextArgsSchema }).strict(),
     z.object({ runRef, operation: z.literal('send_dingtalk_message'), args: dingTalkMessageArgsSchema }).strict(),
     z.object({ runRef, operation: z.literal('dingtalk_message_status'), args: dingTalkMessageStatusArgsSchema }).strict(),
     z.object({ runRef, operation: z.literal("describe"), args: selfDescribeArgsSchema }).strict(),
@@ -188,6 +189,7 @@ export const linkSchemas = {
     z.object({ runRef, operation: z.literal("schedule_update"), args: scheduleUpdateArgsSchema }).strict(),
     z.object({ runRef, operation: z.literal("schedule_pause"), args: scheduleRevisionArgsSchema }).strict(),
     z.object({ runRef, operation: z.literal("schedule_resume"), args: scheduleRevisionArgsSchema }).strict(),
+    z.object({ runRef, operation: z.literal("run_in_background"), args: runInBackgroundArgsSchema }).strict(),
     z.object({ runRef, operation: z.literal("schedule_delete"), args: scheduleRevisionArgsSchema }).strict(),
     z.object({ runRef, operation: z.literal("schedule_history"), args: scheduleHistoryArgsSchema }).strict(),
     z.object({ runRef, operation: z.literal("mcp_list"), args: selfDescribeArgsSchema }).strict(),

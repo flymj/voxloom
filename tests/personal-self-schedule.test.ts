@@ -105,6 +105,28 @@ describe("runScheduleOperation gates", () => {
     const created = await h.run("schedule_create", { message: "daily report", schedule: daily, destination: "task_page" }, { provider: "dingtalk" }) as { schedule_id: string };
     expect(h.store().get(A, created.schedule_id)?.executionSource).toBeNull();
   });
+  test("run_in_background from a web source reports to the task page one second out as a once schedule", async () => {
+    const h = harness();
+    const now = Date.parse("2026-10-07T00:00:00Z");
+    const result = await h.run("run_in_background", { mission: "build and report" }) as Record<string, any>;
+    expect(result.report_to).toEqual({ kind: "task_page" });
+    expect(Date.parse(result.starts_at)).toBe(now + 1000);
+    expect(result.note).toContain("结束本轮");
+    const stored = h.store().get(A, result.schedule_id)!;
+    expect(stored.schedule).toMatchObject({ kind: "once" });
+    expect(stored.message).toBe("build and report");
+    expect(stored.nextRunAt).toBe(now + 1000);
+  });
+  test("run_in_background: routine refusal, explicit conversation without support, strict args, omitted report_to falls back", async () => {
+    const h = harness();
+    await expect(h.run("run_in_background", { mission: "m" }, { provider: "routine" })).rejects.toMatchObject({ code: "self_scheduled_run" });
+    await expect(h.run("run_in_background", { mission: "m", report_to: "conversation" })).rejects.toMatchObject({ code: "self_destination_unsupported" });
+    await expect(h.run("run_in_background", { mission: "m", report_to: "initiator" })).rejects.toMatchObject({ code: "self_destination_unsupported" });
+    await expect(h.run("run_in_background", { mission: "" })).rejects.toMatchObject({ code: "self_invalid_input" });
+    await expect(h.run("run_in_background", { mission: "m", extra: 1 })).rejects.toMatchObject({ code: "self_invalid_input" });
+    expect(await h.run("run_in_background", { mission: "m" }, { provider: "dingtalk" })).toMatchObject({ report_to: { kind: "task_page" } });
+    expect(await h.run("run_in_background", { mission: "m", report_to: "task_page" })).toMatchObject({ report_to: { kind: "task_page" } });
+  });
   test("the 21st schedule is refused with self_schedule_limit", async () => {
     const h = harness();
     for (let i = 0; i < 20; i += 1) await h.run("schedule_create", { message: `m${i}`, schedule: daily });

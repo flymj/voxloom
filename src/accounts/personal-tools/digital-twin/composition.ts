@@ -80,7 +80,7 @@ export class TwinHost implements TwinHttpPort {
   }
   private fenceKey(owner: string, group: TwinGroup): ResourceFenceKey { return { owner, identity: JSON.stringify(group.identity), group: group.id, scope: group.shareScope.fingerprint }; }
   private markChanged(owner: string, group: TwinGroup): void {
-    this.resourceIssues.set(group.id, "changed"); this.prepared.delete(group.shareScope.fingerprint);
+    this.resourceIssues.set(group.id, "changed"); this.prepared.delete(group.shareScope.fingerprint); this.freshScopes.delete(group.shareScope.fingerprint);
     try { this.resourceFence.mark(this.fenceKey(owner, group)); } catch { this.held.add(owner); }
   }
   noticeTransportCurrent(owner: string): boolean { return !this.stopping && !this.held.has(owner) && !this.accountFences.get(owner)?.count && !this.accountFences.get(owner)?.revoked; }
@@ -94,15 +94,23 @@ export class TwinHost implements TwinHttpPort {
     if (issue) { if (issue === "changed") this.markChanged(owner, group); else { this.resourceIssues.set(group.id, "unavailable"); this.prepared.delete(scope.fingerprint); } return false; }
     return this.prepared.has(scope.fingerprint);
   }
-  private async prepareGroup(owner: string, group: import("./model.ts").TwinGroup): Promise<boolean> {
+  private readonly freshScopes = new Map<string, number>();
+  private async prepareGroup(owner: string, group: import("./model.ts").TwinGroup, options?: { allowRecent?: boolean }): Promise<boolean> {
+    const ok = await this.prepareGroupChecked(owner, group, options);
+    if (!ok) this.freshScopes.delete(group.shareScope.fingerprint);
+    return ok;
+  }
+  private async prepareGroupChecked(owner: string, group: import("./model.ts").TwinGroup, options?: { allowRecent?: boolean }): Promise<boolean> {
     const scope = group.shareScope, empty = !scope.plugins.length && !scope.mcp.length && !scope.skills.items.length;
     if (empty) return scope.confirmations.length === 0;
     try { if (this.resourceFence.has(this.fenceKey(owner, group))) { this.resourceIssues.set(group.id, "changed"); return false; } } catch { this.held.add(owner); return false; }
-    const issue = this.resources ? await this.resources.refreshIssue(owner, scope) : "unavailable";
+    const lastFresh = this.freshScopes.get(scope.fingerprint);
+    const recent = options?.allowRecent === true && lastFresh !== undefined && Date.now() - lastFresh <= 15_000 && this.resources !== undefined;
+    const issue = this.resources ? (recent ? this.resources.issue(owner, scope) : await this.resources.refreshIssue(owner, scope)) : "unavailable";
     if (issue) { if (issue === "changed") this.markChanged(owner, group); else { this.resourceIssues.set(group.id, issue); this.prepared.delete(scope.fingerprint); } return false; }
     const current = 'twinId' in group && typeof group.twinId==='string' ? this.control.twinInstances().listGroups(owner,group.twinId).find(item=>item.id===group.id) : this.control.digitalTwins().listGroups(owner).find(item => item.id === group.id);
     if (!current || current.revision !== group.revision || current.shareScope.fingerprint !== scope.fingerprint || this.resources?.current(owner, scope) !== true) return false;
-    this.resourceIssues.delete(group.id); this.prepared.add(scope.fingerprint); return true;
+    this.resourceIssues.delete(group.id); this.prepared.add(scope.fingerprint); if (!recent) this.freshScopes.set(scope.fingerprint, Date.now()); return true;
   }
   private instanceConsumer(owner:string,instance:import('./instances.ts').TwinInstance):TwinInstanceTriggerConsumer {
     const queue=this.control.twinReceipts((user,id)=>this.agents.list(user).find(a=>a.ownerAccountId===user&&a.agentId===id)?.revision??null);
@@ -412,7 +420,7 @@ export class TwinHost implements TwinHttpPort {
             if (result.status === "completed" || result.status === "failed" || result.status === "cancelled") {
               const capture = this.service.twinAdmissionPort(owner, this.agents).snapshot?.(active.taskId);
               const group = capture?.groupId ? groupById(capture.groupId) : undefined;
-              if (group && !await this.prepareGroup(owner, group) && this.noticeForTask(owner, active.taskId, group)) {
+              if (group && !await this.prepareGroup(owner, group, { allowRecent: true }) && this.noticeForTask(owner, active.taskId, group)) {
                 this.control.digitalTwins().recordTwinResult(active.taskId, result.status, result.reason ?? null, Date.now());
                 await state.consumer.complete(active.conversationId, active.taskId, result.status);
                 continue;
@@ -423,12 +431,12 @@ export class TwinHost implements TwinHttpPort {
           for (const draft of this.control.digitalTwins().deliveryPending(owner)) {
             if (draft.kind === "resource_notice") continue;
             const group = groupById(draft.authority.groupId);
-            if (group && !await this.prepareGroup(owner, group)) this.noticeForTask(owner, draft.taskId, group);
+            if (group && !this.resourcesCurrent(owner, group)) this.noticeForTask(owner, draft.taskId, group);
           }
           await state.delivery.sweep(owner);
           for (const draft of this.control.digitalTwins().deliveryPending(owner)) if (draft.status === "pending") {
             const group = groupById(draft.authority.groupId);
-            if (group && (draft.kind === "resource_notice" || await this.prepareGroup(owner, group))) await state.delivery.resumePending(owner, draft.id);
+            if (group && (draft.kind === "resource_notice" || await this.prepareGroup(owner, group, { allowRecent: true }))) await state.delivery.resumePending(owner, draft.id);
           }
           const config = this.control.digitalTwins().getConfig(owner);
           if (config?.enabled && JSON.stringify(config.identity) === JSON.stringify(state.identity)) await state.consumer.consumeNext();
@@ -441,7 +449,7 @@ export class TwinHost implements TwinHttpPort {
                 const port=this.service.twinAdmissionPort(owner,this.agents);
                 if(port.isCurrent?.(active.taskId)===false)await port.cancel(active.taskId,'authority_changed');else await port.resume?.(active.taskId);
                 const result=await port.result(active.taskId),group=groupById(active.groupId);
-                if(group && (result.status==='completed'||result.status==='failed'||result.status==='cancelled') && !await this.prepareGroup(owner,group) && this.noticeForTask(owner,active.taskId,group)) {
+                if(group && (result.status==='completed'||result.status==='failed'||result.status==='cancelled') && !await this.prepareGroup(owner,group,{allowRecent:true}) && this.noticeForTask(owner,active.taskId,group)) {
                   this.control.digitalTwins().recordTwinResult(active.taskId,result.status,result.reason??null,Date.now());
                   await instanceConsumer.complete(active.taskId);continue;
                 }

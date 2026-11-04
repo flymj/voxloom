@@ -6,7 +6,7 @@ export const TWIN_INSTANCES_PREFIX='/api/auth/v1/personal-digital-twins';
 const uuid=z.string().regex(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/);
 const natural=z.number().int().nonnegative().safe();
 const positive=natural.refine(n=>n>0);
-const aliases=z.array(z.string().regex(/^[A-Za-z0-9_-]{1,32}$/)).max(8).transform(normalizeTwinAliases);
+const aliases=z.array(z.string().regex(/^[\p{L}\p{N}_-]{1,32}$/u)).max(8).transform(normalizeTwinAliases);
 const name=z.string().trim().min(1).max(120).regex(/^[^\x00-\x1f\x7f-\x9f]+$/u).refine(value=>value.isWellFormed());
 const agent=z.string().regex(/^[A-Za-z0-9._-]{1,128}$/);
 export const twinInstanceObserver=z.object({organizationId:z.string().min(1).max(128),subjectId:z.string().min(1).max(128),generation:natural}).strict();
@@ -19,11 +19,14 @@ export const twinInstanceDelete=z.object({expectedRevision:positive}).strict();
 export const twinInstanceGroupView=twinGroupView.extend({twinId:uuid,aliasOverride:aliases.nullable(),defaultReceiver:z.boolean()}).strict();
 export const twinInstanceGroupPatch=z.object({expectedRevision:positive,enabled:z.boolean().optional(),replyMode:z.enum(['approval','automatic']).optional(),hostExecutionAuthorized:z.boolean().optional(),selfTriggerEnabled:z.boolean().optional(),aliasOverride:aliases.nullable().optional(),defaultReceiver:z.boolean().optional()}).strict().refine(value=>Object.keys(value).some(key=>key!=='expectedRevision'));
 export const twinInstanceStatusView=twinStatusView.extend({transportScope:z.literal('account')}).strict();
-const telemetryMessage=z.object({id:z.string().min(1).max(128),groupId:uuid,groupName:z.string().max(512),senderId:z.string().max(128),senderName:z.string().max(128).nullable(),text:z.string().max(512),at:natural.nullable(),triggered:z.boolean()}).strict();
-const telemetryGroup=z.object({id:uuid,name:z.string().max(512),enabled:z.boolean(),messages:natural,senders:natural,messages24h:natural,triggers:natural,pending:natural,lastMessageAt:natural.nullable()}).strict();
+const telemetryMessage=z.object({id:z.string().min(1).max(128),groupId:uuid,groupName:z.string().max(512),senderId:z.string().max(128),senderName:z.string().max(128).nullable(),text:z.string().max(512),at:natural.nullable(),triggered:z.boolean(),outcome:z.enum(['queued','active','completed','failed','cancelled','refused']).nullable().optional(),reason:z.string().max(128).nullable().optional(),taskId:z.string().max(128).nullable().optional(),replyStatus:z.string().max(32).nullable().optional()}).strict();
+const telemetryTasks=z.object({active:natural,completed:natural,failed:natural,cancelled:natural}).strict();
+const telemetryReplies=z.object({pending:natural,awaiting_approval:natural,sending:natural,accepted:natural,sent:natural,failed:natural,unknown:natural,cancelled:natural,expired:natural,rejected:natural}).strict();
+const telemetryRefusals={refused:natural.optional(),refusedByReason:z.record(z.string().max(64),natural).optional(),tasks:telemetryTasks.optional(),replies:telemetryReplies.optional()};
+const telemetryGroup=z.object({id:uuid,name:z.string().max(512),enabled:z.boolean(),messages:natural,senders:natural,messages24h:natural,triggers:natural,pending:natural,lastMessageAt:natural.nullable(),...telemetryRefusals}).strict();
 /** Read-only observation surface: durable per-group totals plus the retained
  * window. It never exposes authority, drafts or outbound text. */
-export const twinInstanceTelemetryView=z.object({generatedAt:natural,retention:z.object({perGroup:positive,recent:positive}).strict(),totals:z.object({messages:natural,senders:natural,messages24h:natural,triggers:natural,pending:natural,active:natural,lastMessageAt:natural.nullable()}).strict(),groups:z.array(telemetryGroup).max(500),messages:z.array(telemetryMessage).max(50)}).strict();
+export const twinInstanceTelemetryView=z.object({generatedAt:natural,retention:z.object({perGroup:positive,recent:positive}).strict(),totals:z.object({messages:natural,senders:natural,messages24h:natural,triggers:natural,pending:natural,active:natural,lastMessageAt:natural.nullable(),...telemetryRefusals}).strict(),groups:z.array(telemetryGroup).max(500),messages:z.array(telemetryMessage).max(50)}).strict();
 export type TwinInstanceView=z.infer<typeof twinInstanceView>;
 export type TwinInstanceTelemetryView=z.infer<typeof twinInstanceTelemetryView>;
 export type TwinInstanceCreate=z.infer<typeof twinInstanceCreate>;

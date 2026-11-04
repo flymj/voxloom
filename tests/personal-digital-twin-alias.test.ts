@@ -16,3 +16,14 @@ test("long nonmatching messages are scanned in bounded time", () => {
   expect(matchesTwinAlias("a".repeat(96_000), ["kafe"])).toBe(false);
   expect(performance.now() - started).toBeLessThan(2000);
 });
+
+test("unicode trigger names normalize and match with CJK continuation", () => {
+  expect(normalizeTwinAliases(["小K", "小k"])).toEqual(["小k"]);
+  for (const text of ["@小K 看一下", "@小K看一下", "@小k，看看"]) expect(matchesTwinAlias(text, ["小k"])).toBe(true);
+  expect(matchesTwinAlias("@kafe你好", ["kafe"])).toBe(true);
+  for (const [text, alias] of [["@小", "小k"], ["@kafeteria", "kafe"], ["https://x/@小k", "小k"], ["user@小k", "小k"], ["foo/@小k", "小k"]] as const) expect(matchesTwinAlias(text, [alias])).toBe(false);
+  expect(() => normalizeTwinAliases(["@小k"])).toThrow();
+  expect(() => normalizeTwinAliases(["小".repeat(33)])).toThrow();
+  expect(() => normalizeTwinAliases([""])).toThrow();
+  expect(normalizeTwinAliases(["小".repeat(32)])).toHaveLength(1);
+});

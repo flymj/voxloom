@@ -7,39 +7,103 @@ import {TwinStore,noticeText} from './store.ts';
 import type {TwinDraft} from './model.ts';
 import {routeTwinReceipt,type TwinRouteSnapshot,type TwinRouteResult} from './routing.ts';
 
-export interface TwinTelemetryGroup {id:string;name:string;enabled:boolean;messages:number;senders:number;messages24h:number;triggers:number;pending:number;lastMessageAt:number|null}
-export interface TwinTelemetryMessage {id:string;groupId:string;groupName:string;senderId:string;senderName:string|null;text:string;at:number|null;triggered:boolean}
-export interface TwinTelemetry {generatedAt:number;retention:{perGroup:number;recent:number};totals:{messages:number;senders:number;messages24h:number;triggers:number;pending:number;active:number;lastMessageAt:number|null};groups:TwinTelemetryGroup[];messages:TwinTelemetryMessage[]}
+export type TwinTelemetryTasks = {active:number;completed:number;failed:number;cancelled:number};
+export const TWIN_REPLY_STATUSES = ['pending','awaiting_approval','sending','accepted','sent','failed','unknown','cancelled','expired','rejected'] as const;
+export type TwinTelemetryReplies = Record<typeof TWIN_REPLY_STATUSES[number],number>;
+export type TwinTelemetryOutcome = 'queued'|'active'|'completed'|'failed'|'cancelled'|'refused';
+/** `triggers` = distinct messages routed to this twin/group (queued, admitted or finished; refusals are counted separately in `refused`). */
+export interface TwinTelemetryGroup {id:string;name:string;enabled:boolean;messages:number;senders:number;messages24h:number;triggers:number;pending:number;lastMessageAt:number|null;refused:number;refusedByReason:Record<string,number>;tasks:TwinTelemetryTasks;replies:TwinTelemetryReplies}
+export interface TwinTelemetryMessage {id:string;groupId:string;groupName:string;senderId:string;senderName:string|null;text:string;at:number|null;triggered:boolean;outcome:TwinTelemetryOutcome|null;reason:string|null;taskId:string|null;replyStatus:string|null}
+export interface TwinTelemetry {generatedAt:number;retention:{perGroup:number;recent:number};totals:{messages:number;senders:number;messages24h:number;triggers:number;pending:number;active:number;lastMessageAt:number|null;refused:number;refusedByReason:Record<string,number>;tasks:TwinTelemetryTasks;replies:TwinTelemetryReplies};groups:TwinTelemetryGroup[];messages:TwinTelemetryMessage[]}
+const zeroTasks=():TwinTelemetryTasks=>({active:0,completed:0,failed:0,cancelled:0});
+const zeroReplies=():TwinTelemetryReplies=>Object.fromEntries(TWIN_REPLY_STATUSES.map(k=>[k,0])) as TwinTelemetryReplies;
 type Candidate = TwinRouteSnapshot['candidates'][number] & {configRevision:number;groupRevision:number;agentId:string;agentRevision:number|null;scopeFingerprint:string;contextEpoch:string};
 type Frozen = {candidates:Candidate[]};
 type Receipt = {state:string;first_intake:number|null;expires_at:number|null;snapshot_json:string|null;body:string|null;mentioned:number;sender_id:string|null;self_id:string|null};
 /** Persists intake and routing in one write transaction. Call only after identity-wide AI echo filtering. */
+export const OWNER_CONTEXT_MAX_BYTES=48*1024;
+export interface TwinOwnerContext {twins:Array<{twinId:string;name:string;enabled:boolean;groups:Array<{groupId:string;name:string;enabled:boolean;messages:number}>}>;messages:Array<{twinId:string;groupId:string;groupName:string;messageId:string;senderId:string;senderName:string|null;text:string;at:number|null}>;truncated:boolean}
 export class TwinReceipts {
  constructor(private readonly db:Database,private readonly isUserEnabled:(owner:string)=>boolean,private readonly agentRevision:(owner:string,agentId:string)=>number|null) {}
  history(owner:string,twinId:string):Array<{reason:string;recordedAt:number}> {
   if(!this.isUserEnabled(owner))return [];
   return this.db.query<{reason:string;recorded_at:number},[string,string]>('SELECT h.reason,h.recorded_at FROM twin_instance_trigger_history h JOIN twin_instances i ON i.id=h.twin_id WHERE i.owner=? AND i.id=? ORDER BY h.recorded_at DESC LIMIT 50').all(owner,twinId).map(row=>({reason:row.reason,recordedAt:row.recorded_at}));
  }
+ /** Owner-only read of the retained group context of the owner's own (non-archived) twins. Bounded: limit 1..100, text 1000 chars, 48 KiB total. Never throws for unknown scope. */
+ ownerContext(owner:string,filter:{twinId?:string|undefined;groupId?:string|undefined;since?:number|undefined;limit?:number|undefined}):TwinOwnerContext {
+  const empty:TwinOwnerContext={twins:[],messages:[],truncated:false};
+  if(!this.isUserEnabled(owner))return empty;
+  const limit=Math.min(100,Math.max(1,Number.isFinite(filter.limit)?Math.trunc(filter.limit!):50));
+  const twinRows=this.db.query<{id:string;name:string;enabled:number},[string,string|null]>('SELECT id,name,enabled FROM twin_instances WHERE owner=? AND archived_at IS NULL AND (?2 IS NULL OR id=?2) ORDER BY name,id').all(owner,filter.twinId??null);
+  if(twinRows.length===0)return empty;
+  const groupRows=this.db.query<{id:string;twin_id:string;name:string;enabled:number;messages:number},[string,string|null,string|null]>('SELECT g.id,g.twin_id,g.name,g.enabled,(SELECT count(*) FROM twin_instance_context x WHERE x.twin_id=g.twin_id AND x.identity_json=g.identity_json AND x.conversation_id=g.conversation_id AND x.context_epoch=g.context_epoch) AS messages FROM twin_groups g JOIN twin_instances i ON i.id=g.twin_id WHERE g.owner=?1 AND i.owner=?1 AND i.archived_at IS NULL AND (?2 IS NULL OR g.twin_id=?2) AND (?3 IS NULL OR g.id=?3) ORDER BY g.name,g.id').all(owner,filter.twinId??null,filter.groupId??null);
+  const twins=twinRows.map(t=>({twinId:t.id,name:t.name,enabled:t.enabled===1,groups:groupRows.filter(g=>g.twin_id===t.id).map(g=>({groupId:g.id,name:g.name,enabled:g.enabled===1,messages:g.messages}))}));
+  const since=filter.since!==undefined&&Number.isFinite(filter.since)?filter.since:null;
+  const rows=this.db.query<{twin_id:string;group_id:string;group_name:string;message_id:string;sender_id:string|null;sender_name:string|null;text:string|null;at:number|null},[string,string|null,string|null,number|null,number]>(`SELECT x.twin_id,g.id AS group_id,g.name AS group_name,x.message_id,json_extract(x.message_json,'$.senderId') AS sender_id,json_extract(x.message_json,'$.senderName') AS sender_name,json_extract(x.message_json,'$.text') AS text,r.first_intake AS at FROM twin_instance_context x JOIN twin_groups g ON g.twin_id=x.twin_id AND g.identity_json=x.identity_json AND g.conversation_id=x.conversation_id AND g.context_epoch=x.context_epoch JOIN twin_instances i ON i.id=x.twin_id LEFT JOIN twin_route_receipts r ON r.identity_json=x.identity_json AND r.conversation_id=x.conversation_id AND r.message_id=x.message_id WHERE g.owner=?1 AND i.owner=?1 AND i.archived_at IS NULL AND (?2 IS NULL OR x.twin_id=?2) AND (?3 IS NULL OR g.id=?3) AND (?4 IS NULL OR r.first_intake>=?4) ORDER BY x.id DESC LIMIT ?5`).all(owner,filter.twinId??null,filter.groupId??null,since,limit+1);
+  let truncated=rows.length>limit;
+  const messages=rows.slice(0,limit).reverse().map(row=>({twinId:row.twin_id,groupId:row.group_id,groupName:row.group_name,messageId:row.message_id,senderId:String(row.sender_id??'').slice(0,200),senderName:row.sender_name===null?null:String(row.sender_name).slice(0,200),text:String(row.text??'').slice(0,1000),at:row.at}));
+  const bytes=(value:unknown)=>Buffer.byteLength(JSON.stringify(value),'utf8');
+  // Snake-case keys in the wire result are slightly longer; keep headroom.
+  let budget=OWNER_CONTEXT_MAX_BYTES-bytes(twins)-1024-messages.length*48;
+  let total=messages.reduce((n,m)=>n+bytes(m),0);
+  while(messages.length>0&&total>budget){total-=bytes(messages.shift());truncated=true;}
+  return {twins,messages,truncated};
+ }
  /** Read-only observation surface. Counts come from durable receipts; the
   * message stream is the retained per-group window only (500 per group). */
  telemetry(owner:string,twinId:string,now:number):TwinTelemetry {
-  const empty:TwinTelemetry={generatedAt:now,retention:{perGroup:500,recent:50},totals:{messages:0,senders:0,messages24h:0,triggers:0,pending:0,active:0,lastMessageAt:null},groups:[],messages:[]};
+  const empty:TwinTelemetry={generatedAt:now,retention:{perGroup:500,recent:50},totals:{messages:0,senders:0,messages24h:0,triggers:0,pending:0,active:0,lastMessageAt:null,refused:0,refusedByReason:{},tasks:zeroTasks(),replies:zeroReplies()},groups:[],messages:[]};
   if(!this.isUserEnabled(owner) || !Number.isSafeInteger(now) || now<0)return empty;
   if(!this.db.query('SELECT 1 FROM twin_instances WHERE owner=? AND id=?').get(owner,twinId))return empty;
   const since=now-86_400_000;
   const groups=this.db.query<{id:string;name:string;enabled:number;conversation_id:string},[string,string]>('SELECT id,name,enabled,conversation_id FROM twin_groups WHERE owner=? AND twin_id=? ORDER BY name,id').all(owner,twinId);
   const counts=this.db.query<{group_id:string;messages:number;senders:number;messages24h:number;last_message_at:number|null},[number,string,string]>(`SELECT g.id AS group_id,count(x.id) AS messages,count(DISTINCT json_extract(x.message_json,'$.senderId')) AS senders,coalesce(sum(CASE WHEN r.first_intake>=? THEN 1 ELSE 0 END),0) AS messages24h,max(r.first_intake) AS last_message_at FROM twin_groups g LEFT JOIN twin_instance_context x ON x.twin_id=g.twin_id AND x.identity_json=g.identity_json AND x.conversation_id=g.conversation_id AND x.context_epoch=g.context_epoch LEFT JOIN twin_route_receipts r ON r.identity_json=x.identity_json AND r.conversation_id=x.conversation_id AND r.message_id=x.message_id WHERE g.owner=? AND g.twin_id=? GROUP BY g.id`).all(since,owner,twinId);
-  const triggered=this.db.query<{group_id:string;n:number},[string,string]>('SELECT g.id AS group_id,count(*) AS n FROM twin_instance_trigger_history h JOIN twin_groups g ON g.twin_id=h.twin_id AND g.identity_json=h.identity_json AND g.conversation_id=h.conversation_id WHERE g.owner=? AND g.twin_id=? GROUP BY g.id').all(owner,twinId);
   const pending=this.db.query<{group_id:string;n:number},[string,string]>('SELECT t.group_id AS group_id,count(*) AS n FROM twin_instance_triggers t JOIN twin_instances i ON i.id=t.twin_id WHERE i.owner=? AND t.twin_id=? GROUP BY t.group_id').all(owner,twinId);
   const totals=this.db.query<{messages:number;senders:number;messages24h:number;last_message_at:number|null},[number,string,string]>(`SELECT count(x.id) AS messages,count(DISTINCT json_extract(x.message_json,'$.senderId')) AS senders,coalesce(sum(CASE WHEN r.first_intake>=? THEN 1 ELSE 0 END),0) AS messages24h,max(r.first_intake) AS last_message_at FROM twin_instance_context x JOIN twin_groups g ON g.twin_id=x.twin_id AND g.identity_json=x.identity_json AND g.conversation_id=x.conversation_id AND g.context_epoch=x.context_epoch LEFT JOIN twin_route_receipts r ON r.identity_json=x.identity_json AND r.conversation_id=x.conversation_id AND r.message_id=x.message_id WHERE x.twin_id=? AND g.owner=?`).get(since,twinId,owner)!;
-  const triggeredTotal=this.db.query<{n:number},[string,string]>('SELECT count(*) AS n FROM twin_instance_trigger_history h JOIN twin_instances i ON i.id=h.twin_id WHERE i.owner=? AND h.twin_id=?').get(owner,twinId)!.n;
   const pendingTotal=this.db.query<{n:number},[string,string]>('SELECT count(*) AS n FROM twin_instance_triggers t JOIN twin_instances i ON i.id=t.twin_id WHERE i.owner=? AND t.twin_id=?').get(owner,twinId)!.n;
   const active=this.db.query<{n:number},[string,string]>('SELECT count(*) AS n FROM twin_instance_active a JOIN twin_instances i ON i.id=a.twin_id WHERE i.owner=? AND a.twin_id=?').get(owner,twinId)!.n;
-  const recent=this.db.query<{conversation_id:string;message_id:string;sender_id:string|null;sender_name:string|null;text:string|null;at:number|null;triggered:number},[string,string]>(`SELECT x.conversation_id,x.message_id,json_extract(x.message_json,'$.senderId') AS sender_id,json_extract(x.message_json,'$.senderName') AS sender_name,json_extract(x.message_json,'$.text') AS text,r.first_intake AS at,EXISTS(SELECT 1 FROM twin_instance_trigger_history h WHERE h.twin_id=x.twin_id AND h.identity_json=x.identity_json AND h.conversation_id=x.conversation_id AND h.message_id=x.message_id) OR EXISTS(SELECT 1 FROM twin_instance_triggers t WHERE t.twin_id=x.twin_id AND t.identity_json=x.identity_json AND t.conversation_id=x.conversation_id AND t.message_id=x.message_id) AS triggered FROM twin_instance_context x JOIN twin_groups g ON g.twin_id=x.twin_id AND g.identity_json=x.identity_json AND g.conversation_id=x.conversation_id AND g.context_epoch=x.context_epoch LEFT JOIN twin_route_receipts r ON r.identity_json=x.identity_json AND r.conversation_id=x.conversation_id AND r.message_id=x.message_id WHERE x.twin_id=? AND g.owner=? ORDER BY x.id DESC LIMIT 50`).all(twinId,owner);
-  const countByGroup=new Map(counts.map(row=>[row.group_id,row])),triggeredByGroup=new Map(triggered.map(row=>[row.group_id,row.n])),pendingByGroup=new Map(pending.map(row=>[row.group_id,row.n])),byConversation=new Map(groups.map(group=>[group.conversation_id,group]));
-  return {generatedAt:now,retention:{perGroup:500,recent:50},totals:{messages:totals.messages,senders:totals.senders,messages24h:totals.messages24h,triggers:triggeredTotal,pending:pendingTotal,active,lastMessageAt:totals.last_message_at},
-   groups:groups.map(group=>{const row=countByGroup.get(group.id);return {id:group.id,name:group.name.slice(0,512),enabled:!!group.enabled,messages:row?.messages??0,senders:row?.senders??0,messages24h:row?.messages24h??0,triggers:triggeredByGroup.get(group.id)??0,pending:pendingByGroup.get(group.id)??0,lastMessageAt:row?.last_message_at??null};}),
-   messages:recent.flatMap(row=>{const group=byConversation.get(row.conversation_id);return group?[{id:row.message_id.slice(0,128),groupId:group.id,groupName:group.name.slice(0,512),senderId:String(row.sender_id??'').slice(0,128),senderName:row.sender_name===null||row.sender_name===''?null:row.sender_name.slice(0,128),text:String(row.text??'').slice(0,280),at:row.at,triggered:!!row.triggered}]:[];})};
+  const recent=this.db.query<{conversation_id:string;message_id:string;sender_id:string|null;sender_name:string|null;text:string|null;at:number|null},[string,string]>(`SELECT x.conversation_id,x.message_id,json_extract(x.message_json,'$.senderId') AS sender_id,json_extract(x.message_json,'$.senderName') AS sender_name,json_extract(x.message_json,'$.text') AS text,r.first_intake AS at FROM twin_instance_context x JOIN twin_groups g ON g.twin_id=x.twin_id AND g.identity_json=x.identity_json AND g.conversation_id=x.conversation_id AND g.context_epoch=x.context_epoch LEFT JOIN twin_route_receipts r ON r.identity_json=x.identity_json AND r.conversation_id=x.conversation_id AND r.message_id=x.message_id WHERE x.twin_id=? AND g.owner=? ORDER BY x.id DESC LIMIT 50`).all(twinId,owner);
+  const groupByConv=new Map(groups.map(group=>[group.conversation_id,group.id])),byConversation=new Map(groups.map(group=>[group.conversation_id,group]));
+  const countByGroup=new Map(counts.map(row=>[row.group_id,row])),pendingByGroup=new Map(pending.map(row=>[row.group_id,row.n]));
+  // Routed messages (key conversation|message): queued triggers, admitted/finished task requests, and refusals.
+  type Routed={groupId:string|null;queued:boolean;taskId:string|null;fact:string|null;factReason:string|null;refusal:string|null};
+  const routed=new Map<string,Routed>(),keyOf=(conv:string,msg:string)=>conv+'\u0000'+msg,entry=(conv:string,msg:string)=>{const k=keyOf(conv,msg);let e=routed.get(k);if(!e){e={groupId:groupByConv.get(conv)??null,queued:false,taskId:null,fact:null,factReason:null,refusal:null};routed.set(k,e);}return e;};
+  for(const t of this.db.query<{group_id:string;conversation_id:string;message_id:string},[string]>('SELECT group_id,conversation_id,message_id FROM twin_instance_triggers WHERE twin_id=?').all(twinId)){const e=entry(t.conversation_id,t.message_id);e.queued=true;e.groupId=t.group_id;}
+  const activeTasks=new Set<string>();
+  for(const a of this.db.query<{conversation_id:string;message_id:string;task_id:string},[string]>('SELECT conversation_id,message_id,task_id FROM twin_instance_active WHERE twin_id=?').all(twinId)){const e=entry(a.conversation_id,a.message_id);e.taskId=a.task_id;activeTasks.add(a.task_id);}
+  const taskGroup=new Map<string,string|null>();
+  for(const q of this.db.query<{request_id:string;group_id:string|null;conversation_id:string|null;message_id:string|null;fact:string|null;fact_reason:string|null},[string,string]>(`SELECT p.request_id,json_extract(p.source_json,'$.digitalTwin.groupId') AS group_id,json_extract(p.source_json,'$.conversationId') AS conversation_id,json_extract(p.source_json,'$.messageId') AS message_id,(SELECT f.status FROM twin_result_facts f WHERE f.task_id=p.request_id ORDER BY f.recorded_at DESC LIMIT 1) AS fact,(SELECT f.reason FROM twin_result_facts f WHERE f.task_id=p.request_id ORDER BY f.recorded_at DESC LIMIT 1) AS fact_reason FROM personal_requests p WHERE p.user_id=? AND json_extract(p.source_json,'$.provider')='digital_twin' AND json_extract(p.source_json,'$.digitalTwin.twinId')=?`).all(owner,twinId)){
+   taskGroup.set(q.request_id,q.group_id??(q.conversation_id?groupByConv.get(q.conversation_id)??null:null));
+   if(q.conversation_id===null||q.message_id===null)continue;
+   const e=entry(q.conversation_id,q.message_id);e.taskId=q.request_id;e.fact=q.fact;e.factReason=q.fact_reason;if(q.group_id)e.groupId=q.group_id;
+  }
+  const refusedTotal:Record<string,number>={},refusedByGroup=new Map<string,Record<string,number>>(),refusedN=new Map<string,number>();let refusedAll=0;
+  for(const h of this.db.query<{conversation_id:string;message_id:string;reason:string},[string]>('SELECT conversation_id,message_id,reason FROM twin_instance_trigger_history WHERE twin_id=?').all(twinId)){
+   refusedAll++;refusedTotal[h.reason]=(refusedTotal[h.reason]??0)+1;const gid=groupByConv.get(h.conversation_id);
+   if(gid){refusedN.set(gid,(refusedN.get(gid)??0)+1);const m=refusedByGroup.get(gid)??{};m[h.reason]=(m[h.reason]??0)+1;refusedByGroup.set(gid,m);}
+   const e=routed.get(keyOf(h.conversation_id,h.message_id));
+   if(!e)routed.set(keyOf(h.conversation_id,h.message_id),{groupId:gid??null,queued:false,taskId:null,fact:null,factReason:null,refusal:h.reason});else if(!e.queued&&!e.taskId)e.refusal=h.reason;
+  }
+  // A message that was only refused is not "routed": it never reached the twin's queue.
+  const isRouted=(e:Routed)=>e.queued||e.taskId!==null;
+  const outcomeOf=(e:Routed):TwinTelemetryOutcome|null=>e.fact==='completed'||e.fact==='failed'||e.fact==='cancelled'?e.fact:e.taskId!==null?'active':e.queued?'queued':e.refusal!==null?'refused':null;
+  const triggersByGroup=new Map<string,number>();let triggersAll=0;
+  for(const e of routed.values()){if(!isRouted(e))continue;triggersAll++;if(e.groupId)triggersByGroup.set(e.groupId,(triggersByGroup.get(e.groupId)??0)+1);}
+  const tasksAll=zeroTasks(),tasksByGroup=new Map<string,TwinTelemetryTasks>(),tasksOf=(gid:string)=>{let t=tasksByGroup.get(gid);if(!t){t=zeroTasks();tasksByGroup.set(gid,t);}return t;};
+  tasksAll.active=active;
+  for(const id of activeTasks){const gid=taskGroup.get(id);if(gid)tasksOf(gid).active++;}
+  for(const q of this.db.query<{request_id:string;fact:string},[string,string]>(`SELECT p.request_id,(SELECT f.status FROM twin_result_facts f WHERE f.task_id=p.request_id ORDER BY f.recorded_at DESC LIMIT 1) AS fact FROM personal_requests p WHERE p.user_id=? AND json_extract(p.source_json,'$.provider')='digital_twin' AND json_extract(p.source_json,'$.digitalTwin.twinId')=?`).all(owner,twinId)){
+   if(q.fact!=='completed'&&q.fact!=='failed'&&q.fact!=='cancelled')continue;tasksAll[q.fact]++;const gid=taskGroup.get(q.request_id);if(gid)tasksOf(gid)[q.fact]++;
+  }
+  // Replies: version-2 drafts authored for this twin; legacy drafts carry no twinId and resource notices are excluded (they are not task replies).
+  const repliesAll=zeroReplies(),repliesByGroup=new Map<string,TwinTelemetryReplies>(),draftByTask=new Map<string,string>();
+  for(const d of this.db.query<{task_id:string;status:string;group_id:string|null},[string,string]>(`SELECT task_id,status,json_extract(draft_json,'$.authority.groupId') AS group_id FROM twin_drafts WHERE owner=? AND json_extract(draft_json,'$.authority.twinId')=? AND coalesce(json_extract(draft_json,'$.kind'),'')<>'resource_notice'`).all(owner,twinId)){
+   draftByTask.set(d.task_id,d.status);if(!(TWIN_REPLY_STATUSES as readonly string[]).includes(d.status))continue;const st=d.status as keyof TwinTelemetryReplies;repliesAll[st]++;
+   if(d.group_id){let g=repliesByGroup.get(d.group_id);if(!g){g=zeroReplies();repliesByGroup.set(d.group_id,g);}g[st]++;}
+  }
+  return {generatedAt:now,retention:{perGroup:500,recent:50},totals:{messages:totals.messages,senders:totals.senders,messages24h:totals.messages24h,triggers:triggersAll,pending:pendingTotal,active,lastMessageAt:totals.last_message_at,refused:refusedAll,refusedByReason:refusedTotal,tasks:tasksAll,replies:repliesAll},
+   groups:groups.map(group=>{const row=countByGroup.get(group.id);return {id:group.id,name:group.name.slice(0,512),enabled:!!group.enabled,messages:row?.messages??0,senders:row?.senders??0,messages24h:row?.messages24h??0,triggers:triggersByGroup.get(group.id)??0,pending:pendingByGroup.get(group.id)??0,lastMessageAt:row?.last_message_at??null,refused:refusedN.get(group.id)??0,refusedByReason:refusedByGroup.get(group.id)??{},tasks:tasksByGroup.get(group.id)??zeroTasks(),replies:repliesByGroup.get(group.id)??zeroReplies()};}),
+   messages:recent.flatMap(row=>{const group=byConversation.get(row.conversation_id);if(!group)return [];const e=routed.get(keyOf(row.conversation_id,row.message_id)),outcome=e?outcomeOf(e):null;return [{id:row.message_id.slice(0,128),groupId:group.id,groupName:group.name.slice(0,512),senderId:String(row.sender_id??'').slice(0,128),senderName:row.sender_name===null||row.sender_name===''?null:row.sender_name.slice(0,128),text:String(row.text??'').slice(0,280),at:row.at,triggered:outcome!==null,outcome,reason:e?(e.fact?e.factReason:e.refusal)?.slice(0,128)??null:null,taskId:e?.taskId??null,replyStatus:e?.taskId?draftByTask.get(e.taskId)??null:null}];})};
  }
  /** Called only by the instance cursor's IMMEDIATE transaction after its own window CAS. */
  ingestMember(window:import('./instance-catchup-store.ts').TwinInstanceCatchupWindow,event:TwinMessage,self:string,now:number):void {

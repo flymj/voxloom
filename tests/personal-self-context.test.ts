@@ -34,7 +34,7 @@ test("schedule delivery awareness uses host-admitted group ownership and denied 
 
 test("an owner of an interactive run sees update_config available", () => {
   const view = describeSelf(base);
-  expect(view.available_operations).toEqual(["describe", "update_config", "host_skills.info", "host_skills.list", "host_skills.install", "host_skills.enable", "schedule_create", "schedule_list", "schedule_get", "schedule_update", "schedule_pause", "schedule_resume", "schedule_delete", "schedule_history", "mcp_list", "mcp_tools"]);
+  expect(view.available_operations).toEqual(["twin_context", "describe", "update_config", "host_skills.info", "host_skills.list", "host_skills.install", "host_skills.enable", "schedule_create", "schedule_list", "schedule_get", "schedule_update", "schedule_pause", "schedule_resume", "schedule_delete", "schedule_history", "run_in_background", "mcp_list", "mcp_tools"]);
   expect(selfContextSection(base)).toContain("update_config");
 });
 
@@ -51,6 +51,23 @@ test("scheduling guidance is absent when schedule_create is unavailable", () => 
   }
 });
 
+test("run_in_background availability follows the schedule rules and the 长任务 line only appears when available", () => {
+  expect(ALL_SELF_OPERATIONS).toContain("run_in_background");
+  expect(IMPLEMENTED_SELF_OPERATIONS.has("run_in_background")).toBe(true);
+  for (const provider of ["web", "dingtalk", "workbench", "agent", "a2a", "mcp"] as const) {
+    const row = selfOperationStatuses({ owned: false, sourceProvider: provider }).find(r => r.op === "run_in_background");
+    expect(row).toEqual({ op: "run_in_background", available: true, code: null });
+  }
+  expect(selfOperationStatuses({ owned: true, sourceProvider: "routine" }).find(r => r.op === "run_in_background")).toEqual({ op: "run_in_background", available: false, code: "self_scheduled_run" });
+  expect(selfOperationStatuses({ owned: true, sourceProvider: "digital_twin" }).find(r => r.op === "run_in_background")).toEqual({ op: "run_in_background", available: false, code: "self_delegated_run" });
+  expect(selfOperationStatuses({ owned: true, sourceProvider: "web", implemented: new Set(["describe"]) }).find(r => r.op === "run_in_background")).toMatchObject({ available: false, code: "self_unavailable" });
+  expect(selfContextSection(base)).toContain("- 长任务：");
+  expect(selfContextSection(base)).toContain("agent_self.run_in_background");
+  for (const operations of [selfOperationStatuses({ owned: true, sourceProvider: "routine" }), selfOperationStatuses({ owned: true, sourceProvider: "web", implemented: new Set(["describe"]) })]) {
+    expect(selfContextSection({ ...base, operations })).not.toContain("长任务");
+  }
+});
+
 test("shared Agent names the owner and states it cannot be changed; operations carry reasons", () => {
   const input = { ...base, owned: false, ownerDisplayName: "Alice", operations: selfOperationStatuses({ owned: false, sourceProvider: "dingtalk" }), sourceProvider: "dingtalk" as const };
   const text = selfContextSection(input);
@@ -60,15 +77,15 @@ test("shared Agent names the owner and states it cannot be changed; operations c
   const view = describeSelf(input);
   expect(view.agent.ownership).toBe("shared");
   expect(view.agent.owner_display_name).toBe("Alice");
-  expect(view.available_operations).toEqual(["describe", "schedule_create", "schedule_list", "schedule_get", "schedule_update", "schedule_pause", "schedule_resume", "schedule_delete", "schedule_history"]);
+  expect(view.available_operations).toEqual(["describe", "schedule_create", "schedule_list", "schedule_get", "schedule_update", "schedule_pause", "schedule_resume", "schedule_delete", "schedule_history", "run_in_background"]);
   expect(view.unavailable.find(row => row.op === "update_config")?.code).toBe("self_not_owner");
   expect(view.unavailable.find(row => row.op === "host_skills.install")?.code).toBe("self_not_owner");
 });
 
 test("routine-origin runs mark every write unavailable as self_scheduled_run", () => {
   const ops = selfOperationStatuses({ owned: true, sourceProvider: "routine" });
-  expect(ops.filter(op => op.available).map(op => op.op)).toEqual(["describe"]);
-  for (const op of ops.filter(row => row.op !== "describe" && row.op !== "send_owner_message")) expect(op.code).toBe("self_scheduled_run");
+  expect(ops.filter(op => op.available).map(op => op.op)).toEqual(["twin_context", "describe"]);
+  for (const op of ops.filter(row => row.op !== "describe" && row.op !== "send_owner_message" && row.op !== "twin_context")) expect(op.code).toBe("self_scheduled_run");
 });
 
 test("a routine-origin section names the schedule id that produced the run", () => {
@@ -209,4 +226,19 @@ describe("voxloom_admin rows", () => {
       expect(operations.filter(row => row.op.startsWith("voxloom_operator.")).every(row => row.code === "admin_rehearsal")).toBe(true);
     });
   });
+});
+
+test("twin_context is owner-only, never delegated, available to routine runs, and its 数字分身观察 line follows availability", () => {
+  expect(ALL_SELF_OPERATIONS).toContain("twin_context");
+  expect(IMPLEMENTED_SELF_OPERATIONS.has("twin_context")).toBe(true);
+  const row = (owned: boolean, sourceProvider: SelfContextInput["sourceProvider"], implemented?: ReadonlySet<string>) =>
+    selfOperationStatuses({ owned, sourceProvider, ...(implemented ? { implemented } : {}) }).find(r => r.op === "twin_context");
+  for (const provider of ["web", "dingtalk", "workbench", "routine", "mcp"] as const) expect(row(true, provider)).toEqual({ op: "twin_context", available: true, code: null });
+  for (const provider of ["web", "dingtalk", "routine"] as const) expect(row(false, provider)).toEqual({ op: "twin_context", available: false, code: "self_not_owner" });
+  for (const provider of ["agent", "a2a", "digital_twin"] as const) expect(row(true, provider)).toEqual({ op: "twin_context", available: false, code: "self_delegated_run" });
+  expect(row(true, "web", new Set(["describe"]))).toEqual({ op: "twin_context", available: false, code: "self_unavailable" });
+  expect(selfContextSection(base)).toContain("- 数字分身观察：agent_self.twin_context");
+  for (const operations of [selfOperationStatuses({ owned: false, sourceProvider: "web" }), selfOperationStatuses({ owned: true, sourceProvider: "digital_twin" }), selfOperationStatuses({ owned: true, sourceProvider: "web", implemented: new Set(["describe"]) })]) {
+    expect(selfContextSection({ ...base, operations })).not.toContain("数字分身观察");
+  }
 });

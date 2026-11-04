@@ -24,6 +24,15 @@
 
 最短运行间隔为 15 分钟，每个账号最多保留 20 个未删除计划。服务停机期间错过多次时只处理最近一次，较早记录为 `missed_while_down`，不会集中重放所有任务。
 
+## 后台任务（run_in_background）
+
+`agent_self.run_in_background({mission, report_to?})` 让会话中的 Agent 把长任务转入后台，前台这一轮可立即结束、释放会话通道。宿主为此创建一个 1 秒后触发的 `once` 个人计划（时区 Asia/Shanghai，`message` 即 `mission`），沿用与 `schedule_create` 相同的执行来源与 AI 卡片投递；后台运行没有当前对话上下文，`mission` 必须自包含，并按创建者当时有效的权限执行。
+
+- 投递位置：显式 `report_to` 按 `schedule_create` 的规则绑定，不可用时返回 `self_destination_unsupported` 或 `self_schedule_forbidden`。省略时依次尝试 conversation、initiator，都不可用则回退到 Console 任务页（task_page）。
+- 群投递仍受共享身份所有者限制，规则与 `schedule_create` 完全一致，不放宽。
+- 可用性同定时任务操作：routine 来源（`self_scheduled_run`）和数字分身来源（`self_delegated_run`）不可用。
+- 已触发完毕的一次性计划（`once`、不再有下次运行、且没有 pending 的运行或投递）离开活动列表（`schedule_list`、Console 视图）并且不再占用每人 20 个计划的配额；仍可按 id 用 `schedule_get` / `schedule_history` 查看。尚未触发或仍在投递中的计划照常计数。
+
 ## 读取投递回执
 
 Console 的 `GET /api/auth/v1/personal-schedules` 返回每个计划的 `destination` 和 `lastDeliveryOutcome`；`GET /api/auth/v1/personal-schedules/:id/runs?limit=5` 返回每次运行的 `deliveryOutcome`。`schedule_list`、`schedule_history` 的 self 工具回执使用对应的 `last_delivery_outcome`、`delivery_outcome` 字段。

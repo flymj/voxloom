@@ -14,12 +14,12 @@ export interface SelfOperationStatus { op: string; available: boolean; code: Sel
 
 /** Every operation the model may be told about; later slices implement them and add to IMPLEMENTED_SELF_OPERATIONS. */
 export const ALL_SELF_OPERATIONS = [
-  "send_owner_message", ...DINGTALK_MESSAGE_OPERATIONS,
+  "send_owner_message", "twin_context", ...DINGTALK_MESSAGE_OPERATIONS,
   "describe", "update_config", "host_skills.info", "host_skills.list", "host_skills.install", "host_skills.enable",
-  "schedule_create", "schedule_list", "schedule_get", "schedule_update", "schedule_pause", "schedule_resume", "schedule_delete", "schedule_history",
+  "schedule_create", "schedule_list", "schedule_get", "schedule_update", "schedule_pause", "schedule_resume", "schedule_delete", "schedule_history", "run_in_background",
   "mcp_list", "mcp_tools",
 ] as const;
-export const IMPLEMENTED_SELF_OPERATIONS: ReadonlySet<string> = new Set(["describe", "update_config", "schedule_create", "schedule_list", "schedule_get", "schedule_update", "schedule_pause", "schedule_resume", "schedule_delete", "schedule_history", "host_skills.info", "host_skills.list", "host_skills.install", "host_skills.enable", "mcp_list", "mcp_tools"]);
+export const IMPLEMENTED_SELF_OPERATIONS: ReadonlySet<string> = new Set(["describe", "update_config", "twin_context", "schedule_create", "schedule_list", "schedule_get", "schedule_update", "schedule_pause", "schedule_resume", "schedule_delete", "schedule_history", "run_in_background", "host_skills.info", "host_skills.list", "host_skills.install", "host_skills.enable", "mcp_list", "mcp_tools"]);
 /** Never available to a run another Agent (agent_call) or an external A2A caller started. */
 const CONFIG_WRITES = new Set(["update_config", "host_skills.install", "host_skills.enable"]);
 const OWNER_ONLY = new Set(["update_config", "mcp_list", "mcp_tools", "host_skills.info", "host_skills.list", "host_skills.install", "host_skills.enable"]);
@@ -50,6 +50,7 @@ export function selfOperationStatuses(input: {
   return [...ALL_SELF_OPERATIONS.map((op): SelfOperationStatus => {
     if (op === "describe") return { op, available: true, code: null };
     if (op === "send_owner_message") return { op, available: input.owned && !["agent", "a2a"].includes(input.sourceProvider) && implemented.has(op), code: !input.owned ? "self_not_owner" : ["agent", "a2a"].includes(input.sourceProvider) ? "self_delegated_run" : implemented.has(op) ? null : "self_unavailable" };
+    if (op === "twin_context") { const delegated = ["agent", "a2a", "digital_twin"].includes(input.sourceProvider); return { op, available: input.owned && !delegated && implemented.has(op), code: !input.owned ? "self_not_owner" : delegated ? "self_delegated_run" : implemented.has(op) ? null : "self_unavailable" }; }
     if (input.sourceProvider === "digital_twin") return { op, available: false, code: "self_delegated_run" };
     if (input.sourceProvider === "routine") return { op, available: false, code: "self_scheduled_run" };
     if ((DINGTALK_MESSAGE_OPERATIONS as readonly string[]).includes(op) && input.sourceProvider !== 'dingtalk') return { op, available: false, code: 'self_channel_unavailable' };
@@ -173,7 +174,9 @@ export function selfContextSection(input: SelfContextInput): string {
     `- 本次可用的定时任务投递位置：task_page（结果只在 Console 任务页）${input.sourceProvider === "dingtalk" && input.scheduleConversationKind != null
       ? `、conversation（${input.scheduleConversationKind === "direct" ? "当前钉钉私聊" : "本群共享身份所有者"}，每次结果以 AI 卡片发到创建它的钉钉会话）`
       : `；原因：${(input.scheduleConversationReason === undefined ? undefined : DESTINATION_REASONS[input.scheduleConversationReason] ?? input.scheduleConversationReason) ?? (input.sourceProvider === "dingtalk" ? "尚未确认可用于定时任务投递的钉钉会话" : `当前来源是${SOURCE_LABEL[input.sourceProvider]}，未绑定可用于定时任务投递的钉钉会话`)}`}。`,
+    ...(available.includes("run_in_background") ? ["- 长任务：需要较长时间（多步工具调用、构建、调研等）或用户明确要求后台处理时，调用 agent_self.run_in_background 把自包含的任务说明交给后台；它约 1 秒后作为独立任务开始，结果以 AI 卡片发回本会话（或你指定且可用的 initiator / task_page）。调用后立刻用一句话告知用户并结束本轮，不要等待。后台任务没有当前对话上下文，mission 必须写全需要的信息。"] : []),
     ...(input.sourceProvider === "dingtalk" && input.scheduleInitiatorAvailable === true ? ["- initiator（当前消息发起人的钉钉私聊）：仅在用户明确要求私发时选择 destination=initiator；宿主已核实收件人，无需询问或填写 userId。结果只由当前通道机器人私发，不回群、不切换个人帐号；默认仍是原会话。"] : []),
+    ...(available.includes("twin_context") ? ["- 数字分身观察：agent_self.twin_context 可读取你的数字分身在所选群里保留的最近消息（每群最多 500 条），可按 twin_id / group_id / since 过滤；配合 send_owner_message 或定时任务可以做群聊总结。系统不会自动创建总结计划。"] : []),
     `- 可用的自我管理操作：${available.join("、") || "无"}。不可用：${unavailable.join("；") || "无"}。`,
     ...(adminRows.length === 0 ? [] : [adminUnavailable === undefined
       ? `- 账号管理（以你的使用者本人账号执行）：${CHAT_NAMESPACES.map(group => ({ group, names: adminRows.filter(row => row.op.startsWith(`${group.namespace}.`)).map(row => row.op.slice(group.namespace.length + 1)) })).filter(entry => entry.names.length > 0).map(entry => `${entry.group.namespace} 可用 ${entry.names.join("、")}`).join("；")}。用于列出、创建、修改、启停、删除本人账号的 Agent，用钉钉文档链接创建知识库并查看进度，管理 MCP 服务和持续任务；新增知识库、挂载 MCP、换模型等扩大能力的修改会返回 awaiting_user_approval，由本人确认后生效。`
