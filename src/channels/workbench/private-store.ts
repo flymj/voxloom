@@ -103,14 +103,17 @@ export class WorkbenchPrivateStore {
     return next;
   }
 
-  /** The task ended: every card of it still waiting for a decision can no longer be decided. */
-  expireApprovals(connectionId: string, conversationId: string, requestId: string): WorkbenchApprovalCard[] {
+  /**
+   * A card expires with its approval, not with the task: a run may complete while an approval it raised (a control tool's
+   * confirmation) is still pending and decidable until its own `expiresAt`. Only cards already past it are expired here.
+   */
+  expireApprovals(connectionId: string, conversationId: string, requestId: string, now: number): WorkbenchApprovalCard[] {
     const rows = this.db.query("SELECT item_key, card_json FROM workbench_private_messages WHERE connection_id=? AND conversation_id=? AND kind='approval' AND request_id=?")
       .all(connectionId, conversationId, requestId) as Array<{ item_key: string; card_json: string | null }>;
     const changed: WorkbenchApprovalCard[] = [];
     for (const row of rows) {
       const card = parse(row.card_json) as WorkbenchApprovalCard | null;
-      if (card === null || card.state !== "pending") continue;
+      if (card === null || card.state !== "pending" || card.expiresAt > now) continue;
       const next = { ...card, state: "expired" as const };
       this.db.query("UPDATE workbench_private_messages SET card_json=? WHERE connection_id=? AND conversation_id=? AND item_key=?")
         .run(JSON.stringify(next), connectionId, conversationId, row.item_key);
