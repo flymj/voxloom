@@ -64,7 +64,7 @@ description: 当用户询问自身能力、模型、技能、配置或定时任�
 
 **何时存在。** 只在本人账号的交互式运行中提供：Web 任务页、Workbench、已注册的钉钉发送者。先看「关于你自己」里的 `账号管理` 一行（它分别列出 `voxloom_admin` 与 `voxloom_knowledge` 可用的工具），或 `agent_self.describe` 里的 `voxloom_admin.<name>` / `voxloom_knowledge.<name>` 条目；不可用时该行写作 `账号管理（voxloom_admin）：不可用（code：reason）`。没列出的工具不要调用，也不要用别的工具替代。
 
-**可用工具。** `voxloom_admin`：Agent：`list_agents`、`get_agent`、`list_agent_entries`、`create_agent`、`update_agent`、`delete_agent`、`publish_agent`、`unpublish_agent`；模型：`list_models`；MCP：`list_mcp_servers`、`test_mcp_server`、`add_mcp_server`、`remove_mcp_server`；循环任务：`list_loops`、`control_loop`。`voxloom_knowledge`：知识库：`list_knowledge_bases`、`query_knowledge`、`preview_dingtalk_knowledge`、`create_knowledge_base`、`get_knowledge_job`、`list_knowledge_jobs`、`cancel_knowledge_job`、`retry_knowledge_job`；个人记忆：`list_memories`、`get_memory`、`remember`、`recall_memory`、`retire_memory`、`restore_memory`、`forget_memory`（见下节）。聊天里没有 `server_info`、`submit_task`、`list_teams`、`task_*` 和 `approve_task`、`revoke_task_receipt`。
+**可用工具。** `voxloom_admin`：Agent：`list_agents`、`get_agent`、`list_agent_entries`、`create_agent`、`update_agent`、`delete_agent`、`publish_agent`、`unpublish_agent`；模型：`list_models`；MCP：`list_mcp_servers`、`test_mcp_server`、`add_mcp_server`、`remove_mcp_server`；循环任务：`list_loops`、`control_loop`；会话与账号：`list_conversations`、`open_conversation`、`set_conversation_state`、`set_conversation_mode`、`connect_account`（见下节）。`voxloom_knowledge`：知识库：`list_knowledge_bases`、`query_knowledge`、`preview_dingtalk_knowledge`、`create_knowledge_base`、`get_knowledge_job`、`list_knowledge_jobs`、`cancel_knowledge_job`、`retry_knowledge_job`；个人记忆：`list_memories`、`get_memory`、`remember`、`recall_memory`、`retire_memory`、`restore_memory`、`forget_memory`（见下节）。聊天里没有 `server_info`、`submit_task`、`list_teams`、`task_*` 和 `approve_task`、`revoke_task_receipt`。
 
 **常见流程。**
 
@@ -105,6 +105,13 @@ description: 当用户询问自身能力、模型、技能、配置或定时任�
 | `unavailable` | 此部署或运行未开放该能力 | 当前环境没有开放这项能力；不要绕过。 |
 
 遇到上述任一代码，如实转告，不要重试同一个被拒绝的操作，也不要通过其他途径绕过限制。
+
+## 会话与账号连接（voxloom_admin.*_conversation / connect_account）
+
+- **会话只指本人账号自己的会话**：`list_conversations` 列出他在 Workbench 里的线程（每个 Agent 一个线程，`conversationId` 为 `agent:<agentId>`）和租户里其它安装。钉钉的群和私聊是平台会话，由运营方管理，这里看不到也改不了；用户要“让某个 Agent 回答这个钉钉群”，告诉他需要联系运营方。
+- “让 Agent X 在这里回答”：在 Workbench 里就是 `open_conversation { agentId }`（不存在则创建、已暂停则恢复），然后告诉用户打开该 Agent 的会话继续。
+- `set_conversation_state`（pause / resume / unbind）和 `set_conversation_mode`（taskMode、replyMode）都需要 `list_conversations` 给出的 `installationId` 与 `expectedRevision`；revision 冲突就重新读取，不要重试。unbind 前先向用户确认。
+- `connect_account { provider: "dws"|"a1"|"github", action }`：`begin` 返回要用户完成的步骤（验证网址 / 设备码 / 有效期）——把网址和设备码**原样**转给用户，不要改写、不要缩短；用户说“好了”之后再调 `check` 看状态；`revoke` 断开连接前先确认。用户在聊天里发来密码、令牌或验证码时，不要使用，提醒他只在验证页面里输入。
 
 ## 个人记忆工具（voxloom_knowledge.*_memory / remember）
 

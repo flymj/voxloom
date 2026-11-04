@@ -201,10 +201,27 @@ const TOOL_SPECS: McpToolSpec[] = [
   { name: "forget_memory", description: "IRREVERSIBLE: permanently erase one personal memory entry's text (the forget epoch advances and running conversations are renewed). It cannot be restored; the fact must be remembered again. In chat, get the user's explicit confirmation first. expectedRevision comes from list_memories/get_memory.", inputSchema: { type: "object", properties: {
     agentId: memoryAgentIdProperty, candidateId: memoryIdProperty, expectedRevision: { type: "integer", minimum: 1 },
   }, required: ["candidateId", "expectedRevision"], additionalProperties: false } },
+  { name: "list_conversations", description: "The account's OWN conversations: its Workbench threads (one thread per Agent, conversationId `agent:<agentId>`) and any other installation in the account's tenant, with state, task/reply mode and the revision the setters need. DingTalk groups and DMs are platform conversations managed by the operator and are not listed here.", inputSchema: { type: "object", properties: {}, additionalProperties: false } },
+  { name: "open_conversation", description: "Open (creating or re-activating) the Workbench thread of one of the account's Agents. This is how \"let Agent X answer here\" works in the Workbench: there is one thread per Agent. Returns the installationId and revision; tell the user to open that Agent's conversation in the Workbench. It does not bind a DingTalk group or DM (the operator does that).", inputSchema: { type: "object", properties: {
+    agentId: { type: "string", minLength: 1, maxLength: 128 },
+  }, required: ["agentId"], additionalProperties: false } },
+  { name: "set_conversation_state", description: "Pause, resume or unbind one of the account's own conversations (a Workbench thread or other tenant installation, never a DingTalk platform conversation). expectedRevision comes from list_conversations; a stale revision is refused and never retried.", inputSchema: { type: "object", properties: {
+    installationId: { type: "string", minLength: 1, maxLength: 128, description: "From list_conversations. In a DingTalk-hosted chat of the same account it defaults to the current conversation." },
+    expectedRevision: { type: "integer", minimum: 1 }, action: { type: "string", enum: ["pause", "resume", "unbind"] },
+  }, required: ["expectedRevision", "action"], additionalProperties: false } },
+  { name: "set_conversation_mode", description: "Change how one of the account's own conversations behaves: taskMode (conversation, private_task, answer_only) and/or replyMode (mention_only, adaptive). expectedRevision comes from list_conversations; a stale revision is refused and never retried.", inputSchema: { type: "object", properties: {
+    installationId: { type: "string", minLength: 1, maxLength: 128, description: "From list_conversations." },
+    expectedRevision: { type: "integer", minimum: 1 },
+    taskMode: { type: "string", enum: ["conversation", "private_task", "answer_only"] },
+    replyMode: { type: "string", enum: ["mention_only", "adaptive"] },
+  }, required: ["expectedRevision"], additionalProperties: false } },
+  { name: "connect_account", description: "Connect, check or revoke the user's own external account (dws = DingTalk workspace, a1, github). `begin` returns the step to relay VERBATIM to the user (verification URL and/or device code, expiry); after the user says it is done, call `check`. Never ask for or accept passwords or tokens in chat.", inputSchema: { type: "object", properties: {
+    provider: { type: "string", enum: ["dws", "a1", "github"] }, action: { type: "string", enum: ["begin", "check", "revoke"] },
+  }, required: ["provider", "action"], additionalProperties: false } },
 ];
 
 export type ControlSurface = "mcp" | "chat";
-export type ControlDomain = "agents" | "knowledge" | "mcp" | "loops" | "tasks" | "server";
+export type ControlDomain = "agents" | "knowledge" | "mcp" | "loops" | "tasks" | "server" | "conversations" | "account";
 export interface ControlToolSpec extends McpToolSpec {
   /** Which chat namespace (see {@link CHAT_NAMESPACES}) carries the tool when it is surfaced to chat. */
   domain: ControlDomain;
@@ -232,6 +249,8 @@ const DOMAINS: Record<string, ControlDomain> = {
   submit_task: "tasks", list_teams: "tasks", get_task: "tasks", list_tasks: "tasks", task_events: "tasks",
   list_task_artifacts: "tasks", get_task_artifact: "tasks", reply_task: "tasks", cancel_task: "tasks",
   approve_task: "tasks", revoke_task_receipt: "tasks",
+  list_conversations: "conversations", open_conversation: "conversations", set_conversation_state: "conversations",
+  set_conversation_mode: "conversations", connect_account: "account",
 };
 const ANNOTATIONS: Record<string, Pick<ControlToolSpec, "scope" | "effect" | "surfaces">> = {
   server_info: annotation("read", MCP_ONLY),
@@ -250,6 +269,9 @@ const ANNOTATIONS: Record<string, Pick<ControlToolSpec, "scope" | "effect" | "su
   list_memories: annotation("read", BOTH), get_memory: annotation("read", BOTH), recall_memory: annotation("read", BOTH),
   remember: annotation("write", BOTH), retire_memory: annotation("write", BOTH), restore_memory: annotation("write", BOTH),
   forget_memory: annotation("write", BOTH),
+  list_conversations: annotation("read", BOTH), open_conversation: annotation("write", BOTH),
+  set_conversation_state: annotation("write", BOTH), set_conversation_mode: annotation("write", BOTH),
+  connect_account: annotation("write", BOTH),
 };
 
 /** The full control-plane catalog. A tool without an annotation is a load-time error, never a silently exposed surface. */
@@ -274,7 +296,7 @@ export const chatControlTools = (): ControlToolSpec[] => CONTROL_TOOLS.filter(sp
  * (both raised from 16 / 8 on 2026-11-04 for the control-plane namespaces).
  */
 export const CHAT_NAMESPACES = [
-  { namespace: "voxloom_admin", providerId: "voxloom.admin", domains: ["agents", "mcp", "loops"] },
+  { namespace: "voxloom_admin", providerId: "voxloom.admin", domains: ["agents", "mcp", "loops", "conversations", "account"] },
   { namespace: "voxloom_knowledge", providerId: "voxloom.knowledge", domains: ["knowledge"] },
 ] as const;
 
@@ -317,13 +339,19 @@ export function chatNamespaceOf(toolName: string): string | null {
 })();
 
 /** The tools whose state lives in an account's own Registry and therefore run in that account's worker. */
-export const TENANT_AGENT_TOOLS: ReadonlySet<string> = new Set(["create_agent", "update_agent", "delete_agent"]);
+export const TENANT_AGENT_WRITE_TOOLS: ReadonlySet<string> = new Set(["create_agent", "update_agent", "delete_agent"]);
+/** Conversation (installation) tools of the account's own tenant Registry. */
+export const TENANT_CONVERSATION_TOOLS: ReadonlySet<string> = new Set(["list_conversations", "open_conversation", "set_conversation_state", "set_conversation_mode"]);
+export const TENANT_TOOLS: ReadonlySet<string> = new Set([...TENANT_AGENT_WRITE_TOOLS, ...TENANT_CONVERSATION_TOOLS]);
+/** Compatibility alias: every call site that routes "tenant tools" now means agent writes plus conversation tools. */
+export const TENANT_AGENT_TOOLS: ReadonlySet<string> = TENANT_TOOLS;
 
 /** A usage preset may execute and manage its own tasks, but never alter persistent definitions or publications. */
 export const MANAGEMENT_MCP_TOOLS: ReadonlySet<string> = new Set([
   "create_agent", "update_agent", "delete_agent", "publish_agent", "unpublish_agent",
   "add_mcp_server", "remove_mcp_server", "create_knowledge_base", "cancel_knowledge_job", "retry_knowledge_job",
   "remember", "retire_memory", "restore_memory", "forget_memory",
+  "open_conversation", "set_conversation_state", "set_conversation_mode", "connect_account",
 ]);
 
 /** Parses `<owner>/<agent>` (the stable ref) or an explicit `{ownerAccountId, agentId}` selection. */

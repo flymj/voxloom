@@ -16,6 +16,7 @@ import { AccountError } from "../../accounts/store.ts";
 import { AgentCatalog } from "../../accounts/agent-catalog.ts";
 import { PersonalControlStore } from "../../accounts/personal-tools/control-store.ts";
 import { WorkbenchGroupSharing } from "./group-sharing.ts";
+import { openWorkbenchAgentInstallation } from "./open-thread.ts";
 import { WorkbenchRooms } from "./rooms.ts";
 import { proxyAccountRequest } from "../../accounts/gateway.ts";
 import { AccountWorkerManager, type AccountWorkerPool } from "../../accounts/worker-manager.ts";
@@ -1226,35 +1227,9 @@ export class WorkbenchAdapter implements ChannelAdapter, WorkbenchCollaboration 
     if (agent === null || !agent.enabled || !canFrontConversation(agent)) {
       throw new AccountHttpError(404, "not_found", "Not found.");
     }
-    const conversationId = workbenchConversationId(agentId);
-    registry.discover({
-      provider: "workbench",
-      connectionId,
-      conversationId,
-      conversationKind: "direct",
-      displayName: agent.displayName,
-      seenAt: this.#now(),
+    const { conversationId, installation } = openWorkbenchAgentInstallation(registry, {
+      connectionId, agentId, accountWorker: this.#accountWorker, now: this.#now(),
     });
-    const existing = registry.findInstallation(
-      "workbench",
-      connectionId,
-      conversationId,
-    );
-    let installation = existing === null
-      ? registry.bindGroup(connectionId, conversationId, agentId, null)
-      : existing.state !== "active" ||
-          existing.agentId !== agentId ||
-          !existing.enabled
-      ? registry.bindGroup(
-        connectionId,
-        conversationId,
-        agentId,
-        existing.revision,
-      )
-      : existing;
-    if (existing === null && this.#accountWorker) {
-      installation = registry.setInstallationTaskMode(installation.installationId, "private_task", installation.revision);
-    }
     return {
       conversationId,
       installationId: installation.installationId,

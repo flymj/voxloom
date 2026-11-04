@@ -21,6 +21,8 @@ export interface AdminPortDeps {
   context: () => ControlContext | null;
   tenant: TenantToolClient | null;
   currentAgent: { ownerAccountId: string; agentId: string };
+  /** The run's own installation when it belongs to the principal's account; null otherwise (Workbench threads are not addressed this way). */
+  currentInstallation?: { installationId: string } | null;
   usable: () => Promise<boolean>;
   /** Records an owner approval for `agentId` and returns the fixed host text the model may see. */
   confirm: (agentId: string, change: FrozenSelfChange) => Record<string, unknown>;
@@ -50,7 +52,10 @@ export function createAdminPort(deps: AdminPortDeps): AdminExecutionPort {
     const spec = specs.get(name);
     if (spec === undefined) return fail("unknown_tool", "未知的账号管理工具。");
     // Personal memory addresses the Agent that is answering unless the model names another one of the account's Agents.
-    const args = MEMORY_TOOLS.has(name) && rawArgs.agentId === undefined ? { ...rawArgs, agentId: deps.currentAgent.agentId } : rawArgs;
+    let args = MEMORY_TOOLS.has(name) && rawArgs.agentId === undefined ? { ...rawArgs, agentId: deps.currentAgent.agentId } : rawArgs;
+    if ((name === "set_conversation_state" || name === "set_conversation_mode") && rawArgs.installationId === undefined && deps.currentInstallation != null) {
+      args = { ...rawArgs, installationId: deps.currentInstallation.installationId };
+    }
     if (name === "update_agent") {
       if (Object.keys(args).some(key => !CHAT_UPDATE_AGENT_KEYS.has(key))) return fail("invalid_arguments", CHAT_UPDATE_AGENT_REFUSAL);
     }

@@ -14,6 +14,8 @@ import { writeProvisionsStateRoot, writeSharedProvisionsRoot } from "../src/conf
 import { resolvePaths } from "../src/config/paths.ts";
 import { RuntimeHost } from "../src/runtime/runtime-host.ts";
 import { Registry } from "../src/storage/registry.ts";
+import { ensureWorkbenchConnection } from "../src/channels/workbench/ensure.ts";
+import { CredentialStore } from "../src/secrets/credential-store.ts";
 import { AccountStore } from "../src/accounts/store.ts";
 import { runMcpServe } from "../src/cli/mcp-bridge/command.ts";
 import { writeMcpSession } from "../src/cli/mcp-bridge/session.ts";
@@ -910,4 +912,31 @@ test("knowledge job tools are listed and create_knowledge_base reaches the root 
   // Another account never sees it.
   const bobToken = await f.mcpToken(f.bob);
   expect((await f.call(bobToken, "get_knowledge_job", { jobId: created.payload.jobId })).payload.code).toBe("not_found");
+});
+
+test("conversation tools reach the account worker: open_conversation needs a Workbench connection, then list_conversations shows the thread", async () => {
+  const f = await fixture();
+  const token = await f.mcpToken(f.alice);
+  const created = await f.call(token, "create_agent", { name: "会话助手", idempotencyKey: randomUUID() });
+  expect(created.isError).toBe(false);
+  expect((await f.call(token, "list_conversations", {})).payload).toEqual({ conversations: [] });
+  // The fixture's worker has no Workbench connection yet (app.ts creates it in production).
+  const unavailable = await f.call(token, "open_conversation", { agentId: created.payload.agentId });
+  expect(unavailable.isError).toBe(true);
+  expect(unavailable.payload.code).toBe("unavailable");
+  const leafPaths = resolvePaths(f.leaves.get(f.alice.user.userId)!.root);
+  const leafRegistry = Registry.open(leafPaths.registryDb);
+  try { ensureWorkbenchConnection(leafRegistry, CredentialStore.open(leafPaths.credentialsFile)); } finally { leafRegistry.close(); }
+  const opened = await f.call(token, "open_conversation", { agentId: created.payload.agentId });
+  expect(opened.isError).toBe(false);
+  expect(opened.payload).toMatchObject({ conversationId: `agent:${created.payload.agentId}`, created: true });
+  const listed = await f.call(token, "list_conversations", {});
+  expect(listed.payload.conversations).toHaveLength(1);
+  expect(listed.payload.conversations[0]).toMatchObject({ installationId: opened.payload.installationId, provider: "workbench", state: "active", agentName: "会话助手" });
+  const stale = await f.call(token, "set_conversation_state", { installationId: opened.payload.installationId, expectedRevision: opened.payload.revision + 9, action: "pause" });
+  expect(stale.payload).toMatchObject({ code: "revision_conflict", details: { currentRevision: opened.payload.revision } });
+  const paused = await f.call(token, "set_conversation_state", { installationId: opened.payload.installationId, expectedRevision: opened.payload.revision, action: "pause" });
+  expect(paused.payload).toMatchObject({ state: "paused" });
+  // A usage-preset credential may not change conversations; anonymous callers cannot list them.
+  expect((await f.rpc(null, "tools/call", { name: "list_conversations", arguments: {} })).body.result.isError).toBe(true);
 });

@@ -1,5 +1,5 @@
 import type { PersonalToolsService } from "../accounts/personal-tools/service.ts";
-import type { PersonalAgentView, PersonalTaskFilter } from "../accounts/personal-tools/http-contract.ts";
+import type { PersonalAgentView, PersonalAuthSessionView, PersonalTaskFilter } from "../accounts/personal-tools/http-contract.ts";
 import { PersonalControlError } from "../accounts/personal-tools/control-validation.ts";
 import { readSettings } from "../config/settings.ts";
 import type { VoxLoomPaths } from "../config/paths.ts";
@@ -50,6 +50,12 @@ export interface ControlContext {
   knowledgeJobs?: Pick<KnowledgeJobDeps, "port" | "accounts" | "signal">;
   /** The account's personal memory (one service instance per host). Absent means the deployment has no personal memory. */
   personalMemory?: PersonalMemoryService;
+  /** The principal's own external-account connections (DWS / A1 / GitHub). Absent for anonymous principals. */
+  accounts?: {
+    authorize(userId: string, provider: string): Promise<PersonalAuthSessionView>;
+    check(userId: string, provider: string): Promise<unknown>;
+    revoke(userId: string, provider: string): Promise<unknown>;
+  };
   /** Authorized existing-KB catalog and query for the signed-in principal. */
   knowledge?: {
     list(userId: string): Promise<{ sources: unknown[]; kbs: unknown[] }>;
@@ -439,6 +445,25 @@ export async function executeControlTool(name: string, args: Record<string, unkn
           .filter(server => server.profile !== "knowloom")
           .map(server => ({ serverId: server.serverId, label: server.label, readOnly: server.readOnly }));
         return ok({ servers });
+      }
+      case "connect_account": {
+        if (principal.guest === true || principal.userId === "") return toolError("auth_required", "Connecting an account requires a personal mcp-scoped token.");
+        if (context.accounts === undefined) return toolError("unavailable", "Account connections are unavailable in this deployment.");
+        const provider = requireString(args.provider, "provider", 1, 16);
+        if (provider !== "dws" && provider !== "a1" && provider !== "github") throw new McpToolError("invalid_arguments", "provider must be dws, a1 or github.");
+        const action = requireString(args.action, "action", 1, 16);
+        if (action === "begin") {
+          const view = await context.accounts.authorize(principal.userId, provider);
+          return ok({ provider, action, sessionId: view.sessionId, status: view.status, expiresAt: view.expiresAt, step: view.step, errorCode: view.errorCode,
+            instruction: "Relay the step's URL and code to the user verbatim, ask them to finish it, then call connect_account check." });
+        }
+        if (action === "check" || action === "revoke") {
+          const view = (action === "check" ? await context.accounts.check(principal.userId, provider) : await context.accounts.revoke(principal.userId, provider)) as
+            { state?: unknown; checkedAt?: unknown; identity?: { displayName?: unknown } | null };
+          return ok({ provider, action, state: view.state ?? null, checkedAt: view.checkedAt ?? null,
+            ...(view.identity != null && typeof view.identity.displayName === "string" ? { identity: view.identity.displayName } : {}) });
+        }
+        throw new McpToolError("invalid_arguments", "action must be begin, check or revoke.");
       }
       default:
         if (MEMORY_TOOLS.has(name)) return executeMemoryTool(name, args, context);

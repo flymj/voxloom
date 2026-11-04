@@ -157,7 +157,8 @@ import type { AccountWorkerPool } from "../accounts/worker-manager.ts";
 import { applyAgentModelDefault } from "./agent-model-defaults.ts";
 import { McpInboundHttp, type McpAuthResult } from "../mcp/inbound/http.ts";
 import { executeControlTool, type ControlContext } from "../control/execute.ts";
-import { executeTenantAgentTool } from "../control/agent-writes.ts";
+import { registryWorkbenchOpener } from "../control/installation-writes.ts";
+import { executeTenantTool } from "../control/tenant-tools.ts";
 import { createTenantToolClient } from "../control/tenant-client.ts";
 import { listTenantModels } from "../mcp/inbound/models.ts";
 import { McpToolError, parseAgentRef, toolError, type McpPrincipal, type ToolOutcome } from "../control/catalog.ts";
@@ -1417,8 +1418,10 @@ export async function startAdminConsole(options: {
           // A personal vlu_ token is validated by the parent (platform audience), never here.
           return { ok: false, status: 401, code: "unauthorized", message: "Worker authorization is required." };
         },
-        execute: (principal, name, args) => executeTenantAgentTool(name, args, principal, {
+        // Conversations open straight on the worker's own Registry (the Workbench adapter is not reachable from here).
+        execute: (principal, name, args) => executeTenantTool(name, args, principal, {
           admin, accounts: registry.accounts(), ownerAccountId: ownAccountId ?? principal.userId, provisionsRoot: options.paths.root,
+          workbench: registryWorkbenchOpener(registry, { accountWorker: true }),
         }),
       });
     }
@@ -1447,6 +1450,11 @@ export async function startAdminConsole(options: {
             principal, service,
             ...(principal.anonymous === true || principal.guest === true ? {} : (m => m === null ? {} : { personalMemory: m })(service.personalMemoryService())),
             ownerLabel: (id: string) => registry.accounts().getUser(id)?.username ?? null,
+            ...(principal.anonymous === true || principal.guest === true ? {} : { accounts: {
+              authorize: (userId: string, provider: string) => service.authorize(userId, provider as never),
+              check: (userId: string, provider: string) => service.check(userId, provider as never),
+              revoke: (userId: string, provider: string) => service.revoke(userId, provider as never),
+            } }),
             // Read at call time: the KbCreateService is created after this closure. Receipts live in the platform account store beside the root-level job store.
             ...(principal.anonymous === true || principal.guest === true ? {} : { knowledgeJobs: { port: accountContext.kbCreate ?? null, accounts: registry.accounts() } }),
             ...(principal.anonymous === true || principal.guest === true ? {} : { settingsPaths: prepareAccountTenant(options.paths, principal.userId).paths }),
