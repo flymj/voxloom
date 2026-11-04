@@ -1,7 +1,8 @@
 import { replyPathPolicy } from "../../presentation/public-path-policy.ts";
 import type { ScheduleOrigin } from "./schedule-conversation.ts";
 import { taskImages } from "./task-images.ts";
-import type { RuntimeImageAttachment } from "../../intake/intake-model.ts";
+import { taskFiles, taskFilesIdentity } from "./task-files.ts";
+import type { RuntimeFileAttachment, RuntimeImageAttachment } from "../../intake/intake-model.ts";
 /**
  * Platform-private ledger between `serve` (holds the channel connection) and the Console process (holds the personal
  * task service). Two OS processes of the same user write the same SQLite file, so every write is a BEGIN IMMEDIATE
@@ -30,7 +31,7 @@ export class ChannelLedgerError extends Error {
 function fail(code: ChannelLedgerErrorCode): never { throw new ChannelLedgerError(code); }
 
 export const PLATFORM_OWNER_ACCOUNT_ID = "00000000-0000-4000-8000-000000000000";
-export const CHANNEL_LEDGER_SCHEMA_VERSION = 19;
+export const CHANNEL_LEDGER_SCHEMA_VERSION = 20;
 /** Largest card a delivery may carry (host-rendered approval items); the text body has its own bound. */
 export const CHANNEL_CARD_MAX_BYTES = 64 * 1024;
 /** Parked (unbound-sender) intake rows kept per exact identity; older ones expire at once. */
@@ -69,6 +70,8 @@ export interface SubmitIntakeInput {
   agentRevision: number;
   text: string;
   images?: readonly RuntimeImageAttachment[];
+  /** Inbound files stored by the host (DingTalk only); the path is host-side. */
+  files?: readonly RuntimeFileAttachment[];
   /** The dispatcher's inbox row for this message and the one correlation id that joins intake, task, trace, outbox and telemetry (defaults to `inboxId`, else generated). First write wins. */
   inboxId?: string;
   correlationId?: string;
@@ -119,6 +122,8 @@ export interface IntakeView {
   resultRobot: { robotId: string; bindingId: string } | null;
   resultRobotNote: ResultRobotNote | null;
   ingressIsolated: boolean;
+  /** Inbound files of a claimed intake (host-side snapshots); absent on every other view. */
+  files?: readonly RuntimeFileAttachment[];
   /** Legacy rows have no trusted bot snapshot and cannot receive proactive registration DMs. */
   ingressRobotCode?: string | null;
   /** Workbench share source captured at ingress; null for ordinary and DingTalk intakes. */
@@ -135,7 +140,7 @@ export interface IntakeView {
   /** How many times a parked intake was claimed back for processing. */
   resumeCount: number;
 }
-export interface ClaimedIntake extends IntakeView { text: string; images?: readonly RuntimeImageAttachment[] }
+export interface ClaimedIntake extends IntakeView { text: string; images?: readonly RuntimeImageAttachment[]; files?: readonly RuntimeFileAttachment[] }
 export interface SettleIntakeInput { outcome: IntakeOutcome; reason?: string; userId?: string; requestId?: string; expiresAt?: number; parkReason?: ParkReason }
 
 export interface EnqueueDeliveryInput {
@@ -322,6 +327,7 @@ CREATE TABLE intake (
   body TEXT,
   body_digest TEXT NOT NULL,
   images_json TEXT,
+  files_json TEXT,
   state TEXT NOT NULL CHECK (state IN ('queued','claimed','settled')),
   claim_owner TEXT,
   claimed_at INTEGER,
@@ -509,6 +515,7 @@ function migrateLegacySchema(db: Database): void {
   if (!intakeColumns.has("ingress_isolated")) db.exec(INGRESS_ISOLATED_MIGRATION);
   if (!intakeColumns.has("ingress_robot_code")) db.exec("ALTER TABLE intake ADD COLUMN ingress_robot_code TEXT;");
   if (!intakeColumns.has("images_json")) db.exec("ALTER TABLE intake ADD COLUMN images_json TEXT;");
+  if (!intakeColumns.has("files_json")) db.exec("ALTER TABLE intake ADD COLUMN files_json TEXT;");
   if (!intakeColumns.has("knowledge_tainted_at")) db.exec("ALTER TABLE intake ADD COLUMN knowledge_tainted_at INTEGER;");
   if (!intakeColumns.has("capability_source_json")) db.exec("ALTER TABLE intake ADD COLUMN capability_source_json TEXT;");
   if (!tables.has("stream_record")) db.exec(STREAM_RECORD_MIGRATION);
@@ -581,7 +588,7 @@ interface IntakeRow {
   intake_id: string; source_key: string; provider: ChannelProvider; connection_scope: string; host_account_id: string;
   connection_id: string; installation_id: string; conversation_id: string; conversation_kind: ConversationKind; message_id: string;
   client_id: string; corp_id: string; subject_kind: SubjectKind; subject_id: string; display_name: string;
-  agent_owner_id: string; agent_id: string; agent_revision: number; body: string | null; body_digest: string; images_json: string | null;
+  agent_owner_id: string; agent_id: string; agent_revision: number; body: string | null; body_digest: string; images_json: string | null; files_json?: string | null;
   state: IntakeState; claim_owner: string | null; claimed_at: number | null; outcome: IntakeOutcome | null; reason: string | null;
   user_id: string | null; request_id: string | null; received_at: number; updated_at: number; expires_at: number | null;
   result_robot_id: string | null; result_robot_binding_id: string | null; result_robot_note: ResultRobotNote | null;
@@ -788,7 +795,7 @@ export class ChannelTaskLedger {
   // ---- intake ----
   submitIntake(input: SubmitIntakeInput): { intakeId: string; created: boolean } {
     const i = obj(input, ["provider", "hostAccountId", "connectionId", "installationId", "conversationId", "conversationKind",
-      "loopOrigin", "scheduleOrigin", "messageId", "sender", "agentOwnerId", "agentId", "agentRevision", "text", "images", "resultRobot", "resultRobotNote", "ingressIsolated", "ingressRobotCode", "capabilitySource", "inboxId", "correlationId"]);
+      "loopOrigin", "scheduleOrigin", "messageId", "sender", "agentOwnerId", "agentId", "agentRevision", "text", "images", "files", "resultRobot", "resultRobotNote", "ingressIsolated", "ingressRobotCode", "capabilitySource", "inboxId", "correlationId"]);
     const origin = i.scheduleOrigin === undefined ? null : obj(i.scheduleOrigin, ["scheduleId", "scheduledFor", "userId"]);
     const scheduleOrigin = origin === null ? null : { scheduleId: uuid(origin.scheduleId), scheduledFor: int(origin.scheduledFor), userId: uuid(origin.userId) };
     const loopRaw = i.loopOrigin === undefined ? null : obj(i.loopOrigin, ["loopId", "generation", "requestId"]);
@@ -804,6 +811,9 @@ export class ChannelTaskLedger {
     let images: readonly RuntimeImageAttachment[];
     try { images = taskImages(i.images ?? []); } catch { fail("INVALID_INPUT"); }
     const imagesJson = images.length ? JSON.stringify(images) : null;
+    let files: readonly RuntimeFileAttachment[];
+    try { files = taskFiles(i.files ?? []); } catch { fail("INVALID_INPUT"); }
+    const filesJson = files.length ? JSON.stringify(files) : null;
     const robot = i.resultRobot === undefined || i.resultRobot === null ? null : obj(i.resultRobot, ["robotId", "bindingId"]);
     const resultRobot = robot === null ? null : { robotId: ident(robot.robotId), bindingId: ident(robot.bindingId) };
     const robotNote = i.resultRobotNote === undefined || i.resultRobotNote === null ? null : oneOf(i.resultRobotNote, RESULT_ROBOT_NOTES);
@@ -817,7 +827,7 @@ export class ChannelTaskLedger {
     const capabilityJson = i.capabilitySource == null ? null : JSON.stringify(capabilitySourceOf(i.capabilitySource, true));
     const scope = connectionScope(provider, who);
     const sourceKey = JSON.stringify([provider, scope, row.conversation, row.message, row.owner, row.agent]);
-    const bodyDigest = digest(imagesJson === null ? body : JSON.stringify([body, images]));
+    const bodyDigest = digest(files.length ? JSON.stringify([body, images, taskFilesIdentity(files)]) : imagesJson === null ? body : JSON.stringify([body, images]));
     return this.#tx((now) => {
       const existing = this.#db.query<IntakeRow, [string]>(`SELECT ${INTAKE_COLS} FROM intake WHERE source_key=?`).get(sourceKey);
       if (existing) {
@@ -838,6 +848,7 @@ export class ChannelTaskLedger {
         intakeId, sourceKey, provider, scope, row.host, row.connection, row.installation, row.conversation, row.kind, row.message,
         who.clientId, who.corpId, who.subjectKind, who.subjectId, who.displayName, row.owner, row.agent, row.revision,
         body, bodyDigest, imagesJson, now, now, resultRobot?.robotId ?? null, resultRobot?.bindingId ?? null, robotNote, ingressIsolated, ingressRobotCode, inboxId, correlationId, scheduleOrigin === null ? null : JSON.stringify(scheduleOrigin), capabilityJson, loopOrigin === null ? null : JSON.stringify(loopOrigin));
+      if (filesJson !== null) this.#db.query("UPDATE intake SET files_json=? WHERE intake_id=?").run(filesJson, intakeId);
       return { intakeId, created: true };
     });
   }
@@ -877,7 +888,7 @@ export class ChannelTaskLedger {
       const update = this.#db.query("UPDATE intake SET state='claimed',claim_owner=?,claimed_at=?,updated_at=? WHERE intake_id=?");
       return rows.map((r) => {
         update.run(who, now, now, r.intake_id);
-        return { ...intakeView({ ...r, state: "claimed", claim_owner: who, claimed_at: now, updated_at: now }), text: r.body ?? "", ...(r.images_json === null ? {} : { images: taskImages(JSON.parse(r.images_json)) }) };
+        return { ...intakeView({ ...r, state: "claimed", claim_owner: who, claimed_at: now, updated_at: now }), text: r.body ?? "", ...(r.images_json === null ? {} : { images: taskImages(JSON.parse(r.images_json)) }), ...(r.files_json == null ? {} : { files: taskFiles(JSON.parse(r.files_json)) }) };
       });
     });
   }
@@ -903,7 +914,7 @@ export class ChannelTaskLedger {
         fail("CONFLICT");
       }
       if (row.state !== "claimed") fail("CONFLICT");
-      this.#db.query(`UPDATE intake SET state='settled',body=NULL,images_json=NULL,outcome=?,reason=?,user_id=?,request_id=?,expires_at=?,updated_at=? WHERE intake_id=?`)
+      this.#db.query(`UPDATE intake SET state='settled',body=NULL,images_json=NULL,files_json=NULL,outcome=?,reason=?,user_id=?,request_id=?,expires_at=?,updated_at=? WHERE intake_id=?`)
         .run(v.outcome, v.reason, v.userId, v.requestId, v.expiresAt, now, id);
     });
   }
@@ -935,7 +946,7 @@ export class ChannelTaskLedger {
         .run(expiresAt, now, now, reason, id);
       // A sender that stays unbound cannot grow private text without limit: older parked rows of this exact identity expire now.
       this.#db.query(
-        `UPDATE intake SET outcome='rejected',reason='binding_expired',body=NULL,images_json=NULL,updated_at=? WHERE intake_id IN (
+        `UPDATE intake SET outcome='rejected',reason='binding_expired',body=NULL,images_json=NULL,files_json=NULL,updated_at=? WHERE intake_id IN (
            SELECT intake_id FROM intake WHERE state='settled' AND outcome='pending_binding' AND client_id=? AND corp_id=? AND subject_kind=? AND subject_id=?
            ORDER BY received_at DESC, rowid DESC LIMIT -1 OFFSET ?)`,
       ).run(now, row.client_id, row.corp_id, row.subject_kind, row.subject_id, PARKED_PER_IDENTITY);
@@ -955,7 +966,7 @@ export class ChannelTaskLedger {
       const update = this.#db.query("UPDATE intake SET state='claimed',outcome=NULL,claim_owner=?,claimed_at=?,updated_at=?,resume_count=resume_count+1 WHERE intake_id=?");
       return rows.map((r) => {
         update.run(who, now, now, r.intake_id);
-        return { ...intakeView({ ...r, state: "claimed", outcome: null, claim_owner: who, claimed_at: now, updated_at: now, resume_count: (r.resume_count ?? 0) + 1 }), text: r.body ?? "", ...(r.images_json === null ? {} : { images: taskImages(JSON.parse(r.images_json)) }) };
+        return { ...intakeView({ ...r, state: "claimed", outcome: null, claim_owner: who, claimed_at: now, updated_at: now, resume_count: (r.resume_count ?? 0) + 1 }), text: r.body ?? "", ...(r.images_json === null ? {} : { images: taskImages(JSON.parse(r.images_json)) }), ...(r.files_json == null ? {} : { files: taskFiles(JSON.parse(r.files_json)) }) };
       });
     });
   }
@@ -965,12 +976,14 @@ export class ChannelTaskLedger {
    * parked with its text restored from the caller's memory, so it can run again as a NEW task once the account is connected. Same
    * bounds as any parked row (body kept only until `expiresAt`, newest few per identity). The queued deliveries commit with it.
    */
-  reparkTaskIntake(intakeId: string, input: { text: string; images?: readonly RuntimeImageAttachment[]; expiresAt: number; parkReason: ParkReason }, deliveries: readonly Omit<EnqueueDeliveryInput, "intakeId">[]): void {
+  reparkTaskIntake(intakeId: string, input: { text: string; images?: readonly RuntimeImageAttachment[]; files?: readonly RuntimeFileAttachment[]; expiresAt: number; parkReason: ParkReason }, deliveries: readonly Omit<EnqueueDeliveryInput, "intakeId">[]): void {
     const id = uuid(intakeId);
-    const o = obj(input, ["text", "images", "expiresAt", "parkReason"]);
+    const o = obj(input, ["text", "images", "files", "expiresAt", "parkReason"]);
     const body = text(o.text, CHANNEL_INTAKE_BODY_MAX_BYTES, undefined);
     let images: readonly RuntimeImageAttachment[];
     try { images = taskImages(o.images ?? []); } catch { fail("INVALID_INPUT"); }
+    let files: readonly RuntimeFileAttachment[];
+    try { files = taskFiles(o.files ?? []); } catch { fail("INVALID_INPUT"); }
     const expiresAt = int(o.expiresAt);
     const reason = parkReason(o.parkReason);
     this.#tx((now) => {
@@ -978,10 +991,10 @@ export class ChannelTaskLedger {
       if (!row) fail("NOT_FOUND");
       if (row.state !== "settled" || row.outcome !== "task") fail("CONFLICT");
       for (const delivery of deliveries) this.enqueueDelivery({ ...delivery, intakeId: id });
-      this.#db.query("UPDATE intake SET state='settled',outcome='pending_binding',reason=NULL,user_id=NULL,request_id=NULL,body=?,images_json=?,expires_at=?,updated_at=?,parked_at=?,park_reason=? WHERE intake_id=?")
-        .run(body, images.length ? JSON.stringify(images) : null, expiresAt, now, now, reason, id);
+      this.#db.query("UPDATE intake SET state='settled',outcome='pending_binding',reason=NULL,user_id=NULL,request_id=NULL,body=?,images_json=?,files_json=?,expires_at=?,updated_at=?,parked_at=?,park_reason=? WHERE intake_id=?")
+        .run(body, images.length ? JSON.stringify(images) : null, files.length ? JSON.stringify(files) : null, expiresAt, now, now, reason, id);
       this.#db.query(
-        `UPDATE intake SET outcome='rejected',reason='binding_expired',body=NULL,images_json=NULL,updated_at=? WHERE intake_id IN (
+        `UPDATE intake SET outcome='rejected',reason='binding_expired',body=NULL,images_json=NULL,files_json=NULL,updated_at=? WHERE intake_id IN (
            SELECT intake_id FROM intake WHERE state='settled' AND outcome='pending_binding' AND client_id=? AND corp_id=? AND subject_kind=? AND subject_id=?
            ORDER BY received_at DESC, rowid DESC LIMIT -1 OFFSET ?)`,
       ).run(now, row.client_id, row.corp_id, row.subject_kind, row.subject_id, PARKED_PER_IDENTITY);
@@ -1010,7 +1023,7 @@ export class ChannelTaskLedger {
       const rows = this.#db.query<IntakeRow, [number, number]>(
         `SELECT ${INTAKE_COLS} FROM intake WHERE state='settled' AND outcome='pending_binding' AND expires_at<=? ORDER BY received_at, rowid LIMIT ?`,
       ).all(at, limit);
-      const update = this.#db.query("UPDATE intake SET outcome='rejected',reason='binding_expired',body=NULL,images_json=NULL,updated_at=? WHERE intake_id=?");
+      const update = this.#db.query("UPDATE intake SET outcome='rejected',reason='binding_expired',body=NULL,images_json=NULL,files_json=NULL,updated_at=? WHERE intake_id=?");
       return rows.map((r) => { update.run(now, r.intake_id); return intakeView({ ...r, outcome: "rejected", reason: "binding_expired", updated_at: now }); });
     });
   }

@@ -727,7 +727,7 @@ export class ChannelTaskCoordinator {
     try { await this.#p.tasks.cancelTask(w.userId, w.requestId); } catch { /* it may already be over */ }
     try {
       // The private card keeps the onboarding key, so the group (if any) gets the same one-line receipt as every other parked request.
-      this.#p.ledger.reparkTaskIntake(intake.intakeId, { text: w.request!.text, ...(w.request!.images === undefined ? {} : { images: w.request!.images }), expiresAt, parkReason: `unconnected:${provider}` },
+      this.#p.ledger.reparkTaskIntake(intake.intakeId, { text: w.request!.text, ...(w.request!.images === undefined ? {} : { images: w.request!.images }), ...(intake.files?.length ? { files: intake.files } : {}), expiresAt, parkReason: `unconnected:${provider}` },
         [{ dedupeKey: ONBOARDING_PRIVATE_KEY, kind: "account_needed", audience: "initiator", targetKind: "direct", text: card }]);
     } catch { return "none"; }
     w.reparked = true;
@@ -884,7 +884,7 @@ export class ChannelTaskCoordinator {
         source: { provider: intake.scheduleOrigin ? "routine" : intake.provider, connectionScope: intake.connectionScope, conversationId: intake.conversationId, messageId: intake.messageId },
         agent: { ownerAccountId: intake.agentOwnerId, agentId: intake.agentId, revision: intake.agentRevision },
         resultDelivery: intake.resultRobot !== null ? "selected" : intake.resultRobotNote === "robot_ambiguous" ? "ambiguous" : intake.resultRobotNote === "robot_unknown" ? "unknown" : "none",
-        input: runInput ?? text, ...(images?.length ? { images } : {}), policy: this.#p.policyFor({ userId, intake }),
+        input: runInput ?? text, ...(images?.length ? { images } : {}), ...(intake.files?.length ? { files: intake.files } : {}), policy: this.#p.policyFor({ userId, intake }),
         // A request parked for a work account runs again as a NEW task: the original admission is not replayed.
         idempotencyKey: intake.parkReason?.startsWith("unconnected:") === true ? `${intake.intakeId}:r${intake.resumeCount}` : intake.intakeId, session: { key: session.sessionKey },
         correlationId: intake.correlationId,

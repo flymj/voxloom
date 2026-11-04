@@ -1,8 +1,10 @@
 import { createHash } from "node:crypto";
+import { closeSync, constants, fstatSync, openSync, readSync } from "node:fs";
 import type { AccountStore } from "../accounts/store.ts";
 import type { DtNode, DtPreview } from "../knowledge/kb-create/orchestrator.ts";
 import type { JobView } from "../knowledge/kb-create/progress.ts";
 import { ApiError } from "../knowledge/kb-create/service.ts";
+import { classifyFile, LIMITS, normalizeRelPath } from "../knowledge/kb-create/spool.ts";
 import { McpToolError, ok, requireString, toolError, type McpPrincipal, type ToolOutcome } from "./catalog.ts";
 
 /** The slice of KbCreateService the control plane uses. Jobs are account-scoped by the principal's userId. */
@@ -14,6 +16,9 @@ export interface KnowledgeJobsPort {
   cancel(accountId: string, jobId: string): Promise<JobView>;
   retry(accountId: string, jobId: string): JobView;
   preview(accountId: string, body: unknown, signal: AbortSignal): Promise<DtPreview>;
+  /** Upload sources only (used by attachment-backed creation); the real service has both. */
+  uploadChunk?(accountId: string, jobId: string, fileId: string, offset: number, bytes: Uint8Array, sha256: string): { fileId: string; received: number };
+  startJob?(accountId: string, jobId: string): JobView;
 }
 
 export interface KnowledgeJobDeps {
@@ -22,6 +27,8 @@ export interface KnowledgeJobDeps {
   /** The ROOT (platform) account store: the job store is root-level, so its receipts live beside it, keyed by principal.userId. */
   accounts: Pick<AccountStore, "mcpIdempotencyRecord" | "claimMcpIdempotency" | "completeMcpIdempotency" | "mcpIdempotencyTransaction">;
   signal?: AbortSignal;
+  /** Set only by the chat port: it supplies host-held attachment snapshots, so `upload_from_host` is accepted. Never set for MCP/HTTP callers. */
+  hostFiles?: boolean;
 }
 
 export const KNOWLEDGE_JOB_TOOLS: ReadonlySet<string> = new Set([
@@ -100,7 +107,7 @@ export async function executeKnowledgeJobTool(name: string, args: Record<string,
   try {
     if (principal.anonymous === true || principal.guest === true || principal.userId === "") return toolError("auth_required", "An authenticated principal is required.");
     // Validate before availability so malformed calls are diagnosed the same everywhere.
-    const input = parseInput(name, args);
+    const input = parseInput(name, args, deps);
     const port = deps.port;
     if (port === null) return toolError("unavailable", "Knowledge base creation is unavailable in this deployment.");
     const accountId = principal.userId;
@@ -124,11 +131,32 @@ export async function executeKnowledgeJobTool(name: string, args: Record<string,
 
 type Input =
   | { tool: "preview_dingtalk_knowledge"; links: string[] }
-  | { tool: "create_knowledge_base"; name: string; source: { kind: "dingtalk"; links: string[]; excludeNodeIds: string[] }; agentIds: string[]; idempotencyKey: string }
+  | { tool: "create_knowledge_base"; name: string; source: { kind: "dingtalk"; links: string[]; excludeNodeIds: string[] } | { kind: "upload_from_host"; files: HostFile[] }; agentIds: string[]; idempotencyKey: string }
   | { tool: "get_knowledge_job" | "cancel_knowledge_job" | "retry_knowledge_job"; jobId: string }
   | { tool: "list_knowledge_jobs" };
 
-function parseInput(name: string, args: Record<string, unknown>): Input {
+/** A host-held attachment snapshot (chat port only). `path` never leaves the host and is not part of the idempotency digest. */
+export interface HostFile { relPath: string; size: number; sha256: string; path: string }
+
+function hostFiles(value: unknown): HostFile[] {
+  if (!Array.isArray(value) || value.length < 1) throw new McpToolError("invalid_arguments", "no attachments in this message");
+  if (value.length > 8) throw new McpToolError("invalid_arguments", "at most 8 attachments are supported.");
+  const files = value.map((item): HostFile => {
+    const f = item as Record<string, unknown> | null;
+    if (f === null || typeof f !== "object" || typeof f.relPath !== "string" || typeof f.path !== "string" || f.path === ""
+      || typeof f.sha256 !== "string" || !/^[0-9a-f]{64}$/u.test(f.sha256) || !Number.isSafeInteger(f.size) || (f.size as number) < 0) {
+      throw new McpToolError("invalid_arguments", "attachments are malformed.");
+    }
+    return { relPath: f.relPath, size: f.size as number, sha256: f.sha256, path: f.path };
+  });
+  const unsupported = files.filter(file => classifyFile(file.relPath) !== null).map(file => file.relPath);
+  if (unsupported.length > 0) {
+    throw new McpToolError("invalid_arguments", `Unsupported attachment type: ${unsupported.join(", ")}. Supported: documents (.pdf .md .doc .docx .xlsx .html .txt), source code and .zip.`);
+  }
+  return files.map(file => ({ ...file, relPath: (normalizeRelPath(file.relPath) as { path: string }).path }));
+}
+
+function parseInput(name: string, args: Record<string, unknown>, deps: KnowledgeJobDeps): Input {
   switch (name) {
     case "preview_dingtalk_knowledge": return { tool: name, links: links(args.links) };
     case "get_knowledge_job": case "cancel_knowledge_job": case "retry_knowledge_job": return { tool: name, jobId: jobId(args.jobId) };
@@ -137,6 +165,16 @@ function parseInput(name: string, args: Record<string, unknown>): Input {
       const source = args.source;
       if (source === null || typeof source !== "object" || Array.isArray(source)) throw new McpToolError("invalid_arguments", "source must be an object.");
       const record = source as Record<string, unknown>;
+      if (record.kind === "upload_from_host") {
+        // Host-only source: an MCP/HTTP caller cannot name host paths.
+        if (deps.hostFiles !== true) throw new McpToolError("invalid_arguments", "source.kind must be dingtalk or attachments.");
+        return {
+          tool: name, name: requireString(args.name, "name", 1, 100), source: { kind: "upload_from_host", files: hostFiles(record.files) },
+          agentIds: args.agentIds === undefined ? [] : strings(args.agentIds, "agentIds", 0, 50, 128),
+          idempotencyKey: requireString(args.idempotencyKey, "idempotencyKey", 1, 200),
+        };
+      }
+      if (record.kind === "attachments") throw new McpToolError("invalid_arguments", "source.kind attachments is only available in a DingTalk chat with files attached to the message.");
       if (record.kind !== "dingtalk") throw new McpToolError("invalid_arguments", "source.kind must be dingtalk.");
       return {
         tool: name, name: requireString(args.name, "name", 1, 100),
@@ -151,7 +189,10 @@ function parseInput(name: string, args: Record<string, unknown>): Input {
 
 function createKnowledgeBase(input: Extract<Input, { tool: "create_knowledge_base" }>, accountId: string, port: KnowledgeJobsPort, deps: KnowledgeJobDeps): ToolOutcome {
   const tool = "create_knowledge_base";
-  const requestDigest = createHash("sha256").update(JSON.stringify({ version: 1, name: input.name, source: input.source, agentIds: input.agentIds })).digest("hex");
+  const digestSource = input.source.kind === "upload_from_host"
+    ? { kind: "upload_from_host", files: input.source.files.map(({ relPath, size, sha256 }) => ({ relPath, size, sha256 })) }
+    : input.source;
+  const requestDigest = createHash("sha256").update(JSON.stringify({ version: 1, name: input.name, source: digestSource, agentIds: input.agentIds })).digest("hex");
   const reconciliation = () => toolError("idempotency_reconciliation_required", "The prior outcome or request is unknown; reconcile this key (list_knowledge_jobs) before creating another knowledge base.");
   const replay = (): ToolOutcome | null => {
     const prior = deps.accounts.mcpIdempotencyRecord(accountId, tool, input.idempotencyKey);
@@ -168,8 +209,45 @@ function createKnowledgeBase(input: Extract<Input, { tool: "create_knowledge_bas
     if (current !== null) return current;
     if (!deps.accounts.claimMcpIdempotency(accountId, tool, input.idempotencyKey, Date.now(), requestDigest)) throw new Error("MCP idempotency claim was not persisted");
     // A refusal (for example job_active) escapes and rolls the claim back, so the key stays usable.
-    const payload = knowledgeJobPayload(port.create(accountId, { name: input.name, source: input.source, agentIds: input.agentIds }));
+    const payload = knowledgeJobPayload(input.source.kind === "upload_from_host"
+      ? uploadFromHost(port, accountId, input.name, input.agentIds, input.source.files)
+      : port.create(accountId, { name: input.name, source: input.source, agentIds: input.agentIds }));
     deps.accounts.completeMcpIdempotency(accountId, tool, input.idempotencyKey, payload);
     return ok(payload);
   });
+}
+
+/** Creates an upload job and streams each host-held file into its spool in sequential 1 MiB chunks, then starts the job. */
+function uploadFromHost(port: KnowledgeJobsPort, accountId: string, name: string, agentIds: string[], files: HostFile[]): JobView {
+  if (port.uploadChunk === undefined || port.startJob === undefined) throw new McpToolError("unavailable", "Knowledge base creation from files is unavailable in this deployment.");
+  const created = port.create(accountId, { name, agentIds, source: { kind: "upload", files: files.map(({ relPath, size }) => ({ relPath, size })) } });
+  const view = created.files ?? [];
+  try {
+    for (const file of files) {
+      const entry = view.find(item => item.relPath === file.relPath);
+      if (entry === undefined) throw new McpToolError("internal_error", "The knowledge operation could not be completed.");
+      if (file.size === 0) continue;
+      const fd = openSync(file.path, constants.O_RDONLY | constants.O_NOFOLLOW);
+      try {
+        const info = fstatSync(fd);
+        if (!info.isFile() || info.size !== file.size) throw new McpToolError("invalid_arguments", "An attachment changed on disk; send the files again.");
+        const whole = createHash("sha256");
+        const buffer = Buffer.alloc(LIMITS.chunkBytes);
+        for (let offset = 0; offset < file.size;) {
+          const length = readSync(fd, buffer, 0, Math.min(buffer.length, file.size - offset), offset);
+          if (length === 0) throw new McpToolError("invalid_arguments", "An attachment changed on disk; send the files again.");
+          const chunk = new Uint8Array(buffer.subarray(0, length));
+          whole.update(chunk);
+          port.uploadChunk(accountId, created.jobId, entry.fileId, offset, chunk, createHash("sha256").update(chunk).digest("hex"));
+          offset += length;
+        }
+        if (whole.digest("hex") !== file.sha256) throw new McpToolError("invalid_arguments", "An attachment does not match its recorded digest; send the files again.");
+      } finally { closeSync(fd); }
+    }
+    return port.startJob(accountId, created.jobId);
+  } catch (error) {
+    // Leave no half-uploaded job holding the account's single active slot.
+    void port.cancel(accountId, created.jobId).catch(() => undefined);
+    throw error;
+  }
 }

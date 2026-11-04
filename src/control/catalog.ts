@@ -170,12 +170,12 @@ const TOOL_SPECS: McpToolSpec[] = [
   { name: "preview_dingtalk_knowledge", description: "Read-only preview of DingTalk document links before creating a knowledge base: per root link, its title, type and counts of includable and skipped documents. Needs the account's DingTalk login.", inputSchema: { type: "object", properties: {
     links: dingtalkLinks,
   }, required: ["links"], additionalProperties: false } },
-  { name: "create_knowledge_base", description: "Start a background job that builds a knowledge base from DingTalk documents. Returns a job snapshot immediately (a replay of the same idempotencyKey returns that stored snapshot; use get_knowledge_job for progress, do not poll in a loop). One active job per account. idempotencyKey is required; reuse it only with the same request.", inputSchema: { type: "object", properties: {
+  { name: "create_knowledge_base", description: "Start a background job that builds a knowledge base from DingTalk documents (source.kind dingtalk) or from the files the person attached to the current DingTalk message (source.kind attachments; chat only, supported documents, source code and zip). Returns a job snapshot immediately (a replay of the same idempotencyKey returns that stored snapshot; use get_knowledge_job for progress, do not poll in a loop). One active job per account. idempotencyKey is required; reuse it only with the same request.", inputSchema: { type: "object", properties: {
     name: { type: "string", minLength: 1, maxLength: 100 },
     source: { type: "object", properties: {
-      kind: { type: "string", enum: ["dingtalk"] }, links: dingtalkLinks,
+      kind: { type: "string", enum: ["dingtalk", "attachments"], description: "dingtalk: DingTalk document links. attachments: the files the person attached to the current DingTalk message (chat only; Workbench has no file upload yet); links must then be omitted." }, links: dingtalkLinks,
       excludeNodeIds: { type: "array", maxItems: 5000, items: { type: "string", minLength: 1, maxLength: 256 } },
-    }, required: ["kind", "links"], additionalProperties: false },
+    }, required: ["kind"], additionalProperties: false },
     agentIds: { type: "array", maxItems: 50, items: { type: "string", minLength: 1, maxLength: 128 } },
     idempotencyKey: { type: "string", minLength: 1, maxLength: 200 },
   }, required: ["name", "source", "idempotencyKey"], additionalProperties: false } },

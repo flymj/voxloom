@@ -50,7 +50,7 @@ export interface ControlContext {
   /** Human label of a publisher account, for display-name resolution; never authority. */
   ownerLabel?: (ownerAccountId: string) => string | null;
   /** Knowledge-creation jobs (root-level store). Absent for anonymous principals. */
-  knowledgeJobs?: Pick<KnowledgeJobDeps, "port" | "accounts" | "signal">;
+  knowledgeJobs?: Pick<KnowledgeJobDeps, "port" | "accounts" | "signal" | "hostFiles">;
   /** The account's personal memory (one service instance per host). Absent means the deployment has no personal memory. */
   personalMemory?: PersonalMemoryService;
   /** The principal's own external-account connections (DWS / A1 / GitHub). Absent for anonymous principals. */

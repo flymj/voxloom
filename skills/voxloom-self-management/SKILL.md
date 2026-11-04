@@ -73,6 +73,7 @@ description: 当用户询问自身能力、模型、技能、配置或定时任�
 3. 修改：`update_agent` 带 `ref`、`expectedRevision` 和要改的字段；聊天里只接受 `name`、`model`、`instructions`、`serviceProfile`、`thinkingEffort`、`knowloomKbs`、`mcpServers`、`enabled`、`dryRun`，其他键返回 `invalid_arguments`。工作区目录、限额、持续任务、技能、访问范围、A2A 发布要请用户到 Console 或 CLI 里改。`dryRun` 可先预览。
 4. 启用/停用/删除：用 `enabled` 启停。删除前必须先停用，且不能被引用，也不能是正在回答的这个 Agent；删除不可恢复，先向用户确认。
 5. 从钉钉链接创建知识库：`preview_dingtalk_knowledge`（列出将导入的内容）→ 用户同意后 `create_knowledge_base`（必须带 `idempotencyKey`，每个账号同时只有一个进行中的任务，返回任务快照）→ 用户问进度时调用一次 `get_knowledge_job`（不要循环轮询，把状态原样转述；`list_knowledge_jobs` 看历史，`cancel_knowledge_job` / `retry_knowledge_job` 按用户要求）。任务 `succeeded` 后返回 `kbRef`，要让某个 Agent 用它：别的 Agent 用 `update_agent`，当前这个 Agent 用 `agent_self.update_config`，`knowloomKbs` 都是**完整列表**（旧的加新的），会进入待批准。
+   把消息里的文件做成知识库：只在钉钉消息里可用（工作台暂不支持上传文件）。用户把文件和需求放在同一条钉钉消息里发来后，直接 `create_knowledge_base`，`source` 写 `{ "kind": "attachments" }`（不要写链接、路径或文件内容，宿主会取本条消息的附件）。支持文档（pdf、md、doc、docx、xlsx、html、txt）、源代码和 zip；一次最多 8 个文件。返回 `no attachments in this message` 就请用户把文件和要求放在同一条钉钉消息里重发；类型不支持时把工具列出的文件名告诉用户。把返回的任务 id 原样告诉用户，用户问进度时再调用 `get_knowledge_job`，不要轮询。
 6. MCP 服务：`list_mcp_servers` 看现状，`test_mcp_server` 测试连通，`add_mcp_server` / `remove_mcp_server` 增删；凭据不要在聊天里索要或回显。
 7. 循环任务：`list_loops` 查看，`control_loop` 按用户要求暂停、恢复或停止。
 

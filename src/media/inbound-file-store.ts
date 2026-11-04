@@ -9,8 +9,11 @@ import {
   mkdirSync,
   openSync,
   readSync,
+  readdirSync,
   realpathSync,
   renameSync,
+  rmSync,
+  rmdirSync,
   unlinkSync,
   writeSync,
   type Stats,
@@ -262,4 +265,49 @@ export function storeInboundFiles(
     throw error;
   }
   return Object.freeze(attachments);
+}
+const PERSONAL_INBOUND_DIR = "personal-inbound-files";
+const SAFE_SEGMENT = /[^A-Za-z0-9_-]/gu;
+
+/**
+ * Host-owned snapshot root of one private-task inbox: `<dataRoot>/personal-inbound-files/<account>/<inbox>`, mode 0700 at
+ * every level. Pass it as the `workspaceRoot` of the store functions above.
+ */
+export function personalInboundFilesDirectory(dataRoot: string, accountId: string, inboxId: string): string {
+  let directory = resolve(dataRoot);
+  for (const segment of [PERSONAL_INBOUND_DIR, accountId.replace(SAFE_SEGMENT, "_") || "_", inboxId.replace(SAFE_SEGMENT, "_") || "_"]) {
+    directory = join(directory, segment);
+    try {
+      mkdirSync(directory, { mode: 0o700 });
+    } catch (error) {
+      if (!hasCode(error, "EEXIST")) throw error;
+    }
+  }
+  return directory;
+}
+
+/** Removes inbox snapshot directories not touched for `maxAgeMs`; empty account directories go with them. Returns the count removed. */
+export function prunePersonalInboundFiles(dataRoot: string, now: number, maxAgeMs = 7 * 24 * 60 * 60 * 1000): number {
+  const root = join(resolve(dataRoot), PERSONAL_INBOUND_DIR);
+  let removed = 0;
+  let accounts: string[];
+  try { accounts = readdirSync(root); } catch { return 0; }
+  for (const account of accounts) {
+    const accountDir = join(root, account);
+    try {
+      const info = lstatSync(accountDir);
+      if (!info.isDirectory() || info.isSymbolicLink()) continue;
+      for (const inbox of readdirSync(accountDir)) {
+        const inboxDir = join(accountDir, inbox);
+        const inboxInfo = lstatSync(inboxDir);
+        if (!inboxInfo.isDirectory() || inboxInfo.isSymbolicLink() || inboxInfo.mtimeMs > now - maxAgeMs) continue;
+        rmSync(inboxDir, { recursive: true, force: true });
+        removed += 1;
+      }
+      if (readdirSync(accountDir).length === 0) rmdirSync(accountDir);
+    } catch {
+      // One damaged entry never blocks the others; the next hourly pass retries.
+    }
+  }
+  return removed;
 }

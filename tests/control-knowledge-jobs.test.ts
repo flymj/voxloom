@@ -58,7 +58,8 @@ test("catalog: six tools, strict schemas, annotations, and only the writes are m
   }
   expect(names.filter(name => effects[name]!.effect === "write").sort()).toEqual(["cancel_knowledge_job", "create_knowledge_base", "retry_knowledge_job"]);
   expect(names.filter(name => MANAGEMENT_MCP_TOOLS.has(name)).sort()).toEqual(["cancel_knowledge_job", "create_knowledge_base", "retry_knowledge_job"]);
-  expect(MCP_TOOLS.map(tool => tool.name).slice(-13, -7)).toEqual(names);
+  const start = MCP_TOOLS.findIndex(tool => tool.name === names[0]);
+  expect(MCP_TOOLS.slice(start, start + names.length).map(tool => tool.name)).toEqual(names);
   expect(effects.create_knowledge_base!.description).toContain("get_knowledge_job");
 });
 
