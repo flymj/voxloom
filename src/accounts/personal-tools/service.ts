@@ -2543,16 +2543,16 @@ export class PersonalToolsService implements PersonalHttpService {
           occurredAt: now, recordedAt: now, actorKind: "human" });
       } catch { /* a replayed start already retained it */ }
       let retrieval: NonNullable<ReturnType<ReturnType<WorkspaceStore["memory"]>["get"]>>[] = [];
-      if (isKnowledgeQuestion(message)) {
-        try {
-          const memory = store.memory();
-          retrieval = new KnowledgeRetriever(store, { sources: "dynamic" }).search(message, { inboxId: request.requestId, trace: false }).hits
-            .map(hit => memory.get(hit.segmentId)).filter(entry => entry !== null);
-        } catch { retrieval = []; }
-      }
+      // P1-3: a personal run always retrieves; a knowledge question widens the budget from the small every-turn one.
+      const retrievalMode = isKnowledgeQuestion(message) ? "large" : "small";
+      try {
+        const memory = store.memory();
+        retrieval = new KnowledgeRetriever(store, { sources: "dynamic" }).search(message, { inboxId: request.requestId, trace: false, mode: retrievalMode }).hits
+          .map(hit => memory.get(hit.segmentId)).filter(entry => entry !== null);
+      } catch { retrieval = []; }
       const outcomes = featureEnabled("outcome-memory") ? new OutcomeMemory(store).activeFailures(now) : [];
       // The owner's own private run (group-sourced runs returned above): sensitive entries may be injected.
-      const plan = planForegroundMemory({ entries: store.memory().listVisible(now, ["active"]), retrieval, outcomes, senderId: userId, now, allowSensitive: true });
+      const plan = planForegroundMemory({ entries: store.memory().listVisible(now, ["active"]), retrieval, outcomes, senderId: userId, now, allowSensitive: true, retrievalMode });
       const port = new ForegroundMemoryInjection(store.memoryInjections(), plan);
       const seq = port.freeze({ inboxId: request.requestId, runtimeSessionId: `personal:${request.requestId}`, sourceForgetEpoch });
       const rechecked = port.recheck(request.requestId, seq);

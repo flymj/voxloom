@@ -462,6 +462,23 @@ function dropReason(entry: MemoryEntry | null, frozen: { candidate_revision: num
   return null;
 }
 
+export const SMALL_RETRIEVAL_RENDER_CHAR_LIMIT = 1_200;
+export const SMALL_RETRIEVAL_MAX_ENTRIES = 3;
+
+/** Keeps retrieval order; an entry whose rendered line would exceed the small budget is skipped, not cut. */
+function withinSmallBudget(entries: readonly MemoryEntry[]): MemoryEntry[] {
+  const kept: MemoryEntry[] = [];
+  let used = 0;
+  for (const entry of entries) {
+    if (kept.length >= SMALL_RETRIEVAL_MAX_ENTRIES) break;
+    const length = retrievalLine(entry).line.length;
+    if (used + length > SMALL_RETRIEVAL_RENDER_CHAR_LIMIT) continue;
+    kept.push(entry);
+    used += length;
+  }
+  return kept;
+}
+
 /**
  * Assembly-time selection for one foreground run: the profile (by the
  * rules above) and the retrieval hits of group entries, in that order. The
@@ -480,13 +497,16 @@ export function planForegroundMemory(input: {
    * Absent or false drops them from every channel.
    */
   allowSensitive?: boolean;
+  /** P1-3: "small" caps the retrieval channel at 3 entries / 1200 rendered characters; default is the full 6000-character budget. */
+  retrievalMode?: "small" | "large";
 }): ForegroundMemoryPlan {
   const allowed = (entry: MemoryEntry) => input.allowSensitive === true || !entry.sensitive;
   const profile = selectProfileEntries(input.entries.filter(allowed), input.now);
+  const retrieval = input.retrievalMode === "small" ? withinSmallBudget(input.retrieval.filter(entry => entry.kind !== "outcome" && allowed(entry) && isVisible(entry, input.now))) : input.retrieval;
   const selection: MemorySelectionItem[] = [
     ...profile.entries.map(entry => ({ candidateId: entry.candidateId, revision: entry.revision, contentDigest: entry.contentDigest, channel: "profile" as const })),
     // Outcome entries have their own channel (MEMORY_OUTCOMES); drop them here so they never render twice.
-    ...input.retrieval.filter(entry => entry.kind !== "outcome" && allowed(entry) && isVisible(entry, input.now))
+    ...retrieval.filter(entry => entry.kind !== "outcome" && allowed(entry) && isVisible(entry, input.now))
       .map(entry => ({ candidateId: entry.candidateId, revision: entry.revision, contentDigest: entry.contentDigest, channel: "retrieval" as const })),
     ...(input.outcomes ?? []).filter(entry => allowed(entry) && isVisible(entry, input.now))
       .map(entry => ({ candidateId: entry.candidateId, revision: entry.revision, contentDigest: entry.contentDigest, channel: "outcome" as const })),

@@ -636,6 +636,13 @@ export interface StaticTermRecord {
 export interface StaticCandidateRecord extends StaticSegmentRecord {
   /** Dynamic rows only (M4): observation and legacy_auto are ranked lower. */
   memoryTier?: string | null;
+  /** Dynamic rows only (P1-3): ranking inputs of the personal score. */
+  createdAt?: number | null;
+  activatedAt?: number | null;
+  lastUsedAt?: number | null;
+  useCount?: number;
+  confidence?: number | null;
+  factType?: string | null;
   bundleId: string;
   bundleLabel: string;
   buildId: string;
@@ -2377,7 +2384,7 @@ export class WorkspaceStore {
     this.#assertOpen();
     const memory = this.memory();
     return new MemoryInjectionStore(this.#database, this.#now, (id) => memory.get(id), (actorId) => memory.memberSettings(actorId), this.memoryScopeKind(),
-      (ids, now) => { memory.renewObservations(ids, now); });
+      (ids, now) => { memory.renewObservations(ids, now); memory.markUsed(ids, now); });
   }
 
   /** Outcome memory: per-target failure counters (workspace 28). */
@@ -2688,6 +2695,12 @@ export class WorkspaceStore {
         term: row.term,
         documentFrequency: row.document_frequency,
         memoryTier: row.tier ?? null,
+        createdAt: (row as { created_at?: number }).created_at ?? null,
+        activatedAt: (row as { activated_at?: number | null }).activated_at ?? null,
+        lastUsedAt: (row as { last_used_at?: number | null }).last_used_at ?? null,
+        useCount: (row as { use_count?: number }).use_count ?? 0,
+        confidence: (row as { confidence?: number | null }).confidence ?? null,
+        factType: (row as { fact_type?: string | null }).fact_type ?? null,
       })),
     ];
   }

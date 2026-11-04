@@ -1,0 +1,6 @@
+{ "id": "PMEM-13", "title": "非提问消息也检索相关事实（小预算）", "line": "personal", "pending": [],
+  "steps": [
+    { "op": "observe", "text": "用户的夜间备份脚本是 nightly_backup.sh，放在 ops 目录，用 python 运行。" },
+    { "op": "plan", "query": "帮我把昨天那个脚本再跑一遍", "present": ["nightly_backup.sh"], "channels": { "retrieval": true } },
+    { "op": "plan", "query": "你好", "absent": ["nightly_backup.sh"], "channels": { "retrieval": false } }
+  ] }

@@ -1,3 +1,8 @@
-{ "id": "PMEM-09", "title": "敏感记忆只在本人私聊注入", "line": "personal",
-  "pending": [{ "milestone": "P1-5", "reason": "sensitive 标记与按渠道过滤随 P1-5 落地；之后断言群 / 他人渠道不出现" }],
-  "steps": [] }
+{ "id": "PMEM-09", "title": "敏感记忆只在本人私聊注入", "line": "personal", "pending": [],
+  "steps": [
+    { "op": "remember", "text": "我住在杭州西湖区文三路 sunflowerlane。" },
+    { "op": "plan", "query": "帮我写一份周报", "present": ["sunflowerlane"], "ownDm": true },
+    { "op": "plan", "query": "我住在哪里？", "present": ["sunflowerlane"], "ownDm": true },
+    { "op": "plan", "query": "我住在哪里？", "absent": ["sunflowerlane"], "ownDm": false },
+    { "op": "group_plan", "query": "我住在哪里？", "absent": ["sunflowerlane"] }
+  ] }

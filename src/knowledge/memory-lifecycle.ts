@@ -15,7 +15,7 @@ import {
   type TombstoneKey,
 } from "./memory-tombstones.ts";
 import { scanForSecrets } from "../../node_modules/@aerie/agent-core/src/memory-port/secret-scan.ts";
-import { tokenize } from "./tokenizer.ts";
+import { indexTerms } from "./tokenizer.ts";
 import { enqueueMemoryCommand } from "./memory-outbox.ts";
 import { MemoryDigestStore } from "./memory-digest-store.ts";
 import {
@@ -829,7 +829,7 @@ export class MemoryLifecycleService {
   #insertTerms(candidateId: string, title: string, content: string): void {
     this.#db.query("DELETE FROM dynamic_terms WHERE candidate_id=?").run(candidateId);
     const insert = this.#db.query("INSERT OR IGNORE INTO dynamic_terms(candidate_id,term) VALUES(?,?)");
-    for (const term of tokenize(`${title}\n${content}`)) insert.run(candidateId, term);
+    for (const term of indexTerms(`${title}\n${content}`)) insert.run(candidateId, term);
   }
 
   /**
@@ -1753,6 +1753,20 @@ export class MemoryLifecycleService {
       let renewed = 0;
       for (const id of new Set(candidateIds)) renewed += Number(update.run(target, id, HOST_OUTCOME_ORIGIN, now, target).changes);
       return renewed;
+    }).immediate();
+  }
+
+  /**
+   * P1-3: bound injections count as use. Increments use_count and sets last_used_at for the given active entries; called in the
+   * same transaction as renewObservations. Returns how many rows were marked.
+   */
+  markUsed(candidateIds: readonly string[], now = this.#now()): number {
+    if (candidateIds.length === 0) return 0;
+    const update = this.#db.query("UPDATE dynamic_candidates SET use_count=use_count+1,last_used_at=? WHERE candidate_id=? AND status='active'");
+    return this.#db.transaction(() => {
+      let marked = 0;
+      for (const id of new Set(candidateIds)) marked += Number(update.run(now, id).changes);
+      return marked;
     }).immediate();
   }
 
