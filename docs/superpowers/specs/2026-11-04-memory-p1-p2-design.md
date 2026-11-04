@@ -1,6 +1,6 @@
 # 记忆 P1 / P2 实现设计
 
-日期：2026-11-04 · 状态：实现中 · 基线：`8d9f8b15`（Origin main），Runtime `9eb1726e` · 前序：`2026-11-04-agent-memory-diagnosis.md`（P1/P2 表、§5 决策）、`2026-11-04-outcome-memory-and-memory-p0-design.md`
+日期：2026-11-04 · 状态：已实现（P2-2 为只读适配器，未接入 RuntimeHost；2026-11-04） · 基线：`8d9f8b15`（Origin main），Runtime `9eb1726e` · 前序：`2026-11-04-agent-memory-diagnosis.md`（P1/P2 表、§5 决策）、`2026-11-04-outcome-memory-and-memory-p0-design.md`
 
 ## 0. 已拍板（steer `/workspace/steers/2026-11-04-voxloom-memory-p1-p2.md`）
 
