@@ -1,0 +1,8 @@
+{ "id": "PMEM-05", "title": "矛盾更新：新的取代旧的", "line": "personal", "pending": [],
+  "steps": [
+    { "op": "remember", "text": "我的部署环境是 staging-east。", "as": "old" },
+    { "op": "advance", "hours": 24 },
+    { "op": "supersede", "ref": "old", "text": "我的部署环境是 prod-west。" },
+    { "op": "plan", "query": "我的部署环境是什么？", "present": ["prod-west"], "absent": ["staging-east"] },
+    { "op": "recall_absent", "query": "部署环境 staging-east", "text": "staging-east" }
+  ] }

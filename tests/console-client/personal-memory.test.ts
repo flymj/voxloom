@@ -14,11 +14,13 @@ const rows = [
   entry({ candidateId: "id-4", shortCode: "KMN234", title: "部署结果", kind: "outcome", tier: "observation", use: "retrieval", origin: "host_outcome" }),
   entry({ candidateId: "id-5", shortCode: "PQR345", title: "旧约定", status: "retired", revision: 4 }),
 ];
-function server(state: { entries?: any[] | Error; agents?: any[]; post?: (path: string, body: any) => unknown } = {}) {
+const metrics = { profile: 2, observation: 5, pending: 1, outcome: 3, injections7d: 12 };
+function server(state: { entries?: any[] | Error; agents?: any[]; metrics?: unknown | Error; post?: (path: string, body: any) => unknown } = {}) {
   const agents = state.agents ?? [{ ownerAccountId: owner, agentId: "helper", name: "Helper" }, { ownerAccountId: "someone", agentId: "foreign", name: "Foreign" }];
   return async (path: string, options?: any): Promise<unknown> => {
     if (path === "/api/auth/v1/agents") return agents;
     if (options?.method === "POST") { const reply = state.post?.(path, options.body); if (reply instanceof Error) throw reply; return reply ?? {}; }
+    if (path === `${base}/helper/metrics`) { if (state.metrics instanceof Error) throw state.metrics; return state.metrics ?? metrics; }
     if (path.startsWith(base)) { if (state.entries instanceof Error) throw state.entries; return { entries: state.entries ?? rows, forgetEpoch: 0 }; }
     throw new Error("unexpected " + path);
   };
@@ -41,6 +43,17 @@ test("lists the person's own Agents only and groups entries as 档案 / 观察 /
   expect(sectionOf(h, "profile").textContent).toContain("ABC234");
   expect(sectionOf(h, "profile").textContent).toContain("我们用 pnpm 而不是 npm");
   h.dispose();
+});
+
+test("the top line shows the metrics, and stays empty when they cannot be read", async () => {
+  const h = await open();
+  const line = () => h.page.node.querySelectorAll("p").find((p: any) => p.className.includes("pm-metrics")).textContent;
+  expect(line()).toBe("档案 2 · 观察 5 · 待确认 1 · 结果 3 · 近 7 天注入 12 次");
+  h.dispose();
+  const broken = await open({ metrics: new Error("boom") });
+  expect(broken.page.node.querySelectorAll("p").find((p: any) => p.className.includes("pm-metrics")).textContent).toBe("");
+  expect(sectionOf(broken, "profile").textContent).toContain("用 pnpm");
+  broken.dispose();
 });
 
 test("撤销 and 确认 and 恢复 post the entry's revision, then reload", async () => {

@@ -2,6 +2,7 @@ import { personalMemoryMarker } from "./personal-memory.ts";
 import { MemoryLifecycleError, type MemoryActor, type MemoryEntry, type MemoryStatus, type MemoryVia } from "./memory-lifecycle.ts";
 import { classifyRemember, decideActivation, type MemoryUse } from "./memory-policy.ts";
 import { KnowledgeRetriever } from "./retriever.ts";
+import { computeMemoryMetrics, type MemoryMetrics } from "./memory-metrics.ts";
 import type { WorkspaceStore } from "../workspaces/workspace-store.ts";
 
 /**
@@ -136,6 +137,12 @@ export function createPersonalMemoryService(options: PersonalMemoryServiceOption
           .sort((a, b) => b.updatedAt - a.updatedAt || a.candidateId.localeCompare(b.candidateId)).slice(0, limit);
         return { entries: entries.map(view), forgetEpoch: memory.forgetEpoch() };
       });
+    },
+
+    /** P1-4: counts and injection usage of this person x agent store (no entry text beyond titles). */
+    metrics(scope: PersonalMemoryScope): MemoryMetrics {
+      const store = open(scope);
+      return guard(() => computeMemoryMetrics(store, now()));
     },
 
     get(scope: PersonalMemoryScope, candidateId: string): PersonalMemoryDetail {

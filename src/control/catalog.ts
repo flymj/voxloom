@@ -186,6 +186,9 @@ const TOOL_SPECS: McpToolSpec[] = [
   { name: "list_memories", description: "List the entries of this account's personal memory for one Agent (excerpts only). status active (default), pending (awaiting confirmation) or all. In chat agentId defaults to the current Agent.", inputSchema: { type: "object", properties: {
     agentId: memoryAgentIdProperty, status: { type: "string", enum: ["active", "pending", "all"] }, limit: { type: "integer", minimum: 1, maximum: 500 },
   }, additionalProperties: false } },
+  { name: "memory_metrics", description: "Counts and recent usage of this account's personal memory for one Agent: entries by class, additions, injections and most-used entries of the last 7 days. Read-only. In chat agentId defaults to the current Agent.", inputSchema: { type: "object", properties: {
+    agentId: memoryAgentIdProperty,
+  }, additionalProperties: false } },
   { name: "get_memory", description: "Read one personal memory entry in full (up to 64k characters). In chat agentId defaults to the current Agent.", inputSchema: { type: "object", properties: {
     agentId: memoryAgentIdProperty, candidateId: memoryIdProperty,
   }, required: ["candidateId"], additionalProperties: false } },
@@ -296,7 +299,7 @@ const DOMAINS: Record<string, ControlDomain> = {
   list_knowledge_bases: "knowledge", query_knowledge: "knowledge", preview_dingtalk_knowledge: "knowledge",
   create_knowledge_base: "knowledge", get_knowledge_job: "knowledge", list_knowledge_jobs: "knowledge",
   cancel_knowledge_job: "knowledge", retry_knowledge_job: "knowledge",
-  list_memories: "knowledge", get_memory: "knowledge", remember: "knowledge", recall_memory: "knowledge",
+  list_memories: "knowledge", get_memory: "knowledge", remember: "knowledge", recall_memory: "knowledge", memory_metrics: "knowledge",
   retire_memory: "knowledge", restore_memory: "knowledge", forget_memory: "knowledge",
   submit_task: "tasks", list_teams: "tasks", get_task: "tasks", list_tasks: "tasks", task_events: "tasks",
   list_task_artifacts: "tasks", get_task_artifact: "tasks", reply_task: "tasks", cancel_task: "tasks",
@@ -322,7 +325,7 @@ const ANNOTATIONS: Record<string, Pick<ControlToolSpec, "scope" | "effect" | "su
   approve_task: annotation("write", MCP_ONLY), revoke_task_receipt: annotation("write", MCP_ONLY),
   preview_dingtalk_knowledge: annotation("read", BOTH), create_knowledge_base: annotation("write", BOTH), get_knowledge_job: annotation("read", BOTH),
   list_knowledge_jobs: annotation("read", BOTH), cancel_knowledge_job: annotation("write", BOTH), retry_knowledge_job: annotation("write", BOTH),
-  list_memories: annotation("read", BOTH), get_memory: annotation("read", BOTH), recall_memory: annotation("read", BOTH),
+  list_memories: annotation("read", BOTH), get_memory: annotation("read", BOTH), recall_memory: annotation("read", BOTH), memory_metrics: annotation("read", BOTH),
   remember: annotation("write", BOTH), retire_memory: annotation("write", BOTH), restore_memory: annotation("write", BOTH),
   forget_memory: annotation("write", BOTH),
   list_conversations: annotation("read", BOTH), open_conversation: annotation("write", BOTH),

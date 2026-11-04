@@ -54,3 +54,17 @@ export const listPath = (agentId: string): string => `${base}?agentId=${encodeUR
 export const rememberPath = (agentId: string): string => `${base}/${encodeURIComponent(agentId)}/remember`;
 export const actionPath = (agentId: string, candidateId: string, action: "retire" | "restore" | "confirm" | "forget"): string =>
   `${base}/${encodeURIComponent(agentId)}/${encodeURIComponent(candidateId)}/${action}`;
+
+export interface MemoryMetrics { profile: number; observation: number; pending: number; outcome: number; injections7d: number }
+
+export const metricsPath = (agentId: string): string => `${base}/${encodeURIComponent(agentId)}/metrics`;
+
+export function parseMetrics(value: unknown): MemoryMetrics | null {
+  const item = rec(value);
+  const keys = ["profile", "observation", "pending", "outcome", "injections7d"] as const;
+  if (!keys.every(key => typeof item[key] === "number")) return null;
+  return { profile: item.profile as number, observation: item.observation as number, pending: item.pending as number, outcome: item.outcome as number, injections7d: item.injections7d as number };
+}
+
+export const metricsLine = (m: MemoryMetrics): string =>
+  `档案 ${m.profile} · 观察 ${m.observation} · 待确认 ${m.pending} · 结果 ${m.outcome} · 近 7 天注入 ${m.injections7d} 次`;

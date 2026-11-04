@@ -5,7 +5,7 @@
   "pending": [
     {
       "milestone": "M2",
-      "reason": "需加入 retire 后 Dream 不复活的生命周期操作"
+      "reason": "M2 已落地（MEM-05 / M2 实测：retire 后同日 Dream 重开不复活）。8a6322a 基线：需加入 retire 后 Dream 不复活的生命周期操作"
     }
   ],
   "days": [

@@ -1,0 +1,5 @@
+{ "id": "PMEM-03", "title": "过程类记忆被问到时召回", "line": "personal", "pending": [],
+  "steps": [
+    { "op": "remember", "text": "发布流程：先跑 bun test，再跑 typecheck，最后推送 origin main。" },
+    { "op": "plan", "query": "发布流程是什么？", "present": ["先跑 bun test"] }
+  ] }

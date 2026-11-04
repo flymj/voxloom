@@ -1,0 +1,3 @@
+{ "id": "PMEM-09", "title": "敏感记忆只在本人私聊注入", "line": "personal",
+  "pending": [{ "milestone": "P1-5", "reason": "sensitive 标记与按渠道过滤随 P1-5 落地；之后断言群 / 他人渠道不出现" }],
+  "steps": [] }

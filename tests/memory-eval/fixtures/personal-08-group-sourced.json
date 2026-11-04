@@ -1,0 +1,6 @@
+{ "id": "PMEM-08", "title": "群来源任务不拿个人记忆", "line": "personal", "pending": [],
+  "steps": [
+    { "op": "remember", "text": "我的私人备注：银杏计划 ginkgoplan。" },
+    { "op": "plan", "query": "银杏计划是什么？", "present": ["ginkgoplan"] },
+    { "op": "group_plan", "query": "银杏计划是什么？", "absent": ["ginkgoplan", "MEMORY_PROFILE"] }
+  ] }

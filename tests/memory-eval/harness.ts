@@ -57,7 +57,14 @@ export interface RunCapture {
 export interface ReplayOptions {
   /** M5: per-group `memoryPrompts`, applied when the group is first bound (operator setting, not fixture content). */
   memoryPrompts?: Record<string, "immediate" | "digest" | "off">;
+  /**
+   * M2 lifecycle operations (supersede / retire / forget) performed by the test itself through the real lifecycle service, so the
+   * frozen fixtures stay byte-identical. Keyed by the step's `id` (message / seed) or by its flat zero-based step index; runs
+   * after that step, before the next one.
+   */
+  hooks?: Record<string | number, (api: ReplayHookApi) => void | Promise<void>>;
 }
+export interface ReplayHookApi { store(group: string): ReturnType<ReturnType<typeof makeDispatchFixture>["workspaceManager"]["open"]>; now: number }
 
 export async function replay(scenario: ReplayFixture, options: ReplayOptions = {}) {
   const fixture = makeDispatchFixture();
@@ -153,6 +160,7 @@ export async function replay(scenario: ReplayFixture, options: ReplayOptions = {
     },
   });
   let dispatcher = makeDispatcher();
+  let flat = -1;
   try {
     for (const day of scenario.days) {
       const dayStart = Date.parse(`${day.day}T00:00:00Z`);
@@ -251,6 +259,9 @@ export async function replay(scenario: ReplayFixture, options: ReplayOptions = {
             break;
           }
         }
+        flat += 1;
+        const hook = ("id" in step ? options.hooks?.[step.id] : undefined) ?? options.hooks?.[flat];
+        if (hook !== undefined) await hook({ store, now });
         checkpoints.push({ day: day.day, op: step.op,
           groups: Object.fromEntries([...installations.keys()].map(group => [group, snapshot(group)])) });
       }

@@ -26,9 +26,9 @@ function context(over: Partial<ControlContext> & { principal?: ControlContext["p
 }
 const run = (name: string, args: Record<string, unknown>, ctx: ControlContext) => executeControlTool(name, args, ctx);
 
-test("the seven memory tools live in voxloom_knowledge: 15 operations, still one namespace per domain", () => {
+test("the eight memory tools live in voxloom_knowledge: 16 operations, still one namespace per domain", () => {
   const knowledge = chatControlNamespaces().find(group => group.namespace === "voxloom_knowledge")!;
-  expect(knowledge.tools.length).toBe(15);
+  expect(knowledge.tools.length).toBe(16);
   expect(knowledge.tools.length).toBeLessThanOrEqual(CHAT_NAMESPACE_MAX_OPERATIONS);
   expect(chatControlNamespaces()).toHaveLength(3);
   for (const name of MEMORY_TOOLS) {
@@ -41,12 +41,22 @@ test("the seven memory tools live in voxloom_knowledge: 15 operations, still one
     expect(spec.inputSchema.required ?? []).not.toContain("agentId");
   }
   expect(CONTROL_TOOLS.filter(t => MEMORY_TOOLS.has(t.name)).map(t => [t.name, t.effect]).sort()).toEqual([
-    ["forget_memory", "write"], ["get_memory", "read"], ["list_memories", "read"], ["recall_memory", "read"], ["remember", "write"], ["restore_memory", "write"], ["retire_memory", "write"],
+    ["forget_memory", "write"], ["get_memory", "read"], ["list_memories", "read"], ["memory_metrics", "read"], ["recall_memory", "read"], ["remember", "write"], ["restore_memory", "write"], ["retire_memory", "write"],
   ]);
   expect(CONTROL_TOOLS.find(t => t.name === "forget_memory")!.description).toMatch(/IRREVERSIBLE/);
   for (const name of ["remember", "retire_memory", "restore_memory", "forget_memory"]) expect(MANAGEMENT_MCP_TOOLS.has(name)).toBe(true);
   // The Runtime caps a binding at 8 grants: two namespaces, so the memory tools add none.
   expect(chatControlNamespaces().length).toBeLessThanOrEqual(8);
+});
+
+test("memory_metrics reads counts through the control executor and needs a visible Agent", async () => {
+  const ctx = context();
+  await run("remember", { agentId: "helper", text: "发布前必须跑 typecheck", idempotencyKey: "m1" }, ctx);
+  const metrics = await run("memory_metrics", { agentId: "helper" }, ctx);
+  expect(metrics.isError).toBe(false);
+  expect(metrics.payload).toMatchObject({ active: 1, profile: 1, pending: 0, observation: 0, outcome: 0, retired: 0, created7d: 1, injections7d: 0, topUsed: [] });
+  expect(await run("memory_metrics", { agentId: "ghost" }, ctx)).toMatchObject({ isError: true, payload: { code: "not_found" } });
+  expect(await run("memory_metrics", {}, ctx)).toMatchObject({ isError: true });
 });
 
 test("remember, list, get, recall, retire, restore and forget work through the control executor", async () => {
