@@ -122,7 +122,9 @@ Console).
    (`knowloomKbs` is the full list). A new KB is a widening change, so the
    owner confirms it interactively.
 
-The same tools exist inside a conversation as `voxloom_admin.*` for registered
+The same tools exist inside a conversation as `voxloom_admin.*` (Agents, models,
+MCP servers, loops) and `voxloom_knowledge.*` (knowledge bases and knowledge
+jobs) for registered
 DingTalk and Workbench users, running as that person's own account. They are
 unavailable in scheduled, delegated (agent_call/A2A/remote MCP) and shared-group
 runs.

@@ -179,7 +179,10 @@ const TOOL_SPECS: McpToolSpec[] = [
 ];
 
 export type ControlSurface = "mcp" | "chat";
+export type ControlDomain = "agents" | "knowledge" | "mcp" | "loops" | "tasks" | "server";
 export interface ControlToolSpec extends McpToolSpec {
+  /** Which chat namespace (see {@link CHAT_NAMESPACES}) carries the tool when it is surfaced to chat. */
+  domain: ControlDomain;
   /** Whose state the tool touches. Everything today acts on the calling account; "operator" is reserved. */
   scope: "account" | "operator";
   /** read: no state change. write: narrowing or ordinary mutation. widening: can grant capabilities (needs owner confirmation). */
@@ -190,6 +193,19 @@ export interface ControlToolSpec extends McpToolSpec {
 const MCP_ONLY: ReadonlySet<ControlSurface> = new Set(["mcp"]);
 const BOTH: ReadonlySet<ControlSurface> = new Set(["mcp", "chat"]);
 const annotation = (effect: ControlToolSpec["effect"], surfaces: ReadonlySet<ControlSurface>) => ({ scope: "account" as const, effect, surfaces });
+const DOMAINS: Record<string, ControlDomain> = {
+  server_info: "server",
+  list_agents: "agents", get_agent: "agents", list_agent_entries: "agents", create_agent: "agents", update_agent: "agents",
+  delete_agent: "agents", publish_agent: "agents", unpublish_agent: "agents", list_models: "agents",
+  list_mcp_servers: "mcp", test_mcp_server: "mcp", add_mcp_server: "mcp", remove_mcp_server: "mcp",
+  list_loops: "loops", control_loop: "loops",
+  list_knowledge_bases: "knowledge", query_knowledge: "knowledge", preview_dingtalk_knowledge: "knowledge",
+  create_knowledge_base: "knowledge", get_knowledge_job: "knowledge", list_knowledge_jobs: "knowledge",
+  cancel_knowledge_job: "knowledge", retry_knowledge_job: "knowledge",
+  submit_task: "tasks", list_teams: "tasks", get_task: "tasks", list_tasks: "tasks", task_events: "tasks",
+  list_task_artifacts: "tasks", get_task_artifact: "tasks", reply_task: "tasks", cancel_task: "tasks",
+  approve_task: "tasks", revoke_task_receipt: "tasks",
+};
 const ANNOTATIONS: Record<string, Pick<ControlToolSpec, "scope" | "effect" | "surfaces">> = {
   server_info: annotation("read", MCP_ONLY),
   list_agents: annotation("read", BOTH), get_agent: annotation("read", BOTH), list_agent_entries: annotation("read", BOTH),
@@ -210,7 +226,9 @@ const ANNOTATIONS: Record<string, Pick<ControlToolSpec, "scope" | "effect" | "su
 export const CONTROL_TOOLS: ControlToolSpec[] = TOOL_SPECS.map((spec) => {
   const note = ANNOTATIONS[spec.name];
   if (note === undefined) throw new Error(`control tool ${spec.name} has no annotation`);
-  return { ...spec, ...note };
+  const domain = DOMAINS[spec.name];
+  if (domain === undefined) throw new Error(`control tool ${spec.name} has no domain`);
+  return { ...spec, ...note, domain };
 });
 
 /** The MCP-visible tool list: the annotations are control-plane metadata and never appear on the wire. */
@@ -219,6 +237,52 @@ export const MCP_TOOLS: McpToolSpec[] = CONTROL_TOOLS.filter(spec => spec.surfac
 
 /** Tools an in-chat caller may use: account-scoped and explicitly surfaced to chat. */
 export const chatControlTools = (): ControlToolSpec[] => CONTROL_TOOLS.filter(spec => spec.scope === "account" && spec.surfaces.has("chat"));
+
+/**
+ * The chat surface is split into namespaces because the Runtime caps one host-capability provider at
+ * `MAX_HOST_CAPABILITY_OPERATIONS` (16) operations and one binding at `MAX_HOST_CAPABILITY_GRANTS` (8) grants.
+ */
+export const CHAT_NAMESPACES = [
+  { namespace: "voxloom_admin", providerId: "voxloom.admin", domains: ["agents", "mcp", "loops"] },
+  { namespace: "voxloom_knowledge", providerId: "voxloom.knowledge", domains: ["knowledge"] },
+] as const;
+
+/** Mirrors flyclaw-runtime agent-core `MAX_HOST_CAPABILITY_OPERATIONS` / `RESERVED_HOST_CAPABILITY_NAMESPACES` (not exported from its public entry; tests pin them to the Runtime's values). */
+export const CHAT_NAMESPACE_MAX_OPERATIONS = 16;
+export const CHAT_RESERVED_NAMESPACES: readonly string[] = [
+  "host_skills", "control", "skill", "memory", "agent_task", "lsp", "catalog", "resource", "transcript", "mcp",
+  "workspace", "file", "fs", "process", "shell", "web", "preview", "patch", "git",
+];
+
+export function chatControlNamespaces(): Array<{ namespace: string; providerId: string; tools: ControlToolSpec[] }> {
+  const chat = chatControlTools();
+  return CHAT_NAMESPACES.map(({ namespace, providerId, domains }) => ({
+    namespace, providerId, tools: chat.filter(tool => (domains as readonly ControlDomain[]).includes(tool.domain)),
+  }));
+}
+
+/** The chat namespace carrying a tool, or null when the tool is not surfaced to chat. */
+export function chatNamespaceOf(toolName: string): string | null {
+  return chatControlNamespaces().find(group => group.tools.some(tool => tool.name === toolName))?.namespace ?? null;
+}
+
+/** Load-time guard: a chat tool outside every namespace, or a namespace the Runtime would refuse, is a startup error. */
+(() => {
+  const seen = new Set<string>();
+  for (const group of chatControlNamespaces()) {
+    if (!/^[a-z][a-z0-9_]{1,31}$/.test(group.namespace) || CHAT_RESERVED_NAMESPACES.includes(group.namespace)) {
+      throw new Error(`chat namespace ${group.namespace} is not a valid Runtime namespace`);
+    }
+    if (group.tools.length < 1 || group.tools.length > CHAT_NAMESPACE_MAX_OPERATIONS) {
+      throw new Error(`chat namespace ${group.namespace} has ${group.tools.length} operations (limit ${CHAT_NAMESPACE_MAX_OPERATIONS})`);
+    }
+    for (const tool of group.tools) {
+      if (seen.has(tool.name)) throw new Error(`chat tool ${tool.name} is in more than one namespace`);
+      seen.add(tool.name);
+    }
+  }
+  for (const tool of chatControlTools()) if (!seen.has(tool.name)) throw new Error(`chat tool ${tool.name} belongs to no chat namespace`);
+})();
 
 /** The tools whose state lives in an account's own Registry and therefore run in that account's worker. */
 export const TENANT_AGENT_TOOLS: ReadonlySet<string> = new Set(["create_agent", "update_agent", "delete_agent"]);

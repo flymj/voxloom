@@ -1,9 +1,9 @@
 import { inProcess } from "@aerie/agent-core";
-import { chatControlTools } from "../control/catalog.ts";
+import { chatControlNamespaces } from "../control/catalog.ts";
 import { ADMIN_LINK_CODES, adminOutcomeSchema, type AdminOutcome } from "../accounts/personal-tools/admin-protocol.ts";
 
-export const ADMIN_PROVIDER_ID = "voxloom.admin";
-export const ADMIN_INSTRUCTION = "voxloom_admin.* 以你的使用者本人账号执行，工具名与参数同 VoxLoom MCP；先读「关于你自己」里的账号管理一行确认可用范围。写操作前先向用户确认意图。需要本人确认的变更（awaiting_user_approval 或 confirmation_required）不要声称已生效，也不要重复提交。";
+export const ADMIN_PROVIDER_ID: string = chatControlNamespaces()[0]!.providerId;
+export const ADMIN_INSTRUCTION = "voxloom_admin.*（Agent、模型、MCP 服务、持续任务）与 voxloom_knowledge.*（知识库与建库任务）以你的使用者本人账号执行，工具名与参数同 VoxLoom MCP；先读「关于你自己」里的账号管理一行确认可用范围。写操作前先向用户确认意图。需要本人确认的变更（awaiting_user_approval 或 confirmation_required）不要声称已生效，也不要重复提交。";
 
 export interface AdminCapabilityRun {
   runRef: string;
@@ -33,28 +33,34 @@ export function adminBindingForDispatch(input: {
   return {
     schema_version: "flyclaw.runtime.host-capability-binding.v1",
     subject_id: `voxloom.personal:${input.clientRequestId}`, subject_revision: input.instructionRevision,
-    grants: [{ provider_id: ADMIN_PROVIDER_ID, operations: chatControlTools().map(tool => tool.name) }],
+    grants: chatControlNamespaces().map(group => ({ provider_id: group.providerId, operations: group.tools.map(tool => tool.name) })),
   };
 }
 
-export function createAdminCapabilityProvider(options: AdminCapabilityOptions): inProcess.HostCapabilityProvider {
+/** One provider per chat namespace: the Runtime caps a provider at 16 operations. */
+export function createAdminCapabilityProviders(options: AdminCapabilityOptions): inProcess.HostCapabilityProvider[] {
+  return chatControlNamespaces().map(group => createNamespaceProvider(options, group));
+}
+
+function createNamespaceProvider(options: AdminCapabilityOptions, group: ReturnType<typeof chatControlNamespaces>[number]): inProcess.HostCapabilityProvider {
+  const providerId = group.providerId;
   return {
-    provider_id: ADMIN_PROVIDER_ID, revision: "1", namespace: "voxloom_admin",
-    operations: Object.fromEntries(chatControlTools().map(spec => [spec.name, { description: spec.description, parameters: spec.inputSchema }])),
+    provider_id: providerId, revision: "1", namespace: group.namespace,
+    operations: Object.fromEntries(group.tools.map(spec => [spec.name, { description: spec.description, parameters: spec.inputSchema }])),
     async invoke(context, operation, args) {
       if (context.signal.aborted) throw refusal("admin_cancelled");
       const current = options.runForClientRequestId(context.client_request_id);
       const originId = context.origin_client_request_id || context.client_request_id;
       const origin = options.runForClientRequestId(originId);
       const record = origin ?? current;
-      if (!record || !origin || (current !== undefined && current !== origin) || context.provider_id !== ADMIN_PROVIDER_ID ||
+      if (!record || !origin || (current !== undefined && current !== origin) || context.provider_id !== providerId ||
         record.personal === null || !record.adminEnabled || record.final || record.adminBinding === null ||
         record.adminBinding.subject_id !== context.subject_id || record.adminBinding.subject_revision !== context.subject_revision) {
         throw refusal("admin_unavailable");
       }
       if (record.cancelled) throw refusal("admin_cancelled");
       if (record.deadlineAt !== null && record.deadlineAt <= Date.now()) throw refusal("admin_timed_out");
-      if (!record.adminBinding.grants.some(grant => grant.provider_id === ADMIN_PROVIDER_ID && grant.operations.includes(operation))) throw refusal("admin_unavailable");
+      if (!record.adminBinding.grants.some(grant => grant.provider_id === providerId && grant.operations.includes(operation))) throw refusal("admin_unavailable");
       if (typeof args !== "object" || args === null || Array.isArray(args)) throw new inProcess.HostCapabilityError("invalid_arguments", "参数必须是对象。");
       try {
         const result = await options.invoke(record.runRef, operation, args as Record<string, unknown>, { signal: context.signal, deadlineAt: record.deadlineAt });

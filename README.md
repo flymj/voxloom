@@ -150,7 +150,8 @@ A registered user can manage their own Agents and knowledge bases by talking to
 any Agent in DingTalk, the Workbench or a web task page: list, create, update,
 enable, disable and delete Agents, test and add MCP servers, query knowledge,
 control loops, and create a knowledge base from DingTalk links and bind it to an
-Agent. The tools (`voxloom_admin.*`) share their catalog with the remote MCP
+Agent. The tools (`voxloom_admin.*` for Agents, models, MCP servers and loops;
+`voxloom_knowledge.*` for knowledge bases and knowledge jobs) share their catalog with the remote MCP
 tools and run as the person's own account, never the operator's.
 
 They are not offered in scheduled runs, delegated runs (agent_call, A2A, digital

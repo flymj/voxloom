@@ -1,9 +1,9 @@
 import { expect, test } from "bun:test";
 import { inProcess } from "@aerie/agent-core";
-import { chatControlTools } from "../src/control/catalog.ts";
+import { chatControlNamespaces, chatControlTools } from "../src/control/catalog.ts";
 import { LinkError } from "../src/executor/link-protocol.ts";
 import type { AdminOutcome } from "../src/accounts/personal-tools/admin-protocol.ts";
-import { ADMIN_INSTRUCTION, ADMIN_PROVIDER_ID, adminBindingForDispatch, createAdminCapabilityProvider, type AdminCapabilityRun } from "../src/executor/admin-capability.ts";
+import { ADMIN_INSTRUCTION, ADMIN_PROVIDER_ID, adminBindingForDispatch, createAdminCapabilityProviders, type AdminCapabilityRun } from "../src/executor/admin-capability.ts";
 
 const clientId = "voxloom:admin-request";
 const binding = adminBindingForDispatch({ enabled: true, personal: {}, clientRequestId: clientId, instructionRevision: 3 })!;
@@ -15,22 +15,46 @@ const context = (extra: Partial<inProcess.HostCapabilityInvocationContext> = {})
 const run = (extra: Partial<AdminCapabilityRun> = {}): AdminCapabilityRun => ({
   runRef: "opaque-run-ref", personal: {}, adminEnabled: true, deadlineAt: Date.now() + 30_000, final: false, cancelled: false, adminBinding: binding, ...extra,
 });
-const provider = (invoke: (name: string, args: Record<string, unknown>) => Promise<AdminOutcome>, record: AdminCapabilityRun | null = run()) =>
-  createAdminCapabilityProvider({ runForClientRequestId: id => id === clientId ? record ?? undefined : undefined, invoke: (_ref, name, args) => invoke(name, args) });
+const providers = (invoke: (name: string, args: Record<string, unknown>) => Promise<AdminOutcome>, record: AdminCapabilityRun | null = run()) =>
+  createAdminCapabilityProviders({ runForClientRequestId: id => id === clientId ? record ?? undefined : undefined, invoke: (_ref, name, args) => invoke(name, args) });
+/** The voxloom_admin provider, which carries list_agents and the other Agent/MCP/loop tools. */
+const provider = (invoke: (name: string, args: Record<string, unknown>) => Promise<AdminOutcome>, record: AdminCapabilityRun | null = run()) => providers(invoke, record)[0]!;
 
-test("operations, namespace and binding derive from the chat control catalog", () => {
-  const p = provider(async () => ({ ok: true, payload: {} }));
-  expect(p.namespace).toBe("voxloom_admin");
-  expect(p.provider_id).toBe("voxloom.admin");
-  const tools = chatControlTools();
-  expect(Object.keys(p.operations)).toEqual(tools.map(t => t.name));
-  for (const tool of tools) expect(p.operations[tool.name]).toEqual({ description: tool.description, parameters: tool.inputSchema });
-  expect(binding.grants).toEqual([{ provider_id: ADMIN_PROVIDER_ID, operations: tools.map(t => t.name) }]);
+test("one provider per chat namespace; operations, grants and binding derive from the catalog", () => {
+  const all = providers(async () => ({ ok: true, payload: {} }));
+  const groups = chatControlNamespaces();
+  expect(all.map(p => [p.namespace, p.provider_id])).toEqual([["voxloom_admin", "voxloom.admin"], ["voxloom_knowledge", "voxloom.knowledge"]]);
+  expect(ADMIN_PROVIDER_ID).toBe("voxloom.admin");
+  all.forEach((p, i) => {
+    expect(Object.keys(p.operations)).toEqual(groups[i]!.tools.map(t => t.name));
+    for (const tool of groups[i]!.tools) expect(p.operations[tool.name]).toEqual({ description: tool.description, parameters: tool.inputSchema });
+  });
+  expect(Object.keys(all[0]!.operations)).toHaveLength(15);
+  expect(Object.keys(all[1]!.operations)).toHaveLength(8);
+  expect(Object.keys(all[1]!.operations)).toContain("create_knowledge_base");
+  expect(binding.grants).toEqual(groups.map(g => ({ provider_id: g.providerId, operations: g.tools.map(t => t.name) })));
+  expect(binding.grants).toHaveLength(2);
+  expect(binding.grants.flatMap(g => g.operations).sort()).toEqual(chatControlTools().map(t => t.name).sort());
   expect(binding.subject_id).toBe(`voxloom.personal:${clientId}`);
   expect(ADMIN_INSTRUCTION).toContain("voxloom_admin");
+  expect(ADMIN_INSTRUCTION).toContain("voxloom_knowledge");
   expect(adminBindingForDispatch({ enabled: false, personal: {}, clientRequestId: clientId, instructionRevision: 3 })).toBeNull();
   expect(adminBindingForDispatch({ enabled: true, personal: null, clientRequestId: clientId, instructionRevision: 3 })).toBeNull();
   expect(adminBindingForDispatch({ enabled: true, personal: {}, clientRequestId: clientId, instructionRevision: 0 })).toBeNull();
+});
+
+test("each namespace provider serves its own tools and refuses another namespace's operation or provider id", async () => {
+  const calls: string[] = [];
+  const [admin, knowledge] = providers(async (name) => { calls.push(name); return { ok: true, payload: {} }; });
+  const code = (promise: Promise<unknown>) => promise.then(() => "ok", (error: { code?: string }) => error.code);
+  expect(await code(knowledge!.invoke(context({ provider_id: "voxloom.knowledge" }), "list_knowledge_jobs", {}))).toBe("ok");
+  expect(await code(admin!.invoke(context(), "list_agents", {}))).toBe("ok");
+  // An operation the binding grants, but to the other provider.
+  expect(await code(admin!.invoke(context(), "create_knowledge_base", {}))).toBe("admin_unavailable");
+  expect(await code(knowledge!.invoke(context({ provider_id: "voxloom.knowledge" }), "list_agents", {}))).toBe("admin_unavailable");
+  // A provider invoked under the other provider's id.
+  expect(await code(knowledge!.invoke(context(), "list_knowledge_jobs", {}))).toBe("admin_unavailable");
+  expect(calls).toEqual(["list_knowledge_jobs", "list_agents"]);
 });
 
 test("an ok outcome passes its payload through, also from a Runtime continuation", async () => {

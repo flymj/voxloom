@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { chatControlTools, CONTROL_TOOLS, MCP_TOOLS, TENANT_AGENT_TOOLS } from "../src/control/catalog.ts";
+import { CHAT_NAMESPACE_MAX_OPERATIONS, CHAT_RESERVED_NAMESPACES, chatControlNamespaces, chatControlTools, chatNamespaceOf, CONTROL_TOOLS, MCP_TOOLS, TENANT_AGENT_TOOLS } from "../src/control/catalog.ts";
 import { MCP_TOOLS as SHIM_TOOLS } from "../src/mcp/inbound/tools.ts";
 
 const MCP_ONLY = ["server_info", "submit_task", "list_teams", "get_task", "list_tasks", "task_events", "list_task_artifacts",
@@ -28,4 +28,29 @@ test("the chat subset excludes MCP-only, task-running and approval tools", () =>
   expect(names).not.toContain("submit_task");
   expect(names).toEqual(expect.arrayContaining(["create_agent", "update_agent", "list_agents", "query_knowledge", "control_loop"]));
   for (const name of TENANT_AGENT_TOOLS) expect(names).toContain(name);
+});
+
+test("every chat tool is in exactly one chat namespace, within the Runtime's provider limits", () => {
+  const groups = chatControlNamespaces();
+  const owners = new Map<string, string[]>();
+  for (const group of groups) for (const tool of group.tools) owners.set(tool.name, [...(owners.get(tool.name) ?? []), group.namespace]);
+  for (const tool of chatControlTools()) expect(owners.get(tool.name)).toEqual([chatNamespaceOf(tool.name)!]);
+  expect([...owners.keys()].sort()).toEqual(chatControlTools().map(tool => tool.name).sort());
+  expect(chatNamespaceOf("submit_task")).toBeNull();
+  for (const group of groups) {
+    expect(group.tools.length).toBeLessThanOrEqual(CHAT_NAMESPACE_MAX_OPERATIONS);
+    expect(group.namespace).toMatch(/^[a-z][a-z0-9_]{1,31}$/);
+    expect(CHAT_RESERVED_NAMESPACES).not.toContain(group.namespace);
+  }
+});
+
+test("voxloom_admin carries Agents, models, MCP servers and loops; voxloom_knowledge carries knowledge bases and jobs", () => {
+  const [admin, knowledge] = chatControlNamespaces();
+  expect(admin).toMatchObject({ namespace: "voxloom_admin", providerId: "voxloom.admin" });
+  expect(knowledge).toMatchObject({ namespace: "voxloom_knowledge", providerId: "voxloom.knowledge" });
+  expect(admin!.tools.map(tool => tool.name).sort()).toEqual(["add_mcp_server", "control_loop", "create_agent", "delete_agent", "get_agent",
+    "list_agent_entries", "list_agents", "list_loops", "list_mcp_servers", "list_models", "publish_agent", "remove_mcp_server",
+    "test_mcp_server", "unpublish_agent", "update_agent"]);
+  expect(knowledge!.tools.map(tool => tool.name).sort()).toEqual(["cancel_knowledge_job", "create_knowledge_base", "get_knowledge_job",
+    "list_knowledge_bases", "list_knowledge_jobs", "preview_dingtalk_knowledge", "query_knowledge", "retry_knowledge_job"]);
 });

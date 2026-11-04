@@ -41,7 +41,9 @@ work, DingTalk recovery and the full command groups.
 7. Knowledge bases can be created from DingTalk documents with
    `preview_dingtalk_knowledge` → `create_knowledge_base` →
    `get_knowledge_job`, and registered users can administer their own Agents and
-   knowledge bases by talking to an Agent (`voxloom_admin.*`); see
+   knowledge bases by talking to an Agent (`voxloom_admin.*` for Agents, models,
+   MCP servers and loops; `voxloom_knowledge.*` for knowledge bases and
+   knowledge jobs); see
    [references/remote.md](references/remote.md).
 
 ## Local administration
