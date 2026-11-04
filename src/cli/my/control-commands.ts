@@ -195,6 +195,7 @@ export const OPERATOR_USAGE = [
   "  groups list | create --name N [--description D] | update --group ID [--name N] [--description D] [--members a,b|none] [--agent-refs a,b|none] | delete --group ID",
   "  channels list | enable|disable --connection ID --revision N | default-agent --connection ID --revision N --agent ID",
   "  installations list | bind --connection ID --conversation ID --agent ID [--revision N] | state --installation ID --revision N --action ACTION | mode --installation ID --revision N [--task-mode M] [--reply-mode M]",
+  "  agent-exports list [--state submitted|imported|withdrawn|rejected] | import --export ID [--model-id M] [--name N] | reject --export ID [--reason R]",
   "  settings get | default-model set [--provider ID] [--model M] | operator-accounts set --accounts a,b",
 ].join("\n");
 
@@ -258,6 +259,21 @@ export async function operatorCommand(group: string | undefined, verb: string | 
       const taskMode = optional(options, "--task-mode"), replyMode = optional(options, "--reply-mode");
       if (taskMode === undefined && replyMode === undefined) throw new Error("至少给出 --task-mode 或 --reply-mode");
       return invoke(deps, options, "set_installation_mode", defined({ installationId: required(options, "--installation"), expectedRevision: revision(options), taskMode, replyMode }));
+    }
+    return bad();
+  }
+  if (group === "agent-exports") {
+    if (verb === "list") {
+      const options = parseOptions(rest, [S, "--state"]);
+      return invoke(deps, options, "list_submitted_agent_exports", defined({ state: optional(options, "--state") }));
+    }
+    if (verb === "import") {
+      const options = parseOptions(rest, [S, "--export", "--model-id", "--name"]);
+      return invoke(deps, options, "import_agent_export", defined({ exportId: required(options, "--export"), modelId: optional(options, "--model-id"), displayName: optional(options, "--name") }));
+    }
+    if (verb === "reject") {
+      const options = parseOptions(rest, [S, "--export", "--reason"]);
+      return invoke(deps, options, "reject_agent_export", defined({ exportId: required(options, "--export"), reason: optional(options, "--reason") }));
     }
     return bad();
   }

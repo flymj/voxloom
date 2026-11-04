@@ -32,6 +32,8 @@ import { createPlatformTaskTracePage } from "./features/platform-task-trace.ts";
 import { createSkillsPage } from "./features/skills/index.ts";
 import { createPersonalMemoryPage } from "./features/personal-memory/index.ts";
 import { createCapabilitySharesPage } from "./features/capability-shares/index.ts";
+import { createAgentImportsPage } from "./features/agent-imports/index.ts";
+import { createAgentExportPanel } from "./features/agents/export-panel.ts";
 import { createPersonalResourcesPage } from "./features/personal-account/resources.ts";
 import { createDigitalTwinsPage } from "./features/personal-account/twin-instances.ts";
 import { createPersonalAccountPage } from "./features/personal-account/index.ts";
@@ -62,6 +64,7 @@ const features = {
   provisions: { label: "平台供给", create: createProvisionsPage, operatorOnly: true },
   accessAccounts: { label: "帐号", create: (ctx: FeatureContext) => createAccessPage(ctx, "accounts"), operatorOnly: true },
   accessGroups: { label: "用户组", create: (ctx: FeatureContext) => createAccessPage(ctx, "groups"), operatorOnly: true },
+  agentImports: { label: "Agent 导入", create: createAgentImportsPage, operatorOnly: true },
   accessAgents: { label: "Agent 目录", create: (ctx: FeatureContext) => createAccessPage(ctx, "agents"), operatorOnly: true },
   rooms: { label: "群接入", create: createRoomsPage, operatorOnly: true },
   healthExceptions: { label: "需要处理", create: (ctx: FeatureContext) => createHealthPage(ctx, "exceptions"), operatorOnly: true },
@@ -900,6 +903,26 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
     assistantUI = { panel, close: () => panel.close() };
     panel.body.append(page.node); void page.refresh();
   }
+  /** Opens the 导出给 operator drawer over the saved Agent. It reads the saved definition; unsaved edits are not exported. */
+  function openAgentExport(agentId: string) {
+    if (!ready) return;
+    const epoch = generation;
+    let open = true;
+    const live = () => open && current(epoch);
+    const ctx: FeatureContext = {
+      session: session.view(), isCurrent: live, guard: () => { if (!live()) throw staleScope(); },
+      request: async (path, options) => { if (!live()) throw staleScope(); const result = await request(path, options); if (!live()) throw staleScope(); return result; },
+      notify: message => { if (live()) notice(message); }, navigate: hash => { if (live()) void navigate(hash); },
+      dialogs: { ask: async (title, description, choices, fallback) => { if (!live()) return fallback; return dialogs.ask(title, description, choices, fallback); }, reset() {} } as FeatureContext["dialogs"],
+    };
+    const page = createAgentExportPanel(ctx, agentId);
+    const panel = drawer({
+      title: "导出给 operator", width: 720,
+      confirmClose: async () => !page.isDirty() || (await dialogs.ask("放弃导出？", "已勾选的知识库和说明还没有提交。", [["stay", "继续编辑"], ["leave", "放弃"]], "stay")) === "leave",
+      onClose: () => { open = false; page.dispose(); },
+    });
+    panel.body.append(page.node); void page.load();
+  }
   /** The assistant (or a restore) wrote a new revision: bring records, list and a clean editor up to date. */
   function agentChanged(saved: AgentRecord, extra = "") {
     if (disposed) return;
@@ -1003,6 +1026,7 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
         },
       } : {}),
       ...(agentId ? { openAssistant: () => { if (valid()) openAssistant(agentId); } } : {}),
+      ...(agentId && participant ? { exportToOperator: () => { if (valid()) openAgentExport(agentId); } } : {}),
       ...(historyNode ? { history: historyNode } : {}),
       ...(agentId ? { enabled: () => savedRecord()?.enabled ?? null, toggle: () => {
         const target = savedRecord();

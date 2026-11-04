@@ -14,6 +14,7 @@ import { featureEnabled } from "../config/features.ts";
 import { executeMemoryTool, MEMORY_TOOLS } from "./memory-tools.ts";
 import type { PersonalMemoryService } from "../knowledge/personal-memory-service.ts";
 import { executeOperatorTool, type PlatformPort } from "./operator-tools.ts";
+import { AGENT_EXPORT_TOOLS, executeAgentExportTool, type AgentExportOwnerPort } from "./agent-export-tools.ts";
 import { executeKnowledgeJobTool, KNOWLEDGE_JOB_TOOLS, type KnowledgeJobDeps } from "./knowledge-jobs.ts";
 
 /** A structured request for the owner's confirmation, rendered by the host (never model text). */
@@ -64,6 +65,8 @@ export interface ControlContext {
     list(userId: string): unknown[];
     withdraw(userId: string, shareId: string): Promise<unknown | null>;
   };
+  /** The principal's own Agent exports to the operator (root only). Absent where the deployment has no export service. */
+  agentExports?: AgentExportOwnerPort;
   /** Authorized existing-KB catalog and query for the signed-in principal. */
   knowledge?: {
     list(userId: string): Promise<{ sources: unknown[]; kbs: unknown[] }>;
@@ -491,6 +494,7 @@ export async function executeControlTool(name: string, args: Record<string, unkn
           if (principal.guest === true) return toolError("auth_required", "Operator tools require a personal mcp-scoped token.");
           return await executeOperatorTool(name, args, principal, context.platform, context.ownerConfirmed === true ? { ownerConfirmed: true } : {});
         }
+        if (AGENT_EXPORT_TOOLS.has(name)) return await executeAgentExportTool(name, args, principal, context.agentExports, context.ownerConfirmed === true);
         if (MEMORY_TOOLS.has(name)) return executeMemoryTool(name, args, context);
         if (KNOWLEDGE_JOB_TOOLS.has(name)) {
           if (principal.guest === true) return toolError("auth_required", "Knowledge jobs require a personal mcp-scoped token.");

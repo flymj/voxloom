@@ -64,6 +64,7 @@ export const operatorRoutes = {
       { view: "accounts", key: "accessAccounts", label: "帐号" },
       { view: "groups", key: "accessGroups", label: "用户组" },
       { view: "agents", key: "accessAgents", label: "平台 Agent" },
+      { view: "agent-imports", key: "agentImports", label: "Agent 导入" },
       // R9: the team pages keep their own `#teams[/id]` hashes (they navigate by them); this tab only links there.
       { view: "teams", key: "teams", label: "协作团队" },
     ],

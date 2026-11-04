@@ -673,6 +673,7 @@ async function agent(action: string | undefined, rest: readonly string[], contex
   if (action === "skills") return agentSkills(rest, context);
   if (action === "skill") return agentSkill(rest, context);
   if (action === "configure") return agentConfigure(rest, context);
+  if (action === "export" || action === "exports" || action === "export-withdraw") return agentExport(action, rest, context);
   if (action === "list") {
     const options = parseOptions(rest, ["--server"]);
     const client = clientFor(context, options);
@@ -838,7 +839,36 @@ async function agent(action: string | undefined, rest: readonly string[], contex
     });
     return success(json ? updated : `已更新 Agent ${agentId}，版本 ${updated.revision}，模型 ${modelLabel({ ...updated, modelId: model ?? current.modelId })}`, json);
   }
-  throw new Error("用法：voxloom my agent list|create|inspect --agent ID|skills --agent ID|skill install --agent ID --name NAME|configure --agent ID [--knowledge KB[,KB...]|none] [--mcp-server ID[,ID...]|none] [--skill NAME[,NAME...]|none] [--continuous-task true|false] [--dry-run] [--ack KEY] [--expected-revision N]|show --agent ID|update --agent ID ...|delete --agent ID [--expected-revision N]");
+  throw new Error("用法：voxloom my agent list|create|export AGENT_ID [--kb KB[,KB...]] [--note TEXT]|exports|export-withdraw --export ID|inspect --agent ID|skills --agent ID|skill install --agent ID --name NAME|configure --agent ID [--knowledge KB[,KB...]|none] [--mcp-server ID[,ID...]|none] [--skill NAME[,NAME...]|none] [--continuous-task true|false] [--dry-run] [--ack KEY] [--expected-revision N]|show --agent ID|update --agent ID ...|delete --agent ID [--expected-revision N]");
+}
+
+/** `my agent export|exports|export-withdraw`: hand a snapshot of an Agent to the platform operator (E1). Knowledge bases travel only when named with --kb. */
+async function agentExport(action: "export" | "exports" | "export-withdraw", rest: readonly string[], context: MyContext): Promise<CliResult> {
+  const json = context.json;
+  const API = "/api/auth/v1/agent-exports";
+  const line = (row: any): string => `${row.exportId}  ${row.displayName}  ${row.state}${row.platformAgentId ? `  平台 Agent ${row.platformAgentId}` : ""}${row.missing?.length ? `  缺项 ${row.missing.map((item: any) => `${item.kind}:${item.id}`).join(",")}` : ""}${row.knowledge?.length ? `  知识库 ${row.knowledge.map((item: any) => item.kbId).join(",")}` : ""}${row.reason ? `  原因 ${row.reason}` : ""}`;
+  if (action === "exports") {
+    const options = parseOptions(rest, ["--server"]);
+    const value = await clientFor(context, options).request<any>("GET", API);
+    const rows: any[] = value?.exports ?? [];
+    return success(json ? rows : rows.length === 0 ? "没有导出记录" : rows.map(line).join("\n"), json);
+  }
+  if (action === "export-withdraw") {
+    const options = parseOptions(rest, ["--server", "--export"]);
+    const value = await clientFor(context, options).request<any>("POST", `${API}/${encodeURIComponent(required(options, "--export"))}/withdraw`, { body: {} });
+    return success(json ? value.export : `已撤回导出 ${value.export.exportId}`, json);
+  }
+  const positional = rest[0] !== undefined && !rest[0].startsWith("--") ? rest[0] : undefined;
+  const options = parseOptions(positional === undefined ? rest : rest.slice(1), ["--server", "--agent", "--kb", "--note"]);
+  const agentId = positional ?? required(options, "--agent");
+  const kb = options.values.get("--kb");
+  const knowledgeKbIds = kb === undefined ? [] : kb.split(",").map(item => item.trim()).filter(Boolean);
+  if (kb !== undefined && knowledgeKbIds.length === 0) throw new Error("--kb 需要至少一个知识库 ID（不带知识库时省略 --kb）");
+  const note = options.values.get("--note")?.trim();
+  const value = await clientFor(context, options).request<any>("POST", API, { body: { agentId, knowledgeKbIds, ...(note ? { note } : {}) } });
+  const row = value.export;
+  const lines = [`已提交导出 ${row.exportId}（${row.displayName}）`, ...(row.missing?.length ? [`operator 导入时还需要：${row.missing.map((item: any) => `${item.kind}:${item.id}`).join("、")}`] : []), row.knowledge?.length ? `已向平台开放只读检索：${row.knowledge.map((item: any) => item.kbId).join("、")}` : "未带知识库"];
+  return success(json ? row : lines.join("\n"), json);
 }
 
 /** Install one account-library skill onto an Agent, then select it through configure. */
