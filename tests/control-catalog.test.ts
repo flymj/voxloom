@@ -52,8 +52,8 @@ test("voxloom_admin carries Agents, models, MCP servers and loops; voxloom_knowl
     "list_agent_entries", "list_agents", "list_conversations", "list_loops", "list_mcp_servers", "list_models", "open_conversation", "publish_agent", "remove_mcp_server",
     "set_conversation_mode", "set_conversation_state", "test_mcp_server", "unpublish_agent", "update_agent"]);
   expect(knowledge!.tools.map(tool => tool.name).sort()).toEqual(["cancel_knowledge_job", "create_knowledge_base", "forget_memory", "get_knowledge_job",
-    "get_memory", "list_knowledge_bases", "list_knowledge_jobs", "list_memories", "list_skill_candidates", "memory_metrics", "preview_dingtalk_knowledge", "promote_skill_candidate", "query_knowledge",
-    "recall_memory", "remember", "restore_memory", "retire_memory", "retry_knowledge_job"]);
+    "get_memory", "list_knowledge_bases", "list_knowledge_jobs", "list_knowledge_shares", "list_memories", "list_skill_candidates", "memory_metrics", "preview_dingtalk_knowledge", "promote_skill_candidate", "query_knowledge",
+    "recall_memory", "remember", "restore_memory", "retire_memory", "retry_knowledge_job", "withdraw_knowledge_share"]);
 });
 
 test("tenant tools are the Agent writes plus the four conversation tools, and the writes are management-only", () => {

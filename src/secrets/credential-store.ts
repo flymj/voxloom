@@ -98,6 +98,35 @@ function knowledgeSourceRef(sourceId: string): string {
   return `knowledge-source:${sourceId}`;
 }
 
+/** A KnowledgeShare's runtime projection in the ROOT store (`knowledge-share:<shareId>`): the read token plus what
+ * source resolution needs. It exists only while the share is active and never reaches a view or a log. */
+export interface KnowledgeShareCredential {
+  ownerAccountId: string;
+  kbIds: string[];
+  audience: { kind: "platform" } | { kind: "installation"; installationId: string };
+  label: string;
+  token: string;
+}
+
+const SHARE_ID = /^[a-z0-9][a-z0-9-]{0,63}$/u;
+const SHARE_REF = "knowledge-share:";
+
+function parseKnowledgeShareCredential(raw: string): KnowledgeShareCredential | null {
+  try {
+    const value = JSON.parse(raw) as Partial<KnowledgeShareCredential> | null;
+    if (typeof value !== "object" || value === null || typeof value.ownerAccountId !== "string" || typeof value.token !== "string"
+      || !KNOWLEDGE_SOURCE_TOKEN_PATTERN.test(value.token) || typeof value.label !== "string"
+      || !Array.isArray(value.kbIds) || !value.kbIds.every(id => typeof id === "string")
+      || typeof value.audience !== "object" || value.audience === null) return null;
+    const audience = value.audience as { kind?: unknown; installationId?: unknown };
+    if (audience.kind === "platform") return { ownerAccountId: value.ownerAccountId, kbIds: [...value.kbIds], audience: { kind: "platform" }, label: value.label, token: value.token };
+    if (audience.kind === "installation" && typeof audience.installationId === "string") {
+      return { ownerAccountId: value.ownerAccountId, kbIds: [...value.kbIds], audience: { kind: "installation", installationId: audience.installationId }, label: value.label, token: value.token };
+    }
+    return null;
+  } catch { return null; }
+}
+
 export const MCP_TOKEN_PATTERN = /^[\x21-\x7e]{8,8192}$/u;
 
 /** Metadata of one stored secret header (the value itself lives in `headers`). */
@@ -310,6 +339,10 @@ export class CredentialStore {
           continue;
         } catch { /* fall through: treat a malformed document as one opaque secret */ }
       }
+      if (ref.startsWith(SHARE_REF)) {
+        const share = parseKnowledgeShareCredential(raw);
+        if (share !== null) { add(share.token); continue; }
+      }
       add(raw);
     }
     return [...out];
@@ -408,6 +441,45 @@ export class CredentialStore {
 
   deleteKnowledgeSourceToken(sourceId: string): void {
     const ref = knowledgeSourceRef(sourceId);
+    withCredentialLock(this.path, () => {
+      const document = this.read();
+      if (!(ref in document.values)) return;
+      delete document.values[ref];
+      this.writeDocument(document);
+    });
+  }
+
+  putKnowledgeShare(shareId: string, credential: KnowledgeShareCredential): void {
+    if (!SHARE_ID.test(shareId) || parseKnowledgeShareCredential(JSON.stringify(credential)) === null) throw new Error("knowledge share credential is invalid");
+    withCredentialLock(this.path, () => {
+      const document = this.read();
+      const ref = `${SHARE_REF}${shareId}`;
+      document.values[ref] = { value: JSON.stringify(credential), generation: (document.values[ref]?.generation ?? 0) + 1 };
+      this.writeDocument(document);
+    });
+  }
+
+  /** Every stored share credential, keyed by share id; malformed documents are skipped. */
+  listKnowledgeShares(): Map<string, KnowledgeShareCredential> {
+    const result = new Map<string, KnowledgeShareCredential>();
+    for (const [ref, entry] of Object.entries(this.read().values)) {
+      if (!ref.startsWith(SHARE_REF) || typeof entry?.value !== "string") continue;
+      const shareId = ref.slice(SHARE_REF.length);
+      const parsed = SHARE_ID.test(shareId) ? parseKnowledgeShareCredential(entry.value) : null;
+      if (parsed !== null) result.set(shareId, parsed);
+    }
+    return result;
+  }
+
+  getKnowledgeShare(shareId: string): KnowledgeShareCredential | null {
+    if (!SHARE_ID.test(shareId)) return null;
+    const raw = this.read().values[`${SHARE_REF}${shareId}`]?.value;
+    return typeof raw === "string" ? parseKnowledgeShareCredential(raw) : null;
+  }
+
+  deleteKnowledgeShare(shareId: string): void {
+    if (!SHARE_ID.test(shareId)) return;
+    const ref = `${SHARE_REF}${shareId}`;
     withCredentialLock(this.path, () => {
       const document = this.read();
       if (!(ref in document.values)) return;

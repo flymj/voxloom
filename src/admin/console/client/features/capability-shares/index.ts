@@ -4,6 +4,20 @@ import { dataTable, describeError, emptyState, errorBar, levelBadge, masterDetai
 
 const PATH = "/api/auth/v1/capability-shares";
 const GRANTS = "/api/auth/v1/grants";
+const KB_SHARES = "/api/auth/v1/knowledge-shares";
+/** 知识库共享: KBs this account lends (read-only retrieval) to the platform or to a group. Never carries credentials. */
+export interface KbShare { shareId: string; kbIds: string[]; audience: "platform" | "installation"; audienceLabel: string; label: string; state: "active" | "withdrawn"; createdAt: number }
+/** Tolerant read: malformed rows are dropped. */
+export function parseKbShares(value: unknown): KbShare[] {
+  const list = (value as { shares?: unknown } | null)?.shares;
+  if (!Array.isArray(list)) return [];
+  return list.flatMap((raw: Record<string, unknown>): KbShare[] => {
+    const audience = (raw?.audience as { kind?: unknown } | undefined)?.kind;
+    if (!raw || typeof raw.shareId !== "string" || !Array.isArray(raw.kbIds) || (raw.state !== "active" && raw.state !== "withdrawn") || (audience !== "platform" && audience !== "installation")) return [];
+    return [{ shareId: raw.shareId, kbIds: raw.kbIds.filter((id): id is string => typeof id === "string"), audience, audienceLabel: typeof raw.audienceLabel === "string" && raw.audienceLabel ? raw.audienceLabel : "（未知群）",
+      label: typeof raw.label === "string" ? raw.label : "", state: raw.state, createdAt: typeof raw.createdAt === "number" ? raw.createdAt : 0 }];
+  });
+}
 export interface SkillShare { grantId: string; revision: number; status: "active" | "suspended"; audience: string; names: string[] | "all"; level: PermissionLevel }
 /** Tolerant read of the signed-in account's grants: only live skill grants, malformed rows dropped. */
 export function parseSkillShares(value: unknown): SkillShare[] {
@@ -70,7 +84,8 @@ export const timeLabel = (at: number) => new Date(at).toLocaleString("zh-CN", { 
 
 type Row =
   | { id: string; type: "MCP" | "插件" | "MCP+插件"; group: string; share: CapabilityShare }
-  | { id: string; type: "Skill"; group: string; skill: SkillShare };
+  | { id: string; type: "Skill"; group: string; skill: SkillShare }
+  | { id: string; type: "知识库"; group: string; kb: KbShare };
 const usedTool = (s: CapabilityShare, u: Use): PermissionLevel | null => u.kind === "plugin" ? u.level ?? null : s.sharedMcp.find(m => m.serverId === u.serverId)?.tools.find(t => t.name === u.tool)?.access ?? null;
 const useLabel = (s: CapabilityShare, u: Use): string => u.kind === "plugin" ? `插件 ${s.plugins.find(p => p.pluginId === u.serverId)?.name ?? u.serverId}/${u.tool}` : `${u.serverId}/${u.tool}`;
 
@@ -78,13 +93,14 @@ const useLabel = (s: CapabilityShare, u: Use): string => u.kind === "plugin" ? `
 export function createCapabilitySharesPage(ctx: FeatureContext): FeaturePage {
   const node = el("section", "feature-page vl-page vr-page participant-account capability-shares"); node.dataset.design = "v2"; node.dataset.feature = "capability-shares";
   let disposed = false, busy = false, epoch = 0, loaded = false, updatedAt: number | null = null, selectedId: string | null = null;
-  let shares: CapabilityShare[] = [], skills: SkillShare[] = [];
+  let shares: CapabilityShare[] = [], skills: SkillShare[] = [], kbShares: KbShare[] = [];
   const current = () => !disposed && ctx.isCurrent();
   const shell = pageShell({ title: "共享给群", subtitle: "", refresh: { onClick: () => { void refresh(); }, updatedAt: () => updatedAt } });
   const errorHost = el("div", "vc-errors"), emptyBox = el("div"), detailHost = el("div", "vc-detail-host");
   const rowsOf = (): Row[] => [
     ...shares.map((s): Row => ({ id: (s.mode === "mcp" ? "mcp:" : "plugin:") + s.installationId, type: (s.plugins.length > 0 || s.pluginIds.length > 0) && s.sharedMcp.length > 0 ? "MCP+插件" : s.plugins.length > 0 || s.pluginIds.length > 0 ? "插件" : "MCP", group: s.conversationName, share: s })),
     ...skills.map((s): Row => ({ id: "skill:" + s.grantId, type: "Skill", group: s.audience, skill: s })),
+    ...kbShares.map((s): Row => ({ id: "kb:" + s.shareId, type: "知识库", group: s.audience === "platform" ? "平台" : s.audienceLabel, kb: s })),
   ];
   const lastUse = (s: CapabilityShare) => s.recentUse.reduce<Use | null>((a, u) => !a || u.createdAt > a.createdAt ? u : a, null);
   const table = dataTable<Row>({
@@ -93,7 +109,7 @@ export function createCapabilitySharesPage(ctx: FeatureContext): FeaturePage {
       { key: "group", label: "群", render: row => row.group },
       { key: "content", label: "内容", render: row => content(row) },
       { key: "use", label: "最近使用", render: row => {
-        if (row.type === "Skill") return "—";
+        if (row.type === "Skill" || row.type === "知识库") return "—";
         const last = lastUse(row.share); if (!last) return "暂无使用记录";
         const box = el("span", "vs-use"); box.append(relativeTime(last.createdAt));
         if (row.share.recentUse.some(u => usedTool(row.share, u) === "high")) { const b = levelBadge("high"); b.classList.add("vs-high"); box.append(" ", b); }
@@ -102,13 +118,17 @@ export function createCapabilitySharesPage(ctx: FeatureContext): FeaturePage {
     ],
     rows: [], rowId: row => row.id, empty: emptyBox,
     onSelect: id => { selectedId = id; paintDetail(); md.select(id); },
-    rowMenu: row => [{ label: "撤回", danger: true, disabled: busy, onClick: () => { void (row.type === "Skill" ? withdrawSkill(row.skill) : withdraw(row.share)); } }],
+    rowMenu: row => row.type === "知识库" && row.kb.state !== "active" ? [] : [{ label: "撤回", danger: true, disabled: busy, onClick: () => { void (row.type === "Skill" ? withdrawSkill(row.skill) : row.type === "知识库" ? withdrawKb(row.kb) : withdraw(row.share)); } }],
   });
   const md = masterDetail({ list: table.el, detail: detailHost, minListWidth: 480, drawerTitle: "共享详情" });
   node.append(shell.el, errorHost, md.el);
   md.onSelect(id => { if (id === null && selectedId !== null) { selectedId = null; table.select(null); paintDetail(); } });
   function content(row: Row): HTMLElement {
     const box = el("div", "vs-content");
+    if ("kb" in row) {
+      box.append(el("span", "", row.kb.kbIds.join("、")), " ", el("span", "vr-muted", row.kb.state === "active" ? "生效" : "已撤回"));
+      return box;
+    }
     if ("skill" in row) {
       box.append(levelBadge(row.skill.level), " ", el("span", "", row.skill.names === "all" ? "整个 Skill 库（含以后新增）" : row.skill.names.join("、")));
       if (row.skill.status === "suspended") box.append(" ", el("span", "vr-muted", "已暂停"));
@@ -137,9 +157,13 @@ export function createCapabilitySharesPage(ctx: FeatureContext): FeaturePage {
     const row = rowsOf().find(r => r.id === selectedId);
     if (!row) { detailHost.replaceChildren(el("p", "vl-empty-text vc-placeholder", "选择左侧的共享，查看最近变更和使用记录。")); return; }
     const root = el("div", "vc-detail"), head = el("div", "vc-detail-head"), titles = el("div", "vc-detail-titles");
-    titles.append(el("h2", "", row.group), el("p", "vl-page-subtitle", row.type === "Skill" ? "Skill 共享" : `${row.type} 共享 · ${row.share.agentName || "—"}`));
+    titles.append(el("h2", "", row.group), el("p", "vl-page-subtitle", row.type === "Skill" ? "Skill 共享" : row.type === "知识库" ? "知识库共享（只读检索）" : `${row.type} 共享 · ${row.share.agentName || "—"}`));
     head.append(titles); root.append(head);
     const facts = el("dl", "vc-facts"), fact = (k: string, v: string) => { facts.append(el("dt", "", k), el("dd", "", v)); };
+    if (row.type === "知识库") {
+      fact("接收方", row.kb.audience === "platform" ? "平台" : `群「${row.kb.audienceLabel}」`); fact("知识库", row.kb.kbIds.join("、")); fact("状态", row.kb.state === "active" ? "生效" : "已撤回");
+      root.append(facts); root.append(el("p", "hint", "接收方只能检索这些知识库，不能修改或再分享；撤回后立即失效。")); detailHost.replaceChildren(root); return;
+    }
     if (row.type === "Skill") { fact("状态", row.skill.status === "active" ? "生效" : "已暂停"); fact("最近变更", "—"); root.append(facts); root.append(el("p", "hint", "Skill 被使用时的记录暂未提供。")); detailHost.replaceChildren(root); return; }
     const change = row.share.lastChange;
     fact("最近变更", change ? `${changerLabel(change.by)} · ${timeLabel(change.at)}` : "—"); root.append(facts);
@@ -194,13 +218,17 @@ export function createCapabilitySharesPage(ctx: FeatureContext): FeaturePage {
     const waiting = shares.reduce((n, x) => n + x.pending.length, 0);
     shell.setSubtitle(loaded ? `${groups.size} 个群正在使用你的能力${waiting ? ` · ${waiting} 项待你确认` : ""}` : ""); paintDetail(); shell.tick();
   }
+  async function refreshKbShares(e: number) {
+    try { const value = await ctx.request(KB_SHARES); if (!current() || e !== epoch) return; kbShares = parseKbShares(value); paint(); }
+    catch { if (current() && e === epoch) { kbShares = []; paint(); } }
+  }
   async function refreshSkills(e: number) {
     try { const value = await ctx.request(GRANTS); if (!current() || e !== epoch) return; skills = parseSkillShares(value); paint(); }
     catch { if (current() && e === epoch) { skills = []; paint(); } }
   }
   async function refresh() {
     if (!current()) return; const e = ++epoch;
-    const pending = refreshSkills(e);
+    const pending = Promise.all([refreshSkills(e), refreshKbShares(e)]);
     try { ctx.guard(); const value = await ctx.request(PATH); if (!current() || e !== epoch) return; shares = parseCapabilityShares(value); loaded = true; updatedAt = Date.now(); errorHost.replaceChildren(); paint(); }
     catch (error) { if (current() && e === epoch) { const d = describeError(error); errorHost.replaceChildren(errorBar({ code: d.code, message: "读取失败：" + d.message, retry: () => { void refresh(); } })); } }
     await pending;
@@ -215,6 +243,11 @@ export function createCapabilitySharesPage(ctx: FeatureContext): FeaturePage {
     catch (error) { if (current()) { await refresh(); if (current()) toast("error", "撤回失败：" + describeError(error).message + "；该共享可能已变化，列表已重新读取。"); } }
     finally { busy = false; }
   }
+  async function withdrawKb(s: KbShare) {
+    if (busy || !current()) return;
+    if (!await confirmWithdraw("撤回知识库共享", `撤回后，${s.audience === "platform" ? "平台" : `群「${s.audienceLabel}」`}将立即不能再检索：${s.kbIds.join("、")}。`)) return;
+    await doWithdraw(`${KB_SHARES}/${encodeURIComponent(s.shareId)}/withdraw`);
+  }
   async function withdrawSkill(s: SkillShare) {
     if (busy || !current()) return;
     if (!await confirmWithdraw("撤回 Skill 共享", `撤回后，群「${s.audience}」下一次运行起将不再看到你分享的 Skill，且需管理员重新配置并经你同意才能恢复。`)) return;
@@ -226,5 +259,5 @@ export function createCapabilitySharesPage(ctx: FeatureContext): FeaturePage {
     await doWithdraw(`${PATH}/${encodeURIComponent(s.installationId)}/withdraw`);
   }
   paint(); void refresh();
-  return { node, isDirty: () => false, isBusy: () => busy, beforeLeave: async () => !busy || !current(), refresh, dispose() { disposed = true; epoch++; md.dispose(); shell.dispose(); shares = []; skills = []; node.replaceChildren(); } };
+  return { node, isDirty: () => false, isBusy: () => busy, beforeLeave: async () => !busy || !current(), refresh, dispose() { disposed = true; epoch++; md.dispose(); shell.dispose(); shares = []; skills = []; kbShares = []; node.replaceChildren(); } };
 }

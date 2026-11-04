@@ -58,8 +58,8 @@ const knowloomKbIdSchema = z
   .trim()
   .min(1)
   .max(512)
-  .refine((value) => !/^[pu]:/u.test(value) || parseKbRef(value) !== null, {
-    message: "Source-prefixed KnowLoom refs must be p:<knowledgeId>/<kbId> or u:<sourceId>/<kbId>",
+  .refine((value) => !/^[pus]:/u.test(value) || parseKbRef(value) !== null, {
+    message: "Source-prefixed KnowLoom refs must be p:<knowledgeId>/<kbId>, u:<sourceId>/<kbId> or s:<shareId>/<kbId>",
   });
 export const knowloomKbsSchema = z
   .array(knowloomKbIdSchema)

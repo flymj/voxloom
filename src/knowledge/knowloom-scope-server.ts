@@ -25,7 +25,7 @@ export interface KnowLoomScopeConnection {
 }
 /** One non-self upstream. `kbIds` is the proxy-side allowlist (provisioned sources); null means unrestricted. */
 export interface KnowLoomScopeSource {
-  kind: "provisioned" | "user";
+  kind: "provisioned" | "user" | "shared";
   label: string;
   url: string;
   token: string;
@@ -35,7 +35,7 @@ export interface KnowLoomScopeSource {
 }
 export interface KnowLoomScopeSources {
   self: KnowLoomScopeConnection | null;
-  /** Keyed `p:<knowledgeId>` / `u:<sourceId>`. */
+  /** Keyed `p:<knowledgeId>` / `u:<sourceId>` / `s:<shareId>`. */
   sources: ReadonlyMap<string, KnowLoomScopeSource>;
   version: string;
 }
@@ -82,8 +82,8 @@ interface Property {
   items?: Property;
 }
 const text: Property = { type: "string", minLength: 1, maxLength: 32768 };
-// A bare KB id (self) or `p:<knowledgeId>/<kbId>` / `u:<sourceId>/<kbId>`.
-const kb: Property = { type: "string", minLength: 1, maxLength: 512, pattern: "^(?:[pu]:[a-z0-9][a-z0-9-]{0,63}/)?[A-Za-z0-9][A-Za-z0-9_-]*$" };
+// A bare KB id (self) or `p:<knowledgeId>/<kbId>` / `u:<sourceId>/<kbId>` / `s:<shareId>/<kbId>`.
+const kb: Property = { type: "string", minLength: 1, maxLength: 512, pattern: "^(?:[pus]:[a-z0-9][a-z0-9-]{0,63}/)?[A-Za-z0-9][A-Za-z0-9_-]*$" };
 const format: Property = { type: "string", enum: ["markdown", "json"] };
 const selectors = {
   kb,

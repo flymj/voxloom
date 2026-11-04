@@ -2,12 +2,12 @@ import { button, el, input, note } from "./dom.ts";
 
 /** One row of GET /knowledge/visible. `ref` is exactly what an Agent binds. */
 export interface VisibleKb {
-  ref: string; source: "self" | "provisioned" | "user"; sourceId: string; label: string;
+  ref: string; source: "self" | "provisioned" | "user" | "shared"; sourceId: string; label: string;
   kbId: string; name: string; queryable: boolean; docs: number;
 }
 export const MAX_KB_BINDINGS = 16;
 export const BARE_KB_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,255}$/;
-const GROUPS: ReadonlyArray<readonly [VisibleKb["source"], string]> = [["self", "本账号"], ["provisioned", "平台共享"], ["user", "我的来源"]];
+const GROUPS: ReadonlyArray<readonly [VisibleKb["source"], string]> = [["self", "本账号"], ["provisioned", "平台共享"], ["user", "我的来源"], ["shared", "他人共享"]];
 
 /** Returns null when the payload is not a usable listing (callers fall back). */
 export function parseVisibleKbs(value: unknown): VisibleKb[] | null {
@@ -17,7 +17,7 @@ export function parseVisibleKbs(value: unknown): VisibleKb[] | null {
   for (const item of raw) {
     const r = item as Record<string, unknown> | null;
     if (!r || typeof r.ref !== "string" || !r.ref) return null;
-    if (r.source !== "self" && r.source !== "provisioned" && r.source !== "user") return null;
+    if (r.source !== "self" && r.source !== "provisioned" && r.source !== "user" && r.source !== "shared") return null;
     rows.push({
       ref: r.ref, source: r.source, sourceId: String(r.sourceId ?? ""), label: String(r.label ?? ""), kbId: String(r.kbId ?? r.ref),
       name: typeof r.name === "string" && r.name ? r.name : String(r.kbId ?? r.ref), queryable: r.queryable !== false,

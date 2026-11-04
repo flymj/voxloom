@@ -815,6 +815,9 @@ export class AdminService {
       try {
         const resolved = resolveKnowLoomScopeSources(this.#paths, this.#credentials);
         known = new Set(resolved.sources.keys());
+        // K1: an `s:` ref is valid for a platform Agent while its share is active (platform or one installation's audience);
+        // only the platform root store holds share documents, so tenants never match.
+        for (const shareId of this.#credentials.listKnowledgeShares().keys()) known.add(`s:${shareId}`);
       } catch { /* unresolved sources are unknown */ }
     }
     for (const sourceId of needed) if (!known.has(sourceId)) throw new AdminKnowledgeSourceError(sourceId);

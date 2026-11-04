@@ -113,7 +113,41 @@ function sharedKnowledgeSources(root: string): SharedVoxLoomProvisions["knowledg
   }
 }
 
-export function resolveKnowLoomScopeSources(paths: VoxLoomPaths, credentials: CredentialStore): KnowLoomScopeSources {
+function fileStamp(path: string): string[] | null {
+  try {
+    const stat = lstatSync(path, { bigint: true });
+    if (stat.isSymbolicLink() || !stat.isFile()) throw new Error("invalid connection source");
+    return [stat.dev, stat.ino, stat.ctimeNs, stat.mtimeNs, stat.size].map(String);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw error;
+  }
+}
+
+export interface KnowLoomScopeSourceOptions {
+  /** Also include shares whose audience is this group installation (platform-audience shares are always included). */
+  installationId?: string;
+}
+
+/** K1: one `s:<shareId>` source per active KnowledgeShare held in this process's CredentialStore. Only the platform
+ * root store carries `knowledge-share:*` documents, so account tenants resolve none. The URL is the owner tenant's own
+ * loopback KnowLoom (`<root>/users/<owner>/knowloom/endpoint.json`, as the provisioner targets it); the bearer is the
+ * share's allowlisted token, never the owner's root token. Withdrawal deletes the document, so the source vanishes and
+ * its version (credentials file + owner endpoint stamps) changes. */
+function shareSources(paths: VoxLoomPaths, credentials: CredentialStore, options: KnowLoomScopeSourceOptions, sources: Map<string, KnowLoomScopeSource>): void {
+  for (const [shareId, share] of credentials.listKnowledgeShares()) {
+    if (share.audience.kind === "installation" && share.audience.installationId !== options.installationId) continue;
+    const ownerRoot = join(paths.root, "users", share.ownerAccountId);
+    const endpoint = readTenantKnowLoomEndpoint(ownerRoot);
+    if (endpoint.url === "") continue;
+    sources.set(`s:${shareId}`, {
+      kind: "shared", label: share.label === "" ? shareId : share.label, url: endpoint.url, token: share.token, kbIds: [...share.kbIds],
+      version: JSON.stringify([fileStamp(paths.credentialsFile), fileStamp(join(ownerRoot, "knowloom", "endpoint.json")), share.kbIds]),
+    });
+  }
+}
+
+export function resolveKnowLoomScopeSources(paths: VoxLoomPaths, credentials: CredentialStore, options: KnowLoomScopeSourceOptions = {}): KnowLoomScopeSources {
   try {
     const before = stampVersions(paths);
     const endpoint = resolveKnowLoomEndpoint(paths);
@@ -130,6 +164,7 @@ export function resolveKnowLoomScopeSources(paths: VoxLoomPaths, credentials: Cr
         kind: "user", label: entry.label, url: entry.url, token: entry.token, kbIds: null, version: before.user,
       });
     }
+    shareSources(paths, credentials, options, sources);
     if (stampVersions(paths).all !== before.all) throw new Error("connection source changed");
     return { self, sources, version: before.all };
   } catch {

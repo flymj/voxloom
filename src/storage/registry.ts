@@ -54,6 +54,7 @@ import { TaskGrantStore, type TaskGrantAuthority } from "../ops/task-grant.ts";
 import { TASK_GRANT_TABLES_DDL } from "../ops/task-grant-schema.ts";
 import { RobotSubscriptionStore, ROBOT_SUBSCRIPTION_TABLES_DDL } from "../ops/robot-subscription.ts";
 import { RobotOutboxStore, ROBOT_OUTBOX_TABLES_DDL } from "../ops/robot-outbox.ts";
+import { KNOWLEDGE_SHARE_SCHEMA, KnowledgeShareStore } from "../knowledge/knowledge-share-store.ts";
 import { ACCOUNT_SCHEMA, AccountStore, upgradeAccountAccessTokensTable, upgradeAppUsersTable } from "../accounts/store.ts";
 import { parseSharedMcp, parseStringList, legacyViewOf, mcpShareItem, minShareLevel, parseShareSource, pendingShareItems, pluginShareItem, shareLevelRank, shareSourceFromLegacy, type PendingShareItem } from "../share-source.ts";
 import { assertConversationFacadeAgent, canFrontConversation } from "../qca/remote-agent.ts";
@@ -86,7 +87,7 @@ function foregroundInstallationId(scope: string): string | null {
   return /^([^:]+):foreground(?::|$)/u.exec(scope)?.[1] ?? null;
 }
 
-export const REGISTRY_SCHEMA_VERSION = 84;
+export const REGISTRY_SCHEMA_VERSION = 85;
 const SCHEMA_VERSION = REGISTRY_SCHEMA_VERSION;
 const ROUTINE_CONTROL_SCHEMA = `
 CREATE TABLE IF NOT EXISTS routine_run_grants(
@@ -240,6 +241,7 @@ const SCHEMA = `
 ${ADMISSION_SCHEMA}
 
 ${ACCOUNT_SCHEMA}
+${KNOWLEDGE_SHARE_SCHEMA}
 ${ROUTINE_CONTROL_SCHEMA}
 CREATE TABLE IF NOT EXISTS schema_meta(
   singleton INTEGER PRIMARY KEY CHECK(singleton=1),
@@ -3401,6 +3403,10 @@ export class Registry {
           }
           current = 84;
         }
+        if (current === 84) {
+          // K1: knowledge_shares is created by KNOWLEDGE_SHARE_SCHEMA (CREATE TABLE IF NOT EXISTS); no data to move.
+          current = 85;
+        }
         if (current !== stored.version) {
           db.query("UPDATE schema_meta SET version=? WHERE singleton=1").run(current);
         }
@@ -3498,6 +3504,10 @@ export class Registry {
 
   accounts(): AccountStore {
     return new AccountStore(this.db);
+  }
+
+  knowledgeShares(): KnowledgeShareStore {
+    return new KnowledgeShareStore(this.db);
   }
 
   /** Internal persistence port for the additive platform and worker chat tables. */

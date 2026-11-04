@@ -59,6 +59,11 @@ export interface ControlContext {
     check(userId: string, provider: string): Promise<unknown>;
     revoke(userId: string, provider: string): Promise<unknown>;
   };
+  /** The principal's own KnowledgeShares (root only). Absent where the deployment has no share service. */
+  knowledgeShares?: {
+    list(userId: string): unknown[];
+    withdraw(userId: string, shareId: string): Promise<unknown | null>;
+  };
   /** Authorized existing-KB catalog and query for the signed-in principal. */
   knowledge?: {
     list(userId: string): Promise<{ sources: unknown[]; kbs: unknown[] }>;
@@ -410,6 +415,19 @@ export async function executeControlTool(name: string, args: Record<string, unkn
         const question = requireString(args.question, "question", 1, 8_000);
         try { return ok(await context.knowledge.query(principal.userId, ref, question)); }
         catch { return toolError("not_found", "Knowledge base not found, not visible, or unavailable."); }
+      }
+      case "list_knowledge_shares": {
+        if (principal.guest === true || principal.userId === "") return toolError("auth_required", "Knowledge shares require a personal mcp-scoped token.");
+        if (context.knowledgeShares === undefined) return toolError("unavailable", "Knowledge sharing is unavailable in this deployment.");
+        return ok({ shares: context.knowledgeShares.list(principal.userId) });
+      }
+      case "withdraw_knowledge_share": {
+        if (principal.guest === true || principal.userId === "") return toolError("auth_required", "Knowledge shares require a personal mcp-scoped token.");
+        if (context.knowledgeShares === undefined) return toolError("unavailable", "Knowledge sharing is unavailable in this deployment.");
+        const shareId = requireString(args.shareId, "shareId", 1, 64);
+        const share = await context.knowledgeShares.withdraw(principal.userId, shareId);
+        if (share === null) return toolError("not_found", "Knowledge share not found.");
+        return ok({ share });
       }
       case "test_mcp_server": {
         if (context.settingsPaths === undefined) return toolError("auth_required", "MCP servers require a personal mcp-scoped token.");
