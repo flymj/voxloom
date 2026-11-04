@@ -1,6 +1,6 @@
 # Agent 记忆系统诊断与改进方向
 
-日期：2026-11-04 · 状态：诊断（不改代码）· 基线：origin/main `ce69f052`
+日期：2026-11-04 · 状态：诊断 → P0 已实现（2026-11-04，见 `2026-11-04-outcome-memory-and-memory-p0-design.md`）；P1/P2 待做 · 基线：origin/main `ce69f052`
 依据：对 `src/knowledge`、`src/dream`、`src/dispatch`、`src/accounts/personal-tools`、`src/runtime` 与 Runtime `agent-core/src/memory-port` 的代码阅读；前序文档 `2026-10-18-openclaw-hermes-voxloom-memory-deep-dive.md`、`2026-10-18-unified-harness-memory-design-final.md`（§5.3、§15）、`plans/2026-10-18-unified-harness-memory-implementation.md`（当前状态表）。
 
 ## 0. 一句话
