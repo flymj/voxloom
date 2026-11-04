@@ -1,5 +1,6 @@
 import { SelfExecutionError } from "../src/accounts/personal-tools/self-protocol.ts";
 import { invokeSelfThroughLink } from "../src/executor/self-forward.ts";
+import { invokeAdminThroughLink } from "../src/executor/admin-forward.ts";
 import { AgentArtifactError } from "../src/accounts/personal-tools/agent-artifact-protocol.ts";
 import { afterEach, describe, expect, test } from "bun:test";
 import { AgentCallError } from "../src/accounts/personal-tools/agent-call-protocol.ts";
@@ -925,4 +926,44 @@ test('a sent dispatch cleanup cannot prove closure after its original session di
 });
 test('dispatch without live session has explicit not-sent evidence',async()=>{
  const {server}=await startServer();let failure:unknown;try{await server.dispatchRun(dispatchArgs());}catch(error){failure=error;}expect(failure).toMatchObject({code:'executor_unavailable'});const module=await import('../src/executor/link-server.ts');expect(module.dispatchNeverReachedExecutor(failure)).toBe(true);expect(module.dispatchCleanupOf(failure)).toBeNull();
+});
+
+describe("voxloom_admin bridge", () => {
+  const callAdmin = (executor: Awaited<ReturnType<typeof connectReady>>, runRef: string, name = "list_agents", args: Record<string, unknown> = {}) =>
+    invokeAdminThroughLink(executor.channel, runRef, name, args, { signal: new AbortController().signal, deadlineAt: null });
+
+  test("the port is granted only when given, bound runs round-trip outcomes and refusals stay data", async () => {
+    const { server, dir } = await startServer();
+    const executor = await connectReady(server, dir);
+    const seen: Array<[string, Record<string, unknown>]> = [];
+    const { runRef } = await server.dispatchRun({ ...dispatchArgs(), admin: { async invoke(name, args) {
+      seen.push([name, args]);
+      return name === "get_agent" ? { ok: false, code: "not_found", message: "gone", details: { ref: "a/b" } } : { ok: true, payload: { agents: [] } };
+    } } });
+    expect(executor.dispatches[0]!.admin).toBe(true);
+    await expect(callAdmin(executor, runRef)).rejects.toThrow("admin_unavailable");
+    await executor.channel.call("personal.bindRun", { runRef, ...IDS });
+    expect(await callAdmin(executor, runRef)).toEqual({ ok: true, payload: { agents: [] } });
+    expect(await callAdmin(executor, runRef, "get_agent", { ref: "a/b" })).toEqual({ ok: false, code: "not_found", message: "gone", details: { ref: "a/b" } });
+    expect(seen).toEqual([["list_agents", {}], ["get_agent", { ref: "a/b" }]]);
+    await expect(executor.channel.call("admin.invoke", { runRef, name: "list_agents", args: {}, extra: 1 })).rejects.toThrow("link_params_invalid");
+    server.releaseRun(runRef);
+    await expect(callAdmin(executor, runRef)).rejects.toThrow("admin_unavailable");
+    const plain = await server.dispatchRun(dispatchArgs());
+    expect(executor.dispatches[1]!.admin).toBeUndefined();
+    await executor.channel.call("personal.bindRun", { runRef: plain.runRef, ...IDS });
+    await expect(callAdmin(executor, plain.runRef)).rejects.toThrow("admin_unavailable");
+    await expect(server.dispatchRun({ ...dispatchArgs(null), admin: { async invoke() { return { ok: true, payload: {} }; } } })).rejects.toMatchObject({ code: "executor_call_failed" });
+  });
+
+  test("an oversize payload becomes result_too_large and a throwing port becomes admin_unavailable", async () => {
+    const { server, dir } = await startServer();
+    const executor = await connectReady(server, dir);
+    const big = await server.dispatchRun({ ...dispatchArgs(), admin: { async invoke() { return { ok: true, payload: { text: "x".repeat(70_000) } }; } } });
+    await executor.channel.call("personal.bindRun", { runRef: big.runRef, ...IDS });
+    expect(await callAdmin(executor, big.runRef)).toMatchObject({ ok: false, code: "result_too_large" });
+    const broken = await server.dispatchRun({ ...dispatchArgs(), admin: { async invoke() { throw new Error("secret"); } } });
+    await executor.channel.call("personal.bindRun", { runRef: broken.runRef, ...IDS });
+    await expect(callAdmin(executor, broken.runRef)).rejects.toThrow("admin_unavailable");
+  });
 });

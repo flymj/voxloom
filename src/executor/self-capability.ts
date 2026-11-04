@@ -31,6 +31,12 @@ const messages: Record<SelfErrorCode, string> = {
   self_cancelled: "自我管理操作已取消。",
   self_timed_out: "自我管理操作超时。",
   self_failed: "自我管理操作失败。",
+  admin_scheduled_run: "定时触发的运行不能管理账号。",
+  admin_delegated_run: "由其他 Agent 或外部调用方发起的运行不能管理账号。",
+  admin_not_account_owner: "本次运行不是以发起人本人的账号进行，不能管理账号。",
+  admin_shared_group_run: "使用群共享身份的运行不能管理账号。",
+  admin_rehearsal: "演练模式下不能管理账号。",
+  admin_unavailable: "账号管理在本次运行中不可用。",
 };
 export function selfRefusalMessage(code: SelfErrorCode): string { return messages[code]; }
 function refusal(code: SelfErrorCode, details?: unknown): inProcess.HostCapabilityError {

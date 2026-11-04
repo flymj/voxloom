@@ -1,0 +1,83 @@
+import { expect, test } from "bun:test";
+import { inProcess } from "@aerie/agent-core";
+import { chatControlTools } from "../src/control/catalog.ts";
+import { LinkError } from "../src/executor/link-protocol.ts";
+import type { AdminOutcome } from "../src/accounts/personal-tools/admin-protocol.ts";
+import { ADMIN_INSTRUCTION, ADMIN_PROVIDER_ID, adminBindingForDispatch, createAdminCapabilityProvider, type AdminCapabilityRun } from "../src/executor/admin-capability.ts";
+
+const clientId = "voxloom:admin-request";
+const binding = adminBindingForDispatch({ enabled: true, personal: {}, clientRequestId: clientId, instructionRevision: 3 })!;
+const context = (extra: Partial<inProcess.HostCapabilityInvocationContext> = {}): inProcess.HostCapabilityInvocationContext => ({
+  provider_id: ADMIN_PROVIDER_ID, subject_id: binding.subject_id, subject_revision: 3,
+  session_id: "session", run_id: "runtime-run", client_request_id: clientId, origin_client_request_id: clientId,
+  call_id: "admin-call", signal: new AbortController().signal, ...extra,
+});
+const run = (extra: Partial<AdminCapabilityRun> = {}): AdminCapabilityRun => ({
+  runRef: "opaque-run-ref", personal: {}, adminEnabled: true, deadlineAt: Date.now() + 30_000, final: false, cancelled: false, adminBinding: binding, ...extra,
+});
+const provider = (invoke: (name: string, args: Record<string, unknown>) => Promise<AdminOutcome>, record: AdminCapabilityRun | null = run()) =>
+  createAdminCapabilityProvider({ runForClientRequestId: id => id === clientId ? record ?? undefined : undefined, invoke: (_ref, name, args) => invoke(name, args) });
+
+test("operations, namespace and binding derive from the chat control catalog", () => {
+  const p = provider(async () => ({ ok: true, payload: {} }));
+  expect(p.namespace).toBe("voxloom_admin");
+  expect(p.provider_id).toBe("voxloom.admin");
+  const tools = chatControlTools();
+  expect(Object.keys(p.operations)).toEqual(tools.map(t => t.name));
+  for (const tool of tools) expect(p.operations[tool.name]).toEqual({ description: tool.description, parameters: tool.inputSchema });
+  expect(binding.grants).toEqual([{ provider_id: ADMIN_PROVIDER_ID, operations: tools.map(t => t.name) }]);
+  expect(binding.subject_id).toBe(`voxloom.personal:${clientId}`);
+  expect(ADMIN_INSTRUCTION).toContain("voxloom_admin");
+  expect(adminBindingForDispatch({ enabled: false, personal: {}, clientRequestId: clientId, instructionRevision: 3 })).toBeNull();
+  expect(adminBindingForDispatch({ enabled: true, personal: null, clientRequestId: clientId, instructionRevision: 3 })).toBeNull();
+  expect(adminBindingForDispatch({ enabled: true, personal: {}, clientRequestId: clientId, instructionRevision: 0 })).toBeNull();
+});
+
+test("an ok outcome passes its payload through, also from a Runtime continuation", async () => {
+  const calls: unknown[] = [];
+  const p = provider(async (name, args) => { calls.push([name, args]); return { ok: true, payload: { agents: [] } }; });
+  expect(await p.invoke(context({ client_request_id: "runtime-successor" }), "list_agents", {})).toEqual({ agents: [] });
+  expect(calls).toEqual([["list_agents", {}]]);
+});
+
+test("run, binding, subject, grant, cancellation and deadline are validated before the parent is called", async () => {
+  let called = 0;
+  const invoke = async (): Promise<AdminOutcome> => { called += 1; return { ok: true, payload: {} }; };
+  const code = (promise: Promise<unknown>) => promise.then(() => "ok", (error: { code?: string }) => error.code);
+  expect(await code(provider(invoke, null).invoke(context(), "list_agents", {}))).toBe("admin_unavailable");
+  for (const extra of [{ personal: null }, { adminEnabled: false }, { final: true }, { adminBinding: null },
+    { adminBinding: { ...binding, subject_revision: 9 } }, { adminBinding: { ...binding, grants: [{ provider_id: ADMIN_PROVIDER_ID, operations: ["get_agent"] }] } }]) {
+    expect(await code(provider(invoke, run(extra as Partial<AdminCapabilityRun>)).invoke(context(), "list_agents", {}))).toBe("admin_unavailable");
+  }
+  expect(await code(provider(invoke).invoke(context({ subject_id: "other" }), "list_agents", {}))).toBe("admin_unavailable");
+  expect(await code(provider(invoke).invoke(context({ provider_id: "voxloom.agent-self" }), "list_agents", {}))).toBe("admin_unavailable");
+  expect(await code(provider(invoke).invoke(context({ origin_client_request_id: "stranger" }), "list_agents", {}))).toBe("admin_unavailable");
+  expect(await code(provider(invoke, run({ cancelled: true })).invoke(context(), "list_agents", {}))).toBe("admin_cancelled");
+  expect(await code(provider(invoke, run({ deadlineAt: Date.now() - 1 })).invoke(context(), "list_agents", {}))).toBe("admin_timed_out");
+  const aborted = new AbortController(); aborted.abort();
+  expect(await code(provider(invoke).invoke(context({ signal: aborted.signal }), "list_agents", {}))).toBe("admin_cancelled");
+  expect(called).toBe(0);
+});
+
+test("an {ok:false} outcome becomes a HostCapabilityError carrying the code, message and bounded details", async () => {
+  const p = provider(async () => ({ ok: false, code: "revision_conflict", message: "changed", details: { currentRevision: 9 } }));
+  const error = await p.invoke(context(), "update_agent", {}).catch((e: unknown) => e);
+  expect(error).toBeInstanceOf(inProcess.HostCapabilityError);
+  expect(error).toMatchObject({ code: "revision_conflict" });
+  expect((error as Error).message).toBe('changed {"currentRevision":9}');
+  const big = await provider(async () => ({ ok: false, code: "x", message: "m", details: { text: "y".repeat(2_000) } })).invoke(context(), "update_agent", {}).catch((e: unknown) => e);
+  expect((big as Error).message.length).toBeLessThanOrEqual(1 + 1 + 400 + 1);
+  const plain = await provider(async () => ({ ok: false, code: "not_found", message: "gone" })).invoke(context(), "get_agent", {}).catch((e: unknown) => e);
+  expect((plain as Error).message).toBe("gone");
+});
+
+test("link failures map to cancelled, timed out or unavailable; oversize or malformed outcomes are refused", async () => {
+  const code = (invoke: () => Promise<unknown>) => provider(invoke as never).invoke(context(), "list_agents", {}).then(() => "ok", (error: { code?: string }) => error.code);
+  expect(await code(async () => { throw new LinkError("link_aborted"); })).toBe("admin_cancelled");
+  expect(await code(async () => { throw new LinkError("link_deadline_exceeded"); })).toBe("admin_timed_out");
+  expect(await code(async () => { throw new LinkError("link_closed"); })).toBe("admin_unavailable");
+  expect(await code(async () => { throw Object.assign(new Error("admin_timed_out"), { code: "admin_timed_out" }); })).toBe("admin_timed_out");
+  expect(await code(async () => { throw new Error("boom"); })).toBe("admin_unavailable");
+  expect(await code(async () => ({ ok: true, payload: { text: "x".repeat(70_000) } }))).toBe("admin_unavailable");
+  expect(await code(async () => ({ ok: true, payload: "nope" }))).toBe("admin_unavailable");
+});

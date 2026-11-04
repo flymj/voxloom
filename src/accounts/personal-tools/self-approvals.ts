@@ -159,6 +159,12 @@ export class SelfApprovals {
     return record !== undefined && record.userId === userId && record.requestId === requestId;
   }
 
+  /** The account whose Agent an approval would write (the run's Agent owner, or the chat principal for voxloom_admin). */
+  ownerOf(userId: string, requestId: string, approvalId: string): string | null {
+    const record = this.#records.get(approvalId);
+    return record !== undefined && record.userId === userId && record.requestId === requestId ? record.ownerAccountId : null;
+  }
+
   list(userId: string, requestId: string): SelfApprovalView[] {
     const time = this.#now();
     return [...this.#records.values()].filter(record => record.userId === userId && record.requestId === requestId)

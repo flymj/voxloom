@@ -1,5 +1,8 @@
-import { expect, test } from "bun:test";
-import { describeSelf, selfContextSection, selfOperationStatuses, type SelfContextInput } from "../src/accounts/personal-tools/self-context.ts";
+import { describe, expect, test } from "bun:test";
+import { ALL_SELF_OPERATIONS, IMPLEMENTED_SELF_OPERATIONS, describeSelf, selfContextSection, selfOperationStatuses, type SelfContextInput } from "../src/accounts/personal-tools/self-context.ts";
+import type { AdminRefusal } from "../src/accounts/personal-tools/admin-protocol.ts";
+import { selfDescribeResultSchema } from "../src/accounts/personal-tools/self-protocol.ts";
+import { chatControlTools } from "../src/control/catalog.ts";
 
 const base: SelfContextInput = {
   displayName: "Mine", agentId: "agent-1", revision: 4, modelId: "genius.model", thinkingEffort: "high",
@@ -117,4 +120,55 @@ test("describe exposes only host-admitted private initiator destination without 
   expect(JSON.stringify(describeSelf(input))).not.toMatch(/user_id|subject_id/);
   expect(selfContextSection(input)).toContain('initiator（');
   expect(selfContextSection({ ...input, scheduleInitiatorAvailable: false })).not.toContain('initiator（');
+});
+
+describe("voxloom_admin rows", () => {
+  const tools = ["list_agents", "create_agent", "create_knowledge_base"];
+  const withAdmin = (refusal: AdminRefusal | null, extra: { sourceProvider?: "web" | "routine" | "agent"; implemented?: ReadonlySet<string> } = {}) => {
+    const sourceProvider = extra.sourceProvider ?? "web";
+    const operations = selfOperationStatuses({ owned: true, sourceProvider,
+      implemented: extra.implemented ?? new Set([...IMPLEMENTED_SELF_OPERATIONS, ...tools.map(tool => `voxloom_admin.${tool}`)]), admin: { refusal, tools } });
+    return { operations, input: { ...base, sourceProvider, operations } };
+  };
+  const adminLine = (input: SelfContextInput) => selfContextSection(input).split("\n").find(line => line.startsWith("- 账号管理"));
+
+  test("an eligible run lists the tools in one 账号管理 line and keeps them out of the generic lists", () => {
+    const { operations, input } = withAdmin(null);
+    expect(operations.filter(row => row.op.startsWith("voxloom_admin.")).map(row => [row.op, row.available, row.code])).toEqual(tools.map(tool => [`voxloom_admin.${tool}`, true, null]));
+    expect(adminLine(input)).toBe("- 账号管理（voxloom_admin，以你的使用者本人账号执行）：可用 list_agents、create_agent、create_knowledge_base。用于列出、创建、修改、启停、删除本人账号的 Agent，用钉钉文档链接创建知识库并查看进度，管理 MCP 服务和持续任务；新增知识库、挂载 MCP、换模型等扩大能力的修改会返回 awaiting_user_approval，由本人确认后生效。");
+    const generic = selfContextSection(input).split("\n").find(line => line.startsWith("- 可用的自我管理操作"))!;
+    expect(generic).not.toContain("voxloom_admin");
+    expect(describeSelf(input).available_operations).toEqual(expect.arrayContaining(tools.map(tool => `voxloom_admin.${tool}`)));
+  });
+
+  test.each([
+    ["scheduled_run", "admin_scheduled_run"], ["delegated_run", "admin_delegated_run"], ["not_account_owner", "admin_not_account_owner"],
+    ["shared_group_run", "admin_shared_group_run"], ["rehearsal", "admin_rehearsal"], ["unavailable", "admin_unavailable"],
+  ] as const)("refusal %s is reported with its code and reason", (refusal, code) => {
+    const { operations, input } = withAdmin(refusal);
+    expect(operations.filter(row => row.op.startsWith("voxloom_admin.")).every(row => !row.available && row.code === code)).toBe(true);
+    const line = adminLine(input)!;
+    expect(line.startsWith(`- 账号管理（voxloom_admin）：不可用（${code}：`)).toBe(true);
+    expect(line).not.toContain("可用 list_agents");
+    expect(describeSelf(input).unavailable).toEqual(expect.arrayContaining(tools.map(tool => ({ op: `voxloom_admin.${tool}`, code }))));
+  });
+
+  test("an eligible run on a deployment that does not implement the tools reports admin_unavailable", () => {
+    const { input } = withAdmin(null, { implemented: new Set(["describe"]) });
+    expect(adminLine(input)).toContain("admin_unavailable");
+  });
+
+  test("without the admin option nothing is added and the exact-array behavior is unchanged", () => {
+    const plain = selfOperationStatuses({ owned: true, sourceProvider: "web" });
+    expect(plain.some(row => row.op.startsWith("voxloom_admin."))).toBe(false);
+    expect(plain.map(row => row.op)).toEqual([...ALL_SELF_OPERATIONS]);
+    expect(adminLine(base)).toBeUndefined();
+    expect(selfContextSection(base)).not.toContain("voxloom_admin");
+  });
+
+  test("the full catalog fits describe's bounds", () => {
+    const all = chatControlTools().map(tool => tool.name);
+    const operations = selfOperationStatuses({ owned: true, sourceProvider: "web", implemented: new Set(all.map(tool => `voxloom_admin.${tool}`)), admin: { refusal: "rehearsal", tools: all } });
+    expect(() => selfDescribeResultSchema.parse(describeSelf({ ...base, operations }))).not.toThrow();
+  });
 });

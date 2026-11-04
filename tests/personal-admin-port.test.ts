@@ -1,0 +1,143 @@
+import { expect, test } from "bun:test";
+import { adminRefusal, ADMIN_REFUSAL_REASONS, type AdminRefusal } from "../src/accounts/personal-tools/admin-protocol.ts";
+import { createAdminPort, type AdminReceiptFacts } from "../src/accounts/personal-tools/admin-port.ts";
+import { authorityForAccount, type RunAuthority } from "../src/accounts/run-authority.ts";
+import type { FrozenSelfChange } from "../src/accounts/personal-tools/self-approvals.ts";
+import { AWAITING_APPROVAL_MESSAGE } from "../src/accounts/personal-tools/self-protocol.ts";
+import { chatControlTools, toolError, ok, type ToolOutcome } from "../src/control/catalog.ts";
+import type { ControlContext } from "../src/control/execute.ts";
+import type { TenantToolClient } from "../src/control/tenant-client.ts";
+
+const own = authorityForAccount("alice");
+const eligible = { provider: "workbench" as const, authority: own, delegated: false, sharedPlugins: false, rehearsal: false, wired: true };
+
+test("adminRefusal checks in a fixed order", () => {
+  expect(adminRefusal(eligible)).toBeNull();
+  expect(adminRefusal({ ...eligible, provider: "routine", delegated: true, wired: false })).toBe("scheduled_run");
+  for (const provider of ["agent", "a2a", "digital_twin", "mcp"] as const) expect(adminRefusal({ ...eligible, provider })).toBe("delegated_run");
+  expect(adminRefusal({ ...eligible, delegated: true, sharedPlugins: true })).toBe("delegated_run");
+  const host: RunAuthority = { principal: { kind: "host", hostAccountId: "alice" }, requester: { kind: "account", accountId: "alice" } };
+  const other: RunAuthority = { principal: { kind: "account", accountId: "alice" }, requester: { kind: "account", accountId: "bob" } };
+  const unbound: RunAuthority = { principal: { kind: "account", accountId: "alice" }, requester: { kind: "channel_member", sender: { subjectKind: "x", subjectId: "y" } as never, accountId: null } };
+  for (const authority of [host, other, unbound]) expect(adminRefusal({ ...eligible, authority, sharedPlugins: true, rehearsal: true, wired: false })).toBe("not_account_owner");
+  expect(adminRefusal({ ...eligible, sharedPlugins: true, rehearsal: true, wired: false })).toBe("shared_group_run");
+  expect(adminRefusal({ ...eligible, rehearsal: true, wired: false })).toBe("rehearsal");
+  expect(adminRefusal({ ...eligible, wired: false })).toBe("unavailable");
+  for (const reason of Object.values(ADMIN_REFUSAL_REASONS)) expect(reason.length).toBeGreaterThan(4);
+  expect(Object.keys(ADMIN_REFUSAL_REASONS).sort()).toEqual((["scheduled_run", "delegated_run", "not_account_owner", "shared_group_run", "rehearsal", "unavailable"] as AdminRefusal[]).sort());
+});
+
+const principal = { userId: "alice", displayName: "Alice", preset: "management" as const, channel: "chat" as const };
+const signal = () => ({ signal: new AbortController().signal, deadlineAt: null });
+const fakeContext = { principal, models: () => [{ id: "m" }], service: { mcpEntry: () => null } } as unknown as ControlContext;
+
+function harness(over: { usable?: boolean; tenant?: TenantToolClient | null; context?: ControlContext | null } = {}) {
+  const log = { control: [] as string[], tenant: [] as string[], confirms: [] as Array<{ agentId: string; change: FrozenSelfChange }>, receipts: [] as AdminReceiptFacts[] };
+  const tenant: TenantToolClient | null = over.tenant === undefined
+    ? { async invoke(_p, name) { log.tenant.push(name); return ok({ agent: { agentId: "new-1" } }); } } : over.tenant;
+  const port = createAdminPort({
+    principal, tenant, currentAgent: { ownerAccountId: "alice", agentId: "current" },
+    usable: async () => over.usable ?? true,
+    context: () => over.context === undefined ? fakeContext : over.context,
+    confirm: (agentId, change) => { log.confirms.push({ agentId, change }); return {}; },
+    receipt: facts => log.receipts.push(facts),
+  });
+  return { port, log };
+}
+// list_models only needs the injected context, so it exercises the control path without a real service.
+const serverInfo = "list_models";
+
+test("an unusable run, an unknown tool and a missing wiring are refused with stable codes", async () => {
+  expect(await harness({ usable: false }).port.invoke(serverInfo, {}, signal())).toMatchObject({ ok: false, code: "admin_unavailable" });
+  expect(await harness().port.invoke("approve_task", {}, signal())).toMatchObject({ ok: false, code: "unknown_tool" });
+  expect(await harness().port.invoke("submit_task", {}, signal())).toMatchObject({ ok: false, code: "unknown_tool" });
+  expect(await harness({ context: null }).port.invoke(serverInfo, {}, signal())).toMatchObject({ ok: false, code: "admin_unavailable" });
+  expect(await harness({ tenant: null }).port.invoke("create_agent", { name: "x", idempotencyKey: "k" }, signal())).toMatchObject({ ok: false, code: "admin_unavailable" });
+  const aborted = new AbortController(); aborted.abort();
+  expect(await harness().port.invoke(serverInfo, {}, { signal: aborted.signal, deadlineAt: null })).toMatchObject({ ok: false, code: "admin_cancelled" });
+});
+
+test("update_agent accepts only the chat key set", async () => {
+  const { port, log } = harness();
+  const refused = await port.invoke("update_agent", { ref: "alice/a1", expectedRevision: 1, limits: { maxConcurrentTasks: 2 } }, signal());
+  expect(refused).toMatchObject({ ok: false, code: "invalid_arguments" });
+  expect((refused as { message: string }).message).toContain("控制台或 CLI");
+  for (const key of ["workspaceDirectories", "skills", "access", "a2aPublished", "continuousTask", "memoryModelId"]) {
+    expect(await port.invoke("update_agent", { ref: "alice/a1", expectedRevision: 1, [key]: 1 }, signal())).toMatchObject({ ok: false, code: "invalid_arguments" });
+  }
+  expect(log.tenant).toEqual([]);
+  expect(await port.invoke("update_agent", { ref: "alice/a1", expectedRevision: 1, name: "n", enabled: true, dryRun: true }, signal())).toMatchObject({ ok: true });
+  expect(log.tenant).toEqual(["update_agent"]);
+});
+
+test("deleting the answering Agent is refused before anything is forwarded", async () => {
+  const { port, log } = harness();
+  expect(await port.invoke("delete_agent", { ref: "alice/current", expectedRevision: 2 }, signal())).toMatchObject({ ok: false, code: "agent_in_use" });
+  expect(log.tenant).toEqual([]);
+  expect(log.receipts).toEqual([]);
+  expect(await port.invoke("delete_agent", { ref: "alice/other", expectedRevision: 2 }, signal())).toMatchObject({ ok: true });
+  expect(log.tenant).toEqual(["delete_agent"]);
+});
+
+test("Agent-definition tools go to the tenant client and the rest to the control executor under the chat principal", async () => {
+  const seen: unknown[] = [];
+  const tenant: TenantToolClient = { async invoke(p, name, args) { seen.push([p, name, args]); return ok({ agent: { agentId: "n1" } }); } };
+  const { port, log } = harness({ tenant });
+  expect(await port.invoke("create_agent", { name: "x", idempotencyKey: "k" }, signal())).toEqual({ ok: true, payload: { agent: { agentId: "n1" } } });
+  expect(seen).toEqual([[principal, "create_agent", { name: "x", idempotencyKey: "k" }]]);
+  expect(await port.invoke(serverInfo, {}, signal())).toEqual({ ok: true, payload: { models: [{ id: "m" }] } });
+  expect(log.receipts.map(r => r.tool)).toEqual(["create_agent"]);
+});
+
+test("a widening update becomes an owner approval for the target Agent and never an error", async () => {
+  const items = [{ key: "modelId", field: "modelId", tier: "confirm", before: "a", after: "b" }, { key: "displayName", field: "displayName", tier: "direct", before: "x", after: "y" },
+    { key: "kb:1", field: "knowloomKbs", tier: "confirm", before: [], after: ["k"] }, { key: "kb:2", field: "knowloomKbs", tier: "confirm", before: [], after: ["j"] }];
+  const tenant: TenantToolClient = { async invoke() { return toolError("confirmation_required", "needs owner", { items }); } };
+  const { port, log } = harness({ tenant });
+  const args = { ref: "alice/a7", expectedRevision: 5, name: "Y", model: "b", knowloomKbs: ["k", "j"], enabled: true, dryRun: false };
+  const result = await port.invoke("update_agent", args, signal());
+  expect(result).toEqual({ ok: true, payload: { status: "awaiting_user_approval", effective: "after_user_approval", message: AWAITING_APPROVAL_MESSAGE, needsApproval: ["modelId", "knowloomKbs"] } });
+  expect(log.confirms).toHaveLength(1);
+  expect(log.confirms[0]!.agentId).toBe("a7");
+  expect(log.confirms[0]!.change).toMatchObject({ kind: "agent_config", expectedRevision: 5, patch: { displayName: "Y", modelId: "b", knowloomKbs: ["k", "j"] } });
+  expect(Object.keys(log.confirms[0]!.change.patch).sort()).toEqual(["displayName", "knowloomKbs", "modelId"]);
+  expect(log.receipts).toEqual([{ tool: "update_agent", outcome: "awaiting_approval", agentId: "a7" }]);
+});
+
+test("confirmation_required without usable confirm items stays an error; publish_agent gets chat wording", async () => {
+  const tenant: TenantToolClient = { async invoke() { return toolError("confirmation_required", "needs owner", { items: [{ key: "k", field: "f", tier: "direct" }] }); } };
+  const h = harness({ tenant });
+  expect(await h.port.invoke("update_agent", { ref: "alice/a1", expectedRevision: 1, name: "n" }, signal())).toMatchObject({ ok: false, code: "confirmation_required", details: { items: expect.any(Array) } });
+  expect(h.log.confirms).toEqual([]);
+  const publish = await harness().port.invoke("publish_agent", { ref: "alice/a1", expectedRevision: 1, audience: "public" }, signal());
+  expect(publish).toMatchObject({ ok: false, code: "confirmation_required", message: "扩大发布范围或开启匿名执行需要你本人在控制台或 CLI 确认。" });
+});
+
+test("receipts are written for write and widening tools only, with agent and job ids", async () => {
+  const tenant: TenantToolClient = { async invoke(_p, name) { return name === "delete_agent" ? toolError("not_found", "gone") : ok({ agent: { agentId: "n1" } }); } };
+  const { port, log } = harness({ tenant });
+  await port.invoke(serverInfo, {}, signal());
+  expect(log.receipts).toEqual([]);
+  await port.invoke("create_agent", { name: "x", idempotencyKey: "k" }, signal());
+  await port.invoke("delete_agent", { ref: "alice/zzz", expectedRevision: 1 }, signal());
+  expect(log.receipts).toEqual([{ tool: "create_agent", outcome: "applied", agentId: "n1" }, { tool: "delete_agent", outcome: "refused", code: "not_found", agentId: "zzz" }]);
+  const effects = new Map(chatControlTools().map(t => [t.name, t.effect] as const));
+  expect(effects.get("create_agent")).not.toBe("read");
+  expect(effects.get(serverInfo)).toBe("read");
+});
+
+test("non-object payloads are wrapped, errors without a code are internal_error, throws never escape, oversize is refused", async () => {
+  let next: () => ToolOutcome | Promise<ToolOutcome> = () => ok(["a", "b"]);
+  const tenant: TenantToolClient = { async invoke() { return await next(); } };
+  const { port } = harness({ tenant });
+  const call = () => port.invoke("create_agent", { name: "x", idempotencyKey: "k" }, signal());
+  expect(await call()).toEqual({ ok: true, payload: { result: ["a", "b"] } });
+  next = () => ({ isError: true, payload: "boom" });
+  expect(await call()).toEqual({ ok: false, code: "internal_error", message: "操作未能完成。" });
+  next = () => { throw new Error("secret /path"); };
+  expect(await call()).toEqual({ ok: false, code: "internal_error", message: "操作未能完成。" });
+  next = () => ok({ text: "x".repeat(70_000) });
+  expect(await call()).toMatchObject({ ok: false, code: "result_too_large" });
+  next = () => toolError("revision_conflict", "changed", { currentRevision: 9 });
+  expect(await call()).toEqual({ ok: false, code: "revision_conflict", message: "changed", details: { currentRevision: 9 } });
+});
