@@ -12,7 +12,7 @@ const WEIGHTS: Record<"dingtalk" | "upload", Record<PhaseKey, number>> = {
 const LABELS: Record<PhaseKey, string> = { collect: "读取钉钉文档", upload: "上传", import: "导入", build: "建立索引", publish: "发布" };
 const UNITS: Record<PhaseKey, PhaseView["unit"]> = { collect: "docs", upload: "bytes", import: "batches", build: "steps", publish: "steps" };
 
-export interface PhaseView { key: PhaseKey; label: string; state: "pending" | "active" | "done" | "failed" | "skipped"; done: number; total: number; unit: "docs" | "bytes" | "batches" | "files" | "steps" }
+export interface PhaseView { key: PhaseKey; label: string; state: "pending" | "active" | "done" | "failed" | "skipped"; done: number; total: number; unit: "docs" | "bytes" | "batches" | "files" | "steps"; skipped?: number }
 export interface JobView {
   jobId: string; name: string; sourceKind: "upload" | "dingtalk"; state: JobState; percent: number; phases: PhaseView[];
   kbId: string | null; kbRef: string | null; error: { code: string; phase: string } | null;
@@ -52,23 +52,48 @@ function phasesOf(job: JobRecord): PhaseView[] {
     const unit = key === "build" ? (progress.build.stage === "normalize" ? "files" : "steps") : UNITS[key];
     let state: PhaseView["state"];
     if (key === "collect" && job.sourceKind === "upload") state = "skipped";
-    else if (job.state === "succeeded" || complete(key)) state = "done";
+    // The failing phase is the failure, even when its counters already reached the total (a collect that skipped
+    // everything still reads 1/1): otherwise the bar says ✓ while the job says failed.
     else if (job.state === "failed" && job.errorPhase === key) state = "failed";
+    else if (job.state === "succeeded" || complete(key)) state = "done";
     else if (active === key || (active === "import" && key === "upload")) state = "active";
     else state = "pending";
     const done = state === "done" ? (key === "build" ? Math.max(pair[0], pair[1]) : pair[1] || pair[0]) : pair[0];
-    return { key, label: LABELS[key], state, done: state === "skipped" ? 0 : done, total: state === "skipped" ? 0 : pair[1], unit };
+    const skipped = key === "collect" ? job.ctx.collectSkipped ?? 0 : 0; // skipped items are counted beside the phase, never as progress
+    return { key, label: LABELS[key], state, done: state === "skipped" ? 0 : done, total: state === "skipped" ? 0 : pair[1], unit, ...(skipped > 0 ? { skipped } : {}) };
   });
 }
 
 export function toJobView(job: JobRecord, files?: FileRecord[]): JobView {
   const finished = job.state === "succeeded";
+  const omitted = [...job.ctx.omitted];
+  if (job.state === "failed") {
+    for (const item of job.ctx.batches.flatMap(batch => batch.omitted ?? [])) {
+      if (!omitted.some(own => own.path === item.path && own.reason === item.reason)) omitted.push(item);
+    }
+    if (job.ctx.plan !== undefined) {
+      const known = new Set([...omitted, ...job.ctx.skipped].map(item => item.path));
+      job.ctx.plan.batches.forEach((planned, index) => {
+        const batch = job.ctx.batches[index];
+        if (batch?.imported) return;
+        const paths = batch?.pendingPaths ?? planned.uploads.flatMap(upload => upload.files.map(file => file.relPath));
+        for (const path of paths) if (!known.has(path)) {
+          omitted.push({ path, reason: job.errorCode ?? "pending" });
+          known.add(path);
+        }
+      });
+    }
+    if (job.errorPhase === "build") {
+      for (const path of new Set(job.ctx.batches.flatMap(batch => batch.includedPaths ?? []))) omitted.push({ path, reason: "build_failed" });
+    }
+  }
   const view: JobView = {
     jobId: job.jobId, name: job.name, sourceKind: job.sourceKind, state: job.state,
     percent: finished ? PERCENT_CAP : Math.min(PERCENT_CAP, job.percent),
     phases: phasesOf(job), kbId: job.kbId, kbRef: job.kbId,
     error: job.state === "failed" && job.errorCode !== null ? { code: job.errorCode, phase: job.errorPhase ?? "" } : null,
-    report: finished ? { included: job.ctx.included, omitted: job.ctx.omitted, skipped: job.ctx.skipped } : null,
+    // A failed job reports too: without the skipped/omitted list the failure has no visible cause.
+    report: finished || job.state === "failed" ? { included: job.ctx.included, omitted, skipped: job.ctx.skipped } : null,
     agentIds: job.agentIds, boundAgentIds: job.boundAgentIds, createdAt: job.createdAt, updatedAt: job.updatedAt,
   };
   if (job.stalled && job.state === "building") view.stalled = true;

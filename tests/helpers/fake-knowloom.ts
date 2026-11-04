@@ -14,7 +14,8 @@ const MiB = 1024 * 1024;
 interface Upload { upload_id: string; command_id: string; filename: string; size_bytes: number; sha256: string; offset: number; data: Buffer }
 interface Entry { entry_id: string; upload_id: string; archive_path: string | null; filename: string; outcome: string; reason: string | null; size_bytes: number; sha256: string | null }
 interface Stage { stage_id: string; kb_id: string; state: string; uploads: Upload[]; entries: Entry[]; omissions_digest: string | null; import_receipt: any; import_command?: string; import_revision?: number }
-interface Kb { kb_id: string; name: string; revision: number; eligibility_generation: number; stages: string[]; docs: Map<string, { document_id: string; version_id: string; archive_path: string | null }>; publication: { publication_revision: number; candidate_id: string | null }; candidates: any[] }
+interface Doc { document_id: string; version_id: string; archive_path: string | null; filename: string; source_id: string; revoked: boolean }
+interface Kb { kb_id: string; name: string; revision: number; eligibility_generation: number; stages: string[]; docs: Map<string, Doc>; publication: { publication_revision: number; candidate_id: string | null }; candidates: any[] }
 interface Build { job_id: string; kb_id: string; command_id: string; input_revision: number; generation: number; ticks: number; state: string; cancelled: boolean; events: number }
 
 export type Fault = { match: RegExp; method?: string; status?: number; /** apply the effect, then fail the response */ after?: boolean; times?: number; drop?: boolean };
@@ -25,9 +26,11 @@ export function startFakeKnowLoom(accountIds: string[]) {
   const kbCommands = new Map<string, string>();
   const stageCommands = new Map<string, string>();
   const builds = new Map<string, Build>();
+  /** command id per revoked document, so a resent revoke is a replay instead of a second revision bump. */
+  const revokeCommands = new Map<string, true>();
   const calls: Array<{ method: string; path: string; body: any }> = [];
   const faults: Fault[] = [];
-  const state = { buildTicks: 4, buildFails: false, descriptorCalls: 0, rejectTokenOnce: false, freezeBuild: false, supervisorDown: false, maxStageUploadBytes: 0 };
+  const state = { buildTicks: 4, buildFails: false, descriptorCalls: 0, rejectTokenOnce: false, freezeBuild: false, supervisorDown: false, maxStageUploadBytes: 0, invalidReceiptPath: "", missingReceiptPath: "", acceptMarkdown: false, candidateOmissions: null as null | ((docs: Doc[]) => any[]) };
   const cleanup = mkdtempSync(join(tmpdir(), "fake-knowloom-"));
 
   const json = (status: number, body: unknown) => Response.json(body, { status });
@@ -59,7 +62,7 @@ export function startFakeKnowLoom(accountIds: string[]) {
           if (expanded > 64 * MiB) throw new Error("too_large");
           const filename = info.name.split("/").pop()!;
           const ext = filename.includes(".") ? filename.slice(filename.lastIndexOf(".")).toLowerCase() : "";
-          const ok = SUPPORTED.has(ext) && !info.name.split("/").some(part => part.startsWith("."));
+          const ok = (SUPPORTED.has(ext) || (state.acceptMarkdown && ext === ".markdown")) && !info.name.split("/").some(part => part.startsWith("."));
           entries.push({ entry_id: randomUUID(), upload_id: upload.upload_id, archive_path: info.name, filename, outcome: ok ? "accepted" : "unsupported", reason: ok ? null : `unsupported format: ${ext.slice(1)}`, size_bytes: info.size, sha256: ok ? "0".repeat(64) : null });
         }
       } else {
@@ -143,13 +146,13 @@ export function startFakeKnowLoom(accountIds: string[]) {
         stage.import_command = body.command_id;
       }
       const documents = stage.entries.filter(entry => entry.outcome === "accepted").map(entry => {
-        const document = { entry_id: entry.entry_id, upload_id: entry.upload_id, archive_path: entry.archive_path, filename: entry.filename, document_id: randomUUID(), version_id: randomUUID(), source_id: randomUUID() };
+        const document: Doc = { entry_id: entry.entry_id, upload_id: entry.upload_id, archive_path: entry.archive_path, filename: entry.filename, document_id: randomUUID(), version_id: randomUUID(), source_id: randomUUID(), revoked: false } as Doc;
         kb.docs.set(document.document_id, document);
         return document;
       });
       kb.revision += 1;
       stage.state = "imported";
-      stage.import_receipt = { stage_id: stage.stage_id, kb_id: kb.kb_id, command_id: body.command_id, revision: kb.revision, eligibility_generation: kb.eligibility_generation, documents, omissions_digest: stage.omissions_digest };
+      stage.import_receipt = { stage_id: stage.stage_id, kb_id: kb.kb_id, command_id: body.command_id, revision: kb.revision, eligibility_generation: kb.eligibility_generation, documents: documents.filter(doc => doc.archive_path !== state.missingReceiptPath).map(doc => doc.archive_path === state.invalidReceiptPath ? { ...doc, version_id: null } : doc), omissions_digest: stage.omissions_digest };
       return json(200, stage.import_receipt);
     }
     if ((m = /^\/kbs\/(kb_[0-9a-f]{32})\/builds$/u.exec(path))) {
@@ -178,6 +181,25 @@ export function startFakeKnowLoom(accountIds: string[]) {
       build.cancelled = true; build.state = "cancelled";
       return json(200, { job: jobView(build) });
     }
+    if ((m = /^\/kbs\/(kb_[0-9a-f]{32})\/documents$/u.exec(path)) && method === "GET") {
+      const kb = kbs.get(m[1]!); if (!kb) return err(404);
+      return json(200, { documents: [...kb.docs.values()].filter(doc => !doc.revoked).map(docView) });
+    }
+    if ((m = /^\/kbs\/(kb_[0-9a-f]{32})\/documents\/([0-9a-f-]{36})$/u.exec(path)) && method === "GET") {
+      const kb = kbs.get(m[1]!); const doc = kb?.docs.get(m[2]!);
+      return kb !== undefined && doc !== undefined ? json(200, docView(doc)) : err(404);
+    }
+    if ((m = /^\/kbs\/(kb_[0-9a-f]{32})\/documents\/([0-9a-f-]{36})\/revoke$/u.exec(path)) && method === "POST") {
+      const kb = kbs.get(m[1]!); if (!kb) return err(404);
+      const doc = kb.docs.get(m[2]!); if (!doc) return err(404);
+      const key = `${m[2]}:${String(body.command_id)}`;
+      if (revokeCommands.get(key) === true) return json(200, docView(doc));
+      if (doc.revoked || kb.revision !== body.expected_revision) return err(409);
+      doc.revoked = true;
+      kb.revision += 1;
+      revokeCommands.set(key, true);
+      return json(200, docView(doc));
+    }
     if ((m = /^\/kbs\/(kb_[0-9a-f]{32})\/candidates$/u.exec(path))) { const kb = kbs.get(m[1]!); return kb ? json(200, { candidates: [...kb.candidates].reverse() }) : err(404); }
     if ((m = /^\/kbs\/(kb_[0-9a-f]{32})\/publication$/u.exec(path))) { const kb = kbs.get(m[1]!); return kb ? json(200, { kb_id: kb.kb_id, ...kb.publication }) : err(404); }
     if ((m = /^\/kbs\/(kb_[0-9a-f]{32})\/activate$/u.exec(path))) {
@@ -194,6 +216,7 @@ export function startFakeKnowLoom(accountIds: string[]) {
   }
 
   const kbView = (kb: Kb) => ({ kb_id: kb.kb_id, name: kb.name, recipe: "minimal_fts", created_at: "t", revision: kb.revision, eligibility_generation: kb.eligibility_generation });
+  const docView = (doc: Doc) => ({ document_id: doc.document_id, version: { version_id: doc.version_id, filename: doc.filename, size_bytes: 1, sha256: "0".repeat(64) }, source_ids: [doc.source_id], eligible: true, revoked: doc.revoked });
   const uploadView = ({ data: _data, ...rest }: Upload) => rest;
   function jobView(build: Build) {
     const total = state.buildTicks;
@@ -209,7 +232,7 @@ export function startFakeKnowLoom(accountIds: string[]) {
       const kb = kbs.get(build.kb_id)!;
       if (state.buildFails) { build.state = "failed"; return; }
       build.state = "succeeded";
-      const omissions = [...stages.values()].filter(stage => stage.kb_id === kb.kb_id).length > 99 ? [] : [];
+      const omissions = state.candidateOmissions?.([...kb.docs.values()]) ?? [];
       kb.candidates.push({ candidate_id: randomUUID(), command_id: build.command_id, kb_id: kb.kb_id, input_revision: build.input_revision, eligibility_generation: build.generation, status: "ready", document_ids: [...kb.docs.keys()], omissions, omissions_digest: null });
     }
   }

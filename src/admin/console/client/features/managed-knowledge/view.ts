@@ -587,36 +587,43 @@ export function createManagedKnowledgePage(ctx: ManagedKnowledgeContext, options
     box.append(el("h2", "", row.name), meta);
     return box;
   }
-  function dingtalkEntry(): HTMLElement {
-    const box = el("section", "vk-entry");
-    box.append(el("h3", "", "从钉钉文档开始"), note("在「新建知识库」向导第一步粘贴钉钉文档、文件夹或知识库链接，可一次填多行。已有知识库暂不支持直接追加钉钉文档。"), button("从钉钉文档新建知识库", () => { if (current() && !locked()) openWizard(); }, "button primary"));
+  function dingtalkEntry(row: LibraryRow): HTMLElement {
+    const box = el("section", "vk-entry"), kbId = row.kbId;
+    if (kbId === undefined) return box;
+    box.append(el("h3", "", "追加文档"), note("粘贴钉钉文档、文件夹或知识库链接（可一次填多行），或直接上传本地文件。同名文档会先撤销旧版本再导入新内容；内容没有变化的文档自动跳过。"), button("追加钉钉文档", () => { if (current() && !locked()) openWizard({ kbId, name: row.name }); }, "button primary"));
     return box;
   }
-  function canDeleteEmpty(): boolean {
+  function isEmptyKb(): boolean {
     return !!kb && kb.revision === 0 && docs?.length === 0 && jobs?.length === 0 && candidates?.length === 0 && publication?.candidate_id === null && !stage;
   }
+  function canDelete(): boolean {
+    return !!kb && has("kb.delete");
+  }
   function deleteSection(row: LibraryRow): HTMLElement {
-    const box = el("section", "vk-danger"), ready = canDeleteEmpty();
-    box.append(el("h3", "", "删除知识库"), note(ready ? "仅空知识库可删除；删除后无法恢复。" : "当前知识库已有文档、暂存、构建或发布记录，暂不支持删除。"));
+    const box = el("section", "vk-danger"), ready = canDelete();
+    box.append(el("h3", "", "删除知识库"), note(isEmptyKb() ? "仅空知识库可删除；删除后无法恢复。" : "该知识库已有文档、版本或构建记录；删除会一并清理这些内容且无法恢复。"));
     if (!has("kb.delete")) box.append(note("当前服务端版本尚未提供删除能力，请先升级服务。"));
     box.append(action("删除知识库", () => { void removeKb(row); }, locked() || !ready, "kb.delete"));
     return box;
   }
   async function removeKb(row: LibraryRow): Promise<void> {
     const id = row.kbId;
-    if (!id || id !== selected || !kb || locked() || !canDeleteEmpty()) return;
-    const name = row.name;
+    if (!id || id !== selected || !kb || locked() || !has("kb.delete")) return;
+    const name = row.name, empty = isEmptyKb();
     await mutate("删除知识库", P + "/kbs/" + encodeURIComponent(id), { command_id: commandId() }, raw => {
       const r = raw as { kb_id?: unknown } | null;
       if (!r || r.kb_id !== id) throw invalid();
     }, {
       method: "DELETE",
-      description: "空知识库「" + name + "」将被永久删除，无法恢复；引用它的 Agent 会失去该知识库",
+      description: empty
+        ? "空知识库「" + name + "」将被永久删除，无法恢复；引用它的 Agent 会失去该知识库"
+        : "知识库「" + name + "」及其全部文档、版本与构建产物将被永久删除，无法恢复；引用它的 Agent 会失去该知识库",
       after: async () => {
         kbs = (kbs ?? []).filter(item => item.kb_id !== id);
         rowId = null; selected = ""; kb = null; resetScope(); clear(stepsBody);
-        paintRows(); paintPane(); message.textContent = "已删除知识库「" + name + "」。";
+        paintRows(); paintPane();
         await refresh();
+        if (current()) message.textContent = "已删除知识库「" + name + "」。";
       },
     });
   }
@@ -645,7 +652,7 @@ export function createManagedKnowledgePage(ctx: ManagedKnowledgeContext, options
     const row = rowList.find(r => r.id === rowId) ?? null;
     placeholder.hidden = row !== null; managedPane.hidden = row?.kind !== "kb"; otherPane.hidden = row === null || row.kind === "kb";
     if (!row) return;
-    if (row.kind === "kb") headHost.replaceChildren(head(row), dingtalkEntry(), usedSection(row), deleteSection(row)); else renderOther(row);
+    if (row.kind === "kb") headHost.replaceChildren(head(row), dingtalkEntry(row), usedSection(row), deleteSection(row)); else renderOther(row);
   }
   /** The step the data says we are at; clicking a step only changes what is shown, never the progress. */
   function autoStep(): number {
@@ -682,9 +689,9 @@ export function createManagedKnowledgePage(ctx: ManagedKnowledgeContext, options
     paintRows(); if (job.state === "succeeded") void loadKBsQuietly();
   }
   async function loadKBsQuietly() { if (!current() || busy || uploading) return; try { const rows = parseKBs(await ctx.request(P + "/kbs")); if (current()) { kbs = rows; paintRows(); paintPane(); } } catch { /* the next refresh reports it */ } }
-  function openWizard() {
+  function openWizard(target?: { kbId: string; name: string }) {
     if (!current() || wizard || jobPanel) return;
-    wizard = openCreateWizard(wizardDeps());
+    wizard = openCreateWizard({ ...wizardDeps(), ...(target === undefined ? {} : { target }) });
   }
   function openJob(jobId: string) {
     const job = createJobs.find(j => j.jobId === jobId);

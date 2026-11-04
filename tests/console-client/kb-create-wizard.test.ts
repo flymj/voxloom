@@ -163,6 +163,20 @@ describe("wizard", () => {
     h.dispose();
   });
 
+  test("a KB detail appends DingTalk documents into that base instead of creating a new one", async () => {
+    const { h, s } = await setup();
+    h.page.node.querySelectorAll("tr").find((r: any) => r.dataset.rowId === "kb:" + kbId).click(); await flush();
+    expect(text(h)).not.toContain("已有知识库暂不支持直接追加钉钉文档");
+    h.button("追加钉钉文档").click(); await flush();
+    expect(text(h)).toContain("追加文档到");
+    expect(body(h).querySelector("#managed-create-name")).toBeNull();
+    h.input("kb-create-links", "https://alidocs.dingtalk.com/i/nodes/abc"); h.button("解析").click(); await flush();
+    h.button("追加").click(); await flush();
+    expect(s.created).toMatchObject({ name: "Existing KB", agentIds: [], targetKbId: kbId });
+    expect(s.created.source).toMatchObject({ kind: "dingtalk", links: ["https://alidocs.dingtalk.com/i/nodes/abc"] });
+    h.dispose();
+  });
+
   test("upload tab greys unsupported and hidden files, shows totals and defaults the name", async () => {
     const { h, s } = await setup();
     h.button("新建知识库").click(); await flush();
@@ -342,6 +356,21 @@ describe("progress", () => {
     h.button("取消创建").click();
     await until(() => writes(h).some((c: any) => c.path.endsWith("/cancel")), "cancel");
     await until(() => text(h).includes("任务已取消"), "cancelled view");
+    h.dispose();
+  });
+
+  test("a failed job still shows what did not land: the skip list, its reason and the permission hint", async () => {
+    const srv = server();
+    srv.s.script = [view({ state: "failed", percent: 30, error: { code: "nothing_to_import", phase: "collect" },
+      report: { included: 0, omitted: [], skipped: [{ path: "PPU 运维工具使用指导书", reason: "no_permission" }] },
+      phases: phases({ collect: { state: "failed", done: 1, total: 1, skipped: 1 } }) })];
+    const { h } = await started(srv);
+    await until(() => body(h).querySelector(".vk-fail") !== null, "failure");
+    expect(text(h)).toContain("创建失败：读取钉钉文档阶段，没有可收录的文档");
+    expect(text(h)).toContain("跳过 1 项");
+    expect(text(h)).toContain("未收录 1 项");
+    expect(text(h)).toContain("PPU 运维工具使用指导书 · 无权限");
+    expect(text(h)).toContain("1 项因无权限被跳过");
     h.dispose();
   });
 

@@ -162,7 +162,8 @@ export function mountProgress(deps: ProgressDeps, initial: JobView): ProgressHan
     for (const phase of job.phases) {
       if (phase.state === "skipped") continue;
       if (job.state === "awaiting_upload" && phase.key === "upload") continue;
-      add(phase.state, phaseName(phase.key, phase.label), formatCount(phase));
+      const extra = phase.skipped ? "跳过 " + phase.skipped + " 项" : "";
+      add(phase.state, phaseName(phase.key, phase.label), [formatCount(phase), extra].filter(Boolean).join(" · "));
     }
     if (job.agentIds.length > 0) {
       const done = job.boundAgentIds.length, all = unboundAgents(job).length === 0;
@@ -170,12 +171,19 @@ export function mountProgress(deps: ProgressDeps, initial: JobView): ProgressHan
     }
     return rows;
   }
+  /** Succeeded and failed both report what did not land: a failed job without its skip list hides its own cause. */
   function report(): HTMLElement | null {
-    if (job.state !== "succeeded" || !job.report) return null;
-    const box = el("section", "vk-report"), skipped = [...job.report.omitted, ...job.report.skipped];
-    box.append(el("p", "vk-report-line", "已收录 " + job.report.included + " 篇，未收录 " + skipped.length + " 项"));
+    const rep = job.report, failed = job.state === "failed";
+    if (rep === null || (!failed && job.state !== "succeeded")) return null;
+    const skipped = [...rep.omitted, ...rep.skipped];
+    const box = el("section", failed ? "vk-report vk-report-failed" : "vk-report");
+    box.append(el("p", "vk-report-line", failed ? "未收录 " + skipped.length + " 项" : "已收录 " + rep.included + " 篇，未收录 " + skipped.length + " 项"));
+    const denied = skipped.filter(row => row.reason === "no_permission").length;
+    if (denied > 0) box.append(note(denied + " 项因无权限被跳过：请在钉钉里把文档（或所在空间）授权给当前登录账号后重试。"));
     if (skipped.length > 0) {
-      const details = el("details", "vk-report-list"); details.append(el("summary", "", "查看未收录的项"));
+      const details = el("details", "vk-report-list");
+      if (failed) details.setAttribute("open", ""); // a failure shows its reasons without a second click
+      details.append(el("summary", "", failed ? "查看未收录的项与原因" : "查看未收录的项"));
       const list = el("ul"); for (const row of skipped) list.append(el("li", "", row.path + (row.reason ? " · " + reasonText(row.reason) : ""))); details.append(list); box.append(details);
     }
     return box;

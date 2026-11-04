@@ -29,7 +29,7 @@ export interface Fixture {
   service: KbCreateService;
   /** Creates a service sharing this root and fake; the worker is disabled when `manual` (runs are driven by the test). */
   makeService(extra?: Partial<KbCreateOptions>, manual?: boolean): KbCreateService;
-  uploadJob(files: Array<{ relPath: string; data: Uint8Array | number }>, name?: string): string;
+  uploadJob(files: Array<{ relPath: string; data: Uint8Array | number }>, name?: string, targetKbId?: string): string;
   waitFor(jobId: string, states?: string[], ms?: number): Promise<any>;
   close(): Promise<void>;
 }
@@ -53,9 +53,9 @@ export function fixture(options: { manual?: boolean; service?: Partial<KbCreateO
   const service = makeService({}, options.manual);
   const self: Fixture = {
     root, accountId, fake, service, makeService,
-    uploadJob(files, name = "测试 KB") {
+    uploadJob(files, name = "测试 KB", targetKbId?: string) {
       const entries = files.map(file => ({ relPath: file.relPath, data: typeof file.data === "number" ? new Uint8Array(file.data).fill(65) : file.data }));
-      const view = service.create(accountId, { name, source: { kind: "upload", files: entries.map(entry => ({ relPath: entry.relPath, size: entry.data.length })) } });
+      const view = service.create(accountId, { name, targetKbId, source: { kind: "upload", files: entries.map(entry => ({ relPath: entry.relPath, size: entry.data.length })) } });
       for (const file of view.files!) {
         const entry = entries.find(item => item.relPath === file.relPath)!;
         for (let offset = 0; offset < entry.data.length; offset += 1 << 20) {

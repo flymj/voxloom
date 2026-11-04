@@ -455,6 +455,21 @@ test("an empty knowledge base can be deleted only after explicit confirmation", 
   h.dispose();
 });
 
+test("a non-empty knowledge base can be deleted after a cascade warning", async () => {
+  const f = fixture(); f.setRevision(1);
+  const h = await setup(f.handler); await h.page.refresh(); await choose(h);
+  expect(pane(h).textContent).toContain("删除会一并清理");
+  h.button("删除知识库").click(); await flush();
+  expect(h.document.body.textContent).toContain("全部文档、版本与构建产物将被永久删除");
+  expect(writes(h).filter(c => c.options?.method === "DELETE")).toHaveLength(0);
+  h.button("确认操作").click(); await flush();
+  const call = writes(h).find(c => c.options?.method === "DELETE");
+  expect(call?.path).toBe(P + "/kbs/" + kbId);
+  expect(rowOf(h, "kb:" + kbId)).toBeFalsy();
+  expect(h.page.node.textContent).toContain("已删除知识库「Personal handbook」。");
+  h.dispose();
+});
+
 test("add drawer: address and write-only token, tested before it closes; the token is never rendered", async () => {
   const h = await sourcesSetup();
   h.button("接入 KnowLoom 来源").click(); await flush();
