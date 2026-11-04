@@ -15,6 +15,9 @@ import {
   McpToolError, ok, optionalBoolean, optionalString, parseAgentRef, requireRevision, requireString, toolError, type ControlPrincipal, type ToolOutcome,
 } from "./catalog.ts";
 import type { ControlProposal } from "./execute.ts";
+import { mapAgentExportError } from "./agent-export-tools.ts";
+import type { AgentExportState } from "../agents/agent-export-store.ts";
+import type { AgentExportView, AgentImportResult } from "../agents/agent-export.ts";
 
 export interface DefaultModelSelection { providerId: string; model: string }
 export type DefaultModelResult = { ok: true } | { ok: false; code: string; message: string };
@@ -36,6 +39,14 @@ export interface PlatformPort {
   defaultModel(): DefaultModelSelection | null;
   /** Sets (or clears with null) the platform default model under the provisions lock. */
   setDefaultModel(selection: DefaultModelSelection | null): Promise<DefaultModelResult>;
+  /** Agent exports accounts handed to the platform (E1). Absent where the deployment has no export service. */
+  agentExports?: {
+    list(state?: AgentExportState): AgentExportView[];
+    get(exportId: string): AgentExportView | null;
+    platformModels(): string[];
+    import(exportId: string, input: { modelId?: string; displayName?: string }): AgentImportResult;
+    reject(exportId: string, reason?: string): Promise<AgentExportView>;
+  };
 }
 
 export const OPERATOR_REQUIRED_MESSAGE = "This operation needs an operator account.";
@@ -309,12 +320,42 @@ export async function executeOperatorTool(
         const settings = platform.writeSettings({ operatorAccounts: accountIds });
         return ok({ operatorAccounts: settings.operatorAccounts });
       }
+      case "list_submitted_agent_exports": {
+        if (platform.agentExports === undefined) return toolError("unavailable", "Agent export is unavailable in this deployment.");
+        const state = args.state;
+        if (state !== undefined && state !== "submitted" && state !== "imported" && state !== "withdrawn" && state !== "rejected") bad("state must be submitted, imported, withdrawn or rejected.");
+        return ok({ exports: platform.agentExports.list(state as AgentExportState | undefined) });
+      }
+      case "import_agent_export": {
+        if (platform.agentExports === undefined) return toolError("unavailable", "Agent export is unavailable in this deployment.");
+        const exportId = requireString(args.exportId, "exportId", 1, 64);
+        const modelId = optionalString(args.modelId, "modelId", 1, 200);
+        const displayName = optionalString(args.displayName, "displayName", 1, 120);
+        const found = platform.agentExports.get(exportId);
+        if (found === null) return toolError("not_found", "Agent export not found.");
+        if (!confirmed) {
+          const items: ControlProposal["items"] = [
+            { key: "agent", label: `平台 Agent`, before: "无", after: displayName ?? found.displayName },
+            ...found.skills.map(skill => ({ key: `skill:${skill.name}`, label: `技能 ${skill.name}`, before: "无", after: "启用" })),
+            ...found.mcp.map(server => ({ key: `mcp:${server.serverId}`, label: `MCP 服务 ${server.serverId}`, before: "无", after: server.credentialState === "credential_missing" ? "缺凭据" : "无需凭据" })),
+            ...found.knowledge.map(entry => ({ key: `kb:${entry.ref}`, label: `知识库 ${entry.kbId}`, before: "无", after: "只读检索" })),
+          ];
+          return proposal(name, args, `导入账号 ${found.ownerName ?? found.ownerAccountId} 导出的 Agent ${found.displayName} 为平台 Agent`, items);
+        }
+        return ok(platform.agentExports.import(exportId, { ...(modelId === undefined ? {} : { modelId }), ...(displayName === undefined ? {} : { displayName }) }));
+      }
+      case "reject_agent_export": {
+        if (platform.agentExports === undefined) return toolError("unavailable", "Agent export is unavailable in this deployment.");
+        const exportId = requireString(args.exportId, "exportId", 1, 64);
+        const reason = optionalString(args.reason, "reason", 0, 1000);
+        return ok({ export: await platform.agentExports.reject(exportId, reason) });
+      }
       default:
         return toolError("unknown_tool", `Unknown tool: ${name}`);
     }
   } catch (error) {
     if (error instanceof McpToolError) return toolError(error.code, error.message);
-    const mapped = mapPlatformError(error);
+    const mapped = mapPlatformError(error) ?? mapAgentExportError(error);
     if (mapped !== null) return mapped;
     throw error;
   }

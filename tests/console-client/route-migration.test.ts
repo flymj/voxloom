@@ -283,7 +283,7 @@ describe("navigation convergence", () => {
     expect(h.root.querySelectorAll("button").some(node => node.textContent === "我的账号")).toBe(false);
     expect(h.root.querySelectorAll("nav").some(node => node.getAttribute("aria-label") === "平台管理")).toBe(false);
     const found: string[] = [];
-    for (const [label, views] of [["用户与授权", [["帐号", "access/accounts", "accessAccounts"], ["用户组", "access/groups", "accessGroups"], ["平台 Agent", "access/agents", "accessAgents"], ["协作团队", "teams", "teams"]]],
+    for (const [label, views] of [["用户与授权", [["帐号", "access/accounts", "accessAccounts"], ["用户组", "access/groups", "accessGroups"], ["平台 Agent", "access/agents", "accessAgents"], ["Agent 导入", "access/agent-imports", "agentImports"], ["协作团队", "teams", "teams"]]],
       ["运行与健康", [["需要处理", "health", "healthExceptions"], ["任务看板", "health/boards", "healthBoards"], ["运行记录", "health/runs", "healthRuns"], ["诊断", "health/diagnostics", "healthDiagnostics"], ["定时任务", "health/schedules", "healthSchedules"], ["主动广播", "health/announcements", "healthAnnouncements"]]],
       ["供给", [["平台供给", "supply", "provisions"], ["知识库", "supply/knowledge", "platformKnowledge"], ["MCP 服务", "supply/mcp", "platformMcp"], ["Skill 库", "supply/skill-library", "skillLibrary"], ["执行机器", "supply/machines", "targets"]]],
       ["群接入", [["会话管理", "rooms", "installations"], ["帐号接入概览", "rooms/inbox", "rooms"], ["入站连接", "rooms/connections", "connections"], ["推送机器人", "rooms/robots", "robots"]]]] as const) {
@@ -299,7 +299,7 @@ describe("navigation convergence", () => {
     }
     h.button("平台设置").click(); await tick(); expect(h.location.hash).toBe("#config"); expect(mounted(h)).toEqual(["settings"]); found.push("settings");
     expect(h.root.querySelectorAll("nav").some(node => node.getAttribute("aria-label") === "平台设置视图")).toBe(false);
-    expect(new Set(found).size).toBe(found.length); expect(found.length).toBe(20);
+    expect(new Set(found).size).toBe(found.length); expect(found.length).toBe(21);
   });
 
   test.each(["#unknown?token=private-fixture", "#resources/unknown", "#tasks/OVERVIEW", "#agents/%2f/edit", "#agents/%5c/edit", "#agents/%00/edit", "#agents/%2e%2e/edit", "#agents/%zz/edit", "#agents?selected=ok&token=private-fixture", "#runs?token=private-fixture", "#account/extra"])("invalid %s never falls back or reflects URL input", async hash => {

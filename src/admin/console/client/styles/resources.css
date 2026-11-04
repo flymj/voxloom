@@ -22,3 +22,9 @@
 .personal-memory-page .pm-excerpt { margin: 4px 0; overflow-wrap: anywhere; }
 .personal-memory-page .pm-entry-actions { display: flex; gap: var(--space-2, 8px); align-items: center; flex-wrap: wrap; margin-top: 6px; }
 .personal-memory-page .pm-warn { color: var(--danger, #b42318); font-size: 12px; }
+
+/* E1: Agent export panel and import page */
+.export-panel .panel { margin: 12px 0; }
+.export-panel textarea { width: 100%; box-sizing: border-box; }
+.export-list { margin: 6px 0; padding-left: 18px; }
+.export-list li { margin: 4px 0; overflow-wrap: anywhere; }

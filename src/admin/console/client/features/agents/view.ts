@@ -43,6 +43,8 @@ export interface AgentEditorActions {
   /** 试一试: home with this Agent preselected. Without it the button is disabled with a tooltip. */
   tryIt?(): void;
   openAssistant?(): void;
+  /** 导出给 operator (participants only): opens the export drawer for the saved Agent. */
+  exportToOperator?(): void;
   /** 历史 dropdown node owned by the host. */
   history?: HTMLElement;
   /** Enabled state of the saved Agent and the toggle; the confirmation lives in the host. */
@@ -65,8 +67,9 @@ export function createAgentEditor(initial: EditorView<AgentDraft>, catalog: Mode
   const tools = el("div", "buttons va-tools"); const saveState = status();
   const tryButton = button("试一试", () => actions.tryIt?.());
   const assistantButton = button("配置助手", () => actions.openAssistant?.());
+  const exportButton = button("导出给 operator", () => actions.exportToOperator?.());
   const cancel = button("取消修改", actions.reload); const save = button("保存配置", requestSave, "button primary");
-  tools.append(saveState, ...(actions.history ? [actions.history] : []), tryButton, assistantButton, cancel, save); header.append(identity, tools);
+  tools.append(saveState, ...(actions.history ? [actions.history] : []), tryButton, assistantButton, exportButton, cancel, save); header.append(identity, tools);
   const layout = el("div", "va-body"), nav = el("nav", "va-nav"), form = el("form", "editor-form va-scroll vl-scroll");
   nav.setAttribute("aria-label", "配置分类"); form.id = "agent-form";
   // Controller validation spans every section; native validation cannot focus a required control that is scrolled away.
@@ -539,6 +542,8 @@ export function createAgentEditor(initial: EditorView<AgentDraft>, catalog: Mode
     toggleButton.hidden = !actions.toggle || !saved || enabled === null; toggleButton.textContent = enabled ? "停用 Agent" : "启用 Agent";
     backButton.hidden = false;
     assistantButton.hidden = !actions.openAssistant || !saved;
+    exportButton.hidden = !actions.exportToOperator || !saved;
+    exportButton.title = "把当前保存的配置做成快照交给平台 operator（不含凭证）";
     const blocked = !actions.tryIt ? "此入口暂不支持试一试" : !saved ? "先保存配置后再试一试" : enabled === false ? "Agent 已停用，启用后可试一试" : "";
     tryButton.disabled = blocked !== ""; tryButton.title = blocked || "用已保存的配置到首页对话";
   }

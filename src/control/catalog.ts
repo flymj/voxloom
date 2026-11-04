@@ -67,6 +67,7 @@ const skillsProperty = { type: "array", maxItems: 64, items: { type: "object", p
 const dingtalkLinks = { type: "array", minItems: 1, maxItems: 50, items: { type: "string", minLength: 1, maxLength: 2048 } };
 const jobIdProperty = { type: "string", pattern: "^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$" };
 
+const exportIdProperty = { type: "string", pattern: "^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$" };
 const memoryAgentIdProperty = { type: "string", minLength: 1, maxLength: 128, description: "The Agent whose personal memory is addressed; required over MCP, defaults to the current Agent in chat." };
 const memoryScopeProperty = { type: "string", enum: ["agent", "person"], description: "agent (default): this Agent's own memory. person: the account's cross-Agent layer (称呼、语言、时区、角色、团队 — non-sensitive preferences and identity facts about the owner); agentId is then not needed." };
 const memoryIdProperty = { type: "string", minLength: 1, maxLength: 128 };
@@ -186,6 +187,12 @@ const TOOL_SPECS: McpToolSpec[] = [
   { name: "retry_knowledge_job", description: "Retry a failed knowledge job from where it stopped.", inputSchema: { type: "object", properties: { jobId: jobIdProperty }, required: ["jobId"], additionalProperties: false } },
   { name: "list_knowledge_shares", description: "The knowledge bases this account lends to the platform or to a group (read-only retrieval): receiver, KB ids and state. Never returns credentials.", inputSchema: { type: "object", properties: {}, additionalProperties: false } },
   { name: "withdraw_knowledge_share", description: "Withdraw one of this account's knowledge shares. The receiver loses retrieval access immediately and its read token is deleted.", inputSchema: { type: "object", properties: { shareId: { type: "string", minLength: 1, maxLength: 64 } }, required: ["shareId"], additionalProperties: false } },
+  { name: "export_agent_to_operator", description: "Hand a SNAPSHOT of one of this account's local Agents to the platform operator (instructions, service profile, model, thinking effort, limits, skills as archives, MCP server configuration). Credentials, tokens and private model routes are never included: the result lists what the operator will still have to supply in `missing`. Knowledge bases are NOT included unless named in knowledgeKbIds (each must be one of the account's own KBs; naming any needs the owner's confirmation and lends read-only retrieval to the platform). A later change to the Agent is not synced; export again.", inputSchema: { type: "object", properties: {
+    agentId: { type: "string", minLength: 1, maxLength: 128 }, knowledgeKbIds: { type: "array", maxItems: 64, items: { type: "string", minLength: 1, maxLength: 200 } },
+    note: { type: "string", maxLength: 1000 },
+  }, required: ["agentId"], additionalProperties: false } },
+  { name: "list_agent_exports", description: "This account's Agent exports with their state (submitted, imported, withdrawn, rejected), the operator's platform Agent id once imported, and what is still missing. Never returns credentials.", inputSchema: { type: "object", properties: {}, additionalProperties: false } },
+  { name: "withdraw_agent_export", description: "Take back an Agent export the operator has not imported yet; its knowledge share is withdrawn with it.", inputSchema: { type: "object", properties: { exportId: exportIdProperty }, required: ["exportId"], additionalProperties: false } },
   { name: "list_memories", description: "List the entries of this account's personal memory for one Agent (excerpts only); scope person lists the cross-Agent layer. status active (default), pending (awaiting confirmation) or all. In chat agentId defaults to the current Agent.", inputSchema: { type: "object", properties: {
     agentId: memoryAgentIdProperty, scope: memoryScopeProperty, status: { type: "string", enum: ["active", "pending", "all"] }, limit: { type: "integer", minimum: 1, maximum: 500 },
   }, additionalProperties: false } },
@@ -241,6 +248,15 @@ const TOOL_SPECS: McpToolSpec[] = [
   { name: "set_channel_task_permission", description: "Operator only. Allow or forbid one account to start private tasks from chat channels.", inputSchema: { type: "object", properties: {
     userId: operatorIdProperty, allowed: { type: "boolean" },
   }, required: ["userId", "allowed"], additionalProperties: false } },
+  { name: "list_submitted_agent_exports", description: "Operator only. Agent exports accounts handed to the platform (optionally one state), with model/credential/skill gaps (`missing`) and any knowledge refs. Never returns credentials.", inputSchema: { type: "object", properties: {
+    state: { type: "string", enum: ["submitted", "imported", "withdrawn", "rejected"] },
+  }, additionalProperties: false } },
+  { name: "import_agent_export", description: "Operator only. Import a submitted Agent export as a platform Agent: creates the Agent, installs its skills (digest verified), creates missing platform MCP servers (without credentials: authenticate them on the MCP page) and binds the shared knowledge refs. When the source model is private (`model_missing`) pass a platform modelId. Needs the operator's confirmation.", inputSchema: { type: "object", properties: {
+    exportId: exportIdProperty, modelId: { type: "string", minLength: 1, maxLength: 200 }, displayName: { type: "string", minLength: 1, maxLength: 120 },
+  }, required: ["exportId"], additionalProperties: false } },
+  { name: "reject_agent_export", description: "Operator only. Reject a submitted Agent export (its knowledge share is withdrawn). The reason is shown to the owner.", inputSchema: { type: "object", properties: {
+    exportId: exportIdProperty, reason: { type: "string", maxLength: 1000 },
+  }, required: ["exportId"], additionalProperties: false } },
   { name: "list_groups", description: "Operator only. Account groups with member counts.", inputSchema: { type: "object", properties: {}, additionalProperties: false } },
   { name: "create_group", description: "Operator only. Create an empty account group.", inputSchema: { type: "object", properties: {
     name: { type: "string", minLength: 1, maxLength: 80 }, description: { type: "string", maxLength: 200 },
@@ -309,6 +325,7 @@ const DOMAINS: Record<string, ControlDomain> = {
   create_knowledge_base: "knowledge", get_knowledge_job: "knowledge", list_knowledge_jobs: "knowledge",
   cancel_knowledge_job: "knowledge", retry_knowledge_job: "knowledge",
   list_knowledge_shares: "knowledge", withdraw_knowledge_share: "knowledge",
+  export_agent_to_operator: "agents", list_agent_exports: "agents", withdraw_agent_export: "agents",
   list_memories: "knowledge", get_memory: "knowledge", remember: "knowledge", recall_memory: "knowledge", memory_metrics: "knowledge",
   retire_memory: "knowledge", restore_memory: "knowledge", forget_memory: "knowledge",
   list_skill_candidates: "knowledge", promote_skill_candidate: "knowledge",
@@ -321,6 +338,7 @@ const DOMAINS: Record<string, ControlDomain> = {
   update_group: "platform", delete_group: "platform", list_channels: "platform", set_channel_enabled: "platform", set_channel_default_agent: "platform",
   list_installations: "platform", bind_installation: "platform", set_installation_state: "platform", set_installation_mode: "platform",
   get_platform_settings: "platform", set_default_model: "platform", set_operator_accounts: "platform",
+  list_submitted_agent_exports: "platform", import_agent_export: "platform", reject_agent_export: "platform",
 };
 const ANNOTATIONS: Record<string, Pick<ControlToolSpec, "scope" | "effect" | "surfaces">> = {
   server_info: annotation("read", MCP_ONLY),
@@ -337,6 +355,7 @@ const ANNOTATIONS: Record<string, Pick<ControlToolSpec, "scope" | "effect" | "su
   preview_dingtalk_knowledge: annotation("read", BOTH), create_knowledge_base: annotation("write", BOTH), get_knowledge_job: annotation("read", BOTH),
   list_knowledge_jobs: annotation("read", BOTH), cancel_knowledge_job: annotation("write", BOTH), retry_knowledge_job: annotation("write", BOTH),
   list_knowledge_shares: annotation("read", BOTH), withdraw_knowledge_share: annotation("write", BOTH),
+  export_agent_to_operator: annotation("write", BOTH), list_agent_exports: annotation("read", BOTH), withdraw_agent_export: annotation("write", BOTH),
   list_memories: annotation("read", BOTH), get_memory: annotation("read", BOTH), recall_memory: annotation("read", BOTH), memory_metrics: annotation("read", BOTH),
   remember: annotation("write", BOTH), retire_memory: annotation("write", BOTH), restore_memory: annotation("write", BOTH),
   forget_memory: annotation("write", BOTH),
@@ -349,6 +368,7 @@ const ANNOTATIONS: Record<string, Pick<ControlToolSpec, "scope" | "effect" | "su
     ["update_group", "write"], ["delete_group", "write"], ["list_channels", "read"], ["set_channel_enabled", "write"], ["set_channel_default_agent", "write"],
     ["list_installations", "read"], ["bind_installation", "write"], ["set_installation_state", "write"], ["set_installation_mode", "write"],
     ["get_platform_settings", "read"], ["set_default_model", "write"], ["set_operator_accounts", "write"],
+    ["list_submitted_agent_exports", "read"], ["import_agent_export", "write"], ["reject_agent_export", "write"],
   ].map(([name, effect]) => [name, { scope: "operator" as const, effect: effect as ControlToolSpec["effect"], surfaces: BOTH }])),
 };
 
@@ -434,6 +454,7 @@ export const TENANT_AGENT_TOOLS: ReadonlySet<string> = TENANT_TOOLS;
 export const MANAGEMENT_MCP_TOOLS: ReadonlySet<string> = new Set([
   "create_agent", "update_agent", "delete_agent", "publish_agent", "unpublish_agent",
   "add_mcp_server", "remove_mcp_server", "create_knowledge_base", "cancel_knowledge_job", "retry_knowledge_job", "withdraw_knowledge_share",
+  "export_agent_to_operator", "withdraw_agent_export",
   "remember", "retire_memory", "restore_memory", "forget_memory", "promote_skill_candidate",
   "open_conversation", "set_conversation_state", "set_conversation_mode", "connect_account",
   ...OPERATOR_TOOLS,

@@ -201,8 +201,7 @@ test("registry v84 upgrades to v85 and creates knowledge_shares", () => {
   } finally { previous.close(); }
   const upgraded = Registry.open(path);
   cleanups.push(() => upgraded.close());
-  expect(REGISTRY_SCHEMA_VERSION).toBe(85);
-  expect(upgraded.schemaVersion()).toBe(85);
+  expect(upgraded.schemaVersion()).toBe(REGISTRY_SCHEMA_VERSION);
   expect(upgraded.knowledgeShares().listActive()).toEqual([]);
   upgraded.knowledgeShares().create({ shareId: "x", ownerAccountId: "o", kbIds: ["kb"], audience: platform, label: "", now: 1 });
   expect(upgraded.knowledgeShares().get("x")?.state).toBe("active");

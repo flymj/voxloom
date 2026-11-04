@@ -56,6 +56,7 @@ import { TASK_GRANT_TABLES_DDL } from "../ops/task-grant-schema.ts";
 import { RobotSubscriptionStore, ROBOT_SUBSCRIPTION_TABLES_DDL } from "../ops/robot-subscription.ts";
 import { RobotOutboxStore, ROBOT_OUTBOX_TABLES_DDL } from "../ops/robot-outbox.ts";
 import { KNOWLEDGE_SHARE_SCHEMA, KnowledgeShareStore } from "../knowledge/knowledge-share-store.ts";
+import { AGENT_EXPORT_SCHEMA, AgentExportStore } from "../agents/agent-export-store.ts";
 import { ACCOUNT_SCHEMA, AccountStore, upgradeAccountAccessTokensTable, upgradeAppUsersTable } from "../accounts/store.ts";
 import { isBareKbId } from "../knowledge/kb-ref.ts";
 import { isKnowledgeShareItem, knowledgeShareItem, parseSharedMcp, parseStringList, legacyViewOf, mcpShareItem, minShareLevel, parseShareSource, pendingShareItems, pluginShareItem, shareKnowledgeOf, shareLevelRank, shareSourceFromLegacy, type PendingShareItem } from "../share-source.ts";
@@ -89,7 +90,7 @@ function foregroundInstallationId(scope: string): string | null {
   return /^([^:]+):foreground(?::|$)/u.exec(scope)?.[1] ?? null;
 }
 
-export const REGISTRY_SCHEMA_VERSION = 85;
+export const REGISTRY_SCHEMA_VERSION = 86;
 const SCHEMA_VERSION = REGISTRY_SCHEMA_VERSION;
 const ROUTINE_CONTROL_SCHEMA = `
 CREATE TABLE IF NOT EXISTS routine_run_grants(
@@ -244,6 +245,7 @@ ${ADMISSION_SCHEMA}
 
 ${ACCOUNT_SCHEMA}
 ${KNOWLEDGE_SHARE_SCHEMA}
+${AGENT_EXPORT_SCHEMA}
 ${ROUTINE_CONTROL_SCHEMA}
 CREATE TABLE IF NOT EXISTS schema_meta(
   singleton INTEGER PRIMARY KEY CHECK(singleton=1),
@@ -3409,6 +3411,10 @@ export class Registry {
           // K1: knowledge_shares is created by KNOWLEDGE_SHARE_SCHEMA (CREATE TABLE IF NOT EXISTS); no data to move.
           current = 85;
         }
+        if (current === 85) {
+          // E1: agent_exports is created by AGENT_EXPORT_SCHEMA (CREATE TABLE IF NOT EXISTS); no data to move.
+          current = 86;
+        }
         if (current !== stored.version) {
           db.query("UPDATE schema_meta SET version=? WHERE singleton=1").run(current);
         }
@@ -3510,6 +3516,10 @@ export class Registry {
 
   knowledgeShares(): KnowledgeShareStore {
     return new KnowledgeShareStore(this.db);
+  }
+
+  agentExports(): AgentExportStore {
+    return new AgentExportStore(this.db);
   }
 
   /** Internal persistence port for the additive platform and worker chat tables. */
@@ -5834,8 +5844,16 @@ export class Registry {
       const wanted = new Set(items.map((item) => item.item));
       const pending = pendingShareItems(source);
       for (const item of wanted) if (!pending.some((candidate) => candidate.item === item)) throw new ShareItemError("not_pending", item);
+      const knowledge: InstallationSharedKnowledge[] = [];
+      for (const entry of shareKnowledgeOf(source)) {
+        if (entry.shareId !== undefined) { knowledge.push(entry); continue; }
+        const kept = entry.kbIds.filter((kbId) => !wanted.has(knowledgeShareItem(kbId)));
+        for (const kbId of entry.kbIds) if (wanted.has(knowledgeShareItem(kbId))) events.push({ action: "share.declined", detail: { item: knowledgeShareItem(kbId), level: "read", by: actor } });
+        if (kept.length > 0) knowledge.push(kept.length === entry.kbIds.length ? entry : { ...entry, kbIds: kept });
+      }
       const next: InstallationShareSource = {
         ...source,
+        knowledge,
         plugins: source.plugins.map((plugin) => {
           const item = pluginShareItem(plugin.pluginId);
           if (!wanted.has(item)) return plugin;
@@ -5844,16 +5862,8 @@ export class Registry {
         }),
         mcp: source.mcp.map((entry) => ({
           ...entry,
-      const knowledge: InstallationSharedKnowledge[] = [];
-      for (const entry of shareKnowledgeOf(source)) {
-        if (entry.shareId !== undefined) { knowledge.push(entry); continue; }
-        const kept = entry.kbIds.filter((kbId) => !wanted.has(knowledgeShareItem(kbId)));
-        for (const kbId of entry.kbIds) if (wanted.has(knowledgeShareItem(kbId))) events.push({ action: "share.declined", detail: { item: knowledgeShareItem(kbId), level: "read", by: actor } });
-        if (kept.length > 0) knowledge.push(kept.length === entry.kbIds.length ? entry : { ...entry, kbIds: kept });
-      }
           tools: entry.tools.map((tool) => {
             const item = mcpShareItem(entry.serverId, tool.name);
-        knowledge,
             if (!wanted.has(item)) return tool;
             events.push({ action: "share.declined", detail: { item, level: tool.requestedLevel, by: actor } });
             return { ...tool, requestedLevel: tool.confirmedLevel };
@@ -5864,16 +5874,6 @@ export class Registry {
     }).immediate();
   }
 
-  /**
-   * A shared server's fingerprint no longer matches what its confirmations were given for: every confirmed write/high tool falls back to
-   * `read`, its confirmation is dropped and `share.confirmation_invalidated` is audited. Returns the invalidated items (empty = nothing to do).
-   */
-  invalidateShareConfirmations(installationId: string, serverId: string, reason: string): { installation: ConversationInstallation; items: string[] } | null {
-    return this.db.transaction(() => {
-      const current = this.getInstallation(installationId);
-      const source = current?.shareSource ?? null;
-      const entry = source?.mcp.find((item) => item.serverId === serverId);
-      if (current === null || source === null || entry === undefined || !entry.tools.some((tool) => tool.confirmedLevel !== "read")) return null;
   /**
    * K2: the KB owner confirmed pending knowledge items and the K1 share exists (`shareId`, audience = this installation). The named KBs
    * leave their pending entries (the rest stay pending) and become one confirmed entry. Throws `ShareItemError` when an item is not
@@ -5927,6 +5927,16 @@ export class Registry {
     }).immediate();
   }
 
+  /**
+   * A shared server's fingerprint no longer matches what its confirmations were given for: every confirmed write/high tool falls back to
+   * `read`, its confirmation is dropped and `share.confirmation_invalidated` is audited. Returns the invalidated items (empty = nothing to do).
+   */
+  invalidateShareConfirmations(installationId: string, serverId: string, reason: string): { installation: ConversationInstallation; items: string[] } | null {
+    return this.db.transaction(() => {
+      const current = this.getInstallation(installationId);
+      const source = current?.shareSource ?? null;
+      const entry = source?.mcp.find((item) => item.serverId === serverId);
+      if (current === null || source === null || entry === undefined || !entry.tools.some((tool) => tool.confirmedLevel !== "read")) return null;
       const events: Array<{ action: string; detail: Record<string, unknown> }> = [];
       const dropped = new Set<string>();
       const next: InstallationShareSource = {
@@ -5996,6 +6006,7 @@ export class Registry {
           })),
         })),
         confirmations: base?.confirmations ?? [],
+        ...(base?.knowledge === undefined ? {} : { knowledge: base.knowledge }),
       };
       const { installation } = this.#writeShareSource(installationId, input, expectedRevision, options);
       this.audit("installation.shared_mcp", "installation", installationId, {
@@ -6006,7 +6017,6 @@ export class Registry {
       return installation;
     }).immediate();
   }
-        ...(base?.knowledge === undefined ? {} : { knowledge: base.knowledge }),
 
   /** Adapter: the old group-sharing body (mode, source, plugin ids) as a shareSource write; keeps the legacy audit row. */
   setInstallationGroupSharing(

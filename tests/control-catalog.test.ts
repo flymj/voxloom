@@ -48,9 +48,9 @@ test("voxloom_admin carries Agents, models, MCP servers and loops; voxloom_knowl
   const [admin, knowledge] = chatControlNamespaces();
   expect(admin).toMatchObject({ namespace: "voxloom_admin", providerId: "voxloom.admin" });
   expect(knowledge).toMatchObject({ namespace: "voxloom_knowledge", providerId: "voxloom.knowledge" });
-  expect(admin!.tools.map(tool => tool.name).sort()).toEqual(["add_mcp_server", "connect_account", "control_loop", "create_agent", "delete_agent", "get_agent",
-    "list_agent_entries", "list_agents", "list_conversations", "list_loops", "list_mcp_servers", "list_models", "open_conversation", "publish_agent", "remove_mcp_server",
-    "set_conversation_mode", "set_conversation_state", "test_mcp_server", "unpublish_agent", "update_agent"]);
+  expect(admin!.tools.map(tool => tool.name).sort()).toEqual(["add_mcp_server", "connect_account", "control_loop", "create_agent", "delete_agent", "export_agent_to_operator", "get_agent",
+    "list_agent_entries", "list_agent_exports", "list_agents", "list_conversations", "list_loops", "list_mcp_servers", "list_models", "open_conversation", "publish_agent", "remove_mcp_server",
+    "set_conversation_mode", "set_conversation_state", "test_mcp_server", "unpublish_agent", "update_agent", "withdraw_agent_export"]);
   expect(knowledge!.tools.map(tool => tool.name).sort()).toEqual(["cancel_knowledge_job", "create_knowledge_base", "forget_memory", "get_knowledge_job",
     "get_memory", "list_knowledge_bases", "list_knowledge_jobs", "list_knowledge_shares", "list_memories", "list_skill_candidates", "memory_metrics", "preview_dingtalk_knowledge", "promote_skill_candidate", "query_knowledge",
     "recall_memory", "remember", "restore_memory", "retire_memory", "retry_knowledge_job", "withdraw_knowledge_share"]);
@@ -68,11 +68,12 @@ test("tenant tools are the Agent writes plus the four conversation tools, and th
   for (const group of chatControlNamespaces()) expect(group.tools.length).toBeLessThanOrEqual(32);
 });
 
-const OPERATOR_NAMES = ["bind_installation", "create_group", "delete_group", "get_platform_settings", "list_channels", "list_groups", "list_installations", "list_users",
+const OPERATOR_NAMES = ["bind_installation", "create_group", "delete_group", "get_platform_settings", "import_agent_export", "list_channels", "list_groups", "list_installations",
+  "list_submitted_agent_exports", "list_users", "reject_agent_export",
   "set_channel_default_agent", "set_channel_enabled", "set_channel_task_permission", "set_default_model", "set_installation_mode", "set_installation_state",
   "set_operator_accounts", "set_user_enabled", "update_group"];
 
-test("voxloom_operator carries exactly the 17 platform tools, all operator-scope, management-only and surfaced to both", () => {
+test("voxloom_operator carries exactly the platform tools, all operator-scope, management-only and surfaced to both", () => {
   const operator = chatControlNamespaces()[2]!;
   expect(operator).toMatchObject({ namespace: "voxloom_operator", providerId: "voxloom.operator" });
   expect(operator.tools.map(tool => tool.name).sort()).toEqual(OPERATOR_NAMES);
@@ -86,6 +87,6 @@ test("voxloom_operator carries exactly the 17 platform tools, all operator-scope
   }
   expect(chatControlTools().some(tool => OPERATOR_NAMES.includes(tool.name))).toBe(false);
   expect(CONTROL_TOOLS.filter(tool => tool.scope === "operator" && tool.effect === "read").map(tool => tool.name).sort())
-    .toEqual(["get_platform_settings", "list_channels", "list_groups", "list_installations", "list_users"]);
+    .toEqual(["get_platform_settings", "list_channels", "list_groups", "list_installations", "list_submitted_agent_exports", "list_users"]);
   expect(MCP_TOOLS.some(tool => tool.name === "list_users")).toBe(true);
 });

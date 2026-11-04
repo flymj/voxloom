@@ -5,6 +5,7 @@ import { createAccessKeys } from "./access-keys.ts";
 import { scrub } from "./metadata.ts";
 import { createDingtalkIdentities, type AccountInfo } from "./dingtalk-identities.ts";
 import { createAccountOrigin } from "./account-origin.ts";
+import { createMyExportsSection } from "../agents/my-exports.ts";
 
 /** 我的账号 (spec §6.6): identity line, 访问 Key and one 钉钉身份 row. Personal integrations (QCA / Exa / Brave) live in 设置. */
 export function createPersonalAccountPage(ctx: FeatureContext): FeaturePage {
@@ -36,12 +37,13 @@ export function createPersonalAccountPage(ctx: FeatureContext): FeaturePage {
   }
   mountBinding();
   node.append(shell.el, message, identityPanel);
-  if (!operator) node.append(origin.node, keys.node, bindingBox, twinEntry);
+  const exportsSection = createMyExportsSection({ ...ctx, isCurrent: current });
+  if (!operator) node.append(origin.node, keys.node, bindingBox, twinEntry, exportsSection.node);
 
   function dispose() {
     if (disposed) return;
     disposed = true; refreshing = false;
-    dingtalk?.dispose(); dingtalk = undefined; origin.dispose(); keys.dispose(); shell.dispose(); scrub(node);
+    dingtalk?.dispose(); dingtalk = undefined; origin.dispose(); keys.dispose(); exportsSection.dispose(); shell.dispose(); scrub(node);
   }
   function renderIdentity() {
     const user = ctx.session.user, name = operator ? "平台操作者" : user?.displayName || user?.username || "当前账号";
@@ -63,7 +65,7 @@ export function createPersonalAccountPage(ctx: FeatureContext): FeaturePage {
     if (!current() || operator || refreshing || keys.isBusy() || dingtalk?.isBusy()) return;
     refreshing = true;
     mountBinding(); renderIdentity();
-    try { await Promise.allSettled([keys.refresh(), dingtalk?.refresh()]); if (current()) { updatedAt = Date.now(); shell.tick(); } }
+    try { await Promise.allSettled([keys.refresh(), dingtalk?.refresh(), exportsSection.refresh()]); if (current()) { updatedAt = Date.now(); shell.tick(); } }
     finally { refreshing = false; }
   }
   renderIdentity();

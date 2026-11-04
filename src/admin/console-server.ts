@@ -122,6 +122,8 @@ import { createMcpHttpHandler } from "../mcp/servers-http.ts";
 import { CapabilityShares } from "../accounts/capability-shares.ts";
 import { KnowledgeShareService } from "../knowledge/knowledge-shares.ts";
 import { KnowledgeSharesHttp } from "../knowledge/knowledge-shares-http.ts";
+import { AgentExportService } from "../agents/agent-export.ts";
+import { AgentExportsHttp, createAgentExportAdminHandler } from "../agents/agent-export-http.ts";
 import { createShareNotice, staffIdentitiesOf } from "../accounts/share-notice.ts";
 import { installationKnowledgeRefs, pendingShareItems } from "../share-source.ts";
 import { createGrantAdminHandler, GrantAccountHttp, GrantAdminService, skillGrantLevelsAt } from "../grants/http.ts";
@@ -848,6 +850,11 @@ export async function startAdminConsole(options: {
       revoke: (accountId, principal) => revokeKnowLoomTenantToken(accountId, principal),
     },
   });
+  // E1: Agent export to the operator (root only). Owner-selected KBs become a platform-audience KnowledgeShare.
+  const agentExports = options.accountWorker === true || knowledgeShares === null ? null : new AgentExportService({
+    registry, paths: options.paths, knowledgeShares, admin, credentials,
+    platformModelIds: () => Object.keys(buildExecutorModelConfig(options.paths.root).runtimeModels.catalog),
+  });
   const reconcileKnowledgeProvisions = () => {
     if (closed || knowledgeProvisioner === null) return;
     void knowledgeProvisioner.reconcile();
@@ -1040,6 +1047,10 @@ export async function startAdminConsole(options: {
           const tenant = file === null ? null : Registry.openReadOnly(file);
           try { return tenant?.getInstallation(installationId)?.textGuards ?? null; } finally { tenant?.close(); }
         },
+        installationKnowledgeRefs: (installationId, hostAccountId) => {
+          if (hostAccountId !== PLATFORM_OWNER_ACCOUNT_ID) return [];
+          return installationKnowledgeRefs(registry.getInstallation(installationId)?.shareSource ?? null);
+        },
         skillSharing: {
           grants: { forRun: (authority, context, family) => grantStore === null ? [] : new GrantResolver(grantStore, { accountEnabled: id => registry.accounts().getUser(id)?.enabled === true }).forRun(authority, context, family) },
           bindingEpoch: installationId => registry.getInstallation(installationId)?.bindingEpoch ?? null,
@@ -1047,10 +1058,6 @@ export async function startAdminConsole(options: {
             if (request.source.provider !== "dingtalk" && !request.source.schedule) return null;
             const intake = channelLedger?.findKnowledgeIntake(request.source, request.agent);
             if (!intake || intake.conversationKind !== "group" || intake.hostAccountId !== PLATFORM_OWNER_ACCOUNT_ID) return null;
-        installationKnowledgeRefs: (installationId, hostAccountId) => {
-          if (hostAccountId !== PLATFORM_OWNER_ACCOUNT_ID) return [];
-          return installationKnowledgeRefs(registry.getInstallation(installationId)?.shareSource ?? null);
-        },
             const installation = registry.getInstallation(intake.installationId);
             const connection = registry.getConnection(intake.connectionId);
             if (!installation || !installation.enabled || installation.state !== "active" || installation.agentId !== request.agent.agentId
@@ -1367,7 +1374,10 @@ export async function startAdminConsole(options: {
       accountContext.kbCreate = new KbCreateService({ ...(dwsExport === null ? {} : { collector: new DwsDingTalkCollector({ runner: dwsExport }) }), ...options.kbCreate, dataRoot: options.paths.root });
       accountContext.kbCreate.start();
       accountContext.knowledgeShares = new KnowledgeSharesHttp({ auth: accountContext.auth, service: knowledgeShares!, origin });
+      accountContext.agentExports = new AgentExportsHttp({ auth: accountContext.auth, service: agentExports!, origin });
+      accountContext.agentExportAdmin = createAgentExportAdminHandler(agentExports!);
       accountContext.capabilityShares = new CapabilityShares({ auth: accountContext.auth, registry, origin,
+        ...(knowledgeShares === null ? {} : { knowledgeShares }),
         pluginName: pluginId => personalService?.pluginDisplayName(pluginId) ?? null,
         sharedServer: (accountId, serverId) => {
           const tenant = prepareAccountTenant(options.paths, accountId);
@@ -1377,7 +1387,6 @@ export async function startAdminConsole(options: {
           return {
             label: config.label,
             credential: {
-        ...(knowledgeShares === null ? {} : { knowledgeShares }),
               state: view.state,
               bearer: view.bearer === null ? null : { last4: view.bearer.last4, updatedAt: view.bearer.updatedAt },
               headers: view.headers.filter((header) => header.configured).map(({ name, last4, updatedAt }) => ({ name, last4, updatedAt })),
@@ -1498,6 +1507,11 @@ export async function startAdminConsole(options: {
               list: (userId: string) => knowledgeShares.list(userId),
               withdraw: (userId: string, shareId: string) => knowledgeShares.withdraw(userId, shareId),
             } }),
+            ...(principal.anonymous === true || principal.guest === true || agentExports === null ? {} : { agentExports: {
+              list: (userId: string) => agentExports.list(userId),
+              create: (userId: string, input: { agentId: string; knowledgeKbIds?: string[]; note?: string }) => agentExports.create(userId, input),
+              withdraw: (userId: string, exportId: string) => agentExports.withdraw(userId, exportId),
+            } }),
             ...(principal.anonymous === true || principal.guest === true ? {} : { settingsPaths: prepareAccountTenant(options.paths, principal.userId).paths }),
             ...(principal.anonymous === true || principal.guest === true ? {} : { models: () => listTenantModels(options.paths, principal.userId), knowledge: {
               list: async (userId: string) => {
@@ -1531,6 +1545,11 @@ export async function startAdminConsole(options: {
         onGroupMembersChanged: () => accountContext.knowledge?.reconcile(),
         readSettings: () => readSettings(options.paths),
         writeSettings: (patch) => writeSettings(options.paths, patch),
+        ...(agentExports === null ? {} : { agentExports: {
+          list: (state) => agentExports.listSubmitted(state), get: (exportId) => agentExports.get(exportId),
+          platformModels: () => agentExports.platformModels(),
+          import: (exportId, input) => agentExports.import(exportId, input), reject: (exportId, reason) => agentExports.reject(exportId, reason),
+        } }),
         defaultModel: () => readProvisionsRoot(options.paths.root).defaultModel,
         setDefaultModel: async (selection) => {
           const result = await mutateProvisionsRoot(options.paths.root, (current) => {
@@ -1859,6 +1878,9 @@ interface ConsoleAccountContext {
   capabilityShares?: CapabilityShares;
   /** Parent only: the owner API of KnowledgeShares (`/api/auth/v1/knowledge-shares*`). */
   knowledgeShares?: KnowledgeSharesHttp;
+  /** Parent only: the owner API of Agent exports (`/api/auth/v1/agent-exports*`) and the operator API (`/api/admin/v1/agent-exports*`). */
+  agentExports?: AgentExportsHttp;
+  agentExportAdmin?: (request: Request) => Promise<Response | null>;
   /** Parent only: `/api/admin/v1/grants*` (operator) and the signed-in account's own grants / withdraw. */
   grants?: (request: Request) => Promise<Response | null>;
   grantShares?: GrantAccountHttp;
@@ -1910,6 +1932,8 @@ async function handleRequest(
   if (capabilityShares != null) return capabilityShares;
   const knowledgeSharesResponse = await accounts.knowledgeShares?.handle(request);
   if (knowledgeSharesResponse != null) return knowledgeSharesResponse;
+  const agentExportsResponse = await accounts.agentExports?.handle(request);
+  if (agentExportsResponse != null) return agentExportsResponse;
   const grantShares = await accounts.grantShares?.handle(request);
   if (grantShares != null) return grantShares;
   const authentication = await accounts.auth?.handle(request);
@@ -1979,6 +2003,13 @@ async function handleRequest(
     }
     if (accounts.worker && /^\/api\/admin\/v1\/grants(?:\/|$)/u.test(url.pathname)) {
       return jsonResponse(403, { code: "operator_required", message: "Capability grants are managed by the platform operator." });
+    }
+    if (accounts.worker && /^\/api\/admin\/v1\/agent-exports(?:\/|$)/u.test(url.pathname)) {
+      return jsonResponse(403, { code: "operator_required", message: "Agent imports are managed by the platform operator." });
+    }
+    if (accounts.agentExportAdmin !== undefined) {
+      const exportsResponse = await accounts.agentExportAdmin(request);
+      if (exportsResponse !== null) return exportsResponse;
     }
     if (accounts.grants !== undefined) {
       const grantsResponse = await accounts.grants(request);
