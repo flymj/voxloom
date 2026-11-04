@@ -23,6 +23,7 @@ import { writeMcpSession } from "../src/cli/mcp-bridge/session.ts";
 import { runLogin } from "../src/cli/login.ts";
 
 const cleanups: Array<() => void | Promise<void>> = [];
+const gatewayTexts: string[] = [];
 afterEach(async () => { for (const stop of cleanups.splice(0).reverse()) await stop(); });
 
 interface McpReply { status: number; body: any; sessionId?: string }
@@ -90,6 +91,7 @@ async function fixture(options: { kbCreate?: NonNullable<Parameters<typeof start
         return;
       }
       const text = JSON.stringify(request.messages);
+      gatewayTexts.push(text);
       if (text.includes("HOLD")) {
         const signal = (request as { signal?: AbortSignal }).signal;
         while (signal?.aborted !== true) await Bun.sleep(20);
@@ -192,6 +194,10 @@ test("MCP endpoint rejects missing/chat tokens and serves initialize, notificati
   const info = await f.call(aliceToken, "server_info", {});
   expect(info.isError).toBe(false);
   expect(info.payload.principal).toMatchObject({ userId: f.alice.user.userId, displayName: "alice" });
+  expect(info.payload.credential.kind).toBe("mcp_token");
+  expect(info.payload.credential.expiresAt).toBeGreaterThan(Date.now());
+  const anonymousInfo = await f.rpc(null, "tools/call", { name: "server_info", arguments: {} });
+  expect(JSON.parse(anonymousInfo.body.result.content[0].text).credential).toEqual({ kind: "anonymous", expiresAt: null });
   expect(JSON.stringify(info.payload)).not.toContain(f.paths.root);
 });
 
@@ -964,4 +970,94 @@ test("conversation tools reach the account worker: open_conversation needs a Wor
   expect(paused.payload).toMatchObject({ state: "paused" });
   // A usage-preset credential may not change conversations; anonymous callers cannot list them.
   expect((await f.rpc(null, "tools/call", { name: "list_conversations", arguments: {} })).body.result.isError).toBe(true);
+});
+
+test("submit_task files: stored as private attachments, listed without path or hash, reach the run, and are bounded", async () => {
+  const f = await fixture();
+  const token = await f.mcpToken(f.alice);
+  const agent = await f.call(token, "create_agent", { name: "File reader", idempotencyKey: randomUUID() });
+  const b64 = (text: string) => Buffer.from(text).toString("base64");
+  const file = { name: "notes.txt", mediaType: "text/plain", contentBase64: b64("FILE-MARKER-1234") };
+  const key = randomUUID();
+  const submitted = await f.call(token, "submit_task", { agent: agent.payload.ref, input: "Summarize the attachment.", idempotencyKey: key, files: [file] });
+  expect(submitted.isError).toBe(false);
+  expect(submitted.payload.files).toEqual([{ name: "notes.txt", mediaType: "text/plain", sizeBytes: 16 }]);
+  const view = await f.call(token, "get_task", { taskId: submitted.payload.taskId });
+  expect(view.payload.files).toEqual([{ name: "notes.txt", mediaType: "text/plain", sizeBytes: 16 }]);
+  const raw = JSON.stringify(view.payload);
+  expect(raw).not.toContain("sha256");
+  expect(raw).not.toContain("personal-inbound-files");
+  for (let i = 0; i < 400; i += 1) {
+    const status = (await f.call(token, "get_task", { taskId: submitted.payload.taskId })).payload.status;
+    if (["completed", "failed", "cancelled"].includes(status)) break;
+    await Bun.sleep(25);
+  }
+  expect(gatewayTexts.some(text => text.includes("notes.txt"))).toBe(true);
+
+  // Replay with the same files returns the same task; different files under the same key conflict.
+  const replay = await f.call(token, "submit_task", { agent: agent.payload.ref, input: "Summarize the attachment.", idempotencyKey: key, files: [file] });
+  expect(replay.payload.taskId).toBe(submitted.payload.taskId);
+  const changed = await f.call(token, "submit_task", { agent: agent.payload.ref, input: "Summarize the attachment.", idempotencyKey: key, files: [{ ...file, contentBase64: b64("OTHER") }] });
+  expect(changed).toMatchObject({ isError: true, payload: { code: "idempotency_conflict" } });
+  const withoutFiles = await f.call(token, "submit_task", { agent: agent.payload.ref, input: "Summarize the attachment.", idempotencyKey: key });
+  expect(withoutFiles).toMatchObject({ isError: true, payload: { code: "idempotency_conflict" } });
+
+  // 600 KiB is over the per-file limit. The console's JSON body cap (128 KiB) currently refuses it at the transport before the
+  // tool's own payload_too_large check can run, so either refusal is accepted here.
+  const bigReply = await f.rpc(token, "tools/call", { name: "submit_task", arguments: { agent: agent.payload.ref, input: "x", idempotencyKey: randomUUID(),
+    files: [{ name: "big.bin", mediaType: "application/octet-stream", contentBase64: Buffer.alloc(600 * 1024, 1).toString("base64") }] } });
+  if (bigReply.status !== 413) expect(JSON.parse(bigReply.body.result.content[0].text).code).toBe("payload_too_large");
+  const nine = await f.call(token, "submit_task", { agent: agent.payload.ref, input: "x", idempotencyKey: randomUUID(), files: Array.from({ length: 9 }, () => file) });
+  expect(nine).toMatchObject({ isError: true, payload: { code: "invalid_arguments" } });
+  for (const bad of [{ ...file, name: "../x" }, { ...file, mediaType: "nope" }, { ...file, contentBase64: "***" }, { ...file, extra: 1 }]) {
+    const rejected = await f.call(token, "submit_task", { agent: agent.payload.ref, input: "x", idempotencyKey: randomUUID(), files: [bad] });
+    expect(rejected).toMatchObject({ isError: true, payload: { code: "invalid_arguments" } });
+  }
+
+  // The web HTTP route does not accept files.
+  const http = await f.cookieCall(f.alice, "/api/personal/v1/tasks", "POST", { agent: { ownerAccountId: agent.payload.ownerAccountId, agentId: agent.payload.agentId, revision: 1 }, input: "x", idempotencyKey: randomUUID(), files: [file] });
+  expect(http.status).toBeGreaterThanOrEqual(400);
+
+  // Anonymous sessions cannot attach files.
+  const initialized = await f.rpc(null, "initialize", { protocolVersion: "2024-11-05", clientInfo: { name: "anon", version: "1" } });
+  const anon = await f.rpc(null, "tools/call", { name: "submit_task", arguments: { agent: agent.payload.ref, input: "x", idempotencyKey: randomUUID(), files: [file] } }, 2, initialized.sessionId);
+  expect(JSON.parse(anon.body.result.content[0].text).code).toBe("auth_required");
+});
+
+test("get_task and task_events long-poll return early when the task progresses and keep the no-wait shape", async () => {
+  const f = await fixture();
+  const token = await f.mcpToken(f.alice);
+  const fresh = await f.call(token, "create_agent", { idempotencyKey: randomUUID(), name: "快速助手" });
+  const quick = await f.call(token, "submit_task", { agent: fresh.payload.ref, input: "hello", idempotencyKey: randomUUID() });
+  const finished = await f.call(token, "get_task", { taskId: quick.payload.taskId, waitSeconds: 30 });
+  expect(finished.payload.status).toBe("completed");
+  expect(finished.payload.timedOut).toBe(false);
+  expect(finished.payload.waited).toBeLessThan(25_000);
+
+  const second = await f.call(token, "submit_task", { agent: fresh.payload.ref, input: "again", idempotencyKey: randomUUID() });
+  const events = await f.call(token, "task_events", { taskId: second.payload.taskId, waitSeconds: 30 });
+  expect(events.isError).toBe(false);
+  expect(events.payload.events.length).toBeGreaterThan(0);
+  expect(events.payload.timedOut).toBe(false);
+  expect(events.payload.waited).toBeLessThan(25_000);
+  expect((await f.call(token, "task_events", { taskId: second.payload.taskId })).payload).not.toHaveProperty("waited");
+});
+
+test("get_task long-poll times out cleanly on a running task and rejects out-of-range waitSeconds", async () => {
+  const f = await fixture();
+  const token = await f.mcpToken(f.alice);
+  const fresh = await f.call(token, "create_agent", { idempotencyKey: randomUUID(), name: "等待助手" });
+  const held = await f.call(token, "submit_task", { agent: fresh.payload.ref, input: "HOLD please", idempotencyKey: randomUUID() });
+  expect(held.isError).toBe(false);
+  expect((await f.call(token, "get_task", { taskId: held.payload.taskId })).payload).not.toHaveProperty("timedOut");
+  const stalled = await f.call(token, "get_task", { taskId: held.payload.taskId, waitSeconds: 1, afterRevision: 999_999 });
+  expect(stalled.isError).toBe(false);
+  expect(stalled.payload.timedOut).toBe(false); // revision differs from afterRevision: returns at once
+  const still = await f.call(token, "get_task", { taskId: held.payload.taskId, waitSeconds: 1 });
+  expect(still.payload.timedOut).toBe(true);
+  expect(still.payload.waited).toBeGreaterThanOrEqual(900);
+  expect(still.payload.waited).toBeLessThan(5000);
+  expect((await f.call(token, "get_task", { taskId: held.payload.taskId, waitSeconds: 61 })).payload.code).toBe("invalid_arguments");
+  await f.call(token, "cancel_task", { taskId: held.payload.taskId });
+
 });

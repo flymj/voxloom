@@ -91,6 +91,10 @@ export function mapControlError(error: unknown): ToolOutcome {
   return toolError("internal_error", "The operation could not be completed.");
 }
 
+function isTerminalTask(status: string): boolean {
+  return status === "completed" || status === "failed" || status === "cancelled";
+}
+
 function serverInfo(context: ControlContext): unknown {
   return {
     server: { name: "voxloom-inbound-mcp", version: "1.0.0" },
@@ -109,6 +113,10 @@ function serverInfo(context: ControlContext): unknown {
         tasks: { submit: true, get: true, list: true, events: true, reply: true, cancel: true, approve: true },
         knowledgeBases: { list: true, query: true }, mcpServers: { list: true }, entries: { list: true },
       },
+    credential: {
+      kind: context.principal.anonymous === true ? "anonymous" : context.principal.guest === true ? "guest" : context.principal.worker === true ? "worker" : "mcp_token",
+      expiresAt: context.principal.credentialExpiresAt ?? null,
+    },
     instructions: "VoxLoom manages reusable Agents and their isolated task runs. Tool failures carry a stable `code`; revisions must be read before reply/update/approve and are never retried for you.",
   };
 }
@@ -255,11 +263,16 @@ export async function executeControlTool(name: string, args: Record<string, unkn
           throw new McpToolError("invalid_arguments", "teamId and teamRevision must be given together.");
         }
         const team = teamId === undefined ? undefined : { teamId, revision: teamRevision! };
+        const uploads = parseSubmitFiles(args.files);
+        if (uploads.length > 0 && (principal.anonymous === true || principal.guest === true)) {
+          return toolError("auth_required", "Attachments require a personal mcp-scoped token.");
+        }
         if (team !== undefined && !featureEnabled("teams")) return toolError("team_unavailable", "Teams are not enabled in this build.");
         const entry = context.service.mcpEntry(ref.ownerAccountId, ref.agentId);
         // An owner calling their own Agent uses the current owned definition, not a possibly stale published entry.
         const ownerCall = principal.userId === ref.ownerAccountId && principal.anonymous !== true && principal.guest !== true;
         if (entry !== null && !ownerCall) {
+          if (uploads.length > 0) throw new McpToolError("invalid_arguments", "files are not supported when calling a published entry; call an Agent you own or were granted.");
           if (principal.guest === true && (entry.audience !== "public" || !entry.anonymousExecution)) {
             return toolError("anonymous_execution_required", "This entry does not enable anonymous execution. Sign in with a personal mcp-scoped token.");
           }
@@ -290,7 +303,8 @@ export async function executeControlTool(name: string, args: Record<string, unkn
         }
         let task;
         try {
-          task = await service.createTask(principal.userId, { agent: { ...ref, revision: view.revision }, input, idempotencyKey, ...(team === undefined ? {} : { team }) }, "mcp");
+          const files = uploads.length === 0 ? [] : service.storeTaskFiles(principal.userId, idempotencyKey, uploads);
+          task = await service.createTask(principal.userId, { agent: { ...ref, revision: view.revision }, input, idempotencyKey, ...(team === undefined ? {} : { team }), ...(files.length === 0 ? {} : { files }) }, "mcp");
         } catch (error) {
           if (error instanceof PersonalControlError && error.code === "CONFLICT") {
             return toolError("idempotency_conflict", "This idempotencyKey was already used for a different request.");
@@ -301,7 +315,19 @@ export async function executeControlTool(name: string, args: Record<string, unkn
       }
       case "get_task": {
         const taskId = requireString(args.taskId, "taskId", 1, 128);
-        return ok(taskPayload(await service.task(guestTaskActor(principal, args, taskId, service), taskId)));
+        const waitSeconds = optionalInteger(args.waitSeconds, "waitSeconds", 0, 60);
+        const afterRevision = optionalInteger(args.afterRevision, "afterRevision", 1, Number.MAX_SAFE_INTEGER);
+        const actor = guestTaskActor(principal, args, taskId, service);
+        const started = Date.now();
+        let task = await service.task(actor, taskId);
+        if (waitSeconds === undefined) return ok(taskPayload(task));
+        while (waitSeconds > 0 && !isTerminalTask(task.status) && !(afterRevision !== undefined && task.request.revision !== afterRevision)
+          && Date.now() - started < waitSeconds * 1000) {
+          await Bun.sleep(500);
+          task = await service.task(actor, taskId);
+        }
+        const done = isTerminalTask(task.status) || (afterRevision !== undefined && task.request.revision !== afterRevision);
+        return ok({ ...taskPayload(task), waited: Date.now() - started, timedOut: waitSeconds > 0 && !done });
       }
       case "list_tasks": {
         const limit = optionalInteger(args.limit, "limit", 1, 100) ?? 20;
@@ -317,8 +343,18 @@ export async function executeControlTool(name: string, args: Record<string, unkn
         const limit = optionalInteger(args.limit, "limit", 1, 500) ?? 100;
         const actor = guestTaskActor(principal, args, taskId, service);
         await service.task(actor, taskId); // ownership, mapped to not_found
-        const page = service.taskEventsPage(actor, taskId, after, limit);
-        return ok({ events: page.events, next: page.next, expired: page.expired });
+        const waitSeconds = optionalInteger(args.waitSeconds, "waitSeconds", 0, 60);
+        const started = Date.now();
+        let page = service.taskEventsPage(actor, taskId, after, limit);
+        if (waitSeconds === undefined) return ok({ events: page.events, next: page.next, expired: page.expired });
+        let terminal = false;
+        while (waitSeconds > 0 && page.events.length === 0 && !(terminal = isTerminalTask((await service.task(actor, taskId)).status))
+          && Date.now() - started < waitSeconds * 1000) {
+          await Bun.sleep(500);
+          page = service.taskEventsPage(actor, taskId, after, limit);
+        }
+        if (page.events.length === 0 && waitSeconds > 0) page = service.taskEventsPage(actor, taskId, after, limit);
+        return ok({ events: page.events, next: page.next, expired: page.expired, waited: Date.now() - started, timedOut: waitSeconds > 0 && page.events.length === 0 && !terminal });
       }
       case "list_task_artifacts": {
         const taskId = requireString(args.taskId, "taskId", 1, 128);
@@ -511,3 +547,32 @@ export async function executeControlTool(name: string, args: Record<string, unkn
 /** Former names, kept so existing importers keep working. */
 export type InboundToolContext = ControlContext;
 export const executeInboundTool = executeControlTool;
+
+const SUBMIT_FILE_MAX_BYTES = 512 * 1024;
+const SUBMIT_FILES_MAX_TOTAL = 2 * 1024 * 1024;
+const MEDIA_TYPE = /^[a-z0-9!#$&^_.+-]+\/[a-z0-9!#$&^_.+-]+$/iu;
+const BASE64 = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/u;
+
+/** Validates and decodes submit_task.files; shape errors are invalid_arguments, size violations payload_too_large. */
+function parseSubmitFiles(value: unknown): Array<{ filename: string; mime: string; bytes: Uint8Array }> {
+  if (value === undefined) return [];
+  if (!Array.isArray(value) || value.length > 8) throw new McpToolError("invalid_arguments", "files must be an array of at most 8 items.");
+  let total = 0;
+  return value.map((item, index) => {
+    const entry = item as Record<string, unknown> | null;
+    if (typeof entry !== "object" || entry === null || Array.isArray(entry) || Object.keys(entry).some(key => !["name", "mediaType", "contentBase64"].includes(key))) {
+      throw new McpToolError("invalid_arguments", `files[${index}] must be {name, mediaType, contentBase64}.`);
+    }
+    const name = requireString(entry.name, `files[${index}].name`, 1, 255);
+    if (/[\/\\\u0000-\u001f\u007f]/u.test(name) || name === "." || name === "..") throw new McpToolError("invalid_arguments", `files[${index}].name must not contain path separators.`);
+    const mime = requireString(entry.mediaType, `files[${index}].mediaType`, 1, 128);
+    if (!MEDIA_TYPE.test(mime)) throw new McpToolError("invalid_arguments", `files[${index}].mediaType must be a type/subtype token.`);
+    const encoded = requireString(entry.contentBase64, `files[${index}].contentBase64`, 0, Number.MAX_SAFE_INTEGER);
+    if (!BASE64.test(encoded)) throw new McpToolError("invalid_arguments", `files[${index}].contentBase64 must be valid base64.`);
+    const bytes = new Uint8Array(Buffer.from(encoded, "base64"));
+    if (bytes.byteLength > SUBMIT_FILE_MAX_BYTES) throw new McpToolError("payload_too_large", `files[${index}] exceeds 512 KiB.`);
+    total += bytes.byteLength;
+    if (total > SUBMIT_FILES_MAX_TOTAL) throw new McpToolError("payload_too_large", "files exceed 2 MiB in total.");
+    return { filename: name, mime, bytes };
+  });
+}

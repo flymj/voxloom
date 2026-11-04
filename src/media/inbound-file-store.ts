@@ -311,3 +311,9 @@ export function prunePersonalInboundFiles(dataRoot: string, now: number, maxAgeM
   }
   return removed;
 }
+
+/** Read-only counterpart of {@link personalInboundFilesDirectory}: never creates directories; null when no snapshot exists. */
+export function readPersonalInboundFiles(dataRoot: string, accountId: string, inboxId: string): readonly RuntimeFileAttachment[] | null {
+  const directory = join(resolve(dataRoot), PERSONAL_INBOUND_DIR, accountId.replace(SAFE_SEGMENT, "_") || "_", inboxId.replace(SAFE_SEGMENT, "_") || "_");
+  try { return readInboundFiles(directory, inboxId); } catch { return null; }
+}

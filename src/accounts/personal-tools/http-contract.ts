@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { routineScheduleDefinitionSchema } from "../../automation/schedule.ts";
 import { agentServiceProfileSchema, type AgentServiceProfile } from "../../domain.ts";
+import type { RuntimeFileAttachment } from "../../intake/intake-model.ts";
 import type { MessagePart } from "./collaboration-store.ts";
 import type { SelfApprovalView } from "./self-approvals.ts";
 import type { McpApprovalView } from "./mcp-approvals.ts";
@@ -33,6 +34,8 @@ export interface PersonalTaskCreateInput {
   idempotencyKey: string;
   /** Run under this team revision (the Agent must be its coordinator). Omitted: a lone coordinated team is resolved by the host. */
   team?: { teamId: string; revision: number } | undefined;
+  /** Host-stored inbound file snapshots (metadata + host path, never bytes). Not accepted over HTTP; the MCP submit_task stores them. */
+  files?: readonly RuntimeFileAttachment[] | undefined;
 }
 
 /** Parent-private owner API, NOT a shared/model DTO. No Runtime result contract yet. */
@@ -54,6 +57,8 @@ export interface PersonalTaskView {
    */
   mcpApprovals?: McpApprovalView[] | undefined;
   input: string;
+  /** Inbound files of an MCP-submitted task: metadata only, never the host path or hash. Absent when none (or pruned). */
+  files?: readonly { filename: string; mime: string; sizeBytes: number }[] | undefined;
   /** The Runtime's question, only while `status` is `waiting_for_input`; otherwise null. Never a ref or digest. */
   question: string | null;
   /**

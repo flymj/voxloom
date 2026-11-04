@@ -123,6 +123,8 @@ export interface ChatDirectory {
   list(userId: string | null): PublishedAgent[];
   get(userId: string, ref: AgentRef): PublishedAgent | null;
 }
+/** A chat run that has not finished after this long is failed by the coordinator; advertised on /session. */
+export const CHAT_RUN_TIMEOUT_MS = 10 * 60_000;
 export class ChatError extends Error {
   constructor(
     readonly status: number,
