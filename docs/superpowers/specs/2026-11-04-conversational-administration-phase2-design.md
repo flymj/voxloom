@@ -1,6 +1,6 @@
 # 对话式管理 · 第二阶段（A5–A11）设计
 
-日期：2026-11-04 · 状态：设计 + 实现中 · 前序：`2026-11-04-conversational-administration-design.md`（控制面、`voxloom_admin`/`voxloom_knowledge`、§8 后续）· 基线：本地 `d6961579`（Origin `92b7ca78` + 记忆 P0 六个提交）
+日期：2026-11-04 · 状态：已实现（C0–C6，2026-11-04，本地提交 baa9b73d…50a092eb；box 复验见 `docs/verification/2026-11-04-conversational-admin-box.md`） · 前序：`2026-11-04-conversational-administration-design.md`（控制面、`voxloom_admin`/`voxloom_knowledge`、§8 后续）· 基线：本地 `d6961579`（Origin `92b7ca78` + 记忆 P0 六个提交）
 
 ## 0. 一句话
 
