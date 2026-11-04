@@ -208,6 +208,12 @@ const TOOL_SPECS: McpToolSpec[] = [
   { name: "forget_memory", description: "IRREVERSIBLE: permanently erase one personal memory entry's text (the forget epoch advances and running conversations are renewed). It cannot be restored; the fact must be remembered again. In chat, get the user's explicit confirmation first. expectedRevision comes from list_memories/get_memory.", inputSchema: { type: "object", properties: {
     agentId: memoryAgentIdProperty, scope: memoryScopeProperty, candidateId: memoryIdProperty, expectedRevision: { type: "integer", minimum: 1 },
   }, required: ["candidateId", "expectedRevision"], additionalProperties: false } },
+  { name: "list_skill_candidates", description: "List the skill drafts Dream made from this Agent's recurring procedure memories (pending and adopted), with their SKILL.md text and source memory codes. Read-only. In chat agentId defaults to the current Agent.", inputSchema: { type: "object", properties: {
+    agentId: memoryAgentIdProperty,
+  }, additionalProperties: false } },
+  { name: "promote_skill_candidate", description: "Adopt one pending skill draft: it is installed into the account's skill library (access level read) but NOT enabled on any Agent; enable it afterwards in the skill settings. Only after the user agrees. candidateId comes from list_skill_candidates. In chat agentId defaults to the current Agent.", inputSchema: { type: "object", properties: {
+    agentId: memoryAgentIdProperty, candidateId: memoryIdProperty,
+  }, required: ["candidateId"], additionalProperties: false } },
   { name: "list_conversations", description: "The account's OWN conversations: its Workbench threads (one thread per Agent, conversationId `agent:<agentId>`) and any other installation in the account's tenant, with state, task/reply mode and the revision the setters need. DingTalk groups and DMs are platform conversations managed by the operator and are not listed here.", inputSchema: { type: "object", properties: {}, additionalProperties: false } },
   { name: "open_conversation", description: "Open (creating or re-activating) the Workbench thread of one of the account's Agents. This is how \"let Agent X answer here\" works in the Workbench: there is one thread per Agent. Returns the installationId and revision; tell the user to open that Agent's conversation in the Workbench. It does not bind a DingTalk group or DM (the operator does that).", inputSchema: { type: "object", properties: {
     agentId: { type: "string", minLength: 1, maxLength: 128 },
@@ -302,6 +308,7 @@ const DOMAINS: Record<string, ControlDomain> = {
   cancel_knowledge_job: "knowledge", retry_knowledge_job: "knowledge",
   list_memories: "knowledge", get_memory: "knowledge", remember: "knowledge", recall_memory: "knowledge", memory_metrics: "knowledge",
   retire_memory: "knowledge", restore_memory: "knowledge", forget_memory: "knowledge",
+  list_skill_candidates: "knowledge", promote_skill_candidate: "knowledge",
   submit_task: "tasks", list_teams: "tasks", get_task: "tasks", list_tasks: "tasks", task_events: "tasks",
   list_task_artifacts: "tasks", get_task_artifact: "tasks", reply_task: "tasks", cancel_task: "tasks",
   approve_task: "tasks", revoke_task_receipt: "tasks",
@@ -329,6 +336,7 @@ const ANNOTATIONS: Record<string, Pick<ControlToolSpec, "scope" | "effect" | "su
   list_memories: annotation("read", BOTH), get_memory: annotation("read", BOTH), recall_memory: annotation("read", BOTH), memory_metrics: annotation("read", BOTH),
   remember: annotation("write", BOTH), retire_memory: annotation("write", BOTH), restore_memory: annotation("write", BOTH),
   forget_memory: annotation("write", BOTH),
+  list_skill_candidates: annotation("read", BOTH), promote_skill_candidate: annotation("write", BOTH),
   list_conversations: annotation("read", BOTH), open_conversation: annotation("write", BOTH),
   set_conversation_state: annotation("write", BOTH), set_conversation_mode: annotation("write", BOTH),
   connect_account: annotation("write", BOTH),
@@ -422,7 +430,7 @@ export const TENANT_AGENT_TOOLS: ReadonlySet<string> = TENANT_TOOLS;
 export const MANAGEMENT_MCP_TOOLS: ReadonlySet<string> = new Set([
   "create_agent", "update_agent", "delete_agent", "publish_agent", "unpublish_agent",
   "add_mcp_server", "remove_mcp_server", "create_knowledge_base", "cancel_knowledge_job", "retry_knowledge_job",
-  "remember", "retire_memory", "restore_memory", "forget_memory",
+  "remember", "retire_memory", "restore_memory", "forget_memory", "promote_skill_candidate",
   "open_conversation", "set_conversation_state", "set_conversation_mode", "connect_account",
   ...OPERATOR_TOOLS,
 ]);

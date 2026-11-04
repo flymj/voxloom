@@ -2,8 +2,8 @@ import { secretRules } from "../knowledge/memory-lifecycle.ts";
 import { isSensitiveContent } from "../knowledge/memory-policy.ts";
 
 /**
- * P2-3 admission to the person store (the one cross-Agent layer of an account). Deliberately narrow: only a non-sensitive
- * `preference`, or an identity `fact`, about the owner that states an identity attribute. Procedures, episodes, decisions and anything else stay person x agent.
+ * P2-3 admission to the person store (the one cross-Agent layer of an account). Deliberately narrow: only a non-sensitive, secret-free
+ * `preference` about the owner, or an identity `fact` about the owner that states an identity attribute. Procedures, episodes, decisions and anything else stay person x agent.
  *
  * Identity attributes (the only thing a `fact` may state across Agents): how to address the owner, language, time zone / city, role,
  * team or department.
@@ -46,7 +46,8 @@ export function qualifiesForPerson(candidate: PersonCandidate): boolean {
   if (text === "" || text.length > 400) return false;
   if (!OWNER_SUBJECT.test(text)) return false;
   if (isSensitiveContent(text) || secretRules(text, text).length > 0) return false;
-  // Both types must state an identity attribute: a work-habit preference ("用户习惯用 pnpm") stays with its Agent.
+  // Steer: any non-sensitive owner preference crosses Agents ("用户习惯用 pnpm"); a `fact` must state an identity attribute.
+  if (candidate.factType === "preference") return true;
   return matchesIdentityAttribute(text);
 }
 

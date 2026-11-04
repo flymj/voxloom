@@ -1,6 +1,6 @@
 import {
   entryView, MemoryService, PersonalMemoryError,
-  type MemoryServiceOptions, type MemoryStores, type PersonalMemoryDetail, type PersonalMemoryEntryView, type PersonalMemoryErrorCode,
+  type MemoryServiceOptions, type SkillCandidateView, type MemoryStores, type PersonalMemoryDetail, type PersonalMemoryEntryView, type PersonalMemoryErrorCode,
   type PersonalMemoryReceipt, type PersonalMemoryRemembered, type PersonalMemoryScope as AgentScope,
 } from "../memory/memory-service.ts";
 import type { MemoryMetrics } from "./memory-metrics.ts";
@@ -19,7 +19,7 @@ import type { MemoryUse } from "./memory-policy.ts";
 export interface PersonalMemoryScope extends AgentScope { layer?: "agent" | "person" }
 
 export { entryView, MemoryService, PersonalMemoryError };
-export type { PersonalMemoryDetail, PersonalMemoryEntryView, PersonalMemoryErrorCode, PersonalMemoryReceipt, PersonalMemoryRemembered };
+export type { SkillCandidateView, PersonalMemoryDetail, PersonalMemoryEntryView, PersonalMemoryErrorCode, PersonalMemoryReceipt, PersonalMemoryRemembered };
 export { MEMORY_EXCERPT_CHARS } from "../memory/memory-service.ts";
 
 export type PersonalMemoryStores = MemoryStores;
@@ -53,6 +53,10 @@ export function createPersonalMemoryService(options: PersonalMemoryServiceOption
     restore: (scope: PersonalMemoryScope, candidateId: string): PersonalMemoryReceipt => memory.restore(scopeOf(scope), candidateId),
     confirm: (scope: PersonalMemoryScope, candidateId: string, input: { use?: MemoryUse; expectedRevision?: number } = {}): PersonalMemoryReceipt =>
       memory.confirm(scopeOf(scope), candidateId, input),
+    /** P2-4: Dream's pending / adopted skill drafts for one Agent; adopting installs into the account's skill library (not enabled anywhere). */
+    skillCandidates: (scope: PersonalMemoryScope): { candidates: SkillCandidateView[] } => memory.skillCandidates(scope),
+    promoteSkillCandidate: (scope: PersonalMemoryScope, candidateId: string): { name: string; digest: string; level: string } => memory.promoteSkillCandidate(scope, candidateId),
+    dismissSkillCandidate: (scope: PersonalMemoryScope, candidateId: string): { candidateId: string; state: "dismissed" } => memory.dismissSkillCandidate(scope, candidateId),
     forget: (scope: PersonalMemoryScope, candidateId: string, expectedRevision?: number): { candidateId: string; forgetEpoch: number; forgotten: number } =>
       memory.forget(scopeOf(scope), candidateId, expectedRevision),
   };

@@ -38,13 +38,15 @@ describe("admission lexicon", () => {
     ["用户的角色是后端工程师", "fact"], ["用户所在团队是平台部", "fact"], ["用户的名字叫罗杰", "fact"],
     ["The user prefers replies in English", "preference"], ["The user's team is Platform", "fact"], ["User's job title is staff engineer", "fact"],
     ["Please call me Luo", "preference"], ["User is based in UTC+8", "fact"],
+    // Steer: any non-sensitive owner preference crosses Agents, no identity lexicon needed.
+    ["用户习惯用 pnpm", "preference"], ["用户喜欢用 pnpm 管依赖", "preference"],
   ])("qualifies: %s", (statement, type) => {
     expect(qualifiesForPerson({ factType: type, statement })).toBe(true);
   });
 
   test.each([
     ["procedure", "用户发布前先跑冒烟脚本，称呼不变"], ["episode", "用户今天问了时区"], ["decision", "用户决定用中文写周报"],
-    ["fact", "用户的项目用 Rust 写"], ["preference", "用户喜欢用 pnpm 管依赖"], ["fact", "小王的时区是东八区"],
+    ["fact", "用户的项目用 Rust 写"], ["fact", "用户习惯用 pnpm"], ["preference", "小王喜欢用 pnpm"], ["fact", "小王的时区是东八区"],
     ["preference", "用户希望被称呼为小罗，家庭住址在西湖区"], ["fact", "用户的邮箱是 a@b.com，团队是平台部"],
     ["fact", "用户的 token 是 sk-abcdefghijklmnopqrstuvwx1234，团队是平台部"],
   ])("does not qualify: %s / %s", (type, statement) => {

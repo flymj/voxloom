@@ -15,13 +15,14 @@ const rows = [
   entry({ candidateId: "id-5", shortCode: "PQR345", title: "旧约定", status: "retired", revision: 4 }),
 ];
 const metrics = { profile: 2, observation: 5, pending: 1, outcome: 3, injections7d: 12 };
-function server(state: { entries?: any[] | Error; agents?: any[]; metrics?: unknown | Error; person?: any[] | Error; post?: (path: string, body: any) => unknown } = {}) {
+function server(state: { entries?: any[] | Error; agents?: any[]; metrics?: unknown | Error; person?: any[] | Error; skills?: any[] | Error; post?: (path: string, body: any) => unknown } = {}) {
   const agents = state.agents ?? [{ ownerAccountId: owner, agentId: "helper", name: "Helper" }, { ownerAccountId: "someone", agentId: "foreign", name: "Foreign" }];
   return async (path: string, options?: any): Promise<unknown> => {
     if (path === "/api/auth/v1/agents") return agents;
     if (options?.method === "POST") { const reply = state.post?.(path, options.body); if (reply instanceof Error) throw reply; return reply ?? {}; }
     if (path === `${base}/helper/metrics`) { if (state.metrics instanceof Error) throw state.metrics; return state.metrics ?? metrics; }
     if (path.startsWith(`${base}?agentId=_person`)) { if (state.person instanceof Error) throw state.person; return { entries: state.person ?? [], forgetEpoch: 0 }; }
+    if (path === `${base}/helper/skill-candidates`) { if (state.skills instanceof Error) throw state.skills; return { candidates: state.skills ?? [] }; }
     if (path.startsWith(base)) { if (state.entries instanceof Error) throw state.entries; return { entries: state.entries ?? rows, forgetEpoch: 0 }; }
     throw new Error("unexpected " + path);
   };
@@ -144,4 +145,33 @@ test("ticking 对所有 Agent 生效 remembers into the person layer with scope 
   h.button("记住").click(); await flush();
   expect(posts(h)[0]).toMatchObject({ path: `${base}/_person/remember`, options: { body: { text: "请叫我小罗", scope: "person" } } });
   h.dispose();
+});
+
+const draft = (over: Record<string, unknown> = {}): any => ({
+  candidateId: "sk-1", name: "memory-smoke-all", description: "你多次提到的做法：发布前先跑 smoke-all。", body: "# 发布前\n\n## 步骤\n\n1. 先跑 smoke-all\n",
+  sources: ["ABC234", "DEF567", "GHJ789"], state: "pending", createdAt: Date.now() - 60_000, ...over,
+});
+
+test("P2-4 「技能候选」: shown only when Dream made a draft; 采纳 and 忽略 post to the skill routes and say nothing is enabled", async () => {
+  const none = await open();
+  expect(sectionOf(none, "skills")).toBeUndefined();
+  none.dispose();
+  const h = await open({ skills: [draft(), draft({ candidateId: "sk-2", name: "memory-done", state: "promoted" })] });
+  const section = sectionOf(h, "skills");
+  expect(section.textContent).toContain("技能候选（1）");
+  expect(section.textContent).toContain("#ABC234");
+  expect(section.textContent).toContain("先跑 smoke-all");
+  expect(section.textContent).toContain("不会自动启用");
+  const card = (id: string) => h.page.node.querySelectorAll("article").find((a: any) => a.dataset.skill === id);
+  expect(card("sk-2").querySelectorAll("button")).toHaveLength(0);
+  card("sk-1").querySelectorAll("button").find((b: any) => b.textContent === "采纳").click(); await flush();
+  expect(posts(h).at(-1)).toMatchObject({ path: `${base}/helper/skill-candidates/sk-1/promote`, options: { body: {} } });
+  expect(h.page.node.textContent).toContain("尚未启用到任何 Agent");
+  card("sk-1").querySelectorAll("button").find((b: any) => b.textContent === "忽略").click(); await flush();
+  expect(posts(h).at(-1)).toMatchObject({ path: `${base}/helper/skill-candidates/sk-1/dismiss` });
+  h.dispose();
+  const broken = await open({ skills: new Error("boom") });
+  expect(sectionOf(broken, "skills")).toBeUndefined();
+  expect(sectionOf(broken, "profile").textContent).toContain("用 pnpm");
+  broken.dispose();
 });

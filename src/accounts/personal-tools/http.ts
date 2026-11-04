@@ -201,6 +201,12 @@ const memoryMetricsSchema = z.object({
   topUsed: z.array(z.object({ candidateId: z.string(), shortCode: z.string(), title: z.string(), uses: z.number().int() })).max(5),
   expired7d: z.number().int(), evictedByCap7d: z.number().int(),
 });
+const memorySkillCandidatesSchema = z.object({ candidates: z.array(z.object({
+  candidateId: z.string(), name: z.string(), description: z.string(), body: z.string().max(16_000), sources: z.array(z.string()).max(200),
+  state: z.enum(["pending", "promoted", "dismissed"]), createdAt: z.number(), promotedAt: z.number().nullable(),
+})).max(100) });
+const memorySkillPromotedSchema = z.object({ name: z.string(), digest: z.string(), level: z.string() });
+const memorySkillDismissedSchema = z.object({ candidateId: z.string(), state: z.literal("dismissed") });
 const memoryForgetSchema = z.object({ candidateId: z.string(), forgetEpoch: z.number().int(), forgotten: z.number().int() });
 const memoryRememberBodySchema = z.object({ text: z.string().min(1).max(4000), idempotencyKey: z.string().min(1).max(200).optional(), scope: z.enum(["agent", "person"]).optional() }).strict();
 const memoryActionBodySchema = z.object({
@@ -231,6 +237,8 @@ type Route =
   | { kind: "memoryMetrics"; agentId: string }
   | { kind: "memoryGet"; agentId: string; candidateId: string }
   | { kind: "memoryRemember"; agentId: string }
+  | { kind: "memorySkills"; agentId: string }
+  | { kind: "memorySkillAction"; agentId: string; candidateId: string; action: "promote" | "dismiss" }
   | { kind: "memoryAction"; agentId: string; candidateId: string; action: "retire" | "restore" | "confirm" | "forget" }
   | TwinInstancesRoute
   | { kind: "twinConfig" | "twinSaveConfig" | "twinSearch" | "twinSelectGroups" | "twinGroups" | "twinDrafts" | "twinStatus" | "twinCatalog" }
@@ -297,6 +305,10 @@ function route(path: string, method: string): Route {
   if (memoryRemember && method === "POST") return { kind: "memoryRemember", agentId: memoryRemember[1]! };
   const memoryAction = /^\/api\/auth\/v1\/personal-memory\/([A-Za-z0-9._-]{1,128})\/([A-Za-z0-9-]{1,128})\/(retire|restore|confirm|forget)$/.exec(path);
   if (memoryAction && method === "POST") return { kind: "memoryAction", agentId: memoryAction[1]!, candidateId: memoryAction[2]!, action: memoryAction[3] as "retire" | "restore" | "confirm" | "forget" };
+  const memorySkills = /^\/api\/auth\/v1\/personal-memory\/([A-Za-z0-9._-]{1,128})\/skill-candidates$/.exec(path);
+  if (memorySkills && method === "GET") return { kind: "memorySkills", agentId: memorySkills[1]! };
+  const memorySkillAction = /^\/api\/auth\/v1\/personal-memory\/([A-Za-z0-9._-]{1,128})\/skill-candidates\/([A-Za-z0-9-]{1,128})\/(promote|dismiss)$/.exec(path);
+  if (memorySkillAction && method === "POST") return { kind: "memorySkillAction", agentId: memorySkillAction[1]!, candidateId: memorySkillAction[2]!, action: memorySkillAction[3] as "promote" | "dismiss" };
   const memoryMetrics = /^\/api\/auth\/v1\/personal-memory\/([A-Za-z0-9._-]{1,128})\/metrics$/.exec(path);
   if (memoryMetrics && method === "GET") return { kind: "memoryMetrics", agentId: memoryMetrics[1]! };
   const memoryGet = /^\/api\/auth\/v1\/personal-memory\/([A-Za-z0-9._-]{1,128})\/([A-Za-z0-9-]{1,128})$/.exec(path);
@@ -417,7 +429,7 @@ function listQuery(url: URL, selected: Route): { limit: number; filter?: Persona
   if (url.hash) fail("invalid_request");
   // The trace read validates its own query (traceQuery).
   if (selected.kind === "memoryList") return { limit: 20 }; // memoryQuery validates its own query.
-  if (selected.kind === "memoryGet" || selected.kind === "memoryMetrics") { if (url.href.includes("?")) fail("invalid_request"); return { limit: 20 }; }
+  if (selected.kind === "memoryGet" || selected.kind === "memoryMetrics" || selected.kind === "memorySkills") { if (url.href.includes("?")) fail("invalid_request"); return { limit: 20 }; }
   if (selected.kind === "taskCollaboration" || selected.kind === "taskArtifact") { if (url.href.includes("?")) fail("invalid_request"); return { limit: 20 }; }
   if (selected.kind === "agentGrantsQuery" || selected.kind === "teamPreview") return { limit: 20 }; // grantsRefs / previewRevision validate their own query.
   if (selected.kind === "teamLimits" || selected.kind === "teamCheck") { if (url.href.includes("?")) fail("invalid_request"); return { limit: 20 }; }
@@ -796,7 +808,7 @@ export class PersonalHttp {
           const data = input(loopActionBodySchema, body);
           return await reply(() => control(userId, selected.id, data.expectedRevision, selected.action), personalLoopViewSchema);
         }
-        case "memoryList": case "memoryGet": case "memoryMetrics": case "memoryRemember": case "memoryAction": {
+        case "memoryList": case "memoryGet": case "memoryMetrics": case "memoryRemember": case "memoryAction": case "memorySkills": case "memorySkillAction": {
           const memory = this.service.personalMemoryService?.() ?? null;
           if (memory === null) return fail("unavailable");
           const agentId = selected.kind === "memoryList" ? memoryQuery(url).agentId : selected.agentId;
@@ -806,6 +818,14 @@ export class PersonalHttp {
           // Memory is keyed by a name the caller chose: only an Agent the caller can use may open (and so create) a store.
           if (!person && (this.agents === null || !this.agents(userId).some(agent => agent.agentId === scope.agentId))) return fail("not_found");
           switch (selected.kind) {
+            case "memorySkills": if (person) return fail("not_found"); return await reply(async () => this.#memoryCall(() => memory.skillCandidates(scope)), memorySkillCandidatesSchema);
+            case "memorySkillAction": {
+              if (person) return fail("not_found");
+              input(memoryActionBodySchema, body);
+              const id = selected.candidateId;
+              if (selected.action === "promote") return await reply(async () => this.#memoryCall(() => memory.promoteSkillCandidate(scope, id)), memorySkillPromotedSchema);
+              return await reply(async () => this.#memoryCall(() => memory.dismissSkillCandidate(scope, id)), memorySkillDismissedSchema);
+            }
             case "memoryList": { const query = memoryQuery(url); return await reply(async () => this.#memoryCall(() => memory.list(scope, { status: query.status })), memoryListSchema); }
             case "memoryMetrics": return await reply(async () => this.#memoryCall(() => memory.metrics(scope)), memoryMetricsSchema);
             case "memoryGet": return await reply(async () => this.#memoryCall(() => memory.get(scope, selected.candidateId)), memoryDetailSchema);

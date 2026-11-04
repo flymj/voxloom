@@ -1,7 +1,7 @@
 import type { FeatureContext, FeaturePage } from "../types.ts";
 import { button, el, input, note, status } from "../../ui/dom.ts";
 import { describeError, emptyState, errorBar, pageShell, relativeTime } from "../../ui/index.ts";
-import { actionPath, GROUPS, group, listPath, metricsLine, PERSON_AGENT, metricsPath, parseAgents, parseEntries, parseMetrics, rememberPath, type MemoryAgent, type MemoryEntry, type MemoryMetrics } from "./model.ts";
+import { actionPath, GROUPS, group, listPath, metricsLine, PERSON_AGENT, metricsPath, parseAgents, parseEntries, parseMetrics, parseSkillCandidates, rememberPath, skillActionPath, skillsPath, type SkillCandidate, type MemoryAgent, type MemoryEntry, type MemoryMetrics } from "./model.ts";
 
 const agentsPath = "/api/auth/v1/agents";
 const generic = describeError(null).message;
@@ -17,6 +17,7 @@ export function createPersonalMemoryPage(ctx: FeatureContext): FeaturePage {
   if (remembered.owner !== owner) { remembered.owner = owner; remembered.agentId = ""; }
   let disposed = false, loading = false, acting = false, epoch = 0, updatedAt: number | null = null, failed = false;
   let metrics: MemoryMetrics | null = null;
+  let skills: SkillCandidate[] = [];
   let agents: MemoryAgent[] = [], entries: MemoryEntry[] | null = null, agentId = remembered.agentId;
   /** Candidate whose 忘记 button waits for its second click. */
   let arming: string | null = null;
@@ -52,6 +53,32 @@ export function createPersonalMemoryPage(ctx: FeatureContext): FeaturePage {
       await load(true);
     } catch (error) { if (current()) fail(error, "操作未完成，请刷新后重试。"); }
     finally { if (current()) { setBusy(false); paint(); } }
+  }
+
+  async function skillAct(candidate: SkillCandidate, action: "promote" | "dismiss") {
+    if (!current() || acting) return;
+    setBusy(true); errorHost.replaceChildren(); message.textContent = "";
+    try {
+      await ctx.request(skillActionPath(agentId, candidate.candidateId, action), { method: "POST", body: {} });
+      if (!current()) return;
+      message.textContent = action === "promote" ? `已装入技能库（${candidate.name}），尚未启用到任何 Agent；请在「技能」页启用。` : "已忽略这份技能候选。";
+      await load(true);
+    } catch (error) { if (current()) fail(error, "操作未完成，请刷新后重试。"); }
+    finally { if (current()) { setBusy(false); paint(); } }
+  }
+
+  function skillRow(candidate: SkillCandidate): HTMLElement {
+    const item = el("article", "pm-entry"); item.dataset.skill = candidate.candidateId;
+    const head = el("div", "pm-entry-head");
+    head.append(el("strong", "", candidate.name), el("span", "muted mono", candidate.sources.map(code => `#${code}`).join(" ")));
+    if (candidate.state === "promoted") head.append(el("span", "badge", "已采纳"));
+    const preview = el("pre", "pm-excerpt"); preview.textContent = candidate.body;
+    const actions = el("div", "pm-entry-actions");
+    if (candidate.state === "pending") {
+      actions.append(button("采纳", () => { void skillAct(candidate, "promote"); }, "button small"), button("忽略", () => { void skillAct(candidate, "dismiss"); }, "button small"));
+    }
+    item.append(head, el("p", "muted", candidate.description), preview, actions);
+    return item;
   }
 
   async function remember() {
@@ -118,6 +145,13 @@ export function createPersonalMemoryPage(ctx: FeatureContext): FeaturePage {
       else section.append(...list.map(row));
       sections.push(section);
     }
+    // P2-4: only shown when Dream made a draft. Adopting installs into the skill library, never enables it on an Agent.
+    if (skills.length > 0) {
+      const section = el("section", "pm-group"); section.dataset.group = "skills";
+      section.append(el("h2", "", `技能候选（${skills.filter(item => item.state === "pending").length}）`),
+        note("你多次提到的做法，已整理成技能草稿。采纳后装入你的技能库（不会自动启用到任何 Agent）。"), ...skills.map(skillRow));
+      sections.push(section);
+    }
     body.replaceChildren(...sections);
     if (acting) setBusy(true);
   }
@@ -135,6 +169,7 @@ export function createPersonalMemoryPage(ctx: FeatureContext): FeaturePage {
       entries = [...parseEntries(result), ...person]; updatedAt = Date.now();
       // The metrics line is informational: a failed read just hides it.
       metrics = await ctx.request(metricsPath(agentId)).then(parseMetrics, () => null);
+      skills = await ctx.request(skillsPath(agentId)).then(parseSkillCandidates, () => [] as SkillCandidate[]);
       if (mine !== epoch || !current()) return;
     } catch { if (mine === epoch && current()) { failed = true; entries = null; } }
     finally { if (mine === epoch) loading = false; if (current()) paint(); }
