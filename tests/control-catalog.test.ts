@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { CHAT_NAMESPACE_MAX_OPERATIONS, CHAT_RESERVED_NAMESPACES, chatControlNamespaces, chatControlTools, chatNamespaceOf, CONTROL_TOOLS, MCP_TOOLS, TENANT_AGENT_TOOLS } from "../src/control/catalog.ts";
+import { CHAT_NAMESPACE_MAX_OPERATIONS, CHAT_RESERVED_NAMESPACES, chatControlNamespaces, chatControlTools, chatNamespaceOf, CONTROL_TOOLS, MANAGEMENT_MCP_TOOLS, MCP_TOOLS, TENANT_AGENT_TOOLS, TENANT_TOOLS } from "../src/control/catalog.ts";
 import { MCP_TOOLS as SHIM_TOOLS } from "../src/mcp/inbound/tools.ts";
 
 const MCP_ONLY = ["server_info", "submit_task", "list_teams", "get_task", "list_tasks", "task_events", "list_task_artifacts",
@@ -48,10 +48,22 @@ test("voxloom_admin carries Agents, models, MCP servers and loops; voxloom_knowl
   const [admin, knowledge] = chatControlNamespaces();
   expect(admin).toMatchObject({ namespace: "voxloom_admin", providerId: "voxloom.admin" });
   expect(knowledge).toMatchObject({ namespace: "voxloom_knowledge", providerId: "voxloom.knowledge" });
-  expect(admin!.tools.map(tool => tool.name).sort()).toEqual(["add_mcp_server", "control_loop", "create_agent", "delete_agent", "get_agent",
-    "list_agent_entries", "list_agents", "list_loops", "list_mcp_servers", "list_models", "publish_agent", "remove_mcp_server",
-    "test_mcp_server", "unpublish_agent", "update_agent"]);
+  expect(admin!.tools.map(tool => tool.name).sort()).toEqual(["add_mcp_server", "connect_account", "control_loop", "create_agent", "delete_agent", "get_agent",
+    "list_agent_entries", "list_agents", "list_conversations", "list_loops", "list_mcp_servers", "list_models", "open_conversation", "publish_agent", "remove_mcp_server",
+    "set_conversation_mode", "set_conversation_state", "test_mcp_server", "unpublish_agent", "update_agent"]);
   expect(knowledge!.tools.map(tool => tool.name).sort()).toEqual(["cancel_knowledge_job", "create_knowledge_base", "forget_memory", "get_knowledge_job",
     "get_memory", "list_knowledge_bases", "list_knowledge_jobs", "list_memories", "preview_dingtalk_knowledge", "query_knowledge",
     "recall_memory", "remember", "restore_memory", "retire_memory", "retry_knowledge_job"]);
+});
+
+test("tenant tools are the Agent writes plus the four conversation tools, and the writes are management-only", () => {
+  expect([...TENANT_TOOLS].sort()).toEqual(["create_agent", "delete_agent", "list_conversations", "open_conversation", "set_conversation_mode", "set_conversation_state", "update_agent"]);
+  expect(TENANT_AGENT_TOOLS).toBe(TENANT_TOOLS);
+  for (const name of ["open_conversation", "set_conversation_state", "set_conversation_mode", "connect_account"]) expect(MANAGEMENT_MCP_TOOLS.has(name)).toBe(true);
+  expect(MANAGEMENT_MCP_TOOLS.has("list_conversations")).toBe(false);
+  const byName = new Map(CONTROL_TOOLS.map(tool => [tool.name, tool] as const));
+  expect(byName.get("list_conversations")).toMatchObject({ effect: "read", scope: "account" });
+  expect(byName.get("connect_account")).toMatchObject({ effect: "write", scope: "account" });
+  for (const name of [...TENANT_TOOLS, "connect_account"]) expect(chatNamespaceOf(name)).toBe("voxloom_admin");
+  for (const group of chatControlNamespaces()) expect(group.tools.length).toBeLessThanOrEqual(32);
 });

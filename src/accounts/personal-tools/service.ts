@@ -3169,6 +3169,8 @@ export class PersonalToolsService implements PersonalHttpService {
           const live = () => this.#store.readRequest(accountId, tracked.requestId);
           return { admin: createAdminPort({
             principal, context: () => wiring.context(principal), tenant: wiring.tenant, currentAgent: { ownerAccountId: request.agent.ownerAccountId, agentId: request.agent.agentId },
+            // The run's own installation, only when it lives in this account's tenant; otherwise the tool asks for installationId.
+            currentInstallation: tracked.installationRef !== null && tracked.installationRef.hostAccountId === accountId ? { installationId: tracked.installationRef.installationId } : null,
             usable: () => this.#selfUsable(tracked),
             confirm: (agentId, change) => this.#proposeSelfChange(tracked, live(), "voxloom_admin.update_agent", change, agentId, accountId),
             proposeControl: (proposal, expectedRevision) => this.#proposeSelfChange(tracked, live(), `voxloom_admin.${proposal.tool}`,

@@ -8,6 +8,10 @@ when `--notes` is omitted.
 
 ## Unreleased
 
+### Conversations and account connection (conversational administration phase 2, C2)
+
+- `voxloom_admin` gains `list_conversations`, `open_conversation`, `set_conversation_state`, `set_conversation_mode` (the account's own Workbench threads and tenant installations; executed in the account worker or in-process, same path as Agent writes) and `connect_account` (begin/check/revoke DWS, A1 or GitHub; `begin` returns the verification step to relay verbatim). DingTalk groups and DMs stay platform conversations managed by the operator. In a same-account hosted chat `installationId` defaults to the current installation. The Workbench thread opening is shared as `openWorkbenchAgentInstallation`.
+
 ### Personal memory tools and page (memory M4)
 
 - Explicit personal-memory read/write from chat and MCP: `list_memories`, `get_memory`, `remember`, `recall_memory`, `retire_memory`, `restore_memory` and `forget_memory` in `voxloom_knowledge` (15 operations, same grants). `forget_memory` is irreversible; the owner may forget in their own personal store. Everything goes through one `PersonalMemoryService`, also behind the new `/api/auth/v1/personal-memory` routes and the Console page 「个人资源 / 记忆」 (list by 档案/观察/待确认/结果, confirm, retire, restore, forget with a second click, 「记住」).

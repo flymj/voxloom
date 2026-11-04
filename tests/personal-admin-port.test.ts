@@ -186,3 +186,17 @@ test("memory tools default agentId to the answering Agent and receipt the Agent 
   expect(log.receipts).toEqual([{ tool: "remember", outcome: "applied", agentId: "current" }]);
   expect(await port.invoke("get_memory", { agentId: "ghost", candidateId: "c" }, signal())).toMatchObject({ ok: false, code: "not_found" });
 });
+
+test("set_conversation_* default to the run's own installation only when the port was given one", async () => {
+  const seen: Array<Record<string, unknown>> = [];
+  const tenant: TenantToolClient = { async invoke(_p, _name, args) { seen.push(args); return ok({ revision: 2 }); } };
+  const make = (currentInstallation: { installationId: string } | null) => createAdminPort({
+    principal, tenant, currentAgent: { ownerAccountId: "alice", agentId: "current" }, currentInstallation,
+    usable: async () => true, context: () => fakeContext, confirm: () => ({}), receipt: () => {},
+  });
+  await make({ installationId: "inst-1" }).invoke("set_conversation_state", { expectedRevision: 1, action: "pause" }, signal());
+  await make({ installationId: "inst-1" }).invoke("set_conversation_mode", { expectedRevision: 1, taskMode: "answer_only" }, signal());
+  await make({ installationId: "inst-1" }).invoke("set_conversation_state", { installationId: "other", expectedRevision: 1, action: "pause" }, signal());
+  await make(null).invoke("set_conversation_state", { expectedRevision: 1, action: "pause" }, signal());
+  expect(seen.map(args => args.installationId)).toEqual(["inst-1", "inst-1", "other", undefined]);
+});
