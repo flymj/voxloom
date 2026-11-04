@@ -184,6 +184,8 @@ const TOOL_SPECS: McpToolSpec[] = [
   { name: "list_knowledge_jobs", description: "The principal's recent knowledge jobs, newest first.", inputSchema: { type: "object", properties: {}, additionalProperties: false } },
   { name: "cancel_knowledge_job", description: "Cancel a running knowledge job.", inputSchema: { type: "object", properties: { jobId: jobIdProperty }, required: ["jobId"], additionalProperties: false } },
   { name: "retry_knowledge_job", description: "Retry a failed knowledge job from where it stopped.", inputSchema: { type: "object", properties: { jobId: jobIdProperty }, required: ["jobId"], additionalProperties: false } },
+  { name: "list_knowledge_shares", description: "The knowledge bases this account lends to the platform or to a group (read-only retrieval): receiver, KB ids and state. Never returns credentials.", inputSchema: { type: "object", properties: {}, additionalProperties: false } },
+  { name: "withdraw_knowledge_share", description: "Withdraw one of this account's knowledge shares. The receiver loses retrieval access immediately and its read token is deleted.", inputSchema: { type: "object", properties: { shareId: { type: "string", minLength: 1, maxLength: 64 } }, required: ["shareId"], additionalProperties: false } },
   { name: "list_memories", description: "List the entries of this account's personal memory for one Agent (excerpts only); scope person lists the cross-Agent layer. status active (default), pending (awaiting confirmation) or all. In chat agentId defaults to the current Agent.", inputSchema: { type: "object", properties: {
     agentId: memoryAgentIdProperty, scope: memoryScopeProperty, status: { type: "string", enum: ["active", "pending", "all"] }, limit: { type: "integer", minimum: 1, maximum: 500 },
   }, additionalProperties: false } },
@@ -306,6 +308,7 @@ const DOMAINS: Record<string, ControlDomain> = {
   list_knowledge_bases: "knowledge", query_knowledge: "knowledge", preview_dingtalk_knowledge: "knowledge",
   create_knowledge_base: "knowledge", get_knowledge_job: "knowledge", list_knowledge_jobs: "knowledge",
   cancel_knowledge_job: "knowledge", retry_knowledge_job: "knowledge",
+  list_knowledge_shares: "knowledge", withdraw_knowledge_share: "knowledge",
   list_memories: "knowledge", get_memory: "knowledge", remember: "knowledge", recall_memory: "knowledge", memory_metrics: "knowledge",
   retire_memory: "knowledge", restore_memory: "knowledge", forget_memory: "knowledge",
   list_skill_candidates: "knowledge", promote_skill_candidate: "knowledge",
@@ -333,6 +336,7 @@ const ANNOTATIONS: Record<string, Pick<ControlToolSpec, "scope" | "effect" | "su
   approve_task: annotation("write", MCP_ONLY), revoke_task_receipt: annotation("write", MCP_ONLY),
   preview_dingtalk_knowledge: annotation("read", BOTH), create_knowledge_base: annotation("write", BOTH), get_knowledge_job: annotation("read", BOTH),
   list_knowledge_jobs: annotation("read", BOTH), cancel_knowledge_job: annotation("write", BOTH), retry_knowledge_job: annotation("write", BOTH),
+  list_knowledge_shares: annotation("read", BOTH), withdraw_knowledge_share: annotation("write", BOTH),
   list_memories: annotation("read", BOTH), get_memory: annotation("read", BOTH), recall_memory: annotation("read", BOTH), memory_metrics: annotation("read", BOTH),
   remember: annotation("write", BOTH), retire_memory: annotation("write", BOTH), restore_memory: annotation("write", BOTH),
   forget_memory: annotation("write", BOTH),
@@ -429,7 +433,7 @@ export const TENANT_AGENT_TOOLS: ReadonlySet<string> = TENANT_TOOLS;
 /** A usage preset may execute and manage its own tasks, but never alter persistent definitions or publications. */
 export const MANAGEMENT_MCP_TOOLS: ReadonlySet<string> = new Set([
   "create_agent", "update_agent", "delete_agent", "publish_agent", "unpublish_agent",
-  "add_mcp_server", "remove_mcp_server", "create_knowledge_base", "cancel_knowledge_job", "retry_knowledge_job",
+  "add_mcp_server", "remove_mcp_server", "create_knowledge_base", "cancel_knowledge_job", "retry_knowledge_job", "withdraw_knowledge_share",
   "remember", "retire_memory", "restore_memory", "forget_memory", "promote_skill_candidate",
   "open_conversation", "set_conversation_state", "set_conversation_mode", "connect_account",
   ...OPERATOR_TOOLS,

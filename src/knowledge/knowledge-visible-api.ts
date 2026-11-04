@@ -9,7 +9,7 @@ const ROUTE = "/api/admin/v1/knowledge/visible";
 
 export interface VisibleKnowledgeBase {
   ref: string;
-  source: "self" | "provisioned" | "user";
+  source: "self" | "provisioned" | "user" | "shared";
   sourceId: string;
   label: string;
   kbId: string;
@@ -20,7 +20,7 @@ export interface VisibleKnowledgeBase {
 
 export interface VisibleKnowledgeSource {
   sourceId: string;
-  kind: "self" | "provisioned" | "user";
+  kind: "self" | "provisioned" | "user" | "shared";
   label: string;
   available: boolean;
 }

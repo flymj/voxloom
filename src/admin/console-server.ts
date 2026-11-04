@@ -120,6 +120,8 @@ import { KnowledgeProvisioner } from "../knowledge/knowledge-provisioner.ts";
 import { preparePersonalKnowledge } from "../knowledge/personal-knowledge.ts";
 import { createMcpHttpHandler } from "../mcp/servers-http.ts";
 import { CapabilityShares } from "../accounts/capability-shares.ts";
+import { KnowledgeShareService } from "../knowledge/knowledge-shares.ts";
+import { KnowledgeSharesHttp } from "../knowledge/knowledge-shares-http.ts";
 import { createShareNotice, staffIdentitiesOf } from "../accounts/share-notice.ts";
 import { pendingShareItems } from "../share-source.ts";
 import { createGrantAdminHandler, GrantAccountHttp, GrantAdminService, skillGrantLevelsAt } from "../grants/http.ts";
@@ -838,9 +840,18 @@ export async function startAdminConsole(options: {
     issue: (accountId, principal, kbIds) => issueKnowLoomTenantToken(accountId, principal, kbIds),
     revoke: (accountId, principal) => revokeKnowLoomTenantToken(accountId, principal),
   });
+  // K1: owner-lent KB read access (root only). Token issue/revoke reuse the provisioner's supervise client.
+  const knowledgeShares = options.accountWorker === true ? null : new KnowledgeShareService({
+    registry, paths: options.paths, credentials,
+    supervise: {
+      issue: (accountId, principal, kbIds) => issueKnowLoomTenantToken(accountId, principal, kbIds),
+      revoke: (accountId, principal) => revokeKnowLoomTenantToken(accountId, principal),
+    },
+  });
   const reconcileKnowledgeProvisions = () => {
     if (closed || knowledgeProvisioner === null) return;
     void knowledgeProvisioner.reconcile();
+    void knowledgeShares?.reconcile();
   };
   let personalService: PersonalToolsService | null = null;
   let twinHost: import("../accounts/personal-tools/digital-twin/composition.ts").TwinHost | null = null;
@@ -1351,6 +1362,7 @@ export async function startAdminConsole(options: {
       const dwsExport = personalService?.dwsExport() ?? null;
       accountContext.kbCreate = new KbCreateService({ ...(dwsExport === null ? {} : { collector: new DwsDingTalkCollector({ runner: dwsExport }) }), ...options.kbCreate, dataRoot: options.paths.root });
       accountContext.kbCreate.start();
+      accountContext.knowledgeShares = new KnowledgeSharesHttp({ auth: accountContext.auth, service: knowledgeShares!, origin });
       accountContext.capabilityShares = new CapabilityShares({ auth: accountContext.auth, registry, origin,
         pluginName: pluginId => personalService?.pluginDisplayName(pluginId) ?? null,
         sharedServer: (accountId, serverId) => {
@@ -1477,6 +1489,10 @@ export async function startAdminConsole(options: {
             } }),
             // Read at call time: the KbCreateService is created after this closure. Receipts live in the platform account store beside the root-level job store.
             ...(principal.anonymous === true || principal.guest === true ? {} : { knowledgeJobs: { port: accountContext.kbCreate ?? null, accounts: registry.accounts() } }),
+            ...(principal.anonymous === true || principal.guest === true || knowledgeShares === null ? {} : { knowledgeShares: {
+              list: (userId: string) => knowledgeShares.list(userId),
+              withdraw: (userId: string, shareId: string) => knowledgeShares.withdraw(userId, shareId),
+            } }),
             ...(principal.anonymous === true || principal.guest === true ? {} : { settingsPaths: prepareAccountTenant(options.paths, principal.userId).paths }),
             ...(principal.anonymous === true || principal.guest === true ? {} : { models: () => listTenantModels(options.paths, principal.userId), knowledge: {
               list: async (userId: string) => {
@@ -1836,6 +1852,8 @@ interface ConsoleAccountContext {
   skillLibrary?: (request: Request) => Promise<Response | null>;
   /** Parent only: what a source account sees of the groups borrowing its capabilities, and its withdraw action. */
   capabilityShares?: CapabilityShares;
+  /** Parent only: the owner API of KnowledgeShares (`/api/auth/v1/knowledge-shares*`). */
+  knowledgeShares?: KnowledgeSharesHttp;
   /** Parent only: `/api/admin/v1/grants*` (operator) and the signed-in account's own grants / withdraw. */
   grants?: (request: Request) => Promise<Response | null>;
   grantShares?: GrantAccountHttp;
@@ -1885,6 +1903,8 @@ async function handleRequest(
   if (personal != null) return personal;
   const capabilityShares = await accounts.capabilityShares?.handle(request);
   if (capabilityShares != null) return capabilityShares;
+  const knowledgeSharesResponse = await accounts.knowledgeShares?.handle(request);
+  if (knowledgeSharesResponse != null) return knowledgeSharesResponse;
   const grantShares = await accounts.grantShares?.handle(request);
   if (grantShares != null) return grantShares;
   const authentication = await accounts.auth?.handle(request);
