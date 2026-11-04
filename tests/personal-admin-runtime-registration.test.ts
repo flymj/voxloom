@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import {
   MAX_HOST_CAPABILITY_GRANTS, MAX_HOST_CAPABILITY_OPERATIONS, RESERVED_HOST_CAPABILITY_NAMESPACES, registerHostCapabilityProviders,
 } from "../node_modules/@aerie/agent-core/src/in-process/host-capabilities.ts";
-import { CHAT_NAMESPACE_MAX_OPERATIONS, CHAT_RESERVED_NAMESPACES } from "../src/control/catalog.ts";
+import { CHAT_MAX_GRANTS, CHAT_NAMESPACE_MAX_OPERATIONS, CHAT_RESERVED_NAMESPACES } from "../src/control/catalog.ts";
 import { adminBindingForDispatch, createAdminCapabilityProviders } from "../src/executor/admin-capability.ts";
 import { agentArtifactBindingForDispatch, createAgentArtifactCapabilityProvider } from "../src/executor/agent-artifacts-capability.ts";
 import { agentCallBindingForDispatch, createAgentCallCapabilityProvider } from "../src/executor/agent-call-capability.ts";
@@ -33,5 +33,9 @@ test("the merged binding of a fully enabled run stays within the Runtime's grant
 
 test("the catalog's mirrored Runtime limits match the Runtime", () => {
   expect(CHAT_NAMESPACE_MAX_OPERATIONS).toBe(MAX_HOST_CAPABILITY_OPERATIONS);
+  expect(CHAT_MAX_GRANTS).toBe(MAX_HOST_CAPABILITY_GRANTS);
+  // A stale node_modules/@aerie/agent-core copy (pre 2026-11-04 Runtime) must fail loudly.
+  expect(MAX_HOST_CAPABILITY_OPERATIONS).toBe(32);
+  expect(MAX_HOST_CAPABILITY_GRANTS).toBe(12);
   expect([...CHAT_RESERVED_NAMESPACES].sort()).toEqual([...RESERVED_HOST_CAPABILITY_NAMESPACES].sort());
 });

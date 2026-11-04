@@ -269,7 +269,8 @@ export const chatControlTools = (): ControlToolSpec[] => CONTROL_TOOLS.filter(sp
 
 /**
  * The chat surface is split into namespaces because the Runtime caps one host-capability provider at
- * `MAX_HOST_CAPABILITY_OPERATIONS` (16) operations and one binding at `MAX_HOST_CAPABILITY_GRANTS` (8) grants.
+ * `MAX_HOST_CAPABILITY_OPERATIONS` (32) operations and one binding at `MAX_HOST_CAPABILITY_GRANTS` (12) grants
+ * (both raised from 16 / 8 on 2026-11-04 for the control-plane namespaces).
  */
 export const CHAT_NAMESPACES = [
   { namespace: "voxloom_admin", providerId: "voxloom.admin", domains: ["agents", "mcp", "loops"] },
@@ -277,7 +278,8 @@ export const CHAT_NAMESPACES = [
 ] as const;
 
 /** Mirrors flyclaw-runtime agent-core `MAX_HOST_CAPABILITY_OPERATIONS` / `RESERVED_HOST_CAPABILITY_NAMESPACES` (not exported from its public entry; tests pin them to the Runtime's values). */
-export const CHAT_NAMESPACE_MAX_OPERATIONS = 16;
+export const CHAT_NAMESPACE_MAX_OPERATIONS = 32;
+export const CHAT_MAX_GRANTS = 12;
 export const CHAT_RESERVED_NAMESPACES: readonly string[] = [
   "host_skills", "control", "skill", "memory", "agent_task", "lsp", "catalog", "resource", "transcript", "mcp",
   "workspace", "file", "fs", "process", "shell", "web", "preview", "patch", "git",
