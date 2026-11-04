@@ -84,7 +84,9 @@ test("adoption preserves all 13 plan, revision, destination and occurrence rows,
     for (const evidence of entry.files) expect(sha(readFileSync(join(entry.path, evidence.relativePath)))).toBe(evidence.sha256);
   }
   expect(f.rows()).toEqual(before);
-  expect(f.schedules.list(uuid("account-a"))).toHaveLength(7);
+  // Adoption preserves every plan row; the default list hides finished one-shots (fired, nothing pending), which this fixture has four of.
+  expect(f.schedules.list(uuid("account-a"), { includeFinished: true })).toHaveLength(7);
+  expect(f.schedules.list(uuid("account-a"))).toHaveLength(3);
   expect(f.schedules.list(uuid("account-b"))).toHaveLength(2);
   expect(f.schedules.list(uuid("account-c"))).toHaveLength(3);
   expect(f.schedules.list(uuid("account-b-source"))).toEqual([]);

@@ -115,6 +115,7 @@ import { annotateMcpApprovalItems, runMcpOperation } from "./self-mcp.ts";
 import { SelfApprovalError, SelfApprovals, type FrozenSelfChange } from "./self-approvals.ts";
 import { runScheduleOperation } from "./self-schedule.ts";
 import type { PersonalScheduleStore } from "./schedule-store.ts";
+import { twinContextArgsSchema } from "./self-protocol.ts";
 import { MCP_OPERATIONS, SCHEDULE_OPERATIONS, type McpOperation } from "./self-protocol.ts";
 import { DINGTALK_MESSAGE_OPERATIONS, dingTalkMessageArgsSchema, dingTalkMessageStatusArgsSchema, type DingTalkMessageArgs, type DingTalkMessageResult } from './dingtalk-message-protocol.ts';
 import { invokeAgentSkills, type InvokeAgentSkills } from "./self-skills.ts";
@@ -974,7 +975,7 @@ export class PersonalToolsService implements PersonalHttpService {
   }
   /** Operations this deployment can actually perform; the rest are reported as self_unavailable. */
   #implementedSelfOperations(tracked?: Tracked, ownerId?: string): ReadonlySet<string> {
-    const ops = new Set<string>(["describe", ...SCHEDULE_OPERATIONS]);
+    const ops = new Set<string>(["describe", "twin_context", ...SCHEDULE_OPERATIONS]);
     if (!this.#rehearsal && (tracked !== undefined || ownerId !== undefined) && this.#ownerMessages?.available(tracked ? principalAccountId(tracked.authority) : ownerId!)) ops.add("send_owner_message");
     if (this.#channelPublisher?.sendDingTalkMessage && this.#channelPublisher?.dingTalkMessageStatus && !this.#rehearsal) for (const op of DINGTALK_MESSAGE_OPERATIONS) ops.add(op);
     if (this.#updateAgent !== undefined) ops.add("update_config");
@@ -3126,6 +3127,19 @@ export class PersonalToolsService implements PersonalHttpService {
             const result = await this.#ownerMessages.send({ userId: principalAccountId(tracked.authority), requestId: tracked.requestId, scope: { runtimeClaim: tracked.claim, connection: tracked.connection }, args, signal: context.signal, deadlineAt: context.deadlineAt, authorize });
             this.#note(tracked, "task.self_management", "Owner 消息投递记录已更新", {operation, outcome:result.status});
             return result;
+          }
+          if (operation === "twin_context") {
+            if (!(await usable()) || tracked.sharedPlugins !== null || live().agent.ownerAccountId !== principalAccountId(tracked.authority)) throw new SelfExecutionError("self_unavailable");
+            const parsed = twinContextArgsSchema.safeParse(args);
+            if (!parsed.success) throw new SelfExecutionError("self_invalid_input");
+            const since = parsed.data.since === undefined ? undefined : Date.parse(parsed.data.since);
+            if (since !== undefined && !Number.isFinite(since)) throw new SelfExecutionError("self_invalid_input");
+            const found = this.#store.twinReceipts(() => null).ownerContext(principalAccountId(tracked.authority), { twinId: parsed.data.twin_id, groupId: parsed.data.group_id, since, limit: parsed.data.limit });
+            return {
+              twins: found.twins.map(twin => ({ twin_id: twin.twinId, name: twin.name, enabled: twin.enabled, groups: twin.groups.map(group => ({ group_id: group.groupId, name: group.name, enabled: group.enabled, messages: group.messages })) })),
+              messages: found.messages.map(m => ({ twin_id: m.twinId, group_id: m.groupId, group_name: m.groupName, message_id: m.messageId, sender_id: m.senderId, sender_name: m.senderName, text: m.text, at: m.at === null ? null : new Date(m.at).toISOString() })),
+              truncated: found.truncated,
+            };
           }
           if (operation === 'send_dingtalk_message' || operation === 'dingtalk_message_status') {
             if (!(await usable()) || this.#rehearsal || live().source.provider !== 'dingtalk') throw new SelfExecutionError('self_channel_unavailable');

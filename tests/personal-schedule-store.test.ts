@@ -39,6 +39,27 @@ describe("schedule store", () => {
     expect(store.list(B)).toEqual([]);
     expect(store.list(A).map(row => row.scheduleId)).toEqual([created.scheduleId]);
   });
+  test("finished one-shots leave list() and the quota; unfired ones still count", () => {
+    const { store, base } = fixture();
+    const once = (i: number) => store.create(base({ schedule: { kind: "once", at: new Date(NOW + 1000 + i).toISOString(), timezone: "Asia/Shanghai" } }));
+    const created = Array.from({ length: 20 }, (_, i) => once(i));
+    expect(code(() => once(99))).toBe("schedule_limit");
+    const due = store.materializeDue(NOW + 60_000);
+    expect(due).toHaveLength(20);
+    // pending runs keep them active
+    expect(code(() => once(99))).toBe("schedule_limit");
+    expect(store.list(A)).toHaveLength(20);
+    for (const occ of due) {
+      expect(store.resolveRun(occ.schedule.scheduleId, occ.scheduledFor, "created", { requestId: `r-${occ.scheduledFor}` }, NOW)).toBe(true);
+      expect(store.recordDelivery(occ.schedule.scheduleId, occ.scheduledFor, "delivered")).toBe(true);
+    }
+    expect(store.list(A)).toEqual([]);
+    expect(store.list(A, { includeFinished: true })).toHaveLength(20);
+    expect(store.get(A, created[0]!.scheduleId)).not.toBeNull();
+    expect(store.listRuns(A, created[0]!.scheduleId, 5)).toHaveLength(1);
+    expect(code(() => once(99))).toBeNull();
+    expect(store.list(A)).toHaveLength(1);
+  });
   test("input limits: message length, interval floor, past once, 20 live schedules", () => {
     const { store, base } = fixture();
     expect(code(() => store.create(base({ message: "" })))).toBe("invalid_input");

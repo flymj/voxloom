@@ -108,6 +108,10 @@ export function isoWithZone(instant: number, timezone: string): string {
 }
 export function describeSchedule(record: ScheduleRecord): string { return summarizeRoutineSchedule(record.schedule); }
 
+/** A one-shot that has fired and has nothing pending: it no longer counts toward the quota nor shows in active lists. */
+const FINISHED_ONE_SHOT = `json_extract(s.schedule_json,'$.kind')='once' AND s.next_run_at IS NULL AND s.last_fired_at IS NOT NULL
+  AND NOT EXISTS (SELECT 1 FROM personal_schedule_runs r WHERE r.schedule_id=s.schedule_id AND (r.outcome='pending' OR r.delivery_outcome='pending'))`;
+
 export class PersonalScheduleStore {
   readonly #db: Database;
   constructor(db: Database) { this.#db = db; }
@@ -134,7 +138,7 @@ export class PersonalScheduleStore {
     if (!parsedSource.success || (parsedSource.data?.kind === "conversation" && (parsedSource.data.agentId !== input.agentId || parsedSource.data.ownerAccountId !== input.userId))) return fail("invalid_input");
     const userId = text(input.userId), owner = text(input.ownerAccountId), agentId = text(input.agentId), requestId = text(input.createdFromRequestId);
     return this.#db.transaction(() => {
-      const live = this.#db.query<{ n: number }, [string]>("SELECT COUNT(*) AS n FROM personal_schedules WHERE user_id=? AND deleted_at IS NULL").get(userId)!.n;
+      const live = this.#db.query<{ n: number }, [string]>(`SELECT COUNT(*) AS n FROM personal_schedules s WHERE s.user_id=? AND s.deleted_at IS NULL AND NOT (${FINISHED_ONE_SHOT})`).get(userId)!.n;
       if (live >= SCHEDULE_LIMIT) return fail("schedule_limit");
       const scheduleId = randomUUID();
       const next = nextRoutineOccurrence(schedule, input.now);
@@ -176,8 +180,9 @@ export class PersonalScheduleStore {
     return this.#db.query("UPDATE personal_schedules SET execution_source_json=? WHERE schedule_id=? AND user_id=? AND revision=? AND execution_source_json IS NULL")
       .run(JSON.stringify(source), schedule.scheduleId, schedule.userId, schedule.revision).changes === 1;
   }
-  list(userId: string): ScheduleRecord[] {
-    return this.#db.query<Row, [string]>("SELECT * FROM personal_schedules WHERE user_id=? AND deleted_at IS NULL ORDER BY created_at,schedule_id").all(userId).map(record);
+  list(userId: string, options?: { includeFinished?: boolean }): ScheduleRecord[] {
+    const filter = options?.includeFinished === true ? "" : ` AND NOT (${FINISHED_ONE_SHOT})`;
+    return this.#db.query<Row, [string]>(`SELECT * FROM personal_schedules s WHERE s.user_id=? AND s.deleted_at IS NULL${filter} ORDER BY s.created_at,s.schedule_id`).all(userId).map(record);
   }
   update(userId: string, scheduleId: string, expectedRevision: number, patch: { message?: unknown; schedule?: unknown; destination?: unknown }, now: number): ScheduleRecord {
     return this.#db.transaction(() => {

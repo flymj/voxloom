@@ -8,7 +8,7 @@ import { createSelfCapabilityProvider, selfBindingForDispatch, SELF_PROVIDER_ID,
 const clientId = "voxloom:self-request";
 const binding: inProcess.HostCapabilityBinding = {
   schema_version: "flyclaw.runtime.host-capability-binding.v1", subject_id: `voxloom.personal:${clientId}`, subject_revision: 3,
-  grants: [{ provider_id: SELF_PROVIDER_ID, operations: ["send_owner_message", "describe", "update_config", ...SCHEDULE_OPERATIONS, ...MCP_OPERATIONS, ...DINGTALK_MESSAGE_OPERATIONS] }],
+  grants: [{ provider_id: SELF_PROVIDER_ID, operations: ["send_owner_message", "twin_context", "describe", "update_config", ...SCHEDULE_OPERATIONS, ...MCP_OPERATIONS, ...DINGTALK_MESSAGE_OPERATIONS] }],
 };
 const context = (extra: Partial<inProcess.HostCapabilityInvocationContext> = {}): inProcess.HostCapabilityInvocationContext => ({
   provider_id: SELF_PROVIDER_ID, subject_id: binding.subject_id, subject_revision: 3,
@@ -34,7 +34,7 @@ test("describe round-trips through the admitted run and a Runtime continuation",
     async invoke(runRef, operation, args) { calls.push({ runRef, operation, args }); return described; },
   });
   expect(provider.namespace).toBe("agent_self");
-  expect(Object.keys(provider.operations)).toEqual(["send_owner_message", ...DINGTALK_MESSAGE_OPERATIONS, "describe", "update_config", ...SCHEDULE_OPERATIONS, ...MCP_OPERATIONS]);
+  expect(Object.keys(provider.operations)).toEqual(["send_owner_message", "twin_context", ...DINGTALK_MESSAGE_OPERATIONS, "describe", "update_config", ...SCHEDULE_OPERATIONS, ...MCP_OPERATIONS]);
   expect(await provider.invoke(context({ client_request_id: "runtime-successor" }), "describe", {})).toEqual(described);
   expect(calls).toEqual([{ runRef: "opaque-run-ref", operation: "describe", args: {} }]);
 });
@@ -71,6 +71,24 @@ test("schedule operations validate strict args and round-trip; identity keys are
     await expect(provider.invoke(context(), op, bad)).rejects.toMatchObject({ code: "self_invalid_input" });
   }
   expect(calls).toHaveLength(1);
+});
+
+test("run_in_background is a listed tool with strict args and a validated result", async () => {
+  const id = "33333333-3333-4333-8333-333333333333";
+  const result = { schedule_id: id, starts_at: "2026-10-07T08:00:01+08:00", report_to: { kind: "task_page" }, note: "后台任务已登记" };
+  const record = run();
+  const calls: Array<{ operation: string; args: Record<string, unknown> }> = [];
+  const provider = createSelfCapabilityProvider({ runForClientRequestId: () => record, async invoke(_ref, operation, args) { calls.push({ operation, args }); return result; } });
+  expect(Object.keys(provider.operations)).toContain("run_in_background");
+  expect(provider.operations.run_in_background!.description).toContain("自包含");
+  expect(await provider.invoke(context(), "run_in_background", { mission: "do it", report_to: "task_page" })).toEqual(result);
+  expect(calls).toEqual([{ operation: "run_in_background", args: { mission: "do it", report_to: "task_page" } }]);
+  for (const bad of [{ mission: "" }, { mission: "m", report_to: "group" }, { mission: "m", userId: "x" }, {}]) {
+    await expect(provider.invoke(context(), "run_in_background", bad)).rejects.toMatchObject({ code: "self_invalid_input" });
+  }
+  expect(calls).toHaveLength(1);
+  const bogus = createSelfCapabilityProvider({ runForClientRequestId: () => record, async invoke() { return { schedule_id: id }; } });
+  await expect(bogus.invoke(context(), "run_in_background", { mission: "m" })).rejects.toBeDefined();
 });
 
 test("schedule schemas explain conversation and authenticated initiator destinations", () => {
@@ -209,4 +227,23 @@ test('native owner message validates recipient-free arguments and bounded receip
  expect(await provider.invoke(context(),'send_owner_message',args)).toEqual({status:'unknown',reason:'delivery_unconfirmed'});
  await expect(provider.invoke(context(),'send_owner_message',{...args,user_id:'other'})).rejects.toMatchObject({code:'self_invalid_input'});
  expect(calls).toEqual([{operation:'send_owner_message',args}]);
+});
+
+test("twin_context is granted, strict on args, and its result is validated against the 48 KiB schema", async () => {
+  expect(selfBindingForDispatch({ enabled: true, personal: {}, clientRequestId: clientId, instructionRevision: 3 })!.grants[0]!.operations).toContain("twin_context");
+  const good = { twins: [{ twin_id: "t", name: "A", enabled: true, groups: [{ group_id: "g", name: "R", enabled: true, messages: 1 }] }], messages: [{ twin_id: "t", group_id: "g", group_name: "R", message_id: "m", sender_id: "s", sender_name: null, text: "hi", at: "2026-11-05T00:00:00.000Z" }], truncated: false };
+  let result: unknown = good;
+  const calls: Array<{ operation: string; args: Record<string, unknown> }> = [];
+  const record = run();
+  const provider = createSelfCapabilityProvider({ runForClientRequestId: () => record, async invoke(_ref, operation, args) { calls.push({ operation, args }); return result as Record<string, unknown>; } });
+  expect(provider.operations.twin_context).toBeDefined();
+  expect(await provider.invoke(context(), "twin_context", { limit: 5 })).toEqual(good);
+  expect(calls).toEqual([{ operation: "twin_context", args: { limit: 5 } }]);
+  await expect(provider.invoke(context(), "twin_context", { limit: 101 })).rejects.toMatchObject({ code: "self_invalid_input" });
+  await expect(provider.invoke(context(), "twin_context", { twin_id: "not-a-uuid" })).rejects.toMatchObject({ code: "self_invalid_input" });
+  await expect(provider.invoke(context(), "twin_context", { extra: 1 })).rejects.toMatchObject({ code: "self_invalid_input" });
+  result = { ...good, messages: Array.from({ length: 100 }, () => ({ ...good.messages[0]!, text: "x".repeat(1000), group_name: "R".repeat(400), message_id: "m".repeat(400) })) };
+  await expect(provider.invoke(context(), "twin_context", {})).rejects.toMatchObject({ code: "self_failed" });
+  result = { ...good, leaked: true };
+  await expect(provider.invoke(context(), "twin_context", {})).rejects.toMatchObject({ code: "self_failed" });
 });
