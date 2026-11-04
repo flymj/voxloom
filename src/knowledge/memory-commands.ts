@@ -1,6 +1,6 @@
 import type { WorkspaceStore } from "../workspaces/workspace-store.ts";
 import type { MemoryAction, MemoryActionKind } from "./memory-actions.ts";
-import { MemoryLifecycleError, type MemoryActor } from "./memory-lifecycle.ts";
+import { humanActor, MemoryLifecycleError, type MemoryActor } from "./memory-lifecycle.ts";
 import { classifyRemember, decideActivation, type InstallationKind, type MemoryGovernance, type MemoryRole } from "./memory-policy.ts";
 
 /**
@@ -222,7 +222,7 @@ function rememberGroup(
   // Option A: only a recognized group rule goes through directly).
   const personal = input.governance === "personal";
   const decision = decideActivation({
-    source: "explicit_remember", scope: "group", proposerRole: uncertain !== null ? "member" : actor.role,
+    source: "explicit_remember", scope: "group", proposerRole: uncertain !== null ? "member" : humanActor(actor).role,
     ...(personal ? { governance: "personal" as const, isOwner: actor.role !== "member", body } : {}),
   });
   if (decision.outcome === "reject") {

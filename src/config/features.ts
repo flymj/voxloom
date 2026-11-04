@@ -18,13 +18,15 @@ export const FEATURES = [
   "group-memory",
   "personal-memory",
   "memory-observation-retrieval",
+  // Host-observed tool/resource outcomes (failed/recovered) remembered per target and injected as MEMORY_OUTCOMES.
+  "outcome-memory",
 ] as const;
 
 export type Feature = (typeof FEATURES)[number];
 
 // DingTalk and Workbench are always on. The personal memory stores ship with
 // them, so `personal-memory` is part of the main line rather than an opt-in.
-export const MAIN_LINE: readonly Feature[] = ["personal-memory"];
+export const MAIN_LINE: readonly Feature[] = ["personal-memory", "outcome-memory"];
 export const ALL: readonly Feature[] = FEATURES;
 
 export const FEATURE_DISABLED_MESSAGE = "该功能未在本构建中启用（VOXLOOM_FEATURES）";

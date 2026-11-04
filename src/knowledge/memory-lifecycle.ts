@@ -38,8 +38,9 @@ export const UNCONFIRMED_TTL_MS = 30 * DAY_MS;
 export const JOURNAL_SUMMARY_RETENTION_MS = 30 * DAY_MS;
 const SHORT_TEXT = 4;
 
-export type MemoryActorRole = "operator" | "steward" | "member";
-export type MemoryVia = "group" | "cli" | "console";
+export type MemoryActorRole = "operator" | "steward" | "member" | "host";
+/** "host" = the VoxLoom host itself (outcome memory); it may only touch rows it wrote (origin host_outcome). */
+export type MemoryVia = "group" | "cli" | "console" | "host";
 
 export interface MemoryActor {
   actorId: string | null;
@@ -52,6 +53,16 @@ export interface MemoryActor {
    */
   stewards?: ReadonlySet<string>;
 }
+
+/** Confirmation authority belongs to people: the host actor never confirms anything. */
+export function humanActor(actor: MemoryActor): MemoryActor & { role: "operator" | "steward" | "member" } {
+  if (actor.role === "host") throw new MemoryLifecycleError("forbidden", "host_actor_cannot_confirm");
+  return actor as MemoryActor & { role: "operator" | "steward" | "member" };
+}
+
+/** Host-generated outcome rows are written, revised and retired by this actor only. */
+export const HOST_OUTCOME_ACTOR: MemoryActor = { actorId: null, role: "host", via: "host" };
+export const HOST_OUTCOME_ORIGIN = "host_outcome";
 
 export type LifecycleAction = "retire" | "supersede" | "restore" | "edit" | "forget";
 
@@ -111,6 +122,8 @@ export interface AuthorizationTarget {
   confirmedByActorId: string | null;
   /** M3: the group confirmer is a current steward. */
   confirmedBySteward?: boolean;
+  /** Needed by the host actor, which may only touch origin host_outcome rows. */
+  origin?: string;
 }
 
 /**
@@ -123,6 +136,11 @@ export function authorizeLifecycle(
   target: AuthorizationTarget,
   actor: MemoryActor,
 ): { allowed: boolean; reason: string } {
+  if (actor.role === "host") {
+    return target.origin === HOST_OUTCOME_ORIGIN && (action === "retire" || action === "supersede")
+      ? { allowed: true, reason: "host_outcome" }
+      : { allowed: false, reason: "host_actor_limited_to_outcome_rows" };
+  }
   if (target.scope === "member") {
     // Member rows are never written in group installations; only the operator
     // may process leftovers (forget-subject).
@@ -888,7 +906,7 @@ export class MemoryLifecycleService {
       // An automatic observation must carry human inbound provenance unless it
       // is a Dream entry (validated against host handles) or an operator write.
       const wantsActivation = input.activate;
-      const activate = wantsActivation?.tier === "observation" && input.origin !== "dream" && humanActors.length === 0
+      const activate = wantsActivation?.tier === "observation" && input.origin !== "dream" && input.origin !== HOST_OUTCOME_ORIGIN && humanActors.length === 0
         ? undefined : wantsActivation;
       const claimedBy = humanActors[0] ?? null;
       const verified = humanActors.length >= 2 ? "multi_source" : null;
@@ -937,7 +955,7 @@ export class MemoryLifecycleService {
       if (actor.via === "group" && row.content_form === "transcript") {
         throw new MemoryLifecycleError("transcript_requires_edit", "transcript entries must be edited by an operator first");
       }
-      const decision = authorizeConfirm({ source: storedSourceClass(row), scope: row.scope }, actor, requestedUse);
+      const decision = authorizeConfirm({ source: storedSourceClass(row), scope: row.scope }, humanActor(actor), requestedUse);
       if (!decision.allowed) {
         const code = decision.reason === "member_scope" ? "forbidden" : decision.reason === "requires_steward" ? "needs_steward" : decision.reason;
         throw new MemoryLifecycleError(code, decision.reason, { action: "confirm", candidateId, actor });
@@ -968,7 +986,7 @@ export class MemoryLifecycleService {
         throw new MemoryLifecycleError("invalid_state", "only active observations or legacy_auto rows can be promoted");
       }
       if (row.expires_at !== null && row.expires_at <= now) throw new MemoryLifecycleError("expired", "memory entry has expired");
-      const decision = authorizeConfirm({ source: storedSourceClass(row), scope: row.scope }, actor, requestedUse);
+      const decision = authorizeConfirm({ source: storedSourceClass(row), scope: row.scope }, humanActor(actor), requestedUse);
       if (!decision.allowed) {
         const code = decision.reason === "member_scope" ? "forbidden" : decision.reason === "requires_steward" ? "needs_steward" : decision.reason;
         throw new MemoryLifecycleError(code, decision.reason, { action: "promote", candidateId, actor });
@@ -1015,7 +1033,7 @@ export class MemoryLifecycleService {
     const decision = authorizeLifecycle(action, {
       scope: row.scope, use: row.use, tier: row.tier, confirmedVia: row.confirmed_via,
       proposerActorId: row.proposer_actor_id, confirmedByActorId: row.confirmed_by_actor_id,
-      confirmedBySteward: confirmedByPrivileged(row),
+      confirmedBySteward: confirmedByPrivileged(row), origin: row.origin,
     }, actor);
     if (!decision.allowed) {
       throw new MemoryLifecycleError("forbidden", decision.reason, { action, candidateId: row.candidate_id, actor });
@@ -1034,7 +1052,7 @@ export class MemoryLifecycleService {
     return authorizeLifecycle(action, {
       scope: row.scope, use: row.use, tier: row.tier, confirmedVia: row.confirmed_via,
       proposerActorId: row.proposer_actor_id, confirmedByActorId: row.confirmed_by_actor_id,
-      confirmedBySteward: confirmedByPrivileged(row),
+      confirmedBySteward: confirmedByPrivileged(row), origin: row.origin,
     }, actor);
   }
 
@@ -1099,7 +1117,8 @@ export class MemoryLifecycleService {
     if (row.status !== "active") throw new MemoryLifecycleError("invalid_state", "only active entries can be retired");
     this.#db.query("UPDATE dynamic_candidates SET status='retired',deactivated_at=?,revision=revision+1,updated_at=? WHERE candidate_id=?")
       .run(now, now, row.candidate_id);
-    this.#writeTombstone(row, "retired", actor);
+    // A host recovery note is not a human withdrawal: only people write tombstones.
+    if (actor.role !== "host") this.#writeTombstone(row, "retired", actor);
     this.#audit("retire", "applied", { candidateId: row.candidate_id, actor });
     return this.get(row.candidate_id)!;
   }
@@ -1123,11 +1142,29 @@ export class MemoryLifecycleService {
       if (title === "" || title.length > 120 || content === "" || content.length > 64_000) {
         throw new MemoryLifecycleError("invalid_input", "replacement is invalid");
       }
-      const verdict = this.#tombstoneVerdict(tombstoneKey(title, content), "operator", old.scope, old.subject_actor_id);
+      const host = actor.role === "host";
+      const verdict = host ? { verdict: "clear" as const } : this.#tombstoneVerdict(tombstoneKey(title, content), "operator", old.scope, old.subject_actor_id);
       if (verdict.verdict === "needs_restore" && replacement.restore !== true) {
         throw new MemoryLifecycleError("tombstoned", "replacement matches withdrawn content; pass restore explicitly");
       }
       const candidateId = crypto.randomUUID();
+      if (host) {
+        // Host outcome revision: same automatic observation shape as create(), no confirmer, no tombstone for the old body.
+        this.#db.query(`INSERT INTO dynamic_candidates(
+            candidate_id,short_code,source_runtime_run_id,kind,source_message_ids_json,title,content,content_digest,title_digest,
+            content_form,status,tier,use,scope,origin,created_by_agent_id,supersedes_candidate_id,
+            source_refs_json,expires_at,revision,created_at,updated_at,activated_at)
+          VALUES(?,?,?,?,'[]',?,?,?,?,'summary','active','observation','retrieval','group',?,?,?,'[]',?,1,?,?,?)`)
+          .run(candidateId, this.#shortCode(this.#db), `supersede:${oldCandidateId}:${candidateId}`, old.kind, title, content,
+            rawDigest(content), memoryDigest(title), HOST_OUTCOME_ORIGIN, old.created_by_agent_id, oldCandidateId,
+            now + UNCONFIRMED_TTL_MS, now, now, now);
+        this.#insertTerms(candidateId, title, content);
+        this.#db.query("UPDATE dynamic_candidates SET status='superseded',deactivated_at=?,revision=revision+1,updated_at=? WHERE candidate_id=?")
+          .run(now, now, oldCandidateId);
+        this.#db.query("DELETE FROM dynamic_terms WHERE candidate_id=?").run(oldCandidateId);
+        this.#audit("supersede", "applied", { candidateId: oldCandidateId, actor, detail: { replacement: candidateId } });
+        return { old: this.get(oldCandidateId)!, entry: this.get(candidateId)! };
+      }
       this.#db.query(`INSERT INTO dynamic_candidates(
           candidate_id,short_code,source_runtime_run_id,kind,source_message_ids_json,title,content,content_digest,title_digest,
           content_form,status,tier,use,scope,origin,proposer_actor_id,confirmed_by_actor_id,confirmed_via,supersedes_candidate_id,

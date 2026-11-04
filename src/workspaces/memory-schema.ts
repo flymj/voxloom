@@ -16,7 +16,7 @@ import { memoryDigest, termsSignature } from "../knowledge/memory-tombstones.ts"
 export const MEMORY_ORIGINS = [
   "observer", "observer_fallback", "qa_accumulator", "explicit_distill",
   "explicit_remember", "feedback", "dream", "operator", "agent_tool",
-  "legacy_unknown",
+  "legacy_unknown", "host_outcome",
 ] as const;
 export type MemoryOrigin = (typeof MEMORY_ORIGINS)[number];
 
@@ -26,7 +26,7 @@ const DYNAMIC_CANDIDATES_V21 = `
     short_code TEXT,
     source_runtime_run_id TEXT NOT NULL UNIQUE,
     kind TEXT NOT NULL DEFAULT 'solution' CHECK(kind IN (
-      'solution','decision','suggestion','issue','convention','preference'
+      'solution','decision','suggestion','issue','convention','preference','outcome'
     )),
     source_message_ids_json TEXT NOT NULL DEFAULT '[]',
     title TEXT NOT NULL,
@@ -311,7 +311,7 @@ const MEMORY_INJECTION_TABLES = `
     candidate_id TEXT NOT NULL,
     candidate_revision INTEGER NOT NULL,
     content_digest TEXT NOT NULL,
-    channel TEXT NOT NULL CHECK(channel IN ('profile','retrieval')),
+    channel TEXT NOT NULL CHECK(channel IN ('profile','retrieval','outcome')),
     ordinal INTEGER NOT NULL,
     runtime_session_id TEXT NOT NULL,
     state TEXT NOT NULL CHECK(state IN ('frozen','submitted','dropped_before_submit')),
@@ -386,10 +386,67 @@ const MEMORY_M5_TABLES = `
   );
 `;
 
+/**
+ * Workspace 28 (outcome memory): per-target failure bookkeeping. Holds labels
+ * and codes only (host-generated), never entry text; candidate_id points at the
+ * current active failure row, NULL when none.
+ */
+const MEMORY_OUTCOME_INDEX_TABLE = `
+  CREATE TABLE IF NOT EXISTS memory_outcome_index(
+    target_key TEXT PRIMARY KEY,
+    target_kind TEXT NOT NULL,
+    target_label TEXT NOT NULL,
+    candidate_id TEXT,
+    failures INTEGER NOT NULL DEFAULT 0,
+    first_failed_at INTEGER,
+    last_failed_at INTEGER,
+    last_succeeded_at INTEGER,
+    last_code TEXT,
+    updated_at INTEGER NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_memory_outcome_index_failed ON memory_outcome_index(last_failed_at);
+  CREATE INDEX IF NOT EXISTS idx_memory_outcome_index_candidate ON memory_outcome_index(candidate_id);
+`;
+
+/**
+ * Workspace 28: widens two CHECK constraints (dynamic_candidates.kind and
+ * memory_injections.channel) by rebuilding the table from its own stored DDL,
+ * so every column added by ALTER since v21 and every index is preserved.
+ * Detects its own completion from the stored DDL. dynamic_terms references
+ * dynamic_candidates, so it is dropped and refilled around the rebuild (as v21).
+ */
+function rebuildWithWiderCheck(db: Database, table: string, widen: (ddl: string) => string, terms: boolean): void {
+  const found = db.query("SELECT sql FROM sqlite_master WHERE type='table' AND name=?").get(table) as { sql: string } | null;
+  if (found === null || found.sql.includes("'outcome'")) return;
+  const indexes = (db.query("SELECT sql FROM sqlite_master WHERE type='index' AND tbl_name=? AND sql IS NOT NULL").all(table) as { sql: string }[]).map(row => row.sql);
+  const saved = terms ? db.query("SELECT candidate_id,term FROM dynamic_terms").all() as { candidate_id: string; term: string }[] : [];
+  const temp = `${table}_v28`;
+  const ddl = widen(found.sql).replace(new RegExp(`^CREATE TABLE\\s+"?${table}"?`), `CREATE TABLE ${temp}`);
+  if (terms) db.exec("DROP TABLE dynamic_terms");
+  db.exec(ddl);
+  db.exec(`INSERT INTO ${temp} SELECT * FROM ${table}`);
+  db.exec(`DROP TABLE ${table}`);
+  db.exec(`ALTER TABLE ${temp} RENAME TO ${table}`);
+  for (const sql of indexes) db.exec(sql);
+  if (terms) {
+    db.exec(`
+      CREATE TABLE dynamic_terms(
+        candidate_id TEXT NOT NULL REFERENCES dynamic_candidates(candidate_id),
+        term TEXT NOT NULL,
+        PRIMARY KEY(candidate_id,term)
+      );
+      CREATE INDEX IF NOT EXISTS idx_dynamic_term ON dynamic_terms(term);
+    `);
+    const insert = db.query("INSERT OR IGNORE INTO dynamic_terms(candidate_id,term) VALUES(?,?)");
+    for (const row of saved) insert.run(row.candidate_id, row.term);
+  }
+}
+
 export function ensureMemorySchema(db: Database, now: number): void {
   db.exec(MEMORY_TABLES);
   db.exec(MEMORY_INJECTION_TABLES);
   db.exec(MEMORY_M5_TABLES);
+  db.exec(MEMORY_OUTCOME_INDEX_TABLE);
   // M4: diagnostics only (plan "knowledge_queries 增加 inbox_id").
   if (tableExists(db, "knowledge_queries")) addColumn(db, "knowledge_queries", "inbox_id", "TEXT");
   if (!tableExists(db, "dynamic_candidates")) db.exec(DYNAMIC_CANDIDATES_V21);
@@ -426,6 +483,11 @@ export function ensureMemorySchema(db: Database, now: number): void {
   // Workspace 25: what a retrieval injection actually rendered (full / truncated / dropped_budget); NULL = not recorded.
   addColumn(db, "memory_injections", "render_state",
     "TEXT CHECK(render_state IS NULL OR render_state IN ('full','truncated','dropped_budget'))");
+  // Workspace 28: 'outcome' joins the kind and channel CHECKs of tables created before it.
+  rebuildWithWiderCheck(db, "dynamic_candidates",
+    ddl => ddl.replace(/'preference'(\s*)\)/, "'preference','outcome'$1)"), true);
+  rebuildWithWiderCheck(db, "memory_injections",
+    ddl => ddl.replace("IN ('profile','retrieval')", "IN ('profile','retrieval','outcome')"), false);
 }
 
 export function readMigrationAudit(db: Database): MemoryMigrationAudit | null {
