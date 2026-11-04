@@ -211,6 +211,8 @@ describe("buildDwsLaunch", () => {
   test("unsandboxed launch has the exact replaced environment, cwd and argv", () => {
     const { binary, made } = setup();
     process.env.VOXLOOM_CANARY_SECRET = "leak"; process.env.DWS_CLIENT_SECRET = "leak";
+    const ambientProxy = process.env.VOXLOOM_DWS_HTTP_PROXY;
+    delete process.env.VOXLOOM_DWS_HTTP_PROXY;
     try {
       const deadline = Date.now() + 5_000;
       const launch = buildDwsLaunch({ mode: "unsandboxed", binary, dir: made.dir, argv: ["auth", "login", "--device"], deadline });
@@ -222,7 +224,26 @@ describe("buildDwsLaunch", () => {
         DWS_CONFIG_DIR: made.config, DWS_KEYCHAIN_DIR: made.keychain, DWS_DISABLE_KEYCHAIN: "1",
       });
       expect(JSON.stringify(launch)).not.toContain("leak");
-    } finally { delete process.env.VOXLOOM_CANARY_SECRET; delete process.env.DWS_CLIENT_SECRET; }
+    } finally {
+      delete process.env.VOXLOOM_CANARY_SECRET; delete process.env.DWS_CLIENT_SECRET;
+      if (ambientProxy !== undefined) process.env.VOXLOOM_DWS_HTTP_PROXY = ambientProxy;
+    }
+  });
+  test("the operator DWS proxy is mapped into both launch modes and never taken from ambient env", () => {
+    const { binary, made } = setup();
+    const proxy = "http://ptg-green-proxy.eng.t-head.cn:3128";
+    const env = { VOXLOOM_DWS_HTTP_PROXY: proxy, HTTPS_PROXY: "http://ambient.example:1" };
+    const unsandboxed = buildDwsLaunch({ mode: "unsandboxed", binary, dir: made.dir, argv: [], deadline: Date.now() + 5_000, env });
+    expect(unsandboxed.prepared.environment.HTTPS_PROXY).toBe(proxy);
+    expect(unsandboxed.prepared.environment.HTTP_PROXY).toBe(proxy);
+    expect(unsandboxed.prepared.environment.NO_PROXY).toBe("localhost,127.0.0.1,::1");
+    const fixture = setup(realpathSync(join(import.meta.dir, "fixtures")));
+    const invocations = join(fixture.root, "invocations"); mkdirSync(invocations, { mode: 0o700 });
+    const sandboxed = buildDwsLaunch({ mode: "sandboxed", binary: fixture.binary, dir: fixture.made.dir, argv: [], deadline: Date.now() + 5_000, platform: "darwin", temporaryRoot: invocations, env });
+    expect(sandboxed.prepared.environment.HTTPS_PROXY).toBe(proxy);
+    const bare = buildDwsLaunch({ mode: "unsandboxed", binary, dir: made.dir, argv: [], deadline: Date.now() + 5_000, env: {} });
+    expect(bare.prepared.environment.HTTPS_PROXY).toBeUndefined();
+    expect(() => buildDwsLaunch({ mode: "unsandboxed", binary, dir: made.dir, argv: [], deadline: Date.now() + 5_000, env: { VOXLOOM_DWS_HTTP_PROXY: "http://user:pw@proxy.example:1" } })).toThrow("plugin_proxy_invalid");
   });
   test("rejects directories outside the layout, bad argv and past deadlines", () => {
     const { binary, made, root } = setup();

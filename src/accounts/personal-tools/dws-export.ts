@@ -155,6 +155,7 @@ export function createDwsExportRunner(options: DwsExportRunnerOptions): DwsExpor
       try {
         launch = buildDwsLaunch({
           mode, binary, dir, argv: fullArgv, deadline: clock() + (opts.timeoutMs ?? DEFAULT_LIFETIME_MS),
+          env: runtime.env,
           ...(mode === "sandboxed" ? { temporaryRoot: runtime.dirs.ensureInvocationRoot() } : {}),
         });
       } catch { throw new DwsExportError("dws_login_required"); }

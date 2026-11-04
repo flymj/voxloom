@@ -1,4 +1,5 @@
 import { join } from "node:path";
+import { pluginProxyEnvironment } from "../../plugins/command-host.ts";
 import { preparePersonalIsolation, type PersonalIsolationPlatform, type PreparedPersonalIsolation } from "./isolation.ts";
 import { preparePersonalProviderEnvironment } from "./provider-environment.ts";
 import type { DwsBinaryResult } from "./dws-binary.ts";
@@ -30,6 +31,8 @@ export interface DwsLaunchInput {
   temporaryRoot?: string;
   /** Test injection for the sandbox builder; defaults to process.platform. */
   platform?: PersonalIsolationPlatform;
+  /** Operator proxy selection only (VOXLOOM_DWS_HTTP_PROXY); never ambient process.env. */
+  env?: Readonly<Record<string, string | undefined>>;
 }
 export interface DwsLaunch {
   prepared: PreparedPersonalIsolation;
@@ -45,6 +48,9 @@ export function buildDwsLaunch(input: DwsLaunchInput): DwsLaunch {
   if (typeof input.deadline !== "number" || !Number.isFinite(input.deadline)) invalid();
   // Validates the layout, owner/mode and symlinks, and yields the fixed DWS_* values.
   const dws = preparePersonalProviderEnvironment({ executable: "dws", version: "1.0.62", authRoot: input.dir });
+  // The deployment proxy is operator configuration the DWS CLI needs to reach mcp-gw.dingtalk.com
+  // from hosts whose resolver cannot; it is validated and mapped, never inherited from ambient env.
+  const proxy = pluginProxyEnvironment("dws", { ...(input.env ?? process.env) });
   if (input.mode === "unsandboxed") {
     return {
       deadlineAt: input.deadline,
@@ -54,6 +60,7 @@ export function buildDwsLaunch(input: DwsLaunchInput): DwsLaunch {
         environment: {
           PATH: "/usr/bin:/bin", LANG: "en_US.UTF-8", HOME: join(input.dir, "home"), TMPDIR: join(input.dir, "tmp"),
           DWS_CONFIG_DIR: dws.DWS_CONFIG_DIR!, DWS_KEYCHAIN_DIR: dws.DWS_KEYCHAIN_DIR!, DWS_DISABLE_KEYCHAIN: dws.DWS_DISABLE_KEYCHAIN!,
+          ...proxy,
         },
       },
     };
@@ -66,7 +73,7 @@ export function buildDwsLaunch(input: DwsLaunchInput): DwsLaunch {
   // Isolation supplies HOME/TMPDIR/cwd; only the reviewed nonsecret DWS_* paths are layered on.
   return {
     deadlineAt: input.deadline,
-    prepared: { command: isolated.command, cwd: isolated.cwd, environment: { ...isolated.environment, ...dws } },
+    prepared: { command: isolated.command, cwd: isolated.cwd, environment: { ...isolated.environment, ...proxy, ...dws } },
     invocationDir: join(isolated.cwd, ".."),
   };
 }

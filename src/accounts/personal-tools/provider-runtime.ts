@@ -50,6 +50,8 @@ export interface DwsProviderRuntime {
   /** Same store and supervision as `host`, with a 24 MiB output ceiling: only the DingTalk document export uses it. */
   readonly exportHost?: PersonalProcessHost;
   readonly dirs: PersonalCredentialDirs;
+  /** Frozen operator environment snapshot taken at construction; the launch plan reads its proxy selection from here. */
+  readonly env: Readonly<Record<string, string | undefined>>;
   readiness(): DwsReadiness;
   /** Synchronously throws Error(reason code) unless DWS is ready. */
   assertReady(): void;
@@ -87,6 +89,6 @@ export function createDwsProviderRuntime(options: DwsProviderRuntimeOptions): Dw
   const capturedHost = new PersonalProcessHost({ store, assertReady: () => { dirs.assertRootValid(); const mode=resolveProviderRunMode(env,options.platform??process.platform);if(typeof mode==="object")throw Error(mode.notReady); }, ...(supervisor ? { supervisor } : {}) });
   const host=new PersonalProcessHost({store,assertReady,...(supervisor?{supervisor}:{})});
   const exportHost=new PersonalProcessHost({store,assertReady,maxOutputBytes:DWS_EXPORT_OUTPUT_BYTES,...(supervisor?{supervisor}:{})});
-  return { host, capturedHost, exportHost, dirs, readiness, assertReady, verifyBinary: () => verifyDwsBinary({ env }),
+  return { host, capturedHost, exportHost, dirs, env, readiness, assertReady, verifyBinary: () => verifyDwsBinary({ env }),
     shutdown: async () => { await service?.shutdown(); } };
 }
