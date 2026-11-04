@@ -14,6 +14,7 @@ import { MyClient, MyError, toMyError, type FetchLike } from "./client.ts";
 import { establishMcpSession } from "../mcp-bridge/login.ts";
 import { encodeMcpSession, parseMcpSession, parseProfileCookie, readMcpSession, validatePersonalProfile } from "../mcp-bridge/session.ts";
 import { McpClient } from "../../mcp/client.ts";
+import { accountCommand, conversationCommand, memoryCommand, operatorCommand, type ControlDeps } from "./control-commands.ts";
 import {
   canonicalOrigin, listSessions, loadSession, NO_SESSION_HINT, readLastOrigin,
   resolveSession, savePersonalSession, sessionSecrets, type CliSession,
@@ -91,7 +92,19 @@ async function dispatch(args: readonly string[], context: MyContext): Promise<Cl
   if (group === "agent") return agent(action, rest, context);
   if (group === "discover") return discover(action === undefined ? [] : [action, ...rest], context);
   if (group === "knowledge") return knowledge(action === undefined ? [] : [action, ...rest], context);
-  if (group === "accounts" || group === "account") return accounts(action, rest, context);
+  if (group === "accounts") return accounts(action, rest, context);
+  if (group === "memory" || group === "conversation" || group === "account" || group === "operator") {
+    const deps: ControlDeps = {
+      json: context.json,
+      server: (options) => resolveSession(context.paths, options.values.get("--server")).origin,
+      open: (origin) => openPersonalMcp(origin, context),
+      prompt: (label) => (context.prompt ?? readMaskedSecret)(label),
+    };
+    if (group === "memory") return memoryCommand(action, rest, deps);
+    if (group === "conversation") return conversationCommand(action, rest, deps);
+    if (group === "account") return accountCommand(action, rest, deps);
+    return operatorCommand(action, rest[0], rest.slice(1), deps);
+  }
   if (group === "receipt") return receipt(action, rest, context);
   if (group === "models" || group === "model") return models(action, rest, context);
   if (group === "task") return task(action, rest, context);
@@ -100,7 +113,7 @@ async function dispatch(args: readonly string[], context: MyContext): Promise<Cl
   if (group === "capability-shares") return capabilityShares(action, rest, context);
   if (group === "grants") return grants(action, rest, context);
   if (group === "skill-library") return skillLibrary(action, rest, context);
-  throw new Error("用法：voxloom my login|register|status|logout|team|agent|discover|knowledge|accounts|receipt|task|loop|mcp|capability-shares|grants|skill-library ...");
+  throw new Error("用法：voxloom my login|register|status|logout|team|agent|discover|knowledge|accounts|receipt|task|loop|mcp|capability-shares|grants|skill-library|memory|conversation|account|operator ...");
 }
 
 function rejectPassword(args: readonly string[]): void {
