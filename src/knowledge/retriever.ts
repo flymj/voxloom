@@ -16,8 +16,10 @@ export interface KnowledgeRetrieverOptions {
   sources?: "all" | "static" | "dynamic";
   /**
    * M11: unconfirmed (observation / legacy_auto) dynamic rows. "exclude" drops
-   * them; "include" keeps them at UNCONFIRMED_MEMORY_WEIGHT. Omitted: follows
-   * the `memory-observation-retrieval` feature (default off).
+   * them; "include" keeps them at UNCONFIRMED_MEMORY_WEIGHT. Omitted: a
+   * personal store (owner x agent governance) always includes them; group and
+   * installation stores follow the `memory-observation-retrieval` feature
+   * (default off).
    */
   unconfirmed?: "exclude" | "include";
 }
@@ -94,7 +96,8 @@ export class KnowledgeRetriever {
     if (!Number.isSafeInteger(now) || now < 0) throw new Error("knowledge clock is invalid");
     // Expired or non-active memory entries are filtered at read time (G1 (a)).
     const documentCount = Math.max(1, this.#store.activeStaticDocumentCount(now));
-    const includeUnconfirmed = (this.#unconfirmed ?? (featureEnabled("memory-observation-retrieval") ? "include" : "exclude")) === "include";
+    const includeUnconfirmed = (this.#unconfirmed
+      ?? (this.#store.memoryScopeKind() === "personal" || featureEnabled("memory-observation-retrieval") ? "include" : "exclude")) === "include";
     const grouped = new Map<string, ScoredCandidate>();
     for (const row of this.#store.queryStaticCandidates(terms, now)) {
       const dynamic = row.segmentSet === "dynamic";
