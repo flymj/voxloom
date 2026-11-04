@@ -54,7 +54,14 @@ task already exists; create a new task when the person asks for new work.
 the turn**. Do not spin on `get_task`/`task_events`; the task continues without
 the MCP connection. Aerie's host watches the task in the background and injects
 a completion notice; otherwise query once when the person asks. Reconnecting
-later with the same profile and task id is supported.
+later with the same profile and task id is supported. `get_task` and
+`task_events` accept `waitSeconds` (0-60) to wait for completion or new events
+instead of polling.
+
+`submit_task` accepts an optional `files` array (up to 8 items of `name`,
+`mediaType` and `contentBase64`) that reaches the Agent as task attachments.
+Limits are 512 KiB per file and 2 MiB in total after decoding, and a personal
+mcp-scoped token is required (not anonymous sessions or published-entry calls).
 
 ## Create and configure your own Agent
 

@@ -153,6 +153,17 @@ export class AccountHttp {
     return bearer === null ? null : this.store.getAccessToken(bearer[1]!, this.origin);
   }
 
+  /** How a chat request authenticated, with the credential's real expiry (ms epoch) when the store knows it. */
+  chatCredential(request: Request): { kind: "user_token" | "cookie"; expiresAt: number | null } | null {
+    const authorization = request.headers.get("authorization");
+    if (authorization === null) {
+      const token = this.sessionToken(request);
+      return token === null ? null : { kind: "cookie", expiresAt: this.store.getSessionExpiry(token) };
+    }
+    const bearer = /^Bearer (vlu_[A-Za-z0-9_-]{43})$/iu.exec(authorization);
+    return bearer === null ? null : { kind: "user_token", expiresAt: this.store.getAccessTokenExpiry(bearer[1]!, this.origin) };
+  }
+
   async handle(request: Request): Promise<Response | null> {
     const path = new URL(request.url).pathname;
     if (!path.startsWith("/api/auth/v1/")) return null;

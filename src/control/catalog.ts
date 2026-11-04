@@ -10,7 +10,8 @@ export const MCP_INBOUND_PROTOCOL_VERSION = "2024-11-05";
 export const MCP_INBOUND_SERVER_NAME = "voxloom-inbound-mcp";
 export const MCP_INBOUND_SERVER_VERSION = "1.0.0";
 export const MCP_INBOUND_PATH = "/api/mcp/v1";
-export const MCP_MAX_REQUEST_BYTES = 1024 * 1024;
+/** 4 MiB: room for submit_task.files (2 MiB decoded, base64-encoded) inside one JSON-RPC request. */
+export const MCP_MAX_REQUEST_BYTES = 4 * 1024 * 1024;
 
 /** A tool call's business outcome. `isError` maps to MCP `isError`; credentials and paths never enter a payload. */
 export interface ToolOutcome { isError: boolean; payload: unknown }
@@ -120,6 +121,11 @@ const TOOL_SPECS: McpToolSpec[] = [
     agent: refProperty, input: { type: "string", minLength: 1, maxLength: 64000 }, idempotencyKey: { type: "string", minLength: 1, maxLength: 200 },
     teamId: { type: "string", minLength: 1, maxLength: 128, description: "Team selection from list_teams; requires teamRevision." },
     teamRevision: { type: "integer", minimum: 1, description: "The exact team revision to run under; requires teamId." },
+    files: { type: "array", maxItems: 8, description: "Up to 8 files, 512 KiB each / 2 MiB total after decoding, authenticated principals only; they reach the Agent as task attachments.", items: { type: "object", properties: {
+      name: { type: "string", minLength: 1, maxLength: 255, description: "File name without path separators." },
+      mediaType: { type: "string", maxLength: 128, pattern: "^[a-z0-9!#$&^_.+-]+/[a-z0-9!#$&^_.+-]+$", description: "Media type such as text/plain." },
+      contentBase64: { type: "string", description: "Standard base64 of the file bytes." },
+    }, required: ["name", "mediaType", "contentBase64"], additionalProperties: false } },
   }, required: ["agent", "input", "idempotencyKey"], additionalProperties: false } },
   { name: "list_teams", description: "Teams coordinated by the principal, with the exact revision submit_task requires. Empty when the principal coordinates none.", inputSchema: { type: "object", properties: {}, additionalProperties: false } },
   { name: "list_loops", description: "Continuous tasks whose source belongs to the principal, newest first.", inputSchema: { type: "object", properties: {}, additionalProperties: false } },
@@ -128,12 +134,12 @@ const TOOL_SPECS: McpToolSpec[] = [
     expectedRevision: { type: "integer", minimum: 1 },
     action: { type: "string", enum: ["pause", "resume", "stop"] },
   }, required: ["loopId", "expectedRevision", "action"], additionalProperties: false } },
-  { name: "get_task", description: "One task owned by the principal.", inputSchema: { type: "object", properties: { taskId: taskIdProperty, receipt: receiptProperty }, required: ["taskId"], additionalProperties: false } },
+  { name: "get_task", description: "One task owned by the principal. waitSeconds long-polls up to 60 s until the task is terminal or its revision differs from afterRevision; the response has `waited` (ms) and `timedOut`.", inputSchema: { type: "object", properties: { taskId: taskIdProperty, receipt: receiptProperty, waitSeconds: { type: "integer", minimum: 0, maximum: 60 }, afterRevision: { type: "integer", minimum: 1 } }, required: ["taskId"], additionalProperties: false } },
   { name: "list_tasks", description: "The principal's tasks, newest first.", inputSchema: { type: "object", properties: {
     limit: { type: "integer", minimum: 1, maximum: 100 }, filter: { type: "string", enum: ["all", "attention", "running", "done"] }, teamId: { type: "string", minLength: 1, maxLength: 128 },
   }, additionalProperties: false } },
-  { name: "task_events", description: "Read a task's run events after a cursor. Use once on request or after a host notice; do not poll in a loop.", inputSchema: { type: "object", properties: {
-    taskId: taskIdProperty, receipt: receiptProperty, after: { type: "integer", minimum: 0 }, limit: { type: "integer", minimum: 1, maximum: 500 },
+  { name: "task_events", description: "Read a task's run events after a cursor. Use once on request or after a host notice; do not poll in a loop. waitSeconds long-polls up to 60 s until the task is terminal or new events arrive; the response has `waited` (ms) and `timedOut`.", inputSchema: { type: "object", properties: {
+    taskId: taskIdProperty, receipt: receiptProperty, after: { type: "integer", minimum: 0 }, limit: { type: "integer", minimum: 1, maximum: 500 }, waitSeconds: { type: "integer", minimum: 0, maximum: 60 },
   }, required: ["taskId"], additionalProperties: false } },
   { name: "list_task_artifacts", description: "Read-only artifact metadata for one task the principal owns or is assigned; no bytes are returned.", inputSchema: { type: "object", properties: {
     taskId: taskIdProperty, receipt: receiptProperty,
@@ -567,6 +573,7 @@ export function taskPayload(view: PersonalTaskView): Record<string, unknown> {
     agent: { ref: agentRef(view.request.agent), ownerAccountId: view.request.agent.ownerAccountId, agentId: view.request.agent.agentId, revision: view.request.agent.revision },
     createdAt: view.request.createdAt, revokedAt: view.request.revokedAt, question: view.question, result: view.result, attention: view.attention,
     team: view.request.team ?? null,
+    ...(view.files?.length ? { files: view.files.map(file => ({ name: file.filename, mediaType: file.mime, sizeBytes: file.sizeBytes })) } : {}),
     approvals: view.approvals, selfApprovals: view.selfApprovals ?? [], mcpApprovals: view.mcpApprovals ?? [],
     attentionSource: view.attentionSource ?? null, collaboration: view.collaboration ?? null,
     cancellationRequested: view.request.revokedAt !== null && !["completed", "failed", "cancelled"].includes(view.status),

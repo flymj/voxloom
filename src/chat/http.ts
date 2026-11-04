@@ -5,12 +5,28 @@ import {
   accountJson,
   readAccountJson,
 } from "../accounts/http.ts";
-import { ChatError, humanActor, isGuestUserId, type ChatDirectory, type PublishedAgent } from "./model.ts";
+import { CHAT_RUN_TIMEOUT_MS, ChatError, humanActor, isGuestUserId, type ChatDirectory, type PublishedAgent } from "./model.ts";
 import { pushIntentEnvelopeSchema, type PushIntentEnvelope } from "./push-intent.ts";
 import type { AccountStore, AccountUser } from "../accounts/store.ts";
 import { mentionedAgents } from "./mentions.ts";
 import type { ChatStore } from "./store.ts";
 
+/** Every code this module family passes to `new ChatError(...)` for client-visible failures (contract test input). */
+export const CHAT_ERROR_CODES = [
+  "account_required", "agent_unavailable", "chain_run_limit", "chat_unavailable", "group_room_required",
+  "guest_busy", "guest_capacity_reached", "guest_rate_limited", "idempotency_conflict", "invalid_cursor",
+  "invalid_limit", "invalid_output", "invalid_request", "member_not_found", "member_unavailable",
+  "mention_handle_conflict", "method_not_allowed", "not_found", "origin_rejected", "published_agent_required",
+  "push_intent_invalid", "room_context_too_large", "room_member_limit", "room_owner_required", "unauthorized",
+] as const;
+export const CHAT_SESSION_CAPABILITY_KEYS = [
+  "registration", "userTokenLogin", "agentDirectory", "directRooms", "streaming", "replyCorrelation",
+  "tokenStreaming", "toolExecution", "groupRooms", "runTimeoutSeconds", "taskRef",
+] as const;
+export const CHAT_AGENT_ROW_KEYS = [
+  "id", "kind", "handle", "displayName", "serviceProfile", "ownerAccountId", "agentId", "ownerDisplayName",
+  "ownerUsername", "pzoneAccess", "online", "taskRef", "execution",
+] as const;
 const directSchema = z
   .object({
     agentRef: z
@@ -98,7 +114,11 @@ export class ChatHttp {
         if (user === null && this.#hasCredential(request)) throw new ChatError(401, "unauthorized");
         return accountJson(200, {
           agents: directory.list(user?.userId ?? null)
-            .map(({ revision, ...agent }) => agent),
+            .map(({ revision, ...agent }) => ({
+              ...agent,
+              taskRef: `${agent.ownerAccountId}/${agent.agentId}`,
+              execution: "instructions_only" as const,
+            })),
         });
       }
       let guestToken: string | undefined;
@@ -137,7 +157,12 @@ export class ChatHttp {
             tokenStreaming: false,
             toolExecution: false,
             groupRooms: !guest,
+            runTimeoutSeconds: CHAT_RUN_TIMEOUT_MS / 1000,
+            taskRef: true,
           },
+          credential: guest
+            ? { kind: "guest", expiresAt: guestToken === undefined ? null : store.guestExpiry(guestToken) }
+            : (this.options.auth.chatCredential(request) ?? { kind: "cookie", expiresAt: null }),
         });
       if (path === "/rooms" && request.method === "GET")
         return accountJson(200, { rooms: store.rooms(user.userId) });

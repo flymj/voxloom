@@ -37,7 +37,8 @@ import type { PluginDispatch } from "../../executor/link-server.ts";
 import { bootstrapBuiltinPlugins, type BuiltinBootstrapResult } from '../../plugins/builtin-packages.ts';
 import { createDwsProviderRuntime } from './provider-runtime.ts';
 import { taskImages } from "./task-images.ts";
-import { taskFiles } from "./task-files.ts";
+import { taskFiles, taskFilesIdentity } from "./task-files.ts";
+import { personalInboundFilesDirectory, readPersonalInboundFiles, storeInboundFiles, type InboundFileBytes } from "../../media/inbound-file-store.ts";
 import type { RuntimeFileAttachment, RuntimeImageAttachment } from "../../intake/intake-model.ts";
 import { createNativeAccountRuntime } from "./native-account-runtime.ts";
 import { NativeAccountLifecycle } from "./native-account-auth.ts";
@@ -1689,13 +1690,30 @@ export class PersonalToolsService implements PersonalHttpService {
   }
 
   async createTask(userId: string, input: PersonalTaskCreateInput, provider: "web" | "mcp" = "web"): Promise<PersonalTaskView> {
-    return this.#admitAndStart(userId, input, (data) => {
+    const { files: rawFiles, ...rest } = input;
+    const files = rawFiles?.length ? taskFiles(rawFiles) : [];
+    if (files.length > 0 && provider !== "mcp") fail("INVALID_INPUT");
+    return this.#admitAndStart(userId, rest, (data) => {
       const policy = this.#resolveAgent(userId, data.agent);
       if (policy === null) fail("UNAVAILABLE");
       // The rehearsal prefix is part of the immutable admission: the durable mark of a rehearsal task.
       return { policy, source: { provider, connectionScope: (this.#rehearsal ? REHEARSAL_SCOPE_PREFIX : "") + (provider === "mcp" ? `mcp:${userId}` : `web:${userId}`), conversationId: provider === "mcp" ? `mcp:${userId}` : userId,
-        messageId: createHash("sha256").update(data.idempotencyKey).digest("hex") } };
-    });
+        messageId: mcpTaskMessageId(data.idempotencyKey, files) } };
+    }, undefined, undefined, undefined, files.length > 0 ? { files } : undefined);
+  }
+
+  /**
+   * Stores the bytes of an MCP-submitted task's attachments in the account's private inbound-file root and returns the
+   * host-side snapshots to pass as `createTask(..., { files })`. The inbox is keyed by the same digest the admission uses
+   * (idempotency key + file identity), so a retry reuses the snapshot and a changed file set is an idempotency conflict.
+   */
+  storeTaskFiles(userId: string, idempotencyKey: string, files: readonly InboundFileBytes[]): readonly RuntimeFileAttachment[] {
+    if (this.#execution === null) fail("UNAVAILABLE");
+    const identity: RuntimeFileAttachment[] = files.map(file => ({ filename: file.filename, mime: file.mime, sizeBytes: file.bytes.byteLength,
+      sha256: createHash("sha256").update(file.bytes).digest("hex"), path: "-" }));
+    const inboxId = mcpTaskMessageId(idempotencyKey, identity);
+    const root = personalInboundFilesDirectory(this.#execution.paths.root, userId, inboxId);
+    return storeInboundFiles(root, inboxId, files);
   }
 
   /** Host-only ingress; identity, group, sender and grants are verified against the durable trigger. */
@@ -3859,7 +3877,9 @@ export class PersonalToolsService implements PersonalHttpService {
       const found = this.#descendantAttention(userId, taskId, snapshot, new Set([taskId]));
       if (found !== null) { attention = found.attention; attentionSource = found.source; }
     }
+    const files = request.source.provider === "mcp" && this.#execution !== null ? readPersonalInboundFiles(this.#execution.paths.root, userId, request.source.messageId) : null;
     return { request, input, status, approvals: this.#store.listApprovals(userId, taskId, 100), question, result,
+      ...(files?.length ? { files: files.map(file => ({ filename: file.filename, mime: file.mime, sizeBytes: file.sizeBytes })) } : {}),
       attention, ...(attentionSource === undefined ? {} : { attentionSource }), title: taskTitle(input), ...(detail ? { operations: this.#operations.list(taskId) } : {}),
       ...(selfApprovals.length === 0 ? {} : { selfApprovals }),
       ...(mcpApprovals.length === 0 ? {} : { mcpApprovals }),
@@ -4787,4 +4807,11 @@ export class PersonalToolsService implements PersonalHttpService {
     return run;
   }
 
+}
+
+/** Source message id of an MCP-submitted task: the key digest, extended by the file identity when files ride along. */
+function mcpTaskMessageId(idempotencyKey: string, files: readonly RuntimeFileAttachment[]): string {
+  const hash = createHash("sha256").update(idempotencyKey);
+  if (files.length > 0) hash.update("\0files\0").update(JSON.stringify(taskFilesIdentity(files)));
+  return hash.digest("hex");
 }

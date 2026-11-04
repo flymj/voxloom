@@ -3,7 +3,7 @@ import { Database } from "bun:sqlite";
 import { ACCOUNT_SCHEMA, AccountStore } from "../src/accounts/store.ts";
 import { AccountHttp } from "../src/accounts/http.ts";
 import { ChatStore } from "../src/chat/store.ts";
-import { ChatHttp } from "../src/chat/http.ts";
+import { CHAT_AGENT_ROW_KEYS, CHAT_ERROR_CODES, CHAT_SESSION_CAPABILITY_KEYS, ChatHttp } from "../src/chat/http.ts";
 import type { ChatRoom, PublishedAgent } from "../src/chat/model.ts";
 
 const dbs: Database[] = [];
@@ -89,10 +89,18 @@ test("Chat HTTP requires human authentication and returns room-scoped Agent sele
   const session = (await (await f.request("/session")).json()) as {
     actor: { id: string };
     capabilities: { groupRooms: boolean; replyCorrelation: boolean };
+    credential: { kind: string; expiresAt: number | null };
   };
   expect(session.actor.id).toBe(`human:${f.b.user.userId}`);
   expect(session.capabilities.groupRooms).toBe(true);
   expect(session.capabilities.replyCorrelation).toBe(true);
+  expect(session.capabilities).toMatchObject({ runTimeoutSeconds: 600, taskRef: true });
+  expect(Object.keys(session.capabilities).sort()).toEqual([...CHAT_SESSION_CAPABILITY_KEYS].sort());
+  expect(session.credential.kind).toBe("cookie");
+  expect(session.credential.expiresAt).toBeGreaterThan(Date.now());
+  const listing = (await (await f.request("/agents")).json()) as { agents: Record<string, unknown>[] };
+  expect(listing.agents[0]).toMatchObject({ taskRef: `${f.agent.ownerAccountId}/${f.agent.agentId}`, execution: "instructions_only" });
+  for (const key of Object.keys(listing.agents[0]!)) expect(CHAT_AGENT_ROW_KEYS as readonly string[]).toContain(key);
   const opened = await f.request("/rooms/direct", {
     agentRef: {
       ownerAccountId: f.agent.ownerAccountId,
@@ -156,7 +164,10 @@ test("anonymous public chat issues isolated guest credentials and enforces room 
     guestToken: string;
     user: { userId: string };
     capabilities: { replyCorrelation: boolean; groupRooms: boolean };
+    credential: { kind: string; expiresAt: number | null };
   };
+  expect(firstSession.credential.kind).toBe("guest");
+  expect(firstSession.credential.expiresAt).toBeGreaterThan(Date.now());
   expect(firstSession.guestToken).toMatch(/^vlg_[A-Za-z0-9_-]{43}$/u);
   expect(firstSession.user.userId).toStartWith("guest_");
   expect(firstSession.capabilities.replyCorrelation).toBe(true);
@@ -164,6 +175,7 @@ test("anonymous public chat issues isolated guest credentials and enforces room 
   const resumedSession = await (await anonymous("/session", undefined, firstSession.guestToken)).json() as typeof firstSession;
   expect(resumedSession.user.userId).toBe(firstSession.user.userId);
   expect(resumedSession.guestToken).toBe(firstSession.guestToken);
+  expect(resumedSession.credential).toEqual(firstSession.credential);
   expect((await anonymous("/session", undefined, "vlg_invalid")).status).toBe(401);
   expect((await anonymous("/session", undefined, undefined, { "sec-fetch-site": "cross-site" })).status).toBe(403);
   const secondSession = await (await anonymous("/session")).json() as typeof firstSession;
@@ -417,4 +429,21 @@ test("admission retries keep their original target snapshot after publication is
   expect(await replay.json()).toEqual(firstBody);
   expect((await send(body + " different")).status).toBe(409);
   expect(f.store.activeRuns()).toHaveLength(1);
+});
+
+test("session reports a user token credential with its real expiry", async () => {
+  const f = await fixture();
+  const issued = f.accounts.issueAccessToken(f.b.user.userId, "http://chat.test", Date.now());
+  const response = await f.server.handle(new Request("http://chat.test/api/chat/v1/session", { headers: { authorization: `Bearer ${issued.token}` } }));
+  const body = await response!.json() as { credential: { kind: string; expiresAt: number | null } };
+  expect(body.credential).toEqual({ kind: "user_token", expiresAt: issued.expiresAt });
+});
+
+test("CHAT_ERROR_CODES lists every ChatError code the chat modules throw", async () => {
+  const found = new Set<string>();
+  for (const file of ["http", "store", "directory"]) {
+    const text = await Bun.file(`${import.meta.dir}/../src/chat/${file}.ts`).text();
+    for (const match of text.matchAll(/new ChatError\(\d+,\s*"([a-z_]+)"/gu)) found.add(match[1]!);
+  }
+  expect(([...CHAT_ERROR_CODES] as string[]).sort()).toEqual([...found].sort());
 });

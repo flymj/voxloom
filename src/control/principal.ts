@@ -10,6 +10,10 @@ export interface ControlPrincipal {
   guest?: true;
   /** Host-set only: the account is listed in the platform `operatorAccounts` setting. Never read from a request or from tool arguments. */
   operator?: true;
+  /** Host-set only: the MCP access token's expiry (ms epoch), for `server_info.credential`. */
+  credentialExpiresAt?: number;
+  /** Host-set only: the call came from the parent over the trusted worker channel. */
+  worker?: true;
   /** Where the call entered; absent means "mcp". */
   channel?: "mcp" | "chat";
 }

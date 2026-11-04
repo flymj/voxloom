@@ -141,6 +141,13 @@ export class ChatStore {
       .get(createHash("sha256").update(token).digest("hex"), Date.now()) as { guest_id: string } | null;
     return row !== null && isGuestUserId(row.guest_id) ? ChatStore.#guestUser(row.guest_id) : null;
   }
+  /** Expiry (ms epoch) of a live guest token, or null. */
+  guestExpiry(token: string): number | null {
+    if (!/^vlg_[A-Za-z0-9_-]{43}$/u.test(token)) return null;
+    const row = this.db.query("SELECT expires_at FROM chat_guest_sessions WHERE token_digest=? AND expires_at>?")
+      .get(createHash("sha256").update(token).digest("hex"), Date.now()) as { expires_at: number } | null;
+    return row === null ? null : row.expires_at;
+  }
   #migrate(): void {
     this.db.transaction(() => {
       const columns = (table: string) => (this.db.query(`PRAGMA table_info(${table})`).all() as { name: string }[]).map(row => row.name);

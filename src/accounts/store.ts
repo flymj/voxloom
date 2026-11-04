@@ -799,6 +799,29 @@ export class AccountStore {
     });
   }
 
+  /** Expiry (ms epoch) of a live browser session; null when unknown or expired. */
+  getSessionExpiry(rawToken: string, now = Date.now()): number | null {
+    return guarded(() => {
+      timestamp(now);
+      if (!validToken(rawToken)) return null;
+      const row = this.db.query("SELECT expires_at FROM account_sessions WHERE token_digest=? AND expires_at>?")
+        .get(digest(rawToken), now) as { expires_at: number } | null;
+      return row === null ? null : row.expires_at;
+    });
+  }
+
+  /** Expiry (ms epoch) of a live chat- or mcp-scoped access token; null when unknown or expired. */
+  getAccessTokenExpiry(rawToken: string, audience: string, scope: "chat" | "mcp" = "chat", now = Date.now()): number | null {
+    return guarded(() => {
+      timestamp(now);
+      tokenAudience(audience);
+      if (!validAccessToken(rawToken)) return null;
+      const row = this.db.query("SELECT expires_at FROM account_access_tokens WHERE token_digest=? AND audience=? AND scope=? AND expires_at>? AND revoked=0")
+        .get(digest(rawToken), audience, scope, now) as { expires_at: number } | null;
+      return row === null ? null : row.expires_at;
+    });
+  }
+
   /** Revalidate a root-issued session fingerprint without carrying the bearer cookie across IPC. */
   getSessionByDigest(value: string, now = Date.now()): AccountUser | null {
     return guarded(() => {

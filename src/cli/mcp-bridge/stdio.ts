@@ -40,7 +40,7 @@ const positive = (value: number | undefined, fallback: number): number => {
 
 export async function runStdioBridge(options: StdioBridgeOptions): Promise<void> {
   const endpoint = `${canonicalBridgeServer(options.server)}/api/mcp/v1`;
-  const timeoutMs = positive(options.timeoutMs, 30_000);
+  const timeoutMs = positive(options.timeoutMs, 75_000);
   const maxResponse = positive(options.maxResponseBytes, DEFAULT_BYTES), maxFrame = positive(options.maxFrameBytes, DEFAULT_BYTES);
   if (options.anonymous && options.token !== undefined) throw new Error("anonymous bridge cannot use a token");
   if (!options.anonymous && options.resolveToken === undefined && !options.token?.trim()) throw new Error("an MCP credential is required");

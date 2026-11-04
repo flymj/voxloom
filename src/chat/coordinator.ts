@@ -1,4 +1,5 @@
 import {
+  CHAT_RUN_TIMEOUT_MS,
   ChatError,
   type ChatDirectory,
   type ChatRun,
@@ -83,7 +84,7 @@ export class ChatCoordinator {
         await this.#cancel(run);
         return;
       }
-      if (Date.now() - run.createdAt > 10 * 60_000) {
+      if (Date.now() - run.createdAt > CHAT_RUN_TIMEOUT_MS) {
         this.store.fail(run.runId);
         await this.#cancel(run);
         return;

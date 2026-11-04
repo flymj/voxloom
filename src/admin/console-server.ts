@@ -169,7 +169,7 @@ import { executeTenantTool } from "../control/tenant-tools.ts";
 import { createTenantToolClient } from "../control/tenant-client.ts";
 import { listTenantModels } from "../mcp/inbound/models.ts";
 import { McpToolError, parseAgentRef, toolError, type McpPrincipal, type ToolOutcome } from "../control/catalog.ts";
-import { TENANT_AGENT_TOOLS } from "../control/catalog.ts";
+import { MCP_INBOUND_PATH, MCP_MAX_REQUEST_BYTES, TENANT_AGENT_TOOLS } from "../control/catalog.ts";
 import type { SelfUpdateAgent } from "../accounts/personal-tools/self-config.ts";
 import { SELF_CONFIG_KEYS } from "../accounts/personal-tools/self-protocol.ts";
 import type { InvokeAgentSkills } from "../accounts/personal-tools/self-skills.ts";
@@ -1315,8 +1315,10 @@ export async function startAdminConsole(options: {
         // Informational only (login-link used_ip); test doubles may not implement requestIP.
         const peer = typeof bunServer?.requestIP === "function" ? bunServer.requestIP(request)?.address : undefined;
         if (!isSkillLibraryUploadRequest(request) && !isKbCreatePath(new URL(request.url).pathname) && request.body !== null) {
+          // The inbound MCP endpoint carries base64 task attachments (submit_task.files) and keeps its own, larger bound.
+          const bodyLimit = new URL(request.url).pathname === MCP_INBOUND_PATH ? MCP_MAX_REQUEST_BYTES : MAX_BODY_BYTES;
           const declared = request.headers.get("content-length");
-          if (declared !== null && (!Number.isSafeInteger(Number(declared)) || Number(declared) < 0 || Number(declared) > MAX_BODY_BYTES)) {
+          if (declared !== null && (!Number.isSafeInteger(Number(declared)) || Number(declared) < 0 || Number(declared) > bodyLimit)) {
             return jsonResponse(413, { code: "payload_too_large", message: "Request body is too large." });
           }
           // Chunked requests and in-process callers need not declare a length. Bound actual bytes
@@ -1328,7 +1330,7 @@ export async function startAdminConsole(options: {
               const chunk = await reader.read();
               if (chunk.done) break;
               size += chunk.value.byteLength;
-              if (size > MAX_BODY_BYTES) {
+              if (size > bodyLimit) {
                 await reader.cancel();
                 return jsonResponse(413, { code: "payload_too_large", message: "Request body is too large." });
               }
@@ -1458,7 +1460,7 @@ export async function startAdminConsole(options: {
             if (ownAccountId === null || header !== ownAccountId) return { ok: false, status: 403, code: "forbidden", message: "The trusted principal does not match this account." };
             if (bearer !== token) return { ok: false, status: 401, code: "unauthorized", message: "Worker authorization is required." };
             const user = registry.accounts().getUser(ownAccountId);
-            return { ok: true, principal: { userId: ownAccountId, displayName: user?.displayName ?? ownAccountId } };
+            return { ok: true, principal: { userId: ownAccountId, displayName: user?.displayName ?? ownAccountId, worker: true } };
           }
           // Workers are internal: only the parent's worker token plus its trusted principal header are accepted.
           // A personal vlu_ token is validated by the parent (platform audience), never here.
@@ -1588,7 +1590,7 @@ export async function startAdminConsole(options: {
           const access = bearer === undefined ? null : registry.accounts().getMcpAccessPrincipal(bearer, origin);
           return access === null
             ? { ok: false, status: 401, code: "unauthorized", message: "A personal mcp-scoped access token is required." }
-            : { ok: true, principal: { userId: access.user.userId, displayName: access.user.displayName, preset: access.preset, ...(isOperatorAccount(access.user.userId) ? { operator: true as const } : {}) } };
+            : { ok: true, principal: { userId: access.user.userId, displayName: access.user.displayName, preset: access.preset, ...(() => { const at = registry.accounts().getAccessTokenExpiry(bearer!, origin, "mcp"); return at === null ? {} : { credentialExpiresAt: at }; })(), ...(isOperatorAccount(access.user.userId) ? { operator: true as const } : {}) } };
         },
         createAnonymousSession: (recoveryCode?: string) => {
           const session = recoveryCode === undefined ? service.createGuestSession() : service.recoverGuestSession(recoveryCode);
