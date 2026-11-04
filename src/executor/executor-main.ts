@@ -62,6 +62,7 @@ import { projectOutputEvent, projectRunEnvelope } from "../accounts/personal-too
 import { resolvePaths, type VoxLoomPaths } from "../config/paths.ts";
 import { writeProvisionsStateRoot, writeSharedProvisionsRoot } from "../config/provisions.ts";
 import { LinkError } from "./link-protocol.ts";
+import { appendInstruction, reconcileInstructionBlocks, type InstructionCarrier } from "../runtime/instruction-blocks.ts";
 import { RuntimeHost, type GenericRunInput, type RuntimeRunResult } from "../runtime/runtime-host.ts";
 import { DURABLE_SESSION_PREFIX, ExecutorSessionStore } from "./session-store.ts";
 import type { PersonalKnowledgeGrant } from "./knowledge.ts";
@@ -549,7 +550,7 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
       if(record.pluginResources!==null) {
         input.pluginResources=record.pluginResources;
         const aliases=record.pluginSnapshot!.flatMap(e=>e.commandBindings.map(b=>b.alias));
-        if(aliases.length)input.instructions=[...(Array.isArray(input.instructions)?input.instructions:[]),`Prepared plugin command aliases for this run: ${aliases.join(", ")}. Use these through the command tool; host authorization is checked on every invocation.`];
+        if(aliases.length)appendInstruction(input as unknown as InstructionCarrier,"plugin_aliases",`Prepared plugin command aliases for this run: ${aliases.join(", ")}. Use these through the command tool; host authorization is checked on every invocation.`);
       }
       if (record.skillScope !== null && record.skillRoots !== null) {
         // Agent-selected skills ride the same cache roots: the Runtime would otherwise resolve them in the executor's own (empty) agent store.
@@ -572,7 +573,7 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
       }
       if (record.mcp !== null) {
         input.externalMcp = record.mcp;
-        input.instructions = [...(Array.isArray(input.instructions) ? input.instructions : []), mcpMountInstruction(record.mcp)];
+        appendInstruction(input as unknown as InstructionCarrier, "mcp_mount", mcpMountInstruction(record.mcp));
       }
       record.machineBinding ??= machineBindingForDispatch({
         enabled: record.machinesEnabled, personal: record.personal, clientRequestId: `voxloom:${input.correlationId}`,
@@ -603,11 +604,16 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
       if (bindings.length > 0) {
         input.hostCapabilityBinding = { ...bindings[0]!, grants: bindings.flatMap(binding => binding.grants) };
         if (!Array.isArray(input.instructions)) throw new Error("run_failed");
-        input.instructions = [...input.instructions, ...(record.machineBinding === null ? [] : [MACHINE_INSTRUCTION]), ...(record.selfBinding === null ? [] : [SELF_INSTRUCTION]), ...(record.adminBinding === null ? [] : [ADMIN_INSTRUCTION]), ...(record.agentsBinding === null ? [] : [AGENT_CALL_INSTRUCTION]), ...(record.artifactsBinding === null ? [] : [AGENT_ARTIFACT_INSTRUCTION])];
+        const carrier = input as unknown as InstructionCarrier;
+        if (record.machineBinding !== null) appendInstruction(carrier, "machines", MACHINE_INSTRUCTION);
+        if (record.selfBinding !== null) appendInstruction(carrier, "agent_self", SELF_INSTRUCTION);
+        if (record.adminBinding !== null) appendInstruction(carrier, "voxloom_admin", ADMIN_INSTRUCTION);
+        if (record.agentsBinding !== null) appendInstruction(carrier, "agent_call", AGENT_CALL_INSTRUCTION);
+        if (record.artifactsBinding !== null) appendInstruction(carrier, "agent_artifacts", AGENT_ARTIFACT_INSTRUCTION);
       }
       // The parent gates this on real bridge availability; without it the native CLIs are simply not advertised.
       if (record.nativeCliGuidance !== null) {
-        input.instructions = [...(Array.isArray(input.instructions) ? input.instructions : []), record.nativeCliGuidance];
+        appendInstruction(input as unknown as InstructionCarrier, "native_cli_guidance", record.nativeCliGuidance);
       }
       // A session key (dispatch-level only) selects a stable directory/scope; otherwise everything is per run.
       const leaf = record.sessionKey === null ? record.runRef : `s-${record.sessionKey}`;
@@ -665,7 +671,7 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
         }
         if(record.cancelled || record.executionVersion!==version)throw new Error("run_failed");
         let input: GenericRunInput;
-        try { input = sanitize(raw, record); }
+        try { input = reconcileInstructionBlocks(sanitize(raw, record)); }
         catch (error) { await traceFailure(record, "executor.input_rejected", "执行服务拒绝了运行输入", error); throw new Error("run_failed"); }
         record.tracer.note("executor.run.accepted", record.current === null ? "执行服务已接收运行" : "执行服务继续运行（收到回复）", {
           kind: record.kind, capabilities: input.requestedCapabilities, model: input.modelId, private_model: record.privateModel !== null,

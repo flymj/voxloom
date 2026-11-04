@@ -60,6 +60,7 @@ import { AgentSkillStore } from "../../skills/agent-skill-store.ts";
 import { dispatchNeverReachedExecutor, dispatchCleanupOf } from "../../executor/link-server.ts";
 import type { GenericRunInput, RuntimeOutputEvent, RuntimeRunOptions, RuntimeRunResult } from "../../runtime/runtime-host.ts";
 import { unavailablePersonalActionDriver, type PersonalActionDriver, type PersonalExecutionEvent } from "./action-driver.ts";
+import { reconcileInstructionBlocks } from "../../runtime/instruction-blocks.ts";
 import { enabledTextGuards, orderInstructionBlocks, type AgentTeam, type InstallationTextGuards } from "../../domain.ts";
 import { AGENT_CALL_LIMITS, DEFAULT_AGENT_CALL_LIMITS } from "./agent-call-limits.ts";
 import { isTerminalCallState } from "./agent-call-protocol.ts";
@@ -657,24 +658,6 @@ export interface ChannelChildAttention { taskId: string; agentName: string; dept
 function memoryBlockName(section: string): string {
   const match = /^MEMORY_([A-Z0-9_]+)/.exec(section);
   return match === null ? "memory_section" : `memory_${match[1]!.toLowerCase()}`;
-}
-
-/**
- * Later stages append to or rewrite `instructions` as plain strings. Once memory travels as `instructionBlocks`, the blocks must
- * keep deriving the instructions exactly (the RuntimeHost asserts it): known texts keep their block, new texts become prefix blocks.
- */
-function reconciledBlocks(instructions: readonly string[], blocks: GenericRunInput["instructionBlocks"]): NonNullable<GenericRunInput["instructionBlocks"]> {
-  const pool = [...blocks ?? []];
-  const next = instructions.map((text, index) => {
-    const at = pool.findIndex(block => block.text === text);
-    return at >= 0 ? pool.splice(at, 1)[0]! : { name: `instruction_${index}`, text, stability: "prefix" as const };
-  });
-  return orderInstructionBlocks(next);
-}
-function withReconciledBlocks<T extends { instructions: string[]; instructionBlocks?: GenericRunInput["instructionBlocks"] }>(input: T): T {
-  if (input.instructionBlocks === undefined || input.instructionBlocks.length === 0) return input;
-  const instructionBlocks = reconciledBlocks(input.instructions, input.instructionBlocks);
-  return { ...input, instructionBlocks, instructions: instructionBlocks.map(block => block.text) };
 }
 
 export class PersonalToolsService implements PersonalHttpService {
@@ -2780,7 +2763,7 @@ export class PersonalToolsService implements PersonalHttpService {
       nativeBridge: false, allowedActionIds: request.policy.actionIds, rehearsal: this.#rehearsal,
     }), delegation === null ? undefined : this.#delegationSentence(principalAccountId(tracked.authority), delegation)),`本轮插件（说明不是授权）：${JSON.stringify(this.#runPluginAwareness(tracked))}`] };
     if (this.#agentCalls !== null && this.#workbenchDelegation(tracked) === null) input = this.#withAgentCalls(tracked, input);
-    input = withReconciledBlocks(input);
+    input = reconcileInstructionBlocks(input);
     tracked.executionAttempted=true;
     const result = await runtime.run(input, { onStarted: async ({ runtimeRunId }) => {
       tracked.runtimeRunId ??= runtimeRunId; // A resumed run must keep its id; a different one is refused by the hook.
@@ -3033,7 +3016,7 @@ export class PersonalToolsService implements PersonalHttpService {
             const sourceView=sharedScope===null?null:this.#store.snapshots().prepared(pluginRequestId,fact.sessionId,fact.preparationId);
             if(sourceView!==null)for(const entry of sourceView.entries)if(!tracked.sharedPlugins!.check(entry.ref.pluginId,"high").ok)entry.commandBindings=[];
             const awareness = sourceView===null ? this.#runPluginAwareness(tracked) : pluginAwareness(sourceView,{canExecute:true});
-            wire.instructions=[...wire.instructions,`本轮插件（说明不是授权）：${JSON.stringify(awareness)}`];Object.assign(wire,withReconciledBlocks(wire));
+            wire.instructions=[...wire.instructions,`本轮插件（说明不是授权）：${JSON.stringify(awareness)}`];Object.assign(wire,reconcileInstructionBlocks(wire));
           },
           execute:async(bindingId,argv,context)=>{
             if(tracked.sharedPlugins!==null) {
@@ -3060,7 +3043,7 @@ export class PersonalToolsService implements PersonalHttpService {
       }
       // Preparation awaits cannot dispatch a run whose owner was cancelled in the meantime.
       if(tracked.final!==null || tracked.retired || this.#revoked(tracked))return null;
-      Object.assign(wire, withReconciledBlocks(wire));
+      Object.assign(wire, reconcileInstructionBlocks(wire));
       const skillPackages = this.#executorSkillPackages(input, request.agent.ownerAccountId);
       tracked.executionAttempted=true;
       tracked.ownerLink=link;
@@ -3289,7 +3272,7 @@ export class PersonalToolsService implements PersonalHttpService {
     } else {
       // replyTask refreshed tracked.deadlineAt for this execution; the link clamps the executor's clock to it.
       this.#note(tracked, "run.resume", "把你的回复交给执行服务，继续同一运行");
-      Object.assign(wire, withReconciledBlocks(wire));
+      Object.assign(wire, reconcileInstructionBlocks(wire));
       await link.resumeRun(tracked.runRef, wire, tracked.deadlineAt);
     }
     const runRef = tracked.runRef;
