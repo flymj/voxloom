@@ -26,20 +26,27 @@ const OWNER_ONLY = new Set(["update_config", "mcp_list", "mcp_tools", "host_skil
 
 /** Chat control operations are `<namespace>.<tool>`; the namespaces come from the control catalog. */
 export const chatOperationName = (tool: string): string => `${chatNamespaceOf(tool) ?? CHAT_NAMESPACES[0].namespace}.${tool}`;
+const OPERATOR_NAMESPACE = "voxloom_operator";
 export const isChatAdminOperation = (op: string): boolean => CHAT_NAMESPACES.some(group => op.startsWith(`${group.namespace}.`));
 
 export function selfOperationStatuses(input: {
   owned: boolean; sourceProvider: SelfSourceProvider; implemented?: ReadonlySet<string>;
   /** voxloom_admin rows: one per tool, available iff the run is eligible (refusal null) and the deployment implements it. */
-  admin?: { refusal: AdminRefusal | null; tools: readonly string[] };
+  admin?: { refusal: AdminRefusal | null; tools: readonly string[]; operatorTools?: readonly string[]; operator?: boolean };
 }): SelfOperationStatus[] {
   const implemented = input.implemented ?? IMPLEMENTED_SELF_OPERATIONS;
-  const admin = input.admin === undefined ? [] : input.admin.tools.map((tool): SelfOperationStatus => {
+  const admin = input.admin === undefined ? [] : [...input.admin.tools.map((tool): SelfOperationStatus => {
     const op = chatOperationName(tool);
     const refusal = input.admin!.refusal;
     return refusal !== null ? { op, available: false, code: adminRefusalCode(refusal) }
       : implemented.has(op) ? { op, available: true, code: null } : { op, available: false, code: "admin_unavailable" };
-  });
+  }), ...(input.admin.operatorTools ?? []).map((tool): SelfOperationStatus => {
+    const op = chatOperationName(tool);
+    const refusal = input.admin!.refusal;
+    return refusal !== null ? { op, available: false, code: adminRefusalCode(refusal) }
+      : input.admin!.operator !== true ? { op, available: false, code: "admin_not_operator" }
+      : implemented.has(op) ? { op, available: true, code: null } : { op, available: false, code: "admin_unavailable" };
+  })];
   return [...ALL_SELF_OPERATIONS.map((op): SelfOperationStatus => {
     if (op === "describe") return { op, available: true, code: null };
     if (op === "send_owner_message") return { op, available: input.owned && !["agent", "a2a"].includes(input.sourceProvider) && implemented.has(op), code: !input.owned ? "self_not_owner" : ["agent", "a2a"].includes(input.sourceProvider) ? "self_delegated_run" : implemented.has(op) ? null : "self_unavailable" };
@@ -101,6 +108,7 @@ const REASONS: Partial<Record<SelfErrorCode, string>> = {
   admin_shared_group_run: "使用群共享身份的运行不能管理账号",
   admin_rehearsal: "演练模式下不能管理账号",
   admin_unavailable: "此部署暂未开放",
+  admin_not_operator: "本账号不是平台 operator",
 };
 const SOURCE_LABEL: Record<SelfSourceProvider, string> = { web: "web 任务页", dingtalk: "钉钉会话", workbench: "工作台会话", routine: "定时任务", agent: "另一个 Agent 的调用", a2a: "外部 A2A 调用方", digital_twin: "个人数字分身群会话", mcp: "远程 MCP 发布入口" };
 const SOURCE_RETURN: Record<SelfSourceProvider, string> = {
@@ -145,7 +153,10 @@ export function selfContextSection(input: SelfContextInput): string {
     : `共享 Agent（所有者：${input.ownerDisplayName ?? "未知"}），你不能修改它的配置`;
   const skills = [...input.skillNames];
   const generic = input.operations.filter(row => !isChatAdminOperation(row.op));
-  const adminRows = input.operations.filter(row => isChatAdminOperation(row.op));
+  const allAdminRows = input.operations.filter(row => isChatAdminOperation(row.op));
+  const operatorRows = allAdminRows.filter(row => row.op.startsWith(`${OPERATOR_NAMESPACE}.`));
+  const adminRows = allAdminRows.filter(row => !row.op.startsWith(`${OPERATOR_NAMESPACE}.`));
+  const operatorUnavailable = operatorRows.find(row => !row.available);
   const adminUnavailable = adminRows.find(row => !row.available);
   const available = generic.filter(row => row.available).map(row => row.op);
   const unavailable = generic.filter(row => !row.available)
@@ -167,6 +178,9 @@ export function selfContextSection(input: SelfContextInput): string {
     ...(adminRows.length === 0 ? [] : [adminUnavailable === undefined
       ? `- 账号管理（以你的使用者本人账号执行）：${CHAT_NAMESPACES.map(group => ({ group, names: adminRows.filter(row => row.op.startsWith(`${group.namespace}.`)).map(row => row.op.slice(group.namespace.length + 1)) })).filter(entry => entry.names.length > 0).map(entry => `${entry.group.namespace} 可用 ${entry.names.join("、")}`).join("；")}。用于列出、创建、修改、启停、删除本人账号的 Agent，用钉钉文档链接创建知识库并查看进度，管理 MCP 服务和持续任务；新增知识库、挂载 MCP、换模型等扩大能力的修改会返回 awaiting_user_approval，由本人确认后生效。`
       : `- 账号管理（voxloom_admin）：不可用（${adminUnavailable.code ?? "admin_unavailable"}：${REASONS[adminUnavailable.code ?? "admin_unavailable"] ?? "不可用"}）。`]),
+    ...(operatorRows.length === 0 ? [] : [operatorUnavailable === undefined
+      ? `- 平台管理（${OPERATOR_NAMESPACE}）：可用 ${operatorRows.map(row => row.op.slice(OPERATOR_NAMESPACE.length + 1)).join("、")}。仅你的账号是平台 operator 时才有；停用账号、删除账号组、改绑会话、改默认模型等变更会返回 awaiting_user_approval，由本人确认后生效，确认前不要声称已完成。`
+      : `- 平台管理（${OPERATOR_NAMESPACE}）：不可用（${operatorUnavailable.code ?? "admin_unavailable"}：${REASONS[operatorUnavailable.code ?? "admin_unavailable"] ?? "不可用"}）。`]),
     ...(input.sourceProvider === "routine" && input.scheduleId !== undefined ? [`- 本次运行由定时任务 ${input.scheduleId} 触发；定时触发的运行不能修改自己或管理定时任务。`] : []),
     ...(input.sourceProvider === "a2a" ? ["- 本次运行由外部 A2A 调用方发起；结果经 A2A 返回给外部调用方。"] : []),
     ...(input.sourceProvider === "agent" ? ["- 本次运行由另一个 Agent 的调用发起；结果会返回给调用方 Agent。"] : []),

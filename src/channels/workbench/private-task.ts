@@ -154,11 +154,11 @@ export class WorkbenchPrivateTasks implements WorkbenchPrivateTaskSink {
       hub.publish({ type: "finalized", conversationId, providerMessageId: input.deliveryId, presentation: { kind: "text", format: "text", text: input.text } });
     }
     this.#o.onOutput?.(conversationId);
-    // Result, failure and cancel end the task: the running state goes and any card still waiting can no longer be decided.
+    // Result, failure and cancel end the task: the running state goes; a card still waiting stays decidable until its approval's own expiry.
     if ((input.kind === "result" || input.kind === "failure") && input.requestId !== null) {
       store.clearStatus(connectionId, conversationId, input.requestId);
       hub.publish({ type: "status", conversationId, phase: "task", requestId: input.requestId, state: "done", since: 0, step: "" });
-      for (const expired of store.expireApprovals(connectionId, conversationId, input.requestId)) hub.publish({ type: "approval", conversationId, card: expired });
+      for (const expired of store.expireApprovals(connectionId, conversationId, input.requestId, now)) hub.publish({ type: "approval", conversationId, card: expired });
     }
   }
 }

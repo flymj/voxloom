@@ -102,10 +102,21 @@ For resource changes, use the same MCP management tools the Runtime exposes
 `preview_dingtalk_knowledge`, `create_knowledge_base`, `get_knowledge_job`,
 `list_knowledge_jobs`, `cancel_knowledge_job`, `retry_knowledge_job`,
 `list_memories`, `get_memory`, `remember`, `recall_memory`, `retire_memory`,
-`restore_memory`, `forget_memory`). The memory tools act on the principal's own
+`restore_memory`, `forget_memory`, `list_conversations`, `open_conversation`,
+`set_conversation_state`, `set_conversation_mode`, `connect_account`). The
+conversation tools act on the account's own Workbench threads (one per Agent),
+not on DingTalk groups or DMs (platform conversations, operator-managed);
+`connect_account` begins/checks/revokes a DWS, A1 or GitHub connection and
+returns the verification step to relay verbatim. The memory tools act on the principal's own
 personal memory for one Agent (`agentId` is required over MCP); `remember`
 needs an `idempotencyKey`, and `forget_memory` is irreversible and needs the
 person's explicit confirmation first.
+
+`add_mcp_server` defaults to read-only public hosts. `readOnly:false` or
+`allowPrivate:true` need the owner's confirmation (an in-chat approval when the
+call comes from a chat, or the CLI `--ack write` / `--ack private`); over MCP
+the call returns `confirmation_required` and writes nothing. Bearer and OAuth
+credentials are never passed through the tool.
 Resource changes are revisioned; read first, preview/ack when the tool asks,
 and never acknowledge a widening change on the person's behalf. MCP
 `publish_agent` may create a `granted` entry, narrow it, or keep the existing
@@ -117,7 +128,11 @@ Console).
 
 1. `preview_dingtalk_knowledge` with the DingTalk links: shows what would be
    imported. Nothing is created.
-2. `create_knowledge_base` with a required `idempotencyKey`. One job may be
+2. `create_knowledge_base` with a required `idempotencyKey`. `source.kind` is
+   `dingtalk` (with `links`) over MCP. `attachments` (the files on the current
+   DingTalk message) exists only in a DingTalk chat run and is refused over MCP;
+   Workbench has no file upload yet. The host-internal upload source is never
+   exposed. One job may be
    active per account (`knowledge_job_active`); it returns a job snapshot.
 3. `get_knowledge_job` once when the person asks; do not poll in a loop.
    `list_knowledge_jobs`, `cancel_knowledge_job` and `retry_knowledge_job`
@@ -133,6 +148,19 @@ jobs) for registered
 DingTalk and Workbench users, running as that person's own account. They are
 unavailable in scheduled, delegated (agent_call/A2A/remote MCP) and shared-group
 runs.
+
+Platform administration is a separate, operator-only group, `voxloom_operator.*`
+(also callable over MCP with a management-preset token): `list_users`,
+`set_user_enabled`, `set_channel_task_permission`, `list_groups`, `create_group`,
+`update_group`, `delete_group`, `list_channels`, `set_channel_enabled`,
+`set_channel_default_agent`, `list_installations`, `bind_installation`,
+`set_installation_state`, `set_installation_mode`, `get_platform_settings`,
+`set_default_model`, `set_operator_accounts`. Only accounts listed in the
+platform `operatorAccounts` setting may use them (anyone else gets
+`operator_required`). Disabling an account, deleting a group, binding or
+unbinding a conversation, changing the default model and changing the operator
+list return `confirmation_required` with a `proposal`; in a conversation that
+becomes an approval the person confirms in the channel.
 
 MCP servers can be added remotely with bearer authentication, write capability,
 or an explicitly trusted intranet endpoint:

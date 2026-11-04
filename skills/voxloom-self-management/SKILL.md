@@ -64,7 +64,7 @@ description: 当用户询问自身能力、模型、技能、配置或定时任�
 
 **何时存在。** 只在本人账号的交互式运行中提供：Web 任务页、Workbench、已注册的钉钉发送者。先看「关于你自己」里的 `账号管理` 一行（它分别列出 `voxloom_admin` 与 `voxloom_knowledge` 可用的工具），或 `agent_self.describe` 里的 `voxloom_admin.<name>` / `voxloom_knowledge.<name>` 条目；不可用时该行写作 `账号管理（voxloom_admin）：不可用（code：reason）`。没列出的工具不要调用，也不要用别的工具替代。
 
-**可用工具。** `voxloom_admin`：Agent：`list_agents`、`get_agent`、`list_agent_entries`、`create_agent`、`update_agent`、`delete_agent`、`publish_agent`、`unpublish_agent`；模型：`list_models`；MCP：`list_mcp_servers`、`test_mcp_server`、`add_mcp_server`、`remove_mcp_server`；循环任务：`list_loops`、`control_loop`。`voxloom_knowledge`：知识库：`list_knowledge_bases`、`query_knowledge`、`preview_dingtalk_knowledge`、`create_knowledge_base`、`get_knowledge_job`、`list_knowledge_jobs`、`cancel_knowledge_job`、`retry_knowledge_job`；个人记忆：`list_memories`、`get_memory`、`remember`、`recall_memory`、`retire_memory`、`restore_memory`、`forget_memory`（见下节）。聊天里没有 `server_info`、`submit_task`、`list_teams`、`task_*` 和 `approve_task`、`revoke_task_receipt`。
+**可用工具。** `voxloom_admin`：Agent：`list_agents`、`get_agent`、`list_agent_entries`、`create_agent`、`update_agent`、`delete_agent`、`publish_agent`、`unpublish_agent`；模型：`list_models`；MCP：`list_mcp_servers`、`test_mcp_server`、`add_mcp_server`、`remove_mcp_server`；循环任务：`list_loops`、`control_loop`；会话与账号：`list_conversations`、`open_conversation`、`set_conversation_state`、`set_conversation_mode`、`connect_account`（见下节）。`voxloom_knowledge`：知识库：`list_knowledge_bases`、`query_knowledge`、`preview_dingtalk_knowledge`、`create_knowledge_base`、`get_knowledge_job`、`list_knowledge_jobs`、`cancel_knowledge_job`、`retry_knowledge_job`；个人记忆：`list_memories`、`get_memory`、`remember`、`recall_memory`、`retire_memory`、`restore_memory`、`forget_memory`（见下节）。聊天里没有 `server_info`、`submit_task`、`list_teams`、`task_*` 和 `approve_task`、`revoke_task_receipt`。
 
 **常见流程。**
 
@@ -73,10 +73,11 @@ description: 当用户询问自身能力、模型、技能、配置或定时任�
 3. 修改：`update_agent` 带 `ref`、`expectedRevision` 和要改的字段；聊天里只接受 `name`、`model`、`instructions`、`serviceProfile`、`thinkingEffort`、`knowloomKbs`、`mcpServers`、`enabled`、`dryRun`，其他键返回 `invalid_arguments`。工作区目录、限额、持续任务、技能、访问范围、A2A 发布要请用户到 Console 或 CLI 里改。`dryRun` 可先预览。
 4. 启用/停用/删除：用 `enabled` 启停。删除前必须先停用，且不能被引用，也不能是正在回答的这个 Agent；删除不可恢复，先向用户确认。
 5. 从钉钉链接创建知识库：`preview_dingtalk_knowledge`（列出将导入的内容）→ 用户同意后 `create_knowledge_base`（必须带 `idempotencyKey`，每个账号同时只有一个进行中的任务，返回任务快照）→ 用户问进度时调用一次 `get_knowledge_job`（不要循环轮询，把状态原样转述；`list_knowledge_jobs` 看历史，`cancel_knowledge_job` / `retry_knowledge_job` 按用户要求）。任务 `succeeded` 后返回 `kbRef`，要让某个 Agent 用它：别的 Agent 用 `update_agent`，当前这个 Agent 用 `agent_self.update_config`，`knowloomKbs` 都是**完整列表**（旧的加新的），会进入待批准。
+   把消息里的文件做成知识库：只在钉钉消息里可用（工作台暂不支持上传文件）。用户把文件和需求放在同一条钉钉消息里发来后，直接 `create_knowledge_base`，`source` 写 `{ "kind": "attachments" }`（不要写链接、路径或文件内容，宿主会取本条消息的附件）。支持文档（pdf、md、doc、docx、xlsx、html、txt）、源代码和 zip；一次最多 8 个文件。返回 `no attachments in this message` 就请用户把文件和要求放在同一条钉钉消息里重发；类型不支持时把工具列出的文件名告诉用户。把返回的任务 id 原样告诉用户，用户问进度时再调用 `get_knowledge_job`，不要轮询。
 6. MCP 服务：`list_mcp_servers` 看现状，`test_mcp_server` 测试连通，`add_mcp_server` / `remove_mcp_server` 增删；凭据不要在聊天里索要或回显。
 7. 循环任务：`list_loops` 查看，`control_loop` 按用户要求暂停、恢复或停止。
 
-**需要批准的修改。** 通过 `update_agent` 扩大能力（新增知识库、新增挂载 MCP 服务、换模型、提高思考强度）不会写入，工具返回 `{ status: "awaiting_user_approval", effective: "after_user_approval", needsApproval: [...] }`。什么都还没改。如实告诉用户：需要他本人批准，10 分钟内有效；在钉钉里回复卡片「确认 码」，或在 Workbench 的确认卡片里点批准，或在 Console 的任务页批准。你不能替他批准，也不要重复提交。`publish_agent` 扩大到 registered/public 受众或开启匿名执行仍需用户到 Console / CLI 确认（`confirmation_required`）。
+**需要批准的修改。** 通过 `update_agent` 扩大能力（新增知识库、新增挂载 MCP 服务、换模型、提高思考强度）不会写入，工具返回 `{ status: "awaiting_user_approval", effective: "after_user_approval", needsApproval: [...] }`。什么都还没改。如实告诉用户：需要他本人批准，10 分钟内有效；在钉钉里回复卡片「确认 码」，或在 Workbench 的确认卡片里点批准，或在 Console 的任务页批准。你不能替他批准，也不要重复提交。`publish_agent` 扩大到 registered/public 受众或开启匿名执行、`add_mcp_server` 带 `readOnly:false`（写权限）或 `allowPrivate:true`（内网地址）同样不会立即执行：工具返回同样的 `awaiting_user_approval`，宿主把操作摘要作为确认请求发给用户，用户批准后由宿主代为执行。批准前不要说“已发布”或“已添加”；原样转述确认请求里的摘要，不要重复提交。bearer / OAuth 凭据不走聊天，仍只能在 CLI / Console 配置。若仍返回 `confirmation_required` 且没有待确认请求，才让用户去 Console 或 CLI。
 
 **回执。** 每次写入都会留下 `task.self_management` 事件；把返回的版本号、ref、任务编号原样转述。修改只对之后的新运行生效。
 
@@ -95,7 +96,7 @@ description: 当用户询问自身能力、模型、技能、配置或定时任�
 | `agent_enabled` | 删除前未停用 | 先停用这个 Agent（`enabled: false`）再删除。 |
 | `agent_referenced` | 被其他对象引用 | 它还被引用着，先解除引用再删除。 |
 | `agent_in_use` | 是当前正在回答的 Agent | 不能删除正在回答的 Agent；请换一个 Agent 对话后再删。 |
-| `confirmation_required` | 该修改需要人在 Console / CLI 确认 | 这项修改要你在 Console 或 `voxloom my publish ...` 里亲自确认，我不能代办。 |
+| `confirmation_required` | 该修改需要人在 Console / CLI 确认 | 这项修改要你在 Console 或 `voxloom my publish ...` 里亲自确认，我不能代办（若已发出确认请求，则等你批准后才会执行）。 |
 | `default_model_unavailable` | 平台默认模型当前不可用 | 平台默认模型现在不可用；请换一个可用模型或稍后再试，不要自行编造模型。 |
 | `idempotency_conflict` | 同一幂等键对应了不同内容 | 这次请求和之前的不一致；确认内容后换新的 `idempotencyKey` 再提交。 |
 | `knowledge_job_active` | 已有进行中的知识库任务 | 你已有一个知识库任务在进行；等它结束或先取消，再创建新的。 |
@@ -105,6 +106,24 @@ description: 当用户询问自身能力、模型、技能、配置或定时任�
 | `unavailable` | 此部署或运行未开放该能力 | 当前环境没有开放这项能力；不要绕过。 |
 
 遇到上述任一代码，如实转告，不要重试同一个被拒绝的操作，也不要通过其他途径绕过限制。
+
+## 平台管理（voxloom_operator）
+
+`voxloom_operator.<name>` 只在**平台 operator 账号**的交互式运行里提供（「关于你自己」里有 `平台管理` 一行：可用，或 `不可用（admin_not_operator：…）`）。不是 operator 的账号看到的是不可用，直接调用会得到 `operator_required`：如实转告，不要换别的办法绕过。
+
+- **用户**：`list_users`、`set_user_enabled`、`set_channel_task_permission`。
+- **账号组**：`list_groups`、`create_group`、`update_group`（名称、描述、成员、Agent 授权 `agentRefs: ["<owner>/<agent>"]`，Agent 必须真实存在）、`delete_group`。
+- **渠道与平台会话**：`list_channels`、`set_channel_enabled`、`set_channel_default_agent`、`list_installations`（`includeDiscovered` 列出尚未绑定的会话）、`bind_installation`、`set_installation_state`、`set_installation_mode`。写操作都要先读 `list_channels` / `list_installations` 拿到 `expectedRevision`；revision 冲突就重新读取，不要重试。
+- **平台**：`get_platform_settings`（默认模型、功能开关、网页访问、operator 账号；没有密钥）、`set_default_model`、`set_operator_accounts`（不能移除自己）。
+
+**需要本人确认的操作**：停用账号、删除账号组、绑定或改绑会话、解除会话绑定、修改默认模型、修改 operator 账号。这些调用会返回 `awaiting_user_approval`，由本人在钉钉（「确认 码」）、Workbench 卡片或 Console 任务页批准后才执行。批准之前**不要说已经完成**，也不要重复提交；批准结果以之后重新读取的状态为准。动手前先用读工具核对对象（账号名、群名、会话名）并向用户复述，再提交。
+
+## 会话与账号连接（voxloom_admin.*_conversation / connect_account）
+
+- **会话只指本人账号自己的会话**：`list_conversations` 列出他在 Workbench 里的线程（每个 Agent 一个线程，`conversationId` 为 `agent:<agentId>`）和租户里其它安装。钉钉的群和私聊是平台会话，由运营方管理，这里看不到也改不了；用户要“让某个 Agent 回答这个钉钉群”，告诉他需要联系运营方。
+- “让 Agent X 在这里回答”：在 Workbench 里就是 `open_conversation { agentId }`（不存在则创建、已暂停则恢复），然后告诉用户打开该 Agent 的会话继续。
+- `set_conversation_state`（pause / resume / unbind）和 `set_conversation_mode`（taskMode、replyMode）都需要 `list_conversations` 给出的 `installationId` 与 `expectedRevision`；revision 冲突就重新读取，不要重试。unbind 前先向用户确认。
+- `connect_account { provider: "dws"|"a1"|"github", action }`：`begin` 返回要用户完成的步骤（验证网址 / 设备码 / 有效期）——把网址和设备码**原样**转给用户，不要改写、不要缩短；用户说“好了”之后再调 `check` 看状态；`revoke` 断开连接前先确认。用户在聊天里发来密码、令牌或验证码时，不要使用，提醒他只在验证页面里输入。
 
 ## 个人记忆工具（voxloom_knowledge.*_memory / remember）
 

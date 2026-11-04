@@ -15,7 +15,7 @@ export const SELF_APPROVAL_TTL_MS = 600_000;
 const PER_TASK_MAX = 20;
 const TOTAL_MAX = 500;
 
-export type SelfApprovalKind = "agent_config" | "agent_skills";
+export type SelfApprovalKind = "agent_config" | "agent_skills" | "control_tool";
 export type SelfApprovalState = "pending" | "approved" | "applied" | "rejected" | "expired" | "stale" | "failed";
 export interface SelfApprovalItemView {
   key: string;
@@ -42,8 +42,17 @@ export interface SelfApprovalView {
   /** Fixed host text once decided or ended; null while pending. */
   outcome: string | null;
 }
+/** A control-plane tool call the owner is asked to confirm; re-run with `ownerConfirmed` on approval. Host-rendered text only. */
+export interface FrozenControlCall {
+  tool: string;
+  args: Record<string, unknown>;
+  summary: string;
+  items: Array<{ key: string; label: string; before: string; after: string }>;
+}
 export interface FrozenSelfChange {
   kind: SelfApprovalKind;
+  /** Present exactly for kind `control_tool`; such a change needs no classifier items. */
+  control?: FrozenControlCall;
   expectedRevision: number;
   patch: Record<string, unknown>;
   items: AgentChangeItem[];
@@ -60,11 +69,13 @@ interface Record_ extends SelfApprovalView {
   agentId: string;
   patch: Record<string, unknown>;
   confirmKeys: string[];
+  control?: FrozenControlCall;
 }
 /** What the apply step needs; never exposed through a view. */
 export interface SelfApprovalApply {
   approvalId: string; ownerAccountId: string; agentId: string; expectedRevision: number;
   patch: Record<string, unknown>; confirmKeys: string[];
+  control?: FrozenControlCall;
 }
 export type SelfApprovalErrorCode = "not_found" | "conflict";
 export class SelfApprovalError extends Error {
@@ -76,11 +87,11 @@ const LABELS: Record<string, string> = {
   thinkingEffort: "思考强度", knowloomKbs: "知识库", skills: "技能", mcpServers: "MCP 服务", limits: "额度", pzoneAccess: "P-Zone 访问",
 };
 const OUTCOMES: Record<Exclude<SelfApprovalState, "pending" | "approved">, string> = {
-  applied: "你已批准，变更已写入，对之后的运行生效。",
+  applied: "你已批准，操作已执行；配置类变更对之后的运行生效。",
   rejected: "你已拒绝，未做任何修改。",
   expired: "确认已过期，未做任何修改。",
-  stale: "Agent 在此期间已被修改，未写入；请让 Agent 重新提出变更。",
-  failed: "批准后写入失败，未做任何修改。",
+  stale: "Agent 在此期间已被修改，未执行；请让 Agent 重新提出。",
+  failed: "批准后执行失败，未做任何修改。",
 };
 const CONTROL = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/gu;
 const VALUE_MAX = 300;
@@ -111,8 +122,17 @@ export function renderChangeItems(items: readonly AgentChangeItem[]): SelfApprov
   });
 }
 
+function renderControlItems(control: FrozenControlCall): SelfApprovalItemView[] {
+  const clip = (text: string, max: number): string => Array.from(text.replace(CONTROL, " ").trim()).slice(0, max).join("");
+  return control.items.slice(0, 64).map((item): SelfApprovalItemView => ({
+    key: clip(item.key, 200), field: clip(item.key, 64), label: clip(item.label, 80), action: "change", tier: "confirm",
+    before: clip(item.before, VALUE_MAX) || "（无）", after: clip(item.after, VALUE_MAX) || "（无）",
+  }));
+}
+
 /** Host wording of what the owner is asked to allow; skill names come from the classifier keys, never from model text. */
 function summarize(change: FrozenSelfChange, items: readonly SelfApprovalItemView[]): string {
+  if (change.kind === "control_tool" && change.control !== undefined) return change.control.summary.replace(CONTROL, " ").slice(0, 300);
   if (change.kind === "agent_skills") {
     const names = items.filter(item => item.field === "skills" && (item.action === "add" || item.action === "change"))
       .map(item => item.label.replace(/^[^：]*：/u, "")).slice(0, 5);
@@ -129,25 +149,29 @@ export class SelfApprovals {
 
   /** Creates (or returns the identical still-pending) approval. Only confirm-tier items make an approval; others ride along for context. */
   create(input: { userId: string; requestId: string; ownerAccountId: string; agentId: string; change: FrozenSelfChange }): SelfApprovalView {
-    const confirmKeys = input.change.items.filter(item => item.tier === "confirm").map(item => item.key);
+    const control = input.change.control;
+    if ((input.change.kind === "control_tool") !== (control !== undefined) || (control !== undefined && control.items.length === 0)) throw new SelfApprovalError("conflict");
+    const confirmKeys = control !== undefined ? control.items.map(item => item.key) : input.change.items.filter(item => item.tier === "confirm").map(item => item.key);
     if (confirmKeys.length === 0) throw new SelfApprovalError("conflict");
     const time = this.#now();
     const patchJson = JSON.stringify(input.change.patch);
     for (const record of this.#records.values()) {
       if (record.userId === input.userId && record.requestId === input.requestId && record.state === "pending" && time < record.expiresAt
-        && record.agentId === input.agentId && record.agentRevision === input.change.expectedRevision && JSON.stringify(record.patch) === patchJson) return this.#view(record);
+        && record.agentId === input.agentId && record.agentRevision === input.change.expectedRevision && JSON.stringify(record.patch) === patchJson
+        && JSON.stringify(record.control ?? null) === JSON.stringify(control ?? null)) return this.#view(record);
     }
     const mine = [...this.#records.values()].filter(record => record.requestId === input.requestId);
     if (mine.length >= PER_TASK_MAX) this.#drop(mine[0]!.approvalId);
     if (this.#records.size >= TOTAL_MAX) this.#drop(this.#records.keys().next().value!);
     let code = newMcpConfirmationCode();
     while ([...this.#records.values()].some(record => record.requestId === input.requestId && record.state === "pending" && record.code === code)) code = newMcpConfirmationCode();
-    const items = renderChangeItems(input.change.items);
+    const items = control !== undefined ? renderControlItems(control) : renderChangeItems(input.change.items);
     const record: Record_ = {
       code, summary: summarize(input.change, items),
       approvalId: randomUUID(), requestId: input.requestId, kind: input.change.kind, state: "pending", revision: 1,
       agentRevision: input.change.expectedRevision, items, createdAt: time, expiresAt: time + SELF_APPROVAL_TTL_MS, outcome: null,
       userId: input.userId, ownerAccountId: input.ownerAccountId, agentId: input.agentId, patch: structuredClone(input.change.patch), confirmKeys,
+      ...(control === undefined ? {} : { control: structuredClone(control) }),
     };
     this.#records.set(record.approvalId, record);
     return this.#view(record);
@@ -220,7 +244,7 @@ export class SelfApprovals {
     if (decision === "reject") { this.#end(record, "rejected"); return null; }
     record.state = "approved";
     return { approvalId, ownerAccountId: record.ownerAccountId, agentId: record.agentId, expectedRevision: record.agentRevision,
-      patch: structuredClone(record.patch), confirmKeys: [...record.confirmKeys] };
+      patch: structuredClone(record.patch), confirmKeys: [...record.confirmKeys], ...(record.control === undefined ? {} : { control: structuredClone(record.control) }) };
   }
 
   finish(approvalId: string, state: "applied" | "stale" | "failed"): void {

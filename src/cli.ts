@@ -244,6 +244,10 @@ const HELP = `Usage:
   voxloom my discover [--server URL] [--query TEXT] [--json]  # one callable directory from the MCP bridge: @username:Agent handle, stable ref, service origin, entry audience and callable facts
   voxloom my knowledge list [--server URL] [--json]  # knowledge sources and queryable KB refs visible to the signed-in account
   voxloom my accounts list|authorize --provider a1|dws|github|check --provider ...|revoke --provider ... [--server URL] [--json]  # personal work-account connections for this signed-in identity
+  voxloom my memory list|get|remember|recall|retire|restore|forget --agent ID [--status active|pending|all] [--limit N] [--candidate ID] [--text T] [--query Q] [--revision N] [--yes] [--json]  # personal Agent memory via the control plane; forget is irreversible and needs --yes or a terminal confirm
+  voxloom my conversation list|open --agent ID|state --installation ID --revision N --action pause|resume|unbind|mode --installation ID --revision N [--task-mode M] [--reply-mode M] [--json]  # this account's channel conversations via the control plane
+  voxloom my account connect|check|revoke --provider dws|a1|github [--json]  # MCP-backed connection flow (prints verification URL/code); "accounts" remains the cookie-based group
+  voxloom my operator users|groups|channels|installations|settings|default-model|operator-accounts <verb> ... [--json]  # platform administration as an operator ACCOUNT (must be in operatorAccounts); run "voxloom my operator" for verbs
   voxloom my receipt revoke|forget --task ID [--server URL] [--json]  # revoke uses the local anonymous receipt to revoke that task server-side; forget only removes the local copy
   voxloom my agent inspect --agent ID [--json]  # owner-only definition: model source, KB/MCP/skills, continuousTask and published entry
   voxloom my agent skills --agent ID [--json]  # installed skills and the current selection for this Agent (the account skill library is separate)

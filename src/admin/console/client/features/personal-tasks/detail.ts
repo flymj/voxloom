@@ -43,7 +43,7 @@ function operation(approval: Approval): HTMLElement {
   return rows("operation", [["操作", actionLabel(approval.actionId)], ["目标", approval.target], ["执行账号", providerName(approval.provider)], ["预期影响", approval.effect], ["到期", dateText(approval.expiresAt)]]);
 }
 
-const selfKinds: Record<SelfApproval["kind"], string> = { agent_config: "修改自己的配置", agent_skills: "启用技能" };
+const selfKinds: Record<SelfApproval["kind"], string> = { agent_config: "修改自己的配置", agent_skills: "启用技能", control_tool: "执行一项账号管理操作" };
 const selfActions: Record<SelfApproval["items"][number]["action"], string> = { set: "改为", add: "新增", change: "变更", remove: "移除" };
 const selfStates: Record<SelfApproval["state"], string> = { pending: "待确认", approved: "写入中", applied: "已批准并写入", rejected: "已拒绝", expired: "已过期", stale: "未写入（Agent 已变化）", failed: "写入失败" };
 /** The Agent's proposal as the host rendered it: every field with before -> after, and which items need the owner's confirmation. */

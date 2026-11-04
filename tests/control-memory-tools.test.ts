@@ -30,7 +30,7 @@ test("the seven memory tools live in voxloom_knowledge: 15 operations, still one
   const knowledge = chatControlNamespaces().find(group => group.namespace === "voxloom_knowledge")!;
   expect(knowledge.tools.length).toBe(15);
   expect(knowledge.tools.length).toBeLessThanOrEqual(CHAT_NAMESPACE_MAX_OPERATIONS);
-  expect(chatControlNamespaces()).toHaveLength(2);
+  expect(chatControlNamespaces()).toHaveLength(3);
   for (const name of MEMORY_TOOLS) {
     const spec = CONTROL_TOOLS.find(tool => tool.name === name)!;
     expect(spec).toMatchObject({ domain: "knowledge", scope: "account" });

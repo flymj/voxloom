@@ -1,11 +1,11 @@
 import type { PersonalToolsService } from "../accounts/personal-tools/service.ts";
-import type { PersonalAgentView, PersonalTaskFilter } from "../accounts/personal-tools/http-contract.ts";
+import type { PersonalAgentView, PersonalAuthSessionView, PersonalTaskFilter } from "../accounts/personal-tools/http-contract.ts";
 import { PersonalControlError } from "../accounts/personal-tools/control-validation.ts";
 import { readSettings } from "../config/settings.ts";
 import type { VoxLoomPaths } from "../config/paths.ts";
 import type { AgentDefinition } from "../domain.ts";
 import {
-  agentPayload, entryPayload, MANAGEMENT_MCP_TOOLS, ownedAgentPayload, publishedAgentPayload, McpToolError, ok, optionalBoolean, optionalInteger, optionalString, parseAgentRef, requireRevision, requireString,
+  agentPayload, entryPayload, MANAGEMENT_MCP_TOOLS, OPERATOR_TOOLS, ownedAgentPayload, publishedAgentPayload, McpToolError, ok, optionalBoolean, optionalInteger, optionalString, parseAgentRef, requireRevision, requireString,
   taskPayload, teamPayload, toolError, type McpPrincipal, type ToolOutcome,
 } from "./catalog.ts";
 import type { McpEntryInput } from "../accounts/personal-tools/mcp-entry-store.ts";
@@ -13,10 +13,24 @@ import type { AgentTeam } from "../domain.ts";
 import { featureEnabled } from "../config/features.ts";
 import { executeMemoryTool, MEMORY_TOOLS } from "./memory-tools.ts";
 import type { PersonalMemoryService } from "../knowledge/personal-memory-service.ts";
+import { executeOperatorTool, type PlatformPort } from "./operator-tools.ts";
 import { executeKnowledgeJobTool, KNOWLEDGE_JOB_TOOLS, type KnowledgeJobDeps } from "./knowledge-jobs.ts";
+
+/** A structured request for the owner's confirmation, rendered by the host (never model text). */
+export interface ControlProposal {
+  tool: string;
+  args: Record<string, unknown>;
+  agentId?: string;
+  summary: string;
+  items: Array<{ key: string; label: string; before: string; after: string }>;
+}
 
 export interface ControlContext {
   principal: McpPrincipal;
+  /** Host-only: the owner approved exactly this call in the channel. Never derived from tool arguments. */
+  ownerConfirmed?: true;
+  /** Platform port (accounts, groups, channels, settings). Wired by the root process for operator principals only. */
+  platform?: PlatformPort;
   agents: {
     list(userId: string): PersonalAgentView[];
     get(userId: string, ref: { ownerAccountId: string; agentId: string }): PersonalAgentView | null;
@@ -36,9 +50,15 @@ export interface ControlContext {
   /** Human label of a publisher account, for display-name resolution; never authority. */
   ownerLabel?: (ownerAccountId: string) => string | null;
   /** Knowledge-creation jobs (root-level store). Absent for anonymous principals. */
-  knowledgeJobs?: Pick<KnowledgeJobDeps, "port" | "accounts" | "signal">;
+  knowledgeJobs?: Pick<KnowledgeJobDeps, "port" | "accounts" | "signal" | "hostFiles">;
   /** The account's personal memory (one service instance per host). Absent means the deployment has no personal memory. */
   personalMemory?: PersonalMemoryService;
+  /** The principal's own external-account connections (DWS / A1 / GitHub). Absent for anonymous principals. */
+  accounts?: {
+    authorize(userId: string, provider: string): Promise<PersonalAuthSessionView>;
+    check(userId: string, provider: string): Promise<unknown>;
+    revoke(userId: string, provider: string): Promise<unknown>;
+  };
   /** Authorized existing-KB catalog and query for the signed-in principal. */
   knowledge?: {
     list(userId: string): Promise<{ sources: unknown[]; kbs: unknown[] }>;
@@ -160,9 +180,17 @@ export async function executeControlTool(name: string, args: Record<string, unkn
         const previousRank = existing === null ? audienceRank.granted : audienceRank[existing.audience];
         const widensAudience = audienceRank[audience as keyof typeof audienceRank] > previousRank;
         const widensToAnonymous = anonymousExecution && !(existing?.audience === "public" && existing.anonymousExecution);
-        if (widensAudience || widensToAnonymous) {
+        if ((widensAudience || widensToAnonymous) && context.ownerConfirmed !== true) {
+          const before = existing === null ? "granted" : existing.audience;
+          const anonBefore = existing?.audience === "public" && existing.anonymousExecution;
+          const name = context.ownedAgents?.().find(agent => agent.agentId === ref.agentId)?.displayName ?? ref.agentId;
+          const items: ControlProposal["items"] = [];
+          if (widensAudience) items.push({ key: "audience", label: "受众", before, after: audience });
+          if (widensToAnonymous) items.push({ key: "anonymousExecution", label: "匿名执行", before: anonBefore ? "开启" : "关闭", after: "开启" });
+          const summary = `将 Agent ${name} 的发布范围从 ${before} 扩大到 ${audience}${widensToAnonymous ? "，并开启匿名执行" : ""}`;
+          const proposal: ControlProposal = { tool: "publish_agent", args: { ...args }, agentId: ref.agentId, summary, items };
           return toolError("confirmation_required",
-            "Widening an entry beyond granted or enabling anonymous execution needs the owner's confirmation. Ask the owner to run `voxloom my publish ...` in an interactive terminal or use the Console.");
+            "Widening an entry beyond granted or enabling anonymous execution needs the owner's confirmation. Ask the owner to run `voxloom my publish ...` in an interactive terminal or use the Console.", { proposal });
         }
         const plugins = args.plugins === undefined ? [] : args.plugins;
         const mcp = args.mcp === undefined ? [] : args.mcp;
@@ -393,8 +421,20 @@ export async function executeControlTool(name: string, args: Record<string, unkn
         const serverId = requireString(args.serverId, "serverId", 1, 128);
         const label = requireString(args.label, "label", 1, 200);
         const url = requireString(args.url, "url", 1, 2048);
-        service.addMcpServer(principal.userId, { serverId, label, url });
-        return ok({ serverId, label, readOnly: true });
+        const readOnly = optionalBoolean(args.readOnly, "readOnly") ?? true;
+        const allowPrivate = optionalBoolean(args.allowPrivate, "allowPrivate") ?? false;
+        if ((!readOnly || allowPrivate) && context.ownerConfirmed !== true) {
+          const items: ControlProposal["items"] = [];
+          if (!readOnly) items.push({ key: "readOnly", label: "写权限", before: "只读", after: "可写" });
+          if (allowPrivate) items.push({ key: "allowPrivate", label: "内网地址", before: "不允许", after: "允许" });
+          const what = [...(!readOnly ? ["开启写权限"] : []), ...(allowPrivate ? ["允许内网地址"] : [])].join(" / ");
+          const proposal: ControlProposal = { tool: "add_mcp_server", args: { ...args }, summary: `为 MCP 服务 ${label} ${what}`, items };
+          return toolError("confirmation_required",
+            "Write access or a private address for an MCP server needs the owner's confirmation. Ask the owner to approve it in chat, or use the CLI with --ack.", { proposal });
+        }
+        service.addMcpServer(principal.userId, { serverId, label, url, readOnly, allowPrivate,
+          ack: [...(!readOnly ? ["write"] : []), ...(allowPrivate ? ["private"] : [])] });
+        return ok({ serverId, label, readOnly });
       }
       case "remove_mcp_server": {
         if (principal.guest === true) return toolError("scope_required", "Removing an MCP server requires a management-preset credential.");
@@ -409,7 +449,30 @@ export async function executeControlTool(name: string, args: Record<string, unkn
           .map(server => ({ serverId: server.serverId, label: server.label, readOnly: server.readOnly }));
         return ok({ servers });
       }
+      case "connect_account": {
+        if (principal.guest === true || principal.userId === "") return toolError("auth_required", "Connecting an account requires a personal mcp-scoped token.");
+        if (context.accounts === undefined) return toolError("unavailable", "Account connections are unavailable in this deployment.");
+        const provider = requireString(args.provider, "provider", 1, 16);
+        if (provider !== "dws" && provider !== "a1" && provider !== "github") throw new McpToolError("invalid_arguments", "provider must be dws, a1 or github.");
+        const action = requireString(args.action, "action", 1, 16);
+        if (action === "begin") {
+          const view = await context.accounts.authorize(principal.userId, provider);
+          return ok({ provider, action, sessionId: view.sessionId, status: view.status, expiresAt: view.expiresAt, step: view.step, errorCode: view.errorCode,
+            instruction: "Relay the step's URL and code to the user verbatim, ask them to finish it, then call connect_account check." });
+        }
+        if (action === "check" || action === "revoke") {
+          const view = (action === "check" ? await context.accounts.check(principal.userId, provider) : await context.accounts.revoke(principal.userId, provider)) as
+            { state?: unknown; checkedAt?: unknown; identity?: { displayName?: unknown } | null };
+          return ok({ provider, action, state: view.state ?? null, checkedAt: view.checkedAt ?? null,
+            ...(view.identity != null && typeof view.identity.displayName === "string" ? { identity: view.identity.displayName } : {}) });
+        }
+        throw new McpToolError("invalid_arguments", "action must be begin, check or revoke.");
+      }
       default:
+        if (OPERATOR_TOOLS.has(name)) {
+          if (principal.guest === true) return toolError("auth_required", "Operator tools require a personal mcp-scoped token.");
+          return await executeOperatorTool(name, args, principal, context.platform, context.ownerConfirmed === true ? { ownerConfirmed: true } : {});
+        }
         if (MEMORY_TOOLS.has(name)) return executeMemoryTool(name, args, context);
         if (KNOWLEDGE_JOB_TOOLS.has(name)) {
           if (principal.guest === true) return toolError("auth_required", "Knowledge jobs require a personal mcp-scoped token.");

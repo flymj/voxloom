@@ -58,6 +58,7 @@ import { createHash } from "node:crypto";
 import { readInboundImages, storeInboundImages, validateInboundImages } from "../media/inbound-image-store.ts";
 import {
   readInboundFiles,
+  personalInboundFilesDirectory,
   storeInboundFiles,
   validateInboundFiles,
   type InboundFileBytes,
@@ -331,7 +332,9 @@ export interface DispatcherDependencies {
   onRuntimeStarted?: (inboxId: string, started: { runtimeSessionId: string; runtimeRunId: string }) => Promise<void>;
   /** Where messages for `private_task` installations go; absent means such installations answer "unavailable". */
   /** `ingressIsolated`: this process resolved `localExecution` as disabled at its own start; stamped on every intake row. */
-  privateTaskIntake?: { port: PrivateTaskIntakePort; hostAccountId: string; ingressIsolated?: boolean; workbenchAccountId?: string | null };
+  privateTaskIntake?: { port: PrivateTaskIntakePort; hostAccountId: string; ingressIsolated?: boolean; workbenchAccountId?: string | null;
+    /** Platform data root; DingTalk file attachments of private tasks are stored under it. Absent: files are refused. */
+    dataRoot?: string };
   /** S5b-2b: the owner x agent personal memory stores; with feature `personal-memory` a bound owner's DM uses them instead of the installation workspace. */
   personalMemory?: { open(key: PersonalMemoryKey): WorkspaceStore };
 }
@@ -2503,6 +2506,8 @@ export class Dispatcher {
   async #resolveInboundAttachments(input: {
     inbox: InboxRecord;
     workspace: WorkspaceStore | undefined;
+    /** Host-owned root for file snapshots when there is no workspace (private tasks). */
+    filesRoot?: string;
     now: number;
     allowHistoricalImages: boolean;
   }): Promise<readonly RuntimeImageAttachment[] | null> {
@@ -2595,16 +2600,17 @@ export class Dispatcher {
     input: {
       inbox: InboxRecord;
       workspace: WorkspaceStore | undefined;
+      filesRoot?: string;
       now: number;
     },
     attachments: readonly { downloadCode: string; filename: string }[],
   ): Promise<InboundMediaDiagnostic | null> {
-    if (input.workspace === undefined) {
-      // Files need a workspace snapshot directory; without one the agent can
+    const root = input.filesRoot ?? input.workspace?.paths.root;
+    if (root === undefined) {
+      // Files need a snapshot directory; without one the agent can
       // never receive them, so fail loudly instead of dropping them silently.
       return inboundMediaDiagnostic(new InboundMediaError({ stage: "validation", reason: "unavailable" }));
     }
-    const root = input.workspace.paths.root;
     if (readInboundFiles(root, input.inbox.inboxId) !== null) return null;
     const fetchMedia = this.#channels.fetchInboundMedia;
     if (fetchMedia === undefined) {
@@ -2754,12 +2760,17 @@ export class Dispatcher {
     const event = inbox.event;
     const configured = this.#privateTaskIntake;
     const connection = this.#registry.getConnection(event.connectionId);
-    const images = (event.attachments ?? []).some(item => item.kind === "image")
-      ? await this.#resolveInboundAttachments({ inbox, workspace: undefined, now, allowHistoricalImages: false }) : [];
+    const hasMedia = (event.attachments ?? []).some(item => item.kind === "image" || item.kind === "file");
+    const filesRoot = event.provider === "dingtalk" && (event.attachments ?? []).some(item => item.kind === "file") && configured?.dataRoot !== undefined
+      ? personalInboundFilesDirectory(configured.dataRoot, configured.workbenchAccountId ?? configured.hostAccountId, inbox.inboxId) : undefined;
+    const images = hasMedia
+      ? await this.#resolveInboundAttachments({ inbox, workspace: undefined, ...(filesRoot === undefined ? {} : { filesRoot }), now, allowHistoricalImages: false }) : [];
     if (images === null) return;
+    const files = filesRoot === undefined ? [] : readInboundFiles(filesRoot, inbox.inboxId) ?? [];
     let handoff: Record<string, unknown> = { to: "private_task", correlation_id: inbox.inboxId };
     const decision = decidePrivateTaskIntake({
       images,
+      ...(files.length === 0 ? {} : { files }),
       event,
       hostAccountId: configured?.hostAccountId ?? "",
       installationId: installation.installationId,

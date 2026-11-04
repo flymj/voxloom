@@ -367,7 +367,7 @@ const taskRequest = z.object({
   team: z.object({ ownerAccountId: personalUuidSchema, teamId: text(128), revision: positive, name: text(120) }).strict().optional(),
 }).strict() satisfies z.ZodType<PersonalTaskRequest>;
 const selfApproval = z.object({
-  approvalId: personalUuidSchema, requestId: personalUuidSchema, kind: z.enum(["agent_config", "agent_skills"]),
+  approvalId: personalUuidSchema, requestId: personalUuidSchema, kind: z.enum(["agent_config", "agent_skills", "control_tool"]),
   state: z.enum(["pending", "approved", "applied", "rejected", "expired", "stale", "failed"]), revision: positive, agentRevision: positive,
   items: z.array(z.object({
     key: z.string().min(1).max(200), field: z.string().min(1).max(64), label: z.string().min(1).max(200),

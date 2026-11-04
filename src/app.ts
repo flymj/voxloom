@@ -108,6 +108,7 @@ import { RobotDeliverySink } from "./notify/robot-sink.ts";
 import { effectiveCodingCardTemplateId, type ChannelConnection } from "./domain.ts";
 import { PersonalTraceStore } from "./trace/trace-store.ts";
 import { createMcpAuditSink } from "./mcp/audit-sink.ts";
+import { prunePersonalInboundFiles } from "./media/inbound-file-store.ts";
 
 /** Public entry point for owner-authenticated task pages, supplied only by host configuration. */
 export function trustedConsoleOrigin(value: string | undefined): string | undefined {
@@ -303,6 +304,7 @@ export function maintainWorkspaces(
   workspaces: WorkspaceManager,
   now: number,
   personalMemory?: Pick<PersonalMemoryManager, "stores" | "open"> | null,
+  dataRoot?: string,
 ): void {
   for (const installation of registry.listInstallations()) {
     try {
@@ -319,6 +321,9 @@ export function maintainWorkspaces(
     }
   }
   if (personalMemory !== null && personalMemory !== undefined && featureEnabled("personal-memory")) maintainPersonalStores(registry, personalMemory, now);
+  if (dataRoot !== undefined) {
+    try { prunePersonalInboundFiles(dataRoot, now); } catch { /* retried by the next hourly pass */ }
+  }
   try {
     registry.purgeRunLineage(now);
   } catch {
@@ -1194,10 +1199,10 @@ export class AppHost {
             : { hostLabel: "平台", hostLabelFor: (accountId: string) => registry.accounts().getUser(accountId)?.displayName ?? null }),
         },
         ...(channelLedger === null ? {} : {
-          privateTaskIntake: { port: createLedgerIntakePort(channelLedger, input => inspectChannelSender(input, registry.accounts(), readSettings(paths), paths.root)), hostAccountId: PLATFORM_OWNER_ACCOUNT_ID, ingressIsolated: localExecutionDisabled },
+          privateTaskIntake: { port: createLedgerIntakePort(channelLedger, input => inspectChannelSender(input, registry.accounts(), readSettings(paths), paths.root)), hostAccountId: PLATFORM_OWNER_ACCOUNT_ID, ingressIsolated: localExecutionDisabled, dataRoot: paths.root },
         }),
         ...(privateTaskWorker === null || workerAccountId === undefined ? {} : {
-          privateTaskIntake: { port: privateTaskWorker.port, hostAccountId: workerAccountId, ingressIsolated: localExecutionDisabled, workbenchAccountId: workerAccountId },
+          privateTaskIntake: { port: privateTaskWorker.port, hostAccountId: workerAccountId, ingressIsolated: localExecutionDisabled, workbenchAccountId: workerAccountId, dataRoot: paths.root },
         }),
         registry,
         runtime: privateTaskWorker === null ? runtime : projectWorkerRunEvents(runtime, privateTaskWorker),
@@ -1321,10 +1326,10 @@ export class AppHost {
         providerEnabled: (provider) => providerRegistered(provider),
       });
       channelSupervisor = supervisor;
-      maintainWorkspaces(registry, workspaces, Date.now(), personalMemory);
+      maintainWorkspaces(registry, workspaces, Date.now(), personalMemory, paths.root);
       maintainRepoCache(paths, Date.now());
       maintenanceTimer = setInterval(() => {
-        maintainWorkspaces(registry, workspaces, Date.now(), personalMemory);
+        maintainWorkspaces(registry, workspaces, Date.now(), personalMemory, paths.root);
         maintainRepoCache(paths, Date.now());
       }, WORKSPACE_MAINTENANCE_MS);
       maintenanceTimer.unref?.();

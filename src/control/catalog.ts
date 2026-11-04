@@ -70,6 +70,9 @@ const jobIdProperty = { type: "string", pattern: "^[0-9a-f]{8}(-[0-9a-f]{4}){3}-
 const memoryAgentIdProperty = { type: "string", minLength: 1, maxLength: 128, description: "The Agent whose personal memory is addressed; required over MCP, defaults to the current Agent in chat." };
 const memoryIdProperty = { type: "string", minLength: 1, maxLength: 128 };
 
+const operatorIdProperty = { type: "string", minLength: 1, maxLength: 128 };
+const operatorConnectionProperty = { type: "string", minLength: 1, maxLength: 512 };
+
 const TOOL_SPECS: McpToolSpec[] = [
   { name: "server_info", description: "VoxLoom capabilities, protocol version and the authenticated principal.", inputSchema: { type: "object", properties: {}, additionalProperties: false } },
   { name: "list_agents", description: "Agents the principal may use (own and group-granted), with callable facts.", inputSchema: { type: "object", properties: {}, additionalProperties: false } },
@@ -154,6 +157,7 @@ const TOOL_SPECS: McpToolSpec[] = [
     serverId: { type: "string", minLength: 1, maxLength: 128 },
     label: { type: "string", minLength: 1, maxLength: 200 },
     url: { type: "string", minLength: 1, maxLength: 2048 },
+    readOnly: { type: "boolean" }, allowPrivate: { type: "boolean" },
   }, required: ["serverId", "label", "url"], additionalProperties: false } },
   { name: "remove_mcp_server", description: "Remove one MCP server from the principal's scope. Narrowing is direct; management preset only.", inputSchema: { type: "object", properties: {
     serverId: { type: "string", minLength: 1, maxLength: 128 },
@@ -166,12 +170,12 @@ const TOOL_SPECS: McpToolSpec[] = [
   { name: "preview_dingtalk_knowledge", description: "Read-only preview of DingTalk document links before creating a knowledge base: per root link, its title, type and counts of includable and skipped documents. Needs the account's DingTalk login.", inputSchema: { type: "object", properties: {
     links: dingtalkLinks,
   }, required: ["links"], additionalProperties: false } },
-  { name: "create_knowledge_base", description: "Start a background job that builds a knowledge base from DingTalk documents. Returns a job snapshot immediately (a replay of the same idempotencyKey returns that stored snapshot; use get_knowledge_job for progress, do not poll in a loop). One active job per account. idempotencyKey is required; reuse it only with the same request.", inputSchema: { type: "object", properties: {
+  { name: "create_knowledge_base", description: "Start a background job that builds a knowledge base from DingTalk documents (source.kind dingtalk) or from the files the person attached to the current DingTalk message (source.kind attachments; chat only, supported documents, source code and zip). Returns a job snapshot immediately (a replay of the same idempotencyKey returns that stored snapshot; use get_knowledge_job for progress, do not poll in a loop). One active job per account. idempotencyKey is required; reuse it only with the same request.", inputSchema: { type: "object", properties: {
     name: { type: "string", minLength: 1, maxLength: 100 },
     source: { type: "object", properties: {
-      kind: { type: "string", enum: ["dingtalk"] }, links: dingtalkLinks,
+      kind: { type: "string", enum: ["dingtalk", "attachments"], description: "dingtalk: DingTalk document links. attachments: the files the person attached to the current DingTalk message (chat only; Workbench has no file upload yet); links must then be omitted." }, links: dingtalkLinks,
       excludeNodeIds: { type: "array", maxItems: 5000, items: { type: "string", minLength: 1, maxLength: 256 } },
-    }, required: ["kind", "links"], additionalProperties: false },
+    }, required: ["kind"], additionalProperties: false },
     agentIds: { type: "array", maxItems: 50, items: { type: "string", minLength: 1, maxLength: 128 } },
     idempotencyKey: { type: "string", minLength: 1, maxLength: 200 },
   }, required: ["name", "source", "idempotencyKey"], additionalProperties: false } },
@@ -200,14 +204,80 @@ const TOOL_SPECS: McpToolSpec[] = [
   { name: "forget_memory", description: "IRREVERSIBLE: permanently erase one personal memory entry's text (the forget epoch advances and running conversations are renewed). It cannot be restored; the fact must be remembered again. In chat, get the user's explicit confirmation first. expectedRevision comes from list_memories/get_memory.", inputSchema: { type: "object", properties: {
     agentId: memoryAgentIdProperty, candidateId: memoryIdProperty, expectedRevision: { type: "integer", minimum: 1 },
   }, required: ["candidateId", "expectedRevision"], additionalProperties: false } },
+  { name: "list_conversations", description: "The account's OWN conversations: its Workbench threads (one thread per Agent, conversationId `agent:<agentId>`) and any other installation in the account's tenant, with state, task/reply mode and the revision the setters need. DingTalk groups and DMs are platform conversations managed by the operator and are not listed here.", inputSchema: { type: "object", properties: {}, additionalProperties: false } },
+  { name: "open_conversation", description: "Open (creating or re-activating) the Workbench thread of one of the account's Agents. This is how \"let Agent X answer here\" works in the Workbench: there is one thread per Agent. Returns the installationId and revision; tell the user to open that Agent's conversation in the Workbench. It does not bind a DingTalk group or DM (the operator does that).", inputSchema: { type: "object", properties: {
+    agentId: { type: "string", minLength: 1, maxLength: 128 },
+  }, required: ["agentId"], additionalProperties: false } },
+  { name: "set_conversation_state", description: "Pause, resume or unbind one of the account's own conversations (a Workbench thread or other tenant installation, never a DingTalk platform conversation). expectedRevision comes from list_conversations; a stale revision is refused and never retried.", inputSchema: { type: "object", properties: {
+    installationId: { type: "string", minLength: 1, maxLength: 128, description: "From list_conversations. In a DingTalk-hosted chat of the same account it defaults to the current conversation." },
+    expectedRevision: { type: "integer", minimum: 1 }, action: { type: "string", enum: ["pause", "resume", "unbind"] },
+  }, required: ["expectedRevision", "action"], additionalProperties: false } },
+  { name: "set_conversation_mode", description: "Change how one of the account's own conversations behaves: taskMode (conversation, private_task, answer_only) and/or replyMode (mention_only, adaptive). expectedRevision comes from list_conversations; a stale revision is refused and never retried.", inputSchema: { type: "object", properties: {
+    installationId: { type: "string", minLength: 1, maxLength: 128, description: "From list_conversations." },
+    expectedRevision: { type: "integer", minimum: 1 },
+    taskMode: { type: "string", enum: ["conversation", "private_task", "answer_only"] },
+    replyMode: { type: "string", enum: ["mention_only", "adaptive"] },
+  }, required: ["expectedRevision"], additionalProperties: false } },
+  { name: "connect_account", description: "Connect, check or revoke the user's own external account (dws = DingTalk workspace, a1, github). `begin` returns the step to relay VERBATIM to the user (verification URL and/or device code, expiry); after the user says it is done, call `check`. Never ask for or accept passwords or tokens in chat.", inputSchema: { type: "object", properties: {
+    provider: { type: "string", enum: ["dws", "a1", "github"] }, action: { type: "string", enum: ["begin", "check", "revoke"] },
+  }, required: ["provider", "action"], additionalProperties: false } },
+  // voxloom_operator: platform-scope tools. Only an operator account (settings.operatorAccounts) may call them; the root process executes them.
+  { name: "list_users", description: "Operator only. All platform accounts: userId, username, displayName, enabled, origin and whether channel tasks are allowed.", inputSchema: { type: "object", properties: {}, additionalProperties: false } },
+  { name: "set_user_enabled", description: "Operator only. Enable or disable one platform account. Disabling revokes its model proxy token and detaches its knowledge, so it needs the operator's confirmation.", inputSchema: { type: "object", properties: {
+    userId: operatorIdProperty, enabled: { type: "boolean" },
+  }, required: ["userId", "enabled"], additionalProperties: false } },
+  { name: "set_channel_task_permission", description: "Operator only. Allow or forbid one account to start private tasks from chat channels.", inputSchema: { type: "object", properties: {
+    userId: operatorIdProperty, allowed: { type: "boolean" },
+  }, required: ["userId", "allowed"], additionalProperties: false } },
+  { name: "list_groups", description: "Operator only. Account groups with member counts.", inputSchema: { type: "object", properties: {}, additionalProperties: false } },
+  { name: "create_group", description: "Operator only. Create an empty account group.", inputSchema: { type: "object", properties: {
+    name: { type: "string", minLength: 1, maxLength: 80 }, description: { type: "string", maxLength: 200 },
+  }, required: ["name"], additionalProperties: false } },
+  { name: "update_group", description: "Operator only. Change a group's name, description, members (replaces the list) and/or granted Agents (replaces the list; each `<ownerAccountId>/<agentId>` must exist).", inputSchema: { type: "object", properties: {
+    groupId: operatorIdProperty, name: { type: "string", minLength: 1, maxLength: 80 }, description: { type: "string", maxLength: 200 },
+    memberIds: { type: "array", maxItems: 1000, items: operatorIdProperty },
+    agentRefs: { type: "array", maxItems: 64, items: { type: "string", minLength: 3, maxLength: 260 } },
+  }, required: ["groupId"], additionalProperties: false } },
+  { name: "delete_group", description: "Operator only. Delete an account group and its memberships and grants. Needs the operator's confirmation.", inputSchema: { type: "object", properties: {
+    groupId: operatorIdProperty,
+  }, required: ["groupId"], additionalProperties: false } },
+  { name: "list_channels", description: "Operator only. Platform channel connections (DingTalk robots etc.) with revision, enabled state and default Agent.", inputSchema: { type: "object", properties: {}, additionalProperties: false } },
+  { name: "set_channel_enabled", description: "Operator only. Enable or disable one channel connection. expectedRevision comes from list_channels; a stale revision is refused.", inputSchema: { type: "object", properties: {
+    connectionId: operatorConnectionProperty, expectedRevision: { type: "integer", minimum: 1 }, enabled: { type: "boolean" },
+  }, required: ["connectionId", "expectedRevision", "enabled"], additionalProperties: false } },
+  { name: "set_channel_default_agent", description: "Operator only. Set (or clear with null) the platform Agent that answers new conversations of one channel connection.", inputSchema: { type: "object", properties: {
+    connectionId: operatorConnectionProperty, expectedRevision: { type: "integer", minimum: 1 }, defaultAgentId: { type: ["string", "null"], minLength: 1, maxLength: 128 },
+  }, required: ["connectionId", "expectedRevision", "defaultAgentId"], additionalProperties: false } },
+  { name: "list_installations", description: "Operator only. Platform conversation installations (DingTalk groups and DMs bound to an Agent), optionally with discovered, not yet bound conversations.", inputSchema: { type: "object", properties: {
+    includeDiscovered: { type: "boolean" },
+  }, additionalProperties: false } },
+  { name: "bind_installation", description: "Operator only. Bind a platform conversation to an Agent, or rebind an existing installation to another Agent. Pass installationId to rebind (with expectedRevision), or connectionId+conversationId (from list_installations discovered) to bind. Needs the operator's confirmation.", inputSchema: { type: "object", properties: {
+    connectionId: operatorConnectionProperty, conversationId: { type: "string", minLength: 1, maxLength: 512 }, installationId: operatorConnectionProperty,
+    agentId: { type: "string", minLength: 1, maxLength: 128 }, expectedRevision: { type: "integer", minimum: 1 },
+  }, required: ["agentId"], additionalProperties: false } },
+  { name: "set_installation_state", description: "Operator only. Pause, resume or unbind one platform conversation installation. Unbinding needs the operator's confirmation.", inputSchema: { type: "object", properties: {
+    installationId: operatorConnectionProperty, expectedRevision: { type: "integer", minimum: 1 }, action: { type: "string", enum: ["pause", "resume", "unbind"] },
+  }, required: ["installationId", "expectedRevision", "action"], additionalProperties: false } },
+  { name: "set_installation_mode", description: "Operator only. Change taskMode (conversation, private_task, answer_only) and/or replyMode (mention_only, adaptive) of one platform conversation installation.", inputSchema: { type: "object", properties: {
+    installationId: operatorConnectionProperty, expectedRevision: { type: "integer", minimum: 1 },
+    taskMode: { type: "string", enum: ["conversation", "private_task", "answer_only"] },
+    replyMode: { type: "string", enum: ["mention_only", "adaptive"] },
+  }, required: ["installationId", "expectedRevision"], additionalProperties: false } },
+  { name: "get_platform_settings", description: "Operator only. Platform default model, enabled features, web access, operator accounts and DingTalk auto-provisioning. No secrets.", inputSchema: { type: "object", properties: {}, additionalProperties: false } },
+  { name: "set_default_model", description: "Operator only. Set the platform default model (providerId and model together; the provider must share that model), or clear it by omitting both. Needs the operator's confirmation.", inputSchema: { type: "object", properties: {
+    providerId: { type: "string", minLength: 1, maxLength: 128 }, model: { type: "string", minLength: 1, maxLength: 200 },
+  }, additionalProperties: false } },
+  { name: "set_operator_accounts", description: "Operator only. Replace the list of operator account ids. You cannot remove yourself. Needs the operator's confirmation.", inputSchema: { type: "object", properties: {
+    accountIds: { type: "array", maxItems: 64, items: operatorIdProperty },
+  }, required: ["accountIds"], additionalProperties: false } },
 ];
 
 export type ControlSurface = "mcp" | "chat";
-export type ControlDomain = "agents" | "knowledge" | "mcp" | "loops" | "tasks" | "server";
+export type ControlDomain = "agents" | "knowledge" | "mcp" | "loops" | "tasks" | "server" | "conversations" | "account" | "platform";
 export interface ControlToolSpec extends McpToolSpec {
   /** Which chat namespace (see {@link CHAT_NAMESPACES}) carries the tool when it is surfaced to chat. */
   domain: ControlDomain;
-  /** Whose state the tool touches. Everything today acts on the calling account; "operator" is reserved. */
+  /** Whose state the tool touches: the calling account, or the whole platform (operator accounts only). */
   scope: "account" | "operator";
   /** read: no state change. write: narrowing or ordinary mutation. widening: can grant capabilities (needs owner confirmation). */
   effect: "read" | "write" | "widening";
@@ -231,6 +301,12 @@ const DOMAINS: Record<string, ControlDomain> = {
   submit_task: "tasks", list_teams: "tasks", get_task: "tasks", list_tasks: "tasks", task_events: "tasks",
   list_task_artifacts: "tasks", get_task_artifact: "tasks", reply_task: "tasks", cancel_task: "tasks",
   approve_task: "tasks", revoke_task_receipt: "tasks",
+  list_conversations: "conversations", open_conversation: "conversations", set_conversation_state: "conversations",
+  set_conversation_mode: "conversations", connect_account: "account",
+  list_users: "platform", set_user_enabled: "platform", set_channel_task_permission: "platform", list_groups: "platform", create_group: "platform",
+  update_group: "platform", delete_group: "platform", list_channels: "platform", set_channel_enabled: "platform", set_channel_default_agent: "platform",
+  list_installations: "platform", bind_installation: "platform", set_installation_state: "platform", set_installation_mode: "platform",
+  get_platform_settings: "platform", set_default_model: "platform", set_operator_accounts: "platform",
 };
 const ANNOTATIONS: Record<string, Pick<ControlToolSpec, "scope" | "effect" | "surfaces">> = {
   server_info: annotation("read", MCP_ONLY),
@@ -249,6 +325,15 @@ const ANNOTATIONS: Record<string, Pick<ControlToolSpec, "scope" | "effect" | "su
   list_memories: annotation("read", BOTH), get_memory: annotation("read", BOTH), recall_memory: annotation("read", BOTH),
   remember: annotation("write", BOTH), retire_memory: annotation("write", BOTH), restore_memory: annotation("write", BOTH),
   forget_memory: annotation("write", BOTH),
+  list_conversations: annotation("read", BOTH), open_conversation: annotation("write", BOTH),
+  set_conversation_state: annotation("write", BOTH), set_conversation_mode: annotation("write", BOTH),
+  connect_account: annotation("write", BOTH),
+  ...Object.fromEntries([
+    ["list_users", "read"], ["set_user_enabled", "write"], ["set_channel_task_permission", "write"], ["list_groups", "read"], ["create_group", "write"],
+    ["update_group", "write"], ["delete_group", "write"], ["list_channels", "read"], ["set_channel_enabled", "write"], ["set_channel_default_agent", "write"],
+    ["list_installations", "read"], ["bind_installation", "write"], ["set_installation_state", "write"], ["set_installation_mode", "write"],
+    ["get_platform_settings", "read"], ["set_default_model", "write"], ["set_operator_accounts", "write"],
+  ].map(([name, effect]) => [name, { scope: "operator" as const, effect: effect as ControlToolSpec["effect"], surfaces: BOTH }])),
 };
 
 /** The full control-plane catalog. A tool without an annotation is a load-time error, never a silently exposed surface. */
@@ -266,25 +351,33 @@ export const MCP_TOOLS: McpToolSpec[] = CONTROL_TOOLS.filter(spec => spec.surfac
 
 /** Tools an in-chat caller may use: account-scoped and explicitly surfaced to chat. */
 export const chatControlTools = (): ControlToolSpec[] => CONTROL_TOOLS.filter(spec => spec.scope === "account" && spec.surfaces.has("chat"));
+/** Platform-scope tools surfaced to chat; only a run of an operator account is granted them. */
+export const chatOperatorTools = (): ControlToolSpec[] => CONTROL_TOOLS.filter(spec => spec.scope === "operator" && spec.surfaces.has("chat"));
+/** Every operator-scope tool name (chat and MCP). */
+export const OPERATOR_TOOLS: ReadonlySet<string> = new Set(CONTROL_TOOLS.filter(spec => spec.scope === "operator").map(spec => spec.name));
 
 /**
  * The chat surface is split into namespaces because the Runtime caps one host-capability provider at
- * `MAX_HOST_CAPABILITY_OPERATIONS` (16) operations and one binding at `MAX_HOST_CAPABILITY_GRANTS` (8) grants.
+ * `MAX_HOST_CAPABILITY_OPERATIONS` (32) operations and one binding at `MAX_HOST_CAPABILITY_GRANTS` (12) grants
+ * (both raised from 16 / 8 on 2026-11-04 for the control-plane namespaces).
  */
 export const CHAT_NAMESPACES = [
-  { namespace: "voxloom_admin", providerId: "voxloom.admin", domains: ["agents", "mcp", "loops"] },
+  { namespace: "voxloom_admin", providerId: "voxloom.admin", domains: ["agents", "mcp", "loops", "conversations", "account"] },
   { namespace: "voxloom_knowledge", providerId: "voxloom.knowledge", domains: ["knowledge"] },
+  { namespace: "voxloom_operator", providerId: "voxloom.operator", domains: ["platform"] },
 ] as const;
 
 /** Mirrors flyclaw-runtime agent-core `MAX_HOST_CAPABILITY_OPERATIONS` / `RESERVED_HOST_CAPABILITY_NAMESPACES` (not exported from its public entry; tests pin them to the Runtime's values). */
-export const CHAT_NAMESPACE_MAX_OPERATIONS = 16;
+export const CHAT_NAMESPACE_MAX_OPERATIONS = 32;
+export const CHAT_MAX_GRANTS = 12;
 export const CHAT_RESERVED_NAMESPACES: readonly string[] = [
   "host_skills", "control", "skill", "memory", "agent_task", "lsp", "catalog", "resource", "transcript", "mcp",
   "workspace", "file", "fs", "process", "shell", "web", "preview", "patch", "git",
 ];
 
+/** Every namespace with its chat tools; each tool's `scope` tells account tools from operator tools so callers can filter. */
 export function chatControlNamespaces(): Array<{ namespace: string; providerId: string; tools: ControlToolSpec[] }> {
-  const chat = chatControlTools();
+  const chat = [...chatControlTools(), ...chatOperatorTools()];
   return CHAT_NAMESPACES.map(({ namespace, providerId, domains }) => ({
     namespace, providerId, tools: chat.filter(tool => (domains as readonly ControlDomain[]).includes(tool.domain)),
   }));
@@ -310,17 +403,24 @@ export function chatNamespaceOf(toolName: string): string | null {
       seen.add(tool.name);
     }
   }
-  for (const tool of chatControlTools()) if (!seen.has(tool.name)) throw new Error(`chat tool ${tool.name} belongs to no chat namespace`);
+  for (const tool of [...chatControlTools(), ...chatOperatorTools()]) if (!seen.has(tool.name)) throw new Error(`chat tool ${tool.name} belongs to no chat namespace`);
 })();
 
 /** The tools whose state lives in an account's own Registry and therefore run in that account's worker. */
-export const TENANT_AGENT_TOOLS: ReadonlySet<string> = new Set(["create_agent", "update_agent", "delete_agent"]);
+export const TENANT_AGENT_WRITE_TOOLS: ReadonlySet<string> = new Set(["create_agent", "update_agent", "delete_agent"]);
+/** Conversation (installation) tools of the account's own tenant Registry. */
+export const TENANT_CONVERSATION_TOOLS: ReadonlySet<string> = new Set(["list_conversations", "open_conversation", "set_conversation_state", "set_conversation_mode"]);
+export const TENANT_TOOLS: ReadonlySet<string> = new Set([...TENANT_AGENT_WRITE_TOOLS, ...TENANT_CONVERSATION_TOOLS]);
+/** Compatibility alias: every call site that routes "tenant tools" now means agent writes plus conversation tools. */
+export const TENANT_AGENT_TOOLS: ReadonlySet<string> = TENANT_TOOLS;
 
 /** A usage preset may execute and manage its own tasks, but never alter persistent definitions or publications. */
 export const MANAGEMENT_MCP_TOOLS: ReadonlySet<string> = new Set([
   "create_agent", "update_agent", "delete_agent", "publish_agent", "unpublish_agent",
   "add_mcp_server", "remove_mcp_server", "create_knowledge_base", "cancel_knowledge_job", "retry_knowledge_job",
   "remember", "retire_memory", "restore_memory", "forget_memory",
+  "open_conversation", "set_conversation_state", "set_conversation_mode", "connect_account",
+  ...OPERATOR_TOOLS,
 ]);
 
 /** Parses `<owner>/<agent>` (the stable ref) or an explicit `{ownerAccountId, agentId}` selection. */

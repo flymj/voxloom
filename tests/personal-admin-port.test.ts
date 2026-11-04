@@ -1,4 +1,8 @@
 import { expect, test } from "bun:test";
+import { createHash } from "node:crypto";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { adminRefusal, ADMIN_REFUSAL_REASONS, type AdminRefusal } from "../src/accounts/personal-tools/admin-protocol.ts";
 import { createAdminPort, type AdminReceiptFacts } from "../src/accounts/personal-tools/admin-port.ts";
 import { authorityForAccount, type RunAuthority } from "../src/accounts/run-authority.ts";
@@ -104,13 +108,43 @@ test("a widening update becomes an owner approval for the target Agent and never
   expect(log.receipts).toEqual([{ tool: "update_agent", outcome: "awaiting_approval", agentId: "a7" }]);
 });
 
-test("confirmation_required without usable confirm items stays an error; publish_agent gets chat wording", async () => {
+test("confirmation_required without usable confirm items stays an error", async () => {
   const tenant: TenantToolClient = { async invoke() { return toolError("confirmation_required", "needs owner", { items: [{ key: "k", field: "f", tier: "direct" }] }); } };
   const h = harness({ tenant });
   expect(await h.port.invoke("update_agent", { ref: "alice/a1", expectedRevision: 1, name: "n" }, signal())).toMatchObject({ ok: false, code: "confirmation_required", details: { items: expect.any(Array) } });
   expect(h.log.confirms).toEqual([]);
   const publish = await harness().port.invoke("publish_agent", { ref: "alice/a1", expectedRevision: 1, audience: "public" }, signal());
-  expect(publish).toMatchObject({ ok: false, code: "confirmation_required", message: "扩大发布范围或开启匿名执行需要你本人在控制台或 CLI 确认。" });
+  expect(publish).toMatchObject({ ok: false, code: "confirmation_required", details: { proposal: { tool: "publish_agent" } } });
+});
+
+test("a proposal from any tool becomes a control approval; a confirmation without one stays an error", async () => {
+  const proposal = { tool: "publish_agent", args: { ref: "alice/a1", expectedRevision: 3, audience: "public" }, agentId: "a1", summary: "将 Agent A 的发布范围从 granted 扩大到 public",
+    items: [{ key: "audience", label: "受众", before: "granted", after: "public" }] };
+  const proposals: Array<{ proposal: unknown; rev: number }> = [];
+  const mk = (ctx: ControlContext) => {
+    const log = { receipts: [] as AdminReceiptFacts[] };
+    const port = createAdminPort({ principal, tenant: null, currentAgent: { ownerAccountId: "alice", agentId: "current" }, usable: async () => true, context: () => ctx,
+      confirm: () => ({}), proposeControl: (p, rev) => { proposals.push({ proposal: p, rev }); return {}; }, receipt: f => log.receipts.push(f) });
+    return { port, log };
+  };
+  const base = { principal, service: { mcpEntry: () => null, addMcpServer: () => { throw new Error("must not run"); } } } as unknown as ControlContext;
+  const publish = mk({ ...base, service: { mcpEntry: () => null } as never });
+  // The real executor produces the proposal.
+  const r = await publish.port.invoke("publish_agent", { ref: "alice/a1", expectedRevision: 3, audience: "public" }, signal());
+  expect(r).toEqual({ ok: true, payload: { status: "awaiting_user_approval", effective: "after_user_approval", message: AWAITING_APPROVAL_MESSAGE, needsApproval: ["受众"] } });
+  expect(proposals[0]).toMatchObject({ rev: 3, proposal: { tool: "publish_agent", agentId: "a1", args: { audience: "public" }, items: [{ key: "audience", before: "granted", after: "public" }] } });
+  expect(publish.log.receipts).toEqual([{ tool: "publish_agent", outcome: "awaiting_approval", agentId: "a1" }]);
+  const mcp = mk(base);
+  const m = await mcp.port.invoke("add_mcp_server", { serverId: "s", label: "L", url: "https://x.example/mcp", readOnly: false }, signal());
+  expect(m).toMatchObject({ ok: true, payload: { status: "awaiting_user_approval", needsApproval: ["写权限"] } });
+  expect(proposals[1]).toMatchObject({ rev: 0, proposal: { tool: "add_mcp_server", summary: "为 MCP 服务 L 开启写权限" } });
+  // No proposal: stays an error, nothing recorded.
+  const before = proposals.length;
+  const tenant: TenantToolClient = { async invoke() { return toolError("confirmation_required", "needs owner"); } };
+  const plain = createAdminPort({ principal, tenant, currentAgent: { ownerAccountId: "alice", agentId: "c" }, usable: async () => true, context: () => base, confirm: () => ({}),
+    proposeControl: (p, rev) => { proposals.push({ proposal: p, rev }); return {}; }, receipt: () => {} });
+  expect(await plain.invoke("update_agent", { ref: "alice/a1", expectedRevision: 1, name: "n" }, signal())).toMatchObject({ ok: false, code: "confirmation_required" });
+  expect(proposals.length).toBe(before);
 });
 
 test("receipts are written for write and widening tools only, with agent and job ids", async () => {
@@ -155,4 +189,87 @@ test("memory tools default agentId to the answering Agent and receipt the Agent 
   expect(seen.map(item => (item.scope as { agentId: string }).agentId)).toEqual(["current", "current", "other"]);
   expect(log.receipts).toEqual([{ tool: "remember", outcome: "applied", agentId: "current" }]);
   expect(await port.invoke("get_memory", { agentId: "ghost", candidateId: "c" }, signal())).toMatchObject({ ok: false, code: "not_found" });
+});
+
+test("set_conversation_* default to the run's own installation only when the port was given one", async () => {
+  const seen: Array<Record<string, unknown>> = [];
+  const tenant: TenantToolClient = { async invoke(_p, _name, args) { seen.push(args); return ok({ revision: 2 }); } };
+  const make = (currentInstallation: { installationId: string } | null) => createAdminPort({
+    principal, tenant, currentAgent: { ownerAccountId: "alice", agentId: "current" }, currentInstallation,
+    usable: async () => true, context: () => fakeContext, confirm: () => ({}), receipt: () => {},
+  });
+  await make({ installationId: "inst-1" }).invoke("set_conversation_state", { expectedRevision: 1, action: "pause" }, signal());
+  await make({ installationId: "inst-1" }).invoke("set_conversation_mode", { expectedRevision: 1, taskMode: "answer_only" }, signal());
+  await make({ installationId: "inst-1" }).invoke("set_conversation_state", { installationId: "other", expectedRevision: 1, action: "pause" }, signal());
+  await make(null).invoke("set_conversation_state", { expectedRevision: 1, action: "pause" }, signal());
+  expect(seen.map(args => args.installationId)).toEqual(["inst-1", "inst-1", "other", undefined]);
+});
+
+test("operator tools are refused with operator_required unless the run's principal is an operator; then they run on the root executor", async () => {
+  const seen: Array<{ name: string; operator: boolean | undefined }> = [];
+  const root = { principal, service: {}, platform: undefined } as unknown as ControlContext;
+  const build = (operator: boolean) => {
+    const log = { receipts: [] as AdminReceiptFacts[] };
+    const tenant: TenantToolClient = { async invoke() { throw new Error("operator tools never go to the tenant"); } };
+    const port = createAdminPort({
+      principal: operator ? { ...principal, operator: true as const } : principal, tenant, currentAgent: { ownerAccountId: "alice", agentId: "current" },
+      usable: async () => true, confirm: () => ({}), receipt: facts => log.receipts.push(facts),
+      context: () => { seen.push({ name: "context", operator }); return root; },
+    });
+    return { port, log };
+  };
+  const refused = build(false);
+  expect(await refused.port.invoke("list_users", {}, signal())).toMatchObject({ ok: false, code: "operator_required" });
+  expect(await refused.port.invoke("set_user_enabled", { userId: "u", enabled: false }, signal())).toMatchObject({ ok: false, code: "operator_required" });
+  expect(seen).toEqual([]);
+  // An operator principal reaches the control executor; without a platform port (revoked mid-run) the executor itself refuses.
+  const allowed = build(true);
+  expect(await allowed.port.invoke("list_users", {}, signal())).toMatchObject({ ok: false, code: "operator_required" });
+  expect(seen).toEqual([{ name: "context", operator: true }]);
+});
+
+test("an operator tool call without a platform port is refused by the executor and creates no approval", async () => {
+  const proposals: Array<{ tool: string; summary: string; rev: number }> = [];
+  const base = { principal: { ...principal, operator: true as const }, service: {} } as unknown as ControlContext;
+  const port = createAdminPort({
+    principal: { ...principal, operator: true as const }, tenant: null, currentAgent: { ownerAccountId: "alice", agentId: "current" }, usable: async () => true,
+    context: () => base, confirm: () => ({}), proposeControl: (p, rev) => { proposals.push({ tool: p.tool, summary: p.summary, rev }); return {}; }, receipt: () => {},
+  });
+  expect(await port.invoke("delete_group", { groupId: "g1" }, signal())).toMatchObject({ ok: false, code: "operator_required" });
+  expect(proposals).toEqual([]);
+});
+
+test("create_knowledge_base from attachments is rewritten from the run's own files; the model cannot name host paths", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "admin-port-kb-"));
+  try {
+    const made = (filename: string, text: string) => {
+      const bytes = new TextEncoder().encode(text); const path = join(dir, `${Math.random()}`); writeFileSync(path, bytes);
+      return { filename, mime: "text/markdown", sizeBytes: bytes.length, sha256: createHash("sha256").update(bytes).digest("hex"), path };
+    };
+    let files = [made("a.md", "one"), made("A.md", "two"), made("b.pdf", "three")];
+    const creates: unknown[] = [];
+    const accounts = { mcpIdempotencyRecord: () => null, claimMcpIdempotency: () => true, completeMcpIdempotency: () => {}, mcpIdempotencyTransaction: (fn: () => unknown) => fn() };
+    const job = { jobId: "11111111-2222-3333-4444-555555555555", name: "库", sourceKind: "upload", state: "awaiting_upload", percent: 0, phases: [], kbRef: null, error: null, report: null, agentIds: [], boundAgentIds: [], createdAt: 1, updatedAt: 2 };
+    const kbPort = {
+      hasCollector: () => true, get: () => job, list: () => ({ jobs: [] }), cancel: async () => job, retry: () => job, preview: async () => ({}),
+      create: (_a: string, body: { source: { files: Array<{ relPath: string }> } }) => { creates.push(body); return { ...job, files: body.source.files.map((f, i) => ({ fileId: `f${i}`, relPath: f.relPath, size: 1, received: 0 })) }; },
+      uploadChunk: (_a: string, _j: string, fileId: string, offset: number, bytes: Uint8Array) => ({ fileId, received: offset + bytes.length }),
+      startJob: () => ({ ...job, state: "queued" }),
+    };
+    const mk = () => createAdminPort({
+      principal, tenant: null, currentAgent: { ownerAccountId: "alice", agentId: "current" }, usable: async () => true,
+      currentFiles: () => files,
+      context: () => ({ principal, knowledgeJobs: { port: kbPort, accounts } } as unknown as ControlContext),
+      confirm: () => ({}), receipt: () => {},
+    });
+    const call = (source: unknown) => mk().invoke("create_knowledge_base", { name: "库", source, idempotencyKey: "k" }, signal());
+    expect(await call({ kind: "attachments" })).toMatchObject({ ok: true, payload: { jobId: job.jobId, state: "queued" } });
+    // Names are deduplicated case-insensitively before the service sees them.
+    expect(creates[0]).toMatchObject({ source: { kind: "upload", files: [{ relPath: "a.md" }, { relPath: "A (2).md" }, { relPath: "b.pdf" }] } });
+    files = [];
+    expect(await call({ kind: "attachments" })).toMatchObject({ ok: false, code: "invalid_arguments", message: expect.stringContaining("no attachments in this message") });
+    files = [made("a.md", "one")];
+    expect(await call({ kind: "upload_from_host", files: [{ relPath: "x.md", size: 1, sha256: "0".repeat(64), path: "/etc/passwd" }] })).toMatchObject({ ok: false, code: "invalid_arguments" });
+    expect(creates).toHaveLength(1);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });

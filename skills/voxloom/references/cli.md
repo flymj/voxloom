@@ -470,6 +470,23 @@ voxloom my task approve|reject --task ID --approval ID [--expected-revision N]
 All commands accept `--json`, and `--server URL` selects a stored session when
 more than one exists.
 
+**Control-plane groups.** These call the account's MCP control tools (one tool per verb; `--json` prints the tool payload, tool errors keep `code`/`message` and exit non-zero, `confirmation_required` exits with the confirmation code).
+
+```text
+voxloom my memory list|get|remember|recall|retire|restore|forget --agent ID   # --status --limit --candidate --text --query --revision; forget needs --yes (or a terminal "yes")
+voxloom my conversation list|open|state|mode                                  # open --agent; state --installation --revision --action pause|resume|unbind; mode --task-mode/--reply-mode
+voxloom my account connect|check|revoke --provider dws|a1|github              # MCP-backed; `my accounts` stays the cookie-based group
+voxloom my operator users list|enable|disable|channel-task                    # operator ACCOUNT only (listed in operatorAccounts); separate from `voxloom operator` (Bearer token)
+voxloom my operator groups list|create|update|delete
+voxloom my operator channels list|enable|disable|default-agent
+voxloom my operator installations list|bind|state|mode
+voxloom my operator settings get | default-model set | operator-accounts set
+```
+
+Destructive operator verbs (disable user, delete group, unbind, default-model,
+operator-accounts) have no client-side acknowledgement flag: the server answers
+with `confirmation_required` or an `awaiting_user_approval` payload, printed verbatim.
+
 **Login.** `--password-stdin` reads the password from stdin (for scripts);
 without it the password is prompted with masking, and without a TTY the command
 fails. `--password` is refused because it leaks into process lists. `--server`

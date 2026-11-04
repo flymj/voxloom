@@ -12,8 +12,11 @@ import { startAdminConsole } from "../src/admin/console-server.ts";
 import type { PersonalHostOptions, PersonalRuntimePort } from "../src/accounts/personal-tools/service.ts";
 import { writeProvisionsStateRoot, writeSharedProvisionsRoot } from "../src/config/provisions.ts";
 import { resolvePaths } from "../src/config/paths.ts";
+import { writeSettings } from "../src/config/settings.ts";
 import { RuntimeHost } from "../src/runtime/runtime-host.ts";
 import { Registry } from "../src/storage/registry.ts";
+import { ensureWorkbenchConnection } from "../src/channels/workbench/ensure.ts";
+import { CredentialStore } from "../src/secrets/credential-store.ts";
 import { AccountStore } from "../src/accounts/store.ts";
 import { runMcpServe } from "../src/cli/mcp-bridge/command.ts";
 import { writeMcpSession } from "../src/cli/mcp-bridge/session.ts";
@@ -264,6 +267,30 @@ test("revoking the MCP credential during worker startup prevents the pending wri
   expect(response.status).toBe(401);
   const renewed = await f.mcpToken(f.alice);
   expect((await f.call(renewed, "list_agents", {})).payload.agents).toEqual([]);
+});
+
+test("operator tools work for an account listed in the platform operatorAccounts, are refused for others, and read the setting fresh", async () => {
+  const f = await fixture();
+  const aliceId = f.alice.user.userId, bobId = f.bob.user.userId;
+  const aliceToken = await f.mcpToken(f.alice), bobToken = await f.mcpToken(f.bob);
+  // Nobody is an operator by default.
+  expect((await f.call(aliceToken, "list_users", {})).payload.code).toBe("operator_required");
+  writeSettings(f.paths, { operatorAccounts: [aliceId] });
+  const listed = await f.call(aliceToken, "list_users", {});
+  expect(listed.isError).toBe(false);
+  expect(listed.payload.users.map((user: { userId: string }) => user.userId).sort()).toEqual([aliceId, bobId].sort());
+  const denied = await f.call(bobToken, "list_users", {});
+  expect(denied).toMatchObject({ isError: true, payload: { code: "operator_required" } });
+  expect((await f.call(bobToken, "set_user_enabled", { userId: aliceId, enabled: false })).payload.code).toBe("operator_required");
+  expect((await f.call(aliceToken, "get_platform_settings", {})).payload).toMatchObject({ operatorAccounts: [aliceId] });
+  // Disabling needs the operator's confirmation; over MCP nothing is executed.
+  const disable = await f.call(aliceToken, "set_user_enabled", { userId: bobId, enabled: false });
+  expect(disable).toMatchObject({ isError: true, payload: { code: "confirmation_required", details: { proposal: { tool: "set_user_enabled", args: { userId: bobId, enabled: false } } } } });
+  expect(disable.payload.details.proposal.summary).toBe("停用账号 bobby");
+  expect(f.accounts.getUser(bobId)?.enabled).toBe(true);
+  // Removing the operator takes effect on the next call without a new token.
+  writeSettings(f.paths, { operatorAccounts: [] });
+  expect((await f.call(aliceToken, "list_users", {})).payload.code).toBe("operator_required");
 });
 
 test("a usage-preset credential can execute and read tasks but cannot alter Agent definitions or publications", async () => {
@@ -910,4 +937,31 @@ test("knowledge job tools are listed and create_knowledge_base reaches the root 
   // Another account never sees it.
   const bobToken = await f.mcpToken(f.bob);
   expect((await f.call(bobToken, "get_knowledge_job", { jobId: created.payload.jobId })).payload.code).toBe("not_found");
+});
+
+test("conversation tools reach the account worker: open_conversation needs a Workbench connection, then list_conversations shows the thread", async () => {
+  const f = await fixture();
+  const token = await f.mcpToken(f.alice);
+  const created = await f.call(token, "create_agent", { name: "会话助手", idempotencyKey: randomUUID() });
+  expect(created.isError).toBe(false);
+  expect((await f.call(token, "list_conversations", {})).payload).toEqual({ conversations: [] });
+  // The fixture's worker has no Workbench connection yet (app.ts creates it in production).
+  const unavailable = await f.call(token, "open_conversation", { agentId: created.payload.agentId });
+  expect(unavailable.isError).toBe(true);
+  expect(unavailable.payload.code).toBe("unavailable");
+  const leafPaths = resolvePaths(f.leaves.get(f.alice.user.userId)!.root);
+  const leafRegistry = Registry.open(leafPaths.registryDb);
+  try { ensureWorkbenchConnection(leafRegistry, CredentialStore.open(leafPaths.credentialsFile)); } finally { leafRegistry.close(); }
+  const opened = await f.call(token, "open_conversation", { agentId: created.payload.agentId });
+  expect(opened.isError).toBe(false);
+  expect(opened.payload).toMatchObject({ conversationId: `agent:${created.payload.agentId}`, created: true });
+  const listed = await f.call(token, "list_conversations", {});
+  expect(listed.payload.conversations).toHaveLength(1);
+  expect(listed.payload.conversations[0]).toMatchObject({ installationId: opened.payload.installationId, provider: "workbench", state: "active", agentName: "会话助手" });
+  const stale = await f.call(token, "set_conversation_state", { installationId: opened.payload.installationId, expectedRevision: opened.payload.revision + 9, action: "pause" });
+  expect(stale.payload).toMatchObject({ code: "revision_conflict", details: { currentRevision: opened.payload.revision } });
+  const paused = await f.call(token, "set_conversation_state", { installationId: opened.payload.installationId, expectedRevision: opened.payload.revision, action: "pause" });
+  expect(paused.payload).toMatchObject({ state: "paused" });
+  // A usage-preset credential may not change conversations; anonymous callers cannot list them.
+  expect((await f.rpc(null, "tools/call", { name: "list_conversations", arguments: {} })).body.result.isError).toBe(true);
 });

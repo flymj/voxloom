@@ -94,7 +94,7 @@ import { createSchedulesPort } from "../accounts/personal-tools/schedule-views.t
 import { PersonalScheduleHost } from "../accounts/personal-tools/schedule-host.ts";
 import { loadTenantAgentDefinition, resolveAgentRuntimeModel, resolveDispatchModel } from "../accounts/personal-tools/agent-run.ts";
 import { resolveAdmissionTeam, type TeamAdmissionDeps } from "../accounts/personal-tools/team-admission.ts";
-import { migrateLegacyChannelTaskUsers, readSettings } from "../config/settings.ts";
+import { migrateLegacyChannelTaskUsers, readSettings, writeSettings } from "../config/settings.ts";
 import { mcpToolRefLevel } from "../mcp/servers.ts";
 import { mcpCredentialView } from "../mcp/credential-view.ts";
 import { readSharedSkillSourceHosts } from "../config/skill-source-hosts.ts";
@@ -157,7 +157,9 @@ import type { AccountWorkerPool } from "../accounts/worker-manager.ts";
 import { applyAgentModelDefault } from "./agent-model-defaults.ts";
 import { McpInboundHttp, type McpAuthResult } from "../mcp/inbound/http.ts";
 import { executeControlTool, type ControlContext } from "../control/execute.ts";
-import { executeTenantAgentTool } from "../control/agent-writes.ts";
+import type { PlatformPort } from "../control/operator-tools.ts";
+import { registryWorkbenchOpener } from "../control/installation-writes.ts";
+import { executeTenantTool } from "../control/tenant-tools.ts";
 import { createTenantToolClient } from "../control/tenant-client.ts";
 import { listTenantModels } from "../mcp/inbound/models.ts";
 import { McpToolError, parseAgentRef, toolError, type McpPrincipal, type ToolOutcome } from "../control/catalog.ts";
@@ -367,6 +369,8 @@ const settingsPatchSchema = z.object({
     label: z.string().trim().min(1).max(60),
     path: z.string().min(1).max(1_024),
   }).strict()).max(16).optional(),
+  // Operator-only (root process): account ids allowed to use the voxloom_operator tools; replaces the whole list.
+  operatorAccounts: z.array(z.string().min(1).max(128)).max(64).optional(),
   // Operator-only platform whitelist of Skill link hosts (normalized and validated by writeSettings).
   skillSourceHosts: z.array(z.string().max(253)).max(32).optional(),
   // R12 (operator only): hosts a run's shell may clone from / push to, and the repository cache limits.
@@ -1417,8 +1421,10 @@ export async function startAdminConsole(options: {
           // A personal vlu_ token is validated by the parent (platform audience), never here.
           return { ok: false, status: 401, code: "unauthorized", message: "Worker authorization is required." };
         },
-        execute: (principal, name, args) => executeTenantAgentTool(name, args, principal, {
+        // Conversations open straight on the worker's own Registry (the Workbench adapter is not reachable from here).
+        execute: (principal, name, args) => executeTenantTool(name, args, principal, {
           admin, accounts: registry.accounts(), ownerAccountId: ownAccountId ?? principal.userId, provisionsRoot: options.paths.root,
+          workbench: registryWorkbenchOpener(registry, { accountWorker: true }),
         }),
       });
     }
@@ -1443,10 +1449,15 @@ export async function startAdminConsole(options: {
       };
       const tenantClient = createTenantToolClient({ workers: accountContext.workers, paths: options.paths, runtimeConfig, platformRefusal: platformDeleteRefusal });
       /** One ControlContext per call, shared by the MCP surface and the in-conversation voxloom_admin entry. */
-      const controlContextFor = (principal: McpPrincipal): ControlContext => ({
+      const baseContextFor = (principal: McpPrincipal): ControlContext => ({
             principal, service,
             ...(principal.anonymous === true || principal.guest === true ? {} : (m => m === null ? {} : { personalMemory: m })(service.personalMemoryService())),
             ownerLabel: (id: string) => registry.accounts().getUser(id)?.username ?? null,
+            ...(principal.anonymous === true || principal.guest === true ? {} : { accounts: {
+              authorize: (userId: string, provider: string) => service.authorize(userId, provider as never),
+              check: (userId: string, provider: string) => service.check(userId, provider as never),
+              revoke: (userId: string, provider: string) => service.revoke(userId, provider as never),
+            } }),
             // Read at call time: the KbCreateService is created after this closure. Receipts live in the platform account store beside the root-level job store.
             ...(principal.anonymous === true || principal.guest === true ? {} : { knowledgeJobs: { port: accountContext.kbCreate ?? null, accounts: registry.accounts() } }),
             ...(principal.anonymous === true || principal.guest === true ? {} : { settingsPaths: prepareAccountTenant(options.paths, principal.userId).paths }),
@@ -1470,7 +1481,39 @@ export async function startAdminConsole(options: {
               publicList: id => resolver.publicList(id), getPublic: ref => resolver.getPublic(ref),
               discoverPublic: () => resolver.discoverPublic() },
       });
-      service.setAdmin({ context: principal => controlContextFor(principal), tenant: tenantClient });
+      /** Operator status is the platform's `operatorAccounts` setting, read fresh on every call; nothing the caller carries is trusted. */
+      const isOperatorAccount = (userId: string): boolean => {
+        if (userId === "") return false;
+        try { return readSettings(options.paths).operatorAccounts.includes(userId); } catch { return false; }
+      };
+      const platformPort = (): PlatformPort => ({
+        accounts: registry.accounts(), admin, paths: options.paths, provisionsRoot: options.paths.root,
+        catalogHas: (ref) => accountContext.catalog?.get(ref) != null,
+        onAccountDisabled: (userId) => { revokeLlmProxyToken(options.paths.root, userId); accountContext.knowledge?.reconcile(); },
+        onGroupMembersChanged: () => accountContext.knowledge?.reconcile(),
+        readSettings: () => readSettings(options.paths),
+        writeSettings: (patch) => writeSettings(options.paths, patch),
+        defaultModel: () => readProvisionsRoot(options.paths.root).defaultModel,
+        setDefaultModel: async (selection) => {
+          const result = await mutateProvisionsRoot(options.paths.root, (current) => {
+            try { return { status: 200 as const, payload: withDefaultModel(current, selection) }; } catch (error) {
+              return { status: 400 as const, failure: { code: "invalid_default_model", message: error instanceof Error ? error.message : "The default model is invalid." } };
+            }
+          });
+          if ("payload" in result) return { ok: true };
+          const failure = result.failure as { code?: unknown; message?: unknown };
+          return { ok: false, code: typeof failure.code === "string" ? failure.code : "invalid_default_model",
+            message: typeof failure.message === "string" ? failure.message : "The default model could not be changed." };
+        },
+      });
+      const controlContextFor = (caller: McpPrincipal): ControlContext => {
+        const { operator: _claimed, ...rest } = caller;
+        const operator = caller.operator === true && caller.anonymous !== true && caller.guest !== true && isOperatorAccount(caller.userId);
+        const principal: McpPrincipal = operator ? { ...rest, operator: true } : rest;
+        const base = baseContextFor(principal);
+        return operator ? { ...base, platform: platformPort() } : base;
+      };
+      service.setAdmin({ context: principal => controlContextFor(principal), tenant: tenantClient, isOperator: isOperatorAccount });
       accountContext.mcpInbound = new McpInboundHttp({
         authenticate: (request): McpAuthResult => {
           const authorization = request.headers.get("authorization");
@@ -1488,7 +1531,7 @@ export async function startAdminConsole(options: {
           const access = bearer === undefined ? null : registry.accounts().getMcpAccessPrincipal(bearer, origin);
           return access === null
             ? { ok: false, status: 401, code: "unauthorized", message: "A personal mcp-scoped access token is required." }
-            : { ok: true, principal: { userId: access.user.userId, displayName: access.user.displayName, preset: access.preset } };
+            : { ok: true, principal: { userId: access.user.userId, displayName: access.user.displayName, preset: access.preset, ...(isOperatorAccount(access.user.userId) ? { operator: true as const } : {}) } };
         },
         createAnonymousSession: (recoveryCode?: string) => {
           const session = recoveryCode === undefined ? service.createGuestSession() : service.recoverGuestSession(recoveryCode);
@@ -2467,7 +2510,7 @@ async function routeRequest(
   }
   if (request.method === "PATCH" && path === "/api/admin/v1/settings") {
     const body = await requestBody(request);
-    if (accountWorker && body !== null && typeof body === "object" && (Object.hasOwn(body, "skillRoots") || Object.hasOwn(body, "skillSourceHosts") || Object.hasOwn(body, "gitHosts") || Object.hasOwn(body, "repoCache") || Object.hasOwn(body, "isolation"))) {
+    if (accountWorker && body !== null && typeof body === "object" && (Object.hasOwn(body, "skillRoots") || Object.hasOwn(body, "operatorAccounts") || Object.hasOwn(body, "skillSourceHosts") || Object.hasOwn(body, "gitHosts") || Object.hasOwn(body, "repoCache") || Object.hasOwn(body, "isolation"))) {
       return jsonResponse(403, { code: "operator_required", message: "Skill directory and isolation configuration require operator access." });
     }
     // Coding-brief timing is operator-managed; participants have no UI for it (spec 2026-10-16 decision 3).

@@ -37,6 +37,7 @@ const messages: Record<SelfErrorCode, string> = {
   admin_shared_group_run: "使用群共享身份的运行不能管理账号。",
   admin_rehearsal: "演练模式下不能管理账号。",
   admin_unavailable: "账号管理在本次运行中不可用。",
+  admin_not_operator: "本账号不是平台 operator，不能使用平台管理。",
 };
 export function selfRefusalMessage(code: SelfErrorCode): string { return messages[code]; }
 function refusal(code: SelfErrorCode, details?: unknown): inProcess.HostCapabilityError {

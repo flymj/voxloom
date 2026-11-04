@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { ALL_SELF_OPERATIONS, IMPLEMENTED_SELF_OPERATIONS, isChatAdminOperation, describeSelf, selfContextSection, selfOperationStatuses, type SelfContextInput } from "../src/accounts/personal-tools/self-context.ts";
 import type { AdminRefusal } from "../src/accounts/personal-tools/admin-protocol.ts";
 import { selfDescribeResultSchema } from "../src/accounts/personal-tools/self-protocol.ts";
-import { chatControlTools, chatNamespaceOf } from "../src/control/catalog.ts";
+import { chatControlTools, chatNamespaceOf, chatOperatorTools } from "../src/control/catalog.ts";
 
 const base: SelfContextInput = {
   displayName: "Mine", agentId: "agent-1", revision: 4, modelId: "genius.model", thinkingEffort: "high",
@@ -168,7 +168,45 @@ describe("voxloom_admin rows", () => {
 
   test("the full catalog fits describe's bounds", () => {
     const all = chatControlTools().map(tool => tool.name);
-    const operations = selfOperationStatuses({ owned: true, sourceProvider: "web", implemented: new Set(all.map(tool => `${chatNamespaceOf(tool)}.${tool}`)), admin: { refusal: "rehearsal", tools: all } });
+    const operatorTools = chatOperatorTools().map(tool => tool.name);
+    const implemented = new Set([...all, ...operatorTools].map(tool => `${chatNamespaceOf(tool)}.${tool}`));
+    const operations = selfOperationStatuses({ owned: true, sourceProvider: "web", implemented, admin: { refusal: "rehearsal", tools: all, operatorTools, operator: true } });
     expect(() => selfDescribeResultSchema.parse(describeSelf({ ...base, operations }))).not.toThrow();
+    const open = selfOperationStatuses({ owned: true, sourceProvider: "web", implemented, admin: { refusal: null, tools: all, operatorTools, operator: true } });
+    expect(() => selfDescribeResultSchema.parse(describeSelf({ ...base, operations: open }))).not.toThrow();
+  });
+
+  describe("voxloom_operator rows", () => {
+    const tools = ["list_agents"];
+    const operatorTools = ["list_users", "set_user_enabled"];
+    const implemented = new Set([...IMPLEMENTED_SELF_OPERATIONS, ...[...tools, ...operatorTools].map(tool => `${chatNamespaceOf(tool)}.${tool}`)]);
+    const make = (refusal: AdminRefusal | null, operator: boolean) => {
+      const operations = selfOperationStatuses({ owned: true, sourceProvider: "web", implemented, admin: { refusal, tools, operatorTools, operator } });
+      return { operations, input: { ...base, sourceProvider: "web" as const, operations } };
+    };
+    const line = (input: SelfContextInput, prefix: string) => selfContextSection(input).split("\n").find(row => row.startsWith(prefix));
+
+    test("an operator account gets available rows and its own 平台管理 line, apart from the account line", () => {
+      const { operations, input } = make(null, true);
+      expect(operations.filter(row => row.op.startsWith("voxloom_operator.")).map(row => [row.op, row.available, row.code]))
+        .toEqual([["voxloom_operator.list_users", true, null], ["voxloom_operator.set_user_enabled", true, null]]);
+      expect(line(input, "- 平台管理（voxloom_operator）：可用 list_users、set_user_enabled")).toBeDefined();
+      expect(line(input, "- 账号管理")).toContain("voxloom_admin 可用 list_agents");
+      expect(line(input, "- 账号管理")).not.toContain("voxloom_operator");
+      expect(selfContextSection(input).split("\n").find(row => row.startsWith("- 可用的自我管理操作"))).not.toContain("voxloom_operator");
+    });
+
+    test("a non-operator account reports admin_not_operator with its reason while account tools stay available", () => {
+      const { operations, input } = make(null, false);
+      expect(operations.filter(row => row.op.startsWith("voxloom_operator.")).every(row => !row.available && row.code === "admin_not_operator")).toBe(true);
+      expect(operations.find(row => row.op === "voxloom_admin.list_agents")).toMatchObject({ available: true });
+      expect(line(input, "- 平台管理（voxloom_operator）：")).toBe("- 平台管理（voxloom_operator）：不可用（admin_not_operator：本账号不是平台 operator）。");
+      expect(describeSelf(input).unavailable).toEqual(expect.arrayContaining(operatorTools.map(tool => ({ op: `voxloom_operator.${tool}`, code: "admin_not_operator" }))));
+    });
+
+    test("an ineligible run reports the run refusal for operator rows too, even for an operator account", () => {
+      const { operations } = make("rehearsal", true);
+      expect(operations.filter(row => row.op.startsWith("voxloom_operator.")).every(row => row.code === "admin_rehearsal")).toBe(true);
+    });
   });
 });

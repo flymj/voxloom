@@ -1,4 +1,4 @@
-import type { RuntimeImageAttachment } from "../intake/intake-model.ts";
+import type { RuntimeFileAttachment, RuntimeImageAttachment } from "../intake/intake-model.ts";
 /**
  * Hand-off of a human message addressed to a `private_task` installation's Agent to the platform channel ledger.
  * The decision is a pure function of the event; the dispatcher owns every side effect (reply, completion). A message
@@ -67,6 +67,8 @@ export function createLedgerIntakePort(ledger: ChannelTaskLedger, inspectSender?
 export interface PrivateTaskIntakeContext {
   event: ChannelEvent;
   images?: readonly RuntimeImageAttachment[];
+  /** DingTalk files already stored by the host (Workbench stays text-only). */
+  files?: readonly RuntimeFileAttachment[];
   hostAccountId: string;
   installationId: string;
   agentId: string;
@@ -160,12 +162,16 @@ export function decidePrivateTaskIntake(context: PrivateTaskIntakeContext): Priv
   }
   if (event.conversationKind === "group" && !event.mentioned) return { action: "ignore" };
   const imageCount = context.images?.length ?? 0;
+  const fileCount = context.files?.length ?? 0;
   const attachments = event.attachments ?? [];
   if ((event.messageType === "image" && imageCount === 0)
-    || !["text", "rich_text", "image"].includes(event.messageType)
-    || attachments.some(item => item.kind !== "image")
-    || (event.text.trim() === "" && imageCount === 0)
-    || attachments.length !== imageCount) {
+    || !["text", "rich_text", "image", "file"].includes(event.messageType)
+    || (event.messageType === "file" && fileCount === 0)
+    || attachments.some(item => item.kind !== "image" && item.kind !== "file")
+    || attachments.filter(item => item.kind === "image").length !== imageCount
+    || attachments.filter(item => item.kind === "file").length !== fileCount
+    || (event.text.trim() === "" && imageCount === 0 && fileCount === 0)
+    || attachments.length !== imageCount + fileCount) {
     return refuse("private_task_text_only", PRIVATE_TASK_TEXT_ONLY_TEXT);
   }
   if (event.senderCorpId === undefined || event.senderSubjectKind === undefined) {
@@ -196,8 +202,9 @@ export function decidePrivateTaskIntake(context: PrivateTaskIntakeContext): Priv
       agentOwnerId: context.hostAccountId,
       agentId: context.agentId,
       agentRevision: context.agentRevision,
-      text: event.text.trim() === "" ? "[图片]" : event.text,
+      text: event.text.trim() === "" ? (imageCount === 0 ? "[文件]" : "[图片]") : event.text,
       ...((context.images?.length ?? 0) > 0 ? { images: context.images } : {}),
+      ...(fileCount > 0 ? { files: context.files } : {}),
       ...(robot.resultRobot === null ? {} : { resultRobot: robot.resultRobot }),
       ...(robot.resultRobotNote === null ? {} : { resultRobotNote: robot.resultRobotNote }),
     },

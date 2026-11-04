@@ -5,8 +5,9 @@ import type { VoxLoomPaths } from "../config/paths.ts";
 import { CredentialStore } from "../secrets/credential-store.ts";
 import { Registry } from "../storage/registry.ts";
 import { WorkspaceManager } from "../workspaces/workspace-manager.ts";
-import { executeTenantAgentTool } from "./agent-writes.ts";
-import { MCP_INBOUND_PATH, TENANT_AGENT_TOOLS, toolError, type ToolOutcome } from "./catalog.ts";
+import { registryWorkbenchOpener } from "./installation-writes.ts";
+import { executeTenantTool } from "./tenant-tools.ts";
+import { MCP_INBOUND_PATH, TENANT_TOOLS, toolError, type ToolOutcome } from "./catalog.ts";
 import type { ControlPrincipal } from "./principal.ts";
 
 export interface TenantToolClient {
@@ -42,8 +43,9 @@ export function createTenantToolClient(options: TenantToolClientOptions): Tenant
         credentials: CredentialStore.open(tenant.paths.credentialsFile), paths: tenant.paths,
         ownerAccountId: principal.userId, ...(options.runtimeConfig === undefined ? {} : { runtimeConfig: options.runtimeConfig }),
       });
-      return await executeTenantAgentTool(name, args, principal, {
+      return await executeTenantTool(name, args, principal, {
         admin, accounts: registry.accounts(), ownerAccountId: principal.userId, provisionsRoot: tenant.paths.root,
+        workbench: registryWorkbenchOpener(registry, { accountWorker: true }),
       });
     } finally {
       registry.close();
@@ -89,7 +91,7 @@ export function createTenantToolClient(options: TenantToolClientOptions): Tenant
 
   return {
     async invoke(principal, name, args) {
-      if (!TENANT_AGENT_TOOLS.has(name)) return toolError("unknown_tool", "Unknown tool.");
+      if (!TENANT_TOOLS.has(name)) return toolError("unknown_tool", "Unknown tool.");
       const refused = options.platformRefusal?.(name, args, principal) ?? null;
       if (refused !== null) return refused;
       return options.workers === null ? await direct(principal, name, args) : await viaWorker(options.workers, principal, name, args);

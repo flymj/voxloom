@@ -37,7 +37,8 @@ import type { PluginDispatch } from "../../executor/link-server.ts";
 import { bootstrapBuiltinPlugins, type BuiltinBootstrapResult } from '../../plugins/builtin-packages.ts';
 import { createDwsProviderRuntime } from './provider-runtime.ts';
 import { taskImages } from "./task-images.ts";
-import type { RuntimeImageAttachment } from "../../intake/intake-model.ts";
+import { taskFiles } from "./task-files.ts";
+import type { RuntimeFileAttachment, RuntimeImageAttachment } from "../../intake/intake-model.ts";
 import { createNativeAccountRuntime } from "./native-account-runtime.ts";
 import { NativeAccountLifecycle } from "./native-account-auth.ts";
 import { PersonalPluginService } from "./plugin-service.ts";
@@ -59,6 +60,7 @@ import { AgentSkillStore } from "../../skills/agent-skill-store.ts";
 import { dispatchNeverReachedExecutor, dispatchCleanupOf } from "../../executor/link-server.ts";
 import type { GenericRunInput, RuntimeOutputEvent, RuntimeRunOptions, RuntimeRunResult } from "../../runtime/runtime-host.ts";
 import { unavailablePersonalActionDriver, type PersonalActionDriver, type PersonalExecutionEvent } from "./action-driver.ts";
+import { reconcileInstructionBlocks } from "../../runtime/instruction-blocks.ts";
 import { enabledTextGuards, orderInstructionBlocks, type AgentTeam, type InstallationTextGuards } from "../../domain.ts";
 import { AGENT_CALL_LIMITS, DEFAULT_AGENT_CALL_LIMITS } from "./agent-call-limits.ts";
 import { isTerminalCallState } from "./agent-call-protocol.ts";
@@ -104,8 +106,8 @@ import { MachineExecutionError, type MachineExecutionPort } from "../machine-pro
 import { chatOperationName, describeSelf, selfContextSection, selfOperationStatuses, type SelfContextInput } from "./self-context.ts";
 import { adminRefusal, type AdminRefusal } from "./admin-protocol.ts";
 import { createAdminPort } from "./admin-port.ts";
-import { chatControlTools, type ControlPrincipal } from "../../control/catalog.ts";
-import type { ControlContext } from "../../control/execute.ts";
+import { chatControlTools, chatOperatorTools, TENANT_AGENT_TOOLS, type ControlPrincipal } from "../../control/catalog.ts";
+import { executeControlTool, type ControlContext } from "../../control/execute.ts";
 import type { TenantToolClient } from "../../control/tenant-client.ts";
 import { SelfExecutionError, type SelfExecutionPort, type SkillsExecutionPort } from "./self-protocol.ts";
 import { updateAgentConfig, type SelfUpdateAgent } from "./self-config.ts";
@@ -413,6 +415,8 @@ export interface ChannelPublisherPort {
 export interface AdminWiring {
   context: (principal: ControlPrincipal) => ControlContext | null;
   tenant: TenantToolClient | null;
+  /** Whether the account is listed in the platform `operatorAccounts` setting; read fresh at every use, never cached. */
+  isOperator?: (userId: string) => boolean;
 }
 
 export interface PersonalToolsServiceOptions {
@@ -647,31 +651,13 @@ function publicSource(source: Record<string, unknown> | null): Record<string, un
 /** The pending write-tier MCP confirmation a channel must put in front of the requester (owner-private; includes the reply code). */
 export interface ChannelMcpConfirmation { approvalId: string; agentName: string; serverId: string; tool: string; argsSummary: string; code: string; minutes: number; level?: "write" | "high"; reason?: "destructive" | "external_send" }
 /** The pending self-change approval (Agent config / skills) a channel puts in front of the owner; owner-private, includes the reply code. */
-export interface ChannelSelfConfirmation { approvalId: string; kind: "agent_config" | "agent_skills"; summary: string; code: string; expiresAt: number; minutes: number }
+export interface ChannelSelfConfirmation { approvalId: string; kind: "agent_config" | "agent_skills" | "control_tool"; summary: string; code: string; expiresAt: number; minutes: number }
 export interface ChannelChildAttention { taskId: string; agentName: string; depth: number; attention: NonNullable<PersonalTaskView["attention"]>; question: string | null }
 
 /** `MEMORY_PROFILE ...` -> `memory_profile`; an unrecognised header falls back to `memory_section`. */
 function memoryBlockName(section: string): string {
   const match = /^MEMORY_([A-Z0-9_]+)/.exec(section);
   return match === null ? "memory_section" : `memory_${match[1]!.toLowerCase()}`;
-}
-
-/**
- * Later stages append to or rewrite `instructions` as plain strings. Once memory travels as `instructionBlocks`, the blocks must
- * keep deriving the instructions exactly (the RuntimeHost asserts it): known texts keep their block, new texts become prefix blocks.
- */
-function reconciledBlocks(instructions: readonly string[], blocks: GenericRunInput["instructionBlocks"]): NonNullable<GenericRunInput["instructionBlocks"]> {
-  const pool = [...blocks ?? []];
-  const next = instructions.map((text, index) => {
-    const at = pool.findIndex(block => block.text === text);
-    return at >= 0 ? pool.splice(at, 1)[0]! : { name: `instruction_${index}`, text, stability: "prefix" as const };
-  });
-  return orderInstructionBlocks(next);
-}
-function withReconciledBlocks<T extends { instructions: string[]; instructionBlocks?: GenericRunInput["instructionBlocks"] }>(input: T): T {
-  if (input.instructionBlocks === undefined || input.instructionBlocks.length === 0) return input;
-  const instructionBlocks = reconciledBlocks(input.instructions, input.instructionBlocks);
-  return { ...input, instructionBlocks, instructions: instructionBlocks.map(block => block.text) };
 }
 
 export class PersonalToolsService implements PersonalHttpService {
@@ -981,7 +967,7 @@ export class PersonalToolsService implements PersonalHttpService {
     if (this.#updateAgent !== undefined) ops.add("update_config");
     if (this.#execution?.mcp !== undefined) for (const op of MCP_OPERATIONS) ops.add(op);
     if (this.#invokeAgentSkills !== undefined) for (const op of ["info", "list", "install", "enable"]) ops.add(`host_skills.${op}`);
-    if (this.#admin !== null) for (const tool of chatControlTools()) ops.add(chatOperationName(tool.name));
+    if (this.#admin !== null) for (const tool of [...chatControlTools(), ...chatOperatorTools()]) ops.add(chatOperationName(tool.name));
     if (tracked?.sharedPlugins != null) {
       ops.delete("update_config");
       for (const op of MCP_OPERATIONS) ops.delete(op);
@@ -1872,7 +1858,7 @@ export class PersonalToolsService implements PersonalHttpService {
    * Admits a task a channel (DingTalk) sender asked for. The caller has already resolved the sender to `userId`, validated the
    * installed Agent and chosen the policy; this does not consult the browser-oriented Agent directory. Web tasks only in rehearsal.
    */
-  async admitChannelTask(userId: string, input: { publicConversation?: PublicConversation; source: PersonalRequestSource; agent: PersonalRequestAgent; input: string; policy: PersonalTaskPolicy; idempotencyKey: string; images?: readonly RuntimeImageAttachment[]; resultDelivery?: ResultDeliveryHint; session?: { key: string };
+  async admitChannelTask(userId: string, input: { publicConversation?: PublicConversation; source: PersonalRequestSource; agent: PersonalRequestAgent; input: string; policy: PersonalTaskPolicy; idempotencyKey: string; images?: readonly RuntimeImageAttachment[]; files?: readonly RuntimeFileAttachment[]; resultDelivery?: ResultDeliveryHint; session?: { key: string };
     /** Workbench-only owner execution, restricted to explicitly shared plugins. */
     delegation?: TaskDelegation;
     /** Who asked (the group member behind the run); omitted means the account itself. */
@@ -1899,6 +1885,7 @@ export class PersonalToolsService implements PersonalHttpService {
     }
     return this.#admitAndStart(userId, { agent: input.agent, input: input.input, idempotencyKey: input.idempotencyKey }, () => ({ policy: delegation === undefined ? input.policy : { ...input.policy, actionIds: input.policy.actionIds.filter(id => delegation!.pluginIds.includes(catalogAction(id).provider) && catalogAction(id).approvalClass !== "caller_exact") }, source: input.source }), session, input.resultDelivery, taskImages(input.images ?? []),
       {
+        ...(input.files?.length ? { files: taskFiles(input.files) } : {}),
         ...(delegation === undefined ? {} : { delegation, requester: { kind: "account" as const, accountId: delegation.requester.subjectId } }),
         ...(input.scheduleOrigin === undefined ? {} : { schedule: input.scheduleOrigin }),
         ...(input.publicConversation === undefined ? {} : { publicConversation: input.publicConversation }),
@@ -2165,8 +2152,13 @@ export class PersonalToolsService implements PersonalHttpService {
   #adminRefusal(tracked: Tracked, provider: PersonalRequestSource["provider"], delegated: boolean): AdminRefusal | null {
     return adminRefusal({ provider, authority: tracked.authority, delegated, sharedPlugins: tracked.sharedPlugins !== null, rehearsal: this.#rehearsal, wired: this.#admin !== null });
   }
-  #adminStatusInput(tracked: Tracked, provider: PersonalRequestSource["provider"], delegated: boolean): { refusal: AdminRefusal | null; tools: readonly string[] } {
-    return { refusal: this.#adminRefusal(tracked, provider, delegated), tools: chatControlTools().map(tool => tool.name) };
+  /** Whether `accountId` is a platform operator right now (fresh read of the platform setting; a read failure means no). */
+  #isOperatorAccount(accountId: string): boolean {
+    try { return this.#admin?.isOperator?.(accountId) === true; } catch { return false; }
+  }
+  #adminStatusInput(tracked: Tracked, provider: PersonalRequestSource["provider"], delegated: boolean): { refusal: AdminRefusal | null; tools: readonly string[]; operatorTools: readonly string[]; operator: boolean } {
+    return { refusal: this.#adminRefusal(tracked, provider, delegated), tools: chatControlTools().map(tool => tool.name),
+      operatorTools: chatOperatorTools().map(tool => tool.name), operator: this.#isOperatorAccount(principalAccountId(tracked.authority)) };
   }
 
   /** The text is held only while this process holds the task's result; after a restart nothing can be published. */
@@ -2267,7 +2259,7 @@ export class PersonalToolsService implements PersonalHttpService {
 
   /** Shared admission + start of createTask and admitChannelTask. `choose` supplies the policy and the immutable source. */
   async #admitAndStart(userId: string, input: PersonalTaskCreateInput,
-    choose: (data: PersonalTaskCreateInput) => { policy: PersonalTaskPolicy; source: PersonalRequestSource }, session?: { key: string }, resultDelivery?: ResultDeliveryHint, images?: readonly RuntimeImageAttachment[], options?: { publicConversation?: PublicConversation; delegation?: TaskDelegation; schedule?: ScheduleOrigin; deadlineCapAt?: number | null; requestId?: string; teamContext?: string; ingressContext?: InstallationRunContext; requester?: RunRequester; installation?: { installationId: string; hostAccountId: string; conversationKind?: "direct" | "group" }; correlationId?: string; digitalTwin?: NonNullable<PersonalRequestSource["digitalTwin"]>; twinInstanceClaim?:{token:string;agentRevision:(owner:string,agentId:string)=>number|null}; allowEmptyPolicy?: boolean }): Promise<PersonalTaskView> {
+    choose: (data: PersonalTaskCreateInput) => { policy: PersonalTaskPolicy; source: PersonalRequestSource }, session?: { key: string }, resultDelivery?: ResultDeliveryHint, images?: readonly RuntimeImageAttachment[], options?: { files?: readonly RuntimeFileAttachment[]; publicConversation?: PublicConversation; delegation?: TaskDelegation; schedule?: ScheduleOrigin; deadlineCapAt?: number | null; requestId?: string; teamContext?: string; ingressContext?: InstallationRunContext; requester?: RunRequester; installation?: { installationId: string; hostAccountId: string; conversationKind?: "direct" | "group" }; correlationId?: string; digitalTwin?: NonNullable<PersonalRequestSource["digitalTwin"]>; twinInstanceClaim?:{token:string;agentRevision:(owner:string,agentId:string)=>number|null}; allowEmptyPolicy?: boolean }): Promise<PersonalTaskView> {
     // Resolved before the synchronous admit-reserve-submit step so a concurrent replay still sees the tracker.
     const target = this.#target(userId);
     const gate = await this.#gate(target);
@@ -2331,7 +2323,7 @@ export class PersonalToolsService implements PersonalHttpService {
     try { return serializeTeamContext(team); } catch { throw new PersonalControlError("team_unavailable", "the team snapshot is invalid"); }
   }
 
-  #start(userId: string, request: PersonalAdmittedRequest, message: string, gateOpen: boolean, verified: boolean, gate: string = gateOpen ? "open" : "closed", session?: { key: string }, target: ExecTarget | "required" | null = null, resultDelivery?: ResultDeliveryHint, images?: readonly RuntimeImageAttachment[], options?: { delegation?: TaskDelegation; schedule?: ScheduleOrigin; deadlineCapAt?: number | null; requester?: RunRequester; installation?: { installationId: string; hostAccountId: string; conversationKind?: "direct" | "group" } }): void {
+  #start(userId: string, request: PersonalAdmittedRequest, message: string, gateOpen: boolean, verified: boolean, gate: string = gateOpen ? "open" : "closed", session?: { key: string }, target: ExecTarget | "required" | null = null, resultDelivery?: ResultDeliveryHint, images?: readonly RuntimeImageAttachment[], options?: { files?: readonly RuntimeFileAttachment[]; delegation?: TaskDelegation; schedule?: ScheduleOrigin; deadlineCapAt?: number | null; requester?: RunRequester; installation?: { installationId: string; hostAccountId: string; conversationKind?: "direct" | "group" } }): void {
     if (this.#shutdownStarted) return;
     const execution = this.#execution!;
     const ids = { userId, requestId: request.requestId };
@@ -2401,10 +2393,11 @@ export class PersonalToolsService implements PersonalHttpService {
         // A rehearsal start is read+write only if the boundary was verified too (`verified`), otherwise read-only.
         executorVerified: this.#inProcess === null && gateOpen && verified,
         self: { userId, ...(this.#scheduleConversations?.availability(request, userId) ?? { scheduleConversationKind: null }), ownerDisplayName: request.agent.ownerAccountId === userId ? null : this.#ownerDisplayName?.(request.agent.ownerAccountId) ?? null, machinesAvailable: this.#machines !== undefined && !this.#rehearsal && delegation === null && request.source.provider !== "digital_twin", implementedOperations: delegation === null ? this.#implementedSelfOperations(undefined, userId) : new Set(["describe"]),
-          adminTools: chatControlTools().map(tool => tool.name), adminRefusal: this.#adminRefusal(tracked, request.source.provider, delegation !== null) },
+          adminTools: chatControlTools().map(tool => tool.name), adminRefusal: this.#adminRefusal(tracked, request.source.provider, delegation !== null),
+          adminOperatorTools: chatOperatorTools().map(tool => tool.name), adminOperator: this.#isOperatorAccount(userId) },
         ...(execution.loadAgent ? { load: execution.loadAgent } : {}),
         ...(teamContext === null ? {} : { team: teamContext }) });
-      input = { ...built.input, ...(images?.length ? { attachments: images } : {}), ...(delegation === null && request.source.provider !== "digital_twin" ? {} : { knowloomKbs: [], mcpServers: [] }) }; tracked.maxWallSeconds = built.maxWallSeconds;
+      input = { ...built.input, ...(images?.length ? { attachments: images } : {}), ...(options?.files?.length ? { files: options.files } : {}), ...(delegation === null && request.source.provider !== "digital_twin" ? {} : { knowloomKbs: [], mcpServers: [] }) }; tracked.maxWallSeconds = built.maxWallSeconds;
       // One decision per run: the operator setting read now, then (DingTalk) the coordinator's authenticated installation.
       const inheritedIngress = request.source.ingressContext === undefined ? null : installationRunContextSchema.parse(request.source.ingressContext);
       let ingressPolicy = inheritedIngress?.policy ?? normalizeRunPolicy(undefined);
@@ -2770,7 +2763,7 @@ export class PersonalToolsService implements PersonalHttpService {
       nativeBridge: false, allowedActionIds: request.policy.actionIds, rehearsal: this.#rehearsal,
     }), delegation === null ? undefined : this.#delegationSentence(principalAccountId(tracked.authority), delegation)),`本轮插件（说明不是授权）：${JSON.stringify(this.#runPluginAwareness(tracked))}`] };
     if (this.#agentCalls !== null && this.#workbenchDelegation(tracked) === null) input = this.#withAgentCalls(tracked, input);
-    input = withReconciledBlocks(input);
+    input = reconcileInstructionBlocks(input);
     tracked.executionAttempted=true;
     const result = await runtime.run(input, { onStarted: async ({ runtimeRunId }) => {
       tracked.runtimeRunId ??= runtimeRunId; // A resumed run must keep its id; a different one is refused by the hook.
@@ -2894,7 +2887,8 @@ export class PersonalToolsService implements PersonalHttpService {
     // The executor owns the workspace: no admin-side workspace identity or path is sent.
     // extraSkillScope carries parent-side snapshot paths: the executor gets refs through the trusted dispatch record instead.
     const { workspaceRoot: _root, workspaceId: _id, mcpServers: _mcpServers, extraSkillScope: _extraSkills, ...rest } = input;
-    const wire = { ...rest, runRound: tracked.runRound };
+    // The executor never reads host paths: inbound files cross as metadata only and the host keeps the snapshots.
+    const wire = { ...rest, ...(rest.files?.length ? { files: rest.files.map(file => ({ ...file, path: "" })) } : {}), runRound: tracked.runRound };
     const request = this.#store.readRequest(principalAccountId(tracked.authority), tracked.requestId);
     // A platform Agent's channel-bound KBs are group resources, not the sharer's private knowledge.
     // The knowledge preparer still verifies the admitted channel, live binding and each requested KB.
@@ -3022,7 +3016,7 @@ export class PersonalToolsService implements PersonalHttpService {
             const sourceView=sharedScope===null?null:this.#store.snapshots().prepared(pluginRequestId,fact.sessionId,fact.preparationId);
             if(sourceView!==null)for(const entry of sourceView.entries)if(!tracked.sharedPlugins!.check(entry.ref.pluginId,"high").ok)entry.commandBindings=[];
             const awareness = sourceView===null ? this.#runPluginAwareness(tracked) : pluginAwareness(sourceView,{canExecute:true});
-            wire.instructions=[...wire.instructions,`本轮插件（说明不是授权）：${JSON.stringify(awareness)}`];Object.assign(wire,withReconciledBlocks(wire));
+            wire.instructions=[...wire.instructions,`本轮插件（说明不是授权）：${JSON.stringify(awareness)}`];Object.assign(wire,reconcileInstructionBlocks(wire));
           },
           execute:async(bindingId,argv,context)=>{
             if(tracked.sharedPlugins!==null) {
@@ -3049,7 +3043,7 @@ export class PersonalToolsService implements PersonalHttpService {
       }
       // Preparation awaits cannot dispatch a run whose owner was cancelled in the meantime.
       if(tracked.final!==null || tracked.retired || this.#revoked(tracked))return null;
-      Object.assign(wire, withReconciledBlocks(wire));
+      Object.assign(wire, reconcileInstructionBlocks(wire));
       const skillPackages = this.#executorSkillPackages(input, request.agent.ownerAccountId);
       tracked.executionAttempted=true;
       tracked.ownerLink=link;
@@ -3165,12 +3159,18 @@ export class PersonalToolsService implements PersonalHttpService {
           if (this.#adminRefusal(tracked, request.source.provider, delegation !== null) !== null || this.#admin === null) return {};
           const wiring = this.#admin;
           const accountId = principalAccountId(tracked.authority);
-          const principal: ControlPrincipal = { userId: accountId, displayName: this.#ownerDisplayName?.(accountId) ?? accountId, preset: "management", channel: "chat" };
+          const operator = this.#isOperatorAccount(accountId);
+          const principal: ControlPrincipal = { userId: accountId, displayName: this.#ownerDisplayName?.(accountId) ?? accountId, preset: "management", channel: "chat", ...(operator ? { operator: true as const } : {}) };
           const live = () => this.#store.readRequest(accountId, tracked.requestId);
-          return { admin: createAdminPort({
+          return { ...(operator ? { adminOperator: true as const } : {}), admin: createAdminPort({
             principal, context: () => wiring.context(principal), tenant: wiring.tenant, currentAgent: { ownerAccountId: request.agent.ownerAccountId, agentId: request.agent.agentId },
+            // The run's own installation, only when it lives in this account's tenant; otherwise the tool asks for installationId.
+            currentInstallation: tracked.installationRef !== null && tracked.installationRef.hostAccountId === accountId ? { installationId: tracked.installationRef.installationId } : null,
+            currentFiles: () => tracked.input?.files ?? [],
             usable: () => this.#selfUsable(tracked),
             confirm: (agentId, change) => this.#proposeSelfChange(tracked, live(), "voxloom_admin.update_agent", change, agentId, accountId),
+            proposeControl: (proposal, expectedRevision) => this.#proposeSelfChange(tracked, live(), chatOperationName(proposal.tool),
+              { kind: "control_tool", control: proposal, expectedRevision, patch: {}, items: [] }, proposal.agentId ?? request.agent.agentId, accountId),
             receipt: facts => this.#note(tracked, "task.self_management", facts.outcome === "applied" ? "账号管理操作已执行" : facts.outcome === "refused" ? `账号管理操作未执行：${facts.code ?? "refused"}` : "账号管理变更等待你确认",
               { operation: chatOperationName(facts.tool), outcome: facts.outcome, ...(facts.code === undefined ? {} : { code: facts.code }), ...(facts.agentId === undefined ? {} : { agent_id: facts.agentId }), ...(facts.jobId === undefined ? {} : { job_id: facts.jobId }) },
               facts.outcome === "applied" ? "info" : "warn"),
@@ -3272,7 +3272,7 @@ export class PersonalToolsService implements PersonalHttpService {
     } else {
       // replyTask refreshed tracked.deadlineAt for this execution; the link clamps the executor's clock to it.
       this.#note(tracked, "run.resume", "把你的回复交给执行服务，继续同一运行");
-      Object.assign(wire, withReconciledBlocks(wire));
+      Object.assign(wire, reconcileInstructionBlocks(wire));
       await link.resumeRun(tracked.runRef, wire, tracked.deadlineAt);
     }
     const runRef = tracked.runRef;
@@ -4140,7 +4140,7 @@ export class PersonalToolsService implements PersonalHttpService {
       tracked.waitingForInput = false; tracked.question = null; tracked.questionInteraction = null; // Synchronously: a second reply sees a running task and conflicts.
       tracked.deadlineAt = tracked.maxWallSeconds === null ? null : Date.now() + tracked.maxWallSeconds * 1000;
       if (tracked.deadlineCapAt !== null) tracked.deadlineAt = Math.min(tracked.deadlineAt ?? Infinity, tracked.deadlineCapAt);
-      const { attachments: _initialImages, ...base } = tracked.input;
+      const { attachments: _initialImages, files: _initialFiles, ...base } = tracked.input;
       this.#scheduleExecution(tracked, { ...base, correlationId: `${base.correlationId}:reply:${tracked.replies}`, message: answer, allowQuestionReply: true });
       return this.#view(userId, taskId);
     });
@@ -4203,6 +4203,23 @@ export class PersonalToolsService implements PersonalHttpService {
     }
     let outcome: "applied" | "stale" | "failed" = "failed";
     let revision: number | undefined;
+    if (apply.control !== undefined) {
+      // Re-run the frozen call as the owner with the host-only confirmation flag. Only root tools are confirmable today
+      // (publish_agent, add_mcp_server); tenant-executed tools have no confirmable path, so they fail closed.
+      try {
+        const wiring = this.#admin;
+        const principal: ControlPrincipal = { userId, displayName: this.#ownerDisplayName?.(userId) ?? userId, preset: "management", channel: "chat", ...(this.#isOperatorAccount(userId) ? { operator: true as const } : {}) };
+        const base = wiring?.context(principal) ?? null;
+        if (base === null || TENANT_AGENT_TOOLS.has(apply.control.tool)) throw new Error("admin_unavailable");
+        const result = await executeControlTool(apply.control.tool, apply.control.args, { ...base, ownerConfirmed: true });
+        const code = result.isError && typeof result.payload === "object" && result.payload !== null ? (result.payload as { code?: unknown }).code : undefined;
+        outcome = !result.isError ? "applied" : code === "revision_conflict" ? "stale" : "failed";
+      } catch { outcome = "failed"; }
+      this.#selfApprovals.finish(apply.approvalId, outcome);
+      this.#note(ids, "task.self_management", outcome === "applied" ? "你批准了 Agent 提议的操作，已执行" : `Agent 提议的操作未执行：${outcome}`,
+        { operation: "approval", tool: apply.control.tool, outcome }, outcome === "applied" ? "info" : "warn");
+      return guarded(() => this.#view(userId, taskId));
+    }
     try {
       if (this.#updateAgent === undefined) throw new Error("self_unavailable");
       const response = await this.#updateAgent(apply.ownerAccountId, apply.agentId,

@@ -40,6 +40,10 @@ import type { ExecutorLinkServer } from "../src/executor/link-server.ts";
 import { makeDispatchFixture } from "./helpers/dispatch-fixture.ts";
 import { McpInboundHttp } from "../src/mcp/inbound/http.ts";
 import { executeInboundTool } from "../src/mcp/inbound/execute.ts";
+import { PersonalMemoryManager } from "../src/knowledge/personal-memory.ts";
+import { createPersonalMemoryService } from "../src/knowledge/personal-memory-service.ts";
+import { personalMemoryDir } from "../src/config/paths.ts";
+import { withFeatures } from "../src/config/features.ts";
 
 const U1 = "11111111-1111-4111-8111-111111111111", U2 = "22222222-2222-4222-8222-222222222222", U3 = "33333333-3333-4333-8333-333333333333";
 const SECRET = "channel-e2e-secret-0123456789abcdef";
@@ -148,7 +152,7 @@ function fakeUpstream(scripts: Record<string, Step[]>, selfCall?: () => Record<s
   return { url: `http://127.0.0.1:${server.port}`, log, go };
 }
 
-async function harness(scripts: Record<string, Step[]>, options: { workbench?: boolean; stream?: Streams; loop?: { url: string; commands?: string[] }; plugin?: { id: "a1" | "gitlab"; binary: string; token: string; baseUrl?: string } } = {}) {
+async function harness(scripts: Record<string, Step[]>, options: { memory?: boolean; workbench?: boolean; stream?: Streams; loop?: { url: string; commands?: string[] }; plugin?: { id: "a1" | "gitlab"; binary: string; token: string; baseUrl?: string } } = {}) {
   const dispatch = makeDispatchFixture({ provider: "workbench" });
   const root = tmp("wb-e2e-");
   const paths = resolvePaths(root);
@@ -197,8 +201,10 @@ async function harness(scripts: Record<string, Step[]>, options: { workbench?: b
       store.releaseClaim(claim);
     } finally {store.close();}
   }
+  const memoryManager = options.memory === true ? new PersonalMemoryManager(personalMemoryDir(paths)) : undefined;
+  if (memoryManager !== undefined) cleanups.push(() => memoryManager.close());
   const service = new PersonalToolsService({
-    platformRoot: root, ...(options.plugin ? {nativeCliOwner: U1} : {}), isUserEnabled: (userId) => enabled.get(userId) === true, ...(options.workbench === true ? { updateAgent } : {}),
+    platformRoot: root, ...(memoryManager === undefined ? {} : { personalMemory: memoryManager }), ...(options.plugin ? {nativeCliOwner: U1} : {}), isUserEnabled: (userId) => enabled.get(userId) === true, ...(options.workbench === true ? { updateAgent } : {}),
     resolveAgent: () => ({ revision: 1, catalogRevision: 1, actionIds: ["dws.doc.search"] }),
     execution: { paths, executor: { ...(options.plugin ? {mode: "local" as const} : {}), link: () => server, boundaryVerified: () => true }, driver, loadAgent: (_p, ref) => registry.getAgent(ref.agentId) },
   });
@@ -326,7 +332,7 @@ async function harness(scripts: Record<string, Step[]>, options: { workbench?: b
       await service.drain();
     } finally { db.close(); }
   });
-  return { dispatch, registry, service, ledger, coordinator, upstream, bind, say, sends, settle, quiet, tick, intakes, taskIds, trace, dispatcherFor, enabled, agent, admin, streamOps, live: live as typeof live };
+  return { memoryManager, dispatch, registry, service, ledger, coordinator, upstream, bind, say, sends, settle, quiet, tick, intakes, taskIds, trace, dispatcherFor, enabled, agent, admin, streamOps, live: live as typeof live };
 }
 
 const textsTo = (h: Awaited<ReturnType<typeof harness>>, needle: string) => h.sends().filter((s) => s.target.includes(needle)).map((s) => s.text);
@@ -403,6 +409,21 @@ describe("workbench private tasks end to end (real executor child)", () => {
     expect(h.intakes().length).toBe(rows);
     expect(h.dispatch.runtime.calls.length).toBeGreaterThan(0);
   }, 300_000);
+
+  test("an injected personal memory block rides the real executor's host additions without breaking the instruction contract", () => withFeatures(["personal-memory"], async () => {
+    const h = await harness({ "M-MEMRUN": [] }, { memory: true });
+    h.bind("priv", "private_task");
+    // a profile entry the next message injects as a suffix block (what 记住： writes)
+    createPersonalMemoryService({ manager: h.memoryManager! }).remember({ accountId: U1, agentId: h.agent.agentId }, { text: "团队使用 pnpm 管理依赖（而不是 npm/yarn）。" });
+    h.say("priv", "M-MEMRUN 用什么管依赖");
+    await h.settle(() => textsTo(h, "priv").some((t) => t.includes("Done M-MEMRUN")));
+    const id = h.taskIds()[0]!;
+    const steps = JSON.stringify((await h.service.trace(U1, id, { after: 0, limit: 500 })).steps);
+    expect(steps).toContain("memory.personal.injected");
+    expect(steps).not.toContain("executor_run_failed");
+    expect(steps).not.toContain("differ from their instructionBlocks");
+    expect(h.upstream.log.requests.filter((r) => r.includes("M-MEMRUN")).at(-1)!).toContain("pnpm");
+  }), 300_000);
 
   test("cancel while a task is held running delivers the cancelled text", async () => {
     const h = await harness({ "M-HOLD": ["hold"] });

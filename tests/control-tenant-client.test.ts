@@ -90,3 +90,11 @@ test("single-process mode writes the Agent into the tenant Registry", async () =
   const registry = Registry.open(prepareAccountTenant(paths, owner.userId).paths.registryDb);
   try { expect(registry.listAgents().map(agent => agent.agentId)).toEqual([agentId]); } finally { registry.close(); }
 });
+
+test("single-process mode routes an installation tool to the tenant Registry", async () => {
+  const paths = resolvePaths(root());
+  const owner: ControlPrincipal = { userId: "6f1c2d3e-4a5b-4c6d-8e7f-0a1b2c3d4e5f", displayName: "Owner" };
+  const outcome = await createTenantToolClient({ workers: null, paths }).invoke(owner, "list_conversations", {});
+  expect(outcome).toEqual({ isError: false, payload: { conversations: [] } });
+  expect((await createTenantToolClient({ workers: null, paths }).invoke(owner, "open_conversation", { agentId: "x" })).payload).toMatchObject({ code: "unavailable" });
+});
