@@ -58,6 +58,15 @@ description: 当用户询问自身能力、模型、技能、配置或定时任�
 5. 出错时如实转述当前接口的错误；个人任务的 self_* 错误参见下面“被拒绝时怎么告诉用户”。版本过期时重新 list/info，再向用户确认；不要依赖未提供的 describe 工具。
 6. 没有 `host_skills.reload` 操作。来源扫描、安装、启用与新运行加载是不同步骤；修改源文件不等于更新已选择的摘要，固定旧版本的运行仍用旧技能。逻辑目录和生效时间见内置技能 `voxloom-product-guide`，不要自行推导或写入 owner 的真实目录。
 
+## 个人记忆（Console「个人资源 / 记忆」）
+
+本部署的对话控制面尚未同步 Origin 的 `voxloom_knowledge` 记忆工具。用户说「记住……」「忘掉……」「我之前说过什么」时：
+
+- 引导到 Console **个人资源 → 记忆**：按 Agent 查看 档案 / 观察 / 待确认 / 结果，可确认、撤回、恢复、永久忘记，也可「记住一条」。
+- HTTP：`/api/auth/v1/personal-memory`（list / get / remember / retire / restore / confirm / forget）。
+- `forget` 不可恢复：操作前必须得到用户明确确认；用户只说「别用了」时用撤回（retire），不要升级成永久忘记。
+- 记忆只影响之后的运行，不要说「这一轮已经按新记忆改了」。
+
 ## 个人定时任务（agent_self.schedule_*）
 
 用户说“每天 9 点跑一次这个检查”“下周一提醒我”时使用；`describe` 的 `available_operations` 里有 `schedule_*` 才可用。到点后系统会以一个普通的个人任务运行（在任务页可见，标记为定时任务），按创建者当时有效的账号和权限执行。定时触发的运行本身不能再管理定时任务（`self_scheduled_run`）。

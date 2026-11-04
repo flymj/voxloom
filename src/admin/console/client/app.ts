@@ -30,6 +30,7 @@ import { createHomePage } from "./features/home/index.ts";
 import { createPersonalTasksPage } from "./features/personal-tasks/index.ts";
 import { createPlatformTaskTracePage } from "./features/platform-task-trace.ts";
 import { createSkillsPage } from "./features/skills/index.ts";
+import { createPersonalMemoryPage } from "./features/personal-memory/index.ts";
 import { createCapabilitySharesPage } from "./features/capability-shares/index.ts";
 import { createPersonalResourcesPage } from "./features/personal-account/resources.ts";
 import { createDigitalTwinsPage } from "./features/personal-account/twin-instances.ts";
@@ -47,6 +48,7 @@ const features = {
   library: { label: "知识库", create: createManagedKnowledgePage, operatorOnly: false },
   platformKnowledge: { label: "知识库", create: createPlatformKnowledgePage, operatorOnly: true },
   skillLibrary: { label: "Skill", create: createSkillsPage, operatorOnly: false },
+  personalMemory: { label: "记忆", create: createPersonalMemoryPage, operatorOnly: false },
   personalMcp: { label: "MCP", create: createMcpPage, operatorOnly: false },
   platformMcp: { label: "MCP 服务", create: createMcpPage, operatorOnly: true },
   healthBoards: { label: "任务看板", create: createOpsPage, operatorOnly: true },

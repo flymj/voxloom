@@ -8,6 +8,10 @@ when `--notes` is omitted.
 
 ## Unreleased
 
+### Personal memory tools and page (memory M4)
+
+- Explicit personal-memory read/write from chat and MCP: `list_memories`, `get_memory`, `remember`, `recall_memory`, `retire_memory`, `restore_memory` and `forget_memory` in `voxloom_knowledge` (15 operations, same grants). `forget_memory` is irreversible; the owner may forget in their own personal store. Everything goes through one `PersonalMemoryService`, also behind the new `/api/auth/v1/personal-memory` routes and the Console page 「个人资源 / 记忆」 (list by 档案/观察/待确认/结果, confirm, retire, restore, forget with a second click, 「记住」).
+
 ### Outcome memory and memory P0
 
 Spec: `docs/superpowers/specs/2026-11-04-outcome-memory-and-memory-p0-design.md`.

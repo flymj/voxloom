@@ -15,6 +15,7 @@ export const workspaceRoutes = {
       { view: "mcp", key: "personalMcp", label: "MCP" },
       { view: "skills", key: "skillLibrary", label: "Skill" },
       { view: "libraries", key: "library", label: "知识库" },
+      { view: "memory", key: "personalMemory", label: "记忆" },
     ],
   },
   // R9: the participant's 会话 is one read-only page (which Agent is bound, what is shared); connections and robots are operator pages.

@@ -239,6 +239,8 @@ export interface PersonalHttpService {
   listLoops?(userId: string): Array<Record<string, unknown>>;
   /** Pause/resume/stop one attributed continuous task. Absent in fakes: 503. */
   controlLoop?(userId: string, loopId: string, expectedRevision: number, action: "pause" | "resume" | "stop"): Promise<Record<string, unknown>>;
+  /** The account's personal-memory service (one instance per host); absent or null: the memory routes answer 503. */
+  personalMemoryService?(): import("../../knowledge/personal-memory-service.ts").PersonalMemoryService | null;
   teamLimits?(): PersonalTeamLimits;
   /** Pre-flight check of one of the caller's teams (fresh read). NOT_FOUND for a team the caller does not own. Absent in fakes: 503. */
   checkTeam?(userId: string, teamId: string): Promise<TeamCheckResult>;

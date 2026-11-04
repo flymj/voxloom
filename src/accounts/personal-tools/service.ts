@@ -1,4 +1,5 @@
 import { OwnerMessageHost } from "./owner-message.ts";
+import { createPersonalMemoryService, type PersonalMemoryService } from "../../knowledge/personal-memory-service.ts";
 import { loopConversationKey } from "../../loops/channel-steering.ts";
 import { createLoopExecutionPort, loopView } from "../../loops/execution-port.ts";
 import { allowsTrustedTwinHostExecution } from "./digital-twin/execution-policy.ts";
@@ -671,6 +672,7 @@ export class PersonalToolsService implements PersonalHttpService {
   readonly #skillSharing: PersonalToolsServiceOptions["skillSharing"];
   readonly #installationTextGuards: PersonalToolsServiceOptions["installationTextGuards"];
   readonly #personalMemory: PersonalToolsServiceOptions["personalMemory"];
+  #memoryService: PersonalMemoryService | undefined;
   readonly #sharedMcp: PersonalSharedMcpPort | undefined;
   readonly #sharedPlugins: PersonalSharedPluginPort | undefined;
   #delegated: DelegatedActionBroker | null = null;
@@ -2034,6 +2036,13 @@ export class PersonalToolsService implements PersonalHttpService {
     } | null;
     const userId = frozen?.request?.userId ?? frozen?.intake?.userId;
     return typeof userId === "string" && userId !== "" ? userId : null;
+  }
+
+  /** The one personal-memory service of this host, built over the same manager that injects and learns; null when the feature is off. */
+  personalMemoryService(): PersonalMemoryService | null {
+    if (this.#personalMemory === undefined || !featureEnabled("personal-memory")) return null;
+    this.#memoryService ??= createPersonalMemoryService({ manager: this.#personalMemory });
+    return this.#memoryService;
   }
 
   /** Continuous tasks whose own source belongs to this principal; other conversation kinds stay behind their own gates. */
