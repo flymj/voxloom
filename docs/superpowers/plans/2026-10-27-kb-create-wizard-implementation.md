@@ -45,10 +45,11 @@ JobView = {
   state: "awaiting_upload" | "queued" | "collecting" | "uploading" | "importing" | "building" | "publishing" | "succeeded" | "failed" | "cancelled";
   percent: number;                       // 0..100，整数，服务端按权重计算
   phases: Array<{ key: "collect" | "upload" | "import" | "build" | "publish"; label: string;
-                  state: "pending" | "active" | "done" | "failed" | "skipped"; done: number; total: number; unit: "docs" | "bytes" | "batches" | "files" | "steps" }>;
+                  state: "pending" | "active" | "done" | "failed" | "skipped"; done: number; total: number; unit: "docs" | "bytes" | "batches" | "files" | "steps";
+                  skipped?: number }>;       // collect 阶段被跳过的项数，不计入 done/total
   kbId: string | null; kbRef: string | null;   // kbRef = Agent 可绑定的引用（与 GET /knowledge/visible 一致）
   error: { code: string; phase: string } | null;
-  report: { included: number; omitted: Array<{ path: string; reason: string }>; skipped: Array<{ path: string; reason: string }> } | null;
+  report: { included: number; omitted: Array<{ path: string; reason: string }>; skipped: Array<{ path: string; reason: string }> } | null;  // succeeded 与 failed 都有值：失败也给出未收录明细
   agentIds: string[]; boundAgentIds: string[];
   files?: Array<{ fileId: string; relPath: string; size: number; received: number }>;  // 仅 awaiting_upload
   createdAt: number; updatedAt: number;

@@ -118,10 +118,13 @@ export class KbCreateService {
     }
     const source = body.source;
     if (!isObject(source)) throw bad();
+    // Append mode: an existing knowledge base receives these documents instead of a freshly created one.
+    const target = body.targetKbId;
+    if (target !== undefined && (typeof target !== "string" || !/^kb_[0-9a-f]{32}$/u.test(target))) throw bad();
     const parts = this.ensure();
     const jobId = randomUUID();
     const t = this.now();
-    const ctx: JobCtx = { kbCommand: randomUUID(), buildCommand: randomUUID(), batches: [], included: 0, omitted: [], skipped: [] };
+    const ctx: JobCtx = { kbCommand: randomUUID(), buildCommand: randomUUID(), batches: [], included: 0, omitted: [], skipped: [], ...(target === undefined ? {} : { targetKbId: target }) };
 
     if (source.kind === "dingtalk") {
       const links = parseLinks(source.links);
@@ -129,7 +132,7 @@ export class KbCreateService {
       if (!Array.isArray(exclude) || exclude.length > 5000 || exclude.some(id => typeof id !== "string" || id.length > 256)) throw bad();
       this.guardActive(parts.store, accountId, null);
       this.assertFree(accountId, jobId, null);
-      const job = parts.store.createJob({ jobId, accountId, name, sourceKind: "dingtalk", sourceSpec: { links, excludeNodeIds: exclude }, agentIds, state: "queued", totalBytes: 0, fileCount: 0, ctx, now: t });
+      const job = parts.store.createJob({ jobId, accountId, name, sourceKind: "dingtalk", sourceSpec: { links, excludeNodeIds: exclude }, agentIds, state: "queued", totalBytes: 0, fileCount: 0, ctx, now: t, kbId: target ?? null });
       parts.worker.notify();
       return this.view(job, parts.store);
     }
@@ -163,7 +166,7 @@ export class KbCreateService {
     const spool = jobSpoolDir(this.options.dataRoot, accountId, jobId);
     try {
       for (const file of files) if (file.size === 0) writeSpoolChunk(spool, file.relPath, 0, new Uint8Array());
-      const job = parts.store.createJob({ jobId, accountId, name, sourceKind: "upload", sourceSpec: { kind: "upload" }, agentIds, state: "awaiting_upload", totalBytes: total, fileCount: files.length, ctx, now: t });
+      const job = parts.store.createJob({ jobId, accountId, name, sourceKind: "upload", sourceSpec: { kind: "upload" }, agentIds, state: "awaiting_upload", totalBytes: total, fileCount: files.length, ctx, now: t, kbId: target ?? null });
       parts.store.addFiles(jobId, accountId, files.map(file => ({ ...file, received: 0 })));
       return this.view(job, parts.store);
     } catch (error) { removeTree(spool); throw error; }
@@ -217,7 +220,15 @@ export class KbCreateService {
     const { job, parts } = this.job(accountId, jobId);
     if (job.state !== "failed") throw new ApiError(409, "invalid_state");
     this.guardActive(parts.store, accountId, jobId);
-    parts.store.update(jobId, { state: "queued", errorCode: null, errorPhase: null, stalled: false }, this.now());
+    if (job.sourceKind === "dingtalk" && job.errorCode === "nothing_to_import" && job.ctx.plan === undefined && parts.store.files(jobId).length === 0) {
+      delete job.ctx.collected;
+      delete job.ctx.pendingSources;
+      delete job.ctx.collectSkipped;
+      job.ctx.skipped = [];
+      job.progress.collect = [0, 0];
+      parts.store.clearPendingSources(accountId, jobId);
+    }
+    parts.store.update(jobId, { state: "queued", errorCode: null, errorPhase: null, stalled: false, ctx: job.ctx, progress: job.progress }, this.now());
     parts.worker.notify();
     return this.view(parts.store.job(accountId, jobId)!, parts.store);
   }

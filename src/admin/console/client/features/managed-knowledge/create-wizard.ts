@@ -18,6 +18,8 @@ export interface WizardDeps {
   picked: Map<string, PickedFile>;
   onJob: (job: JobView) => void;
   onClosed: () => void;
+  /** Append mode: the picked documents go into this knowledge base instead of a new one. */
+  target?: { kbId: string; name: string };
 }
 export interface Wizard { drawer: Drawer; isBusy(): boolean; isDirty(): boolean; dispose(): void }
 
@@ -27,15 +29,18 @@ const CREATE_ERRORS: Record<string, string> = {
   job_active: "已有一个知识库正在创建，请等它完成后再新建。",
   insufficient_disk: "服务器磁盘空间不足，暂时无法接收这批文件。",
   limit_exceeded: "超过上限：总量 1 GiB、5000 个文件、单个文件 16 MiB。",
+  knowloom_not_found: "目标知识库不存在或已被删除，请刷新列表后重试。",
+  no_permission: "没有权限读取其中部分文档，请在钉钉里授权给当前账号后重试。",
+  revoke_conflict: "知识库正被其他操作修改，旧版本未能撤销，请稍后重试。",
 };
 
 /** The 新建知识库 drawer: choose a source, name it (and optionally pick Agents), then watch the progress view. */
 export function openCreateWizard(deps: WizardDeps): Wizard {
-  const { ctx } = deps;
+  const { ctx, target } = deps;
   let disposed = false, epoch = 0, tab: "dingtalk" | "upload" = "dingtalk", step = 0, creating = false;
   let linkText = "", roots: PreviewRoot[] | null = null, excluded = new Set<string>(), previewing = false, previewError = "", loginHost: HTMLElement | null = null, loginPanel: PluginAuthPanel | null = null;
   let items: Item[] = [], addError = "";
-  let name = "", nameTouched = false, nameError = "", createError = "";
+  let name = target?.name ?? "", nameTouched = false, nameError = "", createError = "";
   let agents: Agent[] | null = null, agentsFailed = false;
   const chosen = new Set<string>();
   let handle: ProgressHandle | null = null;
@@ -43,7 +48,7 @@ export function openCreateWizard(deps: WizardDeps): Wizard {
   const guarded = () => { const scope = epoch; return () => { ctx.guard(); if (!live() || scope !== epoch) throw new DOMException("Stale wizard scope", "AbortError"); }; };
 
   const panel: Drawer = drawer({
-    title: "新建知识库", width: 560,
+    title: target === undefined ? "新建知识库" : "追加文档到「" + target.name + "」", width: 560,
     confirmClose: async () => {
       if (handle) {
         if (!handle.isBusy()) return true;
@@ -54,7 +59,7 @@ export function openCreateWizard(deps: WizardDeps): Wizard {
     },
     onClose: () => { if (!disposed) { disposed = true; epoch++; teardown(); deps.onClosed(); } },
   });
-  const steps = stepper(["选择来源", "名称与关联"]);
+  const steps = stepper(target === undefined ? ["选择来源", "名称与关联"] : ["选择来源"]);
   const body = panel.body, footer = panel.footer;
   const dirty = () => handle === null && (linkText.trim() !== "" || items.length > 0 || roots !== null || (nameTouched && name.trim() !== ""));
   function teardown() { handle?.dispose(); handle = null; loginPanel?.dispose(); loginPanel = null; loginHost = null; }
@@ -225,8 +230,13 @@ export function openCreateWizard(deps: WizardDeps): Wizard {
     footer.replaceChildren();
     if (handle) return;
     if (step === 0) {
-      const next = button("下一步", () => { if (sourceReady()) { if (!nameTouched && tab === "dingtalk") name = dingtalkDefaultName(roots ?? []); step = 1; render(); void loadAgents(); } }, "button primary");
-      next.disabled = !sourceReady();
+      const next = button(target === undefined ? "下一步" : creating ? "追加中…" : "追加", () => {
+        if (!sourceReady()) return;
+        if (target !== undefined) { void submit(); return; }
+        if (!nameTouched && tab === "dingtalk") name = dingtalkDefaultName(roots ?? []);
+        step = 1; render(); void loadAgents();
+      }, "button primary");
+      next.disabled = !sourceReady() || creating;
       footer.append(button("取消", () => { void panel.close(); }), next);
     } else {
       const create = button(creating ? "创建中…" : "创建", () => { void submit(); }, "button primary"); create.disabled = creating;
@@ -277,13 +287,13 @@ export function openCreateWizard(deps: WizardDeps): Wizard {
     const sendable = items.filter(i => i.problem === null);
     const source = tab === "dingtalk" ? { kind: "dingtalk", links: links(), excludeNodeIds: [...excluded] } : { kind: "upload", files: sendable.map(i => ({ relPath: i.relPath, size: i.size })) };
     try {
-      const job = parseJob(await ctx.request(JOBS, { method: "POST", body: { name: trimmed, source, agentIds: [...chosen] } })); ok();
+      const job = parseJob(await ctx.request(JOBS, { method: "POST", body: { name: trimmed, source, agentIds: [...chosen], ...(target === undefined ? {} : { targetKbId: target.kbId }) } })); ok();
       creating = false;
       if (!job) { createError = "服务返回格式异常，请到列表里确认是否已创建。"; render(); return; }
       if (tab === "upload") for (const item of sendable) deps.picked.set(pickedKey(item.relPath, item.size), item);
       deps.onJob(job);
       body.replaceChildren(); footer.replaceChildren();
-      const heading = panel.root.querySelector("h2"); if (heading) heading.textContent = "创建进度";
+      const heading = panel.root.querySelector("h2"); if (heading) heading.textContent = target === undefined ? "创建进度" : "追加进度";
       handle = mountProgress({ ctx, body, footer, visible: deps.visible, pollMs: deps.pollMs, picked: deps.picked, onJob: deps.onJob, close: () => { void panel.close(); } }, job);
     } catch (error) {
       try { ok(); } catch { return; }
