@@ -194,7 +194,7 @@ test("schema v3 candidates migrate with safe metadata defaults", () => {
 
   const workspace = WorkspaceStore.open({ workspacesDir, workspaceId, installationId });
   try {
-    expect(workspace.identity().schemaVersion).toBe(28); // current workspace version (Codex fix D1)
+    expect(workspace.identity().schemaVersion).toBe(29); // current workspace version (Codex fix D1)
     expect(workspace.getDynamicCandidate("candidate-old")).toMatchObject({
       kind: "solution",
       sourceMessageIds: [],
@@ -235,7 +235,7 @@ test("S3b-1: human-sourced passive observer proposals become expiring observatio
       sourceMessageIds: [a!], learning: { sourceForgetEpoch: 0 }, createdAt: 10 })).toMatchObject({ outcome: "created", entry: { status: "pending" } });
     const audit = workspace.memory().audits().filter((event) => event.action === "create" && event.candidateId === one.candidateId);
     expect(audit).toEqual([expect.objectContaining({ outcome: "applied", reason: "activated_observation", detail: expect.objectContaining({ has_claimed_by: true, verified: null }) })]);
-    expect(workspace.identity().schemaVersion).toBe(28);
+    expect(workspace.identity().schemaVersion).toBe(29);
   } finally {
     workspace.close();
   }

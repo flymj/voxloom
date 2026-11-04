@@ -14,12 +14,14 @@ import {
   tombstoneKey,
   type TombstoneKey,
 } from "./memory-tombstones.ts";
+import { scanForSecrets } from "../../node_modules/@aerie/agent-core/src/memory-port/secret-scan.ts";
 import { tokenize } from "./tokenizer.ts";
 import { enqueueMemoryCommand } from "./memory-outbox.ts";
 import { MemoryDigestStore } from "./memory-digest-store.ts";
 import {
   authorizeConfirm,
   storedSourceClass,
+  isSensitiveContent,
   unsupportedByBotOnlySources,
   type InstallationKind,
   type MemoryKind,
@@ -67,6 +69,20 @@ export function humanActor(actor: MemoryActor): MemoryActor & { role: "operator"
 /** Host-generated outcome rows are written, revised and retired by this actor only. */
 export const HOST_OUTCOME_ACTOR: MemoryActor = { actorId: null, role: "host", via: "host" };
 export const HOST_OUTCOME_ORIGIN = "host_outcome";
+/** P1-1: facts extracted by the cheap model after a personal run; written only into personal stores, activated without human source rows. */
+export const EXTRACTOR_ORIGIN = "extractor";
+
+export type FactType = "fact" | "preference" | "procedure" | "episode" | "decision";
+
+/** P1-5: names of credential shapes found in the text (never the matches); empty = clean. */
+export function secretRules(title: string, content: string): string[] {
+  return [...new Set(scanForSecrets(`${title}\n${content}`).map(finding => finding.rule))];
+}
+
+/** Digest of a statement after normalization, the identity of an atomic fact. */
+export function statementDigest(statement: string): string {
+  return memoryDigest(normalizeMemoryText(statement));
+}
 
 export type LifecycleAction = "retire" | "supersede" | "restore" | "edit" | "forget";
 
@@ -93,6 +109,17 @@ export interface MemoryEntry extends DynamicKnowledgeCandidate {
   claimedBy: string | null;
   /** `multi_source`: at least two distinct human inbound actors support the entry. */
   verified: "multi_source" | null;
+  /** P1-1 atomic fact type; null for rows written before workspace 29. */
+  factType: FactType | null;
+  subject: string | null;
+  validFrom: number | null;
+  validUntil: number | null;
+  confidence: number | null;
+  /** P1-5: matched the sensitive lexicon in a personal store; injected only into the owner's own runs. */
+  sensitive: boolean;
+  useCount: number;
+  lastUsedAt: number | null;
+  statementDigest: string | null;
 }
 
 export interface SourceRef {
@@ -108,7 +135,7 @@ export class MemoryLifecycleError extends Error {
     readonly code:
       | "not_found" | "forbidden" | "revision_conflict" | "expired" | "invalid_state"
       | "transcript_requires_edit" | "needs_operator" | "forgotten_cannot_restore"
-      | "tombstoned" | "invalid_input" | "needs_steward" | "profile_requires_steward" | "retrieval_only",
+      | "tombstoned" | "invalid_input" | "secret_detected" | "needs_steward" | "profile_requires_steward" | "retrieval_only",
     message: string,
     readonly audit?: { action: string; candidateId: string; actor: MemoryActor },
   ) {
@@ -203,6 +230,12 @@ export interface CreateMemoryInput {
   autoSediment?: string;
   /** Explicit restore of a tombstoned body (human origins only). */
   restore?: boolean;
+  /** P1-1 atomic fact metadata (personal line). */
+  factType?: FactType;
+  subject?: string | null;
+  validUntil?: number | null;
+  confidence?: number | null;
+  statementDigest?: string | null;
   createdAt: number;
 }
 
@@ -213,7 +246,7 @@ export type CreateMemoryResult =
   | {
       outcome: "suppressed";
       reason: "duplicate" | "tombstone" | "stale_forget_epoch" | "unknown_forget_epoch" | "excluded_source" | "scope_rejected" | "replayed"
-        | "unsupported_source";
+        | "unsupported_source" | "secret_detected";
     };
 
 export interface ForgetReport {
@@ -297,6 +330,15 @@ export interface CandidateRow {
   activated_at: number | null;
   claimed_by?: string | null;
   verified?: "multi_source" | null;
+  fact_type?: FactType | null;
+  subject?: string | null;
+  valid_from?: number | null;
+  valid_until?: number | null;
+  confidence?: number | null;
+  sensitive?: number;
+  use_count?: number;
+  last_used_at?: number | null;
+  statement_digest?: string | null;
 }
 
 interface MessageRow {
@@ -361,6 +403,15 @@ export function entryFromRow(row: CandidateRow): MemoryEntry {
     sourceRefs: JSON.parse(row.source_refs_json) as SourceRef[],
     claimedBy: row.claimed_by ?? null,
     verified: row.verified ?? null,
+    factType: row.fact_type ?? null,
+    subject: row.subject ?? null,
+    validFrom: row.valid_from ?? null,
+    validUntil: row.valid_until ?? null,
+    confidence: row.confidence ?? null,
+    sensitive: (row.sensitive ?? 0) === 1,
+    useCount: row.use_count ?? 0,
+    lastUsedAt: row.last_used_at ?? null,
+    statementDigest: row.statement_digest ?? null,
   };
 }
 
@@ -858,6 +909,17 @@ export class MemoryLifecycleService {
     return this.#db.transaction((): CreateMemoryResult => {
       const kind = input.kind ?? "solution";
       const scope = input.scope ?? "group";
+      // P1-5: a credential never enters memory, whatever the origin. The audit names rules only, never text.
+      const secrets = secretRules(title, content);
+      if (secrets.length > 0) {
+        this.#audit("create", "rejected", { reason: "secret_detected", detail: { origin: input.origin, rules: secrets } });
+        return { outcome: "suppressed", reason: "secret_detected" };
+      }
+      // P1-1: extracted facts exist only in personal stores (the group line keeps its structure).
+      if (input.origin === EXTRACTOR_ORIGIN && !this.#personal()) {
+        this.#audit("create", "rejected", { reason: "scope_rejected", detail: { origin: input.origin, kind, scope } });
+        return { outcome: "suppressed", reason: "scope_rejected" };
+      }
       if (scope !== "group" || (kind === "preference" && (input.installationKind ?? "group") === "group")) {
         // Groups never store member rows or preferences (a group-level
         // preference is a convention). A direct installation keeps its
@@ -917,7 +979,7 @@ export class MemoryLifecycleService {
       // An automatic observation must carry human inbound provenance unless it
       // is a Dream entry (validated against host handles) or an operator write.
       const wantsActivation = input.activate;
-      const activate = wantsActivation?.tier === "observation" && input.origin !== "dream" && input.origin !== HOST_OUTCOME_ORIGIN && humanActors.length === 0
+      const activate = wantsActivation?.tier === "observation" && input.origin !== "dream" && input.origin !== HOST_OUTCOME_ORIGIN && input.origin !== EXTRACTOR_ORIGIN && humanActors.length === 0
         ? undefined : wantsActivation;
       const claimedBy = humanActors[0] ?? null;
       const verified = humanActors.length >= 2 ? "multi_source" : null;
@@ -933,8 +995,9 @@ export class MemoryLifecycleService {
           candidate_id,short_code,source_runtime_run_id,kind,source_message_ids_json,title,content,content_digest,
           title_digest,content_form,status,tier,use,scope,subject_actor_id,origin,proposer_actor_id,
           confirmed_by_actor_id,confirmed_via,created_by_agent_id,restored_from,source_refs_json,expires_at,revision,
-          created_at,updated_at,activated_at,claimed_by,verified,norm_digest)
-        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,'group',NULL,?,?,?,?,?,?,?,?,1,?,?,?,?,?,?)`)
+          created_at,updated_at,activated_at,claimed_by,verified,norm_digest,
+          fact_type,subject,valid_from,valid_until,confidence,sensitive,statement_digest)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,'group',NULL,?,?,?,?,?,?,?,?,1,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
         .run(candidateId, this.#shortCode(this.#db), input.sourceRuntimeRunId, kind,
           JSON.stringify(refs.map(ref => ref.message_id)), title, content, rawDigest(content), memoryDigest(title),
           input.contentForm ?? "summary", status, activate?.tier ?? null,
@@ -942,7 +1005,9 @@ export class MemoryLifecycleService {
           activate?.tier === "confirmed" ? activate.use ?? "retrieval" : "retrieval", input.origin,
           input.proposerActorId ?? null, confirmer?.actorId ?? null, confirmer?.via ?? null,
           input.createdByAgentId ?? null, restoredFrom, JSON.stringify(refs), expiresAt,
-          input.createdAt, input.createdAt, activate === undefined ? null : input.createdAt, claimedBy, verified, memoryDigest(content));
+          input.createdAt, input.createdAt, activate === undefined ? null : input.createdAt, claimedBy, verified, memoryDigest(content),
+          input.factType ?? null, input.subject ?? null, input.factType === undefined ? null : input.createdAt, input.validUntil ?? null,
+          input.confidence ?? null, this.#sensitiveFlag(input.origin, title, content) ? 1 : 0, input.statementDigest ?? null);
       if (activate !== undefined) this.#insertTerms(candidateId, title, content);
       if (confirmer !== null) this.#freezeConfirmerRole(candidateId, confirmer);
       this.#audit("create", "applied", {
@@ -1031,17 +1096,18 @@ export class MemoryLifecycleService {
 
   /** Console/CLI edit of a pending draft (operator authority, unchanged behavior). */
   editPending(candidateId: string, expectedRevision: number, title: string, content: string, actor: MemoryActor, now = this.#now()): MemoryEntry {
-    return this.#db.transaction(() => {
+    return this.#audited(() => this.#db.transaction(() => {
       const row = this.#row(candidateId);
       if (row.status !== "pending" || row.revision !== expectedRevision) {
         throw new MemoryLifecycleError("revision_conflict", `dynamic candidate ${candidateId} revision conflict`);
       }
+      this.#refuseSecrets("edit_pending", candidateId, title, content, actor);
       this.#db.query(`UPDATE dynamic_candidates SET title=?,content=?,content_digest=?,title_digest=?,content_form='summary',
-          norm_digest=?,revision=revision+1,updated_at=? WHERE candidate_id=?`)
-        .run(title, content, rawDigest(content), memoryDigest(title), memoryDigest(content), now, candidateId);
+          norm_digest=?,sensitive=?,revision=revision+1,updated_at=? WHERE candidate_id=?`)
+        .run(title, content, rawDigest(content), memoryDigest(title), memoryDigest(content), this.#sensitiveFlag(row.origin, title, content) ? 1 : 0, now, candidateId);
       this.#audit("edit_pending", "applied", { candidateId, actor });
       return this.get(candidateId)!;
-    }).immediate();
+    }).immediate());
   }
 
   #authorize(action: LifecycleAction, row: CandidateRow, actor: MemoryActor): void {
@@ -1158,6 +1224,7 @@ export class MemoryLifecycleService {
         throw new MemoryLifecycleError("invalid_input", "replacement is invalid");
       }
       const host = actor.role === "host";
+      if (!host) this.#refuseSecrets("supersede", oldCandidateId, title, content, actor);
       const verdict = host ? { verdict: "clear" as const } : this.#tombstoneVerdict(tombstoneKey(title, content), "operator", old.scope, old.subject_actor_id);
       if (verdict.verdict === "needs_restore" && replacement.restore !== true) {
         throw new MemoryLifecycleError("tombstoned", "replacement matches withdrawn content; pass restore explicitly");
@@ -1214,12 +1281,13 @@ export class MemoryLifecycleService {
       if (nextTitle === "" || nextTitle.length > 120 || nextContent === "" || nextContent.length > 64_000) {
         throw new MemoryLifecycleError("invalid_input", "edited entry is invalid");
       }
+      this.#refuseSecrets("edit", candidateId, nextTitle, nextContent, actor);
       // The old body gets an edited tombstone in the same transaction, so a
       // later Dream that reproduces it is dropped.
       this.#writeTombstone(row, "edited", actor);
       this.#db.query(`UPDATE dynamic_candidates SET title=?,content=?,content_digest=?,title_digest=?,content_form='summary',
-          norm_digest=?,revision=revision+1,content_revised_at=?,updated_at=? WHERE candidate_id=?`)
-        .run(nextTitle, nextContent, rawDigest(nextContent), memoryDigest(nextTitle), memoryDigest(nextContent), now, now, candidateId);
+          norm_digest=?,sensitive=?,statement_digest=NULL,revision=revision+1,content_revised_at=?,updated_at=? WHERE candidate_id=?`)
+        .run(nextTitle, nextContent, rawDigest(nextContent), memoryDigest(nextTitle), memoryDigest(nextContent), this.#sensitiveFlag(row.origin, nextTitle, nextContent) ? 1 : 0, now, now, candidateId);
       this.#insertTerms(candidateId, nextTitle, nextContent);
       this.#audit("edit", "applied", { candidateId, actor });
       return this.get(candidateId)!;
@@ -1642,6 +1710,25 @@ export class MemoryLifecycleService {
       this.#db.query("DELETE FROM observer_passes WHERE updated_at<=?").run(cutoff);
       return { expired: rows.length, summariesCleared: Number(journal.changes) + Number(chunks.changes) };
     }).immediate();
+  }
+
+  /** P1-5: in a personal store, content matching the sensitive lexicon is stored (not refused) with sensitive=1. Outcome rows are exempt. */
+  #sensitiveFlag(origin: string, title: string, content: string): boolean {
+    return this.#personal() && origin !== HOST_OUTCOME_ORIGIN && isSensitiveContent(`${title}\n${content}`);
+  }
+
+  /** Throws `secret_detected` (audited with rule names only) when an edited or replacement body looks like a credential. */
+  #refuseSecrets(action: string, candidateId: string, title: string, content: string, actor: MemoryActor): void {
+    if (secretRules(title, content).length === 0) return;
+    // #audited writes the rejection (reason only, never text) after the transaction rolls back.
+    throw new MemoryLifecycleError("secret_detected", "secret_detected", { action, candidateId, actor });
+  }
+
+  /** P1-1: the live (active or pending) entry carrying this statement digest, if any. */
+  findByStatementDigest(digest: string): MemoryEntry | null {
+    const row = this.#db.query("SELECT * FROM dynamic_candidates WHERE statement_digest=? AND status IN ('active','pending') ORDER BY created_at LIMIT 1")
+      .get(digest) as CandidateRow | null;
+    return row === null ? null : entryFromRow(row);
   }
 
   /** Fills `norm_digest` for rows written before the column existed (or by paths that do not set it); a no-op once all are set. */

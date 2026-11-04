@@ -475,14 +475,20 @@ export function planForegroundMemory(input: {
   outcomes?: readonly MemoryEntry[];
   senderId: string;
   now: number;
+  /**
+   * P1-5: sensitive personal entries are injected only when the caller is the owner's own private run (direct chat or Workbench).
+   * Absent or false drops them from every channel.
+   */
+  allowSensitive?: boolean;
 }): ForegroundMemoryPlan {
-  const profile = selectProfileEntries(input.entries, input.now);
+  const allowed = (entry: MemoryEntry) => input.allowSensitive === true || !entry.sensitive;
+  const profile = selectProfileEntries(input.entries.filter(allowed), input.now);
   const selection: MemorySelectionItem[] = [
     ...profile.entries.map(entry => ({ candidateId: entry.candidateId, revision: entry.revision, contentDigest: entry.contentDigest, channel: "profile" as const })),
     // Outcome entries have their own channel (MEMORY_OUTCOMES); drop them here so they never render twice.
-    ...input.retrieval.filter(entry => entry.kind !== "outcome" && isVisible(entry, input.now))
+    ...input.retrieval.filter(entry => entry.kind !== "outcome" && allowed(entry) && isVisible(entry, input.now))
       .map(entry => ({ candidateId: entry.candidateId, revision: entry.revision, contentDigest: entry.contentDigest, channel: "retrieval" as const })),
-    ...(input.outcomes ?? []).filter(entry => isVisible(entry, input.now))
+    ...(input.outcomes ?? []).filter(entry => allowed(entry) && isVisible(entry, input.now))
       .map(entry => ({ candidateId: entry.candidateId, revision: entry.revision, contentDigest: entry.contentDigest, channel: "outcome" as const })),
   ];
   return { selection, profileTruncated: profile.truncated, senderId: input.senderId };

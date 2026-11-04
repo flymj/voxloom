@@ -92,6 +92,8 @@ import { collectPlatformHealth, type PersonalHealthPort } from "./platform-healt
 import { logDroppedRepositoryBindings } from "./repository-bindings-notice.ts";
 import { createSchedulesPort } from "../accounts/personal-tools/schedule-views.ts";
 import { PersonalScheduleHost } from "../accounts/personal-tools/schedule-host.ts";
+import type { FactExtractorPort } from "../knowledge/fact-extractor.ts";
+import { PLATFORM_DEFAULT_MODEL_ID } from "../config/managed-model-selection.ts";
 import { loadTenantAgentDefinition, resolveAgentRuntimeModel, resolveDispatchModel } from "../accounts/personal-tools/agent-run.ts";
 import { resolveAdmissionTeam, type TeamAdmissionDeps } from "../accounts/personal-tools/team-admission.ts";
 import { migrateLegacyChannelTaskUsers, readSettings, writeSettings } from "../config/settings.ts";
@@ -713,6 +715,14 @@ export async function startAdminConsole(options: {
   };
   // Concurrent callers (config dispatch, personal tasks) must share one start: the host is a singleton.
   const ensureRuntime = (): Promise<RuntimeHost> => runtimeStart ??= startRuntime().catch((error) => { runtimeStart = null; throw error; });
+  const factExtractorPort: FactExtractorPort = {
+    complete: async input => await (await ensureRuntime()).completePrompt({
+      requestId: `memory-extract:${crypto.randomUUID()}`,
+      telemetry: { source: "unknown", correlationId: "memory-extract" },
+      modelId: resolveAgentRuntimeModel(options.paths, { agentId: "memory-extract", ...(input.ownerAccountId === "" ? {} : { ownerAccountId: input.ownerAccountId }) }, input.modelId ?? PLATFORM_DEFAULT_MODEL_ID),
+      systemPrompt: input.system, message: input.user, signal: input.signal,
+    }),
+  };
   const closeRuntime = async (): Promise<void> => {
     await runtimeStart?.catch(() => undefined);
     if (opsWorker !== null) await opsWorker.stop();
@@ -987,6 +997,13 @@ export async function startAdminConsole(options: {
         },
       };
       personalService = new PersonalToolsService({
+        // P1-1: atomic fact extraction runs on the Agent's memory model through the in-process Runtime (no tools, no session).
+        factExtractor: factExtractorPort,
+        memoryModelFor: (ownerAccountId, agentId) => {
+          const definition = loadTenantAgentDefinition(options.paths, { ownerAccountId, agentId, revision: 0 });
+          const configured = definition === null ? null : definition.memoryModelId ?? definition.modelId;
+          return configured === null ? null : resolveAgentRuntimeModel(options.paths, { ownerAccountId, agentId }, configured);
+        },
         isWorkbenchShareLive: (request, delegation) => {
           if (request.source.conversationId.startsWith("roomtask:")) return workbenchRooms.liveDelegation(request, delegation);
           if (delegation.requester.subjectKind !== "account") return false;

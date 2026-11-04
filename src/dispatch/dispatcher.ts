@@ -68,6 +68,7 @@ import {
   type KnowledgeContextPort,
 } from "../knowledge/context.ts";
 import { DynamicKnowledgeService } from "../knowledge/dynamic-service.ts";
+import { extractFacts, recordExtractedFacts, type FactExtractorPort } from "../knowledge/fact-extractor.ts";
 import { handleMemoryCommand, memberSettingsInstruction } from "../knowledge/memory-commands.ts";
 import { migrateDirectInstallationMemory, personalMemoryMarker, repairDirectInstallationMemory, type PersonalMemoryKey } from "../knowledge/personal-memory.ts";
 import {
@@ -328,6 +329,8 @@ export interface DispatcherDependencies {
   knownSecrets?: () => readonly string[];
   workbench?: WorkbenchCollaboration;
   maxConcurrentInbox?: number | (() => number);
+  /** P1-1: cheap-model completion for atomic fact extraction after a completed personal (direct chat) run; absent = transcript episode fallback. */
+  factExtractor?: FactExtractorPort;
   admitInbox?: (inboxId: string) => boolean;
   onRuntimeStarted?: (inboxId: string, started: { runtimeSessionId: string; runtimeRunId: string }) => Promise<void>;
   /** Where messages for `private_task` installations go; absent means such installations answer "unavailable". */
@@ -465,6 +468,7 @@ export class Dispatcher {
   readonly #onRuntimeStarted: DispatcherDependencies["onRuntimeStarted"];
   readonly #privateTaskIntake: DispatcherDependencies["privateTaskIntake"];
   readonly #personalMemory: DispatcherDependencies["personalMemory"];
+  readonly #factExtractor: FactExtractorPort | null;
   readonly #localExecutionDisabled: boolean;
   readonly #paths: VoxLoomPaths | undefined;
   /** Resolves the platform-default sentinel at the point a channel run actually dispatches. */
@@ -510,6 +514,7 @@ export class Dispatcher {
     this.#onRuntimeStarted = dependencies.onRuntimeStarted;
     this.#privateTaskIntake = dependencies.privateTaskIntake;
     this.#personalMemory = dependencies.personalMemory;
+    this.#factExtractor = dependencies.factExtractor ?? null;
     this.#localExecutionDisabled = dependencies.localExecutionDisabled === true;
     this.#paths = dependencies.paths;
     this.#webAccessDefault = dependencies.webAccessDefault;
@@ -1626,6 +1631,8 @@ export class Dispatcher {
                 outcomes: featureEnabled("outcome-memory") ? new OutcomeMemory(memoryStore).activeFailures(now) : [],
                 senderId: event.senderId,
                 now,
+                // Direct chat with the owner's personal store: the only dispatcher path that may inject sensitive entries.
+                allowSensitive: personalStore !== undefined,
               }))
               : null,
           };
@@ -1944,17 +1951,16 @@ export class Dispatcher {
       }
       this.#echoWorkbenchPeer(event, agent, outboundBody(run).text, now, answerPolicy);
       let candidate = null;
-      if (memoryStore !== undefined && dynamic !== null && run.status === "completed") {
+      const observeTurn = (factType?: "episode") => {
         const signalKind = knowledgeSignalKind(event.text);
-        const questionMessageId = memoryStore.inboundMessageId(inbox.inboxId);
-        candidate = dynamic.observeCompletedTurn({
+        const questionMessageId = memoryStore?.inboundMessageId(inbox.inboxId) ?? null;
+        return dynamic!.observeCompletedTurn({
           sourceRuntimeRunId: run.runtimeRunId,
           question: event.text,
           answer: run.resultText,
           ...(signalKind === null ? {} : { kind: signalKind }),
           // The lifecycle drops X(current) and stale/unknown assistant IDs.
-          sourceMessageIds: memoryStore
-            .listRecentConversationMessages(12)
+          sourceMessageIds: (memoryStore?.listRecentConversationMessages(12) ?? [])
             .map((message) => message.messageId),
           // L7: the lineage epoch of the Run that produced this answer.
           sourceForgetEpoch: answerEpoch,
@@ -1962,7 +1968,32 @@ export class Dispatcher {
           proposerActorId: event.senderId,
           createdByAgentId: agent.agentId,
           createdAt: now,
+          ...(factType === undefined ? {} : { factType }),
         });
+      };
+      if (memoryStore !== undefined && dynamic !== null && run.status === "completed") {
+        if (personalStore !== undefined && this.#factExtractor !== null) {
+          // P1-1: extraction is a model call and runs detached; the reply is not delayed. Failure falls back to the transcript episode.
+          const extractor = this.#factExtractor;
+          const learnEpoch = answerEpoch;
+          void (async () => {
+            try {
+              const facts = await extractFacts({
+                question: event.text, answer: run.resultText, port: extractor,
+                modelId: agent.memoryModelId ?? this.#agentModelId(agent), ownerAccountId: personalScope?.accountId ?? "",
+              });
+              const recorded = recordExtractedFacts(personalStore.memory(), facts, {
+                sourceRuntimeRunId: run.runtimeRunId, sourceForgetEpoch: learnEpoch, createdByAgentId: agent.agentId, now: Date.now(),
+              });
+              trace.step("memory.extract.recorded", "个人记忆已提取事实", { ...recorded });
+            } catch (error) {
+              trace.step("memory.extract.failed", "事实提取失败，改记为本轮摘录", { code: traceFailure(error).code }, "warn");
+              try { observeTurn("episode"); } catch { /* best effort */ }
+            }
+          })();
+        } else {
+          candidate = observeTurn(personalStore === undefined ? undefined : "episode");
+        }
       }
       // M5: the appended confirmation prompt is an immediate-mode prompt; the
       // pending entry itself is created in every mode.

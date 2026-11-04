@@ -5,6 +5,7 @@ import type {
 import {
   MemoryLifecycleError,
   type CreateMemoryResult,
+  type FactType,
   type MemoryActor,
   type MemoryEntry,
 } from "./memory-lifecycle.ts";
@@ -39,6 +40,8 @@ export interface DynamicProposalInput {
   questionMessageId?: string;
   proposerActorId?: string | null;
   createdByAgentId?: string | null;
+  /** P1-1: the fallback transcript chunk of a personal run is stored as an `episode`. */
+  factType?: FactType;
 }
 
 export interface ExtractedDynamicProposalInput {
@@ -101,6 +104,7 @@ const CONFIRM_ERRORS: Partial<Record<MemoryLifecycleError["code"], string>> = {
   forbidden: "你没有权限处理这条记忆。",
   tombstoned: "这段内容之前已被撤下或拒绝，不能直接确认。",
   revision_conflict: "该条目已处理或不存在",
+  secret_detected: "内容像是密钥或令牌，未保存。",
 };
 
 /**
@@ -164,6 +168,7 @@ export class DynamicKnowledgeService {
       content,
       proposerActorId: input.proposerActorId ?? null,
       createdByAgentId: input.createdByAgentId ?? null,
+      ...(input.factType === undefined ? {} : { factType: input.factType }),
       learning: {
         sourceForgetEpoch: input.sourceForgetEpoch,
         requiredSourceMessageIds: input.questionMessageId === undefined ? [] : [input.questionMessageId],
@@ -364,7 +369,7 @@ export class DynamicKnowledgeService {
           handled: true,
           candidate: null,
           memoryRefs: [],
-          message: "这段对话之后发生过记忆遗忘，或内容已不可用，我没有整理它。",
+          message: result.reason === "secret_detected" ? "内容像是密钥或令牌，未保存。" : "这段对话之后发生过记忆遗忘，或内容已不可用，我没有整理它。",
         };
       }
       const candidate = result.entry;

@@ -24,7 +24,7 @@ const until = async (check: () => boolean) => { for (let i = 0; i < 400; i += 1)
 const FACT = "杭州的发布流水线用的是蓝绿部署";
 const ASK = "问题已经解决了，根因是缓存配置过期";
 
-async function world(withMemory: boolean) {
+async function world(withMemory: boolean, extra: Record<string, unknown> = {}) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "personal-memory-wiring-")));
   cleanups.push(() => removeBuiltinFixture(root));
   const paths = resolvePaths(root);
@@ -40,6 +40,7 @@ async function world(withMemory: boolean) {
   const service = new PersonalToolsService({
     platformRoot: root, isUserEnabled: () => true,
     ...(withMemory ? { personalMemory: manager } : {}),
+    ...extra,
     resolveAgent: () => ({ revision: 1, catalogRevision: 1, actionIds: ["dws.doc.search"] }),
     execution: {
       paths, loadAgent: (_p, ref) => registry.getAgent(ref.agentId),
@@ -222,4 +223,64 @@ test("memory goes into suffix instructionBlocks; the original instructions stay 
   expect(blocks.slice(0, rest.length).map(block => block.name)).toEqual(rest.map(block => block.name));
   // No memory: the first run carries no memory blocks.
   expect((w.runs[0]!.instructionBlocks ?? []).some((block: { name: string }) => block.name.startsWith("memory_"))).toBe(false);
+});
+
+// ---- P1-1 / P1-5: atomic facts, sensitive entries ----
+import { planForegroundMemory } from "../src/knowledge/memory-profile.ts";
+import type { FactExtractorPort } from "../src/knowledge/fact-extractor.ts";
+
+const STATEMENT = "用户杭州的发布流水线使用蓝绿部署";
+const extractorReturning = (body: string | Error, seen: Array<Record<string, unknown>> = []): FactExtractorPort => ({
+  complete: async input => { seen.push(input as never); if (body instanceof Error) throw body; return body; },
+});
+
+test("with an extractor the facts are recorded with fact_type, the transcript chunk is not, and the next task injects the fact", async () => {
+  const seen: Array<Record<string, unknown>> = [];
+  const json = JSON.stringify({ facts: [{ type: "fact", statement: STATEMENT, subject: "发布", confidence: 0.9 }] });
+  const w = await world(true, { factExtractor: extractorReturning(json, seen), memoryModelFor: () => "fixture.model" });
+  const first = await w.ask(A, w.agent1, ASK);
+  const store = w.manager.open({ accountId: A, agentId: w.agent1.agentId });
+  await until(() => store.memory().list().length > 0);
+  const steps = await w.settle(first.request.requestId, A);
+  const entries = store.memory().list();
+  expect(entries).toHaveLength(1);
+  expect(entries[0]).toMatchObject({ origin: "extractor", factType: "fact", subject: "发布", confidence: 0.9, status: "active", tier: "observation", sensitive: false });
+  expect(seen[0]).toMatchObject({ modelId: "fixture.model", ownerAccountId: A });
+  expect(steps).toContain("memory.extract.recorded");
+  expect(steps).not.toContain(STATEMENT);
+
+  const second = await w.ask(A, w.agent1, "杭州的发布流水线用的什么部署方式？");
+  await w.settle(second.request.requestId, A);
+  expect(memoryBlock(w.runs[1]!)).toContain(STATEMENT);
+});
+
+test("an extractor that throws falls back to the transcript chunk as an episode and traces memory.extract.failed", async () => {
+  const w = await world(true, { factExtractor: extractorReturning(new Error("boom")) });
+  const first = await w.ask(A, w.agent1, ASK);
+  const store = w.manager.open({ accountId: A, agentId: w.agent1.agentId });
+  await until(() => store.memory().list().length > 0);
+  const steps = await w.settle(first.request.requestId, A);
+  expect(store.memory().list()[0]).toMatchObject({ factType: "episode", origin: "qa_accumulator" });
+  expect(steps).toContain("memory.extract.failed");
+});
+
+test("a sensitive fact is stored flagged and injected in the owner's own run, but dropped when allowSensitive is false", async () => {
+  const sensitive = "用户的家庭住址在杭州西湖区";
+  const json = JSON.stringify({ facts: [{ type: "fact", statement: sensitive, confidence: 0.8 }, { type: "fact", statement: "用户的 token=sk-abcdefghijklmnopqrstuvwx1234", confidence: 0.9 }] });
+  const w = await world(true, { factExtractor: extractorReturning(json) });
+  const first = await w.ask(A, w.agent1, ASK);
+  const store = w.manager.open({ accountId: A, agentId: w.agent1.agentId });
+  await until(() => store.memory().list().length > 0);
+  await w.settle(first.request.requestId, A);
+  const entries = store.memory().list();
+  expect(entries).toHaveLength(1);
+  expect(entries[0]).toMatchObject({ sensitive: true, status: "active" });
+  const now = Date.now();
+  const visible = store.memory().listVisible(now, ["active"]);
+  const dropped = planForegroundMemory({ entries: visible, retrieval: visible, senderId: A, now });
+  expect(dropped.selection).toHaveLength(0);
+  expect(planForegroundMemory({ entries: visible, retrieval: visible, senderId: A, now, allowSensitive: true }).selection.length).toBeGreaterThan(0);
+  const second = await w.ask(A, w.agent1, "我的家庭住址在杭州哪里？");
+  await w.settle(second.request.requestId, A);
+  expect(memoryBlock(w.runs[1]!) ?? "").toContain(sensitive);
 });
