@@ -174,7 +174,7 @@ export class RunOutcomeCollector {
     this.#observe(envelope.type, asRecord(envelope.data));
   }
 
-  observeTraceStep(step: { kind: string; detail?: Record<string, unknown> }): void {
+  observeTraceStep(step: { kind: string; detail?: Record<string, unknown> | undefined }): void {
     this.#observe(step.kind, asRecord(step.detail));
   }
 

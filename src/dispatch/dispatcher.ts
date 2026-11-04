@@ -81,6 +81,8 @@ import { resolveSourceEpoch, sourceEpochSources } from "../knowledge/source-epoc
 import { AnswerLaneEscalated, ForgetEpochChangedError } from "../runtime/runtime-host.ts";
 import { isVoxloomProductTurn } from "../runtime/product-turn.ts";
 import { featureEnabled } from "../config/features.ts";
+import { OutcomeMemory } from "../knowledge/outcome-memory.ts";
+import { RunOutcomeCollector } from "../knowledge/outcome-observer.ts";
 import { GROUP_SESSION_MAX_PARALLEL_RUNS, groupSessionMode } from "../config/group-session.ts";
 import {
   candidateConfirmationMessage,
@@ -1476,6 +1478,7 @@ export class Dispatcher {
       }
 
       let run = this.#registry.getRun(inbox.inboxId);
+      const outcomeCollector = new RunOutcomeCollector();
       let knowledgeInstruction: string | null = null;
       // M4: group-memory retrieval is searched on its own and frozen per
       // submission (MEMORY_RETRIEVAL); the knowledge section is static only.
@@ -1612,10 +1615,12 @@ export class Dispatcher {
             memberSettings: roomPrompt === null && workspace !== undefined && event.provider === "chat" && featureEnabled("group-memory") && personalStore === undefined
               ? memberSettingsInstruction(workspace, event.senderId)
               : null,
-            memory: roomPrompt === null && memoryStore !== undefined && event.provider !== "chat" && (personalStore !== undefined || featureEnabled("group-memory"))
+            memory: roomPrompt === null && memoryStore !== undefined && event.provider !== "chat" && (personalStore !== undefined || featureEnabled("group-memory") || featureEnabled("outcome-memory"))
               ? new ForegroundMemoryInjection(memoryStore.memoryInjections(), planForegroundMemory({
-                entries: memoryStore.memory().listVisible(now, ["active"]),
-                retrieval: memoryRetrievalIds.map((id) => memoryStore.memory().get(id)).filter((entry) => entry !== null),
+                // An installation store without group-memory keeps no profile/retrieval injection; only outcomes may flow.
+                entries: personalStore === undefined && !featureEnabled("group-memory") ? [] : memoryStore.memory().listVisible(now, ["active"]),
+                retrieval: personalStore === undefined && !featureEnabled("group-memory") ? [] : memoryRetrievalIds.map((id) => memoryStore.memory().get(id)).filter((entry) => entry !== null),
+                outcomes: featureEnabled("outcome-memory") ? new OutcomeMemory(memoryStore).activeFailures(now) : [],
                 senderId: event.senderId,
                 now,
               }))
@@ -1816,7 +1821,11 @@ export class Dispatcher {
               });
               const runOptions: RuntimeRunOptions = {
                   afterSequence: delivery.afterSequence,
-                  onEvent: (envelope) => { modelFailures.observe(String(envelope.type ?? ""), envelope.data); runTrace.runtimeEvent(envelope); },
+                  onEvent: (envelope) => {
+                    modelFailures.observe(String(envelope.type ?? ""), envelope.data);
+                    try { outcomeCollector.observeEvent({ type: String(envelope.type ?? ""), data: envelope.data as Record<string, unknown> }); } catch { /* observation never affects the run */ }
+                    runTrace.runtimeEvent(envelope);
+                  },
                   onContextManifest: (manifest) => runTrace.step("context.manifest", "上下文清单", { ...manifest, sessionWindow: { ...manifest.sessionWindow, messageIds: manifest.sessionWindow.messageIds.slice(0, 50) } }),
                   onContextManifestRecordFailed: (info) => runTrace.step("context.manifest.record_failed", "上下文清单记录失败", { code: info.code, inboxId: info.inboxId }),
                   onSessionDecision: (info) => runTrace.step("runtime.session", "会话决策", { decision: info.decision, reason: info.reason, ...(info.memoryChange === undefined ? {} : { memoryChange: info.memoryChange }), generation: info.generation, scope: scopeKind(sessionScopeId, installation.installationId), maxParallelRuns: info.maxParallelRuns }),
@@ -1872,6 +1881,20 @@ export class Dispatcher {
           run_id: result.runtimeRunId, outcome: result.status,
           ...(mcpBudget === null ? {} : { mcp: mcpBudget }),
         }, result.status === "completed" ? "info" : result.status === "failed" ? "error" : "warn");
+        if (featureEnabled("outcome-memory") && memoryStore !== undefined && event.provider !== "chat") {
+          // Outcomes are facts whatever the run's status; they are a reminder for later runs, never a gate.
+          try {
+            const recorded = new OutcomeMemory(memoryStore).record(outcomeCollector.drain(), {
+              sourceRuntimeRunId: result.runtimeRunId ?? inbox.inboxId,
+              sourceForgetEpoch: replayEpoch ?? memoryStore.memory().forgetEpoch(),
+              createdByAgentId: agent.agentId,
+              now: Date.now(),
+            });
+            runTrace.step("memory.outcomes.recorded", "结果记忆", recorded);
+          } catch (error) {
+            runTrace.step("memory.outcomes.failed", "结果记忆写入失败", { error: error instanceof Error ? error.message.slice(0, 200) : "unknown" }, "warn");
+          }
+        }
         if (agentWorkspaceScope !== null && agentWorkspaceScope.writeAllowed && this.#paths !== undefined) {
           // R12: the Runtime exposes no pre-effect command hook, so the git host whitelist is audited after the run.
           try {

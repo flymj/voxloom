@@ -473,7 +473,8 @@ export function planForegroundMemory(input: {
   const profile = selectProfileEntries(input.entries, input.now);
   const selection: MemorySelectionItem[] = [
     ...profile.entries.map(entry => ({ candidateId: entry.candidateId, revision: entry.revision, contentDigest: entry.contentDigest, channel: "profile" as const })),
-    ...input.retrieval.filter(entry => isVisible(entry, input.now))
+    // Outcome entries have their own channel (MEMORY_OUTCOMES); drop them here so they never render twice.
+    ...input.retrieval.filter(entry => entry.kind !== "outcome" && isVisible(entry, input.now))
       .map(entry => ({ candidateId: entry.candidateId, revision: entry.revision, contentDigest: entry.contentDigest, channel: "retrieval" as const })),
     ...(input.outcomes ?? []).filter(entry => isVisible(entry, input.now))
       .map(entry => ({ candidateId: entry.candidateId, revision: entry.revision, contentDigest: entry.contentDigest, channel: "outcome" as const })),

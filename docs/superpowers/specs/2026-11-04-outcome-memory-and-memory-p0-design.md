@@ -1,6 +1,6 @@
 # 结果记忆（outcome memory）与记忆 P0 接通设计
 
-日期：2026-11-04 · 状态：设计 + 实现中 · 基线：`92b7ca78` · 前序：`2026-11-04-agent-memory-diagnosis.md`（P0 切片）、`2026-10-18-unified-harness-memory-design-final.md` §5.3「失败观察口径」（本文给出口径）
+日期：2026-11-04 · 状态：实现中 → M1/M2a/M2b 已实现 · 基线：`92b7ca78` · 前序：`2026-11-04-agent-memory-diagnosis.md`（P0 切片）、`2026-10-18-unified-harness-memory-design-final.md` §5.3「失败观察口径」（本文给出口径）
 
 ## 0. 一句话
 

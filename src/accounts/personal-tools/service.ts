@@ -21,6 +21,8 @@ import { DynamicKnowledgeService } from "../../knowledge/dynamic-service.ts";
 import { knowledgeSignalKind } from "../../knowledge/conversation-observer.ts";
 import { isKnowledgeQuestion } from "../../knowledge/intent.ts";
 import { ForegroundMemoryInjection, planForegroundMemory } from "../../knowledge/memory-profile.ts";
+import { OutcomeMemory } from "../../knowledge/outcome-memory.ts";
+import { RunOutcomeCollector } from "../../knowledge/outcome-observer.ts";
 import { KnowledgeRetriever } from "../../knowledge/retriever.ts";
 import type { WorkspaceStore } from "../../workspaces/workspace-store.ts";
 import { tenantRegistryFile } from "../../chat/directory.ts";
@@ -307,8 +309,10 @@ const DELEGATED_WRITE_LIMIT = 4;
 const DELEGATED_HIGH_LIMIT = 2;
 interface Tracked {
   ingressContext: InstallationRunContext | null;
+  /** Host-observed tool/resource outcomes of this run (outcome memory). */
+  outcomes: RunOutcomeCollector;
   /** Personal memory of this private task (owner x agent store), when the feature is on and the store opened. */
-  personal?: { store: WorkspaceStore; accountId: string; agentId: string; question: string; seq: number; candidateIds: string[]; learned: boolean; sourceForgetEpoch: number };
+  personal?: { store: WorkspaceStore; accountId: string; agentId: string; question: string; seq: number; candidateIds: string[]; learned: boolean; recordedOutcomes?: boolean; sourceForgetEpoch: number };
   /** Executor mode: the executor chosen at start (dispatch, resume, status, cancel, await, release all use it). Null in-process. */
   target: ExecTarget | null;
   knowledge?: PersonalKnowledgeLease;
@@ -1010,6 +1014,8 @@ export class PersonalToolsService implements PersonalHttpService {
     const tracked = this.#tracked.get(ids.requestId);
     for (const step of steps) {
       tracked?.modelFailures.observe(step.kind, step.detail);
+      // The model's call step is observed too: it carries the arguments (host name, KB ref) the result packet lacks.
+      if (tracked && (step.kind.startsWith("tool.") || step.kind === "model.tool.request.completed")) { try { tracked.outcomes.observeTraceStep(step); } catch { /* observation never affects the run */ } }
       const code = step.detail?.reason;
       if (tracked && (step.kind === "run.failed" || step.kind === "run.partial") && typeof code === "string" && /^[a-z][a-z0-9_]{0,63}$/.test(code)) tracked.diagnosticReason = code;
     }
@@ -1164,6 +1170,7 @@ export class PersonalToolsService implements PersonalHttpService {
         ...(prepared===undefined?{}:{bindingId:prepared.bindingId,preparation:prepared.preparation}),
         signal:AbortSignal.any([context.signal,cancellation.signal]),deadlineAt:tracked.deadlineAt,
         runTag:tracked.runRef??tracked.requestId,runScope:source.runScope,authorize});
+      this.#observeCliOutcome(tracked, cli, argv, result);
       // Revocation also fences disclosure: a fast process can finish before the polling abort.
       if (!authorize()) {
         this.#note(tracked,"native_cli.finished",`群共享身份 ${cli} 执行结束后授权已失效，输出不再交付`,{cli,identity:"shared",principal_account_id:source.userId,status:"revoked",reason:"personal_shared_scope_required",elapsed_ms:Date.now()-started},"warn");
@@ -1224,6 +1231,7 @@ export class PersonalToolsService implements PersonalHttpService {
         const authorize = this.#workbenchCommandAuthorization(tracked, ctx.signal);
         const result = await this.#nativeCli!.execute({ ...(authorize === undefined ? {} : { authorize }), userId: principalAccountId(tracked.authority), cli, argv, ...(ctx.stdinBase64===undefined?{}:{stdinBase64:ctx.stdinBase64}),
           signal: ctx.signal, deadlineAt: tracked.deadlineAt, runTag: runRef, runScope: {runtimeClaim:tracked.claim,connection:tracked.connection} });
+        this.#observeCliOutcome(tracked, cli, argv, result);
         if(tracked.final!==null)this.#retryCleanup(tracked);
         if (authorize !== undefined && !authorize()) return this.#workbenchCommandRevoked();
         this.#note(tracked, "native_cli.finished", `${cli} 原生命令${result.status === "completed" ? "完成" : "未完成"}`, { cli, status: result.status, exit_code: result.returncode, reason: result.reason, elapsed_ms: Date.now() - started, stdout_bytes: Buffer.byteLength(result.stdout), stderr_bytes: Buffer.byteLength(result.stderr) }, result.status === "completed" ? "info" : "error");
@@ -2355,7 +2363,7 @@ export class PersonalToolsService implements PersonalHttpService {
       target: target === "required" ? null : target,
       authority, sharedPlugins: null, routes: new Map(), delegatedCalls: { total: 0, write: 0, high: 0 }, installationRef, requestId: request.requestId, correlationId, clientRequestId: `voxloom:${correlationId}`, claim, connection: {},
       maxWallSeconds: null, runtimeRunId: null, ref: null, hook: null, runRef: null, dispatching: null, bound: false, retired: false, final: null,
-      input: null, deadlineAt: null, waitingForInput: false, question: null, questionInteraction: null, result: null, finalBody: null, diagnosticReason: null, modelFailures: new ModelFailureTracker(), streamLost: false, finishing: null, replies: 0,
+      input: null, deadlineAt: null, waitingForInput: false, question: null, questionInteraction: null, result: null, finalBody: null, diagnosticReason: null, modelFailures: new ModelFailureTracker(), outcomes: new RunOutcomeCollector(), streamLost: false, finishing: null, replies: 0,
       rehearsalWrite: this.#rehearsal && this.#inProcess === null && verified,
       sessionKey: session?.key ?? null, privateRoute: null, self: null, latestRevision: null, groupSkillInstall: null, projector: new RunTraceProjector(this.#traceMasks),
       deadlineCapAt: options?.deadlineCapAt ?? null,
@@ -2531,7 +2539,8 @@ export class PersonalToolsService implements PersonalHttpService {
             .map(hit => memory.get(hit.segmentId)).filter(entry => entry !== null);
         } catch { retrieval = []; }
       }
-      const plan = planForegroundMemory({ entries: store.memory().listVisible(now, ["active"]), retrieval, senderId: userId, now });
+      const outcomes = featureEnabled("outcome-memory") ? new OutcomeMemory(store).activeFailures(now) : [];
+      const plan = planForegroundMemory({ entries: store.memory().listVisible(now, ["active"]), retrieval, outcomes, senderId: userId, now });
       const port = new ForegroundMemoryInjection(store.memoryInjections(), plan);
       const seq = port.freeze({ inboxId: request.requestId, runtimeSessionId: `personal:${request.requestId}`, sourceForgetEpoch });
       const rechecked = port.recheck(request.requestId, seq);
@@ -2539,6 +2548,7 @@ export class PersonalToolsService implements PersonalHttpService {
       this.#note(ids, "memory.personal.injected", "个人记忆已注入", {
         profile: plan.selection.filter(item => item.channel === "profile").length,
         retrieval: plan.selection.filter(item => item.channel === "retrieval").length,
+        outcomes: plan.selection.filter(item => item.channel === "outcome").length,
         truncated: plan.profileTruncated, injected: rechecked.candidateIds.length,
       });
       if (rechecked.sections.length === 0) return input;
@@ -2560,6 +2570,27 @@ export class PersonalToolsService implements PersonalHttpService {
     const personal = tracked.personal;
     if (personal === undefined || tracked.runtimeRunId === null || personal.candidateIds.length === 0) return;
     try { personal.store.memoryInjections().bind(tracked.requestId, personal.seq, personal.candidateIds, tracked.runtimeRunId); } catch { /* best effort */ }
+  }
+
+  /** A native CLI result the host itself saw is an outcome fact (design 2026-11-04 §1). */
+  #observeCliOutcome(tracked: Tracked, cli: string, argv: readonly string[], result: { status: string; returncode: number | null; stderr: string }): void {
+    try { tracked.outcomes.observeNativeCli({ cli, argv, status: result.status, returncode: result.returncode, stderr: result.stderr }); } catch { /* observation never affects the run */ }
+  }
+
+  /** Every terminal status records: a failed run's tool outcomes are still facts. Counts only in the trace. */
+  #recordPersonalOutcomes(tracked: Tracked): void {
+    const personal = tracked.personal;
+    if (personal === undefined || personal.recordedOutcomes === true || !featureEnabled("outcome-memory")) return;
+    personal.recordedOutcomes = true;
+    try {
+      const recorded = new OutcomeMemory(personal.store).record(tracked.outcomes.drain(), {
+        sourceRuntimeRunId: tracked.runtimeRunId ?? tracked.requestId, sourceForgetEpoch: personal.sourceForgetEpoch,
+        createdByAgentId: personal.agentId, now: Date.now(),
+      });
+      this.#note(tracked, "memory.outcomes.recorded", "结果记忆", recorded);
+    } catch (error) {
+      this.#noteFailure(tracked, "memory.outcomes.failed", "结果记忆写入失败", error, "warn");
+    }
   }
 
   /** Completed results only (a partial one is never learned). The assistant text is retained, then offered to the content gate. */
@@ -2704,7 +2735,7 @@ export class PersonalToolsService implements PersonalHttpService {
       // A parked run whose resume failed (gate closed, link lost, bad reply) is still alive in the executor: stop it before the task is retired.
       await this.#cancelRun(tracked);
     }
-    finally { if (!parked) {await this.#finish(tracked, final, reason);this.#retryCleanup(tracked);} }
+    finally { if (!parked) {this.#recordPersonalOutcomes(tracked);await this.#finish(tracked, final, reason);this.#retryCleanup(tracked);} }
   }
 
   /** TEST ONLY path. Null: the request was revoked before a run could start. */
@@ -3000,6 +3031,7 @@ export class PersonalToolsService implements PersonalHttpService {
             this.#store.snapshots().assertGrant(tracked.requestId,entry.ref.pluginId);
             const authorize = this.#workbenchCommandAuthorization(tracked, context.signal);
             const result=await this.#nativeCli!.execute({...(authorize === undefined ? {} : { authorize }),userId:principalAccountId(tracked.authority),cli:binding.alias,bindingId,preparation,argv,...(context.stdinBase64===undefined?{}:{stdinBase64:context.stdinBase64}),signal:context.signal,deadlineAt:tracked.deadlineAt,runTag:tracked.runRef??tracked.requestId,runScope:{runtimeClaim:tracked.claim,connection:tracked.connection}});
+            this.#observeCliOutcome(tracked, binding.alias, argv, result);
             if(tracked.final!==null)this.#retryCleanup(tracked);
             if (authorize !== undefined && !authorize()) return this.#workbenchCommandRevoked();
             return result;
