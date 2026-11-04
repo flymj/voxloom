@@ -3,6 +3,8 @@ import { z } from "zod";
 
 import { PLATFORM_DEFAULT_MODEL_ID } from "../config/managed-model-selection.ts";
 import type { AgentDefinition, ConversationInstallation } from "../domain.ts";
+import { consolidationMessages, parseConsolidationAnswer } from "../../node_modules/@aerie/agent-core/src/rpc-server/memory-consolidate.ts";
+import { applyConsolidation, CONSOLIDATION_CLUSTERS_PER_DAY, CONSOLIDATION_FACT_TYPES, planPersonalConsolidation } from "../knowledge/memory-consolidation.ts";
 import { DynamicKnowledgeService } from "../knowledge/dynamic-service.ts";
 import { personalMemoryIdentity, personalMemoryMarker } from "../knowledge/personal-memory.ts";
 import { validateDreamEntry, type DreamHandle, type InstallationKind } from "../knowledge/memory-policy.ts";
@@ -316,7 +318,49 @@ export class DreamService {
         break;
       }
     }
+    // P1-2: personal stores only; a failure here never fails the Dream day.
+    if (personalIdentity !== null) {
+      try { await this.#consolidate(memory, agent, scopeInstallationId, personalIdentity, day); } catch { /* counted nowhere: next day retries */ }
+    }
     ledger.rebuild(day,this.#now());
     return store.getDreamJournal(day)!;
+  }
+
+  /** At most CONSOLIDATION_CLUSTERS_PER_DAY model calls per store per day (audited), none after a forget lands mid-phase. */
+  async #consolidate(
+    memory: WorkspaceStore["memory"] extends () => infer M ? M : never, agent: AgentDefinition, scopeInstallationId: string,
+    identity: { workspaceId: string; installationId: string }, day: string,
+  ): Promise<void> {
+    const spent = memory.audits().filter(a => a.action === "dream.consolidated" && a.detail.day === day)
+      .reduce((n, a) => n + Number(a.detail.clusters ?? 0), 0);
+    const budget = CONSOLIDATION_CLUSTERS_PER_DAY - spent;
+    if (budget <= 0) return;
+    const epoch = memory.forgetEpoch();
+    const clusters = planPersonalConsolidation(memory.list({ status: "active" }), budget, this.#now());
+    let asked = 0, merged = 0, superseded = 0;
+    for (const cluster of clusters) {
+      if (memory.forgetEpoch() !== epoch) break;
+      asked += 1;
+      try {
+        const [system, user] = consolidationMessages(cluster.records);
+        const result = await this.#runtime.run({
+          correlationId: `dream-consolidate:${scopeInstallationId}:${day}:${cluster.records[0]!.id}`,
+          sessionScopeId: `${scopeInstallationId}:dream-consolidate:${day}:fe${epoch}`,
+          workspaceId: identity.workspaceId, instructionRevision: agent.revision, agentId: agent.agentId, skills: agent.skills,
+          requestedCapabilities: ["read"], telemetry: { source: "analysis", installationId: identity.installationId },
+          instructions: [agent.instructions, system!.content], modelId: this.#resolveModelId(agent, agent.memoryModelId ?? agent.modelId),
+          thinkingEffort: agent.thinkingEffort, message: user!.content,
+        });
+        if (result.status !== "completed" || memory.forgetEpoch() !== epoch) continue;
+        const answer = parseConsolidationAnswer(result.resultText, CONSOLIDATION_FACT_TYPES);
+        if (answer === null || answer.merged === null) continue;
+        const applied = applyConsolidation(memory, cluster, answer.merged, {
+          now: this.#now(), forgetEpoch: epoch, createdByAgentId: agent.agentId,
+          key: `dream-consolidate:${day}:${cluster.records.map(r => r.id).join(",")}`,
+        });
+        if (applied.outcome === "merged") { merged += 1; superseded += applied.superseded.length; }
+      } catch { /* one cluster failing leaves it for the next day */ }
+    }
+    if (asked > 0) memory.recordAudit("dream.consolidated", { day, clusters: asked, merged, superseded });
   }
 }

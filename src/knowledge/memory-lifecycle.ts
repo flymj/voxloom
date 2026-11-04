@@ -1795,4 +1795,45 @@ export class MemoryLifecycleService {
       return { reusable: true, reason: "" };
     })();
   }
+
+  /**
+   * P1-2 Dream consolidation (personal stores only): writes one merged observation (origin dream) and supersedes the cluster's
+   * members. Confirmed / profile rows are never superseded here. The merged entry is created first (secret scan, tombstone,
+   * forget-epoch gate and duplicate checks all apply); only when it was created are the members superseded, in one transaction.
+   */
+  consolidate(input: {
+    supersededIds: readonly string[];
+    merged: { statement: string; factType: FactType; kind: MemoryKind; confidence: number | null; useCount: number; subject?: string | null };
+    sourceRuntimeRunId: string;
+    sourceForgetEpoch: number | null;
+    createdByAgentId: string | null;
+    actor: MemoryActor;
+    now?: number;
+  }): { outcome: "merged"; entry: MemoryEntry; superseded: string[] } | { outcome: "suppressed"; reason: string } {
+    if (!this.#personal() || input.actor.role !== "host") return { outcome: "suppressed", reason: "scope_rejected" };
+    const now = input.now ?? this.#now();
+    const targets = input.supersededIds.filter(id => {
+      const row = this.#db.query("SELECT status,tier,use FROM dynamic_candidates WHERE candidate_id=?").get(id) as { status: string; tier: string | null; use: string } | null;
+      return row !== null && row.status === "active" && row.tier !== "confirmed" && row.use !== "profile";
+    });
+    if (targets.length === 0) return { outcome: "suppressed", reason: "nothing_to_supersede" };
+    const created = this.create({
+      origin: "dream", sourceRuntimeRunId: input.sourceRuntimeRunId, kind: input.merged.kind, installationKind: "direct",
+      title: input.merged.statement.slice(0, 120), content: input.merged.statement, factType: input.merged.factType,
+      subject: input.merged.subject ?? null, confidence: input.merged.confidence, statementDigest: statementDigest(input.merged.statement),
+      createdByAgentId: input.createdByAgentId, learning: { sourceForgetEpoch: input.sourceForgetEpoch },
+      activate: { tier: "observation" }, createdAt: now,
+    });
+    if (created.outcome !== "created") return { outcome: "suppressed", reason: created.outcome === "suppressed" ? created.reason : created.outcome };
+    const entryId = created.entry.candidateId;
+    this.#db.transaction(() => {
+      this.#db.query("UPDATE dynamic_candidates SET use_count=?,supersedes_candidate_id=? WHERE candidate_id=?").run(input.merged.useCount, targets[0]!, entryId);
+      for (const id of targets) {
+        this.#db.query("UPDATE dynamic_candidates SET status='superseded',deactivated_at=?,revision=revision+1,updated_at=? WHERE candidate_id=? AND status='active'").run(now, now, id);
+        this.#db.query("DELETE FROM dynamic_terms WHERE candidate_id=?").run(id);
+        this.#audit("supersede", "applied", { candidateId: id, actor: input.actor, reason: "dream_consolidated", detail: { replacement: entryId } });
+      }
+    }).immediate();
+    return { outcome: "merged", entry: this.get(entryId)!, superseded: targets };
+  }
 }
