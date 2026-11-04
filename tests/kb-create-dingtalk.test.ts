@@ -464,6 +464,25 @@ describe("DWS export runner (fake binary)", () => {
     expect(f.argvLog()).toEqual([]);
   });
 
+  test("a resident twin stream no longer blocks export: the doc read runs beside it", async () => {
+    const f = realRunner();
+    const generation = f.store.accounts(USER).find(item => item.provider === "dws")!.generation;
+    const twinIdentity = { ownerAccountId: USER, organizationId: identity.organizationId, subjectId: identity.subjectId, generation };
+    const twins = f.store.digitalTwins();
+    twins.saveConfig(USER, { agentId: "agent", identity: twinIdentity }, 0);
+    const [candidate] = twins.saveCandidates(twinIdentity, [{ conversationId: "room", name: "Room" }], Date.now());
+    const [group] = twins.selectGroups(twinIdentity, [candidate!.id], Date.now());
+    twins.updateGroup(USER, group!.id, { enabled: true }, group!.revision);
+    twins.saveConfig(USER, { agentId: "agent", identity: twinIdentity, enabled: true }, 1);
+    const stream = f.store.claimTwinStream(USER, generation);
+    const result = await f.runner.run(USER, ["doc", "read", "--node", "n1"], { signal: live });
+    expect(result.value).toEqual({ success: true, body: { content: "hello" } });
+    expect(f.argvLog()).toEqual(["--profile corp1:user1 doc read --node n1"]);
+    expect(f.open().claims).toBe(2);
+    f.store.releaseTwinStream(stream);
+    expect(f.open()).toEqual({ intents: 0, claims: 0 });
+  });
+
   test("login missing, auth expiry, throttling and access errors map to fixed codes", async () => {
     const none = realRunner(false);
     await expect(none.runner.run(USER, ["doc", "read", "--node", "n"], { signal: live })).rejects.toMatchObject({ code: "dws_login_required" });

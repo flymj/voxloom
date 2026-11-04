@@ -1427,7 +1427,7 @@ export class PersonalControlStore {
       if (purpose !== "auth" && purpose !== "health" && purpose !== "operation") fail("INVALID_INPUT");
       const account = this.#ensureAccount(userId, p);
       if (account.state === "revoking" || account.attempt_id !== null
-        || this.#db.query("SELECT ticket FROM personal_provider_claims WHERE user_id=? AND provider=? AND released_at IS NULL AND (claim_kind='ordinary' OR ?<>'operation')").get(userId, p, purpose)) fail("CONFLICT");
+        || this.#db.query("SELECT ticket FROM personal_provider_claims WHERE user_id=? AND provider=? AND released_at IS NULL AND (claim_kind='ordinary' OR ? NOT IN ('operation','health'))").get(userId, p, purpose)) fail("CONFLICT");
       const previous = this.#db.query<{ counter: number }, [string, string]>(
         "SELECT counter FROM personal_provider_fences WHERE user_id=? AND provider=?").get(userId, p);
       const fence = next(previous?.counter ?? 0); if (fence >= 4503599627370496) fail("CONFLICT"); const ticket = randomUUID();
@@ -1583,7 +1583,7 @@ export class PersonalControlStore {
     return this.#decision(userId, undefined, (time) => {
       integer(generation, 1); this.#binding(userId, "dws", generation);
       const account = this.#account(userId, "dws")!;
-      if (account.attempt_id !== null || this.#db.query("SELECT 1 FROM personal_provider_claims WHERE user_id=? AND provider='dws' AND released_at IS NULL AND (claim_kind<>'ordinary' OR purpose<>'operation')").get(userId)) fail("CONFLICT");
+      if (account.attempt_id !== null || this.#db.query("SELECT 1 FROM personal_provider_claims WHERE user_id=? AND provider='dws' AND released_at IS NULL AND (claim_kind<>'ordinary' OR purpose<>'operation') AND NOT (claim_kind='ordinary' AND purpose='health')").get(userId)) fail("CONFLICT");
       if(this.#db.query("SELECT 1 FROM personal_twin_stream_owners WHERE user_id=? AND provider='dws'").get(userId)) fail("CONFLICT");
       const selected=this.#twinStreamConfiguration(userId,generation);
       this.#db.query("INSERT INTO personal_twin_stream_owners VALUES(?,'dws',?,?,?)").run(userId,this.#ownerNonce,generation,selected.hash);
