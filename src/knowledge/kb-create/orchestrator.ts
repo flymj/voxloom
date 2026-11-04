@@ -6,7 +6,7 @@ import { materializeUpload, planBatches, type ZipFacts } from "./packer.ts";
 import { computePercent } from "./progress.ts";
 import { jobSpoolDir, removeSpoolFile, removeTree, spoolFilePath } from "./spool.ts";
 import { readZipDirectory } from "./zip-writer.ts";
-import { type BatchCtx, type DingTalkSourceRow, type JobCtx, type JobPatch, type JobRecord, type JobState, type KbCreateStore, type Omission } from "./store.ts";
+import { type BatchCtx, type DingTalkSourceRow, type JobCtx, type JobPatch, type JobRecord, type JobState, type KbCreateStore, type Omission, type SupersedePlan } from "./store.ts";
 
 const CHUNK = 64 * 1024;
 const NODE_TYPES = ["doc", "folder", "space", "file", "other"] as const;
@@ -60,6 +60,7 @@ function omissionReason(reason: unknown): string {
   if (text.startsWith("encrypted")) return "encrypted";
   return "omitted";
 }
+
 
 export class Orchestrator {
   constructor(private readonly deps: OrchestratorDeps) {}
@@ -143,6 +144,9 @@ class Run {
     if (this.job.sourceKind === "dingtalk" && ctx.collected !== true) await this.collect();
     if (ctx.plan === undefined) this.plan();
     await this.ensureKb();
+    // An append whose documents all match what is already imported has nothing to revoke and nothing to rebuild.
+    if (ctx.noChanges === true) { this.succeed(); return; }
+    await this.planSupersedes();
     for (let index = 0; index < ctx.batches.length; index++) {
       if (!ctx.batches[index]!.cleaned) await this.batch(index);
     }
@@ -162,13 +166,38 @@ class Run {
       this.spoolDir, (done, total) => { this.job.progress.collect = [done, total]; this.save({}, false); }, this.signal,
     );
     const store = this.deps.store;
-    store.addFiles(this.job.jobId, this.job.accountId, result.files.map(file => ({ fileId: this.uuid(), relPath: file.relPath, size: file.size, received: file.size })));
+    // Append mode: what the target already holds decides between new, changed and identical.
+    const target = this.ctx.targetKbId;
+    const previous = target === undefined ? new Map<string, DingTalkSourceRow>() : new Map(store.sources(this.job.accountId, target).map(row => [row.nodeId, row] as const));
+    const unchanged = new Set<string>();
+    const planned: SourceInput[] = [];
+    const supersedes: SupersedePlan[] = [];
+    const collectedPaths = new Set(result.files.map(file => file.relPath));
+    for (const source of result.sources) {
+      if (target !== undefined && (source.state !== "active" || !collectedPaths.has(source.relPath))) continue;
+      const before = previous.get(source.nodeId);
+      const imported = before !== undefined && before.documentId !== null && before.state === "active" && source.state === "active";
+      if (imported && before.relPath === source.relPath && before.contentSha256 !== null && before.contentSha256 === source.contentSha256) {
+        unchanged.add(source.relPath);
+        continue; // identical content at the same path: upload nothing, and never leave a second copy behind
+      }
+      if (imported) supersedes.push({ nodeId: source.nodeId, relPath: before.relPath, documentId: before.documentId!, commandId: this.uuid() });
+      planned.push(source);
+    }
+    const files = result.files.filter(file => !unchanged.has(file.relPath));
+    store.addFiles(this.job.jobId, this.job.accountId, files.map(file => ({ fileId: this.uuid(), relPath: file.relPath, size: file.size, received: file.size })));
     const t = this.now();
-    store.upsertSources(result.sources.map(source => ({ ...source, kbId: `pending:${this.job.jobId}`, accountId: this.job.accountId, jobId: this.job.jobId, documentId: null, versionId: null, fetchedAt: source.fetchedAt || t })));
-    this.ctx.skipped.push(...result.skipped);
+    if (target === undefined) {
+      store.upsertSources(planned.map(source => ({ ...source, kbId: `pending:${this.job.jobId}`, accountId: this.job.accountId, jobId: this.job.jobId, documentId: null, versionId: null, fetchedAt: source.fetchedAt || t })));
+    } else this.ctx.pendingSources = planned.map(source => ({ ...source, fetchedAt: source.fetchedAt || t }));
+    this.ctx.skipped.push(...result.skipped, ...[...unchanged].map(path => ({ path, reason: "unchanged" })));
+    if (supersedes.length > 0) this.ctx.supersedes = supersedes;
+    this.ctx.collectSkipped = result.skipped.length;
     this.ctx.collected = true;
-    this.job.progress.collect = [result.files.length, result.files.length || 1];
-    this.save({ totalBytes: result.files.reduce((sum, file) => sum + file.size, 0), fileCount: result.files.length });
+    // The collector's own pair (attempted / candidates) is what the user watched; a skipped item must not fake a
+    // "0/1 篇 but 30%" bar, so only fill the pair in when the collector reported nothing at all.
+    if (this.job.progress.collect[1] === 0 && files.length > 0) this.job.progress.collect = [files.length, files.length];
+    this.save({ totalBytes: files.reduce((sum, file) => sum + file.size, 0), fileCount: files.length });
   }
 
   // ---- plan: commands for every later step are generated once and persisted before anything is sent ----
@@ -187,8 +216,18 @@ class Run {
       catch { throw new JobFailure("spool_missing", "upload"); }
     });
     const plan = planBatches(sized, facts);
-    if (plan.batches.length === 0) throw new JobFailure("nothing_to_import", "upload");
+    if (plan.batches.length === 0) {
+      // An append that found nothing new is a success: the published index already matches the source.
+      if (this.ctx.targetKbId !== undefined && sized.length === 0 && this.ctx.skipped.length > 0 && this.ctx.skipped.every(item => item.reason === "unchanged")) { this.ctx.noChanges = true; return; }
+      // Nothing left to upload is a collect outcome for a DingTalk source, not an upload one.
+      throw new JobFailure("nothing_to_import", this.job.sourceKind === "dingtalk" ? "collect" : "upload");
+    }
     this.ctx.plan = plan;
+    if (this.ctx.pendingSources !== undefined && this.ctx.supersedes !== undefined) {
+      const includedPaths = new Set(plan.batches.flatMap(batch => batch.uploads.flatMap(upload => upload.files.map(file => file.relPath))));
+      const includedNodes = new Set(this.ctx.pendingSources.filter(source => includedPaths.has(source.relPath)).map(source => source.nodeId));
+      this.ctx.supersedes = this.ctx.supersedes.filter(item => includedNodes.has(item.nodeId));
+    }
     this.ctx.batches = plan.batches.map(batch => ({
       stageCommand: this.uuid(), importCommand: this.uuid(),
       uploads: batch.uploads.map(upload => ({ beginCommand: this.uuid(), size: upload.size, done: false })),
@@ -200,7 +239,15 @@ class Run {
   }
 
   private async ensureKb(): Promise<void> {
-    if (this.ctx.kbId !== undefined) return;
+    const target = this.ctx.targetKbId ?? this.ctx.kbId;
+    if (target !== undefined) {
+      // Append mode: the knowledge base exists already. Only a source manifest still under its pending placeholder needs binding.
+      if (this.ctx.kbId !== target) { this.ctx.kbId = target; this.save({ kbId: target }); }
+      // A target this account cannot see has to fail here, not halfway through an import.
+      await this.client.getKb(target, this.signal);
+      this.deps.store.bindSourcesToKb(this.job.accountId, this.job.jobId, target);
+      return;
+    }
     this.phase = "upload";
     const created = await this.client.createKb(this.ctx.kbCommand, this.job.name, this.signal);
     const kbId = created.kb_id;
@@ -208,6 +255,128 @@ class Run {
     this.ctx.kbId = kbId;
     this.deps.store.bindSourcesToKb(this.job.accountId, this.job.jobId, kbId);
     this.save({ kbId });
+  }
+
+  // Capture old document IDs before any import, so recovery cannot mistake this job's documents for old ones.
+  private async planSupersedes(): Promise<void> {
+    if (this.ctx.targetKbId === undefined) return;
+    const kbId = this.ctx.kbId!;
+    if (!this.ctx.supersedesPlanned) {
+      // Older persisted jobs may have imported before the planning marker existed.
+      const importStarted = this.ctx.batches.some(batch => batch.expectedRevision !== undefined || batch.imported === true);
+      const planned = [...(this.ctx.supersedes ?? []), ...(importStarted ? [] : await this.uploadSupersedes(kbId))];
+      this.ctx.supersedes = planned.filter((item, index) => planned.findIndex(own => own.documentId === item.documentId) === index);
+      this.ctx.supersedesPlanned = true;
+      this.save();
+    }
+    if (this.job.sourceKind === "upload") {
+      const known = await this.uploadSupersedes(kbId, true);
+      this.ctx.supersedes = (this.ctx.supersedes ?? []).flatMap(item => {
+        if (item.nodeId !== "" || item.done === true) return [item];
+        const paths = new Set(known.filter(doc => doc.documentId === item.documentId).map(doc => doc.relPath));
+        return paths.size === 1 ? [{ ...item, relPath: [...paths][0]! }] : [];
+      });
+      this.ctx.uploadSupersedesVerified = true;
+      this.save();
+    }
+  }
+
+  private async supersede(documents: Array<{ archivePath: string | null; actualPath: string | null; documentId: string; versionId: string }>): Promise<void> {
+    if (this.ctx.targetKbId === undefined) return;
+    const kbId = this.ctx.kbId!;
+    const valid = documents.filter(doc => typeof doc.documentId === "string" && doc.documentId.length > 0 && typeof doc.versionId === "string" && doc.versionId.length > 0);
+    const paths = new Set(valid.flatMap(doc => doc.archivePath === null ? [] : [doc.archivePath]));
+    const replacements = (this.ctx.supersedes ?? []).filter(item => {
+      if (item.nodeId !== "") {
+        const source = this.ctx.pendingSources?.find(row => row.nodeId === item.nodeId);
+        return source !== undefined && paths.has(source.relPath) && valid.some(doc => doc.archivePath === source.relPath && doc.documentId !== item.documentId);
+      }
+      return valid.some(doc => doc.documentId !== item.documentId && doc.actualPath !== null && doc.archivePath === item.relPath);
+    });
+    this.phase = "import";
+    for (const item of replacements) {
+      if (item.done === true) continue;
+      for (let attempt = 0; ; attempt++) {
+        if (item.expectedRevision === undefined) {
+          const kb = await this.client.getKb(kbId, this.signal);
+          if (!Number.isSafeInteger(kb.revision)) throw new JobFailure("knowloom_response_invalid", "import");
+          item.expectedRevision = kb.revision as number;
+          this.save(); // the pin and the command are on disk before the revoke is sent
+        }
+        try {
+          await this.client.revokeDocument(kbId, item.documentId, item.commandId, item.expectedRevision, this.signal);
+          this.deps.store.invalidateSource(this.job.accountId, kbId, item.documentId);
+          item.done = true;
+          this.save();
+          break;
+        } catch (error) {
+          if (!(error instanceof ManagedError)) throw error;
+          if (error.code === "knowloom_not_found") { this.deps.store.invalidateSource(this.job.accountId, kbId, item.documentId); item.done = true; this.save(); break; }
+          if (error.code !== "knowloom_conflict" || attempt >= 2) throw new JobFailure("revoke_conflict", "import");
+          // Either another writer moved the revision or this command already landed: read the document instead of guessing.
+          const document = await this.client.getDocument(kbId, item.documentId, this.signal);
+          if (document.revoked === true) { this.deps.store.invalidateSource(this.job.accountId, kbId, item.documentId); item.done = true; this.save(); break; }
+          // A journaled command can never carry a new pin, so the retry needs a fresh command id.
+          delete item.expectedRevision;
+          item.commandId = this.uuid();
+          this.save();
+        }
+      }
+    }
+    if (replacements.length > 0) {
+      const kb = await this.client.getKb(kbId, this.signal);
+      if (!Number.isSafeInteger(kb.revision) || !Number.isSafeInteger(kb.eligibility_generation)) throw new JobFailure("knowloom_response_invalid", "import");
+      this.ctx.revision = kb.revision;
+      this.ctx.generation = kb.eligibility_generation;
+      this.save();
+    }
+  }
+
+  private async receiptDocuments(batch: BatchCtx, kbId: string): Promise<NonNullable<BatchCtx["documents"]>> {
+    if (batch.documents !== undefined) return batch.documents;
+    if (batch.stageId === undefined) return [];
+    let view: any;
+    try { view = await this.client.getStage(batch.stageId, this.signal); }
+    catch (error) {
+      if (error instanceof ManagedError && error.code === "knowloom_not_found") return [];
+      throw error;
+    }
+    const receipt = view.import_receipt;
+    if (view.state !== "imported" || receipt?.kb_id !== kbId || receipt?.stage_id !== batch.stageId || receipt?.command_id !== batch.importCommand || !Array.isArray(receipt.documents)) return [];
+    return receipt.documents.flatMap((doc: any) => typeof doc.archive_path === "string" && doc.archive_path.length > 0 && typeof doc.document_id === "string" && doc.document_id.length > 0 && typeof doc.version_id === "string" && doc.version_id.length > 0
+      ? [{ archivePath: doc.archive_path, documentId: doc.document_id, versionId: doc.version_id }] : []);
+  }
+
+  /** A receipt and its persisted pack plan establish the original path of a local upload. */
+  private async uploadSupersedes(kbId: string, includePlanned = false): Promise<SupersedePlan[]> {
+    if (this.job.sourceKind !== "upload" || this.ctx.plan === undefined) return [];
+    const listed = await this.client.listDocuments(kbId, this.signal);
+    const active = new Map<string, string>();
+    for (const item of Array.isArray(listed.documents) ? listed.documents : []) {
+      if (typeof item?.document_id === "string" && typeof item?.version?.version_id === "string" && item.revoked !== true) active.set(item.document_id, item.version.version_id);
+    }
+    if (includePlanned) for (const item of this.ctx.supersedes ?? []) {
+      if (item.nodeId !== "" || active.has(item.documentId)) continue;
+      try {
+        const document = await this.client.getDocument(kbId, item.documentId, this.signal);
+        if (typeof document.version?.version_id === "string") active.set(item.documentId, document.version.version_id);
+      } catch (error) {
+        if (!(error instanceof ManagedError) || error.code !== "knowloom_not_found") throw error;
+      }
+    }
+    const out: SupersedePlan[] = [];
+    for (const job of this.deps.store.jobsForKb(this.job.accountId, kbId)) {
+      if (job.jobId === this.job.jobId) continue;
+      for (const [index, batch] of job.ctx.batches.entries()) for (const doc of await this.receiptDocuments(batch, kbId)) {
+        const uploads = job.ctx.plan?.batches[index]?.uploads;
+        if (uploads === undefined || active.get(doc.documentId) !== doc.versionId) continue;
+        const matches = uploads.filter(upload => upload.kind === "zip").flatMap(upload => upload.files.filter(file => file.archivePath === doc.archivePath));
+        const relPath = matches.length === 1 ? matches[0]!.relPath
+          : matches.length === 0 && uploads.length === 1 && uploads[0]!.kind === "passthrough" ? doc.archivePath : null;
+        if (relPath !== null) out.push({ nodeId: "", relPath, documentId: doc.documentId, commandId: this.uuid() });
+      }
+    }
+    return out;
   }
 
   // ---- one stage: stage -> begin/chunks -> seal -> import -> free the spool ----
@@ -255,10 +424,22 @@ class Run {
       .map((entry: any): Omission => {
         const path = typeof entry.archive_path === "string" ? entry.archive_path : String(entry.filename ?? "");
         return { path: archiveToRel.get(path) ?? path, reason: omissionReason(entry.reason) };
+      }).filter((item: Omission, index: number, items: Omission[]) => items.findIndex(other => other.path === item.path && other.reason === item.reason) === index);
+    b.pendingPaths = (Array.isArray(view.entries) ? view.entries : [])
+      .filter((entry: any) => entry.outcome === "accepted")
+      .map((entry: any) => {
+        const path = typeof entry.archive_path === "string" ? entry.archive_path : String(entry.filename ?? "");
+        return archiveToRel.get(path) ?? path;
       });
     this.job.progress.upload = [this.uploadedBytes(), this.job.progress.upload[1]];
     this.setState("importing", "import");
 
+    const acceptedEntries = (Array.isArray(view.entries) ? view.entries : []).filter((entry: any) => entry.outcome === "accepted");
+    const remaining = new Map<string, number>();
+    for (const entry of acceptedEntries) {
+      if (typeof entry.archive_path !== "string" || entry.archive_path.length === 0 || remaining.has(entry.archive_path)) throw new JobFailure("knowloom_response_invalid", "import");
+      remaining.set(entry.archive_path, 1);
+    }
     let receipt: any = view.state === "imported" ? view.import_receipt : null;
     if (receipt === null || receipt === undefined) {
       let expected = b.expectedRevision;
@@ -270,15 +451,41 @@ class Run {
       }
       receipt = await this.client.importStage(b.stageId, b.importCommand, expected, b.omissionsDigest ?? null, this.signal);
     }
-    if (!Number.isSafeInteger(receipt.revision) || !Number.isSafeInteger(receipt.eligibility_generation) || !Array.isArray(receipt.documents)) {
+    if (receipt === null || typeof receipt !== "object" || !Number.isSafeInteger(receipt.revision) || !Number.isSafeInteger(receipt.eligibility_generation) || !Array.isArray(receipt.documents) || receipt.documents.length !== acceptedEntries.length) {
       throw new JobFailure("knowloom_response_invalid", "import");
+    }
+    const ids = new Set<string>();
+    for (const doc of receipt.documents) {
+      if (doc === null || typeof doc !== "object" || typeof doc.document_id !== "string" || doc.document_id.length === 0 || ids.has(doc.document_id) ||
+          typeof doc.version_id !== "string" || doc.version_id.length === 0 || typeof doc.archive_path !== "string" || (remaining.get(doc.archive_path) ?? 0) === 0) {
+        throw new JobFailure("knowloom_response_invalid", "import");
+      }
+      ids.add(doc.document_id);
+      remaining.set(doc.archive_path, remaining.get(doc.archive_path)! - 1);
     }
     ctx.revision = receipt.revision;
     ctx.generation = receipt.eligibility_generation;
     b.included = receipt.documents.length;
     b.imported = true;
-    this.deps.store.backfillReceipt(this.job.accountId, kbId, this.job.jobId,
-      receipt.documents.map((doc: any) => ({ archivePath: typeof doc.archive_path === "string" ? doc.archive_path : null, documentId: doc.document_id, versionId: doc.version_id })));
+    const accepted = new Set(acceptedEntries.map((entry: any) => entry.archive_path));
+    const documents: Array<{ archivePath: string | null; actualPath: string | null; documentId: string; versionId: string }> = receipt.documents.map((doc: any) => ({
+      archivePath: typeof doc.archive_path === "string" ? archiveToRel.get(doc.archive_path) ?? doc.archive_path : null,
+      actualPath: typeof doc.archive_path === "string" && accepted.has(doc.archive_path) ? doc.archive_path : null,
+      documentId: doc.document_id, versionId: doc.version_id,
+    }));
+    const confirmed = documents.filter(doc => doc.actualPath !== null && typeof doc.documentId === "string" && doc.documentId.length > 0 && typeof doc.versionId === "string" && doc.versionId.length > 0);
+    b.includedPaths = confirmed.flatMap(doc => doc.archivePath === null ? [] : [doc.archivePath]);
+    b.documents = confirmed.map(doc => ({ archivePath: doc.actualPath!, documentId: doc.documentId, versionId: doc.versionId }));
+    this.save();
+    await this.supersede(confirmed);
+    this.deps.store.backfillReceipt(this.job.accountId, kbId, this.job.jobId, documents);
+    if (ctx.pendingSources !== undefined) {
+      const rows = ctx.pendingSources.flatMap(source => {
+        const doc = confirmed.find(item => item.archivePath === source.relPath);
+        return doc === undefined ? [] : [{ ...source, kbId, accountId: this.job.accountId, jobId: this.job.jobId, documentId: doc.documentId, versionId: doc.versionId }];
+      });
+      this.deps.store.upsertSources(rows);
+    }
     for (const upload of planned.uploads) {
       for (const file of upload.files) removeSpoolFile(this.spoolDir, file.relPath);
       if (upload.kind === "zip") removeTree(join(this.spoolDir, "batches", upload.name));
@@ -399,22 +606,39 @@ class Run {
       throw new JobFailure("candidate_unusable", "build");
     }
     ctx.candidateId = candidate.candidate_id;
-    // Candidate-level omissions (documents the build could not use) join the report; the digest is acknowledged automatically.
+    // Only omissions of this job's imported versions belong in its report.
+    const imported = new Map<string, { archivePath: string; documentId: string; versionId: string }>();
+    for (const [index, batch] of ctx.batches.entries()) {
+      const archiveToRel = new Map(ctx.plan?.batches[index]?.uploads.flatMap(upload => upload.files.map(file => [file.archivePath, file.relPath] as const)) ?? []);
+      for (const doc of await this.receiptDocuments(batch, kbId)) imported.set(`${doc.documentId}\u0000${doc.versionId}`, { ...doc, archivePath: archiveToRel.get(doc.archivePath) ?? doc.archivePath });
+    }
+    const totalImported = ctx.batches.reduce((sum, b) => sum + (b.included ?? 0), 0);
+    if (Array.isArray(candidate.omissions) && candidate.omissions.length > 0 && imported.size !== totalImported) throw new JobFailure("knowloom_response_invalid", "build");
     const seen = new Set(this.allOmitted().map(item => `${item.path}\u0000${item.reason}`));
     const extra: Omission[] = [];
+    const omittedDocuments = new Set<string>();
     for (const omission of Array.isArray(candidate.omissions) ? candidate.omissions : []) {
-      const item = { path: String(omission.filename ?? ""), reason: omissionReason(omission.reason) };
-      if (!seen.has(`${item.path}\u0000${item.reason}`)) extra.push(item);
+      const key = `${omission.document_id}\u0000${omission.version_id}`;
+      const doc = imported.get(key);
+      if (doc === undefined) continue;
+      omittedDocuments.add(key);
+      const item = { path: doc.archivePath, reason: omissionReason(omission.reason) };
+      const omissionKey = `${item.path}\u0000${item.reason}`;
+      if (!seen.has(omissionKey)) { seen.add(omissionKey); extra.push(item); }
     }
     this.ctx.omitted = [...this.allOmitted(), ...extra];
-    this.ctx.included = ctx.batches.reduce((sum, b) => sum + (b.included ?? 0), 0) - (Array.isArray(candidate.omissions) ? candidate.omissions.length : 0);
+    this.ctx.included = totalImported - omittedDocuments.size;
     this.save();
   }
 
   private allOmitted(): Omission[] {
-    const stageLevel = this.ctx.batches.flatMap(b => b.omitted ?? []);
-    const extra = this.ctx.omitted.filter(item => !stageLevel.some(own => own.path === item.path && own.reason === item.reason));
-    return [...stageLevel, ...extra];
+    const seen = new Set<string>();
+    return [...this.ctx.batches.flatMap(b => b.omitted ?? []), ...this.ctx.omitted].filter(item => {
+      const key = `${item.path}\u0000${item.reason}`;
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    });
   }
 
   // ---- publish: activate the candidate, acknowledging its omissions ----

@@ -29,8 +29,13 @@ export interface BatchCtx {
   /** Entries KnowLoom set aside at seal (auto-acknowledged), and how many documents the import produced. */
   omitted?: Omission[];
   included?: number;
+  includedPaths?: string[];
+  documents?: Array<{ archivePath: string; documentId: string; versionId: string }>;
+  pendingPaths?: string[];
 }
 export interface Omission { path: string; reason: string }
+/** One document an append job replaces. Persisted before the revoke is sent, so a resend reuses the same command. */
+export interface SupersedePlan { nodeId: string; relPath: string; documentId: string; commandId: string; expectedRevision?: number; done?: boolean }
 export interface JobCtx {
   kbCommand: string;
   buildCommand: string;
@@ -52,6 +57,17 @@ export interface JobCtx {
   included: number;
   omitted: Omission[];
   skipped: Omission[];
+  /** How many DingTalk items the collector skipped (a subset of `skipped`), shown beside the collect phase. */
+  collectSkipped?: number;
+  /** Append mode: the knowledge base already exists, so `createKb` is never called. */
+  targetKbId?: string;
+  /** Old documents captured before import and revoked only after a replacement receipt. */
+  supersedes?: SupersedePlan[];
+  supersedesPlanned?: boolean;
+  uploadSupersedesVerified?: boolean;
+  pendingSources?: Array<Omit<DingTalkSourceRow, "kbId" | "accountId" | "jobId" | "documentId" | "versionId">>;
+  /** An append found nothing new: there is no upload, no build and no activation, and the job still succeeds. */
+  noChanges?: boolean;
 }
 export interface JobRecord {
   jobId: string; accountId: string; name: string; sourceKind: "upload" | "dingtalk";
@@ -124,10 +140,10 @@ export class KbCreateStore {
   close(): void { this.db.close(); }
 
   createJob(input: { jobId: string; accountId: string; name: string; sourceKind: "upload" | "dingtalk"; sourceSpec: unknown; agentIds: string[];
-    state: JobState; totalBytes: number; fileCount: number; ctx: JobCtx; now: number }): JobRecord {
-    this.db.query(`INSERT INTO kb_create_jobs (job_id, account_id, name, source_kind, source_spec, agent_ids, state, progress, total_bytes, file_count, ctx, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(input.jobId, input.accountId, input.name, input.sourceKind, json(input.sourceSpec), json(input.agentIds),
-      input.state, json(emptyProgress()), input.totalBytes, input.fileCount, json(input.ctx), input.now, input.now);
+    state: JobState; totalBytes: number; fileCount: number; ctx: JobCtx; now: number; kbId?: string | null }): JobRecord {
+    this.db.query(`INSERT INTO kb_create_jobs (job_id, account_id, name, source_kind, source_spec, agent_ids, state, progress, total_bytes, file_count, ctx, kb_id, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(input.jobId, input.accountId, input.name, input.sourceKind, json(input.sourceSpec), json(input.agentIds),
+      input.state, json(emptyProgress()), input.totalBytes, input.fileCount, json(input.ctx), input.kbId ?? null, input.now, input.now);
     return this.job(input.accountId, input.jobId)!;
   }
 
@@ -144,6 +160,10 @@ export class KbCreateStore {
 
   list(accountId: string, limit = 50): JobRecord[] {
     return (this.db.query("SELECT * FROM kb_create_jobs WHERE account_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?").all(accountId, limit) as Row[]).map(jobOf);
+  }
+
+  jobsForKb(accountId: string, kbId: string): JobRecord[] {
+    return (this.db.query("SELECT * FROM kb_create_jobs WHERE account_id = ? AND kb_id = ? ORDER BY created_at, rowid").all(accountId, kbId) as Row[]).map(jobOf);
   }
 
   /** Jobs in any non-terminal state except awaiting_upload (they hold the account's single slot). */
@@ -215,6 +235,10 @@ export class KbCreateStore {
     })();
   }
 
+  clearPendingSources(accountId: string, jobId: string): void {
+    this.db.query("DELETE FROM kb_dingtalk_sources WHERE account_id = ? AND job_id = ? AND kb_id = ?").run(accountId, jobId, `pending:${jobId}`);
+  }
+
   bindSourcesToKb(accountId: string, jobId: string, kbId: string): void {
     this.db.query("UPDATE kb_dingtalk_sources SET kb_id = ? WHERE account_id = ? AND job_id = ? AND kb_id = ?").run(kbId, accountId, jobId, `pending:${jobId}`);
   }
@@ -230,6 +254,10 @@ export class KbCreateStore {
       }
     })();
     return matched;
+  }
+
+  invalidateSource(accountId: string, kbId: string, documentId: string): void {
+    this.db.query("UPDATE kb_dingtalk_sources SET state = 'revoked' WHERE account_id = ? AND kb_id = ? AND document_id = ? AND state = 'active'").run(accountId, kbId, documentId);
   }
 
   sources(accountId: string, kbId: string): DingTalkSourceRow[] {

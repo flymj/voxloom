@@ -51,6 +51,19 @@ async function setup(collector: DingTalkCollector | null = null) {
 }
 const createBody = (files = [{ relPath: "docs/a.md", size: 5 }]) => ({ name: "我的知识库", source: { kind: "upload", files }, agentIds: ["agent-1"] });
 
+test("an append job carries its target knowledge base from creation, and a malformed one is refused", async () => {
+  const f = await setup();
+  const targetKbId = "kb_" + "a".repeat(32);
+  const response = await f.call(f.alice, PREFIX, "POST", { ...createBody(), targetKbId });
+  expect(response.status).toBe(201);
+  const job = await response.json() as any;
+  expect(job.kbId).toBe(targetKbId);
+  expect(job.kbRef).toBe(targetKbId);
+  expect(job.state).toBe("awaiting_upload");
+  for (const bad of ["kb_notauuid", "kb_" + "z".repeat(32), 42, null])
+    expect((await f.call(f.alice, PREFIX, "POST", { ...createBody(), targetKbId: bad })).status).toBe(400);
+});
+
 test("guards match the managed gateway: no authorization header, account binding, origin on mutations, workers and operators refused", async () => {
   const f = await setup();
   for (const [headers, status] of [

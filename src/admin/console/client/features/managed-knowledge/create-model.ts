@@ -59,7 +59,7 @@ export function defaultUploadName(paths: readonly string[]): string {
 export type JobState = "awaiting_upload" | "queued" | "collecting" | "uploading" | "importing" | "building" | "publishing" | "succeeded" | "failed" | "cancelled";
 export type PhaseState = "pending" | "active" | "done" | "failed" | "skipped";
 export type PhaseUnit = "docs" | "bytes" | "batches" | "files" | "steps";
-export interface Phase { key: string; label: string; state: PhaseState; done: number; total: number; unit: PhaseUnit }
+export interface Phase { key: string; label: string; state: PhaseState; done: number; total: number; unit: PhaseUnit; skipped?: number }
 export interface JobFile { fileId: string; relPath: string; size: number; received: number }
 export interface Report { included: number; omitted: Array<{ path: string; reason: string }>; skipped: Array<{ path: string; reason: string }> }
 export interface JobView {
@@ -83,7 +83,7 @@ export function parseJob(raw: unknown): JobView | null {
   for (const item of Array.isArray(r.phases) ? r.phases : []) {
     const p = item as Record<string, unknown> | null;
     if (!p || !str(p.key) || !str(p.label) || !PHASE_STATES.includes(String(p.state)) || !UNITS.includes(String(p.unit))) return null;
-    phases.push({ key: p.key, label: p.label, state: p.state as PhaseState, done: num(p.done) ? p.done : 0, total: num(p.total) ? p.total : 0, unit: p.unit as PhaseUnit });
+    phases.push({ key: p.key, label: p.label, state: p.state as PhaseState, done: num(p.done) ? p.done : 0, total: num(p.total) ? p.total : 0, unit: p.unit as PhaseUnit, ...(num(p.skipped) && p.skipped > 0 ? { skipped: p.skipped } : {}) });
   }
   const e = r.error as { code?: unknown; phase?: unknown } | null;
   const rep = r.report as { included?: unknown; omitted?: unknown; skipped?: unknown } | null;
@@ -136,7 +136,7 @@ export const ERROR_TEXT: Record<string, string> = {
   dingtalk_unavailable: "钉钉文档来源暂不可用。",
   spool_missing: "服务器上的已上传文件丢失，请取消后重新创建。",
   spool_changed: "已上传的文件被改动，请取消后重新创建。",
-  nothing_to_import: "没有可收录的文档。",
+  nothing_to_import: "没有可收录的文档（全部被跳过或无法识别，明细见下）。",
   stage_failed: "知识库服务拒绝了这批文件。",
   knowloom_response_invalid: "KnowLoom 返回了无法识别的结果，稍后重试即可。",
   build_pins_stale: "构建期间内容发生变化，重试即可。",
