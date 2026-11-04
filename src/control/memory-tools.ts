@@ -1,0 +1,66 @@
+import { PersonalMemoryError, type PersonalMemoryService } from "../knowledge/personal-memory-service.ts";
+import { McpToolError, ok, optionalInteger, requireRevision, requireString, toolError, type ToolOutcome } from "./catalog.ts";
+import type { ControlContext } from "./execute.ts";
+
+/** Personal memory tools (domain `knowledge`): thin argument parsing over the shared {@link PersonalMemoryService}. */
+export const MEMORY_TOOLS: ReadonlySet<string> = new Set([
+  "list_memories", "get_memory", "remember", "recall_memory", "retire_memory", "restore_memory", "forget_memory",
+]);
+
+/** Stable codes of the service map one to one onto the tool contract. */
+export function mapMemoryError(error: unknown): ToolOutcome {
+  if (error instanceof McpToolError) return toolError(error.code, error.message);
+  if (error instanceof PersonalMemoryError) return toolError(error.code, error.message);
+  return toolError("internal_error", "The memory operation could not be completed.");
+}
+
+function agentVisible(context: ControlContext, agentId: string): boolean {
+  const userId = context.principal.userId;
+  return context.agents.list(userId).some(view => view.agentId === agentId)
+    || (context.ownedAgents?.() ?? []).some(agent => agent.agentId === agentId);
+}
+
+export function executeMemoryTool(name: string, args: Record<string, unknown>, context: ControlContext): ToolOutcome {
+  try {
+    const { principal } = context;
+    if (principal.anonymous === true || principal.guest === true || principal.userId === "") {
+      return toolError("auth_required", "An authenticated principal is required.");
+    }
+    // Validate before availability so malformed calls are diagnosed the same everywhere.
+    const agentId = requireString(args.agentId, "agentId", 1, 128);
+    const candidateId = (): string => requireString(args.candidateId, "candidateId", 1, 128);
+    let run: (service: PersonalMemoryService, scope: { accountId: string; agentId: string }) => unknown;
+    switch (name) {
+      case "list_memories": {
+        const status = args.status === undefined ? undefined : args.status;
+        if (status !== undefined && status !== "active" && status !== "pending" && status !== "all") throw new McpToolError("invalid_arguments", "status must be active, pending or all.");
+        const limit = optionalInteger(args.limit, "limit", 1, 500);
+        run = (service, scope) => service.list(scope, { ...(status === undefined ? {} : { status }), ...(limit === undefined ? {} : { limit }) });
+        break;
+      }
+      case "get_memory": { const id = candidateId(); run = (service, scope) => service.get(scope, id); break; }
+      case "remember": {
+        const text = requireString(args.text, "text", 1, 4000);
+        const key = requireString(args.idempotencyKey, "idempotencyKey", 1, 200);
+        run = (service, scope) => service.remember(scope, { text, idempotencyKey: key });
+        break;
+      }
+      case "recall_memory": {
+        const query = requireString(args.query, "query", 1, 2000);
+        const limit = optionalInteger(args.limit, "limit", 1, 20);
+        run = (service, scope) => service.recall(scope, { query, ...(limit === undefined ? {} : { limit }) });
+        break;
+      }
+      case "retire_memory": { const id = candidateId(); const rev = requireRevision(args.expectedRevision, "expectedRevision"); run = (service, scope) => service.retire(scope, id, rev); break; }
+      case "restore_memory": { const id = candidateId(); run = (service, scope) => service.restore(scope, id); break; }
+      case "forget_memory": { const id = candidateId(); const rev = requireRevision(args.expectedRevision, "expectedRevision"); run = (service, scope) => service.forget(scope, id, rev); break; }
+      default: throw new McpToolError("unknown_tool", `Unknown tool: ${name}`);
+    }
+    const service = context.personalMemory;
+    if (service === undefined) return toolError("unavailable", "Personal memory is unavailable in this deployment.");
+    if (!agentVisible(context, agentId)) return toolError("not_found", "Agent not found for this principal.");
+    return ok(run(service, { accountId: principal.userId, agentId }));
+  } catch (error) {
+    return mapMemoryError(error);
+  }
+}

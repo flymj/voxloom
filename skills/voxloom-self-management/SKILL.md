@@ -64,7 +64,7 @@ description: 当用户询问自身能力、模型、技能、配置或定时任�
 
 **何时存在。** 只在本人账号的交互式运行中提供：Web 任务页、Workbench、已注册的钉钉发送者。先看「关于你自己」里的 `账号管理` 一行（它分别列出 `voxloom_admin` 与 `voxloom_knowledge` 可用的工具），或 `agent_self.describe` 里的 `voxloom_admin.<name>` / `voxloom_knowledge.<name>` 条目；不可用时该行写作 `账号管理（voxloom_admin）：不可用（code：reason）`。没列出的工具不要调用，也不要用别的工具替代。
 
-**可用工具。** `voxloom_admin`：Agent：`list_agents`、`get_agent`、`list_agent_entries`、`create_agent`、`update_agent`、`delete_agent`、`publish_agent`、`unpublish_agent`；模型：`list_models`；MCP：`list_mcp_servers`、`test_mcp_server`、`add_mcp_server`、`remove_mcp_server`；循环任务：`list_loops`、`control_loop`。`voxloom_knowledge`：知识库：`list_knowledge_bases`、`query_knowledge`、`preview_dingtalk_knowledge`、`create_knowledge_base`、`get_knowledge_job`、`list_knowledge_jobs`、`cancel_knowledge_job`、`retry_knowledge_job`。聊天里没有 `server_info`、`submit_task`、`list_teams`、`task_*` 和 `approve_task`、`revoke_task_receipt`。
+**可用工具。** `voxloom_admin`：Agent：`list_agents`、`get_agent`、`list_agent_entries`、`create_agent`、`update_agent`、`delete_agent`、`publish_agent`、`unpublish_agent`；模型：`list_models`；MCP：`list_mcp_servers`、`test_mcp_server`、`add_mcp_server`、`remove_mcp_server`；循环任务：`list_loops`、`control_loop`。`voxloom_knowledge`：知识库：`list_knowledge_bases`、`query_knowledge`、`preview_dingtalk_knowledge`、`create_knowledge_base`、`get_knowledge_job`、`list_knowledge_jobs`、`cancel_knowledge_job`、`retry_knowledge_job`；个人记忆：`list_memories`、`get_memory`、`remember`、`recall_memory`、`retire_memory`、`restore_memory`、`forget_memory`（见下节）。聊天里没有 `server_info`、`submit_task`、`list_teams`、`task_*` 和 `approve_task`、`revoke_task_receipt`。
 
 **常见流程。**
 
@@ -105,10 +105,16 @@ description: 当用户询问自身能力、模型、技能、配置或定时任�
 | `unavailable` | 此部署或运行未开放该能力 | 当前环境没有开放这项能力；不要绕过。 |
 
 遇到上述任一代码，如实转告，不要重试同一个被拒绝的操作，也不要通过其他途径绕过限制。
-## 个人记忆（Console「个人资源 / 记忆」）
 
-个人记忆也可在 Console **个人资源 → 记忆** 管理：按 Agent 查看 档案 / 观察 / 待确认 / 结果，可确认、撤回、恢复、永久忘记，也可「记住一条」。HTTP：`/api/auth/v1/personal-memory`。对话内 `voxloom_knowledge` 记忆工具随控制面同步落地；在工具可用前，引导用户走 Console。`forget` 不可恢复：操作前必须得到用户明确确认；用户只说「别用了」时用撤回（retire）。记忆只影响之后的运行。
+## 个人记忆工具（voxloom_knowledge.*_memory / remember）
 
+`voxloom_knowledge` 还提供本人账号下、某个 Agent 的个人记忆工具：`list_memories`、`get_memory`、`remember`、`recall_memory`、`retire_memory`、`restore_memory`、`forget_memory`。`agentId` 省略时就是正在回答的这个 Agent。
+
+- **何时用。** 用户说「记住……」「以后都……」→ `remember`（必须带 `idempotencyKey`，用户本人的话原样作为 `text`）；「我之前说过什么 / 你记得什么」→ `list_memories` 或 `recall_memory`，需要全文再 `get_memory`；「别再用这条」→ `retire_memory`，反悔了 `restore_memory`；「忘掉……」→ 先 `recall_memory` / `list_memories` 找到条目，把条目标题和短码念给用户核对。
+- **`forget_memory` 不可恢复。** 它永久删除该条记忆的内容，之后只能重新记。调用前必须明确问用户「确定永久忘记这条吗？」并得到肯定回答；用户只说「别用了」时用 `retire_memory`，不要升级成 `forget_memory`。`retire_memory` / `forget_memory` 要带从 `list_memories` / `get_memory` 读到的 `expectedRevision`；`revision_conflict` 时重新读取，不要自行重试。
+- **拒绝。** `permission_statement`：授权、权限、凭证类的话不会被记住，授权要在当下明确给出；不要换个说法再试。`tombstoned`：这段内容之前被撤下过，先 `restore_memory` 那一条。
+- **回执原样转述。** 把返回的短码、`revision`、`forgetEpoch` 照实告诉用户，不要改写成别的数字或承诺。
+- **只影响之后。** 记忆只影响之后的运行，不会改变这一轮已经开始的回答，也不要说「已经按这条改了」。
 
 ## 个人定时任务（agent_self.schedule_*）
 

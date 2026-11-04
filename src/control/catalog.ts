@@ -67,6 +67,9 @@ const skillsProperty = { type: "array", maxItems: 64, items: { type: "object", p
 const dingtalkLinks = { type: "array", minItems: 1, maxItems: 50, items: { type: "string", minLength: 1, maxLength: 2048 } };
 const jobIdProperty = { type: "string", pattern: "^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$" };
 
+const memoryAgentIdProperty = { type: "string", minLength: 1, maxLength: 128, description: "The Agent whose personal memory is addressed; required over MCP, defaults to the current Agent in chat." };
+const memoryIdProperty = { type: "string", minLength: 1, maxLength: 128 };
+
 const TOOL_SPECS: McpToolSpec[] = [
   { name: "server_info", description: "VoxLoom capabilities, protocol version and the authenticated principal.", inputSchema: { type: "object", properties: {}, additionalProperties: false } },
   { name: "list_agents", description: "Agents the principal may use (own and group-granted), with callable facts.", inputSchema: { type: "object", properties: {}, additionalProperties: false } },
@@ -176,6 +179,27 @@ const TOOL_SPECS: McpToolSpec[] = [
   { name: "list_knowledge_jobs", description: "The principal's recent knowledge jobs, newest first.", inputSchema: { type: "object", properties: {}, additionalProperties: false } },
   { name: "cancel_knowledge_job", description: "Cancel a running knowledge job.", inputSchema: { type: "object", properties: { jobId: jobIdProperty }, required: ["jobId"], additionalProperties: false } },
   { name: "retry_knowledge_job", description: "Retry a failed knowledge job from where it stopped.", inputSchema: { type: "object", properties: { jobId: jobIdProperty }, required: ["jobId"], additionalProperties: false } },
+  { name: "list_memories", description: "List the entries of this account's personal memory for one Agent (excerpts only). status active (default), pending (awaiting confirmation) or all. In chat agentId defaults to the current Agent.", inputSchema: { type: "object", properties: {
+    agentId: memoryAgentIdProperty, status: { type: "string", enum: ["active", "pending", "all"] }, limit: { type: "integer", minimum: 1, maximum: 500 },
+  }, additionalProperties: false } },
+  { name: "get_memory", description: "Read one personal memory entry in full (up to 64k characters). In chat agentId defaults to the current Agent.", inputSchema: { type: "object", properties: {
+    agentId: memoryAgentIdProperty, candidateId: memoryIdProperty,
+  }, required: ["candidateId"], additionalProperties: false } },
+  { name: "remember", description: "Remember one fact or preference in this account's personal memory for an Agent, as the owner (confirmed immediately). Permission or credential statements are refused. The memory affects future runs only. idempotencyKey is required; a replay returns the same entry. In chat agentId defaults to the current Agent.", inputSchema: { type: "object", properties: {
+    agentId: memoryAgentIdProperty, text: { type: "string", minLength: 1, maxLength: 4000 }, idempotencyKey: { type: "string", minLength: 1, maxLength: 200 },
+  }, required: ["text", "idempotencyKey"], additionalProperties: false } },
+  { name: "recall_memory", description: "Search this account's personal memory for one Agent (confirmed entries, observations and outcome records). Read-only.", inputSchema: { type: "object", properties: {
+    agentId: memoryAgentIdProperty, query: { type: "string", minLength: 1, maxLength: 2000 }, limit: { type: "integer", minimum: 1, maximum: 20 },
+  }, required: ["query"], additionalProperties: false } },
+  { name: "retire_memory", description: "Withdraw one personal memory entry so later runs stop using it; restore_memory brings it back. expectedRevision comes from list_memories/get_memory.", inputSchema: { type: "object", properties: {
+    agentId: memoryAgentIdProperty, candidateId: memoryIdProperty, expectedRevision: { type: "integer", minimum: 1 },
+  }, required: ["candidateId", "expectedRevision"], additionalProperties: false } },
+  { name: "restore_memory", description: "Bring a retired personal memory entry back into use.", inputSchema: { type: "object", properties: {
+    agentId: memoryAgentIdProperty, candidateId: memoryIdProperty,
+  }, required: ["candidateId"], additionalProperties: false } },
+  { name: "forget_memory", description: "IRREVERSIBLE: permanently erase one personal memory entry's text (the forget epoch advances and running conversations are renewed). It cannot be restored; the fact must be remembered again. In chat, get the user's explicit confirmation first. expectedRevision comes from list_memories/get_memory.", inputSchema: { type: "object", properties: {
+    agentId: memoryAgentIdProperty, candidateId: memoryIdProperty, expectedRevision: { type: "integer", minimum: 1 },
+  }, required: ["candidateId", "expectedRevision"], additionalProperties: false } },
 ];
 
 export type ControlSurface = "mcp" | "chat";
@@ -202,6 +226,8 @@ const DOMAINS: Record<string, ControlDomain> = {
   list_knowledge_bases: "knowledge", query_knowledge: "knowledge", preview_dingtalk_knowledge: "knowledge",
   create_knowledge_base: "knowledge", get_knowledge_job: "knowledge", list_knowledge_jobs: "knowledge",
   cancel_knowledge_job: "knowledge", retry_knowledge_job: "knowledge",
+  list_memories: "knowledge", get_memory: "knowledge", remember: "knowledge", recall_memory: "knowledge",
+  retire_memory: "knowledge", restore_memory: "knowledge", forget_memory: "knowledge",
   submit_task: "tasks", list_teams: "tasks", get_task: "tasks", list_tasks: "tasks", task_events: "tasks",
   list_task_artifacts: "tasks", get_task_artifact: "tasks", reply_task: "tasks", cancel_task: "tasks",
   approve_task: "tasks", revoke_task_receipt: "tasks",
@@ -220,6 +246,9 @@ const ANNOTATIONS: Record<string, Pick<ControlToolSpec, "scope" | "effect" | "su
   approve_task: annotation("write", MCP_ONLY), revoke_task_receipt: annotation("write", MCP_ONLY),
   preview_dingtalk_knowledge: annotation("read", BOTH), create_knowledge_base: annotation("write", BOTH), get_knowledge_job: annotation("read", BOTH),
   list_knowledge_jobs: annotation("read", BOTH), cancel_knowledge_job: annotation("write", BOTH), retry_knowledge_job: annotation("write", BOTH),
+  list_memories: annotation("read", BOTH), get_memory: annotation("read", BOTH), recall_memory: annotation("read", BOTH),
+  remember: annotation("write", BOTH), retire_memory: annotation("write", BOTH), restore_memory: annotation("write", BOTH),
+  forget_memory: annotation("write", BOTH),
 };
 
 /** The full control-plane catalog. A tool without an annotation is a load-time error, never a silently exposed surface. */
@@ -291,6 +320,7 @@ export const TENANT_AGENT_TOOLS: ReadonlySet<string> = new Set(["create_agent", 
 export const MANAGEMENT_MCP_TOOLS: ReadonlySet<string> = new Set([
   "create_agent", "update_agent", "delete_agent", "publish_agent", "unpublish_agent",
   "add_mcp_server", "remove_mcp_server", "create_knowledge_base", "cancel_knowledge_job", "retry_knowledge_job",
+  "remember", "retire_memory", "restore_memory", "forget_memory",
 ]);
 
 /** Parses `<owner>/<agent>` (the stable ref) or an explicit `{ownerAccountId, agentId}` selection. */

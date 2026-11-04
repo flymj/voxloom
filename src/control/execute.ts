@@ -11,6 +11,8 @@ import {
 import type { McpEntryInput } from "../accounts/personal-tools/mcp-entry-store.ts";
 import type { AgentTeam } from "../domain.ts";
 import { featureEnabled } from "../config/features.ts";
+import { executeMemoryTool, MEMORY_TOOLS } from "./memory-tools.ts";
+import type { PersonalMemoryService } from "../knowledge/personal-memory-service.ts";
 import { executeKnowledgeJobTool, KNOWLEDGE_JOB_TOOLS, type KnowledgeJobDeps } from "./knowledge-jobs.ts";
 
 export interface ControlContext {
@@ -35,6 +37,8 @@ export interface ControlContext {
   ownerLabel?: (ownerAccountId: string) => string | null;
   /** Knowledge-creation jobs (root-level store). Absent for anonymous principals. */
   knowledgeJobs?: Pick<KnowledgeJobDeps, "port" | "accounts" | "signal">;
+  /** The account's personal memory (one service instance per host). Absent means the deployment has no personal memory. */
+  personalMemory?: PersonalMemoryService;
   /** Authorized existing-KB catalog and query for the signed-in principal. */
   knowledge?: {
     list(userId: string): Promise<{ sources: unknown[]; kbs: unknown[] }>;
@@ -406,6 +410,7 @@ export async function executeControlTool(name: string, args: Record<string, unkn
         return ok({ servers });
       }
       default:
+        if (MEMORY_TOOLS.has(name)) return executeMemoryTool(name, args, context);
         if (KNOWLEDGE_JOB_TOOLS.has(name)) {
           if (principal.guest === true) return toolError("auth_required", "Knowledge jobs require a personal mcp-scoped token.");
           if (context.knowledgeJobs === undefined) return toolError("unavailable", "Knowledge base creation is unavailable in this deployment.");

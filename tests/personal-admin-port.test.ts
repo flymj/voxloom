@@ -141,3 +141,18 @@ test("non-object payloads are wrapped, errors without a code are internal_error,
   next = () => toolError("revision_conflict", "changed", { currentRevision: 9 });
   expect(await call()).toEqual({ ok: false, code: "revision_conflict", message: "changed", details: { currentRevision: 9 } });
 });
+
+test("memory tools default agentId to the answering Agent and receipt the Agent id", async () => {
+  const seen: Array<Record<string, unknown>> = [];
+  const context = { principal, personalMemory: {
+    remember: (scope: { agentId: string }, input: Record<string, unknown>) => { seen.push({ scope, input }); return { kind: "entry", candidateId: "c1", shortCode: "ABC234", revision: 1, status: "active", use: "profile", forgetEpoch: 0, title: "t" }; },
+    list: (scope: { agentId: string }) => { seen.push({ scope }); return { entries: [], forgetEpoch: 0 }; },
+  }, agents: { list: () => [{ ownerAccountId: "alice", agentId: "current" }, { ownerAccountId: "alice", agentId: "other" }], get: () => null }, service: {} } as unknown as ControlContext;
+  const { port, log } = harness({ context });
+  expect(await port.invoke("remember", { text: "用 pnpm", idempotencyKey: "k" }, signal())).toMatchObject({ ok: true, payload: { candidateId: "c1" } });
+  expect(await port.invoke("list_memories", {}, signal())).toMatchObject({ ok: true });
+  expect(await port.invoke("list_memories", { agentId: "other" }, signal())).toMatchObject({ ok: true });
+  expect(seen.map(item => (item.scope as { agentId: string }).agentId)).toEqual(["current", "current", "other"]);
+  expect(log.receipts).toEqual([{ tool: "remember", outcome: "applied", agentId: "current" }]);
+  expect(await port.invoke("get_memory", { agentId: "ghost", candidateId: "c" }, signal())).toMatchObject({ ok: false, code: "not_found" });
+});
