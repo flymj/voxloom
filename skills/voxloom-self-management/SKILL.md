@@ -76,7 +76,7 @@ description: 当用户询问自身能力、模型、技能、配置或定时任�
 6. MCP 服务：`list_mcp_servers` 看现状，`test_mcp_server` 测试连通，`add_mcp_server` / `remove_mcp_server` 增删；凭据不要在聊天里索要或回显。
 7. 循环任务：`list_loops` 查看，`control_loop` 按用户要求暂停、恢复或停止。
 
-**需要批准的修改。** 通过 `update_agent` 扩大能力（新增知识库、新增挂载 MCP 服务、换模型、提高思考强度）不会写入，工具返回 `{ status: "awaiting_user_approval", effective: "after_user_approval", needsApproval: [...] }`。什么都还没改。如实告诉用户：需要他本人批准，10 分钟内有效；在钉钉里回复卡片「确认 码」，或在 Workbench 的确认卡片里点批准，或在 Console 的任务页批准。你不能替他批准，也不要重复提交。`publish_agent` 扩大到 registered/public 受众或开启匿名执行仍需用户到 Console / CLI 确认（`confirmation_required`）。
+**需要批准的修改。** 通过 `update_agent` 扩大能力（新增知识库、新增挂载 MCP 服务、换模型、提高思考强度）不会写入，工具返回 `{ status: "awaiting_user_approval", effective: "after_user_approval", needsApproval: [...] }`。什么都还没改。如实告诉用户：需要他本人批准，10 分钟内有效；在钉钉里回复卡片「确认 码」，或在 Workbench 的确认卡片里点批准，或在 Console 的任务页批准。你不能替他批准，也不要重复提交。`publish_agent` 扩大到 registered/public 受众或开启匿名执行、`add_mcp_server` 带 `readOnly:false`（写权限）或 `allowPrivate:true`（内网地址）同样不会立即执行：工具返回同样的 `awaiting_user_approval`，宿主把操作摘要作为确认请求发给用户，用户批准后由宿主代为执行。批准前不要说“已发布”或“已添加”；原样转述确认请求里的摘要，不要重复提交。bearer / OAuth 凭据不走聊天，仍只能在 CLI / Console 配置。若仍返回 `confirmation_required` 且没有待确认请求，才让用户去 Console 或 CLI。
 
 **回执。** 每次写入都会留下 `task.self_management` 事件；把返回的版本号、ref、任务编号原样转述。修改只对之后的新运行生效。
 
@@ -95,7 +95,7 @@ description: 当用户询问自身能力、模型、技能、配置或定时任�
 | `agent_enabled` | 删除前未停用 | 先停用这个 Agent（`enabled: false`）再删除。 |
 | `agent_referenced` | 被其他对象引用 | 它还被引用着，先解除引用再删除。 |
 | `agent_in_use` | 是当前正在回答的 Agent | 不能删除正在回答的 Agent；请换一个 Agent 对话后再删。 |
-| `confirmation_required` | 该修改需要人在 Console / CLI 确认 | 这项修改要你在 Console 或 `voxloom my publish ...` 里亲自确认，我不能代办。 |
+| `confirmation_required` | 该修改需要人在 Console / CLI 确认 | 这项修改要你在 Console 或 `voxloom my publish ...` 里亲自确认，我不能代办（若已发出确认请求，则等你批准后才会执行）。 |
 | `default_model_unavailable` | 平台默认模型当前不可用 | 平台默认模型现在不可用；请换一个可用模型或稍后再试，不要自行编造模型。 |
 | `idempotency_conflict` | 同一幂等键对应了不同内容 | 这次请求和之前的不一致；确认内容后换新的 `idempotencyKey` 再提交。 |
 | `knowledge_job_active` | 已有进行中的知识库任务 | 你已有一个知识库任务在进行；等它结束或先取消，再创建新的。 |

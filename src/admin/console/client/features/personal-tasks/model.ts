@@ -4,7 +4,7 @@ export { taskStates };
 const actionIds = ["a1.workitem.get", "a1.ci.run.get", "acode.project.get", "dws.doc.search", "dws.doc.fetch", "dws.todo.self.create"] as const;
 /** An Agent's proposal to widen its own capabilities, with the host-rendered field diff the owner decides on. */
 export interface SelfApproval {
-  approvalId: string; revision: number; kind: "agent_config" | "agent_skills"; agentRevision: number; expiresAt: number; outcome: string | null;
+  approvalId: string; revision: number; kind: "agent_config" | "agent_skills" | "control_tool"; agentRevision: number; expiresAt: number; outcome: string | null;
   state: "pending" | "approved" | "applied" | "rejected" | "expired" | "stale" | "failed";
   items: { key: string; label: string; action: "set" | "add" | "change" | "remove"; tier: "direct" | "confirm"; before: string; after: string }[];
 }
@@ -67,7 +67,7 @@ export function taskView(value: unknown, owner: string, expectedId?: string): Ta
       return { key: text(value.key, 200), label: text(value.label, 200), action: oneOf(value.action, ["set", "add", "change", "remove"] as const), tier: oneOf(value.tier, ["direct", "confirm"] as const), before: text(value.before, 1200), after: text(value.after, 1200) };
     });
     if (!items.length) throw new Error("Invalid task");
-    return { approvalId: uuid(row.approvalId), revision: integer(row.revision, 1), kind: oneOf(row.kind, ["agent_config", "agent_skills"] as const), agentRevision: integer(row.agentRevision, 1),
+    return { approvalId: uuid(row.approvalId), revision: integer(row.revision, 1), kind: oneOf(row.kind, ["agent_config", "agent_skills", "control_tool"] as const), agentRevision: integer(row.agentRevision, 1),
       expiresAt: integer(row.expiresAt), outcome: row.outcome === null || row.outcome === undefined ? null : text(row.outcome, 200),
       state: oneOf(row.state, ["pending", "approved", "applied", "rejected", "expired", "stale", "failed"] as const), items };
   }); unique(selfApprovals.map(row => row.approvalId));

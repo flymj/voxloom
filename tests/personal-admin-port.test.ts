@@ -104,13 +104,43 @@ test("a widening update becomes an owner approval for the target Agent and never
   expect(log.receipts).toEqual([{ tool: "update_agent", outcome: "awaiting_approval", agentId: "a7" }]);
 });
 
-test("confirmation_required without usable confirm items stays an error; publish_agent gets chat wording", async () => {
+test("confirmation_required without usable confirm items stays an error", async () => {
   const tenant: TenantToolClient = { async invoke() { return toolError("confirmation_required", "needs owner", { items: [{ key: "k", field: "f", tier: "direct" }] }); } };
   const h = harness({ tenant });
   expect(await h.port.invoke("update_agent", { ref: "alice/a1", expectedRevision: 1, name: "n" }, signal())).toMatchObject({ ok: false, code: "confirmation_required", details: { items: expect.any(Array) } });
   expect(h.log.confirms).toEqual([]);
   const publish = await harness().port.invoke("publish_agent", { ref: "alice/a1", expectedRevision: 1, audience: "public" }, signal());
-  expect(publish).toMatchObject({ ok: false, code: "confirmation_required", message: "扩大发布范围或开启匿名执行需要你本人在控制台或 CLI 确认。" });
+  expect(publish).toMatchObject({ ok: false, code: "confirmation_required", details: { proposal: { tool: "publish_agent" } } });
+});
+
+test("a proposal from any tool becomes a control approval; a confirmation without one stays an error", async () => {
+  const proposal = { tool: "publish_agent", args: { ref: "alice/a1", expectedRevision: 3, audience: "public" }, agentId: "a1", summary: "将 Agent A 的发布范围从 granted 扩大到 public",
+    items: [{ key: "audience", label: "受众", before: "granted", after: "public" }] };
+  const proposals: Array<{ proposal: unknown; rev: number }> = [];
+  const mk = (ctx: ControlContext) => {
+    const log = { receipts: [] as AdminReceiptFacts[] };
+    const port = createAdminPort({ principal, tenant: null, currentAgent: { ownerAccountId: "alice", agentId: "current" }, usable: async () => true, context: () => ctx,
+      confirm: () => ({}), proposeControl: (p, rev) => { proposals.push({ proposal: p, rev }); return {}; }, receipt: f => log.receipts.push(f) });
+    return { port, log };
+  };
+  const base = { principal, service: { mcpEntry: () => null, addMcpServer: () => { throw new Error("must not run"); } } } as unknown as ControlContext;
+  const publish = mk({ ...base, service: { mcpEntry: () => null } as never });
+  // The real executor produces the proposal.
+  const r = await publish.port.invoke("publish_agent", { ref: "alice/a1", expectedRevision: 3, audience: "public" }, signal());
+  expect(r).toEqual({ ok: true, payload: { status: "awaiting_user_approval", effective: "after_user_approval", message: AWAITING_APPROVAL_MESSAGE, needsApproval: ["受众"] } });
+  expect(proposals[0]).toMatchObject({ rev: 3, proposal: { tool: "publish_agent", agentId: "a1", args: { audience: "public" }, items: [{ key: "audience", before: "granted", after: "public" }] } });
+  expect(publish.log.receipts).toEqual([{ tool: "publish_agent", outcome: "awaiting_approval", agentId: "a1" }]);
+  const mcp = mk(base);
+  const m = await mcp.port.invoke("add_mcp_server", { serverId: "s", label: "L", url: "https://x.example/mcp", readOnly: false }, signal());
+  expect(m).toMatchObject({ ok: true, payload: { status: "awaiting_user_approval", needsApproval: ["写权限"] } });
+  expect(proposals[1]).toMatchObject({ rev: 0, proposal: { tool: "add_mcp_server", summary: "为 MCP 服务 L 开启写权限" } });
+  // No proposal: stays an error, nothing recorded.
+  const before = proposals.length;
+  const tenant: TenantToolClient = { async invoke() { return toolError("confirmation_required", "needs owner"); } };
+  const plain = createAdminPort({ principal, tenant, currentAgent: { ownerAccountId: "alice", agentId: "c" }, usable: async () => true, context: () => base, confirm: () => ({}),
+    proposeControl: (p, rev) => { proposals.push({ proposal: p, rev }); return {}; }, receipt: () => {} });
+  expect(await plain.invoke("update_agent", { ref: "alice/a1", expectedRevision: 1, name: "n" }, signal())).toMatchObject({ ok: false, code: "confirmation_required" });
+  expect(proposals.length).toBe(before);
 });
 
 test("receipts are written for write and widening tools only, with agent and job ids", async () => {
