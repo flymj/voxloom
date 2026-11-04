@@ -1,0 +1,3 @@
+{ "id": "PMEM-07", "title": "跨 Agent 的偏好与身份事实", "line": "personal",
+  "pending": [{ "milestone": "P2-3", "reason": "person scope：preference 与身份类 fact 跨 Agent 共享，S4 落地后在这里写断言" }],
+  "steps": [] }

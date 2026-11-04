@@ -4,7 +4,7 @@ import type { ControlContext } from "./execute.ts";
 
 /** Personal memory tools (domain `knowledge`): thin argument parsing over the shared {@link PersonalMemoryService}. */
 export const MEMORY_TOOLS: ReadonlySet<string> = new Set([
-  "list_memories", "get_memory", "remember", "recall_memory", "retire_memory", "restore_memory", "forget_memory",
+  "list_memories", "get_memory", "remember", "recall_memory", "retire_memory", "restore_memory", "forget_memory", "memory_metrics",
 ]);
 
 /** Stable codes of the service map one to one onto the tool contract. */
@@ -38,6 +38,7 @@ export function executeMemoryTool(name: string, args: Record<string, unknown>, c
         run = (service, scope) => service.list(scope, { ...(status === undefined ? {} : { status }), ...(limit === undefined ? {} : { limit }) });
         break;
       }
+      case "memory_metrics": run = (service, scope) => service.metrics(scope); break;
       case "get_memory": { const id = candidateId(); run = (service, scope) => service.get(scope, id); break; }
       case "remember": {
         const text = requireString(args.text, "text", 1, 4000);

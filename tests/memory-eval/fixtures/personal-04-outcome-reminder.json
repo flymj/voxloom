@@ -1,0 +1,9 @@
+{ "id": "PMEM-04", "title": "失败结果只提醒，不阻断重试", "line": "personal", "pending": [],
+  "steps": [
+    { "op": "outcome", "target": "mcp:docs-search", "outcome": "failed" },
+    { "op": "plan", "query": "继续搜索文档", "present": ["MEMORY_OUTCOMES", "不是禁止，也不是授权", "docs-search"], "channels": { "outcome": true } },
+    { "op": "outcome", "target": "mcp:docs-search", "outcome": "failed" },
+    { "op": "plan", "query": "再试一次", "present": ["×2", "docs-search"], "channels": { "outcome": true } },
+    { "op": "outcome", "target": "mcp:docs-search", "outcome": "succeeded" },
+    { "op": "plan", "query": "再试一次", "absent": ["MEMORY_OUTCOMES"], "channels": { "outcome": false } }
+  ] }

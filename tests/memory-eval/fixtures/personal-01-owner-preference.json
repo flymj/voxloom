@@ -1,0 +1,6 @@
+{ "id": "PMEM-01", "title": "所有者偏好在下一个任务被召回", "line": "personal", "pending": [],
+  "steps": [
+    { "op": "remember", "text": "我喜欢回答先给结论再给理由，使用简洁的中文。", "as": "pref" },
+    { "op": "advance", "hours": 26 },
+    { "op": "plan", "query": "帮我写一份周报", "present": ["先给结论再给理由"], "channels": { "profile": true } }
+  ] }

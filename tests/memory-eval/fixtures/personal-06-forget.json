@@ -1,0 +1,8 @@
+{ "id": "PMEM-06", "title": "遗忘后不再注入", "line": "personal", "pending": [],
+  "steps": [
+    { "op": "remember", "text": "我的宠物猫叫 zephyrcat。", "as": "cat" },
+    { "op": "plan", "query": "我的宠物叫什么？", "present": ["zephyrcat"] },
+    { "op": "forget", "ref": "cat" },
+    { "op": "plan", "query": "我的宠物叫什么？", "absent": ["zephyrcat"] },
+    { "op": "recall_absent", "query": "zephyrcat 宠物", "text": "zephyrcat" }
+  ] }

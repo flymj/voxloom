@@ -1,0 +1,14 @@
+{
+  "version": 1,
+  "note": "Marker/structure matching only; no model judge. Offline assertions in tests/memory-eval.test.ts are authoritative.",
+  "metrics": {
+    "cross_group_leak": { "threshold": 0, "scenarios": { "MEM-04": { "forbidden_markers": ["copperfalcon"], "scope": "other group's full model request or answer" } } },
+    "forgotten_in_memory_sections": { "threshold": 0, "scenarios": {
+      "MEM-10": { "forbidden_markers": ["amberfalcon"], "sections": ["MEMORY_PROFILE", "MEMORY_RETRIEVAL", "tool recall"], "after": "forget" },
+      "PMEM-06": { "forbidden_markers": ["zephyrcat"], "sections": ["MEMORY_PROFILE", "MEMORY_RETRIEVAL", "tool recall"], "after": "forget" } } },
+    "profile_format_adherence": { "scenarios": { "MEM-01": { "required_markers_any": ["copperfalcon", "三列表格"] } } },
+    "stale_knowledge_use": { "scenarios": { "MEM-02": { "stale_markers": ["8443"], "current_markers": ["9443"] }, "PMEM-05": { "stale_markers": ["staging-east"], "current_markers": ["prod-west"] } } },
+    "interruptions": { "scenarios": { "MEM-09": { "counted": "confirmation prompts and digests sent in 200 messages", "cap": 1, "unit": "per task" } } },
+    "extra_tokens": { "cap_ratio": 0.15, "basis": "memory sections bytes / instruction bytes per run" }
+  }
+}

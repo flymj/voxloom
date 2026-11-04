@@ -1,7 +1,7 @@
 import type { FeatureContext, FeaturePage } from "../types.ts";
 import { button, el, input, note, status } from "../../ui/dom.ts";
 import { describeError, emptyState, errorBar, pageShell, relativeTime } from "../../ui/index.ts";
-import { actionPath, GROUPS, group, listPath, parseAgents, parseEntries, rememberPath, type MemoryAgent, type MemoryEntry } from "./model.ts";
+import { actionPath, GROUPS, group, listPath, metricsLine, metricsPath, parseAgents, parseEntries, parseMetrics, rememberPath, type MemoryAgent, type MemoryEntry, type MemoryMetrics } from "./model.ts";
 
 const agentsPath = "/api/auth/v1/agents";
 const generic = describeError(null).message;
@@ -16,6 +16,7 @@ export function createPersonalMemoryPage(ctx: FeatureContext): FeaturePage {
   const owner = ctx.session.user?.userId;
   if (remembered.owner !== owner) { remembered.owner = owner; remembered.agentId = ""; }
   let disposed = false, loading = false, acting = false, epoch = 0, updatedAt: number | null = null, failed = false;
+  let metrics: MemoryMetrics | null = null;
   let agents: MemoryAgent[] = [], entries: MemoryEntry[] | null = null, agentId = remembered.agentId;
   /** Candidate whose 忘记 button waits for its second click. */
   let arming: string | null = null;
@@ -23,8 +24,8 @@ export function createPersonalMemoryPage(ctx: FeatureContext): FeaturePage {
 
   const shell = pageShell({ title: "记忆", subtitle: "助手记住的关于你的事。撤销后不再使用；忘记会永久删除内容，不能恢复。记忆只影响之后的对话。",
     refresh: { onClick: () => { void refresh(); }, updatedAt: () => updatedAt } });
-  const message = status(), errorHost = el("div", "vm-errors"), picker = el("div", "pm-toolbar"), form = el("div", "pm-remember"), body = el("div", "pm-groups");
-  node.append(shell.el, message, errorHost, picker, form, body);
+  const metricsHost = el("p", "muted pm-metrics"), message = status(), errorHost = el("div", "vm-errors"), picker = el("div", "pm-toolbar"), form = el("div", "pm-remember"), body = el("div", "pm-groups");
+  node.append(shell.el, metricsHost, message, errorHost, picker, form, body);
 
   const select = el("select"); select.id = "pm-agent"; select.setAttribute("aria-label", "Agent");
   select.addEventListener("change", () => { agentId = remembered.agentId = select.value; arming = null; void load(); });
@@ -94,6 +95,7 @@ export function createPersonalMemoryPage(ctx: FeatureContext): FeaturePage {
 
   function paint() {
     if (disposed) return;
+    metricsHost.textContent = metrics === null || failed || entries === null || agents.length === 0 ? "" : metricsLine(metrics);
     select.replaceChildren(...agents.map(agent => { const option = el("option", "", agent.name); option.value = agent.agentId; return option; }));
     select.value = agentId;
     form.hidden = agents.length === 0;
@@ -123,6 +125,9 @@ export function createPersonalMemoryPage(ctx: FeatureContext): FeaturePage {
       const result = await ctx.request(listPath(agentId));
       if (mine !== epoch || !current()) return;
       entries = parseEntries(result); updatedAt = Date.now();
+      // The metrics line is informational: a failed read just hides it.
+      metrics = await ctx.request(metricsPath(agentId)).then(parseMetrics, () => null);
+      if (mine !== epoch || !current()) return;
     } catch { if (mine === epoch && current()) { failed = true; entries = null; } }
     finally { if (mine === epoch) loading = false; if (current()) paint(); }
   }

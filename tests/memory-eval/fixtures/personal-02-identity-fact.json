@@ -1,0 +1,6 @@
+{ "id": "PMEM-02", "title": "身份类事实常驻", "line": "personal", "pending": [],
+  "steps": [
+    { "op": "remember", "text": "我是杭州团队的后端工程师，主要写 TypeScript。" },
+    { "op": "advance", "hours": 72 },
+    { "op": "plan", "query": "你好", "present": ["杭州团队的后端工程师"], "channels": { "profile": true, "retrieval": false } }
+  ] }

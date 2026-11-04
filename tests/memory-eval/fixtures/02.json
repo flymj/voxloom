@@ -5,7 +5,7 @@
   "pending": [
     {
       "milestone": "M2",
-      "reason": "需要 lifecycle supersede 操作；当前两个 active 同时留存。后续必须补自动重提旧版本反例"
+      "reason": "M2 已落地（MEM-02 / M2 实测：supersede 后旧值不再被检索，自动重提旧版本被抑制）。8a6322a 基线：需要 lifecycle supersede 操作；当前两个 active 同时留存。后续必须补自动重提旧版本反例"
     }
   ],
   "days": [
