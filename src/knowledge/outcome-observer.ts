@@ -92,7 +92,7 @@ export function classifyFailure(errorCode: string, summary: string, body = ""): 
 // ---- target resolution ----
 
 const KNOWLEDGE_TOOLS = new Set(["list_kbs", "search", "query", "get_document", "list_documents"]);
-const CAPABILITY_PREFIXES = ["agent_self.", "voxloom_admin.", "voxloom_knowledge.", "robot_push.", "group_memory.", "host_skills."];
+const CAPABILITY_PREFIXES = ["agent_self.", "voxloom_admin.", "voxloom_knowledge.", "voxloom_operator.", "robot_push.", "group_memory.", "host_skills."];
 
 function asRecord(value: unknown): Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};

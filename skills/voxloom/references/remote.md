@@ -145,6 +145,19 @@ DingTalk and Workbench users, running as that person's own account. They are
 unavailable in scheduled, delegated (agent_call/A2A/remote MCP) and shared-group
 runs.
 
+Platform administration is a separate, operator-only group, `voxloom_operator.*`
+(also callable over MCP with a management-preset token): `list_users`,
+`set_user_enabled`, `set_channel_task_permission`, `list_groups`, `create_group`,
+`update_group`, `delete_group`, `list_channels`, `set_channel_enabled`,
+`set_channel_default_agent`, `list_installations`, `bind_installation`,
+`set_installation_state`, `set_installation_mode`, `get_platform_settings`,
+`set_default_model`, `set_operator_accounts`. Only accounts listed in the
+platform `operatorAccounts` setting may use them (anyone else gets
+`operator_required`). Disabling an account, deleting a group, binding or
+unbinding a conversation, changing the default model and changing the operator
+list return `confirmation_required` with a `proposal`; in a conversation that
+becomes an approval the person confirms in the channel.
+
 MCP servers can be added remotely with bearer authentication, write capability,
 or an explicitly trusted intranet endpoint:
 

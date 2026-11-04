@@ -583,7 +583,7 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
         instructionRevision: typeof input.instructionRevision === "number" ? input.instructionRevision : 0,
       });
       record.adminBinding ??= adminBindingForDispatch({
-        enabled: record.adminEnabled, personal: record.personal, clientRequestId: `voxloom:${input.correlationId}`,
+        enabled: record.adminEnabled, operator: record.adminOperatorEnabled, personal: record.personal, clientRequestId: `voxloom:${input.correlationId}`,
         instructionRevision: typeof input.instructionRevision === "number" ? input.instructionRevision : 0,
       });
       record.agentsBinding ??= agentCallBindingForDispatch({
@@ -861,7 +861,7 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
             privateModel: p.privateModel ?? null, sessionKey, workspace: p.workspace ?? null, knowledge, mcp, skillScope: p.personal === null ? null : p.skillScope ?? null, skillRoots: null, final: false, tracer,
             nativeCliGuidance: typeof p.nativeCliGuidance === "string" ? p.nativeCliGuidance : null,
             machinesEnabled: p.machines === true && p.personal !== null, machineBinding: null, cancelled: false,
-            selfEnabled: p.self === true && p.personal !== null, selfBinding: null, adminEnabled: p.admin === true && p.personal !== null, adminBinding: null, agentsEnabled: p.agents === true && p.personal !== null, agentsBinding: null, artifactsEnabled: p.artifacts === true && p.personal !== null, artifactsBinding: null, workspaceDir: null, workspaceWrite: false, workspaceActive: false, skillsEnabled: p.skills === true && p.personal !== null, loopEnabled: p.loop === true && p.personal !== null, loopBinding: null,
+            selfEnabled: p.self === true && p.personal !== null, selfBinding: null, adminEnabled: p.admin === true && p.personal !== null, adminOperatorEnabled: p.admin === true && p.adminOperator === true && p.personal !== null, adminBinding: null, agentsEnabled: p.agents === true && p.personal !== null, agentsBinding: null, artifactsEnabled: p.artifacts === true && p.personal !== null, artifactsBinding: null, workspaceDir: null, workspaceWrite: false, workspaceActive: false, skillsEnabled: p.skills === true && p.personal !== null, loopEnabled: p.loop === true && p.personal !== null, loopBinding: null,
           };
           if(pluginSnapshot!==null) {
             record.pluginBin=materializePluginCliBin({executorRoot:paths.root,socketPath:nativeCli!.socketPath,bun:process.execPath,runRef:p.runRef,bindings:pluginSnapshot.flatMap(e=>e.commandBindings)});

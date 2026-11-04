@@ -126,6 +126,9 @@ export interface PersonalSelfOptions {
   /** voxloom_admin: the chat control tools and why this run may not use them (null: it may). Absent: no admin rows. */
   adminRefusal?: AdminRefusal | null;
   adminTools?: readonly string[];
+  /** voxloom_operator: the platform tools and whether this account is an operator (read fresh at dispatch). */
+  adminOperatorTools?: readonly string[];
+  adminOperator?: boolean;
 }
 
 export interface PersonalAgentRun {
@@ -265,7 +268,8 @@ export function buildPersonalAgentRun(options: {
       ...(options.self.scheduleInitiatorAvailable === undefined ? {} : { scheduleInitiatorAvailable: options.self.scheduleInitiatorAvailable }),
       ...(options.self.scheduleConversationReason === undefined ? {} : { scheduleConversationReason: options.self.scheduleConversationReason }),
       operations: selfOperationStatuses({ owned, sourceProvider, ...(options.self.implementedOperations === undefined ? {} : { implemented: options.self.implementedOperations }),
-        ...(options.self.adminTools === undefined ? {} : { admin: { refusal: options.self.adminRefusal ?? null, tools: options.self.adminTools } }) }),
+        ...(options.self.adminTools === undefined ? {} : { admin: { refusal: options.self.adminRefusal ?? null, tools: options.self.adminTools,
+          ...(options.self.adminOperatorTools === undefined ? {} : { operatorTools: options.self.adminOperatorTools, operator: options.self.adminOperator === true }) } }) }),
     };
   }
   // R11: the Runtime capability comes from the workspace alone: write needs a read_write directory (and a verified executor).

@@ -106,6 +106,17 @@ description: 当用户询问自身能力、模型、技能、配置或定时任�
 
 遇到上述任一代码，如实转告，不要重试同一个被拒绝的操作，也不要通过其他途径绕过限制。
 
+## 平台管理（voxloom_operator）
+
+`voxloom_operator.<name>` 只在**平台 operator 账号**的交互式运行里提供（「关于你自己」里有 `平台管理` 一行：可用，或 `不可用（admin_not_operator：…）`）。不是 operator 的账号看到的是不可用，直接调用会得到 `operator_required`：如实转告，不要换别的办法绕过。
+
+- **用户**：`list_users`、`set_user_enabled`、`set_channel_task_permission`。
+- **账号组**：`list_groups`、`create_group`、`update_group`（名称、描述、成员、Agent 授权 `agentRefs: ["<owner>/<agent>"]`，Agent 必须真实存在）、`delete_group`。
+- **渠道与平台会话**：`list_channels`、`set_channel_enabled`、`set_channel_default_agent`、`list_installations`（`includeDiscovered` 列出尚未绑定的会话）、`bind_installation`、`set_installation_state`、`set_installation_mode`。写操作都要先读 `list_channels` / `list_installations` 拿到 `expectedRevision`；revision 冲突就重新读取，不要重试。
+- **平台**：`get_platform_settings`（默认模型、功能开关、网页访问、operator 账号；没有密钥）、`set_default_model`、`set_operator_accounts`（不能移除自己）。
+
+**需要本人确认的操作**：停用账号、删除账号组、绑定或改绑会话、解除会话绑定、修改默认模型、修改 operator 账号。这些调用会返回 `awaiting_user_approval`，由本人在钉钉（「确认 码」）、Workbench 卡片或 Console 任务页批准后才执行。批准之前**不要说已经完成**，也不要重复提交；批准结果以之后重新读取的状态为准。动手前先用读工具核对对象（账号名、群名、会话名）并向用户复述，再提交。
+
 ## 会话与账号连接（voxloom_admin.*_conversation / connect_account）
 
 - **会话只指本人账号自己的会话**：`list_conversations` 列出他在 Workbench 里的线程（每个 Agent 一个线程，`conversationId` 为 `agent:<agentId>`）和租户里其它安装。钉钉的群和私聊是平台会话，由运营方管理，这里看不到也改不了；用户要“让某个 Agent 回答这个钉钉群”，告诉他需要联系运营方。

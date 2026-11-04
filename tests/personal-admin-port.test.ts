@@ -200,3 +200,37 @@ test("set_conversation_* default to the run's own installation only when the por
   await make(null).invoke("set_conversation_state", { expectedRevision: 1, action: "pause" }, signal());
   expect(seen.map(args => args.installationId)).toEqual(["inst-1", "inst-1", "other", undefined]);
 });
+
+test("operator tools are refused with operator_required unless the run's principal is an operator; then they run on the root executor", async () => {
+  const seen: Array<{ name: string; operator: boolean | undefined }> = [];
+  const root = { principal, service: {}, platform: undefined } as unknown as ControlContext;
+  const build = (operator: boolean) => {
+    const log = { receipts: [] as AdminReceiptFacts[] };
+    const tenant: TenantToolClient = { async invoke() { throw new Error("operator tools never go to the tenant"); } };
+    const port = createAdminPort({
+      principal: operator ? { ...principal, operator: true as const } : principal, tenant, currentAgent: { ownerAccountId: "alice", agentId: "current" },
+      usable: async () => true, confirm: () => ({}), receipt: facts => log.receipts.push(facts),
+      context: () => { seen.push({ name: "context", operator }); return root; },
+    });
+    return { port, log };
+  };
+  const refused = build(false);
+  expect(await refused.port.invoke("list_users", {}, signal())).toMatchObject({ ok: false, code: "operator_required" });
+  expect(await refused.port.invoke("set_user_enabled", { userId: "u", enabled: false }, signal())).toMatchObject({ ok: false, code: "operator_required" });
+  expect(seen).toEqual([]);
+  // An operator principal reaches the control executor; without a platform port (revoked mid-run) the executor itself refuses.
+  const allowed = build(true);
+  expect(await allowed.port.invoke("list_users", {}, signal())).toMatchObject({ ok: false, code: "operator_required" });
+  expect(seen).toEqual([{ name: "context", operator: true }]);
+});
+
+test("an operator tool call without a platform port is refused by the executor and creates no approval", async () => {
+  const proposals: Array<{ tool: string; summary: string; rev: number }> = [];
+  const base = { principal: { ...principal, operator: true as const }, service: {} } as unknown as ControlContext;
+  const port = createAdminPort({
+    principal: { ...principal, operator: true as const }, tenant: null, currentAgent: { ownerAccountId: "alice", agentId: "current" }, usable: async () => true,
+    context: () => base, confirm: () => ({}), proposeControl: (p, rev) => { proposals.push({ tool: p.tool, summary: p.summary, rev }); return {}; }, receipt: () => {},
+  });
+  expect(await port.invoke("delete_group", { groupId: "g1" }, signal())).toMatchObject({ ok: false, code: "operator_required" });
+  expect(proposals).toEqual([]);
+});

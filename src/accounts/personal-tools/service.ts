@@ -104,7 +104,7 @@ import { MachineExecutionError, type MachineExecutionPort } from "../machine-pro
 import { chatOperationName, describeSelf, selfContextSection, selfOperationStatuses, type SelfContextInput } from "./self-context.ts";
 import { adminRefusal, type AdminRefusal } from "./admin-protocol.ts";
 import { createAdminPort } from "./admin-port.ts";
-import { chatControlTools, TENANT_AGENT_TOOLS, type ControlPrincipal } from "../../control/catalog.ts";
+import { chatControlTools, chatOperatorTools, TENANT_AGENT_TOOLS, type ControlPrincipal } from "../../control/catalog.ts";
 import { executeControlTool, type ControlContext } from "../../control/execute.ts";
 import type { TenantToolClient } from "../../control/tenant-client.ts";
 import { SelfExecutionError, type SelfExecutionPort, type SkillsExecutionPort } from "./self-protocol.ts";
@@ -413,6 +413,8 @@ export interface ChannelPublisherPort {
 export interface AdminWiring {
   context: (principal: ControlPrincipal) => ControlContext | null;
   tenant: TenantToolClient | null;
+  /** Whether the account is listed in the platform `operatorAccounts` setting; read fresh at every use, never cached. */
+  isOperator?: (userId: string) => boolean;
 }
 
 export interface PersonalToolsServiceOptions {
@@ -981,7 +983,7 @@ export class PersonalToolsService implements PersonalHttpService {
     if (this.#updateAgent !== undefined) ops.add("update_config");
     if (this.#execution?.mcp !== undefined) for (const op of MCP_OPERATIONS) ops.add(op);
     if (this.#invokeAgentSkills !== undefined) for (const op of ["info", "list", "install", "enable"]) ops.add(`host_skills.${op}`);
-    if (this.#admin !== null) for (const tool of chatControlTools()) ops.add(chatOperationName(tool.name));
+    if (this.#admin !== null) for (const tool of [...chatControlTools(), ...chatOperatorTools()]) ops.add(chatOperationName(tool.name));
     if (tracked?.sharedPlugins != null) {
       ops.delete("update_config");
       for (const op of MCP_OPERATIONS) ops.delete(op);
@@ -2165,8 +2167,13 @@ export class PersonalToolsService implements PersonalHttpService {
   #adminRefusal(tracked: Tracked, provider: PersonalRequestSource["provider"], delegated: boolean): AdminRefusal | null {
     return adminRefusal({ provider, authority: tracked.authority, delegated, sharedPlugins: tracked.sharedPlugins !== null, rehearsal: this.#rehearsal, wired: this.#admin !== null });
   }
-  #adminStatusInput(tracked: Tracked, provider: PersonalRequestSource["provider"], delegated: boolean): { refusal: AdminRefusal | null; tools: readonly string[] } {
-    return { refusal: this.#adminRefusal(tracked, provider, delegated), tools: chatControlTools().map(tool => tool.name) };
+  /** Whether `accountId` is a platform operator right now (fresh read of the platform setting; a read failure means no). */
+  #isOperatorAccount(accountId: string): boolean {
+    try { return this.#admin?.isOperator?.(accountId) === true; } catch { return false; }
+  }
+  #adminStatusInput(tracked: Tracked, provider: PersonalRequestSource["provider"], delegated: boolean): { refusal: AdminRefusal | null; tools: readonly string[]; operatorTools: readonly string[]; operator: boolean } {
+    return { refusal: this.#adminRefusal(tracked, provider, delegated), tools: chatControlTools().map(tool => tool.name),
+      operatorTools: chatOperatorTools().map(tool => tool.name), operator: this.#isOperatorAccount(principalAccountId(tracked.authority)) };
   }
 
   /** The text is held only while this process holds the task's result; after a restart nothing can be published. */
@@ -2401,7 +2408,8 @@ export class PersonalToolsService implements PersonalHttpService {
         // A rehearsal start is read+write only if the boundary was verified too (`verified`), otherwise read-only.
         executorVerified: this.#inProcess === null && gateOpen && verified,
         self: { userId, ...(this.#scheduleConversations?.availability(request, userId) ?? { scheduleConversationKind: null }), ownerDisplayName: request.agent.ownerAccountId === userId ? null : this.#ownerDisplayName?.(request.agent.ownerAccountId) ?? null, machinesAvailable: this.#machines !== undefined && !this.#rehearsal && delegation === null && request.source.provider !== "digital_twin", implementedOperations: delegation === null ? this.#implementedSelfOperations(undefined, userId) : new Set(["describe"]),
-          adminTools: chatControlTools().map(tool => tool.name), adminRefusal: this.#adminRefusal(tracked, request.source.provider, delegation !== null) },
+          adminTools: chatControlTools().map(tool => tool.name), adminRefusal: this.#adminRefusal(tracked, request.source.provider, delegation !== null),
+          adminOperatorTools: chatOperatorTools().map(tool => tool.name), adminOperator: this.#isOperatorAccount(userId) },
         ...(execution.loadAgent ? { load: execution.loadAgent } : {}),
         ...(teamContext === null ? {} : { team: teamContext }) });
       input = { ...built.input, ...(images?.length ? { attachments: images } : {}), ...(delegation === null && request.source.provider !== "digital_twin" ? {} : { knowloomKbs: [], mcpServers: [] }) }; tracked.maxWallSeconds = built.maxWallSeconds;
@@ -3165,15 +3173,16 @@ export class PersonalToolsService implements PersonalHttpService {
           if (this.#adminRefusal(tracked, request.source.provider, delegation !== null) !== null || this.#admin === null) return {};
           const wiring = this.#admin;
           const accountId = principalAccountId(tracked.authority);
-          const principal: ControlPrincipal = { userId: accountId, displayName: this.#ownerDisplayName?.(accountId) ?? accountId, preset: "management", channel: "chat" };
+          const operator = this.#isOperatorAccount(accountId);
+          const principal: ControlPrincipal = { userId: accountId, displayName: this.#ownerDisplayName?.(accountId) ?? accountId, preset: "management", channel: "chat", ...(operator ? { operator: true as const } : {}) };
           const live = () => this.#store.readRequest(accountId, tracked.requestId);
-          return { admin: createAdminPort({
+          return { ...(operator ? { adminOperator: true as const } : {}), admin: createAdminPort({
             principal, context: () => wiring.context(principal), tenant: wiring.tenant, currentAgent: { ownerAccountId: request.agent.ownerAccountId, agentId: request.agent.agentId },
             // The run's own installation, only when it lives in this account's tenant; otherwise the tool asks for installationId.
             currentInstallation: tracked.installationRef !== null && tracked.installationRef.hostAccountId === accountId ? { installationId: tracked.installationRef.installationId } : null,
             usable: () => this.#selfUsable(tracked),
             confirm: (agentId, change) => this.#proposeSelfChange(tracked, live(), "voxloom_admin.update_agent", change, agentId, accountId),
-            proposeControl: (proposal, expectedRevision) => this.#proposeSelfChange(tracked, live(), `voxloom_admin.${proposal.tool}`,
+            proposeControl: (proposal, expectedRevision) => this.#proposeSelfChange(tracked, live(), chatOperationName(proposal.tool),
               { kind: "control_tool", control: proposal, expectedRevision, patch: {}, items: [] }, proposal.agentId ?? request.agent.agentId, accountId),
             receipt: facts => this.#note(tracked, "task.self_management", facts.outcome === "applied" ? "账号管理操作已执行" : facts.outcome === "refused" ? `账号管理操作未执行：${facts.code ?? "refused"}` : "账号管理变更等待你确认",
               { operation: chatOperationName(facts.tool), outcome: facts.outcome, ...(facts.code === undefined ? {} : { code: facts.code }), ...(facts.agentId === undefined ? {} : { agent_id: facts.agentId }), ...(facts.jobId === undefined ? {} : { job_id: facts.jobId }) },
@@ -4212,7 +4221,7 @@ export class PersonalToolsService implements PersonalHttpService {
       // (publish_agent, add_mcp_server); tenant-executed tools have no confirmable path, so they fail closed.
       try {
         const wiring = this.#admin;
-        const principal: ControlPrincipal = { userId, displayName: this.#ownerDisplayName?.(userId) ?? userId, preset: "management", channel: "chat" };
+        const principal: ControlPrincipal = { userId, displayName: this.#ownerDisplayName?.(userId) ?? userId, preset: "management", channel: "chat", ...(this.#isOperatorAccount(userId) ? { operator: true as const } : {}) };
         const base = wiring?.context(principal) ?? null;
         if (base === null || TENANT_AGENT_TOOLS.has(apply.control.tool)) throw new Error("admin_unavailable");
         const result = await executeControlTool(apply.control.tool, apply.control.args, { ...base, ownerConfirmed: true });
