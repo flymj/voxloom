@@ -144,6 +144,23 @@ installable web app (`display: standalone`). After the first sign-in, the
 browser keeps the token; reconnecting the live transcript reloads history
 instead of staying on “正在思考”.
 
+### Conversational administration
+
+A registered user can manage their own Agents and knowledge bases by talking to
+any Agent in DingTalk, the Workbench or a web task page: list, create, update,
+enable, disable and delete Agents, test and add MCP servers, query knowledge,
+control loops, and create a knowledge base from DingTalk links and bind it to an
+Agent. The tools (`voxloom_admin.*`) share their catalog with the remote MCP
+tools and run as the person's own account, never the operator's.
+
+They are not offered in scheduled runs, delegated runs (agent_call, A2A, digital
+twin, remote MCP), shared-group runs or rehearsals; the Agent's self-context
+says why. Changes that widen an Agent (a new knowledge base or MCP mount, a model
+change, higher thinking effort) are not written: the person approves them by
+replying 「确认 码」 in DingTalk, in the Workbench card or on the Console task
+page within 10 minutes. The Console and CLI remain the place for operator-scope
+administration and for widening confirmations such as publishing to a wider audience.
+
 ## Terminal chat and shared rooms
 
 `pzone-chat` can use VoxLoom accounts and Agents without a PZone server or
