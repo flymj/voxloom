@@ -5,10 +5,20 @@ Family-channel notes for the `voxloom` executable. The shipped version is
 `bun run install:local` copies the latest section into `manifest.json`
 when `--notes` is omitted.
 
+
+## Unreleased
+
+### Outcome memory and memory P0
+
+Spec: `docs/superpowers/specs/2026-11-04-outcome-memory-and-memory-p0-design.md`.
+
+- Outcome memory (`outcome-memory` feature, on in the main line): host-observed tool, web, MCP, knowledge, CLI and capability failures are recorded per target (count, class, hint) in the personal or installation store and injected as `MEMORY_OUTCOMES` on later runs; success retires the failure. It is a reminder, never a gate. Groups get it without `group-memory`. Personal-store observations are now always retrievable, and personal memory blocks are emitted as suffix instruction blocks.
+
 ## 0.1.6 - 2026-11-02
 
 Rebuild release: no functional changes since 0.1.5. Republished through the
 full verify + publish:family pipeline.
+
 
 ## 0.1.5 - 2026-11-02
 

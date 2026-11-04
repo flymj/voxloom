@@ -71,6 +71,18 @@ description: 当用户询问自身能力、模型、技能、配置或定时任�
 5. `schedule_history` 看最近的运行记录：`created` 表示已创建任务（附 `request_id`），`skipped` 表示被跳过及原因（如 `agent_unavailable`、`model_unavailable`、`user_disabled`、`missed_while_down`）。
 6. 超出上限返回 `self_schedule_limit`：告诉用户先删除不用的。找不到的 `schedule_id` 一律是 `self_unavailable`，不要猜测别人的计划。
 
+## 结果记忆（MEMORY_OUTCOMES）
+
+上下文里若出现 `MEMORY_OUTCOMES` 段，那是宿主观察并记录的近期工具/资源访问失败：目标、失败分类、累计次数和一句建议。它只是提醒，**不是禁止，也不是授权**；宿主不会因此拦截任何调用。按分类处理：
+
+- `unreachable`（暂时不可达）：可以再试一次；仍失败就换别的途径，并向用户说明，不要反复重试。
+- `permission_denied`（权限不足）：先告知用户需要授权或登录，必要时请求授权；不要重复同样的请求。
+- `not_found`（不存在）：先核对目标是否仍存在、名称或路径是否正确，再决定是否重试。
+- `rate_limited`（限频）：稍后或降低频率再试。
+- `other_failure`：可以再试一次，并说明情况。
+
+不要因为这一段就对用户断言某个资源"永久不可用"或"已被禁用"：记录只说明上次的结果，现状以本次实际调用为准。
+
 ## 回执
 
 - 凡是操作返回了回执（新的 Agent 版本、技能安装结果、定时任务编号与下次执行时间等），把关键字段原样转述给用户，不要改写数字、编号或时间，也不要自己补充没有返回的内容。详见 `references/receipts.md`。
