@@ -16,7 +16,7 @@ import { memoryDigest, termsSignature } from "../knowledge/memory-tombstones.ts"
 export const MEMORY_ORIGINS = [
   "observer", "observer_fallback", "qa_accumulator", "explicit_distill",
   "explicit_remember", "feedback", "dream", "operator", "agent_tool",
-  "legacy_unknown", "host_outcome",
+  "legacy_unknown", "host_outcome", "extractor",
 ] as const;
 export type MemoryOrigin = (typeof MEMORY_ORIGINS)[number];
 
@@ -493,6 +493,20 @@ export function ensureMemorySchema(db: Database, now: number): void {
     ddl => ddl.replace(/'preference'(\s*)\)/, "'preference','outcome'$1)"), true);
   rebuildWithWiderCheck(db, "memory_injections",
     ddl => ddl.replace("IN ('profile','retrieval')", "IN ('profile','retrieval','outcome')"), false);
+  // Workspace 29 (P1-1): atomic facts. Old rows keep NULL fact_type and are not migrated.
+  addColumn(db, "dynamic_candidates", "fact_type",
+    "TEXT CHECK(fact_type IS NULL OR fact_type IN ('fact','preference','procedure','episode','decision'))");
+  addColumn(db, "dynamic_candidates", "subject", "TEXT");
+  addColumn(db, "dynamic_candidates", "valid_from", "INTEGER");
+  addColumn(db, "dynamic_candidates", "valid_until", "INTEGER");
+  addColumn(db, "dynamic_candidates", "confidence", "REAL");
+  addColumn(db, "dynamic_candidates", "sensitive", "INTEGER NOT NULL DEFAULT 0");
+  addColumn(db, "dynamic_candidates", "use_count", "INTEGER NOT NULL DEFAULT 0");
+  addColumn(db, "dynamic_candidates", "last_used_at", "INTEGER");
+  addColumn(db, "dynamic_candidates", "statement_digest", "TEXT");
+  if (tableExists(db, "dynamic_candidates")) {
+    db.exec("CREATE INDEX IF NOT EXISTS idx_dynamic_candidate_statement ON dynamic_candidates(statement_digest) WHERE status<>'forgotten' AND statement_digest IS NOT NULL");
+  }
 }
 
 export function readMigrationAudit(db: Database): MemoryMigrationAudit | null {

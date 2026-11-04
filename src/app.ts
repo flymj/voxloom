@@ -11,6 +11,7 @@ import { ChatAdapter, ensureChatConnection } from "./channels/chat/adapter.ts";
 import { resolveLocalExecution } from "./config/local-execution.ts";
 import { drainMemoryOutbox } from "./knowledge/memory-outbox.ts";
 import { loadTenantAgentDefinition, resolveAgentRuntimeModel } from "./accounts/personal-tools/agent-run.ts";
+import { PLATFORM_DEFAULT_MODEL_ID } from "./config/managed-model-selection.ts";
 import { OutcomeMemory } from "./knowledge/outcome-memory.ts";
 import { PERSONAL_MAX_ACTIVE } from "./knowledge/memory-lifecycle.ts";
 import { handleNegativeFeedback } from "./knowledge/memory-feedback.ts";
@@ -1170,6 +1171,15 @@ export class AppHost {
       try { groupTraces = new PersonalTraceStore(paths.root); } catch { /* group runs go untraced */ }
       dispatcher = new Dispatcher({
         localExecutionDisabled,
+        // P1-1: the serve process's in-process Runtime extracts atomic facts for direct-chat personal runs.
+        factExtractor: {
+          complete: async input => await runtime!.completePrompt({
+            requestId: `memory-extract:${crypto.randomUUID()}`,
+            telemetry: { source: "unknown", correlationId: "memory-extract" },
+            modelId: resolveAgentRuntimeModel(paths, { agentId: "memory-extract", ...(input.ownerAccountId === "" ? {} : { ownerAccountId: input.ownerAccountId }) }, input.modelId ?? PLATFORM_DEFAULT_MODEL_ID),
+            systemPrompt: input.system, message: input.user, signal: input.signal,
+          }),
+        },
         paths,
         ...(groupTraces === undefined ? {} : { trace: groupTraces }),
         webAccessDefault: () => platformWebAccessEnabled(paths),

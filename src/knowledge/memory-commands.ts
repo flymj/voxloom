@@ -207,6 +207,8 @@ function proposeFor(store: WorkspaceStore, kind: MemoryActionKind, candidateIds:
   }
 }
 
+const SECRET_REPLY = "内容像是密钥或令牌，未保存。";
+
 function rememberGroup(
   store: WorkspaceStore,
   input: { senderId: string; now: number; inboxId?: string; installationKind?: InstallationKind; governance?: MemoryGovernance },
@@ -249,7 +251,7 @@ function rememberGroup(
       message: `这段内容之前被拒绝或撤下过。如果确实要恢复，请回复「恢复记忆 ${result.shortCode ?? ""}」。` };
   }
   if (result.outcome === "suppressed") {
-    return { handled: true, memoryRefs: [], message: "这条内容现在不能记下。" };
+    return { handled: true, memoryRefs: [], message: result.reason === "secret_detected" ? SECRET_REPLY : "这条内容现在不能记下。" };
   }
   const entry = result.entry;
   if (entry.status === "active") {

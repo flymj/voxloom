@@ -19,6 +19,7 @@ import { featureEnabled } from "../../config/features.ts";
 import { readSettings } from "../../config/settings.ts";
 import { SHARED_MCP_HIGH_HOURLY_LIMIT, SHARED_MCP_WRITE_HOURLY_LIMIT, sharedMcpEntryStatus } from "../../mcp/shared-mcp.ts";
 import { DynamicKnowledgeService } from "../../knowledge/dynamic-service.ts";
+import { extractFacts, recordExtractedFacts, type FactExtractorPort } from "../../knowledge/fact-extractor.ts";
 import { knowledgeSignalKind } from "../../knowledge/conversation-observer.ts";
 import { isKnowledgeQuestion } from "../../knowledge/intent.ts";
 import { ForegroundMemoryInjection, planForegroundMemory } from "../../knowledge/memory-profile.ts";
@@ -315,7 +316,7 @@ interface Tracked {
   /** Host-observed tool/resource outcomes of this run (outcome memory). */
   outcomes: RunOutcomeCollector;
   /** Personal memory of this private task (owner x agent store), when the feature is on and the store opened. */
-  personal?: { store: WorkspaceStore; accountId: string; agentId: string; question: string; seq: number; candidateIds: string[]; learned: boolean; recordedOutcomes?: boolean; sourceForgetEpoch: number };
+  personal?: { store: WorkspaceStore; accountId: string; agentOwnerId: string; agentId: string; question: string; seq: number; candidateIds: string[]; learned: boolean; recordedOutcomes?: boolean; sourceForgetEpoch: number };
   /** Executor mode: the executor chosen at start (dispatch, resume, status, cancel, await, release all use it). Null in-process. */
   target: ExecTarget | null;
   knowledge?: PersonalKnowledgeLease;
@@ -470,6 +471,10 @@ export interface PersonalToolsServiceOptions {
   installationTextGuards?: (installationId: string, hostAccountId: string) => InstallationTextGuards | null;
   /** Personal memory (feature "personal-memory"): opens the owner x agent store. Absent: private tasks neither learn nor inject. */
   personalMemory?: { open(scope: { accountId: string; agentId: string }): WorkspaceStore };
+  /** P1-1: cheap-model completion used to extract atomic facts after a completed personal run. Absent = episode fallback only. */
+  factExtractor?: FactExtractorPort;
+  /** The Agent's memory model (`memoryModelId ?? modelId`, resolved), or null for the platform default. */
+  memoryModelFor?: (ownerAccountId: string, agentId: string) => string | null;
   skillSharing?: { grants: Pick<GrantResolver, "forRun"> | null; bindingEpoch: (installationId: string) => number | null;
     /** Host-only ledger + live installation validation. Never derived from model input. */
     groupInstallation?: (request: PersonalTaskRequest) => GroupSkillInstallContext | null;
@@ -671,6 +676,8 @@ export class PersonalToolsService implements PersonalHttpService {
   readonly #skillSharing: PersonalToolsServiceOptions["skillSharing"];
   readonly #installationTextGuards: PersonalToolsServiceOptions["installationTextGuards"];
   readonly #personalMemory: PersonalToolsServiceOptions["personalMemory"];
+  readonly #factExtractor: FactExtractorPort | null;
+  readonly #memoryModelFor: PersonalToolsServiceOptions["memoryModelFor"];
   #memoryService: PersonalMemoryService | undefined;
   readonly #sharedMcp: PersonalSharedMcpPort | undefined;
   readonly #sharedPlugins: PersonalSharedPluginPort | undefined;
@@ -784,6 +791,8 @@ export class PersonalToolsService implements PersonalHttpService {
     this.#skillSharing = options.skillSharing;
     this.#installationTextGuards = options.installationTextGuards;
     this.#personalMemory = options.personalMemory;
+    this.#factExtractor = options.factExtractor ?? null;
+    this.#memoryModelFor = options.memoryModelFor;
     this.#sharedMcp = options.sharedMcp;
     this.#sharedPlugins = options.sharedPlugins;
     this.#nativeCliOwner = process.env.VOXLOOM_NATIVE_CLI_USER_ID ?? options.nativeCliOwner ?? null;
@@ -2542,11 +2551,12 @@ export class PersonalToolsService implements PersonalHttpService {
         } catch { retrieval = []; }
       }
       const outcomes = featureEnabled("outcome-memory") ? new OutcomeMemory(store).activeFailures(now) : [];
-      const plan = planForegroundMemory({ entries: store.memory().listVisible(now, ["active"]), retrieval, outcomes, senderId: userId, now });
+      // The owner's own private run (group-sourced runs returned above): sensitive entries may be injected.
+      const plan = planForegroundMemory({ entries: store.memory().listVisible(now, ["active"]), retrieval, outcomes, senderId: userId, now, allowSensitive: true });
       const port = new ForegroundMemoryInjection(store.memoryInjections(), plan);
       const seq = port.freeze({ inboxId: request.requestId, runtimeSessionId: `personal:${request.requestId}`, sourceForgetEpoch });
       const rechecked = port.recheck(request.requestId, seq);
-      tracked.personal = { store, accountId: userId, agentId: request.agent.agentId, question: message, seq, candidateIds: rechecked.candidateIds, learned: false, sourceForgetEpoch };
+      tracked.personal = { store, accountId: userId, agentOwnerId: request.agent.ownerAccountId, agentId: request.agent.agentId, question: message, seq, candidateIds: rechecked.candidateIds, learned: false, sourceForgetEpoch };
       this.#note(ids, "memory.personal.injected", "个人记忆已注入", {
         profile: plan.selection.filter(item => item.channel === "profile").length,
         retrieval: plan.selection.filter(item => item.channel === "retrieval").length,
@@ -2611,18 +2621,46 @@ export class PersonalToolsService implements PersonalHttpService {
         return;
       }
       store.retainAssistantMessage({ runtimeRunId: tracked.runtimeRunId, actorId: personal.agentId, actorDisplayName: "assistant", text, recordedAt: now, sourceForgetEpoch: epoch });
-      const signalKind = knowledgeSignalKind(personal.question);
-      const questionMessageId = store.inboundMessageId(tracked.requestId);
-      const candidate = new DynamicKnowledgeService(store).observeCompletedTurn({
-        sourceRuntimeRunId: tracked.runtimeRunId, question: personal.question, answer: text,
-        ...(signalKind === null ? {} : { kind: signalKind }),
-        sourceMessageIds: store.listRecentConversationMessages(12).map(message => message.messageId),
-        sourceForgetEpoch: epoch,
-        ...(questionMessageId === null ? {} : { questionMessageId }),
-        proposerActorId: personal.accountId, createdByAgentId: personal.agentId, createdAt: now,
-      });
-      this.#note(tracked, "memory.personal.learned", "个人记忆已处理本轮", { candidates: candidate === null ? 0 : 1 });
+      if (this.#factExtractor !== null) {
+        // Extraction is a model call: it runs detached so the run finishes now. Any failure falls back to the transcript episode.
+        void this.#extractPersonalFacts(tracked, personal, text, epoch);
+        return;
+      }
+      this.#learnEpisode(tracked, personal, text, epoch, now);
     } catch (error) { this.#noteFailure(tracked, "memory.personal.learn_failed", "个人记忆学习失败", error, "warn"); }
+  }
+
+  /** Today's "question + answer" transcript chunk, stored as an `episode` (P1-1 fallback). */
+  #learnEpisode(tracked: Tracked, personal: NonNullable<Tracked["personal"]>, text: string, epoch: number, now: number): void {
+    const store = personal.store;
+    const signalKind = knowledgeSignalKind(personal.question);
+    const questionMessageId = store.inboundMessageId(tracked.requestId);
+    const candidate = new DynamicKnowledgeService(store).observeCompletedTurn({
+      sourceRuntimeRunId: tracked.runtimeRunId ?? tracked.requestId, question: personal.question, answer: text,
+      ...(signalKind === null ? {} : { kind: signalKind }),
+      sourceMessageIds: store.listRecentConversationMessages(12).map(message => message.messageId),
+      sourceForgetEpoch: epoch,
+      ...(questionMessageId === null ? {} : { questionMessageId }),
+      proposerActorId: personal.accountId, createdByAgentId: personal.agentId, createdAt: now,
+      factType: "episode",
+    });
+    this.#note(tracked, "memory.personal.learned", "个人记忆已处理本轮", { candidates: candidate === null ? 0 : 1 });
+  }
+
+  async #extractPersonalFacts(tracked: Tracked, personal: NonNullable<Tracked["personal"]>, text: string, epoch: number): Promise<void> {
+    const runId = tracked.runtimeRunId ?? tracked.requestId;
+    try {
+      const modelId = this.#memoryModelFor?.(personal.agentOwnerId, personal.agentId) ?? null;
+      const facts = await extractFacts({ question: personal.question, answer: text, port: this.#factExtractor!, modelId, ownerAccountId: personal.agentOwnerId });
+      const recorded = recordExtractedFacts(personal.store.memory(), facts, {
+        sourceRuntimeRunId: runId, sourceForgetEpoch: epoch, createdByAgentId: personal.agentId, now: Date.now(),
+      });
+      this.#note(tracked, "memory.extract.recorded", "个人记忆已提取事实", { ...recorded });
+    } catch (error) {
+      this.#noteFailure(tracked, "memory.extract.failed", "事实提取失败，改记为本轮摘录", error, "warn");
+      try { this.#learnEpisode(tracked, personal, text, epoch, Date.now()); }
+      catch (fallback) { this.#noteFailure(tracked, "memory.personal.learn_failed", "个人记忆学习失败", fallback, "warn"); }
+    }
   }
 
   /**

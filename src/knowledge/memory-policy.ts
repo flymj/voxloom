@@ -343,6 +343,10 @@ const SENSITIVE = new RegExp([
   // English
   "(?<![A-Za-z])(?:birthday|address|lives? in|phone|e-?mail|sick|illness|hospital|cancer|chemo(?:therapy)?|therapy|depress(?:ed|ion)|pregnan(?:t|cy)|salary|fired|laid off|lay-?off|divorce[ds]?|colou?r-?blind|diagnos(?:ed|is))(?![A-Za-z])",
 ].join("|"), "iu");
+/** P1-5: whether text touches the sensitive lexicon (personal stores flag it instead of refusing). */
+export function isSensitiveContent(text: string): boolean {
+  return SENSITIVE.test(text.normalize("NFKC"));
+}
 const ATTRIBUTE_ANYWHERE = new RegExp(PERSONAL_ATTRIBUTE, "u");
 
 /**
