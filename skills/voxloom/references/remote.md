@@ -98,15 +98,34 @@ model.
 
 For resource changes, use the same MCP management tools the Runtime exposes
 (`update_agent`, `publish_agent`, `list_knowledge_bases`, `query_knowledge`,
-`list_mcp_servers`, `test_mcp_server`, `add_mcp_server`, `remove_mcp_server`).
+`list_mcp_servers`, `test_mcp_server`, `add_mcp_server`, `remove_mcp_server`,
+`preview_dingtalk_knowledge`, `create_knowledge_base`, `get_knowledge_job`,
+`list_knowledge_jobs`, `cancel_knowledge_job`, `retry_knowledge_job`).
 Resource changes are revisioned; read first, preview/ack when the tool asks,
 and never acknowledge a widening change on the person's behalf. MCP
 `publish_agent` may create a `granted` entry, narrow it, or keep the existing
 audience, but widening to `registered`/`public` or enabling anonymous execution
 needs the owner's interactive confirmation (`voxloom my publish ...` or the
-Console). This release
-attaches **existing** knowledge bases only; it does not create, import, or index
-a knowledge base.
+Console).
+
+### Create a knowledge base from DingTalk documents
+
+1. `preview_dingtalk_knowledge` with the DingTalk links: shows what would be
+   imported. Nothing is created.
+2. `create_knowledge_base` with a required `idempotencyKey`. One job may be
+   active per account (`knowledge_job_active`); it returns a job snapshot.
+3. `get_knowledge_job` once when the person asks; do not poll in a loop.
+   `list_knowledge_jobs`, `cancel_knowledge_job` and `retry_knowledge_job`
+   manage the rest. `dingtalk_login_required` means the person must sign in to
+   DingTalk first (`voxloom my accounts authorize --provider dws`).
+4. When the job is `succeeded`, bind the returned `kbRef` with `update_agent`
+   (`knowloomKbs` is the full list). A new KB is a widening change, so the
+   owner confirms it interactively.
+
+The same tools exist inside a conversation as `voxloom_admin.*` for registered
+DingTalk and Workbench users, running as that person's own account. They are
+unavailable in scheduled, delegated (agent_call/A2A/remote MCP) and shared-group
+runs.
 
 MCP servers can be added remotely with bearer authentication, write capability,
 or an explicitly trusted intranet endpoint:

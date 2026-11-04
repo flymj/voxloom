@@ -10,13 +10,22 @@ when `--notes` is omitted.
 
 ### Personal memory tools and page (memory M4)
 
-- Personal memory read/write through one `PersonalMemoryService` behind `/api/auth/v1/personal-memory` and the Console page 「个人资源 / 记忆」 (list by 档案/观察/待确认/结果, confirm, retire, restore, forget with a second click, 「记住」). The owner may forget in their own personal store. Chat/MCP `voxloom_knowledge` memory tools remain Origin-only until the control plane lands on this line.
+- Personal memory read/write through one `PersonalMemoryService` behind `/api/auth/v1/personal-memory` and the Console page 「个人资源 / 记忆」 (list by 档案/观察/待确认/结果, confirm, retire, restore, forget with a second click, 「记住」). The owner may forget in their own personal store. Chat/MCP `voxloom_knowledge` memory tools land with the control-plane sync on this line.
 
 ### Outcome memory and memory P0
 
 Spec: `docs/superpowers/specs/2026-11-04-outcome-memory-and-memory-p0-design.md`.
 
 - Outcome memory (`outcome-memory` feature, on in the main line): host-observed tool, web, MCP, knowledge, CLI and capability failures are recorded per target (count, class, hint) in the personal or installation store and injected as `MEMORY_OUTCOMES` on later runs; success retires the failure. It is a reminder, never a gate. Groups get it without `group-memory`. Personal-store observations are now always retrievable, and personal memory blocks are emitted as suffix instruction blocks.
+
+### Control-plane program (S1-S4)
+
+Spec: `docs/superpowers/specs/2026-11-04-conversational-administration-design.md`.
+
+- Control plane: the account-scope management tools (Agents, models, MCP servers, knowledge, loops) now live in one catalog and control plane shared by the inbound MCP server and the chat surface.
+- Knowledge-base creation on MCP: `preview_dingtalk_knowledge`, `create_knowledge_base`, `get_knowledge_job`, `list_knowledge_jobs`, `cancel_knowledge_job` and `retry_knowledge_job` (one active job per account, idempotent create, stable errors such as `knowledge_job_active` and `dingtalk_login_required`).
+- Conversational administration: interactive own-account runs (Workbench, web task page, registered DingTalk sender) get the `voxloom_admin.*` tools with the same names and results as MCP. They are unavailable in scheduled, delegated, shared-group and rehearsal runs, with the reason shown in 「关于你自己」. Widening `update_agent` changes return `awaiting_user_approval` and are approved in DingTalk (「确认 码」), the Workbench card or the Console task page.
+- The `voxloom` and `voxloom-self-management` skills document the new tools, flows and refusal codes.
 
 ## 0.1.6 - 2026-11-02
 
@@ -25,6 +34,7 @@ full verify + publish:family pipeline.
 
 
 ## 0.1.5 - 2026-11-02
+
 
 Subtraction program (analysis: `docs/superpowers/specs/2026-10-17-voxloom-subtraction-analysis.md`, status in its section 12) and the general-Agent-only program (`docs/superpowers/specs/2026-10-18-general-agent-only.md`, status in its section 6).
 

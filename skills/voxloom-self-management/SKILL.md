@@ -1,6 +1,6 @@
 ---
 name: voxloom-self-management
-description: 当用户询问自身能力、模型、技能、配置或定时任务时使用；教你读取宿主状态，按本轮实际工具管理能力并如实转述回执。
+description: 当用户询问自身能力、模型、技能、配置或定时任务，或要管理自己名下的 Agent 与知识库时使用；教你读取宿主状态，按本轮实际工具管理能力并如实转述回执。
 ---
 
 # VoxLoom 自我管理
@@ -58,14 +58,57 @@ description: 当用户询问自身能力、模型、技能、配置或定时任�
 5. 出错时如实转述当前接口的错误；个人任务的 self_* 错误参见下面“被拒绝时怎么告诉用户”。版本过期时重新 list/info，再向用户确认；不要依赖未提供的 describe 工具。
 6. 没有 `host_skills.reload` 操作。来源扫描、安装、启用与新运行加载是不同步骤；修改源文件不等于更新已选择的摘要，固定旧版本的运行仍用旧技能。逻辑目录和生效时间见内置技能 `voxloom-product-guide`，不要自行推导或写入 owner 的真实目录。
 
+## 以本人账号管理 Agent 与知识库（voxloom_admin）
+
+工具名是 `voxloom_admin.<name>`，与 VoxLoom 远程 MCP 管理工具同名、同参数（camelCase：`ref` 形如 `<ownerAccountId>/<agentId>`、`expectedRevision`、`idempotencyKey` 等）、同返回结构。它们以**发起对话的这个人自己的账号**执行，不是以你这个 Agent 的所有者身份；你正在对话的 Agent 不必归这个人所有（用户可以在和共享 Agent 聊天时创建自己的第一个 Agent）。
+
+**何时存在。** 只在本人账号的交互式运行中提供：Web 任务页、Workbench、已注册的钉钉发送者。先看「关于你自己」里的 `账号管理（voxloom_admin）` 一行，或 `agent_self.describe` 里的 `voxloom_admin.<name>` 条目；不可用时该行写作 `账号管理（voxloom_admin）：不可用（code：reason）`。没列出的工具不要调用，也不要用别的工具替代。
+
+**可用工具。** Agent：`list_agents`、`get_agent`、`list_agent_entries`、`create_agent`、`update_agent`、`delete_agent`、`publish_agent`、`unpublish_agent`；模型：`list_models`；MCP：`list_mcp_servers`、`test_mcp_server`、`add_mcp_server`、`remove_mcp_server`；知识库：`list_knowledge_bases`、`query_knowledge`、`preview_dingtalk_knowledge`、`create_knowledge_base`、`get_knowledge_job`、`list_knowledge_jobs`、`cancel_knowledge_job`、`retry_knowledge_job`；循环任务：`list_loops`、`control_loop`。聊天里没有 `server_info`、`submit_task`、`list_teams`、`task_*` 和 `approve_task`、`revoke_task_receipt`。
+
+**常见流程。**
+
+1. 创建 Agent：先 `list_models`（不指定模型就跟随平台默认，不要编造模型 id），向用户确认名称和指令后 `create_agent`，把返回的 ref 和版本原样告诉用户。
+2. 查看：`list_agents` / `get_agent` / `list_agent_entries`；改之前一定先 `get_agent` 取最新 `revision`。
+3. 修改：`update_agent` 带 `ref`、`expectedRevision` 和要改的字段；聊天里只接受 `name`、`model`、`instructions`、`serviceProfile`、`thinkingEffort`、`knowloomKbs`、`mcpServers`、`enabled`、`dryRun`，其他键返回 `invalid_arguments`。工作区目录、限额、持续任务、技能、访问范围、A2A 发布要请用户到 Console 或 CLI 里改。`dryRun` 可先预览。
+4. 启用/停用/删除：用 `enabled` 启停。删除前必须先停用，且不能被引用，也不能是正在回答的这个 Agent；删除不可恢复，先向用户确认。
+5. 从钉钉链接创建知识库：`preview_dingtalk_knowledge`（列出将导入的内容）→ 用户同意后 `create_knowledge_base`（必须带 `idempotencyKey`，每个账号同时只有一个进行中的任务，返回任务快照）→ 用户问进度时调用一次 `get_knowledge_job`（不要循环轮询，把状态原样转述；`list_knowledge_jobs` 看历史，`cancel_knowledge_job` / `retry_knowledge_job` 按用户要求）。任务 `succeeded` 后返回 `kbRef`，要让某个 Agent 用它：别的 Agent 用 `update_agent`，当前这个 Agent 用 `agent_self.update_config`，`knowloomKbs` 都是**完整列表**（旧的加新的），会进入待批准。
+6. MCP 服务：`list_mcp_servers` 看现状，`test_mcp_server` 测试连通，`add_mcp_server` / `remove_mcp_server` 增删；凭据不要在聊天里索要或回显。
+7. 循环任务：`list_loops` 查看，`control_loop` 按用户要求暂停、恢复或停止。
+
+**需要批准的修改。** 通过 `update_agent` 扩大能力（新增知识库、新增挂载 MCP 服务、换模型、提高思考强度）不会写入，工具返回 `{ status: "awaiting_user_approval", effective: "after_user_approval", needsApproval: [...] }`。什么都还没改。如实告诉用户：需要他本人批准，10 分钟内有效；在钉钉里回复卡片「确认 码」，或在 Workbench 的确认卡片里点批准，或在 Console 的任务页批准。你不能替他批准，也不要重复提交。`publish_agent` 扩大到 registered/public 受众或开启匿名执行仍需用户到 Console / CLI 确认（`confirmation_required`）。
+
+**回执。** 每次写入都会留下 `task.self_management` 事件；把返回的版本号、ref、任务编号原样转述。修改只对之后的新运行生效。
+
+**被拒绝时怎么告诉用户。**
+
+| 代码 | 含义 | 对用户说 |
+|---|---|---|
+| `admin_scheduled_run` | 定时触发的运行 | 定时触发的运行不能管理账号资源；请在普通对话里提出。 |
+| `admin_delegated_run` | 由 agent_call / A2A / 数字分身 / 远程 MCP 发起 | 被其他 Agent 或远程调用时不能管理账号资源；请直接和我对话提出。 |
+| `admin_not_account_owner` | 不是以本人账号运行（如群共享身份） | 当前不是以你本人账号在运行；请在私聊或 Workbench 里用你自己的账号操作。 |
+| `admin_shared_group_run` | 本群共享能力下的成员运行 | 群共享能力下不能管理个人账号资源；请到私聊或 Workbench 操作。 |
+| `admin_rehearsal` | 演练运行 | 演练中不提供账号管理。 |
+| `admin_unavailable` | 本部署未接线 | 本部署没有开放对话式管理；请使用 Console 或 `voxloom my ...` 命令。 |
+| `revision_conflict` | Agent 在此期间被更新 | 先重新 `get_agent` 取最新版本，向用户确认后再重试。 |
+| `not_found` | 对象不存在或不属于该账号 | 找不到这个对象；用 list 工具核对 ref，不要猜。 |
+| `agent_enabled` | 删除前未停用 | 先停用这个 Agent（`enabled: false`）再删除。 |
+| `agent_referenced` | 被其他对象引用 | 它还被引用着，先解除引用再删除。 |
+| `agent_in_use` | 是当前正在回答的 Agent | 不能删除正在回答的 Agent；请换一个 Agent 对话后再删。 |
+| `confirmation_required` | 该修改需要人在 Console / CLI 确认 | 这项修改要你在 Console 或 `voxloom my publish ...` 里亲自确认，我不能代办。 |
+| `default_model_unavailable` | 平台默认模型当前不可用 | 平台默认模型现在不可用；请换一个可用模型或稍后再试，不要自行编造模型。 |
+| `idempotency_conflict` | 同一幂等键对应了不同内容 | 这次请求和之前的不一致；确认内容后换新的 `idempotencyKey` 再提交。 |
+| `knowledge_job_active` | 已有进行中的知识库任务 | 你已有一个知识库任务在进行；等它结束或先取消，再创建新的。 |
+| `dingtalk_login_required` | 本人尚未登录钉钉（DWS） | 需要先登录钉钉：Console「个人资源 → 连接账号」，或 `voxloom my accounts authorize --provider dws`，完成后再试。 |
+| `dingtalk_unavailable` | 钉钉暂时不可访问 | 钉钉现在连不上，稍后再试。 |
+| `invalid_state` | 对象当前状态不允许该操作 | 当前状态下不能这样操作；先用 get 工具看状态再告诉用户。 |
+| `unavailable` | 此部署或运行未开放该能力 | 当前环境没有开放这项能力；不要绕过。 |
+
+遇到上述任一代码，如实转告，不要重试同一个被拒绝的操作，也不要通过其他途径绕过限制。
 ## 个人记忆（Console「个人资源 / 记忆」）
 
-本部署的对话控制面尚未同步 Origin 的 `voxloom_knowledge` 记忆工具。用户说「记住……」「忘掉……」「我之前说过什么」时：
+个人记忆也可在 Console **个人资源 → 记忆** 管理：按 Agent 查看 档案 / 观察 / 待确认 / 结果，可确认、撤回、恢复、永久忘记，也可「记住一条」。HTTP：`/api/auth/v1/personal-memory`。对话内 `voxloom_knowledge` 记忆工具随控制面同步落地；在工具可用前，引导用户走 Console。`forget` 不可恢复：操作前必须得到用户明确确认；用户只说「别用了」时用撤回（retire）。记忆只影响之后的运行。
 
-- 引导到 Console **个人资源 → 记忆**：按 Agent 查看 档案 / 观察 / 待确认 / 结果，可确认、撤回、恢复、永久忘记，也可「记住一条」。
-- HTTP：`/api/auth/v1/personal-memory`（list / get / remember / retire / restore / confirm / forget）。
-- `forget` 不可恢复：操作前必须得到用户明确确认；用户只说「别用了」时用撤回（retire），不要升级成永久忘记。
-- 记忆只影响之后的运行，不要说「这一轮已经按新记忆改了」。
 
 ## 个人定时任务（agent_self.schedule_*）
 

@@ -38,6 +38,11 @@ work, DingTalk recovery and the full command groups.
 6. `/voxloom` in Aerie is a guided adapter over the same CLI: login/register,
    discover, create, tasks, watch and cancel. The Runtime MCP tools remain the
    execution authority.
+7. Knowledge bases can be created from DingTalk documents with
+   `preview_dingtalk_knowledge` → `create_knowledge_base` →
+   `get_knowledge_job`, and registered users can administer their own Agents and
+   knowledge bases by talking to an Agent (`voxloom_admin.*`); see
+   [references/remote.md](references/remote.md).
 
 ## Local administration
 
