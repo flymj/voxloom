@@ -2,6 +2,7 @@ import { assertManagedModelSelection } from "../config/managed-model-selection.t
 import { memoryScopeKindOf, type MemoryScopeKind } from "./memory-scope-marker.ts";
 import { DreamLedger, ensureDreamLedgerSchema } from "./dream-ledger.ts";
 import { ensureMemorySchema } from "./memory-schema.ts";
+import { OutcomeIndex } from "../knowledge/outcome-memory.ts";
 import { MemoryInjectionStore } from "../knowledge/memory-profile.ts";
 import { entryFromRow, MemoryLifecycleService, type MemoryEntry } from "../knowledge/memory-lifecycle.ts";
 import { enqueueMemoryCommand, MemoryOutboxWorker, type OutboxHandler, type OutboxRegistryPort, type OutboxSettler } from "../knowledge/memory-outbox.ts";
@@ -85,7 +86,7 @@ function ensureDynamicCandidateShortCodes(database: Database, generate: () => st
   }
 }
 
-export const WORKSPACE_SCHEMA_VERSION = 27;
+export const WORKSPACE_SCHEMA_VERSION = 28;
 /**
  * M2-c/M2-d read filter for group memory: only active group rows that have
  * not expired. Expiry is checked at read time, not by the hourly cleanup.
@@ -410,7 +411,7 @@ export interface DynamicKnowledgeCandidate {
 
 export type DynamicKnowledgeKind = "solution" | "decision" | "suggestion" | "issue";
 /** Stored entries (M3): conventions from 记住： or Dream; preferences only in direct installations. */
-export type StoredMemoryKind = DynamicKnowledgeKind | "convention" | "preference";
+export type StoredMemoryKind = DynamicKnowledgeKind | "convention" | "preference" | "outcome";
 
 export interface ResponseFeedbackRecord {
   responseId: string;
@@ -1035,7 +1036,7 @@ export class WorkspaceStore {
           return;
         }
         if (
-          ![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, WORKSPACE_SCHEMA_VERSION].includes(existing.schema_version) ||
+          ![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, WORKSPACE_SCHEMA_VERSION].includes(existing.schema_version) ||
           existing.workspace_id !== workspaceId ||
           existing.installation_id !== installationId
         ) {
@@ -2376,6 +2377,12 @@ export class WorkspaceStore {
     this.#assertOpen();
     const memory = this.memory();
     return new MemoryInjectionStore(this.#database, this.#now, (id) => memory.get(id), (actorId) => memory.memberSettings(actorId), this.memoryScopeKind());
+  }
+
+  /** Outcome memory: per-target failure counters (workspace 28). */
+  outcomeIndex(): OutcomeIndex {
+    this.#assertOpen();
+    return new OutcomeIndex(this.#database);
   }
 
   /** "personal" when the workspace carries a personal-memory scope marker (design 15), else "group". */

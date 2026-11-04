@@ -113,7 +113,7 @@ test("v19 migration preserves historical journal as legacy and rebuild never ove
     DROP TABLE dream_journal; ALTER TABLE old_journal RENAME TO dream_journal; DROP TABLE dream_chunk_days; DROP TABLE dream_days; DROP TABLE dream_chunks;
     UPDATE workspace_meta SET schema_version=19`); db.close();
   f.reopen();
-  expect(f.store.identity().schemaVersion).toBe(27); // current workspace version (Codex fix D1)
+  expect(f.store.identity().schemaVersion).toBe(28); // current workspace version (Codex fix D1)
   f.store.rebuildDreamJournal();
   expect(f.store.getDreamJournal("2026-09-27")).toEqual({...original,legacy:true});
   const migrated = new Database(path);

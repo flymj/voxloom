@@ -18,6 +18,7 @@ const KIND_LABELS: Record<StoredMemoryKind, string> = {
   issue: "问题线索",
   convention: "约定",
   preference: "偏好",
+  outcome: "访问结果",
 };
 
 export interface KnowledgeObservationDraft {

@@ -26,7 +26,7 @@ export type InstallationKind = "group" | "direct";
  * "personal" is a person x agent store whose owner is its own steward.
  */
 export type MemoryGovernance = "group" | "personal";
-export type MemoryKind = DynamicKnowledgeKind | "convention" | "preference";
+export type MemoryKind = DynamicKnowledgeKind | "convention" | "preference" | "outcome";
 
 export const MEMORY_KINDS: readonly MemoryKind[] = ["solution", "decision", "suggestion", "issue", "convention", "preference"];
 
