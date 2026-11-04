@@ -9,11 +9,12 @@ import { explain } from "./messages.ts";
 import { parseShareSource, parseSharedMcp, SHARING_STATUS_LABELS, type Conversation, type Installation } from "./model.ts";
 import { createShareSourceSection, shareSourceApplies } from "./share-source.ts";
 import { createSharedSkillsSection } from "./shared-skills.ts";
+import { createGroupProfileSection } from "./group-profile.ts";
 import { dreamJournal, type DreamJournal } from "./view.ts";
 
 export type SessionAction = "pause" | "resume" | "unbind" | "reply-mode" | "web-access" | "task-mode" | "text-guards";
 const TEXT_GUARD_LABELS = [["incompleteTurn", "未完成回合续跑"], ["language", "语言守卫"], ["fragmentary", "残缺回答重写"], ["emptyDeliveryWording", "空交付措辞检测"], ["conversationCollapse", "对话塌缩"]] as const;
-export type FoldName = "binding" | "run-policy" | "knowledge" | "sharing" | "journal";
+export type FoldName = "binding" | "run-policy" | "knowledge" | "sharing" | "journal" | "profile";
 
 export const STATE_TEXT: Record<Installation["state"], string> = { active: "已绑定", paused: "已暂停", unbound_retained: "已解绑保留" };
 export const stateKind = (state: Installation["state"]) => state === "active" ? "ok" as const : state === "paused" ? "warn" as const : "neutral" as const;
@@ -166,6 +167,13 @@ export function buildSessionDetail(o: DetailOptions) {
     knowledgeFold!.body.append(knowledge.node);
     void knowledge.refresh();
   }) : null;
+
+  // group-memory-basic only: just the read-only 群档案; the full 群知识 fold above replaces it with `group-memory`.
+  if (!groupMemory && featureOn("group-memory-basic")) {
+    const profileFold = fold("profile", "群档案", () => "常驻规则", false, () => {
+      profileFold.body.append(createGroupProfileSection({ ctx, installationId: item.installationId, writable: o.writable, alive }));
+    });
+  }
 
   // --- 群共享 ---------------------------------------------------------------------------------------------------
   const sharedMode = item.groupShareMode ?? (parseSharedMcp(item.sharedMcp).length ? "mcp" : "none");

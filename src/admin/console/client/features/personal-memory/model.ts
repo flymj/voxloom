@@ -2,7 +2,11 @@
 export interface MemoryEntry {
   candidateId: string; shortCode: string; title: string; excerpt: string; kind: string; tier: string | null;
   use: "profile" | "retrieval"; status: string; origin: string; createdAt: number; expiresAt: number | null; revision: number;
+  /** P2-3: the entry lives in the account's cross-Agent store (read through the pseudo Agent {@link PERSON_AGENT}). */
+  person?: true;
 }
+/** Pseudo Agent id that addresses the cross-Agent layer in every personal-memory route. */
+export const PERSON_AGENT = "_person";
 export interface MemoryAgent { agentId: string; name: string }
 
 const base = "/api/auth/v1/personal-memory";
@@ -32,13 +36,14 @@ export function parseAgents(value: unknown, userId: string | undefined): MemoryA
   });
 }
 
-export type MemoryGroupKey = "profile" | "observation" | "pending" | "outcome" | "retired";
+export type MemoryGroupKey = "profile" | "person" | "observation" | "pending" | "outcome" | "retired";
 export const GROUPS: ReadonlyArray<readonly [MemoryGroupKey, string]> = [
-  ["profile", "档案"], ["observation", "观察"], ["pending", "待确认"], ["outcome", "结果（outcome）"], ["retired", "已撤销"],
+  ["profile", "档案"], ["person", "跨 Agent"], ["observation", "观察"], ["pending", "待确认"], ["outcome", "结果（outcome）"], ["retired", "已撤销"],
 ];
 
 export function groupOf(entry: MemoryEntry): MemoryGroupKey {
   if (entry.status === "retired") return "retired";
+  if (entry.person === true) return "person";
   if (entry.status === "pending") return "pending";
   if (entry.kind === "outcome") return "outcome";
   return entry.tier === "confirmed" ? "profile" : "observation";

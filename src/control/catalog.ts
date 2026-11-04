@@ -68,6 +68,7 @@ const dingtalkLinks = { type: "array", minItems: 1, maxItems: 50, items: { type:
 const jobIdProperty = { type: "string", pattern: "^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$" };
 
 const memoryAgentIdProperty = { type: "string", minLength: 1, maxLength: 128, description: "The Agent whose personal memory is addressed; required over MCP, defaults to the current Agent in chat." };
+const memoryScopeProperty = { type: "string", enum: ["agent", "person"], description: "agent (default): this Agent's own memory. person: the account's cross-Agent layer (称呼、语言、时区、角色、团队 — non-sensitive preferences and identity facts about the owner); agentId is then not needed." };
 const memoryIdProperty = { type: "string", minLength: 1, maxLength: 128 };
 
 const operatorIdProperty = { type: "string", minLength: 1, maxLength: 128 };
@@ -183,29 +184,29 @@ const TOOL_SPECS: McpToolSpec[] = [
   { name: "list_knowledge_jobs", description: "The principal's recent knowledge jobs, newest first.", inputSchema: { type: "object", properties: {}, additionalProperties: false } },
   { name: "cancel_knowledge_job", description: "Cancel a running knowledge job.", inputSchema: { type: "object", properties: { jobId: jobIdProperty }, required: ["jobId"], additionalProperties: false } },
   { name: "retry_knowledge_job", description: "Retry a failed knowledge job from where it stopped.", inputSchema: { type: "object", properties: { jobId: jobIdProperty }, required: ["jobId"], additionalProperties: false } },
-  { name: "list_memories", description: "List the entries of this account's personal memory for one Agent (excerpts only). status active (default), pending (awaiting confirmation) or all. In chat agentId defaults to the current Agent.", inputSchema: { type: "object", properties: {
-    agentId: memoryAgentIdProperty, status: { type: "string", enum: ["active", "pending", "all"] }, limit: { type: "integer", minimum: 1, maximum: 500 },
+  { name: "list_memories", description: "List the entries of this account's personal memory for one Agent (excerpts only); scope person lists the cross-Agent layer. status active (default), pending (awaiting confirmation) or all. In chat agentId defaults to the current Agent.", inputSchema: { type: "object", properties: {
+    agentId: memoryAgentIdProperty, scope: memoryScopeProperty, status: { type: "string", enum: ["active", "pending", "all"] }, limit: { type: "integer", minimum: 1, maximum: 500 },
   }, additionalProperties: false } },
   { name: "memory_metrics", description: "Counts and recent usage of this account's personal memory for one Agent: entries by class, additions, injections and most-used entries of the last 7 days. Read-only. In chat agentId defaults to the current Agent.", inputSchema: { type: "object", properties: {
-    agentId: memoryAgentIdProperty,
+    agentId: memoryAgentIdProperty, scope: memoryScopeProperty,
   }, additionalProperties: false } },
   { name: "get_memory", description: "Read one personal memory entry in full (up to 64k characters). In chat agentId defaults to the current Agent.", inputSchema: { type: "object", properties: {
-    agentId: memoryAgentIdProperty, candidateId: memoryIdProperty,
+    agentId: memoryAgentIdProperty, scope: memoryScopeProperty, candidateId: memoryIdProperty,
   }, required: ["candidateId"], additionalProperties: false } },
-  { name: "remember", description: "Remember one fact or preference in this account's personal memory for an Agent, as the owner (confirmed immediately). Permission or credential statements are refused. The memory affects future runs only. idempotencyKey is required; a replay returns the same entry. In chat agentId defaults to the current Agent.", inputSchema: { type: "object", properties: {
-    agentId: memoryAgentIdProperty, text: { type: "string", minLength: 1, maxLength: 4000 }, idempotencyKey: { type: "string", minLength: 1, maxLength: 200 },
+  { name: "remember", description: "Remember one fact or preference in this account's personal memory for an Agent, as the owner (confirmed immediately); scope person stores a non-sensitive preference or identity fact about the owner (name, language, time zone, role, team) for every Agent, otherwise refused with person_scope_refused. A credential-like text is refused with secret_detected. Permission or credential statements are refused. The memory affects future runs only. idempotencyKey is required; a replay returns the same entry. In chat agentId defaults to the current Agent.", inputSchema: { type: "object", properties: {
+    agentId: memoryAgentIdProperty, scope: memoryScopeProperty, text: { type: "string", minLength: 1, maxLength: 4000 }, idempotencyKey: { type: "string", minLength: 1, maxLength: 200 },
   }, required: ["text", "idempotencyKey"], additionalProperties: false } },
   { name: "recall_memory", description: "Search this account's personal memory for one Agent (confirmed entries, observations and outcome records). Read-only.", inputSchema: { type: "object", properties: {
-    agentId: memoryAgentIdProperty, query: { type: "string", minLength: 1, maxLength: 2000 }, limit: { type: "integer", minimum: 1, maximum: 20 },
+    agentId: memoryAgentIdProperty, scope: memoryScopeProperty, query: { type: "string", minLength: 1, maxLength: 2000 }, limit: { type: "integer", minimum: 1, maximum: 20 },
   }, required: ["query"], additionalProperties: false } },
   { name: "retire_memory", description: "Withdraw one personal memory entry so later runs stop using it; restore_memory brings it back. expectedRevision comes from list_memories/get_memory.", inputSchema: { type: "object", properties: {
-    agentId: memoryAgentIdProperty, candidateId: memoryIdProperty, expectedRevision: { type: "integer", minimum: 1 },
+    agentId: memoryAgentIdProperty, scope: memoryScopeProperty, candidateId: memoryIdProperty, expectedRevision: { type: "integer", minimum: 1 },
   }, required: ["candidateId", "expectedRevision"], additionalProperties: false } },
   { name: "restore_memory", description: "Bring a retired personal memory entry back into use.", inputSchema: { type: "object", properties: {
-    agentId: memoryAgentIdProperty, candidateId: memoryIdProperty,
+    agentId: memoryAgentIdProperty, scope: memoryScopeProperty, candidateId: memoryIdProperty,
   }, required: ["candidateId"], additionalProperties: false } },
   { name: "forget_memory", description: "IRREVERSIBLE: permanently erase one personal memory entry's text (the forget epoch advances and running conversations are renewed). It cannot be restored; the fact must be remembered again. In chat, get the user's explicit confirmation first. expectedRevision comes from list_memories/get_memory.", inputSchema: { type: "object", properties: {
-    agentId: memoryAgentIdProperty, candidateId: memoryIdProperty, expectedRevision: { type: "integer", minimum: 1 },
+    agentId: memoryAgentIdProperty, scope: memoryScopeProperty, candidateId: memoryIdProperty, expectedRevision: { type: "integer", minimum: 1 },
   }, required: ["candidateId", "expectedRevision"], additionalProperties: false } },
   { name: "list_conversations", description: "The account's OWN conversations: its Workbench threads (one thread per Agent, conversationId `agent:<agentId>`) and any other installation in the account's tenant, with state, task/reply mode and the revision the setters need. DingTalk groups and DMs are platform conversations managed by the operator and are not listed here.", inputSchema: { type: "object", properties: {}, additionalProperties: false } },
   { name: "open_conversation", description: "Open (creating or re-activating) the Workbench thread of one of the account's Agents. This is how \"let Agent X answer here\" works in the Workbench: there is one thread per Agent. Returns the installationId and revision; tell the user to open that Agent's conversation in the Workbench. It does not bind a DingTalk group or DM (the operator does that).", inputSchema: { type: "object", properties: {

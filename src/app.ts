@@ -5,7 +5,7 @@ import { openScheduleDeliveryStore } from "./accounts/personal-tools/control-sto
 import { ScheduleConversationDelivery, scheduleStreamFence } from "./accounts/personal-tools/schedule-conversation.ts";
 import { scheduleRegistryFacts } from "./accounts/personal-tools/schedule-registry.ts";
 import { createPersonalReplyReactionHandler } from "./dispatch/personal-reply-reaction.ts";
-import { featureEnabled, providerEnabled } from "./config/features.ts";
+import { featureEnabled, groupMemoryBasicEnabled, providerEnabled } from "./config/features.ts";
 import { createAccountStreamSendPort } from "./dispatch/account-stream-routing.ts";
 import { ChatAdapter, ensureChatConnection } from "./channels/chat/adapter.ts";
 import { resolveLocalExecution } from "./config/local-execution.ts";
@@ -304,14 +304,15 @@ export function maintainWorkspaces(
   registry: Registry,
   workspaces: WorkspaceManager,
   now: number,
-  personalMemory?: Pick<PersonalMemoryManager, "stores" | "open"> | null,
+  personalMemory?: (Pick<PersonalMemoryManager, "stores" | "open"> & Partial<Pick<PersonalMemoryManager, "personStores" | "openPerson">>) | null,
   dataRoot?: string,
 ): void {
   for (const installation of registry.listInstallations()) {
     try {
       const store = workspaces.open(installation);
       store.purgeExpiredMessages(now);
-      if (featureEnabled("group-memory")) {
+      // group-memory-basic keeps the hourly lifecycle upkeep (pending expiry, outbox retries) for installation stores.
+      if (groupMemoryBasicEnabled()) {
         store.memory().expireUnconfirmed(now);
         // Mode A retries for registry-side effects of earlier forgets.
         drainMemoryOutbox(store, registry, now);
@@ -338,14 +339,21 @@ export function maintainWorkspaces(
  */
 export function maintainPersonalStores(
   registry: Registry,
-  personalMemory: Pick<PersonalMemoryManager, "stores" | "open">,
+  personalMemory: Pick<PersonalMemoryManager, "stores" | "open"> & Partial<Pick<PersonalMemoryManager, "personStores" | "openPerson">>,
   now: number,
 ): void {
   let stores: ReturnType<PersonalMemoryManager["stores"]> = [];
   try { stores = personalMemory.stores(); } catch { return; }
-  for (const entry of stores) {
+  // P2-3: the account's person store gets the same hygiene as its Agent stores.
+  let persons: ReturnType<PersonalMemoryManager["personStores"]> = [];
+  try { persons = personalMemory.personStores?.() ?? []; } catch { persons = []; }
+  const targets: Array<() => ReturnType<PersonalMemoryManager["open"]>> = [
+    ...stores.map(entry => () => personalMemory.open(entry)),
+    ...persons.map(entry => () => personalMemory.openPerson!(entry.accountId)),
+  ];
+  for (const openStore of targets) {
     try {
-      const store = personalMemory.open(entry);
+      const store = openStore();
       store.purgeExpiredMessages(now);
       store.memory().expireUnconfirmed(now);
       new OutcomeMemory(store).sweep(now);

@@ -8,6 +8,10 @@ when `--notes` is omitted.
 
 ## Unreleased
 
+### Group memory minimal default (P2-5)
+
+- New main-line feature `group-memory-basic`: installation stores get the 群档案 as `MEMORY_PROFILE` (no retrieval, no observations), the 记住 / 查看群记忆 / 撤销记忆 / 恢复记忆 commands, the hourly lifecycle upkeep and a read-only Console 群档案 fold on the session detail (`GET installations/:id/memory/profile`, `POST .../:id/retire`); `knowledge candidate list`, `knowledge forget` and `forget-report` work with it. The observer, Dream, `group_memory` tool, 👍/👎 learning, candidate review and digests stay in the opt-in `group-memory` feature, which now implies basic. The Console no longer shows the empty 动态经验 section without the full feature.
+
 ### Knowledge base from message attachments (conversational administration phase 2, C4)
 
 - DingTalk private-task messages may now carry files (previously refused as text-only): files are fetched and stored under `<data root>/personal-inbound-files/<account>/<inbox>/` (0700, same limits as conversation files, pruned after 7 days by the hourly maintenance), carried through the intake ledger (`files_json`, schema 20) and onto the run input. The executor receives metadata only (`path` empty): the `inbound_files` block then says the host holds them. Workbench stays text-only.

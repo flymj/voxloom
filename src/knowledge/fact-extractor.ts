@@ -7,6 +7,7 @@ import {
   type FactType,
   type MemoryLifecycleService,
 } from "./memory-lifecycle.ts";
+import { qualifiesForPerson } from "../memory/person-admission.ts";
 import { classifyAutoSediment } from "./memory-policy.ts";
 import type { MemoryKind } from "./memory-policy.ts";
 
@@ -124,9 +125,15 @@ export interface RecordFactsContext {
   sourceForgetEpoch: number | null;
   createdByAgentId: string | null;
   now: number;
+  /**
+   * P2-3 routing: opens the account's person store lifecycle. Called only when a fact qualifies for the cross-Agent layer (a
+   * non-sensitive preference / identity fact about the owner); such a fact is written there and NOT to the Agent store. Absent or
+   * returning null: every fact stays person x agent.
+   */
+  openPerson?: () => MemoryLifecycleService | null;
 }
 
-export interface RecordFactsResult { facts: number; created: number; renewed: number; suppressed: number }
+export interface RecordFactsResult { facts: number; created: number; renewed: number; suppressed: number; person: number }
 
 const KIND_OF: Record<FactType, MemoryKind> = {
   preference: "preference", decision: "decision", fact: "solution", procedure: "solution", episode: "solution",
@@ -134,20 +141,29 @@ const KIND_OF: Record<FactType, MemoryKind> = {
 
 /** Content gate then write. Group stores refuse origin `extractor` in the lifecycle, so this is personal-store only by construction. */
 export function recordExtractedFacts(memory: MemoryLifecycleService, facts: readonly ExtractedFact[], context: RecordFactsContext): RecordFactsResult {
-  const result: RecordFactsResult = { facts: facts.length, created: 0, renewed: 0, suppressed: 0 };
+  const result: RecordFactsResult = { facts: facts.length, created: 0, renewed: 0, suppressed: 0, person: 0 };
   facts.forEach((fact, index) => {
     // Permission/rule statements and credentials are dropped here (the lifecycle scans again as the last line).
     const gate = classifyAutoSediment(fact.statement, { installationKind: "direct", governance: "personal" });
     if (!gate.eligible || secretRules(fact.statement, fact.statement).length > 0) { result.suppressed += 1; return; }
     const digest = statementDigest(fact.statement);
-    const existing = memory.findByStatementDigest(digest);
+    let target = memory;
+    let routed = false;
+    if (context.openPerson !== undefined && qualifiesForPerson({ factType: fact.type, statement: fact.statement })) {
+      let person: MemoryLifecycleService | null = null;
+      try { person = context.openPerson(); } catch { person = null; }
+      if (person !== null) { target = person; routed = true; }
+    }
+    // The person store has its own forget epoch; the Agent store's would be refused there as stale.
+    const epoch = routed ? target.forgetEpoch() : context.sourceForgetEpoch;
+    const existing = target.findByStatementDigest(digest);
     if (existing !== null) {
       // The same statement again is renewed, never duplicated; use_count is untouched.
-      memory.renewObservations([existing.candidateId], context.now);
+      target.renewObservations([existing.candidateId], context.now);
       result.renewed += 1;
       return;
     }
-    const created = memory.create({
+    const created = target.create({
       origin: EXTRACTOR_ORIGIN,
       sourceRuntimeRunId: `${context.sourceRuntimeRunId}#fact${index}`,
       kind: KIND_OF[fact.type],
@@ -160,11 +176,11 @@ export function recordExtractedFacts(memory: MemoryLifecycleService, facts: read
       confidence: fact.confidence,
       statementDigest: digest,
       createdByAgentId: context.createdByAgentId,
-      learning: { sourceForgetEpoch: context.sourceForgetEpoch },
+      learning: { sourceForgetEpoch: epoch },
       activate: { tier: "observation" },
       createdAt: context.now,
     });
-    if (created.outcome === "created") result.created += 1; else result.suppressed += 1;
+    if (created.outcome === "created") { result.created += 1; if (routed) result.person += 1; } else result.suppressed += 1;
   });
   return result;
 }

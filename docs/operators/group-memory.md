@@ -1,5 +1,14 @@
 # Group memory: lifecycle, forgetting and upgrade
 
+> **Default is the minimal set.** The main line ships `group-memory-basic`: the
+> installation 群档案 is injected as `MEMORY_PROFILE` (no retrieval, no
+> observations), stewards use 记住 / 查看群记忆 / 撤销记忆 / 恢复记忆, the hourly
+> upkeep runs, and the Console session detail shows a read-only 群档案 with
+> 撤销. The observer, Dream, the `group_memory` tool, 👍/👎 learning, candidate
+> review, digests and the full CLI are the opt-in `group-memory` feature
+> (`VOXLOOM_FEATURES=...,group-memory`, which implies basic). Everything below
+> that needs the full feature says so in the sections that use it.
+
 This page covers what an operator can do with an installation's memory entries
 after the M2–M6 upgrades (plan `docs/superpowers/plans/2026-09-27-installation-experience-group-memory.md`,
 version 2.10.2, sections M2–M6). Every memory write goes through one lifecycle

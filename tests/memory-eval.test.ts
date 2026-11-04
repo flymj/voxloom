@@ -239,3 +239,19 @@ for (const scenario of loadPersonalFixtures()) {
     throw new Error(`Pending production contract: ${pending.reason}`);
   });
 }
+
+test("P2-3: the personal line has no pending milestone left, and PMEM-07 exercises the cross-Agent layer end to end", () => {
+  const fixtures = loadPersonalFixtures();
+  expect(fixtures.flatMap(item => item.pending)).toEqual([]);
+  const cross = fixtures.find(item => item.id === "PMEM-07")!;
+  expect(cross.steps.some(step => step.op === "remember" && step.scope === "person")).toBe(true);
+  expect(cross.steps.some(step => step.op === "plan" && step.agent === "other-agent")).toBe(true);
+  expect(cross.steps.some(step => step.op === "plan" && step.account === "owner-2")).toBe(true);
+  expect(replayPersonal(cross).injectedTexts.some(text => text.includes("MEMORY_PERSON"))).toBe(true);
+});
+
+test("PMEM-10: a credential is refused with secret_detected", () => {
+  const fixtureJson = loadPersonalFixtures().find(item => item.id === "PMEM-10")!;
+  expect(fixtureJson.steps[0]).toMatchObject({ op: "remember_refused", code: "secret_detected" });
+  replayPersonal(fixtureJson);
+});

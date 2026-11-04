@@ -15,6 +15,9 @@ export const FEATURES = [
   "routines",
   "ops",
   "coding-pipeline",
+  // Minimal group memory (default): installation profile injection, 记住/查看/撤销/恢复 commands, maintenance and a read-only Console 群档案.
+  "group-memory-basic",
+  // Full group memory (opt-in): observer, Dream, group_memory tool, candidates, 👍/👎 learning, digests; implies group-memory-basic.
   "group-memory",
   "personal-memory",
   "memory-observation-retrieval",
@@ -26,7 +29,7 @@ export type Feature = (typeof FEATURES)[number];
 
 // DingTalk and Workbench are always on. The personal memory stores ship with
 // them, so `personal-memory` is part of the main line rather than an opt-in.
-export const MAIN_LINE: readonly Feature[] = ["personal-memory", "outcome-memory"];
+export const MAIN_LINE: readonly Feature[] = ["personal-memory", "outcome-memory", "group-memory-basic"];
 export const ALL: readonly Feature[] = FEATURES;
 
 export const FEATURE_DISABLED_MESSAGE = "该功能未在本构建中启用（VOXLOOM_FEATURES）";
@@ -66,12 +69,22 @@ function resolve(): { features: readonly Feature[]; source: FeatureSource } {
   return { features: MAIN_LINE, source: "default" };
 }
 
+/** `group-memory` (full) implies `group-memory-basic`. */
+function withImplied(features: readonly Feature[]): readonly Feature[] {
+  return features.includes("group-memory") && !features.includes("group-memory-basic") ? [...features, "group-memory-basic"] : features;
+}
+
 export function featureEnabled(feature: Feature): boolean {
-  return resolve().features.includes(feature);
+  return withImplied(resolve().features).includes(feature);
+}
+
+/** Minimal group memory: on with `group-memory-basic`, and implied by the full `group-memory`. */
+export function groupMemoryBasicEnabled(): boolean {
+  return featureEnabled("group-memory-basic");
 }
 
 export function enabledFeatures(): Feature[] {
-  return [...resolve().features].sort();
+  return [...withImplied(resolve().features)].sort();
 }
 
 // Snapshot for modules that want a constant; prefer enabledFeatures() in code

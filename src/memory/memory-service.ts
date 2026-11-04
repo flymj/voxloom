@@ -1,0 +1,422 @@
+import { PERSON_STORE_DIR, personalMemoryMarker, type PersonalMemoryKey } from "../knowledge/personal-memory.ts";
+import {
+  MemoryLifecycleError, secretRules, type MemoryActor, type MemoryEntry, type MemoryStatus, type MemoryVia,
+} from "../knowledge/memory-lifecycle.ts";
+import { classifyRemember, decideActivation, type MemoryUse } from "../knowledge/memory-policy.ts";
+import { computeMemoryMetrics, type MemoryMetrics } from "../knowledge/memory-metrics.ts";
+import { ForegroundMemoryInjection, planForegroundMemory, type ForegroundMemoryPlan } from "../knowledge/memory-profile.ts";
+import { OutcomeMemory } from "../knowledge/outcome-memory.ts";
+import { KnowledgeRetriever } from "../knowledge/retriever.ts";
+import type { WorkspaceStore } from "../workspaces/workspace-store.ts";
+import { classifyPersonText } from "./person-admission.ts";
+
+/**
+ * P2-1 one memory service over three scopes (design 2026-11-04 section 7):
+ *
+ *   - `installation`: a group or DM installation's own store. Strategy only: the group activation matrix, observers and the group
+ *     commands keep their current code in the lifecycle and `memory-commands`; this scope offers `open`, `plan`, `list`, `get`,
+ *     `recall` and `metrics` over a store the caller already holds, and refuses every write (`forbidden`).
+ *   - `personal`: one (account, Agent) store, the owner being its own steward.
+ *   - `person`: the account's cross-Agent store (P2-3), admitting only non-sensitive preferences / identity facts about the owner.
+ *
+ * `plan` builds the foreground injection for a personal run: the Agent layer first, the person layer appended under its own budget,
+ * outcomes from the Agent layer. Transports (MCP tools, REST, the Console page) reach it through `PersonalMemoryService`, a thin adapter.
+ * Nothing here knows HTTP or MCP: failures are {@link PersonalMemoryError} with stable codes.
+ */
+
+export interface PersonalMemoryScope { accountId: string; agentId: string }
+
+export type PersonalMemoryErrorCode =
+  | "not_found" | "revision_conflict" | "forbidden" | "invalid_arguments" | "tombstoned" | "permission_statement" | "invalid_state" | "unavailable"
+  | "secret_detected" | "person_scope_refused";
+
+export class PersonalMemoryError extends Error {
+  constructor(readonly code: PersonalMemoryErrorCode, message: string) {
+    super(message);
+    this.name = "PersonalMemoryError";
+  }
+}
+
+export interface PersonalMemoryEntryView {
+  candidateId: string;
+  shortCode: string;
+  title: string;
+  /** At most 200 characters of the content; the full text is only in {@link PersonalMemoryDetail}. */
+  excerpt: string;
+  kind: string;
+  tier: string | null;
+  use: MemoryUse;
+  status: MemoryStatus;
+  origin: string;
+  createdAt: number;
+  expiresAt: number | null;
+  revision: number;
+}
+export interface PersonalMemoryDetail extends PersonalMemoryEntryView { content: string }
+
+export interface PersonalMemoryReceipt { candidateId: string; shortCode: string; revision: number; status: MemoryStatus; use: MemoryUse; forgetEpoch: number }
+export type PersonalMemoryRemembered =
+  | ({ kind: "entry"; title: string } & PersonalMemoryReceipt)
+  | { kind: "setting"; key: "reply_language"; value: "zh" | "en" };
+
+export type MemoryScope =
+  | { kind: "installation"; store: WorkspaceStore }
+  | { kind: "personal"; accountId: string; agentId: string }
+  | { kind: "person"; accountId: string };
+
+export interface MemoryStores {
+  open(scope: PersonalMemoryScope): WorkspaceStore;
+  /** The account's person store (created on first use). Absent: the person layer does not exist (tests, legacy callers). */
+  openPerson?(accountId: string): WorkspaceStore;
+  hasPerson?(accountId: string): boolean;
+  /** Personal Agent stores, used to rotate their forget epoch when the person layer forgets. */
+  stores?(): Array<PersonalMemoryKey & { installationIds: string[] }>;
+}
+
+export interface MemoryServiceOptions {
+  manager: MemoryStores;
+  now?: () => number;
+  /** Surface recorded as the confirming channel; defaults to the Console. */
+  via?: Exclude<MemoryVia, "group" | "host" | "cli">;
+}
+
+export const MEMORY_EXCERPT_CHARS = 200;
+const LIST_DEFAULT = 100;
+const LIST_MAX = 500;
+const RECALL_MAX = 20;
+const REMEMBER_MAX = 4_000;
+
+export function entryView(entry: MemoryEntry): PersonalMemoryEntryView {
+  return {
+    candidateId: entry.candidateId, shortCode: entry.shortCode, title: entry.title,
+    excerpt: Array.from(entry.content).slice(0, MEMORY_EXCERPT_CHARS).join(""),
+    kind: entry.kind, tier: entry.tier, use: entry.use, status: entry.status, origin: entry.origin,
+    createdAt: entry.createdAt, expiresAt: entry.expiresAt, revision: entry.revision,
+  };
+}
+
+function mapLifecycle(error: unknown): never {
+  if (error instanceof PersonalMemoryError) throw error;
+  if (error instanceof MemoryLifecycleError) {
+    switch (error.code) {
+      case "not_found": case "expired": throw new PersonalMemoryError("not_found", "没有找到这条记忆。");
+      case "revision_conflict": throw new PersonalMemoryError("revision_conflict", "这条记忆已经变化，请刷新后重试。");
+      case "forbidden": case "needs_steward": case "needs_operator": case "profile_requires_steward":
+        throw new PersonalMemoryError("forbidden", "这条记忆不能由你执行这个操作。");
+      case "invalid_input": throw new PersonalMemoryError("invalid_arguments", "记忆内容不符合要求。");
+      case "secret_detected": throw new PersonalMemoryError("secret_detected", "内容像是密钥或令牌，未保存。");
+      case "tombstoned": throw new PersonalMemoryError("tombstoned", "这段内容之前被撤下或拒绝过；需要时请先恢复那条记忆。");
+      case "forgotten_cannot_restore": throw new PersonalMemoryError("invalid_state", "这条记忆已被遗忘，内容已删除，不能恢复；需要时请重新记一次。");
+      default: throw new PersonalMemoryError("invalid_state", "这条记忆当前的状态不能执行这个操作。");
+    }
+  }
+  throw new PersonalMemoryError("unavailable", "个人记忆暂时不可用。");
+}
+
+export interface MemoryPlanInput {
+  /** The personal (or installation) scope first; the person scope, when present, is the cross-Agent layer. */
+  scopes: ReadonlyArray<MemoryScope>;
+  query: string;
+  mode: "small" | "large";
+  /** Sensitive Agent-layer entries are injected only in the owner's own private run. The person layer never carries them. */
+  allowSensitive: boolean;
+  senderId: string;
+  now?: number;
+  /** Retrieval hits the caller already has (the dispatcher searched for its knowledge section); absent: searched here. */
+  retrieval?: readonly MemoryEntry[];
+  /** Search scope id (the inbox / request id) for the retriever's trace-free search. */
+  inboxId?: string;
+  /** Host outcome memory (feature `outcome-memory`) for the first scope; off by default. */
+  outcomes?: boolean;
+}
+
+export interface MemoryPlan {
+  plan: ForegroundMemoryPlan;
+  /** The store the plan is frozen in (the first scope's). */
+  store: WorkspaceStore;
+  personStore: WorkspaceStore | null;
+  /** The injection port for the first scope's store; carries the person layer when there is one. */
+  port(): ForegroundMemoryInjection;
+}
+
+export class MemoryService {
+  readonly #manager: MemoryStores;
+  readonly #now: () => number;
+  readonly #via: Exclude<MemoryVia, "group" | "host" | "cli">;
+
+  constructor(options: MemoryServiceOptions) {
+    this.#manager = options.manager;
+    this.#now = options.now ?? Date.now;
+    this.#via = options.via ?? "console";
+  }
+
+  /** Opens the scope's store and proves it is the right one (marker names the account, the Agent, or the person scope). */
+  open(scope: MemoryScope): WorkspaceStore {
+    if (scope.kind === "installation") return scope.store;
+    if (typeof scope.accountId !== "string" || scope.accountId === "") throw new PersonalMemoryError("invalid_arguments", "accountId is required.");
+    if (scope.kind === "person") {
+      if (this.#manager.openPerson === undefined) throw new PersonalMemoryError("unavailable", "个人记忆暂时不可用。");
+      let store: WorkspaceStore;
+      try { store = this.#manager.openPerson(scope.accountId); }
+      catch (error) {
+        if (error instanceof Error && /safe directory name/u.test(error.message)) throw new PersonalMemoryError("invalid_arguments", "accountId is not valid.");
+        throw new PersonalMemoryError("unavailable", "个人记忆暂时不可用。");
+      }
+      const marker = personalMemoryMarker(store);
+      if (store.memoryScopeKind() !== "personal" || marker === null || marker.scope !== "person" || marker.accountId !== scope.accountId || marker.agentId !== PERSON_STORE_DIR) {
+        throw new PersonalMemoryError("not_found", "没有找到跨 Agent 的个人记忆。");
+      }
+      return store;
+    }
+    if (typeof scope.agentId !== "string" || scope.agentId === "") throw new PersonalMemoryError("invalid_arguments", "accountId and agentId are required.");
+    let store: WorkspaceStore;
+    try { store = this.#manager.open({ accountId: scope.accountId, agentId: scope.agentId }); }
+    catch (error) {
+      if (error instanceof Error && /safe directory name/u.test(error.message)) throw new PersonalMemoryError("invalid_arguments", "agentId is not valid.");
+      throw new PersonalMemoryError("unavailable", "个人记忆暂时不可用。");
+    }
+    const marker = personalMemoryMarker(store);
+    if (store.memoryScopeKind() !== "personal" || marker === null || marker.scope === "person" || marker.accountId !== scope.accountId || marker.agentId !== scope.agentId) {
+      throw new PersonalMemoryError("not_found", "没有找到这个 Agent 的个人记忆。");
+    }
+    return store;
+  }
+
+  /** A read of a person scope that has no store yet must not create one. */
+  #personAbsent(scope: MemoryScope): boolean {
+    return scope.kind === "person" && this.#manager.hasPerson !== undefined && !this.#manager.hasPerson(scope.accountId);
+  }
+
+  /**
+   * Resolves the layer by entry id: an explicit person scope stays; a personal scope whose Agent store does not hold the entry falls
+   * back to the account's person store when that holds it. Anything else stays as given (and reports `not_found` itself).
+   */
+  locate(scope: MemoryScope, candidateId: string): MemoryScope {
+    if (scope.kind !== "personal" || typeof candidateId !== "string" || candidateId === "" || candidateId.length > 128) return scope;
+    const own = this.open(scope).memory().get(candidateId);
+    if (own !== null && own.status !== "forgotten") return scope;
+    if (this.#manager.hasPerson === undefined || !this.#manager.hasPerson(scope.accountId)) return scope;
+    const person: MemoryScope = { kind: "person", accountId: scope.accountId };
+    const found = this.open(person).memory().get(candidateId);
+    return found !== null && found.status !== "forgotten" ? person : scope;
+  }
+
+  #owned(scope: MemoryScope, create = false): { store: WorkspaceStore; accountId: string } {
+    if (scope.kind === "installation") throw new PersonalMemoryError("forbidden", "群或会话记忆不通过这个入口修改。");
+    // Only a remember may create the person store; any other call on a missing one is a plain not_found.
+    if (!create && this.#personAbsent(scope)) throw new PersonalMemoryError("not_found", "没有找到这条记忆。");
+    return { store: this.open(scope), accountId: scope.accountId };
+  }
+  #actor(accountId: string): MemoryActor { return { actorId: accountId, role: "steward", via: this.#via }; }
+  #receipt(store: WorkspaceStore, entry: MemoryEntry): PersonalMemoryReceipt {
+    return {
+      candidateId: entry.candidateId, shortCode: entry.shortCode, revision: entry.revision, status: entry.status, use: entry.use,
+      forgetEpoch: store.memory().forgetEpoch(),
+    };
+  }
+  #fetch(store: WorkspaceStore, candidateId: string): MemoryEntry {
+    if (typeof candidateId !== "string" || candidateId === "" || candidateId.length > 128) throw new PersonalMemoryError("invalid_arguments", "candidateId is invalid.");
+    const entry = store.memory().get(candidateId);
+    if (entry === null || entry.status === "forgotten") throw new PersonalMemoryError("not_found", "没有找到这条记忆。");
+    return entry;
+  }
+  #checkRevision(entry: MemoryEntry, expected: number | undefined): void {
+    if (expected !== undefined && entry.revision !== expected) throw new PersonalMemoryError("revision_conflict", "这条记忆已经变化，请刷新后重试。");
+  }
+  #guard<T>(work: () => T): T { try { return work(); } catch (error) { return mapLifecycle(error); } }
+
+  /**
+   * The foreground plan of one run. `scopes[0]` is the Agent layer (personal or installation); a `person` scope after it adds the
+   * cross-Agent layer. A person layer that cannot be opened is skipped, never fatal.
+   */
+  plan(input: MemoryPlanInput): MemoryPlan {
+    const first = input.scopes[0];
+    if (first === undefined || first.kind === "person") throw new PersonalMemoryError("invalid_arguments", "a plan starts with a personal or installation scope.");
+    const store = first.kind === "installation" ? first.store : this.open(first);
+    const now = input.now ?? this.#now();
+    let retrieval: readonly MemoryEntry[] = input.retrieval ?? [];
+    if (input.retrieval === undefined) {
+      try {
+        const memory = store.memory();
+        // TODO(vector): a second KnowLoom-vector recall path would merge here (design 2026-11-04 section 4); not wired this round.
+        retrieval = new KnowledgeRetriever(store, { sources: "dynamic", now: () => now }).search(input.query, { ...(input.inboxId === undefined ? {} : { inboxId: input.inboxId }), trace: false, mode: input.mode }).hits
+          .map(hit => memory.get(hit.segmentId)).filter((entry): entry is MemoryEntry => entry !== null);
+      } catch { retrieval = []; }
+    }
+    let personStore: WorkspaceStore | null = null;
+    const personScope = first.kind === "personal" ? input.scopes.find((scope): scope is Extract<MemoryScope, { kind: "person" }> => scope.kind === "person") : undefined;
+    // Same account only: a person layer of another account is never merged.
+    if (personScope !== undefined && first.kind === "personal" && personScope.accountId === first.accountId && !this.#personAbsent(personScope)) {
+      try { personStore = this.open(personScope); } catch { personStore = null; }
+    }
+    const plan = planForegroundMemory({
+      entries: store.memory().listVisible(now, ["active"]), retrieval,
+      outcomes: input.outcomes === true ? new OutcomeMemory(store).activeFailures(now) : [],
+      senderId: input.senderId, now, allowSensitive: input.allowSensitive, retrievalMode: input.mode,
+      ...(personStore === null ? {} : { personEntries: personStore.memory().listVisible(now, ["active"]) }),
+    });
+    return { plan, store, personStore, port: () => new ForegroundMemoryInjection(store.memoryInjections(), plan, personStore, () => this.#now()) };
+  }
+
+  list(scope: MemoryScope, input: { status?: "active" | "pending" | "all"; limit?: number } = {}): { entries: PersonalMemoryEntryView[]; forgetEpoch: number } {
+    const status = input.status ?? "active";
+    if (!["active", "pending", "all"].includes(status)) throw new PersonalMemoryError("invalid_arguments", "status must be active, pending or all.");
+    const limit = input.limit ?? LIST_DEFAULT;
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > LIST_MAX) throw new PersonalMemoryError("invalid_arguments", `limit must be 1-${LIST_MAX}.`);
+    if (this.#personAbsent(scope)) return { entries: [], forgetEpoch: 0 };
+    const store = this.open(scope);
+    return this.#guard(() => {
+      const memory = store.memory();
+      const at = this.#now();
+      const statuses: MemoryStatus[] = status === "all" ? ["active", "pending", "retired"] : [status];
+      const entries = memory.list().filter(entry => statuses.includes(entry.status) && (entry.expiresAt === null || entry.expiresAt > at))
+        .sort((a, b) => b.updatedAt - a.updatedAt || a.candidateId.localeCompare(b.candidateId)).slice(0, limit);
+      return { entries: entries.map(entryView), forgetEpoch: memory.forgetEpoch() };
+    });
+  }
+
+  /** P1-4: counts and injection usage of one store (no entry text beyond titles). */
+  metrics(scope: MemoryScope): MemoryMetrics {
+    const store = this.open(scope);
+    return this.#guard(() => computeMemoryMetrics(store, this.#now()));
+  }
+
+  get(scope: MemoryScope, candidateId: string): PersonalMemoryDetail {
+    const resolved = this.locate(scope, candidateId);
+    if (this.#personAbsent(resolved)) throw new PersonalMemoryError("not_found", "没有找到这条记忆。");
+    const store = this.open(resolved);
+    return this.#guard(() => { const entry = this.#fetch(store, candidateId); return { ...entryView(entry), content: entry.content.slice(0, 64_000) }; });
+  }
+
+  /**
+   * Same classification as the DM `记住：`: reply language is a setting (agent layer), permission statements and credentials are
+   * refused (`permission_statement`, `secret_detected`), the rest is confirmed for the owner. A `person` scope admits only what
+   * {@link classifyPersonText} accepts and otherwise refuses with `person_scope_refused`.
+   */
+  remember(scope: MemoryScope, input: { text: string; idempotencyKey?: string | undefined }): PersonalMemoryRemembered {
+    const body = typeof input.text === "string" ? input.text.normalize("NFKC").trim() : "";
+    if (body === "" || body.length > REMEMBER_MAX) throw new PersonalMemoryError("invalid_arguments", `text must be 1-${REMEMBER_MAX} characters.`);
+    if (input.idempotencyKey !== undefined && (typeof input.idempotencyKey !== "string" || input.idempotencyKey === "" || input.idempotencyKey.length > 200)) {
+      throw new PersonalMemoryError("invalid_arguments", "idempotencyKey must be 1-200 characters.");
+    }
+    if (scope.kind === "installation") throw new PersonalMemoryError("forbidden", "群或会话记忆不通过这个入口修改。");
+    if (secretRules(body, body).length > 0) throw new PersonalMemoryError("secret_detected", "内容像是密钥或令牌，未保存。");
+    const person = scope.kind === "person";
+    const personType = person ? classifyPersonText(body) : null;
+    // Refused before any store is opened: a refusal never creates the person store.
+    if (person && personType === null) {
+      throw new PersonalMemoryError("person_scope_refused", "只有关于你本人的称呼、语言、时区、角色、团队等非敏感偏好或身份信息能跨 Agent 保存；请改为只对这个 Agent 记住。");
+    }
+    const { store, accountId } = this.#owned(scope, true);
+    return this.#guard(() => {
+      const memory = store.memory();
+      const actor = this.#actor(accountId);
+      const verdict = person ? null : classifyRemember(body, "direct", "personal");
+      if (verdict !== null && verdict.kind === "member_setting") {
+        memory.setMemberSetting(accountId, verdict.key, verdict.value, { ...actor, role: "member" });
+        return { kind: "setting", key: verdict.key, value: verdict.value } as const;
+      }
+      const decision = decideActivation({
+        source: "explicit_remember", scope: "group", proposerRole: "steward", governance: "personal", isOwner: true, body,
+      });
+      if (decision.outcome === "reject") {
+        throw new PersonalMemoryError("permission_statement", "授权、权限或凭证类的内容不会被记住，授权需要在当下明确给出。");
+      }
+      const title = Array.from(body.replace(/\s+/gu, " ")).slice(0, 60).join("");
+      const result = memory.create({
+        origin: "explicit_remember",
+        sourceRuntimeRunId: `remember:${input.idempotencyKey ?? crypto.randomUUID()}`,
+        kind: "convention", installationKind: "direct", title, content: body,
+        ...(personType === null ? {} : { factType: personType, subject: "owner" }),
+        proposerActorId: accountId,
+        learning: { sourceForgetEpoch: memory.forgetEpoch(), requiredSourceMessageIds: [] },
+        ...(decision.outcome === "active" ? { activate: { tier: decision.tier, actor, use: decision.use } } : {}),
+        createdAt: this.#now(),
+      });
+      if (result.outcome === "needs_restore") throw new PersonalMemoryError("tombstoned", "这段内容之前被拒绝或撤下过；如果确实要恢复，请恢复那条记忆。");
+      if (result.outcome === "suppressed") {
+        if (result.reason === "secret_detected") throw new PersonalMemoryError("secret_detected", "内容像是密钥或令牌，未保存。");
+        throw new PersonalMemoryError(result.reason === "tombstone" ? "tombstoned" : "invalid_arguments", "这条内容现在不能记下。");
+      }
+      return { kind: "entry", title: result.entry.title, ...this.#receipt(store, result.entry) } as const;
+    });
+  }
+
+  /** Search over the store's dynamic memory (confirmed, observations and outcome rows); never shows retired or forgotten entries. */
+  recall(scope: MemoryScope, input: { query: string; limit?: number }): { hits: Array<PersonalMemoryEntryView & { score: number }> } {
+    const query = typeof input.query === "string" ? input.query.normalize("NFKC").trim() : "";
+    if (query === "" || query.length > 2_000) throw new PersonalMemoryError("invalid_arguments", "query must be 1-2000 characters.");
+    const limit = input.limit ?? 6;
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > RECALL_MAX) throw new PersonalMemoryError("invalid_arguments", `limit must be 1-${RECALL_MAX}.`);
+    if (this.#personAbsent(scope)) return { hits: [] };
+    const store = this.open(scope);
+    return this.#guard(() => {
+      const result = new KnowledgeRetriever(store, { sources: "dynamic", unconfirmed: "include", maxResults: limit, now: this.#now }).search(query, { trace: false });
+      const hits: Array<PersonalMemoryEntryView & { score: number }> = [];
+      for (const hit of result.hits) {
+        const entry = store.memory().get(hit.docId);
+        if (entry !== null && entry.status === "active") hits.push({ ...entryView(entry), score: hit.score });
+      }
+      return { hits };
+    });
+  }
+
+  retire(scope: MemoryScope, candidateId: string, expectedRevision?: number): PersonalMemoryReceipt {
+    const { store, accountId } = this.#owned(this.locate(scope, candidateId));
+    return this.#guard(() => {
+      const entry = this.#fetch(store, candidateId);
+      this.#checkRevision(entry, expectedRevision);
+      // The host's outcome rows are retired by the host; the owner may still retire them (owner is steward).
+      return this.#receipt(store, store.memory().retire(candidateId, this.#actor(accountId), this.#now()));
+    });
+  }
+
+  restore(scope: MemoryScope, candidateId: string): PersonalMemoryReceipt {
+    const { store, accountId } = this.#owned(this.locate(scope, candidateId));
+    return this.#guard(() => { this.#fetch(store, candidateId); return this.#receipt(store, store.memory().restore(candidateId, this.#actor(accountId), this.#now())); });
+  }
+
+  /** Pending -> active by the owner (the `确认沉淀` path); an active observation is promoted to confirmed instead. */
+  confirm(scope: MemoryScope, candidateId: string, input: { use?: MemoryUse; expectedRevision?: number } = {}): PersonalMemoryReceipt {
+    if (input.use !== undefined && input.use !== "profile" && input.use !== "retrieval") throw new PersonalMemoryError("invalid_arguments", "use must be profile or retrieval.");
+    const { store, accountId } = this.#owned(this.locate(scope, candidateId));
+    return this.#guard(() => {
+      const entry = this.#fetch(store, candidateId);
+      this.#checkRevision(entry, input.expectedRevision);
+      const memory = store.memory();
+      const actor = this.#actor(accountId);
+      if (entry.status === "pending") return this.#receipt(store, memory.confirm(candidateId, entry.revision, actor, this.#now(), input.use));
+      if (entry.status === "active" && (entry.tier === "observation" || entry.tier === "legacy_auto")) {
+        return this.#receipt(store, memory.promote(candidateId, actor, input.use, this.#now()));
+      }
+      throw new PersonalMemoryError("invalid_state", "这条记忆当前不需要确认。");
+    });
+  }
+
+  /**
+   * Irreversible erase of one entry's text (epoch + 1). Owner-forget rule: the lifecycle matrix lets only role `operator` forget,
+   * so the owner acts through the store the open proved is theirs (marker names exactly this account, and the Agent or the person
+   * scope). A person-layer forget also advances the forget epoch of the account's Agent stores, because their runs were injected
+   * with that text and the Runtime host must not reuse a session that carries it.
+   */
+  forget(scope: MemoryScope, candidateId: string, expectedRevision?: number): { candidateId: string; forgetEpoch: number; forgotten: number } {
+    const resolved = this.locate(scope, candidateId);
+    const { store, accountId } = this.#owned(resolved);
+    return this.#guard(() => {
+      const entry = this.#fetch(store, candidateId);
+      this.#checkRevision(entry, expectedRevision);
+      const result = store.memory().forget(candidateId, this.#actor(accountId), { rebuildJournal: () => store.rebuildDreamJournal() });
+      if (resolved.kind === "person") this.#rotateAgentEpochs(accountId);
+      return { candidateId, forgetEpoch: result.forgetEpoch, forgotten: result.forgotten.length };
+    });
+  }
+
+  #rotateAgentEpochs(accountId: string): void {
+    let stores: Array<PersonalMemoryKey & { installationIds: string[] }> = [];
+    try { stores = this.#manager.stores?.() ?? []; } catch { return; }
+    for (const key of stores) {
+      if (key.accountId !== accountId) continue;
+      try { this.#manager.open({ accountId: key.accountId, agentId: key.agentId }).memory().rotateForgetEpoch(this.#now()); } catch { /* best effort per store */ }
+    }
+  }
+}

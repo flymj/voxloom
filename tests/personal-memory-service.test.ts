@@ -174,3 +174,31 @@ describe("isolation", () => {
     expect(code(() => service.list({ accountId: "alice", agentId: "../escape" }))).toBe("invalid_arguments");
   });
 });
+
+describe("secrets and the person layer (P2-1 / P2-3 adapter)", () => {
+  test("a credential-shaped text is refused with secret_detected, not invalid_arguments, and nothing is stored", () => {
+    const { service } = setup();
+    expect(code(() => service.remember(alice, { text: "我的测试环境接入串是 sk-abcdefghijklmnopqrstuvwx1234" }))).toBe("secret_detected");
+    expect(code(() => service.remember(alice, { text: "接入串 sk-abcdefghijklmnopqrstuvwx1234", scope: "person" }))).toBe("secret_detected");
+    expect(service.list(alice).entries).toEqual([]);
+  });
+
+  test("scope person writes the cross-Agent layer, layer person lists it, and the id resolves from any Agent", () => {
+    const { service, manager } = setup();
+    const made = entryOf(service.remember(alice, { text: "请叫我小罗", scope: "person" }));
+    expect(service.list(alice).entries).toEqual([]);
+    expect(service.list({ ...alice, layer: "person" }).entries.map(e => e.candidateId)).toEqual([made.candidateId]);
+    expect(service.get({ accountId: "alice", agentId: "other-agent" }, made.candidateId).content).toBe("请叫我小罗");
+    expect(service.metrics({ ...alice, layer: "person" }).profile).toBe(1);
+    expect(service.recall({ ...alice, layer: "person" }, { query: "小罗" }).hits).toHaveLength(1);
+    expect(code(() => service.remember(alice, { text: "我们用 pnpm", scope: "person" }))).toBe("person_scope_refused");
+    expect(code(() => service.remember(alice, { text: "请叫我小罗", scope: "everyone" as never }))).toBe("invalid_arguments");
+    expect(service.forget(alice, made.candidateId).forgotten).toBe(1);
+    expect(manager.openPerson("alice").memory().list({ status: "active" })).toHaveLength(0);
+  });
+
+  test("the adapter exposes the MemoryService it delegates to", () => {
+    const { service } = setup();
+    expect(typeof service.memory.plan).toBe("function");
+  });
+});

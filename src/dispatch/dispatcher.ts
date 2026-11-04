@@ -70,6 +70,7 @@ import {
 import { DynamicKnowledgeService } from "../knowledge/dynamic-service.ts";
 import { extractFacts, recordExtractedFacts, type FactExtractorPort } from "../knowledge/fact-extractor.ts";
 import { handleMemoryCommand, memberSettingsInstruction } from "../knowledge/memory-commands.ts";
+import { MemoryService, type MemoryStores } from "../memory/memory-service.ts";
 import { migrateDirectInstallationMemory, personalMemoryMarker, repairDirectInstallationMemory, type PersonalMemoryKey } from "../knowledge/personal-memory.ts";
 import {
   ForegroundMemoryInjection,
@@ -82,7 +83,7 @@ import { M4_PRE_SESSION_INVALIDATION_MARKER } from "../storage/registry.ts";
 import { resolveSourceEpoch, sourceEpochSources } from "../knowledge/source-epoch.ts";
 import { AnswerLaneEscalated, ForgetEpochChangedError } from "../runtime/runtime-host.ts";
 import { isVoxloomProductTurn } from "../runtime/product-turn.ts";
-import { featureEnabled } from "../config/features.ts";
+import { featureEnabled, groupMemoryBasicEnabled } from "../config/features.ts";
 import { OutcomeMemory } from "../knowledge/outcome-memory.ts";
 import { RunOutcomeCollector } from "../knowledge/outcome-observer.ts";
 import { GROUP_SESSION_MAX_PARALLEL_RUNS, groupSessionMode } from "../config/group-session.ts";
@@ -339,7 +340,7 @@ export interface DispatcherDependencies {
     /** Platform data root; DingTalk file attachments of private tasks are stored under it. Absent: files are refused. */
     dataRoot?: string };
   /** S5b-2b: the owner x agent personal memory stores; with feature `personal-memory` a bound owner's DM uses them instead of the installation workspace. */
-  personalMemory?: { open(key: PersonalMemoryKey): WorkspaceStore };
+  personalMemory?: MemoryStores;
 }
 
 function errorText(error: unknown): string {
@@ -468,6 +469,7 @@ export class Dispatcher {
   readonly #onRuntimeStarted: DispatcherDependencies["onRuntimeStarted"];
   readonly #privateTaskIntake: DispatcherDependencies["privateTaskIntake"];
   readonly #personalMemory: DispatcherDependencies["personalMemory"];
+  #personalMemoryServiceInstance: MemoryService | null = null;
   readonly #factExtractor: FactExtractorPort | null;
   readonly #localExecutionDisabled: boolean;
   readonly #paths: VoxLoomPaths | undefined;
@@ -1066,13 +1068,16 @@ export class Dispatcher {
       if (personalStore !== undefined && humanTriggeredEvent(event)) personalStore.retainInboundMessage(inboundMessage);
       // R13: with `group-memory` off there is no memory lifecycle, observer, candidates or 「记住/忘记」 commands in the conversation.
       // The personal store is the person's own memory, not the group's: it needs only `personal-memory`.
-      const dynamic = memoryStore === undefined || roomPrompt !== null || (personalStore === undefined && !featureEnabled("group-memory")) ? null : new DynamicKnowledgeService(memoryStore);
+      const dynamic = memoryStore === undefined || roomPrompt !== null || (personalStore === undefined && !groupMemoryBasicEnabled()) ? null : new DynamicKnowledgeService(memoryStore);
       if (admission === null && dynamic !== null && memoryStore !== undefined && humanTriggeredEvent(event)) {
         // M3: the one human of a direct chat is its steward; in a group only
         // registered stewards are. Operators never act from a message.
         const stewards = new Set(this.#registry.listMemoryStewards(installation.installationId).map(row => row.actorId));
         const memoryRole = event.conversationKind === "direct" || stewards.has(event.senderId) ? "steward" as const : "member" as const;
-        const control = dynamic.handleControl(event.text, now, event.senderId, memoryRole, stewards);
+        // group-memory-basic: the 沉淀 candidate flow (handleControl) needs the full feature; 记住/查看/撤销/恢复 do not.
+        const control = personalStore !== undefined || featureEnabled("group-memory")
+          ? dynamic.handleControl(event.text, now, event.senderId, memoryRole, stewards)
+          : { handled: false as const, message: "", candidate: null, memoryRefs: [] as string[] };
         const command = control.handled
           ? control
           : handleMemoryCommand(memoryStore, {
@@ -1173,6 +1178,7 @@ export class Dispatcher {
         humanTriggeredEvent(event) &&
         workspace !== undefined &&
         dynamic !== null &&
+        (personalStore !== undefined || featureEnabled("group-memory")) &&
         event.messageType === "text"
       ) {
         const signalKind = knowledgeSignalKind(event.text);
@@ -1626,9 +1632,15 @@ export class Dispatcher {
               ? memberSettingsInstruction(workspace, event.senderId)
               : null,
             memory: roomPrompt === null && memoryStore !== undefined && event.provider !== "chat" && (personalStore !== undefined || featureEnabled("group-memory") || featureEnabled("outcome-memory"))
-              ? new ForegroundMemoryInjection(memoryStore.memoryInjections(), planForegroundMemory({
+              // P2-1/P2-3: a bound owner's DM plans through the MemoryService (Agent layer first, the account's person layer appended).
+              ? personalStore !== undefined && personalScope !== null ? this.#memoryService().plan({
+                scopes: [{ kind: "personal", accountId: personalScope.accountId, agentId: personalScope.agentId }, { kind: "person", accountId: personalScope.accountId }],
+                query: event.text, mode: retrievalMode, allowSensitive: true, senderId: event.senderId, now,
+                retrieval: memoryRetrievalIds.map((id) => personalStore.memory().get(id)).filter((entry) => entry !== null),
+                outcomes: featureEnabled("outcome-memory"),
+              }).port() : new ForegroundMemoryInjection(memoryStore.memoryInjections(), planForegroundMemory({
                 // An installation store without group-memory keeps no profile/retrieval injection; only outcomes may flow.
-                entries: personalStore === undefined && !featureEnabled("group-memory") ? [] : memoryStore.memory().listVisible(now, ["active"]),
+                entries: personalStore === undefined && !groupMemoryBasicEnabled() ? [] : memoryStore.memory().listVisible(now, ["active"]),
                 retrieval: personalStore === undefined && !featureEnabled("group-memory") ? [] : memoryRetrievalIds.map((id) => memoryStore.memory().get(id)).filter((entry) => entry !== null),
                 outcomes: featureEnabled("outcome-memory") ? new OutcomeMemory(memoryStore).activeFailures(now) : [],
                 senderId: event.senderId,
@@ -1974,7 +1986,7 @@ export class Dispatcher {
           ...(factType === undefined ? {} : { factType }),
         });
       };
-      if (memoryStore !== undefined && dynamic !== null && run.status === "completed") {
+      if (memoryStore !== undefined && dynamic !== null && (personalStore !== undefined || featureEnabled("group-memory")) && run.status === "completed") {
         if (personalStore !== undefined && this.#factExtractor !== null) {
           // P1-1: extraction is a model call and runs detached; the reply is not delayed. Failure falls back to the transcript episode.
           const extractor = this.#factExtractor;
@@ -1987,6 +1999,8 @@ export class Dispatcher {
               });
               const recorded = recordExtractedFacts(personalStore.memory(), facts, {
                 sourceRuntimeRunId: run.runtimeRunId, sourceForgetEpoch: learnEpoch, createdByAgentId: agent.agentId, now: Date.now(),
+                // P2-3: a qualifying preference / identity fact about the owner goes to the account's person store.
+                ...(personalScope === null || this.#personalMemory?.openPerson === undefined ? {} : { openPerson: () => this.#personalMemory!.openPerson!(personalScope.accountId).memory() }),
               });
               trace.step("memory.extract.recorded", "个人记忆已提取事实", { ...recorded });
             } catch (error) {
@@ -2883,6 +2897,12 @@ export class Dispatcher {
    * S5b-2b: the owner x agent scope of a direct conversation, or null (installation memory as before). The account comes only from
    * the host's sender lookup (`inspectSender`, the bound DingTalk identity), never from message text; reuses the routing probe's answer when there was one.
    */
+  /** P2-1: the scope service over the owner x agent and person stores; only reached when `personalMemory` is configured. */
+  #memoryService(): MemoryService {
+    this.#personalMemoryServiceInstance ??= new MemoryService({ manager: this.#personalMemory! });
+    return this.#personalMemoryServiceInstance;
+  }
+
   async #personalMemoryScope(
     event: InboxRecord["event"],
     installation: ConversationInstallation,

@@ -449,13 +449,17 @@ control: an Agent has no packs, and its write ability comes from its
 (`projects/<host>/<org>/<repo>` in its workspace); the operator settings are
 the 代码仓库主机 row (`gitHosts`) and `repoCache` in 平台设置 → 运行设置.
 
-The `group-memory` feature (off by default) owns group knowledge and Dream: with
-it off the session detail has no 群知识 or 自省日志 fold, the editors hide the
+The `group-memory-basic` feature (default on) gives the session detail a read-only
+群档案 fold: the resident profile entries injected into every run, with 撤销 for
+writers (admin routes `installations/:id/memory/profile` and
+`.../memory/profile/:id/retire`). Members and stewards add rules in the
+conversation (「记住：…」). The `group-memory` feature (full, opt-in, implies basic) owns group
+knowledge and Dream: without it the session detail has no 群知识 (candidate review) or 自省日志 fold, the editors hide the
 dream-time fields (the stored values are kept and ignored), the admin routes
 `installations/:id/knowledge/candidates` and `installations/:id/dream-journal`
 answer 404 `feature_disabled`, and `knowledge candidate|forget|digest|member-setting`
-exit 2 with 「该功能未在本构建中启用（VOXLOOM_FEATURES）」. Deployments that use group
-knowledge must add `group-memory` to `VOXLOOM_FEATURES`.
+exit 2 with 「该功能未在本构建中启用（VOXLOOM_FEATURES）」 (`knowledge candidate list|forget|forget-report` keep working with basic). Deployments that use group
+observation, Dream or candidate review must add `group-memory` to `VOXLOOM_FEATURES`.
 
 A conversation in the 仅问答 task mode (会话 detail → 任务模式, or
 `voxloom installation task-mode --mode answer_only`) answers every sender on the

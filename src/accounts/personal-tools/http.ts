@@ -6,6 +6,7 @@ import type { PersonalPluginHttpService } from "./plugin-http-contract.ts";
 import { isProxy } from "node:util/types";
 import { z } from "zod";
 import { twinConfigInput, twinConfigView, twinSearchInput, twinCandidates, twinSelectionInput, twinGroupView, twinGroupPatch, twinDecisionInput, twinDraftView, twinStatusView, twinShareRequest, twinSharePlanView, twinShareConfirm, twinCatalogView, type TwinHttpPort } from "./digital-twin/http.ts";
+import { PERSON_STORE_DIR } from "../../knowledge/personal-memory.ts";
 import { PersonalMemoryError } from "../../knowledge/personal-memory-service.ts";
 import { AccountHttpError, accountJson, readAccountJson } from "../http.ts";
 import { PersonalControlError } from "./control-validation.ts";
@@ -54,6 +55,8 @@ const FAILURES = {
   memory_tombstoned: [409, "这段内容之前被撤下或拒绝过；需要时请先恢复那条记忆。"],
   memory_invalid_state: [409, "这条记忆当前的状态不能执行这个操作。"],
   permission_statement: [422, "授权、权限或凭证类的内容不会被记住，授权需要在当下明确给出。"],
+  secret_detected: [422, "内容像是密钥或令牌，未保存。"],
+  person_scope_refused: [422, "只有关于你本人的称呼、语言、时区、角色、团队等非敏感偏好或身份信息能跨 Agent 保存；请改为只对这个 Agent 记住。"],
   INVALID_INPUT: [400, "Invalid personal control input."],
   NOT_FOUND: [404, "Personal control resource not found."],
   CONFLICT: [409, "Personal control operation conflicts with current state."],
@@ -199,7 +202,7 @@ const memoryMetricsSchema = z.object({
   expired7d: z.number().int(), evictedByCap7d: z.number().int(),
 });
 const memoryForgetSchema = z.object({ candidateId: z.string(), forgetEpoch: z.number().int(), forgotten: z.number().int() });
-const memoryRememberBodySchema = z.object({ text: z.string().min(1).max(4000), idempotencyKey: z.string().min(1).max(200).optional() }).strict();
+const memoryRememberBodySchema = z.object({ text: z.string().min(1).max(4000), idempotencyKey: z.string().min(1).max(200).optional(), scope: z.enum(["agent", "person"]).optional() }).strict();
 const memoryActionBodySchema = z.object({
   expectedRevision: z.number().int().positive().optional(), use: z.enum(["profile", "retrieval"]).optional(),
 }).strict();
@@ -543,6 +546,8 @@ export class PersonalHttp {
         case "forbidden": return fail("memory_forbidden");
         case "tombstoned": return fail("memory_tombstoned");
         case "permission_statement": return fail("permission_statement");
+        case "secret_detected": return fail("secret_detected");
+        case "person_scope_refused": return fail("person_scope_refused");
         case "invalid_state": return fail("memory_invalid_state");
         default: return fail("unavailable");
       }
@@ -794,9 +799,12 @@ export class PersonalHttp {
         case "memoryList": case "memoryGet": case "memoryMetrics": case "memoryRemember": case "memoryAction": {
           const memory = this.service.personalMemoryService?.() ?? null;
           if (memory === null) return fail("unavailable");
-          const scope = { accountId: userId, agentId: selected.kind === "memoryList" ? memoryQuery(url).agentId : selected.agentId };
+          const agentId = selected.kind === "memoryList" ? memoryQuery(url).agentId : selected.agentId;
+          // P2-3: the pseudo Agent `_person` addresses the account's cross-Agent layer (no Agent of that name can exist).
+          const person = agentId === PERSON_STORE_DIR;
+          const scope = { accountId: userId, agentId, ...(person ? { layer: "person" as const } : {}) };
           // Memory is keyed by a name the caller chose: only an Agent the caller can use may open (and so create) a store.
-          if (this.agents === null || !this.agents(userId).some(agent => agent.agentId === scope.agentId)) return fail("not_found");
+          if (!person && (this.agents === null || !this.agents(userId).some(agent => agent.agentId === scope.agentId))) return fail("not_found");
           switch (selected.kind) {
             case "memoryList": { const query = memoryQuery(url); return await reply(async () => this.#memoryCall(() => memory.list(scope, { status: query.status })), memoryListSchema); }
             case "memoryMetrics": return await reply(async () => this.#memoryCall(() => memory.metrics(scope)), memoryMetricsSchema);

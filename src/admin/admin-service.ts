@@ -2639,6 +2639,25 @@ export class AdminService {
     });
   }
 
+  /** group-memory-basic: the active 群档案 (profile) entries injected into every run of this installation. */
+  groupProfile(installationId: string) {
+    const { memory } = this.#memory(installationId);
+    const entries = memory.listVisible(this.#now(), ["active"]).filter(entry => entry.use === "profile");
+    return {
+      installationId,
+      entries: entries.map(entry => ({
+        candidateId: entry.candidateId, title: entry.title, content: entry.content, tier: entry.tier, origin: entry.origin,
+        proposerActorId: entry.proposerActorId, activatedAt: entry.activatedAt ?? null, revision: entry.revision,
+      })),
+    };
+  }
+
+  retireGroupProfileEntry(installationId: string, candidateId: string) {
+    const entry = this.#memory(installationId).memory.get(candidateId);
+    if (entry === null || entry.use !== "profile" || entry.scope !== "group") notFound("Profile entry");
+    return this.retireMemoryEntry({ installationId, candidateId });
+  }
+
   retireMemoryEntry(input: { installationId: string; candidateId: string }) {
     return this.#memory(input.installationId).memory.retire(input.candidateId, OPERATOR_CLI);
   }
